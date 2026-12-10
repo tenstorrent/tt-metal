@@ -44,10 +44,10 @@ def _copy(arch, unpack_to_dest, src_fmt, dest_fmt):
         broadcast_type=BroadcastType.None_,
         unpack_to_dest=unpack_to_dest,
         src_a=SimpleNamespace(data_format=src_fmt),
+        src_format=dest_fmt,
+        dest_format=dest_fmt,
     )
-    config = SimpleNamespace(
-        architecture=arch, sentinel=SimpleNamespace(golden_math_format=dest_fmt)
-    )
+    config = SimpleNamespace(architecture=arch)
     call = SimpleNamespace(tiles=[SimpleNamespace(dest=0)])
     datacopy_golden(call, state, node, SimpleNamespace(tile_shape=TILE), config)
     return source, state.dest.get(0)

@@ -24,13 +24,15 @@ def _config(relu_used, l1_acc_used):
         pack_relu_used=relu_used,
         pack_l1_acc_used=l1_acc_used,
         dest_acc=DestAccumulation.No,
-        sentinel=SimpleNamespace(_pack_src=DataFormat.Float16_b),
     )
 
 
 def _node(relu, l1_acc):
     return SimpleNamespace(
-        pack_relu=relu, relu_threshold=0.0, pack_l1_accumulation=l1_acc
+        pack_relu=relu,
+        relu_threshold=0.0,
+        pack_l1_accumulation=l1_acc,
+        pack_src_format=DataFormat.Float16_b,
     )
 
 

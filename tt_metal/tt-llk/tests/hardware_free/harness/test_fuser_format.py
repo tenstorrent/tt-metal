@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import stat
 import subprocess
@@ -141,8 +142,11 @@ def test_cached_kernel_file_name_is_host_free(tmp_path, monkeypatch):
     _, out_a = _cached_build(tmp_path, monkeypatch, tmp_path / "build_a", kernel)
     monkeypatch.delenv("LLK_FUSER_FORMAT")
     _, out_b = _cached_build(tmp_path, monkeypatch, tmp_path / "build_b", kernel)
-    # __FILE__ carries neither the build root nor the cache key.
-    assert '"fused-kernels/kernel.cpp"' in out_a
+    # __FILE__ carries no build root: the path under the cache root, with the host-free cache key.
+    code_a = "\n".join(_code(out_a))
+    assert re.search(r'"fused-kernels/[0-9a-f]{64}/kernel\.cpp"', code_a)
+    assert str(tmp_path / "build_a") not in code_a
+    assert str(tmp_path / "build_b") not in "\n".join(_code(out_b))
     assert _code(out_a) == _code(out_b)
 
 
@@ -174,16 +178,27 @@ def test_cache_key_follows_the_kernel_text(tmp_path, monkeypatch):
     assert len(other) == 2
 
 
-def _variant_id(monkeypatch, tmp_path, state):
+def _hash_config():
     from fuser.fuser_config import FuserConfig
 
+    config = FuserConfig(
+        pipeline=[],
+        global_config=SimpleNamespace(loop_factor=16),
+        operand_registry=None,
+        pipeline_plans=[],
+    )
+    config.same_fields = "x"
+    return config
+
+
+def _variant_id(monkeypatch, tmp_path, state):
     if state is None:
         monkeypatch.delenv("LLK_FUSER_FORMAT", raising=False)
     else:
         monkeypatch.setenv("LLK_FUSER_FORMAT", state)
     monkeypatch.setenv("PATH", str(tmp_path))
-    config = SimpleNamespace(pipeline=[], same_fields="x")
-    FuserConfig.generate_variant_hash(config)
+    config = _hash_config()
+    config.generate_variant_hash()
     return config.variant_id
 
 
@@ -209,7 +224,6 @@ def _fake_formatter(tmp_path, name, version):
 def _fused_build(tmp_path, monkeypatch, artefacts):
     """One generate_and_build_test of a stub pipeline, device compile replaced by a file write."""
     from fuser.fuser_config import FuserConfig
-    from fuser.kernel_generator import FusedKernelGenerator
     from helpers.chip_architecture import ChipArchitecture
     from helpers.test_config import CoverageBuild, ProfilerBuild, TestConfig
 
@@ -250,7 +264,7 @@ def _fused_build(tmp_path, monkeypatch, artefacts):
         TestConfig, "resolve_compile_options", lambda self: ("", tmp_path / "l.ld", "")
     )
     monkeypatch.setattr(
-        FusedKernelGenerator, "generate_all", lambda self: {"math": "int f();\n"}
+        kernel_generator, "generate_kernels", lambda config: {"math": "int f();\n"}
     )
     monkeypatch.setattr(TestConfig, "INFRA_TESTING", False)
     monkeypatch.setattr(TestConfig, "ARTEFACTS_DIR", artefacts, raising=False)
@@ -261,14 +275,13 @@ def _fused_build(tmp_path, monkeypatch, artefacts):
     monkeypatch.setenv("LLK_HOME", str(tmp_path / "llk"))
     (tmp_path / "sync").mkdir(exist_ok=True)
 
-    config = FuserConfig.__new__(FuserConfig)
+    config = _hash_config()
     config.global_config = SimpleNamespace(
         architecture=ChipArchitecture.QUASAR,
         regenerate_cpp=True,
         profiler_enabled=False,
+        loop_factor=16,
     )
-    config.pipeline = []
-    config.same_fields = "x"
     config.skip_build_header = True
     config.coverage_build = CoverageBuild.No
     config.profiler_build = ProfilerBuild.No
@@ -321,9 +334,7 @@ def test_variant_id_follows_the_formatter_version(tmp_path, monkeypatch):
 
 
 def _variant_id_on_path(monkeypatch):
-    from fuser.fuser_config import FuserConfig
-
     monkeypatch.delenv("LLK_FUSER_FORMAT", raising=False)
-    config = SimpleNamespace(pipeline=[], same_fields="x")
-    FuserConfig.generate_variant_hash(config)
+    config = _hash_config()
+    config.generate_variant_hash()
     return config.variant_id

@@ -18,8 +18,7 @@ CHILD = """
 import json, sys
 sys.path.insert(0, "tests/python_tests")
 from fuser.config_parser import FuserConfigSchema
-from fuser.kernel_generator import FusedKernelGenerator
-from fuser.sentinel import FuserSentinel
+from fuser.kernel_generator import generate_kernels
 from fuser.sweep import validated_fuser_configs
 from helpers.chip_architecture import get_chip_architecture
 from helpers.llk_params import PerfRunType
@@ -34,8 +33,7 @@ for name in ("pack_untilize", "pack_untilize_32b"):
         for run_type in (None, PerfRunType.MATH_ISOLATE, PerfRunType.UNPACK_ISOLATE):
             g.profiler_enabled = run_type is not None
             g.perf_run_type = run_type
-            g.sentinel = FuserSentinel()
-            kernels[run_type.name if run_type else "FUNCTIONAL"] = FusedKernelGenerator(config).generate_all()
+            kernels[run_type.name if run_type else "FUNCTIONAL"] = generate_kernels(config)
         rows.append([case, kernels])
 print("ROWS" + json.dumps(rows))
 """

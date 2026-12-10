@@ -25,8 +25,11 @@ def keeps_subnormals(node, config, data_format) -> bool:
 
 def datacopy_golden(call, state, node, operation, config):
     dimensions = tile_dimensions(operation.tile_shape)
-    data_format = config.sentinel.golden_math_format
-    keep_subnormals = keeps_subnormals(node, config, data_format)
+    data_format = (
+        node.src_a.data_format if node.unpack_to_dest.value else node.src_format
+    )
+    # The Dst format decides: a conversion on the way to Dest is not a same-format unpack.
+    keep_subnormals = keeps_subnormals(node, config, node.dest_format)
     for tile in call.tiles:
         tensor_a, tensor_b = state.source_registers.pop()
         source = tensor_b if node.broadcast_type != BroadcastType.None_ else tensor_a

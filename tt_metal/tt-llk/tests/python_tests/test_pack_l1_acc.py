@@ -4,6 +4,7 @@
 import pytest
 import torch
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
+from helpers.constraints import get_valid_dest_accumulation_modes
 from helpers.data_format_inference import unpacks_to_dest
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
@@ -15,6 +16,7 @@ from helpers.golden_generators import (
 from helpers.llk_params import (
     DestAccumulation,
     L1Accumulation,
+    PackReconfig,
     PerfRunType,
     Tilize,
 )
@@ -36,6 +38,7 @@ from helpers.test_variant_parameters import (
     NUM_BLOCKS,
     NUM_FACES,
     NUM_TILES_IN_BLOCK,
+    PACK_RECONFIG,
     TILE_COUNT,
     TILIZE,
     generate_input_dim,
@@ -77,15 +80,30 @@ def get_valid_tile_dimensions_pack_l1_acc(tilize):
     return [[32, 32], [16, 32]]
 
 
+PACK_L1_ACC_FORMATS = [
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+]
+
+
 # Shared with perf_pack_l1_acc.py so the two sweeps stay aligned.
 PACK_L1_ACC_SWEEP = dict(
-    formats=InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
-    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    formats=PACK_L1_ACC_FORMATS,
+    dest_acc=get_valid_dest_accumulation_modes,
     l1_acc=[L1Accumulation.No, L1Accumulation.Yes],
     tilize=get_valid_tilize_datacopy,
     tile_dimensions=get_valid_tile_dimensions_pack_l1_acc,
     dest_index=0,
-    input_dimensions=[[32, 32], [32, 64], [128, 32], [128, 64], [128, 256]],
+    # [512, 64] and [192, 512] are the sizes the Quasar sweep also runs.
+    input_dimensions=[
+        [32, 32],
+        [32, 64],
+        [128, 32],
+        [128, 64],
+        [128, 256],
+        [512, 64],
+        [192, 512],
+    ],
 )
 
 
@@ -103,6 +121,7 @@ def _run_pack_l1_acc_test(
     perf_report=None,
     run_types=None,
     loop_factor=1,
+    pack_reconfig=PackReconfig.No,
 ):
     """Shared body for the functional and perf L1-accumulation pack tests.
 
@@ -159,6 +178,7 @@ def _run_pack_l1_acc_test(
             "templates": [
                 TILIZE(tilize),
                 LOOP_FACTOR(loop_factor),
+                PACK_RECONFIG(pack_reconfig),
             ],
             "runtimes": [
                 generate_input_dim(input_dimensions, input_dimensions),

@@ -5,7 +5,6 @@
 from typing import TYPE_CHECKING
 
 from fuser.fpu_node import FpuNode
-from helpers.format_config import DataFormat
 
 if TYPE_CHECKING:
     from fuser.fuser_config import GlobalConfig
@@ -18,14 +17,8 @@ def _data_in_srcb(compute_node: FpuNode) -> bool:
     return hasattr(unpacker, "reduce_dim") and unpacker.reverse_operands
 
 
-def hw_configure_unpack(
-    compute_node: FpuNode,
-    dest_acc: str,
-    unpack_A_src: DataFormat,
-    unpack_A_dst: DataFormat,
-    unpack_B_src: DataFormat,
-    unpack_B_dst: DataFormat,
-) -> str:
+def hw_configure_unpack(config: "GlobalConfig", compute_node: FpuNode) -> str:
+    unpack_A_dst, unpack_B_dst = compute_node.unpack_A_dst, compute_node.unpack_B_dst
     # What compute_kernel_hw_startup runs on the unpack thread: the operands in their natural order. A reduce that
     # swaps them reconfigures the unpackers in its init (reconfig_swapped_operands).
     if _data_in_srcb(compute_node):
@@ -41,31 +34,21 @@ def reconfig_swapped_operands(
     config: "GlobalConfig", operation: "L1Operation", hw_configure: str
 ) -> str:
     """The reduce init's reconfig that puts the data in SrcB, for the operands hw_configure_unpack left in natural order."""
-    sentinel = config.sentinel
-    compute_node = sentinel._find_format_node(operation)
+    compute_node = operation.first_unpack
     if not hw_configure or compute_node is None or not _data_in_srcb(compute_node):
         return ""
     dest_acc = config.dest_acc.cpp_enum_value
     return (
-        f"_llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_A, {dest_acc}>({sentinel._unpack_A_src.cpp_underlying_value}, {sentinel._unpack_A_dst.cpp_underlying_value});\n"
-        f"_llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_B, {dest_acc}>({sentinel._unpack_B_src.cpp_underlying_value}, {sentinel._unpack_B_dst.cpp_underlying_value});\n"
+        f"_llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_A, {dest_acc}>({compute_node.unpack_A_src.cpp_underlying_value}, {compute_node.unpack_A_dst.cpp_underlying_value});\n"
+        f"_llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_B, {dest_acc}>({compute_node.unpack_B_src.cpp_underlying_value}, {compute_node.unpack_B_dst.cpp_underlying_value});\n"
     )
 
 
 def configure_unpack(
-    compute_node: FpuNode,
-    dest_acc: str,
-    old_A_src: DataFormat,
-    new_A_src: DataFormat,
-    new_A_dst: DataFormat,
-    old_B_src: DataFormat,
-    new_B_src: DataFormat,
-    new_B_dst: DataFormat,
-    srca_changed: bool,
-    srcb_changed: bool,
-    srca_tile_changed: bool,
-    srcb_tile_changed: bool,
+    config: "GlobalConfig", compute_node: FpuNode, previous: FpuNode
 ) -> str:
+    new_A_dst, new_B_dst = compute_node.unpack_A_dst, compute_node.unpack_B_dst
+    srca_changed, srcb_changed, _, _ = compute_node.unpack_changes(previous)
     if srca_changed and srcb_changed:
         return f"_llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(static_cast<DataFormat>({new_A_dst.cpp_underlying_value}), static_cast<DataFormat>({new_B_dst.cpp_underlying_value}));\n"
     if srca_changed:
