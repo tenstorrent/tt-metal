@@ -208,8 +208,10 @@ class DFlashDrafterConfig:
             num_hidden_layers=int(get("num_hidden_layers", d.num_hidden_layers)),
             num_target_layers=(int(v) if (v := getattr(c, "num_target_layers", None)) is not None else None),
             rms_norm_eps=float(get("rms_norm_eps", d.rms_norm_eps)),
-            block_size=int(dfc.get("block_size", get("block_size", d.block_size))),
-            mask_token_id=int(dfc.get("mask_token_id", get("mask_token_id", d.mask_token_id))),
+            block_size=int(dfc["block_size"] if dfc.get("block_size") is not None else get("block_size", d.block_size)),
+            mask_token_id=int(
+                dfc["mask_token_id"] if dfc.get("mask_token_id") is not None else get("mask_token_id", d.mask_token_id)
+            ),
             target_layer_ids=tuple(int(t) for t in taps),
             rope_theta=float(rope_theta),
             rope_factor=float(get_rs("factor", d.rope_factor)),
