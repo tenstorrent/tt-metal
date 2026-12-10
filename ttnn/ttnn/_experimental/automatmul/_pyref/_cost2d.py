@@ -830,13 +830,14 @@ def c1_bclk(rows):
 
 
 # PF (TT1-5): aggregate 2 KB page rate of n row-0 readers on NoC0 (the transposed orientation's in0 senders), B/AICLK,
-# by n = 1..11. [D] _noc.Sim (fp_model/pf/simtab.py: mm2d_in0_sender's page order, C_ISS in0_amm, 48 outstanding, block
+# by n = 1..14 (12-14: CMO round 5, the same Sim on the die of the first n columns of PHYS_TENSIX_COLS, as
+# the default 11-column die is for n <= 11: 241.0 / 238.2 / 249.8; it reproduces 1..11 exactly). [D] _noc.Sim (fp_model/pf/simtab.py: mm2d_in0_sender's page order, C_ISS in0_amm, 48 outstanding, block
 # 96 pages, f-independent within 2 % between 0.9 and 1.35 GHz). Mechanism: a row-0 NoC0 reader's responses run east
 # along their door's own row and south down the reader's own column, so no link is shared by more than one door's
 # stream (except row 11, banks 0 and 4); column 0's NoC1 readers share the DRAM columns' northbound rings (c1_bclk). The
 # same Sim gives 156 / 171 for column 0's NoC1 readers at 8 / 10 rows (measured 164 / 177-182, MEAS_dm s5: -5 %) and
 # 240 at 11 row-0 readers (MEAS_dm s2 run B, the 2D in1 senders' row-0 strip readers on NoC0, 11 cores: 218-238).
-R0_BCLK = (51.3, 102.4, 153.6, 183.7, 192.3, 202.0, 209.4, 208.1, 231.2, 231.9, 240.2)
+R0_BCLK = (51.3, 102.4, 153.6, 183.7, 192.3, 202.0, 209.4, 208.1, 231.2, 231.9, 240.2, 241.0, 238.2, 249.8)
 
 
 def r0_bclk(n):

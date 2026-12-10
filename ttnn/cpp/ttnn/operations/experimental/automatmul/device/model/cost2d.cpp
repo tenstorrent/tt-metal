@@ -71,7 +71,9 @@ double C_ISS0_PG() { return noc::c_iss("in0_amm"); }
 }  // namespace C
 
 constexpr bool JUMP = true;
-constexpr std::array<double, 11> R0_BCLK{51.3, 102.4, 153.6, 183.7, 192.3, 202.0, 209.4, 208.1, 231.2, 231.9, 240.2};
+// n = 1..14; 12-14 (CMO round 5): the same _noc.Sim on the die of the first n columns (_cost2d.R0_BCLK)
+constexpr std::array<double, 14> R0_BCLK{51.3,  102.4, 153.6, 183.7, 192.3, 202.0, 209.4,
+                                         208.1, 231.2, 231.9, 240.2, 241.0, 238.2, 249.8};
 constexpr double TIE = 5e-4;
 
 }  // namespace

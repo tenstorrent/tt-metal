@@ -6213,6 +6213,30 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     block 4). Clocks 0.82-0.84 GHz (program cycles over sustained time). NOT priced: the 12-reader R0_BCLK entry
     (_noc.Sim at n = 12) and the in1 lead of the 2D simulation for short programs are the two terms; gdn passes vs tt
     (0.924) and stays off the release path.
+- **Round 5: the two 2D defects named for gdn (no device job).**
+  - **R0_BCLK extended to 12-14 readers, derived as before.** fp_model/pf/simtab.py's _noc.Sim (2 KB pages in
+    mm2d_in0_sender's order, C_ISS in0_amm, 48 outstanding, block 96) on the die of the first n columns of
+    PHYS_TENSIX_COLS (as the default 11-column die is for n <= 11; the rerun reproduces 1..11 exactly): 241.0 / 238.2 /
+    249.8 B/clk at 12 / 13 / 14 (`_cost2d.R0_BCLK` = C++ `R0_BCLK`). Check: on chip 22's own columns the Sim gives 241.3
+    (11 readers) / 241.7 (12); the device delivered 239 / 245 (270143). The Sim does not separate the two grids the way
+    the device does (+0.2 % vs +2.5 %), so the extension leaves gdn as it was.
+  - **The "in1 lead" was not a bookkeeping error.** The per-block trace of `simulate` (gdn chip 22, 0.8 GHz) shows the
+    reported `period` term is the median of the C_end steps, which alternate 2,052 / ~2,950 cycles: the in0 sender's
+    prefetch condition holds every other block, so A (in0 ready) binds 22 of 29 mid blocks. The mean step is 2,290
+    (old) / 2,296 (new), and the totals use the full recursion, not `period` (a reported term only; no price reads
+    it). Measured (270143): old 2,205, new 2,258, both in1-bound with the in0 senders mostly prefetching (60-80 % of
+    sampled blocks) and waiting on their receivers. So the 2D recursion makes these two programs in0-chain-bound where
+    the device is in1-delivery-bound; open (the in0 prefetch decision against the kernel's two-slot reservable check).
+  - **Why chip 22 ranks new ahead.** At a fixed 0.8 GHz the CMO price ranks old ahead (130.54 vs 132.35 us, stand-in
+    75 W contour). With the clock solved, new gets the higher AICLK (1.046 vs 1.009 GHz: fewer cores, less activity)
+    and ranks ahead; measured, both ran 0.82-0.84 GHz (old 0.837, new 0.819). The C++ planner's margin on chip 22 was
+    0.53 us (132.06 vs 131.53 under CMO=0); CMO's 1 x 1 compute (2,052 a block: 22 subblocks x the 1-tile pack 86,
+    + c_blk 60 + C_NOCW 100) adds 0.64 us to old at 0.8 GHz, and the probe measured old's compute at 2,008 (round 2):
+    the flip sits inside the pack table's 2 % and the clock solve. gdn passes vs tt (0.924); not changed.
+  - **_pyref pick diff, 1434 signatures, R0_BCLK 1..14 vs round 4:** QB2 grid 0 moved, 0 prices > 0.1 %; Galaxy
+    grid (stand-in 75 W contour) 3 moved, each a near-tie (<= 0.01 %): ff2_70b_tp8 M 4096 L1 (pcm 7 -> 6, 874.76 ->
+    874.69 us), k512 M 256 DRAM (1 x 1 -> 1 x 4, 19.66 -> 19.65), lmh_odd M 4096 L1 (pcm 7 -> 6, 975.08 -> 975.01);
+    37 prices fall 0.1-0.3 % (12-column grids). No measured data for those three.
 - **Round 3: gdn_inproj M 512 Galaxy chip 1, NOT priced.** Bank occupancy (exabox 269774 zones, chip 22): with Kt = 80
   (Kt % 8 == 0) a block's 32 activation pages sit in 2 banks (16 each, 1,598 cycles at the door's 20.5 B/clk: the
   price's blk_in0_rd); the strips put 831-889 cycles of in1 on every bank. Old (12 x 8, pcn 11) and new (11 x 8, pcn 12)
