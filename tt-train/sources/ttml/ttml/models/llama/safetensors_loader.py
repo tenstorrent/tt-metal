@@ -199,11 +199,18 @@ class _Rule:
     # The parameter's blocks -> the checkpoint's: the inverse of `transform`, for export.
     inverse: BlockTransform | None = None
 
+    # The HF shape of each source in ``sources``, for ``hf_layout``; empty when a test constructs a loader-only rule.
+    source_shapes: tuple[tuple[int, ...], ...] = ()
+
     def __post_init__(self) -> None:
         if len(self.sources) > 1 and len(self.block_rows or ()) != len(self.sources):
             raise ValueError(f"{self.param}: a fused rule needs block_rows for each of its {len(self.sources)} sources")
         if (self.transform is None) != (self.inverse is None):
             raise ValueError(f"{self.param}: a transform needs its inverse, to export the parameter back")
+        if self.source_shapes and len(self.source_shapes) != len(self.sources):
+            raise ValueError(
+                f"{self.param}: source_shapes must match sources ({len(self.source_shapes)} vs {len(self.sources)})"
+            )
 
 
 def _load_plan(
@@ -225,20 +232,31 @@ def _load_plan(
 
 
 def _rules(config: LlamaConfig, parameter_names: set[str]) -> Iterator[_Rule]:
-    """The whole HF -> TTML mapping for a Llama built from *config*."""
-    embedding_shape = (config.vocab_size, config.hidden_size)
+    """The whole HF <-> TTML mapping for a Llama built from *config*."""
+    hidden = config.hidden_size
+    embedding_shape = (config.vocab_size, hidden)
     if config.weight_tying == WeightTyingType.Enabled:
         tied = next((name for name in _TIED_NAMES if name in parameter_names), _TIED_NAMES[0])
-        yield _Rule(tied, ("embed_tokens.weight",), source_shape=embedding_shape)
+        yield _Rule(tied, ("embed_tokens.weight",), source_shape=embedding_shape, source_shapes=(embedding_shape,))
     else:
-        yield _Rule("Llama/tok_emb/weight", ("embed_tokens.weight",), source_shape=embedding_shape)
-        yield _Rule("Llama/fc/weight", ("lm_head.weight",), source_shape=embedding_shape)
-    yield _Rule("Llama/ln_fc/gamma", ("norm.weight",))
+        yield _Rule(
+            "Llama/tok_emb/weight",
+            ("embed_tokens.weight",),
+            source_shape=embedding_shape,
+            source_shapes=(embedding_shape,),
+        )
+        yield _Rule(
+            "Llama/fc/weight",
+            ("lm_head.weight",),
+            source_shape=embedding_shape,
+            source_shapes=(embedding_shape,),
+        )
+    yield _Rule("Llama/ln_fc/gamma", ("norm.weight",), source_shapes=((hidden,),))
 
     # As the model sizes them: GroupedQueryAttention and LlamaMLP.
-    head_dim = config.hidden_size // config.num_attention_heads
+    head_dim = hidden // config.num_attention_heads
     q_rows, kv_rows = config.num_attention_heads * head_dim, config.num_key_value_heads * head_dim
-    intermediate_size = config.intermediate_size or compute_swiglu_intermediate_size(config.hidden_size)
+    intermediate_size = config.intermediate_size or compute_swiglu_intermediate_size(hidden)
 
     # HF's half-split RoPE rows <-> TTML's interleaved pairs, for q and k; V is not rotated.
     def rope_unpermute(q: np.ndarray, k: np.ndarray, v: np.ndarray) -> list[np.ndarray]:
@@ -257,8 +275,8 @@ def _rules(config: LlamaConfig, parameter_names: set[str]) -> Iterator[_Rule]:
 
     for layer in range(config.num_hidden_layers):
         param, hf = f"Llama/blocks/{layer}", f"layers.{layer}"
-        yield _Rule(f"{param}/attention_norm/gamma", (f"{hf}.input_layernorm.weight",))
-        yield _Rule(f"{param}/mlp_norm/gamma", (f"{hf}.post_attention_layernorm.weight",))
+        yield _Rule(f"{param}/attention_norm/gamma", (f"{hf}.input_layernorm.weight",), source_shapes=((hidden,),))
+        yield _Rule(f"{param}/mlp_norm/gamma", (f"{hf}.post_attention_layernorm.weight",), source_shapes=((hidden,),))
         # Block order is the contract with heads_creation, which reads [Q | K | V].
         yield _Rule(
             f"{param}/attention/qkv_linear/weight",
@@ -266,15 +284,25 @@ def _rules(config: LlamaConfig, parameter_names: set[str]) -> Iterator[_Rule]:
             block_rows=(q_rows, kv_rows, kv_rows),
             transform=rope_unpermute,
             inverse=rope_permute,
+            source_shapes=((q_rows, hidden), (kv_rows, hidden), (kv_rows, hidden)),
         )
-        yield _Rule(f"{param}/attention/out_linear/weight", (f"{hf}.self_attn.o_proj.weight",))
+        yield _Rule(
+            f"{param}/attention/out_linear/weight",
+            (f"{hf}.self_attn.o_proj.weight",),
+            source_shapes=((hidden, q_rows),),
+        )
         # Block order is the contract with swiglu_packed, which reads [gate | up].
         yield _Rule(
             f"{param}/mlp/w_gate_up/weight",
             tuple(f"{hf}.mlp.{p}_proj.weight" for p in ("gate", "up")),
             block_rows=(intermediate_size, intermediate_size),
+            source_shapes=((intermediate_size, hidden), (intermediate_size, hidden)),
         )
-        yield _Rule(f"{param}/mlp/w2/weight", (f"{hf}.mlp.down_proj.weight",))
+        yield _Rule(
+            f"{param}/mlp/w2/weight",
+            (f"{hf}.mlp.down_proj.weight",),
+            source_shapes=((hidden, intermediate_size),),
+        )
 
 
 def _biases(parameter_names: set[str]) -> set[str]:
@@ -409,35 +437,6 @@ def _hf_name(canonical: str) -> str:
     return canonical if canonical == "lm_head.weight" else f"model.{canonical}"
 
 
-def _hf_shapes(config: LlamaConfig) -> dict[str, tuple[int, ...]]:
-    """Every tensor of an HF Llama checkpoint built from *config*, by canonical name, as HF shapes it."""
-    hidden, vocab = config.hidden_size, config.vocab_size
-    head_dim = hidden // config.num_attention_heads
-    q_rows, kv_rows = config.num_attention_heads * head_dim, config.num_key_value_heads * head_dim
-    intermediate = config.intermediate_size or compute_swiglu_intermediate_size(hidden)
-    shapes: dict[str, tuple[int, ...]] = {
-        "embed_tokens.weight": (vocab, hidden),
-        "lm_head.weight": (vocab, hidden),
-        "norm.weight": (hidden,),
-    }
-    for layer in range(config.num_hidden_layers):
-        hf = f"layers.{layer}"
-        shapes.update(
-            {
-                f"{hf}.input_layernorm.weight": (hidden,),
-                f"{hf}.post_attention_layernorm.weight": (hidden,),
-                f"{hf}.self_attn.q_proj.weight": (q_rows, hidden),
-                f"{hf}.self_attn.k_proj.weight": (kv_rows, hidden),
-                f"{hf}.self_attn.v_proj.weight": (kv_rows, hidden),
-                f"{hf}.self_attn.o_proj.weight": (hidden, q_rows),
-                f"{hf}.mlp.gate_proj.weight": (intermediate, hidden),
-                f"{hf}.mlp.up_proj.weight": (intermediate, hidden),
-                f"{hf}.mlp.down_proj.weight": (hidden, intermediate),
-            }
-        )
-    return shapes
-
-
 def hf_layout(config: LlamaConfig, parameter_names: Iterable[str] | None = None) -> dict[str, HfTensors]:
     """Map each parameter of a Llama built from *config* to the HF tensors its rows hold, in order.
 
@@ -449,10 +448,12 @@ def hf_layout(config: LlamaConfig, parameter_names: Iterable[str] | None = None)
     model's own.
     """
     names = set(parameter_names) if parameter_names is not None else {_TIED_NAMES[0]}
-    shapes = _hf_shapes(config)
     return {
         rule.param: HfTensors(
-            tuple(HfTensor(_hf_name(source), shapes[source]) for source in rule.sources),
+            tuple(
+                HfTensor(_hf_name(source), shape)
+                for source, shape in zip(rule.sources, rule.source_shapes, strict=True)
+            ),
             from_hf=rule.transform,
             to_hf=rule.inverse,
         )

@@ -75,11 +75,11 @@ def _export_dtype(dtype: np.dtype | type | None, stored: set[np.dtype]) -> np.dt
     return next(iter(stored))
 
 
-def _refuse_unmapped(names: Iterable[str], layout: Mapping[str, HfTensors]) -> None:
+def _refuse_unmapped(names: Iterable[str], layout: Mapping[str, HfTensors], *, caller: str = "export_hf") -> None:
     if unmapped := sorted(set(names) - set(layout)):
         detail = "".join(f"\n  {name}" for name in unmapped)
         raise NotImplementedError(
-            f"export_hf has no HF tensor to write these parameters to, and would drop them:{detail}"
+            f"{caller} has no HF tensor to write these parameters to, and would drop them:{detail}"
         )
 
 
@@ -105,6 +105,9 @@ def write_hf(
     from huggingface_hub import split_state_dict_into_shards_factory
     from safetensors.numpy import save_file
 
+    if dtype is None:
+        names = ", ".join(sorted(item.name for item in _EXPORT_DTYPES))
+        raise ValueError(f"write_hf requires an explicit dtype ({names})")
     written = _export_dtype(dtype, set())
     if not layout:
         raise ValueError("layout must map at least one parameter")
@@ -135,87 +138,103 @@ def write_hf(
 
     resolved_out = out_path.resolve()
     staging_parent = resolved_out if resolved_out.is_dir() else resolved_out.parent
+    created_parents: list[Path] = []
+    probe = staging_parent
+    while not probe.exists():
+        created_parents.append(probe)
+        if probe.parent == probe:
+            break
+        probe = probe.parent
     staging_parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=staging_parent, prefix=".hf_export_") as staging:
-        staging_path = Path(staging)
-        shards = iter(split.filename_to_tensors.items())
-        shard = next(shards, None)
-        pending: dict[str, np.ndarray] = {}
-        seen: set[str] = set()
-        for name, array in parameters:
-            if name not in layout:
-                raise NotImplementedError(f"{name}: no HF tensor to write it to, and the export would drop it")
-            if name in seen:
-                raise RuntimeError(f"{name}: given twice")
-            seen.add(name)
-            for hf_name, value in split_hf_tensors(array, layout[name]).items():
-                pending[hf_name] = value.astype(written, copy=False)
-                del value
-            del array
-            # A shard is complete once all of its tensors are in.
-            while shard is not None and all(tensor in pending for tensor in shard[1]):
-                filename, names = shard
-                tensors = {tensor: pending.pop(tensor) for tensor in names}
-                save_file(tensors, str(staging_path / filename), metadata={"format": "pt"})
-                del tensors
-                shard = next(shards, None)
-        if missing := sorted(set(layout) - seen):
-            raise RuntimeError(f"no values were given for {missing}")
-        if shard is not None or pending:
-            raise RuntimeError(f"incomplete shard write: remaining shard={shard}, pending={sorted(pending)}")
-        if split.is_sharded:
-            index = {
-                "metadata": {
-                    "total_parameters": sum(int(np.prod(shape)) for shape in shapes.values()),
-                    **split.metadata,
-                },
-                "weight_map": split.tensor_to_filename,
-            }
-            (staging_path / WEIGHTS_INDEX_NAME).write_text(json.dumps(index, indent=2, sort_keys=True) + "\n")
-        if source_dir is not None:
-            for file_name in HF_CONFIG_FILES:
-                source = source_dir / file_name
-                if source.is_file():
-                    shutil.copy2(source, staging_path / file_name)
+    try:
+        with tempfile.TemporaryDirectory(dir=staging_parent, prefix=".hf_export_") as staging:
+            staging_path = Path(staging)
+            remaining_shards = dict(split.filename_to_tensors)
+            pending: dict[str, np.ndarray] = {}
+            seen: set[str] = set()
+            for name, array in parameters:
+                if name not in layout:
+                    raise NotImplementedError(f"{name}: no HF tensor to write it to, and the export would drop it")
+                if name in seen:
+                    raise RuntimeError(f"{name}: given twice")
+                seen.add(name)
+                for hf_name, value in split_hf_tensors(array, layout[name]).items():
+                    pending[hf_name] = value.astype(written, copy=False)
+                    del value
+                del array
+                # Flush every shard whose tensors are all in, even if parameters arrive out of layout order.
+                ready = [fn for fn, names in remaining_shards.items() if all(tensor in pending for tensor in names)]
+                for filename in ready:
+                    names = remaining_shards.pop(filename)
+                    tensors = {tensor: pending.pop(tensor) for tensor in names}
+                    save_file(tensors, str(staging_path / filename), metadata={"format": "pt"})
+                    del tensors
+            if missing := sorted(set(layout) - seen):
+                raise RuntimeError(f"no values were given for {missing}")
+            if remaining_shards or pending:
+                raise RuntimeError(
+                    f"incomplete shard write: remaining shards={sorted(remaining_shards)}, pending={sorted(pending)}"
+                )
+            if split.is_sharded:
+                index = {
+                    "metadata": {
+                        "total_parameters": sum(int(np.prod(shape)) for shape in shapes.values()),
+                        **split.metadata,
+                    },
+                    "weight_map": split.tensor_to_filename,
+                }
+                (staging_path / WEIGHTS_INDEX_NAME).write_text(json.dumps(index, indent=2, sort_keys=True) + "\n")
+            if source_dir is not None:
+                for file_name in HF_CONFIG_FILES:
+                    source = source_dir / file_name
+                    if source.is_file():
+                        shutil.copy2(source, staging_path / file_name)
 
-        out_path.mkdir(parents=True, exist_ok=True)
-        staged_files = list(staging_path.iterdir())
-        new_names = {staged_file.name for staged_file in staged_files}
-        # A previous export's shards would be loaded alongside these.
-        stale = list(
-            dict.fromkeys(
-                [out_path / WEIGHTS_NAME, out_path / WEIGHTS_INDEX_NAME, *out_path.glob("model-*-of-*.safetensors")]
+            out_path.mkdir(parents=True, exist_ok=True)
+            staged_files = list(staging_path.iterdir())
+            new_names = {staged_file.name for staged_file in staged_files}
+            # A previous export's shards would be loaded alongside these.
+            stale = list(
+                dict.fromkeys(
+                    [out_path / WEIGHTS_NAME, out_path / WEIGHTS_INDEX_NAME, *out_path.glob("model-*-of-*.safetensors")]
+                )
             )
-        )
-        for candidate in [*(out_path / sf.name for sf in staged_files), *stale]:
-            if candidate.is_dir() and not candidate.is_symlink():
-                raise IsADirectoryError(f"cannot replace directory in out_dir with exported file: {candidate}")
-        backup_path = staging_path / ".backup"
-        backup_path.mkdir()
-        backed_up: list[tuple[Path, Path]] = []
-        installed: list[Path] = []
-        try:
-            for staged_file in staged_files:
-                target = out_path / staged_file.name
-                existed = target.exists() or target.is_symlink()
-                if existed:
-                    backup = backup_path / staged_file.name
-                    os.replace(target, backup)
-                    backed_up.append((backup, target))
-                os.replace(staged_file, target)
-                if not existed:
-                    installed.append(target)
-            for path in stale:
-                if path.name not in new_names and (path.exists() or path.is_symlink()):
-                    backup = backup_path / path.name
-                    os.replace(path, backup)
-                    backed_up.append((backup, path))
-        except BaseException:
-            for target in reversed(installed):
-                target.unlink(missing_ok=True)
-            for backup, target in reversed(backed_up):
-                os.replace(backup, target)
-            raise
+            for candidate in [*(out_path / sf.name for sf in staged_files), *stale]:
+                if candidate.is_dir() and not candidate.is_symlink():
+                    raise IsADirectoryError(f"cannot replace directory in out_dir with exported file: {candidate}")
+            backup_path = staging_path / ".backup"
+            backup_path.mkdir()
+            backed_up: list[tuple[Path, Path]] = []
+            installed: list[Path] = []
+            try:
+                for staged_file in staged_files:
+                    target = out_path / staged_file.name
+                    existed = target.exists() or target.is_symlink()
+                    if existed:
+                        backup = backup_path / staged_file.name
+                        os.replace(target, backup)
+                        backed_up.append((backup, target))
+                    os.replace(staged_file, target)
+                    if not existed:
+                        installed.append(target)
+                for path in stale:
+                    if path.name not in new_names and (path.exists() or path.is_symlink()):
+                        backup = backup_path / path.name
+                        os.replace(path, backup)
+                        backed_up.append((backup, path))
+            except BaseException:
+                for target in reversed(installed):
+                    target.unlink(missing_ok=True)
+                for backup, target in reversed(backed_up):
+                    os.replace(backup, target)
+                raise
+    except BaseException:
+        for parent in created_parents:
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+        raise
     return out_path
 
 
@@ -294,7 +313,7 @@ def export_hf_from_checkpoint(
         if key.startswith(MODEL_PREFIX) and entry.role == "param"
     }
     resolved_layout = layout(tuple(params)) if callable(layout) else layout
-    _refuse_unmapped(params, resolved_layout)
+    _refuse_unmapped(params, resolved_layout, caller="export_hf_from_checkpoint")
     if missing := sorted(set(resolved_layout) - set(params)):
         raise RuntimeError(f"the checkpoint has no parameters {missing}")
     for name, held in resolved_layout.items():
