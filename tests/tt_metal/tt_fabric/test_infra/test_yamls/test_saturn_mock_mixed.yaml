@@ -1,0 +1,104 @@
+# TODO(saturn-mock): temporary TT-sim-only kludge (tt_fabric_test_saturn_mock.hpp): mixed ops and backpressure on the Saturn router over mocked
+# modules of one Quasar TT-sim chip (fabric node = module; AllToAll, no forwarding). Not a real fabric; delete with the
+# saturn_mock mode. Run serially (TT-sim):
+#   TT_METAL_SIMULATOR=<ttsim>/quasar-v1.17.1/libttsim.so TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_DISABLE_SFPLOADMACRO=1 \
+#   TT_METAL_QUASAR_IP_VARIANT=saturn TT_METAL_HOME=$PWD ./build_Release/test/tt_metal/tt_fabric/test_infra/test_tt_fabric \
+#   --test_config <this file>
+#
+# A sender core runs its patterns round-robin, one packet each per turn, so every op type shares one sender DM's router
+# queue (ordered per DM). Each pattern is checked by its own receive config (the infra's receivers check each config
+# independently; cross-pattern ordering is covered by test_saturn_router_sim's WritesThenAtomicOrdering /
+# OrderingStress).
+
+Tests:
+  # Every op type from one sender DM, interleaved, to one peer and to a peer set.
+  - name: "SaturnMockMixedOpsOneSender"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column, Row]
+        num_modules: 4
+
+    senders:
+      - device: [0, 1]
+        patterns:
+          - {ftype: unicast, ntype: unicast_write, size: 4353, num_packets: 4, destination: {device: [0, 2]}}
+          - {ftype: unicast, ntype: inline_write, size: 4, num_packets: 8, destination: {device: [0, 2]}}
+          - {ftype: unicast, ntype: atomic_inc, size: 0, num_packets: 8, atomic_inc_val: 3, destination: {device: [0, 2]}}
+          - {ftype: unicast, ntype: fused_atomic_inc, size: 1000, num_packets: 6, destination: {device: [0, 2]}}
+          - {ftype: unicast, ntype: {type: unicast_scatter_write, chunks: 3}, size: 3000, num_packets: 4, destination: {device: [0, 2]}}
+          - {ftype: mcast, ntype: unicast_write, size: 256, num_packets: 6, destination: {hops: {E: 2}}}
+          - {ftype: mcast, ntype: fused_atomic_inc, size: 4352, num_packets: 3, destination: {hops: full_mcast}}
+          - {ftype: mcast, ntype: inline_write, size: 4, num_packets: 5, destination: {hops: {W: 1}}}
+
+  # Every module sends every op type to every other module, with the router common queue on and the mock DMA queues
+  # delayed by seeded random step counts (backpressure, queues skewed against each other).
+  - name: "SaturnMockMixedOpsAllToAllBackpressure"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column, Row]
+        num_modules: 4
+        common_queue: true
+        delay_max_steps: 256
+
+    senders:
+      - device: [0, 0]
+        patterns:
+          - {ftype: mcast, ntype: unicast_write, size: 4353, num_packets: 4, destination: {hops: full_mcast}}
+          - {ftype: mcast, ntype: fused_atomic_inc, size: 512, num_packets: 6, destination: {hops: full_mcast}}
+          - {ftype: unicast, ntype: inline_write, size: 4, num_packets: 6, destination: {device: [0, 3]}}
+      - device: [0, 1]
+        patterns:
+          - {ftype: mcast, ntype: {type: unicast_scatter_write, chunks: 4}, size: 2048, num_packets: 4, destination: {hops: full_mcast}}
+          - {ftype: unicast, ntype: atomic_inc, size: 0, num_packets: 12, destination: {device: [0, 0]}}
+      - device: [0, 2]
+        patterns:
+          - {ftype: unicast, ntype: unicast_write, size: 8704, num_packets: 3, destination: {device: [0, 1]}}
+          - {ftype: unicast, ntype: fused_atomic_inc, size: 4096, num_packets: 3, destination: {device: [0, 3]}}
+          - {ftype: mcast, ntype: atomic_inc, size: 0, num_packets: 8, destination: {hops: {E: 2}}}
+      - device: [0, 3]
+        patterns:
+          - {ftype: mcast, ntype: inline_write, size: 4, num_packets: 8, destination: {hops: full_mcast}}
+          - {ftype: unicast, ntype: unicast_write, size: 100, num_packets: 8, destination: {device: [0, 2]}}
+
+  # Same as the infra's "randomize" policy: ftype, ntype (write / atomic inc) and size picked per pattern.
+  - name: "SaturnMockRandomizedAllToAll"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column]
+        num_modules: 5
+        common_queue: true
+        delay_max_steps: 64
+    on_missing_param_policy: "randomize"
+    top_level_iterations: 2
+
+    defaults:
+      num_packets: 4
+
+    patterns:
+      - type: all_devices_uniform_pattern
+
+  # Long streams: many more packets than payload DFB entries, transaction ids and router inbound slots, so every
+  # credit / slot / id counter wraps many times.
+  - name: "SaturnMockLongStreams"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column, Row]
+        num_modules: 3
+        common_queue: true
+
+    senders:
+      - device: [0, 0]
+        patterns:
+          - {ftype: unicast, ntype: unicast_write, size: 64, num_packets: 300, destination: {device: [0, 1]}}
+          - {ftype: mcast, ntype: inline_write, size: 4, num_packets: 300, destination: {hops: full_mcast}}
+      - device: [0, 1]
+        patterns:
+          - {ftype: mcast, ntype: fused_atomic_inc, size: 48, num_packets: 300, destination: {hops: full_mcast}}
+      - device: [0, 2]
+        patterns:
+          - {ftype: unicast, ntype: atomic_inc, size: 0, num_packets: 500, destination: {device: [0, 0]}}
+          - {ftype: unicast, ntype: {type: unicast_scatter_write, chunks: 2}, size: 64, num_packets: 200, destination: {device: [0, 1]}}
