@@ -401,3 +401,139 @@
 | helper | kind | what was missing / hard | helper ns | raw ns | site |
 |---|---|---|---|---|---|
 | no helper covers this (eltwise binary / copy family, e.g. `add<>` / `eltwise_chain`) | capability | Hold's finish must reload an fp32 CB straight into a caller-owned DEST window (`copy_tile` from an `UnpackToDestFp32` CB), accumulate one or two more CBs into it (`add_tiles` with acc_to_dest against a zero tile), then pack bf16 at absolute slot offsets. `add<>` / `eltwise_chain` own their own DEST acquire/commit/release and their own CB waits/pops, so they cannot run on a window the caller fills and packs at given offsets. | — (no helper path) | 150,290 (end-chip policy with hold; same policy without hold, kb=16: 158,190) | `kernels/matmul_reduce_scatter_compute.cpp` `finish_from_hold` (~line 49) |
+
+## Perf 2 — fan-out perf tournament (round 2 of 2)
+- Date: 2026-12-10. No SUPPORTED change.
+- **Focus case.** Same as Perf 1: 640×2048×7168 (A bf16, W bf8b, HiFi2, sd −1, L = 2, Ring on a 1×4 FABRIC_2D_TORUS_XY).
+  That Ring cannot close on this LoudBox 2×4, so the headline is the same shape, dtypes, fidelity and links on the
+  only G = 4 group the box has, the Linear golden cell (`perf/p2/focus_nodeids.json`). The Ring path is checked on the
+  1×8 / 8×1 ring mock (`test_ring_mock.py` for correctness; `perf/p2/tools/mock_perf.py` for timing).
+  SOL 61.8 µs, bound by the matmul.
+- **Measured breakdown on the Perf 1 op** (eval/ccl_perf, 5 experiments, fastest / slowest µs; ablations
+  `TT_MRS_ABLATE` + `CCL_PERF_QUICK=1`; JSON in `perf/p2/base`, `perf/p2/abl_*`; zones of one profiled call in
+  `perf/p2/zones.txt`):
+
+  | Run | Fastest / slowest | Part alone − floor | Part SOL | Headroom |
+  |---|---|---|---|---|
+  | full | 147.49 / 151.71 | | 61.8 (op) | 85.7 |
+  | no_xfer (local work) | 107.70 / 120.65 | 98.9 | 61.8 matmul | 37.1 |
+  | no_xfer,no_read (matmul) | 79.12 / 100.55 | 70.3 | 61.8 | 8.5 |
+  | no_xfer,no_math (operand reads + multicast) | 92.93 / 107.50 | 84.1 | 40.1 dram | **44.0** |
+  | no_xfer,no_math,no_mcast (DRAM reads) | 73.80 / 78.69 | 65.0 | 40.1 | 24.9 |
+  | no_xfer,no_math,no_dram (multicast) | 35.84 / 46.22 | 27.0 | — | — |
+  | no_xfer,no_math,no_read (floor) | 8.81 / 10.03 | — | — | — |
+  | no_math,no_read (transport) | 114.19 / 119.86 | 105.4 | 68.8 (Linear, rated); Ring eth 34.4 | 36.6 vs rated |
+  | no_read / no_math | 123.26 / 123.26 | | | |
+
+  - **Overlap loss:** full − transport = 33.3 µs. Local work − operand path = 14.8 µs.
+  - **Transport:** the end chip's east link carries 3 blocks (6.9 MB) in 105 µs. That is 32.8 GB/s per link, the
+    rate the fabric examples measured for FABRIC_2D on 2 links (38.5 GB/s bare × 80–90%). So the transport sits at
+    the example's rate, and its headroom against the rated link is a fabric-config matter, which the op may not
+    change.
+  - **Zones** (one call):
+    - The end chips' first item waits for the whole CALL A slab: `rd_a_load` runs until about 29 µs. Item 0 reads
+      about 7.2 MB, with A read twice, once per half.
+    - The middle chips wait 57–73 µs per core on arrivals (`c_arr_wait`).
+    - The W-line senders are busy for 130–150 µs (`rd_w_load`).
+  - **Ranked:** (1) the operand path, where read and multicast run in series and A is read twice (44 µs); (2) the
+    exposed transport, i.e. the time to the first send on the end chips (33 µs); (3) the matmul (8.5 µs, at its
+    whole-tile floor, Refinement 4).
+- **Paper search** (`estimate.py`, phase "Perf 2"), A slab load:
+  - ce2139b3, current (20 half-column senders): read 12.8 + multicast 11.0 µs.
+  - 967420a3, shared (10 full-column senders): read 6.6 + multicast 19.6 µs.
+  - No paper win. It was floated anyway as the standing reuse-shared build-and-measure idea.
+  - Measured on silicon: current 34.5 + 12.6 µs (the read was 63% under-estimated), shared 10.5 + 5.7 µs (the
+    multicast was 243% over-estimated). **The estimate's order was wrong.** The shared multicast to 9 cores
+    measured faster than the 4-core one, while the model charges it as a long path.
+  - `estimate.py report`: the Perf 2 estimates are hand-written pairs, not a sweep; both candidates were built
+    and measured, and the measured best was the one ranked second on paper.
+  - The Perf 1 sweep 994fad21 is unchanged: predicted best = measured best, 0% slowdown.
+- **Not floated:**
+  - Transport packet size: a packet is already one core's piece (6 tiles, 12 KiB), and packets spanning two cores
+    measured NULL in Perf 1. The link already runs at the example's FABRIC_2D rate.
+  - The matmul: 8.5 µs of headroom, at its whole-tile floor.
+- **Portfolio and verdicts** (subagent dirs in `perf_experiments/`; each idea measured in its own copy of the op
+  with the harness):
+
+  | Idea | Kind | Verdict | Before → after (fastest / slowest, µs) | Domain / notes |
+  |---|---|---|---|---|
+  | `a_shared_halves`: one A sender per full rect column (A read once, multicast to both halves) | local DM, reuse-shared | **WIN** | full 147.51 / 151.71 → 139.62 / 142.67; no_xfer 107.69 → 99.14; operand 92.89 → 85.48; DRAM alone 73.80 → 61.68; multicast alone 35.78 → 30.57; 640×3072 215.79 → 202.22; ring mock 1×8 128.81 / 134.82 → 122.19 / 126.08 | Sender placements tried: Staggered index 0 (on the W sender's cell, best), index 5 141.47, middle y = 4 141.07, y = 0 140.98. |
+  | `w_mcast_brisc_noc1`: the writer (BRISC, NoC1) issues the W-line multicast of the rounds its reader (NCRISC, NoC0) read | local DM | **WIN** | full 147.54 / 151.65 → 144.21 / 148.85; operand 92.95 → 73.15 (multicast hidden behind the reads); no_xfer 107.69 → 106.08; ring mock 128.77 → 129.41 (flat); 640×3072, 2048² sd −2 win, STREAM flat | Smaller W rounds are slower (24-tile rounds 108.24 no_xfer), so it keeps one round per window. Dynamic-NoC mode is not used. |
+  | `end_chip_feed`: close the end chips' link idle time | OVERLAP | the briefed levers were REGRESSIONS; a side lever WON alone and went **NULL after graduation** | gate half 1 behind half 0 153.69 / 157.06; prefetch all of item 0's A 153.40 / 156.22 (both worse than 147.55). The side lever, an uneven core split between the two links (near link 54%), 147.55 / 151.69 → 144.93 / 149.85 alone | Item 0 is bandwidth-bound (7.2 MB at ~250 GB/s ≈ 31 µs), so reordering cannot help; only fewer bytes can, which `a_shared_halves` delivered. The far link finished about 10 µs after the near one. |
+
+- **Aggregation and graduation** (fastest / slowest µs, `eval.ccl_perf compare`, golden check on):
+  1. **`a_shared_halves`** (commit 60f5a6949df), 147.49 / 151.71 → **139.61 / 142.76**: win, −7.88 / −8.95.
+     - Host only: `_a_halves_match(plan, items)`. On each chip, both halves' A windows (LOAD bit, core_m, first A
+       row, per item and per M line) must be identical; the A-lines are then whole rect columns (`a_group = gy`).
+     - Not a guard around a measured set. Where the halves need different A rows, there is nothing to share, and
+       `Mcast` cannot group rows y and y + 5 into one line:
+       - sd −1 chunks that cut rows (e.g. 2048×2048×4096 sd −1);
+       - M_ON_Y plans (sd −2), whose A-lines are rows;
+       - A STREAM on Ring with per-piece rotation.
+
+       In those cases the half-column lines stay (inexpressible).
+  2. **`w_mcast_brisc_noc1`** stacked on (1): 139.61 / 142.76 → **134.62 / 138.81** with the experiment switch,
+     and **135.02 / 138.87** as the unified path: win, −4.59 / −3.89. That is more than its −3.3 alone, because
+     the A-shared senders now sit on the W senders' cells.
+     - Graduated as the ONE path: the `MRS_WMC` env switch, the `#if` branches and the reader's NCRISC
+       W-multicast path were deleted.
+     - The W `Mcast` is on NoC1, attached to reader and writer. A reader → writer round ring (CB 10) and two
+       semaphores (ready / freed) connect them.
+     - The writer's polling loop gained a non-blocking multicast cursor.
+     - New zone `rd_w_freed`.
+     - Fix at graduation: under the `no_mcast` ablation the reader waited on frees that never come (hang).
+       The wait is now skipped when nothing is posted (commit 2b78cb4e0b3).
+  3. **Link split (`end_chip_feed`, near link 54%): not graduated.** On top of (1) and (2) the near-link share
+     sweep gave:
+
+     | Near-link share | Fastest / slowest (µs) | Verdict |
+     |---|---|---|
+     | 0.54 | 134.65 / 138.73 | null, within noise |
+     | 0.53 | 136.59 / 140.32 | regression |
+     | 0.52 | 137.24 / 141.55 | regression |
+     | 0.56 | 145.50 / 148.60 | regression |
+
+     The idle near link it fixed was mostly the slower item 0, which (1) removed. A null on a cliff is not worth a
+     knob. The diff is kept in `perf_experiments/end_chip_feed/graduate.diff`.
+- **Whole op after Perf 2** (5 experiments, `compare` against the Perf 1 final, `perf/p1/combo` → `perf/p2/guard_after`):
+
+  | Case | Before | After | Verdict |
+  |---|---|---|---|
+  | **Focus stand-in 640×2048×7168 Linear** | 147.51 / 151.65 | **135.01 / 138.88** | win (−12.5 / −12.8, −8.5%) |
+  | 640×3072×7168 (loose) | 215.80 / 219.85 | 198.71 / 200.92 | win (−7.9%) |
+  | 2048×2048×4096 sd −2 (M_ON_Y: A sharing falls back, W hand-off applies) | 266.39 / 271.73 | 264.60 / 269.20 | win |
+  | 2560×8448×7168 STREAM | 1837.66 / 1897.46 | 1835.94 / 1925.23 | fastest flat; slowest +1.5% inside its 43.6 µs noise (this chip's stdev is 11–35 µs run to run, Perf 1) |
+  | Ring mock 1×8 / 8×1, focus shape, Ring L2 (the real target's path) | 128.81 / 134.82 | **119.58 / 124.84**, 119.57 / 124.79 | −7.2% |
+
+  Focus: **135.0 µs = 2.18× SOL, measured − SOL = 73.2 µs** (was 147.5: 2.39×, 85.7).
+- **Breakdown after** (fastest / slowest, `perf/p2/after_abl_*`):
+
+  | Run | Fastest / slowest (µs) | Note |
+  |---|---|---|
+  | local work | 96.56 / 108.65 | |
+  | matmul | 79.13 | |
+  | operand path | 64.03 / 74.86 | 55.2 above floor vs DRAM SOL 40.1 |
+  | DRAM reads | 61.70 / 67.51 | |
+  | multicast | 33.81 | |
+  | transport | 114.08 / 119.98 | unchanged |
+
+  Overlap loss: full − transport is now 20.9 µs (was 33.3).
+- **Golden:**
+  - test_golden in 4 shape chunks, all passing: 290 + 289 + 290 + 289 = all 1158 cells.
+  - test_ring_mock 72/72, test_regression 6/6 (bit-identical repeats), test_fabric_configs 24/24.
+  - A profiled call with `TT_MRS_ZONES=1` passes, and its zones cover the new path (`rd_w_freed`).
+- **Bottleneck now:**
+  - On the Linear stand-in: the end chip's link (transport alone 114 µs, at the FABRIC_2D example rate) plus about
+    21 µs to the first send.
+  - On the Ring target: the local work (96.6 µs) over the matmul (79.1). The operand path (64.0) is now below the
+    matmul, so what is left locally is their overlap (17.4 µs), i.e. W windows in flight against the matmul.
+
+  Next levers: deeper W windows (D_stream) now that the multicast is off NCRISC, and the end chip's item 0 bytes
+  (W first piece).
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| `McastArgs` sender pipe (`kernel_lib/mcast`) | capability | The pipe's `send()` blocks on the consumer-ready semaphore, and there is no non-blocking `ready()` / `try_send()`. A writer whose polling loop also lands arrivals and hands off pieces (which other chips wait on) cannot use it without stalling those duties, so the kernel peeks the positional CONSUMER_READY semaphore itself. There is also no "source released" query for a `CallerManaged` send, so a raw `ncrisc_noc_nonposted_writes_sent()` frees a slot. And the pipe has no split-sender form (one RISC reads and fills the source, another RISC multicasts it): the host must present the reader as a NoC1 kernel during `attach`, and the reader → writer round ring is hand-written. | 139,610 (reader-side read + blocking multicast) | 135,020 | `kernels/matmul_reduce_scatter_writer.cpp` W multicast cursor (~line 177); `kernels/matmul_reduce_scatter_reader.cpp` `read_window_post` (~line 129) |
+
+The Perf 1 row (the hold finish, `finish_from_hold`) still stands.

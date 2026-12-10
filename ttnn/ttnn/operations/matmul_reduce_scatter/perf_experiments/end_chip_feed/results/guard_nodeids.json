@@ -1,0 +1,4 @@
+[
+ "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op_loose[1x1x640x3072_3072x7168-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-1-topology=Linear-weight_dtype=BFLOAT8_B]",
+ "eval/golden_tests/matmul_reduce_scatter/test_golden.py::test_op[1x1x2048x2048_2048x4096-alignment=tile_aligned-cluster_axis=1-dtype=BFLOAT16-layout=TILE-num_links=2-scatter_dim=-2-topology=Linear-weight_dtype=BFLOAT8_B]"
+]

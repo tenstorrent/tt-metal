@@ -4583,7 +4583,30 @@
     "note": "pass_ns: one pass over the group's pages, first-request latency included (compare with a single-pass measurement). steady_ns_per_pass: per pass once repeated. Every estimate ranks schedules; none is a target."
    },
    "calculator": "8300e0e3443a9fb1",
-   "measurements": []
+   "measurements": [
+    {
+     "group": "a_read_cur",
+     "measured_ns": 34500.0,
+     "measured_at": "2026-12-10T16:30:00+00:00",
+     "recorded_utc": "2026-12-10T20:14:33.119584+00:00",
+     "estimate_ns": 12782.222222222223,
+     "error_pct": -62.95008051529791,
+     "frozen_first": true,
+     "verdict": "recorded: estimates rank schedules only; compare the measured candidates' order with the estimated order",
+     "note": ""
+    },
+    {
+     "group": "a_mcast_cur",
+     "measured_ns": 12600.0,
+     "measured_at": "2026-12-10T16:30:00+00:00",
+     "recorded_utc": "2026-12-10T20:14:33.193060+00:00",
+     "estimate_ns": 11035.972222222223,
+     "error_pct": -12.412918871252199,
+     "frozen_first": true,
+     "verdict": "recorded: estimates rank schedules only; compare the measured candidates' order with the estimated order",
+     "note": ""
+    }
+   ]
   },
   {
    "id": "967420a3",
@@ -4712,7 +4735,30 @@
     "note": "pass_ns: one pass over the group's pages, first-request latency included (compare with a single-pass measurement). steady_ns_per_pass: per pass once repeated. Every estimate ranks schedules; none is a target."
    },
    "calculator": "8300e0e3443a9fb1",
-   "measurements": []
+   "measurements": [
+    {
+     "group": "a_read_shared",
+     "measured_ns": 10500.0,
+     "measured_at": "2026-12-10T16:30:00+00:00",
+     "recorded_utc": "2026-12-10T20:14:33.266704+00:00",
+     "estimate_ns": 6560.0,
+     "error_pct": -37.523809523809526,
+     "frozen_first": true,
+     "verdict": "recorded: estimates rank schedules only; compare the measured candidates' order with the estimated order",
+     "note": ""
+    },
+    {
+     "group": "a_mcast_shared",
+     "measured_ns": 5700.0,
+     "measured_at": "2026-12-10T16:30:00+00:00",
+     "recorded_utc": "2026-12-10T20:14:33.341210+00:00",
+     "estimate_ns": 19573.00925925926,
+     "error_pct": 243.3861273554256,
+     "frozen_first": true,
+     "verdict": "recorded: estimates rank schedules only; compare the measured candidates' order with the estimated order",
+     "note": ""
+    }
+   ]
   }
  ]
 }

@@ -1,0 +1,112 @@
+--- ttnn/ttnn/operations/matmul_reduce_scatter/matmul_reduce_scatter_program_descriptor.py	2026-12-10 13:23:32.540035467 +0000
++++ ttnn/ttnn/operations/matmul_reduce_scatter/perf_experiments/end_chip_feed/grad/matmul_reduce_scatter_program_descriptor.py	2026-12-10 16:59:58.056965875 +0000
+@@ -151,6 +151,32 @@
+ END_POLICY = "first_send"
+
+
++# Port pair link split (end_chip_feed, Perf 2). The two links of a port pair do not drain at the same rate: on every
++# Line end chip of the 2x4 LoudBox the FAR link (its Ethernet core more NoC hops from the port cell; the port that
++# PORT_NOC swaps) finished its six units ~10 us (~10%) after the near one, so the near link idled at the end. With
++# L == 2 and exactly one far link in the pair, the near link serves a LINK_W_NEAR share of the cores (a Bresenham walk
++# in core order k, spread over the rectangle); otherwise (L != 2, both or neither far, not Blackhole) k % L as before.
++# Measured window: 0.53-0.54 win, 0.52 flat, 0.55 / 0.57 regress by 6-10 us (the near link's per-core pull rate
++# collapses with that pattern), so the value is not a free knob.
++LINK_W_NEAR = 0.54
++
++
++def _link_split(cores, L, far):
++    """{core k: link} of one port pair (one chip, one direction); `far` = its far link indices (the swapped ports)."""
++    w = float(_PLAN_OVERRIDES.get("link_w_near", LINK_W_NEAR))
++    if L != 2 or len(far) != 1 or w == 0.5:
++        return {c["k"]: c["k"] % L for c in cores}
++    near = 1 - next(iter(far))
++    out, n_near = {}, 0
++    for n, c in enumerate(sorted(cores, key=lambda c: c["k"])):
++        if n_near < round((n + 1) * w):
++            out[c["k"]] = near
++            n_near += 1
++        else:
++            out[c["k"]] = 1 - near
++    return out
++
++
+ def _end_policy(plan):
+     if _PLAN_OVERRIDES.get("end_policy", END_POLICY) != "first_send":
+         return {}
+@@ -894,7 +920,7 @@
+             pr, pc, r0, c0 = plan.pieces[h][ch]
+             piece_words += [pr | (pc << 16), r0 | (c0 << 16)]
+
+-    # matmul cores: index k (row-major in the rectangle) -> link k % L; (m_idx, n_idx) by orientation
++    # matmul cores: index k (row-major in the rectangle) -> link per port pair (_link_split); (m_idx, n_idx) by orientation
+     cores = []
+     for y in range(gy):
+         for x in range(rect_w):
+@@ -925,12 +951,15 @@
+         down = arrival_ordinals(items_by_pos[q][h], arr_bit)
+         return [(i, ch, down[(o, ch)]) for i, (o, ch, f) in enumerate(items_by_pos[p][h]) if f & out_bit]
+
+-    served = {}
+-    for d in (FWD, BWD):
+-        for l in range(L):
+-            served[(d, l)] = [c for c in cores if c["k"] % L == l and c["h"] in served_halves(d)]
+-    slot_of = {(d, l, c["k"]): j for (d, l), lst in served.items() for j, c in enumerate(lst)}
+-    followers = _arrival_groups(served, flush_group, L)
++    # per chip and direction: the link split depends on which link of the pair is far (_link_split)
++    link_of, served_cd = {}, {}
++    for coord in chip_pos:
++        for d in (FWD, BWD):
++            far = {l for l in range(L) if (coord, d, l) in swapped}
++            link_of[(coord, d)] = lo = _link_split(cores, L, far)
++            served_cd[(coord, d)] = {
++                (d, l): [c for c in cores if lo[c["k"]] == l and c["h"] in served_halves(d)] for l in range(L)
++            }
+
+     a_ct = list(ttnn.TensorAccessorArgs(a).get_compile_time_args())
+     w_ct = list(ttnn.TensorAccessorArgs(w).get_compile_time_args())
+@@ -1009,6 +1038,16 @@
+
+     for coord, (gi, p) in chip_pos.items():
+         program = ttnn.ProgramDescriptor()
++        served = {**served_cd[(coord, FWD)], **served_cd[(coord, BWD)]}
++        slot_of = {(d, l, c["k"]): j for (d, l), lst in served.items() for j, c in enumerate(lst)}
++        # arrival groups follow the UPSTREAM sender's walk: fwd arrivals come from the chip behind (its fwd port),
++        # bwd arrivals from the chip ahead (its bwd port)
++        followers = {}
++        for d, back in ((FWD, BWD), (BWD, FWD)):
++            q = neighbour(p, back)
++            if q is not None:
++                followers.update(_arrival_groups(served_cd[(groups[gi][q], d)], flush_group, L))
++        lk_f, lk_b = link_of[(coord, FWD)], link_of[(coord, BWD)]
+         # per-chip knobs (overlap_first_send): "end" / "mid" override dicts for the Line end / middle chips
+         is_end = schedule == LINE and p in (0, G - 1)
+         _ov = _PLAN_OVERRIDES.get("end" if is_end else "mid", _end_policy(plan) if is_end else {})
+@@ -1061,6 +1100,7 @@
+                 *ablate,
+                 _zones(),
+                 fin_c,
++                _PLAN_OVERRIDES.get("link_w_near", LINK_W_NEAR),
+                 sorted((d, l) for (c, d, l) in swapped if c == coord),
+             )
+         )
+@@ -1119,16 +1159,16 @@
+         ]
+         mm_rts = [ttnn.RuntimeArgs() for _ in range(3)]
+         for c in cores:
+-            pf = virt(port_cell(FWD, c["k"] % L))
+-            pb = virt(port_cell(BWD, c["k"] % L))
++            pf = virt(port_cell(FWD, lk_f[c["k"]]))
++            pb = virt(port_cell(BWD, lk_b[c["k"]]))
+             args = [
+                 c["m"],
+                 c["n"],
+                 c["h"],
+                 pf.x | (pf.y << 16),
+                 pb.x | (pb.y << 16),
+-                slot_of.get((FWD, c["k"] % L, c["k"]), 0) * MBOX_STRIDE,
+-                slot_of.get((BWD, c["k"] % L, c["k"]), 0) * MBOX_STRIDE,
++                slot_of.get((FWD, lk_f[c["k"]], c["k"]), 0) * MBOX_STRIDE,
++                slot_of.get((BWD, lk_b[c["k"]], c["k"]), 0) * MBOX_STRIDE,
+             ]
+             f_fwd = [virt((f["x"], f["y"])) for f in followers.get((FWD, c["k"]), [])]
+             f_bwd = [virt((f["x"], f["y"])) for f in followers.get((BWD, c["k"]), [])]
