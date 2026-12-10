@@ -303,6 +303,18 @@ static std::vector<uint32_t> fixed_slice_starts(uint32_t extent, uint32_t slice)
     return starts;
 }
 
+void Op2DSliceConfig::validate() const {
+    TT_FATAL(
+        (slice_height > 0) == (slice_width > 0),
+        "Fixed 2D DRAM slices need both slice_height and slice_width, got {} and {}",
+        slice_height,
+        slice_width);
+    TT_FATAL(
+        slice_width % tt::constants::TILE_HEIGHT == 0,
+        "The width of fixed 2D DRAM slices ({}) must be whole tiles",
+        slice_width);
+}
+
 static void run_fixed_sliced_op(
     const ttnn::Tensor& input_tensor,
     std::vector<OpSliceAttr::RefTensor>& output_tensors,
@@ -315,10 +327,6 @@ static void run_fixed_sliced_op(
         "Fixed 2D DRAM slices need a row-major interleaved input, got {} {}",
         input_tensor.layout(),
         input_tensor.memory_config());
-    TT_FATAL(
-        slice_config.slice_width % tt::constants::TILE_HEIGHT == 0,
-        "The width of fixed 2D DRAM slices ({}) must be whole tiles",
-        slice_config.slice_width);
     auto [batch_size, output_height, output_width, output_channels] =
         output_tensors[0].get().logical_shape().to_array_4D();
     const uint32_t input_channels = input_tensor.logical_shape()[-1];
@@ -461,12 +469,9 @@ void run_sliced_op(
     std::vector<OpSliceAttr::RefTensor>& output_tensors,
     OpSliceAttr* op_slice_attr,
     const std::optional<Op2DSliceConfig> dram_slice_config_) {
-    TT_FATAL(
-        !dram_slice_config_.has_value() ||
-            (dram_slice_config_->slice_height > 0) == (dram_slice_config_->slice_width > 0),
-        "Fixed 2D DRAM slices need both slice_height and slice_width, got {} and {}",
-        dram_slice_config_.has_value() ? dram_slice_config_->slice_height : 0,
-        dram_slice_config_.has_value() ? dram_slice_config_->slice_width : 0);
+    if (dram_slice_config_.has_value()) {
+        dram_slice_config_->validate();
+    }
     if (dram_slice_config_.has_value() && dram_slice_config_->is_fixed()) {
         run_fixed_sliced_op(input_tensor, output_tensors, op_slice_attr, dram_slice_config_.value());
         return;
