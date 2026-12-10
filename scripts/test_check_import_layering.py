@@ -768,6 +768,94 @@ def test_break_keeps_the_loader_from_before_a_later_rebind():
     )
 
 
+def test_while_keeps_a_loader_when_the_body_may_not_run():
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        while enabled:
+            load = fallback
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        while enabled:
+            if stop:
+                break
+            load = fallback
+        else:
+            load = fallback
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        while enabled:
+            load = fallback
+            break
+        else:
+            load = fallback
+        load("models")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        while enabled:
+            load = fallback
+            break
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        while enabled:
+            pass
+        else:
+            load = fallback
+        load("models")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        for item in items:
+            while ready:
+                break
+        else:
+            load = fallback
+        load("models")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+
+
 def test_try_success_keeps_a_loader_the_handler_replaces():
     assert (
         statements(
@@ -895,6 +983,95 @@ def test_finally_sees_the_loader_when_an_earlier_statement_raises():
         finally:
             def fetch():
                 return load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+
+
+def test_finally_sees_a_loader_bound_before_a_handler_raises():
+    assert (
+        statements(
+            """
+        load = fallback
+        try:
+            risky()
+        except Exception:
+            from importlib import import_module as load
+            helper()
+            load = fallback
+        finally:
+            load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        load = fallback
+        try:
+            risky()
+        except Exception:
+            from importlib import import_module as load
+            helper()
+            load = fallback
+        finally:
+            sent = load
+        sent("models")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+    assert (
+        statements(
+            """
+        load = fallback
+        try:
+            risky()
+        except Exception:
+            helper()
+        finally:
+            load("models")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+
+
+def test_nested_finally_skips_a_second_visit_when_bindings_match():
+    source = "pass"
+    for _level in range(12):
+        source = "try:\n    pass\nfinally:\n" + textwrap.indent(source, "    ")
+    tree = ast.parse(source)
+
+    class CountingCollector(chk._ImportCollector):
+        def __init__(self):
+            super().__init__(_TTNN)
+            self.passes = 0
+
+        def visit_Pass(self, node):
+            self.passes += 1
+
+    collector = CountingCollector()
+    collector.visit(tree)
+    assert collector.passes == 13
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        try:
+            risky()
+            load = fallback
+        finally:
+            try:
+                pass
+            finally:
+                load("models")
         """,
             _TTNN,
         )

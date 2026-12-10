@@ -335,6 +335,8 @@ class _ImportCollector(ast.NodeVisitor):
         self._anchor = None
         # Break snapshots for the loop being visited. None means this statement is outside a loop.
         self._break_states = None
+        # States before each handler statement. None means this statement is outside a handler.
+        self._handler_checkpoints = None
         self._record_seen = True
         # While set, finally is checked again with uncaught bindings and does not record a second history.
         self._widen_deferred = False
@@ -397,6 +399,16 @@ class _ImportCollector(ast.NodeVisitor):
             current.clear()
             for item, names in saved.items():
                 current[item] = dict(names)
+
+    def _same_state(self, left, right):
+        left_scopes, left_frames = left
+        right_scopes, right_frames = right
+        if len(left_scopes) != len(right_scopes) or len(left_frames) != len(right_frames):
+            return False
+        for (_, left_kinds), (_, right_kinds) in zip(left_scopes, right_scopes):
+            if left_kinds != right_kinds:
+                return False
+        return left_frames == right_frames
 
     def _merge_branches(self, scope, incoming, body, orelse):
         names = set()
@@ -669,6 +681,21 @@ class _ImportCollector(ast.NodeVisitor):
         if self._break_states is not None:
             self._break_states.append(self._snapshot_state())
 
+    def _finish_loop(self, scope, incoming, breaks, orelse):
+        ran = self._snapshot_state()
+        # Zero iterations leave the incoming bindings unchanged, so a later call can still use the loader.
+        self._merge_branches(scope, incoming, ran, incoming)
+        if orelse and not breaks:
+            for statement in orelse:
+                self.visit(statement)
+            return
+        if orelse:
+            for statement in orelse:
+                self.visit(statement)
+        if breaks:
+            # A break keeps the bindings from that point and skips the else clause.
+            self._collapse(scope, [self._snapshot_state(), *breaks])
+
     def visit_For(self, node):
         self.visit(node.iter)
         scope = self.scope
@@ -677,28 +704,17 @@ class _ImportCollector(ast.NodeVisitor):
             self._bind(name, "")
         self.visit(node.target)
         breaks = self._collect_breaks(node.body)
-        ran = self._snapshot_state()
-        # Zero iterations leave the target unchanged, so a later call can still use the loader.
-        self._merge_branches(scope, incoming, ran, incoming)
-        if node.orelse and not breaks:
-            for statement in node.orelse:
-                self.visit(statement)
-            return
-        if node.orelse:
-            for statement in node.orelse:
-                self.visit(statement)
-        if breaks:
-            # A break keeps the bindings from that point and skips the else clause.
-            self._collapse(scope, [self._snapshot_state(), *breaks])
+        self._finish_loop(scope, incoming, breaks, node.orelse)
 
     visit_AsyncFor = visit_For
 
     def visit_While(self, node):
         self.visit(node.test)
+        scope = self.scope
+        incoming = self._snapshot_state()
         # A break in the body exits this loop. A break in else exits the enclosing loop.
-        self._collect_breaks(node.body)
-        for statement in node.orelse:
-            self.visit(statement)
+        breaks = self._collect_breaks(node.body)
+        self._finish_loop(scope, incoming, breaks, node.orelse)
 
     def visit_With(self, node):
         for item in node.items:
@@ -730,19 +746,25 @@ class _ImportCollector(ast.NodeVisitor):
             self.visit(statement)
         success = self._snapshot_state()
         handler_states = []
+        handler_checkpoints = []
         if node.handlers and checkpoints:
             # A handler runs only when some statement raises, before that statement binds.
             self._collapse(scope, checkpoints)
             entry = self._snapshot_state()
-            for handler in node.handlers:
-                self._restore_state(entry)
-                self.visit(handler)
-                handler_states.append(self._snapshot_state())
+            saved_checkpoints = self._handler_checkpoints
+            self._handler_checkpoints = handler_checkpoints
+            try:
+                for handler in node.handlers:
+                    self._restore_state(entry)
+                    self.visit(handler)
+                    handler_states.append(self._snapshot_state())
+            finally:
+                self._handler_checkpoints = saved_checkpoints
         self._collapse(scope, [success, *handler_states])
         if not node.finalbody:
             return
         # An uncaught raise still runs finally, then propagates past the try.
-        exceptional = [*checkpoints, *else_checkpoints]
+        exceptional = [*checkpoints, *else_checkpoints, *handler_checkpoints]
         if not exceptional:
             for statement in node.finalbody:
                 self.visit(statement)
@@ -760,8 +782,10 @@ class _ImportCollector(ast.NodeVisitor):
             self._collapse(scope, exceptional)
             exceptional_state = self._snapshot_state()
             self._merge_branches(scope, continuing, continuing, exceptional_state)
-            for statement in node.finalbody:
-                self.visit(statement)
+            # Skip the second visit when uncaught bindings match the ones already checked.
+            if not self._same_state(self._snapshot_state(), continuing):
+                for statement in node.finalbody:
+                    self.visit(statement)
         finally:
             self._record_seen = saved_record
             self._widen_deferred = saved_widen
@@ -774,6 +798,9 @@ class _ImportCollector(ast.NodeVisitor):
             self.visit(node.type)
         self._bind(node.name, "")
         for statement in node.body:
+            # A later statement can raise and still enter finally with this binding.
+            if self._handler_checkpoints is not None:
+                self._handler_checkpoints.append(self._snapshot_state())
             self.visit(statement)
 
     def visit_NamedExpr(self, node):
