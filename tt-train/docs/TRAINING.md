@@ -281,7 +281,7 @@ registered from its plug-in (see [Plug-ins](#plug-ins)):
 1. **The model** on ttml modules: per-projection LoRA on fused layers (so adapters map to HF names), tensor-parallel
    layers if it splits, blocks `fully_shard` can wrap, and `runner_type` support.
 2. **Its HF translation**: `ttml.models.register_hf_model("<model_type>", HfArchitecture(config, model, layout, load,
-   check_tensor_parallel))`. The layout, each parameter's HF tensors (`ttml.models.hf.HfTensors`) in the row order the
+   check_tensor_parallel))`. The layout, each parameter's HF tensors (`ttml.models.hf_layout.HfTensors`) in the row order the
    model holds them, is the one table the load, the HF and PEFT exports and the dcp layout read: it is what makes a
    trained model servable. Llama's (`ttml.models.llama.hf_layout`) and Qwen3's are examples. A second implementation
    of an architecture ttml has (a faster Llama, say) registers under its own name, and `transformer_config.model_type`
