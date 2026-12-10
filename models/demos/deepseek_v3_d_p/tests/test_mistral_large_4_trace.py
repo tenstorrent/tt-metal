@@ -23,9 +23,10 @@ trace is the adapter's (``test_prefill_trace_default``, PREFILL_TRACE_DIR overri
   the block's routing rows. The trace recomputed its routing from the gate weight in fp32 (REPORT.md), so near-equal
   expert scores can differ.
 
-Bars: one set per layer family (``FAMILY_BARS``, ``_family``) as the shared long-context ``AcceptanceBar``s: PCC,
-overlap and agreement (structural), NRMSE (precision) and the fitted gain (scale), each from the family's worst clean
-value with headroom. The owner sets the accuracy bars; these are regression bars.
+Bars: one set per layer family (``FAMILY_BARS``, ``_family``), through the shared ``measure_accuracy`` (PCC, the
+structural gate, and NRMSE, the precision gate) and the fitted gain <device, trace> / <trace, trace>, which sees a
+uniform scale PCC cannot. Selection overlap and expert agreement are structural gates of their own. The
+owner sets the accuracy bars; these are regression bars.
 
 Rows: one layer per item, ``layer`` over all 72 layers so the sweep extends as the cache fills. A row skips when its
 layer is not in the cache.
@@ -34,7 +35,7 @@ layer is not in the cache.
 from __future__ import annotations
 
 import os
-import time
+from dataclasses import dataclass, field
 
 import pytest
 import torch
@@ -42,8 +43,6 @@ from loguru import logger
 from ttnn.device import is_blackhole
 
 import ttnn
-from models.demos.common.prefill.long_context_accuracy.acceptance_bars import AcceptanceBar, check
-from models.demos.common.prefill.long_context_accuracy.windowed_errors import gain, nrmse, row_sums
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4.config import ML4Dims
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
 from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.blocks import (
@@ -52,6 +51,7 @@ from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.blocks i
     sp_tp_rows,
     topk_rows,
 )
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal, measure_accuracy
 from models.demos.deepseek_v3_d_p.tests.test_mistral_large_4_dense_lm_head import (
     _ML4_STAGE_4X4,
     ADAPTER,
@@ -60,7 +60,6 @@ from models.demos.deepseek_v3_d_p.tests.test_mistral_large_4_dense_lm_head impor
     NUM_LINKS,
     SP_AXIS,
     TP_AXIS,
-    _pcc,
     _trace,
     needs_checkpoint,
     needs_trace,
@@ -71,12 +70,7 @@ from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeM
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TtPrefillBlock
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_kvpe_cache, init_mla_kv_cache
-from models.demos.deepseek_v3_d_p.utils.test_utils import (
-    cache_half_pccs,
-    gather_cache_natural,
-    interleave_pe,
-    unrotate_cache_layer,
-)
+from models.demos.deepseek_v3_d_p.utils.test_utils import gather_cache_natural, interleave_pe, unrotate_cache_layer
 
 
 def selection_overlap(actual: torch.Tensor, expected: torch.Tensor, first_row: int) -> float:
@@ -104,89 +98,87 @@ CHUNK = 2560  # the 4x4 manifest's PREFILL_CHUNK_SIZE
 MAX_SEQ_LEN = 20480
 INDEX_TOPK = MistralLarge4Config.INDEX_TOPK
 
-# Acceptance bars per layer family (``_family``), checked with the shared long-context ``acceptance_bars.check`` (fail
-# closed: a non-finite or unmeasured metric fails). PCC, selection overlap and expert agreement are the structural
-# gates; NRMSE (precision) and the fitted gain <device, trace> / <trace, trace> (scale, which PCC cannot see) come from
-# the shared ``windowed_errors`` definitions. Each bar is its family's worst clean value over 7680 rows (5nmd.4.8
-# sweep of all 72 layers, bit-identical on repeat) with headroom: NRMSE x 1.1, PCC / overlap / agreement 10% of the
-# remaining 1 - value, gain the clean band +- 0.01; the worst value and its layer are beside each bar. A KV consumer's
-# relayed slot must equal its source's record exactly, and a NoPE layer caches a zero rotated key, as the trace does.
-# Detection: a uniform scale of the update by x0.95 / x1.05 on layer 35 moves its gain to 0.945 / 1.041; PCC does not
-# move. Reference self-noise (the CPU oracle against the same trace) is in the .2.20 work notes.
+
+@dataclass(frozen=True)
+class StreamBar:
+    """One stream's bars against the trace: PCC at least ``pcc``, NRMSE at most ``nrmse``, and the fitted gain within
+    ``gain_tolerance`` of 1. ``None`` leaves a metric ungated."""
+
+    pcc: float
+    nrmse: float | None = None
+    gain_tolerance: float | None = None
+
+
+# Bars per layer family (``_family``). Streams: the layer's update (output minus input), its output (PCC only: its
+# error is the update's), and the cache's latent and rotated key on a layer that owns its KV (rope on a RoPE layer).
+# Each bar is its family's worst clean value over 7680 rows, with the margin below, beside it. Every layer
+# of a family runs the same code path and only its weights differ; the clean values are bit-identical on repeat.
+# Margin: each error quantity (1 - PCC, NRMSE, |gain - 1|, 1 - overlap / agreement) of the family's worst layer times
+# 1.1, rounded up to two significant digits.
+# Detection: a uniform scale of L35's update by x0.97 / x1.03 leaves PCC and NRMSE inside the bars and moves the gain to
+# 0.963 / 1.027, outside 1 +- 0.012.
+# A KV consumer's relayed slot must equal its source's record, and a NoPE layer caches a zero rotated key, as the trace
+# does; both are exact.
 FAMILY_BARS = {
-    "dense": (
-        AcceptanceBar("update_pcc", "min", 0.9998),  # worst 0.999876 (L0)
-        AcceptanceBar("output_pcc", "min", 0.9999),  # worst 0.999918 (L0)
-        AcceptanceBar("update_nrmse", "max", 0.018),  # worst 0.0158 (L0)
-        AcceptanceBar("update_gain", "min", 0.991),  # lowest 1.0010 (L0)
-        AcceptanceBar("update_gain", "max", 1.012),  # highest 1.0010 (L0)
-        AcceptanceBar("latent_pcc", "min", 0.9999),  # worst 0.999970 (L0)
-        AcceptanceBar("latent_nrmse", "max", 0.009),  # worst 0.0081 (L0)
-        AcceptanceBar("latent_gain", "min", 0.987),  # lowest 0.9975 (L0)
-        AcceptanceBar("latent_gain", "max", 1.008),  # highest 0.9975 (L0)
-        AcceptanceBar("rope_pcc", "min", 0.9999),  # worst 0.999985 (L0)
-        AcceptanceBar("rope_nrmse", "max", 0.007),  # worst 0.0062 (L0)
-        AcceptanceBar("rope_gain", "min", 0.992),  # lowest 1.0027 (L0)
-        AcceptanceBar("rope_gain", "max", 1.013),  # highest 1.0027 (L0)
-        AcceptanceBar("selection_overlap", "min", 0.9827),  # worst 0.984278 (L0)
-    ),
-    "moe-rope-own-idx": (
-        AcceptanceBar("update_pcc", "min", 0.992),  # worst 0.992789 (L52)
-        AcceptanceBar("output_pcc", "min", 0.9991),  # worst 0.999267 (L68)
-        AcceptanceBar("update_nrmse", "max", 0.133),  # worst 0.1200 (L52)
-        AcceptanceBar("update_gain", "min", 0.968),  # lowest 0.9785 (L10)
-        AcceptanceBar("update_gain", "max", 1.029),  # highest 1.0186 (L13)
-        AcceptanceBar("latent_pcc", "min", 0.9999),  # worst 0.999912 (L10)
-        AcceptanceBar("latent_nrmse", "max", 0.015),  # worst 0.0136 (L10)
-        AcceptanceBar("latent_gain", "min", 0.983),  # lowest 0.9935 (L1)
-        AcceptanceBar("latent_gain", "max", 1.015),  # highest 1.0044 (L8)
-        AcceptanceBar("rope_pcc", "min", 0.9999),  # worst 0.999973 (L28)
-        AcceptanceBar("rope_nrmse", "max", 0.009),  # worst 0.0074 (L28)
-        AcceptanceBar("rope_gain", "min", 0.989),  # lowest 0.9993 (L2)
-        AcceptanceBar("rope_gain", "max", 1.013),  # highest 1.0022 (L52)
-        AcceptanceBar("selection_overlap", "min", 0.9326),  # worst 0.938797 (L10)
-        AcceptanceBar("expert_agreement", "min", 0.9836),  # worst 0.985091 (L44)
-    ),
-    "moe-nope-own-idx": (
-        AcceptanceBar("update_pcc", "min", 0.9939),  # worst 0.994519 (L15)
-        AcceptanceBar("output_pcc", "min", 0.9997),  # worst 0.999797 (L31)
-        AcceptanceBar("update_nrmse", "max", 0.116),  # worst 0.1046 (L15)
-        AcceptanceBar("update_gain", "min", 0.979),  # lowest 0.9894 (L15)
-        AcceptanceBar("update_gain", "max", 1.02),  # highest 1.0094 (L11)
-        AcceptanceBar("latent_pcc", "min", 0.9999),  # worst 0.999952 (L35)
-        AcceptanceBar("latent_nrmse", "max", 0.012),  # worst 0.0106 (L15)
-        AcceptanceBar("latent_gain", "min", 0.982),  # lowest 0.9927 (L15)
-        AcceptanceBar("latent_gain", "max", 1.009),  # highest 0.9985 (L7)
-        AcceptanceBar("nope_rope_max_abs", "max", 0.0),  # exactly 0 on every layer
-        AcceptanceBar("selection_overlap", "min", 0.9675),  # worst 0.970520 (L27)
-        AcceptanceBar("expert_agreement", "min", 0.9766),  # worst 0.978743 (L11)
-    ),
-    "moe-rope-shared-idx": (
-        AcceptanceBar("update_pcc", "min", 0.9932),  # worst 0.993850 (L49)
-        AcceptanceBar("output_pcc", "min", 0.9987),  # worst 0.998845 (L69)
-        AcceptanceBar("update_nrmse", "max", 0.123),  # worst 0.1111 (L49)
-        AcceptanceBar("update_gain", "min", 0.958),  # lowest 0.9681 (L26)
-        AcceptanceBar("update_gain", "max", 1.015),  # highest 1.0045 (L29)
-        AcceptanceBar("latent_pcc", "min", 0.9999),  # worst 0.999937 (L62)
-        AcceptanceBar("latent_nrmse", "max", 0.014),  # worst 0.0120 (L61)
-        AcceptanceBar("latent_gain", "min", 0.985),  # lowest 0.9960 (L61)
-        AcceptanceBar("latent_gain", "max", 1.01),  # highest 0.9992 (L38)
-        AcceptanceBar("rope_pcc", "min", 0.9999),  # worst 0.999972 (L22)
-        AcceptanceBar("rope_nrmse", "max", 0.009),  # worst 0.0076 (L29)
-        AcceptanceBar("rope_gain", "min", 0.991),  # lowest 1.0010 (L18)
-        AcceptanceBar("rope_gain", "max", 1.013),  # highest 1.0024 (L58)
-        AcceptanceBar("expert_agreement", "min", 0.9795),  # worst 0.981380 (L29)
-    ),
-    "kv-consumer": (
-        AcceptanceBar("update_pcc", "min", 0.9925),  # worst 0.993235 (L67)
-        AcceptanceBar("output_pcc", "min", 0.9989),  # worst 0.999049 (L71)
-        AcceptanceBar("update_nrmse", "max", 0.128),  # worst 0.1163 (L67)
-        AcceptanceBar("update_gain", "min", 0.971),  # lowest 0.9815 (L71)
-        AcceptanceBar("update_gain", "max", 1.01),  # highest 0.9992 (L51)
-        AcceptanceBar("relayed_kv_max_abs", "max", 0.0),  # exactly 0 on every layer
-        AcceptanceBar("selection_overlap", "min", 0.9532),  # worst 0.957498 (L71)
-        AcceptanceBar("expert_agreement", "min", 0.9869),  # worst 0.988118 (L39)
-    ),
+    "dense": {
+        "update": StreamBar(
+            pcc=0.99986, nrmse=0.018, gain_tolerance=0.0012
+        ),  # worst PCC 0.999876 (L0), NRMSE 0.0158 (L0), gain 1.0010 (L0) .. 1.0010 (L0)
+        "latent": StreamBar(
+            pcc=0.999967, nrmse=0.009, gain_tolerance=0.0028
+        ),  # worst PCC 0.999970 (L0), NRMSE 0.0081 (L0), gain 0.9975 (L0) .. 0.9975 (L0)
+        "rope": StreamBar(
+            pcc=0.999983, nrmse=0.0068, gain_tolerance=0.003
+        ),  # worst PCC 0.999985 (L0), NRMSE 0.0062 (L0), gain 1.0027 (L0) .. 1.0027 (L0)
+        "output": StreamBar(pcc=0.999909),  # worst 0.999918 (L0)
+        "selection_overlap": 0.982,  # worst 0.984278 (L0)
+    },
+    "moe-rope-own-idx": {
+        "update": StreamBar(
+            pcc=0.992, nrmse=0.14, gain_tolerance=0.024
+        ),  # worst PCC 0.992789 (L52), NRMSE 0.1200 (L52), gain 0.9785 (L10) .. 1.0186 (L13)
+        "latent": StreamBar(
+            pcc=0.999903, nrmse=0.015, gain_tolerance=0.0072
+        ),  # worst PCC 0.999912 (L10), NRMSE 0.0136 (L10), gain 0.9935 (L1) .. 1.0044 (L8)
+        "rope": StreamBar(
+            pcc=0.99997, nrmse=0.0082, gain_tolerance=0.0025
+        ),  # worst PCC 0.999973 (L28), NRMSE 0.0074 (L28), gain 0.9993 (L2) .. 1.0022 (L52)
+        "output": StreamBar(pcc=0.99919),  # worst 0.999267 (L68)
+        "selection_overlap": 0.932,  # worst 0.938797 (L10)
+        "expert_agreement": 0.983,  # worst 0.985091 (L44)
+    },
+    "moe-nope-own-idx": {
+        "update": StreamBar(
+            pcc=0.9939, nrmse=0.12, gain_tolerance=0.012
+        ),  # worst PCC 0.994519 (L15), NRMSE 0.1046 (L15), gain 0.9894 (L15) .. 1.0094 (L11)
+        "latent": StreamBar(
+            pcc=0.999947, nrmse=0.012, gain_tolerance=0.0081
+        ),  # worst PCC 0.999952 (L35), NRMSE 0.0106 (L15), gain 0.9927 (L15) .. 0.9985 (L7)
+        "output": StreamBar(pcc=0.99977),  # worst 0.999797 (L31)
+        "selection_overlap": 0.967,  # worst 0.970520 (L27)
+        "expert_agreement": 0.976,  # worst 0.978743 (L11)
+    },
+    "moe-rope-shared-idx": {
+        "update": StreamBar(
+            pcc=0.9932, nrmse=0.13, gain_tolerance=0.036
+        ),  # worst PCC 0.993850 (L49), NRMSE 0.1111 (L49), gain 0.9681 (L26) .. 1.0045 (L29)
+        "latent": StreamBar(
+            pcc=0.99993, nrmse=0.014, gain_tolerance=0.0045
+        ),  # worst PCC 0.999937 (L62), NRMSE 0.0120 (L61), gain 0.9960 (L61) .. 0.9992 (L38)
+        "rope": StreamBar(
+            pcc=0.999969, nrmse=0.0084, gain_tolerance=0.0027
+        ),  # worst PCC 0.999972 (L22), NRMSE 0.0076 (L29), gain 1.0010 (L18) .. 1.0024 (L58)
+        "output": StreamBar(pcc=0.9987),  # worst 0.998845 (L69)
+        "expert_agreement": 0.979,  # worst 0.981380 (L29)
+    },
+    "kv-consumer": {
+        "update": StreamBar(
+            pcc=0.9925, nrmse=0.13, gain_tolerance=0.021
+        ),  # worst PCC 0.993235 (L67), NRMSE 0.1163 (L67), gain 0.9815 (L71) .. 0.9992 (L51)
+        "output": StreamBar(pcc=0.99895),  # worst 0.999049 (L71)
+        "selection_overlap": 0.953,  # worst 0.957498 (L71)
+        "expert_agreement": 0.986,  # worst 0.988118 (L39)
+    },
 }
 
 
@@ -280,20 +272,23 @@ def _kv_rows(mesh_device, kvpe_cache, rows: int) -> torch.Tensor:
     return unrotate_cache_layer(gathered[0], blockcyclic_positions(stripes, CHUNK, gathered.shape[1]), rows)
 
 
-def _precision(name: str, expected: torch.Tensor, actual: torch.Tensor) -> dict:
-    """``name``'s NRMSE and fitted gain against the trace, the shared long-context definitions (windowed_errors):
-    the scale-sensitive side PCC cannot see."""
-    sums = row_sums(expected, actual)
-    return {f"{name}_nrmse": nrmse(sums), f"{name}_gain": gain(sums)}
-
-
 def _trace_selection(reader, layer: int, rows: slice) -> torch.Tensor:
     """The trace's selection in force on ``layer``: the last full indexer layer's, ``[rows, index_topk]``."""
     full = max(i for i in range(layer + 1) if DIMS.runs_indexer[i])
     return reader.get_dsa_topk_indices(full, rows=rows).long()
 
 
-def _run_layer(mesh_device, device_params, layer: int, chunks: int) -> dict:
+@dataclass
+class Measured:
+    """A layer's results against the trace: (trace, device) pairs gated by bars (``streams``) or exactly (``exact``),
+    and its selection and routing agreement (``scores``)."""
+
+    streams: dict[str, tuple[torch.Tensor, torch.Tensor]]
+    scores: dict[str, float] = field(default_factory=dict)
+    exact: dict[str, tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
+
+
+def _run_layer(mesh_device, device_params, layer: int, chunks: int) -> Measured:
     """Layer ``layer`` over the trace's first ``chunks`` chunks, teacher-forced; returns its streams vs the trace's."""
     tokens = chunks * CHUNK
     rows = slice(0, tokens)
@@ -305,14 +300,12 @@ def _run_layer(mesh_device, device_params, layer: int, chunks: int) -> dict:
         pytest.skip(f"layer {layer} is not in the weight cache {cache}")
     ADAPTER.set_lerope_alpha(CONFIG)
     runs_indexer, owns_kv, is_moe = DIMS.runs_indexer[layer], not DIMS.shares_kv(layer), DIMS.is_moe[layer]
-    t0 = time.perf_counter()
     layer_input = reader.get_decoder_input(layer, rows=rows).float()
     expected = reader.get_decoder_output(layer, rows=rows).float()
     trace_selection = _trace_selection(reader, layer, rows)
     # A consumer's slot is checked against its source's KV, which it is given.
     trace_kv = reader.get_kv(layer if owns_kv else DIMS.kv_source_layers[layer], rows=rows)
     trace_experts = reader.get_expert_ids(layer, rows=rows).long() if is_moe else None
-    logger.info(f"layer {layer}: trace streams read in {time.perf_counter() - t0:.1f}s ({tokens} rows)")
 
     topology = per_axis_topology(device_params["fabric_config"])
     block = TtPrefillBlock(
@@ -338,7 +331,6 @@ def _run_layer(mesh_device, device_params, layer: int, chunks: int) -> dict:
         tp_shard_kv=True,
         sparse_kv_cache_format=MlaKvCacheFormat.BF16_RM,
     )
-    logger.info(f"layer {layer}: block built in {time.perf_counter() - t0:.1f}s")
     rope_tensors = RotarySetup(CONFIG, mesh_device, sp_axis=SP_AXIS, is_balanced=False).get_rope_tensors_indexed(
         cache_seq_len_global=MAX_SEQ_LEN, chunk_size_global=CHUNK
     )
@@ -415,56 +407,70 @@ def _run_layer(mesh_device, device_params, layer: int, chunks: int) -> dict:
             )
         output[chunk_rows] = sp_tp_rows(mesh_device, out, SP_AXIS, CHUNK).float()
         ttnn.deallocate(out)
-        logger.info(f"layer {layer}: chunk {c} done ({time.perf_counter() - t0:.1f}s)")
     ttnn.synchronize_device(mesh_device)
 
-    measured = {
-        "update_pcc": _pcc(output - layer_input, expected - layer_input),
-        "output_pcc": _pcc(output, expected),
-        **_precision("update", expected - layer_input, output - layer_input),
-    }
-    kv = _kv_rows(mesh_device, kvpe_cache, tokens)
+    kv = _kv_rows(mesh_device, kvpe_cache, tokens).float()
     lora = CONFIG.kv_lora_rank
     trace_kv = trace_kv.float()
+    measured = Measured(
+        streams={"update": (expected - layer_input, output - layer_input), "output": (expected, output)}
+    )
     if not owns_kv:
-        relayed = torch.cat([trace_kv[:, :lora], interleave_pe(trace_kv[:, lora:])], dim=-1)
-        measured["relayed_kv_max_abs"] = (kv - relayed).abs().max().item()
+        measured.exact["relayed_kv"] = (torch.cat([trace_kv[:, :lora], interleave_pe(trace_kv[:, lora:])], dim=-1), kv)
     else:
-        # The trace's rotated key is in HF's half-split order, the cache's interleaved (cache_half_pccs' convention).
-        latent_pcc, rope_pcc = cache_half_pccs(trace_kv, kv, lora, pe_interleave=True)
-        measured["latent_pcc"] = latent_pcc
-        measured.update(_precision("latent", trace_kv[:, :lora], kv[:, :lora]))
+        # The trace's rotated key is in HF's half-split order, the cache's interleaved.
+        measured.streams["latent"] = (trace_kv[:, :lora], kv[:, :lora])
         if DIMS.rope_dim(layer):
-            measured["rope_pcc"] = rope_pcc
-            measured.update(_precision("rope", interleave_pe(trace_kv[:, lora:]), kv[:, lora:]))
+            measured.streams["rope"] = (interleave_pe(trace_kv[:, lora:]), kv[:, lora:])
         else:
-            measured["nope_rope_max_abs"] = kv[:, lora:].abs().max().item()
+            measured.exact["nope_rope"] = (torch.zeros_like(kv[:, lora:]), kv[:, lora:])
     if runs_indexer:
-        measured["selection_overlap"] = selection_overlap(selection, trace_selection, first_row=INDEX_TOPK)
+        measured.scores["selection_overlap"] = selection_overlap(selection, trace_selection, first_row=INDEX_TOPK)
     if is_moe:
-        measured["expert_agreement"] = expert_agreement(experts, trace_experts)
+        measured.scores["expert_agreement"] = expert_agreement(experts, trace_experts)
     ttnn.deallocate(kvpe_cache.storage)
     if index_kv_cache is not None:
         ttnn.deallocate(index_kv_cache)
-    logger.info(
-        f"layer {layer} vs trace ({tokens} rows, teacher-forced): "
-        + ", ".join(f"{k} {v:.6f}" for k, v in measured.items())
-        + f" ({time.perf_counter() - t0:.1f}s)"
-    )
     return measured
 
 
-def _check(layer: int, measured: dict) -> None:
-    failures = check([{"start": 0, "end": _CHUNKS * CHUNK, **measured}], FAMILY_BARS[_family(layer)])
-    assert not failures, f"layer {layer} ({_family(layer)}): " + "; ".join(failures)
+def _check(layer: int, measured: Measured) -> None:
+    """Gate ``layer``'s results on its family's bars: every metric measured and logged first, then one failure listing
+    every bar the layer breaks. A bar without a measurement, or a measurement without a bar, fails."""
+    family = _family(layer)
+    bars = FAMILY_BARS[family]
+    failures = [f"{name}: no measurement" for name in bars.keys() - measured.streams.keys() - measured.scores.keys()]
+    failures += [f"{name}: no bar" for name in (measured.streams.keys() | measured.scores.keys()) - bars.keys()]
+    report = []
+    for name, (want, got) in measured.streams.items():
+        bar = bars.get(name)
+        if bar is None:
+            continue
+        result = measure_accuracy(
+            want, got, name=name, pcc_threshold=bar.pcc, nrmse_threshold=bar.nrmse, gain_tolerance=bar.gain_tolerance
+        )
+        failures += result.failures
+        report.append(f"{name} PCC {result.pcc:.6f} NRMSE {result.nrmse:.4f} gain {result.gain:.4f}")
+    for name, value in measured.scores.items():
+        report.append(f"{name} {value:.6f}")
+        if name in bars and not value >= bars[name]:
+            failures.append(f"{name} {value:.6f} < {bars[name]}")
+    for name, (want, got) in measured.exact.items():
+        try:
+            assert_equal(want, got, name=name)
+        except AssertionError as error:
+            failures.append(str(error))
+    logger.info(f"layer {layer} ({family}) vs trace, {_CHUNKS * CHUNK} rows: " + ", ".join(report))
+    assert not failures, f"layer {layer} ({family}): " + "; ".join(failures)
 
 
 # Every layer over three chunks (the cross-chunk path through the caches).
 _CHUNKS = 3
-# The dev loop's layers (``-m "not slow"``): one layer per family of FAMILY_BARS, so every family's bars run. Dense 0; MoE RoPE with its own
-# indexer 1; MoE RoPE with the shared indexer 17; MoE NoPE with its own indexer 35, also the KV source; MoE NoPE KV
+# The dev loop's layers (``-m "not slow"``): one layer per family of FAMILY_BARS, so every family's
+# bars run. Dense 0; MoE RoPE with its own indexer 1; MoE RoPE with the shared indexer 17; MoE NoPE with its own indexer 35, also the KV source; MoE NoPE KV
 # consumer 71, also the last layer, whose output is what prefill hands to decode. Within a family the code path is the
-# same and only the weights differ, so the other layers are ``slow`` and run when the work is promoted or closed.
+# same and only the weights differ: the other layers are ``slow``, an on-demand diagnostic that locates a layer
+# (``-m slow`` or one layer id), not a gate.
 _DEV_LOOP_LAYERS = (0, 1, 17, 35, 71)
 _LAYERS = [
     pytest.param(layer, marks=() if layer in _DEV_LOOP_LAYERS else pytest.mark.slow, id=f"L{layer}-chunks{_CHUNKS}")
