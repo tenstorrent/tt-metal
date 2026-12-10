@@ -367,7 +367,7 @@ bool run_dm(distributed::MeshDevice& mesh_device, const OneToAllConfig& test_con
     auto target_devices = distributed::MeshCoordinateRange(distributed::MeshCoordinate(coord_data));
     mesh_workload.add_program(target_devices, std::move(program));
 
-    auto& cq = mesh_device.mesh_command_queue();
+    auto& cq = mesh_device.mesh_command_queue(0);
     distributed::EnqueueMeshWorkload(cq, mesh_workload, false);
     Finish(cq);
 
@@ -461,6 +461,7 @@ void packet_sizes_test(
 
     bool use_semaphore = false,
     uint32_t max_pages_override_factor = 1) {
+    sub_grid_size = unit_tests::dm::fit_grid_size(mesh_device, sub_start_core_coord, sub_grid_size);
     // Parameters
     NOC noc_id = NOC::NOC_0;
     auto [bytes_per_page, max_bytes_reservable, max_pages_reservable] =

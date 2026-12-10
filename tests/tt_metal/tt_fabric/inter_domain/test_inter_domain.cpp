@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <compare>
 #include <cstddef>
@@ -13,6 +14,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <ranges>
@@ -20,6 +23,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -32,10 +36,10 @@
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <internal/fabric/inter_domain.hpp>
-#include <tt-metalium/experimental/fabric/fabric_telemetry_reader.hpp>
+#include "tt_metal/fabric/fabric_telemetry_reader.hpp"
 
 #include <internal/cluster.hpp>
 #include <tt_stl/assert.hpp>
@@ -46,6 +50,7 @@
 #include "llrt/rtoptions.hpp"
 #include "llrt/tt_cluster.hpp"
 #include "tt_metal/fabric/builder/fabric_stream_assignment.hpp"
+#include "tt_metal/fabric/erisc_datamover_builder.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_interface.hpp"
@@ -275,6 +280,126 @@ LinkPacketMap measure_vc2_link_packets(
     return measured;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Routing plane mismatch, scenario 1 (#65596): the domain routes on more planes than it has live links to the peer.
+// TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES (the same on both sides) takes those planes' links down: their routers stay
+// and relay into a live link's router on the same side. Every routed port, live or relaying, carries a worker's
+// traffic (into the port's router) and traffic from another chip of the domain on the port's plane (through the
+// domain's router on that plane, into the port's router); every byte must land at the peer domain.
+// ---------------------------------------------------------------------------------------------------------------------
+
+// More than a channel has slots, so every ring wraps; and prime, so no ring's slot count divides it: a stream ends
+// mid-ring, and the next round (after a disconnect and reconnect) starts where it ended. A loop that carries on across
+// reconnects (the receive relay's, scenario 4) must pick up there, not at its first slot.
+constexpr uint32_t kRelayPackets = 31;
+// small packets so a Galaxy half's ports (34 routed, three streams each) fit one core's L1 per receiving chip
+constexpr uint32_t kRelayPacketSize = 256;
+constexpr uint32_t kRelayBytes = kRelayPackets * kRelayPacketSize;
+constexpr uint32_t kRelaySrcOffset = 4096;
+constexpr uint32_t kRelayDstOffset = kRelaySrcOffset + kRelayBytes;
+constexpr uint32_t kRelayMaxSlots = 120;
+
+// A routed port, as every rank of both domains sees it (all-gathered: no padding).
+struct RoutedPort {
+    uint64_t asic = 0;
+    uint64_t peer_asic = 0;
+    uint32_t chan = 0;
+    uint32_t peer_chan = 0;
+    uint32_t plane = 0;
+    uint32_t live = 1;
+    uint32_t owned = 1;  // its plane has a domain router (else an aux router: more links than planes)
+    int32_t split_owner = -1;  // an aux port: the chan of the same-side port owning a plane that splits onto it
+    InterDomainMetadata md;
+};
+static_assert(std::has_unique_object_representations_v<RoutedPort>);
+
+// One stream sent by itself into a domain, to see which plane its landing chip forwards it on (scenarios 2 and 3)
+struct Probe {
+    uint64_t from_asic = 0;  // the sending domain's port it leaves by
+    uint64_t to_asic = 0;
+    uint64_t landing_asic = 0;
+    uint32_t from_chan = 0;
+    uint32_t own_chan = 0;    // the landing chip's router toward to_asic on the plane it lands on (even chips stay)
+    uint32_t other_chan = 0;  // ... on the plane odd chips move to: the scatter partner's, or the split aux link's
+    uint32_t scatter = 1;     // scenario 2 (else 3)
+    uint32_t odd = 0;
+    uint32_t planner = 0;  // the world rank that planned it, and checks it
+};
+static_assert(std::has_unique_object_representations_v<Probe>);
+
+// One stream a side sends: to its peer's chip `to`, into slot `slot` there.
+struct Stream {
+    uint64_t to = 0;
+    uint32_t slot = 0;
+    uint32_t reserved = 0;
+};
+static_assert(std::has_unique_object_representations_v<Stream>);
+
+// A router's init postcode (EDMStatus) and inter-domain state, for a router that has not settled.
+void log_router(const InterDomainPort& port) {
+    auto& context = MetalContext::instance();
+    const auto& control_plane = context.get_control_plane();
+    const auto& config = control_plane.get_fabric_context().get_builder_context().get_fabric_router_config();
+    const ChipId chip = control_plane.get_physical_chip_id_from_fabric_node_id(port.node);
+    const tt_cxy_pair core(chip, context.get_cluster().get_virtual_eth_core_from_channel(chip, port.eth_chan));
+    uint32_t status = 0;
+    context.get_cluster().read_core(&status, sizeof(status), core, config.edm_status_address);
+    std::string semaphores;
+    for (size_t ch = 0; ch < builder_config::num_max_sender_channels; ++ch) {
+        uint32_t value = 0;
+        context.get_cluster().read_core(
+            &value, sizeof(value), core, config.sender_channels_connection_semaphore_address[ch]);
+        semaphores += " " + std::to_string(value);
+    }
+    log_warning(
+        tt::LogTest,
+        "{} chan {} plane {} ({}): state {}, edm status {:#x}, sender connection semaphores{}",
+        port.node,
+        int(port.eth_chan),
+        port.plane,
+        port.link_trained ? "live" : "relaying",
+        enchantum::to_string(get_inter_domain_state(port)),
+        status,
+        semaphores);
+}
+
+// Waits for every routed port's router to settle: DRAIN where its link is up, RELAY where it relays.
+bool wait_settled(const std::vector<InterDomainPort>& ports) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    auto settled = [](const InterDomainPort& p) {
+        return get_inter_domain_state(p) == (p.link_trained ? InterDomainState::DRAIN : InterDomainState::RELAY);
+    };
+    while (!std::all_of(ports.begin(), ports.end(), settled)) {
+        if (std::chrono::steady_clock::now() > deadline) {
+            for (const auto& p : ports) {
+                log_router(p);
+            }
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return true;
+}
+
+// domain + 1: no stream word is 0, the cleared receive buffer's value
+uint32_t relay_pattern(uint32_t domain, uint32_t slot, uint32_t round, uint32_t i) {
+    return ((domain + 1) << 24) ^ (slot << 16) ^ (round << 12) ^ (i * 0x9E3779B9u);
+}
+
+// One chip's fabric routers' packets sent over their links so far, by (asic, eth channel); empty without bandwidth
+// telemetry.
+std::map<std::pair<uint64_t, uint32_t>, uint64_t> packets_sent_by_asic(
+    const distributed::MeshDevice& mesh, uint64_t asic, FabricNodeId node) {
+    std::map<std::pair<uint64_t, uint32_t>, uint64_t> sent;
+    for (const auto& sample : read_fabric_telemetry(mesh, node)) {
+        if (sample.snapshot.dynamic_info &&
+            telemetry_stat_enabled(sample.snapshot.static_info.supported_stats, FabricTelemetryStatistic::Bandwidth)) {
+            sent[{asic, sample.channel_id}] = sample.snapshot.dynamic_info->tx_bandwidth.packets_sent;
+        }
+    }
+    return sent;
+}
+
 class AbortOnFatalFailure : public ::testing::EmptyTestEventListener {
 public:
     void OnTestPartResult(const ::testing::TestPartResult& result) override {
@@ -293,6 +418,7 @@ public:
 //     across its domain. A sending chip and cable at a time (Sanity), or all together (AllPairs).
 //   - Routes: from each exit chip to every chip of the other domain, all together, then the packets each router sent
 //     checked against VC2's routes over the domain's mesh.
+//   - RelayingPlanes: the routing plane mismatch scenarios (run_relaying_planes).
 class InterDomain : public ::testing::Test {
 protected:
     inline static ::testing::TestEventListener* abort_listener_ = nullptr;
@@ -354,7 +480,12 @@ protected:
         const char* fabric_env = std::getenv("TT_INTER_DOMAIN_FABRIC");
         const auto fabric = enchantum::cast<FabricConfig>(fabric_env ? fabric_env : "FABRIC_2D");
         ASSERT_TRUE(fabric.has_value()) << "unknown TT_INTER_DOMAIN_FABRIC " << (fabric_env ? fabric_env : "");
-        SetFabricConfig(*fabric);
+        // TT_INTER_DOMAIN_ROUTING_PLANES_<domain>: this domain routes on fewer planes than it has links
+        const auto routing_planes = env_u32(("TT_INTER_DOMAIN_ROUTING_PLANES_" + std::to_string(domain_)).c_str());
+        SetFabricConfig(
+            *fabric,
+            FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE,
+            routing_planes ? std::optional<uint8_t>(*routing_planes) : std::nullopt);
         mesh_ = distributed::MeshDevice::create(
             distributed::MeshDeviceConfig(distributed::SystemMesh::instance().shape()));
         my_mesh_ = *mesh_->get_fabric_node_id(distributed::MeshCoordinate(0, 0)).mesh_id;
@@ -405,11 +536,651 @@ protected:
                 ASSERT_NO_FATAL_FAILURE(verify_vc2_routes(round, expected, before));
             }
 
-            distributed::Finish(mesh_->mesh_command_queue());
+            distributed::Finish(mesh_->mesh_command_queue(0));
             world_->barrier();
 
             ASSERT_NO_FATAL_FAILURE(wait_outstanding(round, idle, timeout));
             disconnect_peer_domain(round);
+        }
+    }
+
+    // Routing plane mismatch (scenarios 1 to 4): every routed port, live or relaying, carries streams into the peer
+    // domain; the last round sends probes, one at a time, to see the plane each lands on.
+    void run_relaying_planes() {
+        const bool planes_down = !MetalContext::instance().rtoptions().get_fabric_inter_domain_down_planes().empty();
+        const bool fewer_planes = env_u32("TT_INTER_DOMAIN_ROUTING_PLANES_0").has_value() ||
+                                  env_u32("TT_INTER_DOMAIN_ROUTING_PLANES_1").has_value();
+        // TT_INTER_DOMAIN_AS_FOUND=1: the topology's own mismatches (a Galaxy's sides with more links than planes have
+        // aux routers with no knob set)
+        const bool as_found = env_u32("TT_INTER_DOMAIN_AS_FOUND").value_or(0) == 1;
+        if (!planes_down && !fewer_planes && !as_found) {
+            GTEST_SKIP() << "needs TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES, TT_INTER_DOMAIN_ROUTING_PLANES_<domain> "
+                            "or TT_INTER_DOMAIN_AS_FOUND=1";
+        }
+        discover_local_chips();
+        const int my_rank = *world_->rank();
+        const auto sub_sizes = world_->subcontext_sizes();
+        const auto& control_plane = MetalContext::instance().get_control_plane();
+        const auto& cluster = MetalContext::instance().get_cluster();
+        const uint32_t base = mesh_->allocator()->get_base_allocator_addr(HalMemType::L1);
+
+        // routed ports, in (asic, chan) order: a stream's slot is its port's index
+        std::vector<InterDomainPort> ports;
+        std::vector<RoutedPort> mine_routed;
+        for (const auto& port : get_inter_domain_ports(*mesh_)) {
+            if (port.has_router) {
+                ports.push_back(port);
+            }
+        }
+        std::sort(ports.begin(), ports.end(), [](const auto& a, const auto& b) {
+            return std::pair{get_inter_domain_port_asic(a), a.eth_chan} <
+                   std::pair{get_inter_domain_port_asic(b), b.eth_chan};
+        });
+        ASSERT_TRUE(wait_settled(ports)) << "a router did not reach DRAIN (live) or RELAY (relaying)";
+        size_t relaying = 0;
+        for (const auto& port : ports) {
+            mine_routed.push_back(RoutedPort{
+                .asic = get_inter_domain_port_asic(port),
+                .peer_asic = port.peer_asic,
+                .chan = port.eth_chan,
+                .peer_chan = port.peer_chan,
+                .plane = port.plane,
+                .live = port.link_trained,
+                .owned = port.owns_plane,
+                .split_owner = port.split_owner_chan ? static_cast<int32_t>(*port.split_owner_chan) : -1,
+                .md = get_inter_domain_metadata(port, domain_)});
+            EXPECT_EQ(
+                get_inter_domain_state(port), port.link_trained ? InterDomainState::DRAIN : InterDomainState::RELAY)
+                << port.node << " chan " << int(port.eth_chan);
+            relaying += !port.link_trained;
+        }
+        log_info(
+            tt::LogTest, "domain {} mesh {}: {} routed ports, {} relaying", domain_, my_mesh_, ports.size(), relaying);
+
+        std::vector<RxInfo> my_rx;
+        for (const auto& [asic, chip] : chips_) {
+            const auto core = cluster.get_virtual_coordinate_from_logical_coordinates(chip.id, kCore, CoreType::WORKER);
+            my_rx.push_back(RxInfo{
+                .asic = asic,
+                .x = static_cast<uint32_t>(core.x),
+                .y = static_cast<uint32_t>(core.y),
+                .addr = base + kRelayDstOffset,
+                .mesh = *chip.node.mesh_id,
+                .chip = chip.node.chip_id,
+                .reserved = 0});
+        }
+        // both domains' routed ports and receive cores, every process's (EXCHANGE_METADATA_HOST)
+        auto [domain_routed, peer_routed] = all_gather_by_domain<RoutedPort>(mine_routed);
+        const auto [domain_rx_all, peer_rx_all] = all_gather_by_domain<RxInfo>(my_rx);
+        RxMap rx, domain_rx, peer_rx;
+        for (const auto& r : my_rx) {
+            rx.emplace(r.asic, r);
+        }
+        for (const auto& r : domain_rx_all) {
+            domain_rx.emplace(r.asic, r);
+        }
+        for (const auto& r : peer_rx_all) {
+            peer_rx.emplace(r.asic, r);
+        }
+        const auto by_port = [](const RoutedPort& a, const RoutedPort& b) {
+            return std::pair{a.asic, a.chan} < std::pair{b.asic, b.chan};
+        };
+        std::sort(domain_routed.begin(), domain_routed.end(), by_port);
+        std::sort(peer_routed.begin(), peer_routed.end(), by_port);
+        // those of a domain's ports that lead into the other domain (not to a mesh of its own, or a chip in neither): a
+        // stream's slot is its port's index here, times three
+        auto into = [](const std::vector<RoutedPort>& routed, const RxMap& other_rx) {
+            std::vector<RoutedPort> v;
+            std::copy_if(routed.begin(), routed.end(), std::back_inserter(v), [&](const RoutedPort& p) {
+                return other_rx.contains(p.peer_asic);
+            });
+            return v;
+        };
+        const std::vector<RoutedPort> domain_slotted = into(domain_routed, peer_rx);
+        const std::vector<RoutedPort> peer_slotted = into(peer_routed, domain_rx);
+        ASSERT_LE(domain_slotted.size() * 3, kRelayMaxSlots);
+        ASSERT_LE(peer_slotted.size() * 3, kRelayMaxSlots);
+        // a plane down: a relaying router in either domain (a domain whose down links are past its chips' planes has no
+        // router on them, so none relays there)
+        if (planes_down) {
+            const auto relays = [](const std::vector<RoutedPort>& v) {
+                return std::any_of(v.begin(), v.end(), [](const RoutedPort& p) { return p.live == 0; });
+            };
+            ASSERT_TRUE(relays(domain_routed) || relays(peer_routed))
+                << "no relaying router in either domain: is a plane down?";
+        }
+        // this process's port i sends into slots slot_base[i] + 0..2 (where it leads into the peer domain)
+        std::vector<uint32_t> slot_base;
+        for (const auto& p : mine_routed) {
+            const auto it = std::find_if(domain_slotted.begin(), domain_slotted.end(), [&](const RoutedPort& q) {
+                return q.asic == p.asic && q.chan == p.chan;
+            });
+            slot_base.push_back(
+                it == domain_slotted.end() ? ~0u : 3 * static_cast<uint32_t>(it - domain_slotted.begin()));
+        }
+
+        // every live link, matched to its far end; both ends must agree it is live
+        std::vector<std::pair<InterDomainPort, RoutedPort>> cables;
+        for (size_t i = 0; i < ports.size(); ++i) {
+            const auto& p = mine_routed[i];
+            for (const auto& q : peer_routed) {
+                if (q.asic == p.peer_asic && q.chan == p.peer_chan && q.peer_asic == p.asic && q.peer_chan == p.chan) {
+                    ASSERT_EQ(q.live, p.live) << "the two ends of chan " << p.chan << " disagree on whether it is down";
+                    if (p.live != 0) {
+                        cables.emplace_back(ports[i], q);
+                    }
+                }
+            }
+        }
+        ASSERT_TRUE(!cables.empty() || ports.empty())
+            << "domain " << domain_ << " mesh " << my_mesh_ << ": routed ports but no live cable";
+        // connects and disconnects block on the far end: both domains take the links in one order, the lower domain's
+        // end's
+        std::sort(cables.begin(), cables.end(), [lower = domain_ < peer_domain_](const auto& a, const auto& b) {
+            const auto key = [lower](const std::pair<InterDomainPort, RoutedPort>& c) {
+                return lower ? std::pair{c.second.peer_asic, c.second.peer_chan}
+                             : std::pair{c.second.asic, c.second.chan};
+            };
+            return key(a) < key(b);
+        });
+
+        const uint32_t rounds = env_u32("TT_INTER_DOMAIN_ROUNDS").value_or(2);
+
+        // The last round sends probes, one at a time: a stream into the peer's chip other than the one it lands on.
+        // Only it is in flight, so the landing chip's routers toward its destination show the plane it took: even chips
+        // stay on the plane they land on, odd ones move to the scatter partner's plane (scenario 2, by chip; by
+        // address, both) or, split off by the peer, arrive on its aux link's plane (scenario 3). Each domain plans the
+        // probes into itself (it knows its routing); the peer sends them.
+        auto find_port = [](const std::vector<RoutedPort>& v, uint64_t asic, uint32_t chan) -> const RoutedPort* {
+            const auto it = std::find_if(
+                v.begin(), v.end(), [&](const RoutedPort& p) { return p.asic == asic && p.chan == chan; });
+            return it == v.end() ? nullptr : &*it;
+        };
+        std::vector<Probe> probes_into_me;
+        if (!MetalContext::instance().rtoptions().get_enable_fabric_telemetry()) {
+            log_warning(
+                tt::LogTest,
+                "no fabric telemetry (TT_METAL_FABRIC_TELEMETRY, on the domain's own links): the scatter check is "
+                "skipped");
+        } else {
+            // An arrival crosses the domain on VC2, which routes on the domain's own grid. Where that is the workload's
+            // one mesh, the workload's routing gives the landing chip's first hop; where the workload splits the domain
+            // into meshes, it does only toward a neighbor on both (the link between them is the first hop on either
+            // grid).
+            const auto& domain_grid = control_plane.get_fabric_context().get_inter_domain_mesh();
+            const bool one_grid = !domain_grid.translates();
+            // one even and one odd destination off the landing chip, where its first hop has both planes
+            auto plan = [&](const RoutedPort& from, uint64_t landing_asic, uint32_t own, uint32_t other, bool scatter) {
+                const auto& landing = chips_.at(landing_asic).node;
+                std::array<bool, 2> have{};
+                for (const auto& [to_asic, to_chip] : chips_) {
+                    const auto& to = to_chip.node;
+                    const bool odd = (to.chip_id & 1u) != 0;
+                    if (to_asic == landing_asic || have[odd]) {
+                        continue;
+                    }
+                    const auto out = control_plane.get_forwarding_direction(landing, to);
+                    if (!out) {
+                        continue;
+                    }
+                    if (!one_grid) {
+                        const auto next = control_plane.get_chip_neighbors(landing, *out);
+                        const auto it = next.find(to.mesh_id);
+                        if (it == next.end() ||
+                            std::find(it->second.begin(), it->second.end(), to.chip_id) == it->second.end() ||
+                            !domain_grid.direction(landing, to)) {
+                            continue;
+                        }
+                    }
+                    const auto chans = control_plane.get_active_fabric_eth_routing_planes_in_direction(landing, *out);
+                    if (chans.size() <= std::max(own, other)) {
+                        continue;
+                    }
+                    probes_into_me.push_back(Probe{
+                        .from_asic = from.asic,
+                        .to_asic = to_asic,
+                        .landing_asic = landing_asic,
+                        .from_chan = from.chan,
+                        .own_chan = chans[own],
+                        .other_chan = chans[other],
+                        .scatter = scatter,
+                        .odd = odd,
+                        .planner = static_cast<uint32_t>(my_rank)});
+                    have[odd] = true;
+                }
+            };
+            // scenario 2: a live link here whose side has a down one lands on its plane and scatters onto the down
+            // one's (the down planes in order relay into the live ones in order)
+            std::map<std::pair<uint64_t, uint64_t>, std::pair<std::vector<const RoutedPort*>, std::vector<uint32_t>>>
+                sides;
+            for (const auto& p : mine_routed) {
+                auto& [live, down] = sides[{p.asic, p.peer_asic}];
+                if (p.live != 0) {
+                    live.push_back(&p);
+                } else {
+                    down.push_back(p.plane);
+                }
+            }
+            for (auto& [side, planes] : sides) {
+                auto& [live, down] = planes;
+                std::sort(live.begin(), live.end(), [](const auto* a, const auto* b) { return a->plane < b->plane; });
+                std::sort(down.begin(), down.end());
+                for (size_t k = 0; k < std::min(live.size(), down.size()); ++k) {
+                    const auto* from = find_port(peer_routed, live[k]->peer_asic, live[k]->peer_chan);
+                    if (live[k]->owned != 0 && from != nullptr && from->live != 0) {
+                        plan(*from, live[k]->asic, live[k]->plane, down[k], true);
+                    }
+                }
+            }
+            // scenario 3: the peer's port owning a plane splits onto its aux link where that link's end here owns one
+            for (const auto& x : peer_routed) {
+                if (x.live == 0 || x.owned != 0 || x.split_owner < 0) {
+                    continue;
+                }
+                const auto* lx = find_port(mine_routed, x.peer_asic, x.peer_chan);
+                const auto* o = find_port(peer_routed, x.asic, static_cast<uint32_t>(x.split_owner));
+                const auto* lo = o != nullptr ? find_port(mine_routed, o->peer_asic, o->peer_chan) : nullptr;
+                if (lx != nullptr && lx->owned != 0 && o != nullptr && o->live != 0 && lo != nullptr &&
+                    lo->owned != 0 && lo->asic == lx->asic) {
+                    plan(*o, lx->asic, lo->plane, lx->plane, false);
+                }
+            }
+        }
+        // every process takes all the probes in one order: by planning rank, so those into domain 0 first. Each is
+        // checked by the process that planned it, and sent by the peer's process that has its port.
+        enum class Role { Check, Send, None };
+        std::vector<std::pair<Role, Probe>> probes;
+        const auto gathered_probes = all_gather_by_rank<Probe>(*world_, probes_into_me);
+        for (int r = 0; r < static_cast<int>(gathered_probes.size()); ++r) {
+            for (const auto& pr : gathered_probes[r]) {
+                Role role = Role::None;
+                if (r == my_rank) {
+                    role = Role::Check;
+                } else if (domain_of_rank(sub_sizes, r) == peer_domain_ && chips_.contains(pr.from_asic)) {
+                    role = Role::Send;
+                }
+                probes.emplace_back(role, pr);
+            }
+        }
+        log_info(
+            tt::LogTest,
+            "domain {} mesh {}: {} probes, {} into it",
+            domain_,
+            my_mesh_,
+            probes.size(),
+            probes_into_me.size());
+        auto send_probe = [&](const Probe& pr, uint32_t slot, uint32_t probe_round) {
+            const auto it = std::find_if(ports.begin(), ports.end(), [&](const InterDomainPort& port) {
+                return get_inter_domain_port_asic(port) == pr.from_asic && port.eth_chan == pr.from_chan;
+            });
+            ASSERT_NE(it, ports.end()) << "the peer planned a probe out of asic " << pr.from_asic << " chan "
+                                       << pr.from_chan << ", not a routed port here";
+            const auto& to = peer_rx.at(pr.to_asic);
+            const auto& from_chip = chips_.at(pr.from_asic);
+            const CoreCoord core{0, 1};
+            std::vector<uint32_t> data(kRelayBytes / 4);
+            for (uint32_t w = 0; w < data.size(); ++w) {
+                data[w] = relay_pattern(domain_, slot, probe_round, w);
+            }
+            write_worker_l1(from_chip.id, core, base + kRelaySrcOffset, data);
+            Program program = CreateProgram();
+            const auto kernel = CreateKernel(
+                program,
+                "tests/tt_metal/tt_fabric/inter_domain/kernels/inter_domain_sender.cpp",
+                core,
+                DataMovementConfig{
+                    .processor = DataMovementProcessor::RISCV_0,
+                    .noc = NOC::RISCV_0_default,
+                    .defines = {{"FABRIC_2D", "1"}}});
+            std::vector<uint32_t> args = {
+                base + kRelaySrcOffset,
+                base + kHeaderOffset,
+                kRelayPackets,
+                kRelayPacketSize,
+                0,  // straight out of its chip
+                0,
+                0,
+                0,
+                1,
+                to.x,
+                to.y,
+                to.addr + slot * kRelayBytes,
+                to.mesh,
+                to.chip};
+            append_inter_domain_connection_rt_args(*it, program, core, args);
+            SetRuntimeArgs(program, kernel, core, args);
+            distributed::MeshWorkload workload;
+            workload.add_program(distributed::MeshCoordinateRange(from_chip.coord), std::move(program));
+            distributed::EnqueueMeshWorkload(mesh_->mesh_command_queue(0), workload, true);
+        };
+        auto check_probe = [&](const Probe& pr, uint32_t slot, uint32_t probe_round, const auto& before) {
+            // its bytes land first: then the landing chip has forwarded every packet
+            uint32_t bad = 0;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            do {
+                const auto got = read_worker_l1(
+                    chips_.at(pr.to_asic).id, kCore, rx.at(pr.to_asic).addr + slot * kRelayBytes, kRelayBytes);
+                bad = 0;
+                for (uint32_t w = 0; w < kRelayBytes / 4; ++w) {
+                    bad += got[w] != relay_pattern(peer_domain_, slot, probe_round, w);
+                }
+            } while (bad != 0 && std::chrono::steady_clock::now() < deadline);
+            const auto& landing = chips_.at(pr.landing_asic).node;
+            const auto& to = chips_.at(pr.to_asic).node;
+            EXPECT_EQ(bad, 0u) << "probe from asic " << pr.from_asic << " chan " << pr.from_chan << " into " << to
+                               << " via " << landing << ": " << bad << " bad words";
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            const auto after = packets_sent_by_asic(*mesh_, pr.landing_asic, landing);
+            const auto delta = [&](uint32_t chan) -> std::optional<uint64_t> {
+                const auto a = after.find({pr.landing_asic, chan});
+                const auto b = before.find({pr.landing_asic, chan});
+                if (a == after.end() || b == before.end()) {
+                    return std::nullopt;
+                }
+                return a->second - b->second;
+            };
+            const auto own = delta(pr.own_chan);
+            const auto other = delta(pr.other_chan);
+            ASSERT_TRUE(own && other) << landing << ": no telemetry on chan " << pr.own_chan << " or "
+                                      << pr.other_chan;
+            const char* what = pr.scatter != 0 ? "scatter partner" : "split aux";
+            log_info(
+                tt::LogTest,
+                "probe into {} ({}) via {}: chan {} (landing plane) sent {}, chan {} ({}) sent {}",
+                to,
+                pr.odd != 0 ? "odd" : "even",
+                landing,
+                pr.own_chan,
+                *own,
+                pr.other_chan,
+                what,
+                *other);
+            if (pr.odd != 0) {
+                EXPECT_GT(*other, 0u) << landing << " toward " << to << ": an odd chip's traffic not on the " << what
+                                      << " plane";
+                EXPECT_EQ(*own, 0u) << landing << " toward " << to << ": an odd chip's traffic on the landing plane";
+            } else {
+                EXPECT_GT(*own, 0u) << landing << " toward " << to
+                                    << ": an even chip's traffic not on the landing plane";
+                EXPECT_EQ(*other, 0u) << landing << " toward " << to << ": an even chip's traffic on the " << what
+                                      << " plane";
+            }
+        };
+        // one probe in flight at a time: the checker reads its counters, the sender sends, the checker checks, and
+        // every process waits for each step (three barriers per probe)
+        auto run_probes = [&]() {
+            for (size_t j = 0; j < probes.size(); ++j) {
+                const auto& [role, pr] = probes[j];
+                const uint32_t slot = j % kRelayMaxSlots;
+                const uint32_t probe_round = 100 + static_cast<uint32_t>(j);
+                std::map<std::pair<uint64_t, uint32_t>, uint64_t> before;
+                if (role == Role::Check) {
+                    before = packets_sent_by_asic(*mesh_, pr.landing_asic, chips_.at(pr.landing_asic).node);
+                }
+                world_->barrier();
+                if (role == Role::Send) {
+                    send_probe(pr, slot, probe_round);
+                }
+                world_->barrier();
+                if (role == Role::Check) {
+                    check_probe(pr, slot, probe_round, before);
+                }
+                world_->barrier();
+            }
+        };
+
+        for (uint32_t round = 0; round <= rounds; ++round) {
+            const bool far_only = round == rounds;
+            auto step = [&](const std::string& what) {
+                log_info(tt::LogTest, "domain {} mesh {} round {}: {}", domain_, my_mesh_, round, what);
+                world_->barrier();
+            };
+            for (const auto& [asic, chip] : chips_) {
+                std::vector<uint32_t> zeros(kRelayMaxSlots * kRelayBytes / 4, 0);
+                write_worker_l1(chip.id, kCore, rx.at(asic).addr, zeros);
+            }
+            step("ready");
+            for (const auto& [port, q] : cables) {
+                connect_inter_domain(port, domain_, q.md);
+                EXPECT_EQ(get_inter_domain_state(port), InterDomainState::SERVICE_TRAFFIC);
+            }
+            step("connected");
+
+            // per port: slot 3i from a worker on its chip into the chip at the port's far end, slot 3i+1 from another
+            // chip of the domain on its plane into the same chip, slot 3i+2 from a worker on its chip into another chip
+            // of the peer domain (it crosses the peer domain on the plane it lands on, or its scatter partner's)
+            std::map<std::pair<uint32_t, uint64_t>, Program> programs;  // (wave, asic)
+            // a worker channel takes one worker at a time: a stream goes in the first wave its channel is free in
+            // (chip, port chan) for a perimeter router's own, (chip, direction, plane) for a domain router's
+            std::map<std::tuple<uint64_t, uint32_t, uint32_t>, uint32_t> channel_uses;
+            std::vector<Stream> streams;
+            for (size_t i = 0; i < ports.size(); ++i) {
+                const auto port = ports[i];
+                if (slot_base[i] == ~0u) {
+                    continue;  // its side leads to a chip outside the peer domain
+                }
+                const uint64_t exit_asic = mine_routed[i].asic;
+                const auto exit = chips_.at(exit_asic).node;
+                auto add = [&](std::tuple<uint64_t, uint32_t, uint32_t> channel,
+                               uint64_t asic,
+                               uint64_t to_asic,
+                               uint32_t slot,
+                               std::optional<FabricNodeId> behind,  // over VC0 to this exit chip first, then the cable
+                               uint32_t out_cable,
+                               const std::function<void(Program&, const CoreCoord&, std::vector<uint32_t>&)>& connect) {
+                    if (far_only) {
+                        return;  // probes instead
+                    }
+                    const auto& to = peer_rx.at(to_asic);
+                    const auto& chip = chips_.at(asic);
+                    // a core per stream, row 0 left to the receive core
+                    const auto grid = mesh_->compute_with_storage_grid_size();
+                    const CoreCoord core{slot % grid.x, 1 + slot / grid.x};
+                    ASSERT_LT(core.y, grid.y) << "more streams than worker cores";
+                    std::vector<uint32_t> data(kRelayBytes / 4);
+                    for (uint32_t w = 0; w < data.size(); ++w) {
+                        data[w] = relay_pattern(domain_, slot, round, w);
+                    }
+                    write_worker_l1(chip.id, core, base + kRelaySrcOffset, data);
+                    auto& program =
+                        programs.try_emplace({channel_uses[channel]++, asic}, CreateProgram()).first->second;
+                    const auto kernel = CreateKernel(
+                        program,
+                        "tests/tt_metal/tt_fabric/inter_domain/kernels/inter_domain_sender.cpp",
+                        core,
+                        DataMovementConfig{
+                            .processor = DataMovementProcessor::RISCV_0,
+                            .noc = NOC::RISCV_0_default,
+                            .defines = {{"FABRIC_2D", "1"}}});
+                    std::vector<uint32_t> args = {
+                        base + kRelaySrcOffset,
+                        base + kHeaderOffset,
+                        kRelayPackets,
+                        kRelayPacketSize,
+                        behind.has_value(),
+                        behind ? behind->chip_id : 0,
+                        behind ? *behind->mesh_id : 0,
+                        out_cable,
+                        1,  // one destination
+                        to.x,
+                        to.y,
+                        to.addr + slot * kRelayBytes,
+                        to.mesh,
+                        to.chip};
+                    connect(program, core, args);
+                    SetRuntimeArgs(program, kernel, core, args);
+                    streams.push_back(Stream{.to = to_asic, .slot = slot});
+                    log_info(
+                        tt::LogTest,
+                        "domain {}: asic {} ({}) sends slot {} through chan {} plane {} ({})",
+                        domain_,
+                        asic,
+                        chip.node,
+                        slot,
+                        int(port.eth_chan),
+                        port.plane,
+                        port.link_trained ? "live" : "relaying");
+                };
+                const auto through_port = [port](Program& program, const CoreCoord& core, std::vector<uint32_t>& args) {
+                    append_inter_domain_connection_rt_args(port, program, core, args);
+                };
+                const std::tuple<uint64_t, uint32_t, uint32_t> port_channel{exit_asic, port.eth_chan, ~0u};
+                add(port_channel, exit_asic, port.peer_asic, slot_base[i], std::nullopt, 0, through_port);
+                // into the peer's other chips through any far end: one owning a plane forwards on it, an aux one relays
+                // into its owner's receive relay (scenario 4). In the far-only round only from a port owning a plane
+                // (so what crosses the peer on an aux link's plane was split off).
+                for (const auto& [far, _] : peer_rx) {
+                    if (far_only && mine_routed[i].owned == 0) {
+                        break;
+                    }
+                    // (in the mesh it lands in: the peer domain may have several)
+                    if (far != port.peer_asic && peer_rx.at(far).mesh == peer_rx.at(port.peer_asic).mesh) {
+                        add(port_channel, exit_asic, far, slot_base[i] + 2, std::nullopt, 0, through_port);
+                        break;  // one is enough
+                    }
+                }
+                for (const auto& [asic, chip] : chips_) {
+                    const auto from = chip.node;
+                    const auto out = control_plane.get_forwarding_direction(from, exit);
+                    if (asic == exit_asic || !out || control_plane.get_chip_neighbors(from, *out).empty() ||
+                        control_plane.get_active_fabric_eth_routing_planes_in_direction(from, *out).size() <=
+                            port.plane) {
+                        continue;
+                    }
+                    add({asic, static_cast<uint32_t>(*out), port.plane},
+                        asic,
+                        port.peer_asic,
+                        slot_base[i] + 1,
+                        exit,
+                        1u << control_plane.routing_direction_to_eth_direction(port.direction),
+                        [this, from, exit, plane = port.plane](
+                            Program& program, const CoreCoord& core, std::vector<uint32_t>& args) {
+                            append_fabric_connection_rt_args(*mesh_, from, exit, plane, program, core, args);
+                        });
+                    break;  // one chip behind is enough
+                }
+            }
+            for (auto& [wave_asic, program] : programs) {
+                const uint64_t asic = wave_asic.second;
+                log_info(
+                    tt::LogTest,
+                    "domain {} round {}: wave {} on asic {} (device {}, {})",
+                    domain_,
+                    round,
+                    wave_asic.first,
+                    asic,
+                    chips_.at(asic).id,
+                    chips_.at(asic).node);
+                distributed::MeshWorkload workload;
+                workload.add_program(distributed::MeshCoordinateRange(chips_.at(asic).coord), std::move(program));
+                distributed::EnqueueMeshWorkload(mesh_->mesh_command_queue(0), workload, true);
+            }
+            step("sent");
+
+            // every stream the peer's processes sent into this domain
+            const std::vector<Stream> peer_streams = all_gather_by_domain<Stream>(streams).second;
+            std::map<uint64_t, std::vector<uint32_t>> expected;  // my chip -> slots
+            for (const auto& st : peer_streams) {
+                if (chips_.contains(st.to)) {
+                    expected[st.to].push_back(st.slot);
+                } else {
+                    ASSERT_TRUE(domain_rx.contains(st.to))
+                        << "the peer sent to asic " << st.to << ", not in this domain";
+                }
+            }
+            size_t checked = 0;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            for (const auto& [asic, slots] : expected) {
+                std::map<uint32_t, uint32_t> bad;
+                while (true) {
+                    const auto got =
+                        read_worker_l1(chips_.at(asic).id, kCore, rx.at(asic).addr, kRelayMaxSlots * kRelayBytes);
+                    bad.clear();
+                    for (uint32_t slot : slots) {
+                        for (uint32_t w = 0; w < kRelayBytes / 4; ++w) {
+                            bad[slot] += got[slot * kRelayBytes / 4 + w] != relay_pattern(peer_domain_, slot, round, w);
+                        }
+                    }
+                    if (std::all_of(bad.begin(), bad.end(), [](const auto& b) { return b.second == 0; }) ||
+                        std::chrono::steady_clock::now() > deadline) {
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                for (uint32_t slot : slots) {
+                    EXPECT_EQ(bad[slot], 0u) << "round " << round << " asic " << asic << " slot " << slot << ": "
+                                             << bad[slot] << " bad words";
+                    ++checked;
+                }
+            }
+            // scenario 4 (#65599): a link on no plane here (an aux link, more links than planes) relays what it
+            // receives into its owner's receive relay, which lands it anywhere in this domain. A stream crosses the
+            // link of the port it left by, so streams for other chips cross this domain's aux links, and their bytes
+            // were checked above. Each aux link's streams are logged with its direction (cardinal or Z), so a run can
+            // show which kinds of aux link the receive relay carried.
+            if (chips_.size() > 1 && !far_only) {
+                std::map<std::pair<uint64_t, uint32_t>, size_t> to_other_chips;  // aux link here -> streams elsewhere
+                for (const auto& st : peer_streams) {
+                    const auto& q = peer_slotted.at(st.slot / 3);  // the peer port the stream left by
+                    for (const auto& p : mine_routed) {
+                        if (p.asic == q.peer_asic && p.chan == q.peer_chan && p.live != 0 && p.owned == 0 &&
+                            st.to != p.asic) {
+                            to_other_chips[{p.asic, p.chan}]++;
+                        }
+                    }
+                }
+                for (const auto& [link, n] : to_other_chips) {
+                    const auto it = std::find_if(ports.begin(), ports.end(), [&](const InterDomainPort& port) {
+                        return get_inter_domain_port_asic(port) == link.first && port.eth_chan == link.second;
+                    });
+                    log_info(
+                        tt::LogTest,
+                        "domain {}: aux chan {} on asic {} ({}) relayed {} stream(s) for other chips",
+                        domain_,
+                        link.second,
+                        link.first,
+                        it != ports.end() ? std::string(enchantum::to_string(it->direction)) : std::string("?"),
+                        n);
+                }
+                const bool has_aux = std::any_of(mine_routed.begin(), mine_routed.end(), [](const RoutedPort& p) {
+                    return p.live != 0 && p.owned == 0;
+                });
+                if (has_aux) {
+                    EXPECT_FALSE(to_other_chips.empty())
+                        << "this domain has aux links but no stream for another chip crossed one";
+                }
+                if (const char* want = std::getenv("TT_INTER_DOMAIN_EXPECT_Z_AUX"); want != nullptr && *want == '1') {
+                    const bool z = std::any_of(to_other_chips.begin(), to_other_chips.end(), [&](const auto& kv) {
+                        return std::any_of(ports.begin(), ports.end(), [&](const InterDomainPort& port) {
+                            return get_inter_domain_port_asic(port) == kv.first.first &&
+                                   port.eth_chan == kv.first.second && port.direction == RoutingDirection::Z;
+                        });
+                    });
+                    EXPECT_TRUE(z) << "TT_INTER_DOMAIN_EXPECT_Z_AUX=1, but no Z aux link relayed a stream";
+                }
+            }
+            if (!far_only) {
+                // a worker's stream per peer port into this domain at least, and more where either domain has two chips
+                const auto into_here = std::count_if(peer_routed.begin(), peer_routed.end(), [&](const RoutedPort& q) {
+                    return chips_.contains(q.peer_asic);
+                });
+                EXPECT_GE(checked, static_cast<size_t>(into_here));
+                EXPECT_GT(checked, 0u);
+            } else {
+                run_probes();
+            }
+            step("received");
+
+            for (const auto& [port, q] : cables) {
+                disconnect_inter_domain(port);
+                EXPECT_EQ(get_inter_domain_state(port), InterDomainState::DRAIN);
+            }
+            for (const auto& port : ports) {
+                if (!port.link_trained) {
+                    EXPECT_EQ(get_inter_domain_state(port), InterDomainState::RELAY);
+                }
+            }
+            step("done");
         }
     }
 
@@ -451,7 +1222,7 @@ private:
         std::vector<InterDomainPort> local_ports;
         std::vector<PortInfo> my_ports;
         for (const auto& port : get_inter_domain_ports(*mesh_)) {
-            if (!port.has_router) {
+            if (!port.has_router || !port.link_trained) {  // a router whose link is down relays and never connects
                 continue;
             }
             local_ports.push_back(port);
@@ -771,7 +1542,7 @@ private:
                                  : "another mesh");
                 distributed::MeshWorkload workload;
                 workload.add_program(distributed::MeshCoordinateRange(chips_.at(send.from).coord), std::move(single));
-                distributed::EnqueueMeshWorkload(mesh_->mesh_command_queue(), workload, true);
+                distributed::EnqueueMeshWorkload(mesh_->mesh_command_queue(0), workload, true);
             } else {
                 const uint32_t slot = cores_used[send.from]++;
                 const uint32_t wave = (mode == Mode::Routes) ? 0 : slot;
@@ -784,7 +1555,7 @@ private:
                 workload.add_program(distributed::MeshCoordinateRange(chips_.at(asic).coord), std::move(program));
             }
             // not waited on until the checks: where a send stalls, the routers' counts show the link
-            distributed::EnqueueMeshWorkload(mesh_->mesh_command_queue(), workload, false);
+            distributed::EnqueueMeshWorkload(mesh_->mesh_command_queue(0), workload, false);
         }
         return my_sent;
     }
@@ -940,6 +1711,8 @@ TEST_F(InterDomain, Sanity) { run(Mode::Sanity); }
 TEST_F(InterDomain, AllPairs) { run(Mode::AllPairs); }
 
 TEST_F(InterDomain, AllAtOnce) { run(Mode::Routes); }
+
+TEST_F(InterDomain, RelayingPlanes) { run_relaying_planes(); }
 
 }  // namespace
 }  // namespace tt::tt_fabric::inter_domain_test

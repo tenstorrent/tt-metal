@@ -44,13 +44,15 @@ holds them.
 
 ### Test cases
 
-Select with `TEST` (a gtest pattern under `InterDomain.`, default `Sanity`; `TEST='*'` runs all three).
+Select with `TEST` (a gtest pattern under `InterDomain.`, default `Sanity`). `RelayingPlanes` skips unless one of its
+knobs below is set.
 
 | Case | What it checks |
 | --- | --- |
 | `Sanity` | Every chip sends to every peer-domain chip, one program at a time; every payload arrives intact. |
 | `AllPairs` | The same sends, launched together in waves. |
 | `AllAtOnce` | Every cable's exit chip sends to every peer chip at once; also reads router telemetry and checks that each intra-domain link forwarded exactly the packets VC2's Y-then-X routing predicts. |
+| `RelayingPlanes` | Routing plane mismatch: every routed port, live or relaying into a live one, carries streams into the peer domain intact; with bandwidth telemetry, a last round of single probes checks which plane each lands on. |
 
 ### Environment
 
@@ -64,6 +66,12 @@ Select with `TEST` (a gtest pattern under `InterDomain.`, default `Sanity`; `TES
 | `TT_INTER_DOMAIN_DEADLINE_S` | `30` | Per-round wait for received data and idle routers. |
 | `INTER_DOMAIN` | `1` | Value of `TT_METAL_FABRIC_INTER_DOMAIN`. |
 | `TCP_INTERFACE` | `lo` without `--hosts`, else unset | Passed to `tt-run --tcp-interface`. |
+| `TT_METAL_CACHE` | `~/.cache/tt-metal-cache` | JIT cache root; each world rank builds in `<root>/r<rank>`. |
+| `TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES` | unset | `RelayingPlanes`: planes whose inter-domain links are taken down, e.g. `2,3`. |
+| `TT_INTER_DOMAIN_ROUTING_PLANES_<domain>` | unset | `RelayingPlanes`: domain 0 or 1 routes on this many planes. |
+| `TT_INTER_DOMAIN_AS_FOUND` | unset | `RelayingPlanes` with `1`: the topology's own mismatches, no knob. |
+| `TT_INTER_DOMAIN_EXPECT_Z_AUX` | unset | `RelayingPlanes` with `1`: a Z aux link must relay a stream. |
+| `TT_METAL_FABRIC_TELEMETRY` | unset | `RelayingPlanes` probes need `chips=all;eth=all;erisc=all;stats=BANDWIDTH`; the full set overflows the router binary. |
 
 CI also sets `TIMEOUT=150 TT_METAL_OPERATION_TIMEOUT_SECONDS=60` so a hang ends inside the CI job timeout with logs.
 

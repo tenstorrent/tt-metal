@@ -54,13 +54,14 @@
 #include <tt-logger/tt-logger.hpp>
 #include "llrt/metal_soc_descriptor.hpp"
 #include "tt-metalium/workload/program.hpp"
-#include "dispatch/system_memory_manager.hpp"
+#include "dispatch/cq_backing.hpp"
+#include "dispatch/host_cq.hpp"
 #include "tracy/Tracy.hpp"
 #include "tt_metal/impl/allocator/l1_banking_allocator.hpp"
 #include "tt_metal/impl/dispatch/hardware_command_queue.hpp"
 #include "tt_metal/impl/dispatch/topology.hpp"
 #include "tt_metal/impl/sub_device/sub_device_manager.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "fabric/fabric_builder_context.hpp"
 #include "fabric/fabric_context.hpp"
 #include "fabric/fabric_host_utils.hpp"
@@ -328,17 +329,17 @@ void Device::configure_command_queue_programs(DispatchTopology* dispatch_topolog
                 context_->dispatch_mem_map().get_host_command_queue_addr(CommandQueueHostAddrType::UNRESERVED);
             pointers.resize(cq_start / sizeof(uint32_t));
             for (uint8_t cq_id = 0; cq_id < num_hw_cqs; cq_id++) {
-                this->sysmem_manager_->reset(cq_id);
+                HostCq& cq = host_cq(cq_id);
+                cq.reset();
 
-                const CqBacking& backing = this->sysmem_manager_->backing();
-                const uint32_t cq_offset = backing.cq_base_addr(cq_id, channel);
+                const uint32_t cq_offset = cq_backing_->cq_base_addr(cq_id, channel);
                 pointers[host_issue_q_rd_ptr / sizeof(uint32_t)] = (cq_start + cq_offset) >> 4;
                 pointers[host_issue_q_wr_ptr / sizeof(uint32_t)] = (cq_start + cq_offset) >> 4;
                 pointers[host_completion_q_wr_ptr / sizeof(uint32_t)] =
-                    (cq_start + this->sysmem_manager_->get_issue_queue_size(cq_id) + cq_offset) >> 4;
+                    (cq_start + cq.issue_queue_size() + cq_offset) >> 4;
                 pointers[host_completion_q_rd_ptr / sizeof(uint32_t)] =
-                    (cq_start + this->sysmem_manager_->get_issue_queue_size(cq_id) + cq_offset) >> 4;
-                backing.write_cq_memory(
+                    (cq_start + cq.issue_queue_size() + cq_offset) >> 4;
+                cq_backing_->write_cq_memory(
                     serviced_device_id, channel, pointers.data(), pointers.size() * sizeof(uint32_t), cq_offset);
             }
         }
@@ -357,9 +358,7 @@ void Device::configure_command_queue_programs(DispatchTopology* dispatch_topolog
 }
 
 void Device::init_command_queue_host() {
-    // SystemMemoryManager now has internal stubs for mock/emulated devices
-    sysmem_manager_ =
-        std::make_unique<SystemMemoryManager>(MetalEnvAccessor(*env_).impl(), *context_, this->id_, this->num_hw_cqs());
+    create_host_cqs();
 
     // For mock/emulated devices, skip HWCommandQueue creation (they don't need real command queues)
     if (MetalEnvAccessor(*env_).impl().get_cluster().is_mock_or_emulated()) {
@@ -420,6 +419,22 @@ void Device::reset_worker_mailboxes(dev_msgs::dispatch_mode mode) {
         hal.get_dev_size(core_type, HalL1MemAddrType::GO_MSG) / sizeof(uint32_t), 0);
     const uint32_t zero = 0;
 
+    // Under FDS every Tensix takes every go on the FDS wire. A core outside the compute grid (a worker-grid override)
+    // is in no sub-device, so it gets the unused go message, as SubDeviceManager maps it: with index 0 it would run
+    // sub-device 0's gos and its dones would count toward that sub-device's workers.
+    const uint32_t unused_go_index = dev_msgs::go_message_num_entries - 1;
+    std::unordered_set<CoreCoord> outside_worker_grid;
+    if (mode == dev_msgs::DISPATCH_MODE_DEV && context_->get_dispatch_query_manager().fds_signalling_enabled()) {
+        const CoreCoord worker_grid = compute_with_storage_grid_size();
+        for (uint32_t y = 0; y < logical_grid_size().y; y++) {
+            for (uint32_t x = 0; x < logical_grid_size().x; x++) {
+                if (x >= worker_grid.x || y >= worker_grid.y) {
+                    outside_worker_grid.insert(this->worker_core_from_logical_core(CoreCoord(x, y)));
+                }
+            }
+        }
+    }
+
     const auto workers = this->dispatch_mode_worker_cores();
     std::optional<std::unique_lock<std::mutex>> watcher_lock;
     if (env_impl.get_rtoptions().get_watcher_enabled() && context_->watcher_server()) {
@@ -437,7 +452,12 @@ void Device::reset_worker_mailboxes(dev_msgs::dispatch_mode mode) {
             core,
             hal.get_dev_noc_addr(core_type, HalL1MemAddrType::GO_MSG));
         cluster.l1_barrier(id_);
-        cluster.write_core(&zero, sizeof(zero), core, hal.get_dev_noc_addr(core_type, HalL1MemAddrType::GO_MSG_INDEX));
+        const uint32_t& go_message_index = outside_worker_grid.contains(virtual_core) ? unused_go_index : zero;
+        cluster.write_core(
+            &go_message_index,
+            sizeof(go_message_index),
+            core,
+            hal.get_dev_noc_addr(core_type, HalL1MemAddrType::GO_MSG_INDEX));
     }
 }
 
@@ -673,7 +693,7 @@ bool Device::close() {
     this->ethernet_cores_.clear();
     this->command_queue_programs_.clear();
     this->command_queues_.clear();
-    this->sysmem_manager_.reset();
+    destroy_host_cqs();
     {
         std::lock_guard<std::mutex> lock(optimal_dram_bank_to_logical_worker_assignment_mutex_);
         this->optimal_dram_bank_to_logical_worker_assignment_.clear();
@@ -879,24 +899,64 @@ std::optional<DeviceAddr> Device::lowest_occupied_compute_l1_address(
     return default_allocator_->get_lowest_occupied_l1_address(0);
 }
 
-HWCommandQueue& Device::command_queue(std::optional<uint8_t> cq_id) {
+HWCommandQueue& Device::command_queue(uint8_t cq_id) {
     MetalContext::instance(this->get_context_id()).device_manager()->check_dispatch_mode(using_fast_dispatch_);
     TT_FATAL(using_fast_dispatch_, "Fast dispatch must be enabled to use command_queue");
-    // An explicit id never consults the (deprecated) thread-local selection.
-    const uint8_t actual_cq_id = cq_id.has_value() ? *cq_id : MetalContext::current_command_queue_id_for_thread();
-    TT_FATAL(actual_cq_id < command_queues_.size(), "cq_id {} is out of range", actual_cq_id);
+    TT_FATAL(cq_id < command_queues_.size(), "cq_id {} is out of range", cq_id);
     TT_FATAL(this->is_initialized(), "Device has not been initialized, did you forget to call InitializeDevice?");
-    return *command_queues_[actual_cq_id];
+    return *command_queues_[cq_id];
 }
 
-SystemMemoryManager& Device::sysmem_manager() {
-    // Mock and emulated devices skip init_command_queue_host, so their manager is created here on first use.
-    if (!sysmem_manager_) {
-        sysmem_manager_ = std::make_unique<SystemMemoryManager>(
-            MetalEnvAccessor(*env_).impl(), *context_, this->id_, this->num_hw_cqs());
+void Device::create_host_cqs() {
+    // A lazily created set may exist; its CQs must go before their backing.
+    destroy_host_cqs();
+    // Build locally so a throw leaves the device without CQs rather than with a partial set.
+    std::unique_ptr<CqBacking> backing =
+        CqBacking::create(MetalEnvAccessor(*env_).impl(), *context_, this->id_, this->num_hw_cqs());
+    const std::vector<SystemMemoryCQInterface> cq_interfaces = backing->make_cq_interfaces(this->num_hw_cqs());
+    std::vector<std::unique_ptr<HostCq>> cqs;
+    cqs.reserve(cq_interfaces.size());
+    for (size_t i = 0; i < cq_interfaces.size(); i++) {
+        cqs.push_back(std::make_unique<HostCq>(*backing, static_cast<uint8_t>(i), cq_interfaces[i]));
     }
-    return *sysmem_manager_;
+    cq_backing_ = std::move(backing);
+    host_cqs_ = std::move(cqs);
 }
+
+void Device::destroy_host_cqs() {
+    host_cqs_.clear();
+    cq_backing_.reset();
+}
+
+CqBacking& Device::cq_backing() {
+    // Mock and emulated devices skip init_command_queue_host, so theirs are created here on first use.
+    if (!cq_backing_) {
+        create_host_cqs();
+    }
+    return *cq_backing_;
+}
+
+HostCq& Device::host_cq(uint8_t cq_id) {
+    cq_backing();
+    TT_ASSERT(cq_id < host_cqs_.size(), "CQ {} is out of range: device {} has {} CQs", cq_id, id_, host_cqs_.size());
+    return *host_cqs_[cq_id];
+}
+
+SystemMemoryManager& Device::sysmem_manager() { TT_THROW("SystemMemoryManager was removed (tt-metal#64081)"); }
+
+namespace {
+
+Device& as_device(IDevice& device) {
+    auto* concrete = dynamic_cast<Device*>(&device);
+    TT_FATAL(concrete != nullptr, "Device {} has no host CQs; pass a single device", device.id());
+    return *concrete;
+}
+
+}  // namespace
+
+HostCq& host_cq(IDevice& device, uint8_t cq_id) { return as_device(device).host_cq(cq_id); }
+
+CqBacking& cq_backing(IDevice& device) { return as_device(device).cq_backing(); }
 
 void Device::enable_program_cache() {
     log_info(tt::LogMetal, "Enabling program cache on device {}", this->id_);

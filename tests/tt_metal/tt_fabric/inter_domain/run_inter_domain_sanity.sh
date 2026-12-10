@@ -10,6 +10,11 @@
 #   4 chips, 2 meshes:  run_inter_domain_sanity.sh 0:1 2:3 tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/dual_1x1_domain.textproto
 #   4 chips, 2 hosts:   run_inter_domain_sanity.sh 0/1 2:3 tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/one_2x1_two_hosts_domain.textproto tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/dual_1x1_domain.textproto
 #   2 machines:         run_inter_domain_sanity.sh --hosts hostA,hostB 0 0
+#   relaying routers (routing plane mismatch): TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES=2,3 TEST=RelayingPlanes
+#     its scatter check needs bandwidth telemetry (it skips without, and the full set overflows the router binary):
+#     TT_METAL_FABRIC_TELEMETRY="chips=all;eth=all;erisc=all;stats=BANDWIDTH".
+#     One domain on fewer planes: tests/tt_metal/tt_fabric/inter_domain/p300_3_link_mesh_graph_descriptor.textproto as
+#     its MGD, or TT_INTER_DOMAIN_ROUTING_PLANES_<domain 0 or 1>=<planes>.
 set -u
 usage="usage: $0 [--hosts <host,...>] <devices A> <devices B> [MGD A] [MGD B]"
 HOSTS=""
@@ -47,6 +52,8 @@ export TT_METAL_FABRIC_INTER_DOMAIN=${INTER_DOMAIN:-1}
 export TT_INTER_DOMAIN_FABRIC=${TT_INTER_DOMAIN_FABRIC:-FABRIC_2D}
 export TT_INTER_DOMAIN_ROUNDS=${TT_INTER_DOMAIN_ROUNDS:-2}
 export TT_INTER_DOMAIN_DEADLINE_S=${TT_INTER_DOMAIN_DEADLINE_S:-30}
+# a JIT cache per rank: two processes building into one race on its generated files
+CACHE_ROOT=${TT_METAL_CACHE:-$HOME/.cache/tt-metal-cache}
 
 world_dom=()
 world_mesh=()
@@ -71,6 +78,7 @@ write_overlay() {
                 fi
                 echo "    env_overrides:"
                 echo "      TT_VISIBLE_DEVICES: \"$devs\""
+                echo "      TT_METAL_CACHE: \"$CACHE_ROOT/r${#world_dom[@]}\""
                 world_dom+=("$dom")
                 world_mesh+=("$m")
                 world_hrank+=("$h")
