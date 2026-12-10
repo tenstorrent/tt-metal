@@ -14,7 +14,7 @@
 #include <tt-logger/tt-logger.hpp>
 #include "tt_metal/fabric/control_plane.hpp"
 #include "tt_metal/fabric/physical_descriptor_builder.hpp"
-#include <tt-metalium/experimental/fabric/physical_node_id.hpp>
+#include "tt_metal/fabric/physical_node_id.hpp"
 #include "tt_metal/fabric/physical_system_descriptor.hpp"
 #include "tt_metal/fabric/topology_mapper.hpp"
 #include <tt_stl/assert.hpp>

@@ -23,7 +23,7 @@
 #include <string>
 #include <vector>
 
-#include <tt-metalium/experimental/fabric/physical_node_id.hpp>            // tt::tt_metal::experimental::PhysicalNodeId
+#include "tt_metal/fabric/physical_node_id.hpp"            // tt::tt_metal::experimental::PhysicalNodeId
 #include "tt_metal/fabric/physical_system_descriptor.hpp"  // tt::tt_metal::PhysicalSystemDescriptor
 
 // The generated proto headers are not included here. The types below are only named by reference / returned by
