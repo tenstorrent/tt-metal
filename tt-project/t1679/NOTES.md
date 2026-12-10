@@ -119,7 +119,7 @@ Times are EST (America/Toronto). Run dir of the first run: tt-project/state/runs
   jobs, each with all tables resident); not measured unless reached = trace capture, VAE and prompt warm, low-res default requests,
   one uninterrupted warm-up (it does not fit a 570 s job).
 
-## 21:45 EST 12-09: verdict (run 6473): pass, 18 of 18 rungs bound; steps 2 and 4 done, step 3 not run (no job left)
+## 21:35 EST 12-09: verdict (run 6473): pass, 18 of 18 rungs bound; steps 2 and 4 done, step 3 not run (no job left)
 
 Verdict: the bucketed ref2va warm-up walk (MINIMAX_H3_DYNAMIC_LENGTH=0, MINIMAX_H3_DRAM_PROBE=1, every other key unset)
 bound 18 of 18 rungs with no 'Out of Memory' on 4x8 box yyz2-d30u08 at ltx-rt 54bc1bd94258 (holds 4ffa7ad671bf).
@@ -174,10 +174,11 @@ Step 4 done:
   line); `fasth3-serve-stale` printed nothing, rc 0.
 - Note to sulphur: a82cb610453cc391 (verdict, checked commit, rows, free memory, what was not measured, the question about its own
   ladder). Earlier: af230a45bfb3c8bd (step 0), answered by a2eebb6a32881fce.
-- `ttp note "FIRST: ..."` posted 21:40 EST.
+- `ttp note "FIRST: ..."` posted about 21:34 EST.
 - Ledger entry 8795 (this task's files in the lane folder on yyz2-d30u08): the box's lock was held by another project's job from
   21:29 EST, so the removal runs detached under the lock (`state/runs/6473/t1679-cleanup.{log,rc}`, script `cleanup1679.sh` there)
   and closes the entry itself; if it fails the entry stays open with its undo command and ends 2026-12-12 20:23 EST.
 
 Open question sent to sulphur: its worker logs on the project host show a ladder line of its own ('68 rungs (51 added, every 2048
 rows up to 131072)') and 'h3_warm skipped=kernel_cache_complete'; our rows hold for the tree's 18-rung ladder with nothing else resident.
+- 21:39 EST: time labels corrected (this section was written at 21:35 EST, not 21:45; the serve line was set at 21:31 EST and its label now says so, the sha unchanged). The clean-up of ledger entry 8795 still waits on the yyz2-d30u08 lock (another project holds it since 21:29 EST); it closes the entry itself.
