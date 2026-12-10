@@ -44,8 +44,7 @@ std::string chip_node_pointer(FabricNodeId node);
 std::string router_node_pointer(const RouterRef& router);
 
 // Region paths: where for_each_router_region (fabric_manifest_regions.hpp) puts each region of a router, below the
-// router's node in a PER_ROUTER manifest and without a leading slash, e.g. "channels/senders/vc0/ch1/ring_buffer" or
-// "fields/erisc0/edm_status". Each format_ function writes one part of a region path, and the find_ function beside it
+// router without a leading slash, e.g. "channels/senders/vc0/ch1/ring_buffer" or "fields/erisc0/edm_status". Each format_ function writes one part of a region path, and the find_ function beside it
 // reads that part back from a whole region path, or gives null when the path has no such part.
 
 // A sender or receiver channel of a router, as its region paths name it.

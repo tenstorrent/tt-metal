@@ -19,8 +19,8 @@ namespace tt::tt_fabric::manifest {
 
 // A written manifest, and the facts reading it gave back.
 struct ManifestUnderTest {
-    nlohmann::ordered_json written;  // In the SHARED layout.
-    ManifestFacts facts;             // parse_manifest_json(written)
+    nlohmann::ordered_json written;
+    ManifestFacts facts;  // parse_manifest_json(written)
 };
 
 // One check: the name of its test, and the function that runs it.
@@ -35,12 +35,11 @@ std::string describe_manifest_diff(const nlohmann::ordered_json& expected, const
 // `facts` break none of the rules validate_manifest checks.
 void expect_valid(const ManifestFacts& facts);
 
-// Writing `facts`, reading them back and writing again gives the same JSON, in each fields layout, and either layout
-// reads into the same facts.
+// Writing `facts`, reading them back and writing again gives the same JSON.
 void expect_round_trips(const ManifestFacts& facts);
 
 // Every region for_each_router_region and for_each_arch_area give, in `facts`:
-// - is at its path in the PER_ROUTER JSON, with its address and type;
+// - is at its path in the manifest JSON, with its address and type;
 // - comes typed, as the model holds it: an L1At<T> or StreamReg<T> whose type is T's name, or for a ring buffer a
 //   RingBuffer;
 // - has a path whose parts (find_region_path_channel, find_region_path_edge, find_region_path_erisc) name the channel,

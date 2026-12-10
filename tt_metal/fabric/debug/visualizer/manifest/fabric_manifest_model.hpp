@@ -11,7 +11,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -839,40 +838,5 @@ inline const Router* find_router(const ManifestFacts& facts, const RouterRef& re
         std::ranges::find_if(routers, [&](const Router& candidate) { return candidate.key == ref.key; });
     return router == routers.end() ? nullptr : &*router;
 }
-
-// ============ Vocabulary ============
-
-// One vocabulary list: its name, and the enum whose enumerators it names.
-// The vocabulary block consists of several lists, each named by name.
-template <typename T>
-struct VocabularyList {
-    using type = T;
-    std::string_view name;
-};
-
-// The lists in the manifest's vocabulary block. A label is a key whose value is one name from a fixed set, such as a
-// channel's "status"; its list names every value it can hold (channel_status lists every ChannelStatus).
-inline constexpr std::tuple k_vocabulary_lists{
-    VocabularyList<tt::ARCH>{"arch"},
-    VocabularyList<FabricConfig>{"fabric_config"},
-    VocabularyList<FabricReliabilityMode>{"reliability_mode"},
-    VocabularyList<FabricTensixConfig>{"tensix_config"},
-    VocabularyList<FabricUDMMode>{"udm_mode"},
-    VocabularyList<FabricManagerMode>{"fabric_manager_mode"},
-    VocabularyList<Topology>{"fabric_topology"},
-    VocabularyList<CreditBacking>{"credit_backing"},
-    VocabularyList<ZPortRole>{"z_port_role"},
-    VocabularyList<EdgeCapability>{"edge_capability"},
-    VocabularyList<FieldCategory>{"field_category"},
-    VocabularyList<ChannelStatus>{"channel_status"},
-    VocabularyList<tt::tt_metal::DataMovementProcessor>{"erisc_processor"},
-    VocabularyList<tt::tt_metal::KernelBuildOptLevel>{"kernel_opt_level"},
-    VocabularyList<IntermeshVCMode>{"intermesh_vc_mode"},
-    VocabularyList<MultiSampleRole>{"multi_sample_role"},
-    VocabularyList<StreamRole>{"stream_role"},
-    VocabularyList<ScratchRole>{"scratch_role"},
-    VocabularyList<eth_chan_directions>{"eth_chan_direction"},
-    VocabularyList<FabricEriscDatamoverConfig::NocCmdBuf>{"noc_cmd_buf"},
-};
 
 }  // namespace tt::tt_fabric::manifest

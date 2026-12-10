@@ -33,7 +33,7 @@ void expect_same_manifest(const json& expected, const json& actual) {
 
 // Reading what the fixture wrote and writing it again gives back the same JSON, and the facts read round trip.
 void check_round_trip(const ManifestUnderTest& manifest) {
-    expect_same_manifest(manifest.written, make_manifest_json(manifest.facts, FieldsLayout::SHARED));
+    expect_same_manifest(manifest.written, make_manifest_json(manifest.facts));
     expect_round_trips(manifest.facts);
 }
 
@@ -91,7 +91,7 @@ void expect_path_names_owner(const Router& router, std::string_view path, const 
 }
 
 // Resolves `path` (e.g. "channels/senders/vc0/ch0/ring_buffer" or "fields/erisc0/edm_status") inside a router's
-// PER_ROUTER JSON object.
+// manifest JSON object.
 const json* find_router_region_json(const json& router_json, std::string_view path) {
     const std::optional<RegionPathChannel> channel = find_region_path_channel(path);
     const std::optional<RegionPathEdge> edge = find_region_path_edge(path);
@@ -145,7 +145,7 @@ const json* find_router_region_json(const json& router_json, std::string_view pa
 template <typename Region>
 void expect_region_matches(const json* region_json, std::string_view trace, const Region& region) {
     SCOPED_TRACE(std::string(trace));
-    ASSERT_NE(region_json, nullptr) << "isn't in the PER_ROUTER JSON";
+    ASSERT_NE(region_json, nullptr) << "isn't in the manifest JSON";
     EXPECT_EQ(region_json->at("address"), region.address);
     EXPECT_EQ(region_json->at("type"), region.type);
     if constexpr (is_l1_at_v<Region> || is_stream_reg_v<Region>) {
@@ -186,19 +186,12 @@ void expect_valid(const ManifestFacts& facts) {
 }
 
 void expect_round_trips(const ManifestFacts& facts) {
-    for (const FieldsLayout layout : {FieldsLayout::SHARED, FieldsLayout::PER_ROUTER}) {
-        SCOPED_TRACE(visualizer::lower_enum_name(layout));
-        const json written = make_manifest_json(facts, layout);
-        expect_same_manifest(written, make_manifest_json(parse_manifest_json(written), layout));
-    }
-    // Either layout reads into the same facts.
-    expect_same_manifest(
-        make_manifest_json(facts, FieldsLayout::PER_ROUTER),
-        make_manifest_json(parse_manifest_json(make_manifest_json(facts)), FieldsLayout::PER_ROUTER));
+    const json written = make_manifest_json(facts);
+    expect_same_manifest(written, make_manifest_json(parse_manifest_json(written)));
 }
 
 void expect_region_paths_hold(const ManifestFacts& facts) {
-    const json manifest_json = make_manifest_json(facts, FieldsLayout::PER_ROUTER);
+    const json manifest_json = make_manifest_json(facts);
     for (size_t mi = 0; mi < facts.meshes.size(); ++mi) {
         const Mesh& mesh = facts.meshes[mi];
         for (size_t ci = 0; ci < mesh.chips.size(); ++ci) {

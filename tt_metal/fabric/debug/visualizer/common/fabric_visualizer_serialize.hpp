@@ -271,6 +271,7 @@ inline const SerializedJson& require_key(
 
 template <typename T>
 T read_integer(const SerializedJson& value, std::string_view context, std::string_view path) {
+    static_assert(sizeof(T) <= sizeof(uint64_t), "read_integer supports up to 64-bit integers");
     if constexpr (std::is_same_v<T, bool>) {
         require_type(value.is_boolean(), value, "a boolean", context, path);
         return value.get<bool>();
@@ -278,10 +279,8 @@ T read_integer(const SerializedJson& value, std::string_view context, std::strin
         const bool ok = value.is_number_unsigned() || (value.is_number_integer() && value.get<int64_t>() >= 0);
         require_type(ok, value, "an unsigned integer", context, path);
         const uint64_t n = value.get<uint64_t>();
-        constexpr size_t bits = sizeof(T) * 8;
-        constexpr uint64_t max = bits >= 64 ? std::numeric_limits<uint64_t>::max() : (uint64_t{1} << bits) - 1;
-        if (n > max) {
-            fail_read(context, path, "is {}, which doesn't fit {} bits", n, bits);
+        if (n > std::numeric_limits<T>::max()) {
+            fail_read(context, path, "is {}, which doesn't fit {} bits", n, sizeof(T) * 8);
         }
         return static_cast<T>(n);
     } else {
@@ -291,9 +290,7 @@ T read_integer(const SerializedJson& value, std::string_view context, std::strin
             fail_read(context, path, "is {}, which doesn't fit {} signed bits", value.get<uint64_t>(), bits);
         }
         const int64_t n = value.get<int64_t>();
-        constexpr int64_t max = bits >= 64 ? std::numeric_limits<int64_t>::max() : (int64_t{1} << (bits - 1)) - 1;
-        constexpr int64_t min = -max - 1;
-        if (n < min || n > max) {
+        if (n < std::numeric_limits<T>::min() || n > std::numeric_limits<T>::max()) {
             fail_read(context, path, "is {}, which doesn't fit {} signed bits", n, bits);
         }
         return static_cast<T>(n);
