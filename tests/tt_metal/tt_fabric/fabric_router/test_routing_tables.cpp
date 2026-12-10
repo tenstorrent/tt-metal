@@ -34,7 +34,7 @@
 #include <tt-logger/tt-logger.hpp>
 #include <fmt/format.h>
 #include <enchantum/enchantum.hpp>
-#include <tt-metalium/experimental/fabric/topology_mapper_utils.hpp>
+#include "tt_metal/fabric/topology_mapper_utils.hpp"
 #include <internal/blitz_decode_pipeline.hpp>
 
 namespace {

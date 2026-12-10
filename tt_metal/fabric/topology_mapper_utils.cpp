@@ -4,7 +4,7 @@
 
 #include <tt_stl/assert.hpp>
 #include <tt_stl/fmt.hpp>
-#include <tt-metalium/experimental/fabric/topology_mapper_utils.hpp>
+#include "tt_metal/fabric/topology_mapper_utils.hpp"
 
 #include <algorithm>
 #include <functional>
