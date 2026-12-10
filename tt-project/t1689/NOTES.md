@@ -62,3 +62,17 @@ Nothing staged on yyz2-d30u08 yet, no ledger entry yet.
   Then one reply to sulphur: `ttp note --reply 5a62a5ea3786809c "... [Authored by AI]"`; `ttp obligation progress o569`
   (receipt once both cells are reported); undo and close ledger entry 8836; result.json with cells caseB-top, caseA-warmup.
 - A failed job: quote its last 20 log lines and its first error line. An out of memory is the result, not a retry.
+
+## State at 03:20 EST 12-10 (run 6528, hand-off: waiting)
+- Why 0 jobs ran from 00:41 to 03:14 EST: the chain's `wait_free` polled `ttp lock --probe yyz2-d30u08` each 60 s and
+  called `ttp lock --timeout 20` only on a free answer with nobody queued. A free look is no place in the queue, so the
+  chains of tasks 1690, 1691 and Quad (which queue) took every turn. Not the soak state, not a marker.
+- Fix, commit 80642556726e: `wait_free` keeps the ssh and occupancy checks only; `locked` queues under
+  `ttp lock --timeout 3000 yyz2-d30u08` (24 turns at most). A job asked off after its `start <tag>:` line returns 7
+  (a started job, counted), so the 2-job limit holds.
+- Old chain (run 6499, pid 1119833) stopped with `ttp detach --stop`; it had started no job. Stage and ledger entry 8836 kept.
+- Relaunched 03:16 EST in run 6528: log tt-project/state/runs/6528/t1689-chain.log, rc file beside it.
+  TOP-1 got the lock at 03:16 EST after 0.1 min; job log /home/smarton/fasth3/data/t1689/chain/TOP-1.log.
+- Wake check: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/6528/t1689-chain.rc`.
+- Next step on wake: as in the 00:42 block above (read out/TOP and out/WARM, report both cells, one reply to
+  sulphur's note 5a62a5ea3786809c, obligation o569 receipt, undo and close ledger entry 8836).
