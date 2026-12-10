@@ -159,9 +159,18 @@ enum class Transposes : std::uint32_t {
 };
 
 enum class ReplayMode : std::uint32_t {
-    RECORD,
-    REPLAY,
+    RECORD,  // record the body, then replay it
+    REPLAY,  // replay what an earlier call recorded
+    INLINE,  // issue the body from this thread every time
 };
+
+// Recording a body costs a cycle per instruction, and a body this thread issues itself runs only as fast as the
+// thread fetches it. At K = 512 most bodies run once or twice per call and recording wins; from K = 1024 they loop
+// often enough that issuing them wins (measured on the emulator).
+template <std::uint32_t RSF>
+constexpr ReplayMode body_mode() {
+    return RSF >= 2 ? ReplayMode::INLINE : ReplayMode::RECORD;
+}
 
 enum class GroupOffset : std::uint32_t {
     ODD_COLUMNS = EIGHTH_FACE_INC,
@@ -536,6 +545,28 @@ constexpr std::uint32_t window_sort_len() {
 
 // Sort the next 32 rows of 8 lanes into one run in `dir`, then advance Dest by 32 rows.
 template <ReplayMode MODE>
+inline void sort_32_rows(const bool ascending, const bool dir);
+
+// sort_32_rows issued by this thread; out of line, so its 2 * K / 512 calls share one copy.
+template <>
+inline NOINLINE void sort_32_rows<ReplayMode::INLINE>(const bool ascending, const bool dir) {
+    load16_rows_x2<FACE_INC>();
+    window_sort<WindowSize::TWO, Stride::ONE, Stride::ONE, Order::DESCENDING, Transposes::NO_TRAILING>();
+    window_sort<WindowSize::FOUR, Stride::TWO, Stride::ONE, Transposes::NO_LEADING>(ascending);
+    window_sort<WindowSize::EIGHT, Stride::FOUR, Stride::ONE>(ascending);
+    for (std::uint32_t half = 0; half < 2; half++) {
+        window_sort<WindowSize::SIXTEEN, Stride::EIGHT, Stride::FOUR, Order::DESCENDING>();
+        TTI_SFPTRANSP;
+    }
+    window_sort<WindowSize::THIRTY_TWO, Stride::SIXTEEN, Stride::SIXTEEN>(dir);
+    for (std::uint32_t half = 0; half < 2; half++) {
+        window_sort<WindowSize::THIRTY_TWO, Stride::EIGHT, Stride::FOUR>(dir);
+        TTI_SFPTRANSP;
+    }
+    store16_rows_x2<FACE_INC, TWO_FACE_INC>();
+}
+
+template <ReplayMode MODE>
 inline void sort_32_rows(const bool ascending, const bool dir) {
     constexpr std::uint32_t w8_len = window_sort_len<WindowSize::EIGHT, Stride::FOUR, Stride::ONE>();
     constexpr std::uint32_t w16_half = window_sort_len<WindowSize::SIXTEEN, Stride::EIGHT, Stride::FOUR>() + 1;
@@ -582,6 +613,15 @@ template <
     typename Load,
     typename Store>
 inline void window_sort_replay_loop(const std::uint32_t iterations, const bool dir, Load load, Store store) {
+    if constexpr (MODE == ReplayMode::INLINE) {
+#pragma GCC unroll 1
+        for (std::uint32_t i = 0; i < iterations; i++) {
+            load();
+            window_sort<WINDOW, FROM, TO, Transposes::BOTH, FUSED>(dir);
+            store();
+        }
+        return;
+    }
     constexpr std::uint32_t whole = LOAD_LEN + window_sort_len<WINDOW, FROM, TO, Transposes::BOTH, FUSED>() + STORE_LEN;
     if constexpr (whole <= REPLAY_BANK_DEPTH) {
         if constexpr (MODE == ReplayMode::RECORD) {
@@ -663,7 +703,7 @@ inline void sort_len_k(const bool ascending) {
 }
 
 // `groups` x G / 8 unfused stride-G bodies, each advancing 8 rows; the last body of a group advances G + 8.
-template <IndicesOffset INDICES, GroupOffset GROUP_OFFSET>
+template <IndicesOffset INDICES, GroupOffset GROUP_OFFSET, ReplayMode MODE = ReplayMode::RECORD>
 inline void unfused_step_groups(const std::uint32_t groups, const bool dir) {
     static_assert(
         GROUP_OFFSET == GroupOffset::ONE_FACE || GROUP_OFFSET == GroupOffset::TWO_FACES,
@@ -671,6 +711,33 @@ inline void unfused_step_groups(const std::uint32_t groups, const bool dir) {
     constexpr std::uint32_t idx = static_cast<std::uint32_t>(INDICES);
     constexpr std::uint32_t group = static_cast<std::uint32_t>(GROUP_OFFSET);
     constexpr std::uint32_t bodies_per_group = group / HALF_FACE_INC;
+    if constexpr (MODE == ReplayMode::INLINE) {
+#pragma GCC unroll 1
+        for (std::uint32_t g = 0; g < groups; g++) {
+#pragma GCC unroll 1
+            for (std::uint32_t b = 0; b < bodies_per_group; b++) {
+                load8_rows_x2_unfused<idx, group>();
+                sort_len_k<Fused::No>(dir);
+                store_first_7_rows_x2_unfused<idx, group>();
+                if (b < bodies_per_group - 1) {
+                    store_advancing<
+                        p_sfpu::LREG7,
+                        p_sfpu::sfpmem::INT32,
+                        idx + group + 4,
+                        HALF_FACE_INC,
+                        SORT_ADDR_MOD6_INC>();
+                } else {
+                    store_advancing<
+                        p_sfpu::LREG7,
+                        p_sfpu::sfpmem::INT32,
+                        idx + group + 4,
+                        group + HALF_FACE_INC,
+                        SORT_ADDR_MOD6_INC>();
+                }
+            }
+        }
+        return;
+    }
     constexpr std::uint32_t tail_len = store_advancing_len<HALF_FACE_INC, SORT_ADDR_MOD6_INC>();
     constexpr std::uint32_t body_len =
         LOAD8_ROWS_X2_UNFUSED_LEN +
@@ -702,6 +769,191 @@ inline void fused_step_group(const bool ascending) {
     load16_rows_x2<G>();
     sort_len_k<Fused::Yes>(ascending);
     store16_rows_x2<G, ADV>();
+}
+
+// =============================================================================
+//  SFPLOADMACRO step groups
+// =============================================================================
+//
+// A fused step group (load16_rows_x2 · the stride-16 W32 layer · store16_rows_x2) issues 16 loads and stores and four
+// SFPSWAPs, each of which blocks the next SFPU instruction for a cycle: 24 cycles. Here every load is an SFPLOADMACRO
+// that also stores its LREG back, and three of the four swaps run inside the macros: 10 instructions and one swap
+// stall.
+//
+// While a macro's store is pending Quasar holds every other Dest write, and the macros count their
+// delays in issued SFPU instructions, so an explicit SFPSTORE inside a group would stall the stream for good: the group
+// issues none. Four sequence registers fit three swap macros and the store-only one, so pair 3 swaps explicitly.
+//
+//   slot  instruction                    macro swap   macro stores
+//   0     store-only   LREG0 <- near+0
+//   1     store-only   LREG1 <- near+4
+//   2     swap 0       LREG4 <- far+0
+//   3     store-only   LREG2 <- near+8    (0, 4)
+//   4     swap 1       LREG5 <- far+4
+//   5     store-only   LREG3 <- near+12   (1, 5)       LREG4
+//   6     swap 2       LREG6 <- far+8                  LREG0
+//   7     store-only   LREG7 <- far+12    (2, 6)       LREG1
+//   8     SFPNOP                                       LREG5
+//   9     SFPSWAP(3, 7)                                LREG2
+//   10-13 the next group, or the drain                 LREG6, LREG3, -, LREG7
+//
+// An operation delayed d after a macro at slot t runs at slot t + d + 1. Every store runs at least two slots after the
+// swap that wrote its LREG, each in its own slot; no macro swap runs in the slot after another swap, which the Simple
+// unit spends on the first. A group's LREGs are stored before the next group reloads them.
+
+#ifdef DISABLE_SFPLOADMACRO
+constexpr bool STEP_GROUP_MACROS = false;
+#else
+constexpr bool STEP_GROUP_MACROS = true;
+#endif
+
+// Macros are worth programming from K = 1024: at K = 512 a phase runs too few step groups to repay it.
+template <std::uint32_t K>
+constexpr bool uses_step_group_macros = STEP_GROUP_MACROS && K >= 1024;
+
+namespace macro {
+
+// Sequence word: one byte per unit, Simple [7:0], MAD [15:8], Round [23:16], Store [31:24]. Each byte selects an
+// instruction [2:0] (3 = SFPSTORE of the loaded LREG to its load address, 4 + m = template m), delays it [5:3] issued
+// SFPU instructions after the SFPLOADMACRO, and with bit 7 has the loaded LREG stand in for VB.
+constexpr std::uint32_t SELECT_STORE = 3;
+constexpr std::uint32_t SELECT_TEMPLATE0 = 4;
+constexpr std::uint32_t LOADED_LREG_AS_VB = 0x80;
+
+constexpr std::uint32_t unit_byte(
+    const std::uint32_t select, const std::uint32_t delay, const std::uint32_t flags = 0) {
+    return flags | (delay << 3) | select;
+}
+
+// Sequences 0-2 swap at once and store at 2, 3, 3; sequence 3 only stores, at 5.
+constexpr std::uint32_t SWAP_SEQUENCE_STORE_DELAY[3] = {2, 3, 3};
+constexpr std::uint32_t STORE_ONLY = 3;
+constexpr std::uint32_t STORE_ONLY_DELAY = 5;
+
+constexpr std::uint32_t sequence_word(const std::uint32_t seq) {
+    if (seq == STORE_ONLY) {
+        return unit_byte(SELECT_STORE, STORE_ONLY_DELAY) << 24;
+    }
+    return (unit_byte(SELECT_STORE, SWAP_SEQUENCE_STORE_DELAY[seq]) << 24) |
+           unit_byte(SELECT_TEMPLATE0 + seq, 0 /*delay*/, LOADED_LREG_AS_VB);
+}
+
+// MACRO_CTRL: the stores take their load's format [7:4]; the Simple and Store units count their delays in issued SFPU
+// instructions [11:8], so a bubble in the stream cannot move a store ahead of its swap.
+constexpr std::uint32_t CTRL_WORD = 0x9F0;
+
+// Slots after a run's last group in which its pending stores still run.
+constexpr std::uint32_t DRAIN_SLOTS = 4;
+
+}  // namespace macro
+
+// Program the step-group macros. Clobbers LREG0.
+inline void configure_step_group_macros() {
+    set_sfpu_ctrl<sort_sfpu_ctrl<Fused::Yes>()>();  // template capture needs the backdoor load enabled
+    // Template m: SWAP(VC = LREG m, VD = the macro's LREG4+m); a VD of 12 + m captures it instead of running it.
+    TTI_SFPSWAP(swap_imm12<Fused::Yes>(), p_sfpu::LREG0, p_sfpu::MACRO_CAPTURE_INSTR4, p_sfpswap::ALL_ROWS_MAX);
+    TTI_SFPSWAP(swap_imm12<Fused::Yes>(), p_sfpu::LREG1, p_sfpu::MACRO_CAPTURE_INSTR5, p_sfpswap::ALL_ROWS_MAX);
+    TTI_SFPSWAP(swap_imm12<Fused::Yes>(), p_sfpu::LREG2, p_sfpu::MACRO_CAPTURE_INSTR6, p_sfpswap::ALL_ROWS_MAX);
+    load_config32<p_sfpconfig::MACRO_SEQ0, (macro::sequence_word(0) >> 16), (macro::sequence_word(0) & 0xFFFF)>();
+    load_config32<p_sfpconfig::MACRO_SEQ1, (macro::sequence_word(1) >> 16), (macro::sequence_word(1) & 0xFFFF)>();
+    load_config32<p_sfpconfig::MACRO_SEQ2, (macro::sequence_word(2) >> 16), (macro::sequence_word(2) & 0xFFFF)>();
+    load_config32<p_sfpconfig::MACRO_SEQ3, (macro::sequence_word(3) >> 16), (macro::sequence_word(3) & 0xFFFF)>();
+    TTI_SFPCONFIG(macro::CTRL_WORD, p_sfpconfig::MACRO_CTRL, SFPCFG_IMM16);
+    // An SFPLOADMACRO issued right after the last SFPCONFIG could read the old sequence or control word.
+    TTI_SFPNOP(0 /*srcs_wr_done*/, 0 /*srcs_rd_done*/, 0 /*dest_done*/);
+    TTI_SFPNOP(0 /*srcs_wr_done*/, 0 /*srcs_rd_done*/, 0 /*dest_done*/);
+}
+
+// SFPLOADMACRO takes the row address [10:1] and the LREG index bit 2 in bit 0.
+template <std::uint32_t SEQ, std::uint32_t LREG, std::uint32_t ROW, std::uint32_t ADDR_MOD = ADDR_MOD_7>
+inline void macro_load() {
+    static_assert(ROW % 2 == 0, "macro loads address even rows");
+    TTI_SFPLOADMACRO(SEQ, LREG & 3 /*lreg_ind_lo*/, p_sfpu::sfpmem::INT32, ADDR_MOD, 0 /*done*/, ROW >> 1, LREG >> 2);
+}
+
+// fused_step_group<G, ADV>, all eight stores scheduled by the loads; see the table above. Swaps fix their operand
+// order, so an ascending group loads the second strip into LREG0-3 instead.
+template <std::uint32_t G, std::uint32_t ADV, bool ASCENDING>
+inline void macro_step_group() {
+    constexpr std::uint32_t near = ASCENDING ? G : 0;
+    constexpr std::uint32_t far = ASCENDING ? 0 : G;
+    constexpr std::uint32_t last_addr_mod = ADV == SORT_ADDR_MOD6_INC ? ADDR_MOD_6 : ADDR_MOD_7;
+    macro_load<macro::STORE_ONLY, p_sfpu::LREG0, near + 0>();
+    macro_load<macro::STORE_ONLY, p_sfpu::LREG1, near + 4>();
+    macro_load<0, p_sfpu::LREG4, far + 0>();
+    macro_load<macro::STORE_ONLY, p_sfpu::LREG2, near + 8>();
+    macro_load<1, p_sfpu::LREG5, far + 4>();
+    macro_load<macro::STORE_ONLY, p_sfpu::LREG3, near + 12>();
+    macro_load<2, p_sfpu::LREG6, far + 8>();
+    macro_load<macro::STORE_ONLY, p_sfpu::LREG7, far + 12, last_addr_mod>();
+    TTI_SFPNOP(0 /*srcs_wr_done*/, 0 /*srcs_rd_done*/, 0 /*dest_done*/);  // the Simple unit is busy after swap 2
+    TTI_SFPSWAP(swap_imm12<Fused::Yes>(), p_sfpu::LREG3, p_sfpu::LREG7, p_sfpswap::ALL_ROWS_MAX);
+    if constexpr (ADV != 0 && ADV != SORT_ADDR_MOD6_INC) {
+        TTI_INCRWC(0 /*rwc_cr*/, 0 /*rwc_a*/, 0 /*rwc_b*/, ADV);
+    }
+}
+
+// Let a run's last stores run before anything else writes Dest or waits for the SFPU.
+inline void drain_step_group_macros() {
+#pragma GCC unroll 4
+    for (std::uint32_t slot = 0; slot < macro::DRAIN_SLOTS; slot++) {
+        TTI_SFPNOP(0 /*srcs_wr_done*/, 0 /*srcs_rd_done*/, 0 /*dest_done*/);
+    }
+}
+
+// `count` fused step groups in `dir`, each ADV rows after the last; needs configure_step_group_macros.
+template <std::uint32_t G, std::uint32_t ADV>
+inline void macro_step_groups(const std::uint32_t count, const bool dir) {
+    if (dir) {
+#pragma GCC unroll 1
+        for (std::uint32_t i = 0; i < count; i++) {
+            macro_step_group<G, ADV, true>();
+        }
+    } else {
+#pragma GCC unroll 1
+        for (std::uint32_t i = 0; i < count; i++) {
+            macro_step_group<G, ADV, false>();
+        }
+    }
+    drain_step_group_macros();
+}
+
+// `pairs` x (the stride-32 group advancing one face, then the one advancing three), as fused_step_group pairs.
+template <bool MACROS>
+inline void step_group_pairs(const std::uint32_t pairs, const bool dir) {
+    if constexpr (MACROS) {
+        if (dir) {
+#pragma GCC unroll 1
+            for (std::uint32_t i = 0; i < pairs; i++) {
+                macro_step_group<TWO_FACE_INC, FACE_INC, true>();
+                macro_step_group<TWO_FACE_INC, THREE_FACE_INC, true>();
+            }
+        } else {
+#pragma GCC unroll 1
+            for (std::uint32_t i = 0; i < pairs; i++) {
+                macro_step_group<TWO_FACE_INC, FACE_INC, false>();
+                macro_step_group<TWO_FACE_INC, THREE_FACE_INC, false>();
+            }
+        }
+        drain_step_group_macros();
+    } else {
+        for (std::uint32_t i = 0; i < pairs; i++) {
+            fused_step_group<TWO_FACE_INC, FACE_INC>(dir);
+            fused_step_group<TWO_FACE_INC, THREE_FACE_INC>(dir);
+        }
+    }
+}
+
+// `count` stride-16 W32 layers on row groups GROUP_OFFSET apart, each advancing ADVANCE: window_sort_rows<THIRTY_TWO,
+// SIXTEEN, SIXTEEN>, through the macros when MACROS.
+template <bool MACROS, GroupOffset GROUP_OFFSET, DstAdvance ADVANCE>
+inline void sort_len_k_rows(const std::uint32_t count, const bool dir) {
+    if constexpr (MACROS) {
+        macro_step_groups<static_cast<std::uint32_t>(GROUP_OFFSET), static_cast<std::uint32_t>(ADVANCE)>(count, dir);
+    } else {
+        window_sort_rows<WindowSize::THIRTY_TWO, Stride::SIXTEEN, Stride::SIXTEEN, GROUP_OFFSET, ADVANCE, Fused::Yes>(
+            count, dir);
+    }
 }
 
 // =============================================================================
@@ -751,14 +1003,28 @@ inline void transpose_faces() {
     // MOVD2B does not wait for SrcB; WAIT_SFPU drains the SFPU stores before the face moves read Dest.
     TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH, p_stall::WAIT_SFPU, p_stall::SRCB_VLD);
     set_dest_rwc<0>();
-    load_replay_buf<0, FACE_TRANSPOSE_LEN>([] { face_transpose_32b(); });
-    for (std::uint32_t face = 0; face < N; face++) {
-        replay<0, FACE_TRANSPOSE_LEN>();
-    }
-    if constexpr (FUSED == Fused::No) {
-        set_dest_rwc<IDX>();
+    if constexpr (body_mode<N / 2>() == ReplayMode::INLINE) {
+#pragma GCC unroll 1
+        for (std::uint32_t face = 0; face < N; face++) {
+            face_transpose_32b();
+        }
+        if constexpr (FUSED == Fused::No) {
+            set_dest_rwc<IDX>();
+#pragma GCC unroll 1
+            for (std::uint32_t face = 0; face < N; face++) {
+                face_transpose_32b();
+            }
+        }
+    } else {
+        load_replay_buf<0, FACE_TRANSPOSE_LEN>([] { face_transpose_32b(); });
         for (std::uint32_t face = 0; face < N; face++) {
             replay<0, FACE_TRANSPOSE_LEN>();
+        }
+        if constexpr (FUSED == Fused::No) {
+            set_dest_rwc<IDX>();
+            for (std::uint32_t face = 0; face < N; face++) {
+                replay<0, FACE_TRANSPOSE_LEN>();
+            }
         }
     }
     set_dest_rwc<0>();
@@ -776,21 +1042,13 @@ inline void transpose_faces() {
 // Stride-64 / stride-32 / stride-16 cascade down one Dest column, starting at that column's RWC base.
 template <std::uint32_t RSF>
 inline NOINLINE void canonical_big_block(const std::uint32_t col_rwc, const bool dir) {
+    constexpr bool macros = uses_step_group_macros<RSF * 512>;
     if constexpr (RSF >= 4) {
-        window_sort_rows<
-            WindowSize::THIRTY_TWO,
-            Stride::SIXTEEN,
-            Stride::SIXTEEN,
-            GroupOffset::FOUR_FACES,
-            DstAdvance::ONE_FACE,
-            Fused::Yes>(RSF, dir);
+        sort_len_k_rows<macros, GroupOffset::FOUR_FACES, DstAdvance::ONE_FACE>(RSF, dir);
         reset_dest_rwc(col_rwc);
     }
     if constexpr (RSF >= 2) {
-        for (std::uint32_t i = 0; i < RSF / 2; i++) {
-            fused_step_group<TWO_FACE_INC, FACE_INC>(dir);
-            fused_step_group<TWO_FACE_INC, THREE_FACE_INC>(dir);
-        }
+        step_group_pairs<macros>(RSF / 2, dir);
         reset_dest_rwc(col_rwc);
         window_sort_rows<
             WindowSize::THIRTY_TWO,
@@ -798,7 +1056,9 @@ inline NOINLINE void canonical_big_block(const std::uint32_t col_rwc, const bool
             Stride::ONE,
             GroupOffset::ONE_FACE,
             DstAdvance::TWO_FACES,
-            Fused::Yes>(RSF, dir);
+            Fused::Yes,
+            IndicesOffset::NONE,
+            body_mode<RSF>()>(RSF, dir);
         reset_dest_rwc(col_rwc);
     } else {
         load16_rows_x2<FACE_INC>();
@@ -822,7 +1082,15 @@ template <std::uint32_t RSF, WindowSize WINDOW, Stride FROM>
 inline void sort_transposed_column_pairs(const bool dir) {
     constexpr std::uint32_t faces = 2 * RSF;
     transpose_faces<faces, Fused::Yes, 0>();
-    window_sort_rows<WINDOW, FROM, Stride::ONE, GroupOffset::ODD_COLUMNS, DstAdvance::ONE_FACE, Fused::Yes>(faces, dir);
+    window_sort_rows<
+        WINDOW,
+        FROM,
+        Stride::ONE,
+        GroupOffset::ODD_COLUMNS,
+        DstAdvance::ONE_FACE,
+        Fused::Yes,
+        IndicesOffset::NONE,
+        body_mode<RSF>()>(faces, dir);
     set_dest_rwc<0>();
     transpose_faces<faces, Fused::Yes, 0>();
 }
@@ -833,24 +1101,32 @@ inline bool local_sort_head(const bool ascending) {
     constexpr std::uint32_t rsf = Geometry<K>::rsf;
     constexpr bool early_exit = EARLY_EXIT == EarlyExit::Yes;
     constexpr bool flip_per_round = !early_exit || (rsf >> 1) > 1;
+    constexpr bool macros = uses_step_group_macros<K>;
     bool dir = ascending;
 
     for (std::uint32_t col = 0; col < 2; col++) {
         const std::uint32_t col_rwc = col * ODD_COLUMN_RWC;
-        sort_32_rows<ReplayMode::RECORD>(ascending, dir);
+        constexpr ReplayMode first_mode = body_mode<rsf>();
+        constexpr ReplayMode rest_mode = first_mode == ReplayMode::INLINE ? ReplayMode::INLINE : ReplayMode::REPLAY;
+        // With one block per column nothing records between the columns' blocks, so the odd column replays the W8 /
+        // W16 bodies the even column recorded.
+        if (rsf == 1 && col == 1) {
+            sort_32_rows<rest_mode>(ascending, dir);
+        } else {
+            sort_32_rows<first_mode>(ascending, dir);
+        }
         if constexpr (rsf > 1) {
             dir = !dir;
         }
         for (std::uint32_t i = 1; i < rsf; i++) {
-            sort_32_rows<ReplayMode::REPLAY>(ascending, dir);
+            sort_32_rows<rest_mode>(ascending, dir);
             dir = !dir;
         }
         reset_dest_rwc(col_rwc);
 
         if constexpr (rsf >= 2) {
             for (std::uint32_t i = 0; i < (rsf >> 1); i++) {
-                fused_step_group<TWO_FACE_INC, FACE_INC>(dir);
-                fused_step_group<TWO_FACE_INC, THREE_FACE_INC>(dir);
+                step_group_pairs<macros>(1, dir);
                 if constexpr (flip_per_round) {
                     dir = !dir;
                 }
@@ -864,7 +1140,9 @@ inline bool local_sort_head(const bool ascending) {
                     Stride::ONE,
                     GroupOffset::ONE_FACE,
                     DstAdvance::TWO_FACES,
-                    Fused::Yes>(2 /*iterations*/, dir);
+                    Fused::Yes,
+                    IndicesOffset::NONE,
+                    body_mode<rsf>()>(2 /*iterations*/, dir);
                 if constexpr (flip_per_round) {
                     dir = !dir;
                 }
@@ -883,13 +1161,7 @@ inline bool local_sort_head(const bool ascending) {
 
     if constexpr (!early_exit) {
         set_lane_flip<LaneFlip::EVERY_LANE>();
-        window_sort_rows<
-            WindowSize::THIRTY_TWO,
-            Stride::SIXTEEN,
-            Stride::SIXTEEN,
-            GroupOffset::ODD_COLUMNS,
-            DstAdvance::ONE_FACE,
-            Fused::Yes>(2 * rsf, dir);
+        sort_len_k_rows<macros, GroupOffset::ODD_COLUMNS, DstAdvance::ONE_FACE>(2 * rsf, dir);
         set_dest_rwc<0>();
         canonical_big_block_columns<rsf>(dir);
         clear_lane_flip();
@@ -1135,6 +1407,9 @@ inline void _topk_xl_local_sort_generic_(const bool ascending) {
     constexpr std::uint32_t rsf = Geometry<K>::rsf;
     set_addr_mod6<SORT_ADDR_MOD6_INC>();
     set_sfpu_ctrl<sort_sfpu_ctrl<Fused::Yes>()>();
+    if constexpr (uses_step_group_macros<K>) {
+        configure_step_group_macros();
+    }
     set_dest_rwc<0>();
 
     const bool dir = local_sort_head<K, EARLY_EXIT>(ascending);
@@ -1188,17 +1463,12 @@ inline void _topk_xl_merge_() {
                   store8_rows_x2_unfused_len<HALF_FACE_INC, fold>();
     static_assert(body_len <= REPLAY_BANK_DEPTH, "the merge body must fit 32 slots");
 
-    set_addr_mod6<fold>();
-    set_sfpu_ctrl<sort_sfpu_ctrl<FUSED>()>();
-    set_dest_rwc<0>();
-    if constexpr (fused) {
-        load_replay_buf<0, body_len>([] {
+    const auto body = [] {
+        if constexpr (fused) {
             load16_rows_x2<distance>();
             window_sort<WindowSize::THIRTY_TWO, Stride::SIXTEEN, Stride::SIXTEEN, Order::DESCENDING>();
             store4_rows_top_only<FACE_INC, fold>();
-        });
-    } else {
-        load_replay_buf<0, body_len>([] {
+        } else {
             load8_rows_x2_unfused<idx, distance>();
             window_sort<
                 WindowSize::THIRTY_TWO,
@@ -1208,12 +1478,34 @@ inline void _topk_xl_merge_() {
                 Transposes::BOTH,
                 Fused::No>();
             store8_rows_x2_unfused<idx, distance, HALF_FACE_INC, fold>();
-        });
-    }
-    for (std::uint32_t col = 0; col < 2; col++) {
-        reset_dest_rwc(col * ODD_COLUMN_RWC);
-        for (std::uint32_t i = 0; i < n_iters; i++) {
-            replay<0, body_len>();
+        }
+    };
+
+    set_addr_mod6<fold>();
+    set_sfpu_ctrl<sort_sfpu_ctrl<FUSED>()>();
+    if constexpr (fused && uses_step_group_macros<K>) {
+        configure_step_group_macros();
+        for (std::uint32_t col = 0; col < 2; col++) {
+            reset_dest_rwc(col * ODD_COLUMN_RWC);
+            // Stores the second run's half too, into slots that die with it.
+            macro_step_groups<distance, FACE_INC>(n_iters, false /*ascending*/);
+        }
+    } else if constexpr (body_mode<geometry::rsf>() == ReplayMode::INLINE) {
+        for (std::uint32_t col = 0; col < 2; col++) {
+            reset_dest_rwc(col * ODD_COLUMN_RWC);
+#pragma GCC unroll 1
+            for (std::uint32_t i = 0; i < n_iters; i++) {
+                body();
+            }
+        }
+    } else {
+        set_dest_rwc<0>();
+        load_replay_buf<0, body_len>(body);
+        for (std::uint32_t col = 0; col < 2; col++) {
+            reset_dest_rwc(col * ODD_COLUMN_RWC);
+            for (std::uint32_t i = 0; i < n_iters; i++) {
+                replay<0, body_len>();
+            }
         }
     }
     set_dest_rwc<0>();
@@ -1232,11 +1524,16 @@ inline void _topk_xl_rebuild_(const bool ascending) {
     set_dest_rwc<0>();
 
     if constexpr (fused) {
+        if constexpr (uses_step_group_macros<K>) {
+            configure_step_group_macros();
+        }
         sort_transposed_column_pairs<rsf, WindowSize::THIRTY_TWO, Stride::EIGHT>(ascending);
         canonical_big_block_columns<rsf>(ascending);
     } else {
         constexpr IndicesOffset indices = geometry::tps == 2 ? IndicesOffset::TWO_TILES : IndicesOffset::ONE_TILE;
         constexpr std::uint32_t idx = static_cast<std::uint32_t>(indices);
+        constexpr ReplayMode mode = body_mode<rsf>();
+        constexpr ReplayMode again = mode == ReplayMode::INLINE ? ReplayMode::INLINE : ReplayMode::REPLAY;
         transpose_faces<n_iters_column_pairs, Fused::No, idx>();
 
         window_sort_rows<
@@ -1246,7 +1543,8 @@ inline void _topk_xl_rebuild_(const bool ascending) {
             GroupOffset::HALF_FACE,
             DstAdvance::ONE_FACE,
             Fused::No,
-            indices>(n_iters_column_pairs, ascending);
+            indices,
+            mode>(n_iters_column_pairs, ascending);
         set_dest_rwc<ODD_COLUMN_RWC>();
         window_sort_rows<
             WindowSize::THIRTY_TWO,
@@ -1256,7 +1554,7 @@ inline void _topk_xl_rebuild_(const bool ascending) {
             DstAdvance::ONE_FACE,
             Fused::No,
             indices,
-            ReplayMode::REPLAY>(n_iters_column_pairs, ascending);
+            again>(n_iters_column_pairs, ascending);
         set_dest_rwc<0>();
 
         transpose_faces<n_iters_column_pairs, Fused::No, idx>();
@@ -1271,14 +1569,15 @@ inline void _topk_xl_rebuild_(const bool ascending) {
                     GroupOffset::FOUR_FACES,
                     DstAdvance::HALF_FACE,
                     Fused::No,
-                    indices>(8 /*iterations*/, ascending);
+                    indices,
+                    mode>(8 /*iterations*/, ascending);
                 reset_dest_rwc(col_rwc);
             }
             if constexpr (rsf >= 2) {
-                unfused_step_groups<indices, GroupOffset::TWO_FACES>(rsf >> 1, ascending);
+                unfused_step_groups<indices, GroupOffset::TWO_FACES, mode>(rsf >> 1, ascending);
                 reset_dest_rwc(col_rwc);
             }
-            unfused_step_groups<indices, GroupOffset::ONE_FACE>(rsf, ascending);
+            unfused_step_groups<indices, GroupOffset::ONE_FACE, mode>(rsf, ascending);
             reset_dest_rwc(col_rwc);
             window_sort_rows<
                 WindowSize::THIRTY_TWO,
@@ -1287,7 +1586,8 @@ inline void _topk_xl_rebuild_(const bool ascending) {
                 GroupOffset::HALF_FACE,
                 DstAdvance::ONE_FACE,
                 Fused::No,
-                indices>(n_iters_column_pairs, ascending);
+                indices,
+                mode>(n_iters_column_pairs, ascending);
             reset_dest_rwc(ODD_COLUMN_RWC - col_rwc);  // next column's base; 0 after the odd column
         }
     }
@@ -1308,6 +1608,9 @@ inline void _topk_xl_rebuild_columns_(const bool ascending) {
     static_assert(K == 1024, "the column rebuild sorts the 64-row columns of one K = 1024 tile");
     set_addr_mod6<SORT_ADDR_MOD6_INC>();
     set_sfpu_ctrl<sort_sfpu_ctrl<Fused::Yes>()>();
+    if constexpr (uses_step_group_macros<K>) {
+        configure_step_group_macros();
+    }
     canonical_big_block_columns<Geometry<K>::rsf>(ascending);
     set_sfpu_ctrl<0>();
 }
