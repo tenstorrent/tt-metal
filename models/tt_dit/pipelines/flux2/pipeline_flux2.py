@@ -46,6 +46,13 @@ _DEFAULT_RESOLUTIONS = ((1024, 1024), (2048, 2048))
 # The prompt's token count, padded to it whatever the prompt.
 _PROMPT_SEQUENCE_LENGTH = 512
 
+# The transformer widths (attention heads times head size) whose linear layers
+# have measured row-independent matmul configs in utils/matmul.py. Only FLUX.2
+# klein 4B and its base model have this width, 3072. FLUX.2-dev (6144) has no
+# measured configs, so it keeps the 1D kernel and the configs chosen per row
+# count (see `Flux2Transformer`).
+_ROW_INDEPENDENT_MATMUL_WIDTHS = (3072,)
+
 # The parallel layout per mesh shape: the DiT's SP and TP axes, the text encoder's TP axis, the VAE's
 # channel (TP) and row (H) axes, and the CCL links and topology.
 _PRESETS_WH: dict[tuple[int, ...], dict] = {
@@ -239,6 +246,7 @@ class Flux2Pipeline(PipelineAPIMixin):
             shard_prompt=self._shard_prompt,
             guidance_embeds=self._guidance_embeds,
             row_capacity=self._transformer_row_capacity(),
+            row_independent_matmul_config=num_heads * head_dim in _ROW_INDEPENDENT_MATMUL_WIDTHS,
         )
 
         self._pos_embed = self._torch_transformer.pos_embed
