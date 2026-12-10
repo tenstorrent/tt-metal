@@ -31,7 +31,7 @@ def generate_input_dimensions(max_size: int) -> list[tuple[int, int]]:
     Parameters:
     max_size (int): Maximum number of tiles the resulting tensor can have.
     Returns:
-    List[tuple[int, int]]: A list of tuples representing the width and height of the input tensor in tiles.
+    List[tuple[int, int]]: A list of (height, width) tuples of the input tensor in tiles.
     """
     dimensions = []
     for width in range(1, max_size + 1):
@@ -54,13 +54,19 @@ def generate_input_dimensions(max_size: int) -> list[tuple[int, int]]:
     return dimensions
 
 
+# perf_fast_tilize.py publishes the 16-tile grid; functional checks that grid as well as the 25-tile one.
+PERF_DIMENSIONS = generate_input_dimensions(16)
+DIMENSIONS = generate_input_dimensions(25)
+DIMENSIONS += [d for d in PERF_DIMENSIONS if d not in DIMENSIONS]
+
+
 @skip_for_blackhole
 @parametrize(
     formats=input_output_formats(
         [DataFormat.Float32, DataFormat.Float16_b, DataFormat.Bfp8_b]
     ),
     dest_acc=[DestAccumulation.Yes, DestAccumulation.No],
-    dimensions=generate_input_dimensions(25),
+    dimensions=DIMENSIONS,
 )
 def test_fast_tilize(
     formats,
