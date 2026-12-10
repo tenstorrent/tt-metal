@@ -146,17 +146,28 @@ FORCE_INLINE void gather(uint32_t tokens_per_tile) {
     gathered_cb.push_back(n_activated_expert_tiles);
 }
 
+// Offset of (row, column) in an index tile.
+FORCE_INLINE uint32_t index_tile_offset(uint32_t row, uint32_t column) {
+    uint32_t face = (row < rows_per_face ? 0 : 2) + (column < columns_per_face ? 0 : 1);
+    return face * elements_per_face + (row % rows_per_face) * columns_per_face + column % columns_per_face;
+}
+
 // Overwrite all n_activated_experts index entries for a single (tile-local) row with SENTINEL.
-// Mirrors the face/column addressing used by gather() so it patches the exact output indices.
 FORCE_INLINE void overwrite_index_row_with_sentinel(
     volatile tt_l1_ptr uint16_t* idx_ptr, uint32_t row, uint32_t n_activated_experts, uint16_t sentinel) {
-    uint32_t face_row = row % rows_per_face;
-    uint32_t face_base = (row < rows_per_face) ? 0 : 2;
-
     for (uint32_t expert = 0; expert < n_activated_experts; expert++) {
-        uint32_t face_col = expert % columns_per_face;
-        uint32_t face = face_base + (expert < columns_per_face ? 0 : 1);
-        uint32_t offset = face * elements_per_face + face_row * columns_per_face + face_col;
-        idx_ptr[offset] = sentinel;
+        idx_ptr[index_tile_offset(row, expert)] = sentinel;
+    }
+}
+
+// Replace a row's n_activated_experts expert ids with their labels.
+FORCE_INLINE void relabel_index_row(
+    volatile tt_l1_ptr uint16_t* idx_ptr,
+    uint32_t row,
+    uint32_t n_activated_experts,
+    volatile tt_l1_ptr uint32_t* labels) {
+    for (uint32_t expert = 0; expert < n_activated_experts; expert++) {
+        const uint32_t offset = index_tile_offset(row, expert);
+        idx_ptr[offset] = static_cast<uint16_t>(labels[idx_ptr[offset]]);
     }
 }

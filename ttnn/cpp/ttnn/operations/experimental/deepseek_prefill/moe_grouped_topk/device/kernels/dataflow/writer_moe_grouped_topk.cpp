@@ -321,6 +321,8 @@ void kernel_main() {
     constexpr uint32_t remainder_tokens_per_tile = get_named_compile_time_arg_val("remainder_tokens_per_tile");
     constexpr uint32_t cb_gathered_sigmoid = get_named_compile_time_arg_val("cb_gathered_sigmoid");
     constexpr uint32_t cb_padding_config = get_named_compile_time_arg_val("cb_padding_config");
+    constexpr bool relabel = get_named_compile_time_arg_val("relabel") != 0;
+    constexpr uint32_t cb_expert_labels = get_named_compile_time_arg_val("cb_expert_labels");
     // Test-only debug output.
     constexpr uint32_t cb_biased_dump = get_named_compile_time_arg_val("cb_biased_dump");
     constexpr uint32_t dump_biased_scores = get_named_compile_time_arg_val("dump_biased_scores");
@@ -337,6 +339,7 @@ void kernel_main() {
     constexpr auto indices_args = TensorAccessorArgs<weights_args.next_compile_time_args_offset()>();
     constexpr auto padding_config_args = TensorAccessorArgs<indices_args.next_compile_time_args_offset()>();
     constexpr auto biased_args = TensorAccessorArgs<padding_config_args.next_compile_time_args_offset()>();
+    constexpr auto labels_args = TensorAccessorArgs<biased_args.next_compile_time_args_offset()>();
 
     const auto weights_accessor = TensorAccessor(weights_args, weights_addr, weights_page_size);
     const auto indices_accessor = TensorAccessor(indices_args, indices_addr, indices_page_size);
@@ -358,6 +361,18 @@ void kernel_main() {
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(padding_config_l1_addr);
         num_real_tokens = padding_config_ptr[0];
         pad_side = padding_config_ptr[1];
+    }
+
+    // This layer's label row, read once.
+    volatile tt_l1_ptr uint32_t* labels = nullptr;
+    if constexpr (relabel) {
+        const auto labels_accessor = TensorAccessor(labels_args, get_common_arg_val<uint32_t>(0));
+        const uint32_t labels_row = get_common_arg_val<uint32_t>(1);
+        cb_reserve_back(cb_expert_labels, 1);
+        const uint32_t labels_l1_addr = get_write_ptr(cb_expert_labels);
+        noc_async_read_page(labels_row, labels_accessor, labels_l1_addr);
+        noc_async_read_barrier();
+        labels = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(labels_l1_addr);
     }
 
     Noc noc;
@@ -412,6 +427,15 @@ void kernel_main() {
             width_tiles,
             n_activated_experts,
             n_activated_expert_tiles>(tokens_per_tile);
+
+        // After gather: it reads scores by id.
+        if constexpr (relabel) {
+            volatile tt_l1_ptr uint16_t* idx_ptr =
+                reinterpret_cast<volatile tt_l1_ptr uint16_t*>(out_indices_cb.get_read_ptr());
+            for (uint32_t row = 0; row < tokens_per_tile; row++) {
+                relabel_index_row(idx_ptr, row, n_activated_experts, labels);
+            }
+        }
 
         // Overwrite indices for padded token rows with SENTINEL = experts (num_routed_experts).
         // Topk compute ran normally for all rows; we only patch the output indices here.
