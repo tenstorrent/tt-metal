@@ -14,12 +14,19 @@
 - Checks: selftest1700.py all ok; dry1700.sh chain all ok; bash -n and ttp killscan clean; the CPU job-body dry run
   reached 41 ok, 0 miss before its 280 s timeout (cases C D E G not reached).
 
-## Launched (see the detach names in the run's result.json / the notes of the run)
-- yyz2-c21u08: `BOX1700=yyz2-c21u08 LOCKMAX1700=7200 ttp detach t1700-pic --idle-ok "waits on the lane lock" --
-  tt-project/t1700/chain1700.sh e1 pic e2 pic` (2 device jobs)
-- yyz2-d30u08: `BOX1700=yyz2-d30u08 LOCKMAX1700=7200 ttp detach t1700-sec --idle-ok "waits on the lane lock" --
-  tt-project/t1700/chain1700.sh s1` (1 device job). 1 job spare of the 4 allowed.
-- Probe: `tt-project/t1700/probe1700.sh <detach name>` (0 ended, 1 running).
+## Launched 09:30-09:32 EST (run 6579; commit 2 is df7771699a71)
+- yyz2-c21u08: detach `t1700-pic2` = `chain1700.sh e1 pic e2 pic` (2 device jobs), LOCKMAX1700=7200.
+  The first try (`t1700-pic`) ended CHAIN_FAIL in 2 s before any box was touched: both chains started together and
+  raced on the local tree copy (chain1700.sh:296-300, `rm -rf` + `git archive | tar -x` with no lock). The copy that
+  stayed, /home/smarton/fasth3/data/t1700/stage/tree-d9649bb06011, was compared with `git archive | tar --compare`:
+  no content difference, 14910 files. Start chains one after the other, not together.
+- yyz2-d30u08: detach `t1700-sec` = `chain1700.sh s1` (1 device job; blocks A C E F A C E F). 1 job spare of 4.
+- Both wait for the lane lock at the `_stage` step (c21u08 held by ttproject task 11540, d30u08 by tt-buddy task 4670).
+- Logs: tt-project/state/runs/6579/t1700-pic2.log, t1700-sec.log; chain folders /home/smarton/fasth3/data/t1700/chain/<box>.
+- Ended? `ttp detach --check tt-project/state/runs/6579/t1700-pic2.rc` (and `…/t1700-sec.rc`).
+- Change ledger: #9086 (yyz2-c21u08), #9087 (yyz2-d30u08), #9088 (yyz2-c31u02, the rows folder); the look folder's
+  entry is still to add when it is built.
+- Spend at hand-off of run 6579: about $25 of $50. Keep the next runs lean (no wide subagent edits).
 
 ## Next steps (after the chains end)
 1. Read $D/chain/<box>/ logs (D=/home/smarton/fasth3/data/t1700): CHAIN_DONE or CHAIN_FAIL; post/STOCK-EQ.txt must say
