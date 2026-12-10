@@ -146,6 +146,11 @@ class M4PrefillAttention:
     # ------------------------------------------------------------------ indexer
     def index_keys(self, x, tab):
         """x [1,1,t,H] (this chip) -> pooled, normed, roped keys gathered over SP [1,1,T/4,128] and raw keys."""
+        keys, raw = self.pooled_keys(x, tab)
+        return self._gather(keys, dim=2), raw
+
+    def pooled_keys(self, x, tab):
+        """x [1,1,t,H] (this chip) -> this chip's pooled, normed, roped keys [1,1,t/4,128] and raw keys."""
         c = self.cfg
         t = x.shape[2]
         raw = ttnn.linear(x, self.wk_idx, dtype=ttnn.float32)  # [1,1,t,128]
@@ -169,7 +174,7 @@ class M4PrefillAttention:
         pooled = ttnn.typecast(pooled, ttnn.bfloat16)  # [1,1,G,128]
         normed = ttnn.rms_norm(pooled, weight=self.idx_k_gain, epsilon=self.eps)
         keys = self._rope_lead(normed, tab["acos"], tab["asin"])
-        return self._gather(keys, dim=2), raw
+        return keys, raw
 
     def _rope_lead(self, x, cos, sin):
         """Index heads keep logical order (rope = the LEADING idx_rotary_dim columns)."""
