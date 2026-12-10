@@ -113,13 +113,15 @@ SUB_BYTE_DATACOPY_FORMATS = [
 ]
 
 
-def get_datacopy_input_dimensions(dest_acc):
-    """The sizes shared with Quasar plus the dest-full blocks, as on Quasar.
+def get_datacopy_input_dimensions(dest_acc, tile_dimensions):
+    """The sizes shared with Quasar, plus the dest-full blocks for 32x32 tiles.
 
-    Every tile shape takes the 32x32 dest-full blocks: this runner stores each
-    16x16 or 16x32 tile in a 32x32 tile slot, so the block count and the Dest
-    capacity are both in 32x32 tiles.
+    16x16 and 16x32 tiles skip them: the block count is in 32x32 tile slots and
+    the non-tilize kernel reads only the block counts, so their dest-full blocks
+    repeat the [32, 256] and [64, 64] blocks.
     """
+    if list(tile_dimensions) != [32, 32]:
+        return DATACOPY_SHARED_INPUT_DIMENSIONS
     return DATACOPY_SHARED_INPUT_DIMENSIONS + [
         dims
         for dims in generate_perf_input_dimensions(dest_acc)
