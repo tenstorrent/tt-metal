@@ -103,6 +103,14 @@ def test_m4_kv_chunk_table(mesh_device, device_params, latent_dtype, tmp_path):
     lat_bytes = 16 * caches.latent.shape[-1] * (1 if latent_dtype == ttnn.fp8_e4m3 else 2)
     assert table.lookup(0, 16, 0, 0).noc_addr == table.lookup(0, 0, 0, 0).noc_addr + lat_bytes, "16-tok halves"
     assert table.lookup(0, 16, 0, 0).size_bytes == lat_bytes and table.lookup(0, 0, 0, 1).size_bytes == 4352
+    # PREFILL_M4_MIGRATE_INDEX_K=0: latent-only roster, same latent entries.
+    lat_only = ttnn.experimental.disaggregation.import_from_protobuf_file(build_and_serialize_kv_chunk_table(
+        mesh_device=mesh_device, kv_cache=caches, num_layers=LAYERS, sp=sp, chunk_size=CHUNK, pool_ratio=pool,
+        path=str(tmp_path / "m4_latent_only.pb"), include_index_k=False))
+    assert [lat_only.config_name(i) for i in range(lat_only.num_configs())] == ["00"]
+    assert lat_only.total_entries() * 2 > table.total_entries() > lat_only.total_entries()
+    for pos in (0, 16, CHUNK - 16, T - 16):
+        assert lat_only.lookup(LAYERS - 1, pos, USERS - 1, 0).noc_addr == table.lookup(LAYERS - 1, pos, USERS - 1, 0).noc_addr
     device_map = {(m, c): uid for uid, m, c in _enumerate_devices(mesh_device)}
 
     lat_w, key_w = caches.latent.shape[-1], caches.keys.shape[-1]

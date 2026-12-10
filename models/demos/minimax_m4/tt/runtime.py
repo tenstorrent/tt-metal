@@ -172,22 +172,27 @@ class TtM4PrefillRuntime:
 
     # ------------------------------------------------------------------ KV table (milestone 3 hand-off)
     def kv_migration_stages(self, kv_cache, first_layer_idx=None, num_my_layers=None):
-        """One KvCacheStage per migratable cache, in build_kv_chunk_table's config order: latent, index_k. Both
-        hold every layer of this stage, so both carry the same range."""
+        """One KvCacheStage per migratable cache, in build_kv_chunk_table's config order: latent, index_k (index_k
+        only with PREFILL_M4_MIGRATE_INDEX_K=1, the default). Both hold every layer of this stage: same range."""
         from models.demos.common.prefill.runners.migration import KvCacheStage
 
         first = self.config.first_layer_idx if first_layer_idx is None else int(first_layer_idx)
         n = self.config.num_layers if num_my_layers is None else int(num_my_layers)
-        return [KvCacheStage(int(t.buffer_address()), first, n) for t in (kv_cache.latent, kv_cache.keys)]
+        from models.demos.minimax_m4.tt.runners.kv_chunk_table import migrate_index_k
+
+        caches = (kv_cache.latent, kv_cache.keys) if migrate_index_k() else (kv_cache.latent,)
+        return [KvCacheStage(int(t.buffer_address()), first, n) for t in caches]
 
     def build_kv_chunk_table(self, kv_cache, path, *, first_layer_idx=0, num_my_layers=None, stage_layouts=None):
-        """Configs "00" latent (32 tok / chunk) and "01" index_k (128 tok / chunk); see runners/kv_chunk_table.py."""
-        from models.demos.minimax_m4.tt.runners.kv_chunk_table import build_and_serialize_kv_chunk_table
+        """Configs "00" latent (16 tok / entry) and "01" index_k (128 tok / entry; PREFILL_M4_MIGRATE_INDEX_K, default
+        1); see runners/kv_chunk_table.py."""
+        from models.demos.minimax_m4.tt.runners.kv_chunk_table import build_and_serialize_kv_chunk_table, migrate_index_k
 
         c = self.config
         return build_and_serialize_kv_chunk_table(
             mesh_device=self.mesh_device, kv_cache=kv_cache, num_layers=c.num_layers, sp=c.sp_factor,
-            chunk_size=c.chunk_size, pool_ratio=self.cfg.pool_ratio, path=path, stage_layouts=stage_layouts)
+            chunk_size=c.chunk_size, pool_ratio=self.cfg.pool_ratio, path=path, stage_layouts=stage_layouts,
+            include_index_k=migrate_index_k())
 
     # ------------------------------------------------------------------ test / bring-up read-back
     def read_layer_cache(self, kv_cache: M4Caches, slot_id: int, layer_slot: int, n_tokens: int):
