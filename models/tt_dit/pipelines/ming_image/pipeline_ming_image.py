@@ -81,17 +81,24 @@ class MingImageTimings:
     load_s: dict[str, float] = field(default_factory=dict)
     encode_s: float = 0.0
     caption_s: float = 0.0
-    step_s: list[float] = field(default_factory=list)
+    step_s: list[float] = field(default_factory=list)  # per forward; dispatch times only if steps_synced is False
+    steps_synced: bool = True
     loop_s: float = 0.0  # the whole sampling loop: steps plus latent upload / download
     decode_s: float = 0.0  # VAE decode (upload, decoder, download) and postprocessing to PIL
     vae_s: float = 0.0  # the VAE decode part of decode_s
     total_s: float = 0.0
 
+    def step_median(self) -> float:
+        """Median time per forward; the loop's mean when the steps were not synced one by one."""
+        if not self.step_s:
+            return 0.0
+        return float(np.median(self.step_s)) if self.steps_synced else self.loop_s / len(self.step_s)
+
     def summary(self) -> str:
-        steps = sum(self.step_s)
+        steps = sum(self.step_s) if self.steps_synced else self.loop_s
         return (
             f"encode {self.encode_s:.2f}s, caption {self.caption_s:.2f}s, "
-            f"{len(self.step_s)} steps {steps:.2f}s ({steps / max(len(self.step_s), 1):.3f}s/step), "
+            f"{len(self.step_s)} forwards {steps:.2f}s ({steps / max(len(self.step_s), 1):.3f}s/forward), "
             f"decode {self.decode_s:.2f}s (vae {self.vae_s:.2f}s), total {self.total_s:.2f}s"
         )
 
@@ -158,6 +165,9 @@ class MingImagePipeline:
         logger.info("loaded: " + ", ".join(f"{k} {v:.1f}s" for k, v in self.load_timings.items()))
 
         self._tracers: dict[tuple, Tracer] = {}
+        # Sync the device after every step (per-step times in `last_timings.step_s`); off, the steps are queued
+        # back to back (step_s then holds dispatch times; `loop_s` is the measured time), ~2 ms per step faster.
+        self.sync_steps = False
         self.last_timings: MingImageTimings | None = None
         self.last_latents: torch.Tensor | None = None
 
@@ -253,9 +263,12 @@ class MingImagePipeline:
                 out = dit.velocity(*args, **kwargs)
             # latents + dt * (-v) == latents + (-dt) * v exactly (fp32, round to nearest)
             args[0] = ttnn.add(args[0], ttnn.multiply(ttnn.typecast(out, ttnn.float32), -dt))
-            ttnn.synchronize_device(mesh)
+            if self.sync_steps:  # per-step times; else step_s holds dispatch times and the loop syncs once
+                ttnn.synchronize_device(mesh)
             timings.step_s.append(time.time() - t)
-            logger.info(f"step {i + 1}/{n} t={float(ts):.2f}: {timings.step_s[-1]:.3f}s")
+            timings.steps_synced = self.sync_steps
+            logger.info(f"step {i + 1}/{n} t={float(ts):.2f}: {timings.step_s[-1]:.3f}s"
+                        + ("" if self.sync_steps else " (dispatch)"))
         lat = tensor_utils.to_torch(args[0]).float()
         return dit.unpatchify(lat, h, w)
 
