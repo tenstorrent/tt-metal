@@ -30,7 +30,9 @@ Env: HY4_KV_GOLDEN (the golden dir; required), HY4_KV_LAYERS (6), HY4_KV_TOKENS 
 prompt; default all), HY4_KV_MAX_SEQ (default: the prompt rounded up to 8,192), HY4_PDM_SHARED (layers on the shared
 expert files; default every MoE layer 1 .. L - 1; "none": none), HY4_KV_THRESHOLD, HY4_KV_RECORD_ONLY,
 HY4_KV_LAST_FULL, HY4_KV_REPORT (JSON path for the per-layer table), HY4_KV_DUMP (dir: the device's per-layer rows and
-picks as .pt, for later analysis). Lines start with HY4_KVCHECK. Board only.
+picks as .pt, for later analysis). Debug, off by default: HY4_ROW_TAP (dir) with HY4_ROW_TAP_ROWS ("341,1732,...") and
+HY4_ROW_TAP_LAYERS ("0,16-51") saves those rows at every sublayer boundary of those layers (row_tap.py; the pass is
+eager here). Lines start with HY4_KVCHECK. Board only.
 """
 
 from __future__ import annotations
@@ -39,6 +41,7 @@ import json
 import os
 import statistics
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -49,6 +52,7 @@ import ttnn
 from models.experimental.hy4_preview.fused.model.prefill_decode_model import TRACE_REGION
 from models.experimental.hy4_preview.fused.model.program import is_mock
 from models.experimental.hy4_preview.fused.model.tests import test_decode_model as TD
+from models.experimental.hy4_preview.fused.model.tests.row_tap import RowTap
 from models.experimental.hy4_preview.tt import prefill_bridge as pb
 
 GOLDEN = os.environ.get("HY4_KV_GOLDEN", "")
@@ -127,6 +131,15 @@ def topk_agreement(dev: torch.Tensor, gold: torch.Tensor, start: int) -> list:
     return out
 
 
+def parse_layers(spec: str) -> set:
+    """ "0,16-51" -> {0, 16, ..., 51}."""
+    out = set()
+    for part in (p for p in spec.split(",") if p):
+        a, _, b = part.partition("-")
+        out.update(range(int(a), int(b or a) + 1))
+    return out
+
+
 class PickCapture:
     """Wraps ttMLA2DTP.forward: every full-indexer layer that runs its own indexer (not kv-only) returns its top-k as
     well, which is copied to the host here and dropped; the caller gets what it asked for."""
@@ -197,6 +210,12 @@ def test_prefill_golden_kv(mesh_device):
         f"low-rank eps {eps:g}{' (forced)' if hid.eps_override() is not None else ''}]"
     )
     logger.info(f"HY4_KVCHECK {label} run checkpoint {stamps['run_checkpoint']}")
+    # debug (off unless HY4_ROW_TAP is set): a few rows at every sublayer boundary of some layers (row_tap.py)
+    tap_dir = os.environ.get("HY4_ROW_TAP", "")
+    tap_rows = [int(v) for v in os.environ.get("HY4_ROW_TAP_ROWS", "").split(",") if v]
+    tap_layers = parse_layers(os.environ.get("HY4_ROW_TAP_LAYERS", ""))
+    if tap_dir:
+        logger.info(f"HY4_KVCHECK row tap: rows {tap_rows} layers {sorted(tap_layers)} -> {tap_dir}")
     t_all = time.perf_counter()
     shared = None
     if shared_layers:
@@ -229,7 +248,11 @@ def test_prefill_golden_kv(mesh_device):
             for start in range(0, n, pb.CHUNK):
                 end = min(start + pb.CHUNK, n)
                 chunk = ids[start:end] + [pb.PAD_ID] * (pb.CHUNK - (end - start))
-                with PickCapture(mesh_device, end, start) as cap:
+                here = [r - start for r in tap_rows if start <= r < end]
+                tap = (
+                    RowTap(mesh_device, here, tap_layers, tap_dir, start=start) if (tap_dir and here) else nullcontext()
+                )
+                with PickCapture(mesh_device, end, start) as cap, tap:
                     bridge.runtime.prefill_chunk(
                         bridge.runtime.make_chunk_input(chunk),
                         bridge.kv_caches,
