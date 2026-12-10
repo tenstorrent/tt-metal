@@ -26,6 +26,8 @@ Environment (the launch's; the loop's own, HY4_VLLM_SERVE / HY4_VLLM_ADMIN_PORT 
                           sync_before_read, spin_wait). max_positions defaults to --max-model-len rounded up to frames.
     HY4_VLLM_MODEL        module:Class of the model factory (default PrefillDecodeModel; scripted_pool's stand-in
                           for proofs without a device).
+    HY4_PREPARE_ON_IMPORT 1: the import of this module checks the prepared expert files of HY4_VLLM_MODEL_ARGS and
+                          builds what is missing (prepare_on_start.py); unset: the import does nothing of the kind.
 The mesh is the PLUGIN's: what PrefillDecodeModel.open() chooses itself for a standalone server is the LAUNCH's here.
 The one value that follows the form is the trace region (serve_vllm.sh TRACE_REGION -> the plugin's
 ``trace_region_size``): ``trace_region_note`` says at the build what the mesh has against what open() would take.
@@ -40,8 +42,16 @@ import time
 
 from loguru import logger
 
+from models.experimental.hy4_preview.fused.serve import prepare_on_start
 from models.experimental.hy4_preview.fused.serve.board_engine import BoardEngine
 from models.experimental.hy4_preview.fused.serve.generator_vllm import MODEL_ARGS_ENV, MODEL_ENV, mesh_fabric
+
+# The prepared expert files, built here when they are missing, ONLY with HY4_PREPARE_ON_IMPORT=1 (the model spec of
+# tt-inference-server sets it; otherwise this import does nothing at all): prepare_on_start.py, HY4_PREPARE_EXPERTS=0
+# only checks. The plugin imports this module (TTPlatform.check_and_update_config -> get_model_architecture) in
+# vLLM's front process before the engine process exists. With vLLM's default fork the engine process does not run
+# this line again: its worker relies on the files having been built or checked in the front.
+prepare_on_start.on_import()
 
 DEFAULT_MODEL = "models.experimental.hy4_preview.fused.model.prefill_decode_model:PrefillDecodeModel"
 FRAME = 8192

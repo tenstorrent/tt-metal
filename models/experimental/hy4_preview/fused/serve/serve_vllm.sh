@@ -9,12 +9,14 @@
 #   serve_vllm.sh <log-name> [port] [vllm serve arguments ...]
 #
 #   HY4_VLLM_MODEL_ARGS='{"layers": 78, ...}' HY4_VLLM_SERVE='{"policy": "guard", ...}' serve_vllm.sh g50v_serve 18770
-#   kill -TERM <pid of this script>     ONE SIGTERM, at any time (before the server is ready it is HELD until it is: see
-#                                       stop() below): it is passed to vLLM's front process, whose engine process then
-#                                       ends its requests, releases the model (the class's release_persistent_capture)
-#                                       and closes the mesh; this script waits for the whole process group to be gone
-#                                       and only then releases the lock. Never kill -9 (vLLM itself force-kills its
-#                                       engine process only after VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS, set to 900 here).
+#   kill -TERM <pid of this script>     ONE SIGTERM, at any time (while the expert files are built it ends that build
+#                                       and this script, before the lock is taken; before the server is ready it is
+#                                       HELD until it is: see stop() below): it is passed to vLLM's front process,
+#                                       whose engine process then ends its requests, releases the model (the
+#                                       class's release_persistent_capture) and closes the mesh; this script waits
+#                                       for the whole process group to be gone and only then releases the lock.
+#                                       Never kill -9 (vLLM itself force-kills its engine process only after
+#                                       VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS, set to 900 here).
 # Ready when /health answers 200 (nothing answers while the model is built); a waiter must also watch this pid.
 # The log is $HY4_LOGS/<log-name>.log (appended).
 #
@@ -37,6 +39,10 @@
 #                       equal; HY4_VLLM_ACCEPT_HIST, HY4_VLLM_DRAFT_PASS_S, HY4_VLLM_DEAL_LOG (generator_vllm_engine.py)
 #   HY4_VLLM_MODEL, HY4_VLLM_MODEL_ARGS     the class's model factory and its keyword arguments (JSON)
 #   HY4_VLLM_MOCK=1     the simulated 32-chip mesh (TT_METAL_MOCK_CLUSTER_DESC_PATH): no board, no lock
+#   HY4_PREPARE_EXPERTS=0, HY4_PREPARE_WORKERS   the expert files are NOT built when missing (an error names
+#                       them); the processes that build them (3); prepare_on_start.py. HY4_PREPARE_EXPERTS=rebuild:
+#                       also a layer of another container stamp, in place. HY4_PREPARE_LAYER_TIMEOUT_S (1800),
+#                       HY4_PREPARE_LOCK_TIMEOUT_S (7200): a builder's longest run, the longest wait for another start
 #   HY4_KTREE           the tt-metal worktree with the model's Python and kernels (default: this file's)
 #   HY4_KBUILD          the tt-metal BUILD for Python >= 3.11 whose python_env has vLLM and the plugin installed
 #                       (default $HY4_HOST_ROOT/hy4/kernel/tt-metal-py312)
@@ -50,7 +56,7 @@
 #   HY4_LOCK_WAIT=0     do not wait for the lock; tests only: HY4_LOGS, HY4_LOCK, HY4_QUIET_CMD, HY4_GALAXY_LOCK_SH
 : "${HY4_HOST_ROOT:?set HY4_HOST_ROOT to the directory that holds the work area of this host}"
 set -u
-[ $# -ge 1 ] || { sed -n '5,36p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[ $# -ge 1 ] || { sed -n '5,38p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 name=$1; PORT=${2:-18770}
 shift $(( $# >= 2 ? 2 : 1 ))
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -98,7 +104,7 @@ case "${HY4_VLLM_CLASS:-sched}" in
     sched) cls=models.experimental.hy4_preview.fused.serve.generator_vllm_board:HYV4BoardEngine ;;
     *) cls=$HY4_VLLM_CLASS ;;
 esac
-export TT_MODEL_CLASS_OVERRIDES="TTHYV4ForCausalLM=$cls"
+# (TT_MODEL_CLASS_OVERRIDES is exported once the checkpoint is named: checkpoint_names below)
 MAX_LEN=${MAX_LEN:-65536}; BLOCK=${BLOCK:-8192}; MNBT=${MNBT:-4096}
 # class sched: the loop owns the store, the prefix reuse, the passes and the drafts: vLLM gets no KV block, no prefix
 # cache, no chunked prefill and no sampling mode, and hands a request to the loop when it arrives (SEQS at once)
@@ -116,7 +122,9 @@ print(json.dumps({"tt": tt}))
 EOF
 )
 GEN_CONFIG=${GEN_CONFIG:-'{"temperature": 0.0, "max_new_tokens": null}'}
-ARGS=(serve "$HY4_HF_MODEL" --served-model-name tencent/Hy4-preview --port "$PORT"
+# (ARGS[3], the served name, is the checkpoint's: set by checkpoint_names below; a later --served-model-name of the
+# caller's arguments wins)
+ARGS=(serve "$HY4_HF_MODEL" --served-model-name "" --port "$PORT"
       --data-parallel-size 1 --max-num-seqs "$SEQS" --max-model-len "$MAX_LEN"
       --additional-config "$TT" --override-generation-config "$GEN_CONFIG" --enable-prompt-tokens-details)
 if [ "$HY4_TT_OWN" = 1 ]; then
@@ -133,12 +141,115 @@ fi
 [ "${REASONING:-1}" = 1 ] && ARGS+=(--reasoning-parser hy_v4 --tool-call-parser hy_v4 --enable-auto-tool-choice)
 ARGS+=("$@")
 
+# What the checkpoint in $HY4_HF_MODEL is, from its config.json (checkpoint.py): the name the server answers with
+# (model_name: CheckpointInfo.name; tencent/Hy4-preview for the preview) and the class override's key, the
+# checkpoint's architecture with the plugin's TT prefix (TTHYV4ForCausalLM for the preview). $HY4_HF_MODEL must hold
+# a config.json that model_name names (on the mock paths too: a stand-in model, HY4_VLLM_MODEL, is still launched
+# under a checkpoint's name); anything else ends the start (exit 2). Where vLLM is installed, the architecture must
+# be one the plugin registers and the config's model_type one vLLM (or transformers) has a config class for: today
+# the preview only; tencent/Hy4 (HYV4VLForConditionalGeneration, model_type hy_v4_vl) is refused here, before the
+# Galaxy lock, and is served by agentx/serve_hy4.sh (the plugin's loop over BoardEngine, no vLLM). Only the last line
+# of the lookup's stdout is read; its stderr goes to the log. Read after the expert files' step, before the Galaxy
+# lock. A SIGTERM / SIGINT while it reads is noted (``early``): the board path then ends before the lock, the mock
+# path hands it to stop() once the front exists (held until the server is ready, as below); a lookup ended by the
+# signal itself (status 130 / 143) is the same stop.
+checkpoint_names() {
+    local names rc
+    early=0
+    trap 'early=1' TERM INT
+    names=$(python - "$HY4_HF_MODEL" 2>> "$log" <<'EOF'
+import sys
+
+from models.experimental.hy4_preview import checkpoint as C
+
+config = C.read_config(sys.argv[1])
+name, arch = C.model_name(config), "TT" + list(config["architectures"])[0]
+try:
+    import vllm  # noqa: F401
+except ImportError:
+    vllm = None  # (no vLLM in this environment: its own start fails first)
+if vllm is not None:
+    from vllm.model_executor.models import ModelRegistry
+    from vllm.plugins import load_general_plugins
+    from vllm.transformers_utils.config import _CONFIG_REGISTRY
+
+    try:
+        from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+    except ImportError:
+        CONFIG_MAPPING = {}
+    load_general_plugins()
+    kind = config.get("model_type")
+    missing = [
+        what
+        for what, ok in (
+            (f"the architecture {arch} (the plugin's models)", arch in ModelRegistry.get_supported_archs()),
+            (f"the model_type {kind} (a config class)", kind in _CONFIG_REGISTRY or kind in CONFIG_MAPPING),
+        )
+        if not ok
+    ]
+    if missing:
+        sys.exit(
+            f"{name}: this vLLM and plugin register neither {' nor '.join(missing)}; serve it with "
+            "agentx/serve_hy4.sh (the plugin's loop over BoardEngine, no vLLM)"
+        )
+print(name, arch)
+EOF
+    ); rc=$?
+    names=${names##*$'\n'}
+    if [ $rc != 0 ] || [ -z "$names" ]; then
+        if [ "$early" = 1 ] || [ $rc = 130 ] || [ $rc = 143 ]; then
+            echo "==== $(date -u +%FT%TZ) serve_vllm.sh: SIGTERM while the checkpoint was read; nothing was started" >> "$log"
+            echo "[vllm] stopped before the Galaxy lock was taken; nothing was started (exit 143)"
+            exit 143
+        fi
+        echo "[vllm] $HY4_HF_MODEL/config.json does not name a checkpoint this engine and this vLLM serve; not starting (exit 2):"
+        tail -1 "$log" 2>/dev/null  # (the error: the last line of the lookup's stderr)
+        exit 2
+    fi
+    ARGS[3]=${names% *}
+    export TT_MODEL_CLASS_OVERRIDES="${names##* }=$cls"
+}
+
 if [ "$MOCK" = 1 ]; then
     export TT_METAL_MOCK_CLUSTER_DESC_PATH=$BUILD/tt_metal/third_party/umd/tests/cluster_descriptor_examples/blackhole_galaxy.yaml
     unset TT_METAL_WATCHER
+    checkpoint_names
     quiet="mock mesh: no board, no lock"
 else
     unset TT_METAL_MOCK_CLUSTER_DESC_PATH
+    # The prepared expert files (prepare_on_start.py), built when missing or incomplete, on the simulated mesh and
+    # BEFORE the Galaxy lock is taken (a first start: about 30 minutes for 432 GB); HY4_PREPARE_EXPERTS=0: checked
+    # only. A launch without this script sets HY4_PREPARE_ON_IMPORT=1: the model's import in vLLM's front does it.
+    # In the background with a trap that passes a SIGTERM / SIGINT / SIGHUP on (bash runs no trap while a FOREGROUND
+    # child runs): the ONE SIGTERM ends the build (prepare_on_start ends its builders and releases its locks) and this
+    # script, before the Galaxy lock is taken; a second one changes nothing.
+    echo "[vllm] the expert files: checked, and built where missing (log $log)"
+    prep_stop=0; prep=
+    trap '[ $prep_stop = 1 ] || { prep_stop=1; [ -z "$prep" ] || kill -TERM "$prep" 2>/dev/null; }' TERM INT HUP
+    python -m models.experimental.hy4_preview.fused.serve.prepare_on_start >> "$log" 2>&1 &
+    prep=$!
+    [ $prep_stop = 0 ] || kill -TERM "$prep" 2>/dev/null  # (a signal before its pid was known)
+    wait "$prep"; prep_rc=$?
+    while [ $prep_stop = 1 ] && kill -0 "$prep" 2>/dev/null; do wait "$prep"; prep_rc=$?; done
+    trap - TERM INT HUP
+    if [ $prep_stop = 1 ]; then
+        echo "==== $(date -u +%FT%TZ) serve_vllm.sh: SIGTERM while the expert files were checked or built: the build is ended (status $prep_rc); nothing was started" >> "$log"
+        echo "[vllm] stopped while the expert files were checked or built; nothing was started (exit 143)"
+        exit 143
+    fi
+    if [ $prep_rc != 0 ]; then
+        echo "[vllm] the expert files are not ready; not starting (exit 2; the step's status $prep_rc):"
+        # (the step's error; the end of the log when it ended without one, e.g. no python on PATH)
+        grep "HY4_PREPARE error" -A8 "$log" 2>/dev/null | tail -9 | grep . || tail -5 "$log" 2>/dev/null
+        exit 2
+    fi
+    checkpoint_names
+    trap - TERM INT
+    if [ $early = 1 ]; then
+        echo "==== $(date -u +%FT%TZ) serve_vllm.sh: SIGTERM before the Galaxy lock was taken; nothing was started" >> "$log"
+        echo "[vllm] stopped before the Galaxy lock was taken; nothing was started (exit 143)"
+        exit 143
+    fi
     exec 9>"$LOCK"
     # The lock by PRIORITY (tools/galaxy_lock.sh, the lead, 2026-12-01: the kernel agent first, short jobs, then long
     # ones): a server is a long job, tier 3 (HY4_LOCK_PRIO: another tier): it takes the lock only after it has seen it
@@ -184,7 +295,7 @@ else
 fi
 echo "$quiet"
 {
-    echo "==== $(date -u +%FT%TZ) serve_vllm.sh pid=$$ port=$PORT mock=$MOCK tree=$tree ($(git -C "$tree" rev-parse --short HEAD 2>/dev/null)) build=$BUILD class=$cls"
+    echo "==== $(date -u +%FT%TZ) serve_vllm.sh pid=$$ port=$PORT mock=$MOCK tree=$tree ($(git -C "$tree" rev-parse --short HEAD 2>/dev/null)) build=$BUILD class=$cls override=$TT_MODEL_CLASS_OVERRIDES"
     echo "$quiet"
     echo "vllm ${ARGS[*]}"
     echo "HY4_VLLM_MODEL=${HY4_VLLM_MODEL:-} HY4_VLLM_MODEL_ARGS=${HY4_VLLM_MODEL_ARGS:-}"
@@ -225,6 +336,7 @@ stop() {  # ONE SIGTERM to vLLM's front process; its engine process closes the d
     ) &
 }
 trap stop TERM INT
+[ "${early:-0}" = 0 ] || stop  # (a SIGTERM that arrived while the checkpoint was read: the mock path)
 while kill -0 "$front" 2>/dev/null; do wait "$front"; status=$?; done
 # the engine process may outlive the front for its shutdown: wait for the whole group (session leader = $front)
 while pgrep -g "$front" > /dev/null 2>&1; do sleep 1; done

@@ -73,9 +73,11 @@ if [ "${DRY:-0}" = 1 ]; then
     echo "cmd $HERE/../serve_engine_board.sh $NAME $PORT ${ARGS[*]}${*:+ $*}"
     exit 0
 fi
-[ -d "$HY4_MOE_STREAMS/layer0" ] || { echo "[agentx] $HY4_MOE_STREAMS/layer0 is missing (README.md, \"Files the build reads\")"; exit 2; }
-for d in "$HY4_SHARED_STREAMS" "$HY4_MTP_SHARED_STREAMS"; do
-    [ -d "$d" ] || { echo "[agentx] $d is missing (README.md, \"Files the build reads\")"; exit 2; }
+# The three expert roots must be directories: a mistyped path ends the start here, at once (a new host: create them,
+# empty). What is missing INSIDE them serve_engine_board.sh builds before it takes the Galaxy lock
+# (../prepare_on_start.py; with HY4_PREPARE_EXPERTS=0 it names what is missing and ends the start).
+for d in "$HY4_MOE_STREAMS" "$HY4_SHARED_STREAMS" "$HY4_MTP_SHARED_STREAMS"; do
+    [ -d "$d" ] || { echo "[agentx] $d is missing: correct the path, or create the directory to have the files built at the start (README.md, \"Files the build reads\")"; exit 2; }
 done
 [ "${HY4_MLP2_PRE:-0}" = 0 ] || [ -f "$HY4_MLP2_PRE_TABLE" ] || { echo "[agentx] no $HY4_MLP2_PRE_TABLE"; exit 2; }
 mkdir -p "$OUT"

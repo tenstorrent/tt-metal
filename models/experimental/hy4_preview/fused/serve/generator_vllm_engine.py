@@ -143,6 +143,15 @@ def mock_bench(mesh_device, layers: int, max_positions: int):
     )
 
 
+def dfly2_block_max(args: dict) -> int:
+    """Rows of the widest verify block of the DFly2 form with these arguments: plan.MAX_WIDTH (the drafter's block,
+    1 + its drafts), at most ``block_max`` when the arguments set it (BoardEngine's cap)."""
+    from models.experimental.hy4_preview.fused.mtp import plan as MP
+
+    top = MP.MAX_WIDTH
+    return top if args.get("block_max") is None else max(1, min(top, int(args["block_max"])))
+
+
 def keeps_logits() -> bool:
     """Whether the launch builds its model with logits (``keep_logits`` in HY4_VLLM_MODEL_ARGS): what is known of it
     before the model exists, when the plugin reads the class's capabilities."""
@@ -265,6 +274,13 @@ class HYV4EngineForCausalLM:
         for part in name.split("."):
             factory = getattr(factory, part)
         args = json.loads(os.environ.get(MODEL_ARGS_ENV, "{}"))
+        if args.get("dfly2") and args.get("draft_steps") is None:
+            # (this class verifies the MTP form's blocks, drafts kept on the host between steps; the DFly2 drafter's
+            # blocks, R3's source rows and the walk are the serving loop's: board_engine.BoardEngine)
+            raise NotImplementedError(
+                f"HY4_VLLM engine class: the DFly2 form ({MODEL_ARGS_ENV} dfly2) is served by the plugin's loop over "
+                "BoardEngine (serve_vllm.sh HY4_VLLM_CLASS=sched, or the standalone server), not by this class"
+            )
         frames = pool_frames_env()
         args.setdefault("max_positions", -(-int(max_seq_len) // FRAME) * FRAME)
         args.setdefault("pool_frames", frames)
@@ -293,15 +309,28 @@ class HYV4EngineForCausalLM:
         """Speculative admission (the plugin's docs/SPEC_DECODE_CONTRACT.md): verify blocks of a model built with
         ``draft_steps`` (HY4_VLLM_MODEL_ARGS): up to 1 + draft_steps drafts a conversation. The device accepts
         itself (``fused_sample``), drafts in the same pass (``device_propose``, no hidden handle), and a step
-        without drafts is the ordinary decode call."""
+        without drafts is the ordinary decode call.
+        The DFly2 form (``dfly2`` in the arguments and no ``draft_steps``: the drafter on the device, no MTP layer):
+        up to ``dfly2_block_max`` - 1 drafts a conversation, the rest as above. With ``draft_steps`` the MTP form,
+        whatever else the arguments say. That DFly2 grant is an admission answer only: this class does not build the
+        form (initialize_vllm_model refuses the same arguments), so no plan of it is ever served here; the DFly2 form
+        is served by the plugin's loop over BoardEngine (generator_vllm_board.HYV4BoardEngine, the standalone
+        server), whose drafts are the loop's and which has no spec_plan. Its test proves the answer, not
+        speculation on tencent/Hy4."""
         from vllm_tt_plugin.spec_decode import SpecPlan, SpecReject
 
-        steps = json.loads(os.environ.get(MODEL_ARGS_ENV, "{}")).get("draft_steps")
-        if steps is None:
+        args = json.loads(os.environ.get(MODEL_ARGS_ENV, "{}"))
+        steps = args.get("draft_steps")
+        if steps is not None:
+            k = min(int(requested_k), 1 + int(steps))
+        elif args.get("dfly2") and dfly2_block_max(args) > 1:
+            k = min(int(requested_k), dfly2_block_max(args) - 1)
+        elif args.get("dfly2"):
+            return SpecReject(reason=f"the DFly2 form with block_max {args['block_max']}: no drafts", supported_k=())
+        else:
             return SpecReject(
                 reason=f"the model is built without drafts ({MODEL_ARGS_ENV} has no draft_steps)", supported_k=()
             )
-        k = min(int(requested_k), 1 + int(steps))
         return SpecPlan(
             effective_k=k,
             lanes_per_request=1,  # (a conversation's block takes the rows a pass has free: 1 .. 1 + k)

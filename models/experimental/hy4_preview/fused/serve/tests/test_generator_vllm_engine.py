@@ -10,6 +10,7 @@ mesh: tests/run_vllm_mock_check.sh.)
     python -m pytest -c /dev/null --noconftest -p no:cacheprovider models/experimental/hy4_preview/fused/serve/tests/test_generator_vllm_engine.py
 """
 
+import json
 import os
 import random
 import subprocess
@@ -575,3 +576,50 @@ def test_the_output_budgets_reach_the_deal_and_cut_a_block():
     m._dealt = None
     step(with_budgets=False)
     assert m.deals["young"] == 1
+
+
+@pytest.mark.parametrize(
+    "args, requested, want",
+    [
+        ({}, 3, None),  # (no drafts: refused, as before)
+        ({"layers": 78, "shared_layers": [1, 2]}, 3, None),
+        ({"draft_steps": 2}, 3, 3),  # (the MTP form: 1 + draft_steps, as before)
+        ({"draft_steps": 2}, 5, 3),
+        ({"draft_steps": 0}, 4, 1),
+        ({"draft_steps": 2, "dfly2": "bf16"}, 6, 3),  # (draft_steps decides: the MTP path unchanged)
+        ({"dfly2": "bf16"}, 6, 6),  # (the DFly2 form: up to plan.MAX_WIDTH - 1 = 6 drafts)
+        ({"dfly2": "bfp8"}, 9, 6),
+        ({"dfly2": "bf16"}, 2, 2),
+        ({"dfly2": "bf16", "block_max": 4}, 6, 3),  # (BoardEngine's cap)
+        ({"dfly2": "bf16", "block_max": 1}, 6, None),
+        ({"dfly2": None}, 3, None),
+    ],
+)
+def test_spec_plan_by_form(monkeypatch, args, requested, want):
+    """spec_plan: refused without drafts; the MTP form (draft_steps) exactly as before; the DFly2 form (dfly2, no
+    draft_steps) granted up to the drafter's block - 1 drafts, with the same contract fields. The admission answer
+    only: this class does not build the DFly2 form (next test), so nothing here is evidence of speculation on
+    tencent/Hy4 (that is the loop over BoardEngine: the DFly2 board tests and the serving smoke run's /stats)."""
+    pytest.importorskip(
+        PLUGIN, exc_type=ImportError
+    )  # (the finder first: it puts a checkout of the plugin on the path)
+    spec = pytest.importorskip("vllm_tt_plugin.spec_decode")
+    from models.experimental.hy4_preview.fused.mtp import plan as MP
+
+    assert MP.MAX_WIDTH == 7
+    monkeypatch.setenv(MODEL_ARGS_ENV, json.dumps(args))
+    out = HYV4EngineForCausalLM.spec_plan(None, 8, requested)
+    if want is None:
+        assert isinstance(out, spec.SpecReject), out
+        return
+    assert isinstance(out, spec.SpecPlan) and out.effective_k == want, out
+    assert (out.lanes_per_request, out.extra_bytes_per_seq, out.extra_bytes_per_token) == (1, 0, 0)
+    assert out.accept_modes == ("fused_sample",) and out.drafter_state == "internal" and out.supports_narrow_decode
+
+
+def test_the_dfly2_form_is_not_built_by_this_class(monkeypatch):
+    """The DFly2 form is the serving loop's (BoardEngine); this class refuses it by name before anything is built."""
+    monkeypatch.setenv(MODEL_ARGS_ENV, json.dumps({"dfly2": "bf16", "layers": 6}))
+    monkeypatch.setenv("HY4_VLLM_POOL_FRAMES", "16")
+    with pytest.raises(NotImplementedError, match="HY4_VLLM_CLASS=sched"):  # allow-pytest.raises: host, no device
+        HYV4EngineForCausalLM.initialize_vllm_model(None, None, 8, 65536)
