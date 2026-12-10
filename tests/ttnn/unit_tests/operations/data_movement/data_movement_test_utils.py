@@ -209,6 +209,15 @@ def _nd_shards(shard_shape, cores):
     return ttnn.MemoryConfig(ttnn.BufferType.L1, spec)
 
 
+def assert_output_memory_config(output, out_config):
+    """The output must be in the requested config, or stay sharded by default: a staged op that returned its
+    interleaved temporary would still compare equal by value."""
+    if out_config is not None:
+        assert output.memory_config() == out_config, f"{output.memory_config()} != {out_config}"
+    else:
+        assert output.memory_config().is_sharded(), f"expected a sharded output, got {output.memory_config()}"
+
+
 def _ragged_nd_shard_input(device, dtype, shape, shard_shape, grid):
     if dtype == ttnn.int32:
         x = (torch.arange(torch.Size(shape).numel()) % 97).reshape(shape).to(torch.int32)
@@ -232,6 +241,7 @@ def run_ragged_nd_shard_transpose(device, op, dtype, out_config, shape, shard_sh
         output = ttnn.permute(t, (0, 1, 3, 2), memory_config=out_config)
 
     assert_equal(x.transpose(-2, -1), ttnn.to_torch(output))
+    assert_output_memory_config(output, out_config)
 
 
 def run_prim_path_permute(device, dims, dtype, out_config, shape, shard_shape, grid):
@@ -241,6 +251,7 @@ def run_prim_path_permute(device, dims, dtype, out_config, shape, shard_shape, g
     output = ttnn.permute(t, dims, memory_config=out_config)
 
     assert_equal(x.permute(dims), ttnn.to_torch(output))
+    assert_output_memory_config(output, out_config)
 
 
 def run_padded_width_height_sharded(device, op, dtype, shape, in_shard, out_shard, explicit_output_shard):
@@ -271,3 +282,4 @@ def run_padded_width_height_sharded(device, op, dtype, shape, in_shard, out_shar
         output = ttnn.permute(t, (0, 1, 3, 2), memory_config=out_config)
 
     assert_equal(x.transpose(-2, -1), ttnn.to_torch(output))
+    assert_output_memory_config(output, out_config)

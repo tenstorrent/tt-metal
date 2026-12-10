@@ -23,6 +23,7 @@ from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils imp
     _nd_shards,
     _ramp_bf16,
     assert_exact,
+    assert_output_memory_config,
     bfloat16_with_special_bits,
     block_shards,
     contiguous_1d_shards,
@@ -1196,9 +1197,11 @@ def test_transpose_rm_interleaved_to_ragged_nd_output(device):
     x = (torch.arange(torch.Size(shape).numel()) % 97).reshape(shape).to(torch.int32)
     t = ttnn.from_torch(x, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
 
-    output = ttnn.transpose(t, -2, -1, memory_config=_nd_shards([1, 1, 50, 8], _core_grid(((0, 0), (0, 0)))))
+    out_config = _nd_shards([1, 1, 50, 8], _core_grid(((0, 0), (0, 0))))
+    output = ttnn.transpose(t, -2, -1, memory_config=out_config)
 
     assert_equal(x.transpose(-2, -1), ttnn.to_torch(output))
+    assert_output_memory_config(output, out_config)
 
 
 # Permutations that reach each compute kernel of permute.
