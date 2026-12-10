@@ -69,6 +69,9 @@ namespace abi = tt::tt_fabric::host_rdma::service_abi;
 // - 256 slim group step (with 224): one per-slot record (staging address, route id, slot kind, completion request,
 //   packet bytes) instead of five tables, so the packet loop walks one pointer; the request is loaded without first
 //   zero-filling a 64 B local; with one open channel the group skips the round robin.
+// - 512 lean router write (with 480): the adapter's send_current_slot_stateful_lean_with_trid (measurement-only
+//   addition, ISSUES.md #9): the group's write ID set on its first packet only, no second ready poll, no per-packet
+//   software write counters (added once per group here).
 // - 8 non-blocking send (implies 1): a router write is issued only when the write command buffer is free; while the
 //   previous 8 KB streams out the loop goes on with retires, headers and reads instead of waiting for the buffer.
 #ifndef TEST_SERVICE_OPT
@@ -125,6 +128,10 @@ constexpr bool LOCAL_LAYOUT_FIELDS = (TEST_SERVICE_OPT & 32) != 0;
 constexpr bool BATCH_LOOP = (TEST_SERVICE_OPT & 64) != 0;
 constexpr bool TRIM_FILL = (TEST_SERVICE_OPT & 128) != 0;
 constexpr bool SLIM_GROUP = (TEST_SERVICE_OPT & 256) != 0;
+constexpr bool LEAN_WRITE = (TEST_SERVICE_OPT & 512) != 0;
+static_assert(!LEAN_WRITE || SLIM_GROUP, "the lean router write is part of the slim group step");
+static_assert(
+    !LEAN_WRITE || NOC_MODE == DM_DEDICATED_NOC, "the lean write's counter fix-up uses the dedicated-NoC counters");
 static_assert(!SLIM_GROUP || TRIM_FILL, "the slim group step is part of the trimmed fill");
 static_assert(!TRIM_FILL || (BATCH_LOOP && LOCAL_LAYOUT_FIELDS), "the trimmed fill is part of the batched loop");
 constexpr bool LEAN_HEADER = (TEST_SERVICE_OPT & 4) != 0 || CHANGED_FIELDS_HEADER || (TEST_SERVICE_OPT & 128) != 0;
@@ -1085,13 +1092,26 @@ void send_group_packets(uint32_t g) {
             }
         }
         StepScope write_scope(S_WRITE);
-        if constexpr (SLIM_GROUP) {
+        if constexpr (LEAN_WRITE) {
+            if (i == 0) {
+                s.conn.send_current_slot_stateful_lean_with_trid<true>(
+                    slot_state[index].staging, slot_state[index].bytes, write_trid_of_group(g), noc_index);
+            } else {
+                s.conn.send_current_slot_stateful_lean_with_trid<false>(
+                    slot_state[index].staging, slot_state[index].bytes, write_trid_of_group(g), noc_index);
+            }
+        } else if constexpr (SLIM_GROUP) {
             s.conn.send_current_slot_stateful_non_blocking_from_address_with_trid(
                 slot_state[index].staging, slot_state[index].bytes, write_trid_of_group(g), noc_index);
         } else {
             s.conn.send_current_slot_stateful_non_blocking_from_address_with_trid(
                 staging_of(index), window[index].header_and_payload_bytes, write_trid_of_group(g), noc_index);
         }
+    }
+    if constexpr (LEAN_WRITE) {
+        // the data writes' software counters, once per group
+        noc_nonposted_writes_num_issued[noc_index] += grp.count;
+        noc_nonposted_writes_acked[noc_index] += grp.count;
     }
     grp.state = GROUP_WRITING;
     newest_write_group = g;
