@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "padded_slice_device_operation.hpp"
+#include "ttnn/operations/common/hash_without_rows.hpp"
 
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operation.hpp"
@@ -98,13 +99,7 @@ ttsl::hash::hash_t PaddedSliceDeviceOperation::compute_program_hash(
         args.padded_slice_start[-1],
         args.step,
         args.output_mem_config,
-        input.dtype(),
-        input.layout(),
-        input.memory_config(),
-        input.logical_shape().rank(),
-        input.logical_shape()[-1],
-        input.padded_shape()[-1],
-        input.tensor_spec().tensor_layout().get_alignment());
+        ttnn::operations::common::hash_spec_row_width(input));
 }
 
 tt::tt_metal::TensorSpec PaddedSliceDeviceOperation::compute_output_specs(
