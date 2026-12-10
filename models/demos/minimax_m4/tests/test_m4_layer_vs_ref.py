@@ -14,10 +14,11 @@ import torch
 from loguru import logger
 
 import ttnn
-from m4ref import M4Config, M4Reference, SyntheticM4Weights
+from m4ref import M4Config, M4Reference
 from models.common.utility_functions import comp_pcc, is_blackhole
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import moe_fabric_payload, torus_y_device_params
+from models.demos.minimax_m4.tt.expert_bank import BankedSyntheticM4Weights
 from models.demos.minimax_m4.tt.layer import M4PrefillLayer
 from models.demos.minimax_m4.tt.weights import latent_perm
 
@@ -31,8 +32,10 @@ def _rows(mesh, t, sp):
 
 
 def _pcc(name, ref, got, bar):
-    ok, pcc = comp_pcc(ref.float(), got.float(), bar)
-    logger.info(f"{name}: PCC {pcc} (bar {bar})")
+    ref, got = ref.float(), got.float()
+    ok, pcc = comp_pcc(ref, got, bar)
+    rel_l2 = ((got - ref).norm() / ref.norm().clamp_min(1e-30)).item()
+    logger.info(f"{name}: PCC {pcc:.6f} rel_L2 {rel_l2:.5f} (bar PCC {bar})")
     return ok, pcc
 
 
@@ -54,14 +57,20 @@ def _pcc(name, ref, got, bar):
 @pytest.mark.timeout(3600)
 def test_m4_layer_vs_ref(mesh_device, device_params, layer, total_tokens):
     cfg = M4Config.load()
-    w = SyntheticM4Weights(cfg, seed=SEED)
+    # Routed experts from a node-local, parallel-built bank (bit-identical to SyntheticM4Weights; see expert_bank.py).
+    w = BankedSyntheticM4Weights(cfg, seed=SEED, layers=[layer])
     sp = mesh_device.shape[0]
     t = total_tokens // sp
     g = torch.Generator().manual_seed(87)
     x = torch.randn(total_tokens, cfg.hidden, generator=g).bfloat16()
     look = torch.randn(total_tokens, cfg.hidden, generator=g).bfloat16() if layer >= 2 else None
 
-    ref = M4Reference(cfg, w).layer(layer, x, look)
+    # M4_REF_EXPERT_QUANT=bf4|bf8: the reference uses host block-float-round-tripped routed experts (the device's
+    # weight quantization), so the gate measures the device path at equal weights. Unset: plain bf16 reference.
+    ref_quant = os.getenv("M4_REF_EXPERT_QUANT") or None
+    w_ref = BankedSyntheticM4Weights(cfg, seed=SEED, layers=[layer], quant=ref_quant) if ref_quant else w
+    ref = M4Reference(cfg, w_ref).layer(layer, x, look)
+    logger.info(f"reference experts: {ref_quant or 'bf16 (unquantized)'}")
     logger.info(f"reference L{layer} T={total_tokens} done")
 
     dut = M4PrefillLayer(
@@ -95,6 +104,6 @@ def test_m4_layer_vs_ref(mesh_device, device_params, layer, total_tokens):
     logger.info(f"block selection: exact-set tokens {frac:.4f}, mean overlap {ov:.4f}")
     results["selection"] = (ov > 0.98, ov)
     results["pre_ffn"] = _pcc("pre-FFN", ref.pre_ffn, _rows(mesh_device, out["pre_ffn"], sp), 0.99)
-    results["out"] = _pcc("layer output", ref.out, _rows(mesh_device, out["out"], sp), 0.98)
+    results["out"] = _pcc("layer output", ref.out, _rows(mesh_device, out["out"], sp), 0.99)
     bad = {k: v[1] for k, v in results.items() if not v[0]}
     assert not bad, f"L{layer} T={total_tokens} failed: {bad}"

@@ -105,7 +105,7 @@ class M4PrefillAttention:
         """YaRN on the trailing `rot` columns (split-half): x*cos + (x@R)*sin."""
         width = x.shape[-1]
         start = [0] * (len(x.shape) - 1)
-        end = list(x.shape[:-1])
+        end = list(x.shape)[:-1]
         x_pass = ttnn.slice(x, start + [0], end + [width - rot])
         x_rot = ttnn.slice(x, start + [width - rot], end + [width])
         rotated = ttnn.add(ttnn.multiply(x_rot, cos), ttnn.multiply(ttnn.matmul(x_rot, rot_mat), sin))
@@ -176,7 +176,7 @@ class M4PrefillAttention:
         c = self.cfg
         rot = c.idx_rotary_dim
         start = [0] * (len(x.shape) - 1)
-        end = list(x.shape[:-1])
+        end = list(x.shape)[:-1]
         x_rot = ttnn.slice(x, start + [0], end + [rot])
         x_pass = ttnn.slice(x, start + [rot], end + [x.shape[-1]])
         rotated = ttnn.add(ttnn.multiply(x_rot, cos), ttnn.multiply(ttnn.matmul(x_rot, self.idx_rot), sin))
