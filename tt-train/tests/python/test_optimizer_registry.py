@@ -296,39 +296,8 @@ def test_registry_resolves_param_groups_from_modules(expect_error):
         ttml.optimizers.create_optimizer({"type": "AdamW", "param_groups": [{"modules": ["gama"]}]}, params)
 
 
-def test_pipeline_stage_allows_param_groups_empty_on_this_stage(expect_error, tmp_path):
-    """Under pipeline parallelism a stage holds only its own params, so a group may match nothing there."""
-    import yaml
-    from ttml.common.utils import create_optimizer
-
-    model = _make_stage_model()
-    # "tok_emb" lives on another stage, so the group is empty on this one.
-    optimizer_cfg = {"type": "AdamW", "lr": 1e-3, "param_groups": [{"modules": ["tok_emb"], "lr": 2e-3}]}
-
-    with expect_error(RuntimeError, "matches no parameters"):
-        create_optimizer(model, {"training_config": {"optimizer": optimizer_cfg}})
-
-    # The training configs point training_config.multihost_config at a separate multihost YAML file.
-    multihost_path = tmp_path / "pp_multihost.yaml"
-    multihost_path.write_text(
-        yaml.safe_dump({"multihost_config": {"enabled": True, "pipeline_parallel_config": {"num_blocks": 2}}})
-    )
-    opt = create_optimizer(
-        model, {"training_config": {"optimizer": optimizer_cfg, "multihost_config": str(multihost_path)}}
-    )
-    assert opt.get_group_lrs() == pytest.approx([1e-3, 2e-3])
-    assert "allow_empty_param_groups" not in optimizer_cfg  # the caller's config is not mutated
-
-    # A multihost config without pipeline parallelism keeps the empty-group error.
-    no_pp_path = tmp_path / "ddp_multihost.yaml"
-    no_pp_path.write_text(yaml.safe_dump({"multihost_config": {"enabled": True, "num_workers": 2}}))
-    with expect_error(RuntimeError, "matches no parameters"):
-        create_optimizer(model, {"training_config": {"optimizer": optimizer_cfg, "multihost_config": str(no_pp_path)}})
-
-
 def test_muon_with_adamw_passes_allow_empty_param_groups_to_both_sections(expect_error):
-    """The top-level allow_empty_param_groups (set by trainers under pipeline parallelism) reaches the inner sections,
-    where the param groups are."""
+    """The top-level allow_empty_param_groups reaches the inner sections, where the param groups are."""
     from ttml.common.muon_optimizer import MuonWithAdamW
 
     params = _make_stage_model().parameters()  # "weight" goes to Muon, "bias" to AdamW

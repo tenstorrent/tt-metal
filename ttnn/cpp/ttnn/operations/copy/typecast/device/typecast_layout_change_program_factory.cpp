@@ -13,6 +13,7 @@
 
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
+#include "typecast_kernel_format.hpp"
 
 namespace ttnn::prim {
 
@@ -161,6 +162,7 @@ ttnn::device_operation::ProgramArtifacts TypecastLayoutChangeProgramFactory::cre
     const auto mid_format = cast_first ? output_format : input_format;
 
     const auto* device = input.device();
+    const bool is_quasar = device->arch() == tt::ARCH::QUASAR;
     auto [num_cores, all_cores, core_group_1, core_group_2, num_blocks_group_1, num_blocks_group_2] =
         args.sub_core_grids.has_value()
             ? split_work_to_cores(args.sub_core_grids.value(), geometry.num_blocks)
@@ -251,9 +253,10 @@ ttnn::device_operation::ProgramArtifacts TypecastLayoutChangeProgramFactory::cre
     if (requires_unpack_to_dest(layout_format)) {
         unpack_modes.emplace(layout_dfb, UnpackMode::UnpackToDest);
     }
+    // On Quasar an Int32 cast input must also unpack to Dest: SrcA cannot carry a 32-bit integer.
     if (!same_dtype) {
         const auto cast_dfb = cast_first ? IN_DFB : MID_DFB;
-        if (args.preserve_fp32_precision) {
+        if (args.preserve_fp32_precision || (is_quasar && input_format == tt::DataFormat::Int32)) {
             unpack_modes.emplace(cast_dfb, UnpackMode::UnpackToDest);
         }
     }
@@ -296,8 +299,10 @@ ttnn::device_operation::ProgramArtifacts TypecastLayoutChangeProgramFactory::cre
             .compile_time_args =
                 {{"num_blocks", num_blocks},
                  {"block_width_tiles", block_width_tiles},
-                 {"in_data_format", static_cast<uint32_t>(datatype_to_dataformat_converter(input.dtype()))},
-                 {"out_data_format", static_cast<uint32_t>(datatype_to_dataformat_converter(output.dtype()))}},
+                 {"in_data_format",
+                  typecast_kernel_data_format(datatype_to_dataformat_converter(input.dtype()), is_quasar)},
+                 {"out_data_format",
+                  typecast_kernel_data_format(datatype_to_dataformat_converter(output.dtype()), is_quasar)}},
             .hw_config = compute_config,
         };
     };
