@@ -8,6 +8,12 @@
 #include "ttnn/metal_v2_artifacts.hpp"
 
 namespace ttnn::prim {
+// With a tiled interleaved input and output, the program copies the pages in
+// per-link ranges that are runtime args, so one program serves every row
+// count, and the hash leaves the rows out. A sharded output's accessor takes
+// its shard and tensor shapes as compile-time args, which follow the rows.
+bool all_broadcast_program_is_row_free(const AllBroadcastParams& operation_attributes, const Tensor& input);
+
 struct AllBroadcastProgramFactory {
     // Workload-scoped Metal 2.0 factory (MeshWorkloadSpecFactoryConcept).
     //
@@ -24,13 +30,23 @@ struct AllBroadcastProgramFactory {
     //      fabric nodes), so we build one spec per coord rather than
     //      sharing one across the mesh.
     //
-    // Tensors are bound as TensorParameters, so the framework re-binds them on a
-    // cache hit; no override_runtime_arguments() hook is required.
+    // On a cache hit, override_runtime_arguments() re-binds the tensors and, for
+    // a row-free program, rewrites the page ranges.
     static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
         const AllBroadcastParams& operation_attributes,
         const Tensor& input,
         std::vector<Tensor>& output_tensors,
         const ttnn::MeshCoordinateRangeSet& tensor_coords);
+
+    // Called once per range (one sender coordinate). It supersedes the
+    // framework's tensor refresh, so it re-supplies both tensor bindings; on a
+    // row-free program it also rewrites each link's page range, which changes
+    // with the rows. The parked GlobalSemaphores keep their bindings.
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
+        const AllBroadcastParams& operation_attributes,
+        const Tensor& input,
+        std::vector<Tensor>& output_tensors,
+        const ttnn::MeshCoordinateRange& range);
 };
 
 }  // namespace ttnn::prim

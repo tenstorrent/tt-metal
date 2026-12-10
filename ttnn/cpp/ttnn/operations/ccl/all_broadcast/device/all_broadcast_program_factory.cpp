@@ -64,6 +64,40 @@ tt::tt_metal::experimental::FabricTargets fabric_targets(
     return directions;
 }
 
+// Named in both the program and the cache hit's run args.
+const tt::tt_metal::KernelSpecName READER{"reader"};
+const tt::tt_metal::KernelSpecName WRITER{"writer"};
+const tt::tt_metal::TensorParamName SRC{"src"};
+const tt::tt_metal::TensorParamName DST{"dst"};
+constexpr const char* TILE_ID_START = "tile_id_start";
+constexpr const char* TILE_ID_END = "tile_id_end";
+
+// Returns the page range [start, end) that link `link` copies, before scaling
+// by the width shards.
+std::pair<uint32_t, uint32_t> link_page_range(const Tensor& input, uint32_t num_links, uint32_t link) {
+    const uint32_t num_pages = input.mesh_buffer().num_pages();
+    uint32_t base_pages_per_worker = num_pages / num_links;
+    if (input.layout() != ttnn::TILE_LAYOUT) {
+        const auto& shape = input.logical_shape();
+        const uint32_t num_rows = std::accumulate(shape.cbegin(), shape.cend() - 1, 1u, std::multiplies<uint32_t>());
+        base_pages_per_worker = num_rows / num_links;
+    }
+    const uint32_t remainder = num_pages % num_links;
+    return {
+        (link * base_pages_per_worker) + std::min(link, remainder),
+        ((link + 1) * base_pages_per_worker) + std::min(link + 1, remainder)};
+}
+
+std::vector<CoreCoord> link_worker_cores(const AllBroadcastParams& operation_attributes, const Tensor& input) {
+    return std::get<1>(::ttnn::ccl::choose_worker_cores(
+        operation_attributes.num_links,
+        /*num_workers_per_link=*/1,
+        input.device(),
+        operation_attributes.sub_device_id,
+        CoreCoord(0, 0),
+        std::nullopt));
+}
+
 // Build a per-coord ProgramSpec.  The kernel args depend on the sender
 // coordinate (ring_index + forward/backward fabric neighbor lookups), so this
 // runs once per coord inside create_mesh_workload_artifacts().
@@ -82,16 +116,10 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program_at(
     using tt::tt_metal::GlobalSemaphoreParamName;
     using tt::tt_metal::KernelRunArgs;
     using tt::tt_metal::KernelSpec;
-    using tt::tt_metal::KernelSpecName;
     using tt::tt_metal::TensorBinding;
     using tt::tt_metal::TensorParameter;
-    using tt::tt_metal::TensorParamName;
 
-    const KernelSpecName READER{"reader"};
-    const KernelSpecName WRITER{"writer"};
     const tt::tt_metal::DFBSpecName IN0{"in0"};
-    const TensorParamName SRC{"src"};
-    const TensorParamName DST{"dst"};
     const GlobalSemaphoreParamName OUT_READY{"out_ready"};
     const GlobalSemaphoreParamName BARRIER{"barrier"};
     const tt::tt_metal::experimental::FabricConnectionsSpecName ROUTES{"routes"};
@@ -143,12 +171,6 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program_at(
     // Info for RM tensors
     uint32_t page_size = input_tensor.mesh_buffer().aligned_page_size();
 
-    uint32_t num_rows = std::accumulate(
-        input_tensor.logical_shape().cbegin(),
-        input_tensor.logical_shape().cend() - 1,
-        1u,
-        std::multiplies<uint32_t>());
-
     // L1 Scratch DFB Creation
     DataType dtype = input_tensor.dtype();
     // Cap payloads at the fabric max payload, not the channel buffer size: the channel buffer also holds
@@ -178,9 +200,6 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program_at(
         dfb_num_entries = 3 * num_rows_per_packet;
         dfb_page_size = buffer_page_size;
     }
-
-    // Tensor Info
-    const auto input_tensor_num_pages = input_tensor.mesh_buffer().num_pages();
 
     // KERNEL CREATION
     // Reader
@@ -238,8 +257,8 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program_at(
     const auto& output_mesh_tensor = output_tensor.mesh_tensor();
 
     // The tile and row-major kernels name their page-range runtime args after the pages they walk.
-    const char* page_id_start_name = tilized ? "tile_id_start" : "row_id_start";
-    const char* page_id_end_name = tilized ? "tile_id_end" : "row_id_end";
+    const char* page_id_start_name = tilized ? TILE_ID_START : "row_id_start";
+    const char* page_id_end_name = tilized ? TILE_ID_END : "row_id_end";
 
     // The kernels address interleaved and sharded tensors through TensorAccessor.
     KernelSpec reader_kernel{
@@ -351,13 +370,8 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program_at(
         barrier_core = mesh_device->worker_core_from_logical_core(core);
 
         // Set reader runtime args
-        uint32_t base_pages_per_worker = input_tensor_num_pages / operation_attributes.num_links;
-        if (!tilized) {
-            base_pages_per_worker = num_rows / operation_attributes.num_links;
-        }
-        uint32_t remainder = input_tensor_num_pages % operation_attributes.num_links;
-        uint32_t input_tile_id_start = (link * base_pages_per_worker) + std::min(link, remainder);
-        uint32_t input_tile_id_end = ((link + 1) * base_pages_per_worker) + std::min(link + 1, remainder);
+        const auto [input_tile_id_start, input_tile_id_end] =
+            link_page_range(input_tensor, operation_attributes.num_links, link);
 
         AddRuntimeArgsForNode(
             reader_run_args.runtime_arg_values,
@@ -393,6 +407,10 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program_at(
         fabric_links.emplace(core, link);
     }
 
+    // A row-free program serves every row count, so its tensors may differ from
+    // these in shape; interleaved tiles keep their accessors at any shape.
+    tt::tt_metal::TensorSpecRelaxations relaxations;
+    relaxations.dynamic_tensor_shape = all_broadcast_program_is_row_free(operation_attributes, input_tensor);
     tt::tt_metal::ProgramSpec spec{
         .name = "all_broadcast",
         .kernels = {std::move(reader_kernel), std::move(writer_kernel)},
@@ -407,8 +425,8 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program_at(
             },
         .tensor_parameters =
             {
-                TensorParameter{.unique_id = SRC, .spec = input_mesh_tensor.tensor_spec()},
-                TensorParameter{.unique_id = DST, .spec = output_mesh_tensor.tensor_spec()},
+                TensorParameter{.unique_id = SRC, .spec = input_mesh_tensor.tensor_spec(), .relaxations = relaxations},
+                TensorParameter{.unique_id = DST, .spec = output_mesh_tensor.tensor_spec(), .relaxations = relaxations},
             },
         .global_semaphore_parameters =
             {
@@ -489,6 +507,44 @@ ttnn::device_operation::MeshWorkloadArtifacts AllBroadcastProgramFactory::create
     }
 
     return artifacts;
+}
+
+bool all_broadcast_program_is_row_free(const AllBroadcastParams& operation_attributes, const Tensor& input) {
+    return input.layout() == ttnn::TILE_LAYOUT &&
+           input.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED &&
+           operation_attributes.output_mem_config.memory_layout() == TensorMemoryLayout::INTERLEAVED;
+}
+
+tt::tt_metal::ProgramRunArgs AllBroadcastProgramFactory::override_runtime_arguments(
+    const AllBroadcastParams& operation_attributes,
+    const Tensor& input,
+    std::vector<Tensor>& output_tensors,
+    const ttnn::MeshCoordinateRange& range) {
+    namespace ns = CMAKE_UNIQUE_NAMESPACE;
+
+    const uint32_t ring_index = ::ttnn::ccl::get_linearized_index_from_physical_coord(
+        input, range.start_coord(), operation_attributes.cluster_axis);
+    tt::tt_metal::ProgramRunArgs run_args;
+    run_args.tensor_args.emplace(ns::SRC, input.mesh_tensor());
+    run_args.tensor_args.emplace(ns::DST, output_tensors[ring_index].mesh_tensor());
+    // Any other program keeps the rows in its hash, so a hit has the same page
+    // ranges.
+    if (!all_broadcast_program_is_row_free(operation_attributes, input)) {
+        return run_args;
+    }
+    // A row-free program is tiled, so there is one width shard per row.
+    const auto cores = ns::link_worker_cores(operation_attributes, input);
+    tt::tt_metal::KernelRunArgs reader_run_args{.kernel = ns::READER};
+    tt::tt_metal::KernelRunArgs writer_run_args{.kernel = ns::WRITER};
+    for (uint32_t link = 0; link < operation_attributes.num_links; link++) {
+        const auto [start, end] = ns::link_page_range(input, operation_attributes.num_links, link);
+        tt::tt_metal::AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values, cores[link], {{ns::TILE_ID_START, start}, {ns::TILE_ID_END, end}});
+        tt::tt_metal::AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values, cores[link], {{ns::TILE_ID_START, start}, {ns::TILE_ID_END, end}});
+    }
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
+    return run_args;
 }
 
 }  // namespace ttnn::prim
