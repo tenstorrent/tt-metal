@@ -9,7 +9,7 @@ on:
       # selection, so ids must stay snake_case (hyphenated ids like enable-lto are
       # ignored) and must be valid matrix tokens. Nothing ticked runs everything,
       # which is what the nightly schedule does.
-      # workflow_dispatch allows at most 25 inputs; 18 are used.
+      # workflow_dispatch allows at most 25 inputs; 19 are used.
       kimi_k3:
         type: boolean
         default: false
@@ -70,6 +70,10 @@ on:
         type: boolean
         default: false
         description: "Cross-model: moe_gate"
+      dflash:
+        type: boolean
+        default: false
+        description: "Tag: DFlash / DFlash2 drafter accuracy (SC1) + K3.1 DFlash2 runner (SC4)"
       platform:
         required: false
         type: choice

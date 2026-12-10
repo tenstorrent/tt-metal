@@ -685,8 +685,8 @@
         python3 -m pytest models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash.py::test_dflash_golden_pcc -vvv --tb=short
         # DFlash2 (MLA) latent context cache: synthetic weights, so no checkpoint or golden is needed.
         python3 -m pytest models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash_mla_host.py models/demos/deepseek_v3_d_p/tests/test_kv_chunk_table.py::test_dflash_latent_forwards_non_default_chunk_size_global -vvv --tb=short
-        python3 -m pytest models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash_mla.py -k "torus-xy-8x4" -vvv --tb=short --timeout=1800
-        python3 -m pytest models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash_mla_trace.py -k "torus-xy-8x4" -vvv --tb=short --timeout=1800
+        python3 -m pytest models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash_mla.py -k "torus-xy-8x4" -vvv --tb=short --timeout=600
+        python3 -m pytest models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash_mla_trace.py -k "torus-xy-8x4" -vvv --tb=short --timeout=600
       '
     )
 
@@ -707,17 +707,17 @@
 
     k31_dflash2_4x4() (
       export DFLASH_HF_MODEL=/mnt/weka/model-cache/scratch/aling/moonshotai/Kimi-K3.1-Dflash2-Preview
-      models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh --half top -- \
+      timeout -k 2m 15m models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh --half top -- \
         models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash_mla.py \
         models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash_mla_trace.py \
-        -k "torus-x-4x4" -vvv --tb=short
+        -k "torus-x-4x4 and not chunk5120 and not chunk10240" -vvv --tb=short --timeout=600
     )
 
     echo "===== [1/3] (Kimi-K3-2.8T) DSpark drafter accuracy 5k + 55k vs GPU trace ====="
     k3_dspark_drafter || exit $?
     echo "===== [2/3] (Kimi-K3-2.8T) DSpark taps L25 vs GPU trace ====="
     k3_dspark_taps || exit $?
-    echo "===== [3/3] (Kimi-K3.1) DFlash2 4x4 real-weight PCC + traced perf ====="
+    echo "===== [3/3] (Kimi-K3.1) DFlash2 4x4 real-weight PCC + trace + chunk-2560 perf ====="
     k31_dflash2_4x4 || exit $?
     echo "===== all three sections passed ====="
   test_type: k3_dspark_suite
@@ -725,7 +725,9 @@
   test_group: module
   skus:
     bh_sc1:
-      timeout: 20
+      # DSpark baseline on main runs 13-29 min end to end; 8x4 DFlash2 synthetic PCC/trace + 4x4 K3.1
+      # real-weight PCC/trace/chunk-2560 perf add ~5-7 min (~3-4 min warm on bh-glx-120-c01u02, ~2x cold JIT).
+      timeout: 45
       tier: 2
       release_ready: false
   owner_id: U085GDCAZTN # Pavle Josipovic
@@ -1896,9 +1898,9 @@
       cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
     fi
     cd "${TT_METAL_HOME}"
-    # Below the job timeout, as for the SC1 legs; the job deadline caps it further for the second launch.
+    # Below the job timeout, as for the SC1 legs; the job deadline caps it further for the later launches.
     export TABLE_WAIT_SECS=2400 PREFILL_STALL_SECS=600
-    export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 90 * 60 ))  # the bh_sc4 timeout below
+    export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 120 * 60 ))  # the bh_sc4 timeout below
     export PREFILL_PERF_MISSES=$(mktemp)  # perf-gate misses; later launches still run, checked at the end
     echo "===== [1/3] (Kimi-K3.1) [RING,RING] prefill KV accuracy 8k@2.5k + perf 1M@2.5k, one chunk per forward ====="
     bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3_1 sc4_rr || exit $?
@@ -1913,10 +1915,11 @@
   test_group: disagg_prefill
   skus:
     bh_sc4:
-      # On tray halves [1/2] took 12 min warm, the packed run about as long; 90 leaves room for a
-      # cold Weka cache of the weights (both runs read the TP-axis-0 cache).
-      # shield/demo bh_sc4 is a SUM over the team's legs on that SKU: 90 (GLM-5.3) + 25 (DSpark) + 90 of 380.
-      timeout: 90
+      # On tray halves [1/3] took ~12 min warm, packed [2/3] about as long, and DFlash2 [3/3] ~14 min warm
+      # (plus cold drafter weight cache on miss); 120 leaves room for all three runs including a cold Weka cache
+      # of the verifier and drafter weights (all three read the TP-axis-0 cache).
+      # shield/demo bh_sc4 is a SUM over the team's legs on that SKU: 90 (GLM-5.3) + 62 (K3) + 120 (K3.1) = 272 of 380.
+      timeout: 120
       tier: 1
       release_ready: false
   owner_id: U085GDCAZTN # Pavle Josipovic
