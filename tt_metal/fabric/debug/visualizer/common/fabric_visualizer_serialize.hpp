@@ -710,7 +710,7 @@ std::string name_alternative() {
     if constexpr (find_alternative_rule<Alternative>() == AlternativeRule::LIST) {
         return "a list";
     } else {
-        return std::string(enchantum::type_name<Alternative>);
+        return std::string(reflect::type_name<Alternative>());
     }
 }
 

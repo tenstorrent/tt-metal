@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -18,6 +19,7 @@
 #include <variant>
 
 #include <enchantum/enchantum.hpp>
+#include <reflect>
 
 namespace tt::tt_fabric::visualizer {
 
@@ -58,15 +60,24 @@ std::optional<E> parse_lower_enum_name(std::string_view name) {
 }
 
 // The visualizer's spelling of a variant alternative's kind: its type's name in snake case, e.g. SiblingRouter is
-// "sibling_router".
+// "sibling_router" and EDMChannelWorkerLocationInfo is "edm_channel_worker_location_info".
 template <typename K>
 std::string kind_name() {
+    const std::string_view type = reflect::type_name<K>();
     std::string name;
-    for (const char c : enchantum::type_name<K>) {
-        if (std::isupper(static_cast<unsigned char>(c)) && !name.empty()) {
-            name += '_';
+    name.reserve(type.size() + 4);
+    for (size_t i = 0; i < type.size(); ++i) {
+        const auto cur = static_cast<unsigned char>(type[i]);
+        if (std::isupper(cur) && i > 0) {
+            const auto prev = static_cast<unsigned char>(type[i - 1]);
+            const bool prev_upper = std::isupper(prev) != 0;
+            const bool next_lower =
+                (i + 1 < type.size()) && (std::islower(static_cast<unsigned char>(type[i + 1])) != 0);
+            if (!prev_upper || next_lower) {
+                name += '_';
+            }
         }
-        name += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        name += static_cast<char>(std::tolower(cur));
     }
     return name;
 }
