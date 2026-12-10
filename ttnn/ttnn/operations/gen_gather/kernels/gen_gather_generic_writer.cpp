@@ -16,6 +16,7 @@ using namespace g6g;
 void kernel_main() {
     const uint32_t unit_start = get_arg_val<uint32_t>(0);
     const uint32_t num_units = get_arg_val<uint32_t>(1);
+    DeviceZoneScopedN("wr_kernel");
     const Geometry g = load_geometry();
 
     constexpr auto out_args = TensorAccessorArgs<num_ct_args>();
@@ -44,6 +45,7 @@ void kernel_main() {
         }
         if constexpr (slab_mode) {
             if (!have_slab || !same_slab(un, prev)) {
+                DeviceZoneScopedN("wr_wait_slab");
                 if (have_slab) {
                     cb_pop_front(cb_slab, 1);
                 }
@@ -52,15 +54,19 @@ void kernel_main() {
                 have_slab = true;
             }
         }
-        cb_wait_front(cb_idx, 1);
-        if constexpr (!slab_mode) {
-            cb_wait_front(cb_win, 1);
+        {
+            DeviceZoneScopedN("wr_wait_idx");
+            cb_wait_front(cb_idx, 1);
+            if constexpr (!slab_mode) {
+                cb_wait_front(cb_win, 1);
+            }
+            invalidate_l1_cache();
+            noc_async_writes_flushed();  // the previous unit's store has left the staging page
         }
-        invalidate_l1_cache();
         const uint32_t idx_page = page_base(get_read_ptr(cb_idx));
-        noc_async_writes_flushed();  // the previous unit's store has left the staging page
         volatile tt_l1_ptr elem_t* stage = reinterpret_cast<volatile tt_l1_ptr elem_t*>(stage_l1 + a_out);
 
+        DeviceZoneScopedN("wr_select");  // through the store issue at the end of the unit
         if constexpr (slab_mode) {
             const uint32_t a = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_page);
             const idx_t* idx = reinterpret_cast<const idx_t*>(idx_page + IDX_DATA + a);
@@ -139,5 +145,8 @@ void kernel_main() {
             cb_pop_front(cb_slab, 1);
         }
     }
-    noc_async_write_barrier();
+    {
+        DeviceZoneScopedN("wr_write_barrier");
+        noc_async_write_barrier();
+    }
 }

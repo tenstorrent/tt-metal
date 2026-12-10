@@ -18,6 +18,7 @@ using namespace g6g;
 void kernel_main() {
     const uint32_t unit_start = get_arg_val<uint32_t>(0);
     const uint32_t num_units = get_arg_val<uint32_t>(1);
+    DeviceZoneScopedN("rd_kernel");
     const Geometry g = load_geometry();
 
     constexpr auto x_args = TensorAccessorArgs<num_ct_args>();
@@ -38,6 +39,7 @@ void kernel_main() {
         [[maybe_unused]] bool new_slab = false;
         if constexpr (slab_mode) {
             if (!have_slab || !same_slab(un, prev)) {
+                DeviceZoneScopedN("rd_slab_issue");
                 new_slab = true;
                 cb_reserve_back(cb_slab, 1);
                 const uint32_t slab_l1 = page_base(get_write_ptr(cb_slab));
@@ -59,7 +61,10 @@ void kernel_main() {
             }
         }
 
-        cb_reserve_back(cb_idx, 1);
+        {
+            DeviceZoneScopedN("rd_idx_reserve");
+            cb_reserve_back(cb_idx, 1);
+        }
         const uint32_t idx_page = page_base(get_write_ptr(cb_idx));
         const uint32_t idx_l1 = idx_page + IDX_DATA;
         uint32_t a = 0;
@@ -75,10 +80,14 @@ void kernel_main() {
             noc_async_read(isrc - a, idx_l1, n * idx_bytes + a);
         }
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_page) = a;
-        noc_async_read_barrier();
+        {
+            DeviceZoneScopedN("rd_read_barrier");  // slab (if new) + index land
+            noc_async_read_barrier();
+        }
 
         if constexpr (!slab_mode) {
             // issue_windows_unit
+            DeviceZoneScopedN("rd_windows");
             cb_reserve_back(cb_win, 1);
             uint32_t win_dst = page_base(get_write_ptr(cb_win));
             volatile tt_l1_ptr uint16_t* offs = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(idx_l1);
