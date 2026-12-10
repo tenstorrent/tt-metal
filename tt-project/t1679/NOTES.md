@@ -98,3 +98,23 @@ Times are EST (America/Toronto). Run dir of the first run: tt-project/state/runs
 - Left: fix job1679.sh header comment; stage1679.sh; chain1679.sh; bash -n + killscan; read-only box checks; ledger
   entry; `ttp detach t1679-chain`; `ttp obligation progress o569`; hand off waiting.
 - 0 of 3 device jobs used; nothing written to any box yet.
+
+## 20:24 EST state: chain launched, hand-off waiting (run 6451, 8th compaction)
+- Scripts (commit a2fee93983b7 on fasth3-opt): drive1679.py (arms tables, up, walk), job1679.sh, stage1679.sh, chain1679.sh.
+- Chain: `ttp detach t1679-chain` (pid 1441489), log and rc in tt-project/state/runs/6451/t1679-chain.{log,rc};
+  state /home/smarton/fasth3/data/t1679/chain/state; results come to /home/smarton/fasth3/data/t1679/out/<arm>/
+  {arm.json,rungs.jsonl,setup.jsonl,done,stopped,log-lines.txt}; job logs' lines in chain/<tag>.log.
+- Commit staged by the chain: ltx-rt tip 54bc1bd94258 (Python tree on build a29b7b89691c; `git diff --quiet a29b7b89691c 54bc1bd94258 -- ttnn tt_metal` rc 0).
+- Box yyz2-d30u08: at launch its lock was held by FastH3 task 1673 (since 20:22 EST); the chain waits (stage step first, under the lock).
+- Order of jobs (at most 3): tables (every rung's tables bound, free DRAM after each, then the tree's walk from the top with all
+  tables resident, until 570 s), up (tables again, then forced generations of the rungs left, smallest first), walk (the tree's own walk).
+  The chain stops early when a done file says `failed: true`.
+- Ledger entry 8795 (files in the lane folder; undo in the entry). o569 progress sent. 0 of 3 device jobs used at hand-off.
+- Next run (step 4): read chain log's last line (CHAIN1679 DONE/FAILED), out/tables/arm.json and out/up/arm.json (rows per rung:
+  result, seconds, mem.free_mb a bank), then: verdict; serve line (backup .bak-1209s; on a pass `serve: 54bc1bd94258...` with a comment
+  naming the commit the jobs ran and that 12dafb55e498 is comment-only and 54bc1bd94258 a CPU-side cut), fasth3-serve-stale; note to
+  sulphur with rows and free-memory readings (answering a2eebb6a32881fce); `ttp note "FIRST: ..."`; Proposal follow-up if a rung fails;
+  `ttp obligation receipt o569`; result.json with cells warmup-18 and serve-line and the chat message. Cost sum of the earlier tasks: $105.18.
+- Say plainly: measured = tables of all rungs resident at once with free DRAM after each, plus forced generations per rung (across
+  jobs, each with all tables resident); not measured unless reached = trace capture, VAE and prompt warm, low-res default requests,
+  one uninterrupted warm-up (it does not fit a 570 s job).
