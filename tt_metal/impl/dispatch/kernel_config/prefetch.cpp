@@ -6,6 +6,7 @@
 
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include "impl/buffers/semaphore.hpp"
+#include <cstdlib>
 #include <map>
 #include <span>
 #include <string>
@@ -537,8 +538,15 @@ void PrefetchKernel::CreateKernel() {
     defines["OFFSETOF_TO_DEV_ID"] = std::to_string(static_config_.offsetof_to_dev_id.value_or(0));
     defines["OFFSETOF_ROUTER_DIRECTION"] = std::to_string(static_config_.offsetof_router_direction.value_or(0));
 
-    // Compile at Os on IERISC to fit in code region.
-    auto optimization_level = (GetCoreType() == CoreType::ETH) ? KernelBuildOptLevel::Os : KernelBuildOptLevel::O2;
+    const auto core_type = GetCoreType();
+    const auto& rtoptions = descriptor_.rtoptions();
+    const char* clang = std::getenv("TT_METAL_QUASAR_DM_CLANG");
+    const bool clang_dispatch_watcher = core_type == CoreType::DISPATCH && rtoptions.get_watcher_enabled() &&
+                                        !rtoptions.watcher_dispatch_disabled() && clang != nullptr && *clang != '\0';
+    // IERISC and Clang's instrumented Quasar dispatch prefetcher need size optimization.
+    // At -O2 the latter can exceed the dispatch engine's 48 KiB kernel code region.
+    const auto optimization_level =
+        core_type == CoreType::ETH || clang_dispatch_watcher ? KernelBuildOptLevel::Os : KernelBuildOptLevel::O2;
     configure_kernel_variant(dispatch_kernel_file_names[PREFETCH], {}, defines, optimization_level);
 }
 
