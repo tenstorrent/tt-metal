@@ -1370,7 +1370,8 @@ static Conv2dWeightsBiasPrepConfig setup_conv_prep_config(
             // the input size, and the conv of each pads only before the input
             // (see Conv2dSliceAttr::get_input_slice_and_padding). The first
             // slice's layout stands for all.
-            TT_FATAL(conv2d_slice_attr->enable_fixed_slices(), "Conv2D does not support fixed 2D DRAM slices");
+            TT_FATAL(conv2d_slice_attr->supports_fixed_slices(), "Conv2D does not support fixed 2D DRAM slices");
+            conv2d_slice_attr->enable_fixed_slices();
             TT_FATAL(
                 dram_slice_config_->slice_width % tt::constants::TILE_HEIGHT == 0,
                 "The width of fixed 2D DRAM slices ({}) must be whole tiles",
