@@ -347,7 +347,8 @@ struct WorkerToFabricEdmSenderBase {
 
     FORCE_INLINE void wait_for_empty_write_slot() const {
         WAYPOINT("FWSW");
-        while (!this->edm_has_space_for_packet<1>());
+        while (!this->edm_has_space_for_packet<1>()) {
+        }
         WAYPOINT("FWSD");
     }
 

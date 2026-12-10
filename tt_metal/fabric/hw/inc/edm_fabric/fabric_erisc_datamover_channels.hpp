@@ -283,7 +283,7 @@ using EthChannelBuffer = StaticSizedEthChannelBuffer<HEADER_TYPE, NUM_BUFFERS>;
 template <typename HEADER_TYPE, uint8_t NUM_BUFFERS>
 using SenderEthChannel = StaticSizedSenderEthChannel<HEADER_TYPE, NUM_BUFFERS>;
 
-template <template <typename, size_t> class ChannelBase, typename HEADER_TYPE, size_t... BufferSizes>
+template <template <typename, uint8_t> class ChannelBase, typename HEADER_TYPE, size_t... BufferSizes>
 struct ChannelTuple {
     std::tuple<ChannelBase<HEADER_TYPE, BufferSizes>...> channel_buffers;
 
@@ -316,7 +316,7 @@ using EthChannelBufferTuple = ChannelTuple<tt::tt_fabric::EthChannelBuffer, HEAD
 template <typename HEADER_TYPE, size_t... BufferSizes>
 using SenderEthChannelTuple = ChannelTuple<tt::tt_fabric::SenderEthChannel, HEADER_TYPE, BufferSizes...>;
 
-template <template <typename, size_t> class ChannelBase, typename HEADER_TYPE, auto& ChannelBuffers>
+template <template <typename, uint8_t> class ChannelBase, typename HEADER_TYPE, auto& ChannelBuffers>
 struct StaticSizedChannelBuffersHelper {
     template <size_t... Is>
     static auto make(std::index_sequence<Is...>) {
@@ -324,7 +324,7 @@ struct StaticSizedChannelBuffersHelper {
     }
 };
 
-template <template <typename, size_t> class ChannelBase, typename HEADER_TYPE>
+template <template <typename, uint8_t> class ChannelBase, typename HEADER_TYPE>
 struct ChannelBuffersBase {
     // Generic interface that derived types will specialize
 };
@@ -346,7 +346,7 @@ using EthChannelBuffers = StaticSizedEthChannelBuffers<HEADER_TYPE, ChannelBuffe
 template <
     typename HEADER_TYPE,
     typename Allocs,
-    template <typename, size_t> class ChannelType,
+    template <typename, uint8_t> class ChannelType,
     auto& ChannelToEntryIndex,
     typename IndexSequence>
 struct AllocChannelBuilder;
@@ -354,7 +354,7 @@ struct AllocChannelBuilder;
 template <
     typename HEADER_TYPE,
     typename Allocs,
-    template <typename, size_t> class ChannelType,
+    template <typename, uint8_t> class ChannelType,
     auto& ChannelToEntryIndex,
     size_t... Indices>
 struct AllocChannelBuilder<HEADER_TYPE, Allocs, ChannelType, ChannelToEntryIndex, std::index_sequence<Indices...>> {
@@ -405,7 +405,7 @@ private:
 template <
     typename HEADER_TYPE,
     typename Allocs,
-    template <typename, size_t> class ChannelType,
+    template <typename, uint8_t> class ChannelType,
     auto& ChannelToEntryIndex>
 struct ChannelBuffersFromAllocs {
     static constexpr size_t num_channels = ChannelToEntryIndex.size();

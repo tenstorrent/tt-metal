@@ -258,7 +258,8 @@ FORCE_INLINE void cq_noc_async_write_with_state(
     static_assert(!set_ret_mid || wait, "set_ret_mid writes NOC_RET_ADDR_MID, which needs the ready wait first");
     if constexpr (wait) {
         WAYPOINT("CNSW");
-        while (!noc_cmd_buf_ready(noc, cmd_buf));
+        while (!noc_cmd_buf_ready(noc, cmd_buf)) {
+        }
         WAYPOINT("CNSD");
     }
 
@@ -297,7 +298,8 @@ FORCE_INLINE void cq_noc_async_wwrite_with_state(
     uint8_t noc = noc_index) {
     if constexpr (wait) {
         WAYPOINT("CNSW");
-        while (!noc_cmd_buf_ready(noc, cmd_buf));
+        while (!noc_cmd_buf_ready(noc, cmd_buf)) {
+        }
         WAYPOINT("CNSD");
     }
     noc_wwrite_with_state<DM_DEDICATED_NOC, cmd_buf, flags, CQ_NOC_send, CQ_NOC_wait, false>(
@@ -451,7 +453,8 @@ FORCE_INLINE void cq_noc_inline_dw_write_with_state(
 #else
     if constexpr (wait) {
         WAYPOINT("NISW");
-        while (!noc_cmd_buf_ready(noc, NCRISC_WR_REG_CMD_BUF));
+        while (!noc_cmd_buf_ready(noc, NCRISC_WR_REG_CMD_BUF)) {
+        }
         WAYPOINT("NISD");
     }
 

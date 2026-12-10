@@ -130,8 +130,8 @@ constexpr uint32_t to_mesh_id = TO_MESH_ID;
 
 constexpr bool is_2d_fabric = FABRIC_2D;
 
-constexpr uint32_t is_d_variant = IS_D_VARIANT;
-constexpr uint32_t is_h_variant = IS_H_VARIANT;
+constexpr bool is_d_variant = IS_D_VARIANT;
+constexpr bool is_h_variant = IS_H_VARIANT;
 
 constexpr uintptr_t prefetch_q_end = prefetch_q_base + prefetch_q_size;
 constexpr uintptr_t cmddat_q_end = cmddat_q_base + cmddat_q_size;
@@ -1578,7 +1578,8 @@ uint32_t process_relay_paged_cmd(uintptr_t cmd_ptr, uint32_t& downstream__data_p
             if constexpr (track_writes_per_buf) {
                 if (buf_written_mask & (1u << db_next)) {
                     WAYPOINT("RPBW");
-                    while (!noc_nonposted_writes_sent_since(noc_index, buf_writes_checkpoint[db_next]));
+                    while (!noc_nonposted_writes_sent_since(noc_index, buf_writes_checkpoint[db_next])) {
+                    }
                     WAYPOINT("RPBD");
                 }
             } else {

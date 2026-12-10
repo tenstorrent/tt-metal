@@ -82,7 +82,7 @@ FORCE_INLINE auto normalize_ptr(BufferPtr ptr) -> BufferIndex {
     if constexpr (is_size_pow2) {
         return BufferIndex{static_cast<uint8_t>(ptr.get() & wrap_mask)};
     } else if constexpr (is_size_2) {
-        return BufferIndex{(uint8_t)1 - ptr.get()};
+        return BufferIndex{static_cast<uint8_t>(1 - ptr.get())};
     } else if constexpr (is_size_1) {
         return BufferIndex{0};
     } else {

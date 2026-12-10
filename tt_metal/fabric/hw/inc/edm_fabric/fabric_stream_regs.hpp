@@ -29,10 +29,12 @@ FORCE_INLINE uint32_t read_stream_scratch_register(uint8_t stream_id) {
 }
 template <uint32_t stream_id>
 FORCE_INLINE uint32_t write_stream_scratch_register(uint32_t val) {
-    return NOC_STREAM_WRITE_REG(stream_id, STREAM_REMOTE_SRC_REG_INDEX, val);
+    NOC_STREAM_WRITE_REG(stream_id, STREAM_REMOTE_SRC_REG_INDEX, val);
+    return val;
 }
 FORCE_INLINE uint32_t write_stream_scratch_register(uint8_t stream_id, uint32_t val) {
-    return NOC_STREAM_WRITE_REG(stream_id, STREAM_REMOTE_SRC_REG_INDEX, val);
+    NOC_STREAM_WRITE_REG(stream_id, STREAM_REMOTE_SRC_REG_INDEX, val);
+    return val;
 }
 
 //------------------------- AutoInc on  Write Register --------------------------

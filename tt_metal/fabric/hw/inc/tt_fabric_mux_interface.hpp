@@ -159,7 +159,8 @@ FORCE_INLINE void fabric_async_write(
     RECORD_FABRIC_HEADER(packet_header);
     connection_handle.send_payload_without_header_non_blocking_from_address(
         source_payload_address, packet_payload_size_bytes);
-    connection_handle.send_payload_flush_blocking_from_address((uint32_t)packet_header, sizeof(PACKET_HEADER_TYPE));
+    connection_handle.send_payload_flush_blocking_from_address(
+        static_cast<uint32_t>(reinterpret_cast<uintptr_t>(packet_header)), sizeof(PACKET_HEADER_TYPE));
 }
 
 // assumes packet header is correctly populated
@@ -169,7 +170,8 @@ FORCE_INLINE void fabric_atomic_inc(
     volatile tt_l1_ptr PACKET_HEADER_TYPE* packet_header) {
     connection_handle.wait_for_empty_write_slot();
     RECORD_FABRIC_HEADER(packet_header);
-    connection_handle.send_payload_flush_non_blocking_from_address((uint32_t)packet_header, sizeof(PACKET_HEADER_TYPE));
+    connection_handle.send_payload_flush_non_blocking_from_address(
+        static_cast<uint32_t>(reinterpret_cast<uintptr_t>(packet_header)), sizeof(PACKET_HEADER_TYPE));
 }
 
 }  // namespace tt::tt_fabric

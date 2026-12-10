@@ -96,8 +96,8 @@ constexpr bool is_2d_fabric = static_cast<bool>(FABRIC_2D);
 constexpr uint32_t worker_mcast_grid = WORKER_MCAST_GRID;
 constexpr uint32_t num_worker_cores_to_mcast = NUM_WORKER_CORES_TO_MCAST;
 
-constexpr uint32_t is_d_variant = IS_D_VARIANT;
-constexpr uint32_t is_h_variant = IS_H_VARIANT;
+constexpr bool is_d_variant = IS_D_VARIANT;
+constexpr bool is_h_variant = IS_H_VARIANT;
 
 // The dispatch message entry limit also bounds the number of sub-devices.
 static std::array<uint32_t, max_num_worker_sems> workers_per_sub_device = {0};
@@ -1177,7 +1177,9 @@ static void process_wait() {
 static void process_delay_cmd() {
     volatile CQDispatchCmd tt_l1_ptr* cmd = reinterpret_cast<volatile CQDispatchCmd tt_l1_ptr*>(cmd_ptr);
     uint32_t count = load_aligned<uint32_t>(&cmd->delay.delay);
-    for (volatile uint32_t i = 0; i < count; i++);
+    for (volatile uint32_t i = 0; i < count;) {
+        i = i + 1;
+    }
     cmd_ptr += sizeof(CQDispatchCmd);
 }
 
