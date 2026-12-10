@@ -432,7 +432,6 @@ void AllBroadcastProgramFactory::override_runtime_arguments(
     if (!all_broadcast_program_is_row_free(operation_attributes, input)) {
         return;
     }
-    // A row-free program is tiled, so there is one width shard per row.
     const auto cores = link_worker_cores(operation_attributes, input);
     for (uint32_t link = 0; link < operation_attributes.num_links; link++) {
         const auto [start, end] = link_page_range(input, operation_attributes.num_links, link);
