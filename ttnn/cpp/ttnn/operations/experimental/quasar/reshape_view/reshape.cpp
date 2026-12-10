@@ -640,18 +640,9 @@ ttnn::Tensor ttnn::operations::experimental::quasar::reshape(
     TT_FATAL(logical_shape.volume() != 0, "Tensor volume is not 0, but shape volume is 0");
 
     if (!is_device_tensor(tensor)) {
-        // Re-tile only a plain reshape: a caller that passes its own padded shape relabels the logical shape
-        // inside the existing padding (conv weight preparation does), which only a view does.
-        if (tensor.layout() == ttnn::TILE_LAYOUT && padded_shape == logical_shape &&
-            logical_shape.volume() == tensor.logical_volume() &&
-            !ttnn::operations::data_movement::detail::host_tile_view_keeps_order(tensor, logical_shape)) {
-            // The new tile padding gets pad_value as on device: when given and not skipped, and always for a
-            // BFLOAT8_B or BFLOAT4_B output.
-            std::optional<float> fill;
-            if (pad_value.has_value() && (!skip_padding_fill || tt::tt_metal::is_block_float(tensor.dtype()))) {
-                fill = detail::pad_value_as_float(*pad_value, tensor.dtype());
-            }
-            return ttnn::operations::data_movement::detail::retile_host_tensor(tensor, logical_shape, fill);
+        if (auto retiled = ttnn::operations::data_movement::detail::retile_host_reshape(
+                tensor, logical_shape, padded_shape, pad_value, skip_padding_fill)) {
+            return *retiled;
         }
         // This case has been allowed in the past though it means introducing padding values to the data.
         // Exception to the no-op guard's contract: host tensors cannot be device-sharded, so a
