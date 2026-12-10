@@ -89,6 +89,12 @@ from `max_dest_tiles(dest_acc, dest_sync)`, which halves when `dest_acc=Yes`, so
 `dest_acc=No` grid is 8 tiles and `dest_acc=Yes` is 4: geometry is linked to
 `dest_acc` (see `perf-parameter-impact`).
 
+The matmul + parallel SrcS SFPU modules (`*_parallel_matmul_quasar.py`)
+time their full `(format, dest_acc, dest_sync)` sweep on the shared
+`rt=2, ct=4, kt=4` profile, with `matmul_transpose_modes` as an axis. Do not
+sample rows per format; only the dest-depth profiles stay functional-only
+(and untransposed).
+
 ## Kernel
 
 - Use the target Quasar correctness kernel for current LLK signatures and
