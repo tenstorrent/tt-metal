@@ -10,7 +10,10 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from math import sqrt
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    from ..hf_layout import HfTensors
 
 import numpy as np
 import ttnn
@@ -211,7 +214,7 @@ class LlamaConfig:
         )
         return cls(**{**architecture, **overrides})
 
-    def hf_layout(self, parameter_names: Optional[Iterable[str]] = None):
+    def hf_layout(self, parameter_names: Optional[Iterable[str]] = None) -> dict[str, HfTensors]:
         """Map each parameter of a Llama built from this config to the HF tensors its rows hold."""
         return hf_layout(self, parameter_names)
 
@@ -424,9 +427,9 @@ class Llama(AbstractModuleBase):
             )
         return ttml.autograd.create_tensor(self._tp_vocab_pad_bias, requires_grad=False)
 
-    def hf_layout(self):
+    def hf_layout(self, parameter_names: Optional[Iterable[str]] = None) -> dict[str, HfTensors]:
         """Map each parameter of this Llama to the HF tensors its rows hold."""
-        return hf_layout(self.config, self.parameters())
+        return hf_layout(self.config, self.parameters() if parameter_names is None else parameter_names)
 
 
 from .safetensors_loader import hf_layout, load_from_safetensors
