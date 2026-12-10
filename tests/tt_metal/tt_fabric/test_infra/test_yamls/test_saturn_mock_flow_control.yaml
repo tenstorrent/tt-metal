@@ -1,0 +1,176 @@
+# TODO(saturn-mock): temporary TT-sim-only kludge (tt_fabric_test_saturn_mock.hpp): credit-based flow control
+# (enable_flow_control) on the Saturn router over mocked modules of one Quasar TT-sim chip (fabric node = module;
+# AllToAll, no forwarding). Receive rings hold default_payload_chunk_size bytes and wrap; receivers return credits by
+# fabric atomic inc (Saturn path) to 16 B-aligned counters in the sender's L1. Not a real fabric; delete with the
+# saturn_mock mode. Run serially (TT-sim):
+#   TT_METAL_SIMULATOR=<ttsim>/quasar-v1.17.1/libttsim.so TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_DISABLE_SFPLOADMACRO=1 \
+#   TT_METAL_QUASAR_IP_VARIANT=saturn TT_METAL_HOME=$PWD ./build_Release/test/tt_metal/tt_fabric/test_infra/test_tt_fabric \
+#   --test_config <this file>
+
+# Receive ring per config: 4 KiB (4 packets of 1 KiB), so most configs below wrap many times.
+allocation_policies:
+  default_payload_chunk_size: 4096
+
+Tests:
+  # A small ring and many packets: 1 KiB packets through a 4-slot ring (wraps 50 times), credits back every 2.
+  - name: "SaturnMockFlowControlSmallRingManyPackets"
+    enable_flow_control: true
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column, Row]
+        num_modules: 2
+
+    parametrization_params:
+      ntype: [unicast_write, fused_atomic_inc, inline_write, {type: unicast_scatter_write, chunks: 3}, atomic_inc]
+
+    senders:
+      - device: [0, 0]
+        patterns:
+          - ftype: unicast
+            size: 1024
+            num_packets: 200
+            destination:
+              device: [0, 1]
+
+  # Inline writes take a 16 B slot each: 600 through a 256-slot ring.
+  - name: "SaturnMockFlowControlInlineWrap"
+    enable_flow_control: true
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column]
+        num_modules: 2
+
+    senders:
+      - device: [0, 1]
+        patterns:
+          - {ftype: unicast, ntype: inline_write, size: 4, num_packets: 600, destination: {device: [0, 0]}}
+
+  # Packets larger than the ring: one slot, so every packet waits for the previous one's credit. Multi-chunk sizes.
+  - name: "SaturnMockFlowControlOneSlotRing"
+    enable_flow_control: true
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column, Row]
+        num_modules: 2
+
+    parametrization_params:
+      size: [4353, 13057]
+      ntype: [unicast_write, fused_atomic_inc]
+
+    senders:
+      - device: [0, 1]
+        patterns:
+          - {ftype: unicast, num_packets: 12, destination: {device: [0, 0]}}
+
+  # Several sender cores (and several configs per core on Column) into one receiver module.
+  - name: "SaturnMockFlowControlManySendersOneReceiver"
+    enable_flow_control: true
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column, Row]
+        num_modules: 4
+
+    defaults:
+      ftype: unicast
+      size: 1024
+      num_packets: 40
+
+    senders:
+      - {device: [0, 1], patterns: [{ntype: unicast_write, destination: {device: [0, 0]}}]}
+      - {device: [0, 1], patterns: [{ntype: fused_atomic_inc, destination: {device: [0, 0]}}]}
+      - {device: [0, 2], patterns: [{ntype: unicast_write, size: 4353, destination: {device: [0, 0]}}]}
+      - {device: [0, 2], patterns: [{ntype: {type: unicast_scatter_write, chunks: 4}, destination: {device: [0, 0]}}]}
+      - {device: [0, 3], patterns: [{ntype: unicast_write, destination: {device: [0, 0]}}]}
+      - {device: [0, 3], patterns: [{ntype: inline_write, size: 4, num_packets: 400, destination: {device: [0, 0]}}]}
+
+  # Multicast: every destination returns its own credits; the sender waits on the slowest peer.
+  - name: "SaturnMockFlowControlMulticast"
+    enable_flow_control: true
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column, Row]
+
+    parametrization_params:
+      ntype: [unicast_write, fused_atomic_inc, {type: unicast_scatter_write, chunks: 2}]
+
+    defaults:
+      ftype: mcast
+      size: 2048
+      num_packets: 16
+
+    patterns:
+      - type: one_to_all
+
+  - name: "SaturnMockFlowControlMulticastPeerSets"
+    enable_flow_control: true
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column, Row]
+        num_modules: 4
+
+    senders:
+      - device: [0, 0]
+        patterns:
+          - {ftype: mcast, ntype: unicast_write, size: 1024, num_packets: 32, destination: {hops: {E: 2}}}
+      - device: [0, 2]
+        patterns:
+          - {ftype: mcast, ntype: fused_atomic_inc, size: 4353, num_packets: 6, destination: {hops: {E: 1, W: 1}}}
+      - device: [0, 3]
+        patterns:
+          - {ftype: mcast, ntype: inline_write, size: 4, num_packets: 300, destination: {hops: full_mcast}}
+
+  # Every op type from one sender DM under flow control, interleaved (credit returns share the routers with data).
+  - name: "SaturnMockFlowControlMixedOps"
+    enable_flow_control: true
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column, Row]
+        num_modules: 4
+
+    senders:
+      - device: [0, 1]
+        patterns:
+          - {ftype: unicast, ntype: unicast_write, size: 4353, num_packets: 8, destination: {device: [0, 2]}}
+          - {ftype: unicast, ntype: inline_write, size: 4, num_packets: 300, destination: {device: [0, 2]}}
+          - {ftype: unicast, ntype: atomic_inc, size: 1024, num_packets: 24, atomic_inc_val: 3, destination: {device: [0, 2]}}
+          - {ftype: unicast, ntype: fused_atomic_inc, size: 1000, num_packets: 16, destination: {device: [0, 2]}}
+          - {ftype: unicast, ntype: {type: unicast_scatter_write, chunks: 3}, size: 3000, num_packets: 12, destination: {device: [0, 2]}}
+          - {ftype: mcast, ntype: unicast_write, size: 256, num_packets: 40, destination: {hops: {E: 2}}}
+          - {ftype: mcast, ntype: fused_atomic_inc, size: 4352, num_packets: 6, destination: {hops: full_mcast}}
+
+  # Backpressure: every module sends to every other module under flow control, with the router common queue on and the
+  # mock DMA queues delayed by seeded random step counts.
+  - name: "SaturnMockFlowControlBackpressure"
+    enable_flow_control: true
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column, Row]
+        num_modules: 4
+        common_queue: true
+        delay_max_steps: 256
+
+    senders:
+      - device: [0, 0]
+        patterns:
+          - {ftype: mcast, ntype: unicast_write, size: 2048, num_packets: 16, destination: {hops: full_mcast}}
+          - {ftype: unicast, ntype: inline_write, size: 4, num_packets: 300, destination: {device: [0, 3]}}
+      - device: [0, 1]
+        patterns:
+          - {ftype: mcast, ntype: fused_atomic_inc, size: 1024, num_packets: 16, destination: {hops: full_mcast}}
+          - {ftype: unicast, ntype: atomic_inc, size: 1024, num_packets: 24, destination: {device: [0, 0]}}
+      - device: [0, 2]
+        patterns:
+          - {ftype: unicast, ntype: unicast_write, size: 4353, num_packets: 8, destination: {device: [0, 1]}}
+          - {ftype: mcast, ntype: {type: unicast_scatter_write, chunks: 4}, size: 2048, num_packets: 12, destination: {hops: {E: 2}}}
+      - device: [0, 3]
+        patterns:
+          - {ftype: unicast, ntype: unicast_write, size: 100, num_packets: 64, destination: {device: [0, 2]}}
+          - {ftype: mcast, ntype: unicast_write, size: 1024, num_packets: 16, destination: {hops: full_mcast}}
