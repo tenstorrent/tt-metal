@@ -245,10 +245,12 @@ ProgramDescriptor SliceWriteRMInterleavedProgramFactory::create_descriptor(
         make_slice_cb_descriptor(src0_cb_index, total_cores, cb_page_size, num_read_per_barrier * 2, cb_data_format));
 
     KernelDescriptor::Defines writer_defines;
+    uint32_t out_row_stride = 0;
     if (stride[-1] != 1) {
         writer_defines.emplace_back("LAST_DIM_STRIDED", "1");
         uint32_t output_row_size_bytes = output.padded_shape()[-1] * output.element_size();
         cb_page_size = tt::round_up(output_row_size_bytes, alignment);
+        out_row_stride = cb_page_size;
         // input/output data_formats should be the same
         desc.cbs.push_back(make_slice_cb_descriptor(
             dst0_cb_index, total_cores, cb_page_size, num_read_per_barrier * 2, cb_data_format));
@@ -260,7 +262,8 @@ ProgramDescriptor SliceWriteRMInterleavedProgramFactory::create_descriptor(
         page_alignment_offset,
         (std::uint32_t)dst0_cb_index,
         begins_bytes,
-        output.element_size()};
+        output.element_size(),
+        out_row_stride};
     tt::tt_metal::TensorAccessorArgs(src0_buffer).append_to(reader_compile_time_args_vec);
     tt::tt_metal::TensorAccessorArgs(dst_buffer).append_to(writer_compile_time_args_vec);
 
