@@ -334,11 +334,18 @@ __attribute__((noinline, optimize("Os"))) void run_handshakes() {
                 wait_for_notification<ENABLE_RISC_CPU_DATA_CACHE>(sync, num_local_edms - 1, termination);
                 notify_subordinate_routers(
                     edm_channels_mask, std::numeric_limits<uint32_t>::max(), sync, num_local_edms);
+                // The host polls only the master's status word, so the master publishes LOCAL_HANDSHAKE_COMPLETE
+                // only after every subordinate has checked in.
+                *edm_status() = tt::tt_fabric::EDMStatus::LOCAL_HANDSHAKE_COMPLETE;
             } else {
+                // A subordinate publishes LOCAL_HANDSHAKE_COMPLETE before it checks in with the master. Once it has
+                // checked in, the host can send READY_FOR_TRAFFIC and the master forwards it into this same status
+                // word with a single write that is not repeated. A LOCAL_HANDSHAKE_COMPLETE store after that point
+                // would overwrite READY_FOR_TRAFFIC and leave this router waiting below forever.
+                *edm_status() = tt::tt_fabric::EDMStatus::LOCAL_HANDSHAKE_COMPLETE;
                 notify_master_router(local_handshake_master_eth_chan, sync);
                 wait_for_notification<ENABLE_RISC_CPU_DATA_CACHE>(sync, num_local_edms, termination);
             }
-            *edm_status() = tt::tt_fabric::EDMStatus::LOCAL_HANDSHAKE_COMPLETE;
             wait_for_notification<ENABLE_RISC_CPU_DATA_CACHE>(
                 reinterpret_cast<uint32_t>(edm_status()), tt::tt_fabric::EDMStatus::READY_FOR_TRAFFIC, termination);
             if constexpr (is_local_handshake_master) {
