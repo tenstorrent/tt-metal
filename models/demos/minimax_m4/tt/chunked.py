@@ -13,14 +13,28 @@ chip-major block-cyclic order) -> block scores (max over 16 heads, max over each
 order, permuted to natural order -> causal/forced mask -> top-128 blocks -> natural token ids -> latent written,
 latent prefix gathered -> sparse_sdpa with block-cyclic decoding -> O-proj + residual.
 
+Prefix buckets (PERF_GAPS P12): the slot's key / latent prefix is read padded up to a bucket of `B` slabs (B >= the
+populated slabs, default the next power of two, capped at max_seq / C), so every shape in the chunk forward depends
+on the bucket, not the chunk index: at most log2(max_seq / C) + 1 program sets, all warmed by compile(). The padded
+slabs hold zeros or stale rows of an earlier request in this slot (finite); they are never selected because the
+causal mask gives -inf to every block past the row's own block, and sparse_sdpa reads only the selected tokens.
+M4_PREFIX_BUCKETS = pow2 (default) | full (one bucket = max_seq) | exact (populated slabs only: a new program set per
+chunk index, the old behaviour).
+
+Slot reads (P12): M4_SLOT_GATHER = hbw (default) gathers the slot with high_bw_all_gather straight from the cache
+(user id read on device, layer and prefix length runtime args: no program depends on the slot or the chunk index)
+into a persistent worst-case buffer, then takes each chip's bucket rows with a zero-start slice; = slice keeps the
+old slot slice + all_gather (one program per slot: ttnn.slice hashes its starts).
+
 BRINGUP limits: chunk-aligned starts only (start % C == 0); the mask and the block->token expansion are built on the
-host per chunk; the prefix gathers use slice + all_gather (high_bw_all_gather does not gather at TP1 on the LoudBox).
+host per chunk.
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+import os
+from dataclasses import dataclass, field
 
 import torch
 
@@ -42,6 +56,10 @@ class M4Caches(KvCaches):
     num_users: int
     num_layers: int
     max_seq_len: int
+    # Persistent high_bw_all_gather outputs (one per cache, worst-case [1,1,sp*rows,W], zeroed once) and the
+    # 1-element device user-id tensors the gather reads its slot from (P12: no program depends on the slot).
+    gather_bufs: dict = field(default_factory=dict, repr=False)
+    user_ids: dict = field(default_factory=dict, repr=False)
 
     @property
     def latent_format(self):
@@ -59,6 +77,34 @@ def allocate_m4_caches(mesh_device, cfg, *, num_users: int, num_layers: int, max
                            num_users=num_users, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, tp_axis=1 - sp_axis,
                            bank_aligned=True)
     return M4Caches(latent, keys, num_users, num_layers, max_seq_len)
+
+
+def prefix_slabs(nslab: int, total: int, mode: str | None = None) -> int:
+    """Slabs of slot prefix to read for a chunk whose prefix holds `nslab` populated slabs (see the module doc)."""
+    mode = mode or os.environ.get("M4_PREFIX_BUCKETS", "pow2")
+    assert 1 <= nslab <= total, f"populated slabs {nslab} outside [1, {total}]"
+    if mode == "exact":
+        return nslab
+    if mode == "full":
+        return total
+    assert mode == "pow2", f"M4_PREFIX_BUCKETS={mode!r}: expected pow2 | full | exact"
+    return min(total, 1 << (nslab - 1).bit_length())
+
+
+def prefix_buckets(total: int, mode: str | None = None) -> list[int]:
+    """Every distinct bucket a slot of `total` slabs can use: the shapes compile() must warm."""
+    return sorted({prefix_slabs(n, total, mode) for n in range(1, total + 1)})
+
+
+def _zeros_like_rows(cache, rows: int):
+    """Replicated DRAM zeros [1, 1, rows, W] in the cache's dtype / layout (fp8 via a bf16 typecast)."""
+    shape = [1, 1, rows, cache.shape[-1]]
+    dev = cache.device()
+    if cache.dtype == ttnn.fp8_e4m3:
+        z = ttnn.zeros(shape, dtype=ttnn.bfloat16, layout=cache.layout, device=dev,
+                       memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        return ttnn.typecast(z, ttnn.fp8_e4m3)
+    return ttnn.zeros(shape, dtype=cache.dtype, layout=cache.layout, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
 
 class M4ChunkedAttention(M4PrefillAttention):
@@ -94,12 +140,33 @@ class M4ChunkedAttention(M4PrefillAttention):
         m[torch.arange(p.shape[0]), cur] = FORCED
         return self._shard_rows(m.reshape(sp, 1, cl, nb))
 
-    def _slot_prefix(self, cache, slot: int, rows_per_chip: int):
-        """This slot's first rows_per_chip rows on every chip, gathered: [1,1,sp*rows,W] chip-major block-cyclic."""
-        w = cache.shape[-1]
-        part = ttnn.slice(cache, [slot, 0, 0, 0], [slot + 1, 1, rows_per_chip, w])
-        return ttnn.all_gather(part, dim=2, cluster_axis=self.sp_axis, num_links=self.num_links,
-                               topology=ttnn.Topology.Linear)
+    def _slot_prefix(self, caches: M4Caches, kind: str, user: int, layer_slot: int, rows_per_chip: int):
+        """Slot (user, layer_slot)'s first rows_per_chip rows on every chip, gathered: [1,1,sp*rows,W] chip-major."""
+        cache = getattr(caches, kind)
+        w, cap, sp = cache.shape[-1], cache.shape[2], self.sp
+        if os.getenv("M4_SLOT_GATHER", "hbw") == "slice":
+            slot = user * caches.num_layers + layer_slot
+            part = ttnn.slice(cache, [slot, 0, 0, 0], [slot + 1, 1, rows_per_chip, w])
+            return ttnn.all_gather(part, dim=2, cluster_axis=self.sp_axis, num_links=self.num_links,
+                                   topology=ttnn.Topology.Linear)
+        buf = caches.gather_bufs.get(kind)
+        if buf is None:
+            buf = caches.gather_bufs[kind] = _zeros_like_rows(cache, sp * cap)
+        uid = caches.user_ids.get(user)
+        if uid is None:
+            uid = caches.user_ids[user] = ttnn.from_torch(
+                torch.tensor([user], dtype=torch.int32), device=self.mesh, dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))
+        g = ttnn.experimental.high_bw_all_gather(
+            cache, dim=2, output_tensor=buf, cluster_axis=self.sp_axis, num_links=self.num_links,
+            input_batch_index_tensor=uid, batch_slot_num_layers=caches.num_layers, batch_slot_layer_idx=layer_slot,
+            gathered_dim_size=sp * rows_per_chip,
+        )  # [1,1,sp*cap,W]: chip r's rows at r*cap, valid [0, rows_per_chip)
+        if rows_per_chip == cap:
+            return g
+        g = ttnn.slice(ttnn.reshape(g, (1, sp, cap, w)), [0, 0, 0, 0], [1, sp, rows_per_chip, w])
+        return ttnn.reshape(g, (1, 1, sp * rows_per_chip, w))
 
     def forward_chunk(self, x, src, caches: M4Caches, *, user: int, layer_slot: int, start: int, end: int):
         """x, src [1,1,cl,H] per chip (block-cyclic rows of the chunk [start, start + C)); end = start + real tokens.
@@ -110,8 +177,8 @@ class M4ChunkedAttention(M4PrefillAttention):
         C = cl * sp
         pos = self.chunk_positions(start, C)
         tab = self.chunk_tables(pos)
-        nslab = start // C + 1
-        populated = nslab * C
+        assert caches.max_seq_len % C == 0, f"max_seq_len {caches.max_seq_len} must be whole {C}-token chunks"
+        nslab = prefix_slabs(start // C + 1, caches.max_seq_len // C)  # bucketed: shapes depend on it only
         L = caches.num_layers
 
         # --- indexer: write this chunk's pooled keys, gather the slot's key prefix, score, select.
@@ -121,7 +188,7 @@ class M4ChunkedAttention(M4PrefillAttention):
             kv_actual_global=start // c.pool_ratio, cluster_axis=self.sp_axis,
             valid_global=-(-end // c.pool_ratio), tp_axis=1 - self.sp_axis,
         )
-        kp = self._slot_prefix(caches.keys, user * L + layer_slot, nslab * cl // c.pool_ratio)  # [1,1,G,128]
+        kp = self._slot_prefix(caches, "keys", user, layer_slot, nslab * cl // c.pool_ratio)  # [1,1,G,128]
         g = kp.shape[2]
         q = ttnn.linear(src, self.wq_idx, dtype=ttnn.bfloat16)  # [1,1,cl,2048]
         q = ttnn.permute(ttnn.reshape(q, (1, cl, c.idx_heads, c.idx_dim)), (0, 2, 1, 3))  # [1,16,cl,128]
@@ -135,7 +202,7 @@ class M4ChunkedAttention(M4PrefillAttention):
         blocks = ttnn.slice(rm, [0, 0, 0, 0], [1, 1, cl, g], [1, 1, 1, kpb])
         for i in range(1, kpb):
             blocks = ttnn.maximum(blocks, ttnn.slice(rm, [0, 0, 0, i], [1, 1, cl, g], [1, 1, 1, kpb]))
-        nb = g // kpb  # = populated / 16
+        nb = g // kpb  # = bucket tokens / 16
         bpc = cl // c.block  # blocks per chip per slab
         # physical order [chip][slab][block] -> natural [slab][chip][block]
         blocks = ttnn.reshape(blocks, (cl, sp, nslab, bpc))
@@ -160,7 +227,7 @@ class M4ChunkedAttention(M4PrefillAttention):
             caches.latent, kv, slot_idx=user, layer_idx=layer_slot, num_layers=L, kv_actual_global=start,
             cluster_axis=self.sp_axis, valid_global=end, tp_axis=1 - self.sp_axis,
         )
-        kv_prefix = self._slot_prefix(caches.latent, user * L + layer_slot, nslab * cl)  # [1,1,populated,256]
+        kv_prefix = self._slot_prefix(caches, "latent", user, layer_slot, nslab * cl)  # [1,1,bucket tokens,256]
         out = ttnn.transformer.sparse_sdpa(
             ttnn.to_layout(qa, ttnn.ROW_MAJOR_LAYOUT), kv_prefix, tok_ids, v_dim=c.v_head_dim,
             kv_format=caches.latent_format, scale=c.head_dim**-0.5, k_chunk_size=128,
