@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/experimental/fabric/fabric_telemetry_reader.hpp>
+#include "tt_metal/fabric/fabric_telemetry_reader.hpp"
 
 #include <cstddef>
 #include <vector>
