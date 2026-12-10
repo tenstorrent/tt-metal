@@ -1075,6 +1075,12 @@ def test_distributed_group_norm_sizes_one_program(
             id="mesh1x8_h1",
         ),
         pytest.param(
+            (2, 2),
+            1,
+            {"fabric_config": ttnn.FabricConfig.FABRIC_1D, "require_exact_physical_num_devices": True},
+            id="mesh2x2_h1w0",
+        ),
+        pytest.param(
             (2, 4),
             1,
             {"fabric_config": ttnn.FabricConfig.FABRIC_1D, "require_exact_physical_num_devices": True},
@@ -1122,7 +1128,14 @@ def test_distributed_group_norm_image_padding(*, mesh_device: ttnn.MeshDevice, h
     # sizes pad 6% of the rows, 6% of the columns, and both; on 4x8, 15% of the
     # rows, 6% of the columns, and both. A column of padding is a share well
     # above the bfloat16 error only in a narrow image.
-    sizes = [(34, 64), (60, 48)] if not two_axes else [(34, 64), (64, 15), (62, 15)]
+    if not two_axes:
+        sizes = [(34, 64), (60, 48)]
+    elif h_parts == 2:
+        # On 2x2 each axis pads at most one row or column, so the sizes are
+        # small enough for it to be 7%.
+        sizes = [(15, 64), (64, 15), (15, 15)]
+    else:
+        sizes = [(34, 64), (64, 15), (62, 15)]
     for h, w in sizes:
         padded_h, padded_w = -(-h // h_parts) * h_parts, -(-w // w_parts) * w_parts
         ratio = (padded_h * padded_w) / (h * w)
