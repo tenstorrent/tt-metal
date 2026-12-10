@@ -22,6 +22,16 @@ namespace sfpu {
 // replaces the per-operand software conversions this kernel used to perform;
 // Blackhole's copy of this kernel is the same simplification without the
 // packed-Dest convention.
+//
+// One encoding behaves differently from the software conversions this
+// replaces: sign-magnitude -0 (0x80000000). The hardware maps it to 0 on load
+// (SFPLOAD.md INT32_SM), while the old sfpu_twos_comp_to_sign_mag passed it
+// through as INT_MIN into SFPIADD; on the store side the old
+// sfpu_sign_mag_to_twos_comp(INT_MIN) wrote 0, where ToSignMag(INT_MIN) writes
+// 0x80000000 (SFPSTORE.md requires the input not contain -2^31). The packed -0
+// lane is the more correct reading, and no current caller can produce it
+// (packing -2^31 lands in this same -0 lane), but results at that encoding
+// differ from the old kernel.
 
 template <bool APPROXIMATION_MODE>
 inline void calculate_sum_int_col() {
