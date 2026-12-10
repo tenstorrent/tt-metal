@@ -160,6 +160,7 @@ CASES = [
     # Mistral Large 4 (one Galaxy, 8x4): the Softmax router and I 6144 (16-column units, a one-expert gate/up ring); a
     # full chunk and a partial one resumed mid-slab
     BlockCase("mistral_large_4", "8x4", 5120),
+    BlockCase("minimax_m4", "8x4", 5120),
     BlockCase("mistral_large_4", "8x4", 5120, pad=(9024, 9024 + 3000)),
 ]
 
@@ -409,6 +410,8 @@ BLOCK_US = {
     "kimi_k3-xy4-5120": (650.3, 199.4, 2810.7, 216.4),
     "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (648.8, 209.0, 2432.6, 219.0),
     "kimi_k3_1-xy4-2560": (373.1, 115.4, 2308.5, 126.4),
+    "minimax_m4-8x4-5120": (302.2, 194.3, 1746.7, 66.9),
+    "mistral_large_4-8x4-5120": (295.6, 169.0, 771.7, 55.8),
     "minimax_m3-2x4-2048-c2048": (564.8, 195.7, 1345.9, 85.6),
     "minimax_m3-2x4-4096-4xc1024": (1107.0, 345.0, 1440.9, 153.0),
     "minimax_m3-2x4-5120-c5120": (1292.0, 431.8, 1483.2, 185.9),
