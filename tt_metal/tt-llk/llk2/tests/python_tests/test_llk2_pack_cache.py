@@ -14,6 +14,10 @@ before in one field, so a configuration reused when it must not be shows up as o
   gpr      as repeat, after the pack thread set the high half of execute's Dest row GPR (configure must clear it)
   tilecount  one configuration at alternating tile counts (one tile of y first, then y): slots 1 and 3 are y, slot 0's
            first tile is y's tile 1, slot 2's first tile is y's tile 0, byte for byte, every round
+  tiny     as repeat with tiny (1x32) L1 tiles: row 0 of each of the 2 Dest tiles, four times (opt.pack_launch verifier
+           gap G1: a tiny execute that leaves channel 0's Z moved, mutant MA2)
+  tiles    1 tile, 2 tiles, 1 tile, 2 tiles of the same Dest tensor: Plans that differ only in the tile count
+           (opt.pack_launch verifier gap G3: a configure tag without the tile count, mutant MT1)
 ROUNDS rounds alternate the Dest ring's sections; every pack after the kernel's first follows another pack.
 """
 
@@ -32,7 +36,7 @@ from llk2_paths import cpp_source, include_dirs
 ROUNDS = 4
 SLOTS = 4
 TILES = 2  # the Dest tensor and every slot: one tile row of two tiles
-SEQUENCES = {"formats": 0, "relu": 1, "l1_acc": 2, "repeat": 3, "gpr": 4, "tilecount": 5}
+SEQUENCES = {"formats": 0, "relu": 1, "l1_acc": 2, "repeat": 3, "gpr": 4, "tilecount": 5, "tiny": 6, "tiles": 7}
 
 
 @dataclass
@@ -62,6 +66,11 @@ CASES = [
     ("tilecount", DataFormat.Float16_b),
     ("tilecount", DataFormat.Float32),
     ("tilecount", DataFormat.Bfp8_b),
+    ("tiny", DataFormat.Float16_b),
+    ("tiny", DataFormat.Float32),
+    ("tiles", DataFormat.Float16_b),
+    ("tiles", DataFormat.Float32),
+    ("tiles", DataFormat.Bfp8_b),
 ]
 
 
@@ -128,6 +137,32 @@ def test_llk2_pack_cache(case):
             if not torch.equal(slots[r][0][:half], tile1): bad.append((r, 0))
             if not torch.equal(slots[r][2][:half], tile0): bad.append((r, 2))
         assert not bad, f"slots that differ (round, slot): {bad}"
+        return
+
+    if seq == "tiny":
+        # A 1x32 L1 tile is face 0's row 0 then face 1's row 0 of its Dest tile: tile t's datums t*1024 + [0:16] and
+        # t*1024 + 256 + [0:16]. Only the first TILES * 32 datums of a slot are written.
+        rows = torch.cat([torch.cat([x[t * TILE_DATUMS : t * TILE_DATUMS + 16], x[t * TILE_DATUMS + 256 : t * TILE_DATUMS + 272]]) for t in range(TILES)])
+        heads = slots[:, :, : TILES * 32]
+        first = heads[0][0]
+        bad = [(r, s) for r in range(ROUNDS) for s in range(SLOTS) if not torch.equal(heads[r][s], first)]
+        assert not bad, f"tiny slots that differ from the first tiny pack of the same Plan (round, slot): {bad}"
+        tolerance = 2.0**-7
+        assert torch.allclose(first.float(), rows, rtol=tolerance, atol=tolerance * rows.abs().max().item()), "the first tiny pack is not row 0 of each tile"
+        return
+
+    if seq == "tiles":
+        # slots 1, 3: both tiles; slots 0, 2: tile 0 alone (only its first TILE_DATUMS datums are written)
+        first = slots[0][1]
+        bad = [
+            (r, s)
+            for r in range(ROUNDS)
+            for s in range(SLOTS)
+            if not torch.equal(slots[r][s] if s % 2 == 1 else slots[r][s][:TILE_DATUMS], first if s % 2 == 1 else first[:TILE_DATUMS])
+        ]
+        assert not bad, f"slots that differ from the first pack of their tile count (round, slot): {bad}"
+        tolerance = 2.0**-6 if out_format == DataFormat.Bfp8_b else 2.0**-7
+        assert torch.allclose(first.float(), x, rtol=tolerance, atol=tolerance * x.abs().max().item()), "the first pack is not x"
         return
 
     if seq in ("repeat", "gpr"):

@@ -27,6 +27,13 @@
 //      rewrites only the MOP's outer loop count, the per-tile form nothing). The kernel's first pack is the one-tile
 //      one, so a MOP left at its count would cut every later 2-tile pack short. Slot 0 tile 0: y's tile 1; slot 1:
 //      y; slot 2 tile 0: y's tile 0; slot 3: y. PACK_OUT Float16_b / Float32: block form; Bfp8_b: per-tile form.
+//   6  tiny repeat: the same tiny Plan four times: y (2 Dest tiles) packed to two 1x32 L1 tiles (row 0 of each Dest
+//      tile) per slot. As 3, a hit does not reset the address counters, so a tiny execute that leaves one moved (the
+//      tiny form steps Z, one Dest face at a time) shows as a slot that differs from the first.
+//   7  tile count: 1 tile (tile 0 of y), 2 tiles, 1 tile, 2 tiles: Plans that differ only in the tile count. A
+//      configure cache that ignored the tile count would run the 2-tile pack with the 1-tile MOP of the kernel's
+//      first pack (tile 1 of the 2-tile slots never written). The 1-tile pack comes first: the other order would
+//      only write a 1-tile slot's unused second tile.
 
 #include <cstdint>
 
@@ -54,6 +61,7 @@ constexpr std::uint32_t tiles     = 2;
 
 inline constexpr auto& x_spec     = llk::l1_spec<tile, tiles * tile, x_format>;
 inline constexpr auto& acc_spec   = llk::dst_spec<tile, tiles * tile, llk::kernel_dest_format>;
+constexpr std::uint32_t tiny_rows = 1; // SEQ 6: 1x32 L1 tiles
 
 constexpr llk::pack_modifiers relu {.relu = true};
 constexpr llk::pack_modifiers added {.l1_acc = llk::Toggle::On};
@@ -86,6 +94,21 @@ inline __attribute__((always_inline)) void packs(const Y& y, const Slot& slot)
         llk::pack(y, out(1));
         llk::pack(llk::tile(y, 0), one(2));
         llk::pack(y, out(3));
+    }
+    else if constexpr (Seq == 6)
+    {
+        for (std::uint32_t s = 0; s < SLOTS; s++)
+        {
+            llk::pack(y, llk::l1_tensor<tiny_rows, tiles * tile, out_format, tiny_rows, tile>(slot(s)));
+        }
+    }
+    else if constexpr (Seq == 7)
+    {
+        for (std::uint32_t s = 0; s < SLOTS; s += 2)
+        {
+            llk::pack(llk::tile(y, 0), llk::l1_tensor<tile, tile, out_format>(slot(s)));
+            llk::pack(y, out(s + 1));
+        }
     }
     else if constexpr (Seq == 3 || Seq == 4)
     {
