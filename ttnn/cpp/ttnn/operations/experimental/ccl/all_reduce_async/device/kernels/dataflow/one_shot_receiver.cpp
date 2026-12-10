@@ -12,7 +12,11 @@
 
 #include "ttnn/operations/ccl/shared_with_host/ccl_runtime_args.hpp"
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/noc_semaphore.h"
+#include "api/tensor/tensor_accessor.h"
+#include "api/tensor/noc_traits.h"
 #include <cstdint>
 
 constexpr uint32_t reduction_cb_id = get_compile_time_arg_val(0);
@@ -24,6 +28,7 @@ constexpr uint32_t chunk_tiles = get_compile_time_arg_val(5);
 constexpr uint32_t in_page_size = get_compile_time_arg_val(6);
 constexpr uint32_t ring_size = get_compile_time_arg_val(7);
 constexpr uint32_t ag_ready_sem_id = get_compile_time_arg_val(8);
+constexpr auto in_args = TensorAccessorArgs<9>();
 
 constexpr uint32_t kRoleNone = 0;
 constexpr uint32_t kRoleOwner = 2;
@@ -52,6 +57,12 @@ void kernel_main() {
     const uint32_t num_segs = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t in_addr = get_common_arg_val<uint32_t>(1);
 
+    Noc noc;
+    CircularBuffer cb(reduction_cb_id);
+    Semaphore<> ag_ready(ag_ready_sem_id);
+    const auto in_tensor = TensorAccessor(in_args, in_addr);
+    const ShardView in_shards(in_tensor);
+
     if constexpr (fuse_residual) {
         // The residual shard is resident in L1 (CB backed by the residual tensor): just publish it.
         CircularBuffer cb_res(residual_cb_id);
@@ -59,23 +70,25 @@ void kernel_main() {
     }
 
     // Local contribution -> slot my_chip (remote devices fill the other slots).
-    uint32_t l1_write_addr = get_write_ptr(reduction_cb_id) + my_chip * chunk_tiles * in_page_size;
+    // Each segment is (input shard id, first tile in that input shard, tiles).
+    uint32_t dst_offset = my_chip * chunk_tiles * in_page_size;
     for (uint32_t s = 0; s < num_segs; s++) {
-        const uint32_t xy = get_arg_val<uint32_t>(arg_idx++);
+        const uint32_t shard_id = get_arg_val<uint32_t>(arg_idx++);
         const uint32_t first_tile = get_arg_val<uint32_t>(arg_idx++);
         const uint32_t tiles = get_arg_val<uint32_t>(arg_idx++);
-        noc_async_read(
-            get_noc_addr(xy >> 16, xy & 0xFFFF, in_addr + first_tile * in_page_size),
-            l1_write_addr,
-            tiles * in_page_size);
-        l1_write_addr += tiles * in_page_size;
+        noc.async_read(
+            in_shards,
+            cb,
+            tiles * in_page_size,
+            {.shard_id = shard_id, .offset_bytes = first_tile * in_page_size},
+            {.offset_bytes = dst_offset});
+        dst_offset += tiles * in_page_size;
     }
-    noc_async_read_barrier();
+    noc.async_read_barrier();
 
     noc_semaphore_wait(sem, wait_value);
     noc_semaphore_set(sem, 0);
 
-    CircularBuffer cb(reduction_cb_id);
     cb.push_back(ring_size * chunk_tiles);
 
     // Reduced chunk packed into this core's output shard -> this link's senders may multicast it.
@@ -83,7 +96,7 @@ void kernel_main() {
     cb_out.wait_front(chunk_tiles);
     for (uint32_t i = 0; i < num_senders; i++) {
         const uint32_t sender_xy = get_arg_val<uint32_t>(sender_arg_base + i);
-        noc_semaphore_inc(get_noc_addr(sender_xy >> 16, sender_xy & 0xFFFF, get_semaphore(ag_ready_sem_id)), 1);
+        ag_ready.up(noc, sender_xy >> 16, sender_xy & 0xFFFF, 1);
     }
-    noc_async_atomic_barrier();
+    noc.async_atomic_barrier();
 }
