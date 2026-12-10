@@ -28,7 +28,8 @@ accuracy bars; the owner sets those. The reference self-noise beside the global 
 against the same trace on the same rows (measured in the .2.20 work notes): how close an fp32
 implementation of the model's semantics gets to vLLM's bf16 / fp8 numerics. ``LAYER_BOUNDS`` lowers a bound for the
 layers whose device value sits under it, each beside the stored-format oracle (weights as the cache stores them) it is
-judged against.
+judged against. Beside PCC, the structural sanity gate, NRMSE and the fitted gain (the shared long-context
+definitions, ``windowed_errors``) gate precision and scale on the update and the cache halves, which PCC cannot see.
 
 Rows: one layer per item, ``layer`` over all 72 layers so the sweep extends as the cache fills. A row skips when its
 layer is not in the cache.
@@ -45,6 +46,7 @@ from loguru import logger
 from ttnn.device import is_blackhole
 
 import ttnn
+from models.demos.common.prefill.long_context_accuracy.windowed_errors import gain, nrmse, row_sums
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4.config import ML4Dims
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
 from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.blocks import (
@@ -115,6 +117,29 @@ MIN_ROPE_PCC = 0.9999  # device 0.99997 .. 0.99999 (interleaved basis; the half-
 MAX_NOPE_ROPE_ABS = 0.0  # a NoPE layer caches a zero rotated key, as the trace does (device: exactly 0 on 3, 35)
 MIN_SELECTION_OVERLAP = 0.96  # device 0.96823 (layer 1) .. 0.98569; oracle 0.9777 (1) .. 0.9963 (39: 0.9775 / 0.9865)
 MIN_EXPERT_AGREEMENT = 0.975  # device 0.98206 (layer 35) .. 0.99596; oracle 0.9872 (35) .. 0.9971
+
+# Precision (5nmd.4.8): PCC is the structural sanity gate above; NRMSE and the fitted gain <device, trace> /
+# <trace, trace> are the scale-sensitive gates PCC cannot be (both from the shared windowed_errors). The update's NRMSE
+# varies 0.016 .. 0.120 over the layers, so each layer is held to its own clean value (repeats are bit-identical on
+# one host) with UPDATE_NRMSE_HEADROOM for other hosts; a global bar at the worst layer would pass an SSMax fault that
+# lifts layer 35 from 0.071 to 0.108. The gains are bands around 1, as wide as the clean spread allows.
+CLEAN_UPDATE_NRMSE = (
+    0.0158, 0.0193, 0.0350, 0.0161, 0.0328, 0.0374, 0.0388, 0.0641,  # 0..7
+    0.0824, 0.0980, 0.0850, 0.0657, 0.0608, 0.0653, 0.0855, 0.1046,  # 8..15
+    0.0682, 0.0788, 0.0735, 0.0489, 0.0552, 0.0754, 0.0789, 0.0962,  # 16..23
+    0.0831, 0.0757, 0.0616, 0.0746, 0.0687, 0.0838, 0.0880, 0.0781,  # 24..31
+    0.0755, 0.0743, 0.0753, 0.0705, 0.0868, 0.0883, 0.0863, 0.1013,  # 32..39
+    0.0990, 0.0987, 0.0948, 0.1034, 0.0988, 0.0985, 0.0979, 0.1121,  # 40..47
+    0.1036, 0.1111, 0.1052, 0.1131, 0.1200, 0.1055, 0.1016, 0.1117,  # 48..55
+    0.0944, 0.0950, 0.1020, 0.1069, 0.0928, 0.0972, 0.0955, 0.0937,  # 56..63
+    0.1009, 0.1034, 0.1100, 0.1163, 0.1061, 0.1053, 0.0823, 0.0680,  # 64..71
+)  # fmt: skip
+UPDATE_NRMSE_HEADROOM = 1.25
+UPDATE_GAIN_BAND = (0.95, 1.04)  # clean 0.968 (layer 26) .. 1.019 (layer 13)
+MAX_LATENT_NRMSE = 0.017  # clean 0.007 .. 0.0136 (layer 10)
+LATENT_GAIN_BAND = (0.988, 1.012)  # clean 0.9927 (layer 15) .. 1.0044 (layer 8)
+MAX_ROPE_NRMSE = 0.010  # clean 0.0055 .. 0.0076; zero LeRoPE alpha 1.07 (layer 1)
+ROPE_GAIN_BAND = (0.995, 1.005)  # clean 0.9993 .. 1.0027; zero LeRoPE alpha 0.43
 
 # Per-layer regression bounds where a layer's device value sits under the bound above: each is its device value
 # (.2.20 / .2.23 sweeps, 7680 rows) floored to 4 decimals. They are snapshot regression bounds with effectively zero
@@ -219,6 +244,13 @@ def _kv_rows(mesh_device, kvpe_cache, rows: int) -> torch.Tensor:
     """The layer's KVPE cache slot as float32 ``[rows, 576]`` in token order (latent || rotated key)."""
     gathered, stripes = gather_cache_natural(kvpe_cache, mesh_device, tp_shard_kv=True, sp_axis=SP_AXIS)
     return unrotate_cache_layer(gathered[0], blockcyclic_positions(stripes, CHUNK, gathered.shape[1]), rows)
+
+
+def _precision(name: str, expected: torch.Tensor, actual: torch.Tensor) -> dict:
+    """``name``'s NRMSE and fitted gain against the trace, the shared long-context definitions (windowed_errors):
+    the scale-sensitive side PCC cannot see."""
+    sums = row_sums(expected, actual)
+    return {f"{name}_nrmse": nrmse(sums), f"{name}_gain": gain(sums)}
 
 
 def _trace_selection(reader, layer: int, rows: slice) -> torch.Tensor:
@@ -355,6 +387,7 @@ def _run_layer(mesh_device, device_params, layer: int, chunks: int) -> dict:
     measured = {
         "update_pcc": _pcc(output - layer_input, expected - layer_input),
         "output_pcc": _pcc(output, expected),
+        **_precision("update", expected - layer_input, output - layer_input),
     }
     kv = _kv_rows(mesh_device, kvpe_cache, tokens)
     lora = CONFIG.kv_lora_rank
@@ -366,8 +399,10 @@ def _run_layer(mesh_device, device_params, layer: int, chunks: int) -> dict:
         # The trace's rotated key is in HF's half-split order, the cache's interleaved (cache_half_pccs' convention).
         latent_pcc, rope_pcc = cache_half_pccs(trace_kv, kv, lora, pe_interleave=True)
         measured["latent_pcc"] = latent_pcc
+        measured.update(_precision("latent", trace_kv[:, :lora], kv[:, :lora]))
         if DIMS.rope_dim(layer):
             measured["rope_pcc"] = rope_pcc
+            measured.update(_precision("rope", interleave_pe(trace_kv[:, lora:]), kv[:, lora:]))
         else:
             measured["nope_rope_max_abs"] = kv[:, lora:].abs().max().item()
     if runs_indexer:
@@ -399,6 +434,14 @@ def _check(layer: int, measured: dict) -> None:
     for name, bound in bounds.items():
         if name in measured:
             assert measured[name] >= bound, message
+    assert measured["update_nrmse"] <= CLEAN_UPDATE_NRMSE[layer] * UPDATE_NRMSE_HEADROOM, message
+    assert UPDATE_GAIN_BAND[0] <= measured["update_gain"] <= UPDATE_GAIN_BAND[1], message
+    if "latent_nrmse" in measured:
+        assert measured["latent_nrmse"] <= MAX_LATENT_NRMSE, message
+        assert LATENT_GAIN_BAND[0] <= measured["latent_gain"] <= LATENT_GAIN_BAND[1], message
+    if "rope_nrmse" in measured:
+        assert measured["rope_nrmse"] <= MAX_ROPE_NRMSE, message
+        assert ROPE_GAIN_BAND[0] <= measured["rope_gain"] <= ROPE_GAIN_BAND[1], message
     if "relayed_kv_max_abs" in measured:
         assert measured["relayed_kv_max_abs"] == 0.0, message  # the record is written as it is
     if "nope_rope_max_abs" in measured:

@@ -20,6 +20,7 @@ from ttnn.device import is_blackhole
 
 import ttnn
 from models.common.utility_functions import hf_cache_layer_kv
+from models.demos.common.prefill.long_context_accuracy.windowed_errors import gain, nrmse, row_sums
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
 from models.demos.deepseek_v3_d_p.reference.mla_reference import create_mla_reference
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
@@ -534,6 +535,13 @@ K3_CHUNKED_HOST_TARGETS_MS = {"untraced": 11.649, "traced": 10.006}
 _CHUNKED_DEVICE_PARAMS = {"l1_small_size": 1152, "trace_region_size": 16 * 1024 * 1024}
 
 
+def _precision(expected: torch.Tensor, actual: torch.Tensor) -> tuple[float, float]:
+    """(NRMSE, fitted gain) of ``actual`` against ``expected``, the shared long-context definitions
+    (windowed_errors): the scale-sensitive side the PCC gates cannot see."""
+    sums = row_sums(expected.reshape(1, -1).float(), actual.reshape(1, -1).float())
+    return nrmse(sums), gain(sums)
+
+
 def _run_chunked_prefill(
     request,
     mesh_device,
@@ -555,6 +563,7 @@ def _run_chunked_prefill(
     has_indexer=None,
     check_chunk=None,
     layer_idx=0,
+    output_precision=None,
 ):
     """Unified chunked-prefill scenario, decoupled from the reference.
 
@@ -562,6 +571,8 @@ def _run_chunked_prefill(
     registered variant weights; `has_indexer` is ttMLA's (None resolves it from the config); `check_chunk`
     is called as check_chunk(mla_tt, tt_h, chunk_in) before each forward, for a check on one step of it.
     `layer_idx` is the layer the device and the CPU reference build, for a config with per-layer schedules.
+    `output_precision` is (most NRMSE, largest |gain - 1|) of the full measured output against the reference;
+    None logs them only.
 
     `sp_axis` is the mesh axis the sequence is split over; TP takes the other one. 1 is the
     4x4-stage layout, where SP's ring is mesh axis 1.
@@ -951,7 +962,14 @@ def _run_chunked_prefill(
         meas = out_accum[u][:, :, prefill_len:, :]
         ref_meas = users[u]["ref_out"][prefill_len:].reshape(1, 1, -1, hidden_size)
         _, msg = assert_with_pcc(ref_meas, meas, 0.98)
-        logger.info(f"  user {u} full measured output PCC: {msg}")
+        out_nrmse, out_gain = _precision(ref_meas, meas)
+        logger.info(f"  user {u} full measured output PCC: {msg}, NRMSE {out_nrmse:.5f}, gain {out_gain:.5f}")
+        if output_precision is not None:
+            most_nrmse, gain_tolerance = output_precision
+            assert out_nrmse <= most_nrmse, f"user {u} output NRMSE {out_nrmse:.5f} > {most_nrmse}"
+            assert (
+                abs(out_gain - 1) <= gain_tolerance
+            ), f"user {u} output gain {out_gain:.5f} outside 1 ± {gain_tolerance}"
 
     # ---- check the measured KV cache vs the reference. The rotation accumulates into the canonical
     #      block-cyclic layout, so blockcyclic_positions un-rotates the final cache (incl. partial
@@ -985,6 +1003,13 @@ def _run_chunked_prefill(
                 _, pe_msg = assert_with_pcc(ref_pe, dev[:, kv_lora:], 0.98)
             basis = "Meta-aligned" if trace_pe_interleave else "direct"
             logger.info(f"  user {u} KV cache PCC -- k_nope: {nope_msg}  k_pe[{basis}]: {pe_msg}")
+            parts = {"k_nope": _precision(ref[:, :kv_lora], dev[:, :kv_lora])}
+            if ref_pe.shape[-1]:
+                parts[f"k_pe[{basis}]"] = _precision(ref_pe, dev[:, kv_lora:])
+            logger.info(
+                f"  user {u} KV cache -- "
+                + "  ".join(f"{name}: NRMSE {e:.5f}, gain {g:.5f}" for name, (e, g) in parts.items())
+            )
 
     logger.success(f"✓ Chunked prefill passed ({'trace' if use_trace else 'cpu'} ref, {num_users} user(s))")
 
@@ -1586,6 +1611,10 @@ def test_mla_single_shot_nope_and_rope_layers_share_ring_buffers(mesh_device, de
 _SSMAX_LEROPE_Q_GATE = "SSMax/LeRoPE query"
 # Worst head's relative error norm allowed, per part of the query. Clean device values are in the test's log.
 SSMAX_LEROPE_QUERY_MAX_REL_ERROR = 0.03
+# The attention output's (most NRMSE, largest |gain - 1|) against the reference, per case (5nmd.4.8): clean NRMSE
+# 0.032 (reduced rows) and 0.053 (ml4), gain 1.006 .. 1.008. SSMax terms from chunk-local positions give 0.050 and
+# 0.114 (gain 0.956) while the output PCC stays at 0.9988 / 0.9940, above the 0.98 gate.
+SSMAX_LEROPE_OUTPUT_PRECISION = {"reduced": (0.04, 0.02), "ml4": (0.07, 0.02)}
 
 
 def ssmax_lerope_config_weights(case, layer_idx=0):
@@ -1761,6 +1790,7 @@ def _run_ssmax_lerope_chunked_prefill(
         has_indexer=False,
         check_chunk=remember_chunk,
         layer_idx=layer_idx,
+        output_precision=SSMAX_LEROPE_OUTPUT_PRECISION[case],
     )
     assert not accuracy or checked == list(range(len(iters_isl))), f"query checked for chunks {checked}"
 

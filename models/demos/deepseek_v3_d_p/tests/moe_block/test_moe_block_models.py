@@ -35,6 +35,7 @@ from loguru import logger
 
 import ttnn
 from models.common.utility_functions import is_blackhole
+from models.demos.common.prefill.long_context_accuracy.windowed_errors import gain, nrmse, row_sums
 from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import MESH_SP_AXIS, MESHES, MODELS
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 from tt_py_test_utils_common.moe_block_op_checks import (
@@ -353,8 +354,19 @@ def test_moe_block_accuracy(case, mesh_device, device_params):
     x = run.ffn._test_x if run.want is None else None
     want = run.want[real] if run.want is not None else m.reference(x[real], run.ffn._test_sd)
     ok, msg = comp_pcc(want.reshape(-1, H), y[real], run.pcc)
-    logger.info(f"ACCURACY {case.id}: {msg} over {int(real.sum())} real rows (floor {run.pcc})")
+    sums = row_sums(want.reshape(-1, H), y[real])
+    nrmse_value, gain_value = nrmse(sums), gain(sums)
+    logger.info(
+        f"ACCURACY {case.id}: {msg}, NRMSE {nrmse_value:.5f}, gain {gain_value:.5f} over {int(real.sum())} real rows "
+        f"(floor {run.pcc}, NRMSE bar {m.nrmse}, gain tolerance {m.gain_tolerance})"
+    )
     assert ok, f"{case.id}: the block vs the reference: {msg} (need {run.pcc})"
+    if m.nrmse is not None:
+        assert nrmse_value <= m.nrmse, f"{case.id}: the block vs the reference: NRMSE {nrmse_value:.5f} > {m.nrmse}"
+    if m.gain_tolerance is not None:
+        assert (
+            abs(gain_value - 1) <= m.gain_tolerance
+        ), f"{case.id}: the block vs the reference: gain {gain_value:.5f} outside 1 ± {m.gain_tolerance}"
 
 
 @PARAMS

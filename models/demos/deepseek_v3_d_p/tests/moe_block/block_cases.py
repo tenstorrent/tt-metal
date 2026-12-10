@@ -249,6 +249,26 @@ def _ml4_weights(chips):
     }
 
 
+def _bfp4_round_trip(w: torch.Tensor) -> torch.Tensor:
+    """``w`` [out, in] with the values the block stores: its [in, out] transpose as bfloat4_b tiles (the block's
+    ``_host_sources`` and the weight cache), read back."""
+    t = ttnn.from_torch(w.T.contiguous(), dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT)
+    return ttnn.to_torch(t).float().T
+
+
+def _ml4_stored_reference(x, sd):
+    """``_ml4_reference`` on the routed experts as the block stores them (bfloat4_b): the format the model chose, so
+    the comparison measures the device, not the format (the format alone is most of the device-vs-exact gap, .2.20).
+    The shared expert and the router keep the state dict's bf16."""
+    stored = {}
+    routed = []
+    for expert in sd["routed_expert_weights"]:  # (one chip's experts repeated: convert each distinct one once)
+        if id(expert) not in stored:
+            stored[id(expert)] = {k: _bfp4_round_trip(v) for k, v in expert.items()}
+        routed.append(stored[id(expert)])
+    return _ml4_reference(x, {**sd, "routed_expert_weights": routed})
+
+
 def _ml4_reference(x, sd):
     """Mistral Large 4's MoE in fp32, written from HF's modeling_mistral_large4.py (not from the block): the router -
     scores = softmax(logits) over all experts (n_group 1: the group mask keeps every expert), top-4 of the scores,
@@ -290,6 +310,10 @@ class BlockModel:
     weights: Callable[[int], dict]  # chips -> the state dict (seeded)
     reference: Callable[[torch.Tensor, dict], torch.Tensor]  # x [S, H], state dict -> y [S, H] fp32
     pcc: float  # the accuracy floor on random weights
+    # (random weights: the most NRMSE and the largest |gain - 1| of the output against the reference; None: reported
+    # only)
+    nrmse: float | None = None
+    gain_tolerance: float | None = None
     layer: int = 1  # (the layer index the random-weight block is built as)
     x_scale: float = 1.0  # (the random input's scale)
     weka: bool = False  # real layers + golden activations on Weka
@@ -324,9 +348,18 @@ MODELS = {
     "kimi_k3_1": BlockModel("kimi_k3_1", KimiK31Config, _k3_weights, _k3_reference, pcc=0.965),
     "dsv41_flash": BlockModel("dsv41_flash", DeepSeekV41FlashConfig, _dsv41_weights, _dsv41_reference, pcc=0.98),
     "minimax_m3": BlockModel("minimax_m3", MiniMaxM3BlockConfig, _m3_weights, _m3_reference, pcc=0.98, layer=3),
-    # Mistral Large 4 (synthetic weights): the floor is above the 0.9875 the reference gives with the picks' softmax
-    # scores left un-renormalized (the device measures 0.9931)
-    "mistral_large_4": BlockModel("mistral_large_4", MistralLarge4Config, _ml4_weights, _ml4_reference, pcc=0.99),
+    # Mistral Large 4 (synthetic weights), against the routed experts as stored (bfp4): device PCC 0.99982, NRMSE
+    # 0.0190, gain 0.9994. The picks' softmax scores left un-renormalized give PCC 0.9875, NRMSE 0.169, gain 0.916; the
+    # exact-weight reference itself differs from the stored one by NRMSE 0.115 (the format, not the device).
+    "mistral_large_4": BlockModel(
+        "mistral_large_4",
+        MistralLarge4Config,
+        _ml4_weights,
+        _ml4_stored_reference,
+        pcc=0.99,
+        nrmse=0.025,
+        gain_tolerance=0.01,
+    ),
 }
 
 

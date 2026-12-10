@@ -9,8 +9,8 @@ Layers are run as ttMLA runs them in the model, over two chunks (the second at a
 index-key cache), and compared with ``ml4_attention`` per chunk:
 
 * the selection: top-k recall against the oracle's on rows that have more causal keys than top-k slots;
-* the scores: the device's indexer logits against the oracle's on every causal column (PCC), which also shows the
-  logits' columns are natural key positions;
+* the scores: the device's indexer logits against the oracle's on every causal column (PCC and NRMSE), which also
+  shows the logits' columns are natural key positions;
 * the layer's attention output (PCC).
 
 Layers: 0 (full, RoPE), 3 (full, NoPE), and 16 -> 17 (full, then a shared layer that reuses 16's top-k), from the
@@ -33,6 +33,7 @@ from loguru import logger
 from ttnn.device import is_blackhole
 
 import ttnn
+from models.demos.common.prefill.long_context_accuracy.windowed_errors import gain, nrmse, row_sums
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4 import attention as oracle
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4.config import ML4Dims
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
@@ -82,6 +83,10 @@ _ML4_STAGE_4X4 = pytest.mark.parametrize(
 RECALL_GATE = 0.95
 SCORE_PCC_GATE = 0.98
 OUTPUT_PCC_GATE = 0.98
+# Score NRMSE against the oracle (5nmd.4.8): clean 0.037 .. 0.042; the three faults below 0.45 .. 1.42. The scores'
+# fitted gain is only logged: it sits at 0.971 .. 0.973 on every clean row, and top-k is unchanged by a uniform
+# positive scale. The attention output's NRMSE is logged here; its precision is gated by test_mla's ML4 rows.
+SCORE_NRMSE_GATE = 0.06
 _GATE_MESSAGE = "indexer"
 
 
@@ -203,6 +208,13 @@ def _pcc(a, b):
     return torch.corrcoef(torch.stack([a.double().flatten(), b.double().flatten()]))[0, 1].item()
 
 
+def _precision(expected, actual):
+    """(NRMSE, fitted gain) of ``actual`` against ``expected``, the shared long-context definitions (windowed_errors),
+    over all their values: the scale-sensitive side PCC cannot see."""
+    sums = row_sums(expected.reshape(1, -1), actual.reshape(1, -1))
+    return nrmse(sums), gain(sums)
+
+
 def _chunk_rows(mesh, tensor, rows):
     """A per-chip [1, 1, rows/(sp*tp) or rows/sp, width] tensor as host [rows, width], in token order."""
     grid = [[t.reshape(t.shape[-2], t.shape[-1]).float() for t in row] for row in shard_grid(mesh, tensor, _SP_AXIS)]
@@ -220,12 +232,17 @@ def _check_chunk(label, positions, k, device_topk, device_logits, expected_topk,
     logits = device_logits[:, : expected_scores.shape[1]]
     finite = torch.isfinite(logits[causal]).all().item()
     score_pcc = _pcc(logits[causal], expected_scores[causal]) if finite else float("nan")
+    score_nrmse, score_gain = _precision(expected_scores[causal], logits[causal]) if finite else (float("nan"),) * 2
     logger.info(
         f"{label}: top-k recall {recall:.4f} over {len(rows)} rows (misses in the oracle's top half "
-        f"{top_half:.2f}), score PCC {score_pcc:.5f} over {int(causal.sum())} causal columns"
+        f"{top_half:.2f}), score PCC {score_pcc:.5f}, NRMSE {score_nrmse:.5f}, gain {score_gain:.5f} over "
+        f"{int(causal.sum())} causal columns"
     )
     assert score_pcc >= SCORE_PCC_GATE, f"{_GATE_MESSAGE} score PCC {score_pcc:.5f} < {SCORE_PCC_GATE} ({label})"
     assert recall >= RECALL_GATE, f"{_GATE_MESSAGE} top-k recall {recall:.4f} < {RECALL_GATE} ({label})"
+    assert (
+        score_nrmse <= SCORE_NRMSE_GATE
+    ), f"{_GATE_MESSAGE} score NRMSE {score_nrmse:.5f} > {SCORE_NRMSE_GATE} ({label})"
 
 
 def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_path=None):
@@ -354,7 +371,11 @@ def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_pat
             else:
                 assert not logits, f"{label}: a shared layer ran an indexer"
             output_pcc = _pcc(output, expected_output)
-            logger.info(f"{label}: attention output PCC {output_pcc:.5f} ({time.perf_counter() - t0:.1f}s)")
+            output_nrmse, output_gain = _precision(expected_output, output)
+            logger.info(
+                f"{label}: attention output PCC {output_pcc:.5f}, NRMSE {output_nrmse:.5f}, gain {output_gain:.5f} "
+                f"({time.perf_counter() - t0:.1f}s)"
+            )
             assert output_pcc >= OUTPUT_PCC_GATE, f"attention output PCC {output_pcc:.5f} ({label})"
         ttnn.deallocate(indices)
     ttnn.synchronize_device(mesh_device)
