@@ -126,11 +126,11 @@ def test_sfpu_softmax_k(
             test_name="sources/sfpu_softmax_k_test.cpp",
             formats=formats,
             templates=[
+                LOOP_FACTOR(1),
                 SOFTMAX_K(softmax_k=k, softmax_num_rows=num_rows),
                 DEST_SYNC(dest_sync),
             ],
             runtimes=[
-                LOOP_FACTOR(1),
                 TILE_COUNT(1),
             ],
             variant_stimuli=StimuliConfig(

@@ -40,7 +40,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t CT_DIM      = params.CT_DIM;
     const std::uint32_t RT_DIM      = params.RT_DIM;
     const std::uint32_t KT_DIM      = params.KT_DIM;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_A         = params.buffer_A;
     const Operand& buffer_B         = params.buffer_B;
     const ckernel::TensorShape tensor_shape_A =
@@ -106,7 +105,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t RT_DIM       = params.RT_DIM;
     const std::uint32_t KT_DIM       = params.KT_DIM;
     const std::uint32_t GROUP_KT_DIM = params.GROUP_KT_DIM;
-    const std::uint32_t LOOP_FACTOR  = params.LOOP_FACTOR;
     const ckernel::TensorShape tensor_shape_A =
         ckernel::make_tensor_shape(params.in0_face_r_dim, params.in0_face_c_dim, params.num_faces_r_dim_A, params.num_faces_c_dim_A);
     const ckernel::TensorShape tensor_shape_B =
@@ -241,7 +239,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t CT_DIM      = params.CT_DIM;
     const std::uint32_t RT_DIM      = params.RT_DIM;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_C         = params.buffer_C;
     const Operand& buffer_S         = params.buffer_S;
     const Operand& buffer_T         = params.buffer_T;
@@ -439,7 +436,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t CT_DIM      = params.CT_DIM;
     const std::uint32_t RT_DIM      = params.RT_DIM;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t num_groups  = params.KT_DIM / params.GROUP_KT_DIM;
     const Operand& buffer_Res       = params.buffer_Res;
     const ckernel::TensorShape output_shape =

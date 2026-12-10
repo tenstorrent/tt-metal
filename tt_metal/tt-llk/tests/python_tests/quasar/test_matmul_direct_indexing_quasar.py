@@ -3,7 +3,7 @@
 
 import pytest
 from helpers.constraints import get_valid_math_fidelities
-from helpers.llk_params import DestSync, PerfRunType
+from helpers.llk_params import PerfRunType
 from helpers.param_config import parametrize, quasar_dest_sync_modes, runtime
 from quasar.test_matmul_quasar import (
     FULL_MATMUL_SHAPES,
@@ -65,5 +65,5 @@ def test_matmul_direct_indexing(
         enable_direct_indexing=True,
         unpack_transpose_faces=unpack_transpose_faces,
         run_types=[PerfRunType.L1_TO_L1],
-        loop_factor=2 if dest_sync == DestSync.Half else 1,
+        loop_factor=2,
     )
