@@ -581,5 +581,5 @@ reboot -> launch both again (a new detach name each time).
   change #8478, `ttp obligation receipt o569` once the outcome is sent.
 - Chains at 20:05 EST: go1495wo (pid 119241) and go1495nh (pid 144351) alive, both of run 6409. W: pass 2 forward 1
   of 3 running since 19:57 EST. Estimate unchanged: clip about 13:00 EST 12-10, conservative 18:00 EST 12-10.
-- 0 of at most 2 clips so far. Budget: about $79 of $85 spent after this run; the W clip's read fits in what is
+- 0 of at most 2 clips so far. Budget: about $77.5 of $85 spent after this run; the W clip's read fits in what is
   left only because of rows1495.py, arm N's read does not.
