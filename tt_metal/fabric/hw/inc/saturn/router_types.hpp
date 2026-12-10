@@ -63,7 +63,8 @@ struct WorkerRecord {
 };
 
 // Static worker->router connection record, one per sender DM at MEM_T6_NEO_WORKER_CONN_BASE(risc id) in the worker's
-// L1. The host fills every field but free_slots (zeroed) before launch; the router NoC-atomic-increments free_slots.
+// L1. The host fills the static fields and zeroes the rest before launch; the router NoC-atomic-increments free_slots,
+// and the sender DM itself keeps published and uses header_staging.
 struct SaturnWorkerConnectionL1 {
     uint32_t valid;  // kSaturnWorkerConnectionValid once filled
     uint16_t router_noc_x;
@@ -73,10 +74,18 @@ struct SaturnWorkerConnectionL1 {
     uint32_t free_slots;       // written by the router only (NoC atomic target: kept 16 B aligned)
     uint32_t slot_size;        // bytes per slot
     uint32_t publish_counter;  // router L1, 16 B aligned: incremented once per published header
-    uint32_t reserved;
+    // Written by this sender DM only: headers it has published. Kept here rather than in a sender object so that every
+    // publish path on the DM (the linear/pull APIs' sender and the header-less a2a API) shares one slot sequence.
+    uint32_t published;
+    uint32_t local_node;  // fabric node this core belongs to (its bit in a peer mask)
+    uint32_t reserved[7];
+    // Staging for a request built by a header-less API (a2a): the SaturnPacketHeader is assembled here, NoC-written
+    // into the router slot, and reusable once that write has landed.
+    uint8_t header_staging[64];
 };
-static_assert(sizeof(SaturnWorkerConnectionL1) == 32, "must match MEM_T6_NEO_WORKER_CONN_STRIDE");
+static_assert(sizeof(SaturnWorkerConnectionL1) == 128, "must match MEM_T6_NEO_WORKER_CONN_STRIDE");
 static_assert(offsetof(SaturnWorkerConnectionL1, free_slots) % 16 == 0, "TT-sim atomics need 16 B aligned targets");
+static_assert(offsetof(SaturnWorkerConnectionL1, header_staging) % 16 == 0, "NoC source must be 16 B aligned");
 // Router-side publish counters, one per sender, each on its own 16 B NoC word (TT-sim atomics need word 0).
 constexpr uint32_t kPublishCounterStride = 16;
 static_assert(kPublishCounterStride % 16 == 0, "TT-sim/hardware atomics only target word 0 of a 16 B block");

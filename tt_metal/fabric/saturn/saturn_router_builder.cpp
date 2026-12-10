@@ -248,7 +248,10 @@ SaturnRouterBuildResult build_saturn_router(
                     .free_slots = 0,
                     .slot_size = kInboundSlotBytes,
                     .publish_counter = static_cast<uint32_t>(l.published + w * kPublishCounterStride),
-                    .reserved = 0,
+                    .published = 0,
+                    .local_node = m,
+                    .reserved = {},
+                    .header_staging = {},
                 };
                 records[w] = WorkerRecord{
                     .noc_x = static_cast<uint8_t>(conn.noc.x),
