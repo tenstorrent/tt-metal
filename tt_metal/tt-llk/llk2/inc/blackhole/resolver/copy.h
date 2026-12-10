@@ -76,6 +76,15 @@ constexpr bool copy_tilize_accepts(const Spec& src, const copy_modifiers& mods)
     return format && pitch && src.shape.sizes[TileY] == 1 && !mods.transpose;
 }
 
+/// Whether a copy goes through the FPU as SrcA + 0 (ELWADD with a cleared SrcB bank) instead of MOVA2D: a plain copy
+/// (not tilize, not transposed) through SrcA into a 32-bit Dest, as 1.0's datacopy MOP with fp32 Dest
+/// (eltwise_unary_configure_mop: ELWADD unless UInt16; integers are not accepted here). Coordinator decision P2-DN1:
+/// the FPU add and the move differ on silicon for exponent-0 datums and the smallest normals (llk_lib/copy.h).
+constexpr bool copy_adds_zero(Where in0, const copy_modifiers& mods, bool dest_fp32)
+{
+    return in0 == Where::SrcA && !mods.tilize && !mods.transpose && dest_fp32;
+}
+
 /// The Dest format a copy of src produces.
 constexpr DataFormat copy_dest_format(const Spec& src, const copy_modifiers& mods, const KernelSettings& settings)
 {
@@ -147,8 +156,9 @@ constexpr Plan copy_plan(const Spec& src, const Spec&, const copy_modifiers& mod
         // hand it a cleared bank of each per tile once the tiles are in Dest.
         .src_banks_per_dest_tile = config.in0.where == Where::Dest && mods.transpose,
         .row_pitch_bytes         = mods.tilize ? copy_row_pitch_bytes(src) : 0,
-        // Tilize: math reorders each tile's rows through a SrcB bank (llk_lib/copy.h).
-        .src_b_bank_per_tile     = mods.tilize,
+        // Tilize: math reorders each tile's rows through a SrcB bank (llk_lib/copy.h). A plain copy into a 32-bit Dest
+        // adds a zero SrcB bank to each tile, as 1.0's datacopy (llk_lib/copy.h, copy_through_fpu).
+        .src_b_bank_per_tile     = mods.tilize || copy_adds_zero(config.in0.where, mods, is_32bit_format(config.result.format)),
     };
     const UnpackWalk walk {.steps = 1, .runs = 1, .tiles_per_run = work.tile_rows * work.tile_cols, .held = Where::None};
     const MathPlan math {

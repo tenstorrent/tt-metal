@@ -19,6 +19,8 @@
 //                               build is for thread On (the math thread). counts (WorkCounts) is the run-time side
 //                               of the Plan's Work, and is empty: copy takes no run-time size
 //
+// Through SrcA into a 32-bit Dest, plain (no tilize, no transpose): the tile as SrcA + 0 with ELWADD against a cleared
+// SrcB bank, as 1.0's datacopy (copy_through_fpu: why not MOVA2D). Otherwise:
 // Through SrcA. The unpacker writes one whole tile into a SrcA bank (64 rows: faces 0, 1, 2, 3, 16 rows each) and
 // hands the bank over. Math points its Dest offset at the tile's first row and moves the 64 rows with MOVA2D, eight
 // rows per instruction; between them an address modifier (copy_next_rows) moves the SrcA and Dest counters on by
@@ -89,6 +91,7 @@
 
 #include "hal/cfg.h"
 #include "hal/dst.h"
+#include "hal/fpu.h"
 #include "hal/move.h"
 #include "hal/src.h"
 #include "hal/sync.h"
@@ -122,6 +125,8 @@ struct copy_params
     bool dest_fp32;           ///< 32-bit Dest mode
     DataFormat src_a_format;  ///< the format in SrcA, which MOVA2D reads
     bool tilize;              ///< through SrcA, rows interleaved by the unpacker's tileize mode: move them into face order
+    bool add_zero;            ///< through SrcA into a 32-bit Dest, plain: ELWADD SrcA + a cleared SrcB bank, not MOVA2D
+                              ///< (resolver/copy.h copy_adds_zero; see copy_through_fpu)
 };
 
 /// The Plan of a copy as math parameters.
@@ -136,6 +141,7 @@ constexpr copy_params copy_params_from(const Plan& plan)
         .dest_fp32    = plan.math.dest_fp32,
         .src_a_format = plan.math.format,
         .tilize       = plan.in0.layout == Layout::RowMajor,
+        .add_zero     = plan.in0.to == Where::SrcA && plan.in0.layout != Layout::RowMajor && !plan.math.transpose_faces && plan.math.dest_fp32,
     };
 }
 
@@ -392,9 +398,10 @@ inline __attribute__((always_inline)) void copy_transpose_in_dest(std::uint32_t 
 
 /// The Src zero flag (ALU_ACC_CTRL_Zero_Flag_disabled_src) a plain copy runs with: 1.0's copy_init
 /// (_configure_copy_zero_flag_state_, cmath_common.h, from the CB's unpack dst format = SrcA's register format).
-/// 1 (keep every datum: MOVA2D does not flush a SrcA datum whose exponent field is 0, so BF16 -0.0, denormals and
-/// 16-bit integers pass unchanged) except for FP8 sources (Fp8_e4m3, Lf8), whose zero widens to a SrcA datum with a
-/// nonzero residual and must be flushed to read back as 0. Coordinator decision P2-DN1 (pg_gp3 wneg on silicon).
+/// 1 except for FP8 sources (Fp8_e4m3, Lf8), whose zero widens to a SrcA datum with a nonzero residual and must be
+/// flushed to read back as 0. With a 16-bit Dest (MOVA2D) 1 keeps every SrcA datum whose exponent field is 0
+/// (denormals, -0.0); with a 32-bit Dest (ELWADD, copy_through_fpu) the add still flushes those, and 1 changes how the
+/// smallest normals come out. Coordinator decision P2-DN1 (pg_gp3 wneg on silicon).
 /// Only plain copies take it: tilize and transpose keep the operand rule (1.0's tilize_init / transpose_wh_init do
 /// not run copy_init's flag write; the straight-to-Dest transpose sets the flag itself, copy_transpose_in_dest).
 /// ttsim flushes SrcA denormals whatever the flag says: only silicon shows the difference.
@@ -415,15 +422,24 @@ inline __attribute__((always_inline)) void copy_configure()
     static_assert(P.num_faces == faces_per_full_tile && P.face_r_dim == max_face_rows, "32x32 tiles only, for now");
     static_assert(!(P.to_dest && P.transpose) || P.dest_fp32, "the in-Dest transpose is for 32-bit Dest tiles");
     static_assert(!P.tilize || (!P.to_dest && !P.transpose), "tilize goes through SrcA, not transposed");
+    static_assert(!P.add_zero || (!P.to_dest && !P.transpose && !P.tilize && P.dest_fp32), "SrcA + 0: a plain copy through SrcA into a 32-bit Dest");
     // Dest mode, ALU format baseline, implied SrcA format, Src bank release (the math side of hw_configure) and the
     // Src zero flag, copy's own (copy_src_zero_flag: 1.0's copy_init). SrcB is unused, but as tilize's scratch
     // (copy_tilize_tile). Every later FPU op's configure writes its own flag, so nothing leaks past the copy.
     configure_math_formats<P.dest_fp32, P.src_a_format, P.src_a_format, copy_src_zero_flag(P)>();
     if constexpr (!P.to_dest)
     {
-        // Address modifiers: on by eight rows between a transfer's MOVA2Ds, back to 0 after its last.
-        set_addr_mod<copy_next_rows, counter_next_fpu_op, counter_stay, counter_next_fpu_op>();
-        set_addr_mod<copy_rows_done, counter_clear, counter_stay, counter_clear>();
+        // Address modifiers: on by eight rows between a transfer's MOVA2Ds (ELWADDs: SrcB too), back to 0 after its last.
+        if constexpr (P.add_zero)
+        {
+            set_addr_mod<copy_next_rows, counter_next_fpu_op, counter_next_fpu_op, counter_next_fpu_op>();
+            set_addr_mod<copy_rows_done, counter_clear, counter_clear, counter_clear>();
+        }
+        else
+        {
+            set_addr_mod<copy_next_rows, counter_next_fpu_op, counter_stay, counter_next_fpu_op>();
+            set_addr_mod<copy_rows_done, counter_clear, counter_stay, counter_clear>();
+        }
         if constexpr (P.tilize)
         {
             // The interleaved rows (copy_tilize_tile): SrcB on by one row, Dest by two; and the slot that moves nothing.
@@ -450,6 +466,41 @@ inline __attribute__((always_inline)) void copy_configure()
 
 // ---- execute --------------------------------------------------------------------------------------------------------
 
+/// One ELWADD of eight rows, SrcA + SrcB into Dest (overwrite), then address modifier Slot.
+template <std::uint8_t Slot, hal::fpu::SourceRelease Release = hal::fpu::SourceRelease::None>
+inline __attribute__((always_inline)) void copy_add_rows()
+{
+    hal::fpu::run<hal::fpu::Elementwise {
+        .operation        = hal::fpu::ElementwiseOperation::Add,
+        .broadcast        = hal::fpu::SrcBBroadcast::None,
+        .dest_write       = hal::fpu::DestWriteMode::Overwrite,
+        .address_modifier = Slot,
+        .dest_row_offset  = 0, // the row comes from the Dest offset and counter
+        .release          = Release}>();
+}
+
+/// A plain copy into a 32-bit Dest (P.add_zero): the tile as SrcA + 0, eight ELWADDs of eight rows against the cleared
+/// SrcB bank unpacker 1 hands over with each tile (unpack.h, unpack_give_src_b_bank), then both banks back. This is
+/// 1.0's datacopy with fp32 Dest (eltwise_unary_configure_mop: ELWADD, SrcB zeroed by the unpacker), and not MOVA2D,
+/// because on silicon the two differ (coordinator decision P2-DN1, U04b): the FPU add flushes exponent-0 SrcA datums
+/// (denormals, -0.0 to +0.0), and with the Src zero flag set (copy_src_zero_flag) it changes the smallest normals
+/// (SrcB's 0 is read with the zero flag disabled); MOVA2D with the flag set keeps all of them. ttsim models neither.
+/// Every normal value above that is exact both ways (TF32 SrcA into FP32 Dest).
+template <copy_params P>
+inline __attribute__((always_inline)) void copy_through_fpu()
+{
+    using namespace hal::counters::rwc;
+    copy_add_rows<copy_next_rows>();
+    copy_add_rows<copy_next_rows>();
+    copy_add_rows<copy_next_rows>();
+    copy_add_rows<copy_next_rows>();
+    copy_add_rows<copy_next_rows>();
+    copy_add_rows<copy_next_rows>();
+    copy_add_rows<copy_next_rows>();
+    copy_add_rows<copy_rows_done>();
+    set<MathCounter {.src_a = Set(0), .src_b = Set(0), .dest = Set(0), .flip = Src::A | Src::B}>();
+}
+
 /// Through SrcA: each tile from its SrcA bank to Dest, then the bank back to the unpacker.
 template <copy_params P>
 inline __attribute__((always_inline)) void copy_through_src(std::uint32_t dest_row)
@@ -462,6 +513,10 @@ inline __attribute__((always_inline)) void copy_through_src(std::uint32_t dest_r
         if constexpr (P.tilize)
         {
             copy_tilize_tile<P>(); // gives SrcA and SrcB back itself
+        }
+        else if constexpr (P.add_zero)
+        {
+            copy_through_fpu<P>(); // gives SrcA and SrcB back itself
         }
         else if constexpr (!P.transpose)
         {
