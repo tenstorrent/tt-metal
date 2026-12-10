@@ -16,9 +16,10 @@ and ``CACHE_VERSION``; a layer whose cache is complete is built from the cache a
 checkpoint. Bump ``CACHE_VERSION`` whenever a weight transform changes.
 
 ``movable_experts`` lets experts change slots between chunks (see ``moe.py``). Everything a move touches exists
-before a trace is captured: the label table [MoE layers, experts], one scratch tensor per routed-expert tensor spec
-(up, down, gamma) and the two move semaphores. A swap of two experts moves their up, down and gamma through the
-scratch tensor of each spec with ``move_expert_slot``; the two slots must share a mesh row or column (1D fabric).
+before a trace is captured: the label table, one scratch tensor per routed-expert tensor spec (up, down, gamma),
+the spare slots and the two move semaphores. A swap of two experts moves their up, down and gamma through the scratch
+tensor of each spec with ``move_expert_slot``; a replica copy moves them straight into a spare slot, which no label
+names until the boundary's table write. The two slots of a move share a mesh row or column (1D fabric).
 The label table is written once after all of a boundary's moves, all on the one command queue, so the next chunk
 sees new weights and new labels together. ``warm_expert_moves`` builds every move program before capture: a program
 built later would allocate its kernel binaries where a replay writes. Each forward ends with the MoE layers' per-label
@@ -294,21 +295,18 @@ class ErgoModel:
                 for slot, temp in zip((moe.up[0], moe.down[0], moe.expert_norm[0]), self.move_temps):
                     self.move(slot, temp, src, dst)
 
-    def swap_experts(self, swaps) -> None:
-        """Exchanges the home slots of expert pairs on device, then writes the label table once.
-
-        ``swaps`` holds (layer id, expert a, expert b); the two experts' slots share a mesh row or column."""
+    def move_experts(self, moves, labels: torch.Tensor) -> None:
+        """Runs slot moves [(layer id, "swap" or "copy", label a, label b)] in order, then writes table ``labels``."""
         shape = tuple(self.mesh_device.shape)
-        for layer_id, expert_a, expert_b in swaps:
-            row = self.moe_layer_ids.index(layer_id)
-            moe = self.moes[row]
-            table = self.label_table[row]
-            label_a, label_b = int(table[0, expert_a]), int(table[0, expert_b])
+        for layer_id, kind, label_a, label_b in moves:
+            moe = self.moes[self.moe_layer_ids.index(layer_id)]
             coord_a, local_a = label_slot(label_a, shape, moe.experts_per_chip)
             coord_b, local_b = label_slot(label_b, shape, moe.experts_per_chip)
             for tensors, temp in zip((moe.up, moe.down, moe.expert_norm), self.move_temps):
                 slot_a, slot_b = tensors[local_a], tensors[local_b]
-                if coord_a == coord_b:
+                if kind == "copy":
+                    self.move(slot_a, slot_b, coord_a, coord_b)
+                elif coord_a == coord_b:
                     self.move(slot_a, temp, coord_a, coord_a)
                     self.move(slot_b, slot_a, coord_a, coord_a)
                     self.move(temp, slot_b, coord_a, coord_a)
@@ -317,14 +315,11 @@ class ErgoModel:
                     self.move(slot_b, temp, coord_b, coord_a)
                     self.move(temp, slot_b, coord_b, coord_b)
                     self.move(temp, slot_a, coord_a, coord_a)
-            self.label_table[row] = torch.where(
-                table == label_a, label_b, torch.where(table == label_b, label_a, table)
-            )
+        self.label_table = labels.clone()
         self._write_labels()
 
     def place_experts(self, labels: torch.Tensor) -> None:
-        """Places every MoE layer's experts from the weight cache in label map ``labels`` [MoE layers, slices,
-        experts], then writes the label table."""
+        """Places experts from the weight cache in label table ``labels``, then writes the table."""
         for row, moe in enumerate(self.moes):
             moe.place_experts(labels[row], self.label_table[row])
         self.label_table = labels.clone()

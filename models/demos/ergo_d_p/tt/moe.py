@@ -438,8 +438,7 @@ class ErgoMoE:
         return out
 
     def place_experts(self, labels: torch.Tensor, previous: torch.Tensor) -> None:
-        """Rewrites from the weight cache every local slot whose expert differs between label maps ``previous`` and
-        ``labels`` ([slices, experts]: the labels each expert is served under): up, down and gamma, in place."""
+        """Rewrites from the weight cache each slot whose expert differs between tables ``previous`` and ``labels``."""
         rows, cols = tuple(self.mesh_device.shape)
         epc = self.experts_per_chip
         owner, previous_owner = (owners(t, self.num_labels) for t in (labels, previous))
