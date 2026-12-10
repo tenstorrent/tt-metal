@@ -64,3 +64,23 @@ dynamic path forces untraced audio (0.433 vs 0.057); text encode: his encoder ru
 ## Next step
 Rule file RULE-1675.md, then one profile chain on yyz2-d30u08 built from tt-project/t1637 (job1637.sh, drive1637.py,
 prof1637.py, split1637.py) and t1667's soak gate (job1667.sh:95-119).
+
+## Job plan (written 2026-12-09 19:00 EST, before any job)
+
+Box pre-check 18:58 EST: lock yyz2-d30u08 held by task 1673, one waiter; load 59.7 (loaded). No profiled JIT
+cache exists on the box, so the first profile of each tree is a cold job. His prebuilt main
+(T/t1672/main-87a83b29395d) has the streaming profiler (libtt_metal.so string, rtoptions.cpp:154) and Tracy
+files in build/lib: no build needed for his tree.
+
+At most 3 jobs, each 570 s, FIFO 32 MiB, each its own `ttp lock yyz2-d30u08` hold in one detached chain:
+- J1 ours, cold profile (arm p): tree-f45ee407c95d on build-a29b7b89691c, own JIT cache cache/jit_prof1675,
+  clips wex4s-n243-f6-t-s44 then ex4s-n243-f6-t-s44, each stopped at the audio SectionStart.
+- J2 his, cold profile (arm q): t1672/tree-4bf18ea1f153 on t1672/main-87a83b29395d, own JIT cache
+  t1675/jit_prof_his, his weight cache read as is. Fails or is cut: his column reads 'not measured'.
+- J3 ours warm: arm o unprofiled (warm-up + timed clips), then arm p profiled warm (the same-job overhead
+  bucket), then arm d (MINIMAX_H3_DYNAMIC_LENGTH=1 unprofiled) only if time is left.
+Files: prof1675.py (copy of t1637/prof1637.py), drive_ours1675.py / drive_his1675.py (1672's drivers plus the
+profile hooks, made by patch1675.py), job1675.sh (from t1672/abjob1672.sh plus t1667's soak gate),
+chain1675.sh, split1675.py (t1637/split1637.py plus a clip filter on the step marks).
+Next step: write these, killscan, commit, stage to T/t1675 on the box, ledger entry, `ttp detach` the chain,
+hand off waiting.
