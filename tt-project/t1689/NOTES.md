@@ -45,3 +45,20 @@ Nothing staged on yyz2-d30u08 yet, no ledger entry yet.
 - On wake: read /home/smarton/fasth3/data/t1689/out/{TOP,WARM}/ (arm.json, rungs.jsonl, setup.jsonl, prompt.jsonl,
   log-lines.txt) and /home/smarton/fasth3/data/t1689/chain/*.log; report; reply to sulphur note 5a62a5ea3786809c;
   obligation o569 progress; undo the ledger entry and close it.
+
+## State at 00:42 EST 12-10 (hand-off: waiting)
+- Ledger entry 8836 on yyz2-d30u08 (the staged tree, in/, out/, jobs/, bin/job1689.sh); undo it after the read, then
+  `ttp machines change close 8836`.
+- Chain launched 00:40 EST: `ttp detach --step none --idle-ok ... t1689-chain -- bash tt-project/t1689/chain1689.sh 54bc1bd94258...`;
+  its log is tt-project/state/runs/6499/t1689-chain.log. Stage ended ok (STAGE1689 OK 54bc1bd94258). Job TOP-1 waits
+  for the box lock (held by a ttproject task and FastH3 task 1678's chain). 0 of 2 device jobs have run.
+- Wake check: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/6499/t1689-chain.rc`
+  (or `bash tt-project/t1689/probe1689.sh 1`).
+- The chain writes the `FIRST:` line itself (progress key `first`) when job 1 ends.
+- Exact next step on wake: read /home/smarton/fasth3/data/t1689/out/TOP/{arm.json,done,stopped,rungs.jsonl,setup.jsonl,log-lines.txt}
+  and out/WARM/ (plus prompt.jsonl), and chain/*.log. Report per cell: out of memory or not (rung, table count, step),
+  free and largest free block a bank after the bind and after each step, the tightest, seconds a step with box and
+  1-minute load, whether the `_force_bucket` fallback was used; the peak inside a forward is not read.
+  Then one reply to sulphur: `ttp note --reply 5a62a5ea3786809c "... [Authored by AI]"`; `ttp obligation progress o569`
+  (receipt once both cells are reported); undo and close ledger entry 8836; result.json with cells caseB-top, caseA-warmup.
+- A failed job: quote its last 20 log lines and its first error line. An out of memory is the result, not a retry.
