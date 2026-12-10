@@ -19,13 +19,13 @@ import ttnn
 
 from ....models.vae.vae_flux3_klein import PATCH, SCALE, SUBFOLDER, WARM_REFERENCES, Flux3KleinVae
 from ....parallel.manager import CCLManager
-from ....pipelines.flux3_klein.pipeline_flux3_klein import prepare_reference
+from ....pipelines.flux3_klein.pipeline_flux3_klein import prepare_multi_reference, prepare_reference
 from ....pipelines.flux3_klein.weights_flux3_klein import resolve_weights_dir
 from ....utils import tensor
 from ....utils.test import ring_params_8k
 
 # (width, height) before prepare_reference: the smallest reference, rows that split over the devices and rows that do
-# not, wide and tall 4 MP ones
+# not, wide and tall 4 MP ones, and a small one the warm-up does not run
 REFERENCE_SIZES = (
     (64, 64),
     (1000, 750),
@@ -36,7 +36,10 @@ REFERENCE_SIZES = (
     (2720, 1536),
     (1530, 2720),
     (2560, 1600),
+    (128, 64),
 )
+# (width, height) before prepare_multi_reference, which has no minimum side: a reference below the warmed 64x64
+MULTI_REFERENCE_SIZES = ((16, 16),)
 DECODE_SIZES = (1024, 2048)
 SP_AXIS = 1
 
@@ -73,8 +76,10 @@ def test_vae_reference_encode(*, mesh_device: ttnn.MeshDevice, klein_vae) -> Non
         vae.encode(Image.new("RGB", size))
 
     failures = []
-    for size in REFERENCE_SIZES:
-        image = prepare_reference(_pattern(*size))
+    cases = [(size, prepare_reference) for size in REFERENCE_SIZES]
+    cases += [(size, prepare_multi_reference) for size in MULTI_REFERENCE_SIZES]
+    for size, prepare in cases:
+        image = prepare(_pattern(*size))
         ttnn.synchronize_device(mesh_device)
         programs = mesh_device.num_program_cache_entries()
         t0 = time.perf_counter()
