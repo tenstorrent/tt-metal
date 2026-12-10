@@ -270,7 +270,9 @@ public:
         // fixed cached-L1 mailbox address as a size-0 object. Source-level
         // #pragma diagnostic doesn't apply to LTO-emitted warnings, so the
         // suppression has to live on the link command.
-        flags += "-Wno-stringop-overflow ";
+        if (!params.use_clang) {
+            flags += "-Wno-stringop-overflow ";
+        }
         return flags;
     }
 
@@ -280,6 +282,7 @@ public:
         objs.reserve(4);
         std::string_view cpu = params.processor_class == HalProcessorClassType::DM ? "tt-qsr64" : "tt-qsr32";
         std::string_view dir = "runtime/hw/lib/quasar";
+        std::string_view native_suffix = params.use_clang ? "-native" : "";
         objs.push_back(fmt::format("{}/{}-crt0-tls.o", dir, cpu));
         if (params.is_fw) {
             objs.push_back(fmt::format("{}/{}-crt0.o", dir, cpu));
@@ -289,9 +292,9 @@ public:
             (params.core_type == HalProgrammableCoreType::IDLE_ETH and
              params.processor_class == HalProcessorClassType::DM and params.processor_id == 0)) {
             // Brisc and Idle Erisc.
-            objs.push_back(fmt::format("{}/{}-noc.o", dir, cpu));
+            objs.push_back(fmt::format("{}/{}-noc{}.o", dir, cpu, native_suffix));
         }
-        objs.push_back(fmt::format("{}/{}-substitutes.o", dir, cpu));
+        objs.push_back(fmt::format("{}/{}-substitutes{}.o", dir, cpu, native_suffix));
         return objs;
     }
 
@@ -419,6 +422,9 @@ public:
     }
 
     std::string common_flags(const Params& params) const override {
+        if (params.use_clang) {
+            return "-mcpu=tt-qsr64-rocc -ftls-model=local-exec ";
+        }
         std::string cflags =
             params.processor_class == HalProcessorClassType::DM ? "-mcpu=tt-qsr64-rocc " : "-mcpu=tt-qsr32-tensix ";
         cflags += "-fno-extern-tls-init ";
@@ -448,6 +454,9 @@ public:
 
     bool firmware_is_kernel_object(const Params&) const override { return true; }
     std::string linker_script(const Params& params) const override {
+        if (params.use_clang) {
+            return "runtime/hw/toolchain/quasar/kernel_dm_lld.ld";
+        }
         switch (params.core_type) {
             case HalProgrammableCoreType::TENSIX:
                 switch (params.processor_class) {

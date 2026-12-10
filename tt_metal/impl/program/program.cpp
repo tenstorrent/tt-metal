@@ -327,7 +327,6 @@ KernelCompileDescriptor build_kernel_descriptor(
     desc.kernel_hash = kernel_hash;
     desc.request.build_key = build_env.build_key();
     desc.request.kernel_name = kernel->name() + "/" + std::to_string(kernel_hash);
-    desc.request.gpp = build_env.build_env.get_gpp();
     static const bool preprocess_and_ship = std::getenv("TT_METAL_JIT_PREPROCESS") != nullptr;
     // Non-preprocess mode ships the generated source tree for the server to compile. In
     // preprocess-and-ship mode the shipped .ii units are self-contained (headers/defines inlined), so
@@ -341,6 +340,9 @@ KernelCompileDescriptor build_kernel_descriptor(
     for (int i = 0; i < num_binaries; ++i) {
         const JitBuildState& bs = build_env_manager.get_kernel_build_state(
             device->build_id(), core_type, proc_class, kernel->get_kernel_processor_type(i));
+        if (i == 0) {
+            desc.request.gpp = bs.get_compiler();
+        }
         desc.request.targets.push_back(bs.export_target_recipe(kernel.get()));
         desc.expected_elf_paths.push_back(bs.get_target_out_path(kernel->get_full_kernel_name()));
     }

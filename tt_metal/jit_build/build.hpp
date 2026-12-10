@@ -99,6 +99,9 @@ private:
     // Tools
     std::string gpp_;
     std::string gpp_include_dir_;
+    std::string quasar_dm_clang_;
+    std::string quasar_dm_clang_cflags_;
+    std::string quasar_dm_clang_lflags_;
 
     // Compilation options
     std::string cflags_;
@@ -118,6 +121,7 @@ protected:
     bool is_fw_;
     bool process_defines_at_compile_{};
     bool firmware_is_kernel_object_{};
+    bool use_clang_{};
 
     std::string out_path_;
     std::string target_name_;
@@ -178,6 +182,7 @@ public:
 
     const std::string& get_out_path() const { return this->out_path_; }
     const std::string& get_target_name() const { return this->target_name_; }
+    const std::string& get_compiler() const { return use_clang_ ? env_.quasar_dm_clang_ : env_.gpp_; }
     const std::string& get_target_full_path() const { return this->target_full_path_; }
     std::string get_target_out_path(const std::string& kernel_name) const {
         return this->out_path_ + kernel_name + target_full_path_;

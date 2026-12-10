@@ -295,6 +295,25 @@ foreach(ARCH_CPU IN LISTS TLS_ARCH_CPUS)
 
                 # add output file to the custom target
                 list(APPEND LD_FILES ${PROJECT_SOURCE_DIR}/${HW_OUTPUT_DIR}/${HW_OUTPUT_FILE})
+                if(NAME STREQUAL "dm" AND TYPE STREQUAL "kernel" AND NOT IX)
+                    set(LLD_SCRIPT ${PROJECT_SOURCE_DIR}/${HW_OUTPUT_DIR}/kernel_dm_lld.ld)
+                    add_custom_command(
+                        OUTPUT
+                            ${LLD_SCRIPT}
+                        COMMAND
+                            ${CMAKE_COMMAND} -E make_directory ${PROJECT_SOURCE_DIR}/${HW_OUTPUT_DIR}
+                        COMMAND
+                            ${CMAKE_CXX_COMPILER} -DTYPE_${TYPE_DEFINE} -DCOMPILE_FOR_${PROC_DEFINE} -DARCH_${ARCH_DEFINE}
+                            -DLINK_WITH_LLD -I${HW_INCLUDE} -E -P -x c -o ${LLD_SCRIPT}
+                            ${CMAKE_CURRENT_SOURCE_DIR}/toolchain/script_tng.ld
+                        DEPENDS
+                            ${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt
+                            ${CMAKE_CURRENT_SOURCE_DIR}/toolchain/script_tng.ld
+                        COMMENT "Preprocessing ${LLD_SCRIPT}"
+                        VERBATIM
+                    )
+                    list(APPEND LD_FILES ${LLD_SCRIPT})
+                endif()
             endforeach()
         endforeach()
     endforeach()
@@ -551,6 +570,29 @@ foreach(ARCH_CPU IN LISTS TLS_ARCH_CPUS)
                 VERBATIM
             )
             list(APPEND OBJ_FILES ${HW_OBJ_DIR}/${HW_OBJ_FILE})
+            if(CPU STREQUAL "tt-qsr64" AND HWOBJ MATCHES "^(noc|substitutes)[.]o$")
+                # LLD cannot read GCC LTO bytecode. Keep the stock SFPI objects for GCC links.
+                get_filename_component(HW_NATIVE_NAME "${HW_OBJ_FILE}" NAME_WE)
+                set(HW_NATIVE_OBJ "${HW_OBJ_DIR}/${HW_NATIVE_NAME}-native.o")
+                add_custom_command(
+                    OUTPUT
+                        ${HW_NATIVE_OBJ}
+                    COMMAND
+                        ${CMAKE_COMMAND} -E make_directory ${HW_OBJ_DIR}
+                    COMMAND
+                        ${GPP_CMD} ${GPP_FLAGS} -fno-lto ${GPP_DEFINES} ${GPP_INCLUDES}
+                        -MMD -MF ${HW_NATIVE_OBJ}.d -c -o ${HW_NATIVE_OBJ}
+                        ${PROJECT_SOURCE_DIR}/${HWSRC}
+                    DEPENDS
+                        ${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt
+                        ${PROJECT_SOURCE_DIR}/${HWSRC}
+                        ${GPP_CMD}
+                    DEPFILE ${HW_NATIVE_OBJ}.d
+                    COMMENT "Building native ${ARCH} support object ${HW_NATIVE_OBJ}"
+                    VERBATIM
+                )
+                list(APPEND OBJ_FILES ${HW_NATIVE_OBJ})
+            endif()
         endforeach()
     endforeach()
 endforeach()

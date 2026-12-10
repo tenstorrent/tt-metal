@@ -82,7 +82,9 @@ OUTPUT_FORMAT("elf32-littleriscv", "elf32-littleriscv",
 #endif
 OUTPUT_ARCH(riscv)
 
+#ifndef LINK_WITH_LLD
 LD_FEATURE(SANE_EXPR)
+#endif
 
 ENTRY(_start)
 
@@ -95,7 +97,9 @@ PHDRS {
   IF_KERNEL(firmdata PT_LOAD;)
 }
 /* If not defined data is placed per-cpu after TLS.  */
+#ifndef LINK_WITH_LLD
 IF_KERNEL(IF_TLS(PROVIDE_HIDDEN(DATA_START = 0);))
+#endif
 SECTIONS {
   /* DEVICE_PRINT string table – file-only section, VMA = 0x6400000.
      (INFO) keeps section data in the ELF for the host parser to read via
@@ -168,9 +172,14 @@ SECTIONS {
     *object.o(.data .bss)
   } :firmdata
 #endif
-  .data IF_FIRMWARE(DATA_START)
+  .data
+#ifdef LINK_WITH_LLD
+        DATA_START
+#else
+        IF_FIRMWARE(DATA_START)
         IF_KERNEL(IF_TLS(DATA_START ? DATA_START : ADDR(.firmdata) + SIZEOF(.firmdata))
                   IF_NOT_TLS(ADDR(.tbss) + SIZEOF(.tbss)))
+#endif
   : IF_KERNEL(LOAD_AFTER_ABUT(.data, .tdata))
   {
     __ldm_data_start = .;
@@ -186,6 +195,10 @@ SECTIONS {
     *(.data .data.* .gnu.linkonce.d.*)
     *(.data1)
 
+#ifdef LINK_WITH_LLD
+    /* Keep the data PT_LOAD present for the Quasar loader even in kernels with no globals. */
+    LONG(0)
+#endif
     . = ALIGN(4);
     __ldm_data_end = .;
   } :data

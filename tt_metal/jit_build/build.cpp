@@ -276,11 +276,13 @@ void JitBuildEnv::init(
     const std::array<std::string, 2> sfpi_roots = {this->root_ + "runtime/sfpi", "/opt/tenstorrent/sfpi"};
 
     bool sfpi_found = false;
+    fs::path sfpi_compiler_root;
     for (unsigned i = 0; i < 2; ++i) {
         auto gxx = sfpi_roots[i] + "/compiler/bin/riscv-tt-elf-g++";
         if (std::filesystem::exists(gxx)) {
             this->gpp_ += gxx + " ";
             this->gpp_include_dir_ = sfpi_roots[i] + "/include";
+            sfpi_compiler_root = fs::path(sfpi_roots[i]) / "compiler";
             log_debug(tt::LogBuildKernels, "Using {} sfpi at {}", i ? "system" : "local", sfpi_roots[i]);
             sfpi_found = true;
             break;
@@ -579,6 +581,53 @@ void JitBuildEnv::init(
     this->lflags_ = common_flags;
     this->lflags_ += "-Wl,-z,max-page-size=16 -Wl,-z,common-page-size=16 -nostartfiles ";
 
+    const char* clang = std::getenv("TT_METAL_QUASAR_DM_CLANG");
+    if (this->arch_ == tt::ARCH::QUASAR && clang != nullptr && *clang != '\0') {
+        this->quasar_dm_clang_ = clang;
+        TT_FATAL(
+            fs::path(clang).is_absolute() && ::access(clang, X_OK) == 0,
+            "TT_METAL_QUASAR_DM_CLANG must be the absolute path to an executable clang++");
+
+        // Clang uses SFPI's Newlib and qsr64-lp64 libstdc++ headers. Its bare-metal driver
+        // does not infer the qsr64-lp64 multilib directory from the target triple.
+        const fs::path sysroot = sfpi_compiler_root / "riscv-tt-elf";
+        fs::path cxx_headers;
+        for (const auto& version : fs::directory_iterator(sysroot / "include/c++")) {
+            if (fs::is_regular_file(version.path() / "riscv-tt-elf/qsr64-lp64/bits/c++config.h")) {
+                TT_FATAL(cxx_headers.empty(), "Multiple SFPI qsr64-lp64 SDK versions at {}", sysroot.string());
+                cxx_headers = version.path();
+            }
+        }
+        TT_FATAL(!cxx_headers.empty(), "SFPI qsr64-lp64 C++ headers are missing from {}", sysroot.string());
+        const fs::path libgcc = sfpi_compiler_root / "lib/gcc/riscv-tt-elf" / cxx_headers.filename() / "qsr64-lp64";
+
+        std::string clang_common =
+            "--target=riscv64-unknown-elf -mabi=lp64 -std=c++20 -flto "
+            "-ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math "
+            "-fno-exceptions -fno-rtti -fno-use-cxa-atexit ";
+        if (rtoptions.get_riscv_debug_info_enabled()) {
+            clang_common += "-g ";
+        }
+        this->quasar_dm_clang_cflags_ =
+            clang_common +
+            fmt::format(
+                "--sysroot={} -nostdinc++ -isystem {} -isystem {} -isystem {} "
+                "-ffreestanding -fno-extern-tls-init -fno-unwind-tables -fno-asynchronous-unwind-tables "
+                "-MMD -Wall -Werror -Wglobal-constructors -Wno-error=deprecated-declarations "
+                "-Wno-error=parentheses -Wno-error=unused-but-set-variable "
+                "-Wno-unused-variable -Wno-unused-function -Wno-unknown-attributes -Wno-unknown-pragmas ",
+                sysroot.string(),
+                cxx_headers.string(),
+                (cxx_headers / "riscv-tt-elf/qsr64-lp64").string(),
+                (cxx_headers / "backward").string());
+        this->quasar_dm_clang_lflags_ =
+            clang_common + fmt::format(
+                               "-fuse-ld=lld -nostdlib -Wl,-z,max-page-size=16 -Wl,-z,common-page-size=16 "
+                               "-L{} -L{} -lstdc++ -lm -lc -lgcc ",
+                               (sysroot / "lib/qsr64-lp64").string(),
+                               libgcc.string());
+    }
+
     // Need to capture more info in build key to prevent stale binaries from being reused.
     tt::StableHasher hasher;
     hasher.update(build_key);
@@ -594,6 +643,12 @@ void JitBuildEnv::init(
     } else {
         hasher.update(tt::jit_build::utils::compiler_version(gpp_));
     }
+    if (!quasar_dm_clang_.empty()) {
+        hasher.update(quasar_dm_clang_);
+        hasher.update(quasar_dm_clang_cflags_);
+        hasher.update(quasar_dm_clang_lflags_);
+        hasher.update(tt::jit_build::utils::compiler_version(quasar_dm_clang_));
+    }
 
     build_key_ = hasher.digest();
 
@@ -606,11 +661,15 @@ JitBuildState::JitBuildState(const JitBuildEnv& env, const JitBuiltStateConfig& 
     env_(env),
     is_fw_(build_config.is_fw),
     process_defines_at_compile_(true),
+    use_clang_(
+        !is_fw_ && !env.quasar_dm_clang_.empty() && build_config.processor_class == HalProcessorClassType::DM &&
+        (build_config.core_type == HalProgrammableCoreType::TENSIX ||
+         build_config.core_type == HalProgrammableCoreType::DISPATCH)),
     out_path_(build_config.is_fw ? env_.out_firmware_root_ : env_.out_kernel_root_),
-    cflags_(env.cflags_),
+    cflags_(use_clang_ ? env.quasar_dm_clang_cflags_ : env.cflags_),
     defines_(env.defines_),
     includes_(env.includes_),
-    lflags_(env.lflags_),
+    lflags_(use_clang_ ? env.quasar_dm_clang_lflags_ : env.lflags_),
     default_compile_opt_level_("Os"),
     default_linker_opt_level_("Os") {
     // Anything that is arch-specific should be added to HalJitBuildQueryInterface instead of here.
@@ -632,7 +691,8 @@ JitBuildState::JitBuildState(const JitBuildEnv& env, const JitBuiltStateConfig& 
         build_config.core_type,
         build_config.processor_class,
         static_cast<uint32_t>(build_config.processor_id),
-        env_.get_rtoptions()};
+        env_.get_rtoptions(),
+        use_clang_};
     const auto& jit_build_query = hal.get_jit_build_query();
 
     this->target_name_ = jit_build_query.target_name(params);
@@ -737,7 +797,7 @@ JitBuildState::JitBuildState(const JitBuildEnv& env, const JitBuiltStateConfig& 
     // objects are invalidated, preventing stale binaries from being reused.
     {
         tt::StableHasher hasher;
-        hasher.update(env_.gpp_);
+        hasher.update(get_compiler());
         hasher.update(cflags_);
         hasher.update(defines_);
         hasher.update(includes_);
@@ -865,13 +925,21 @@ void JitBuildState::compile_one(const string& out_dir, const JitBuildSettings* s
 
     std::string cflags = recipe.cflags;
     if (env_.get_rtoptions().get_build_map_enabled()) {
-        cflags += " -save-temps=obj -fdump-tree-all -fdump-rtl-all";
+        cflags += " -save-temps=obj";
+        if (!use_clang_) {
+            cflags += " -fdump-tree-all -fdump-rtl-all";
+        }
     }
 
     // Add the machine-local PCH here so exported recipes remain portable.
     // Exclude build-map dump flags from the PCH profile.
-    const std::string pch = tt::jit_build::ensure_pch(
-        env_.gpp_, recipe.compiler_opt_level, recipe.cflags, recipe.pch_umbrella, fs::path(env_.out_root_) / "pch");
+    const std::string pch = recipe.pch_umbrella.empty() ? std::string{}
+                                                        : tt::jit_build::ensure_pch(
+                                                              get_compiler(),
+                                                              recipe.compiler_opt_level,
+                                                              recipe.cflags,
+                                                              recipe.pch_umbrella,
+                                                              fs::path(env_.out_root_) / "pch");
 
     // Preserve the recipe's defines for watcher logging.
     std::vector<std::string> defines = recipe.defines;
@@ -904,7 +972,7 @@ void JitBuildState::compile_one(const string& out_dir, const JitBuildSettings* s
     const std::string temp_d_path = fs::path(obj_temp_path).replace_extension("d").string();
 
     std::vector<std::string> args = tt::jit_build::utils::build_gpp_argv(
-        env_.gpp_,
+        get_compiler(),
         recipe.compiler_opt_level,
         cflags,
         recipe.includes,
@@ -915,7 +983,7 @@ void JitBuildState::compile_one(const string& out_dir, const JitBuildSettings* s
         temp_d_path);
 
     if (env_.get_rtoptions().get_log_kernels_compilation_commands()) {
-        log_info(tt::LogBuildKernels, "    g++ compile cmd: {}", fmt::join(args, " "));
+        log_info(tt::LogBuildKernels, "    {} compile cmd: {}", use_clang_ ? "clang++" : "g++", fmt::join(args, " "));
     }
 
     if (env_.get_rtoptions().get_watcher_enabled() && settings) {
@@ -976,11 +1044,14 @@ bool JitBuildState::need_link(const string& out_dir) const {
 }
 
 void JitBuildState::link(const string& out_dir, const JitBuildSettings* settings, const string& link_objs) const {
-    string cmd{"cd " + out_dir + " && " + env_.gpp_};
+    string cmd;
     string lflags = this->lflags_;
     if (env_.get_rtoptions().get_build_map_enabled()) {
         lflags += "-Wl,-Map=" + out_dir + this->target_name_ + ".map ";
-        lflags += "-save-temps=obj -fdump-tree-all -fdump-rtl-all ";
+        lflags += "-save-temps=obj ";
+        if (!use_clang_) {
+            lflags += "-fdump-tree-all -fdump-rtl-all ";
+        }
     }
 
     // Append user args
@@ -997,6 +1068,13 @@ void JitBuildState::link(const string& out_dir, const JitBuildSettings* settings
         }
         cmd += this->weakened_firmware_name_ + " ";
     }
+    if (use_clang_) {
+        auto support_objects = tt::jit_build::utils::tokenize_flags(extra_link_objs_);
+        link_deps.insert(
+            link_deps.end(),
+            std::make_move_iterator(support_objects.begin()),
+            std::make_move_iterator(support_objects.end()));
+    }
 
     // Append common args provided by the build state
     cmd += lflags;
@@ -1005,13 +1083,18 @@ void JitBuildState::link(const string& out_dir, const JitBuildSettings* settings
     std::string elf_name = out_dir + this->target_name_ + ".elf";
     jit_build::utils::FileRenamer elf_file(elf_name);
     cmd += "-o " + elf_file.path();
-    if (env_.get_rtoptions().get_log_kernels_compilation_commands()) {
-        log_info(tt::LogBuildKernels, "    g++ link cmd: {}", cmd);
+    const std::string invocation = get_compiler() + " " + cmd;
+    cmd = "cd " + out_dir + " && " + invocation;
+    if (env_.get_rtoptions().get_log_kernels_compilation_commands() ||
+        (use_clang_ && env_.get_rtoptions().get_dump_build_commands())) {
+        log_info(tt::LogBuildKernels, "    {} link cmd: {}", use_clang_ ? "clang++" : "g++", cmd);
     }
     jit_build::utils::FileRenamer log_file(elf_name + ".log");
     fs::remove(log_file.path());
-    bool result =
-        tt::jit_build::utils::run_command(cmd, log_file.path(), env_.get_rtoptions().get_dump_build_commands());
+    const bool result = use_clang_ ? tt::jit_build::utils::exec_command(
+                                         tt::jit_build::utils::tokenize_flags(invocation), out_dir, log_file.path())
+                                   : tt::jit_build::utils::run_command(
+                                         cmd, log_file.path(), env_.get_rtoptions().get_dump_build_commands());
     report_result(this->target_name_, "link", cmd, log_file.path(), result);
     jit_build::utils::FileRenamer dephash_file(elf_name + ".dephash");
     std::ofstream hash_file(dephash_file.path());
@@ -1218,7 +1301,9 @@ tt::jit_build::TargetRecipe JitBuildState::export_target_recipe(const JitBuildSe
     tt::jit_build::TargetRecipe target;
     target.target_name = target_name_;
     target.cflags = cflags_;
-    target.pch_umbrella = (fs::path(env_.root_) / jit_build::PCH_UMBRELLA).string();
+    if (!use_clang_) {
+        target.pch_umbrella = (fs::path(env_.root_) / jit_build::PCH_UMBRELLA).string();
+    }
     // Per-kernel RVV opt-in: only processors the HAL gives vector flags to (TRISC2 on Blackhole,
     // TRISC0 on Quasar) change; the kernel's other compiles are unchanged. Compile-only: lflags_ is
     // untouched, so the link stays stock (the -fno-lto object simply opts out of LTO).

@@ -381,6 +381,7 @@ public:
         HalProcessorClassType processor_class;
         uint32_t processor_id;
         const llrt::RunTimeOptions& rtoptions;
+        bool use_clang = false;
     };
     virtual ~HalJitBuildQueryInterface() = default;
     // Returns a list of objects to be linked; these were compiled offline.
