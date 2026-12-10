@@ -2607,6 +2607,18 @@ class FILL_INT_FORMAT(TemplateParameter):
 
 
 @dataclass
+class WHERE_DATA_FORMAT(TemplateParameter):
+    """Dest format passed to the Quasar where kernel at compile time; it selects the SFPU load/store mode."""
+
+    where_format: DataFormat = DataFormat.Float32
+
+    def convert_to_cpp(self) -> str:
+        return (
+            f"constexpr auto WHERE_DATA_FORMAT = DataFormat::{self.where_format.name};"
+        )
+
+
+@dataclass
 class WELFORDS(TemplateParameter):
     """Compile-time schedule of sfpu_welfords_quasar_test.cpp (tiles_per_block 0 = one Dest section)."""
 

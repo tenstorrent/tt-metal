@@ -36,6 +36,7 @@ from helpers.test_variant_parameters import (
     TILE_COUNT,
     UNPACKER_ENGINE_SEL,
     VECTOR_MODE,
+    WHERE_DATA_FORMAT,
 )
 from helpers.utils import passed_test
 
@@ -68,6 +69,21 @@ def get_valid_formats_dest_acc():
         ]
     )
     return generate_quasar_sfpu_format_variants(MathOperation.SfpuWhere, formats)
+
+
+def get_valid_int32_formats_dest_acc():
+    return generate_quasar_sfpu_format_variants(
+        MathOperation.SfpuWhere, input_output_formats([DataFormat.Int32], same=True)
+    )
+
+
+def _where_kernel_format(formats) -> DataFormat:
+    """`calculate_where` format argument: Int32 selects the INT32 SFPU load/store mode, the float formats DEFAULT."""
+    return (
+        DataFormat.Int32
+        if formats.input_format == DataFormat.Int32
+        else DataFormat.Float32
+    )
 
 
 # Perf keeps VectorMode.RC (full-tile throughput) and None_ (1-face SFPU path).
@@ -145,6 +161,7 @@ def _run_where_quasar(
             ),
             DEST_SYNC(),
             VECTOR_MODE(vector_mode),
+            WHERE_DATA_FORMAT(_where_kernel_format(formats)),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A),
@@ -332,6 +349,7 @@ def test_sfpu_where_mcw_quasar(format_variant, vector_mode):
             ),
             DEST_SYNC(),
             VECTOR_MODE(vector_mode),
+            WHERE_DATA_FORMAT(_where_kernel_format(formats)),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A),
@@ -402,8 +420,8 @@ _INT32_EDGE_VALUES = [
 
 
 def _int32_where_operand(seed: int, num_elements: int) -> torch.Tensor:
-    """Random Int32 operand over the full range (INT_MIN excluded: sign-magnitude has no encoding for it),
-    with the edge values placed at the start so every face of the 32x32 tile sees some of them.
+    """Random Int32 operand over the full range, INT32_MIN included (the test stages Int32 as two's complement),
+    with the edge values placed at the start of every face of the 32x32 tile.
     """
     generator = torch.Generator().manual_seed(seed)
     values = torch.randint(
@@ -424,13 +442,20 @@ def _int32_where_operand(seed: int, num_elements: int) -> torch.Tensor:
 
 @pytest.mark.quasar
 @parametrize(
-    format_variant=generate_quasar_sfpu_format_variants(
-        MathOperation.SfpuWhere, input_output_formats([DataFormat.Int32], same=True)
-    ),
+    format_variant=get_valid_int32_formats_dest_acc(),
     test_case=runtime(["mixed", "all_ones", "all_zeros", "large_cond", "int_min_cond"]),
     vector_mode=[VectorMode.None_, VectorMode.R, VectorMode.C, VectorMode.RC],
 )
-def test_sfpu_ternary_int32_quasar(format_variant, test_case, vector_mode):
+def test_sfpu_ternary_int32_quasar(
+    format_variant,
+    test_case,
+    vector_mode,
+    *,
+    run_types=(PerfRunType.L1_TO_L1,),
+    loop_factor=1,
+    is_perf=False,
+    perf_report=None,
+):
     """
     Ternary `where(condition, true_val, false_val)` on Int32 data (condition, true and false values all Int32).
 
@@ -472,4 +497,8 @@ def test_sfpu_ternary_int32_quasar(format_variant, test_case, vector_mode):
         false_val,
         twos_complement=True,
         bit_exact=True,
+        run_types=run_types,
+        loop_factor=loop_factor,
+        is_perf=is_perf,
+        perf_report=perf_report,
     )

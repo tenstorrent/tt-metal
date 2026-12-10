@@ -3296,7 +3296,7 @@ PERF_TEST_SCHEMAS_QSR = {
         "test_name_aliases": {"perf_sfpu_reduce_quasar": "perf_sfpu_reduce_quasar"},
     },
     "perf_sfpu_ternary_quasar": {
-        "version": 3,
+        "version": 4,
         "columns": [
             "approx_mode",
             "data_copy_type",
@@ -3322,6 +3322,7 @@ PERF_TEST_SCHEMAS_QSR = {
             "unpack_to_dest",
             "unpacker_engine_sel",
             "vector_mode",
+            "where_format",
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
         "test_name_aliases": {
