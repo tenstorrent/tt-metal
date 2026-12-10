@@ -46,6 +46,8 @@ class ErgoDecoderLayer:
         expert_dtype=ttnn.bfloat4_b,
         expert_labels=None,
         labels_row=0,
+        label_slices=1,
+        spare_slots=0,
     ):
         self.config = config
         self.layer_idx = layer_idx
@@ -106,6 +108,8 @@ class ErgoDecoderLayer:
                 expert_dtype=expert_dtype,
                 expert_labels=expert_labels,
                 labels_row=labels_row,
+                label_slices=label_slices,
+                spare_slots=spare_slots,
             )
         self.norm_compute = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True

@@ -23,6 +23,10 @@ The label table is written once after all of a boundary's moves, all on the one 
 sees new weights and new labels together. ``warm_expert_moves`` builds every move program before capture: a program
 built later would allocate its kernel binaries where a replay writes. Each forward ends with the MoE layers' per-label
 counts concatenated into ``route_ledger``, one row per MoE layer, which a captured trace keeps writing.
+
+The label table holds ``LABEL_SLICES`` rows per MoE layer, [MoE layers, slices, experts] on the host: token row t of
+a chip uses slice t % LABEL_SLICES, so an expert whose slices cycle over several labels has its tokens dealt over
+them. ``expert_replicas`` adds one spare slot per chip to every MoE layer for such replicas (``moe.py``).
 """
 
 from functools import partial
@@ -45,6 +49,8 @@ CACHE_VERSION = 3
 COMPLETE_MARKER = ".complete"
 # Fabric links (lanes) per expert move.
 MOVE_LINKS = 2
+# Label rows per MoE layer, dealt by token row.
+LABEL_SLICES = 8
 
 
 def weight_cache_dir(cache_root, config, mesh_shape, expert_dtype) -> Path:
@@ -82,7 +88,9 @@ class ErgoModel:
         with_head=True,
         expert_dtype=ttnn.bfloat4_b,
         movable_experts=False,
+        expert_replicas=False,
     ):
+        assert movable_experts or not expert_replicas, "expert replicas need movable experts"
         self.mesh_device = mesh_device
         self.config = config
         self.ccl = ccl_manager
@@ -102,12 +110,16 @@ class ErgoModel:
         self.expert_labels = None
         self.route_ledger = None
         labels_rows = {}
+        spare_slots = int(expert_replicas)
         if movable_experts:
             self.moe_layer_ids = [i for i in self.layer_ids if not config.is_dense(i)]
-            labels_rows = {layer_id: row for row, layer_id in enumerate(self.moe_layer_ids)}
-            self.label_table = torch.arange(config.num_experts).repeat(len(self.moe_layer_ids), 1)
+            labels_rows = {layer_id: row * LABEL_SLICES for row, layer_id in enumerate(self.moe_layer_ids)}
+            homes_per_chip = config.num_experts // mesh_device.get_num_devices()
+            home = torch.arange(config.num_experts)
+            home += home // homes_per_chip * spare_slots
+            self.label_table = home.repeat(len(self.moe_layer_ids), LABEL_SLICES, 1)
             self.expert_labels = ttnn.from_torch(
-                self.label_table,
+                self.label_table.flatten(0, 1),
                 device=mesh_device,
                 dtype=ttnn.uint32,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
@@ -174,6 +186,8 @@ class ErgoModel:
                     expert_dtype=expert_dtype,
                     expert_labels=self.expert_labels,
                     labels_row=labels_rows.get(layer_idx, 0),
+                    label_slices=LABEL_SLICES if movable_experts else 1,
+                    spare_slots=spare_slots,
                 )
             )
             del state
@@ -260,7 +274,7 @@ class ErgoModel:
     def _write_labels(self) -> None:
         """Copies the host label table into the device table every MoE gate reads."""
         host = ttnn.from_torch(
-            self.label_table,
+            self.label_table.flatten(0, 1),
             dtype=ttnn.uint32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
@@ -281,14 +295,15 @@ class ErgoModel:
                     self.move(slot, temp, src, dst)
 
     def swap_experts(self, swaps) -> None:
-        """Exchanges the slots of expert pairs on device, then writes the label table once.
+        """Exchanges the home slots of expert pairs on device, then writes the label table once.
 
         ``swaps`` holds (layer id, expert a, expert b); the two experts' slots share a mesh row or column."""
         shape = tuple(self.mesh_device.shape)
         for layer_id, expert_a, expert_b in swaps:
             row = self.moe_layer_ids.index(layer_id)
             moe = self.moes[row]
-            label_a, label_b = int(self.label_table[row, expert_a]), int(self.label_table[row, expert_b])
+            table = self.label_table[row]
+            label_a, label_b = int(table[0, expert_a]), int(table[0, expert_b])
             coord_a, local_a = label_slot(label_a, shape, moe.experts_per_chip)
             coord_b, local_b = label_slot(label_b, shape, moe.experts_per_chip)
             for tensors, temp in zip((moe.up, moe.down, moe.expert_norm), self.move_temps):
@@ -302,12 +317,14 @@ class ErgoModel:
                     self.move(slot_b, temp, coord_b, coord_a)
                     self.move(temp, slot_b, coord_b, coord_b)
                     self.move(temp, slot_a, coord_a, coord_a)
-            self.label_table[row, expert_a], self.label_table[row, expert_b] = label_b, label_a
+            self.label_table[row] = torch.where(
+                table == label_a, label_b, torch.where(table == label_b, label_a, table)
+            )
         self._write_labels()
 
     def place_experts(self, labels: torch.Tensor) -> None:
-        """Places every MoE layer's experts from the weight cache in label map ``labels`` [MoE layers, experts], then
-        writes the label table."""
+        """Places every MoE layer's experts from the weight cache in label map ``labels`` [MoE layers, slices,
+        experts], then writes the label table."""
         for row, moe in enumerate(self.moes):
             moe.place_experts(labels[row], self.label_table[row])
         self.label_table = labels.clone()

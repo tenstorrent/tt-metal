@@ -28,6 +28,14 @@ emits ``labels[e]`` instead of expert id e from the model-wide label table, one 
 a captured trace follows the table's current contents. Moving an expert to another slot rewrites that slot's weights
 and gamma in place (``move_expert_slot`` or ``place_experts``) and its table entry; addresses never change. The
 layer keeps its per-label token counts of the last chunk (``route_counts``) for the model's ledger.
+
+The label table has ``label_slices`` rows per layer, and token row t of a chip's tokens reads row t % label_slices, so
+an expert served under several labels has its tokens dealt over them by row. ``spare_slots`` adds that many slots per
+chip (W = experts + spare_slots x chips labels, E = W / chips slots per chip): the home slots keep every expert once,
+expert e under home label ``e + e // homes_per_chip x spare_slots``, and a spare holds a replica of an expert of its
+mesh column or nothing. Spare tensors share the home slots' spec and are allocated with them, before any capture; no
+label names a spare until a replica is copied in, and a slot with no tokens is skipped, so its content is never read.
+Every op downstream of the gate takes W and E, and the gate's pad sentinel is W, the dispatch table's skip column.
 """
 
 import torch
@@ -49,6 +57,7 @@ from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import routed_expert_w
 from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
 from models.demos.gpt_oss_d_p.utils.general_utils import get_cache_file_name
 
+from .expert_placement import owners
 from .mlp import ReluSquaredMLP
 from .norm import load_tp_row, tp_rms_norm
 
@@ -81,13 +90,17 @@ class ErgoMoE:
         expert_dtype=ttnn.bfloat4_b,
         expert_labels=None,
         labels_row=0,
+        label_slices=1,
+        spare_slots=0,
     ):
+        assert expert_labels is not None or not spare_slots, "spare slots need an expert label table"
         self.mesh_device = mesh_device
         self.config = config
         self.cache_path = cache_path
         self.expert_dtype = expert_dtype
         self.expert_labels = expert_labels
         self.labels_row = labels_row
+        self.label_slices = label_slices
         self.route_counts = None
         self.mesh_config = mesh_config
         self.ccl = ccl_manager
@@ -105,14 +118,17 @@ class ErgoMoE:
         )
         dispatch_sub_device, shared_sub_device = ttnn.SubDeviceId(0), ttnn.SubDeviceId(1)
         rows, cols = tuple(mesh_device.shape)
+        num_chips = mesh_device.get_num_devices()
         num_experts, top_k = config.num_experts, config.num_experts_per_tok
         hidden, inter = config.hidden_size, config.moe_intermediate_size
         mc = extract_mesh_config(mesh_device)
+        self.homes_per_chip = num_experts // num_chips
+        self.num_labels = num_experts + spare_slots * num_chips
         self.experts_per_chip, metadata_len, max_buffer, self.max_tokens = compute_constants(
             seq_len_per_chip,
-            num_experts,
+            self.num_labels,
             top_k,
-            mesh_device.get_num_devices(),
+            num_chips,
             mc.dispatch_group_size,
             DISPATCH_CAPACITY_FACTOR,
         )
@@ -129,13 +145,13 @@ class ErgoMoE:
             up, down = state_dict["feed_forward.up_proj"], state_dict["feed_forward.down_proj"]
             gamma = state_dict["feed_forward.expert_output_norm.scale"].float()
             routed, norms = [], []
-            for local in range(self.experts_per_chip):
+            for local in range(self.homes_per_chip):
                 ids = [
                     ExpertMapping.get_global_expert_idx(
                         group=c,
                         chip=r,
                         local_expert=local,
-                        experts_per_chip=self.experts_per_chip,
+                        experts_per_chip=self.homes_per_chip,
                         dispatch_group_size=rows,
                         num_dispatch_groups=cols,
                     )
@@ -175,7 +191,7 @@ class ErgoMoE:
         bias_row.deallocate(True)
         weights_mapper = ExpertMapping.get_weights_mesh_mapper(mesh_device)
         self.up, self.down, self.expert_norm = [], [], []
-        for local in range(self.experts_per_chip):
+        for local in range(self.homes_per_chip):
             up_w, down_w = routed[local] if routed else (None, None)
             for tensors, w, name in ((self.up, up_w, "up"), (self.down, down_w, "down")):
                 host = ttnn.as_tensor(
@@ -199,6 +215,8 @@ class ErgoMoE:
                     cache_file_name=get_cache_file_name(cache_path, f"expert_{local}_norm"),
                 )
             )
+        for tensors in (self.up, self.down, self.expert_norm):
+            tensors += [ttnn.allocate_tensor_on_device(tensors[0].spec, mesh_device) for _ in range(spare_slots)]
         self.shared = ReluSquaredMLP(
             mesh_device,
             shared_up,
@@ -214,7 +232,7 @@ class ErgoMoE:
         )
 
         dispatch_table = ExpertMapping.create_dispatch_table(
-            num_experts, mc.dispatch_group_size, mc.num_dispatch_groups
+            self.num_labels, mc.dispatch_group_size, mc.num_dispatch_groups
         )
         self.routing_setup = TtMoERoutingSetup(
             mesh_device, dispatch_table, num_links=ccl_manager.num_links, experts_per_chip=self.experts_per_chip
@@ -224,7 +242,7 @@ class ErgoMoE:
             mesh_device=mesh_device,
             dispatch_group_size=mc.dispatch_group_size,
             experts_per_chip=self.experts_per_chip,
-            num_routed_experts=num_experts,
+            num_routed_experts=self.num_labels,
             num_experts_per_tok=top_k,
             metadata_len=metadata_len,
             max_dispatch_buffer_token_size=max_buffer,
@@ -358,6 +376,8 @@ class ErgoMoE:
             weights_layout=ttnn.ROW_MAJOR_LAYOUT,
             expert_labels=self.expert_labels,
             labels_row=self.labels_row,
+            label_slices=self.label_slices,
+            sentinel=self.num_labels,
         )
         logits.deallocate(True)
         return weights, indices
@@ -368,7 +388,7 @@ class ErgoMoE:
         weights, indices = self.route(x, metadata)
         offsets, counts, region_offsets, _, _ = self.routing_setup(
             ttnn_top_k_experts_indices=indices,
-            num_routed_experts=self.config.num_experts,
+            num_routed_experts=self.num_labels,
             num_experts_per_tok=self.config.num_experts_per_tok,
         )
         if self.expert_labels is not None:
@@ -419,13 +439,12 @@ class ErgoMoE:
 
     def place_experts(self, labels: torch.Tensor, previous: torch.Tensor) -> None:
         """Rewrites from the weight cache every local slot whose expert differs between label maps ``previous`` and
-        ``labels`` (``labels[e]`` = the label expert e is served under): up, down and gamma, in place."""
+        ``labels`` ([slices, experts]: the labels each expert is served under): up, down and gamma, in place."""
         rows, cols = tuple(self.mesh_device.shape)
         epc = self.experts_per_chip
-        experts = torch.arange(labels.numel())
-        owner, previous_owner = torch.empty_like(experts), torch.empty_like(experts)
-        owner[labels.long()], previous_owner[previous.long()] = experts, experts
-        locals_to_write = sorted({int(label) % epc for label in torch.nonzero(owner != previous_owner).flatten()})
+        owner, previous_owner = (owners(t, self.num_labels) for t in (labels, previous))
+        changed = torch.nonzero((owner != previous_owner) & (owner >= 0)).flatten()
+        locals_to_write = sorted({int(label) % epc for label in changed})
         weights_mapper = ExpertMapping.get_weights_mesh_mapper(self.mesh_device)
         dtypes = {"up": self.expert_dtype, "down": self.expert_dtype, "norm": ttnn.bfloat16}
         cached = {}
@@ -447,7 +466,9 @@ class ErgoMoE:
                 placed = []
                 for r in range(rows):
                     for c in range(cols):
-                        coord, src_local = label_slot(int(owner[(c * rows + r) * epc + local]), (rows, cols), epc)
+                        # Free spares take any shard.
+                        expert = max(int(owner[(c * rows + r) * epc + local]), 0)
+                        coord, src_local = label_slot(expert, (rows, cols), self.homes_per_chip)
                         placed.append(shards(name, src_local)[coord[0] * cols + coord[1]])
                 host = ttnn.from_host_shards(placed, self.mesh_device.shape)
                 if name != "norm":

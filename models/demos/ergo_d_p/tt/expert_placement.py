@@ -55,11 +55,22 @@ def layer_us(rows: torch.Tensor) -> torch.Tensor:
     return FIXED_US + US_PER_ROW * rows.amax(-1)
 
 
+def owners(labels: torch.Tensor, num_labels: int) -> torch.Tensor:
+    """The expert served under each label [..., num_labels] for label table ``labels`` [..., slices, experts]; -1
+    where none is."""
+    experts = torch.arange(labels.shape[-1]).expand(labels.shape)
+    owner = torch.full((*labels.shape[:-2], num_labels), -1, dtype=torch.long)
+    return owner.scatter_(-1, labels.flatten(-2).long(), experts.flatten(-2))
+
+
 def expert_counts(column_counts: list[torch.Tensor], labels: torch.Tensor) -> torch.Tensor:
-    """Routed rows per expert id [MoE layers, experts] from the ledger's column shards, given the label table that
-    was in force for that chunk."""
-    by_label = torch.stack([c.long().reshape(labels.shape) for c in column_counts]).sum(0)
-    return by_label.gather(1, labels.long())
+    """Routed rows per expert id [MoE layers, experts] from the ledger's column shards, given the label table
+    [MoE layers, slices, experts] that was in force for that chunk: each expert sums its labels."""
+    layers, _, experts = labels.shape
+    by_label = torch.stack([c.long().reshape(layers, -1) for c in column_counts]).sum(0)
+    owner = owners(labels, by_label.shape[-1])
+    counts = torch.zeros(layers, experts + 1, dtype=torch.long)
+    return counts.scatter_add_(1, owner.where(owner >= 0, experts), by_label)[:, :experts]
 
 
 def _layer_steps(chip_of: torch.Tensor, counts: torch.Tensor, mesh_shape: tuple[int, int]) -> list[list[tuple]]:
@@ -170,7 +181,7 @@ class OnlineExpertSwaps:
         counts = expert_counts([ttnn.to_torch(host) for host in hosts], labels)
         planned = time.perf_counter()
         swaps, joined = plan_swaps(
-            model.label_table, counts, tuple(model.mesh_device.shape), model.moes[0].experts_per_chip
+            model.label_table[:, 0], counts, tuple(model.mesh_device.shape), model.moes[0].experts_per_chip
         )
         end = time.perf_counter()
         self._plan = {
