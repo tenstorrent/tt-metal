@@ -159,3 +159,28 @@ ask Quad by note before calling it a fault.
 - Decision for job 6 if C passes: B1 as planned (top rung on 18 tables + the 4 s clip); case A then ends at
   "prompt warm cut, 295 s without an end; traces not run" with a follow-up. If C fails: C68.
 - Wake probe now: `bash tt-project/t1682/probe1682.sh 1` (1 case reported).
+
+## State 23:21 EST 12-09 (run 6493): b2 reported, job 5 (C, 69 tables) runs since 23:18:30 EST
+
+- B2-4 (23:13:20-23:18:30 EST, rc 0; leaf read 6.4 s; tables by 75.5 s; vae warm 25.6 s; load 54.66 at the clip's start,
+  15.91 at its end). b2 = 1667's request, seed 44, 328 frames, 1344x768: packed 210,063 -> rung 212,992, result ok.
+  - Memory (MB = MiB a bank): before the clip free 2685.7 / largest 2597.3; at the first step 2683.0 / 2599.3;
+    after each of the 8 steps 2124.4 / 2043.1 (tightest read; 17.82 GB a device; the peak inside a forward is not read);
+    after the clip 2614.3 / 2458.1.
+  - Steps: 17.41, 14.10, 14.16, 14.18, 14.15, 14.15, 14.13, 14.13 s (sum 116.41). Clip 145.81 s.
+  - reconcile b2: before the encoder 6.55 + encoder 1.61 + gap 0.97 + reference encode (vae_encode) 11.00 + gap 0.40 +
+    denoise set-up 0.91 + 8 steps 116.41 (first 17.41, then 14.14 x 7 = 99.00) + 0.02 + audio decode 5.93 +
+    video decode 1.81 + tail 0.20 = 145.81 s. Residue named: 6.55 s before the encoder (request set-up, reading the
+    reference), gaps 1.59 s. Audio decode untraced here (the audio warm and trace capture were skipped in this job).
+  - Output: 328 of 328 frames (yuv420 1152x1344 planes for 768x1344), mean 114.83, std 38.98; audio 2x437,600 finite,
+    abs max 0.958. sha256 frames 4ca37928..., audio 19aaf43e....
+  - Against 1667's clip: NOT byte-equal; start noise equal (video 419fd5d1, audio f30d6eae); PSNR 26.42 dB on every 8th
+    frame, 52.4 % of bytes equal, max diff 218. Keys differ: here the served keys (FSDP=1, H3_SOL_ATTN=0,
+    MINIMAX_H3_LOWRES_STEPS=0); 1667 ran the tree's defaults (unsharded, sparse attention, low-res steps as the tree sets).
+    No picture check was done here: this task reads memory.
+- Reported: progress note 23:19 EST; note ca818815ba7a4ffe to sulphur. Obligation progress recorded 23:16 EST.
+- Reply syntax: `ttp note --reply 5a62a5ea3786809c "..."` (no `--to`).
+- Next wake: read out/C/arm.json (tables_bound_n of 69, first_error, clips b1 then b2 with tries), send the C line and
+  the note that says whether the tip is clear to roll (needs: A no OOM through the audio warm with the prompt warm cut
+  by time, b2 pass, C). C failed -> the chain runs C68 as job 6; C passed -> B1 (b1 on 18 tables, then b3).
+- Wake probe now: `bash tt-project/t1682/probe1682.sh 2`.
