@@ -42,7 +42,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const Operand& buffer_B             = params.buffer_B;
 #endif
     constexpr bool TRANSPOSE_EN             = false;
-    constexpr bool IS_32B_DEST_EN           = false;
+    // Phase 1 is the datacopy into Dest. With a 32-bit Dest the math datacopy is an ELWADD that waits on SrcA and
+    // SrcB dvalid, so the unpack must feed (and zero) SrcB as every other datacopy kernel does. Phase 2 ignores it.
+    constexpr bool IS_32B_DEST_EN           = is_fp32_dest_acc_en;
     // The reuse MOP picks the engine itself; llk_unpack_A_init passes UNP_A and programs the BFD that MOP reads.
     constexpr std::uint8_t bfd_phase2 =
         (REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCA) ? ckernel::trisc::BFD_ID_UNP1 : ckernel::trisc::BFD_ID_UNP0;
