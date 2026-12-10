@@ -246,8 +246,8 @@ def test_lerp_fast_interpolate_program_cache(device, use_scalar_weight, input_dt
 
 
 @pytest.mark.parametrize("input_dtype", ["bfloat16", "float32"])
-def test_lerp_fast_interpolate_ignored_off_blackhole(device, capfd, input_dtype):
-    """Off Blackhole the flag is ignored (with a warning): the result is the default kernel's."""
+def test_lerp_fast_interpolate_ignored_off_blackhole(device, input_dtype):
+    """Off Blackhole the flag is ignored (with a one-time warning): the result is the default kernel's."""
     if ttnn.device.is_blackhole(device):
         pytest.skip("Blackhole runs the fast_interpolate kernel")
     torch_dtype = getattr(torch, input_dtype)
@@ -257,12 +257,11 @@ def test_lerp_fast_interpolate_ignored_off_blackhole(device, capfd, input_dtype)
     torch_end = torch.randn(shape, generator=generator).to(torch_dtype)
     weight = torch.rand(shape, generator=generator).to(torch_dtype)
 
-    capfd.readouterr()
+    # The off-Blackhole warning is logged once per process (std::call_once), so an earlier case or test may already
+    # have logged it; only the result is checked here.
     fast = _lerp(device, torch_input, torch_end, weight, fast_interpolate=True)
-    fast_log = "".join(capfd.readouterr())
     default = _lerp(device, torch_input, torch_end, weight, fast_interpolate=False)
 
-    assert "fast_interpolate is implemented on Blackhole only" in fast_log, "expected the off-Blackhole warning"
     assert torch.equal(_bits(fast), _bits(default))
 
 
@@ -294,16 +293,18 @@ def _fallback_inputs(device, fallback, use_scalar_weight):
     "fallback, use_scalar_weight",
     [("int32", False), ("block_float_subtile_bcast", True), ("block_float_subtile_bcast", False)],
 )
-def test_lerp_fast_interpolate_fallback_warns(device, capfd, fallback, use_scalar_weight):
-    """The composite fallback ignores fast_interpolate with a warning and returns the default result."""
+def test_lerp_fast_interpolate_fallback_matches_default(device, capfd, fallback, use_scalar_weight):
+    """The composite fallback ignores fast_interpolate (with a one-time warning) and returns the default result.
+
+    The warning is logged once per process (std::call_once), so an earlier case or test may already have logged it and
+    its presence can't be asserted per case. The default call must never log it.
+    """
     input_tensor, end_tensor, weight = _fallback_inputs(device, fallback, use_scalar_weight)
 
-    capfd.readouterr()
     fast = ttnn.to_torch(ttnn.lerp(input_tensor, end_tensor, weight, fast_interpolate=True))
-    fast_log = "".join(capfd.readouterr())
+    capfd.readouterr()
     default = ttnn.to_torch(ttnn.lerp(input_tensor, end_tensor, weight))
     default_log = "".join(capfd.readouterr())
 
-    assert FALLBACK_WARNING in fast_log, "fast_interpolate=True on the fallback must log a warning"
     assert FALLBACK_WARNING not in default_log, "fast_interpolate=False must not warn"
     assert torch.equal(fast, default)
