@@ -38,5 +38,6 @@ class TernarySfpu(BaseTernarySfpu):
             f"{block.dest_src0} /*src0_tile*/, "
             f"{block.dest_src1} /*src1_tile*/, "
             f"{block.dest_src2} /*src2_tile*/, "
-            f"{block.tile_id_dest} /*dst_tile*/);\n"
+            f"{block.tile_id_dest} /*dst_tile*/, "
+            f"{compute_unit.dest_format.cpp_enum_value} /*math_format*/);\n"
         )

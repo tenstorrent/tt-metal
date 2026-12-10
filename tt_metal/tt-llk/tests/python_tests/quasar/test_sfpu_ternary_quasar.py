@@ -320,3 +320,148 @@ def test_sfpu_where_mcw_quasar(format_variant, vector_mode):
     assert passed_test(
         golden_tensor[mask], res_tensor[mask], formats.output_format
     ), "Assert against golden failed"
+
+
+# Int32 where. The SFPU must load/store Dest as INT32; the float load/store mode would round values above
+# 2^24 and mis-handle sign and small-integer bit patterns, so the data below is chosen to expose that.
+_INT32_MAX = 2**31 - 1
+_INT32_EDGE_VALUES = [
+    0,
+    1,
+    -1,
+    2,
+    -2,
+    255,
+    -255,
+    2**24 - 1,
+    2**24,
+    2**24 + 1,
+    -(2**24 + 1),
+    2**24 + 3,
+    123456789,
+    -123456789,
+    2**30 + 7,
+    _INT32_MAX,
+    -_INT32_MAX,
+]
+
+
+def _int32_where_operand(seed: int, num_elements: int) -> torch.Tensor:
+    """Random Int32 operand over the full range (INT_MIN excluded: sign-magnitude has no encoding for it),
+    with the edge values placed at the start so every face of the 32x32 tile sees some of them.
+    """
+    generator = torch.Generator().manual_seed(seed)
+    values = torch.randint(
+        -_INT32_MAX,
+        _INT32_MAX + 1,
+        (num_elements,),
+        generator=generator,
+        dtype=torch.int64,
+    )
+    edge = torch.tensor(_INT32_EDGE_VALUES, dtype=torch.int64)
+    for start in range(0, num_elements, FACE_SIZE):
+        # Rotate the edge values per face so each position gets different edge values across faces.
+        shift = (start // FACE_SIZE) % len(edge)
+        values[start : start + len(edge)] = torch.roll(edge, shift)
+    return values.to(torch.int32)
+
+
+@pytest.mark.quasar
+@parametrize(
+    format_variant=generate_quasar_sfpu_format_variants(
+        MathOperation.SfpuWhere, input_output_formats([DataFormat.Int32], same=True)
+    ),
+    test_case=runtime(["mixed", "all_ones", "all_zeros", "large_cond"]),
+    vector_mode=[VectorMode.None_, VectorMode.R, VectorMode.C, VectorMode.RC],
+)
+def test_sfpu_ternary_int32_quasar(format_variant, test_case, vector_mode):
+    """
+    Ternary `where(condition, true_val, false_val)` on Int32 data (condition, true and false values all Int32).
+
+    Same C++ harness and Dest layout as `test_sfpu_ternary_quasar`. The operands are full-range Int32 with
+    negative values and values above 2^24 (not exactly representable as float32), and the result is compared
+    bit-exactly, so a kernel that loads/stores Dest in the float mode is caught. Condition regimes:
+    `mixed` (zeros and non-zeros, negative included), `all_ones`, `all_zeros`, and `large_cond` (non-zero
+    conditions only, with the bit patterns of denormal floats and of values above 2^24).
+    """
+    assert isinstance(format_variant, QuasarSfpuVariant)
+    formats = format_variant.formats
+    dest_acc = format_variant.dest_acc
+    num_elements = 32 * 32
+    num_faces = 4
+
+    true_val = _int32_where_operand(43, num_elements)
+    false_val = _int32_where_operand(44, num_elements)
+    condition = _int32_where_operand(42, num_elements)
+    if test_case == "all_ones":
+        condition = torch.ones(num_elements, dtype=torch.int32)
+    elif test_case == "all_zeros":
+        condition = torch.zeros(num_elements, dtype=torch.int32)
+    elif test_case == "large_cond":
+        # Never zero: small bit patterns (float denormals), values above 2^24, negatives.
+        condition = torch.where(condition == 0, torch.ones_like(condition), condition)
+        condition[::3] = 1
+        condition[1::3] = 2**24 + 1
+    else:
+        # "mixed": zero out about a third of the lanes.
+        condition[torch.arange(num_elements) % 3 == 0] = 0
+
+    golden_tensor = get_golden_generator(WhereGolden)(condition, true_val, false_val)
+    assert golden_tensor.dtype == torch.int32
+
+    src_A = torch.cat([condition, true_val, false_val])
+    tile_cnt_A = 3
+    unpack_to_dest = format_variant.unpack_to_dest
+
+    test_config_kwargs = {
+        "test_name": "sources/quasar/sfpu_where_quasar_test.cpp",
+        "formats": formats,
+        "templates": [
+            MATH_OP(mathop=MathOperation.SfpuWhere),
+            APPROX_MODE(ApproximationMode.No),
+            DATA_COPY_TYPE(DataCopyType.A2D),
+            UNPACKER_ENGINE_SEL(
+                UnpackerEngine.UnpDest if unpack_to_dest else UnpackerEngine.UnpA
+            ),
+            DEST_SYNC(),
+            VECTOR_MODE(vector_mode),
+        ],
+        "runtimes": [
+            TILE_COUNT(tile_cnt_A),
+            NUM_FACES(num_faces),
+            TEST_FACE_DIMS(),
+            DEST_INDEX(0),
+            LOOP_FACTOR(1),
+        ],
+        "variant_stimuli": StimuliConfig(
+            src_A,
+            formats.input_format,
+            torch.zeros_like(condition),
+            formats.input_format,
+            formats.output_format,
+            tile_count_A=tile_cnt_A,
+            tile_count_B=1,
+            tile_count_res=1,
+            num_faces=num_faces,
+        ),
+        "unpack_to_dest": unpack_to_dest,
+        "dest_acc": dest_acc,
+    }
+
+    configuration = create_test_or_perf_config(
+        is_perf=False,
+        run_types=(PerfRunType.L1_TO_L1,),
+        test_config_kwargs=test_config_kwargs,
+    )
+    format_variant.apply_formats(configuration.formats_config)
+
+    res_from_L1 = configuration.run().result
+    assert len(res_from_L1) == len(
+        golden_tensor
+    ), "Result tensor and golden tensor are not of the same length"
+
+    res_tensor = torch.tensor(res_from_L1, dtype=torch.int32)
+    mask = _processed_face_mask(vector_mode, num_faces)
+    assert torch.equal(
+        golden_tensor[mask], res_tensor[mask]
+    ), "Int32 where result differs from the golden"
