@@ -260,7 +260,8 @@ def test_ldexp(device, ttnn_op):
 
 @pytest.mark.parametrize("ttnn_op", [ttnn.ldexp, ttnn.ldexp_])
 def test_ldexp_scalar_overflow_boundary(device, ttnn_op):
-    """ldexp(±FLT_MAX, 2**-24) is past the overflow midpoint, so it rounds to ±inf although float32 2**(2**-24) is 1."""
+    """ldexp(±FLT_MAX, 2**-24) is past the overflow midpoint, so it rounds to ±inf. Float32 2**(2**-24) is 1, so
+    this scalar takes the fused kernel rather than a host multiply by 1."""
     flt_max = torch.finfo(torch.float32).max
     input_a = torch.tensor([[flt_max, -flt_max, 1.0, -1.0]])
     tt_a = to_float32_tt_tensor(input_a, device)
@@ -276,8 +277,8 @@ def test_ldexp_scalar_overflow_boundary(device, ttnn_op):
 @pytest.mark.parametrize("ttnn_op", [ttnn.ldexp, ttnn.ldexp_])
 @pytest.mark.parametrize("scalar", [-0.5, 127.5, -200.25, 252.5, -251.5, -253.5, 253.75])
 def test_ldexp_scalar(device, ttnn_op, scalar):
-    """A scalar exponent: an exact host multiply for an integer in [-126, 127], the fused kernel for any other, so
-    ldexp(2^127, -251.5) is the normal 2^-124.5."""
+    """A scalar exponent: a host multiply in [-126, 127], the fused kernel past it, so ldexp(2^127, -251.5) is the
+    normal 2^-124.5."""
     input_a = binary_grid_values(dtype=torch.float32).reshape(1, -1)
     tt_a = to_float32_tt_tensor(input_a, device)
     if ttnn_op.__name__.endswith("_"):

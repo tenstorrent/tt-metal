@@ -1483,10 +1483,12 @@ TTNN_BINARY_OP_TENSOR_SCALAR_IMPL(logical_xor, LOGICAL_XOR)
 TTNN_BINARY_OP_TENSOR_TENSOR_IMPL(ldexp, LDEXP)
 
 namespace {
-// An integer scalar exponent s in [-126, 127] makes 2^s an exact normal multiplier in every float format, so
-// ldexp(a, s) = a * 2^s is a host-side multiply, rounded once. Returns nothing where the fused kernel is used instead,
-// which also rounds once: a fractional, non-finite or out-of-range s (2^s itself would be rounded, or would not be a
-// normal value), a non-floating-point tensor, activations, or a float32 output from a narrower input.
+// A scalar exponent s in [-126, 127] makes 2^s a normal multiplier, so ldexp(a, s) = a * 2^s is a host-side multiply,
+// as cheap as the EXP2-and-multiply it replaces; an integer s is exact, a fractional one rounds 2^s once more. Returns
+// nothing where the fused kernel, which rounds once, is used instead: an s outside that range or non-finite, a 2^s
+// that rounds to 1 in the tensor's format although s is not 0 (the multiply would then drop the scale entirely, and
+// with it the overflow of a near-maximal a), a non-floating-point tensor, activations, or a float32 output from a
+// narrower input.
 std::optional<float> ldexp_scalar_multiplier(
     const Tensor& lhs,
     operations::unary::ScalarVariant rhs,
@@ -1499,10 +1501,18 @@ std::optional<float> ldexp_scalar_multiplier(
         return std::nullopt;
     }
     const double s = std::visit([](auto value) { return static_cast<double>(value); }, rhs);
-    if (!(s >= -126.0 && s <= 127.0) || s != std::floor(s)) {
+    if (!(s >= -126.0 && s <= 127.0)) {
         return std::nullopt;
     }
-    return static_cast<float>(std::ldexp(1.0, static_cast<int>(s)));
+    const auto multiplier = static_cast<float>(std::exp2(s));
+    // The multiplier is packed as float32 for a float32 tensor and as bfloat16 (round to nearest even) otherwise.
+    const uint32_t bits = std::bit_cast<uint32_t>(multiplier);
+    const uint32_t packed =
+        lhs.dtype() == DataType::FLOAT32 ? bits : (bits + 0x7FFFu + ((bits >> 16) & 1u)) & 0xFFFF0000u;
+    if (s != 0.0 && packed == std::bit_cast<uint32_t>(1.0f)) {
+        return std::nullopt;
+    }
+    return multiplier;
 }
 
 }  // namespace
