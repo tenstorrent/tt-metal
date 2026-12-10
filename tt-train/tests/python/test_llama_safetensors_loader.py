@@ -314,6 +314,13 @@ class TestLoadPlan:
         with expect_error(ValueError, "needs block_rows for each of its 2 sources"):
             _Rule("w_gate_up", ("gate", "up"), block_rows=block_rows)
 
+    def test_a_rule_transform_requires_its_inverse(self, expect_error):
+        identity = lambda x: [x]
+        with expect_error(ValueError, "a transform needs its inverse"):
+            _Rule("w", ("a",), transform=identity)
+        with expect_error(ValueError, "a transform needs its inverse"):
+            _Rule("w", ("a",), inverse=identity)
+
 
 class TestHelpers:
     @pytest.mark.parametrize(
@@ -643,9 +650,9 @@ def gather(tensor, shard_dim: int | None) -> np.ndarray:
         assert sharding.is_fully_replicated, f"expected a replicated tensor, got {sharding.placements}"
     else:
         placement = sharding.placements[ttml.mesh().axis_index("tp")]
-        assert isinstance(placement, ttnn.PlacementShard) and placement.dim == shard_dim, (
-            f"expected a shard on dim {shard_dim} over 'tp', got {sharding.placements}"
-        )
+        assert (
+            isinstance(placement, ttnn.PlacementShard) and placement.dim == shard_dim
+        ), f"expected a shard on dim {shard_dim} over 'tp', got {sharding.placements}"
     return sharding.gather(tensor).astype(np.float32)
 
 
@@ -1172,6 +1179,8 @@ class TestWriteHf:
             write_hf([], dup, tmp_path / "dup", np.float32)
         with expect_error(ValueError, "float64"):
             write_hf([], self.LAYOUT, tmp_path / "f64", np.float64)
+        with expect_error(ValueError, "explicit dtype"):
+            write_hf([], self.LAYOUT, tmp_path / "none_dtype", None)
         with expect_error(ValueError, "at least one parameter"):
             write_hf([], {}, tmp_path / "empty", np.float32)
         file_out = tmp_path / "not_a_dir"
@@ -1194,10 +1203,29 @@ class TestWriteHf:
             write_hf([("a", a), ("b", b)], self.LAYOUT, collide_dir, np.float32)
         assert (collide_dir / "model.safetensors" / "sentinel").read_bytes() == b"keep"
 
-        # Reverse parameter order buffers shard 2 until shard 1 completes, then flushes both shards.
+        # Reverse parameter order flushes shard 2 immediately when it completes, then shard 1.
         out = tmp_path / "reverse"
         write_hf([("b", b), ("a", a)], self.LAYOUT, out, np.float32, max_shard_size=40)
         assert_same_tensors(read_safetensors_dir(out), {"a.weight": a, "b.weight": b})
+
+    def test_f32_to_bf16_rounds_nearest_even_and_failed_nested_out_dir_cleans_parents(self, tmp_path, expect_error):
+        # Half-ULP tie-to-even values: 0x3f808000 -> 0x3f80 (even), 0x3f818000 -> 0x3f82 (even), 0x3f808001 -> 0x3f81.
+        bits = np.array([0x3F808000, 0x3F818000, 0x3F808001, 0x3F800000], dtype=np.uint32)
+        f32 = bits.view(np.float32).reshape(2, 2)
+        layout = {"a": HfTensors((HfTensor("a.weight", (2, 2)),))}
+        out = tmp_path / "bf16"
+        write_hf([("a", f32)], layout, out, ml_dtypes.bfloat16)
+        reloaded = read_safetensors_dir(out)["a.weight"]
+        assert reloaded.dtype == ml_dtypes.bfloat16
+        np.testing.assert_array_equal(
+            reloaded.view(np.uint16).reshape(-1),
+            np.array([0x3F80, 0x3F82, 0x3F81, 0x3F80], dtype=np.uint16),
+        )
+
+        nested = tmp_path / "missing_a" / "missing_b" / "out"
+        with expect_error(RuntimeError, "no values were given"):
+            write_hf([], self.LAYOUT, nested, np.float32)
+        assert not (tmp_path / "missing_a").exists()
 
     def test_validates_hf_source_dir_and_preserves_prior_export_on_error(self, tmp_path, expect_error):
         src = tmp_path / "src"

@@ -33,7 +33,7 @@ from ttml.models.llama import Llama, export_hf_checkpoint, export_hf_model, load
 pytestmark = pytest.mark.requires_device
 
 
-def test_fsdp_fp32_gathered_model_refuses_until_resharded_then_exports_fp32(fsdp_mesh, tmp_path):
+def test_fsdp_fp32_gathered_model_refuses_until_resharded_then_exports_fp32(fsdp_mesh, tmp_path, expect_error):
     """Under reshard_after_forward=False, a forward pass leaves FSDP modules holding BF16 gathered views while FP32
     master shards sit in _cached_shards. export_hf is a pure read and refuses until the caller reshards collectively,
     then exports FP32 without downcasting."""
@@ -54,7 +54,7 @@ def test_fsdp_fp32_gathered_model_refuses_until_resharded_then_exports_fp32(fsdp
     ttml.autograd.AutoContext.get_instance().reset_graph()
     assert model.blocks[0]._fsdp_state.sharded_state == _ShardedState.UNSHARDED, "precondition"
 
-    with pytest.raises(dcp.CheckpointError, match="reshard"):
+    with expect_error(dcp.CheckpointError, "reshard"):
         export_hf_model(model, tmp_path / "export")
     assert model.blocks[0]._fsdp_state.sharded_state == _ShardedState.UNSHARDED
     assert not (tmp_path / "export").exists()
