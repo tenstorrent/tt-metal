@@ -35,12 +35,14 @@ from llk2_paths import cpp_source, include_dirs
 
 TILES = 5  # buffers A and B: one row of 5 tiles
 SLOT_TILES = 4  # every output slot: room for 4 tiles
-SEQUENCES = {"rounds": 0, "broadcast": 1, "formats": 2, "accumulate": 3}
+SEQUENCES = {"rounds": 0, "broadcast": 1, "formats": 2, "accumulate": 3, "mul_acc": 4, "copy": 5}
 CALL_TILES = {
     "rounds": [1, 4, 1, 4, 1, 1, 4],
     "broadcast": [4, 4, 4, 4, 4, 4],
     "formats": [4, 4, 4, 4, 4],
     "accumulate": [4, 4, 4, 1],
+    "mul_acc": [4, 4, 4],
+    "copy": [4, 4, 4],
 }
 # Pairs of calls whose results must differ (the field the sequence changes matters).
 MUST_DIFFER = {
@@ -48,6 +50,8 @@ MUST_DIFFER = {
     "broadcast": [(0, 1), (0, 2), (0, 3), (0, 5)],
     "formats": [(2, 3)],
     "accumulate": [(0, 1)],
+    "mul_acc": [(0, 1)],
+    "copy": [(0, 1)],
 }
 
 
@@ -77,6 +81,15 @@ CASES = [
     ("formats", InputOutputFormat(BFP8, F16B, F16B), DestAccumulation.No, MathFidelity.LoFi),
     ("accumulate", InputOutputFormat(F16B, F16B), DestAccumulation.No, MathFidelity.HiFi4),
     ("accumulate", InputOutputFormat(F32, F32), DestAccumulation.Yes, MathFidelity.HiFi4),
+    # LoFi accumulate: the accumulate key field shows (verifier finding G-1; at HiFi4 a stale walking pass end equals
+    # the zeroing clear)
+    ("accumulate", InputOutputFormat(F16B, F16B), DestAccumulation.No, MathFidelity.LoFi),
+    ("accumulate", InputOutputFormat(F32, F32), DestAccumulation.Yes, MathFidelity.LoFi),
+    ("mul_acc", InputOutputFormat(F16B, F16B), DestAccumulation.No, MathFidelity.LoFi),
+    ("mul_acc", InputOutputFormat(F32, F32), DestAccumulation.Yes, MathFidelity.LoFi),
+    ("mul_acc", InputOutputFormat(F16B, F16B), DestAccumulation.Yes, MathFidelity.HiFi2),
+    ("copy", InputOutputFormat(F16B, F16B), DestAccumulation.No, MathFidelity.LoFi),
+    ("copy", InputOutputFormat(F32, F32), DestAccumulation.Yes, MathFidelity.HiFi4),
 ]
 
 

@@ -19,6 +19,11 @@
 //   1 broadcast  x4*w4, x4*w(scalar), x4*w4(row), x4*w(col), x4*w4, x4-w4
 //   2 formats    x4+w4, w4+x4 (the two Src formats swapped), x4+x4, w4+w4, x4+w4 (needs UNPACK_A_IN != UNPACK_B_IN)
 //   3 accumulate x4*w4, (x4+w4) + x4*w4 (mul .accumulate: the Dest walk instead of zeroing), x4*w4, x1*w1
+//   4 mul_acc    Mul -> MulAcc -> Mul: x4*w4, (x4*w4) + x4*w4 (a mul, then a mul .accumulate into it), x4*w4. The
+//                accumulate field alone separates the middle pair's configurations. With HiFi phases a stale walking
+//                pass end happens to equal the zeroing clear; LoFi does not hide it (verifier finding G-1)
+//   5 copy       x4+w4, copy of x4 (a non-eltwise math configure between two eltwise ops of one Plan), x4+w4
+//                (verifier finding G-6)
 
 #include <cstdint>
 
@@ -35,6 +40,7 @@ std::uint32_t math_sync_tile_dst_index = 0;
 
 #define LLK2_DEST_FP32     is_fp32_dest_acc_en
 #define LLK2_MATH_FIDELITY static_cast<std::uint32_t>(MATH_FIDELITY)
+#include "compute_api/copy.h"
 #include "compute_api/dest.h"
 #include "compute_api/eltwise_binary.h"
 #include "compute_api/pack.h"
@@ -57,6 +63,8 @@ enum Op : std::uint32_t
     MulRow,    ///< b's row 0 down every row of a's matching tile column
     MulCol,    ///< b's column 0 across a's tile row (b one tile)
     AddThenMulAcc, ///< (a + b) + a * b: mul .accumulate into the add's result
+    MulThenMulAcc, ///< a * b + a * b: mul .accumulate into a mul's result
+    Copy,          ///< a, copied through SrcA (b unused)
 };
 
 /// y = a <O> b into acc.
@@ -86,6 +94,16 @@ inline __attribute__((always_inline)) auto compute(const A& a, const B& b, const
     else if constexpr (O == MulCol)
     {
         return llk::mul<llk::mul_modifiers {.bcast = llk::Broadcast::Col}>(a, b, acc);
+    }
+    else if constexpr (O == MulThenMulAcc)
+    {
+        const auto product = llk::mul(a, b, acc);
+        return llk::mul<llk::mul_modifiers {.accumulate = true}>(a, b, product);
+    }
+    else if constexpr (O == Copy)
+    {
+        static_cast<void>(b);
+        return llk::copy(a, acc);
     }
     else
     {
@@ -144,6 +162,18 @@ inline __attribute__((always_inline)) void sequence(std::uint32_t a, std::uint32
         call<2, Add, 4>(x4, x4, slot);
         call<3, Add, 4>(w4, w4, slot);
         call<4, Add, 4>(x4, w4, slot);
+    }
+    else if constexpr (Seq == 4)
+    {
+        call<0, Mul, 4>(x4, w4, slot);
+        call<1, MulThenMulAcc, 4>(x4, w4, slot);
+        call<2, Mul, 4>(x4, w4, slot);
+    }
+    else if constexpr (Seq == 5)
+    {
+        call<0, Add, 4>(x4, w4, slot);
+        call<1, Copy, 4>(x4, w4, slot);
+        call<2, Add, 4>(x4, w4, slot);
     }
     else
     {
