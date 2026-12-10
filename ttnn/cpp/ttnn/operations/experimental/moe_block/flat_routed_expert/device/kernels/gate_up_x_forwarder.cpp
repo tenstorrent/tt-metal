@@ -54,7 +54,7 @@ void kernel_main() {
     constexpr uint32_t nb =
         flat_options::super_blocks_per_sub_block * flat_options::super_block_tiles / flat_options::x_block_k_tiles;
     // (ids 1 .. depth: below the weight reads' on this RISC, gate_up_weight_read.hpp)
-    static_assert(depth >= 1 && depth < kGateUpReadFirstTrid);
+    static_assert(depth >= 1 && (flat_options::drisc_gu != 0 ? depth <= 15 : depth < kGateUpReadFirstTrid));
     constexpr uint32_t piece = x_bytes / xp;
     const uint32_t x_ring = moe_block_args::arg(0);
     const uint32_t pxy = moe_block_args::arg(1), sxy = moe_block_args::arg(3);
@@ -91,16 +91,20 @@ void kernel_main() {
         while (*mailbox_set == 0) {
             invalidate_l1_cache();
         }
-        gr.init(
-            5,
-            flat_options::gate_up_block_bytes,
-            flat_options::gate_up_blocks_per_expert,
-            flat_options::gate_up_reads_in_flight,
-            mailbox[0],
-            mailbox + 1,
-            sem(flat_options::gate_up_grant_sem),
-            sem(flat_options::gate_up_data_sem));
-        g_done = gr.total == 0;
+        if constexpr (flat_options::drisc_gu == 0) {
+            gr.init(
+                5,
+                flat_options::gate_up_block_bytes,
+                flat_options::gate_up_blocks_per_expert,
+                flat_options::gate_up_reads_in_flight,
+                mailbox[0],
+                mailbox + 1,
+                sem(flat_options::gate_up_grant_sem),
+                sem(flat_options::gate_up_data_sem));
+            g_done = gr.total == 0;
+        } else {
+            g_done = true;
+        }
     }
     // a short last sub-block: its blocks' pieces past its row tiles holding tokens carry nothing - counted (XARR), not
     // written. The entries (sub-blocks | last one's row tiles << 16) follow the loads list in the mailbox.

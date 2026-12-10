@@ -492,6 +492,308 @@ bool scan_slots() {
     return any_client;
 }
 
+// Credit-paced DRAM->L1 stream job (1 job per call per DRISC seat).
+// O(1) 4-cursor bounce-ring pipeline (wr_ack <= wr_iss <= dma_land <= dma_iss):
+//   - Weight writes on TRIDs 0..n_slots-1 (n_slots <= 8), dynamic VC optional
+//   - Async GRANT reads on TRIDs 8..8+n_rx-1 (16B-strided STREAM_GRANT_SCRATCH)
+//   - Ordered DATA counter writes on TRIDs 12..12+n_rx-1 (16B-strided STREAM_DATA_SCRATCH)
+uint8_t own_mpfe_port_id = 0;
+uint8_t ordinary_mpfe_port_id = 0;
+uint32_t stream_doorbell_seen = 0;
+
+void run_stream_job(bool dual_stream) {
+    struct Pipe {
+        uint32_t n_rx, per_e, blk_bytes, chunk_bytes, ring_blocks, n_loads;
+        uint32_t w_base, ring_base, grant_sem_addr, data_sem_addr;
+        bool stream_ring;
+        uint32_t total_per_rx, total_items;
+        uint32_t rx_dram_base[abi::STREAM_MAX_RECEIVERS];
+        uint16_t rx_xy[abi::STREAM_MAX_RECEIVERS];
+        uint64_t rx_data_noc[abi::STREAM_MAX_RECEIVERS];
+        uint16_t loads[abi::STREAM_MAX_LOADS];
+        uint32_t grant[abi::STREAM_MAX_RECEIVERS];
+        bool grant_poll[abi::STREAM_MAX_RECEIVERS];
+        uint32_t grant_slot_base;
+        uint32_t sub_cnt, sub_bytes;
+        uint32_t dma_iss, dma_r, dma_c, dma_l, dma_ce, dma_chunk_base, dma_sub;
+        uint32_t wr_iss, wr_ack, wr_r, wr_c, wr_l, wr_ce, wr_off, wr_ring_slot, wr_reg_base, wr_sub;
+        uint32_t ack_r, ack_sub;
+
+        bool init(uint32_t call_addr, uint32_t recv_addr, uint32_t gbase, uint32_t& out_cap, uint32_t& out_flags) {
+            const volatile abi::StreamCallCommon* c =
+                reinterpret_cast<const volatile abi::StreamCallCommon*>(call_addr);
+            const volatile abi::StreamSeatReceivers* rv =
+                reinterpret_cast<const volatile abi::StreamSeatReceivers*>(recv_addr);
+            n_rx = rv->n_receivers;
+            per_e = c->per_e;
+            blk_bytes = c->blk_bytes;
+            chunk_bytes = c->chunk_bytes;
+            ring_blocks = c->ring_blocks;
+            n_loads = c->n_loads;
+            out_cap = c->dma_cap;
+            out_flags = c->flags;
+            stream_ring = (c->flags & abi::STREAM_FLAG_STREAM_RING) != 0;
+            w_base = c->w_base;
+            ring_base = c->ring_base;
+            grant_sem_addr = c->grant_sem_addr;
+            data_sem_addr = c->data_sem_addr;
+            grant_slot_base = gbase;
+            if (n_rx == 0 || n_rx > abi::STREAM_MAX_RECEIVERS || n_loads == 0 || n_loads > abi::STREAM_MAX_LOADS ||
+                per_e == 0 || blk_bytes == 0) {
+                total_items = 0;
+                return false;
+            }
+            sub_cnt = (blk_bytes > 24576u && (blk_bytes % 128u) == 0u) ? 2u : 1u;
+            sub_bytes = blk_bytes / sub_cnt;
+            dma_iss = dma_r = dma_c = dma_l = dma_ce = dma_sub = 0;
+            wr_iss = wr_ack = wr_r = wr_c = wr_l = wr_ce = wr_off = wr_ring_slot = wr_sub = 0;
+            ack_r = ack_sub = 0;
+            for (uint32_t r = 0; r < n_rx; ++r) {
+                rx_dram_base[r] = w_base + rv->rx_off[r];
+                rx_xy[r] = rv->recv_xy[r];
+                rx_data_noc[r] = (static_cast<uint64_t>(rx_xy[r]) << NOC_ADDR_COORD_SHIFT) | data_sem_addr;
+                grant[r] = 0;
+                grant_poll[r] = false;
+            }
+            for (uint32_t l = 0; l < n_loads; ++l) {
+                loads[l] = c->loads[l];
+            }
+            total_per_rx = n_loads * per_e;
+            total_items = total_per_rx * n_rx * sub_cnt;
+            dma_chunk_base = (loads[0] & 0xFFu) * per_e * chunk_bytes;
+            wr_reg_base = ((loads[0] >> 8) & 0xFFu) * per_e;
+            return true;
+        }
+    };
+
+    volatile uint32_t* grant_buf = reinterpret_cast<volatile uint32_t*>(l1::STREAM_GRANT_SCRATCH);
+    auto start_grant = [&](Pipe& p, uint32_t r) {
+        const uint32_t gslot = p.grant_slot_base + r;
+        noc_async_read_with_trid(
+            l1::STREAM_GRANT_SCRATCH + gslot * 16u,
+            abi::NocEndpoint{p.grant_sem_addr, p.rx_xy[r]},
+            sizeof(uint32_t),
+            8u + gslot);
+        p.grant_poll[r] = true;
+    };
+    auto harvest_grants = [&](Pipe& p) {
+        for (uint32_t r = 0; r < p.n_rx; ++r) {
+            const uint32_t gslot = p.grant_slot_base + r;
+            if (p.grant_poll[r] && ncrisc_noc_read_with_transaction_id_flushed(noc_index, 8u + gslot)) {
+                p.grant[r] = grant_buf[gslot * 4u];
+                p.grant_poll[r] = false;
+            }
+        }
+    };
+
+    Pipe pipes[2];
+    uint32_t cap0 = 0, flags0 = 0, cap1 = 0, flags1 = 0;
+    const bool ok0 = pipes[0].init(l1::STREAM_CALL_ADDR, l1::STREAM_RECV_ADDR, 0u, cap0, flags0);
+    const bool ok1 =
+        dual_stream && pipes[1].init(l1::STREAM_CALL2_ADDR, l1::STREAM_RECV2_ADDR, pipes[0].n_rx, cap1, flags1);
+    if (!ok0 && !ok1) {
+        return;
+    }
+    const uint32_t n_pipes = ok1 ? 2u : 1u;
+    const uint32_t max_blk = ok1 && pipes[1].sub_bytes > pipes[0].sub_bytes ? pipes[1].sub_bytes : pipes[0].sub_bytes;
+    uint32_t n_slots = l1::BOUNCE_BUFFER_SIZE / max_blk;
+    if (n_slots > 8u) {
+        n_slots = 8u;
+    }
+    uint32_t dma_cap = cap0;
+    if (dma_cap == 0 || dma_cap > n_slots) {
+        dma_cap = n_slots;
+    }
+    const bool dyn_vc = (flags0 & abi::STREAM_FLAG_DYN_VC) != 0;
+
+    experimental::dma_set_burst_size(255);
+    while (!ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, PUBLISH_TRID)) {
+    }
+    if (dyn_vc) {
+        noc_set_write_vc_mode(true);
+    }
+
+    uint32_t slot_l1[8];
+    uint8_t slot_pipe[8];
+    for (uint32_t s = 0; s < n_slots; ++s) {
+        slot_l1[s] = l1::BOUNCE_BUFFER_START + s * max_blk;
+    }
+    for (uint32_t pi = 0; pi < n_pipes; ++pi) {
+        for (uint32_t r = 0; r < pipes[pi].n_rx; ++r) {
+            start_grant(pipes[pi], r);
+        }
+    }
+
+    const uint32_t total_all = pipes[0].total_items + (ok1 ? pipes[1].total_items : 0u);
+    uint32_t dma_iss_all = 0, dma_land_all = 0, wr_iss_all = 0, wr_ack_all = 0;
+    uint32_t dma_s = 0, wr_s = 0, ack_s = 0;
+    uint32_t rr_pipe = 0, rr_burst = 0;
+
+    while (wr_ack_all < total_all) {
+        // 1. Issue GDDR DMAs ONLY when receiver grant is ALREADY available (zero HoL blocking!)
+        //    and batch 16 blocks per pipe to keep GDDR6 row buffers hot!
+        while (dma_iss_all < total_all && (dma_iss_all - dma_land_all) < dma_cap &&
+               (dma_iss_all - wr_ack_all) < n_slots) {
+            uint32_t pick = n_pipes;
+            if (n_pipes == 1u) {
+                pick = 0u;
+            } else {
+                const bool ready0 =
+                    pipes[0].dma_iss < pipes[0].total_items && (pipes[0].dma_c < pipes[0].grant[pipes[0].dma_r]);
+                const bool ready1 =
+                    pipes[1].dma_iss < pipes[1].total_items && (pipes[1].dma_c < pipes[1].grant[pipes[1].dma_r]);
+                if (ready0 && ready1) {
+                    pick = rr_pipe;
+                    if (++rr_burst >= 16u) {
+                        rr_burst = 0;
+                        rr_pipe ^= 1u;
+                    }
+                } else if (ready0) {
+                    pick = 0u;
+                    rr_pipe = 0u;
+                    rr_burst = 0;
+                } else if (ready1) {
+                    pick = 1u;
+                    rr_pipe = 1u;
+                    rr_burst = 0;
+                } else {
+                    break;
+                }
+            }
+            Pipe& p = pipes[pick];
+            const uint64_t src_dram =
+                static_cast<uint64_t>(p.rx_dram_base[p.dma_r]) + p.dma_chunk_base + p.dma_sub * p.sub_bytes;
+            experimental::dma_async_read<false>(dma_read_stream, src_dram, slot_l1[dma_s], p.sub_bytes);
+            slot_pipe[dma_s] = static_cast<uint8_t>(pick);
+            ++p.dma_iss;
+            ++dma_iss_all;
+            if (++dma_s == n_slots) {
+                dma_s = 0;
+            }
+            if (++p.dma_sub == p.sub_cnt) {
+                p.dma_sub = 0;
+                if (++p.dma_r == p.n_rx) {
+                    p.dma_r = 0;
+                    ++p.dma_c;
+                    if (++p.dma_ce == p.per_e) {
+                        p.dma_ce = 0;
+                        if (++p.dma_l < p.n_loads) {
+                            p.dma_chunk_base = (p.loads[p.dma_l] & 0xFFu) * p.per_e * p.chunk_bytes;
+                        }
+                    } else {
+                        p.dma_chunk_base += p.chunk_bytes;
+                    }
+                }
+            }
+        }
+
+        // 2. Retire completed GDDR DMAs.
+        if (dma_land_all < dma_iss_all) {
+            dma_land_all = dma_iss_all - experimental::dma_get_reads_outstanding(dma_read_stream);
+        }
+
+        // 3. Issue NoC weight writes for landed slots.
+        while (wr_iss_all < dma_land_all) {
+            Pipe& p = pipes[slot_pipe[wr_s]];
+            if (p.wr_c >= p.grant[p.wr_r]) {
+                harvest_grants(p);
+                if (p.wr_c >= p.grant[p.wr_r]) {
+                    if (!p.grant_poll[p.wr_r]) {
+                        start_grant(p, p.wr_r);
+                    }
+                    break;
+                }
+            }
+            const uint32_t ring_slot = p.stream_ring ? p.wr_ring_slot : (p.wr_reg_base + p.wr_ce);
+            const abi::NocEndpoint dst{p.ring_base + ring_slot * p.blk_bytes + p.wr_sub * p.sub_bytes, p.rx_xy[p.wr_r]};
+            while (p.wr_off < p.sub_bytes) {
+                const uint32_t n = noc_try_write_packet_with_trid(
+                    slot_l1[wr_s] + p.wr_off, dst.at_offset(p.wr_off), p.sub_bytes - p.wr_off, wr_s);
+                if (n == 0) {
+                    break;
+                }
+                p.wr_off += n;
+            }
+            if (p.wr_off < p.sub_bytes) {
+                break;
+            }
+            p.wr_off = 0;
+            if (p.wr_sub == 0 && !p.grant_poll[p.wr_r] && p.grant[p.wr_r] < p.total_per_rx &&
+                p.grant[p.wr_r] <= p.wr_c + 12u) {
+                start_grant(p, p.wr_r);
+            }
+            ++p.wr_iss;
+            ++wr_iss_all;
+            if (++wr_s == n_slots) {
+                wr_s = 0;
+            }
+            if (++p.wr_sub == p.sub_cnt) {
+                p.wr_sub = 0;
+                if (++p.wr_r == p.n_rx) {
+                    p.wr_r = 0;
+                    ++p.wr_c;
+                    if (++p.wr_ring_slot == p.ring_blocks) {
+                        p.wr_ring_slot = 0;
+                    }
+                    if (++p.wr_ce == p.per_e) {
+                        p.wr_ce = 0;
+                        if (++p.wr_l < p.n_loads) {
+                            p.wr_reg_base = ((p.loads[p.wr_l] >> 8) & 0xFFu) * p.per_e;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Retire oldest in-flight weight writes and bump DATA semaphore via atomic inc.
+        while (wr_ack_all < wr_iss_all && ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, ack_s)) {
+            Pipe& p = pipes[slot_pipe[ack_s]];
+            ++p.wr_ack;
+            ++wr_ack_all;
+            if (++ack_s == n_slots) {
+                ack_s = 0;
+            }
+            if (++p.ack_sub == p.sub_cnt) {
+                p.ack_sub = 0;
+                noc_fast_atomic_increment<DM_DEDICATED_NOC, true>(
+                    noc_index, write_at_cmd_buf, p.rx_data_noc[p.ack_r], NOC_UNICAST_WRITE_VC, 1u, 31u, false);
+                if (++p.ack_r == p.n_rx) {
+                    p.ack_r = 0;
+                }
+            }
+        }
+
+        // 5. Harvest proactive grant polls on both pipes.
+        for (uint32_t pi = 0; pi < n_pipes; ++pi) {
+            harvest_grants(pipes[pi]);
+            if (pipes[pi].dma_iss < pipes[pi].total_items) {
+                const uint32_t r = pipes[pi].dma_r;
+                if (!pipes[pi].grant_poll[r] && pipes[pi].grant[r] < pipes[pi].total_per_rx &&
+                    pipes[pi].grant[r] <= pipes[pi].dma_c + 12u) {
+                    start_grant(pipes[pi], r);
+                }
+            }
+        }
+    }
+
+    for (uint32_t pi = 0; pi < n_pipes; ++pi) {
+        for (uint32_t r = 0; r < pipes[pi].n_rx; ++r) {
+            if (pipes[pi].grant_poll[r]) {
+                const uint32_t gslot = pipes[pi].grant_slot_base + r;
+                while (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, 8u + gslot)) {
+                }
+            }
+        }
+    }
+    while (!ncrisc_noc_nonposted_atomics_flushed(noc_index)) {
+    }
+    if (dyn_vc) {
+        noc_set_write_vc_mode(false);
+    }
+    experimental::dma_restore_default_transfer_attrs();
+    scratch_watermark = noc_nonposted_writes_checkpoint(noc_index);
+}
+
 int main() {
     do_crt1(reinterpret_cast<uint32_t tt_l1_ptr*>(MEM_DRISC_INIT_LOCAL_L1_BASE_SCRATCH));
     noc_boot(command_block->header.noc2axi_niu_mask);
@@ -501,6 +803,9 @@ int main() {
     for (uint32_t i = 0; i < abi::BANK_ENDPOINTS; i++) {
         bank_noc_xy_addr[i] = command_block->header.bank_noc_xy_addr[i];
     }
+    own_mpfe_port_id = command_block->header.own_mpfe_port;
+    ordinary_mpfe_port_id = command_block->header.ordinary_mpfe_port;
+    stream_doorbell_seen = *reinterpret_cast<const volatile uint32_t*>(l1::STREAM_DOORBELL_ADDR);
     command_block->header.build.magic = build_block.magic;
     command_block->header.build.abi_version = build_block.abi_version;
     command_block->header.state = abi::SERVICE_RUNNING;
@@ -515,6 +820,13 @@ int main() {
     for (uint32_t spins = 0;; ++spins) {
         if ((spins & (abi::SLOT_SCAN_TICK_INTERVAL - 1)) == 0 && !scan_slots()) {
             break;
+        }
+        const uint32_t bell = *reinterpret_cast<const volatile uint32_t*>(l1::STREAM_DOORBELL_ADDR);
+        if (bell != stream_doorbell_seen) {
+            const uint32_t delta = bell - stream_doorbell_seen;
+            stream_doorbell_seen = bell;
+            run_stream_job(delta >= 2u);
+            continue;
         }
         const uint32_t done_changed = retire_transactions(txn_ring, bounce_arena, dma);
         accept_transactions(txn_ring, bounce_arena, dma);

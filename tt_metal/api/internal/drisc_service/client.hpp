@@ -18,6 +18,7 @@
 #include <span>
 #include <string>
 #include <vector>
+#include <utility>
 
 #include <tt-metalium/vocabulary/device_types.hpp>
 
@@ -41,6 +42,24 @@ inline constexpr uint32_t num_nocs = 2;
 // Host memory on `chip` the service can copy to or from, zeroed. Sets `device_addr` to its IOVA, which Client::host()
 // takes for its first byte. Throws when the chip has no sysmem manager or the IOVA lies at or above 1 << 58, which the
 // PCIe tile does not pass through.
+tt::umd::Cluster& metal_umd_cluster();
+
+// True on Blackhole when tt-metal DRAM programmable cores are not holding exclusive DRISC seat locks.
+bool stream_service_available();
+
+// Exact NoC hop count from seat (bank, noc) DRISC tile to translated Tensix worker (w_tr_x, w_tr_y) on `chip`.
+uint32_t seat_noc_hops_to_worker(ChipId chip, uint32_t bank, uint32_t noc, uint32_t w_tr_x, uint32_t w_tr_y);
+
+inline constexpr uint32_t stream_max_receivers = 4;
+
+struct StreamMailboxAddrs {
+    uint32_t call_addr;
+    uint32_t recv_addr;
+    uint32_t bell_addr;
+    uint32_t bounce_bytes;
+};
+StreamMailboxAddrs stream_mailbox_addrs();
+
 std::unique_ptr<tt::umd::SysmemBuffer> allocate_host_buffer(
     tt::umd::Cluster& cluster, ChipId chip, size_t size, uint64_t& device_addr);
 
@@ -136,6 +155,7 @@ public:
 
     // The seat's state, L1 heartbeat and slot words, and the control page's done_count, for error messages.
     std::string describe_state() const;
+    std::pair<uint32_t, uint32_t> translated_xy() const;
 
 private:
     friend class Client;

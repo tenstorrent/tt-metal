@@ -5,6 +5,8 @@
 #include "flat_routed_expert_plan.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <internal/drisc_service/client.hpp>
 
 #include <array>
 #include <cmath>
@@ -289,8 +291,10 @@ std::vector<FlatRoutedExpertPlan::FreeL1> FlatRoutedExpertPlan::free_l1(uint32_t
     };
     add(gate_up_cores, {{gate_up_arena_bytes, schedule_page_offset}, {tail, arena_end}});
     add(down_cores, {{tail, arena_end}});
-    // Both symmetric x feeders use [0, relay_landing_offset) for rm_cb + sb_cb.
-    add(relay_cores, {{relay_landing_offset, schedule_page_offset}, {tail, arena_end}});
+    // Both symmetric x feeders use [0, relay_landing_offset) for rm_cb + sb_cb; feeder 0 uses up to 4 KB for DRISC
+    // staging.
+    const uint32_t drisc_stage_end = std::min(relay_landing_offset + 4096u, schedule_page_offset);
+    add(relay_cores, {{drisc_stage_end, schedule_page_offset}, {tail, arena_end}});
     add(idle_gate_up_cores, {{0, arena_end}});
     return out;
 }
@@ -759,9 +763,116 @@ FlatRoutedExpertPlan make_plan(
     p.down_h_buffer_tiles = p.intermediate_tiles * p.row_tiles_per_sub_block;  // one down h buffer: a sub-block
     const uint32_t out_tiles = p.row_tiles_per_sub_block * pcd;
 
+    namespace ds = tt::tt_metal::internal::drisc_service;
+    const uint32_t w_tile_bytes = cfg.weights_bf8 ? kBfp8TileBytes : kBfp4TileBytes;
+    const uint32_t gu_blk_bytes = p.weight_block_tiles * w_tile_bytes;
+    const auto stream_mb = ds::stream_mailbox_addrs();
+    const char* drisc_env = std::getenv("MOE_FLAT_DRISC_GU");
+    const int drisc_force = (drisc_env && *drisc_env) ? std::atoi(drisc_env) : -1;
+    p.gate_up_drisc_stream =
+        drisc_force != 0 && mesh_device.arch() == tt::ARCH::BLACKHOLE && p.gate_up_cores_per_weight_slot >= 1 &&
+        p.gate_up_cores_per_weight_slot <= 2 * ds::stream_max_receivers && gu_blk_bytes > 0 &&
+        gu_blk_bytes * 2 <= stream_mb.bounce_bytes && (drisc_force > 0 || ds::stream_service_available());
     std::vector<std::vector<uint32_t>> per_slot(n_slots);
     std::vector<bool> placed(gu_all.size(), false);
-    {
+    if (p.gate_up_drisc_stream) {
+        // Place GU cores onto the 2 * n_slots DRISC service seats (seat = 2*bank + noc), sorted by exact NoC hops
+        // from each seat's DRISC tile (NOC0 for Seat 0, NOC1 for Seat 1) + min-max mean-hop swaps.
+        const uint32_t n_seats = 2 * n_slots;
+        const auto seat_cap = [&](uint32_t s) {
+            return (s % 2 == 0) ? (p.gate_up_cores_per_weight_slot + 1) / 2 : p.gate_up_cores_per_weight_slot / 2;
+        };
+        const uint32_t n_cores = gu_all.size();
+        const auto seat_hops = reference_answers(
+            mesh_device,
+            n_seats * n_cores,
+            [&mesh_device, &gu_all, n_slots, n_cores](const tt::tt_metal::distributed::MeshCoordinate& coord) {
+                const auto* dev = mesh_device.get_device(coord[0], coord[1]);
+                const auto chip_id = dev->id();
+                std::vector<uint32_t> out;
+                out.reserve(2 * n_slots * n_cores);
+                for (uint32_t b = 0; b < n_slots; ++b) {
+                    for (uint32_t noc = 0; noc < 2; ++noc) {
+                        for (uint32_t ci = 0; ci < n_cores; ++ci) {
+                            const Core w_tr = dev->worker_core_from_logical_core(gu_all[ci]);
+                            out.push_back(tt::tt_metal::internal::drisc_service::seat_noc_hops_to_worker(
+                                chip_id, b, noc, w_tr.x, w_tr.y));
+                        }
+                    }
+                }
+                return out;
+            });
+        std::vector<std::vector<uint32_t>> per_seat_cores(n_seats);
+        std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> pairs;
+        for (uint32_t s = 0; s < n_seats; ++s) {
+            for (uint32_t ci = 0; ci < n_cores; ++ci) {
+                pairs.emplace_back(seat_hops.at(s * n_cores + ci), s, ci);
+            }
+        }
+        std::sort(pairs.begin(), pairs.end());
+        for (const auto& [h, s, ci] : pairs) {
+            if (!placed[ci] && per_seat_cores[s].size() < seat_cap(s)) {
+                per_seat_cores[s].push_back(ci);
+                placed[ci] = true;
+            }
+        }
+        auto sh = [&](uint32_t s, uint32_t ci) { return seat_hops.at(s * n_cores + ci); };
+        auto stot = [&](uint32_t s) {
+            uint32_t tot = 0;
+            for (uint32_t ci : per_seat_cores[s]) {
+                tot += sh(s, ci);
+            }
+            return tot;
+        };
+        for (uint32_t it = 0; it < kMaxSlotSwaps; ++it) {
+            uint32_t worst = 0;
+            double worst_mean = -1;
+            for (uint32_t s = 0; s < n_seats; ++s) {
+                double m = per_seat_cores[s].empty() ? 0.0 : double(stot(s)) / per_seat_cores[s].size();
+                if (m > worst_mean) {
+                    worst_mean = m;
+                    worst = s;
+                }
+            }
+            double best = worst_mean;
+            int si = -1, ss = -1, sj = -1;
+            std::vector<uint32_t> totals(n_seats);
+            for (uint32_t s = 0; s < n_seats; ++s) {
+                totals[s] = stot(s);
+            }
+            for (uint32_t i = 0; i < per_seat_cores[worst].size(); ++i) {
+                uint32_t a = per_seat_cores[worst][i];
+                for (uint32_t s = 0; s < n_seats; ++s) {
+                    if (s == worst) {
+                        continue;
+                    }
+                    for (uint32_t j = 0; j < per_seat_cores[s].size(); ++j) {
+                        uint32_t b = per_seat_cores[s][j];
+                        double mw = double(totals[worst] - sh(worst, a) + sh(worst, b)) / per_seat_cores[worst].size();
+                        double mo = double(totals[s] - sh(s, b) + sh(s, a)) / per_seat_cores[s].size();
+                        if (std::max(mw, mo) + kMeanTolerance < best) {
+                            best = std::max(mw, mo);
+                            si = i;
+                            ss = s;
+                            sj = j;
+                        }
+                    }
+                }
+            }
+            if (si < 0) {
+                break;
+            }
+            std::swap(per_seat_cores[worst][si], per_seat_cores[ss][sj]);
+        }
+        // Pack bank b as [seat(b, 0)'s cores, seat(b, 1)'s cores]
+        for (uint32_t b = 0; b < n_slots; ++b) {
+            for (uint32_t noc = 0; noc < 2; ++noc) {
+                for (uint32_t ci : per_seat_cores[2 * b + noc]) {
+                    per_slot[b].push_back(ci);
+                }
+            }
+        }
+    } else {
         const uint32_t n_cores = gu_all.size();
         const auto hops = reference_answers(
             mesh_device,

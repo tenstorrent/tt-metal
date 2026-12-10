@@ -39,6 +39,20 @@ constexpr uint32_t schedule_scratch_bytes = get_named_compile_time_arg_val("sche
 constexpr uint32_t sched_leader_is_me = get_named_compile_time_arg_val("sched_leader_is_me");
 constexpr uint32_t sched_leader_xy = get_named_compile_time_arg_val("sched_leader_xy");
 constexpr uint32_t sched_ready_sem = get_named_compile_time_arg_val("sched_ready_sem");
+constexpr uint32_t drisc_gu = get_named_compile_time_arg_val("drisc_gu");
+constexpr uint32_t drisc_gu_poster = get_named_compile_time_arg_val("drisc_gu_poster");
+constexpr uint32_t drisc_stream_call_addr = get_named_compile_time_arg_val("drisc_stream_call_addr");
+constexpr uint32_t drisc_stream_recv_addr = get_named_compile_time_arg_val("drisc_stream_recv_addr");
+constexpr uint32_t drisc_stream_bell_addr = get_named_compile_time_arg_val("drisc_stream_bell_addr");
+constexpr uint32_t drisc_chunk_bytes = get_named_compile_time_arg_val("drisc_chunk_bytes");
+constexpr uint32_t drisc_dma_cap = get_named_compile_time_arg_val("drisc_dma_cap");
+constexpr uint32_t drisc_stream_flags = get_named_compile_time_arg_val("drisc_stream_flags");
+constexpr uint32_t drisc_dn = get_named_compile_time_arg_val("drisc_dn");
+constexpr uint32_t drisc_dn_block_bytes = get_named_compile_time_arg_val("drisc_dn_block_bytes");
+constexpr uint32_t drisc_dn_dma_cap = get_named_compile_time_arg_val("drisc_dn_dma_cap");
+constexpr uint32_t drisc_dn_stream_flags = get_named_compile_time_arg_val("drisc_dn_stream_flags");
+constexpr uint32_t drisc_dn_per_e = get_named_compile_time_arg_val("drisc_dn_per_e");
+constexpr uint32_t drisc_dn_ring_blocks = get_named_compile_time_arg_val("drisc_dn_ring_blocks");
 // bytes of the schedule page a data-movement kernel hands its compute kernel (CB 6, schedule_meta.hpp)
 constexpr uint32_t schedule_page_bytes = get_named_compile_time_arg_val("schedule_page_bytes");
 
