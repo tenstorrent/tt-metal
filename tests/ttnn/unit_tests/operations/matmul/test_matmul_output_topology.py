@@ -18,8 +18,10 @@ tests/nightly/t3000/ccl/test_matmul_contracted_split_labels.py.
 Otherwise (no transpose flag and no K split, or a preallocated output of another shape than the operands give) the
 output keeps the default label, the union of the operands' labels.
 
-The wrapper's own rank-changing reshapes (a rank-1 b, a bias of higher rank than the product, operand batch ranks
-aligned against a batched b) renumber the labels they copy.
+The wrapper's own rank-changing reshapes (a rank-1 b, operand batch ranks aligned against a batched b) renumber the
+labels they copy. With a bias that broadcasts the product to a higher rank or that the wrapper adds after the matmul,
+each mesh axis takes the bias's Shard, else the product's renumbered, so neither a Shard only the bias has nor the K
+placeholder is lost.
 
 The 1x2 mesh's first axis has one device: a Shard on it leaves every device the whole dim, but the label still names
 it, which is how these tests put a label on each of two mesh axes.
@@ -278,6 +280,24 @@ def test_contracted_dim_split_with_bias_adds_it_on_every_device(mesh_device):
     assert_with_pcc(x @ w + devices * bias, _summed(out), 0.999)
 
 
+def test_contracted_dim_split_placeholder_survives_a_post_processed_bias(mesh_device):
+    """The [Shard(3), Shard(3)] label of test_contracted_dim_split_keeps_the_weight_shard_on_the_other_axis with a
+    replicated [1, 1] bias, which is narrower than a row of N values, so the wrapper adds it after the matmul. The add's
+    default label would call the second axis Replicate (dim 3 is already claimed by the first) and drop the partial
+    sums; the wrapper keeps the product's label."""
+    x, w, bias = torch.randn(1, 1, S, K), torch.randn(1, 1, K, N), torch.randn(1, 1)
+
+    out = ttnn.linear(
+        _sharded(x, mesh_device, 3),
+        _sharded(w, mesh_device, 2, first_axis=ttnn.PlacementShard(3)),
+        bias=_replicated(bias, mesh_device),
+    )
+
+    assert _placements(out) == [SHARD(3), SHARD(3)]
+    devices = mesh_device.get_num_devices()
+    assert_with_pcc(x @ w + devices * bias, _summed(out), 0.999)
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # The wrapper's rank-changing reshapes
 # ---------------------------------------------------------------------------------------------------------------------
@@ -313,6 +333,34 @@ def test_higher_rank_bias_with_transposed_activation_split_on_rows(mesh_device, 
     assert_with_pcc(a.mT @ b + bias, _gathered(out), 0.999)
 
 
+def test_higher_rank_bias_split_on_its_batch(mesh_device):
+    """Replicated 2-D operands and a [2, 1, N] bias split on its batch: each device adds its own batch of the bias, so
+    the [1, S, N] result is labelled Shard(0). The bias's Shard is not shifted with the product's dims."""
+    x, w, bias = torch.randn(S, K), torch.randn(K, N), torch.randn(2, 1, N)
+
+    out = ttnn.linear(_replicated(x, mesh_device), _replicated(w, mesh_device), bias=_sharded(bias, mesh_device, 0))
+
+    assert tuple(out.shape) == (1, S, N)
+    assert _placements(out) == [REPLICATE, SHARD(0)]
+    assert_with_pcc(x @ w + bias, _gathered(out), 0.999)
+
+
+def test_higher_rank_bias_split_on_its_batch_with_rows_split_on_the_other_axis(mesh_device):
+    """A 3-D a split on M on the first mesh axis and a [2, 1, 1, N] bias split on its batch on the second: M moves up
+    to the result's dim 2 and the bias's batch Shard stays on the second axis."""
+    a, b, bias = torch.randn(1, S, K), torch.randn(K, N), torch.randn(2, 1, 1, N)
+
+    out = ttnn.linear(
+        _put(a, mesh_device, ttnn.PlacementReplicate(), first_axis=ttnn.PlacementShard(1)),
+        _replicated(b, mesh_device),
+        bias=_sharded(bias, mesh_device, 0),
+    )
+
+    assert tuple(out.shape) == (1, 1, S, N)
+    assert _placements(out) == [SHARD(2), SHARD(0)]
+    assert_with_pcc(a @ b + bias, _gathered(out), 0.999)
+
+
 @pytest.mark.parametrize("dim, expected", [(0, SHARD(1)), (-3, SHARD(-3))])
 def test_lower_rank_activation_against_batched_weight(mesh_device, dim, expected):
     """A 3-D a against a batched 4-D b, both split on the batch: the wrapper gives a a leading dim of size 1, so a's
@@ -339,6 +387,18 @@ def test_preallocated_output_label_replaced(mesh_device):
     ttnn.linear(_replicated(x, mesh_device), _sharded(w, mesh_device, 2), transpose_b=True, optional_output_tensor=out)
 
     assert _placements(out) == [REPLICATE, SHARD(3)]
+    assert_with_pcc(x @ w.mT, _gathered(out), 0.999)
+
+
+def test_preallocated_output_label_replaced_when_no_shard_moves(mesh_device):
+    """A transposed weight with replicated operands moves no Shard, but a preallocated output that held a column split
+    still takes the operands' label: every device holds the whole product."""
+    x, w = torch.randn(1, 1, S, K), torch.randn(1, 1, N, K)
+    out = _sharded(torch.zeros(1, 1, S, 2 * N), mesh_device, 3)
+
+    ttnn.linear(_replicated(x, mesh_device), _replicated(w, mesh_device), transpose_b=True, optional_output_tensor=out)
+
+    assert _placements(out) == [REPLICATE, REPLICATE]
     assert_with_pcc(x @ w.mT, _gathered(out), 0.999)
 
 

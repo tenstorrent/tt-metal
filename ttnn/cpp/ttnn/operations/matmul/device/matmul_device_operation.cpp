@@ -8,6 +8,7 @@
 #include <string_view>
 
 #include "ttnn/device_operation_detail.hpp"
+#include "ttnn/mesh_device_operation_utils.hpp"
 #include <tt-metalium/experimental/distributed_tensor/topology/tensor_topology.hpp>
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/operations/matmul/device/config/matmul_program_config.hpp"
@@ -3594,7 +3595,8 @@ std::optional<tt::tt_metal::TensorTopology> contracted_split_topology(
 // the other side of K, so a Shard on them names another output dim. This hook moves those Shards to the dims they
 // become, and a Shard counted from the front of an operand or the bias of lower rank than the output to the output dim
 // it lines up with, then takes the union of a's, b's and the bias's labels (unlike the default, not a preallocated
-// output's own label, which may be stale, #64318).
+// output's own label, which may be stale, #64318; so with a preallocated output the union is taken even when no Shard
+// moves).
 //
 // An operand split on its contracted dim K, with or without a transpose flag: the devices along a mesh axis that splits
 // K hold partial sums. The label is built one mesh axis at a time (contracted_split_topology): a placeholder on each
@@ -3603,9 +3605,9 @@ std::optional<tt::tt_metal::TensorTopology> contracted_split_topology(
 // Otherwise the hook returns empty and the output keeps the default label: with no transpose flag and no K split (a
 // lower-rank operand's Shard counted from the front then keeps its number, as it did before this hook: tt-train's
 // data-parallel linear backward reshapes such a result, and reshape copies labels without renumbering, #64322); when
-// no Shard moves; when a label cannot be renumbered; for rank-1 operands and the multi-weight form; and when a
-// preallocated output's shape differs from the one the operands give (validation lets it fold leading dims into its
-// rows), since its dims cannot be counted from the operands'.
+// no Shard moves and there is no preallocated output; when a label cannot be renumbered; for rank-1 operands and the
+// multi-weight form; and when a preallocated output's shape differs from the one the operands give (validation lets it
+// fold leading dims into its rows), since its dims cannot be counted from the operands'.
 std::vector<tt::tt_metal::TensorTopology> MatmulDeviceOperation::compute_output_topologies(
     const operation_attributes_t& attributes, const tensor_args_t& args) {
     using tt::tt_metal::TensorTopology;
@@ -3648,10 +3650,13 @@ std::vector<tt::tt_metal::TensorTopology> MatmulDeviceOperation::compute_output_
                              : nullptr;
     const OperandDims bias_dims{.rank = bias != nullptr ? static_cast<int>(bias->logical_shape().rank()) : 0};
 
-    // The default label's coordinates: a preallocated output's own, else every device of the mesh, which a fresh
-    // output is allocated over.
+    // The output's coordinates, as place_output_tensors leaves them before calling this hook: with nonuniform storage
+    // the coordinates every tensor occupies (it filters the output to them), else a preallocated output's own or every
+    // device of the mesh, which a fresh output is allocated over.
     std::vector<MeshCoordinate> coords;
-    if (preallocated) {
+    if (!ttnn::device_operation::mesh_device_operation_utils::all_tensors_have_uniform_storage(args)) {
+        coords = ttnn::device_operation::mesh_device_operation_utils::extract_tensor_coordinates(args, a.device());
+    } else if (preallocated) {
         coords = outputs.front()->tensor_topology().mesh_coords();
     } else {
         for (const auto& coord : tt::tt_metal::distributed::MeshCoordinateRange(a.device()->shape())) {
@@ -3677,7 +3682,7 @@ std::vector<tt::tt_metal::TensorTopology> MatmulDeviceOperation::compute_output_
     if (bias != nullptr) {
         bias_placements = renumber_operand_shards(bias->tensor_topology(), bias_dims, output_rank, moved);
     }
-    if (!moved || !a_placements.has_value() || !b_placements.has_value() ||
+    if ((!moved && !preallocated) || !a_placements.has_value() || !b_placements.has_value() ||
         (bias != nullptr && !bias_placements.has_value())) {
         return {};
     }

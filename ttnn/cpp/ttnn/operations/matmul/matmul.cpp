@@ -4,6 +4,7 @@
 
 #include "matmul.hpp"
 
+#include <algorithm>
 #include <functional>
 #include <numeric>
 #include <variant>
@@ -141,6 +142,80 @@ static std::function<std::optional<int>(int)> after_trailing_dim_changed(int ran
         }
         return dim < 0 ? dim - delta : dim;
     };
+}
+
+// Sets `result`'s mesh label after a bias was added to a product: `product` is the product's label taken before the
+// add (of a tensor of rank `product_rank`), `bias` the bias's (rank `bias_rank`). The result's rank is at least both:
+// a bias of higher rank broadcasts the product, adding leading dims. Each mesh axis gets the bias's Shard,
+// right-aligned to the result's dims, else the product's, its dims counted from the front moved up by the dims added,
+// else Replicate.
+//
+// The add's default label, the union of its inputs' labels by dim number, calls a second mesh axis Replicate when its
+// Shard names a dim another axis already names, which drops the placeholder of an axis that splits K (#62347) when N is
+// split on another axis, and keeps the product's dim numbers when the bias adds leading dims. The product's label
+// cannot simply be renumbered either: an axis only the bias shards would lose its Shard. A valid add can shard the
+// product and the bias along one axis only on the same dim; when they name different dims, the product's Shard is the
+// bias's (a fused bias's Shard is in the matmul's default label, numbered as the bias numbers its dims), so the bias's
+// wins. With both sharded and labels of different mesh ranks, `result` keeps the label it has.
+static void relabel_with_bias(
+    Tensor& result,
+    const tt::tt_metal::TensorTopology& product,
+    int product_rank,
+    const tt::tt_metal::TensorTopology& bias,
+    int bias_rank) {
+    using Placement = tt::tt_metal::distributed::MeshMapperConfig::Placement;
+    using Shard = tt::tt_metal::distributed::MeshMapperConfig::Shard;
+    using Replicate = tt::tt_metal::distributed::MeshMapperConfig::Replicate;
+    const int result_rank = static_cast<int>(result.logical_shape().rank());
+    auto into_result = [result_rank](int dim, int rank) -> std::optional<int> {
+        if (dim < -rank || dim >= rank || rank > result_rank) {
+            return std::nullopt;
+        }
+        return dim < 0 ? dim : dim + (result_rank - rank);
+    };
+    auto normalized = [result_rank](int dim) { return dim < 0 ? dim + result_rank : dim; };
+    auto sharded = [](const tt::tt_metal::TensorTopology& topology) {
+        return std::ranges::any_of(
+            topology.placements(), [](const Placement& placement) { return std::holds_alternative<Shard>(placement); });
+    };
+    const bool product_sharded = sharded(product);
+    const bool bias_sharded = sharded(bias);
+    if (product_sharded && bias_sharded && product.distribution_shape().dims() != bias.distribution_shape().dims()) {
+        return;
+    }
+    ttsl::SmallVector<uint32_t> extents;
+    const auto& shape_from =
+        bias_sharded && !product_sharded ? bias.distribution_shape() : product.distribution_shape();
+    for (size_t axis = 0; axis < shape_from.dims(); ++axis) {
+        extents.push_back(shape_from[axis]);
+        if (product_sharded && bias_sharded) {
+            extents.back() = std::max(extents.back(), bias.distribution_shape()[axis]);
+        }
+    }
+    ttsl::SmallVector<Placement> placements(extents.size(), Replicate{});
+    for (size_t axis = 0; axis < extents.size(); ++axis) {
+        const auto* product_shard = product_sharded ? std::get_if<Shard>(&product.placements()[axis]) : nullptr;
+        const auto* bias_shard = bias_sharded ? std::get_if<Shard>(&bias.placements()[axis]) : nullptr;
+        // Out of range only when it came from a fused bias of higher rank, whose own Shard then labels the axis.
+        const auto from_product =
+            product_shard != nullptr ? into_result(product_shard->dim, product_rank) : std::nullopt;
+        if (bias_shard != nullptr) {
+            const auto from_bias = into_result(bias_shard->dim, bias_rank);
+            if (!from_bias.has_value()) {
+                return;
+            }
+            // Same dim: keep the product's spelling.
+            const bool same = from_product.has_value() && normalized(*from_product) == normalized(*from_bias);
+            placements[axis] = Shard{same ? *from_product : *from_bias};
+        } else if (product_shard != nullptr) {
+            if (!from_product.has_value()) {
+                return;
+            }
+            placements[axis] = Shard{*from_product};
+        }
+    }
+    result.update_tensor_topology(tt::tt_metal::TensorTopology(
+        tt::tt_metal::distributed::MeshShape(extents), std::move(placements), result.tensor_topology().mesh_coords()));
 }
 
 // Torch-style batch broadcasting with a batched B: gives the lower-rank input leading size-1 dims (a view).
@@ -548,7 +623,9 @@ static ttnn::Tensor bound_matmul(
                 tensor, ttnn::Shape({batch, logical[-2], logical[-1]}), ttnn::Shape({batch, padded[-2], padded[-1]}));
         };
         const bool fold = output_tensor.logical_shape().rank() > 6 && !detail::is_input_batched(bias->logical_shape());
-        const Tensor before_add = output_tensor;
+        // A copy of the product's label: the add may write into a buffer that shares it.
+        const tt::tt_metal::TensorTopology product_topology = output_tensor.tensor_topology();
+        const int product_rank = static_cast<int>(output_tensor.logical_shape().rank());
         std::optional<Tensor> add_output_tensor = optional_output_tensor;
         Tensor add_bias = bias.value();
         if (fold) {
@@ -567,16 +644,15 @@ static ttnn::Tensor bound_matmul(
             optional_output_tensor.has_value() ? optional_output_tensor->memory_config()
                                                : output_tensor.memory_config(),
             add_output_tensor);
-        // A bias of higher rank than the product broadcasts it to the bias's rank, adding leading dims, but the add
-        // keeps the product's Shard dims as they are numbered. In a valid add the bias is laid out like the product
-        // along every mesh axis (or broadcasts), so the product's label, renumbered, is the result's.
-        const int rank_before_add = static_cast<int>(before_add.logical_shape().rank());
-        const int rank_after_add = static_cast<int>(output_tensor.logical_shape().rank());
-        if (!fold && rank_after_add > rank_before_add) {
-            detail::relabel_reshaped(
+        // The add's default label renumbers nothing and drops a repeated dim (see relabel_with_bias). The batch dims
+        // folded for a rank above 6 have no per-dim label to merge, so that case keeps it.
+        if (!fold) {
+            detail::relabel_with_bias(
                 output_tensor,
-                before_add,
-                detail::after_leading_dims_added(rank_before_add, rank_after_add - rank_before_add));
+                product_topology,
+                product_rank,
+                bias->tensor_topology(),
+                static_cast<int>(bias->logical_shape().rank()));
         }
     }
 
@@ -599,12 +675,18 @@ static ttnn::Tensor bound_matmul(
     } else if (bias.has_value()) {
         const Tensor unreshaped = output_tensor;
         output_tensor = ttnn::reshape(output_tensor, result_shape);
-        // A bias of higher rank than the product adds leading dims of size 1: a Shard counted from the front moves up.
+        // A bias of higher rank than the product adds leading dims of size 1. A fused bias's Shards are already in the
+        // product's label, numbered as the bias numbers its dims, so the label is merged from the product's and the
+        // bias's, not shifted (a post-processed bias already left the result at this rank).
         const auto& before = unreshaped.logical_shape();
         const int added = static_cast<int>(result_shape.rank()) - static_cast<int>(before.rank());
         if (added > 0 && std::equal(before.cbegin(), before.cend(), result_shape.cbegin() + added)) {
-            detail::relabel_reshaped(
-                output_tensor, unreshaped, detail::after_leading_dims_added(static_cast<int>(before.rank()), added));
+            detail::relabel_with_bias(
+                output_tensor,
+                unreshaped.tensor_topology(),
+                static_cast<int>(before.rank()),
+                bias->tensor_topology(),
+                static_cast<int>(bias->logical_shape().rank()));
         }
     }
 
