@@ -27,4 +27,8 @@ unset _xrun_here
 export EVAL_FORCE_SQLITE="${EVAL_FORCE_SQLITE:-1}"
 export EVAL_SQLITE_PATH="${EVAL_SQLITE_PATH:-$XRUN_DATA/evaldb/eval_runs.db}"
 export EVAL_RUNS_DIR="${EVAL_RUNS_DIR:-$XRUN_DATA/evalruns}"   # pass as: run_eval.py --base-dir "$EVAL_RUNS_DIR"
+# uv's Python on the shared filesystem: a venv made on the login node (create_venv.sh, run_eval's clones) links its
+# interpreter there, and /home is local to each machine, so a reserved node without that path cannot run the venv.
+export UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-$XRUN_DATA/uv/python}"
+export UV_PYTHON_BIN_DIR="${UV_PYTHON_BIN_DIR:-$XRUN_DATA/uv/bin}"  # else `uv python install` trips on ~/.local/bin
 mkdir -p "$XRUN_LOGS" "$(dirname "$EVAL_SQLITE_PATH")" "$EVAL_RUNS_DIR" 2>/dev/null || true

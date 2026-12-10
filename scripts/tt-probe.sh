@@ -301,7 +301,11 @@ if [[ $EXIT_CODE -ne 0 ]]; then
 fi
 
 # --- Reset device (hardware only) ---
-if [[ "$SIM_MODE" == false ]]; then
+if [[ "$SIM_MODE" == false ]] && declare -F tt_device_no_reset >/dev/null && tt_device_no_reset \
+        && [[ ! -s "$TRIAGE_LOG" && $EXIT_CODE -ne 124 && $EXIT_CODE -ne 137 ]]; then
+    rm -f "$DIRTY_FLAG"
+    echo "TT_PROBE: no reset on this machine (reset=none); clean run, chips released"
+elif [[ "$SIM_MODE" == false ]]; then
     echo "TT_PROBE: Resetting device..."
     if tt_device_reset; then
         sleep 2

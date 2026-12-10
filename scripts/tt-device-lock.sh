@@ -19,8 +19,11 @@
 # tt_device_lock_chips then LEASES one free region: it tries each region's chip locks without waiting, starting at a
 # pid-derived offset so concurrent runs spread out, keeps the first region whose chips are all free, and exports
 # that region's TT_VISIBLE_DEVICES and env (children inherit them and lease nothing). While every region is busy it
-# waits. TT_DEVICE_REGION=<name>[,<name>...] narrows the pool. A region marked reset=host (a Galaxy, whose boards
-# cannot be reset one by one) resets the whole host, after every other region's run has finished.
+# waits. TT_DEVICE_REGION=<name>[,<name>...] narrows the pool. A region marked reset=host (boards that only reset as
+# a whole host) resets the whole host, after every other region's run has finished. A region marked reset=none (a
+# Galaxy: no agent may reset it; recovery is the site's recover-hosts) is never reset: a clean run releases it as it
+# is, and a run that left it dirty (a hang) QUARANTINES it -- leasing skips it until it is recovered (its
+# /tmp/tt-device.dirty.<chips> flag removed), and fails once every region of the pool is quarantined.
 
 tt_device_lock_setup() {
     TT_DEVICE_LOCK_FILE="/tmp/tt-device.lock"
@@ -86,13 +89,24 @@ _tt_device_reset_pending() {
     [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null
 }
 
+# The dirty flag of chip list $1 (comma separated), as _tt_device_use_chips names it.
+_tt_device_dirty_flag_of() {
+    echo "/tmp/tt-device.dirty.$(tr ', ' '\n\n' <<< "$1" | grep . | sort -n -u | paste -sd-)"
+}
+
 _tt_device_lease_region() {
-    local n=${#TT_DEVICE_REGION_POOL[@]} start i name chips scope exports waited=0
+    local n=${#TT_DEVICE_REGION_POOL[@]} start i name chips scope exports waited=0 quarantined
     start=$(($$ % n))
     while :; do
+        quarantined=()
         if ! _tt_device_reset_pending; then
             for ((i = 0; i < n; i++)); do
                 IFS=$'\t' read -r name chips scope exports <<< "${TT_DEVICE_REGION_POOL[$(((start + i) % n))]}"
+                # reset=none: a dirty region was left by a hang and nothing here may reset it; skip it.
+                if [[ "$scope" == none && -e "$(_tt_device_dirty_flag_of "$chips")" ]]; then
+                    quarantined+=("$name")
+                    continue
+                fi
                 if _tt_device_try_chips ${chips//,/ }; then
                     eval "$exports"
                     _tt_device_use_chips "$chips"
@@ -103,7 +117,12 @@ _tt_device_lease_region() {
                 fi
             done
         fi
+        if ((${#quarantined[@]} == n)); then
+            echo "tt-device-lock: every region of ${TT_DEVICE_REGIONS} is quarantined after a hang (${quarantined[*]}); recover the machine (recover-hosts), then remove /tmp/tt-device.dirty.*" >&2
+            return 1
+        fi
         if ((waited % 60 == 0)); then
+            ((${#quarantined[@]})) && echo "tt-device-lock: quarantined after a hang, skipped: ${quarantined[*]}" >&2
             if _tt_device_reset_pending; then
                 echo "tt-device-lock: a region is resetting the host, waiting (${waited}s)" >&2
             else
@@ -149,7 +168,16 @@ tt_device_lock_chips() {
     done
 }
 
+# reset=none: this machine is never reset by an agent (tt_device_reset refuses; a clean run is released as it is).
+tt_device_no_reset() {
+    [[ "${TT_DEVICE_RESET_SCOPE:-boards}" == none ]]
+}
+
 tt_device_reset() {
+    if tt_device_no_reset; then
+        echo "tt-device-lock: region ${TT_DEVICE_REGION_NAME:-?} (chips ${TT_DEVICE_CHIPS[*]}): no agent reset on this machine (reset=none); it stays quarantined (${TT_DEVICE_DIRTY_FLAG}) until it is recovered (recover-hosts)" >&2
+        return 1
+    fi
     if [[ "${TT_DEVICE_RESET_SCOPE:-boards}" == host && "$TT_DEVICE_LOCK_MODE" == "-s" ]]; then
         # These boards only reset as a whole host: wait for every other split run to finish (they hold fd 9's
         # lock shared), reset everything, then share the host again.

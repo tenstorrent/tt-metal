@@ -29,7 +29,9 @@ Per region the leasing run exports:
                                   the regions file, else relative to the checkout root
     plus every "env" entry.
 reset: "boards" resets only the region's boards (tt-smi -r <ids>; LoudBox / QuietBox p150 cards). "host" means the
-boards cannot be reset one by one (a Galaxy): a reset waits until every other region is idle and resets the host.
+boards only reset as a whole: a reset waits until every other region is idle and resets the host. "none" (a Galaxy:
+agents must not reset it; recovery is the site's recover-hosts): never reset; a clean run releases the region as it
+is, and a hang quarantines it (leasing skips it while its dirty flag exists).
 
 Commands:
     tt_regions.py check <file>                   validate; print the regions
@@ -48,7 +50,7 @@ import shlex
 import sys
 from pathlib import Path
 
-RESET_SCOPES = ("boards", "host")
+RESET_SCOPES = ("boards", "host", "none")
 
 
 class RegionsError(Exception):
@@ -183,7 +185,11 @@ def cmd_gen(args):
 
     if args.fabric != "DISABLED":
         ttnn.set_fabric_config(getattr(ttnn.FabricConfig, args.fabric))
-    system_shape = tuple(ttnn.SystemMeshDescriptor().shape())
+    # Older ttnn builds expose the descriptor only under ttnn._ttnn.multi_device, and a MeshShape that is not
+    # iterable (the fused-CCL golden suites read it the same way: _ccl/topology.system_mesh_shape).
+    descriptor = getattr(ttnn, "SystemMeshDescriptor", None) or ttnn._ttnn.multi_device.SystemMeshDescriptor
+    shape = descriptor().shape()
+    system_shape = tuple(shape[i] for i in range(shape.dims()))
     mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(*system_shape))
     try:
         subs = [[int(d) for d in sm.get_device_ids()] for sm in mesh.create_submeshes(ttnn.MeshShape(rows, cols))]
@@ -192,8 +198,9 @@ def cmd_gen(args):
         if args.fabric != "DISABLED":
             ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
     n_devices = system_shape[0] * system_shape[1]
-    # A Galaxy's boards only reset as a whole (UMD cannot reset a subset of it); p150 cards reset one by one.
-    reset = args.reset or ("host" if n_devices > 8 else "boards")
+    # A Galaxy is never reset by an agent (only the site's recover-hosts recovers it; UMD cannot reset part of it):
+    # "none" quarantines a row that hung instead. p150 cards reset one by one.
+    reset = args.reset or ("none" if n_devices > 8 else "boards")
     doc = {
         "description": f"{len(subs)} x {rows}x{cols} carved from the {system_shape[0]}x{system_shape[1]} system mesh "
         f"of {os.uname().nodename} by scripts/tt_regions.py gen (device ids are per host: regenerate per machine)",
@@ -235,7 +242,7 @@ def main(argv=None):
         "--reset",
         default=None,
         choices=RESET_SCOPES,
-        help="default: host for more than 8 chips (a Galaxy), else boards",
+        help="default: none for more than 8 chips (a Galaxy: no agent reset), else boards",
     )
     g.add_argument("--prefix", default="r")
     g.add_argument("--out")

@@ -55,10 +55,13 @@ case "$CMD" in
     if [ "${XRUN_BUILDER:-node}" = node ]; then
       # Build on the reserved device node as a Slurm step (on-node), never on the login node. Its clang lacks a
       # matching ld.lld, so the gcc toolchain ($XRUN_TOOLCHAIN); jobs are capped (XRUN_NODE_JOBS, default 24) because
-      # the node's per-user process limit also covers the tests running there. ccache lives on the shared filesystem.
+      # the node's per-user process limit also covers the tests running there. ccache, CPM and TMPDIR are node-local.
       # The step holds this checkout's lock exclusively: tests of the same checkout wait for it, and it for them.
       echo "[xrun] building on the reserved node with ${XRUN_NODE_JOBS:-24} jobs ($XRUN_TOOLCHAIN)"
-      INNER="export XRUN_BYPASS=1 CMAKE_BUILD_PARALLEL_LEVEL=${XRUN_NODE_JOBS:-24} TMPDIR=$XRUN_DATA/tmp CCACHE_DIR=$XRUN_DATA/.ccache; mkdir -p \$TMPDIR \$CCACHE_DIR; nice -n 10 ./build_metal.sh --enable-ccache --toolchain-path $XRUN_TOOLCHAIN ${1+$(printf "%q " "$@")}"
+      # CMake's dependency fetch (CPM), compiler temp files and ccache stay on the node's local disk: on the
+      # shared filesystem the CPM fetch alone (many small git clones into <checkout>/.cpmcache) took over 50 min.
+      _NL="${XRUN_NODE_LOCAL:-/tmp/$USER}"
+      INNER="export XRUN_BYPASS=1 CMAKE_BUILD_PARALLEL_LEVEL=${XRUN_NODE_JOBS:-24} TMPDIR=$_NL/tmp CPM_SOURCE_CACHE=${XRUN_NODE_CPM_CACHE:-$_NL/cpmcache} CCACHE_DIR=${XRUN_NODE_CCACHE_DIR:-$_NL/ccache}; mkdir -p \$TMPDIR \$CPM_SOURCE_CACHE \$CCACHE_DIR; nice -n 10 ./build_metal.sh --enable-ccache --toolchain-path $XRUN_TOOLCHAIN ${1+$(printf "%q " "$@")}"
       export XRUN_REPO_LOCK=exclusive
       if [ $WAIT = 0 ]; then
         LOG="$XRUN_LOGS/node-build-$(date +%Y%m%d-%H%M%S)-$$.log"

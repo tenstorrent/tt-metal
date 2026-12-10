@@ -38,7 +38,7 @@ python3 scripts/tt_regions.py count "$TT_DEVICE_REGIONS"  # how many calls can r
 | `devices` | UMD chip ids, as `tt-smi -ls` lists them; exported as `TT_VISIBLE_DEVICES` |
 | `mesh_shape` | `[rows, cols]` the region opens as; exported as `TT_DEVICE_REGION_MESH_SHAPE` (`1x4`) |
 | `mesh_graph_desc` | exported as `TT_MESH_GRAPH_DESC_PATH` (absolute, else relative to the file, the cwd or the checkout). Needed: without it 4 chips auto-discover as a 2x2 with no ring |
-| `reset` | `boards`: a dirty region resets only its own boards (p150 cards). `host`: the boards only reset as a whole (Galaxy; UMD cannot reset a subset), so a dirty region waits until every other region's run has finished, then resets the host |
+| `reset` | `boards`: a dirty region resets only its own boards (p150 cards). `host`: the boards only reset as a whole, so a dirty region waits until every other region's run has finished, then resets the host. `none` (a Galaxy: agents must not reset it; recovery is the site's `recover-hosts`): never reset; a clean run releases the region as it is, and a run that left it dirty (a hang, a stuck Ethernet core, a killed test) **quarantines** it: leasing skips it while `/tmp/tt-device.dirty.<chips>` exists, and fails once every region is quarantined. After recovering the machine, remove the flags |
 | `env` | extra env for the region |
 
 Top-level `mesh_graph_desc` / `reset` / `env` are defaults; a region's own values win.
@@ -65,8 +65,11 @@ python3 scripts/tt_regions.py gen --shape 1x4 \
     --mesh-graph-desc scripts/regions/bh_1x4_ring.textproto --prefix row --out galaxy_rows_1x4.json
 ```
 
-It takes the whole-host device lock (waiting for running tests), opens the whole 8x4 torus, carves it with `create_submeshes(MeshShape(1, 4))` (the carving
-`models/demos/deepseek_v3_d_p/utils/gen_pipeline_binding.py` uses) and writes one region per row, `reset: host`.
+It takes the whole-host device lock (waiting for running tests), opens the whole 8x4 torus (a health check of all
+32 chips as well), carves it with `create_submeshes(MeshShape(1, 4))` (the carving
+`models/demos/deepseek_v3_d_p/utils/gen_pipeline_binding.py` uses) and writes one region per row, `reset: none`.
+`gen` only needs ttnn: before a tree is built on the node, an existing build works (e.g. a dev container's
+`docker exec <container> python3 scripts/tt_regions.py gen ...`; older ttnn builds are handled).
 
 ## How the lease works
 

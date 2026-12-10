@@ -865,7 +865,9 @@ fi
 
 # Clear the dirty flag, resetting first if the run left Ethernet cores stuck.
 _clear_dirty_flag() {
-    if [[ "$ETH_STUCK" == true ]]; then
+    if [[ "$ETH_STUCK" == true ]] && declare -F tt_device_no_reset >/dev/null && tt_device_no_reset; then
+        echo "SAFE_PYTEST: Active Ethernet cores stuck after the run; no reset on this machine (reset=none): region quarantined"
+    elif [[ "$ETH_STUCK" == true ]]; then
         echo "SAFE_PYTEST: Active Ethernet cores stuck after the run, resetting device..."
         if tt_device_reset; then
             sleep 2

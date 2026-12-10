@@ -62,7 +62,8 @@ that calls `xrun` when `xrun mode` says `login`, so the usual commands also work
 - `scripts/exabox/xrun build` (or plain `./build_metal.sh`) builds on the reserved device node as a Slurm step
   (`on-node`), with the gcc toolchain (`XRUN_TOOLCHAIN`; the node's clang has no matching `ld.lld`) and
   `XRUN_NODE_JOBS` (default 24) jobs, kept low because the node's per-user process limit also covers the tests there,
-  and ccache in `$XRUN_DATA/.ccache`. It takes the checkout lock exclusively: it waits for running tests of the same
+  and node-local caches (`/tmp/$USER/{ccache,cpmcache,tmp}`, `XRUN_NODE_LOCAL`): CMake's dependency fetch into a
+  checkout on the shared filesystem took over 50 minutes. It takes the checkout lock exclusively: it waits for running tests of the same
   checkout, and they wait for it. `xrun build --no-wait` runs it in the background with a log in `$XRUN_LOGS`.
 - `XRUN_BUILDER=buildnode` sends the build to a build node instead: `xrun build` (waits), or
   `scripts/exabox/build-metal` (prints a job id) and then `scripts/exabox/build-wait <jobid>` in the background
