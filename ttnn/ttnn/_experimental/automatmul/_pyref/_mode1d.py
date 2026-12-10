@@ -926,11 +926,10 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, act_cyc=0.0, tl=Non
 # With one request VC for every door a door column's four doors share one FIFO per (input, class): the column is one
 # server of 4 r, r = min(door, link payload / f_L) per bank (DESIGN 2.29: f_L the busiest response link's load in bank
 # streams). The block landing of a group = its last request through the column's queue + half the round trip.
-IL_DOOR_GBPS = 63.35  # one DRAM door, 1088 B packed reads, 16 readers saturating: 47.0-47.1 B/clk at 1.345 GHz, request
-#                       VC 0-3 and 2 KB alignment alike [M] IBW 267697 / 269155 (DRM 263451's 60.2 was its probe's pattern)
+# INT2 (DESIGN 2.32 / 2.33): the door rate, the door's accepted reads and the door column's head-of-line fraction are
+# _noc.CH_GBPS / _noc.DOOR_RD / _noc.door_hol_frac (one door model for the 1D il read and the 2D strip read)
 IL_RT = 437.0         # unloaded request round trip, cycles [M] DRM 263451
 IL_ISS0, IL_ISS = 108.0, 40.5  # the il reader's issue: per block, per request (cycles) [M] HRV job G
-IL_DOOR_RD = 8        # reads a door accepts (the light-stream latency below row 7: 72 = 8 + 4 x 16 queued) [M] NTP 266622
 IL_BUF = 16           # flits per router input VC buffer (one request = one flit) [B] ttsim / NTP 266622
 IL_DT = 8.0           # time step of the read's fluid (cycles), for reads up to IL_T_REF cycles; longer reads step
 IL_T_REF = 100000.0   # IL_DT x ceil(read bound / IL_T_REF) (numerics only: il_q27's read keeps 8; the 62080-column
@@ -1009,39 +1008,11 @@ def il_link_load(geo, Nt, pcn, w_tb, Kt):
     return max(load.values())
 
 
-IL_HOL_N = 20000  # requests of the head-of-line model's sequence (numerics: the fraction to ~1e-4)
-
-
-@lru_cache(maxsize=8)
-def il_hol_frac(k, cap=IL_DOOR_RD, n=IL_HOL_N):
-    """IBW (DESIGN.md 2.33, §4 IBW-1 round 5): a door column's requests leave its one request FIFO in order, each only when
-    its door holds fewer than `cap` accepted reads; the merged readers' door order is independent (a fixed LCG draws it).
-    Each door serves one read per slot. -> the fraction of the door rate each of k doors delivers (1 / 0.945 / 0.894 at
-    1 / 2 / 4 doors; measured 0.976 / 0.94 / 0.86-0.87 on il_q27's reader set, IBW 269155)."""
-    import collections
-    x = 1
-    busy = [0] * k
-    fins = [collections.deque() for _ in range(k)]
-    t = 0
-    for _ in range(n):
-        x = (1103515245 * x + 12345) & 0x7FFFFFFF
-        d = (x >> 16) % k
-        q = fins[d]
-        while q and q[0] <= t:
-            q.popleft()
-        while len(q) >= cap:
-            v = q.popleft()
-            t = v if v > t else t
-        st = t if t > busy[d] else busy[d]
-        busy[d] = st + 1
-        q.append(st + 1)
-    return n / (k * max(busy))
-
-
 def il_rate(geo, Nt, pcn, w_tb, Kt, f):
     """bytes per AICLK cycle per bank: min(the door behind its column's request FIFO (four doors a column: the
-    head-of-line fraction il_hol_frac(4)), the busiest response link's payload / f_L)"""
-    return min(IL_DOOR_GBPS / f * il_hol_frac(4), (w_tb / (w_tb // 64 + 1)) / il_link_load(geo, Nt, pcn, w_tb, Kt))
+    head-of-line fraction _noc.door_hol_frac(4)), the busiest response link's payload / f_L)"""
+    from . import _noc
+    return min(_noc.CH_GBPS / f * _noc.door_hol_frac(4), (w_tb / (w_tb // 64 + 1)) / il_link_load(geo, Nt, pcn, w_tb, Kt))
 
 
 @lru_cache(maxsize=1024)
@@ -1092,9 +1063,10 @@ def _il_groups(geo, Nt, pcn, w_tb, Kt, ibw):
 
 def il_coupled(geo, Nt, pcn, w_tb, Kt, ibw, R, gate_fn):
     """The read's fluid, block by block per group: arrivals (issue), the two door-column servers (4 R each: a queue of
-    C = IL_DOOR_RD x 4 + IL_BUF x hops below the first merge, filled by the merge rule), landings. gate_fn(g, k, land)
+    C = _noc.DOOR_RD x 4 + IL_BUF x hops below the first merge, filled by the merge rule), landings. gate_fn(g, k, land)
     -> the earliest start of group g's block k (None: not known yet). -> land[g][k] (cycles), the group keys."""
     import collections
+    from . import _noc
     keys, nrd, nreq, arr, sg, ph = _il_groups(geo, Nt, pcn, w_tb, Kt, ibw)
     G = len(keys)
     nb = Kt // ibw
@@ -1149,7 +1121,7 @@ def il_coupled(geo, Nt, pcn, w_tb, Kt, ibw, R, gate_fn):
             if not streams:
                 continue
             streams.sort(key=lambda e: ((yd - e[0][0]) % IL_GY, e[0][1]))
-            C_ = IL_DOOR_RD * 4 + IL_BUF * ((yd - streams[0][0][0]) % IL_GY)
+            C_ = _noc.DOOR_RD * 4 + IL_BUF * ((yd - streams[0][0][0]) % IL_GY)
             space = C_ - occ[s]
             if space <= 1e-12:
                 continue
