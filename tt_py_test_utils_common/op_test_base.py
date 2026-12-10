@@ -15,6 +15,7 @@ from tt_py_test_utils_common.utility_functions import comp_pcc
 import ttnn
 
 from tt_py_test_utils_common import nd_core_map
+from tt_py_test_utils_common.chip_identity import chip_identities
 
 
 class OpParameter:
@@ -378,8 +379,10 @@ class OpTestBase:
                 self.nd_core_translated[key] = None
         return self.nd_core_translated[key]
 
-    # Physical location of each device id, e.g. "UBB3 ASIC2 /dev/tenstorrent/17 0000:c2:00.0 board=0x47331831011",
-    # read from the cluster descriptor metal is already using (same source as tt-triage's T<tray>:N<asic> labels)
+    # Physical location of each device id, e.g. "UBB3 ASIC2 /dev/tenstorrent/17 0000:c2:00.0 board=0x47331831011
+    # tray_serial=T38S7TBA0080614002K asic_id=0x4caffe663b97a01c", read from the cluster descriptor metal is already
+    # using (same source as tt-triage's T<tray>:N<asic> labels); the tray serial from the BMC FRU (bmc_fru.read_fru).
+    # Never a "]": the ND summary line brackets it and the didt runner parses up to the first "]".
     def chip_locations(self):
         if self._chip_locations is None:
             self._chip_locations = {}
@@ -387,7 +390,8 @@ class OpTestBase:
                 import tt_umd
 
                 with open(ttnn.cluster.serialize_cluster_descriptor()) as f:
-                    cd = tt_umd.ClusterDescriptor.create_from_yaml_content(f.read())
+                    cluster_yaml = f.read()
+                cd = tt_umd.ClusterDescriptor.create_from_yaml_content(cluster_yaml)
                 pci, bdfs = cd.get_chips_with_mmio(), cd.get_chip_pci_bdfs()
                 for chip in cd.get_all_chips():
                     tray = cd.get_tray_id(chip)
@@ -399,6 +403,13 @@ class OpTestBase:
                     self._chip_locations[chip] = f"{where} board=0x{cd.get_board_id_for_chip(chip):x}"
             except Exception as e:
                 logger.warning(f"Chip location lookup failed, ND logs will show device ids only: {e}")
+                return self._chip_locations
+            ids, host_line = chip_identities(list(self._chip_locations), cluster_yaml)
+            logger.info(f"asic map: host {host_line}")
+            for chip, ident in ids.items():
+                extra = [f"tray_serial={ident['tray_serial']}" if ident.get("tray_serial") else None]
+                extra += [f"asic_id={ident['asic_id']}" if ident.get("asic_id") else None]
+                self._chip_locations[chip] = " ".join([self._chip_locations[chip]] + [e for e in extra if e])
         return self._chip_locations
 
     # End of run: location of every device in the test, then a short report per device with ND: where it is,
