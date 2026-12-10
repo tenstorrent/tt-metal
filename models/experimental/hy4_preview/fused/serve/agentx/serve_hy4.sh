@@ -25,9 +25,10 @@
 #      $HY4_HOST_ROOT/hy4/tools/hy4_family.sh, sourced with HY4_FAMILY=hy4; a variable it owns that the caller set to
 #      another value stops the start unless HY4_FAMILY_KEEP names it); LAYERS (78); MAX_POSITIONS (1048576); SHARED
 #      (the MoE layers whose routed experts exist once, read by both programs, as a comma list; default 1,..,45 at 78
-#      layers, none below 78); HEAD (bf16 | bfp8: the drafter's step head, default bf16); BLOCK_MAX (7); ACCEPT
-#      (dfly2_mid: the acceptance histogram the row rule's gains are of, the plugin's ACCEPT_HIST, until the board's
-#      acceptance by depth replaces it); GRID (512); PARK (1 | 0); OUT (default $HY4_HOST_ROOT/hy4/serve_runs/<log-name>/server); EXTRA_ENV ("HY4_A=1 HY4_B=2":
+#      layers, none below 78); HEAD (bf16 | bfp8: the drafter's step head, default bf16); BLOCK_MAX (7); PASS_BASE_MS
+#      (27.2) and PASS_ROW_MS (0.5: measured decode pass plane in the serving loop, ms); ACCEPT (hy4_s4: the acceptance
+#      histogram the row rule's gains are of, the plugin's ACCEPT_HIST); DFLY_D0_S (0.0031) and DFLY_STEP_S (0: draft
+#      section cost in the serving loop, s); GRID (512); PARK (1 | 0); OUT (default $HY4_HOST_ROOT/hy4/serve_runs/<log-name>/server); EXTRA_ENV ("HY4_A=1 HY4_B=2":
 #      switches set after the form's); HY4_KBUILD and HY4_PLUGIN (serve_engine_board.sh's and the plugin finder's).
 #      DRY=1: print the environment this script sets and the server's command, start nothing.
 #      Every other HY4_* variable of the caller's shell (a switch of the preview's form of record, r30.env's, ...)
@@ -94,12 +95,23 @@ ARGS=(
     --engine-arg "layers=$LAYERS" --engine-arg "max_positions=${MAX_POSITIONS:-1048576}" --engine-arg check_every=4096
     --engine-arg shard_tables=true --engine-arg pass_clock=true --engine-arg sync_before_read=false
     --engine-arg "prefill_grid=${GRID:-512}" --engine-arg spin_wait=true
+    # measured decode pass plane in the serving loop (ms): 25.2 ms + 0.50 ms/row on the board (official Hy4, 78
+    # layers, short contexts: logs/pf_b_s8_time_hy4_L78.log) plus ~2.0 ms serving-loop overhead
+    # (serve_runs/hy4_gpqa1/server/stats_final.json: 8x1 = 31.3 ms vs 29.2 ms in the test) -> 27.2 + 0.5 * rows
+    --engine-arg "pass_base_ms=${PASS_BASE_MS:-27.2}" --engine-arg "pass_row_ms=${PASS_ROW_MS:-0.5}"
 )
 [ -n "$SHARED" ] && ARGS+=(--engine-arg "shared_layers=[$SHARED]")
 if [ "$FORM" = dfly2 ]; then
     BLOCK_MAX=${BLOCK_MAX:-7}
+    # measured DFly2 acceptance and draft-section cost:
+    #   accept=hy4_s4     board acceptance by depth 1..6 on recorded AgentX requests (logs/wp9/b9_df9_L78_S4.json)
+    #   dfly_d0_s=0.0031  draft-section overhead in the serving loop (serve_runs/hy4_gpqa1/server/stats_final.json;
+    #                     2.25..3.60 ms in logs/pf_b_s8_time_hy4_L78.log)
+    #   dfly_step_s=0     the measured layouts do not separate a per-step slope; the whole section price is in dfly_d0_s
     ARGS+=(--engine-arg "dfly2=$HEAD" --engine-arg "block_max=$BLOCK_MAX"
-           --set dfly2=true --set "block_max=$BLOCK_MAX" --set block_rule=short --set "accept=${ACCEPT:-dfly2_mid}")
+           --set dfly2=true --set "block_max=$BLOCK_MAX" --set block_rule=short
+           --set "accept=${ACCEPT:-hy4_s4}"
+           --set "dfly_d0_s=${DFLY_D0_S:-0.0031}" --set "dfly_step_s=${DFLY_STEP_S:-0}")
 else
     ARGS+=(--set block_max=1)
 fi

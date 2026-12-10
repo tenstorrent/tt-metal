@@ -294,7 +294,7 @@ export HY4_DM_SPLIT=tp8g4 PREFILL_TTNN_CACHE=$HY4_HOST_ROOT/prefill-cache-hy4
 unset HY4_MTP_STREAMS HY4_MTP_SHARED_STREAMS HY4_MTP_TABLE_DIR HY4_MLP2_PRE HY4_MLP2_PRE_TABLE
 """
 HY4_CALLERS = CALLERS + ("FORM", "HEAD", "LAYERS", "SHARED", "BLOCK_MAX", "MAX_POSITIONS", "ACCEPT", "HY4_FAMILY")
-HY4_CALLERS += ("HY4_HF_MODEL", "HY4_FAMILY_KEEP")
+HY4_CALLERS += ("HY4_HF_MODEL", "HY4_FAMILY_KEEP", "PASS_BASE_MS", "PASS_ROW_MS", "DFLY_D0_S", "DFLY_STEP_S")
 
 
 def dry_hy4(tmp_path, more=(), **env):
@@ -342,13 +342,25 @@ def test_the_hy4_serve_script(tmp_path):
     assert cmd[0].endswith("/serve_engine_board.sh") and cmd[1:3] == ["hy4_test", "18998"]
     assert "draft_steps" not in engine and engine["dfly2"] == "bf16" and engine["block_max"] == "7"
     assert engine["layers"] == "78" and engine["max_positions"] == "1048576"
+    assert engine["pass_base_ms"] == "27.2" and engine["pass_row_ms"] == "0.5"
     assert engine["shared_layers"] == "[" + ",".join(str(n) for n in range(1, 46)) + "]"
     assert (cfg["dfly2"], cfg["block_max"], cfg["block_rule"], cfg["policy"]) == ("true", "7", "short", "guard")
-    assert cfg["accept"] == "dfly2_mid"
+    assert (cfg["accept"], cfg["dfly_d0_s"], cfg["dfly_step_s"]) == ("hy4_s4", "0.0031", "0")
     assert dict(pairs_of(cmd))["--out"] == f"{tmp_path}/hy4/serve_runs/hy4_test/server"
+    _, _, ov_engine, ov_cfg = dry_hy4(
+        tmp_path,
+        PASS_BASE_MS="25.2",
+        PASS_ROW_MS="0.501",
+        ACCEPT="hy4_s123",
+        DFLY_D0_S="0.0023",
+        DFLY_STEP_S="0.00035",
+    )
+    assert (ov_engine["pass_base_ms"], ov_engine["pass_row_ms"]) == ("25.2", "0.501")
+    assert (ov_cfg["accept"], ov_cfg["dfly_d0_s"], ov_cfg["dfly_step_s"]) == ("hy4_s123", "0.0023", "0.00035")
     envs, cmd, engine, cfg = dry_hy4(tmp_path, FORM="plain", LAYERS="6", HEAD="bfp8")
     assert "HY4_DM_WALK" not in envs and not {"dfly2", "block_max", "draft_steps", "shared_layers"} & set(engine)
-    assert engine["layers"] == "6" and cfg["block_max"] == "1" and "dfly2" not in cfg
+    assert engine["layers"] == "6" and (engine["pass_base_ms"], engine["pass_row_ms"]) == ("27.2", "0.5")
+    assert cfg["block_max"] == "1" and not {"dfly2", "accept", "dfly_d0_s", "dfly_step_s"} & set(cfg)
     _, cmd, engine, _ = dry_hy4(tmp_path, more=("--engine-arg", "layers=6"), LAYERS="6", HEAD="bfp8", SHARED="1,2")
     assert engine["dfly2"] == "bfp8" and engine["shared_layers"] == "[1,2]" and cmd[-2:] == ["--engine-arg", "layers=6"]
 

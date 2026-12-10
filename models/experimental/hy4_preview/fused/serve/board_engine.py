@@ -18,6 +18,7 @@ loop's modules stay importable without it).
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from typing import Sequence
@@ -53,10 +54,31 @@ def serving_loop_revision() -> str:
     return f"vllm_tt_plugin from {src} at commit {commit}{'+ (uncommitted changes in src)' if dirty else ''}"
 
 
+def _pass_plane(pass_base_ms, pass_row_ms) -> tuple[float, float] | None:
+    """Validate optional measured pass-time plane (ms) and return (base_s, row_s), or None when neither is given."""
+    if pass_base_ms is None and pass_row_ms is None:
+        return None
+    assert pass_base_ms is not None and pass_row_ms is not None, (
+        f"pass_base_ms and pass_row_ms must both be given or neither "
+        f"(pass_base_ms={pass_base_ms!r}, pass_row_ms={pass_row_ms!r})"
+    )
+    assert not isinstance(pass_base_ms, bool) and not isinstance(pass_row_ms, bool), (
+        f"pass_base_ms and pass_row_ms must be numbers " f"(pass_base_ms={pass_base_ms!r}, pass_row_ms={pass_row_ms!r})"
+    )
+    base_s, row_s = float(pass_base_ms) / 1e3, float(pass_row_ms) / 1e3
+    assert math.isfinite(base_s) and math.isfinite(row_s) and base_s > 0.0 and row_s >= 0.0, (
+        f"pass_base_ms must be finite > 0 and pass_row_ms finite >= 0 "
+        f"(pass_base_ms={pass_base_ms!r}, pass_row_ms={pass_row_ms!r})"
+    )
+    return (base_s, row_s)
+
+
 class BoardEngine:
-    def __init__(self, model, clock=None):
+    def __init__(self, model, clock=None, pass_base_ms=None, pass_row_ms=None):
         """model: a PrefillDecodeModel in the workbench + pool form. clock: the host calls of a decode pass timed
-        one by one (pass_clock.PassClock, shown by /stats as ``pass_clock``); None: HY4_PASS_CLOCK=1."""
+        one by one (pass_clock.PassClock, shown by /stats as ``pass_clock``); None: HY4_PASS_CLOCK=1.
+        pass_base_ms, pass_row_ms: optional measured decode pass plane (ms), T(rows) = pass_base_ms + pass_row_ms * rows
+        (both given or neither; neither uses ServeConfig's calibrated pass_rows curve)."""
         assert getattr(model, "pooled", False), "PrefillDecodeModel(pool_frames=): the workbench + pool form"
         # a decode model with a FOREIGN latent eps (DecodeModel(latent_eps=) other than its checkpoint's: a bare
         # model for the eps-site tests) serves nothing (hy4_backbone_decode_spec.md 3.3); PrefillDecodeModel refuses
@@ -92,6 +114,7 @@ class BoardEngine:
         self.rows_in_passes = 0
         self.block_rows, self.accepted = {}, {}  # blocks by their rows; by (drafts, drafts accepted)
         self._cost = None
+        self._pass_plane = _pass_plane(pass_base_ms, pass_row_ms)
         # PROBES (probe_every > 0; POST /admin/model?probe_every=N[&probe_replays=R]): behind every Nth pass of
         # blocks the SAME pass again R times back to back behind one synchronize (DecodeModel.time_pass: the same
         # rows, tokens and positions; idempotent), next to what the host waited for that pass in the loop: the
@@ -158,6 +181,9 @@ class BoardEngine:
         clock = kwargs.pop("pass_clock", None)
         sync = kwargs.pop("sync_before_read", None)  # (DecodeModel.sync_before_read: the wait releases the lock)
         spin = kwargs.pop("spin_wait", None)  # (serve/spin_wait.py: the host busy for most of a pass's wait)
+        pass_base_ms = kwargs.pop("pass_base_ms", None)
+        pass_row_ms = kwargs.pop("pass_row_ms", None)
+        _pass_plane(pass_base_ms, pass_row_ms)  # (validate before the model is built: both given or neither)
         # (WP8: dfly2="bf16" | "bfp8": the DFly2 drafter on the device with that step head; it SERVES: the drafter's
         # stamp must be the Hy4 configuration unless dfly2_mechanical (the preview backbone with Hy4's drafter: the
         # lead's board tests); block_max: the widest block the loop may ask for)
@@ -178,7 +204,7 @@ class BoardEngine:
                 WT.refuse_mechanical(drafter._want())
             kwargs.update(dfly=True, drafter=drafter, attach_drafter="bfp8" if dfly2 == "bfp8" else "bf16")
             kwargs.setdefault("shard_tables", True)
-        engine = cls(build(**kwargs), clock=clock)
+        engine = cls(build(**kwargs), clock=clock, pass_base_ms=pass_base_ms, pass_row_ms=pass_row_ms)
         # (what the engine serves, as the decode model names it: form, RoPE pairing, latent eps, slots, checkpoint)
         print(f"HY4_BE the model: {getattr(getattr(engine.model, 'dm', None), 'stamp', None)}", flush=True)
         if block_max is not None:
@@ -459,8 +485,13 @@ class BoardEngine:
         )
 
     def pass_cost(self, live_rows: int) -> float:
-        """Seconds of a pass with that many rows in use: the measured pass by its live rows (serve/config.py: the
-        8-row program's MLP half by live rows, the rest of the loop's pass), what the scheduler weighs a row against."""
+        """Seconds of a pass with that many rows in use: when ``pass_base_ms`` and ``pass_row_ms`` were given, the
+        measured plane ``(pass_base_ms + pass_row_ms * live_rows) / 1e3``; otherwise the calibrated pass by live rows
+        (serve/config.py: the 8-row program's MLP half by live rows, the rest of the loop's pass), what the scheduler
+        weighs a row against."""
+        if self._pass_plane is not None:
+            base_s, row_s = self._pass_plane
+            return base_s + row_s * live_rows
         from models.experimental.hy4_preview.fused.serve.config import ServeConfig
 
         if self._cost is None:
