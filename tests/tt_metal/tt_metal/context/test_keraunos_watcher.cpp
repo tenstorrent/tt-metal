@@ -16,8 +16,8 @@
 #include "llrt/sanitize_noc_host.hpp"
 #include "dev_mem_map.h"
 #include "mimir_contract.hpp"
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 
 namespace tt::tt_metal {
 namespace {
