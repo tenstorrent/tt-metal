@@ -1003,13 +1003,21 @@ FabricEriscDatamoverBuilder::FabricEriscDatamoverBuilder(
     this->receiver_channel_to_downstream_adapter =
         std::make_shared<tt::tt_fabric::StaticSizedChannelConnectionWriterAdapter>(
             fabric_context.get_builder_context(), *static_allocator, config.topology, direction);
-    // Worker channels need their buffer-index-counter L1 address set so the EDM kernel can reset it on each launch.
-    // Channel 0 is always a worker. VC2 is also a worker channel when active.
+    // Worker channels need their buffer-index-counter L1 address set so the EDM kernel can reset it on each launch,
+    // and an inter-domain router after each reconnect (restart_worker_channels). Channel 0 is always a worker. VC2 is
+    // also a worker channel when active, and so is the host_rdma channel (VC0's last) when built: without its address
+    // the router resets address 0 instead, and a producer that connects after a reconnect resumes at its old slot
+    // while the router starts again at the first.
     downstream_vcs_sender_channel_buffer_index_semaphore_id[0] = sender_channels_buffer_index_semaphore_id[0];
     if (sender_counts[2] > 0) {
         size_t vc2_flat = sender_counts[0] + sender_counts[1];
         downstream_vcs_sender_channel_buffer_index_semaphore_id[vc2_flat] =
             sender_channels_buffer_index_semaphore_id[vc2_flat];
+    }
+    if (fabric_context.get_builder_context().requires_host_rdma() && sender_counts[0] > 0) {
+        const size_t host_rdma_channel = sender_counts[0] - 1;
+        downstream_vcs_sender_channel_buffer_index_semaphore_id[host_rdma_channel] =
+            sender_channels_buffer_index_semaphore_id[host_rdma_channel];
     }
 
     // Add this log right at the beginning of the constructor body
