@@ -46,6 +46,12 @@ ACCEPTED(vec_call {VecFunction::Exp, vec_modifiers {.region = VecRegion::LeftFac
 ACCEPTED(vec_call {VecFunction::Exp, vec_modifiers {.thread = Thread::Pack, .accuracy = Bf16}});
 ACCEPTED(vec_call {VecFunction::Silu, vec_modifiers {.accuracy = Bf16}});
 ACCEPTED(vec_call {VecFunction::Silu, vec_modifiers {.region = VecRegion::LeftFaces, .accuracy = Bf16}});
+// U14b (P2-EX3a): softplus, Exact, every per-face region, either thread.
+ACCEPTED(vec_call {VecFunction::Softplus, vec_modifiers {.accuracy = Bf16}});
+ACCEPTED(vec_call {VecFunction::Softplus, vec_modifiers {.region = VecRegion::LeftFaces, .accuracy = Bf16}});
+ACCEPTED(vec_call {VecFunction::Softplus, vec_modifiers {.region = VecRegion::TopFaces, .accuracy = Bf16}});
+ACCEPTED(vec_call {VecFunction::Softplus, vec_modifiers {.thread = Thread::Pack, .accuracy = Bf16}});
+REFUSED(vec_call {VecFunction::Softplus, vec_modifiers {.region = VecRegion::LeftFacesEvenColumns, .accuracy = Bf16}});
 // Not exp's half-face body, not another form, not another function.
 REFUSED(vec_call {VecFunction::Exp, vec_modifiers {.region = VecRegion::LeftFacesEvenColumns, .accuracy = Bf16}});
 REFUSED(vec_call {VecFunction::Exp, vec_modifiers {.form = VecForm::Polynomial, .region = VecRegion::LeftFacesEvenColumns, .accuracy = Bf16}});
@@ -58,6 +64,7 @@ static_assert(d24.format == DataFormat::Float16_b, "a 16-bit Dest holds Float16_
 // A 16-bit Dest already runs the bf16 arithmetic: Bf16 is refused there, as it would name nothing.
 REFUSED(vec_call {VecFunction::Exp, vec_modifiers {.accuracy = Bf16}});
 REFUSED(vec_call {VecFunction::Silu, vec_modifiers {.accuracy = Bf16}});
+REFUSED(vec_call {VecFunction::Softplus, vec_modifiers {.accuracy = Bf16}});
 #endif
 
 #if EXPECT_FAIL
