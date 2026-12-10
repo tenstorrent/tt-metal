@@ -260,7 +260,9 @@ class TtPrefillRuntime:
         #                       captured callback reads them.
         self._controller = None
         self._trace_input = None
+        self._trace_packed_input = None
         self._input_is_caller_filled = False
+        self._packed_input_is_caller_filled = False
         self._mtp_is_caller_filled = False
         self._extras_are_caller_filled = False
         self._trace_metadata = None
@@ -939,7 +941,8 @@ class TtPrefillRuntime:
         """Hand the traced forward's input buffer to the caller, which then fills it directly.
         None when this runtime is not tracing, or keeps no single buffer for the whole input."""
         if self.config.dflash_enabled and not self.config.is_first_rank:
-            return None
+            self._packed_input_is_caller_filled = self._trace_packed_input is not None
+            return self._trace_packed_input
         self._input_is_caller_filled = self._trace_input is not None
         return self._trace_input
 
@@ -1369,7 +1372,8 @@ class TtPrefillRuntime:
         model_input = input_tensor
         if self.config.dflash_enabled and not self.config.is_first_rank:
             model_input, partial = self._unpack_activation(input_tensor)
-            ttnn.deallocate(input_tensor)
+            if not (self._packed_input_is_caller_filled and _same_buffer(input_tensor, self._trace_packed_input)):
+                ttnn.deallocate(input_tensor)
             ttnn.copy(partial, self._trace_partial_in)
             ttnn.deallocate(partial)
         if not self._input_is_caller_filled:
@@ -1683,6 +1687,7 @@ class TtPrefillRuntime:
         self._trace_input = self._packed_warm_input([empty] * n)
         self._trace_indices_in = self.make_placeholder_indices() if self.receives_indexer_indices else None
         self._input_is_caller_filled = False
+        self._packed_input_is_caller_filled = False
         self._mtp_is_caller_filled = False
         warm_blocks = [torch.zeros(cfg.sp_factor, self._num_mtp_tokens(), dtype=torch.int64)] * n
         mtp_first = bool(cfg.mtp_levels) and cfg.is_first_rank
@@ -1863,10 +1868,12 @@ class TtPrefillRuntime:
         capture_trace() later, once any ack/completion callback is registered. Called once from compile()."""
         chunk = self.config.chunk_size
         if self.config.dflash_enabled and not self.config.is_first_rank:
+            self._trace_packed_input = self.make_placeholder_activation(dflash_packed=True)
             self._trace_input = self.make_placeholder_activation(dflash_packed=False)
             # The capture reads the upstream partial here.
             self._trace_partial_in = self._make_partial_placeholder()
         else:
+            self._trace_packed_input = None
             self._trace_input = self.make_chunk_input([0] * chunk)
             if self.config.dflash_enabled and self._first_rank_past_layer_0():
                 # Capacity probes only (the runner's PREFILL_PP_LAYER_OFFSET): no upstream rank sends a drafter
@@ -1889,6 +1896,7 @@ class TtPrefillRuntime:
             )
         self._trace_indices_in = self.make_placeholder_indices() if self.receives_indexer_indices else None
         self._input_is_caller_filled = False
+        self._packed_input_is_caller_filled = False
         self._mtp_is_caller_filled = False
         self._extras_are_caller_filled = False
         # Per-element metadata: (slot_id, actual_start, actual_end), seeded for chunk 0.

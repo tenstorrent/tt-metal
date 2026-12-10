@@ -259,3 +259,58 @@ def test_load_state_dict_keeps_mla_subset_and_renames_context_norm(tmp_path):
         *(f"layers.{i}.self_attn.{n}.weight" for i in range(2) for n in ("kv_a_proj_with_mqa", "kv_a_layernorm")),
     }
     assert set(load_drafter_state_dict(str(tmp_path), build_kv_tail=False, attention_mode="mla")) == {"fc.weight"}
+
+
+def test_dflash_non_first_rank_claims_persistent_packed_input(monkeypatch):
+    """Non-first traced DFlash ranks must expose a persistent packed input buffer so row-block D2D
+    boundaries (sc4_rr) drain into a single whole-mesh buffer and _stage_trace_inputs preserves it."""
+    import models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime as rt_mod
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+
+    class _FakeTensor:
+        def __init__(self, addr):
+            self._addr = addr
+
+        def is_allocated(self):
+            return True
+
+        def buffer_address(self):
+            return self._addr
+
+    copied, deallocated = [], []
+    monkeypatch.setattr(rt_mod.ttnn, "copy", lambda src, dst: copied.append((src, dst)))
+    monkeypatch.setattr(rt_mod.ttnn, "deallocate", lambda t: deallocated.append(t))
+
+    packed_buf = _FakeTensor(1001)
+    hidden_buf = _FakeTensor(1002)
+    partial_buf = _FakeTensor(1003)
+    sliced_hidden, sliced_partial = _FakeTensor(2001), _FakeTensor(2002)
+
+    rt = TtPrefillRuntime.__new__(TtPrefillRuntime)
+    rt.config = SimpleNamespace(dflash_enabled=True, is_first_rank=False, mtp_levels=0)
+    rt._trace_packed_input = packed_buf
+    rt._trace_input = hidden_buf
+    rt._trace_partial_in = partial_buf
+    rt._input_is_caller_filled = False
+    rt._packed_input_is_caller_filled = False
+    rt._metadata_staged = True
+    rt._unpack_activation = lambda t: (sliced_hidden, sliced_partial)
+
+    claimed = rt.claim_persistent_input()
+    assert claimed is packed_buf
+    assert rt._packed_input_is_caller_filled is True
+    assert rt._input_is_caller_filled is False
+
+    # Replaying with the claimed buffer preserves it while still unpacking + staging both halves.
+    rt._stage_trace_inputs(packed_buf, metadata_msg=None)
+    assert packed_buf not in deallocated
+    assert (sliced_partial, partial_buf) in copied
+    assert (sliced_hidden, hidden_buf) in copied
+    assert sliced_partial in deallocated and sliced_hidden in deallocated
+
+    # Passing a non-persistent packed tensor still deallocates it after unpacking.
+    deallocated.clear()
+    rt._metadata_staged = True
+    transient = _FakeTensor(9999)
+    rt._stage_trace_inputs(transient, metadata_msg=None)
+    assert transient in deallocated

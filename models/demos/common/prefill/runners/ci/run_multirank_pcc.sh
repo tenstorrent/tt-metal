@@ -884,7 +884,7 @@ if not dflash:
 PY
   "${MPIRUN}" -np 1 --host "${HOSTS%%,*}" --bind-to none --tag-output --allow-run-as-root \
     -x PATH -x LD_LIBRARY_PATH \
-    bash -lc "cd '${TT_METAL_HOME}'; export PYTHONPATH='${TT_METAL_HOME}'; exec python3 '${CHECK_PY}' '${TABLE_PATH}'"
+    bash -lc "cd '${TT_METAL_HOME}'; export PYTHONPATH=${CHILD_PYTHONPATH}; exec python3 '${CHECK_PY}' '${TABLE_PATH}'"
 fi
 
 if [ -f "${CRASH_FLAG}" ]; then
