@@ -172,10 +172,11 @@ struct SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::Tti>
                  K,
                  Layout::sfpmem,
                  sfpi::SFPSTORE_ADDR_MODE_NOINC,
-                 (K == N - 1) ? 1 : 0 /*done*/,
+                 0 /*done*/,
                  srcs_addr(Layout::out + static_cast<int>(K)))),
              ...);
         }(std::make_index_sequence<N>{});
+        TTI_SFPNOP(1 /*srcs_wr_done*/, 0 /*srcs_rd_done*/, 0 /*dest_done*/);  // hands the SrcS write bank to the packer
     }
 };
 
