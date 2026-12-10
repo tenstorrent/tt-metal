@@ -11,7 +11,7 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/layernorm.h"
 #include "api/compute/tile_move_copy.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
@@ -74,16 +74,14 @@ void kernel_main() {
     constexpr uint32_t cb_x2 = cb_x;  // x^2
 
 #ifdef FUSE_PRE_ADD
-    CircularBuffer cb_in_obj(cb_in);
     DataflowBuffer cb_in0_obj(cb_in0);
     DataflowBuffer cb_in1_obj(cb_in1);
 #endif
-    DataflowBuffer cb_in_dfb(cb_in);  // chain-side handle for the same buffer
-    CircularBuffer cb_x2_obj(cb_x2);
-    DataflowBuffer cb_x2_dfb(cb_x2);  // chain-side handle for the same buffer
-    CircularBuffer cb_scaler_obj(cb_scaler);
-    CircularBuffer cb_ex_partial2_obj(cb_ex_partial2);
-    CircularBuffer cb_signaling(signaling_cb);
+    DataflowBuffer cb_in_obj(cb_in);
+    DataflowBuffer cb_x2_obj(cb_x2);
+    DataflowBuffer cb_scaler_obj(cb_scaler);
+    DataflowBuffer cb_ex_partial2_obj(cb_ex_partial2);
+    DataflowBuffer cb_signaling(signaling_cb);
     std::optional<DataflowBufferAnyPattern> cb_ex_external2_obj;
     std::optional<DataflowBufferAnyPattern> cb_scaler_global_obj;
     std::optional<DataflowBufferAnyPattern> cb_to_allgather_writer_obj;
@@ -112,7 +110,7 @@ void kernel_main() {
         ckl::input(cb_in0, ckl::WaitPolicy::None, ckl::PopPolicy::None, ckl::InputTileMapping::Block),
         ckl::input(cb_in1, ckl::WaitPolicy::None, ckl::PopPolicy::None, ckl::InputTileMapping::Block),
         ckl::output(cb_in, ckl::ReservePolicy::Upfront, ckl::PushPolicy::AtEnd)>(
-        ckl::IterationShape::tiles(num_tiles_per_block).block_size(subblock_w), cb_in0_obj, cb_in1_obj, cb_in_dfb);
+        ckl::IterationShape::tiles(num_tiles_per_block).block_size(subblock_w), cb_in0_obj, cb_in1_obj, cb_in_obj);
     index_h_offset += block_w;
     cb_in_obj.wait_front(num_tiles_per_block);
     pack_reconfig_data_format(cb_in, cb_x2);
@@ -126,7 +124,7 @@ void kernel_main() {
     ckl::square<
         ckl::input(cb_in, ckl::WaitPolicy::None, ckl::PopPolicy::None, ckl::InputTileMapping::Block),
         ckl::output(cb_x2, ckl::ReservePolicy::Upfront, ckl::PushPolicy::AtEnd, ckl::DataFormatReconfig::Disabled)>(
-        ckl::IterationShape::tiles(num_tiles_per_block).block_size(subblock_w), cb_in_dfb, cb_x2_dfb);
+        ckl::IterationShape::tiles(num_tiles_per_block).block_size(subblock_w), cb_in_obj, cb_x2_obj);
 
     // E(x^2)
     reconfig_data_format(cb_scaler, cb_x2);
@@ -157,7 +155,6 @@ void kernel_main() {
 
     // global reduce, cb_ex <-- cb_ex_external2, cb_ex_partial2
     if constexpr (is_allgather_worker) {
-        CircularBuffer cb_stats_obj(cb_stats);
         const uint32_t num_tiles_per_allgather_worker = get_arg_val<uint32_t>(1);
         const bool use_two_stage_reduce = get_arg_val<uint32_t>(2) == 1;
         const bool is_second_stage_reader = get_arg_val<uint32_t>(3) == 1;

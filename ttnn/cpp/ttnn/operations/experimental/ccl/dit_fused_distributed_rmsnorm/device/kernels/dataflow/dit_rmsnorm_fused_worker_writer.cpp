@@ -29,7 +29,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "api/dataflow/endpoints.h"
 #include "api/tensor/noc_traits.h"
@@ -103,11 +103,12 @@ void kernel_main() {
 
     Noc noc;
     DataflowBuffer sum_dfb(w_sum_cb), avg_dfb(w_avg_cb);
+    DataflowBuffer eps_dfb(w_eps_cb), transmat_dfb(w_transmat_cb);
 
-    CircularBuffer cb_packet(packet_cb);
-    CircularBuffer cb_output(output_cb);
-    CircularBuffer cb_stats_local(stats_transposed_local_cb);
-    CircularBuffer cb_stats_gathered(stats_transposed_gathered_cb);
+    DataflowBuffer cb_packet(packet_cb);
+    DataflowBuffer cb_output(output_cb);
+    DataflowBuffer cb_stats_local(stats_transposed_local_cb);
+    DataflowBuffer cb_stats_gathered(stats_transposed_gathered_cb);
 
     // Grid-uniform: my own packet_cb base == the forwarder's packet base, and both
     // semaphores resolve to the same L1 offset on me and on the forwarder.
@@ -131,7 +132,7 @@ void kernel_main() {
         w_transmat_cb,
         w_reduce_factor,
         static_cast<bool>(w_fuse_rope)>(
-        sum_dfb, avg_dfb, w_eps_bits, TensorAccessor(w_transmat_args, transformation_mat_addr));
+        sum_dfb, avg_dfb, eps_dfb, transmat_dfb, w_eps_bits, TensorAccessor(w_transmat_args, transformation_mat_addr));
 
     uint32_t go_target = 0;
     for (uint32_t tile_row = tile_row_start; tile_row < tile_row_end; tile_row++) {
