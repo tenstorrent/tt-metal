@@ -4,6 +4,7 @@
 #include "indexer_fused.hpp"
 
 #include <algorithm>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -35,7 +36,7 @@ constexpr const char* kRopeKeys[] = {"cos_matrix", "sin_matrix", "trans_matrix"}
 
 struct Resolved {
     IndexerFusedParams params;
-    const planner::Plan* plan = nullptr;
+    std::shared_ptr<const planner::Plan> plan;
     tt::tt_metal::distributed::MeshDevice* mesh = nullptr;
     std::optional<Tensor> cos, sin, trans;
 };
@@ -214,7 +215,7 @@ planner::Blocking blocking_for(
     const planner::PlanInputs& in,
     uint32_t mesh_id,
     std::optional<uint32_t> row_blocks) {
-    static ttsl::Indestructible<std::map<std::vector<uint32_t>, planner::Blocking>> cache;
+    static ttsl::Indestructible<planner::LruCache<planner::Blocking>> cache(planner::kCacheCapacity);
     static std::mutex lock;
     const std::vector<uint32_t> key{
         mesh_id,
@@ -240,11 +241,11 @@ planner::Blocking blocking_for(
     const uint64_t free_l1 = l1_top > l1_base ? l1_top - l1_base : 0;
     const std::lock_guard guard(lock);
     auto& map = cache.get();
-    if (const auto it = map.find(key); it != map.end() && planner::blocking_fits(in, it->second, free_l1)) {
-        return it->second;
+    if (const planner::Blocking* hit = map.find(key); hit != nullptr && planner::blocking_fits(in, *hit, free_l1)) {
+        return *hit;
     }
     const planner::Blocking b = planner::solve_blocking(in, free_l1, row_blocks);
-    map.insert_or_assign(key, b);
+    map.insert(key, b);
     return b;
 }
 
@@ -505,7 +506,7 @@ Resolved resolve(
     r.params.rope_rows = blocking.rope_rows;
     r.params.depth_wp = blocking.depth_wp;
     r.params.row_blocks = blocking.row_blocks;
-    r.plan = &planner::plan_for(inputs, blocking);
+    r.plan = planner::plan_for(inputs, blocking);
     if (!rope) {
         refuse_unless(
             planner::largest_divisor_le(r.plan->C, planner::kQSubblockDestLimit) == r.plan->C,

@@ -202,7 +202,7 @@ planner::PlanInputs plan_inputs_of(
     };
 }
 
-const planner::Plan& plan_of(const IndexerFusedParams& attrs, const IndexerFusedInputs& tensors) {
+std::shared_ptr<const planner::Plan> plan_of(const IndexerFusedParams& attrs, const IndexerFusedInputs& tensors) {
     return planner::plan_for(
         plan_inputs_of(
             attrs,

@@ -161,7 +161,8 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
     TT_FATAL(mesh_dispatch_coordinate.has_value(), "indexer_fused: one program per mesh coordinate");
     const ttnn::MeshCoordinate& coord = *mesh_dispatch_coordinate;
 
-    const pl::Plan& plan = plan_of(attrs, tensors);
+    const auto plan_held = plan_of(attrs, tensors);
+    const pl::Plan& plan = *plan_held;
     auto* mesh = tensors.hidden_states.device();
 
     const Tensor& hidden = tensors.hidden_states;
@@ -812,7 +813,8 @@ void IndexerFusedProgramFactory::override_runtime_arguments(
     // num_layers and the positions (their tensors' addresses, or in scalar mode their values: a value left unwritten
     // here would write the next call's rows at the last call's positions). Every slot below holds what the miss or the
     // last hit wrote, so a call whose values all equal them writes nothing.
-    const pl::Plan& plan = plan_of(attrs, tensors);
+    const auto plan_held = plan_of(attrs, tensors);
+    const pl::Plan& plan = *plan_held;
     const auto n = static_cast<uint32_t>(plan.q_noc_groups.size());
     auto addr_of = [](const Tensor& x) { return static_cast<uint32_t>(x.buffer()->address()); };
     auto opt_addr_of = [](const std::optional<Tensor>& x) {

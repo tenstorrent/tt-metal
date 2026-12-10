@@ -4,7 +4,6 @@
 #include "indexer_fused_planner.hpp"
 
 #include <algorithm>
-#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -210,14 +209,14 @@ std::mutex& planner_mutex() {
     return m;
 }
 
+// Called under planner_mutex() only, and its plan is read under it: an eviction cannot happen while one is in use.
 const Plan& geometry_for(const PlanInputs& in) {
-    static std::map<std::vector<uint32_t>, Plan> cache;
-    auto key = inputs_key(in);
-    auto it = cache.find(key);
-    if (it == cache.end()) {
-        it = cache.emplace(std::move(key), build_geometry(in)).first;
+    static LruCache<Plan> cache(kCacheCapacity);
+    const auto key = inputs_key(in);
+    if (const Plan* hit = cache.find(key)) {
+        return *hit;
     }
-    return it->second;
+    return cache.insert(key, build_geometry(in));
 }
 
 std::string coord_str(uint32_t r, uint32_t c) { return fmt::format("({}, {})", r, c); }
@@ -406,30 +405,29 @@ Blocking solve_blocking(const PlanInputs& inputs, uint64_t free_l1, std::optiona
     throw std::invalid_argument(refusal);
 }
 
-const Plan& plan_for(const PlanInputs& inputs, const Blocking& blocking) {
+std::shared_ptr<const Plan> plan_for(const PlanInputs& inputs, const Blocking& blocking) {
     const std::lock_guard<std::mutex> lock(planner_mutex());
-    static std::map<std::vector<uint32_t>, Plan> cache;
+    static LruCache<std::shared_ptr<const Plan>> cache(kCacheCapacity);
     auto key = inputs_key(inputs);
     key.push_back(blocking.kb_q);
     key.push_back(blocking.rope_rows);
     key.push_back(blocking.depth_wp);
     key.push_back(blocking.row_blocks);
-    auto it = cache.find(key);
-    if (it == cache.end()) {
-        Plan p = geometry_for(inputs);
-        TT_FATAL(blocking.rope_rows > 0 && blocking.kb_q > 0, "indexer_fused: invalid blocking");
-        p.blocking = blocking;
-        TT_FATAL(
-            blocking.row_blocks > 0 && p.Rb % blocking.row_blocks == 0,
-            "indexer_fused: {} row blocks do not divide Rb={}",
-            blocking.row_blocks,
-            p.Rb);
-        const auto [rows, depth] = q_out_chunks(p.Rb / blocking.row_blocks, blocking.rope_rows);
-        p.q_out_rows = rows;
-        p.q_out_depth = depth;
-        it = cache.emplace(std::move(key), std::move(p)).first;
+    if (const auto* hit = cache.find(key)) {
+        return *hit;
     }
-    return it->second;
+    Plan p = geometry_for(inputs);
+    TT_FATAL(blocking.rope_rows > 0 && blocking.kb_q > 0, "indexer_fused: invalid blocking");
+    p.blocking = blocking;
+    TT_FATAL(
+        blocking.row_blocks > 0 && p.Rb % blocking.row_blocks == 0,
+        "indexer_fused: {} row blocks do not divide Rb={}",
+        blocking.row_blocks,
+        p.Rb);
+    const auto [rows, depth] = q_out_chunks(p.Rb / blocking.row_blocks, blocking.rope_rows);
+    p.q_out_rows = rows;
+    p.q_out_depth = depth;
+    return cache.insert(key, std::make_shared<const Plan>(std::move(p)));
 }
 
 std::array<uint32_t, 2> st_of(uint32_t row, uint32_t col, uint32_t sp_axis) {
@@ -444,9 +442,9 @@ TpFabric discover_tp_fabric(const tt::tt_metal::distributed::MeshDevice& mesh, u
     // Keyed by the mesh id and shape (a reshape keeps the id), never walked per call: the hops are proved once.
     std::vector<uint32_t> key{static_cast<uint32_t>(mesh.id()), rows, cols, sp_axis};
     const std::lock_guard<std::mutex> lock(planner_mutex());
-    static std::map<std::vector<uint32_t>, TpFabric> cache;
-    if (const auto it = cache.find(key); it != cache.end()) {
-        return it->second;
+    static LruCache<TpFabric> cache(kCacheCapacity);
+    if (const TpFabric* hit = cache.find(key)) {
+        return *hit;
     }
     const uint32_t sp = sp_axis == 0 ? rows : cols;
     const uint32_t G = sp_axis == 0 ? cols : rows;
@@ -495,7 +493,7 @@ TpFabric discover_tp_fabric(const tt::tt_metal::distributed::MeshDevice& mesh, u
         }
     }
     const TpFabric result{.ring = ring, .links = n.value_or(0)};
-    cache.emplace(std::move(key), result);
+    cache.insert(key, result);
     return result;
 }
 
