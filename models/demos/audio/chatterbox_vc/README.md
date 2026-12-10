@@ -49,8 +49,11 @@ extra ~0.5 s (S3Gen `embed_ref` on the host), cached by content hash afterwards.
 * `tt/hift.py` - HiFT decoder on device (`ttnn.conv1d` with dilation, polyphase transposed convs, fp32 Snake, on-device
   row masks for padded length buckets); F0, harmonic source, STFT and iSTFT stay on the host.
 * `tt/vc.py` - `TtChatterboxVC`: wraps `chatterbox.vc.ChatterboxVC` (loaded on CPU) and swaps in the device flow.
-* `server.py` - same HTTP API as `playground/voice/server.py` (`POST /convert`, `GET /ready`), reference-voice cache
-  keyed by content hash, device lock around the device stage only.
+* `server.py` - FastAPI server following the tt-media-server conventions: `POST /v1/audio/voice-conversion` (multipart
+  `file` + `reference`, answers `audio/wav`), `Authorization: Bearer $API_KEY`, `GET /health` (503 until warm), `/tt-liveness`,
+  405 "Model is not ready" for early requests, OpenAPI under `ENVIRONMENT=development`; reference-voice cache keyed by
+  content hash. `deploy/serve.sh` runs it as a restart-always container, `deploy/tunnel.sh` puts a Cloudflare quick tunnel
+  in front of it and writes the URL to `tunnel/url`.
 
 ## Accuracy
 
