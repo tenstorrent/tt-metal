@@ -252,8 +252,14 @@ def test_eltwise_binary_reuse_dest_quasar(
             # A Float32 input does not name its own register family and the
             # golden refuses to guess. Read it off the same rule the kernel was
             # configured from rather than restating the answer here.
-            dest_format=infer_unpack_out(
-                formats.input_format, formats.output_format, dest_acc
+            # Dest is 32-bit exactly when accumulation is on, and the golden then derives
+            # Float32 itself; a 16-bit register format would contradict dest_acc.
+            dest_format=(
+                None
+                if dest_acc == DestAccumulation.Yes
+                else infer_unpack_out(
+                    formats.input_format, formats.output_format, dest_acc
+                )
             ),
             dest_acc=dest_acc,
             inner_dim=inner_dim,
