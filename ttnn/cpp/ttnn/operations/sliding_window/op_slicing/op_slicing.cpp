@@ -308,7 +308,8 @@ static void run_fixed_sliced_op(
     std::vector<OpSliceAttr::RefTensor>& output_tensors,
     OpSliceAttr* op_slice_attr,
     const Op2DSliceConfig& slice_config) {
-    TT_FATAL(op_slice_attr->enable_fixed_slices(), "{} does not support fixed 2D DRAM slices", op_slice_attr->name());
+    TT_FATAL(op_slice_attr->supports_fixed_slices(), "{} does not support fixed 2D DRAM slices", op_slice_attr->name());
+    op_slice_attr->enable_fixed_slices();
     TT_FATAL(
         input_tensor.layout() == Layout::ROW_MAJOR && !input_tensor.is_sharded(),
         "Fixed 2D DRAM slices need a row-major interleaved input, got {} {}",
