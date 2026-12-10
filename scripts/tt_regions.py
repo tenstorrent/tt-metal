@@ -165,6 +165,20 @@ def cmd_gen(args):
         raise RegionsError("gen carves the whole machine: unset TT_VISIBLE_DEVICES")
     if args.system_mesh_graph_desc:
         os.environ["TT_MESH_GRAPH_DESC_PATH"] = str(_resolve_path(args.system_mesh_graph_desc, Path.cwd()))
+    # gen opens every chip: hold the whole-host device lock (scripts/tt-device-lock.sh) exclusively, so it waits
+    # for running tests and resets instead of opening the machine under them. Read-only open: flock needs no write
+    # access, and the file may belong to another user (then O_CREAT is refused in sticky /tmp: open it as it is).
+    import fcntl
+
+    try:
+        lock_fd = os.open("/tmp/tt-device.lock", os.O_RDONLY)
+    except FileNotFoundError:
+        lock_fd = os.open("/tmp/tt-device.lock", os.O_RDONLY | os.O_CREAT, 0o666)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("tt_regions: waiting for the device lock /tmp/tt-device.lock", file=sys.stderr)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
     import ttnn
 
     if args.fabric != "DISABLED":

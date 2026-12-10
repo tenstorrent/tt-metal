@@ -65,7 +65,7 @@ python3 scripts/tt_regions.py gen --shape 1x4 \
     --mesh-graph-desc scripts/regions/bh_1x4_ring.textproto --prefix row --out galaxy_rows_1x4.json
 ```
 
-It opens the whole 8x4 torus, carves it with `create_submeshes(MeshShape(1, 4))` (the carving
+It takes the whole-host device lock (waiting for running tests), opens the whole 8x4 torus, carves it with `create_submeshes(MeshShape(1, 4))` (the carving
 `models/demos/deepseek_v3_d_p/utils/gen_pipeline_binding.py` uses) and writes one region per row, `reset: host`.
 
 ## How the lease works
