@@ -18,7 +18,7 @@ json make_inactive_region_json(const InactiveRegion& inactive) {
         ttsl::overloaded{
             [&](const InactiveL1& l1) {
                 out["at"] = l1.bin_offset;
-                out.update(summarize_bytes(l1.bytes));
+                out.update(visualizer::write_json(count_bytes(l1.bytes)));
             },
             [&](const InactiveRegister& stream_register) {
                 out["at"] = stream_register.bin_offset;
