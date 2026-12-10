@@ -1,0 +1,152 @@
+FORWARD-GROUPS-1675: where one Flash 10 s text forward goes, ours beside the author's branch, and the open cuts
+Task #1675 (obligation o569; exception of message id 3970). Written 2026-12-09 about 20:40 EST.
+Measurement, table and notes only: no cut was built, nothing landed, no picture was judged here.
+
+1. WHAT RAN
+ Request: HyperFlow Flash, text, 10 s (243 frames), 1344x768, 6 forwards, 73,728 rows (2304 a chip), 32 chips.
+ Box: yyz2-d30u08, under its lock, Quad's soak yielded. Three device jobs (the task's limit), all rc 0,
+ 19:15-19:41 EST 2026-12-09. Rule file committed before any job: tt-project/t1675/RULE-1675.md (d72a8d2a4441).
+ Ours: ltx-rt f45ee407c95d on build a29b7b89691c (bucketed length, ACCURATE matmul mode, traced audio).
+ His:  pshah/hyperflow-flash 4bf18ea1f153 on his main 87a83b29395d (dynamic length, eager audio).
+ 1-minute host load, arm start -> end (quiet = under 8 at arm start):
+   job 1 arm p  ours, profile (first profile job)   7.68 -> 10.25  quiet at start
+   job 3 arm o  ours, unprofiled, 3 timed clips     4.20 ->  6.19  quiet
+   job 3 arm p  ours, profile (warm)                6.09 ->  8.12  quiet at start
+   job 3 arm d  ours, MINIMAX_H3_DYNAMIC_LENGTH=1   7.79 -> 15.17  loaded in the clips (13.0-16.1)
+   job 2 arm q  his, profile                        3.77 ->  5.00  quiet
+ A number is kernel ms a forward, mean over the 32 chips, median of forwards 5 and 6 of the profiled clip
+ (streaming profiler ops CSV, split by tt-project/t1675/split1675.py).
+
+2. THE TABLE (ms a forward)
+ op group                 ours (job 3)   share   ours (job 1)   his (job 2)   share   earlier A/B or table of the same stage
+ 1 attention op             1399.4       68.0 %    1378.2         1385.9      68.5 %  1380.6 (task #1637 table); see 3
+ 2 to_qkv                    150.0        7.3 %     149.0          123.0       6.1 %  149.0 (#1637); LoFi -32 (#1620)
+ 3 to_out                    107.2        5.2 %     106.5          109.3       5.4 %  94.7 (#1637); row-parallel -14..15 (#1498)
+ 4 ff1                       202.5        9.8 %     201.6          207.1      10.2 %  198.6 (#1637); LoFi -38 (#1620)
+ 5 ff2                        92.8        4.5 %      92.3           93.7       4.6 %  90.4 (#1637); fused pin 0 (already on)
+ 6 norms                      48.3        2.3 %      48.2           49.5       2.4 %  47.8 (#1637)
+ 7 scale/shift/gate           17.0        0.8 %      17.0           17.0 (a)   0.8 %  16.9 (#1637)
+ 8 heads split/join           16.1        0.8 %      16.1           16.1       0.8 %  16.2 (#1637)
+ 9 in and out                 18.0        0.9 %      15.0           15.3 (a)   0.8 %  18.3 (#1637)
+     of which 3 epilogue all-gathers  10.6            7.6            6.6               10.87 (#1637)
+   sum of op groups         2051.2       99.7 %    2023.9         2016.8      99.7 %  2012.4 (#1637)
+ 10 device gaps                4.9        0.2 %       5.0            4.3       0.2 %  4.9 (#1637)
+ 11 host outside               1.5        0.1 %       1.6            2.5       0.1 %  1.7 (#1637)
+   profiled forward         2057.6      100 %      2030.4         2023.7     100 %    2019.0 (#1637)
+   unprofiled forward       2043.5 (same job, arm o, 15 forwards)   2041.5 (task #1672's job, not this one)
+ 12 profiler overhead        +14.1 (0.7 %)         -13.1 (b)       -17.8 (b)
+ (a) the split script files his block modulation ops (about 17.0 ms) under "in and out"; moved by hand here.
+ (b) against an unprofiled forward of another job, so the sign only shows run-to-run spread. All under the 3 % flag.
+ Sum check: groups 1-11 equal the profiled forward within 0.1 ms in all three columns (rule: within 1 %).
+ Fastest / slowest chip, ours job 3: attention 1310.3 / 1455.3; to_out 74.0 / 182.7. His: attention
+ 1311.5 / 1436.0; to_qkv 117.6 / 130.1; to_out 73.7 / 176.6.
+ Seconds a clip (x 6): attention 8.40, ff1 1.21, to_qkv 0.90, to_out 0.64, ff2 0.56, norms 0.29, the rest 0.35.
+
+ Whole clip, ours, arm o (mean of 3 timed clips): 5 steady forwards x 2.0435 + first forward 2.113 = 12.331;
+ denoise stage as timed 12.346 (0.015 s of set-up inside it); + text encode 0.201 + audio decode 0.057 +
+ video decode 1.390 = 13.994; clip 14.059 s; residue 0.065 s (between the stages, not timed by any stage).
+ Task #1672's quiet row (the base of the gap below): 14.122 s ours, 14.468 s his.
+
+3. EACH BUCKET BESIDE THE EARLIER A/Bs (fasth3-reconcile bucket; line: over 25 % and over 20 ms a forward)
+ Against task #1637's table of the same groups (load 31, yyz2-c21u08): every group within the line. to_out is
+ 12.5 ms higher here (107.2 against 94.7), under the line; cause not known.
+ Inside the attention op no zones were measured here (kernel zones are compiled out of these builds). The split
+ scaled from task #1491's zones is an estimate: Q.K 465, attention x V and accumulate 452, exp and sum 104,
+ rescale 97, max 94-98, wait for K 48, idle 39, other 25.
+ - max pass: zone estimate 94-98 ms, but task #1643's skip arm saved 137.3 ms a forward (126-130 at low load).
+   A gap of 28-43 ms, over the line. Not reconciled: the zones come from another box and row count, the skip arm
+   is measured at this row count, so the measured 126-137 ms is the number to plan with. Task #1673's timing
+   arm (route D, queued for this box's lock) is the job that settles what the pass really costs.
+ - constant shift (task #1652): saved 15-27 ms a forward against the 137 of the pass because it was built on
+   26 of 47 blocks only; text misses on seeds 42, 43, 45, 46; closed.
+ - LoFi attention on all six forwards (task #1491): 345 ms a forward of the 1399; it makes the op cheaper, it
+   does not remove it; picture miss 3 of 3.
+ - to_qkv LoFi 32 ms and ff1 LoFi 38 ms (task #1620), to_out row-parallel 14-15 ms (task #1498): each changes
+   part of its group only; pictures missed or not read.
+ - balanced pins on text (task #1633): 0.35 s a clip = 58 ms a forward of the 459.7 ms that to_qkv, ff1 and
+   to_out hold together; flicker, pulse and luma lines miss; not landed for text.
+ - factored weights (tasks #1634, #1669): 0.54 s a clip both layers, 0.09-0.15 s to_qkv only; luma miss.
+ Profiler overhead is bucket 12 above; profiled and unprofiled forwards of the same job differ by 14 ms.
+
+4. OURS AGAINST THE AUTHOR'S BRANCH
+ One group differs beyond the run-to-run spread: to_qkv. His is 26-27 ms a forward faster (123.0 against
+ 149.0-150.0). By code his pin runs the same blocking (4,6,16) with fp32 accumulation on a worker grid that is
+ not transposed; our bucketed path takes the length-keyed table, which transposes it.
+ His ff1 is 4.6-5.5 ms slower, to_out 2.1-2.8, norms 1.2, ff2 0.9-1.4, host outside 1.0. Without attention his
+ tree is about 16 ms a forward faster, which is his quiet lead of task #1672 (16.6 ms a forward, 0.10 s a clip).
+ Attention: his 1385.9 sits between our two runs (1378.2 and 1399.4). The kernels are the same by code; our own
+ two runs differ by 21 ms, so no difference is shown.
+ Outside the forwards he is slower: audio decode 0.433 against 0.057 s, set-up 0.205 against 0.115 s (task #1672).
+
+ Follow-up 17939's three candidates, sized:
+ (a) his matmul pins: only the to_qkv pin pays. 26-27 ms a forward = 0.16 s a clip. ESTIMATE (two trees'
+     profiles, different jobs). All three of his pins together in our tree: -7 ms a forward measured in arm d
+     (loaded, and with dynamic length on), -19 ms by the two profiles. Capped by his whole lead, 0.10 s a clip,
+     unless ff1 and to_out keep our pins.
+ (b) his eager dynamic-length path against our traced bucketed path: a loss. Arm d against arm o, 3 timed clips
+     each, one job: clip 14.372 against 14.059 s (+0.313 s), steady forward 2036.3 against 2043.5 ms (-7),
+     audio decode 0.429 against 0.057 s, text encode 0.177 against 0.201 s, video decode 1.388 against 1.390 s.
+     Arm d ran at load 13-16 against 6-7, so the forward's -7 ms is a lower bound of what the pins give.
+     This also fills the "dynamic length on as a whole in our port" line of FLASH-BEYOND.txt section 7.
+ (c) our AdaLN row gather and selector upload each step: at most 0.01-0.04 s a clip. ESTIMATE (host outside
+     1.5 ms a forward plus the part of "in and out" that is not the epilogue all-gathers, 5-7 ms).
+ Not run: follow-up 17940 (repetition 5 of task #1672's table). All three device jobs went to the profiles.
+
+5. THE THREE LARGEST OPEN CUTS (rule lines 57-61: open = not landed and not closed by a missed picture rule)
+ 1. One low-res first forward at 2/3 on text: 1.18 s a clip, MEASURED (13.99 -> 12.81 s; tasks #1631, #1640,
+    #1651). Picture: the records' lines hold except a head dip of 2.4-3.4 grey levels over frames 1-8.
+    Waits on the user's answer (follow-up 17474). Not safe.
+ 2. Route D, the exact row max without a pass of its own: at most 0.82 s a clip. ESTIMATE: the upper bound is
+    task #1643's measured skip arm (137.3 ms a forward x 6); the route's own work comes off that, and its
+    builder expects only about 10 ms a forward (0.06 s a clip) before any timing. Picture risk: none by
+    construction (same max, same output). Does not wait on the user. Task #1673 owns it; its timing job waits
+    for this box's lock, no row yet. It goes on only at 50 ms a forward or more.
+ 3. Sol-H3-VAE decode: 0.7-0.9 s a clip. ESTIMATE from the records (decode 1.39 s today). Picture not read.
+    Waits on the user (stopped by 'Only work that lands in serving within a day counts'). Not safe.
+ Larger, but closed by missed picture rules unless the user accepts them: 4 forwards (clip 10.62 s measured,
+ about 3.5 s; flicker +21 %, pulse 2.9x, luma 2.1-2.6 grey on 3 of 3 seeds; the author's branch misses the same
+ rows, task #1624; the model card's own "speed" setting; with the user as a proposal) and Sol sparse attention
+ (2.5-3.0 s measured, flicker miss 3 of 3, task #1581).
+
+ The largest safe cut: route D, by its bound. It is already started (task #1673), so nothing new starts for it.
+ Safe cuts with no owner, all small and all exact math:
+   his to_qkv pin on our bucketed text path     0.16 s   ESTIMATE; identical output expected (same K block and
+                                                         fp32 accumulation), not checked: the nearest record
+                                                         (task #1633's split arm, other blockings) missed
+   wait for K rows in the attention ring        0.1-0.2 s ESTIMATE from the records; never built
+   in and out on a chip's own rows              at most 0.09-0.11 s (this profile: the whole group is 15-18 ms;
+                                                         the records said 0.1-0.3 s)
+ Proposal (one follow-up): the to_qkv pin, first job = same-noise identical-output check plus seconds.
+
+6. THE GAP TO 8.0 s
+ Base: 14.122 s (task #1672, quiet). After the three open cuts above (1.18 + at most 0.82 + 0.7-0.9):
+ 11.2-11.4 s, 3.2-3.4 s short. ESTIMATE; two of the three wait on the user and the cuts may not add.
+ With route D at its builder's estimate instead of its bound: about 12.1 s, 4.1 s short.
+ Safe cuts only (route D bound, to_qkv pin, K wait, in and out): at most about 1.3 s, 12.8 s, 4.8 s short.
+ With 4 forwards accepted instead: 10.62 s measured, 2.6 s short.
+ Task #1629's floor for 6 dense forwards stands: 13.2 s likely, 11.7 s best.
+ The profile says why: attention is 68 % of the forward (8.4 s a clip), and every cut on record that takes more
+ than 0.2 s out of it changes the picture.
+
+7. NOT KNOWN
+ - the inside of the attention op at 73,728 rows (zones compiled out; the split in 3 is an estimate)
+ - what route D really saves (task #1673's timing job has not run)
+ - whether the to_qkv pin gives identical output, and what it saves inside our tree (arm d was not profiled)
+ - why the steady forward differs by clip by up to 34 ms (seed 44 about 2024, seeds 42 and 43 2040-2058, in
+   arms o and d alike), and why the attention op moved 21 ms between job 1 and job 3
+ - why to_out spreads 74-183 ms across chips in both trees
+ - the author's unprofiled forward in the same job as his profile (2041.5 is task #1672's)
+
+8. MODEL CARD AGAINST WHAT WE RUN (no difference found that is a cut)
+ steps 4 speed / 6 balanced / 8 quality: we serve 6. Euler, fixed grid, no CFG: same. Shift 12 video / 3 audio:
+ same. Low-rank weights kept factored: ours multiplied out (tasks #1634, #1669: luma miss). INT8 weights: ours
+ bf16. Attention exact dense: ours HiFi2 bf16 dense. VAE 256x256 tiles: same, overlap 64. No low-res stage or
+ step cache: same. Upscaler: not in the records.
+
+9. SOURCES
+ Split tables: tt-project/t1675/split/{ours-warm,ours-cold,his}.txt (commit 35bddf5822cc); raw CSVs and logs:
+ /home/smarton/fasth3/data/t1675/{chain,lane-yyz2-d30u08,split}/. Notes: tt-project/t1675/NOTES.md.
+ Records: FLASH-BEYOND.txt, FLASH-CUTS-1606.txt, ZONES-1637.txt, ROW7-DESIGN-1643.md (this folder);
+ tt-project/t1672/READ-1672.txt; tt-project/t1652/REVIEW-OPEN-POINTS.md; /home/smarton/fasth3/data/t1633/post/.
+ Code: models/tt_dit/models/transformers/minimax_h3/agmm_config.py and models/tt_dit/utils/matmul.py at
+ f45ee407c95d; his agmm_config.py:124 at 4bf18ea1f153.

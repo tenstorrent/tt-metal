@@ -182,3 +182,13 @@ Follow-up 17940 (repetition 5 of task 1672's table) was not run.
 
 Exact next step: `ttp note "FIRST: ..."`; fasth3-reconcile bucket rows; write
 /home/smarton/fasth3/private/flash-cuts/FORWARD-GROUPS-1675.txt; obligation receipt o569; result.json.
+
+## Wrap-up (run 6454, 2026-12-09 about 20:50 EST)
+- FIRST: note posted. Table file written: /home/smarton/fasth3/private/flash-cuts/FORWARD-GROUPS-1675.txt
+  (copy: tt-project/t1675/FORWARD-GROUPS-1675.txt).
+- fasth3-reconcile bucket: every group within the line against task 1637's table; one gap named (max pass:
+  zone estimate 94-98 ms against task 1643's measured 137.3 ms; task 1673's timing arm settles it).
+- Task 1673 (route D): timing job still waits for the lock; its builder's estimate is about 10 ms a forward.
+- yyz2-d30u08: my files removed (t1675/, cache/jit_prof1675, bin/job1675.sh, out/ss1675*, jobs/t1675-*),
+  ledger entry 8786 closed. Results stay on the project host in /home/smarton/fasth3/data/t1675/.
+- Left: result.json with the message and ONE follow-up 'Proposal: ...' (the author's to_qkv pin).
