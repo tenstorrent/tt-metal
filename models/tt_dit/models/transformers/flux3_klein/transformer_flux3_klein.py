@@ -464,7 +464,8 @@ class Flux3KleinEarlyStacks(Module):
     ) -> None:
         super().__init__()
         # the fused proj_out (TP ring, or a TP pair's fused path) returns its persistent reduce-scatter buffer: the
-        # stacks' outputs are deallocated after the join, so they hand back a copy
+        # stacks' outputs are deallocated after the join, so they hand back a copy; an unfused proj_out's output is
+        # returned as is
         tp = parallel_config.tensor_parallel
         split = (parallel_config.sequence_parallel.factor, tp.factor)
         self._fused_proj_out = (
@@ -723,7 +724,8 @@ class Flux3KleinTransformer(Module):
         plan: Flux3KleinPlan,
         modulation: Flux3KleinModulationRows | None = None,
     ) -> tuple[ttnn.Tensor, Flux3KleinCarry]:
-        """``modulation``: this step's rows from `modulation_rows` (t_embed / t_ref_embed then go unused)."""
+        """``modulation``: this step's rows from `modulation_rows` (t_embed / t_ref_embed then go unused); None
+        computes them here."""
         layout = plan.layout
         if modulation is None:
             modulation = self.modulation_rows(t_embed, t_ref_embed, plan)

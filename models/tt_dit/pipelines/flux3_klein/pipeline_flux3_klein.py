@@ -86,7 +86,7 @@ PLAN_CACHE_SIZE = 8
 TRACE_CACHE_SIZE = 8
 TRACE_REGION_BYTES = 1 << 30
 # Meshes whose pipelines free other layouts' CCL pairs (_claim_pairs), from this size on: DP4's (4, 2) groups at 4096,
-# DP8's (2, 2) groups from 2048 (its 2048 warm-up ran out of DRAM on them).
+# DP8's (2, 2) groups from 2048 (its 2048 warm-up ran out of DRAM on them); smaller sizes and other meshes keep them.
 PAIR_FREEING_FROM_SIZE = {(4, 2): 4096, (2, 2): 2048}
 
 
@@ -237,12 +237,14 @@ class Flux3KleinPipeline:
         text_batch: int = 1,
         trace: bool = False,
     ) -> None:
-        """``text_batch`` > 1 lets `serve` encode up to that many queued prompts at once, one per sequence-parallel row.
-        With ``upsample``, the prompt upsampler shares the first chip of ``mesh_device``, which must be opened
+        """``text_batch`` 1 (default) encodes each prompt alone; > 1 lets `serve` encode up to that many queued prompts
+        at once, one per sequence-parallel row. With ``upsample`` (default off: prompts encoded as given), the prompt
+        upsampler shares the first chip of ``mesh_device``, which must be opened
         with upsampler_flux3_klein.SHARED_MESH_PARAMS, and every prompt is rewritten before it is encoded. With
         ``free_other_sizes``, a request of another size than the last one frees the CCL pairs and plans only other sizes
         used (rebuilt on their next request), so a DP4 group holds one size's working set, not every size's. ``trace``
-        runs a text-only distilled request as one replayed trace and sets ``text_batch`` to 1."""
+        (default off: all eager) runs a text-only distilled request as one replayed trace, others eager, and sets
+        ``text_batch`` to 1."""
         self._upsampler_ranges = reserve_upsampler_ranges(mesh_device) if upsample else None
         self._device = mesh_device
         self._sp_axis = sp_axis
@@ -315,10 +317,11 @@ class Flux3KleinPipeline:
         if not 0 < text_batch <= mesh_shape[sp_axis]:
             raise ValueError(f"text_batch {text_batch} must be 1 to the {mesh_shape[sp_axis]} sequence-parallel rows")
         self._text_batch = text_batch
-        # `trace`: a text-only distilled request (no reference, no cache) runs as ONE replayed trace (prompt encoder,
-        # every denoise step, VAE decode and uint8), one per text layout, so the host issues a handful of commands per
-        # image instead of ~10k ops. The mesh must have a trace region (TRACE_REGION_BYTES). Batched text encodes are
-        # eager-only: with `trace` they are off, so nothing allocated between replays outlives a request.
+        # `trace` (off: every request eager): a text-only distilled request (no reference, no cache) runs as ONE
+        # replayed trace (prompt encoder, every denoise step, VAE decode and uint8), one per text layout, so the host
+        # issues a handful of commands per image instead of ~10k ops. The mesh must have a trace region
+        # (TRACE_REGION_BYTES). Batched text encodes are eager-only: with `trace` they are off, so nothing allocated
+        # between replays outlives a request. Other requests run eager.
         self._trace = trace
         self._traces: OrderedDict[tuple, tuple[Tracer, Flux3KleinPlan]] = OrderedDict()
         self._trace_scalars: dict[tuple[str, int], list] = {}
@@ -397,8 +400,8 @@ class Flux3KleinPipeline:
         """Answers requests in order until `receive` returns None; `emit` gets each result or exception. Requests are
         received and prepared (references, tokens, noise) on a helper thread while one runs, and each image is built and
         emitted on another, so the device does not wait for the host between queued requests. With `text_batch` > 1 the
-        prepared requests of the shortest text bucket are encoded up to that many at once, one per sequence-parallel
-        row."""
+        prepared requests of the shortest text bucket below the largest size are encoded up to that many at once, one
+        per sequence-parallel row; every other request, and all at 1, alone."""
         if self._upsampler is not None:
             raise ValueError("serve needs the upsampler off: it runs on this pipeline's device")
         prepared: queue.SimpleQueue = queue.SimpleQueue()

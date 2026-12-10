@@ -6,7 +6,8 @@
 default (DP4) or (2, 2) (DP8). Each process sees only its chips (TT_VISIBLE_DEVICES), opens them as one mesh
 (TT_MESH_GRAPH_DESC_PATH) and serves one group (GROUP_PCIE_IDS) or two in two threads (HALF_PCIE_IDS, the default: two
 processes of two (4, 2) groups), so the groups' host dispatch does not share one Python GIL. With `depth` > 1 a
-group holds that many requests and prepares the next while one runs (Flux3KleinPipeline.serve).
+group holds that many requests and prepares the next while one runs (Flux3KleinPipeline.serve); at 1 it answers one
+request at a time (Flux3KleinPipeline.generate).
 
 Measured picks per Galaxy (bf16, max img/s with the Galaxy loaded, 0-10 references): DP8 at 1024 and at 2048 with 5,
 7 or 10 references (Flux3KleinProcessGroups(QUARTER_PCIE_IDS, group_shape=(2, 2))), DP4 (the default) at every other
@@ -122,8 +123,9 @@ def cpu_sets(processes: int) -> list[set[int]] | None:
 
 
 def open_group_mesh(shape: tuple[int, int] = GROUP_SHAPE, trace_region_size: int = 0):
-    """In a process: its mesh with 8 KB packets, as the one-process DP4. A 2-chip axis: FABRIC_1D_RING. (4, 4):
-    FABRIC_2D_TORUS_Y, a ring on the 4-chip axis only. `trace_region_size`: bytes per chip for traced requests."""
+    """In a process: its mesh with 8 KB packets, as the one-process DP4. A 2-chip axis: FABRIC_1D_RING, but FABRIC_1D
+    on DP8's (2, 4) block of two (2, 2) groups. (4, 4): FABRIC_2D_TORUS_Y, a ring on the 4-chip axis only.
+    `trace_region_size`: bytes per chip for traced requests; 0 (default) opens no trace region."""
     import ttnn
 
     router = ttnn.FabricRouterConfig()
@@ -210,8 +212,9 @@ def serve(
     group_shape: tuple[int, int] = GROUP_SHAPE,
     depth: int = 1,
 ) -> None:
-    """A process: one pipeline per group (`conns`, one per group), each warmed (every served shape, or `warmup` sizes);
-    then each group answers its requests in its own thread until it gets None."""
+    """A process: one pipeline per group (`conns`, one per group), each warmed on every served shape (`warmup` True),
+    on the `warmup` sizes, or not at all (False); then each group answers its requests in its own thread until it gets
+    None."""
     import ttnn
 
     logger.info(f"group process {os.environ.get('TT_VISIBLE_DEVICES')}: CPUs {_cpu_ranges(os.sched_getaffinity(0))}")
@@ -251,8 +254,9 @@ class Flux3KleinProcessGroups:
     A group whose process dies fails the requests it holds and is dropped (logged, `alive_groups` shrinks); once none
     is left, every request fails. A hung device hangs its request, as in one process.
 
-    `depth` > 1: each group holds up to that many requests and answers them in order, preparing the next while one runs
-    (throughput; a queued request waits for the one ahead of it). A request goes to the group holding the fewest.
+    `depth` 1: each group runs one request at a time (generate). `depth` > 1: each group holds up to that many
+    requests and answers them in order, preparing the next while one runs (throughput; a queued request waits for the
+    one ahead of it). A request goes to the group holding the fewest.
     Unset, `depth` and the pipelines' `text_batch` (unless given) take the group shape's SERVE_DEFAULTS; with the
     upsampler, which `serve` does not run, depth 1."""
 
@@ -279,8 +283,8 @@ class Flux3KleinProcessGroups:
         self._processes, self._conns, self._names = [], [], {}
         self._lock = threading.Lock()
         try:
-            # each process gets its own CPUs, and a JIT executor thread (one per host CPU by default) per CPU, at least
-            # one per chip
+            # cpu_sets: each process pinned to its own CPUs (None: unpinned, an even share counted);
+            # TT_METAL_EXECUTOR_THREADS, unless set, = those CPUs, at least one per chip
             sets = cpu_sets(len(processes)) or [None] * len(processes)
             for pcie_ids, cpus in zip(processes, sets):
                 threads = len(cpus) if cpus else len(os.sched_getaffinity(0)) // len(processes)

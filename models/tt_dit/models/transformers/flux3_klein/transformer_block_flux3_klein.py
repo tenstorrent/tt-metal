@@ -113,11 +113,12 @@ GATHER_ONCE_MATMUL_BLOCKS: dict[tuple[int, int], dict[int, tuple[tuple[int, ...]
 
 class Flux3KleinAttention(Attention):
     """Ring SDPA on the streaming compute path with fp32 dest accumulation (bf16 score block), also on the CCL row's
-    cores from RING_SDPA_CCL_ROW_START_X on, with RING_SDPA_CHUNKS_BY_LOCAL_ROWS's chunks where it has the rows
-    (SP4: SP4_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS's first; a split without a shared-table key: SP4_TP2_RING_SDPA_CHUNKS
-    where neither has them). On SP8 x TP4 the ring SDPA writes the heads side by side and reads V in the QKV layout
-    (bit-identical), and so on SP4 x TP2 (DP4 groups) and SP2 x TP2 (DP8 groups): no concatenate_heads or V head
-    split per block."""
+    cores from RING_SDPA_CCL_ROW_START_X on, with RING_SDPA_CHUNKS_BY_LOCAL_ROWS's chunks where it has the rows. Its
+    split's own table comes first: SP4_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS on SP4 (on SP4 x TP2 then the QFAST and
+    K256 tables), SP2_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS on SP2 x TP2. A length no table has takes
+    SP4_TP2_RING_SDPA_CHUNKS on a split without a shared-table key, else Attention's own config. On SP8 x TP4 the ring
+    SDPA writes the heads side by side and reads V in the QKV layout (bit-identical), and so on SP4 x TP2 (DP4 groups)
+    and SP2 x TP2 (DP8 groups): no concatenate_heads or V head split per block."""
 
     @property
     def _heads_in_row(self) -> bool:
@@ -162,8 +163,9 @@ class Flux3KleinTransformerBlock(Module):
     """Single-stream block: one LayerNorm modulated by (shift, scale + 1), QKV + SwiGLU MLP from the same input,
     and one output projection over [attn | mlp] gated back into the residual.
 
-    ``linear1`` runs QKV and MLP-in as one all-gather matmul over [W_qkv | W_mlp] (swiglu_last_chunk, grouped N split)
-    from LINEAR1_MIN_ROWS rows on, where the two resolve the same K block: byte-identical to the two ops."""
+    ``linear1`` (default off: QKV and MLP-in run as their own ops) runs them as one all-gather matmul over
+    [W_qkv | W_mlp] (swiglu_last_chunk, grouped N split) from LINEAR1_MIN_ROWS rows on, where the two resolve the same
+    K block: byte-identical to the two ops, which still run below those rows or where the K blocks differ."""
 
     def __init__(
         self,

@@ -95,10 +95,11 @@ class Linear(Module):
     ):
         super().__init__()
 
-        # One matmul config for every row count (`get_matmul_config(...,
-        # row_independent=True)`), for a layer whose row count follows the input
-        # size. Only the minimal_matmul paths honour it; the Ring paths (fused
-        # all-gather and reduce-scatter matmuls) pick their own configs.
+        # Off (default): each row count gets its own matmul config. On: one config
+        # for every row count (`get_matmul_config(..., row_independent=True)`), for
+        # a layer whose row count follows the input size. Only the minimal_matmul
+        # paths honour it; the Ring paths (fused all-gather and reduce-scatter
+        # matmuls) pick their own configs.
         self._row_independent_matmul_config = row_independent_matmul_config
 
         self.in_features = in_features
@@ -205,10 +206,11 @@ class ColParallelLinear(Module):
     ):
         super().__init__()
 
-        # One matmul config for every row count (`get_matmul_config(...,
-        # row_independent=True)`), for a layer whose row count follows the input
-        # size. Only the minimal_matmul paths honour it; the Ring paths (fused
-        # all-gather and reduce-scatter matmuls) pick their own configs.
+        # Off (default): each row count gets its own matmul config. On: one config
+        # for every row count (`get_matmul_config(..., row_independent=True)`), for
+        # a layer whose row count follows the input size. Only the minimal_matmul
+        # paths honour it; the Ring paths (fused all-gather and reduce-scatter
+        # matmuls) pick their own configs.
         self._row_independent_matmul_config = row_independent_matmul_config
 
         self.in_features = in_features
@@ -639,10 +641,11 @@ class RowParallelLinear(Module):
     ):
         super().__init__()
 
-        # One matmul config for every row count (`get_matmul_config(...,
-        # row_independent=True)`), for a layer whose row count follows the input
-        # size. Only the minimal_matmul paths honour it; the Ring paths (fused
-        # all-gather and reduce-scatter matmuls) pick their own configs.
+        # Off (default): each row count gets its own matmul config. On: one config
+        # for every row count (`get_matmul_config(..., row_independent=True)`), for
+        # a layer whose row count follows the input size. Only the minimal_matmul
+        # paths honour it; the Ring paths (fused all-gather and reduce-scatter
+        # matmuls) pick their own configs.
         self._row_independent_matmul_config = row_independent_matmul_config
 
         self.in_features = in_features
@@ -718,7 +721,9 @@ class RowParallelLinear(Module):
         `persistent_buffer_rows` is the largest row count `x` takes. With it,
         every row count up to it shares one persistent reduce-scatter
         intermediate on the line topology (see `CCLManager.reduce_scatter`), and
-        the output gather of `gather_output` keeps no persistent pair.
+        the output gather of `gather_output` keeps no persistent pair. Unset
+        (default), with `use_persistent_buffer` each row count gets its own
+        persistent reduce-scatter intermediate and gather pair.
         """
         if self.fsdp_mesh_axis is not None and self.mesh_device.shape[self.fsdp_mesh_axis] > 1:
             unsqueezed_weight = ttnn.unsqueeze_to_4D(self.weight.data)
@@ -937,9 +942,10 @@ def _linear(
     matmul_config=None,
     row_independent_matmul_config: bool = False,
 ) -> ttnn.Tensor:
-    """With `row_independent_matmul_config` the row count follows the input
-    size, so take the shape's one config for every row count (see
-    `get_matmul_config`) and skip the 1D kernel, whose program depends on it."""
+    """Off (default): the config chosen for this row count, or ttnn.linear's 1D
+    kernel where it applies. With `row_independent_matmul_config` the row count
+    follows the input size, so take the shape's one config for every row count
+    (see `get_matmul_config`) and skip the 1D kernel, whose program depends on it."""
     core_grid = get_matmul_core_grid(mesh_device)
     *_, rows, in_features = x.padded_shape
     *_, out_features = weight.padded_shape
