@@ -27,6 +27,7 @@ import sys
 
 import pytest
 import torch
+from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
     ELEMENTS_PER_TILE,
@@ -265,57 +266,19 @@ def get_value_tiles_from_topk_tensor(
     return torch.cat(tiles)
 
 
-@parametrize(
-    formats=input_output_formats(
-        [
-            DataFormat.Float16_b,
-        ]
-    ),
-    input_dimensions=[
-        [32, 128],
-        [64, 128],
-        [256, 128],
-        [32, 1024],
-    ],
-    # Wider dims (W >= 256) and K=64 are blocked on the wide-width harness
-    # discrepancies tracked in tt-llk#1344; sub-tile K and K=64 coverage lives
-    # in the ttnn-level topk tests.
-    K=[32],
-    sort_direction=[TopKSortDirection.Descending, TopKSortDirection.Ascending],
-    # unstable / comparator-stable / fused-key-stable (packed [bf16|u16] keys, unstable
-    # network) / rank-stamped-stable (sign-conditioned local-rank tags in the value lo16,
-    # true indices riding index tracking, unstable network).
-    sort_mode=["unstable", "stable", "fused", "rank_stamped"],
-)
-def test_topk_sfpu(
+def _run_topk_sfpu(
     formats: InputOutputFormat,
     input_dimensions: list,
     K: int,
     sort_direction: TopKSortDirection,
     sort_mode: str,
+    split_phase: int = 0,
+    split_reinit: bool = False,
+    split_phase2: int = 0,
 ):
     stable_sort = sort_mode == "stable"
     fused_stable = sort_mode == "fused"
     rank_stamped = sort_mode == "rank_stamped"
-
-    if input_dimensions == [32, 1024]:
-        # For 32x1024 input we have observed some discrepancies in the topk values between hardware and golden.
-        # TODO: Fix issue #1344 on tt-llk.
-        pytest.skip("Skipping test for 32x1024 input due to observed discrepancies.")
-
-    if fused_stable and input_dimensions[1] != 128:
-        # The fused kernel path handles a single 2-tile slab per pipeline (TOPK_NUM_ITERATIONS == 1);
-        # multi-iteration fused slabs need the packed-CB round-trip that lands with the ttnn milestone.
-        pytest.skip(
-            "Fused stable mode currently covers single-iteration widths (W == 128) only."
-        )
-
-    if rank_stamped and input_dimensions[1] != 128:
-        # Rank tags do not survive this harness's bf16 L1 round-trip between iterations (the ttnn
-        # pipeline re-stamps inside the merge and moves value words through raw Float32 CBs).
-        pytest.skip(
-            "Rank-stamped stable mode covers single-iteration widths (W == 128) in this harness."
-        )
 
     sfpu_false_spec = StimuliSpec.uniform(low=0.0, high=1.0)
     src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
@@ -350,6 +313,9 @@ def test_topk_sfpu(
                 topk_stable_sort=stable_sort,
                 topk_fused_stable=fused_stable,
                 topk_rank_stamped=rank_stamped,
+                topk_split_phase=split_phase,
+                topk_split_reinit=split_reinit,
+                topk_split_phase2=split_phase2,
             ),
         ],
         runtimes=[
@@ -407,6 +373,107 @@ def test_topk_sfpu(
     # Validate topk values
     assert passed_test(
         golden_values, res_values, formats.output_format, print_errors=True
+    )
+
+
+@parametrize(
+    formats=input_output_formats(
+        [
+            DataFormat.Float16_b,
+        ]
+    ),
+    input_dimensions=[
+        [32, 128],
+        [64, 128],
+        [256, 128],
+        [32, 1024],
+    ],
+    # Wider dims (W >= 256) and K=64 are blocked on the wide-width harness
+    # discrepancies tracked in tt-llk#1344; sub-tile K and K=64 coverage lives
+    # in the ttnn-level topk tests.
+    K=[32],
+    sort_direction=[TopKSortDirection.Descending, TopKSortDirection.Ascending],
+    # unstable / comparator-stable / fused-key-stable (packed [bf16|u16] keys, unstable
+    # network) / rank-stamped-stable (sign-conditioned local-rank tags in the value lo16,
+    # true indices riding index tracking, unstable network).
+    sort_mode=["unstable", "stable", "fused", "rank_stamped"],
+)
+def test_topk_sfpu(
+    formats: InputOutputFormat,
+    input_dimensions: list,
+    K: int,
+    sort_direction: TopKSortDirection,
+    sort_mode: str,
+):
+    fused_stable = sort_mode == "fused"
+    rank_stamped = sort_mode == "rank_stamped"
+
+    if input_dimensions == [32, 1024]:
+        # For 32x1024 input we have observed some discrepancies in the topk values between hardware and golden.
+        # TODO: Fix issue #1344 on tt-llk.
+        pytest.skip("Skipping test for 32x1024 input due to observed discrepancies.")
+
+    if fused_stable and input_dimensions[1] != 128:
+        # The fused kernel path handles a single 2-tile slab per pipeline (TOPK_NUM_ITERATIONS == 1);
+        # multi-iteration fused slabs need the packed-CB round-trip that lands with the ttnn milestone.
+        pytest.skip(
+            "Fused stable mode currently covers single-iteration widths (W == 128) only."
+        )
+
+    if rank_stamped and input_dimensions[1] != 128:
+        # Rank tags do not survive this harness's bf16 L1 round-trip between iterations (the ttnn
+        # pipeline re-stamps inside the merge and moves value words through raw Float32 CBs).
+        pytest.skip(
+            "Rank-stamped stable mode covers single-iteration widths (W == 128) in this harness."
+        )
+
+    _run_topk_sfpu(formats, input_dimensions, K, sort_direction, sort_mode)
+
+
+@parametrize(
+    formats=input_output_formats([DataFormat.Float16_b]),
+    input_dimensions=[[32, 128], [64, 128]],
+    K=[32],
+    sort_direction=[TopKSortDirection.Descending, TopKSortDirection.Ascending],
+    sort_mode=["unstable", "stable", "fused", "rank_stamped"],
+    split_phase=[1, 2, 3, 4],
+    split_phase2=[0, 2, 3],
+    split_reinit=[False, True],
+)
+def test_topk_sfpu_split_local_sort(
+    formats: InputOutputFormat,
+    input_dimensions: list,
+    K: int,
+    sort_direction: TopKSortDirection,
+    sort_mode: str,
+    split_phase: int,
+    split_phase2: int,
+    split_reinit: bool,
+):
+    """Local sort resumed at a nonzero start phase must match the single-call sort.
+
+    split_reinit=False replays the windows the previous call left recorded; True re-runs the
+    topk init and clears the replay buffer in between, so each call records them from scratch.
+    split_phase2 > 0 adds a middle call [split_phase, split_phase2), covering the phase ranges
+    (1,1), (1,2) and (2,2) of the phase 0..3 group pass. [64, 128] runs a second tile row.
+    """
+    if split_phase2 and split_phase2 <= split_phase:
+        pytest.skip("split_phase2 must exceed split_phase.")
+    if input_dimensions[0] > 32 and (split_phase2 or split_reinit):
+        pytest.skip("The second tile row is covered by the two-call, no-reinit split.")
+    if split_reinit and get_chip_architecture() == ChipArchitecture.BLACKHOLE:
+        pytest.skip(
+            "The Blackhole local sort records its load/store windows only when starting at phase 0."
+        )
+    _run_topk_sfpu(
+        formats,
+        input_dimensions,
+        K,
+        sort_direction,
+        sort_mode,
+        split_phase=split_phase,
+        split_reinit=split_reinit,
+        split_phase2=split_phase2,
     )
 
 
@@ -733,3 +800,164 @@ def test_topk_sfpu_adversarial(
                 ]
             )
         )
+
+
+# =============================================================================
+# Direct merge with sub-tile K (test_topk_merge_subtile)
+# =============================================================================
+#
+# One merge on a freshly unpacked tile pair, so the merge's run walk (and its run-to-run
+# re-base when K < 32) is checked without a local sort or rebuild around it.
+
+_MERGE_TIE_VALUES = [-3.5, -1.0, 0.25, 1.0, 2.0, 7.5]
+
+
+def _merge_pairs(K, m_iter):
+    """(left, right) sequence positions one merge compares, in the kernel's walk order."""
+    k_max = min(K, 32)
+    inner_d = k_max >> 2
+    total = max(2 * k_max, 64 >> m_iter)
+    dist = min(32, k_max << m_iter)
+    pairs, compared, offset, run_base = [], 0, 0, 0
+    while compared < total:
+        for ii in range(inner_d):
+            pairs.extend((offset + j, offset + j + dist) for j in range(4))
+            compared += 8
+            if ii == inner_d - 1:
+                run_base += 2 * dist
+                offset = run_base
+            else:
+                offset += 4
+    return pairs
+
+
+def _merge_golden(values, indices, pairs, largest):
+    """Stable compare-exchange: the left run keeps the better value, ties to the lower index."""
+    values, indices = list(values), list(indices)
+    for a, b in pairs:
+        va, vb = values[a], values[b]
+        b_better = (vb > va if largest else vb < va) or (
+            vb == va and indices[b] < indices[a]
+        )
+        if b_better:
+            values[a], values[b] = vb, va
+            indices[a], indices[b] = indices[b], indices[a]
+    return values, indices
+
+
+@parametrize(
+    formats=input_output_formats([DataFormat.Float16_b]),
+    K=[4, 8, 16],
+    m_iter=[0, 1, 2],
+    sort_direction=[TopKSortDirection.Descending, TopKSortDirection.Ascending],
+    sort_mode=["unstable", "stable", "fused", "rank_stamped"],
+)
+def test_topk_merge_subtile(
+    formats: InputOutputFormat,
+    K: int,
+    m_iter: int,
+    sort_direction: TopKSortDirection,
+    sort_mode: str,
+):
+    if (K << m_iter) > 32:
+        pytest.skip("run distance K << m_iter exceeds one tile")
+
+    input_dimensions = [32, 128]
+    rows, seq_len = input_dimensions[0], input_dimensions[1] // NUM_STAGES
+    largest = sort_direction == TopKSortDirection.Descending
+    fused_stable = sort_mode == "fused"
+    rank_stamped = sort_mode == "rank_stamped"
+
+    generator = torch.Generator().manual_seed(0x70C0 + 97 * K + 13 * m_iter)
+    # Few distinct values per row so most compared pairs tie.
+    values = torch.tensor(_MERGE_TIE_VALUES, dtype=torch.bfloat16)[
+        torch.randint(len(_MERGE_TIE_VALUES), (rows, seq_len), generator=generator)
+    ]
+    if rank_stamped:
+        # Rank tags order ties by run position, which matches the index order only for in-order indices.
+        indices = torch.arange(seq_len).repeat(rows, 1)
+    else:
+        indices = torch.stack(
+            [torch.randperm(seq_len, generator=generator) for _ in range(rows)]
+        )
+
+    src = torch.empty(input_dimensions, dtype=torch.bfloat16)
+    src[:, :seq_len] = values
+    src[:, seq_len:] = indices.to(torch.int16).view(torch.bfloat16)
+    src_A = get_golden_generator(TilizeGolden)(
+        src.flatten(), input_dimensions, formats.input_format
+    )
+    tile_cnt = (input_dimensions[0] * input_dimensions[1]) // ELEMENTS_PER_TILE
+
+    configuration = TestConfig(
+        test_name="sources/topk_test.cpp",
+        formats=formats,
+        templates=[
+            DEST_SYNC(),
+            TOPK(
+                topk_k=K,
+                topk_matrix_width=input_dimensions[1],
+                topk_sort_direction=sort_direction,
+                topk_stable_sort=sort_mode == "stable",
+                topk_fused_stable=fused_stable,
+                topk_rank_stamped=rank_stamped,
+                topk_merge_only=True,
+                topk_merge_m_iter=m_iter,
+            ),
+        ],
+        runtimes=[
+            INPUT_DIMENSIONS(input_dimensions[0] // 32, input_dimensions[1] // 32),
+            TILE_COUNT(tile_cnt),
+        ],
+        variant_stimuli=StimuliConfig(
+            src_A,
+            formats.input_format,
+            src_A,
+            formats.input_format,
+            formats.output_format,
+            tile_count_A=tile_cnt,
+            tile_count_B=tile_cnt,
+            tile_count_res=tile_cnt,
+        ),
+        dest_acc=(
+            DestAccumulation.Yes
+            if (fused_stable or rank_stamped)
+            else DestAccumulation.No
+        ),
+        unpack_to_dest=False,
+    )
+
+    res_tensor = result_tensor(configuration.run().result, formats.output_format)
+    res_tensor = transform_result_tensor_to_right_form(
+        res_tensor, formats, seq_len, input_dimensions
+    )
+    res = get_golden_generator(UntilizeGolden)(
+        res_tensor, formats.output_format, input_dimensions
+    ).reshape(input_dimensions)
+    res_values = res[:, :seq_len].to(torch.bfloat16)
+    res_indices = res[:, seq_len:].to(torch.bfloat16).view(torch.int16).to(torch.int64)
+
+    pairs = _merge_pairs(K, m_iter)
+    for row in range(rows):
+        golden_values, golden_indices = _merge_golden(
+            values[row].tolist(), indices[row].tolist(), pairs, largest
+        )
+        got_values = res_values[row].float().tolist()
+        got_indices = res_indices[row].tolist()
+        assert (
+            got_values == golden_values
+        ), f"row {row}: values {got_values} != {golden_values}"
+        if sort_mode == "unstable":
+            # Ties may land on either side: each index must still carry its own value.
+            value_of = dict(zip(indices[row].tolist(), values[row].tolist()))
+            for pos, (value, index) in enumerate(zip(got_values, got_indices)):
+                assert (
+                    value_of.get(index) == value
+                ), f"row {row} pos {pos}: index {index} does not hold {value}"
+            assert sorted(got_indices) == sorted(
+                indices[row].tolist()
+            ), f"row {row}: indices are not a permutation"
+        else:
+            assert (
+                got_indices == golden_indices
+            ), f"row {row}: indices {got_indices} != {golden_indices}"

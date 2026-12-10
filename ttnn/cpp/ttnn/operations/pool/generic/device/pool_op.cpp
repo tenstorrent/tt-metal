@@ -7,9 +7,10 @@
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operations/pool/pool_utils.hpp"
 
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <utility>
 #include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 
 /**
  * Generic pool implementation that uses the new sliding window infrastructure.
@@ -156,7 +157,9 @@ Pool2D::tensor_return_value_t Pool2D::create_output_tensors(
     auto output_spec_data = compute_output_specs(op_attr, tensor);
     if (op_attr.return_indices_) {
         DataType index_dtype = get_index_data_type(
-            op_attr.sliding_window_config_.input_hw.first, op_attr.sliding_window_config_.input_hw.second);
+            op_attr.sliding_window_config_.input_hw.first,
+            op_attr.sliding_window_config_.input_hw.second,
+            tt::tt_metal::experimental::get_device_properties(*tensor.input_tensor_.device()).arch());
 
         // the index output spec is the same as the input spec just with a different data type
         tt::tt_metal::TensorLayout output_layout_ind = tt::tt_metal::experimental::tensor_layout_with_custom_alignment(
@@ -240,6 +243,7 @@ std::vector<ttnn::Tensor> pool2d(
     uint32_t memory_used,
     bool config_tensor_in_dram) {
     using OperationType = ttnn::operations::pool::Pool2D;
+    ttnn::verify_numerical_configuration(input_tensor.device()->arch(), compute_kernel_config);
     return ttnn::device_operation::launch<OperationType>(
         OperationType::operation_attributes_t{
             .sliding_window_config_ = sliding_window_config,
