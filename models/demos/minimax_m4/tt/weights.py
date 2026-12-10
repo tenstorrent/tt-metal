@@ -10,7 +10,6 @@ leaves q.k unchanged. Decode stores [rope64 interleaved | V192]; the KV hand-off
 from __future__ import annotations
 
 from collections.abc import Mapping
-from functools import lru_cache
 from types import SimpleNamespace
 
 import torch
@@ -48,11 +47,13 @@ class _LazyExperts(Mapping):
     def __init__(self, w: SyntheticM4Weights, layer: int, n: int):
         self.w, self.layer, self.n = w, layer, n
         self._keys = [f"{e}.{k}.weight" for e in range(n) for k in ("w1", "w3", "w2")]
+        self._cached = (None, None)  # one expert: substate() reads w1/w3/w2 of an expert back to back
 
-    @lru_cache(maxsize=2)
     def _expert(self, e: int):
-        gate, up, down = self.w.ffn_expert(self.layer, "routed_", e)
-        return {"w1": gate.T.contiguous(), "w3": up.T.contiguous(), "w2": down.T.contiguous()}
+        if self._cached[0] != e:
+            gate, up, down = self.w.ffn_expert(self.layer, "routed_", e)
+            self._cached = (e, {"w1": gate.T.contiguous(), "w3": up.T.contiguous(), "w2": down.T.contiguous()})
+        return self._cached[1]
 
     def __getitem__(self, key):
         e, k, _ = key.split(".")

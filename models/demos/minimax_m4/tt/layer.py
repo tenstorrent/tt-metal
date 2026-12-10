@@ -4,6 +4,9 @@
 
 from __future__ import annotations
 
+import os
+from contextlib import contextmanager
+
 import ttnn
 from m4ref import M4Config, SyntheticM4Weights
 from models.demos.minimax_m3.config import MeshConfig
@@ -13,6 +16,24 @@ from models.demos.minimax_m3.tt.mlp import MLP
 
 from .attention import M4PrefillAttention
 from .weights import dense_state_dict, m3_hf_config, moe_state_dict
+
+
+@contextmanager
+def _no_moe_hybrid():
+    """Keep every routed expert on unified_routed_expert_moe.
+
+    M3's default hybrid sends experts with <= 128 tokens to moe_fused_swiglu, whose CBs need 2.10 MB of L1 at
+    M4's emb 7168 x hidden 5120 (budget 1.46 MB on the 11x8 grid): TT_FATAL l1_need <= l1_budget. An explicit
+    M3_MOE_HYBRID_THRESHOLD from the caller still wins.
+    """
+    prev = os.environ.get("M3_MOE_HYBRID_THRESHOLD")
+    if prev is None:
+        os.environ["M3_MOE_HYBRID_THRESHOLD"] = "0"
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop("M3_MOE_HYBRID_THRESHOLD", None)
 
 
 class M4PrefillLayer:
@@ -37,19 +58,21 @@ class M4PrefillLayer:
         )
         gamma = weights.ffn_gamma(layer)
         self.ffn_gain = ttnn.from_torch(
-            gamma.reshape(1, 1, -1, 32), device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT,
+            # Broadcast multiply after an unweighted rms_norm: a weighted rms_norm over H=7168 overflows L1 at 256 rows/chip.
+            gamma.reshape(1, 1, 1, -1), device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
         )
         hf = m3_hf_config(cfg)
         mesh_config = MeshConfig(tuple(mesh_device.shape), tp=1, tp_axis=1)
         ccl = CCLManager(mesh_device, num_links=num_links, topology=topology)
         if cfg.is_moe(layer):
-            self.ffn = MLP(
-                mesh_device, hf, moe_state_dict(weights, layer, cfg), ccl,
-                mesh_config=mesh_config, expert_weight_dtype=expert_weight_dtype, use_ep_moe=True,
-                ep_seq_len_per_chip=seq_len_per_chip, overlap_shared_expert=False,
-                tensor_cache_path=None if cache_path is None else f"{cache_path}/layer{layer}",
-            )
+            with _no_moe_hybrid():
+                self.ffn = MLP(
+                    mesh_device, hf, moe_state_dict(weights, layer, cfg), ccl,
+                    mesh_config=mesh_config, expert_weight_dtype=expert_weight_dtype, use_ep_moe=True,
+                    ep_seq_len_per_chip=seq_len_per_chip, overlap_shared_expert=False,
+                    tensor_cache_path=None if cache_path is None else f"{cache_path}/layer{layer}",
+                )
         else:
             self.ffn = DenseMLP(
                 mesh_device, hf, dense_state_dict(weights, layer), mesh_config, ccl_manager=ccl,
@@ -59,7 +82,7 @@ class M4PrefillLayer:
     def __call__(self, x, src, total_tokens: int):
         a = self.attn(x, src, total_tokens)
         h = a["pre_ffn"]
-        n = ttnn.rms_norm(h, weight=self.ffn_gain, epsilon=self.cfg.eps)
+        n = ttnn.multiply(ttnn.rms_norm(h, epsilon=self.cfg.eps), self.ffn_gain)
         out = ttnn.add(self.ffn(n), h)
         a["out"] = out
         return a
