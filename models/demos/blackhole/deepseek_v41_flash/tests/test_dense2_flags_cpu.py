@@ -24,7 +24,7 @@ def test_router_layout_wide_lo_cores(monkeypatch, S):
     assert all(x in RS.COLS9 and 3 <= y <= 9 and x < GRID_X and y < GRID_Y for x, y in xy)
 
 
-def test_router_layout_default_and_unknown(monkeypatch, expect_error):
+def test_router_layout_default_and_unknown(monkeypatch):
     """unset and "" are the stock 6 x 10 rectangle; an unknown value is refused."""
     monkeypatch.delenv("DSV41_ROUTER_LAYOUT", raising=False)
     unset = [(c.x, c.y) for c in RS.router_cores(5)]
@@ -32,7 +32,8 @@ def test_router_layout_default_and_unknown(monkeypatch, expect_error):
     assert [(c.x, c.y) for c in RS.router_cores(5)] == unset
     assert len(set(unset)) == 60
     monkeypatch.setenv("DSV41_ROUTER_LAYOUT", "wide_hi")
-    with expect_error(AssertionError, "DSV41_ROUTER_LAYOUT='wide_hi'"):
+    # the rel CPU suites run pytest with --noconftest: the root conftest's expect_error fixture does not exist there
+    with pytest.raises(AssertionError, match="DSV41_ROUTER_LAYOUT='wide_hi'"):  # allow-pytest.raises: --noconftest
         RS.router_cores(5)
 
 
