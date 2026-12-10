@@ -21,7 +21,7 @@ RUN_NAME="${MODEL}${VARIANT}"
 # Kimi-K3's and Kimi-K3.1's sc4 and sc1 are 4x4 stages, two per galaxy (their manifests' layout); their _8x4
 # configs keep the one-stage-per-galaxy layout for hand comparisons; K3.1's sc4_rr runs its sc4 stages on the
 # [RING,RING] carve. GLM-5.3's sc4 and sc1 are 8x4 stages; its _4x4 configs run 4x4 stages, two per galaxy, and its
-# _rr configs [RING,RING] 4x4 stages. Mistral-Large-4 runs only as two 36-layer 4x4 stages on one galaxy.
+# _rr configs [RING,RING] 4x4 stages. Mistral-Large-4 runs only as two 4x4 stages on one galaxy (cut 36 by default).
 case "${MODEL}" in
   mistral4|gptoss120b) MODEL_CONFIGS="sc1" ;;
   mistral_large_4)     MODEL_CONFIGS="sc1_4x4" ;;
@@ -341,8 +341,8 @@ case "${MODEL}" in
     REQUIRE_TPS="${PREFILL_REQUIRE_TPS:-1}"
     ;;
   mistral_large_4)
-    # All 72 layers as two 36-layer 4x4 stages, one per tray half of one galaxy (the only binding the adapter
-    # accepts), bound by tt-run discovery as GLM-5.3's sc1_4x4. mistral_large_4_4x4.json holds the layout: SP=4 on
+    # All 72 layers as two 4x4 stages, one per tray half of one galaxy (the only binding the adapter accepts), 36
+    # layers each unless PREFILL_PP_LAYER_COUNTS moves the cut, bound by tt-run discovery as GLM-5.3's sc1_4x4. mistral_large_4_4x4.json holds the layout: SP=4 on
     # mesh axis 0, 2560-token chunks, one slot. The golden is the adapter's prefill_trace_default, the serving
     # capture whose 8192-token prompt the producer pushes; three whole chunks of it are pushed and PCC'd.
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/mistral_large_4_prefill_runner_kv}"

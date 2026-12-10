@@ -36,7 +36,7 @@ from models.demos.deepseek_v3_d_p.utils import kv_cache_utils
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 
 MANIFEST = Path(mistral_large_4.__file__).parents[1] / "manifests" / "mistral_large_4_4x4.json"
-STAGES = [(0, 36), (36, 36)]  # the one layout: two 4x4 stages on one Galaxy
+STAGES = [(0, 36), (36, 36)]  # the default layout: two 4x4 stages on one Galaxy, cut at 36
 BLACKHOLE_DRAM_BANKS = 8
 MESH_WITH_8_DRAM_BANKS = types.SimpleNamespace(dram_grid_size=lambda: types.SimpleNamespace(x=BLACKHOLE_DRAM_BANKS))
 # A Blackhole chip's DRAM as the runner's mesh (256 MiB trace region) reports it (I4, capacity-moe-forward-*.json).

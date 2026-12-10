@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Mistral Large 4 (ML4) prefill performance model: operation models of the ML4 graph on a 4x4 stage, and their
-composition into a time per 2560-token chunk on ML4's only layout, two 36-layer 4x4 stages on one Galaxy.
+composition into a time per 2560-token chunk on ML4's default layout, two 36-layer 4x4 stages on one Galaxy.
 
 Scenario (``Scenario`` fixes every assumption it varies; the rest is fixed below): one user (the manifest's
 ``PREFILL_NUM_USERS``), 2560-token chunks, traced, a 4x4 [LINE, RING] tray-half stage with SP 4 on axis 0 and TP 4 on
