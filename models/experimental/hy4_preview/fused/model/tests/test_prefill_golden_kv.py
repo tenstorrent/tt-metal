@@ -35,7 +35,10 @@ HY4_ROW_TAP_LAYERS ("0,16-51") saves those rows at every sublayer boundary of th
 eager here). HY4_KV_FINAL (a .pt path; needs HY4_KV_LAST_FULL=1): the stack's final hidden state of the prompt's last row
 (PrefillBridge keep_final_hidden / final_hidden: hc_head and the final norm, DFly2's hand-off, #68939) is saved there,
 and with HY4_KV_FINAL_PROMPTS (decode golden .pt files, comma-separated) each golden's prompt is then prefilled from
-position 0 into the same slot (after the caches were read) and its last row's final hidden state saved too. Lines
+position 0 into the same slot (after the caches were read) and its last row's final hidden state saved too. Debug, off
+by default: HY4_KV_FINAL_DUMP (dir; prompts of <= 4,096 tokens) also saves each such prompt's per-layer KV rows and
+full-indexer picks as <dir>/<golden stem>/{kvpe,picks}_layer{L}.pt (DFly2 reads layers 61..77) and, with
+HY4_KV_FINAL_TAP_LAYERS ("0-77"), a row tap of its last row at those layers in <dir>/<golden stem>/tap. Lines
 start with HY4_KVCHECK. Board only.
 """
 
@@ -287,7 +290,23 @@ def test_prefill_golden_kv(mesh_device):
             check_golden_checkpoint(g["meta"])
             p_ids = [int(t) for t in g["input_ids"][: int(g["meta"]["prompt_len"])]]
             t0 = time.perf_counter()
-            m = bridge.prefill(p_ids, user=0)
+            final_dump = os.environ.get("HY4_KV_FINAL_DUMP", "")
+            if final_dump:  # debug: the prompt's KV rows, picks and a row tap of its last row (one chunk)
+                assert len(p_ids) <= pb.CHUNK, "HY4_KV_FINAL_DUMP takes prompts of one chunk"
+                pdir = Path(final_dump) / Path(path).stem
+                pdir.mkdir(parents=True, exist_ok=True)
+                p_layers = parse_layers(os.environ.get("HY4_KV_FINAL_TAP_LAYERS", ""))
+                p_tap = RowTap(mesh_device, [len(p_ids) - 1], p_layers, pdir / "tap") if p_layers else nullcontext()
+                with PickCapture(mesh_device, len(p_ids), 0) as p_cap, p_tap:
+                    m = bridge.prefill(p_ids, user=0)
+                p_host = bridge.read_host()
+                for layer in range(LAYERS):
+                    torch.save(p_host.latent(0, layer, m).to(torch.bfloat16), pdir / f"kvpe_layer{layer}.pt")
+                for layer, got in p_cap.picks.items():
+                    torch.save(got[0][1][:m, :topk].to(torch.int32), pdir / f"picks_layer{layer}.pt")
+                logger.info(f"HY4_KVCHECK {Path(path).name}: KV rows and picks of {m} tokens -> {pdir}")
+            else:
+                m = bridge.prefill(p_ids, user=0)
             finals[Path(path).name] = {
                 **bridge.final_hidden((m - 1) % pb.CHUNK),
                 "position": m - 1,
