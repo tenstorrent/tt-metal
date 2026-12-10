@@ -2075,6 +2075,7 @@ void kernel_main() {
     DataflowBuffer in_buf(cb_input_tiles);
     DataflowBuffer out_buf(cb_output_tiles);
 
+    // One stage zone per line / position regime (cmp_scan, cmp_outer); the row split zones its own passes.
     if constexpr (regime == kRegimeRows) {
         MaybeDeviceZoneScope("cmp_scan");
         scan_lines<
