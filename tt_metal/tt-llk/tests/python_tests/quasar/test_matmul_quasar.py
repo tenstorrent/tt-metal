@@ -270,7 +270,7 @@ def heavyweight_golden_applies(
     input_A_tile_dimensions,
     input_B_tile_dimensions,
 ):
-    """Full 32x32 tiles, no transpose, MX or 2x formats, A and B formats equal.
+    """Full 32x32 tiles, no transpose, no MX or 2x formats, A and B formats equal.
 
     Only the single-tile case was checked against hardware, by hand.
     """
