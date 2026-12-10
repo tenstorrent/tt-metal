@@ -131,3 +131,14 @@ Caveats to report: FSDP=1 here (served key) against unsharded in tasks 1679 and 
 that reason; B and C jobs skip warm-up stages (state = tables plus what the clips bind); the peak inside a forward is not
 read; MINIMAX_H3_PROMPT_KEYFRAMES unset; if a job fails with a device-open error right after a clean job, read the box and
 ask Quad by note before calling it a fault.
+
+## State 22:47 EST 12-09: the running chain is t1682-chain3
+
+- t1682-chain2 never started the chain: the detach wrapper's stream check of the project host (g15blx04, step test) read
+  `unknown` and it ended rc 75 at 22:44 EST. The chain touches no device on the project host (it only does ssh and rsync
+  from it, and checks the yyz2-d30u08 lock itself before each job), so the relaunch uses `--step none`:
+  `ttp detach --step none --idle-ok "..." t1682-chain3 -- bash tt-project/t1682/chain1682.sh 54bc1bd94258...` (22:45 EST,
+  run dir 6477; log state/runs/6477/t1682-chain3.log, rc file t1682-chain3.rc).
+- Stage ok 22:45:45 EST. Job A-1 (device job 1 of 6) started 22:45:59 EST on yyz2-d30u08 with the fixed options
+  (skip '', clips '', est '', clip need 0), 528 s to its deadline, host load 35.59 (1 min) at start.
+- Wake probe: `bash /home/smarton/fasth3/tt-metal/tt-project/t1682/probe1682.sh 0` (raise the number per reported case).
