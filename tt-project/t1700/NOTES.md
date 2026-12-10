@@ -67,3 +67,40 @@ toolkit), df7771699a71 (arm list; RULE.md final, never edit it), e87b49023fa9 (v
    and words in rows1700.sh/qual1700.sh) if under 15 min, else list them in the hand-off.
 8. result.json with `message` for the chat: per arm pass/miss per seed, seconds saved, the largest set of LoFi forwards
    that holds the rule, gap to 8.0 s, the open condition (the user's look at the pairs, message id 1701; no arm on).
+
+## Run 6612 (14:20-14:40 EST of 12-10): scene-1 deliverables done, scene-2 frames crossing the tunnel
+
+Done in this run
+- Cells: e-picture pass (0 seed reads over the allowance, seeds 44 42 43), f-picture pass (0 seed reads over),
+  e-vbench miss and f-vbench miss (each holds on seed 44 only; imaging quality E -0.0039/-0.0078/-0.0069,
+  F -0.0032/-0.0136/-0.0078; motion smoothness holds everywhere), seconds stock 13.86, C 13.23, E 12.89, F 12.55.
+- rows/VBENCH.txt (45 of 45 scores), rows/AUDIO.txt, rows/BACKGROUND.txt (scene-1 block; scene-2 block `no row`),
+  rows/SECONDS.txt, rows/READS.md, look folder /home/smarton/fasth3/private/flash-look-1210b (9 clips, 12 pair files),
+  ledger #9160 (blx04, the folder) and #9161 (yyz2-c21u08, one known_hosts line from a refused box-to-box test).
+- `ROWS` note sent 14:35 EST. Obligation o569: progress filed 14:26 and at the hand-off; receipt NOT yet filed.
+- The chat answer is written: tt-project/t1700/MESSAGE-6612.md, with one placeholder line `@@SCENE2@@`.
+
+Why scene 2 had no rows: the e2 stage's fetch (12:41-12:58 EST) lost the route on all four labels, so its 8 frame
+packs stayed on the lane (whole there, with sha256) and the pic stage skipped the pairs. No 4th device job needed.
+Box to box (lane -> yyz2-c31u02) is not possible: the lane holds no key for the rows host and none may be made, so
+the packs go through blx04. The tunnel gives about 0.5-1.3 MB/s in total, however many streams (1.7 GB each way).
+
+What runs (detached, run folder tt-project/state/runs/6612)
+- t1700-bg2 (bg2-1700.sh): fetch of the 8 packs label by label, then fetch1700.sh clips (unpack, sha check), then
+  rows1700.sh for C, E, F against fl1700d-stock, case sc1s-n243-f6-t, seeds 44 42. Ends `BG2_DONE rc=<n>`.
+- t1700-bg2p (bg2p-1700.sh): two more fetch streams (lofi-3456, lofi-456) beside it. Ends `BG2P_DONE rc=<n>`.
+- Both can be run again after a stop: whole files are skipped, rows1700.sh skips what is made.
+- Faster route if the lane lock is free (`ttp lock --probe yyz2-c21u08`; Quad task 15693 held it all afternoon):
+  `T1700_SEEDS="44 42" bash tt-project/t1700/rowslane1700.sh yyz2-c21u08 <arm> fl1700d-stock sc1s-n243-f6-t`
+  per arm (exit 7 = run the same command again), then stop t1700-bg2 with `ttp detach --stop`.
+
+Next steps (the wake after t1700-bg2 ends)
+1. `tail -n 8 tt-project/state/runs/6612/t1700-bg2.log`; rows exist when
+   `ls $D/post/fl1700d-lofi-{56,456,3456}-vs-fl1700d-stock/bg/*.jsonl` shows 2 files a pair. rc 4: run bg2-1700.sh
+   again detached (it resumes), hand off waiting on it.
+2. `python3 tt-project/t1700/bgsheet1700.py`; read the second-scene block of rows/BACKGROUND.txt in the look folder.
+3. `ttp note "BACKGROUND: ..."`: per arm C, E, F and seed 44, 42 the still share against stock's, ratio_own, and
+   inside or outside by the sheet's rule; a data read that re-judges nothing.
+4. Put that block in MESSAGE-6612.md at `@@SCENE2@@`; result.json `message` = that file, status done, no_push,
+   cells as above; `ttp obligation receipt o569 "<evidence>"`.
+5. Update B (toolkit trim) only if under 15 minutes are free, else it stays listed in the hand-off.
