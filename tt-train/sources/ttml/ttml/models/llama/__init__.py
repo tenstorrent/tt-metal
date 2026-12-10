@@ -70,6 +70,9 @@ class LlamaConfig:
     ``use_composite_sdpa`` runs the attention of the forward without a KV cache through
     ``scaled_dot_product_attention_composite``, which also accepts non-broadcast masks such as
     ``(B, 1, S, S)``. The KV-cache forward picks its SDPA from the mask shape.
+
+    Context parallelism follows the parallelism context: turn CP on before the model is built, since the RoPE tables
+    and the attention op are chosen then, and train at ``max_position_embeddings``.
     """
 
     hidden_size: int = 384

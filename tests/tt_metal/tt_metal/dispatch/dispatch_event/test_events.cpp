@@ -18,7 +18,7 @@
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include "device/device_manager.hpp"
 #include "impl/dispatch/dispatch_settings.hpp"
-#include "impl/dispatch/system_memory_manager.hpp"
+#include "impl/dispatch/host_cq.hpp"
 #include "gtest/gtest.h"
 #include <tt-logger/tt-logger.hpp>
 #include "impl/context/metal_context.hpp"
@@ -47,7 +47,7 @@ TEST_F(UnitMeshCQEventFixture, TestEventsDataMovementWrittenToCompletionQueueInO
     for (const DataMovementMode data_movement_mode : {DataMovementMode::READ, DataMovementMode::WRITE}) {
         auto start = std::chrono::system_clock::now();
 
-        uint32_t completion_queue_base = device->sysmem_manager().get_completion_queue_read_ptr(0);
+        uint32_t completion_queue_base = host_cq(*device, 0).completion_queue_read_ptr();
 
         vector<std::shared_ptr<distributed::MeshBuffer>> buffers;
         for (size_t i = 0; i < num_buffers; i++) {
@@ -72,7 +72,7 @@ TEST_F(UnitMeshCQEventFixture, TestEventsDataMovementWrittenToCompletionQueueInO
             for (size_t i = 0; i < num_buffers; i++) {
                 uint32_t host_addr =
                     last_read_address + (i * completion_queue_page_size) + completion_queue_event_offset;
-                device->sysmem_manager().backing().read_cq_memory(&event, sizeof(uint32_t), host_addr);
+                cq_backing(*device).read_cq_memory(&event, sizeof(uint32_t), host_addr);
                 EXPECT_EQ(event, ++expected_event_id);  // Event ids start at 1
             }
         } else if (data_movement_mode == DataMovementMode::READ) {
@@ -80,7 +80,7 @@ TEST_F(UnitMeshCQEventFixture, TestEventsDataMovementWrittenToCompletionQueueInO
                 // Extra entry in the completion queue is from the buffer read data.
                 uint32_t host_addr =
                     completion_queue_base + ((2 * i + 1) * completion_queue_page_size) + completion_queue_event_offset;
-                device->sysmem_manager().backing().read_cq_memory(&event, sizeof(uint32_t), host_addr);
+                cq_backing(*device).read_cq_memory(&event, sizeof(uint32_t), host_addr);
                 EXPECT_EQ(event, ++expected_event_id);  // Event ids start at 1
                 last_read_address = host_addr - completion_queue_event_offset + completion_queue_page_size;
             }
@@ -93,15 +93,14 @@ TEST_F(UnitMeshCQEventFixture, TestEventsDataMovementWrittenToCompletionQueueInO
 TEST_F(UnitMeshCQEventFixture, TestEventsEnqueueRecordEventIssueQueueWrap) {
     auto mesh_device = this->devices_[0];
     auto& cq = mesh_device->mesh_command_queue();
-    const SystemMemoryManager& sysmem = mesh_device->impl().get_devices()[0]->sysmem_manager();
-    const uint8_t cq_id = static_cast<uint8_t>(cq.id());
-    const uint32_t issue_queue_size = sysmem.get_issue_queue_size(cq_id);
+    const HostCq& device_cq = host_cq(*mesh_device->impl().get_devices()[0], static_cast<uint8_t>(cq.id()));
+    const uint32_t issue_queue_size = device_cq.issue_queue_size();
     constexpr size_t max_events = 100000;
     size_t num_events = max_events;
     bool capped_by_queue = false;
     bool wrapped = false;
     uint32_t cmds_issued_per_cq = 0;
-    uint32_t write_ptr = sysmem.get_issue_queue_write_ptr(cq_id);
+    uint32_t write_ptr = device_cq.issue_queue_write_ptr();
 
     auto start = std::chrono::system_clock::now();
 
@@ -110,7 +109,7 @@ TEST_F(UnitMeshCQEventFixture, TestEventsEnqueueRecordEventIssueQueueWrap) {
         EXPECT_EQ(event.impl().id(), cmds_issued_per_cq + 1);  // Event ids start at 1
         EXPECT_EQ(event.impl().mesh_cq_id(), cq.id());
         cmds_issued_per_cq++;
-        const uint32_t next_write_ptr = sysmem.get_issue_queue_write_ptr(cq_id);
+        const uint32_t next_write_ptr = device_cq.issue_queue_write_ptr();
         if (next_write_ptr < write_ptr) {
             wrapped = true;
         } else if (i == 0) {
@@ -264,7 +263,7 @@ TEST_F(UnitMeshCQEventFixture, TestEventsMixedWriteBufferRecordWaitSynchronize) 
 
     auto start = std::chrono::system_clock::now();
 
-    uint32_t completion_queue_base = device->sysmem_manager().get_completion_queue_read_ptr(0);
+    uint32_t completion_queue_base = host_cq(*device, 0).completion_queue_read_ptr();
     for (size_t i = 0; i < num_buffers; i++) {
         log_debug(tt::LogTest, "i: {} - Going to record event, write, wait, synchronize.", i);
         auto event = std::make_shared<distributed::MeshEvent>(cq.enqueue_record_event_to_host());
@@ -289,7 +288,7 @@ TEST_F(UnitMeshCQEventFixture, TestEventsMixedWriteBufferRecordWaitSynchronize) 
     uint32_t event_id;
     for (size_t i = 0; i < num_buffers * num_events_per_cq; i++) {
         uint32_t host_addr = completion_queue_base + (i * completion_queue_page_size) + completion_queue_event_offset;
-        device->sysmem_manager().backing().read_cq_memory(&event_id, sizeof(uint32_t), host_addr);
+        cq_backing(*device).read_cq_memory(&event_id, sizeof(uint32_t), host_addr);
         EXPECT_EQ(event_id, ++expected_event_id);
     }
 
