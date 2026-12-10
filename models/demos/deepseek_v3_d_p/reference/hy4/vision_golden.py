@@ -331,6 +331,58 @@ def run_image(
             print(json.dumps(info))
 
 
+def record_image_decode(model_dir: Path, image_dir: Path, steps: int, stamp: dict) -> dict:
+    """The first ``steps`` greedy tokens of an image golden's prompt from the official transformers 5.24.0
+    ``HYV4VLTextModel`` (78 layers, the checkpoint's bf16, eager; hf_harness.load_truncated_model), fed the golden's
+    ``inputs_embeds`` and 3-axis ``position_ids``; every decode step's positions come from the official
+    ``HYV4VLModel.compute_3d_position_ids`` (cache length + rope delta on all three axes). Saved as
+    ``<image_dir>/hf_decode.pt``."""
+    from safetensors.torch import load_file
+    from transformers.models.hy_v4_vl.modeling_hy_v4_vl import HYV4VLModel
+
+    from models.experimental.hy4_preview.reference.hf_harness import checkpoint_tensors, load_truncated_model
+
+    t0 = time.perf_counter()
+    pr = load_file(str(image_dir / "prompt.safetensors"))
+    model = load_truncated_model(model_dir, 78, torch.bfloat16)
+    (head,) = checkpoint_tensors(["lm_head.weight"], model_dir, F32)
+    embed = model.embed_tokens.weight
+    fake = type("M", (), {})()
+    fake.rope_deltas = torch.tensor([[int(pr["rope_delta"])]])
+    tokens, logits, positions = [], [], []
+    with torch.no_grad():
+        x = pr["inputs_embeds"].to(torch.bfloat16)[None]
+        pos = pr["position_ids"][:, None, :]
+        out = model(inputs_embeds=x, position_ids=pos, use_cache=True)
+        cache = out.cache if hasattr(out, "cache") else out.past_key_values
+        for step in range(steps):
+            lg = out.last_hidden_state[0, -1].float() @ head.T
+            tokens.append(int(lg.argmax()))
+            logits.append(lg)
+            if step == steps - 1:
+                break
+            e = embed[torch.tensor([[tokens[-1]]])]
+            pos = HYV4VLModel.compute_3d_position_ids(fake, input_ids=None, inputs_embeds=e, cache=cache)
+            positions.append(pos[:, 0, 0].tolist())
+            out = model(inputs_embeds=e, position_ids=pos, use_cache=True, cache=cache)
+    rec = {
+        "meta": {
+            "image_golden": str(image_dir),
+            "steps": steps,
+            "reference": "transformers 5.24.0 HYV4VLTextModel, the checkpoint's bf16 (fp32 modules in fp32), eager; lm_head fp32",
+            "stamp": stamp,
+            "seconds": time.perf_counter() - t0,
+        },
+        "tokens": torch.tensor(tokens),
+        "logits": torch.stack(logits),
+        "decode_position_ids": torch.tensor(
+            positions
+        ),  # [steps - 1, 3]: the T/H/W position of each decode step's token
+    }
+    torch.save(rec, image_dir / "hf_decode.pt")
+    return rec
+
+
 def main(argv=None) -> int:
     from models.demos.deepseek_v3_d_p.reference.hy4.checkpoint import Hy4Checkpoint
 
@@ -342,6 +394,12 @@ def main(argv=None) -> int:
         "--prefill-layers", type=int, default=0, help="also the full prefill trace (78) for the FIRST image"
     )
     ap.add_argument("--threads", type=int, default=24)
+    ap.add_argument(
+        "--hf-decode-steps",
+        type=int,
+        default=0,
+        help="only: official bf16 greedy tokens of an existing image golden (--images)",
+    )
     ap.add_argument("--hf-repo-id", default=None)
     ap.add_argument("--hf-revision", default=None)
     args = ap.parse_args(argv)
@@ -349,6 +407,7 @@ def main(argv=None) -> int:
     model_dir = Path(args.model_dir)
     ckpt = Hy4Checkpoint(model_dir)
     import transformers
+    from transformers import AutoTokenizer
 
     stamp = {
         "checkpoint": ckpt.stamp(args.hf_repo_id, args.hf_revision),
@@ -363,6 +422,23 @@ def main(argv=None) -> int:
             "code_commit": _code_commit(),
         },
     }
+    if args.hf_decode_steps:
+        from models.experimental.hy4_preview.reference.hf_harness import decode_stamp
+
+        for kind in args.images.split(","):
+            rec = record_image_decode(
+                model_dir,
+                Path(args.out) / kind,
+                args.hf_decode_steps,
+                decode_stamp(model_dir, args.hf_repo_id, args.hf_revision),
+            )
+            text = AutoTokenizer.from_pretrained(str(model_dir)).decode(rec["tokens"].tolist())
+            print(
+                json.dumps(
+                    {"image": kind, "tokens": rec["tokens"].tolist(), "text": text, "seconds": rec["meta"]["seconds"]}
+                )
+            )
+        return 0
     vit_w = V.vit_weights(ckpt)
     tf_vit = official_vit(model_dir, vit_w)
     layer0, rotary, tcfg = official_layer0(model_dir, ckpt)
