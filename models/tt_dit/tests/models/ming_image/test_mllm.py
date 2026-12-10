@@ -162,10 +162,7 @@ def test_mllm_layer(*, mesh_device: ttnn.MeshDevice, layer: int) -> None:
             ref_idx = ref(prompt, "moe_topk_idx")[layer - 1]
             r = routing[layer]
             mism = set_mismatch(r.indices, ref_idx)
-            logger.info(
-                f"{name}: routing differs from the reference on {mism}/{seq_len} tokens; "
-                f"expert rows per device {r.stats['rows_per_device']} (dense {r.stats['dense_rows_per_device']})"
-            )
+            logger.info(f"{name}: routing differs from the reference on {mism}/{seq_len} tokens")
             # near-ties: the reference's own bf16-vs-fp32 routing differs on 13-15 tokens at layer 1 and a
             # bf16 rerun of the reference on 12-17 (RUN/reference/cpu-mllm/floor.json)
             assert mism <= ROUTING_MISMATCH_MAX * seq_len
@@ -257,7 +254,7 @@ def test_mllm_prefill(*, mesh_device: ttnn.MeshDevice) -> None:
                 checks(f"floor: bf16 reference vs fp32 reference {k} {tag}", fp32[k].float(), expected[k].float(), pcc=None)
 
         if prompt == 0:
-            # warm timing of the whole prefill + directvlm (host routing round trips included)
+            # warm timing of the whole prefill + directvlm (routing on device: no host round trips)
             times = []
             for _ in range(3):
                 ttnn.synchronize_device(mesh_device)
@@ -265,17 +262,10 @@ def test_mllm_prefill(*, mesh_device: ttnn.MeshDevice) -> None:
                 o = model.encode(inputs=inputs)
                 ttnn.synchronize_device(mesh_device)
                 times.append(time.time() - t)
-                route_wait = sum(r.stats["route_wait_s"] for r in o.routing.values())
-                plan_s = sum(r.stats["plan_s"] for r in o.routing.values())
-                logger.info(
-                    f"TIMING run {len(times)}: {times[-1] * 1000:.1f} ms, of which waiting for the router read-backs "
-                    f"{route_wait * 1000:.1f} ms and host routing tables (build + upload) {plan_s * 1000:.1f} ms"
-                )
                 del o
             logger.info(
                 f"TIMING MLLM prefill + proj_directvlm S={seq_len}: warm {min(times) * 1000:.1f} ms "
-                f"(runs {[round(t * 1000, 1) for t in times]}); host round trips: {len(out.routing)} router reads "
-                f"(one per MoE layer) + {len(out.routing)} routing-table uploads"
+                f"(runs {[round(t * 1000, 1) for t in times]})"
             )
 
     out_dir = os.environ.get("MING_METRICS_OUT")
@@ -283,3 +273,209 @@ def test_mllm_prefill(*, mesh_device: ttnn.MeshDevice) -> None:
         Path(out_dir).mkdir(parents=True, exist_ok=True)
         (Path(out_dir) / "test_mllm_prefill.json").write_text(json.dumps(checks.rows, indent=1))
     checks.finish()
+
+
+# ---------------------------------------------------------------------------------------------------
+# device routing vs the host-routing path
+# ---------------------------------------------------------------------------------------------------
+
+
+def _diff(name: str, a: torch.Tensor, b: torch.Tensor) -> bool:
+    d = (a.float() - b.float()).abs()
+    n = int((d > 0).sum())
+    logger.info(f"COMPARE {name}: max abs diff {d.max().item():.3e}, {n}/{d.numel()} elements differ")
+    return n == 0
+
+
+@pytest.mark.parametrize("mesh_device", MESH, indirect=True)
+@pytest.mark.parametrize("device_params", [line_params], indirect=True)
+def test_mllm_device_routing(*, mesh_device: ttnn.MeshDevice) -> None:
+    """Routing kept on the device (default) against the 1c host-routing path, both spec prompts.
+
+    The expert sets of every MoE layer must be identical and the outputs (every hidden state, the query states and
+    proj_directvlm) bit-identical to the host path's (query rows and directvlm taken as in 1c: by slicing). Also
+    times the device path for prompt 0 warm and then prompt 1, a new prompt length, on its first call (program cache
+    hits expected: no recompilation) and warm.
+    """
+    model = MingMllm.from_checkpoint(MING_WEIGHTS, mesh_device=mesh_device, ccl_manager=make_ccl(mesh_device))
+    cfg = model.cfg
+    keep = set(range(cfg.num_layers))
+    sync = lambda: ttnn.synchronize_device(mesh_device)  # noqa: E731
+
+    def run(prompt: int):
+        inputs = model.prepare_inputs(text_ids(prompt))
+        sync()
+        t = time.time()
+        out = model.encode(inputs=inputs, keep_hidden_states=keep)
+        sync()
+        return out, time.time() - t
+
+    times = {}
+    model.host_routing = False
+    _, times["device p0 first"] = run(0)
+    times["device p0 warm"] = min(run(0)[1] for _ in range(3))
+    _, times["device p1 first (new length)"] = run(1)
+    times["device p1 warm"] = min(run(1)[1] for _ in range(2))
+    dev = {p: run(p)[0] for p in PROMPTS}
+
+    model.host_routing = True
+    run(0)
+    times["host p0 warm"] = run(0)[1]
+    host_out = {p: run(p)[0] for p in PROMPTS}
+    for k, v in times.items():
+        logger.info(f"TIMING {k}: {v * 1000:.1f} ms")
+
+    ok = True
+    for p in PROMPTS:
+        d, h = dev[p], host_out[p]
+        S, L = d.seq_len, d.text_len
+        for i in sorted(d.routing):
+            same = torch.equal(d.routing[i].indices, h.routing[i].indices)
+            if not same:
+                n = set_mismatch(d.routing[i].indices, h.routing[i].indices)
+                logger.info(f"COMPARE p{p} layer {i}: expert ids differ ({n} tokens with a different set)")
+            ok &= same
+            ok &= _diff(f"p{p} layer {i} routing weights", d.routing[i].weights, h.routing[i].weights)
+        for i in sorted(h.hidden_states):
+            ok &= _diff(f"p{p} hidden_states[{i}] (rows < S={S})", host(d.hidden_states[i], S), host(h.hidden_states[i], S))
+        legacy_query = host(model._rows(h.hidden_states[cfg.num_layers], L + 1, L + 1 + NUM_QUERY))
+        legacy_dv = host(model.project_directvlm(h.hidden_states, L))
+        ok &= _diff(f"p{p} query_states", host(d.query_states), legacy_query)
+        ok &= _diff(f"p{p} directvlm (L={L})", host(d.directvlm_padded, L), legacy_dv)
+        ok &= _diff(f"p{p} directvlm via the device slice", host(d.directvlm), legacy_dv)
+    assert ok, "device routing does not reproduce the host-routing path exactly (see COMPARE lines)"
+
+
+@pytest.mark.parametrize("mesh_device", MESH, indirect=True)
+@pytest.mark.parametrize("device_params", [{**line_params, "trace_region_size": 200_000_000}], indirect=True)
+def test_mllm_trace_breakdown(*, mesh_device: ttnn.MeshDevice) -> None:
+    """Device time of the encode's parts, measured as the replay time of a trace of each part (no dispatch cost):
+    attention, dense MLP, MoE router, combine-matrix build, routed experts, shared expert, whole dense and MoE
+    layers, the whole prefill, and the connector. Logs `BREAKDOWN <part>: <ms>` lines; asserts nothing."""
+    from models.tt_dit.encoders.ming_image.connector import MingConnector, MingConnectorConfig, load_connector_state_dict
+    from models.tt_dit.utils.tracing import Tracer
+
+    model = MingMllm.from_checkpoint(MING_WEIGHTS, mesh_device=mesh_device, ccl_manager=make_ccl(mesh_device))
+    connector = MingConnector(MingConnectorConfig.from_checkpoint(MING_WEIGHTS), mesh_device=mesh_device)
+    connector.load_torch_state_dict(load_connector_state_dict(MING_WEIGHTS))
+    sync = lambda: ttnn.synchronize_device(mesh_device)  # noqa: E731
+
+    inputs = model.prepare_inputs(text_ids(0))
+    x, cos, sin, mask, qrows = model.device_inputs(inputs)
+    rows = model.text_rows_padded(inputs.text_len, x.shape[2])
+    dense, moe = model.layers[0], model.layers[1]
+    ckc = moe.compute_kernel_config
+    h = moe.norms.post_attention_layernorm.forward(x, compute_kernel_config=ckc)
+    w, idx = moe.gate.forward(h, mask)
+    combine = moe.experts.device_combine(w, idx)
+    q = ttnn.reshape(model.encode(inputs=inputs).query_states, [1, NUM_QUERY, model.cfg.hidden_size])
+    sync()
+
+    parts = {
+        "attention (+ input norm)": lambda: dense.attention.forward(dense.norms.input_layernorm.forward(x, compute_kernel_config=ckc), cos, sin),
+        "dense MLP (layer 0)": lambda: dense.mlp.forward(h),
+        "MoE router": lambda: moe.gate.forward(h, mask),
+        "MoE combine-matrix build": lambda: moe.experts.device_combine(w, idx),
+        "MoE routed experts (incl. combine matmul + all-reduce)": lambda: moe.experts.forward_routed_dense(h, combine),
+        "MoE shared expert": lambda: moe.experts._swiglu(h, *moe.experts.shared),  # noqa: SLF001
+        "layer 0 (dense)": lambda: dense.forward(x, cos=cos, sin=sin, image_mask=mask, seq_len=x.shape[2])[0],
+        "layer 1 (MoE)": lambda: moe.forward(x, cos=cos, sin=sin, image_mask=mask, seq_len=x.shape[2])[0],
+        "whole prefill + directvlm": lambda: model.prefill_device(x, cos, sin, mask, qrows, directvlm_rows=rows),
+        "connector": lambda: connector.forward(q),
+    }
+
+    # pieces of the routed experts and of one connector layer
+    ex = moe.experts
+    epd = ex.experts_per_device
+    S, H = h.shape[2], h.shape[3]
+    xs = ttnn.repeat(h, ttnn.Shape([1, epd, 1, 1]))
+    g = ttnn.matmul(xs, ex.gate_proj_stacked, compute_kernel_config=ckc)
+    u = ttnn.matmul(xs, ex.up_proj_stacked, compute_kernel_config=ckc)
+    hh = ttnn.mul(ttnn.silu(g), u)
+    y = ttnn.reshape(ttnn.matmul(hh, ex.down_proj_stacked, compute_kernel_config=ckc), (1, 1, epd * S, H))
+    y32 = ttnn.typecast(y, ttnn.float32)
+    part = ttnn.typecast(ttnn.matmul(combine, y32, dtype=ttnn.float32, compute_kernel_config=ckc), ttnn.bfloat16)
+
+    def allreduce(t):
+        for axis in (1, 0):
+            t = ex.ccl_manager.reduce_scatter(t, dim=3, mesh_axis=axis)
+        for axis in (0, 1):
+            t = ex.ccl_manager.all_gather(t, dim=3, mesh_axis=axis, use_hyperparams=False)
+        return t
+
+    layer = connector.layers[0]
+    cx = ttnn.typecast(connector.proj_in.forward(q), ttnn.float32)
+    ccos, csin = connector._rope(NUM_QUERY)  # noqa: SLF001
+    cn = layer.post_attention_layernorm.forward(cx)
+    parts |= {
+        "experts: repeat x": lambda: ttnn.repeat(h, ttnn.Shape([1, epd, 1, 1])),
+        "experts: gate + up bmm": lambda: (ttnn.matmul(xs, ex.gate_proj_stacked, compute_kernel_config=ckc),
+                                           ttnn.matmul(xs, ex.up_proj_stacked, compute_kernel_config=ckc)),
+        "experts: silu * up": lambda: ttnn.mul(ttnn.silu(g), u),
+        "experts: down bmm": lambda: ttnn.matmul(hh, ex.down_proj_stacked, compute_kernel_config=ckc),
+        "experts: typecast y fp32": lambda: ttnn.typecast(y, ttnn.float32),
+        "experts: combine fp32 matmul + typecast": lambda: ttnn.typecast(
+            ttnn.matmul(combine, y32, dtype=ttnn.float32, compute_kernel_config=ckc), ttnn.bfloat16),
+        "experts: all-reduce (2 reduce-scatter + 2 all-gather)": lambda: allreduce(part),
+        "connector layer 0": lambda: layer.forward(cx, cos=ccos, sin=csin),
+        "connector layer 0 attention (+ norm)": lambda: layer.self_attn.forward(
+            layer.input_layernorm.forward(cx), cos=ccos, sin=csin, out_dtype=ttnn.float32),
+        "connector layer 0 MLP": lambda: layer.mlp.forward(cn, out_dtype=ttnn.float32),
+    }
+    for name, fn in parts.items():
+        tracer = Tracer(lambda fn=fn: fn(), device=mesh_device, clone_prep_inputs=False)
+        tracer()
+        sync()
+        times = []
+        for _ in range(5):
+            t = time.time()
+            tracer()
+            sync()
+            times.append(time.time() - t)
+        t = time.time()
+        fn()
+        sync()
+        untraced = time.time() - t
+        logger.info(f"BREAKDOWN {name}: traced {min(times) * 1000:.2f} ms (untraced {untraced * 1000:.2f} ms)")
+        tracer.release_trace()
+
+
+@pytest.mark.parametrize("mesh_device", MESH, indirect=True)
+@pytest.mark.parametrize("device_params", [line_params], indirect=True)
+def test_mllm_encode_profile(*, mesh_device: ttnn.MeshDevice) -> None:
+    """Device profile windows of the prompt encode (run under Tracy with MING_PROFILE=1): the whole MLLM prefill +
+    proj_directvlm, one dense and one MoE layer, and the connector. Logs the warm wall time of each window."""
+    if os.environ.get("MING_PROFILE", "0") != "1":
+        pytest.skip("MING_PROFILE=1 (under Tracy) only")
+    from tracy import signpost
+
+    from models.tt_dit.encoders.ming_image.connector import MingConnector, MingConnectorConfig, load_connector_state_dict
+
+    model = MingMllm.from_checkpoint(MING_WEIGHTS, mesh_device=mesh_device, ccl_manager=make_ccl(mesh_device))
+    connector = MingConnector(MingConnectorConfig.from_checkpoint(MING_WEIGHTS), mesh_device=mesh_device)
+    connector.load_torch_state_dict(load_connector_state_dict(MING_WEIGHTS))
+    sync = lambda: ttnn.synchronize_device(mesh_device)  # noqa: E731
+
+    inputs = model.prepare_inputs(text_ids(0))
+    tables = model.device_tables(inputs)
+    hx = model.hidden_to_device(inputs.inputs_embeds)
+    q = model.encode(inputs=inputs).query_states
+    q = ttnn.reshape(q, [1, q.shape[-2], q.shape[-1]])
+
+    def window(name, fn):
+        fn()
+        sync()
+        ttnn.ReadDeviceProfiler(mesh_device)
+        signpost(f"{name}_start")
+        t = time.time()
+        fn()
+        sync()
+        wall = time.time() - t
+        signpost(f"{name}_stop")
+        ttnn.ReadDeviceProfiler(mesh_device)
+        logger.info(f"TIMING window {name}: wall {wall * 1000:.1f} ms")
+
+    window("mllm_encode", lambda: model.encode(inputs=inputs))
+    window("mllm_layer0_dense", lambda: model.forward_layers(hx, inputs, layers=[0], tables=tables))
+    window("mllm_layer1_moe", lambda: model.forward_layers(hx, inputs, layers=[1], tables=tables))
+    window("connector", lambda: connector.forward(q))

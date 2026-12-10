@@ -7,7 +7,8 @@
     prompt -> tokenizer (host) -> MLLM prefill (BailingMoeV2, once) -> query states -> connector (once)
            -> caption features: connector output + proj_directvlm of the MLLM hidden states
            -> DiT caption prep + context refiner (once per image)
-           -> num_inference_steps x [DiT forward -> host FlowMatch Euler step]
+           -> num_inference_steps x [DiT forward -> FlowMatch Euler step], latents on device, the DiT step traced
+              (steps with dt = 0, i.e. the last one, are skipped: they leave the latents unchanged)
            -> VAE decode (RGBA)
 
 The sampling follows the reference pipeline (github.com/inclusionAI/Ming-Image, `diffusion/pipeline.py`): fp32 noise
@@ -20,6 +21,7 @@ not implemented here.
 from __future__ import annotations
 
 import json
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -43,6 +45,7 @@ from ...models.vae.vae_ming_image import MingVaeDecoderAdapter
 from ...parallel.config import DiTParallelConfig, ParallelFactor, VaeHWParallelConfig
 from ...parallel.manager import CCLManager
 from ...utils import tensor as tensor_utils
+from ...utils.tracing import Tracer
 
 # The reference processor's text-to-image chat text (BailingMM2Processor.apply_chat_template with one HUMAN text
 # message and add_generation_prompt=True): a fixed system turn, the prompt, then the assistant role.
@@ -50,6 +53,64 @@ CHAT_TEMPLATE = (
     "<role>SYSTEM</role>你是一个友好的AI助手。\n\ndetailed thinking off<|role_end|>"
     "<role>HUMAN</role>{prompt}<|role_end|><role>ASSISTANT</role>"
 )
+
+
+def _live_buffers(device: ttnn.MeshDevice) -> set[tuple[int, int, str]]:
+    """(address, size per bank, buffer type) of every allocated device buffer outside the trace region."""
+    out = set()
+    for b in ttnn._ttnn.reports.get_buffers(device):
+        kind = str(b.buffer_type)
+        if "TRACE" not in kind.upper():
+            out.add((b.address, b.max_size_per_bank, kind))
+    return out
+
+
+class GuardedTracer:
+    """A Tracer whose replay never writes a buffer someone else owns.
+
+    A ttnn trace replays its captured intermediates at the addresses they had during capture, which were freed when
+    capture ended; a buffer allocated after the capture and still alive at replay (e.g. the weights of a DiT rebuilt
+    in the same process) can sit there and be overwritten. Replay writes only (a) the tracer's own inputs, outputs and
+    the weights, all alive at the end of the capture, and (b) memory that was free then. So before each replay the
+    live buffers are compared with those at the end of the capture: any other buffer still alive (apart from this
+    call's own inputs, which are copied into the trace's inputs first) may overlap (b), and the trace is released and
+    captured again with that buffer in place. The scan (``ttnn._ttnn.reports.get_buffers``) takes ~50 ms on the 4x8
+    mesh.
+    """
+
+    def __init__(self, function, *, device: ttnn.MeshDevice) -> None:
+        self._function = function
+        self._device = device
+        self._tracer: Tracer | None = None
+        self._owned: set[tuple[int, int, str]] = set()
+        self.captures = 0
+        self.check_s = 0.0  # time of the last check
+
+    def __call__(self, *args, **kwargs):
+        mine = {a.buffer_address() for a in args if isinstance(a, ttnn.Tensor) and a.device() is not None}
+        if self._tracer is not None:
+            t = time.time()
+            foreign = {b for b in _live_buffers(self._device) - self._owned if b[0] not in mine}
+            self.check_s = time.time() - t
+            if foreign:
+                logger.info(
+                    f"encode trace: {len(foreign)} buffers allocated since capture are alive (e.g. "
+                    f"{sorted(foreign)[:4]}; this call's inputs at {sorted(mine)}); recapturing"
+                )
+                self.release()
+        if self._tracer is None:
+            self._tracer = Tracer(self._function, device=self._device, clone_prep_inputs=False)
+            out = self._tracer(*args, **kwargs)
+            self._owned = _live_buffers(self._device)
+            self.captures += 1
+            return out
+        return self._tracer(*args, **kwargs)
+
+    def release(self) -> None:
+        if self._tracer is not None:
+            self._tracer.release_trace()
+            self._tracer = None
+            self._owned = set()
 
 
 class FlowMatchEulerSchedule:
@@ -80,16 +141,25 @@ class MingImageTimings:
     load_s: dict[str, float] = field(default_factory=dict)
     encode_s: float = 0.0
     caption_s: float = 0.0
-    step_s: list[float] = field(default_factory=list)
-    decode_s: float = 0.0
+    step_s: list[float] = field(default_factory=list)  # per forward; dispatch times only if steps_synced is False
+    steps_synced: bool = True
+    loop_s: float = 0.0  # the whole sampling loop: steps plus latent upload / download
+    decode_s: float = 0.0  # VAE decode (upload, decoder, download) and postprocessing to PIL
+    vae_s: float = 0.0  # the VAE decode part of decode_s
     total_s: float = 0.0
 
+    def step_median(self) -> float:
+        """Median time per forward; the loop's mean when the steps were not synced one by one."""
+        if not self.step_s:
+            return 0.0
+        return float(np.median(self.step_s)) if self.steps_synced else self.loop_s / len(self.step_s)
+
     def summary(self) -> str:
-        steps = sum(self.step_s)
+        steps = sum(self.step_s) if self.steps_synced else self.loop_s
         return (
             f"encode {self.encode_s:.2f}s, caption {self.caption_s:.2f}s, "
-            f"{len(self.step_s)} steps {steps:.2f}s ({steps / max(len(self.step_s), 1):.3f}s/step), "
-            f"decode {self.decode_s:.2f}s, total {self.total_s:.2f}s"
+            f"{len(self.step_s)} forwards {steps:.2f}s ({steps / max(len(self.step_s), 1):.3f}s/forward), "
+            f"decode {self.decode_s:.2f}s (vae {self.vae_s:.2f}s), total {self.total_s:.2f}s"
         )
 
 
@@ -156,8 +226,20 @@ class MingImagePipeline:
         self.load_timings["vae"] = time.time() - t
         logger.info("loaded: " + ", ".join(f"{k} {v:.1f}s" for k, v in self.load_timings.items()))
 
+        self._tracers: dict[tuple, Tracer] = {}
+        # Sync the device after every step (per-step times in `last_timings.step_s`); off, the steps are queued
+        # back to back (step_s then holds dispatch times; `loop_s` is the measured time), ~2 ms per step faster.
+        self.sync_steps = False
         self.last_timings: MingImageTimings | None = None
         self.last_latents: torch.Tensor | None = None
+
+        # The prompt encode (MLLM prefill + connector, ~2000 small ops) replays a trace per sequence bucket; it
+        # needs a trace region on the mesh (device_params trace_region_size). Off by default: a replay writes the
+        # capture's freed intermediates, so it is guarded (GuardedTracer), and the guard's buffer scan (~50 ms) plus
+        # the recapture it forces whenever a buffer allocated since stays alive (one does across generations) cost
+        # more than the ~50 ms the trace saves. MING_TRACE_ENCODE=1 turns it on.
+        self.trace_encode = os.environ.get("MING_TRACE_ENCODE", "0") == "1"
+        self._encode_tracers: dict[tuple[int, int], GuardedTracer] = {}
 
     # ------------------------------------------------------------------------------------------------------------
     # host helpers
@@ -181,14 +263,33 @@ class MingImagePipeline:
     # stages
     # ------------------------------------------------------------------------------------------------------------
 
-    def encode_prompt(self, prompt: str) -> tuple[torch.Tensor, torch.Tensor]:
-        """Prompt -> (cap_feats [1, 256, 2560] connector output, cap_feats_2 [1, L_text, 3840] direct-VLM features)."""
-        out = self.mllm.encode(self.tokenize(prompt))
-        q = out.query_states
+    def _encode_device(self, x, cos, sin, mask, query_rows, *, directvlm_rows: int) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """MLLM prefill + connector on device (traceable): (connector output [1, 256, 2560], directvlm rows)."""
+        q, dv = self.mllm.prefill_device(x, cos, sin, mask, query_rows, directvlm_rows=directvlm_rows)
         q = ttnn.reshape(q, [1, q.shape[-2], q.shape[-1]])
-        cond = self.connector.forward(q)
+        return self.connector.forward(q), dv
+
+    def encode_prompt(self, prompt: str, *, traced: bool | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        """Prompt -> (cap_feats [1, 256, 2560] connector output, cap_feats_2 [1, L_text, 3840] direct-VLM features).
+
+        Every device shape depends only on the tile-padded sequence length (and L rounded up to 128 for
+        proj_directvlm), so a new prompt length in the same bucket reuses the compiled programs and the trace."""
+        traced = self.trace_encode if traced is None else traced
+        inputs = self.mllm.prepare_inputs(self.tokenize(prompt))
+        text_len = inputs.text_len
+        args = self.mllm.device_inputs(inputs)
+        rows = self.mllm.text_rows_padded(text_len, args[0].shape[2])
+        fn = self._encode_device
+        if traced:
+            key = (args[0].shape[2], rows)
+            if key not in self._encode_tracers:
+                self._encode_tracers[key] = GuardedTracer(self._encode_device, device=self.mesh_device)
+            fn = self._encode_tracers[key]
+        cond, dv = fn(*args, directvlm_rows=rows)
+        # read back before the next call (a trace reuses its output tensors)
         cap_feats = tensor_utils.to_torch(cond).float().reshape(1, -1, cond.shape[-1])
-        cap_feats_2 = tensor_utils.to_torch(out.directvlm).float().reshape(1, out.text_len, -1)
+        dv = tensor_utils.to_torch(dv)
+        cap_feats_2 = dv.reshape(-1, dv.shape[-1])[:text_len].float().reshape(1, text_len, -1)
         return cap_feats, cap_feats_2
 
     def denoise_step(
@@ -202,6 +303,67 @@ class MingImagePipeline:
         velocity = -self.dit.download_velocity(out, geometry, h, w)
         return latents + (sigma_next - sigma) * velocity
 
+    def _step_tracer(self, key: tuple) -> Tracer:
+        """One captured DiT step per (latent size, caption length); the oldest is released past MAX_TRACES."""
+        if key not in self._tracers:
+            while len(self._tracers) >= self.MAX_TRACES:
+                self._tracers.pop(next(iter(self._tracers))).release_trace()
+            self._tracers[key] = Tracer(self.dit.velocity, device=self.mesh_device, prep_run=True)
+        return self._tracers[key]
+
+    def _denoise_device(
+        self, latents: torch.Tensor, timesteps, sigmas, caption, geometry, *, traced: bool, timings: MingImageTimings
+    ) -> torch.Tensor:
+        """The sampling loop with the latents on device: fp32 patchified latents [1, image_len, 64], replicated; per
+        step the DiT forward (`MingImageTransformer.velocity`, bf16 input as the reference) and the fp32 Euler step
+        latents + (sigma_next - sigma) * -velocity, on device. Steps with sigma_next == sigma (the last one, 0 -> 0,
+        in the reference sampler too) leave the latents unchanged, so their forward is skipped.
+
+        Traced, every input is copied into the captured trace's own input buffers on the first step (the inputs
+        made for this image are allocated after the capture and may be overwritten by a replay), and the later
+        steps pass those buffers back, so only the latents and the timestep change."""
+        dit, mesh = self.dit, self.mesh_device
+        _, _, h, w = latents.shape
+        args = [
+            tensor_utils.from_torch(dit.patchify(latents.float()), device=mesh, dtype=ttnn.float32),
+            None,
+            caption.unified_rows,
+            *geometry["image_rope"],
+            *geometry["unified_rope"],
+            geometry["logical_n"] if geometry["logical_n"] is not None else geometry["image_len"] + caption.caption_len,
+        ]
+        kwargs = dict(image_len=geometry["image_len"])
+        # one trace per set of shapes (and per caption length when it is a host int, not a device tensor)
+        key = (h, w, geometry["caption_rows"], geometry["unified_padded"], args[-1] if isinstance(args[-1], int) else None)
+        tracer = self._step_tracer(key) if traced else None
+        n = len(timesteps)
+        for i, ts in enumerate(timesteps):
+            dt = float(sigmas[i + 1] - sigmas[i])  # fp32 difference, as the reference's (sigma_next - sigma)
+            if dt == 0.0:
+                logger.info(f"step {i + 1}/{n} t={float(ts):.2f}: dt = 0, skipped (output unchanged)")
+                continue
+            t = time.time()
+            t_freq = dit.timestep_frequencies(((1000 - ts) / 1000).reshape(1)).reshape(1, 1, -1)
+            args[1] = tensor_utils.from_torch(t_freq, device=mesh, on_host=traced)
+            if tracer is not None:
+                out = tracer(*args, **kwargs, traced=True, tracer_blocking_execution=False)
+                args = [tracer.inputs[k] for k in range(len(args))]
+            else:
+                out = dit.velocity(*args, **kwargs)
+            # latents + dt * (-v) == latents + (-dt) * v exactly (fp32, round to nearest)
+            args[0] = ttnn.add(args[0], ttnn.multiply(ttnn.typecast(out, ttnn.float32), -dt))
+            if self.sync_steps:  # per-step times; else step_s holds dispatch times and the loop syncs once
+                ttnn.synchronize_device(mesh)
+            timings.step_s.append(time.time() - t)
+            timings.steps_synced = self.sync_steps
+            logger.info(f"step {i + 1}/{n} t={float(ts):.2f}: {timings.step_s[-1]:.3f}s"
+                        + ("" if self.sync_steps else " (dispatch)"))
+        lat = tensor_utils.to_torch(args[0]).float()
+        return dit.unpatchify(lat, h, w)
+
+    MAX_TRACES = 2
+    CAPTION_BUCKET = 128
+
     def __call__(
         self,
         prompt: str,
@@ -211,10 +373,24 @@ class MingImagePipeline:
         num_inference_steps: int = 12,
         guidance_scale: float = 1.0,
         seed: int = 0,
+        loop: str = "device",
+        traced: bool | None = None,
+        caption_bucket: int | None = CAPTION_BUCKET,
     ) -> Image.Image:
+        """`loop="device"` (default): latents on device, dt = 0 steps skipped, DiT step traced if `traced` (needs
+        `trace_region_size` in the device params, e.g. 150 MB). Default untraced (MING_TRACE_STEP=1 turns it on): a
+        trace replays its intermediates at addresses freed after capture, so any device buffer allocated after the
+        capture and alive at a replay is overwritten (corrupt images in stage 4 job 269188); the trace saves ~3 ms
+        per step. `loop="host"`: the stage 2 loop (host latents and
+        Euler step, every step run), kept as the reference for the device loop. `caption_bucket`: caption rows on
+        device rounded up to this many (`MingImageTransformer.prepare_geometry`), so prompts of different lengths
+        in a bucket share compiled programs and the captured trace; None rounds to 32 as the reference.
+        All of these give final latents bit-identical to the stage 2 host loop."""
         if guidance_scale > 1.0:
             msg = "classifier-free guidance (guidance_scale > 1) is not implemented; the checkpoint's setting is 1.0"
             raise NotImplementedError(msg)
+        if traced is None:
+            traced = os.environ.get("MING_TRACE_STEP", "0") == "1"
         timings = MingImageTimings(load_s=dict(self.load_timings))
         sync = lambda: ttnn.synchronize_device(self.mesh_device)  # noqa: E731
         t_all = time.time()
@@ -225,22 +401,33 @@ class MingImagePipeline:
 
         t = time.time()
         latent_h, latent_w = self.latent_size(width, height)
-        geometry = self.dit.prepare_geometry(latent_h=latent_h, latent_w=latent_w, text_len=cap_feats_2.shape[1])
+        geometry = self.dit.prepare_geometry(
+            latent_h=latent_h, latent_w=latent_w, text_len=cap_feats_2.shape[1], caption_bucket=caption_bucket
+        )
         caption = self.dit.prepare_caption(cap_feats, cap_feats_2, geometry)
         sync()
         timings.caption_s = time.time() - t
 
         latents = self.initial_latents(latent_h, latent_w, self.dit.in_channels, seed)
         timesteps, sigmas = self.schedule.sigmas(num_inference_steps)
-        for i, ts in enumerate(timesteps):
-            t = time.time()
-            latents = self.denoise_step(latents, ts, sigmas[i], sigmas[i + 1], caption, geometry)
-            timings.step_s.append(time.time() - t)
-            logger.info(f"step {i + 1}/{num_inference_steps} t={float(ts):.2f}: {timings.step_s[-1]:.3f}s")
+        t_loop = time.time()
+        if loop == "device":
+            latents = self._denoise_device(latents, timesteps, sigmas, caption, geometry, traced=traced, timings=timings)
+        elif loop == "host":
+            for i, ts in enumerate(timesteps):
+                t = time.time()
+                latents = self.denoise_step(latents, ts, sigmas[i], sigmas[i + 1], caption, geometry)
+                timings.step_s.append(time.time() - t)
+                logger.info(f"step {i + 1}/{num_inference_steps} t={float(ts):.2f}: {timings.step_s[-1]:.3f}s")
+        else:
+            msg = f"loop must be 'device' or 'host', got {loop!r}"
+            raise ValueError(msg)
+        timings.loop_s = time.time() - t_loop
         self.last_latents = latents
 
         t = time.time()
         image = self.vae.decode(latents)
+        timings.vae_s = time.time() - t
         pil = MingVaeDecoderAdapter.postprocess(image)[0]
         timings.decode_s = time.time() - t
         timings.total_s = time.time() - t_all
