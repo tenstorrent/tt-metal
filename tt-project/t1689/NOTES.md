@@ -1,0 +1,35 @@
+# Task 1689 notes (continues task 1682): H3 ref2va 4x8 memory check of ltx-rt 54bc1bd94258
+
+State at 00:10 EST 12-10 (run 6499): scripts copied from t1682 with 1682 -> 1689 renames, NOT yet adapted. 0 of 2 device jobs used.
+Nothing staged on yyz2-d30u08 yet, no ledger entry yet.
+
+## Orders (coordinator update 23:50 EST 12-09, wins over the spec)
+- At most 2 device jobs on yyz2-d30u08, each under `ttp lock yyz2-d30u08`, at most 600 s (budget 570), never 1200.
+- Job 1 (arm TOP): 69 tables bound in one process under the served keys, then one 8-forward clip that pads to rung 326,656.
+  CPU proof with the plan script first. Fallback (said as such): `_run_forced` to the top rung.
+- Job 2 (arm WARM), only after job 1: 18 tables + the tree's prompt encoder warm to its end + the trace capture
+  (video and audio decoder warms skipped: they passed in task 1682).
+- Report a bank: free and largest free block after the bind and after each step; the peak inside a forward is not read.
+  An out-of-memory is a result, not a retry: rung, table count, step.
+- One note reply to sulphur's 5a62a5ea3786809c with the top-rung result. `FIRST:` progress line when job 1 ends.
+- Obligation o569: `ttp obligation progress o569 "<evidence>"` at least every 2 h; receipt once checked.
+
+## Found (CPU only)
+- Real top-rung request: num_frames=362, 1344x768, the t1667 prompt, three video+sound references cut from ref.mp4 of
+  123, 174 and 242 frames: condition video 32,256 + 47,376 + 67,536 = 147,168 (cap 149,632), condition audio 1,798 (cap 2,432),
+  prompt 25,618 (cap 61,440), target video 107,856, target audio 1,206; packed 283,646 -> rung 326,656 (next rung below: 283,136,
+  margin 510 rows). Proof scripts: pack/ (packlib.py, confirm.py; from the tree's own prepare and packing functions, VAE stubbed by shape).
+- Build the references: `frames, fps, (wav, sr) = decode_reference_video(path)`; `MiniMaxH3Reference(video=frames[a:a+n], fps=fps,
+  audio=wav[:, a*sr//24:(a+n)*sr//24], sample_rate=sr)` (both names in packing_ref2va.py).
+- Default Turbo call = 9 grid points = 8 forwards.
+- Prompt warm (`_warm_prompt_encoder` -> `_warm_ref2va_prompt_encoder_envelope`, pipeline line 3895) = 46 `encode_prompt` calls,
+  one per entry of MINIMAX_H3_VISION_PATCH_LADDER, no per-item log, no resume across processes except the kernel cache.
+- Trace capture with trace_denoise False = `_capture_audio(True)`: 12 lengths, each traced then replayed. It needs the audio
+  decoder warm of the same process (vocoder_ltx.py 485-517): without it the second length raises "audio CCL is not prepared".
+- Task 1682 times on this box: 18 tables bound by about 88 s, 69 by 136 s; a rung 212,992 step 14.1 s; top-rung step estimate 22 s.
+
+## Next step
+1. Adapt drive1689.py (arms TOP, WARM), plan1689.py, chain1689.sh (MAXJOBS=2, FIRST: line), job1689.sh, stage1689.sh, probe1689.sh.
+2. Run pack/confirm.py through fasth3-cpu, record its line here.
+3. Ledger entry, `ttp detach --step none --idle-ok ... t1689-chain -- bash tt-project/t1689/chain1689.sh 54bc1bd94258...`.
+4. Hand off waiting with `bash tt-project/t1689/probe1689.sh <n>`.
