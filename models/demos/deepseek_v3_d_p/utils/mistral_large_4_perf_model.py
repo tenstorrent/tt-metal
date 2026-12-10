@@ -3,27 +3,28 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Mistral Large 4 (ML4) prefill performance model: operation models of the ML4 graph on a 4x4 stage, and their
-composition into a time per 2560-token chunk on ML4's only layout, two 36-layer 4x4 stages on one Galaxy.
+composition into a time per 2560-token chunk on ML4's default layout, two 4x4 stages on one Galaxy cut at layer 35.
 
 Scenario (``Scenario`` fixes every assumption it varies; the rest is fixed below): one user (the manifest's
 ``PREFILL_NUM_USERS``), 2560-token chunks, traced, a 4x4 [LINE, RING] tray-half stage with SP 4 on axis 0 and TP 4 on
 the ring (``manifests/mistral_large_4_4x4.json``), scaled-FP8 KVPE cache, the chunk at context position ``prefix``
-(tokens already cached for the user, 0 .. 1,048,576 - 2560). The layout is ``SPLIT``: stage 0 = layers [0, 36), stage
-1 = [36, 72), one per tray half, the production prefill runner under tt-run (``run_multirank_pcc.sh mistral_large_4
-sc1_4x4``). The activation and layer 35's KV record (scaled FP8, 704 B a row) cross the cut at 36; layer 71 is KV-only
-(``kv_only_last_layer``) and prefill builds no LM head; the LM head (vocab 204,800, softcap 30) runs once per request
-on the sanity path only and is modelled per request.
+(tokens already cached for the user, 0 .. 1,048,576 - 2560). The layout is ``SPLIT``, the manifest's
+``PREFILL_PP_LAYER_COUNTS``: stage 0 = layers [0, 35), stage 1 = [35, 72), one per tray half, the production prefill
+runner under tt-run (``run_multirank_pcc.sh mistral_large_4 sc1_4x4``). Only the activation crosses the cut at 35
+(layer 35, the KV source, sits on stage 1 with all its consumers; ``boundary_payload`` covers other cuts); layer 71 is
+KV-only (``kv_only_last_layer``) and prefill builds no LM head; the LM head (vocab 204,800, softcap 30) runs once per
+request on the sanity path only and is modelled per request.
 
 How a stage time is built (``stage_time``), per layer, then summed, then the stage's D2D transfers added:
 
-* **Measured anchor, GLM-5.3 on the same stage and host**: GLM-5.3 ``sc1_4x4`` (two 4x4 stages of 39 layers on one
-  Galaxy, SP axis 0, traced, 2560-token chunks, real weights, the CI 1M request) on current code, on the host that runs
-  ML4, at 130 W (``GLM53_SC1_4X4_130W``). GLM-5.3 shares ML4's skeleton (absorbed MLA over the 576-wide latent, the DSA
-  indexer of 32 x 128 heads and top-2048, the MoE block, the stage runner), so its measured stage carries what this
-  model does not resolve per op (norms, residual adds, KV write and ack, launches, host gaps between chunks,
-  real-routing effects, and the measured components' own error) as a per-layer ``residual`` calibrated at the first
-  probe, and the growth with context as a per-full-indexer-layer ``depth`` term (``fit_glm53``), both calibrated on
-  GLM-5.3's period (the max over its two stages).
+* **Measured anchor, GLM-5.3 on the same stage**: GLM-5.3 ``sc1_4x4`` (two 4x4 stages of 39 layers on one Galaxy, SP
+  axis 0, traced, 2560-token chunks, real weights, the CI 1M request) on current code, at 130 W
+  (``GLM53_SC1_4X4_130W``), on bh-glx-120-b06u02, not on the host of the ML4 anchor (see Hosts below). GLM-5.3 shares
+  ML4's skeleton (absorbed MLA over the 576-wide latent, the DSA indexer of 32 x 128 heads and top-2048, the MoE block,
+  the stage runner), so its measured stage carries what this model does not resolve per op (norms, residual adds, KV
+  write and ack, launches, host gaps between chunks, real-routing effects, and the measured components' own error) as
+  a per-layer ``residual`` calibrated at the first probe, and the growth with context as a per-full-indexer-layer
+  ``depth`` term (``fit_glm53``), both calibrated on GLM-5.3's period (the max over its two stages).
 * **Measured components** of a layer, isolated on a 4x4 stage: the MoE block per op (``BLOCK_US``: ML4 at SP axis 0;
   GLM-5.3 at SP axis 1, the closest row) and GLM-5.3's sparse MLA attention half, full and shared layers
   (``test_sparse_mla_perf`` "Galaxy 4x4" targets: estimates scaled from one Galaxy, SP on axis 1).
@@ -31,9 +32,9 @@ How a stage time is built (``stage_time``), per layer, then summed, then the sta
   64/64 and v 128, NoPE layers' wider q and wkv_b1, KV consumers without a KV branch, the indexer query from
   LayerNorm(hidden), SSMax), the dense layer (I 24576 against 12288) and ML4's D2D payloads, as theoretical per-chip
   bounds scaled by the scenario's time-per-ideal multipliers.
-* **ML4 calibration, measured on ML4's own stage pair** (``ML4_SC1_4X4_130W``, ``fit_ml4``): the composition above
-  under-predicts ML4 on the same host and power, by ~1 ms on every layer at short context and by ~1.5x on a full
-  layer's growth with context (per-layer acks: shared layers 3.6-3.8 against GLM-5.3's 2.5 ms; a full layer grows 14 ms
+* **ML4 calibration, measured on ML4's own stage pair at cut 35** (``ML4_SC1_4X4_130W``, ``fit_ml4``): the composition
+  above under-predicts ML4 at the same power, by ~1.1 ms on every layer at short context and by ~1.5x on a full
+  layer's growth with context (per-layer acks: shared layers 3.5-4.2 against GLM-5.3's 2.5 ms; a full layer grows 14 ms
   to 1M against GLM-5.3's 9.3 ms). Neither excess is attributed to an op (no ML4 op profile at depth). Two numbers
   absorb them: ``excess_ms`` per layer, fitted at the first probe, and ``depth_ratio`` on the GLM-5.3 depth, fitted at
   the deepest; the other probes (positions, stages, layer kinds) validate the model's shape
@@ -46,9 +47,14 @@ every position, against an overlapped floor of ~8.3 ms per full layer at 1M (``d
 
 Prediction = the central scenario; the band = the optimistic and conservative scenarios. Acceptance tolerance on the
 central value: ``ACCEPTANCE_TOLERANCE``. Below ~100K the GLM-5.3 depth over-attributes stage-1 shared-layer growth
-to full layers, so measured ML4 periods there fall below the band (@50k 150.3 and @100k 173.4 ms against optimistic
-edges of 151.8 and 184.6), still within the tolerance. Every measured number here is from one 130 W host
-(bh-glx-120-b06u02, TDP limit 130 W, the "14 kW" power class); the model does not transfer to the 75 W ("8 kW") class
+to full layers, so the measured ML4 period at @100k falls below the band (169.0 ms against an optimistic edge of
+182.6), still within the tolerance.
+
+Hosts: every measured number here is at TDP limit 130 W (the "14 kW" power class), on two Blackhole Galaxies. The
+GLM-5.3 anchor is from bh-glx-120-b06u02 (2026-12-09); the ML4 anchor and its probe tables are from bh-glx-120-b08u08
+(2026-12-10). The anchor moved host with the cut: a same-request ML4 cut-36 run on b08u08 read every per-stage probe
+within 0.6% of the b06u02 cut-36 run the model was first calibrated on, so the host change is not expected to move the
+calibration beyond that; GLM-5.3 was not rerun on b08u08. The model does not transfer to the 75 W ("8 kW") class
 without a curve measured there.
 
 Operation models (``OpBound``: one op on one chip for one 2560-token chunk, one layer) are theoretical lower bounds
@@ -67,9 +73,9 @@ neighbours on a line-edge chip of [LINE, RING] (assumption) for gathers. SFPU pr
 are counted in ``OpBound.sfpu``, not timed. D2D relay rates are the measured intra-Galaxy proxy rates per page kind
 (knowledge note "D2D relay time follows relay cables and page size not link count", 4 cables): bf16 tiles 52 GB/s, 8 KB
 top-k pages 84 GB/s, 704 B KV rows 21 GB/s; a boundary transfer is serial with compute on both stages (note "A
-stage-boundary D2D transfer is serial with compute on both stages"). Measured at cut 36 (``ML4_SC1_4X4_130W``), the
-inbound transfer plus hand-off adds ~2.2 ms to layer 36 against the 0.95 ms modelled; the residual and excess carry the
-difference.
+stage-boundary D2D transfer is serial with compute on both stages"). Measured at cut 35 (``ML4_SC1_4X4_130W``), the
+inbound activation plus hand-off adds ~2.2 ms to layer 35 against the 0.60 ms modelled (at cut 36, with layer 35's KV
+record, the same ~2.2 ms against 0.95 modelled); the residual and excess carry the difference.
 
 Not modelled: MTP (none for ML4 prefill); routing imbalance beyond the conservative scenario's routed-expert factor;
 the slower stage-1 tray half at short context (+0.2-0.6 ms a layer at @2k: the stage-1 layer kinds against stage 0's in
@@ -107,8 +113,8 @@ KVPE_ROW_BYTES = capacity.kvpe_row_bytes(mistral_large_4_hf_config(), MlaKvCache
 INDEX_K_ROW_BYTES = capacity._row_bytes(MistralLarge4Config.INDEX_HEAD_DIM, "bfloat8_b", tile=True)
 
 # The model's 72 layers (and GLM-5.3's 78) on the runner's two stages: compute_layer_split with the adapters'
-# boundaries.
-SPLIT = ((0, 36), (36, 36))
+# boundaries and the manifests' layer counts.
+SPLIT = ((0, 35), (35, 37))  # the manifest's PREFILL_PP_LAYER_COUNTS
 GLM53_SPLIT = ((0, 39), (39, 39))  # GLM-5.3 sc1_4x4
 
 
@@ -427,29 +433,30 @@ def boundary_payload(cfg, boundary: int) -> dict:
 
 # --- measured anchors ----------------------------------------------------------------------------------------------
 
-# Both curves below: run_multirank_pcc.sh <model> sc1_4x4 on bh-glx-120-b06u02, one Blackhole Galaxy at TDP limit 130 W
-# (perf_gate.power_class() "14kw"), head acadf474256, 2026-12-09, traced, real weights, one slot, the 1,044,480-token
-# request (408 chunks; ML4 with PREFILL_REQUEST_LEN=1044480: its 8192-token golden prompt repeated), PCC GATE PASS 2/2,
-# one run each (tt_metal_tracker-5nmd.3.3); a second ML4 run read every probe's throughput, stage times and TTFT within
-# 2.0% of the first (@2k +2.0%, the others within 1%). Probe chunk index -> throughput tok/s (summarize_ci_run.py: up to
-# 8 retires centred on the probe) and, for ML4 (whose stage split the tests check), per-stage chunk_time ms (a stage's
-# first to last layer ack, scaled to all its layers; the inbound D2D and queues excluded). Prefix of a probe = chunk
-# index x 2560.
+# Both curves below: run_multirank_pcc.sh <model> sc1_4x4, one Blackhole Galaxy at TDP limit 130 W
+# (perf_gate.power_class() "14kw"), traced, real weights, one slot, the 1,044,480-token request (408 chunks; ML4 with
+# PREFILL_REQUEST_LEN=1044480: its 8192-token golden prompt repeated), PCC GATE PASS 2/2, one run each. GLM-5.3:
+# bh-glx-120-b06u02, head acadf474256, 2026-12-09 (tt_metal_tracker-5nmd.3.3). ML4: bh-glx-120-b08u08, head
+# b17e612c853, 2026-12-10, the default cut 35 (PREFILL_PP_LAYER_COUNTS=35,37; tt_metal_tracker-5nmd.3.5); the cut-36
+# runs it replaces (b06u02, acadf474256) repeated within 2.0% on one host and matched a b08u08 cut-36 run within 0.6%
+# per stage. Probe chunk index -> throughput tok/s (summarize_ci_run.py: up to 8 retires centred on the probe) and, for
+# ML4 (whose stage split the tests check), per-stage chunk_time ms (a stage's first to last layer ack, scaled to all its
+# layers; the inbound D2D and queues excluded). Prefix of a probe = chunk index x 2560.
 GLM53_SC1_4X4_130W = {
     "source": "run_multirank_pcc.sh glm53 sc1_4x4, bh-glx-120-b06u02 at 130 W, head acadf474256, 2026-12-09",
     "tok_s": {0: 24_668.5, 19: 23_425.8, 39: 21_213.6, 100: 19_029.2, 203: 15_957.0, 407: 11_783.2},
 }
 ML4_SC1_4X4_130W = {
-    "source": "run_multirank_pcc.sh mistral_large_4 sc1_4x4 PREFILL_REQUEST_LEN=1044480, bh-glx-120-b06u02 at 130 W, "
-    "head acadf474256, 2026-12-09",
-    "tok_s": {0: 18_122.2, 19: 17_028.3, 39: 14_762.1, 100: 11_055.4, 203: 7_807.8, 407: 5_014.2},
-    "stage_ms": {  # stage 0 = layers [0, 36), stage 1 = [36, 72)
-        0: (135.3, 141.7),
-        19: (151.3, 149.9),
-        39: (170.3, 164.5),
-        100: (228.1, 202.3),
-        203: (323.2, 263.0),
-        407: (503.1, 379.5),
+    "source": "run_multirank_pcc.sh mistral_large_4 sc1_4x4 PREFILL_REQUEST_LEN=1044480 PREFILL_PP_LAYER_COUNTS=35,37, "
+    "bh-glx-120-b08u08 at 130 W, head b17e612c853, 2026-12-10",
+    "tok_s": {0: 17_776.1, 19: 16_602.4, 39: 15_147.1, 100: 11_391.6, 203: 8_039.2, 407: 5_207.5},
+    "stage_ms": {  # stage 0 = layers [0, 35), stage 1 = [35, 72)
+        0: (130.7, 144.4),
+        19: (145.9, 154.1),
+        39: (166.0, 167.8),
+        100: (221.1, 208.6),
+        203: (313.9, 272.7),
+        407: (484.1, 396.7),
     },
 }
 # MoE block per op, traced device time, us (slowest chip, median of 5 replays) at 2560 tokens on a 4x4 tray half:

@@ -575,8 +575,9 @@ def test_ml4_prefill_chunk_traced_matches_eager(monkeypatch, mesh_device, device
 
     if MOCK:
         pytest.skip("device test")
-    # Short stages of the model's layers: check_binding admits only the two 36-layer stages of one Galaxy.
-    monkeypatch.setattr(mistral_large_4, "STAGES", tuple(ML4_STAGES[stages]))
+    # Short stages of the model's layers: check_binding admits only the first and last stage of a two-stage Galaxy, and
+    # L35-39's stages are middle ones.
+    monkeypatch.setattr(mistral_large_4, "is_galaxy_stage", lambda first, count, model_layers: True)
     if not (TRACE_DIR / "metadata.json").is_file():
         pytest.skip(f"no golden trace at {TRACE_DIR}")
     hf_config = mistral_large_4_hf_config(max_seq=ML4_MAX_SEQ_LEN)

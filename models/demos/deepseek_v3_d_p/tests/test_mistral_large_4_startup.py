@@ -31,7 +31,6 @@ import torch
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4.checkpoint import INDEX_FILE, ML4Checkpoint
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer
-from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import MistralLarge4Adapter
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TtPrefillBlock
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
@@ -305,13 +304,13 @@ def _device_params() -> dict:
     [
         # First stage: embedding, dense layer 0, MoE layer 1 (full indexers, own KV).
         pytest.param(0, 2, False, id="layers0-1"),
-        # Layer 2 is not in the prepared cache: refused before anything is loaded.
+        # Layer 2's tensors unlinked from this test's view of the cache: refused before anything is loaded.
         pytest.param(0, 3, True, id="layers0-2-incomplete"),
     ],
 )
 @pytest.mark.timeout(1200)
 def test_runtime_start_up_from_the_prepared_cache(
-    monkeypatch, expect_error, mesh_device, device_params, linked_cache, first_layer, num_layers, refused
+    expect_error, mesh_device, device_params, linked_cache, first_layer, num_layers, refused
 ):
     """adapter.build_runtime for a stage of the prepared cache builds the runtime from the cache alone (the MoE block's
     router and shared expert from the checkpoint), or refuses an incomplete cache, writing nothing either way."""
@@ -319,13 +318,16 @@ def test_runtime_start_up_from_the_prepared_cache(
 
     if os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"):
         pytest.skip("device test")
-    # A short stage of the prepared cache's layers: check_binding admits only the two 36-layer stages of one Galaxy.
-    monkeypatch.setattr(mistral_large_4, "STAGES", ((first_layer, num_layers),))
     cache, _ = linked_cache
     adapter = MistralLarge4Adapter()
     hf_config = adapter.load_hf_config()
     params = _stage_params(cache, first_layer, num_layers)
     if refused:
+        # The prepared cache holds every layer, so make the stage's last layer missing from the linked view.
+        missing = list(cache.glob(f"layer_{first_layer + num_layers - 1}.*"))
+        assert missing
+        for f in missing:
+            f.unlink()
         with expect_error(RuntimeError, "is not complete"):
             adapter.build_runtime(mesh_device=mesh_device, hf_config=hf_config, params=params)
         return
