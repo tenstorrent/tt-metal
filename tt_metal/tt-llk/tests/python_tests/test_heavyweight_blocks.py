@@ -20,6 +20,7 @@ import torch
 from helpers.format_config import DataFormat
 from helpers.golden_generator.heavyweight.data_transfer_blocks import (
     DataTransferBlocks,
+    Geometry,
     WormholeArch,
 )
 from helpers.golden_generator.heavyweight.data_transfer_blocks.units import Fpu
@@ -191,7 +192,7 @@ def test_both_src_registers_dispatch(arch):
         in_formats=[DataFormat.Float16_b, DataFormat.Float16_b],
         out_format=DataFormat.Float16_b,
         dest_format=DataFormat.Float16_b,
-        geometry=dict(num_faces=4, face_r_dim=16),
+        geometry=Geometry(num_faces=4, face_r_dim=16),
     )
     for from_l1, from_dest, register, index in (
         (golden.l1_to_srcA, golden.dest_to_srcA, Reg.SRC_A, 0),
