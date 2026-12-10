@@ -19,6 +19,8 @@
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
+#include <tt-metalium/memory/cross_program/global_semaphore.hpp>
+
 #include "device/indexer_fused_device_operation_types.hpp"
 #include "indexer_fused.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
@@ -72,7 +74,7 @@ std::tuple<Tensor, Tensor> indexer_fused_any_rope(
     const ttnn::experimental::IndexerFusedPosition& slot_idx,
     const ttnn::experimental::IndexerFusedPosition& kv_actual_global,
     const ttnn::experimental::IndexerFusedPosition& valid_global,
-    const ttnn::experimental::IndexerFusedResources& resources,
+    const tt::tt_metal::GlobalSemaphore& ready_semaphore,
     int32_t layer_idx,
     int32_t num_layers,
     int32_t sp_axis,
@@ -98,7 +100,7 @@ std::tuple<Tensor, Tensor> indexer_fused_any_rope(
         slot_idx,
         kv_actual_global,
         valid_global,
-        resources,
+        ready_semaphore,
         layer_idx,
         num_layers,
         sp_axis,
@@ -116,28 +118,6 @@ std::tuple<Tensor, Tensor> indexer_fused_any_rope(
 
 void bind_indexer_fused_operation(nb::module_& mod) {
     nb::register_exception_translator(&translate_support_refusal);
-
-    nb::class_<ttnn::experimental::IndexerFusedResources> resources_class(
-        mod,
-        "IndexerFusedResources",
-        R"doc(
-        The state ttnn.experimental.indexer_fused keeps on one mesh between calls: four arrival counters on the A region,
-        the port ready counter and the port mailboxes, in L1 or L1_SMALL. Every call returns the counters to zero, so one object serves any number of calls on its mesh, one at
-        a time. Created by ttnn.experimental.indexer_fused_resources; freed when the last reference goes, which must be
-        after the last call that uses it has finished.
-        )doc");
-
-    ttnn::bind_function<"indexer_fused_resources", "ttnn.experimental.">(
-        mod,
-        R"doc(
-        Creates the zeroed IndexerFusedResources of mesh_device and waits until they are on device. It writes the
-        device, so call it outside trace capture, once per mesh. buffer_type: ttnn.BufferType.L1 (default) or
-        ttnn.BufferType.L1_SMALL, for a caller that sized its L1_SMALL region to hold them (the op only takes their
-        addresses); anything else raises ValueError.
-        )doc",
-        &ttnn::experimental::indexer_fused_resources,
-        nb::arg("mesh_device"),
-        nb::arg("buffer_type") = tt::tt_metal::BufferType::L1);
 
     ttnn::bind_function<"indexer_fused", "ttnn.experimental.">(
         mod,
@@ -173,8 +153,15 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             arrivals from them, so differing values hang the mesh), and a slot or row past the cache skips its write.
 
         Keyword Args:
-            resources (ttnn.experimental.IndexerFusedResources): the mesh's counters and mailboxes, from
-                ttnn.experimental.indexer_fused_resources. Kept by the caller for every call on the mesh.
+            ready_semaphore (ttnn.GlobalSemaphore): the one counter the op keeps across calls, its TP neighbours'
+                ready handshake: a neighbour's ready can land before this chip's program starts, so its L1 word must
+                stay reserved between calls. Create it once per mesh with
+                ttnn.create_global_semaphore(mesh_device, cores, 0, buffer_type), on cores covering the worker grid's
+                row 0 (the full worker grid will do) in L1_SMALL or L1, call ttnn.synchronize_device(mesh_device)
+                before the first call (every chip must have zeroed it before a neighbour increments it), and pass it
+                to every call on that mesh. Each call returns it to zero. Dedicated to indexer_fused: no other op may
+                use it. Anything else (another mesh's, DRAM, cores missing row 0) raises ValueError. Everything else
+                the op synchronizes on is its own program's, set up at the start of every call.
             layer_idx (int): layer written in the cache, 0 <= layer_idx < num_layers.
             num_layers (int): layers interleaved in the cache.
             sp_axis (int): mesh axis of sequence parallelism (0 or 1).
@@ -215,7 +202,7 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             nb::arg("kv_actual_global"),
             nb::arg("valid_global"),
             nb::kw_only(),
-            nb::arg("resources"),
+            nb::arg("ready_semaphore"),
             nb::arg("layer_idx"),
             nb::arg("num_layers"),
             nb::arg("sp_axis"),
@@ -241,7 +228,7 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             nb::arg("kv_actual_global"),
             nb::arg("valid_global"),
             nb::kw_only(),
-            nb::arg("resources"),
+            nb::arg("ready_semaphore"),
             nb::arg("layer_idx"),
             nb::arg("num_layers"),
             nb::arg("sp_axis"),

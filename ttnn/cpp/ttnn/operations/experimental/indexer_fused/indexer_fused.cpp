@@ -187,24 +187,21 @@ void check_cache_rows(const planner::Plan& plan, uint32_t kv, uint32_t valid, co
     }
 }
 
-// The resources must be this mesh's: the mailbox's spec follows the mesh's grid, the counters sit on its A region and
-// port row.
-void check_resources(const IndexerFusedResources& res, const tt::tt_metal::distributed::MeshDevice* mesh) {
-    const auto on_mesh = [mesh](const tt::tt_metal::GlobalSemaphore& sem, const CoreRangeSet& cores) {
-        return sem.device() == static_cast<const tt::tt_metal::IDevice*>(mesh) &&
-               std::get<0>(sem.attribute_values()) == cores;
-    };
-    namespace op = operations::experimental::indexer_fused;
-    const CoreRangeSet a_region = op::resources_a_region(*mesh);
-    const BufferType type = res.mailbox.memory_config().buffer_type();
-    bool ok = res.mailbox.device() == mesh && (type == BufferType::L1 || type == BufferType::L1_SMALL) &&
-              res.mailbox.tensor_spec() == op::resources_mailbox_spec(*mesh, type) &&
-              on_mesh(res.ready, op::resources_port_row(*mesh));
-    for (const auto& sem : res.arrive) {
-        ok = ok && on_mesh(sem, a_region);
-    }
-    if (!ok) {
-        value_error("indexer_fused: resources must come from indexer_fused_resources on the mesh of hidden_states");
+// The ready_semaphore must be this mesh's, in L1 or L1_SMALL, on (at least) the ports the plan puts on row 0: a
+// neighbour's port increments it at the same address on this chip's ports.
+void check_ready_semaphore(
+    const tt::tt_metal::GlobalSemaphore& sem,
+    const tt::tt_metal::distributed::MeshDevice* mesh,
+    const CoreRangeSet& ports) {
+    const auto [cores, type] = sem.attribute_values();
+    if (sem.device() != static_cast<const tt::tt_metal::IDevice*>(mesh) ||
+        (type != BufferType::L1 && type != BufferType::L1_SMALL) || !cores.contains(ports)) {
+        value_error(fmt::format(
+            "indexer_fused: ready_semaphore must be a GlobalSemaphore of the mesh of hidden_states, in L1 or L1_SMALL, "
+            "on cores covering the ports {} (got {} on {})",
+            ports.str(),
+            type,
+            cores.str()));
     }
 }
 
@@ -268,7 +265,7 @@ Resolved resolve(
     std::optional<int32_t> num_links,
     const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
     std::optional<int32_t> row_blocks,
-    const IndexerFusedResources& resources) {
+    const tt::tt_metal::GlobalSemaphore& ready_semaphore) {
     if ((sp_axis != 0 && sp_axis != 1) || tp_axis != 1 - sp_axis) {
         value_error(
             fmt::format("indexer_fused: tp_axis must be 1 - sp_axis, got sp_axis={}, tp_axis={}", sp_axis, tp_axis));
@@ -487,14 +484,6 @@ Resolved resolve(
         .mesh_rows = mesh_shape[0],
         .mesh_cols = mesh_shape[1],
     };
-    check_resources(resources, mesh);
-    const auto addr = [](const tt::tt_metal::GlobalSemaphore& sem) { return static_cast<uint32_t>(sem.address()); };
-    r.params.arrive_k_fwd_addr = addr(resources.arrive[0]);
-    r.params.arrive_k_bwd_addr = addr(resources.arrive[1]);
-    r.params.arrive_w_fwd_addr = addr(resources.arrive[2]);
-    r.params.arrive_w_bwd_addr = addr(resources.arrive[3]);
-    r.params.ready_addr = static_cast<uint32_t>(resources.ready.address());
-    r.params.mailbox_addr = static_cast<uint32_t>(resources.mailbox.buffer()->address());
     const planner::PlanInputs inputs =
         plan_inputs_of(r.params, hidden_states, qr, wk, wq_b, weights_proj, k_norm_weight);
     const planner::Blocking blocking = blocking_for(
@@ -507,6 +496,8 @@ Resolved resolve(
     r.params.depth_wp = blocking.depth_wp;
     r.params.row_blocks = blocking.row_blocks;
     r.plan = planner::plan_for(inputs, blocking);
+    check_ready_semaphore(ready_semaphore, mesh, r.plan->ports_crs);
+    r.params.ready_addr = static_cast<uint32_t>(ready_semaphore.address());
     if (!rope) {
         refuse_unless(
             planner::largest_divisor_le(r.plan->C, planner::kQSubblockDestLimit) == r.plan->C,
@@ -531,7 +522,7 @@ std::tuple<Tensor, Tensor> indexer_fused(
     const IndexerFusedPosition& slot_idx,
     const IndexerFusedPosition& kv_actual_global,
     const IndexerFusedPosition& valid_global,
-    const IndexerFusedResources& resources,
+    const tt::tt_metal::GlobalSemaphore& ready_semaphore,
     int32_t layer_idx,
     int32_t num_layers,
     int32_t sp_axis,
@@ -562,7 +553,7 @@ std::tuple<Tensor, Tensor> indexer_fused(
         num_links,
         compute_kernel_config,
         row_blocks,
-        resources);
+        ready_semaphore);
     std::optional<Tensor> q_output;
     std::optional<Tensor> weights_output;
     if (output_tensors.has_value()) {
@@ -609,20 +600,9 @@ std::tuple<Tensor, Tensor> indexer_fused(
         .rotation = rotation,
         .q_output = q_output,
         .weights_output = weights_output,
-        .mailbox = resources.mailbox,
     };
     auto outputs = ttnn::prim::indexer_fused(params, inputs);
     return {outputs[0], outputs[1]};
-}
-
-IndexerFusedResources indexer_fused_resources(
-    tt::tt_metal::distributed::MeshDevice& mesh_device, BufferType buffer_type) {
-    refuse_unless(mesh_device.arch() == tt::ARCH::BLACKHOLE, "arch", mesh_device.arch(), "[BLACKHOLE]");
-    if (buffer_type != BufferType::L1 && buffer_type != BufferType::L1_SMALL) {
-        value_error(fmt::format(
-            "indexer_fused_resources: buffer_type={} not supported; supported: [L1, L1_SMALL]", buffer_type));
-    }
-    return operations::experimental::indexer_fused::create_resources(mesh_device, buffer_type);
 }
 
 }  // namespace ttnn::experimental

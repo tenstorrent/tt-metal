@@ -35,7 +35,6 @@
 #include "kernels/indexer_fused_args.hpp"
 #include "ttnn/kernel_lib/mcast/host/mcast.hpp"
 #include "ttnn/per_device_program_merge.hpp"
-#include "ttnn/global_semaphore.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 
 namespace ttnn::operations::experimental::indexer_fused {
@@ -108,43 +107,6 @@ DataMovementConfigDescriptor dm_config(DataMovementProcessor risc, NOC noc) {
 NOC other_noc(NOC noc) { return noc == NOC::NOC_0 ? NOC::NOC_1 : NOC::NOC_0; }
 
 }  // namespace
-
-CoreRangeSet resources_a_region(const distributed::MeshDevice& mesh) {
-    const CoreCoord grid = mesh.compute_with_storage_grid_size();
-    return CoreRangeSet(CoreRange(CoreCoord(pl::kQGridX, 1), CoreCoord(grid.x - 1, grid.y - 1)));
-}
-
-CoreRangeSet resources_port_row(const distributed::MeshDevice& mesh) {
-    const CoreCoord grid = mesh.compute_with_storage_grid_size();
-    return CoreRangeSet(CoreRange(CoreCoord(0, 0), CoreCoord(grid.x - 1, 0)));
-}
-
-TensorSpec resources_mailbox_spec(const distributed::MeshDevice& mesh, BufferType buffer_type) {
-    const CoreCoord grid = mesh.compute_with_storage_grid_size();
-    const auto gx = static_cast<uint32_t>(grid.x);
-    const auto gy = static_cast<uint32_t>(grid.y);
-    const uint32_t words = (gx - pl::kQGridX) * (gy - 1) * pl::kMailboxSlotBytes / sizeof(uint32_t);
-    const MemoryConfig mb_mc(
-        TensorMemoryLayout::HEIGHT_SHARDED,
-        buffer_type,
-        ShardSpec(resources_port_row(mesh), {1, words}, ShardOrientation::ROW_MAJOR));
-    return TensorSpec(ttnn::Shape({gx, words}), TensorLayout(DataType::UINT32, PageConfig(Layout::ROW_MAJOR), mb_mc));
-}
-
-IndexerFusedResources create_resources(distributed::MeshDevice& mesh, BufferType type) {
-    const TensorSpec spec = resources_mailbox_spec(mesh, type);
-    Tensor mailbox = Tensor::from_vector(std::vector<uint32_t>(spec.logical_shape().volume(), 0u), spec, &mesh);
-    const CoreRangeSet a_region = resources_a_region(mesh);
-    std::array<GlobalSemaphore, 4> arrive{
-        ttnn::global_semaphore::create_global_semaphore(&mesh, a_region, 0, type),
-        ttnn::global_semaphore::create_global_semaphore(&mesh, a_region, 0, type),
-        ttnn::global_semaphore::create_global_semaphore(&mesh, a_region, 0, type),
-        ttnn::global_semaphore::create_global_semaphore(&mesh, a_region, 0, type)};
-    GlobalSemaphore ready = ttnn::global_semaphore::create_global_semaphore(&mesh, resources_port_row(mesh), 0, type);
-    // Every counter is zero before any chip's first call increments a neighbour's.
-    tt::tt_metal::distributed::Synchronize(&mesh, std::nullopt);
-    return IndexerFusedResources{.mailbox = std::move(mailbox), .arrive = std::move(arrive), .ready = std::move(ready)};
-}
 
 ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
     const IndexerFusedParams& attrs,
@@ -237,10 +199,11 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
 
     // ---- circular buffers: exchange (first), Q group (+ qr injector), A group (+ [wk | wp] injector), ports ----
     // The exchange CBs are the program's first, on the A group and the ports, so each sits at the same L1 address on
-    // every core of every chip: a port reads a cell's cb_kw_send and writes a neighbour's landing zone at its own
-    // CB's address. They exist only while the program runs; a port sends into a neighbour's landing zones only after
-    // that chip's ready, which it sends from inside this program. The [wk | wp] injector holds them too, so the
-    // A-group CBs it multicasts into sit at its own addresses on the cells.
+    // every core of every chip: a port reads a cell's cb_kw_send, writes a neighbour's landing zone and bumps its
+    // arrival counter (cb_sync) at its own CB's address. They exist only while the program runs; a port sends into a
+    // neighbour's landing zones only after that chip's ready, which it sends from inside this program once its cells
+    // have zeroed their arrival counters. The [wk | wp] injector holds them too, so the A-group CBs it multicasts into
+    // sit at its own addresses on the cells.
     const CoreRangeSet exchange_crs = a_group.merge(plan.ports_crs);
     for (const auto& c : pl::exchange_cbs(plan, row_blocks)) {
         desc.cbs.push_back(local_cb(c.id, c.dtype, c.pages, exchange_crs, c.page_size));
@@ -270,9 +233,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         cell_coords.push_back(static_cast<uint32_t>(v.x));
         cell_coords.push_back(static_cast<uint32_t>(v.y));
     }
-    // The caller's resources: their addresses are in the program key.
-    const std::array<uint32_t, 4> arrive{
-        attrs.arrive_k_fwd_addr, attrs.arrive_k_bwd_addr, attrs.arrive_w_fwd_addr, attrs.arrive_w_bwd_addr};
+    // The caller's ready_semaphore: its address is in the program key.
     const uint32_t ready_addr = attrs.ready_addr;
 
     // ---- qr injector ----
@@ -596,7 +557,6 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::POS_IS_SCALAR] = pos_scalar ? 1u : 0u;
         c[ct::T_LOCAL_TILES] = T_local_tiles;
         c[ct::CACHE_BATCHES] = cache.logical_shape()[0];
-        c[ct::MAILBOX_SLOT_BYTES] = pl::kMailboxSlotBytes;
         c[ct::META_STRIDE] = pl::kMetaStride;
         c[ct::CB_LAND_FIRST] = ifa::cb::LAND_K_FWD;
         c[ct::ROW_BLOCKS] = row_blocks;
@@ -614,11 +574,6 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         common[cm::NUM_LAYERS] = attrs.num_layers;
         common[cm::P] = t;
         common[cm::S] = s;
-        common[cm::MAILBOX_ADDR] = tensors.mailbox.buffer();
-        common[cm::ARRIVE_K_FWD] = arrive[0];
-        common[cm::ARRIVE_K_BWD] = arrive[1];
-        common[cm::ARRIVE_W_FWD] = arrive[2];
-        common[cm::ARRIVE_W_BWD] = arrive[3];
         common[cm::NUM_CELLS] = plan.num_cells;
         auto list = as_arg_list(common);
         list.append(port_coords);
@@ -666,19 +621,22 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         const std::array<std::reference_wrapper<KernelDescriptor>, 2> targets{std::ref(kw_inj), std::ref(a_reader)};
         mc_kw.attach(desc, "kw", targets, mc_qr.next_semaphore_id());
     }
-    // Row-block flow control (program semaphores, zero at every launch; only with more than one block): PULLED on the
-    // A cells (entries the ports have pulled), FREED on the ports (cells that freed their landing zones for the next
-    // block).
+    // Program semaphores (zero at every launch): FREED on the ports (cells that zeroed their arrival counters, then
+    // freed their landing zones for the next block), MBOX_GO on the A cells (ports that zeroed the cell's mailbox
+    // slot), and with more than one block PULLED on the A cells (entries the ports have pulled).
     const uint32_t pulled_sem = mc_kw.next_semaphore_id();
     const uint32_t freed_sem = pulled_sem + 1;
+    const uint32_t mbox_go_sem = pulled_sem + 2;
+    desc.semaphores.push_back(SemaphoreDescriptor{.id = freed_sem, .core_ranges = plan.ports_crs, .initial_value = 0});
+    desc.semaphores.push_back(
+        SemaphoreDescriptor{.id = mbox_go_sem, .core_ranges = plan.cells_crs, .initial_value = 0});
     if (row_blocks > 1) {
         desc.semaphores.push_back(
             SemaphoreDescriptor{.id = pulled_sem, .core_ranges = plan.cells_crs, .initial_value = 0});
-        desc.semaphores.push_back(
-            SemaphoreDescriptor{.id = freed_sem, .core_ranges = plan.ports_crs, .initial_value = 0});
     }
     a_writer.compile_time_args[ifa::a_writer_ct::PULLED_SEM] = pulled_sem;
     a_writer.compile_time_args[ifa::a_writer_ct::FREED_SEM] = freed_sem;
+    a_writer.compile_time_args[ifa::a_writer_ct::MBOX_GO_SEM] = mbox_go_sem;
     uint32_t active_cells = 0;
     for (uint32_t c = 0; c < plan.num_cells; ++c) {
         active_cells += plan.rows_of(c)[1] > 0 ? 1 : 0;
@@ -709,22 +667,17 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::SLOT_TILES] = plan.slot_tiles;
         c[ct::POS_PAGE_BYTES] = pos_page;
         c[ct::POS_IS_SCALAR] = pos_scalar ? 1u : 0u;
-        c[ct::MAILBOX_SLOT_BYTES] = pl::kMailboxSlotBytes;
         c[ct::META_HEAD_BYTES] = pl::kMetaStride;
         c[ct::DEPTH] = pl::kDepthPort;
         c[ct::ROW_BLOCKS] = row_blocks;
         c[ct::PULLED_SEM] = pulled_sem;
+        c[ct::MBOX_GO_SEM] = mbox_go_sem;
         TensorAccessorArgs(*pos_ta).append_to(c);
         port_reader.compile_time_args = std::move(c);
         ArgVec common(cm::CELLS, 0u);
         common[cm::KV_ADDR] = kv_arg;
         common[cm::P] = t;
         common[cm::S] = s;
-        common[cm::MAILBOX_ADDR] = tensors.mailbox.buffer();
-        common[cm::ARRIVE_K_FWD] = arrive[0];
-        common[cm::ARRIVE_K_BWD] = arrive[1];
-        common[cm::ARRIVE_W_FWD] = arrive[2];
-        common[cm::ARRIVE_W_BWD] = arrive[3];
         common[cm::NUM_CELLS] = plan.num_cells;
         auto list = as_arg_list(common);
         list.append(cell_coords);
@@ -809,7 +762,7 @@ void IndexerFusedProgramFactory::override_runtime_arguments(
     const IndexerFusedInputs& tensors,
     IndexerFusedOutputs& outputs) {
     // The key pins every compile-time arg, the per-core args (work split, ports, fabric connections), (p, s) and
-    // the mailbox and counter addresses (per-mesh, stable). A hit writes every tensor address, layer_idx,
+    // the ready_semaphore's address. A hit writes every tensor address, layer_idx,
     // num_layers and the positions (their tensors' addresses, or in scalar mode their values: a value left unwritten
     // here would write the next call's rows at the last call's positions). Every slot below holds what the miss or the
     // last hit wrote, so a call whose values all equal them writes nothing.

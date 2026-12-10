@@ -48,7 +48,6 @@ constexpr uint32_t kRopeK = 6;
 constexpr uint32_t kTileRowTiles = kHeadDim / tt::constants::TILE_WIDTH;  // tiles of one 128-wide row
 constexpr uint32_t kRopeTiles = kTileRowTiles * kTileRowTiles;            // rotation: 4 x 4 tiles
 constexpr uint32_t kRopeExtTiles = kRopeK * kTileRowTiles;                // [T@Rot rows 0..1 ; Rot]: ROPE_K x 4 tiles
-constexpr uint32_t kMailboxSlotBytes = 16;
 constexpr uint32_t kMetaStride = 64;
 constexpr uint32_t kDescBytes = 32;
 constexpr uint32_t kL1Reserve = 64 * 1024;
@@ -123,7 +122,7 @@ struct Plan {
     std::vector<tt::tt_metal::CoreCoord> kw_senders;
     std::vector<tt::tt_metal::CoreCoord> ports;  // index port_index(d, l) = 2 * l + d
     tt::tt_metal::CoreRangeSet ports_crs;
-    uint32_t mailbox_slots, slot_tiles;
+    uint32_t mailbox_slots, slot_tiles;  // mailbox_slots: cells one port serves at most (its cb_sync mailbox)
     // (rows per chunk, chunks in flight) of cb_q_out / the cos-sin stream (q_out_chunks)
     uint32_t q_out_rows, q_out_depth;
 
@@ -148,17 +147,18 @@ std::vector<CbSpec> q_cbs(const Plan& plan, uint32_t kb_q, uint32_t rope_rows, u
 // Every A-group CB at (depth_wp, row_blocks), the exchange CBs aside.
 std::vector<CbSpec> a_cbs(const Plan& plan, uint32_t depth_wp, uint32_t row_blocks);
 
-// The exchange CBs (cb_kw_send, then the landing zones LAND_K_FWD .. LAND_W_BWD), the program's first CBs on the A
-// group and the ports: they sit at the same L1 address on every core of every chip, so a port reads a cell's send
-// entries and writes a neighbour's landing zone at its own CB's address.
+// The exchange CBs (cb_kw_send, the landing zones LAND_K_FWD .. LAND_W_BWD, then cb_sync: the A cells' arrival
+// counters and the ports' mailbox), the program's first CBs on the A group and the ports: they sit at the same L1
+// address on every core of every chip, so a port reads a cell's send entries, writes a neighbour's landing zone and
+// bumps its arrival counter at its own CB's address.
 std::vector<CbSpec> exchange_cbs(const Plan& plan, uint32_t row_blocks);
 
 // The port CBs (stage, descriptors, per-block tables), after the exchange CBs on the ports.
 std::vector<CbSpec> port_cbs(const Plan& plan, uint32_t row_blocks);
 
-// Blocking solved against `free_l1` (largest contiguous free L1 bytes per bank, after the per-mesh resources are
-// allocated), in `row_blocks` row blocks when given (it must divide Rb), else in the fewest that fit: throws
-// std::invalid_argument when the Q block or the A band does not fit.
+// Blocking solved against `free_l1` (largest contiguous free L1 bytes per bank, below everything allocated), in
+// `row_blocks` row blocks when given (it must divide Rb), else in the fewest that fit: throws std::invalid_argument
+// when the Q block or the A band does not fit.
 Blocking solve_blocking(const PlanInputs& inputs, uint64_t free_l1, std::optional<uint32_t> row_blocks);
 
 // Whether a solved blocking still fits `free_l1`.

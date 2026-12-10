@@ -9,7 +9,8 @@
 // A descriptor with bytes == 0 ends the call. With row blocks the cells' entries are served block by block: a
 // descriptor with bytes == kBlockEnd ends a block (the sender then waits for the neighbour's ready for the next), and
 // every pulled entry bumps its cell's PULLED_SEM, so the cell can reuse cb_kw_send for the next block. The mailbox
-// counts posts over the whole call; it is re-armed by subtracting what was served.
+// (cb_sync past the arrival counters, this call's own) counts posts over the whole call: the port zeroes it at the
+// start, then lets each served cell post (MBOX_GO_SEM).
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
@@ -50,11 +51,11 @@ void kernel_main() {
     constexpr uint32_t slot_tiles = get_compile_time_arg_val(ct::SLOT_TILES);
     constexpr uint32_t pos_page_bytes = get_compile_time_arg_val(ct::POS_PAGE_BYTES);
     constexpr bool pos_scalar = get_compile_time_arg_val(ct::POS_IS_SCALAR) != 0;
-    constexpr uint32_t mailbox_slot_bytes = get_compile_time_arg_val(ct::MAILBOX_SLOT_BYTES);
     constexpr uint32_t meta_head_bytes = get_compile_time_arg_val(ct::META_HEAD_BYTES);
     constexpr uint32_t depth = get_compile_time_arg_val(ct::DEPTH);
     constexpr uint32_t row_blocks = get_compile_time_arg_val(ct::ROW_BLOCKS);
     constexpr uint32_t pulled_sem = get_compile_time_arg_val(ct::PULLED_SEM);
+    constexpr uint32_t mbox_go_sem = get_compile_time_arg_val(ct::MBOX_GO_SEM);
     constexpr auto pos_args = TensorAccessorArgs<ct::COUNT>();
     constexpr uint32_t Rp = rows_per_block(R, row_blocks);
     constexpr uint32_t max_entries = 2 * Rp;
@@ -62,15 +63,17 @@ void kernel_main() {
     const uint32_t kv_addr = get_common_arg_val<uint32_t>(ca::KV_ADDR);
     const uint32_t p = get_common_arg_val<uint32_t>(ca::P);
     const uint32_t s = get_common_arg_val<uint32_t>(ca::S);
-    const uint32_t mailbox_addr = get_common_arg_val<uint32_t>(ca::MAILBOX_ADDR);
     // The exchange CBs sit at the same address on this port and on every A cell of every chip (the program's first
-    // CBs); nothing on a port pushes or pops them, so their pointers are their bases.
+    // CBs); nothing on a port pushes or pops them, so their pointers are their bases. cb_sync holds the A cells'
+    // arrival counters (written by the neighbour's port), then this port's mailbox.
     const uint32_t send_base = get_read_ptr(cb::KW_SEND);
+    const uint32_t sync = get_write_ptr(cb::SYNC);
+    const uint32_t mailbox_addr = sync + kSyncArriveSlots * kSyncSlotBytes;
     uint32_t landing_base[2][2], arrive_addr[2][2];
     for (uint32_t part = 0; part < 2; ++part) {
         for (uint32_t dir = 0; dir < 2; ++dir) {
             landing_base[part][dir] = get_write_ptr(cb::LAND_K_FWD + 2 * part + dir);
-            arrive_addr[part][dir] = get_common_arg_val<uint32_t>(ca::ARRIVE_K_FWD + 2 * part + dir);
+            arrive_addr[part][dir] = sync + (2 * part + dir) * kSyncSlotBytes;
         }
     }
     const uint32_t num_cells = get_common_arg_val<uint32_t>(ca::NUM_CELLS);
@@ -115,6 +118,13 @@ void kernel_main() {
                 ++i;
             }
         }
+    }
+    // The mailbox is this call's: zero the served cells' slots, then let each of them post.
+    for (uint32_t j = 0; j < served_cells; ++j) {
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mailbox_addr + j * kSyncSlotBytes)[0] = 0;
+    }
+    for (uint32_t j = 0; j < served_cells; ++j) {
+        noc_semaphore_inc(get_noc_addr(cells[j].x, cells[j].y, get_semaphore(mbox_go_sem)), 1);
     }
     volatile tt_l1_ptr Entry* entries =
         reinterpret_cast<volatile tt_l1_ptr Entry*>(meta + meta_head_bytes + served_cells * sizeof(Cell));
@@ -169,7 +179,7 @@ void kernel_main() {
                         continue;
                     }
                     volatile tt_l1_ptr uint32_t* posted =
-                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mailbox_addr + j * mailbox_slot_bytes);
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mailbox_addr + j * kSyncSlotBytes);
                     if (*posted <= cell->base + k) {
                         continue;
                     }
@@ -223,11 +233,5 @@ void kernel_main() {
         }
     }
 
-    for (uint32_t j = 0; j < served_cells; ++j) {
-        const uint32_t n = cells[j].base;
-        if (n > 0) {
-            noc_semaphore_inc(get_noc_addr(mailbox_addr + j * mailbox_slot_bytes), 0u - n);
-        }
-    }
     noc_async_atomic_barrier();
 }

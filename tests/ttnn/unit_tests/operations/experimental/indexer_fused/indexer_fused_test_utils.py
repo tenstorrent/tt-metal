@@ -475,6 +475,19 @@ def set_position(tensor, value, mesh_device):
     ttnn.copy_host_to_device_tensor(_position_host(value, mesh_device), tensor)
 
 
+def create_ready_semaphore(mesh_device, cores=None):
+    """indexer_fused's ready_semaphore as a model's CCL setup makes it: a plain global semaphore on the full worker grid
+    (or `cores`), in L1_SMALL when the mesh has any, zeroed on every chip before the first call."""
+    if cores is None:
+        grid = mesh_device.compute_with_storage_grid_size()
+        cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
+    l1_small = ttnn.get_memory_view(mesh_device, ttnn.BufferType.L1_SMALL).total_bytes_per_bank > 0
+    buffer_type = ttnn.BufferType.L1_SMALL if l1_small else ttnn.BufferType.L1
+    semaphore = ttnn.create_global_semaphore(mesh_device, cores, 0, buffer_type)
+    ttnn.synchronize_device(mesh_device)
+    return semaphore
+
+
 def quantize_like_device(t, dtype):
     """The tensor as the device will hold it (block-float rounding), so the reference measures the op, not the input
     format."""
@@ -745,7 +758,7 @@ class IndexerCase:
             _randn((R, C, NUM_USERS * NUM_LAYERS, 1, rows_local, D), self.seed + 500), ttnn.bfloat8_b
         )
 
-        self.resources = ttnn.experimental.indexer_fused_resources(mesh_device)
+        self.ready_semaphore = create_ready_semaphore(mesh_device)
         self.hidden = self._hidden(0)
         self.qr = self._qr(0)
         with oom_guard("inputs"):
@@ -869,7 +882,7 @@ class IndexerCase:
             return (op or self.op)(
                 *self._weights(),
                 *(positions if positions is not None else self.positions(scalar)),
-                **{**self._kwargs(), "resources": self.resources, **overrides},
+                **{**self._kwargs(), "ready_semaphore": self.ready_semaphore, **overrides},
             )
 
     def reference(self, chunk):

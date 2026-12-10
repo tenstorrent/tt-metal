@@ -309,6 +309,10 @@ std::vector<CbSpec> exchange_cbs(const Plan& p, uint32_t row_blocks) {
         {cb::LAND_K_BWD, kExchangeDtype, k_tiles, 0},
         {cb::LAND_W_FWD, kExchangeDtype, w_tiles, 0},
         {cb::LAND_W_BWD, kExchangeDtype, w_tiles, 0},
+        {cb::SYNC,
+         DataType::UINT32,
+         1,
+         (::indexer_fused::kSyncArriveSlots + p.mailbox_slots) * ::indexer_fused::kSyncSlotBytes},
     };
 }
 

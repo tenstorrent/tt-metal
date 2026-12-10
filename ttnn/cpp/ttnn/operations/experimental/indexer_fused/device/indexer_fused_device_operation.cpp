@@ -82,16 +82,8 @@ void refuse_in_place(const IndexerFusedInputs& t, const std::optional<Tensor>& g
         return;
     }
     const Buffer* out = given->buffer();
-    const std::array<const Tensor*, 9> inputs{
-        &t.hidden_states,
-        &t.qr,
-        &t.wk,
-        &t.k_norm_weight,
-        &t.k_norm_bias,
-        &t.wq_b,
-        &t.weights_proj,
-        &t.index_kv_cache,
-        &t.mailbox};
+    const std::array<const Tensor*, 8> inputs{
+        &t.hidden_states, &t.qr, &t.wk, &t.k_norm_weight, &t.k_norm_bias, &t.wq_b, &t.weights_proj, &t.index_kv_cache};
     for (const Tensor* in : inputs) {
         require(in->buffer() != out, "indexer_fused: output_tensor ({}) must not share a buffer with an input", name);
     }
@@ -257,13 +249,7 @@ ttsl::hash::hash_t IndexerFusedDeviceOperation::compute_program_hash(
         attrs.rope_rows,
         attrs.depth_wp,
         attrs.row_blocks,
-        attrs.arrive_k_fwd_addr,
-        attrs.arrive_k_bwd_addr,
-        attrs.arrive_w_fwd_addr,
-        attrs.arrive_w_bwd_addr,
         attrs.ready_addr,
-        attrs.mailbox_addr,
-        t.mailbox.tensor_spec(),
         t.hidden_states.tensor_spec(),
         t.qr.tensor_spec(),
         t.wk.tensor_spec(),

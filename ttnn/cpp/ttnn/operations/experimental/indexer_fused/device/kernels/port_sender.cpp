@@ -2,12 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Port sender (BRISC / NoC1), one per (direction, link), on its own fabric connection to the neighbour in that
-// direction. Ready fence: one header-only inc to the neighbour's opposite port (this chip has started the call, so
-// its landing buffers are free), then wait for the neighbour's ready before the first data packet. Each entry the
-// port reader stages goes to the same A cell on the neighbour, the last packet fused with an inc of that cell's
-// arrival counter for (part, direction). With row blocks the fence repeats at every block end (a kBlockEnd
-// descriptor): once every A cell of this chip has freed its landing zones (FREED_SEM), the ready inc to the neighbour,
-// then the wait for the neighbour's, before the next block's first packet.
+// direction. Ready fence: once every active A cell of this chip has zeroed its arrival counters (FREED_SEM round 0),
+// one header-only inc of the caller's ready_semaphore on the neighbour's opposite port (this chip runs the call: its
+// landing zones and counters are this call's), then wait for the neighbour's ready before the first data packet. The
+// ready_semaphore is the op's only state across calls: a neighbour's ready can land before this chip's program has
+// started, so its word must stay reserved between calls; every fence takes back the one it waited for, so it is zero
+// again after every call. Each entry the port reader stages goes to the same A cell on the neighbour, the last packet
+// fused with an inc of that cell's arrival counter for (part, direction). With row blocks the fence repeats at every
+// block end (a kBlockEnd descriptor): once every A cell of this chip has freed its landing zones (FREED_SEM), the
+// ready inc to the neighbour, then the wait for the neighbour's, before the next block's first packet.
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
@@ -71,8 +74,11 @@ void kernel_main() {
     route_to(data_hdr, dst_chip, dst_mesh);
     conn.open();
 
-    // Ready fence: this chip's landing zones are free (block 0: this chip runs the call), then the neighbour's.
-    auto fence = [&]() {
+    // Ready fence of block b: every active cell has signalled FREED_SEM b + 1 times (once for its zeroed counters, once
+    // per block it freed), then this chip's ready to the neighbour, then the neighbour's.
+    auto fence = [&](uint32_t b) {
+        noc_semaphore_wait_min(
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(freed_sem)), active_cells * (b + 1));
         ready_hdr->to_noc_unicast_atomic_inc(
             NocUnicastAtomicIncCommandHeader{get_noc_addr(ready_x, ready_y, ready_addr), 1, true});
         conn.wait_for_empty_write_slot();
@@ -84,7 +90,7 @@ void kernel_main() {
         noc_semaphore_inc(get_noc_addr(ready_addr), 0u - 1u);
         noc_async_atomic_barrier();
     };
-    fence();
+    fence(0);
     DeviceZoneScopedN("p_send");
     // Every staged entry (up to the end of the slot ring) is sent before one flush and one pop.
     const uint32_t stage_slot_bytes = slot_tiles * xtile_bytes;
@@ -111,10 +117,7 @@ void kernel_main() {
             }
             if constexpr (row_blocks > 1) {
                 if (bytes == indexer_fused::kBlockEnd) {
-                    ++block;
-                    noc_semaphore_wait_min(
-                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(freed_sem)), active_cells * block);
-                    fence();
+                    fence(++block);
                     continue;
                 }
             }

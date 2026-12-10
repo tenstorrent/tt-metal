@@ -9,23 +9,12 @@
 #include <stdexcept>
 #include <vector>
 
-#include <tt-metalium/memory/cross_program/global_semaphore.hpp>
 #include <tt-metalium/workload/specification/compute_modes.hpp>
 
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
 
 namespace ttnn::operations::experimental::indexer_fused {
-
-// The caller-owned state of indexer_fused on one mesh (ttnn.experimental.indexer_fused_resources): the four arrival
-// counters on the A region [(k, fwd), (k, bwd), (w, fwd), (w, bwd)], the port ready counter and the port mailboxes on
-// the port row. Created zeroed outside trace capture; every call returns the counters to zero, so one object serves any
-// number of calls on its mesh, one at a time. It must outlive every call that uses it.
-struct IndexerFusedResources {
-    Tensor mailbox;  // uint32 ROW_MAJOR, HEIGHT_SHARDED on the port row
-    std::array<tt::tt_metal::GlobalSemaphore, 4> arrive;
-    tt::tt_metal::GlobalSemaphore ready;
-};
 
 // What the public entry resolved before launch. Every field is a scalar.
 //
@@ -34,8 +23,8 @@ struct IndexerFusedResources {
 // position slots) and the factory's override_runtime_arguments re-applies on every hit, plus the tensor specs of every
 // input (the position tensors' only in tensor mode). Hashing a position value would build a program per position.
 // kb_q / rope_rows / depth_wp / row_blocks are the blocking the entry solved against the mesh's free L1 (planner
-// header), so the key holds the solved plan and never the device state. The resources' addresses are in the key: a call
-// with another resources object builds its own program.
+// header), so the key holds the solved plan and never the device state. The ready_semaphore's address is in the key: a
+// call with another semaphore builds its own program.
 struct IndexerFusedParams {
     uint32_t layer_idx = 0;   // per call: runtime arg, out of the key
     uint32_t num_layers = 1;  // per call: runtime arg, out of the key
@@ -61,13 +50,8 @@ struct IndexerFusedParams {
     uint32_t rope_rows = 1;
     uint32_t depth_wp = 2;
     uint32_t row_blocks = 1;  // passes over the rows (Blocking::row_blocks)
-    // Addresses of the caller's IndexerFusedResources (the same on every chip of the mesh).
-    uint32_t arrive_k_fwd_addr = 0;
-    uint32_t arrive_k_bwd_addr = 0;
-    uint32_t arrive_w_fwd_addr = 0;
-    uint32_t arrive_w_bwd_addr = 0;
+    // Address of the caller's ready_semaphore (the same on every chip of the mesh).
     uint32_t ready_addr = 0;
-    uint32_t mailbox_addr = 0;
 };
 
 struct IndexerFusedInputs {
@@ -92,8 +76,6 @@ struct IndexerFusedInputs {
     // Preallocated outputs in return order: q (1, H, S/G, 128) bf8, weights (1, 1, S/G, H) bf16.
     const std::optional<Tensor>& q_output;
     const std::optional<Tensor>& weights_output;
-    // The mailbox of the caller's IndexerFusedResources.
-    const Tensor& mailbox;
 };
 
 // Outputs in return order: q, weights.

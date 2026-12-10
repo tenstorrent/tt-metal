@@ -28,6 +28,7 @@ constexpr uint32_t LAND_W_BWD = 14;
 constexpr uint32_t K_PARTIAL = 15;
 constexpr uint32_t W_PARTIAL = 16;
 constexpr uint32_t KW_SEND = 17;
+constexpr uint32_t SYNC = 18;  // an exchange CB: the call's counters, kSync* below
 constexpr uint32_t LN_STAT = 20;
 constexpr uint32_t K_CACHE = 21;
 constexpr uint32_t WEIGHTS_OUT = 22;
@@ -49,6 +50,12 @@ constexpr uint32_t K_NORM = 37;
 constexpr uint32_t RELAY_ACC = 38;
 constexpr uint32_t MAX_ID = RELAY_ACC;
 }  // namespace cb
+
+// cb::SYNC, in 16 B slots at the same L1 address on every A cell and port of every chip (an exchange CB): the A cells'
+// arrival counters [(k, fwd), (k, bwd), (w, fwd), (w, bwd)], then the ports' mailbox (a slot per served cell). Each
+// owner zeroes its slots at the start of the call, before it lets anything increment them.
+constexpr uint32_t kSyncSlotBytes = 16;
+constexpr uint32_t kSyncArriveSlots = 4;
 
 // Kernel order in each program: QR_INJ, the Q readers (one per Q NoC group), Q_COMPUTE, the Q writers (one per
 // group), then KW_INJ, A_READER, A_COMPUTE, A_WRITER, PORT_READER, PORT_SENDER. n = number of Q NoC groups (1 or 2).
@@ -291,12 +298,13 @@ enum : uint32_t {
     POS_IS_SCALAR,  // 1: the position common args (SLOT/KV/VALID_ADDR) hold the values, not tensor addresses
     T_LOCAL_TILES,
     CACHE_BATCHES,  // index_kv_cache's batch slots, U * L
-    MAILBOX_SLOT_BYTES,
     META_STRIDE,
     CB_LAND_FIRST,
     ROW_BLOCKS,
-    PULLED_SEM,  // program semaphore on the A cells: entries the ports have pulled from cb_kw_send
-    FREED_SEM,   // program semaphore on the ports: cells that freed their landing zones for the next row block
+    PULLED_SEM,   // program semaphore on the A cells: entries the ports have pulled from cb_kw_send
+    FREED_SEM,    // program semaphore on the ports: cells that zeroed their arrival counters, then freed their landing
+                  // zones for the next row block
+    MBOX_GO_SEM,  // program semaphore on the A cells: ports that zeroed this cell's mailbox slot
     COUNT
 };
 }
@@ -312,11 +320,6 @@ enum : uint32_t {
     NUM_LAYERS,
     P,
     S,
-    MAILBOX_ADDR,
-    ARRIVE_K_FWD,
-    ARRIVE_K_BWD,
-    ARRIVE_W_FWD,
-    ARRIVE_W_BWD,
     NUM_CELLS,
     PORTS
 };
@@ -344,28 +347,17 @@ enum : uint32_t {
     SLOT_TILES,
     POS_PAGE_BYTES,
     POS_IS_SCALAR,  // 1: the position common args (SLOT/KV/VALID_ADDR) hold the values, not tensor addresses
-    MAILBOX_SLOT_BYTES,
     META_HEAD_BYTES,
     DEPTH,
     ROW_BLOCKS,
     PULLED_SEM,
+    MBOX_GO_SEM,
     COUNT
 };
 }
 // CELLS: the tail, (x, y) virtual coords per A cell, 2 * num_cells words.
 namespace port_reader_common {
-enum : uint32_t {
-    KV_ADDR,
-    P,
-    S,
-    MAILBOX_ADDR,
-    ARRIVE_K_FWD,
-    ARRIVE_K_BWD,
-    ARRIVE_W_FWD,
-    ARRIVE_W_BWD,
-    NUM_CELLS,
-    CELLS
-};
+enum : uint32_t { KV_ADDR, P, S, NUM_CELLS, CELLS };
 }
 namespace port_reader_rt {
 enum : uint32_t { DIR, LINK, ACTIVE, COUNT };
@@ -382,12 +374,13 @@ enum : uint32_t {
     DEPTH,
     ROW_BLOCKS,
     FREED_SEM,
-    ACTIVE_CELLS,  // A cells with rows: each signals FREED_SEM once per row block but the last
+    ACTIVE_CELLS,  // A cells with rows: each signals FREED_SEM once at the start, then once per row block but the last
     COUNT
 };
 }
 // An inactive port has only ACTIVE (= 0). An active one: the fixed slots, then the fabric connection args from
-// FABRIC (append_fabric_connection_rt_args).
+// FABRIC (append_fabric_connection_rt_args). READY_ADDR: the caller's ready_semaphore, on the neighbour's opposite
+// port.
 namespace port_sender_rt {
 enum : uint32_t { ACTIVE, READY_ADDR, READY_X, READY_Y, DST_CHIP, DST_MESH, FABRIC };
 }

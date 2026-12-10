@@ -24,8 +24,9 @@
   determinism, and a captured trace replayed over the chunk schedule.
 - Positions as host ints (scalar mode): bit-identical to tensors over the schedule, one program for every int
   position, a captured int call replayed, no DRAM left allocated by new positions; a mix of forms is refused.
-- Contract: the refusals (support contract, default 32x32 tiles, tensors on every device of the mesh), resources that
-  hold no L1 between calls, and the outputs' placement labels (those of the ops the stem replaces).
+- Contract: the refusals (support contract, default 32x32 tiles, tensors on every device of the mesh, the
+  ready_semaphore), one ready_semaphore serving calls of any shape, calls that leave no L1 behind, and the outputs'
+  placement labels (those of the ops the stem replaces).
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ from tests.ttnn.unit_tests.operations.experimental.indexer_fused.indexer_fused_t
     NUM_USERS,
     IndexerCase,
     create_index_cache,
+    create_ready_semaphore,
     create_ttnn_input_tensor,
     cell_feasible,
     system_mesh_shape,
@@ -667,16 +669,16 @@ def test_deterministic(sp_axis, mesh_device):
 
 
 @pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
-def test_resources_shared(sp_axis, mesh_device):
-    """One resources object serves calls of different shapes in any order (every call returns its counters to zero),
-    and a second resources object on the same mesh gets its own program."""
+def test_ready_semaphore_shared(sp_axis, mesh_device):
+    """One ready_semaphore serves calls of different shapes in any order (every call returns it to zero, and every
+    call sets up its own counters and mailbox), and a second semaphore on the same mesh gets its own program."""
     a = _regression_case(mesh_device, sp_axis)
     b = IndexerCase(((1, 1, 128, 1792), (1536, 4096)), mesh_device=mesh_device, sp_axis=sp_axis, **_REGRESSION_AXES)
-    b.resources = a.resources
+    b.ready_semaphore = a.ready_semaphore
     for case in (a, b, a, b):
         before = case.read_cache()
         case.check(case.call(), 0, before)
-    b.resources = ttnn.experimental.indexer_fused_resources(mesh_device)
+    b.ready_semaphore = create_ready_semaphore(mesh_device)
     before = b.read_cache()
     b.check(b.call(), 0, before)
 
@@ -775,6 +777,12 @@ def _refusals():
         case.tt_cache = ttnn.reshape(case.tt_cache, (u_l // 2, 2, t, d))
         return {}
 
+    def ready_off_port_row(case):
+        # a semaphore on row 1 only: the ports on row 0 would have no word at its address
+        grid = case.mesh_device.compute_with_storage_grid_size()
+        row_1 = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 1), ttnn.CoreCoord(grid.x - 1, 1))})
+        return {"ready_semaphore": create_ready_semaphore(case.mesh_device, row_1)}
+
     return [
         pytest.param(fp32_dest_off, NotImplementedError, "fp32_dest_acc_en", id="fp32_dest_off"),
         pytest.param(lofi, NotImplementedError, "math_fidelity", id="lofi"),
@@ -798,6 +806,7 @@ def _refusals():
         pytest.param(output_wrong_shape, ValueError, "output_tensor \\(q\\) shape", id="output_wrong_shape"),
         pytest.param(hidden_on_host, ValueError, "hidden_states must be an allocated device", id="hidden_on_host"),
         pytest.param(cache_dim1_two, ValueError, "index_kv_cache must be \\(U\\*L, 1", id="cache_dim1_two"),
+        pytest.param(ready_off_port_row, ValueError, "ready_semaphore must be", id="ready_off_port_row"),
     ]
 
 
@@ -997,39 +1006,23 @@ def _allocated(mesh_device, buffer_type):
     return ttnn.get_memory_view(mesh_device, buffer_type).total_bytes_allocated_per_bank
 
 
-def _resources_keep_no_l1(sp_axis, buffer_type, mesh_device):
-    case = _regression_case(mesh_device, sp_axis)
-    case.resources = None
-    before = mesh_device.lowest_occupied_compute_l1_address()
-    l1_before = _allocated(mesh_device, ttnn.BufferType.L1)
-    case.resources = ttnn.experimental.indexer_fused_resources(mesh_device, buffer_type=buffer_type)
-    with_res = mesh_device.lowest_occupied_compute_l1_address()
-    if buffer_type == ttnn.BufferType.L1_SMALL:
-        assert _allocated(mesh_device, ttnn.BufferType.L1) == l1_before, "L1_SMALL resources took regular L1"
-    elif before is not None and with_res is not None:
-        assert before - with_res <= 4096, f"resources took {before - with_res} B of L1 per core"
-    cache_before = case.read_cache()
-    output = case.call()
-    case.check(output, 0, cache_before)
-    for t in output:
-        ttnn.deallocate(t)
-    assert mesh_device.lowest_occupied_compute_l1_address() == with_res, "a call left L1 occupied"
-
-
-@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
-def test_resources_keep_no_l1(sp_axis, mesh_device, expect_error):
-    """The resources hold only the counters and mailboxes (in L1 by default; DRAM is refused), and a call allocates
-    nothing but its DRAM outputs: L1 holds no exchange buffer between calls."""
-    with expect_error(ValueError, "buffer_type"):
-        ttnn.experimental.indexer_fused_resources(mesh_device, buffer_type=ttnn.BufferType.DRAM)
-    _resources_keep_no_l1(sp_axis, ttnn.BufferType.L1, mesh_device)
-
-
 @pytest.mark.l1_small
 @pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
-def test_resources_l1_small(sp_axis, mesh_device):
-    """Resources in L1_SMALL, for a caller that sized that region for them, leave L1 untouched."""
-    _resources_keep_no_l1(sp_axis, ttnn.BufferType.L1_SMALL, mesh_device)
+def test_calls_keep_no_l1(sp_axis, mesh_device):
+    """A call allocates nothing but its DRAM outputs: its counters, mailbox and exchange buffers are the program's
+    own, so L1 is where it was once the outputs are freed, call after call. The ready_semaphore sits in L1_SMALL, as a
+    model that sized that region puts it (the other tests open no L1_SMALL, so theirs is in L1)."""
+    case = _regression_case(mesh_device, sp_axis)
+    before = mesh_device.lowest_occupied_compute_l1_address()
+    l1 = _allocated(mesh_device, ttnn.BufferType.L1)
+    for _ in range(2):
+        cache_before = case.read_cache()
+        output = case.call()
+        case.check(output, 0, cache_before)
+        for t in output:
+            ttnn.deallocate(t)
+        assert mesh_device.lowest_occupied_compute_l1_address() == before, "a call left L1 occupied"
+        assert _allocated(mesh_device, ttnn.BufferType.L1) == l1, "a call left L1 allocated"
 
 
 def _placements(t):
