@@ -4,23 +4,18 @@
 
 """Safetensors I/O for Python Qwen3, through one HF <-> ttml table (``hf_layout``).
 
-  - :func:`load_from_safetensors` loads HuggingFace ``Qwen3ForCausalLM`` safetensors into a :class:`Qwen3`,
-    un-permuting Q/K rows and QK-norm weights for TTML's RoPE, fusing k_proj and v_proj into ``kv_proj``, and
-    padding the vocab to a tile.
-  - :func:`export_hf_model` writes a model back as a directory ``AutoModelForCausalLM.from_pretrained`` loads, and
-    :func:`export_hf_checkpoint` does the same for a dcp checkpoint, on the host with no device.
-
-Both directions read the same table, the shared reader in ``ttml.models.hf_layout``, and the shared writer in
-``ttml.export``.
+- :func:`load_from_safetensors` loads HuggingFace ``Qwen3ForCausalLM`` safetensors into a :class:`Qwen3`,
+  un-permuting Q/K rows and QK-norm weights for TTML's RoPE, fusing k_proj and v_proj into ``kv_proj``, and
+  padding the vocab to a tile.
+- Exporting back to HuggingFace goes through ``ttml.export.export_hf`` (live) and
+  ``ttml.export.export_hf_from_checkpoint`` (offline) using ``Qwen3.hf_layout`` / ``Qwen3Config.hf_layout``.
 """
 
 from __future__ import annotations
 
 import os
-from pathlib import Path
 from typing import TYPE_CHECKING, Iterable
 
-import ml_dtypes
 import numpy as np
 
 from ttml.common.utils import permute_proj_rows, unpermute_proj_rows
@@ -242,46 +237,3 @@ def load_from_safetensors(
     if result.left_at_init or result.unused:
         print(result)
     return result
-
-
-def export_hf_model(
-    model: Qwen3,
-    config: Qwen3Config,
-    out_dir: str | os.PathLike,
-    hf_source_dir: str | os.PathLike | None = None,
-    max_shard_size: int | str = "5GB",
-    dtype: np.dtype | type | None = ml_dtypes.bfloat16,
-) -> str:
-    """Write the model as a HuggingFace ``Qwen3ForCausalLM`` directory, the inverse of ``load_from_safetensors``.
-
-    Q/K rows and QK-norm weights are re-permuted, ``kv_proj`` is split into k_proj and v_proj, the vocab padding is
-    cut, and a tied embedding is written once as ``model.embed_tokens.weight``. Weights are written as *dtype*
-    (bfloat16, as HF ships Qwen3). The files are laid out by ``ttml.export.export_hf``; with *hf_source_dir* the
-    tokenizer and config files are copied alongside so the directory loads with
-    ``AutoModelForCausalLM.from_pretrained``.
-    """
-    from ttml.export import export_hf
-
-    path = export_hf(
-        model,
-        out_dir,
-        hf_source_dir,
-        max_shard_size,
-        dtype,
-        layout=hf_layout(config, model.parameters()),
-    )
-    return str(path)
-
-
-def export_hf_checkpoint(
-    ckpt_dir: str | os.PathLike,
-    config: Qwen3Config,
-    out_dir: str | os.PathLike,
-    hf_source_dir: str | os.PathLike | None = None,
-    max_shard_size: int | str = "5GB",
-    dtype: np.dtype | type | None = ml_dtypes.bfloat16,
-) -> Path:
-    """Write the Qwen3 in the dcp checkpoint at *ckpt_dir* as a HuggingFace directory, on the host with no device."""
-    from ttml.export import export_hf_from_checkpoint
-
-    return export_hf_from_checkpoint(ckpt_dir, config, out_dir, hf_source_dir, max_shard_size, dtype)

@@ -24,7 +24,7 @@ from ttml.modules import AbstractModuleBase, Embedding, ModuleList, LinearLayer
 
 from .. import RunnerType, WeightTyingType, memory_efficient_runner
 from .transformer import Qwen3Block, Qwen3RMSNorm
-from .safetensors_loader import export_hf_checkpoint, export_hf_model, hf_layout, load_from_safetensors
+from .safetensors_loader import hf_layout, load_from_safetensors
 
 
 @dataclass(frozen=True)
@@ -231,8 +231,6 @@ __all__ = [
     "Qwen3RopeScalingConfig",
     "calculate_flops_per_token",
     "create_qwen3_config_from_hf",
-    "export_hf_checkpoint",
-    "export_hf_model",
     "hf_layout",
     "load_from_safetensors",
 ]

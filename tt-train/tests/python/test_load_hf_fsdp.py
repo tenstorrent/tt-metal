@@ -16,8 +16,9 @@ import ttml
 import ttnn
 from llama_safetensors_helpers import assert_same_tensors, read_safetensors_dir
 from ttml.common.utils import build_causal_mask
+from ttml.export import export_hf
 from ttml.fsdp import _ShardedState
-from ttml.models.qwen3 import Qwen3, export_hf_model, load_from_safetensors
+from ttml.models.qwen3 import Qwen3, load_from_safetensors
 
 from test_qwen3_hf_io import SEQ, VOCAB, hf_qwen3, ttml_config
 
@@ -46,5 +47,5 @@ def test_load_hf_reshards_gathered_fsdp_and_clears_cached_shards(fsdp_mesh, tmp_
     assert model.blocks[0]._fsdp_state.sharded_state == _ShardedState.SHARDED
     assert not model.blocks[0]._fsdp_state._cached_shards
 
-    export = export_hf_model(model, model.config, tmp_path / "export", hf_source_dir=source)
+    export = export_hf(model, tmp_path / "export", hf_source_dir=source)
     assert_same_tensors(read_safetensors_dir(export), read_safetensors_dir(source))

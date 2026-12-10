@@ -83,6 +83,16 @@ def _refuse_unmapped(names: Iterable[str], layout: Mapping[str, HfTensors], *, c
         )
 
 
+def _resolve_config_patch(
+    obj: Any,
+) -> Callable[[dict[str, Any]], dict[str, Any] | None] | None:
+    patch = getattr(obj, "patch_hf_config", None)
+    if callable(patch):
+        return patch
+    patch = getattr(getattr(obj, "config", None), "patch_hf_config", None)
+    return patch if callable(patch) else None
+
+
 def write_hf(
     parameters: Iterable[tuple[str, np.ndarray]],
     layout: Mapping[str, HfTensors],
@@ -90,6 +100,7 @@ def write_hf(
     dtype: np.dtype | type,
     hf_source_dir: str | os.PathLike | None = None,
     max_shard_size: int | str = "5GB",
+    patch_hf_config: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
 ) -> Path:
     """Write the canonical *parameters*, ``(name, array)`` pairs, as a HuggingFace model directory.
 
@@ -189,6 +200,14 @@ def write_hf(
                     source = source_dir / file_name
                     if source.is_file():
                         shutil.copy2(source, staging_path / file_name)
+                config_file = staging_path / "config.json"
+                if patch_hf_config is not None and config_file.is_file():
+                    original = json.loads(config_file.read_text(encoding="utf-8"))
+                    patched = dict(original)
+                    result = patch_hf_config(patched)
+                    updated = patched if result is None else result
+                    if updated != original:
+                        config_file.write_text(json.dumps(updated, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
             created_out = not resolved_out.exists()
             out_path.mkdir(parents=True, exist_ok=True)
@@ -242,8 +261,7 @@ def write_hf(
 
 
 class _HfLayoutProvider(Protocol):
-    def hf_layout(self, parameter_names: Iterable[str] | None = None) -> Mapping[str, HfTensors]:
-        ...
+    def hf_layout(self, parameter_names: Iterable[str] | None = None) -> Mapping[str, HfTensors]: ...
 
 
 def export_hf(
@@ -253,6 +271,7 @@ def export_hf(
     max_shard_size: int | str = "5GB",
     dtype: np.dtype | type | None = None,
     layout: Mapping[str, HfTensors] | None = None,
+    patch_hf_config: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
 ) -> Path:
     """Write the parameters of the live *model* as a HuggingFace model directory (``write_hf``).
 
@@ -303,8 +322,15 @@ def export_hf(
     written = _export_dtype(dtype, stored)
     # In the order canonical_parameters gives them, so each shard is written as soon as it is complete.
     ordered = {name: layout[name] for name in parameters}
+    resolved_patch = _resolve_config_patch(model) if patch_hf_config is None else patch_hf_config
     return write_hf(
-        canonical_parameters(model, names=ordered), ordered, out_dir, written, hf_source_dir, max_shard_size
+        canonical_parameters(model, names=ordered),
+        ordered,
+        out_dir,
+        written,
+        hf_source_dir,
+        max_shard_size,
+        patch_hf_config=resolved_patch,
     )
 
 
@@ -315,6 +341,7 @@ def export_hf_from_checkpoint(
     hf_source_dir: str | os.PathLike | None = None,
     max_shard_size: int | str = "5GB",
     dtype: np.dtype | type | None = None,
+    patch_hf_config: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
 ) -> Path:
     """Write the model parameters of the dcp checkpoint at *ckpt_dir* as a HuggingFace model directory, on the host
     with no device: the offline counterpart of ``export_hf``, for a run sharded over many devices or hosts. *layout*
@@ -337,8 +364,7 @@ def export_hf_from_checkpoint(
         resolved_layout = layout(tuple(params))
     else:
         raise TypeError(
-            "layout must be a mapping, a callable, or provide hf_layout(parameter_names); "
-            f"got {type(layout).__name__}"
+            f"layout must be a mapping, a callable, or provide hf_layout(parameter_names); got {type(layout).__name__}"
         )
     if not isinstance(resolved_layout, Mapping):
         raise TypeError(
@@ -358,7 +384,16 @@ def export_hf_from_checkpoint(
             stored.add(numpy_dtype)
     written = _export_dtype(dtype, stored)
     ordered = {name: resolved_layout[name] for name in sorted(resolved_layout)}  # iter_canonical gives the keys sorted
-    return write_hf(iter_canonical(str(ckpt_dir)), ordered, out_dir, written, hf_source_dir, max_shard_size)
+    resolved_patch = _resolve_config_patch(layout) if patch_hf_config is None else patch_hf_config
+    return write_hf(
+        iter_canonical(str(ckpt_dir)),
+        ordered,
+        out_dir,
+        written,
+        hf_source_dir,
+        max_shard_size,
+        patch_hf_config=resolved_patch,
+    )
 
 
 __all__ = [

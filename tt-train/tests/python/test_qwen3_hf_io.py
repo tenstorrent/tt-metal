@@ -22,13 +22,12 @@ import ttml.distributed_checkpointing as dcp
 from bf16_ulp import assert_within_bf16_ulp
 from llama_safetensors_helpers import assert_same_tensors, read_safetensors_dir
 from ttml.common.utils import build_causal_mask
+from ttml.export import export_hf, export_hf_from_checkpoint
 from ttml.models import WeightTyingType
 from ttml.models.hf_layout import HfCheckpoint
 from ttml.models.qwen3 import (
     Qwen3,
     Qwen3Config,
-    export_hf_checkpoint,
-    export_hf_model,
     hf_layout,
     load_from_safetensors,
 )
@@ -144,21 +143,15 @@ def test_an_export_reproduces_the_checkpoint_it_was_loaded_from(tmp_path, tied, 
         embedding = model.parameters()["Qwen3/tok_emb/weight"].to_numpy(ttnn.DataType.FLOAT32).reshape(-1, HIDDEN)
         assert embedding.shape[0] == 128, "premise: untied embedding is padded to a tile"
         assert not embedding[VOCAB:].any(), "padding rows must be zeros"
-    export = export_hf_model(model, model.config, tmp_path / "export", hf_source_dir=source)
+    export = export_hf(model, tmp_path / "export", hf_source_dir=source)
     assert_same_tensors(read_safetensors_dir(tmp_path / "export"), read_safetensors_dir(source))
     assert (tmp_path / "export" / "config.json").read_bytes() == (source / "config.json").read_bytes()
-    assert export == str(tmp_path / "export")
+    assert export == tmp_path / "export"
 
     reloaded = transformers.Qwen3ForCausalLM.from_pretrained(tmp_path / "export", dtype=torch.bfloat16)
     original = transformers.Qwen3ForCausalLM.from_pretrained(source, dtype=torch.bfloat16)
     for (name, got), (_, expected) in zip(reloaded.state_dict().items(), original.state_dict().items()):
         assert torch.equal(got, expected), name
-
-    # Exercise Qwen3.hf_layout() through ttml.export.export_hf without an explicit layout argument.
-    from ttml.export import export_hf
-
-    auto_export = export_hf(model, tmp_path / "export_auto")
-    assert_same_tensors(read_safetensors_dir(auto_export), read_safetensors_dir(source))
 
 
 @pytest.mark.requires_device
@@ -187,7 +180,7 @@ def test_a_dcp_checkpoint_exports_offline(tmp_path, tied):
     model = Qwen3(ttml_config(tied=tied))
     load_from_safetensors(model, source, model.config)
     dcp.save(str(tmp_path / "ckpt"), model=model)
-    out = export_hf_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "export")
+    out = export_hf_from_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "export")
     assert out == tmp_path / "export"
     assert_same_tensors(read_safetensors_dir(out), read_safetensors_dir(source))
 

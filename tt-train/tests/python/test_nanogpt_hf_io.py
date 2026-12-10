@@ -21,6 +21,7 @@ import ttml.distributed_checkpointing as dcp
 from bf16_ulp import assert_within_bf16_ulp
 from llama_safetensors_helpers import assert_same_tensors, read_safetensors_dir
 from ttml.common.utils import build_causal_mask
+from ttml.export import export_hf, export_hf_from_checkpoint
 from ttml.models import WeightTyingType
 from ttml.models.hf_layout import (
     HfCheckpoint,
@@ -34,13 +35,10 @@ from ttml.models.hf_layout import (
 from ttml.models.nanogpt import (
     NanoGPT,
     NanoGPTConfig,
-    export_hf_checkpoint,
-    export_hf_model,
     hf_layout,
     load_from_safetensors,
     load_gpt2_from_safetensors,
 )
-from ttml.models.nanogpt.safetensors_loader import _update_config_json
 
 torch = pytest.importorskip("torch")
 transformers = pytest.importorskip("transformers")
@@ -190,19 +188,14 @@ def test_hf_layout_guards_and_alias(expect_error):
         hf_layout(nanogpt_config(), vocab_size=0)
 
 
-def test_update_config_json_branches(tmp_path):
+def test_patch_hf_config_branches():
     # Untied source -> tied model flips tie_word_embeddings to True, updates n_positions + n_ctx and vocab_size.
-    out = tmp_path / "out"
-    out.mkdir()
-    (out / "config.json").write_text(
-        json.dumps({"tie_word_embeddings": False, "n_positions": 128, "n_ctx": 128, "vocab_size": 100})
-    )
-    _update_config_json(nanogpt_config(tied=True, block_size=32), out)
-    updated = json.loads((out / "config.json").read_text())
-    assert updated["tie_word_embeddings"] is True
-    assert updated["n_positions"] == 32
-    assert updated["n_ctx"] == 32
-    assert updated["vocab_size"] == VOCAB
+    hf_config = {"tie_word_embeddings": False, "n_positions": 128, "n_ctx": 128, "vocab_size": 100}
+    nanogpt_config(tied=True, block_size=32).patch_hf_config(hf_config)
+    assert hf_config["tie_word_embeddings"] is True
+    assert hf_config["n_positions"] == 32
+    assert hf_config["n_ctx"] == 32
+    assert hf_config["vocab_size"] == VOCAB
 
 
 def test_the_layout_names_every_weight_transformers_saves(tmp_path):
@@ -238,7 +231,7 @@ def test_an_export_reproduces_the_checkpoint_it_was_loaded_from(tmp_path):
     model = NanoGPT(nanogpt_config())
     result = load_gpt2_from_safetensors(model, source, model.config)
     assert result.left_at_init == (), result
-    export_hf_model(model, tmp_path / "export", hf_source_dir=source)
+    export_hf(model, tmp_path / "export", hf_source_dir=source)
     assert_same_tensors(read_safetensors_dir(tmp_path / "export"), saved_weights(read_safetensors_dir(source)))
 
 
@@ -287,7 +280,7 @@ def test_transformers_loads_the_export(tmp_path):
     hf_gpt2(source)
     model = NanoGPT(nanogpt_config())
     load_gpt2_from_safetensors(model, source, model.config)
-    export_hf_model(model, tmp_path / "export", hf_source_dir=source)
+    export_hf(model, tmp_path / "export", hf_source_dir=source)
     reloaded = transformers.GPT2LMHeadModel.from_pretrained(tmp_path / "export", dtype=torch.bfloat16)
     original = transformers.GPT2LMHeadModel.from_pretrained(source, dtype=torch.bfloat16)
     for (name, got), (_, expected) in zip(reloaded.state_dict().items(), original.state_dict().items()):
@@ -301,7 +294,7 @@ def test_bias_false_model_loads_and_exports(tmp_path):
     model = NanoGPT(nanogpt_config(bias=False))
     result = load_gpt2_from_safetensors(model, source, model.config)
     assert result.left_at_init == (), result
-    out = export_hf_model(model, tmp_path / "export", hf_source_dir=source)
+    out = export_hf(model, tmp_path / "export", hf_source_dir=source)
     exported = read_safetensors_dir(out)
     assert "transformer.ln_f.bias" not in exported
     assert "transformer.h.0.attn.c_attn.bias" in exported
@@ -329,7 +322,7 @@ def test_a_shorter_block_size_keeps_the_first_positions_and_updates_config(tmp_p
     wpe = read_safetensors_dir(source)["transformer.wpe.weight"].astype(np.float32)
     got = model.parameters()["NanoGPT/pos_emb/weight"].to_numpy(ttnn.DataType.FLOAT32).reshape(32, EMBD)
     assert np.array_equal(got, wpe[:32])
-    out = export_hf_model(model, tmp_path / "export", hf_source_dir=source)
+    out = export_hf(model, tmp_path / "export", hf_source_dir=source)
     cfg = json.loads((out / "config.json").read_text())
     assert cfg["n_positions"] == 32
     if "n_ctx" in cfg:
@@ -355,7 +348,7 @@ def test_padded_vocab_export_updates_config_and_reloads(tmp_path):
     model = NanoGPT(padded_cfg)
     result = model.load_from_safetensors(source)
     assert isinstance(result, LoadResult) and result.left_at_init == ()
-    out = export_hf_model(model, tmp_path / "export", hf_source_dir=source)
+    out = export_hf(model, tmp_path / "export", hf_source_dir=source)
     assert json.loads((out / "config.json").read_text())["vocab_size"] == VOCAB + 8
     reloaded = transformers.GPT2LMHeadModel.from_pretrained(out, dtype=torch.bfloat16)
     assert tuple(reloaded.transformer.wte.weight.shape) == (VOCAB + 8, EMBD)
@@ -371,7 +364,7 @@ def test_export_without_hf_source_dir_leaves_existing_config_json_untouched(tmp_
     out.mkdir()
     sentinel = b'{"tie_word_embeddings": true, "sentinel": true}\n'
     (out / "config.json").write_bytes(sentinel)
-    export_hf_model(model, out, hf_source_dir=None)
+    export_hf(model, out, hf_source_dir=None)
     assert (out / "config.json").read_bytes() == sentinel
 
 
@@ -397,7 +390,7 @@ def test_fixed_positional_embedding_loads_and_exports(tmp_path):
     result = load_gpt2_from_safetensors(model, source, model.config)
     assert result.left_at_init == ()
     assert "transformer.wpe.weight" in result.unused
-    out = export_hf_model(model, tmp_path / "export", hf_source_dir=source)
+    out = export_hf(model, tmp_path / "export", hf_source_dir=source)
     assert "transformer.wpe.weight" not in read_safetensors_dir(out)
 
 
@@ -454,8 +447,8 @@ def test_a_dcp_checkpoint_exports_offline(tmp_path):
     model = NanoGPT(nanogpt_config(tied=False))
     load_gpt2_from_safetensors(model, source, model.config)
     dcp.save(str(tmp_path / "ckpt"), model=model)
-    live = read_safetensors_dir(export_hf_model(model, tmp_path / "live"))
-    offline = read_safetensors_dir(export_hf_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "offline"))
+    live = read_safetensors_dir(export_hf(model, tmp_path / "live"))
+    offline = read_safetensors_dir(export_hf_from_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "offline"))
     assert_same_tensors(offline, live)
     assert "lm_head.weight" in offline, "an untied model writes its own head"
 
@@ -472,9 +465,9 @@ def test_an_untied_export_says_its_head_is_its_own(tmp_path):
     # Give fc/weight distinct values from wte so reload proves lm_head.weight was actually loaded.
     distinct_head = np.random.default_rng(42).standard_normal((1, 1, VOCAB, EMBD)).astype(np.float32) * 0.2
     ttml.autograd.assign_numpy(model.parameters()["NanoGPT/fc/weight"], distinct_head)
-    live = export_hf_model(model, tmp_path / "live", hf_source_dir=source)
+    live = export_hf(model, tmp_path / "live", hf_source_dir=source)
     dcp.save(str(tmp_path / "ckpt"), model=model)
-    offline = export_hf_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "offline", hf_source_dir=source)
+    offline = export_hf_from_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "offline", hf_source_dir=source)
     for export in (live, offline):
         assert json.loads((export / "config.json").read_text())["tie_word_embeddings"] is False, export
         reloaded = transformers.GPT2LMHeadModel.from_pretrained(export, dtype=torch.bfloat16)
@@ -490,7 +483,7 @@ def test_a_tied_export_keeps_the_config_it_was_loaded_with(tmp_path):
     hf_gpt2(source)
     model = NanoGPT(nanogpt_config())
     load_gpt2_from_safetensors(model, source, model.config)
-    export = export_hf_model(model, tmp_path / "export", hf_source_dir=source)
+    export = export_hf(model, tmp_path / "export", hf_source_dir=source)
     assert (export / "config.json").read_bytes() == (source / "config.json").read_bytes()
 
 
@@ -581,9 +574,9 @@ def test_deepseek_has_no_hf_io_and_says_what_to_use(expect_error):
     from ttml.models import deepseek
 
     for call in (
+        lambda: deepseek.hf_layout(deepseek.DeepSeekConfig()),
+        lambda: deepseek.DeepSeekConfig().hf_layout(),
         lambda: deepseek.load_from_safetensors(None, "dir"),
-        lambda: deepseek.export_hf_model(None, "dir"),
-        lambda: deepseek.export_hf_checkpoint("ckpt", None, "dir"),
     ):
         with expect_error(NotImplementedError, "ttml.distributed_checkpointing"):
             call()

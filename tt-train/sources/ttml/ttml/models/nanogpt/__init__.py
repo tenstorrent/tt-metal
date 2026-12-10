@@ -28,11 +28,10 @@ from .. import RunnerType, WeightTyingType, memory_efficient_runner
 from .pos_embedding import PositionalEmbedding, TrainablePositionalEmbedding
 from .gpt_block import GPTBlock
 from .safetensors_loader import (
-    export_hf_checkpoint,
-    export_hf_model,
     hf_layout,
     load_from_safetensors,
     load_gpt2_from_safetensors,
+    patch_hf_config,
 )
 
 if TYPE_CHECKING:
@@ -66,6 +65,10 @@ class NanoGPTConfig:
     def hf_layout(self, parameter_names=None):
         """Map each parameter of a NanoGPT built from this config to the HF tensors its rows hold."""
         return hf_layout(self, parameter_names)
+
+    def patch_hf_config(self, hf_config: dict) -> None:
+        """Keep a copied GPT-2 ``config.json`` consistent with weights exported from this config."""
+        patch_hf_config(self, hf_config)
 
 
 class NanoGPT(AbstractModuleBase):
@@ -199,8 +202,6 @@ __all__ = [
     "NanoGPTConfig",
     "calculate_flops_per_token",
     "create_nanogpt",
-    "export_hf_checkpoint",
-    "export_hf_model",
     "hf_layout",
     "load_from_safetensors",
     "load_gpt2_from_safetensors",

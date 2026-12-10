@@ -17,16 +17,15 @@ _NO_HF = (
 )
 
 
+# TODO(mmilosevicTT): implement DeepSeek-V3 hf_layout mapping (MLA low-rank projections, routed/shared experts)
+# so DeepSeek supports load_from_safetensors and ttml.export.export_hf / export_hf_from_checkpoint.
+
+
+def hf_layout(config, parameter_names=None):
+    """Not available: raises ``NotImplementedError``."""
+    raise NotImplementedError(_NO_HF.format(what="layout"))
+
+
 def load_from_safetensors(model, safetensors_path, config=None):
     """Not available: raises ``NotImplementedError``."""
     raise NotImplementedError(_NO_HF.format(what="loader"))
-
-
-def export_hf_model(model, out_dir, *args, **kwargs):
-    """Not available: raises ``NotImplementedError``."""
-    raise NotImplementedError(_NO_HF.format(what="export"))
-
-
-def export_hf_checkpoint(ckpt_dir, config, out_dir, *args, **kwargs):
-    """Not available: raises ``NotImplementedError``."""
-    raise NotImplementedError(_NO_HF.format(what="export"))

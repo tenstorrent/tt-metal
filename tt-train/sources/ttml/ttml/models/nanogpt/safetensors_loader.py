@@ -12,11 +12,9 @@ and v5; the loader also accepts unprefixed hub checkpoints (``h.0.attn.c_attn.we
 
 from __future__ import annotations
 
-import json
 import os
-import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterable
+from typing import TYPE_CHECKING, Any, Iterable
 
 import numpy as np
 
@@ -26,7 +24,7 @@ from ..hf_layout import HfCheckpoint, HfTensor, HfTensors, LoadResult, load_hf
 if TYPE_CHECKING:
     import ttml
 
-    from . import NanoGPT, NanoGPTConfig
+    from . import NanoGPTConfig
 
 _PREFIX = "transformer."
 
@@ -174,87 +172,24 @@ def load_gpt2_from_safetensors(
 load_from_safetensors = load_gpt2_from_safetensors
 
 
-def export_hf_model(
-    model: NanoGPT,
-    out_dir: str | os.PathLike,
-    hf_source_dir: str | os.PathLike | None = None,
-    max_shard_size: int | str = "5GB",
-    dtype: np.dtype | type | None = None,
-) -> Path:
-    """Write a NanoGPT as a HuggingFace GPT-2 directory, the inverse of ``load_gpt2_from_safetensors``.
-
-    Conv1D weights are transposed back and the vocab padding is cut (``config.vocab_size`` rows are written, so build
-    the model with GPT-2's own vocab, 50257, to export a hub-compatible ``wte``); ``wpe`` holds ``block_size``
-    positions. Base weights use ``GPT2LMHeadModel.save_pretrained``'s ``transformer.`` prefix so both tied and untied
-    exports reload cleanly in ``transformers`` v4 and v5. The files are laid out by ``ttml.export.export_hf``.
-    The copied ``config.json`` is updated when the exported weights differ in weight tying, ``n_positions``, or
-    ``vocab_size``.
-    """
-    from ttml.export import export_hf
-
-    path = export_hf(model, out_dir, hf_source_dir, max_shard_size, dtype)
-    if hf_source_dir is not None:
-        return _update_config_json(model.config, path)
-    return path
-
-
-def _update_config_json(config: NanoGPTConfig, out_dir: Path) -> Path:
-    """Keep the copied ``config.json`` consistent with the exported weights.
+def patch_hf_config(config: NanoGPTConfig, hf_config: dict[str, Any]) -> None:
+    """Keep a copied GPT-2 ``config.json`` consistent with the exported NanoGPT weights.
 
     GPT-2's config ties the head to ``wte`` unless it says otherwise, and a GPT-2 checkpoint ships no head. An untied
     model writes its own ``lm_head.weight``, so ``config.json`` gets ``tie_word_embeddings: false``; conversely, a tied
-    model omits ``lm_head.weight`` and requires ``tie_word_embeddings: true``. When ``wpe`` was exported with a
-    different ``block_size`` than the source config's ``n_positions``, update ``n_positions`` (and ``n_ctx`` if
-    present). When ``config.vocab_size`` differs from the source config's ``vocab_size`` (e.g. default 50304 vs
-    GPT-2's 50257), update ``vocab_size`` so ``from_pretrained`` matches the exported ``wte`` rows. A config that
-    already matches is left untouched byte for byte; rewrites are staged atomically.
+    model omits ``lm_head.weight`` and requires ``tie_word_embeddings: true``. When ``wpe`` is exported with a
+    different ``block_size`` than ``n_positions``, update ``n_positions`` (and ``n_ctx`` if present). When
+    ``config.vocab_size`` differs from ``vocab_size`` (e.g. default 50304 vs GPT-2's 50257), update ``vocab_size`` so
+    ``from_pretrained`` matches the exported ``wte`` rows.
     """
-    path = Path(out_dir) / "config.json"
-    if not path.is_file():
-        return Path(out_dir)
-    hf_config = json.loads(path.read_text())
-    changed = False
     tied = config.weight_tying == WeightTyingType.Enabled
     if not tied and hf_config.get("tie_word_embeddings", True) is not False:
         hf_config["tie_word_embeddings"] = False
-        changed = True
     elif tied and hf_config.get("tie_word_embeddings") is False:
         hf_config["tie_word_embeddings"] = True
-        changed = True
     if config.positional_embedding_type == "trainable" and hf_config.get("n_positions") != config.block_size:
         hf_config["n_positions"] = config.block_size
         if "n_ctx" in hf_config:
             hf_config["n_ctx"] = config.block_size
-        changed = True
     if hf_config.get("vocab_size") != config.vocab_size:
         hf_config["vocab_size"] = config.vocab_size
-        changed = True
-    if changed:
-        fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".config_", suffix=".json")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
-                tmp_file.write(json.dumps(hf_config, indent=2, sort_keys=True) + "\n")
-            os.replace(tmp_name, path)
-        except BaseException:
-            Path(tmp_name).unlink(missing_ok=True)
-            raise
-    return Path(out_dir)
-
-
-def export_hf_checkpoint(
-    ckpt_dir: str | os.PathLike,
-    config: NanoGPTConfig,
-    out_dir: str | os.PathLike,
-    hf_source_dir: str | os.PathLike | None = None,
-    max_shard_size: int | str = "5GB",
-    dtype: np.dtype | type | None = None,
-) -> Path:
-    """Write the NanoGPT in the dcp checkpoint at *ckpt_dir* as a HuggingFace GPT-2 directory, with no device. The
-    copied ``config.json`` is updated for weight tying, ``n_positions``, and ``vocab_size`` as ``export_hf_model``
-    does."""
-    from ttml.export import export_hf_from_checkpoint
-
-    path = export_hf_from_checkpoint(ckpt_dir, config, out_dir, hf_source_dir, max_shard_size, dtype)
-    if hf_source_dir is not None:
-        return _update_config_json(config, path)
-    return path
