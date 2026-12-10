@@ -39,13 +39,17 @@ def _run_batch_norm(device, shape, affine, eps=1e-5):
     torch.testing.assert_close(out, ref, rtol=0.02, atol=0.02)
 
 
+# The op deals tiles, not planes: every node gets a multiple of its compute units, each unit a run of
+# consecutive tiles, and the tiles left over go to one more node with a single unit. The thread plan of a node
+# follows from the planes it holds (see the factory's work split), so the shapes below reach one, two and four
+# units per node on the full grid.
 @pytest.mark.parametrize(
     "shape",
     [
-        (1, 4, 32, 64),  # 4 planes of 2 tiles: one round, batch 2
-        (2, 3, 64, 128),  # 6 planes of 8 tiles: two rounds on a small grid, duplicate planes
-        (1, 2, 32, 32),  # 2 planes of 1 tile: batch 1
-        (1, 1, 96, 96),  # 1 plane of 9 tiles: batch 3
+        (1, 4, 32, 64),  # 4 planes of 2 tiles: a tile per node
+        (2, 3, 64, 128),  # N > 1, 6 planes of 8 tiles
+        (1, 2, 32, 32),  # 2 planes of 1 tile
+        (1, 1, 96, 96),  # 1 plane of 9 tiles
     ],
 )
 @pytest.mark.parametrize("affine", ["none", "weight", "weight_bias"])
@@ -56,9 +60,32 @@ def test_quasar_batch_norm(device, shape, affine):
     _run_batch_norm(device, shape, affine)
 
 
-# Second round per core on any grid: five planes per core leave the second round partially occupied with the
-# default 4 NEOs, so the per-plane parameter fetch, the scale / shift ring reuse and the eps tile retention
-# across rounds are all exercised (each plane has its own channel statistics).
+@pytest.mark.parametrize(
+    "shape, affine",
+    [
+        ((1, 1, 256, 256), "weight_bias"),  # one large plane: its tiles spread over the nodes, one fold each
+        ((1, 1, 256, 256), "none"),
+        ((1, 3, 160, 160), "weight"),  # 75 tiles: nodes of 2 and of 3 tiles, runs that cross a plane
+        ((1, 301, 32, 32), "weight_bias"),  # many 1-tile planes: 4 units per node, a fold per tile, 1 tile left over
+        ((1, 301, 32, 32), "none"),
+        ((2, 67, 32, 64), "weight_bias"),  # N > 1: channels repeat, 268 tiles in planes of 2
+        ((2, 67, 32, 64), "weight"),
+        ((1, 70, 64, 64), "weight_bias"),  # planes of 4 on nodes of 8 - 10 tiles: 2 units, runs that cross a plane
+        ((1, 40, 96, 96), "none"),  # planes of 9 on nodes of 11 - 12 tiles: 1 unit, a fold mid-run
+        ((1, 150, 96, 96), "weight"),  # planes of 9, 4 units per node whose runs cross planes, 2 tiles left over
+        ((1, 71, 96, 160), "weight_bias"),  # planes of 15: 2 units per node, 1 tile left over
+    ],
+)
+def test_quasar_batch_norm_work_split(device, shape, affine):
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip(QUASAR_ONLY)
+    torch.manual_seed(0)
+    _run_batch_norm(device, shape, affine)
+
+
+# Several folds per compute unit on any grid: five planes per node, so the per-plane parameter fetch, the reuse
+# of the scale / shift rings and the eps tile retention across folds are all exercised (each plane has its own
+# channel statistics).
 @pytest.mark.parametrize("affine", ["none", "weight_bias"])
 def test_quasar_batch_norm_multiple_rounds(device, affine):
     if device.arch() != ttnn.device.Arch.QUASAR:
@@ -126,10 +153,13 @@ def test_quasar_batch_norm_rejects_bad_thread_plan(device, expect_error, monkeyp
         ttnn.experimental.quasar.batch_norm(x, running_mean=mean, running_var=var)
 
 
-@pytest.mark.parametrize("plan", ["1,4,1", "2,4,4", "1,1,1"])
-def test_quasar_batch_norm_thread_plan_override(device, monkeypatch, plan):
+# An explicit plan replaces the one the op picks. 48 tiles of planes of 8: a hart that feeds several units
+# (R < C) makes them fold together; 1-tile planes with 4 units leave tiles over for the single-unit node.
+@pytest.mark.parametrize("plan", ["1,4,1", "2,4,4", "1,1,1", "4,4,2", "2,2,2"])
+@pytest.mark.parametrize("shape", [(2, 3, 64, 128), (1, 150, 32, 32), (2, 7, 96, 96)])
+def test_quasar_batch_norm_thread_plan_override(device, monkeypatch, plan, shape):
     if device.arch() != ttnn.device.Arch.QUASAR:
         pytest.skip(QUASAR_ONLY)
     monkeypatch.setenv("TTNN_QSR_BATCH_NORM_THREADS", plan)
     torch.manual_seed(0)
-    _run_batch_norm(device, (2, 3, 64, 128), "none")
+    _run_batch_norm(device, shape, "weight_bias")
