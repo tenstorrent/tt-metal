@@ -64,9 +64,14 @@ inline void init_typecast() {
 // ints load as sign-magnitude int32, and unsigned sources zero-extend so the sign-mag view stays
 // non-negative). Native Int32 is two's complement in Dest (unpack-to-dest copies the L1 bits), so
 // it is cast to sign-magnitude on the way in.
-template <typename VTYPE, DataFormat FMT>
+// An fp16 source in a 32-bit Dest came through SrcA (operand_fits_unpack_to_dest is false for it), so Dest holds
+// it as a full fp32: load it as fp32, mirroring the store. The fp16 load modes read wrong values from a 32-bit
+// Dest past its first tile.
+template <typename VTYPE, DataFormat FMT, bool EN_32BIT_DEST>
 inline VTYPE _typecast_load_() {
-    if constexpr (
+    if constexpr (EN_32BIT_DEST && (FMT == DataFormat::Float16 || FMT == DataFormat::Float16_b)) {
+        return sfpi::as<VTYPE>(sfpi::vFloat(sfpi::dst_reg[0].mode<sfpi::DataLayout::F32>()));
+    } else if constexpr (
         FMT == DataFormat::Float16 || FMT == DataFormat::Float16_b || FMT == DataFormat::Float32 ||
         FMT == DataFormat::Tf32) {
         constexpr sfpi::DataLayout layout = FMT == DataFormat::Float16 ? sfpi::DataLayout::F16a
@@ -166,14 +171,14 @@ inline void _calculate_typecast_arith_sfp_rows_() {
     constexpr bool dst_float = _typecast_is_float_<DST_FMT>();
 
     if constexpr (src_float && dst_float) {
-        sfpi::vFloat value = _typecast_load_<sfpi::vFloat, SRC_FMT>();
+        sfpi::vFloat value = _typecast_load_<sfpi::vFloat, SRC_FMT, EN_32BIT_DEST>();
         if constexpr (_typecast_is_fp16_<DST_FMT>()) {
             value = _typecast_narrow_to_fp16_<DST_FMT>(value);
         }
         _typecast_store_<DST_FMT, EN_32BIT_DEST>(value);
     } else if constexpr (src_float && !dst_float) {
         // Narrow modes round the whole float and saturate. Unsigned modes drop the sign, so the ReLU stays.
-        sfpi::vFloat value = _typecast_load_<sfpi::vFloat, SRC_FMT>();
+        sfpi::vFloat value = _typecast_load_<sfpi::vFloat, SRC_FMT, EN_32BIT_DEST>();
 
         if constexpr (_typecast_is_unsigned_int_<DST_FMT>()) {
             value = sfpi::rectified_linear_unit(value);
@@ -189,8 +194,8 @@ inline void _calculate_typecast_arith_sfp_rows_() {
             _typecast_store_<DST_FMT, EN_32BIT_DEST>(sfpi::convert<sfpi::vUInt16>(value, sfpi::RoundMode::NearestEven));
         } else if constexpr (DST_FMT == DataFormat::Int32) {
             // Float16_b (and MX, routed as Float16_b) has at most 8 significant bits, so the int16
-            // convert cannot change a non-NaN result. Keep the single SFPCAST. (typecast_tile passes
-            // Float32 here instead for a Float16_b input that reached a 32-bit Dest through SrcA.)
+            // convert cannot change a non-NaN result. Keep the single SFPCAST. This holds in a 32-bit
+            // Dest too, where the value is loaded as fp32 but its low mantissa bits are zero.
             if constexpr (SRC_FMT == DataFormat::Float16_b) {
                 _typecast_store_<DST_FMT, EN_32BIT_DEST>(
                     sfpi::convert<sfpi::vSMag>(value, sfpi::RoundMode::NearestEven));
@@ -210,7 +215,7 @@ inline void _calculate_typecast_arith_sfp_rows_() {
             _typecast_store_<DST_FMT, EN_32BIT_DEST>(int_value);
         }
     } else if constexpr (!src_float && dst_float) {
-        sfpi::vSMag int_value = _typecast_load_<sfpi::vSMag, SRC_FMT>();
+        sfpi::vSMag int_value = _typecast_load_<sfpi::vSMag, SRC_FMT, EN_32BIT_DEST>();
         sfpi::vFloat float_value = sfpi::convert<sfpi::vFloat>(int_value, sfpi::RoundMode::NearestEven);
         if constexpr (_typecast_is_fp16_<DST_FMT>()) {
             float_value = _typecast_narrow_to_fp16_<DST_FMT>(float_value);
@@ -219,7 +224,7 @@ inline void _calculate_typecast_arith_sfp_rows_() {
     } else {
         // 8-bit dst rounds-and-narrows; a 16-bit dst is narrowed by the store sfpmem mode.
         // int32_to_uint8 and the unsigned store drop the sign. Clamp first, as the float path ReLUs.
-        sfpi::vInt value = _typecast_load_<sfpi::vInt, SRC_FMT>();
+        sfpi::vInt value = _typecast_load_<sfpi::vInt, SRC_FMT, EN_32BIT_DEST>();
         if constexpr (_typecast_is_unsigned_int_<DST_FMT>() && !_typecast_is_unsigned_int_<SRC_FMT>()) {
             v_if(value < 0) { value = 0; }
             v_endif;
@@ -242,7 +247,8 @@ inline void _calculate_typecast_arith_sfp_rows_() {
  *
  * @tparam SRC_FMT: Source data format (the format currently in Dest).
  * @tparam DST_FMT: Destination data format to convert each element to.
- * @tparam EN_32BIT_DEST: Set when Dest is in 32-bit mode. It sets how an 8-bit result is stored.
+ * @tparam EN_32BIT_DEST: Set when Dest is in 32-bit mode. An fp16 / bf16 source is then loaded as fp32, and an
+ *         fp16 / bf16 result is stored as fp32 and an 8-bit result as a whole 32-bit word.
  * @tparam ITERATIONS: Number of SFPU passes (each covers SFP_ROWS rows) needed to span the tile.
  * @note Call @ref init_typecast first to program the ADDR_MOD_6 every path stores through,
  *       including the dedicated UInt16 → Float32 kernel.

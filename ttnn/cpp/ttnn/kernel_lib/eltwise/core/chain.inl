@@ -1082,16 +1082,13 @@ struct detail::CopyTileImpl : InputStream<DataflowBufferType>, CopyTileTag {
         check_bound_dataflow_buffer<Cb>(in);
     }
 
-    // On Quasar with UnpackToDestEn, copy_tile sends an operand straight to Dest when it fits there
-    // (operand_fits_unpack_to_dest, llk_operands.h: its width matches Dest, or an 8-bit int), and that copy needs a
-    // loan from MATH, or math reads Dest before the unpack lands. Same rule, at compile time. The unpack dst-format
-    // table is generated for the UNPACK and MATH TRISCs only; the loan does nothing on PACK.
+    // On Quasar with UnpackToDestEn, copy_tile sends an operand straight to Dest when operand_fits_unpack_to_dest
+    // (llk_operands.h) says it fits, and that copy needs a loan from MATH, or math reads Dest before the unpack
+    // lands. The unpack dst-format table is generated for the UNPACK and MATH TRISCs only; the loan does nothing on
+    // PACK.
     static constexpr bool unpacks_to_dest =
 #if defined(ARCH_QUASAR) && (defined(TRISC_UNPACK) || defined(TRISC_MATH))
-        UnpackToDestEn && ((unpack_dst_format[Cb] == static_cast<uint8_t>(DataFormat::Int8) ||
-                            unpack_dst_format[Cb] == static_cast<uint8_t>(DataFormat::UInt8)) ||
-                           ((unpack_dst_format[Cb] == static_cast<uint8_t>(DataFormat::Float32) ||
-                             unpack_dst_format[Cb] == static_cast<uint8_t>(DataFormat::Int32)) == DST_ACCUM_MODE));
+        UnpackToDestEn && operand_fits_unpack_to_dest(Cb);
 #else
         false;
 #endif
