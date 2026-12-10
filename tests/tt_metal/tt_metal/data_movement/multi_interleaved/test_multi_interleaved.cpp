@@ -417,12 +417,6 @@ bool run_dm(distributed::MeshDevice& mesh_device, const MultiInterleavedConfig& 
     return is_equal;
 }
 
-// grid_size, clamped to the compute grid so that it fits on smaller devices (Quasar's is 7x4).
-CoreCoord fit_to_compute_grid(distributed::MeshDevice& mesh_device, CoreCoord grid_size) {
-    CoreCoord compute_grid = mesh_device.compute_with_storage_grid_size();
-    return {std::min(grid_size.x, compute_grid.x), std::min(grid_size.y, compute_grid.y)};
-}
-
 void directed_ideal_test(
     distributed::MeshDevice& mesh_device,
     uint32_t test_case_id,
@@ -430,6 +424,7 @@ void directed_ideal_test(
     CoreCoord mst_grid_size,
     bool read,
     bool write) {
+    mst_grid_size = unit_tests::dm::fit_grid_size(mesh_device, mst_start_coord, mst_grid_size);
     // Physical Constraints
     auto [flit_size_bytes, max_transmittable_bytes, max_transmittable_flits] =
         tt::tt_metal::unit_tests::dm::compute_physical_constraints(mesh_device);
@@ -467,6 +462,7 @@ void packet_sizes_test(
     CoreCoord mst_grid_size,
     bool read,
     bool write) {
+    mst_grid_size = unit_tests::dm::fit_grid_size(mesh_device, mst_start_coord, mst_grid_size);
     // Physical Constraints
     auto [flit_size_bytes, max_transmittable_bytes, max_transmittable_flits] =
         tt::tt_metal::unit_tests::dm::compute_physical_constraints(mesh_device);
@@ -517,7 +513,7 @@ void grid_packet_sizes_test(distributed::MeshDevice& mesh_device, uint32_t test_
     uint32_t max_num_pages = 256;
 
     CoreCoord full_grid = mesh_device.compute_with_storage_grid_size();
-    std::vector<CoreCoord> grid_sizes = {{2, 2}, fit_to_compute_grid(mesh_device, {6, 6}), full_grid};
+    std::vector<CoreCoord> grid_sizes = {{2, 2}, unit_tests::dm::fit_grid_size(mesh_device, {0, 0}, {6, 6}), full_grid};
 
     for (auto& grid_size : grid_sizes) {
         CoreCoord start_coord = {0, 0};
@@ -664,7 +660,7 @@ TEST_F(UnitMeshFastDispatchFixture, TensixDataMovement2x2MultiInterleavedWriteSi
 TEST_F(UnitMeshFastDispatchFixture, TensixDataMovement6x6MultiInterleavedDirectedIdeal) {
     uint32_t test_case_id = 122;
     CoreCoord mst_start_coord = {0, 0};
-    CoreCoord mst_grid_size = unit_tests::dm::multi_interleaved::fit_to_compute_grid(this->device(), {6, 6});
+    CoreCoord mst_grid_size = {6, 6};
     unit_tests::dm::multi_interleaved::directed_ideal_test(
         this->device(), test_case_id, mst_start_coord, mst_grid_size, true, true);
 }
@@ -672,7 +668,7 @@ TEST_F(UnitMeshFastDispatchFixture, TensixDataMovement6x6MultiInterleavedDirecte
 TEST_F(UnitMeshFastDispatchFixture, TensixDataMovement6x6MultiInterleavedSizes) {
     uint32_t test_case_id = 123;
     CoreCoord mst_start_coord = {0, 0};
-    CoreCoord mst_grid_size = unit_tests::dm::multi_interleaved::fit_to_compute_grid(this->device(), {6, 6});
+    CoreCoord mst_grid_size = {6, 6};
     unit_tests::dm::multi_interleaved::packet_sizes_test(
         this->device(), test_case_id, mst_start_coord, mst_grid_size, true, true);
 }
@@ -680,7 +676,7 @@ TEST_F(UnitMeshFastDispatchFixture, TensixDataMovement6x6MultiInterleavedSizes) 
 TEST_F(UnitMeshFastDispatchFixture, TensixDataMovement6x6MultiInterleavedReadDirectedIdeal) {
     uint32_t test_case_id = 124;
     CoreCoord mst_start_coord = {0, 0};
-    CoreCoord mst_grid_size = unit_tests::dm::multi_interleaved::fit_to_compute_grid(this->device(), {6, 6});
+    CoreCoord mst_grid_size = {6, 6};
     unit_tests::dm::multi_interleaved::directed_ideal_test(
         this->device(), test_case_id, mst_start_coord, mst_grid_size, true, false);
 }
@@ -688,7 +684,7 @@ TEST_F(UnitMeshFastDispatchFixture, TensixDataMovement6x6MultiInterleavedReadDir
 TEST_F(UnitMeshFastDispatchFixture, TensixDataMovement6x6MultiInterleavedReadSizes) {
     uint32_t test_case_id = 125;
     CoreCoord mst_start_coord = {0, 0};
-    CoreCoord mst_grid_size = unit_tests::dm::multi_interleaved::fit_to_compute_grid(this->device(), {6, 6});
+    CoreCoord mst_grid_size = {6, 6};
     unit_tests::dm::multi_interleaved::packet_sizes_test(
         this->device(), test_case_id, mst_start_coord, mst_grid_size, true, false);
 }
@@ -696,7 +692,7 @@ TEST_F(UnitMeshFastDispatchFixture, TensixDataMovement6x6MultiInterleavedReadSiz
 TEST_F(UnitMeshFastDispatchFixture, TensixDataMovement6x6MultiInterleavedWriteDirectedIdeal) {
     uint32_t test_case_id = 126;
     CoreCoord mst_start_coord = {0, 0};
-    CoreCoord mst_grid_size = unit_tests::dm::multi_interleaved::fit_to_compute_grid(this->device(), {6, 6});
+    CoreCoord mst_grid_size = {6, 6};
     unit_tests::dm::multi_interleaved::directed_ideal_test(
         this->device(), test_case_id, mst_start_coord, mst_grid_size, false, true);
 }
@@ -704,7 +700,7 @@ TEST_F(UnitMeshFastDispatchFixture, TensixDataMovement6x6MultiInterleavedWriteDi
 TEST_F(UnitMeshFastDispatchFixture, TensixDataMovement6x6MultiInterleavedWriteSizes) {
     uint32_t test_case_id = 127;
     CoreCoord mst_start_coord = {0, 0};
-    CoreCoord mst_grid_size = unit_tests::dm::multi_interleaved::fit_to_compute_grid(this->device(), {6, 6});
+    CoreCoord mst_grid_size = {6, 6};
     unit_tests::dm::multi_interleaved::packet_sizes_test(
         this->device(), test_case_id, mst_start_coord, mst_grid_size, false, true);
 }

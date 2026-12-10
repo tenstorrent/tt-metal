@@ -7,32 +7,32 @@ from __future__ import annotations
 
 import json
 import struct
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import numpy as np
 import pytest
 import torch
 
-from models.common.multimedia_store.reader import StoreUnavailable
+from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable
 from models.demos.common.prefill.media.plan import plan_media_splice
 from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk
+from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.media_helpers import (
     PLACEHOLDER_TOKEN_ID,
     assert_chip_major_placeholders,
     assert_placeholder_positions,
     chip_major_positions,
 )
-from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import KimiMediaSplice, media_rows_of
+from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import KimiMediaSplice, fetch_media
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_stub_reader import StubEmbeddingReader
 from models.experimental.kimi_k3_moonvit_v2.service import format as service_format
 
 PLACEHOLDER = PLACEHOLDER_TOKEN_ID
-# K3.1's 4x4 stage: SP=4 on one mesh axis, TP=4 on the other. The host plan does not depend on which mesh axis
-# carries SP.
-SP_AXES = (0, 1)
+# K3.1's 4x4 stage: SP=4 on mesh axis 0, TP=4 on axis 1.
 SP = 4
 MANIFESTS = Path(__file__).resolve().parents[2] / "tt" / "runners" / "manifests"
 # kimi_k3_1_media.json is kimi_k3_1_packed.json (SP axis 0, four 2560-token chunks per forward, traced) with media
@@ -63,11 +63,11 @@ def _manifest_env(name: str) -> dict:
 
 
 def test_media_manifest_is_kimi_k3_1_packed_with_media_on():
-    """kimi_k3_1_media.json follows kimi_k3_1_packed.json (SP axis and forward budget included) and differs only by
-    the media keys."""
+    """kimi_k3_1_media.json follows kimi_k3_1_packed.json (forward budget included) and differs only by the media
+    keys. Neither sets an SP axis: every stage runs SP on mesh axis 0."""
     base, media = _manifest_env(MEDIA_MANIFEST_BASE), _manifest_env("kimi_k3_1_media")
     assert media == {**base, **MEDIA_MANIFEST_DELTA}
-    assert int(media["PREFILL_SP_AXIS"]) in SP_AXES
+    assert "PREFILL_SP_AXIS" not in media
 
 
 def test_media_manifest_passes_the_runner_gates():
@@ -174,14 +174,13 @@ def test_plan_places_several_refs_including_one_that_spans_a_chunk():
             assert (int(plan.lookup[row, i]) != 0) == on
 
 
-@pytest.mark.parametrize("sp_axis", SP_AXES, ids=[f"sp{a}" for a in SP_AXES])
-def test_4x4_device_test_setup_crosses_the_chunk_boundary(sp_axis):
-    """test_media_splice_4x4.py's host setup (refs validated, chip-major ids checked) on both SP axes, and its
-    image really lands in both chunks."""
+def test_4x4_device_test_setup_crosses_the_chunk_boundary():
+    """test_media_splice_4x4.py's host setup (refs validated, chip-major ids checked), and its image really lands in
+    both chunks."""
     from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_media_splice_4x4 import PLACEHOLDER as PAD_4X4
     from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_media_splice_4x4 import host_setup
 
-    s = host_setup(sp_axis)
+    s = host_setup()
     plan = plan_media_splice(s.refs, s.chunks, _rows, s.sp, CHUNK_LOCAL, by_position=True)
     per_chunk = plan.is_img.view(s.sp, len(s.chunks), CHUNK_LOCAL).sum(dim=(0, 2)).tolist()
     assert per_chunk == [128 - s.lo, s.hi - 128] == [8, 12]
@@ -213,14 +212,17 @@ def test_stub_reader_matches_the_encoder_layout(expect_error):
     struct.pack_into("<B15x", bad, 0, 1)
     foreign = SimpleNamespace(fetch_batch=lambda reqs: [memoryview(bad)])
     with expect_error(ValueError, "unknown media kind"):
-        media_rows_of(foreign, hidden, [MediaRef(0, 0, 1, b"k" * 32)])
+        fetch_media(foreign, hidden, [MediaRef(0, 0, 1, b"k" * 32)])
     # Every ref is checked against its value up front, not only the refs plan_media_splice asks for.
     with expect_error(ValueError, "stored value has 4 tokens"):
-        media_rows_of(fresh, hidden, [MediaRef(0, 0, 4, key), MediaRef(1, 0, 8, key)])
-    # A reader that returns a key's error in its slot, instead of raising it, has that error raised.
-    failing = SimpleNamespace(fetch_batch=lambda reqs: [StoreUnavailable("evicted")])
-    with expect_error(StoreUnavailable, "evicted"):
-        media_rows_of(failing, hidden, [MediaRef(0, 0, 1, b"k" * 32)])
+        fetch_media(fresh, hidden, [MediaRef(0, 0, 4, key), MediaRef(1, 0, 8, key)])
+    # Without a chunk failure sink, a key's error is raised.
+    with expect_error(Missing, (b"k" * 32).hex()):
+        fetch_media(fresh, hidden, [MediaRef(0, 0, 1, b"k" * 32)])
+    # The stub's fetch_batch fails only the request it can't serve.
+    zero_tokens = stub_media_key(0, 2)
+    got = fresh.fetch_batch([FetchRequest(key), FetchRequest(zero_tokens), FetchRequest(b"k" * 32)])
+    assert [type(g) for g in got] == [memoryview, ValueError, Missing] and "no tokens" in str(got[1])
 
 
 def test_chip_major_rows_must_be_the_placeholder_where_a_ref_covers_them(expect_error):
@@ -456,8 +458,8 @@ def _media_run_params():
         gate_mode_name="DEVICE_FP32",
         kv_only_last_layer=False,
         weight_cache_path=None,
-        sp_axis=1,
-        tp_axis=0,
+        sp_axis=SP_AXIS,
+        tp_axis=TP_AXIS,
         use_trace=False,
         forward_chunks=2,
         media_max_refs=4,
@@ -469,7 +471,7 @@ def _media_run_params():
 
 def test_the_encoder_stub_encode_decodes_to_its_bf16_rows():
     """The encoder's stub-embeddings encode (KimiK3Media.encode with stub_embeddings) writes format.Header("image")
-    and bf16 rows, the layout the real encode writes; media_rows_of hands those exact rows to the splice. The real
+    and bf16 rows, the layout the real encode writes; fetch_media hands those exact rows to the splice. The real
     encode needs the encoder weights and is not run here."""
     from models.experimental.kimi_k3_moonvit_v2.service.media import K3Image, KimiK3Media
 
@@ -484,7 +486,8 @@ def test_the_encoder_stub_encode_decodes_to_its_bf16_rows():
 
     key = b"k" * 32
     reader = SimpleNamespace(fetch_batch=lambda reqs: [memoryview(bytes(slot))])
-    rows = media_rows_of(reader, hidden, [MediaRef(0, 0, item.n_tokens, key)])(MediaRef(0, 0, item.n_tokens, key))
+    ref = MediaRef(0, 0, item.n_tokens, key)
+    rows = fetch_media(reader, hidden, [ref])[1](ref)
     assert rows.dtype == np.uint16 and rows.shape == (item.n_tokens, hidden)
     header = 16  # format.py: one kind byte, padded to 16 so the rows stay aligned
     expected = np.frombuffer(bytes(slot), np.uint16, offset=header).reshape(item.n_tokens, hidden)
@@ -502,6 +505,7 @@ def _bare_transformer(**attrs):
     model = object.__new__(TtKimiK3Transformer)
     model.media_refs_hook, model.is_balanced, model.is_first_rank = None, False, True
     model.media_embedding_reader, model._media_splice = None, None
+    model.chunk_failure_sink, model.media_failures = None, Counter()
     for name, value in attrs.items():
         setattr(model, name, value)
     return model
@@ -556,7 +560,7 @@ def test_the_warm_up_splices_given_rows_without_a_reader(monkeypatch):
 
     fetched = []
     reader = SimpleNamespace(fetch_batch=lambda reqs: fetched.append(reqs))
-    kimi = KimiMediaSplice(None, hidden=8, sp=SP, mesh_shape=(4, 4), sp_axis=1, tp_axis=0, reader=reader)
+    kimi = KimiMediaSplice(None, hidden=8, sp=SP, mesh_shape=(4, 4), sp_axis=SP_AXIS, tp_axis=TP_AXIS, reader=reader)
     kimi.buffers = SimpleNamespace(refill=lambda plan: None)
     kimi._s_local = CHUNK_LOCAL
     monkeypatch.setattr(media_splice_module, "splice_media", lambda emb, buffers: emb)
@@ -645,12 +649,16 @@ def test_traced_runtime_stages_every_forward_and_hands_no_refs_on(monkeypatch, e
     staged, seen = [], []
 
     class Traced:
-        def stage(self, chunks, refs):
+        hidden = 8
+
+        def stage(self, chunks, refs, rows_of):
             staged.append(tuple(refs))
 
     runtime = object.__new__(TtKimiK3Runtime)
-    runtime.model = SimpleNamespace(media_refs_hook=None, traced_media=Traced())
-    runtime.media_embedding_reader = object()
+    runtime.model = SimpleNamespace(
+        media_refs_hook=None, traced_media=Traced(), chunk_failure_sink=None, media_failures=Counter()
+    )
+    runtime.media_embedding_reader = StubEmbeddingReader(8)
     runtime.config = SimpleNamespace(
         is_first_rank=True, use_trace=True, chunk_size=32, forward_chunks=2, num_users=2, max_seq_len=64
     )
@@ -927,7 +935,10 @@ def test_traced_runtime_validates_before_staging(monkeypatch, expect_error):
     staged = []
     runtime = object.__new__(TtKimiK3Runtime)
     runtime.model = SimpleNamespace(
-        media_refs_hook=None, traced_media=SimpleNamespace(stage=lambda c, r: staged.append(r))
+        media_refs_hook=None,
+        traced_media=SimpleNamespace(stage=lambda c, r, rows_of: staged.append(r)),
+        chunk_failure_sink=None,
+        media_failures=Counter(),
     )
     runtime.media_embedding_reader = object()
     runtime.config = SimpleNamespace(
@@ -986,10 +997,10 @@ def test_the_transformer_keeps_the_axes_its_media_splices_read(monkeypatch, expe
             num_layers=1,
             seq_len=5120,
             topology=object(),
-            sp_axis=1,
-            tp_axis=0,
+            sp_axis=SP_AXIS,
+            tp_axis=TP_AXIS,
         )
-    assert (model.sp_axis, model.tp_axis) == (1, 0)
+    assert (model.sp_axis, model.tp_axis) == (SP_AXIS, TP_AXIS)
 
 
 # --- The runner side: the import gate, and the first rank's ack record. ------------------------------------------
@@ -1062,3 +1073,124 @@ def test_a_traced_first_rank_refills_its_preallocated_ack_record(monkeypatch):
     assert len(filled) == 3
     eager = runner.SocketBuffers(metadata="received record with refs")
     assert runner._ack_metadata(first, eager, {"chunks": chunks}, d2h_service=object()) == "received record with refs"
+
+
+# --- A chunk whose media can't be served fails alone (the chunk failure sink) ---
+
+TWO_CHUNKS = [PrefillChunk(5, 0, SP * CHUNK_LOCAL), PrefillChunk(7, 32, 150)]
+GOOD = [MediaRef(0, 8, 16, stub_media_key(8, 1)), MediaRef(1, 32, 36, stub_media_key(4, 2))]
+
+
+def _not_image(hidden=8):
+    value = bytearray(16 + hidden * 2 * 4)
+    struct.pack_into("<B15x", value, 0, 1)
+    return memoryview(value)
+
+
+def _reader(bad):
+    """The stub reader, with bad[key] (an error or a stored value) in place of those keys' values."""
+    stub = StubEmbeddingReader(8)
+    return SimpleNamespace(
+        fetch_batch=lambda reqs: [bad[r.media_key] if r.media_key in bad else stub.fetch_batch([r])[0] for r in reqs]
+    )
+
+
+BAD_MEDIA = {
+    "missing": (MediaRef(1, 40, 44, b"m" * 32), {}, "Missing"),
+    "unavailable": (MediaRef(1, 40, 44, b"u" * 32), {b"u" * 32: StoreUnavailable("peer down")}, "StoreUnavailable"),
+    "not_image": (MediaRef(1, 40, 44, b"n" * 32), {b"n" * 32: _not_image()}, "ValueError"),
+    "token_count": (MediaRef(1, 40, 48, stub_media_key(4, 9)), {}, "ValueError"),
+}
+
+
+def _eager_model(monkeypatch, reader, sink):
+    from models.demos.deepseek_v3_d_p.tt.kimi_k3 import media_splice as media_splice_module
+
+    kimi = KimiMediaSplice(None, hidden=8, sp=SP, mesh_shape=(4, 4), sp_axis=1, tp_axis=0, reader=reader)
+    plans = []
+    kimi.buffers, kimi._s_local = SimpleNamespace(refill=plans.append), 2 * CHUNK_LOCAL
+    monkeypatch.setattr(media_splice_module, "splice_media", lambda emb, buffers: "spliced")
+    model = _bare_transformer(
+        media_embedding_reader=reader,
+        chunk_failure_sink=sink,
+        media_failures=Counter(),
+        embed=SimpleNamespace(emb_dim=8),
+        _media_splice=kimi,
+    )
+    return model, plans
+
+
+@pytest.mark.parametrize("case", BAD_MEDIA)
+def test_bad_media_fails_only_its_chunk(monkeypatch, case):
+    bad_ref, bad, error = BAD_MEDIA[case]
+    sink = Mock()
+    model, plans = _eager_model(monkeypatch, _reader(bad), sink)
+    sink.chunk_failed.side_effect = lambda *chunk: plans.append("chunk_failed")
+    emb = SimpleNamespace(shape=(1, 1, 2 * CHUNK_LOCAL, 8))
+    assert model._splice_media(emb, TWO_CHUNKS, GOOD + [bad_ref]) == "spliced"
+    assert sink.chunk_failed.call_args_list == [call(7, 32, 150)]
+    plan, reported = plans  # reported once the other chunk's rows are refilled
+    assert reported == "chunk_failed"
+    assert int(plan.is_img.sum()) == 8  # chunk 0's image only; chunk 1's good ref goes with its chunk
+    assert model.media_failures == Counter({error: 1})
+
+
+def test_a_batch_wide_store_error_fails_every_chunk_with_media(monkeypatch):
+    def fetch_batch(reqs):
+        raise StoreUnavailable("master down")
+
+    sink = Mock()
+    model, plans = _eager_model(monkeypatch, SimpleNamespace(fetch_batch=fetch_batch), sink)
+    emb = SimpleNamespace(shape=(1, 1, 2 * CHUNK_LOCAL, 8))
+    assert model._splice_media(emb, TWO_CHUNKS, GOOD) is emb
+    assert sink.chunk_failed.call_args_list == [call(5, 0, SP * CHUNK_LOCAL), call(7, 32, 150)]
+    assert plans == []
+    assert model.media_failures == Counter({"batch_failed": 1, "StoreUnavailable": 2})
+
+
+def test_traced_forwards_fail_only_their_chunks_and_clear_the_mask(monkeypatch, expect_error):
+    """One bad key among several stages the other chunk's rows; a forward whose every chunk fails then clears the
+    mask the previous forward staged, rather than replaying it."""
+    from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+
+    splice, writes = _traced_splice(s_total=2 * SP * CHUNK_LOCAL)
+    sink = Mock()
+    sink.chunk_failed.side_effect = lambda *chunk: writes.append(("chunk_failed", chunk))
+    runtime = object.__new__(TtKimiK3Runtime)
+    runtime.model = SimpleNamespace(traced_media=splice, chunk_failure_sink=sink, media_failures=Counter())
+    runtime.media_embedding_reader = _reader({})
+    runtime.config = SimpleNamespace(
+        is_first_rank=True, use_trace=True, chunk_size=SP * CHUNK_LOCAL, forward_chunks=2, num_users=8, max_seq_len=256
+    )
+    monkeypatch.setattr(TtPrefillRuntime, "prefill_forward", lambda self, *args, **kwargs: "ok")
+
+    missing = MediaRef(1, 40, 44, b"m" * 32)
+    assert runtime.prefill_forward(object(), object(), TWO_CHUNKS, media_refs=GOOD + [missing]) == "ok"
+    assert [dst for dst, _ in writes] == ["table", "lookup", "is_img", "chunk_failed"]  # reported once staged
+    assert int(writes[2][1][1].sum()) == 8
+    writes.clear()
+    every_chunk = [MediaRef(0, 8, 16, b"m" * 32), missing]
+    assert runtime.prefill_forward(object(), object(), TWO_CHUNKS, media_refs=every_chunk) == "ok"
+    assert [dst for dst, _ in writes] == ["is_img", "chunk_failed", "chunk_failed"] and not writes[0][1][1].any()
+    assert sink.chunk_failed.call_args_list == [call(7, 32, 150), call(5, 0, SP * CHUNK_LOCAL), call(7, 32, 150)]
+    assert runtime.model.media_failures == Counter({"Missing": 3})
+    # Without a sink, the bad key raises before anything is staged.
+    runtime.model.chunk_failure_sink = None
+    writes.clear()
+    with expect_error(Missing, (b"m" * 32).hex()):
+        runtime.prefill_forward(object(), object(), TWO_CHUNKS, media_refs=GOOD + [missing])
+    assert writes == []
+
+
+def test_the_layer_completion_sink_also_takes_chunk_failures():
+    from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
+
+    runtime = object.__new__(TtKimiK3Runtime)
+    runtime.compiled, runtime.config = True, SimpleNamespace(use_trace=False)
+    runtime.model = SimpleNamespace(chunk_failure_sink=None)
+    sink, d2h_sink = Mock(), Mock()
+    runtime.set_layer_completion_sink(sink)
+    assert runtime._layer_completion_sink is sink and runtime.model.chunk_failure_sink is sink
+    runtime.set_chunk_failure_sink(d2h_sink)
+    assert runtime.model.chunk_failure_sink is d2h_sink

@@ -26,11 +26,11 @@ jobs:
         resources:
           requests:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 50Gi
           limits:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 60Gi
     artifacts:
       restore:
@@ -38,12 +38,9 @@ jobs:
           name: ttnn-dist-inplace-cp310-Release
           path: wheelhouse.tar
     env:
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: PYTHONPATH
-        value: /workspace
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      PYTHONPATH: /workspace
     steps:
       - id: install-wheel
         kind: shell
@@ -79,11 +76,11 @@ jobs:
         resources:
           requests:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 50Gi
           limits:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 60Gi
     artifacts:
       restore:
@@ -91,12 +88,9 @@ jobs:
           name: ttnn-dist-inplace-cp310-Release
           path: wheelhouse.tar
     env:
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: PYTHONPATH
-        value: /workspace
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      PYTHONPATH: /workspace
     steps:
       - id: install-wheel
         kind: shell
@@ -140,11 +134,11 @@ jobs:
         resources:
           requests:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 50Gi
           limits:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 60Gi
     artifacts:
       restore:
@@ -152,12 +146,9 @@ jobs:
           name: ttnn-dist-inplace-cp310-Release
           path: wheelhouse.tar
     env:
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: PYTHONPATH
-        value: /workspace
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      PYTHONPATH: /workspace
     steps:
       - id: install-wheel
         kind: shell
