@@ -2277,7 +2277,8 @@
 
 # Mistral Large 4, launched as the GLM-5.3 SC1 job above: all 72 layers as two 4x4 stages (35 + 37 layers at the
 # default cut), one per tray half (the only layout the adapter accepts). One launch, batch 1, against the serving
-# golden: 7680 tokens (three 2,560-token chunks), every layer's KV PCC'd. Accuracy only: no perf gate and no 1M request.
+# golden: 7680 tokens (three 2,560-token chunks), every layer's KV PCC'd and held to its own NRMSE
+# and gain bars; chunk time, TTFT and tok/s held to the perf_baselines.json 14kw band (two-sided). No 1M request.
 # Reads the prepared 4x4 weight cache and the serving golden under /mnt/weka/model-cache/scratch/mistralai/
 # Mistral-Large-4-Cache and the checkpoint at /mnt/models/mistralai/Mistral-Large-4-1T-A52B (config, LeRoPE alpha).
 - name: "(Mistral-Large-4) disaggregated prefill 2x[4,4] KV accuracy 7.5k@2.5k, batch 1, SC1"
