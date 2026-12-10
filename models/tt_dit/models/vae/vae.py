@@ -94,7 +94,7 @@ def _all_gather_hw(ctx: VaeContext, x: ttnn.Tensor) -> ttnn.Tensor:
 @dataclass(frozen=True)
 class ImagePadding:
     """The padding a decoder adds where an image does not split over its
-    devices (see Flux2VaeDecoder.padding_masks), at one resolution. `mask`,
+    devices (see Flux2VaeDecoder.padding), at one resolution. `mask`,
     [1, 1, H * W, 1] per device with the local (H, W), is one at the image's
     pixels and zero in the padding. `padded_to_real_ratio` is the padded image's
     pixel count over the real image's, the same at every resolution."""
