@@ -182,17 +182,9 @@ class LMHead(LightweightModule):
         so the pad, transpose and slices work on each device's chunk.
 
         Tile-alignment caveat: ``ttnn.slice`` on TILE requires offsets aligned
-        to TILE_SIZE (32); the default Llama configs satisfy this, but assert it
-        rather than silently miscompile slices.
+        to TILE_SIZE (32). When a split is not aligned (Blackhole with 4 devices
+        splits 128256 / 4 into 8 chunks of 4008), the slices run on ROW_MAJOR.
         """
-        tile_size = 32
-        assert all(s % tile_size == 0 for s in self.split_sizes_dram_sharded), (
-            f"LMHead.update requires every split in self.split_sizes_dram_sharded "
-            f"to be a multiple of TILE_SIZE={tile_size}, got "
-            f"{self.split_sizes_dram_sharded}; on-device ttnn.slice cannot produce "
-            "sub-tile-aligned chunks on TILE_LAYOUT."
-        )
-
         padded = weight
         rows_per_device = self.padded_vocab_size // self.num_devices
         if weight.shape[-2] < rows_per_device:
@@ -200,6 +192,8 @@ class LMHead(LightweightModule):
             padded = ttnn.pad(padded, [(0, 0), (0, 0), (0, pad_amount), (0, 0)], value=0.0)
 
         permuted = ttnn.transpose(padded, -2, -1)
+        if any(split % ttnn.TILE_SIZE for split in self.split_sizes_dram_sharded):
+            permuted = ttnn.to_layout(permuted, ttnn.ROW_MAJOR_LAYOUT)
 
         start = 0
         for i, split_size in enumerate(self.split_sizes_dram_sharded):
