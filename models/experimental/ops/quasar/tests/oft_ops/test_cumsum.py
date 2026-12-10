@@ -82,7 +82,6 @@ def test_integral_image_uint32_chain(ttnn_mesh_device, reset_seeds, shape):
     dim 1 -> cumsum dim 2 -> typecast bf16 -> mul 2^-20, on bf16 TILE DRAM features."""
     mesh = ttnn_mesh_device
     U.xfail_uint32_on_quasar()
-    U.xfail_int32_typecast_on_quasar()
     u32 = U.uint32_dtype()
     _, h, w, _ = shape
     # Post-ReLU features, bounded so the full H x W sum of x * 2^20 stays below 2^31 (no uint32 wrap).
