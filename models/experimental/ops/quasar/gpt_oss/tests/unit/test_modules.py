@@ -1559,9 +1559,7 @@ def _run_single_device_decoder_pass(
     [0, 1],
     ids=["layer_0", "layer_1"],
 )
-def test_decoder_prefetch_parity(
-    mesh_device, device_params, batch_size, seq_len, layer_idx, monkeypatch, reset_seeds
-):
+def test_decoder_prefetch_parity(mesh_device, device_params, batch_size, seq_len, layer_idx, monkeypatch, reset_seeds):
     """Verify PREFETCH=1 matches PREFETCH=0 on a Quasar DecoderLayer with router-aware per-token parity."""
     _require_quasar_prefetcher(mesh_device)
 
