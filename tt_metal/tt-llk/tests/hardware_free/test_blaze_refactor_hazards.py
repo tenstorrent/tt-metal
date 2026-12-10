@@ -426,3 +426,47 @@ def test_execute_llk_canonicalizes_loop_factor(monkeypatch):
     ]
     assert [param.loop_factor for param in loop_factors] == [7]
     assert not any(isinstance(param, LOOP_FACTOR) for param in captured["runtimes"])
+
+
+def _called_name(node):
+    func = node.func
+    return func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
+
+
+def _runtime_loop_factor_placements(tree):
+    """Yield line numbers of LOOP_FACTOR(...) calls inside a ``runtimes`` list."""
+    runtime_values = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.keyword) and node.arg == "runtimes":
+            runtime_values.append(node.value)
+        elif isinstance(node, ast.Dict):
+            runtime_values += [
+                value
+                for key, value in zip(node.keys, node.values)
+                if isinstance(key, ast.Constant) and key.value == "runtimes"
+            ]
+        elif isinstance(node, ast.Assign) and any(
+            _is_name(target, "runtimes") for target in node.targets
+        ):
+            runtime_values.append(node.value)
+    for value in runtime_values:
+        for call in ast.walk(value):
+            if isinstance(call, ast.Call) and _called_name(call) == "LOOP_FACTOR":
+                yield call.lineno
+
+
+def test_loop_factor_is_never_a_runtime_parameter():
+    misplaced = [
+        f"{path.relative_to(PYTHON_TESTS)}:{line}"
+        for path in sorted(PYTHON_TESTS.rglob("*.py"))
+        for line in _runtime_loop_factor_placements(ast.parse(path.read_text()))
+    ]
+    kernel_reads = [
+        path.name
+        for path in sorted((PYTHON_TESTS.parent / "sources").rglob("*.cpp"))
+        if "params.LOOP_FACTOR" in path.read_text()
+    ]
+    assert (
+        not misplaced
+    ), f"LOOP_FACTOR is template-only, found in runtimes: {misplaced}"
+    assert not kernel_reads, f"kernels read LOOP_FACTOR at runtime: {kernel_reads}"

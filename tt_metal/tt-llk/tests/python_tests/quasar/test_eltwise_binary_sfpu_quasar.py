@@ -1721,6 +1721,7 @@ def _run_quant_api_words(
             input_format=DataFormat.Int32, output_format=pack_format
         ),
         "templates": [
+            LOOP_FACTOR(1),
             MATH_OP(mathop=_qapi_mathop(binary_op)),
             APPROX_MODE(),
             DATA_COPY_TYPE(DataCopyType.A2D),
@@ -1737,7 +1738,6 @@ def _run_quant_api_words(
             TEST_FACE_DIMS(),
             DEST_INDEX(0),
             SFPU_TILE_INDICES(src0_idx, src1_idx, dst_idx),
-            LOOP_FACTOR(1),
             ZERO_POINT(zero_point_bits),
         ],
         "variant_stimuli": StimuliConfig(

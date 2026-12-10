@@ -225,11 +225,11 @@ def test_sfpu_softmax_k_min_finite_singleton(data_format, dest_acc, min_finite):
             test_name="sources/sfpu_softmax_k_test.cpp",
             formats=formats,
             templates=[
+                LOOP_FACTOR(1),
                 SOFTMAX_K(softmax_k=1, softmax_num_rows=1),
                 DEST_SYNC(DestSync.Half),
             ],
             runtimes=[
-                LOOP_FACTOR(1),
                 TILE_COUNT(1),
             ],
             variant_stimuli=StimuliConfig(
