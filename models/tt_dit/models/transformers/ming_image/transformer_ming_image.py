@@ -97,8 +97,9 @@ class MingPrecision:
 
     # MING_PRECISION / MingImagePipeline(precision=...) names; anything else is parsed by `parse`.
     # "low" (stage 4 low-precision configuration, 2048x2048 on 4x8 at 160 W): ring SDPA without fp32 accumulation
-    # (HiFi4), block matmuls HiFi2 with bfloat8_b weights, bf16 residual stream. DiT forward 0.295 -> 0.211 s; on both
-    # spec prompts CLIP within +0.15 / +4.3 of lossless, final latents PCC 0.991 / 0.971, image PSNR 36.1 / 24.6 dB.
+    # (HiFi4), block matmuls HiFi2 with bfloat8_b weights, bf16 residual stream. DiT forward 0.231 -> 0.142 s, image
+    # 3.11 -> 2.12 s; on both spec prompts CLIP -0.17 / -0.55 vs lossless, final latents PCC 0.993 / 0.967, image PSNR
+    # 36.8 / 25.3 dB, text clean (stage 4 jobs 269339, 269386).
     PRESETS = {"lossless": "", "low": "sdpa_acc=0,mm=HiFi2,res=bf16,w=bf8"}
 
     @classmethod
