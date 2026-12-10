@@ -1,0 +1,2057 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_plan.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <map>
+#include <numeric>
+#include <optional>
+#include <set>
+#include <tuple>
+
+// The rule ranks plans by sums and products of doubles and compares them: a fused multiply-add rounds once where a
+// multiply and an add round twice, which can turn a tie into an order. Every expression here rounds each operation.
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+
+namespace ttnn::operations::experimental::quasar::conv2d_codegen {
+
+namespace {
+
+// Relative weights of the plan rule, per tile of each kind of work against one matmul tile pair on one NEO.
+constexpr double kWMm = 1.0;
+constexpr double kWTilize = 1.0;
+constexpr double kWCopy = 1.0;
+constexpr double kWDramCluster = 1.0;
+constexpr double kWDramPart = 0.375;
+constexpr double kWMcastRow = 0.375;
+constexpr double kWMmSnake = 0.7;
+constexpr double kWCopyFused = 0.6;
+constexpr double kWCopyRemote = 1.7;
+constexpr double kWDenseRead = 0.14;
+constexpr double kWTapsRun = 0.18;
+constexpr double kWDramHart = 1.4;
+constexpr double kWmcPipeMinRatio = 0.55;
+constexpr double kWmcDramBoundRatio = 1.5;
+// NEO_CHANNELS, KSPLIT and PLANES: a pass's fixed work; KSPLIT: an identity product, and its fixed cost against the
+// plan it is ranked against; PADGRID: its fixed cost and one NoC write of its compaction.
+constexpr double kWFusedPass = 290.0 / 32.0;
+constexpr double kWAdd = 1.0;
+constexpr double kKsplitFixedTiles = 218.0;
+constexpr double kPadgridFixedTiles = 47.0;
+constexpr double kWNocWrite = 6.0 / 32.0;
+
+constexpr i64 kNeoChannelsUnitTileRows = 2;
+constexpr i64 kKsplitUnitTileRows = 2;
+constexpr i64 kKsplitMaxGroups = 4;
+constexpr i64 kKsplitDramReaders = 2;
+constexpr i64 kPlanesUnitTileRows = 2;
+constexpr i64 kPlanesDramReaders = 2;
+// PLANES's wave: a share of the PIPE wave and of the head-first wave, in tiles, and the head-first wave's first shares
+// where a unit has one channel tile, in sixths of a whole share.
+constexpr i64 kPlanesShareTiles = 24;
+constexpr i64 kPlanesHeadShareTiles = 20;
+constexpr std::array<i64, 3> kPlanesHeadRamp = {3, 4, 5};
+constexpr i64 kPadgridOutDepthUnits = 2;
+// STAIR: what a pass loses at each K tile beyond its products and loads, and the slots' snake's rate, in stair_rate's
+// unit.
+constexpr double kStairKBoundary = 15.0;
+constexpr double kSnakeRate = 18.9;
+// The head-first wave: a share in tiles, the injectors of the part reading DRAM at a time, the most shares a group.
+constexpr i64 kHeadShareTiles = 32;
+constexpr i64 kHeadReadersPart = 6;
+constexpr i64 kHeadMaxShares = 9;
+// NEO_CHANNELS's head-first wave (kNeoChannelsHead*): a tile page's DRAM issue, a tile's multicast stream and a
+// multicast's fixed cost on one timeline; the most shares read from DRAM at once; a last share of more tiles is halved
+// where a reader is free; the first pass group goes out in two halves where a member is free.
+constexpr double kNeoChannelsHeadIssue = 49.0;
+constexpr double kNeoChannelsHeadStream = 25.0;
+constexpr double kNeoChannelsHeadFixed = 400.0;
+constexpr i64 kNeoChannelsHeadReaders = 4;
+constexpr i64 kNeoChannelsHeadTailTiles = 96;
+constexpr bool kNeoChannelsHeadFirstHalves = true;
+// NEO_CHANNELS's wave is the streamed head-first one where the group is one rectangle and the slice fits its packed
+// words.
+constexpr i64 kNeoChannelsHeadMaxSliceTiles = 1024;
+
+i64 ceil_div(i64 a, i64 b) { return (a + b - 1) / b; }
+
+double neo_channels_sum(const std::vector<double>& values) {
+    double sum = 0.0;
+    for (const double v : values) {
+        sum += v;
+    }
+    return sum;
+}
+
+// The head-first wave's shares of a slice of `total` rows of `row_tiles` slots, in rows, at most `most` shares: the
+// stream's first item is the group's bias; share j + 1 is the largest that has landed from DRAM when the multicast of
+// share j is delivered (every share is issued from the start). The fewest shares whose ramp covers the slice, the last
+// one the rest; where `most` shares do not cover it, the first share as much larger as makes the ramp cover it
+// exactly. A last share over kNeoChannelsHeadTailTiles is halved where a reader is free.
+std::vector<i64> neo_channels_head_ramp(i64 total, i64 row_tiles, i64 bias_tiles, i64 most) {
+    const double issue = kNeoChannelsHeadIssue, stream = kNeoChannelsHeadStream, fixed = kNeoChannelsHeadFixed;
+    const double tiles = static_cast<double>(total * row_tiles);
+    const double bias_done = bias_tiles ? static_cast<double>(bias_tiles) * (issue + stream) + fixed : 0.0;
+    auto ramp = [&](double first, i64 count) {
+        std::vector<double> sizes;
+        double t = bias_done;
+        double n = first;
+        for (i64 i = 0; i < count; ++i) {
+            sizes.push_back(n);
+            t = std::max(t, issue * n) + stream * n + fixed;
+            n = t / issue;
+        }
+        return sizes;
+    };
+    const double least = std::max(static_cast<double>(row_tiles), bias_done / issue);
+    i64 count = most;
+    for (i64 c = 1; c <= most; ++c) {
+        if (neo_channels_sum(ramp(least, c)) >= tiles) {
+            count = c;
+            break;
+        }
+    }
+    std::vector<i64> rows;
+    if (neo_channels_sum(ramp(least, count)) >= tiles) {
+        double t = bias_done;
+        i64 left = total;
+        for (i64 j = 0; j < count - 1; ++j) {
+            const i64 fit = static_cast<i64>(t / issue / static_cast<double>(row_tiles));
+            const i64 r = std::max<i64>(1, std::min(fit, left - (count - 1 - j)));
+            rows.push_back(r);
+            left -= r;
+            const double share = static_cast<double>(r * row_tiles);
+            t = std::max(t, issue * share) + stream * share + fixed;
+        }
+        rows.push_back(left);
+    } else {
+        double lo = least, hi = tiles;
+        for (int i = 0; i < 40; ++i) {
+            const double mid = (lo + hi) / 2;
+            if (neo_channels_sum(ramp(mid, count)) < tiles) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        const std::vector<double> sizes = ramp(hi, count);
+        std::vector<i64> ends;
+        double sum = 0.0;
+        for (i64 j = 0; j < count; ++j) {
+            sum += sizes[j];
+            // Rounds halves to even, as nearbyint does in the default rounding mode
+            const i64 end =
+                j == count - 1 ? total : static_cast<i64>(std::nearbyint(sum / static_cast<double>(row_tiles)));
+            ends.push_back(std::max((ends.empty() ? 0 : ends.back()) + 1, std::min(end, total - (count - 1 - j))));
+        }
+        i64 begin = 0;
+        for (const i64 end : ends) {
+            rows.push_back(end - begin);
+            begin = end;
+        }
+    }
+    if (static_cast<i64>(rows.size()) < most && rows.back() >= 2 &&
+        rows.back() * row_tiles > kNeoChannelsHeadTailTiles) {
+        const i64 last = rows.back();
+        rows.pop_back();
+        rows.push_back(last - last / 2);
+        rows.push_back(last / 2);
+    }
+    return rows;
+}
+
+// The shares `rows` of a slice of pass groups of `group` rows, as whole pass groups where the slice has at least as
+// many groups as shares: every share's end moves to the group end nearest to it.
+std::vector<i64> neo_channels_head_snap(const std::vector<i64>& rows, i64 group) {
+    i64 total = 0;
+    for (const i64 r : rows) {
+        total += r;
+    }
+    std::vector<i64> ends;
+    for (std::size_t j = 0; j + 1 < rows.size(); ++j) {
+        ends.push_back((ends.empty() ? 0 : ends.back()) + rows[j]);
+    }
+    std::vector<i64> marks;
+    for (i64 m = group; m < total; m += group) {
+        marks.push_back(m);
+    }
+    if (ends.empty() || marks.size() < ends.size()) {
+        return rows;
+    }
+    std::vector<i64> snapped;
+    i64 last = 0;
+    for (std::size_t j = 0; j < ends.size(); ++j) {
+        const i64 e = ends[j];
+        std::optional<std::pair<i64, i64>> best;
+        for (std::size_t k = 0; k < marks.size(); ++k) {
+            const i64 m = marks[k];
+            const i64 later = static_cast<i64>(marks.size() - k - 1);
+            if (m > last && later >= static_cast<i64>(ends.size() - 1 - j)) {
+                const std::pair<i64, i64> key{std::abs(m - e), m};
+                if (!best || key < *best) {
+                    best = key;
+                }
+            }
+        }
+        last = best->second;
+        snapped.push_back(last);
+    }
+    std::vector<i64> out;
+    i64 begin = 0;
+    for (const i64 end : snapped) {
+        out.push_back(end - begin);
+        begin = end;
+    }
+    out.push_back(total - begin);
+    return out;
+}
+
+i64 dest_tiles(bool fp32_dest_acc_en) { return fp32_dest_acc_en ? 4 : 8; }
+
+// The largest divisor of `n` that is at most `cap` (at least 1).
+i64 largest_divisor_at_most(i64 n, i64 cap) {
+    i64 best = 1;
+    for (i64 d = 1; d <= n; ++d) {
+        if (n % d == 0 && d <= cap) {
+            best = d;
+        }
+    }
+    return best;
+}
+
+i64 k_split_point(const Geometry& geo) {
+    if (geo.row_entries() == 1) {
+        return geo.k_t();
+    }
+    return ceil_div(geo.row_entries(), 2) * geo.entry_tiles();
+}
+
+i64 k_ring_split(const Geometry& geo, i64 compute, i64 m_b, bool fused) {
+    if (fused) {
+        return geo.k_t();
+    }
+    if (compute * m_b * geo.k_t() * geo.tile_bytes <= kRingCap) {
+        return geo.k_t();
+    }
+    return k_split_point(geo);
+}
+
+i64 k_weight_split(const Geometry& geo, i64 compute, i64 m_b, i64 n_b, bool fused) {
+    const i64 k_lo = k_ring_split(geo, compute, m_b, fused);
+    if (k_lo < geo.k_t()) {
+        return k_lo;
+    }
+    if (geo.k_t() * n_b * geo.tile_bytes > kRingCap) {
+        return k_split_point(geo);
+    }
+    return geo.k_t();
+}
+
+// Whether the call's window can feed the fused two-tile-row unit (not a tile-layout input; a one-entry window only
+// where it is not DENSE and is not gathered straight from DRAM).
+bool mb2_geometry(const Geometry& geo) {
+    if (geo.unband()) {
+        return false;
+    }
+    if (geo.row_entries() > 1) {
+        return true;
+    }
+    return !geo.dense() && (geo.source != Source::Dram || geo.banded());
+}
+
+bool mb2_resident(const Geometry& geo) { return geo.row_entries() == 1; }
+
+bool taps_geometry(const Geometry& geo) { return geo.c_in % kTile == kFace && !geo.unband(); }
+
+// One tile product of the fused unit's snake with 2 x n_sub accumulators, in the rule's tile weights.
+double snake_rate(i64 n) {
+    return n == 1 ? 32.0 : std::max(18.0, 8.0 * static_cast<double>(2 * n + 1) / static_cast<double>(n));
+}
+double snake_weight(i64 n_sub) { return kWMmSnake * snake_rate(n_sub) / snake_rate(4); }
+
+// The relative cost of a product of a stair pass of `length` tiles, in kSnakeRate's unit: a K tile is `length`
+// products at 18 each, or the busier unpacker's loads at 32 a tile, whichever is more, plus kStairKBoundary.
+double stair_rate(i64 length) {
+    const i64 loads = length % 2 ? (length + 1) / 2 : length / 2 + 1;
+    return (std::max(18.0 * static_cast<double>(length), 32.0 * static_cast<double>(loads)) + kStairKBoundary) /
+           static_cast<double>(length);
+}
+
+// A product of a stair pass of `length` tiles in the rule's tile weights.
+double stair_weight(i64 length) { return kWMmSnake * stair_rate(length) / kSnakeRate; }
+
+std::pair<i64, i64> band_range(const Geometry& geo, i64 row_lo, i64 row_hi) {
+    const i64 p_lo = row_lo * kTile;
+    const i64 p_hi = std::min(row_hi * kTile, geo.m()) - 1;
+    if (p_hi < p_lo) {
+        return {0, 0};
+    }
+    auto input_row = [&](i64 p, bool last) {
+        const i64 img = p / (geo.h_out * geo.w_out);
+        const i64 rem = p % (geo.h_out * geo.w_out);
+        const i64 ii = (rem / geo.w_out) * geo.sh - geo.pt + (last ? geo.dh * (geo.kh - 1) : 0);
+        return img * geo.h + std::min(std::max<i64>(ii, 0), geo.h - 1);
+    };
+    const i64 r0 = input_row(p_lo, false);
+    const i64 r1 = std::max(input_row(p_hi, true), r0);
+    const i64 stride = geo.in_w_stride ? geo.in_w_stride : geo.w;
+    i64 first = r0 * stride;
+    i64 end = (r1 + 1) * stride;
+    if (geo.unband()) {
+        first = first / kTile * kTile;
+        end = ceil_div(end, kTile) * kTile;
+    }
+    return {first, end - first};
+}
+
+using Rect = std::array<i64, 4>;  // (x0, y0, x1, y1), logical
+
+i64 host_shard_rows(const Geometry& geo, i64 out_shard_rows, i64 g_n) {
+    const i64 sticks = geo.source_sticks();
+    const i64 group = ceil_div(out_shard_rows * sticks, geo.m());
+    const i64 rows = std::min(sticks, ceil_div(group, g_n));
+    return geo.tiled ? ceil_div(rows, kTile) * kTile : rows;
+}
+
+std::optional<std::string> ws2d_predicate(const Geometry& geo, i64 compute, i64 m_b) {
+    const i64 k_lo = k_ring_split(geo, compute, m_b, false);
+    if (!geo.taps_regime && compute * m_b * std::max(k_lo, geo.k_t() - k_lo) * geo.tile_bytes > kRingCap) {
+        return std::string("WS2D: the window of a round exceeds a ring");
+    }
+    if (compute * kMinWindowDepthBlocks * geo.entry_tiles() * geo.tile_bytes > kRingCap) {
+        return std::string("WS2D: one window block per NEO exceeds a ring");
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------------------------------------------
+// Geometry
+// ---------------------------------------------------------------------------------------------------------------
+
+bool Geometry::banded() const { return unband() || taps() > 1; }
+
+i64 Geometry::source_sticks() const { return n * h * (in_w_stride ? in_w_stride : w); }
+
+i64 Geometry::m_t() const { return ceil_div(m(), kTile); }
+
+i64 Geometry::c_in_t() const { return ceil_div(c_in, kTile); }
+
+bool Geometry::dense() const { return c_in % kTile != 0 && !taps_regime; }
+
+i64 Geometry::stick_faces() const { return taps_regime ? c_in / kFace : entry_tiles() * kTile / kFace; }
+
+i64 Geometry::entry_slack_bytes() const { return taps_regime ? (c_in_t() * kTile - c_in) * elem_bytes : 0; }
+
+double Geometry::window_tiles() const {
+    return taps_regime ? static_cast<double>(taps() * c_in) / static_cast<double>(kTile) : static_cast<double>(k_t());
+}
+
+i64 Geometry::gather_reads() const {
+    if (c_in % kTile == 0) {
+        return 0;
+    }
+    const bool back_to_back = in_pitch == stick_bytes();
+    if (taps_regime) {
+        return back_to_back && sw == 1 ? 0 : kTile * taps();
+    }
+    return kTile * (back_to_back && dw == 1 ? kh : taps());
+}
+
+double Geometry::gather_runs() const {
+    if (!taps_regime || gather_reads()) {
+        return 0.0;
+    }
+    return static_cast<double>(taps()) * (1.0 + static_cast<double>(kTile) / static_cast<double>(w_out));
+}
+
+i64 Geometry::k_t() const { return dense() ? ceil_div(k(), kTile) : taps() * c_in_t(); }
+
+i64 Geometry::entry_tiles() const {
+    if (taps_regime) {
+        return ceil_div(taps() * kTile * stick_bytes() + entry_slack_bytes(), tile_bytes);
+    }
+    return dense() ? k_t() : c_in_t();
+}
+
+i64 Geometry::row_entries() const { return dense() || taps_regime ? 1 : taps(); }
+
+i64 Geometry::n_t() const { return ceil_div(c_out, kTile); }
+
+Geometry host_shards_for(const Geometry& geo, i64 out_shard_rows, i64 g_n) {
+    if (geo.host_upload != HostUpload::L1Shards) {
+        return geo;
+    }
+    Geometry out = geo;
+    const i64 rows = host_shard_rows(geo, out_shard_rows, g_n);
+    out.in_shard_rows = rows;
+    out.in_shard_bytes = geo.tiled ? rows / kTile * geo.c_in_t() * geo.tile_bytes : rows * geo.in_pitch;
+    return out;
+}
+
+i64 host_shard_count(const Geometry& geo) {
+    const i64 sticks = geo.tiled ? ceil_div(geo.source_sticks(), kTile) * kTile : geo.source_sticks();
+    return ceil_div(sticks, geo.in_shard_rows);
+}
+
+const char* plan_kind_name(PlanKind kind) {
+    switch (kind) {
+        case PlanKind::Base: return "Plan";
+        case PlanKind::NeoChannels: return "NeoChannelsPlan";
+        case PlanKind::Ksplit: return "KsplitPlan";
+        case PlanKind::Planes: return "PlanesPlan";
+        case PlanKind::Pad: return "PadPlan";
+    }
+    return "Plan";
+}
+
+double LimitTerms::max() const {
+    double most = std::max({engine, gather, weight, stage, part});
+    for (const auto& term : {deliver, land, compact}) {
+        if (term.has_value()) {
+            most = std::max(most, *term);
+        }
+    }
+    return most;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Plan: the base plan's methods, with each design's overrides
+// ---------------------------------------------------------------------------------------------------------------
+
+i64 Plan::n_b() const { return kind == PlanKind::Ksplit ? geo.n_t() : geo.n_t() / g_n; }
+
+i64 Plan::num_rounds() const {
+    switch (kind) {
+        case PlanKind::Base: return ceil_div(geo.m_t(), C() * m_b);
+        case PlanKind::Pad: return ceil_div(m_pad_t(), C() * m_b);
+        default: return ceil_div(geo.m_t(), m_b);
+    }
+}
+
+bool Plan::mb2() const {
+    if (kind != PlanKind::Base) {
+        return true;
+    }
+    if (!(m_b == 2 && mb2_geometry(geo) && (wmc() || mb2_resident(geo)))) {
+        return false;
+    }
+    if (kRingCap / (C() * geo.entry_tiles() * geo.tile_bytes) < m_b) {
+        return false;
+    }
+    if (geo.row_entries() == 1) {
+        return true;
+    }
+    return 2 * n_b() <= dest_tiles(geo.fp32_dest_acc_en);
+}
+
+i64 Plan::n_sub() const {
+    if (kind == PlanKind::NeoChannels) {
+        if (pass_rows() > m_b) {
+            return 2;
+        }
+        return largest_divisor_at_most(n_neo(), dest_tiles(geo.fp32_dest_acc_en) / m_b);
+    }
+    if (kind == PlanKind::Ksplit) {
+        return n_blk();
+    }
+    const i64 cap = dest_tiles(geo.fp32_dest_acc_en) / (mb2() ? m_b : 1);
+    return largest_divisor_at_most(n_b(), cap);
+}
+
+bool Plan::wmc() const { return weight_mcast && g_m > 1 && geo.k_t() * n_b() >= kWmcMinSliceTiles; }
+
+bool Plan::wmc_dram_bound() const {
+    const LimitTerms terms = limit_terms();
+    double others = std::max({terms.engine, terms.gather, terms.weight, terms.stage});
+    for (const auto& term : {terms.deliver, terms.land, terms.compact}) {
+        if (term.has_value()) {
+            others = std::max(others, *term);
+        }
+    }
+    return terms.part >= kWmcDramBoundRatio * others;
+}
+
+i64 Plan::wmc_dram_readers() const {
+    if (head_first) {
+        return kind == PlanKind::NeoChannels ? head_shares() : head_readers();
+    }
+    if (kind == PlanKind::Ksplit) {
+        return kKsplitDramReaders;
+    }
+    if (kind == PlanKind::Planes) {
+        return kPlanesDramReaders;
+    }
+    // Rounds halves to even, as nearbyint does in the default rounding mode
+    const double readers = std::nearbyint(kWDramHart / kWDramPart / static_cast<double>(g_n));
+    return std::max<i64>(1, static_cast<i64>(readers));
+}
+
+bool Plan::wmc_pipe() const {
+    if (head_first) {
+        return true;
+    }
+    if (kind == PlanKind::Planes) {
+        return wmc();
+    }
+    if (!wmc()) {
+        return false;
+    }
+    const LimitTerms terms = limit_terms();
+    return terms.weight >= kWmcPipeMinRatio * (terms.stage + terms.gather);
+}
+
+bool Plan::wmc_bias_inject() const {
+    if (head_first || (kind == PlanKind::Planes && planes_head())) {
+        return geo.has_bias;
+    }
+    return wmc() && geo.has_bias && !wmc_dram_bound() && g_m * n_b() >= kWmcBiasInjectMinTiles;
+}
+
+i64 Plan::wmc_shares() const {
+    if (head_first) {
+        return head_shares();
+    }
+    if (kind == PlanKind::Ksplit) {
+        return std::max<i64>(1, std::min(g_m, geo.k_t() * n_b() / kWmcShareMinTiles));
+    }
+    if (!wmc()) {
+        return 0;
+    }
+    if (kind == PlanKind::Planes) {
+        if (planes_head()) {
+            return head_shares();
+        }
+        return std::max<i64>(1, std::min(g_m, ceil_div(geo.k_t() * n_b(), kPlanesShareTiles)));
+    }
+    const bool one_unit_split = kw_hi() > 0 && k_hi() == 0 && rounds_per_group == 1;
+    if (wmc_dram_bound() && !one_unit_split) {
+        return 1;
+    }
+    const i64 tiles = geo.k_t() * n_b();
+    const i64 per = geo.row_entries() > 1 ? kWmcShareTilesTaps : kWmcShareTiles;
+    return std::max<i64>(1, std::min(g_m, std::max(ceil_div(tiles, per), std::min<i64>(2, tiles / kWmcShareMinTiles))));
+}
+
+i64 Plan::window_depth_blocks() const {
+    if (kind != PlanKind::Base) {
+        return 0;
+    }
+    const i64 cap = kRingCap / (C() * geo.entry_tiles() * geo.tile_bytes);
+    const i64 units = geo.taps_regime ? kTapsWindowDepthUnits : kWindowDepthUnits;
+    const i64 depth = std::min(units * geo.row_entries() * m_b, cap);
+    return mb2() && geo.row_entries() > 1 ? depth - depth % m_b : depth;
+}
+
+i64 Plan::gather_inflight() const {
+    const i64 ids = window_depth_blocks() >= 3 ? 2 : 1;
+    const i64 share = kGatherInflight / (kReaders * clusters() * ids);
+    return std::max(kGatherInflightMin, std::min(kGatherInflightMax, share));
+}
+
+i64 Plan::k_lo() const { return k_ring_split(geo, C(), m_b, mb2()); }
+
+i64 Plan::kw_lo() const { return k_weight_split(geo, C(), m_b, n_b(), mb2()); }
+
+i64 Plan::window_tiles_entries() const { return mb2() ? 0 : kWindowTilesDepth * m_b * k_lo() * C(); }
+
+i64 Plan::window_tiles_hi_entries() const { return kWindowTilesDepth * m_b * k_hi() * C(); }
+
+i64 Plan::out_entries() const {
+    switch (kind) {
+        case PlanKind::Base: return kOutDepthSubblocks * (mb2() ? m_b : 1) * n_sub() * C();
+        case PlanKind::NeoChannels: return out_shard_rows() / kTile * geo.n_t();
+        case PlanKind::Ksplit: return rounds_per_group * blk();
+        case PlanKind::Planes: return rounds_per_group * m_b * n_b();
+        case PlanKind::Pad: {
+            const i64 units = stair ? stair_passes() : rounds_per_group;
+            return std::min(kPadgridOutDepthUnits, units) * C() * out_block();
+        }
+    }
+    return 0;
+}
+
+bool Plan::out_in_place() const {
+    switch (kind) {
+        case PlanKind::Base: return !out_dram && g_n == 1 && kWriters == 1;
+        case PlanKind::NeoChannels:
+        case PlanKind::Ksplit: return true;
+        default: return false;
+    }
+}
+
+bool Plan::out_shadow() const {
+    if (kind != PlanKind::Base) {
+        return false;
+    }
+    return !out_dram && g_n > 1 && kWriters == 1 && out_shard_rows() / kTile * geo.n_t() * geo.tile_bytes <= kRingCap;
+}
+
+i64 Plan::out_shard_rows() const {
+    switch (kind) {
+        case PlanKind::NeoChannels:
+        case PlanKind::Ksplit: return rounds_per_group * m_b * kTile;
+        case PlanKind::Pad: {
+            const i64 holders = grid_cores ? grid_cores : g_m;
+            return ceil_div(geo.m_t(), holders) * kTile;
+        }
+        default: return rounds_per_group * C() * m_b * kTile;
+    }
+}
+
+std::pair<i64, i64> Plan::group_rounds(i64 m) const {
+    const i64 first = m * rounds_per_group;
+    if (kind == PlanKind::Pad) {
+        return {first, ceil_div(group_span(m).second, C() * m_b)};
+    }
+    return {first, std::max<i64>(0, std::min(rounds_per_group, num_rounds() - first))};
+}
+
+std::pair<i64, i64> Plan::band_of(i64 m) const {
+    switch (kind) {
+        case PlanKind::NeoChannels: {
+            const auto [first, units] = group_rounds(m);
+            return {first * m_b * kTile, units * m_b * kTile};
+        }
+        case PlanKind::Planes: return {0, 0};
+        case PlanKind::Pad: {
+            const auto [first, rows] = group_span(m);
+            if (rows == 0) {
+                return {0, 0};
+            }
+            const i64 lo = padded_base(first);
+            const i64 hi = padded_base(first + rows - 1) + kTile + reach();
+            return {lo, hi - lo};
+        }
+        default: {
+            const auto [first, rounds] = group_rounds(m);
+            if (!geo.banded() || rounds == 0) {
+                return {0, 0};
+            }
+            const i64 unit_rows = C() * m_b;
+            return band_range(geo, first * unit_rows, std::min((first + rounds) * unit_rows, geo.m_t()));
+        }
+    }
+}
+
+i64 Plan::band_sticks() const {
+    if (kind == PlanKind::Planes) {
+        return 0;
+    }
+    i64 most = 0;
+    for (i64 m = 0; m < g_m; ++m) {
+        most = std::max(most, band_of(m).second);
+    }
+    return most;
+}
+
+i64 Plan::band_rows_of(i64 m) const { return geo.unband() ? ceil_div(band_of(m).second, kTile * C()) : 0; }
+
+i64 Plan::band_rows_per_neo() const {
+    i64 most = 0;
+    for (i64 m = 0; m < g_m; ++m) {
+        most = std::max(most, band_rows_of(m));
+    }
+    return most;
+}
+
+i64 Plan::band_rows_entries() const { return band_rows_per_neo() * C() * geo.c_in_t(); }
+
+i64 Plan::band_tiles_entries() const { return geo.unband() ? kUnbandInDepth * C() * geo.c_in_t() : 0; }
+
+i64 Plan::band_stage_batch() const {
+    const i64 share = kBandStageInflight / (2 * kReaders * clusters());
+    return std::max(kBandStageBatchMin, std::min(kBandStageBatchMax, share));
+}
+
+i64 Plan::band_entries() const {
+    switch (kind) {
+        case PlanKind::Ksplit: return rounds_per_group * m_b * geo.k_t();
+        case PlanKind::Planes: return std::min(shard_bytes(), kRingCap) / geo.tile_bytes;
+        default: return ceil_div(band_sticks() * geo.stick_bytes(), geo.tile_bytes);
+    }
+}
+
+i64 Plan::band_bytes() const {
+    switch (kind) {
+        case PlanKind::Base: return geo.unband() ? 0 : band_sticks() * geo.in_pitch;
+        case PlanKind::NeoChannels:
+        case PlanKind::Pad: return band_entries() * geo.tile_bytes;
+        default: return 0;
+    }
+}
+
+i64 Plan::band_staged_bytes() const {
+    i64 sticks = 0;
+    for (i64 m = 0; m < g_m; ++m) {
+        sticks += band_of(m).second;
+    }
+    return g_n * sticks * geo.in_pitch;
+}
+
+bool Plan::band_chunked() const {
+    return geo.banded() && !geo.unband() && geo.source == Source::Shard && geo.in_pitch == geo.stick_bytes() &&
+           band_staged_bytes() >= kBandChunkMinStagedBytes;
+}
+
+i64 Plan::ring_bytes() const {
+    const i64 bias = geo.has_bias ? bias_entries() : 0;
+    switch (kind) {
+        case PlanKind::Base:
+            return window_rows_entries() * geo.entry_tiles() * geo.tile_bytes +
+                   geo.tile_bytes *
+                       (window_tiles_entries() + window_tiles_hi_entries() + weight_entries() + weight_hi_entries() +
+                        bias + out_entries() + band_rows_entries() + band_tiles_entries());
+        case PlanKind::NeoChannels: return band_bytes() + geo.tile_bytes * (weight_entries() + bias);
+        case PlanKind::Ksplit: return geo.tile_bytes * (weight_entries() + bias + send_entries() + send_entries() + 1);
+        case PlanKind::Planes: return geo.tile_bytes * (weight_entries() + weight_hi_entries() + bias + out_entries());
+        case PlanKind::Pad: return band_bytes() + geo.tile_bytes * (weight_entries() + bias + out_entries());
+    }
+    return 0;
+}
+
+i64 Plan::footprint_bytes() const {
+    switch (kind) {
+        case PlanKind::Base: {
+            const i64 out_shard = out_dram ? 0 : out_shard_rows() * geo.n_t() * kTile * geo.elem_bytes;
+            return ring_bytes() + band_bytes() + geo.in_shard_bytes + out_shard;
+        }
+        case PlanKind::NeoChannels:
+        case PlanKind::Pad:
+            return ring_bytes() + geo.in_shard_bytes + out_shard_rows() * geo.n_t() * kTile * geo.elem_bytes;
+        case PlanKind::Ksplit:
+            return ring_bytes() + band_entries() * geo.tile_bytes +
+                   out_shard_rows() * n_blk() * kTile * full->elem_bytes;
+        case PlanKind::Planes: return ring_bytes() + shard_bytes();
+    }
+    return 0;
+}
+
+bool Plan::rounds_rotated() const {
+    return g_n > 1 && rounds_per_group > 1 && !geo.banded() && !geo.unband() && geo.source == Source::Shard;
+}
+
+i64 Plan::round_rot(i64 n, i64 rounds) const {
+    if (!rounds_rotated() || rounds <= 1) {
+        return 0;
+    }
+    return g_n >= rounds ? n % rounds : n * rounds / g_n;
+}
+
+bool Plan::gather_own_shard() const {
+    if (geo.banded() || geo.in_shards_by_plan) {
+        return true;
+    }
+    if (geo.source != Source::Shard || geo.in_shard_cores.empty() || !grid_x) {
+        return false;
+    }
+    i64 own = 0;
+    i64 total = 0;
+    const i64 unit_rows = C() * m_b;
+    for (i64 m = 0; m < g_m; ++m) {
+        const auto [first, rounds] = group_rounds(m);
+        const auto [lo, count] = band_range(geo, first * unit_rows, std::min((first + rounds) * unit_rows, geo.m_t()));
+        total += count * g_n;
+        const std::pair<i64, i64> core{m % grid_x, m / grid_x};
+        for (std::size_t k = 0; k < geo.in_shard_cores.size(); ++k) {
+            if (geo.in_shard_cores[k] == core) {
+                const i64 kk = static_cast<i64>(k);
+                own += std::max<i64>(
+                    0, std::min(lo + count, (kk + 1) * geo.in_shard_rows) - std::max(lo, kk * geo.in_shard_rows));
+            }
+        }
+    }
+    return total > 0 && 2 * own >= total;
+}
+
+LimitTerms Plan::limit_terms() const {
+    const Geometry& g = geo;
+    LimitTerms terms;
+    switch (kind) {
+        case PlanKind::Base: {
+            const double untilize = static_cast<double>(band_rows_per_neo() * g.c_in_t()) * kWTilize;
+            if (mb2()) {
+                terms.engine = static_cast<double>(rounds_per_group * m_b * g.k_t() * n_b()) * kWMmSnake;
+            } else {
+                terms.engine = static_cast<double>(rounds_per_group * m_b * g.k_t()) *
+                                   (static_cast<double>(n_b()) * kWMm + kWTilize) +
+                               untilize;
+            }
+            double w_copy = kWCopy;
+            if (mb2()) {
+                const bool remote = g.row_entries() == 1 && !gather_own_shard();
+                w_copy = remote ? kWCopyRemote : kWCopyFused;
+            }
+            const i64 lanes = rounds_per_group * C() * m_b;
+            if (g.taps_regime) {
+                terms.gather = static_cast<double>(lanes) * g.window_tiles() * w_copy;
+            } else {
+                terms.gather = static_cast<double>(lanes * g.k_t()) * w_copy;
+            }
+            if (g.gather_reads() || g.gather_runs() != 0.0) {
+                terms.gather += static_cast<double>(lanes) *
+                                (static_cast<double>(g.gather_reads()) * kWDenseRead + g.gather_runs() * kWTapsRun);
+            }
+            terms.weight = static_cast<double>(g.k_t() * n_b()) * kWDramCluster;
+            terms.stage =
+                static_cast<double>(band_sticks() * g.in_pitch) / static_cast<double>(g.tile_bytes) * kWDramCluster;
+            const i64 weight_tiles = (wmc() ? 1 : g_m) * g.k_t() * g.n_t();
+            if (g.source != Source::Dram) {
+                terms.part = static_cast<double>(weight_tiles + g_n * 0) * kWDramPart;
+            } else if (g.banded()) {
+                i64 sticks = 0;
+                for (i64 m = 0; m < g_m; ++m) {
+                    sticks += band_of(m).second;
+                }
+                const double source_tiles =
+                    static_cast<double>(sticks * g.in_pitch) / static_cast<double>(g.tile_bytes);
+                terms.part = (static_cast<double>(weight_tiles) + static_cast<double>(g_n) * source_tiles) * kWDramPart;
+            } else {
+                const i64 source_tiles = num_rounds() * C() * m_b * g.k_t();
+                terms.part = static_cast<double>(weight_tiles + g_n * source_tiles) * kWDramPart;
+            }
+            const i64 rows = wave_rows();
+            if (rows) {
+                terms.deliver = static_cast<double>(g.k_t() * n_b() * rows) * kWMcastRow;
+                if (wmc_self_tail()) {
+                    terms.part += static_cast<double>(g.k_t() * n_b()) * kWDramPart;
+                }
+            }
+            return terms;
+        }
+        case PlanKind::NeoChannels: {
+            terms.engine = static_cast<double>(rounds_per_group * m_b * g.k_t() * n_neo()) *
+                           snake_weight(pass_rows() * n_sub() / 2);
+            terms.stage = static_cast<double>(band_sticks() * g.stick_bytes()) / static_cast<double>(g.tile_bytes) *
+                          kWDramCluster;
+            terms.weight = static_cast<double>(g.k_t() * n_b()) * kWDramCluster;
+            terms.part = static_cast<double>((wmc() ? 1 : g_m) * g.k_t() * g.n_t()) * kWDramPart;
+            return terms;
+        }
+        case PlanKind::Ksplit: {
+            terms.engine =
+                static_cast<double>(units_per_neo() * g_k * m_b * g.k_t() * n_blk()) * snake_weight(n_sub()) +
+                static_cast<double>(units_per_neo() * (g_k - 1) * blk()) * kWAdd;
+            terms.weight = static_cast<double>(g.k_t() * n_b()) * kWDramCluster;
+            terms.part = static_cast<double>(full->k_t() * full->n_t()) * kWDramPart;
+            return terms;
+        }
+        case PlanKind::Planes: {
+            terms.engine = static_cast<double>(units_per_neo() * m_b * g.k_t() * n_b()) * snake_weight(n_sub());
+            terms.weight = static_cast<double>(g.k_t() * n_b()) * kWDramCluster;
+            terms.part = static_cast<double>(g.k_t() * g.n_t()) * kWDramPart;
+            return terms;
+        }
+        case PlanKind::Pad: {
+            terms.engine = stair ? stair_engine_weight() : slot_engine_weight();
+            terms.stage = static_cast<double>(band_sticks() * g.stick_bytes()) / static_cast<double>(g.tile_bytes) *
+                          kWDramCluster;
+            terms.weight = static_cast<double>(g.k_t() * n_b()) * kWDramCluster;
+            terms.part = static_cast<double>((wmc() ? 1 : g_m) * g.k_t() * g.n_t()) * kWDramPart;
+            const i64 out_tiles = out_shard_rows() / kTile * g.n_t();
+            terms.land = (terms.stage + terms.weight + static_cast<double>(g.has_bias ? n_b() : 0) +
+                          static_cast<double>(out_tiles)) *
+                         kWCopy;
+            terms.compact = static_cast<double>(compact_landing()) * kWNocWrite * compact_exposed();
+            return terms;
+        }
+    }
+    return terms;
+}
+
+double Plan::limit() const {
+    if (kind == PlanKind::Pad) {
+        const LimitTerms t = limit_terms();
+        return std::max(t.stage + std::max({t.engine, t.weight, t.part}) + *t.compact, *t.land);
+    }
+    return limit_terms().max();
+}
+
+double Plan::unit_limit() const {
+    if (kind == PlanKind::Pad) {
+        return limit();
+    }
+    LimitTerms terms = limit_terms();
+    if (kind == PlanKind::Base && fused_tilize(*this)) {
+        terms.engine -= static_cast<double>(m_b * geo.k_t()) * kWTilize;
+    }
+    return terms.max();
+}
+
+i64 Plan::group_rows(bool self_tail) const {
+    i64 most = 0;
+    for (i64 n = 0; n < g_n; ++n) {
+        const auto rects = wmc_group_rects(n * g_m, g_m, grid_x);
+        std::vector<std::size_t> selfs;
+        if (self_tail) {
+            selfs = wmc_tail_rects(rects);
+        }
+        std::set<i64> rows;
+        for (std::size_t i = 0; i < rects.size(); ++i) {
+            if (std::find(selfs.begin(), selfs.end(), i) != selfs.end()) {
+                continue;
+            }
+            for (i64 y = rects[i][1]; y <= rects[i][3]; ++y) {
+                rows.insert(y);
+            }
+        }
+        most = std::max(most, static_cast<i64>(rows.size()));
+    }
+    return most;
+}
+
+i64 Plan::wave_rows() const {
+    if (!(wmc() && grid_x && kw_hi() > 0 && k_hi() == 0)) {
+        return 0;
+    }
+    return group_rows(wmc_self_tail());
+}
+
+bool Plan::wmc_self_tail() const {
+    if (!(wmc() && grid_x && kw_hi() > 0 && k_hi() == 0)) {
+        return false;
+    }
+    const double engine =
+        static_cast<double>(rounds_per_group * m_b * geo.k_t()) * (static_cast<double>(n_b()) * kWMm + kWTilize);
+    const double full_delivery = static_cast<double>(geo.k_t() * n_b() * group_rows(false)) * kWMcastRow;
+    return full_delivery > engine && group_rows(true) < group_rows(false);
+}
+
+// --- NEO_CHANNELS ---
+
+i64 Plan::n_neo() const { return n_b() / C(); }
+
+i64 Plan::pass_rows() const {
+    const i64 rows = rounds_per_group * m_b;
+    const i64 dest = dest_tiles(geo.fp32_dest_acc_en);
+    if (rows <= m_b || n_neo() % 2) {
+        return m_b;
+    }
+    if (rows * 2 <= dest) {
+        return rows;
+    }
+    const i64 pair_sub = largest_divisor_at_most(n_neo(), dest / m_b);
+    return 2 * m_b * 2 <= dest && m_b * pair_sub * 2 <= dest ? 2 * m_b : m_b;
+}
+
+i64 Plan::passes() const { return kind == PlanKind::NeoChannels ? n_neo() / n_sub() : n_b() / n_sub(); }
+
+i64 Plan::wslot_group_tiles() const { return C() * n_sub(); }
+
+i64 Plan::head_unit() const { return kind == PlanKind::NeoChannels ? wslot_group_tiles() : n_b(); }
+
+i64 Plan::band_unit_entries() const { return m_b * kTile * geo.stick_bytes() / geo.tile_bytes; }
+
+i64 Plan::placed_shares() const {
+    if (kind != PlanKind::NeoChannels) {
+        return wmc_shares();
+    }
+    if (head_wave(1)) {
+        return head_shares();
+    }
+    Plan wave = *this;
+    wave.head_first = false;
+    return wave.wmc_shares();
+}
+
+i64 Plan::pass_units() const { return ceil_div(rounds_per_group * m_b, pass_rows()); }
+
+double Plan::land() const {
+    const Geometry& g = geo;
+    switch (kind) {
+        case PlanKind::NeoChannels: {
+            const double band =
+                static_cast<double>(band_sticks() * g.stick_bytes()) / static_cast<double>(g.tile_bytes);
+            const double first = std::min(
+                band, static_cast<double>(pass_rows() * kTile * g.stick_bytes()) / static_cast<double>(g.tile_bytes));
+            const i64 wave = g.k_t() * n_b() + (g.has_bias ? n_b() : 0);
+            return (n_neo() >= 2 ? std::max(band, first + static_cast<double>(wave))
+                                 : band + static_cast<double>(wave)) *
+                   kWCopy;
+        }
+        case PlanKind::Ksplit:
+            return static_cast<double>(g.k_t() * n_b() + (g.has_bias ? n_b() : 0) + send_entries()) * kWCopy;
+        case PlanKind::Planes: return static_cast<double>(g.k_t() * n_b() + (g.has_bias ? n_b() : 0)) * kWCopy;
+        default: return 0.0;
+    }
+}
+
+double Plan::chain() const {
+    switch (kind) {
+        case PlanKind::NeoChannels:
+            return limit_terms().engine + static_cast<double>(pass_units() * passes()) * kWFusedPass;
+        case PlanKind::Ksplit: return limit_terms().engine + static_cast<double>(units_per_neo() * g_k) * kWFusedPass;
+        case PlanKind::Planes:
+            return limit_terms().engine + static_cast<double>(units_per_neo() * passes()) * kWFusedPass;
+        default: return 0.0;
+    }
+}
+
+std::pair<double, double> Plan::rank() const {
+    const double c = chain();
+    if (kind == PlanKind::Planes) {
+        return {std::max({c, land(), deliver(), limit_terms().part}) + store(), c};
+    }
+    return {std::max({c, land(), limit_terms().part}), c};
+}
+
+// --- KSPLIT ---
+
+i64 Plan::n_blk() const { return geo.n_t() / g_k; }
+
+i64 Plan::units_per_neo() const { return rounds_per_group / C(); }
+
+i64 Plan::blk() const { return m_b * (kind == PlanKind::Ksplit ? n_blk() : n_sub()); }
+
+i64 Plan::send_entries() const { return (g_k - 1) * rounds_per_group * blk(); }
+
+// --- PLANES ---
+
+i64 Plan::group_sticks() const { return rounds_per_group * m_b * kTile; }
+
+i64 Plan::shard_sticks() const {
+    i64 sticks = 0;
+    for (i64 r = 0; r < std::min(geo.kh, geo.sh); ++r) {
+        const i64 q = (geo.kh - 1 - r) / geo.sh;
+        sticks += geo.kw * (group_sticks() + q * geo.w_out);
+    }
+    return sticks;
+}
+
+i64 Plan::shard_bytes() const { return shard_sticks() * geo.in_pitch; }
+
+i64 Plan::last_tiles() const { return ceil_div(geo.m_t() * geo.n_t(), units_per_neo() * passes()); }
+
+double Plan::deliver() const {
+    if (!grid_x) {
+        return 0.0;
+    }
+    return static_cast<double>(geo.k_t() * n_b() * ceil_div(g_m, grid_x)) * kWMcastRow;
+}
+
+double Plan::store() const { return static_cast<double>(last_tiles()) * kWDramPart; }
+
+std::vector<i64> Plan::planes_rows(i64 most, i64 share_tiles) const {
+    const i64 k_t = geo.k_t();
+    i64 count = ceil_div(k_t * n_b() + share_tiles / 2, share_tiles);
+    count = std::max<i64>(1, std::min({count, most, k_t}));
+    if (count == 1) {
+        return {k_t};
+    }
+    const i64 ramp_len = static_cast<i64>(kPlanesHeadRamp.size());
+    if (n_b() == 1 && count > ramp_len) {  // one channel tile a unit: the first shares ramp up
+        std::vector<i64> weights(kPlanesHeadRamp.begin(), kPlanesHeadRamp.end());
+        weights.resize(static_cast<std::size_t>(count), 6);
+        i64 total = 0;
+        for (const i64 w : weights) {
+            total += w;
+        }
+        std::vector<i64> ramp;
+        i64 sum = 0, begin = 0;
+        bool whole = true;
+        for (i64 j = 0; j < count; ++j) {
+            sum += weights[j];
+            // Rounds halves to even, as nearbyint does in the default rounding mode
+            const i64 end =
+                static_cast<i64>(std::nearbyint(static_cast<double>(k_t * sum) / static_cast<double>(total)));
+            ramp.push_back(end - begin);
+            whole = whole && end - begin >= 1;
+            begin = end;
+        }
+        if (whole) {
+            return ramp;
+        }
+    }
+    i64 per = std::min(k_t - (count - 1), ceil_div(2 * k_t, 2 * count - 1));  // K tile-rows a whole piece
+    while (k_t - (count - 1) * per < 1) {
+        per -= 1;
+    }
+    std::vector<i64> rows = {k_t - (count - 1) * per};
+    for (i64 i = 0; i < count - 1; ++i) {
+        rows.push_back(per);
+    }
+    return rows;
+}
+
+bool Plan::planes_head() const {
+    const i64 shares = static_cast<i64>(planes_rows(std::min(g_m, kHeadMaxShares), kPlanesHeadShareTiles).size());
+    return shares < g_m || shares > wmc_dram_readers();
+}
+
+// --- PADGRID ---
+
+i64 Plan::hp() const { return geo.h + geo.pt + geo.pb; }
+
+i64 Plan::img_out() const { return geo.h_out * wp; }
+
+i64 Plan::img_in() const { return hp() * wp; }
+
+i64 Plan::m_pad_t() const { return geo.n * img_out() / kTile; }
+
+i64 Plan::group_tile_rows() const { return group_rows_pad ? group_rows_pad : rounds_per_group * C() * m_b; }
+
+std::pair<i64, i64> Plan::group_span(i64 m) const {
+    const i64 first = m * group_tile_rows();
+    return {first, std::max<i64>(0, std::min(group_tile_rows(), m_pad_t() - first))};
+}
+
+i64 Plan::reach() const { return (geo.kh - 1) * wp + geo.kw - 1; }
+
+i64 Plan::padded_base(i64 p) const {
+    const i64 n = p * kTile / img_out();
+    return p * kTile + n * (img_in() - img_out());
+}
+
+i64 Plan::compact_landing() const {
+    const Geometry& g = geo;
+    const i64 shard_rows = out_shard_rows();
+    std::map<i64, i64> landed;
+    i64 issued = 0;
+    for (i64 m = 0; m < g_m; ++m) {
+        const auto [first, rows] = group_span(m);
+        i64 mine = 0;
+        for (i64 p = first; p < first + rows; ++p) {
+            const i64 n = p * kTile / img_out();
+            const i64 q0 = p * kTile - n * img_out();
+            i64 r = 0;
+            while (r < kTile) {
+                const i64 row = (q0 + r) / wp;
+                const i64 j = (q0 + r) % wp;
+                if (j >= g.w_out) {
+                    r += wp - j;
+                    continue;
+                }
+                i64 length = std::min(g.w_out - j, kTile - r);
+                i64 o = n * g.h_out * g.w_out + row * g.w_out + j;
+                while (length) {
+                    const i64 piece = std::min({length, 16 - r % 16, 16 - o % 16});
+                    landed[o / shard_rows] += 2 * n_b() * g_n;
+                    mine += 2 * n_b();
+                    r += piece;
+                    o += piece;
+                    length -= piece;
+                }
+            }
+        }
+        issued = std::max(issued, mine);
+    }
+    i64 most = 0;
+    for (const auto& [shard, writes] : landed) {
+        most = std::max(most, writes);
+    }
+    return std::max(most, issued);
+}
+
+std::array<i64, 3> Plan::stair_shape(i64 rows) const {
+    const i64 per_neo = ceil_div(rows * n_b(), C());
+    const i64 passes = ceil_div(per_neo, dest_tiles(geo.fp32_dest_acc_en));
+    return {per_neo, passes, ceil_div(per_neo, passes)};
+}
+
+i64 Plan::stair_group_passes(i64 m) const {
+    const i64 rows = group_span(m).second;
+    const i64 per_neo = ceil_div(rows * n_b(), C());
+    return rows ? ceil_div(per_neo, stair_len()) : 0;
+}
+
+double Plan::stair_engine_weight() const {
+    const i64 per = stair_tiles();
+    const i64 passes = stair_passes();
+    const i64 length = stair_len();
+    const i64 last = per - (passes - 1) * length;
+    return static_cast<double>(geo.k_t()) * (static_cast<double>((passes - 1) * length) * stair_weight(length) +
+                                             static_cast<double>(last) * stair_weight(last));
+}
+
+double Plan::slot_engine_weight() const {
+    return static_cast<double>(rounds_per_group * m_b * geo.k_t() * n_b()) * snake_weight(n_sub());
+}
+
+bool Plan::stair_better() const { return n_b() >= 2 && stair_tiles() < rounds_per_group * m_b * n_b(); }
+
+double Plan::compact_exposed() const {
+    if (!stair) {
+        return 1.0;
+    }
+    const i64 per = stair_tiles();
+    const i64 passes = stair_passes();
+    const i64 length = stair_len();
+    return static_cast<double>(per - (passes - 1) * length) / static_cast<double>(per);
+}
+
+std::vector<std::pair<i64, i64>> Plan::real_runs_of(i64 m) const {
+    const auto [lo, count] = band_of(m);
+    const Geometry& g = geo;
+    std::vector<std::pair<i64, i64>> runs;
+    for (i64 row = lo / wp; row < ceil_div(lo + count, wp); ++row) {
+        const i64 n = row / hp();
+        const i64 prow = row % hp();
+        if (n >= g.n || !(g.pt <= prow && prow < g.pt + g.h)) {
+            continue;
+        }
+        const i64 first = row * wp + g.pl;
+        const i64 g0 = std::max(first, lo);
+        const i64 g1 = std::min(first + g.w, lo + count);
+        if (g0 < g1) {
+            runs.emplace_back(n * g.h * g.w + (prow - g.pt) * g.w + (g0 - first), g1 - g0);
+        }
+    }
+    return runs;
+}
+
+std::map<std::pair<i64, i64>, i64> Plan::band_sources(i64 m) const {
+    const Geometry& g = geo;
+    std::map<std::pair<i64, i64>, i64> out;
+    if (g.in_shard_cores.empty()) {
+        return out;
+    }
+    const i64 shards = static_cast<i64>(g.in_shard_cores.size());
+    for (auto [s, count] : real_runs_of(m)) {
+        const i64 end = s + count;
+        while (s < end) {
+            const i64 k = s / g.in_shard_rows;
+            const i64 stop = std::min((k + 1) * g.in_shard_rows, end);
+            out[g.in_shard_cores[std::min(k, shards - 1)]] += (stop - s) * g.stick_bytes();
+            s = stop;
+        }
+    }
+    return out;
+}
+
+i64 Plan::out_shards() const { return ceil_div(geo.m_t() * kTile, out_shard_rows()); }
+
+std::vector<i64> Plan::head_rows() const {
+    if (kind == PlanKind::Planes) {
+        return planes_rows(std::min(g_m, kHeadMaxShares), kPlanesHeadShareTiles);
+    }
+    if (kind == PlanKind::NeoChannels) {
+        const i64 total = passes() * geo.k_t();
+        const i64 bias = static_cast<i64>(geo.has_bias);
+        const i64 most = std::max<i64>(1, std::min({kNeoChannelsHeadReaders, kHeadMaxShares, total, g_m - bias}));
+        std::vector<i64> rows = neo_channels_head_snap(
+            neo_channels_head_ramp(total, wslot_group_tiles(), geo.has_bias ? n_b() : 0, most), geo.k_t());
+        const i64 members = std::min(kHeadMaxShares, g_m - bias);  // one share a member at most
+        const i64 shares = static_cast<i64>(rows.size());
+        if (kNeoChannelsHeadFirstHalves && passes() >= shares && shares > 1 && rows[0] >= 2 && shares < members) {
+            const i64 first = rows[0];
+            rows[0] = first - first / 2;
+            rows.insert(rows.begin() + 1, first / 2);
+        }
+        return rows;
+    }
+    const i64 k_t = geo.k_t();
+    const i64 per = std::max<i64>(1, kHeadShareTiles / n_b());
+    const i64 first = std::max<i64>(1, per / 2);
+    if (k_t <= first || g_m < 2) {
+        return {k_t};
+    }
+    const i64 rest = k_t - first;
+    const i64 count = std::max<i64>(1, std::min({rest / per, g_m - 1, kHeadMaxShares - 1}));
+    std::vector<i64> rows = {first};
+    for (i64 i = 0; i < count - 1; ++i) {
+        rows.push_back(per);
+    }
+    rows.push_back(rest - per * (count - 1));
+    return rows;
+}
+
+i64 Plan::head_readers() const { return std::max<i64>(1, kHeadReadersPart / g_n); }
+
+bool Plan::head_wave(i64 rects) const {
+    if (kind == PlanKind::NeoChannels) {
+        return wmc() && rects == 1 && geo.k_t() * n_b() < kNeoChannelsHeadMaxSliceTiles;
+    }
+    const i64 shares = head_shares();
+    return wmc() && rects == 1 && shares <= kHeadMaxShares && (shares < g_m || shares > head_readers());
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The base plan's helpers
+// ---------------------------------------------------------------------------------------------------------------
+
+bool wmc_progressive(const Plan& plan) {
+    return plan.wmc() && plan.m_b == 1 && plan.n_sub() == plan.n_b() && plan.k_hi() == 0;
+}
+
+bool wmc_sub_major(const Plan& plan) { return plan.wmc() && !plan.mb2() && plan.n_sub() < plan.n_b(); }
+
+bool fused_tilize(const Plan& plan) { return wmc_progressive(plan) && plan.geo.row_entries() > 1; }
+
+bool lean_gather(const Geometry& geo, i64 page_pitch, bool from_band) {
+    if (geo.dense()) {
+        return true;
+    }
+    if (from_band) {
+        return geo.stick_bytes() < kLeanBandStickBytes;
+    }
+    const bool per_stick = !(page_pitch == geo.stick_bytes() && geo.sw == 1);
+    return per_stick && geo.stick_bytes() < kLeanShardStickBytes;
+}
+
+std::vector<Rect> wmc_group_rects(i64 first, i64 count, i64 grid_x) {
+    const i64 last = first + count - 1;
+    const i64 r0 = first / grid_x;
+    const i64 r1 = last / grid_x;
+    if (r0 == r1) {
+        return {Rect{first % grid_x, r0, last % grid_x, r0}};
+    }
+    std::vector<Rect> rects;
+    i64 top = r0;
+    i64 bottom = r1;
+    if (first % grid_x) {
+        rects.push_back(Rect{first % grid_x, r0, grid_x - 1, r0});
+        top += 1;
+    }
+    std::optional<Rect> tail;
+    if (last % grid_x != grid_x - 1) {
+        tail = Rect{0, r1, last % grid_x, r1};
+        bottom -= 1;
+    }
+    if (top <= bottom) {
+        rects.push_back(Rect{0, top, grid_x - 1, bottom});
+    }
+    if (tail) {
+        rects.push_back(*tail);
+    }
+    return rects;
+}
+
+std::vector<std::size_t> wmc_tail_rects(const std::vector<Rect>& rects) {
+    if (rects.size() < 2) {
+        return {};
+    }
+    auto size = [](const Rect& r) { return (r[2] - r[0] + 1) * (r[3] - r[1] + 1); };
+    std::size_t largest = 0;
+    for (std::size_t i = 1; i < rects.size(); ++i) {
+        if (size(rects[i]) > size(rects[largest])) {
+            largest = i;
+        }
+    }
+    auto overlap = [](const Rect& a, const Rect& b) { return a[1] <= b[3] && b[1] <= a[3]; };
+    std::vector<std::size_t> out;
+    for (std::size_t i = 0; i < rects.size(); ++i) {
+        if (i == largest || size(rects[i]) > kWmcSelfMax) {
+            continue;
+        }
+        bool shares_row = false;
+        for (std::size_t j = 0; j < rects.size(); ++j) {
+            if (j != i && overlap(rects[i], rects[j])) {
+                shares_row = true;
+            }
+        }
+        if (!shares_row) {
+            out.push_back(i);
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The rules
+// ---------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+// The ordering key of the base rule: (limit, clusters, -N_b).
+using BaseKey = std::tuple<double, i64, i64>;
+
+struct BaseResult {
+    std::optional<Plan> plan;
+    std::string refusal;
+};
+
+Plan base_plan(
+    const Geometry& geo,
+    i64 g_m,
+    i64 g_n,
+    i64 rounds_per_group,
+    i64 m_b,
+    bool out_dram,
+    bool weight_mcast,
+    i64 grid_x) {
+    Plan plan;
+    plan.kind = PlanKind::Base;
+    plan.geo = geo;
+    plan.g_m = g_m;
+    plan.g_n = g_n;
+    plan.rounds_per_group = rounds_per_group;
+    plan.m_b = m_b;
+    plan.out_dram = out_dram;
+    plan.weight_mcast = weight_mcast;
+    plan.grid_x = grid_x;
+    return plan;
+}
+
+struct Slot {
+    bool taps;
+    i64 mb;
+    BaseKey key;
+    Plan plan;
+};
+
+// choose_plan's enumeration of one form of the call: the best plan of each unit into `best_of`, in the order the
+// slots are first filled. A refusal of the form's ring predicate comes back as its reason.
+std::optional<std::string> choose_unit_plans(
+    const Geometry& geo,
+    i64 num_clusters,
+    i64 budget,
+    bool out_dram,
+    bool weight_mcast,
+    i64 grid_x,
+    std::vector<Slot>& best_of) {
+    const i64 m_b = kUnitTileRows;
+    if (auto why = ws2d_predicate(geo, kCompute, m_b)) {
+        return why;
+    }
+    std::vector<i64> unit_rows{m_b};
+    if (m_b == 1 && (weight_mcast || mb2_resident(geo)) && mb2_geometry(geo)) {
+        unit_rows.push_back(2);
+    }
+    if (geo.taps_regime) {
+        if (std::find(unit_rows.begin(), unit_rows.end(), 2) == unit_rows.end()) {
+            return std::nullopt;
+        }
+        unit_rows = {2};
+    }
+    auto find_slot = [&](bool taps, i64 mb) -> Slot* {
+        for (auto& slot : best_of) {
+            if (slot.taps == taps && slot.mb == mb) {
+                return &slot;
+            }
+        }
+        return nullptr;
+    };
+    for (const i64 mb : unit_rows) {
+        const i64 r_m = ceil_div(geo.m_t(), kCompute * mb);
+        for (i64 g_n = 1; g_n <= geo.n_t(); ++g_n) {
+            if (geo.n_t() % g_n || g_n > num_clusters) {
+                continue;
+            }
+            if (mb == 2 && geo.row_entries() == 1 && find_slot(geo.taps_regime, mb) != nullptr) {
+                break;
+            }
+            const i64 n_b = geo.n_t() / g_n;
+            if (mb == 2 && 2 * n_b > dest_tiles(geo.fp32_dest_acc_en) && geo.row_entries() > 1) {
+                continue;
+            }
+            const i64 kw_lo = k_weight_split(geo, kCompute, mb, n_b, mb == 2);
+            const i64 k_ring = std::max(kw_lo, geo.k_t() - kw_lo);
+            if (k_ring * n_b * geo.tile_bytes > kRingCap) {
+                continue;
+            }
+            std::set<i64> seen;
+            for (i64 g = 1; g <= num_clusters / g_n; ++g) {
+                const i64 rpg = ceil_div(r_m, g);
+                if (!seen.insert(rpg).second) {
+                    continue;
+                }
+                const i64 g_m = ceil_div(r_m, rpg);
+                const Plan plan = base_plan(
+                    host_shards_for(geo, rpg * kCompute * mb * kTile, g_n),
+                    g_m,
+                    g_n,
+                    rpg,
+                    mb,
+                    out_dram,
+                    weight_mcast,
+                    grid_x);
+                if (mb == 2 && !plan.mb2()) {
+                    continue;
+                }
+                if (plan.band_rows_entries() * geo.tile_bytes > kRingCap) {
+                    continue;
+                }
+                if (plan.footprint_bytes() > budget) {
+                    continue;
+                }
+                const BaseKey key{plan.limit(), plan.clusters(), -n_b};
+                Slot* slot = find_slot(geo.taps_regime, mb);
+                if (slot == nullptr) {
+                    best_of.push_back(Slot{geo.taps_regime, mb, key, plan});
+                } else if (key < slot->key) {
+                    slot->key = key;
+                    slot->plan = plan;
+                }
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+// The base rule, unpinned: `taps` nullopt lets the rule pick the window's form,
+// true / false takes only TAPS / only the form `geo` has (a returned weight's rows).
+BaseResult choose_plan(
+    const Geometry& geo,
+    i64 num_clusters,
+    i64 budget,
+    bool out_dram,
+    bool weight_mcast,
+    i64 grid_x,
+    std::optional<bool> taps) {
+    std::vector<Geometry> forms;
+    if (geo.taps_regime) {
+        forms.push_back(geo);
+    } else {
+        if (!(taps.has_value() && *taps)) {
+            forms.push_back(geo);
+        }
+        if (!(taps.has_value() && !*taps) && taps_geometry(geo)) {
+            Geometry with_taps = geo;
+            with_taps.taps_regime = true;
+            forms.push_back(with_taps);
+        }
+    }
+    if (forms.empty()) {
+        return {std::nullopt, "TAPS: the input channels are not a multiple of 16 that is no multiple of 32"};
+    }
+    std::vector<Slot> best_of;
+    std::string refusal;
+    for (const auto& form : forms) {
+        if (auto why = choose_unit_plans(form, num_clusters, budget, out_dram, weight_mcast, grid_x, best_of)) {
+            if (forms.size() == 1) {
+                return {std::nullopt, *why};
+            }
+            refusal = *why;
+        }
+    }
+    const Slot* best = nullptr;
+    std::tuple<double, i64, i64> best_key;
+    for (const auto& slot : best_of) {
+        const std::tuple<double, i64, i64> key{slot.plan.unit_limit(), slot.plan.clusters(), -slot.plan.n_b()};
+        if (best == nullptr || key < best_key) {
+            best = &slot;
+            best_key = key;
+        }
+    }
+    if (best == nullptr) {
+        return {std::nullopt, "no WS2D plan fits" + (refusal.empty() ? std::string() : ": " + refusal)};
+    }
+    return {best->plan, ""};
+}
+
+// --- NEO_CHANNELS ---
+
+bool neo_channels_reason(const Geometry& geo) {
+    if (geo.taps() != 1 || geo.sh != 1 || geo.sw != 1 || geo.pt || geo.pb || geo.pl || geo.pr) {
+        return true;
+    }
+    if (geo.c_in % kTile) {
+        return true;
+    }
+    if (geo.tiled || geo.source != Source::Shard) {
+        return true;
+    }
+    if (geo.in_pitch != geo.stick_bytes()) {
+        return true;
+    }
+    if (geo.n_t() % kCompute) {
+        return true;
+    }
+    return geo.k_t() * geo.n_t() * geo.tile_bytes > kRingCap;
+}
+
+std::optional<Plan> choose_neo_channels_plan(const Geometry& geo, i64 num_clusters, i64 budget, i64 grid_x) {
+    const i64 m_b = kNeoChannelsUnitTileRows;
+    const i64 units = ceil_div(geo.m_t(), m_b);
+    std::optional<std::pair<std::tuple<double, double, i64>, Plan>> best;
+    std::set<i64> seen;
+    for (i64 g = 1; g <= num_clusters; ++g) {
+        const i64 rpg = ceil_div(units, g);
+        if (!seen.insert(rpg).second) {
+            continue;
+        }
+        const i64 g_m = ceil_div(units, rpg);
+        Plan plan = base_plan(host_shards_for(geo, rpg * m_b * kTile, 1), g_m, 1, rpg, m_b, false, true, grid_x);
+        plan.kind = PlanKind::NeoChannels;
+        if (!plan.wmc()) {
+            continue;
+        }
+        if (plan.band_bytes() > kRingCap) {
+            continue;
+        }
+        if (plan.out_entries() * geo.tile_bytes > kRingCap) {
+            continue;
+        }
+        if (plan.footprint_bytes() > budget) {
+            continue;
+        }
+        const auto [limit, chain] = plan.rank();
+        const std::tuple<double, double, i64> key{limit, chain, plan.clusters()};
+        if (!best || key < best->first) {
+            best = std::make_pair(key, plan);
+        }
+    }
+    if (!best) {
+        return std::nullopt;
+    }
+    return best->second;
+}
+
+double op_land_neo_channels(const Plan& plan) {
+    const Geometry& g = plan.geo;
+    const i64 lanes = plan.rounds_per_group * plan.C() * plan.m_b;
+    const double gather =
+        g.taps_regime ? static_cast<double>(lanes) * g.window_tiles() : static_cast<double>(lanes * g.k_t());
+    double out = 0.0;
+    if (!plan.out_dram) {
+        out = static_cast<double>(plan.out_shard_rows() / kTile * g.n_t() * (plan.g_n - 1)) /
+              static_cast<double>(plan.g_n);
+    }
+    return (gather + static_cast<double>(g.k_t() * plan.n_b()) + static_cast<double>(g.has_bias ? plan.n_b() : 0) +
+            out) *
+           kWCopy;
+}
+
+std::pair<double, double> op_rank(const Plan& plan) {
+    const LimitTerms terms = plan.limit_terms();
+    if (plan.mb2()) {
+        const double chain =
+            terms.engine + static_cast<double>(plan.rounds_per_group * (plan.n_b() / plan.n_sub())) * kWFusedPass;
+        return {std::max({plan.unit_limit(), chain, op_land_neo_channels(plan)}), chain};
+    }
+    return {op_land_neo_channels(plan) + terms.engine, terms.engine};
+}
+
+std::optional<Plan> neo_channels_choice(
+    const Geometry& geo, const std::optional<Plan>& theirs, i64 num_clusters, i64 budget, i64 grid_x) {
+    if (neo_channels_reason(geo)) {
+        return std::nullopt;
+    }
+    auto plan = choose_neo_channels_plan(geo, num_clusters, budget, grid_x);
+    if (!plan) {
+        return std::nullopt;
+    }
+    if (!theirs) {
+        return plan;
+    }
+    if (plan->rank() < op_rank(*theirs)) {
+        return plan;
+    }
+    return std::nullopt;
+}
+
+// --- KSPLIT ---
+
+bool ksplit_reason(const Geometry& geo) {
+    if (geo.taps() != 1 || geo.sh != 1 || geo.sw != 1 || geo.pt || geo.pb || geo.pl || geo.pr) {
+        return true;
+    }
+    if (geo.c_in % kTile) {
+        return true;
+    }
+    if (geo.tiled || geo.host_upload != HostUpload::L1Shards) {
+        return true;
+    }
+    if (geo.elem_bytes != 2 || geo.tile_bytes != 2048) {
+        return true;
+    }
+    if (geo.fp32_dest_acc_en) {
+        return true;
+    }
+    return geo.m() % kTile != 0;
+}
+
+std::optional<Plan> choose_ksplit_plan(const Geometry& geo, i64 grid_x, i64 grid_y, i64 budget, i64 l1_alignment) {
+    const i64 m_b = kKsplitUnitTileRows;
+    const i64 units = ceil_div(geo.m_t(), m_b);
+    const i64 dest = dest_tiles(geo.fp32_dest_acc_en);
+    std::optional<std::pair<std::tuple<double, double, i64>, Plan>> best;
+    for (i64 gk = 2; gk <= kKsplitMaxGroups; ++gk) {
+        // k_groups_of
+        if (!(geo.c_in_t() % gk == 0 && geo.n_t() % gk == 0 && 2 * (geo.n_t() / gk) <= dest)) {
+            continue;
+        }
+        if (gk > grid_y) {
+            continue;
+        }
+        std::set<i64> seen;
+        for (i64 u = 1; u <= units; ++u) {
+            const i64 q = u * kCompute;
+            const i64 g_m = ceil_div(units, q);
+            if (seen.count(g_m) || g_m > grid_x) {
+                continue;
+            }
+            seen.insert(g_m);
+            // slice_geometry: C_in / g_k channels a stick at the shard's aligned pitch, q row-pairs of sticks a shard
+            Geometry sgeo = geo;
+            sgeo.c_in = geo.c_in / gk;
+            const i64 pitch = ceil_div(sgeo.c_in * geo.elem_bytes, l1_alignment) * l1_alignment;
+            const i64 rows = q * m_b * kTile;
+            sgeo.in_pitch = pitch;
+            sgeo.in_shard_rows = rows;
+            sgeo.in_shard_bytes = rows * pitch;
+            sgeo.in_shards_by_plan = true;
+            Plan plan = base_plan(sgeo, g_m, gk, q, m_b, false, true, grid_x);
+            plan.kind = PlanKind::Ksplit;
+            plan.g_k = gk;
+            plan.full = geo;
+            if (!plan.wmc()) {
+                continue;
+            }
+            if (plan.weight_entries() * sgeo.tile_bytes > kRingCap) {
+                continue;
+            }
+            if (std::max({plan.send_entries(), plan.band_entries(), plan.out_entries()}) * sgeo.tile_bytes > kRingCap) {
+                continue;
+            }
+            if (plan.footprint_bytes() > budget) {
+                continue;
+            }
+            const auto [limit, chain] = plan.rank();
+            const std::tuple<double, double, i64> key{limit, chain, plan.clusters()};
+            if (!best || key < best->first) {
+                best = std::make_pair(key, plan);
+            }
+        }
+    }
+    if (!best) {
+        return std::nullopt;
+    }
+    return best->second;
+}
+
+std::optional<Plan> ksplit_choice(const Geometry& geo, const std::optional<Plan>& theirs, const PlanInputs& inputs) {
+    if (ksplit_reason(geo) || !inputs.weight_bf16 || !inputs.output_free) {
+        return std::nullopt;
+    }
+    auto plan = choose_ksplit_plan(geo, inputs.grid_x, inputs.grid_y, inputs.host_l1_budget, inputs.l1_alignment);
+    if (!plan) {
+        return std::nullopt;
+    }
+    if (!theirs) {
+        return plan;
+    }
+    const std::pair<double, double> base = theirs->kind == PlanKind::NeoChannels ? theirs->rank() : op_rank(*theirs);
+    const auto [limit, chain] = plan->rank();
+    if (std::make_pair(limit + kKsplitFixedTiles, chain) < base) {
+        return plan;
+    }
+    return std::nullopt;
+}
+
+// --- PLANES ---
+
+bool planes_reason(const Geometry& geo) {
+    if (geo.dh != 1 || geo.dw != 1) {
+        return true;
+    }
+    if (geo.c_in % kTile) {
+        return true;
+    }
+    if (geo.tiled || geo.host_upload != HostUpload::L1Shards) {
+        return true;
+    }
+    if (geo.elem_bytes != 2 || geo.in_pitch != geo.stick_bytes()) {
+        return true;
+    }
+    if (geo.n != 1) {
+        for (i64 r = 0; r < std::min(geo.kh, geo.sh); ++r) {
+            if ((geo.kh - 1 - r) / geo.sh) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+std::optional<Plan> choose_planes_plan(const Geometry& geo, i64 grid_x, i64 grid_y, i64 budget) {
+    const i64 m_b = kPlanesUnitTileRows;
+    const i64 units = ceil_div(geo.m_t(), m_b);
+    std::optional<std::pair<std::tuple<double, double, i64>, Plan>> best;
+    std::set<std::pair<i64, i64>> seen;
+    for (i64 g_n = 1; g_n <= geo.n_t(); ++g_n) {
+        if (geo.n_t() % g_n) {
+            continue;
+        }
+        for (i64 u = 1; u <= units; ++u) {
+            const i64 q = u * kCompute;
+            i64 g_m = ceil_div(units, q);
+            const i64 rows = ceil_div(g_m, grid_x);
+            if (g_n * rows > grid_y) {
+                continue;
+            }
+            g_m = g_n > 1 ? rows * ceil_div(g_m, rows) : (g_m <= grid_x ? g_m : rows * grid_x);
+            if (!seen.insert({g_n, g_m}).second) {
+                continue;
+            }
+            Plan plan = base_plan(geo, g_m, g_n, q, m_b, true, true, grid_x);
+            plan.kind = PlanKind::Planes;
+            // plane_geometry: the plan's plane shard as its input shard
+            const i64 shard = plan.shard_sticks();
+            plan.geo.in_shard_rows = shard;
+            plan.geo.in_shard_bytes = shard * geo.in_pitch;
+            plan.geo.in_shards_by_plan = true;
+            if (!plan.wmc()) {
+                continue;
+            }
+            if (plan.kw_hi()) {
+                continue;
+            }
+            if (plan.out_entries() * geo.tile_bytes > kRingCap) {
+                continue;
+            }
+            if (plan.footprint_bytes() > budget) {
+                continue;
+            }
+            const auto [limit, chain] = plan.rank();
+            const std::tuple<double, double, i64> key{limit, chain, plan.clusters()};
+            if (!best || key < best->first) {
+                best = std::make_pair(key, plan);
+            }
+        }
+    }
+    if (!best) {
+        return std::nullopt;
+    }
+    return best->second;
+}
+
+std::optional<Plan> planes_choice(const Geometry& geo, const std::optional<Plan>& theirs, const PlanInputs& inputs) {
+    if (planes_reason(geo) || !inputs.weight_bf16 || !inputs.out_dram) {
+        return std::nullopt;
+    }
+    auto plan = choose_planes_plan(geo, inputs.grid_x, inputs.grid_y, inputs.host_l1_budget);
+    if (!plan) {
+        return std::nullopt;
+    }
+    if (!theirs) {
+        return plan;
+    }
+    if (plan->rank() < op_rank(*theirs)) {
+        return plan;
+    }
+    return std::nullopt;
+}
+
+// --- PADGRID ---
+
+bool padgrid_reason(const Geometry& geo) {
+    if (geo.sh != 1 || geo.sw != 1 || geo.dh != 1 || geo.dw != 1) {
+        return true;
+    }
+    if (geo.taps() < 2) {
+        return true;
+    }
+    if (geo.c_in % kTile) {
+        return true;
+    }
+    if (geo.tiled || geo.source != Source::Shard || geo.host_upload != HostUpload::None) {
+        return true;
+    }
+    if (geo.in_pitch != geo.stick_bytes()) {
+        return true;
+    }
+    return geo.h_out != geo.h + geo.pt + geo.pb - geo.kh + 1;
+}
+
+i64 padded_pitch(const Geometry& geo) {
+    const i64 need = geo.pl + geo.w + geo.pr;
+    const i64 step = kTile / std::gcd(geo.h_out, kTile);
+    return ceil_div(need, step) * step;
+}
+
+std::optional<Plan> choose_padgrid_plan(const Geometry& geo, i64 num_clusters, i64 budget, i64 grid_x) {
+    const i64 wp = padded_pitch(geo);
+    Plan probe = base_plan(geo, 1, 1, 1, 2, false, true, grid_x);
+    probe.kind = PlanKind::Pad;
+    probe.wp = wp;
+    probe.grid_cores = num_clusters;
+    const i64 r_m = probe.num_rounds();
+    std::optional<std::pair<std::tuple<double, i64, i64>, Plan>> best;
+    for (i64 g_n = 1; g_n <= geo.n_t(); ++g_n) {
+        if (geo.n_t() % g_n || g_n > num_clusters) {
+            continue;
+        }
+        const i64 n_b = geo.n_t() / g_n;
+        if (geo.k_t() * n_b * geo.tile_bytes > kRingCap) {
+            continue;
+        }
+        std::vector<std::tuple<i64, i64, i64>> cuts;  // (g_m, rounds_per_group, group_rows)
+        for (i64 g = 1; g <= num_clusters / g_n; ++g) {
+            const i64 rpg = ceil_div(r_m, g);
+            const std::tuple<i64, i64, i64> cut{ceil_div(r_m, rpg), rpg, 0};
+            if (std::find(cuts.begin(), cuts.end(), cut) == cuts.end()) {
+                cuts.push_back(cut);
+            }
+        }
+        const i64 img_t = probe.img_out() / kTile;
+        for (i64 i = 1; i <= geo.n; ++i) {
+            const i64 rows = i * img_t;
+            const i64 g_m = ceil_div(geo.n, i);
+            if (rows % (kCompute * 2) && g_m * g_n <= num_clusters) {
+                cuts.emplace_back(g_m, ceil_div(rows, kCompute * 2), rows);
+            }
+        }
+        for (const auto& [g_m, rpg, rows] : cuts) {
+            Plan plan = base_plan(geo, g_m, g_n, rpg, 2, false, true, grid_x);
+            plan.kind = PlanKind::Pad;
+            plan.wp = wp;
+            plan.grid_cores = num_clusters;
+            plan.group_rows_pad = rows;
+            if (!plan.wmc()) {
+                continue;
+            }
+            if (plan.band_bytes() > kRingCap) {
+                continue;
+            }
+            if (plan.footprint_bytes() > budget) {
+                continue;
+            }
+            const std::tuple<double, i64, i64> key{plan.limit(), plan.clusters(), -n_b};
+            if (!best || key < best->first) {
+                best = std::make_pair(key, plan);
+            }
+        }
+    }
+    if (!best) {
+        return std::nullopt;
+    }
+    // STAIR is layered on the plan the rule chose by the slots' terms, where it gives the busiest NEO fewer tiles.
+    Plan chosen = best->second;
+    if (chosen.stair_better()) {
+        chosen.stair = true;
+    }
+    return chosen;
+}
+
+double op_land_pad(const Plan& plan) {
+    const Geometry& g = plan.geo;
+    const i64 lanes = plan.rounds_per_group * plan.C() * plan.m_b;
+    const double gather =
+        g.taps_regime ? static_cast<double>(lanes) * g.window_tiles() : static_cast<double>(lanes * g.k_t());
+    const double band =
+        g.unband() ? 0.0 : static_cast<double>(plan.band_sticks() * g.in_pitch) / static_cast<double>(g.tile_bytes);
+    const i64 out = plan.out_dram ? 0 : plan.out_shard_rows() / kTile * g.n_t();
+    return (band + gather + static_cast<double>(g.k_t() * plan.n_b()) +
+            static_cast<double>(g.has_bias ? plan.n_b() : 0) + static_cast<double>(out)) *
+           kWCopy;
+}
+
+std::optional<Plan> padgrid_choice(
+    const Geometry& geo, const std::optional<Plan>& theirs, i64 num_clusters, i64 budget, i64 grid_x) {
+    if (padgrid_reason(geo)) {
+        return std::nullopt;
+    }
+    auto plan = choose_padgrid_plan(geo, num_clusters, budget, grid_x);
+    if (!plan) {
+        return std::nullopt;
+    }
+    if (!theirs) {
+        return plan;
+    }
+    // The rule's decision is the slots' form's (STAIR only makes PADGRID faster).
+    Plan slots = *plan;
+    slots.stair = false;
+    if (slots.limit() + kPadgridFixedTiles < std::max(theirs->unit_limit(), op_land_pad(*theirs))) {
+        return plan;
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------------------------------------------
+// plan_of, unpinned
+// ---------------------------------------------------------------------------------------------------------------
+
+PlanChoice plan_of(const PlanInputs& inputs) {
+    const auto& geos = inputs.geos;
+    const i64 num_clusters = inputs.grid_x * inputs.grid_y;
+
+    // A weight that comes back prepared: its rows say which form laid it out.
+    std::optional<bool> taps;
+    if (inputs.weight_rows) {
+        const Geometry& geo = geos.front();
+        const i64 rows = *inputs.weight_rows;
+        const i64 own = geo.k_t() * kTile;
+        const i64 tap_rows = geo.taps() * geo.c_in_t() * kTile;
+        if (rows == own && own == tap_rows) {
+            taps = std::nullopt;
+        } else if (rows == tap_rows) {
+            taps = true;
+        } else if (rows == own) {
+            taps = false;
+        } else {
+            return {std::nullopt, "the prepared weight's rows are not this call's window"};
+        }
+    }
+
+    auto budget_of = [&](const Geometry& geo) {
+        return geo.host_upload == HostUpload::L1Shards ? inputs.host_l1_budget : inputs.l1_budget;
+    };
+    auto plan_for = [&](const Geometry& geo) -> BaseResult {
+        const i64 budget = budget_of(geo);
+        BaseResult result = choose_plan(geo, num_clusters, budget, inputs.out_dram, true, inputs.grid_x, taps);
+        if (result.plan) {
+            return result;
+        }
+        // A matrix product whose input the caller did not shard in L1: the output's placement is the op's choice.
+        const bool matmul_off_l1 =
+            (geo.source != Source::Shard || geo.host_upload != HostUpload::None) && inputs.is_matmul;
+        if (inputs.out_dram || !matmul_off_l1) {
+            return result;
+        }
+        return choose_plan(geo, num_clusters, budget, true, true, inputs.grid_x, taps);
+    };
+
+    // host_upload_of: the place whose plan has the smaller unit_limit, the L1 shards on a tie.
+    std::optional<Plan> theirs;
+    std::string refusal;
+    for (const auto& geo : geos) {
+        BaseResult result = plan_for(geo);
+        if (!result.plan) {
+            refusal = result.refusal;
+            continue;
+        }
+        if (!theirs || result.plan->unit_limit() < theirs->unit_limit()) {
+            theirs = result.plan;
+        }
+    }
+
+    if (!inputs.out_dram && (!theirs || !theirs->out_dram)) {
+        const Geometry* place = &geos.front();
+        if (theirs) {
+            for (const auto& geo : geos) {
+                if (geo.host_upload == theirs->geo.host_upload) {
+                    place = &geo;
+                    break;
+                }
+            }
+        }
+        auto neo_channels = neo_channels_choice(*place, theirs, num_clusters, budget_of(*place), inputs.grid_x);
+        if (inputs.host) {
+            auto ks = ksplit_choice(geos.front(), neo_channels ? neo_channels : theirs, inputs);
+            if (ks) {
+                return {ks, ""};
+            }
+        }
+        if (neo_channels) {
+            return {neo_channels, ""};
+        }
+    }
+    if (inputs.host && inputs.out_dram) {
+        auto planes = planes_choice(geos.front(), theirs, inputs);
+        if (planes) {
+            return {planes, ""};
+        }
+    }
+    if (!inputs.host && !inputs.out_dram) {
+        auto pad = padgrid_choice(geos.front(), theirs, num_clusters, inputs.l1_budget, inputs.grid_x);
+        if (pad) {
+            return {pad, ""};
+        }
+    }
+    if (!theirs) {
+        return {std::nullopt, refusal};
+    }
+    return {theirs, ""};
+}
+
+}  // namespace ttnn::operations::experimental::quasar::conv2d_codegen
