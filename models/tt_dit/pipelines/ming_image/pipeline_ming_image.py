@@ -185,7 +185,9 @@ class MingImagePipeline:
         q = ttnn.reshape(q, [1, q.shape[-2], q.shape[-1]])
         cond = self.connector.forward(q)
         cap_feats = tensor_utils.to_torch(cond).float().reshape(1, -1, cond.shape[-1])
-        cap_feats_2 = tensor_utils.to_torch(out.directvlm).float().reshape(1, out.text_len, -1)
+        # padded to a fixed row count on device (no recompile for a new prompt length); the text rows are sliced here
+        dv = tensor_utils.to_torch(out.directvlm_padded)
+        cap_feats_2 = dv.reshape(-1, dv.shape[-1])[: out.text_len].float().reshape(1, out.text_len, -1)
         return cap_feats, cap_feats_2
 
     def denoise_step(

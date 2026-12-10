@@ -43,6 +43,10 @@ PROMPT = (
     'A minimalist e-commerce hero image of a matte white ceramic coffee mug on a pale oak table, soft morning light '
     'from the left, the headline "Slow Mornings" in clean sans-serif type above the mug.'
 )
+PROMPT_2 = (
+    "A modern mobile app login screen for a travel company, teal and coral palette, a mountain illustration at the "
+    'top, email and password fields, and a rounded "Sign in" button.'
+)
 WIDTH = HEIGHT = 2048
 STEPS = 12
 SEED = 0
@@ -111,6 +115,13 @@ def test_ming_image_performance(mesh_device: ttnn.MeshDevice) -> None:
     _perf("connector", conn_s)
     enc_s, (cap_feats, cap_feats_2) = _timed(lambda: pipe.encode_prompt(PROMPT), sync)
     _perf("encode_prompt", enc_s)
+    # the second spec prompt (another length) right after: its first encode shows any recompilation
+    t = time.time()
+    pipe.encode_prompt(PROMPT_2)
+    sync()
+    _perf("encode_prompt_new_length_first", time.time() - t)
+    enc2_s, _ = _timed(lambda: pipe.encode_prompt(PROMPT_2), sync)
+    _perf("encode_prompt_new_length_warm", enc2_s)
 
     latent_h, latent_w = pipe.latent_size(WIDTH, HEIGHT)
     geometry = dit.prepare_geometry(latent_h=latent_h, latent_w=latent_w, text_len=cap_feats_2.shape[1])

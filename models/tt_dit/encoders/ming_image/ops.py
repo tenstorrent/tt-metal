@@ -10,8 +10,9 @@
 - `MingMoeGate`: the MultiRouter gate (text gate, image gate for the query tokens) with sigmoid scores,
   a selection-only expert bias, group-limited top-k and renormalized, scaled weights. Selection runs in
   fp32 like the reference.
-- `MingSparseExperts`: routed SwiGLU experts sharded over the mesh, each expert run only on the tokens
-  routed to it, plus the shared expert.
+- `MingSparseExperts`: routed SwiGLU experts sharded over the mesh plus the shared expert; either each expert run
+  only on the tokens routed to it (host-built plan), or every local expert on every token combined on device
+  (`forward_dense`, no host round trip; bit-identical results).
 """
 
 from __future__ import annotations
@@ -331,9 +332,23 @@ class MingSparseExperts:
             tt = tensor_utils.from_torch(stacked, device=mesh_device, dtype=weights_dtype, mesh_axes=[0, 1, None, None])
             return ttnn.reshape(tt, (w.shape[2], w.shape[1]))  # per device [in, out]
 
-        self.gate_proj = [slot_weight(gate_proj, j) for j in range(self.experts_per_device)]
-        self.up_proj = [slot_weight(up_proj, j) for j in range(self.experts_per_device)]
+        def slot_weights_cat(w: torch.Tensor) -> ttnn.Tensor:
+            # per device [in, epd * out]: the device's experts side by side, slot-major
+            epd = self.experts_per_device
+            stacked = w.reshape(self.num_devices, epd, w.shape[1], w.shape[2]).permute(0, 3, 1, 2)  # [D, in, epd, out]
+            stacked = stacked.reshape(mesh_rows, mesh_cols, w.shape[2], epd * w.shape[1])
+            tt = tensor_utils.from_torch(stacked, device=mesh_device, dtype=weights_dtype, mesh_axes=[0, 1, None, None])
+            return ttnn.reshape(tt, (w.shape[2], epd * w.shape[1]))
+
+        # gate and up of the device's experts in one weight each (columns j * I .. (j + 1) * I are slot j)
+        self.gate_proj_cat = slot_weights_cat(gate_proj)
+        self.up_proj_cat = slot_weights_cat(up_proj)
         self.down_proj = [slot_weight(down_proj, j) for j in range(self.experts_per_device)]
+
+        # device routing: for column c = j * top_k + k of the repeated top-k indices, the expert of slot j on
+        # this device (set by `device_routing_ids` once top_k is known)
+        self._routing_ids: dict[int, ttnn.Tensor] = {}
+        self._combine_consts: dict[tuple[int, int], tuple[ttnn.Tensor, ttnn.Tensor]] = {}
 
         self.shared = None
         if shared_gate_proj is not None:
@@ -413,12 +428,15 @@ class MingSparseExperts:
         gathered = ttnn.embedding(rows_idx, table, layout=ttnn.TILE_LAYOUT)  # [1, P, H]
         gathered = ttnn.reshape(gathered, (1, 1, total_rows, hidden))
 
+        inter = self.intermediate_size
         outputs = []
         for j, (rows, offset) in enumerate(zip(plan.rows, plan.offsets)):
             if rows == 0:
                 continue
             xj = ttnn.slice(gathered, [0, 0, offset, 0], [1, 1, offset + rows, hidden])
-            outputs.append(self._swiglu(xj, self.gate_proj[j], self.up_proj[j], self.down_proj[j]))
+            gate = ttnn.slice(self.gate_proj_cat, [0, j * inter], [hidden, (j + 1) * inter])
+            up = ttnn.slice(self.up_proj_cat, [0, j * inter], [hidden, (j + 1) * inter])
+            outputs.append(self._swiglu(xj, gate, up, self.down_proj[j]))
         y = outputs[0] if len(outputs) == 1 else ttnn.concat(outputs, dim=2)
         if y.shape[2] < total_rows:  # only when no token is routed anywhere
             y = ttnn.pad(y, [(0, 0), (0, 0), (0, total_rows - y.shape[2]), (0, 0)], 0.0)
@@ -439,6 +457,87 @@ class MingSparseExperts:
     def forward(self, x: ttnn.Tensor, plan: MingExpertPlan) -> ttnn.Tensor:
         """Routed experts + shared expert, x [1, 1, S, H] replicated → [1, 1, S, H] replicated."""
         out = self.forward_routed(x, plan)
+        if self.shared is not None:
+            out = ttnn.add(out, self._swiglu(x, *self.shared))
+        return out
+
+    # ---- routing on device: every local expert on every row, combined by the routing weights ----
+    #
+    # Same arithmetic per real token as the host plan: each expert's SwiGLU of the token's row (row-independent
+    # matmuls), and the combine as one fp32 matmul whose K runs over the local slots in order, with exactly one
+    # (token, slot) term per K tile per token. The host plan's combine matrix is [S, P] with the token's weight at
+    # its gathered row; here it is [S, epd * S] with the weight at row j * S + s. The zero terms add nothing, so
+    # the sums (and the expert choice of later layers) are unchanged, without reading the routing back.
+
+    def _device_routing_ids(self, top_k: int) -> ttnn.Tensor:
+        """Per device [1, 1, 1, epd * top_k] fp32: entry j * top_k + k is the expert held in slot j."""
+        if top_k not in self._routing_ids:
+            epd = self.experts_per_device
+            mesh_rows, mesh_cols = self.mesh_shape
+            ids = torch.arange(self.num_devices).reshape(-1, 1) * epd + torch.arange(epd).reshape(1, -1)  # [D, epd]
+            ids = ids.repeat_interleave(top_k, dim=1).float().reshape(mesh_rows, mesh_cols, 1, epd * top_k)
+            self._routing_ids[top_k] = tensor_utils.from_torch(
+                ids, device=self.mesh_device, dtype=ttnn.float32, mesh_axes=[0, 1, None, None]
+            )
+        return self._routing_ids[top_k]
+
+    def _combine_constants(self, seq_len: int, top_k: int) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """(spread [epd * top_k, epd * S], eye [S, epd * S]) fp32 0/1 constants, replicated."""
+        key = (seq_len, top_k)
+        if key not in self._combine_consts:
+            epd = self.experts_per_device
+            spread = torch.zeros(epd * top_k, epd * seq_len)
+            for j in range(epd):
+                spread[j * top_k : (j + 1) * top_k, j * seq_len : (j + 1) * seq_len] = 1.0
+            eye = torch.eye(seq_len).repeat(1, epd)
+            self._combine_consts[key] = tuple(
+                tensor_utils.from_torch(t.reshape(1, 1, *t.shape), device=self.mesh_device, dtype=ttnn.float32)
+                for t in (spread, eye)
+            )
+        return self._combine_consts[key]
+
+    def device_combine(self, weights: ttnn.Tensor, indices: ttnn.Tensor) -> ttnn.Tensor:
+        """Routing weights / expert ids [1, 1, S, top_k] (any int or float dtype) → per device combine matrix
+        [1, 1, S, epd * S] fp32: entry (s, j * S + s) is token s's weight for this device's slot-j expert, or 0."""
+        seq_len, top_k = weights.shape[2], weights.shape[3]
+        epd = self.experts_per_device
+        cfg = self.compute_kernel_config
+        if indices.dtype != ttnn.float32:
+            indices = ttnn.typecast(indices, ttnn.float32)
+        if weights.dtype != ttnn.float32:
+            weights = ttnn.typecast(weights, ttnn.float32)
+        idx_rep = ttnn.repeat(indices, ttnn.Shape([1, 1, 1, epd]))  # [S, epd * top_k]: column j * top_k + k = idx[k]
+        w_rep = ttnn.repeat(weights, ttnn.Shape([1, 1, 1, epd]))
+        hits = ttnn.eq(idx_rep, self._device_routing_ids(top_k))
+        selected = ttnn.mul(hits, w_rep)  # the weight where slot j's expert is the token's k-th choice
+        spread, eye = self._combine_constants(seq_len, top_k)
+        per_slot = ttnn.matmul(selected, spread, dtype=ttnn.float32, compute_kernel_config=cfg)  # [S, epd * S]
+        return ttnn.mul(per_slot, eye)
+
+    def forward_routed_dense(self, x: ttnn.Tensor, combine: ttnn.Tensor) -> ttnn.Tensor:
+        """Routed-expert sum with a `device_combine` matrix; x [1, 1, S, H] replicated → [1, 1, S, H] replicated."""
+        cfg = self.compute_kernel_config
+        inter = self.intermediate_size
+        g = ttnn.linear(x, self.gate_proj_cat, compute_kernel_config=cfg)  # [S, epd * I]
+        u = ttnn.linear(x, self.up_proj_cat, compute_kernel_config=cfg)
+        h = ttnn.mul(ttnn.silu(g), u)
+        seq_len = x.shape[2]
+        ys = []
+        for j in range(self.experts_per_device):
+            hj = ttnn.slice(h, [0, 0, 0, j * inter], [1, 1, seq_len, (j + 1) * inter])
+            ys.append(ttnn.linear(hj, self.down_proj[j], compute_kernel_config=cfg))
+        y = ttnn.typecast(ttnn.concat(ys, dim=2), ttnn.float32)  # [1, 1, epd * S, H]
+        partial = ttnn.matmul(combine, y, dtype=ttnn.float32, compute_kernel_config=cfg)
+        partial = ttnn.typecast(partial, ttnn.bfloat16)
+        for axis in (1, 0):
+            partial = self.ccl_manager.reduce_scatter(partial, dim=3, mesh_axis=axis)
+        for axis in (0, 1):
+            partial = self.ccl_manager.all_gather(partial, dim=3, mesh_axis=axis, use_hyperparams=False)
+        return partial
+
+    def forward_dense(self, x: ttnn.Tensor, weights: ttnn.Tensor, indices: ttnn.Tensor) -> ttnn.Tensor:
+        """Routed experts (routing given on device) + shared expert; no host round trip."""
+        out = self.forward_routed_dense(x, self.device_combine(weights, indices))
         if self.shared is not None:
             out = ttnn.add(out, self._swiglu(x, *self.shared))
         return out
