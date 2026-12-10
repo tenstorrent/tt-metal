@@ -56,8 +56,10 @@ def _compute_config(mesh):
 
 
 def _mcast_1d_config(**kwargs):
-    # The Quasar matmul copy takes its own program config type. It is bound only on the C++ module:
-    # ttnn.experimental.quasar gets the ops, not the classes.
+    # Quasar's matmul copy has its own config class. It is bound in C++ but not re-exported to
+    # ttnn.experimental.quasar (only ops are, so ttnn.experimental.quasar.linear exists but
+    # ttnn.experimental.quasar.MatmulMultiCoreReuseMultiCast1DProgramConfig doesn't), so we get it
+    # from ttnn._ttnn like other Quasar tests do.
     module = ttnn._ttnn.operations.experimental.quasar if U.is_quasar() else ttnn
     return module.MatmulMultiCoreReuseMultiCast1DProgramConfig(**kwargs)
 
