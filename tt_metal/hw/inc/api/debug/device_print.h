@@ -1671,7 +1671,8 @@ DEVICE_PRINT_ALWAYS_INLINE uint32_t wait_for_space(
                     if (stalled) {
                         WAYPOINT("DPD");
                     }
-                    write_position = device_print_buffer->aux.wpos = 0;
+                    device_print_buffer->aux.wpos = 0;
+                    write_position = 0;
                     wrap = false;
                     stalled = false;
                     continue;
@@ -1896,6 +1897,20 @@ constexpr bool wide_values_aligned() {
 inline constexpr uint32_t count_form = 15;
 
 extern "C" {
+#if defined(__clang__)
+// Clang mangles the name of a static function despite its C language linkage.
+using DevicePrintMessageFunction = std::uintptr_t(
+    std::uintptr_t,
+    std::uintptr_t,
+    std::uintptr_t,
+    std::uintptr_t,
+    std::uintptr_t,
+    std::uintptr_t,
+    std::uintptr_t,
+    std::uintptr_t,
+    ...);
+static DevicePrintMessageFunction device_print_message asm("device_print_message");
+#endif
 static DEVICE_PRINT_LIBRARY_FUNCTION DEVICE_PRINT_NO_LOOP_SPLIT std::uintptr_t device_print_message(
     std::uintptr_t info_address_and_words,
     std::uintptr_t w0,
@@ -1974,16 +1989,18 @@ static DEVICE_PRINT_LIBRARY_FUNCTION DEVICE_PRINT_NO_LOOP_SPLIT std::uintptr_t d
 }
 }
 
-// The declaration that call sites use (see above). GCC warns about an alias of a different type.
-#if !defined(__clang__)
+// The variadic declaration deliberately aliases the fixed-register entry point.
 #pragma GCC diagnostic push
+#if defined(__clang__)
+#if __has_warning("-Wattribute-alias")
+#pragma GCC diagnostic ignored "-Wattribute-alias"
+#endif
+#else
 #pragma GCC diagnostic ignored "-Wattribute-alias"
 #endif
 static std::uintptr_t print_message(std::uintptr_t info_address_and_words, ...)
     __attribute__((alias("device_print_message"), unused));
-#if !defined(__clang__)
 #pragma GCC diagnostic pop
-#endif
 
 // Publishes the message (moves the write position to `end`, print_message()'s return value) unless the host disabled
 // printing meanwhile (a write position past the data), and releases the lock.
