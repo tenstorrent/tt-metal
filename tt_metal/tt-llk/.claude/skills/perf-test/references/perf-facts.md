@@ -111,6 +111,10 @@ comparison.
   section-done traffic.
 - Compare like with like: architecture, build kind, `loop_factor`, marker,
   schema version, and report kind.
+- Paired families use one `loop_factor`, so per-tile `TILE_LOOP` amortizes the
+  loop's fixed cost alike: 32 for `perf_reduce` and `perf_reduce_quasar`
+  (`PERF_LOOP_FACTOR` in `helpers/reduce_perf_matrix.py`). Changing a module's
+  value moves every published number and needs a baseline re-pin.
 - A comparison with few or no matched points is inconclusive
   (`perf-regression-check`, "Interpreting results").
 

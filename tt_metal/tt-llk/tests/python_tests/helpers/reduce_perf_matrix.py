@@ -15,6 +15,9 @@ from .format_config import DataFormat, InputOutputFormat
 from .llk_params import DestAccumulation, MathFidelity, ReduceDimension, ReducePool
 
 PERF_TILE_COUNT = 16
+# One loop_factor on every architecture, so per-tile TILE_LOOP numbers amortize the
+# loop's fixed cost alike and the WH/BH and Quasar rows compare directly.
+PERF_LOOP_FACTOR = 32
 
 CORE_FORMATS = [
     InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),

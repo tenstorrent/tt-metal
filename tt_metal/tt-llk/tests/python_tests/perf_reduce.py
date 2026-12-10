@@ -12,6 +12,7 @@ from helpers.reduce_perf_matrix import (
     CORE_FORMATS,
     CORE_REDUCE_DIMS,
     CORE_TILE_DIMENSIONS,
+    PERF_LOOP_FACTOR,
     PERF_POOL_TYPES,
     PERF_TILE_COUNT,
     SCALAR_REPRESENTATIVE,
@@ -27,7 +28,6 @@ from test_reduce import (
     reduce_dest_acc_modes,
 )
 
-PERF_LOOP_FACTOR = 64
 CORE_TILE_DIMENSION_LISTS = [list(td) for td in CORE_TILE_DIMENSIONS]
 PERF_TILE_DIMENSIONS = CORE_TILE_DIMENSION_LISTS + [
     list(td) for td in WHBH_EXTENSION_TILE_DIMENSIONS
@@ -35,7 +35,8 @@ PERF_TILE_DIMENSIONS = CORE_TILE_DIMENSION_LISTS + [
 
 
 def perf_dest_acc_modes(formats):
-    # Float32 -> Float16_b also runs with a 16-bit Dest on WH/BH; that row pairs with Quasar.
+    # WH/BH-only: Float32 -> Float16_b also runs with a 16-bit Dest. Quasar needs
+    # dest_acc=Yes for 32-bit input, so only the Yes row pairs with Quasar.
     if (
         formats.input_format == DataFormat.Float32
         and formats.output_format == DataFormat.Float16_b
