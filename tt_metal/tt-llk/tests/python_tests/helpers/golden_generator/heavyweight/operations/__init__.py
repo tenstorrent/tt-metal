@@ -24,7 +24,7 @@ from .arch import (
     profile_for,
 )
 from .chain import Chain, Dest, In, Out, Reg, Registers, Slot, StageRecord, Step
-from .golden import FoldLayout, Golden, OpConfig
+from .golden import FoldLayout, Golden, OpConfig, PackEffects
 from .pipelines.datacopy import DataCopyGolden
 from .pipelines.eltwise import EltwiseBinaryGolden
 from .pipelines.matmul import MatmulGolden, MatmulLayout
@@ -50,6 +50,7 @@ __all__ = [
     "MatmulLayout",
     "OpConfig",
     "Out",
+    "PackEffects",
     "Reg",
     "Registers",
     "ReuseDestLayout",

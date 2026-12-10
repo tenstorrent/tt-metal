@@ -257,7 +257,7 @@ class MatmulGolden(Golden):
                 f"{values.numel()} datums where {TILE_DATUMS} were expected "
                 f"(geometry {geometry} gives {datums_per_tile(**geometry)}). "
                 f"A partial-face tile is not modelled yet. Multi-tile operands "
-                f"go through rt_dim=, ct_dim= and kt_dim=."
+                f"go through layout=MatmulLayout(...)."
             )
         return values[index]
 

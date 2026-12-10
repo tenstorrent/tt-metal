@@ -15,6 +15,7 @@ from helpers.golden_generator.heavyweight.mismatch import describe_mismatch
 from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
     Op,
+    ReuseDestLayout,
     get_golden,
 )
 from helpers.llk_params import (
@@ -247,8 +248,9 @@ def test_eltwise_binary_reuse_dest_quasar(
             dest_format=infer_unpack_out(
                 formats.input_format, formats.output_format, DestAccumulation.No
             ),
-            inner_dim=inner_dim,
-            output_tiles_in_block=output_tiles_in_block,
+            layout=ReuseDestLayout(
+                inner_dim=inner_dim, output_tiles_in_block=output_tiles_in_block
+            ),
             num_faces=num_faces,
             face_r_dim=face_r_dim,
             # Keep the golden's Dest as it stood before the pack, to show the

@@ -17,6 +17,7 @@ from helpers.device import BootMode
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
+    MatmulLayout,
     Op,
     get_golden,
 )
@@ -870,9 +871,7 @@ def _run_matmul_test(
                     [stimuli_A, stimuli_B],
                     operand_formats,
                     formats.output_format,
-                    rt_dim=rt_dim,
-                    ct_dim=ct_dim,
-                    kt_dim=kt_dim,
+                    layout=MatmulLayout(rt_dim=rt_dim, ct_dim=ct_dim, kt_dim=kt_dim),
                     dest_acc=dest_acc == DestAccumulation.Yes,
                     # A Float32 input does not name its own register family, so
                     # a 16-bit Dest needs the format the harness configured.

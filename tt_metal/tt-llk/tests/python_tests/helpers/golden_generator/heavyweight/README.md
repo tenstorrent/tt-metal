@@ -143,7 +143,9 @@ about the hardware the operation asks the blocks for.
 ### Arguments you will actually use
 
 `run(stimuli, in_formats, out_format, *, dest_acc, dest_format, num_faces,
-face_r_dim, dense_layout, trace, dest_out, **layout_and_pack_effects)`
+face_r_dim, dense_layout, trace, dest_out, layout, pack)`
+
+Every parameter is named, so a misspelt one is a `TypeError`.
 
 | | |
 |---|---|
@@ -152,12 +154,12 @@ face_r_dim, dense_layout, trace, dest_out, **layout_and_pack_effects)`
 | `dense_layout` | Say `True` if the stimuli came from `use_dense_tile_dimensions=True`. The golden cannot tell from a tensor which of the harness's two writers produced it, and guessing wrong computes on data the device never saw. |
 | `trace` | Pass a list; it fills with one `StageRecord` per step. See [when a comparison fails](#when-a-comparison-fails). |
 | `dest_out` | Pass a list; it fills with each output tile's Dest before the pack. |
-| pack effects | `relu_type`, `relu_threshold`, `edge_mask`, `stoch_rnd`. |
+| `layout` | The op's tile grid, an instance of its `LAYOUT` (below). Another op's layout class is a `TypeError`. |
+| `pack` | `PackEffects(relu_type, relu_threshold, edge_mask, stoch_rnd)`. |
 
-The tile grid is the op's own, a frozen dataclass named by its `LAYOUT`. Its
-fields are the keyword arguments `run` takes for the grid:
+The tile grid is the op's own frozen dataclass, named by its `LAYOUT`:
 
-| op | `LAYOUT` | keywords |
+| op | `LAYOUT` | fields |
 |---|---|---|
 | `Op.DataCopy`, `Op.EltwiseBinary` | `FoldLayout` | `num_tiles_per_output` |
 | `Op.EltwiseBinaryReuseDest` | `ReuseDestLayout` | `inner_dim`, `output_tiles_in_block` |
