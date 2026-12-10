@@ -83,6 +83,9 @@ def scene2():
                     ds=d["swim_mean"],
                     dst=d["static_frac"],
                     ast=o["static_frac"],
+                    cd=cd,
+                    ca=ca,
+                    own="-raw.mp4" not in r.get("dense_clip", ""),
                 )
             except (OSError, ValueError, IndexError, KeyError, TypeError):
                 got[a, s] = None
@@ -102,9 +105,15 @@ def scene2():
         ),
         "",
     ]
+    if any(r and r["own"] for r in got.values()):  # rows made by bg2local-1700.sh
+        t[-1:-1] = [
+            "Source: the device job's own mp4 exports, read on blx04 (bg2local-1700.sh), not exports made from the frames",
+            "as in the first scene: the frame packs did not cross the tunnel. Cross-check of what the export changes:",
+            "post/bg2local/ in the task's data folder (first scene, arm E, seed 44) beside the row above.",
+        ]
     for a, lab, what in ARMS2:
         t.append(f"Arm {a}: {what} ({lab})")
-        t.append(f"  {'seed':5} {'ratio_own':9} {'still share stock / arm':22} sheet word")
+        t.append(f"  {'seed':5} {'ratio_own':9} {'still share stock / arm':22} {'kept':5} {'sheet word':10} camera stock / arm")
         for s in SEEDS2:
             r = got[a, s]
             if not r:
@@ -115,7 +124,7 @@ def scene2():
                 (spread is not None and r["ro"] - 1 > 2 * spread) or (r["dst"] >= 0.15 and kept < 0.7)
             )
             t.append(
-                f"  {s:<5} {r['ro']:<9.3f} {r['dst']:.3f} / {r['ast']:.3f}          {'outside' if sheet_out else 'inside'}"
+                f"  {s:<5} {r['ro']:<9.3f} {r['dst']:.3f} / {r['ast']:.3f}          {kept:<5.2f} {'outside' if sheet_out else 'inside':10} {r['cd']:.2f} / {r['ca']:.2f}"
             )
         t.append("")
     return t
