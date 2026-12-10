@@ -77,7 +77,7 @@ Nothing staged on yyz2-d30u08 yet, no ledger entry yet.
 - Next step on wake: as in the 00:42 block above (read out/TOP and out/WARM, report both cells, one reply to
   sulphur's note 5a62a5ea3786809c, obligation o569 receipt, undo and close ledger entry 8836).
 
-## Result, 04:10 EST 12-10 (run 6533, hand-off: done, no_push)
+## Result, 03:46 EST 12-10 (run 6533, hand-off: done, no_push)
 Both cells are read. 2 of 2 device jobs ran on yyz2-d30u08 (4x8), ltx-rt 54bc1bd94258, served ref2va keys. No out of memory
 in either job (0 lines matching out of memory, OOM or bad_alloc in the two run logs; device closed cleanly both times).
 - caseB-top (job TOP-1, 03:16-03:27 EST, pytest 1 passed in 434.8 s): a real request inside the arena caps (362 frames,
