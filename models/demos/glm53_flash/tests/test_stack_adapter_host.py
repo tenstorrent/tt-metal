@@ -86,7 +86,7 @@ from models.demos.glm53_flash.tt.generator_vllm_stack import (
     spec_plan_for,
     trim_page_rows,
 )
-from models.demos.glm53_flash.tt.mm_inputs import IMAGE_TOKEN_ID, MMItem
+from models.demos.glm53_flash.tt.mm_inputs import IMAGE_TOKEN_ID, VIDEO_END_ID, VIDEO_START_ID, MMItem
 from models.demos.glm53_flash.tt.vllm_spec import PLACEHOLDER_TOKEN_ID, accept_greedy_walk, contract_types
 
 VOCAB = 64
@@ -2410,11 +2410,16 @@ def test_multimodal_class_declaration_with_and_without_vllm():
     assert GLM53StackForCausalLM.supports_multimodal is False
     assert plain.__name__ == plain.__qualname__ == "GLM53StackForConditionalGeneration"
     assert plain.get_placeholder_str("image", 0) == "<|begin_of_image|><|image|><|end_of_image|>"
-    with expect_error(ValueError, "Only image"):
-        plain.get_placeholder_str("video", 0)
+    assert plain.get_placeholder_str("video", 0) == "<|begin_of_video|><|video|><|end_of_video|>"
+    with expect_error(ValueError, "Only image or video"):
+        plain.get_placeholder_str("audio", 0)
     # the text class's capabilities, with prefill_next_token_ids always on (the plugin marks an image prompt's
     # intermediate chunks: _mm_plan holds them on the grid, with or without speculation)
-    assert plain.model_capabilities == {**GLM53StackForCausalLM.model_capabilities, "prefill_next_token_ids": True}
+    assert plain.model_capabilities == {
+        **GLM53StackForCausalLM.model_capabilities,
+        "prefill_next_token_ids": True,
+        "supports_chunked_multimodal_input": True,
+    }
     assert plain.decode_input_update_contract == 1 and plain.mm_encoder is None
 
     class SupportsMultiModal:
@@ -2516,9 +2521,10 @@ def test_multimodal_adapter_routes_image_items_to_the_generator(monkeypatch):
     """The plugin's per-row image items (pixel_values / image_grid_thw lists + placeholder ranges) on the multimodal
     class: the item's rows found in the row's prefix, the item encoded ONCE (the second chunk reads the feature cache),
     the chunk's rows handed to the generator -- an image straddling the two scheduler chunks of a 200-token prompt is
-    staged by both; text rows of the same batch and a text-only batch (pixel_values=[None]) take the text path; a
-    video, a missing encoder and a backend without extra rows fail THAT request (the head returns the stop token, the
-    slot stays consistent); the text class still refuses pixels."""
+    staged by both; text rows of the same batch and a text-only batch (pixel_values=[None]) take the text path;
+    inconsistent items (video pixels without their grid), a missing encoder and a backend without extra rows fail THAT
+    request (the head returns the stop token, the slot stays consistent); a video (one item of frame groups) is encoded
+    once and its rows staged in prompt order; the text class still refuses pixels."""
     ad, backend, gen, kv, encoded = _mm_adapter()
     lo, n_img = 112, 32  # grid (1, 8, 16): 128 patches -> 32 image tokens at [112, 144)
     img = _mm_prompt(200, lo, lo + n_img, 9)
@@ -2550,9 +2556,10 @@ def test_multimodal_adapter_routes_image_items_to_the_generator(monkeypatch):
     # failures: the request ends on the stop token, its chunk ran as text (raw image token ids), nothing raised
     one = dict(page_table=_table([_blocks(3, 200)], 1), kv_cache=kv, prompt_lens=[200], start_pos=[0], empty_slots=[3],
                sampling_params=_greedy(1))  # fmt: skip
-    video = dict(pixel_values_videos=[[torch.zeros(256, 4)]], video_grid_thw=[[torch.tensor([[2, 8, 16]])]])
+    bad = dict(pixel_values_videos=[[torch.zeros(256, 4)]], video_grid_thw=[[None]])  # (inconsistent items)
+    enc = ad.mm_encoder
     for setup, args in (
-        (lambda: None, video),
+        (lambda: None, bad),
         (lambda: setattr(ad, "mm_encoder", None), {k: [v[1]] for k, v in kw.items()}),
         (lambda: setattr(backend, "mm_extra_rows", 0), {k: [v[1]] for k, v in kw.items()}),
     ):
@@ -2561,6 +2568,46 @@ def test_multimodal_adapter_routes_image_items_to_the_generator(monkeypatch):
         assert int(ids[0, 0]) == STOP and kv.state[ad._alias[3]][lo] == IMAGE_TOKEN_ID
         ad.release_request(3)
     assert ad.mm_stats["failed"] == 3 and ad._mm_failed == set()
+    # a video: one item of two frame groups (grid (2, 8, 16): 2 x 32 image tokens in its span, a timestamp between),
+    # encoded once, its 64 rows staged in prompt order
+    ad.mm_encoder, backend.mm_extra_rows = enc, _MockStackBackend.mm_extra_rows
+    vid = _prompt(200, 6)
+    vid[100], vid[175] = VIDEO_START_ID, VIDEO_END_ID
+    frames = list(range(102, 134)) + list(range(139, 171))
+    for r in frames:
+        vid[r] = IMAGE_TOKEN_ID
+    vkw = dict(pixel_values_videos=[[torch.zeros(256, 4)]], video_grid_thw=[[torch.tensor([[2, 8, 16]])]],
+               mm_placeholder_offsets=[[100]], mm_placeholder_lengths=[[76]])  # fmt: skip
+    n_enc, n_rows = len(encoded), ad.mm_stats["rows_staged"]
+    ids, _ = ad.prefill_forward(_history([vid]), **vkw, **one)
+    want = list(vid)
+    for j, r in enumerate(frames):
+        want[r] = ("img", 100 + j)
+    assert int(ids[0, 0]) == (vid[-1] + 1) % VOCAB and kv.state[ad._alias[3]] == want
+    assert ad.mm_stats["rows_staged"] - n_rows == 64 and ad.mm_stats["failed"] == 3
+    ad.release_request(3)
+    # the same video cut across two chunks (supports_chunked_multimodal_input: vLLM may end a chunk inside an item):
+    # [0, 128) stages the first 26 rows, [128, 200) the other 38 from the feature cache -- one encoder call in all
+    hits, vkw = ad.mm_stats["cache_hits"], {**vkw, "pixel_values_videos": [[torch.ones(256, 4)]]}  # (a new video)
+    n_st = len(backend.mm_stages)
+    ad.prefill_forward(_history([vid[:128]]), page_table=_table([_blocks(3, 128)], 1), kv_cache=kv, prompt_lens=[128],
+                       start_pos=[0], empty_slots=[3], sampling_params=None, **vkw)  # fmt: skip
+    ids, _ = ad.prefill_forward(_history([vid]), **vkw, **{**one, "start_pos": [128]})
+    assert int(ids[0, 0]) == (vid[-1] + 1) % VOCAB and kv.state[ad._alias[3]] == want
+    assert len(encoded) == n_enc + 2 and ad.mm_stats["cache_hits"] == hits + 1
+    assert [r.shape[0] for _, r in backend.mm_stages[n_st:]] == [26, 38]
+    ad.release_request(3)
+    # ... cut off the grid inside the video with the plugin's next token (vLLM's budget end): [0, 150) runs to the
+    # grid (128) and holds [128, 150) for the next chunk, which resumes at the slot's length -- the same rows
+    vkw, n_st = {**vkw, "pixel_values_videos": [[torch.full((256, 4), 2.0)]]}, len(backend.mm_stages)
+    held, resumes = ad.mm_stats["held"], ad.mm_stats["resumes"]
+    ad.prefill_forward(_history([vid[:150]]), page_table=_table([_blocks(3, 150)], 1), kv_cache=kv, prompt_lens=[150],
+                       start_pos=[0], empty_slots=[3], sampling_params=None, next_token_ids=[vid[150]], **vkw)  # fmt: skip
+    ids, _ = ad.prefill_forward(_history([vid]), **vkw, **{**one, "start_pos": [150]}, next_token_ids=[-1])
+    assert int(ids[0, 0]) == (vid[-1] + 1) % VOCAB and kv.state[ad._alias[3]] == want
+    assert ad.mm_stats["held"] == held + 1 and ad.mm_stats["resumes"] == resumes + 1
+    assert [r.shape[0] for _, r in backend.mm_stages[n_st:]] == [26, 38]
+    ad.release_request(3)
     text_ad, *_ = _adapter()
     with expect_error(NotImplementedError, "text-only"):
         text_ad.prefill_forward(_history([img]), **{k: [v[1]] for k, v in kw.items()}, **one)
@@ -2898,7 +2945,7 @@ def test_image_requests_snapshot_and_attach_under_image_keys(monkeypatch):
     <|image|> id), so an image request's keys are salted with its image items (vLLM's identifier and placeholder
     range: prefix_cache.mm_key). An image prompt snapshots its on-grid chunk ends; its next turn -- the same image,
     whose pixels vLLM strips inside the cached prefix -- is confirmed and attaches with no encoder call; the same text
-    with another image, an item without an identifier and a video are refused. A hit that cannot attach (its entry was
+    with another image, an item without an identifier and an audio item are refused. A hit that cannot attach (its entry was
     evicted after the confirmation) runs from 0 with the image rows from the feature cache, or fails its request (stop
     token, its snapshot dropped) when those features are gone. A prefix that ends before the image keeps its token-id
     key, so a text document's snapshot serves an image question about it. Exact split: an image prompt's last chunk
@@ -2943,7 +2990,7 @@ def test_image_requests_snapshot_and_attach_under_image_keys(monkeypatch):
     assert pc.stats["mm_snapshots"] == 2 and pc.stats["mm_excluded"] == 0 and encoded == [[32]]
     ad.release_request(0)
     # the scheduler's confirmation of the next turn: the same image hits (memoized); another image, an item without an
-    # identifier, a video and the bare token-id key do not
+    # identifier, an audio item and the bare token-id key do not
     a2 = img + _prompt(40, 60)
     calls, mmh = [], pc.mm_hashes
     pc.mm_hashes = lambda *a: calls.append(1) or mmh(*a)  # (the memo: one salted list for both confirmations)
@@ -2951,9 +2998,12 @@ def test_image_requests_snapshot_and_attach_under_image_keys(monkeypatch):
         assert ad.confirm_prefix_cache_hit(a2, [("img-a", lo, n_img, "image")], 256) == 256
     assert len(calls) == 1
     pc.mm_hashes = mmh
-    for bad in ([("img-z", lo, n_img, "image")], [(None, lo, n_img, "image")], [("img-a", lo, n_img, "video")], []):
+    for bad in ([("img-z", lo, n_img, "image")], [(None, lo, n_img, "image")], [("img-a", lo, n_img, "audio")], []):
         assert ad.confirm_prefix_cache_hit(a2, bad, 256) == 0
     assert pc.stats["confirmed_mm"] == 2 and len(pc._mm_memo) == 2
+    # a video item confirms like an image (the keys carry vLLM's identifier, which hashes the item with its modality)
+    assert ad.confirm_prefix_cache_hit(a2, [("img-a", lo, n_img, "video")], 256) == 256
+    assert pc.stats["confirmed_mm"] == 3
     # the next turn, admitted at 256 with the image's pixels stripped: attaches the 256 snapshot, nothing encoded
     row_a2 = _blocks(0, 300)[:4] + _blocks(1, len(a2))[4:]
     n0 = len(backend.state_io)
@@ -3029,11 +3079,11 @@ def test_image_requests_snapshot_and_attach_under_image_keys(monkeypatch):
     assert ad._mask_dead_rows(pos, swap).tolist() == ad._mask_dead_rows(pos, swap).tolist() == [-1] * 4
     _decode(ad, kv, [0, 0, STOP, 0], [-1, -1, len(a4), -1], [[], [], row_a4, []], remap=[0, 1, 3, 2], read=True)
     assert ad.mm_stats["dead_rows"] == 4 and ad._alias[2] == g_dead and ad._dead_g == {g_dead}  # (2 + 2 direct)
-    # a failed image request at a hit whose snapshot is there (a video item after the hit: images only) attaches it and
+    # a failed image request at a hit whose snapshot is there (an inconsistent item after the hit) attaches it and
     # runs its own chunk as text: the slot stays consistent, its decode is an ordinary row
     a7 = img[:128] + _prompt(100, 79)
     kw7 = dict(pixel_values=[[None, None]], image_grid_thw=[[None, None]],
-               pixel_values_videos=[[None, torch.zeros(256, 4)]], video_grid_thw=[[None, torch.tensor([[2, 8, 16]])]],
+               pixel_values_videos=[[None, torch.zeros(256, 4)]], video_grid_thw=[[None, None]],
                mm_placeholder_offsets=[[lo, 160]], mm_placeholder_lengths=[[n_img, 32]],
                mm_identifiers=[["img-a", "vid-1"]])  # fmt: skip
     row_a7 = _blocks(0, 300)[:2] + _blocks(3, len(a7))[2:]
@@ -3101,7 +3151,7 @@ def test_image_requests_snapshot_and_attach_under_image_keys(monkeypatch):
     # runs from 0 as text (the same KV for the document's shared blocks)
     pc.store.evict(pc.store.key(t1, 128))
     kw8 = dict(pixel_values=[[None]], image_grid_thw=[[None]], pixel_values_videos=[[torch.zeros(128, 4)]],
-               video_grid_thw=[[torch.tensor([[1, 8, 16]])]], mm_placeholder_offsets=[[136]],
+               video_grid_thw=[[None]], mm_placeholder_offsets=[[136]],
                mm_placeholder_lengths=[[32]], mm_identifiers=[["vid-2"]])  # fmt: skip
     n0 = len(backend.state_io)
     ids, _ = ad.prefill_forward(_history([i2]), page_table=_table([row1[:2] + _blocks(2, len(i2))[2:]], 1),
@@ -3176,14 +3226,13 @@ def test_image_requests_snapshot_and_attach_under_image_keys(monkeypatch):
     ad.prefill_forward(_history([hp]), page_table=_table([row_h], 1), kv_cache=kv, prompt_lens=[300], start_pos=[200],
                        empty_slots=[2], sampling_params=_greedy(1), **kwh)  # fmt: skip
     assert kv.state[gh] == _ledger(hp, 20, 52) and not set(row_h[:4]) & ad._unwritten
-    # a failed image request (a video: images only) runs as text from 0: its blocks hold text KV under vLLM's image
+    # a failed image request (an inconsistent item) runs as text from 0: its blocks hold text KV under vLLM's image
     # hashes, so they join the unwritten set
     vid = _mm_prompt(256, 20, 52, 85)
     row_v = _blocks(1, 256)
     ids, _ = ad.prefill_forward(_history([vid]), page_table=_table([row_v], 1), kv_cache=kv, prompt_lens=[256],
                                 start_pos=[0], empty_slots=[1], sampling_params=_greedy(1),
-                                pixel_values_videos=[[torch.zeros(256, 4)]],
-                                video_grid_thw=[[torch.tensor([[2, 8, 16]])]])  # fmt: skip
+                                pixel_values_videos=[[torch.zeros(256, 4)]], video_grid_thw=[[None]])  # fmt: skip
     assert int(ids[0, 0]) == STOP and set(row_v[:4]) <= ad._unwritten
     # with GLM53_STACK_PREFIX_CUT: an image prompt's intermediate chunk is held on the grid and snapshots its end (128)
     # under its image key, no cut; its final chunk takes the in-pass cut at 256; the next turn attaches the cut
@@ -3419,13 +3468,20 @@ def test_device_tower_l1_plan_fits_beside_the_stack():
 def test_mm_encoder_selection(monkeypatch):
     """GLM53_STACK_MM_ENCODER: device (the default with a backend) registers the tower's build + warm-up as the
     backend's pre-capture hook and refuses a call before it ran; hf_cpu is the default without one; none disables
-    image input; another value is refused. The device encoder's tower kwargs follow the GLM53_STACK_MM_TOWER_* knobs
+    image input; another value is refused; the host encoder runs a video as one (1, h, w) window per 2-frame group
+    (HF get_video_features). The device encoder's tower kwargs follow the GLM53_STACK_MM_TOWER_* knobs
     (TRACE: its replays, on by default). The multimodal class captures the device encoder's traces after every traced
     warm-up call (never after an untraced one) and releases them at teardown. The encoder (a child with a stub ttnn):
     a call replays only while the mesh holds no more memory per bank and no smaller largest free block than after the
     capture, else eager; the capture runs again only when the memory changed, is skipped without trace room, and a
     failed one is released (eager) -- except one left open, which is raised; TowerTraces.capture ends and releases a
     capture whose forward or end fails."""
+    host, grids = gvs.HostVisionEncoder(Path("/nonexistent")), []
+    host.model = lambda pv, grid_thw: grids.append(grid_thw.tolist()) or SimpleNamespace(
+        pooler_output=torch.zeros(int(pv.shape[0]) // 4, 4)
+    )
+    out = host([MMItem("video", torch.zeros(256, 4), torch.tensor([[2, 8, 16]]))])
+    assert grids == [[[1, 8, 16], [1, 8, 16]]] and tuple(out[0].shape) == (64, 4)
     backend = SimpleNamespace(mesh=object(), pre_capture_hooks=[])
     enc = gvs.make_mm_encoder(Path("/nonexistent"), env={}, backend=backend)
     assert isinstance(enc, gvs.DeviceVisionEncoder) and backend.pre_capture_hooks == [enc.attach]

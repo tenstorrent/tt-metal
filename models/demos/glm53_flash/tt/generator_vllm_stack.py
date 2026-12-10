@@ -65,7 +65,7 @@ ADAPTER_TARGET = "models.demos.glm53_flash.tt.generator_vllm_stack:GLM53StackFor
 MM_ADAPTER_TARGET = "models.demos.glm53_flash.tt.generator_vllm_stack:GLM53StackForConditionalGeneration"
 MM_ENV = "GLM53_STACK_MM"  # "1": the stack's embedding table carries the image rows (mk_head.mm_extra_rows)
 MM_ENCODER_ENV = "GLM53_STACK_MM_ENCODER"  # the multimodal class's image encoder: device (default) | hf_cpu | none
-MM_CACHE_ENV = "GLM53_STACK_MM_CACHE_MB"  # the image feature cache's bound: MB of feature rows (default 256)
+MM_CACHE_ENV = "GLM53_STACK_MM_CACHE_MB"  # the image / video feature cache's bound: MB of feature rows (default 1024)
 MM_ALIAS_CAP = 4096  # vLLM item identifiers remembered as aliases of a content key
 LATENT_DIM = 512  # kv_lora_rank: the latent page row, the only "KV" vLLM accounts for (generator_vllm.LATENT_DIM)
 # GLM53_STACK_BUILD_B (default: max_num_seqs): the device build's width -- the StackBackend, the generator's slots, the
@@ -1450,14 +1450,14 @@ class StackPrefixCache:
         (vllm-tt-plugin MODEL_CAPABILITIES.md ``confirms_prefix_cache_hits``): it reads the store and holds nothing,
         so a request confirmed and then deferred or aborted owes no release; the prefill call that admits it holds
         its entry (``holding``). ``mm_items``: the request's ``(identifier, offset, length, modality)`` per item; an
-        image prompt is looked up under its ``mm_key`` keys, and an item that is not an image or cannot be keyed
-        confirms nothing."""
+        image or video prompt is looked up under its ``mm_key`` keys (vLLM's identifier hashes the item with its
+        modality), and an item of another modality or one that cannot be keyed confirms nothing."""
         if int(num_computed_tokens) <= 0:
             return 0
         items = ()
         if mm_items:
             items = self.mm_key_items(mm_items)
-            if items is None or any(len(m) > 3 and m[3] != "image" for m in mm_items):
+            if items is None or any(len(m) > 3 and m[3] not in ("image", "video") for m in mm_items):
                 return 0
         n_ids, hs = self._prompt_keys(prompt_token_ids)
         if items:
@@ -3586,7 +3586,8 @@ class HostVisionEncoder:
     """The image encoder of ``GLM53StackForConditionalGeneration`` until the stack carries its own tower: HF's
     ``Glm5NextVisionModel`` in fp32 on the host CPU with the checkpoint's ``model.visual.*`` weights (the construction
     of ``reference/hf_multimodal_reference.build_hf_vision``: the features the HF greedy reference consumed) -> per
-    image item ``[n_tokens, 4096]`` rows rounded to bf16 (``Glm5NextModel.forward`` casts them). Built on first use
+    image or video item ``[n_tokens, 4096]`` rows rounded to bf16 (a video's grid flattened to one ``(1, h, w)``
+    window per temporal group, as HF ``get_video_features``) (``Glm5NextModel.forward`` casts them). Built on first use
     (``build()`` at model construction); ~2 s of CPU per 448 x 448 image, the weights ~2.3 GB of host memory."""
 
     def __init__(self, snapshot: Path, dtype: torch.dtype = torch.float32):
@@ -3604,12 +3605,12 @@ class HostVisionEncoder:
 
     @torch.no_grad()
     def __call__(self, items: list) -> list[torch.Tensor]:
+        from models.demos.glm53_flash.tt.mm_inputs import flatten_grid
+
         self.build()
         out = []
         for it in items:
-            if it.kind != "image":
-                raise NotImplementedError(f"the stack adapter encodes images only (item kind {it.kind!r})")
-            f = self.model(it.pixel_values.to(self.dtype), grid_thw=it.grid_thw).pooler_output
+            f = self.model(it.pixel_values.to(self.dtype), grid_thw=flatten_grid(it.grid_thw)).pooler_output
             out.append(f.float().to(torch.bfloat16))
         return out
 
@@ -3822,9 +3823,6 @@ class DeviceVisionEncoder:
     def __call__(self, items: list) -> list[torch.Tensor]:
         if self.runtime is None:
             raise RuntimeError("the device vision tower is built by the backend's pre-capture hook (warm-up capture)")
-        for it in items:
-            if it.kind != "image":
-                raise NotImplementedError(f"the stack adapter encodes images only (item kind {it.kind!r})")
         import ttnn
 
         t0 = time.perf_counter()
@@ -3888,7 +3886,7 @@ GLM5NEXT_PROCESSOR_MODULES = ("vllm.models.glm5next.common.multimodal", "vllm.mo
 
 
 def mm_content_key(item) -> str:
-    """An image item's feature-cache key: blake2b-128 over its kind, its processed pixels (dtype, shape, raw bytes) and
+    """An image or video item's feature-cache key: blake2b-128 over its kind, its processed pixels (dtype, shape, raw bytes) and
     its grid -- equal for identical images under the same processing, whatever identifier vLLM gave the item (a
     per-request uuid without vLLM's processor cache)."""
     pv = item.pixel_values.detach().cpu().contiguous()
@@ -3942,7 +3940,8 @@ def declare_multimodal_class(api=None):
     ``SupportsMultiModal`` vLLM puts no processor in front of it and sends it no pixel lists). Selected with
     ``TT_MODEL_CLASS_OVERRIDES="Glm5NextForConditionalGeneration=<MM_ADAPTER_TARGET>"``.
 
-    Per prefill row with image items (the plugin's per-row ``pixel_values`` / ``image_grid_thw`` lists + placeholder
+    Per prefill row with image / video items (the plugin's per-row ``pixel_values`` / ``image_grid_thw`` and
+    ``pixel_values_videos`` / ``video_grid_thw`` lists + placeholder
     ranges + identifiers, ``tt/mm_inputs.py``; ``_mm_plan``): the items' prompt rows (``feature_rows`` on the row's
     prefix), the items whose rows meet this chunk encoded once each (``mm_encoder``: ``DeviceVisionEncoder``; the
     features cached by vLLM's identifier across the request's chunks and identical images), the chunk's rows handed to
@@ -3950,10 +3949,12 @@ def declare_multimodal_class(api=None):
     by this class's construction). The plugin leaves an image prompt's chunk ends where vLLM put them: an intermediate
     chunk (the plugin's ``next_token_ids``) runs to the backend's chunk grid and holds its off-grid tail for the
     request's next chunk, which resumes at the slot's length; any other off-grid continuation re-runs the request from
-    position 0 in its slot (``_mm_plan``). A request whose image input fails (an encoder error, a video: images only)
-    ends on a stop token while the engine and the other rows go on. With the prefix cache (GLM53_STACK_PREFIX), image
-    requests attach and snapshot under keys salted with their image items (``StackPrefixCache``, ``_mm_keys``): the
-    next turn of an image conversation resumes at its last snapshot.
+    position 0 in its slot (``_mm_plan``). A video is one item of frame groups (one tower window per 2-frame group).
+    vLLM may cut an item across chunks (``supports_chunked_multimodal_input``): each chunk stages the item's rows
+    inside it, the features from the feature cache after the first. A request whose image input fails (an encoder
+    error, inconsistent items) ends on a stop token while the engine and the other rows go on. With the prefix cache
+    (GLM53_STACK_PREFIX), image and video requests attach and snapshot under keys salted with their items
+    (``StackPrefixCache``, ``_mm_keys``): the next turn of such a conversation resumes at its last snapshot.
 
     ``api``: ``_vllm_multimodal_api()`` (the class gains ``SupportsMultiModal`` and the processor registration, which
     is what makes ``vllm serve`` accept ``image_url`` content) or None (the same flags on a plain subclass)."""
@@ -3968,21 +3969,28 @@ def declare_multimodal_class(api=None):
         supports_mm_device_do_normalize = False
         requires_raw_input_tokens = False
         mm_encoder = None  # the image encoder (initialize_vllm_model: make_mm_encoder)
-        # (the plugin's next_token_ids mark an intermediate chunk: _mm_plan holds an image prompt's on the grid)
-        model_capabilities = {**GLM53StackForCausalLM.model_capabilities, "prefill_next_token_ids": True}
+        # (the plugin's next_token_ids mark an intermediate chunk: _mm_plan holds an image prompt's on the grid; vLLM may
+        # cut an item across chunks -- a video longer than one step -- since each chunk stages the item's rows inside
+        # it, the rest from the feature cache: supports_chunked_multimodal_input)
+        model_capabilities = {
+            **GLM53StackForCausalLM.model_capabilities,
+            "prefill_next_token_ids": True,
+            "supports_chunked_multimodal_input": True,
+        }
 
         def __init__(self, *a, **kw):
             super().__init__(*a, **kw)
             # image features by content (``mm_content_key``: the processed pixels + grid): one encoder call per
             # distinct image for every chunk of its request and every request showing it; vLLM's item identifier is
             # an alias of the key (a request's later chunks skip the hash); least recently used out past
-            # GLM53_STACK_MM_CACHE_MB of feature rows (default 256 MB: ~32 images of 972 rows), the newest kept
+            # GLM53_STACK_MM_CACHE_MB of feature rows (default 1024 MB: 4 videos of the processor's 30,000-row limit, or
+            # ~130 images of 972 rows; 8 KiB per row), the newest kept
             self._feat_cache: collections.OrderedDict = collections.OrderedDict()  # content key -> [n, 4096] bf16
             self._feat_alias: collections.OrderedDict = collections.OrderedDict()  # identifier -> content key
             self._feat_bytes = 0
-            mb = float(os.environ.get(MM_CACHE_ENV, "256"))
+            mb = float(os.environ.get(MM_CACHE_ENV, "1024"))
             if mb < 0:
-                raise ValueError(f"{MM_CACHE_ENV}={mb}: the image feature cache bound must be >= 0 MB")
+                raise ValueError(f"{MM_CACHE_ENV}={mb}: the feature cache bound must be >= 0 MB")
             self._feat_bytes_cap = int(mb * 2**20)
             self._mm_failed: set = set()  # generator slots of image requests that failed (their chunks run as text)
             # generator slot -> the end vLLM gave its held chunk (the next chunk's start): _mm_plan resumes there only
@@ -4102,8 +4110,9 @@ def declare_multimodal_class(api=None):
             image requests' rows (``_image_rows``, + the failed ones), "keys": {row: its image items as the prefix keys
             carry them (``_mm_keys``)} of the vision rows that can be keyed and did not fail -- the prefix cache
             attaches and snapshots those under ``mm_key`` keys and neither attaches nor snapshots the other vision
-            rows}. The plugin leaves an image prompt's chunk ends where vLLM put them (before an image item, at the token
-            budget: 8,256 on the 1M profile), and the slot's state resumes only at a multiple of the backend's
+            rows}. The plugin leaves an image prompt's chunk ends where vLLM put them (at the token budget: 8,256 on the
+            1M profile, also inside an item: supports_chunked_multimodal_input), and the slot's state resumes only at a
+            multiple of the backend's
             continuation_align (128 with the TP prefill: its SDPA q tile and, with sparse_dsa, the pooled-key page):
             - An image request's intermediate chunk (``next_ids[i]`` >= 0: the plugin's prefill_next_token_ids, which
               this class declares) runs to its last position on the backend's chunk grid (prefill_chunk_tokens, the TP
@@ -4126,7 +4135,7 @@ def declare_multimodal_class(api=None):
             - Image rows: every image item whose prompt rows (``feature_rows`` on the row's prefix) meet the chunk is
               encoded once per item (``_mm_features``: cached) and its rows inside the chunk staged (M1), plus the row
               at the chunk's end when it is an image row (the MTP fill's last row reads it: Glm53Generator._mm_stage).
-            - A row whose image input fails (an encoder error, a video, no encoder, no extra rows, inconsistent items)
+            - A row whose image input fails (an encoder error, no encoder, no extra rows, inconsistent items)
               fails ITS request, not the engine: the chunk runs as text (its slot stays consistent) and the head
               returns a stop token (``_mm_failed_rows``); its later chunks do the same until the request is released."""
             from models.demos.glm53_flash.tt.mm_inputs import feature_rows, items_in_range, mm_items
@@ -4267,7 +4276,7 @@ def declare_multimodal_class(api=None):
                     self._feat_cache.move_to_end(key)
                 if feats is None or int(feats.shape[0]) != int(r.numel()):
                     raise ValueError(
-                        f"the image item at [{off}, {off + length}) arrived without pixels (inside the cached prefix) "
+                        f"the item at [{off}, {off + length}) arrived without pixels (inside the cached prefix) "
                         f"and its features are not cached: the chunk [{start}, {end}) cannot stage it"
                     )
                 sel = (r >= int(start)) & (r <= int(end))
@@ -4276,9 +4285,6 @@ def declare_multimodal_class(api=None):
                 self.mm_stats["cache_hits"] += 1
             if not items and not pos:
                 return None
-            kinds = sorted({it.kind for it in items} - {"image"})
-            if kinds:
-                raise NotImplementedError(f"{kinds} items: the stack adapter serves images only")
             if int(getattr(self.gen.backend, "mm_extra_rows", 0) or 0) <= 0:
                 raise NotImplementedError(f"image input needs the stack's extra embedding rows ({MM_ENV}=1)")
             hist = self._mm_hist(tokens, i, end, nxt)
@@ -4323,7 +4329,7 @@ def declare_multimodal_class(api=None):
             for i, start, end, nxt in todo:
                 try:
                     items = mm_items(kwargs, i)
-                    if not items or any(it.kind != "image" for it in items):
+                    if not items:
                         continue
                     hist = self._mm_hist(tokens, i, end, nxt)
                     need = items_in_range(feature_rows(hist, items), start, int(hist.numel()))
@@ -4411,13 +4417,13 @@ def declare_multimodal_class(api=None):
                 self.mm_stats["cache_hits"] += 1
                 self.mm_stats["content_hits"] += 1
                 logger.info(
-                    f"GLM53 stack MM: image item grid {grid} -> {item.n_tokens} rows from the feature cache (the pixels "
+                    f"GLM53 stack MM: {item.kind} item grid {grid} -> {item.n_tokens} rows from the feature cache (the pixels "
                     f"of an earlier item, {key[:12]})"
                 )
                 return hit
             feats = self._batch.pop(key, None)
             if feats is not None:  # encoded by this call's batch (_mm_prefetch: its time is counted there)
-                logger.info(f"GLM53 stack MM: image item grid {grid} -> {item.n_tokens} rows from this call's batched "
+                logger.info(f"GLM53 stack MM: {item.kind} item grid {grid} -> {item.n_tokens} rows from this call's batched "
                             f"encoder call ({key[:12]})")  # fmt: skip
             else:
                 t0 = time.perf_counter()
@@ -4428,7 +4434,7 @@ def declare_multimodal_class(api=None):
                     raise ValueError(f"{tuple(feats.shape)} features for an item of {item.n_tokens} tokens")
                 self.mm_stats["encode_s"] += dt
                 logger.info(
-                    f"GLM53 stack MM: image item grid {grid} -> {item.n_tokens} rows encoded in {dt * 1e3:.0f} ms "
+                    f"GLM53 stack MM: {item.kind} item grid {grid} -> {item.n_tokens} rows encoded in {dt * 1e3:.0f} ms "
                     f"({self._enc_desc()}, {key[:12]})"
                 )
             self.mm_stats["items_encoded"] += 1
@@ -4467,11 +4473,13 @@ def declare_multimodal_class(api=None):
 
         @classmethod
         def get_placeholder_str(cls, modality: str, i: int) -> str | None:
-            """The chat template's image marker (upstream ``Glm4vForConditionalGeneration``): the processor expands
-            ``<|image|>`` to the image tokens"""
+            """The chat template's image / video marker (upstream ``Glm4vForConditionalGeneration``): the processor
+            expands ``<|image|>`` to the image tokens, ``<|video|>`` to the frame groups with their timestamps"""
             if modality.startswith("image"):
                 return "<|begin_of_image|><|image|><|end_of_image|>"
-            raise ValueError("Only image modality is supported")
+            if modality.startswith("video"):
+                return "<|begin_of_video|><|video|><|end_of_video|>"
+            raise ValueError("Only image or video modality is supported")
 
         # vLLM nn.Module multimodal protocol shims (the TT runner hands the raw items to prefill_forward instead)
         def embed_multimodal(self, **kwargs):  # pragma: no cover - protocol shim

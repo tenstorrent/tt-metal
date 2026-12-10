@@ -244,8 +244,8 @@ def feature_rows(
     """Per item (in ``items`` order) the absolute prompt rows its features scatter into. ``ids`` is the prefix up
     to the end of the chunk being prefilled (video spans are detected from it); the plugin forwards EVERY item of
     a request on every engine chunk, so an item entirely past the prefix gets no rows, an item the prefix cuts
-    (the engine chunk ends inside its placeholder; vLLM's ``disable_chunked_mm_input`` avoids it, the adapter
-    tolerates it) gets its rows so far (the next chunk, with a longer prefix, re-derives the full list), and a
+    (the engine chunk ends inside its placeholder: a video longer than one step, with the stack class's
+    ``supports_chunked_multimodal_input``) gets its rows so far (the next chunk, with a longer prefix, re-derives the full list), and a
     complete item exactly ``item.n_tokens`` rows. With placeholder ranges on every item: the image-token rows
     inside ``[offset, offset + length)``; otherwise the items are matched by order and kind to
     ``placeholder_runs`` (only the last run of the prefix may be cut)."""
