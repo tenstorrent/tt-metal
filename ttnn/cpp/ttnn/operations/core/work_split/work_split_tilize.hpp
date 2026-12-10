@@ -617,6 +617,27 @@ inline std::vector<std::vector<BlockRep>> distribute_work(
     return core_assignments;
 }
 
+// A shape-free tilize or untilize program gives every core of the grid this
+// many varargs, five words per run of equal BlockReps (see distribute_work). A
+// core's blocks are one contiguous range of the row pattern, which is a repeat
+// of one BlockRep. The shape-free check admits padding in the last two dims
+// only, and at most 4D shapes (read as 4D, padded with ones). So a core has at
+// most two pieces of a split rep at either end, one run of whole reps between
+// them and the empty trailing pad entry, which makes six runs. The cap leaves
+// two runs of margin.
+constexpr uint32_t SHAPE_FREE_MAX_RUNS = 8;
+constexpr uint32_t SHAPE_FREE_WORDS_PER_RUN = 5;
+
+// Returns the cores a program may use: sub_core_grids when given, otherwise
+// the whole grid of grid_size.
+inline tt::tt_metal::CoreRangeSet available_cores_or_grid(
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids, const tt::tt_metal::CoreCoord& grid_size) {
+    if (sub_core_grids.has_value()) {
+        return sub_core_grids.value();
+    }
+    return tt::tt_metal::CoreRangeSet(tt::tt_metal::CoreRange({0, 0}, {grid_size.x - 1, grid_size.y - 1}));
+}
+
 }  // namespace operations::core::work_split
 
 using namespace operations::core::work_split;
