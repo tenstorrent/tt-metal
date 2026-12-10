@@ -668,7 +668,7 @@ class MingImageTransformer(Module):
         # per-block device constants for these lengths, uploaded here (host side, never inside a trace capture)
         for blocks, rows in (
             (self.noise_refiner, image_len // self.sp_factor),
-            (self.context_refiner, caption_padded),
+            (self.context_refiner, caption_rows),
             (self.layers, unified_padded // self.sp_factor),
         ):
             for blk in blocks:
