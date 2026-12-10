@@ -1,0 +1,89 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// Compute API test: back-to-back packs of one Dest tensor whose Plans differ in a single field, so that a pack that
+// wrongly reused the packer's configuration (llk_lib/pack.h, pack_configure_once) writes what the previous pack's
+// configuration says. Based on the opt.pack verifier's adversarial kernel (evidence/opt.pack/verify/adv/kernels/
+// pack_cache_adv.cpp).
+//
+// Every round copies x into a Dest tensor y of 2 tiles (one tile row) and packs it into SLOTS slots of 2 tiles each in
+// the output, round r's slot s at tile 2 * (SLOTS * r + s). The rounds alternate the Dest ring's two sections. SEQ:
+//   0  formats: OUT, OTHER, OUT, OTHER, with OUT = PACK_OUT and OTHER the 8-bit integer format of the other signedness
+//      (Int8 <-> UInt8: one format_id, configured differently: Read_unsigned). Both are 1 byte a datum with no
+//      exponent section, so OTHER fits an OUT slot and the host compares the bytes.
+//   1  ReLU: on, off, on, on (the last one a reuse of the same Plan).
+//   2  L1 accumulation: slot 1 off (y), slot 0 off then on (2y), slot 1 off again (y; a stale On would give 2y).
+
+#include <cstdint>
+
+#include "ckernel.h"
+#include "ckernel_defs.h"
+#include "llk_defs.h"
+#include "llk_memory_checks.h"
+#include "params.h"
+
+// ckernel_globals.h declares these extern; unp_cfg_context is the unpack context unpack.h flips.
+std::uint32_t unp_cfg_context          = 0;
+std::uint32_t pack_sync_tile_dst_ptr   = 0;
+std::uint32_t math_sync_tile_dst_index = 0;
+
+#define LLK2_DEST_FP32 is_fp32_dest_acc_en
+#include "compute_api/copy.h"
+#include "compute_api/dest.h"
+#include "compute_api/pack.h"
+
+constexpr DataFormat x_format     = static_cast<DataFormat>(UNPACK_A_IN);
+constexpr DataFormat out_format   = static_cast<DataFormat>(PACK_OUT);
+constexpr DataFormat other_format = out_format == DataFormat::UInt8 ? DataFormat::Int8 : DataFormat::UInt8;
+constexpr std::uint32_t tile      = llk::default_tile_dim;
+constexpr std::uint32_t tiles     = 2;
+
+inline constexpr auto& x_spec     = llk::l1_spec<tile, tiles * tile, x_format>;
+inline constexpr auto& acc_spec   = llk::dst_spec<tile, tiles * tile, llk::kernel_dest_format>;
+
+constexpr llk::pack_modifiers relu {.relu = true};
+constexpr llk::pack_modifiers added {.l1_acc = llk::Toggle::On};
+
+/// Round's packs of y; slot(s) is the byte address of slot s. A template, so that only SEQ's branch is instantiated
+/// (L1 accumulation and the integer formats do not go together). l1_tensor, not Tensor<spec>: inside a template body
+/// the SFPI compiler refuses a reference spec as a template argument.
+template <std::uint32_t Seq, class Y, class Slot>
+inline __attribute__((always_inline)) void packs(const Y& y, const Slot& slot)
+{
+    const auto out = [&](std::uint32_t s) { return llk::l1_tensor<tile, tiles * tile, out_format>(slot(s)); };
+    if constexpr (Seq == 0)
+    {
+        llk::pack(y, out(0));
+        llk::pack(y, llk::l1_tensor<tile, tiles * tile, other_format>(slot(1)));
+        llk::pack(y, out(2));
+        llk::pack(y, llk::l1_tensor<tile, tiles * tile, other_format>(slot(3)));
+    }
+    else if constexpr (Seq == 1)
+    {
+        llk::pack<relu>(y, out(0));
+        llk::pack(y, out(1));
+        llk::pack<relu>(y, out(2));
+        llk::pack<relu>(y, out(3));
+    }
+    else
+    {
+        llk::pack(y, out(1));
+        llk::pack(y, out(0));
+        llk::pack<added>(y, out(0));
+        llk::pack(y, out(1));
+    }
+}
+
+void run_kernel(RUNTIME_PARAMETERS params)
+{
+    using AccRing = llk::DestRing<acc_spec>;
+    const auto x  = llk::Tensor<x_spec>(params.buffer_A[0]);
+    for (std::uint32_t round = 0; round < ROUNDS; round++)
+    {
+        const auto slot = [&](std::uint32_t s) { return params.buffer_Res[tiles * (SLOTS * round + s)]; };
+        const auto y    = llk::copy(x, llk::reserve_back<AccRing>());
+        packs<SEQ>(y, slot);
+        llk::release(y);
+    }
+}

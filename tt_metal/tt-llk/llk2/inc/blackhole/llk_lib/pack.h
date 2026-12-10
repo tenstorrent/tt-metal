@@ -20,9 +20,10 @@
 //                                  and the sum form then program the MOP here, with the count, instead of in
 //                                  configure. l1_acc is the run-time value of a Toggle::Runtime l1_acc
 //   pack<On, Plan>(counts, dest_row, l1_address, l1_acc)
-//                                  the per-thread call the Compute API makes: configures and executes, only when this
-//                                  build is for thread On (the pack thread). counts (WorkCounts) is the run-time side of
-//                                  the Plan's Work
+//                                  the per-thread call the Compute API makes: configures (pack_configure_once: not
+//                                  again when the packer is still programmed for the same parameters) and executes,
+//                                  only when this build is for thread On (the pack thread). counts (WorkCounts) is the
+//                                  run-time side of the Plan's Work
 //
 // The caller takes the source and the L1 tensor over for the packer before the entry (llk_lib/sync.h), as for every
 // op, so nothing here is issued while the unit that wrote the source still works on it.
@@ -85,7 +86,9 @@
 // clears Y and Z. Always the per-tile form: execute sets Y to each Dest tile's first row (a Dest tile is 64 rows
 // whatever the L1 tile).
 //
-// configure assumes nothing about what ran before. Every register is written through the Tensix config unit
+// configure assumes nothing about what ran before; the entry skips it only when this kernel launch's pack thread
+// knows the packer still holds exactly P's configuration ("configure only when the packer holds another
+// configuration", below). Every register is written through the Tensix config unit
 // (RMWCIB, SETC16) after a STALLWAIT for the packer to go idle, so a pack still in flight keeps its config, and the
 // byte-masked RMWCIB never touches another thread's bits in a shared word (ALU_FORMAT_SPEC, STACC_RELU, THCON REG1).
 //
@@ -554,14 +557,111 @@ inline __attribute__((always_inline)) void pack_configure()
     pack_configure_counters();                // 9. the address counters
 }
 
-// ---- execute --------------------------------------------------------------------------------------------------------
-
 /// Whether execute changes Pack_L1_Acc after configure set it: a sum_tiles pack whose first tile does not (or may
 /// not) accumulate turns it on for the rest.
 constexpr bool pack_sum_switches_l1_acc(const pack_params& params)
 {
     return params.sum_tiles && params.l1_acc != Toggle::On && params.tiles > 1;
 }
+
+// ---- configure only when the packer holds another configuration -----------------------------------------------------
+//
+// configure writes only constants of P (every run-time value, the Dest row and the L1 address, is execute's), and
+// for most P execute changes none of what configure wrote. So a pack right behind a pack with the same P finds the
+// packer exactly as configure would leave it, and configure would only repeat ~30 config writes, two SETC16 and the
+// MOP's programming between the Dest hand-off and the first PACR, on the pack thread's critical path when packs come
+// back to back (a single-buffered output). The pack thread therefore keeps, per kernel launch, the key of the P the
+// packer is programmed for (pack_programmed_for), and pack_configure_once<P> runs configure only when it differs.
+//
+// What makes the record true:
+//   - It lives in the pack thread's .bss: 0 (nothing known) at every kernel launch (do_crt0 / do_crt1 zero it, as
+//     semaphores.h relies on), so the first pack of every launch configures, whatever an earlier kernel left behind.
+//   - Only this file writes the registers configure writes on the pack thread (the packer's THCON words, the packer
+//     address modifiers, PCK_EDGE / PACK_COUNTERS, the pack thread's MOP, the packers' address counters). The
+//     shared words (ALU_FORMAT_SPEC Dstacc, STACC_RELU) are written byte-masked by the other threads, never in pack's
+//     bits (file comment). Any new pack-thread code that writes one of them must call pack_forget_configuration().
+//   - P is reusable (pack_config_reusable) only when execute leaves configure's state as it found it: not with a
+//     Toggle::Runtime l1_acc or a sum that switches Pack_L1_Acc (execute writes the bit), and not with a run-time MOP
+//     (execute programs the MOP with its count). Those configure on every call and leave the record at 0.
+//   - The key holds every field of P that configure reads (pack_config_key), the formats as raw DataFormat values;
+//     two P with the same key program the packer identically. Its structured binding names every member of
+//     pack_params, so a new field does not compile until it is keyed or named as ignored.
+// A hit keeps configure's packer-idle STALLWAIT (execute relies on it: the WRCFGs of the Dest offset and the L1
+// address must not overtake an earlier pack's PACRs) and its address counter reset, and skips the rest.
+
+/// Whether a pack with P leaves the packer as pack_configure<P> programmed it (see above).
+constexpr bool pack_config_reusable(const pack_params& params)
+{
+    return params.l1_acc != Toggle::Runtime && !pack_sum_switches_l1_acc(params) && !pack_runtime_mop(params);
+}
+
+/// pack_programmed_for's "nothing known" value: no key is 0 (pack_config_key sets bit 63).
+inline constexpr std::uint64_t pack_unknown_configuration = 0;
+
+/// The configuration key of P: every field of pack_params but tile_words (only execute reads it), one byte each, in
+/// one 64-bit word with bit 63 set (never 0). Two P have the same key only if they have the same values in every
+/// field configure reads, so the formats go in as their raw DataFormat values: format_id() keeps only the low 4 bits,
+/// under which Int8 and UInt8 (and Lf8 / Fp8_e4m3, Int32 / UInt32) are one value, and configure tells them apart
+/// (Read_unsigned, the FP8 path).
+/// Every member is named in the structured binding below: a field added to (or removed from) pack_params does not
+/// compile here until it is either added to the key or named as ignored, whatever the struct's padding.
+constexpr std::uint64_t pack_config_key(const pack_params& params)
+{
+    const auto& [in_format, out_format, dest_fp32, face_r_dim, num_faces, tiles, tile_words, relu, l1_acc, untilize, sum_tiles, runtime_tiles] =
+        params;
+    static_cast<void>(tile_words); // execute's: the L1 address step
+    const auto byte = [](std::uint64_t value, unsigned slot) { return value << (8 * slot); };
+    return (1ull << 63) | byte(static_cast<std::uint8_t>(in_format), 0) | byte(static_cast<std::uint8_t>(out_format), 1) | byte(tiles, 2) |
+           byte(face_r_dim, 3) | byte(num_faces, 4) | byte(static_cast<std::uint8_t>(l1_acc), 5) |
+           byte(static_cast<std::uint64_t>(dest_fp32) | static_cast<std::uint64_t>(relu) << 1 | static_cast<std::uint64_t>(untilize) << 2 |
+                    static_cast<std::uint64_t>(sum_tiles) << 3 | static_cast<std::uint64_t>(runtime_tiles) << 4,
+                6);
+}
+
+/// Whether every field of P fits its byte of pack_config_key (the formats and l1_acc are one-byte types).
+constexpr bool pack_config_key_fits(const pack_params& params)
+{
+    static_assert(sizeof(DataFormat) == 1 && sizeof(Toggle) == 1, "pack_config_key: a format or the Toggle no longer fits one byte");
+    return params.tiles < 256 && params.face_r_dim < 256 && params.num_faces < 256;
+}
+
+/// Pack thread, this kernel launch: the key of the P the packer is programmed for, or pack_unknown_configuration.
+/// In .bss: unknown at every launch.
+inline std::uint64_t pack_programmed_for = pack_unknown_configuration;
+
+/// For pack-thread code that writes a register pack_configure writes: the next pack configures again.
+inline __attribute__((always_inline)) void pack_forget_configuration()
+{
+    pack_programmed_for = pack_unknown_configuration;
+}
+
+/// pack_configure<P>, or, when the packer is already programmed for P, only configure's wait for the packer and its
+/// address counter reset (the comment above).
+template <pack_params P>
+inline __attribute__((always_inline)) void pack_configure_once()
+{
+    if constexpr (pack_config_reusable(P))
+    {
+        static_assert(pack_config_key_fits(P), "pack_config_key: a field does not fit its byte");
+        constexpr std::uint64_t key = pack_config_key(P);
+        if (pack_programmed_for == key)
+        {
+            // configure's one wait for the packer (see pack_configure), then its counter reset.
+            hal::sync::wait::stall<StallTarget::Config | StallTarget::Tdma, StallCondition::PackerIdle>();
+            pack_configure_counters();
+            return;
+        }
+        pack_configure<P>();
+        pack_programmed_for = key;
+    }
+    else
+    {
+        pack_configure<P>();
+        pack_programmed_for = pack_unknown_configuration; // execute changes what configure wrote
+    }
+}
+
+// ---- execute --------------------------------------------------------------------------------------------------------
 
 /// A Toggle::Runtime l1_acc: turns Pack_L1_Acc on when l1_acc is set (configure wrote it off). The packer is idle:
 /// configure waited for it and nothing has been issued to it since. The bit is written as a constant, which a compiler
@@ -741,7 +841,7 @@ inline __attribute__((always_inline)) void pack(const WorkCounts<Pl.work>& count
     constexpr pack_params params = pack_params_from(Pl);
     if constexpr (runs_on<On>)
     {
-        pack_configure<params>();
+        pack_configure_once<params>(); // configure, unless the packer is already programmed for params
         pack_execute<params>(dest_row, l1_address, plan_count<WorkCount::Tiles, Pl.work.tile_rows * Pl.work.tile_cols>(counts), l1_acc);
     }
 }

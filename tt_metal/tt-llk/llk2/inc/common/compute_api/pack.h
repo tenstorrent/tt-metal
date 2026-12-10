@@ -44,7 +44,9 @@
 // same src (for example into several L1 tensors); each call takes it over again.
 //
 // Resolver and llk-lib. pack_op (resolver/pack.h); llk-lib's pack (TRISC2). Each call programs the packer completely
-// (configure) and then packs (execute); there is no init, uninit or reconfig. Where pack differs from the other ops,
+// (configure) and then packs (execute); there is no init, uninit or reconfig. llk-lib skips the configure when the
+// packer is still programmed for the same Plan by an earlier pack of the same kernel launch (llk_lib/pack.h,
+// pack_configure_once): invisible to the kernel, it only takes the repeated config writes off back-to-back packs. Where pack differs from the other ops,
 // and why:
 //   - The Resolver's second operand is dst, the tensor pack writes, not a second input: the L1 format is the caller's
 //     choice and decides the Plan, where an FPU op's result format follows from its inputs and the Dest mode. So
