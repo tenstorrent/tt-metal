@@ -14,8 +14,14 @@
 # (tools/fill_expert_cache.py --layers ...); it takes passwordless ssh at PEER_IP. The MPI interface is the one each
 # host routes to the other through; MPI_IFACE overrides it.
 #
-#   PEER_IP=... models/experimental/glm53/demo/run_multihost_decode.sh            # 78 layers, TP8, 16 a stage
-#   GLM53_DECODE_LAYERS=64 PEER_IP=... models/experimental/glm53/demo/run_multihost_decode.sh
+#   PEER_IP=... models/experimental/glm53/demo/run_multihost_decode.sh            # 78 layers + MTP, TP8, 8 stages
+#   GLM53_MTP=0 PEER_IP=... models/experimental/glm53/demo/run_multihost_decode.sh   # no MTP: 16 layers a stage
+#
+# The default is 8 TP8 stages: the 78 layers balanced over stages 0-6 (GLM53_MODEL_STAGES=7), the MTP head alone on
+# stage 7 (GLM53_MTP_STAGE=1, the speculative verify step GLM53_MTP=1; GLM53_MTP=score drafts without verifying). The
+# pipeline wraps around this host: stage 0 and stages 5-7 (the model's last stage with the LM head, and the MTP stage)
+# on rank 0, stages 1-4 on rank 1 -- the prompt, the tokens read back and the token loop stay on this host, and the
+# hidden stream crosses the hosts at 0 -> 1 and 4 -> 5. GLM53_STAGE_RANKS overrides the placement.
 #
 # --split: no second host; this Galaxy split into two 8x2 meshes, one per rank (wh_galaxy_split_two_8x2 descriptor,
 # rank bindings discovered by tt-run's new mode), so the same
@@ -64,6 +70,10 @@ if [ -z "${OMPI_COMM_WORLD_RANK:-}" ]; then
   fi
   export GLM53_MESH_SHAPE=8x4 GLM53_DECODE_LAYERS=${GLM53_DECODE_LAYERS:-78}
   export GLM53_LAYERS_PER_STAGE=${GLM53_LAYERS_PER_STAGE:-16}
+  # 8 stages: the model over 7 (balanced), the MTP head alone on the 8th; stage 0 and stages 5-7 on this host
+  export GLM53_MTP=${GLM53_MTP:-1}
+  [ "$GLM53_MTP" = 0 ] || export GLM53_MTP_STAGE=${GLM53_MTP_STAGE:-1}
+  [ "${GLM53_MTP_STAGE:-0}" != 1 ] || export GLM53_MODEL_STAGES=${GLM53_MODEL_STAGES:-7}
   [ -n "${PEER_IP:-}" ] || { echo "set PEER_IP to the second host's IP (or pass --split)" >&2; exit 2; }
   route=$(ip -o route get "$PEER_IP") || { echo "no route to PEER_IP=$PEER_IP" >&2; exit 2; }
   iface=$(sed -n 's/.* dev \([^ ]*\).*/\1/p' <<<"$route")
@@ -75,6 +85,9 @@ REMOTE
   ) || { echo "ssh to PEER_IP=$PEER_IP failed (the launch needs passwordless ssh there)" >&2; exit 2; }
   HOST0=$(hostname)
   HOST1=$(sed -n 1p <<<"$remote")
+  # MPI ssh-es to rank 1 by the name it is given: the peer's hostname only when this host resolves it (DNS,
+  # /etc/hosts), else PEER_IP itself
+  getent hosts "$HOST1" >/dev/null || HOST1=$PEER_IP
   peer_iface=$(sed -n 2p <<<"$remote")
   if [ -z "${MPI_IFACE:-}" ]; then
     [ -n "$iface" ] && [ -n "$peer_iface" ] || { echo "no interface between the hosts; set MPI_IFACE" >&2; exit 2; }
@@ -85,8 +98,12 @@ REMOTE
         "$(ip -o -4 addr show dev "$iface" | awk '{print $4}' | head -1)")
     fi
   fi
-  echo "rank 0: $HOST0, rank 1: $HOST1 ($PEER_IP), MPI interface: $MPI_IFACE;" \
-    "${GLM53_DECODE_LAYERS} layers, ${GLM53_LAYERS_PER_STAGE} a stage"
+  if [ "${GLM53_MTP_STAGE:-0}" = 1 ]; then
+    layout="${GLM53_DECODE_LAYERS} layers over ${GLM53_MODEL_STAGES} stages + an MTP stage (GLM53_MTP=$GLM53_MTP)"
+  else
+    layout="${GLM53_DECODE_LAYERS} layers, ${GLM53_LAYERS_PER_STAGE} a stage"
+  fi
+  echo "rank 0: $HOST0, rank 1: $HOST1 ($PEER_IP), MPI interface: $MPI_IFACE; $layout"
   rankfile=$(mktemp /tmp/glm53_multihost.XXXXXX.rankfile)
   printf 'rank 0=%s slot=0\nrank 1=%s slot=0\n' "$HOST0" "$HOST1" > "$rankfile"
   exec tt-run --rank-binding $CFG/dual_wh_galaxy_8x4_two_mesh_rank_bindings.yaml \

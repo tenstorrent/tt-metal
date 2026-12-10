@@ -26,6 +26,11 @@ rank opens its own mesh and fills its stage slots (``GLM53_TP=8``: its mesh's co
 the first stages, the next rank the stages after, and so on (``GLM53_STAGES_PER_RANK``, e.g. ``4,1``, sets the counts).
 So the full 78 layers at 16 a stage are rank 0's four columns (layers 0-63) and one column of rank 1 (64-77, with the
 LM head). Only the rank driving the last stage reads and logs tokens and timings.
+
+``demo/run_multihost_decode.sh``'s default is 8 TP8 stages over the two Galaxies, the last one the MTP head's alone
+(``GLM53_MTP_STAGE=1``, ``GLM53_MODEL_STAGES=7``): the 78 layers balanced over stages 0-6, and the pipeline wrapped
+around rank 0 (stage ranks ``0,1,1,1,1,0,0,0``), so stage 0, the model's last stage (LM head) and the MTP stage share
+the first host -- the token loop never crosses hosts; the hidden stream crosses twice (stage 0 -> 1, 4 -> 5).
 """
 
 from __future__ import annotations
@@ -41,7 +46,7 @@ from loguru import logger
 from models.experimental.glm53.tests.helpers import CHECKPOINT_SKIP, PP_CACHE, SNAPSHOT
 from models.experimental.glm53.tt.common import TPContext
 from models.experimental.glm53.tt.config import Glm53Config
-from models.experimental.glm53.tt.decode.model import GLM53DecodeStage, GLM53TracedDecoder
+from models.experimental.glm53.tt.decode.model import GLM53DecodeStage, GLM53MTPStage, GLM53TracedDecoder
 
 pytestmark = CHECKPOINT_SKIP
 
@@ -60,6 +65,13 @@ STAGE_STARTS = os.environ.get("GLM53_STAGE_STARTS")
 MTP_MODE = os.environ.get("GLM53_MTP", "0")
 assert MTP_MODE in ("0", "1", "score"), MTP_MODE
 MTP, VERIFY = MTP_MODE != "0", MTP_MODE == "1"
+# GLM53_MTP_STAGE=1: the MTP head on a stage of its own after the model's last stage (with GLM53_MTP), instead of on
+# the model's last stage. GLM53_MODEL_STAGES: the model's layers over this many stages, balanced (in place of
+# GLM53_LAYERS_PER_STAGE); the MTP stage comes on top. GLM53_STAGE_RANKS: every stage's rank (see assign_stages).
+MTP_STAGE = os.environ.get("GLM53_MTP_STAGE", "0") == "1"
+assert not MTP_STAGE or MTP, "GLM53_MTP_STAGE=1 needs the MTP head (GLM53_MTP=1 or score)"
+MODEL_STAGES = int(os.environ.get("GLM53_MODEL_STAGES", 0))
+STAGE_RANKS = os.environ.get("GLM53_STAGE_RANKS")
 PROMPT = "Write a short paragraph explaining why the sky is blue, for a curious ten year old."
 
 
@@ -72,7 +84,8 @@ def test_full_model_decode_demo(request) -> None:
     stages = request.getfixturevalue("stages" if TP == 4 else "column_stages")
     cfg = Glm53Config.from_json(SNAPSHOT)
     split = stage_layers(cfg, N_LAYERS, PER_STAGE, VERIFY)
-    n_stages = len(split)
+    n_model = len(split)  # the model's stages; the MTP stage, if any, after them
+    n_stages = n_model + MTP_STAGE
     stage_ranks, rank = assign_stages(n_stages, len(stages))
     mine = [s for s, r in enumerate(stage_ranks) if r == rank]
     is_last = n_stages - 1 in mine
@@ -83,24 +96,33 @@ def test_full_model_decode_demo(request) -> None:
 
     t0 = time.perf_counter()
     pipe = []
+    mtp_src = lambda: LayerSource(cfg.mtp_layer_idx, SNAPSHOT, headers)
     for k, s in enumerate(mine):
-        layer_ids = split[s]
         ts = time.perf_counter()
-        pipe.append(
-            GLM53DecodeStage(
-                TPContext(stages[k]),
-                cfg,
-                layer_ids,
-                lambda i: LayerSource(i, SNAPSHOT, headers),
-                model_src,
-                PP_CACHE,
-                max_seq=MAX_SEQ,
-                first=s == 0,
-                last=s == n_stages - 1,
-                mtp_src=LayerSource(cfg.mtp_layer_idx, SNAPSHOT, headers) if MTP and s == n_stages - 1 else None,
-                verify=VERIFY,
+        if s == n_model:  # the MTP stage
+            layer_ids = [cfg.mtp_layer_idx]
+            pipe.append(
+                GLM53MTPStage(TPContext(stages[k]), cfg, mtp_src(), model_src, PP_CACHE, max_seq=MAX_SEQ, verify=VERIFY)
             )
-        )
+        else:
+            layer_ids = split[s]
+            last = s == n_model - 1
+            pipe.append(
+                GLM53DecodeStage(
+                    TPContext(stages[k]),
+                    cfg,
+                    layer_ids,
+                    lambda i: LayerSource(i, SNAPSHOT, headers),
+                    model_src,
+                    PP_CACHE,
+                    max_seq=MAX_SEQ,
+                    first=s == 0,
+                    last=last,
+                    mtp_src=mtp_src() if MTP and last and not MTP_STAGE else None,
+                    verify=VERIFY,
+                    mtp_next=last and MTP_STAGE,
+                )
+            )
         used = ttnn.get_memory_view(stages[k], ttnn.BufferType.DRAM).total_bytes_allocated_per_bank * 12 / 1e9
         logger.info(
             f"rank {rank} stage {s}: layers {layer_ids} built in {time.perf_counter() - ts:.0f} s, DRAM {used:.2f} GB / chip"
@@ -153,7 +175,8 @@ def test_full_model_decode_demo(request) -> None:
             mtp = ", MTP speculative" if VERIFY else (", MTP head on" if MTP else "")
             hosts = f", {len(set(stage_ranks))} ranks (stage ranks {stage_ranks})" if len(set(stage_ranks)) > 1 else ""
             logger.info(
-                f"SUMMARY: TP{TP}, {N_LAYERS} layers, {n_stages} stages x {PER_STAGE}{hosts}{mtp}: {results[AHEAD][0]:.2f} "
+                f"SUMMARY: TP{TP}, {N_LAYERS} layers, {n_stages} stages ({'/'.join(str(len(l)) for l in split)} layers"
+                f"{' + MTP' if MTP_STAGE else ''}){hosts}{mtp}: {results[AHEAD][0]:.2f} "
                 f"tok/s ({results[AHEAD][1]:.2f} ms/token) with {AHEAD} ahead vs {results[1][0]:.2f} tok/s one at a time"
             )
     finally:
@@ -163,15 +186,17 @@ def test_full_model_decode_demo(request) -> None:
 
 
 def stage_layers(cfg, n_layers: int, per_stage: int, full_starts: bool) -> list[list[int]]:
-    """The layers of each stage: ``per_stage`` a stage; with ``full_starts`` (the verify step) each boundary moves up
-    to the next layer with its own indexer, so no stage starts on a ``shared`` layer and none needs an indexer mirror.
-    """
+    """The layers of each model stage: ``per_stage`` a stage, or ``GLM53_MODEL_STAGES`` stages balanced
+    (:func:`balanced_starts`); with ``full_starts`` (the verify step) no stage starts on a ``shared`` layer, so none
+    needs an indexer mirror. An MTP stage (``GLM53_MTP_STAGE``) comes on top of these."""
     starts = list(range(0, n_layers, per_stage))
+    if MODEL_STAGES and not STAGE_STARTS:
+        starts = balanced_starts(cfg, n_layers, MODEL_STAGES, full_starts)
     if STAGE_STARTS:  # GLM53_STAGE_STARTS: the first layer of each stage, e.g. "0,14,30,46"
         starts = [int(b) for b in STAGE_STARTS.split(",")]
         assert starts[0] == 0 and starts == sorted(starts) and starts[-1] < n_layers, STAGE_STARTS
         assert not full_starts or all(cfg.owns_indexer(b) for b in starts), f"{STAGE_STARTS}: a shared-layer start"
-    elif full_starts:
+    elif full_starts and not MODEL_STAGES:
         moved = []
         for b in starts:
             while b < n_layers and not cfg.owns_indexer(b):
@@ -182,11 +207,58 @@ def stage_layers(cfg, n_layers: int, per_stage: int, full_starts: bool) -> list[
     return [list(range(a, b)) for a, b in zip(starts, starts[1:] + [n_layers])]
 
 
+def balanced_starts(cfg, n_layers: int, k: int, full_starts: bool) -> list[int]:
+    """The first layer of each of ``k`` stages over ``n_layers``, keeping the largest stage as small as it can be (then
+    the stages as even as they can be); with ``full_starts`` only layers with their own indexer start a stage. E.g.
+    78 layers over 7 stages, verify: starts 0, 10, 18, 30, 42, 54, 66 -- 10, 8, 12, 12, 12, 12, 12 layers."""
+    ok = [b for b in range(1, n_layers) if not full_starts or cfg.owns_indexer(b)]
+    assert len(ok) >= k - 1, f"{n_layers} layers have {len(ok) + 1} possible stage starts, fewer than {k} stages"
+    # best[j][b]: (max stage, sum of squares) of j stages over layers [0, b), b a start or n_layers; dynamic program
+    ends = ok + [n_layers]
+    inf = (n_layers + 1, n_layers**2 + 1)
+    best = [{0: (0, 0)}] + [{} for _ in range(k)]
+    back = [{} for _ in range(k + 1)]
+    for j in range(1, k + 1):
+        for b in ends:
+            for a, (m, s) in best[j - 1].items():
+                if a < b:
+                    cand = (max(m, b - a), s + (b - a) ** 2)
+                    if cand < best[j].get(b, inf):
+                        best[j][b], back[j][b] = cand, a
+    assert n_layers in best[k], f"no split of {n_layers} layers into {k} stages"
+    starts, b = [], n_layers
+    for j in range(k, 0, -1):
+        b = back[j][b]
+        starts.append(b)
+    return starts[::-1]
+
+
 def assign_stages(n_stages: int, slots: int) -> tuple[list[int], int]:
     """``(rank of every pipeline stage, this rank)``: each rank of the job takes ``slots`` stages (its mesh's row or
-    column submeshes), in pipeline order, or ``GLM53_STAGES_PER_RANK`` of them."""
+    column submeshes), in pipeline order, or ``GLM53_STAGES_PER_RANK`` of them. ``GLM53_STAGE_RANKS`` names every
+    stage's rank instead (e.g. ``0,1,1,1,1,0,0,0``: a rank's stages need not be consecutive). With an MTP stage on
+    several ranks the default wraps the pipeline around rank 0: rank 0 takes stage 0 and the last stages (the model's
+    last stage and the MTP stage), the other ranks the middle in order -- so the prompt packets, the tokens read back
+    and the token loop (last stage -> stage 0) all stay on rank 0's host."""
     world = int(ttnn.distributed_context_get_size()) if ttnn.distributed_context_is_initialized() else 1
     rank = int(ttnn.distributed_context_get_rank()) if world > 1 else 0
+    if STAGE_RANKS:
+        ranks = [int(r) for r in STAGE_RANKS.split(",")]
+        assert len(ranks) == n_stages, f"GLM53_STAGE_RANKS={STAGE_RANKS}: one rank per stage ({n_stages})"
+        assert set(ranks) == set(range(world)), f"GLM53_STAGE_RANKS={STAGE_RANKS}: every rank of {world} needs a stage"
+        assert all(ranks.count(r) <= slots for r in set(ranks)), f"GLM53_STAGE_RANKS={STAGE_RANKS}: {slots} slots"
+        return ranks, rank
+    if MTP_STAGE and world > 1 and not STAGES_PER_RANK:
+        home = min(slots, n_stages - (world - 1))  # rank 0: stage 0 and the last home - 1 stages
+        middle = list(range(1, n_stages - (home - 1)))
+        ranks = [0] * n_stages
+        for j, s in enumerate(middle):
+            ranks[s] = 1 + j // slots
+        assert max(ranks) < world and set(ranks) == set(range(world)), (
+            f"{n_stages} stages do not wrap around rank 0 on {world} ranks of {slots} slots: {ranks}; "
+            "set GLM53_STAGE_RANKS"
+        )
+        return ranks, rank
     if STAGES_PER_RANK:
         counts = [int(c) for c in STAGES_PER_RANK.split(",")]
         assert len(counts) == world, f"GLM53_STAGES_PER_RANK={STAGES_PER_RANK}: one count per rank ({world})"

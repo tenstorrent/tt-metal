@@ -50,6 +50,7 @@ from models.experimental.glm53.tt.common import (
     WeightLoader,
     row_mem,
     row_norm,
+    to_row,
     verify_mem,
 )
 from models.experimental.glm53.tt.decode.attention import VERIFY_TOKENS, DecodeStep, IndexerState, VerifyStep
@@ -182,7 +183,13 @@ def vocab_sharded_argmax(ctx: TPContext, lg: ttnn.Tensor, offset: ttnn.Tensor, _
 
 class GLM53DecodeStage:
     """The layers ``layer_ids`` on one ``1 x tp`` (row) or ``tp x 1`` (column) stage, plus the embedding (``first``) and the final norm / LM head
-    (``last``). ``model_src`` is the checkpoint's :class:`~models.experimental.glm53.tt.weights.ModelSource`."""
+    (``last``). ``model_src`` is the checkpoint's :class:`~models.experimental.glm53.tt.weights.ModelSource`.
+
+    ``mtp_next``: the MTP head runs on the next stage (a :class:`GLM53MTPStage`, the pipeline's tail) instead of this
+    one. This last model stage then sends it the final-normed hidden state, the step's packet and the head's verdict
+    (``head_for_mtp`` / ``head_for_mtp_verify``) rather than emitting the next packet itself."""
+
+    is_mtp_stage = False
 
     def __init__(
         self,
@@ -198,8 +205,12 @@ class GLM53DecodeStage:
         last: bool,
         mtp_src=None,
         verify: bool = False,
+        mtp_next: bool = False,
     ):
+        assert not mtp_next or (last and mtp_src is None), "mtp_next: the last model stage, its MTP head on the next"
         self.ctx, self.cfg, self.first, self.last = ctx, cfg, first, last
+        self.mtp_next = mtp_next
+        self.tail = last and not mtp_next  # the pipeline's last stage: emits the next packet (D2H, the token loop)
         self.verify = verify  # the MTP verify step (two tokens per step) instead of the one-token step
         self.hidden = cfg.hidden_size
         self.layer_ids = layer_ids
@@ -252,7 +263,7 @@ class GLM53DecodeStage:
             from models.experimental.glm53.tt.decode.mtp import GLM53MTP
 
             self.mtp = GLM53MTP(ctx, cfg, mtp_src, model_src, cache_dir, max_seq=max_seq, verify=verify)
-        assert not verify or not last or self.mtp is not None, "the verify step drafts with the MTP head"
+        assert not verify or not self.tail or self.mtp is not None, "the verify step drafts with the MTP head"
 
     def embed_token(self, pkt: ttnn.Tensor) -> ttnn.Tensor:
         """The packet's token -> its embedding as the residual row (:func:`~..common.row_mem`)."""
@@ -288,8 +299,38 @@ class GLM53DecodeStage:
         """Last stage of a verify step: final norm of both rows -> LM head -> per-row argmax ``y0`` (the token at
         ``pos + 1``), ``y1`` (at ``pos + 2``); accept the draft when ``force`` or ``y0 == draft``; the MTP head on both
         rows drafts the token after each; the next packet (see ``V_*``), [1, 1, 1, PACKET] int32 RM in L1. ``zeros`` is
-        [1, 1, 1, PACKET - 6] int32. Accepted: ``[y1, pos + 2, row 1's draft]``; rejected: ``[y0, pos + 1, row 0's]``.
+        [1, 1, 1, PACKET] int32 zeros. Accepted: ``[y1, pos + 2, row 1's draft]``; rejected: ``[y0, pos + 1, row 0's]``.
         """
+        h, y, acc, nxt, nxt_pos, m0, m1 = self._verify_head(x, pending, pkt, step)
+        dr = self.mtp.forward_verify(h, [m0, m1], step, self.lm_head, self.vocab_offset)
+        draft = ttnn.where(acc, _f32(dr[1]), _f32(dr[0]))
+        return ttnn.concat(
+            [_i32(nxt), _i32(nxt_pos), _i32(draft), _zeros(zeros, 3), y[0], y[1], _i32(acc), _zeros(zeros, PACKET - 9)],
+            dim=3,
+            memory_config=L1,
+        )
+
+    def head_for_mtp_verify(
+        self, x: ttnn.Tensor, pending: Optional[ttnn.Tensor], pkt: ttnn.Tensor, zeros: ttnn.Tensor, step: VerifyStep
+    ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """``next_packet_verify`` up to the MTP head, for an MTP stage next (``mtp_next``) -> ``(h, mid)``: the
+        final-normed rows (the verify stream's layout) and the half-built packet ``[next, next_pos, 0, m0, m1, 0, y0,
+        y1, acc, 0 ...]`` -- the MTP rows' tokens in slots 3 / 4, which :meth:`GLM53MTPStage.next_packet_verify` turns
+        into the draft (and zeroes)."""
+        h, y, acc, nxt, nxt_pos, m0, m1 = self._verify_head(x, pending, pkt, step)
+        z = _zeros(zeros, 1)
+        mid = ttnn.concat(
+            [_i32(nxt), _i32(nxt_pos), z, _i32(m0), _i32(m1), z, y[0], y[1], _i32(acc), _zeros(zeros, PACKET - 9)],
+            dim=3,
+            memory_config=L1,
+        )
+        return h, mid
+
+    def _verify_head(self, x, pending, pkt, step: VerifyStep):
+        """The verify step's final norm, LM head and verdict -> ``(h, y, acc, next, next_pos, m0, m1)``: ``h`` the
+        final-normed rows in the verify stream's layout, ``y`` the per-row argmax (int32 RM), and the rest fp32 TILE
+        [1, 1, 1, 1] -- ``acc`` the draft accepted, ``next`` / ``next_pos`` the next step's first token and position,
+        ``m0`` / ``m1`` the tokens the MTP head's two rows take."""
         ctx, t, d = self.ctx, step.tokens, self.hidden
         h = row_norm(
             x, self.final_norm, self.cfg.rms_norm_eps, residual=pending, memory_config=verify_mem(ctx, d, t), layout=TL
@@ -300,10 +341,8 @@ class GLM53DecodeStage:
             vocab_sharded_argmax(ctx, ttnn.slice(lg, (0, 0, r, 0), (1, 1, r + 1, self.vocab_local)), self.vocab_offset)
             for r in range(t)
         ]
-        f = lambda i: ttnn.typecast(ttnn.to_layout(ttnn.slice(pkt, (0, 0, 0, i), (1, 1, 1, i + 1)), TL), ttnn.float32)
-        fl = lambda v: ttnn.typecast(ttnn.to_layout(v, TL), ttnn.float32)
-        to_i = lambda v: ttnn.to_layout(ttnn.typecast(v, ttnn.int32), RM)
-        y0, y1 = fl(y[0]), fl(y[1])
+        f = lambda i: _slot_f32(pkt, i)
+        y0, y1 = _f32(y[0]), _f32(y[1])
         draft_in = f(V_DRAFT)
         acc = ttnn.logical_or(f(V_FORCE), ttnn.eq(y0, draft_in))  # 1.0 / 0.0
         nxt = ttnn.where(acc, y1, y0)
@@ -312,23 +351,7 @@ class GLM53DecodeStage:
         # prompt token, else y1
         m0 = ttnn.where(acc, draft_in, y0)
         m1 = ttnn.where(f(V_E_VALID), f(V_E), y1)
-        dr = self.mtp.forward_verify(h, [m0, m1], step, self.lm_head, self.vocab_offset)
-        draft = ttnn.where(acc, fl(dr[1]), fl(dr[0]))
-        z3 = ttnn.slice(zeros, (0, 0, 0, 0), (1, 1, 1, 3))
-        return ttnn.concat(
-            [
-                to_i(nxt),
-                to_i(nxt_pos),
-                to_i(draft),
-                z3,
-                y[0],
-                y[1],
-                to_i(acc),
-                ttnn.slice(zeros, (0, 0, 0, 3), (1, 1, 1, PACKET - 6)),
-            ],
-            dim=3,
-            memory_config=L1,
-        )
+        return h, y, acc, nxt, nxt_pos, m0, m1
 
     def run_layers(
         self, x: ttnn.Tensor, step: DecodeStep, idx_in: Optional[ttnn.Tensor] = None
@@ -358,19 +381,114 @@ class GLM53DecodeStage:
 
         The argmax is two-level: each chip takes the max of its vocab shard and its (global) index, one all-gather
         swaps the ``tp`` pairs, and the first chip holding the largest max wins -- the global argmax with its
-        first-index tie-break, without gathering the logits."""
+        first-index tie-break, without gathering the logits. ``zeros`` is [1, 1, 1, PACKET] int32."""
+        h, tok, nxt = self._head(x, pending, pkt)
+        if self.mtp is None:
+            return ttnn.concat([tok, nxt, _zeros(zeros, PACKET - 2)], dim=3, memory_config=L1)
+        mtp_tok = _slot(pkt, 2) if mtp_from_packet else tok
+        draft = self.mtp.forward(h, mtp_tok, step, self.lm_head, self.vocab_offset)
+        return ttnn.concat([tok, nxt, draft, _zeros(zeros, PACKET - 3)], dim=3, memory_config=L1)
+
+    def head_for_mtp(
+        self, x: ttnn.Tensor, pending: Optional[ttnn.Tensor], pkt: ttnn.Tensor, zeros: ttnn.Tensor
+    ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """``next_packet`` up to the MTP head, for an MTP stage next (``mtp_next``) -> ``(h_row, mid)``: the
+        final-normed hidden state as a [1, 1, 1, D] RM row in L1 (interleaved, for the socket) and ``[argmax, pos + 1,
+        0 ...]``, which :meth:`GLM53MTPStage.next_packet` completes with the draft."""
+        h, tok, nxt = self._head(x, pending, pkt)
+        h_row = ttnn.to_memory_config(to_row(self.ctx, h), L1)
+        return h_row, ttnn.concat([tok, nxt, _zeros(zeros, PACKET - 2)], dim=3, memory_config=L1)
+
+    def _head(self, x, pending, pkt):
+        """Final norm -> LM head -> argmax -> ``(h, argmax, pos + 1)``: ``h`` [1, 1, 32, D] TILE (row 0), the other two
+        [1, 1, 1, 1] int32 RM."""
         ctx = self.ctx
         h = row_norm(x, self.final_norm, self.cfg.rms_norm_eps, residual=pending, layout=TL)  # [1, 1, 1(32), D]
         lg = ttnn.matmul(h, self.lm_head, compute_kernel_config=ctx.hifi2, memory_config=DRAM)  # [1, 1, 32, V / tp]
         lg = ttnn.slice(lg, (0, 0, 0, 0), (1, 1, 1, self.vocab_local))  # row 0
         tok = vocab_sharded_argmax(ctx, lg, self.vocab_offset)
-        pos_f = ttnn.typecast(ttnn.to_layout(ttnn.slice(pkt, (0, 0, 0, 1), (1, 1, 1, 2)), TL), ttnn.float32)
-        nxt = ttnn.to_layout(ttnn.typecast(ttnn.add(pos_f, 1.0), ttnn.int32), RM)
-        if self.mtp is None:
-            return ttnn.concat([tok, nxt, zeros], dim=3, memory_config=L1)
-        mtp_tok = ttnn.slice(pkt, (0, 0, 0, 2), (1, 1, 1, 3)) if mtp_from_packet else tok
-        draft = self.mtp.forward(h, mtp_tok, step, self.lm_head, self.vocab_offset)
-        return ttnn.concat([tok, nxt, draft, zeros], dim=3, memory_config=L1)
+        nxt = _i32(ttnn.add(_slot_f32(pkt, 1), 1.0))
+        return h, tok, nxt
+
+
+def _slot(pkt: ttnn.Tensor, i: int) -> ttnn.Tensor:
+    """Slot ``i`` of a packet, [1, 1, 1, 1] int32 RM."""
+    return ttnn.slice(pkt, (0, 0, 0, i), (1, 1, 1, i + 1))
+
+
+def _f32(v: ttnn.Tensor) -> ttnn.Tensor:
+    """[1, 1, 1, 1] int32 RM -> fp32 TILE (exact below 2^24)."""
+    return ttnn.typecast(ttnn.to_layout(v, TL), ttnn.float32)
+
+
+def _slot_f32(pkt: ttnn.Tensor, i: int) -> ttnn.Tensor:
+    return _f32(_slot(pkt, i))
+
+
+def _i32(v: ttnn.Tensor) -> ttnn.Tensor:
+    """[1, 1, 1, 1] fp32 TILE -> int32 RM."""
+    return ttnn.to_layout(ttnn.typecast(v, ttnn.int32), RM)
+
+
+def _zeros(zeros: ttnn.Tensor, n: int) -> ttnn.Tensor:
+    """The first ``n`` of a [1, 1, 1, PACKET] int32 zeros row."""
+    return ttnn.slice(zeros, (0, 0, 0, 0), (1, 1, 1, n))
+
+
+class GLM53MTPStage:
+    """The MTP head (layer 78) alone on the pipeline's last stage, after the model's last stage (built with
+    ``mtp_next``): it receives that stage's final-normed hidden state, the step's packet and the head's half-built next
+    packet, drafts with :class:`~.mtp.GLM53MTP`, and emits the next packet (to the host, and back to stage 0) exactly
+    as a last stage holding the MTP head would. It holds its own copy of the LM head (the MTP's head is the model's)
+    and the RoPE tables for its layer's step."""
+
+    is_mtp_stage = True
+    first, last, tail, mtp_next = False, True, True, False
+    mirror = export = None
+
+    def __init__(self, ctx: TPContext, cfg, mtp_src, model_src, cache_dir, *, max_seq: int, verify: bool = False):
+        from models.experimental.glm53.tt.decode.mtp import GLM53MTP
+
+        self.ctx, self.cfg, self.verify = ctx, cfg, verify
+        self.hidden = cfg.hidden_size
+        self.layer_ids = [cfg.mtp_layer_idx]
+        self.layers: list[GLM53DecoderLayer] = []
+        load = WeightLoader(ctx, cache_dir, "model")
+        self.tables = DecodeStep.rope_tables(ctx, cfg, max_seq)
+        self.lm_head = load("lm_head", lambda: model_src.lm_head().t(), dtype=LM_HEAD_DTYPE, shard_dim=-1)
+        self.vocab_local = self.lm_head.shape[-1]
+        self.vocab_offset, _ = argmax_constants(ctx, self.vocab_local)
+        self.mtp = GLM53MTP(ctx, cfg, mtp_src, model_src, cache_dir, max_seq=max_seq, verify=verify)
+        self.layers.append(self.mtp.layer)
+
+    def next_packet(
+        self, h_row: ttnn.Tensor, pkt: ttnn.Tensor, mid: ttnn.Tensor, zeros: ttnn.Tensor, mtp_from_packet: bool
+    ) -> ttnn.Tensor:
+        """The one-token step: ``mid`` ``[argmax, pos + 1, 0 ...]`` from the model's last stage -> ``[argmax, pos + 1,
+        draft, 0 ...]`` (see :meth:`GLM53DecodeStage.next_packet`), the MTP layer run at the step's position."""
+        step = DecodeStep.from_packet(self.cfg, pkt, self.tables)
+        mtp_tok = _slot(pkt, 2) if mtp_from_packet else _slot(mid, 0)
+        draft = self.mtp.forward(h_row, mtp_tok, step, self.lm_head, self.vocab_offset)
+        return ttnn.concat(
+            [ttnn.slice(mid, (0, 0, 0, 0), (1, 1, 1, 2)), draft, _zeros(zeros, PACKET - 3)], dim=3, memory_config=L1
+        )
+
+    def next_packet_verify(self, h: ttnn.Tensor, pkt: ttnn.Tensor, mid: ttnn.Tensor, zeros: ttnn.Tensor) -> ttnn.Tensor:
+        """The verify step: ``mid`` from :meth:`GLM53DecodeStage.head_for_mtp_verify` -> the verify packet (``V_*``),
+        as :meth:`GLM53DecodeStage.next_packet_verify` builds it."""
+        step = VerifyStep.from_packet(self.cfg, pkt, self.tables)
+        dr = self.mtp.forward_verify(h, [_slot_f32(mid, 3), _slot_f32(mid, 4)], step, self.lm_head, self.vocab_offset)
+        draft = ttnn.where(_slot_f32(mid, V_ACC), _f32(dr[1]), _f32(dr[0]))
+        return ttnn.concat(
+            [
+                ttnn.slice(mid, (0, 0, 0, 0), (1, 1, 1, 2)),
+                _i32(draft),
+                _zeros(zeros, 3),
+                ttnn.slice(mid, (0, 0, 0, 6), (1, 1, 1, PACKET)),
+            ],
+            dim=3,
+            memory_config=L1,
+        )
 
 
 class _StageTrace:
@@ -396,14 +514,13 @@ class _StageTrace:
             )
         else:
             self.row_in = _l1_zeros(ctx, (1, 1, 1, stage.hidden), ttnn.bfloat16)
-        if self.verify:
-            n_out = 6  # [next, next_pos, draft, 0, 0, 0]; the zeros fill the rest
-        else:
-            n_out = 3 if stage.last and stage.mtp is not None else 2  # [token, pos(, draft)]
-        self.zeros = _l1_zeros(ctx, (1, 1, 1, PACKET - n_out), ttnn.int32) if stage.last else None
+        # the packet builders slice what they need of one zeros row
+        self.zeros = _l1_zeros(ctx, (1, 1, 1, PACKET), ttnn.int32) if stage.last else None
+        # an MTP stage: the model's last stage's half-built next packet (row_in is its final-normed hidden state)
+        self.mid = _l1_zeros(ctx, (1, 1, 1, PACKET), ttnn.int32) if stage.is_mtp_stage else None
         self.idx_in = None if stage.mirror is None else _l1_zeros(ctx, (1, 1, 1, stage.mirror.width), ttnn.bfloat16)
         self.d2h = None
-        if stage.last:
+        if stage.tail:
             self.d2h = ttnn.D2HSocket(
                 ctx.device, ttnn.MeshCoreCoord(ttnn.MeshCoordinate(0, 0), D2H_CORE), D2H_FIFO_BYTES
             )
@@ -418,6 +535,8 @@ class _StageTrace:
         (see the module docstring). A single-stage pipeline uses both halves."""
         recv_loop, send_loop = form
         st = self.stage
+        if st.is_mtp_stage:
+            return self._graph_mtp(send_loop)
         if self.verify:
             return self._graph_verify(recv_loop, send_loop)
         if st.first:
@@ -432,14 +551,12 @@ class _StageTrace:
             x = ttnn.to_memory_config(self.row_in, row_mem(st.ctx, st.hidden))  # a copy: the layers update it
         step = DecodeStep.from_packet(st.cfg, self.pkt, st.tables)
         x, pending = st.run_layers(x, step, self.idx_in)
-        if st.last:
+        if st.mtp_next:  # the MTP stage finishes the packet: hand it the hidden state, the packet and the head's half
+            h_row, mid = st.head_for_mtp(x, pending, self.pkt, self.zeros)
+            self._send_to_mtp(h_row, mid)
+        elif st.last:
             nxt = st.next_packet(x, pending, self.pkt, self.zeros, step, mtp_from_packet=not send_loop)
-            ttnn.experimental.send_async_d2h(ttnn.reshape(nxt, (1, PACKET)), self.d2h)
-            if send_loop:
-                if self.loop_send is None:  # single stage (no fabric link to itself): the next step's packet in place
-                    ttnn.copy(nxt, self.pkt)
-                else:
-                    ttnn.experimental.send_direct_async(nxt, self.loop_send)
+            self._emit(nxt, send_loop)
         else:
             last_layer = st.layers[-1]
             flush(x, pending, last_layer.input_norm, last_layer.eps)
@@ -464,24 +581,50 @@ class _StageTrace:
             x = self.row_in
         step = VerifyStep.from_packet(st.cfg, self.pkt, st.tables)
         x, pending = st.run_layers_verify(x, step)
-        if st.last:
+        if st.mtp_next:
+            h, mid = st.head_for_mtp_verify(x, pending, self.pkt, self.zeros, step)
+            self._send_to_mtp(h, mid)
+        elif st.last:
             nxt = st.next_packet_verify(x, pending, self.pkt, self.zeros, step)
-            ttnn.experimental.send_async_d2h(ttnn.reshape(nxt, (1, PACKET)), self.d2h)
-            if send_loop:
-                if self.loop_send is None:
-                    ttnn.copy(nxt, self.pkt)
-                else:
-                    ttnn.experimental.send_direct_async(nxt, self.loop_send)
+            self._emit(nxt, send_loop)
         else:
             last_layer = st.layers[-1]
             flush(x, pending, last_layer.input_norm, last_layer.eps)
             ttnn.experimental.send_direct_async(x, self.send)
             ttnn.experimental.send_direct_async(self.pkt, self.send)
 
+    def _graph_mtp(self, send_loop: bool) -> None:
+        """``graph`` for a :class:`GLM53MTPStage`: receive the model's last stage's final-normed hidden state, the step's
+        packet and its half-built next packet (as :meth:`_send_to_mtp` sends them), draft, emit the next packet."""
+        st = self.stage
+        ttnn.experimental.recv_direct_async(self.row_in, self.recv)
+        ttnn.experimental.recv_direct_async(self.pkt, self.recv)
+        ttnn.experimental.recv_direct_async(self.mid, self.recv)
+        if self.verify:
+            nxt = st.next_packet_verify(self.row_in, self.pkt, self.mid, self.zeros)
+        else:
+            nxt = st.next_packet(self.row_in, self.pkt, self.mid, self.zeros, mtp_from_packet=not send_loop)
+        self._emit(nxt, send_loop)
+
+    def _send_to_mtp(self, h: ttnn.Tensor, mid: ttnn.Tensor) -> None:
+        """The model's last stage (``mtp_next``) -> the MTP stage: the hidden state, this step's packet, the half."""
+        ttnn.experimental.send_direct_async(h, self.send)
+        ttnn.experimental.send_direct_async(self.pkt, self.send)
+        ttnn.experimental.send_direct_async(mid, self.send)
+
+    def _emit(self, nxt: ttnn.Tensor, send_loop: bool) -> None:
+        """The pipeline's tail: the next packet to the host and (``send_loop``) back to stage 0."""
+        ttnn.experimental.send_async_d2h(ttnn.reshape(nxt, (1, PACKET)), self.d2h)
+        if send_loop:
+            if self.loop_send is None:  # single stage (no fabric link to itself): the next step's packet in place
+                ttnn.copy(nxt, self.pkt)
+            else:
+                ttnn.experimental.send_direct_async(nxt, self.loop_send)
+
     def forms(self) -> list[tuple[bool, bool]]:
         """The forms this stage is ever run in."""
         recv = [False, True] if self.stage.first else [False]
-        send = [False, True] if self.stage.last else [False]
+        send = [False, True] if self.stage.tail else [False]
         return [(r, s) for r in recv for s in send]
 
     def capture(self, form: tuple[bool, bool]) -> None:
@@ -527,12 +670,17 @@ class GLM53TracedDecoder:
         else:
             rank = int(ttnn.distributed_context_get_rank())
         self.rank, self.stage_ranks = rank, list(stage_ranks)
+        # A rank's stages need not be consecutive (e.g. stage 0 and the last ones on rank 0, the middle on rank 1, so
+        # the token loop and the host's packets stay on one host): each stage is its own submesh with its own command
+        # queue and every receive waits on device, so a rank posts its stages' steps in pipeline order and none blocks.
         mine = [i for i, r in enumerate(self.stage_ranks) if r == rank]
         assert len(mine) == len(stages), f"rank {rank} drives stages {mine}, but was given {len(stages)}"
-        assert all(b == a + 1 for a, b in zip(mine, mine[1:])), f"rank {rank}'s stages {mine} are not consecutive"
         n = len(self.stage_ranks)
         for i, st in zip(mine, stages):
-            assert st.first == (i == 0) and st.last == (i == n - 1), f"stage {i}: first / last flags"
+            assert st.first == (i == 0) and st.tail == (i == n - 1), f"stage {i}: first / last flags"
+            assert not st.mtp_next or i == n - 2, f"stage {i}: mtp_next on a stage other than the one before the last"
+            if st.mtp_next and self.stage_ranks[n - 1] == rank:
+                assert stages[mine.index(n - 1)].is_mtp_stage, f"stage {i}: mtp_next, but the last stage has no MTP"
         self.n_stages = n
         self.stages = {i: _StageTrace(s) for i, s in zip(mine, stages)}  # global stage index -> trace
         self.verify = stages[0].verify  # MTP speculative decode: two tokens a step (see V_*)
