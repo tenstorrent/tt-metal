@@ -111,10 +111,10 @@ def test_m4_chunked_layer(mesh_device, device_params, layer, chunk):
 
     results = {}
     # Caches read back through the same prefix gather the attention uses.
-    lat = _natural(_host(dut.attn._slot_prefix(caches.latent, 1, TOTAL // sp)).reshape(-1, cfg.head_dim), sp, cl)
+    lat = _natural(_host(dut.attn._slot_prefix(caches, "latent", 1, 0, TOTAL // sp)).reshape(-1, cfg.head_dim), sp, cl)
     inv = torch.argsort(latent_perm(cfg.head_dim, cfg.rotary_dim))
     results["latent"] = _pcc("latent cache (user 1)", ref.kv_rows, lat[:, inv], 0.99)
-    keys = _natural(_host(dut.attn._slot_prefix(caches.keys, 1, TOTAL // sp // cfg.pool_ratio)).reshape(
+    keys = _natural(_host(dut.attn._slot_prefix(caches, "keys", 1, 0, TOTAL // sp // cfg.pool_ratio)).reshape(
         -1, cfg.idx_dim), sp, cl // cfg.pool_ratio)
     results["index_keys"] = _pcc("key cache (user 1)", ref.index_keys[:, index_perm(cfg.idx_dim, cfg.idx_rotary_dim)], keys,
                                   0.99)

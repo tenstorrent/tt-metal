@@ -151,15 +151,20 @@ class TtM4PrefillRuntime:
         return self._pack(x, pre)
 
     def compile(self, kv_cache: M4Caches) -> None:
-        """Warm the program cache: a first chunk (start 0) and a cache-read chunk (start = chunk) on slot 0. Every
-        offset and slot is a runtime argument; the warm-up writes rows the real run overwrites."""
+        """Warm the program cache: one chunk per prefix bucket (chunked.prefix_buckets) on slot 0, at the bucket's last
+        chunk index, so every chunk index of every request reuses a compiled program set (PERF_GAPS P12). Offsets and
+        slots are runtime arguments; the warm-up writes rows the real run overwrites."""
+        from .chunked import prefix_buckets
+
         cfg = self.config
         t0 = time.perf_counter()
-        starts = [0] + ([cfg.chunk_size] if cfg.max_seq_len >= 2 * cfg.chunk_size else [])
+        buckets = prefix_buckets(cfg.max_seq_len // cfg.chunk_size)
+        starts = [(b - 1) * cfg.chunk_size for b in buckets]
         for s in starts:
             self.prefill_chunk(self.make_chunk_input([0] * cfg.chunk_size, s), kv_cache, 0, s, s + cfg.chunk_size)
         ttnn.synchronize_device(self.mesh_device)
-        logger.info(f"[minimax_m4] compile(): {len(starts)} warm-up chunks in {time.perf_counter() - t0:.1f}s")
+        logger.info(f"[minimax_m4] compile(): {len(starts)} warm-up chunks (prefix buckets {buckets} slabs) in "
+                    f"{time.perf_counter() - t0:.1f}s")
         self.compiled = True
 
     def set_layer_completion_sink(self, sink) -> None:
@@ -198,10 +203,9 @@ class TtM4PrefillRuntime:
             g = ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float().reshape(sp, nslab, chunk_local, -1)
             return g.permute(1, 0, 2, 3).reshape(sp * nslab * chunk_local, -1)
 
-        slot = slot_id * kv_cache.num_layers + layer_slot
-        lat = natural(att._slot_prefix(kv_cache.latent, slot, nslab * cl), nslab * cl, cl)[:n_tokens]
+        lat = natural(att._slot_prefix(kv_cache, "latent", slot_id, layer_slot, nslab * cl), nslab * cl, cl)[:n_tokens]
         r = self.cfg.pool_ratio
-        keys = natural(att._slot_prefix(kv_cache.keys, slot, nslab * cl // r), nslab * cl // r, cl // r)
+        keys = natural(att._slot_prefix(kv_cache, "keys", slot_id, layer_slot, nslab * cl // r), nslab * cl // r, cl // r)
         return lat, keys[: n_tokens // r]
 
 
