@@ -79,7 +79,7 @@ def _layer_steps(chip_of: torch.Tensor, counts: torch.Tensor, mesh_shape: tuple[
         load = torch.zeros(layers, len(chip), dtype=counts.dtype).scatter_add_(1, chip_of, counts)
         busiest = load.argmax(1, keepdim=True)
         mine = torch.nonzero(chip_of == busiest)[:, 1].reshape(layers, -1)
-        theirs = torch.nonzero(partners[busiest, chip_of])[:, 1].reshape(layers, -1)
+        theirs = torch.nonzero(partners[busiest[:, 0]].gather(1, chip_of))[:, 1].reshape(layers, -1)
         their_chip = chip_of.gather(1, theirs)
         delta = counts.gather(1, theirs)[:, None, :] - counts.gather(1, mine)[:, :, None]
         others = load.scatter(1, busiest, -torch.inf).topk(2, dim=1)
