@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Horizon x2 mesh fabric API tests — unified common helpers.
-// All tests run under FABRIC_ALL_TO_ALL (the production Horizon fabric config).
+// All tests run under FABRIC_2D (the production Horizon mesh fabric config).
 // Uses sender + checker kernel pattern matching NightlyFabric2DFixture.
 
 #include "common/device_fixture.hpp"
@@ -42,7 +42,7 @@ protected:
             mgd_path,
             {{tt::tt_fabric::FabricNodeId(tt::tt_fabric::MeshId{0}, 0), 0},
              {tt::tt_fabric::FabricNodeId(tt::tt_fabric::MeshId{0}, 1), 1}});
-        tt::tt_fabric::SetFabricConfig(tt::tt_fabric::FabricConfig::FABRIC_ALL_TO_ALL);
+        tt::tt_fabric::SetFabricConfig(tt::tt_fabric::FabricConfig::FABRIC_2D);
         QuasarMeshDeviceSingleCardFixture::SetUp();
     }
 

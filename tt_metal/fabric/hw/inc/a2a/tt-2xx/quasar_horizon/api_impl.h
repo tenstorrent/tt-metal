@@ -4,9 +4,8 @@
 
 // Horizon (Quasar 2xx) all-to-all (a2a) API implementation.
 // Direct crossbar writes via noc_async_write; no EDM routers, no packet headers.
-// Implemented: fabric_unicast_noc_unicast_write (stateless),
-//              fabric_unicast_noc_scatter_write (stateless).
-// All other functions are TODO stubs (commented out pending design).
+// Stateless unicast and scatter write are implemented here.
+// CM and stateful variants live in mesh/api_impl.h, which calls these functions.
 
 #pragma once
 
@@ -59,48 +58,6 @@ FORCE_INLINE void fabric_unicast_noc_unicast_write(
     noc_async_write(src_addr, remote_addr, size);
 }
 
-// ConnectionManager overload — TODO: pending FABRIC_2D / FABRIC_ALL_TO_ALL guard resolution
-// FORCE_INLINE void fabric_unicast_noc_unicast_write(
-//     tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
-//     uint8_t route_id,
-//     uint32_t src_addr,
-//     uint32_t size,
-//     tt::tt_fabric::NocUnicastCommandHeader noc_unicast_command_header);
-
-// template <UnicastWriteUpdateMask UpdateMask, typename FabricSenderType, typename CommandHeaderT>
-// FORCE_INLINE void fabric_unicast_noc_unicast_write_with_state(...);  // TODO
-//
-// template <UnicastWriteUpdateMask UpdateMask, typename CommandHeaderT>
-// FORCE_INLINE void fabric_unicast_noc_unicast_write_with_state(
-//     tt::tt_fabric::RoutingPlaneConnectionManager& ..., ...);  // TODO
-//
-// template <UnicastWriteUpdateMask UpdateMask, typename CommandHeaderT>
-// FORCE_INLINE void fabric_unicast_noc_unicast_write_set_state(...);  // TODO
-//
-// template <UnicastWriteUpdateMask UpdateMask, typename CommandHeaderT>
-// FORCE_INLINE void fabric_unicast_noc_unicast_write_set_state(
-//     tt::tt_fabric::RoutingPlaneConnectionManager& ..., ...);  // TODO
-
-// template <typename FabricSenderType>
-// FORCE_INLINE void fabric_unicast_noc_unicast_atomic_inc(...);  // TODO
-//
-// FORCE_INLINE void fabric_unicast_noc_unicast_atomic_inc(
-//     tt::tt_fabric::RoutingPlaneConnectionManager& ..., ...);  // TODO
-//
-// template <UnicastAtomicIncUpdateMask UpdateMask, typename FabricSenderType, typename CommandHeaderT>
-// FORCE_INLINE void fabric_unicast_noc_unicast_atomic_inc_with_state(...);  // TODO
-//
-// template <UnicastAtomicIncUpdateMask UpdateMask, typename CommandHeaderT>
-// FORCE_INLINE void fabric_unicast_noc_unicast_atomic_inc_with_state(
-//     tt::tt_fabric::RoutingPlaneConnectionManager& ..., ...);  // TODO
-//
-// template <UnicastAtomicIncUpdateMask UpdateMask, typename CommandHeaderT>
-// FORCE_INLINE void fabric_unicast_noc_unicast_atomic_inc_set_state(...);  // TODO
-//
-// template <UnicastAtomicIncUpdateMask UpdateMask, typename CommandHeaderT>
-// FORCE_INLINE void fabric_unicast_noc_unicast_atomic_inc_set_state(
-//     tt::tt_fabric::RoutingPlaneConnectionManager& ..., ...);  // TODO
-
 FORCE_INLINE void fabric_unicast_noc_scatter_write(
     uint8_t dst_dev_id,
     uint16_t dst_mesh_id,
@@ -122,67 +79,5 @@ FORCE_INLINE void fabric_unicast_noc_scatter_write(
         src_offset += chunk_size;
     }
 }
-
-// ConnectionManager overload — TODO: pending FABRIC_2D / FABRIC_ALL_TO_ALL guard resolution
-// FORCE_INLINE void fabric_unicast_noc_scatter_write(
-//     tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
-//     uint8_t route_id,
-//     uint32_t src_addr,
-//     uint32_t size,
-//     tt::tt_fabric::NocUnicastScatterCommandHeader noc_unicast_scatter_command_header);
-
-// template <typename FabricSenderType, bool SetRoute>
-// FORCE_INLINE void fabric_unicast_noc_fused_scatter_write_atomic_inc(...);  // TODO
-//
-// FORCE_INLINE void fabric_unicast_noc_fused_scatter_write_atomic_inc(
-//     tt::tt_fabric::RoutingPlaneConnectionManager& ..., ...);  // TODO
-//
-// template <UnicastFusedScatterWriteAtomicIncUpdateMask UpdateMask, ...>
-// FORCE_INLINE void fabric_unicast_noc_fused_scatter_write_atomic_inc_with_state(...);  // TODO
-//
-// template <UnicastFusedScatterWriteAtomicIncUpdateMask UpdateMask, ...>
-// FORCE_INLINE void fabric_unicast_noc_fused_scatter_write_atomic_inc_set_state(...);  // TODO
-
-// template <UnicastScatterWriteUpdateMask UpdateMask, typename FabricSenderType, typename CommandHeaderT>
-// FORCE_INLINE void fabric_unicast_noc_scatter_write_with_state(...);  // TODO
-//
-// template <UnicastScatterWriteUpdateMask UpdateMask, typename CommandHeaderT>
-// FORCE_INLINE void fabric_unicast_noc_scatter_write_with_state(
-//     tt::tt_fabric::RoutingPlaneConnectionManager& ..., ...);  // TODO
-//
-// template <UnicastScatterWriteUpdateMask UpdateMask, typename CommandHeaderT>
-// FORCE_INLINE void fabric_unicast_noc_scatter_write_set_state(...);  // TODO
-//
-// template <UnicastScatterWriteUpdateMask UpdateMask, typename CommandHeaderT>
-// FORCE_INLINE void fabric_unicast_noc_scatter_write_set_state(
-//     tt::tt_fabric::RoutingPlaneConnectionManager& ..., ...);  // TODO
-
-// template <typename FabricSenderType>
-// FORCE_INLINE void fabric_unicast_noc_unicast_inline_write(...);  // TODO
-//
-// FORCE_INLINE void fabric_unicast_noc_unicast_inline_write(
-//     tt::tt_fabric::RoutingPlaneConnectionManager& ..., ...);  // TODO
-//
-// template <UnicastInlineWriteUpdateMask UpdateMask, ...>
-// FORCE_INLINE void fabric_unicast_noc_unicast_inline_write_with_state(...);  // TODO
-//
-// template <UnicastInlineWriteUpdateMask UpdateMask, ...>
-// FORCE_INLINE void fabric_unicast_noc_unicast_inline_write_set_state(...);  // TODO
-
-// template <typename FabricSenderType, bool SetRoute>
-// FORCE_INLINE void fabric_unicast_noc_fused_unicast_with_atomic_inc(...);  // TODO
-//
-// FORCE_INLINE void fabric_unicast_noc_fused_unicast_with_atomic_inc(
-//     tt::tt_fabric::RoutingPlaneConnectionManager& ..., ...);  // TODO
-//
-// template <UnicastFusedAtomicIncUpdateMask UpdateMask, ...>
-// FORCE_INLINE void fabric_unicast_noc_fused_unicast_with_atomic_inc_with_state(...);  // TODO
-//
-// template <UnicastFusedAtomicIncUpdateMask UpdateMask, ...>
-// FORCE_INLINE void fabric_unicast_noc_fused_unicast_with_atomic_inc_set_state(...);  // TODO
-
-// All fabric_multicast_* functions — TODO (not applicable to a2a topology)
-
-// All addrgen overloads — TODO
 
 }  // namespace tt::tt_fabric::a2a::experimental
