@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// The primary interpreter's walk, interpreters that need more than their value, and the analyses beside them: each
-// reads what it needs from the value's context, or the slot's location, built as the walk builds it, against the
-// manifest's hand-built facts. No device.
+// How decode shows a value: kernel structs as the serializer writes them, the kernel types' Serializers, the
+// interpreters that need the value's context, and the analyses beside them, each against the manifest's hand-built
+// facts. What each value is shown as is checked against describe_interpreted. No device.
 
 #include <gtest/gtest.h>
 
@@ -18,42 +18,34 @@
 #include <variant>
 #include <vector>
 
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_describe.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_interpret.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_mesh_geometry.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_packet_path.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_router_analysis.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
+#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_type_registry.hpp"
 
 #include "../../manifest/support/manifest_test_facts.hpp"
 
 namespace tt::tt_fabric::decode {
 namespace {
 
-// Types for the walk's cases, so each test names the case it covers rather than a kernel struct's members.
-enum class WalkColor : uint8_t { RED = 1, GREEN = 2 };
+// Types for the cases of a kernel struct, so each test names the case it covers rather than a kernel struct's members.
+enum class KernelColor : uint8_t { RED = 1, GREEN = 2 };
 
-struct WalkStruct {
+struct KernelStruct {
     uint32_t word;
-    WalkColor color;
+    KernelColor color;
     std::array<std::array<uint8_t, 2>, 2> nested_array;
-    // WorkerXY has its own interpreter.
+    // WorkerXY has its own Serializer.
     WorkerXY xy;
 };
 
-struct WalkWithConstructor {
-    WalkWithConstructor() : word(0) {}
+struct KernelStructWithConstructor {
+    KernelStructWithConstructor() : word(0) {}
     uint32_t word;
-};
-
-union WalkUnion {
-    uint64_t full;
-    uint32_t halves[2];
-};
-
-struct WalkWithFloat {
-    uint32_t word;
-    float ratio;
 };
 
 // make_facts' rank: router E0 on M0/C0, a 1D run whose header is LowLatencyPacketHeaderT<0>.
@@ -89,9 +81,24 @@ protected:
     std::optional<RankContext> rank_;
 };
 
-// A header never written: all zero bytes, as decode reads a slot. The header has no default constructor.
-LowLatencyPacketHeaderT<0> make_unwritten_header() {
-    return std::bit_cast<LowLatencyPacketHeaderT<0>>(std::array<std::byte, sizeof(LowLatencyPacketHeaderT<0>)>{});
+// A T of all zero bytes, as decode reads an unwritten region. A header has no default constructor.
+template <typename T>
+T make_zero_value() {
+    return std::bit_cast<T>(std::array<std::byte, sizeof(T)>{});
+}
+
+// A header never written.
+LowLatencyPacketHeaderT<0> make_unwritten_header() { return make_zero_value<LowLatencyPacketHeaderT<0>>(); }
+
+// What `written` holds matches what describe_interpreted<T> says T's interpreter shows.
+template <typename T>
+void expect_interpreted_as_described(const json& written) {
+    visualizer::DescribedType described;
+    described.root = describe_interpreted<T>(described.definitions);
+    EXPECT_EQ(
+        visualizer::find_description_mismatches(written, described.root, described.definitions),
+        std::vector<std::string>{})
+        << written.dump();
 }
 
 // A 1D header that writes on the first router that reads it.
@@ -105,10 +112,9 @@ LowLatencyPacketHeaderT<0> make_write_here_header() {
 TEST_F(DecodeInterpretTest, CodeProfilingTimerIsNamedByItsElement) {
     get_router().fields.at(0).code_profiling_timers = 0b1;
     const std::string path = manifest::format_fields_member_region_path("", 0, "code_profiling");
-    const json out =
-        Interpreter<CodeProfilingTimerResult>::make_json(CodeProfilingTimerResult{}, make_context(path, 0));
+    const json out = make_interpreted_json(CodeProfilingTimerResult{}, make_context(path, 0));
 
-    EXPECT_EQ(out.at("timer").at("name"), "receiver_channel_forward");
+    EXPECT_EQ(out.at("timer"), "receiver_channel_forward");
     // Whether the ERISC has the timer on is the region's analysis, not the value's.
     EXPECT_FALSE(out.contains("enabled"));
 }
@@ -154,7 +160,7 @@ TEST_F(DecodeInterpretTest, TelemetryShowsEveryStatisticAsRead) {
     value.static_info.version = facts_.arch.fabric_telemetry_version;
     value.dynamic_info.erisc[0].tx_heartbeat.full = 5;
 
-    const json out = Interpreter<FabricTelemetry>::make_json(value, make_context("l1_areas/fabric_telemetry"));
+    const json out = make_interpreted_json(value, make_context("l1_areas/fabric_telemetry"));
 
     EXPECT_EQ(out.at("dynamic_info").at("erisc").at(0).at("tx_heartbeat"), 5);
     EXPECT_FALSE(out.at("dynamic_info").at("tx_bandwidth").is_null());
@@ -167,7 +173,7 @@ TEST_F(DecodeInterpretTest, TelemetryShowsItsMaskAndPostcodeNamed) {
     value.dynamic_info.tx_bandwidth.elapsed_cycles.full = uint64_t{1} << 40;
     value.postcode = 3;
 
-    const json out = Interpreter<FabricTelemetry>::make_json(value, make_context("l1_areas/fabric_telemetry"));
+    const json out = make_interpreted_json(value, make_context("l1_areas/fabric_telemetry"));
 
     // supported_stats is a mask: each statistic set in it by name, and the bit none names.
     const json& supported_stats = out.at("static_info").at("supported_stats");
@@ -175,13 +181,13 @@ TEST_F(DecodeInterpretTest, TelemetryShowsItsMaskAndPostcodeNamed) {
     EXPECT_EQ(supported_stats.at("unnamed_bits"), 0x40);
     // A timestamp is its whole 64-bit word.
     EXPECT_EQ(out.at("dynamic_info").at("tx_bandwidth").at("elapsed_cycles"), uint64_t{1} << 40);
-    // postcode is the kernel's EDMStatus.
-    EXPECT_EQ(out.at("postcode").at("value"), 3);
+    // postcode is the kernel's EDMStatus: its name, or, as here, a value no enumerator names, its number.
+    EXPECT_EQ(out.at("postcode"), "3");
 }
 
 TEST_F(DecodeInterpretTest, ReceiverSlotsPathStartsAtItsOwnRouter) {
-    const std::vector<PathNode> nodes = trace_header_path(
-        make_write_here_header(), make_slot_location({.is_receiver = true, .vc = 0, .channel = 0}));
+    const std::vector<PathNode> nodes =
+        trace_header_path(make_write_here_header(), make_slot_location({.is_receiver = true, .vc = 0, .channel = 0}));
 
     ASSERT_EQ(nodes.size(), 1u);
     const Hop* hop = std::get_if<Hop>(&nodes[0]);
@@ -195,7 +201,7 @@ TEST_F(DecodeInterpretTest, ReceiverSlotsPathStartsAtItsOwnRouter) {
 TEST_F(DecodeInterpretTest, HeaderShowsItsRouteAndNoPath) {
     const std::string path =
         manifest::format_channel_region_path({.is_receiver = true, .vc = 0, .channel = 0}) + "/ring_buffer";
-    const json out = Interpreter<LowLatencyPacketHeaderT<0>>::make_json(make_write_here_header(), make_context(path));
+    const json out = make_interpreted_json(make_write_here_header(), make_context(path));
 
     EXPECT_FALSE(out.at("route").is_null());
     // Where the route takes the packet is the ring buffer's analysis, not the header's.
@@ -208,19 +214,19 @@ TEST_F(DecodeInterpretTest, UnwrittenSlotIsShownAndNotWritten) {
         manifest::format_channel_region_path({.is_receiver = true, .vc = 0, .channel = 0}) + "/ring_buffer";
 
     // The interpreter shows the zeros as read; whether a packet was ever written there is the analysis's.
-    EXPECT_TRUE(Interpreter<LowLatencyPacketHeaderT<0>>::make_json(header, make_context(path)).is_object());
+    EXPECT_TRUE(make_interpreted_json(header, make_context(path)).is_object());
     EXPECT_FALSE(is_slot_written(header));
     EXPECT_TRUE(is_slot_written(make_write_here_header()));
 }
 
-TEST_F(DecodeInterpretTest, WalkShowsAStructAsEachMemberByItsName) {
-    WalkStruct value{};
+TEST_F(DecodeInterpretTest, KernelStructIsWrittenAsEachMemberByItsName) {
+    KernelStruct value{};
     value.word = 7;
-    value.color = WalkColor::GREEN;
+    value.color = KernelColor::GREEN;
     value.nested_array[1][0] = 4;
     value.xy = WorkerXY(5, 6);
 
-    const json out = Interpreter<WalkStruct>::make_json(value, make_context("x"));
+    const json out = make_interpreted_json(value, make_context("x"));
 
     // Every member, in declaration order.
     std::vector<std::string> keys;
@@ -229,31 +235,71 @@ TEST_F(DecodeInterpretTest, WalkShowsAStructAsEachMemberByItsName) {
     }
     EXPECT_EQ(keys, (std::vector<std::string>{"word", "color", "nested_array", "xy"}));
     EXPECT_EQ(out.at("word"), 7);
-    EXPECT_EQ(out.at("color"), (json{{"value", 2}, {"name", "green"}}));
+    EXPECT_EQ(out.at("color"), "green");
     // A std::array is a list, an array of arrays a list of lists.
     EXPECT_EQ(out.at("nested_array"), json::array({json::array({0, 0}), json::array({4, 0})}));
-    // A member whose type has its own interpreter is shown by it.
+    // A member whose type has its own Serializer is written by it.
     EXPECT_EQ(out.at("xy"), (json{{"x", 5}, {"y", 6}}));
 }
 
-TEST_F(DecodeInterpretTest, WalkShowsACArrayAsAList) {
-    const uint16_t value[2] = {0, 3};
-
-    EXPECT_EQ(Interpreter<uint16_t[2]>::make_json(value, make_context("x")), json::array({0, 3}));
+TEST_F(DecodeInterpretTest, EnumValueNoEnumeratorHasIsItsNumber) {
+    EXPECT_EQ(make_interpreted_json(static_cast<KernelColor>(9), make_context("x")), "9");
 }
 
-TEST_F(DecodeInterpretTest, WalkShowsAnEnumValueNoEnumeratorHasWithANullName) {
-    const json out = Interpreter<WalkColor>::make_json(static_cast<WalkColor>(9), make_context("x"));
+// What has no serializer rule and no Interpreter fails the registry check.
+static_assert(Interpretable<KernelStruct>);
+static_assert(!Interpretable<KernelStructWithConstructor>);
+static_assert(!Interpretable<float>);
 
-    EXPECT_EQ(out, (json{{"value", 9}, {"name", nullptr}}));
+// Every registered type, on a zero value, is shown as describe_interpreted says: as the serializer describes the type,
+// or its Interpreter's Output.
+TEST_F(DecodeInterpretTest, EveryRegisteredTypeIsShownAsDescribed) {
+    const ValueContext context = make_context("x");
+    [&]<typename... Types>(manifest::TypeList<Types...> /*types*/) {
+        const auto check = [&]<typename T>(std::type_identity<T> /*type*/) {
+            SCOPED_TRACE(manifest::get_manifest_type_name<T>());
+            if constexpr (has_region_interpreter<T>) {
+                const std::array<T, 3> elements{};
+                expect_interpreted_as_described<T>(
+                    visualizer::write_json(Interpreter<T>::interpret_region(elements, context)));
+            } else if constexpr (!manifest::is_in_list_v<T, manifest::PacketHeaderTypes>) {
+                // A packet header's command and route are JSON until they're structs, so not described yet.
+                expect_interpreted_as_described<T>(make_interpreted_json(make_zero_value<T>(), context));
+            }
+        };
+        (check(std::type_identity<Types>{}), ...);
+    }(manifest::RegisteredTypes{});
 }
 
-// The walk refuses what it can't show, so the registry check fails the build for it.
-static_assert(Walkable<WalkStruct>);
-static_assert(!Walkable<WalkUnion>);
-static_assert(!Walkable<WalkWithConstructor>);
-static_assert(!Walkable<float>);
-static_assert(!Walkable<WalkWithFloat>, "A struct is walkable only when every member is");
+// The shapes a zero value doesn't reach: a mask with bits no statistic names, telemetry of this build's version, a
+// timer past a word's bits, an enum value no enumerator has, and a kernel struct with a member that has a Serializer.
+TEST_F(DecodeInterpretTest, EachShapeOfAnInterpreterIsShownAsDescribed) {
+    expect_interpreted_as_described<DynamicStatistics>(
+        make_interpreted_json(static_cast<DynamicStatistics>(ROUTER_STATE | 0x40), make_context("x")));
+
+    FabricTelemetry telemetry{};
+    telemetry.static_info.version = facts_.arch.fabric_telemetry_version;
+    telemetry.static_info.supported_stats = BANDWIDTH;
+    telemetry.postcode = 0x1234;
+    const json shown = make_interpreted_json(telemetry, make_context("l1_areas/fabric_telemetry"));
+    EXPECT_EQ(shown.at("kind"), "fabric_telemetry_view");
+    expect_interpreted_as_described<FabricTelemetry>(shown);
+    telemetry.static_info.version += 1;
+    const json other_version = make_interpreted_json(telemetry, make_context("l1_areas/fabric_telemetry"));
+    EXPECT_EQ(other_version.at("kind"), "other_fabric_telemetry_version");
+    expect_interpreted_as_described<FabricTelemetry>(other_version);
+
+    const json past_the_bits = make_interpreted_json(CodeProfilingTimerResult{}, make_context("x", 40));
+    EXPECT_TRUE(past_the_bits.at("timer").is_null());
+    expect_interpreted_as_described<CodeProfilingTimerResult>(past_the_bits);
+
+    expect_interpreted_as_described<KernelColor>(make_interpreted_json(static_cast<KernelColor>(9), make_context("x")));
+
+    KernelStruct kernel_struct{};
+    kernel_struct.color = KernelColor::GREEN;
+    kernel_struct.xy = WorkerXY(5, 6);
+    expect_interpreted_as_described<KernelStruct>(make_interpreted_json(kernel_struct, make_context("x")));
+}
 
 TEST_F(DecodeInterpretTest, RouterMeshIsFoundByItsRef) {
     EXPECT_EQ(&get_router_mesh(facts_, router_ref_), &facts_.meshes.at(0));

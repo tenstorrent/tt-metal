@@ -86,7 +86,7 @@ json make_stream_register_read_json(
             return out;
         }
     }
-    out["value"] = Interpreter<T>::make_json(read.elements.at(0), context);
+    out["value"] = make_interpreted_json(read.elements.at(0), context);
     return out;
 }
 
@@ -94,13 +94,13 @@ json make_stream_register_read_json(
 // stream register's as make_stream_register_read_json shows it.
 template <typename T>
 json make_read_values_json(const RegionRead<T>& read, const RegionShape& shape, const ValueContext& context) {
-    if constexpr (requires { Interpreter<T>::make_region_json(std::span<const T>{}, context); }) {
-        return Interpreter<T>::make_region_json(std::span<const T>(read.elements), context);
+    if constexpr (has_region_interpreter<T>) {
+        return visualizer::write_json(Interpreter<T>::interpret_region(std::span<const T>(read.elements), context));
     } else {
         const auto interpret_element = [&](uint32_t index) {
             ValueContext element_context = context;
             element_context.element_index = index;
-            return Interpreter<T>::make_json(read.elements[index], element_context);
+            return make_interpreted_json(read.elements[index], element_context);
         };
         if (shape.stream_register.has_value()) {
             return make_stream_register_read_json(read, *shape.stream_register, context);

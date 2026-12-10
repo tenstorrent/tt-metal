@@ -2,9 +2,13 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Interpretation: one value, read by typed read into its registered type, turned into what a person reads. An
-// interpreter sees one element of one read and the manifest facts in its context, never bytes, another region, another
-// round or another router: anything that needs two values is analysis. It never throws, whatever the value holds.
+// Interpretation: one value, read by typed read into its registered type, turned into what a person reads. A value is
+// shown as the serializer writes it, kernel structs included; a meaning that needs more than the struct says is a
+// Serializer's wire type, or, where it needs the value's context, an Interpreter's Output. An interpreter sees one
+// element of one read and the manifest facts in its context, never bytes, another region, another round or another
+// router: anything that needs two values is analysis. It never throws, whatever the value holds.
+//
+// What a value is shown as is described from the types alone (describe_interpreted), by the serializer's describe.
 
 #pragma once
 
@@ -12,21 +16,22 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <iterator>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <variant>
+#include <vector>
 
 #include <enchantum/enchantum.hpp>
 #include <nlohmann/json.hpp>
 #include <reflect>
-#include <tt_stl/concepts.hpp>
 
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_describe.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_names.hpp"
-#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_reflect.hpp"
+#include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_serialize.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_enum_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_packet_header.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_mesh_geometry.hpp"
@@ -86,176 +91,270 @@ std::optional<std::string> find_enum_name(E value) {
     }
 }
 
-namespace detail {
-
-// An enum value: its number, and the enumerator it names, null when it names none.
-template <typename E>
-json make_enum_json(E value) {
-    json out;
-    out["value"] = static_cast<std::underlying_type_t<E>>(value);
-    const std::optional<std::string> name = find_enum_name(value);
-    out["name"] = name.has_value() ? json(*name) : json(nullptr);
-    return out;
-}
-
-}  // namespace detail
-
-// How a type is shown. The primary template walks the value (below); a type whose encoding means more than the walk
-// shows specializes it with one of:
+// -- How a value is shown.
+//
+// A value is written by the serializer (fabric_visualizer_serialize.hpp), as any visualizer type is: a kernel struct
+// as its members by name, padding included, an enum by its name, an array as a list. A kernel type whose meaning is
+// more than its members has a Serializer here, a wire type that holds the meaning (below), so it's shown by it wherever
+// it appears, inside another kernel struct too.
+//
+// Only a meaning that needs where the value is, its ValueContext, has an Interpreter: a specialization with an Output,
+// which the serializer writes, and one of
 //
 //   // One element of a region.
-//   static json make_json(const T& value, const ValueContext& context);
+//   static Output interpret(const T& value, const ValueContext& context);
 //   // The whole region at once, for a type that means nothing one element at a time (std::byte).
-//   static json make_region_json(std::span<const T> elements, const ValueContext& context);
+//   static Output interpret_region(std::span<const T> elements, const ValueContext& context);
 template <typename T>
 struct Interpreter;
 
-// Whether T has an interpreter: a make_json for one element, or a make_region_json for the whole region.
+// A specialization that interprets one element into its Output.
 template <typename T>
-concept Interpretable = requires(const T& value, const ValueContext& context) {
-    { Interpreter<T>::make_json(value, context) } -> std::same_as<json>;
-} || requires(std::span<const T> elements, const ValueContext& context) {
-    { Interpreter<T>::make_region_json(elements, context) } -> std::same_as<json>;
+concept has_element_interpreter = requires(const T& value, const ValueContext& context) {
+    typename Interpreter<T>::Output;
+    { Interpreter<T>::interpret(value, context) } -> std::same_as<typename Interpreter<T>::Output>;
 };
+
+// A specialization that interprets a whole region into its Output.
+template <typename T>
+concept has_region_interpreter = requires(std::span<const T> elements, const ValueContext& context) {
+    typename Interpreter<T>::Output;
+    { Interpreter<T>::interpret_region(elements, context) } -> std::same_as<typename Interpreter<T>::Output>;
+};
+
+// Whether decode can show a T: by its Interpreter, or as the serializer writes it.
+template <typename T>
+concept Interpretable = has_element_interpreter<T> || has_region_interpreter<T> || visualizer::has_serialize_rule<T>;
 
 namespace detail {
 
-// The type of an array's elements.
 template <typename T>
-using array_element_t = std::remove_cvref_t<decltype(*std::begin(std::declval<const T&>()))>;
+struct Shown {
+    using type = T;
+};
 
-// A struct as an object of every member by its name, padding included, each through its own type's interpreter: the
-// walk's rule for a struct, which a specialization calls when it changes only some members.
-template <visualizer::is_reflectable_struct T>
-json make_struct_members_json(const T& value, const ValueContext& context) {
-    return visualizer::make_struct_members_json(value, [&](const auto& member) {
-        return Interpreter<std::remove_cvref_t<decltype(member)>>::make_json(member, context);
-    });
-}
-
-// Whether every member of the struct T has an interpreter.
-template <visualizer::is_reflectable_struct T>
-consteval bool are_members_interpretable() {
-    return []<size_t... Index>(std::index_sequence<Index...>) {
-        return (Interpretable<visualizer::member_type_t<Index, T>> && ...);
-    }(std::make_index_sequence<reflect::size<T>()>{});
-}
+template <has_element_interpreter T>
+struct Shown<T> {
+    using type = typename Interpreter<T>::Output;
+};
 
 }  // namespace detail
 
-// Whether the primary interpreter's walk can show T: an enum, an integer, an array of a type with an interpreter, or a
-// struct reflection can read whose members all have one. A union, a struct with bitfields or constructors, and a
-// float aren't: they need their own specialization.
-//
-// A struct with a C array member passes this check but can't be walked: reflection counts each of the array's elements
-// as a member, and the build fails inside the reflect library. Such a struct needs its own specialization too.
+// What one element of a T is shown as: its Interpreter's Output, or the T itself.
 template <typename T>
-concept Walkable = std::is_enum_v<T> || std::is_integral_v<T> ||
-                   (visualizer::is_array<T> && Interpretable<detail::array_element_t<T>>) ||
-                   (visualizer::is_reflectable_struct<T> && detail::are_members_interpretable<T>());
+using shown_t = typename detail::Shown<T>::type;
 
-// The walk, for any type without a specialization: what the type's definition says, with no meaning added.
-//
-//   enum      { value, name }, name null when no enumerator has the value
-//   integer   the number
-//   array     a list, each element through its own type's interpreter
-//   struct    an object of every member by its name, padding included, each through its own type's interpreter
-//
-// Each element and member goes back through Interpreter, so a specialization applies wherever its type appears. A
-// member added to a kernel struct appears in the decoded file, and a renamed one changes its key.
+// One element of a T, as it's shown.
 template <typename T>
-struct Interpreter {
-    static json make_json(const T& value, const ValueContext& context)
-        requires Walkable<T>
-    {
-        if constexpr (std::is_enum_v<T>) {
-            return detail::make_enum_json(value);
-        } else if constexpr (std::is_integral_v<T>) {
-            return json(value);
-        } else if constexpr (visualizer::is_array<T>) {
-            return visualizer::make_range_elements_json(value, [&](const auto& element) {
-                return Interpreter<detail::array_element_t<T>>::make_json(element, context);
-            });
-        } else if constexpr (visualizer::is_reflectable_struct<T>) {
-            return detail::make_struct_members_json(value, context);
-        } else {
-            static_assert(ttsl::concepts::always_false_v<T>, "Walkable lets through a type the walk has no rule for");
-        }
+shown_t<T> make_shown(const T& value, const ValueContext& context) {
+    if constexpr (has_element_interpreter<T>) {
+        return Interpreter<T>::interpret(value, context);
+    } else {
+        return value;
     }
+}
+
+// One element's JSON, as it's shown. A type shown only as a whole region has none.
+template <typename T>
+json make_interpreted_json(const T& value, const ValueContext& context) {
+    return visualizer::write_json(make_shown(value, context));
+}
+
+// What a T is shown as, described: a whole region's Output for a region interpreter, else one element's.
+template <typename T>
+visualizer::TypeDescription describe_interpreted(visualizer::TypeDefinitions& definitions) {
+    if constexpr (has_region_interpreter<T>) {
+        return visualizer::describe<typename Interpreter<T>::Output>(definitions);
+    } else {
+        return visualizer::describe<shown_t<T>>(definitions);
+    }
+}
+
+// -- Meanings that need no context: the wire types of the kernel types' Serializers, below.
+
+// A worker's NOC coordinates. WorkerXY has constructors, so it isn't an aggregate reflect can read.
+struct WorkerCoordinates {
+    uint16_t x = 0;
+    uint16_t y = 0;
 };
 
-// The bytes of a region shown as a whole: how many there are, and how many aren't zero. std::byte regions and
-// inactive regions are both shown this way.
-json summarize_bytes(std::span<const std::byte> bytes);
-
-template <>
-struct Interpreter<std::byte> {
-    static json make_region_json(std::span<const std::byte> elements, const ValueContext& context);
+// A mask of a flag enum's enumerators: its number, the names of the one-bit enumerators set in it, and the bits no
+// enumerator names, null when there are none. Its own enum would be written as one enumerator.
+template <typename E>
+struct FlagsView {
+    std::underlying_type_t<E> value = 0;
+    std::vector<std::string> names;
+    std::optional<std::underlying_type_t<E>> unnamed_bits;
 };
 
-// A worker's NOC coordinates. The walk can't read WorkerXY's members: it has constructors, so it isn't an aggregate.
-template <>
-struct Interpreter<WorkerXY> {
-    static json make_json(const WorkerXY& value, const ValueContext& context);
+// handshake_info_t's members, by name, padding included: reflect can't read its padding and scratch C arrays.
+struct HandshakeInfoView {
+    uint32_t local_value = 0;
+    uint16_t neighbor_mesh_id = 0;
+    uint8_t neighbor_device_id = 0;
+    uint8_t padding0 = 0;
+    std::array<uint32_t, 2> padding{};
+    std::array<uint32_t, 4> scratch{};
 };
 
-// The walk, after the timer's name: element i of the region is timer bit i.
-template <>
-struct Interpreter<CodeProfilingTimerResult> {
-    static json make_json(const CodeProfilingTimerResult& value, const ValueContext& context);
-};
-
-// A 64-bit timestamp or counter the kernel keeps as one word or two halves: the whole word. The walk can't read a
-// union.
-template <>
-struct Interpreter<RiscTimestampV2> {
-    static json make_json(const RiscTimestampV2& value, const ValueContext& context);
-};
-
-// A mask of statistics, such as StaticInfo's supported_stats: its number, the names of the one-bit statistics set in
-// it, and, only when some are set, the bits no statistic names. The walk would show it as one enumerator.
-template <>
-struct Interpreter<DynamicStatistics> {
-    static json make_json(DynamicStatistics value, const ValueContext& context);
-};
-
-// Every member by its name, padding included, listed by hand: the walk can't read its padding and scratch C arrays.
-template <>
-struct Interpreter<erisc::datamover::handshake::handshake_info_t> {
-    static json make_json(const erisc::datamover::handshake::handshake_info_t& value, const ValueContext& context);
-};
-
-// Every member by its name, listed by hand: the walk can't read its erisc C array.
-template <>
-struct Interpreter<DynamicInfo> {
-    static json make_json(const DynamicInfo& value, const ValueContext& context);
-};
-
-// Every member by its name, listed by hand since the walk can't read its scratch C array, with postcode as an
-// EDMStatus, for this build's layout. A block of another version is another layout, so it's shown as its version and
-// raw words.
-template <>
-struct Interpreter<FabricTelemetry> {
-    static json make_json(const FabricTelemetry& value, const ValueContext& context);
+// DynamicInfo's members, by name: reflect can't read its erisc C array.
+struct DynamicInfoView {
+    BandwidthTelemetry tx_bandwidth{};
+    BandwidthTelemetry rx_bandwidth{};
+    std::array<EriscDynamicEntry, 2> erisc{};
 };
 
 // The router's own part of the routing table, its state_manager: the router's state and the host's command. The rest
 // is the chip's, written once per chip by make_chip_routing_table_json (fabric_decode_routing_table.hpp).
+struct RouterStateView {
+    RouterState state{};
+    RouterCommand command{};
+};
+
+}  // namespace tt::tt_fabric::decode
+
+namespace tt::tt_fabric::visualizer {
+
+// Write-only: decode writes these, and nothing reads them back. Each is for a type only decode writes. The manifest
+// keeps a device type only inside an L1At or StreamReg, which never writes a value.
+
 template <>
-struct Interpreter<routing_l1_info_t> {
-    static json make_json(const routing_l1_info_t& value, const ValueContext& context);
+struct Serializer<WorkerXY> {
+    using Wire = decode::WorkerCoordinates;
+    static Wire to_wire(const WorkerXY& value);
+};
+
+// A 64-bit timestamp or counter the kernel keeps as one word or two halves: the whole word. Reflect can't read a union.
+template <>
+struct Serializer<RiscTimestampV2> {
+    using Wire = uint64_t;
+    static Wire to_wire(const RiscTimestampV2& value);
+};
+
+// A mask of statistics, such as StaticInfo's supported_stats.
+template <>
+struct Serializer<DynamicStatistics> {
+    using Wire = decode::FlagsView<DynamicStatistics>;
+    static Wire to_wire(DynamicStatistics value);
+};
+
+template <>
+struct Serializer<erisc::datamover::handshake::handshake_info_t> {
+    using Wire = decode::HandshakeInfoView;
+    static Wire to_wire(const erisc::datamover::handshake::handshake_info_t& value);
+};
+
+template <>
+struct Serializer<DynamicInfo> {
+    using Wire = decode::DynamicInfoView;
+    static Wire to_wire(const DynamicInfo& value);
+};
+
+// Only what is the router core's own, its state_manager.
+template <>
+struct Serializer<routing_l1_info_t> {
+    using Wire = decode::RouterStateView;
+    static Wire to_wire(const routing_l1_info_t& value);
+};
+
+// The enums enchantum can't reach, by their tables' names (fabric_decode_enum_names.hpp), or a value no enumerator
+// names as its number. Described as text, since the tables list no values.
+template <>
+struct Serializer<EDMStatus> {
+    using Wire = std::string;
+    static Wire to_wire(EDMStatus value);
+};
+
+template <>
+struct Serializer<EriscSyncStep> {
+    using Wire = std::string;
+    static Wire to_wire(EriscSyncStep value);
+};
+
+}  // namespace tt::tt_fabric::visualizer
+
+namespace tt::tt_fabric::decode {
+
+// -- Meanings that need the context: the Interpreters.
+
+// The bytes of a region shown as a whole: how many there are, and how many aren't zero. std::byte regions and
+// inactive regions are both shown this way.
+struct ByteCounts {
+    uint64_t size_bytes = 0;
+    uint64_t nonzero_bytes = 0;
+};
+
+ByteCounts count_bytes(std::span<const std::byte> bytes);
+
+template <>
+struct Interpreter<std::byte> {
+    using Output = ByteCounts;
+    static Output interpret_region(std::span<const std::byte> elements, const ValueContext& context);
+};
+
+// A code profiling timer's result: the timer it is, then its members. Element i of the region is timer bit i; null past
+// the timers a word has.
+struct CodeProfilingTimerView {
+    std::optional<CodeProfilingTimerType> timer;
+    uint64_t total_cycles = 0;
+    uint64_t num_instances = 0;
+};
+static_assert(
+    reflect::size<CodeProfilingTimerResult>() == 2,
+    "DRIFT CAUGHT IN FABRIC VISUALIZER - DECODE: CodeProfilingTimerView lists CodeProfilingTimerResult's members");
+
+template <>
+struct Interpreter<CodeProfilingTimerResult> {
+    using Output = CodeProfilingTimerView;
+    static Output interpret(const CodeProfilingTimerResult& value, const ValueContext& context);
+};
+
+// A FabricTelemetry of this build's layout: every member by its name, listed since reflect can't read its scratch C
+// array, with postcode as the kernel's EDMStatus.
+struct FabricTelemetryView {
+    StaticInfo static_info{};
+    DynamicInfo dynamic_info{};
+    EDMStatus postcode{};
+    std::array<uint32_t, 7> scratch{};
+};
+
+// A FabricTelemetry of another version, which is another layout: its version, and its words as they are.
+struct OtherFabricTelemetryVersion {
+    uint32_t version = 0;
+    std::vector<uint32_t> raw;
+};
+
+// This build's layout, or, for a block of another version, its version and raw words. Which version is this build's
+// is the context's.
+template <>
+struct Interpreter<FabricTelemetry> {
+    using Output = std::variant<FabricTelemetryView, OtherFabricTelemetryVersion>;
+    static Output interpret(const FabricTelemetry& value, const ValueContext& context);
+};
+
+// One ring buffer slot's header: the members every header type shares, from PacketHeaderBase, then its command and its
+// route. The command and route are held as JSON until their parts are structs.
+struct PacketHeaderView {
+    NocSendType noc_send_type{};
+    uint16_t payload_size_bytes = 0;
+    uint8_t src_ch_id = 0;
+    json command;
+    json route;
 };
 
 namespace detail {
 
-// One ring buffer slot's header, the members every header type shares and its command. The command fields are copied
-// out first: a 2D header is packed, and its members aren't bound to by reference.
+// A slot's header shared members and command. The members are copied out first: a 2D header is packed, and its
+// members aren't bound to by reference.
 template <typename Header>
-json make_slot_json(const Header& header, const ValueContext& context) {
+PacketHeaderView make_slot_view(const Header& header, const ValueContext& context) {
     const NocCommandFields command_fields = header.command_fields;
-    json out = make_packet_header_json(header.payload_size_bytes, header.noc_send_type, header.src_ch_id);
-    out["command"] = make_noc_command_json(command_fields, header.noc_send_type, context);
-    return out;
+    const NocSendType noc_send_type = header.noc_send_type;
+    return PacketHeaderView{
+        .noc_send_type = noc_send_type,
+        .payload_size_bytes = header.payload_size_bytes,
+        .src_ch_id = header.src_ch_id,
+        .command = make_noc_command_json(command_fields, noc_send_type, context)};
 }
 
 }  // namespace detail
@@ -265,9 +364,10 @@ json make_slot_json(const Header& header, const ValueContext& context) {
 // (fabric_decode_packet_path.hpp).
 template <uint32_t ExtensionWords>
 struct Interpreter<LowLatencyPacketHeaderT<ExtensionWords>> {
-    static json make_json(const LowLatencyPacketHeaderT<ExtensionWords>& value, const ValueContext& context) {
-        json out = detail::make_slot_json(value, context);
-        out["route"] = make_1d_route_json(read_1d_header_hop_actions(value));
+    using Output = PacketHeaderView;
+    static Output interpret(const LowLatencyPacketHeaderT<ExtensionWords>& value, const ValueContext& context) {
+        PacketHeaderView out = detail::make_slot_view(value, context);
+        out.route = make_1d_route_json(read_1d_header_hop_actions(value));
         return out;
     }
 };
@@ -276,8 +376,9 @@ struct Interpreter<LowLatencyPacketHeaderT<ExtensionWords>> {
 // and whether the slot was written are the ring buffer's analysis, as in 1D.
 template <int RouteBufferSize>
 struct Interpreter<HybridMeshPacketHeaderT<RouteBufferSize>> {
-    static json make_json(const HybridMeshPacketHeaderT<RouteBufferSize>& value, const ValueContext& context) {
-        json out = detail::make_slot_json(value, context);
+    using Output = PacketHeaderView;
+    static Output interpret(const HybridMeshPacketHeaderT<RouteBufferSize>& value, const ValueContext& context) {
+        PacketHeaderView out = detail::make_slot_view(value, context);
         const std::array<uint8_t, RouteBufferSize> route_buffer = copy_2d_route_buffer(value);
         // The header's mcast_params holds one hop count per planar direction, the ones before Z. make_2d_route_json's
         // array has the same length, so a change to either is caught here rather than by dropping a count.
@@ -292,7 +393,7 @@ struct Interpreter<HybridMeshPacketHeaderT<RouteBufferSize>> {
         }
         const FabricNodeId dst_start(MeshId{value.dst_start_mesh_id}, value.dst_start_chip_id);
         const Route2DMaps maps = split_2d_route_maps(route_buffer, context.mesh);
-        out["route"] = make_2d_route_json(maps, dst_start, mcast_params);
+        out.route = make_2d_route_json(maps, dst_start, mcast_params);
         return out;
     }
 };
@@ -306,11 +407,11 @@ consteval bool are_interpretable(manifest::TypeList<Ts...> /*types*/) {
 
 }  // namespace detail
 
-// Ensures that every registered type has an Interpreter: the walk, or its own specialization where the walk can't
-// show it, such as a union.
+// Ensures that every registered type can be shown: by the serializer, or by an Interpreter where its meaning needs the
+// value's context. A union, a struct with bitfields and a float have no rule: give one a Serializer here.
 static_assert(
     detail::are_interpretable(manifest::RegisteredTypes{}),
-    "Every registered type needs an Interpreter: the walk can't show one, so give it a specialization "
+    "Every registered type needs a serializer rule or an Interpreter: give it a Serializer or an Interpreter "
     "(fabric_decode_interpret.hpp)");
 
 }  // namespace tt::tt_fabric::decode

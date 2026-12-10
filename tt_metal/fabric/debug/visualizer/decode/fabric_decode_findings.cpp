@@ -221,14 +221,13 @@ std::vector<Finding> find_pairing_findings(const RankCapture& rank_capture) {
 
 namespace tt::tt_fabric::visualizer {
 
-SerializedJson Serializer<decode::Finding>::to_json(const decode::Finding& finding) {
-    SerializedJson out;
-    out["code"] = write_json(finding.code);
-    out["severity"] = write_json(decode::get_finding_severity(finding.code));
-    out["origin"] = write_json(decode::get_finding_origin(finding.code));
-    out["paths"] = write_json(finding.paths);
-    out["message"] = write_json(finding.message);
-    return out;
+Serializer<decode::Finding>::Wire Serializer<decode::Finding>::to_wire(const decode::Finding& finding) {
+    return Wire{
+        .code = finding.code,
+        .severity = decode::get_finding_severity(finding.code),
+        .origin = decode::get_finding_origin(finding.code),
+        .paths = finding.paths,
+        .message = finding.message};
 }
 
 }  // namespace tt::tt_fabric::visualizer

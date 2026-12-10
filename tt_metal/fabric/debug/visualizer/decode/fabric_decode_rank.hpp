@@ -159,8 +159,10 @@ namespace tt::tt_fabric::visualizer {
 // Writes an EnumNames<E> as the list of E's names. Write only.
 template <typename E>
 struct Serializer<decode::EnumNames<E>> {
-    static SerializedJson to_json(const decode::EnumNames<E>& /*names*/) {
-        SerializedJson out = SerializedJson::array();
+    using Wire = std::vector<std::string>;
+
+    static Wire to_wire(const decode::EnumNames<E>& /*names*/) {
+        Wire out;
         for (const E value : enchantum::values<E>) {
             out.push_back(lower_enum_name(value));
         }

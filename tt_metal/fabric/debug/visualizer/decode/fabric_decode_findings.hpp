@@ -108,6 +108,15 @@ struct Finding {
 FindingSeverity get_finding_severity(FindingCode code);
 FindingOrigin get_finding_origin(FindingCode code);
 
+// A finding as the decoded file has it: with its code's severity and origin.
+struct FindingRecord {
+    FindingCode code = FindingCode::ROUTER_NOT_READ;
+    FindingSeverity severity{};
+    FindingOrigin origin{};
+    std::vector<std::string> paths;
+    std::string message;
+};
+
 // What capture recorded of the router: why it isn't read in full, its rounds' failed reads, and a core mismatch.
 std::vector<Finding> find_capture_findings(const RouterCapture& capture);
 
@@ -162,7 +171,9 @@ namespace tt::tt_fabric::visualizer {
 // findings back.
 template <>
 struct Serializer<decode::Finding> {
-    static SerializedJson to_json(const decode::Finding& finding);
+    using Wire = decode::FindingRecord;
+
+    static Wire to_wire(const decode::Finding& finding);
 };
 
 }  // namespace tt::tt_fabric::visualizer
