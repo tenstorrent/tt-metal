@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -96,8 +97,8 @@ class MingImageTransformerBlock(Module):
         parallel_config: DiTParallelConfig,
         padding_config: PaddingConfig | None,
         precision: MingPrecision = MingPrecision(),
-        q_chunk_size: int = 128,
-        k_chunk_size: int = 512,
+        q_chunk_size: int | None = None,
+        k_chunk_size: int | None = None,
     ) -> None:
         super().__init__()
         self.dim = dim
@@ -145,9 +146,38 @@ class MingImageTransformerBlock(Module):
             ColParallelLinear(min(dim, ADALN_EMBED_DIM), 4 * dim, bias=True, **tp) if modulation else None
         )
 
+        # Stage 4 speed-ups, each switchable by an environment flag (read at construction, "0" = the stage 2 path):
+        # - MING_AGMM: the 4 TP linears run the fused all-gather + matmul (all_gather_minimal_matmul_async), also
+        #   on the Linear topology (MING_AGMM_LINEAR), instead of all_gather_async then minimal_matmul;
+        # - MING_RES_FUSE: the residual gate is folded into the post-norm, which writes the fp32 residual dtype;
+        # - MING_NORM_FP32_IN: the pre-norms read the fp32 residual directly (no typecast);
+        # - MING_SDPA_COL: ring SDPA on 10x10 cores with the K/V gather on the last core column (was 11x9 + a row);
+        # - ring SDPA chunks q 160 / k 384 (MING_Q_CHUNK / MING_K_CHUNK; was 128 / 512).
+        def flag(name: str) -> bool:
+            return os.environ.get(name, "1") == "1"
+
+        self.use_agmm = flag("MING_AGMM")
+        if flag("MING_AGMM_LINEAR"):
+            for lin in (self.qkv, self.o, self.ff1, self.ff2):
+                lin.agmm_on_linear = True
+        self.res_fuse = flag("MING_RES_FUSE")
+        self.norm_fp32_in = flag("MING_NORM_FP32_IN")
+        sdpa_col = flag("MING_SDPA_COL")
+        if ring:
+            q_chunk_size = int(os.environ.get("MING_Q_CHUNK", q_chunk_size or 160))
+            k_chunk_size = int(os.environ.get("MING_K_CHUNK", k_chunk_size or 384))
+        else:
+            q_chunk_size, k_chunk_size = q_chunk_size or 128, k_chunk_size or 128
+
         grid = mesh_device.compute_with_storage_grid_size()
-        # ring SDPA keeps the last core row for the K/V all-gather
-        self.sdpa_worker_grid = (grid.x, grid.y - 1) if ring else (grid.x, grid.y)
+        # ring SDPA keeps the last core row (or column) for the K/V all-gather
+        if not ring:
+            self.sdpa_worker_grid = (grid.x, grid.y)
+        elif sdpa_col:
+            self.sdpa_worker_grid = (grid.x - 1, grid.y)
+        else:
+            self.sdpa_worker_grid = (grid.x, grid.y - 1)
+        self.sdpa_ccl_col = ring and sdpa_col
         self.q_chunk_size = q_chunk_size
         self.k_chunk_size = k_chunk_size
         self._sdpa_program_configs = {}
@@ -217,8 +247,21 @@ class MingImageTransformerBlock(Module):
         return self.ccl_manager.all_gather_persistent_buffer(t, dim=2, mesh_axis=self.tp_axis, use_hyperparams=True)
 
     @staticmethod
-    def _norm(norm, x: ttnn.Tensor, dynamic_weight: ttnn.Tensor | None = None) -> ttnn.Tensor:
-        return ttnn.squeeze(norm(ttnn.unsqueeze(x, 0), dynamic_weight=dynamic_weight), 0)
+    def _norm(norm, x: ttnn.Tensor, dynamic_weight: ttnn.Tensor | None = None, dtype=None) -> ttnn.Tensor:
+        return ttnn.squeeze(norm(ttnn.unsqueeze(x, 0), dynamic_weight=dynamic_weight, dtype=dtype), 0)
+
+    def _norm_in(self, norm, x: ttnn.Tensor, scale: ttnn.Tensor | None) -> ttnn.Tensor:
+        """Pre-norm of the residual stream (bf16 out). MING_NORM_FP32_IN: the norm reads the fp32 stream itself."""
+        if self.norm_fp32_in:
+            return self._norm(norm, x, scale, dtype=ttnn.bfloat16)
+        return self._norm(norm, self._bf16(x), scale)
+
+    def _post_norm_residual(self, norm, x: ttnn.Tensor, gate: ttnn.Tensor | None, h: ttnn.Tensor) -> ttnn.Tensor:
+        """x + gate * norm(h). MING_RES_FUSE: the gate is folded into the norm's weight and the norm writes the
+        residual dtype, leaving one add (no typecasts, no multiply)."""
+        if self.res_fuse:
+            return ttnn.add(x, self._norm(norm, h, gate, dtype=x.dtype))
+        return self._residual(x, gate, self._norm(norm, h))
 
     def forward(
         self,
@@ -241,16 +284,14 @@ class MingImageTransformerBlock(Module):
         else:
             scale_msa = scale_mlp = gate_msa = gate_mlp = None
 
-        h = self._norm(self.attention_norm1, self._bf16(x), scale_msa)
+        h = self._norm_in(self.attention_norm1, x, scale_msa)
         h = self._attention(h, cos=cos, sin=sin, logical_n=logical_n, attn_bias=attn_bias)
-        h = self._norm(self.attention_norm2, h)
-        x = self._residual(x, gate_msa, h)
+        x = self._post_norm_residual(self.attention_norm2, x, gate_msa, h)
 
-        h = self._norm(self.ffn_norm1, self._bf16(x), scale_mlp)
-        h = self.ff1(self._gather_tp(h), compute_kernel_config=self.matmul_compute_kernel_config)
-        h = self.ff2(self._gather_tp(h), compute_kernel_config=self.matmul_compute_kernel_config)
-        h = self._norm(self.ffn_norm2, h)
-        return self._residual(x, gate_mlp, h)
+        h = self._norm_in(self.ffn_norm1, x, scale_mlp)
+        h = self._tp_linear(self.ff1, h)
+        h = self._tp_linear(self.ff2, h)
+        return self._post_norm_residual(self.ffn_norm2, x, gate_mlp, h)
 
     def _bf16(self, x: ttnn.Tensor) -> ttnn.Tensor:
         return ttnn.typecast(x, ttnn.bfloat16) if x.dtype != ttnn.bfloat16 else x
@@ -280,7 +321,7 @@ class MingImageTransformerBlock(Module):
         return self._sdpa_program_configs[key]
 
     def _attention(self, x, *, cos, sin, logical_n, attn_bias) -> ttnn.Tensor:
-        q, k, v = self.qkv(self._gather_tp(x), compute_kernel_config=self.matmul_compute_kernel_config)
+        q, k, v = self._tp_linear(self.qkv, x)
         q, k, v = (ttnn.unsqueeze(t, 0) for t in (q, k, v))
         rope = dict(num_heads_per_device=self.n_local_heads, rope_cos=cos, rope_sin=sin, trans_mat=self.rope_trans_mat)
         q = self.norm_q(q, per_head_norm=True, **rope)
@@ -310,7 +351,8 @@ class MingImageTransformerBlock(Module):
                 mesh_device=self.mesh_device,
                 topology=self.ccl_manager.topology,
                 subdevice_id=self.ccl_manager.ccl_sub_device_id,
-                ccl_core_grid_offset=(0, self.sdpa_worker_grid[1]),
+                ccl_core_grid_offset=(self.sdpa_worker_grid[0], 0) if self.sdpa_ccl_col else (0, self.sdpa_worker_grid[1]),
+                **(dict(use_column_major_ccl=True) if self.sdpa_ccl_col else {}),
             )
         else:
             out = ttnn.transformer.scaled_dot_product_attention(
@@ -324,7 +366,13 @@ class MingImageTransformerBlock(Module):
             )
 
         out = ttnn.transformer.concatenate_heads(out)
-        return self.o(self._gather_tp(out), compute_kernel_config=self.matmul_compute_kernel_config)
+        return self._tp_linear(self.o, out)
+
+    def _tp_linear(self, linear: ColParallelLinear, x: ttnn.Tensor):
+        """Column-parallel linear of the TP-sharded x: all-gather then matmul, or the fused all-gather-matmul."""
+        if self.use_agmm and self.tp_factor > 1:
+            return linear(x, compute_kernel_config=self.matmul_compute_kernel_config, parallel_config=self.parallel_config)
+        return linear(self._gather_tp(x), compute_kernel_config=self.matmul_compute_kernel_config)
 
 
 class _FinalLayer(Module):
@@ -405,7 +453,7 @@ class MingImageTransformer(Module):
         self.cap_norm = RMSNorm(cap_feat_dim, norm_eps=norm_eps, bias=False, mesh_device=mesh_device)
         self.cap_linear = ColParallelLinear(cap_feat_dim, dim, bias=True, **tp)
 
-        def block(modulation: bool, ring: bool, k_chunk: int) -> MingImageTransformerBlock:
+        def block(modulation: bool, ring: bool) -> MingImageTransformerBlock:
             return MingImageTransformerBlock(
                 dim=dim,
                 num_heads=num_heads,
@@ -418,12 +466,11 @@ class MingImageTransformer(Module):
                 parallel_config=parallel_config,
                 padding_config=padding_config,
                 precision=precision,
-                k_chunk_size=k_chunk,
             )
 
-        self.noise_refiner = ModuleList(block(True, True, 512) for _ in range(num_refiner_layers))
-        self.context_refiner = ModuleList(block(False, False, 128) for _ in range(num_refiner_layers))
-        self.layers = ModuleList(block(True, True, 512) for _ in range(num_layers))
+        self.noise_refiner = ModuleList(block(True, True) for _ in range(num_refiner_layers))
+        self.context_refiner = ModuleList(block(False, False) for _ in range(num_refiner_layers))
+        self.layers = ModuleList(block(True, True) for _ in range(num_layers))
         self.final_layer = _FinalLayer(dim, patch_size * patch_size * in_channels, mesh_device=mesh_device)
         self.ckc = _ckc(mesh_device, ttnn.MathFidelity.HiFi4)
         self.residual_dtype = ttnn.float32 if precision.residual_fp32 else ttnn.bfloat16

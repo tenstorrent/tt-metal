@@ -418,7 +418,12 @@ class ColParallelLinear(Module):
 
         parallel_config_tp = parallel_config.tensor_parallel.factor if parallel_config is not None else 1
         needs_gather = x.padded_shape[-1] != weight.padded_shape[-2]  # If gathered, switch to non fused AGMM
-        if parallel_config_tp > 1 and self.ccl_manager.topology == ttnn.Topology.Ring and needs_gather:
+        # `agmm_on_linear` (set by a model on an instance) takes the fused all-gather-matmul on a Linear topology too;
+        # the op routes a Linear axis as a one-way ring.
+        fused_agmm_topology = self.ccl_manager is not None and (
+            self.ccl_manager.topology == ttnn.Topology.Ring or getattr(self, "agmm_on_linear", False)
+        )
+        if parallel_config_tp > 1 and fused_agmm_topology and needs_gather:
             if not use_persistent_buffer:
                 ttnn.synchronize_device(self.mesh_device)
             M, K, N = x.padded_shape[-2], weight.padded_shape[-2], weight.padded_shape[-1]
