@@ -5,6 +5,20 @@
 
 #include <cstdint>
 
+// Per-stage device zones (PERMANENT perf instrumentation, Perf 1). MaybeDeviceZoneScope is the kernel_lib name
+// (ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp, a direct alias of DeviceZoneScopedN); that header is not in
+// this tree, so the alias is defined here. The zones compile in only with MRS_ZONES (host: TT_MRS_ZONES=1): with
+// the profiler on, ~30 zones per RISC per call overflow its buffer over the eval/ccl_perf harness's 2500 calls.
+// Otherwise (and whenever the profiler is off) they compile to nothing.
+#include "api/debug/kernel_profiler.hpp"
+#ifndef MaybeDeviceZoneScope
+#if defined(MRS_ZONES)
+#define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+#else
+#define MaybeDeviceZoneScope(name)
+#endif
+#endif
+
 // Shared by every matmul_reduce_scatter kernel and mirrored by the host
 // (matmul_reduce_scatter_program_descriptor.py). Each name here has exactly one host twin.
 //

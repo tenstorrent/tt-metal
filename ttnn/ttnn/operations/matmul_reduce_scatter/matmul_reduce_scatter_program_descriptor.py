@@ -130,6 +130,13 @@ def _ablations():
     return sorted(names)
 
 
+def _zones():
+    """Per-stage device zones (kernels: MaybeDeviceZoneScope, permanent). TT_MRS_ZONES=1 compiles them in (define
+    MRS_ZONES); off by default, because the zones overflow the device profiler's buffer in the eval/ccl_perf harness
+    (2500 calls per experiment). Turn on for a single profiled call: scripts/run_safe_pytest.sh --profile."""
+    return os.environ.get("TT_MRS_ZONES", "") == "1"
+
+
 def _split(n, k):
     """n tiles into k contiguous strips, the first n % k one tile longer."""
     base, rem = divmod(n, k)
@@ -704,7 +711,7 @@ def create_mesh_program_descriptor(
     G = plan.G
     ablate = _ablations()
     async_mcast = bool(_PLAN_OVERRIDES.get("async_mcast", ASYNC_MCAST))
-    defines = [(f"MRS_ABLATE_{n.upper()}", "1") for n in ablate]
+    defines = [(f"MRS_ABLATE_{n.upper()}", "1") for n in ablate] + ([("MRS_ZONES", "1")] if _zones() else [])
     C = plan.C
     NI = G * C
     P = plan.P
@@ -910,6 +917,7 @@ def create_mesh_program_descriptor(
                 slots_addr,  # the per-call slot scratch: a different address is a different landing map
                 mbox_addr,
                 *ablate,
+                _zones(),
             )
         )
         program.custom_program_hash = int.from_bytes(hashlib.sha1(key.encode()).digest()[:8], "little") >> 1
@@ -1119,6 +1127,7 @@ def create_mesh_program_descriptor(
                 ttnn.KernelDescriptor(
                     kernel_source=str(KERNEL_DIR / "matmul_reduce_scatter_port_reader.cpp"),
                     core_ranges=port_crs,
+                    defines=[("MRS_ZONES", "1")] if _zones() else [],
                     compile_time_args=port_reader_ct,
                     runtime_args=pr_rt,
                     common_runtime_args=[slots_addr, mbox_addr, *piece_words],
@@ -1131,6 +1140,7 @@ def create_mesh_program_descriptor(
                 ttnn.KernelDescriptor(
                     kernel_source=str(KERNEL_DIR / "matmul_reduce_scatter_port_sender.cpp"),
                     core_ranges=port_crs,
+                    defines=[("MRS_ZONES", "1")] if _zones() else [],
                     compile_time_args=port_sender_ct,
                     runtime_args=ps_rt,
                     common_runtime_args=list(piece_words),

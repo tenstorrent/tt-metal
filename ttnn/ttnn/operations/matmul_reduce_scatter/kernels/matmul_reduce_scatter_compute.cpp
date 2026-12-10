@@ -55,6 +55,7 @@ struct FinishInDest {
             return;
         }
         if (tile_off == 0) {  // first subblock: the arrival(s) must have landed
+            MaybeDeviceZoneScope("c_arr_wait");  // unpack thread: blocked on a remote chip's arrival
             if (fwd) {
                 cb_wait_front(cb_land_fwd, p_land);
             }
@@ -122,6 +123,7 @@ void kernel_main() {
     uint32_t spill_wr = 0;  // cb_partial_spill write offset (pages, mod spill_pages); the FIFO is empty between pieces
 
     for (uint32_t i = 0; i < NI; ++i) {
+        MaybeDeviceZoneScope("c_item");  // occupancy: window waits + matmul + arrival waits + pack of one item
         const uint32_t word = get_common_arg_val<uint32_t>(items_idx + half * NI + i);
         const uint32_t ch = mrs::item::chunk(word);
         const uint32_t rot_m = mrs::item::rot_m(word), rot_n = mrs::item::rot_n(word);
@@ -171,6 +173,7 @@ void kernel_main() {
                 PopActPad{(nom_m - core_m) * kb});
         } else {
             // empty extent in this piece: drain the windows the line pushed anyway
+            MaybeDeviceZoneScope("c_drain_empty");
             for (uint32_t b = 0; b < nkb; ++b) {
                 cb_wait_front(cb_act, a_push);
                 cb_pop_front(cb_act, a_push);

@@ -105,17 +105,21 @@ void kernel_main() {
     conn.open();
 
     // ---- fence ----
-    if (send_ready) {
-        hdrs[0]->to_noc_unicast_atomic_inc(
-            NocUnicastAtomicIncCommandHeader{get_noc_addr(ready_x, ready_y, ready_addr), 1, true});
-        conn.wait_for_empty_write_slot();
-        conn.send_payload_flush_blocking_from_address(reinterpret_cast<uint32_t>(hdrs[0]), sizeof(PACKET_HEADER_TYPE));
-    }
-    if (n_units > 0) {
-        volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready_addr);
-        noc_semaphore_wait_min(ready, 1);
-        noc_semaphore_inc(get_noc_addr(ready_addr), 0u - 1u);
-        noc_async_atomic_barrier();
+    {
+        MaybeDeviceZoneScope("ps_fence");  // connection open is before; ready to the neighbour + wait for its ready
+        if (send_ready) {
+            hdrs[0]->to_noc_unicast_atomic_inc(
+                NocUnicastAtomicIncCommandHeader{get_noc_addr(ready_x, ready_y, ready_addr), 1, true});
+            conn.wait_for_empty_write_slot();
+            conn.send_payload_flush_blocking_from_address(
+                reinterpret_cast<uint32_t>(hdrs[0]), sizeof(PACKET_HEADER_TYPE));
+        }
+        if (n_units > 0) {
+            volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready_addr);
+            noc_semaphore_wait_min(ready, 1);
+            noc_semaphore_inc(get_noc_addr(ready_addr), 0u - 1u);
+            noc_async_atomic_barrier();
+        }
     }
 
     // ---- send ----
@@ -133,6 +137,7 @@ void kernel_main() {
         const uint32_t ch = w1 & 0xFF, rot_m = (w1 >> 8) & 0xF, rot_n = (w1 >> 12) & 0xF;  // | ordinal << 16
         const uint32_t ord_down = w1 >> 16;  // this item's arrival ordinal on the neighbour (direction d)
         const uint32_t slot = land_base + (ord_down % D_land) * P_land * tile_bytes;
+        MaybeDeviceZoneScope("ps_unit");  // one unit: stage waits + fabric sends of every served core
         for (uint32_t j = 0; j < n_cores; ++j) {
             const uint32_t cw = get_arg_val<uint32_t>(cores_idx + j);
             const uint32_t x = cw & 0xFF, y = (cw >> 8) & 0xFF;
@@ -175,7 +180,10 @@ void kernel_main() {
             }
         }
     }
-    release();
-    noc_async_writes_flushed();
-    conn.close();
+    {
+        MaybeDeviceZoneScope("ps_close");
+        release();
+        noc_async_writes_flushed();
+        conn.close();
+    }
 }

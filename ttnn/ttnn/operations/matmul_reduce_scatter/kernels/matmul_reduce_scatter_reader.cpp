@@ -203,8 +203,12 @@ void kernel_main() {
             const uint32_t k0 = b * kb;
             auto a_window = [&]() {
                 // ---- A window (A-line multicast) ----
-                a_buf.reserve_back(a_push);
+                {
+                    MaybeDeviceZoneScope("rd_a_reserve");  // back-pressure from the matmul
+                    a_buf.reserve_back(a_push);
+                }
                 if (load_a) {
+                    MaybeDeviceZoneScope("rd_a_load");  // sender: DRAM read + multicast; receiver: wait the line
                     const uint32_t dst = a_buf.get_write_ptr();
                     // the A window is dense (core_m x kb, m-major): rounds are flat tile ranges ("rows" of one tile)
                     stream_window<a_round_tiles, 1, async_mcast, a_single_slot>(
@@ -218,8 +222,12 @@ void kernel_main() {
             };
             auto w_window = [&]() {
                 // ---- W window (W-line multicast) ----
-                w_buf.reserve_back(w_push);
+                {
+                    MaybeDeviceZoneScope("rd_w_reserve");  // back-pressure from the matmul
+                    w_buf.reserve_back(w_push);
+                }
                 if (load_w) {
+                    MaybeDeviceZoneScope("rd_w_load");  // sender: DRAM read + multicast; receiver: wait the line
                     const uint32_t dst = w_buf.get_write_ptr();
                     // window rows = kb k-rows, row = nom_n tiles (the core's core_n valid; the whole row is multicast).
                     // Bank-column fast path: when Nt is a multiple of the bank count, W column n stays on one bank and

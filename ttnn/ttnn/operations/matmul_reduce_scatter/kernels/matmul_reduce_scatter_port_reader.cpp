@@ -73,6 +73,7 @@ void kernel_main() {
         const uint32_t uw = get_arg_val<uint32_t>(units_idx + 2 * u + 1);  // ch | rot_m << 8 | rot_n << 12 | ord << 16
         const uint32_t ch = uw & 0xFF, rot_m = (uw >> 8) & 0xF, rot_n = (uw >> 12) & 0xF;
         const uint32_t slot_off = (item % D_fin) * P_fin * tile_bytes;
+        MaybeDeviceZoneScope("pr_unit");  // one unit: every served core's mailbox wait + pull
         for (uint32_t j = 0; j < n_cores; ++j) {
             const uint32_t cw = get_arg_val<uint32_t>(cores_idx + j);
             const uint32_t x = cw & 0xFF, y = (cw >> 8) & 0xFF;

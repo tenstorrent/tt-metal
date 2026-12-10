@@ -66,6 +66,7 @@ void kernel_main() {
     };
 
     {  // one bf16 zero tile for the compute's DEST += arrival + 0 (never popped); zeroed by the NoC, not the RISC
+        MaybeDeviceZoneScope("wr_zero_tile");
         Noc noc;
         CircularBuffer zero_buf(mrs::cb::ZERO);
         zero_buf.reserve_back(1);
@@ -101,6 +102,7 @@ void kernel_main() {
         if (core_m == 0 || core_n == 0) {
             return;
         }
+        MaybeDeviceZoneScope("wr_store");  // store_piece: issue + write barrier of one final piece
         const uint32_t r0 = (orig & 0xFFFF) + mrs::line_offset(pr, lines_m, m_idx, rot_m);
         const uint32_t c0 = (orig >> 16) + mrs::line_offset(pc, lines_n, n_idx, rot_n);
         const mrs::Subblock sb = mrs::choose_subblock(core_m, core_n, sb_limit);
@@ -118,6 +120,7 @@ void kernel_main() {
     // Exit only when every item is popped AND every arrival has landed: the compute's landing waits run on its
     // UNPACK thread while its cb_finished pads are pushed by its PACK thread, so an empty item's slot can appear
     // (and be popped) before that item's arrival landed. Leaving early would strand the unpacker on cb_landing_*.
+    MaybeDeviceZoneScope("wr_loop");  // land / hand-off / store / pop polling loop (whole call)
     while (popped < NI || landed_fwd < n_arr_fwd || landed_bwd < n_arr_bwd) {
         invalidate_l1_cache();
         // land_piece (D_land = every arrival of the call: the reserve never blocks)
