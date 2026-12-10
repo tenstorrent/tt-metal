@@ -72,11 +72,13 @@ def run_case(
     capacity=None,
     weight_dtype=ttnn.bfloat16,
     block=None,
+    x_scale=1.0,
     seed=0,
 ):
     """Local expert e is global expert e * global_stride. dense_regions: expert regions packed back to back in
     reverse expert order (offsets from the counts) instead of fixed capacity-sized regions. indexed False: x is the
-    dispatched buffer itself (row r of x is output row r). block: gate / up in the blocked layout [E, H / B, d, B]."""
+    dispatched buffer itself (row r of x is output row r). block: gate / up in the blocked layout [E, H / B, d, B].
+    x_scale: the std of x, and so of the gate / up pre-activations."""
     gen = torch.Generator().manual_seed(seed)
     global_experts = experts * global_stride
     ids = zipf_routing(tokens, global_experts, top_k, zipf, gen)
@@ -102,7 +104,7 @@ def run_case(
         n = min(counts_local[e], cap)
         row_index[offsets_local[e] : offsets_local[e] + n] = local[e][:n]
 
-    x = torch.randn(tokens, d, generator=gen).bfloat16()
+    x = (torch.randn(tokens, d, generator=gen) * x_scale).bfloat16()
     w_gate = (torch.randn(experts, d, hidden, generator=gen) * d**-0.5).bfloat16()
     w_up = (torch.randn(experts, d, hidden, generator=gen) * d**-0.5).bfloat16()
     w_down = (torch.randn(experts, hidden, d, generator=gen) * hidden**-0.5).bfloat16()
@@ -185,6 +187,7 @@ CASES = {
     "large_rows": (96, 256, 1280, 8192, 6, 1.2, {"global_stride": 2}),  # many small experts
     "large_rows_blocked": (96, 256, 1280, 8192, 6, 1.2, {"global_stride": 2, "block": 128}),
     "odd_tiles_blocked": (6, 96, 192, 300, 2, 1.0, {"block": 64}),
+    "clamps": (4, 128, 256, 200, 1, 0.0, {"x_scale": 6.0}),  # SwiGLU-OAI: ~12 % of gate > 7, ~24 % of |up| > 7
 }
 
 
@@ -200,7 +203,7 @@ CASES = {
                 "silu": ttnn.RoutedExpertActivation.Silu,
             }.items()
         ],
-        {"uneven_empty-swiglu_oai", "odd_tiles_blocked-silu"},
+        {"uneven_empty-swiglu_oai", "odd_tiles_blocked-silu", "clamps-swiglu_oai"},
     ),
 )
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])

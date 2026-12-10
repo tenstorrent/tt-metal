@@ -5,7 +5,8 @@
 // The routed experts' GLU activation on the SFPU, fp32 dest (gate tile, up tile -> out tile), on the PACK or MATH
 // thread. SWIGLU_OAI: (clamp(up, +-7) + 1) * g * sigmoid(1.702 g), g = clamp(gate, -50, 7); otherwise SiLU-GLU with the
 // sigmoid's argument clamped to [-50, 80]. The clamps keep 1 + 2^a finite and >= 1, so its reciprocal needs no special
-// cases. EXP_DEG 5 / NEWTON 2 is fp32-accurate; the default 3 / 1 moves ~0.8 % of the bf16 outputs by one ulp.
+// cases. 2^a is a degree-3 polynomial and the reciprocal one Newton step: this moves ~0.8 % of the bf16 outputs by one
+// ulp against an fp32-accurate exp.
 
 #pragma once
 
@@ -15,50 +16,17 @@
 
 namespace ckernel::sfpu {
 
-// 2^f ~ 1 + f (c[0] + f (c[1] + ...)) on [-1/2, 1/2], minimax in relative error with the constant term 1.
-template <int DEG>
-struct RoutedExpertExp2Poly;
-template <>
-struct RoutedExpertExp2Poly<5> {
-    static constexpr float c[5] = {
-        6.931470036506653e-1f,
-        2.4022242426872253e-1f,
-        5.550733581185341e-2f,
-        9.671512991189957e-3f,
-        1.326472731307149e-3f};
-};
-template <>
-struct RoutedExpertExp2Poly<4> {
-    static constexpr float c[4] = {6.931241751e-01f, 2.402409911e-01f, 5.590642616e-02f, 9.582852945e-03f};
-};
-template <>
-struct RoutedExpertExp2Poly<3> {
-    static constexpr float c[3] = {6.932829022e-01f, 2.422109693e-01f, 5.500892922e-02f};
-};
-template <>
-struct RoutedExpertExp2Poly<2> {
-    static constexpr float c[2] = {7.029418349e-01f, 2.398640513e-01f};
-};
+// 2^f ~ 1 + f (c[0] + f (c[1] + f c[2])) on [-1/2, 1/2], minimax in relative error with the constant term 1.
+constexpr float ROUTED_EXPERT_EXP2_C[3] = {6.932829022e-01f, 2.422109693e-01f, 5.500892922e-02f};
 
-template <int DEG>
 sfpi_inline sfpi::vFloat routed_expert_exp2_poly(const sfpi::vFloat f) {
-    using P = RoutedExpertExp2Poly<DEG>;
-    sfpi::vFloat r = f * P::c[DEG - 1] + P::c[DEG - 2];
-    if constexpr (DEG >= 5) {
-        r = r * f + P::c[2];
-    }
-    if constexpr (DEG >= 4) {
-        r = r * f + P::c[1];
-    }
-    if constexpr (DEG >= 3) {
-        r = r * f + P::c[0];
-    }
+    sfpi::vFloat r = f * ROUTED_EXPERT_EXP2_C[2] + ROUTED_EXPERT_EXP2_C[1];
+    r = r * f + ROUTED_EXPERT_EXP2_C[0];
     return r * f + 1.0f;
 }
 
-template <int ITERATIONS, bool SWIGLU_OAI, int EXP_DEG, int NEWTON>
+template <int ITERATIONS, bool SWIGLU_OAI>
 inline void calculate_routed_expert_glu(const uint gate_tile_idx, const uint up_tile_idx, const uint out_tile_idx) {
-    static_assert(EXP_DEG >= 2 && EXP_DEG <= 5 && NEWTON >= 1 && NEWTON <= 2);
     constexpr uint dst_tile_size = 32;
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat gate = sfpi::dst_reg[gate_tile_idx * dst_tile_size];
@@ -72,11 +40,11 @@ inline void calculate_routed_expert_glu(const uint gate_tile_idx, const uint up_
         // 2^a = 2^j * 2^f, j = round(a)
         sfpi::vSMag16 sm = sfpi::convert<sfpi::vSMag16>(a, sfpi::RoundMode::Nearest);
         sfpi::vFloat j = sfpi::convert<sfpi::vFloat>(sm, sfpi::RoundMode::Nearest);
-        sfpi::vFloat r = routed_expert_exp2_poly<EXP_DEG>(a - j);
+        sfpi::vFloat r = routed_expert_exp2_poly(a - j);
         sfpi::vInt i = sfpi::abs(sfpi::as<sfpi::vInt>(sm));
         i = sfpi::as<sfpi::vInt>(sfpi::copysgn(sfpi::as<sfpi::vFloat>(i), j));
         sfpi::vFloat den = sfpi::setexp(r, sfpi::exexp(r, sfpi::ExponentMode::Biased) + i) + 1.0f;
-        sfpi::vFloat sig = sfpu_reciprocal_iter<NEWTON, true>(den);
+        sfpi::vFloat sig = sfpu_reciprocal_iter<1, true>(den);
         sfpi::vFloat up = sfpi::dst_reg[up_tile_idx * dst_tile_size];  // loaded late: fewer live registers
         if constexpr (SWIGLU_OAI) {
             up = sfpi::clamp(up, -7.0f, 7.0f) + 1.0f;
@@ -92,9 +60,9 @@ inline void routed_expert_glu_init_constants() {
     sfpi::vConstFloatPrgm1 = SWIGLU_OAI ? -2.4554669857025146f : -1.4426950216293335f;
 }
 
-// SwiGLU-OAI at degree 3 / 1 Newton step: the operations of calculate_routed_expert_glu<., true, 3, 1> in the same
-// order, so the same bits. The clamp bounds sit in LReg[12] / LReg[14], which SFPSWAP cannot overwrite. clamp(up, +-7)
-// is |up| clamped to 7 with up's sign; 2^j is an integer add of j << 23 to r's bits.
+// SwiGLU-OAI: the operations of calculate_routed_expert_glu<., true> in the same order, so the same bits. The clamp
+// bounds sit in LReg[12] / LReg[14], which SFPSWAP cannot overwrite. clamp(up, +-7) is |up| clamped to 7 with up's
+// sign; 2^j is an integer add of j << 23 to r's bits.
 // Registers: L0 gate -> gate * y -> out; L1 a -> f, then up; L2 round(a) -> j << 23, then |up|, y; L3 j -> r -> den ->
 // t.
 constexpr uint32_t GLU_REPLAY_START = 0;
@@ -153,10 +121,9 @@ inline void calculate_routed_expert_glu_replayed() {
 
 // LReg[12] is vConstFloatPrgm0 (2.0 for the SFPI reciprocal): restored after each tile.
 inline void routed_expert_glu_load_constants() {
-    using P = RoutedExpertExp2Poly<3>;
-    constexpr uint32_t c0 = __builtin_bit_cast(uint32_t, P::c[0]);
-    constexpr uint32_t c1 = __builtin_bit_cast(uint32_t, P::c[1]);
-    constexpr uint32_t c2 = __builtin_bit_cast(uint32_t, P::c[2]);
+    constexpr uint32_t c0 = __builtin_bit_cast(uint32_t, ROUTED_EXPERT_EXP2_C[0]);
+    constexpr uint32_t c1 = __builtin_bit_cast(uint32_t, ROUTED_EXPERT_EXP2_C[1]);
+    constexpr uint32_t c2 = __builtin_bit_cast(uint32_t, ROUTED_EXPERT_EXP2_C[2]);
     TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_FLOATB, 0xc248);  // -50
     TTI_SFPCONFIG(0, 12, 0);
     TTI_SFPNOP;
@@ -202,21 +169,20 @@ inline void routed_expert_glu_faces(Face&& face) {
     math::clear_dst_reg_addr();
 }
 
-// out = act(gate, up) on whole tiles in dest. EXP_DEG / NEWTON 0: degree 3, one Newton step.
-template <bool SWIGLU_OAI, int EXP_DEG = 0, int NEWTON = 0>
+// out = act(gate, up) on whole tiles in dest.
+template <bool SWIGLU_OAI>
 inline void routed_expert_glu_tile(uint32_t gate, uint32_t up, uint32_t out) {
-    if constexpr (SWIGLU_OAI && EXP_DEG == 0 && NEWTON == 0) {
+    if constexpr (SWIGLU_OAI) {
         sfpu::routed_expert_glu_load_constants();
         sfpu::routed_expert_glu_record_slice(gate, up, out);
         routed_expert_glu_faces([] { sfpu::calculate_routed_expert_glu_replayed<8>(); });
         sfpu::routed_expert_glu_restore_constants();
     } else {
-        constexpr int deg = EXP_DEG == 0 ? 3 : EXP_DEG, newton = NEWTON == 0 ? 1 : NEWTON;
         SFPU_BINARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             calculate_routed_expert_glu,
-            (8, SWIGLU_OAI, deg, newton),
+            (8, SWIGLU_OAI),
             gate,
             up,
             out,

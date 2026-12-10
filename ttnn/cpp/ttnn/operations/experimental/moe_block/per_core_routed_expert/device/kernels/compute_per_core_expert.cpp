@@ -52,7 +52,7 @@ constexpr uint32_t P_MAX = MT * DT;
 
 #if defined(TRISC_PACK) || defined(TRISC_MATH)
 FORCE_INLINE void glu(uint32_t gate, uint32_t up, uint32_t out) {
-    ckernel::routed_expert_glu_tile<SWIGLU_OAI>(gate, up, out);  // the header's default degree / Newton steps
+    ckernel::routed_expert_glu_tile<SWIGLU_OAI>(gate, up, out);
 }
 #endif
 
