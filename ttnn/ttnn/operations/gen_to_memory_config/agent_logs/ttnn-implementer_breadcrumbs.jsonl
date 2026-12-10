@@ -1,0 +1,6 @@
+{"event":"hypothesis","detail":"int->float conversions refused only by the _CONVERTIBLE gate; stock uses a plain copy (format change) for all 56 TILE pairs","ts":"2026-12-10T11:01:12+01:00"}
+{"event":"test_run","status":"pass","test":"test_gen_to_memory_config_dtype_pairs.py","detail":"56 pairs bit-equal after widening the gate","ts":"2026-12-10T11:01:12+01:00"}
+{"event":"hypothesis","detail":"wider-output conversions slower than stock: remote L1 writes bind (ablation: reads stubbed = stock time)","ts":"2026-12-10T11:01:12+01:00"}
+{"event":"fix_applied","detail":"target-local walk (bank-strided L1 interleaved, shard rectangle) + walk-sized reader blocks","ts":"2026-12-10T11:01:12+01:00"}
+{"event":"test_run","status":"fail","detail":"blocked compute chain (block_size>1) corrupts tiles >0 with 32-bit side and 16-bit DEST; reverted compute to per-tile","ts":"2026-12-10T11:01:12+01:00"}
+{"event":"test_run","status":"pass","detail":"unit dir 363/363, golden slice 101/101; perf DRAM->L1 0.39-0.98x, DRAM->HS 0.83-0.99x, L1->DRAM parity (DRAM write bound)","ts":"2026-12-10T11:01:12+01:00"}

@@ -18,10 +18,14 @@
 //   6 unit_bytes      7 in_page_bytes    8 out_page_bytes   9 block_pages
 //   10 cb_read (reader fills)   11 cb_write (writer drains)   12 cb_scratch (segment staging)   13 align
 //   14 row_rank   15 in_rows_identity   16 out_rows_identity   17 piece_units   18 pieces_per_page
-//   19..26 logical row dims, 27..34 input padded row dims, 35..42 output padded row dims (outermost first,
+//   19 write_block_pages (pages per writer flush / CB handshake; block_pages is the reader's)
+//   20..27 logical row dims, 28..35 input padded row dims, 36..43 output padded row dims (outermost first,
 //          leading entries 1)
-//   43.. source TensorAccessorArgs, then target TensorAccessorArgs
-// Runtime args: 0 first item, 1 item count. Common runtime args: 0 source base, 1 target base.
+//   44.. source TensorAccessorArgs, then target TensorAccessorArgs
+// Runtime args: 0 first item, 1 item count, 2 run length, 3 run stride. A core walks its items in runs of run length
+// consecutive items, run k starting at first + k x run stride: one run = a contiguous range; runs of 1 strided by the
+// L1 bank count = the pages of this core's own bank; runs of a shard's width strided by the tensor's tile columns =
+// this core's own shard (Refinement 8). Common runtime args: 0 source base, 1 target base.
 
 #pragma once
 
@@ -50,9 +54,10 @@ constexpr bool in_rows_identity = get_compile_time_arg_val(15) != 0;
 constexpr bool out_rows_identity = get_compile_time_arg_val(16) != 0;
 constexpr uint32_t piece_units = get_compile_time_arg_val(17);
 constexpr uint32_t pieces_per_page = get_compile_time_arg_val(18);
+constexpr uint32_t write_block_pages = get_compile_time_arg_val(19);
 
 constexpr uint32_t MAX_ROW_RANK = 8;
-constexpr uint32_t LOGICAL_DIMS = 19;
+constexpr uint32_t LOGICAL_DIMS = 20;
 constexpr uint32_t IN_DIMS = LOGICAL_DIMS + MAX_ROW_RANK;
 constexpr uint32_t OUT_DIMS = IN_DIMS + MAX_ROW_RANK;
 
@@ -95,17 +100,20 @@ FORCE_INLINE uint32_t out_row_of(uint32_t r) {
     }
 }
 
-// Item i -> (row, output page column, piece of that page); the caller steps it incrementally.
+// Item i -> (row, output page column, piece of that page); the caller steps it along its runs by step().
 // items_per_row = output pages per logical row x pieces_per_page.
 struct ItemCursor {
+    uint32_t item;
     uint32_t row;
     uint32_t col;
     uint32_t piece;
-    explicit ItemCursor(uint32_t item) :
-        row(item / items_per_row),
-        col(item % items_per_row / pieces_per_page),
-        piece(item % items_per_row % pieces_per_page) {}
+    explicit ItemCursor(uint32_t first) :
+        item(first),
+        row(first / items_per_row),
+        col(first % items_per_row / pieces_per_page),
+        piece(first % items_per_row % pieces_per_page) {}
     FORCE_INLINE void next() {
+        ++item;
         if (++piece == pieces_per_page) {
             piece = 0;
             if (++col * pieces_per_page == items_per_row) {
@@ -120,6 +128,25 @@ struct ItemCursor {
         const uint32_t piece_end = begin() + piece_units;
         const uint32_t page_end = (col + 1) * out_page_units;
         return piece_end < page_end ? piece_end : page_end;
+    }
+};
+
+// A core's walk over its items: runs of run_len consecutive items, run k starting at first + k x run_stride.
+struct RunCursor : ItemCursor {
+    uint32_t run_start;
+    uint32_t run_len;
+    uint32_t run_stride;
+    uint32_t in_run = 0;
+    RunCursor(uint32_t first, uint32_t len, uint32_t stride) :
+        ItemCursor(first), run_start(first), run_len(len), run_stride(stride) {}
+    FORCE_INLINE void step() {
+        if (++in_run < run_len) {
+            next();
+        } else {
+            in_run = 0;
+            run_start += run_stride;
+            static_cast<ItemCursor&>(*this) = ItemCursor(run_start);
+        }
     }
 };
 

@@ -75,6 +75,8 @@ FORCE_INLINE void gather_piece(
 void kernel_main() {
     const uint32_t first = get_arg_val<uint32_t>(0);
     const uint32_t count = get_arg_val<uint32_t>(1);
+    const uint32_t run_len = get_arg_val<uint32_t>(2);
+    const uint32_t run_stride = get_arg_val<uint32_t>(3);
     const uint32_t src_base = get_common_arg_val<uint32_t>(0);
     const uint32_t src_page_stride = get_common_arg_val<uint32_t>(2);
     const auto src = TensorAccessor(g6g::src_args, src_base, src_page_stride);
@@ -84,7 +86,7 @@ void kernel_main() {
         scratch = get_write_ptr(g6g::cb_scratch);
     }
 
-    g6g::ItemCursor cursor(first);
+    g6g::RunCursor cursor(first, run_len, run_stride);
     uint32_t mapped_row = 0xFFFFFFFF;
     uint32_t in_row_page = 0;
     for (uint32_t done = 0; done < count;) {
@@ -102,7 +104,7 @@ void kernel_main() {
                 noc_async_read(src.get_noc_addr(in_row_page + cursor.col), slot, g6g::in_page_bytes);
             }
             slot += read_slot_bytes;
-            cursor.next();
+            cursor.step();
         }
         noc_async_read_barrier();
         cb_push_back(g6g::cb_read, n);

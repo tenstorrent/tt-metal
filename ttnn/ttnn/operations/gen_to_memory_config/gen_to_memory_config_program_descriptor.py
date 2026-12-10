@@ -991,8 +991,13 @@ def create_program_descriptor(plan, input_tensor, output_tensor, program_hash):
 
 
 def patch_addresses(descriptor, src_address, dst_address):
-    """Point a cached descriptor at this call's buffers (common RT args 0 and 1 of every kernel)."""
+    """Point a cached descriptor at this call's buffers (common RT args 0 and 1 of every dataflow kernel).
+
+    A kernel with no common RT args (the general path's dtype-conversion compute kernel) holds no address.
+    """
     for kernel in descriptor.kernels:
+        if len(kernel.common_runtime_args) < 2:
+            continue
         kernel.common_runtime_args[0] = src_address
         kernel.common_runtime_args[1] = dst_address
 
@@ -1018,6 +1023,33 @@ GENERAL_CB_BUDGET_BYTES = 64 * 1024  # op CB bytes per core: blocks shrink (to 1
 # it. Kept small: the CB region sits below every L1 tensor already resident on the core (an L1 output can be large).
 GENERAL_MAX_ROW_RANK = 8  # g6g::MAX_ROW_RANK
 GENERAL_CONVERT_FP32_DEST = False  # dtype conversion through a float32 DEST (rounds) instead of 16-bit (truncates)
+# Work split when a side is in L1 and its page ids are the items (Refinement 8): each L1 bank core takes the
+# items whose page sits in its own bank (item stride = bank count), and the owner of a legacy 2D L1 shard (ROW_MAJOR
+# orientation, TILE) takes its shard's pages, so that side's transfers are core-local. The sides tried, in order:
+# "target" (the writes stay on the core), "source" (the reads do); () = contiguous item ranges over the grid.
+# Applied to dtype conversions only. Measured ([1024, 1024], 1-2 page blocks): "target" takes a
+# DRAM -> L1 conversion from up to 1.24x stock (remote writes of a wider output page) to 0.41-0.97x; "source" makes
+# L1 -> DRAM 2-12 % slower than the contiguous split (the DRAM writes, which bind, then cycle half the banks per core).
+GENERAL_BANK_LOCAL_SIDES = ("target",)
+# Block knobs of a dtype conversion (the read -> unpack/pack -> write pipeline; a pure move keeps GENERAL_BLOCK_PAGES /
+# GENERAL_CB_BLOCKS for both halves). A core's walk is short (~pages / cores), so its reader blocks are sized to it:
+# from a DRAM source ceil(walk / GENERAL_CONVERT_BLOCKS_PER_WALK) pages per NoC barrier (amortizing the DRAM read
+# latency without serializing the three stages), at most GENERAL_CONVERT_BLOCK_PAGES; from an L1 source (no read
+# latency to amortize) GENERAL_CONVERT_L1_SOURCE_BLOCK_PAGES. Up to GENERAL_CONVERT_CB_BLOCKS blocks in flight (at
+# least 2) within GENERAL_CB_BUDGET_BYTES. Measured ([1024, 1024], 4 pairs x 3 placements): 10-page walks from DRAM
+# 2-page blocks beat 8 by 3-15 %; 32-page walks 8 beat 2 by 19-47 %; from L1 into DRAM 1-2 pages beat 8 by 3-30 %.
+GENERAL_CONVERT_BLOCKS_PER_WALK = 4
+GENERAL_CONVERT_BLOCK_PAGES = 8
+GENERAL_CONVERT_L1_SOURCE_BLOCK_PAGES = 1
+GENERAL_CONVERT_CB_BLOCKS = 4
+# The writer's pages per flush / CB handshake in a conversion: None = the reader's block (default); N = N pages (the
+# compute packs page by page, so a 1-page writer starts each write as its page lands). Measured neutral to 20 % slower
+# at 1 (sharded targets), so it stays at None.
+GENERAL_CONVERT_WRITE_PAGES = None
+# With core-local reads (an L1 interleaved source, the target elsewhere): True = the writer takes NoC0 and the reader
+# NoC1 (the reads never leave the core); False = the default reader NoC0 / writer NoC1. Measured (L1 -> DRAM, every
+# pair, 1024 tiles): NoC0 DRAM writes are 1.3-1.9x slower than NoC1, so the knob stays at False.
+GENERAL_LOCAL_READS_WRITER_NOC0 = False
 
 CB_GENERAL_READ = 0
 CB_GENERAL_WRITE = 1  # dtype conversion only; otherwise the writer drains CB_GENERAL_READ
@@ -1116,21 +1148,95 @@ def build_general_plan(input_tensor, output_tensor):
     read_slot = _round_up(piece_bytes if segmented else in_page_bytes, align)
     write_slot = _round_up(piece_bytes if segmented else out_page_bytes, align)
     scratch_bytes = _round_up(align + min(in_page_bytes, piece_bytes), align) if segmented else 0
-    per_page = GENERAL_CB_BLOCKS * (read_slot + (write_slot if convert else 0))
-    block_pages = max(1, min(GENERAL_BLOCK_PAGES, (GENERAL_CB_BUDGET_BYTES - scratch_bytes) // per_page))
 
     items_per_row = math.ceil(w_units / out_page_units) * pieces_per_page
+    out_pages_per_row = math.ceil(out_w_padded / out_page_units)
     total = math.prod(logical) * items_per_row
-    grid = input_tensor.device().compute_with_storage_grid_size()
-    grid_cores = [(x, y) for y in range(grid.y) for x in range(grid.x)]
-    num_cores = max(1, min(total, len(grid_cores)))
-    base, extra = divmod(total, num_cores)
-    core_items = {}
-    start = 0
-    for i, core in enumerate(grid_cores[:num_cores]):
-        n = base + (1 if i < extra else 0)
-        core_items[core] = (start, n)
-        start += n
+    device = input_tensor.device()
+    in_pages_per_row = math.ceil(in_w_padded / in_page_units)
+
+    def items_are_pages(tensor, padded, pages_per_row):
+        # Item i is page i of the tensor (its rows unpadded, one item per whole page).
+        return padded == logical and not segmented and items_per_row == pages_per_row
+
+    def local_walks(tensor, padded, pages_per_row):
+        """{core: (first, count, run length, run stride)} keeping the tensor's transfers on its own cores, or None."""
+        config = tensor.memory_config()
+        if config.buffer_type != ttnn.BufferType.L1 or not items_are_pages(tensor, padded, pages_per_row):
+            return None
+        if config.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED:
+            # Page i sits in L1 bank i mod num_banks: each bank core walks its own pages (runs of 1, bank count apart).
+            covers, num_banks = bank_cores_cover_grid(device)
+            if not covers:
+                return None
+            return {
+                core: (bank, (total - bank + num_banks - 1) // num_banks, 1, num_banks)
+                for core, bank in bank_core_map(device, num_banks).items()
+                if bank < total
+            }
+        if (
+            tensor.layout == ttnn.TILE_LAYOUT
+            and config.shard_spec is not None
+            and config.shard_spec.orientation == ttnn.ShardOrientation.ROW_MAJOR
+            and config.memory_layout
+            in (
+                ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+                ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+                ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+            )
+        ):
+            # A legacy 2D shard: its owner walks the shard's valid rectangle (runs of its width, one tile row apart).
+            rows_tiles, cols_tiles, tile_h, tile_w = tile_grid(tensor)
+            if rows_tiles * cols_tiles != total:
+                return None
+            _, _, n_rows, n_cols = shard_grid(config, rows_tiles, cols_tiles, tile_h, tile_w)
+            owners = owner_cores(config, n_rows, n_cols)
+            rects = owner_rects(config, rows_tiles, cols_tiles, tile_h, tile_w)
+            return {
+                core: (first, rows * cols, cols, cols_tiles)
+                for core, (rows, cols, first) in zip(owners, rects)
+                if rows > 0 and cols > 0
+            }
+        return None
+
+    local_side, core_items = None, None  # core -> (first item, item count, run length, run stride)
+    if convert:
+        sides = {
+            "target": (output_tensor, out_padded, out_pages_per_row),
+            "source": (input_tensor, in_padded, in_pages_per_row),
+        }
+        for side in GENERAL_BANK_LOCAL_SIDES:
+            core_items = local_walks(*sides[side])
+            if core_items:
+                local_side = side
+                break
+    if not core_items:
+        core_items = {}
+        grid = device.compute_with_storage_grid_size()
+        grid_cores = [(x, y) for y in range(grid.y) for x in range(grid.x)]
+        num_cores = max(1, min(total, len(grid_cores)))
+        base, extra = divmod(total, num_cores)
+        start = 0
+        for i, core in enumerate(grid_cores[:num_cores]):
+            n = base + (1 if i < extra else 0)
+            core_items[core] = (start, n, max(n, 1), max(n, 1))
+            start += n
+
+    slot_bytes = read_slot + (write_slot if convert else 0)
+    budget = GENERAL_CB_BUDGET_BYTES - scratch_bytes
+    if convert:
+        walk = max(walk_items[1] for walk_items in core_items.values())
+        if input_tensor.memory_config().buffer_type == ttnn.BufferType.L1:
+            block_cap = GENERAL_CONVERT_L1_SOURCE_BLOCK_PAGES
+        else:
+            block_cap = min(GENERAL_CONVERT_BLOCK_PAGES, max(1, math.ceil(walk / GENERAL_CONVERT_BLOCKS_PER_WALK)))
+        cb_blocks = max(2, min(GENERAL_CONVERT_CB_BLOCKS, budget // (block_cap * slot_bytes)))
+    else:
+        block_cap, cb_blocks = GENERAL_BLOCK_PAGES, GENERAL_CB_BLOCKS
+    block_pages = max(1, min(block_cap, budget // (cb_blocks * slot_bytes)))
+    write_block_pages = block_pages
+    if convert and GENERAL_CONVERT_WRITE_PAGES is not None:
+        write_block_pages = min(GENERAL_CONVERT_WRITE_PAGES, block_pages)
 
     rows_identity = lambda padded: int(padded == logical)  # noqa: E731
     pad = GENERAL_MAX_ROW_RANK - len(logical)
@@ -1143,8 +1249,8 @@ def build_general_plan(input_tensor, output_tensor):
             out_page_units,
             w_units,
             items_per_row,
-            math.ceil(in_w_padded / in_page_units),
-            math.ceil(out_w_padded / out_page_units),
+            in_pages_per_row,
+            out_pages_per_row,
             unit_bytes,
             in_page_bytes,
             out_page_bytes,
@@ -1158,6 +1264,7 @@ def build_general_plan(input_tensor, output_tensor):
             rows_identity(out_padded),
             piece_units,
             pieces_per_page,
+            write_block_pages,
         ]
         + [1] * pad
         + list(logical)
@@ -1165,16 +1272,17 @@ def build_general_plan(input_tensor, output_tensor):
         + list(in_padded)
         + [1] * pad
         + list(out_padded),
-        "read_cb_bytes": GENERAL_CB_BLOCKS * block_pages * read_slot,
+        "read_cb_bytes": cb_blocks * block_pages * read_slot,
         "read_slot": read_slot,
-        "write_cb_bytes": GENERAL_CB_BLOCKS * block_pages * write_slot if convert else 0,
+        "write_cb_bytes": cb_blocks * block_pages * write_slot if convert else 0,
         "write_slot": write_slot,
         "scratch_bytes": scratch_bytes,
         "block_pages": block_pages,
         "num_items": total,
         "core_items": core_items,
+        "local_side": local_side,
         "kernel_cores": core_rects(list(core_items)),
-        "l1_op_bytes": GENERAL_CB_BLOCKS * block_pages * (read_slot + (write_slot if convert else 0)) + scratch_bytes,
+        "l1_op_bytes": cb_blocks * block_pages * (read_slot + (write_slot if convert else 0)) + scratch_bytes,
     }
 
 
@@ -1195,8 +1303,16 @@ def create_general_program_descriptor(plan, input_tensor, output_tensor, program
         output_tensor.buffer_aligned_page_size(),
     ]
     runtime_args = ttnn.RuntimeArgs()
-    for (x, y), (start, count) in plan["core_items"].items():
-        runtime_args[x][y] = [start, count]
+    for (x, y), walk in plan["core_items"].items():
+        runtime_args[x][y] = list(walk)
+    reader_config, writer_config = ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor()
+    if plan["local_side"] == "source" and GENERAL_LOCAL_READS_WRITER_NOC0:
+        reader_config = ttnn.DataMovementConfigDescriptor(
+            processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1
+        )
+        writer_config = ttnn.DataMovementConfigDescriptor(
+            processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0
+        )
 
     kernels = [
         ttnn.KernelDescriptor(
@@ -1205,7 +1321,7 @@ def create_general_program_descriptor(plan, input_tensor, output_tensor, program
             compile_time_args=ct_args,
             runtime_args=runtime_args,
             common_runtime_args=common_args,
-            config=ttnn.ReaderConfigDescriptor(),
+            config=reader_config,
         ),
         ttnn.KernelDescriptor(
             kernel_source=str(GENERAL_WRITER),
@@ -1213,7 +1329,7 @@ def create_general_program_descriptor(plan, input_tensor, output_tensor, program
             compile_time_args=ct_args,
             runtime_args=runtime_args,
             common_runtime_args=common_args,
-            config=ttnn.WriterConfigDescriptor(),
+            config=writer_config,
         ),
     ]
 
@@ -1264,7 +1380,7 @@ def create_general_program_descriptor(plan, input_tensor, output_tensor, program
             modes[CB_GENERAL_READ] = ttnn.UnpackToDestMode.UnpackToDestFp32
             compute_config.unpack_to_dest_mode = modes
         compute_runtime_args = ttnn.RuntimeArgs()
-        for (x, y), (start, count) in plan["core_items"].items():
+        for (x, y), (start, count, _, _) in plan["core_items"].items():
             compute_runtime_args[x][y] = [start, count]
         kernels.append(
             ttnn.KernelDescriptor(

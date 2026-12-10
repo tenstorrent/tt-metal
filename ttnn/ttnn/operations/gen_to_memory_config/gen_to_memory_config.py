@@ -13,8 +13,9 @@ Two program families (one is selected per call, Refinement 7):
                      the bf16 / block-float / 32-bit integer dtypes between interleaved and row-major-oriented
                      legacy 2D sharded placements: the production cases, tuned per regime;
   general            every other call ttnn.to_memory_config takes: ROW_MAJOR, any rank, every dtype,
-                     column-major and ND shards, a preallocated output_tensor, and a dtype conversion (TILE,
-                     float formats; a compute kernel converts the pages on the way).
+                     column-major and ND shards, a preallocated output_tensor, and a dtype conversion (TILE, any
+                     pair of bf16 / bf8b / bf4b / f32 / uint32 / int32 / uint16 / uint8, as ttnn.to_memory_config:
+                     a compute kernel unpacks the input format and packs the target's on the way, Refinement 8).
 Where ttnn returns its input (the target placement equals the input's, no output_tensor) this op returns it too.
 """
 
@@ -96,8 +97,19 @@ _FAST_DTYPES = [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b, ttnn.uint32, ttnn
 _FAST_RANKS = [2, 3, 4]
 _FAST_SCHEMES = ["interleaved", "height_sharded", "width_sharded", "block_sharded"]
 
-# Float formats a TILE dtype conversion packs between (the compute kernel's unpack -> pack).
-_CONVERTIBLE = [ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b, ttnn.bfloat4_b]
+# Formats a TILE dtype conversion packs between (the compute kernel's unpack -> pack), in either direction:
+# floats and integers alike (Refinement 8). ttnn.to_memory_config answers every pair of these with a plain format
+# change (its copy program, no typecast), so the conversion is the same unpack(in format) -> pack(out format).
+_CONVERTIBLE = [
+    ttnn.bfloat16,
+    ttnn.float32,
+    ttnn.bfloat8_b,
+    ttnn.bfloat4_b,
+    ttnn.uint32,
+    ttnn.int32,
+    ttnn.uint16,
+    ttnn.uint8,
+]
 
 _ALL_DTYPES = [
     ttnn.bfloat16,
@@ -299,7 +311,7 @@ def _check_contract(input_tensor, memory_config, out_dtype):
         if out_dtype not in _CONVERTIBLE or input_tensor.dtype not in _CONVERTIBLE:
             raise UnsupportedAxisValue(
                 f"gen_to_memory_config: dtype conversion {input_tensor.dtype} -> {out_dtype} is not between "
-                f"float formats {_CONVERTIBLE}"
+                f"the formats {_CONVERTIBLE}"
             )
         if input_tensor.layout != ttnn.TILE_LAYOUT:
             raise UnsupportedAxisValue("gen_to_memory_config: a dtype conversion needs TILE layout")
@@ -435,6 +447,13 @@ def _general_key(input_tensor, output_tensor):
         descriptor_module.GENERAL_CB_BLOCKS,
         descriptor_module.GENERAL_CB_BUDGET_BYTES,
         descriptor_module.GENERAL_CONVERT_FP32_DEST,
+        descriptor_module.GENERAL_BANK_LOCAL_SIDES,
+        descriptor_module.GENERAL_CONVERT_BLOCKS_PER_WALK,
+        descriptor_module.GENERAL_CONVERT_BLOCK_PAGES,
+        descriptor_module.GENERAL_CONVERT_L1_SOURCE_BLOCK_PAGES,
+        descriptor_module.GENERAL_CONVERT_CB_BLOCKS,
+        descriptor_module.GENERAL_CONVERT_WRITE_PAGES,
+        descriptor_module.GENERAL_LOCAL_READS_WRITER_NOC0,
     )
 
 
@@ -471,7 +490,7 @@ def gen_to_memory_config(
 ) -> ttnn.Tensor:
     """ttnn.to_memory_config's call: input_tensor's values placed as memory_config names.
 
-    dtype: the output dtype (TILE float formats convert); output_tensor: a preallocated output, written and
+    dtype: the output dtype (TILE: every pair of _CONVERTIBLE, by format change); output_tensor: a preallocated output, written and
     returned, whose memory configuration must be memory_config. Without output_tensor, a memory_config equal to
     the input's returns input_tensor itself (no program), as ttnn does.
     """
@@ -490,7 +509,9 @@ def gen_to_memory_config(
                 f"memory_config {memory_config}"
             )
         if dtype is not None and dtype != output_tensor.dtype:
-            raise RuntimeError(f"gen_to_memory_config: dtype {dtype} differs from output_tensor's {output_tensor.dtype}")
+            raise RuntimeError(
+                f"gen_to_memory_config: dtype {dtype} differs from output_tensor's {output_tensor.dtype}"
+            )
         if output_tensor.layout != input_tensor.layout or list(output_tensor.shape) != list(input_tensor.shape):
             raise RuntimeError("gen_to_memory_config: output_tensor's shape or layout differs from the input's")
         out_dtype = output_tensor.dtype
@@ -521,5 +542,3 @@ def plan_of(input_tensor: ttnn.Tensor, memory_config: ttnn.MemoryConfig) -> dict
     """
     _, plan = validate(input_tensor, memory_config)
     return {k: v for k, v in plan.items() if k != "core_args"}
-
-

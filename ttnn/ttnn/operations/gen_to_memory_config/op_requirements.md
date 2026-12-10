@@ -172,7 +172,7 @@ Rules: the output must equal native ttnn's output exactly (values, shape, padded
 - ttnn's own unit tests that call `ttnn.to_memory_config` pass with the shim that switches `ttnn.to_memory_config` to `gen_to_memory_config` and every call is answered by `gen_to_memory_config` (the shim counts refusals; zero allowed).
 - The A/B against stock on the production scenarios shows no case that was faster before and is slower now; list the cases that tie or lose in the changelog.
 
-### [ ] Refinement 8 — ttnn.to_memory_config with a dtype conversion from an integer dtype
+### [x] Refinement 8 — ttnn.to_memory_config with a dtype conversion from an integer dtype
 
 **Type**: feature
 
@@ -183,3 +183,5 @@ Rules: the output must equal native ttnn's output exactly (values, shape, padded
 **Done when**:
 - The 280 refused calls of the grid pass, and the grid has no refusal and no value difference left.
 - The golden suite and the unit tests pass; no device-time case that was faster than stock becomes slower.
+
+**Outcome**: stock answers all 56 ordered TILE pairs of {bf16, bf8b, bf4b, f32, uint32, int32, uint16, uint8} by a plain format change (CopyDeviceOperation, no typecast) and refuses every ROW_MAJOR conversion (fp8_e4m3 is ROW_MAJOR-only). `_CONVERTIBLE` widened to the 8 dtypes; the existing unpack -> pack conversion is bit-equal to stock on all 56 pairs and across ranks 1-5 / DRAM / L1 / legacy and ND shards (test_gen_to_memory_config_dtype_pairs.py, fails 120 cases before, passes after). Fixed a Refinement-7 IndexError on a repeated conversion (program-cache hit). Perf ([1024, 1024], device ns vs stock): a target-local walk (bank-strided into L1 interleaved, shard rectangle into a legacy L1 shard) plus walk-sized reader blocks take DRAM -> L1 from up to 1.24x to 0.39-0.98x and DRAM -> height-shard from up to 3.5x to 0.83-0.99x; L1 -> DRAM went from up to 1.45x to parity (0.92-1.08x in one session, +-2 % in the knob session): it is DRAM-write-bound. Next lever there: split the DRAM writes over both RISCs with a per-bank NoC plan (NoC0 alone measured 1.3-1.9x slower), not attempted.
