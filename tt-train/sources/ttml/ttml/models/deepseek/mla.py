@@ -10,12 +10,13 @@ Key features:
   - Joint low-rank KV compression: wkv_a -> split(kv_latent, k_pe)
   - RoPE applied only to the rope portion of Q/K heads
   - k_pe shared across all heads (broadcast)
-  - Fused causal SDPA (supports v_head_dim != qk_head_dim)
+  - Fused causal SDPA (supports v_head_dim != qk_head_dim); ring attention over the CP axis under context parallelism
 """
 
 from __future__ import annotations
 
 import ttml
+from ttml._mesh import context_parallel_axis
 from ttml.modules import AbstractModuleBase, ColumnParallelLinear, LinearLayer, RowParallelLinear
 from ttml.modules.linear import replicate_for_tp
 
@@ -38,6 +39,8 @@ class MultiHeadLatentAttention(AbstractModuleBase):
     Causal-only: the fused SDPA generates the causal mask on chip, so this layer
     takes no mask argument. A non-causal/custom mask would only matter for
     sequence packing or padding, which the DeepSeek training path does not use.
+    When the parallelism context has CP at construction, attention runs ``ring_attention_sdpa`` over the
+    context-parallel axis, as the RoPE tables built then hold the CP positions.
     """
 
     def __init__(self, config, rope_params) -> None:
@@ -59,6 +62,10 @@ class MultiHeadLatentAttention(AbstractModuleBase):
         self.v_head_dim = config.v_head_dim
         self.kv_lora_rank = config.kv_lora_rank
         self.rope_params = rope_params
+        if context_parallel_axis() is not None:
+            self.sdpa_op = ttml.ops.distributed.ring_attention_sdpa
+        else:
+            self.sdpa_op = ttml.ops.attention.scaled_dot_product_attention
 
         q_out = config.n_heads * self.qk_head_dim
         kv_up_out = config.n_heads * (config.qk_nope_head_dim + config.v_head_dim)
@@ -154,7 +161,7 @@ class MultiHeadLatentAttention(AbstractModuleBase):
         # None -> fused SDPA generates the causal mask on chip and takes the faster
         # causal/balanced path (vs a materialized arbitrary mask). MLA is causal-only,
         # so there is deliberately no mask argument; see the class docstring.
-        attn = ttml.ops.attention.scaled_dot_product_attention(q_full, k_full, v, None)
+        attn = self.sdpa_op(q_full, k_full, v, None)
 
         # ── Output ──
         attn = ttml.ops.multi_head_utils.heads_fusion(attn)  # [B, 1, S, n_heads * v_dim]

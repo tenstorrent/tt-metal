@@ -520,7 +520,7 @@ In the device config, you can specify which parallelism strategies to use:
 - **`enable_sp`**: Enable Megatron sequence parallelism on top of TP (norms and residual adds run on a sequence-sharded stream; requires `enable_tp`, Llama only, `examples/train/train.py` only)
 - **`enable_ddp`**: Enable data parallelism (replicate model, shard data)
 - **`enable_pp`**: Enable pipeline parallelism (shard layers sequentially)
-- **`enable_cp`**: Enable context parallelism (shard input along sequence dimension). In `examples/train/train.py` (Llama only) it runs alone or with `enable_tp`; DDP, FSDP and SP with CP are rejected
+- **`enable_cp`**: Enable context parallelism (shard input along sequence dimension). In `examples/train/train.py` it runs alone or with `enable_tp` for Llama and DeepSeek; DDP, FSDP and SP with CP are rejected. DeepSeek's `sparse_ep` experts cannot use the CP axis as their `moe_axis`
 - **`cp_reuse_forward_kv`**: With CP, ring attention keeps the forward's K/V for backward instead of shifting them again (default off; costs 2 × (cp_size − 2) K-sized tensors per device per layer that holds them)
 - **`cp_sharding`**: How CP splits the sequence: `contiguous` (default) gives device d block d of N; `zigzag` gives it blocks d and 2N−1−d of 2N, which balances causal ring attention. Needs `enable_cp: true`, a sequence length divisible by 2 × cp_size with a tile-aligned half per device (local sequence a multiple of 64). Design and results: [CONTEXT_PARALLEL_ZIGZAG.md](CONTEXT_PARALLEL_ZIGZAG.md)
 
