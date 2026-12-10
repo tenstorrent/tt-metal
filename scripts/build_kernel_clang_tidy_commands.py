@@ -26,8 +26,8 @@ SFPI-GCC invocation is translated into an equivalent clang one:
 
   * compiler -> clang++ with --target=riscv32-unknown-elf -march=... -mabi=...
     (mapped from -mcpu=tt-wh / tt-bh / tt-wh-tensix / ...)
-  * SFPI-GCC-only flags dropped: -ftt-nttp -ftt-constinit -ftt-consteval
-    -ftt-no-dyninit, -mno-tt-fix-whbhebreak, --param=min-pagesize=0,
+  * SFPI-GCC-only flags dropped: -ftt-*, -fno-tt-*, -mtt-*, -mno-tt-*
+    --param=min-pagesize=0,
     -fno-tree-loop-distribute-patterns, every -flto* spelling, dep-file flags
     (-MMD/-MF)
   * -std=c++17 -> -std=c++20 (the dropped -ftt-nttp/-ftt-constinit/
