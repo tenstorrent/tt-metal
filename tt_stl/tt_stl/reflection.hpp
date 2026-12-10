@@ -1675,6 +1675,24 @@ struct std::hash<ttsl::SmallVector<T, PREALLOCATED_SIZE>> {
 
 namespace ttsl::json {
 
+namespace detail {
+
+// JSON iteration also accepts scalars and objects, so list readers validate the type first.
+inline void check_json_array(const nlohmann::json& json_object) {
+    if (!json_object.is_array()) {
+        throw std::runtime_error(fmt::format("Expected a JSON array, got {}", json_object.type_name()));
+    }
+}
+
+inline void check_json_array_of_size(const nlohmann::json& json_object, std::size_t size) {
+    check_json_array(json_object);
+    if (json_object.size() != size) {
+        throw std::runtime_error(fmt::format("Expected a JSON array of {} elements, got {}", size, json_object.size()));
+    }
+}
+
+}  // namespace detail
+
 template <typename T>
     requires std::is_integral_v<T> or std::is_floating_point_v<T> or std::is_enum_v<T>
 struct to_json_t<T> {
@@ -1750,6 +1768,7 @@ struct to_json_t<std::array<T, N>> {
 template <typename T, std::size_t N>
 struct from_json_t<std::array<T, N>> {
     std::array<T, N> operator()(const nlohmann::json& json_object) {
+        detail::check_json_array_of_size(json_object, N);
         std::array<T, N> array{};
         [&array, &json_object]<size_t... Ns>(std::index_sequence<Ns...>) {
             (
@@ -1845,6 +1864,7 @@ struct to_json_t<std::vector<T>> {
 template <typename T>
 struct from_json_t<std::vector<T>> {
     std::vector<T> operator()(const nlohmann::json& json_object) {
+        detail::check_json_array(json_object);
         std::vector<T> vector;
         vector.reserve(json_object.size());
         for (const auto& element : json_object) {
@@ -1868,6 +1888,7 @@ struct to_json_t<std::set<T>> {
 template <typename T>
 struct from_json_t<std::set<T>> {
     std::set<T> operator()(const nlohmann::json& json_object) {
+        detail::check_json_array(json_object);
         std::set<T> set;
         for (const auto& element : json_object) {
             set.insert(from_json<T>(element));
@@ -1939,6 +1960,7 @@ struct to_json_t<std::tuple<Ts...>> {
 template <typename... Ts>
 struct from_json_t<std::tuple<Ts...>> {
     std::tuple<Ts...> operator()(const nlohmann::json& json_object) {
+        detail::check_json_array_of_size(json_object, sizeof...(Ts));
         std::tuple<Ts...> tuple;
         [&tuple, &json_object]<std::size_t... Ns>(std::index_sequence<Ns...>) {
             (
@@ -2030,6 +2052,7 @@ struct to_json_t<ttsl::SmallVector<T, PREALLOCATED_SIZE>> {
 template <typename T, size_t PREALLOCATED_SIZE>
 struct from_json_t<ttsl::SmallVector<T, PREALLOCATED_SIZE>> {
     ttsl::SmallVector<T, PREALLOCATED_SIZE> operator()(const nlohmann::json& json_object) const {
+        detail::check_json_array(json_object);
         ttsl::SmallVector<T, PREALLOCATED_SIZE> vector;
         for (const auto& element : json_object) {
             vector.push_back(from_json<T>(element));

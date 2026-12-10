@@ -4,11 +4,16 @@
 
 #include <gmock/gmock.h>
 #include <tt_stl/reflection.hpp>
+#include <array>
 #include <map>
+#include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
+#include <vector>
 
 // Define test types in a DIFFERENT namespace to avoid ADL finding the operators
 // This is the scenario that triggers the ordering issue
@@ -162,6 +167,39 @@ TEST(ReflectionTest, CPU_FromJsonMapRoundTrip) {
         std::is_same_v<decltype(restored), const std::map<std::string, int>>,
         "from_json for std::map must return std::map");
     EXPECT_EQ(restored, original);
+}
+
+template <typename T>
+class JsonListTest : public ::testing::Test {};
+
+using JsonListTypes = ::testing::
+    Types<std::vector<int>, std::set<int>, ttsl::SmallVector<int, 2>, std::array<int, 2>, std::tuple<int, int>>;
+TYPED_TEST_SUITE(JsonListTest, JsonListTypes);
+
+TYPED_TEST(JsonListTest, CPU_FromJsonRejectsNonArrays) {
+    const nlohmann::json scalar = 5;
+    const nlohmann::json object = {{"first", 1}, {"second", 2}};
+    EXPECT_THROW((void)ttsl::json::from_json<TypeParam>(scalar), std::runtime_error);
+    EXPECT_THROW((void)ttsl::json::from_json<TypeParam>(object), std::runtime_error);
+    EXPECT_THROW((void)ttsl::json::from_json<TypeParam>(nullptr), std::runtime_error);
+}
+
+TYPED_TEST(JsonListTest, CPU_FromJsonAcceptsArrays) {
+    const auto input = nlohmann::json::array({1, 2});
+    EXPECT_EQ(ttsl::json::to_json(ttsl::json::from_json<TypeParam>(input)), input);
+}
+
+template <typename T>
+class FixedJsonListTest : public ::testing::Test {};
+
+using FixedJsonListTypes = ::testing::Types<std::array<int, 2>, std::tuple<int, int>>;
+TYPED_TEST_SUITE(FixedJsonListTest, FixedJsonListTypes);
+
+TYPED_TEST(FixedJsonListTest, CPU_FromJsonRequiresExactLength) {
+    const auto short_array = nlohmann::json::array({1});
+    const auto long_array = nlohmann::json::array({1, 2, 3});
+    EXPECT_THROW((void)ttsl::json::from_json<TypeParam>(short_array), std::runtime_error);
+    EXPECT_THROW((void)ttsl::json::from_json<TypeParam>(long_array), std::runtime_error);
 }
 
 }  // namespace
