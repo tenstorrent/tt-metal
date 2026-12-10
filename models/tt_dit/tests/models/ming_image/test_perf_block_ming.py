@@ -124,7 +124,7 @@ def test_perf_block(mesh_device, sp_axis, tp_axis) -> None:
                 ccl_manager=ccl,
                 parallel_config=parallel,
                 padding_config=model.layers[0].padding_config,
-                precision=MingPrecision(),
+                precision=MingPrecision.parse(os.environ.get("MING_PRECISION")),  # a variant may set MING_PRECISION
             )
             blk.load_torch_state_dict(dict(block_state))
             call = lambda: blk(x, cos=cos, sin=sin, adaln_input=adaln, logical_n=valid)  # noqa: E731

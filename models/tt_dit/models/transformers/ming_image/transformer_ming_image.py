@@ -88,6 +88,47 @@ class MingPrecision:
     sdpa: ttnn.MathFidelity = ttnn.MathFidelity.HiFi4
     sdpa_fp32_acc: bool = True
     residual_fp32: bool = True
+    # Low-precision configuration only (stage 4): storage dtype of the block linears' weights (qkv, o, ff1, ff2),
+    # fp32 accumulation of their matmuls, and the dtype Q/K/V enter the SDPA in (None: bf16 as produced).
+    weight_dtype: ttnn.DataType = ttnn.bfloat16
+    matmul_fp32_acc: bool = True
+    sdpa_input_dtype: ttnn.DataType | None = None
+    sdpa_exp_approx: bool = False  # ring SDPA's approximate exp
+
+    # MING_PRECISION / MingImagePipeline(precision=...) names; anything else is parsed by `parse`.
+    # "low" (stage 4 low-precision configuration, 2048x2048 on 4x8 at 160 W): ring SDPA without fp32 accumulation
+    # (HiFi4), block matmuls HiFi2 with bfloat8_b weights, bf16 residual stream. DiT forward 0.231 -> 0.142 s, image
+    # 3.11 -> 2.12 s; on both spec prompts CLIP -0.17 / -0.55 vs lossless, final latents PCC 0.993 / 0.967, image PSNR
+    # 36.8 / 25.3 dB, text clean (stage 4 jobs 269339, 269386).
+    PRESETS = {"lossless": "", "low": "sdpa_acc=0,mm=HiFi2,res=bf16,w=bf8"}
+
+    @classmethod
+    def parse(cls, spec: str | None) -> MingPrecision:
+        """A preset name ("lossless", the default; "low") or comma-separated overrides of the lossless setting,
+        e.g. "mm=HiFi2,sdpa=HiFi2,sdpa_acc=0,res=bf16,w=bf8,mm_acc=0,qkv=bf8"."""
+        spec = (spec or "lossless").strip()
+        spec = cls.PRESETS.get(spec, spec)
+        fid = lambda v: getattr(ttnn.MathFidelity, v)  # noqa: E731
+        dt = {"bf16": ttnn.bfloat16, "bf8": ttnn.bfloat8_b, "bf4": ttnn.bfloat4_b}
+        keys = {
+            "mm": ("matmul", fid),
+            "sdpa": ("sdpa", fid),
+            "sdpa_acc": ("sdpa_fp32_acc", lambda v: v == "1"),
+            "res": ("residual_fp32", lambda v: v == "fp32"),
+            "w": ("weight_dtype", dt.__getitem__),
+            "mm_acc": ("matmul_fp32_acc", lambda v: v == "1"),
+            "qkv": ("sdpa_input_dtype", lambda v: None if v == "bf16" else dt[v]),
+            "exp": ("sdpa_exp_approx", lambda v: v == "1"),
+        }
+        kwargs = {}
+        for item in filter(None, (s.strip() for s in spec.split(","))):
+            k, _, v = item.partition("=")
+            if k not in keys:
+                msg = f"unknown precision key {k!r} in {spec!r} (keys: {sorted(keys)}, presets: {sorted(cls.PRESETS)})"
+                raise ValueError(msg)
+            field_name, conv = keys[k]
+            kwargs[field_name] = conv(v)
+        return cls(**kwargs)
 
 
 class MingImageTransformerBlock(Module):
@@ -133,10 +174,11 @@ class MingImageTransformerBlock(Module):
         padded_inner = self.head_dim * self.padded_heads
 
         tp = dict(mesh_device=mesh_device, mesh_axis=self.tp_axis, ccl_manager=ccl_manager)
-        self.qkv = ColParallelLinear(dim, 3 * padded_inner, bias=False, chunks=3, **tp)
+        wdt = precision.weight_dtype
+        self.qkv = ColParallelLinear(dim, 3 * padded_inner, bias=False, chunks=3, dtype=wdt, **tp)
         # Column-parallel on the gathered heads: row-parallel on the local heads + reduce-scatter (as ff2) measured
         # slower on the ring (8.15 vs 7.9 ms per block, stage 4 job 269156).
-        self.o = ColParallelLinear(padded_inner, dim, bias=False, **tp)
+        self.o = ColParallelLinear(padded_inner, dim, bias=False, dtype=wdt, **tp)
 
         qk = dict(embedding_dim=padded_inner, norm_eps=1e-5, norm_elementwise_affine=True, bias=False, **tp)
         self.norm_q = DistributedRMSNorm(**qk)
@@ -152,16 +194,16 @@ class MingImageTransformerBlock(Module):
         self.ffn_norm1 = block_norm()
         self.ffn_norm2 = block_norm()
 
-        self.ff1 = ColParallelLinear(dim, ffn_dim, bias=False, activation_fn="swiglu", **tp)
+        self.ff1 = ColParallelLinear(dim, ffn_dim, bias=False, activation_fn="swiglu", dtype=wdt, **tp)
         # MING_FF2_ROW (default on): ff2 row-parallel (local 1280-wide K, reduce-scatter of the [N, 3840] partial
         # sums) instead of all-gathering the 10240-wide intermediate; on the Ring topology the matmul and the
         # reduce-scatter are one fused op (MING_FF2_FUSED). "0": column-parallel as in stage 2.
         self.ff2_row = os.environ.get("MING_FF2_ROW", "1")
         if self.ff2_row != "0" and self.tp_factor > 1:
-            self.ff2 = RowParallelLinear(ffn_dim, dim, bias=False, **tp)
+            self.ff2 = RowParallelLinear(ffn_dim, dim, bias=False, dtype=wdt, **tp)
         else:
             self.ff2_row = "0"
-            self.ff2 = ColParallelLinear(ffn_dim, dim, bias=False, **tp)
+            self.ff2 = ColParallelLinear(ffn_dim, dim, bias=False, dtype=wdt, **tp)
 
         self.adaln_modulation = (
             ColParallelLinear(min(dim, ADALN_EMBED_DIM), 4 * dim, bias=True, **tp) if modulation else None
@@ -202,14 +244,23 @@ class MingImageTransformerBlock(Module):
         self.q_chunk_size = q_chunk_size
         self.k_chunk_size = k_chunk_size
         self._sdpa_program_configs = {}
-        self.sdpa_compute_kernel_config = _ckc(mesh_device, precision.sdpa, precision.sdpa_fp32_acc, False)
-        self.matmul_compute_kernel_config = _ckc(mesh_device, precision.matmul)
+        # the SDPA precision applies to the ring SDPA (noise refiner, main layers); the context refiner's plain SDPA
+        # runs once per image and keeps the lossless setting
+        lossless = MingPrecision()
+        sdpa_p = precision if ring else lossless
+        self.sdpa_compute_kernel_config = _ckc(mesh_device, sdpa_p.sdpa, sdpa_p.sdpa_fp32_acc, False)
+        self.matmul_compute_kernel_config = _ckc(mesh_device, precision.matmul, precision.matmul_fp32_acc)
+        self.sdpa_input_dtype = precision.sdpa_input_dtype
+        self.sdpa_exp_approx = ring and precision.sdpa_exp_approx
         self.adaln_compute_kernel_config = _ckc(mesh_device, ttnn.MathFidelity.HiFi4)
         self.residual_fp32 = precision.residual_fp32
 
         self.rope_trans_mat = tensor_utils.bf16_tensor(get_rot_transformation_mat(), device=mesh_device)
         self.empty_joint = tensor_utils.bf16_tensor(
             torch.zeros(1, self.n_local_heads, 0, self.head_dim), device=mesh_device
+        )
+        self.empty_joint_lowp = (
+            ttnn.typecast(self.empty_joint, self.sdpa_input_dtype) if ring and self.sdpa_input_dtype is not None else None
         )
 
     # ------------------------------------------------------------------------------------------------------
@@ -373,7 +424,7 @@ class MingImageTransformerBlock(Module):
                 compute_with_storage_grid_size=self.sdpa_worker_grid,
                 q_chunk_size=qc,
                 k_chunk_size=kc,
-                exp_approx_mode=False,
+                exp_approx_mode=self.sdpa_exp_approx,
                 min_blocked_pack_tiles=2,
             )
         return self._sdpa_program_configs[key]
@@ -382,22 +433,28 @@ class MingImageTransformerBlock(Module):
         q, k, v = self._tp_linear(self.qkv, x)
         q, k, v = (ttnn.unsqueeze(t, 0) for t in (q, k, v))
         rope = dict(num_heads_per_device=self.n_local_heads, rope_cos=cos, rope_sin=sin, trans_mat=self.rope_trans_mat)
-        q = self.norm_q(q, per_head_norm=True, **rope)
-        k = self.norm_k(k, per_head_norm=True, **rope)
+        # low precision (ring SDPA only): the QK-norm writes Q/K in sdpa_input_dtype, V is cast to it
+        in_dt = self.sdpa_input_dtype if self.ring else None
+        q = self.norm_q(q, per_head_norm=True, dtype=in_dt, **rope)
+        k = self.norm_k(k, per_head_norm=True, dtype=in_dt, **rope)
         v, _, _ = ttnn.experimental.nlp_create_qkv_heads(
             v, num_heads=self.n_local_heads, num_kv_heads=0, transpose_k_heads=False
         )
 
         if self.ring:
+            joint = self.empty_joint
+            if in_dt is not None:
+                v = ttnn.typecast(v, in_dt) if v.dtype != in_dt else v
+                joint = self.empty_joint_lowp
             out, _, _ = ttnn.transformer.ring_joint_scaled_dot_product_attention(
                 q,
                 k,
                 v,
-                self.empty_joint,
-                self.empty_joint,
-                self.empty_joint,
-                persistent_output_buffer_k=self.ccl_manager.get_ag_ping_pong_buffer(k.shape, 2, self.sp_axis),
-                persistent_output_buffer_v=self.ccl_manager.get_ag_ping_pong_buffer(v.shape, 2, self.sp_axis),
+                joint,
+                joint,
+                joint,
+                persistent_output_buffer_k=self.ccl_manager.get_ag_ping_pong_buffer(k.shape, 2, self.sp_axis, dtype=k.dtype),
+                persistent_output_buffer_v=self.ccl_manager.get_ag_ping_pong_buffer(v.shape, 2, self.sp_axis, dtype=v.dtype),
                 joint_strategy="rear",
                 logical_n=logical_n,
                 program_config=self._sdpa_program_config(q.shape[2]),
@@ -423,6 +480,8 @@ class MingImageTransformerBlock(Module):
                 compute_kernel_config=self.sdpa_compute_kernel_config,
             )
 
+        if out.dtype != ttnn.bfloat16:  # low-precision SDPA inputs: the block continues in bf16
+            out = ttnn.typecast(out, ttnn.bfloat16)
         out = ttnn.transformer.concatenate_heads(out)
         return self._tp_linear(self.o, out)
 
