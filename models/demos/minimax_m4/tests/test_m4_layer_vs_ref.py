@@ -39,6 +39,40 @@ def _pcc(name, ref, got, bar):
     return ok, pcc
 
 
+def _selection_margins(cfg, w, layer, x, look, ref, ids, total_tokens):
+    """Diagnostic (logged, not gated): are selection mismatches ties at the top-k boundary?
+
+    For each block the device ranked but the reference did not (forced blocks 0 / current excluded), the gap is the
+    reference's own cutoff (its lowest ranked fp32 score for that token) minus that block's fp32 score, relative to
+    |cutoff|. Gaps around bf16 resolution (~2^-8) are near-ties that a bf16 scoring path cannot order; large gaps
+    would mean a scoring or masking error.
+    """
+    refm = M4Reference(cfg, w)
+    src = x if cfg.query_source(layer) == layer else look
+    keys = refm.index_keys(layer, x.bfloat16())[0]
+    sc = refm.block_scores(refm.index_queries(layer, src.bfloat16()), keys).float()  # [T, nb]
+    gaps, n_tok = [], 0
+    for p in range(total_tokens):
+        cur = p // cfg.block
+        ref_set = set(i for i in ref.block_ids[p].tolist() if i >= 0) - {0, cur}
+        dut_set = set(i for i in ids[p].tolist() if i != 0xFFFFFFFF) - {0, cur}
+        extra = dut_set - ref_set
+        if not extra or not ref_set:
+            continue
+        n_tok += 1
+        cutoff = min(sc[p, i].item() for i in ref_set)
+        gaps += [(cutoff - sc[p, i].item()) / max(abs(cutoff), 1e-6) for i in extra]
+    if not gaps:
+        logger.info("selection margins: no ranked mismatches")
+        return
+    g = torch.tensor(gaps)
+    logger.info(
+        f"selection margins: {n_tok} tokens / {len(gaps)} swapped blocks; relative gap below the reference cutoff "
+        f"median {g.median():.2e} p99 {g.quantile(0.99):.2e} max {g.max():.2e}; "
+        f"> 2^-8: {(g > 2**-8).float().mean():.3f}, > 2^-6: {(g > 2**-6).float().mean():.3f}"
+    )
+
+
 @pytest.mark.parametrize("layer", [0, 4], ids=["dense_L0", "moe_L4"])
 @pytest.mark.parametrize("total_tokens", [2048, 4096, 8192], ids=["T2048", "T4096", "T8192"])
 @pytest.mark.parametrize(
@@ -108,6 +142,7 @@ def test_m4_layer_vs_ref(mesh_device, device_params, layer, total_tokens):
         overlap += len(a & b) / max(len(b), 1)
     frac, ov = agree / total_tokens, overlap / total_tokens
     logger.info(f"block selection: exact-set tokens {frac:.4f}, mean overlap {ov:.4f}")
+    _selection_margins(cfg, w, layer, x, look, ref, ids, total_tokens)
     results["selection"] = (ov > 0.98, ov)
     results["pre_ffn"] = _pcc("pre-FFN", ref.pre_ffn, _rows(mesh_device, out["pre_ffn"], sp), 0.99)
     got_out = _rows(mesh_device, out["out"], sp)
