@@ -1139,7 +1139,16 @@ public:
     TestResult run(const TestConfig& test, const std::string& name) {
         TestResult result{.name = name};
         const auto t0 = std::chrono::steady_clock::now();
-        if (auto reason = make_flows(test, topo_, fc_ring_bytes_, flows_)) {
+        std::optional<std::string> reason;
+        try {
+            reason = make_flows(test, topo_, fc_ring_bytes_, flows_);
+        } catch (const std::exception& e) {
+            // A route the arrangement cannot carry (e.g. hops off a grid edge) fails this test only.
+            result.outcome = Outcome::Fail;
+            result.detail = fmt::format("routes: {}", e.what());
+            return result;
+        }
+        if (reason) {
             result.outcome = Outcome::Skip;
             result.detail = *reason;
             return result;
