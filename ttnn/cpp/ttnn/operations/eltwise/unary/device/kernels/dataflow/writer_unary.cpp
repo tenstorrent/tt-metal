@@ -78,19 +78,33 @@ void kernel_main() {
         dram_read::for_each_group(order, groups, first, count, [] { return uint32_t{WRITE_BURST}; }, write_group);
     };
     work.for_each_chunk(write_pages);
+    noc.async_write_barrier();
 #else
     // Thread t of N writes tiles t, t + N, ... of the core's range: the STRIDED share the DFB gives consumer thread t.
     // One thread (every other arch) writes them all. Only this walk is split; the factory runs every other branch on
     // one thread.
     const uint32_t num_threads = get_num_threads();
+#ifdef ARCH_QUASAR
+    // Per-thread barrier: the thread's writes carry their own transaction id (4 + thread id, clear of the reader
+    // threads' ids 0..3 and the runtime's DFB ids from 8), and flush and barrier wait on that id alone.
+    const uint32_t trid = 4 + get_my_thread_id();
+    for (uint32_t i = start_id + get_my_thread_id(); i < end_id; i += num_threads) {
+        dfb_dst.wait_front(onepage);
+        noc.async_write<NocOptions::TXN_ID>(dfb_dst, dst, page_bytes, {}, {.page_id = i}, {.trid = trid});
+        noc.async_writes_flushed<NocOptions::TXN_ID>({.trid = trid});
+        dfb_dst.pop_front(onepage);
+    }
+    noc.async_write_barrier<NocOptions::TXN_ID>({.trid = trid});
+#else
     for (uint32_t i = start_id + get_my_thread_id(); i < end_id; i += num_threads) {
         dfb_dst.wait_front(onepage);
         noc.async_write(dfb_dst, dst, page_bytes, {}, {.page_id = i});
         noc.async_writes_flushed();
         dfb_dst.pop_front(onepage);
     }
-#endif  // DRAM_FLOW
     noc.async_write_barrier();
+#endif
+#endif  // DRAM_FLOW
 #endif
 #endif
 }

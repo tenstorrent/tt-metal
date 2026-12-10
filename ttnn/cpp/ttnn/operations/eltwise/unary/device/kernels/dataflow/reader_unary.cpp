@@ -85,12 +85,25 @@ void kernel_main() {
     // One thread (every other arch) reads them all. Only this walk is split; the factory runs every other branch on
     // one thread.
     const uint32_t num_threads = get_num_threads();
+#ifdef ARCH_QUASAR
+    // Per-thread barrier: the thread's reads carry its own transaction id (thread id, below the runtime's DFB ids) and
+    // the barrier waits on that id alone, not on the reads the other reader threads have in flight on the shared NIU.
+    const uint32_t trid = get_my_thread_id();
+    for (uint32_t i = start_id + get_my_thread_id(); i < end_id; i += num_threads) {
+        dfb_src.reserve_back(onepage);
+        noc.async_read<NocOptions::TXN_ID>(
+            src, dfb_src, page_bytes, {.page_id = i}, {.offset_bytes = 0}, {.trid = trid});
+        noc.async_read_barrier<NocOptions::TXN_ID>({.trid = trid});
+        dfb_src.push_back(onepage);
+    }
+#else
     for (uint32_t i = start_id + get_my_thread_id(); i < end_id; i += num_threads) {
         dfb_src.reserve_back(onepage);
         noc.async_read(src, dfb_src, page_bytes, {.page_id = i}, {.offset_bytes = 0});
         noc.async_read_barrier();
         dfb_src.push_back(onepage);
     }
+#endif
 #endif  // DRAM_FLOW
 #endif
 #endif
