@@ -806,8 +806,8 @@ class RowParallelLinear(Module):
 
         ``num_links`` overrides the CCL manager's on a Ring axis (``topology`` may only restate Ring). The fused op is
         Ring only, so on a Linear axis (see ``CCLManager.axis_topology``) this runs matmul + reduce-scatter, then the
-        addcmul, and refuses both overrides. A 2-chip axis of a Ring manager runs ``topology=Ring`` as the fused op (both
-        ring directions target the one neighbour); under a Linear manager it is refused.
+        addcmul, and refuses both overrides. A 2-chip axis the caller runs as a Ring (``topology=Ring``) takes the fused
+        op, under either manager topology: both ring directions target the one neighbour.
 
         Computes: output = addcmul_a + scalar * rs_result * addcmul_b
 
@@ -828,9 +828,6 @@ class RowParallelLinear(Module):
             and self.mesh_axis is not None
             and self.ccl_manager.mesh_device.shape[self.mesh_axis] == 2
         )
-        if pair and self.ccl_manager.topology != ttnn.Topology.Ring:
-            msg = "the fused op runs a 2-chip axis as Ring only under a Ring manager"
-            raise ValueError(msg)
         rs_topology = (
             ttnn.Topology.Ring
             if pair

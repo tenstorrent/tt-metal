@@ -150,10 +150,10 @@ def test_fused_addcmul_on_a_line_axis_runs_matmul_reduce_scatter_then_addcmul(
     assert calls == [("forward", ["prefix", "suffix"], "bf16"), ("addcmul", "a", "rs", "b", 0.5)]
 
 
-def _fused_op_linear(monkeypatch, mesh_shape: tuple[int, int], mesh_axis: int):
-    """A Ring-manager RowParallelLinear without a device whose fused op only records its arguments and num_links."""
+def _fused_op_linear(monkeypatch, mesh_shape: tuple[int, int], mesh_axis: int, topology=ttnn.Topology.Ring):
+    """A RowParallelLinear without a device whose fused op only records its arguments and num_links."""
     linear = RowParallelLinear.__new__(RowParallelLinear)
-    linear.ccl_manager = manager = _manager(mesh_shape, ttnn.Topology.Ring)
+    linear.ccl_manager = manager = _manager(mesh_shape, topology)
     manager.num_links = 2
     manager.get_rs_ping_pong_buffer = lambda *args, **kwargs: (None, "rs out")
     manager.get_rs_ping_pong_semaphore = lambda mesh_axis: None
@@ -186,26 +186,14 @@ def test_fused_addcmul_overrides_on_a_ring_axis_reach_the_fused_op(monkeypatch, 
     assert (out, calls["topology"], calls["cluster_axis"], links) == ("out", ttnn.Topology.Ring, 0, [1])
 
 
+@pytest.mark.parametrize("manager", [ttnn.Topology.Ring, ttnn.Topology.Linear], ids=["ring_manager", "linear_manager"])
 @pytest.mark.parametrize(("num_links", "links"), [(None, 2), (1, 1)], ids=["ring", "ring_1_link"])
-def test_fused_addcmul_ring_on_a_ring_managers_2_chip_axis_reaches_the_fused_op(monkeypatch, num_links, links) -> None:
-    linear, x, config, calls, used = _fused_op_linear(monkeypatch, (4, 2), 1)
+def test_fused_addcmul_ring_on_a_2_chip_axis_reaches_the_fused_op(monkeypatch, manager, num_links, links) -> None:
+    linear, x, config, calls, used = _fused_op_linear(monkeypatch, (4, 2), 1, manager)
     out = linear.forward_fused_addcmul(
         x, "a", "b", mmrs_config=config, topology=ttnn.Topology.Ring, num_links=num_links
     )
     assert (out, calls["topology"], calls["cluster_axis"], used) == ("out", ttnn.Topology.Ring, 1, [links])
-
-
-@pytest.mark.parametrize(
-    "overrides",
-    [{"topology": ttnn.Topology.Ring}, {"topology": ttnn.Topology.Ring, "num_links": 1}],
-    ids=["ring", "ring_1_link"],
-)
-def test_fused_addcmul_ring_on_a_linear_managers_2_chip_axis_is_refused(expect_error, overrides) -> None:
-    linear = RowParallelLinear.__new__(RowParallelLinear)  # no device: the refusal comes before any op
-    linear.ccl_manager = _manager((4, 2), ttnn.Topology.Linear)
-    linear.mesh_axis = 1
-    with expect_error(ValueError, "the fused op runs a 2-chip axis as Ring only under a Ring manager"):
-        linear.forward_fused_addcmul("x", "a", "b", **overrides)
 
 
 @pytest.mark.parametrize(
