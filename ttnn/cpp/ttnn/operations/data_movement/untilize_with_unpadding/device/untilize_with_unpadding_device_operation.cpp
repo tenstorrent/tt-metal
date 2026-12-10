@@ -118,6 +118,10 @@ UntilizeWithUnpaddingDeviceOperation::program_factory_t UntilizeWithUnpaddingDev
     return UntilizeWithUnpaddingMultiCoreInterleavedProgramFactory{};
 }
 
+// TODO(#45821): with a custom compute_program_hash, every call, with or without
+// runtime_shapes, skips the framework's exact canonical-key check, so a 64-bit
+// hash collision gives a wrong cache hit instead of a miss. A framework hook
+// that keeps the canonical encoding would restore the check.
 ttsl::hash::hash_t UntilizeWithUnpaddingDeviceOperation::compute_program_hash(
     const operation_attributes_t& operation_attributes, const Tensor& input) {
     // The flag stays out of the full hash: where it has no effect, the program
