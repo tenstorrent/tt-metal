@@ -2401,10 +2401,11 @@ def test_image_prompts_join_packed_replays_not_batched_ones(monkeypatch):
     assert [r[:, 0].tolist() for _, r in backend.mm_stages] == [list(range(10, 50)), list(range(30, 70))]
 
 
-def test_multimodal_class_declaration_with_and_without_vllm():
+def test_multimodal_class_declaration_with_and_without_vllm(monkeypatch):
     """GLM53StackForConditionalGeneration: the text adapter + SupportsMultiModal + the upstream processor registration
     (a fake vLLM api here); the text class stays text-only. Without vLLM (this host) the module-level class is the plain
-    declaration with the same flags, reachable through MM_ADAPTER_TARGET."""
+    declaration with the same flags, reachable through MM_ADAPTER_TARGET. Its construction refuses a backend with fewer
+    extra embedding rows than the prefill chunk (a chunk of image or video rows would fail inside the engine step)."""
     plain = declare_multimodal_class(None)
     assert issubclass(plain, GLM53StackForCausalLM) and plain.supports_multimodal is True
     assert GLM53StackForCausalLM.supports_multimodal is False
@@ -2441,6 +2442,22 @@ def test_multimodal_class_declaration_with_and_without_vllm():
     assert getattr(importlib.import_module(mod), name) is gvs.GLM53StackForConditionalGeneration
     assert gvs.GLM53StackForConditionalGeneration.supports_multimodal is True
     assert "vllm" not in sys.modules  # the host declaration never imported vLLM (its platform plugins import ttnn)
+
+    # the warm-up: one extra embedding row per prefill chunk token at least, checked once the chunk is final (the
+    # backend's prefill_chunk_tokens is PREFILL_CHUNK until the preparation attaches the TP prefill's buckets)
+    class LateChunk(_MockStackBackend):
+        def prepare_prefill(self, kv):
+            super().prepare_prefill(kv)
+            self.prefill_chunk_tokens = 256
+
+    for rows, ok in ((256, True), (128, False)):
+        backend = LateChunk(B)
+        backend.mm_extra_rows = rows  # (128: one row per token of the chunk before the preparation)
+        if ok:
+            _mm_adapter(backend=backend)
+        else:
+            with expect_error(RuntimeError, "128 extra embedding rows < the 256-token prefill chunk"):
+                _mm_adapter(backend=backend)
 
 
 def test_vllm_multimodal_api_takes_the_031_module_then_the_030_one(monkeypatch):
@@ -2489,6 +2506,8 @@ def _mm_adapter(encoder=None, backend=None, warm_encoder=None):
     (``warm_encoder``: the encoder the warm-up runs with, the class default None otherwise)"""
     cls = declare_multimodal_class(None)
     backend = backend or _MockStackBackend(B)
+    if "mm_extra_rows" not in vars(backend):  # (the served build: one extra row per chunk token, mk_head.mm_extra_rows)
+        backend.mm_extra_rows = backend.prefill_chunk_tokens
     gen = Glm53Generator(backend, tokenizer=SimpleNamespace(stop_token_ids=(STOP,)), max_batch=B, max_seq_len=SEQ)
     ad = cls(gen, B, SEQ)
     if warm_encoder is not None:
@@ -2570,7 +2589,7 @@ def test_multimodal_adapter_routes_image_items_to_the_generator(monkeypatch):
     assert ad.mm_stats["failed"] == 3 and ad._mm_failed == set()
     # a video: one item of two frame groups (grid (2, 8, 16): 2 x 32 image tokens in its span, a timestamp between),
     # encoded once, its 64 rows staged in prompt order
-    ad.mm_encoder, backend.mm_extra_rows = enc, _MockStackBackend.mm_extra_rows
+    ad.mm_encoder, backend.mm_extra_rows = enc, backend.prefill_chunk_tokens
     vid = _prompt(200, 6)
     vid[100], vid[175] = VIDEO_START_ID, VIDEO_END_ID
     frames = list(range(102, 134)) + list(range(139, 171))
@@ -2608,6 +2627,11 @@ def test_multimodal_adapter_routes_image_items_to_the_generator(monkeypatch):
     assert ad.mm_stats["held"] == held + 1 and ad.mm_stats["resumes"] == resumes + 1
     assert [r.shape[0] for _, r in backend.mm_stages[n_st:]] == [26, 38]
     ad.release_request(3)
+    # a row shorter than the batch's longest: its history row at the chunk end is padding, so the plugin's next token
+    # wins (an image item that ends at the next chunk's first token keeps all its rows); -1 (a final chunk): no row
+    toks = _history([vid, vid[:150]])
+    assert ad._mm_hist(toks, 1, 150, vid[150]).tolist() == vid[:151]
+    assert ad._mm_hist(toks, 1, 150, -1).tolist() == vid[:150] and int(toks[1, 150]) == 0
     text_ad, *_ = _adapter()
     with expect_error(NotImplementedError, "text-only"):
         text_ad.prefill_forward(_history([img]), **{k: [v[1]] for k, v in kw.items()}, **one)
@@ -3079,6 +3103,24 @@ def test_image_requests_snapshot_and_attach_under_image_keys(monkeypatch):
     assert ad._mask_dead_rows(pos, swap).tolist() == ad._mask_dead_rows(pos, swap).tolist() == [-1] * 4
     _decode(ad, kv, [0, 0, STOP, 0], [-1, -1, len(a4), -1], [[], [], row_a4, []], remap=[0, 1, 3, 2], read=True)
     assert ad.mm_stats["dead_rows"] == 4 and ad._alias[2] == g_dead and ad._dead_g == {g_dead}  # (2 + 2 direct)
+    # a dropped failed row ahead of an attaching one in the same call: the speculation verdict reads the call's own row
+    # indices (row 1's attach, row 0's failure), not the compacted ones of the generator call -- neither speculates
+    a8, a9 = img[:256] + _prompt(64, 81), img[:128] + _prompt(100, 83)
+    kw89 = {k: v + v for k, v in stripped(lo, n_img, "img-q2").items()}
+    kw89["mm_identifiers"] = [["img-q2"], ["img-a"]]
+    att0 = pc.stats["mm_attaches"]
+    with monkeypatch.context() as mp:
+        mp.setattr(ad, "spec", True)
+        mp.setattr(ad, "_spec_stop", lambda kv: None)
+        mp.setattr(ad, "_spec_seed", lambda kv: None)
+        ids, _ = ad.prefill_forward(_history([a8, a9]), page_table=_table([_blocks(0, 300)[:4] + _blocks(1, len(a8))[4:],
+                                    _blocks(0, 300)[:2] + _blocks(2, len(a9))[2:]], 2), kv_cache=kv,
+                                    prompt_lens=[len(a8), len(a9)], start_pos=[256, 128], empty_slots=[0, 1],
+                                    sampling_params=_greedy(2), **kw89)  # fmt: skip
+    assert int(ids[0, 0]) == STOP and {ad._alias[0], ad._alias[1]} <= ad._no_spec
+    assert pc.stats["mm_attaches"] == att0 + 1  # (row 1 attached the 128 snapshot)
+    ad.release_request(0)
+    ad.release_request(1)
     # a failed image request at a hit whose snapshot is there (an inconsistent item after the hit) attaches it and
     # runs its own chunk as text: the slot stays consistent, its decode is an ordinary row
     a7 = img[:128] + _prompt(100, 79)
@@ -3138,6 +3180,7 @@ def test_image_requests_snapshot_and_attach_under_image_keys(monkeypatch):
     assert backend.state_io[-1] == (ad._alias[3], 128, e128.device_entry, None) and kv.state[ad._alias[3]] == t2
     ad.release_request(3)
     i2 = doc + _mm_prompt(64, 8, 40, 7)  # the image at [136, 168) (positions below 256: exact in the mock's bf16 rows)
+    att0 = pc.stats["mm_attaches"]
     assert ad.confirm_prefix_cache_hit(i2, [("img-b", 136, 32, "image")], 128) == 128
     n0 = len(backend.state_io)
     ids, _ = ad.prefill_forward(_history([i2]), page_table=_table([row1[:2] + _blocks(2, len(i2))[2:]], 1),
@@ -3145,7 +3188,7 @@ def test_image_requests_snapshot_and_attach_under_image_keys(monkeypatch):
                                 sampling_params=_greedy(1), **_items(136, 32, ident="img-b", fill=1.0))  # fmt: skip
     g = ad._alias[2]
     assert backend.state_io[n0:] == [(g, 128, e128.device_entry, None)] and kv.state[g] == _ledger(i2, 136, 168)
-    assert int(ids[0, 0]) == (i2[-1] + 1) % VOCAB and encoded[-1] == [32] and pc.stats["mm_attaches"] == 4
+    assert int(ids[0, 0]) == (i2[-1] + 1) % VOCAB and encoded[-1] == [32] and pc.stats["mm_attaches"] == att0 + 1
     ad.release_request(2)
     # a failed image request at the text document's hit whose snapshot is gone: no image lies below its start, so it
     # runs from 0 as text (the same KV for the document's shared blocks)
@@ -5465,6 +5508,7 @@ def test_served_spec_image_requests_speculate():
     24 rows. A text request on the class afterwards speculates as before."""
     K = 3
     backend = _MockSpecBackend(B, K, good=lambda step: K)
+    backend.mm_extra_rows = backend.prefill_chunk_tokens  # (the served build: one extra row per chunk token)
     gen = Glm53Generator(backend, tokenizer=SimpleNamespace(stop_token_ids=(STOP,)), max_batch=B, max_seq_len=SEQ)
     ad = declare_multimodal_class(None)(gen, B, SEQ, spec=True)
     kv = ad.allocate_kv_cache((NUM_BLOCKS, 1, BLOCK_SIZE, LATENT_DIM), torch.bfloat16, 45)

@@ -2423,6 +2423,8 @@ class GLM53StackForCausalLM:
             self._unwritten.update(_full_blocks(rows[i], starts[i], plan["hold_ends"].get(i, ends[i])))
             logger.warning(f"GLM53 stack MM: plugin slot {slots[i]}: the failed image request's chunk [{starts[i]}, "
                            f"{ends[i]}) does not run")  # fmt: skip
+        if self.spec:  # (before the dropped rows' compaction below: _spec_admit reads the call's own row indices)
+            self._spec_admit(gslots, gen_starts, extra.get("prefix_attach", {}), plan["failed"] if plan else ())
         keep = [i for i in range(B) if i not in drop]
         if drop:
             m = {i: k for k, i in enumerate(keep)}
@@ -2438,8 +2440,6 @@ class GLM53StackForCausalLM:
         # _spec_stop above; a request that attached (without MTP snapshots) or whose image input failed never speculates
         # (_spec_admit) and is not armed. An image request is armed: the generator points its MTP fill's image positions
         # at the staged feature rows (Glm53Generator._mm_stage, StackBackend.mtp_armed_ids)
-        if self.spec:
-            self._spec_admit(gslots, gen_starts, extra.get("prefix_attach", {}), plan["failed"] if plan else ())
         armed = False
 
         def fill_ids(i):
@@ -4037,14 +4037,18 @@ def declare_multimodal_class(api=None):
             return model
 
         def warmup_model_prefill(self, kv_cache=None, enable_trace: bool = True, *a, **kw):
-            """+ the image encoder's trace capture after the backend's (``DeviceVisionEncoder.capture``)"""
+            """+ the extra rows' check (``_mm_check_rows``) and the image encoder's trace capture after the backend's
+            (``DeviceVisionEncoder.capture``)"""
             out = super().warmup_model_prefill(kv_cache, enable_trace, *a, **kw)
+            self._mm_check_rows()
             self._mm_capture(enable_trace)
             return out
 
         def warmup_model_decode(self, kv_cache=None, enable_trace: bool = True, *a, **kw):
-            """+ the image encoder's trace capture after the backend's (``DeviceVisionEncoder.capture``)"""
+            """+ the extra rows' check (``_mm_check_rows``) and the image encoder's trace capture after the backend's
+            (``DeviceVisionEncoder.capture``)"""
             out = super().warmup_model_decode(kv_cache, enable_trace, *a, **kw)
+            self._mm_check_rows()
             self._mm_capture(enable_trace)
             return out
 
@@ -4055,6 +4059,19 @@ def declare_multimodal_class(api=None):
                     self.mm_encoder.release_traces()
             finally:
                 super().release_persistent_capture()
+
+        def _mm_check_rows(self) -> None:
+            """after the warm-up's preparation, before any request: one extra embedding row per prefill chunk token at
+            least (GLM53_STACK_MM_ROWS; the default build has exactly that). The chunk is final only here: the backend's
+            prefill_chunk_tokens is PREFILL_CHUNK until the preparation attaches the TP prefill's buckets (8,192 on the 1M
+            profile). With fewer rows, a chunk of image or video rows would fail its stage inside an engine step."""
+            rows = int(getattr(self.gen.backend, "mm_extra_rows", 0) or 0)
+            chunk = int(getattr(self.gen.backend, "prefill_chunk_tokens", 0) or 0)
+            if rows < chunk:
+                raise RuntimeError(
+                    f"{type(self).__name__}: {rows} extra embedding rows < the {chunk}-token prefill chunk "
+                    "(GLM53_STACK_MM_ROWS: at least one row per chunk token)"
+                )
 
         def _mm_capture(self, enable_trace: bool) -> None:
             if enable_trace and isinstance(self.mm_encoder, DeviceVisionEncoder):
@@ -4307,9 +4324,14 @@ def declare_multimodal_class(api=None):
             return p_[order], v_[order]
 
         def _mm_hist(self, tokens, i: int, end: int, nxt):
-            """row i's history up to the row at ``end`` (``nxt``, the plugin's next token, when the history stops there)"""
-            hist = tokens[i, : int(end) + 1]
-            if int(hist.numel()) == int(end) and nxt is not None and int(nxt) >= 0:
+            """row i's history up to the row at ``end``: the plugin's next token ``nxt`` when it gives one (-1: a final
+            chunk, no row at ``end``), else the call's own tokens. Past a row's chunk end the call's tokens are the
+            plugin's token table (the next prompt token, or stale data after a final chunk) or padding, so the plugin's
+            next token decides"""
+            if nxt is None:
+                return tokens[i, : int(end) + 1]
+            hist = tokens[i, : int(end)]
+            if int(nxt) >= 0:
                 hist = torch.cat([hist, torch.tensor([int(nxt)], dtype=hist.dtype, device=hist.device)])
             return hist
 
