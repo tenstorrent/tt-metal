@@ -6,7 +6,7 @@ records under a scratch folder (default: the git worktree's tmp/selftest1700; it
 The made-up records are also written for dry1700.sh's chain test:
   python3 -I -B selftest1700.py --make-blocks <out folder> <label> [<block letters, default A B C D A B C D>]
   python3 -I -B selftest1700.py --make-clips <out folder> <job tag> <label> ...   (the arm is the label's ending)
-  python3 -I -B selftest1700.py --make-stock <out folder> <label> <same|diff>     (hashes of task 1686's stock or not)
+  python3 -I -B selftest1700.py --make-stock <out folder> <label> <same|diff>     (hashes of task 1693's stock or not)
 """
 import json
 import re
@@ -21,7 +21,7 @@ SEEDS = (44, 42, 43)
 # the made-up clip, seconds: text, before the first forward, one dense / LoFi / low-res forward, the upscale after
 # the low-res forward, after the last step, audio decode, video decode, and the seconds no mark covers
 TEXT, PRE, DENSE, LOFI, LOW, UP, AFTER, AUDIO, DECODE, REST = 0.30, 0.20, 2.05, 1.73, 0.95, 0.15, 0.05, 0.25, 1.20, 0.10
-ARMS = ("lr23-lofi-56", "lr23-lofi-last", "lofi-56", "lofi-last", "lr23", "stock", "blocks")  # longest ending first
+ARMS = ("lr23-lofi-56", "lr23-lofi-last", "lofi-3456", "lofi-456", "lofi-56", "lofi-last", "lr23", "stock", "blocks")  # longest ending first
 
 
 def pure():
@@ -193,7 +193,7 @@ def arm_of(label):
 
 def make_clips(out, tag, labels, stock=None):
     """Made-up clip-stage labels (one process each: a warm-up clip, then the seeds). `stock`: `same` gives the stock
-    label the hashes of task 1686's stock, `diff` changes one frames hash."""
+    label the hashes of task 1693's stock (the same values as task 1686's), `diff` changes one frames hash."""
     known = {
         44: ("73e4c51f503360d3", "c126f1c4565da800"),
         42: ("f5dc2dd20023943c", "0c2afa7c3514daa5"),
@@ -278,7 +278,14 @@ def tests(scratch):
         "plan: a clip stage's names have no block part",
         [c["name"] for c in flat] == [f"fl1700a-lofi-56-w{CASE}-s44", f"fl1700a-lofi-56-{CASE}-s44"],
     )
-    for bad in ("bE", "b", "bAA", f"{CASE}-s49", "mos-n243-f5-t-s44"):
+    todo_ef = plan_clips(["bE", f"w{CASE}-s44", f"{CASE}-s42", "bF", f"{CASE}-s44"], "fl1700s-blocks", {6})
+    check(
+        "plan: block tokens bE and bF are taken, clips named by the block",
+        [c["name"] for c in todo_ef if not c["swap"]]
+        == [f"fl1700s-blocks-e1-w{CASE}-s44", f"fl1700s-blocks-e1-{CASE}-s42", f"fl1700s-blocks-f1-{CASE}-s44"],
+        [c["name"] for c in todo_ef],
+    )
+    for bad in ("bG", "b", "bAA", f"{CASE}-s49", "mos-n243-f5-t-s44"):
         try:
             plan_clips([bad], "x", {6})
             check(f"plan: token {bad} is refused", False)
@@ -290,13 +297,24 @@ def tests(scratch):
     want = {
         "stock": ([], one),
         "lofi-56": ([4, 5], one),
+        "lofi-456": ([3, 4, 5], one),
+        "lofi-3456": ([2, 3, 4, 5], one),
         "lofi-last": ([5], one),
         "lr23": ([], two),
         "lr23-lofi-56": ([4, 5], two),
         "lr23-lofi-last": ([5], two),
         "blocks": ([], one),
     }
-    check("expected: the seven arms", {a: expected(k) for a, k in ARM_KEYS.items()} == want)
+    check("expected: the nine arms", {a: expected(k) for a, k in ARM_KEYS.items()} == want)
+    check(
+        "block keys: E and F by the pipeline's key (4,5,6 and 3,4,5,6), whatever the blocks' LoFi list",
+        [block_keys(b, lf) for b in "EF" for lf in ("5,6", "6")]
+        == [("4,5,6", "0", None, None)] * 2 + [("3,4,5,6", "0", None, None)] * 2,
+    )
+    check(
+        "expected: blocks E F",
+        [expected(block_keys(b, "5,6")) for b in "EF"] == [([3, 4, 5], one), ([2, 3, 4, 5], one)],
+    )
     check(
         "expected: blocks A B C D with 5,6",
         [expected(block_keys(b, "5,6")) for b in "ABCD"] == [([], one), ([], two), ([4, 5], one), ([4, 5], two)],
@@ -392,7 +410,7 @@ def tests(scratch):
         why = arm_refusal(arm, e, t)
         check(f"refusal: {what}", bool(why), why)
 
-    # -- stockeq1700.py: equal, different, missing (1686's folder is not there: the kept prefixes are the reference)
+    # -- stockeq1700.py: equal, different, missing (1693's folder is not there: the kept prefixes are the reference)
     eq = scratch / "eq"
     for mode in ("same", "diff"):
         make_clips(eq / mode, "x", ["fl1700a-stock"], stock=mode)
@@ -400,7 +418,7 @@ def tests(scratch):
     (eq / "gone" / "fl1700a-stock" / f"fl1700a-stock-{CASE}-s43.json").unlink()
     for mode, rc, word in (("same", 0, "STOCK_EQUAL"), ("diff", 1, "STOCK_DIFFERENT"), ("gone", 2, "STOCK_MISSING")):
         got, text = run(
-            HERE / "stockeq1700.py", eq / mode / "fl1700a-stock", "fl1700a-stock", CASE, eq / "no-1686", "fl1686b-stock"
+            HERE / "stockeq1700.py", eq / mode / "fl1700a-stock", "fl1700a-stock", CASE, eq / "no-1693", "fl1693a-stock"
         )
         check(f"stockeq: {mode} -> {word}, exit {rc}", got == rc and text.split("\n")[0] == word, (got, text[:200]))
         if mode == "diff":
@@ -415,6 +433,49 @@ def tests(scratch):
                 len(re.findall(r"^s4[234] (latent|frames) equal", text, re.M)) == 6,
                 text,
             )
+    # -- stockeq1700.py with 1693's records there: latent, frames (full length) and audio are judged
+    ref = eq / "ref" / "fl1693a-stock"
+    ref.mkdir(parents=True)
+    for s in SEEDS:
+        shutil.copyfile(eq / "same" / "fl1700a-stock" / f"fl1700a-stock-{CASE}-s{s}.json", ref / f"fl1693a-stock-{CASE}-s{s}.json")
+    got, text = run(HERE / "stockeq1700.py", eq / "same" / "fl1700a-stock", "fl1700a-stock", CASE, ref, "fl1693a-stock")
+    check(
+        "stockeq: 1693's record there -> latent, frames and audio equal on 3 seeds, frames at 64 hex",
+        got == 0
+        and text.split("\n")[0] == "STOCK_EQUAL"
+        and len(re.findall(r"^s4[234] (latent|frames|audio) equal", text, re.M)) == 9
+        and len(re.findall(r"^s4[234] (frames|audio) equal .*\(64 hex compared; from 1693's record\)", text, re.M)) == 6,
+        (got, text),
+    )
+    shutil.copytree(eq / "same", eq / "aud")
+    p = eq / "aud" / "fl1700a-stock" / f"fl1700a-stock-{CASE}-s44.json"
+    r = json.loads(p.read_text())
+    r["audio_sha256"] = "0" * 64
+    p.write_text(json.dumps(r))
+    got, text = run(HERE / "stockeq1700.py", eq / "aud" / "fl1700a-stock", "fl1700a-stock", CASE, ref, "fl1693a-stock")
+    check(
+        "stockeq: another audio hash on seed 44 -> STOCK_DIFFERENT, the seed and the hash named",
+        got == 1
+        and text.split("\n")[0] == "STOCK_DIFFERENT"
+        and bool(re.search(r"^s44 audio DIFFERENT", text, re.M))
+        and len(re.findall(r" equal ", text)) == 8,
+        (got, text),
+    )
+    ref2 = eq / "ref2" / "fl1693a-stock"
+    ref2.mkdir(parents=True)
+    for s in SEEDS:
+        r = json.loads((ref / f"fl1693a-stock-{CASE}-s{s}.json").read_text())
+        del r["audio_sha256"]
+        (ref2 / f"fl1693a-stock-{CASE}-s{s}.json").write_text(json.dumps(r))
+    got, text = run(HERE / "stockeq1700.py", eq / "aud" / "fl1700a-stock", "fl1700a-stock", CASE, ref2, "fl1693a-stock")
+    check(
+        "stockeq: 1693's record without an audio hash -> audio shown, not judged",
+        got == 0
+        and text.split("\n")[0] == "STOCK_EQUAL"
+        and not re.search(r"^s4[234] audio ", text, re.M)
+        and len(re.findall(r"not judged \(a record has no audio_sha256\)", text)) == 3,
+        (got, text),
+    )
 
     # -- sec1700.py on a made-up blocks run: A B C D A B C D, block B2's dense forwards 16 ms slow, one clip not ok
     label = "fl1700s-blocks"
@@ -553,6 +614,45 @@ def tests(scratch):
             {tuple(r.get("stage_steps") or ()) for r in ab} == ({(6,), (1, 5)} if low_event else {(6,), (5,)}),
             {tuple(r.get("stage_steps") or ()) for r in ab},
         )
+
+    # -- sec1700.py on a made-up blocks run of this task's letters: A C E F A C E F
+    out = scratch / "secef"
+    make_blocks(out, label, "ACEFACEF")
+    rc, text = run(HERE / "sec1700.py", out, *[f"{x}={label}/{label}-{x.lower()}" for x in "ACEF"], "--ab", out / "ab.jsonl")
+    (out / "SEC.txt").write_text(text)
+    check("sec blocks A C E F: runs", rc == 0, text[-600:])
+    check("sec blocks A C E F: 8 of 25 clips left out", "clips left out of the means (8 of 25):" in text)
+    wantm = {
+        "A": a + fixed,
+        "C": c + fixed,
+        "E": PRE + 3 * DENSE + 3 * LOFI + fixed,
+        "F": PRE + 2 * DENSE + 4 * LOFI + fixed,
+    }
+    means = dict(re.findall(r"^([A-F]) +n=\d+ call (\d+\.\d+) ", text, re.M))
+    check(
+        "sec blocks A C E F: the arms' mean clip seconds",
+        {k: float(v) for k, v in means.items()} == {k: round(v, 3) for k, v in wantm.items()},
+        means,
+    )
+    sav = dict(re.findall(r"^  ([B-F]) +\S+ against \S+ saves ([+-]\d+\.\d+) s", text, re.M))
+    check(
+        "sec blocks A C E F: the saving against A (E 3 forwards, F 4 forwards at LoFi)",
+        {k: float(v) for k, v in sav.items()} == {k: round(wantm["A"] - wantm[k], 3) for k in "CEF"},
+        sav,
+    )
+    per = dict(re.findall(r"^  ([A-F][12]) +n=\d+  (.*?)  \| ", text, re.M))
+    kinds = {k: "".join(re.findall(r" ([dLr?])(?= |$)", " " + v)) for k, v in per.items()}
+    check(
+        "sec blocks A C E F: each block's forwards by kind",
+        kinds
+        == {f"{x}{i}": k for x, k in (("A", "dddddd"), ("C", "ddddLL"), ("E", "dddLLL"), ("F", "ddLLLL")) for i in (1, 2)},
+        kinds,
+    )
+    check(
+        "sec blocks A C E F: no block's dense forwards are over 10 ms",
+        bool(re.search(r"^dense forwards over 10 ms from A's: none$", text, re.M)),
+        re.findall(r"^dense forwards over.*$", text, re.M),
+    )
 
     # -- a blocks run that was cut short after block B1, and the list 6
     out = scratch / "cut"

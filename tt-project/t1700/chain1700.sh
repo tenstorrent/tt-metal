@@ -4,29 +4,38 @@
 # arm. A label's ending names its arm; every label is its own process (its own model load):
 #   stock           no key (the job script runs it with MINIMAX_H3_LOWRES_STEPS=0, as task 1686's stock ran)
 #   lofi-56         MINIMAX_H3_SDPA_LOFI_FORWARDS=5,6        lofi-last  MINIMAX_H3_SDPA_LOFI_FORWARDS=6
+#   lofi-456        MINIMAX_H3_SDPA_LOFI_FORWARDS=4,5,6      lofi-3456  MINIMAX_H3_SDPA_LOFI_FORWARDS=3,4,5,6
+#                   (task 1700's arms E and F; the arms and stages above and below them are task 1693's, kept)
 #   lr23            MINIMAX_H3_LOWRES_STEPS=1 MINIMAX_H3_LOWRES_SCALE=2/3 (the first forward at two-thirds size)
 #   lr23-lofi-56    lr23's keys and T1700_FORCE_LOFI=5,6: the driver's hook sets the clip's forwards 5 and 6 to LoFi
 #                   (the pipeline's own LoFi key does nothing on the full-size stage after a low-res forward)
 #   lr23-lofi-last  lr23's keys and T1700_FORCE_LOFI=6
 #   blocks          seconds only: one process, the keys switched per block (A stock, B lr23, C LoFi by the pipeline's
-#                   key, D lr23 + LoFi by the hook); T1700_BLOCK_LOFI=<LOFI1700: 5,6 (default) or 6>
+#                   key, D lr23 + LoFi by the hook, E LoFi on 4,5,6, F LoFi on 3,4,5,6, both by the pipeline's key);
+#                   T1700_BLOCK_LOFI=<LOFI1700: 5,6 (default) or 6> is the list of blocks C and D
 # Stages, run in the order given. A chain works on one lane (BOX1700) and takes that lane's lock alone, per job: the
 # lock is never held between jobs and never while another box is waited for. Each device job is 570 s at most, sent
 # after `ttp occupancy <lane> --step test` under `ttp lock <lane>`:
 #   j1   on yyz2-c21u08 only. stock + lofi-56: warm clip, then seeds 44 42 43     labels fl1700a-stock, fl1700a-lofi-56
-#        Then this stock against task 1686's stock per seed (latent and frames sha256, stockeq1700.py):
+#        Then this stock against task 1693's stock per seed (latent, frames and audio sha256, stockeq1700.py):
 #        post/STOCK-EQ.txt. Not equal: the chain ends with CHAIN_FAIL stock-differs and no later stage runs.
+#   e1   on yyz2-c21u08 only. Task 1700's picture job: stock + lofi-456 + lofi-3456, warm clip, then seeds 44 42 43
+#        labels fl1700a-stock, fl1700a-lofi-456, fl1700a-lofi-3456. Then the same stock compare as after j1.
+#   e2   on yyz2-c21u08 only. The second scene (sc1s-n243-f6-t), a data read for the background rows: stock + lofi-56
+#        + lofi-456 + lofi-3456, warm clip, then seeds SEEDS1700B (default "44 42")
+#        labels fl1700d-stock, fl1700d-lofi-56, fl1700d-lofi-456, fl1700d-lofi-3456. No stock compare. A job that
+#        ends with clips missing does not fail the chain here: the stage goes on with the clips that are there.
 #   j2   on yyz2-c21u08 only. lr23 + lr23-lofi-56, the same plan             labels fl1700b-lr23, fl1700b-lr23-lofi-56
 #   j3   on yyz2-c21u08 only; the fallback, run only when asked. lofi-last + lr23-lofi-last, the same plan
 #                                                              labels fl1700c-lofi-last, fl1700c-lr23-lofi-last
 #   s1   on yyz2-d30u08 only. The seconds job: arm blocks, one process                        label fl1700s-blocks
-#        PLAN1700S="A B C D A B C D" (default): the blocks in order, 3 clips each (seeds 44 42 43), the process's
+#        PLAN1700S="A C E F A C E F" (default): the blocks in order, 3 clips each (seeds 44 42 43), the process's
 #        warm clip in the first. LABEL1700S=<label> (default fl1700s-blocks; a second seconds job: fl1700t-blocks).
 #   pic  rows1700.sh <ARM label> <BASE label> <case> for every pair of the clip stages done on this lane, the base
-#        always fl1700a-stock (post/QUAL-<ARM>-vs-<BASE>.txt and the look videos; rows1700.sh runs the tools on the
+#        the stage's stock (fl1700a-stock; e2: fl1700d-stock, and no RULE file) (post/QUAL-<ARM>-vs-<BASE>.txt and the look videos; rows1700.sh runs the tools on the
 #        CPU host under its shared lock at nice 19), then scatter1700.py --allow ALLOW-rule.json on the table:
 #        post/RULE-<ARM>-vs-<BASE>.txt, every seed's read against the rule's number (a seed decides, no mean)
-# After a clip stage (j1-j3): the timed clips' frames are packed on the lane under the lane's lock, fetched with the
+# After a clip stage (j1-j3, e1, e2): the timed clips' frames are packed on the lane under the lane's lock, fetched with the
 # records, and post1700.sh writes post/SEC-<stage>.txt. After s1: the records and the mp4 are fetched (the blocks arm
 # keeps no frames) and post1700.sh writes post/SEC-<label>.txt.
 # An arm that fails (job exit 6) is written to chain/<lane>/FAILED-<stage> and not sent again (RETRY1700=1 clears
@@ -64,6 +73,7 @@ RS=(nice -n 19 rsync -a --partial --rsync-path="nice -n 19 ionice -c3 rsync" -e 
 # kernel sources into a build folder: by checksum, no delete, no change of times or modes
 RK=(nice -n 19 rsync -rlc --partial --itemize-changes --rsync-path="nice -n 19 ionice -c3 rsync" -e "$SSH")
 CA=mos-n243-f6-t
+CB=sc1s-n243-f6-t  # the second scene (stage e2)
 LANEBUILD=a29b7b89691c
 TREED="models tests tt_py_test_utils_common conftest.py pytest.ini"
 KSRCD="ttnn/cpp ttnn/api tt_metal"
@@ -72,7 +82,8 @@ SMALLF="job1700.sh drive_flash1700.py pack1700.sh"
 LOCKMAX=${LOCKMAX1700:-900}  # seconds of waiting for the lane or its lock, summed over the chain
 say() { echo "$(TZ=America/Toronto date '+%H:%M:%S EST') $*"; }
 armof() {  # the arm a label ends in, the longest ending first
-  case $1 in *-lr23-lofi-56) echo lr23-lofi-56 ;; *-lr23-lofi-last) echo lr23-lofi-last ;; *-lofi-56) echo lofi-56 ;;
+  case $1 in *-lr23-lofi-56) echo lr23-lofi-56 ;; *-lr23-lofi-last) echo lr23-lofi-last ;;
+  *-lofi-3456) echo lofi-3456 ;; *-lofi-456) echo lofi-456 ;; *-lofi-56) echo lofi-56 ;;
   *-lofi-last) echo lofi-last ;; *-lr23) echo lr23 ;; *-stock) echo stock ;; *-blocks) echo blocks ;; *) echo unknown ;; esac
 }
 case ${1:-} in _job|_stage) BOX1700=$2; set -- "$1" "${@:3}" ;; esac  # inner modes: the lane is their first argument
@@ -173,18 +184,21 @@ if [ "${1:-}" = _stage ]; then
   exit $?
 fi
 
-[ $# -ge 1 ] || { echo "usage: [BOX1700=<lane>] [SHA1700=<commit> BUILD1700=<build key>] chain1700.sh <stage j1|j2|j3|s1|pic>..."; exit 2; }
+[ $# -ge 1 ] || { echo "usage: [BOX1700=<lane>] [SHA1700=<commit> BUILD1700=<build key>] chain1700.sh <stage j1|j2|j3|e1|e2|s1|pic>..."; exit 2; }
 # needlofi: a stage with an arm on the pipeline's LoFi key; needlr: one with a low-res arm (and the driver's hook).
-# A picture stage (j1-j3) runs on yyz2-c21u08 alone, the seconds job on yyz2-d30u08 alone: refused before any work.
+# A picture stage (j1-j3, e1, e2) runs on yyz2-c21u08 alone, the seconds job on yyz2-d30u08 alone: refused before any work.
 needlofi=; needlr=; clips=
 for st in "$@"; do
   case $st in
   j1) clips=1; needlofi=1; only=yyz2-c21u08 ;;
   j2) clips=1; needlr=1; only=yyz2-c21u08 ;;
   j3) clips=1; needlofi=1; needlr=1; only=yyz2-c21u08 ;;
+  e1) clips=1; needlofi=1; only=yyz2-c21u08 ;;
+  e2) clips=1; needlofi=1; only=yyz2-c21u08
+    [[ "${SEEDS1700B:-44 42}" =~ ^4[234](\ 4[234]){0,2}$ ]] || { say "CHAIN_FAIL SEEDS1700B is one to three of 44 42 43 with blanks between, not '${SEEDS1700B:-}'"; exit 2; } ;;
   s1) clips=1; needlofi=1; needlr=1; only=yyz2-d30u08 ;;
   pic) only=$BOX ;;
-  *) echo "stage j1, j2, j3, s1 or pic, not '$st'"; exit 2 ;;
+  *) echo "stage j1, j2, j3, e1, e2, s1 or pic, not '$st'"; exit 2 ;;
   esac
   [ $only = $BOX ] || { say "CHAIN_FAIL stage $st runs on $only only, not on $BOX: nothing sent"; exit 2; }
 done
@@ -304,12 +318,14 @@ prep() {  # project host: the tree of the commit with its sha256 list, the job f
     [ -s $S/small/tasks/ksrc-$BUILD.sha256 ] || return 1
   fi
   # T1588_BUILD=1 in every arm (as task 1656): a weight leaf that is missing is built, not refused
-  for a in stock lofi-56 lofi-last lr23 lr23-lofi-56 lr23-lofi-last blocks; do
+  for a in stock lofi-56 lofi-456 lofi-3456 lofi-last lr23 lr23-lofi-56 lr23-lofi-last blocks; do
     { echo "T1593_TREE=tree-$K"; echo "T1700_BUILD=$BUILD"
       [ $BUILD = $LANEBUILD ] || echo "T1700_KSRC=ksrc-$BUILD.sha256"
       case $a in lr23*) echo MINIMAX_H3_LOWRES_STEPS=1; echo MINIMAX_H3_LOWRES_SCALE=2/3 ;; esac
       case $a in
       lofi-56) echo MINIMAX_H3_SDPA_LOFI_FORWARDS=5,6 ;;
+      lofi-456) echo MINIMAX_H3_SDPA_LOFI_FORWARDS=4,5,6 ;;
+      lofi-3456) echo MINIMAX_H3_SDPA_LOFI_FORWARDS=3,4,5,6 ;;
       lofi-last) echo MINIMAX_H3_SDPA_LOFI_FORWARDS=6 ;;
       lr23-lofi-56) echo T1700_FORCE_LOFI=5,6 ;;
       lr23-lofi-last) echo T1700_FORCE_LOFI=6 ;;
@@ -384,7 +400,11 @@ run_block() {  # run_block <stage> <plan> <max jobs> <label>...: 0 = every label
     todo=
     for l in $TODO; do grep -qx -- $l $C/FAILED-$st 2> /dev/null || todo="$todo $l"; done
     [ -n "${todo// /}" ] || break
-    [ $i -lt $max ] || { say "$st: not done after $max jobs:$todo"; return 1; }
+    if [ $i -ge $max ]; then
+      [ $st = e2 ] || { say "$st: not done after $max jobs:$todo"; return 1; }
+      # e2 alone (the second scene, a data read): the clips that are there are packed, fetched and read
+      say "$st: not whole after $max jobs, labels with a timed clip missing:$todo; the second scene is a data read, so the stage goes on with the clips that are there"; break
+    fi
     for l in $todo; do labelkey $l || return 1; done
     i=$((i + 1)); args=()
     for l in $todo; do args+=($l $plan $(armof $l)-$K-$BUILD.env); done
@@ -431,38 +451,38 @@ clipstage() {  # clipstage <stage> <case> <seeds "a b c"> <labels to run "x y"> 
     say "DRY $st on $BOX: one job under one lock, arms in this order (at most $max jobs until every timed clip is there):"
     for s in $run; do echo "    $Q/job1700.sh flash <tag>-$(armof $s) <s left of 570> $s $plan $(armof $s)-$K-$BUILD.env"; done
     echo "    then: pack1700.sh $cs ${seeds// /,} $run; fetch; post1700.sh $st with the line: $cs $line"
-    echo "$cs $line" > $C/LABELS-$st; return 0  # under the scratch root: `pic` reads it
+    echo "$cs $line" > $C/LABELS-$st; echo "$seeds" > $C/SEEDS-$st; return 0  # under the scratch root: `pic` reads them
   fi
   run_block $st $plan $max $run || return 1
-  echo "$cs $line" > $C/LABELS-$st
+  echo "$cs $line" > $C/LABELS-$st; echo "$seeds" > $C/SEEDS-$st
   packfetch $st $cs ${seeds// /,} $run
   bash $HERE/post1700.sh $st > $C/post-$st.log 2>&1; say "post $st rc=$?: $D/post/SEC-$st.txt"
 }
-stockeq() {  # after j1: this task's stock against task 1686's stock per seed (stockeq1700.py); 0 only when equal
-  local o=$D/post/STOCK-EQ.txt ref=${REF1700:-/home/smarton/fasth3/data/t1686/out/fl1686b-stock} rc
+stockeq() {  # stockeq <stage j1|e1>: after it, this task's stock against task 1693's stock per seed (stockeq1700.py); 0 only when equal
+  local st=$1 o=$D/post/STOCK-EQ.txt ref=${REF1700:-/home/smarton/fasth3/data/t1693/out/fl1693a-stock} rc
   STOCKEQ=
   if [ -n "$DRY" ] && ! ls $D/out/fl1700a-stock/fl1700a-stock-$CA-s*.json > /dev/null 2>&1; then
-    say "DRY j1: no record under $D/out/fl1700a-stock, so the stock compare is only named: stockeq1700.py $D/out/fl1700a-stock fl1700a-stock $CA $ref ${ref##*/} > $o"; return 0
+    say "DRY $st: no record under $D/out/fl1700a-stock, so the stock compare is only named: stockeq1700.py $D/out/fl1700a-stock fl1700a-stock $CA $ref ${ref##*/} > $o"; return 0
   fi
   python3 -I $HERE/stockeq1700.py $D/out/fl1700a-stock fl1700a-stock $CA $ref ${ref##*/} > $o 2>&1 < /dev/null; rc=$?
   STOCKEQ=$(head -n 1 $o)
-  say "j1: this stock against task 1686's stock: $STOCKEQ ($o)"
-  grep -aE '^s[0-9]+ (latent|frames|MISSING|REF-CONFLICT|NO-REFERENCE)' $o | cut -c1-220
+  say "$st: this stock against task 1693's stock: $STOCKEQ ($o)"
+  grep -aE '^s[0-9]+ (latent|frames|audio|MISSING|REF-CONFLICT|NO-REFERENCE)' $o | cut -c1-220
   [ $rc = 0 ] && [ "$STOCKEQ" = STOCK_EQUAL ]
 }
 stockgate() {  # j2, j3: not after a stock compare that did not come out equal
   local o=$D/post/STOCK-EQ.txt v
-  [ -s $o ] || { say "$1: $o is not there yet (stage j1 writes it); the stage runs"; return 0; }
+  [ -s $o ] || { say "$1: $o is not there yet (stage j1 or e1 writes it); the stage runs"; return 0; }
   v=$(head -n 1 $o)
   [ "$v" = STOCK_EQUAL ] && return 0
   case $v in STOCK_DIFFERENT) v="stock-differs: $o says $v" ;; *) v="stock-missing: $o says $v" ;; esac
-  say "CHAIN_FAIL $v, so stage $1 is not run (stage j1 writes the file again)"; return 1
+  say "CHAIN_FAIL $v, so stage $1 is not run (stage j1 or e1 writes the file again)"; return 1
 }
 blockstage() {  # blockstage <stage>: the seconds job. One process of the blocks arm; its label is run once.
-  local st=$1 label=${LABEL1700S:-fl1700s-blocks} letters=${PLAN1700S:-A B C D A B C D} x plan= first=1 i=0 rc out tag soak=0 max=${MAXJOBS1700:-1}
+  local st=$1 label=${LABEL1700S:-fl1700s-blocks} letters=${PLAN1700S:-A C E F A C E F} x plan= first=1 i=0 rc out tag soak=0 max=${MAXJOBS1700:-1}
   [[ $label =~ ^fl1700[a-z]-blocks$ ]] || { say "$st: LABEL1700S is fl1700<letter>-blocks, not '$label'"; return 1; }
   for x in $letters; do
-    case $x in A|B|C|D) ;; *) say "$st: PLAN1700S is block letters A, B, C, D with blanks between, not '$x'"; return 1 ;; esac
+    case $x in A|B|C|D|E|F) ;; *) say "$st: PLAN1700S is block letters A to F with blanks between, not '$x'"; return 1 ;; esac
     plan="$plan${plan:+,}b$x"
     if [ -n "$first" ]; then plan="$plan,w$CA-s44"; first=; fi
     plan="$plan,$CA-s44,$CA-s42,$CA-s43"
@@ -471,7 +491,7 @@ blockstage() {  # blockstage <stage>: the seconds job. One process of the blocks
   if [ -n "$DRY" ]; then
     say "DRY $st on $BOX: one job under one lock, one process (at most $max jobs; a label with timed clips is not run again):"
     echo "    $Q/job1700.sh flash <tag>-blocks <s left of 570> $label $plan blocks-$K-$BUILD.env"
-    echo "    blocks in order: $letters; the LoFi forwards of blocks C and D: $LOFI"
+    echo "    blocks in order: $letters; the LoFi forwards of blocks C and D: $LOFI; of E: 4,5,6; of F: 3,4,5,6"
     echo "    then: fetch1700.sh blocks $label; post1700.sh $st $label, which writes $D/post/SEC-$label.txt"
     echo "$CA $label" > $C/BLOCKS-$label; return 0  # under the scratch root
   fi
@@ -479,7 +499,7 @@ blockstage() {  # blockstage <stage>: the seconds job. One process of the blocks
   [ "${RETRY1700:-}" = 1 ] && rm -f $C/FAILED-$st
   while :; do
     # read only: timed clips of a blocks run on the lane mean the label is done (job1700.sh would open nothing)
-    out=$($SSH -n $BOX "ls $Q/out/$label/$label-[a-d][0-9]*-mos-*.mp4 2> /dev/null | grep -c .; echo CHECKED") || { say "$st: $BOX did not answer the done check"; return 1; }
+    out=$($SSH -n $BOX "ls $Q/out/$label/$label-[a-f][0-9]*-mos-*.mp4 2> /dev/null | grep -c .; echo CHECKED") || { say "$st: $BOX did not answer the done check"; return 1; }
     case $out in *CHECKED) ;; *) say "$st: $BOX did not answer the done check"; return 1 ;; esac
     [ "$(echo "$out" | head -n 1)" = 0 ] || break
     ! grep -qx -- $label $C/FAILED-$st 2> /dev/null || break
@@ -504,25 +524,27 @@ blockstage() {  # blockstage <stage>: the seconds job. One process of the blocks
   bash $HERE/fetch1700.sh blocks $label > $C/fetchblocks-$label.log 2>&1 || say "$st: fetch not whole: $(grep -a FAILED $C/fetchblocks-$label.log | tail -n 2 | tr '\n' ' ' | cut -c1-240)"
   bash $HERE/post1700.sh $st $label > $C/post-$st-$label.log 2>&1; say "post $st rc=$?: $D/post/SEC-$label.txt"
 }
-rule() {  # rule <arm> <base>: the table's seed reads against ALLOW-rule.json (cell tx10). A seed decides, never a mean.
+rule() {  # rule <arm> <base> <stage>: the table's seed reads against ALLOW-rule.json (cell tx10). A seed decides, never a mean.
   local q=$D/post/QUAL-$1-vs-$2.txt o=$D/post/RULE-$1-vs-$2.txt
+  [ "${3:-}" != e2 ] || { say "pic: $1 against $2 is the second scene (stage e2), a data read that decides nothing: no read against the rule is written"; return 0; }
   [ -s $q ] || { say "pic: no table $q, so no read against the rule"; return 0; }
   python3 -I $HERE/scatter1700.py --allow $HERE/ALLOW-rule.json $q > $o 2>&1 < /dev/null
   say "pic: $o: $(grep -a '^OVER the allowance' $o | tail -n 1 | cut -c1-100) (the seed reads decide, the mean column decides nothing; the flicker row also needs the eye read of the x8 difference video)"
 }
 pic() {  # the picture rows of every pair of the stages done on this lane (rows1700.sh), then each table against the rule
-  local f cs line base x arm s seeds seen=" " rc n
+  local f cs line base x arm s seeds seen=" " rc n stg sl
   [ -e $HERE/rows1700.sh ] || { say "pic: $HERE/rows1700.sh is not there: no picture rows made"; return 0; }
   for f in $C/LABELS-*; do
     [ -s $f ] || continue
-    read -r cs line < $f; base=
+    read -r cs line < $f; base=; stg=${f##*/LABELS-}
+    sl=$(cat $C/SEEDS-$stg 2> /dev/null); sl=${sl:-44 42 43}  # the stage's seeds (a stage of an older launch: all three)
     for x in $line; do
       [ -n "$base" ] || { base=${x#*=}; continue; }
       arm=${x#*=}
       case $seen in *" $arm:$base "*) continue ;; esac
       seen="$seen$arm:$base "
       seeds=
-      for s in 44 42 43; do  # the seeds both arms have frames of (a dry run names all three)
+      for s in $sl; do  # the seeds both arms have frames of (a dry run names all of the stage's)
         [ -z "$DRY" ] || { seeds="$seeds $s"; continue; }
         if [ -n "$INPLACE" ]; then  # the frames are on the lane (rows1700.sh checks them there): the seeds with both records here
           [ -s $D/out/$arm/$arm-$cs-s$s.json ] && [ -s $D/out/$base/$base-$cs-s$s.json ] && seeds="$seeds $s"; continue
@@ -536,10 +558,10 @@ pic() {  # the picture rows of every pair of the stages done on this lane (rows1
         while [ $rc = 7 ] && [ $n -lt 6 ]; do
           n=$((n + 1)); ROWS1700_LANE=$BOX T1700_SEEDS="${seeds# }" bash $HERE/rows1700.sh $arm $base $cs >> $C/rows-$arm.log 2>&1 < /dev/null; rc=$?
         done
-        say "pic: in place on $BOX, rows1700.sh $arm $base $cs (seeds${seeds}) rc=$rc after $n runs ($C/rows-$arm.log)"; rule $arm $base; continue
+        say "pic: in place on $BOX, rows1700.sh $arm $base $cs (seeds${seeds}) rc=$rc after $n runs ($C/rows-$arm.log)"; rule $arm $base $stg; continue
       fi
       T1700_SEEDS="${seeds# }" bash $HERE/rows1700.sh $arm $base $cs > $C/rows-$arm.log 2>&1 < /dev/null
-      say "pic: rows1700.sh $arm $base $cs (seeds${seeds}) rc=$? ($C/rows-$arm.log)"; rule $arm $base
+      say "pic: rows1700.sh $arm $base $cs (seeds${seeds}) rc=$? ($C/rows-$arm.log)"; rule $arm $base $stg
     done
   done
 }
@@ -551,12 +573,15 @@ for st in "$@"; do
   # the base of every picture pair and seconds table is j1's stock: the same code state, the same lane
   j2) clipstage j2 $CA "44 42 43" "fl1700b-lr23 fl1700b-lr23-lofi-56" "B=fl1700a-stock LR23=fl1700b-lr23 LR23LOFI56=fl1700b-lr23-lofi-56" ;;
   j3) clipstage j3 $CA "44 42 43" "fl1700c-lofi-last fl1700c-lr23-lofi-last" "B=fl1700a-stock LOFI6=fl1700c-lofi-last LR23LOFI6=fl1700c-lr23-lofi-last" ;;
+  # task 1700's own stages: e1 = stock, arm E (forwards 4,5,6) and arm F (3,4,5,6); e2 = the second scene, a data read
+  e1) clipstage e1 $CA "44 42 43" "fl1700a-stock fl1700a-lofi-456 fl1700a-lofi-3456" "B=fl1700a-stock LOFI456=fl1700a-lofi-456 LOFI3456=fl1700a-lofi-3456" ;;
+  e2) clipstage e2 $CB "${SEEDS1700B:-44 42}" "fl1700d-stock fl1700d-lofi-56 fl1700d-lofi-456 fl1700d-lofi-3456" "B=fl1700d-stock LOFI56=fl1700d-lofi-56 LOFI456=fl1700d-lofi-456 LOFI3456=fl1700d-lofi-3456" ;;
   s1) blockstage s1 ;;
   pic) pic ;;
   esac || { say "CHAIN_FAIL stage $st on $BOX"; exit 1; }
-  if [ $st = j1 ] && ! stockeq; then
+  if { [ $st = j1 ] || [ $st = e1 ]; } && ! stockeq $st; then
     case $STOCKEQ in STOCK_DIFFERENT) w=stock-differs ;; *) w=stock-missing ;; esac
-    say "CHAIN_FAIL $w: ${STOCKEQ:-no verdict}: this task's stock clips are not shown equal to task 1686's ($D/post/STOCK-EQ.txt); no later stage runs"; exit 1
+    say "CHAIN_FAIL $w: ${STOCKEQ:-no verdict}: this task's stock clips are not shown equal to task 1693's ($D/post/STOCK-EQ.txt); no later stage runs"; exit 1
   fi
   say "stage $st: done"
 done

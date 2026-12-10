@@ -6,11 +6,13 @@
 # (anything else is refused, nothing opened):
 #   -stock           no key
 #   -lofi-56         MINIMAX_H3_SDPA_LOFI_FORWARDS=5,6
+#   -lofi-456        MINIMAX_H3_SDPA_LOFI_FORWARDS=4,5,6     (task 1700's arm E)
+#   -lofi-3456       MINIMAX_H3_SDPA_LOFI_FORWARDS=3,4,5,6   (task 1700's arm F)
 #   -lofi-last       MINIMAX_H3_SDPA_LOFI_FORWARDS=6
 #   -lr23            MINIMAX_H3_LOWRES_STEPS=1  MINIMAX_H3_LOWRES_SCALE=2/3
 #   -lr23-lofi-56    MINIMAX_H3_LOWRES_STEPS=1  MINIMAX_H3_LOWRES_SCALE=2/3  T1700_FORCE_LOFI=5,6
 #   -lr23-lofi-last  MINIMAX_H3_LOWRES_STEPS=1  MINIMAX_H3_LOWRES_SCALE=2/3  T1700_FORCE_LOFI=6
-#   -blocks          T1700_BLOCK_LOFI=5,6 or =6   (seconds only: the plan's block tokens bA..bD switch the keys inside
+#   -blocks          T1700_BLOCK_LOFI=5,6 or =6   (seconds only: the plan's block tokens bA..bF switch the keys inside
 #                    the one process; its label is run once, see `blocks` below)
 # Without a MINIMAX_H3_LOWRES_STEPS line the process runs with MINIMAX_H3_LOWRES_STEPS=0 (the stage off, as task 1686's
 # stock). T1700_FORCE_LOFI is the driver's own key: the pipeline's LoFi key does nothing on the 5-step full-size stage
@@ -120,15 +122,16 @@ case $BUDGET in ''|*[!0-9]*) echo "budget in seconds"; exit 2 ;; esac
 [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ] || { echo "budget 150..570 s, never more"; exit 2; }
 case $LABEL in ''|*[!a-z0-9-]*) echo "label: a-z, 0-9 and -"; exit 2 ;; esac
 case $LABEL in  # the longest ending first
-*-lr23-lofi-56) ARM=lr23-lofi-56 ;; *-lr23-lofi-last) ARM=lr23-lofi-last ;; *-lofi-56) ARM=lofi-56 ;;
+*-lr23-lofi-56) ARM=lr23-lofi-56 ;; *-lr23-lofi-last) ARM=lr23-lofi-last ;; *-lofi-3456) ARM=lofi-3456 ;;
+*-lofi-456) ARM=lofi-456 ;; *-lofi-56) ARM=lofi-56 ;;
 *-lofi-last) ARM=lofi-last ;; *-lr23) ARM=lr23 ;; *-stock) ARM=stock ;; *-blocks) ARM=blocks ;;
-*) echo "label must end in -stock, -lofi-56, -lofi-last, -lr23, -lr23-lofi-56, -lr23-lofi-last or -blocks"; exit 2 ;;
+*) echo "label must end in -stock, -lofi-56, -lofi-456, -lofi-3456, -lofi-last, -lr23, -lr23-lofi-56, -lr23-lofi-last or -blocks"; exit 2 ;;
 esac
-case $PLAN in ''|*[!a-zA-D0-9,-]*) echo "plan: tokens of a-z, 0-9 and -, and the block tokens bA..bD, joined by commas"; exit 2 ;; esac
+case $PLAN in ''|*[!a-zA-F0-9,-]*) echo "plan: tokens of a-z, 0-9 and -, and the block tokens bA..bF, joined by commas"; exit 2 ;; esac
 case $ARM:,$PLAN in
-blocks:,b[A-D],*) ;;
-blocks:*) echo "plan of the blocks arm: it starts with a block token (bA, bB, bC or bD)"; exit 2 ;;
-*,b[A-D],*|*,b[A-D]) echo "plan: a block token (bA..bD) is the blocks arm's alone"; exit 2 ;;
+blocks:,b[A-F],*) ;;
+blocks:*) echo "plan of the blocks arm: it starts with a block token (bA to bF)"; exit 2 ;;
+*,b[A-F],*|*,b[A-F]) echo "plan: a block token (bA..bF) is the blocks arm's alone"; exit 2 ;;
 esac
 [ -n "$MORE" ] || { echo "the env file under t1700/tasks/ is required (it names the staged tree)"; exit 2; }
 case $MORE in *..*|/*|*[!A-Za-z0-9_./-]*) echo "more: a file under $Q/tasks"; exit 2 ;; esac
@@ -140,6 +143,7 @@ for f in DONE-small DONE-build DONE-venv DONE-check DONE-flash DONE-base in/case
   [ -e $T/$f ] || { job_say "missing: $f; nothing opened"; exit 3; }
 done
 grep -q '# READY1205' $Q/drive_flash1700.py || { job_say "the driver copy is not whole"; exit 3; }
+case ,$PLAN in *sc1s-*) grep -q '"sc1"' $T/in/cases.json || { job_say "the plan has scene sc1 and in/cases.json has no \"sc1\"; nothing opened"; exit 3; } ;; esac
 # the env file: only the lines named at the top; the arm's keys must be there, once each, and no other key
 EXTRA=(); odd=; KS=; lf=; lst=; lsc=; fo=; bl=; nl=0; ns=0; nc=0; nf=0; nb=0
 while IFS= read -r l; do
@@ -162,6 +166,8 @@ done < $Q/tasks/$MORE
 case $ARM in
 stock) want='0:|0:|0:|0:|0:' ;;
 lofi-56) want='1:5,6|0:|0:|0:|0:' ;;
+lofi-456) want='1:4,5,6|0:|0:|0:|0:' ;;
+lofi-3456) want='1:3,4,5,6|0:|0:|0:|0:' ;;
 lofi-last) want='1:6|0:|0:|0:|0:' ;;
 lr23) want='0:|1:1|1:2/3|0:|0:' ;;
 lr23-lofi-56) want='0:|1:1|1:2/3|1:5,6|0:' ;;
@@ -208,7 +214,7 @@ fi
 todo=
 if [ $ARM = blocks ]; then
   # one process per blocks label: its clips are <label>-<block letter><n>-<token>, a warm-up clip is ...-wmos-...
-  ls $ROOT/$LABEL-[a-d][0-9]*-mos-*.mp4 > /dev/null 2>&1 || todo=1
+  ls $ROOT/$LABEL-[a-f][0-9]*-mos-*.mp4 > /dev/null 2>&1 || todo=1
   [ -n "$todo" ] || { job_say "DONE flash: $LABEL has timed clips of a blocks run and a blocks run is one process, nothing opened (a second run takes another label)"; exit 0; }
 else
   for k in ${PLAN//,/ }; do case $k in w*) ;; *) [ -e $ROOT/$LABEL-$k.mp4 ] || todo=1 ;; esac; done
@@ -298,6 +304,8 @@ if [ "$nclip" -ge 1 ]; then
   kl=null; ks='"0"'; kc=null; kf=null; kb=null  # the keys line is written at load: a blocks run starts as stock
   case $ARM in
     lofi-56) kl='"5,6"' ;;
+    lofi-456) kl='"4,5,6"' ;;
+    lofi-3456) kl='"3,4,5,6"' ;;
     lofi-last) kl='"6"' ;;
     lr23) ks='"1"'; kc='"2/3"' ;;
     lr23-lofi-56) ks='"1"'; kc='"2/3"'; kf='"5,6"' ;;
@@ -323,7 +331,7 @@ fi
 if [ $rc = 0 ] && [ $((passed + skipped)) -ge 1 ]; then
   # blocks: the clock (the driver's own deadline or this body's budget, not a caller's stop) cut the plan short. The
   # clips made are a whole table of fewer blocks, and the label is not run again: DONE, and the line says so.
-  ncut=$(ls $ROOT/$LABEL-[a-d][0-9]*-mos-*.mp4 2> /dev/null | grep -c .)
+  ncut=$(ls $ROOT/$LABEL-[a-f][0-9]*-mos-*.mp4 2> /dev/null | grep -c .)
   case $ARM:${WHY%% *} in blocks:|blocks:STOPPED)
     if [ "$ncut" -ge 1 ]; then
       job_say "DONE flash, blocks cut short: $ncut timed clips kept and usable as they are, the label is not run again: ${WHY:+$WHY; }$(head -c 300 $ROOT/stopped 2> /dev/null | tr '\n' ' ')"; exit 0

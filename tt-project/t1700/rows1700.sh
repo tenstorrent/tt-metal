@@ -1,7 +1,7 @@
 #!/bin/bash
 # Task 1700: the picture rows of one pair of arms, with the tools running on the borrowed CPU host yyz2-c31u02 at
 # nice 19 (never on blx04, never on a lane host). Run on blx04; no tty needed, so a detached chain can call it.
-#   rows1700.sh <ARM label> <BASE label> <case>        case: ex4s-n243-f6-e (first + last) or mos-n243-f6-t (text)
+#   rows1700.sh <ARM label> <BASE label> <case>        case: ex4s-n243-f6-e (first + last), mos-n243-f6-t or sc1s-n243-f6-t (text)
 #   rows1700.sh --stop <ARM label> <BASE label>        stop this pair's job on the CPU host (its own process group)
 # It (1) stages the tools (qual1700.sh and what it calls) under /mnt/raid/smarton/fasth3-t1700/tools by checksum,
 # (2) sends the clips' inputs from <root>/out/<label>/ (the packed frames pack/<clip>.yuv.zst when there, else
@@ -35,7 +35,7 @@ H=$(cd "$(dirname "$0")" && pwd)
 SEEDS=${T1700_SEEDS:-44 42 43}
 CPUS=${T1700_CPUS:-56-63}
 LAB='^[a-z][a-z0-9-]*$'
-CASES='^(ex4s|mos)-n(243|124|362)-f[468]-[et]$'
+CASES='^(ex4s|mos|sc1s)-n(243|124|362)-f[468]-[et]$'
 
 if [ "${1:-}" = --remote ]; then   # on the CPU host, started by the local side below: unpack, then qual1700.sh
     ARM=$2; BASE=$3; CASE=$4; RD=$(cd "$H/.." && pwd); PAIR=$ARM-vs-$BASE; RUN=$RD/run
@@ -101,7 +101,7 @@ if [ $MODE = stop ]; then
     out=$(rsh "cd $RD/run && p=\$(cat $PAIR.pid) && kill -TERM -- -\$p && echo STOPPED \$p || echo NOT-RUNNING") || { say "stop: no ssh"; exit 4; }
     say "stop: $out"; exit 0
 fi
-[ $# -eq 3 ] && [[ $3 =~ $CASES ]] || { echo "case: ex4s-n243-f6-e or mos-n243-f6-t, not ${3:-}"; exit 2; }
+[ $# -eq 3 ] && [[ $3 =~ $CASES ]] || { echo "case: ex4s-n243-f6-e, mos-n243-f6-t or sc1s-n243-f6-t, not ${3:-}"; exit 2; }
 CASE=$3; K=$(echo "$CASE" | sed -E 's/-f[468]-/-fx-/')
 complete() {   # the table lists these seeds, nothing failed, every seed has its pair and its page
     local s

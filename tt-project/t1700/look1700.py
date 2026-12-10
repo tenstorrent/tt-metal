@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Fills the look folder of task 1700 from what the picture chain left on the project host (copies and text only).
 
-  look1700.py [<look folder>]          default /home/smarton/fasth3/private/flash-look-1210
+  look1700.py [<look folder>]          default /home/smarton/fasth3/private/flash-look-1210b
 
-clips/   the four arms' original clips, seeds 42/43/44 (the mp4 each job exported, not re-encoded)
+clips/   the three arms' original clips, seeds 42/43/44 (the mp4 each job exported, not re-encoded)
 pairs/   stock left, arm right, labelled, 1280 px wide (the chain's pair videos)
 rows/    the rule tables, the stock twin check, the per-seed picture rows, and what later steps add
 README.txt  per clip: prompt, seed, arm keys, tree commit, box, job, render seconds, file sha256
@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 D = Path("/home/smarton/fasth3/data/t1700")
-L = Path(sys.argv[1] if len(sys.argv) > 1 else "/home/smarton/fasth3/private/flash-look-1210")
+L = Path(sys.argv[1] if len(sys.argv) > 1 else "/home/smarton/fasth3/private/flash-look-1210b")
 CASE, FX, SEEDS, BASE = "mos-n243-f6-t", "mos-n243-fx-t", (42, 43, 44), "fl1700a-stock"
 PROMPT = (
     "A smooth sideways tracking shot: the camera travels alongside a man in a brown leather jacket as he walks at an "
@@ -28,33 +28,26 @@ PROMPT = (
 ARMS = [  # letter, label, file name part, what it is, keys
     ("A", "fl1700a-stock", "stock", "stock (as ltx-rt d9649bb06011 renders the cell)", "none"),
     (
-        "B",
-        "fl1700b-lr23",
-        "first-forward-two-thirds",
-        "first forward at two-thirds size",
-        "MINIMAX_H3_LOWRES_STEPS=1 MINIMAX_H3_LOWRES_SCALE=2/3",
+        "E",
+        "fl1700a-lofi-456",
+        "lofi-4-5-6",
+        "LoFi attention on forwards 4 to 6",
+        "MINIMAX_H3_SDPA_LOFI_FORWARDS=4,5,6",
     ),
     (
-        "C",
-        "fl1700a-lofi-56",
-        "lofi-5-6",
-        "LoFi attention multiplies on forwards 5 and 6",
-        "MINIMAX_H3_SDPA_LOFI_FORWARDS=5,6",
-    ),
-    (
-        "D",
-        "fl1700b-lr23-lofi-56",
-        "both",
-        "both: first forward at two-thirds size, LoFi on forwards 5 and 6",
-        "MINIMAX_H3_LOWRES_STEPS=1 MINIMAX_H3_LOWRES_SCALE=2/3, LoFi on forwards 5 and 6 set by the driver "
-        "(T1700_FORCE_LOFI=5,6): on this tree the key MINIMAX_H3_SDPA_LOFI_FORWARDS does nothing after a two-thirds "
-        "first forward, because the full-size pass is then a 5-step window and the key's code needs 6",
+        "F",
+        "fl1700a-lofi-3456",
+        "lofi-3-4-5-6",
+        "LoFi attention on forwards 3 to 6",
+        "MINIMAX_H3_SDPA_LOFI_FORWARDS=3,4,5,6",
     ),
 ]
-JOBS = {  # job id -> start, EST
-    "k1700j11-105056": "2026-12-10 05:50 EST",
-    "k1700j21-110735": "2026-12-10 06:07 EST",
-}
+JOBS = {}  # job id -> start, EST (to fill in when the jobs have run; without it the id's own clock time is shown)
+
+
+def started(jid):
+    t = jid.rsplit("-", 1)[-1]
+    return JOBS.get(jid) or (f"{t[:2]}:{t[2:4]} on the project host's clock" if re.fullmatch(r"\d{6}", t) else "?")
 
 
 def put(src, dst):
@@ -87,7 +80,7 @@ def rule_rows(pair):
 
 def main():
     lines = [
-        "Flash 10 s text clip, 1344x768, 243 frames, 6 forwards: four arms on seeds 42, 43 and 44 (FastH3 task 1700)",
+        "Flash 10 s text clip, 1344x768, 243 frames, 6 forwards: three arms on seeds 42, 43 and 44 (FastH3 task 1700)",
         "",
         "Tree: ltx-rt d9649bb06011aba0e8272a4565e38fc8c6602122 (build a29b7b89691c). Box: yyz2-c21u08 (one galaxy).",
         "Model: HyperFlow Flash (MiniMaxH3FlashPipeline), text only, no start picture. Same start noise per seed in",
@@ -102,7 +95,8 @@ def main():
         "",
         "Clips (clips/): the mp4 each job exported, as is. 'render s' is the pipeline call on the device for that clip",
         "(text encode to decoded frames), read on yyz2-c21u08 with other work on the host (1-minute load beside it):",
-        "these are not the seconds of the speed row, which come from one job on yyz2-d30u08 (rows/SECONDS.txt).",
+        "these are not the seconds of the speed row, which come from one job on yyz2-d30u08, blocks A C E F A C E F",
+        "(rows/SECONDS.txt; block C is LoFi attention on forwards 5 and 6, task 1693's arm, beside E and F).",
         "",
         f"{'file':44} {'arm':3} {'seed':4} {'render s':8} {'load':5} {'job (start)':44} sha256 of the file",
     ]
@@ -114,7 +108,7 @@ def main():
             jid = "-".join(job.split("-")[:2])
             lines.append(
                 f"{'clips/' + dst.name:44} {a:3} {s:<4} {float(rec['call_s']):<8.2f} {rec['host']['load1']:<5.0f} "
-                f"{jid + ' (' + JOBS.get(jid, '?') + ')':44} {sha(dst)}"
+                f"{jid + ' (' + started(jid) + ')':44} {sha(dst)}"
             )
     lines += [
         "",
@@ -128,20 +122,22 @@ def main():
             )
             lines.append(f"  pairs/{dst.name}")
         put(D / "post" / f"RULE-{pair}.txt", L / "rows" / f"RULE-TABLE-{a}-vs-A.txt")
-    for s in SEEDS:  # C is the same clip as stock but for the last two forwards: its difference video says where
-        put(
-            D / "post" / f"fl1700a-lofi-56-vs-{BASE}" / "look" / f"{FX}-s{s}-absdiff.mp4",
-            L / "pairs" / f"difference-A-stock-vs-C-lofi-5-6-s{s}.mp4",
-        )
+    for a, lab, name, _, _ in ARMS[1:]:  # E and F are stock's clip but for their last forwards: the difference video says where
+        for s in SEEDS:
+            put(
+                D / "post" / f"{lab}-vs-{BASE}" / "look" / f"{FX}-s{s}-absdiff.mp4",
+                L / "pairs" / f"difference-A-stock-vs-{a}-{name}-s{s}.mp4",
+            )
     lines += [
-        "  pairs/difference-A-stock-vs-C-lofi-5-6-s<seed>.mp4: where C differs from stock (C is stock's clip but for",
-        "  its last two forwards). B and D are other clips from the same noise (the smaller first forward changes the",
-        "  scene: other shops, another framing), so a difference video of them is bright everywhere and is left out.",
+        "  pairs/difference-A-stock-vs-<arm>-s<seed>.mp4: where the arm differs from stock (E is stock's clip but for",
+        "  its last three forwards, F but for its last four).",
         "",
-        "Rows (rows/): PICTURE-ROWS.txt (per seed, B, C and D against A), RULE-TABLE-<arm>-vs-A.txt (every line of the",
-        "rule written before the renders, tt-project/t1700/RULE.md), STOCK-TWIN.txt (arm A is byte for byte the stock",
-        "clips of task 1686), READS.md (the by-eye reads), SECONDS.txt, VBENCH.txt, AUDIO.txt and BACKGROUND.txt.",
-        "All are in place; the folder is complete since 08:18 EST 12-10 (VBENCH.txt was the last).",
+        "Rows (rows/): PICTURE-ROWS.txt (per seed, E and F against A), RULE-TABLE-<arm>-vs-A.txt (every line of the",
+        "rule written before the renders, tt-project/t1700/RULE.md), STOCK-TWIN.txt (arm A against the stock clips of",
+        "task 1693: latent, frames and audio sha256), READS.md (the by-eye reads), SECONDS.txt, VBENCH.txt, AUDIO.txt",
+        "and BACKGROUND.txt. The later steps add their files as they finish.",
+        "Second scene (sc1: slow sideways tracking shot along a brick wall; stock, C = LoFi on forwards 5 and 6, E, F;",
+        "seed 44, and 42 if the job had room): a data read for the background rows in BACKGROUND.txt, it decides nothing.",
     ]
     put(D / "post" / "STOCK-EQ.txt", L / "rows" / "STOCK-TWIN.txt")
 
@@ -162,13 +158,10 @@ def main():
         ("background-kept share (arm/stock)", "static_frac"),
     ]
     rows = [
-        "Picture rows per seed: arms B, C and D against arm A (stock), Flash 10 s text 1344x768, tree d9649bb06011,",
+        "Picture rows per seed: arms E and F against arm A (stock), Flash 10 s text 1344x768, tree d9649bb06011,",
         "yyz2-c21u08. Each cell is as the rule table writes it: arm/stock, the gap (above 0 = arm worse), and ok or OVER",
         "against the per-seed allowance of the rule (task 1686's table; the full tables are RULE-TABLE-<arm>-vs-A.txt).",
         "Background-kept share is the share of the frame the background tool counts as still background (static_frac).",
-        "B and D are other clips than stock from the same noise (frame PCC 0.14-0.37), so their frame-against-frame",
-        "lines (PSNR, PCC, luma per frame) compare two different scenes; flicker, pulse, held frames and background are",
-        "each clip's own.",
         "",
     ]
     for a, lab, name, what, _ in ARMS[1:]:

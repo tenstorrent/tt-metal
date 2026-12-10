@@ -17,7 +17,7 @@
 #    The arms (the stand-in's mode `clips` prints the driver's `T1700 keys`, `T1205 clip` and `T1700 sdpa` lines from
 #    what the body handed it and leaves the clips' mp4 files): H a blocks run the clock cut after a timed clip -> DONE,
 #    said as cut short, and the label is not run again; I a blocks run cut after its warm clip -> exit 7; J a whole
-#    blocks run, with 5,6 and with 6; K each of the seven arms with the env file chain1700.sh writes -> DONE, the keys
+#    blocks run, with 5,6 and with 6; K each of the nine arms with the env file chain1700.sh writes -> DONE, the keys
 #    and forwards confirmed, and a done label opens nothing; L a clip arm cut short -> exit 7, sent again -> DONE;
 #    M a process that did not read the arm's key -> ROWS FAILED, exit 6; N a clip whose forwards were not the arm's
 #    -> exit 6; O an env file that is not the arm's -> refused, exit 3; P a plan, label or budget that is refused,
@@ -30,9 +30,9 @@
 # 2. The chain:   bash tt-project/t1700/dry1700.sh chain [<scratch folder, default <git worktree>/tmp/dry>]
 #    The scratch folder's path must end in /tmp/dry; it is emptied first. chain1700.sh runs with DRY1700=1 and
 #    T1700_ROOT=<scratch> (or a folder under it), under `bash -x`, with stand-ins for ssh, rsync, scp and ttp first in
-#    PATH that only write down that they were called. Checked: stages j1 j2 j3 pic on yyz2-c21u08 (the arms, their
-#    order, labels, plans and env files) and s1 on yyz2-d30u08 (the default plan, and PLAN1700S, LABEL1700S, LOFI1700);
-#    the stock compare with equal hashes (STOCK_EQUAL, the next stage follows), with task 1686's own records when they
+#    PATH that only write down that they were called. Checked: stages j1 j2 j3 pic, e1 pic and e2 pic on yyz2-c21u08 (the arms, their
+#    order, labels, plans and env files; e2's scene and seeds) and s1 on yyz2-d30u08 (the default plan, and PLAN1700S, LABEL1700S, LOFI1700);
+#    the stock compare with equal hashes (STOCK_EQUAL, the next stage follows), with task 1693's own records when they
 #    are on this host, with a different hash (STOCK_DIFFERENT, CHAIN_FAIL stock-differs, no later stage, also when
 #    the stage is sent alone) and with a seed's record gone; a stage on the wrong box and the other refusals; that no
 #    ssh, rsync, scp, ttp or flock ran (the stand-ins' call file and the traces) and no lock file was made; that the
@@ -44,6 +44,8 @@ keys_of() {  # keys_of <arm> [<LoFi list of the blocks arm>]: the key lines of t
   case $1 in
   stock) ;;
   lofi-56) echo MINIMAX_H3_SDPA_LOFI_FORWARDS=5,6 ;;
+  lofi-456) echo MINIMAX_H3_SDPA_LOFI_FORWARDS=4,5,6 ;;
+  lofi-3456) echo MINIMAX_H3_SDPA_LOFI_FORWARDS=3,4,5,6 ;;
   lofi-last) echo MINIMAX_H3_SDPA_LOFI_FORWARDS=6 ;;
   lr23) printf '%s\n' MINIMAX_H3_LOWRES_STEPS=1 MINIMAX_H3_LOWRES_SCALE=2/3 ;;
   lr23-lofi-56) printf '%s\n' MINIMAX_H3_LOWRES_STEPS=1 MINIMAX_H3_LOWRES_SCALE=2/3 T1700_FORCE_LOFI=5,6 ;;
@@ -51,8 +53,9 @@ keys_of() {  # keys_of <arm> [<LoFi list of the blocks arm>]: the key lines of t
   blocks) echo T1700_BLOCK_LOFI=${2:-5,6} ;;
   esac
 }
-ARMS="stock lofi-56 lofi-last lr23 lr23-lofi-56 lr23-lofi-last blocks"
+ARMS="stock lofi-56 lofi-456 lofi-3456 lofi-last lr23 lr23-lofi-56 lr23-lofi-last blocks"
 CA=mos-n243-f6-t
+CB=sc1s-n243-f6-t   # the second scene (stage e2)
 
 if [ "$n" = chain ]; then
   G=$(git -C "$H" rev-parse --show-toplevel) || { echo "DRY: no git worktree at $H"; exit 3; }
@@ -71,7 +74,7 @@ if [ "$n" = chain ]; then
   chain() {  # chain <name> <scratch root> <lane> <rc> [VAR=value ...] -- <stage>...: output and trace in $R/log/<name>.*
     local name=$1 root=$2 box=$3 want=$4 rc; shift 4
     local -a ev=(); while [ "$1" != -- ]; do ev+=("$1"); shift; done; shift
-    env -u SHA1700 -u BUILD1700 -u LOFI1700 -u PLAN1700S -u LABEL1700S -u REF1700 -u MAXJOBS1700 -u RETRY1700 -u X1700 \
+    env -u SHA1700 -u BUILD1700 -u LOFI1700 -u PLAN1700S -u LABEL1700S -u REF1700 -u MAXJOBS1700 -u RETRY1700 -u X1700 -u SEEDS1700B \
       -u INPLACE1700 -u KSRC_FIX1700 -u LOCKMAX1700 PATH=$R/shim:$PATH DRY1700=1 T1700_ROOT=$root BOX1700=$box ${ev[@]+"${ev[@]}"} \
       bash -x $CH "$@" > $R/log/$name.out 2> $R/log/$name.trace < /dev/null; rc=$?
     if [ $rc = $want ]; then ok "$name: rc $rc of ${ev[*]+${ev[*]} }BOX1700=$box chain1700.sh $*"
@@ -96,7 +99,7 @@ if [ "$n" = chain ]; then
       f=$root/stage/small/tasks/$a-$k-$BK.env
       [ -s $f ] && [ "$(grep -cE "$fixed" $f)" = 3 ] && [ "$(grep -vE "$fixed" $f | tr '\n' ' ')" = "$(keys_of $a $bl | tr '\n' ' ')" ] || bad="$bad $a"
     done
-    if [ -z "$bad" ] && [ -n "$k" ]; then ok "$name: the seven env files (tree-$k, build $BK) hold each arm's keys and no other key"
+    if [ -z "$bad" ] && [ -n "$k" ]; then ok "$name: the nine env files (tree-$k, build $BK) hold each arm's keys and no other key"
     else no "$name: env file not as the arm's keys:$bad (tree key '$k')"; fi
   }
   # static: a job's budget is what is left of 570 s from the moment the lock was got, and nothing else is ever sent
@@ -113,8 +116,8 @@ if [ "$n" = chain ]; then
       | sed -E "s/.*flash <tag>-([a-z0-9-]+) <s left of 570> ([a-z0-9-]+) [^ ]+ ([a-z0-9-]+)-[0-9a-f]{12}-$BK\.env/\2:\1:\3/" | tr '\n' ' ')" \
     "fl1700a-stock:stock:stock fl1700a-lofi-56:lofi-56:lofi-56 fl1700b-lr23:lr23:lr23 fl1700b-lr23-lofi-56:lr23-lofi-56:lr23-lofi-56 fl1700c-lofi-last:lofi-last:lofi-last fl1700c-lr23-lofi-last:lr23-lofi-last:lr23-lofi-last "
   envfiles main $R 5,6
-  has $M "main: without a record the stock compare is named, with task 1686's stock as the other side" \
-    "DRY j1: no record under .* so the stock compare is only named: stockeq1700\.py [^ ]+/out/fl1700a-stock fl1700a-stock $CA /home/smarton/fasth3/data/t1686/out/fl1686b-stock fl1686b-stock > [^ ]+/post/STOCK-EQ\.txt"
+  has $M "main: without a record the stock compare is named, with task 1693's stock as the other side" \
+    "DRY j1: no record under .* so the stock compare is only named: stockeq1700\.py [^ ]+/out/fl1700a-stock fl1700a-stock $CA /home/smarton/fasth3/data/t1693/out/fl1693a-stock fl1693a-stock > [^ ]+/post/STOCK-EQ\.txt"
   same "main: the picture rows, each arm against fl1700a-stock, seeds 44 42 43" \
     "$(grep -oE 'DRY pic: T1700_SEEDS="44 42 43" rows1700\.sh [a-z0-9-]+ [a-z0-9-]+ [a-z0-9-]+' $M | awk '{print $7 ":" $8 ":" $9}' | tr '\n' ' ')" \
     "fl1700a-lofi-56:fl1700a-stock:$CA fl1700b-lr23:fl1700a-stock:$CA fl1700b-lr23-lofi-56:fl1700a-stock:$CA fl1700c-lofi-last:fl1700a-stock:$CA fl1700c-lr23-lofi-last:fl1700a-stock:$CA "
@@ -122,38 +125,75 @@ if [ "$n" = chain ]; then
   if grep -q 'has no commit' $M; then no "main: the rule files are not committed in $G ($(grep -c 'has no commit' $M) lines 'has no commit'): commit tt-project/t1700, then run this again"
   else ok "main: the rule files are committed (the guard of the device stages says nothing)"; fi
   chain s1 $R $D30 0 -- s1
-  has $R/log/s1.out "s1: one process on $D30, blocks A B C D A B C D of s44, s42, s43, the warm clip in the first" \
+  has $R/log/s1.out "s1: one process on $D30, blocks A C E F A C E F of s44, s42, s43, the warm clip in the first" \
     "DRY s1 on $D30: one job under one lock, one process" \
-    "job1700\.sh flash <tag>-blocks <s left of 570> fl1700s-blocks bA,w$CA-s44,$B3,bB,$B3,bC,$B3,bD,$B3,bA,$B3,bB,$B3,bC,$B3,bD,$B3 blocks-$E" \
-    "blocks in order: A B C D A B C D; the LoFi forwards of blocks C and D: 5,6\$" "CHAIN_DONE s1 on $D30\$"
+    "job1700\.sh flash <tag>-blocks <s left of 570> fl1700s-blocks bA,w$CA-s44,$B3,bC,$B3,bE,$B3,bF,$B3,bA,$B3,bC,$B3,bE,$B3,bF,$B3 blocks-$E" \
+    "blocks in order: A C E F A C E F; the LoFi forwards of blocks C and D: 5,6; of E: 4,5,6; of F: 3,4,5,6\$" "CHAIN_DONE s1 on $D30\$"
   envfiles s1 $R 5,6
   chain s1b $R/s1b $D30 0 "PLAN1700S=A D C B A" LABEL1700S=fl1700t-blocks LOFI1700=6 -- s1
   has $R/log/s1b.out "s1b: PLAN1700S, LABEL1700S and LOFI1700 are taken" \
     "job1700\.sh flash <tag>-blocks <s left of 570> fl1700t-blocks bA,w$CA-s44,$B3,bD,$B3,bC,$B3,bB,$B3,bA,$B3 blocks-$E" \
-    "blocks in order: A D C B A; the LoFi forwards of blocks C and D: 6\$" "CHAIN_DONE s1 on $D30\$"
+    "blocks in order: A D C B A; the LoFi forwards of blocks C and D: 6; of E: 4,5,6; of F: 3,4,5,6\$" "CHAIN_DONE s1 on $D30\$"
   envfiles s1b $R/s1b 6
+  # 1b. task 1700's own stages: e1 (stock, E, F; the stock compare is named), e2 (the second scene, no stock compare)
+  chain e1 $R/e1 $C21 0 -- e1 pic
+  M=$R/log/e1.out
+  has $M "e1: one job under one lock on $C21" "DRY e1 on $C21: one job under one lock, arms in this order"
+  same "e1: stock, arm E and arm F in this order, their labels and env files, each with the plan w s44, s44, s42, s43" \
+    "$(grep -oE "job1700\.sh flash <tag>-[a-z0-9-]+ <s left of 570> [a-z0-9-]+ $PL [a-z0-9-]+-$E" $M \
+      | sed -E "s/.*flash <tag>-([a-z0-9-]+) <s left of 570> ([a-z0-9-]+) [^ ]+ ([a-z0-9-]+)-[0-9a-f]{12}-$BK\.env/\2:\1:\3/" | tr '\n' ' ')" \
+    "fl1700a-stock:stock:stock fl1700a-lofi-456:lofi-456:lofi-456 fl1700a-lofi-3456:lofi-3456:lofi-3456 "
+  envfiles e1 $R/e1 5,6
+  has $M "e1: without a record the stock compare is named, with task 1693's stock as the other side" \
+    "DRY e1: no record under .* so the stock compare is only named: stockeq1700\.py [^ ]+/out/fl1700a-stock fl1700a-stock $CA /home/smarton/fasth3/data/t1693/out/fl1693a-stock fl1693a-stock > [^ ]+/post/STOCK-EQ\.txt"
+  same "e1: the picture rows, E and F against fl1700a-stock, seeds 44 42 43" \
+    "$(grep -oE 'DRY pic: T1700_SEEDS="[0-9 ]+" rows1700\.sh [a-z0-9-]+ [a-z0-9-]+ [a-z0-9-]+' $M | sed -E 's/.*SEEDS="([0-9 ]+)" rows1700\.sh ([^ ]+) ([^ ]+) ([^ ]+)/\2:\3:\4:\1/' | tr '\n' '|')" \
+    "fl1700a-lofi-456:fl1700a-stock:$CA:44 42 43|fl1700a-lofi-3456:fl1700a-stock:$CA:44 42 43|"
+  has $M "e1: the end line" "CHAIN_DONE e1 pic on $C21\$"
+  chain e2 $R/e2 $C21 0 -- e2 pic
+  M=$R/log/e2.out
+  has $M "e2: one job under one lock on $C21" "DRY e2 on $C21: one job under one lock, arms in this order"
+  same "e2: stock, C, E and F of the second scene in this order, their labels and env files, each with the plan w s44, s44, s42" \
+    "$(grep -oE "job1700\.sh flash <tag>-[a-z0-9-]+ <s left of 570> [a-z0-9-]+ w$CB-s44,$CB-s44,$CB-s42 [a-z0-9-]+-$E" $M \
+      | sed -E "s/.*flash <tag>-([a-z0-9-]+) <s left of 570> ([a-z0-9-]+) [^ ]+ ([a-z0-9-]+)-[0-9a-f]{12}-$BK\.env/\2:\1:\3/" | tr '\n' ' ')" \
+    "fl1700d-stock:stock:stock fl1700d-lofi-56:lofi-56:lofi-56 fl1700d-lofi-456:lofi-456:lofi-456 fl1700d-lofi-3456:lofi-3456:lofi-3456 "
+  envfiles e2 $R/e2 5,6
+  hasnot $M "e2: no stock compare and no clip of the first scene" "stockeq1700" "STOCK-EQ" "$CA"
+  same "e2: the picture rows, C, E and F against fl1700d-stock on the second scene, seeds 44 42" \
+    "$(grep -oE 'DRY pic: T1700_SEEDS="[0-9 ]+" rows1700\.sh [a-z0-9-]+ [a-z0-9-]+ [a-z0-9-]+' $M | sed -E 's/.*SEEDS="([0-9 ]+)" rows1700\.sh ([^ ]+) ([^ ]+) ([^ ]+)/\2:\3:\4:\1/' | tr '\n' '|')" \
+    "fl1700d-lofi-56:fl1700d-stock:$CB:44 42|fl1700d-lofi-456:fl1700d-stock:$CB:44 42|fl1700d-lofi-3456:fl1700d-stock:$CB:44 42|"
+  has $M "e2: the end line" "CHAIN_DONE e2 pic on $C21\$"
+  chain e2s $R/e2s $C21 0 SEEDS1700B=44 -- e2 pic
+  has $R/log/e2s.out "e2s: SEEDS1700B=44 is taken (the plan and the picture rows have seed 44 alone)" \
+    "job1700\.sh flash <tag>-stock <s left of 570> fl1700d-stock w$CB-s44,$CB-s44 stock-$E" \
+    "DRY pic: T1700_SEEDS=\"44\" rows1700\.sh fl1700d-lofi-3456 fl1700d-stock $CB\$"
+  chain launch $R/launch $C21 0 -- e1 pic e2 pic
+  same "launch: e1 pic e2 pic, the launch of RUN.md: the pairs of the first pic, then of the second (each pair once a stage), and the end line" \
+    "$(grep -oE 'DRY pic: T1700_SEEDS="[0-9 ]+" rows1700\.sh [a-z0-9-]+' $R/log/launch.out | sed -E 's/.* rows1700\.sh fl1700//' | tr '\n' ' '):$(grep -cE "CHAIN_DONE e1 pic e2 pic on $C21\$" $R/log/launch.out)" \
+    "a-lofi-456 a-lofi-3456 a-lofi-456 a-lofi-3456 d-lofi-56 d-lofi-456 d-lofi-3456 :1"
 
-  # 2. the stock compare. The made-up records hold task 1686's 16-hex prefixes, so the other side is a folder that is
-  #    not there (stockeq1700.py then compares with the prefixes it keeps); eq86 takes 1686's own records, full length.
-  HASHES='^s(44|42|43) (latent|frames) (equal|DIFFERENT) +1700 [0-9a-f]{16,64} +1686 [0-9a-f]{16,64} '
+  # 2. the stock compare. The made-up records hold task 1693's 16-hex prefixes, so the other side is a folder that is
+  #    not there (stockeq1700.py then compares with the prefixes it keeps); eq93 takes 1693's own records, full length, after stage e1.
+  HASHES='^s(44|42|43) (latent|frames|audio) (equal|DIFFERENT) +1700 [0-9a-f]{16,64} +1693 [0-9a-f]{16,64} '
   python3 -I -B $ST --make-stock $R/eq/out fl1700a-stock same > $R/log/make-eq.out 2>&1 || no "eq: selftest1700.py --make-stock failed"
-  chain eq $R/eq $C21 0 REF1700=$R/eq/no-1686/fl1686b-stock -- j1 j2
-  has $R/log/eq.out "eq: equal hashes read STOCK_EQUAL and stage j2 follows" "j1: this stock against task 1686's stock: STOCK_EQUAL " "DRY j2 on $C21" "CHAIN_DONE j1 j2 on $C21\$"
+  chain eq $R/eq $C21 0 REF1700=$R/eq/no-1693/fl1693a-stock -- j1 j2
+  has $R/log/eq.out "eq: equal hashes read STOCK_EQUAL and stage j2 follows" "j1: this stock against task 1693's stock: STOCK_EQUAL " "DRY j2 on $C21" "CHAIN_DONE j1 j2 on $C21\$"
   same "eq: STOCK-EQ.txt starts with the verdict and has both hashes of each seed" \
     "$(head -n 1 $R/eq/post/STOCK-EQ.txt 2> /dev/null):$(grep -cE "$HASHES" $R/eq/post/STOCK-EQ.txt 2> /dev/null):$(grep -c ' DIFFERENT ' $R/eq/post/STOCK-EQ.txt 2> /dev/null)" STOCK_EQUAL:6:0
-  S86=/home/smarton/fasth3/data/t1686/out/fl1686b-stock
-  if [ -s $S86/fl1686b-stock-$CA-s44.json ] && [ -s $S86/fl1686b-stock-$CA-s42.json ] && [ -s $S86/fl1686b-stock-$CA-s43.json ]; then
-    mkdir -p $R/eq86/out/fl1700a-stock
-    for s in 44 42 43; do cp $S86/fl1686b-stock-$CA-s$s.json $R/eq86/out/fl1700a-stock/fl1700a-stock-$CA-s$s.json; done
-    chain eq86 $R/eq86 $C21 0 -- j1
-    same "eq86: task 1686's own records under this task's label read STOCK_EQUAL against $S86, frames at 64 hex" \
-      "$(head -n 1 $R/eq86/post/STOCK-EQ.txt 2> /dev/null):$(grep -cE "^s(44|42|43) frames equal .*\(64 hex compared; from 1686's record\)" $R/eq86/post/STOCK-EQ.txt 2> /dev/null)" STOCK_EQUAL:3
+  S93=/home/smarton/fasth3/data/t1693/out/fl1693a-stock
+  if [ -s $S93/fl1693a-stock-$CA-s44.json ] && [ -s $S93/fl1693a-stock-$CA-s42.json ] && [ -s $S93/fl1693a-stock-$CA-s43.json ]; then
+    mkdir -p $R/eq93/out/fl1700a-stock
+    for s in 44 42 43; do cp $S93/fl1693a-stock-$CA-s$s.json $R/eq93/out/fl1700a-stock/fl1700a-stock-$CA-s$s.json; done
+    chain eq93 $R/eq93 $C21 0 -- e1 pic
+    has $R/log/eq93.out "eq93: after stage e1 the stock compare is run and stage pic follows" "e1: this stock against task 1693's stock: STOCK_EQUAL " "CHAIN_DONE e1 pic on $C21\$"
+    same "eq93: task 1693's own records under this task's label read STOCK_EQUAL against $S93, frames and audio at 64 hex" \
+      "$(head -n 1 $R/eq93/post/STOCK-EQ.txt 2> /dev/null):$(grep -cE "^s(44|42|43) frames equal .*\(64 hex compared; from 1693's record\)" $R/eq93/post/STOCK-EQ.txt 2> /dev/null):$(grep -cE "^s(44|42|43) audio equal .*\(64 hex compared; from 1693's record\)" $R/eq93/post/STOCK-EQ.txt 2> /dev/null)" STOCK_EQUAL:3:3
   else
-    echo "DRY: -- chain eq86: task 1686's stock records are not on this host ($S86), the full-length compare is not run"
+    echo "DRY: -- chain eq93: task 1693's stock records are not on this host ($S93), the full-length compare is not run"
   fi
   python3 -I -B $ST --make-stock $R/diff/out fl1700a-stock diff > $R/log/make-diff.out 2>&1 || no "diff: selftest1700.py --make-stock failed"
-  chain diff $R/diff $C21 1 REF1700=$R/diff/no-1686/fl1686b-stock -- j1 j2
-  has $R/log/diff.out "diff: one different hash reads STOCK_DIFFERENT and the chain fails" "j1: this stock against task 1686's stock: STOCK_DIFFERENT " \
+  chain diff $R/diff $C21 1 REF1700=$R/diff/no-1693/fl1693a-stock -- j1 j2
+  has $R/log/diff.out "diff: one different hash reads STOCK_DIFFERENT and the chain fails" "j1: this stock against task 1693's stock: STOCK_DIFFERENT " \
     "^s42 frames DIFFERENT " "CHAIN_FAIL stock-differs: STOCK_DIFFERENT: .*; no later stage runs\$"
   hasnot $R/log/diff.out "diff: no later stage after STOCK_DIFFERENT" "DRY j2 on" "stage j2" "CHAIN_DONE"
   same "diff: STOCK-EQ.txt starts with the verdict and has both hashes of each seed" \
@@ -164,12 +204,16 @@ if [ "$n" = chain ]; then
     hasnot $R/log/diff-$st.out "diff-$st: no job is named" "DRY $st on" "CHAIN_DONE"
   done
   mkdir -p $R/gone/out && cp -r $R/eq/out/fl1700a-stock $R/gone/out/ && rm -f $R/gone/out/fl1700a-stock/fl1700a-stock-$CA-s43.json
-  chain gone $R/gone $C21 1 REF1700=$R/gone/no-1686/fl1686b-stock -- j1 j2
-  has $R/log/gone.out "gone: a seed without a record reads STOCK_MISSING and the chain fails" "j1: this stock against task 1686's stock: STOCK_MISSING " "CHAIN_FAIL stock-missing"
+  chain gone $R/gone $C21 1 REF1700=$R/gone/no-1693/fl1693a-stock -- j1 j2
+  has $R/log/gone.out "gone: a seed without a record reads STOCK_MISSING and the chain fails" "j1: this stock against task 1693's stock: STOCK_MISSING " "CHAIN_FAIL stock-missing"
   hasnot $R/log/gone.out "gone: no later stage after STOCK_MISSING" "DRY j2 on" "CHAIN_DONE"
+  chain diff-e1 $R/diff $C21 1 REF1700=$R/diff/no-1693/fl1693a-stock -- e1 pic e2 pic
+  has $R/log/diff-e1.out "diff-e1: stage e1 has the same gate: STOCK_DIFFERENT and the chain fails" "e1: this stock against task 1693's stock: STOCK_DIFFERENT " \
+    "CHAIN_FAIL stock-differs: STOCK_DIFFERENT: .*; no later stage runs\$"
+  hasnot $R/log/diff-e1.out "diff-e1: no later stage after STOCK_DIFFERENT" "DRY pic" "DRY e2 on" "CHAIN_DONE"
 
   # 3. refusals: a stage on the wrong box, and the values the chain does not take
-  for st in j1 j2 j3; do
+  for st in j1 j2 j3 e1 e2; do
     chain box-$st $R/ref $D30 2 -- $st
     has $R/log/box-$st.out "box-$st: stage $st refuses $D30" "CHAIN_FAIL stage $st runs on $C21 only, not on $D30: nothing sent\$"
   done
@@ -179,8 +223,11 @@ if [ "$n" = chain ]; then
   hasnot $R/log/box-mix.out "box-mix: a stage of the other box later in the list stops the chain before stage j1" "DRY j1 on"
   chain lofi4 $R/ref $D30 2 LOFI1700=4 -- s1
   has $R/log/lofi4.out "lofi4: LOFI1700 is 5,6 or 6" "CHAIN_FAIL LOFI1700 is 5,6 or 6, not '4'"
-  chain plan-e $R/ref $D30 1 "PLAN1700S=A E" -- s1
-  has $R/log/plan-e.out "plan-e: a block letter outside A-D" "PLAN1700S is block letters A, B, C, D" "CHAIN_FAIL stage s1 on $D30\$"
+  chain plan-g $R/ref $D30 1 "PLAN1700S=A G" -- s1
+  has $R/log/plan-g.out "plan-g: a block letter outside A-F" "PLAN1700S is block letters A to F with blanks between, not 'G'" "CHAIN_FAIL stage s1 on $D30\$"
+  chain seedsb $R/ref $C21 2 "SEEDS1700B=44 45" -- e2
+  has $R/log/seedsb.out "seedsb: SEEDS1700B outside 44 42 43 is refused before any work" "CHAIN_FAIL SEEDS1700B is one to three of 44 42 43 with blanks between, not '44 45'\$"
+  hasnot $R/log/seedsb.out "seedsb: no job is named" "DRY e2 on"
   chain label $R/ref $D30 1 LABEL1700S=fl1700s-stock -- s1
   has $R/log/label.out "label: LABEL1700S ends in -blocks" "LABEL1700S is fl1700<letter>-blocks, not 'fl1700s-stock'" "CHAIN_FAIL stage s1 on $D30\$"
   if git -C "$G" cat-file -e "$BK^{commit}" 2> /dev/null && ! git -C "$G" grep -q MINIMAX_H3_SDPA_LOFI_FORWARDS $BK -- $FL 2> /dev/null; then
@@ -293,7 +340,7 @@ if [ $m = clips ]; then
   echo "T1700 keys {$line, \"arm\": \"${T1700_ARM:-}\", \"build\": $(q T1700_BUILD)}"
   blk=; made=0; all=0; declare -A cnt=()
   for k in ${T1205_PLAN//,/ }; do
-    case $k in b[A-D]) l=${k#b}; l=${l,,}; cnt[$l]=$((${cnt[$l]:-0} + 1)); blk=$l${cnt[$l]}-; continue ;; esac
+    case $k in b[A-F]) l=${k#b}; l=${l,,}; cnt[$l]=$((${cnt[$l]:-0} + 1)); blk=$l${cnt[$l]}-; continue ;; esac
     all=$((all + 1)); [ $made -lt ${DRY_CLIPS:-999} ] || continue
     c=$T1205_LABEL-$blk$k; made=$((made + 1))
     echo "T1205 clip $c: {}"; echo "T1700 sdpa $c arm=${T1700_ARM:-} ok=${DRY_SDPA:-True} steps=[] stages=[]"
@@ -415,11 +462,11 @@ for c in $CASES; do case $c in
      one O4 dry-o-lr23-lofi-56 $PC arm-o-last 3 "REFUSED: arm lr23-lofi-56, but the env file arm-o-last has .*nothing opened" "start dryO4"
      one O5 dry-o-stock $PC arm-o-odd 3 "REFUSED: the env file arm-o-odd has lines no arm of task 1700 may set: 'MINIMAX_H3_SDPA_PV_FIDELITY=LoFi'; nothing opened" "start dryO5" ;;
   P) tf arm-p $TREE stock -; tf arm-p-b $TREE blocks 5,6
-     one P1 dry-p-stock bA,$PC arm-p 2 "plan: a block token \(bA..bD\) is the blocks arm's alone" "start dryP1"
-     one P2 dry-p-stock $PC,bD arm-p 2 "plan: a block token \(bA..bD\) is the blocks arm's alone" "start dryP2"
+     one P1 dry-p-stock bA,$PC arm-p 2 "plan: a block token \(bA..bF\) is the blocks arm's alone" "start dryP1"
+     one P2 dry-p-stock $PC,bF arm-p 2 "plan: a block token \(bA..bF\) is the blocks arm's alone" "start dryP2"
      one P3 dry-p-blocks $PC arm-p-b 2 "plan of the blocks arm: it starts with a block token" "start dryP3"
-     one P4 dry-p-blocks bE,$PC arm-p-b 2 "plan: tokens of a-z, 0-9 and -, and the block tokens bA..bD" "start dryP4"
-     one P5 dry-p-lofi-first $PC arm-p 2 "label must end in -stock, -lofi-56, -lofi-last, -lr23, -lr23-lofi-56, -lr23-lofi-last or -blocks" "start dryP5"
+     one P4 dry-p-blocks bG,$PC arm-p-b 2 "plan: tokens of a-z, 0-9 and -, and the block tokens bA..bF" "start dryP4"
+     one P5 dry-p-lofi-first $PC arm-p 2 "label must end in -stock, -lofi-56, -lofi-456, -lofi-3456, -lofi-last, -lr23, -lr23-lofi-56, -lr23-lofi-last or -blocks" "start dryP5"
      BUD=571 one P6 dry-p-stock $PC arm-p 2 "budget 150..570 s, never more" "start dryP6" ;;
   Q) tf arm-q-lofi $NOKEY lofi-56 -; tf arm-q-b $NOKEY blocks 5,6; tf arm-q-stock $NOKEY stock -
      tf arm-q-force $NOSET lr23-lofi-56 -; tf arm-q-lr $NOSET lr23 -

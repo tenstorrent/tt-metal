@@ -1,14 +1,14 @@
 #!/bin/bash
 # Project host side, after a stage of chain1700.sh (from task 1686's post1686.sh): the records and the seconds tables
 # (sec1700.py), the same records as fasth3_ab.py's table, and the reconcile input of each pair. It judges nothing.
-#   BOX1700=<lane> post1700.sh <clip stage j1|j2|j3>
-#       the line in chain/<lane>/LABELS-<stage> (first name = the base, stage j1's stock)
+#   BOX1700=<lane> post1700.sh <clip stage j1|j2|j3|e1|e2>
+#       the line in chain/<lane>/LABELS-<stage> (first name = the base: stage j1's or e1's stock, e2's own stock)
 #       ->  $D/post/SEC-<stage>.txt, ab-<stage>.jsonl, AB-<stage>.txt, RECON-<stage>-<BASE>-<ARM>.{json,txt}
 #       j2, j3 (their base is another job's stock, so the table says MIXED jobs): also SEC-<stage>-own.txt, the
 #       stage's own labels alone (one job; the first of them is the base, e.g. lr23 for lr23-lofi-56)
 #   BOX1700=<lane> post1700.sh s1 [<label, default fl1700s-blocks>]
-#       the blocks label of chain/<lane>/BLOCKS-<label>: arms A B C D are the label's blocks (clip names <label>-a1-..)
-#       ->  $D/post/SEC-<label>.txt, ab-<label>.jsonl, AB-<label>.txt, RECON-<label>-A-<B|C|D>.{json,txt}
+#       the blocks label of chain/<lane>/BLOCKS-<label>: arms A to F are the label's blocks that have a clip (clip names <label>-a1-..)
+#       ->  $D/post/SEC-<label>.txt, ab-<label>.jsonl, AB-<label>.txt, RECON-<label>-A-<B..F>.{json,txt}
 # POST1700_NOFETCH=1: the records are read as they are on this host, nothing is fetched (no ssh; the dry test).
 set -uo pipefail
 st=${1:?stage}; H=$(cd "$(dirname "$0")" && pwd); P=/home/smarton/fasth3/tt-metal/tt-project
@@ -33,7 +33,9 @@ if [ $st = s1 ]; then
   [ -s $C/BLOCKS-$l ] || { echo "no $C/BLOCKS-$l: the blocks job of $l is not done"; exit 2; }
   fetch $l
   if [ -s $D/out/$l/results.jsonl ]; then
-    table $l A=$l/$l-a B=$l/$l-b C=$l/$l-c D=$l/$l-d
+    args="A=$l/$l-a"   # block A is the base; of B to F the letters that have a clip record (A C E F and A B C D both work)
+    for x in b c d e f; do grep -qE "\"$l-$x[0-9]+-" $D/out/$l/results.jsonl && args="$args ${x^^}=$l/$l-$x"; done
+    table $l $args
   else
     echo "the blocks label $l has no record on this host: no seconds table" > $D/post/SEC-$l.txt; psay "sec $l: no record"
   fi

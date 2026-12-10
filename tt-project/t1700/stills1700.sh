@@ -2,7 +2,7 @@
 # stills of the look videos for the by-eye read (frames 8 24 60 120 180 235 of the page video; 120 and 235 of absdiff)
 set -u
 cd /home/smarton/fasth3/data/t1700/post || exit 1
-for pair in fl1700a-lofi-56-vs-fl1700a-stock fl1700b-lr23-vs-fl1700a-stock fl1700b-lr23-lofi-56-vs-fl1700a-stock; do
+for pair in fl1700a-lofi-456-vs-fl1700a-stock fl1700a-lofi-3456-vs-fl1700a-stock; do
   d=$pair/look; mkdir -p $d/stills
   for s in 44 42 43; do
     for n in 8 24 60 120 180 235; do

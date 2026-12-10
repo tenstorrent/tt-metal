@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Task 1700: put the background-stability rows of arms B, C and D against stock on the sheet of task 990,
-and write the same rows as text into the look folder (rows/BACKGROUND.txt).
+"""Task 1700: the background-stability rows of arms E and F against stock, as text in the look folder
+(rows/BACKGROUND.txt), and below them the rows of the second scene (a data read that decides nothing).
 
-  bgsheet1700.py            adds or replaces the marked section before "5. The measure" of the sheet
-  bgsheet1700.py --remove   takes the section and its pictures out again
+  bgsheet1700.py            writes the text file alone: the shared sheet of task 990 and its folder are not touched
+  bgsheet1700.py --sheet    also adds or replaces the marked section before "5. The measure" of the shared sheet
+                            (first scene only) and copies its pictures into the sheet's img/
+  bgsheet1700.py --remove   takes the section and its pictures out of the shared sheet again
 
 After task 1280's bgsheet1280.py: one marked section, the sheet written beside itself and renamed over, a copy of
 the sheet kept before the first change. Rows: post/<pair>/bg/*.jsonl of the picture chain (tool of the sheet's TOOL).
@@ -14,14 +16,20 @@ D = pathlib.Path("/home/smarton/fasth3/data/t1700")
 S = pathlib.Path("/home/smarton/fasth3/private/background-stability")
 SHEET = S / "index.html"
 KEEP = pathlib.Path("/home/smarton/fasth3/private/flash-cuts/t1700/bg-sheet-before-t1700.html")
-LOOK = pathlib.Path("/home/smarton/fasth3/private/flash-look-1210/rows/BACKGROUND.txt")
+LOOK = pathlib.Path("/home/smarton/fasth3/private/flash-look-1210b/rows/BACKGROUND.txt")
 B, E = "<!-- t1700 begin -->", "<!-- t1700 end -->"
 ANCHOR = "<h2>5. The measure</h2>"
 BASE, CASE, FX, SEEDS = "fl1700a-stock", "mos-n243-f6-t", "mos-n243-fx-t", (44, 42, 43)
 ARMS = (
-    ("B", "fl1700b-lr23", "first forward at two-thirds size"),
-    ("C", "fl1700a-lofi-56", "LoFi attention multiplies on forwards 5 and 6"),
-    ("D", "fl1700b-lr23-lofi-56", "both: first forward at two-thirds size and LoFi on forwards 5 and 6"),
+    ("E", "fl1700a-lofi-456", "LoFi attention on forwards 4 to 6"),
+    ("F", "fl1700a-lofi-3456", "LoFi attention on forwards 3 to 6"),
+)
+# the second scene (chain stage e2): a data read, decides nothing; seeds 44 and 42 when the job made them
+BASE2, FX2, SEEDS2 = "fl1700d-stock", "sc1s-n243-fx-t", (44, 42)  # case sc1s-n243-f6-t
+ARMS2 = (
+    ("C", "fl1700d-lofi-56", "LoFi attention on forwards 5 and 6"),
+    ("E", "fl1700d-lofi-456", "LoFi attention on forwards 4 to 6"),
+    ("F", "fl1700d-lofi-3456", "LoFi attention on forwards 3 to 6"),
 )
 LINE = 1.10  # the task's line, written before the renders (RULE.md): ratio_own at most 1.10 on each seed
 
@@ -59,6 +67,60 @@ def rows(lab):
     return out
 
 
+def scene2():
+    """The second scene's rows as text lines. A row that is not there reads `no row`; nothing here is an error."""
+    got = {}
+    for a, lab, _ in ARMS2:
+        for s in SEEDS2:
+            try:
+                p = D / "post" / f"{lab}-vs-{BASE2}" / "bg" / f"{FX2}-s{s}.jsonl"
+                r = json.loads(p.read_text().splitlines()[0])
+                d, o = r["dense"], r["arm"]
+                cd, ca = d["cam_px"], o["own"]["cam_px"]
+                got[a, s] = dict(
+                    counts=min(cd, ca) >= 0.5 and max(cd, ca) <= 3 * min(cd, ca),
+                    ro=r["ratio_own"],
+                    ds=d["swim_mean"],
+                    dst=d["static_frac"],
+                    ast=o["static_frac"],
+                )
+            except (OSError, ValueError, IndexError, KeyError, TypeError):
+                got[a, s] = None
+    stock = []  # stock's swim per seed (the same clip in every pair: the first pair that has the row)
+    for s in SEEDS2:
+        have = [got[a, s]["ds"] for a, _, _ in ARMS2 if got[a, s]]
+        stock += have[:1]
+    spread = statistics.stdev(stock) / statistics.mean(stock) if len(stock) >= 2 and statistics.mean(stock) else None
+    t = [
+        "Second scene (sc1: slow sideways tracking shot along a brick wall), a data read, decides nothing.",
+        f"Pairs against {BASE2}, case sc1s-n243-f6-t, seeds 44 and 42 where the job made them. ratio_own = arm swim /",
+        "stock swim, each clip in its own mask; still share = static share; sheet word = the sheet's rule as above"
+        + (
+            f" (2 x {spread:.2f} here)."
+            if spread is not None
+            else ": stock's seed-to-seed spread needs two seeds, so the word rests on the kept still share alone."
+        ),
+        "",
+    ]
+    for a, lab, what in ARMS2:
+        t.append(f"Arm {a}: {what} ({lab})")
+        t.append(f"  {'seed':5} {'ratio_own':9} {'still share stock / arm':22} sheet word")
+        for s in SEEDS2:
+            r = got[a, s]
+            if not r:
+                t.append(f"  {s:<5} no row")
+                continue
+            kept = r["ast"] / r["dst"] if r["dst"] else 0.0
+            sheet_out = r["counts"] and (
+                (spread is not None and r["ro"] - 1 > 2 * spread) or (r["dst"] >= 0.15 and kept < 0.7)
+            )
+            t.append(
+                f"  {s:<5} {r['ro']:<9.3f} {r['dst']:.3f} / {r['ast']:.3f}          {'outside' if sheet_out else 'inside'}"
+            )
+        t.append("")
+    return t
+
+
 def remove():
     s = SHEET.read_text()
     if B in s:
@@ -76,31 +138,31 @@ def remove():
 def main():
     if "--remove" in sys.argv:
         return remove()
+    sheet = "--sheet" in sys.argv  # without it nothing outside the look folder is written
     allr = {lab: rows(lab) for _, lab, _ in ARMS}
     stock = [r["ds"] for r in allr[ARMS[0][1]]]
     spread = statistics.stdev(stock) / statistics.mean(stock)
     h = [
         B,
-        "<h2 id='t1700-flash-10s-text-four-arms'>Added row: Flash 10 s text, first forward at two-thirds size (B), "
-        "LoFi on forwards 5 and 6 (C) and both (D), each against stock</h2>",
-        "<p>Task 1700, yyz2-c21u08 jobs k1700j11-105056 and k1700j21-110735 (2026-12-10), tree ltx-rt d9649bb06011, "
+        "<h2 id='t1700-flash-10s-text-lofi-arms'>Added row: Flash 10 s text, LoFi attention on forwards 4 to 6 (E) "
+        "and on forwards 3 to 6 (F), each against stock</h2>",
+        "<p>Task 1700, yyz2-c21u08 (2026-12-10), tree ltx-rt d9649bb06011, "
         "HyperFlow Flash 10 s 1344x768 text clips of 6 forwards, 243 frames, seeds 44, 42 and 43, same noise per pair. "
         "Stock stands on the reference side (the sheet's dense column), the arm on the default side. Reading: the mp4 "
         "export (the tool's default reading). The clip is a sideways tracking shot (camera 8 to 19 px a frame), so its "
         "static share is small and noisy (Limits, section 5). Two lines are read: the task's own, written before the "
         f"renders (ratio at most {LINE:.2f} on each seed), and the rule of this sheet (section 5: ratio - 1 at most twice "
         f"stock's seed-to-seed SD/mean, here 2 x {spread:.2f}; the arm keeps 0.7 or more of stock's static share where "
-        "stock's is 0.15 or more). B and D are other clips than stock from the same noise (frame PCC 0.14 to 0.37: "
-        "other shops, another framing), so their rows compare two scenes. Clip seconds are the pipeline call on "
+        "stock's is 0.15 or more). Clip seconds are the pipeline call on "
         "yyz2-c21u08 under unequal host load, not the speed row. Rows: <code>"
         + html.escape(str(D / "post"))
         + "/&lt;pair&gt;/bg</code>, look folder: "
-        "<code>/home/smarton/fasth3/private/flash-look-1210</code>.</p>",
+        "<code>/home/smarton/fasth3/private/flash-look-1210b</code>.</p>",
     ]
     t = [
-        "Background stability, arms B, C and D against arm A (stock), Flash 10 s text 1344x768, seeds 44, 42, 43",
-        "(FastH3 task 1700; tool and sheet: /home/smarton/fasth3/private/background-stability/, section 'Added row:",
-        "Flash 10 s text ...'). Tree ltx-rt d9649bb06011, yyz2-c21u08, the mp4 export read by the tool's default reading.",
+        "Background stability, arms E and F against arm A (stock), Flash 10 s text 1344x768, seeds 44, 42, 43",
+        "(FastH3 task 1700; tool and sheet: /home/smarton/fasth3/private/background-stability/).",
+        "Tree ltx-rt d9649bb06011, yyz2-c21u08, the mp4 export read by the tool's default reading.",
         "swim = px a frame of background motion that is not the camera's, each clip in its own still-background mask;",
         "ratio = arm swim / stock swim; static share = the part of the frame the tool counts as still background;",
         "kept = arm static share / stock static share.",
@@ -108,8 +170,7 @@ def main():
         f"counts when both cameras move 0.5 px a frame or more and within 3x; it is outside when ratio - 1 is over twice",
         f"stock's seed-to-seed SD/mean (2 x {spread:.2f} here) or when kept is under 0.70 (stock's share 0.15 or more).",
         "The clip is a sideways tracking shot (camera 8 to 19 px a frame): the sheet says the static share is noisy on",
-        "text clips with a fast camera. B and D are other clips than stock from the same noise, so their rows compare",
-        "two scenes.",
+        "text clips with a fast camera.",
         "",
     ]
     head = (
@@ -157,41 +218,40 @@ def main():
             )
             + "."
         )
-        if a == "C" and out:
-            v += (
-                " On the static share: task 1686's LoFi on forward 6 alone read the same on seed 44 (0.181 against 0.104,"
-                " kept 0.57). Both arms are stock's own clip but for the last forwards (luma PSNR 41 dB, frame PCC 0.999,"
-                " swim and camera equal to stock's), so this is read as the mask of a fast tracking shot moving on small"
-                " pixel changes; that reading is not checked, and the look at the pair of seed 44 decides it."
-            )
         h.append(f"</table><p>{html.escape(v)}</p>")
         t += [f"  {v}", ""]
         for s in SEEDS:
             for kind in ("mask", "swim"):
                 src = D / "post" / pair / "bgviz" / f"{FX}-s{s}.{kind}.jpg"
-                shutil.copyfile(src, S / "img" / f"{pair}.{FX}-s{s}.{kind}.jpg")
+                if sheet:
+                    shutil.copyfile(src, S / "img" / f"{pair}.{FX}-s{s}.{kind}.jpg")
             h.append(
                 f"<p>seed {s}: <img src='img/{pair}.{FX}-s{s}.mask.jpg' width=420> "
                 f"<img src='img/{pair}.{FX}-s{s}.swim.jpg' width=900></p>"
             )
     h.append(E)
     sec = "\n".join(h) + "\n"
-    s = SHEET.read_text()
-    if B in s:
-        s = s[: s.index(B)] + sec.rstrip("\n") + s[s.index(E) + len(E) :]
-    else:
-        if s.count(ANCHOR) != 1:
-            sys.exit("anchor not found once in the sheet")
-        KEEP.parent.mkdir(parents=True, exist_ok=True)
-        if not KEEP.exists():
-            shutil.copy2(SHEET, KEEP)
-        s = s.replace(ANCHOR, sec + ANCHOR)
-    tmp = SHEET.with_suffix(".html.t1700.tmp")
-    tmp.write_text(s)
-    os.replace(tmp, SHEET)
+    t += scene2()
+    said = "sheet: not touched (no --sheet)"
+    if sheet:
+        s = SHEET.read_text()
+        if B in s:
+            s = s[: s.index(B)] + sec.rstrip("\n") + s[s.index(E) + len(E) :]
+        else:
+            if s.count(ANCHOR) != 1:
+                sys.exit("anchor not found once in the sheet")
+            KEEP.parent.mkdir(parents=True, exist_ok=True)
+            if not KEEP.exists():
+                shutil.copy2(SHEET, KEEP)
+            s = s.replace(ANCHOR, sec + ANCHOR)
+        tmp = SHEET.with_suffix(".html.t1700.tmp")
+        tmp.write_text(s)
+        os.replace(tmp, SHEET)
+        said = f"sheet: section of {len(sec)} bytes; sheet now {len(s)} bytes"
+    LOOK.parent.mkdir(parents=True, exist_ok=True)
     LOOK.with_suffix(".txt.tmp").write_text("\n".join(t))
     os.replace(LOOK.with_suffix(".txt.tmp"), LOOK)
-    print(f"sheet: section of {len(sec)} bytes; sheet now {len(s)} bytes; {LOOK}")
+    print(f"{said}; {LOOK}")
 
 
 if __name__ == "__main__":

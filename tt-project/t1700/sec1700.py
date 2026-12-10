@@ -3,7 +3,8 @@ rows. From task 1686's sec1686.py; new here: each forward's own seconds (the rec
 each forward (dense, LoFi, low-res), and the tables of a blocks run (one process, the keys switched per block).
 Usage: python3 -I sec1700.py <root>/out <ARM>=<label>[/<clip prefix>] ... [--ab <file.jsonl>]
   clip stage: sec1700.py /home/smarton/fasth3/data/t1700/out B=fl1700a-stock LOFI56=fl1700a-lofi-56 --ab /tmp/a.jsonl
-  blocks run: sec1700.py <root>/out A=fl1700s-blocks/fl1700s-blocks-a B=fl1700s-blocks/fl1700s-blocks-b C=... D=...
+  blocks run: sec1700.py <root>/out A=fl1700s-blocks/fl1700s-blocks-a C=fl1700s-blocks/fl1700s-blocks-c E=... F=...
+  (block letters A to F; E and F are task 1700's LoFi lists 4,5,6 and 3,4,5,6, so their dense forwards are 1-3 and 1-2)
 The first arm named is the base. A clip is its arm's when its name is `<prefix>[<block ordinal>]-[w]<clip token>`.
 Which clips count (the steady clips); every clip left out is listed with its reason:
   clip stage: not a warm-up clip, and its job is not in <label>/ROWS-FAILED (job1700.sh: wrong keys, or a forward
@@ -36,6 +37,8 @@ BLOCK_KEYS = {
     "B": (None, "1", "2/3", None),
     "C": ("*", "0", None, None),
     "D": (None, "1", "2/3", "*"),
+    "E": ("4,5,6", "0", None, None),
+    "F": ("3,4,5,6", "0", None, None),
 }
 
 
@@ -180,7 +183,7 @@ def main(argv):
     for a in argv[1:]:
         name, lp = a.split("=")
         label, _, prefix = lp.partition("/")
-        arms.append((name, label, re.compile("^" + re.escape(prefix or label) + r"(\d+)?-w?(ex4s|mos)-")))
+        arms.append((name, label, re.compile("^" + re.escape(prefix or label) + r"(\d+)?-w?(ex4s|mos|sc1s)-")))
     base = arms[0][0]
     rows, notes = [], []
     for label in dict.fromkeys(l for _, l, _ in arms):

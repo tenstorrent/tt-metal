@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""VBench rows of the four arms of task 1700, from the `VB {json}` lines fasth3-score wrote (text only).
+"""VBench rows of the three arms of task 1700, from the `VB {json}` lines fasth3-score wrote (text only).
 
-  vbrows1700.py [<out file>]     default /home/smarton/fasth3/private/flash-look-1210/rows/VBENCH.txt
+  vbrows1700.py [<out file>]     default /home/smarton/fasth3/private/flash-look-1210b/rows/VBENCH.txt
 
 Per arm and seed: the five dimensions, the difference against stock (arm A) of the same seed, and the rule's VBench
 line (written before the renders): a seed misses when imaging quality is more than 0.004 lower or motion smoothness
@@ -12,14 +12,13 @@ import sys
 from pathlib import Path
 
 VB = Path("/home/smarton/fasth3/data/t1700/post/vb")
-OLD = Path("/home/smarton/fasth3/data/t1686/post/vb")  # task 1686 scored the same stock clips (byte for byte)
-OUT = Path(sys.argv[1] if len(sys.argv) > 1 else "/home/smarton/fasth3/private/flash-look-1210/rows/VBENCH.txt")
+OLD = Path("/home/smarton/fasth3/data/t1693/post/vb")  # task 1693 scored its stock clips (this task's must equal them)
+OUT = Path(sys.argv[1] if len(sys.argv) > 1 else "/home/smarton/fasth3/private/flash-look-1210b/rows/VBENCH.txt")
 SEEDS = (44, 42, 43)
 ARMS = [
     ("A", "fl1700a-stock", "stock"),
-    ("B", "fl1700b-lr23", "first forward at two-thirds size"),
-    ("C", "fl1700a-lofi-56", "LoFi on forwards 5 and 6"),
-    ("D", "fl1700b-lr23-lofi-56", "both"),
+    ("E", "fl1700a-lofi-456", "LoFi attention on forwards 4 to 6"),
+    ("F", "fl1700a-lofi-3456", "LoFi attention on forwards 3 to 6"),
 ]
 DIMS = [  # name in the VB line, column title, allowance below stock (None: reported only)
     ("imaging_quality", "imaging quality", 0.004),
@@ -49,14 +48,13 @@ def cell(v, sign=False):
 def main():
     got = {(a, s): scores(VB, lab, s) for a, lab, _ in ARMS for s in SEEDS}
     lines = [
-        "VBench rows: Flash 10 s text 1344x768, four arms, seeds 44, 42 and 43 (FastH3 task 1700, tree d9649bb06011)",
+        "VBench rows: Flash 10 s text 1344x768, three arms, seeds 44, 42 and 43 (FastH3 task 1700, tree d9649bb06011)",
         "",
         "Scored through fasth3-score on the Beanfield CPU host yyz2-c31u02, on the clips the picture jobs exported",
-        "(the `-raw.mp4` copy of each clip, as in task 1686). Higher is better in every column.",
+        "(the `-raw.mp4` copy of each clip, as in task 1693). Higher is better in every column.",
         "VBench line of the rule (written before the renders): a seed misses when imaging quality is more than 0.004",
         "lower, or motion smoothness more than 0.001 lower, than stock's of the same seed. The other columns are",
-        "reported with no allowance. B and D are other scenes than stock from the same noise, so their differences",
-        "also carry the change of scene.",
+        "reported with no allowance. A is stock, E is LoFi attention on forwards 4 to 6, F on forwards 3 to 6.",
         "",
         f"{'arm':4} {'seed':5} " + " ".join(f"{t:>20}" for _, t, _ in DIMS),
     ]
@@ -93,14 +91,14 @@ def main():
             "" if n == 3 else " (" + ", ".join(f"seed {s} {v}" for s, v in zip(SEEDS, res) if v != "holds") + ")"
         )
     lines += [""] + [f"Arm {a}: {v}." for a, v in verdicts.items()]
-    old = [(s, d, scores(OLD, "fl1686b-stock", s).get(d), got["A", s].get(d)) for s in SEEDS for d, _, _ in DIMS]
+    old = [(s, d, scores(OLD, "fl1693a-stock", s).get(d), got["A", s].get(d)) for s in SEEDS for d, _, _ in DIMS]
     both = [(s, d, x, y) for s, d, x, y in old if x is not None and y is not None]
     if both:
         worst = max(abs(x - y) for _, _, x, y in both)
         lines += [
             "",
-            f"Check of the scoring: stock's clips are byte for byte task 1686's stock clips; over {len(both)} scores the "
-            f"largest difference between this scoring and task 1686's is {worst:.4f}.",
+            f"Check of the scoring: where post/STOCK-EQ.txt says STOCK_EQUAL, stock's clips are task 1693's stock clips; over "
+            f"{len(both)} scores the largest difference between this scoring and task 1693's is {worst:.4f}.",
         ]
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text("\n".join(lines) + "\n")

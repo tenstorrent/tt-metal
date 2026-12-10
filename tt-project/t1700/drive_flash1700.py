@@ -8,6 +8,8 @@ its environment are not the arm's (None = unset):
   arm             MINIMAX_H3_SDPA_LOFI_FORWARDS  MINIMAX_H3_LOWRES_STEPS  MINIMAX_H3_LOWRES_SCALE  T1700_FORCE_LOFI
   stock           None                           0                        None                     None
   lofi-56         5,6                            0                        None                     None
+  lofi-456        4,5,6                          0                        None                     None
+  lofi-3456       3,4,5,6                        0                        None                     None
   lofi-last       6                              0                        None                     None
   lr23            None                           1                        2/3                      None
   lr23-lofi-56    None                           1                        2/3                      5,6
@@ -23,9 +25,10 @@ the pipeline's own call, a forward of the full-size stage after a low-res stage 
 steps; the low-res stage reports no canvas and 1 step) whose clip forward (stage step + 2) is in the list gets
 `transformer.set_sdpa_matmul_fidelity(ttnn.MathFidelity.LoFi)`. The pipeline sets the fidelity again on every
 forward, so nothing has to be undone.
-The `blocks` arm (seconds only, one process): plan tokens bA, bB, bC, bD start a block and set its keys in this
+The `blocks` arm (seconds only, one process): plan tokens bA to bF start a block and set its keys in this
 process's environment (the pipeline reads all of them per request): A stock; B LOWRES_STEPS=1 with SCALE=2/3;
-C the LoFi key = T1700_BLOCK_LOFI; D as B with the force list = T1700_BLOCK_LOFI. A clip of a block is named
+C the LoFi key = T1700_BLOCK_LOFI; D as B with the force list = T1700_BLOCK_LOFI; E the LoFi key = 4,5,6; F the LoFi
+key = 3,4,5,6 (E and F: low-res off, as A and C). A clip of a block is named
 <label>-<letter><n>-<token> (a1, b1, ..., a2: the n-th block of that letter), so one seed in two blocks is two
 clips. This arm keeps no frames/*.yuv, no sound file and no latent rows file: hashes, json, results.jsonl, mp4.
 Every clip record has: `arm`, the keys as read when it ran (`sdpa_lofi_forwards_env`, `lowres_env`, `force_lofi`),
@@ -129,6 +132,8 @@ LOFI_LISTS = ("5,6", "6")  # the lists of forwards an arm of this task may run a
 ARM_KEYS = {
     "stock": (None, "0", None, None),
     "lofi-56": ("5,6", "0", None, None),
+    "lofi-456": ("4,5,6", "0", None, None),
+    "lofi-3456": ("3,4,5,6", "0", None, None),
     "lofi-last": ("6", "0", None, None),
     "lr23": (None, "1", "2/3", None),
     "lr23-lofi-56": (None, "1", "2/3", "5,6"),
@@ -138,7 +143,7 @@ ARM_KEYS = {
 FORWARDS = 6  # every clip of this task: Flash at 6 forwards
 MODEL_OF = {"h": "hyperflow", "l": "lightx2v", None: "flash"}
 TOKEN = re.compile(r"(w)?(h|l)?(ex4|mo|sc1)s-n(107|124|243|362)-f(4|6|8)-(e|a|t)-s(42|43|44|45|46|47|48)")
-BLOCK_TOKEN = re.compile(r"b([A-D])")  # no clip token starts with b
+BLOCK_TOKEN = re.compile(r"b([A-F])")  # no clip token starts with b
 
 
 def lofi_list(text):
@@ -148,12 +153,15 @@ def lofi_list(text):
 
 def block_keys(letter, block_lofi):
     """The keys of one block of the `blocks` arm, in ARM_KEYS' order: A stock, B the first forward at two-thirds
-    size, C LoFi by the pipeline's own key, D both (LoFi there by the driver's hook)."""
+    size, C LoFi by the pipeline's own key, D both (LoFi there by the driver's hook), E the pipeline's key = 4,5,6,
+    F the pipeline's key = 3,4,5,6 (task 1700's arms lofi-456 and lofi-3456; they do not read `block_lofi`)."""
     return {
         "A": (None, "0", None, None),
         "B": (None, "1", "2/3", None),
         "C": (block_lofi, "0", None, None),
         "D": (None, "1", "2/3", block_lofi),
+        "E": ("4,5,6", "0", None, None),
+        "F": ("3,4,5,6", "0", None, None),
     }[letter]
 
 
@@ -187,8 +195,8 @@ def sdpa_ok(steps, stages, keys):
 
 def plan_clips(plan, label, flash_forwards):
     """One dict per plan token: a clip (scene, frame count, forwards, `e`, seed, joined by dashes; a leading `w` marks
-    its warm-up, a leading `h` the HyperFlow clip), a swap (swaph, swapf, ov32, ov64) or the start of a block (bA,
-    bB, bC, bD: swap = "block"). A clip after a block token carries the block's letter and its ordinal in its name."""
+    its warm-up, a leading `h` the HyperFlow clip), a swap (swaph, swapf, ov32, ov64) or the start of a block (bA
+    to bF: swap = "block"). A clip after a block token carries the block's letter and its ordinal in its name."""
     todo, arm, block, count, fresh = [], "", None, {}, False
     for tok in plan:
         if tok in ("ov32", "ov64"):  # t1633: the decode's tile overlap from here on; the clips after it carry the arm
@@ -254,7 +262,7 @@ def arm_refusal(arm, env, todo):
         if env.get(KEY_BLOCK) not in LOFI_LISTS:
             return f"arm blocks wants {KEY_BLOCK} = {' or '.join(LOFI_LISTS)}, the environment has {env.get(KEY_BLOCK)}"
         if any(c["block"] is None for c in clips):
-            return "arm blocks: a clip stands before the first block token (bA, bB, bC, bD)"
+            return "arm blocks: a clip stands before the first block token (bA to bF)"
     else:
         if env.get(KEY_BLOCK) is not None:
             return f"{KEY_BLOCK}={env.get(KEY_BLOCK)} is set: only the blocks arm reads it"

@@ -6,6 +6,7 @@
 #   <case>  ex4s-n243-f6-e (the default; cell fl10: 10 s first + last picture, hedgehog ex4) or
 #           mos-n243-f6-t (cell tx10: 10 s text only, scene mo; no start picture, so only flicker on each clip's own
 #           still area, pulse on the whole frame, held frames, frame mean luma, the background line). T1700_CASE works too.
+#           sc1s-n243-f6-t: the same text cell on the second scene (sc1), read as mos-n243-f6-t is.
 #   T1700_SEEDS  the seeds, one space between (default "44 42 43"; six: "44 42 43 46 47 48")
 #   T1700_ROOT   the data root (default /home/smarton/fasth3/data/t1700)
 #   T1700_TOOLS  set on the borrowed CPU host (rows1700.sh sets it): the folder the tools are staged in. Then nothing
@@ -14,7 +15,7 @@
 #                $T1700_PY, ffmpeg from $T1700_FFMPEG, 4 maths threads.
 #   T1700_SHOW_ROOT  the root named in the table's paths (rows1700.sh: this host's root, where the files are brought)
 # Changed against qual1634c.sh: the root, the seeds, the case as an argument, the tool paths on the borrowed host, the
-# labels drawn on the clips (by the label's ending: -stock, -lofi-56, -lofi-last, -lr23, -lr23-lofi-56,
+# labels drawn on the clips (by the label's ending: -stock, -lofi-56, -lofi-456, -lofi-3456, -lofi-last, -lr23, -lr23-lofi-56,
 # -lr23-lofi-last), the arm fields shown in the table's head (arm, the LoFi key, the low-res keys, the forwards the
 # driver's hook forced, build), a 'Seeds:' line and
 # a line in the table's head that its thresholds decide nothing in task 1700.
@@ -35,10 +36,10 @@
 # failed tool logs "FAILED <what>" and the script goes on (exit 1 at the end). Warm clips (w*) are never read. No VBench
 # here: fasth3-score. On blx04 run it through rows1700.sh (the tools then run on yyz2-c31u02), not by hand.
 set -u
-[ $# -ge 2 ] || { echo "usage: [T1700_SEEDS=\"44 42 43\"] qual1700.sh <ARM label> <BASE label> [ex4s-n243-f6-e|mos-n243-f6-t]   (a label, or <name>=<label>[/<clip prefix>]:<f4|f6|f8>)"; exit 2; }
+[ $# -ge 2 ] || { echo "usage: [T1700_SEEDS=\"44 42 43\"] qual1700.sh <ARM label> <BASE label> [ex4s-n243-f6-e|mos-n243-f6-t|sc1s-n243-f6-t]   (a label, or <name>=<label>[/<clip prefix>]:<f4|f6|f8>)"; exit 2; }
 CASE=${3:-${T1700_CASE:-ex4s-n243-f6-e}}
-[[ $CASE =~ ^(ex4s-(n243|n124|n362)-(f[468])-e|mos-(n243|n124|n362)-(f[468])-t)$ ]] || { echo "case: ex4s-n243-f6-e (fl10) or mos-n243-f6-t (tx10), not $CASE"; exit 2; }
-SCN=${CASE%%-*}; KIND=${CASE##*-}; N=${BASH_REMATCH[2]}${BASH_REMATCH[4]}; CF=${BASH_REMATCH[3]}${BASH_REMATCH[5]}
+[[ $CASE =~ ^(ex4s-(n243|n124|n362)-(f[468])-e|(mos|sc1s)-(n243|n124|n362)-(f[468])-t)$ ]] || { echo "case: ex4s-n243-f6-e (fl10), mos-n243-f6-t or sc1s-n243-f6-t (tx10), not $CASE"; exit 2; }
+SCN=${CASE%%-*}; KIND=${CASE##*-}; N=${BASH_REMATCH[2]}${BASH_REMATCH[5]}; CF=${BASH_REMATCH[3]}${BASH_REMATCH[6]}
 H=$(cd "$(dirname "$0")" && pwd)
 SEEDS=${T1700_SEEDS:-44 42 43}
 [[ $SEEDS =~ ^[0-9]+(\ [0-9]+)*$ ]] || { echo "T1700_SEEDS: seeds with one space between, not '$SEEDS'"; exit 2; }
@@ -53,6 +54,7 @@ txtof() {   # the label drawn on an arm's clip
     case $1 in
         *-lr23-lofi-56) echo "two-thirds first forward and LoFi on forwards 5 and 6" ;;
         *-lr23-lofi-last) echo "two-thirds first forward and LoFi on forward 6" ;;
+        *-lofi-3456) echo "LoFi attention on forwards 3 to 6" ;; *-lofi-456) echo "LoFi attention on forwards 4 to 6" ;;
         *-lofi-56) echo "LoFi attention on forwards 5 and 6" ;; *-lofi-last) echo "LoFi attention on forward 6" ;;
         *-lr23) echo "first forward at two-thirds size" ;; *-stock) echo "stock" ;; *) echo "$1" ;;
     esac
@@ -211,7 +213,7 @@ for s in $SEEDS; do
                 so bands "$R/bands/$n-raw.txt" env MARGIN=16 "${CPU[@]}" "$PY" -I "$CHAT/bands.py" "$PIC" "$c"
                 so dark "$R/dark/$n-raw.txt" env T1419=1 "${CPU[@]}" "$PY" -I "$CHAT/dark.py" "$PIC" "$c"
                 so sway "$R/sway/$n-raw.txt" "${CPU[@]}" "$PY" -I "$T/t1577/sway.py" "$c" ;;
-            mos-*)   # tx10: the pulse on the whole frame, held frames, the frame mean luma (dark.py's mean Y line; the picture it is given is not read)
+            mos-*|sc1s-*)   # tx10: the pulse on the whole frame, held frames, the frame mean luma (dark.py's mean Y line; the picture it is given is not read)
                 fo pulsew "$R/pulsew/$n.json" "${CPU[@]}" "$PY" -I "$H/pulse1634c.py" "$(dirname "$PULSE")" @TMP@ "$c"
                 so cadence "$R/cadence/$n-raw.txt" env T1419=1 "${CPU[@]}" "$PY" -I "$CHAT/cadence.py" "$c"
                 so dark "$R/dark/$n-raw.txt" env T1419=1 "${CPU[@]}" "$PY" -I "$CHAT/dark.py" "$PIC" "$c" ;;
@@ -254,7 +256,7 @@ done
 QSPL=$SPL QDNL=$DNL QSEEDS="$SEEDS" QSHOW="$SHOW/post/$SP-vs-$DN" "${CPU[@]}" "$PY" -I - "$R" "$SP" "$DN" "$N" "$F" "$SCN-$N-$F-$KIND" > "$R/tmp/QUAL.txt" 2>> "$R/log/table.err" <<'EOF' && mv "$R/tmp/QUAL.txt" "$TAB" || { qual_log "FAILED table"; fail=1; }
 import glob, json, os, re, sys, time
 R, SP, DN, N, F, REQ = sys.argv[1:7]
-TEXT = REQ.startswith("mos")   # the tx10 cell: text only, no start picture
+TEXT = REQ.startswith(("mos", "sc1s"))   # the tx10 cell: text only, no start picture
 SEEDS = tuple(os.environ.get("QSEEDS", "44 42 43").split())
 NS = len(SEEDS)
 SHOW = os.environ.get("QSHOW") or R   # the folder the paths in the table name
@@ -525,7 +527,7 @@ print("(MISS = any seed breaks it; OPEN = too few seeds measured to say) and its
 print("n/a = not computed, the reason at the end of its row ('pair not measured' = the case is missing in an arm or its first pass failed: the log).")
 print("First-pass rows decide nothing. The crops and difference videos are opened first.")
 print(f"Tool outputs and log: {SHOW}/ (log/qual.log)\n")
-REQS = [(REQ, "TEXT REQUEST (scene mo, text only, no start picture, 10 s)" if TEXT else "STREAM REQUEST (hedgehog ex4, first + last picture, 10 s)")]
+REQS = [(REQ, f"TEXT REQUEST (scene {REQ.split('-')[0][:-1]}, text only, no start picture, 10 s)" if TEXT else "STREAM REQUEST (hedgehog ex4, first + last picture, 10 s)")]
 for req, title in REQS:
     print(f"== {title}: {req}-s{'/'.join(SEEDS)}")
     if not any(k.startswith(req + "-s") for k in FIRSTP):
