@@ -39,11 +39,18 @@ WHBH_EXTENSION_TILE_DIMENSIONS = [(32, 16), (16, 16), (1, 32)]
 EXTENSION_POOL_TYPES = [ReducePool.Average]
 
 PERF_POOL_TYPES = CORE_POOL_TYPES + EXTENSION_POOL_TYPES
-PERF_MATH_FIDELITIES = [MathFidelity.LoFi, MathFidelity.HiFi4]
+# Models run reduce SUM/AVG at HiFi2 and HiFi3 as well as LoFi and HiFi4, so every
+# fidelity phase count is measured.
+PERF_MATH_FIDELITIES = [
+    MathFidelity.LoFi,
+    MathFidelity.HiFi2,
+    MathFidelity.HiFi3,
+    MathFidelity.HiFi4,
+]
 
 # Scalar reduce runs the column and row passes back to back, so one config is
 # enough to track it; it is a separate test so it is not crossed with the matrix.
-# Both fidelities run on every arch so the scalar rows pair. On Quasar, HiFi4 goes
+# Every fidelity runs on every arch so the scalar rows pair. On Quasar, HiFi2-4 go
 # past the functional Float16_b LoFi cap on purpose: init drops the phases Float16_b
 # cannot use, so the pair shows what HiFi4 costs on WH/BH and not on Quasar.
 SCALAR_REPRESENTATIVE = dict(
@@ -77,7 +84,7 @@ def reduce_to_one_modes(reduce_dim, pool_type):
 
 
 def perf_math_fidelities(pool_type, valid_fidelities=None):
-    """GMPOOL (Max) ignores fidelity; LoFi and HiFi4 bracket the fidelity phase count.
+    """GMPOOL (Max) ignores fidelity; SUM/AVG run every fidelity phase count.
 
     ``valid_fidelities`` caps the result to what the format supports (Quasar passes
     ``get_valid_math_fidelities(formats)``). Wrap calls in a lambda inside ``parametrize``:
