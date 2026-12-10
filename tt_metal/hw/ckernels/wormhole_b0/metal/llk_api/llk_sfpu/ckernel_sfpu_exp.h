@@ -495,11 +495,11 @@ sfpi_inline sfpi::vFloat _sfpu_exp_(sfpi::vFloat val) {
     return val;
 }
 
-// SCALE_EN multiplies the input by exp_base_scale_factor, an fp32 bit pattern, before the exp. The fp32 path forwards
+// SCALE_EN multiplies the input by exp_base_scale_factor, a float32 bit pattern, before the exp. The fp32 path forwards
 // k_log2e, k_neg_ln2_hi and k_neg_ln2_lo to _sfpu_exp_fp32_accurate_ (float literals by default, or the EXP_FP32_*_LREG
 // slots); the bf16 path (_sfpu_exp_21f_bf16_) has its own constants and ignores them.
 template <bool SCALE_EN, bool is_fp32_dest_acc_en, typename K0 = float, typename K1 = float, typename K2 = float>
-sfpi_inline sfpi::vFloat _ckernel_sfpu_exp_accurate_(
+sfpi_inline sfpi::vFloat _ckernel_sfpu_exp_accurate_fp32_scale_(
     sfpi::vFloat val,
     const std::uint32_t exp_base_scale_factor,
     [[maybe_unused]] K0 k_log2e = EXP_FP32_LOG2E,
@@ -513,6 +513,26 @@ sfpi_inline sfpi::vFloat _ckernel_sfpu_exp_accurate_(
     } else {
         return _sfpu_exp_accurate_<false>(val);
     }
+}
+
+// SCALE_EN multiplies the input by exp_base_scale_factor, a bfloat16 bit pattern in the low 16 bits, before the exp.
+// _ckernel_sfpu_exp_accurate_ keeps its bfloat16 scale: kernels outside tt-metal (tt-blaze's SDPA and top-p
+// sampling, for example) call it directly with bfloat16 bits in a uint32_t. Reading those bits as float32 would
+// give a subnormal scale that flushes to zero, so they would silently compute exp(0) with no compile error. The
+// float32-scale form, which calculate_exponential (exp_tile, exp_scaled_tile) uses, has its own name:
+// _ckernel_sfpu_exp_accurate_fp32_scale_.
+template <bool SCALE_EN, bool is_fp32_dest_acc_en, typename K0 = float, typename K1 = float, typename K2 = float>
+sfpi_inline sfpi::vFloat _ckernel_sfpu_exp_accurate_(
+    sfpi::vFloat val,
+    const std::uint32_t exp_base_scale_factor,
+    K0 k_log2e = EXP_FP32_LOG2E,
+    K1 k_neg_ln2_hi = EXP_FP32_NEG_LN2_HI,
+    K2 k_neg_ln2_lo = EXP_FP32_NEG_LN2_LO) {
+    if constexpr (SCALE_EN) {
+        val = val * sfpi::sFloat16b(exp_base_scale_factor);
+    }
+    return _ckernel_sfpu_exp_accurate_fp32_scale_<false, is_fp32_dest_acc_en>(
+        val, p_sfpu::kCONST_1_FP32, k_log2e, k_neg_ln2_hi, k_neg_ln2_lo);
 }
 
 template <
@@ -531,7 +551,7 @@ void calculate_exponential(const std::uint32_t exp_base_scale_factor = p_sfpu::k
             // six SFPLOADIs per row.
             for (int d = 0; d < ITERATIONS; d++) {
                 sfpi::vFloat val = sfpi::dst_reg[0];
-                sfpi::dst_reg[0] = _ckernel_sfpu_exp_accurate_<SCALE_EN, is_fp32_dest_acc_en>(
+                sfpi::dst_reg[0] = _ckernel_sfpu_exp_accurate_fp32_scale_<SCALE_EN, is_fp32_dest_acc_en>(
                     val,
                     exp_base_scale_factor,
                     EXP_FP32_LOG2E_LREG,
