@@ -1,0 +1,57 @@
+VBench rows: TT Console's LightX2V clips beside Flash stock, 10 s text 1344x768, seeds 44, 42 and 43 (FastH3 task 1701)
+
+Label of the TT Console rows: another model (LightX2V), text only, same prompt and seeds.
+These are TT Console's delivered mp4s, not raw exports: the files as the service handed them out, scored as
+delivered with no re-encode and no resize. Fetched 07:37-07:38 EST on 2026-12-10 (the times of the three files in
+the chat run's folder flash-look, ttc-text-s44.mp4, ttc-text-s42.mp4 and ttc-text-s43.mp4).
+The Flash stock rows are arm A of VBENCH.txt in this folder, copied as they stand (task 1693; HyperFlow Flash,
+6 forwards, tree ltx-rt d9649bb06011). Same prompt (README.txt) and the same seed numbers, but the two models draw
+different pictures from them: no pair here is the same scene.
+
+Scoring: list vb-1701 through fasth3-score on the Beanfield CPU host yyz2-c31u02, with the dimensions of task
+1693's list vb-1693: three parts a clip (subject consistency + background consistency + imaging quality; motion
+smoothness; dynamic degree). Higher is better in every column.
+
+The two encodes (ffprobe; all are 1344x768, 243 frames, 24 fps, H.264, yuv420p, 10.125 s):
+  TT Console, as delivered and as scored:
+    H.264 High with B-frames (x264 core 163, crf 23, bframes=3, me=dia subme=1), no colour tags,
+    with AAC stereo audio 32 kHz at 192 kb/s, muxer Lavf58.76.100
+    seed 44: video 3.512 Mb/s, file 4,697,587 bytes
+    seed 42: video 3.583 Mb/s, file 4,788,405 bytes
+    seed 43: video 3.683 Mb/s, file 4,915,565 bytes
+  Flash stock, as scored (the `-raw.mp4` export of each clip's decoded frames, as VBENCH.txt says):
+    H.264 High, no B-frames (x264 core 163, crf 17, bframes=0, me=hex subme=2), tagged bt709 primaries and
+    transfer, smpte170m matrix, tv range, no audio, muxer Lavf58.76.100
+    seed 44: video 7.542 Mb/s, file 9,547,661 bytes
+    seed 42: video 7.594 Mb/s
+    seed 43: video 6.623 Mb/s
+  Flash stock, the clip of this folder (clips/A-stock-s44.mp4, the one on the page; not the file scored):
+    H.264 Constrained Baseline (x264 core 165, crf 20, no B-frames), no colour tags, video 7.769 Mb/s,
+    AAC stereo audio 32 kHz at 128 kb/s, file 10,002,530 bytes, muxer Lavf62.12.101
+So the TT Console rows come from a file at about half the video bit rate of the Flash file scored (crf 23 against
+crf 17), and with B-frames.
+
+seed side                                        imaging quality    motion smoothness     subject consist.  background consist.       dynamic degree
+44   TT Console LightX2V, delivered mp4                   0.6527               0.9851               0.8965               0.9176               1.0000
+44   Flash stock (arm A), raw export                      0.6986               0.9858               0.8515               0.9204               1.0000
+42   TT Console LightX2V, delivered mp4                   0.6526               0.9874               0.8648               0.9066               1.0000
+42   Flash stock (arm A), raw export                      0.6363               0.9870               0.8395               0.9130               1.0000
+43   TT Console LightX2V, delivered mp4                   0.6643               0.9881               0.8927               0.8845               1.0000
+43   Flash stock (arm A), raw export                      0.7395               0.9918               0.9169               0.9056               1.0000
+mean TT Console LightX2V, delivered mp4                   0.6565               0.9869               0.8847               0.9029               1.0000
+mean Flash stock (arm A), raw export                      0.6915               0.9882               0.8693               0.9130               1.0000
+
+TT Console minus Flash stock, same seed number (not the same scene; below 0 = TT Console lower):
+44                                                       -0.0459              -0.0007              +0.0450              -0.0028              +0.0000
+42                                                       +0.0163              +0.0004              +0.0253              -0.0064              +0.0000
+43                                                       -0.0752              -0.0037              -0.0242              -0.0211              +0.0000
+
+All 9 parts scored (3 clips x 3 parts); the list took 1691 s of wall time.
+
+Rows only: this table calls neither side better.
+What the two encodes alone could explain: a lower imaging quality on the TT Console side. That column scores each
+decoded frame, and a crf 23 file with B-frames carries more compression loss than a crf 17 file without; how much of
+a difference in it is the encode and how much the model was not measured here (it would take our raw export encoded
+with TT Console's settings and scored again). Smaller differences in motion smoothness and in the two consistency
+columns can come from the encode too, since B-frames change quality from frame to frame. Dynamic degree is read
+from optical flow over the whole clip and the encode should not move it.

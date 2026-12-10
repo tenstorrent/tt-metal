@@ -132,6 +132,12 @@ def main():
                       [f"{sums[d] / n[d]:.4f}" if n[d] == len(SEEDS) else "-" for d, _ in DIMS]))
     lines.append(line("mean", "Flash stock (arm A), raw export", stock.get("mean", ["-"] * 5)))
     lines.append("")
+    lines.append("TT Console minus Flash stock, same seed number (not the same scene; below 0 = TT Console lower):")
+    for seed in SEEDS:
+        sc, st = scores(seed)[0], stock.get(str(seed), [])
+        lines.append(line(seed, "", [f"{sc[d] - float(st[i]):+.4f}" if d in sc and i < len(st) else "-"
+                                     for i, (d, _) in enumerate(DIMS)]))
+    lines.append("")
     if gaps:
         lines.append("Not scored (the cell reads -):")
         for seed, d, p in gaps:
