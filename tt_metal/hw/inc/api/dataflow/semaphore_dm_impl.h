@@ -43,7 +43,7 @@ __attribute__((always_inline)) inline volatile tt_l1_ptr std::uint32_t* local_pt
 __attribute__((always_inline)) inline std::uint32_t load(std::uintptr_t l1_offset, SemScope scope) {
 #ifdef ARCH_QUASAR
     if (scope == SemScope::DM_LOCAL_CACHED) {
-        return __atomic_load_n(reinterpret_cast<std::uint32_t*>(l1_offset), __ATOMIC_RELAXED);
+        return __atomic_load_n(const_cast<std::uint32_t*>(local_ptr(l1_offset, scope)), __ATOMIC_RELAXED);
     }
 #endif
     invalidate_l1_cache();
@@ -82,7 +82,7 @@ __attribute__((always_inline)) inline void up(std::uintptr_t l1_offset, SemScope
     if (scope == SemScope::DM_LOCAL_CACHED) {
 #ifdef ARCH_QUASAR
         SYNC_SIGNAL("SYNC-SEM-SET", l1_offset);
-        __atomic_add_fetch(reinterpret_cast<std::uint32_t*>(l1_offset), value, __ATOMIC_SEQ_CST);
+        __atomic_add_fetch(const_cast<std::uint32_t*>(local_ptr(l1_offset, scope)), value, __ATOMIC_SEQ_CST);
 #else
         ASSERT(false);  // the host census never bakes DM_LOCAL_CACHED for this platform
 #endif
@@ -101,10 +101,11 @@ __attribute__((always_inline)) inline void down(std::uintptr_t l1_offset, SemSco
     WAYPOINT("NSDW");
     if (scope == SemScope::DM_LOCAL_CACHED) {
 #ifdef ARCH_QUASAR
-        auto* word = reinterpret_cast<std::uint32_t*>(l1_offset);
+        auto* word = const_cast<std::uint32_t*>(sem_addr);
         const auto sem_id = (l1_offset - MEM_SEM_CACHED_POOL_BASE) / MEM_SEM_CACHED_POOL_ROW;
-        auto* lock_word =
-            reinterpret_cast<std::uint32_t*>(MEM_SEM_CACHED_LOCK_BASE + sem_id * MEM_SEM_CACHED_LOCK_ROW);
+        // This CCE's own SRAM in its cached view, as for the pool row (0 except on an ethernet CCE1).
+        auto* lock_word = reinterpret_cast<std::uint32_t*>(
+            ETH_CCE_LOCAL_BASE + MEM_SEM_CACHED_LOCK_BASE + sem_id * MEM_SEM_CACHED_LOCK_ROW);
         SYNC_WAIT("SYNC-SEM-WAIT", l1_offset);
         for (;;) {
             while (__atomic_load_n(word, __ATOMIC_RELAXED) < value) {
