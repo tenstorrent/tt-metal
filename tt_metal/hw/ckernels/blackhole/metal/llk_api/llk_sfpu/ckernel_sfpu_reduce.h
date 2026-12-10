@@ -13,6 +13,7 @@
 #include "ckernel_instr_params.h"
 #include "llk_assert.h"
 #include "llk_defs.h"
+#include "sfpu/ckernel_sfpu_load_config.h"
 #include "llk_math_eltwise_unary_sfpu.h"
 #include "sfpi.h"
 
@@ -37,12 +38,13 @@ constexpr std::uint32_t AVG_SHIFT_MASK = 0xfff;  // Mask for shift instruction e
 constexpr std::uint32_t ROWS_PER_TILE = 64;
 constexpr std::uint32_t ROWS_PER_FACE = 16;
 
-// Tile-layout address tables for the manual column MAX/MIN reduce path (calculate_reduce_max_min_uint16).
+// Tile-layout address tables shared by both manual column MAX/MIN reduce paths
+// (calculate_reduce_max_min_uint16 and calculate_reduce_max_min_int32_col).
 // Hoisted to file scope alongside the other reduce kernels for consistency.
 //   COL_REDUCE_ODD_COLUMNS:    dest-word offset between the even- and odd-column halves of a face.
 //   COL_REDUCE_COLUMN_OFFSETS: even/odd column-half selector per face index (even, odd, even, odd).
 //   COL_REDUCE_FACE_ADDRS:     per-face load addresses for the two vertically adjacent face pairs.
-//   COL_REDUCE_FINAL_ADDRS:    top/bottom face dst indices used by the cross-face reduce.
+//   COL_REDUCE_FINAL_ADDRS:    top face dst indices, which the four result stores write to.
 constexpr std::uint32_t COL_REDUCE_ODD_COLUMNS = 2;
 constexpr std::uint32_t COL_REDUCE_COLUMN_OFFSETS[NUM_FACES] = {0, 2, 0, 2};  // even, odd, even, odd
 constexpr std::uint32_t COL_REDUCE_FACE_ADDRS[2][NUM_FACES] = {
@@ -477,6 +479,16 @@ inline void init_row_merge_masks() {
     TTI_SFPCONFIG(0, ROW_MERGE_MASK_BIT1, 0);
 }
 
+/**
+ * @brief Rewrite ROW_MERGE_MASK_ODD only, for the column path that borrows LREG13 for the UInt32 map.
+ *        LREG14 is never borrowed, so re-deriving it would be two wasted instructions per tile.
+ *        Clobbers LREG0.
+ */
+inline void restore_row_merge_mask_odd() {
+    TTI_SFPSHFT(ROW_MERGE_ODD_SHIFT, p_sfpu::LTILEID, p_sfpu::LREG0, SFPSHFT_MOD1_IMM_USE_VC);
+    TTI_SFPCONFIG(0, ROW_MERGE_MASK_ODD, 0);
+}
+
 // Programmable constant register holding 0x7FFFFFFF for the Int32 and UInt32 swap-order maps. Written by
 // init_reduce_max_min_int32_signed; LREG12 holds the UInt16 mask or the float AVG 1/32 only in other inits.
 constexpr std::uint32_t INT32_SWAP_ORDER_REG = p_sfpu::LREG12;
@@ -500,8 +512,11 @@ inline void int32_to_swap_order() {
  *
  * UInt32 needs bit 31 flipped before int32_to_swap_order. The two XORs fold into one conditional XOR with
  * 0x7FFFFFFF: flip bit 31 then XOR the lanes that became negative == complement every lane then XOR the
- * lanes now non-negative. One SFPNOT over the Int32 map, and no second constant register, which matters
- * because the column reduce has all of LREG0-7 spoken for.
+ * lanes now non-negative. One SFPNOT over the Int32 map, and no second constant register.
+ *
+ * The ROW path uses this: it runs the merged face-pair butterfly, whose column masks occupy LREG13 and
+ * LREG14, so no programmable constant is free for 0x80000000. The column path borrows LREG13 and takes
+ * uint32_swap_order_bit31 instead, which drops the SFPNOT.
  *
  * @note Unlike int32_to_swap_order this is not an involution; uint32_from_swap_order is its inverse.
  */
@@ -525,24 +540,62 @@ inline void uint32_from_swap_order() {
     TTI_SFPNOT(0, reg, reg, 0);
 }
 
+// Programmable constant register holding 0x80000000 for the 3-instruction UInt32 swap-order map
+// (uint32_swap_order_bit31). Adding 0x80000000 flips bit 31 and, through SFPIADD's condition-code mod, enables
+// the lanes the following XOR must complement -- the separate SFPNOT and SFPSETCC of uint32_to_swap_order
+// collapse into one instruction.
+//
+// Only the manual column path can use it. LREG13 normally holds the merged row butterfly's odd-column mask
+// (ROW_MERGE_MASK_ODD), and the Int32/UInt32 ROW reduce runs that butterfly (run_row_tiles ->
+// perform_reduce_row_face_pair -> row_merge_select), so LREG12/13/14 are all live there. The column reduce
+// never calls row_merge_select, so it borrows LREG13 and restores the masks before it returns.
+constexpr std::uint32_t UINT32_SWAP_ORDER_REG = p_sfpu::LREG13;
+constexpr std::uint32_t UINT32_SWAP_ORDER_BIT31 = 0x80000000;
+
+/**
+ * @brief The UInt32 swap-order map in 3 instructions, using UINT32_SWAP_ORDER_REG. @p inverse enables the lanes
+ *        whose result is non-negative instead, i.e. those whose mapped bit 31 was set, which undoes the map.
+ */
+template <std::uint32_t reg, bool inverse>
+inline void uint32_swap_order_bit31() {
+    TTI_SFPIADD(
+        0,
+        UINT32_SWAP_ORDER_REG,
+        reg,
+        sfpi::SFPIADD_MOD1_ARG_LREG_DST | (inverse ? sfpi::SFPIADD_MOD1_CC_GTE0 : sfpi::SFPIADD_MOD1_CC_LT0));
+    TTI_SFPXOR(0, INT32_SWAP_ORDER_REG, reg, 0);
+    TTI_SFPENCC(0, 0, 0, 0);
+}
+
 /**
  * @brief Map one operand in @p reg into SFPSWAP(VEC_MIN_MAX) order and back, as UInt32 when @p flip_sign
  *        is set and two's-complement Int32 otherwise. The MAX/MIN reduces run one kernel for both formats,
  *        differing only in which pair they pick.
+ * @tparam bit31_in_lreg UInt32 only: take the 3-instruction map (uint32_swap_order_bit31), which requires
+ *         UINT32_SWAP_ORDER_REG (LREG13) to hold 0x80000000. Only the column path can promise that; the
+ *         row path leaves it false and keeps the 4-instruction map.
  */
-template <std::uint32_t reg, bool flip_sign>
+template <std::uint32_t reg, bool flip_sign, bool bit31_in_lreg = false>
 inline void to_swap_order() {
     if constexpr (flip_sign) {
-        uint32_to_swap_order<reg>();
+        if constexpr (bit31_in_lreg) {
+            uint32_swap_order_bit31<reg, false /*inverse*/>();
+        } else {
+            uint32_to_swap_order<reg>();
+        }
     } else {
         int32_to_swap_order<reg>();
     }
 }
 
-template <std::uint32_t reg, bool flip_sign>
+template <std::uint32_t reg, bool flip_sign, bool bit31_in_lreg = false>
 inline void from_swap_order() {
     if constexpr (flip_sign) {
-        uint32_from_swap_order<reg>();
+        if constexpr (bit31_in_lreg) {
+            uint32_swap_order_bit31<reg, true /*inverse*/>();
+        } else {
+            uint32_from_swap_order<reg>();
+        }
     } else {
         int32_to_swap_order<reg>();
     }
@@ -1368,6 +1421,20 @@ inline void configure_addrmod_max_min(std::uint32_t num_cols) {
 // Init Reduce Kernels
 // ============================================================================
 
+// The SFPSWAP chain folding one row group's four registers into LREG4, and the replay slots it
+// occupies. Recorded by init_reduce_max_min_int32 (UInt16 in a 32-bit Dest, and every non-Int32
+// format under DISABLE_SFPLOADMACRO) and by init_reduce_max_min_int32_signed (Int32 / UInt32);
+// replayed by reduce_lower_face_to_partial for both. The body is format-agnostic: the operands
+// reach it already masked or already mapped into SFPSWAP order.
+constexpr std::uint32_t INT32_COL_SWAP_CHAIN_LEN = 3;
+constexpr std::uint32_t INT32_COL_SWAP_CHAIN_START = 0;
+
+inline void int32_col_swap_chain() {
+    TTI_SFPSWAP(0, p_sfpu::LREG7, p_sfpu::LREG6, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG6, p_sfpu::LREG5, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG5, p_sfpu::LREG4, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+}
+
 /**
  * @brief Initialization for SFPU reduce MAX/MIN kernel on 32x32 tile for Int32 format. Due to RTL bug INT32_2S_COMP
  * LOAD/STORE has no effect. Must cast to INT_SIGN_MAGN_TO_INT32_2S_COMP before swapping. Since CAST and SWAP are both
@@ -1377,16 +1444,14 @@ inline void configure_addrmod_max_min(std::uint32_t num_cols) {
  * (FP32, FP16B)
  * @tparam pool_type MAX or MIN; unused here. The direction is set on entry by the calculates
  *         (calculate_reduce_max_min_uint16, the row paths) and read by the recorded swaps at replay time.
+ * @note Records the shared chain through INT32_COL_SWAP_CHAIN_START/LEN, the same slots
+ *       reduce_lower_face_to_partial replays, so the two cannot drift apart.
  */
 template <InstrModLoadStore INSTRUCTION_MODE, PoolType pool_type>
 inline void init_reduce_max_min_int32() {
     _init_sfpu_config_reg();
 
-    load_replay_buf(0, 3, [] {
-        TTI_SFPSWAP(0, p_sfpu::LREG7, p_sfpu::LREG6, 1);
-        TTI_SFPSWAP(0, p_sfpu::LREG6, p_sfpu::LREG5, 1);
-        TTI_SFPSWAP(0, p_sfpu::LREG5, p_sfpu::LREG4, 1);
-    });
+    load_replay_buf(INT32_COL_SWAP_CHAIN_START, INT32_COL_SWAP_CHAIN_LEN, [] { int32_col_swap_chain(); });
 }
 
 /**
@@ -1531,73 +1596,196 @@ inline void load_col_operand() {
 }
 
 /**
- * @brief Reduce one face's 16 rows to four per-row-position partials, left in @p partial_reg.
+ * @brief The column register of the manual column MAX/MIN paths for face pair @p j (faces 0/2 or 1/3) and its
+ *        even or @p odd columns. It collects that pair's partial (reduce_upper_face_in_place,
+ *        fold_lower_face_partial), and row 0 of the same register holds the stored result after
+ *        emit_manual_col_reduce.
  */
-template <std::uint32_t base, std::uint32_t partial_reg, InstrModLoadStore INSTRUCTION_MODE, bool clear_high_bits>
-inline void reduce_uint16_col_face_to_partial() {
-    // Straight into LREG4-7, where the recorded swap buffer reduces them.
+constexpr std::uint32_t manual_col_lreg(std::uint32_t j, std::uint32_t odd) { return p_sfpu::LREG0 + 2 * j + odd; }
+
+/**
+ * @brief Reduce the upper face of a face pair's columns straight into its column register @p lreg: load the 4
+ *        row groups into LREG lreg..lreg+3, map them when @p map_order is set, and run the 3-swap chain inline
+ *        down to @p lreg. No LREG4-7 pass and no SFPMOV.
+ *
+ * @note The column registers must be filled in register order, LREG0 first, so that lreg+1..lreg+3 are still
+ *       free when the face owning @p lreg is reduced.
+ */
+template <
+    std::uint32_t lreg,
+    std::uint32_t base,
+    InstrModLoadStore INSTRUCTION_MODE,
+    bool clear_high_bits,
+    bool map_order,
+    bool flip_sign,
+    bool bit31_in_lreg>
+inline void reduce_upper_face_in_place() {
+    static_assert(lreg + 3 <= p_sfpu::LREG7, "the upper face needs 4 consecutive LREGs");
+    load_col_operand<lreg + 0, INSTRUCTION_MODE, clear_high_bits, base>();
+    load_col_operand<lreg + 1, INSTRUCTION_MODE, clear_high_bits, base + ROWS_PER_LOAD>();
+    load_col_operand<lreg + 2, INSTRUCTION_MODE, clear_high_bits, base + 2 * ROWS_PER_LOAD>();
+    load_col_operand<lreg + 3, INSTRUCTION_MODE, clear_high_bits, base + 3 * ROWS_PER_LOAD>();
+    if constexpr (map_order) {
+        // All four loads are issued before the first map, so every SFPSETCC sits four instructions behind
+        // the SFPLOAD it reads.
+        to_swap_order<lreg + 0, flip_sign, bit31_in_lreg>();
+        to_swap_order<lreg + 1, flip_sign, bit31_in_lreg>();
+        to_swap_order<lreg + 2, flip_sign, bit31_in_lreg>();
+        to_swap_order<lreg + 3, flip_sign, bit31_in_lreg>();
+    }
+    TTI_SFPSWAP(0, lreg + 3, lreg + 2, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+    TTI_SFPSWAP(0, lreg + 2, lreg + 1, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+    TTI_SFPSWAP(0, lreg + 1, lreg + 0, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+}
+
+/**
+ * @brief Reduce a lower face into LREG4 through the recorded 3-swap chain: load the 4 row groups into LREG4-7,
+ *        map them when @p map_order is set, then replay the chain.
+ */
+template <
+    std::uint32_t base,
+    InstrModLoadStore INSTRUCTION_MODE,
+    bool clear_high_bits,
+    bool map_order,
+    bool flip_sign,
+    bool bit31_in_lreg>
+inline void reduce_lower_face_to_partial() {
     load_col_operand<p_sfpu::LREG4, INSTRUCTION_MODE, clear_high_bits, base>();
     load_col_operand<p_sfpu::LREG5, INSTRUCTION_MODE, clear_high_bits, base + ROWS_PER_LOAD>();
     load_col_operand<p_sfpu::LREG6, INSTRUCTION_MODE, clear_high_bits, base + 2 * ROWS_PER_LOAD>();
     load_col_operand<p_sfpu::LREG7, INSTRUCTION_MODE, clear_high_bits, base + 3 * ROWS_PER_LOAD>();
-    TTI_REPLAY(0, 3, 0, 0);  // compare-and-swap reduce LREG4-7 -> LREG4
-    TTI_SFPMOV(0, p_sfpu::LREG4, partial_reg, 0);
+    if constexpr (map_order) {
+        to_swap_order<p_sfpu::LREG4, flip_sign, bit31_in_lreg>();
+        to_swap_order<p_sfpu::LREG5, flip_sign, bit31_in_lreg>();
+        to_swap_order<p_sfpu::LREG6, flip_sign, bit31_in_lreg>();
+        to_swap_order<p_sfpu::LREG7, flip_sign, bit31_in_lreg>();
+    }
+    TTI_REPLAY(INT32_COL_SWAP_CHAIN_START, INT32_COL_SWAP_CHAIN_LEN, 0, 0);  // LREG4-7 -> LREG4
 }
 
 /**
- * @brief One of the two vertically adjacent face pairs of calculate_reduce_max_min_uint16.
- *
- * @tparam J 0 for faces 0 and 2, 1 for faces 1 and 3.
+ * @brief Fold the lower-face partial the recorded chain left in LREG4 into its column register @p lreg (the
+ *        upper face of the same columns) with one SFPSWAP, which keeps the result in its VD like the chain.
  */
-template <std::uint32_t J, InstrModLoadStore INSTRUCTION_MODE, bool clear_high_bits, std::uint32_t STORE_MODE>
-inline void reduce_max_min_uint16_col_face_pair() {
-    // Where each per-face partial (left in LREG4 by the fold) is parked so it survives the remaining face
-    // loads, which clobber LREG4-7. The order matches the LREG0-3 layout the transpose expects.
-    constexpr std::uint32_t PARTIAL_LREG[NUM_FACES] = {p_sfpu::LREG0, p_sfpu::LREG2, p_sfpu::LREG1, p_sfpu::LREG3};
-    constexpr std::uint32_t TOP_FACE_ADDR = COL_REDUCE_FINAL_ADDRS[J][0];  // face 0 & 1 row-0 dst index
+template <std::uint32_t lreg>
+inline void fold_lower_face_partial() {
+    TTI_SFPSWAP(0, p_sfpu::LREG4, lreg, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+}
 
-    // Reduce each of the four vertically adjacent faces (f0,f2 then f1,f3) within itself.
-    reduce_uint16_col_face_to_partial<
-        COL_REDUCE_FACE_ADDRS[J][0] + COL_REDUCE_COLUMN_OFFSETS[0],
-        PARTIAL_LREG[0],
-        INSTRUCTION_MODE,
-        clear_high_bits>();
-    reduce_uint16_col_face_to_partial<
-        COL_REDUCE_FACE_ADDRS[J][1] + COL_REDUCE_COLUMN_OFFSETS[1],
-        PARTIAL_LREG[1],
-        INSTRUCTION_MODE,
-        clear_high_bits>();
-    reduce_uint16_col_face_to_partial<
-        COL_REDUCE_FACE_ADDRS[J][2] + COL_REDUCE_COLUMN_OFFSETS[2],
-        PARTIAL_LREG[2],
-        INSTRUCTION_MODE,
-        clear_high_bits>();
-    reduce_uint16_col_face_to_partial<
-        COL_REDUCE_FACE_ADDRS[J][3] + COL_REDUCE_COLUMN_OFFSETS[3],
-        PARTIAL_LREG[3],
-        INSTRUCTION_MODE,
-        clear_high_bits>();
-
-    // Move the four partials (now in LREG0-3) into LREG4-7 for the transpose + cross-row reduction.
-    TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG4, 0);
-    TTI_SFPMOV(0, p_sfpu::LREG1, p_sfpu::LREG5, 0);
-    TTI_SFPMOV(0, p_sfpu::LREG2, p_sfpu::LREG6, 0);
-    TTI_SFPMOV(0, p_sfpu::LREG3, p_sfpu::LREG7, 0);
-
-    // Transpose so the 4 partial results of each column sit in one register, reduce, transpose back.
+/**
+ * @brief The cross-row reduce of the manual column MAX/MIN paths, once per tile, in place on LREG0-3.
+ *
+ * In: the four column partials (4 row groups each) in LREG0-3. SFPTRANSP transposes LREG0-3 on their own (and
+ * LREG4-7, dead here), so row group r of every partial lands in LREG r; the 3-swap chain reduces them into
+ * LREG0, and the second SFPTRANSP returns partial k's result to row 0 of LREG k. The swaps read the direction
+ * at issue time.
+ *
+ * @tparam map_order Undo the Int32 / UInt32 map once on LREG0, while it holds all four results.
+ */
+template <bool map_order, bool flip_sign, bool bit31_in_lreg>
+inline void emit_manual_col_reduce() {
     TTI_SFPTRANSP(0, 0, 0, 0);
-    TTI_REPLAY(0, 3, 0, 0);
+    TTI_SFPSWAP(0, p_sfpu::LREG3, p_sfpu::LREG2, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG2, p_sfpu::LREG1, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG1, p_sfpu::LREG0, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+    if constexpr (map_order) {
+        from_swap_order<p_sfpu::LREG0, flip_sign, bit31_in_lreg>();
+        // LREG1-3 become rows 1-3 of the stored rows, which a following reduce of the same tile reads (e.g.
+        // multidim ColRowCol), so they must not stay mapped: fill them with the results.
+        TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG1, 0);
+        TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG2, 0);
+        TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG3, 0);
+    }
     TTI_SFPTRANSP(0, 0, 0, 0);
+}
 
-    // Swap to combine the two vertically adjacent faces (even and odd columns).
-    TTI_SFPSWAP(0, p_sfpu::LREG7, p_sfpu::LREG6, 1);  // odd columns of face pair
-    TTI_SFPSWAP(0, p_sfpu::LREG5, p_sfpu::LREG4, 1);  // even columns of face pair
+/**
+ * @brief The four upper faces of a tile, each straight into its own column register, in register order.
+ */
+template <InstrModLoadStore INSTRUCTION_MODE, bool clear_high_bits, bool map_order, bool flip_sign, bool bit31_in_lreg>
+inline void reduce_upper_faces_in_place() {
+    reduce_upper_face_in_place<
+        manual_col_lreg(0, 0),
+        COL_REDUCE_FACE_ADDRS[0][0] + COL_REDUCE_COLUMN_OFFSETS[0],
+        INSTRUCTION_MODE,
+        clear_high_bits,
+        map_order,
+        flip_sign,
+        bit31_in_lreg>();
+    reduce_upper_face_in_place<
+        manual_col_lreg(0, 1),
+        COL_REDUCE_FACE_ADDRS[0][1] + COL_REDUCE_COLUMN_OFFSETS[1],
+        INSTRUCTION_MODE,
+        clear_high_bits,
+        map_order,
+        flip_sign,
+        bit31_in_lreg>();
+    reduce_upper_face_in_place<
+        manual_col_lreg(1, 0),
+        COL_REDUCE_FACE_ADDRS[1][0] + COL_REDUCE_COLUMN_OFFSETS[0],
+        INSTRUCTION_MODE,
+        clear_high_bits,
+        map_order,
+        flip_sign,
+        bit31_in_lreg>();
+    reduce_upper_face_in_place<
+        manual_col_lreg(1, 1),
+        COL_REDUCE_FACE_ADDRS[1][1] + COL_REDUCE_COLUMN_OFFSETS[1],
+        INSTRUCTION_MODE,
+        clear_high_bits,
+        map_order,
+        flip_sign,
+        bit31_in_lreg>();
+}
 
-    TTI_SFPMOV(0, p_sfpu::LREG4, p_sfpu::LREG0, 0);
-    TTI_SFPMOV(0, p_sfpu::LREG6, p_sfpu::LREG1, 0);
+/**
+ * @brief The four lower faces of a tile, each folded into the column register of its own columns.
+ */
+template <InstrModLoadStore INSTRUCTION_MODE, bool clear_high_bits, bool map_order, bool flip_sign, bool bit31_in_lreg>
+inline void fold_lower_faces() {
+    reduce_lower_face_to_partial<
+        COL_REDUCE_FACE_ADDRS[0][2] + COL_REDUCE_COLUMN_OFFSETS[2],
+        INSTRUCTION_MODE,
+        clear_high_bits,
+        map_order,
+        flip_sign,
+        bit31_in_lreg>();
+    fold_lower_face_partial<manual_col_lreg(0, 0)>();
+    reduce_lower_face_to_partial<
+        COL_REDUCE_FACE_ADDRS[0][3] + COL_REDUCE_COLUMN_OFFSETS[3],
+        INSTRUCTION_MODE,
+        clear_high_bits,
+        map_order,
+        flip_sign,
+        bit31_in_lreg>();
+    fold_lower_face_partial<manual_col_lreg(0, 1)>();
+    reduce_lower_face_to_partial<
+        COL_REDUCE_FACE_ADDRS[1][2] + COL_REDUCE_COLUMN_OFFSETS[2],
+        INSTRUCTION_MODE,
+        clear_high_bits,
+        map_order,
+        flip_sign,
+        bit31_in_lreg>();
+    fold_lower_face_partial<manual_col_lreg(1, 0)>();
+    reduce_lower_face_to_partial<
+        COL_REDUCE_FACE_ADDRS[1][3] + COL_REDUCE_COLUMN_OFFSETS[3],
+        INSTRUCTION_MODE,
+        clear_high_bits,
+        map_order,
+        flip_sign,
+        bit31_in_lreg>();
+    fold_lower_face_partial<manual_col_lreg(1, 1)>();
+}
 
-    TTI_SFPSTORE(p_sfpu::LREG0, STORE_MODE, ADDR_MOD_7, TOP_FACE_ADDR);
-    TTI_SFPSTORE(p_sfpu::LREG1, STORE_MODE, ADDR_MOD_7, TOP_FACE_ADDR + COL_REDUCE_ODD_COLUMNS);
+/**
+ * @brief Store the four column results a manual column MAX/MIN left in row 0 of LREG0-3.
+ */
+template <std::uint32_t STORE_MODE>
+inline void store_manual_col_results() {
+    TTI_SFPSTORE(manual_col_lreg(0, 0), STORE_MODE, ADDR_MOD_7, COL_REDUCE_FINAL_ADDRS[0][0]);
+    TTI_SFPSTORE(manual_col_lreg(0, 1), STORE_MODE, ADDR_MOD_7, COL_REDUCE_FINAL_ADDRS[0][0] + COL_REDUCE_ODD_COLUMNS);
+    TTI_SFPSTORE(manual_col_lreg(1, 0), STORE_MODE, ADDR_MOD_7, COL_REDUCE_FINAL_ADDRS[1][0]);
+    TTI_SFPSTORE(manual_col_lreg(1, 1), STORE_MODE, ADDR_MOD_7, COL_REDUCE_FINAL_ADDRS[1][0] + COL_REDUCE_ODD_COLUMNS);
 }
 
 /**
@@ -1610,11 +1798,11 @@ inline void reduce_max_min_uint16_col_face_pair() {
  * integer comparison and produces wrong minima/maxima for any non-constant input.
  *
  * Instead we use the same manual load/mask/swap structure as the Int32 path (which exists for the
- * analogous reason that CAST and SWAP cannot share a LOADMACRO). The sign-magnitude casts of the
+ * analogous reason that CAST and SWAP cannot share a LOADMACRO). The sign-magnitude maps of the
  * Int32 path are unnecessary here: masked UInt16 values are always non-negative, so a plain integer
- * SFPSWAP orders them correctly and the cast would be the identity. We therefore replace the casts
- * with plain moves (LREG0-3 -> LREG4-7) that feed the recorded swap buffer. Final, packer-visible
- * results are written with SFPSTORE mode 9 (SFPSTORE_MOD0_FMT_LO16) so the packer reads the low bits.
+ * SFPSWAP orders them correctly and the map would be the identity. This path therefore shares the
+ * same in-place helpers with map_order = false. Final, packer-visible results are written with
+ * SFPSTORE mode 9 (SFPSTORE_MOD0_FMT_LO16) so the packer reads the low bits.
  *
  * The reduction reuses init_reduce_max_min_int32()'s 3-swap replay buffer and swap-direction config.
  * Only a single 32x32 tile is processed per call (block height 1), matching the column-reduce driver
@@ -1648,8 +1836,26 @@ inline void calculate_reduce_max_min_uint16() {
     // MAX/MIN comes through here.
     set_manual_col_swap_direction<pool_type>();
 
-    reduce_max_min_uint16_col_face_pair<0, INSTRUCTION_MODE, clear_high_bits, STORE_MODE>();
-    reduce_max_min_uint16_col_face_pair<1, INSTRUCTION_MODE, clear_high_bits, STORE_MODE>();
+    // Reduce each face within itself; the max/min of its 16 rows is left in the top 4 rows, collected in its
+    // column register in LREG0-3 without a dest round-trip (a masked value stays masked through the swaps).
+    reduce_upper_faces_in_place<
+        INSTRUCTION_MODE,
+        clear_high_bits,
+        false /*map_order*/,
+        false /*flip_sign*/,
+        false /*bit31_in_lreg*/>();
+    fold_lower_faces<
+        INSTRUCTION_MODE,
+        clear_high_bits,
+        false /*map_order*/,
+        false /*flip_sign*/,
+        false /*bit31_in_lreg*/>();
+
+    // Reduce the 4 row groups of all four column partials at once, in place on LREG0-3: one cross-row reduce
+    // per tile, not one per face pair.
+    emit_manual_col_reduce<false /*map_order*/, false /*flip_sign*/, false /*bit31_in_lreg*/>();
+
+    store_manual_col_results<STORE_MODE>();
 }
 
 /**
@@ -1811,7 +2017,8 @@ inline void calculate_reduce_sum_avg(std::uint32_t block_ct_dim, std::uint32_t b
 // INT32) and order them correctly over the full Int32 range, INT32_MIN included, in one of two ways:
 //   - int32_to_swap_order (XOR 0x7FFFFFFF into negative lanes) makes a plain SFPSWAP match signed order and
 //     is its own inverse. The per-tile row reduce (perform_reduce_row_tile with int32_order) maps every load;
-//     the column reduce maps each loaded face once, replays a 3-swap chain and unmaps the two stored results;
+//     the column reduce maps each loaded row group once, replays a 3-swap chain per lower face, and
+//     unmaps all four results once, on LREG0, inside emit_manual_col_reduce;
 //   - the cross-tile row combine compares each pair once, where the both-negative re-swap of
 //     _emit_int32_signed_cswap_ (mirroring the Wormhole fix, PR #49085) is cheaper than mapping both sides
 //     and unmapping the winner.
@@ -1820,17 +2027,6 @@ inline void calculate_reduce_sum_avg(std::uint32_t block_ct_dim, std::uint32_t b
 // uint32_from_swap_order folding the bit-31 flip into the same conditional XOR, so it needs no separate
 // pass over Dest. Its cross-tile row combine maps rather than correcting after the fact, because the
 // unsigned correction is an OR of two conditions rather than an AND.
-
-// The SFPSWAP chain folding one mapped row group, and the replay slots it occupies.
-// init_reduce_max_min_int32_signed records it; calculate_reduce_max_min_int32_col replays it.
-constexpr std::uint32_t INT32_COL_SWAP_CHAIN_LEN = 3;
-constexpr std::uint32_t INT32_COL_SWAP_CHAIN_START = 0;
-
-inline void int32_col_swap_chain() {
-    TTI_SFPSWAP(0, p_sfpu::LREG7, p_sfpu::LREG6, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
-    TTI_SFPSWAP(0, p_sfpu::LREG6, p_sfpu::LREG5, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
-    TTI_SFPSWAP(0, p_sfpu::LREG5, p_sfpu::LREG4, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
-}
 
 /**
  * @brief Two's-complement signed compare-and-swap of a register pair, matching SFPSWAP(VEC_MIN_MAX)
@@ -1995,93 +2191,23 @@ inline void init_reduce_max_min_int32_signed() {
 }
 
 /**
- * @brief Reduce one face's 16 rows to four per-row-position partials, left in @p partial_reg.
- *
- * Every address is a template parameter so the loads are TTI_SFPLOAD; as runtime arguments they would be
- * TT_SFPLOAD, each costing a store to instrn_buffer, which alone measured 9.6% of this kernel's TILE_LOOP.
- * The four loads are issued before the first map so every SFPSETCC sits four instructions behind the
- * SFPLOAD it reads.
- */
-template <std::uint32_t base, std::uint32_t partial_reg, bool flip_sign>
-inline void reduce_col_face_to_partial() {
-    TTI_SFPLOAD(p_sfpu::LREG4, InstrModLoadStore::INT32, ADDR_MOD_7, base);
-    TTI_SFPLOAD(p_sfpu::LREG5, InstrModLoadStore::INT32, ADDR_MOD_7, base + ROWS_PER_LOAD);
-    TTI_SFPLOAD(p_sfpu::LREG6, InstrModLoadStore::INT32, ADDR_MOD_7, base + 2 * ROWS_PER_LOAD);
-    TTI_SFPLOAD(p_sfpu::LREG7, InstrModLoadStore::INT32, ADDR_MOD_7, base + 3 * ROWS_PER_LOAD);
-    to_swap_order<p_sfpu::LREG4, flip_sign>();
-    to_swap_order<p_sfpu::LREG5, flip_sign>();
-    to_swap_order<p_sfpu::LREG6, flip_sign>();
-    to_swap_order<p_sfpu::LREG7, flip_sign>();
-    TTI_REPLAY(INT32_COL_SWAP_CHAIN_START, INT32_COL_SWAP_CHAIN_LEN, 0, 0);
-    TTI_SFPMOV(0, p_sfpu::LREG4, partial_reg, 0);
-}
-
-/**
- * @brief One of the two vertically adjacent face pairs of calculate_reduce_max_min_int32_col.
- *
- * @tparam J 0 for faces 0 and 2, 1 for faces 1 and 3.
- */
-template <std::uint32_t J, bool flip_sign>
-inline void reduce_max_min_int32_col_face_pair() {
-    constexpr std::uint32_t COLUMN_OFFSETS[NUM_FACES] = {0, 2, 0, 2};  // even, odd, even, odd
-    constexpr std::uint32_t FACE_ADDRS[2][NUM_FACES] = {
-        {0, 0, 32, 32},   // j=0: Face 0 and Face 2
-        {16, 16, 48, 48}  // j=1: Face 1 and Face 3
-    };
-    // Where each per-face partial (left in LREG4 by the fold) is parked so it survives the remaining face
-    // loads, which clobber LREG4-7. The order matches the LREG0-3 layout the transpose expects.
-    constexpr std::uint32_t PARTIAL_LREG[NUM_FACES] = {p_sfpu::LREG0, p_sfpu::LREG2, p_sfpu::LREG1, p_sfpu::LREG3};
-    constexpr std::uint32_t TOP_FACE_ADDR = FACE_ADDRS[J][0];  // face 0 & 1 row-0 dst index
-
-    // Reduce each of the four vertically adjacent faces within itself; the max/min of its 16 rows is left in
-    // the top 4 rows.
-    reduce_col_face_to_partial<FACE_ADDRS[J][0] + COLUMN_OFFSETS[0], PARTIAL_LREG[0], flip_sign>();
-    reduce_col_face_to_partial<FACE_ADDRS[J][1] + COLUMN_OFFSETS[1], PARTIAL_LREG[1], flip_sign>();
-    reduce_col_face_to_partial<FACE_ADDRS[J][2] + COLUMN_OFFSETS[2], PARTIAL_LREG[2], flip_sign>();
-    reduce_col_face_to_partial<FACE_ADDRS[J][3] + COLUMN_OFFSETS[3], PARTIAL_LREG[3], flip_sign>();
-
-    // Move the four partials (now in LREG0-3) into LREG4-7 for the transpose + cross-row reduction.
-    TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG4, 0);
-    TTI_SFPMOV(0, p_sfpu::LREG1, p_sfpu::LREG5, 0);
-    TTI_SFPMOV(0, p_sfpu::LREG2, p_sfpu::LREG6, 0);
-    TTI_SFPMOV(0, p_sfpu::LREG3, p_sfpu::LREG7, 0);
-
-    // Transpose so the 4 partial results of each column sit in one register, reduce, transpose back.
-    TTI_SFPTRANSP(0, 0, 0, 0);
-    TTI_REPLAY(INT32_COL_SWAP_CHAIN_START, INT32_COL_SWAP_CHAIN_LEN, 0, 0);
-    TTI_SFPTRANSP(0, 0, 0, 0);
-
-    // The partials are still mapped, so plain swaps combine the two vertically adjacent faces.
-    TTI_SFPSWAP(0, p_sfpu::LREG7, p_sfpu::LREG6, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);  // odd columns of face pair
-    TTI_SFPSWAP(0, p_sfpu::LREG5, p_sfpu::LREG4, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);  // even columns of face pair
-
-    TTI_SFPMOV(0, p_sfpu::LREG4, p_sfpu::LREG0, 0);
-    TTI_SFPMOV(0, p_sfpu::LREG6, p_sfpu::LREG1, 0);
-    if constexpr (flip_sign) {
-        uint32_from_swap_order<p_sfpu::LREG0>();
-        uint32_from_swap_order<p_sfpu::LREG1>();
-    } else {
-        // The Int32 map is its own inverse, so the same call unmaps.
-        int32_to_swap_order<p_sfpu::LREG0>();
-        int32_to_swap_order<p_sfpu::LREG1>();
-    }
-
-    TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, TOP_FACE_ADDR);
-    TTI_SFPSTORE(p_sfpu::LREG1, InstrModLoadStore::INT32, ADDR_MOD_7, TOP_FACE_ADDR + ROW_ODD_COLUMNS);
-}
-
-/**
  * @brief Column-wise MAX/MIN reduction for Int32 and UInt32, single 32x32 tile, correct over the full range
  *        (INT32_MIN and bit-31-set UInt32 included). Same manual load/reduce/transpose structure as
- *        calculate_reduce_max_min_uint16. Each loaded face is mapped into SFPSWAP order, so the recorded
- *        3-swap chain and the final face-pair swaps are plain SFPSWAPs; the two stored results are mapped
- *        back. Int32 MAX/MIN only supports a single tile (block_rt_dim == 1).
+ *        calculate_reduce_max_min_uint16. Each loaded row group is mapped into SFPSWAP order, so the
+ *        recorded 3-swap chain and the lower-face folds are plain SFPSWAPs; the four results are mapped back
+ *        once, on LREG0, inside emit_manual_col_reduce. Int32 MAX/MIN only supports a single tile
+ *        (block_rt_dim == 1).
  *
  * @tparam pool_type MAX or MIN. MAX is the inverted swap direction here; it is set on entry, not taken from
  *         the init.
  * @tparam reduce_dim The reduction dimension; must be REDUCE_COL for this helper.
  * @tparam flip_sign UInt32: fold the bit-31 flip into the order maps, so this path needs no separate
  *         pass over Dest around it.
+ *
+ * @note UInt32 (flip_sign) borrows UINT32_SWAP_ORDER_REG (LREG13) on entry for the 3-instruction map and
+ *       rewrites ROW_MERGE_MASK_ODD before returning, so a row reduce under the same init still finds its
+ *       mask; init_reduce has no reduce_dim, so that ordering is the only guarantee. Both the borrow and
+ *       the restore clobber LREG0, which is dead at each point.
  */
 template <PoolType pool_type, ReduceDim reduce_dim, bool flip_sign>
 inline void calculate_reduce_max_min_int32_col() {
@@ -2094,8 +2220,45 @@ inline void calculate_reduce_max_min_int32_col() {
     // convention, which is inverted here.
     set_manual_col_swap_direction<pool_type>();
 
-    reduce_max_min_int32_col_face_pair<0, flip_sign>();
-    reduce_max_min_int32_col_face_pair<1, flip_sign>();
+    // UInt32 only: borrow LREG13 for 0x80000000 so every map is uint32_swap_order_bit31 (3 instructions)
+    // rather than uint32_to_swap_order (4). This path never calls row_merge_select, which is what normally
+    // owns LREG13; the masks are restored below, before any row reduce under the same init can read them.
+    constexpr bool bit31_in_lreg = flip_sign;
+    if constexpr (bit31_in_lreg) {
+        // bf16 0x8000 << 16 == fp32 0x80000000, so one SFPLOADI covers the whole word where
+        // _sfpu_load_config32_ would spend two (its low half is zero here). Same pattern as
+        // _restore_lconst_neg1_. Clobbers LREG0, which is dead on entry.
+        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_FLOATB, UINT32_SWAP_ORDER_BIT31 >> 16);
+        TTI_SFPCONFIG(0 /* Immediate */, UINT32_SWAP_ORDER_REG, sfpi::SFPCONFIG_MOD1_SRC_R0_LREG0);
+    }
+
+    // Reduce each face within itself, collected in its column register in LREG0-3 without a dest round-trip.
+    // Every loaded row group is mapped once; the collected partials stay mapped through emit_manual_col_reduce.
+    reduce_upper_faces_in_place<
+        InstrModLoadStore::INT32,
+        false /*clear_high_bits*/,
+        true /*map_order*/,
+        flip_sign,
+        bit31_in_lreg>();
+    fold_lower_faces<
+        InstrModLoadStore::INT32,
+        false /*clear_high_bits*/,
+        true /*map_order*/,
+        flip_sign,
+        bit31_in_lreg>();
+
+    // One cross-row reduce per tile, in place on LREG0-3, mapping the results back to the stored bits once.
+    emit_manual_col_reduce<true /*map_order*/, flip_sign, bit31_in_lreg>();
+
+    store_manual_col_results<static_cast<std::uint32_t>(InstrModLoadStore::INT32)>();
+
+    if constexpr (bit31_in_lreg) {
+        // Give LREG13 back to the merged row butterfly: init_reduce has no reduce_dim, so a row reduce can
+        // follow this call under the same init (multidim ColRow). Only LREG13 was borrowed, so only its
+        // mask is rewritten; LREG14 still holds what init_reduce wrote. Clobbers LREG0, dead after the
+        // stores.
+        restore_row_merge_mask_odd();
+    }
 }
 
 // ============================================================================
@@ -2263,8 +2426,9 @@ inline void calculate_reduce(
                 LLK_ASSERT(
                     block_ct_dim == 1 && block_rt_dim == 1,
                     "Int32/UInt32 column MAX/MIN reduce is single-tile (block_ct_dim == block_rt_dim == 1)");
-                // UInt32 folds the bit-31 flip into this kernel's own order maps: one extra SFPNOT per
-                // mapped operand, and no second constant register.
+                // UInt32 folds the bit-31 flip into this kernel's own order maps. The column path
+                // borrows LREG13 for 0x80000000 and maps in 3 instructions; the row path has LREG13/14
+                // tied up by the merged butterfly and pays an extra SFPNOT per mapped operand.
                 calculate_reduce_max_min_int32_col<pool_type, reduce_dim, uint32_max_min>();
             } else {
                 static_assert(
