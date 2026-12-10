@@ -20,13 +20,13 @@
 namespace tt::tt_fabric::manifest {
 
 // The key of every typed fields block: the member name a router's, a sender or receiver channel's and an edge's
-// `fields` share. Region paths and the manifest's field sets find the blocks by it.
+// `fields` share. Region paths find the blocks by it.
 inline constexpr std::string_view k_fields_member_name = visualizer::get_member_name<&Router::fields>();
 static_assert(
     visualizer::get_member_name<&SenderChannel::fields>() == k_fields_member_name &&
         visualizer::get_member_name<&ReceiverChannel::fields>() == k_fields_member_name &&
         visualizer::get_member_name<&DownstreamEdge::fields>() == k_fields_member_name,
-    "Every fields block has the same key, which region paths and the manifest's field sets find it by");
+    "Every fields block has the same key, which region paths find it by");
 
 // Paths: the reference strings stored as values in the manifest. A router's is its mesh, chip and router keys, e.g.
 // "M0/C7/E0"; a chip's is the first two of those, e.g. "M0/C7"; a sender channel's is its router's path, then
