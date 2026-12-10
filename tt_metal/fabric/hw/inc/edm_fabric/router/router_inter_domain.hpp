@@ -30,14 +30,23 @@ FORCE_INLINE bool finish_step(bool outcome, InterDomainState s) {
 
 namespace fabric_router::receiver {
 
+// Whether receiver channel `rx` is the receive relay (an owner's, scenario 4): a credit loop with the aux router on this
+// chip, which carries on across connects and disconnects, so its arrivals are neither drained nor reset with the link.
+template <size_t RX>
+constexpr bool is_receive_relay_channel() {
+    return runs_receive_relay && RX == ReceiverChannel<kReceiveRelayKey>::rx;
+}
+
 FORCE_INLINE void drain() {
     while (!sync_requested(Phase::DRAINED)) {
         for_each_index<NUM_RECEIVER_CHANNELS>([](auto rx) {
-            constexpr uint32_t stream = to_receiver_packets_sent_streams[decltype(rx)::value];
-            const uint32_t n = read_stream_count<stream>();
-            if (n != 0) {
-                inter_domain_control()->drained_packets += n;
-                increment_local_update_ptr_val<stream>(-static_cast<int32_t>(n));
+            if constexpr (!is_receive_relay_channel<decltype(rx)::value>()) {
+                constexpr uint32_t stream = to_receiver_packets_sent_streams[decltype(rx)::value];
+                const uint32_t n = read_stream_count<stream>();
+                if (n != 0) {
+                    inter_domain_control()->drained_packets += n;
+                    increment_local_update_ptr_val<stream>(-static_cast<int32_t>(n));
+                }
             }
         });
     }
@@ -46,7 +55,11 @@ FORCE_INLINE void drain() {
 __attribute__((noinline, cold)) void reset_link() {
     zero_credit_counters(local_receiver_ack_counters_base_address);
     zero_credit_counters(local_receiver_completion_counters_base_address);
-    init_channel_streams();
+    for_each_index<NUM_RECEIVER_CHANNELS>([](auto rx) {
+        if constexpr (!is_receive_relay_channel<decltype(rx)::value>()) {
+            init_stream_if_used<to_receiver_packets_sent_streams[decltype(rx)::value]>(0);
+        }
+    });
 }
 
 }  // namespace fabric_router::receiver
