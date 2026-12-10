@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -96,8 +97,8 @@ class MingImageTransformerBlock(Module):
         parallel_config: DiTParallelConfig,
         padding_config: PaddingConfig | None,
         precision: MingPrecision = MingPrecision(),
-        q_chunk_size: int = 128,
-        k_chunk_size: int = 512,
+        q_chunk_size: int | None = None,
+        k_chunk_size: int | None = None,
     ) -> None:
         super().__init__()
         self.dim = dim
@@ -145,9 +146,38 @@ class MingImageTransformerBlock(Module):
             ColParallelLinear(min(dim, ADALN_EMBED_DIM), 4 * dim, bias=True, **tp) if modulation else None
         )
 
+        # Stage 4 speed-ups, each switchable by an environment flag (read at construction, "0" = the stage 2 path):
+        # - MING_AGMM: the 4 TP linears run the fused all-gather + matmul (all_gather_minimal_matmul_async), also
+        #   on the Linear topology (MING_AGMM_LINEAR), instead of all_gather_async then minimal_matmul;
+        # - MING_RES_FUSE: the residual gate is folded into the post-norm, which writes the fp32 residual dtype;
+        # - MING_NORM_FP32_IN: the pre-norms read the fp32 residual directly (no typecast);
+        # - MING_SDPA_COL: ring SDPA on 10x10 cores with the K/V gather on the last core column (was 11x9 + a row);
+        # - ring SDPA chunks q 160 / k 384 (MING_Q_CHUNK / MING_K_CHUNK; was 128 / 512).
+        def flag(name: str) -> bool:
+            return os.environ.get(name, "1") == "1"
+
+        self.use_agmm = flag("MING_AGMM")
+        if flag("MING_AGMM_LINEAR"):
+            for lin in (self.qkv, self.o, self.ff1, self.ff2):
+                lin.agmm_on_linear = True
+        self.res_fuse = flag("MING_RES_FUSE")
+        self.norm_fp32_in = flag("MING_NORM_FP32_IN")
+        sdpa_col = flag("MING_SDPA_COL")
+        if ring:
+            q_chunk_size = int(os.environ.get("MING_Q_CHUNK", q_chunk_size or 160))
+            k_chunk_size = int(os.environ.get("MING_K_CHUNK", k_chunk_size or 384))
+        else:
+            q_chunk_size, k_chunk_size = q_chunk_size or 128, k_chunk_size or 128
+
         grid = mesh_device.compute_with_storage_grid_size()
-        # ring SDPA keeps the last core row for the K/V all-gather
-        self.sdpa_worker_grid = (grid.x, grid.y - 1) if ring else (grid.x, grid.y)
+        # ring SDPA keeps the last core row (or column) for the K/V all-gather
+        if not ring:
+            self.sdpa_worker_grid = (grid.x, grid.y)
+        elif sdpa_col:
+            self.sdpa_worker_grid = (grid.x - 1, grid.y)
+        else:
+            self.sdpa_worker_grid = (grid.x, grid.y - 1)
+        self.sdpa_ccl_col = ring and sdpa_col
         self.q_chunk_size = q_chunk_size
         self.k_chunk_size = k_chunk_size
         self._sdpa_program_configs = {}
@@ -217,8 +247,21 @@ class MingImageTransformerBlock(Module):
         return self.ccl_manager.all_gather_persistent_buffer(t, dim=2, mesh_axis=self.tp_axis, use_hyperparams=True)
 
     @staticmethod
-    def _norm(norm, x: ttnn.Tensor, dynamic_weight: ttnn.Tensor | None = None) -> ttnn.Tensor:
-        return ttnn.squeeze(norm(ttnn.unsqueeze(x, 0), dynamic_weight=dynamic_weight), 0)
+    def _norm(norm, x: ttnn.Tensor, dynamic_weight: ttnn.Tensor | None = None, dtype=None) -> ttnn.Tensor:
+        return ttnn.squeeze(norm(ttnn.unsqueeze(x, 0), dynamic_weight=dynamic_weight, dtype=dtype), 0)
+
+    def _norm_in(self, norm, x: ttnn.Tensor, scale: ttnn.Tensor | None) -> ttnn.Tensor:
+        """Pre-norm of the residual stream (bf16 out). MING_NORM_FP32_IN: the norm reads the fp32 stream itself."""
+        if self.norm_fp32_in:
+            return self._norm(norm, x, scale, dtype=ttnn.bfloat16)
+        return self._norm(norm, self._bf16(x), scale)
+
+    def _post_norm_residual(self, norm, x: ttnn.Tensor, gate: ttnn.Tensor | None, h: ttnn.Tensor) -> ttnn.Tensor:
+        """x + gate * norm(h). MING_RES_FUSE: the gate is folded into the norm's weight and the norm writes the
+        residual dtype, leaving one add (no typecasts, no multiply)."""
+        if self.res_fuse:
+            return ttnn.add(x, self._norm(norm, h, gate, dtype=x.dtype))
+        return self._residual(x, gate, self._norm(norm, h))
 
     def forward(
         self,
@@ -241,16 +284,14 @@ class MingImageTransformerBlock(Module):
         else:
             scale_msa = scale_mlp = gate_msa = gate_mlp = None
 
-        h = self._norm(self.attention_norm1, self._bf16(x), scale_msa)
+        h = self._norm_in(self.attention_norm1, x, scale_msa)
         h = self._attention(h, cos=cos, sin=sin, logical_n=logical_n, attn_bias=attn_bias)
-        h = self._norm(self.attention_norm2, h)
-        x = self._residual(x, gate_msa, h)
+        x = self._post_norm_residual(self.attention_norm2, x, gate_msa, h)
 
-        h = self._norm(self.ffn_norm1, self._bf16(x), scale_mlp)
-        h = self.ff1(self._gather_tp(h), compute_kernel_config=self.matmul_compute_kernel_config)
-        h = self.ff2(self._gather_tp(h), compute_kernel_config=self.matmul_compute_kernel_config)
-        h = self._norm(self.ffn_norm2, h)
-        return self._residual(x, gate_mlp, h)
+        h = self._norm_in(self.ffn_norm1, x, scale_mlp)
+        h = self._tp_linear(self.ff1, h)
+        h = self._tp_linear(self.ff2, h)
+        return self._post_norm_residual(self.ffn_norm2, x, gate_mlp, h)
 
     def _bf16(self, x: ttnn.Tensor) -> ttnn.Tensor:
         return ttnn.typecast(x, ttnn.bfloat16) if x.dtype != ttnn.bfloat16 else x
@@ -280,7 +321,7 @@ class MingImageTransformerBlock(Module):
         return self._sdpa_program_configs[key]
 
     def _attention(self, x, *, cos, sin, logical_n, attn_bias) -> ttnn.Tensor:
-        q, k, v = self.qkv(self._gather_tp(x), compute_kernel_config=self.matmul_compute_kernel_config)
+        q, k, v = self._tp_linear(self.qkv, x)
         q, k, v = (ttnn.unsqueeze(t, 0) for t in (q, k, v))
         rope = dict(num_heads_per_device=self.n_local_heads, rope_cos=cos, rope_sin=sin, trans_mat=self.rope_trans_mat)
         q = self.norm_q(q, per_head_norm=True, **rope)
@@ -310,7 +351,8 @@ class MingImageTransformerBlock(Module):
                 mesh_device=self.mesh_device,
                 topology=self.ccl_manager.topology,
                 subdevice_id=self.ccl_manager.ccl_sub_device_id,
-                ccl_core_grid_offset=(0, self.sdpa_worker_grid[1]),
+                ccl_core_grid_offset=(self.sdpa_worker_grid[0], 0) if self.sdpa_ccl_col else (0, self.sdpa_worker_grid[1]),
+                **(dict(use_column_major_ccl=True) if self.sdpa_ccl_col else {}),
             )
         else:
             out = ttnn.transformer.scaled_dot_product_attention(
@@ -324,7 +366,13 @@ class MingImageTransformerBlock(Module):
             )
 
         out = ttnn.transformer.concatenate_heads(out)
-        return self.o(self._gather_tp(out), compute_kernel_config=self.matmul_compute_kernel_config)
+        return self._tp_linear(self.o, out)
+
+    def _tp_linear(self, linear: ColParallelLinear, x: ttnn.Tensor):
+        """Column-parallel linear of the TP-sharded x: all-gather then matmul, or the fused all-gather-matmul."""
+        if self.use_agmm and self.tp_factor > 1:
+            return linear(x, compute_kernel_config=self.matmul_compute_kernel_config, parallel_config=self.parallel_config)
+        return linear(self._gather_tp(x), compute_kernel_config=self.matmul_compute_kernel_config)
 
 
 class _FinalLayer(Module):
@@ -405,7 +453,7 @@ class MingImageTransformer(Module):
         self.cap_norm = RMSNorm(cap_feat_dim, norm_eps=norm_eps, bias=False, mesh_device=mesh_device)
         self.cap_linear = ColParallelLinear(cap_feat_dim, dim, bias=True, **tp)
 
-        def block(modulation: bool, ring: bool, k_chunk: int) -> MingImageTransformerBlock:
+        def block(modulation: bool, ring: bool) -> MingImageTransformerBlock:
             return MingImageTransformerBlock(
                 dim=dim,
                 num_heads=num_heads,
@@ -418,12 +466,11 @@ class MingImageTransformer(Module):
                 parallel_config=parallel_config,
                 padding_config=padding_config,
                 precision=precision,
-                k_chunk_size=k_chunk,
             )
 
-        self.noise_refiner = ModuleList(block(True, True, 512) for _ in range(num_refiner_layers))
-        self.context_refiner = ModuleList(block(False, False, 128) for _ in range(num_refiner_layers))
-        self.layers = ModuleList(block(True, True, 512) for _ in range(num_layers))
+        self.noise_refiner = ModuleList(block(True, True) for _ in range(num_refiner_layers))
+        self.context_refiner = ModuleList(block(False, False) for _ in range(num_refiner_layers))
+        self.layers = ModuleList(block(True, True) for _ in range(num_layers))
         self.final_layer = _FinalLayer(dim, patch_size * patch_size * in_channels, mesh_device=mesh_device)
         self.ckc = _ckc(mesh_device, ttnn.MathFidelity.HiFi4)
         self.residual_dtype = ttnn.float32 if precision.residual_fp32 else ttnn.bfloat16
@@ -506,18 +553,34 @@ class MingImageTransformer(Module):
     def _seq_sharded(self, t: torch.Tensor) -> ttnn.Tensor:
         return tensor_utils.from_torch(t, device=self.mesh_device, mesh_axes=[None, None, self.sp_axis, None])
 
-    def prepare_geometry(self, *, latent_h: int, latent_w: int, text_len: int) -> dict:
-        """Per-resolution / caption-length device constants: RoPE tables, caption bias, lengths."""
+    def prepare_geometry(self, *, latent_h: int, latent_w: int, text_len: int, caption_bucket: int | None = None) -> dict:
+        """Per-resolution / caption-length device constants: RoPE tables, caption bias, lengths.
+
+        `caption_bucket` (a multiple of 32): the caption rows on device are the caption length rounded up to it
+        instead of to 32 (`caption_rows`), and the main layers' logical length is a device tensor (`logical_n`), so
+        every caption length in a bucket has the same shapes: one compiled program set and one captured trace. The
+        extra rows are padding the model never sees: they are masked keys (context-refiner bias, ring SDPA logical
+        length), their query rows are dropped, and the RoPE positions stay the reference's (caption padded to 32,
+        image tokens at caption_padded + 1)."""
         p = self.patch_size
         gh, gw = latent_h // p, latent_w // p
         image_len = gh * gw
         caption_len, caption_padded = self.caption_lengths(text_len)
+        caption_rows = caption_padded
+        if caption_bucket is not None:
+            assert caption_bucket % SEQ_MULTI_OF == 0, caption_bucket
+            caption_rows = -(-caption_len // caption_bucket) * caption_bucket
         assert image_len % (ttnn.TILE_SIZE * self.sp_factor) == 0, image_len
-        unified_padded = unified_padded_length(image_len + caption_len, self.sp_factor)
+        unified_padded = unified_padded_length(image_len + (caption_len if caption_bucket is None else caption_rows),
+                                               self.sp_factor)
         img_ids, cap_ids = self.position_ids(caption_padded, gh, gw)
+        if caption_rows > caption_padded:  # padding rows: positions continue (masked, any value works)
+            extra = torch.zeros(caption_rows - caption_padded, 3, dtype=torch.int64)
+            extra[:, 0] = torch.arange(caption_padded + 1, caption_rows + 1)
+            cap_ids = torch.cat([cap_ids, extra])
         img_cos, img_sin = self.rope(img_ids)
         cap_cos, cap_sin = self.rope(cap_ids)
-        pad = unified_padded - image_len - caption_padded
+        pad = unified_padded - image_len - caption_rows
         uni_cos = torch.nn.functional.pad(torch.cat([img_cos, cap_cos]), (0, 0, 0, max(pad, 0)))[:unified_padded]
         uni_sin = torch.nn.functional.pad(torch.cat([img_sin, cap_sin]), (0, 0, 0, max(pad, 0)))[:unified_padded]
         rep = dict(device=self.mesh_device)
@@ -525,12 +588,18 @@ class MingImageTransformer(Module):
             image_len=image_len,
             caption_len=caption_len,
             caption_padded=caption_padded,
+            caption_rows=caption_rows,
             unified_padded=unified_padded,
             grid=(gh, gw),
             image_rope=tuple(self._seq_sharded(t[None, None]) for t in (img_cos, img_sin)),
             caption_rope=tuple(tensor_utils.from_torch(t[None, None], **rep) for t in (cap_cos, cap_sin)),
             unified_rope=tuple(self._seq_sharded(t[None, None]) for t in (uni_cos, uni_sin)),
-            caption_bias=tensor_utils.from_torch(key_padding_bias_torch(caption_len, caption_padded), **rep),
+            caption_bias=tensor_utils.from_torch(key_padding_bias_torch(caption_len, caption_rows), **rep),
+            logical_n=(
+                tensor_utils.logical_length_tensor(image_len + caption_len, device=self.mesh_device)
+                if caption_bucket is not None
+                else None
+            ),
         )
 
     # ------------------------------------------------------------------------------------------------------
@@ -553,7 +622,7 @@ class MingImageTransformer(Module):
         c = tensor_utils.to_torch(c, mesh_axes=[None, None, self.tp_axis])  # [1, 256, dim]
         cap = torch.cat([c.float(), cap_feats_2.float()], dim=1)
         assert cap.shape[1] == geometry["caption_len"], (cap.shape, geometry["caption_len"])
-        cap = torch.nn.functional.pad(cap, (0, 0, 0, geometry["caption_padded"] - cap.shape[1]))
+        cap = torch.nn.functional.pad(cap, (0, 0, 0, geometry["caption_rows"] - cap.shape[1]))
         return tensor_utils.from_torch(cap, device=self.mesh_device, mesh_axes=[None, None, self.tp_axis])
 
     def prepare_caption(self, cap_feats: torch.Tensor, cap_feats_2: torch.Tensor, geometry: dict) -> MingCaption:
@@ -562,9 +631,9 @@ class MingImageTransformer(Module):
         cap = self._residual_dtype(self.embed_caption(cap_feats, cap_feats_2, geometry))
         cap = self.run_context_refiner(cap, geometry)
         rows = geometry["unified_padded"] - geometry["image_len"]
-        if rows > geometry["caption_padded"]:
-            cap = ttnn.pad(cap, [(0, 0), (0, rows - geometry["caption_padded"]), (0, 0)], 0.0)
-        elif rows < geometry["caption_padded"]:
+        if rows > geometry["caption_rows"]:
+            cap = ttnn.pad(cap, [(0, 0), (0, rows - geometry["caption_rows"]), (0, 0)], 0.0)
+        elif rows < geometry["caption_rows"]:
             cap = ttnn.slice(cap, [0, 0, 0], [1, rows, cap.shape[-1]])
         return MingCaption(unified_rows=cap, caption_len=geometry["caption_len"])
 
@@ -602,7 +671,9 @@ class MingImageTransformer(Module):
 
     def run_layers(self, u, adaln, geometry, caption: MingCaption, start: int = 0, end: int | None = None):
         cos, sin = geometry["unified_rope"]
-        logical_n = geometry["image_len"] + caption.caption_len
+        logical_n = geometry.get("logical_n")  # device tensor with caption buckets
+        if logical_n is None:
+            logical_n = geometry["image_len"] + caption.caption_len
         for blk in self.layers[start:end]:
             u = blk(u, cos=cos, sin=sin, adaln_input=adaln, logical_n=logical_n)
         return u
@@ -621,6 +692,37 @@ class MingImageTransformer(Module):
         u = self.unify(x, caption)
         u = self.run_layers(u, adaln, geometry, caption)
         return self.epilogue(u, adaln)
+
+    def velocity(
+        self,
+        latents: ttnn.Tensor,
+        t_freq: ttnn.Tensor,
+        caption_rows: ttnn.Tensor,
+        image_cos: ttnn.Tensor,
+        image_sin: ttnn.Tensor,
+        unified_cos: ttnn.Tensor,
+        unified_sin: ttnn.Tensor,
+        logical_n: ttnn.Tensor | int,
+        *,
+        image_len: int,
+    ) -> ttnn.Tensor:
+        """One denoising forward on device-resident latents (traceable: tensors and ints only).
+
+        latents [1, image_len, 64] fp32 patchified, replicated -> model output rows [1, image_len, 64] bf16,
+        replicated (before the pipeline's negation). The latents are cast to bf16 for the transformer as in the
+        reference; the caller keeps them in fp32 for the Euler step. `logical_n`: the main layers' valid length
+        image_len + caption_len, an int or (caption buckets) the geometry's device tensor."""
+        x = ttnn.mesh_partition(latents, dim=1, cluster_axis=self.sp_axis) if self.sp_factor > 1 else latents
+        x = ttnn.typecast(x, ttnn.bfloat16)
+        geometry = dict(image_len=image_len, image_rope=(image_cos, image_sin), unified_rope=(unified_cos, unified_sin))
+        if isinstance(logical_n, int):
+            caption = MingCaption(unified_rows=caption_rows, caption_len=logical_n - image_len)
+        else:
+            caption, geometry["logical_n"] = MingCaption(unified_rows=caption_rows, caption_len=-1), logical_n
+        out = self.forward(x, t_freq, caption, geometry)
+        out = self.ccl_manager.all_gather(out, dim=1, mesh_axis=self.sp_axis, use_hyperparams=False)
+        out = ttnn.reshape(out, [1, out.shape[-2], out.shape[-1]])
+        return ttnn.slice(out, [0, 0, 0], [1, image_len, out.shape[-1]])
 
     # ------------------------------------------------------------------------------------------------------
     # host convenience

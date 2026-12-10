@@ -229,7 +229,6 @@ def test_dit_blocks(mesh_device, sp_axis, tp_axis) -> None:
                 parallel_config=parallel,
                 padding_config=model.layers[0].padding_config,
                 precision=precision,
-                k_chunk_size=128 if kind == "context" else 512,
             )
             blk.load_torch_state_dict(substate(state, name))
             if kind == "noise":
