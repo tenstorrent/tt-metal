@@ -149,3 +149,70 @@
     `STAGE_BATCH` packets across cores before one flush/pop. Expected per packet: max(the link at the measured
     fabric_reduce_scatter rate of ~74 GB/s, i.e. ~0.15 µs; the NoC read at ~0.14 µs). Transport-only prediction:
     173 → ~100–110 µs (600 × 0.15 = 90 µs, plus the Line chain's fill and the fence). eth term 45.9 µs.
+- What was done (one dispatch, no SUPPORTED change; every lever is a live knob in the program descriptor):
+  1. **Pipelined port pull** (TRANSPORT, `PORT_READ_DEPTH = 4`; 1 = old): the port reader keeps up to 4 packet
+     reads in flight across cores (kernel_lib read trids, one per in-flight page). It retires the oldest read
+     (barrier, push, ack its core when that page was the core's last) and drains every in-flight read before it
+     blocks on a mailbox. **Sender batches across cores** (`STAGE_BATCH = 4`): up to 4 packets go out before one
+     flush and pop. `PORT_READ_DEPTH + STAGE_BATCH <= D_STAGE` (checked on the host) means the reader's
+     reservation can never deadlock against the sender.
+  2. **Grouped arrival signal** (TRANSPORT, `ARRIVAL_FLUSH_GROUP = 8`; 1 = old). The cause: every core's packet was a
+     fused write + increment with `flush = true`, and the receiving router drains its channel's writes before each
+     increment (references/blackhole-fabric.md rule 4). Now the served cores form fixed groups of 8 walk
+     positions. Only the group leader (the last position) gets the flushed increment, fused on its last packet,
+     or header-only when its extent is empty. The other members' packets are plain writes. The leader's writer
+     forwards one local NoC increment to each follower when it lands the arrival (per-core follower lists in
+     runtime args; host `_arrival_groups`, kernel `mm_rt::N_FOLLOW_*`). No extra fabric packets.
+  3. **Port rows** (TRANSPORT, `PORT_ROWS = "top"`; "split" = old): all 2L ports sit in strip rows [0, 2L), next to
+     the Ethernet row.
+  4. **Line item order** (OVERLAP, `LINE_ORDER = "arrival"`; "slot" = old). Owners are sorted by estimated arrival:
+     hops plus rank in the upstream sender's farthest-first stream. Ties go to the item whose outgoing link carries
+     less, then to the farthest owner. A middle chip then interleaves fwd and bwd blocks (G = 4, chip 1:
+     3, 0, 2, 1 instead of 3, 2, 0, 1), so the bwd block its end neighbour waits on is no longer computed after
+     every fwd block. Within a direction the order is still farthest first, with the own block last, so a
+     receiver's arrival ordinals follow its sender's (checked for G = 2, 4, 8).
+- Measured (eval/ccl_perf harness, flagged-shape Linear G=4 stand-in, 5 experiments, fastest / slowest chip;
+  ablations CCL_PERF_QUICK=1; raw JSON in perf/r3/):
+
+  | Variant | full | transport only (no_math,no_read) |
+  |---|---|---|
+  | R2 final | 212.6 / 217.2 | 173.0 |
+  | + pipelined pull, cross-core send batches | 206.0 / 212.3 | 172.7 (flat) |
+  | probe: flush = false on every fused packet (unsafe, not kept) | — | 128.7 |
+  | probe: per-core header-only increments after one flushed one (packet-rate bound, not kept) | 237.1 | 202.2 |
+  | + grouped arrival signal, K = 8 | 171.5 / 177.7 | 123.5 |
+  |   K = 4 / 16 / 64 | — / 173.4 / 185.7 | 128.4 / 121.1 / 119.2 |
+  | + ports in top rows | 171.0 / 177.1 | 121.8 |
+  |   stage/depth/batch 12/6/6, 16/8/7, 4/2/2 | — | 122.2 / 122.6 / 122.0 (flat) |
+  |   C = 4 (overlap: earlier first send) | 205.9 / 210.5 | — |
+  | + Line arrival order (final) | **156.7 / 162.5** | 120.1 |
+
+  Final: fastest **156.7 µs = 2.54× SOL 61.8 µs, measured − SOL = 94.9 µs** (R2 212.6, Phase 0 242.7);
+  `eval.ccl_perf compare` vs R2 final: win (−55.9 / −54.7 µs); vs Phase 0 base: win (−86.0 / −101.3).
+  Final ablations: transport only 120.1, local work (no_xfer) 110.5, matmul + transport (no_read, before the order
+  change) 142.9, reads + transport (no_math, before the order change) 126.5.
+  - Prediction vs device: predicted transport-only ~100–110 µs from the pipelined pull alone; measured flat
+    (172.7). The per-packet pull was not what bound it; the flushed increment on every packet was (−49 µs
+    once grouped). The prediction named the wrong binding stage. The link now carries 3.4 MB per link in
+    ~120 µs, about 28 GB/s, against 38.5 GB/s for a bare one-link stream on FABRIC_2D at 14 KiB
+    (blackhole-fabric.md; a second link runs at 80–90% of that).
+  - Guard set (R2 final → R3, fastest / slowest): 640×3072×7168 HiFi3 Linear 262.3 / 270.8 → **222.3 / 228.1**;
+    MiMo 2048×2048×4096 sd −2 Linear 342.8 / 353.1 → **275.6 / 293.2**; STREAM 2560×8448×7168 Linear
+    1849.3 / 1956.5 → 1851.0 / 1920.5 (flat). No regression.
+- Accuracy achieved: datapath unchanged (the adds still run in fp32 DEST; only the signalling and the order
+  changed). Unit suite 115/115 passing, including the precision baseline (PCC ≥ 0.99999, relative RMS 0.0030–0.0051 on
+  [256×512×512, 512×1024×2048, 640×2048×7168, 640×8448×7168]).
+- Golden test progress: targeted slice 288/288 (every cell of 640×2048×7168, 2048×2048×4096, 640×1536×…);
+  test_ring_mock.py + test_regression.py 78/78 (Ring path and bit-identical repeats). The full suite is the
+  harness's run.
+- Issues encountered: the first grouped variant (header-only increments for followers) was packet-rate bound and
+  slower; it was replaced by local forwarding from the leader. Groups never span a unit, so no chip holds an
+  increment back into the next step (in a ring that could form a cycle).
+- Tests added: none (the unit suite, the ring mock and the regression suite exercise every new path; K = 1,
+  "split" and "slot" restore the old behaviour).
+- Bottleneck now: the Line edge link. Chip 0's fwd link carries 3 blocks: 3.4 MB/link at ~28 GB/s ≈ 120 µs, plus
+  the first item's matmul (~14 µs) and the chain tail. Next levers (findings, not queue items): 14 KiB packets (a
+  core's slot is 6 tiles = 12 KiB; filling the 7th tile from the next core needs a scatter-write split), FABRIC_1D
+  on Line (48.5 vs 38.5 GB/s per the reference, but the caller owns the config), and finish_lag (matmul item i+1
+  before waiting for arrival i). finish_lag was not built: once the order change landed, the link is the
+  critical path, not the compute stalls.

@@ -115,7 +115,7 @@ The read alone is still 76 µs against a 44 µs estimate, and read and multicast
 Next: rotating per-window senders or a split NCRISC/BRISC issue, the multicast on the other NoC, and reading A once
 per chip. Not done here because the op is transport-bound (Refinement 3).
 
-### [ ] Refinement 3 — Speed up the fabric transport and its overlap (flagged shape)
+### [x] Refinement 3 — Speed up the fabric transport and its overlap (flagged shape)
 
 **Type**: perf
 
@@ -138,6 +138,15 @@ Pattern pointers in `ttnn/ttnn/operations/examples/master.md`: `tensix_all_reduc
 **Done when**: the transport-only ablation (`TT_MRS_ABLATE=no_math,no_read`) drops by a measured margin, the
 stand-in's fastest chip improves (`eval.ccl_perf compare`, measured / SOL and measured − SOL), the slowest chip does
 not regress, no regression across the guard set, golden green, results deterministic (test_regression).
+
+**Outcome**: stand-in fastest 212.6 → **156.7 µs** (2.54× SOL 61.8, measured − SOL 94.9), slowest 217.2 → 162.5;
+transport-only 173.0 → 120.1 µs. TRANSPORT: grouped arrival signal (one flushed fabric increment per 8 cores, the
+leader forwards locally; the flushed fused packet on every core halved the link rate), pipelined port pull with
+cross-core send batches (neutral alone, kept live), ports in the top strip rows (tie, kept). OVERLAP: Line items in
+estimated-arrival order (171.0 → 156.7); C = 4 was slower (205.9). Guard set: HiFi3 262.3 → 222.3, MiMo 342.8 → 275.6,
+STREAM flat. Bottleneck now: the Line edge link carries 3.4 MB/link at ~28 GB/s on FABRIC_2D (bare-stream ceiling
+38.5). Next: 14 KiB packets (scatter write across two cores' slots), finish_lag. Not done here: the link, not the
+compute stalls, is the critical path after the order change.
 
 ### [ ] Refinement 4 — Speed up the matmul stage: subblock, tiling and the idle strip cells (flagged shape)
 

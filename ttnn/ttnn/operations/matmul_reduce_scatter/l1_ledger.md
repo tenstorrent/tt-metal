@@ -21,7 +21,7 @@ DEST is always fp32 in the matmul kernel, because the cross-chip adds run in it.
 
 | CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
 |----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
-| cb_port_stage | `D_stage` pages of `pkt_tiles · 2048` B | `D_stage` packets (reader ahead of the fabric slot) | {group: streams, owner: streams, half: streams, chunk: streams, M: streams, N: streams, K: streams, send: spans → pkt_tiles, links: streams (one port per link)} | Float16_b (payload, never through DEST) | port_reader | port_sender | packet | only CB on the core. Packet headers live in the fabric's `PacketHeaderPool`. |
+| cb_port_stage | `D_stage` pages of `pkt_tiles · 2048` B | `D_stage` packets (reader ahead of the fabric slot) | {group: streams, owner: streams, half: streams, chunk: streams, M: streams, N: streams, K: streams, send: spans → pkt_tiles, links: streams (one port per link)} | Float16_b (payload, never through DEST) | port_reader | port_sender | packet | only CB on the core. Packet headers live in the fabric's `PacketHeaderPool` (`STAGE_BATCH` + 1). Refinement 3: the reader keeps `PORT_READ_DEPTH` pages in flight and the sender holds ≤ `STAGE_BATCH`; `PORT_READ_DEPTH + STAGE_BATCH ≤ D_stage` (default 4 + 4 = 8, size unchanged). |
 
 ## Symbol table
 
