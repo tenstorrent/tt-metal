@@ -6121,19 +6121,40 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
   `cmo_prof_patch.py` (S1_RSV / S1_BAR around the in1 strip reader's slot and barrier). The CMO pick (2 N chunks of 224
   columns, pcm 2 pcn 21 ibw 4 1 x 3) runs a 5,744-cycle block in place (S1_BAR 3,224: in1-read-bound) against 4,038 on
   prepared strips (priced 4,056) and 4,955 for the old pick (S1_BAR 59). An in-place out_perm weight holds columns
-  [56 b, 56 b + 56) in bank b, so a 224-column chunk's strips are in 4 banks: 243.7 KB per bank per block, 42.5 B/clk per
-  door at the run's ~1.06 GHz, i.e. 45 GB/s, not the channel's 63-65 GB/s (57-60 B/clk there). The door is a NoC-side
-  limit in AICLK cycles: DRM probe 263451's one-bank saturation, 44.6 B/clk at 1.349 GHz (§5 C43), is the same figure
-  (the in0 doors are constant in B/clk across AICLK too, MEAS_dm s5). Priced: `DOOR_RD_BCLK` 44.6, the in1 block time's
-  door term = the busiest bank's strip bytes / (44.6 B/clk x f) (`_cost2d._in1_bank_max`, C++ `In1Shape::bank_max`;
-  CMO=0 removes it). It binds only where few banks hold a block's strips (eight even banks give 357 B/clk, above the
-  row-0 cap of <= 240). The chunk's period prices 5,464 cycles (measured 5,744, -4.9 %); the in-place 2-chunk plan
-  331.0 us (measured 347-353), above the 1-chunk plan's 309.9, so _pyref's in-place pick on that die's columns returns to
-  pcm 2 pcn 41 ibw 2 1 x 4, 1 chunk (old = tt, 333.6 measured). Prepared strips keep the 2-chunk pick (309-312 measured,
+  [56 b, 56 b + 56) in bank b, so a 224-column chunk's strips are in 4 banks (one door column): 243.7 KB per bank per
+  block, 42.4 B/clk per door. (Round 3 priced it as DOOR_RD_BCLK = 44.6 B/AICLK from DRM 263451 and read the run's clock
+  as ~1.06 GHz from _pyref's clock solve; both withdrawn in round 4, below: the run's clock is ~1.31 GHz by its program
+  cycles over its sustained time, and the door is the shared model.) The in-place 2-chunk plan prices above the 1-chunk
+  plan, so _pyref's in-place pick on that die's columns returns to pcm 2 pcn 41 ibw 2 1 x 4, 1 chunk (old = tt, 333.6
+  measured). Prepared strips keep the 2-chunk pick (309-312 measured,
   0.93 of old). _pyref (p03t06 d0 columns) on the CMO cases, CMO on vs CMO=0: no other in-place pick moves (ff2 M 512,
   ff1 fp32-in M 512, ff1 M 2048 fp32 L1, ff1 M 4096 L1: same plans; the last two price 8-13 % higher, chunks of 150
   columns in 3 banks, unmeasured), no prepared-strip price changes. NOT done: the C++ build, parity and the NAT pick diff
   (the sandbox refuses connections); the door term is in both, unbuilt.
+- **Round 4: one DRAM door model for the 1D il read and the 2D strip read** (`_noc.door_read_cycles` / C++
+  `noc::door_read_cycles`, `door_hol_frac`, `T_REQ_MIN`, `DOOR_RD`, `DOOR_COLS`). Two door figures were in use: DRM
+  263451's 44.6 B/clk (one bank, 8-32 readers, §5 C43) and IBW's IL_DOOR_GBPS 63.35 GB/s = 47.1 B/clk at 1.345 GHz
+  (267697 / 269155: one door alone, 16 readers, 1088 B; VC 0-3 and 2 KB alignment alike). The difference is the request
+  pattern: DRM's readers each stream their own contiguous region 108-217 KB from the next (16-32 far-apart streams in one
+  bank: 43-45 B/clk by its 25-75 % aggregate window), IBW's 16 readers interleave one contiguous region (46.8-47.0 in the
+  window where every reader streams); the clocks differ by 0.3 %, VC and alignment are excluded, both are steady-state
+  windows. 63.35 GB/s is the GDDR6 channel of the shared registry (`_noc.CH_GBPS` 63.3: 16 Gb/s x 32, DRM-1 / MEAS_dm
+  s10.6 / DRM-2) within 0.1 %. The model: one read of B bytes costs its door max(B / (ch_bclk(f) x door_hol_frac(k)),
+  T_REQ_MIN = 18 cycles, flits(B)) AICLK cycles, k = the busy doors of its door column (banks 0-3 at NoC0 x 0, 4-7 at
+  x 9), door_hol_frac = IBW round 6's column request FIFO (il_hol_frac, the same LCG; DOOR_RD = 8 accepted reads per
+  door, NTP 266622: 1 / 0.945 / 0.913 / 0.900 at 1-4 doors), T_REQ_MIN from IBW 269155's 576 B (32.0 B/clk). It gives
+  576 / 1088 / 2048 B one door alone 32.0 / 47.06 / 47.06 B/clk at 1.345 GHz (measured 32.0 / 46.9 / 47.4). The 2D strip
+  price (`_cost2d._in1_door_us` / C++ `in1_door_us`, every column reader's strip-row requests per K block, the busiest
+  door) replaces the bank occupancy at CH0_GBPS 65.6 + REQ_A_NS (AMM_DEBUG=CMO=0 keeps the occupancy). ff1 M 512 fp32
+  L1 in place: the 4-door chunk prices 4.28 us a block against 5,744 cycles at ~1.31 GHz = 4.38 us (-2.5 %); the pick
+  stays the 1-chunk plan (old = tt). The 1D il read (IBW's `il_rate`: IL_DOOR_GBPS x il_hol_frac(4)) takes the same
+  model at integration (IL_DOOR_GBPS -> CH_GBPS, il_hol_frac -> door_hol_frac, IL_DOOR_RD -> DOOR_RD; -0.08 %).
+  - **Open, not priced: far-apart streams in one bank.** DRM's 43-45 B/clk and IBW's single-bank il reader sets at
+    41.5-46.0 (il_head's bank-0 pages of 8 K rows span ~2 MB) sit up to ~10 % under the model's 47.1: likely GDDR
+    row / bank activity across concurrent streams. Not release-blocking unless a pick depends on it.
+  - **The unit** (GDDR-side GB/s or a NoC-side B/AICLK limit) cannot be told apart at 1.30-1.35 GHz, where every door
+    measurement ran; exabox 270143 times ff1_8b M 2048 fp32 L1 in place vs prepared (the same plan) on a Galaxy chip at
+    the 75 W clamp, where the two differ by ~35 % (below when it lands).
 - **Round 3: gdn_inproj M 512 Galaxy chip 1, NOT priced.** Bank occupancy (exabox 269774 zones, chip 22): with Kt = 80
   (Kt % 8 == 0) a block's 32 activation pages sit in 2 banks (16 each, 1,598 cycles at the door's 20.5 B/clk: the
   price's blk_in0_rd); the strips put 831-889 cycles of in1 on every bank. Old (12 x 8, pcn 11) and new (11 x 8, pcn 12)
@@ -7096,8 +7117,8 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   weight has one strip per bank, so a chunk's weight sits in 4 of the 8 banks), the 2D 11 x 8 vs 12 x 8 data movement
   (gdn). Round 3 (in progress): the bank map is priced in both (`_cost2d.segments_2d` / C++ `segments_2d`, the 2D in1
   shape, response overlap and lower bound read Cfg out_perm); alone it raises the in-place chunk's price 1-7 % against a
-  measured ~13 %. Round 3's zones (270066) found the rest: the 4 banks' doors at 44.6 B/AICLK, now priced (DOOR_RD_BCLK,
-  §2.32 round 3); _pyref's in-place ff1 fp32 L1 pick returns to the old (= tt) plan. il_head QB2: the in-op compute is
+  measured ~13 %. Round 3's zones (270066) found the rest: the 4 banks' doors, one door column, priced in round 4 by the
+  shared door model (§2.32 round 4: GDDR channel x the column FIFO's head-of-line); _pyref's in-place ff1 fp32 L1 pick returns to the old (= tt) plan. il_head QB2: the in-op compute is
   the isolated compute (0.25 %), so nothing in the compute term moves it; IBW's 1D read. gdn: bank occupancy is equal for
   both grids, not the differential; open. Not run: the
   70-cell NAT pick diff on p03t06's dies (the host's tt-smi cannot run, so the harvest was not recorded, and the sandbox

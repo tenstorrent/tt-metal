@@ -119,6 +119,57 @@ def ch_bclk(f_ghz):
     return CH_GBPS / f_ghz
 
 
+# ---- the DRAM door read model shared by the 1D il read and the 2D strip read (CMO round 4, DESIGN.md 2.32)
+# One door = its GDDR channel (CH_GBPS, the GDDR clock: IBW 267697 / 269155 one door alone, 16 readers, 1088 B: 46.8-47.0
+# B/clk at 1.345 GHz = 63.0-63.2 GB/s, alignment and request VC alike; 2048 B 47.4); a request costs at least T_REQ_MIN
+# (576 B: 32.0 B/clk); one door column's four doors take reads from one request FIFO, each holding DOOR_RD accepted
+# reads (door_hol_frac); the door's responses leave on one NoC link (LINK_B per AICLK, one header flit per packet).
+T_REQ_MIN = _c("T_REQ_MIN", 18.0, "cycles", "MECH", "one door's floor per read request: IBW 269155 576 B at 32.0-32.2 "
+                                                  "B/clk (1088 B and up are byte-bound) at 1.345 GHz")
+DOOR_RD = _c("DOOR_RD", 8, "reads", "MECH", "reads a DRAM door accepts: the light-stream latency below row 7 (72 = 8 + "
+                                          "4 x 16 queued) [M] NTP 266622 (_mode1d IL_DOOR_RD)")
+DOOR_HOL_N = 20000
+DOOR_COLS = ((0, 1, 2, 3), (4, 5, 6, 7))  # the banks of each door column (EP_NOC0 x 0 / x 9)
+
+
+_HOL = {}
+
+
+def door_hol_frac(k, cap=DOOR_RD, n=DOOR_HOL_N):
+    """A door column's reads leave its one request FIFO in order, each only when its door holds fewer than `cap`
+    accepted reads; the merged readers' door order is independent (a fixed LCG). Each door serves one read per slot.
+    -> the fraction of the door rate each of k doors delivers (IBW round 6, `_mode1d.il_hol_frac`, the same code)."""
+    if k <= 1:
+        return 1.0
+    if (k, cap, n) in _HOL:
+        return _HOL[(k, cap, n)]
+    import collections
+    x = 1
+    busy = [0] * k
+    fins = [collections.deque() for _ in range(k)]
+    t = 0
+    for _ in range(n):
+        x = (1103515245 * x + 12345) & 0x7FFFFFFF
+        d = (x >> 16) % k
+        q = fins[d]
+        while q and q[0] <= t:
+            q.popleft()
+        while len(q) >= cap:
+            v = q.popleft()
+            t = v if v > t else t
+        st = t if t > busy[d] else busy[d]
+        busy[d] = st + 1
+        q.append(st + 1)
+    _HOL[(k, cap, n)] = r = n / (k * max(busy))
+    return r
+
+
+def door_read_cycles(nbytes, f_ghz, k=1):
+    """AICLK cycles one door spends on one read of nbytes with k doors of its column busy: the channel's bytes behind the
+    column FIFO, at least T_REQ_MIN, at least its response flits on the door's link (one header flit per packet)."""
+    return max(nbytes / (ch_bclk(f_ghz) * door_hol_frac(k)), T_REQ_MIN, flits(nbytes) * FLIT / LINK_B)
+
+
 # ------------------------------------------------------------------------------------------------ geometry and routes
 class Die:
     """Physical positions of the logical worker grid. phys_x[i] = physical NoC0 column of logical column i (harvest);

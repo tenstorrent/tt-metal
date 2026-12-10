@@ -98,10 +98,6 @@ CONST = {
                   "in the stream)"),
     "CH0_GBPS": (65.6, "GB/s per DRAM channel, request bytes (busiest-bank rate) [M] MEAS_dm s2 run B"),
     "REQ_A_NS": (5.0, "ns fixed cost per DRAM request [M] MEAS_dm s2 run A (3-7 ns)"),
-    "DOOR_RD_BCLK": (44.6, "CMO-3: B/AICLK one DRAM door delivers to row-0 strip readers when its bank alone holds a chunk's "
-                     "strip bytes (in1_block_us door term) [M] DRM probe exabox 263451 (one bank, 8-32 readers, 1088 B: "
-                     "42-44.7, saturating 44.6); a NoC-side limit in AICLK cycles: ff1 M512 fp32 in place at ~1.06 GHz "
-                     "runs its 4-bank chunks at 42.5 B/clk (exabox 270066), not the channel's 63 GB/s (57 B/clk there)"),
     "LINK_B_CLK": (64.0, "B/AICLK NoC link / core port [B] NOC-1"),
     # multicast (linked data packets + flag)
     "MC_PR_CYC": (270.0, "cycles first packet: 256 + 14 + 16.06 x H [M] NOC-19, MEAS_dm s3"),
@@ -919,16 +915,23 @@ EP_ROW = (9, 0, 7, 3, 9, 1, 6, 4)
 
 @lru_cache(maxsize=65536)
 @lru_cache(maxsize=65536)
-def _in1_bank_max(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, perm=0):
-    """CMO-3: the most strip bytes one DRAM bank serves per K block over every column reader."""
-    by = [0] * 8
+def _in1_door_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, perm=0):
+    """CMO-3 round 4: the busiest DRAM door's time for one K block of strip reads (every column reader's strip-row
+    requests, one per strip segment and K row), each priced by the shared door model (_noc.door_read_cycles: the GDDR
+    channel behind its column's request FIFO, k = that column's doors with reads in the block)."""
+    reqs = [[] for _ in range(8)]
     for x in range(nbx):
         n0, n1 = nt0 + x * pcn, nt0 + min(Nt, (x + 1) * pcn)
         for c0, w, bank in segments_2d(Nt_full, perm):
             lo, hi = max(n0, c0), min(n1, c0 + w)
             if lo < hi:
-                by[bank] += ibw * (hi - lo) * w_tb
-    return max(by)
+                reqs[bank].append((hi - lo) * w_tb)
+    t = 0.0
+    for col in _noc.DOOR_COLS:
+        k = sum(1 for b in col if reqs[b])
+        for b in col:
+            t = max(t, ibw * sum(_noc.door_read_cycles(sz, f, k) for sz in reqs[b]))
+    return t / (f * 1e3)
 
 
 def resp_overlap(pcn, nbx, nby, nt0, Nt, Nt_full, ibw, w_tb, perm=0):
@@ -1021,12 +1024,12 @@ def in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, req_us=None, tr=False
         # 19-26 B/clk per channel whatever the request size), all nbx of them reading every block
         agg = c1_bclk(nbx) * f
         per = link / (agg / nbx * 1e3)
-    # CMO-3 (DESIGN.md 2.32): each bank's strip bytes through its door at DOOR_RD_BCLK (B / AICLK). Binds only where
-    # few banks hold a block's strips (an in-place weight's N chunk: 4 of 8); eight even banks (357 B/clk) never
-    # reach the row-0 cap (<= 240)
-    door = _in1_bank_max(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, perm) / (C["DOOR_RD_BCLK"] * f * 1e3) \
-        if cmo_enabled() else 0.0
-    return max(link / (C["LINK_B_CLK"] * f * 1e3), nreq_max * req, tot / (agg * 1e3) if agg else 0.0, occ, per, door)
+    # CMO-3 round 4 (DESIGN.md 2.32): the banks through the shared door model (_noc.door_read_cycles, the one the 1D il
+    # read uses) in place of the bank occupancy at CH0_GBPS + REQ_A_NS; binds where few banks hold a block's strips (an
+    # in-place weight's N chunk: 4 of 8); AMM_DEBUG=CMO=0 keeps the occupancy
+    if cmo_enabled():
+        occ = _in1_door_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, perm)
+    return max(link / (C["LINK_B_CLK"] * f * 1e3), nreq_max * req, tot / (agg * 1e3) if agg else 0.0, occ, per)
 
 
 def in1_req_us(f, in0_gbps=0.0, atb=2048):
