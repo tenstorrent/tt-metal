@@ -5,6 +5,7 @@
 #define PROFILE_KERNEL 1
 
 #include "api/dataflow/dataflow_api.h"
+#include "dev_mem_map.h"  // MEM_L1_UNCACHED_BASE
 #include "experimental/kernel_args.h"
 
 // Atomic semaphore receiver kernel that waits for atomic notifications
@@ -19,8 +20,9 @@ void kernel_main() {
     // Set up local semaphore for receiving atomic notifications
     // Note that semaphore is initialized by the host, to guarantee that it is ready when
     // sender starts without impacting the performance.
+    // Poll through the uncached alias: the NoC atomics update L1, not this core's data cache.
     volatile uint32_t* local_semaphore =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1_local_addr + semaphore_addr_offset);
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1_local_addr + semaphore_addr_offset + MEM_L1_UNCACHED_BASE);
 
     DeviceTimestampedData("Receiver Initial semaphore value", *local_semaphore);
     uint32_t expected_semaphore_value = num_of_transactions * expected_atomic_inc_value;
