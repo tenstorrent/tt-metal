@@ -65,7 +65,7 @@
 #include "impl/context/metal_context.hpp"
 #include "tt_metal/distributed/pinned_memory_cache.hpp"
 #include "tt_metal/distributed/mesh_device_impl.hpp"
-#include "tt_metal/impl/dispatch/system_memory_manager.hpp"
+#include "tt_metal/impl/dispatch/host_cq.hpp"
 #include "tt_metal/impl/dispatch/vector_aligned.hpp"
 
 namespace tt::tt_metal::distributed::test {
@@ -409,6 +409,10 @@ TEST_F(MeshBufferTest2x4, ShardedBufferInitialization) {
     EXPECT_EQ(sharded_buffer->size(), 16 << 10);
     EXPECT_EQ(sharded_buffer->global_layout(), MeshBufferLayout::SHARDED);
     EXPECT_EQ(sharded_buffer->device_local_size(), 2 << 10);
+    EXPECT_THAT(
+        [&] { (void)sharded_buffer->replicated_config(); },
+        ::testing::ThrowsMessage<std::runtime_error>(
+            ::testing::HasSubstr("Can only query the replicated config for a replicated MeshBuffer")));
 }
 
 TEST_F(MeshBufferTest2x4, ReplicatedBufferInitialization) {
@@ -421,6 +425,30 @@ TEST_F(MeshBufferTest2x4, ReplicatedBufferInitialization) {
     EXPECT_EQ(replicated_buffer->size(), 16 << 10);
     EXPECT_EQ(replicated_buffer->global_layout(), MeshBufferLayout::REPLICATED);
     EXPECT_EQ(replicated_buffer->device_local_size(), 16 << 10);
+    EXPECT_EQ(replicated_buffer->replicated_config().size, 16 << 10);
+}
+
+TEST_F(MeshBufferTest2x4, CreateViewKeepsSourceConfig) {
+    const DeviceLocalBufferConfig device_local_config{
+        .page_size = 1024, .buffer_type = BufferType::DRAM, .bottom_up = false};
+
+    auto replicated_buffer =
+        MeshBuffer::create(ReplicatedBufferConfig{.size = 16 << 10}, device_local_config, mesh_device_.get());
+    auto replicated_view = MeshBuffer::create_view(
+        *replicated_buffer, device_local_config, mesh_device_.get(), replicated_buffer->address());
+    EXPECT_EQ(replicated_view->address(), replicated_buffer->address());
+    EXPECT_EQ(replicated_view->global_layout(), MeshBufferLayout::REPLICATED);
+    EXPECT_EQ(replicated_view->replicated_config().size, 16 << 10);
+
+    const ShardedBufferConfig sharded_config{
+        .global_size = 16 << 10, .global_buffer_shape = {64, 128}, .shard_shape = {32, 32}};
+    auto sharded_buffer = MeshBuffer::create(sharded_config, device_local_config, mesh_device_.get());
+    auto sharded_view =
+        MeshBuffer::create_view(*sharded_buffer, device_local_config, mesh_device_.get(), sharded_buffer->address());
+    EXPECT_EQ(sharded_view->address(), sharded_buffer->address());
+    EXPECT_EQ(sharded_view->global_layout(), MeshBufferLayout::SHARDED);
+    EXPECT_EQ(sharded_view->size(), 16 << 10);
+    EXPECT_EQ(sharded_view->device_local_size(), 2 << 10);
 }
 
 TEST_F(MeshBufferTestSuite, EnqueueWriteMeshBufferValidSrcSize) {
@@ -1583,13 +1611,12 @@ TEST_F(MeshBufferTestSuite, EnqueueWriteShardsWithPinnedMemoryRegion) {
         tt_metal::experimental::ShardDataTransferSetPinnedMemory(write_transfer, pinned_shared);
         // The copy path puts the payload in the issue queue during the call; the pinned path writes only commands.
         // (lock_may_block() can't tell them apart: the barrier event is dropped if the write has already completed.)
-        auto& sysmem = mesh_device_->impl().get_device(coord)->sysmem_manager();
-        const auto cq_id = static_cast<uint8_t>(cq.id());
-        const uint32_t issue_queue_size = sysmem.get_issue_queue_size(cq_id);
-        const uint32_t issue_wr_ptr_before = sysmem.get_issue_queue_write_ptr(cq_id);
+        auto& hcq = host_cq(*mesh_device_->impl().get_device(coord), static_cast<uint8_t>(cq.id()));
+        const uint32_t issue_queue_size = hcq.issue_queue_size();
+        const uint32_t issue_wr_ptr_before = hcq.issue_queue_write_ptr();
         cq.enqueue_write_shards(mesh_buffer, {write_transfer}, /*blocking=*/false);
         const uint32_t issue_bytes =
-            (sysmem.get_issue_queue_write_ptr(cq_id) + issue_queue_size - issue_wr_ptr_before) % issue_queue_size;
+            (hcq.issue_queue_write_ptr() + issue_queue_size - issue_wr_ptr_before) % issue_queue_size;
         EXPECT_LT(issue_bytes, region.size) << "shard " << coord << ": the write went through the issue queue";
 
         // Read back the whole shard through the hugepage.
@@ -1715,6 +1742,65 @@ TEST_F(MeshBufferTestSuite, EnqueueWriteShardsWithPinnedMemoryFullRangeLargePage
         EXPECT_EQ(*src, dst);
         // Pinned memory should have been used, so locking may block.
         EXPECT_TRUE(pinned_shared->lock_may_block());
+    }
+}
+
+// The pinned path sends the whole buffer in one paged write, whose byte count the dispatcher holds in 32 bits.
+TEST_F(MeshBufferTestSuite, EnqueueWriteShardsWithPinnedMemoryOver4GiB) {
+    constexpr uint64_t page_size = 4096;
+    constexpr uint64_t buffer_size = (uint64_t{1} << 32) + page_size;
+    const auto pinning_parameters = tt_metal::experimental::GetMemoryPinningParameters(*mesh_device_);
+    if (!pinning_parameters.can_map_to_noc) {
+        GTEST_SKIP() << "Mapping host memory to NOC is not supported on this system";
+    }
+    if (pinning_parameters.max_total_pin_size < buffer_size) {
+        GTEST_SKIP() << "Pinned memory limit (" << pinning_parameters.max_total_pin_size
+                     << " B) is smaller than buffer size (" << buffer_size << " B)";
+    }
+    const Allocator& allocator = *mesh_device_->allocator();
+    if (allocator.get_bank_size(BufferType::DRAM) * allocator.get_num_banks(BufferType::DRAM) < buffer_size) {
+        GTEST_SKIP() << "Device DRAM is smaller than buffer size (" << buffer_size << " B)";
+    }
+
+    const DeviceLocalBufferConfig per_device_buffer_config{
+        .page_size = page_size, .buffer_type = BufferType::DRAM, .bottom_up = true};
+    const auto mesh_buffer =
+        MeshBuffer::create(ReplicatedBufferConfig{.size = buffer_size}, per_device_buffer_config, mesh_device_.get());
+
+    constexpr int device_read_align = 64;
+    using AlignedWords = std::vector<uint32_t, ttsl::aligned_allocator<uint32_t, device_read_align>>;
+    const auto source = std::make_shared<AlignedWords>(buffer_size / sizeof(uint32_t));
+    const uint32_t seed = std::random_device{}();
+    std::iota(source->begin(), source->end(), seed);
+    HostBuffer host_buffer(ttsl::Span<uint32_t>(source->data(), source->size()), MemoryPin(source));
+
+    const MeshCoordinate coord(0, 0);
+    const auto pinned_memory = tt_metal::experimental::PinnedMemory::Create(
+        *mesh_device_, MeshCoordinateRangeSet(MeshCoordinateRange(coord)), host_buffer, /*map_to_noc=*/true);
+    ASSERT_TRUE(pinned_memory);
+    if (!pinned_memory->get_noc_addr(mesh_device_->impl().get_device(coord)->id()).has_value()) {
+        GTEST_SKIP() << "Pinned memory has no NOC address for device at coord " << coord;
+    }
+
+    auto write_transfer = distributed::ShardDataTransfer{coord}.host_data(source->data());
+    tt_metal::experimental::ShardDataTransferSetPinnedMemory(write_transfer, pinned_memory);
+    auto& command_queue = mesh_device_->mesh_command_queue();
+    command_queue.enqueue_write_shards(mesh_buffer, {write_transfer}, /*blocking=*/false);
+
+    constexpr uint64_t readback_chunk_size = uint64_t{1} << 30;
+    std::vector<uint32_t> readback(readback_chunk_size / sizeof(uint32_t));
+    for (uint64_t chunk_offset = 0; chunk_offset < buffer_size; chunk_offset += readback_chunk_size) {
+        const uint64_t chunk_size = std::min(readback_chunk_size, buffer_size - chunk_offset);
+        const auto read_transfer = distributed::ShardDataTransfer{coord}
+                                       .host_data(readback.data())
+                                       .region(BufferRegion(chunk_offset, chunk_size));
+        command_queue.enqueue_read_shards({read_transfer}, mesh_buffer, /*blocking=*/true);
+        const uint32_t* chunk_begin = source->data() + (chunk_offset / sizeof(uint32_t));
+        const uint32_t* chunk_end = chunk_begin + (chunk_size / sizeof(uint32_t));
+        const auto [src_mismatch, dst_mismatch] = std::mismatch(chunk_begin, chunk_end, readback.begin());
+        ASSERT_EQ(src_mismatch, chunk_end)
+            << "first mismatch at word " << (src_mismatch - source->data()) << " (seed=" << seed
+            << "): actual=" << *dst_mismatch << ", expected=" << *src_mismatch;
     }
 }
 
