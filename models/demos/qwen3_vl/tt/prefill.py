@@ -366,7 +366,8 @@ class Qwen3VLPrefill:
         sh = list(t.shape)
         part = ttnn.slice(t, [0, 0, 0, 0], [n_blocks, sh[1], sh[2], sh[3]])
         rm = ttnn.to_layout(part, ttnn.ROW_MAJOR_LAYOUT)  # untilize on device
-        ttnn.deallocate(part)
+        if part.buffer_address() != t.buffer_address():
+            ttnn.deallocate(part)
         out = torch.cat([ttnn.to_torch(x) for x in ttnn.get_device_tensors(rm)], dim=1)
         ttnn.deallocate(rm)
         return out

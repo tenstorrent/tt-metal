@@ -19,7 +19,9 @@ class PatchMerger(LightweightModule):
         self.mesh_device = mesh_device
         self.args = args
         self.postshuffle_norm = postshuffle_norm
-        self.mlp_size = args.hf_config.vision_config.hidden_size * (args.hf_config.vision_config.spatial_merge_size**2)
+        self.mlp_size = args.hf_config.vision_config.hidden_size * (
+            args.hf_config.vision_config.spatial_merge_size**2
+        )
         state_dict_prefix = (
             args.get_state_dict_prefix(self.__class__.__name__) if state_dict_prefix is None else state_dict_prefix
         )
