@@ -20,13 +20,6 @@ namespace ttnn::prim {
 // bounds out.
 bool slice_tile_program_is_row_free(const SliceParams& args, const SliceInputs& tensor_args);
 
-// Returns true when a row-free slice has at least one output tile per core,
-// counting its logical elements / 1024, rounded down, which never exceeds its
-// tile count. Its core set is then the whole grid at every row count, and the
-// hash leaves the output's rows out too. With fewer tiles the core set follows
-// the output's tile count, so the hash keeps the whole output spec.
-bool slice_tile_program_fills_grid(const SliceParams& args, const SliceInputs& tensor_args);
-
 struct SliceTileProgramFactory {
     static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const SliceParams& args, const SliceInputs& tensor_args, Tensor& output);
