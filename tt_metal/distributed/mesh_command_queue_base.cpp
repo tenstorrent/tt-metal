@@ -30,7 +30,7 @@
 #include <tt-metalium/observability/capture_hooks.hpp>
 #include "tt_cluster.hpp"
 #include "dispatch/dispatch_settings.hpp"
-#include "dispatch/system_memory_manager.hpp"
+#include "dispatch/host_cq.hpp"
 #include "tt_metal/distributed/mesh_device_impl.hpp"
 #include "tt_metal/distributed/mesh_event_impl.hpp"
 
@@ -190,7 +190,7 @@ bool MeshCommandQueueBase::event_completed(const MeshEvent& event) {
     const uint32_t cq_id = event.impl().mesh_cq_id();
     const uint32_t event_id = event.impl().id();
     for (auto* device : mesh_device_->impl().get_devices()) {
-        if (device->sysmem_manager().get_last_completed_event(cq_id) < event_id) {
+        if (host_cq(*device, cq_id).last_completed_event() < event_id) {
             return false;
         }
     }
