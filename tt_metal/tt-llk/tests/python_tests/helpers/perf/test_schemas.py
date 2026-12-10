@@ -701,10 +701,11 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_fast_untilize": {
-        "version": 5,
+        "version": 6,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
+            "configure_remap",
             "dest_acc",
             "dest_sync",
             "formats.input_A",

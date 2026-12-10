@@ -126,6 +126,16 @@ class MATMUL_ROW_MOP(TemplateParameter):
 
 
 @dataclass
+class CONFIGURE_REMAP(TemplateParameter):
+    """Blackhole fast untilize: False selects the skip-remap math init (Dest remap already configured)."""
+
+    configure_remap: bool = True
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool CONFIGURE_REMAP = {str(self.configure_remap).lower()};"
+
+
+@dataclass
 class ADDRMOD_CALLER_SCOPED(TemplateParameter):
     """Scalar-block multiply: the kernel brackets its executes with the addrmod set/restore helpers."""
 

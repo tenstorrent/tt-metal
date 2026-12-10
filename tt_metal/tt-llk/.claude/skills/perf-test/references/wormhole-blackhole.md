@@ -86,6 +86,11 @@ work unless the measured operation itself requires it.
   on Blackhole it ignores `num_tiles`, so there is no multi-tile pack MOP. On
   both, a two-face pack issues one tile per call, as `pack_l1_acc_test.cpp`
   does.
+- A kernel that runs its own fixed Dest sync builds the same measured loop
+  for every ambient `dest_sync`. Perf then measures `DestSync.Half` only,
+  with a comment in the perf module, and functional keeps both. Blackhole
+  fast untilize does this (`FAST_UNTILIZE_PERF_DEST_SYNC_MODES`); the
+  comparer reports `Full` as an expected perf subset.
 
 ## Measured relations (pack L1 accumulate, Wormhole)
 
