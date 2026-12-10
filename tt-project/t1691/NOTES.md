@@ -58,6 +58,18 @@ holds of under 4 min), pushes them to yyz2-c31u02 `/mnt/raid/smarton/fasth3-t167
   1663; TT Console's LightX2V clip if on record, else 'not known'); arm P under 0.95 or no visible fault on record: one
   paragraph of what is known, no third job. Obligation o569: `ttp obligation progress o569` at least every 2 h.
 
+## State at 02:45 EST (after the 5th compaction)
+
+- `drive1691.py` written: the copy of task 1678's driver plus `PATCH`/`CHUNKS`, `_config`, `_seen`, `_Chunks`, `_patch(tr, rec)`
+  (class-level wrappers keyed by id for to_out, ff2, adaln_proj; the SDPA op wrapper; the three patch groups; restore),
+  the call in `before_step` right before the saver's install, `refusal.json` on any exception of the arm (with
+  `"memory": true|false`), `patch`/`chunks`/`patches` in arm.json. Parses; killscan clean. Arms: arm-S, arm-F, arm-P, arm-Pc.
+- SDPA patch rule (task 1196's): the fidelity in force (`sdpa_matmul_fidelity`, else the compute config's) moves into the
+  compute config, `fp32_dest_acc_en=True`, `sdpa_matmul_fidelity=None`, program config cache cleared: only the accumulation changes.
+- The visible fault from records: `FAULT-1691.md` (no artifact on record; more motion, a push-in, a few grey levels; no
+  TT Console clip of this request on record).
+- Still to write: `job1691.sh`, `chain1691.sh`. No device job yet, no file of this task on any box, no ledger entry yet.
+
 ## Exact next step
 
 1. Write `drive1691.py` (copy of `../t1678/drive1678.py`, T1678_ to T1691_, plus the patch code), `job1691.sh`
