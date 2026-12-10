@@ -181,10 +181,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
                 const DataFormat math_format     = static_cast<DataFormat>(formats.math);
                 const DataFormat dest_src_format = ckernel::math::dest_src_format<is_fp32_dest_acc_en>(math_format);
-                _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE>(
-                    REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCA ? dest_src_format : math_format,
-                    REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCB ? dest_src_format : math_format,
-                    tensor_shape);
+                const DataFormat src_a_format    = REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCA ? dest_src_format : math_format;
+                const DataFormat src_b_format    = REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCB ? dest_src_format : math_format;
+                _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE>(src_a_format, src_b_format, tensor_shape);
                 for (int block = 0; block < num_blocks; block++)
                 {
                     for (int n = 0; n < num_tiles_accum; n++)
@@ -192,7 +191,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         for (int tile = 0; tile < tiles_in_block; tile++)
                         {
                             const int global_tile_idx = block * tiles_in_block + tile;
-                            _llk_math_eltwise_binary_<ELTWISE_BINARY_OP, REUSE_DEST_TYPE>(global_tile_idx, tensor_shape);
+                            _llk_math_eltwise_binary_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE>(
+                                global_tile_idx, tensor_shape, src_a_format, src_b_format);
                         }
                     }
                     if constexpr (PERF_RUN_TYPE != PerfRunType::MATH_ISOLATE)

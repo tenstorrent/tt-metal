@@ -81,12 +81,18 @@ class EltwiseFpu(Fpu):
         if compute_unit.broadcast_type != BroadcastType.None_:
             return f"_llk_math_eltwise_binary_broadcast_({block.tile_id_dest});\n"
 
+        math_fidelity = compute_unit.math_fidelity.cpp_enum_value
         tensor_shape = operation.tile_shape.cpp_value
         reuse_dest = compute_unit.reuse_dest.cpp_enum_value
+        acc_to_dest = compute_unit.acc_to_dest.cpp_enum_value
+        # The same source formats init was given, so execute picks the same phase schedule.
+        src_a_format, src_b_format = fidelity_source_formats(
+            config, operation, compute_unit
+        )
 
         return (
-            f"_llk_math_eltwise_binary_<ckernel::EltwiseBinaryType::{op}, {reuse_dest}>"
-            f"({block.tile_id_dest}, {tensor_shape});\n"
+            f"_llk_math_eltwise_binary_<ckernel::EltwiseBinaryType::{op}, {math_fidelity}, {reuse_dest}>"
+            f"({block.tile_id_dest}, {tensor_shape}, {src_a_format}, {src_b_format}, {acc_to_dest});\n"
         )
 
     def uninit(
