@@ -3,8 +3,10 @@ description: >-
   Checks out tenstorrent/tt-emule-blaze (private) at the commit in .github/emule-pin.txt
   for emule-l2-nightly.yaml. Gets a read token from the OSPO Vault, checks out, revokes
   the token and leaves the tailnet before the job runs any other code. The calling job
-  must name `environment: emule-read` and grant `id-token: write`. tt-metal is public:
-  never upload or cache the tree, or anything built from it.
+  must name `environment: emule-read` and grant `id-token: write`, and must run this
+  before any checkout that turns on cachew: the private repository never goes through
+  the checkout cache. tt-metal is public: never upload or cache the tree, or anything
+  built from it.
 
 inputs:
   pin-file:
@@ -48,8 +50,9 @@ runs:
         role: tenstorrent--tt-metal--emule-read
         github-token: tenstorrent--tt-metal--emule-read
     - name: Checkout tt-emule-blaze at the pin
-      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      uses: tenstorrent/tt-metal/.github/actions/cachew-checkout@7586e1e528b173057dbaa828c9ae1fa945fd2a9f # cachew checkout
       with:
+        cachew: false
         repository: tenstorrent/tt-emule-blaze
         ref: ${{ steps.pin.outputs.sha }}
         path: ${{ inputs.path }}

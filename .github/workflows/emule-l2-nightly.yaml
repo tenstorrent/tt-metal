@@ -139,6 +139,23 @@ jobs:
       matrix:
         include: ${{ fromJson(needs.plan.outputs.sweep) }}
     steps:
+      # tt-emule-blaze first, while no checkout has turned cachew on (see the action).
+      - uses: tenstorrent/tt-metal/.github/actions/cachew-checkout@7586e1e528b173057dbaa828c9ae1fa945fd2a9f # cachew checkout
+        with:
+          cachew: false
+          path: emule-action
+          sparse-checkout: |
+            .github/actions/emule-checkout
+            .github/emule-pin.txt
+          persist-credentials: false
+      # The shards start together; spread their Vault sign-ins.
+      - name: Stagger the Vault sign-in
+        run: sleep $(( ${{ strategy.job-index }} * 10 ))
+      - name: Check out tt-emule-blaze
+        id: emule
+        uses: ./emule-action/.github/actions/emule-checkout
+        with:
+          pin-file: emule-action/.github/emule-pin.txt
       - uses: tenstorrent/tt-metal/.github/actions/cachew-checkout@7586e1e528b173057dbaa828c9ae1fa945fd2a9f # cachew checkout
         with:
           path: tt-metal
@@ -150,14 +167,6 @@ jobs:
           cd tt-metal
           git submodule update --init --depth=1 tt_metal/third_party/umd
           git submodule update --init --depth=1 tt_metal/third_party/tracy
-      # The shards start together; spread their Vault sign-ins.
-      - name: Stagger the Vault sign-in
-        run: sleep $(( ${{ strategy.job-index }} * 10 ))
-      - name: Check out tt-emule-blaze
-        id: emule
-        uses: ./tt-metal/.github/actions/emule-checkout
-        with:
-          pin-file: tt-metal/.github/emule-pin.txt
       # In the shard: a build holds emule objects, so it is never uploaded or cached.
       - name: Build tt-metal against tt-emule
         env:
