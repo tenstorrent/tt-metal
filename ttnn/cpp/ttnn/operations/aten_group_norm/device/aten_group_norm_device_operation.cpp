@@ -4,8 +4,11 @@
 #include "aten_group_norm_device_operation.hpp"
 
 #include <array>
+#include <stdexcept>
 
 #include <fmt/format.h>
+
+#include <tt-metalium/tile.hpp>
 
 #include "aten_group_norm_planner.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
@@ -33,7 +36,7 @@ constexpr std::array<const char*, output_index::COUNT> kOutputNames{"out", "mean
 
 }  // namespace
 
-void check_support(const AtenGroupNormParams& /*attrs*/, const AtenGroupNormInputs& t) {
+void check_support(const AtenGroupNormParams& attrs, const AtenGroupNormInputs& t) {
     const Tensor& x = t.input;
     for (const auto& [name, p] :
          {std::pair<const char*, const std::optional<Tensor>&>{"weight", t.weight},
@@ -52,6 +55,15 @@ void check_support(const AtenGroupNormParams& /*attrs*/, const AtenGroupNormInpu
     }
     if (x.layout() != Layout::TILE) {
         throw UnsupportedAxisValue(fmt::format("aten_group_norm: layout={} not in SUPPORTED [TILE]", x.layout()));
+    }
+    // The engine checks its own call next (gen_group_norm._validate_call): of what the contract above leaves to it,
+    // only x's tile shape can still be refused, a ValueError.
+    const auto tile_shape = x.tensor_spec().tile().get_tile_shape();
+    if (detail::select_path(attrs, x) == ProgramPath::ENGINE && tile_shape != Tile().get_tile_shape()) {
+        throw std::invalid_argument(fmt::format(
+            "gen_group_norm: GroupNorm TILE input requires tile shape 32x32, got ({}, {})",
+            tile_shape[0],
+            tile_shape[1]));
     }
 }
 
@@ -128,8 +140,9 @@ void AtenGroupNormDeviceOperation::validate_on_program_cache_miss(
 }
 
 void AtenGroupNormDeviceOperation::validate_on_program_cache_hit(
-    const operation_attributes_t& attrs, const tensor_args_t& t) {
-    validate_outputs(attrs, t);
+    const operation_attributes_t& /*attrs*/, const tensor_args_t& /*t*/) {
+    // Nothing the key leaves out is left to check: compute_program_hash, which runs on every call before the lookup,
+    // has already checked the preallocated outputs (validate_outputs).
 }
 
 ttsl::hash::hash_t AtenGroupNormDeviceOperation::compute_program_hash(

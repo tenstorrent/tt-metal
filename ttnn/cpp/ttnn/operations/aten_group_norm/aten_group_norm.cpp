@@ -3,6 +3,7 @@
 
 #include "aten_group_norm.hpp"
 
+#include <cmath>
 #include <stdexcept>
 #include <utility>
 
@@ -44,7 +45,8 @@ std::string tuple_text(const std::vector<int64_t>& dims) {
 std::string list_text(const std::vector<int64_t>& dims) { return fmt::format("[{}]", fmt::join(dims, ", ")); }
 
 // _check_contract of aten_group_norm.py, in its order: ValueError (std::invalid_argument), and the weight / bias
-// dtype that differs from x's (UnsupportedAxisValue).
+// dtype that differs from x's (UnsupportedAxisValue). The type checks of its scalars are the binding's
+// (aten_group_norm_nanobind.cpp): a C++ caller passes typed values.
 MemoryFormat check_contract(
     const Tensor& x,
     const std::optional<Tensor>& weight,
@@ -186,6 +188,12 @@ std::tuple<Tensor, std::optional<Tensor>, std::optional<Tensor>> aten_group_norm
     };
     // The framework allocates the outputs before it validates: a refused call is refused here, allocating nothing.
     op::check_support(params, AtenGroupNormInputs{.input = x, .weight = weight, .bias = bias, .output_tensors = given});
+    // The programs take eps as fp32 bits; the Python packed it with struct.pack("<f"), which refuses a finite eps that
+    // rounds beyond the float32 range.
+    TT_FATAL(
+        !std::isfinite(eps) || std::isfinite(static_cast<float>(eps)),
+        "aten_group_norm: eps={} is out of the float32 range",
+        eps);
     std::vector<std::optional<Tensor>> outputs = ttnn::prim::aten_group_norm(x, weight, bias, given, params);
     return {
         *outputs[op::output_index::OUT],

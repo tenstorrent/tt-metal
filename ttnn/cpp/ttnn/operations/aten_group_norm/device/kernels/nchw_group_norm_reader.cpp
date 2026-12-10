@@ -4,10 +4,10 @@
 // aten_group_norm, NCHW path (Refinement 3): reader kernel. One source for every core (aten_group_norm_nchw.py).
 //
 // Runtime args: start, count (the core's run of x's flat tile order), rank (0: the core roots its first group
-// segment; r >= 1: it is the r-th contributor to that group, whose root is root_x / root_y), stats_x / stats_y (core
-// 0, where mean / rstd are assembled), num_remote, then num_remote (x, y) pairs: the later cores the core's last
-// rooted group spills onto, in rank order. Common args: the addresses of x, weight, bias, mean, rstd. The NoC this
-// kernel reads on is the descriptor's (_core_nocs: NoC1 on odd grid columns, NoC0 elsewhere).
+// segment; r >= 1: it is the r-th contributor to that group, whose root is root_x / root_y), num_remote, then
+// num_remote (x, y) pairs: the later cores the core's last rooted group spills onto, in rank order. Common args: the
+// addresses of x, weight, bias, mean, rstd, then stats_x / stats_y (core 0, where mean / rstd are assembled). The NoC
+// this kernel reads on is the descriptor's (_core_nocs: NoC1 on odd grid columns, NoC0 elsewhere).
 //
 // Schedule:
 //   1. issue the small reads (transaction id TRID_SMALL): the first face row of every group segment's first tile (its
@@ -298,14 +298,14 @@ void kernel_main() {
     [[maybe_unused]] const uint32_t b_addr = get_common_arg_val<uint32_t>(args::reader_common::BIAS_ADDR);
     [[maybe_unused]] const uint32_t mean_addr = get_common_arg_val<uint32_t>(args::reader_common::MEAN_ADDR);
     [[maybe_unused]] const uint32_t rstd_addr = get_common_arg_val<uint32_t>(args::reader_common::RSTD_ADDR);
+    [[maybe_unused]] const uint32_t stats_x = get_common_arg_val<uint32_t>(args::reader_common::STATS_X);
+    [[maybe_unused]] const uint32_t stats_y = get_common_arg_val<uint32_t>(args::reader_common::STATS_Y);
 
     const uint32_t start = get_arg_val<uint32_t>(args::reader_rt::START);
     const uint32_t count = get_arg_val<uint32_t>(args::reader_rt::COUNT_TILES);
     const uint32_t rank = get_arg_val<uint32_t>(args::reader_rt::RANK);
     const uint32_t root_x = get_arg_val<uint32_t>(args::reader_rt::ROOT_X);
     const uint32_t root_y = get_arg_val<uint32_t>(args::reader_rt::ROOT_Y);
-    [[maybe_unused]] const uint32_t stats_x = get_arg_val<uint32_t>(args::reader_rt::STATS_X);
-    [[maybe_unused]] const uint32_t stats_y = get_arg_val<uint32_t>(args::reader_rt::STATS_Y);
     const uint32_t num_remote = get_arg_val<uint32_t>(args::reader_rt::NUM_REMOTE);
     constexpr uint32_t REMOTE_ARGS = args::reader_rt::REMOTE_BASE;
 

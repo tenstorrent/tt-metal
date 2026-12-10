@@ -27,7 +27,7 @@ struct AtenGroupNormDeviceOperation {
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
 
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
-    // The key fixes the support decision and the plan; a hit checks only the preallocated outputs.
+    // The key fixes the support decision and the plan, and compute_program_hash checked the preallocated outputs.
     static void validate_on_program_cache_hit(const operation_attributes_t&, const tensor_args_t&);
 
     static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t&, const tensor_args_t&);
@@ -40,7 +40,8 @@ struct AtenGroupNormDeviceOperation {
     static void validate_outputs(const operation_attributes_t&, const tensor_args_t&);
 };
 
-// SUPPORTED of aten_group_norm.py (dtype, layout; weight / bias of x's dtype): throws UnsupportedAxisValue.
+// SUPPORTED of aten_group_norm.py (dtype, layout; weight / bias of x's dtype): throws UnsupportedAxisValue; then the
+// engine's own call check (a tile shape other than 32x32 on the channels_last engine): std::invalid_argument.
 void check_support(const AtenGroupNormParams& attrs, const AtenGroupNormInputs& t);
 
 }  // namespace ttnn::operations::aten_group_norm

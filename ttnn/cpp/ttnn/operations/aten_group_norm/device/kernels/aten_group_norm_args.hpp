@@ -18,17 +18,16 @@ namespace aten_group_norm {
 namespace lanes {
 
 namespace cb {
-constexpr uint32_t X = 0;               // "cb_x": the unit's x tiles (resident) or the ring (streamed)
-constexpr uint32_t OUT = 1;             // "cb_out"
-constexpr uint32_t PIVOTS = 2;          // "cb_pivots": float32 pivot table per moment window
-constexpr uint32_t PARTIALS = 3;        // "cb_partials": ROWS / COLS row / column sums
-constexpr uint32_t COEFS = 4;           // "cb_coefs"
-constexpr uint32_t GSTATS = 5;          // "cb_gstats": GRID mean / rstd per group
-constexpr uint32_t GSTATS_OUT = 6;      // "cb_gstats_out": GRID with statistics
-constexpr uint32_t STAGE = 7;           // "cb_stage": reader scratch
-constexpr uint32_t STATS_INBOX = 8;     // "cb_stats_inbox": core 0 (ROWS / COLS with statistics)
-constexpr uint32_t STATS_TILES = 9;     // "cb_stats_tiles": the (N, G) tile images
-constexpr uint32_t LAST = STATS_TILES;  // highest id: checked against hal::get_num_dataflow_buffers()
+constexpr uint32_t X = 0;            // "cb_x": the unit's x tiles (resident) or the ring (streamed)
+constexpr uint32_t OUT = 1;          // "cb_out"
+constexpr uint32_t PIVOTS = 2;       // "cb_pivots": float32 pivot table per moment window
+constexpr uint32_t PARTIALS = 3;     // "cb_partials": ROWS / COLS row / column sums
+constexpr uint32_t COEFS = 4;        // "cb_coefs"
+constexpr uint32_t GSTATS = 5;       // "cb_gstats": GRID mean / rstd per group
+constexpr uint32_t GSTATS_OUT = 6;   // "cb_gstats_out": GRID with statistics
+constexpr uint32_t STAGE = 7;        // "cb_stage": reader scratch
+constexpr uint32_t STATS_INBOX = 8;  // "cb_stats_inbox": core 0 (ROWS / COLS with statistics)
+constexpr uint32_t STATS_TILES = 9;  // "cb_stats_tiles": the (N, G) tile images
 }  // namespace cb
 
 namespace sem {
@@ -88,7 +87,6 @@ constexpr uint32_t RESULT = 8;        // "cb_result"
 constexpr uint32_t STATS_INBOX = 9;   // "cb_stats_inbox"
 constexpr uint32_t STATS_TILES = 10;  // "cb_stats_tiles"
 constexpr uint32_t X_RING = 11;       // "cb_x_ring" (streamed only)
-constexpr uint32_t LAST = X_RING;
 }  // namespace cb
 
 namespace sem {
@@ -108,10 +106,12 @@ constexpr uint32_t WRITER_IN_SET = 1;
 // Reader: compile-time TensorAccessorArgs x, weight, bias, mean, rstd. Per-core: the fixed slots, then NUM_REMOTE
 // (x, y) NoC pairs from REMOTE_BASE (RTArgList::append).
 namespace reader_rt {
-enum : uint32_t { START, COUNT_TILES, RANK, ROOT_X, ROOT_Y, STATS_X, STATS_Y, NUM_REMOTE, REMOTE_BASE };
+enum : uint32_t { START, COUNT_TILES, RANK, ROOT_X, ROOT_Y, NUM_REMOTE, REMOTE_BASE };
 }  // namespace reader_rt
+// stats core's NoC coordinates (core 0, where mean / rstd are assembled) are the same on every core: common args
+// after the addresses.
 namespace reader_common {
-enum : uint32_t { X_ADDR, WEIGHT_ADDR, BIAS_ADDR, MEAN_ADDR, RSTD_ADDR, COUNT };
+enum : uint32_t { X_ADDR, WEIGHT_ADDR, BIAS_ADDR, MEAN_ADDR, RSTD_ADDR, STATS_X, STATS_Y, COUNT };
 }  // namespace reader_common
 
 // Writer: compile-time TensorAccessorArgs out.
@@ -173,7 +173,6 @@ constexpr uint32_t SCALE_SHIFT_FP32 = 32;
 constexpr uint32_t STATS_ROWS = 33;
 constexpr uint32_t STATS_STAGE = 34;
 constexpr uint32_t PIVOT_STATS_FP32 = 35;
-constexpr uint32_t LAST = PIVOT_STATS_FP32;
 }  // namespace cb
 
 // Page bytes of the two byte-sized CB pages (load credit; the stats stage minimum) and the regime word's run.
@@ -183,7 +182,6 @@ constexpr uint32_t PIVOT_FLAG_BYTES = 64;
 // Structure constants of the scheme (named compile-time args "num_stats", "spread_matrices").
 constexpr uint32_t NUM_STATS = 2;
 constexpr uint32_t SPREAD_MATRICES = 2;
-constexpr uint32_t TILE_ROWS = 32;
 
 namespace sem {
 constexpr uint32_t GATHER = 0;      // "sem_gather"
