@@ -444,12 +444,16 @@ void py_module(nb::module_& mod) {
             memory_config (ttnn.MemoryConfig, optional): the optional output memory configuration.
             sub_core_grids (ttnn.CoreRangeSet, optional): the optional sub core grids. Defaults to `None`.
             pad_value (float, optional): the optional pad value. Defaults to `0.0f`.
-            runtime_shapes (bool, optional): for an interleaved bfloat16 or float32 device tensor of rank 2 to 4
-                with 32x32 tiles and a DRAM interleaved output, one program serves every shape with the same last dim
-                and rank, at more host time per call, while rows are at most 32 tiles (wider rows can take the
-                padding ops' block factory, depending on the shape); the padding ops' programs then also serve
-                whole-tile shapes. The output memory config defaults to the input's, so an L1 input needs
-                memory_config=ttnn.DRAM_MEMORY_CONFIG. Has no effect on other tensors. Defaults to `False`.
+            runtime_shapes (bool, optional): one program serves every shape with the same last dim and rank, at
+                more host time per call. It applies to a device tensor that is
+
+                - interleaved, bfloat16 or float32, of rank 2 to 4, with 32x32 tiles,
+                - written to a DRAM interleaved output (the output memory config defaults to the input's, so an
+                  L1 input needs ``memory_config=ttnn.DRAM_MEMORY_CONFIG``),
+                - at most 32 tiles wide (wider rows can take a block factory that is built per shape).
+
+                Shapes whose last two dims are whole tiles then use this program too, instead of
+                tilize or untilize's own. It has no effect on other tensors. Defaults to `False`.
 
         Note:
             MX formats (``ttnn.MX_DTYPES``: ``ttnn.mxfp8_e4m3``, ``ttnn.mxfp8_e5m2``, ``ttnn.mxfp6_e2m3``, ``ttnn.mxfp6_e3m2``, ``ttnn.mxfp4``, ``ttnn.mxint8``, ``ttnn.mxint4``, ``ttnn.mxint2``; Quasar only) exist in TILE layout only. Converting an
