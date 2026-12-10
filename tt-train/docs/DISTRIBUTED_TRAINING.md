@@ -75,6 +75,15 @@ autograd_ctx.initialize_parallelism_context(
 )
 ```
 
+With context parallelism, `cp` takes a `ContextParallelConfig`, and the call also sets up the distributed context and
+the FABRIC sockets ring attention uses:
+
+```python
+autograd_ctx.initialize_parallelism_context(
+    DistributedConfig(enable_tp=True, cp=ContextParallelConfig(sharding=CpSharding.ZigZag))
+)
+```
+
 ---
 
 ## Parallelism Strategies Explained
@@ -511,8 +520,9 @@ In the device config, you can specify which parallelism strategies to use:
 - **`enable_sp`**: Enable Megatron sequence parallelism on top of TP (norms and residual adds run on a sequence-sharded stream; requires `enable_tp`, Llama only, `examples/train/train.py` only)
 - **`enable_ddp`**: Enable data parallelism (replicate model, shard data)
 - **`enable_pp`**: Enable pipeline parallelism (shard layers sequentially)
-- **`enable_cp`**: Enable context parallelism (shard input along sequence dimension)
+- **`enable_cp`**: Enable context parallelism (shard input along sequence dimension). In `examples/train/train.py` (Llama only) it runs alone or with `enable_tp`; DDP, FSDP and SP with CP are rejected
 - **`cp_reuse_forward_kv`**: With CP, ring attention keeps the forward's K/V for backward instead of shifting them again (default off; costs 2 × (cp_size − 2) K-sized tensors per device per layer that holds them)
+- **`cp_sharding`**: How CP splits the sequence: `contiguous` (default) gives device d block d of N; `zigzag` gives it blocks d and 2N−1−d of 2N, which balances causal ring attention. Needs `enable_cp: true`, a sequence length divisible by 2 × cp_size with a tile-aligned half per device (local sequence a multiple of 64). Design and results: [CONTEXT_PARALLEL_ZIGZAG.md](CONTEXT_PARALLEL_ZIGZAG.md)
 
 ### Mesh Shape Determination
 
@@ -549,7 +559,7 @@ Examples:
 - `mesh_shape: [1, 32]`, `enable_tp: true` → TP on axis 1 (the non-trivial axis), 32 TP devices
 - `mesh_shape: [32, 1]`, `enable_ddp: true` → DDP on axis 0 (the non-trivial axis), 32 DDP replicas
 - `mesh_shape: [4, 8]`, `enable_ddp: true` + `enable_tp: true` → DDP on axis 0 (4 replicas), TP on axis 1 (8 devices/replica)
-- `mesh_shape: [8, 4]`, `enable_ddp: true` + `enable_cp: true` → DDP on axis 0 (8 replicas), CP on axis 1 (4 shards)
+- `mesh_shape: [8, 4]`, `enable_ddp: true` + `enable_cp: true` → DDP on axis 0 (8 replicas), CP on axis 1 (4 shards); C++ only, the Python config rejects DDP with CP
 - `mesh_shape: [4, 8]`, `enable_cp: true` + `enable_tp: true` → CP on axis 0, TP on axis 1
 
 ### Implementation Details

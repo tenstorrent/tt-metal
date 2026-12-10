@@ -13,7 +13,7 @@
 #include <tt-metalium/workload/legacy/circular_buffer.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
@@ -65,11 +65,13 @@ ProgramDescriptor build_chip_program(
     const AllToAllMatmulInputs& tensor_args,
     std::vector<Tensor>& outputs,
     const ttnn::MeshCoordinate& coord) {
+    const uint32_t num_dataflow_buffers =
+        tt::tt_metal::experimental::get_device_properties(*tensor_args.input.device()).num_dataflow_buffers();
     TT_FATAL(
-        cb::ROPE_STAGE < hal::get_num_dataflow_buffers(),
+        cb::ROPE_STAGE < num_dataflow_buffers,
         "all_to_all_matmul: circular-buffer id {} exceeds the {} circular buffers of this architecture",
         cb::ROPE_STAGE,
-        hal::get_num_dataflow_buffers());
+        num_dataflow_buffers);
 
     const Tensor& input = tensor_args.input;
     const Tensor& weight = tensor_args.weight;
