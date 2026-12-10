@@ -14,6 +14,7 @@ SyntheticM4Weights.ffn_expert (same draws; only transposed), which verify() chec
 from __future__ import annotations
 
 import os
+import shutil
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
@@ -65,6 +66,10 @@ def build(cfg: M4Config, seed: int, layer: int, root=DEFAULT_ROOT, workers: int 
         return path
     path.parent.mkdir(parents=True, exist_ok=True)
     nbytes = _numel(cfg) * 2
+    free = shutil.disk_usage(path.parent).free
+    if free < nbytes * 1.2:  # ~84 GB per layer: refuse rather than fill a node's /tmp
+        raise OSError(f"expert bank {path} needs {nbytes / 2**30:.0f} GiB, only {free / 2**30:.0f} GiB free; "
+                      f"use another root or M4_EXPERT_BANK=0 (generate experts on demand)")
     with open(path, "wb") as f:
         f.truncate(nbytes)
     workers = workers or max(1, min(48, (os.cpu_count() or 8) - 8))

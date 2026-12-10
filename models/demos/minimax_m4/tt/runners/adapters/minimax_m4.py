@@ -18,6 +18,8 @@ Env:
   PREFILL_TTNN_CACHE            tilized weight cache root (default node-local /tmp/handrews-m4-prefill/wcache)
   EXPERT_DTYPE                  bf4 (default) | bf8 routed experts
   M4_LATENT_DTYPE               fp8 (default) | bf16 latent cache
+  M4_EXPERT_BANK                1 (default): routed experts from the node-local expert bank (built if missing, ~84 GB
+                                per MoE layer) | 0: drawn on demand from m4ref
 """
 
 from __future__ import annotations
@@ -127,8 +129,15 @@ class MiniMaxM4PrefillAdapter(PrefillModelAdapter):
         from models.demos.minimax_m4.tt.runtime import TtM4PrefillRuntime
 
         cfg = hf_config.m4
+        seed = int(os.environ.get("M4_SEED", "51"))
         layers = range(params.first_layer_idx, params.first_layer_idx + params.num_layers)
-        weights = BankedSyntheticM4Weights(cfg, seed=int(os.environ.get("M4_SEED", "51")), layers=list(layers))
+        if os.environ.get("M4_EXPERT_BANK", "1") == "1":
+            # Node-local bank (~84 GB per MoE layer, built once, in parallel): fast, needs the disk.
+            weights = BankedSyntheticM4Weights(cfg, seed=seed, layers=list(layers))
+        else:  # experts drawn on demand from m4ref (slower build; for nodes without room for the bank)
+            from m4ref import SyntheticM4Weights
+
+            weights = SyntheticM4Weights(cfg, seed)
         expert = ttnn.bfloat4_b if os.environ.get("EXPERT_DTYPE", "bf4") == "bf4" else ttnn.bfloat8_b
         return TtM4PrefillRuntime(mesh_device, cfg, weights, self._runtime_config(params),
                                   weight_cache_path=params.weight_cache_path, expert_weight_dtype=expert)

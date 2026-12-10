@@ -1,0 +1,13 @@
+{
+  "env": {
+    "PREFILL_MODEL": "minimax_m4",
+    "PREFILL_FABRIC_MODE": "2d",
+    "PREFILL_SP": "8",
+    "PREFILL_TP": "1",
+    "PREFILL_MAX_SEQ_LEN": "16384",
+    "PREFILL_NUM_USERS": "2",
+    "PREFILL_H2D_SERVICE_ID": "m4_prefill",
+    "PREFILL_LAYER_ACK_D2H": "0",
+    "PREFILL_USE_TRACE": "0"
+  }
+}
