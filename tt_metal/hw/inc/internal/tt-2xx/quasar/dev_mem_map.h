@@ -309,6 +309,11 @@
 #define MEM_SEM_LOCK_BASE MEM_MIMIR_CCE_NOC_SEM_LOCK_BASE
 #define MEM_SEM_CACHED_POOL_BASE MEM_MIMIR_CCE_SEM_CACHED_POOL_BASE
 #define MEM_SEM_CACHED_LOCK_BASE MEM_MIMIR_CCE_SEM_CACHED_LOCK_BASE
+#elif defined(COMPILE_FOR_IDLE_ERISC)
+#define MEM_SEM_CAS_RET_BASE MEM_NOC_CAS_RET_BASE
+#define MEM_SEM_LOCK_BASE MEM_NOC_SEM_LOCK_BASE
+#define MEM_SEM_CACHED_POOL_BASE MEM_IERISC_SEM_CACHED_POOL_BASE
+#define MEM_SEM_CACHED_LOCK_BASE MEM_IERISC_SEM_CACHED_LOCK_BASE
 #else
 #define MEM_SEM_CAS_RET_BASE MEM_NOC_CAS_RET_BASE
 #define MEM_SEM_LOCK_BASE MEM_NOC_SEM_LOCK_BASE
@@ -323,8 +328,14 @@
 #define MEM_SEM_CACHED_LOCK_SIZE MEM_DM_CACHED_SEM_LOCK_SIZE
 
 // Span covering all semaphore regions above, for the boot-time zeroing that treats them as one block.
+// An idle-eth CCE's pool and lock rows are not next to the other two regions, so it zeroes them alone.
+#if defined(COMPILE_FOR_IDLE_ERISC)
+#define MEM_SEM_REGIONS_BASE MEM_SEM_CACHED_POOL_BASE
+#define MEM_SEM_REGIONS_SIZE (MEM_SEM_CACHED_LOCK_BASE + MEM_SEM_CACHED_LOCK_SIZE - MEM_SEM_CACHED_POOL_BASE)
+#else
 #define MEM_SEM_REGIONS_BASE MEM_SEM_CAS_RET_BASE
 #define MEM_SEM_REGIONS_SIZE (MEM_SEM_CACHED_LOCK_BASE + MEM_SEM_CACHED_LOCK_SIZE - MEM_SEM_CAS_RET_BASE)
+#endif
 
 // Only DM0 needs an init-local staging area on a dispatch engine. RTA/semaphore kernel config overlays its start.
 #define MEM_DISPATCH_KERNEL_CONFIG_SIZE (2 * 1024)
@@ -484,8 +495,17 @@
 #define MEM_SUBORDINATE_IERISC_INIT_LOCAL_L1_BASE_SCRATCH MEM_IERISC_INIT_LOCAL_L1_BASE_SCRATCH
 #define MEM_IERISC_STACK_MIN_SIZE MEM_DM_STACK_MIN_SIZE
 #define MEM_SUBORDINATE_IERISC_STACK_MIN_SIZE MEM_IERISC_STACK_MIN_SIZE
-#define MEM_IERISC_BANK_TO_NOC_SCRATCH (MEM_IERISC_INIT_LOCAL_L1_BASE_SCRATCH + 1024)
+// The top of the scratch holds the cached semaphore pool and its lock rows.
+#define MEM_IERISC_BANK_TO_NOC_SCRATCH (MEM_IERISC_INIT_LOCAL_L1_BASE_SCRATCH + 1024 + MEM_DM_CACHED_SEM_LOCK_SIZE)
 #define MEM_IERISC_BANK_TO_NOC_SIZE (MEM_BANK_TO_NOC_XY_SIZE + MEM_BANK_OFFSET_SIZE)
+// Cached semaphore pool (DM_LOCAL_CACHED) and its lock rows, in the top of the init-local scratch, laid out as on
+// worker cores: pool first, lock directly after it. The loader only copies init data there for sections linked at
+// MEM_LOCAL_BASE, and a CCE build links none.
+#define MEM_IERISC_SEM_CACHED_LOCK_BASE (MEM_IERISC_BANK_TO_NOC_SCRATCH - MEM_DM_CACHED_SEM_LOCK_SIZE)
+#define MEM_IERISC_SEM_CACHED_POOL_BASE (MEM_IERISC_SEM_CACHED_LOCK_BASE - MEM_DM_CACHED_SEM_SIZE)
+#if (MEM_IERISC_SEM_CACHED_POOL_BASE % 64 != 0) || (MEM_IERISC_SEM_CACHED_LOCK_BASE % 64 != 0)
+#error "Idle-eth cached semaphore regions must start on a 64B cache line"
+#endif
 // KeraunosSpaRoutes (hostdev/keraunos_spa_routes.h), host-written per core, read by experimental/keraunos_cce.h.
 #define MEM_IERISC_SPA_ROUTES_BASE (MEM_IERISC_BANK_TO_NOC_SCRATCH + MEM_IERISC_BANK_TO_NOC_SIZE)
 #define MEM_IERISC_SPA_ROUTES_SIZE 128
