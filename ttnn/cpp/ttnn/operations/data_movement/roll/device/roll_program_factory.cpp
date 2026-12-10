@@ -15,6 +15,7 @@
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
 // Why ROW_MAJOR sharded roll needs a dedicated kernel instead of the slice + concat composite
 // used for interleaved roll:
@@ -77,8 +78,8 @@ struct RollPlan {
 
     std::vector<uint32_t> compile_time_args;
     // Fully-resolved per-core reader args. They hold no buffer addresses: DRAM modes carry bank ids
-    // and in-bank offsets, and the kernel adds them to the input/output base addresses it reads from
-    // its common runtime args. override_runtime_arguments re-applies these, re-points the
+    // and offsets into each tensor's region of a bank, which the kernel reaches through a BankView of
+    // the input/output. override_runtime_arguments re-applies these, re-points the
     // tensor-backed CBs (L1 mode) and refreshes the base addresses (DRAM modes) on a hit.
     std::vector<std::pair<CoreCoord, KernelDescriptor::CoreRuntimeArgs>> per_core_args;
 };
@@ -363,9 +364,8 @@ RollPlan compute_roll_plan(
     const uint32_t dst_first_bank = is_dram ? dram_first_bank(out_ss) : 0;
     auto src_bank_id = [&](uint32_t shard_idx) { return src_first_bank + shard_idx; };
     auto dst_bank_id = [&](uint32_t shard_idx) { return dst_first_bank + shard_idx; };
-    // With one shard per bank, every shard starts at its buffer's base address within its bank.
-    // The kernel reads the base addresses from its common runtime args; the per-core args below carry
-    // only offsets from them, never a base with an offset folded in.
+    // With one shard per bank, every shard starts at the start of its tensor's region of its bank.
+    // The per-core args below carry only offsets into those regions, never a base with an offset folded in.
 
     // --- Kernel arg budget ---
     uint32_t max_num_transfers = 0;
@@ -439,7 +439,7 @@ RollPlan compute_roll_plan(
         args.push_back(dst_bank_id(dst_shard_idx));
         args.push_back(static_cast<uint32_t>(descs.size()));
         for (const auto& td : descs) {
-            // src_bank_id, src_offset (intra-shard, from the input base), dst_offset,
+            // src_bank_id, src_offset (intra-shard, into the input's bank region), dst_offset,
             // copy_size, src_stride, dst_stride, num_rows
             args.push_back(src_bank_id(td.src_dram_shard_idx));
             args.push_back(td.src_l1_offset);
@@ -590,13 +590,17 @@ ProgramDescriptor RollShardedProgramFactory::create_descriptor(
     reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
     reader_desc.core_ranges = plan.grid;
     reader_desc.compile_time_args = plan.compile_time_args;
+    // Input then output accessor args at CTA 9, for the DRAM modes' BankViews. Appended in L1 mode too, so the
+    // layout never changes.
+    TensorAccessorArgs(*plan.input_buffer).append_to(reader_desc.compile_time_args);
+    TensorAccessorArgs(*plan.output_buffer).append_to(reader_desc.compile_time_args);
     reader_desc.config = ReaderConfigDescriptor{};
 
     reader_desc.runtime_args.reserve(plan.per_core_args.size());
     for (const auto& [core, args] : plan.per_core_args) {
         reader_desc.runtime_args.emplace_back(core, args);
     }
-    // DRAM modes address the input and output by bank id + offset from these base addresses.
+    // DRAM modes address the input and output by bank id + offset through BankViews built on these base addresses.
     if (plan.is_dram) {
         reader_desc.emplace_common_runtime_args({plan.input_buffer, plan.output_buffer});
     }
