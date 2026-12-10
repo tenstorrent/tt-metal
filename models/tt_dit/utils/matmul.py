@@ -1282,8 +1282,8 @@ def _clear_config_caches() -> None:
 
 
 def register_shape_configs(agmm: dict | None = None, matmul: dict | None = None) -> None:
-    """Register exact-shape entries: `agmm_shape_configs` (all-gather matmul) and `matmul_shape_configs`
-    (minimal_matmul)."""
+    """Register exact-shape entries: `agmm` into `agmm_shape_configs` (all-gather matmul) and `matmul` into
+    `matmul_shape_configs` (minimal_matmul); a None argument leaves its table unchanged."""
     agmm_shape_configs.update(agmm or {})
     matmul_shape_configs.update(matmul or {})
     _clear_config_caches()

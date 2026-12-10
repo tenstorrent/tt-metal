@@ -12,7 +12,7 @@ from ..utils.tensor import local_device_to_torch
 
 
 def _deallocate_entry(entry):
-    # A flat [ping, pong] pair, or [[intermediate, output], ...] pairs where either half may be None.
+    # A flat [ping, pong] pair, or [[intermediate, output], ...] pairs; a None entry or half is skipped.
     if entry is None:
         return
     if isinstance(entry, (list, tuple)):
@@ -938,7 +938,7 @@ class CCLManager:
     def axis_topology(self, mesh_axis: int | None, topology: ttnn.Topology | None = None):
         """The topology of a CCL along `mesh_axis` (`topology`; None (default) means the manager's). Ring on an axis
         with no wired wrap-around link (a 2-chip axis, or a slice of a longer ring) becomes Linear, as the ops resolve
-        it; every other axis, and every Linear topology, is returned unchanged.
+        it; every other axis, a `mesh_axis` of None, and every Linear topology are returned unchanged.
 
         It matters where Python acts on the answer before any op runs: the reduce-scatter ping-pong buffers and the
         Ring-only fused matmul + reduce-scatter. The CCL ops re-resolve the topology they are given themselves."""
