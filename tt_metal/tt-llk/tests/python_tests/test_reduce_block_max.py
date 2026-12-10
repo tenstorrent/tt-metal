@@ -98,19 +98,38 @@ _CLOBBER_FOR_REINIT = {
 BLOCK_CT_DIMS = [1, 2, 3, 4, 8, 16, 32, 64]
 BLOCK_CT_DIMS_RUNTIME = [1, 2, 3, 4, 8, 16, 32]
 
-# First bf16 bit pattern of the distinct-value stimulus (1.0).
-_BF16_ONE_BITS = 0x3F80
+# Largest bf16 below 1.0 (0x3F7F, 0.99609375): the top of the distinct-value stimulus.
+# Every A value stays below scaler B (1.0), so a read of B raises the row max and fails.
+_BF16_BELOW_ONE_BITS = 0x3F7F
+# 64 tiles of 32 columns. The patterns then end at 0x3780 (about 1.5e-5), still normal.
+_MAX_DISTINCT_BF16 = 2048
 
 
 def _distinct_bf16_values(count):
-    """``count`` distinct, ascending bf16 values (consecutive bit patterns from 1.0).
+    """``count`` distinct, ascending bf16 values, the consecutive bit patterns that end
+    just below 1.0.
 
     bf16 holds integers exactly only through 256, so an integer ramp would repeat
-    values past 8 tiles. Consecutive bit patterns stay exact and distinct up to
-    2048 columns (64 tiles ends at 0x477F, about 65000).
+    values past 8 tiles. Consecutive bit patterns are exact in bf16 and fp32.
     """
-    bits = torch.arange(_BF16_ONE_BITS, _BF16_ONE_BITS + count, dtype=torch.int32)
+    assert 0 < count <= _MAX_DISTINCT_BF16, f"{count} columns, max {_MAX_DISTINCT_BF16}"
+    bits = torch.arange(
+        _BF16_BELOW_ONE_BITS - count + 1, _BF16_BELOW_ONE_BITS + 1, dtype=torch.int32
+    )
     return bits.to(torch.int16).view(torch.bfloat16)
+
+
+def _max_tile_for_row(row, tile_rows, block_ct_dim):
+    """Tile that holds row ``row``'s max.
+
+    Only column [0] (the row max) is checked, so a tile that holds no row max can be
+    dropped without failing. When the block has at most ``tile_rows`` tiles, every tile
+    holds at least one row max. Wider blocks spread the row maxes evenly from the first
+    to the last tile, so a dropped first or last tile still fails.
+    """
+    if block_ct_dim <= tile_rows:
+        return row % block_ct_dim
+    return row * (block_ct_dim - 1) // (tile_rows - 1)
 
 
 def block_max_tile_dimensions(formats):
@@ -182,15 +201,22 @@ def _run_reduce_block_max(
     tile_rows = tile_dimensions[0]
     elements_per_tile = tile_rows * TILE_DIM
 
-    # One permutation of `width` distinct bf16 values per row. The row max is the
-    # largest value only when every column is read, so a stride into the next tile or
-    # into scaler B (all 1.0, the smallest value) fails.
+    # One permutation of `width` distinct bf16 values per row, all below 1.0. Row r's
+    # max sits in a random column of tile _max_tile_for_row(r), so a dropped tile or a
+    # read of scaler B (1.0, above every A value) changes column [0].
     width = block_ct_dim * TILE_DIM
     dimensions = [tile_rows, width]
     values = _distinct_bf16_values(width)
-    src_A_rowmajor = torch.stack(
-        [values[torch.randperm(width)] for _ in range(tile_rows)]
-    ).reshape(-1)
+    rows = []
+    for row in range(tile_rows):
+        perm = torch.randperm(width)
+        max_col = _max_tile_for_row(row, tile_rows, block_ct_dim) * TILE_DIM
+        max_col += int(torch.randint(TILE_DIM, ()))
+        # Swap the max (index width - 1) into max_col.
+        at_max = int((perm == width - 1).nonzero())
+        perm[at_max], perm[max_col] = perm[max_col].clone(), perm[at_max].clone()
+        rows.append(values[perm])
+    src_A_rowmajor = torch.stack(rows).reshape(-1)
 
     # Canonical golden: the established fuser oracle for this op. Returns a row-major
     # tensor with the per-row max in column [0], every other column 0.
@@ -278,8 +304,9 @@ def _run_reduce_block_max(
     )
 
     # Only column [0] of each physical row is defined (the row-max); the packer's
-    # REDUCE_ROW mask leaves every other lane unspecified. The stimulus is an integer
-    # permutation, so column [0] must match exactly; a tolerance would hide a bad stride.
+    # REDUCE_ROW mask leaves every other lane unspecified. The stimulus is a permutation
+    # of distinct bf16 values, each exact in the output format, so column [0] must match
+    # exactly; a tolerance would hide a bad stride.
     mismatches = [
         (pr, float(res[pr, 0]), float(golden_rowmajor[pr, 0]))
         for pr in range(tile_rows)
