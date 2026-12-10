@@ -346,10 +346,17 @@ def test_dit_forward(mesh_device, sp_axis, tp_axis, residual) -> None:
     caption = model.prepare_caption(cond, cond2, geo)
     x_in = model.upload_latents(latents)
     t_freq = model.upload_timestep(_load(MING_REF_DIT, "p0_s0_timestep"))
-    _, t_first = _sync_time(mesh_device, lambda: model(x_in, t_freq, caption, geo))
-    _, t_warm = _sync_time(mesh_device, lambda: model(x_in, t_freq, caption, geo), repeats=2)
+    out_first, t_first = _sync_time(mesh_device, lambda: model(x_in, t_freq, caption, geo))
+    out_first = model.download_velocity(out_first, geo, 256, 256)
+    out_warm, t_warm = _sync_time(mesh_device, lambda: model(x_in, t_freq, caption, geo), repeats=2)
+    out_warm = model.download_velocity(out_warm, geo, 256, 256)
     _, t_cap = _sync_time(mesh_device, lambda: model.prepare_caption(cond, cond2, geo))
     res.test = f"dit_forward_2048_{MATMUL}_res{residual}"
+    # repeated forwards on identical inputs must be bit-identical (catches races in fused CCL ops)
+    max_diff = (out_first - out_warm).abs().max().item()
+    res.value("determinism", f"max_abs_diff_run1_vs_run3={max_diff:.3e}")
+    if max_diff != 0.0:
+        res.failed.append(f"forward not deterministic: max abs diff {max_diff:.3e}")
     res.value("timing", f"forward_warm_s={t_warm:.3f}|forward_first_s={t_first:.1f}|prepare_caption_s={t_cap:.3f}")
     res.finish()
 
