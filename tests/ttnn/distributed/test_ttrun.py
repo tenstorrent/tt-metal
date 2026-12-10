@@ -1776,6 +1776,52 @@ class TestJobOwnership:
     """tt-run owns the job (teardown plan P5, P6, P7, P19): the wall clock on the mpirun line when asked for, signals
     forwarded to the launcher, leftovers ended and reported."""
 
+    @pytest.mark.parametrize("crash, expected", [(False, 0), (True, 137)], ids=["clean_exit", "sigkill"])
+    def test_wrapper_reaps_orphaned_worker(self, wrapper, tmp_path, crash, expected):
+        import subprocess
+
+        pid_file = tmp_path / "worker.pid"
+        term_file = tmp_path / "received-term"
+        worker = """
+import os, signal, sys, time
+from pathlib import Path
+
+def finish(*_):
+    Path(sys.argv[2]).touch()
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN if sys.argv[3] == "crash" else finish)
+Path(sys.argv[1]).write_text(str(os.getpid()))
+time.sleep(20)
+"""
+        workload = """
+import os, signal, subprocess, sys, time
+from pathlib import Path
+
+subprocess.Popen([sys.executable, "-c", *sys.argv[1:]], start_new_session=True)
+while not Path(sys.argv[2]).exists():
+    time.sleep(0.02)
+if sys.argv[4] == "crash":
+    os.kill(os.getpid(), signal.SIGKILL)
+"""
+        result = subprocess.run(
+            [
+                wrapper,
+                "--",
+                sys.executable,
+                "-c",
+                workload,
+                worker,
+                str(pid_file),
+                str(term_file),
+                "crash" if crash else "exit",
+            ],
+            timeout=12,
+        )
+        assert result.returncode == expected
+        assert not Path(f"/proc/{int(pid_file.read_text())}").exists()
+        assert term_file.exists() == (not crash)
+
     def test_ttrun_adds_no_timeout_or_signal_forwarding_of_its_own(self, sample_rank_binding_yaml, tmp_path):
         from ttnn.distributed.ttrun import (
             build_generate_rank_bindings_mpi_cmd,

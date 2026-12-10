@@ -32,12 +32,15 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <climits>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -77,6 +80,49 @@ void forward(int signal_number) {
         }
     }
     errno = saved_errno;
+}
+
+// After the workload exits, orphaned workers are direct children of this subreaper, even if they
+// started a new session. Re-scan as workers exit and their own children are adopted.
+void end_orphaned_workers() {
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+    const auto term_deadline = Clock::now() + 2s;
+    std::set<pid_t> sent_term;
+    for (;;) {
+        pid_t reaped;
+        do {
+            reaped = ::waitpid(-1, nullptr, WNOHANG);
+            if (reaped > 0) {
+                sent_term.erase(reaped);
+            }
+        } while (reaped > 0 || (reaped < 0 && errno == EINTR));
+        if (reaped < 0) {
+            if (errno != ECHILD) {
+                std::perror("tt-run-rank: waiting for orphaned workers");
+            }
+            return;
+        }
+
+        std::ifstream children("/proc/thread-self/children");
+        if (!children) {
+            std::fprintf(stderr, "[tt-run-rank] cannot enumerate orphaned workers\n");
+            return;
+        }
+        const auto now = Clock::now();
+        for (pid_t pid; children >> pid;) {
+            if (now >= term_deadline) {
+                ::kill(pid, SIGKILL);
+            } else if (sent_term.insert(pid).second) {
+                ::kill(pid, SIGTERM);
+            }
+        }
+        if (now >= term_deadline + 5s) {
+            std::fprintf(stderr, "[tt-run-rank] timed out reaping orphaned workers\n");
+            return;
+        }
+        ::usleep(20000);
+    }
 }
 
 // This rank's number: MPI's, else tt-run's own (TT_RUN_RANK, a rank tt-run starts without mpirun), else PMIx's.
@@ -656,6 +702,10 @@ int main(int argc, char** argv) {
         const auto size = static_cast<size_t>(std::atoi(n));
         g_job.ended.assign(size, 0);
     }
+    if (::prctl(PR_SET_CHILD_SUBREAPER, 1L) < 0) {
+        std::perror("tt-run-rank: setting child subreaper");
+        return 127;
+    }
     const pid_t child = ::fork();
     if (child < 0) {
         std::perror("tt-run-rank: fork");
@@ -723,7 +773,7 @@ int main(int argc, char** argv) {
     for (;;) {
         // Seen ended first, then reaped: no signal is sent to its pid once another process may have it.
         siginfo_t info{};
-        const int waited = ::waitid(P_PID, child, &info, WEXITED | WNOHANG | WNOWAIT);
+        const int waited = ::waitid(P_ALL, 0, &info, WEXITED | WNOHANG | WNOWAIT);
         if (waited < 0 && errno != EINTR) {
             wait_errno = errno;
             g_child = -1;
@@ -736,6 +786,9 @@ int main(int argc, char** argv) {
             g_child = -1;
             ::waitpid(child, &status, 0);
             break;
+        }
+        if (waited == 0 && info.si_pid > 0) {
+            ::waitpid(info.si_pid, nullptr, WNOHANG);  // an adopted worker exited before the workload
         }
         if (exec_pipe[0] < 0) {
             read_rank_reports(status_pipe[0], said, child);
@@ -810,6 +863,7 @@ int main(int argc, char** argv) {
     } else if (g_reported != 0 && !g_job.tool && !g_job.notify) {
         stop_job();  // its word came while it ran; without a tool connection the stop goes now, as a client
     }
+    end_orphaned_workers();
     tell("ended " + std::to_string(g_job.me) + " " + std::to_string(code));
     if ((stopped || g_reported != 0) && orphaned_ticks < 0) {
         hold();
