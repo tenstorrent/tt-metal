@@ -46,6 +46,7 @@ from helpers.test_variant_parameters import (
     VECTOR_MODE,
     fp32_bits,
 )
+from helpers.tile_constants import MAX_FACE_ELEMENTS, MAX_TILE_ELEMENTS
 
 # The scalar is a swept axis: zero, unity, a sign flip, a large multiplier, and a value
 # small enough to matter against the tolerance. Kept deliberately small -- inputs are
@@ -83,9 +84,6 @@ def _scalar_bits_for(mathop, scalar):
 # ops (add/sub/mul/div/rsub) and both dest-accumulation modes.
 _DEFAULT_TENSOR_SPEC = StimuliSpec.uniform(low=-1.0, high=1.0)
 
-_FACE_SIZE = 16 * 16
-_TILE_SIZE = 4 * _FACE_SIZE
-
 # The faces each VectorMode makes the SFPU dispatch process. The other faces keep
 # the datacopied input.
 _PROCESSED_FACES = {
@@ -97,7 +95,7 @@ _PROCESSED_FACES = {
 
 def _processed_mask(vector_mode, num_elements):
     """Bool mask over the flat, tile- and face-ordered operand: True where the op ran."""
-    face = (torch.arange(num_elements) % _TILE_SIZE) // _FACE_SIZE
+    face = (torch.arange(num_elements) % MAX_TILE_ELEMENTS) // MAX_FACE_ELEMENTS
     return torch.isin(face, torch.tensor(_PROCESSED_FACES[vector_mode]))
 
 
