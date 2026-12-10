@@ -75,7 +75,7 @@ void kernel_main() {
 
 #if MHC_PRE_V3
         // compute MHC_MODE 4: one compact coefficient tile per row tile, element (t, c) = coefficient
-        // k = 2 (c / 16) + c % 2 of row t (mhc_pre_mix_sfpu.hpp), written as 32-bit pairs (c even, c odd)
+        // k = 2 (c / 16) + c % 2 of row t (compute_mhc_mix.cpp), written as 32-bit pairs (c even, c odd)
         if (r != cur_r) {
             noc.async_read(s_comb, cbraw, raw_page, {.page_id = r}, {.offset_bytes = 0});
             noc.async_read_barrier();
