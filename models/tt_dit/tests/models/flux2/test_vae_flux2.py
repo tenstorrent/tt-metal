@@ -149,7 +149,7 @@ def test_vae_flux2_decoder(
     # group norms.
     tt_inp = prep_data(inp, tt_model)
     latent_hw = {"height": inp.shape[2] * patch_size, "width": inp.shape[3] * patch_size}
-    tt_out = tt_model.forward(tt_inp, tt_model.padding_masks(**latent_hw), tt_model.padded_to_real_ratio(**latent_hw))
+    tt_out = tt_model.forward(tt_inp, *tt_model.padding(**latent_hw))
     ttnn.synchronize_device(mesh_device)
 
     # The output stays split over the H and W axes.
