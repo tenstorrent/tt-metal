@@ -546,8 +546,8 @@ inline void _llk_math_eltwise_di_binary_mop_config_(const MathFidelitySchedule f
 /**
  * @brief Sets up addrmods for elementwise binary operations.
  *
- * @note With HiFi ELWMUL destination reuse, @ref _llk_math_eltwise_binary_mop_config_ then overrides ADDR_MOD_0 (no fidelity clear) and ADDR_MOD_2 (row
- * rewind), so run this function before it.
+ * @note The phase-major schedule (@ref _llk_math_eltwise_binary_phase_major_addrmod_) overrides ADDR_MOD_0 (no fidelity clear) and ADDR_MOD_2 (row
+ * rewind) for reuse afterwards, so run this function before it.
  *
  * @param fidelity: Resolved source-format phase schedule.
  */

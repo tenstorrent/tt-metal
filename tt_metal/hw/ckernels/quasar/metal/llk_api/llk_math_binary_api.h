@@ -178,13 +178,6 @@ inline void llk_math_eltwise_binary(
         _llk_math_eltwise_binary_<eltwise_binary_type, effective_math_fidelity, binary_reuse_dest>(
             dst_index, tensor_shape_A, srcA_format, srcB_format, eltwise_binary_acc_to_dest);
     } else {
-        srcB_format = dest_src_format;
-    }
-}
-        // The dest-reuse inits of the compute API run with acc_to_dest false, so execute does too.
-        _llk_math_eltwise_binary_<eltwise_binary_type, effective_math_fidelity, binary_reuse_dest>(
-            dst_index, tensor_shape_A, srcA_format, srcB_format, false /* acc_to_dest */);
-    } else {
         static_assert(
             binary_reuse_dest == EltwiseBinaryReuseDestType::NONE,
             "Quasar: dest reuse (binary_reuse_dest) is not supported on the broadcast eltwise binary path");
