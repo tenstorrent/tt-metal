@@ -42,12 +42,13 @@ inline constexpr std::uint8_t unpack_a_bfd_id() {
 }
 
 /** @brief Body of llk_unpack_A_init for an already-resolved route: `unpack_to_dest` true means this operand goes
- * through UNP_DEST. */
+ * through UNP_DEST; `kernel_unpacks_to_dest` is the kernel-wide request of llk_unpack_A_init. */
 template <
     BroadcastType BType = BroadcastType::NONE,
     bool acc_to_dest = false,
     EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
-    bool unpack_to_dest = false>
+    bool unpack_to_dest = false,
+    bool kernel_unpacks_to_dest = unpack_to_dest>
 inline void llk_unpack_A_init_route(
     const std::uint32_t transpose_of_faces,
     const std::uint32_t within_face_16x16_transpose,
@@ -77,13 +78,18 @@ inline void llk_unpack_A_init_route(
                 transpose_of_faces == within_face_16x16_transpose,
                 "Quasar unpack unary supports only full transpose (transpose_of_faces and within_face_16x16_transpose "
                 "must match)");
-            // Route to UNP_DEST purely on the op-writer flag (no format inspection). A 16-bit
-            // operand is unpacked to DEST here too when the op writer requested it.
+            // The caller resolved the route: unpack_to_dest is true only for an operand that fits the DEST width.
             if constexpr (unpack_to_dest) {
                 // Transpose is not supported on UNP_DEST and is forced off inside the primitive. Tiny tiles land at
                 // the DEST layout the pack side reads (_llk_unpack_to_dest_tile_rows_).
                 _llk_unpack_unary_operand_to_dest_init_(bfd_id, tensor_shape);
             } else {
+                if constexpr (DST_ACCUM_MODE && kernel_unpacks_to_dest) {
+                    // The 32-bit Dest datacopy retags SrcB with a row of this operand through unpacker 1. In a kernel
+                    // that unpacks to Dest, unpacker 1 may hold another operand's Float32, which no Src register takes.
+                    _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_B, DST_ACCUM_MODE>(
+                        unpack_src_format[operand_id], unpack_dst_format[operand_id]);
+                }
                 if (transpose_of_faces && within_face_16x16_transpose) {
                     _llk_unpack_unary_operand_init_<p_unpacr::UNP_A, true, DST_ACCUM_MODE, binary_reuse_dest>(
                         bfd_id, tensor_shape, 1);
@@ -117,16 +123,19 @@ inline void llk_unpack_A_init_route(
  * Overload matching Blackhole/Wormhole API signature `(transpose_of_faces, within_face_16x16_transpose, operand)`.
  *
  * When `binary_reuse_dest != NONE`, uses the binary path that reuses DEST, with UNP_A and default tile and face counts.
- * Otherwise, uses the unary path with or without broadcast. Without broadcast, `unpack_to_dest` selects the destination
- * regardless of the operand format. When true, `_llk_unpack_unary_operand_to_dest_init_` routes operands to DEST,
- * including operands with 16 bits per value. The caller borrows the section with tile_regs_borrow and returns it with
- * tile_regs_return after the copies finish. When false, `_llk_unpack_unary_operand_init_` targets UNP_A.
+ * Otherwise, uses the unary path with or without broadcast. Without broadcast, `unpack_to_dest` is the kernel-wide
+ * request: an operand that fits the DEST width (`operand_fits_unpack_to_dest`) goes to DEST through
+ * `_llk_unpack_unary_operand_to_dest_init_`, and the caller borrows the section with tile_regs_borrow and returns it
+ * with tile_regs_return after the copies finish. Any other operand goes through UNP_A
+ * (`_llk_unpack_unary_operand_init_`). With a 32-bit DEST and `unpack_to_dest` set, that route also sets unpacker 1
+ * to the operand's format, because the datacopy retags SrcB through unpacker 1.
  *
  * @tparam BType: Broadcast type; BroadcastType::NONE selects the plain unary path
  * @tparam acc_to_dest: On the broadcast path, zero SrcA per tile so math can accumulate the broadcast into dest; must
  * match llk_math_eltwise_unary_datacopy_init. Rejected on the dest-reuse path and ignored on the plain unary path
  * @tparam binary_reuse_dest: Dest reuse mode; when not NONE, selects the dest-reuse sub-path
- * @tparam unpack_to_dest: When true, the unary / unary-broadcast primitive routes the operand through UNP_DEST
+ * @tparam unpack_to_dest: When true, the unary / unary-broadcast primitive routes an operand that fits the DEST width
+ * through UNP_DEST
  * @param transpose_of_faces: Non-zero enables transpose of 16x16 faces (unary/broadcast NONE path only)
  * @param within_face_16x16_transpose: Unused on Quasar. Kept for API compatibility with other architectures.
  * @param operand: The input operand logical dataflow buffer / CB id
@@ -147,7 +156,7 @@ inline void llk_unpack_A_init(
             return;
         }
     }
-    llk_unpack_A_init_route<BType, acc_to_dest, binary_reuse_dest, false>(
+    llk_unpack_A_init_route<BType, acc_to_dest, binary_reuse_dest, false, unpack_to_dest>(
         transpose_of_faces, within_face_16x16_transpose, operand);
 }
 

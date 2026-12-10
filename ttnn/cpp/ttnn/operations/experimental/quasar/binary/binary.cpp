@@ -532,43 +532,15 @@ inline auto invoke_binary_ng_impl(
         TT_FATAL(*dtype == out_dtype, "If both output dtype and output tensor are provided, their dtypes should match");
     }
 
-    // RM is never BFLOAT8 or BFLOAT4 so we can assume it goes in here.
-
     const auto input_a_rm =
         operations::experimental::quasar::binary::detail::is_layout_or_scalar(lhs, Layout::ROW_MAJOR);
     const auto input_b_rm =
         operations::experimental::quasar::binary::detail::is_layout_or_scalar(rhs, Layout::ROW_MAJOR);
-    const auto input_a_sharded = lhs.memory_config().is_sharded();
-    const auto input_b_sharded = [&]() {
-        if constexpr (requires { rhs.memory_config(); }) {
-            return rhs.memory_config().is_sharded();
-        } else {
-            return false;
-        }
-    }();
     // we don't support to_layout with optional output tensor
     TT_FATAL(
         !(output_preallocated && input_a_rm && input_b_rm),
         "Optional output tensor with Row Major input is not supported right now for Elementwise operations");
-    if (input_a_rm and input_b_rm and not input_a_sharded and not input_b_sharded) {
-        auto result = ttnn::prim::qsr::binary_ng(
-            lhs,
-            rhs,
-            binary_op_type,
-            out_dtype,
-            memory_config,
-            output,
-            fast_and_approximate_mode,
-            lhs_activations,
-            rhs_activations,
-            post_activations,
-            std::nullopt,
-            sub_core_grids,
-            sub_device_id);
-
-        return result;
-    }
-    // Either one or both are tiles
+    // The device op takes TILE operands only, so a row-major operand is tilized here.
     const auto input_a = operations::experimental::quasar::binary::detail::to_layout(lhs, Layout::TILE);
     const auto input_b = operations::experimental::quasar::binary::detail::to_layout(rhs, Layout::TILE);
 
@@ -667,31 +639,10 @@ Tensor invoke_binary_ng_isclose(
 
     const auto input_a_rm = fa.layout() == Layout::ROW_MAJOR;
     const auto input_b_rm = fb.layout() == Layout::ROW_MAJOR;
-    const auto input_a_sharded = fa.memory_config().is_sharded();
-    const auto input_b_sharded = fb.memory_config().is_sharded();
 
     using BinaryOpType = ttnn::operations::experimental::quasar::binary_ng::BinaryOpType;
 
-    if (input_a_rm && input_b_rm && !input_a_sharded && !input_b_sharded) {
-        return ttnn::prim::qsr::binary_ng(
-            fa,
-            fb,
-            BinaryOpType::ISCLOSE,
-            std::nullopt,
-            memory_config,
-            output,
-            std::nullopt,
-            {},
-            {},
-            {},
-            std::nullopt,
-            sub_core_grids,
-            std::nullopt,
-            rtol,
-            atol,
-            equal_nan);
-    }
-
+    // The device op takes TILE operands only, so a row-major operand is tilized here.
     const auto input_a = operations::experimental::quasar::binary::detail::to_layout(fa, Layout::TILE);
     const auto input_b = operations::experimental::quasar::binary::detail::to_layout(fb, Layout::TILE);
     auto result = ttnn::prim::qsr::binary_ng(

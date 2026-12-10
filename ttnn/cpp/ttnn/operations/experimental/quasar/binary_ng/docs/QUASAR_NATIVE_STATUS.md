@@ -20,6 +20,92 @@ retired craq-sim on 2026-11-13. The *hardware emulator* is the closest thing to 
 available but far less accessible, so it is spent deliberately and rarely. **Never mix numbers from the simulator
 and the emulator.**
 
+# ► Week of 2026-12-07 — row-major runs through the front end, and a float32/bfloat16 pair runs native
+
+## 1. TL;DR
+
+- **Row-major operands run through the front end** (tt-metal#68456). A `ttnn.experimental.quasar` binary op
+  tilizes each row-major operand with the Quasar `to_layout`, runs the TILE op, and untilizes the result when both
+  operands are row-major (a Python scalar counts as row-major). The result has the logical shape, with no tile
+  padding. This costs 4 programs for tensor-tensor and 3 for tensor-scalar. The device op still takes TILE operands
+  only. A preallocated output beside row-major inputs stays refused, as in production. Native row-major kernels are
+  a follow-up, behind a go/no-go threshold on ttsim-perf cycles.
+- **One float32 and one bfloat16 operand, either way round, run native** for add, subtract, multiply, divide,
+  maximum and minimum, also in fast and approximate mode. They take the SFPU kernel in a 32-bit DST, so the result
+  is the float32 op on the device operands, rounded to nearest even into a bfloat16 output. The output dtype follows
+  a, as in production (dchen, 2026-12-08). The output is float32 or bfloat16.
+- **The pair runs on the generic SFPU kernel, with no pair code.** Each operand takes the route its width allows
+  (tt-metal#63990): the float32 operand unpacks to Dest, and the bfloat16 operand goes through SrcA and the
+  datacopy. Two generic fixes let one kernel mix the two routes. In the Quasar LLK API, `copy_init` on the SrcA
+  route in a 32-bit Dest, in a kernel that unpacks to Dest, now sets unpacker 1 to the copied operand's format: the
+  datacopy retags SrcB through unpacker 1, and after a float32 start-up unpacker 1 held Float32. A kernel that does
+  not unpack to Dest keeps its code. In the binary_ng kernel helper, `expand_dfb` now puts SrcA back in the
+  physical-LHS format after it expands a held operand. Every other binary_ng program keeps its define set and its
+  sync mode.
+- **One known defect:** x / (bfloat16 -0.0) on the pair gives the result of x / +0.0: the inf of the wrong sign,
+  and inf for NaN. The 32-bit-Dest datacopy is an ELWADD with a cleared SrcB, and it turns the -0.0 into +0.0 before
+  the SFPU sees it. A strict expected failure asserts the 119 differing elements of its tile (the 5 pairs with a
+  -0.0 divisor); an LLK follow-up is drafted.
+- **The gate refuses what is not validated on the pair:** a subtile broadcast of the bfloat16 operand (it would need
+  `unary_bcast` in a kernel that unpacks to Dest), an op beyond the six, a user activation, and an output other than
+  float32 or bfloat16. A float32 broadcast operand is admitted: the reader fills it.
+- **maximum and minimum keep the requested output dtype.** The Quasar tensor-tensor `maximum` and `minimum` now
+  pass `dtype` to the op, as production does. Before, they dropped it and returned a's dtype. So a `dtype` that
+  the gate does not admit is now refused, for example `maximum(bf16, bf16, dtype=float32)`. The tensor-scalar
+  forms still drop it (`QUASAR_PARITY_GAPS.md` §7).
+
+## 2. Verification
+
+Every run used ttsim v1.17.1, the release that `tt_metal/ttsim-version` pins. The labels are runs of the stage's
+untracked evidence packet.
+
+- **Red, then green**, on the 41 new or changed test ids. Before the change, all 41 failed with "is not supported
+  for a" (`red2`). After the change, 40 pass and KD1 is the strict expected failure (`green4`).
+- **KD1's prediction was corrected once.** The first green run found 119 differing elements where the frozen
+  prediction said 23 (NaN / -0.0 alone). An earlier probe had compared with `abs(g - e) <= abs(e) * 2**-21`, which
+  is true for inf against -inf, so it had hidden the sign of the inf. The amendment rests on three control runs (the
+  old prediction fails on the correct output, the new one passes, and the new one fails on a changed set) and on a
+  second source: the tt-llk SFPU test models the 32-bit-Dest datacopy as an add of zero (`datacopy_adds_zero`).
+- **Planted defects**: 14 plants, one or more per check, and each was caught. Each revert passed its tests again.
+  The table below names them.
+- **The whole module**: 503 passed, 1 skipped and 4 expected failures (the 3 of the base and KD1). Against the
+  base (474 passed, 1 skipped, 3 expected failures), only the 30 new ids differ.
+- **The six suite files, one process each**: no_bcast 114 passed and 2 expected failures, bcast 134, scalar 27,
+  resnet_add 10, descriptor_cache_hit 4, activation_formats 112 passed and 10 skipped. The MX suite: 147 passed, 2
+  skipped, 1 expected failure. binary_composite: 19.
+- **Other callers of the changed shared code** (a 16-bit `copy_init` on a 32-bit Dest): Quasar softmax 70, max_pool2d
+  with indices 8 and the OFT case 2, the qwen3 typecast 2. The VAD files: test_add 13 passed (7 bfloat8_b cases
+  deselected: Quasar has no bfloat8_b), test_multiply 7, test_linear 16, test_to_layout 24.
+- **LLK gtests**: the new gtest `TensixCopy16BitOn32BitDestAfterFloat32Startup` aborts on the base (ttsim
+  `check_unpack_formats: in_fmt=5 out_fmt=0`: a bfloat16 input against the Float32 output format left in unpacker 1)
+  and passes with fix 1. `*ReconfigSrcA` with LLK asserts on: 2 passed. The union of the Quasar LLK gtest entries of
+  `quasar_regression_tests.yaml`: 862 tests, 735 passed and 127 skipped, as on the base. In one process,
+  `QuasarComputePackUntilizeDstInt32` aborts after `QuasarComputeUnpackTilizeA_B` (ttsim
+  `UNPACK_STRIDE_NO_WRITE=1`), on the base code too, and passes alone; the runner runs it alone.
+- **Compare with the base**: no existing test changes its outcome, except the cases that the change fixes
+  (FAILED or XFAIL before, PASSED now: `test_add` B8, B9 and `test_add_fp32_row_major`,
+  `test_multiply_scalar_fp32_row_major`, `test_linear` L16 and L17).
+- **clang-tidy, clang-format, black**: clean on the changed files.
+- **Not run**: a Wormhole or Blackhole device, the emulator, silicon, and any performance measurement. Two LLK gtests
+  of the union fail on the base under this ttsim and are left out: one hangs, and one aborts after the test before
+  it (it passes alone).
+
+| Plant | What it broke | Result |
+|---|---|---|
+| P1 | the row-major front end does not untilize the result of two row-major operands | 6 of 6 row-major cases fail |
+| P2 | the row-major front end passes a in the place of b | 6 of 6 row-major cases fail |
+| P3 | the refusal of a preallocated output beside row-major inputs | 1 of 1 fails |
+| P4 | fix 1 (the unpacker-1 reconfig of the SrcA route) | 18 of 18 pair cases fail |
+| P5 | fix 2 (SrcA back in the physical-LHS format after `expand_dfb`) | 4 of 4 held-operand cases fail |
+| P6 | the SFPU op reads a's Dest slot for both operands | 23 cases fail |
+| P7 | maximum and minimum drop `dtype` | 3 of 3 fail |
+| P8 | the pair leaves the SFPU route in fast and approximate mode | 2 of 2 fail |
+| P9 | the program hash leaves out b's dtype | 1 of 1 fails |
+| P10-P13 | the gate admits a bf16 broadcast, atan2, a user activation or an MX output | each refusal fails |
+| P14 | the gate admits float32 beside int32 or mxint8 | its refusal cases fail |
+
+---
+
 # ► Week of 2026-11-30 — where with two tensors and one scalar runs native
 
 ## 1. TL;DR

@@ -91,8 +91,10 @@ __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
  *
  * Restores each MxFp4 operand's unpacker OUT_DATA_FORMAT to the op-agnostic unpack_dst_format[]
  * value (Float16_b), so a following NON-matmul op on the same MxFp4 buffer unpacks correctly. This
- * explicit restore is required because the non-matmul unpack inits never reprogram OUT_DATA_FORMAT,
- * and llk_unpack_reconfig_data_format is silently skipped for a same-format operand
+ * explicit restore is required because the non-matmul unpack inits do not reprogram OUT_DATA_FORMAT (except
+ * llk_unpack_A_init with no broadcast and unpack_to_dest set, on the SrcA route with a 32-bit DEST, which sets
+ * unpacker 1 to the copied operand's format; copy_init and pack_untilize_init call it so), and
+ * llk_unpack_reconfig_data_format is silently skipped for a same-format operand
  * (should_reconfig_src_reg_df keys on the generated table, which never saw the 2x override).
  *
  * @note Call after all matmuls, before initializing the next op, whenever an MxFp4 matmul operand is
