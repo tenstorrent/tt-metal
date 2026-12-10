@@ -60,5 +60,6 @@ esac
 
 # The step inherits the caller's soft process limit (512 on a login node), but RLIMIT_NPROC counts every thread of the
 # user on the node: one ttnn process is ~250 threads, so two sessions sharing a node starve JIT compiles
-# ("posix_spawnp: Operation not permitted"). Lift the soft limit to the node's hard limit inside the step.
-exec srun --jobid="$JOB" --overlap -N1 bash -c "ulimit -Su \$(ulimit -Hu) 2>/dev/null; ${LOCK}cd $(printf %q "${XRUN_CWD:-$XRUN_REPO}") && $CMD"
+# ("posix_spawnp: Operation not permitted"). Lift the soft limit to the node's hard limit inside the step, with the
+# builtin value "hard": $(ulimit -Hu) forks first, and past the limit that fork fails and the step never starts.
+exec srun --jobid="$JOB" --overlap -N1 bash -c "ulimit -S -u hard 2>/dev/null; ${LOCK}cd $(printf %q "${XRUN_CWD:-$XRUN_REPO}") && $CMD"
