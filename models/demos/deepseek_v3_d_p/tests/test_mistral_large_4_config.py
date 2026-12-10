@@ -492,9 +492,8 @@ def test_golden_kvpe_layer_maps_kv_sharing_consumers_to_their_source():
     the source's; every other layer, and every layer of a model without a KV-sharing schedule, is its own."""
     from models.demos.deepseek_v3_d_p.tt.runners.prefill_kv_validation import golden_kvpe_layer
 
-    consumers = [39, 43, 47, 51, 55, 59, 63, 67, 71]
     mapped = {layer: golden_kvpe_layer(MistralLarge4Config, layer) for layer in range(72)}
-    assert mapped == {layer: 35 if layer in consumers else layer for layer in range(72)}
+    assert mapped == {layer: 35 if layer in KV_CONSUMER_LAYERS else layer for layer in range(72)}
     assert golden_kvpe_layer(types.SimpleNamespace(), 39) == 39
 
 
@@ -522,8 +521,7 @@ def test_serving_golden_covers_every_kv_slot(expect_error):
     assert _load_golden_kv_post(golden, 0, rows).shape == (rows, 576)
     with expect_error(FileNotFoundError, re.escape(f"shards cover only {rows} of rows [0,{rows + 1})")):
         _load_golden_kv_post(golden, 0, rows + 1)
-    consumers = [39, 43, 47, 51, 55, 59, 63, 67, 71]
-    assert [layer for layer in range(72) if not kvpe_golden_present(golden, layer)] == consumers
+    assert [layer for layer in range(72) if not kvpe_golden_present(golden, layer)] == KV_CONSUMER_LAYERS
     assert all(kvpe_golden_present(golden, golden_kvpe_layer(MistralLarge4Config, layer)) for layer in range(72))
 
     # The token_ids are the tokens of the KV rows: the checkpoint's embedding of token_ids[r] is the trace's layer-0

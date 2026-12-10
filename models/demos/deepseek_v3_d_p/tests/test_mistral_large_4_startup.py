@@ -9,8 +9,8 @@ loading placeholders. These host tests pin that check against hand-written file 
 (tt/runners/mistral_large_4_weights.py) writes:
 
 * a layer that attends to another layer's KV (39, 43, ..., 71) needs no KV branch;
-* a layer that owns its KV needs kv_a_proj_with_mqa at bfloat16 (``mla_kv_a_proj_bf16``): a bfloat8_b file of the same
-  stem does not count;
+* a layer that owns its KV needs kv_a_proj_with_mqa at bfloat16 (``mla_kv_a_proj_bf16``; that a bfloat8_b file of the
+  same stem does not count is test_mistral_large_4_weights.py's);
 * a MoE layer needs only its routed experts (the MoE block reads router and shared expert from the checkpoint);
 * a ``full`` indexer layer needs its indexer tensorbins (TtIndexer's own check), a ``shared`` one none;
 * a first stage needs the embedding table;
@@ -118,19 +118,6 @@ def test_start_up_accepts_exactly_what_the_build_writes(tmp_path, indexer_cache,
         (tmp_path / name).unlink()
         assert not _start_up_check(tmp_path, layer), f"layer {layer}: complete without {name}"
         (tmp_path / name).touch()
-
-
-def test_a_bfloat8_b_kv_a_proj_is_not_the_bfloat16_one(tmp_path, indexer_cache):
-    """A cache built before kv_a_proj_with_mqa moved to bfloat16 holds the bfloat8_b file under the same stem; start-up
-    must refuse it rather than load a placeholder at bfloat16 (or read the bfloat8_b file as the weight). The stem is
-    the same in every layer that owns its KV; layer 1 stands for them."""
-    layer = 1
-    files = _build_files(layer)
-    bf16 = f"layer_{layer}.mla.kv_a_proj_with_mqa{BF16_TILE}.tensorbin"
-    cache = _cache(tmp_path, (files - {bf16}) | {f"layer_{layer}.mla.kv_a_proj_with_mqa{BF8_TILE}.tensorbin"})
-    assert not _start_up_check(cache, layer)
-    (cache / bf16).touch()  # both files present (the cache after .2.23 adds the bfloat16 one): complete
-    assert _start_up_check(cache, layer)
 
 
 @pytest.mark.parametrize("layer", (1, 17, 39))
