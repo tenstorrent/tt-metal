@@ -404,8 +404,7 @@ void bind_fabric_api(nb::module_& mod) {
 
             The two semaphore values are copied through verbatim; sem_args_are_l1_addresses
             says they are raw L1 addresses rather than program semaphore IDs, and must then
-            be 16 B aligned and lie between ``mesh_device``'s L1 allocator base and 16 B
-            below the end of Tensix L1.
+            be 16 B aligned.
 
             Args:
                 mesh_device: The mesh device whose fabric is used

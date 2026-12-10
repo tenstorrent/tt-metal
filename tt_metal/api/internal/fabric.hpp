@@ -53,8 +53,7 @@ size_t fabric_connection_rt_args_size(const tt::tt_metal::distributed::MeshDevic
 // Compute fabric connection RT args without any PD mutation.
 // Pure computation — resolves routing + assembles RT args; the semaphore values are copied
 // through verbatim. sem_args_are_l1_addresses says they are raw L1 addresses rather than
-// program semaphore ids; each must then be 16 B aligned, at or above `mesh_device`'s L1
-// allocator base, and at least 16 B below the end of Tensix L1.
+// program semaphore ids, which is checked here.
 // Returns flat vector matching RoutingPlaneConnectionManager::build_from_args() layout.
 std::vector<uint32_t> compute_fabric_connection_rt_args(
     const tt::tt_metal::distributed::MeshDevice& mesh_device,
@@ -65,8 +64,7 @@ std::vector<uint32_t> compute_fabric_connection_rt_args(
     const std::vector<uint32_t>& buffer_index_sem_args,
     bool sem_args_are_l1_addresses = false);
 
-// Same, in the default context. With no device to ask, L1 addresses must lie at or above the HAL's
-// default unreserved base, which rejects valid addresses on a device opened with a larger worker_l1_size.
+// Same, in the default context.
 [[deprecated("Use the overload that takes a MeshDevice instead. This API will be removed after 2026-12-31.")]]
 std::vector<uint32_t> compute_fabric_connection_rt_args(
     const tt::tt_fabric::FabricNodeId& src_fabric_node_id,

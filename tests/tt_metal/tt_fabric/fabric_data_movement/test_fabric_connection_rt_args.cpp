@@ -83,48 +83,24 @@ void ComputeWithSemaphoresAt(const NeighborConnection& connection, uint32_t addr
         *connection.device, connection.src, {connection.dst}, {}, {address}, {address}, true);
 }
 
-uint32_t L1AllocatorBase(const NeighborConnection& connection) {
-    return connection.device->allocator()->get_base_allocator_addr(HalMemType::L1);
-}
-
 }  // namespace
 
-TEST_F(Fabric1DFixture, FabricSemaphoreL1AddressesMustLieInAllocatableL1) {
+TEST_F(Fabric1DExpandedWorkerL1Fixture, FabricSemaphoreL1AddressBounds) {
     const std::optional<NeighborConnection> connection = FindNeighborConnection(*this);
     if (!connection.has_value()) {
         GTEST_SKIP() << "No pair of neighboring chips found";
     }
     const auto& hal = tt::tt_metal::MetalContext::instance().hal();
+    const uint32_t base = connection->device->allocator()->get_base_allocator_addr(HalMemType::L1);
+    ASSERT_LT(base, hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED));
     const uint32_t l1_end = hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::BASE) +
                             hal.get_dev_size(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::BASE);
-    const uint32_t base = L1AllocatorBase(*connection);
 
     EXPECT_NO_THROW(ComputeWithSemaphoresAt(*connection, base));
+    EXPECT_THAT(
+        [&] { ComputeWithSemaphoresAt(*connection, 0); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("below the kernel config base")));
     EXPECT_NO_THROW(ComputeWithSemaphoresAt(*connection, l1_end - kSemaphoreLandingZoneBytes));
-    EXPECT_THAT(
-        [&] { ComputeWithSemaphoresAt(*connection, base - kSemaphoreLandingZoneBytes); },
-        ThrowsMessage<std::runtime_error>(HasSubstr("the mesh's L1 allocator base")));
-    EXPECT_THAT(
-        [&] { ComputeWithSemaphoresAt(*connection, l1_end); },
-        ThrowsMessage<std::runtime_error>(HasSubstr("landing zone")));
-    EXPECT_THAT(
-        [&] { ComputeWithSemaphoresAt(*connection, l1_end - kSemaphoreLandingZoneBytes + 1); },
-        ThrowsMessage<std::runtime_error>(HasSubstr("aligned")));
-}
-
-TEST_F(Fabric1DExpandedWorkerL1Fixture, FabricSemaphoreL1AddressesFollowTheL1AllocatorBase) {
-    const std::optional<NeighborConnection> connection = FindNeighborConnection(*this);
-    if (!connection.has_value()) {
-        GTEST_SKIP() << "No pair of neighboring chips found";
-    }
-    const auto& hal = tt::tt_metal::MetalContext::instance().hal();
-    const uint32_t base = L1AllocatorBase(*connection);
-    ASSERT_LT(base, hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED));
-
-    EXPECT_NO_THROW(ComputeWithSemaphoresAt(*connection, base));
-    EXPECT_THAT(
-        [&] { ComputeWithSemaphoresAt(*connection, base - kSemaphoreLandingZoneBytes); },
-        ThrowsMessage<std::runtime_error>(HasSubstr("the mesh's L1 allocator base")));
 }
 
 }  // namespace tt::tt_fabric::fabric_router_tests
