@@ -1003,10 +1003,8 @@ bool has_subaligned_shard_row(
         layout != tt::tt_metal::TensorMemoryLayout::WIDTH_SHARDED) {
         return false;
     }
-    const auto props = tt::tt_metal::experimental::get_device_properties(device);
-    const uint32_t alignment = (memory_config.buffer_type() == tt::tt_metal::BufferType::DRAM)
-                                   ? props.dram_alignment()
-                                   : props.node_local_mem_alignment();
+    const uint32_t alignment =
+        tt::tt_metal::experimental::get_device_properties(device).alignment(memory_config.buffer_type());
     return (memory_config.shard_spec()->shape[1] * element_size) % alignment != 0;
 }
 
@@ -1044,10 +1042,8 @@ bool has_subaligned_split_row(
     if (shard_width >= spec.padded_shape()[-1]) {
         return false;
     }
-    const auto props = tt::tt_metal::experimental::get_device_properties(device);
-    const uint32_t alignment = (memory_config.buffer_type() == tt::tt_metal::BufferType::DRAM)
-                                   ? props.dram_alignment()
-                                   : props.node_local_mem_alignment();
+    const uint32_t alignment =
+        tt::tt_metal::experimental::get_device_properties(device).alignment(memory_config.buffer_type());
     return spec.compute_page_size_bytes() % alignment != 0;
 }
 
