@@ -56,7 +56,8 @@ def collate(batch, *, eos_id: int, seq: int, mapper) -> Batch:
     mask = np.zeros((b, 1, seq, 1), dtype=np.float32)
     for i, (p, a) in enumerate(batch):
         a = list(a) + [eos_id]
-        p = list(p)[: max(0, seq - len(a))]
+        budget = seq - len(a)  # an over-long prompt keeps its end (the question and "Answer:"), as pack() does
+        p = list(p)[max(0, len(p) - budget) :] if budget > 0 else []
         a = a[: seq - len(p)]
         ids[i, : len(p)] = p
         ids[i, len(p) : len(p) + len(a)] = a
@@ -147,6 +148,8 @@ def main() -> None:
         col = partial(collate, eos_id=eos, seq=args.seq, mapper=mapper)
         trainer_cls = SFTTrainer
     steps = args.steps or len(train_items) // batch
+    if len(test_items) < batch:  # the eval loader drops incomplete batches: an empty eval would report nan
+        ap.error(f"--eval-examples gives {len(test_items)} eval sequences, fewer than one batch of {batch}")
 
     def save(trainer, _path):
         out = args.out / f"hf_step_{trainer.step}"

@@ -88,9 +88,11 @@ def packed_arrays(packs, *, eos_id: int, seq: int, num_v_heads: int):
             ids[r, pos + len(p) : pos + n] = a
             seg[r, pos : pos + n] = s
             keep[r, pos : pos + n] = 1.0
-            lo, hi = pos + len(p) - 1, pos + n - 1
-            weight[r, max(lo, 0) : hi] = 1.0
-            row_spans.append((max(lo, 0), hi))
+            # The last prompt token predicts the first answer token; with no prompt the first answer token has no
+            # predictor in its own segment, so the loss starts at it (as when the example runs alone).
+            lo, hi = (pos + len(p) - 1 if p else pos), pos + n - 1
+            weight[r, lo:hi] = 1.0
+            row_spans.append((lo, hi))
             pos += n
             seg[r, pos : pos + GAP] = s + 1  # filler gap: its own segment
             pos += GAP
@@ -129,6 +131,9 @@ class PackedSFTTrainer(SFTTrainer):
 
     def _compute_loss(self, batch):
         self.model.set_sequence_resets(batch.deltanet_reset, batch.conv_keep)
-        logits = self.model(batch.input_ids, batch.attention_mask)
+        try:
+            logits = self.model(batch.input_ids, batch.attention_mask)
+        finally:  # the forward has captured them; later forwards on the model must not inherit this batch's state
+            self.model.set_sequence_resets(None, None)
         loss = ttml.parallel.cross_entropy_loss(logits, batch.labels, ttml.ops.ReduceType.NONE) * batch.loss_mask
         return ttml.ops.unary.mean(loss)

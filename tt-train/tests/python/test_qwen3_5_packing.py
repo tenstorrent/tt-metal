@@ -65,6 +65,15 @@ def test_pack_truncates_long_prompts_and_rejects_oversized_answers(expect_error)
         pack([([5, 6], list(range(seq - GAP - 1)))], seq=seq)
 
 
+def test_empty_prompt_puts_no_loss_on_the_previous_gap():
+    eos, seq = 1, 32
+    examples = [([10, 11], [20]), ([], [30, 31])]
+    _, _, weight, _, _, _, spans = packed_arrays([examples], eos_id=eos, seq=seq, num_v_heads=2)
+    start = 2 + 2 + GAP  # second example: after [10, 11, 20, EOS] and the gap
+    assert weight[0, start - 1] == 0.0  # the gap token does not predict the next example
+    assert spans[0][1] == (start, start + 2)  # 31 and EOS, predicted from 30 and 31
+
+
 @pytest.mark.requires_device
 def test_packed_sft_trainer_loss(tmp_path):
     pytest.importorskip("torch")
@@ -79,6 +88,8 @@ def test_packed_sft_trainer_loss(tmp_path):
     model = tiny.ttml_model(path, cfg)
     batch = packed_collate([_examples()], eos_id=1, seq=128, num_v_heads=cfg.linear_num_value_heads, mapper=None)
     loss = PackedSFTTrainer._compute_loss(SimpleNamespace(model=model), batch)
+    deltanets = [b.linear_attn for b in model.blocks if b.layer_type == "linear_attention"]
+    assert all(d.sequence_reset is None and d.conv_keep is None for d in deltanets)  # not left on the model
     value = float(loss.to_numpy(tiny.FP32).reshape(-1)[0])
     loss.backward(False)
     ttml.autograd.AutoContext.get_instance().reset_graph()

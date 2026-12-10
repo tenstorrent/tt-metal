@@ -55,6 +55,7 @@ from ttml.trainers import SFTConfig, SFTTrainer, TrainerCallback
 from formatting import HEADER_WIDTH, print_footer, print_header, shorten_home
 from model_builders import (
     FLOPS_REGISTRY,
+    FSDP_REPLICATE_DEFAULTS,
     LlamaSpec,
     Model,
     ModelConfig,
@@ -533,7 +534,7 @@ def run_training(
     # owns sharding, not the trainer).
     if device_cfg.enable_fsdp:
         print("Sharding model...", flush=True)
-        replicate = device_cfg.fsdp_replicate_params
+        replicate = device_cfg.fsdp_replicate_params or FSDP_REPLICATE_DEFAULTS.get(model_cfg.model_type, [])
         for block in model.blocks:
             ttml.fsdp.fully_shard(block, replicate=replicate)
         ttml.fsdp.fully_shard(model, replicate=replicate)

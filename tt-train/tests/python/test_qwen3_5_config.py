@@ -13,11 +13,23 @@ import numpy as np
 import pytest
 import yaml
 
-from ttml.models.qwen3_5 import Qwen3_5, Qwen3_5Config, calculate_flops_per_token, create_qwen3_5_config_from_hf
+from ttml.models.qwen3_5 import (
+    FSDP_REPLICATE,
+    Qwen3_5,
+    Qwen3_5Config,
+    calculate_flops_per_token,
+    create_qwen3_5_config_from_hf,
+)
 
 TT_TRAIN = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(TT_TRAIN / "sources" / "examples" / "train"))
-from model_builders import FLOPS_REGISTRY, Qwen3_5Spec, create_model, parse_model_config  # noqa: E402
+from model_builders import (  # noqa: E402
+    FLOPS_REGISTRY,
+    FSDP_REPLICATE_DEFAULTS,
+    Qwen3_5Spec,
+    create_model,
+    parse_model_config,
+)
 
 HF_9B = {
     "tie_word_embeddings": False,
@@ -74,6 +86,7 @@ def test_model_yaml_parses_into_the_qwen3_5_adapter(name, blocks, tied):
     assert cfg.num_blocks == blocks and cfg.max_sequence_length % 64 == 0
     assert (cfg.weight_tying.name == "Enabled") == tied
     assert FLOPS_REGISTRY["qwen3_5"] is calculate_flops_per_token
+    assert FSDP_REPLICATE_DEFAULTS["qwen3_5"] is FSDP_REPLICATE  # train.py keeps these replicated under FSDP
 
 
 def test_flops_count_the_9b_parameters():

@@ -20,6 +20,7 @@ from ttml.models.nanogpt import NanoGPT, NanoGPTConfig, NanoGPTExperimentalConfi
 from ttml.models.nanogpt.flops import calculate_flops_per_token as _gpt2_flops
 from ttml.models.qwen3 import Qwen3, Qwen3Config, Qwen3RopeScalingConfig
 from ttml.models.qwen3.flops import calculate_flops_per_token as _qwen3_flops
+from ttml.models.qwen3_5 import FSDP_REPLICATE as _QWEN3_5_FSDP_REPLICATE
 from ttml.models.qwen3_5 import Qwen3_5, Qwen3_5Config
 from ttml.models.qwen3_5.flops import calculate_flops_per_token as _qwen3_5_flops
 
@@ -31,6 +32,12 @@ FLOPS_REGISTRY: dict[str, Callable] = {
     "llama": _llama_flops,
     "qwen3": _qwen3_flops,
     "qwen3_5": _qwen3_5_flops,
+}
+
+# Parameters FSDP keeps replicated when device_config.fsdp_replicate_params is empty: ones too small to shard into
+# whole tiles over a mesh axis (Qwen3.5's per-head DeltaNet gates and conv taps).
+FSDP_REPLICATE_DEFAULTS: dict[str, list[str]] = {
+    "qwen3_5": _QWEN3_5_FSDP_REPLICATE,
 }
 
 
@@ -375,8 +382,8 @@ def _parse_qwen3_5(tc: dict) -> Qwen3_5Spec:
 
 
 def _build_qwen3_5(cfg: ModelConfig, tp_strategy: TPStrategy) -> Model:
-    if tp_strategy.tensor_parallel:
-        raise ValueError("model_type=qwen3_5 has no TP path; use FSDP")
+    if tp_strategy.tensor_parallel or tp_strategy.sequence_parallel:
+        raise ValueError("model_type=qwen3_5 has no tensor- or sequence-parallel path; use FSDP")
     assert isinstance(cfg.spec, Qwen3_5Spec)
     spec = cfg.spec
     return Qwen3_5(
