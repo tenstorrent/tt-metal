@@ -535,19 +535,16 @@ K3_CHUNKED_HOST_TARGETS_MS = {"untraced": 11.649, "traced": 10.006}
 _CHUNKED_DEVICE_PARAMS = {"l1_small_size": 1152, "trace_region_size": 16 * 1024 * 1024}
 
 
-def _gate_accuracy(pairs: dict, bars: dict | None) -> None:
-    """Measure and log each (reference, device) pair of ``pairs`` with the shared ``measure_accuracy``; with ``bars``
-    (name -> its PCC, NRMSE and gain thresholds), fail on every bar broken, and on a bar without a measurement or a
-    measurement without a bar."""
-    failures = []
-    if bars is not None:
-        failures += [f"{name}: no measurement" for name in bars.keys() - pairs.keys()]
-        failures += [f"{name}: no bar" for name in pairs.keys() - bars.keys()]
+def _gate_accuracy(pairs: dict, bars: dict) -> None:
+    """Gate each (reference, device) pair of ``pairs`` on its bar in ``bars`` (name -> measure_accuracy's PCC, NRMSE and
+    gain thresholds) after logging every metric; a bar without a measurement or a measurement without a bar fails."""
+    failures = [f"{name}: no measurement" for name in bars.keys() - pairs.keys()]
+    failures += [f"{name}: no bar" for name in pairs.keys() - bars.keys()]
     for name, (expected, actual) in pairs.items():
-        bar = (bars or {}).get(name, {"pcc_threshold": None, "nrmse_threshold": None})
-        result = measure_accuracy(expected.float(), actual.float(), name=name, **bar)
-        logger.info(f"  {name}: PCC {result.pcc:.6f}, NRMSE {result.nrmse:.5f}, gain {result.gain:.5f}")
-        failures += result.failures
+        if name in bars:
+            result = measure_accuracy(expected.float(), actual.float(), name=name, **bars[name])
+            logger.info(f"  {name}: PCC {result.pcc:.6f}, NRMSE {result.nrmse:.5f}, gain {result.gain:.5f}")
+            failures += result.failures
     assert not failures, "\n".join(failures)
 
 
@@ -582,7 +579,7 @@ def _run_chunked_prefill(
     `layer_idx` is the layer the device and the CPU reference build, for a config with per-layer schedules.
     `accuracy_bars` gates the full measured output (``output``) and the KV cache's halves (``k_nope``, ``k_pe``)
     against the reference: name -> measure_accuracy's thresholds (``pcc_threshold``, ``nrmse_threshold``,
-    ``gain_tolerance``), for one user. None logs the metrics only.
+    ``gain_band``), for one user. None leaves them to the 0.98 PCC gates.
 
     `sp_axis` is the mesh axis the sequence is split over; TP takes the other one. 1 is the
     4x4-stage layout, where SP's ring is mesh axis 1.
@@ -975,7 +972,8 @@ def _run_chunked_prefill(
         ref_meas = users[u]["ref_out"][prefill_len:].reshape(1, 1, -1, hidden_size)
         _, msg = assert_with_pcc(ref_meas, meas, 0.98)
         logger.info(f"  user {u} full measured output PCC: {msg}")
-        accuracy_pairs["output" if num_users == 1 else f"user {u} output"] = (ref_meas, meas)
+        if accuracy_bars is not None:
+            accuracy_pairs["output"] = (ref_meas, meas)
 
     # ---- check the measured KV cache vs the reference. The rotation accumulates into the canonical
     #      block-cyclic layout, so blockcyclic_positions un-rotates the final cache (incl. partial
@@ -1009,12 +1007,13 @@ def _run_chunked_prefill(
                 _, pe_msg = assert_with_pcc(ref_pe, dev[:, kv_lora:], 0.98)
             basis = "Meta-aligned" if trace_pe_interleave else "direct"
             logger.info(f"  user {u} KV cache PCC -- k_nope: {nope_msg}  k_pe[{basis}]: {pe_msg}")
-            user = "" if num_users == 1 else f"user {u} "
-            accuracy_pairs[f"{user}k_nope"] = (ref[:, :kv_lora], dev[:, :kv_lora])
-            if ref_pe.shape[-1]:
-                accuracy_pairs[f"{user}k_pe"] = (ref_pe, dev[:, kv_lora:])
+            if accuracy_bars is not None:
+                accuracy_pairs["k_nope"] = (ref[:, :kv_lora], dev[:, :kv_lora])
+                if ref_pe.shape[-1]:
+                    accuracy_pairs["k_pe"] = (ref_pe, dev[:, kv_lora:])
 
-    _gate_accuracy(accuracy_pairs, accuracy_bars)
+    if accuracy_bars is not None:
+        _gate_accuracy(accuracy_pairs, accuracy_bars)
     logger.success(f"✓ Chunked prefill passed ({'trace' if use_trace else 'cpu'} ref, {num_users} user(s))")
 
 
@@ -1619,30 +1618,33 @@ SSMAX_LEROPE_QUERY_MAX_REL_ERROR = 0.03
 # KV cache's latent (k_nope) and rotated key (k_pe; none on the NoPE row). PCC is the structural gate, NRMSE and the
 # fitted gain the precision and scale gates, which the 0.98 PCC gate cannot see. The clean values are bit-identical on
 # repeat, across heads and on both 4x4 tray halves, so each bar is the case's worst clean row with only the log's
-# rounding as margin: its error (1 - PCC, NRMSE, |gain - 1|) rounded up to two significant digits; the clean value is
-# beside it. SSMax terms from chunk-local positions (the query gate's fault) also fail the output's: NRMSE 0.050 (reduced),
-# 0.114 and gain 0.956 (ml4).
+# rounding as margin: its error (1 - PCC, NRMSE) rounded up to two significant digits, and the gain band the clean gain
+# range with each edge's distance from 1 rounded outward the same way; the clean value is beside it. NRMSE follows from
+# PCC and gain on these near-zero-mean streams, NRMSE^2 ~ (g - 1)^2 + g^2 (1 / PCC^2 - 1), so each NRMSE bar is within
+# 0.90 .. 1.09x of the NRMSE its PCC and gain bars already admit: a consistency bound with no fault of its own (5nmd.4.8
+# clean_fault_table.md). SSMax terms from chunk-local positions (the query gate's fault) also fail the output's: NRMSE
+# 0.050 (reduced), 0.114 and gain 0.956 (ml4).
 SSMAX_LEROPE_BARS = {
-    "reduced": {
+    "reduced": {  # clean worst (rope, nope, metadata rows): PCC, NRMSE, gain range
         "output": dict(
-            pcc_threshold=0.99951, nrmse_threshold=0.032, gain_tolerance=0.0072
-        ),  # 0.999515, 0.03194, 1.00719
+            pcc_threshold=0.99951, nrmse_threshold=0.032, gain_band=(1.0057, 1.0072)
+        ),  # 0.999515, 0.03194, 1.00573 .. 1.00719
         "k_nope": dict(
-            pcc_threshold=0.999938, nrmse_threshold=0.012, gain_tolerance=0.0017
+            pcc_threshold=0.999938, nrmse_threshold=0.012, gain_band=(1.0016, 1.0017)
         ),  # 0.999939, 0.01128, 1.00167
         "k_pe": dict(
-            pcc_threshold=0.999947, nrmse_threshold=0.011, gain_tolerance=0.0035
+            pcc_threshold=0.999947, nrmse_threshold=0.011, gain_band=(1.0034, 1.0035)
         ),  # 0.999948, 0.01082, 1.00344
     },
     "ml4": {
         "output": dict(
-            pcc_threshold=0.9986, nrmse_threshold=0.054, gain_tolerance=0.0078
+            pcc_threshold=0.9986, nrmse_threshold=0.054, gain_band=(1.0077, 1.0078)
         ),  # 0.998641, 0.05315, 1.00774
         "k_nope": dict(
-            pcc_threshold=0.999914, nrmse_threshold=0.014, gain_tolerance=0.0016
+            pcc_threshold=0.999914, nrmse_threshold=0.014, gain_band=(1.0015, 1.0016)
         ),  # 0.999915, 0.01364, 1.00157
         "k_pe": dict(
-            pcc_threshold=0.999919, nrmse_threshold=0.016, gain_tolerance=0.0077
+            pcc_threshold=0.999919, nrmse_threshold=0.016, gain_band=(1.0076, 1.0077)
         ),  # 0.999920, 0.01501, 1.00767
     },
 }

@@ -70,7 +70,12 @@ from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeM
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TtPrefillBlock
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_kvpe_cache, init_mla_kv_cache
-from models.demos.deepseek_v3_d_p.utils.test_utils import gather_cache_natural, interleave_pe, unrotate_cache_layer
+from models.demos.deepseek_v3_d_p.utils.test_utils import (
+    cache_halves,
+    gather_cache_natural,
+    interleave_pe,
+    unrotate_cache_layer,
+)
 
 
 def selection_overlap(actual: torch.Tensor, expected: torch.Tensor, first_row: int) -> float:
@@ -101,12 +106,12 @@ INDEX_TOPK = MistralLarge4Config.INDEX_TOPK
 
 @dataclass(frozen=True)
 class StreamBar:
-    """One stream's bars against the trace: PCC at least ``pcc``, NRMSE at most ``nrmse``, and the fitted gain within
-    ``gain_tolerance`` of 1. ``None`` leaves a metric ungated."""
+    """One stream's bars against the trace: PCC at least ``pcc``, NRMSE at most ``nrmse``, and the fitted gain in
+    ``gain_band``. ``None`` leaves a metric ungated."""
 
     pcc: float
     nrmse: float | None = None
-    gain_tolerance: float | None = None
+    gain_band: tuple[float, float] | None = None
 
 
 # Bars per layer family (``_family``). Streams: the layer's update (output minus input), its output (PCC only: its
@@ -114,35 +119,38 @@ class StreamBar:
 # Each bar is its family's worst clean value over 7680 rows, with the margin below, beside it. Every layer of a family
 # runs the same code path and only its weights differ.
 # Margin: the clean values are bit-identical on repeat, across heads and on both 4x4 tray halves, so the only margin is
-# the log's rounding: each error quantity (1 - PCC, NRMSE, |gain - 1|, 1 - overlap / agreement) of the family's worst
-# layer rounded up to two significant digits.
+# the log's rounding: each error quantity (1 - PCC, NRMSE, 1 - overlap / agreement) of the family's worst layer rounded
+# up to two significant digits, and the gain band the family's clean gain range, each edge's distance from 1 rounded
+# outward to two significant digits. NRMSE follows from PCC and gain on these near-zero-mean
+# streams, NRMSE^2 ~ (g - 1)^2 + g^2 (1 / PCC^2 - 1), so each NRMSE bar is within 0.90 .. 1.09x of the NRMSE its PCC
+# and gain bars already admit: a consistency bound with no fault of its own (5nmd.4.8 clean_fault_table.md).
 # Detection: a uniform scale of L35's update by x0.97 / x1.03 leaves PCC and NRMSE inside the bars and moves the gain to
-# 0.963 / 1.027, outside 1 +- 0.011.
+# 0.963 / 1.027, outside [0.989, 1.0094].
 # A KV consumer's relayed slot must equal its source's record, and a NoPE layer caches a zero rotated key, as the trace
 # does; both are exact.
 FAMILY_BARS = {
     "dense": {
         "update": StreamBar(
-            pcc=0.99987, nrmse=0.016, gain_tolerance=0.0011
+            pcc=0.99987, nrmse=0.016, gain_band=(1.001, 1.0011)
         ),  # worst PCC 0.999876 (L0), NRMSE 0.0158 (L0), gain 1.0010 (L0) .. 1.0010 (L0)
         "latent": StreamBar(
-            pcc=0.999969, nrmse=0.0081, gain_tolerance=0.0025
+            pcc=0.999969, nrmse=0.0081, gain_band=(0.9975, 0.9976)
         ),  # worst PCC 0.999970 (L0), NRMSE 0.0081 (L0), gain 0.9975 (L0) .. 0.9975 (L0)
         "rope": StreamBar(
-            pcc=0.999984, nrmse=0.0062, gain_tolerance=0.0028
+            pcc=0.999984, nrmse=0.0062, gain_band=(1.0027, 1.0028)
         ),  # worst PCC 0.999985 (L0), NRMSE 0.0062 (L0), gain 1.0027 (L0) .. 1.0027 (L0)
         "output": StreamBar(pcc=0.999917),  # worst 0.999918 (L0)
         "selection_overlap": 0.984,  # worst 0.984278 (L0)
     },
     "moe-rope-own-idx": {
         "update": StreamBar(
-            pcc=0.9927, nrmse=0.13, gain_tolerance=0.022
+            pcc=0.9927, nrmse=0.13, gain_band=(0.978, 1.019)
         ),  # worst PCC 0.992789 (L52), NRMSE 0.1200 (L52), gain 0.9785 (L10) .. 1.0186 (L13)
         "latent": StreamBar(
-            pcc=0.999911, nrmse=0.014, gain_tolerance=0.0066
+            pcc=0.999911, nrmse=0.014, gain_band=(0.9934, 1.0044)
         ),  # worst PCC 0.999912 (L10), NRMSE 0.0136 (L10), gain 0.9935 (L1) .. 1.0044 (L8)
         "rope": StreamBar(
-            pcc=0.999972, nrmse=0.0074, gain_tolerance=0.0023
+            pcc=0.999972, nrmse=0.0074, gain_band=(0.99932, 1.0023)
         ),  # worst PCC 0.999973 (L28), NRMSE 0.0074 (L28), gain 0.9993 (L2) .. 1.0022 (L52)
         "output": StreamBar(pcc=0.99926),  # worst 0.999267 (L68)
         "selection_overlap": 0.938,  # worst 0.938797 (L10)
@@ -150,10 +158,10 @@ FAMILY_BARS = {
     },
     "moe-nope-own-idx": {
         "update": StreamBar(
-            pcc=0.9945, nrmse=0.11, gain_tolerance=0.011
+            pcc=0.9945, nrmse=0.11, gain_band=(0.989, 1.0094)
         ),  # worst PCC 0.994519 (L15), NRMSE 0.1046 (L15), gain 0.9894 (L15) .. 1.0094 (L11)
         "latent": StreamBar(
-            pcc=0.999951, nrmse=0.011, gain_tolerance=0.0073
+            pcc=0.999951, nrmse=0.011, gain_band=(0.9927, 0.9985)
         ),  # worst PCC 0.999952 (L35), NRMSE 0.0106 (L15), gain 0.9927 (L15) .. 0.9985 (L7)
         "output": StreamBar(pcc=0.99979),  # worst 0.999797 (L31)
         "selection_overlap": 0.97,  # worst 0.970520 (L27)
@@ -161,20 +169,20 @@ FAMILY_BARS = {
     },
     "moe-rope-shared-idx": {
         "update": StreamBar(
-            pcc=0.9938, nrmse=0.12, gain_tolerance=0.032
+            pcc=0.9938, nrmse=0.12, gain_band=(0.968, 1.0046)
         ),  # worst PCC 0.993850 (L49), NRMSE 0.1111 (L49), gain 0.9681 (L26) .. 1.0045 (L29)
         "latent": StreamBar(
-            pcc=0.999936, nrmse=0.013, gain_tolerance=0.0041
+            pcc=0.999936, nrmse=0.013, gain_band=(0.9959, 0.99923)
         ),  # worst PCC 0.999937 (L62), NRMSE 0.0120 (L61), gain 0.9960 (L61) .. 0.9992 (L38)
         "rope": StreamBar(
-            pcc=0.999971, nrmse=0.0077, gain_tolerance=0.0024
+            pcc=0.999971, nrmse=0.0077, gain_band=(1.001, 1.0024)
         ),  # worst PCC 0.999972 (L22), NRMSE 0.0076 (L29), gain 1.0010 (L18) .. 1.0024 (L58)
         "output": StreamBar(pcc=0.9988),  # worst 0.998845 (L69)
         "expert_agreement": 0.981,  # worst 0.981380 (L29)
     },
     "kv-consumer": {
         "update": StreamBar(
-            pcc=0.9932, nrmse=0.12, gain_tolerance=0.019
+            pcc=0.9932, nrmse=0.12, gain_band=(0.981, 0.9992)
         ),  # worst PCC 0.993235 (L67), NRMSE 0.1163 (L67), gain 0.9815 (L71) .. 0.9992 (L51)
         "output": StreamBar(pcc=0.99904),  # worst 0.999049 (L71)
         "selection_overlap": 0.957,  # worst 0.957498 (L71)
@@ -416,15 +424,16 @@ def _run_layer(mesh_device, device_params, layer: int, chunks: int) -> Measured:
     measured = Measured(
         streams={"update": (expected - layer_input, output - layer_input), "output": (expected, output)}
     )
+    # (trace, device) halves in the cache's basis: the trace's rotated key is HF half-split, the cache's interleaved.
+    latent, rope = cache_halves(trace_kv, kv, lora, pe_interleave=True)
     if not owns_kv:
-        measured.exact["relayed_kv"] = (torch.cat([trace_kv[:, :lora], interleave_pe(trace_kv[:, lora:])], dim=-1), kv)
+        measured.exact["relayed_kv"] = (torch.cat([latent[0], rope[0]], dim=-1), kv)
     else:
-        # The trace's rotated key is in HF's half-split order, the cache's interleaved.
-        measured.streams["latent"] = (trace_kv[:, :lora], kv[:, :lora])
+        measured.streams["latent"] = latent
         if DIMS.rope_dim(layer):
-            measured.streams["rope"] = (interleave_pe(trace_kv[:, lora:]), kv[:, lora:])
+            measured.streams["rope"] = rope
         else:
-            measured.exact["nope_rope"] = (torch.zeros_like(kv[:, lora:]), kv[:, lora:])
+            measured.exact["nope_rope"] = (torch.zeros_like(rope[1]), rope[1])
     if runs_indexer:
         measured.scores["selection_overlap"] = selection_overlap(selection, trace_selection, first_row=INDEX_TOPK)
     if is_moe:
@@ -448,7 +457,7 @@ def _check(layer: int, measured: Measured) -> None:
         if bar is None:
             continue
         result = measure_accuracy(
-            want, got, name=name, pcc_threshold=bar.pcc, nrmse_threshold=bar.nrmse, gain_tolerance=bar.gain_tolerance
+            want, got, name=name, pcc_threshold=bar.pcc, nrmse_threshold=bar.nrmse, gain_band=bar.gain_band
         )
         failures += result.failures
         report.append(f"{name} PCC {result.pcc:.6f} NRMSE {result.nrmse:.6f} gain {result.gain:.6f}")
@@ -467,11 +476,11 @@ def _check(layer: int, measured: Measured) -> None:
 
 # Every layer over three chunks (the cross-chunk path through the caches).
 _CHUNKS = 3
-# The dev loop's layers (``-m "not slow"``): one layer per family of FAMILY_BARS, so every family's
-# bars run. Dense 0; MoE RoPE with its own indexer 1; MoE RoPE with the shared indexer 17; MoE NoPE with its own indexer 35, also the KV source; MoE NoPE KV
-# consumer 71, also the last layer, whose output is what prefill hands to decode. Within a family the code path is the
-# same and only the weights differ: the other layers are ``slow``, an on-demand diagnostic that locates a layer
-# (``-m slow`` or one layer id), not a gate.
+# The dev loop's layers (``-m "not slow"``): one layer per family of FAMILY_BARS, so every family's bars run. Dense 0;
+# MoE RoPE with its own indexer 1; MoE RoPE with the shared indexer 17; MoE NoPE with its own indexer 35, also the KV
+# source; MoE NoPE KV consumer 71, also the last layer, whose output is what prefill hands to decode. Within a family
+# the code path is the same and only the weights differ: the other layers are ``slow``, an on-demand diagnostic that
+# locates a layer (``-m slow`` or one layer id), not a gate.
 _DEV_LOOP_LAYERS = (0, 1, 17, 35, 71)
 _LAYERS = [
     pytest.param(layer, marks=() if layer in _DEV_LOOP_LAYERS else pytest.mark.slow, id=f"L{layer}-chunks{_CHUNKS}")
