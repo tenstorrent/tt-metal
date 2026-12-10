@@ -25,6 +25,7 @@ from dataclasses import dataclass
 import torch
 
 import ttnn
+from models.demos.common.prefill.adapter import KvCaches
 from m4ref.model import rope_cos_sin
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache
 
@@ -33,7 +34,7 @@ from .layer import M4PrefillLayer
 
 
 @dataclass
-class M4Caches:
+class M4Caches(KvCaches):
     """Engine-owned per-stage caches (one slot per (user, layer))."""
 
     latent: ttnn.Tensor
