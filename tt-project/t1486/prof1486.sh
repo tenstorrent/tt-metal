@@ -13,6 +13,10 @@
 # (blx04 job 022). The driver cuts the clip at its next event when less than the close's time is left.
 # Results: $T/out/t1486/prof/p86e/ (ops.csv, prof.<job>.json, PROF.txt, warm.txt, setup.jsonl, progress.jsonl,
 # uptime.jsonl, run.log). Exit 0 done, 7 send it again, 3 something is missing (no device opened), else failed.
+# t1666 guard: this body still has the old trap (`trap true TERM HUP INT`), not the stop path of commit 610bb9728a6a,
+# so a stopped job may leave the device open. It is not ported: port it by tt-project/t1658/PORT-STOPPATH.md (the
+# port removes this guard) before a job runs it or a new chain copies it.
+echo "$(basename "$0"): refused, this body still has the old trap (no stop path): port it by tt-project/t1658/PORT-STOPPATH.md"; exit 3
 set -uo pipefail
 T=${T1467_T:?}; JOB=${T1467_JOB:?}; J=${T1467_JOBDIR:?}; DL=${T1467_DEADLINE:?}
 LABEL=p86e; PLAN=ex4s-n243-f6-e-s44

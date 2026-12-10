@@ -15,6 +15,10 @@
 # The telemetry also stays off while $T/out/t1486/author/out/dense/side/telem.suspect is on disk: the plugin leaves
 # it when a job dies while the sampler attaches, and this script writes it when pytest dies by a native crash with
 # the sampler on. Remove the file to try the sampler again.
+# t1666 guard: this body still has the old trap (`trap true TERM HUP INT`), not the stop path of commit 610bb9728a6a,
+# so a stopped job may leave the device open. It is not ported: port it by tt-project/t1658/PORT-STOPPATH.md (the
+# port removes this guard) before a job runs it or a new chain copies it.
+echo "$(basename "$0"): refused, this body still has the old trap (no stop path): port it by tt-project/t1658/PORT-STOPPATH.md"; exit 3
 set -o pipefail
 START=$(date +%s)
 UC=${1:-}; ARM=dense; DUR=10

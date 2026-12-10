@@ -10,6 +10,10 @@
 # progress.jsonl, times.json, telem.<job>.jsonl, uptime.jsonl, run.log).
 # Exit 0 done (all three timed clips exist), 7 stopped on time (send it again: clips that exist are skipped, the warm
 # call is made again), 3 something is missing (no device opened), else failed.
+# t1666 guard: this body still has the old trap (`trap true TERM HUP INT`), not the stop path of commit 610bb9728a6a,
+# so a stopped job may leave the device open. It is not ported: port it by tt-project/t1658/PORT-STOPPATH.md (the
+# port removes this guard) before a job runs it or a new chain copies it.
+echo "$(basename "$0"): refused, this body still has the old trap (no stop path): port it by tt-project/t1658/PORT-STOPPATH.md"; exit 3
 set -uo pipefail
 T=${T1467_T:?}; JOB=${T1467_JOB:?}; J=${T1467_JOBDIR:?}; DL=${T1467_DEADLINE:?}
 MODE=${1:-}
