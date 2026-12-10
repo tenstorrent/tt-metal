@@ -43,3 +43,29 @@ folder /mnt/raid/smarton/fasth3-d30u08, hostname bh-glx-803-d30u08). Limit: 6 de
 Write drive1682.py, job1682.sh, stage1682.sh, chain1682.sh in this folder from the t1679 templates, check
 them (py_compile, bash -n, ttp killscan), commit, stage to /mnt/raid/smarton/fasth3-d30u08/t1682, add the
 ledger entry, launch `ttp detach t1682-chain ...`, hand off waiting.
+
+## State at 22:17 EST 12-09 (run 6477, after the 5th compaction)
+
+Decided, not yet written (no 1682 script exists, nothing staged, 0 of 6 device jobs used):
+- B1 request (top rung 326,656): task 1667's request with ref.mp4 given twice as two video + audio references,
+  seed 44, 328 frames, 1344x768: packed about 210,063 + 97,776 + 1,094 + ~12,1xx = about 321k, inside
+  (283,136, 326,656]. Serving offers it (up to 3 videos and 3 audio, each 2-15 s). Fallbacks checked at the first
+  step from `last_seq_len`: second video without audio; two videos at 311 frames; picture references if too short.
+- b2 = 1667's request (seed 44, 328 frames, 1344x768, ref.mp4 with audio, prompt.txt), MINIMAX_H3_PROMPT_KEYFRAMES
+  unset as in 1667 (policy.py:227: the key concerns start/last-frame requests, not references), sha256 of the
+  frames and audio against /mnt/raid/smarton/fasth3-d30u08/out/t1667/new/{frames.raw,audio.f32}.
+- b3 = 4 s reference clip (90 or 107 frames: frame counts are 17n+5; check ltx_server/h3.py for the snap), rung 65,280.
+- drive1682.py = copy of t1679/drive1679.py (1679 -> 1682) with: arms A, A2, A3, B1, B23, C, C68; the walk wrapper
+  always binds tables without forwards and returns fitted = {rung: kwargs}; a transformer cache miss continues
+  (the first FSDP=1 job writes the leaf); for C/C68 the ladder gets the 51 added rungs first (C68 without 212,992);
+  stage wrappers for _warm_vae_decode, _warm_audio_decode, _warm_prompt_encoder, _capture_traces with a skip list
+  (env T1682_SKIP), a call count, seconds and memory before/after; after create_pipeline the B and C arms run
+  clips with a memory row after each step (on_event DenoiseStep) and a cut from _before_step at the deadline.
+- chain1682.sh + plan1682.py: A -> A2 (skip the stages that passed, only if A was cut) -> B1 -> B23 -> C ->
+  C68 if C failed, else A3 if A is still cut. At most 6 jobs, each under `ttp lock --timeout 20 yyz2-d30u08`.
+- Served env for every job: MINIMAX_H3_DIT_FSDP=1 TT_DIT_WARM_BUILD_ONLY=1 MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0
+  MINIMAX_H3_DYNAMIC_LENGTH=0 (+ MINIMAX_H3_DRAM_PROBE=1 for the memory reads).
+- Obligation o569: record `ttp obligation progress o569 "<evidence>"` at each commit/result, a receipt at the end.
+
+Exact next step: write drive1682.py, job1682.sh, stage1682.sh, plan1682.py, chain1682.sh here; check them
+(py_compile, bash -n, ttp killscan); commit; stage; ledger entry; `ttp detach t1682-chain ...`; hand off waiting.
