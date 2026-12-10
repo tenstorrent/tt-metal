@@ -13,8 +13,10 @@
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/common.h"
+#ifdef ARCH_BLACKHOLE
 // Self-guards its own MATH and PACK sections, so one include serves all three threads.
 #include "sfpu/experimental/ckernel_sfpu_topk_xl_split.h"
+#endif
 #include "api/compute/tile_move_copy.h"
 #ifdef TRISC_UNPACK
 #ifdef ARCH_BLACKHOLE
@@ -25,6 +27,9 @@
 #ifdef ARCH_BLACKHOLE
 #include "experimental/llk_math_topk_xl_copy_api.h"
 #include "experimental/llk_sfpu/llk_math_eltwise_unary_sfpu_topk_xl.h"
+#endif
+#ifdef ARCH_QUASAR
+#include "llk_math_eltwise_unary_sfpu_topk_xl.h"
 #endif
 #endif
 #ifdef TRISC_PACK
@@ -44,6 +49,10 @@ namespace ckernel {
  *
  * This implements a full bitonic sorting network for K elements,
  * with values and indices fused as (bf16 value | u16 index) in FP32 format.
+ *
+ * On Quasar the face transposes inside need the ALU format that topk_xl_init
+ * or a reinit entry programs, and any FPU init (copy_tile_init included)
+ * resets it: run one of them after the last FPU init before this call.
  *
  * Return value: None
  *
@@ -130,6 +139,10 @@ ALWI void topk_xl_merge(std::uint32_t idst) {
  *
  * This is part of a bitonic merge-sort algorithm for finding top-k.
  *
+ * On Quasar the face transposes inside need the ALU format that topk_xl_init
+ * or a reinit entry programs, and any FPU init (copy_tile_init included)
+ * resets it: run one of them after the last FPU init before this call.
+ *
  * Return value: None
  *
  * | Argument   | Description                                                                | Type     | Valid Range |
@@ -187,12 +200,19 @@ ALWI void topk_xl_rebuild_columns(std::uint32_t idst, bool ascending) {
  * above, callers should call this exactly once at the top of a query — and
  * once again at the fused → unfused mode switch in the extended 256K path.
  * The hot loop must not re-call this per stage.
+ *
+ * On Quasar this also programs the ALU format the local sort and rebuild
+ * transposes need. Any FPU init resets that format, copy_tile_init included,
+ * so after one call topk_xl_reinit_mop_after_copy (fused),
+ * topk_xl_reinit_unfused_rebuild_after_copy (unfused) or this init before the
+ * next topk_xl_local_sort or topk_xl_rebuild.
  */
 template <std::uint32_t K, bool fused = true>
 ALWI void topk_xl_init() {
     MATH((llk_math_eltwise_unary_sfpu_topk_xl_init<K, fused>()));
 }
 
+#ifdef ARCH_BLACKHOLE  // the topk_xl copy LLKs exist on Blackhole only
 /**
  * Initialize unpack/math state for topk_xl_copy_tile.
  */
@@ -309,6 +329,7 @@ ALWI void topk_xl_copy_tile_math(
         MATH((llk_math_topk_xl_copy_one_tile_math(in_cb_id, dst_start_tile_index + 1, n2)));
     }
 }
+#endif  // ARCH_BLACKHOLE
 
 ALWI void topk_xl_unpack_set_srcb_dummy_valid() { UNPACK((llk_unpack_set_srcb_dummy_valid())); }
 
@@ -335,6 +356,7 @@ ALWI void topk_xl_add_lsb_indices(std::uint32_t idst) {
     MATH((llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices<K, core_id, row_major>(idst)));
 }
 
+#ifdef ARCH_BLACKHOLE
 // clang-format off
 /**
  * Initialize supplied-index packing after copying the score and index operands.
@@ -384,6 +406,7 @@ ALWI void topk_xl_pack_supplied_indices(
     static_assert(is_fp32_dest_acc_en, "supplied-index packing requires FP32 DEST accumulation");
     MATH((llk_math_topk_xl_pack_supplied_indices<K, is_fp32_dest_acc_en, Dst>(scores, indices, output, score_half)));
 }
+#endif  // ARCH_BLACKHOLE
 
 /**
  * Reprogram only the MOP Expander after topk_xl_copy_tile_init, instead of a
@@ -393,6 +416,10 @@ ALWI void topk_xl_pack_supplied_indices(
  * per merge stage on the recv path. For fused = false it also reprograms the
  * unfused SFPLOADMACRO Sequence and Misc registers (a fused phase rewrites
  * them) and clobbers LREG0.
+ *
+ * On Quasar it reprograms the ALU format of the local sort and rebuild
+ * transposes instead. Call it after any FPU init, not only
+ * topk_xl_copy_tile_init, which Quasar does not have.
  */
 template <bool fused = true>
 ALWI void topk_xl_reinit_mop_after_copy() {
@@ -444,8 +471,18 @@ ALWI void topk_xl_add_lsb_indices_rt(std::uint32_t idst, std::uint32_t chunk_id)
  * ADDR_MOD_7 to zero advance after MATH hands the section to PACK, then run this
  * init before removing values. The default path relies on pack hw_configure having set ADDR_MOD_7 to zero
  * advance.
+ *
+ * On Quasar, which has no pack-thread SFPU, this runs on MATH (TRISC1) and is the
+ * common SFPU init; the remove itself programs ADDR_MOD_6.
  */
-ALWI void topk_xl_remove_msb_values_init() { PACK((llk_math_eltwise_unary_sfpu_topk_xl_remove_msb_values_init())); }
+ALWI void topk_xl_remove_msb_values_init() {
+#ifdef ARCH_QUASAR
+    // Quasar has no pack-thread SFPU.
+    MATH((llk_math_eltwise_unary_sfpu_topk_xl_remove_msb_values_init()));
+#else
+    PACK((llk_math_eltwise_unary_sfpu_topk_xl_remove_msb_values_init()));
+#endif
+}
 
 /**
  * Removes MSB values from the topk_xl data, leaving only the indices.
@@ -461,6 +498,12 @@ ALWI void topk_xl_remove_msb_values_init() { PACK((llk_math_eltwise_unary_sfpu_t
  * the SFPU stores before packing the result. These caller-owned requirements
  * are not established by the compatibility wrapper itself.
  *
+ * On Quasar this runs on MATH (TRISC1), with no DST_SYNC_MODE requirement. The
+ * fused word there holds a two's-complement sort key, which this decodes back to
+ * the u16 index. It overwrites the value half while MATH still owns the section,
+ * so call it before handing the section to PACK: the Blackhole order (pack the
+ * value half, then remove, then pack the indices) is not available.
+ *
  * | Argument   | Description                                                                | Type     | Valid Range |
  * Required |
  * |------------|----------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|
@@ -470,7 +513,11 @@ ALWI void topk_xl_remove_msb_values_init() { PACK((llk_math_eltwise_unary_sfpu_t
  */
 template <std::uint32_t K>
 ALWI void topk_xl_remove_msb_values(std::uint32_t idst) {
+#ifdef ARCH_QUASAR
+    MATH((llk_math_eltwise_unary_sfpu_topk_xl_remove_msb_values<K>(idst)));
+#else
     PACK((llk_math_eltwise_unary_sfpu_topk_xl_remove_msb_values<K, DST_SYNC_MODE>(idst)));
+#endif
 }
 
 /**
@@ -603,6 +650,7 @@ ALWI void topk_large_indices_mark_neginf_indices(std::uint32_t idst) {
     MATH((llk_math_eltwise_unary_sfpu_topk_large_indices_mark_neginf_indices<K>(idst)));
 }
 
+#ifdef ARCH_BLACKHOLE  // Quasar has no pack-thread SFPU to split a row onto
 // Thread-agnostic prefetch eligibility query; callable from code compiled for all three threads.
 template <std::uint32_t K>
 ALWI bool topk_xl_split_can_prefetch(std::uint32_t num_chunks) {
@@ -673,6 +721,7 @@ template <bool fp32_dest_acc>
 ALWI void topk_xl_split_release_dest_bank0() {
     PACK((topk_xl_split::release_dest_bank0<fp32_dest_acc>()));
 }
+#endif  // ARCH_BLACKHOLE
 
 // END TOPK_LARGE_INDICES ADDITION: row-major UINT32 index split compute API.
 
