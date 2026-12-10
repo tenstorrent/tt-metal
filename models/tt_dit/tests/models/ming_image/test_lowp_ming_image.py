@@ -34,8 +34,7 @@ from PIL import Image
 
 import ttnn
 from models.tt_dit.pipelines.ming_image.pipeline_ming_image import MingImagePipeline
-from models.tt_dit.tests.models.ming_image.test_pipeline_ming_image import PROMPTS, _metrics, _psnr
-from models.tt_dit.utils.test import line_params_req_exact_devices
+from models.tt_dit.tests.models.ming_image.test_pipeline_ming_image import DEVICE_PARAMS, PROMPTS, _metrics, _psnr
 
 MING_WEIGHTS = Path(os.environ.get("MING_WEIGHTS", "Ming-Image-0.2-Design"))
 MING_OUT = Path(os.environ.get("MING_OUT", "ming_image_out"))
@@ -75,7 +74,6 @@ def _profile_layer(pipe: MingImagePipeline, mesh_device: ttnn.MeshDevice, name: 
     logger.info(f"profiled window lowp_{name}")
 
 MESH = [pytest.param((4, 8), id="4x8sp4tp8")]
-DEVICE_PARAMS = [{**line_params_req_exact_devices, "l1_small_size": 32768, "trace_region_size": 400_000_000}]
 KW = dict(width=2048, height=2048, num_inference_steps=12, guidance_scale=1.0, seed=0)
 
 
