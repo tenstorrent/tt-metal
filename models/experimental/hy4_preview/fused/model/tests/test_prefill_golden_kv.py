@@ -33,6 +33,13 @@ HY4_KV_LAST_FULL, HY4_KV_REPORT (JSON path for the per-layer table), HY4_KV_DUMP
 picks as .pt, for later analysis). Debug, off by default: HY4_ROW_TAP (dir) with HY4_ROW_TAP_ROWS ("341,1732,...") and
 HY4_ROW_TAP_LAYERS ("0,16-51") saves those rows at every sublayer boundary of those layers (row_tap.py; the pass is
 eager here). Lines start with HY4_KVCHECK. Board only.
+
+Image prompts (#68940): HY4_KV_IMAGE names an image golden (``hy4-golden/image/<kind>``: ``prompt.safetensors``,
+``vision.safetensors``) whose prompt is HY4_KV_GOLDEN's (``<kind>/prefill``). Its image pads' rows are replaced by the
+adapter's rows (the golden's ``image_embeds``, or with HY4_KV_IMAGE_VIT=1 the host ViT + adapter run here on the
+golden's pixels), every chunk holding one is uploaded as layer-0 rows (``prefill_chunk(input_is_embedded=True)``),
+and the rope table takes the prompt's 3-axis positions (``set_rope_positions``; tt/hy4/image_input.py). Without
+HY4_KV_IMAGE nothing of this runs: a text prompt takes the ids path and the build's rope table.
 """
 
 from __future__ import annotations
@@ -60,6 +67,8 @@ LAYERS = int(os.environ.get("HY4_KV_LAYERS", "6"))
 THRESHOLD = float(os.environ.get("HY4_KV_THRESHOLD", "0.99"))
 RECORD_ONLY = os.environ.get("HY4_KV_RECORD_ONLY", "0") == "1"
 LAST_FULL = os.environ.get("HY4_KV_LAST_FULL", "0") == "1"
+IMAGE = os.environ.get("HY4_KV_IMAGE", "")
+IMAGE_VIT = os.environ.get("HY4_KV_IMAGE_VIT", "0") == "1"
 TAIL_ROWS = 512
 
 galaxy = pytest.mark.parametrize(
@@ -90,6 +99,32 @@ def check_golden_checkpoint(meta: dict) -> dict:
     assert not diff, f"the golden is of another checkpoint than the run's, (golden, run): {diff}"
     ref = (meta.get("stamp") or {}).get("reference") or {}
     return {"golden_checkpoint": have, "golden_reference": ref, "run_checkpoint": run}
+
+
+def load_image_prompt(image_dir: Path, ids: list, meta: dict):
+    """The image golden's prompt as an ``ImagePrompt`` (tt/hy4/image_input.py), its positions computed here and
+    checked against the golden's; ``ids`` must be its ids."""
+    from safetensors.torch import load_file
+
+    from models.demos.deepseek_v3_d_p.tt.hy4.image_input import ImagePrompt
+
+    prompt, vis = load_file(str(image_dir / "prompt.safetensors")), load_file(str(image_dir / "vision.safetensors"))
+    assert prompt["input_ids"].tolist() == ids, f"{image_dir}: not the prompt of HY4_KV_GOLDEN"
+    grid = [int(v) for v in vis["grid_thw"]]
+    if IMAGE_VIT:
+        from models.demos.deepseek_v3_d_p.reference.hy4 import vision as V
+        from models.demos.deepseek_v3_d_p.reference.hy4.checkpoint import Hy4Checkpoint
+
+        w = V.vit_weights(Hy4Checkpoint(os.environ.get("HY4_HF_MODEL") or os.environ["PREFILL_HF_MODEL"]))
+        image = ImagePrompt.from_pixels(ids, [vis["pixel_values"]], [grid], w)
+        d = (image.image_rows - vis["image_embeds"]).norm() / vis["image_embeds"].norm()
+        logger.info(f"HY4_KVCHECK image rows from the host ViT: rel diff vs the golden's image_embeds {float(d):.2e}")
+    else:
+        image = ImagePrompt.from_rows(ids, [grid], vis["image_embeds"])
+    assert torch.equal(image.position_ids, prompt["position_ids"]), "3-axis positions differ from the golden's"
+    assert image.rope_delta == int(prompt["rope_delta"]) == int(meta.get("rope_delta", image.rope_delta))
+    assert torch.equal(image.image_mask.to(torch.int32), prompt["mm_token_type_ids"])
+    return image
 
 
 def golden_rows(golden: Path, kind: str, layer: int, n: int) -> torch.Tensor:
@@ -210,6 +245,17 @@ def test_prefill_golden_kv(mesh_device):
         f"low-rank eps {eps:g}{' (forced)' if hid.eps_override() is not None else ''}]"
     )
     logger.info(f"HY4_KVCHECK {label} run checkpoint {stamps['run_checkpoint']}")
+    logger.info(f"HY4_KVCHECK code {Path(__file__).resolve()} ttnn {Path(ttnn.__file__).resolve()}")
+    image = embed_rows = None
+    if IMAGE:
+        from models.demos.deepseek_v3_d_p.tt.hy4.image_input import EmbeddingRows
+
+        image = load_image_prompt(Path(IMAGE), ids, meta)
+        embed_rows = EmbeddingRows(os.environ.get("HY4_HF_MODEL") or os.environ["PREFILL_HF_MODEL"])
+        logger.info(
+            f"HY4_KVCHECK image prompt {IMAGE}: {int(image.image_mask.sum())} image rows "
+            f"{'(host ViT)' if IMAGE_VIT else '(golden image_embeds)'}, rope delta {image.rope_delta}"
+        )
     # debug (off unless HY4_ROW_TAP is set): a few rows at every sublayer boundary of some layers (row_tap.py)
     tap_dir = os.environ.get("HY4_ROW_TAP", "")
     tap_rows = [int(v) for v in os.environ.get("HY4_ROW_TAP_ROWS", "").split(",") if v]
@@ -236,11 +282,17 @@ def test_prefill_golden_kv(mesh_device):
         kv_only_last_layer=not LAST_FULL,
     )
     report = {"label": label, "golden": str(golden), "layers": [], **stamps, "low_rank_norm_eps": eps}
+    if image is not None:
+        report["image"] = {"dir": IMAGE, "host_vit": IMAGE_VIT, "rope_delta": image.rope_delta}
     try:
         t0 = time.perf_counter()
         bridge.build()
         report["build_s"] = time.perf_counter() - t0
         logger.info(f"HY4_KVCHECK built in {report['build_s']:.0f} s; DRAM a chip {pb.dram(mesh_device)}")
+        if image is not None:
+            rows = bridge.runtime.model.rope_table_rows
+            bridge.runtime.set_rope_positions(image.rope_positions(rows))
+            logger.info(f"HY4_KVCHECK rope table ({rows} rows) rewritten with the prompt's 3-axis positions")
         # the prompt in passes of 4,096 from position 0, each pass's picks captured
         t0 = time.perf_counter()
         picks = {}
@@ -252,13 +304,22 @@ def test_prefill_golden_kv(mesh_device):
                 tap = (
                     RowTap(mesh_device, here, tap_layers, tap_dir, start=start) if (tap_dir and here) else nullcontext()
                 )
+                if image is not None and image.has_image_rows(start, end):
+                    rows = image.chunk_rows(start, end, embed_rows, pb.CHUNK, pad_id=pb.PAD_ID)
+                    tt_in, extra = bridge.runtime.make_chunk_input_embedded(rows, chunk_start=start), {
+                        "input_is_embedded": True
+                    }
+                    logger.info(f"HY4_KVCHECK chunk at {start}: layer-0 rows from the host (image rows)")
+                else:
+                    tt_in, extra = bridge.runtime.make_chunk_input(chunk), {}
                 with PickCapture(mesh_device, end, start) as cap, tap:
                     bridge.runtime.prefill_chunk(
-                        bridge.runtime.make_chunk_input(chunk),
+                        tt_in,
                         bridge.kv_caches,
                         slot_id=0,
                         actual_start=start,
                         actual_end=end,
+                        **extra,
                     )
                     ttnn.synchronize_device(mesh_device)
                 for layer, got in cap.picks.items():

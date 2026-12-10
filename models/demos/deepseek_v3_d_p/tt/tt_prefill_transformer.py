@@ -404,15 +404,17 @@ class TtPrefillTransformer(LightweightModule):
         # tables whenever the model is sparse too, not only when chunked. Dense single-shot keeps None
         # (rotary_embedding_llama via get_rope_tensors).
         self._has_indexer = resolve_has_indexer(config)
+        self._indexed_rope_args = dict(
+            cache_seq_len_global=max_seq_len if max_seq_len is not None else seq_len,
+            chunk_size_global=seq_len,
+            tail_slack=is_chunked,
+        )
         self.indexed_rope = (
-            self.rope_setup.get_rope_tensors_indexed(
-                cache_seq_len_global=max_seq_len if max_seq_len is not None else seq_len,
-                chunk_size_global=seq_len,
-                tail_slack=is_chunked,
-            )
+            self.rope_setup.get_rope_tensors_indexed(**self._indexed_rope_args)
             if (is_chunked or self._has_indexer)
             else None
         )
+        self.rope_positions_set = False  # set_rope_positions: True while the table holds 3-axis positions
 
         self.is_balanced = is_balanced
         self.chunk_order = create_balanced_chunk_order(mesh_device.shape[sp_axis]) if is_balanced else None
@@ -540,6 +542,24 @@ class TtPrefillTransformer(LightweightModule):
 
     def indexer_indices_shape(self) -> tuple:
         return self.layers[0].mla.indexer_indices_shape()
+
+    @property
+    def rope_table_rows(self) -> int:
+        """Rows of the whole-cache rope table (``indexed_rope``): the positions :meth:`set_rope_positions` takes."""
+        a = self._indexed_rope_args
+        return a["cache_seq_len_global"] + (a["chunk_size_global"] if a["tail_slack"] else 0)
+
+    def set_rope_positions(self, positions=None) -> None:
+        """Hy4 image prompts (#68940): give the next passes' RoPE (MLA q_pe / k_pe and the indexer's q / k, which all
+        read ``indexed_rope``) 3-axis M-RoPE ``positions`` ``[3, rope_table_rows]`` (``tt/hy4/image_input.py``
+        ``ImagePrompt.rope_positions``), or None to restore the one-axis table. Written in place. The table is the
+        model's, not a slot's: set it before each prompt's passes. A text-only prompt needs no call; after an image
+        prompt, None puts back the values the build wrote."""
+        assert self.indexed_rope is not None, "only the indexed (chunked / sparse) rope path takes 3-axis positions"
+        if positions is None and not self.rope_positions_set:
+            return
+        self.rope_setup.write_rope_tensors_indexed(self.indexed_rope, **self._indexed_rope_args, positions=positions)
+        self.rope_positions_set = positions is not None
 
     def forward(
         self,
