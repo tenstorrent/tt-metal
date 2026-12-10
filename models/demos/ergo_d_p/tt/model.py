@@ -14,8 +14,18 @@ cannot happen inside a capture.
 Weights convert once into a tensor cache keyed on the checkpoint fingerprint, the mesh, the expert dtype
 and ``CACHE_VERSION``; a layer whose cache is complete is built from the cache alone, without reading the
 checkpoint. Bump ``CACHE_VERSION`` whenever a weight transform changes.
+
+``movable_experts`` lets experts change slots between chunks (see ``moe.py``). Everything a move touches exists
+before a trace is captured: the label table [MoE layers, experts], one scratch tensor per routed-expert tensor spec
+(up, down, gamma) and the two move semaphores. A swap of two experts moves their up, down and gamma through the
+scratch tensor of each spec with ``move_expert_slot``; the two slots must share a mesh row or column (1D fabric).
+The label table is written once after all of a boundary's moves, all on the one command queue, so the next chunk
+sees new weights and new labels together. ``warm_expert_moves`` builds every move program before capture: a program
+built later would allocate its kernel binaries where a replay writes. Each forward ends with the MoE layers' per-label
+counts concatenated into ``route_ledger``, one row per MoE layer, which a captured trace keeps writing.
 """
 
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -29,9 +39,12 @@ from models.demos.gpt_oss_d_p.tt.rope import build_transformation_mat
 from models.demos.gpt_oss_d_p.utils.general_utils import get_cache_file_name
 
 from .layer import ErgoDecoderLayer
+from .moe import ErgoMoE, label_slot
 
 CACHE_VERSION = 3
 COMPLETE_MARKER = ".complete"
+# Fabric links (lanes) per expert move.
+MOVE_LINKS = 2
 
 
 def weight_cache_dir(cache_root, config, mesh_shape, expert_dtype) -> Path:
@@ -68,6 +81,7 @@ class ErgoModel:
         with_embedding=True,
         with_head=True,
         expert_dtype=ttnn.bfloat4_b,
+        movable_experts=False,
     ):
         self.mesh_device = mesh_device
         self.config = config
@@ -85,6 +99,21 @@ class ErgoModel:
         self.layer_ids = list(range(config.num_hidden_layers)) if layer_ids is None else list(layer_ids)
         self.cache_hits = []
         self.trace_controller = SubDeviceTraceController(mesh_device)
+        self.expert_labels = None
+        self.route_ledger = None
+        labels_rows = {}
+        if movable_experts:
+            self.moe_layer_ids = [i for i in self.layer_ids if not config.is_dense(i)]
+            labels_rows = {layer_id: row for row, layer_id in enumerate(self.moe_layer_ids)}
+            self.label_table = torch.arange(config.num_experts).repeat(len(self.moe_layer_ids), 1)
+            self.expert_labels = ttnn.from_torch(
+                self.label_table,
+                device=mesh_device,
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+            )
 
         if with_embedding:
             state = self._state("embedding", lambda: checkpoint.tensors(["tok_embeddings.weight"]))
@@ -143,6 +172,8 @@ class ErgoModel:
                     self.cache_dir / name,
                     self.trace_controller,
                     expert_dtype=expert_dtype,
+                    expert_labels=self.expert_labels,
+                    labels_row=labels_rows.get(layer_idx, 0),
                 )
             )
             del state
@@ -154,6 +185,21 @@ class ErgoModel:
             fp32_dest_acc_en=True,
             packer_l1_acc=False,
         )
+        if movable_experts:
+            self.moes = [layer.ffn for layer in self.layers if isinstance(layer.ffn, ErgoMoE)]
+            self.move_temps = [
+                ttnn.allocate_tensor_on_device(t.spec, mesh_device)
+                for t in (self.moes[0].up[0], self.moes[0].down[0], self.moes[0].expert_norm[0])
+            ]
+            grid = mesh_device.compute_with_storage_grid_size()
+            cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
+            ready, done = (ttnn.create_global_semaphore(mesh_device, cores, 0) for _ in range(2))
+            self.move = partial(
+                ttnn.experimental.deepseek_prefill.move_expert_slot,
+                ready_semaphore=ready,
+                done_semaphore=done,
+                num_links=MOVE_LINKS,
+            )
 
     def _state(self, name, read) -> dict:
         """The checkpoint tensors of ``name``, or {} when its cache is complete (load from cache only)."""
@@ -190,6 +236,10 @@ class ErgoModel:
             x = out
             if on_layer_complete is not None:
                 on_layer_complete(i)
+        if self.expert_labels is not None:
+            self.route_ledger = ttnn.concat(
+                [moe.route_counts for moe in self.moes], dim=0, memory_config=ttnn.DRAM_MEMORY_CONFIG
+            )
         if skip_lm_head:
             return x
         logits = self.head(x)
@@ -206,3 +256,59 @@ class ErgoModel:
         logits = ttnn.matmul(normed, self.lm_head, dtype=ttnn.bfloat16, compute_kernel_config=self.head_compute)
         normed.deallocate(True)
         return logits
+
+    def _write_labels(self) -> None:
+        """Copies the host label table into the device table every MoE gate reads."""
+        host = ttnn.from_torch(
+            self.label_table,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
+        )
+        ttnn.copy_host_to_device_tensor(host, self.expert_labels)
+
+    def warm_expert_moves(self) -> None:
+        """Runs every move a swap can issue (each chip pair on a row or column, each spec) into the scratch tensors,
+        so all move programs exist before a trace is captured."""
+        rows, cols = tuple(self.mesh_device.shape)
+        coords = [ttnn.MeshCoordinate(r, c) for r in range(rows) for c in range(cols)]
+        moe = self.moes[0]
+        for src in coords:
+            for dst in coords:
+                if src[0] != dst[0] and src[1] != dst[1]:
+                    continue
+                for slot, temp in zip((moe.up[0], moe.down[0], moe.expert_norm[0]), self.move_temps):
+                    self.move(slot, temp, src, dst)
+
+    def swap_experts(self, swaps) -> None:
+        """Exchanges the slots of expert pairs on device, then writes the label table once.
+
+        ``swaps`` holds (layer id, expert a, expert b); the two experts' slots share a mesh row or column."""
+        shape = tuple(self.mesh_device.shape)
+        for layer_id, expert_a, expert_b in swaps:
+            row = self.moe_layer_ids.index(layer_id)
+            moe = self.moes[row]
+            label_a, label_b = int(self.label_table[row, expert_a]), int(self.label_table[row, expert_b])
+            coord_a, local_a = label_slot(label_a, shape, moe.experts_per_chip)
+            coord_b, local_b = label_slot(label_b, shape, moe.experts_per_chip)
+            for tensors, temp in zip((moe.up, moe.down, moe.expert_norm), self.move_temps):
+                slot_a, slot_b = tensors[local_a], tensors[local_b]
+                if coord_a == coord_b:
+                    self.move(slot_a, temp, coord_a, coord_a)
+                    self.move(slot_b, slot_a, coord_a, coord_a)
+                    self.move(temp, slot_b, coord_a, coord_a)
+                else:
+                    self.move(slot_a, temp, coord_a, coord_b)
+                    self.move(slot_b, temp, coord_b, coord_a)
+                    self.move(temp, slot_b, coord_b, coord_b)
+                    self.move(temp, slot_a, coord_a, coord_a)
+            self.label_table[row, expert_a], self.label_table[row, expert_b] = label_b, label_a
+        self._write_labels()
+
+    def place_experts(self, labels: torch.Tensor) -> None:
+        """Places every MoE layer's experts from the weight cache in label map ``labels`` [MoE layers, experts], then
+        writes the label table."""
+        for row, moe in enumerate(self.moes):
+            moe.place_experts(labels[row], self.label_table[row])
+        self.label_table = labels.clone()
+        self._write_labels()

@@ -21,8 +21,16 @@ The shared expert runs beside dispatch, as in DeepSeek prefill's TtMoe: a sub-de
 into the dispatch row and the rest, loaded around the two. Dispatch is enqueued first, so no buffer the shared expert
 frees inside that window can be handed to it while it still runs, and the clear after it waits for both sub-devices.
 The load and clear go through the model's trace controller, which splits a captured trace there.
+
+Movable experts (``expert_labels``): slot j of chip (r, c) always serves label ``(c * rows + r) * experts_per_chip +
+j``, so the dispatch table, the global idx table and the kernels that bake the contiguous map stay as built. The gate
+emits ``labels[e]`` instead of expert id e from the model-wide label table, one row per MoE layer, read on device, so
+a captured trace follows the table's current contents. Moving an expert to another slot rewrites that slot's weights
+and gamma in place (``move_expert_slot`` or ``place_experts``) and its table entry; addresses never change. The
+layer keeps its per-label token counts of the last chunk (``route_counts``) for the model's ledger.
 """
 
+import torch
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.mla.rope import ChunkMetadata
@@ -52,6 +60,13 @@ ROUTER_GRID = ttnn.CoreCoord(8, 10)
 ROUTER_IN0_BLOCK_W = 16
 
 
+def label_slot(label: int, mesh_shape: tuple[int, int], experts_per_chip: int) -> tuple[ttnn.MeshCoordinate, int]:
+    """The chip and local slot that serve ``label``: the inverse of ``ExpertMapping.get_global_expert_idx``."""
+    rows = mesh_shape[0]
+    device, local = divmod(label, experts_per_chip)
+    return ttnn.MeshCoordinate(device % rows, device // rows), local
+
+
 class ErgoMoE:
     def __init__(
         self,
@@ -64,9 +79,16 @@ class ErgoMoE:
         cache_path,
         trace_controller: SubDeviceTraceController,
         expert_dtype=ttnn.bfloat4_b,
+        expert_labels=None,
+        labels_row=0,
     ):
         self.mesh_device = mesh_device
         self.config = config
+        self.cache_path = cache_path
+        self.expert_dtype = expert_dtype
+        self.expert_labels = expert_labels
+        self.labels_row = labels_row
+        self.route_counts = None
         self.mesh_config = mesh_config
         self.ccl = ccl_manager
         self.seq_len_per_chip = seq_len_per_chip
@@ -334,6 +356,8 @@ class ErgoMoE:
             score_func="sigmoid",
             padding_config=self.padding_config,
             weights_layout=ttnn.ROW_MAJOR_LAYOUT,
+            expert_labels=self.expert_labels,
+            labels_row=self.labels_row,
         )
         logits.deallocate(True)
         return weights, indices
@@ -347,6 +371,8 @@ class ErgoMoE:
             num_routed_experts=self.config.num_experts,
             num_experts_per_tok=self.config.num_experts_per_tok,
         )
+        if self.expert_labels is not None:
+            self.route_counts = counts
         top_k = self.config.num_experts_per_tok
         indices = ttnn.reshape(ttnn.to_layout(indices, ttnn.ROW_MAJOR_LAYOUT), (1, seq_local, top_k))
         weights = ttnn.reshape(ttnn.to_layout(weights, ttnn.ROW_MAJOR_LAYOUT), (1, seq_local, top_k))
@@ -390,3 +416,40 @@ class ErgoMoE:
         routed.deallocate(True)
         shared_normed.deallocate(True)
         return out
+
+    def place_experts(self, labels: torch.Tensor, previous: torch.Tensor) -> None:
+        """Rewrites from the weight cache every local slot whose expert differs between label maps ``previous`` and
+        ``labels`` (``labels[e]`` = the label expert e is served under): up, down and gamma, in place."""
+        rows, cols = tuple(self.mesh_device.shape)
+        epc = self.experts_per_chip
+        experts = torch.arange(labels.numel())
+        owner, previous_owner = torch.empty_like(experts), torch.empty_like(experts)
+        owner[labels.long()], previous_owner[previous.long()] = experts, experts
+        locals_to_write = sorted({int(label) % epc for label in torch.nonzero(owner != previous_owner).flatten()})
+        weights_mapper = ExpertMapping.get_weights_mesh_mapper(self.mesh_device)
+        dtypes = {"up": self.expert_dtype, "down": self.expert_dtype, "norm": ttnn.bfloat16}
+        cached = {}
+
+        def shards(name, local):
+            if (name, local) not in cached:
+                host = ttnn.as_tensor(
+                    None,
+                    dtype=dtypes[name],
+                    layout=ttnn.TILE_LAYOUT,
+                    mesh_mapper=weights_mapper,
+                    cache_file_name=get_cache_file_name(self.cache_path, f"expert_{local}_{name}"),
+                )
+                cached[(name, local)] = ttnn.get_device_tensors(host)
+            return cached[(name, local)]
+
+        for local in locals_to_write:
+            for name, tensors in (("up", self.up), ("down", self.down), ("norm", self.expert_norm)):
+                placed = []
+                for r in range(rows):
+                    for c in range(cols):
+                        coord, src_local = label_slot(int(owner[(c * rows + r) * epc + local]), (rows, cols), epc)
+                        placed.append(shards(name, src_local)[coord[0] * cols + coord[1]])
+                host = ttnn.from_host_shards(placed, self.mesh_device.shape)
+                if name != "norm":
+                    host = ttnn.squeeze(ttnn.squeeze(host, dim=0), dim=0)
+                ttnn.copy_host_to_device_tensor(host, tensors[local])

@@ -44,6 +44,8 @@ class ErgoDecoderLayer:
         cache_path,
         trace_controller: SubDeviceTraceController,
         expert_dtype=ttnn.bfloat4_b,
+        expert_labels=None,
+        labels_row=0,
     ):
         self.config = config
         self.layer_idx = layer_idx
@@ -102,6 +104,8 @@ class ErgoDecoderLayer:
                 get_cache_file_name(cache_path, "moe"),
                 trace_controller,
                 expert_dtype=expert_dtype,
+                expert_labels=expert_labels,
+                labels_row=labels_row,
             )
         self.norm_compute = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
