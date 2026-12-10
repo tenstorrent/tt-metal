@@ -12,6 +12,7 @@ from models.demos.gpt_oss.utils.substate import substate
 
 from ..fused_decode.config import OPROJ_DECODE_WEIGHT_DTYPE, QKV_DECODE_WEIGHT_DTYPE, QKV_FUSED_ROPE_KV
 from ..fused_decode.stream import NBIAS, as_stream_tensor, linear_stream_rows, qkv_column_order, stream_linear_layout
+from ..weight_source import dense_rounded_tag
 from .config import AttentionConfig
 
 
@@ -31,6 +32,11 @@ class AttentionWeights:
     # o_proj bias is applied on the first TP device only (row-parallel).
     wqkv_stream: ttnn.Tensor = None
     o_proj_stream: ttnn.Tensor = None
+    # Prefill o_proj (+ bias) without the CCL tile padding columns, sliced on device from o_proj / o_proj_bias. The
+    # prefill TP sum is one ttnn.all_reduce over the full hidden width, which needs no tile-aligned per-device split,
+    # so the padded columns and the slice that drops them after the all-gather are not needed. None when unpadded.
+    o_proj_prefill: ttnn.Tensor = None
+    o_proj_bias_prefill: ttnn.Tensor = None
 
 
 def load_attention_weights(
@@ -42,6 +48,7 @@ def load_attention_weights(
     bias_dtype=ttnn.bfloat16,
     tensor_cache_path=None,
     fused_decode=False,
+    unpadded_o_proj_prefill=False,
 ) -> AttentionWeights:
     """
     Load and shard attention weights.
@@ -55,6 +62,7 @@ def load_attention_weights(
         bias_dtype: Data type for biases (default: bfloat16)
         tensor_cache_path: Optional path for weight caching
         fused_decode: Also load the streamed QKV / o_proj copies used by the fused decode path
+        unpadded_o_proj_prefill: Also make the unpadded prefill o_proj (Blackhole, TP > 1)
 
     Returns:
         AttentionWeights container with all loaded weights
@@ -66,6 +74,7 @@ def load_attention_weights(
     padded_local_hidden = ((local_hidden + 31) // 32) * 32  # Round up to tile boundary
     o_proj_pad_size = padded_local_hidden - local_hidden
     o_proj_cache_suffix = f"_padded" if o_proj_pad_size > 0 and mesh_config.tp > 1 else ""
+    decode_rounded_tag = dense_rounded_tag()
 
     if state_dict:
         # Extract projection weights from state dict
@@ -127,6 +136,22 @@ def load_attention_weights(
 
         o_proj_decode = o_proj
         o_proj_bias_decode = o_proj_bias
+        qkv_decode = qkv_cat
+        dec = {n: substate(state_dict, n).get("weight_decode") for n in ("q_proj", "k_proj", "v_proj", "o_proj")}
+        if all(v is not None for v in dec.values()):  # GPT_OSS_DENSE_ROUNDED_DECODE (utils/lazy_state_dict.py)
+            parts = [
+                torch.cat(
+                    [
+                        torch.chunk(dec[n], mesh_config.tp, dim=0)[i].transpose(-2, -1)
+                        for n in ("q_proj", "k_proj", "v_proj")
+                    ],
+                    dim=-1,
+                )
+                for i in range(mesh_config.tp)
+            ]
+            qkv_decode = torch.cat(parts, dim=-1).unsqueeze(0).unsqueeze(0)
+            o_proj_decode = dec["o_proj"].transpose(-1, -2)
+            decode_rounded_tag = dense_rounded_tag()
         if mesh_config.tp > 1:
             # Row-parallel: the bias is added once, on the first TP device.
             o_proj_bias_decode = torch.cat(
@@ -159,6 +184,7 @@ def load_attention_weights(
         sinks_for_sdpa = None
         o_proj_decode = None
         o_proj_bias_decode = None
+        qkv_decode = None
 
     # Clean mesh mapping using MeshConfig
     col_mesh_mapper = mesh_config.column_parallel(mesh_device)
@@ -171,7 +197,7 @@ def load_attention_weights(
         layout=ttnn.TILE_LAYOUT,
         dtype=weight_dtype,
         mesh_mapper=col_mesh_mapper,
-        cache_file_name=get_cache_file_name(tensor_cache_path, "wqkv"),
+        cache_file_name=get_cache_file_name(tensor_cache_path, f"wqkv{dense_rounded_tag()}"),
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
 
@@ -191,7 +217,7 @@ def load_attention_weights(
         layout=ttnn.TILE_LAYOUT,
         dtype=weight_dtype,
         mesh_mapper=row_mesh_mapper,
-        cache_file_name=get_cache_file_name(tensor_cache_path, f"o_proj{o_proj_cache_suffix}"),
+        cache_file_name=get_cache_file_name(tensor_cache_path, f"o_proj{o_proj_cache_suffix}{dense_rounded_tag()}"),
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
 
@@ -225,7 +251,7 @@ def load_attention_weights(
             )
             qkv_layouts = [
                 stream_linear_layout(w[0, 0], b, banks, qkv_order)
-                for w, b in zip(torch.chunk(qkv_cat, tp, -1), torch.chunk(qkv_bias_cat, tp, -1))
+                for w, b in zip(torch.chunk(qkv_decode, tp, -1), torch.chunk(qkv_bias_cat, tp, -1))
             ]
             o_layouts = [
                 stream_linear_layout(w, b, banks)
@@ -238,7 +264,7 @@ def load_attention_weights(
                 layouts,
                 linear_stream_rows(mesh_device, k, n),
                 dtype,
-                get_cache_file_name(tensor_cache_path, f"{name}_stream_b{banks}_nb{NBIAS}"),
+                get_cache_file_name(tensor_cache_path, f"{name}_stream_b{banks}_nb{NBIAS}{decode_rounded_tag}"),
             )
 
         wqkv_stream_tt = stream(
@@ -271,6 +297,19 @@ def load_attention_weights(
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
 
+    o_proj_prefill_tt = o_proj_bias_prefill_tt = None
+    if unpadded_o_proj_prefill and o_proj_pad_size > 0 and mesh_config.tp > 1 and ttnn.device.is_blackhole(mesh_device):
+        # Blackhole only (measured there; other architectures keep the padded RS + AG path).
+        # The padding columns sit after column hidden_size of every device's [K_local, padded_hidden] shard.
+        w_shape = list(o_proj_tt.shape)
+        o_proj_prefill_tt = ttnn.slice(
+            o_proj_tt, [0] * len(w_shape), w_shape[:-1] + [hidden_size], memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        b_shape = list(o_proj_bias_tt.shape)
+        o_proj_bias_prefill_tt = ttnn.slice(
+            o_proj_bias_tt, [0] * len(b_shape), b_shape[:-1] + [hidden_size], memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+
     return AttentionWeights(
         wqkv=wqkv,
         wqkv_bias=wqkv_bias,
@@ -280,4 +319,6 @@ def load_attention_weights(
         sinks=sinks_tt,
         wqkv_stream=wqkv_stream_tt,
         o_proj_stream=o_proj_stream_tt,
+        o_proj_prefill=o_proj_prefill_tt,
+        o_proj_bias_prefill=o_proj_bias_prefill_tt,
     )

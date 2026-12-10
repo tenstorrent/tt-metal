@@ -21,12 +21,15 @@ std::pair<ttnn::Shape, ttnn::Shape> shape_corrector(
     const ttnn::Tensor& tensor, const ttnn::Shape& logical_shape, const ttnn::Shape& padded_shape);
 std::pair<ttnn::Shape, ttnn::Shape> tiling_reshape_corrector(
     const ttnn::Shape& logical_shape, const ttnn::Shape& padded_shape);
+// keep_input_tiles: a TILE tensor padded past the next tile multiple whose last two dims don't change keeps its
+// padded last two dims in the view, so the view reads the same tiles. Only view-style callers ask for it.
 ttnn::Tensor PerformView(
     const ttnn::Tensor& tensor,
     const ttnn::Shape& logical_shape,
     const ttnn::Shape& padded_shape,
     uint32_t tile_first_dim,
-    uint32_t tile_second_dim);
+    uint32_t tile_second_dim,
+    bool keep_input_tiles = false);
 
 }  // namespace operations::data_movement
 
