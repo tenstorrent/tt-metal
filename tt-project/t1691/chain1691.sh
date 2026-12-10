@@ -4,8 +4,8 @@
 #   a) route test, room on the lane's disk (read only), then drive1691.py and job1691.sh to $T/in/t1691 (sha256 compared)
 #   b) ONE device job, one hold of the lane lock: `ttp lock yyz2-d30u08 -- bash chain1691.sh _job <tag>`, which is
 #      ssh $BOX 'bash $T/in/t1691/job1691.sh <tag>'. It is sent again only while nothing was opened (the box's
-#      DEVICE-JOBS did not grow and the job left no RESULT1691): after 75, 76 or a lost ssh three times at most,
-#      after 7 once, 60 s apart. No job is sent at all if DEVICE-JOBS already has more than CHAIN1691_ALLOW lines
+#      DEVICE-JOBS did not grow and the job left no RESULT1691): after 76 or a lost ssh three times at most, after 7
+#      once, after 75 (the lane lock busy through a 50 min wait, or the box's own lock busy) eight times, 60 s apart. No job is sent at all if DEVICE-JOBS already has more than CHAIN1691_ALLOW lines
 #      (default 0; 1 for the task's second job).
 #   c) fetch the small results (arm.json, twin.json, refusal.json, blocks/meta.json, the job's records and log tails)
 #      to /home/smarton/fasth3/data/t1691/job1.
@@ -111,7 +111,7 @@ DJ0=$DJ; JRC=none; TAGS=; MRC=
 if [ $DJ0 -gt $ALLOW ]; then
   say "no job sent: the box's DEVICE-JOBS has $DJ0 line(s), allowed before a job: $ALLOW; marker: ${M1:-none}"
 else
-  STAMP=$(date +%m%d-%H%M); n=0; n7=0; try=0
+  STAMP=$(date +%m%d-%H%M); n=0; n7=0; n75=0; try=0
   while :; do
     try=$((try + 1)); tag=c$STAMP-$try; w=0
     while :; do  # the harness's occupancy rule for a test step on this lane: 75 = stay off for now
@@ -121,14 +121,15 @@ else
     done
     if [ $rc != 0 ]; then say "$tag: occupancy check rc=$rc: $(tail -n 1 $D/chain/$tag.occ | cut -c1-200); no job sent"; JRC=occupancy-$rc; break; fi
     TAGS="$TAGS $tag"
-    $TTP lock $LOCK -- bash $H/chain1691.sh _job $tag > $D/chain/$tag.log 2>&1; rc=$?
+    $TTP lock --timeout 3000 $LOCK -- bash $H/chain1691.sh _job $tag > $D/chain/$tag.log 2>&1; rc=$?
     say "$tag rc=$rc: $(grep -a . $D/chain/$tag.log 2> /dev/null | tail -n 1 | cut -c1-240)"
     JRC=$rc
     if ! state $tag; then say "$tag: no answer from $BOX for the job state (route); no further job"; break; fi
     if [ -n "$MRC" ]; then JRC=$MRC; say "$tag: the job's marker: $M1 | $M2"; break; fi
     if [ $DJ -gt $DJ0 ]; then say "$tag: the device was opened (DEVICE-JOBS $DJ0 -> $DJ) and the job left no RESULT1691: not sent again"; break; fi
     case $rc in
-    75|76|74|255) n=$((n + 1)); [ $n -le 3 ] || { say "$tag: nothing opened after 3 resends (rc=$rc); giving up"; break; } ;;
+    75) n75=$((n75 + 1)); [ $n75 -le 8 ] || { say "$tag: the lane was busy through 8 waits of up to 50 min; giving up"; break; } ;;
+    76|74|255) n=$((n + 1)); [ $n -le 3 ] || { say "$tag: nothing opened after 3 resends (rc=$rc); giving up"; break; } ;;
     7) n7=$((n7 + 1)); [ $n7 -le 1 ] || { say "$tag: stopped again with nothing opened; giving up"; break; } ;;
     *) say "$tag: the job failed with nothing opened (rc=$rc)"; break ;;
     esac
