@@ -18,7 +18,7 @@
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include "tt_metal/fabric/physical_node_id.hpp"
-#include <tt-metalium/experimental/fabric/routing_table_generator.hpp>
+#include "tt_metal/fabric/routing_table_generator.hpp"
 #include "tt_metal/fabric/topology_solver.hpp"
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include "tt_metal/fabric/topology_mapper_utils.hpp"

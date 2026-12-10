@@ -17,7 +17,7 @@
 namespace tt::tt_fabric {
 class TopologyMapper;
 // Defined in tt_metal/fabric/axis_route_topology.hpp. Held by pointer so the internal ring/domain
-// representation stays out of this public header.
+// representation stays out of this header.
 struct AxisRouteTopology;
 
 // [mesh_id][chip_id][target_chip_or_mesh_id]

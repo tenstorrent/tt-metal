@@ -27,7 +27,7 @@
 #include "tt_metal/fabric/topology_mapper.hpp"
 #include "tt_metal/fabric/physical_system_descriptor.hpp"
 #include "tt_metal/fabric/physical_system_discovery.hpp"
-#include <tt-metalium/experimental/fabric/routing_table_generator.hpp>
+#include "tt_metal/fabric/routing_table_generator.hpp"
 #include "tt_metal/fabric/fabric_host_utils.hpp"
 #include "tt_metal/fabric/axis_route_topology.hpp"
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
