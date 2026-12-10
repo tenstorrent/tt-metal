@@ -119,13 +119,18 @@ def _pread_into(fd: int, buffer: memoryview, offset: int) -> None:
         done += n
 
 
-def _check_crc(plan: KeyPlan, chunk_index: int, crc: int, path: str) -> None:
-    record = plan.entry.chunks[chunk_index]
+def check_chunk_crc(entry, chunk_index: int, crc: int, path: str, *, key: str | None = None) -> None:
+    record = entry.chunks[chunk_index]
     if crc != record.crc32:
+        name = entry.key if key is None else key
         raise CheckpointError(
-            f"{plan.key}: chunk {chunk_index} ({record.box}) in {path} fails its CRC32 check (recorded "
+            f"{name}: chunk {chunk_index} ({record.box}) in {path} fails its CRC32 check (recorded "
             f"{record.crc32:08x}, read {crc:08x}); the checkpoint is corrupt"
         )
+
+
+def _check_crc(plan: KeyPlan, chunk_index: int, crc: int, path: str) -> None:
+    check_chunk_crc(plan.entry, chunk_index, crc, path, key=plan.key)
 
 
 # A rank reads a chunk with one pread, and checks it against the CRC32 save recorded for it, when its destination
@@ -526,21 +531,30 @@ def load(
         for state in fsdp_states:
             state._cached_shards.clear()
         live_model = collect_model(model)
-        live: list[LiveTensor] = only_trainable(live_model) if trainable_only else live_model
+        live: list[LiveTensor] = list(live_model)
         if optimizer is not None:
             state_live, _ = collect_optimizer(optimizer, live_model)
             live.extend(state_live)
+        if trainable_only:
+            live = only_trainable(live)
         return live, set(local_coords())
 
     live, local = group.phase("collecting the live tensors", collect)
     by_key = {lt.key: lt for lt in live}
     roles = {"param", "buffer"} | ({"optimizer_state"} if optimizer is not None else set())
+    saved_trainable_only = bool(index.trainable_only or header.get("trainable_only", False))
 
     def plan_locally() -> LoadPlan:
         plan = create_load_plan(index, [lt.info for lt in live], roles=roles, local_coords=local)
         if strict and plan.missing:
+            hint = (
+                " (this checkpoint was saved with trainable_only=True; pass trainable_only=True to load only "
+                "trainable parameters, or strict=False)"
+                if saved_trainable_only and not trainable_only
+                else ""
+            )
             raise MissingKeyError(
-                f"{len(plan.missing)} live tensor(s) have no entry in the checkpoint: {plan.missing[:5]}"
+                f"{len(plan.missing)} live tensor(s) have no entry in the checkpoint: {plan.missing[:5]}{hint}"
             )
         for key, kplan in plan.keys.items():
             check_undeclared_fusion(by_key[key], kplan.entry)
@@ -584,8 +598,21 @@ def load(
         plan.unexpected = verdict["unexpected"]
         check = {(key, int(chunk)) for key, chunk in verdict["checkers"][group.rank]}
         if strict and plan.unexpected:
+            hint = ""
+            if trainable_only:
+                if not saved_trainable_only:
+                    hint = (
+                        " (this is a full checkpoint saved with trainable_only=False; frozen live parameters are not "
+                        "loaded when trainable_only=True — pass trainable_only=False for a full load, or strict=False "
+                        "to restore only the trainable subset)"
+                    )
+                else:
+                    hint = (
+                        " (trainable_only=True: some checkpoint entries are frozen in the live model or absent; "
+                        "unfreeze matching parameters or pass strict=False)"
+                    )
             raise UnexpectedKeyError(
-                f"{len(plan.unexpected)} checkpoint entr(ies) have no live tensor: {plan.unexpected[:5]}"
+                f"{len(plan.unexpected)} checkpoint entr(ies) have no live tensor: {plan.unexpected[:5]}{hint}"
             )
         stats: dict[str, float] = {"plan_s": time.perf_counter() - t0}
 

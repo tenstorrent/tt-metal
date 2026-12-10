@@ -5,9 +5,9 @@
 """Canonical arrays on the host, from a live model or from a checkpoint directory.
 
 The canonical array of a parameter is what a single-device, TP=1 instance of the same model holds (see ``_layouts``):
-a fused projection's segments in segment order, a padded vocab weight without its padding rows. Exporters to other
-formats (HuggingFace, PEFT) read parameters through these functions, so they never deal with how a run was
-parallelised.
+a fused projection's segments in segment order, a padded vocab weight that declares its logical extent, without its
+padding rows. Exporters to other formats (HuggingFace, PEFT) read parameters through these functions, so they never
+deal with how a run was parallelised.
 
 ``canonical_parameters`` reads each parameter of a live model to the host as ``save`` reads it, one device of each
 replica group, and maps it through its declared layout. ``iter_canonical`` reads the same arrays from a saved
@@ -22,6 +22,7 @@ Arrays keep the rank and dtype the tensor has in ttml (a linear weight is ``[1, 
 
 from __future__ import annotations
 
+import json
 import os
 import zlib
 from collections.abc import Iterable, Iterator, Mapping
@@ -31,28 +32,51 @@ import ml_dtypes
 import numpy as np
 import ttnn
 
-import ttml
-from ttml.autograd.numpy_assign import _NUMPY_DTYPES as _ASSIGN_DTYPES
-
-from ._boxes import Box, boxes_tile
-from ._errors import CheckpointError, CoverageError, IncompleteCheckpointError, LayoutError, MissingKeyError
+from ._boxes import Box
+from ._coordinator import current_group
+from ._errors import (
+    CheckpointError,
+    DtypeMismatchError,
+    IncompleteCheckpointError,
+    LayoutError,
+    MissingKeyError,
+    ShapeMismatchError,
+    UnexpectedKeyError,
+)
 from ._index import Entry, Index, open_data_file, read_index
 from ._layouts import Identity
-from ._planner import _checked_groups
-from ._safetensors import ITEMSIZE, pread_all
-from ._save import _logical_bytes
+from ._load import _place, check_chunk_crc
+from ._planner import _checked_groups, check_chunk_coverage
+from ._safetensors import pread_all
 from ._state_dict import (
+    DTYPE_NAMES,
     LOGICAL_DTYPES,
     MODEL_PREFIX,
     NATIVE,
     NUMPY_CARRIERS,
     LiveTensor,
     check_canonical_fusion,
+    check_fsdp_resharded,
+    check_label_unchanged,
     collect_model,
     is_fused_name,
     local_coords,
+    logical_bytes,
+    mesh_device,
     reshard_fsdp_modules,
 )
+from ._topology import Chunk, chunk_boxes, crc31
+
+_ASSIGN_DTYPES = frozenset({"BF16", "F32"})
+_VALID_ROLES = frozenset({"param", "buffer", "optimizer_state"})
+
+
+def _validate_names(names: Iterable[str] | None) -> set[str] | None:
+    if names is None:
+        return None
+    if isinstance(names, (str, bytes)):
+        raise TypeError(f"names must be an iterable of parameter names, not {type(names).__name__}")
+    return set(names)
 
 
 def to_canonical(device: np.ndarray, transform, canonical_shape) -> np.ndarray:
@@ -101,15 +125,11 @@ def _read_shards(value, mesh_coords: list[tuple[int, ...]]) -> list:
     return value.cpu_shards([ttnn.MeshCoordinate(list(coord)) for coord in mesh_coords])
 
 
-def _read_live(live: LiveTensor, local: set[tuple[int, ...]]) -> np.ndarray:
-    """The global device-layout array of a live tensor, assembled on the host from one local device of each replica
-    group.
-
-    The label says which devices hold the same box of the global array: a replicated weight is read from one device,
-    a TP-sharded one from one device per shard. Every replica group must have a device on this host."""
+def _local_chunks(live: LiveTensor, local: set[tuple[int, ...]]) -> list[Chunk]:
+    """One local chunk per replica group of ``live``, or ``CheckpointError`` when a replica group lives on another
+    host."""
     info = live.info
-    carrier = _carrier(info.key, info.dtype)
-    chunks = []
+    chunks: list[Chunk] = []
     for group_key, group in _checked_groups(info).items():
         owned = next((chunk for chunk in group if chunk.mesh_coord in local), None)
         if owned is None:
@@ -118,13 +138,21 @@ def _read_live(live: LiveTensor, local: set[tuple[int, ...]]) -> np.ndarray:
                 f"every shard to be local (use iter_canonical on a saved checkpoint for multi-host models)"
             )
         chunks.append(owned)
+    return chunks
+
+
+def _read_live(live: LiveTensor, chunks: list[Chunk]) -> np.ndarray:
+    """The global device-layout array of a live tensor, assembled on the host from ``chunks`` (one local device of
+    each replica group)."""
+    info = live.info
+    carrier = _carrier(info.key, info.dtype)
     shards = _read_shards(live.tensor.get_value(NATIVE), [chunk.mesh_coord for chunk in chunks])
     out = np.empty(info.global_shape, dtype=carrier)
     for chunk, shard in zip(chunks, shards):
         # Row-major on the host holds exactly the logical bytes: the tile padding is gone.
         row_major = shard.to(ttnn.ROW_MAJOR_LAYOUT)
         data = row_major.host_buffer().get_shard(ttnn.MeshCoordinate(0, 0))  # its one shard
-        view = _logical_bytes(np.from_dlpack(data), chunk.box.sizes, info.itemsize)
+        view = logical_bytes(np.from_dlpack(data), chunk.box.sizes, info.itemsize)
         out[chunk.box.slices()] = view.reshape(-1).view(np.uint8).view(carrier).reshape(chunk.box.sizes)
     return _as_result(out, info.dtype)
 
@@ -135,11 +163,12 @@ def canonical_parameters(model, names: Iterable[str] | None = None) -> Iterator[
     ``name`` is the parameter's name as ``model.parameters()`` gives it; ``names`` keeps only those. Each parameter is
     read to the host as ``save`` reads it, one device of each replica group, so DP, FSDP and TP models on this host
     all work and a replicated weight is read once; then its declared layout puts it in canonical order. One parameter
-    is held on the host at a time. Buffers are not parameters and are skipped."""
-    reshard_fsdp_modules(model)
+    is held on the host at a time. Buffers are not parameters and are skipped. This is a pure read (any subset of ranks
+    may call it); FSDP modules left gathered must be resharded on every rank first."""
+    wanted = _validate_names(names)
+    check_fsdp_resharded(model)
     params = [live for live in collect_model(model) if live.info.role == "param"]
-    if names is not None:
-        wanted = set(names)
+    if wanted is not None:
         missing = wanted - {live.key[len(MODEL_PREFIX) :] for live in params}
         if missing:
             raise MissingKeyError(f"the model has no parameters named {sorted(missing)}")
@@ -147,9 +176,11 @@ def canonical_parameters(model, names: Iterable[str] | None = None) -> Iterator[
     for live in params:
         check_canonical_fusion(live.key, live.info.transform, live.info.tp_split, fused_name=live.fused_name)
     local = set(local_coords())
-    for live in params:
-        yield live.key[len(MODEL_PREFIX) :], to_canonical(
-            _read_live(live, local), live.info.transform, live.info.canonical_shape
+    planned = [(live, _local_chunks(live, local)) for live in params]
+    for live, chunks in planned:
+        yield (
+            live.key[len(MODEL_PREFIX) :],
+            to_canonical(_read_live(live, chunks), live.info.transform, live.info.canonical_shape),
         )
 
 
@@ -183,63 +214,85 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
     """Write canonical ``arrays`` (``{name: array}``, names as ``model.parameters()`` gives them) into the live
     ``model``: the inverse of ``canonical_parameters``. Each array is laid out for its parameter's parallelism (a fused
     weight's segments interleaved per TP shard, a padded vocab with zero padding rows) and distributed as the
-    parameter is, every device getting its own piece. Every array is checked before any parameter is written."""
-    fsdp_states = reshard_fsdp_modules(model)
-    live = {lt.key[len(MODEL_PREFIX) :]: lt for lt in collect_model(model) if lt.info.role == "param"}
-    if missing := sorted(set(arrays) - set(live)):
-        raise MissingKeyError(f"the model has no parameters named {missing}")
-    canonical = {}
-    for name, array in arrays.items():
-        lt = live[name]
-        info = lt.info
-        check_canonical_fusion(lt.key, info.transform, info.tp_split, fused_name=lt.fused_name)
-        dtype = lt.tensor.dtype()
-        if dtype not in _ASSIGN_DTYPES:
-            supported = ", ".join(sorted(str(d) for d in _ASSIGN_DTYPES))
-            raise CheckpointError(f"{name}: assign_canonical supports {supported} parameters, not {dtype}")
-        arr = np.asarray(array)
-        if (
-            arr.ndim > len(info.canonical_shape)
-            or (1,) * (len(info.canonical_shape) - arr.ndim) + arr.shape != info.canonical_shape
-        ):
-            raise LayoutError(f"{name}: a {list(arr.shape)} array for a canonical {list(info.canonical_shape)}")
-        if arr.dtype != ml_dtypes.bfloat16 and not (
-            np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.integer) or arr.dtype == np.bool_
-        ):
-            raise CheckpointError(f"{name}: cannot convert array of dtype {arr.dtype} to {dtype}")
-        canonical[name] = arr.reshape(info.canonical_shape)
-    for state in fsdp_states:
-        state._cached_shards.clear()
-    for name, array in canonical.items():
-        tensor, info = live[name].tensor, live[name].info
-        value = tensor.get_value(NATIVE)
-        device = from_canonical(array, info.transform, info.global_shape)
-        ttml.autograd.assign_numpy(
-            tensor, device, layout=value.layout, mapper=ttml.Sharding.from_tensor(tensor).derive_mapper()
-        )
+    parameter is, every device getting its own piece. Every array is checked before any parameter is written.
+
+    Collective under ``tt-run``: every rank must call ``assign_canonical`` with the same ``(name, shape, dtype)``
+    arrays in the same order; ranks agree on a hash of that list before any FSDP reshard or device write."""
+    group = current_group()
+
+    def check_arrays() -> tuple[dict[str, np.ndarray], list[tuple[str, tuple[int, ...], str]]]:
+        converted: dict[str, np.ndarray] = {}
+        signature: list[tuple[str, tuple[int, ...], str]] = []
+        for name, array in arrays.items():
+            arr = np.asarray(array)
+            converted[name] = arr
+            signature.append((name, arr.shape, str(arr.dtype)))
+        return converted, signature
+
+    converted, signature = group.phase("checking the arrays", check_arrays)
+    group.agree(
+        "the arrays to assign (names, shapes and dtypes, in order)",
+        crc31(json.dumps(signature, separators=(",", ":"))),
+        shown=signature,
+    )
+
+    def collect_and_validate():
+        fsdp_states = reshard_fsdp_modules(model)
+        live = {lt.key[len(MODEL_PREFIX) :]: lt for lt in collect_model(model) if lt.info.role == "param"}
+        if unknown := sorted(set(converted) - set(live)):
+            raise UnexpectedKeyError(f"the model has no parameters named {unknown}")
+        canonical = {}
+        for name, arr in converted.items():
+            lt = live[name]
+            info = lt.info
+            check_canonical_fusion(lt.key, info.transform, info.tp_split, fused_name=lt.fused_name)
+            dtype = lt.tensor.dtype()
+            if DTYPE_NAMES.get(dtype) not in _ASSIGN_DTYPES:
+                supported = ", ".join(sorted(_ASSIGN_DTYPES))
+                raise DtypeMismatchError(f"{name}: assign_canonical supports {supported} parameters, not {dtype}")
+            if (
+                arr.ndim > len(info.canonical_shape)
+                or (1,) * (len(info.canonical_shape) - arr.ndim) + arr.shape != info.canonical_shape
+            ):
+                raise ShapeMismatchError(
+                    f"{name}: a {list(arr.shape)} array for a canonical {list(info.canonical_shape)}"
+                )
+            if arr.dtype != ml_dtypes.bfloat16 and not (
+                np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.integer) or arr.dtype == np.bool_
+            ):
+                raise DtypeMismatchError(f"{name}: cannot convert array of dtype {arr.dtype} to {dtype}")
+            canonical[name] = arr.reshape(info.canonical_shape)
+        return fsdp_states, live, canonical
+
+    fsdp_states, live, canonical = group.phase("validating the arrays against the model", collect_and_validate)
+
+    def place() -> None:
+        for state in fsdp_states:
+            state._cached_shards.clear()
+        device = mesh_device()
+        local = set(local_coords())
+        for name, array in canonical.items():
+            lt = live[name]
+            info = lt.info
+            typed = array.astype(LOGICAL_DTYPES[info.dtype], copy=False)
+            global_array = from_canonical(typed, info.transform, info.global_shape)
+            carrier = _carrier(info.key, info.dtype)
+            shards: dict[tuple[int, ...], np.ndarray] = {}
+            for chunk in chunk_boxes(info.label, info.local_shape):
+                if chunk.mesh_coord in local and chunk.group not in shards:
+                    shards[chunk.group] = np.ascontiguousarray(global_array[chunk.box.slices()]).view(carrier)
+            _place(lt, shards, device, local)
+            check_label_unchanged(lt, "after set_value")
+
+    group.phase("placing the parameters", place)
 
 
 def _read_chunks(ckpt_dir: str, index: Index, entry: Entry, files: dict[int, tuple[int, int, str]]) -> np.ndarray:
     """The global device-layout array of ``entry``, assembled on the host from its chunks."""
     carrier = _carrier(entry.key, entry.dtype)
-    itemsize = ITEMSIZE[entry.dtype]
-    if not boxes_tile([chunk.box for chunk in entry.chunks], Box.whole(entry.global_shape)):
-        raise CoverageError(
-            f"{entry.key}: the checkpoint's {len(entry.chunks)} chunks do not tile its global shape "
-            f"{list(entry.global_shape)}; the index is inconsistent"
-        )
+    check_chunk_coverage(entry)
     out = np.empty(entry.global_shape, dtype=carrier)
-    for chunk in entry.chunks:
-        expected_nbytes = chunk.box.volume * itemsize
-        if chunk.nbytes != expected_nbytes:
-            raise CheckpointError(
-                f"{entry.key}: chunk at {list(chunk.box.offsets)} records {chunk.nbytes} bytes, expected "
-                f"{expected_nbytes} for shape {list(chunk.box.sizes)} of {entry.dtype}"
-            )
-        if chunk.data_offset < 0:
-            raise IncompleteCheckpointError(
-                f"{entry.key}: chunk at {list(chunk.box.offsets)} has negative data_offset {chunk.data_offset}"
-            )
+    for chunk_index, chunk in enumerate(entry.chunks):
         if chunk.file not in files:
             files[chunk.file] = open_data_file(ckpt_dir, index.files[chunk.file])
         fd, data_start, path = files[chunk.file]
@@ -249,8 +302,7 @@ def _read_chunks(ckpt_dir: str, index: Index, entry: Entry, files: dict[int, tup
             raise IncompleteCheckpointError(
                 f"{entry.key}: chunk at {list(chunk.box.offsets)} in {path} reaches past end of file"
             ) from err
-        if zlib.crc32(raw) != chunk.crc32:
-            raise CheckpointError(f"{entry.key}: chunk at {list(chunk.box.offsets)} in {path} fails its checksum")
+        check_chunk_crc(entry, chunk_index, zlib.crc32(raw), path)
         out[chunk.box.slices()] = np.frombuffer(raw, dtype=carrier).reshape(chunk.box.sizes)
     return _as_result(out, entry.dtype)
 
@@ -263,14 +315,16 @@ def iter_canonical(
     with no device. ``names`` (keys without the prefix) keeps only those; naming one the checkpoint lacks raises
     ``MissingKeyError`` before anything is read. The index is read once; each entry's bytes are read only when it is
     reached, and entries left out (the optimizer state, by default) are never read. One array is held at a time."""
+    if role is not None and role not in _VALID_ROLES:
+        raise ValueError(f"role must be None or one of {sorted(_VALID_ROLES)}, got {role!r}")
+    wanted = _validate_names(names)
     index = read_index(ckpt_dir)
     keys = [
         key
         for key in sorted(index.entries)
         if key.startswith(prefix) and (role is None or index.entries[key].role == role)
     ]
-    if names is not None:
-        wanted = set(names)
+    if wanted is not None:
         if missing := sorted(wanted - {key[len(prefix) :] for key in keys}):
             raise MissingKeyError(f"the checkpoint has no {prefix!r} entries named {missing}")
         keys = [key for key in keys if key[len(prefix) :] in wanted]
@@ -283,8 +337,9 @@ def iter_canonical(
     try:
         for key in keys:
             entry = index.entries[key]
-            yield key[len(prefix) :], to_canonical(
-                _read_chunks(ckpt_dir, index, entry, files), entry.transform, entry.canonical_shape
+            yield (
+                key[len(prefix) :],
+                to_canonical(_read_chunks(ckpt_dir, index, entry, files), entry.transform, entry.canonical_shape),
             )
     finally:
         for fd, _, _ in files.values():

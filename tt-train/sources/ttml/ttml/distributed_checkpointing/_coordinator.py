@@ -139,14 +139,11 @@ class Transport(Protocol):
     size: int
     world_rank: int
 
-    def allgather_int(self, value: int) -> list[int]:
-        ...
+    def allgather_int(self, value: int) -> list[int]: ...
 
-    def send_bytes(self, data: bytes, dest: int) -> None:
-        ...
+    def send_bytes(self, data: bytes, dest: int) -> None: ...
 
-    def recv_bytes(self, size: int, source: int) -> bytes:
-        ...
+    def recv_bytes(self, size: int, source: int) -> bytes: ...
 
 
 class MpiTransport:
@@ -675,7 +672,9 @@ class ResultPart:
 
 
 @_gc_paused()
-def merge_results(parts: list[ResultPart], election: Election, checkpoint_id: str) -> tuple[Index, dict]:
+def merge_results(
+    parts: list[ResultPart], election: Election, checkpoint_id: str, *, trainable_only: bool = False
+) -> tuple[Index, dict]:
     """Rank 0's merge: one file table, one entry per key with every rank's chunks (exactly one per elected box), the
     world record, and the header (rank 0's user header and the train state stored once, every rank's generators and,
     when the election says so, every rank's dataloader state). The parts are left as they were: the index holds
@@ -746,11 +745,13 @@ def merge_results(parts: list[ResultPart], election: Election, checkpoint_id: st
         entries=entries,
         scalars=scalars,
         writer_software={"ttml_distributed_checkpointing": WRITER_VERSION},
+        trainable_only=bool(trainable_only),
     )
     header = {
         "format": FORMAT,
         "version": VERSION,
         "checkpoint_id": checkpoint_id,
+        "trainable_only": bool(trainable_only),
         "user": dict(rank0.header),
         "train_state": train_state,
     }
