@@ -32,10 +32,9 @@ constexpr std::uint32_t PAD_STATS_SCALE = 5;
 // When the caller padded the spatial extent with zeros of its own, such as an
 // image extended to split evenly over the devices, the statistics merged over
 // all devices cover the padded extent. The sender corrects them once, after
-// the last merge.
-constexpr std::uint32_t MESH_PAD_STATS_SCALE = 6;  // fp32 bits of padded /
-                                                   // real elements of a group
-                                                   // over the mesh, 1 for none
+// the last merge. The arg holds the fp32 bits of padded / real elements of a
+// group over the mesh, 1 for none.
+constexpr std::uint32_t MESH_PAD_STATS_SCALE = 6;
 constexpr std::uint32_t NUM_ARGS = 7;
 }  // namespace gn_size_args
 
