@@ -59,6 +59,20 @@ tt::tt_metal::DispatchCoreConfig create_cluster_aware_dispatch_config(
     return tt::tt_metal::DispatchCoreConfig(resolved_type, resolved_axis);
 }
 
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+tt::tt_metal::DispatchCoreConfig create_cluster_aware_dispatch_config(
+    std::optional<tt::tt_metal::DispatchCoreType> type,
+    std::optional<tt::tt_metal::DispatchCoreAxis> axis,
+    tt::tt_fabric::FabricTensixConfig fabric_tensix_config) {
+    TT_FATAL(
+        fabric_tensix_config == tt::tt_fabric::FabricTensixConfig::DISABLED,
+        "FabricTensixConfig {} is not supported: the fabric's Tensix extension has been removed",
+        static_cast<uint32_t>(fabric_tensix_config));
+    return create_cluster_aware_dispatch_config(type, axis);
+}
+#pragma GCC diagnostic pop
+
 std::shared_ptr<MeshDevice> open_mesh_device(
     int device_id,
     size_t l1_small_size,

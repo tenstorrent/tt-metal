@@ -28,12 +28,40 @@ disable_asynchronous_slow_dispatch = ttnn._ttnn.device.disable_asynchronous_slow
 is_asynchronous_slow_dispatch_enabled = ttnn._ttnn.device.is_asynchronous_slow_dispatch_enabled
 
 
+_UNSET = object()
+
+
 class DispatchCoreConfig(_DispatchCoreConfig):
+    """A cluster/arch-aware dispatch-core configuration.
+
+    Args:
+        type: The dispatch core type. Resolved from the cluster when ``None``.
+        axis: The dispatch core axis. Resolved from the architecture when ``None``.
+        fabric_tensix_config: Deprecated and ignored apart from validation; only ``None`` or
+            ``FabricTensixConfig.DISABLED`` is accepted.
+
+            .. deprecated:: 0.85
+               Drop the argument; the fabric no longer has a Tensix extension.
+    """
+
     def __init__(
         self,
         type: Optional[DispatchCoreType] = None,
         axis: Optional[DispatchCoreAxis] = None,
+        fabric_tensix_config=_UNSET,
     ):
+        if fabric_tensix_config is not _UNSET:
+            from ttnn._deprecation import warn_deprecated
+
+            warn_deprecated("the fabric_tensix_config argument of ttnn.DispatchCoreConfig", "a call without it")
+            if (
+                fabric_tensix_config is not None
+                and fabric_tensix_config != ttnn._ttnn.fabric.FabricTensixConfig.DISABLED
+            ):
+                raise ValueError(
+                    f"fabric_tensix_config {fabric_tensix_config} is not supported: "
+                    "the fabric's Tensix extension has been removed"
+                )
         resolved_config = ttnn._ttnn.device.create_dispatch_core_config(type=type, axis=axis)
         super().__init__(resolved_config.type, resolved_config.axis)
 

@@ -400,6 +400,21 @@ public:
     // Getters
     FabricConfig get_fabric_config() const { return config_.fabric_config; }
     FabricReliabilityMode get_fabric_reliability_mode() const { return config_.reliability_mode; }
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+    [[deprecated(
+        "ControlPlane::get_fabric_tensix_config is deprecated and will be removed: the fabric's Tensix extension has "
+        "been removed and this always returns DISABLED. Replace with: drop the call.")]]
+    FabricTensixConfig get_fabric_tensix_config() const {
+        return FabricTensixConfig::DISABLED;
+    }
+    [[deprecated(
+        "ControlPlane::get_fabric_udm_mode is deprecated and will be removed: Unified Datamovement mode has been "
+        "removed and this always returns DISABLED. Replace with: drop the call.")]]
+    FabricUDMMode get_fabric_udm_mode() const {
+        return FabricUDMMode::DISABLED;
+    }
+#pragma GCC diagnostic pop
     FabricRouterConfig get_fabric_router_config() const { return config_.router_config; }
     FabricManagerMode get_fabric_manager_mode() const { return config_.fabric_manager; }
 

@@ -29,6 +29,24 @@ enum class FabricConfig : uint32_t {
     MGD_DEFAULT = 9  // The local mesh's default from its mesh graph descriptor dim_types; resolved when set
 };
 
+// The fabric's Tensix extension (mux, UDM) has been removed. DISABLED is the only value the fabric accepts; MUX and UDM
+// are rejected. The Tensix mux kernel that worker programs build for themselves (FabricMuxConfig) is unaffected.
+enum class [[deprecated(
+    "FabricTensixConfig is deprecated and will be removed: the fabric's Tensix extension has been removed. Replace "
+    "with the overloads that take no FabricTensixConfig.")]] FabricTensixConfig : uint32_t {
+    DISABLED = 0,
+    MUX = 1,  // removed: rejected
+    UDM = 2,  // removed: rejected
+};
+
+// Unified Datamovement mode has been removed. DISABLED is the only value the fabric accepts; ENABLED is rejected.
+enum class [[deprecated(
+    "FabricUDMMode is deprecated and will be removed: Unified Datamovement mode has been removed. Replace with the "
+    "overloads that take no FabricUDMMode.")]] FabricUDMMode : uint32_t {
+    DISABLED = 0,
+    ENABLED = 1,  // removed: rejected
+};
+
 // Fabric manager mode configuration
 enum class FabricManagerMode : uint32_t {
     INIT_FABRIC = 1 << 0,
@@ -228,6 +246,21 @@ struct FabricSettings {
     tt_fabric::FabricReliabilityMode reliability_mode =
         tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE;
     std::optional<uint8_t> num_routing_planes = std::nullopt;
+    // Deprecated fields: only DISABLED is accepted. They keep their place so designated initializers that name them
+    // still compile.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+    [[deprecated(
+        "FabricSettings::fabric_tensix_config is deprecated and will be removed: the fabric's Tensix extension has "
+        "been "
+        "removed. Replace with: leave it unset.")]] tt_fabric::FabricTensixConfig fabric_tensix_config =
+        tt_fabric::FabricTensixConfig::DISABLED;
+    [[deprecated(
+        "FabricSettings::fabric_udm_mode is deprecated and will be removed: Unified Datamovement mode has been "
+        "removed. "
+        "Replace with: leave it unset.")]] tt_fabric::FabricUDMMode fabric_udm_mode =
+        tt_fabric::FabricUDMMode::DISABLED;
+#pragma GCC diagnostic pop
     tt_fabric::FabricManagerMode fabric_manager = tt_fabric::FabricManagerMode::DEFAULT;
     tt_fabric::FabricRouterConfig router_config = {};
     // This process's binding into the mesh graph descriptor. Defaults to mesh 0 with the host rank left to the

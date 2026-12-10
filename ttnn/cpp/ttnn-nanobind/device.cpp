@@ -54,6 +54,7 @@
 #include <tt-metalium/experimental/per_core_allocation/allocator_state.hpp>
 #include <tt-metalium/experimental/dispatch_context.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
+#include "ttnn-nanobind/deprecation.hpp"
 #include <tt-metalium/experimental/realtime_profiler.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 
@@ -249,6 +250,29 @@ void device_module(nb::module_& m_device) {
         nb::arg("type") = nb::none(),
         nb::arg("axis") = nb::none(),
         "Build a cluster/arch-aware DispatchCoreConfig (TTNN default that prefers maximum available worker cores).");
+
+    // Deprecated overload with the removed fabric_tensix_config argument (keyword-only, so plain calls take the
+    // overload above). None or FabricTensixConfig.DISABLED is accepted.
+    m_device.def(
+        "create_dispatch_core_config",
+        [](std::optional<tt::tt_metal::DispatchCoreType> type,
+           std::optional<tt::tt_metal::DispatchCoreAxis> axis,
+           std::optional<tt::tt_fabric::FabricTensixConfig> fabric_tensix_config) {
+            ttnn::warn_deprecated(
+                "the fabric_tensix_config argument of ttnn.device.create_dispatch_core_config", "a call without it");
+            return ttnn::device::create_cluster_aware_dispatch_config(
+                type, axis, fabric_tensix_config.value_or(tt::tt_fabric::FabricTensixConfig::DISABLED));
+        },
+        nb::kw_only(),
+        nb::arg("type") = nb::none(),
+        nb::arg("axis") = nb::none(),
+        nb::arg("fabric_tensix_config").none(),
+        R"doc(
+        Deprecated overload of create_dispatch_core_config that takes the removed fabric_tensix_config argument.
+
+        .. deprecated:: 0.85
+           Call create_dispatch_core_config without fabric_tensix_config.
+        )doc");
 
     m_device.def(
         "CreateDevice",

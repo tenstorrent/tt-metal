@@ -6,6 +6,7 @@
 
 #include <optional>
 
+#include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <tt-metalium/mesh/dispatch_core_config.hpp>
 
 #include "ttnn/types.hpp"
@@ -25,6 +26,19 @@ using MeshDevice = tt::tt_metal::distributed::MeshDevice;
 tt::tt_metal::DispatchCoreConfig create_cluster_aware_dispatch_config(
     std::optional<tt::tt_metal::DispatchCoreType> type = std::nullopt,
     std::optional<tt::tt_metal::DispatchCoreAxis> axis = std::nullopt);
+
+// Deprecated overload that takes the removed fabric Tensix-extension knob. Only FabricTensixConfig::DISABLED is
+// accepted.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+[[deprecated(
+    "create_cluster_aware_dispatch_config with a FabricTensixConfig is deprecated and will be removed: the fabric's "
+    "Tensix extension has been removed. Replace with create_cluster_aware_dispatch_config(type, axis).")]]
+tt::tt_metal::DispatchCoreConfig create_cluster_aware_dispatch_config(
+    std::optional<tt::tt_metal::DispatchCoreType> type,
+    std::optional<tt::tt_metal::DispatchCoreAxis> axis,
+    tt::tt_fabric::FabricTensixConfig fabric_tensix_config);
+#pragma GCC diagnostic pop
 
 std::shared_ptr<MeshDevice> open_mesh_device(
     int device_id,

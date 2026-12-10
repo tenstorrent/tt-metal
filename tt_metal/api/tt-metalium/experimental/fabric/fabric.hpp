@@ -191,6 +191,24 @@ void SetFabricConfig(
     FabricManagerMode fabric_manager = FabricManagerMode::DEFAULT,
     FabricRouterConfig router_config = FabricRouterConfig{});
 
+// Deprecated overload that takes the removed Tensix-extension and UDM knobs. Only their DISABLED values are accepted;
+// MUX, UDM and FabricUDMMode::ENABLED fail.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+[[deprecated(
+    "SetFabricConfig with FabricTensixConfig / FabricUDMMode is deprecated and will be removed: the fabric's Tensix "
+    "extension and UDM mode have been removed. Replace with SetFabricConfig(fabric_config, reliability_mode, "
+    "num_routing_planes, fabric_manager, router_config), dropping the two arguments.")]]
+void SetFabricConfig(
+    FabricConfig fabric_config,
+    FabricReliabilityMode reliability_mode,
+    std::optional<uint8_t> num_routing_planes,
+    FabricTensixConfig fabric_tensix_config,
+    FabricUDMMode fabric_udm_mode = FabricUDMMode::DISABLED,
+    FabricManagerMode fabric_manager = FabricManagerMode::DEFAULT,
+    FabricRouterConfig router_config = FabricRouterConfig{});
+#pragma GCC diagnostic pop
+
 // Returns the fabric configuration in effect in `mesh_device`'s context.
 FabricConfig GetFabricConfig(const tt::tt_metal::distributed::MeshDevice& mesh_device);
 

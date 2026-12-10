@@ -174,6 +174,24 @@
       "introduced_by_pr": 65577,
       "grace": "4w",
       "owners": ["ezaiakinTT"]
+    },
+    {
+      "id": "fabric-tensix-udm-config",
+      "description": "The fabric's Tensix extension (FabricTensixConfig::MUX/UDM) and Unified Datamovement mode (FabricUDMMode) were removed in tt-metal#69239; only their DISABLED values are still accepted. Deprecated for the removal window: the FabricTensixConfig and FabricUDMMode enums, FabricSettings::fabric_tensix_config / fabric_udm_mode, the SetFabricConfig overload that takes them, ControlPlane::get_fabric_tensix_config / get_fabric_udm_mode, ttnn::device::create_cluster_aware_dispatch_config(type, axis, FabricTensixConfig), and in Python ttnn.FabricTensixConfig, ttnn.FabricUDMMode, the fabric_tensix_config / fabric_udm_mode arguments of ttnn.set_fabric_config and the fabric_tensix_config argument of ttnn.DispatchCoreConfig and ttnn.device.create_dispatch_core_config. Replacement: drop the arguments. The cleanup PR deletes all of these and their compatibility tests.",
+      "files": [
+        "tt_metal/api/tt-metalium/experimental/fabric/fabric_types.hpp",
+        "tt_metal/api/tt-metalium/experimental/fabric/fabric.hpp",
+        "tt_metal/api/tt-metalium/experimental/fabric/control_plane.hpp",
+        "ttnn/api/ttnn/device.hpp",
+        "ttnn/cpp/ttnn-nanobind/fabric.cpp",
+        "ttnn/cpp/ttnn-nanobind/device.cpp",
+        "ttnn/ttnn/device.py",
+        "ttnn/ttnn/__init__.py"
+      ],
+      "introduced_by_pr": 69239,
+      "deprecated_in": "0.85",
+      "grace": "4w",
+      "owners": ["SeanNijjar"]
     }
   ]
 }

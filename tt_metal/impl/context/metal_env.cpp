@@ -353,6 +353,17 @@ void MetalEnvImpl::configure_fabric(const FabricSettings& fabric) {
         !control_plane_,
         "configure_fabric() is not allowed after the fabric topology has been materialized by get_system_mesh() or a "
         "create_* call. Configure fabric before those calls.");
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+    TT_FATAL(
+        fabric.fabric_tensix_config == tt_fabric::FabricTensixConfig::DISABLED,
+        "FabricSettings::fabric_tensix_config {} is not supported: the fabric's Tensix extension has been removed",
+        static_cast<uint32_t>(fabric.fabric_tensix_config));
+    TT_FATAL(
+        fabric.fabric_udm_mode == tt_fabric::FabricUDMMode::DISABLED,
+        "FabricSettings::fabric_udm_mode {} is not supported: Unified Datamovement mode has been removed",
+        static_cast<uint32_t>(fabric.fabric_udm_mode));
+#pragma GCC diagnostic pop
 
     if (fabric.fabric_config == tt_fabric::FabricConfig::DISABLED) {
         if (fabric.num_routing_planes.has_value()) {

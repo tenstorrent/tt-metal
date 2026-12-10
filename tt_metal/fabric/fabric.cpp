@@ -620,6 +620,28 @@ void SetFabricConfig(
         fabric_config, reliability_mode, num_routing_planes, fabric_manager, router_config);
 }
 
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+void SetFabricConfig(
+    FabricConfig fabric_config,
+    FabricReliabilityMode reliability_mode,
+    std::optional<uint8_t> num_routing_planes,
+    FabricTensixConfig fabric_tensix_config,
+    FabricUDMMode fabric_udm_mode,
+    FabricManagerMode fabric_manager,
+    FabricRouterConfig router_config) {
+    TT_FATAL(
+        fabric_tensix_config == FabricTensixConfig::DISABLED,
+        "FabricTensixConfig {} is not supported: the fabric's Tensix extension has been removed",
+        static_cast<uint32_t>(fabric_tensix_config));
+    TT_FATAL(
+        fabric_udm_mode == FabricUDMMode::DISABLED,
+        "FabricUDMMode {} is not supported: Unified Datamovement mode has been removed",
+        static_cast<uint32_t>(fabric_udm_mode));
+    SetFabricConfig(fabric_config, reliability_mode, num_routing_planes, fabric_manager, std::move(router_config));
+}
+#pragma GCC diagnostic pop
+
 namespace {
 
 std::optional<eth_chan_directions> eth_forwarding_direction(

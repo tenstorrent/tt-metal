@@ -764,3 +764,20 @@ def _ttnn_cleanup():
 
 _atexit.register(_ttnn_cleanup)
 del _atexit
+
+
+_DEPRECATED_FABRIC_ENUMS = {
+    "FabricTensixConfig": "a call without fabric_tensix_config (the fabric's Tensix extension has been removed)",
+    "FabricUDMMode": "a call without fabric_udm_mode (Unified Datamovement mode has been removed)",
+}
+
+
+def __getattr__(name):
+    # Deprecated: the fabric's Tensix extension and UDM mode have been removed. The enums stay reachable as
+    # ttnn.FabricTensixConfig / ttnn.FabricUDMMode for the deprecation window, with a FutureWarning on access.
+    if name in _DEPRECATED_FABRIC_ENUMS:
+        from ttnn._deprecation import warn_deprecated
+
+        warn_deprecated(f"ttnn.{name}", _DEPRECATED_FABRIC_ENUMS[name])
+        return getattr(ttnn._ttnn.fabric, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

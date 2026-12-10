@@ -68,6 +68,52 @@ def test_dispatch_core_config_constructor_rules(expect_error):
             ttnn.DispatchCoreConfig(axis=ttnn.DispatchCoreAxis.ROW)
 
 
+def test_deprecated_fabric_tensix_and_udm_enums_warn_on_access():
+    # Compatibility test: ttnn.FabricTensixConfig / ttnn.FabricUDMMode stay for the deprecation window.
+    with pytest.warns(FutureWarning, match="ttnn.FabricTensixConfig is deprecated"):
+        tensix_config = ttnn.FabricTensixConfig
+    assert tensix_config.DISABLED is not None
+    with pytest.warns(FutureWarning, match="ttnn.FabricUDMMode is deprecated"):
+        udm_mode = ttnn.FabricUDMMode
+    assert udm_mode.DISABLED is not None
+
+
+def test_deprecated_dispatch_core_config_fabric_tensix_config_argument(expect_error):
+    # Compatibility test: the fabric_tensix_config argument stays for the deprecation window, None or DISABLED only.
+    default_config = ttnn.DispatchCoreConfig()
+    tensix_config = ttnn._ttnn.fabric.FabricTensixConfig
+    for value in (None, tensix_config.DISABLED):
+        with pytest.warns(FutureWarning, match="the fabric_tensix_config argument"):
+            config = ttnn.DispatchCoreConfig(fabric_tensix_config=value)
+        assert config.type == default_config.type
+        assert config.axis == default_config.axis
+    with pytest.warns(FutureWarning, match="the fabric_tensix_config argument"):
+        config = ttnn.DispatchCoreConfig(None, None, None)
+    assert config.axis == default_config.axis
+    with pytest.warns(FutureWarning), expect_error(Exception, "the fabric's Tensix extension has been removed"):
+        ttnn.DispatchCoreConfig(fabric_tensix_config=tensix_config.MUX)
+
+
+def test_deprecated_set_fabric_config_tensix_and_udm_arguments(expect_error):
+    # Compatibility test: the old set_fabric_config signature stays for the deprecation window, DISABLED only.
+    tensix_config = ttnn._ttnn.fabric.FabricTensixConfig
+    udm_mode = ttnn._ttnn.fabric.FabricUDMMode
+    with pytest.warns(
+        FutureWarning, match="the ttnn.set_fabric_config overload with fabric_tensix_config and fabric_udm_mode"
+    ):
+        ttnn.set_fabric_config(
+            ttnn.FabricConfig.DISABLED,
+            ttnn.FabricReliabilityMode.STRICT_INIT,
+            None,
+            tensix_config.DISABLED,
+            udm_mode.DISABLED,
+        )
+    with pytest.warns(FutureWarning), expect_error(Exception, "the fabric's Tensix extension has been removed"):
+        ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D, fabric_tensix_config=tensix_config.MUX)
+    with pytest.warns(FutureWarning), expect_error(Exception, "Unified Datamovement mode has been removed"):
+        ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D, fabric_udm_mode=udm_mode.ENABLED)
+
+
 def test_manage_device():
     """Simple unit test to test device context manager APIs"""
     with ttnn.manage_device(0) as device:
