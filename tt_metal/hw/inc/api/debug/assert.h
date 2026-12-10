@@ -19,9 +19,14 @@
 
 #if defined(WATCHER_ENABLED) && !defined(WATCHER_DISABLE_ASSERT) && !defined(FORCE_WATCHER_OFF)
 
+#if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM) && !defined(NOC_API_V1)
+// Defined in internal/tt-2xx/quasar/noc_nonblocking_api.h, whose NoC API includes this header.
+inline bool watcher_assert_claim_at_l1(uint32_t claim_l1_addr);
+#endif
+
 //  - for Quasar, multiple DMs and TRISCs share assert_status; only the first to assert records its
-//    metadata via a dedicated claim field atomically claimed (amoswap on the cached L1 alias).
-//    Writes are flushed to make them visible to host.
+//    metadata, after claiming the record's claim word at L1. TRISCs claim it with amoswap. DM caches
+//    are not coherent with TRISCs, so DMs claim it with a NoC CAS and write the record uncached.
 inline void assert_and_hang(uint32_t line_num, debug_assert_type_t assert_type) {
     // Write the line number into the memory mailbox for host to read.
     debug_assert_msg_t tt_l1_ptr* v = GET_MAILBOX_ADDRESS_DEV(watcher.assert_status);
@@ -29,10 +34,19 @@ inline void assert_and_hang(uint32_t line_num, debug_assert_type_t assert_type) 
     // TODO: Remove this check once mailbox is accessed via cached memory (see dm.cc UNCACHED_MEM_MAILBOX_BASE)
     uintptr_t addr = reinterpret_cast<uintptr_t>(v);
     if (addr >= MEM_L1_UNCACHED_BASE) {
-        v = reinterpret_cast<debug_assert_msg_t*>(addr - MEM_L1_UNCACHED_BASE);
+        addr -= MEM_L1_UNCACHED_BASE;
     }
-    uint32_t old = __atomic_exchange_n(&v->claim, 0xDEADBEEF, __ATOMIC_ACQ_REL);
-    if (!old)
+#if defined(COMPILE_FOR_DM) && !defined(NOC_API_V1)
+    v = reinterpret_cast<debug_assert_msg_t*>(addr + MEM_L1_UNCACHED_BASE);
+    const bool claimed = watcher_assert_claim_at_l1(static_cast<uint32_t>(addr + offsetof(debug_assert_msg_t, claim)));
+    if (claimed) {
+        v->claim = 0xDEADBEEF;
+    }
+#else
+    v = reinterpret_cast<debug_assert_msg_t*>(addr);
+    const bool claimed = __atomic_exchange_n(&v->claim, 0xDEADBEEF, __ATOMIC_ACQ_REL) == 0;
+#endif
+    if (claimed)
 #else
     if (v->tripped == DebugAssertOK)
 #endif
@@ -109,7 +123,7 @@ inline void assert_and_hang(uint32_t line_num, debug_assert_type_t assert_type) 
 #endif
         }
         v->tripped = assert_type;
-#if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM)
+#if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM) && defined(NOC_API_V1)
         // Flush the cache range covering debug_assert_msg_t to L1 so host sees all fields via NOC; may span multiple cache lines
         flush_l2_cache_range(reinterpret_cast<uintptr_t>(v), sizeof(debug_assert_msg_t));
 #endif
