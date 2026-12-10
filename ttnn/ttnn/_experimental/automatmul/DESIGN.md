@@ -6192,9 +6192,27 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     the same GDDR bank on another row are 7-21 % of the pairs, and their landing gap is not longer than the other pairs':
     the loss is spread over every read, not a stall at each conflict. Mechanism not identified; no term derived. The
     measured extra per read of this pattern (conf vs ctrl) is +5.7 / +8.1 / +0.7 AICLK cycles at 512 B / 1 KB / 2 KB.
-  - **The unit** (GDDR-side GB/s or a NoC-side B/AICLK limit) cannot be told apart at 1.30-1.35 GHz, where every door
-    measurement ran; exabox 270143 times ff1_8b M 2048 fp32 L1 in place vs prepared (the same plan) on a Galaxy chip at
-    the 75 W clamp, where the two differ by ~35 % (below when it lands).
+  - **The unit: GDDR-side (GB/s), settled** (exabox 270143, bh-glx-110-a09u20 chip 0, 75 W; ff1_8b M 2048 fp32 L1, the
+    same 24-program plan (pcn 12 ibw 2 1 x 4, transposed, 110 cores) in place and prepared; zones with the round-4
+    sampling patch). The chip's controller CSRs are identical to QB2's (same timings, refresh period 3700 CK = 1.9 us at
+    16 Gb/s). The in-place programs of the last (short) M chunk run a 2,499-2,500-cycle block with compute waiting on
+    in1 (C_WAIT1 ~2,000), each N chunk's strips in two or three banks with one bank's full 56 columns: 121.9 KB per bank
+    per block = 48.7 B/AICLK through one door, above the 47.1 B/AICLK a NoC-side limit would allow even without the
+    column FIFO. The calls' device cycles over their sustained time put the clock at 1.18-1.26 GHz, where the GDDR
+    channel (63.3 GB/s x door_hol_frac) gives 2,490-2,650 cycles. The door rate is the GDDR6 channel's (16 Gb/s x 32
+    bits, its own clock), as `_noc.CH_GBPS` / `ch_bclk(f)` already price it; no change.
+  - **gdn_inproj M 512 DRAM prepared, Galaxy chip 22, steady state** (same job; every 4th K block sampled, 40 blocks).
+    Old (12 x 8, pcn 11, 1 x 1): block 2,205 cycles; new (11 x 8, pcn 12, 1 x 2): 2,258 (chip 0, where both planners
+    pick 11 x 8: 2,266-2,270). Both are in1-delivery-bound in steady state: compute waits on in1 418 (old) / 696 (new)
+    cycles a block; the in0 senders prefetch 60-80 % of blocks and wait on their receivers (I0_RECV ~1,150 new);
+    the early-block in0 read stalls seen in 269774 were start-up. The same 532 KB of strips a block reach the 12 row-0
+    readers at 245 B/clk and the 11 at 239 B/clk; R0_BCLK (_noc.Sim, row-0 aggregate cap) has entries up to 11 readers
+    (240.2), so a 12-reader grid is priced at the 11-reader cap. The price (stand-in 75 W contour, at 0.8 GHz): new
+    2,217 a block (its in1 block time), old 2,052 (compute-bound: the simulated in1 stream's read-ahead lead keeps old
+    compute-bound through most of its 40 blocks although its in1 block time is 2,217; measured old is in1-bound from
+    block 4). Clocks 0.82-0.84 GHz (program cycles over sustained time). NOT priced: the 12-reader R0_BCLK entry
+    (_noc.Sim at n = 12) and the in1 lead of the 2D simulation for short programs are the two terms; gdn passes vs tt
+    (0.924) and stays off the release path.
 - **Round 3: gdn_inproj M 512 Galaxy chip 1, NOT priced.** Bank occupancy (exabox 269774 zones, chip 22): with Kt = 80
   (Kt % 8 == 0) a block's 32 activation pages sit in 2 banks (16 each, 1,598 cycles at the door's 20.5 B/clk: the
   price's blk_in0_rd); the strips put 831-889 cycles of in1 on every bank. Old (12 x 8, pcn 11) and new (11 x 8, pcn 12)
