@@ -50,7 +50,7 @@
 #include "device/device_manager.hpp"
 #include "tt_metal/fabric/control_plane.hpp"
 #include "tt_metal/fabric/topology_mapper.hpp"
-#include <experimental/fabric/physical_system_descriptor.hpp>
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
 #include <experimental/fabric/fabric_types.hpp>
 #include "distributed/fd_mesh_command_queue.hpp"
 #include "distributed/realtime_profiler_manager.hpp"
