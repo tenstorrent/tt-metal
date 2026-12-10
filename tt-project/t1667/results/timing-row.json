@@ -1,0 +1,48 @@
+{
+ "kind": "timing",
+ "commit": "4ffa7ad671bf4b0836989f0cf32fe37506ed8fb5",
+ "broker_job": "timing-3",
+ "steps": 4,
+ "same_request": true,
+ "saving_s_a_step": 2.622,
+ "old": {
+  "steps_s": [
+   18.967,
+   16.781,
+   16.785,
+   16.762
+  ],
+  "step1_s": 18.967,
+  "steady_mean_s": 16.776,
+  "steady_n": 3,
+  "packed_lines": [
+   [
+    210063,
+    240640
+   ]
+  ],
+  "load1_start": 6.65,
+  "load1_end": 6.25,
+  "whole_s": 94.57
+ },
+ "new": {
+  "steps_s": [
+   19.709,
+   14.176,
+   14.165,
+   14.121
+  ],
+  "step1_s": 19.709,
+  "steady_mean_s": 14.154,
+  "steady_n": 3,
+  "packed_lines": [
+   [
+    210063,
+    212992
+   ]
+  ],
+  "load1_start": 6.25,
+  "load1_end": 5.7,
+  "whole_s": 76.99
+ }
+}

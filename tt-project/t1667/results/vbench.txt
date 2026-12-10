@@ -1,0 +1,2 @@
+VB {"tag": "t1667-new", "subject_consistency": 0.9712717266075472, "background_consistency": 0.980675909770738, "imaging_quality": 0.7914956062596019}
+VB {"tag": "t1667-old", "subject_consistency": 0.9721479057718855, "background_consistency": 0.9808161807351885, "imaging_quality": 0.7910002073427527}

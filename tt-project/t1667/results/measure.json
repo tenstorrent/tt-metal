@@ -1,0 +1,1234 @@
+{
+ "task": 1667,
+ "rule": "RULE-1667.txt",
+ "script": "measure1667.py",
+ "made_utc": "2026-12-10 00:00:10",
+ "host": "bh-glx-803-c31u02",
+ "cpus": 8,
+ "load1_start": 81.04,
+ "inputs": {
+  "old": {
+   "dir": "/mnt/raid/smarton/fasth3-t1667/pair/old",
+   "frames_read": 328,
+   "notes": [],
+   "arm_json": {
+    "arm": "old",
+    "commit": "4ffa7ad671bf4b0836989f0cf32fe37506ed8fb5",
+    "broker_job": "old-1",
+    "seed": 44,
+    "num_frames": 328,
+    "width": 1344,
+    "height": 768,
+    "fps": 24,
+    "packed": 210063,
+    "rung": 240640,
+    "N": 210063,
+    "R": 240640,
+    "rung_expected": 240640,
+    "counts": true,
+    "why_not": [],
+    "packed_lines": [
+     [
+      210063,
+      240640,
+      30080,
+      97776
+     ]
+    ],
+    "last_seq_len": [
+     210063,
+     240640
+    ],
+    "steps": [
+     18.821,
+     16.629,
+     16.723,
+     16.729,
+     16.707,
+     16.696,
+     16.691,
+     16.68
+    ],
+    "step_mean_2_8": 16.6936,
+    "first_step_extra_s": 2.127,
+    "stages": {
+     "whole_call": 219.566,
+     "build_s": 17.56,
+     "reference_file_decode": 2.72,
+     "text_encode": 5.235,
+     "reference_vae_encode": 12.47,
+     "denoise": 135.721,
+     "audio_decode": 59.976,
+     "video_decode": 2.871,
+     "decode": 62.847,
+     "reference_prepare": 2.08,
+     "other": 1.213,
+     "first_step_extra_s": 2.127,
+     "denoise_minus_steps": 0.045
+    },
+    "build_s": 17.56,
+    "denoise_breakdown": "denoise breakdown: preamble 0.7s (rope 0.2s) | first step 17.8s | steady 116.9s over 7 steps (16693 ms/step)",
+    "marks": [
+     [
+      "encoder",
+      "start",
+      2.081
+     ],
+     [
+      "encoder",
+      "end",
+      7.317
+     ],
+     [
+      "vae_encode",
+      "start",
+      8.29
+     ],
+     [
+      "vae_encode",
+      "end",
+      20.761
+     ],
+     [
+      "denoising",
+      "start",
+      20.987
+     ],
+     [
+      "denoising",
+      "end",
+      156.709
+     ],
+     [
+      "audio",
+      "start",
+      156.709
+     ],
+     [
+      "audio",
+      "end",
+      216.684
+     ],
+     [
+      "vae",
+      "start",
+      216.685
+     ],
+     [
+      "vae",
+      "end",
+      219.556
+     ]
+    ],
+    "load1_start": 12.04,
+    "load1_end": 4.72,
+    "program_cache_entries": {
+     "before": 28,
+     "after": 740,
+     "by_section": {
+      "encoder": 68,
+      "vae_encode": 262,
+      "denoising": 87,
+      "audio": 207,
+      "vae": 88
+     }
+    },
+    "noise_sha256": {
+     "condition": "ae2b7430670c45f0470ad388c26c32680ca2114267ab270bc685393775cc5240",
+     "video": "419fd5d10681c333b0fec93bff90b8ddeff12b7b3a995261419bf332e336c4c7",
+     "audio": "f30d6eaef8c8f59ea0618a5093e44287e44f22bb0964f72558ccf9c360da6431"
+    },
+    "noise_shapes": {
+     "condition": [
+      97776,
+      96
+     ],
+     "video": [
+      97776,
+      96
+     ],
+     "audio": [
+      1094,
+      32
+     ]
+    },
+    "noise_hash_s": 0.088,
+    "pix_fmt": "yuv420p",
+    "frames": 328,
+    "video_shape": [
+     328,
+     1152,
+     1344
+    ],
+    "audio_sr": 32000,
+    "audio_channels": 2,
+    "audio_samples": 437600,
+    "prompt_sha": "6d554971fd24b23d",
+    "prompt_chars": 828,
+    "reference": {
+     "file": "/mnt/raid/smarton/fasth3-d30u08/in/t1667/ref.mp4",
+     "bytes": 11626713,
+     "frames_shape": [
+      348,
+      1080,
+      1920,
+      3
+     ],
+     "fps": 24.0,
+     "seconds": 14.5,
+     "has_audio": true,
+     "audio_shape": [
+      2,
+      464896
+     ],
+     "sample_rate": 32000,
+     "decode_s": 2.72
+    },
+    "ladder": [
+     24064,
+     28416,
+     33536,
+     39680,
+     46848,
+     55296,
+     65280,
+     76800,
+     90368,
+     106496,
+     125440,
+     147712,
+     173824,
+     204544,
+     240640,
+     283136,
+     326656
+    ],
+    "dit_weight_mode": "resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0",
+    "attrs": {
+     "task": "ref2va",
+     "dynamic_length": false,
+     "bucket_denoise": true,
+     "dit_fsdp": false,
+     "video_shift": 12.0,
+     "audio_shift": 3.0,
+     "sp_factor": 8,
+     "tp_factor": 4,
+     "trace_audio": false
+    },
+    "switches": {
+     "MINIMAX_H3_DYNAMIC_LENGTH": "0",
+     "MINIMAX_H3_DIT_FSDP": null,
+     "MINIMAX_H3_LOWRES_STEPS": null,
+     "H3_SOL_ATTN": null,
+     "MINIMAX_H3_VIDEO_SHIFT": null,
+     "MINIMAX_H3_AUDIO_SHIFT": null,
+     "MINIMAX_H3_LORA_PATH": null,
+     "MINIMAX_H3_LORA_STRENGTH": null,
+     "MINIMAX_H3_REFERENCE_RESIZE_THREADS": null,
+     "MINIMAX_H3_PROMPT_REUSE": null
+    },
+    "cached": [
+     {
+      "subfolder": "transformer_ref_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0",
+      "cache": "read",
+      "load_s": 6.9
+     }
+    ],
+    "pair": null,
+    "log": [
+     "ref2va 1344x768, 328 frames (13.67 s), 97 latent frames, 547 audio latents, 9 steps, reference_resize_mode=match, references=[video(+audio)]",
+     "ref2va: reference prepare 2.08 s",
+     "packed sequence 210063 -> bucket 240640, 30080 rows/device, 97776 condition rows",
+     "denoise breakdown: preamble 0.7s (rope 0.2s) | first step 17.8s | steady 116.9s over 7 steps (16693 ms/step)",
+     "program cache misses: {'encoder': 68, 'vae_encode': 262, 'denoising': 87, 'audio': 207, 'vae': 88}"
+    ],
+    "when": "2026-12-09 23:44:23",
+    "notes": [
+     "step 1 runs from the denoise section's start, so it holds the preamble; the pipeline's own split is in denoise_breakdown",
+     "no warm-up clip, the audio decode runs eagerly; reference_file_decode and build_s lie outside whole_call",
+     "the start noise is hashed once inside the call, before the denoise section: noise_hash_s"
+    ],
+    "outputs": {
+     "frames_bytes": 507838464,
+     "audio_bytes": 3500800,
+     "write_s": 0.05
+    }
+   }
+  },
+  "new": {
+   "dir": "/mnt/raid/smarton/fasth3-t1667/pair/new",
+   "frames_read": 328,
+   "notes": [],
+   "arm_json": {
+    "arm": "new",
+    "commit": "4ffa7ad671bf4b0836989f0cf32fe37506ed8fb5",
+    "broker_job": "new-1",
+    "seed": 44,
+    "num_frames": 328,
+    "width": 1344,
+    "height": 768,
+    "fps": 24,
+    "packed": 210063,
+    "rung": 212992,
+    "N": 210063,
+    "R": 212992,
+    "rung_expected": 212992,
+    "counts": true,
+    "why_not": [],
+    "packed_lines": [
+     [
+      210063,
+      212992,
+      26624,
+      97776
+     ]
+    ],
+    "last_seq_len": [
+     210063,
+     212992
+    ],
+    "steps": [
+     16.324,
+     14.064,
+     14.108,
+     14.101,
+     14.091,
+     14.091,
+     14.075,
+     14.068
+    ],
+    "step_mean_2_8": 14.0854,
+    "first_step_extra_s": 2.239,
+    "stages": {
+     "whole_call": 142.533,
+     "build_s": 18.01,
+     "reference_file_decode": 2.7,
+     "text_encode": 5.182,
+     "reference_vae_encode": 12.293,
+     "denoise": 114.938,
+     "audio_decode": 4.729,
+     "video_decode": 2.485,
+     "decode": 7.214,
+     "reference_prepare": 1.68,
+     "other": 1.226,
+     "first_step_extra_s": 2.239,
+     "denoise_minus_steps": 0.016
+    },
+    "build_s": 18.01,
+    "denoise_breakdown": "denoise breakdown: preamble 0.7s (rope 0.2s) | first step 15.3s | steady 98.6s over 7 steps (14085 ms/step)",
+    "marks": [
+     [
+      "encoder",
+      "start",
+      1.681
+     ],
+     [
+      "encoder",
+      "end",
+      6.863
+     ],
+     [
+      "vae_encode",
+      "start",
+      7.88
+     ],
+     [
+      "vae_encode",
+      "end",
+      20.173
+     ],
+     [
+      "denoising",
+      "start",
+      20.368
+     ],
+     [
+      "denoising",
+      "end",
+      135.306
+     ],
+     [
+      "audio",
+      "start",
+      135.306
+     ],
+     [
+      "audio",
+      "end",
+      140.036
+     ],
+     [
+      "vae",
+      "start",
+      140.036
+     ],
+     [
+      "vae",
+      "end",
+      142.521
+     ]
+    ],
+    "load1_start": 3.96,
+    "load1_end": 4.7,
+    "program_cache_entries": {
+     "before": 28,
+     "after": 741,
+     "by_section": {
+      "encoder": 68,
+      "vae_encode": 262,
+      "denoising": 88,
+      "audio": 207,
+      "vae": 88
+     }
+    },
+    "noise_sha256": {
+     "condition": "ae2b7430670c45f0470ad388c26c32680ca2114267ab270bc685393775cc5240",
+     "video": "419fd5d10681c333b0fec93bff90b8ddeff12b7b3a995261419bf332e336c4c7",
+     "audio": "f30d6eaef8c8f59ea0618a5093e44287e44f22bb0964f72558ccf9c360da6431"
+    },
+    "noise_shapes": {
+     "condition": [
+      97776,
+      96
+     ],
+     "video": [
+      97776,
+      96
+     ],
+     "audio": [
+      1094,
+      32
+     ]
+    },
+    "noise_hash_s": 0.045,
+    "pix_fmt": "yuv420p",
+    "frames": 328,
+    "video_shape": [
+     328,
+     1152,
+     1344
+    ],
+    "audio_sr": 32000,
+    "audio_channels": 2,
+    "audio_samples": 437600,
+    "prompt_sha": "6d554971fd24b23d",
+    "prompt_chars": 828,
+    "reference": {
+     "file": "/mnt/raid/smarton/fasth3-d30u08/in/t1667/ref.mp4",
+     "bytes": 11626713,
+     "frames_shape": [
+      348,
+      1080,
+      1920,
+      3
+     ],
+     "fps": 24.0,
+     "seconds": 14.5,
+     "has_audio": true,
+     "audio_shape": [
+      2,
+      464896
+     ],
+     "sample_rate": 32000,
+     "decode_s": 2.7
+    },
+    "ladder": [
+     24064,
+     28416,
+     33536,
+     39680,
+     46848,
+     55296,
+     65280,
+     76800,
+     90368,
+     106496,
+     125440,
+     147712,
+     173824,
+     204544,
+     212992,
+     240640,
+     283136,
+     326656
+    ],
+    "dit_weight_mode": "resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0",
+    "attrs": {
+     "task": "ref2va",
+     "dynamic_length": false,
+     "bucket_denoise": true,
+     "dit_fsdp": false,
+     "video_shift": 12.0,
+     "audio_shift": 3.0,
+     "sp_factor": 8,
+     "tp_factor": 4,
+     "trace_audio": false
+    },
+    "switches": {
+     "MINIMAX_H3_DYNAMIC_LENGTH": "0",
+     "MINIMAX_H3_DIT_FSDP": null,
+     "MINIMAX_H3_LOWRES_STEPS": null,
+     "H3_SOL_ATTN": null,
+     "MINIMAX_H3_VIDEO_SHIFT": null,
+     "MINIMAX_H3_AUDIO_SHIFT": null,
+     "MINIMAX_H3_LORA_PATH": null,
+     "MINIMAX_H3_LORA_STRENGTH": null,
+     "MINIMAX_H3_REFERENCE_RESIZE_THREADS": null,
+     "MINIMAX_H3_PROMPT_REUSE": null
+    },
+    "cached": [
+     {
+      "subfolder": "transformer_ref_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0",
+      "cache": "read",
+      "load_s": 6.9
+     }
+    ],
+    "pair": {
+     "other": "old",
+     "same_packed": true,
+     "same_noise": true,
+     "same_commit": true,
+     "same_ladder_but_the_rung": true,
+     "same_prompt": true
+    },
+    "log": [
+     "ref2va 1344x768, 328 frames (13.67 s), 97 latent frames, 547 audio latents, 9 steps, reference_resize_mode=match, references=[video(+audio)]",
+     "ref2va: reference prepare 1.68 s",
+     "packed sequence 210063 -> bucket 212992, 26624 rows/device, 97776 condition rows",
+     "denoise breakdown: preamble 0.7s (rope 0.2s) | first step 15.3s | steady 98.6s over 7 steps (14085 ms/step)",
+     "program cache misses: {'encoder': 68, 'vae_encode': 262, 'denoising': 88, 'audio': 207, 'vae': 88}"
+    ],
+    "when": "2026-12-09 23:47:50",
+    "notes": [
+     "step 1 runs from the denoise section's start, so it holds the preamble; the pipeline's own split is in denoise_breakdown",
+     "no warm-up clip, the audio decode runs eagerly; reference_file_decode and build_s lie outside whole_call",
+     "the start noise is hashed once inside the call, before the denoise section: noise_hash_s"
+    ],
+    "outputs": {
+     "frames_bytes": 507838464,
+     "audio_bytes": 3500800,
+     "write_s": 0.05
+    }
+   }
+  }
+ },
+ "frames_compared": 328,
+ "size": [
+  1344,
+  768
+ ],
+ "pix_fmt": "yuv420p",
+ "luma_reading": "Y plane as stored",
+ "arms": {
+  "status": "pass",
+  "packed": {
+   "old": 210063,
+   "new": 210063
+  },
+  "rung": {
+   "old": 240640,
+   "new": 212992
+  },
+  "rung_expected": {
+   "old": 240640,
+   "new": 212992
+  },
+  "start_noise": "same"
+ },
+ "gain": {
+  "status": "pass",
+  "saving_s_a_step": 2.6081,
+  "saving_x8_s_a_clip": 20.865,
+  "threshold_s_a_step": 1.5,
+  "step_s": {
+   "old": [
+    18.821,
+    16.629,
+    16.723,
+    16.729,
+    16.707,
+    16.696,
+    16.691,
+    16.68
+   ],
+   "new": [
+    16.324,
+    14.064,
+    14.108,
+    14.101,
+    14.091,
+    14.091,
+    14.075,
+    14.068
+   ]
+  },
+  "step_mean_2_8": {
+   "old": 16.6936,
+   "new": 14.0854
+  },
+  "step_mean_2_8_in_arm_json": {
+   "old": 16.6936,
+   "new": 14.0854
+  },
+  "first_step_s": {
+   "old": 18.821,
+   "new": 16.324
+  },
+  "first_step_extra_s": {
+   "old": 2.1274,
+   "new": 2.2386
+  },
+  "denoise_steps_sum_s": {
+   "old": 135.676,
+   "new": 114.922
+  },
+  "stages_s": {
+   "old": {
+    "whole_call": 219.566,
+    "build_s": 17.56,
+    "reference_file_decode": 2.72,
+    "text_encode": 5.235,
+    "reference_vae_encode": 12.47,
+    "denoise": 135.721,
+    "audio_decode": 59.976,
+    "video_decode": 2.871,
+    "decode": 62.847,
+    "reference_prepare": 2.08,
+    "other": 1.213,
+    "first_step_extra_s": 2.127,
+    "denoise_minus_steps": 0.045
+   },
+   "new": {
+    "whole_call": 142.533,
+    "build_s": 18.01,
+    "reference_file_decode": 2.7,
+    "text_encode": 5.182,
+    "reference_vae_encode": 12.293,
+    "denoise": 114.938,
+    "audio_decode": 4.729,
+    "video_decode": 2.485,
+    "decode": 7.214,
+    "reference_prepare": 1.68,
+    "other": 1.226,
+    "first_step_extra_s": 2.239,
+    "denoise_minus_steps": 0.016
+   },
+   "new_minus_old": {
+    "whole_call": -77.033,
+    "build_s": 0.45,
+    "reference_file_decode": -0.02,
+    "text_encode": -0.053,
+    "reference_vae_encode": -0.177,
+    "denoise": -20.783,
+    "audio_decode": -55.247,
+    "video_decode": -0.386,
+    "decode": -55.633,
+    "reference_prepare": -0.4,
+    "other": 0.013,
+    "first_step_extra_s": 0.112,
+    "denoise_minus_steps": -0.029
+   }
+  },
+  "load1": {
+   "old": {
+    "start": 12.04,
+    "end": 4.72
+   },
+   "new": {
+    "start": 3.96,
+    "end": 4.7
+   }
+  }
+ },
+ "line1_psnr": {
+  "status": "pass",
+  "reading": "the same clip",
+  "thresholds_db": {
+   "same_clip_from": 30.0,
+   "miss_under": 18.0,
+   "no_vbench_from": 40.0
+  },
+  "luma": {
+   "mean": 30.78,
+   "min": 20.464,
+   "min_frame": 108,
+   "of_mean_mse": 26.902
+  },
+  "all_channels": {
+   "mean": 32.479,
+   "min": 22.188,
+   "min_frame": 108,
+   "over": "every stored sample of the frame: Y, U and V bytes of I420"
+  },
+  "cap_db": 99.0,
+  "identical": false,
+  "max_abs_diff": 220,
+  "mean_abs_diff_luma": 2.7366,
+  "frames_at_cap": 0,
+  "flat_frames": {
+   "old": [],
+   "new": []
+  },
+  "psnr_by_frame": [
+   {
+    "frame": 0,
+    "luma": 43.74,
+    "all": 45.26
+   },
+   {
+    "frame": 8,
+    "luma": 42.89,
+    "all": 44.45
+   },
+   {
+    "frame": 16,
+    "luma": 38.16,
+    "all": 39.85
+   },
+   {
+    "frame": 24,
+    "luma": 31.01,
+    "all": 32.74
+   },
+   {
+    "frame": 32,
+    "luma": 23.81,
+    "all": 25.54
+   },
+   {
+    "frame": 40,
+    "luma": 23.09,
+    "all": 24.81
+   },
+   {
+    "frame": 48,
+    "luma": 21.94,
+    "all": 23.67
+   },
+   {
+    "frame": 56,
+    "luma": 23.8,
+    "all": 25.53
+   },
+   {
+    "frame": 64,
+    "luma": 27.46,
+    "all": 29.19
+   },
+   {
+    "frame": 72,
+    "luma": 25.5,
+    "all": 27.24
+   },
+   {
+    "frame": 80,
+    "luma": 23.38,
+    "all": 25.12
+   },
+   {
+    "frame": 88,
+    "luma": 26.24,
+    "all": 27.97
+   },
+   {
+    "frame": 96,
+    "luma": 24.96,
+    "all": 26.69
+   },
+   {
+    "frame": 104,
+    "luma": 20.97,
+    "all": 22.69
+   },
+   {
+    "frame": 112,
+    "luma": 21.16,
+    "all": 22.89
+   },
+   {
+    "frame": 120,
+    "luma": 21.76,
+    "all": 23.48
+   },
+   {
+    "frame": 128,
+    "luma": 29.28,
+    "all": 31.01
+   },
+   {
+    "frame": 136,
+    "luma": 22.42,
+    "all": 24.14
+   },
+   {
+    "frame": 144,
+    "luma": 23.82,
+    "all": 25.56
+   },
+   {
+    "frame": 152,
+    "luma": 31.34,
+    "all": 33.07
+   },
+   {
+    "frame": 160,
+    "luma": 28.08,
+    "all": 29.81
+   },
+   {
+    "frame": 168,
+    "luma": 43.42,
+    "all": 44.92
+   },
+   {
+    "frame": 176,
+    "luma": 38.55,
+    "all": 40.22
+   },
+   {
+    "frame": 184,
+    "luma": 29.8,
+    "all": 31.53
+   },
+   {
+    "frame": 192,
+    "luma": 27.28,
+    "all": 29.02
+   },
+   {
+    "frame": 200,
+    "luma": 30.73,
+    "all": 32.46
+   },
+   {
+    "frame": 208,
+    "luma": 28.7,
+    "all": 30.43
+   },
+   {
+    "frame": 216,
+    "luma": 30.25,
+    "all": 31.98
+   },
+   {
+    "frame": 224,
+    "luma": 30.32,
+    "all": 32.05
+   },
+   {
+    "frame": 232,
+    "luma": 36.64,
+    "all": 38.34
+   },
+   {
+    "frame": 240,
+    "luma": 36.4,
+    "all": 38.11
+   },
+   {
+    "frame": 248,
+    "luma": 28.64,
+    "all": 30.38
+   },
+   {
+    "frame": 256,
+    "luma": 36.23,
+    "all": 37.93
+   },
+   {
+    "frame": 264,
+    "luma": 40.68,
+    "all": 42.31
+   },
+   {
+    "frame": 272,
+    "luma": 44.73,
+    "all": 46.21
+   },
+   {
+    "frame": 280,
+    "luma": 36.6,
+    "all": 38.31
+   },
+   {
+    "frame": 288,
+    "luma": 31.91,
+    "all": 33.65
+   },
+   {
+    "frame": 296,
+    "luma": 27.09,
+    "all": 28.82
+   },
+   {
+    "frame": 304,
+    "luma": 35.65,
+    "all": 37.35
+   },
+   {
+    "frame": 312,
+    "luma": 27.37,
+    "all": 29.11
+   },
+   {
+    "frame": 320,
+    "luma": 42.4,
+    "all": 43.98
+   }
+  ],
+  "by_eye_part": "another subject, another layout or a broken frame in NEW is a miss: read with line 6"
+ },
+ "line2_flicker": {
+  "status": "pass",
+  "threshold_ratio": 1.05,
+  "old": 0.2921,
+  "new": 0.2922,
+  "ratio": 1.0002,
+  "still_share": 0.2903,
+  "still_range_at_most": 5,
+  "whole_frame_change": {
+   "old": 1.5395,
+   "new": 1.5314
+  },
+  "perframe_py": {
+   "old": {
+    "flicker": 1.0565,
+    "still_share": 0.737
+   },
+   "new": {
+    "flicker": 1.029,
+    "still_share": 0.7389
+   }
+  },
+  "note": "old/new: the rule's flicker, grey levels a frame, OLD's mask for both. perframe_py: each clip's own 8/24 mask, frames 24 on, every 4th, as earlier tasks (not judged)"
+ },
+ "line3_first_frames": {
+  "status": "pass",
+  "thresholds": {
+   "luma_levels": 1.0,
+   "detail_ratio_at_least": 0.9
+  },
+  "frames": {
+   "0": {
+    "status": "pass",
+    "psnr_luma": 43.74,
+    "luma_old": 111.765,
+    "luma_new": 111.796,
+    "luma_new_minus_old": 0.032,
+    "detail_old": 94.46,
+    "detail_new": 94.27,
+    "detail_ratio": 0.9979
+   },
+   "8": {
+    "status": "pass",
+    "psnr_luma": 42.89,
+    "luma_old": 112.408,
+    "luma_new": 112.404,
+    "luma_new_minus_old": -0.004,
+    "detail_old": 101.09,
+    "detail_new": 100.3,
+    "detail_ratio": 0.9922
+   },
+   "24": {
+    "status": "pass",
+    "psnr_luma": 31.01,
+    "luma_old": 112.319,
+    "luma_new": 112.334,
+    "luma_new_minus_old": 0.015,
+    "detail_old": 98.28,
+    "detail_new": 98.31,
+    "detail_ratio": 1.0003
+   }
+  }
+ },
+ "mean_luma_clip": {
+  "old": 111.505,
+  "new": 111.587
+ },
+ "videos": {
+  "ffmpeg": "/mnt/raid/smarton/ttproject-cache/ffmpeg/bin/ffmpeg",
+  "threads": 8,
+  "recipe_arm": "-c:v libx264 -crf 12 -pix_fmt yuv420p -x264-params colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv -c:a aac -b:a 192k",
+  "recipe_pair": "-c:v libx264 -preset veryfast -crf 17 -pix_fmt yuv420p -x264-params colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv:bframes=0:mbtree=0",
+  "old": "old.mp4",
+  "new": "new.mp4",
+  "pair": "pair.mp4",
+  "pair_layout": {
+   "size": [
+    2688,
+    2304
+   ],
+   "half_size": false,
+   "rows": [
+    [
+     "OLD rung 240640",
+     "NEW rung 212992"
+    ],
+    [
+     "OLD frame minus the one before, x8",
+     "NEW frame minus the one before, x8"
+    ],
+    [
+     "|OLD - NEW| x8",
+     "|OLD - NEW| x32"
+    ]
+   ]
+  },
+  "probe": {
+   "old": {
+    "bytes": 12867307,
+    "video": "h264",
+    "video_frames": 328,
+    "size": [
+     1344,
+     768
+    ],
+    "audio": "aac",
+    "audio_s": 13.667
+   },
+   "new": {
+    "bytes": 12851568,
+    "video": "h264",
+    "video_frames": 328,
+    "size": [
+     1344,
+     768
+    ],
+    "audio": "aac",
+    "audio_s": 13.667
+   },
+   "pair": {
+    "bytes": 361422895,
+    "video": "h264",
+    "video_frames": 328,
+    "size": [
+     2688,
+     2304
+    ]
+   }
+  }
+ },
+ "line4_background": {
+  "status": "pass",
+  "threshold_ratio_own": 1.1,
+  "min_static_frac_old": 0.05,
+  "bgstab": "/mnt/raid/smarton/fasth3-t1667/bin/bgstab.py",
+  "reading": "grey of the mp4 (default)",
+  "row": {
+   "label": "pair",
+   "cell": "",
+   "dense_clip": "/mnt/raid/smarton/fasth3-t1667/pair/out/old.mp4",
+   "arm_clip": "/mnt/raid/smarton/fasth3-t1667/pair/out/new.mp4",
+   "valid": true,
+   "dense": {
+    "valid": true,
+    "swim_mean": 0.1109,
+    "swim_p95": 0.6197,
+    "warp_err": 4.549,
+    "cam_px": 0.024,
+    "mask_frac": 0.807,
+    "scored_frac": 0.649,
+    "pairs": 79,
+    "frames": 328,
+    "no_fit": 0,
+    "stride": 12,
+    "static_frac": 0.807
+   },
+   "arm": {
+    "valid": true,
+    "swim_mean": 0.1159,
+    "swim_p95": 0.6702,
+    "warp_err": 4.68,
+    "cam_px": 0.025,
+    "mask_frac": 0.807,
+    "scored_frac": 0.649,
+    "pairs": 79,
+    "frames": 328,
+    "no_fit": 0,
+    "stride": 12,
+    "static_frac": 0.784,
+    "own": {
+     "swim_mean": 0.1035,
+     "swim_p95": 0.5983,
+     "cam_px": 0.024
+    },
+    "mask_iou": 0.957
+   },
+   "ratio_mean": 1.045,
+   "ratio_own": 0.933,
+   "crop": [
+    16,
+    496,
+    448,
+    256
+   ]
+  },
+  "static_frac_old": 0.807,
+  "static_frac_new": 0.784,
+  "ratio_own": 0.933,
+  "ratio_mean": 1.045,
+  "swim_mean_old": 0.1109,
+  "swim_mean_new_own": 0.1035
+ },
+ "line5_sound": {
+  "status": "pass",
+  "rms_dbfs": {
+   "old": -18.312,
+   "new": -18.734
+  },
+  "rms_new_minus_old_db": -0.422,
+  "logmel_cosine": 0.8616,
+  "waveform_cosine": 0.6634,
+  "logmel_pcc": 0.8364,
+  "logmel_mean_abs_db": 1.455,
+  "peak": {
+   "old": 0.9777,
+   "new": 1.0
+  },
+  "nonfinite_samples": {
+   "old": 0,
+   "new": 0
+  },
+  "samples": {
+   "old": 437600,
+   "new": 437600
+  },
+  "audio_sr": 32000,
+  "mel_frames": 851,
+  "note": "logmel_cosine: on (dB + 80) of the two log-mel spectrograms, the shorter length. waveform_cosine, logmel_pcc (mean removed) and logmel_mean_abs_db (t707's distance) are reported, not judged",
+  "thresholds": {
+   "rms_db": 1.5,
+   "logmel_cosine_at_least": 0.85
+  }
+ },
+ "line6_by_eye": {
+  "status": "not run",
+  "why": "by eye: open the pair and the crops; a seam, tile step, ghost, double subject, haze, repaint or wrongly placed reference content that OLD does not show is a miss",
+  "pair": "pair.mp4",
+  "crops": [
+   "crops/f008-old.png",
+   "crops/f008-new.png",
+   "crops/f008-diff8.png",
+   "crops/f008-centre-2x.png",
+   "crops/f008-maxdiff-2x.png",
+   "crops/f008-still-2x.png",
+   "crops/f120-old.png",
+   "crops/f120-new.png",
+   "crops/f120-diff8.png",
+   "crops/f120-centre-2x.png",
+   "crops/f120-maxdiff-2x.png",
+   "crops/f120-still-2x.png",
+   "crops/f108-old.png",
+   "crops/f108-new.png",
+   "crops/f108-diff8.png",
+   "crops/f108-centre-2x.png",
+   "crops/f108-maxdiff-2x.png",
+   "crops/f108-still-2x.png"
+  ],
+  "boxes": {
+   "f008": {
+    "for": [
+     "frame 8"
+    ],
+    "size": [
+     336,
+     192
+    ],
+    "centre": [
+     504,
+     288
+    ],
+    "maxdiff": [
+     149,
+     325
+    ],
+    "still": [
+     451,
+     232
+    ],
+    "maxdiff_mean_abs_luma": 1.893,
+    "still_share_in_box": 0.819
+   },
+   "f120": {
+    "for": [
+     "frame 120"
+    ],
+    "size": [
+     336,
+     192
+    ],
+    "centre": [
+     504,
+     288
+    ],
+    "maxdiff": [
+     847,
+     384
+    ],
+    "still": [
+     451,
+     232
+    ],
+    "maxdiff_mean_abs_luma": 32.665,
+    "still_share_in_box": 0.819
+   },
+   "f108": {
+    "for": [
+     "lowest luma PSNR"
+    ],
+    "size": [
+     336,
+     192
+    ],
+    "centre": [
+     504,
+     288
+    ],
+    "maxdiff": [
+     144,
+     370
+    ],
+    "still": [
+     451,
+     232
+    ],
+    "maxdiff_mean_abs_luma": 33.442,
+    "still_share_in_box": 0.819
+   }
+  }
+ },
+ "vbench": {
+  "status": "not run",
+  "needed": true,
+  "threshold_drop": 0.01,
+  "why": "line 1 reads 30.78 dB, under 40: run fasth3-score on old.mp4 and new.mp4 (subject_consistency, background_consistency, imaging_quality of NEW not more than 0.01 under OLD's)"
+ },
+ "status": {
+  "arms": "pass",
+  "gain": "pass",
+  "line1_psnr": "pass",
+  "line2_flicker": "pass",
+  "line3_first_frames": "pass",
+  "line4_background": "pass",
+  "line5_sound": "pass",
+  "line6_by_eye": "not run",
+  "vbench": "not run"
+ },
+ "miss_lines": [],
+ "open_lines": [
+  "line6_by_eye",
+  "vbench"
+ ],
+ "verdict": "open",
+ "seconds": {
+  "picture_lines": 5.6,
+  "sound": 0.2,
+  "crops": 7.1,
+  "encode_old": 11.6,
+  "encode_new": 14.2,
+  "encode_pair": 16.8,
+  "bgstab": 16.8,
+  "total": 72.7
+ },
+ "load1_end": 100.0
+}
