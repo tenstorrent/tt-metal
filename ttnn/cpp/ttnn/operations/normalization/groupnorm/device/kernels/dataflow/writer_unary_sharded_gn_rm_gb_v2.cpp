@@ -85,6 +85,10 @@ void kernel_main() {
     const uint32_t gamma_tile_start_id = get_arg(args::gamma_tile_start_id);
     const uint32_t beta_tile_start_id = get_arg(args::beta_tile_start_id);
     const uint32_t input_mask_tile_start_id = get_arg(args::input_mask_tile_start_id);
+#ifdef GN_SPLIT_GROUPS
+    // (start, width) of each channel segment on this core, in processing order.
+    const auto split_segments = get_arg(args::split_segments);
+#endif
 
 #ifdef PAD_CORRECTION
     // Non-tile-aligned H*W: input_mask still carries only the row-0-only column selector; the row
@@ -93,10 +97,6 @@ void kernel_main() {
     // per-core valid-row count: rows_in_last_tile on the core holding a batch's final row-tile,
     // and tile_height elsewhere (an all-ones rowvalid tile, making the composition a no-op there).
     const uint32_t rows_valid_this_core = get_arg(args::rows_valid_this_core);
-#endif
-#ifdef GN_SPLIT_GROUPS
-    // (start, width) of each channel segment on this core, in processing order.
-    const auto split_segments = get_arg(args::split_segments);
 #endif
     // input_mask ships one row-0-only column-selector set per (batch, group) in every build.
     constexpr uint32_t mask_tiles_per_group = block_w;

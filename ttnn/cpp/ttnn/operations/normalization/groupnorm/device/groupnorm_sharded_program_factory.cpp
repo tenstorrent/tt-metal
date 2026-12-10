@@ -26,6 +26,33 @@ using namespace tt::tt_metal;
 
 namespace ttnn::prim {
 
+namespace {
+
+// NoC coord of the neighbour column's sender, or `self` when that side has no shared group.
+CoreCoord split_neighbour_sender_noc(
+    MeshDevice* device,
+    const std::vector<std::vector<CoreCoord>>& mcast_groups,
+    uint32_t neighbour_group,
+    uint32_t share_step,
+    const CoreCoord& self) {
+    if (share_step == kGroupNormNoShare) {
+        return self;
+    }
+    return device->worker_core_from_logical_core(mcast_groups[neighbour_group].front());
+}
+
+// Flattened (start, width) pairs of one channel core's segments, in processing order.
+std::vector<uint32_t> split_segment_args(const GroupNormSplitLayout& layout, uint32_t channel_core) {
+    std::vector<uint32_t> args;
+    for (const auto& seg : layout.segments[channel_core]) {
+        args.push_back(seg.start);
+        args.push_back(seg.width);
+    }
+    return args;
+}
+
+}  // namespace
+
 ttnn::device_operation::ProgramArtifacts
 GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifacts(
     const operation_attributes_t& operation_attributes,
@@ -576,6 +603,7 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
     const DFBSpecName DFB_REPACK_OUT{"repack_out"};
     const DFBSpecName DFB_X{"x"};
     const DFBSpecName DFB_EX_PARTIAL{"ex_partial"};
+    const DFBSpecName DFB_SPLIT_NBR{"split_nbr"};
     const DFBSpecName DFB_EX_EXTERNAL{"ex_external"};
     const DFBSpecName DFB_EX_GLOBAL{"ex_global"};
     const DFBSpecName DFB_EX{"ex"};
@@ -585,7 +613,6 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
     const DFBSpecName DFB_ONES{"ones"};
     const DFBSpecName DFB_ROWVALID{"rowvalid"};
     const DFBSpecName DFB_MASK_LAST{"mask_last"};
-    const DFBSpecName DFB_SPLIT_NBR{"split_nbr"};
 
     // The receiver reader and compute kernels exist only when a mcast group has receivers.
     const bool has_receiver_kernel = use_mcast;
@@ -713,11 +740,16 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
         .hw_config = reader_hw_config,
     };
     if (split_groups) {
+        // Segments per batch, and the neighbour handshake: the step shared with each side and that sender's noc x / y.
         reader_mcast_sender_spec.compile_time_args["split_segments_per_batch"] = num_groups_per_core;
-        for (const char* name :
-             {"split_left_share_step", "split_right_share_step", "split_left_noc_x", "split_left_noc_y", "split_right_noc_x", "split_right_noc_y"}) {
-            reader_mcast_sender_spec.runtime_arg_schema.runtime_arg_names.push_back(name);
-        }
+        reader_mcast_sender_spec.runtime_arg_schema.runtime_arg_names.insert(
+            reader_mcast_sender_spec.runtime_arg_schema.runtime_arg_names.end(),
+            {"split_left_share_step",
+             "split_right_share_step",
+             "split_left_noc_x",
+             "split_left_noc_y",
+             "split_right_noc_x",
+             "split_right_noc_y"});
     }
 
     // reader receiver kernel (only when mcast is in use)
@@ -747,7 +779,9 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
             },
         };
     }
+
     if (split_groups) {
+        // The sender readers also count the partial sets their left / right neighbour column sends.
         reader_mcast_sender_spec.semaphore_bindings.push_back(
             SemaphoreBinding{.semaphore_spec_name = SPLIT_FROM_LEFT_SEM, .accessor_name = "split_from_left"});
         reader_mcast_sender_spec.semaphore_bindings.push_back(
@@ -822,8 +856,6 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
     } else {
         writer_mcast_sender_compile_time_args["gamma_beta_stick_size"] = tile_hw * datum_size_bytes;
     }
-    writer_mcast_sender_compile_time_args["reduce_factor_w"] = num_rows_per_batch_per_core * num_datum_row_per_group;
-    writer_mcast_sender_compile_time_args["reduce_factor_c"] = num_cores_per_batch * num_cores_per_group;
     // Split groups use the sum form: the local scaler divides by the whole batch's count (all row
     // cores of the column) and the global combine is a plain sum, so unequal segments weigh right.
     writer_mcast_sender_compile_time_args["reduce_factor_w"] =
@@ -1045,6 +1077,14 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
         .hw_config = to_compute_hardware_config(compute_kernel_config),
     };
 
+    if (split_groups) {
+        // (start, width) of each channel segment on the core, in processing order.
+        const ArrayArgDecl split_segments{.name = "split_segments", .size = 2 * num_groups_per_core};
+        writer_spec.runtime_arg_schema.runtime_array_args.push_back(split_segments);
+        compute_sender_spec.runtime_arg_schema.runtime_array_args.push_back(split_segments);
+        compute_receiver_spec.runtime_arg_schema.runtime_array_args.push_back(split_segments);
+    }
+
     // ---- Dataflow buffers ----
     ProgramSpec spec{.name = "groupnorm_sharded"};
     auto add_dfb = [&](const DFBSpecName& name,
@@ -1231,7 +1271,7 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
             split_nbr_bytes,
             num_cores_per_mcast_group,
             static_cb.split_nbr_CB_size);
-        // Scratch for the sender reader only: it takes the base address and writes / reads slots by NoC.
+        // Scratch for the sender reader only (counted in GroupNormShardedStaticCbSizes::total).
         add_dfb(DFB_SPLIT_NBR, static_cb.split_nbr_CB_size, single_tile_size, dfb_data_format);
         bind(reader_mcast_sender_spec, DFB_SPLIT_NBR, PRODUCER, "split_nbr");
         bind(reader_mcast_sender_spec, DFB_SPLIT_NBR, CONSUMER, "split_nbr");
@@ -1346,9 +1386,6 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
 
     KernelRunArgs reader_mcast_sender_run_args{.kernel = READER_SENDER};
     KernelRunArgs reader_mcast_receiver_run_args{.kernel = READER_RECEIVER};
-    // Split groups: per-core segment tables go to the writer and both compute kernels as varargs.
-    KernelRunArgs compute_sender_run_args{.kernel = COMPUTE_SENDER};
-    KernelRunArgs compute_receiver_run_args{.kernel = COMPUTE_RECEIVER};
     // mcast_groups are built column by column (core_coords2D), one group per batch slice within a column, so
     // for split groups group k is channel core k / groups_per_col, and the neighbour column's group for the
     // same batch slice is k +- groups_per_col.
@@ -1357,6 +1394,8 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
         !split_groups || split_groups_per_col * num_shards_c == mcast_groups.size(),
         "group_norm: unexpected multicast group layout for groups that span channel cores");
     uint32_t mcast_group_index = 0;
+    KernelRunArgs compute_sender_run_args{.kernel = COMPUTE_SENDER};
+    KernelRunArgs compute_receiver_run_args{.kernel = COMPUTE_RECEIVER};
     for (auto group : mcast_groups) {
         const uint32_t split_k = mcast_group_index++;
         const uint32_t split_col = split_k / split_groups_per_col;
@@ -1500,18 +1539,15 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
                 reader_mcast_sender_run_args.runtime_array_arg_values["noc_coord_x"][core] = mcast_noc_x;
                 reader_mcast_sender_run_args.runtime_array_arg_values["noc_coord_y"][core] = mcast_noc_y;
                 if (split_groups) {
-                    // Step of the segment shared with the left / right column (or none), and those senders' NoC x/y.
+                    // Step of the segment shared with the left / right column (or none), and the left / right
+                    // sender's noc x / y. A column with no neighbour on a side points at itself.
                     const uint32_t left_step = split_layout.left_share_step[split_col];
                     const uint32_t right_step = split_layout.right_share_step[split_col];
                     const CoreCoord self_noc = device->worker_core_from_logical_core(core);
-                    const CoreCoord left_noc = left_step != kGroupNormNoShare
-                                                   ? device->worker_core_from_logical_core(
-                                                         mcast_groups[split_k - split_groups_per_col].front())
-                                                   : self_noc;
-                    const CoreCoord right_noc = right_step != kGroupNormNoShare
-                                                    ? device->worker_core_from_logical_core(
-                                                          mcast_groups[split_k + split_groups_per_col].front())
-                                                    : self_noc;
+                    const CoreCoord left_noc = split_neighbour_sender_noc(
+                        device, mcast_groups, split_k - split_groups_per_col, left_step, self_noc);
+                    const CoreCoord right_noc = split_neighbour_sender_noc(
+                        device, mcast_groups, split_k + split_groups_per_col, right_step, self_noc);
                     AddRuntimeArgsForNode(
                         reader_mcast_sender_run_args.runtime_arg_values,
                         core,
@@ -1565,12 +1601,9 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
                 {"rows_valid_this_core", owns_pad_tile ? pad.rows_in_last_tile : tile_height},
             });
         if (split_groups) {
-            // Segment s start (core-local channel) and width at [2 * s], [2 * s + 1]; compute reads the same table.
-            std::vector<uint32_t> seg_args;
-            for (const auto& seg : split_layout.segments[core_index % num_shards_c]) {
-                seg_args.push_back(seg.start);
-                seg_args.push_back(seg.width);
-            }
+            // (start, width) of each channel segment on this core, in processing order: the writer builds the
+            // masks from them and compute walks them.
+            const std::vector<uint32_t> seg_args = split_segment_args(split_layout, core_index % num_shards_c);
             writer_run_args.runtime_array_arg_values["split_segments"][core] = seg_args;
             auto& compute_run_args = mcast_sender_core_ranges.contains(CoreRange(core)) ? compute_sender_run_args
                                                                                         : compute_receiver_run_args;
@@ -1599,11 +1632,8 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
         SemaphoreSpec{.unique_id = REDUCE_RECEIVER_SEM, .target_nodes = all_cores},
     };
     if (split_groups) {
-        // (start, width) of each channel segment on the core, in processing order.
-        const ArrayArgDecl split_segments{.name = "split_segments", .size = 2 * num_groups_per_core};
-        for (KernelSpec* kernel : {&writer_spec, &compute_sender_spec, &compute_receiver_spec}) {
-            kernel->runtime_arg_schema.runtime_array_args.push_back(split_segments);
-        }
+        spec.semaphores.push_back(SemaphoreSpec{.unique_id = SPLIT_FROM_LEFT_SEM, .target_nodes = mcast_sender_cores});
+        spec.semaphores.push_back(SemaphoreSpec{.unique_id = SPLIT_FROM_RIGHT_SEM, .target_nodes = mcast_sender_cores});
     }
     spec.kernels = {reader_mcast_sender_spec, writer_spec, compute_sender_spec};
     spec.work_units = {WorkUnitSpec{
@@ -1613,12 +1643,7 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
     }};
     run_args.kernel_run_args = {reader_mcast_sender_run_args, writer_run_args};
     if (split_groups) {
-        spec.semaphores.push_back(SemaphoreSpec{.unique_id = SPLIT_FROM_LEFT_SEM, .target_nodes = all_cores});
-        spec.semaphores.push_back(SemaphoreSpec{.unique_id = SPLIT_FROM_RIGHT_SEM, .target_nodes = all_cores});
         run_args.kernel_run_args.push_back(compute_sender_run_args);
-        if (has_receiver_kernel) {
-            run_args.kernel_run_args.push_back(compute_receiver_run_args);
-        }
     }
     if (has_receiver_kernel) {
         spec.kernels.push_back(reader_mcast_receiver_spec);
@@ -1629,6 +1654,9 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
             .target_nodes = mcast_receiver_cores,
         });
         run_args.kernel_run_args.push_back(reader_mcast_receiver_run_args);
+        if (split_groups) {
+            run_args.kernel_run_args.push_back(compute_receiver_run_args);
+        }
     }
 
     return ttnn::device_operation::ProgramArtifacts{

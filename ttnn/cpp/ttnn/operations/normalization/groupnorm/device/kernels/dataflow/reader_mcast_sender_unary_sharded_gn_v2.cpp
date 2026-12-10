@@ -158,11 +158,6 @@ void kernel_main() {
         zero_whole_dfb(dfb_ex_external, noc);
     }
 
-#ifdef COMPUTE_OWNS_EX_PARTIAL
-    // One core per mcast group: compute reads its own partial statistics back as the global ones, so the
-    // host binds ex_partial as a compute self-loop and this reader is not bound to it.
-    static_assert(num_mcast_cores == 1);
-#else
 #ifdef GN_SPLIT_GROUPS
     // Groups that span channel cores (#40280). A group cut by a channel-core edge is shared by two column senders. For
     // it, each sender gathers its column's partials as usual, writes them into the other sender's neighbour-slot area,
@@ -182,7 +177,7 @@ void kernel_main() {
     const uint32_t right_noc_y = get_arg(args::split_right_noc_y);
     Semaphore<> from_left_sem(sem::split_from_left);
     Semaphore<> from_right_sem(sem::split_from_right);
-    const DataflowBuffer dfb_split_nbr(dfb::split_nbr);
+    DataflowBuffer dfb_split_nbr(dfb::split_nbr);
     const uint32_t nbr_from_left = dfb_split_nbr.get_write_ptr();        // [mean | var]
     const uint32_t nbr_from_right = nbr_from_left + (2 * region_bytes);  // [mean | var]
     uint32_t received_left = 0;   // monotonic, never reset: a fast neighbour's next round
@@ -190,6 +185,11 @@ void kernel_main() {
     uint32_t split_seg = 0;
 #endif
 
+#ifdef COMPUTE_OWNS_EX_PARTIAL
+    // One core per mcast group: compute reads its own partial statistics back as the global ones, so the
+    // host binds ex_partial as a compute self-loop and this reader is not bound to it.
+    static_assert(num_mcast_cores == 1);
+#else
     if constexpr (num_mcast_cores > 1) {
         for (uint32_t m = 0; m < num_batch_group; ++m) {
             for (uint32_t n = 0; n < 2; ++n) {

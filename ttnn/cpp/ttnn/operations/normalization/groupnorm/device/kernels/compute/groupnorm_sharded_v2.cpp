@@ -62,10 +62,6 @@ void kernel_main() {
 
     constexpr uint32_t per_core_N_tile_bytes = get_arg(args::per_core_N_tile_bytes);
     constexpr uint32_t num_groups_per_reset = get_arg(args::num_groups_per_reset);
-#ifdef GN_SPLIT_GROUPS
-    // (start, width) of each channel segment on this core, in processing order.
-    const auto split_segments = get_arg(args::split_segments);
-#endif
 
     constexpr uint32_t single_tile_size_bytes = get_arg(args::single_tile_size_bytes);
     constexpr uint32_t num_tiles_per_batch = get_arg(args::num_tiles_per_batch);
@@ -81,6 +77,10 @@ void kernel_main() {
     // padding to the same size out of one cached program; has_row_mask is what this branches on.
     constexpr uint32_t logical_hw [[maybe_unused]] = get_arg(args::logical_hw);
     constexpr uint32_t padded_hw [[maybe_unused]] = get_arg(args::padded_hw);
+#ifdef GN_SPLIT_GROUPS
+    // (start, width) of each channel segment on this core, in processing order.
+    const auto split_segments = get_arg(args::split_segments);
+#endif
 #ifdef PAD_CORRECTION
     constexpr bool has_row_mask = true;
 #else
