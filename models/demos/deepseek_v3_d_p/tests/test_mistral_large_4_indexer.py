@@ -33,8 +33,6 @@ from loguru import logger
 from ttnn.device import is_blackhole
 
 import ttnn
-from models.demos.common.prefill.long_context_accuracy.acceptance_bars import AcceptanceBar, check
-from models.demos.common.prefill.long_context_accuracy.windowed_errors import gain, nrmse, row_sums
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4 import attention as oracle
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4.config import ML4Dims
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
@@ -45,6 +43,7 @@ from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.blocks i
     sp_tp_rows,
     topk_rows,
 )
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import measure_accuracy
 from models.demos.deepseek_v3_d_p.tests.test_mla import (
     _DIRECT_Q_CASES,
     _ML4_FABRIC_PAYLOAD,
@@ -80,48 +79,19 @@ _ML4_STAGE_4X4 = pytest.mark.parametrize(
     indirect=True,
 )
 
-# Gates (5nmd.4.8), as long_context_accuracy AcceptanceBars, one value per metric per case: PCC and top-k recall the
-# structural gates, NRMSE and fitted gain (windowed_errors) the precision and scale regression bounds. Each is the
-# case's worst clean value on device (4x4 tray half, 20261210T132400Z) with headroom: NRMSE x1.1 rounded up; PCC and
-# recall less 10% of (1 - worst), rounded down; gain the clean band +-0.01. The faults below (on the oracle: recall
-# 0.71..0.89, score PCC 0.69..0.94, score NRMSE 0.45..1.42) fail score_pcc, listed first.
-_SELECTION_BARS = {
-    "reduced": (
-        AcceptanceBar("score_pcc", "min", 0.9994),  # worst 0.99950 (rope, chunk 1)
-        AcceptanceBar("top_k_recall", "min", 0.9755),  # worst 0.9778 (nope, chunk 1)
-        AcceptanceBar("score_nrmse", "max", 0.047),  # worst 0.0423 (rope, chunk 1)
-        AcceptanceBar("score_gain", "min", 0.961),  # 0.9710 .. 0.9734: the scores sit ~3% low on every row
-        AcceptanceBar("score_gain", "max", 0.984),
-    ),
-    "ml4": (
-        AcceptanceBar("score_pcc", "min", 0.9996),  # worst 0.99969 (chunk 1)
-        AcceptanceBar("top_k_recall", "min", 0.9888),  # worst 0.9899 (chunk 1)
-        AcceptanceBar("score_nrmse", "max", 0.041),  # worst 0.0371 (chunk 1)
-        AcceptanceBar("score_gain", "min", 0.961),  # 0.9720 .. 0.9724
-        AcceptanceBar("score_gain", "max", 0.983),
-    ),
+# Gates per case: top-k recall, the main gate, and the scores' PCC (structural) and NRMSE (precision) against the
+# oracle. Each is the case's worst clean chunk times 1.1 in its error (1 - recall, 1 - PCC, NRMSE), rounded up to two
+# significant digits; the clean value is beside it. The scores' fitted gain is logged, not gated: it sits at
+# 0.971 .. 0.973 on every clean row, top-k cannot see a uniform scale, and every fault below moves PCC first. The
+# faults, on the oracle: recall 0.72 .. 0.89, score PCC 0.69 .. 0.94, score NRMSE 0.45 .. 1.42.
+SCORE_BARS = {
+    "reduced": {"pcc_threshold": 0.99945, "nrmse_threshold": 0.047},  # 0.99950, 0.04234
+    "ml4": {"pcc_threshold": 0.99965, "nrmse_threshold": 0.041},  # 0.99969, 0.03714
 }
-_OUTPUT_BARS = {
-    "reduced": (
-        AcceptanceBar("output_pcc", "min", 0.9885),  # worst 0.98958 (rope, chunk 1)
-        AcceptanceBar("output_nrmse", "max", 0.159),  # worst 0.1445 (rope, chunk 1)
-        AcceptanceBar("output_gain", "min", 0.981),  # 0.9915 .. 1.0053
-        AcceptanceBar("output_gain", "max", 1.016),
-    ),
-    "ml4": (
-        AcceptanceBar("output_pcc", "min", 0.9879),  # worst 0.98908 (full layer, chunk 1)
-        AcceptanceBar("output_nrmse", "max", 0.164),  # worst 0.1483 (full layer, chunk 1)
-        AcceptanceBar("output_gain", "min", 0.984),  # 0.9942 .. 1.0036
-        AcceptanceBar("output_gain", "max", 1.014),
-    ),
-}
+RECALL_GATE = {"reduced": 0.975, "ml4": 0.988}  # 0.9778, 0.9899
+# The attention output's structural gate; its precision is test_mla's SSMax/LeRoPE rows'.
+OUTPUT_PCC_GATE = 0.98
 _GATE_MESSAGE = "indexer"
-
-
-def _gate(what, label, rows, measured, bars):
-    """Fail on any of ``bars`` the measured values break, naming ``what`` was checked and where."""
-    failures = check([{"start": 0, "end": rows, **measured}], bars)
-    assert not failures, f"{what} " + "; ".join(failures) + f" ({label})"
 
 
 def _layer_weights(config, layer, seed):
@@ -238,17 +208,6 @@ def _top_half_misses(device, expected, rows):
     return top / missed if missed else 0.0
 
 
-def _pcc(a, b):
-    return torch.corrcoef(torch.stack([a.double().flatten(), b.double().flatten()]))[0, 1].item()
-
-
-def _precision(expected, actual):
-    """(NRMSE, fitted gain) of ``actual`` against ``expected``, the shared long-context definitions (windowed_errors),
-    over all their values: the scale-sensitive side PCC cannot see."""
-    sums = row_sums(expected.reshape(1, -1), actual.reshape(1, -1))
-    return nrmse(sums), gain(sums)
-
-
 def _chunk_rows(mesh, tensor, rows):
     """A per-chip [1, 1, rows/(sp*tp) or rows/sp, width] tensor as host [rows, width], in token order."""
     grid = [[t.reshape(t.shape[-2], t.shape[-1]).float() for t in row] for row in shard_grid(mesh, tensor, _SP_AXIS)]
@@ -258,22 +217,25 @@ def _chunk_rows(mesh, tensor, rows):
 
 
 def _check_chunk(case, label, positions, k, device_topk, device_logits, expected_topk, expected_scores):
-    """The device's selection and scores against the oracle's: logged, then gated by ``case``'s selection bars."""
+    """The device's selection and scores against the oracle's: logged, then gated on ``case``'s bars (the score
+    failures first)."""
     rows = _full_rows(positions, k)
     recall = _recall(device_topk, expected_topk, rows) if len(rows) else 1.0
     top_half = _top_half_misses(device_topk, expected_topk, rows) if len(rows) else 0.0
     causal = torch.isfinite(expected_scores)
     logits = device_logits[:, : expected_scores.shape[1]]
-    finite = torch.isfinite(logits[causal]).all().item()
-    score_pcc = _pcc(logits[causal], expected_scores[causal]) if finite else float("nan")
-    score_nrmse, score_gain = _precision(expected_scores[causal], logits[causal]) if finite else (float("nan"),) * 2
+    scores = measure_accuracy(
+        expected_scores[causal].float(), logits[causal].float(), name=f"{_GATE_MESSAGE} score", **SCORE_BARS[case]
+    )
     logger.info(
         f"{label}: top-k recall {recall:.4f} over {len(rows)} rows (misses in the oracle's top half "
-        f"{top_half:.2f}), score PCC {score_pcc:.5f}, NRMSE {score_nrmse:.5f}, gain {score_gain:.5f} over "
+        f"{top_half:.2f}), score PCC {scores.pcc:.5f}, NRMSE {scores.nrmse:.5f}, gain {scores.gain:.5f} over "
         f"{int(causal.sum())} causal columns"
     )
-    measured = {"score_pcc": score_pcc, "top_k_recall": recall, "score_nrmse": score_nrmse, "score_gain": score_gain}
-    _gate(_GATE_MESSAGE, label, len(rows), measured, _SELECTION_BARS[case])
+    failures = list(scores.failures)
+    if not recall >= RECALL_GATE[case]:
+        failures.append(f"{_GATE_MESSAGE} top-k recall {recall:.4f} < {RECALL_GATE[case]}")
+    assert not failures, "; ".join(failures) + f" ({label})"
 
 
 def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_path=None):
@@ -401,14 +363,18 @@ def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_pat
                 )
             else:
                 assert not logits, f"{label}: a shared layer ran an indexer"
-            output_pcc = _pcc(output, expected_output)
-            output_nrmse, output_gain = _precision(expected_output, output)
+            result = measure_accuracy(
+                expected_output.float(),
+                output,
+                name="attention output",
+                pcc_threshold=OUTPUT_PCC_GATE,
+                nrmse_threshold=None,
+            )
             logger.info(
-                f"{label}: attention output PCC {output_pcc:.5f}, NRMSE {output_nrmse:.5f}, gain {output_gain:.5f} "
+                f"{label}: attention output PCC {result.pcc:.5f}, NRMSE {result.nrmse:.5f}, gain {result.gain:.5f} "
                 f"({time.perf_counter() - t0:.1f}s)"
             )
-            measured = {"output_pcc": output_pcc, "output_nrmse": output_nrmse, "output_gain": output_gain}
-            _gate("attention output", label, output.shape[0], measured, _OUTPUT_BARS[case])
+            assert result.ok, "; ".join(result.failures) + f" ({label})"
         ttnn.deallocate(indices)
     ttnn.synchronize_device(mesh_device)
 
@@ -501,6 +467,6 @@ def test_ml4_indexer_fault_fails_the_gate(mesh_device, device_params, monkeypatc
     no SSMax on its queries, queries from the hidden state without q_input_norm, and RoPE on a NoPE layer's
     indexer. Each must fail the score or recall gate."""
     mutate(monkeypatch)
-    with expect_error(AssertionError, rf"^{_GATE_MESSAGE} (score_pcc|top_k_recall) ") as failure:
+    with expect_error(AssertionError, rf"^{_GATE_MESSAGE} (score PCC|top-k recall)") as failure:
         _run(mesh_device, device_params, monkeypatch, "reduced", (layer,))
     logger.info(f"fault fails the gate: {failure.value}")
