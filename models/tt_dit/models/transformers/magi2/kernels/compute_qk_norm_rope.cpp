@@ -24,12 +24,11 @@
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/eltwise_unary/typecast.h"
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
-#include "api/compute/transpose_dest.h"
-#include "api/compute/copy_dest_rows.h"
-#include "api/compute/copy_dest_values.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/dataflow/circular_buffer.h"
+#include "fold_lanes.hpp"
+#include "work_split.hpp"
 
 namespace {
 constexpr uint32_t CB_X = get_compile_time_arg_val(0);
@@ -49,11 +48,6 @@ constexpr uint32_t D_ACC = 0, D_X = 1, D_T = 2;
 constexpr uint32_t TC_FP32 = static_cast<uint32_t>(DataFormat::Float32);
 constexpr uint32_t TC_BF16 = static_cast<uint32_t>(DataFormat::Float16_b);
 
-FORCE_INLINE void add_scratch() {
-    add_binary_tile_init();
-    add_binary_tile(D_ACC, D_T, D_ACC);
-}
-
 FORCE_INLINE void copy_from(uint32_t cb, uint32_t i, uint32_t d) {
     reconfig_data_format_srca(cb);
     copy_init(cb);
@@ -63,10 +57,7 @@ FORCE_INLINE void copy_from(uint32_t cb, uint32_t i, uint32_t d) {
 
 void kernel_main() {
     compute_kernel_hw_startup(CB_X, CB_OUT);
-    const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
-    constexpr uint32_t BASE = MHC_TOTAL / MHC_NCORES, REM = MHC_TOTAL % MHC_NCORES;
-    const uint32_t count = BASE + (core_i < REM ? 1 : 0);
-    const uint32_t start = core_i * BASE + (core_i < REM ? core_i : REM);
+    const auto [start, count] = core_work();
     CircularBuffer cbx(CB_X), cbcs(CB_CS), cbw(CB_W), cbrs(CB_RS), cbn(CB_N), cbnr(CB_NR), cbrot(CB_ROT), cbo(CB_OUT);
     cbw.wait_front(2 * DT);
     for (uint32_t ui = start; ui < start + count; ++ui) {
@@ -90,29 +81,7 @@ void kernel_main() {
                 addcmul_tile<DataFormat::Float32>(D_ACC, D_X, D_X, D_ACC, ONE);
             }
         }
-        transpose_dest_init<true, true>();
-        transpose_dest<true, true>(D_ACC);
-        copy_dest_values_init();
-        for (uint32_t band = 0; band < 4; ++band) {
-            copy_dest_rows(D_T, band, D_ACC, band + 4);  // rows 16-31 -> 0-15
-        }
-        add_scratch();
-        copy_dest_values_init();
-        copy_dest_rows(D_T, 0, D_ACC, 2);  // rows 8-15 -> 0-7
-        copy_dest_rows(D_T, 1, D_ACC, 3);
-        add_scratch();
-        copy_dest_values_init();
-        copy_dest_rows(D_T, 0, D_ACC, 1);  // rows 4-7 -> 0-3
-        add_scratch();
-        copy_dest_values_init();
-        copy_dest_row(D_T, 0, D_ACC, 2);  // rows 2-3 -> 0-1
-        copy_dest_row(D_T, 1, D_ACC, 3);
-        add_scratch();
-        copy_dest_values_init();
-        copy_dest_row(D_T, 0, D_ACC, 1);  // row 1 -> 0
-        add_scratch();
-        transpose_dest_init<true, true>();
-        transpose_dest<true, true>(D_ACC);
+        fold_lanes<D_ACC, D_T>();
         // ---- rs = rsqrt(ss / D + eps)
         binop_with_scalar_tile_init();
         mul_unary_tile(D_ACC, INV_BITS);

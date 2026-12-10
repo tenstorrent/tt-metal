@@ -12,6 +12,7 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "work_split.hpp"
 
 namespace {
 FORCE_INLINE uint32_t tile_word(uint32_t t, uint32_t c) {
@@ -46,7 +47,7 @@ void kernel_main() {
     constexpr uint32_t N_COMB = N * N;
     constexpr uint32_t N_COEF = N_COMB + N;
 
-    const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
+    const uint32_t core_i = core_index();
     const uint32_t q = core_i / J, j = core_i - (core_i / J) * J;
 
     const uint32_t x_page = get_local_cb_interface(cb_x).fifo_page_size;

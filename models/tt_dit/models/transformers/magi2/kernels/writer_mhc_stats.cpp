@@ -9,6 +9,7 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "work_split.hpp"
 
 void kernel_main() {
     const uint32_t out_addr = get_common_arg_val<uint32_t>(0);
@@ -20,7 +21,7 @@ void kernel_main() {
     constexpr auto out_args = TensorAccessorArgs<5>();
     constexpr uint32_t U = 1 + WT;
 
-    const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
+    const uint32_t core_i = core_index();
     const uint32_t q = core_i / J, j = core_i - (core_i / J) * J;
     const uint32_t page = get_local_cb_interface(cb_out).fifo_page_size;
     const auto s_out = TensorAccessor(out_args, out_addr);

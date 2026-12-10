@@ -16,6 +16,7 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "work_split.hpp"
 
 namespace {
 FORCE_INLINE uint32_t tile_word(uint32_t t, uint32_t c) {
@@ -30,13 +31,7 @@ void kernel_main() {
     const uint32_t y_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t comb_addr = get_common_arg_val<uint32_t>(2);
     const uint32_t post_addr = get_common_arg_val<uint32_t>(3);
-#ifndef MHC_CORE_OFF
-#define MHC_CORE_OFF 0
-#endif
-    const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y() - MHC_CORE_OFF;
-    constexpr uint32_t BASE = MHC_TOTAL / MHC_NCORES, REM = MHC_TOTAL % MHC_NCORES;
-    const uint32_t num_pos = BASE + (core_i < REM ? 1 : 0);
-    const uint32_t start_pos = core_i * BASE + (core_i < REM ? core_i : REM);
+    const auto [start_pos, num_pos] = core_work();
 
     constexpr uint32_t cb_x = get_compile_time_arg_val(0);
     constexpr uint32_t cb_y = get_compile_time_arg_val(1);

@@ -23,6 +23,7 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/dataflow/circular_buffer.h"
+#include "work_split.hpp"
 
 namespace {
 
@@ -81,7 +82,7 @@ FORCE_INLINE void output_o(uint32_t o) {
 
 void kernel_main() {
     compute_kernel_hw_startup(CB_X, CB_COL, CB_OUT);
-    const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
+    const uint32_t core_i = core_index();
     const uint32_t j = core_i - (core_i / J) * J;
 
     CircularBuffer cbx(CB_X), cby(CB_Y), cbcol(CB_COL), cbphi(CB_PHI), cbsn(CB_SN), cbo(CB_OUT), cbp(CB_PART),

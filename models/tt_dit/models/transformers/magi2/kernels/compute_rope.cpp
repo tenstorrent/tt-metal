@@ -18,6 +18,7 @@
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/dataflow/circular_buffer.h"
+#include "work_split.hpp"
 
 namespace {
 constexpr uint32_t CB_IN = get_compile_time_arg_val(0);
@@ -45,8 +46,7 @@ FORCE_INLINE void rope_tile() {
 
 void kernel_main() {
     compute_kernel_hw_startup(CB_IN, CB_OUT);
-    const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
-    const uint32_t num_pos = MHC_TOTAL / MHC_NCORES + (core_i < MHC_TOTAL % MHC_NCORES ? 1 : 0);
+    const uint32_t num_pos = core_work().count;
     CircularBuffer cbi(CB_IN), cbo(CB_OUT);
     for (uint32_t p = 0; p < num_pos; ++p) {
         cbi.wait_front(4);

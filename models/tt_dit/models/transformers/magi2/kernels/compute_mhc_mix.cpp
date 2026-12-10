@@ -23,8 +23,39 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/dataflow/circular_buffer.h"
+#include "work_split.hpp"
+
 #if MHC_MODE == 4
-#include "mhc_pre_mix_sfpu.hpp"
+// MHC_MODE 4: the pre mix of one column tile in one SFPI pass:
+//   out = ((c_0 x_0 + c_1 x_1) + c_2 x_2) + c_3 x_3      (per token = per tile row, fp32; mode 0's order)
+// Products of bf16 values are exact in fp32, so each acc + c x rounds once as in mode 0. The coefficients come from
+// one compact tile (column c holds coefficient 2 (c / 16) + c % 2 of each row).
+// DST (fp32, full sync): 0..3 = x_0..3 (out -> slot 0), 4 = the compact tile.
+#ifdef TRISC_MATH
+#include "sfpi.h"
+
+namespace ckernel::sfpu {
+
+inline void mhc_pre_mix_sfpu() {
+    constexpr int PT = 32;
+    constexpr int X0 = 0, X1 = PT, X2 = 2 * PT, X3 = 3 * PT, C = 4 * PT;
+#pragma GCC unroll 1
+    for (int g = 0; g < 8; g++) {
+        const int base = 16 * (g >> 2) + 2 * (g & 3);
+#pragma GCC unroll 4
+        for (int s = 0; s < 4; s++) {
+            const int p = base + 8 * (s >> 1) + (s & 1);
+            sfpi::vFloat acc = sfpi::dst_reg[X0 + p] * sfpi::dst_reg[C + base];
+            acc = acc + sfpi::dst_reg[X1 + p] * sfpi::dst_reg[C + base + 1];
+            acc = acc + sfpi::dst_reg[X2 + p] * sfpi::dst_reg[C + base + 8];
+            acc = acc + sfpi::dst_reg[X3 + p] * sfpi::dst_reg[C + base + 9];
+            sfpi::dst_reg[X0 + p] = acc;
+        }
+    }
+}
+
+}  // namespace ckernel::sfpu
+#endif  // TRISC_MATH
 #endif
 
 namespace {
@@ -74,7 +105,7 @@ FORCE_INLINE void output_o(uint32_t o) {
 }
 #elif MHC_MODE == 4
 // The 4-stream pre mix (one output, no y): the 4 stream tiles and the row-tile's compact coefficient tile in dest
-// (full sync, 8 slots), one SFPI pass (mhc_pre_mix_sfpu.hpp, mode 0's order), mode 0's typecast
+// (full sync, 8 slots), one SFPI pass (mhc_pre_mix_sfpu, mode 0's order), mode 0's typecast
 static_assert(N == 4 && N_OUT == 1 && !HAS_Y, "MHC_MODE 4: the 4-stream pre mix only");
 FORCE_INLINE void output_o(uint32_t) {
     copy_init(CB_X);
@@ -93,14 +124,7 @@ FORCE_INLINE void output_o(uint32_t) {
 
 void kernel_main() {
     compute_kernel_hw_startup(CB_X, CB_OUT);
-    // this core's positions: the column-major deal of MHC_TOTAL over MHC_NCORES cores (defines; no runtime args)
-#ifndef MHC_CORE_OFF
-#define MHC_CORE_OFF 0
-#endif
-    const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y() - MHC_CORE_OFF;
-    constexpr uint32_t BASE = MHC_TOTAL / MHC_NCORES, REM = MHC_TOTAL % MHC_NCORES;
-    const uint32_t num_pos = BASE + (core_i < REM ? 1 : 0);
-    const uint32_t start_pos = core_i * BASE + (core_i < REM ? core_i : REM);
+    const auto [start_pos, num_pos] = core_work();
 
     CircularBuffer cbx(CB_X), cby(CB_Y), cbcol(CB_COL), cbb(CB_BCAST), cbo(CB_OUT);
 

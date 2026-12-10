@@ -24,6 +24,7 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/dataflow/circular_buffer.h"
+#include "work_split.hpp"
 
 namespace {
 constexpr uint32_t CB_A = get_compile_time_arg_val(0);
@@ -35,8 +36,7 @@ constexpr uint32_t TC_BF16 = static_cast<uint32_t>(DataFormat::Float16_b);
 
 void kernel_main() {
     compute_kernel_hw_startup(CB_A, CB_OUT);
-    const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
-    const uint32_t num_pos = MHC_TOTAL / MHC_NCORES + (core_i < MHC_TOTAL % MHC_NCORES ? 1 : 0);
+    const uint32_t num_pos = core_work().count;
     CircularBuffer cba(CB_A), cbb(CB_B), cbo(CB_OUT);
     for (uint32_t p = 0; p < num_pos; ++p) {
         cba.wait_front(1);
