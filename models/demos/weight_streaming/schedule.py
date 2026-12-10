@@ -246,10 +246,18 @@ KIND_OWN, KIND_D0, KIND_D1 = 1, 2, 3  # (an occupant's kind in the slot tables: 
 
 def lanes(shape, sc: StreamConfig):
     """Lane g: (cycle as a list of mesh coordinates, link index); direction 0 follows the list, 1 goes back. One-way
-    lanes: each (cycle, link) twice, the second on the reversed cycle."""
+    lanes: each (cycle, link) twice, the second on the reversed cycle. sc.subcycles: (the list of sub-cycles, link
+    index) - every sub-cycle carries the lane, lane_cycles() lists them."""
     R, Cn = shape
     every = sorted((r, c) for r in range(R) for c in range(Cn))
     rev = lambda c: [c[0]] + c[1:][::-1]  # (the same cycle the other way round)
+    if sc.subcycles:
+        subs = [list(c) for c in sc.cycles]
+        assert sorted(x for c in subs for x in c) == every, "the sub-cycles cover every chip once"
+        assert len({len(c) for c in subs}) == 1, "sub-cycles of one length"
+        if sc.oneway:
+            return [(s, link) for link in range(sc.NL) for s in (subs, [rev(c) for c in subs])]
+        return [(subs, link) for link in range(sc.NL)]
     cycles = [list(c) for c in (sc.cycles or [snake(shape)])]
     out = []
     for cyc in cycles:
@@ -260,8 +268,8 @@ def lanes(shape, sc: StreamConfig):
 
 
 def lane_cycles(lane):
-    """The cycles of a lane (one)."""
-    return [lane[0]]
+    """The cycles of a lane: one, or its sub-cycles."""
+    return lane[0] if isinstance(lane[0][0], list) else [lane[0]]
 
 
 def slot_packets(cfg: GroupConfig, sc: StreamConfig):

@@ -54,7 +54,7 @@ from models.demos.weight_streaming.common import (
     stamps_tensor,
 )
 from models.demos.weight_streaming.config import FK_BK, NCOL, NR, NW, OWN_ROWS, PAYLOAD, GroupConfig, StreamConfig
-from models.demos.weight_streaming.schedule import lanes
+from models.demos.weight_streaming.schedule import lanes, lane_cycles
 from models.demos.weight_streaming.weights import chunk_base
 
 fabric_mux = ttnn.experimental.fabric_mux
@@ -134,8 +134,8 @@ def place_lanes(mx, ex):
 
 def lane_neighbours(ln, g, rc):
     """Lane g's next chip from rc in direction 0, direction 1 (ln: schedule.lanes)."""
-    cyc = [tuple(v) for v in ln[g][0]]
-    i = cyc.index(rc)
+    cyc = next([tuple(v) for v in c] for c in lane_cycles(ln[g]) if tuple(rc) in [tuple(v) for v in c])
+    i = cyc.index(tuple(rc))
     return cyc[(i + 1) % len(cyc)], cyc[(i - 1) % len(cyc)]
 
 
@@ -188,7 +188,7 @@ def build_stream(
     assert GC == NR * NCOL and cfg.PAIRS == OWN_ROWS * NCOL and cfg.KT == 120 and cfg.HT == 120
     ln = lanes((R, Cn), sc)
     nofab = R * Cn == 1  # (config.chip_stream: every expert the chip's own, nothing forwarded, no muxes)
-    assert nofab or len(ln[0][0]) >= 3, "lanes need cycles of 3+ chips"
+    assert nofab or len(lane_cycles(ln[0])[0]) >= 3, "lanes need cycles of 3+ chips"
     # (one-way lanes: group g's packets on its own mux (direction 0), its credits on header-only channels of its
     # partner g ^ 1's mux - the partner's direction 0 is g's direction 1; one mux a group)
     oneway = sc.oneway
@@ -244,6 +244,7 @@ def build_stream(
     # each mux also has GC header-only channels, the partner lane's credits
     mux_buf = 0 if nofab else fabric_mux.channel_buffer_size_bytes(mesh)
     reader_defs = ([("STREAM_NOFAB", "1")] if nofab else FABRIC_DEFINES) + [("STREAM_FENCE_ROW", str(fence_row))]
+    reader_defs += [("STREAM_OSIDE", str(sc.oside))] if sc.oside else []
     # WS_PROF=1: every kernel charges its cycles to what it does / waits on, into stamp words 64 .. (stream_profile)
     prof_defs = [("STREAM_PROF", str(st.buffer_address()))] if os.environ.get("WS_PROF") == "1" else []
     # WS_ABL=<bits> (scratch ablation, timing only - wrong outputs): 1 down rows packed plain (no untilize), 2 no down
@@ -515,7 +516,7 @@ def build_stream_fk(
     BK, XB = FK_BK, cfg.KT // FK_BK
     ln = lanes((R, Cn), sc)
     nofab = R * Cn == 1
-    assert nofab or len(ln[0][0]) >= 3, "lanes need cycles of 3+ chips"
+    assert nofab or len(lane_cycles(ln[0])[0]) >= 3, "lanes need cycles of 3+ chips"
     oneway = sc.oneway
     nmux = 1 if oneway else 2
     rects = [group_cores(sc, q) for q in range(G)]
@@ -562,6 +563,7 @@ def build_stream_fk(
 
     mux_buf = 0 if nofab else fabric_mux.channel_buffer_size_bytes(mesh)
     reader_defs = ([("STREAM_NOFAB", "1")] if nofab else FABRIC_DEFINES) + [("STREAM_FENCE_ROW", str(fence_row))]
+    reader_defs += [("STREAM_OSIDE", str(sc.oside))] if sc.oside else []
     prof_defs = [("STREAM_PROF", str(st.buffer_address()))] if os.environ.get("WS_PROF") == "1" else []
     if os.environ.get("WS_ROWTS") in ("1", "start", "mid", "end"):
         at = {"start": 0, "1": 1, "mid": 1, "end": 2}[os.environ["WS_ROWTS"]]
