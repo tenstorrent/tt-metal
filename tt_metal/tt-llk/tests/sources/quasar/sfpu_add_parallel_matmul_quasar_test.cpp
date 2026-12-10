@@ -179,8 +179,8 @@ using namespace ckernel::sfpu;
 // The add op with SRCS_FORCED_AHEAD_NOPS SFPNOPs before each load phase, so the production SfpuSrcsOpBase<Op, 2>::run is
 // the code under test: it issues the in0 unpack of slice g+2 first, and that SrcS write meets the bank slice g still
 // holds while the SFPU thread waits in the NOPs. A wrong result means the write did not hold. Layouts without a split
-// release (calculate()) run unchanged.
-template <typename AddOp>
+// release (calculate()) run unchanged. With THREE_PAIRS the op runs the three-pair order whatever its own trait says.
+template <typename AddOp, bool THREE_PAIRS = false>
 struct ForcedAheadAddOp : SfpuSrcsOpBase<ForcedAheadAddOp<AddOp>, 2>
 {
     using Layout                           = typename AddOp::Layout;
@@ -191,7 +191,7 @@ struct ForcedAheadAddOp : SfpuSrcsOpBase<ForcedAheadAddOp<AddOp>, 2>
     {
         if constexpr (AddOp::split_release)
         {
-            return AddOp::unpack_pair_ahead;
+            return THREE_PAIRS || AddOp::unpack_pair_ahead;
         }
         else
         {
@@ -223,6 +223,27 @@ struct ForcedAheadAddOp : SfpuSrcsOpBase<ForcedAheadAddOp<AddOp>, 2>
         AddOp::calculate();
     }
 };
+
+#ifdef SRCS_TTI_THREE_PAIRS
+// The raw TTI add of the layout an SfpuSrcsOp of the float add is on, whatever impl the dispatcher picked.
+template <typename Op>
+struct TtiAddOf
+{
+    using type = Op;
+};
+
+template <sfpi::DataLayout LAYOUT, SfpuImpl IMPL>
+struct TtiAddOf<SfpuSrcsOp<AddFloatMath<false>, LAYOUT, IMPL>>
+{
+    using type = SfpuSrcsOp<AddFloatMath<false>, LAYOUT, SfpuImpl::Tti>;
+};
+
+template <typename Op>
+using ForcedAheadRunOp = ForcedAheadAddOp<typename TtiAddOf<Op>::type, true>;
+#else
+template <typename Op>
+using ForcedAheadRunOp = ForcedAheadAddOp<Op>;
+#endif
 #endif
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -274,7 +295,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
                     {
 #ifdef SRCS_FORCED_AHEAD_NOPS
-                        ForcedAheadAddOp<decltype(op)>::run(num_tiles);
+                        ForcedAheadRunOp<decltype(op)>::run(num_tiles);
 #else
                         decltype(op)::run(num_tiles);
 #endif
