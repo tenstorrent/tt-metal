@@ -1,0 +1,40 @@
+RESULT of task 1677 (read 19:20 EST 2026-12-09; rule: RULE-1677.txt, written 18:50 EST before the job, not changed)
+
+Job: ONE device job, tag t1677-a1, yyz2-d30u08 (FastH3 lane, 32 chips, mesh 4x8), 19:09:42-19:13:01 EST 12-09, rc 0, 3 clips in
+  202 s, device closed by the test's own teardown ("Closing devices in cluster completed" at 19:12:57 EST). Author's tree
+  pshah/hyperflow-flash 4bf18ea1f153 on its build of main 87a83b29395d (task 1672's, read as built), its own defaults.
+  Flash first + last, hedgehog ex4 pictures fitted to 768x1344, 243 frames, 6 forwards. No warm-up clip.
+
+Twin (seed 49): final latent a00b0c79c6806bef (wanted a00b0c79), kept_min 0.673 (wanted 0.62..0.72), start noise cf778d647fa349fc
+  (same as task 1668's). PASSES: the rows of 52 and 51 count.
+
+Rows (raw export of the lossless frames, bgkept.py; cut at kept_min <= 0.5):
+  seed  kept_25  kept_50  kept_75  kept_100  kept_min  author's branch     final latent        noise (video)       same noise as 1668
+  49    0.676    0.680    0.673    0.991     0.673     keeps the scene     a00b0c79c6806bef    cf778d647fa349fc    yes
+  52    0.247    0.276    0.172    0.992     0.172     LEAVES the scene    08f4ce413cddf05c    351817de8565625e    yes
+  51    0.322    0.313    0.313    0.991     0.313     LEAVES the scene    ae29a2a3d20d64ed    24acbbc838f94914    yes
+
+Beside (task 1668's rows, nothing new taken):
+  ours as served (S):               49 0.139 CUT    52 0.032 CUT   51 0.571 keeps   (2 of 12 seeds cut: 49, 52)
+  ours with his two settings (X):   49 0.673 keeps  52 0.183 CUT   51 0.314 CUT     (2 of 12 seeds cut: 51, 52)
+  The author's branch gives X's final latent on all three seeds (a00b0c79c6806bef, 08f4ce413cddf05c, ae29a2a3d20d64ed): on these
+  seeds it is the same clip as X up to decode and export (kept_min 0.673 / 0.172 / 0.313 against X's 0.673 / 0.183 / 0.314).
+  Count: the author's branch cuts on 2 of the 3 seeds run. For 12 seeds its count is 2 of 12 (51, 52) only by inference from
+  X: the other nine seeds were not run on the branch.
+
+Verdict by the rule: seed 52 cuts on the branch, so that cut is not our port's alone. Not known: whether the model's official
+  code on CPU cuts on 52, 51 or 49 (no CPU reference of this cell exists; sized at about 14 h a clip on yyz2-c21u08, not started).
+
+By eye (still sheets post/pairs/s52-sheet.png, s51-sheet.png; frames 0, 25 %, 50 %, 75 %, last):
+  seed 52: both sides cut to another shot between the anchors (a rabbit behind a green hose reel, the hedgehog small at the left,
+    a new sign); both return to the last picture at the end. The author's branch and ours look alike.
+  seed 51: the author's branch cuts to a wider shot (two rabbits, a hose reel, the hedgehog small); ours as served keeps the sign
+    and the shelf behind but puts a large hose and rabbits in front of the hedgehog. Neither is a clean clip.
+
+Background (task 1668's rows, quoted, none new): seed 51 ratio_own 1.379 (swim S 0.345, X 0.475, MISS); seed 52 ratio_own 0.964
+  (swim S 0.819, X 0.789, pass, read against a cut clip). No VBench and no speed was taken: nothing lands here.
+
+Files: clips and records /home/smarton/fasth3/data/t1677/out/fl1677a/ (json, mp4, frames/*.yuv), raw exports and kept rows
+  /home/smarton/fasth3/data/t1677/post/{clips,kept}/, job log /home/smarton/fasth3/data/t1677/chain/lane-jobs/t1677-a1/flash.log,
+  pairs /home/smarton/fasth3/private/flash/firstlast-rung-shapes/sweep1668/t1677/s52-author-vs-served.mp4 and
+  s51-author-vs-served.mp4 (author left, ours as served right, 1280x1156, 243 frames).

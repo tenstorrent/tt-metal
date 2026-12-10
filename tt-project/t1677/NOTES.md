@@ -83,3 +83,11 @@ yyz2-c28u02 (task 1446, `tt-project/t1446/NOTES.md` lines 96-97). Three clips (4
   read and a verdict). It is dropped: at the wake run `tt-project/t1677/onpass1677.sh` by hand (pairs of 52 and 51), then
   read `/home/smarton/fasth3/data/t1677/post/pairs/pairs.log` and the still sheets. Wait check unchanged (the rc file of
   chain1677b under run 6436).
+
+- 19:09-19:13 EST: the job ran (tag t1677-a1, rc 0, 3 clips in 202 s, device closed). 19:15 EST chain ended: fetched and measured.
+- 19:20 EST (wake, run 6445): read. Twin passes (latent a00b0c79c6806bef, kept_min 0.673, same noise). Seed 52 kept_min 0.172
+  LEAVES, seed 51 0.313 LEAVES; both final latents equal ours with the author's two settings. Rows and verdict:
+  `RESULT-1677.txt`. Pairs made with `onpass1677.sh` (s52, s51 in `.../sweep1668/t1677/`, README.txt beside them); still
+  sheets read. The driver copy is gone from task 1672's tree (checked over ssh); my lane files stay under ledger 8784 (3 days).
+
+## State: FINISHED (19:25 EST 12-09). Nothing runs; no next step. A tenth task of this line needs a new written go.
