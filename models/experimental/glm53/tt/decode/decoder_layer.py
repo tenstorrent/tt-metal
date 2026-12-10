@@ -26,7 +26,7 @@ from models.experimental.glm53.tt.common import (
     row_tile_mem,
     to_row,
 )
-from models.experimental.glm53.tt.decode.attention import DecodeStep, GLM53MLADecode, IndexerState
+from models.experimental.glm53.tt.decode.attention import DecodeStep, GLM53MLADecode, IndexerState, VerifyStep
 from models.experimental.glm53.tt.decode.mlp import GLM53MLP
 from models.experimental.glm53.tt.decode.moe import GLM53MoE
 
@@ -42,6 +42,7 @@ class GLM53DecoderLayer:
         *,
         max_seq: int,
         indexer_source: Optional["GLM53DecoderLayer | IndexerState"] = None,
+        verify: bool = False,
     ):
         self.ctx, self.cfg, self.layer_idx = ctx, cfg, layer_idx
         assert (indexer_source is None) == cfg.owns_indexer(layer_idx), (
@@ -63,6 +64,7 @@ class GLM53DecoderLayer:
             load,
             max_seq=max_seq,
             indexer_source=getattr(indexer_source, "attn", indexer_source),  # a layer's attention, or a mirror
+            verify=verify,
         )
         self.is_moe = cfg.is_moe(layer_idx)
         if self.is_moe:
@@ -94,6 +96,36 @@ class GLM53DecoderLayer:
         else:  # the DRAM-sharded gate_up's activation spec, in place
             m = row_norm(x, self.post_norm, self.eps, residual=r1, memory_config=row_tile_mem(ctx, d), layout=TL)
         return x, row_all_reduce(ctx, self.mlp.decode_partial(m))
+
+    def forward_verify(
+        self, x: ttnn.Tensor, pending: Optional[ttnn.Tensor], step: VerifyStep
+    ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """``forward_row`` for an MTP verify step's T token rows: ``x`` the residual stream [1, 1, T, D] in [T, 32]
+        tiles (:func:`~..common.verify_mem`), ``pending`` as there. Every op writes the layout its consumer reads:
+
+        * input norm (``x += pending``) -> TILE DRAM, qkv_decode's x;
+        * attention verify -> all-reduced in ``x``'s layout (o_proj's weight cores), the post norm's fused residual;
+        * post norm -> the dense MLP's gate / up activation cores, or TILE DRAM for the MoE;
+        * MLP / MoE -> this chip's partial in ``x``'s layout -> all-reduce, left pending."""
+        ctx, t = self.ctx, step.tokens
+        a = row_norm(x, self.input_norm, self.eps, residual=pending, layout=TL)
+        r1 = self.attn.forward_verify(a, step)
+        ttnn.deallocate(a)
+        if self.is_moe:
+            m = row_norm(x, self.post_norm, self.eps, residual=r1, layout=TL)
+            part = self.mlp.decode_rows(m, x.memory_config())
+        else:
+            m = row_norm(x, self.post_norm, self.eps, residual=r1, memory_config=self.mlp.rows_a_mem(t), layout=TL)
+            part = self.mlp.decode_rows(m)
+        ttnn.deallocate(m)
+        ttnn.deallocate(r1)
+        if ctx.tp == 1:
+            return x, part
+        out = ttnn.experimental.deepseek.width_sharded_all_reduce(
+            part, cluster_axis=ctx.axis, num_links=1, topology=ttnn.Topology.Linear
+        )
+        ttnn.deallocate(part)
+        return x, out
 
     def forward(self, x: ttnn.Tensor, step: DecodeStep) -> ttnn.Tensor:
         """x [1, 1, 32, D] TILE (row 0 the token) -> the layer's output, same layout (``forward_row`` on its row)."""

@@ -35,7 +35,9 @@
 //   13: gate_in_dram   14: piece_tiles    15: gate tile bytes
 //   16: sem_input (bumped by {1,0}'s broadcast of the row into cb_rin, which is then cb_input; unused
 //       with INPUT_REPLICATED)
-//   17+: TensorAccessorArgs(bias), then TensorAccessorArgs(gate)
+//   17: rows (token rows, 1 or 2: the tiles are (rows x 32), every row scored, ranked and top-k'd on its own --
+//       row b's candidates go to triplets [b * top_k, (b + 1) * top_k) of the slot)
+//   18+: TensorAccessorArgs(bias), then TensorAccessorArgs(gate)
 //
 // Runtime args:
 //   0: bias address   1: gate address   2: n_tiles   3: slot (this core's index, also its first tile column)
@@ -69,7 +71,10 @@ void kernel_main() {
     constexpr uint32_t piece_tiles = get_compile_time_arg_val(14);
     constexpr uint32_t gate_tile_bytes = get_compile_time_arg_val(15);
     constexpr uint32_t sem_input_id = get_compile_time_arg_val(16);
-    constexpr auto bias_args = TensorAccessorArgs<17>();
+    constexpr uint32_t rows = get_compile_time_arg_val(17);
+    constexpr auto bias_args = TensorAccessorArgs<18>();
+    // A (rows x 32) tile: face 0 is rows x 16 (columns 0..15), then face 1 (columns 16..31).
+    constexpr uint32_t kTileVals = rows * 32u;
     constexpr auto gate_args = TensorAccessorArgs<bias_args.next_compile_time_args_offset()>();
 
     const uint32_t n_tiles = get_arg_val<uint32_t>(2);
@@ -91,10 +96,16 @@ void kernel_main() {
         const uint32_t bias_addr = get_arg_val<uint32_t>(0);
         const uint32_t gate_addr = get_arg_val<uint32_t>(1);
 #endif
-        // The bias read does not depend on the row, so it goes out before the wait for it.
+        // The bias read does not depend on the row, so it goes out before the wait for it. With several rows the
+        // row lands at the end of cb_rbias and is spread into (rows x 32) tiles below (the bias in every row).
+        constexpr uint32_t kBiasRowOffset = bias_tiles * (rows - 1u) * 64u;
         cb_rbias.reserve_back(bias_tiles);
         noc.async_read(
-            TensorAccessor(bias_args, bias_addr), cb_rbias, bias_page_bytes, {.page_id = 0}, {.offset_bytes = 0});
+            TensorAccessor(bias_args, bias_addr),
+            cb_rbias,
+            bias_page_bytes,
+            {.page_id = 0},
+            {.offset_bytes = kBiasRowOffset});
 
 #if !defined(INPUT_REPLICATED)
         Semaphore<>(sem_input_id).wait(1);
@@ -105,6 +116,27 @@ void kernel_main() {
         cb_rin.push_back(k_tiles);
 
         noc.async_read_barrier();
+        if constexpr (rows > 1u) {
+            // Tile t's 32 values (two 16-value halves, 64 B at kBiasRowOffset + t * 64) -> every row of its faces.
+            // Front to back: tile t's output ends at or before tile t + 1's input, and its own input is held in
+            // registers first (the last tile's overlaps its output).
+            const uint32_t base = cb_rbias.get_write_ptr();
+            for (uint32_t t = 0; t < bias_tiles; ++t) {
+                uint32_t v[16];
+                CoreLocalMem<volatile uint32_t> src(base + kBiasRowOffset + t * 64u);
+                for (uint32_t i = 0; i < 16u; ++i) {
+                    v[i] = src[i];
+                }
+                CoreLocalMem<volatile uint32_t> dst(base + t * rows * 64u);
+                for (uint32_t face = 0; face < 2u; ++face) {
+                    for (uint32_t r = 0; r < rows; ++r) {
+                        for (uint32_t i = 0; i < 8u; ++i) {
+                            dst[(face * rows + r) * 8u + i] = v[face * 8u + i];
+                        }
+                    }
+                }
+            }
+        }
         cb_rbias.push_back(bias_tiles);
 
         cb_rw.reserve_back(n_tiles * k_tiles);
@@ -142,8 +174,9 @@ void kernel_main() {
             cb_rw.push_back(n_tiles * k_tiles);
         }
 
-        // cb_rout: n_tiles bf16 1x32 score tiles, then their n_tiles ranking tiles. A 1x32 tile is its 32
-        // values in column order, so local expert i's score is half-word i and its ranking n_tiles*32 + i.
+        // cb_rout: n_tiles bf16 (rows x 32) score tiles, then their n_tiles ranking tiles. A 1x32 tile is its 32
+        // values in column order, so local expert i's score is half-word i and its ranking n_tiles*32 + i; with
+        // several rows, row b of column c of a tile is at b * 16 + c (c < 16) or rows * 16 + b * 16 + c - 16.
         // A bf16 is the top half of the fp32 it widens to.
         cb_rout.wait_front(2u * n_tiles);
 #ifdef FE_ROUTER_FP32_OUT
@@ -160,30 +193,38 @@ void kernel_main() {
             // The same sorted running list as the leader's ranking scan, on fp32 order keys: a value enters
             // only if it beats the k-th best (strict >), after any equal ones already held. Local experts
             // run in ascending global id (column slot + n * col_stride), so equal values keep the lower id.
-            uint32_t best_key[top_k];
-            uint32_t best_idx[top_k];
             const uint32_t n_experts = n_tiles * 32u;
-            for (uint32_t i = 0; i < n_experts; ++i) {
-                const uint32_t key = f32_order_key(as_f32(static_cast<uint32_t>(vals[n_experts + i])));
-                if (i < top_k || key > best_key[top_k - 1u]) {
-                    uint32_t p = 0;
-                    while (p < i && p + 1u < top_k && best_key[p] >= key) {
-                        ++p;
+            const uint32_t rank_base = n_tiles * kTileVals;
+            // local expert i of row b -> its value index in a run of (rows x 32) tiles
+            auto at = [](uint32_t b, uint32_t i) {
+                const uint32_t c = i & 31u;
+                return (i >> 5) * kTileVals + (c < 16u ? b * 16u + c : rows * 16u + b * 16u + c - 16u);
+            };
+            for (uint32_t b = 0; b < rows; ++b) {
+                uint32_t best_key[top_k];
+                uint32_t best_idx[top_k];
+                for (uint32_t i = 0; i < n_experts; ++i) {
+                    const uint32_t key = f32_order_key(as_f32(static_cast<uint32_t>(vals[rank_base + at(b, i)])));
+                    if (i < top_k || key > best_key[top_k - 1u]) {
+                        uint32_t p = 0;
+                        while (p < i && p + 1u < top_k && best_key[p] >= key) {
+                            ++p;
+                        }
+                        for (uint32_t j = (i < top_k ? i : top_k - 1u); j > p; --j) {
+                            best_key[j] = best_key[j - 1u];
+                            best_idx[j] = best_idx[j - 1u];
+                        }
+                        best_key[p] = key;
+                        best_idx[p] = i;
                     }
-                    for (uint32_t j = (i < top_k ? i : top_k - 1u); j > p; --j) {
-                        best_key[j] = best_key[j - 1u];
-                        best_idx[j] = best_idx[j - 1u];
-                    }
-                    best_key[p] = key;
-                    best_idx[p] = i;
                 }
-            }
-            CoreLocalMem<volatile uint32_t> cand(slot_l1);
-            for (uint32_t j = 0; j < top_k; ++j) {
-                const uint32_t i = best_idx[j];
-                cand[3u * j] = best_key[j];
-                cand[3u * j + 1u] = (slot + (i >> 5) * col_stride) * 32u + (i & 31u);
-                cand[3u * j + 2u] = as_f32(static_cast<uint32_t>(vals[i]));
+                CoreLocalMem<volatile uint32_t> cand(slot_l1 + b * top_k * 12u);
+                for (uint32_t j = 0; j < top_k; ++j) {
+                    const uint32_t i = best_idx[j];
+                    cand[3u * j] = best_key[j];
+                    cand[3u * j + 1u] = (slot + (i >> 5) * col_stride) * 32u + (i & 31u);
+                    cand[3u * j + 2u] = as_f32(static_cast<uint32_t>(vals[at(b, i)]));
+                }
             }
         }
         cb_rout.pop_front(2u * n_tiles);

@@ -26,6 +26,10 @@ constexpr uint32_t kCbOut = tt::CBIndex::c_6;
 constexpr uint32_t kCbGammaRaw = tt::CBIndex::c_7;
 constexpr uint32_t kCbIn = tt::CBIndex::c_8;
 constexpr uint32_t kCbTileOut = tt::CBIndex::c_9;
+// the row-block mode's fused residual add (c_10 is its ones tile)
+constexpr uint32_t kCbRowRes = tt::CBIndex::c_11;  // the residual shard (aliased)
+constexpr uint32_t kCbRowH = tt::CBIndex::c_12;    // x + residual, what is normed
+constexpr uint32_t kCbRowHw = tt::CBIndex::c_13;   // x + residual, stored back into x by the writer
 
 constexpr char kReaderKernelPath[] =
     "ttnn/cpp/ttnn/operations/experimental/deepseek/sharded_rmsnorm/device/kernels/dataflow/"
@@ -100,6 +104,13 @@ ShardedRmsNormProgramFactory::cached_program_t create_rows(
         };
 
     const CBHandle cb_x_handle = make_cb(kCbX, w_tiles, bf16, block_tile, input.buffer());
+    const bool has_residual = tensor_args.residual.has_value();
+    CBHandle cb_res_handle = 0;
+    if (has_residual) {
+        cb_res_handle = make_cb(kCbRowRes, w_tiles, bf16, block_tile, tensor_args.residual->buffer());
+        make_cb(kCbRowH, w_tiles, bf16, block_tile, nullptr);
+        make_cb(kCbRowHw, w_tiles, bf16, block_tile, nullptr);
+    }
     make_cb(kCbGamma, w_tiles, bf16, block_tile, nullptr);
     if (!gamma_replicated) {
         make_cb(kCbGammaRaw, 2 * w_tiles, bf16, row_tile, nullptr);
@@ -141,6 +152,8 @@ ShardedRmsNormProgramFactory::cached_program_t create_rows(
         w_tiles,
         h,
         gamma_replicated ? 1u : 0u,
+        has_residual ? 1u : 0u,
+        kCbRowRes,
     };
     TensorAccessorArgs(weight.buffer()).append_to(reader_ct_args);
 
@@ -168,6 +181,9 @@ ShardedRmsNormProgramFactory::cached_program_t create_rows(
         h,
         out_rows,
         kCbTileOut,
+        has_residual ? 1u : 0u,
+        kCbRowHw,
+        kCbX,
     };
     TensorAccessorArgs(output_is_sharded ? static_cast<const Buffer*>(nullptr) : output.buffer())
         .append_to(writer_ct_args);
@@ -187,6 +203,10 @@ ShardedRmsNormProgramFactory::cached_program_t create_rows(
         num_cores,
         inv_d_bits,
         eps_bits,
+        has_residual ? 1u : 0u,
+        kCbRowRes,
+        kCbRowH,
+        kCbRowHw,
     };
 
     const KernelHandle reader_kernel_id =
@@ -235,7 +255,9 @@ ShardedRmsNormProgramFactory::cached_program_t create_rows(
          .input_is_rm = true,
          .output_is_sharded = output_is_sharded,
          .output_is_rm = true,
-         .cores = std::move(cores)}};
+         .cores = std::move(cores),
+         .cb_res = cb_res_handle,
+         .has_residual = has_residual}};
 }
 
 }  // namespace
@@ -679,6 +701,9 @@ void ShardedRmsNormProgramFactory::override_runtime_arguments(
     for (const auto& core : shared.cores) {
         reader_args_by_core[core.x][core.y][0] = weight_addr;
         writer_args_by_core[core.x][core.y][0] = out_addr;
+    }
+    if (row_block_height(tensor_args.input_tensor) > 0 && shared.has_residual) {
+        UpdateDynamicCircularBufferAddress(program, shared.cb_res, *tensor_args.residual->buffer());
     }
     if (tensor_args.input_tensor.device()->arch() == tt::ARCH::WORMHOLE_B0 &&
         row_block_height(tensor_args.input_tensor) == 0) {

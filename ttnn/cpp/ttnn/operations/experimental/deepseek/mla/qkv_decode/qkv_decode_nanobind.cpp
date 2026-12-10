@@ -74,6 +74,13 @@ void bind_qkv_decode(nb::module_& mod) {
                 q then comes out as the MQA query ``[1, 1, heads, kv_lora + rope]`` bf16 TILE, row h =
                 ``[q_nope_h @ W_uk_h | q_rope_h]`` (``q_nope_out`` may preallocate it; rows past ``heads`` are not
                 written), and there is no q_rope output.
+            num_tokens: ``T`` > 1 runs T consecutive tokens (a speculative verify step) in one call, with
+                ``qkv_a_split`` and ``w_uk`` only. x is ``[1, 1, T, K]`` bf16 TILE DRAM in ``[T, 32]`` tiles (one tile
+                row, token t in row t); cos / sin hold position ``cache_pos + t``'s angles in row t. Token t's kv row
+                and indexer key go to row ``cache_pos + t``; the MQA query is ``[1, 1, T * heads, kv_lora + rope]``
+                (row ``t * heads + h``: token t, head h); ``idx_w_out`` is ``[cores, 1, T, idx_w_heads]`` and
+                ``idx_q_replica`` ``[cores, T * ring * idx_q_heads, 1, idx_head_dim]`` (token t's heads at rows
+                ``[t * ring * idx_q_heads, ...)``): fused_lightning_select_kv's Sq = T inputs.
 
         Returns:
             [q ``[1, 1, 1, heads * qk_head_dim]`` (q_heads_tiled: q_nope), q_a ``[1, 1, 1, q_lora]`` (unnormalized;
@@ -113,7 +120,8 @@ void bind_qkv_decode(nb::module_& mod) {
         nb::arg("idx_q_replica") = nb::none(),
         nb::arg("cluster_axis") = 0,
         nb::arg("qkv_a_split") = false,
-        nb::arg("w_uk") = nb::none());
+        nb::arg("w_uk") = nb::none(),
+        nb::arg("num_tokens") = 1);
 }
 
 }  // namespace ttnn::operations::experimental::deepseek::mla::detail

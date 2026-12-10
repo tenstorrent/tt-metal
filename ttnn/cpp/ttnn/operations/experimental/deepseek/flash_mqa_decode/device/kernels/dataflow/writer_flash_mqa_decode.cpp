@@ -13,7 +13,9 @@ void kernel_main() {
     constexpr uint32_t num_s_blocks = get_named_compile_time_arg_val("num_s_blocks");
     constexpr uint32_t num_tree_steps = get_named_compile_time_arg_val("num_tree_steps");
     constexpr uint32_t heads_per_core = get_named_compile_time_arg_val("heads_per_core");
-    constexpr bool io_tile = get_named_compile_time_arg_val("io_tile") == 1;  // output in 32x32 tiles
+    constexpr uint32_t heads = get_named_compile_time_arg_val("heads");            // per token
+    constexpr uint32_t num_tokens = get_named_compile_time_arg_val("num_tokens");  // > 1: token rows
+    constexpr bool io_tile = get_named_compile_time_arg_val("io_tile") == 1;       // output in 32x32 tiles
     constexpr uint32_t out_row_bytes = get_named_compile_time_arg_val("out_row_bytes");
     constexpr uint32_t ring_capacity = get_named_compile_time_arg_val("ring_capacity");
     constexpr uint32_t selected_capacity = get_named_compile_time_arg_val("selected_capacity");
@@ -37,14 +39,15 @@ void kernel_main() {
     const uint32_t sink_addr = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t s_block = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t head_group = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t token = get_arg_val<uint32_t>(arg_idx++);
     // NoC (x, y) of the S-blocks of this head group, in S-block order.
     const uint32_t block_noc_xy_idx = arg_idx;
 
     const auto lengths_reader = TensorAccessor(lengths_args, lengths_addr);
     const uint32_t lengths_l1 = get_write_ptr(cb_lengths_scratch);
-    noc_async_read(lengths_reader.get_noc_addr(0), lengths_l1, 2 * sizeof(uint32_t));
+    noc_async_read(lengths_reader.get_noc_addr(0), lengths_l1, 2 * (token + 1) * sizeof(uint32_t));
     noc_async_read_barrier();
-    volatile tt_l1_ptr uint32_t* lengths_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lengths_l1);
+    volatile tt_l1_ptr uint32_t* lengths_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lengths_l1) + 2 * token;
     const flash_mqa_decode::Lengths lengths =
         flash_mqa_decode::clamp_lengths(lengths_ptr[0], lengths_ptr[1], ring_capacity, selected_capacity);
     const uint32_t total_chunks = flash_mqa_decode::num_chunks(lengths, k_chunk_size);
@@ -150,7 +153,24 @@ void kernel_main() {
     const auto out_writer = TensorAccessor(out_args, out_addr);
     cb_wait_front(cb_out_rm, out_chunk_tiles);
     uint32_t out_l1 = get_read_ptr(cb_out_rm);
-    if constexpr (io_tile) {
+    if constexpr (io_tile && num_tokens > 1) {
+        // Token rows: the output is [1, heads, num_tokens, vD] in (num_tokens, 32) tiles; head h's row of the
+        // [heads_per_core, 32] tile (its 32 B in each of the two faces) goes to row `token` of page h * vDHt + t.
+        constexpr uint32_t row_bytes = 16 * 2;
+        constexpr uint32_t in_face_bytes = heads_per_core * row_bytes;
+        constexpr uint32_t out_face_bytes = num_tokens * row_bytes;
+        const uint32_t first_head = head_group * heads_per_core;
+        for (uint32_t t = 0; t < out_chunk_tiles; ++t) {
+            for (uint32_t h = 0; h < heads_per_core; ++h) {
+                const uint32_t page = (first_head + h) * out_chunk_tiles + t;
+                const uint32_t src = out_l1 + h * row_bytes;
+                noc_async_write(src, out_writer.get_noc_addr(page, token * row_bytes), row_bytes);
+                noc_async_write(
+                    src + in_face_bytes, out_writer.get_noc_addr(page, out_face_bytes + token * row_bytes), row_bytes);
+            }
+            out_l1 += 2 * in_face_bytes;
+        }
+    } else if constexpr (io_tile) {
         // Each [heads_per_core, 32] tile goes to this group's rows of the matching 32x32 output tile (faces 0 / 1 or
         // 2 / 3); the tile's other rows are not written.
         constexpr uint32_t face_bytes = 16 * 16 * 2;
@@ -168,7 +188,8 @@ void kernel_main() {
         }
     } else {
         for (uint32_t h = 0; h < heads_per_core; ++h) {
-            noc_async_write(out_l1, out_writer.get_noc_addr(head_group * heads_per_core + h), out_row_bytes);
+            noc_async_write(
+                out_l1, out_writer.get_noc_addr(token * heads + head_group * heads_per_core + h), out_row_bytes);
             out_l1 += out_row_bytes;
         }
     }

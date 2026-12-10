@@ -10,6 +10,9 @@
 // the key tiles, k_norm and a ones tile; every core copies the row's head weights into its shard of idx_w_out.
 // Absorb: this core's W_uk columns stream with w_q_b; once the root has multicast every head's q_nope row (qn_flag),
 // each of its q_lat tiles gets its head's q_nope as 32x32 tiles.
+// tokens T > 1: row tiles are [T, 32] (T * 64 B); each phase-1 core reads its own K range of x; rows 0..T-1 of the
+// phase-2 tiles are the tokens and the rest is zeroed (the per-row norms' Gram matrix reads every row); ones and
+// identity tiles for those norms; token t's head weights into row t of idx_w_out's shard.
 
 #include <cstdint>
 
@@ -21,16 +24,43 @@ constexpr uint32_t CB_X = 0, CB_W1 = 1, CB_ROW = 3, CB_QA = 4, CB_WQB = 5, CB_CS
                    CB_GAMMA = 16, CB_IK = 20, CB_IKN = 21, CB_ONES = 22, CB_PART = 11, CB_QN_ROW = 27, CB_QN = 28,
                    CB_WUK = 29, CB_IDENT = 31;
 
-// 1x32 bf16 tile (64 B: 32 B of face 0's row 0, then 32 B of face 1's) -> row 0 of a 32x32 bf16 tile.
+// [T, 32] bf16 tile (T * 64 B: face 0's T rows of 32 B, then face 1's) -> rows 0..T-1 of a 32x32 bf16 tile.
+template <uint32_t T>
 FORCE_INLINE void row_tile_to_full(uint32_t src, uint32_t dst) {
     constexpr uint32_t kFaceBytes = 16 * 16 * 2;
     auto* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src);
     auto* d0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
     auto* d1 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst + kFaceBytes);
 #pragma GCC unroll 8
-    for (uint32_t w = 0; w < 8; ++w) {
+    for (uint32_t w = 0; w < 8 * T; ++w) {
         d0[w] = s[w];
-        d1[w] = s[8 + w];
+        d1[w] = s[8 * T + w];
+    }
+}
+
+// Zeroes [addr, addr + bytes) from the core's hardware zero region (async: noc_async_read_barrier before writing it).
+FORCE_INLINE void zero_l1_async(uint32_t addr, uint32_t bytes) {
+    const uint64_t zeros = get_noc_addr(MEM_ZEROS_BASE);
+    for (uint32_t off = 0; off < bytes; off += MEM_ZEROS_SIZE) {
+        noc_async_read(zeros, addr + off, bytes - off < MEM_ZEROS_SIZE ? bytes - off : MEM_ZEROS_SIZE);
+    }
+}
+
+// A bf16 32x32 tile: the identity (1.0 on the diagonal: face (r / 16) * 3, row r % 16, column r % 16), or all ones.
+FORCE_INLINE void fill_ident(uint32_t addr, uint32_t bytes) {
+    auto* id = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
+    for (uint32_t w = 0; w < bytes / sizeof(uint32_t); ++w) {
+        id[w] = 0;
+    }
+    auto* id16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(addr);
+    for (uint32_t r = 0; r < 32; ++r) {
+        id16[(r / 16) * 3 * 256 + (r % 16) * 16 + (r % 16)] = 0x3F80;
+    }
+}
+FORCE_INLINE void fill_ones(uint32_t addr, uint32_t bytes) {
+    auto* ones = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
+    for (uint32_t w = 0; w < bytes / sizeof(uint32_t); ++w) {
+        ones[w] = 0x3F803F80;  // bf16 1.0, 1.0
     }
 }
 }  // namespace
@@ -67,6 +97,8 @@ void kernel_main() {
     constexpr uint32_t ks = get_named_compile_time_arg_val("ks");
     constexpr uint32_t p1_part_sem = get_named_compile_time_arg_val("p1_part_sem");
     constexpr uint32_t x_sem = get_named_compile_time_arg_val("x_sem");
+    constexpr uint32_t tokens = get_named_compile_time_arg_val("tokens");
+    constexpr uint32_t kRowTileBytes = 64 * tokens;  // a [T, 32] bf16 row tile
 
     constexpr auto x_args = TensorAccessorArgs<0>();
     constexpr auto w1_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
@@ -141,10 +173,17 @@ void kernel_main() {
         cb_wuk(CB_WUK), cb_qn(CB_QN), cb_qn_row(CB_QN_ROW);
 
     // ---- phase 1: x and this core's [K, 32] weight columns ----
+    bool ident_pushed = false;
     if (num_p1 > 0) {
         // x arrives by core 0's multicast (x_sem): it is one DRAM page, which every phase-1 core reading would
-        // queue on one bank
+        // queue on one bank. tokens > 1: x is k_tiles [T, 32] pages over the banks; this core reads its K range
         cb_x.reserve_back(k_tiles);
+        if constexpr (tokens > 1) {
+            const uint32_t x_tile_bytes = get_tile_size(CB_X);
+            for (uint32_t k = k0; k < k1; ++k) {
+                noc_async_read_page(k, x, cb_x.get_write_ptr() + k * x_tile_bytes);
+            }
+        }
         const uint32_t w_tile_bytes = get_tile_size(CB_W1);
         for (uint32_t s = 0; s < num_p1; ++s) {
             cb_w1.reserve_back(k1 - k0);
@@ -155,8 +194,10 @@ void kernel_main() {
             }
             noc_async_read_barrier();
             if (s == 0) {
-                noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(x_sem)), 1);
-                invalidate_l1_cache();
+                if constexpr (tokens == 1) {
+                    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(x_sem)), 1);
+                    invalidate_l1_cache();
+                }
                 cb_x.push_back(k_tiles);
             }
             cb_w1.push_back(k1 - k0);
@@ -165,17 +206,12 @@ void kernel_main() {
             if (part == 0) {
                 // the column's other K pieces land in CB_PART (one 1x32 fp32 tile each, from their cores' writers);
                 // the owner's compute adds them through an identity tile
+                // (tokens > 1: the same tile then serves phase 2's norms; compute pops it at the end)
                 CircularBuffer cb_ident(CB_IDENT), cb_part(CB_PART);
                 cb_ident.reserve_back(1);
-                auto* id = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_ident.get_write_ptr());
-                for (uint32_t w = 0; w < get_tile_size(CB_IDENT) / sizeof(uint32_t); ++w) {
-                    id[w] = 0;
-                }
-                auto* id16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(cb_ident.get_write_ptr());
-                for (uint32_t r = 0; r < 32; ++r) {  // (r, r): face (r / 16) * 3, row r % 16, column r % 16
-                    id16[(r / 16) * 3 * 256 + (r % 16) * 16 + (r % 16)] = 0x3F80;
-                }
+                fill_ident(cb_ident.get_write_ptr(), get_tile_size(CB_IDENT));
                 cb_ident.push_back(1);
+                ident_pushed = true;
                 cb_part.reserve_back(ks - 1);
                 noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(p1_part_sem)), ks - 1);
                 invalidate_l1_cache();
@@ -242,14 +278,21 @@ void kernel_main() {
         for (uint32_t u = 0; u < 2 * ik_t; ++u) {
             noc_async_read_page(u, ikn, cb_ikn.get_write_ptr() + u * tile_bytes);
         }
-        cb_ones.reserve_back(1);
-        auto* ones = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_ones.get_write_ptr());
-        for (uint32_t w = 0; w < get_tile_size(CB_ONES) / sizeof(uint32_t); ++w) {
-            ones[w] = 0x3F803F80;  // bf16 1.0, 1.0
-        }
-        cb_ones.push_back(1);
     }
     const bool phase2 = num_q > 0 || num_kv > 0 || num_ik > 0;
+    if (num_ik > 0 || (tokens > 1 && phase2)) {
+        cb_ones.reserve_back(1);
+        fill_ones(cb_ones.get_write_ptr(), get_tile_size(CB_ONES));
+        cb_ones.push_back(1);
+    }
+    if constexpr (tokens > 1) {
+        if (phase2 && !ident_pushed) {
+            CircularBuffer cb_ident(CB_IDENT);
+            cb_ident.reserve_back(1);
+            fill_ident(cb_ident.get_write_ptr(), get_tile_size(CB_IDENT));
+            cb_ident.push_back(1);
+        }
+    }
     if (phase2) {
         const uint32_t tile_bytes = get_tile_size(CB_CS);
         cb_cs.reserve_back(2 * rope_t);
@@ -295,25 +338,48 @@ void kernel_main() {
             }
             noc_async_read_barrier();
         } else {
+            if constexpr (tokens > 1) {
+                // rows T..31 of the phase-2 tiles zeroed while the row is gathered: the per-row norms' Gram matrix
+                // multiplies every row by the tokens' (stale L1 there could hold NaN)
+                const uint32_t full = get_tile_size(CB_QA);
+                if (num_q > 0) {
+                    zero_l1_async(cb_qa.get_write_ptr(), q_lora_t * full);
+                }
+                if (num_kv > 0) {
+                    zero_l1_async(cb_kv.get_write_ptr(), kv_t * full);
+                }
+                if (num_ik > 0) {
+                    zero_l1_async(cb_ik.get_write_ptr(), ik_t * full);
+                }
+                noc_async_read_barrier();
+            }
             auto* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(arrived_sem));
             noc_semaphore_wait(arrived, row_wait);
             invalidate_l1_cache();
         }
-        constexpr uint32_t kRowTileBytes = 64;
         const uint32_t full_tile_bytes = get_tile_size(CB_QA);
         if constexpr (w_t > 0) {
-            // the head weights into this core's shard of idx_w_out (the same L1 address on every core)
-            auto* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(row + (n1 + ik_t) * kRowTileBytes);
-            auto* d = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(w_out_addr);
-            for (uint32_t w = 0; w < w_t * kRowTileBytes / sizeof(uint32_t); ++w) {
-                d[w] = s[w];
+            // the head weights into this core's shard of idx_w_out (the same L1 address on every core): token t's
+            // [w_t tiles x 32] into shard row t, from row t of each [T, 32] tile's two faces
+            constexpr uint32_t kHalfWords = 32 / sizeof(uint32_t);
+            for (uint32_t tok = 0; tok < tokens; ++tok) {
+                for (uint32_t i = 0; i < w_t; ++i) {
+                    const uint32_t src = row + (n1 + ik_t + i) * kRowTileBytes + tok * 32;
+                    auto* s0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src);
+                    auto* s1 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src + tokens * 32);
+                    auto* d = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(w_out_addr + (tok * w_t + i) * 64);
+                    for (uint32_t w = 0; w < kHalfWords; ++w) {
+                        d[w] = s0[w];
+                        d[kHalfWords + w] = s1[w];
+                    }
+                }
             }
         }
         if (num_ik > 0) {
             cb_ik.reserve_back(ik_t);
             const uint32_t dst = cb_ik.get_write_ptr();
             for (uint32_t u = 0; u < ik_t; ++u) {
-                row_tile_to_full(row + (n1 + u) * kRowTileBytes, dst + u * full_tile_bytes);
+                row_tile_to_full<tokens>(row + (n1 + u) * kRowTileBytes, dst + u * full_tile_bytes);
             }
             cb_ik.push_back(ik_t);
         }
@@ -321,7 +387,7 @@ void kernel_main() {
             cb_qa.reserve_back(q_lora_t);
             const uint32_t dst = cb_qa.get_write_ptr();
             for (uint32_t t = 0; t < q_lora_t; ++t) {
-                row_tile_to_full(row + t * kRowTileBytes, dst + t * full_tile_bytes);
+                row_tile_to_full<tokens>(row + t * kRowTileBytes, dst + t * full_tile_bytes);
             }
             cb_qa.push_back(q_lora_t);
         }
@@ -329,7 +395,7 @@ void kernel_main() {
             cb_kv.reserve_back(kv_t);
             const uint32_t dst = cb_kv.get_write_ptr();
             for (uint32_t v = 0; v < kv_t; ++v) {
-                row_tile_to_full(row + (q_lora_t + v) * kRowTileBytes, dst + v * full_tile_bytes);
+                row_tile_to_full<tokens>(row + (q_lora_t + v) * kRowTileBytes, dst + v * full_tile_bytes);
             }
             cb_kv.push_back(kv_t);
         }
@@ -347,7 +413,7 @@ void kernel_main() {
                 cb_qn.reserve_back(nope_t);
                 const uint32_t dst = cb_qn.get_write_ptr();
                 for (uint32_t k = 0; k < nope_t; ++k) {
-                    row_tile_to_full(qn_row + (head * nope_t + k) * 64, dst + k * full_tile_bytes);
+                    row_tile_to_full<tokens>(qn_row + (head * nope_t + k) * kRowTileBytes, dst + k * full_tile_bytes);
                 }
                 cb_qn.push_back(nope_t);
             }

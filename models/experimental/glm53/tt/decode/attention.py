@@ -40,7 +40,9 @@ from models.experimental.glm53.tt.common import (
     RM,
     TL,
     DecodeLinear,
+    MatmulDecode,
     TPContext,
+    MatmulDecodeDram,
     WeightLoader,
     decode_mm,
     row_tile_mem,
@@ -84,6 +86,10 @@ W_DT = lambda name: _DTS[os.environ.get(f"GLM_ATTN_WDT_{name}", _W_DT_OWN.get(na
 # (the fused indexer reads wq_b with q_b's dtype: IDX follows Q_B unless set)
 if "GLM_ATTN_WDT_IDX" not in os.environ and "GLM_ATTN_WDT_Q_B" in os.environ:
     os.environ["GLM_ATTN_WDT_IDX"] = os.environ["GLM_ATTN_WDT_Q_B"]
+# GLM_ATTN_L1_W=1: o_proj and the grouped W_uv held resident in L1, WIDTH_SHARDED as matmul_decode lays them out
+# (MatmulDecode), instead of streamed from DRAM each step (DecodeLinear / decode_mm). The fused qkv_decode op's
+# weights (qkv_a, q_b, W_uk, the indexer's wq_b) stay in DRAM. A profiling option: ~9 MB / layer / chip of L1 at TP8.
+ATTN_L1_W = os.environ.get("GLM_ATTN_L1_W", "0") not in ("0", "", "false")
 FLASH_MQA_K_CHUNK = 64
 FLASH_MQA_S_BLOCKS = 8
 # The value up-projection as one wide matmul (flash_mqa path): o_lat [h rows, kv_lora] @ [kv_lora, h * v] (every head's
@@ -221,6 +227,90 @@ class DecodeStep:
         )
 
 
+VERIFY_TOKENS = 2  # an MTP verify step: the bonus token and the draft
+
+
+@dataclass
+class VerifyStep:
+    """A speculative verify step's position inputs: ``VERIFY_TOKENS`` consecutive tokens at ``pos .. pos + T - 1``
+    (the bonus token and the MTP draft), each attending its own causal prefix (``GLM53MLADecode.forward_verify``)."""
+
+    pos: ttnn.Tensor  # [1] int32: the first token's cache row (token t's latent / index key go to pos + t)
+    cur_pos: ttnn.Tensor  # [T] int32: pos + t, each row's last selectable key
+    num_keys: ttnn.Tensor  # [T] int32: pos + t + 1
+    valid: ttnn.Tensor  # [1] uint32: pos + T, the last row's selectable keys
+    cos_rows: ttnn.Tensor  # [32, rope] bf16 TILE, row t = position pos + t's angles (qkv_decode)
+    sin_rows: ttnn.Tensor
+    lengths: ttnn.Tensor  # [1, 1, 1, 2T] int32 RM: [pos + t + 1, 0] per token (flash_mqa token rows, clamped there)
+    tokens: int = VERIFY_TOKENS
+
+    @classmethod
+    def make(cls, ctx: TPContext, cfg, pos: int, tokens: int = VERIFY_TOKENS) -> "VerifyStep":
+        ang = torch.stack([rope_angles(cfg, pos + t) for t in range(tokens)])  # [T, rope]
+        rows = lambda v: torch.nn.functional.pad(v, (0, 0, 0, TILE - tokens))
+        i32 = lambda v: ctx.upload(torch.tensor(v, dtype=torch.int32), ttnn.int32, RM)
+        return cls(
+            pos=i32([pos]),
+            cur_pos=i32([pos + t for t in range(tokens)]),
+            num_keys=i32([pos + t + 1 for t in range(tokens)]),
+            valid=ctx.upload(torch.tensor([pos + tokens], dtype=torch.int32), ttnn.uint32, RM),
+            cos_rows=ctx.upload(rows(ang.cos())),
+            sin_rows=ctx.upload(rows(ang.sin())),
+            lengths=ctx.upload(
+                torch.tensor([[[[v for t in range(tokens) for v in (pos + t + 1, 0)]]]], dtype=torch.int32),
+                ttnn.int32,
+                RM,
+            ),
+            tokens=tokens,
+        )
+
+    @classmethod
+    def from_packet(cls, cfg, pkt: ttnn.Tensor, tables: tuple, tokens: int = VERIFY_TOKENS) -> "VerifyStep":
+        """``make``'s inputs generated on device (trace-safe) from the step's packet (the first token's position in
+        slot 1, as ``DecodeStep.from_packet``) and ``DecodeStep.rope_tables``."""
+        pos_rm = ttnn.slice(pkt, (0, 0, 0, 1), (1, 1, 1, 2), memory_config=DRAM)  # int32 RM [1, 1, 1, 1]
+        pos_f = ttnn.typecast(ttnn.to_layout(pos_rm, TL), ttnn.float32)  # exact below 2^24
+
+        def scalar(k: int, dtype) -> ttnn.Tensor:  # pos + k as dtype RM [1, 1, 1, 1] (DRAM)
+            v = pos_f if k == 0 else ttnn.add(pos_f, float(k))
+            return ttnn.to_layout(ttnn.typecast(v, dtype), RM, memory_config=DRAM)
+
+        def vector(ks, dtype) -> ttnn.Tensor:  # [pos + k for k in ks] as dtype RM [len(ks)]
+            parts = [scalar(k, dtype) for k in ks]
+            v = parts[0] if len(parts) == 1 else ttnn.concat(parts, dim=3, memory_config=DRAM)
+            return ttnn.reshape(v, (len(ks),))
+
+        cur_pos = vector(range(tokens), ttnn.int32)
+        idx = ttnn.reshape(ttnn.typecast(cur_pos, ttnn.uint32), (1, tokens))
+        rows = []
+        for table in tables[:2]:  # row t = position pos + t's angles, padded to one [32, rope] tile
+            e = ttnn.reshape(
+                ttnn.embedding(idx, table, layout=RM, dtype=ttnn.bfloat16), (1, 1, tokens, cfg.qk_rope_head_dim)
+            )
+            rows.append(
+                ttnn.to_layout(ttnn.pad(e, [(0, 0), (0, 0), (0, TILE - tokens), (0, 0)], 0.0), TL, memory_config=DRAM)
+            )
+        nk = [scalar(t + 1, ttnn.int32) for t in range(tokens)]  # [1, 1, 1, 1] each
+        lengths = ttnn.concat(
+            [ttnn.pad(n, [(0, 0), (0, 0), (0, 0), (0, 1)], 0) for n in nk], dim=3, memory_config=DRAM
+        )  # [pos + t + 1, 0] per token
+        return cls(
+            pos=ttnn.reshape(pos_rm, (1,)),
+            cur_pos=cur_pos,
+            num_keys=vector(range(1, tokens + 1), ttnn.int32),
+            valid=ttnn.reshape(scalar(tokens, ttnn.uint32), (1,)),
+            cos_rows=rows[0],
+            sin_rows=rows[1],
+            lengths=lengths,
+            tokens=tokens,
+        )
+
+
+def token_tile(t: int) -> ttnn.Tile:
+    """The verify step's activation tile: one [T, 32] tile row holds all T tokens."""
+    return ttnn.Tile([t, TILE])
+
+
 class IndexerState:
     """What ``fused_lightning_select_kv`` reads of a ``full`` layer's indexer: its index-key cache (paged like the
     latent caches) and this step's query / head-weight replicas on every core.
@@ -285,8 +375,37 @@ class IndexerState:
             mesh_mapper=ctx.replicate(),
         )
         self.q_replica = self.w_replica = None  # this step's
+        # the verify step's (T tokens, the select op's Sq = T rows): [cores, 1, T, hi] / [cores, T * hi, 1, di],
+        # written in place by the fused qkv_decode (see verify_buffers)
+        self.w_buf_v = self.q_buf_v = None
         self.export_row = False
         self.flat: Optional[ttnn.Tensor] = None  # this step's flat row (export_row only), bf16 RM [1,1,1,width] L1
+
+    def verify_buffers(self, tokens: int) -> None:
+        """The verify step's head-weight / query replicas (T rows each), made once."""
+        if self.w_buf_v is not None:
+            return
+        hi, di = self.heads, self.dim
+
+        def replica(shape):
+            mem = ttnn.create_sharded_memory_config(
+                (shape[1] * shape[2], shape[3]),
+                core_grid=self.all_cores,
+                strategy=ttnn.ShardStrategy.HEIGHT,
+                orientation=ttnn.ShardOrientation.ROW_MAJOR,
+                use_height_and_width_as_shard_shape=True,
+            )
+            return ttnn.from_torch(
+                torch.zeros(shape),
+                dtype=ttnn.bfloat16,
+                layout=RM,
+                device=self.ctx.device,
+                memory_config=mem,
+                mesh_mapper=self.ctx.replicate(),
+            )
+
+        self.w_buf_v = replica((self.n_cores, 1, tokens, hi))
+        self.q_buf_v = replica((self.n_cores, tokens * hi, 1, di))
 
     def update(self, k_row: ttnn.Tensor, w: ttnn.Tensor, q_idx: ttnn.Tensor, step: "DecodeStep") -> None:
         """k_row bf16 TILE [1,1,1,di] (the token's key, appended at ``pos``); w RM [1,1,1,hi]; q_idx RM [1,hi,1,di]."""
@@ -331,6 +450,8 @@ class GLM53MLADecode:
     ``src`` is the layer's checkpoint access (:class:`~models.experimental.glm53.tt.weights.LayerSource`).
     ``indexer_source`` is the ``full`` layer whose selection a ``shared`` layer reuses (it must run earlier in the
     same step); ``None`` for a ``full`` layer, which runs its own indexer.
+    ``verify`` also builds the speculative verify step (``forward_verify``: the bonus token and the MTP draft in one
+    pass, every activation in [2, 32] tiles); it keeps W_uv and o_proj as DRAM slabs for matmul_decode as well.
     """
 
     def __init__(
@@ -342,6 +463,7 @@ class GLM53MLADecode:
         *,
         max_seq: int,
         indexer_source: Optional["GLM53MLADecode | IndexerState"] = None,
+        verify: bool = False,
     ):
         self.ctx, self.cfg = ctx, cfg
         tp = ctx.tp
@@ -395,10 +517,8 @@ class GLM53MLADecode:
             dtype=W_DT("Q_B"),
             shard_dim=-1,
         )  # [q_lora, H * hd], heads split over the chips
-        gamma = torch.zeros(TILE, kvl)
-        self.kv_gamma = load(
-            "attn.kv_gamma", lambda: gamma.index_copy(0, torch.tensor([0]), a("kv_a_layernorm.weight")[None])
-        )
+        # [32, kv_lora], every row the weight: qkv_decode reads row t for token t (row 0 for one token)
+        self.kv_gamma = load("attn.kv_gamma32", lambda: a("kv_a_layernorm.weight")[None].expand(TILE, kvl).contiguous())
         self.trans = load("attn.trans_mat", trans_mat)
 
         # ---- absorbed kv_b_proj: per head [k_nope rows (nope) | v rows (vd)] x kv_lora ----
@@ -432,6 +552,7 @@ class GLM53MLADecode:
             for r in range(h):
                 keep[0, 0, r, r * vd : (r + 1) * vd] = 1
             self.uv_keep = ctx.upload(keep)  # row r keeps head r's columns
+            self.uv_l1 = MatmulDecode(ctx, self.w_uv_cat, resident=True) if ATTN_L1_W else None
         else:
             self.w_uv = load(
                 f"attn.w_uv{sfx}", lambda: kv_b()[:, nope:, :].transpose(1, 2)[None], dtype=uk_dt, shard_dim=1
@@ -441,7 +562,15 @@ class GLM53MLADecode:
         self.w_o = load("attn.w_o", lambda: a("o_proj.weight").t(), dtype=W_DT("O"), shard_dim=0)  # [H*vd, D]
         # HiFi2 is exact for a bf8 weight, LoFi for a bf4 one (GLM_ATTN_O_FIDELITY overrides)
         o_fid = os.environ.get("GLM_ATTN_O_FIDELITY", "lofi" if self.w_o.dtype == ttnn.bfloat4_b else "hifi2")
-        self.o_mm = DecodeLinear(ctx, self.w_o, ckc=getattr(ctx, o_fid), free_src=True)
+        # the verify step's o_proj: matmul_decode on the [2, 32]-tile row, W_o as DRAM slabs (a copy: built before
+        # DecodeLinear frees the interleaved weight)
+        self.verify = verify
+        self.o_v = MatmulDecodeDram(ctx, self.w_o) if verify else None
+        if ATTN_L1_W:
+            self.o_mm = MatmulDecode(ctx, self.w_o, resident=True)
+            ttnn.deallocate(self.w_o)  # the L1 copy is all the step reads
+        else:
+            self.o_mm = DecodeLinear(ctx, self.w_o, ckc=getattr(ctx, o_fid), free_src=True)
 
         # ---- caches (replicated: every chip attends the same latent rows) ----
         self.kv_cache = ctx.upload(torch.zeros(1, 1, max_seq, kvl + rope), ttnn.bfloat16, RM)
@@ -491,11 +620,11 @@ class GLM53MLADecode:
             self.idx_state = IndexerState(ctx, cfg, max_seq)  # key cache + this step's query / weight replicas
             if fuse_idx or self.idx_select_fused:
                 self.k_norm_wb = load(
-                    "idx.k_norm_wb",
-                    lambda: torch.nn.functional.pad(
-                        torch.cat([a("indexer.k_norm.weight"), a("indexer.k_norm.bias")])[None], (0, 0, 0, TILE - 1)
-                    ),
-                )  # [32, 2 * di], row 0 [weight | bias]
+                    "idx.k_norm_wb32",
+                    lambda: torch.cat([a("indexer.k_norm.weight"), a("indexer.k_norm.bias")])[None]
+                    .expand(TILE, 2 * di)
+                    .contiguous(),
+                )  # [32, 2 * di], every row [weight | bias] (row t serves token t of a verify step)
         # qkv_decode's per-head q outputs (zero padding rows, written in place each step)
         if self.qkv_absorb:
             self.q_mqa_buf = ctx.upload(torch.zeros(1, 1, self.heads, kvl + rope))  # the MQA query, padding rows 0
@@ -516,6 +645,30 @@ class GLM53MLADecode:
         self.sdpa_program = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=grid, q_chunk_size=0, k_chunk_size=32, exp_approx_mode=False
         )
+        if verify:
+            self._init_verify()
+
+    def _init_verify(self, tokens: int = VERIFY_TOKENS) -> None:
+        """The verify step's weights and buffers (see forward_verify)."""
+        ctx = self.ctx
+        assert self.qkv_inop and self.qkv_absorb and self.uv_grouped, (
+            "the verify step runs the default decode path: in-op qkv projection (GLM_QKV_INOP), in-op absorb "
+            "(GLM_QKV_ABSORB), flash_mqa (GLM_FLASH_MQA) and the grouped W_uv (GLM_UV_GROUPED)"
+        )
+        assert tokens * self.heads <= TILE, "the MQA query keeps every token's heads in one tile row"
+        if self.own_indexer:
+            assert (
+                self.idx_q_split and IDX_GATHER and not self.idx_select_fused
+            ), "the verify step's own indexer is the fused qkv_decode one with its fabric query gather"
+            self.idx_state.verify_buffers(tokens)
+        else:  # the source's (a mirror's are filled by nothing yet: the verify step runs on one stage)
+            self.indexer_source.verify_buffers(tokens)
+        # the MQA query, row t * heads + h = token t's head h (padding rows 0)
+        self.q_mqa_v = ctx.upload(torch.zeros(1, 1, tokens * self.heads, self.kvl + self.rope))
+        # token t's selected rows at [t * topk, (t + 1) * topk)
+        self.selected_v = ctx.upload(torch.zeros(1, 1, tokens * self.topk, self.kvl + self.rope), ttnn.bfloat16, RM)
+        # W_uv per head: o_lat [1, h, T, kv_lora] @ W_uv_h -> [1, h, T, vd] (block diagonal over the heads)
+        self.uv_v = MatmulDecodeDram(ctx, self.w_uv_cat, batch=self.heads)
 
     # ---------------------------------------------------------------------------------------------------------------
     def input_mem(self) -> Optional[ttnn.MemoryConfig]:
@@ -713,6 +866,105 @@ class GLM53MLADecode:
             q = self._absorb(outs, q, h)
         return self._attend(q, kv, step, reduce)
 
+    def forward_verify(self, x: ttnn.Tensor, step: VerifyStep, reduce: bool = True) -> ttnn.Tensor:
+        """A speculative verify step: T = ``step.tokens`` consecutive tokens (the bonus token and the MTP draft at
+        ``pos``, ``pos + 1``) in one pass, as T single-token steps would give, every activation in one ``[T, 32]``
+        tile row:
+
+        1. ``qkv_decode(num_tokens=T)``: both tokens' projection, norms, RoPE (row t at ``pos + t``), latent rows and
+           index keys written at ``pos + t``, the MQA query ``[1, 1, T * h, 576]`` (row t * h + j: token t's head j),
+           the indexer's head weights / query of both tokens into the select op's ``Sq = T`` replicas.
+        2. ``fused_lightning_select_kv`` with Sq = T: row t's top-k over keys ``<= pos + t`` into rows
+           ``[t * topk, (t + 1) * topk)``.
+        3. ``flash_mqa_decode`` token rows (``num_rows = T``, S = T): each token over its own selected rows ->
+           ``[1, h, T, kv_lora]`` in [T, 32] tiles.
+        4. W_uv per head (batched matmul_decode) -> ``[1, h, T, vd]``, the ``[1, 1, T, h * vd]`` row (the same tiles),
+           o_proj (matmul_decode), all-reduce.
+
+        x: ``[1, 1, T, D]`` bf16 TILE in ``[T, 32]`` tiles (DRAM). Returns ``[1, 1, T, D]`` in ``[T, 32]`` tiles,
+        all-reduced (``reduce``) or this chip's partial."""
+        assert self.verify, "built without verify=True"
+        ctx, h, t = self.ctx, self.heads, step.tokens
+        assert tuple(x.shape)[-2:] == (t, self.cfg.hidden_size) and x.get_tile().tile_shape[0] == t
+        extra = {}
+        s = self.idx_state if self.own_indexer else self.indexer_source
+        if self.own_indexer:
+            extra = dict(
+                idx_wq_b=self.w_idx_q,
+                idx_q_heads=self.idx_heads // ctx.tp,
+                idx_head_dim=self.idx_dim,
+                idx_k_norm=self.k_norm_wb,
+                idx_key_cache=s.key_cache,
+                idx_page_table=s.page_table,
+                idx_w_out=s.w_buf_v,
+                idx_w_heads=self.idx_heads,
+                idx_k_eps=1e-6,
+                idx_q_replica=s.q_buf_v,
+            )
+        ttnn.experimental.deepseek.mla.qkv_decode(
+            x,
+            self.w_qkv_a_split,
+            self.w_q_b,
+            self.kv_gamma,
+            step.cos_rows,
+            step.sin_rows,
+            self.trans,
+            self.kv_cache,
+            step.pos,
+            q_lora_rank=self.ql,
+            kv_lora_rank=self.kvl,
+            rope_dim=self.rope,
+            num_heads=h,
+            qk_head_dim=self.hd,
+            epsilon=self.eps,
+            qkv_a_split=True,
+            cluster_axis=ctx.axis,
+            q_heads_tiled=True,
+            q_nope_out=self.q_mqa_v,
+            w_uk=self.w_uk_cat,
+            num_tokens=t,
+            **extra,
+        )
+        assert s.q_buf_v is not None, "the indexer source layer has not been built for verify"
+        ttnn.experimental.deepseek.fused_lightning_select_kv(
+            s.q_buf_v,
+            s.key_cache,
+            s.w_buf_v,
+            self.kv_pool,
+            self.page_table,
+            step.cur_pos,
+            self.topk,
+            valid_length_tensor=step.valid,
+            num_keys_tensor=step.num_keys,
+            output_tensor=self.selected_v,
+            output_row_stride=self.topk,
+        )
+        kv = ttnn.to_layout(self.selected_v, TL)  # [1, 1, T * topk, kv_lora + rope]
+        o_lat = ttnn.experimental.deepseek.flash_mqa_decode(
+            self.q_mqa_v,
+            kv,
+            step.lengths,
+            scale=self.scale,
+            k_chunk_size=FLASH_MQA_K_CHUNK,
+            num_s_blocks=FLASH_MQA_S_BLOCKS,
+            head_dim_v=self.kvl,
+            num_rows=t,
+            memory_config=self.uv_v.a_mem(t),
+            compute_kernel_config=self.flash_mqa_ckc,
+        )  # [1, h, T, kv_lora] in [T, 32] tiles, written as W_uv's A: [h * T, kv_lora] WIDTH_SHARDED in L1
+        ttnn.deallocate(kv)
+        # per head o_lat[h] @ W_uv[h], folded to the token-major [T, h * vd] row and multicast to o_proj's cores
+        o = self.uv_v(o_lat, output_core_grid=self.o_v.b_grid)
+        ttnn.deallocate(o_lat)
+        out = self.o_v(o)  # partial [T, D], WIDTH_SHARDED on o_proj's cores
+        ttnn.deallocate(o)
+        if not reduce or ctx.tp == 1:
+            return out
+        # o_proj's [T, 32]-tile shards summed over the stage in place of layout: the same [T, D] WIDTH_SHARDED
+        return ttnn.experimental.deepseek.width_sharded_all_reduce(
+            out, cluster_axis=ctx.axis, num_links=1, topology=ttnn.Topology.Linear
+        )
+
     def _absorb(self, outs, q, h: int) -> ttnn.Tensor:
         ctx = self.ctx
         if self.q_tiled:
@@ -751,7 +1003,10 @@ class GLM53MLADecode:
                 # every row against every head's W_uv; row r keeps head r's columns and the rows sum to the [1, h * vd]
                 # row. Over the whole tile row (a view: its rows past h, which flash_mqa never writes, hold anything)
                 # with where, not a multiply, so they drop out even as NaN, and the sum needs no padding fill.
-                p = decode_mm(ctx, o_lat, self.w_uv_cat, ckc=ctx.hifi4)  # [1,1,h,h*vd]
+                if self.uv_l1 is not None:
+                    p = self.uv_l1(o_lat)  # [1,1,h,h*vd]
+                else:
+                    p = decode_mm(ctx, o_lat, self.w_uv_cat, ckc=ctx.hifi4)  # [1,1,h,h*vd]
                 p = ttnn.reshape(p, ttnn.Shape([1, 1, TILE, p.shape[-1]]))
                 o = ttnn.sum(ttnn.where(self.uv_keep, p, 0.0), dim=2, keepdim=True)  # [1,1,1,h*vd]
                 out = self.o_mm(o)  # partial [1,1,1(32),D]

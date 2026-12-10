@@ -246,6 +246,30 @@ void MatmulDecodeDeviceOperation::validate_on_program_cache_miss(
     // from A's rank.
     const bool batched = operation_attributes.batch > 1;
     const bool partial = !batched && operation_attributes.partial_width_sharded;
+    if (operation_attributes.swiglu) {
+        TT_FATAL(
+            !batched && !partial && !operation_attributes.all_gather && !operation_attributes.ring_gather &&
+                !operation_attributes.rms_norm && !operation_attributes.output_core_grid.has_value(),
+            "matmul_decode swiglu runs on the plain full-width path only (no batch, partial_width_sharded, all_gather, "
+            "ring_gather, rms_norm or output_core_grid)");
+    }
+    if (const auto& order = operation_attributes.weight_shard_order) {
+        TT_FATAL(
+            operation_attributes.dram_weight_grid.has_value() && !batched && !partial,
+            "matmul_decode weight_shard_order needs a DRAM weight read by the op (weight_core_grid) on the full-width "
+            "path");
+        const uint32_t n = operation_attributes.dram_weight_grid->num_cores();
+        std::vector<bool> seen(n, false);
+        TT_FATAL(
+            order->size() == n,
+            "matmul_decode weight_shard_order has {} entries for {} weight cores",
+            order->size(),
+            n);
+        for (const uint32_t s : *order) {
+            TT_FATAL(s < n && !seen[s], "matmul_decode weight_shard_order is not a permutation of 0..{}", n - 1);
+            seen[s] = true;
+        }
+    }
 
     const auto& prefetcher_pipes = operation_attributes.prefetcher_pipes;
     if (!prefetcher_pipes.empty()) {
@@ -902,7 +926,8 @@ MatmulDecodeDeviceOperation::spec_return_value_t MatmulDecodeDeviceOperation::co
     // all_gather concatenates each device's N-shard, so the returned width is N * ring_size.
     const int output_N = operation_attributes.all_gather
                              ? operation_attributes.N * static_cast<int>(operation_attributes.ring_size)
-                             : operation_attributes.N;
+                         : operation_attributes.swiglu ? operation_attributes.N / 2
+                                                       : operation_attributes.N;
     ttnn::Shape output_shape(input_tensor_a.logical_shape());
     output_shape[-1] = output_N;
     if (operation_attributes.in0_row_major_height_sharded) {
@@ -1044,7 +1069,10 @@ ttnn::operations::experimental::matmul_decode::MatmulDecodeDeviceOperation::tens
     const std::optional<std::variant<float, Tensor>>& rms_norm_gamma,
     float rms_norm_epsilon,
     uint32_t rms_norm_group_size,
-    const std::optional<CoreRangeSet>& weight_core_grid) {
+    const std::optional<CoreRangeSet>& weight_core_grid,
+    bool swiglu,
+    std::optional<tt::tt_metal::MathFidelity> math_fidelity,
+    const std::optional<std::vector<uint32_t>>& weight_shard_order) {
     using OperationType = ttnn::operations::experimental::matmul_decode::MatmulDecodeDeviceOperation;
 
     // A DRAM weight without pipes is read into L1 by the op itself, one ND shard per weight core.
@@ -1092,6 +1120,9 @@ ttnn::operations::experimental::matmul_decode::MatmulDecodeDeviceOperation::tens
         attrs.rms_norm_epsilon = rms_norm_epsilon;
         attrs.rms_norm_group_size = rms_norm_group_size;
         attrs.dram_weight_grid = dram_weight_grid;
+        attrs.swiglu = swiglu;
+        attrs.math_fidelity = math_fidelity;
+        attrs.weight_shard_order = weight_shard_order;
         attrs.in0_row_major_height_sharded =
             ttnn::operations::experimental::matmul_decode::is_replicated_in0(input_tensor_a);
         if (all_gather) {

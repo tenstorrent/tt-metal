@@ -187,6 +187,7 @@ ttnn::device_operation::ProgramArtifacts create_two_hub_artifacts(
     const bool mcast_out = operation_attributes.output_core_grid.has_value();
     const bool mcast_two_hub = mcast_out && operation_attributes.output_mcast_two_hub;
     const bool rms_norm = operation_attributes.rms_norm;
+    const bool swiglu = operation_attributes.swiglu;
     if (!mcast_out) {
         TT_FATAL(
             inputB_core_range_set == output_core_range_set,
@@ -261,6 +262,13 @@ ttnn::device_operation::ProgramArtifacts create_two_hub_artifacts(
             "Input tensor B must have a width that is divisible by the tile width");
         inB_N_tiles_per_core = inputB_shard_shape[1] / tt::constants::TILE_WIDTH;
     }
+
+    // SwiGLU halves each core's output: its slab is [gate | up], it writes silu(gate) * up.
+    TT_FATAL(
+        !swiglu || inB_N_tiles_per_core % 2 == 0,
+        "matmul_decode swiglu needs an even number of weight tiles per core ([gate | up] halves), got {}",
+        inB_N_tiles_per_core);
+    const uint32_t out_N_tiles_per_core = swiglu ? inB_N_tiles_per_core / 2 : inB_N_tiles_per_core;
 
     // RMS groups and B shards are both contiguous along N. Intersecting their tile intervals
     // therefore gives every producer at most one contiguous fragment per group. The first
@@ -562,7 +570,7 @@ ttnn::device_operation::ProgramArtifacts create_two_hub_artifacts(
     DataflowBufferSpec out_dfb{
         .unique_id = OUT_DFB,
         .entry_size = out_tile_size,
-        .num_entries = M_tiles * inB_N_tiles_per_core,
+        .num_entries = M_tiles * out_N_tiles_per_core,
         .data_format_metadata = out_data_format,
         .tile_format_metadata = output_tile,
     };
@@ -570,6 +578,16 @@ ttnn::device_operation::ProgramArtifacts create_two_hub_artifacts(
         out_dfb.borrowed_from = OUTPUT;
     }
     dataflow_buffers.push_back(std::move(out_dfb));
+    if (swiglu) {
+        // The [gate | up] matmul result, which the epilogue folds into out.
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = MM_OUT_DFB,
+            .entry_size = out_tile_size,
+            .num_entries = M_tiles * inB_N_tiles_per_core,
+            .data_format_metadata = out_data_format,
+            .tile_format_metadata = output_tile,
+        });
+    }
 
     const tt::DataFormat rms_data_format = rms_fp32_stats ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
     const uint32_t rms_tile_size = output_tile.get_tile_size(rms_data_format);
@@ -941,7 +959,7 @@ ttnn::device_operation::ProgramArtifacts create_two_hub_artifacts(
             if (!mcast_out) {
                 defines.emplace("OUT_CONSUMER", "1");
                 reader.dfb_bindings.push_back(ConsumerOf(OUT_DFB, "out"));
-                reader.compile_time_args.emplace("out_num_tiles", M_tiles * inB_N_tiles_per_core);
+                reader.compile_time_args.emplace("out_num_tiles", M_tiles * out_N_tiles_per_core);
             }
         }
 
@@ -957,7 +975,12 @@ ttnn::device_operation::ProgramArtifacts create_two_hub_artifacts(
                  {"role", static_cast<uint32_t>(role_of(core))}});
             if (is_in1_receiver && in1_from_dram) {
                 AddRuntimeArgsForNode(
-                    reader_run_args.runtime_arg_values, core, {{"in1_shard_id", producer_id_by_core.at(core)}});
+                    reader_run_args.runtime_arg_values,
+                    core,
+                    {{"in1_shard_id",
+                      operation_attributes.weight_shard_order
+                          ? operation_attributes.weight_shard_order->at(producer_id_by_core.at(core))
+                          : producer_id_by_core.at(core)}});
             }
             kernels_by_core[core].push_back(name);
         }
@@ -993,14 +1016,18 @@ ttnn::device_operation::ProgramArtifacts create_two_hub_artifacts(
                 },
             .hw_config =
                 ComputeHardwareConfig{
-                    .fpu_math_fidelity = use_custom_mm ? MathFidelity::LoFi : MathFidelity::HiFi4,
+                    .fpu_math_fidelity = use_custom_mm
+                                             ? MathFidelity::LoFi
+                                             : operation_attributes.math_fidelity.value_or(MathFidelity::HiFi4),
                     // The RMSNorm epilogue accumulates a sum of squares in DST, so it prefers a 32-bit
                     // DST. custom_mm cannot offer one: its split_acc finalization folds partials back
                     // through MOVD2B and its dense_packing halves the DST tile stride to 32 rows, and
                     // both encode 16-bit DST geometry. custom_mm therefore wins, and the statistics run
                     // in BF16 (see rms_fp32_stats, which keeps the intermediates in step with the DST
                     // width).
-                    .enable_32_bit_dest = rms_fp32_stats,
+                    // The block-matmul fallback accumulates all of K in DST, which in 16 bits costs ~1e-3 PCC
+                    // at K = 6144; FP32 DST keeps the sum exact up to the final pack.
+                    .enable_32_bit_dest = rms_fp32_stats || !use_custom_mm,
                 },
         };
         // The legacy builder's ComputeConfig defaults to O3; Metal 2.0's CompilerOptions defaults to O2.
@@ -1018,6 +1045,11 @@ ttnn::device_operation::ProgramArtifacts create_two_hub_artifacts(
             defines.emplace("IN1_STREAM", "1");
         }
         KernelRunArgs compute_run_args{.kernel = name};
+        if (swiglu) {
+            defines.emplace("FUSE_SWIGLU", "1");
+            compute.dfb_bindings.push_back(ProducerOf(MM_OUT_DFB, "mm_out"));
+            compute.dfb_bindings.push_back(ConsumerOf(MM_OUT_DFB, "mm_out"));
+        }
         if (rms_norm) {
             defines.emplace("FUSE_RMS_NORM", "1");
             // TODO(debug): temporary. "local" dumps this core's partial mean of squares to the output,

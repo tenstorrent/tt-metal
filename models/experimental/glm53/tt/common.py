@@ -164,6 +164,9 @@ def decode_mm(ctx, x: ttnn.Tensor, w: ttnn.Tensor, dtype=ttnn.bfloat16, ckc=None
 # reader. One tile row against 4096 x 6144 bf8 runs ~105 us vs ~149 us with the 1D multicast config (~255 vs ~180 GB/s),
 # the input / output reshards included. GLM_PP_DRAM_SHARDED=0 keeps the 1D config.
 DRAM_SHARDED = os.environ.get("GLM_PP_DRAM_SHARDED", "1") not in ("0", "", "false")
+# MatmulDecodeDram: each weight core's slab in a DRAM bank near it (bank_local_shard_order) instead of round robin by
+# core index -- e.g. the verify step's o_proj 120 -> 75 us, TP8. GLM_MMD_BANK_LOCAL=0 keeps round robin.
+MMD_BANK_LOCAL = os.environ.get("GLM_MMD_BANK_LOCAL", "1") not in ("0", "", "false")
 _DS_CFG = {}
 
 
@@ -269,6 +272,15 @@ def row_tile_mem(ctx, d: int) -> ttnn.MemoryConfig:
     return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, spec)
 
 
+def verify_mem(ctx, d: int, tokens: int) -> ttnn.MemoryConfig:
+    """The MTP verify step's residual stream: the ``tokens`` rows [tokens, d] in [tokens, 32] tiles, WIDTH_SHARDED
+    [tokens, d / 64] on the first 64 cores row-wise -- o_proj's / down's / the all-reduce's own output layout, so no
+    sublayer output is resharded into it."""
+    grid = ttnn.num_cores_to_corerangeset(64, ctx.device.compute_with_storage_grid_size(), row_wise=True)
+    spec = ttnn.ShardSpec(grid, (tokens, d // 64), ttnn.ShardOrientation.ROW_MAJOR)
+    return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, spec)
+
+
 def to_row(ctx, t: ttnn.Tensor) -> ttnn.Tensor:
     """Row 0 of a [1, 1, 32, D] TILE tensor (any memory), or a [1, 1, 1, D] ROW_MAJOR row -> the residual row layout."""
     d = t.shape[-1]
@@ -334,6 +346,50 @@ def _largest_divisor(n: int, cap: int) -> int:
     return max(c for c in range(1, min(n, cap) + 1) if n % c == 0)
 
 
+def bank_local_shard_order(ctx, cores: list, banks: int) -> list[int]:
+    """For a DRAM weight ND-sharded round robin over ``banks`` banks (shard s in bank s % banks) and read by ``cores``
+    (core p reads one shard): the shard each core should read, ``order[p]``, so that every core reads from a bank
+    near it -- a balanced assignment minimizing the distance from each core to its bank's optimal reader core. With
+    the row-major default (core p reads shard p) the reads cross the whole chip and contend for the same NoC links."""
+    import numpy as np
+    from scipy.optimize import linear_sum_assignment
+
+    n = len(cores)
+    near = ttnn.device.get_optimal_dram_bank_to_logical_worker_assignment(ctx.device, ttnn.NOC.NOC_0)
+    slots = [s % banks for s in range(n)]  # shard s's bank
+    cost = np.array([[abs(c.x - near[b].x) + abs(c.y - near[b].y) for b in slots] for c in cores], dtype=float)
+    rows, cols = linear_sum_assignment(cost)
+    order = [0] * n
+    for p, s in zip(rows, cols):
+        order[p] = int(s)
+    return order
+
+
+def _permute_shards_device(w: ttnn.Tensor, order: list[int]) -> ttnn.Tensor:
+    """:func:`permute_shards` of a TILE DRAM device weight (once, at build time)."""
+    k, n, rank = w.shape[-2], w.shape[-1], len(w.shape)
+    bw = n // len(order)
+    lead = [0] * (rank - 2)
+    blocks = [ttnn.slice(w, lead + [0, j * bw], list(w.shape)[:-1] + [(j + 1) * bw]) for j in range(len(order))]
+    phys = [None] * len(order)
+    for j, q in enumerate(order):
+        phys[q] = blocks[j]
+    out = ttnn.concat(phys, dim=-1, memory_config=DRAM)
+    for b in blocks:
+        ttnn.deallocate(b)
+    return out
+
+
+def permute_shards(w: torch.Tensor, order: list[int]) -> torch.Tensor:
+    """[..., K, N] -> the same columns in the shard order ``order`` reads: N splits into ``len(order)`` blocks and
+    physical shard ``order[j]`` holds block j."""
+    blocks = w.chunk(len(order), -1)
+    phys = [None] * len(order)
+    for j, q in enumerate(order):
+        phys[q] = blocks[j]
+    return torch.cat(phys, -1)
+
+
 class MatmulDecode:
     """``x @ w`` for one tile row through ``ttnn.experimental.matmul_decode`` (the L1 path of deepseek_v4_flash's
     ``LinearDecode``, no prefetcher).
@@ -384,6 +440,102 @@ class MatmulDecode:
         out = ttnn.to_memory_config(y, DRAM)
         ttnn.deallocate(y)
         return out
+
+
+class MatmulDecodeDram:
+    """``x @ w`` through ``ttnn.experimental.matmul_decode`` with ``w`` kept in DRAM: ND-sharded one ``[K, N / cores]``
+    slab per weight core (round robin over the banks; with ``MMD_BANK_LOCAL`` the slabs permuted so each core's sits in
+    a bank near it, ``weight_shard_order``), which each core loads into L1 while the activation is gathered
+    -- no L1 residency, and the activation keeps its ``[h, 32]`` tiles (custom_mm; ``ttnn.matmul``'s DRAM-sharded and
+    multicast paths reject bfp weights under 16-row tiles).
+
+    ``batch`` > 1: ``w`` is ``batch`` per-batch ``[K, N]`` weights side by side ``[1, 1, K, batch * N]`` (matmul_decode's
+    folded form with one batch per block), x ``[1, batch, M, K]``: x[b] @ w[b] (block diagonal), on ``batch x
+    n_blocks`` cores, each one batch's ``N / n_blocks`` columns.
+    """
+
+    def __init__(
+        self,
+        ctx: TPContext,
+        w: ttnn.Tensor,
+        batch: int = 1,
+        a_cores: int = 32,
+        swiglu: bool = False,
+        max_cores: Optional[int] = None,
+    ):
+        self.ctx, self.batch, self.swiglu = ctx, batch, swiglu
+        self.k, width = w.shape[-2], w.shape[-1]
+        grid = ctx.device.compute_with_storage_grid_size()
+        num_cores = min(grid.x * grid.y, max_cores or grid.x * grid.y)  # max_cores: at most this many weight cores
+        n_t = width // batch // TILE  # one batch's N tiles
+        # swiglu: w is :func:`swiglu_columns` of [gate | up], one [gate_j | up_j] slab per core
+        n_blocks = _largest_divisor(n_t // 2, num_cores) if swiglu else _largest_divisor(n_t, num_cores // batch)
+        self.b_cores = batch * n_blocks
+        self.n = width // batch
+        if batch > 1:
+            assert n_blocks <= grid.x and batch <= grid.y, "the weight grid is n_blocks wide x batch tall"
+            self.b_grid = ttnn.CoreRangeSet(
+                {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(n_blocks - 1, batch - 1))}
+            )
+        else:
+            self.b_grid = ttnn.num_cores_to_corerangeset(self.b_cores, grid, row_wise=True)
+        self.a_cores = _largest_divisor(self.k // TILE, min(a_cores, grid.x * grid.y))
+        self.a_grid = ttnn.num_cores_to_corerangeset(self.a_cores, grid, row_wise=True)
+        banks = _dram_banks(ctx)
+        nd = ttnn.NdShardSpec(
+            ttnn.Shape([self.k, width // self.b_cores]),
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(banks - 1, 0))}),
+            ttnn.ShardOrientation.ROW_MAJOR,
+            ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D,
+        )
+        self.order = None
+        if MMD_BANK_LOCAL and batch == 1:
+            order = bank_local_shard_order(ctx, ttnn.corerange_to_cores(self.b_grid, row_wise=True), banks)
+            if order != sorted(order):
+                self.order = order
+        src = _permute_shards_device(w, self.order) if self.order else w
+        self.w = ttnn.to_memory_config(src, ttnn.MemoryConfig(ttnn.BufferType.DRAM, nd))
+        if src is not w:
+            ttnn.deallocate(src)
+
+    def a_mem(self, m: int) -> ttnn.MemoryConfig:
+        """The activation layout this matmul reads, for its producer to write directly: ``[batch * m, K]`` WIDTH_SHARDED
+        in L1 on ``a_grid`` (``m`` rows per batch, a multiple of the ``[h, 32]`` tile height). The other accepted input
+        is another ``MatmulDecodeDram``'s ``output_core_grid`` result: ``[m, K]`` replicated (HEIGHT_SHARDED) on a grid
+        that contains this one's ``b_grid`` -- matmul_decode takes that as replicated A by itself."""
+        return ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(self.a_grid, [self.batch * m, self.k // self.a_cores], ttnn.ShardOrientation.ROW_MAJOR),
+        )
+
+    def __call__(self, x: ttnn.Tensor, dtype=ttnn.bfloat16, output_core_grid=None) -> ttnn.Tensor:
+        """x as ``a_mem`` (or replicated, see there) -> the op's own output, no reshard either side: WIDTH_SHARDED
+        ``[M, N / b_cores]`` on ``b_grid``; with ``output_core_grid`` (batched) the block-diagonal result folded to the
+        token-major row ``[M, batch * N]`` and multicast whole to every core of that grid (HEIGHT_SHARDED) -- the
+        replicated A of the next ``MatmulDecodeDram`` when the grid is its ``b_grid``."""
+        return ttnn.experimental.matmul_decode(
+            x,
+            self.w,
+            dtype=dtype,
+            weight_core_grid=self.b_grid,
+            output_core_grid=output_core_grid,
+            swiglu=self.swiglu,
+            weight_shard_order=self.order,
+        )
+
+    @staticmethod
+    def swiglu_cores(ctx: TPContext, inter: int) -> int:
+        """The weight cores of a fused-SwiGLU ``MatmulDecodeDram`` whose output is ``inter`` wide."""
+        grid = ctx.device.compute_with_storage_grid_size()
+        return _largest_divisor(inter // TILE, grid.x * grid.y)
+
+
+def swiglu_columns(gate: torch.Tensor, up: torch.Tensor, cores: int) -> torch.Tensor:
+    """[K, I] gate and up -> [K, 2I] with core j's slab ``[gate_j | up_j]`` (``I / cores`` columns each): the weight
+    layout of a ``MatmulDecodeDram(swiglu=True)`` on ``cores`` weight cores."""
+    g, u = gate.chunk(cores, -1), up.chunk(cores, -1)
+    return torch.cat([torch.cat([g[j], u[j]], -1) for j in range(cores)], -1)
 
 
 _NORM_CFG = {}

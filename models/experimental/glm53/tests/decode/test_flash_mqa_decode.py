@@ -114,3 +114,82 @@ def test_flash_mqa_decode_time(stage, heads):
         f"\n{heads} heads x {ROWS} rows: flash_mqa_decode {traced_us(ctx.device, fn):.1f} us, "
         f"flash_multi_latent_attention_decode {traced_us(ctx.device, old):.1f} us"
     )
+
+
+def run_tokens(ctx, q, kv, ns, layout):
+    """Token rows: q [T, heads, DK] (token-major rows), kv [T, ROWS, DK] (token j's own selected block), ns[j] rows."""
+    T, heads = q.shape[0], q.shape[1]
+    up = lambda t, dtype, lay: ttnn.from_torch(
+        t,
+        dtype=dtype,
+        layout=lay,
+        device=ctx.device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ctx.replicate(),
+    )
+    qt = up(q.reshape(1, 1, T * heads, DK), ttnn.bfloat16, layout)
+    kvt = up(kv.reshape(1, 1, T * ROWS, DK), ttnn.bfloat16, ttnn.TILE_LAYOUT)
+    pairs = [v for n in ns for v in (n, 0)]
+    lengths = up(torch.tensor([[[pairs]]], dtype=torch.int32), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)
+    ckc = ttnn.init_device_compute_kernel_config(
+        ctx.device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi3,
+        math_approx_mode=False,
+        fp32_dest_acc_en=False,
+        packer_l1_acc=False,
+    )
+    fn = lambda: ttnn.experimental.deepseek.flash_mqa_decode(
+        qt,
+        kvt,
+        lengths,
+        scale=SCALE,
+        k_chunk_size=64,
+        num_s_blocks=8,
+        head_dim_v=DV,
+        num_rows=T,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        compute_kernel_config=ckc,
+    )
+    return fn, fn(), (qt, kvt, lengths)
+
+
+@pytest.mark.parametrize("heads", [8, 16])
+@pytest.mark.parametrize("layout", ["rm", "tile"])
+@pytest.mark.parametrize("ns", [(1, 2), (64, 65), (1000, 1001), (2048, 2048), (2047, 2048)])
+def test_flash_mqa_decode_token_rows(stage, heads, layout, ns):
+    """Two tokens of a speculative verify step (the bonus token and the MTP draft), each over its own top-k rows."""
+    ctx = TPContext(stage)
+    T = len(ns)
+    torch.manual_seed(heads * 13 + ns[0])
+    q = torch.randn(T, heads, DK).bfloat16()
+    kv = torch.randn(T, ROWS, DK).bfloat16()
+    lay = ttnn.TILE_LAYOUT if layout == "tile" else ttnn.ROW_MAJOR_LAYOUT
+    _, out, _ = run_tokens(ctx, q, kv, ns, lay)
+    got = ttnn.to_torch(ttnn.get_device_tensors(out)[0]).float()
+    if layout == "tile":
+        # [1, heads, T, DV] in (T, 32) tiles: head h's tokens in one tile row
+        assert out.layout == lay and tuple(out.shape) == (1, heads, T, DV)
+        assert tuple(out.tile.tile_shape) == (T, 32)
+        got = got.reshape(heads, T, DV).transpose(0, 1)
+    else:
+        assert tuple(out.shape) == (1, 1, T * heads, DV)
+        got = got.reshape(T, heads, DV)
+    for j, n in enumerate(ns):
+        want = reference(q[j], kv[j], n)
+        p = pcc(got[j], want)
+        err = ((got[j] - want).norm() / want.norm()).item()
+        assert p > 0.998 and err < 0.08, f"token {j} (n {n}): pcc {p:.6f}, rel err {err:.3e}"
+
+
+@pytest.mark.parametrize("heads", [8])
+def test_flash_mqa_decode_token_rows_time(stage, heads):
+    """Two tokens in one token-rows call vs the one-token op twice."""
+    ctx = TPContext(stage)
+    q = torch.randn(2, heads, DK).bfloat16()
+    kv = torch.randn(2, ROWS, DK).bfloat16()
+    fn2, _, _ = run_tokens(ctx, q, kv, (ROWS, ROWS), ttnn.TILE_LAYOUT)
+    fn1, _, _ = run(ctx, q[0], kv[0], ROWS, ttnn.TILE_LAYOUT)
+    print(
+        f"\n{heads} heads x {ROWS} rows: 2 tokens in one call {traced_us(ctx.device, fn2):.1f} us, "
+        f"one token {traced_us(ctx.device, fn1):.1f} us"
+    )

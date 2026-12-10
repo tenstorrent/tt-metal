@@ -13,6 +13,7 @@ void kernel_main() {
     constexpr uint32_t k_chunk_size = get_named_compile_time_arg_val("k_chunk_size");
     constexpr uint32_t num_s_blocks = get_named_compile_time_arg_val("num_s_blocks");
     constexpr uint32_t heads_per_core = get_named_compile_time_arg_val("heads_per_core");
+    constexpr uint32_t heads = get_named_compile_time_arg_val("heads");  // per token
     constexpr uint32_t q_row_bytes = get_named_compile_time_arg_val("q_row_bytes");
     constexpr uint32_t ring_capacity = get_named_compile_time_arg_val("ring_capacity");
     constexpr uint32_t has_ring_offset = get_named_compile_time_arg_val("has_ring_offset");
@@ -49,19 +50,25 @@ void kernel_main() {
     const uint32_t sin_addr = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t s_block = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t head_group = get_arg_val<uint32_t>(arg_idx++);
+    // Token rows: this core's token (its [ring_valid, selected_valid] pair, its q rows) and its kv block's first tile
+    // row.
+    const uint32_t token = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t token_base_tile_row = get_arg_val<uint32_t>(arg_idx++);
 
     constexpr uint32_t k_chunk_tiles = Sk_chunk_t * DHt;
 
     const auto lengths_reader = TensorAccessor(lengths_args, lengths_addr);
     const uint32_t lengths_l1 = get_write_ptr(cb_lengths_scratch);
     constexpr uint32_t num_lengths = has_selected_first_row ? 4 : (has_ring_offset ? 3 : 2);
-    noc_async_read(lengths_reader.get_noc_addr(0), lengths_l1, num_lengths * sizeof(uint32_t));
+    // the page's first 2 * (token + 1) words (a 16 B-aligned read from the page start)
+    noc_async_read(lengths_reader.get_noc_addr(0), lengths_l1, (num_lengths + 2 * token) * sizeof(uint32_t));
     noc_async_read_barrier();
-    volatile tt_l1_ptr uint32_t* lengths_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lengths_l1);
+    volatile tt_l1_ptr uint32_t* lengths_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lengths_l1) + 2 * token;
     const flash_mqa_decode::Lengths lengths =
         flash_mqa_decode::clamp_lengths(lengths_ptr[0], lengths_ptr[1], ring_capacity, selected_capacity);
     const uint32_t ring_first_tile_row =
-        has_ring_offset ? flash_mqa_decode::min_u32(lengths_ptr[2] / 32, max_ring_first_tile_row) : 0;
+        token_base_tile_row +
+        (has_ring_offset ? flash_mqa_decode::min_u32(lengths_ptr[2] / 32, max_ring_first_tile_row) : 0);
     const uint32_t selected_base_tile_row =
         selected_first_tile_row +
         (has_selected_first_row ? flash_mqa_decode::min_u32(lengths_ptr[3] / 32, max_selected_first_tile_row) : 0);
@@ -84,7 +91,7 @@ void kernel_main() {
         // 2 / 3), are the [heads_per_core, 32] tile compute reads, already tilized.
         constexpr uint32_t face_bytes = 16 * 16 * 2;
         constexpr uint32_t half_tile_bytes = heads_per_core * 16 * 2;
-        const uint32_t first_row = head_group * heads_per_core;
+        const uint32_t first_row = token * heads + head_group * heads_per_core;
         const uint32_t row_tile = first_row / 32;
         const uint32_t row = first_row % 32;
         const uint32_t off0 = (row / 16) * 2 * face_bytes + (row % 16) * 16 * 2;
@@ -102,7 +109,7 @@ void kernel_main() {
         cb_reserve_back(cb_q_rm, DHt);
         uint32_t q_l1 = get_write_ptr(cb_q_rm);
         for (uint32_t h = 0; h < heads_per_core; ++h) {
-            noc_async_read(q_reader.get_noc_addr(head_group * heads_per_core + h), q_l1, q_row_bytes);
+            noc_async_read(q_reader.get_noc_addr(token * heads + head_group * heads_per_core + h), q_l1, q_row_bytes);
             q_l1 += q_row_bytes;
         }
         noc_async_read_barrier();

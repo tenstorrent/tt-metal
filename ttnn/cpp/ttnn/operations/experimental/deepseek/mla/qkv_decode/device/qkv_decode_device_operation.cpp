@@ -59,11 +59,41 @@ void QkvDecodeDeviceOperation::validate_on_program_cache_miss(const operation_at
     TT_FATAL(a.num_heads > 0, "mla.qkv_decode: num_heads must be positive");
 
     const auto& x = t.x.logical_shape();
+    const uint32_t tokens = a.num_tokens;
+    TT_FATAL(
+        tokens == 1 || tokens == 2 || tokens == 4 || tokens == 8 || tokens == 16,
+        "mla.qkv_decode: num_tokens must be 1, 2, 4, 8 or 16 (a [T, 32] tile height), got {}",
+        tokens);
+    if (tokens > 1) {
+        TT_FATAL(
+            a.qkv_a_split && a.absorb,
+            "mla.qkv_decode: num_tokens > 1 needs qkv_a_split and w_uk (the in-op projection and absorb)");
+        TT_FATAL(
+            t.x.layout() == Layout::TILE && t.x.dtype() == DataType::BFLOAT16 &&
+                t.x.tensor_spec().tile().get_height() == tokens && t.x.tensor_spec().tile().get_width() == kTileDim &&
+                x.rank() == 4 && x[0] == 1 && x[1] == 1 && x[2] == tokens && x[-1] % kTileDim == 0,
+            "mla.qkv_decode: with num_tokens {}, x must be bf16 TILE [1, 1, {}, K] in [{}, 32] tiles, got {} {}",
+            tokens,
+            tokens,
+            tokens,
+            x,
+            t.x.tensor_spec().tile().get_tile_shape());
+        TT_FATAL(
+            tokens * a.num_heads <= kTileDim,
+            "mla.qkv_decode: the MQA query keeps every token's heads in one tile row: {} tokens x {} heads > {}",
+            tokens,
+            a.num_heads,
+            kTileDim);
+        TT_FATAL(
+            a.idx_q_heads == 0 || (a.idx_gather && a.idx_key),
+            "mla.qkv_decode: num_tokens > 1 runs the fused indexer only with idx_key and idx_q_replica");
+    }
     // precomputed_qkv_a also takes the row as row 0 of 32x32 tiles (a tiled matmul output, all-gathered).
     const bool x_tiled = a.precomputed_qkv_a && t.x.layout() == Layout::TILE;
     TT_FATAL(
-        x_tiled || (t.x.layout() == Layout::ROW_MAJOR && t.x.dtype() == DataType::BFLOAT16 && x.volume() == x[-1] &&
-                    x[-1] % kTileDim == 0),
+        tokens > 1 || x_tiled ||
+            (t.x.layout() == Layout::ROW_MAJOR && t.x.dtype() == DataType::BFLOAT16 && x.volume() == x[-1] &&
+             x[-1] % kTileDim == 0),
         "mla.qkv_decode: x must be one bf16 ROW_MAJOR row [1, 1, 1, K], K a multiple of {}, got {}",
         kTileDim,
         x);
@@ -109,6 +139,13 @@ void QkvDecodeDeviceOperation::validate_on_program_cache_miss(const operation_at
             ring * wa[-1] / kTileDim <= 4 * n_cores_of(t),
             "mla.qkv_decode: the {}-tile row does not fit the grid",
             ring * wa[-1] / kTileDim);
+        TT_FATAL(
+            wa[-1] / kTileDim * 64 * tokens <= tt::tt_fabric::get_tt_fabric_max_payload_size_bytes(),
+            "mla.qkv_decode: a chip's {} row tiles x {} tokens ({} B) must fit one fabric packet ({} B)",
+            wa[-1] / kTileDim,
+            tokens,
+            wa[-1] / kTileDim * 64 * tokens,
+            tt::tt_fabric::get_tt_fabric_max_payload_size_bytes());
     } else if (!a.precomputed_qkv_a) {
         require_dram(*t.w_qkv_a, "w_qkv_a");
         const auto& wa = t.w_qkv_a->logical_shape();
@@ -226,14 +263,14 @@ void QkvDecodeDeviceOperation::validate_on_program_cache_miss(const operation_at
             wo.storage_type() == StorageType::DEVICE && wo.layout() == Layout::ROW_MAJOR &&
                 wo.dtype() == DataType::BFLOAT16 && mc.buffer_type() == BufferType::L1 &&
                 mc.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED && mc.shard_spec().has_value() &&
-                mc.shard_spec()->shape[0] == 1 && mc.shard_spec()->shape[1] == a.idx_w_heads &&
+                mc.shard_spec()->shape[0] == tokens && mc.shard_spec()->shape[1] == a.idx_w_heads &&
                 mc.shard_spec()->grid == CoreRangeSet(CoreRange({0, 0}, {grid.x - 1, grid.y - 1})) &&
                 mc.shard_spec()->orientation == ShardOrientation::ROW_MAJOR &&
-                wo.logical_shape().volume() == n_cores * a.idx_w_heads,
-            "mla.qkv_decode: idx_w_out must be bf16 ROW_MAJOR [{}, 1, 1, {}] HEIGHT_SHARDED in L1, one row on each "
-            "core "
-            "of the {}x{} grid",
+                wo.logical_shape().volume() == n_cores * tokens * a.idx_w_heads,
+            "mla.qkv_decode: idx_w_out must be bf16 ROW_MAJOR [{}, 1, {}, {}] HEIGHT_SHARDED in L1, one [T, Hi] "
+            "replica on each core of the {}x{} grid",
             n_cores,
+            tokens,
             a.idx_w_heads,
             grid.x,
             grid.y);
@@ -254,7 +291,7 @@ void QkvDecodeDeviceOperation::validate_on_program_cache_miss(const operation_at
             "mla.qkv_decode: the indexer gather runs over a line: the mesh {} must have only cluster_axis {}",
             mesh->shape(),
             a.cluster_axis);
-        const uint32_t heads = ring * a.idx_q_heads;
+        const uint32_t heads = tokens * ring * a.idx_q_heads;  // token-major
         const auto& r = *t.idx_q_replica;
         const auto& mc = r.memory_config();
         TT_FATAL(
@@ -341,7 +378,7 @@ QkvDecodeDeviceOperation::spec_return_value_t QkvDecodeDeviceOperation::compute_
     spec_return_value_t specs;
     if (a.absorb) {
         specs.push_back(tt::tt_metal::TensorSpec(
-            ttnn::Shape({1, 1, a.num_heads, a.kv_lora_rank + a.rope_dim}),
+            ttnn::Shape({1, 1, a.num_tokens * a.num_heads, a.kv_lora_rank + a.rope_dim}),
             tt::tt_metal::TensorLayout(DataType::BFLOAT16, tt::tt_metal::PageConfig(Layout::TILE), MemoryConfig{})));
     } else {
         specs.push_back(a.q_heads_tiled ? heads(a.qk_head_dim - a.rope_dim) : row(a.num_heads * a.qk_head_dim));

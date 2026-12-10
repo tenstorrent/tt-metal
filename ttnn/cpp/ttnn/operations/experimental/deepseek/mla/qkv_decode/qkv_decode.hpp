@@ -59,6 +59,7 @@ std::vector<ttnn::Tensor> qkv_decode(
     const std::optional<ttnn::Tensor>& idx_q_replica = std::nullopt,
     uint32_t cluster_axis = 0,
     bool qkv_a_split = false,
-    const std::optional<ttnn::Tensor>& w_uk = std::nullopt);
+    const std::optional<ttnn::Tensor>& w_uk = std::nullopt,
+    uint32_t num_tokens = 1);
 
 }  // namespace ttnn::experimental::deepseek::mla

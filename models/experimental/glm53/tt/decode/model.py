@@ -36,6 +36,7 @@ the two ranks build, and the traces send and receive on it exactly as on a local
 
 from __future__ import annotations
 
+import os
 from typing import Callable, Optional
 
 import torch
@@ -49,8 +50,9 @@ from models.experimental.glm53.tt.common import (
     WeightLoader,
     row_mem,
     row_norm,
+    verify_mem,
 )
-from models.experimental.glm53.tt.decode.attention import DecodeStep, IndexerState
+from models.experimental.glm53.tt.decode.attention import VERIFY_TOKENS, DecodeStep, IndexerState, VerifyStep
 from models.experimental.glm53.tt.decode.decoder_layer import GLM53DecoderLayer, flush
 
 L1 = ttnn.L1_MEMORY_CONFIG
@@ -61,11 +63,32 @@ D2D_L1_BYTES = 16384
 D2H_CORE = ttnn.CoreCoord(0, 3)
 D2H_FIFO_BYTES = 4032  # one pinned 4 KB host page minus the trailing bytes_acked counter
 MAX_AHEAD = D2H_FIFO_BYTES // (PACKET * 4) - 1  # generation steps the host may lag the device by
+# The LM head's weight dtype (GLM53_LM_HEAD_DTYPE: bf4, the default, as deepseek_v41_flash's head -- half the bytes
+# of bf8, the head ~1.0 -> ~0.73 ms on a TP8 column and the same greedy tokens over the full model -- or bf8), streamed
+# by each of the main model's and the MTP head's LM head matmuls
+LM_HEAD_DTYPE = {"bf8": ttnn.bfloat8_b, "bf4": ttnn.bfloat4_b}[os.environ.get("GLM53_LM_HEAD_DTYPE", "bf4")]
 
 
-def packet(token: int, pos: int) -> torch.Tensor:
+# The MTP verify step's packet (``GLM53_MTP``: two tokens per step). In: ``[t, pos, draft, force, e, e_valid, ...]`` --
+# rows ``t`` at ``pos`` and ``draft`` at ``pos + 1``; ``force`` accepts the draft whatever the model says (a prompt step,
+# whose draft is the next prompt token); ``e`` (with ``e_valid``) the token at ``pos + 2`` when known (the prompt's),
+# for the MTP head's second row. Out: the next step's in-packet in slots 0 .. 5 (``[next, next_pos, draft, 0, 0, 0]``)
+# and what this step committed: ``y0`` (the token at ``pos + 1``), ``y1`` (at ``pos + 2``), ``acc`` (y1 is valid).
+V_TOK, V_POS, V_DRAFT, V_FORCE, V_E, V_E_VALID, V_Y0, V_Y1, V_ACC = range(9)
+
+
+def verify_packet(token: int, pos: int, draft: int, force: bool = False, e: Optional[int] = None) -> torch.Tensor:
     p = torch.zeros(1, 1, 1, PACKET, dtype=torch.int32)
-    p[0, 0, 0, 0], p[0, 0, 0, 1] = int(token), int(pos)
+    p[0, 0, 0, V_TOK], p[0, 0, 0, V_POS], p[0, 0, 0, V_DRAFT], p[0, 0, 0, V_FORCE] = token, pos, draft, int(force)
+    if e is not None:
+        p[0, 0, 0, V_E], p[0, 0, 0, V_E_VALID] = e, 1
+    return p
+
+
+def packet(token: int, pos: int, next_token: int = 0) -> torch.Tensor:
+    """``[token, pos, next_token, 0 ...]``: ``next_token`` (a prompt step's next prompt token) feeds the MTP head."""
+    p = torch.zeros(1, 1, 1, PACKET, dtype=torch.int32)
+    p[0, 0, 0, 0], p[0, 0, 0, 1], p[0, 0, 0, 2] = int(token), int(pos), int(next_token)
     return p
 
 
@@ -173,8 +196,11 @@ class GLM53DecodeStage:
         max_seq: int,
         first: bool,
         last: bool,
+        mtp_src=None,
+        verify: bool = False,
     ):
         self.ctx, self.cfg, self.first, self.last = ctx, cfg, first, last
+        self.verify = verify  # the MTP verify step (two tokens per step) instead of the one-token step
         self.hidden = cfg.hidden_size
         self.layer_ids = layer_ids
         self.layers: list[GLM53DecoderLayer] = []
@@ -198,6 +224,7 @@ class GLM53DecodeStage:
                 WeightLoader(ctx, cache_dir, f"L{i}"),
                 max_seq=max_seq,
                 indexer_source=src_layer,
+                verify=verify,
             )
             built[i] = layer
             self.layers.append(layer)
@@ -216,15 +243,92 @@ class GLM53DecodeStage:
             self.final_norm = load("norm", lambda: model_src.final_norm().float().reshape(1, 1, 1, -1))
             # [D, V / tp] per chip, interleaved: the 72-core 1D matmul (~1.3 ms) beats the 12-core DRAM-sharded one
             # (~2.3 ms, compute bound at 101 output tiles per core)
-            self.lm_head = load("lm_head", lambda: model_src.lm_head().t(), dtype=ttnn.bfloat8_b, shard_dim=-1)
+            self.lm_head = load("lm_head", lambda: model_src.lm_head().t(), dtype=LM_HEAD_DTYPE, shard_dim=-1)
             self.vocab_local = self.lm_head.shape[-1]
             self.vocab_offset, _ = argmax_constants(ctx, self.vocab_local)
+        # the MTP head (layer 78) on the last stage: drafts the token after the one the LM head picks
+        self.mtp = None
+        if last and mtp_src is not None:
+            from models.experimental.glm53.tt.decode.mtp import GLM53MTP
+
+            self.mtp = GLM53MTP(ctx, cfg, mtp_src, model_src, cache_dir, max_seq=max_seq, verify=verify)
+        assert not verify or not last or self.mtp is not None, "the verify step drafts with the MTP head"
 
     def embed_token(self, pkt: ttnn.Tensor) -> ttnn.Tensor:
         """The packet's token -> its embedding as the residual row (:func:`~..common.row_mem`)."""
         tok = ttnn.reshape(ttnn.typecast(ttnn.slice(pkt, (0, 0, 0, 0), (1, 1, 1, 1)), ttnn.uint32), (1, 1))
         e = ttnn.reshape(ttnn.embedding(tok, self.embed, layout=RM, dtype=ttnn.bfloat16), (1, 1, 1, self.hidden))
         return ttnn.to_memory_config(e, row_mem(self.ctx, self.hidden))
+
+    def embed_tokens_verify(self, pkt: ttnn.Tensor, tokens: int = 2) -> ttnn.Tensor:
+        """The verify packet's two tokens (``t``, ``draft``) -> their embeddings as the verify residual stream
+        [1, 1, 2, D] in [2, 32] tiles (:func:`~..common.verify_mem`), tiled straight into it."""
+        tok = ttnn.concat(
+            [
+                ttnn.slice(pkt, (0, 0, 0, V_TOK), (1, 1, 1, V_TOK + 1)),
+                ttnn.slice(pkt, (0, 0, 0, V_DRAFT), (1, 1, 1, V_DRAFT + 1)),
+            ],
+            dim=3,
+        )
+        idx = ttnn.reshape(ttnn.typecast(tok, ttnn.uint32), (1, tokens))
+        e = ttnn.reshape(ttnn.embedding(idx, self.embed, layout=RM, dtype=ttnn.bfloat16), (1, 1, tokens, self.hidden))
+        return ttnn.tilize(e, tile=ttnn.Tile([tokens, 32]), memory_config=verify_mem(self.ctx, self.hidden, tokens))
+
+    def run_layers_verify(self, x: ttnn.Tensor, step: VerifyStep) -> tuple[ttnn.Tensor, Optional[ttnn.Tensor]]:
+        """``run_layers`` for the verify step's residual stream (``forward_verify``)."""
+        assert self.mirror is None, "TODO: the indexer mirror for the verify step"
+        pending = None
+        for layer in self.layers:
+            x, pending = layer.forward_verify(x, pending, step)
+        return x, pending
+
+    def next_packet_verify(
+        self, x: ttnn.Tensor, pending: Optional[ttnn.Tensor], pkt: ttnn.Tensor, zeros: ttnn.Tensor, step: VerifyStep
+    ) -> ttnn.Tensor:
+        """Last stage of a verify step: final norm of both rows -> LM head -> per-row argmax ``y0`` (the token at
+        ``pos + 1``), ``y1`` (at ``pos + 2``); accept the draft when ``force`` or ``y0 == draft``; the MTP head on both
+        rows drafts the token after each; the next packet (see ``V_*``), [1, 1, 1, PACKET] int32 RM in L1. ``zeros`` is
+        [1, 1, 1, PACKET - 6] int32. Accepted: ``[y1, pos + 2, row 1's draft]``; rejected: ``[y0, pos + 1, row 0's]``.
+        """
+        ctx, t, d = self.ctx, step.tokens, self.hidden
+        h = row_norm(
+            x, self.final_norm, self.cfg.rms_norm_eps, residual=pending, memory_config=verify_mem(ctx, d, t), layout=TL
+        )
+        h_rm = row_norm(x, self.final_norm, self.cfg.rms_norm_eps)  # [1, 1, T, D] RM DRAM, the LM head's input
+        lg = ttnn.matmul(ttnn.to_layout(h_rm, TL), self.lm_head, compute_kernel_config=ctx.hifi2, memory_config=DRAM)
+        y = [
+            vocab_sharded_argmax(ctx, ttnn.slice(lg, (0, 0, r, 0), (1, 1, r + 1, self.vocab_local)), self.vocab_offset)
+            for r in range(t)
+        ]
+        f = lambda i: ttnn.typecast(ttnn.to_layout(ttnn.slice(pkt, (0, 0, 0, i), (1, 1, 1, i + 1)), TL), ttnn.float32)
+        fl = lambda v: ttnn.typecast(ttnn.to_layout(v, TL), ttnn.float32)
+        to_i = lambda v: ttnn.to_layout(ttnn.typecast(v, ttnn.int32), RM)
+        y0, y1 = fl(y[0]), fl(y[1])
+        draft_in = f(V_DRAFT)
+        acc = ttnn.logical_or(f(V_FORCE), ttnn.eq(y0, draft_in))  # 1.0 / 0.0
+        nxt = ttnn.where(acc, y1, y0)
+        nxt_pos = ttnn.add(ttnn.add(f(V_POS), 1.0), acc)
+        # the MTP rows' tokens: at pos + 1 the draft if accepted (== y0 unless forced), else y0; at pos + 2 the known
+        # prompt token, else y1
+        m0 = ttnn.where(acc, draft_in, y0)
+        m1 = ttnn.where(f(V_E_VALID), f(V_E), y1)
+        dr = self.mtp.forward_verify(h, [m0, m1], step, self.lm_head, self.vocab_offset)
+        draft = ttnn.where(acc, fl(dr[1]), fl(dr[0]))
+        z3 = ttnn.slice(zeros, (0, 0, 0, 0), (1, 1, 1, 3))
+        return ttnn.concat(
+            [
+                to_i(nxt),
+                to_i(nxt_pos),
+                to_i(draft),
+                z3,
+                y[0],
+                y[1],
+                to_i(acc),
+                ttnn.slice(zeros, (0, 0, 0, 3), (1, 1, 1, PACKET - 6)),
+            ],
+            dim=3,
+            memory_config=L1,
+        )
 
     def run_layers(
         self, x: ttnn.Tensor, step: DecodeStep, idx_in: Optional[ttnn.Tensor] = None
@@ -239,9 +343,18 @@ class GLM53DecodeStage:
         return x, pending
 
     def next_packet(
-        self, x: ttnn.Tensor, pending: Optional[ttnn.Tensor], pkt: ttnn.Tensor, zeros: ttnn.Tensor
+        self,
+        x: ttnn.Tensor,
+        pending: Optional[ttnn.Tensor],
+        pkt: ttnn.Tensor,
+        zeros: ttnn.Tensor,
+        step: Optional[DecodeStep] = None,
+        mtp_from_packet: bool = False,
     ) -> ttnn.Tensor:
-        """Last stage: final norm -> LM head -> argmax; ``[argmax, pos + 1, 0 ...]`` int32 RM in L1.
+        """Last stage: final norm -> LM head -> argmax; ``[argmax, pos + 1, 0 ...]`` int32 RM in L1. With the MTP
+        head, ``[argmax, pos + 1, draft, 0 ...]``: the draft of the token after ``argmax``, from ``argmax`` -- or, with
+        ``mtp_from_packet`` (prompt steps, whose next token is known), from the packet's slot 2, which the host fills
+        with the next prompt token.
 
         The argmax is two-level: each chip takes the max of its vocab shard and its (global) index, one all-gather
         swaps the ``tp`` pairs, and the first chip holding the largest max wins -- the global argmax with its
@@ -253,7 +366,11 @@ class GLM53DecodeStage:
         tok = vocab_sharded_argmax(ctx, lg, self.vocab_offset)
         pos_f = ttnn.typecast(ttnn.to_layout(ttnn.slice(pkt, (0, 0, 0, 1), (1, 1, 1, 2)), TL), ttnn.float32)
         nxt = ttnn.to_layout(ttnn.typecast(ttnn.add(pos_f, 1.0), ttnn.int32), RM)
-        return ttnn.concat([tok, nxt, zeros], dim=3, memory_config=L1)
+        if self.mtp is None:
+            return ttnn.concat([tok, nxt, zeros], dim=3, memory_config=L1)
+        mtp_tok = ttnn.slice(pkt, (0, 0, 0, 2), (1, 1, 1, 3)) if mtp_from_packet else tok
+        draft = self.mtp.forward(h, mtp_tok, step, self.lm_head, self.vocab_offset)
+        return ttnn.concat([tok, nxt, draft, zeros], dim=3, memory_config=L1)
 
 
 class _StageTrace:
@@ -262,9 +379,28 @@ class _StageTrace:
     def __init__(self, stage: GLM53DecodeStage):
         self.stage = stage
         ctx = stage.ctx
+        self.verify = stage.verify
         self.pkt = _l1_zeros(ctx, (1, 1, 1, PACKET), ttnn.int32)  # this step's packet
-        self.row_in = None if stage.first else _l1_zeros(ctx, (1, 1, 1, stage.hidden), ttnn.bfloat16)
-        self.zeros = _l1_zeros(ctx, (1, 1, 1, PACKET - 2), ttnn.int32) if stage.last else None
+        if stage.first:
+            self.row_in = None
+        elif self.verify:  # the verify residual stream, received in its own layout (the layers update it in place)
+            t, d = VERIFY_TOKENS, stage.hidden
+            self.row_in = ttnn.from_torch(
+                torch.zeros(1, 1, t, d),
+                dtype=ttnn.bfloat16,
+                layout=TL,
+                tile=ttnn.Tile([t, 32]),
+                device=ctx.device,
+                memory_config=verify_mem(ctx, d, t),
+                mesh_mapper=ctx.replicate(),
+            )
+        else:
+            self.row_in = _l1_zeros(ctx, (1, 1, 1, stage.hidden), ttnn.bfloat16)
+        if self.verify:
+            n_out = 6  # [next, next_pos, draft, 0, 0, 0]; the zeros fill the rest
+        else:
+            n_out = 3 if stage.last and stage.mtp is not None else 2  # [token, pos(, draft)]
+        self.zeros = _l1_zeros(ctx, (1, 1, 1, PACKET - n_out), ttnn.int32) if stage.last else None
         self.idx_in = None if stage.mirror is None else _l1_zeros(ctx, (1, 1, 1, stage.mirror.width), ttnn.bfloat16)
         self.d2h = None
         if stage.last:
@@ -282,6 +418,8 @@ class _StageTrace:
         (see the module docstring). A single-stage pipeline uses both halves."""
         recv_loop, send_loop = form
         st = self.stage
+        if self.verify:
+            return self._graph_verify(recv_loop, send_loop)
         if st.first:
             if recv_loop and self.loop_recv is not None:  # single stage: the last step already copied it in
                 ttnn.experimental.recv_direct_async(self.pkt, self.loop_recv)
@@ -295,7 +433,7 @@ class _StageTrace:
         step = DecodeStep.from_packet(st.cfg, self.pkt, st.tables)
         x, pending = st.run_layers(x, step, self.idx_in)
         if st.last:
-            nxt = st.next_packet(x, pending, self.pkt, self.zeros)
+            nxt = st.next_packet(x, pending, self.pkt, self.zeros, step, mtp_from_packet=not send_loop)
             ttnn.experimental.send_async_d2h(ttnn.reshape(nxt, (1, PACKET)), self.d2h)
             if send_loop:
                 if self.loop_send is None:  # single stage (no fabric link to itself): the next step's packet in place
@@ -310,6 +448,35 @@ class _StageTrace:
             ttnn.experimental.send_direct_async(self.pkt, self.send)
             if st.export is not None:
                 ttnn.experimental.send_direct_async(st.export.flat, self.send)
+
+    def _graph_verify(self, recv_loop: bool, send_loop: bool) -> None:
+        """``graph`` for the MTP verify step: the residual stream is the two token rows in [2, 32] tiles
+        (:func:`~..common.verify_mem`), sent and received in that layout; the last stage accepts / rejects the draft
+        and emits the verify packet (``V_*``)."""
+        st = self.stage
+        if st.first:
+            if recv_loop and self.loop_recv is not None:
+                ttnn.experimental.recv_direct_async(self.pkt, self.loop_recv)
+            x = st.embed_tokens_verify(self.pkt)
+        else:
+            ttnn.experimental.recv_direct_async(self.row_in, self.recv)
+            ttnn.experimental.recv_direct_async(self.pkt, self.recv)
+            x = self.row_in
+        step = VerifyStep.from_packet(st.cfg, self.pkt, st.tables)
+        x, pending = st.run_layers_verify(x, step)
+        if st.last:
+            nxt = st.next_packet_verify(x, pending, self.pkt, self.zeros, step)
+            ttnn.experimental.send_async_d2h(ttnn.reshape(nxt, (1, PACKET)), self.d2h)
+            if send_loop:
+                if self.loop_send is None:
+                    ttnn.copy(nxt, self.pkt)
+                else:
+                    ttnn.experimental.send_direct_async(nxt, self.loop_send)
+        else:
+            last_layer = st.layers[-1]
+            flush(x, pending, last_layer.input_norm, last_layer.eps)
+            ttnn.experimental.send_direct_async(x, self.send)
+            ttnn.experimental.send_direct_async(self.pkt, self.send)
 
     def forms(self) -> list[tuple[bool, bool]]:
         """The forms this stage is ever run in."""
@@ -368,8 +535,11 @@ class GLM53TracedDecoder:
             assert st.first == (i == 0) and st.last == (i == n - 1), f"stage {i}: first / last flags"
         self.n_stages = n
         self.stages = {i: _StageTrace(s) for i, s in zip(mine, stages)}  # global stage index -> trace
+        self.verify = stages[0].verify  # MTP speculative decode: two tokens a step (see V_*)
+        assert all(s.verify == self.verify for s in stages), "every stage runs the same step"
         self.max_seq = max_seq
-        self.max_pos = max_seq - 2  # max_seq - 2 / - 1 are the warm-up's scratch rows
+        # the warm-up's scratch rows: max_seq - 2 / - 1 (the verify step: max_seq - 4 .. - 1)
+        self.max_pos = max_seq - (4 if self.verify else 2)
         # every socket and persistent buffer exists before the first trace on any stage; the links are visited in the
         # same order on every rank, which builds its rank-scoped ends in that order
         links = [(i, i + 1, "send", "recv") for i in range(n - 1)]
@@ -394,6 +564,10 @@ class GLM53TracedDecoder:
         # stage 0 receives it: after prefill / generate one such packet is outstanding (generate continues from it).
         # ``release`` drains it, or the last stage's program never finishes and closing the mesh hangs.
         self.loop_pending = False
+        # with the MTP head: position -> the token there (prompt and generated) and -> the draft made for it
+        self.tokens: dict[int, int] = {}
+        self.drafts: dict[int, int] = {}
+        self.verify_steps = self.verify_accepted = 0  # generation steps and drafts accepted (verify)
         self._warm_up_and_capture()
 
     @property
@@ -420,7 +594,18 @@ class GLM53TracedDecoder:
 
     def _warm_up_and_capture(self) -> None:
         """Compile every form eagerly at the scratch rows (host -> loop at max_seq - 2, then loop -> host at
-        max_seq - 1, which consumes the looped packet), then capture each."""
+        max_seq - 1, which consumes the looped packet), then capture each. The verify step: a forced pair at
+        max_seq - 4, whose looped packet is the pair at max_seq - 2."""
+        if self.verify:
+            self._write(verify_packet(0, self.max_seq - 4, 0, force=True))
+            self._run("host", "loop", eager=True)
+            self._read()
+            self._run("loop", "host", eager=True)
+            self._read()
+            for st in self.stages.values():
+                for f in st.forms():
+                    st.capture(f)
+            return
         self._write(packet(0, self.max_seq - 2))
         self._run("host", "loop", eager=True)
         self._read()
@@ -432,16 +617,111 @@ class GLM53TracedDecoder:
 
     def prefill(self, ids: list[int]) -> Optional[int]:
         """Feeds the prompt one token per step (positions ``pos ..``) -> the first generated token (``None`` on a rank
-        without the last stage). The last prompt step also hands that token to stage 0 for ``generate``."""
+        without the last stage). The last prompt step also hands that token to stage 0 for ``generate``.
+
+        The verify step takes the prompt two tokens a step (the second as a forced draft), and an odd prompt's last
+        token alone; its last step may commit two tokens, the second kept for ``generate`` (``self.ready``)."""
         assert self.pos + len(ids) <= self.max_pos
+        if self.verify:
+            return self._prefill_verify(ids)
         nxt = None
         for j, tok in enumerate(ids):
-            self._write(packet(tok, self.pos))
+            self._write(packet(tok, self.pos, ids[j + 1] if j + 1 < len(ids) else 0))
             self._run("host", "loop" if j == len(ids) - 1 else "host", eager=False)
             nxt = self._read()
+            self.tokens[self.pos] = tok
+            if nxt is not None:
+                self._record(nxt)
             self.pos += 1
         self.loop_pending = True
         return None if nxt is None else int(nxt[0])
+
+    def _prefill_verify(self, ids: list[int]) -> Optional[int]:
+        big, base = len(ids), self.pos
+        out = None
+        self.ready: list[int] = []  # tokens committed past the one prefill returns, for generate
+        j = 0
+        while j + 1 < big:  # pairs (j, j + 1), the second forced
+            last = j + 2 >= big
+            e = ids[j + 2] if j + 2 < big else None
+            self._write(verify_packet(ids[j], base + j, ids[j + 1], force=True, e=e))
+            self._run("host", "loop" if last else "host", eager=False)
+            out = self._read()
+            self.tokens[base + j], self.tokens[base + j + 1] = ids[j], ids[j + 1]
+            j += 2
+        if j == big - 1:  # an odd prompt's last token alone (any draft: verification is exact)
+            self._write(verify_packet(ids[j], base + j, 0))
+            self._run("host", "loop", eager=False)
+            out = self._read()
+            self.tokens[base + j] = ids[j]
+        self.loop_pending = True
+        if out is None:  # a rank without the last stage: it cannot see whether the last step committed two
+            self.pos = base + big
+            return None
+        got = self._commit_verify(out, prefill_forced=big % 2 == 0)
+        self.pos = int(out[V_POS])  # the next step's position: the last committed token's
+        first, self.ready = got[0], got[1:]
+        return first
+
+    def _commit_verify(self, p: torch.Tensor, prefill_forced: bool = False) -> list[int]:
+        """A verify step's output packet -> the tokens it committed (positions recorded in ``tokens``): ``y0`` at the
+        step's ``pos + 1`` (not for a forced prompt pair, whose ``pos + 1`` is a prompt token) and ``y1`` at
+        ``pos + 2`` when the draft was accepted."""
+        acc = int(p[V_ACC])
+        q = int(p[V_POS]) - 1 - acc  # the step's own position
+        got = []
+        if not prefill_forced:
+            self.tokens[q + 1] = int(p[V_Y0])
+            got.append(int(p[V_Y0]))
+        if acc:
+            self.tokens[q + 2] = int(p[V_Y1])
+            got.append(int(p[V_Y1]))
+        self.drafts[int(p[V_POS]) + 1] = int(p[V_DRAFT])  # the MTP's guess at the next step's pos + 1
+        return got
+
+    def _generate_verify(self, n: int, ahead: int, on_token) -> list[int]:
+        """``generate`` for the verify step: each step commits one or two tokens. On one rank, steps are posted while
+        the ones outstanding could still be needed (each commits at least one token). Across ranks only the last
+        stage's rank sees the tokens, so every rank posts ``n`` steps (at least ``n`` tokens) and the last reads them
+        all; ``seconds_to_n`` is the time to the ``n``-th token (the steps past it are not part of it)."""
+        import time
+
+        t0 = time.perf_counter()
+        self.seconds_to_n = None
+        multi_rank = len(set(self.stage_ranks)) > 1
+        if self.last is None:
+            for _ in range(n):
+                self._run("loop", "loop", eager=False)
+            return []
+        out: list[int] = list(self.ready)
+        self.ready = []
+        posted = read = 0
+        # the steps to post in all: n across ranks; on one rank, as many as could still be needed
+        target = (lambda: n) if multi_rank else (lambda: read + max(n - len(out), 0))
+        while True:
+            while posted - read < ahead and posted < target():
+                self._run("loop", "loop", eager=False)
+                posted += 1
+            if read == posted:
+                break
+            p = self.last.read_packet()
+            read += 1
+            acc = int(p[V_ACC])
+            self.verify_steps += 1
+            self.verify_accepted += acc
+            q = int(p[V_POS]) - 1 - acc
+            assert q == self.pos, f"verify packet position {q} != {self.pos}"
+            got = self._commit_verify(p)
+            self.pos = int(p[V_POS])
+            for t in got:
+                out.append(t)
+                if on_token is not None:
+                    on_token(len(out), t)
+            if self.seconds_to_n is None and len(out) >= n:
+                self.seconds_to_n = time.perf_counter() - t0
+        assert posted == read
+        self.ready = out[n:]  # a last step's second token beyond n: the next generate's first
+        return out[:n]
 
     def generate(self, n: int, ahead: int = 32, on_token: Optional[Callable[[int, int], None]] = None) -> list[int]:
         """``n`` more tokens, the loop closed on device. Keeps up to ``ahead`` steps of traces posted beyond the
@@ -449,6 +729,8 @@ class GLM53TracedDecoder:
         last stage reads nothing: it posts all ``n`` steps (each parks on its receive) and returns ``[]``."""
         assert 0 < ahead <= MAX_AHEAD and self.pos + n <= self.max_pos
         assert self.loop_pending, "generate continues from prefill's (or the previous generate's) looped packet"
+        if self.verify:
+            return self._generate_verify(n, ahead, on_token)
         if self.last is None:
             for _ in range(n):
                 self._run("loop", "loop", eager=False)
@@ -462,11 +744,26 @@ class GLM53TracedDecoder:
                 posted += 1
             p = self.last.read_packet()
             assert int(p[1]) == self.pos + 1, f"packet position {int(p[1])} != {self.pos + 1}"
+            self._record(p)
             self.pos += 1
             out.append(int(p[0]))
             if on_token is not None:
                 on_token(len(out), int(p[0]))
         return out
+
+    def _record(self, p: torch.Tensor) -> None:
+        """A step's output packet ``[t, pos, draft]``: ``t`` is the token at ``pos``, ``draft`` the MTP's guess at
+        ``pos + 1``."""
+        pos = int(p[1])
+        self.tokens[pos] = int(p[0])
+        if self.last.stage.mtp is not None:
+            self.drafts[pos + 1] = int(p[2])
+
+    def mtp_acceptance(self, start: int = 0, end: Optional[int] = None) -> tuple[int, int]:
+        """``(drafts matching the token later produced, drafts checked)`` over positions ``[start, end)``."""
+        end = self.pos + 1 if end is None else end
+        hits = [self.drafts[q] == self.tokens[q] for q in range(start, end) if q in self.drafts and q in self.tokens]
+        return sum(hits), len(hits)
 
     def drain(self) -> None:
         """Receives the outstanding looped packet on stage 0 (eagerly), so the last stage's send completes; then

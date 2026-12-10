@@ -65,6 +65,15 @@ void bind_flash_mqa_decode(::nanobind::module_& mod) {
                 ``cos`` / ``sin`` are required, TILE ``[1, 1, num_rows, rope_dim]`` (tile ``(num_rows, 32)`` or
                 32x32), row ``j`` for block row ``j``. Returns TILE ``(num_rows, 32)``
                 ``[1, 1, num_rows, heads * head_dim]``.
+            Token rows (``num_rows`` > 1 without ``new_kv``, any architecture): ``num_rows`` independent one-token
+                attentions in one program, e.g. the tokens of a speculative verify step under a top-k selection.
+                ``q`` is ``[1, 1, num_rows * heads, head_dim]`` (row-major, or 32x32 TILE) with token ``j``'s heads at
+                rows ``[j * heads, (j + 1) * heads)``; token ``j`` attends rows ``[j * cap, j * cap + n_j)`` of ``kv``
+                (``cap`` = ``ring_rows``, or ``kv``'s rows / ``num_rows``) with ``lengths`` ``[n_0, 0, n_1, 0, ...]``
+                (one ``[ring_valid, selected_valid]`` pair per token, ring only); ``head_dim_v`` is supported. Token
+                ``j``'s head groups run on their own core rows. The output is row-major ``[1, 1, num_rows * heads,
+                head_dim_v]`` (q's row order) or, for a TILE q, TILE ``[1, heads, num_rows, head_dim_v]`` in
+                ``(num_rows, 32)`` tiles (head ``h``'s tokens in one tile row). No ``selected_kv``, sink or RoPE.
             dense_selected (bool): block mode: row ``j``'s selected rows are the first ``n_j`` rows of
                 ``selected_kv`` from ``selected_row_offset + selected_first_row`` (a shared ``dense_kv``) instead of
                 its own block starting ``j * selected_capacity`` rows later (per-row selections;
@@ -75,7 +84,7 @@ void bind_flash_mqa_decode(::nanobind::module_& mod) {
                 per group); 0 picks the most that divides ``num_rows`` and fits the grid's height.
 
             head_dim_v (int): V's width, the first ``head_dim_v`` columns of each K row (MLA: K = ``[latent | rope]``,
-                V = the latent); 0 (default) is ``head_dim`` (K == V). Single-row mode only.
+                V = the latent); 0 (default) is ``head_dim`` (K == V). Single-row and token-rows modes only.
 
         Returns:
             ttnn.Tensor: ``[1, 1, heads, head_dim_v]`` bfloat16 row-major (block mode: see ``num_rows``).

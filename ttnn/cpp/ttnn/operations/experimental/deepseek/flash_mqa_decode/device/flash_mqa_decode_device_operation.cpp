@@ -37,12 +37,13 @@ void FlashMqaDecodeDeviceOperation::validate_on_program_cache_miss(
         q_shape.rank() == 4 && q_shape[0] == 1 && q_shape[1] == 1,
         "flash_mqa_decode: q must be [1, 1, heads, head_dim], got {}",
         q_shape);
+    const bool tokens = token_rows(args, tensor_args);
     TT_FATAL(
         q.dtype() == DataType::BFLOAT16 &&
             (q.layout() == Layout::ROW_MAJOR ||
-             (args.num_rows == 1 && q.layout() == Layout::TILE && q.tensor_spec().tile().get_height() == 32 &&
-              q.tensor_spec().tile().get_width() == 32)),
-        "flash_mqa_decode: q must be bfloat16, row-major (or 32x32 TILE with num_rows == 1)");
+             ((args.num_rows == 1 || tokens) && q.layout() == Layout::TILE &&
+              q.tensor_spec().tile().get_height() == 32 && q.tensor_spec().tile().get_width() == 32)),
+        "flash_mqa_decode: q must be bfloat16, row-major (or 32x32 TILE with num_rows == 1 or token rows)");
     const uint32_t rows = args.num_rows;
     TT_FATAL(
         rows == 1 || rows == 2 || rows == 4 || rows == 8, "flash_mqa_decode: num_rows ({}) must be 1, 2, 4 or 8", rows);
@@ -57,10 +58,12 @@ void FlashMqaDecodeDeviceOperation::validate_on_program_cache_miss(
         "flash_mqa_decode: head_dim_v ({}) must be a multiple of 256 within head_dim ({}), a multiple of 64",
         head_dim_v,
         head_dim);
-    TT_FATAL(rows == 1 || head_dim_v == head_dim, "flash_mqa_decode: head_dim_v != head_dim needs num_rows == 1");
     TT_FATAL(
-        rows == 1 || q.device()->arch() == tt::ARCH::BLACKHOLE,
-        "flash_mqa_decode: num_rows > 1 (block mode) is only supported on Blackhole");
+        rows == 1 || tokens || head_dim_v == head_dim,
+        "flash_mqa_decode: head_dim_v != head_dim needs num_rows == 1 (or token rows)");
+    TT_FATAL(
+        rows == 1 || tokens || q.device()->arch() == tt::ARCH::BLACKHOLE,
+        "flash_mqa_decode: num_rows > 1 with new_kv (block mode) is only supported on Blackhole");
 
     TT_FATAL(
         args.k_chunk_size % 64 == 0 && args.k_chunk_size >= 64 && args.k_chunk_size <= 448,
@@ -102,7 +105,29 @@ void FlashMqaDecodeDeviceOperation::validate_on_program_cache_miss(
         args.ring_rows,
         args.k_chunk_size,
         kv.logical_shape()[2]);
-    if (rows > 1) {
+    if (tokens) {
+        const uint32_t kv_rows = kv.logical_shape()[2];
+        const uint32_t cap = args.ring_rows ? args.ring_rows : kv_rows / rows;
+        TT_FATAL(
+            cap > 0 && cap % args.k_chunk_size == 0 && rows * cap <= kv_rows,
+            "flash_mqa_decode: token rows need {} blocks of kv rows, each a multiple of k_chunk_size ({}), within "
+            "kv's {} rows (ring_rows {})",
+            rows,
+            args.k_chunk_size,
+            kv_rows,
+            args.ring_rows);
+        TT_FATAL(
+            !tensor_args.selected_kv.has_value() && !tensor_args.attention_sink.has_value() &&
+                !tensor_args.cos.has_value() && !args.dense_selected,
+            "flash_mqa_decode: token rows take kv only (no selected_kv, attention_sink, cos / sin or dense_selected)");
+        TT_FATAL(
+            (lengths.dtype() == DataType::INT32 || lengths.dtype() == DataType::UINT32) &&
+                lengths.layout() == Layout::ROW_MAJOR && lengths.logical_shape()[-1] >= 2 * rows,
+            "flash_mqa_decode: {} token rows need row-major int32 lengths [n_0, 0, n_1, 0, ...], got {} {}",
+            rows,
+            lengths.dtype(),
+            lengths.logical_shape());
+    } else if (rows > 1) {
         TT_FATAL(
             tensor_args.new_kv.has_value(), "flash_mqa_decode: num_rows > 1 needs new_kv (the block's new kv rows)");
         const auto& new_kv = tensor_args.new_kv.value();
@@ -222,6 +247,14 @@ void FlashMqaDecodeDeviceOperation::validate_on_program_cache_miss(
     auto* device = q.device();
     const auto grid = device->compute_with_storage_grid_size();
     TT_FATAL(
+        !tokens || (args.num_s_blocks <= grid.x && heads / kHeadsPerCore * rows <= grid.y),
+        "flash_mqa_decode: {} S-blocks x {} head groups x {} token rows do not fit the {}x{} grid",
+        args.num_s_blocks,
+        heads / kHeadsPerCore,
+        rows,
+        grid.x,
+        grid.y);
+    TT_FATAL(
         rows == 1 || (args.row_groups >= 1 && rows % args.row_groups == 0),
         "flash_mqa_decode: row_groups ({}) must divide num_rows ({})",
         args.row_groups,
@@ -243,6 +276,21 @@ void FlashMqaDecodeDeviceOperation::validate_on_program_cache_miss(
 
 FlashMqaDecodeDeviceOperation::spec_return_value_t FlashMqaDecodeDeviceOperation::compute_output_specs(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
+    if (token_rows(args, tensor_args)) {
+        const auto& q_shape = tensor_args.q.logical_shape();
+        const uint32_t heads = q_shape[2] / args.num_rows;
+        if (tensor_args.q.layout() == Layout::TILE) {
+            return TensorSpec(
+                ttnn::Shape({1, heads, args.num_rows, args.head_dim_v}),
+                TensorLayout(
+                    DataType::BFLOAT16,
+                    PageConfig(Layout::TILE, tt::tt_metal::Tile({args.num_rows, tt::constants::TILE_WIDTH})),
+                    args.output_mem_config));
+        }
+        return TensorSpec(
+            ttnn::Shape({1, 1, q_shape[2], args.head_dim_v}),
+            TensorLayout(DataType::BFLOAT16, PageConfig(Layout::ROW_MAJOR), args.output_mem_config));
+    }
     if (args.num_rows > 1) {
         const auto& q_shape = tensor_args.q.logical_shape();
         const uint32_t width = q_shape[2] / args.num_rows * q_shape[3];
@@ -299,7 +347,13 @@ ttnn::Tensor flash_mqa_decode(
         /*default_fp32_acc=*/false,
         /*default_l1_acc=*/false);
     tt::tt_metal::MemoryConfig output_mem_config = memory_config.value_or(q.memory_config());
-    if (num_rows > 1 && !memory_config.has_value() && q.memory_config().is_sharded()) {
+    const bool block_mode = num_rows > 1 && new_kv.has_value();
+    if (num_rows > 1 && !block_mode) {
+        output_mem_config = memory_config.value_or(
+            tt::tt_metal::MemoryConfig(tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM));
+        row_groups = num_rows;  // token rows: each token on its own rows of cores
+    }
+    if (block_mode && !memory_config.has_value() && q.memory_config().is_sharded()) {
         // The block on one core: q's first shard core, as the one-row output sits on q's (only) core.
         const auto& q_grid = q.memory_config().shard_spec()->grid;
         const auto first = q_grid.ranges().front().start_coord;
@@ -310,7 +364,7 @@ ttnn::Tensor flash_mqa_decode(
             tt::tt_metal::ShardSpec(
                 CoreRangeSet(CoreRange(first, first)), {num_rows, width}, tt::tt_metal::ShardOrientation::ROW_MAJOR));
     }
-    if (num_rows > 1 && row_groups == 0) {
+    if (block_mode && row_groups == 0) {
         // As many row groups as divide the rows and fit the grid's height under the head groups.
         const uint32_t grid_y = q.device()->compute_with_storage_grid_size().y;
         const uint32_t head_groups = std::max<uint32_t>(

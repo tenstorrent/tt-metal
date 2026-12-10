@@ -21,6 +21,13 @@
 //   Outputs are row 0 of each tile (2 x 32 B of its two upper faces), written as 64 B pieces of a ROW_MAJOR row
 //   (q_heads_tiled: into row 0 of each head's q_nope / q_rope tile).
 //
+//   num_tokens T > 1 (a verify step, qkv_a_split + absorb): x and every row tile above are [T, 32] tiles (T * 64 B), so
+//             phase 1 and the gathers move T rows for the cost of one; each phase-1 core reads its own K range of x
+//             (no multicast). Phase 2 lays rows 0..T-1 of each 32x32 tile out (the rest zeroed) and normalizes per row:
+//             the squares' row sums are diag(G) of G = sum_t x_t @ x_t^T, spread along each row as (G * I) @ ONES.
+//             Outputs: token t's row of each tile to its own place (rows t * heads + h of the MQA query; kv / key cache
+//             row cache_pos + t; row t of idx_w_out's shard; the replica's token-t block, one fabric run per token).
+//
 //   The fused DSA indexer (precomputed row only):
 //             query: the chip's indexer heads are extra q tiles after q's: s_q * (q_a @ idx_wq_b), RoPE on each head's
 //                    LEADING rope tiles, written into the q_idx row.
@@ -165,6 +172,7 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
     const operation_attributes_t& a, const tensor_args_t& t, tensor_return_value_t& outputs, const Gather* gather) {
     auto* device = t.x.device();
     const uint32_t k_tiles = a.precomputed_qkv_a ? 1u : t.x.logical_shape()[-1] / TILE;  // CB_X unused then
+    const uint32_t tokens = a.num_tokens;  // the row tiles' height (1: 1x32)
     const uint32_t q_lora_t = a.q_lora_rank / TILE;
     const uint32_t kv_lora_t = a.kv_lora_rank / TILE;
     const uint32_t rope_t = a.rope_dim / TILE;
@@ -221,10 +229,10 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
 
     tt::tt_metal::ProgramDescriptor desc;
     desc.cbs = {
-        make_cb(CB_X, bf16, k_tiles, all_cores, 1),
+        make_cb(CB_X, bf16, k_tiles, all_cores, tokens),
         make_cb(CB_W1, w1_format, a.precomputed_qkv_a ? 1u : (ks > 1 ? k_piece : p1_max * k_tiles), all_cores),
-        make_cb(CB_P1_OUT, bf16, 2, all_cores, 1),
-        make_cb(CB_ROW, bf16, std::max(n_row, row_slots), all_cores, 1),
+        make_cb(CB_P1_OUT, bf16, 2, all_cores, tokens),
+        make_cb(CB_ROW, bf16, std::max(n_row, row_slots), all_cores, tokens),
         make_cb(CB_QA, bf16, q_lora_t, all_cores),
         make_cb(CB_WQB, wqb_format, q_lora_t * t_q, all_cores),
         make_cb(CB_SCALE_Q, fp32, 1, all_cores),
@@ -241,23 +249,27 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
         make_cb(CB_KV_OUT, bf16, 2, all_cores),
         make_cb(CB_POS, tt::DataFormat::UInt32, 2, all_cores, 1),
     };
+    if (a.idx_key || tokens > 1) {
+        desc.cbs.push_back(make_cb(CB_ONES, bf16, 1, all_cores));  // tokens > 1: the per-row norms' row sums
+    }
     if (a.idx_key) {
         desc.cbs.push_back(make_cb(CB_IK, bf16, ik_t, all_cores));
         desc.cbs.push_back(make_cb(CB_IKN, bf16, 2 * ik_t, all_cores));
-        desc.cbs.push_back(make_cb(CB_ONES, bf16, 1, all_cores));
         desc.cbs.push_back(make_cb(CB_MEAN, fp32, 1, all_cores));
         desc.cbs.push_back(make_cb(CB_KC, fp32, ik_t, all_cores));
         desc.cbs.push_back(make_cb(CB_SCALE_IK, fp32, 1, all_cores));
         desc.cbs.push_back(make_cb(CB_IK_OUT, bf16, 2, all_cores));
     }
+    if (ks > 1 || tokens > 1) {
+        desc.cbs.push_back(make_cb(CB_IDENT, bf16, 1, all_cores));  // tokens > 1: also the per-row norms' diag(G)
+    }
     if (ks > 1) {
-        desc.cbs.push_back(make_cb(CB_PART, fp32, ks - 1, all_cores, 1));
-        desc.cbs.push_back(make_cb(CB_IDENT, bf16, 1, all_cores));
+        desc.cbs.push_back(make_cb(CB_PART, fp32, ks - 1, all_cores, tokens));
         desc.semaphores.push_back(SemaphoreDescriptor{
             .id = kP1PartSem, .core_type = tt::CoreType::WORKER, .core_ranges = all_cores, .initial_value = 0});
     }
     if (a.absorb) {
-        desc.cbs.push_back(make_cb(CB_QN_ROW, bf16, a.num_heads * nope_t, all_cores, 1));
+        desc.cbs.push_back(make_cb(CB_QN_ROW, bf16, a.num_heads * nope_t, all_cores, tokens));
         desc.cbs.push_back(make_cb(CB_QN, bf16, nope_t, all_cores));
         desc.cbs.push_back(
             make_cb(CB_WUK, tt::tt_metal::datatype_to_dataformat_converter(t.w_uk->dtype()), nope_t * t_a, all_cores));
@@ -374,7 +386,7 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
         {"iq_tiles", iq_tiles},
         {"idx_d_bytes", a.idx_head_dim * 2},  // one indexer head's row in the replica
         {"idx_chip_bytes", a.idx_q_heads * a.idx_head_dim * 2},
-        {"idx_rep_bytes", gather != nullptr ? gather->ring_size * a.idx_q_heads * a.idx_head_dim * 2 : 0u},
+        {"idx_rep_bytes", gather != nullptr ? tokens * gather->ring_size * a.idx_q_heads * a.idx_head_dim * 2 : 0u},
         {"idx_ring_size", gather != nullptr ? gather->ring_size : 1u},
         {"absorb", a.absorb ? 1u : 0u},
         {"t_a", std::max(t_a, 1u)},
@@ -387,7 +399,10 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
         {"ks", ks},
         {"p1_part_sem", kP1PartSem},
         {"x_sem", kXSem},
-        {"x_bytes", a.precomputed_qkv_a ? 0u : k_tiles * 64},  // the row as 1x32 bf16 tiles
+        // the row as 1x32 bf16 tiles, multicast by core 0 (tokens > 1: each phase-1 core reads its K range)
+        {"x_bytes", a.precomputed_qkv_a || tokens > 1 ? 0u : k_tiles * 64},
+        {"tokens", tokens},
+        {"heads", a.num_heads},
     };
 
     KernelDescriptor reader{
@@ -605,7 +620,7 @@ tt::tt_metal::WorkloadDescriptor QkvDecodeDeviceOperation::WorkloadFactory::crea
     uint32_t row_landing = 0;
     if (a.qkv_a_split) {
         // the row landing area: an L1 shard on core 0 only, held by the workload (same address on every chip)
-        const uint32_t bytes = ring_size * (t.w_qkv_a->logical_shape()[-1] / TILE) * 64;
+        const uint32_t bytes = ring_size * (t.w_qkv_a->logical_shape()[-1] / TILE) * 64 * a.num_tokens;
         const tt::tt_metal::TensorSpec spec(
             ttnn::Shape({1, 1, 1, bytes / 2}),
             tt::tt_metal::TensorLayout(

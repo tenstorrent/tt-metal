@@ -362,6 +362,31 @@ class GLM53MoE:
         )
         return ttnn.reshape(out, (1, 1, 1, self.hidden))
 
+    def decode_rows(self, x: ttnn.Tensor, memory_config: ttnn.MemoryConfig) -> ttnn.Tensor:
+        """The single-op MoE on an MTP verify step's token rows: x the normed rows [1, 1, T, D] in [T, 32] tiles ->
+        this chip's partial sum [1, 1, T, D], same tiles, written straight into ``memory_config`` (the verify residual
+        layout; the caller all-reduces it). Each row is routed by the op's own router on its own."""
+        assert self.single_op, "decode_rows runs the single-op MoE (GLM_MOE_SINGLE_OP)"
+        t = x.shape[-2]
+        return ttnn.experimental.deepseek.moe.fused_experts(
+            x,
+            gate_up_weights=self.fused.gate_up,
+            down_weights=self.fused.down,
+            num_experts=self.top_k * t,  # an upper bound of the rows' union
+            intermediate_size=self.inter,
+            swiglu_limit=self.limit,
+            top_k=self.top_k,
+            routed_scaling_factor=self.scaling,
+            routing_eps=1e-20,
+            router_weight=self.fe_gate,
+            router_bias=self.fe_bias,
+            router_sigmoid=True,
+            shared_gate_up_weights=self.fused.shared_gate_up,
+            shared_down_weights=self.fused.shared_down,
+            shared_swiglu_limit=self.limit,
+            memory_config=memory_config,
+        )  # the op keeps x's rank: [1, 1, T, D]
+
     def decode_partial(self, x: ttnn.Tensor) -> ttnn.Tensor:
         """``decode_forward`` without the all-reduce: this chip's partial sum (the caller reduces it)."""
         assert self.fused is not None, "the decode step runs on the fused experts op"
