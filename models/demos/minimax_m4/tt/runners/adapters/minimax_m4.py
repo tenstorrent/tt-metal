@@ -19,7 +19,9 @@ Env:
   EXPERT_DTYPE                  bf4 (default) | bf8 routed experts
   M4_LATENT_DTYPE               fp8 (default) | bf16 latent cache
   M4_EXPERT_BANK                1 (default): routed experts from the node-local expert bank (built if missing, ~84 GB
-                                per MoE layer) | 0: drawn on demand from m4ref
+                                per MoE layer) | 0: drawn on demand from m4ref (very slow: > 45 min per MoE layer)
+  M4_EXPERT_BANK_ROOT           bank directory (default node-local /tmp/handrews-m4-prefill/expert_bank). Prebuild it
+                                before the runner opens the mesh: python -m models.demos.minimax_m4.tt.expert_bank
 """
 
 from __future__ import annotations
@@ -133,7 +135,9 @@ class MiniMaxM4PrefillAdapter(PrefillModelAdapter):
         layers = range(params.first_layer_idx, params.first_layer_idx + params.num_layers)
         if os.environ.get("M4_EXPERT_BANK", "1") == "1":
             # Node-local bank (~84 GB per MoE layer, built once, in parallel): fast, needs the disk.
-            weights = BankedSyntheticM4Weights(cfg, seed=seed, layers=list(layers))
+            root = os.environ.get("M4_EXPERT_BANK_ROOT")  # e.g. /dev/shm/... on a node whose /tmp is too small
+            kw = {"root": root} if root else {}
+            weights = BankedSyntheticM4Weights(cfg, seed=seed, layers=list(layers), **kw)
         else:  # experts drawn on demand from m4ref (slower build; for nodes without room for the bank)
             from m4ref import SyntheticM4Weights
 
