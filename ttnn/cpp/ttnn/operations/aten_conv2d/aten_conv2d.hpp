@@ -21,6 +21,8 @@ namespace ttnn {
 //   memory_config   output placement (DRAM interleaved only; default DRAM interleaved)
 //   output_tensor   preallocated output of exactly the spec the op would allocate
 //   scratch_tensor  the NHWC scratch of aten_conv2d_scratch_tensor (allocated per call when absent)
+//   math_fidelity   the matmul's fidelity (default: HiFi2 bfloat16, HiFi4 float32); the plan does not depend on it,
+//                   so one scratch_tensor serves every fidelity
 //
 // Malformed calls throw std::invalid_argument (ValueError); calls outside SUPPORTED throw UnsupportedAxisValue, a plan
 // that fits no L1 window SupportRefusal (device/aten_conv2d_device_operation_types.hpp).
@@ -34,7 +36,8 @@ Tensor aten_conv2d(
     int64_t groups = 1,
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
     const std::optional<Tensor>& output_tensor = std::nullopt,
-    const std::optional<Tensor>& scratch_tensor = std::nullopt);
+    const std::optional<Tensor>& scratch_tensor = std::nullopt,
+    const std::optional<tt::tt_metal::MathFidelity>& math_fidelity = std::nullopt);
 
 // The scratch tensor aten_conv2d uses for these arguments (DRAM interleaved TILE, x's dtype); a caller that keeps it
 // passes it as scratch_tensor and pays no allocation per call.

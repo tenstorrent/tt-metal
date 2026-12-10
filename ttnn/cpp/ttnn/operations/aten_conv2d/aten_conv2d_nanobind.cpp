@@ -135,6 +135,8 @@ void bind_aten_conv2d_operation(nb::module_& mod) {
             memory_config (ttnn.MemoryConfig, optional): output placement, DRAM interleaved (the default).
             output_tensor (ttnn.Tensor, optional): preallocated output matching the spec the op would allocate.
             scratch_tensor (ttnn.Tensor, optional): the caller-held scratch from aten_conv2d_scratch_tensor.
+            math_fidelity (ttnn.MathFidelity, optional): the matmul's fidelity. Defaults to HiFi2 for bfloat16,
+                HiFi4 for float32. The plan (and the scratch) does not depend on it.
 
         Returns:
             ttnn.Tensor: (N, O, H_out, W_out), TILE, x's dtype, zeros in its tile padding.
@@ -155,7 +157,8 @@ void bind_aten_conv2d_operation(nb::module_& mod) {
         nb::arg("groups") = 1,
         nb::arg("memory_config") = nb::none(),
         nb::arg("output_tensor") = nb::none(),
-        nb::arg("scratch_tensor") = nb::none());
+        nb::arg("scratch_tensor") = nb::none(),
+        nb::arg("math_fidelity") = nb::none());
 
     ttnn::bind_function<"aten_conv2d_scratch_tensor">(
         mod,

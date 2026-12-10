@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <tt_stl/fmt.hpp>  // the profiler formats the std::array attributes
+#include <tt-metalium/base_types.hpp>
 
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
@@ -50,6 +51,8 @@ struct AtenConv2dParams {
     bool fp32_sfpu = false;                           // TT_CONV2D_FP32_SFPU == "1" (float32 exact mode)
     WinFallback win_fallback = WinFallback::NONE;
     uint32_t win_fallback_chunk = 0;  // "chunk=N": N; else 0
+    // the matmul's fidelity: the call's math_fidelity, none for the op's own (HiFi2 bfloat16, HiFi4 float32)
+    std::optional<tt::tt_metal::MathFidelity> math_fidelity;
 };
 
 struct AtenConv2dInputs {

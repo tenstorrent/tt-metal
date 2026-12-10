@@ -353,9 +353,10 @@ Tensor aten_conv2d(
     int64_t groups,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output_tensor,
-    const std::optional<Tensor>& scratch_tensor) {
-    const AtenConv2dParams params =
-        resolve_conv_call(x, weight, bias, stride, padding, dilation, groups, memory_config);
+    const std::optional<Tensor>& scratch_tensor,
+    const std::optional<tt::tt_metal::MathFidelity>& math_fidelity) {
+    AtenConv2dParams params = resolve_conv_call(x, weight, bias, stride, padding, dilation, groups, memory_config);
+    params.math_fidelity = math_fidelity;
     const Tensor& prepared = prepared_tensor(x, weight, params);
     if (scratch_tensor.has_value()) {
         return ttnn::prim::aten_conv2d(x, prepared, bias, output_tensor, scratch_tensor, params);

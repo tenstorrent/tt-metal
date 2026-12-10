@@ -15,7 +15,8 @@ using namespace tt::tt_metal;
 
 namespace {
 
-// The Python's bf16 matmul fidelity (aten_conv2d_device.BF16_MATH_FIDELITY); float32 keeps the core's HiFi4.
+// The op's own matmul fidelity where the call gives none (aten_conv2d's math_fidelity): HiFi2 bfloat16 (the Python's
+// aten_conv2d_device.BF16_MATH_FIDELITY), the core's HiFi4 float32.
 constexpr MathFidelity kBf16MathFidelity = MathFidelity::HiFi2;
 constexpr MathFidelity kDefaultMathFidelity = MathFidelity::HiFi4;
 
@@ -99,7 +100,8 @@ planner::ConvPlanInputs conv_plan_inputs(const AtenConv2dParams& attrs, const Te
         .t_p = fp32_dest ? tt::tt_metal::tile_size(DataType::FLOAT32) : tt::tt_metal::tile_size(DataType::BFLOAT16),
         .t_out = tile,
         .t_in = tile,
-        .math_fidelity = dtype == DataType::BFLOAT16 ? kBf16MathFidelity : kDefaultMathFidelity,
+        .math_fidelity = attrs.math_fidelity.value_or(
+            dtype == DataType::BFLOAT16 ? kBf16MathFidelity : kDefaultMathFidelity),
         .fp32_dest_acc_en = fp32_dest,
     };
 }
