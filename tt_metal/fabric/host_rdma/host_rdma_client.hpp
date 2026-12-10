@@ -6,12 +6,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
 #include <unordered_map>
 #include <vector>
 
+#include <internal/fabric/inter_domain.hpp>
 #include "tt_metal/fabric/hw/inc/edm_fabric/host_rdma_service_abi.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
@@ -43,6 +45,9 @@ struct WriteRequest {
     DeviceEndpoint dst_at;
     uint32_t size = 0;
     std::optional<Completion> completion;
+    // Into another fabric domain: out by `exit`, one of this domain's inter-domain ports (get_inter_domain_ports) that
+    // both sides have connected; `dst` then numbers the chip as that domain does.
+    std::optional<internal::InterDomainPort> exit;
 };
 
 // Everything a client needs of a running service. Fixed once the service's owner has opened its channels.
@@ -55,6 +60,8 @@ struct ServiceInfo {
     uint32_t layout_addr = 0;
     // The channel entries whose routers forward toward each destination.
     std::unordered_map<FabricNodeId, std::vector<uint32_t>> channels_toward;
+    // The channel entry each write out of the domain leaves by, per exit port: (exit chip, its link).
+    std::map<std::pair<FabricNodeId, chan_id_t>, uint32_t> channels_out_by;
 };
 
 // The request as the service reads it from a channel queue. `self` is the service's chip.
@@ -107,6 +114,8 @@ public:
     const ServiceInfo& info() const { return info_; }
     // The owner registers a channel it opened after the client was made.
     void add_channel(FabricNodeId dst, uint32_t entry);
+    // The owner registers the channel writes out of the domain by `exit` take.
+    void add_exit_channel(const internal::InterDomainPort& exit, uint32_t entry);
 
 private:
     struct Channel {

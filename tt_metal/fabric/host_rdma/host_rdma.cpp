@@ -48,7 +48,7 @@ namespace {
 namespace sabi = tt::tt_fabric::host_rdma::service_abi;
 
 // How long drain() waits on a device-posted channel (the client's own timeout covers host-posted ones).
-constexpr std::chrono::seconds kServiceTimeout{10};
+constexpr std::chrono::seconds kDevicePostedDrainTimeout{10};
 
 std::unique_ptr<tt_metal::distributed::MeshWorkload> launch_on_tensix(
     tt_metal::distributed::MeshDevice& mesh_device, tt_metal::CoreCoord logical_core, uint32_t layout_addr) {
@@ -325,6 +325,39 @@ uint32_t HostRdmaService::host_channel_on(chan_id_t eth_chan) {
     return entry;
 }
 
+// On the exit chip, the link's own router; elsewhere the router toward the exit chip on the link's routing plane, so
+// the packets reach the exit chip on the plane whose router owns the link.
+uint32_t HostRdmaService::channel_out_by(const internal::InterDomainPort& exit) {
+    const auto& out_by = client_->info().channels_out_by;
+    if (const auto it = out_by.find({exit.node, exit.eth_chan}); it != out_by.end()) {
+        return it->second;
+    }
+    TT_FATAL(
+        exit.has_router && exit.link_trained,
+        "host_rdma: inter-domain port {} chan {} has no router (link trained: {})",
+        exit.node,
+        exit.eth_chan,
+        exit.link_trained);
+    chan_id_t eth_chan = exit.eth_chan;
+    if (exit.node != node_) {
+        const auto& control_plane = context_.get_control_plane();
+        const auto direction = control_plane.get_forwarding_direction(node_, exit.node);
+        TT_FATAL(direction.has_value(), "No router on {} forwards toward the exit chip {}", node_, exit.node);
+        const auto eth_chans = control_plane.get_active_fabric_eth_channels_in_direction(node_, *direction);
+        TT_FATAL(
+            exit.plane < eth_chans.size(),
+            "{} has {} routers toward {}, none on the exit link's routing plane {}",
+            node_,
+            eth_chans.size(),
+            exit.node,
+            exit.plane);
+        eth_chan = eth_chans[exit.plane];
+    }
+    const uint32_t entry = host_channel_on(eth_chan);
+    client_->add_exit_channel(exit, entry);
+    return entry;
+}
+
 uint32_t HostRdmaService::channel_on(chan_id_t eth_chan) {
     const auto& control_plane = context_.get_control_plane();
     for (const Channel& ch : channels_) {
@@ -370,14 +403,18 @@ void HostRdmaService::write(const WriteRequest& request) { write_batch(std::span
 
 void HostRdmaService::write_batch(std::span<const WriteRequest> requests) {
     for (const auto& request : requests) {
-        channel_toward(request.dst);
+        if (request.exit.has_value()) {
+            channel_out_by(*request.exit);
+        } else {
+            channel_toward(request.dst);
+        }
     }
     client_->write_batch(requests);
 }
 
 void HostRdmaService::drain() {
     client_->drain();
-    const auto deadline = std::chrono::steady_clock::now() + kServiceTimeout;
+    const auto deadline = std::chrono::steady_clock::now() + kDevicePostedDrainTimeout;
     for (const auto& ch : channels_) {
         if (!ch.device_posts) {
             continue;
@@ -390,7 +427,7 @@ void HostRdmaService::drain() {
                 std::chrono::steady_clock::now() < deadline,
                 "host_rdma: the service on chip {} did not drain in {} s: {}",
                 chip_,
-                std::chrono::duration_cast<std::chrono::seconds>(kServiceTimeout).count(),
+                std::chrono::duration_cast<std::chrono::seconds>(kDevicePostedDrainTimeout).count(),
                 describe());
         }
     }

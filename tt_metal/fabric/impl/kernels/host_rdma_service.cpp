@@ -101,16 +101,60 @@ FORCE_INLINE abi::Request load_request(const volatile abi::Request& r) {
     q.completion_inc = r.completion_inc;
     q.dst_dev_id = r.dst_dev_id;
     q.dst_mesh_id = r.dst_mesh_id;
+    q.route = r.route;
+    if (q.route != abi::ROUTE_IN_DOMAIN) {  // the exit only for a write into another domain
+        q.out_cable = r.out_cable;
+        q.exit_dev_id = r.exit_dev_id;
+        q.exit_mesh_id = r.exit_mesh_id;
+    }
     return q;
+}
+
+FORCE_INLINE void set_unicast_route(volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr, uint16_t dev_id, uint16_t mesh_id) {
+#ifdef COMPILE_FOR_DRISC
+    fabric_set_unicast_route(hdr, dev_id, mesh_id, routing_table);
+#else
+    fabric_set_unicast_route(hdr, dev_id, mesh_id);
+#endif
+}
+
+// Every routing field is written for every packet: a staging slot carries writes to either domain in turn.
+// Into another domain as tests/tt_metal/tt_fabric/inter_domain/kernels/inter_domain_sender.cpp sends: this domain
+// routes the packet to the exit chip's link, the other domain's VC2 then routes it by dst_start_*.
+FORCE_INLINE void set_route(volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr, const abi::Request& r) {
+    const bool in_domain = r.route == abi::ROUTE_IN_DOMAIN;
+    if (r.route != abi::ROUTE_ON_CABLE) {
+        // one route computation per packet: to the destination, or to the exit chip
+        set_unicast_route(hdr, in_domain ? r.dst_dev_id : r.exit_dev_id, in_domain ? r.dst_mesh_id : r.exit_mesh_id);
+    }
+    if (in_domain) {
+        return;
+    }
+    if (r.route == abi::ROUTE_ON_CABLE) {
+        for (uint32_t b = 0; b < sizeof(hdr->route_buffer); b++) {
+            hdr->route_buffer[b] = 0;
+        }
+        hdr->routing_fields.value = 0;
+        hdr->mcast_params_64 = 0;
+    } else if (r.route == abi::ROUTE_TO_EXIT_CHIP) {
+        // out the link where the route would deliver
+        for (uint32_t b = 0; b < sizeof(hdr->route_buffer); b++) {
+            if (hdr->route_buffer[b] & Routing2DCodec::ACTION_LOCAL_DELIVER) {
+                hdr->route_buffer[b] = r.out_cable;
+            }
+        }
+    } else {
+        hdr->inter_domain_exit.mesh_id = r.exit_mesh_id;
+        hdr->inter_domain_exit.chip_id = static_cast<uint8_t>(r.exit_dev_id);
+        hdr->inter_domain_exit.action = r.out_cable;
+    }
+    hdr->dst_start_mesh_id = r.dst_mesh_id;
+    hdr->dst_start_chip_id = r.dst_dev_id;
 }
 
 FORCE_INLINE void form_header(uint32_t addr, const ChannelState& s, uint32_t payload, bool last) {
     auto* hdr = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(addr);
-#ifdef COMPILE_FOR_DRISC
-    fabric_set_unicast_route(hdr, s.req.dst_dev_id, s.req.dst_mesh_id, routing_table);
-#else
-    fabric_set_unicast_route(hdr, s.req.dst_dev_id, s.req.dst_mesh_id);
-#endif
+    set_route(hdr, s.req);
     const uint64_t dst = get_noc_addr(s.req.dst.x, s.req.dst.y, s.req.dst.addr + s.bytes_packetized);
     if (last && s.req.completion_inc != 0) {
         hdr->to_noc_fused_unicast_write_atomic_inc(

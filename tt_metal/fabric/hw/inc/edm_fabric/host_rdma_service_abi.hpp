@@ -20,6 +20,12 @@ inline constexpr uint32_t PAYLOAD_ALIGNMENT = 64;
 
 static_assert((QUEUE_DEPTH & (QUEUE_DEPTH - 1)) == 0);
 
+// Request::route: where a write's packets go.
+inline constexpr uint8_t ROUTE_IN_DOMAIN = 0;     // dst_* is a chip of this domain
+inline constexpr uint8_t ROUTE_ON_CABLE = 1;      // into another domain; this chip is the exit, the channel its cable's
+inline constexpr uint8_t ROUTE_TO_EXIT_CHIP = 2;  // into another domain, by an exit chip of this mesh
+inline constexpr uint8_t ROUTE_TO_EXIT_MESH = 3;  // into another domain, by an exit chip of another mesh of this domain
+
 struct Endpoint {
     uint32_t addr;
     uint16_t x;
@@ -35,7 +41,14 @@ struct Request {
     uint32_t completion_inc;  // 0: no completion
     uint16_t dst_dev_id;
     uint16_t dst_mesh_id;
-    uint32_t pad[7];
+    // Into another domain (route != ROUTE_IN_DOMAIN): dst_* numbers a chip of that domain, and the packets leave this
+    // domain by the exit chip's inter-domain link whose direction bit is out_cable.
+    uint8_t route;
+    uint8_t out_cable;
+    uint16_t exit_dev_id;
+    uint16_t exit_mesh_id;
+    uint16_t pad16;
+    uint32_t pad[5];
 };
 static_assert(sizeof(Request) == 64);
 

@@ -19,11 +19,26 @@ constexpr std::chrono::seconds kServiceTimeout{10};
 
 namespace sabi = tt::tt_fabric::host_rdma::service_abi;
 
+// As ControlPlane::routing_direction_to_eth_direction, which a client without a Metal device cannot call.
+eth_chan_directions eth_direction_of(RoutingDirection direction) {
+    switch (direction) {
+        case RoutingDirection::N: return eth_chan_directions::NORTH;
+        case RoutingDirection::S: return eth_chan_directions::SOUTH;
+        case RoutingDirection::E: return eth_chan_directions::EAST;
+        case RoutingDirection::W: return eth_chan_directions::WEST;
+        case RoutingDirection::Z: return eth_chan_directions::Z;
+        default: TT_THROW("host_rdma: an inter-domain port has no link direction");
+    }
+}
+
 }  // namespace
 
 sabi::Request encode_request(const WriteRequest& request, FabricNodeId self) {
     TT_FATAL(request.size > 0, "A host_rdma write needs data");
-    TT_FATAL(request.dst != self, "A host_rdma write goes to another chip (the destination is the source, {})", self);
+    TT_FATAL(
+        request.exit.has_value() || request.dst != self,
+        "A host_rdma write goes to another chip (the destination is the source, {})",
+        self);
     TT_FATAL(
         request.src.addr % sabi::NOC_ALIGNMENT == 0 && request.dst_at.addr % sabi::NOC_ALIGNMENT == 0 &&
             request.size % sabi::NOC_ALIGNMENT == 0,
@@ -43,6 +58,16 @@ sabi::Request encode_request(const WriteRequest& request, FabricNodeId self) {
     r.size = request.size;
     r.dst_dev_id = static_cast<uint16_t>(request.dst.chip_id);
     r.dst_mesh_id = static_cast<uint16_t>(*request.dst.mesh_id);
+    r.route = sabi::ROUTE_IN_DOMAIN;
+    if (request.exit.has_value()) {
+        const auto& exit = *request.exit;
+        r.route = exit.node == self                   ? sabi::ROUTE_ON_CABLE
+                  : exit.node.mesh_id == self.mesh_id ? sabi::ROUTE_TO_EXIT_CHIP
+                                                      : sabi::ROUTE_TO_EXIT_MESH;
+        r.out_cable = static_cast<uint8_t>(1u << eth_direction_of(exit.direction));
+        r.exit_dev_id = static_cast<uint16_t>(exit.node.chip_id);
+        r.exit_mesh_id = static_cast<uint16_t>(*exit.node.mesh_id);
+    }
     if (request.completion.has_value()) {
         r.completion = {
             static_cast<uint32_t>(request.completion->addr),
@@ -83,6 +108,9 @@ HostRdmaClient::HostRdmaClient(std::unique_ptr<ServiceL1> l1, ServiceInfo info) 
             channel(entry);
         }
     }
+    for (const auto& [exit, entry] : info_.channels_out_by) {
+        channel(entry);
+    }
 }
 
 void HostRdmaClient::add_channel(FabricNodeId dst, uint32_t entry) {
@@ -90,6 +118,11 @@ void HostRdmaClient::add_channel(FabricNodeId dst, uint32_t entry) {
     if (std::find(entries.begin(), entries.end(), entry) == entries.end()) {
         entries.push_back(entry);
     }
+    channel(entry);
+}
+
+void HostRdmaClient::add_exit_channel(const internal::InterDomainPort& exit, uint32_t entry) {
+    info_.channels_out_by[{exit.node, exit.eth_chan}] = entry;
     channel(entry);
 }
 
@@ -113,6 +146,16 @@ HostRdmaClient::Channel& HostRdmaClient::channel(uint32_t entry) {
 }
 
 uint32_t HostRdmaClient::channel_entry(const WriteRequest& request, uint32_t flow) const {
+    if (request.exit.has_value()) {
+        const auto it = info_.channels_out_by.find({request.exit->node, request.exit->eth_chan});
+        TT_FATAL(
+            it != info_.channels_out_by.end(),
+            "The host_rdma service on {} has no channel out by {} chan {}",
+            info_.node,
+            request.exit->node,
+            request.exit->eth_chan);
+        return it->second;
+    }
     const auto it = info_.channels_toward.find(request.dst);
     TT_FATAL(
         it != info_.channels_toward.end() && !it->second.empty(),

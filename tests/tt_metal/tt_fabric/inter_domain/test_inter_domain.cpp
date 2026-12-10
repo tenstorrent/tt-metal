@@ -44,6 +44,8 @@
 #include "tt_metal/fabric/fabric_context.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_interface.hpp"
 #include "tt_metal/hw/inc/hostdev/fabric_edm_packet_header.hpp"
+#include "tt_metal/fabric/host_rdma/host_rdma.hpp"
+#include "llrt/hal.hpp"
 
 namespace tt::tt_fabric::inter_domain_test {
 namespace {
@@ -150,6 +152,24 @@ uint32_t slot_of(const Side& domain, uint64_t asic) {
     return static_cast<uint32_t>(std::distance(domain.rx.begin(), domain.rx.find(asic)));
 }
 
+// The first DRAM core metal takes on `chip` whose NIU is in stream mode on the NoC the fabric routers credit the
+// host_rdma service on (as tests/tt_metal/tt_fabric/fabric_data_movement/test_host_rdma.cpp picks it).
+CoreCoord host_rdma_service_core(ChipId chip) {
+    auto& context = MetalContext::instance();
+    const auto& soc_desc = context.get_cluster().get_soc_desc(chip);
+    const auto& router_config =
+        context.get_control_plane().get_fabric_context().get_builder_context().get_fabric_router_config();
+    const uint32_t credit_noc = router_config.requires_forced_assignment_to_noc1() ? 1 : 0;
+    for (const CoreCoord& logical : soc_desc.get_metal_dram_cores(tt::CoordSystem::LOGICAL)) {
+        const uint8_t noc2axi_nius =
+            soc_desc.get_dram_endpoint_noc_mask(soc_desc.get_physical_dram_core_from_logical(logical));
+        if (((noc2axi_nius >> credit_noc) & 1u) == 0) {
+            return logical;
+        }
+    }
+    TT_THROW("Chip {} has no DRAM core for the host_rdma service on NOC{}", chip, credit_noc);
+}
+
 // Packets each of this process's routers sent, by (chip, eth channel).
 std::map<std::pair<FabricNodeId, chan_id_t>, uint64_t> packets_sent(
     const distributed::MeshDevice& mesh, const std::map<uint64_t, FabricNodeId>& node_of) {
@@ -203,7 +223,10 @@ std::set<uint32_t> meshes_reached(const MeshGraph& mesh_graph, uint32_t mesh, bo
 //     A sending chip and cable at a time (Sanity), or all together (AllPairs).
 //   - Routes: from each exit chip to every chip of the other domain, all together, then the packets each router sent
 //     checked against VC2's routes over the domain's mesh (TT_METAL_FABRIC_TELEMETRY=1).
-enum class Mode { Sanity, AllPairs, Routes };
+//   - HostRdma: Sanity's sends, all at once, posted to each sending chip's host_rdma service (a DRAM core) instead of
+//     a worker kernel; it leaves by the cable's own router on the exit chip, or by the router toward the exit chip.
+//     Needs TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=1 and the cables in this process (one mesh per domain).
+enum class Mode { Sanity, AllPairs, Routes, HostRdma };
 void run(Mode mode) {
     const bool all_at_once = mode != Mode::Sanity;
     const auto domain = env_u32("TT_INTER_DOMAIN_ID");
@@ -219,6 +242,13 @@ void run(Mode mode) {
     const char* fabric_env = std::getenv("TT_INTER_DOMAIN_FABRIC");
     const auto fabric = enchantum::cast<FabricConfig>(fabric_env ? fabric_env : "FABRIC_2D");
     ASSERT_TRUE(fabric.has_value()) << "unknown TT_INTER_DOMAIN_FABRIC " << fabric_env;
+    auto& rtoptions = MetalContext::instance().rtoptions();
+    const bool host_rdma = mode == Mode::HostRdma;
+    rtoptions.set_enable_fabric_host_rdma(host_rdma);
+    if (host_rdma && !MetalContext::instance().hal().has_programmable_core_type(HalProgrammableCoreType::DRAM)) {
+        rtoptions.set_enable_fabric_host_rdma(false);
+        GTEST_SKIP() << "the host_rdma service runs on a DRAM core (TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES)";
+    }
     SetFabricConfig(*fabric);
     auto mesh =
         distributed::MeshDevice::create(distributed::MeshDeviceConfig(distributed::SystemMesh::instance().shape()));
@@ -449,6 +479,23 @@ void run(Mode mode) {
             }
         }
         Side sent;
+        // host_rdma: a service per sending chip, on its own 1x1 submesh; drained and gone before the cables close
+        std::map<uint64_t, std::shared_ptr<tt::tt_fabric::host_rdma::HostRdmaService>> services;
+        auto service = [&](uint64_t asic) -> tt::tt_fabric::host_rdma::HostRdmaService& {
+            auto it = services.find(asic);
+            if (it == services.end()) {
+                auto unit = mesh->create_submesh(distributed::MeshShape(1, 1), coord_of.at(asic));
+                it = services
+                         .emplace(
+                             asic,
+                             tt::tt_fabric::host_rdma::HostRdmaService::create(
+                                 unit,
+                                 host_rdma_service_core(device_of.at(asic)->id()),
+                                 tt::tt_fabric::host_rdma::ServiceCore::Dram))
+                         .first;
+            }
+            return *it->second;
+        };
         // all at once: in waves, each chip's sends a core each; a chip's next send in the next wave, as two could share
         // a router's worker channel (one worker at a time). Routes' sends each have their cable's own: one wave.
         std::map<uint32_t, std::map<uint64_t, Program>> waves;
@@ -466,6 +513,35 @@ void run(Mode mode) {
                 }
             }
             tt::tt_metal::detail::WriteToDeviceL1(dev, core, base + kSrcOffset, data);
+            if (host_rdma) {
+                if (!send.cable->port) {
+                    log_warning(
+                        tt::LogTest, "domain {}: {}'s cable is another process's, not sent", *domain, send.from);
+                    continue;
+                }
+                std::vector<tt::tt_fabric::host_rdma::WriteRequest> writes;
+                for (size_t t = 0; t < send.to.size(); ++t) {
+                    const auto& rx = peer.rx.at(send.to[t]);
+                    const uint32_t src = base + kSrcOffset + static_cast<uint32_t>(t) * kBytes;
+                    writes.push_back(tt::tt_fabric::host_rdma::WriteRequest{
+                        .src = {dev->worker_core_from_logical_core(core), src},
+                        .dst = FabricNodeId(MeshId{rx.mesh}, rx.chip),
+                        .dst_at = {CoreCoord(rx.x, rx.y), rx.addr + slot_of(mine_all, send.from) * kBytes},
+                        .size = kBytes,
+                        .exit = *send.cable->port});
+                    sent.sent.emplace(send.from, send.cable->peer.asic, send.to[t]);
+                }
+                log_info(
+                    tt::LogTest,
+                    "domain {}: {} posts {} via {} ({})",
+                    *domain,
+                    send.from,
+                    writes.size(),
+                    send.cable->peer.asic,
+                    send.from == send.cable->exit.asic ? "on the exit chip" : "to the exit chip");
+                service(send.from).write_batch(writes);
+                continue;
+            }
             Program single = CreateProgram();
             Program& program = all_at_once ? waves[mode == Mode::Routes ? 0 : k - 1][send.from] : single;
             const auto kernel = CreateKernel(
@@ -680,6 +756,10 @@ void run(Mode mode) {
         if (all_at_once) {
             distributed::Finish(mesh->mesh_command_queue(0));
         }
+        for (auto& [_, svc] : services) {
+            svc->drain();
+        }
+        services.clear();
         step("received");
 
         // no error handling yet: each cable's router drains, its worker credited back and nothing left to land, first
@@ -707,6 +787,7 @@ void run(Mode mode) {
     }
     mesh->close();
     SetFabricConfig(FabricConfig::DISABLED);
+    rtoptions.set_enable_fabric_host_rdma(false);
 }
 
 TEST(InterDomain, Sanity) { run(Mode::Sanity); }
@@ -1558,6 +1639,8 @@ TEST(InterDomain, RelayingPlanes) {
     mesh->close();
     SetFabricConfig(FabricConfig::DISABLED);
 }
+
+TEST(InterDomain, HostRdma) { run(Mode::HostRdma); }
 
 }  // namespace
 }  // namespace tt::tt_fabric::inter_domain_test

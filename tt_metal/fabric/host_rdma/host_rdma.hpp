@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -14,6 +15,7 @@
 #include <vector>
 
 #include <hostdevcommon/fabric_common.h>  // chan_id_t
+#include <internal/fabric/inter_domain.hpp>
 #include "tt_metal/fabric/hw/inc/edm_fabric/host_rdma_service_abi.hpp"
 #include "tt_metal/fabric/host_rdma/host_rdma_client.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
@@ -112,6 +114,8 @@ private:
     uint32_t channel_on(chan_id_t eth_chan);
     // channel_on for a channel the host posts on (not one handed to a device core).
     uint32_t host_channel_on(chan_id_t eth_chan);
+    // On the exit chip, the link's own router; elsewhere the router toward the exit chip on the link's plane.
+    uint32_t channel_out_by(const internal::InterDomainPort& exit);
     uint32_t channel_addr(uint32_t entry) const;
     uint32_t read_word(uint32_t addr) const;
     void publish_word(uint32_t addr, uint32_t value);
