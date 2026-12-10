@@ -5921,6 +5921,12 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
   needed (later): tra_m32 on p01t06 d1-d3 (pcn 2 ibw 8, the pre-NTP pick: NTP's 266968 measured it 14.63 us on d1 vs
   NTP's pcn 1 ibw 8 14.50), il_q27_inproj_m32 on p01t06 d0 (pcn 3 ibw 4), d1-d3 (pcn 5 ibw 4) and p04t04 (pcn 5 ibw 4
   amm), each against the old pick and tt's best on the same die.
+- **Round 6 (2026-12-10): the door column's head-of-line, priced (§4 IBW-1 round 6).** `il_rate`'s door bound is
+  IL_DOOR_GBPS (63.35, 47.1 B/clk measured) x `il_hol_frac(4)` (0.900: a column's four doors behind one request FIFO,
+  8 reads accepted a door), C++ = _pyref. Picks unchanged on every recorded die for il_head_m32, tra and il_q27. il_head
+  on a09u14 chip 0 (269523) fails the bar with the pick pcn 18 ibw 20 (890 us vs tt 876; pcn 45 ibw 1 857 passes): the
+  unpriced step 2 (unequal per-row / per-side service the fluid does not produce) costs the many-reader configs most.
+  The coupled price's non-monotonicity in compute is two steady states of the coupled loop, not one term (§4 IBW-1).
 
 ### 2.28 The 1D TDP activity, duty-proportional as 2D's: measured, not landed (ACT, 2026-12-08)
 
@@ -7100,7 +7106,7 @@ Each gap gives the suspected mechanism and the probe that would settle it.
     10, and tra p1 / p2 x ibw 8 / 16, chip 0 and the first chip with a09u14's harvest: `ntq3_glx.sh`) is staged in
     /data/tcheda/ntqx/scripts but did not run: a07u14's /scratch failed at staging (job 267159, no device work, exit
     reset rc 0), then bh_110a_sc16 stayed ~15 jobs deep (267163 / 267175 / 267228 cancelled while pending).
-- **IBW-1: the shallow-block read under load (§2.33); NOT priced.** With the turnover priced away, the il read at few
+- **IBW-1: the shallow-block read under load (§2.33); step 1 (the door column's head-of-line) priced round 6, step 2 open.** With the turnover priced away, the il read at few
   requests per reader per block is priced fast: tra pcn 2 ibw 4 (8 requests a block) -16 % on its free replay;
   il_q27_m32 on a09u08 c0 pcn 5 ibw 4 (20 requests, 26 readers) -4.2 % against pcn 2 ibw 5 (10 requests, 65 readers)
   -2.1 %, so the price picks pcn 5 ibw 4 there and it measures +1.8 % against the old pick (267435: the bar fails in
@@ -7228,6 +7234,55 @@ Each gap gives the suspected mechanism and the probe that would settle it.
     small next to step 2.
   - So the 35-37 B/clk level is: door 47.1 -> (column FIFO head-of-line) ~42 -> (link sharing) 38-40 -> (merging
     flows on the links, not derived) 35-37. Nothing priced this round.
+  **Round 6 (2026-12-10): step 1 priced (C++ + _pyref): the door column's request FIFO head-of-line.** `il_rate`'s
+  door bound is now IL_DOOR_GBPS x il_hol_frac(4): one column's four doors share one request FIFO; a door accepts
+  IL_DOOR_RD = 8 reads (NTP 266622); with the merged readers' bank order random, a read whose door is full holds the
+  FIFO's head. `il_hol_frac(k)` runs that FIFO on a fixed LCG sequence (20 000 requests, integer times, identical in
+  C++ and _pyref): 1 / 0.945 / 0.913 / 0.900 of the door rate at 1-4 doors (measured round 5: 0.976 / 0.94 / 0.86-0.87).
+  The door rate itself is 47.1 B/clk (IL_DOOR_GBPS 63.35 at 1.345 GHz, 267697 / 269155; was 60.2 from DRM 263451's own
+  pattern). Step 2 (0.90-0.94 of the link bound with both columns) stays unpriced.
+  - **Held-out (free replays, unchanged data):** link-bound layouts unchanged (il_q27 a09u14 median -6.1 %, a09u08 c0
+    -7.1 %); the door-bound ones improve: tra pcn 2 on a09u14's harvest ibw 8 -15.2 -> -12.0 %, ibw 16 -9.1 -> -5.9 %,
+    ibw 32 -9.0 -> -5.6 %; mean |e| a09u14 0.124 -> 0.109, a09u20 c0 0.118 -> 0.103.
+  - **Picks (_pyref):** il_head_m32 unchanged on every die: QB2 d1-d3 pcn 122 ibw 2 (805.2; was 804.7), d0 pcn 45 ibw 1
+    (812.4), a09u14 / a09u20 c0 pcn 18 ibw 20 (804.3), a09u08 c0 pcn 67 ibw 1 (811.1); tra and il_q27 as round 1.
+  - **The coupled price is not monotonic in compute; the column term does not change that.** il_head pcn 70 ibw 1 on
+    a09u14 chip 1's columns (a08u02 c0's harvest), compute scaled 1.0-1.4: step 1 882 / 842 / 810 / 862 / 806 / 915 /
+    917 / 858 / 795 us (ntp alike: 883 ... 901 / 906 ... 795). Source (`analysis/monotl.py`, `monogrp.py`): not one
+    term but two steady states of the coupled loop. In the slow one, one row group (row 3, column-0 side) runs a block
+    behind: its block-k reads enter the column FIFOs 1.7 us after the other groups' block k+1 and land 8.5 us after its
+    gate (others 4.6); the in0 sender's slot needs every group's block k-2 (A_of), so all groups wait for it, and both
+    columns idle 5 % of steps with every waiting group gated (fast state 0.1-0.3 %): 5.8 us a block against 4.9. Which
+    state the fluid reaches depends on the start transient: halving or quartering the fluid step moves the slow band
+    (compute x1.27-1.31 at step x1; x1.25-1.29 at /2; x1.20-1.29 at /4) and never removes it. Every pick above is in
+    one state at all steps (QB2 d1 pcn 122 ibw 2 802.6-805.2, a09u14 pcn 18 ibw 20 793.6-795.2, pcn 45 ibw 1 809-834);
+    pcn 70 ibw 1 sits in the slow state at nominal compute (892-911). Whether the device has the slow state is not
+    measured: its signature is one row group's landings a block behind in a replay's per-block stamps. Not priced.
+  - **il_head_m32 on Galaxy (exabox 269523, bh-glx-110-a09u14 chip 0 = GEOS a09u14, missing column 2; resets at start,
+    end and in the exit trap rc 0; AICLK 1.339-1.346 GHz; sustained 10-call, two passes a / b):** the price's pick (ntp
+    and ibw alike) pcn 18 ibw 20 890.0 / 890.2 us (priced 805.5), pcn 20 ibw 8 866.1 / 866.2 (813.0), pcn 45 ibw 1 856.6 /
+    856.7 (825.0); tt's best (screened, 1d_in0 g12x6 ibw4 pcn27) 876.4 / 876.9. The pick is 1.016 of tt: **fails the
+    bar on this die**; pcn 45 ibw 1 (0.977) and pcn 20 ibw 8 (0.988) pass. The price's error grows with the reader
+    count and the block depth (-9.5 / -6.1 / -3.7 %), so it ranks the three backwards. Round 4's free replays (267912)
+    carry most of it in the read alone: chip 10 pcn 18 ibw 20 -11.1 %, pcn 20 ibw 8 -7.7 %, pcn 45 ibw 1 -5.7 % (chip 0
+    -7.2 / -5.0 / -6.7 %): the miss is the read (step 2) first. Chip 1 (a09u14's missing-column-10 die) did not run in
+    this job (the device list took the first chip of chip 0's mask).
+  - **QB2 d1's pick (pcn 122 ibw 2, CMO's 1022 us vs tt 929 on p01t06) is not a read-term miss.** NTQ-2's zones put its
+    block at 17.15 k cycles with 13.5 k of compute (61 subblocks 1 x 2 at 214 cycles) against the price's 9.25 k (§2.32
+    CMO's pack bound at kdepth 2). With CMO off, the ntp + ibw price undercharges this config by ~4 k cycles a block
+    whatever the read term does; step 1 leaves it at 805.2.
+  - **Step 2 counters (269523, il_ctr on il_q27 pcn 2 ibw 5's free replay, all banks vs column 0 only):** the sampler
+    took ~64 k cycles a sample (56 node blocks of single 4-byte reads), so only whole-read totals are clean (each node's
+    sample-0 capture time to the read's end; `analysis/ctr6c.py`). Busy in flits (responses 18, requests 1): row 11
+    east of the doors (0, 11) 0.90, (9, 11) 0.96 (VC 6 / 7 0.63 + VC 14 / 15 0.33), falling by one column's
+    responses per hop; column 0 only: (0, 11) 0.69, (9, 11) 0.39 (through only). Held / blocked fractions are not
+    resolvable at this sampling. What the readers' own stamps show instead (`run 2`): **the service is unequal by row**,
+    steady state (8-56 k cycles) 0.50 / 0.48 / 0.43 / 0.38-0.39 blocks per k-cycle for rows 7 / 6 / 5 / 2-4 (the fluid:
+    flat 0.42-0.46), so row 7 finishes at 62-65 k and rows 2-4 at 74.5-76.7 k (fluid 67.8-73.1 k); the steady total is
+    2.3 % under the fluid's and the tail, where the late rows alone cannot fill the doors, is the rest of the -4.9 %. In
+    il_head's replays (267912 chip 10) the inequality is also by side: readers west of x 9 run 1.4-1.7x those east of
+    it at pcn 18 / 20 (fluid equal). The fluid's merge rule (equal shares at each row merge, space-limited) does not
+    produce either gradient. Not priced: the arbitration that gives these shares is not derived yet.
 - **IBW-2: the launch order by column (§2.33); measured, not landed.** The kernel starts follow the physical column
   (row 3: x 10 0, 11 123, 7 158, 6 170, 13 234, 12 247, 5 310, 15 354, 14 364, 4 459, 3 465, 2 631, 1 639 cycles; rows
   4-7 +70 to +99; five dies within +-10; x 16 never measured); its source on the dispatch side is unknown. Giving each

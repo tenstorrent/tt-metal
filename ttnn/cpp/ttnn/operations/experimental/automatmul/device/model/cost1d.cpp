@@ -1050,7 +1050,7 @@ double in0_door_wait(const Cfg& cfg, int64_t Nt, int64_t pcn, int64_t w_tb, cons
 // Python reference (parity).
 namespace {
 
-constexpr double IL_DOOR_GBPS = 60.2, IL_RT = 437.0, IL_ISS0 = 108.0, IL_ISS = 40.5, IL_DT = 8.0, IL_T_REF = 100000.0;
+constexpr double IL_DOOR_GBPS = 63.35, IL_RT = 437.0, IL_ISS0 = 108.0, IL_ISS = 40.5, IL_DT = 8.0, IL_T_REF = 100000.0;
 constexpr int IL_DOOR_RD = 8, IL_BUF = 16, IL_GX = 17, IL_GY = 12;
 // IBW (DESIGN.md 2.33, _mode1d.IL_SKEW / IL_NPH): the launch spread of a program's cores, every row group split into
 // IL_NPH launch-phase classes starting at IL_SKEW p / (IL_NPH - 1) with 1 / IL_NPH of its requests
@@ -1131,8 +1131,42 @@ double il_link_load(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64
     return m;
 }
 
+// _mode1d.il_hol_frac (IBW, DESIGN.md 2.33 / §4 IBW-1 round 5): a door column's requests leave its one request FIFO in
+// order, each only when its door holds fewer than cap accepted reads; the door order drawn by a fixed LCG; one read per
+// door per slot. -> the fraction of the door rate each of k doors delivers.
+constexpr int64_t IL_HOL_N = 20000;
+double il_hol_frac(int64_t k, int64_t cap = IL_DOOR_RD, int64_t n = IL_HOL_N) {
+    uint64_t x = 1;
+    std::vector<int64_t> busy(k, 0);
+    std::vector<std::deque<int64_t>> fins(k);
+    int64_t t = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        x = (1103515245ULL * x + 12345ULL) & 0x7FFFFFFFULL;
+        const int64_t d = int64_t((x >> 16) % uint64_t(k));
+        auto& q = fins[d];
+        while (!q.empty() && q.front() <= t) {
+            q.pop_front();
+        }
+        while (int64_t(q.size()) >= cap) {
+            const int64_t v = q.front();
+            q.pop_front();
+            t = v > t ? v : t;
+        }
+        const int64_t st = t > busy[d] ? t : busy[d];
+        busy[d] = st + 1;
+        q.push_back(st + 1);
+    }
+    int64_t mx = 0;
+    for (int64_t b : busy) {
+        mx = b > mx ? b : mx;
+    }
+    return double(n) / double(k * mx);
+}
+
 double il_rate(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64_t Kt, double f) {
-    return std::min(IL_DOOR_GBPS / f, (double(w_tb) / double(w_tb / 64 + 1)) / il_link_load(geo, Nt, pcn, w_tb, Kt));
+    static const double hol4 = il_hol_frac(4);  // computed once (thread-safe static init)
+    return std::min(IL_DOOR_GBPS / f * hol4,
+                    (double(w_tb) / double(w_tb / 64 + 1)) / il_link_load(geo, Nt, pcn, w_tb, Kt));
 }
 
 struct IlGroups {
