@@ -533,12 +533,12 @@ def test_dp4_and_dp8_groups_default_to_the_throughput_serve(thread_groups):
         with dp.Flux3KleinProcessGroups(processes, warmup=(1024,), **kwargs) as groups:
             return {(p.args[4], p.args[1].get("text_batch"), p.args[1].get("decode_batch")) for p in groups._processes}
 
-    assert serve_args() == {(8, 4, 4)}
+    assert serve_args() == {(8, 4, None)}
     assert serve_args(depth=1) == {(1, None, None)}
-    assert serve_args(text_batch=2) == {(8, 2, 4)}
+    assert serve_args(text_batch=2) == {(8, 2, None)}
     assert serve_args(decode_batch=1) == {(8, 4, 1)}
-    assert serve_args(upsample=True) == {(1, 1, 1)}
-    assert serve_args(dp.QUARTER_PCIE_IDS, group_shape=(2, 2)) == {(8, 2, 2)}
+    assert serve_args(upsample=True) == {(1, 1, None)}
+    assert serve_args(dp.QUARTER_PCIE_IDS, group_shape=(2, 2)) == {(8, 2, None)}
     assert serve_args(dp.QUARTER_PCIE_IDS, group_shape=(2, 2), depth=1) == {(1, None, None)}
 
 

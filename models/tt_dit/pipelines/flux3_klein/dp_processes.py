@@ -27,12 +27,11 @@ from pathlib import Path
 from loguru import logger
 
 GROUP_SHAPE = (4, 2)
-# A group's throughput defaults: requests in flight, queued prompts encoded together, one per sequence-parallel row
-# (the same images), and queued 1024 images decoded as one VAE batch; a (2, 2) group decodes 2, as many per chip as a
-# (4, 2) group's 4
+# A group's throughput defaults: requests in flight and queued prompts encoded together, one per sequence-parallel row
+# (the same images). The VAE decodes one image at a time: its fused GroupNorm takes a batch of 1.
 SERVE_DEFAULTS = {
-    (4, 2): {"depth": 8, "text_batch": 4, "decode_batch": 4},
-    (2, 2): {"depth": 8, "text_batch": 2, "decode_batch": 2},
+    (4, 2): {"depth": 8, "text_batch": 4},
+    (2, 2): {"depth": 8, "text_batch": 2},
 }
 # Each group shape's (sp_axis, tp_axis): the sequence runs on the group's ring axis.
 GROUP_AXES = {(4, 2): (0, 1), (2, 2): (0, 1)}
@@ -254,8 +253,8 @@ class Flux3KleinProcessGroups:
 
     `depth` > 1: each group holds up to that many requests and answers them in order, preparing the next while one runs
     (throughput; a queued request waits for the one ahead of it). A request goes to the group holding the fewest.
-    Unset, `depth` and the pipelines' `text_batch` and `decode_batch` (unless given) take the group shape's
-    SERVE_DEFAULTS; with the upsampler, which `serve` does not run, depth 1."""
+    Unset, `depth` and the pipelines' `text_batch` (unless given) take the group shape's SERVE_DEFAULTS; with the
+    upsampler, which `serve` does not run, depth 1."""
 
     def __init__(
         self,
@@ -269,8 +268,7 @@ class Flux3KleinProcessGroups:
         defaults = {} if pipeline_kwargs.get("upsample") else SERVE_DEFAULTS.get(tuple(group_shape), {})
         if depth is None:
             depth = defaults.get("depth", 1)
-            batches = {key: defaults.get(key, 1) for key in ("text_batch", "decode_batch")}
-            pipeline_kwargs = {**batches, **pipeline_kwargs}
+            pipeline_kwargs = {"text_batch": defaults.get("text_batch", 1), **pipeline_kwargs}
         if depth > 1 and pipeline_kwargs.get("upsample"):
             raise ValueError("depth > 1 needs the upsampler off: serve runs on the group's device")
         processes = [tuple(p) for p in processes]
