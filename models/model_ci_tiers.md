@@ -113,7 +113,30 @@ it is classified differently on different systems.
 | BGE-M3 | WH N150 |
 | Qwen3-TTS-1.7B | WH N150, BH P150 |
 | Qwen3-TTS-0.6B | WH N150, BH P150 |
+| Stable Diffusion 3.5 Large | WH LLMBox |
 ## Tier 3 Models
+| Model | Systems |
+|-------|---------|
+| Gemma-4-E2B | WH N150, BH P150 |
+| Gemma-4-E4B | BH P300, BH QuietBox 2 |
+| Janus-Pro-7B | BH P150 |
+| Panoptic-DeepLab | BH P150 |
+| BEVFormer | BH P150 |
+| Mochi-1-preview | WH LLMBox, WH Galaxy |
+| HunyuanImage-3.0 | BH QuietBox 2 |
+| XTTS-v2 | BH P150 |
+| MNIST MLP classifier | WH N150 |
+| EfficientDet-D0 | WH N150 |
+| MobileNetV3 | WH N150 |
+| RetinaNet | WH N150 |
+| SSD512 | WH N150 |
+| VAD | WH N150 |
+| OpenPDN-MNIST | WH N150 |
+| YuNet | WH N150 |
+
+## Deprecated Models
+These models do not run in CI. See [Deprecated](#deprecated--no-ci-coverage).
+
 | Model | Systems |
 |-------|---------|
 | Falcon-7B | WH N150 |
@@ -130,35 +153,19 @@ it is classified differently on different systems.
 | Qwen2.5-VL-7B | WH LLMBox |
 | Qwen3-0.6B | WH N150, BH P150 |
 | Qwen3-1.7B | WH N150, BH P150 |
-| Gemma-4-E2B | WH N150, BH P150 |
-| Gemma-4-E4B | BH P300, BH QuietBox 2 |
 | Mamba-2.8B | WH N150 |
 | Phi-3-mini | WH N150 |
-| Janus-Pro-7B | BH P150 |
-| HunyuanImage-3.0 | BH QuietBox 2 |
-| Panoptic-DeepLab | BH P150 |
-| BEVFormer | BH P150 |
 | DiffusionDrive | WH N300 |
 | Mistral-Small-3.1-24B | WH LLMBox, BH QuietBox 2 |
-| Stable Diffusion 3.5 Large | WH LLMBox |
-| Mochi-1-preview | WH LLMBox, WH Galaxy |
-| XTTS-v2 | BH P150 |
 | VGGNet | WH N150 |
 | BERT-Tiny | WH N150 |
 | BERT-Large | WH N150 |
 | ModernBERT-base | WH N300 |
 | DistilBERT | WH N150 |
 | SqueezeBERT | WH N150 |
-| MNIST MLP classifier | WH N150 |
-| EfficientDet-D0 | WH N150 |
-| MobileNetV3 | WH N150 |
-| RetinaNet | WH N150 |
-| SSD512 | WH N150 |
-| VAD | WH N150 |
-| OpenPDN-MNIST | WH N150 |
-| YuNet | WH N150 |
 | VibeVoice-1.5B | BH P150 |
-
+| ESM2-650M | BH P150 |
+| VoxCPM2 | BH P150 |
 
 # Pipelines
 
@@ -240,7 +247,7 @@ Models covered (system · classification tier):
 | Qwen3-32B | WH Galaxy | 1 |
 | Qwen3.6-27B | BH QuietBox 2 | 1 |
 | Qwen2.5-VL-72B | WH LLMBox | 2 |
-| Qwen2.5-VL-7B | WH LLMBox | 3 |
+| Qwen2.5-VL-7B | WH LLMBox | Deprecated |
 | Qwen3-VL-32B | WH LLMBox | 2 |
 | GPT-OSS 120B | WH Galaxy | 1 |
 | Gemma-3-27B | WH LLMBox, WH Galaxy | 2 |

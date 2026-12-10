@@ -33,6 +33,7 @@ on:
           - mixtral-8x7b
           - gpt-oss-20b
           - sdxl
+          - sd35
           - qwenimage
           - vit
           - motif

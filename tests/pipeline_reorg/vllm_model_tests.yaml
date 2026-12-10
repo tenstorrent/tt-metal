@@ -706,7 +706,7 @@
   skus:
     wh_llmbox:
       timeout: 35
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: vllm

@@ -33,6 +33,7 @@ on:
           - shallow-unet
           - gpt-oss-20b
           - sdxl
+          - sd35
           - qwenimage
           - vit
           - motif

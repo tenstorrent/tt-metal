@@ -86,7 +86,7 @@
   skus:
     wh_n150:
       timeout: 5
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -102,7 +102,7 @@
   skus:
     wh_n150:
       timeout: 5
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -118,7 +118,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 5
-      tier: 3
+      tier: deprecated
   owner_id: U06UEFWB4P9 # Colman Glagovich
   team: models
   budget_type: unit
@@ -333,7 +333,7 @@
   skus:
     wh_llmbox:
       timeout: 15
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -368,7 +368,7 @@
   skus:
     wh_n150:
       timeout: 4
-      tier: 3
+      tier: deprecated
   owner_id: U024A4EFV6U # Brian Liu
   team: ttnn
   budget_type: unit
@@ -386,7 +386,7 @@
   skus:
     wh_n300:
       timeout: 8
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -471,10 +471,10 @@
   skus:
     wh_n150:
       timeout: 8
-      tier: 3
+      tier: deprecated
     wh_n300:
       timeout: 8
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -490,7 +490,7 @@
   skus:
     wh_n300:
       timeout: 10
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -1182,7 +1182,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 30
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -1196,7 +1196,7 @@
   skus:
     wh_n150:
       timeout: 5
-      tier: 3
+      tier: deprecated
   owner_id: U07D5N7QL4U # Joseph Chu
   team: models
   budget_type: unit
@@ -1210,7 +1210,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 5
-      tier: 3
+      tier: deprecated
   owner_id: U053W15B6JF # Djordje Ivanovic
   team: models
   budget_type: unit
@@ -1226,7 +1226,7 @@
   skus:
     wh_n300:
       timeout: 5
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -1242,7 +1242,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 5
-      tier: 3
+      tier: deprecated
   owner_id: U03HY7MK4BT # Mark O'Connor
   team: models
   budget_type: unit
@@ -1274,7 +1274,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 5
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -1290,7 +1290,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 15
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -1322,7 +1322,7 @@
   skus:
     wh_n150:
       timeout: 8
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -1745,8 +1745,8 @@
   model_family: Stable Diffusion
   skus:
     wh_llmbox:
-      timeout: 10
-      tier: 3
+      timeout: 12
+      tier: 2
   owner_id: U0ATR08RCQ0 # James Lee
   team: models
   budget_type: unit
@@ -2586,7 +2586,7 @@
     # 5:49 measured end-to-end on WH N300 in CI (47 tests + 730 MB asset fetch).
     wh_n300:
       timeout: 10
-      tier: 3
+      tier: deprecated
   owner_id: U03HY7MK4BT # Mark O'Connor
   team: models
   budget_type: unit
@@ -2609,7 +2609,7 @@
   skus:
     bh_p150b_civ2:
       timeout: 8
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz (external bring-up by ign-rahultp)
   team: models
   budget_type: unit
@@ -2625,7 +2625,7 @@
   skus:
     bh_p150:
       timeout: 5
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz (external bring-up by murodbecks)
   team: models
   budget_type: unit
@@ -2648,7 +2648,7 @@
   skus:
     bh_p150:
       timeout: 2
-      tier: 3
+      tier: deprecated
   owner_id: U03PUAKE719 # Miguel Tairum Cruz (external bring-up by erertertet)
   team: models
   budget_type: unit
