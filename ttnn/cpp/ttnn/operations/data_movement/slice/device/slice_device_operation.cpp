@@ -464,10 +464,12 @@ ttsl::hash::hash_t SliceDeviceOperation::compute_program_hash(
     auto factory = select_program_factory(operation_attributes, tensor_args);
     if (std::holds_alternative<SliceTileProgramFactory>(factory) &&
         slice_tile_program_is_row_free(operation_attributes, tensor_args)) {
-        // The program takes every row count and row bound at run time, so they
-        // stay out of the key. With fewer output tiles than cores the core set
-        // follows the output's tile count, so the output spec, rows included,
-        // stays in.
+        // Input rows and the slice's start/end rows are runtime arguments, so
+        // they stay out of the key. Output rows stay out too when the output
+        // has at least one tile per core, because the core set is then the
+        // whole grid. With fewer output tiles than cores, the core set depends
+        // on the output's tile count and is compiled into the program, so the
+        // full output spec stays in the key.
         const bool fills_grid = slice_tile_program_fills_grid(operation_attributes, tensor_args);
         auto start = operation_attributes.slice_start;
         auto end = operation_attributes.slice_end;
