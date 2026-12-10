@@ -31,3 +31,14 @@ Not shown by this job: f302 itself; a real ffmpeg encode beside the decode (cat 
 project's fix (its head 4c5419558, which holds its change ba4b77836 "a pinned stream's band hold and pin run on the
 encoder's writer thread, not in feed"); the arm "band hold with the tree's trim also on" (the release's request_env turns the trim
 off where its band hold runs, by reading h3.py 720-721; the serving project's logs do not record either flag).
+
+Added 22:05 EST 12-09 (after the serving project's reply 346751f4ab07d061, relayed by the coordinator):
+- The f302 stage rows of its notes b21581ce3ae34a98 and 450ca2a6580859ec are log reads (its task 10048, f302's broker
+  worker logs; text-encode seconds estimated).
+- Its log read names server release 4317988a for f302's 12-07 jobs; its first note named f24efa8d53ce, whose feed S7 and
+  T7 ran. 4317988a is an ancestor of f24efa8d53ce, neither has `_hold_bands`, and between them the feed path gained
+  ToneHold's chroma gain step only (h3.py, h3_stream.py), so S7 does at least the 12-07 feed's work. The rule's result
+  does not change: the band hold adds 1.522 s of median decode against S7 and 1.54 s against no callback (S9 - K).
+  Asked which release it was: note 663fa6ae089fe1ce.
+- The serving project's fix is on its main as 54ee0b576 (12:56 EST 12-09), a rebased copy of ba4b77836; 4c5419558 and
+  ba4b77836 are on its branch t10048-pre-rebase-482843f40 only.
