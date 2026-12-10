@@ -50,11 +50,7 @@ class Reg(Enum):
 
 @dataclass(frozen=True)
 class In:
-    """An input slot: one tile of one operand's L1 buffer.
-
-    `tile` indexes the operand's tiles in L1 order. Tile 0 keeps the plain
-    name, so a single-tile chain reads ``in0``/``in1``.
-    """
+    """One tile of one operand's L1 buffer, `tile` in L1 order."""
 
     operand: int
     tile: int = 0

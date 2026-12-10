@@ -429,8 +429,7 @@ def test_building_a_chain_does_not_warn_and_running_one_warns_once(monkeypatch):
 def test_run_packs_each_operand_once_however_the_chain_reads_it(
     monkeypatch, make, kwargs
 ):
-    """A tile's bytes do not depend on its neighbours, so each operand is packed
-    whole and sliced, never repacked per tile the chain reads."""
+    """Each operand is packed once and sliced, not repacked per tile."""
     golden = make()
     packed = []
     original = golden.blocks.pack_to_l1
@@ -716,9 +715,9 @@ def _untilize_grid(values, rows, cols):
 
 
 def test_a_multi_tile_integer_matmul_is_exact():
-    """Int8 in, Int32 Dest: no step rounds, so any tile mis-indexed by the block
-    walk shows up as a wrong integer. Non-square on every axis, so swapping rt
-    and ct, or A's and B's tile strides, cannot cancel out."""
+    """Int8 into an Int32 Dest never rounds, so any mis-indexed tile shows.
+
+    Non-square on every axis, so swapped strides cannot cancel out."""
     torch.manual_seed(0)
     rt, ct, kt = 2, 3, 4
     a = torch.randint(-127, 128, (rt * 32, kt * 32)).float()
@@ -736,8 +735,7 @@ def test_a_multi_tile_integer_matmul_is_exact():
 
 
 def test_matmul_k_tiles_are_outermost_and_only_the_first_write_replaces():
-    """The kernel runs the whole fidelity MOP once per K tile, so K tile nests
-    outside phase and K face, and Dest keeps accumulating across K tiles."""
+    """K tile nests outside phase and K face, and Dest accumulates across K."""
     golden = MatmulGolden(MathFidelity.HiFi4, arch=QUASAR)
     golden.run(
         [torch.ones(2 * TILE)] * 2,
@@ -756,10 +754,7 @@ def test_matmul_k_tiles_are_outermost_and_only_the_first_write_replaces():
 
 
 def test_a_16_bit_dest_rounds_between_k_tiles():
-    """Splitting K across tiles must not sum at full precision before the pack.
-
-    With a bf16 Dest every MVMUL's write rounds, so folding two K tiles through
-    Dest differs from one exact 64-deep dot product rounded once."""
+    """A 16-bit Dest rounds between K tiles, so it differs from rounding once."""
     torch.manual_seed(1)
     a = torch.rand(32, 64).bfloat16().float()
     b = torch.rand(64, 32).bfloat16().float()
