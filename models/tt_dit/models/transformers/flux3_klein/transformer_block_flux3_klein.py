@@ -7,6 +7,7 @@ from __future__ import annotations
 import torch
 
 import ttnn
+from models.common.utility_functions import is_blackhole
 
 from ....blocks.attention_opt import Attention
 from ....layers.linear import ColParallelLinear, RowParallelLinear
@@ -313,7 +314,7 @@ class Flux3KleinTransformerBlock(Module):
             compute_with_storage_grid_size=cfg.compute_with_storage_grid_size,
         )
         entry = agmm_shape_configs.get((int(x_norm.padded_shape[-2]), HIDDEN, n_qkv + n_mlp, tp.factor))
-        buffers = attn.to_qkv._ag_num_buffers_per_channel
+        buffers = 48 if not is_blackhole() else 24  # ColParallelLinear's all-gather default
         if entry is not None:  # this exact shape's grid, blocking (same K block) and buffers per channel
             (grid_x, grid_y), (m_blk, k_blk, n_blk, (sub_h, sub_w)), buffers = entry
             cfg = ttnn.MinimalMatmulConfig(
