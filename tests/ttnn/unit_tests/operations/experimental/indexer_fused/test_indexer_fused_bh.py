@@ -16,7 +16,8 @@
 - test_rows_per_chip_limit: on a TP group of 4, each model's largest rows-per-SP-chip size that fits L1 in one row block,
   checked for accuracy.
 - test_rows_beyond_one_block / test_row_blocks / test_row_blocks_trace_replay: twice that limit in the row blocks the op
-  picks; row_blocks > 1 bit-identical to one block (Ring and Linear, blocks with no rows on some A cells); a call in row
+  picks; row_blocks > 1 bit-identical to one block (Ring, and Linear under FABRIC_2D where the TP group rings; blocks
+  with no rows on some A cells); a call in row
   blocks traced and replayed.
 - post_commit marks the fast tier: one production cell per model on the TP ring and the input refusals.
 - Exact-encoding regressions: TP partials, head-weight row ownership, query head split, cache slot addressing,
@@ -37,6 +38,7 @@ import ttnn
 
 from tests.ttnn.unit_tests.operations.experimental.indexer_fused.indexer_fused_test_utils import (
     CACHE_CHUNKS,
+    FABRIC_CONFIG,
     NUM_LAYERS,
     ROPE_CHUNKS,
     NUM_USERS,
@@ -327,7 +329,11 @@ def _row_block_cells():
     if tp4 is None:
         return []
     mesh_shape, sp_axis, ring_or_line = tp4
-    topologies = sorted({ring_or_line, ttnn.Topology.Linear}, key=lambda t: t.name)
+    # Both topologies on the TP group of 4: its own (under FABRIC_CONFIG) and, where that is a ring, Linear under a
+    # fabric that does not wrap the TP axis (the op takes the topology from the fabric).
+    fabrics = {ring_or_line: FABRIC_CONFIG}
+    if ring_or_line == ttnn.Topology.Ring:
+        fabrics[ttnn.Topology.Linear] = ttnn.FabricConfig.FABRIC_2D
     # (model, rows per SP chip, row blocks), each against the blocks the op picks itself (one up to ROWS_LIMIT): Kimi
     # K3.1 at 5120 rows has 4 rows per A cell and 40 per TP rank (2 blocks of 2 rows; 8 blocks of 1 row, the last four
     # with none); GLM-5.3 at 3840 has 3 and 30 (2 blocks of 2 and 1 rows; 6 blocks of 1 row, the last three with
@@ -341,14 +347,16 @@ def _row_block_cells():
         ("kimi_k3_1", 10240, 16),
     ]
     return [
-        pytest.param(mesh_shape, sp_axis, topology, model, rows, blocks, id=f"{model}-{rows}-b{blocks}-{topology.name}")
+        pytest.param(
+            fabric, mesh_shape, sp_axis, topology, model, rows, blocks, id=f"{model}-{rows}-b{blocks}-{topology.name}"
+        )
+        for topology, fabric in fabrics.items()  # one fabric at a time: the mesh reopens once
         for model, rows, blocks in runs
-        for topology in topologies
     ]
 
 
-@pytest.mark.parametrize("mesh_shape,sp_axis,topology,model,rows,row_blocks", _row_block_cells())
-def test_row_blocks(mesh_shape, sp_axis, topology, model, rows, row_blocks, mesh_device):
+@pytest.mark.parametrize("fabric_config,mesh_shape,sp_axis,topology,model,rows,row_blocks", _row_block_cells())
+def test_row_blocks(fabric_config, mesh_shape, sp_axis, topology, model, rows, row_blocks, mesh_device):
     """row_blocks > 1 against the row blocks the op picks (one up to ROWS_LIMIT) on the same inputs, over the chunk
     schedule: q, head weights and the cache are bit-identical (a row's arithmetic does not depend on the blocks), and
     match the reference."""
@@ -374,8 +382,8 @@ def test_row_blocks(mesh_shape, sp_axis, topology, model, rows, row_blocks, mesh
 
 
 @pytest.mark.trace_region
-@pytest.mark.parametrize("mesh_shape,sp_axis,topology,model,rows,row_blocks", _row_block_cells()[1:2])
-def test_row_blocks_trace_replay(mesh_shape, sp_axis, topology, model, rows, row_blocks, mesh_device):
+@pytest.mark.parametrize("fabric_config,mesh_shape,sp_axis,topology,model,rows,row_blocks", _row_block_cells()[1:2])
+def test_row_blocks_trace_replay(fabric_config, mesh_shape, sp_axis, topology, model, rows, row_blocks, mesh_device):
     """A call in row blocks captured once and replayed over the chunk schedule (as test_trace_replay)."""
     case = IndexerCase(
         _inputs(rows, _ROWS_MODELS[model][0]), mesh_device=mesh_device, **_rows_axes(model, sp_axis, topology)
