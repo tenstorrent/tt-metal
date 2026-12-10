@@ -3,6 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
+import os
+from pathlib import Path
+
 import pytest
 import torch
 import ttnn
@@ -3768,3 +3771,53 @@ def test_untilize_docstring_supported_inputs(shape, dtype, layout, buffer_type, 
     assert output.memory_config() == memory_config
     assert list(output.shape) == list(shape)
     assert_exact(ttnn.to_torch(input_tensor), ttnn.to_torch(output), signed_zeros=dtype != ttnn.bfloat16)
+
+
+def _untilize_metal2_builds() -> set[Path]:
+    """The untilize_metal2 binaries in the JIT cache, one directory per build."""
+    base = Path(os.environ.get("TT_METAL_CACHE", Path.home() / ".cache"))
+    return set(base.glob("tt-metal-cache*/**/kernels/untilize_metal2/*"))
+
+
+def _cliff_tile_rows(cores: int, per_core: int) -> int:
+    """A tile row count that split_blocks_for_tilize gives per_core blocks per
+    full core and a cliff core with fewer."""
+    for tile_rows in range((per_core - 1) * cores + 1, per_core * cores + 1):
+        blocks = -(-tile_rows // cores)
+        if blocks == per_core and tile_rows % blocks:
+            return tile_rows
+    raise AssertionError(f"no tile row count with {per_core} blocks per core and a cliff core")
+
+
+def test_untilize_with_unpadding_heights_share_compute_binary(device):
+    # The interleaved factory gives its full and cliff cores one compute kernel
+    # with the block count as a runtime arg, so two heights with different
+    # block counts per core, each with a cliff core, build one untilize_metal2
+    # binary. The JIT cache keeps binaries on disk, so the test looks for a
+    # width it hasn't built yet: the first height's new binary is then in this
+    # process's build directory, and the second height must add none there.
+    # Nothing in the cache is removed. The build directory is per commit, so
+    # the widths run out only after 32 runs of one build.
+    grid = device.compute_with_storage_grid_size()
+    cores = grid.x * grid.y
+
+    def untilize(tile_rows: int, width: int) -> None:
+        torch_input = torch.randn((1, 1, 32 * tile_rows, width), dtype=torch.bfloat16)
+        x = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+        y = ttnn.untilize_with_unpadding(x, output_tensor_end=(0, 0, 32 * tile_rows - 1, width - 1))
+        assert torch.equal(ttnn.to_torch(y), torch_input), (tile_rows, width)
+
+    for width_tiles in range(9, 41):
+        before = _untilize_metal2_builds()
+        untilize(_cliff_tile_rows(cores, 3), 32 * width_tiles)
+        new = _untilize_metal2_builds() - before
+        if new:
+            break
+    else:
+        pytest.skip("every candidate width is already in the JIT cache")
+    build_dir = next(iter(new)).parent
+    assert len({b for b in new if b.parent == build_dir}) == 1, new
+    before = _untilize_metal2_builds()
+    untilize(_cliff_tile_rows(cores, 5), 32 * width_tiles)
+    added = {b for b in _untilize_metal2_builds() - before if b.parent == build_dir}
+    assert not added, added
