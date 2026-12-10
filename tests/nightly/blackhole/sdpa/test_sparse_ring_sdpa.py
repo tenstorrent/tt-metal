@@ -1398,6 +1398,7 @@ def test_runtime_len_one_program(runtime, geom, counts):
     ]
 
     dev = runtime.mesh_device
+    dev.clear_program_cache()
     refs = []
     start = dev.num_program_cache_entries()
     for n, mask in zip(lengths, masks):

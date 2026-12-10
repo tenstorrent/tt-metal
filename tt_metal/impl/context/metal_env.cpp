@@ -30,7 +30,7 @@
 #include <tt-logger/tt-logger.hpp>
 #include <utility>
 
-#include <experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <experimental/fabric/mesh_graph.hpp>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
