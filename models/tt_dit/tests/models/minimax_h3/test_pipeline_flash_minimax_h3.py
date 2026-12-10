@@ -11,6 +11,7 @@ from PIL import Image
 
 from models.perf.benchmarking_utils import BenchmarkProfiler
 
+from ....models.transformers.minimax_h3.sol_attn import MiniMaxH3SolConfig
 from ....pipelines.minimax_h3.packing import MINIMAX_H3_FPS
 from ....pipelines.minimax_h3.packing_ref2va import MiniMaxH3Reference
 from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import (
@@ -74,6 +75,9 @@ def test_flash_end_to_end(mesh_device, reset_seeds, duration_s):
     )
     num_frames = align_num_frames(round(duration_s * MINIMAX_H3_FPS))
 
+    sol_config = MiniMaxH3SolConfig.from_env()
+    # Sol-Attn runs on the eager bucketed denoise path only.
+    sol_kwargs = {"sol_config": sol_config, "dynamic_length": False, "trace_denoise": False} if sol_config else {}
     pipeline = MiniMaxH3FlashPipeline.create_pipeline(
         mesh_device=mesh_device,
         weights_dir=weights,
@@ -81,6 +85,7 @@ def test_flash_end_to_end(mesh_device, reset_seeds, duration_s):
         task=pipeline_task,
         dit_fsdp=None if is_ref2va else False,
         vae_output_type="yuv420",
+        **sol_kwargs,
     )
     generation = {
         **conditioning,
