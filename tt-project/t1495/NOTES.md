@@ -542,3 +542,44 @@ reboot -> launch both again (a new detach name each time).
   once 22:00 EST is past or Quad said so), `hold-yyz2-d30u08` (no render there by the worker rules: a device lane).
   f201 is not on the chain's list. So arm N can start only on yyz2-c31u02 after 22:05 EST when Quad's row reads
   free twice, or on yyz2-d26u08 after arm W's clip (loop1495.sh N waits for W there).
+
+## Run 6456 (20:00-20:25 EST 12-09): interim read of arm W's pass 1, rows script for the finished clip
+
+- Wake: `W/P1-FRAMES` (frames 0000..0024 of pass 1, 896x512, from yyz2-d26u08 job bean1495wr3) and three updates.
+- Updates acted on: (a) the timer `hold1495c31` of run 6409 (pid 690164) would have removed `hold-yyz2-c31u02` at
+  22:05 EST; stopped by its pid at 20:01 EST. The coordinator's line of 19:53 EST is in that file (Quad task 15539,
+  tray test and tt-diagnose, 4-5 h): the file stays until the coordinator removes it; nothing of ours starts there,
+  no copy or staging either. (b) `hold-yyz2-c21u08` now reads: the box is back (Quad's note ca3b86119fee00b2), task
+  1659's render goes first; remove the file once that render has ended. Arm N has no host until then (yyz2-d26u08
+  only after W's clip: `loop1495.sh N` waits for W).
+- Interim read (Addendum 18: measured on the small pass, no verdict, not one of the 2 clips), script
+  `tt-project/t1495/interim1495.py`, files /home/smarton/fasth3/private/head-dip/t1495/interim-W-p1.json,
+  interim-W-p1.jpg, interim-W-p1-whole.jpg:
+  - head dy over frames 1-8 = +2 +5 +4 +1 -4 -10 -16 -16 small px (-16 is the search bound; match rms 14-48, the
+    face changes). D = 5 small px = 7.5 px times 1.5, at frame 2; then the head rises.
+    Our tree with the same draws (task 1490, C-s43, 1344x768): dy 4 8 11 13 12 8 2 -6, D 13 px. Same early motion by
+    eye (eyes closed, mouth opens in frames 1-4, eyes open by frame 8), smaller and shorter in W's small pass.
+  - background: the wall sign and the green poster stay readable at frames 12, 18 and 24 with a slow camera push-in.
+    No dissolve at frame 12, no repaint by frame 24 (our tree's C-s43: wall sign fades at frame 12, a shop aisle
+    replaces the scene by frame 24). The rule's flicker (frames 24..last) cannot be read from 25 frames.
+  - luma 123.6 | 125.9 | 126.4 | 124.5 at frames 0 | 8 | 12 | 24.
+  Sent as `ROWS head-dip authors-cpu interim` at 20:06 EST; `W/P1-FRAMES` is in `handled`.
+- Rows script for a finished clip: `tt-project/t1495/rows1495.py` (the code of task 1490's rows: look1490.read for
+  D on the export and the lossless frames, measure1431 for sign and leaves flicker, fur detail, luma, the bands tool,
+  the over-diff video, a beside video, two look sheets). Checked on our tree's C-s43 clip turned to PNG frames: D 13 |
+  13, dy [4, 8, 11, 13, 12, 8, 2, -6] (as on record), sign flicker 5.8728 (record 5.8672), fur detail 1.41 2.05 3.10
+  (record 1.40 2.03 3.17); 22 s. The test folder is removed.
+- At `W/CLIP` (one command, about half a minute; then open the two sheets before a number is used):
+  `tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1495/rows1495.py
+  /home/smarton/fasth3/data/t1495/W/out/frames /home/smarton/fasth3/data/t1495/W/rows W-s43
+  /home/smarton/fasth3/private/head-dip/t1490/job/v1tp-ex4s-10-f8-2c-s43.mp4`
+  then copy rows-W-s43.json, look-W-s43*.jpg and clips/ to /home/smarton/fasth3/private/head-dip/t1495/, read the
+  outcome by Addendum 18 (dips at D >= 6 px, clean under 3 px; background lost at sign flicker over 1.0 or repainted
+  by eye), send `ROWS head-dip authors-cpu`, and: W as ours -> stop N by its recorded pid (N has no box yet: stop the
+  chain go1495nh, pid in tt-project/state/runs/6409/detached.json, and write N off as not rendered); W clean -> N
+  still needs a host. End of an arm: `bash tt-project/t1495/bean/clean1495.sh <ARM>`, end note to Quad, close machine
+  change #8478, `ttp obligation receipt o569` once the outcome is sent.
+- Chains at 20:05 EST: go1495wo (pid 119241) and go1495nh (pid 144351) alive, both of run 6409. W: pass 2 forward 1
+  of 3 running since 19:57 EST. Estimate unchanged: clip about 13:00 EST 12-10, conservative 18:00 EST 12-10.
+- 0 of at most 2 clips so far. Budget: about $79 of $85 spent after this run; the W clip's read fits in what is
+  left only because of rows1495.py, arm N's read does not.
