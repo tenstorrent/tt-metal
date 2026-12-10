@@ -10,6 +10,7 @@
 #include <optional>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 #include <tt-metalium/mesh/legacy/device.hpp>
@@ -19,6 +20,8 @@
 #include <tt-metalium/mesh/mesh_config.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/experimental/per_core_allocation/allocator_state.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
 #include <tt-metalium/vocabulary/maybe_remote.hpp>
 #include "impl/context/metal_context.hpp"
@@ -243,6 +246,76 @@ INSTANTIATE_TEST_SUITE_P(
     AllMeshOffsets,
     MeshDevice2x2WithOffsetReshapeTest,
     testing::Values(MeshCoordinate(0, 0), MeshCoordinate(0, 1), MeshCoordinate(0, 2)));
+
+class MeshDeviceHybridReshapeTest : public MeshDeviceFixtureBase {
+public:
+    MeshDeviceHybridReshapeTest() : MeshDeviceFixtureBase(Config{}) {}
+
+protected:
+    void SetUp() override {
+        if (!MetalContext::instance().rtoptions().get_allocator_mode_hybrid()) {
+            GTEST_SKIP() << "Needs the HYBRID allocator: run with TT_METAL_ALLOCATOR_MODE_HYBRID=1";
+        }
+        MeshDeviceFixtureBase::SetUp();
+    }
+};
+
+TEST_F(MeshDeviceHybridReshapeTest, HybridL1MeshBufferDeallocatesAfterReshape) {
+    const auto original_shape = mesh_device_->shape();
+    const size_t mesh_size = original_shape.mesh_size();
+    if (original_shape.dims() != 2 || mesh_size < 2) {
+        GTEST_SKIP() << "Mesh reshape requires a 2D mesh with at least 2 devices to change coordinate space";
+    }
+    const auto num_devices = static_cast<uint32_t>(mesh_size);
+    const auto reshaped = original_shape[0] == 1 ? MeshShape(num_devices, 1) : MeshShape(1, num_devices);
+    const CoreCoord core(0, 0);
+
+    std::unordered_map<tt::tt_fabric::FabricNodeId, experimental::per_core_allocation::AddressRanges> baseline_by_node;
+    for (const auto& coord : mesh_device_->get_view().get_local_mesh_coord_range()) {
+        baseline_by_node[mesh_device_->get_fabric_node_id(coord)] =
+            experimental::per_core_allocation::get_l1_occupied_ranges(*mesh_device_, coord, core);
+    }
+
+    constexpr DeviceAddr kPageSize = 1024;
+    auto l1_buffer = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = kPageSize},
+        DeviceLocalBufferConfig{
+            .page_size = kPageSize,
+            .buffer_type = BufferType::L1,
+            .bottom_up = false,
+        },
+        mesh_device_.get());
+
+    const DeviceAddr allocated_addr = l1_buffer->address();
+    for (const auto& coord : mesh_device_->get_view().get_local_mesh_coord_range()) {
+        const auto occupied = experimental::per_core_allocation::get_l1_occupied_ranges(*mesh_device_, coord, core);
+        EXPECT_NE(occupied, baseline_by_node.at(mesh_device_->get_fabric_node_id(coord)));
+    }
+
+    // Reshape changes the view's coordinate space while l1_buffer retains its pre-reshape buffers_ shape.
+    mesh_device_->reshape(reshaped);
+
+    // Dropping l1_buffer after reshape must cleanly unmirror the lockstep L1 allocation on every local device
+    // without throwing TT_FATAL from ~MeshBuffer() on stale pre-reshape coordinates.
+    l1_buffer.reset();
+
+    for (const auto& coord : mesh_device_->get_view().get_local_mesh_coord_range()) {
+        EXPECT_EQ(
+            experimental::per_core_allocation::get_l1_occupied_ranges(*mesh_device_, coord, core),
+            baseline_by_node.at(mesh_device_->get_fabric_node_id(coord)));
+    }
+
+    // Re-allocating an identical L1 MeshBuffer after deallocation should succeed and reuse the freed address.
+    auto reallocated = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = kPageSize},
+        DeviceLocalBufferConfig{
+            .page_size = kPageSize,
+            .buffer_type = BufferType::L1,
+            .bottom_up = false,
+        },
+        mesh_device_.get());
+    EXPECT_EQ(reallocated->address(), allocated_addr);
+}
 
 }  // namespace
 }  // namespace tt::tt_metal::distributed

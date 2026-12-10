@@ -601,8 +601,9 @@ TEST_F(UncachedWorkloadLifetimeTest, NextMissKeepsRunningWorkloadAndReleasesFini
 }
 
 // Held completion events snapshot the pre-reshape MeshShape. Reshaping an idle mesh without a preceding Finish()
-// changes the view's coordinate space, so subsequent uncached reclamation must check local devices directly rather
-// than looking up stale coordinates from the recorded event's device_range().
+// changes the view's coordinate space, so subsequent uncached reclamation must check local devices directly and
+// deallocate pre-reshape factory-owned L1 MeshBuffers (including HYBRID unmirroring) without looking up stale
+// coordinates.
 TEST_F(UncachedWorkloadLifetimeTest, StampedHeldWorkloadReclaimsAfterReshape) {
     const auto original_shape = mesh_device_->shape();
     const size_t mesh_size = original_shape.mesh_size();
@@ -614,26 +615,77 @@ TEST_F(UncachedWorkloadLifetimeTest, StampedHeldWorkloadReclaimsAfterReshape) {
                                                  : metal::distributed::MeshShape(1, num_devices);
 
     mesh_device_->disable_and_clear_program_cache();
+    const GlobalSemaphore gate = make_semaphore(mesh_device_.get());
+    open(gate);
     const Args args = input();
 
-    // Launch 1 is held; launch 2 stamps a completion event on launch 1 with the pre-reshape MeshCoordinateRange.
-    (void)ttnn::device_operation::launch<GatedOp<NoopFactory>>(Attrs{}, args);
+    // Launch 1 holds a factory-owned L1 GlobalSemaphore; launch 2 stamps a completion event on launch 1 with the
+    // pre-reshape MeshCoordinateRange.
+    (void)ttnn::device_operation::launch<GatedOp<ParkedSemaphoreFactory>>(Attrs{.global_semaphores = {gate}}, args);
+    const size_t held_l1 = l1_allocated();
     (void)ttnn::device_operation::launch<GatedOp<NoopFactory>>(Attrs{}, args);
     EXPECT_EQ(num_pending(), 2u);
 
-    // Synchronize the device without calling Finish(), so the stamped workload remains held across reshape().
+    // Synchronize the device without calling Finish(), so the stamped workload and its L1 semaphore remain held across
+    // reshape().
     metal::distributed::EventSynchronize(mesh_device_->mesh_command_queue().enqueue_record_event_to_host());
     EXPECT_EQ(num_pending(), 2u);
 
     mesh_device_->reshape(reshaped);
 
-    // Launch 3 triggers release_completed_workloads(), polling launch 1's pre-reshape completion event.
+    // Launch 3 triggers release_completed_workloads(), polling launch 1's pre-reshape completion event and reclaiming
+    // its pre-reshape L1 MeshBuffer.
     const Args reshaped_args = input();
     (void)ttnn::device_operation::launch<GatedOp<NoopFactory>>(Attrs{}, reshaped_args);
     EXPECT_EQ(num_pending(), 2u) << "Launch 1 should be reclaimed after reshape while launches 2 and 3 remain held";
+    EXPECT_LT(l1_allocated(), held_l1) << "Launch 1's factory-owned L1 semaphore should be released after reshape";
 
     metal::distributed::Finish(mesh_device_->mesh_command_queue());
     EXPECT_EQ(num_pending(), 0u);
+}
+
+// Fast dispatch: if MeshDevice::reshape() runs while a held-workload completion event is still pending in the
+// completion reader thread, the reader must drain that event via its snapshotted local Device* list without racing on
+// or querying out-of-bounds coordinates in the reshaped MeshDeviceView.
+TEST_F(UncachedWorkloadLifetimeTest, ReshapeWithPendingHeldCompletionEventCompletesCleanly) {
+    if (std::getenv("TT_METAL_SLOW_DISPATCH_MODE") != nullptr) {
+        GTEST_SKIP() << "Fast-dispatch completion reader test requires fast dispatch";
+    }
+    const auto original_shape = mesh_device_->shape();
+    const size_t mesh_size = original_shape.mesh_size();
+    if (original_shape.dims() != 2 || mesh_size < 2) {
+        GTEST_SKIP() << "Mesh reshape requires a 2D mesh with at least 2 devices to change coordinate space";
+    }
+    const auto num_devices = static_cast<uint32_t>(mesh_size);
+    const auto reshaped = original_shape[0] == 1 ? metal::distributed::MeshShape(num_devices, 1)
+                                                 : metal::distributed::MeshShape(1, num_devices);
+
+    mesh_device_->disable_and_clear_program_cache();
+    const GlobalSemaphore gate = make_semaphore(mesh_device_.get());
+    const Args args = input();
+    owned_semaphore_address_ = 0;
+
+    // Launch 1: gated op on kCore (SD0) holding its factory-owned L1 GlobalSemaphore while gate stays closed.
+    (void)ttnn::device_operation::launch<GatedOp<ParkedSemaphoreFactory>>(Attrs{.global_semaphores = {gate}}, args);
+    const metal::DeviceAddr owned_addr = owned_semaphore_address_;
+    const size_t held_l1 = l1_allocated();
+    EXPECT_EQ(num_pending(), 1u);
+
+    // Launch 2: second uncached op on kCore (SD0) while gate is closed, stamping launch 1's completion event into the
+    // FD completion queue so the completion reader blocks waiting for launch 1 to finish.
+    (void)ttnn::device_operation::launch<GatedOp<NoopFactory>>(Attrs{}, args);
+    EXPECT_EQ(num_pending(), 2u);
+
+    // Reshape while launch 1 is still blocked at the gate and its MeshReadEventDescriptor is still unread.
+    mesh_device_->reshape(reshaped);
+
+    // Open the gate and drain all commands and completion events.
+    open(gate);
+    metal::distributed::Finish(mesh_device_->mesh_command_queue());
+
+    EXPECT_EQ(num_pending(), 0u);
+    EXPECT_LT(l1_allocated(), held_l1);
+    EXPECT_EQ(values_at(owned_addr), all(1));
 }
 
 // Fast dispatch: once a second uncached launch on SD0 stamps a completion event on a still-gated first op, a third

@@ -168,7 +168,9 @@ dispatch_telemetry_types::SMCDispatchCoreCoords build_smc_dispatch_core_coords(D
 
 struct MeshReadEventDescriptor {
     ReadEventDescriptor single_device_descriptor;
-    MeshCoordinateRange device_range;
+    // Physical local devices snapshotted under api_mutex_ so the completion reader does not
+    // touch MeshDeviceImpl::view_ concurrently with MeshDevice::reshape().
+    std::vector<Device*> devices;
     // Called by the completion queue reader, with the time it read the event from every device in the range. Not
     // called once the reader is exiting.
     std::function<void(std::chrono::steady_clock::time_point)> on_complete;
@@ -400,7 +402,7 @@ void FDMeshCommandQueue::clear_expected_num_workers_completed() {
     completion_queue_reads_.push(std::make_shared<MeshCompletionReaderVariant>(
         std::in_place_type<MeshReadEventDescriptor>,
         ReadEventDescriptor(event.impl().id()),
-        event.impl().device_range()));
+        mesh_device_->impl().get_devices()));
     this->increment_num_entries_in_completion_queue();
     std::unique_lock<std::mutex> lock(reads_processed_cv_mutex_);
     this->wait_for_outstanding_reads(lock);
@@ -1166,7 +1168,7 @@ MeshEvent FDMeshCommandQueue::record_event_to_host_nolock(
     completion_queue_reads_.push(std::make_shared<MeshCompletionReaderVariant>(
         std::in_place_type<MeshReadEventDescriptor>,
         ReadEventDescriptor(event.impl().id()),
-        event.impl().device_range(),
+        mesh_device_->impl().get_local_devices(event.impl().device_range()),
         std::move(on_complete)));
     this->increment_num_entries_in_completion_queue();
     if (update_cq_ownership) {
@@ -1303,9 +1305,7 @@ void FDMeshCommandQueue::copy_buffer_data_to_user_space(MeshBufferReadDescriptor
 }
 
 void FDMeshCommandQueue::read_completion_queue_event(MeshReadEventDescriptor& read_event_descriptor) {
-    auto& device_range = read_event_descriptor.device_range;
-    for_each_local(mesh_device_, device_range, [&](const auto& coord) {
-        auto device = mesh_device_->impl().get_device(coord);
+    for (Device* device : read_event_descriptor.devices) {
         device->sysmem_manager().completion_queue_wait_front(id_, exit_condition_);
 
         if (exit_condition_.load()) {
@@ -1313,7 +1313,7 @@ void FDMeshCommandQueue::read_completion_queue_event(MeshReadEventDescriptor& re
         }
         event_dispatch::read_events_from_completion_queue(
             read_event_descriptor.single_device_descriptor, device->id(), id_, device->sysmem_manager());
-    });
+    }
 }
 
 void FDMeshCommandQueue::read_l1_data_from_completion_queue(MeshCoreDataReadDescriptor& read_l1_data_descriptor) {
