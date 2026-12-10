@@ -49,3 +49,23 @@ Times are EST (America/Toronto). Run dir of the first run: tt-project/state/runs
 - 19:52 EST: no file of this task on any box, 0 of 3 device jobs used.
 - Next: write job1679.sh (job1667.sh, names changed, probe env), drive1679.py, stage1679.sh, chain1679.sh; killscan;
   read-only box checks; ledger entry; `ttp detach t1679-chain`; hand off waiting.
+
+## 19:58 EST: refined step 2 design (4th compaction; nothing on a box yet, 0 of 3 jobs)
+- Tip to stage: 54bc1bd94258 (task 1680; coordinator update of 19:55 EST: stage this tip). Box yyz2-d30u08.
+- yyz2-c31u02 is paused for FastH3 until Quad writes it is back (Quad's note 07807f53396ffa4a): no CPU job there.
+- Arm `walk` (job 1): the real warm-up unchanged (create_pipeline(..., task="ref2va", warmup=True, HyperFlow
+  adapter, shifts 12/3), MINIMAX_H3_DYNAMIC_LENGTH=0, MINIMAX_H3_DRAM_PROBE=1), with logging-only class wrappers
+  set before create_pipeline: `_run_forced_fit` (a row per call in rungs.jsonl: rung, bound / skipped (None) /
+  error, seconds, num_frames, DRAM view per bank) and `_warm_denoise_buckets` (a row when the walk returns or raises).
+  The walk binds largest first; a rung whose shortest request does not fit is skipped (`None` -> continue), so
+  "18 bound" is counted from the rows, not assumed. An OOM raises out of the walk: arm.json names the rung.
+- Estimated walk (design only, from task 1667's records): 2 forwards x 2,281,728 rows x 6.6e-5 s = about 300 s of
+  forwards plus 18 calls' overhead and a 40-90 s load: likely over one 540 s window cold. Stopped on time -> exit 7.
+- Arm `tables` (job 2 if the walk does not finish): `_before_step` raises a private exception at step 0, so each
+  rung's tables bind without forwards, all 18 in one process, free memory after each; then real forced runs
+  (2 forwards) on 326,656 and 212,992 with all 18 bound. Measured: tables of 18 rungs + the two largest transients
+  in one process. Computed: the forwards of the other 16 rungs (each smaller than a measured one).
+- Step 3 (a clip on the top rung after the warm-up) does not fit a 570 s job after a walk (computed); the walk's
+  first forced run is a ref2va generation on the top rung with the full request, the measured stand-in.
+- Next: write job1679.sh, drive1679.py, stage1679.sh, chain1679.sh in tt-project/t1679/; py_compile, bash -n,
+  killscan; read-only box checks; ledger entry; `ttp detach t1679-chain`; hand off waiting.
