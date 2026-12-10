@@ -27,11 +27,11 @@ jobs:
         resources:
           requests:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 50Gi
           limits:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 60Gi
     artifacts:
       restore:
@@ -80,11 +80,11 @@ jobs:
         resources:
           requests:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 50Gi
           limits:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 60Gi
     artifacts:
       restore:
@@ -133,11 +133,11 @@ jobs:
         resources:
           requests:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 50Gi
           limits:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 60Gi
     artifacts:
       restore:
@@ -183,11 +183,11 @@ jobs:
         resources:
           requests:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 50Gi
           limits:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 60Gi
     artifacts:
       restore:
