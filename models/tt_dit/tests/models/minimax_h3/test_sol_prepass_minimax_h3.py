@@ -208,6 +208,9 @@ def test_sol_prepass(
     S = tuple(mesh_device.shape)[sp_axis]
     if route_unit == "head_shard" and S > 8:
         pytest.skip("(head, shard) route units need at most 8 shards")
+    grid = mesh_device.compute_with_storage_grid_size()
+    if route_unit == "head_shard" and H * S > grid.x * grid.y:
+        pytest.skip(f"(head, shard) route units need {H * S} cores, the grid has {grid.x * grid.y}")
     geo = SolGeometry(shards=S, rows=rows, logical_n=logical_n)
     q, k, v = _structured_qkv(S, rows)
     ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
