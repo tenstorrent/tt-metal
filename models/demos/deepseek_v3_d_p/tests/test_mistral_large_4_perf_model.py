@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from models.demos.deepseek_v3_d_p.tt.mla import kv_sharing
 from models.demos.deepseek_v3_d_p.utils import mistral_large_4_perf_model as pm
 
 
@@ -72,6 +73,10 @@ def test_full_indexer_layers_per_stage():
     assert [la.kind for la in first_stage].count("dense") == 1
     last = pm.layers_of(pm.ML4, 35, 37, True)[-1]
     assert (last.index, last.kind, last.nope) == (71, "kv_only", True)
+    # Each layer's KV ownership is the config's (costing drops a consumer's KV branch); 71, the KV-only tail, is one.
+    layers = first_stage + pm.layers_of(pm.ML4, 35, 37, True)
+    consumers = [la.index for la in layers if not la.owns_kv]
+    assert consumers == [la.index for la in layers if not kv_sharing.owns_kv(pm.ML4, la.index)] and 71 in consumers
 
 
 def test_glm53_full_attention_anchor_extrapolates_to_prefix_zero():
