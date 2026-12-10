@@ -48,8 +48,8 @@ FABRIC_CONFIGS = {
     "line": ttnn.FabricConfig.FABRIC_1D,
 }
 
-# Per link per direction, GB/s
-LINE_RATE_GBPS = {"wormhole_b0": 12.5, "blackhole": 25.0}
+# Rated speed per link per direction, GB/s
+LINE_RATE_GBPS = {"wormhole_b0": 12.5, "blackhole": 50.0}
 
 # Largest fabric packet payload each architecture accepts. Over it, the conftest
 # skips the whole run.
@@ -98,6 +98,7 @@ TT_DTYPE, TILE_BYTES, PCC = DTYPES[DTYPE]
 # a scatter write carries.
 PACKET_PAYLOAD = _env("CCL_PACKET", min(MAX_PACKET_PAYLOAD.get(ARCH, 4352) // TILE_BYTES, 4) * TILE_BYTES, int)
 LINE_RATE = _env("CCL_LINE_RATE", LINE_RATE_GBPS.get(ARCH), float)
+MACHINE = _env("CCL_MACHINE", "")
 
 OPS = _env("CCL_OPS", ["all_gather", "all_reduce", "reduce_scatter", "all_to_all"], _list)
 
@@ -241,6 +242,7 @@ def banner():
         f"  dtype         {DTYPE}  ({TILE_BYTES} B pages)\n"
         f"  packet        {PACKET_PAYLOAD} B\n"
         f"  arch          {ARCH}  (line rate {LINE_RATE} GB/s per link per direction)\n"
+        f"  machine       {MACHINE or '-'}\n"
         f"  iters         {ITERS}, {ITERS_LARGE} above {LARGE_BYTES} B\n"
         f"  targets       {BYTE_TARGETS[0]} .. {BYTE_TARGETS[-1]} B, x2\n"
         f"  calls         {CALLS} per trace\n"
@@ -333,6 +335,7 @@ def test_perf(mesh_device, device_params, topology, memory, op, submesh_shape, t
                         "memory": memory,
                         "dtype": DTYPE,
                         "arch": ARCH,
+                        "machine": MACHINE,
                         "line_rate_gbps": LINE_RATE,
                         "packet": PACKET_PAYLOAD,
                         "target_bytes": target_bytes,
