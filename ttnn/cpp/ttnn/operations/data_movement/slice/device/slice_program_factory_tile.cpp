@@ -315,7 +315,10 @@ SliceTileProgramFactory::cached_program_t SliceTileProgramFactory::create(
     // (#52651); a row-free hit recomputes them instead.
     // Do not retain non-owning references to the miss's tensors after this call.
     artifacts.run_params.tensor_args.clear();
-    return {std::move(program), {.run_args = std::move(artifacts.run_params)}};
+    return {
+        std::move(program),
+        {.run_args = std::move(artifacts.run_params),
+         .all_cores = std::get<CoreRangeSet>(artifacts.spec.work_units.front().target_nodes)}};
 }
 
 void SliceTileProgramFactory::override_runtime_arguments(
@@ -325,6 +328,9 @@ void SliceTileProgramFactory::override_runtime_arguments(
         // The hash leaves the rows out, so the counts, start tiles and dims may
         // differ from the miss's.
         auto [all_cores, run_args] = slice_tile_run_args(args, tensor_args, output);
+        TT_ASSERT(
+            all_cores == cached_program.shared_variables.all_cores,
+            "slice: a row-free cache hit split the work over other cores than the cached program's");
         cached_program.program.update_program_run_args(
             run_args, ttnn::device_operation::program_args_validation_mode());
         return;
