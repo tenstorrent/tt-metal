@@ -215,3 +215,22 @@ ask Quad by note before calling it a fault.
   tree's prompt encoder warm and trace capture (skip vae and audio; the kernel cache now holds what A2/A3 compiled).
 - Next: read out/B1/arm.json (b3), send its line (progress + reply to 5a62a5ea3786809c), final result.json with `message`,
   clean-up of the box under entry 8815 and its close, obligation receipt.
+
+## State 23:40 EST 12-09 (run 6495): chain done, 6 of 6 device jobs used, final hand-off
+
+- B1-6 (23:25:15-23:29:39 EST, rc 0, 18 tables, FSDP leaf read in 6.4 s, host load 42-127):
+  - b1: refused 3 times before the first step by the arena cap, as in C-5 (195,552 / 195,552 / 185,472 > 149,632). NOT run.
+  - b3 (one video+audio reference, 96 frames asked, 107 out: frames snap up to 17n+5): packed 70,501 -> rung 76,800,
+    32,256 condition rows, 8 of 8 forwards, no out of memory. Before the clip free 2688.6 / largest free block 2600.0 MiB
+    a bank; after each step 2240.2 / 2184.6 (18.79 GB a device); after the clip 2625.3 / 2463.1.
+    Steps 4.26, 2.22, 2.24, 2.24, 2.23, 2.23, 2.25, 2.23 s (sum 19.90). Clip 34.01 s, host load 66.99 at start, 42.33 at
+    end. Audio 2x142,400 finite (abs max 0.9281). sha256 frames 12f0eb14..., audio 6e97afe1...
+    reconcile: before the encoder 0.52 + encoder 0.95 + gap 0.56 + reference encode 4.48 + gap 0.19 + denoise set-up 0.51
+    + 8 steps 19.90 + 0.02 + audio decode 5.32 + video decode 1.37 + tail 0.19 = 34.01 s.
+- Reported 23:36 EST: note 751966cb4c8a03b8 to sulphur (reply to 5a62a5ea3786809c), result per case, "clear to roll on
+  memory"; sulphur's daemon read it. Progress line sent.
+- Box clean-up 23:38 EST: out/t1682 copied home to /home/smarton/fasth3/data/t1682/out-box (2.8 MB, with run.log), then
+  entry 8815's undo run (tree1682-54bc1bd94258, in/t1682, out/t1682, jobs/1682-*, bin/job1682.sh removed; none left, no
+  process of ours), entry 8815 closed. The serve file was not touched (case C passed).
+- Open, for the `continue:` follow-up: caseB-top (8 forwards on 326,656 with 69 tables under served keys, a request
+  inside the caps or the tree's fitted one) and the rest of caseA-warmup (prompt encoder warm to its end, trace capture).
