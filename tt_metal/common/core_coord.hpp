@@ -22,6 +22,11 @@ constexpr bool operator!=(const RelativeCoreCoord& a, const RelativeCoreCoord& b
 
 CoreCoord get_core_coord_from_relative(const RelativeCoreCoord& in, const CoreCoord& grid_size);
 
+// The CoreRangeSet covering a grid of the given size, empty if either dimension is zero. Devices with
+// no worker grid report (0, 0), where building a CoreRange from grid_size - 1 wraps around and claims
+// the whole coordinate space.
+CoreRangeSet grid_to_corerangeset(CoreCoord grid_size);
+
 }  // namespace tt::tt_metal
 
 template <>

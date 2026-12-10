@@ -30,6 +30,10 @@
 /////////////
 // RISC-V Address map definition (hardware)
 #define MEM_L1_BASE 0x0
+// Note: RISC-V LR/SC and AMO atomics don't work with uncached L1 (they hang).
+// Both require the cache coherence system. Only plain loads/stores with fences work uncached.
+// Worker and DRAM uncached window. On idle ethernet this is the sibling CCE, not this core.
+#define MEM_WORKER_UNCACHED_BASE (4 * 1024 * 1024)
 
 #define MEM_ETH_BASE 0x0
 // Top 64K is reserved for syseng but host reads/writes from that region
@@ -409,6 +413,11 @@
 #define MEM_SUBORDINATE_IERISC_LOCAL_SIZE MEM_ERISC_LOCAL_SIZE
 #define MEM_IERISC_MAILBOX_BASE (MEM_ERISC_RESERVED1 + MEM_ERISC_RESERVED1_SIZE)
 #define MEM_IERISC_MAILBOX_SIZE MEM_ERISC_MAILBOX_SIZE
+// Uncached alias of this core's own SRAM. Device code takes MEM_L1_UNCACHED_BASE from overlay_addresses.h;
+// host code does not include that header and falls back to the worker window.
+#if !defined(MEM_L1_UNCACHED_BASE)
+#define MEM_L1_UNCACHED_BASE MEM_WORKER_UNCACHED_BASE
+#endif
 #define MEM_IERISC_MAILBOX_END (MEM_IERISC_MAILBOX_BASE + MEM_IERISC_MAILBOX_SIZE)
 #define MEM_IERISC_L1_INLINE_BASE MEM_IERISC_MAILBOX_END
 #define MEM_IERISC_L1_INLINE_END MEM_IERISC_L1_INLINE_BASE

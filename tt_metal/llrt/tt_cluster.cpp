@@ -587,7 +587,6 @@ void Cluster::open_driver(const bool& /*skip_driver_allocs*/) {
         device_driver = std::make_unique<tt::umd::Cluster>(tt::umd::ClusterOptions{
             .chip_type = tt::umd::ChipType::EMU_AXI,
             .num_host_mem_ch_per_mmio_device = 0,
-            .sdesc_path = rtoptions_.get_emu_soc_desc_path(),
             .target_devices = {0},
             .emu_host = host,
             .emu_port = port,
@@ -595,18 +594,19 @@ void Cluster::open_driver(const bool& /*skip_driver_allocs*/) {
             // links before Metal attaches. INIT on the SiVal server re-asserts reset
             // and drops that bring-up.
             .emu_skip_init = true,
+            .topology_discovery_options = {.soc_descriptor_path = rtoptions_.get_emu_soc_desc_path()},
         });
     } else if (this->target_type_ == TargetDevice::GrendelJtag) {
         const auto [host, port] = parse_host_port(rtoptions_.get_grendel_jtag_server(), "TT_METAL_GRENDEL_JTAG_SERVER");
         device_driver = std::make_unique<tt::umd::Cluster>(tt::umd::ClusterOptions{
             .chip_type = tt::umd::ChipType::GRENDEL_JTAG,
             .num_host_mem_ch_per_mmio_device = 0,
-            .sdesc_path = rtoptions_.get_grendel_jtag_soc_desc_path(),
             .target_devices = {0},
             .grendel_jtag_host = host,
             .grendel_jtag_port = port,
             .grendel_jtag_chiplet = rtoptions_.get_grendel_jtag_chiplet(),
             .grendel_jtag_use_v1 = rtoptions_.get_grendel_jtag_transport() == "jtag2axi_v1",
+            .topology_discovery_options = {.soc_descriptor_path = rtoptions_.get_grendel_jtag_soc_desc_path()},
         });
     }
 
