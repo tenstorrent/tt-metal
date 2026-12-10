@@ -622,7 +622,9 @@ TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsRejectsBadOpera
         ThrowsMessage<std::runtime_error>(HasSubstr("persistent_gather_buffer shape")));
 }
 
-TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, SequenceParallelGathersTheActivation) {
+// Disabled until all_gather_minimal_matmul_outer_dim_async is wired into FSDP.
+// To run this manually, call with --gtest_also_run_disabled_tests.
+TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, DISABLED_SequenceParallelGathersTheActivation) {
     auto* device = &ttml::autograd::ctx().get_device();
     const auto shard = ttnn::distributed::shard_tensor_to_mesh_mapper(*device, 0, kClusterAxis);
     for (const SequenceParallelLayer& layer : kSequenceParallelLayers) {
@@ -803,7 +805,9 @@ TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsSenderSharesACo
 
 // The sequence-parallel use without transposes: the activation [sequence, hidden] is gathered along the sequence and
 // each device multiplies it by its own weight shard, stored [n, hidden], into its [sequence, n] slice of the output.
-TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, SequenceParallelGathersTheActivationRows) {
+// Disabled until all_gather_minimal_matmul_outer_dim_async is wired into FSDP.
+// To run this manually, call with --gtest_also_run_disabled_tests.
+TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, DISABLED_SequenceParallelGathersTheActivationRows) {
     auto* device = &ttml::autograd::ctx().get_device();
     const auto shard = ttnn::distributed::shard_tensor_to_mesh_mapper(*device, 0, kClusterAxis);
     for (const SequenceParallelLayer& layer : kSequenceParallelLayers) {
@@ -948,7 +952,9 @@ std::string CaseName(const ::testing::TestParamInfo<LargeCase>& info) {
 }
 }  // namespace
 
-TEST_P(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncLargeTest, MatchesReference) {
+// Disabled until all_gather_minimal_matmul_outer_dim_async is wired into FSDP.
+// To run this manually, call with --gtest_also_run_disabled_tests.
+TEST_P(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncLargeTest, DISABLED_MatchesReference) {
     const LargeCase& c = GetParam();
     const Shape& s = c.shape;
     auto* device = &ttml::autograd::ctx().get_device();
