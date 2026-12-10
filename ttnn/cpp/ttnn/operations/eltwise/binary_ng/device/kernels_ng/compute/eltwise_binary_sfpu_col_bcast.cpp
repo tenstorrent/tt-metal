@@ -36,13 +36,13 @@
 // still used for the shared preprocess_*_impl helper call sites (see PREPROCESS below).
 #include "api/dataflow/dataflow_buffer.h"
 
-template <typename ExpDfbBcastDFB, typename ExpDfbPostOtherDFB, typename ExpDfbOutDFB>
+template <typename ExpDfbBcastDFB, typename ExpDfbPreOtherDFB, typename ExpDfbPostOtherDFB, typename ExpDfbOutDFB>
 ALWI void process_tile(
     ExpDfbBcastDFB& exp_dfb_bcast,
+    ExpDfbPreOtherDFB& exp_dfb_pre_other,
     ExpDfbPostOtherDFB& exp_dfb_post_other,
     ExpDfbOutDFB& exp_dfb_out,
     tt::CBIndex cb_bcast,
-    tt::CBIndex cb_pre_other,
     tt::CBIndex cb_post_other,
     tt::CBIndex cb_out,
     uint32_t freq,
@@ -63,12 +63,7 @@ ALWI void process_tile(
     exp_dfb_bcast.wait_front(num_tiles_per_cycle);
 
     for (uint32_t j = tile_start; j < freq; ++j) {
-        PREPROCESS(
-            OTHER_OP,
-            CircularBuffer(cb_pre_other),
-            CircularBuffer(cb_post_other),
-            CircularBuffer(cb_out),
-            num_tiles_per_cycle);
+        PREPROCESS(OTHER_OP, exp_dfb_pre_other, exp_dfb_post_other, exp_dfb_out, num_tiles_per_cycle);
         exp_dfb_post_other.wait_front(num_tiles_per_cycle);
 
         exp_dfb_out.reserve_back(num_tiles_per_cycle);
@@ -152,7 +147,12 @@ void kernel_main() {
     constexpr auto cb_post_lhs = HAS_ACTIVATIONS(LHS) ? tt::CBIndex::c_3 : tt::CBIndex::c_0;
 
     DataflowBuffer exp_dfb_bcast(cb_bcast);
+    DataflowBuffer exp_dfb_pre_other(cb_pre_other);
+#if (SRC_BCAST && HAS_ACTIVATIONS(RHS)) || (SRC_BCAST_B && HAS_ACTIVATIONS(LHS))
     DataflowBuffer exp_dfb_post_other(cb_post_other);
+#else
+    auto& exp_dfb_post_other = exp_dfb_pre_other;
+#endif
     DataflowBuffer exp_dfb_out(cb_out);
 
     // SrcB stays on cb_bcast; SrcA switches to it only for unary_bcast (Wormhole MOVB2D needs it).
@@ -173,10 +173,10 @@ void kernel_main() {
     for (uint32_t i = 0; i < complete_iterations; ++i, tile_start = 0) {
         process_tile(
             exp_dfb_bcast,
+            exp_dfb_pre_other,
             exp_dfb_post_other,
             exp_dfb_out,
             cb_bcast,
-            cb_pre_other,
             cb_post_other,
             cb_out,
             tile_freq,
@@ -187,10 +187,10 @@ void kernel_main() {
     if (remaining_iterations > 0) {
         process_tile(
             exp_dfb_bcast,
+            exp_dfb_pre_other,
             exp_dfb_post_other,
             exp_dfb_out,
             cb_bcast,
-            cb_pre_other,
             cb_post_other,
             cb_out,
             remaining_iterations,

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <utility>
 #include "api/compute/common.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/dataflow/circular_buffer.h"
@@ -50,6 +51,52 @@ ALWI void preprocess_fpu_impl(
 
     reconfig_data_format_srca(/*old*/ cb_pre.get_cb_id(), /*new*/ BINARY_FPU_SRCA_FORMAT_CB);
     pack_reconfig_data_format(/*old*/ cb_post.get_cb_id(), /*new*/ cb_out.get_cb_id());
+}
+
+template <
+    typename PreDFB,
+    typename PostDFB,
+    typename OutDFB,
+    typename ActivationFn,
+    typename = decltype(std::declval<PreDFB&>().get_id())>
+ALWI void preprocess_fpu_impl(
+    PreDFB& dfb_pre,
+    PostDFB& dfb_post,
+    OutDFB& dfb_out,
+    uint32_t per_core_block_size,
+    ActivationFn&& process_activations) {
+    using namespace ckernel;
+
+    const uint32_t pre_id = dfb_pre.get_id();
+    const uint32_t post_id = dfb_post.get_id();
+    const uint32_t out_id = dfb_out.get_id();
+
+    // Preserve the FPU operand order; same-format switches are elided.
+    reconfig_data_format_srca(/*old*/ BINARY_FPU_SRCA_FORMAT_CB, /*new*/ pre_id);
+    pack_reconfig_data_format(/*old*/ out_id, /*new*/ post_id);
+
+    dfb_pre.wait_front(per_core_block_size);
+    dfb_post.reserve_back(per_core_block_size);
+
+    tile_regs_acquire();
+    for (uint32_t i = 0; i < per_core_block_size; ++i) {
+        copy_init(pre_id);
+        copy_tile(pre_id, i, i);
+        process_activations(i);
+    }
+    tile_regs_commit();
+
+    tile_regs_wait();
+    for (uint32_t i = 0; i < per_core_block_size; ++i) {
+        pack_tile(i, post_id);
+    }
+    tile_regs_release();
+
+    dfb_pre.pop_front(per_core_block_size);
+    dfb_post.push_back(per_core_block_size);
+
+    reconfig_data_format_srca(/*old*/ pre_id, /*new*/ BINARY_FPU_SRCA_FORMAT_CB);
+    pack_reconfig_data_format(/*old*/ post_id, /*new*/ out_id);
 }
 
 // Dispatcher: per-operand activation lists are configured at compile time via host-side
