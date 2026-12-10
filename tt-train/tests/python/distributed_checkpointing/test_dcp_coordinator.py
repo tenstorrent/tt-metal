@@ -16,6 +16,7 @@ import threading
 import zlib
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import ttnn
 from dcp_oracle import FakeCheckpoint, Loader, arange, assert_shards_equal, expected_shards, info, tp_split_of, world
@@ -1146,5 +1147,5 @@ def test_assign_canonical_refuses_ranks_that_disagree_on_arrays(monkeypatch):
     _, errors = _run_ranks(2, body)
     assert set(errors) == {0, 1}, errors
     for rank, err in errors.items():
-        assert type(err) is CheckpointError and "assign_canonical" in str(err), (rank, str(err))
+        assert type(err) is CheckpointError and "the arrays to assign" in str(err), (rank, str(err))
     assert resharded == [], "no rank resharded or placed anything"

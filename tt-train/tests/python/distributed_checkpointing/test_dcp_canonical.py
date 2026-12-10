@@ -13,7 +13,7 @@ import json
 from types import SimpleNamespace
 
 import numpy as np
-from dcp_oracle import R, S, FakeCheckpoint, arange, device_global, world
+from dcp_oracle import R, S, FakeCheckpoint, arange, device_global, info, world
 
 import ttml.distributed_checkpointing as dcp
 import ttml.distributed_checkpointing._canonical as canonical_module
@@ -25,7 +25,7 @@ from ttml.distributed_checkpointing._errors import (
     LayoutError,
 )
 from ttml.distributed_checkpointing._layouts import Identity, Pad, fused_segments
-from ttml.distributed_checkpointing._state_dict import only_trainable
+from ttml.distributed_checkpointing._state_dict import LiveTensor, only_trainable
 
 TP2_ROWS = world([R(), S(2)], (1, 2))  # a column-parallel weight: rows split over two devices
 ROWS2_COLS2 = world([S(2), S(3)], (2, 2))
@@ -222,22 +222,7 @@ def _live(role, requires_grad=False, key="model/w", ref=None):
 
 def test_canonical_parameters_refuses_missing_local_replica_group(expect_error, monkeypatch):
     """Multi-host TP/FSDP where a replica group lives on another host is refused before yielding anything."""
-    live = [
-        SimpleNamespace(
-            key="model/w",
-            tensor=SimpleNamespace(),
-            info=SimpleNamespace(
-                key="model/w",
-                role="param",
-                label=TP2_ROWS,
-                transform=Identity(),
-                tp_split=(1, 1, 2, 1),
-                global_shape=(1, 1, 64, 32),
-                canonical_shape=(1, 1, 64, 32),
-            ),
-            fused_name=False,
-        )
-    ]
+    live = [LiveTensor("model/w", SimpleNamespace(), info("model/w", TP2_ROWS, (1, 1, 64, 32), Identity()))]
     monkeypatch.setattr(canonical_module, "check_fsdp_resharded", lambda model: None)
     monkeypatch.setattr(canonical_module, "collect_model", lambda model: live)
     monkeypatch.setattr(canonical_module, "local_coords", lambda: [(0, 0)])  # missing (0, 1)
@@ -306,15 +291,8 @@ def test_iter_canonical_refuses_undeclared_tp_fused_weight(tmp_path, expect_erro
 def test_live_canonical_apis_refuse_undeclared_tp_fused_weight(expect_error, monkeypatch):
     """``canonical_parameters`` and ``assign_canonical`` refuse undeclared TP-sharded fused weights before reading or
     writing any tensor."""
-    info = SimpleNamespace(
-        key="model/layer/kv_linear/weight",
-        role="param",
-        transform=Identity(),
-        tp_split=(1, 1, 2, 1),
-        canonical_shape=(1, 1, 64, 32),
-        global_shape=(1, 1, 64, 32),
-    )
-    live = SimpleNamespace(key=info.key, tensor=None, info=info, fused_name=True)
+    key = "model/layer/kv_linear/weight"
+    live = LiveTensor(key, None, info(key, TP2_ROWS, (1, 1, 64, 32), Identity()), fused_name=True)
     monkeypatch.setattr(canonical_module, "check_fsdp_resharded", lambda model: None)
     monkeypatch.setattr(canonical_module, "reshard_fsdp_modules", lambda model: [])
     monkeypatch.setattr(canonical_module, "collect_model", lambda model: [live])
