@@ -148,8 +148,6 @@ inline void _llk_math_matmul_block_no_mop_(
     const TensorShape src_a_shape)
 {
     // 2x keeps its fixed full-tile image; other formats replay only the MVMULs this shape needs.
-    // Only the replay window is read; the rest of the inlined geometry compiles away.
-    const _llk_math_matmul_execution_geometry_t geometry = _llk_math_matmul_execution_geometry_(ct_dim, rt_dim, src_b_shape, src_a_shape);
     constexpr std::uint32_t replay_buf_len               = _llk_math_matmul_replay_buf_len_<ENABLE_2X_FORMAT>();
     std::uint32_t replay_start_idx                       = 0;
     std::uint32_t replay_len                             = replay_buf_len;
