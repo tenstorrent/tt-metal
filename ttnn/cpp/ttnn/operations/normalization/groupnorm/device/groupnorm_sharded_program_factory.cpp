@@ -26,6 +26,33 @@ using namespace tt::tt_metal;
 
 namespace ttnn::prim {
 
+namespace {
+
+// NoC coord of the neighbour column's sender, or `self` when that side has no shared group.
+CoreCoord split_neighbour_sender_noc(
+    MeshDevice* device,
+    const std::vector<std::vector<CoreCoord>>& mcast_groups,
+    uint32_t neighbour_group,
+    uint32_t share_step,
+    const CoreCoord& self) {
+    if (share_step == kGroupNormNoShare) {
+        return self;
+    }
+    return device->worker_core_from_logical_core(mcast_groups[neighbour_group].front());
+}
+
+// Flattened (start, width) pairs of one channel core's segments, in processing order.
+std::vector<uint32_t> split_segment_args(const GroupNormSplitLayout& layout, uint32_t channel_core) {
+    std::vector<uint32_t> args;
+    for (const auto& seg : layout.segments[channel_core]) {
+        args.push_back(seg.start);
+        args.push_back(seg.width);
+    }
+    return args;
+}
+
+}  // namespace
+
 ttnn::device_operation::ProgramArtifacts
 GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifacts(
     const operation_attributes_t& operation_attributes,
@@ -1509,14 +1536,10 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
                     const uint32_t left_step = split_layout.left_share_step[split_col];
                     const uint32_t right_step = split_layout.right_share_step[split_col];
                     const CoreCoord self_noc = device->worker_core_from_logical_core(core);
-                    const CoreCoord left_noc = left_step != kGroupNormNoShare
-                                                   ? device->worker_core_from_logical_core(
-                                                         mcast_groups[split_k - split_groups_per_col].front())
-                                                   : self_noc;
-                    const CoreCoord right_noc = right_step != kGroupNormNoShare
-                                                    ? device->worker_core_from_logical_core(
-                                                          mcast_groups[split_k + split_groups_per_col].front())
-                                                    : self_noc;
+                    const CoreCoord left_noc = split_neighbour_sender_noc(
+                        device, mcast_groups, split_k - split_groups_per_col, left_step, self_noc);
+                    const CoreCoord right_noc = split_neighbour_sender_noc(
+                        device, mcast_groups, split_k + split_groups_per_col, right_step, self_noc);
                     AddRuntimeArgsForNode(
                         reader_mcast_sender_run_args.runtime_arg_values,
                         core,
@@ -1572,11 +1595,7 @@ GroupNormDeviceOperation::GroupNormShardedProgramFactory::create_program_artifac
         if (split_groups) {
             // (start, width) of each channel segment on this core, in processing order: the writer builds the
             // masks from them and compute walks them.
-            std::vector<uint32_t> seg_args;
-            for (const auto& seg : split_layout.segments[core_index % num_shards_c]) {
-                seg_args.push_back(seg.start);
-                seg_args.push_back(seg.width);
-            }
+            const std::vector<uint32_t> seg_args = split_segment_args(split_layout, core_index % num_shards_c);
             writer_run_args.runtime_array_arg_values["split_segments"][core] = seg_args;
             auto& compute_run_args = mcast_sender_core_ranges.contains(CoreRange(core)) ? compute_sender_run_args
                                                                                         : compute_receiver_run_args;
