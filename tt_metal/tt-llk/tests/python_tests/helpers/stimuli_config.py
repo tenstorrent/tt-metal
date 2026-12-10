@@ -106,6 +106,7 @@ class StimuliConfig:
         use_dense_tile_dimensions: bool = False,
         operand_res_tile_size: int = None,
         twos_complement: bool = False,
+        result_twos_complement: bool | None = None,
     ):
 
         # Fields init
@@ -135,6 +136,13 @@ class StimuliConfig:
         self.use_dense_tile_dimensions = use_dense_tile_dimensions
         self.operand_res_tile_size = operand_res_tile_size
         self.twos_complement = twos_complement
+        # Decode switch for the result only. None follows twos_complement. A test whose operand and result
+        # formats differ in encoding sets it (Int32 is two's complement, Int8 and Int16 are sign-magnitude).
+        self.result_twos_complement = (
+            twos_complement
+            if result_twos_complement is None
+            else result_twos_complement
+        )
 
         # Hardware flags injected by TestConfig via set_use_srcs() / set_srcs_32bit_mode()
         self.use_srcs = False
@@ -812,7 +820,11 @@ class StimuliConfig:
             tile_stride_bytes=stride_bytes,
             use_srcs=use_srcs,
             dest_acc=self._srcs_32bit_mode,
-            twos_complement=self.twos_complement,
+            twos_complement=(
+                self.result_twos_complement
+                if operand == "Res"
+                else self.twos_complement
+            ),
         )
 
     def collect_results(self, location="0,0"):

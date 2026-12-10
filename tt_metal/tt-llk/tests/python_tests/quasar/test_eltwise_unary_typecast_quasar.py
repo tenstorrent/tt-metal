@@ -199,6 +199,8 @@ def test_eltwise_unary_typecast_int32_quasar(formats, dest_sync, input_dimension
             tile_count_res=tile_cnt_A,
             num_faces=num_faces,
             twos_complement=True,
+            # Only an Int32 result is two's complement. Int8 and Int16 are sign-magnitude in L1.
+            result_twos_complement=formats.output_format == DataFormat.Int32,
         ),
         "unpack_to_dest": variant.unpack_to_dest,
         "dest_acc": dest_acc,
