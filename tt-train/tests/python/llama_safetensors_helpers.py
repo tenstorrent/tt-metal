@@ -116,7 +116,10 @@ def read_safetensors_dir(directory) -> dict[str, np.ndarray]:
     load_file = pytest.importorskip("safetensors.numpy").load_file
     tensors: dict[str, np.ndarray] = {}
     for path in sorted(directory.glob("*.safetensors")):
-        tensors.update(load_file(str(path)))
+        shard = load_file(str(path))
+        overlap = tensors.keys() & shard.keys()
+        assert not overlap, f"duplicate tensors across shards in {directory}: {sorted(overlap)}"
+        tensors.update(shard)
     return tensors
 
 

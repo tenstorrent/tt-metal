@@ -78,6 +78,7 @@ from ttml.export.hf import _export_dtype
 from ttml.models.hf_layout import (
     HfTensor,
     HfTensors,
+    check_canonical_shape,
     check_fused_layout,
     split_hf_tensors,
 )
@@ -403,13 +404,16 @@ class TestExportDtype:
     def test_an_explicit_dtype_overrides_the_parameters(self, dtype):
         assert _export_dtype(dtype, {np.dtype(np.float32)}) == np.dtype(dtype)
 
-    def test_rejects_a_dtype_the_loader_cannot_read(self, expect_error):
-        with expect_error(ValueError, "float64"):
-            _export_dtype(np.float64, {np.dtype(np.float32)})
+    @pytest.mark.parametrize("bad", [np.float64, "not_a_dtype", object()], ids=["float64", "bad_str", "object"])
+    def test_rejects_a_dtype_the_loader_cannot_read(self, expect_error, bad):
+        with expect_error(ValueError, "dtype must be one of"):
+            _export_dtype(bad, {np.dtype(np.float32)})
 
-    def test_rejects_parameters_that_disagree(self, expect_error):
+    def test_rejects_parameters_that_disagree_or_are_empty(self, expect_error):
         with expect_error(ValueError, "pass dtype"):
             _export_dtype(None, {np.dtype(np.float32), np.dtype(ml_dtypes.bfloat16)})
+        with expect_error(ValueError, "stored as none"):
+            _export_dtype(None, set())
 
 
 class TestReadCheckpoint:
@@ -986,12 +990,27 @@ class TestSplitHfTensors:
             HfTensor("x", (4, 0))
         with expect_error(ValueError, "at least one HfTensor"):
             HfTensors(())
+        with expect_error(ValueError, "duplicate HF tensor names"):
+            HfTensors((HfTensor("dup", (4, 2)), HfTensor("dup", (4, 2))))
         with expect_error(ValueError, "1-D or 2-D tensors, not both"):
             HfTensors((HfTensor("w", (4, 2)), HfTensor("b", (4,))))
         with expect_error(ValueError, "share one column count"):
             HfTensors((HfTensor("a", (4, 2)), HfTensor("b", (4, 3))))
         with expect_error(ValueError, "from_hf and to_hf"):
             HfTensors((HfTensor("w", (4, 2)),), from_hf=lambda x: [x])
+
+    def test_check_canonical_shape_validation(self, expect_error):
+        w = HfTensors((HfTensor("w", (4, 2)),))
+        b = HfTensors((HfTensor("k.bias", (4,)), HfTensor("v.bias", (6,))))
+        check_canonical_shape("w", w, (4, 2))
+        check_canonical_shape("w", w, (1, 1, 4, 2))
+        check_canonical_shape("b", b, (1, 1, 1, 10))
+        with expect_error(RuntimeError, "leading dims"):
+            check_canonical_shape("w", w, (2, 1, 4, 2))
+        with expect_error(RuntimeError, "does not match expected 2-D"):
+            check_canonical_shape("w", w, (4,))
+        with expect_error(RuntimeError, "does not match expected 2-D"):
+            check_canonical_shape("b", b, (1, 1, 1, 8))
 
     def test_takes_the_parameters_4d_shape(self):
         hf = hf_tensors()
@@ -1159,6 +1178,26 @@ class TestWriteHf:
         file_out.write_bytes(b"file")
         with expect_error(NotADirectoryError, "not a directory"):
             write_hf([], self.LAYOUT, file_out, np.float32)
+        dangling = tmp_path / "dangling_link"
+        dangling.symlink_to(tmp_path / "nonexistent_target")
+        with expect_error(NotADirectoryError, "not a directory"):
+            write_hf([], self.LAYOUT, dangling, np.float32)
+
+    def test_rejects_directory_collision_and_handles_out_of_order_shards(self, tmp_path, expect_error):
+        a = np.arange(8, dtype=np.float32).reshape(4, 2)
+        b = np.arange(8, 16, dtype=np.float32).reshape(4, 2)
+        # Directory with same name as target file must fail before replacement without losing the directory.
+        collide_dir = tmp_path / "collide"
+        (collide_dir / "model.safetensors").mkdir(parents=True)
+        (collide_dir / "model.safetensors" / "sentinel").write_bytes(b"keep")
+        with expect_error(IsADirectoryError, "cannot replace directory"):
+            write_hf([("a", a), ("b", b)], self.LAYOUT, collide_dir, np.float32)
+        assert (collide_dir / "model.safetensors" / "sentinel").read_bytes() == b"keep"
+
+        # Reverse parameter order buffers shard 2 until shard 1 completes, then flushes both shards.
+        out = tmp_path / "reverse"
+        write_hf([("b", b), ("a", a)], self.LAYOUT, out, np.float32, max_shard_size=40)
+        assert_same_tensors(read_safetensors_dir(out), {"a.weight": a, "b.weight": b})
 
     def test_validates_hf_source_dir_and_preserves_prior_export_on_error(self, tmp_path, expect_error):
         src = tmp_path / "src"
@@ -1422,6 +1461,7 @@ class TestExportHfModel:
         index = json.loads((export / "model.safetensors.index.json").read_text())
         assert sorted(index["weight_map"]) == sorted(hf)
         assert sorted(set(index["weight_map"].values())) == shards
+        assert index["metadata"]["total_parameters"] == sum(v.size for v in hf.values())
         assert_same_tensors(read_safetensors_dir(export), hf)
 
         reloaded = Llama(coverage_config())
