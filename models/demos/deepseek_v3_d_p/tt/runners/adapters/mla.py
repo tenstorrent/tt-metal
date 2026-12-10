@@ -135,17 +135,10 @@ class MLAPrefillAdapter(PrefillModelAdapter):
             )
         )
 
-    @property
-    def decode_kv_cache_format(self):
-        """The KVPE row format the decode side imports (its side of the migration contract), as an
-        ``MlaKvCacheFormat``; None when it imports prefill's own rows."""
-        return None
-
     def kv_export_format(self, cache_format):
         """The format of the export copy a prefill KVPE cache in ``cache_format`` carries for migration
-        (``MlaKvCache.export``): decode's format when it differs from prefill's, else None."""
-        decode_format = self.decode_kv_cache_format
-        return None if decode_format is None or decode_format == cache_format else decode_format
+        (``MlaKvCache.export``, the rows decode imports); None when decode imports prefill's own rows."""
+        return None
 
     def allocate_dsa_kv_caches(self, *, mesh_device, hf_config, params: PrefillRunParams) -> MlaKvCaches:
         """The caches of a sparse (DSA) MLA stage (GLM-5.3, Mistral Large 4), for their allocate_kv_cache. Two device
