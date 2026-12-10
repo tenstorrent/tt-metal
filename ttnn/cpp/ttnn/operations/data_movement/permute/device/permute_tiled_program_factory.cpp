@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ttnn/operations/data_movement/permute/device/permute_device_operation.hpp"
+#include "ttnn/operations/core/program_cache_l1.hpp"
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include <vector>
@@ -569,6 +570,45 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTileRo
     return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
+namespace {
+
+// Entries of each of the generic program's three tile rings.
+constexpr uint32_t GENERIC_TILED_RING_ENTRIES = 2;
+
+// Bytes of the reader's bounce scratchpad on Quasar. The one-line reader lands one misaligned line at a time in
+// an aligned window with room for one line past its end. The batched reader gives every line of a block its own
+// aligned slot, so that the misaligned lines of a block are read together.
+uint32_t bounce_scratchpad_bytes(
+    bool one_slot_per_line, const tt::tt_metal::Tile& tile, uint32_t read_alignment, uint32_t subtile_line_bytes) {
+    const uint32_t lines_per_block = tile.get_tile_shape()[0] * (tile.get_tile_shape()[1] / tile.get_face_shape()[1]);
+    return ((one_slot_per_line ? lines_per_block : 1) + 1) * read_alignment + subtile_line_bytes;
+}
+
+}  // namespace
+
+bool PermuteDeviceOperation::MultiCoreTiledGeneric::uses_batched_reader(const tensor_args_t& tensor_args) {
+    const auto& input_tensor = tensor_args.input_tensor;
+    auto* device = input_tensor.device();
+    if (device->arch() != tt::ARCH::QUASAR) {
+        return false;
+    }
+    const auto& tile = input_tensor.tensor_spec().tile();
+    const uint32_t subtile_line_bytes = tile.get_face_shape()[1] * input_tensor.element_size();
+    const uint32_t read_alignment = detail::get_buffer_alignment(input_tensor);
+    if (read_alignment <= subtile_line_bytes) {
+        // No line can be misaligned, so there is no scratchpad and the reader costs no L1.
+        return true;
+    }
+    // The three tile rings, the one-line padding ring and the scratchpad with a slot per line. Permute keeps the
+    // data type, so the input's tile size is the size of every ring entry. L1 is asked only here, so the answer,
+    // and with it the program hash, does not change with L1 for an input that needs no scratchpad.
+    const uint64_t tile_bytes = detail::tile_size(input_tensor);
+    const uint64_t program_buffer_bytes =
+        3 * GENERIC_TILED_RING_ENTRIES * tile_bytes + subtile_line_bytes +
+        bounce_scratchpad_bytes(/*one_slot_per_line=*/true, tile, read_alignment, subtile_line_bytes);
+    return program_buffer_bytes <= ttnn::operations::core::usable_program_l1_capacity(device);
+}
+
 uint64_t PermuteDeviceOperation::MultiCoreTiledGeneric::compute_xw_blocks(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     const auto& input_tensor = tensor_args.input_tensor;
@@ -704,7 +744,7 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTiledG
 
     uint32_t num_output_tiles = detail::num_tiles(tensor_return_value);
 
-    uint32_t num_input_pages_to_read = 2;
+    uint32_t num_input_pages_to_read = GENERIC_TILED_RING_ENTRIES;
 
     auto compute_with_storage_grid_size = input_tensor.device()->compute_with_storage_grid_size();
     // CoreCoord compute_with_storage_grid_size = {1u, 1u};
@@ -728,6 +768,10 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTiledG
         bit_exact_compute_format(tt::tt_metal::cb_dataformat_for(input_tensor.dtype()), input_tensor.device()->arch());
     // Each cb_in entry has misalignment spare bytes for the reader to bounce a misaligned source line into place.
     // Quasar's unpacker steps through a DFB one whole tile per entry, so there the reader bounces through a scratchpad.
+    // The Quasar reader gives every line of a block its own slot there, so that the misaligned lines of a block
+    // are read together. When tensors leave too little L1 for those slots, and on WH/BH, the program keeps the
+    // reader that takes the lines one at a time.
+    const bool batched_reader = uses_batched_reader(tensor_args);
     const bool bounce_in_scratchpad = (misalignment > 0) && (input_tensor.device()->arch() == tt::ARCH::QUASAR);
     uint32_t input_page_size = detail::tile_size(tensor_return_value) + (bounce_in_scratchpad ? 0 : misalignment);
     const ScratchpadSpecName BOUNCE_SP{"bounce"};
@@ -803,9 +847,10 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTiledG
     }
     KernelSpec reader{
         .unique_id = READER,
-        .source =
-            "ttnn/cpp/ttnn/operations/data_movement/permute/device/kernels/dataflow/"
-            "reader_permute_interleaved_tiled_generic.cpp",
+        .source = batched_reader ? "ttnn/cpp/ttnn/operations/data_movement/permute/device/kernels/dataflow/"
+                                   "reader_permute_interleaved_tiled_generic_batched_bounce.cpp"
+                                 : "ttnn/cpp/ttnn/operations/data_movement/permute/device/kernels/dataflow/"
+                                   "reader_permute_interleaved_tiled_generic.cpp",
         .compiler_options = {.defines = pad_defines},
         .dfb_bindings = reader_dfb,
         .scratchpad_bindings = reader_scratchpad_bindings,
@@ -962,8 +1007,10 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTiledG
     ProgramSpec spec;
     spec.name = "permute_tiled_generic";
     if (bounce_in_scratchpad) {
-        spec.scratchpads = {
-            ScratchpadSpec{.unique_id = BOUNCE_SP, .size_per_node = 2 * read_alignment + subtile_line_bytes}};
+        spec.scratchpads = {ScratchpadSpec{
+            .unique_id = BOUNCE_SP,
+            .size_per_node = bounce_scratchpad_bytes(
+                batched_reader, input_tensor.tensor_spec().tile(), read_alignment, subtile_line_bytes)}};
     }
     spec.kernels = {std::move(reader), std::move(writer), std::move(compute)};
     spec.dataflow_buffers = std::move(dataflow_buffers);

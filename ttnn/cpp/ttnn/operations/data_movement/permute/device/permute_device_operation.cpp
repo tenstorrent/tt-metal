@@ -50,6 +50,18 @@ PermuteDeviceOperation::program_factory_t PermuteDeviceOperation::select_program
     return MultiCoreTiledGeneric{};
 }
 
+ttsl::hash::hash_t PermuteDeviceOperation::compute_program_hash(
+    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
+    // On Quasar the generic tile program picks its reader by the L1 that is free when it is built, so two calls
+    // with the same specs can need different programs.
+    const bool batched_reader =
+        tensor_args.input_tensor.device()->arch() == tt::ARCH::QUASAR &&
+        std::holds_alternative<MultiCoreTiledGeneric>(select_program_factory(operation_attributes, tensor_args)) &&
+        MultiCoreTiledGeneric::uses_batched_reader(tensor_args);
+    return tt::tt_metal::operation::hash_operation<PermuteDeviceOperation>(
+        operation_attributes, tensor_args, batched_reader);
+}
+
 void PermuteDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attributes, const tensor_args_t& tensor_args) {
     TT_FATAL(
