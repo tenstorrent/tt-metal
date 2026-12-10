@@ -14,8 +14,8 @@ trace, PCC bars and checkpoint key layout, and every one of them would apply her
 ``check_binding`` accepts the 4x4 tray-half stage with SP on axis 0 only, and only the layers of one of the two stages
 of one Galaxy (``is_galaxy_stage``): [0, c) or [c, 72) for a cut 0 < c < 72, by default 36 (the runner's even split;
 ``PREFILL_PP_LAYER_COUNTS`` moves it). It validates the stage's chunk and KV window, the KV-sharing schedule, and its
-DRAM footprint against the chips' banks. ``allocate_kv_cache`` is the shared
-DSA one (one KVPE slot per layer, KV-sharing consumers included).
+DRAM footprint against the chips' banks. ``allocate_kv_cache`` is the shared DSA one (one KVPE slot per layer,
+KV-sharing consumers included).
 
 Select it with ``PREFILL_MODEL=mistral_large_4``.
 """
@@ -117,9 +117,9 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
         """Reject a stage this model does not run: any mesh but the 4x4 tray-half stage with SP on axis 0 and TP on the
         ring (``STAGE_MESH_SHAPE``, ``STAGE_SP_AXIS``: the layout its weight cache is built for and its DRAM measured
         on); any layers but one of the two stages of one Galaxy at some cut (``is_galaxy_stage``); a chunk or KV window
-        the cache layout cannot stripe; a KV-sharing schedule (``hf_config``'s, default the model's) prefill cannot relay (one source
-        layer, so the stage boundary carries at most one KV record); and a stage whose weights, KV slots and forward
-        buffers do not fit ``dram`` (mistral_large_4_capacity.py)."""
+        the cache layout cannot stripe; a KV-sharing schedule (``hf_config``'s, default the model's) prefill cannot
+        relay (one source layer, so the stage boundary carries at most one KV record); and a stage whose weights, KV
+        slots and forward buffers do not fit ``dram`` (mistral_large_4_capacity.py)."""
         from models.demos.deepseek_v3_d_p.tt.mla import kv_sharing
         from models.demos.deepseek_v3_d_p.tt.moe_impl import BLOCK, moe_impl_of
 
@@ -146,7 +146,8 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
             raise ValueError(
                 f"{what}: layers [{params.first_layer_idx}, {last_layer}) are not a stage this model runs: it runs as "
                 f"two {STAGE_MESH_SHAPE[0]}x{STAGE_MESH_SHAPE[1]} stages on one Galaxy, one a tray half, layers [0, c) "
-                f"and [c, {model_layers}) for a cut 0 < c < {model_layers} (PREFILL_PP_LAYER_COUNTS; default 36)"
+                f"and [c, {model_layers}) for a cut 0 < c < {model_layers} (PREFILL_PP_LAYER_COUNTS; default "
+                f"{model_layers // 2})"
             )
 
         # A chip's KV rows of one chunk are whole DRAM-bank runs: chunk / sp / tp tokens, in 32-token blocks.
