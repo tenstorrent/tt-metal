@@ -22,6 +22,9 @@ enum class Mode : uint8_t { OFF = 0, FABRIC_2D = 1 };
 
 struct Worker {};
 struct SiblingRouter {};
+struct EDMChannelWorkerLocationInfo {};
+struct L1Elements {};
+struct HTML {};
 
 // A member whose constructor can't run at compile time, as a member the lookup never builds.
 struct NodeId {
@@ -49,6 +52,9 @@ TEST(VisualizerNames, Spellings) {
 
     EXPECT_EQ(kind_name<Worker>(), "worker");
     EXPECT_EQ(kind_name<SiblingRouter>(), "sibling_router");
+    EXPECT_EQ(kind_name<EDMChannelWorkerLocationInfo>(), "edm_channel_worker_location_info");
+    EXPECT_EQ(kind_name<L1Elements>(), "l1_elements");
+    EXPECT_EQ(kind_name<HTML>(), "html");
 }
 
 // An enum's spelling parses back, and a number only where no enumerator names the value.
