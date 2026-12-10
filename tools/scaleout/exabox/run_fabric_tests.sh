@@ -692,13 +692,16 @@ fi
 # TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS matches the Z-config / full_rank_binding
 # path so slow ethernet handshakes after reset don't trip the default 10s sync.
 NONZ_SEGMENTS=()
+# Without docker each rank runs in tt-run-rank, which needs to be the MPI daemon's own child.
+RANK_WRAPPER=()
+[[ "$DOCKER_IMAGE" == "none" ]] && RANK_WRAPPER=(./build/tools/scaleout/tt-run-rank --)
 for ((i = 0; i < NONZ_NUM_RANKS; i++)); do
     [[ $i -gt 0 ]] && NONZ_SEGMENTS+=(":")
     NONZ_SEGMENTS+=(-np 1)
     NONZ_SEGMENTS+=(-x TT_MESH_ID=0)
     NONZ_SEGMENTS+=(-x TT_MESH_GRAPH_DESC_PATH="$MESH_GRAPH_DESC_PATH")
     NONZ_SEGMENTS+=(-x TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS=1000000)
-    NONZ_SEGMENTS+=("$TEST_BINARY" --test_config "$TEST_CONFIG" "${EXTRA_BINARY_ARGS[@]}")
+    NONZ_SEGMENTS+=("${RANK_WRAPPER[@]}" "$TEST_BINARY" --test_config "$TEST_CONFIG" "${EXTRA_BINARY_ARGS[@]}")
 done
 
 # Resolve TT_VISIBLE_DEVICES for single-host multi-mesh Z configs from tray discovery
@@ -1175,7 +1178,7 @@ if [[ "$CONFIG" == "4x8z" || "$CONFIG" == "2x4x4z" || "$CONFIG" == "4x32z" || -n
         fi
         Z_SEGMENTS+=(-x TT_MESH_GRAPH_DESC_PATH="$MESH_GRAPH_DESC_PATH")
         Z_SEGMENTS+=(-x TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS=1000000)
-        Z_SEGMENTS+=("$TEST_BINARY" --test_config "$TEST_CONFIG" "${EXTRA_BINARY_ARGS[@]}")
+        Z_SEGMENTS+=("${RANK_WRAPPER[@]}" "$TEST_BINARY" --test_config "$TEST_CONFIG" "${EXTRA_BINARY_ARGS[@]}")
     done
 
     # Single-host and multi-rank-per-host Z configs via mpi-docker: one container
@@ -1189,6 +1192,7 @@ if [[ "$CONFIG" == "4x8z" || "$CONFIG" == "2x4x4z" || "$CONFIG" == "4x32z" || -n
     if [[ "$DOCKER_IMAGE" == "none" ]]; then
         "$MPI_LAUNCHER" \
             --tag-output \
+            --mca mpi_ft_enable 1 \
             --mca plm_ssh_args "-o StrictHostKeyChecking=false -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR" \
             "${MPI_IF_ARGS[@]}" \
             "${MPI_EXTRA_ARGS[@]}" \
@@ -1214,6 +1218,7 @@ elif [[ "$DOCKER_IMAGE" == "none" ]]; then
 
         "$MPI_LAUNCHER" \
             --tag-output \
+            --mca mpi_ft_enable 1 \
             --mca plm_ssh_args "-o StrictHostKeyChecking=false -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR" \
             "${MPI_IF_ARGS[@]}" \
             "${MPI_EXTRA_ARGS[@]}" \
@@ -1222,7 +1227,7 @@ elif [[ "$DOCKER_IMAGE" == "none" ]]; then
             -np 1 \
             -x TT_MESH_ID=0 \
             -x TT_MESH_GRAPH_DESC_PATH="$MESH_GRAPH_DESC_PATH" \
-            "$TEST_BINARY" \
+            "${RANK_WRAPPER[@]}" "$TEST_BINARY" \
             --test_config "$TEST_CONFIG" "${EXTRA_BINARY_ARGS[@]}" |& tee "$LOG_FILE" | highlight_fabric_test_success
     else
         echo "Running single-mesh $CONFIG across $NONZ_NUM_RANKS hosts (no docker): $HOSTS"
@@ -1230,6 +1235,7 @@ elif [[ "$DOCKER_IMAGE" == "none" ]]; then
 
         "$MPI_LAUNCHER" \
             --tag-output \
+            --mca mpi_ft_enable 1 \
             --mca plm_ssh_args "-o StrictHostKeyChecking=false -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR" \
             "${MPI_IF_ARGS[@]}" \
             "${MPI_EXTRA_ARGS[@]}" \
