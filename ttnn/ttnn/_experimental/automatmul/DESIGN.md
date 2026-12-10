@@ -6033,6 +6033,8 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
   - 1D, nb > 2: per block c_blk (the drain and restart, unchanged) + max(0, (nsub - 1) C_POP - D), D = 4 or 2
     periods as above; nb <= 2 (no L1 accumulation) and 2D unchanged.
   - Constants: PACK_SUB_D32 / D16 and C_POP [M] (267377 / 267397); the window counts are buffer counts.
+  - Debug hooks (A / B only): `AMM_DEBUG=CMO=0` (C++ and _pyref: the price before CMO, so the old pick on any die) and
+    `AMM_2D_FORCE=pcm:pcn:ibw:sh:sw:gx:gy:in0:rem` (C++ only: keep only the matching 2D configurations).
 - **Held out** (267397 family V, 33 shapes not used for any constant: 1 x 2-4 at kd 2-3, LoFi / HiFi3 / HiFi4, bf4 /
   bf16 weights, 2 x 2 / 4 x 1 / 2 x 1 at Mt 2-4, bf16 Dst 1 x 3-6, the il_head / il_q27 / tra shapes, FASTBLK):
   subblock period |error| median 3.3 %, 90th 9.0 %; block period median 2.3 %, 90th 7.8 %, max 17.1 % (old price 9.5 /
@@ -6052,17 +6054,42 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
   (pcm 4 pcn 11 ibw 2 1 x 4 rem 3 -> pcm 3 pcn 15 ibw 2 1 x 3; 1233 -> 1378): LoFi at 2 K tiles, where the pack binds.
   Galaxy grid (75 W record): 10 move, all 2D LoFi / bf16 HiFi2 at M 512-4096 (ibw 2 -> 4 mostly; nat_dt ff1_8b M 2048
   fp32 L1 in0 amm -> tt, 1523 -> 1858).
-- **Validation** (§4 CMO-3): exabox 267495 (p01t06, il_head_m32 d0: the new pick forced on the ntp tree, the tree's own
-  (old) pick, tt's best, ABBA; and the profiler-zone probe) was queued behind a job without a time limit on p01t06 and
-  had not run when this was written. The 2D moves are not measured: two of the three need L1 I/O that does not fit
-  (M 4096 bf16: 32 + 117 MB; M 2048 fp32: 32 + 117 MB), the third (M 512 fp32 L1) needs a 2D config force or a build
-  of this branch; the Galaxy moves need the coordinator's OK.
+- **Validation, round 2** (§4 CMO-3; the branch itself built (ddf00263c09, `/data/tcheda/cmox/tree.tar`), new = its own
+  pick, old = the same build with `AMM_DEBUG=CMO=0` (the ecb6195 price, hence its pick, on the die it runs on), tt = cmp4's
+  model call + interleaved families; ABBA, 10-call sustained; `fp_model/cmo/scripts/cmo_hold.sh`, `go_qb2.sh` /
+  `go_glx.sh`, tables `cmo_val_an.py`; every case timed for the in-place weight (inplace) and prepared strips (prep),
+  each a separate pick). A cell counts as moved when the two plans differ on that die.
+  - **QB2 qb2-120-p03t06, dies 0-3** (exabox 269487; on-device candidates: il_head_m32 and the parity shapes that moved
+    on any grid; 44 cell-dies checked): 11 moved. Pass 4: ff1_8b M 512 fp32 in / out L1 prep on d0-d3 (pcm 2 pcn 41
+    ibw 2 1 x 4 -> pcm 2 pcn 21 ibw 4 1 x 3, 2 M chunks): new / old 0.927-0.956, new / tt 0.927-0.956. Fail 7: the same
+    case inplace on d0-d3, new / old = new / tt 1.047-1.079 (old 333.6 us, the same as tt's 333.6 to 0.01 us on every
+    die; new 349-360); il_head_m32 on d1-d3 (pcn 39 ibw 1 1 x 3 -> pcn 81 ibw 1 1 x 3), new / old 1.055-1.057, new / tt
+    0.994-0.996. M 2048 fp32 L1 and M 4096 L1 did not move on QB2 (they ran: the I/O was allocated).
+  - **Galaxy bh-glx-110-a09u14 chips 0 and 1** (exabox 268895; chip 0 columns 1, 3-7, 10-16, chip 1 1-7, 11-16; 75 W):
+    30 moved cells, 28 pass (new / old 0.80-0.97, new / tt 0.74-0.96: the LoFi M 512 strips and in-place weights,
+    ibw 2 -> 4; ff1_8b M 4096 L1 0.94-0.97 of old, tt 8 x slower), 2 fail on chip 1: il_head_m32 (pcn 67 ibw 1 1 x 1 ->
+    pcn 70 ibw 1 1 x 2) 916.4 vs old 876.6 (1.045) and tt 908.0 (1.009); gdn_inproj bf16 M 512 DRAM prep (pcm 2 pcn 11
+    ibw 2 1 x 1 on 12 x 8 -> pcm 2 pcn 12 ibw 2 1 x 2 on 11 x 8) 135.2 vs old 128.7 (1.050), tt 146.3 (0.924).
+  - **The failing cells are not the compute term.** (a) il_head: both picks' compute per block is priced within the
+    probe's error (pcn 67 1 x 1 kd 1: 6921 priced, ~6925 probed; pcn 81 1 x 3: 4437 vs ~4750) and is not the binding
+    term (pcn 70 / 81: 593 / 563 us of compute against 916 / 883 measured). The 1D il read's coupled price (§2.30) is
+    not monotonic in the compute it is coupled to: on chip 1's columns pcn 70's priced span is 811 / 806 / 913 / 797 /
+    797 us for compute 448 / 465 / 501 / 520 / 542 us, and pricing CMO-1's overrun (pack 126 not 111) moves it by 0.6 us;
+    so the pick lands on a dip of the read price. Measured, the new picks read slower than the old (24 / 28 readers
+    with twice the columns each against 50 / 29). (b) ff1_8b M 512 fp32 L1 inplace: priced 248 us against 333-360
+    measured for both picks (35-45 % low); the new pick's two M chunks re-read the 58 MB weight tile by tile, which the
+    prep strips (one read per chunk too) do not pay as much (new prep 309-319). (c) gdn chip 1: compute priced 1963 vs
+    2052 cycles a block (probe 1958 / 2008), the measured gap (+6.5 us at the 0.800 GHz clamp) is in the 2D data
+    movement of the 11 x 8 vs 12 x 8 grids (priced +0.5 us). CMO-1 (pack-bound overrun) and CMO-2 (short blocks) are not
+    the cause: (c)'s new pick and (b)'s new pick are math-bound, il_head's are 13 / 27 / 35 subblocks a block, and
+    pricing CMO-1 would raise the old picks more than the new ones.
+  - The device-profiler zones (CMO_ZONES, 269487) cost the il_head shapes +0.5-2.5 cycles a subblock (pcn 122 1 x 2: 143.5
+    -> 146; 1 x 1 kd 2: 93 -> 102): NTQ-2's 214 a subblock in the op is the op's own traffic, not the zones.
 - **il_head_m32 on d1-d3 is not fixed by this** (pick unchanged: pcn 122 ibw 2, priced 804.7 -> 805.3 us; measured 1021.7
   vs old 907.2 and tt 929.1, §2.30): the op's compute there is 10.07 k cycles a block measured in isolation (80 blocks
   = 597 us at 1.35 GHz), against ~17 k a block in the op. NTQ-2's 13.5 k (61 x 214 + 0.4 k) was taken under the device
   profiler with the kernel's C_MM / C_PACK zones on every subblock (the profiled call took 1334 us against 1022
-  untraced); how much of the 70 cycles a subblock are the zones and how much the op's L1 traffic is not separated here
-  (the zone probe is staged in 267495). Either way the op's block is not compute-bound there: what remains is NTQ-2's
+  untraced); the zones cost 2.5 of those 70 cycles (round 2, 269487), so the rest is the op's own traffic. Either way the op's block is not compute-bound there: what remains is NTQ-2's
   read side, the paced binding door and the head-of-line lockstep at the column-9 turn (§4 NTQ-2), not taken on here.
 - **Parity** (sandbox, `cmo_parity.sh` = ntp_parity.sh on this tree; traces regenerated from _pyref): il cost replay
   3495 / 3495 bit-exact; programs + call path QB2 grid GREEN (1340 identical; 960 + 350 + 24); call path Galaxy grid
@@ -7008,14 +7035,24 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   subblocks the block's drain and restart are most of it and the steady-state period does not apply. Its op timing is at
   or below tt's best (§2.30), so the pick is not at risk; a block-start term (the first subblock's unpack -> math -> pack
   latency) would close it.
-- **CMO-3: validation of the CMO picks (§2.32) pending.** il_head_m32 p01t06 d0 (new pcn 59 ibw 2 1 x 1 vs old pcn 45
-  ibw 1 1 x 3 vs tt) is staged as exabox 267495 (`fp_model/cmo/scripts/cmo_val_qb2.sh`); p04t04's move (pcn 39 -> 81,
-  ibw 1) needs that host. The 2D moves on the parity signatures (ff1_8b LoFi L1 I/O, §2.32) are not measured; the
-  Galaxy-grid moves (10) need the coordinator's OK for a Galaxy.
+- **CMO-3: the moved picks that fail the bar (§2.32 round 2), NOT fixed.** QB2 p03t06 (269487): ff1_8b M 512 fp32 L1
+  in-place weight on d0-d3 (+4.7-7.9 % vs old and tt) and il_head_m32 d1-d3 (+5.5-5.7 % vs old); Galaxy a09u14 chip 1
+  (268895): il_head_m32 (+4.5 % vs old, +0.9 % vs tt) and gdn_inproj M 512 DRAM strips (+5.0 % vs old). The mechanisms
+  are outside the compute term: the il read's coupled price is non-monotonic in its compute (il_head), the in-place 2D
+  read with M chunks is 35-45 % under-priced (ff1 fp32 L1), the 2D 11 x 8 vs 12 x 8 data movement (gdn). Not run: the
+  70-cell NAT pick diff on p03t06's dies (the host's tt-smi cannot run, so the harvest was not recorded, and the sandbox
+  was down; the on-device check covered the candidates instead); p01t06 and p04t04 (held all day).
+- **CMO-5: a cancelled job's container outlived it (268838, 2026-12-10).** The EXIT trap reset the Galaxy (~45 s) before
+  its `docker rm`; the scancel's SIGKILL came first, and the container (`sleep` bounded only by the job's end) held the
+  chips' locks for 3 h. The CMO sbatch now removes the container before the reset and bounds it by a heartbeat (the
+  container exits 90 s after the batch script stops touching it). The node was rebooted by fabric_hc_self_heal at 07:44.
 - **CMO-4: 1D without AMM_FASTBLK pays the partials handshake (§2.32).** il_head's pcn 122 ibw 2 block spends 951 cycles
   (9.4 %) popping 61 partial subblocks; 2D's AMM_FASTBLK (one reserve / push per block, MEAS_cp s8) removes that loop
   (the probe's FASTBLK variant of the same block: 8783 vs 10065 cycles). Enabling it in mode1d_program (and in the 1D
-  price: c_blk FB and no handshake) is a kernel-protocol change that needs its correctness run; not done here.
+  price: c_blk FB and no handshake) is a kernel-protocol change that needs its correctness run; not done here (deferred
+  by the coordinator). Expected compute saved per call (probe blocks x blocks, at 1.35 GHz; the call gains it only
+  where compute binds): il_head pcn 122 ibw 2 1 x 2 -1282 x 80 = 76 us; pcn 59 ibw 2 1 x 1 ~-1430 x 80 = 85 us; pcn 81 /
+  39 ibw 1 1 x 3 -257 x 160 = 30 us; il_q27 pcn 3 ibw 5 1 x 1 -90 x 32 = 2 us.
 - **NTQ-2: il_head_m32 on p01t06 d1, router counters and op zones (2026-12-09); NOT priced.** Data `fp_model/ntq/`
   (exabox 267094 router counters, 267128 op zones; QB2 p01t06 d1 with d0 as control; start / end / trap resets rc 0).
   Probe: `il_probe.cpp` mode 9 (each reader reads its own router's per-VC output packet counters and status words by
@@ -7487,7 +7524,7 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 | C41 | Unpack rate vs ISA | ISA UNPACR_Regular.md § Performance: x4 = 64 B/cycle (Wormhole text, not conditionalized for BH) | BH measured 64 datums/cycle (16 cycles per weight tile any format; FASTBLK c = 16.00). The model follows the measurement (SRC_AUDIT W-8; see C13) |
 | C42 | 1D write phase (G33) cause | §2.18 N11: 146.7 cycles per 2 KB per door, "mechanism open" | **Resolved (CLK, §2.18):** NoC0 column / NoC1 row links paced at the door's ingest (W1 replica on p03t08: NoC0 140.9, NoC1 80.5, one door 45.8 cycles per page; exabox W1 236954 on p01t01: 135.6 / 78.1 / 45.7) |
 | C43 | The door's per-response floor | §2.25 T_RESP_MIN: more than 4 readers per bank hold each 1088-1152 B response >= 32 cycles (in situ, BANDS column splits) | DRM probe (one bank, 8-32 readers, 1088 B, no other traffic): 24.4 cycles per response (44.6 B/clk). The 32 is not a door property alone; T_RESP_MIN stays where it was measured (BANDS), the il read does not use it (§2.29) |
-| C44 | il_head pcn 122 ibw 2 compute per block | §4 NTQ-2: 61 subblocks x 214 + ~0.4 k = 13.5 k (op zones), "the pack overlaps the 4-pair math only partly at kdepth 2" | **Math-bound at 144 a subblock, 10.07 k a block** without the profiler on resident operands (§2.32 CMO, exabox 267264 / 267377 / 267397); the price's per-subblock 144.4 was right, its per-block 330 missed 951 cycles of partials pops (now priced). The 214 was measured with the C_MM / C_PACK zones on every subblock; the part the zones and the op's L1 traffic each add is not separated |
+| C44 | il_head pcn 122 ibw 2 compute per block | §4 NTQ-2: 61 subblocks x 214 + ~0.4 k = 13.5 k (op zones), "the pack overlaps the 4-pair math only partly at kdepth 2" | **Math-bound at 144 a subblock, 10.07 k a block** without the profiler on resident operands (§2.32 CMO, exabox 267264 / 267377 / 267397); the price's per-subblock 144.4 was right, its per-block 330 missed 951 cycles of partials pops (now priced). The zones themselves cost 2.5 cycles a subblock (269487); the other ~67 of the in-op 214 are the op's own traffic |
 
 The hardware-doc audit of every cost-model constant (class: derived / consistent / unexplained / fitted, with citations
 to tt-isa-documentation, tt-regen-spec, ttsim-private and firmware) is `qwen38-mm-bw/fp_model/SRC_AUDIT.md` (SRC,
