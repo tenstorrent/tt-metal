@@ -107,7 +107,7 @@ to the model's config. DeepSeek has no HuggingFace loader yet: train it from a d
 
 A model type `from_hf` doesn't build registers an `HfArchitecture`: the config from `config.json`, the model class,
 the HF layout (the one table the checks, the load and the HF and PEFT exports read), the tensor-parallel check (none:
-no tensor parallel), and optionally its own loader (by default `ttml.models.hf.load_hf` over the layout). See
+no tensor parallel), and optionally its own loader (by default `ttml.models.hf_layout.load_hf` over the layout). See
 [Bringing up a model](#bringing-up-a-model).
 
 ### The data
@@ -304,7 +304,7 @@ The pieces the `hf` provider and the checkpoints use work on their own:
   LoRA, and its HF layout; `model_type` picks a registered implementation other than the checkpoint's own. Every base weight comes from the checkpoint: a load that would leave one at its initial value is refused.
 - `ttml.models.register_hf_model(model_type, HfArchitecture(...))`, `hf_model_types()`, `hf_architecture(model_type)`:
   the model types `from_hf` builds.
-- `ttml.models.hf.export_hf(model, layout, out_dir)`: any DP/FSDP/TP model as a HuggingFace directory.
+- `ttml.export.export_hf(model, layout, out_dir)`: any DP/FSDP/TP model as a HuggingFace directory.
 - `ttml.models.peft.export_peft(model, layout, out_dir, base_model_name_or_path=...)` and `load_peft(...)`: PEFT
   adapters.
 - `export_hf_checkpoint(ckpt_dir, config, out_dir)` (per model): a dcp checkpoint as HF, on the host with no device.
