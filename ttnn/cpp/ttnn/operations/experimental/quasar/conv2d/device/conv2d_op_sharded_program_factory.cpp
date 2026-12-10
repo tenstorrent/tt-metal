@@ -38,27 +38,28 @@
 #include "ttnn/operations/sliding_window/sliding_window.hpp"
 #include "ttnn/tensor/types.hpp"
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/tile.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
-#include <tt-metalium/experimental/metal2_host_api/kernel_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/dataflow_buffer_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/semaphore_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/tensor_parameter.hpp>
-#include <tt-metalium/experimental/metal2_host_api/node_coord.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/data_formats/tile.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/kernel_spec.hpp>
+#include <tt-metalium/workload/specification/dataflow_buffer_spec.hpp>
+#include <tt-metalium/workload/specification/semaphore_spec.hpp>
+#include <tt-metalium/workload/specification/tensor_parameter.hpp>
+#include <tt-metalium/vocabulary/node_coord.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include "ttnn/operations/compute_throttle_utils.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 namespace ttnn::prim::qsr {
 
 using namespace tt::tt_metal;
-namespace m2 = tt::tt_metal::experimental;
+namespace m2 = tt::tt_metal;
 namespace unary = ttnn::operations::unary;
 using ttnn::operations::conv::conv_skip_mcast;
 using ttnn::operations::conv::is_1d_depthwise_conv;
@@ -219,7 +220,9 @@ const m2::DFBSpecName DFB_WEIGHTS{"weights"};                  // weights reader
 const m2::DFBSpecName DFB_BIAS{"bias"};                        // weights writer -> compute (optional)
 const m2::DFBSpecName DFB_MATMUL_PARTIALS{"matmul_partials"};  // compute self-loop (borrows OUTPUT when aliased)
 const m2::DFBSpecName DFB_OUT{"out"};                          // compute packer -> OUTPUT (degenerate DM consumer)
-const m2::DFBSpecName DFB_READER_INDICES{"reader_indices"};    // fresh L1 DMA landing (DRAM-config path only)
+// Fresh L1 landing for the reader-indices slice (DRAM-config path only). A scratchpad, not a DFB: only the
+// act reader fills and reads it, and a DM kernel cannot self-loop a DFB on Quasar.
+const m2::ScratchpadSpecName SCRATCH_READER_INDICES{"reader_indices"};
 const m2::DFBSpecName DFB_IN_SCALAR{"in_scalar"};              // reduce scalar srcB (unpack-tilize probe only)
 
 const m2::TensorParamName TP_INPUT{"input"};
@@ -245,7 +248,7 @@ const m2::KernelSpecName KERNEL_OUT_DRAIN{"out_drain"};  // Program A: credit-on
 // [#48552] Per-kernel runtime-arg population helpers, extracted from create_program_artifacts to keep its
 // clang-tidy cognitive complexity under threshold. Pure code motion: each fills the per-kernel run-args map
 // that the orchestration function then moves into ProgramRunArgs; no logic changes. Namespace scope here
-// (ttnn::prim::qsr, with `using namespace tt::tt_metal` and `namespace m2 = ...experimental` active) so all
+// (ttnn::prim::qsr, with `using namespace tt::tt_metal` and `namespace m2 = tt::tt_metal` active) so all
 // types resolve.
 // Multicast destination rectangle. Mirrors the fix already applied to the Quasar
 // matmul factories (matmul_multicore_reuse_mcast_2d_program_factory.cpp):
@@ -351,7 +354,8 @@ static void populate_reader_runtime_args(
                         {"is_sender_core", (uint32_t)is_sender_core},
                         {"dram_config_reader_index", transpose_mcast ? core.x : core.y},
                     });
-                m2::AdvancedKernelRunArgs::Varargs varargs(act_mcast_noc_y.begin(), act_mcast_noc_y.end());
+                m2::experimental::AdvancedKernelRunArgs::Varargs varargs(
+                    act_mcast_noc_y.begin(), act_mcast_noc_y.end());
                 reader_run_args.advanced_options.runtime_varargs.insert({core, std::move(varargs)});
             }
         }
@@ -374,6 +378,12 @@ static void populate_reader_runtime_args(
             }
         }
     }
+}
+
+// Block-sharded: a core outside the output grid's last column (transposed: last row) skips the matmul.
+static bool is_skip_compute_core(const CoreCoord& core, bool transpose_mcast, const CoreRangeSet& output_cores) {
+    const CoreCoord out_end = output_cores.bounding_box().end_coord;
+    return transpose_mcast ? core.y > out_end.y : core.x > out_end.x;
 }
 
 static void populate_writer_sender_runtime_args(
@@ -572,12 +582,9 @@ static void populate_compute_runtime_args(
     const CoreRangeSet& all_cores,
     const CoreRangeSet& output_cores) {
     if (check_skip_compute && !is_conv_1d_depthwise_conv) {
-        CoreCoord bottom_right_core_out = output_cores.bounding_box().end_coord;
-        uint32_t end_coord_x = bottom_right_core_out.x;
-        uint32_t end_coord_y = bottom_right_core_out.y;
         for (const CoreRange& range : all_cores.ranges()) {
             for (const CoreCoord& core : range) {
-                bool skip_compute = transpose_mcast ? core.y > end_coord_y : core.x > end_coord_x;
+                const bool skip_compute = is_skip_compute_core(core, transpose_mcast, output_cores);
                 compute_run_args.runtime_arg_values["skip_compute"][core] = (uint32_t)skip_compute;
             }
         }
@@ -672,6 +679,9 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
 
     const bool block_sharded = a.memory_config().memory_layout() == TensorMemoryLayout::BLOCK_SHARDED;
     const bool height_sharded = a.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED;
+    // Block-sharded with only one core along the act-mcast direction: the reader skips the act mcast
+    // (SKIP_MCAST) and get_cb_info() overlaps ACT onto ACT_TILIZED (ACT gets 0 pages).
+    const bool block_sharded_skip_act_mcast = block_sharded && skip_activation_mcast;
 
     // [#47797] Force full DEST sync on the block-sharded 2D-mcast path. With half-sync DEST the BH MATH
     // coprocessor overlaps and backs up at the height-block boundary (h's matmul/output DEST not drained
@@ -787,7 +797,8 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
         input_channels_padded,
         filter_w,
         dilation_w,
-        a.dtype());
+        a.dtype(),
+        device->arch());
     TT_FATAL(
         !coalesce_1d_depthwise_kw_reads || filter_h == 1,
         "Coalesced 1D depthwise reads require filter_h == 1, got {}",
@@ -809,6 +820,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
             input_channels_padded,
             filter_w,
             device->arch(),
+            tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment(),
             a.dtype(),
             parallelization_config.per_core_out_matrix_width_ntile * block_config.act_block_w_ntiles,
             tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(b.dtype())),
@@ -1155,9 +1167,9 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
         (tt::round_up(act_block_w_logical_scalars, tt::constants::TILE_WIDTH) - act_block_w_logical_scalars) *
         a.element_size();
     const uint32_t act_block_w_extra_align_scalars = act_block_w_extra_align_bytes / a.element_size();
-    // When using block float format, we must handle cases where the data doesn't align to 16-scalar boundaries.
-    const bool needs_act_block_zero_out =
-        act_block_w_extra_align_scalars % 16 != 0 && tt::tt_metal::is_block_float(output.dtype());
+    // The reader fills only the logical part of each act row, so zero the CB once up front whenever the row is
+    // padded to the tile width. Stale L1 in the pad meets zero weights in the matmul, but 0 * NaN is NaN.
+    const bool needs_act_block_zero_out = act_block_w_extra_align_scalars != 0;
 
     const uint32_t tilized_act_tile_size = tt::tile_size(tilized_act_df);
 
@@ -1219,6 +1231,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
 
     // ---- Query CB sizing/format/backing via the shared conv2d helper ----
     std::vector<CBInfo> cb_info = get_cb_info(
+        *device,
         compute_kernel_config,
         block_config,
         parallelization_config,
@@ -1303,8 +1316,24 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
     bool pack_relu = fused_activation.has_value() && fused_activation.value().op_type == unary::UnaryOpType::RELU;
 
     const bool check_skip_compute = input_cores != output_cores;
-    // populate_skipped_work_cores is only reachable with split reader (deferred), so it is always false.
-    const bool populate_skipped_work_cores = false;
+    // Block-sharded with input-only cores (input grid wider than output, e.g. 320 -> 128 channels on 8x4): their
+    // compute still runs (it tilizes the act block the reader mcasts) with skip_compute, so it is bound to the
+    // local weights/bias DFBs, and a local DFB needs a producer on every node it lives on. Give those cores the
+    // sender writer with skip_work=1 (returns before touching any DFB) instead of no writer as on WH/BH.
+    const CoreRangeSet input_only_cores = input_cores.subtract(output_cores);
+    const bool populate_skipped_work_cores = block_sharded && input_only_cores.num_cores() > 0;
+    if (populate_skipped_work_cores) {
+        // A skip_work writer never pushes weights/bias, so compute on that core must skip the matmul, or it waits on
+        // them forever.
+        for (const CoreRange& range : input_only_cores.ranges()) {
+            for (const CoreCoord& core : range) {
+                TT_FATAL(
+                    !is_conv_1d_depthwise_conv && is_skip_compute_core(core, transpose_mcast, output_cores),
+                    "Conv2d: input-only core {} gets a skip_work weights writer but does not skip compute",
+                    core.str());
+            }
+        }
+    }
 
     // ============================================================================
     //  Mcast geometry (mirrors the legacy build_program_descriptor_sharded)
@@ -1463,7 +1492,13 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
     };
 
     // ACT: real FIFO (height-sharded direct reader->compute, or block-sharded mcast result).
-    spec.dataflow_buffers.push_back(make_dfb(DFB_ACT, Conv2dCb::ACT));
+    // Block-sharded with the act mcast skipped (one core along the mcast direction): get_cb_info() gives
+    // ACT 0 pages and overlaps it onto ACT_TILIZED, so the legacy factory's matmul read the tilized block
+    // in place. A 0-entry DFB is rejected, so here there is no ACT DFB at all: compute matmuls ACT_TILIZED
+    // directly (SKIP_ACT_MCAST define), as on the height-sharded path.
+    if (!block_sharded_skip_act_mcast) {
+        spec.dataflow_buffers.push_back(make_dfb(DFB_ACT, Conv2dCb::ACT));
+    }
     // WEIGHTS: weights reader/writer -> compute.  (Program A / tilize-only has no matmul: no weights/bias.)
     if (!split_program_tilize_only) {
         spec.dataflow_buffers.push_back(make_dfb(DFB_WEIGHTS, Conv2dCb::WEIGHTS));
@@ -1605,11 +1640,13 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
     // TensorAccessor) in the reader — no borrowed self-loop DFB.
 
     // READER_INDICES: L1-resident indices are read by address via tensor::reader_indices. Only the
-    // DRAM-config path needs a fresh L1 landing DFB (the reader DMAs the slice into it, then reads it);
-    // that path is not exercised by resnet.
+    // DRAM-config path needs a fresh L1 landing scratchpad (the reader DMAs the slice into it, then reads it).
     if (!reader_indices_globally_allocated) {
-        auto dfb = make_dfb(DFB_READER_INDICES, Conv2dCb::READER_INDICES);
-        spec.dataflow_buffers.push_back(std::move(dfb));
+        const CBInfo& info = cb(Conv2dCb::READER_INDICES);
+        spec.scratchpads.push_back(m2::ScratchpadSpec{
+            .unique_id = SCRATCH_READER_INDICES,
+            .size_per_node = info.page_size * info.num_pages,
+        });
     }
 
     const tt::tt_metal::NOC writer_mcast_noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device->arch());
@@ -1667,13 +1704,17 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
                 .dfb_spec_name = DFB_ACT_RM,
                 .accessor_name = "act_row_major",
                 .endpoint_type = m2::DFBEndpointType::PRODUCER},
-            m2::DFBBinding{
-                .dfb_spec_name = DFB_ACT, .accessor_name = "act", .endpoint_type = m2::DFBEndpointType::PRODUCER},
-            m2::DFBBinding{
+        };
+        // With the act mcast skipped (SKIP_MCAST) the reader never touches ACT or ACT_TILIZED: compute
+        // both produces and consumes ACT_TILIZED (see the compute bindings).
+        if (!block_sharded_skip_act_mcast) {
+            reader_dfb_bindings.push_back(m2::DFBBinding{
+                .dfb_spec_name = DFB_ACT, .accessor_name = "act", .endpoint_type = m2::DFBEndpointType::PRODUCER});
+            reader_dfb_bindings.push_back(m2::DFBBinding{
                 .dfb_spec_name = DFB_ACT_TILIZED,
                 .accessor_name = "act_tilized",
-                .endpoint_type = m2::DFBEndpointType::CONSUMER},
-        };
+                .endpoint_type = m2::DFBEndpointType::CONSUMER});
+        }
         reader_sem_bindings = {
             m2::SemaphoreBinding{.semaphore_spec_name = SEM_ACT_MCAST_SENDER, .accessor_name = "act_mcast_sender"},
             m2::SemaphoreBinding{.semaphore_spec_name = SEM_ACT_MCAST_RECEIVER, .accessor_name = "act_mcast_receiver"},
@@ -1694,21 +1735,16 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
         m2::TensorBinding{.tensor_parameter_name = TP_READER_INDICES, .accessor_name = "reader_indices"});
 
     // The depthwise reader has no CONFIG_TENSOR_IN_DRAM path (its indices are always L1-resident); only
-    // the height-/block-sharded readers DMA the config slice into the fresh READER_INDICES DFB.
+    // the height-/block-sharded readers DMA the config slice into the private reader_indices scratchpad.
     TT_FATAL(
         !(config_tensors_in_dram && is_conv_1d_depthwise_conv),
         "conv2d Metal 2.0 sharded factory: config_tensors_in_dram is not supported for the 1D depthwise path.");
+    std::vector<m2::ScratchpadBinding> reader_scratchpad_bindings;
     if (!reader_indices_globally_allocated) {
-        // DRAM-config: the reader DMAs the indices slice from tensor::reader_indices into this fresh L1
-        // DFB and then reads it (a self-loop on the reader; this path is not exercised by resnet).
-        reader_dfb_bindings.push_back(m2::DFBBinding{
-            .dfb_spec_name = DFB_READER_INDICES,
-            .accessor_name = "reader_indices",
-            .endpoint_type = m2::DFBEndpointType::PRODUCER});
-        reader_dfb_bindings.push_back(m2::DFBBinding{
-            .dfb_spec_name = DFB_READER_INDICES,
-            .accessor_name = "reader_indices",
-            .endpoint_type = m2::DFBEndpointType::CONSUMER});
+        // DRAM-config: the reader DMAs the indices slice from tensor::reader_indices into this private L1
+        // scratchpad and then reads it.
+        reader_scratchpad_bindings.push_back(m2::ScratchpadBinding{
+            .scratchpad_spec_name = SCRATCH_READER_INDICES, .accessor_name = "reader_indices_scratch"});
     }
 
     m2::DataMovementHardwareConfig reader_hw;
@@ -1736,6 +1772,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
         .source = std::filesystem::path(reader_kernel),
         .dfb_bindings = std::move(reader_dfb_bindings),
         .semaphore_bindings = std::move(reader_sem_bindings),
+        .scratchpad_bindings = std::move(reader_scratchpad_bindings),
         .tensor_bindings = std::move(reader_tensor_bindings),
         .hw_config = std::move(reader_hw),
     };
@@ -2198,8 +2235,6 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
     } else {
         compute_dfb_bindings = {
             m2::DFBBinding{
-                .dfb_spec_name = DFB_ACT, .accessor_name = "act", .endpoint_type = m2::DFBEndpointType::CONSUMER},
-            m2::DFBBinding{
                 .dfb_spec_name = DFB_WEIGHTS,
                 .accessor_name = "weights",
                 .endpoint_type = m2::DFBEndpointType::CONSUMER},
@@ -2221,6 +2256,10 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
         // OUT: compute packs the borrowed OUTPUT shard in place (degenerate self-consumer).
         compute_dfb_bindings.push_back(m2::DFBBinding{
             .dfb_spec_name = DFB_OUT, .accessor_name = "out", .endpoint_type = m2::DFBEndpointType::CONSUMER});
+        if (!block_sharded_skip_act_mcast) {
+            compute_dfb_bindings.push_back(m2::DFBBinding{
+                .dfb_spec_name = DFB_ACT, .accessor_name = "act", .endpoint_type = m2::DFBEndpointType::CONSUMER});
+        }
         if (block_sharded) {
             // 2D path: compute consumes ACT_ROW_MAJOR (tilize input) and PRODUCES ACT_TILIZED; the READER
             // consumes ACT_TILIZED (mcast source).  So ACT_TILIZED is producer-only on compute here (the
@@ -2229,6 +2268,14 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
                 .dfb_spec_name = DFB_ACT_RM,
                 .accessor_name = "act_row_major",
                 .endpoint_type = m2::DFBEndpointType::CONSUMER});
+            if (block_sharded_skip_act_mcast) {
+                // No act mcast: compute matmuls the block it just tilized, so it also consumes ACT_TILIZED
+                // (INTRA self-loop, as on the height-sharded path below).
+                compute_dfb_bindings.push_back(m2::DFBBinding{
+                    .dfb_spec_name = DFB_ACT_TILIZED,
+                    .accessor_name = "act_tilized",
+                    .endpoint_type = m2::DFBEndpointType::CONSUMER});
+            }
         } else {
             // Height-sharded path: compute tilizes ACT -> ACT_TILIZED then matmuls ACT_TILIZED, so compute is
             // BOTH producer and consumer of ACT_TILIZED (INTRA self-loop; the reader produces ACT directly).
@@ -2243,12 +2290,23 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
         }
     }
 
+    // Every DFB the conv compute kernel consumes is read through SrcA/SrcB (matmul, tilize, partials
+    // reload, untilize copy, bias add); none is unpacked straight into Dest. Metal 2.0 requires an explicit unpack mode
+    // for each consumed Float32 DFB when 32-bit Dest is on, so state UnpackToSrc (the TT-1.x default) for
+    // all of them. UnpackToDest would be wrong here: on Quasar it switches every unpack in the kernel to Dest.
+    auto compute_hw_config = ttnn::to_compute_hardware_config(compute_kernel_config);
+    for (const auto& binding : compute_dfb_bindings) {
+        if (binding.endpoint_type == m2::DFBEndpointType::CONSUMER) {
+            compute_hw_config.unpack_modes.emplace(binding.dfb_spec_name, m2::UnpackMode::UnpackToSrc);
+        }
+    }
+
     m2::KernelSpec compute_kernel_spec{
         .unique_id = KERNEL_COMPUTE,
         .source = std::filesystem::path(compute_kernel),
         .compiler_options = {.defines = m2::KernelSpec::CompilerOptions::Defines(compute_defines)},
         .dfb_bindings = std::move(compute_dfb_bindings),
-        .hw_config = ttnn::to_compute_hardware_config(compute_kernel_config),
+        .hw_config = std::move(compute_hw_config),
     };
 
     if (is_conv_1d_depthwise_conv) {
@@ -2327,6 +2385,9 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
             // the kernel's in0_pretilize_cb_id = dfb::act_row_major reference (height-sharded has no
             // act_row_major DFB and tilizes dfb::act directly).
             compute_kernel_spec.compiler_options.defines.insert({"HAS_ACT_ROW_MAJOR", "1"});
+        }
+        if (block_sharded_skip_act_mcast) {
+            compute_kernel_spec.compiler_options.defines.insert({"SKIP_ACT_MCAST", "1"});
         }
         if (enable_split_reader) {
             compute_kernel_spec.compiler_options.defines.insert({"SPLIT_READER", "1"});

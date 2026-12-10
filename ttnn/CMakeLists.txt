@@ -64,7 +64,7 @@ target_precompile_headers(
         <ttnn/operation.hpp>
         # Profiling shows distributed.hpp reaching many op TUs (via types.hpp/
         # global_circular_buffer.hpp) at ~1.4s per parse; precompile it too.
-        <tt-metalium/distributed.hpp>
+        <tt-metalium/execution/distributed.hpp>
 )
 target_link_libraries(
     ttnn_pch_full
@@ -97,17 +97,6 @@ add_library(TTNN::Core ALIAS ttnn_core)
 
 # Enable unity builds for faster compilation
 TT_ENABLE_UNITY_BUILD(ttnn_core)
-
-# These declare ttnn::experimental and include tt-metalium/experimental/command_list.hpp, which declares
-# tt::tt_metal::experimental::detail. Either changes unqualified `experimental::` / `detail::` lookup in files that
-# share a unity translation unit with them.
-set_source_files_properties(
-    core/command_list.cpp
-    cpp/ttnn-nanobind/operations/command_list.cpp
-    PROPERTIES
-        SKIP_UNITY_BUILD_INCLUSION
-            ON
-)
 
 target_compile_definitions(ttnn_core PUBLIC "$<$<CXX_COMPILER_ID:GNU>:DISABLE_NAMESPACE_STATIC_ASSERT>")
 target_compile_definitions(ttnn_core PRIVATE "TT_METAL_BUILD_TYPE=\"$<CONFIG>\"")
@@ -335,6 +324,15 @@ if(WITH_PYTHON_BINDINGS)
         PRIVATE
             ${SRC_PYBIND}
             ${TTNN_SRC_PYBIND}
+    )
+    # program_spec.cpp converts std::vector<uint32_t> to and from Python lists, while program_descriptors.cpp binds it
+    # as the opaque VectorUInt32. Building it on its own keeps it out of that unity batch and leaves the other files'
+    # batches as they were.
+    set_source_files_properties(
+        cpp/ttnn-nanobind/program_spec.cpp
+        PROPERTIES
+            SKIP_UNITY_BUILD_INCLUSION
+                ON
     )
     target_include_directories(
         ttnn

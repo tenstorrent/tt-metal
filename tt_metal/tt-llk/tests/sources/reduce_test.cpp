@@ -20,12 +20,16 @@ std::uint32_t math_sync_tile_dst_index = 0;
 
 static constexpr bool IS_SWAPPED_REDUCE_ROW = (REDUCE_DIM == ckernel::ReduceDim::REDUCE_ROW) && (POOL_TYPE != ckernel::PoolType::MAX);
 
-// Swapped 4-face REDUCE_ROW posts one SrcA/SrcB handoff per tile; every other path posts one per data face.
+// On Blackhole every reduce path posts one SrcA/SrcB handoff per tile.
 // Must match _llk_unpack_AB_reduce_mop_config_: the isolate-mode dvalid mocks are sized from it.
-inline std::uint32_t reduce_src_dvalids_per_tile(const ckernel::TensorShape& tensor_shape)
+inline std::uint32_t reduce_src_dvalids_per_tile([[maybe_unused]] const ckernel::TensorShape& tensor_shape)
 {
+#ifdef ARCH_BLACKHOLE
+    return 1;
+#else
     const std::uint32_t num_faces = tensor_shape.total_num_faces();
     return (IS_SWAPPED_REDUCE_ROW && num_faces == ckernel::MAX_NUM_FACES) ? 1 : num_faces;
+#endif
 }
 
 #ifdef LLK_TRISC_UNPACK
@@ -211,7 +215,8 @@ inline void pack_tiles(const std::uint32_t output_tile_cnt, const std::uint32_t 
         {
             _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, ckernel::PackMode::Default>(tile, L1_ADDRESS(buffer_Res[block_start + tile]));
         }
-        if constexpr (sync_with_math)
+        // Wormhole: the pack isolate loops release the dest section too, as production's tile_regs_release does
+        if constexpr (sync_with_math || PERF_PACK_SECTION_RELEASE)
         {
             _llk_pack_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
         }

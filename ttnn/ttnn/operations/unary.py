@@ -25,18 +25,7 @@ def _get_unary_golden_table():
 
     def torch_hardmish(x):
         x_f32 = x.to(torch.float32)
-        result_f32 = x_f32 * torch.clamp(x_f32 * 0.5 + 1.0, min=0.0, max=1.0)
-
-        if x.dtype == torch.bfloat16:
-            # Simulate SFPSTORE truncating
-            result_int32 = result_f32.view(torch.int32)
-            shifted_int32 = torch.bitwise_right_shift(result_int32, 16)
-            truncated_int16 = shifted_int32.to(torch.int16)
-            final_result = truncated_int16.view(torch.bfloat16)
-        else:
-            final_result = result_f32
-
-        return final_result
+        return (x_f32 * torch.clamp(x_f32 * 0.5 + 1.0, min=0.0, max=1.0)).to(x.dtype)
 
     def torch_logical_not(x):
         if integer_golden.is_unsigned_dtype(x.dtype):
@@ -763,15 +752,6 @@ def _golden_function_rsub(input_tensor_a, value, *args, **kwargs):
 # Do not replace it here with the legacy unary helper after operation modules are loaded.
 
 
-def _golden_function_rdiv(input_tensor_a, value, *args, **kwargs):
-    import torch
-
-    return torch.div(torch.tensor(value, dtype=input_tensor_a.dtype), input_tensor_a)
-
-
-ttnn.attach_golden_function(ttnn.rdiv, golden_function=_golden_function_rdiv)
-
-
 def _golden_function_bitwise_left_shift(input_tensor, shift_amt, *args, **kwargs):
     import torch
 
@@ -1105,6 +1085,31 @@ def _golden_function_alt_complex_rotate90(input_tensor_a, *args, **kwargs):
 ttnn.attach_golden_function(ttnn.alt_complex_rotate90, golden_function=_golden_function_alt_complex_rotate90)
 
 
+_WORD_MASK = 2**32 - 1
+
+
+def _mul_words(a, s):
+    # a * s mod 2^32, split so that no partial product overflows int64.
+    return a * (s & 0xFFFF) + (((a * (s >> 16)) & 0xFFFF) << 16)
+
+
+def _unary_chain_word_op(float_op, word_op):
+    """On INT32 and UINT32 data the scalar SFPU ops wrap mod 2^32, as the device kernels do; float_op would promote
+    to float32 and lose both the wrap and the low bits. word_op works on int64 tensors holding 32-bit words."""
+
+    def apply(x, p):
+        import torch
+
+        if x.dtype not in (torch.int32, torch.uint32):
+            return float_op(x, p)
+        words = word_op(x.to(torch.int64) & _WORD_MASK, int(p) & _WORD_MASK) & _WORD_MASK
+        if x.dtype == torch.int32:
+            return torch.where(words > 2**31 - 1, words - 2**32, words).to(torch.int32)
+        return words.to(torch.uint32)
+
+    return apply
+
+
 @functools.lru_cache(maxsize=1)
 def _unary_chain_torch_ops():
     """Chain-specific UnaryOpType mappings, built once lazily.
@@ -1125,9 +1130,9 @@ def _unary_chain_torch_ops():
         ttnn.UnaryOpType.LOGICAL_NOT_UNARY: "logical_not",
     }
     param_ops = {
-        ttnn.UnaryOpType.ADD_UNARY_SFPU: lambda x, p: x + p,
-        ttnn.UnaryOpType.SUB_UNARY_SFPU: lambda x, p: x - p,
-        ttnn.UnaryOpType.MUL_UNARY_SFPU: lambda x, p: x * p,
+        ttnn.UnaryOpType.ADD_UNARY_SFPU: _unary_chain_word_op(lambda x, p: x + p, lambda a, s: a + s),
+        ttnn.UnaryOpType.SUB_UNARY_SFPU: _unary_chain_word_op(lambda x, p: x - p, lambda a, s: a - s),
+        ttnn.UnaryOpType.MUL_UNARY_SFPU: _unary_chain_word_op(lambda x, p: x * p, _mul_words),
         ttnn.UnaryOpType.DIV_UNARY_SFPU: lambda x, p: x / p,
         ttnn.UnaryOpType.RSUB: lambda x, p: p - x,
         ttnn.UnaryOpType.RDIV: lambda x, p: p / x,
