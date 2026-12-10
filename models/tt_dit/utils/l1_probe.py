@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""This test measures the L1 a pipeline leaves to its matmuls, which is the
+"""This tool measures the L1 a pipeline leaves to its matmuls, which is the
 `l1_limit` of `models.tt_dit.utils.matmul_config_search`.
 
 Each case builds a pipeline with its preset for the mesh, with its warmup, and
@@ -10,10 +10,10 @@ runs one request, the state it serves in. Before every single-chip matmul of
 every transformer forward it reads the lowest allocated L1 address of the
 matmul's device; the matmuls of the text encoders and the VAE are left out. The
 allocator fills L1 top-down, so a matmul's static circular buffers must end at
-or below the lowest address seen. Pick cases with -k (the model and mesh, e.g.
--k "klein and 2x4").
+or below the lowest address seen. It runs under pytest, for the mesh fixtures;
+pick cases with -k (the model and mesh, e.g. -k "klein and 2x4").
 
-    pytest models/tt_dit/tests/test_l1_probe.py -k "klein and 2x4"
+    pytest models/tt_dit/utils/l1_probe.py -k "klein and 2x4"
 
 Results go to `generated/outputs/l1_probe/<case>.json` and to a `L1_PROBE` log
 line.
@@ -33,14 +33,13 @@ from loguru import logger
 from PIL import Image
 
 import ttnn
+from models.tt_dit.tests.models.flux2.device_params import line_params_flux2_klein
+from models.tt_dit.tests.models.qwenimage.device_params import EDIT_MESH_DEVICE_PARAMS
 from models.tt_dit.utils.test import (
     line_params_req_exact_devices,
     ring_params_8k_req_exact_devices,
     ring_params_req_exact_devices,
 )
-
-from .models.flux2.device_params import line_params_flux2_klein
-from .models.qwenimage.device_params import EDIT_MESH_DEVICE_PARAMS
 
 _MATMULS = ("minimal_matmul", "minimal_matmul_split", "dit_minimal_matmul_addcmul_fused")
 _IMAGE = Path(__file__).resolve().parents[2] / "sample_data" / "demo.jpeg"
