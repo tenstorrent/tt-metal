@@ -17,6 +17,11 @@ which hold P's window whether the slot's own last chunk or a load wrote them. Th
 moved back below the slot's end to fit the cache: those rings hold the window at that end, so the slabs stay when the
 rings still equal an export of them (nothing loaded since). Loads land on the chunk grid, so such a chunk off the grid
 whose rings were loaded fails loudly instead of rebuilding from another position's window.
+
+``online_expert_swaps`` builds the model with movable experts and runs ``OnlineExpertSwaps`` around every chunk's
+forward: the plan from two chunks back is applied before it, and its route ledger is read and the next plan made
+after it (``expert_placement``). The warm-up builds every move program and then drops its reads and plans, so
+zero-token chunks never place experts.
 """
 
 from typing import Optional
@@ -31,6 +36,7 @@ from models.demos.gpt_oss_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
 from models.demos.gpt_oss_d_p.utils.general_utils import get_default_num_links
 
 from .checkpoint import ErgoCheckpoint
+from .expert_placement import OnlineExpertSwaps
 from .kv_migration import build_window_kv_chunk_table, export_window_rings, import_window_rings, rings_hold_slabs
 from .model import ErgoModel, allocate_chunk_metadata
 from .rope import build_indexed_rope
@@ -38,6 +44,10 @@ from .runners.adapters.ergo import ErgoKvCaches
 
 
 class ErgoPrefillRuntime(TtPrefillRuntime):
+    def __init__(self, *args, online_expert_swaps: bool = False, **kwargs):
+        self.online_expert_swaps = online_expert_swaps
+        super().__init__(*args, **kwargs)
+
     def _build_model(self, state_dict: dict) -> None:
         assert not state_dict, "Ergo builds from its checkpoint and tensor cache, not a state dict"
         assert len(self.chunk_sizes) == 1, f"one chunk size per Ergo runtime, got {self.chunk_sizes}"
@@ -58,7 +68,9 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
             with_embedding=c.is_first_rank,
             with_head=c.is_last_rank,
             expert_dtype=c.expert_weight_dtype,
+            movable_experts=self.online_expert_swaps,
         )
+        self.expert_swaps = OnlineExpertSwaps(self.model) if self.online_expert_swaps else None
         self.metadata = allocate_chunk_metadata(self.mesh_device)
         self.ring_end = {}
         self.model_built = True
@@ -77,8 +89,12 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
         }
 
     def compile(self, kv_caches: Optional[ErgoKvCaches] = None) -> None:
-        """The base warm-up, then the ring check a chunk moved back below its slot's end runs."""
+        """The base warm-up, every expert move program, then the ring check a chunk moved back below its slot's end
+        runs."""
         super().compile(kv_caches)
+        if self.expert_swaps is not None:
+            self.model.warm_expert_moves()
+            self.expert_swaps.reset()
         kv = self._resolve_kv(kv_caches)
         if kv.bounded_sliding:
             rings_hold_slabs(
@@ -160,6 +176,8 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
             if layer_idx not in deferred:
                 publish([layer_idx])
 
+        if self.expert_swaps is not None:
+            self.expert_swaps.before_chunk()
         out = self.model.prefill_forward(
             x,
             self.rope_indexed[chunk_size],
@@ -169,6 +187,8 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
             skip_lm_head=skip_lm_head or not self.config.is_last_rank,
             on_layer_complete=on_layer_complete if sink is not None else None,
         )
+        if self.expert_swaps is not None:
+            self.expert_swaps.after_chunk()
         if kv.bounded_sliding:
             export_window_rings(
                 self.mesh_device,
