@@ -23,8 +23,6 @@ void kernel_main() {
     Semaphore<> reduce_sender_sem(sem::reduce_sender);
     DataflowBuffer dfb_ex_global_obj(dfb::ex_global);
 
-    // The semaphore starts at INVALID on every launch. Do not reset it here: nothing orders this
-    // kernel before the sender's multicast, so a reset could erase a VALID that already arrived.
     dfb_ex_global_obj.reserve_back(stats_tiles * block_h);
     reduce_sender_sem.wait(VALID);
     dfb_ex_global_obj.push_back(stats_tiles * block_h);
