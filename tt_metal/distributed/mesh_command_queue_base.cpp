@@ -173,10 +173,9 @@ bool MeshCommandQueueBase::spans_hosts() const {
 }
 
 bool MeshCommandQueueBase::event_completed(const MeshEvent& event) {
-    if (!spans_hosts()) {
-        return EventQuery(event);
+    if (!mesh_device_->impl().metal_context().rtoptions().get_fast_dispatch()) {
+        return true;
     }
-    // EventQuery reads every device of the event's range, and on a mesh that spans hosts some of them are remote.
     const tt::TargetDevice target = get_target_device_type();
     if (target == tt::TargetDevice::Mock) {
         // Mock devices run nothing.
@@ -185,10 +184,13 @@ bool MeshCommandQueueBase::event_completed(const MeshEvent& event) {
     if (target == tt::TargetDevice::Emule) {
         return EventQuery(event);
     }
-    for (const auto& coord : event.impl().device_range()) {
-        if (mesh_device_->impl().is_local(coord) &&
-            mesh_device_->impl().get_device(coord)->sysmem_manager().get_last_completed_event(
-                event.impl().mesh_cq_id()) < event.impl().id()) {
+    // Check local devices directly rather than walking event.impl().device_range(): held completion events always span
+    // the whole mesh, some coordinates on a multi-host mesh are remote, and MeshDevice::reshape() swaps the view's
+    // coordinate space while preserving the local Device* set.
+    const uint32_t cq_id = event.impl().mesh_cq_id();
+    const uint32_t event_id = event.impl().id();
+    for (auto* device : mesh_device_->impl().get_devices()) {
+        if (device->sysmem_manager().get_last_completed_event(cq_id) < event_id) {
             return false;
         }
     }

@@ -325,8 +325,8 @@ protected:
     // The context of the active hosts that share this mesh, or nullptr if single-host/inactive.
     virtual const multihost::DistributedContext* distributed_context() const { return nullptr; }
     // Whether the work that `event`, recorded on this queue, follows has finished on this host's devices. Does not
-    // wait. EventQuery by default; slow dispatch, where EventQuery reports every event as completed, answers from the
-    // work it has waited for.
+    // wait. On fast dispatch, polls each local device's completion counter directly so completion checks remain valid
+    // across MeshDevice::reshape() and multi-host meshes; slow dispatch answers from the work it has waited for.
     virtual bool event_completed(const MeshEvent& event);
 };
 

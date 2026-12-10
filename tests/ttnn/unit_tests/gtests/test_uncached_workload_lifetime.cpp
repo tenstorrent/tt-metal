@@ -600,6 +600,42 @@ TEST_F(UncachedWorkloadLifetimeTest, NextMissKeepsRunningWorkloadAndReleasesFini
     EXPECT_EQ(num_pending(), 0u);
 }
 
+// Held completion events snapshot the pre-reshape MeshShape. Reshaping an idle mesh without a preceding Finish()
+// changes the view's coordinate space, so subsequent uncached reclamation must check local devices directly rather
+// than looking up stale coordinates from the recorded event's device_range().
+TEST_F(UncachedWorkloadLifetimeTest, StampedHeldWorkloadReclaimsAfterReshape) {
+    const auto original_shape = mesh_device_->shape();
+    const size_t mesh_size = original_shape.mesh_size();
+    if (original_shape.dims() != 2 || mesh_size < 2) {
+        GTEST_SKIP() << "Mesh reshape requires a 2D mesh with at least 2 devices to change coordinate space";
+    }
+    const auto num_devices = static_cast<uint32_t>(mesh_size);
+    const auto reshaped = original_shape[0] == 1 ? metal::distributed::MeshShape(num_devices, 1)
+                                                 : metal::distributed::MeshShape(1, num_devices);
+
+    mesh_device_->disable_and_clear_program_cache();
+    const Args args = input();
+
+    // Launch 1 is held; launch 2 stamps a completion event on launch 1 with the pre-reshape MeshCoordinateRange.
+    (void)ttnn::device_operation::launch<GatedOp<NoopFactory>>(Attrs{}, args);
+    (void)ttnn::device_operation::launch<GatedOp<NoopFactory>>(Attrs{}, args);
+    EXPECT_EQ(num_pending(), 2u);
+
+    // Synchronize the device without calling Finish(), so the stamped workload remains held across reshape().
+    metal::distributed::EventSynchronize(mesh_device_->mesh_command_queue().enqueue_record_event_to_host());
+    EXPECT_EQ(num_pending(), 2u);
+
+    mesh_device_->reshape(reshaped);
+
+    // Launch 3 triggers release_completed_workloads(), polling launch 1's pre-reshape completion event.
+    const Args reshaped_args = input();
+    (void)ttnn::device_operation::launch<GatedOp<NoopFactory>>(Attrs{}, reshaped_args);
+    EXPECT_EQ(num_pending(), 2u) << "Launch 1 should be reclaimed after reshape while launches 2 and 3 remain held";
+
+    metal::distributed::Finish(mesh_device_->mesh_command_queue());
+    EXPECT_EQ(num_pending(), 0u);
+}
+
 // Fast dispatch: once a second uncached launch on SD0 stamps a completion event on a still-gated first op, a third
 // uncached launch must see event_completed() == false and keep the first op (and its L1 semaphore) held until the gate
 // opens.
