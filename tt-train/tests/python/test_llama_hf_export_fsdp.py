@@ -27,8 +27,9 @@ from llama_safetensors_helpers import (
     write_hf_checkpoint,
 )
 from ttml.common.utils import build_causal_mask
+from ttml.export import export_hf, export_hf_from_checkpoint
 from ttml.fsdp import _ShardedState
-from ttml.models.llama import Llama, export_hf_checkpoint, export_hf_model, load_from_safetensors
+from ttml.models.llama import Llama, load_from_safetensors
 
 pytestmark = pytest.mark.requires_device
 
@@ -55,7 +56,7 @@ def test_fsdp_fp32_gathered_model_refuses_until_resharded_then_exports_fp32(fsdp
     assert model.blocks[0]._fsdp_state.sharded_state == _ShardedState.UNSHARDED, "precondition"
 
     with expect_error(dcp.CheckpointError, "reshard"):
-        export_hf_model(model, tmp_path / "export")
+        export_hf(model, tmp_path / "export")
     assert model.blocks[0]._fsdp_state.sharded_state == _ShardedState.UNSHARDED
     assert not (tmp_path / "export").exists()
 
@@ -63,11 +64,11 @@ def test_fsdp_fp32_gathered_model_refuses_until_resharded_then_exports_fp32(fsdp
         block.reshard()
     assert model.blocks[0]._fsdp_state.sharded_state == _ShardedState.SHARDED
 
-    export = export_hf_model(model, tmp_path / "export")
+    export = export_hf(model, tmp_path / "export")
     assert_same_tensors(read_safetensors_dir(export), hf)
 
     dcp.save(str(tmp_path / "ckpt"), model=model)
-    offline = export_hf_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "offline")
+    offline = export_hf_from_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "offline")
     assert_same_tensors(read_safetensors_dir(offline), hf)
 
 
@@ -79,8 +80,8 @@ def test_fsdp_bf16_model_and_checkpoint_export_bit_for_bit(fsdp_mesh, tmp_path):
     load_from_safetensors(model, source)
     ttml.fsdp.fully_shard(model)
 
-    assert_same_tensors(read_safetensors_dir(export_hf_model(model, tmp_path / "export")), hf)
+    assert_same_tensors(read_safetensors_dir(export_hf(model, tmp_path / "export")), hf)
 
     dcp.save(str(tmp_path / "ckpt"), model=model)
-    offline = export_hf_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "offline")
+    offline = export_hf_from_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "offline")
     assert_same_tensors(read_safetensors_dir(offline), hf)

@@ -240,20 +240,22 @@ def write_hf(
 
 def export_hf(
     model: Any,
-    layout: Mapping[str, HfTensors],
     out_dir: str | os.PathLike,
     hf_source_dir: str | os.PathLike | None = None,
     max_shard_size: int | str = "5GB",
     dtype: np.dtype | type | None = None,
+    layout: Mapping[str, HfTensors] | None = None,
 ) -> Path:
     """Write the parameters of the live *model* as a HuggingFace model directory (``write_hf``).
 
-    Each parameter is gathered to the host and put in canonical layout first (``canonical_parameters``), so a model
-    sharded over DP, FSDP or TP exports the same files as on one device. Intended for single-process (or rank-0)
-    export; for multi-host or multi-rank jobs, save a dcp checkpoint and use ``export_hf_from_checkpoint``. The weights
-    are written as *dtype* (float32, float16, or bfloat16; by default the dtype the parameters are stored in).
+    By default, the parameter-to-HF mapping comes from ``model.hf_layout()``; pass *layout* to override it. Each
+    parameter is gathered to the host and put in canonical layout first (``canonical_parameters``), so a model sharded
+    over DP, FSDP or TP exports the same files as on one device. Intended for single-process (or rank-0) export; for
+    multi-host or multi-rank jobs, save a dcp checkpoint and use ``export_hf_from_checkpoint``. The weights are written
+    as *dtype* (float32, float16, or bfloat16; by default the dtype the parameters are stored in).
 
     Raises, before anything is written:
+        TypeError: *layout* was omitted and *model* does not define ``hf_layout()``.
         NotImplementedError: the model has a parameter *layout* does not map: the export would drop it.
         RuntimeError: *layout* names a parameter the model lacks, or a parameter's canonical shape disagrees with
             *layout*.
@@ -264,6 +266,11 @@ def export_hf(
     from ttml.distributed_checkpointing import canonical_parameters
     from ttml.distributed_checkpointing._state_dict import MODEL_PREFIX, check_fsdp_resharded, collect_model
 
+    if layout is None:
+        layout_fn = getattr(model, "hf_layout", None)
+        if not callable(layout_fn):
+            raise TypeError(f"{type(model).__name__} does not define hf_layout(); pass layout explicitly")
+        layout = layout_fn()
     check_fsdp_resharded(model)
     parameters = model.parameters()
     _refuse_unmapped(parameters, layout)
@@ -293,7 +300,7 @@ def export_hf(
 
 def export_hf_from_checkpoint(
     ckpt_dir: str | os.PathLike,
-    layout: Mapping[str, HfTensors] | Callable[[Iterable[str]], Mapping[str, HfTensors]],
+    layout: Mapping[str, HfTensors] | Callable[[Iterable[str]], Mapping[str, HfTensors]] | Any,
     out_dir: str | os.PathLike,
     hf_source_dir: str | os.PathLike | None = None,
     max_shard_size: int | str = "5GB",
@@ -301,9 +308,9 @@ def export_hf_from_checkpoint(
 ) -> Path:
     """Write the model parameters of the dcp checkpoint at *ckpt_dir* as a HuggingFace model directory, on the host
     with no device: the offline counterpart of ``export_hf``, for a run sharded over many devices or hosts. *layout*
-    is the model's, built from its config (either a mapping or a callable ``parameter_names -> layout``). By default
-    the weights keep the dtype they were saved in. A fused parameter's segments, as the checkpoint recorded them, must
-    agree with *layout* (``check_fused_layout``)."""
+    is the model's layout mapping, a callable ``parameter_names -> layout``, or a model config providing
+    ``.hf_layout(parameter_names)``. By default the weights keep the dtype they were saved in. A fused parameter's
+    segments, as the checkpoint recorded them, must agree with *layout* (``check_fused_layout``)."""
     from ttml.distributed_checkpointing import iter_canonical, read_index
     from ttml.distributed_checkpointing._state_dict import MODEL_PREFIX
 
@@ -312,7 +319,12 @@ def export_hf_from_checkpoint(
         for key, entry in read_index(str(ckpt_dir)).entries.items()
         if key.startswith(MODEL_PREFIX) and entry.role == "param"
     }
-    resolved_layout = layout(tuple(params)) if callable(layout) else layout
+    if callable(layout):
+        resolved_layout = layout(tuple(params))
+    elif callable(getattr(layout, "hf_layout", None)):
+        resolved_layout = layout.hf_layout(tuple(params))
+    else:
+        resolved_layout = layout
     _refuse_unmapped(params, resolved_layout, caller="export_hf_from_checkpoint")
     if missing := sorted(set(resolved_layout) - set(params)):
         raise RuntimeError(f"the checkpoint has no parameters {missing}")
