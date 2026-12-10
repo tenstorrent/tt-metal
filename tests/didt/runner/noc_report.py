@@ -9,11 +9,12 @@ types that failed. They become the noc_links and txn fields of that chip's nd_re
 import re
 
 # "NOC link report: chip <metal id> (<where>) NOC<n> <scope>: <k>/<n> pairs fail; types <mask>: <signature>", scope
-# "all", "dst <kind>", "src <kind>" or "endpoint dst|src <label>"; and, when the test lists only the first endpoints,
+# "all", "dst <kind>", "src <kind>", "shape <name>" (multicast) or "endpoint dst|src <label>"; and, when the test lists
+# only the first endpoints,
 # "NOC link report: chip <metal id> (<where>) NOC<n> endpoints: <k> fail on 2 or more pairs, the first <m> listed".
 _LINE = re.compile(
     r"NOC link report: chip (?P<chip>\d+) \([^)]*\) NOC(?P<noc>[01]) "
-    r"(?P<scope>all|dst \S+|src \S+|endpoint (?P<side>dst|src) (?P<label>.+?)): "
+    r"(?P<scope>all|dst \S+|src \S+|shape (?P<shape>.+?)|endpoint (?P<side>dst|src) (?P<label>.+?)): "
     r"(?P<k>\d+)/(?P<n>\d+) pairs fail; types (?P<mask>0x[0-9a-f]+): (?P<types>.*?)\s*$",
     re.MULTILINE,
 )
@@ -24,9 +25,10 @@ _MORE = re.compile(
 
 def noc_link_report(text: str) -> dict[int, dict]:
     """Per logged chip id: {"noc_links": [one entry per NOC], "txn": {...}}. An entry has the NOC's own counts
-    (fail, pairs, mask, types), dst and src per kind, endpoints (each with 2 or more failing pairs, most failing first:
-    side, endpoint, ...; fail = pairs when it failed on every pair) and endpoints_failing (how many such endpoints,
-    listed or not). txn: the OR of every NOC's mask, with the NOCs' signatures."""
+    (fail, pairs, mask, types), dst and src per kind, shape per multicast shape (only where the test multicast),
+    endpoints (each with 2 or more failing pairs, most failing first: side, endpoint, ...; fail = pairs when it failed
+    on every pair) and endpoints_failing (how many such endpoints, listed or not). txn: the OR of every NOC's mask, with
+    the NOCs' signatures."""
     per: dict[int, dict[int, dict]] = {}
     for m in _LINE.finditer(text):
         counts = {"fail": int(m["k"]), "pairs": int(m["n"]), "mask": m["mask"], "types": m["types"]}
@@ -38,6 +40,8 @@ def noc_link_report(text: str) -> dict[int, dict]:
             entry.update(counts)
         elif m["side"]:
             entry["endpoints"].append({"side": m["side"], "endpoint": m["label"], **counts})
+        elif m["shape"]:
+            entry.setdefault("shape", {})[m["shape"]] = counts
         else:
             side, kind = scope.split(" ", 1)
             entry[side][kind] = counts

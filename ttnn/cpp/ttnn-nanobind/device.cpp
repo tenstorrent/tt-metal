@@ -800,6 +800,31 @@ void device_module(nb::module_& m_device) {
         (otherwise left out with a warning). See tt-metalium/experimental/noc_test_endpoints.hpp.
     )doc");
 
+    m_device.def(
+        "ExperimentalNocTestHostMulticastWrite",
+        [](const MeshDevice& mesh_device,
+           const distributed::MeshCoordinate& device_coord,
+           const CoreCoord& logical_start,
+           const CoreCoord& logical_end,
+           uint64_t address,
+           const std::vector<uint32_t>& words,
+           uint8_t noc) {
+            tt::tt_metal::experimental::noc_test::host_multicast_write(
+                mesh_device, device_coord, logical_start, logical_end, address, words, noc);
+        },
+        nb::arg("mesh_device").noconvert(),
+        nb::arg("device_coord"),
+        nb::arg("logical_start"),
+        nb::arg("logical_end"),
+        nb::arg("address"),
+        nb::arg("words"),
+        nb::arg("noc") = 0,
+        R"doc(
+        NOC integrity test: multicasts ``words`` from the host into the Tensix cores ``logical_start`` to ``logical_end``
+        of the chip at ``device_coord``, through its PCIe tile on NOC ``noc``, as firmware load does, and returns once the
+        writes have landed. See tt-metalium/experimental/noc_test_endpoints.hpp.
+    )doc");
+
     constexpr std::string_view synchronize_device_doc = R"doc(
                 Synchronize the device with host by waiting for all operations to complete.
                 If cq_id is provided then only the operations associated with that cq_id are waited for,

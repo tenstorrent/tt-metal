@@ -77,7 +77,8 @@ Read by the tests the runner launches, never imported by `runner/`:
 - `status`: `PENDING RUN PASS WARN FAIL HANG SKIP`. `details`: one line per failing device, then GDDR lines.
 - `devices[]`: failing devices of that attempt only, empty on PASS. Fields the source does not give are left out.
 - `noc_links[]` (NOC integrity steps): one entry per NOC the kernels ran on, `noc fail pairs mask types`, `dst` and
-  `src` ({kind: `fail pairs mask types`}), `endpoints[]` (`side endpoint fail pairs mask types`, each with 2 or more
+  `src` ({kind: `fail pairs mask types`}), `shape` (the same per multicast shape, the multicast steps
+  only), `endpoints[]` (`side endpoint fail pairs mask types`, each with 2 or more
   failing pairs, most failing first; `fail` = `pairs`: it failed on every pair, else on some routes only) and
   `endpoints_failing` (listed or not). `txn`: `mask types` over both NOCs. `mask` is the OR of the
   failing transaction types (noc_integrity_types.hpp NOC_TXN_*), `types` the test's name for it.
@@ -126,14 +127,18 @@ Read by the tests the runner launches, never imported by `runner/`:
 - Today: daily `throttle` (`TT_MM_THROTTLE_PERF=5`), then `pin_core`; weekly and install `throttle` on a hang,
   then `vf_sweep` on every pytest step; `throttle_hang` on `each_chip` steps. install = weekly (a test keeps the files
   equal). Both end with the NOC integrity steps (`nd:noc-integrity-eth`, `nd:noc-integrity-tensix`, `-eth-txns`,
-  `-tensix-all`): `vf_sweep` (throttle does not slow a NOC test), then diagnostic `env` reruns on a FAIL, which never
+  `-tensix-all`, `-tensix-mcast`, `-eth-mcast`, `-pcie-mcast`): `vf_sweep` (throttle does not slow a NOC test), then
+  diagnostic `env` reruns on a FAIL, except for the multicast steps, which already run all their types from every
+  sender. The reruns never
   change the step's status: `noc_all_txns` (`NOC_TEST_TXN_MASK=0xffff`: all 16 transaction types at the step's own
-  burst, for the eth and tensix steps, which run one type) and `noc_every_tensix` (`NOC_TEST_EVERY_TENSIX=1`, 5 passes: every
-  Tensix core as a source to every destination, for more routes into each tile). After the sweep, so it sweeps the
+  burst, for the eth and tensix steps, which run one type) and `noc_every_tensix` (`NOC_TEST_EVERY_TENSIX=1`, 5 passes:
+  every Tensix core as a source to every destination, for more routes into each tile). After the sweep, so it sweeps the
   screen's own load. In the weekly health check `vf_sweep` sweeps their ND (tensix); a hang
   (eth) is reported as HANG on its chip, not swept: slow dispatch runs no triage, so `runner/noc_hang.py` reads the
   test's own lines (`NOC integrity: chip N (...) timed out|failed pass`, `wedged chips: chip N (...)`), joins each
   named chip on the BDF in its parenthesis (else its metal id) as a `hung` device, reason `NOC hang on chip N (<bdf>)`.
+  A Tensix source whose BRISC tt-metal's L1 ECC handler halted (an L1 defect, Blackhole) says so in its `NOC hang`
+  line and in the wedged-chips line (`; L1 ECC halt on src ...`); the reason stays the same.
   `vf_sweep` then skips it (no device with ND). NOC mismatch lines alone stay ND/FAIL. A sweep pass reads the same
   lines: a NOC hang there is that pass's HANG, `hung_at` the sweep step it started last (the test releases its forced
   AICLK and VDD before it exits). The deployment suite runs

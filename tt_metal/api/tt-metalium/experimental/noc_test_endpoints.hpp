@@ -52,4 +52,20 @@ std::vector<NocEndpoint> get_endpoints(
     const distributed::MeshCoordinate& device_coord,
     const EndpointOptions& options);
 
+// Multicasts words from the host into the Tensix cores of the rectangle logical_start to logical_end of the chip at
+// device_coord, through its PCIe tile on NOC noc: a write into a multicast TLB window
+// (tt::Cluster::noc_multicast_write), as firmware load sends binaries and launch messages. Returns once the posted
+// writes have landed (an L1 barrier on those cores). For the NOC integrity test's pcie_mcast case. Fails on a chip
+// without its own PCIe link, a rectangle outside the worker grid or with its start after its end (a wrap-around crosses
+// the PCIe row and puts the PCIe tile in the rectangle, where hardware bug BH-89 can write zeros), an address that is
+// not 4-byte aligned, and no words.
+void host_multicast_write(
+    const distributed::MeshDevice& mesh_device,
+    const distributed::MeshCoordinate& device_coord,
+    CoreCoord logical_start,
+    CoreCoord logical_end,
+    uint64_t address,
+    const std::vector<uint32_t>& words,
+    uint8_t noc);
+
 }  // namespace tt::tt_metal::experimental::noc_test

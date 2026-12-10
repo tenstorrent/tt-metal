@@ -10,7 +10,7 @@ import re
 from .chips import Chip
 from .devices import _BDF, _identity_by_bdf, identity
 
-# "NOC integrity: chip <metal id> (<where>) timed out|failed pass <p> NOC<n> batch <b>: ..." and
+# "NOC integrity: chip <metal id> (<where>) timed out|failed pass <p> NOC<n> batch <b>[ (<launch>)]: ..." and
 # "NOC FAILURE SUMMARY: wedged chips: chip <metal id> (<where>) noc ...". where is
 # "UBB<tray> ASIC<n> /dev/tenstorrent/<N> <BDF>", or "pci <N>" when the test could not read the cluster descriptor.
 # Mismatch and barrier-failure lines ("NOC mismatch: chip ...", "NOC failure: chip ...") are ND, not a hang.

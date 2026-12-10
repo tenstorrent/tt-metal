@@ -52,6 +52,35 @@ def test_noc_hang_line_is_hang_on_its_chip(tmp_path):
     assert (name, status, reason) == ("vf_sweep", "SKIP", "no device with ND to sweep")
 
 
+MCAST_STEP = "nd:noc-integrity-tensix-mcast"
+# k15u02 install run LOG_2026_12_08_20_54_bh-glx-803-k15u02_32a4ac97220, nd:noc-integrity-tensix-mcast: chip 9's Tensix
+# 11-7 (a tray with an L1 defect) halted on an L1 double-bit error, which the test's hang lines name, then it exited
+ECC_HANG_LINES = (
+    f"2026-12-08 21:01:08.718 | ERROR    | {WHERE}:_wait_launch:970 - NOC integrity: chip 9 "
+    "(UBB2 ASIC2 /dev/tenstorrent/9 0000:42:00.0) timed out pass 1 NOC0 batch 0: 1 source(s) not finished after 158 s, "
+    "first tensix [logical 8-5, virtual 11-7]\n"
+    f"2026-12-08 21:01:08.720 | ERROR    | {WHERE}:_log_stuck_sources:1073 - NOC hang: chip 9 "
+    "(UBB2 ASIC2 /dev/tenstorrent/9 0000:42:00.0) src tensix [logical 8-5, virtual 11-7] noc 0 batch 1/3: never started "
+    "(its results of this launch were never written); its BRISC is halted on an L1 double-bit error at bank 31 row 5 "
+    "(L1 0xbf0) (program 0, L1 DBE count 1, L1 SBE count 0)\n"
+    f"2026-12-08 21:01:08.720 | ERROR    | {WHERE}:_wait_launch:974 - NOC FAILURE SUMMARY: wedged chips: chip 9 "
+    "(UBB2 ASIC2 /dev/tenstorrent/9 0000:42:00.0) noc 0 batch 1/3 (pass 1): 1 source(s) did not finish; L1 ECC halt on "
+    "src tensix [logical 8-5, virtual 11-7]\n"
+    f"2026-12-08 21:01:08.720 | ERROR    | {WHERE}:_exit_wedged:992 - NOC integrity: exiting (rc 3) without closing the "
+    "mesh: chip 9 (UBB2 ASIC2 /dev/tenstorrent/9 0000:42:00.0) is wedged and closing would wait on it forever; reset "
+    "the boards before the next run\n"
+)
+
+
+def test_an_l1_ecc_halt_in_the_hang_lines_is_still_a_hang_on_its_chip(tmp_path):
+    rc, steps, _ = _run(tmp_path, [MCAST_STEP], outcomes={"nd/noc-integrity-tensix-mcast": (ECC_HANG_LINES, 3)})
+    s = steps[MCAST_STEP]
+    assert rc == 1 and (s["status"], s["reason"]) == ("HANG", "NOC hang on chip 9 (0000:42:00.0)")
+    assert s["devices"] == [{**CHIPS[9].as_dict(), "hung": True}]
+    ((name, status, reason),) = [(f["name"], f["status"], f["reason"]) for f in s["fallbacks"]]
+    assert (name, status, reason) == ("vf_sweep", "SKIP", "no device with ND to sweep")
+
+
 def test_noc_hang_joins_on_the_bdf_not_the_metal_id():
     # metal id 3 but the location names 0000:c2:00.0 (snapshot dev 25): the BDF names the hardware
     text = HANG_LINES.replace("chip 25 ", "chip 3 ")

@@ -84,6 +84,9 @@ NOC_INTEGRITY_CASES = {
     "nd:noc-integrity-tensix": "tensix",
     "nd:noc-integrity-eth-txns": "eth_txns",
     "nd:noc-integrity-tensix-all": "tensix_all",
+    "nd:noc-integrity-tensix-mcast": "tensix_mcast",
+    "nd:noc-integrity-eth-mcast": "eth_mcast",
+    "nd:noc-integrity-pcie-mcast": "pcie_mcast",
 }
 NOC_INTEGRITY_KEYS = list(NOC_INTEGRITY_CASES)
 
@@ -106,15 +109,16 @@ def test_install_noc_integrity_steps():
             # the vf_sweep fallback sweeps at the step's own iterations: a multiple of the check interval
             assert "--didt-workload-iterations=20" in s.opts and "--determinism-check-interval=5" in s.opts
             # the sweep first, so it sweeps the screen's own load; then the diagnostic reruns, after a FAIL only: all 16
-            # transaction types where the case runs one, and every Tensix core as a source to every destination
-            one_type = src in ("eth", "tensix")
+            # transaction types where the case runs one, and every Tensix core as a source to every destination. The
+            # multicast cases run all their types from every sender already: the sweep only
+            one_type, mcast = src in ("eth", "tensix"), src.endswith("_mcast")
             assert [(f.name, f.kind) for f in s.fallbacks] == [("vf_sweep", "vf_sweep")] + (
                 [("noc_all_txns", "env")] if one_type else []
-            ) + [("noc_every_tensix", "env")]
+            ) + ([] if mcast else [("noc_every_tensix", "env")])
             diagnostics = {f.name: (f.env, f.opts, f.on) for f in s.fallbacks[1:]}
             # every Tensix core to every destination takes about 9 min per step at 20 passes on a galaxy: 5 passes
             every = ({"NOC_TEST_EVERY_TENSIX": "1"}, ["--didt-workload-iterations=5"], ("FAIL",))
-            assert diagnostics["noc_every_tensix"] == every
+            assert mcast or diagnostics["noc_every_tensix"] == every
             if one_type:
                 assert diagnostics["noc_all_txns"] == ({"NOC_TEST_TXN_MASK": "0xffff"}, [], ("FAIL",))
             # the sweep reruns this full-mesh id and forces AICLK/VDD only on the failing chips
