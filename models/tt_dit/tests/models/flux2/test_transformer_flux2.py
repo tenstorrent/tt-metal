@@ -193,82 +193,99 @@ def test_transformer(
         is_fsdp=fsdp,
     )
 
-    torch.manual_seed(0)
-    spatial = torch.randn([batch_size, spatial_seq_len, in_channels])
-    prompt = torch.randn([batch_size, prompt_seq_len, joint_attention_dim])
-    timestep = torch.full([batch_size], fill_value=500)
-    guidance = torch.full([batch_size], fill_value=3)
+    def run(height: int, width: int) -> int:
+        """Run the model at an image size, check it against torch, and return
+        the program cache entries the run added."""
+        spatial_seq_len = height * width // 16**2
+        torch.manual_seed(0)
+        spatial = torch.randn([batch_size, spatial_seq_len, in_channels])
+        prompt = torch.randn([batch_size, prompt_seq_len, joint_attention_dim])
+        timestep = torch.full([batch_size], fill_value=500)
+        guidance = torch.full([batch_size], fill_value=3)
 
-    # prepare for ROPE
-    text_ids = _prepare_ids(text_sequence_length=prompt_seq_len)
-    image_ids = _prepare_ids(height=height // 16, width=width // 16)
-    prompt_rope_cos, prompt_rope_sin = torch_model.pos_embed.forward(text_ids)
-    spatial_rope_cos, spatial_rope_sin = torch_model.pos_embed.forward(image_ids)
+        # prepare for ROPE
+        text_ids = _prepare_ids(text_sequence_length=prompt_seq_len)
+        image_ids = _prepare_ids(height=height // 16, width=width // 16)
+        prompt_rope_cos, prompt_rope_sin = torch_model.pos_embed.forward(text_ids)
+        spatial_rope_cos, spatial_rope_sin = torch_model.pos_embed.forward(image_ids)
 
-    tt_spatial = tensor.from_torch(spatial, device=mesh_device, mesh_axes=[None, sp_axis, None])
-    # The prompt and its RoPE follow shard_prompt, the same pairing test_transformer_profile uses.
-    prompt_mesh_axes = [None, sp_axis, None] if shard_prompt else None
-    prompt_rope_mesh_axes = [None, None, sp_axis, None] if shard_prompt else None
-    tt_prompt = tensor.from_torch(prompt, device=mesh_device, mesh_axes=prompt_mesh_axes)
-    tt_embedded_prompt = tt_model.context_embedder(tt_prompt)
-    tt_timestep = tensor.from_torch(timestep.unsqueeze(-1), dtype=ttnn.float32, device=mesh_device)
-    tt_guidance = tensor.from_torch(guidance.unsqueeze(-1), device=mesh_device)
+        tt_spatial = tensor.from_torch(spatial, device=mesh_device, mesh_axes=[None, sp_axis, None])
+        # The prompt and its RoPE follow shard_prompt, the same pairing test_transformer_profile uses.
+        prompt_mesh_axes = [None, sp_axis, None] if shard_prompt else None
+        prompt_rope_mesh_axes = [None, None, sp_axis, None] if shard_prompt else None
+        tt_prompt = tensor.from_torch(prompt, device=mesh_device, mesh_axes=prompt_mesh_axes)
+        tt_embedded_prompt = tt_model.context_embedder(tt_prompt)
+        tt_timestep = tensor.from_torch(timestep.unsqueeze(-1), dtype=ttnn.float32, device=mesh_device)
+        tt_guidance = tensor.from_torch(guidance.unsqueeze(-1), device=mesh_device)
 
-    tt_spatial_rope_cos = tensor.from_torch(
-        spatial_rope_cos.unsqueeze(0).unsqueeze(0), device=mesh_device, mesh_axes=[None, None, sp_axis, None]
-    )
-    tt_spatial_rope_sin = tensor.from_torch(
-        spatial_rope_sin.unsqueeze(0).unsqueeze(0), device=mesh_device, mesh_axes=[None, None, sp_axis, None]
-    )
-    tt_prompt_rope_cos = tensor.from_torch(
-        prompt_rope_cos.unsqueeze(0).unsqueeze(0), device=mesh_device, mesh_axes=prompt_rope_mesh_axes
-    )
-    tt_prompt_rope_sin = tensor.from_torch(
-        prompt_rope_sin.unsqueeze(0).unsqueeze(0), device=mesh_device, mesh_axes=prompt_rope_mesh_axes
-    )
-    tt_combined_rope = (
-        ttnn.concat(
-            [tt_prompt_rope_cos, tt_spatial_rope_cos]
-            if tt_model.prompt_first
-            else [tt_spatial_rope_cos, tt_prompt_rope_cos],
-            dim=2,
-        ),
-        ttnn.concat(
-            [tt_prompt_rope_sin, tt_spatial_rope_sin]
-            if tt_model.prompt_first
-            else [tt_spatial_rope_sin, tt_prompt_rope_sin],
-            dim=2,
-        ),
-    )
+        tt_spatial_rope_cos = tensor.from_torch(
+            spatial_rope_cos.unsqueeze(0).unsqueeze(0), device=mesh_device, mesh_axes=[None, None, sp_axis, None]
+        )
+        tt_spatial_rope_sin = tensor.from_torch(
+            spatial_rope_sin.unsqueeze(0).unsqueeze(0), device=mesh_device, mesh_axes=[None, None, sp_axis, None]
+        )
+        tt_prompt_rope_cos = tensor.from_torch(
+            prompt_rope_cos.unsqueeze(0).unsqueeze(0), device=mesh_device, mesh_axes=prompt_rope_mesh_axes
+        )
+        tt_prompt_rope_sin = tensor.from_torch(
+            prompt_rope_sin.unsqueeze(0).unsqueeze(0), device=mesh_device, mesh_axes=prompt_rope_mesh_axes
+        )
+        tt_combined_rope = (
+            ttnn.concat(
+                [tt_prompt_rope_cos, tt_spatial_rope_cos]
+                if tt_model.prompt_first
+                else [tt_spatial_rope_cos, tt_prompt_rope_cos],
+                dim=2,
+            ),
+            ttnn.concat(
+                [tt_prompt_rope_sin, tt_spatial_rope_sin]
+                if tt_model.prompt_first
+                else [tt_spatial_rope_sin, tt_prompt_rope_sin],
+                dim=2,
+            ),
+        )
 
-    logger.info("running Torch model...")
-    with torch.no_grad():
-        torch_output = torch_model.forward(
-            hidden_states=spatial.to(torch.bfloat16),
-            encoder_hidden_states=prompt.to(torch.bfloat16),
-            timestep=timestep / 1000,
-            guidance=guidance,
-            img_ids=image_ids,
-            txt_ids=text_ids,
-        ).sample.float()
+        logger.info("running Torch model...")
+        with torch.no_grad():
+            torch_output = torch_model.forward(
+                hidden_states=spatial.to(torch.bfloat16),
+                encoder_hidden_states=prompt.to(torch.bfloat16),
+                timestep=timestep / 1000,
+                guidance=guidance,
+                img_ids=image_ids,
+                txt_ids=text_ids,
+            ).sample.float()
 
-    logger.info("running TT model...")
+        logger.info("running TT model...")
+        entries_before = mesh_device.num_program_cache_entries()
 
-    signpost("t_start")
-    tt_output = tt_model.forward(
-        spatial=tt_spatial,
-        embedded_prompt=tt_embedded_prompt,
-        timestep=tt_timestep,
-        guidance=tt_guidance,
-        spatial_rope=(tt_spatial_rope_cos, tt_spatial_rope_sin),
-        prompt_rope=(tt_prompt_rope_cos, tt_prompt_rope_sin),
-        combined_rope=tt_combined_rope,
-        spatial_sequence_length=spatial_seq_len,
-        prompt_sequence_length=prompt_seq_len,
-    )
-    signpost("t_end")
-    tt_output_torch = tensor.to_torch(tt_output, mesh_axes=[None, sp_axis, None])
-    assert_quality(torch_output, tt_output_torch, pcc=0.996, relative_rmse=0.09)
+        signpost("t_start")
+        tt_output = tt_model.forward(
+            spatial=tt_spatial,
+            embedded_prompt=tt_embedded_prompt,
+            timestep=tt_timestep,
+            guidance=tt_guidance,
+            spatial_rope=(tt_spatial_rope_cos, tt_spatial_rope_sin),
+            prompt_rope=(tt_prompt_rope_cos, tt_prompt_rope_sin),
+            combined_rope=tt_combined_rope,
+            spatial_sequence_length=spatial_seq_len,
+            prompt_sequence_length=prompt_seq_len,
+        )
+        signpost("t_end")
+        tt_output_torch = tensor.to_torch(tt_output, mesh_axes=[None, sp_axis, None])
+        assert_quality(torch_output, tt_output_torch, pcc=0.996, relative_rmse=0.09)
+        return mesh_device.num_program_cache_entries() - entries_before
+
+    run(height, width)
+    if pinned_rows and skip_layers > 0:
+        # The programs take the row count at run time, so a smaller image adds
+        # none, except that without a sharded prompt the ring attention builds
+        # its program per size, one for the dual-stream block and one for the
+        # single block. Only the single_blocks case runs it, to keep the
+        # all_blocks run within its timeout.
+        added = run(height * 3 // 4, width)
+        allowed = 0 if shard_prompt else 2
+        assert added == allowed, f"a second image size added {added} program cache entries, expected {allowed}"
 
 
 @pytest.mark.parametrize(
