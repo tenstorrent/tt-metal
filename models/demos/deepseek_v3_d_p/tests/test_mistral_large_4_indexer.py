@@ -9,8 +9,8 @@ Layers are run as ttMLA runs them in the model, over two chunks (the second at a
 index-key cache), and compared with ``ml4_attention`` per chunk:
 
 * the selection: top-k recall against the oracle's on rows that have more causal keys than top-k slots;
-* the scores: the device's indexer logits against the oracle's on every causal column (PCC), which also shows the
-  logits' columns are natural key positions;
+* the scores: the device's indexer logits against the oracle's on every causal column (PCC and NRMSE), which also
+  shows the logits' columns are natural key positions;
 * the layer's attention output (PCC).
 
 Layers: 0 (full, RoPE), 3 (full, NoPE), and 16 -> 17 (full, then a shared layer that reuses 16's top-k), from the
@@ -43,6 +43,7 @@ from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.blocks i
     sp_tp_rows,
     topk_rows,
 )
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import measure_accuracy
 from models.demos.deepseek_v3_d_p.tests.test_mla import (
     _DIRECT_Q_CASES,
     _ML4_FABRIC_PAYLOAD,
@@ -78,9 +79,18 @@ _ML4_STAGE_4X4 = pytest.mark.parametrize(
     indirect=True,
 )
 
-# Gates. The mutations' values on the oracle (reduced case, fp32): recall 0.71..0.86, score PCC 0.68..0.93.
-RECALL_GATE = 0.95
-SCORE_PCC_GATE = 0.98
+# Gates per case: top-k recall, the main gate, and the scores' PCC (structural) and NRMSE (precision) against the
+# oracle. The clean values are bit-identical on repeat and on both 4x4 tray halves, so each is the case's worst clean
+# chunk with only the log's rounding as margin: its error (1 - recall, 1 - PCC, NRMSE) rounded up to two significant
+# digits; the clean value is beside it. The scores' fitted gain is logged, not gated: it sits at
+# 0.971 .. 0.973 on every clean row, top-k cannot see a uniform scale, and every fault below moves PCC first. The
+# faults, on the oracle: recall 0.72 .. 0.89, score PCC 0.69 .. 0.94, score NRMSE 0.45 .. 1.42.
+SCORE_BARS = {
+    "reduced": {"pcc_threshold": 0.99949, "nrmse_threshold": 0.043},  # 0.99950, 0.04234
+    "ml4": {"pcc_threshold": 0.99968, "nrmse_threshold": 0.038},  # 0.99969, 0.03714
+}
+RECALL_GATE = {"reduced": 0.977, "ml4": 0.989}  # 0.9778, 0.9899
+# The attention output's structural gate; its precision is test_mla's SSMax/LeRoPE rows'.
 OUTPUT_PCC_GATE = 0.98
 _GATE_MESSAGE = "indexer"
 
@@ -199,10 +209,6 @@ def _top_half_misses(device, expected, rows):
     return top / missed if missed else 0.0
 
 
-def _pcc(a, b):
-    return torch.corrcoef(torch.stack([a.double().flatten(), b.double().flatten()]))[0, 1].item()
-
-
 def _chunk_rows(mesh, tensor, rows):
     """A per-chip [1, 1, rows/(sp*tp) or rows/sp, width] tensor as host [rows, width], in token order."""
     grid = [[t.reshape(t.shape[-2], t.shape[-1]).float() for t in row] for row in shard_grid(mesh, tensor, _SP_AXIS)]
@@ -211,21 +217,26 @@ def _chunk_rows(mesh, tensor, rows):
     return torch.cat([t for row in grid for t in row])
 
 
-def _check_chunk(label, positions, k, device_topk, device_logits, expected_topk, expected_scores):
-    """The device's selection and scores against the oracle's: logged, then gated (score PCC, then recall)."""
+def _check_chunk(case, label, positions, k, device_topk, device_logits, expected_topk, expected_scores):
+    """The device's selection and scores against the oracle's: logged, then gated on ``case``'s bars (the score
+    failures first)."""
     rows = _full_rows(positions, k)
     recall = _recall(device_topk, expected_topk, rows) if len(rows) else 1.0
     top_half = _top_half_misses(device_topk, expected_topk, rows) if len(rows) else 0.0
     causal = torch.isfinite(expected_scores)
     logits = device_logits[:, : expected_scores.shape[1]]
-    finite = torch.isfinite(logits[causal]).all().item()
-    score_pcc = _pcc(logits[causal], expected_scores[causal]) if finite else float("nan")
+    scores = measure_accuracy(
+        expected_scores[causal].float(), logits[causal].float(), name=f"{_GATE_MESSAGE} score", **SCORE_BARS[case]
+    )
     logger.info(
         f"{label}: top-k recall {recall:.4f} over {len(rows)} rows (misses in the oracle's top half "
-        f"{top_half:.2f}), score PCC {score_pcc:.5f} over {int(causal.sum())} causal columns"
+        f"{top_half:.2f}), score PCC {scores.pcc:.5f}, NRMSE {scores.nrmse:.5f}, gain {scores.gain:.5f} over "
+        f"{int(causal.sum())} causal columns"
     )
-    assert score_pcc >= SCORE_PCC_GATE, f"{_GATE_MESSAGE} score PCC {score_pcc:.5f} < {SCORE_PCC_GATE} ({label})"
-    assert recall >= RECALL_GATE, f"{_GATE_MESSAGE} top-k recall {recall:.4f} < {RECALL_GATE} ({label})"
+    failures = list(scores.failures)
+    if not recall >= RECALL_GATE[case]:
+        failures.append(f"{_GATE_MESSAGE} top-k recall {recall:.4f} < {RECALL_GATE[case]}")
+    assert not failures, "; ".join(failures) + f" (score gain {scores.gain:.5f}; {label})"
 
 
 def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_path=None):
@@ -349,13 +360,22 @@ def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_pat
                 device_topk = device_selection(topk_rows(mesh_device, indices, chunk, _SP_AXIS))
                 assert len(logits) == 1, f"{label}: {len(logits)} indexer scores captured, expected 1"
                 _check_chunk(
-                    label, positions, dims.index_topk, device_topk, logits.pop(), expected_topk, expected_scores
+                    case, label, positions, dims.index_topk, device_topk, logits.pop(), expected_topk, expected_scores
                 )
             else:
                 assert not logits, f"{label}: a shared layer ran an indexer"
-            output_pcc = _pcc(output, expected_output)
-            logger.info(f"{label}: attention output PCC {output_pcc:.5f} ({time.perf_counter() - t0:.1f}s)")
-            assert output_pcc >= OUTPUT_PCC_GATE, f"attention output PCC {output_pcc:.5f} ({label})"
+            result = measure_accuracy(
+                expected_output.float(),
+                output,
+                name="attention output",
+                pcc_threshold=OUTPUT_PCC_GATE,
+                nrmse_threshold=None,
+            )
+            logger.info(
+                f"{label}: attention output PCC {result.pcc:.5f}, NRMSE {result.nrmse:.5f}, gain {result.gain:.5f} "
+                f"({time.perf_counter() - t0:.1f}s)"
+            )
+            assert result.ok, "; ".join(result.failures) + f" ({label})"
         ttnn.deallocate(indices)
     ttnn.synchronize_device(mesh_device)
 

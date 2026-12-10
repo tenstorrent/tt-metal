@@ -231,16 +231,28 @@ def _m3_reference(x, sd):
 ML4_GATE_SCALE = 3.0  # (the random router's logits: std 3 - softmax weights from one-hot-like to spread)
 
 
+def _bfp4_round_trip(w: torch.Tensor) -> torch.Tensor:
+    """``w`` [out, in] with the values the block stores: its [in, out] transpose as bfloat4_b tiles (the block's
+    ``_host_sources`` and the weight cache), read back as bf16 (exact: bfp4 values are bf16 values)."""
+    t = ttnn.from_torch(w.T.contiguous(), dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT)
+    return ttnn.to_torch(t).T.to(torch.bfloat16)
+
+
 def _ml4_weights(chips):
     """Random bf16 weights; the routed experts one chip's worth repeated on every chip, as K3's (128 distinct experts of
-    3 x 6144 x 6144 would take the host ~29 GB); the router has no bias, its rows scaled so the tokens' softmax weights
-    range from nearly one-hot to spread over the picks."""
+    3 x 6144 x 6144 would take the host ~29 GB), already in the format the block stores them (bfloat4_b, round-tripped:
+    the block stores the same bits), so the reference measures the device and not the model's chosen format (the
+    exact-weight MoE differs from the stored-format one by NRMSE 0.115, .2.20 / 5nmd.4.8); the router has no bias, its
+    rows scaled so the tokens' softmax weights range from nearly one-hot to spread over the picks."""
     K = MistralLarge4Config
     g = torch.Generator().manual_seed(17)
     E, H = K.NUM_ROUTED_EXPERTS, K.EMB_SIZE
     epc = E // chips
     gate = {"weight": (torch.randn(E, H, generator=g) * (ML4_GATE_SCALE * H**-0.5)).to(torch.bfloat16)}
-    pool = _bf16_experts(epc, H, K.MOE_INTERMEDIATE_SIZE, g)
+    pool = [
+        {k: _bfp4_round_trip(v) for k, v in expert.items()}
+        for expert in _bf16_experts(epc, H, K.MOE_INTERMEDIATE_SIZE, g)
+    ]
     shared = _bf16_experts(1, H, K.MOE_INTERMEDIATE_SIZE * K.NUM_SHARED_EXPERTS, g)[0]
     return {
         "gate_weights": gate,
@@ -290,6 +302,8 @@ class BlockModel:
     weights: Callable[[int], dict]  # chips -> the state dict (seeded)
     reference: Callable[[torch.Tensor, dict], torch.Tensor]  # x [S, H], state dict -> y [S, H] fp32
     pcc: float  # the accuracy floor on random weights
+    # (random weights: measure_accuracy's NRMSE bar of the output against the reference; None: reported only)
+    nrmse: float | None = None
     layer: int = 1  # (the layer index the random-weight block is built as)
     x_scale: float = 1.0  # (the random input's scale)
     weka: bool = False  # real layers + golden activations on Weka
@@ -324,9 +338,19 @@ MODELS = {
     "kimi_k3_1": BlockModel("kimi_k3_1", KimiK31Config, _k3_weights, _k3_reference, pcc=0.965),
     "dsv41_flash": BlockModel("dsv41_flash", DeepSeekV41FlashConfig, _dsv41_weights, _dsv41_reference, pcc=0.98),
     "minimax_m3": BlockModel("minimax_m3", MiniMaxM3BlockConfig, _m3_weights, _m3_reference, pcc=0.98, layer=3),
-    # Mistral Large 4 (synthetic weights): the floor is above the 0.9875 the reference gives with the picks' softmax
-    # scores left un-renormalized (the device measures 0.9931)
-    "mistral_large_4": BlockModel("mistral_large_4", MistralLarge4Config, _ml4_weights, _ml4_reference, pcc=0.99),
+    # Mistral Large 4 (synthetic weights, routed experts as stored in bfp4): bit-identical on repeat and on both 4x4
+    # tray halves, so each bar is the worst clean row's error (1 - PCC, NRMSE) rounded up to two significant digits: PCC
+    # 0.999818, NRMSE 0.01905 (gain 0.99941, reported). The PCC floor fails the picks' softmax scores left
+    # un-renormalized (0.9875); the block's output scaled x0.97 / x1.03 keeps PCC 0.99982 and fails NRMSE (0.037 /
+    # 0.036; gain 0.968 / 1.030).
+    "mistral_large_4": BlockModel(
+        "mistral_large_4",
+        MistralLarge4Config,
+        _ml4_weights,
+        _ml4_reference,
+        pcc=0.99981,
+        nrmse=0.02,
+    ),
 }
 
 

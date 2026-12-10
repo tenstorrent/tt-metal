@@ -35,6 +35,7 @@ from loguru import logger
 
 import ttnn
 from models.common.utility_functions import is_blackhole
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import measure_accuracy
 from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import MESH_SP_AXIS, MESHES, MODELS
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 from tt_py_test_utils_common.moe_block_op_checks import (
@@ -48,7 +49,6 @@ from tt_py_test_utils_common.moe_block_op_checks import (
     perf_failure,
     traced_op_device_times,
 )
-from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 
@@ -352,9 +352,18 @@ def test_moe_block_accuracy(case, mesh_device, device_params):
     assert torch.isfinite(y).all(), f"{case.id}: non-finite outputs"
     x = run.ffn._test_x if run.want is None else None
     want = run.want[real] if run.want is not None else m.reference(x[real], run.ffn._test_sd)
-    ok, msg = comp_pcc(want.reshape(-1, H), y[real], run.pcc)
-    logger.info(f"ACCURACY {case.id}: {msg} over {int(real.sum())} real rows (floor {run.pcc})")
-    assert ok, f"{case.id}: the block vs the reference: {msg} (need {run.pcc})"
+    result = measure_accuracy(
+        want.reshape(-1, H).float(),
+        y[real].float(),
+        name=f"{case.id}: the block vs the reference:",
+        pcc_threshold=run.pcc,
+        nrmse_threshold=m.nrmse,
+    )
+    logger.info(
+        f"ACCURACY {case.id}: PCC {result.pcc:.6f}, NRMSE {result.nrmse:.5f}, gain {result.gain:.5f} over "
+        f"{int(real.sum())} real rows (PCC floor {run.pcc}, NRMSE bar {m.nrmse})"
+    )
+    assert result.ok, "\n".join(result.failures) + f" (gain {result.gain:.5f})"
 
 
 @PARAMS

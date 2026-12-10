@@ -29,6 +29,7 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_xy_device_params,
     torus_y_device_params,
 )
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import measure_accuracy
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import RUNS, check_determinism
 from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, gate
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep, measure_host
@@ -534,6 +535,22 @@ K3_CHUNKED_HOST_TARGETS_MS = {"untraced": 11.649, "traced": 10.006}
 _CHUNKED_DEVICE_PARAMS = {"l1_small_size": 1152, "trace_region_size": 16 * 1024 * 1024}
 
 
+def _gate_accuracy(pairs: dict, bars: dict) -> None:
+    """Gate each (reference, device) pair of ``pairs`` on its bar in ``bars`` (name -> measure_accuracy's PCC and NRMSE
+    thresholds) after logging every metric with the fitted gain; a bar without a measurement or a measurement without a
+    bar fails."""
+    failures = [f"{name}: no measurement" for name in bars.keys() - pairs.keys()]
+    failures += [f"{name}: no bar" for name in pairs.keys() - bars.keys()]
+    report = []
+    for name, (expected, actual) in pairs.items():
+        if name in bars:
+            result = measure_accuracy(expected.float(), actual.float(), name=name, **bars[name])
+            report.append(f"{name}: PCC {result.pcc:.6f}, NRMSE {result.nrmse:.5f}, gain {result.gain:.5f}")
+            logger.info(f"  {report[-1]}")
+            failures += result.failures
+    assert not failures, "\n".join(failures) + "\nmeasured: " + "; ".join(report)
+
+
 def _run_chunked_prefill(
     request,
     mesh_device,
@@ -555,6 +572,7 @@ def _run_chunked_prefill(
     has_indexer=None,
     check_chunk=None,
     layer_idx=0,
+    accuracy_bars=None,
 ):
     """Unified chunked-prefill scenario, decoupled from the reference.
 
@@ -562,6 +580,9 @@ def _run_chunked_prefill(
     registered variant weights; `has_indexer` is ttMLA's (None resolves it from the config); `check_chunk`
     is called as check_chunk(mla_tt, tt_h, chunk_in) before each forward, for a check on one step of it.
     `layer_idx` is the layer the device and the CPU reference build, for a config with per-layer schedules.
+    `accuracy_bars` gates the full measured output (``output``) and the KV cache's halves (``k_nope``, ``k_pe``)
+    against the reference: name -> measure_accuracy's thresholds (``pcc_threshold``, ``nrmse_threshold``),
+    for one user; the fitted gain is reported beside them. None leaves them to the 0.98 PCC gates.
 
     `sp_axis` is the mesh axis the sequence is split over; TP takes the other one. 1 is the
     4x4-stage layout, where SP's ring is mesh axis 1.
@@ -945,6 +966,8 @@ def _run_chunked_prefill(
         return
 
     # ---- per-user full-measured-region output PCC ----
+    assert accuracy_bars is None or num_users == 1, "accuracy_bars gate one user"
+    accuracy_pairs = {}
     for u in range(num_users):
         if users[u]["ref_out"] is None:
             continue
@@ -952,6 +975,8 @@ def _run_chunked_prefill(
         ref_meas = users[u]["ref_out"][prefill_len:].reshape(1, 1, -1, hidden_size)
         _, msg = assert_with_pcc(ref_meas, meas, 0.98)
         logger.info(f"  user {u} full measured output PCC: {msg}")
+        if accuracy_bars is not None:
+            accuracy_pairs["output"] = (ref_meas, meas)
 
     # ---- check the measured KV cache vs the reference. The rotation accumulates into the canonical
     #      block-cyclic layout, so blockcyclic_positions un-rotates the final cache (incl. partial
@@ -985,7 +1010,13 @@ def _run_chunked_prefill(
                 _, pe_msg = assert_with_pcc(ref_pe, dev[:, kv_lora:], 0.98)
             basis = "Meta-aligned" if trace_pe_interleave else "direct"
             logger.info(f"  user {u} KV cache PCC -- k_nope: {nope_msg}  k_pe[{basis}]: {pe_msg}")
+            if accuracy_bars is not None:
+                accuracy_pairs["k_nope"] = (ref[:, :kv_lora], dev[:, :kv_lora])
+                if ref_pe.shape[-1]:
+                    accuracy_pairs["k_pe"] = (ref_pe, dev[:, kv_lora:])
 
+    if accuracy_bars is not None:
+        _gate_accuracy(accuracy_pairs, accuracy_bars)
     logger.success(f"✓ Chunked prefill passed ({'trace' if use_trace else 'cpu'} ref, {num_users} user(s))")
 
 
@@ -1586,6 +1617,26 @@ def test_mla_single_shot_nope_and_rope_layers_share_ring_buffers(mesh_device, de
 _SSMAX_LEROPE_Q_GATE = "SSMax/LeRoPE query"
 # Worst head's relative error norm allowed, per part of the query. Clean device values are in the test's log.
 SSMAX_LEROPE_QUERY_MAX_REL_ERROR = 0.03
+# Accuracy bars per case against the CPU reference (_run_chunked_prefill's accuracy_bars): the attention output and the
+# KV cache's latent (k_nope) and rotated key (k_pe; none on the NoPE row). PCC is the structural gate and NRMSE the
+# precision gate, which the 0.98 PCC gate cannot see; the fitted gain is reported beside them, not gated. The clean
+# values are bit-identical on repeat, across heads and on both 4x4 tray halves, so each bar is the case's worst clean
+# row with only the log's rounding as margin: its error (1 - PCC, NRMSE) rounded up to two significant digits; the clean
+# value and gain are beside it. NRMSE^2 ~ (g - 1)^2 + g^2 (1 / PCC^2 - 1) on these streams (5nmd.4.8
+# clean_fault_table.md). SSMax terms from chunk-local positions (the query gate's fault) also fail the output's NRMSE:
+# 0.050 (reduced), 0.114 (ml4).
+SSMAX_LEROPE_BARS = {
+    "reduced": {  # clean worst (rope, nope, metadata rows): PCC, NRMSE; gain
+        "output": dict(pcc_threshold=0.99951, nrmse_threshold=0.032),  # 0.999515, 0.03194, 1.00573 .. 1.00719
+        "k_nope": dict(pcc_threshold=0.999938, nrmse_threshold=0.012),  # 0.999939, 0.01128, 1.00167
+        "k_pe": dict(pcc_threshold=0.999947, nrmse_threshold=0.011),  # 0.999948, 0.01082, 1.00344
+    },
+    "ml4": {
+        "output": dict(pcc_threshold=0.9986, nrmse_threshold=0.054),  # 0.998641, 0.05315, 1.00774
+        "k_nope": dict(pcc_threshold=0.999914, nrmse_threshold=0.014),  # 0.999915, 0.01364, 1.00157
+        "k_pe": dict(pcc_threshold=0.999919, nrmse_threshold=0.016),  # 0.999920, 0.01501, 1.00767
+    },
+}
 
 
 def ssmax_lerope_config_weights(case, layer_idx=0):
@@ -1700,6 +1751,15 @@ def _check_ssmax_lerope_query(mla_tt, tt_query, config, weights, hidden, positio
         ), f"{_SSMAX_LEROPE_Q_GATE} {label}: {part} part, worst head relative error {rel:.5f}"
 
 
+def _ssmax_lerope_bars(case, config, layer_idx):
+    """``case``'s bars for ``layer_idx``: a NoPE layer's cache has no rotated key to gate (its zeros are checked
+    exactly)."""
+    bars = dict(SSMAX_LEROPE_BARS[case])
+    if not config.no_rope_layers[layer_idx]:  # HF's flag: True where the layer rotates
+        del bars["k_pe"]
+    return bars
+
+
 def _run_ssmax_lerope_chunked_prefill(
     request, mesh_device, device_params, monkeypatch, case, layer_idx, check, use_metadata_tensor=False
 ):
@@ -1761,6 +1821,7 @@ def _run_ssmax_lerope_chunked_prefill(
         has_indexer=False,
         check_chunk=remember_chunk,
         layer_idx=layer_idx,
+        accuracy_bars=_ssmax_lerope_bars(case, config, layer_idx) if accuracy else None,
     )
     assert not accuracy or checked == list(range(len(iters_isl))), f"query checked for chunks {checked}"
 
