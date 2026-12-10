@@ -139,14 +139,6 @@ public:
     // ============ Build Methods ============
 
     /**
-     * Compile any ancillary kernels this router needs (e.g., tensix mux).
-     * Each router type decides what ancillary kernels it requires.
-     *
-     * @param program The program to compile kernels into
-     */
-    virtual void compile_ancillary_kernels(tt::tt_metal::Program& program) = 0;
-
-    /**
      * Create the main router kernel for this router.
      * Each router type controls its own kernel source, compile args, runtime args, etc.
      *

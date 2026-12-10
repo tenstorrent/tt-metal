@@ -136,8 +136,6 @@ def test_model_fwd():
         ttnn.FabricConfig.FABRIC_1D,
         ttnn.FabricReliabilityMode.RELAXED_INIT,
         None,
-        ttnn.FabricTensixConfig.DISABLED,
-        ttnn.FabricUDMMode.DISABLED,
         ttnn.FabricManagerMode.DEFAULT,
         create_fabric_router_config(max_payload_size=fabric_payload_size),
     )

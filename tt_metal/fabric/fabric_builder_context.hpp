@@ -10,7 +10,6 @@
 #include "erisc_datamover_builder.hpp"
 #include "tt_metal/fabric/builder/fabric_stream_assignment.hpp"
 #include "tt_metal/fabric/builder/router_channel_layouts.hpp"
-#include "tt_metal/fabric/fabric_tensix_builder.hpp"
 #include "tt_metal/fabric/channel_trimming_import.hpp"
 #include <vector>
 #include <memory>
@@ -54,7 +53,7 @@ struct IntermeshVCConfig {
     bool requires_vc1 = false;                      // True if VC1 needed for intermesh
     bool requires_vc1_full_mesh = false;            // True if VC1 needed throughout mesh (not just edges)
     bool requires_vc1_mesh_pass_through = false;    // True if VC1 must support inter-mesh pass-through
-    bool requires_vc2 = false;                      // True if VC2 needed (Blackhole + 2D + no UDM/mux)
+    bool requires_vc2 = false;                      // True if VC2 needed (Blackhole + 2D)
     bool requires_host_rdma = false;                // TT_METAL_ENABLE_FABRIC_HOST_RDMA=1 to enable
     bool vc2_forwards = false;
     // TT_METAL_FABRIC_DISABLE_INTERMESH_VC=1: inter-mesh traffic lands on VC0 and goes only N or S from the
@@ -115,7 +114,6 @@ struct IntermeshVCConfig {
  * Responsibilities:
  * - Pre-built EDM config templates
  * - Per-device build state (master router channels, initialized router counts)
- * - Tensix config (lazy init after routing tables configured)
  * - Config selection via get_fabric_router_config()
  * - Router address information
  */
@@ -134,10 +132,7 @@ public:
     const FabricContext& get_fabric_context() const { return fabric_context_; }
 
     // ============ Config Selection ============
-    // Returns the appropriate EDM config based on tensix config and direction
-    FabricEriscDatamoverConfig& get_fabric_router_config(
-        FabricTensixConfig fabric_tensix_config = FabricTensixConfig::DISABLED,
-        eth_chan_directions direction = eth_chan_directions::EAST) const;
+    FabricEriscDatamoverConfig& get_fabric_router_config() const;
 
     // ============ Max Channel Counts ============
     const std::array<std::size_t, builder_config::MAX_NUM_VCS>& get_max_sender_channels_per_vc() const {
@@ -154,12 +149,6 @@ public:
     // the kernel resolves a downstream router's register through its own table, and that lookup is
     // only correct if the maps agree.
     const StreamAssignment& get_stream_assignment(MeshId mesh_id) const;
-
-    // ============ Tensix Config ============
-    // Call after routing tables are configured. No-op unless fabric tensix is enabled.
-    void initialize_tensix_config(const FabricTensixSessionInputs& inputs);
-    FabricTensixDatamoverConfig& get_tensix_config() const;
-    bool has_tensix_config() const { return tensix_config_ != nullptr; }
 
     // ============ Per-Device Build State ============
     void set_num_fabric_initialized_routers(ChipId chip_id, size_t num_routers);
@@ -255,11 +244,6 @@ private:
 
     // Pre-built EDM config templates
     std::unique_ptr<FabricEriscDatamoverConfig> router_config_;
-    // Router config with mux extension for each direction (E, W, N, S)
-    std::array<std::unique_ptr<FabricEriscDatamoverConfig>, eth_chan_directions::COUNT> router_with_mux_config_;
-
-    // Tensix config (lazy init after routing tables configured)
-    std::unique_ptr<FabricTensixDatamoverConfig> tensix_config_;
 
     // Per-device state
     size_t num_devices_ = 0;
@@ -273,9 +257,7 @@ private:
     std::vector<internal::InterDomainPort> inter_domain_ports_;
 
     // Helper to create EDM config with given options
-    std::unique_ptr<FabricEriscDatamoverConfig> create_edm_config(
-        FabricTensixConfig fabric_tensix_config = FabricTensixConfig::DISABLED,
-        eth_chan_directions direction = eth_chan_directions::EAST) const;
+    std::unique_ptr<FabricEriscDatamoverConfig> create_edm_config() const;
 
     // Helper to compute max channel counts for this fabric instance
     void compute_max_channel_counts();

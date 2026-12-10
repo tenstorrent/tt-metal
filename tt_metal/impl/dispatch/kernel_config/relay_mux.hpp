@@ -118,7 +118,7 @@ public:
     // Throws if not found
     int GetWorkerChannelIndex(int worker_id, tt::tt_fabric::FabricMuxChannelType channel_type) const;
 
-    // Get the link index used by dispatch for coordination with fabric tensix
+    // Get the link index used by dispatch for coordination with fabric
     static uint32_t get_dispatch_link_index(
         const tt_fabric::ControlPlane& control_plane,
         bool is_galaxy_cluster,

@@ -49,7 +49,6 @@
 #include <tt-umd-workload/cluster.hpp>
 #include "tt_metal/fabric/fabric_context.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
-#include "tt_metal/fabric/fabric_tensix_builder_impl.hpp"
 #include "tt_metal/fabric/serialization/router_port_directions.hpp"
 #include <tt-metalium/experimental/fabric/physical_system_descriptor.hpp>
 #include "tt_metal/fabric/physical_system_discovery.hpp"
@@ -895,16 +894,6 @@ void ControlPlane::validate_fabric_config_compatibility() {
             std::string(enchantum::to_string(c.reliability_mode)),
             std::string(enchantum::to_string(ref.reliability_mode)));
         check("num_routing_planes", c.num_routing_planes == ref.num_routing_planes, planes_str(c), planes_str(ref));
-        check(
-            "fabric_tensix_config",
-            c.fabric_tensix_config == ref.fabric_tensix_config,
-            std::string(enchantum::to_string(c.fabric_tensix_config)),
-            std::string(enchantum::to_string(ref.fabric_tensix_config)));
-        check(
-            "fabric_udm_mode",
-            c.fabric_udm_mode == ref.fabric_udm_mode,
-            std::string(enchantum::to_string(c.fabric_udm_mode)),
-            std::string(enchantum::to_string(ref.fabric_udm_mode)));
         check(
             "fabric_manager",
             c.fabric_manager == ref.fabric_manager,
@@ -2426,86 +2415,6 @@ std::vector<chan_id_t> ControlPlane::get_active_fabric_eth_channels_in_direction
     return {};
 }
 
-void write_to_worker_or_fabric_tensix_cores(
-    const ControlPlane& control_plane,
-    const ::tt::Cluster& cluster,
-    const ::tt::tt_metal::Hal& hal,
-    const void* worker_data,
-    const void* dispatcher_data,
-    const void* tensix_extension_data,
-    size_t size,
-    tt::tt_metal::HalL1MemAddrType addr_type,
-    ChipId physical_chip_id) {
-    TT_FATAL(
-        size == hal.get_dev_size(tt_metal::HalProgrammableCoreType::TENSIX, addr_type),
-        "ControlPlane: Tensix core data size mismatch expected {} but got {}",
-        size,
-        hal.get_dev_size(tt_metal::HalProgrammableCoreType::TENSIX, addr_type));
-
-    const auto& soc_desc = cluster.get_soc_desc(physical_chip_id);
-    const std::vector<tt::umd::CoreCoord>& all_tensix_cores =
-        soc_desc.get_cores(CoreType::TENSIX, CoordSystem::TRANSLATED);
-
-    // Check if tensix config is enabled
-    bool tensix_config_enabled =
-        control_plane.get_fabric_tensix_config() != tt::tt_fabric::FabricTensixConfig::DISABLED;
-
-    // Get pre-computed translated fabric mux cores from tensix config
-    std::unordered_set<tt::tt_metal::CoreCoord> fabric_mux_cores_translated;
-    std::unordered_set<tt::tt_metal::CoreCoord> dispatch_mux_cores_translated;
-    if (tensix_config_enabled) {
-        const auto& fabric_context = control_plane.get_fabric_context();
-        const auto& tensix_config = fabric_context.get_builder_context().get_tensix_config();
-        fabric_mux_cores_translated = tensix_config.get_translated_fabric_mux_cores();
-        dispatch_mux_cores_translated = tensix_config.get_translated_dispatch_mux_cores();
-    }
-
-    enum class CoreType { Worker, FabricTensixExtension, DispatcherMux };
-
-    auto get_core_type = [&](const tt::tt_metal::CoreCoord& core_coord) -> CoreType {
-        if (fabric_mux_cores_translated.contains(core_coord)) {
-            return CoreType::FabricTensixExtension;
-        }
-        if (dispatch_mux_cores_translated.contains(core_coord)) {
-            return CoreType::DispatcherMux;
-        }
-        return CoreType::Worker;
-    };
-
-    auto core_type_to_string = [](CoreType c) {
-        switch (c) {
-            case CoreType::Worker: return "Worker";
-            case CoreType::FabricTensixExtension: return "FabricTensixExtension";
-            case CoreType::DispatcherMux: return "DispatcherMux";
-            default: return "Unknown";
-        }
-    };
-    auto select_data = [&](CoreType core_type) -> const void* {
-        if (tensix_config_enabled) {
-            switch (core_type) {
-                case CoreType::FabricTensixExtension: return worker_data;
-                case CoreType::DispatcherMux: return dispatcher_data;
-                case CoreType::Worker: return tensix_extension_data;
-                default: TT_THROW("unknown core type: {}", core_type_to_string(core_type));
-            }
-        } else {
-            return worker_data;
-        }
-    };
-
-    for (const auto& tensix_core : all_tensix_cores) {
-        tt::tt_metal::CoreCoord core_coord(tensix_core.x, tensix_core.y);
-        CoreType core_type = get_core_type(core_coord);
-        const void* data_to_write = select_data(core_type);
-
-        cluster.write_core(
-            data_to_write,
-            size,
-            tt_cxy_pair(physical_chip_id, core_coord),
-            hal.get_dev_addr(tt_metal::HalProgrammableCoreType::TENSIX, addr_type));
-    }
-}
-
 static void write_to_all_cores(
     const ControlPlane& control_plane,
     const ::tt::Cluster& cluster,
@@ -2875,8 +2784,6 @@ void ControlPlane::write_fabric_connections_to_tensix_cores(MeshId mesh_id, Chip
     auto physical_chip_id = this->logical_mesh_chip_id_to_physical_chip_id_mapping_.at(src_fabric_node_id);
 
     tt::tt_fabric::tensix_fabric_connections_l1_info_t fabric_worker_connections = {};
-    tt::tt_fabric::tensix_fabric_connections_l1_info_t fabric_dispatcher_connections = {};
-    tt::tt_fabric::tensix_fabric_connections_l1_info_t fabric_tensix_connections = {};
 
     // Get all physically connected ethernet channels directly from the cluster
     const auto& cluster = this->cluster_.get();
@@ -2897,52 +2804,26 @@ void ControlPlane::write_fabric_connections_to_tensix_cores(MeshId mesh_id, Chip
                 break;
             }
 
-            // Populate connection info for regular fabric connections (for tensix mux cores)
             auto& worker_connection_info = fabric_worker_connections.read_only[eth_channel_id];
             worker_connection_info.edm_direction = router_direction;
-
-            // Populate connection info for dispatcher fabric connections
-            auto& dispatcher_connection_info = fabric_dispatcher_connections.read_only[eth_channel_id];
-            dispatcher_connection_info.edm_direction = router_direction;
-
-            // Populate connection info for tensix mux connections (for normal worker cores)
-            auto& tensix_connection_info = fabric_tensix_connections.read_only[eth_channel_id];
-            tensix_connection_info.edm_direction = router_direction;
-
-            // Use helper function to populate both connection types
-            this->populate_fabric_connection_info(
-                worker_connection_info,
-                dispatcher_connection_info,
-                tensix_connection_info,
-                physical_chip_id,
-                eth_channel_id);
+            this->populate_fabric_connection_info(worker_connection_info, physical_chip_id, eth_channel_id);
 
             // Mark this connection as valid for fabric communication
             fabric_worker_connections.valid_connections_mask |= (1u << eth_channel_id);
-            fabric_dispatcher_connections.valid_connections_mask |= (1u << eth_channel_id);
-            fabric_tensix_connections.valid_connections_mask |= (1u << eth_channel_id);
             num_eth_endpoint++;
         }
     }
 
-    const auto& fabric_tensix_config = this->get_fabric_tensix_config();
-    if (fabric_tensix_config == tt::tt_fabric::FabricTensixConfig::UDM) {
-        // UDM mode: use per-worker connections
-        this->write_udm_fabric_connections_to_tensix_cores(
-            physical_chip_id, fabric_worker_connections, fabric_dispatcher_connections);
-    } else {
-        // Non UDM mode: same connection info for all workers
-        write_to_worker_or_fabric_tensix_cores(
-            *this,
-            this->cluster_,
-            this->hal_,
-            &fabric_worker_connections,      // worker_data - goes to mux cores
-            &fabric_dispatcher_connections,  // dispatcher_data - goes to dispatcher cores
-            &fabric_tensix_connections,      // tensix_extension_data - goes to worker cores
-            sizeof(tt::tt_fabric::tensix_fabric_connections_l1_info_t),
-            tt::tt_metal::HalL1MemAddrType::TENSIX_FABRIC_CONNECTIONS,
-            physical_chip_id);
-    }
+    // Every Tensix core (workers and dispatchers alike) gets the same connection info
+    write_to_all_cores(
+        *this,
+        this->cluster_,
+        this->hal_,
+        &fabric_worker_connections,
+        sizeof(tt::tt_fabric::tensix_fabric_connections_l1_info_t),
+        tt::tt_metal::HalL1MemAddrType::TENSIX_FABRIC_CONNECTIONS,
+        physical_chip_id,
+        tt::tt_metal::HalProgrammableCoreType::TENSIX);
 }
 
 std::vector<chan_id_t> ControlPlane::get_active_fabric_eth_routing_planes_in_direction(
@@ -3447,31 +3328,8 @@ void fill_connection_info_fields(
     connection_info.worker_free_slots_stream_id = worker_free_slots_stream_id;
 }
 
-// Helper function to fill tensix connection info with tensix-specific configuration
-void fill_tensix_connection_info_fields(
-    tt::tt_fabric::fabric_connection_info_t& connection_info,
-    const tt::tt_metal::CoreCoord& mux_core_virtual,
-    const tt::tt_fabric::FabricTensixDatamoverConfig& tensix_config,
-    uint32_t sender_channel,
-    tt::tt_fabric::FabricTensixCoreType core_id) {
-    connection_info.edm_noc_x = static_cast<uint8_t>(mux_core_virtual.x);
-    connection_info.edm_noc_y = static_cast<uint8_t>(mux_core_virtual.y);
-    connection_info.edm_buffer_base_addr = tensix_config.get_channels_base_address(core_id, sender_channel);
-    connection_info.num_buffers_per_channel = tensix_config.get_num_buffers_per_channel();
-    connection_info.buffer_size_bytes = tensix_config.get_buffer_size_bytes_full_size_channel();
-    connection_info.edm_connection_handshake_addr =
-        tensix_config.get_connection_semaphore_address(sender_channel, core_id);
-    connection_info.edm_worker_location_info_addr =
-        tensix_config.get_worker_conn_info_base_address(sender_channel, core_id);
-    connection_info.buffer_index_semaphore_id =
-        tensix_config.get_buffer_index_semaphore_address(sender_channel, core_id);
-    connection_info.worker_free_slots_stream_id = tensix_config.get_channel_credits_stream_id(sender_channel, core_id);
-}
-
 void ControlPlane::populate_fabric_connection_info(
     tt::tt_fabric::fabric_connection_info_t& worker_connection_info,
-    tt::tt_fabric::fabric_connection_info_t& dispatcher_connection_info,
-    tt::tt_fabric::fabric_connection_info_t& tensix_connection_info,
     ChipId physical_chip_id,
     chan_id_t eth_channel_id) const {
     constexpr uint16_t WORKER_FREE_SLOTS_STREAM_ID =
@@ -3482,42 +3340,12 @@ void ControlPlane::populate_fabric_connection_info(
     // Sender channel 0 is always for local worker in the new design
     const auto sender_channel = 0;
 
-    const auto& fabric_tensix_config = this->get_fabric_tensix_config();
-    // Always populate fabric router config for normal workers
-    const auto& edm_config = builder_context.get_fabric_router_config(
-        fabric_tensix_config, static_cast<eth_chan_directions>(sender_channel));
+    const auto& edm_config = builder_context.get_fabric_router_config();
     tt::tt_metal::CoreCoord fabric_router_virtual_core =
         cluster.get_virtual_eth_core_from_channel(physical_chip_id, eth_channel_id);
 
     fill_connection_info_fields(
         worker_connection_info, fabric_router_virtual_core, edm_config, sender_channel, WORKER_FREE_SLOTS_STREAM_ID);
-
-    // Check if fabric tensix config is enabled, if so populate different configs for dispatcher and tensix
-    if (fabric_tensix_config != tt::tt_fabric::FabricTensixConfig::DISABLED) {
-        // dispatcher uses different fabric router, which still has the default buffer size.
-        const auto& default_edm_config = builder_context.get_fabric_router_config();
-        fill_connection_info_fields(
-            dispatcher_connection_info,
-            fabric_router_virtual_core,
-            default_edm_config,
-            sender_channel,
-            WORKER_FREE_SLOTS_STREAM_ID);
-
-        const auto& tensix_config = builder_context.get_tensix_config();
-        tt::tt_metal::CoreCoord mux_core_logical = tensix_config.get_core_for_channel(physical_chip_id, eth_channel_id);
-        tt::tt_metal::CoreCoord mux_core_virtual = cluster.get_virtual_coordinate_from_logical_coordinates(
-            physical_chip_id, mux_core_logical, CoreType::WORKER);
-        // Get the RISC ID that handles this ethernet channel
-        auto core_id = tensix_config.get_core_id_for_channel(physical_chip_id, eth_channel_id);
-        // In UDM mode, get the first channel for worker connection for now.
-        // TODO: have a vector of worker channels based on the current core and connected eth_channel_id
-        uint32_t tensix_sender_channel = sender_channel;
-
-        fill_tensix_connection_info_fields(
-            tensix_connection_info, mux_core_virtual, tensix_config, tensix_sender_channel, core_id);
-    } else {
-        dispatcher_connection_info = worker_connection_info;
-    }
 }
 
 tt::tt_fabric::fabric_connection_info_t ControlPlane::get_router_connection_info(
@@ -3577,76 +3405,6 @@ tt::tt_fabric::fabric_connection_info_t ControlPlane::get_host_rdma_connection_i
     auto info = get_router_connection_info(fabric_node_id, eth_chan, sender_channel);
     info.edm_direction = static_cast<uint8_t>(this->get_eth_chan_direction(fabric_node_id, eth_chan));
     return info;
-}
-
-// UDM-specific: write per-worker connection info to each worker core's L1
-void ControlPlane::write_udm_fabric_connections_to_tensix_cores(
-    ChipId physical_chip_id,
-    const tt::tt_fabric::tensix_fabric_connections_l1_info_t& fabric_mux_connections,
-    const tt::tt_fabric::tensix_fabric_connections_l1_info_t& fabric_dispatcher_connections) const {
-    const auto& cluster = this->cluster_.get();
-    const auto& fabric_context = this->get_fabric_context();
-    const auto& tensix_config = fabric_context.get_builder_context().get_tensix_config();
-
-    // Get mux and dispatcher cores
-    std::unordered_set<tt::tt_metal::CoreCoord> fabric_mux_cores_translated =
-        tensix_config.get_translated_fabric_mux_cores();
-    std::unordered_set<tt::tt_metal::CoreCoord> dispatch_mux_cores_translated =
-        tensix_config.get_translated_dispatch_mux_cores();
-
-    const auto& soc_desc = this->cluster_.get().get_soc_desc(physical_chip_id);
-    const std::vector<tt::umd::CoreCoord>& all_tensix_cores =
-        soc_desc.get_cores(CoreType::TENSIX, CoordSystem::TRANSLATED);
-
-    // Build per-worker connection info and write to each worker core
-    for (const auto& tensix_core : all_tensix_cores) {
-        tt::tt_metal::CoreCoord core_coord(tensix_core.x, tensix_core.y);
-
-        // Determine core type
-        const void* data_to_write = nullptr;
-        if (fabric_mux_cores_translated.contains(core_coord)) {
-            // Mux core: write fabric_mux_connections (passed in from caller)
-            data_to_write = &fabric_mux_connections;
-        } else if (dispatch_mux_cores_translated.contains(core_coord)) {
-            // Dispatcher core: write fabric_dispatcher_connections (passed in from caller)
-            data_to_write = &fabric_dispatcher_connections;
-        } else {
-            // Worker core: build per-worker connection info
-            tt::tt_fabric::tensix_fabric_connections_l1_info_t worker_connections = {};
-
-            // Get worker assignment info (tensix core + channel index) with a single lookup
-            auto tensix_info = tensix_config.get_worker_tensix_info(physical_chip_id, core_coord);
-
-            // Populate worker-specific tensix mux connection for ALL eth channel indices
-            for (auto& connection_info : worker_connections.read_only) {
-                fill_tensix_connection_info_fields(
-                    connection_info,
-                    tensix_info.tensix_core,
-                    tensix_config,
-                    tensix_info.channel_index,
-                    FabricTensixCoreType::MUX);
-            }
-
-            data_to_write = &worker_connections;
-        }
-
-        // Write to L1
-        cluster.write_core(
-            data_to_write,
-            sizeof(tt::tt_fabric::tensix_fabric_connections_l1_info_t),
-            tt_cxy_pair(physical_chip_id, core_coord),
-            this->hal_.get().get_dev_addr(
-                tt_metal::HalProgrammableCoreType::TENSIX, tt::tt_metal::HalL1MemAddrType::TENSIX_FABRIC_CONNECTIONS));
-
-        // Initialize fabric connection sync region (lock=0, initialized=0, connection_storage zeroed)
-        tt::tt_fabric::fabric_connection_sync_t sync_init = {};
-        cluster.write_core(
-            &sync_init,
-            sizeof(sync_init),
-            tt_cxy_pair(physical_chip_id, core_coord),
-            this->hal_.get().get_dev_addr(
-                tt_metal::HalProgrammableCoreType::TENSIX, tt::tt_metal::HalL1MemAddrType::FABRIC_CONNECTION_LOCK));
-    }
 }
 
 void ControlPlane::collect_and_merge_router_port_directions_from_all_hosts() {

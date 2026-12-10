@@ -17,22 +17,6 @@ Tests:
     patterns:
       - type: neighbor_exchange
 
-  - name: "PairwiseValidation_Mesh_FlowControl"
-    enable_flow_control: true
-    fabric_setup:
-      topology: Mesh
-      fabric_tensix_config: Mux
-      num_links: 2
-
-    defaults:
-      ftype: unicast
-      ntype: unicast_write
-      size: 4096
-      num_packets: 1000
-
-    patterns:
-      - type: neighbor_exchange
-
   # Heavy all-to-all traffic that runs long enough for the progress monitor
   # to poll mid-flight. Use with aggressive hang detection thresholds to
   # exercise report generation:

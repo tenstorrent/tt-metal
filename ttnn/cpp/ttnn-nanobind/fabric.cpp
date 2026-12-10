@@ -100,26 +100,6 @@ void bind_fabric_api(nb::module_& mod) {
         .value("RELAXED_INIT", tt::tt_fabric::FabricReliabilityMode::RELAXED_SYSTEM_HEALTH_SETUP_MODE)
         .value("DYNAMIC_RECONFIG", tt::tt_fabric::FabricReliabilityMode::DYNAMIC_RECONFIGURATION_SETUP_MODE);
 
-    // custom mapping here for interface stability
-    nb::enum_<tt::tt_fabric::FabricTensixConfig>(mod, "FabricTensixConfig", R"(
-        Specifies the fabric tensix configuration mode for mux functionality. Enabling a FabricTensixConfig will result in fabric permanently reserving additional worker cores for the duration of the workload.
-        Values:
-            DISABLED: Fabric tensix mux functionality is disabled (default).
-            MUX: Enable fabric tensix mux mode for worker → mux → fabric router routing.
-        )")
-        .value("DISABLED", tt::tt_fabric::FabricTensixConfig::DISABLED)
-        .value("MUX", tt::tt_fabric::FabricTensixConfig::MUX);
-
-    // custom mapping here for interface stability
-    nb::enum_<tt::tt_fabric::FabricUDMMode>(mod, "FabricUDMMode", R"(
-        Specifies the Unified Datamovement mode for configuring fabric with different parameters.
-        Values:
-            DISABLED: UDM mode is disabled (default).
-            ENABLED: UDM mode is enabled.
-        )")
-        .value("DISABLED", tt::tt_fabric::FabricUDMMode::DISABLED)
-        .value("ENABLED", tt::tt_fabric::FabricUDMMode::ENABLED);
-
     nb::enum_<tt::tt_fabric::FabricManagerMode>(mod, "FabricManagerMode", R"(
         Specifies the fabric manager mode configuration.
         Values:
@@ -150,8 +130,6 @@ void bind_fabric_api(nb::module_& mod) {
         nb::arg("config"),
         nb::arg("reliability_mode") = nb::cast(tt::tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE),
         nb::arg("num_planes") = nb::none(),
-        nb::arg("fabric_tensix_config") = nb::cast(tt::tt_fabric::FabricTensixConfig::DISABLED),
-        nb::arg("fabric_udm_mode") = nb::cast(tt::tt_fabric::FabricUDMMode::DISABLED),
         nb::arg("fabric_manager_mode") = nb::cast(tt::tt_fabric::FabricManagerMode::DEFAULT),
         nb::arg("router_config") = nb::cast(tt::tt_fabric::FabricRouterConfig{}));
 

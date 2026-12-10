@@ -244,7 +244,6 @@ struct ChannelTrimmingSettings {
 
 struct TestFabricSetup {
     tt::tt_fabric::Topology topology{0};
-    std::optional<tt_fabric::FabricTensixConfig> fabric_tensix_config;
     std::optional<tt_fabric::FabricReliabilityMode> fabric_reliability_mode;
     uint32_t num_links{};
     bool num_links_max = false;               // When true, resolve num_links to the platform max at build time

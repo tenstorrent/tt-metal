@@ -47,7 +47,7 @@ void append_fabric_vc2_connection_rt_args(
         builder_context.requires_vc2(),
         "VC2 connection requested but VC2 is not enabled. "
         "VC2 requires: 2D fabric topology (Mesh/Torus), multi-mesh configuration, Blackhole architecture, "
-        "no UDM/mux extension mode, and TT_METAL_ENABLE_FABRIC_VC2 runtime option. "
+        "and TT_METAL_ENABLE_FABRIC_VC2 runtime option. "
         "Current topology may not meet these conditions.");
     TT_FATAL(
         !builder_context.get_intermesh_vc_config().vc2_forwards,

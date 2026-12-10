@@ -126,7 +126,7 @@ struct RealtimeProfilerEligibility {
 
 // Consolidated eligibility check; logs the disable reason. Evaluates against the device's owning context_id (not bare
 // instance()) so a mock device isn't falsely enabled via the silicon DEFAULT_CONTEXT_ID fallback (#38445/#39849).
-// Checks: not mock/emulated, MMIO-capable, IOMMU if 64-bit PCIe, fabric tensix datamover off, a tensix reserved and
+// Checks: not mock/emulated, MMIO-capable, IOMMU if 64-bit PCIe, a tensix reserved and
 // in-grid, kernels not nullified, L1 bank fits the layout.
 RealtimeProfilerEligibility evaluate_realtime_profiler_eligibility(IDevice* device, ContextId context_id) {
     auto device_id = device->id();
@@ -182,21 +182,6 @@ RealtimeProfilerEligibility evaluate_realtime_profiler_eligibility(IDevice* devi
             "IOMMU is currently disabled and no hugepage fallback is available. Enable IOMMU "
             "(or run on a system that has it) to re-enable RT profiler.",
             device_id);
-        return {};
-    }
-
-    const auto fabric_tensix_config = metal.get_fabric_tensix_config();
-    if (fabric_tensix_config != tt_fabric::FabricTensixConfig::DISABLED) {
-        log_debug(
-            tt::LogMetal,
-            "Real-time profiler disabled on device {}: fabric tensix datamover is enabled "
-            "(FabricTensixConfig={}, FabricUDMMode={}), and fabric_mux_core() will drain the "
-            "remaining dispatch-pool cores at fabric-init time. Reserving a tensix for the RT "
-            "profiler on top of that tips the pool into exhaustion on small-pool chips. "
-            "Disable the fabric tensix datamover to re-enable RT profiler.",
-            device_id,
-            enchantum::to_string(fabric_tensix_config),
-            enchantum::to_string(metal.get_fabric_udm_mode()));
         return {};
     }
 

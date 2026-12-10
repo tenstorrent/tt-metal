@@ -86,8 +86,6 @@ def _open_ring4_ccl(trace_region_size: int = 0):
         ttnn.FabricConfig.FABRIC_2D,
         ttnn.FabricReliabilityMode.STRICT_INIT,
         None,
-        ttnn.FabricTensixConfig.DISABLED,
-        ttnn.FabricUDMMode.DISABLED,
         ttnn.FabricManagerMode.DEFAULT,
     )
     parent = None

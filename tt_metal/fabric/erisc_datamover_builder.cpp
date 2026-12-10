@@ -95,21 +95,15 @@ namespace {
 void validate_router_config(tt::ARCH arch, const std::unordered_map<std::string, uint32_t>& named_args) {
     const auto arg = [&](const char* name) { return named_args.at(name); };
     const bool is_2d = arg("IS_2D_FABRIC") != 0;
-    const bool udm_mode = arg("UDM_MODE") != 0;
-    const bool tensix_mux_mode = arg("FABRIC_TENSIX_EXTENSION_MUX_MODE") != 0 && !udm_mode;
-    const bool has_vc1 = arg("ACTUAL_VC1_SENDER_CHANNELS") > 0;
     const uint32_t vc2_sender_channels = arg("ACTUAL_VC2_SENDER_CHANNELS");
     const uint32_t num_active_eriscs = arg("NUM_ACTIVE_ERISCS");
     const bool deadlock_avoidance = arg("ENABLE_DEADLOCK_AVOIDANCE") != 0;
-    const uint32_t local_tensix_connections = arg("NUM_DS_OR_LOCAL_TENSIX_CONNECTIONS");
 
     TT_FATAL(
         arch == tt::ARCH::BLACKHOLE || arch == tt::ARCH::WORMHOLE_B0,
         "the router supports Blackhole and Wormhole only");
     TT_FATAL(arch != tt::ARCH::WORMHOLE_B0 || num_active_eriscs == 1, "the router runs on one ERISC on Wormhole");
-    // VC1 traffic would go router to router around the muxes, but the host gives VC1's sender channels no slots there.
-    TT_FATAL(!(tensix_mux_mode && has_vc1), "VC1 with the Tensix mux extension is not supported");
-    // VC2 as FabricBuilderConfig builds it (Blackhole 2D, not UDM or the mux), with or without VC1: one worker channel
+    // VC2 as FabricBuilderConfig builds it (Blackhole 2D), with or without VC1: one worker channel
     // into a receiver channel of its own that only delivers (neighbour exchange), counter credits.
     const bool vc2_forwards = named_args.contains("VC2_DOWNSTREAM_EDM_SIZE");
     TT_FATAL(
@@ -117,29 +111,19 @@ void validate_router_config(tt::ARCH arch, const std::unordered_map<std::string,
             (is_2d && arg("VC2_USES_COUNTER_CREDITS") != 0 &&
              (vc2_forwards || (vc2_sender_channels == 1 && arg("DISABLE_RX_CH2_FORWARDING") != 0))),
         "VC2 is supported as neighbour exchange on 2D routers, or forwarding on inter-domain fabrics");
-    TT_FATAL(!vc2_forwards || (!udm_mode && !tensix_mux_mode), "VC2 forwards on fabrics without UDM or the mux");
     TT_FATAL(arg("ENABLE_FIRST_LEVEL_ACK_VC2") == 0, "first-level acks on VC2 are not supported");
     TT_FATAL(arg("VC2_CROSSOVER_TO_VC1") == 0, "VC2's crossover onto VC1 is not supported");
-    // UDM as connect_to_local_tensix_builder builds it: one ERISC, 2D meshes, one local Tensix connection (the relay).
-    TT_FATAL(
-        !udm_mode || (num_active_eriscs == 1 && is_2d && !has_vc1 && !deadlock_avoidance && !tensix_mux_mode &&
-                      local_tensix_connections == 1),
-        "UDM is supported on one-ERISC 2D meshes with one relay");
     // The speedy path as ENABLE_SPEEDY_VC0 selects it: no bubble flow control or first-level acks on VC0, VC0's
     // receiver forwarding off.
     TT_FATAL(
-        arg("ENABLE_SPEEDY_VC0") == 0 || (!deadlock_avoidance && arg("ENABLE_FIRST_LEVEL_ACK_VC0") == 0 &&
-                                         arg("DISABLE_RX_CH0_FORWARDING") != 0 && !udm_mode),
+        arg("ENABLE_SPEEDY_VC0") == 0 ||
+            (!deadlock_avoidance && arg("ENABLE_FIRST_LEVEL_ACK_VC0") == 0 && arg("DISABLE_RX_CH0_FORWARDING") != 0),
         "the speedy path needs VC0 without bubble flow control, first-level acks or receiver forwarding");
     TT_FATAL(arg("ENABLE_RISC_CPU_DATA_CACHE") == 0, "the CPU data cache is not supported");
     TT_FATAL(arg("ETH_TXQ_SPIN_WAIT_SEND_NEXT_DATA") == 0, "the TX queue's spin-wait send is not supported");
     TT_FATAL(
         arg("PERF_TELEMETRY_MODE") == 0 || arg("PERF_TELEMETRY_MODE") == 1,
         "the perf recorder supports low-resolution bandwidth only");
-    TT_FATAL(!tensix_mux_mode || num_active_eriscs == 1, "Tensix mux mode is supported on one ERISC");
-    TT_FATAL(
-        local_tensix_connections == 0 || tensix_mux_mode || udm_mode,
-        "local Tensix connections are supported in mux mode and UDM only");
 }
 
 // No two credit or bookkeeping regions of a router may overlap, nor the far receivers it writes into, nor two roles
@@ -189,7 +173,6 @@ void validate_router_resources(
           "TERMINATION_SIGNAL_ADDR",
           "EDM_LOCAL_SYNC_PTR_ADDR",
           "EDM_STATUS_PTR_ADDR",
-          "EDM_LOCAL_TENSIX_SYNC_PTR_ADDR",
           "NOTIFY_WORKER_OF_READ_COUNTER_UPDATE_SRC_ADDR"}) {
         if (const auto it = named_args.find(name); it != named_args.end() && it->second != 0) {
             local.push_back({name, it->second, it->second + FabricEriscDatamoverConfig::field_size});
@@ -237,8 +220,7 @@ void validate_router_resources(
 }
 
 // Returns true when fabric 2-ERISC should be considered enabled for builders.
-// This is disabled for Wormhole and enabled for Blackhole when 2-eriscs can be dispatched to
-// and if we are not building with the tensix mux extension (due to stack size issue).
+// This is disabled for Wormhole and enabled for Blackhole when 2-eriscs can be dispatched to.
 bool is_fabric_two_erisc_enabled(const FabricContext& fabric_context) {
     // Force-disable if the override is present
     bool force_disable_2_erisc = fabric_context.get_rtoptions().get_disable_fabric_2_erisc_mode();
@@ -251,15 +233,12 @@ bool is_fabric_two_erisc_enabled(const FabricContext& fabric_context) {
     // by default, enable only single erisc mode for future architectures as well to simplify bringup
     bool arch_bh = hal.get_arch() == tt::ARCH::BLACKHOLE;
 
-    // out of stack size issue on the erisc, to be investigated
-    bool tensix_extensions_enabled = fabric_context.is_tensix_enabled();
-
     bool single_erisc_dispatch = hal.get_num_risc_processors(tt::tt_metal::HalProgrammableCoreType::ACTIVE_ETH) < 2;
 
     // 2d dynamic fabric doesn't properly support 2-erisc yet but is being deprecated anyways so we
     // simply disable 2-erisc on it for now.
     // Issue [#32419](https://github.com/tenstorrent/tt-metal/issues/32419)
-    return arch_bh && !tensix_extensions_enabled && !single_erisc_dispatch;
+    return arch_bh && !single_erisc_dispatch;
 }
 
 void configure_risc_settings(
@@ -517,14 +496,12 @@ FabricEriscDatamoverConfig::FabricEriscDatamoverConfig(const FabricContext& fabr
         buffer_address += field_size;
     }
 
-    // ----------- Local Tensix Relay Connection (UDM mode only)
-    // Dedicated connection buffer index for the local tensix relay interface
-    this->tensix_relay_connection_buffer_index_id = buffer_address;
+    // ----------- Inter-domain relay connection: the teardown word of a relaying inter-domain router's connection
+    this->inter_domain_relay_teardown_word_address = buffer_address;
     buffer_address += field_size;
 
-    // Issue: https://github.com/tenstorrent/tt-metal/issues/29249. Move it back to after edm_local_sync_address once
-    // the hang is root caused for multiprocess test.
-    this->edm_local_tensix_sync_address = buffer_address;
+    // Reserved: this word held the removed Tensix extension's sync pointer. Kept so the L1 layout after it is
+    // unchanged (issue #29249: moving words in this region exposed a multiprocess hang that is not root-caused).
     buffer_address += field_size;
 
     // location for temporarily store the src address when performing inline writes to L1 with spoof
@@ -844,7 +821,6 @@ FabricEriscDatamoverBuilder::FabricEriscDatamoverBuilder(
     eth_chan_directions direction,
     std::vector<bool>&& sender_channel_injection_flags,
     bool build_in_worker_connection_mode,
-    bool has_tensix_extension,
     std::optional<std::array<std::size_t, builder_config::MAX_NUM_VCS>> actual_sender_channels_per_vc,
     std::optional<std::array<std::size_t, builder_config::MAX_NUM_VCS>> actual_receiver_channels_per_vc,
     std::optional<ChannelTrimmingOverrides> channel_trimming_overrides,
@@ -864,7 +840,6 @@ FabricEriscDatamoverBuilder::FabricEriscDatamoverBuilder(
     local_sender_channels_connection_info_addr(config.sender_channels_worker_conn_info_base_address),
     termination_signal_ptr(config.termination_signal_address),
     edm_local_sync_ptr(config.edm_local_sync_address),
-    edm_local_tensix_sync_ptr(config.edm_local_tensix_sync_address),
     edm_status_ptr(config.edm_status_address),
 
     // this is the receiver channel's local sem for flow controlling with downstream fabric sender
@@ -878,7 +853,6 @@ FabricEriscDatamoverBuilder::FabricEriscDatamoverBuilder(
     actual_receiver_channels_per_vc_(actual_receiver_channels_per_vc),
     vc0_trim_fast_path_info_(vc0_trim_fast_path_info),
     build_in_worker_connection_mode(build_in_worker_connection_mode),
-    has_tensix_extension(has_tensix_extension),
     // First level ack is enabled to support bubble flow control
     enable_first_level_ack(
         config.topology == tt::tt_fabric::Topology::Ring || config.topology == tt::tt_fabric::Topology::Torus) {
@@ -896,62 +870,43 @@ FabricEriscDatamoverBuilder::FabricEriscDatamoverBuilder(
     const auto& receiver_counts =
         actual_receiver_channels_per_vc.value_or(this->config.num_used_receiver_channels_per_vc);
 
-    bool is_mux_mode =
-        has_tensix_extension && (fabric_context.get_fabric_tensix_config() == tt::tt_fabric::FabricTensixConfig::MUX);
-
     size_t num_riscv_cores = this->config.risc_configs.size();
     for (size_t risc_id = 0; risc_id < num_riscv_cores; ++risc_id) {
         this->is_sender_channel_serviced_[risc_id].fill(false);
         this->is_receiver_channel_serviced_[risc_id].fill(false);
 
-        if (is_mux_mode) {
-            // MUX mode: Only worker channel serviced for senders
-            uint32_t worker_channel = get_worker_connected_sender_channel();
-            this->is_sender_channel_serviced_[risc_id][worker_channel] = true;
+        // Enable channels based on per-VC counts AND this RISC's responsibility
+        bool services_senders =
+            should_risc_service_sender_channels(this->config.arch, this->config.num_riscv_cores, risc_id);
+        bool services_receivers =
+            should_risc_service_receiver_channels(this->config.arch, this->config.num_riscv_cores, risc_id);
 
-            // All receiver channels serviced in MUX mode
+        if (services_senders && graph_inputs != nullptr) {
+            for (size_t i = 0; i < graph_inputs->serviced.size(); ++i) {
+                this->is_sender_channel_serviced_[risc_id][i] = graph_inputs->serviced[i];
+            }
+        } else if (services_senders) {
+            size_t sender_offset = 0;
+            for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
+                size_t num_channels = sender_counts[vc];
+                for (size_t i = 0; i < num_channels; ++i) {
+                    this->is_sender_channel_serviced_[risc_id][sender_offset + i] = true;
+                }
+                sender_offset += num_channels;
+            }
+        }
+
+        if (services_receivers) {
+            // an inter-domain router's peer sends only into its VC2 receiver: its VC0 receiver stays idle
+            const bool inter_domain_router = graph_inputs != nullptr && graph_inputs->inter_domain;
             size_t receiver_offset = 0;
             for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
                 size_t num_channels = receiver_counts[vc];
                 for (size_t i = 0; i < num_channels; ++i) {
-                    this->is_receiver_channel_serviced_[risc_id][receiver_offset + i] = true;
+                    this->is_receiver_channel_serviced_[risc_id][receiver_offset + i] =
+                        !(inter_domain_router && vc == 0);
                 }
                 receiver_offset += num_channels;
-            }
-        } else {
-            // Normal mode: Enable channels based on per-VC counts AND this RISC's responsibility
-            bool services_senders =
-                should_risc_service_sender_channels(this->config.arch, this->config.num_riscv_cores, risc_id);
-            bool services_receivers =
-                should_risc_service_receiver_channels(this->config.arch, this->config.num_riscv_cores, risc_id);
-
-            if (services_senders && graph_inputs != nullptr) {
-                for (size_t i = 0; i < graph_inputs->serviced.size(); ++i) {
-                    this->is_sender_channel_serviced_[risc_id][i] = graph_inputs->serviced[i];
-                }
-            } else if (services_senders) {
-                size_t sender_offset = 0;
-                for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
-                    size_t num_channels = sender_counts[vc];
-                    for (size_t i = 0; i < num_channels; ++i) {
-                        this->is_sender_channel_serviced_[risc_id][sender_offset + i] = true;
-                    }
-                    sender_offset += num_channels;
-                }
-            }
-
-            if (services_receivers) {
-                // an inter-domain router's peer sends only into its VC2 receiver: its VC0 receiver stays idle
-                const bool inter_domain_router = graph_inputs != nullptr && graph_inputs->inter_domain;
-                size_t receiver_offset = 0;
-                for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
-                    size_t num_channels = receiver_counts[vc];
-                    for (size_t i = 0; i < num_channels; ++i) {
-                        this->is_receiver_channel_serviced_[risc_id][receiver_offset + i] =
-                            !(inter_domain_router && vc == 0);
-                    }
-                    receiver_offset += num_channels;
-                }
             }
         }
     }
@@ -1191,11 +1146,7 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
         control_plane.get_forwarding_direction(this->peer_fabric_node_id, this->local_fabric_node_id);
 
     uint32_t remote_worker_sender_channel = 0;
-    bool skip_src_ch_id_update = false;
-    // when there is no remote router paired with current router, don't care about skip_src_ch_id_update and set it to
-    // false
     if (remote_routing_direction.has_value()) {
-        skip_src_ch_id_update = this->has_tensix_extension;
         remote_worker_sender_channel = get_worker_connected_sender_channel();
     }
 
@@ -1348,13 +1299,6 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
                 graph_first_level_ack_[vc].value_or(false) ? "on" : "off");
         }
     }
-    TT_FATAL(
-        !(this->udm_mode && final_enable_deadlock_avoidance),
-        "The fabric router does not support UDM (FabricTensixConfig::UDM) with deadlock avoidance (a torus or ring "
-        "axis): router at fabric node {}, Ethernet channel {}",
-        this->local_fabric_node_id,
-        this->my_eth_channel);
-
     // Bubble flow control, per VC: each VC's injection threshold comes from its own far receiver.
     std::array<uint32_t, builder_config::MAX_NUM_VCS> bubble_flow_control_injection_min_free_slots{};
     if (final_enable_deadlock_avoidance) {
@@ -1440,9 +1384,6 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
     named_args["MAX_NUM_SENDER_CHANNELS"] = max_sender_channels;
     named_args["MAX_NUM_RECEIVER_CHANNELS"] = static_cast<uint32_t>(builder_config::num_max_receiver_channels);
     named_args["MAX_NUM_VCS"] = static_cast<uint32_t>(builder_config::MAX_NUM_VCS);
-
-    // --- Downstream tensix connections ---
-    named_args["NUM_DS_OR_LOCAL_TENSIX_CONNECTIONS"] = this->num_downstream_tensix_connections;
 
     // --- Main configuration args ---
     named_args["NUM_SENDER_CHANNELS"] = static_cast<uint32_t>(num_sender_channels);
@@ -1535,7 +1476,6 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
         named_args["INTER_DOMAIN_RX_RELAYED"] = 1;
     }
     named_args["CHANNEL_BUFFER_SIZE"] = static_cast<uint32_t>(this->channel_buffer_size);
-    named_args["FABRIC_TENSIX_EXTENSION_MUX_MODE"] = this->has_tensix_extension;
     named_args["ENABLE_FIRST_LEVEL_ACK_VC0"] = final_enable_first_level_ack_vc0 ? 1 : 0;
     // Sender and receiver of a link must agree; the fabric graph checks it.
     named_args["ENABLE_FIRST_LEVEL_ACK_VC1"] = final_enable_first_level_ack_vc1 ? 1 : 0;
@@ -1552,12 +1492,7 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
     named_args["ACTUAL_VC2_SENDER_CHANNELS"] = static_cast<uint32_t>(actual_sender_channels_vc2);
 
     // --- Remote channel info (always emitted; 0 when inactive) ---
-    named_args["SKIP_SRC_CH_ID_UPDATE"] = skip_src_ch_id_update ? 1 : 0;
     named_args["REMOTE_WORKER_SENDER_CHANNEL"] = remote_worker_sender_channel;
-
-    // --- UDM mode (always emitted; 0 when inactive) ---
-    named_args["UDM_MODE"] = router_shape.udm_mode ? 1 : 0;
-    named_args["LOCAL_RELAY_NUM_BUFFERS"] = this->udm_mode ? this->local_tensix_relay_num_buffers : 0;
 
     // --- Sender channel connection info addresses (always emit MAX entries) ---
     for (size_t i = 0; i < max_sender_channels; i++) {
@@ -1567,7 +1502,6 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
     // --- Status pointers ---
     named_args["TERMINATION_SIGNAL_ADDR"] = static_cast<uint32_t>(this->termination_signal_ptr);
     named_args["EDM_LOCAL_SYNC_PTR_ADDR"] = static_cast<uint32_t>(this->edm_local_sync_ptr);
-    named_args["EDM_LOCAL_TENSIX_SYNC_PTR_ADDR"] = static_cast<uint32_t>(this->edm_local_tensix_sync_ptr);
     named_args["EDM_STATUS_PTR_ADDR"] = static_cast<uint32_t>(this->edm_status_ptr);
     named_args["NOTIFY_WORKER_OF_READ_COUNTER_UPDATE_SRC_ADDR"] =
         static_cast<uint32_t>(config.notify_worker_of_read_counter_update_src_address);
@@ -1966,7 +1900,6 @@ RouterShape FabricEriscDatamoverBuilder::get_router_shape() const {
         .downstreams_vc2 = vc2_forwards ? adapter.get_downstream_edm_count_for_vc(2) : 0,
         .has_vc1 = this->get_actual_sender_channel_count(1) > 0,
         .vc2_forwards = vc2_forwards,
-        .udm_mode = this->udm_mode,
         .inter_domain_relay = inter_domain_relay_.has_value(),
         .inter_domain_receive_relay =
             inter_domain_receive_relay_.has_value() || inter_domain_receive_relayed_.has_value(),
@@ -1993,28 +1926,23 @@ RouterRuntimeArgValues FabricEriscDatamoverBuilder::get_runtime_arg_values() con
     if (config.num_used_receiver_channels_per_vc[2] > 0) {
         adapter.fill_downstream_block(2, values.vc2_args);
     }
-    adapter.fill_relay_block(values.relay);
     // An inter-domain router relaying (its link down) or splitting: its relay target (router_inter_domain_relay.hpp).
-    // Its connection's teardown word is the UDM relay's buffer-index word, which a non-UDM router does not use.
     if (inter_domain_relay_) {
-        TT_FATAL(!udm_mode, "inter-domain relay under UDM");
         values.inter_domain_relay = {
             .first_slot_addr = inter_domain_relay_->first_slot_addr,
             .noc_x = inter_domain_relay_->noc_x,
             .noc_y = inter_domain_relay_->noc_y,
             .registration = inter_domain_relay_->registration_addr,
             .location_info = inter_domain_relay_->location_info_addr,
-            .teardown_word = static_cast<uint32_t>(config.tensix_relay_connection_buffer_index_id)};
+            .teardown_word = static_cast<uint32_t>(config.inter_domain_relay_teardown_word_address)};
     }
     // Scenario 4: on an aux router, where the owner's receive relay is; on an owner, the aux router it credits.
     if (inter_domain_receive_relay_) {
-        TT_FATAL(!udm_mode, "inter-domain receive relay under UDM");
         values.inter_domain_receive_relay = {
             .noc_x = inter_domain_receive_relay_->noc_x,
             .noc_y = inter_domain_receive_relay_->noc_y,
             .first_slot_addr = inter_domain_receive_relay_->first_slot_addr};
     } else if (inter_domain_receive_relayed_) {
-        TT_FATAL(!udm_mode, "inter-domain receive relay under UDM");
         values.inter_domain_receive_relay = {
             .noc_x = inter_domain_receive_relayed_->aux_noc_x,
             .noc_y = inter_domain_receive_relayed_->aux_noc_y,
@@ -2058,7 +1986,6 @@ FabricEriscDatamoverBuilder FabricEriscDatamoverBuilder::build(
     std::vector<bool>&& sender_channel_injection_flags,
     bool build_in_worker_connection_mode,
     eth_chan_directions direction,
-    bool has_tensix_extension,
     std::optional<std::array<std::size_t, builder_config::MAX_NUM_VCS>> actual_sender_channels_per_vc,
     std::optional<std::array<std::size_t, builder_config::MAX_NUM_VCS>> actual_receiver_channels_per_vc,
     std::optional<ChannelTrimmingOverrides> channel_trimming_overrides,
@@ -2152,7 +2079,6 @@ FabricEriscDatamoverBuilder FabricEriscDatamoverBuilder::build(
         direction,
         std::move(sender_channel_injection_flags),
         build_in_worker_connection_mode,
-        has_tensix_extension,
         actual_sender_channels_per_vc,
         actual_receiver_channels_per_vc,
         channel_trimming_overrides,
@@ -2257,7 +2183,7 @@ void FabricEriscDatamoverBuilder::setup_inter_domain_receive_relay(FabricEriscDa
 }
 
 void FabricEriscDatamoverBuilder::setup_downstream_vc_connection(
-    FabricDatamoverBuilderBase* downstream_builder,
+    FabricEriscDatamoverBuilder* downstream_builder,
     uint32_t upstream_vc_idx,
     uint32_t downstream_vc_idx,
     uint32_t absolute_channel_id,
@@ -2292,20 +2218,8 @@ void FabricEriscDatamoverBuilder::setup_downstream_vc_connection(
     eth_chan_directions ds_dir = downstream_builder->get_direction();
 
     // Build connection using absolute and VC-relative indices (both computed and validated by caller)
-    // For ERISC builders, use the VC-aware overload; for others, use base class interface (defaults to VC0)
-    SenderWorkerAdapterSpec adapter_spec;
-    if (auto* downstream_erisc_builder = dynamic_cast<FabricEriscDatamoverBuilder*>(downstream_builder)) {
-        adapter_spec = downstream_erisc_builder->build_connection_to_fabric_channel(
-            downstream_vc_idx, absolute_channel_id, vc_relative_channel_id);
-    } else {
-        // For non-ERISC builders (e.g., TENSIX), use base class interface (treats as VC0-relative)
-        adapter_spec = downstream_builder->build_connection_to_fabric_channel(vc_relative_channel_id);
-    }
-
-    if (auto* downstream_tensix_builder = dynamic_cast<FabricTensixDatamoverBuilder*>(downstream_builder)) {
-        this->num_downstream_tensix_connections++;
-        downstream_tensix_builder->append_upstream_routers_noc_xy(this->noc_x_, this->noc_y_);
-    }
+    const SenderWorkerAdapterSpec adapter_spec = downstream_builder->build_connection_to_fabric_channel(
+        downstream_vc_idx, absolute_channel_id, vc_relative_channel_id);
 
     auto* channel_allocator = config.channel_allocator.get();
     auto* const static_channel_allocator =

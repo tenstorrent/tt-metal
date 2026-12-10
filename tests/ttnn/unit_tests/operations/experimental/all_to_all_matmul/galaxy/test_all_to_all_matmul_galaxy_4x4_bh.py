@@ -77,8 +77,6 @@ def mesh_device():
         FABRIC[dims],
         ttnn.FabricReliabilityMode.STRICT_INIT,
         None,
-        ttnn.FabricTensixConfig.DISABLED,
-        ttnn.FabricUDMMode.DISABLED,
         ttnn.FabricManagerMode.DEFAULT,
         fwd.router_config(),
     )

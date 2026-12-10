@@ -11,7 +11,6 @@
 #include <map>
 #include "tt_metal/fabric/fabric_host_utils.hpp"
 #include "tt_metal/fabric/inter_domain_mesh.hpp"
-#include "tt_metal/fabric/fabric_tensix_builder.hpp"
 #include "tt_metal/fabric/packet_header_types.hpp"
 
 namespace tt::llrt {
@@ -36,7 +35,7 @@ class FabricBuilderContext;
  *
  * Split design:
  * - FabricContext: Topology queries, packet specs, mesh type queries (immutable after init)
- * - FabricBuilderContext: EDM configs, per-device state, tensix config (build-time, mutable)
+ * - FabricBuilderContext: EDM configs, per-device state (build-time, mutable)
  */
 class FabricContext {
 public:
@@ -96,12 +95,6 @@ public:
     //   - sizing the VC0 downstream fan  -> get_vc0_downstream_edm_count(is_2D, express_routing_enabled)
     //   - intermesh / express edge role  -> classify_fabric_edge() and ZPortRole, per edge
 
-    // ============ Tensix Config Query ============
-    // Read from the ControlPlane at construction
-    tt::tt_fabric::FabricTensixConfig get_fabric_tensix_config() const { return fabric_tensix_config_; }
-    // Returns true if tensix is enabled (MUX or UDM mode)
-    bool is_tensix_enabled() const { return fabric_tensix_config_ != tt::tt_fabric::FabricTensixConfig::DISABLED; }
-
     // ============ Packet Specs ============
     size_t get_fabric_packet_header_size_bytes() const { return packet_header_size_bytes_; }
     size_t get_fabric_max_payload_size_bytes() const { return max_payload_size_bytes_; }
@@ -154,7 +147,7 @@ private:
 
     // ============ Private Implementation ============
     std::unordered_map<MeshId, bool> check_for_wrap_around_mesh(const ControlPlane& control_plane) const;
-    size_t compute_packet_header_size_bytes(const ControlPlane& control_plane) const;
+    size_t compute_packet_header_size_bytes() const;
     size_t compute_max_payload_size_bytes(const tt_metal::Hal& hal, tt::ARCH arch) const;
     size_t validate_and_apply_packet_size(const tt_metal::Hal& hal, tt::ARCH arch, size_t requested_size) const;
 
@@ -172,7 +165,6 @@ private:
     const llrt::RunTimeOptions& rtoptions_;
 
     tt::tt_fabric::FabricConfig fabric_config_{};
-    tt::tt_fabric::FabricTensixConfig fabric_tensix_config_ = tt::tt_fabric::FabricTensixConfig::DISABLED;
     tt::tt_fabric::Topology topology_{};
     FabricRouterConfig router_config_{};
 

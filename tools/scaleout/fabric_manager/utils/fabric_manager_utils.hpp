@@ -32,8 +32,6 @@ void configure_fabric_routing(
     const std::optional<tt::tt_fabric::FabricConfig>& fabric_config,
     const std::optional<tt::tt_fabric::FabricReliabilityMode>& reliability_mode,
     const std::optional<uint8_t>& num_routing_planes,
-    const std::optional<tt::tt_fabric::FabricTensixConfig>& fabric_tensix_config,
-    const std::optional<tt::tt_fabric::FabricUDMMode>& fabric_udm_mode,
     const tt::tt_fabric::FabricManagerMode& fabric_manager,
     const tt::tt_metal::distributed::MeshShape& mesh_shape,
     const std::filesystem::path& output_path);
@@ -57,8 +55,6 @@ struct FabricStatus {
     tt::tt_fabric::FabricReliabilityMode reliability_mode =
         tt::tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE;
     uint8_t num_routing_planes = 0;
-    tt::tt_fabric::FabricTensixConfig fabric_tensix_config = tt::tt_fabric::FabricTensixConfig::DISABLED;
-    tt::tt_fabric::FabricUDMMode fabric_udm_mode = tt::tt_fabric::FabricUDMMode::DISABLED;
     tt::tt_fabric::FabricManagerMode fabric_manager = tt::tt_fabric::FabricManagerMode::DEFAULT;
 
     // Additional status info

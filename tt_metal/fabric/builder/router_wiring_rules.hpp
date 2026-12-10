@@ -84,7 +84,7 @@ uint32_t express_vc1_sender_count();
 // Non-express forwarding family: the worker plus every non-self cardinal producer.
 constexpr uint32_t non_express_vc0_sender_count() { return 1 + (builder_config::num_mesh_directions_2d - 1); }
 
-// Keep the wiring derivation equal to the tensix/L1-domain constant.
+// Keep the wiring derivation equal to the frozen builder-config constant.
 static_assert(
     non_express_vc0_sender_count() == builder_config::num_sender_channels_2d_mesh,
     "The frozen non-express forwarding VC0 count and num_sender_channels_2d_mesh must stay equal");
@@ -209,18 +209,5 @@ RouterArchetype router_archetype(
 
 // Fails on a supplied shape that the router can't hold.
 void check_vc_shape(const RouterVcShape& shape);
-
-/**
- * Datamover owner for sender channels on one VC. In MUX mode TENSIX owns VC0; ERISC owns VC1/VC2.
- * The link-scoped downstream owner is supplied at the use site rather than stored in the archetype.
- */
-enum class BuilderType : uint8_t {
-    ERISC = 0,
-    TENSIX = 1,
-};
-
-inline BuilderType builder_type_for_vc(uint32_t vc, bool downstream_is_tensix_builder) {
-    return (vc == 0 && downstream_is_tensix_builder) ? BuilderType::TENSIX : BuilderType::ERISC;
-}
 
 }  // namespace tt::tt_fabric

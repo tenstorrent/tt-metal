@@ -17,6 +17,7 @@
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
+#include <tt-metalium/experimental/fabric/control_plane.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/discovery/hal.hpp>
@@ -278,7 +279,6 @@ public:
     bool open_devices(
         const TestFabricSetup& fabric_setup, ChannelTrimmingMode channel_trimming_mode = ChannelTrimmingMode::NONE) {
         const auto& topology = fabric_setup.topology;
-        const auto& fabric_tensix_config = fabric_setup.fabric_tensix_config.value();
 
         // Fabric Reliability Mode
         // Default to STRICT; if runtime option (from rtoptions) is set, it takes precedence over
@@ -331,8 +331,7 @@ public:
         const ChannelTrimmingSettings trimming = resolve_channel_trimming_settings(fabric_setup, channel_trimming_mode);
         const ChannelTrimmingMode effective_trimming_mode = trimming.mode;
 
-        if (new_fabric_config != current_fabric_config_ || fabric_tensix_config != current_fabric_tensix_config_ ||
-            reliability_mode != current_fabric_reliability_mode_ ||
+        if (new_fabric_config != current_fabric_config_ || reliability_mode != current_fabric_reliability_mode_ ||
             fabric_setup.max_packet_size != current_max_packet_size_ || trimming != current_channel_trimming_ ||
             fabric_setup.use_vc2 != current_use_vc2_ || fabric_setup.host_rdma != current_host_rdma_) {
             if (are_devices_open_) {
@@ -363,7 +362,7 @@ public:
             }
 
             log_info(tt::LogTest, "Opening devices with fabric reliability mode: {}", reliability_mode);
-            open_devices_internal(new_fabric_config, fabric_tensix_config, reliability_mode, fabric_setup);
+            open_devices_internal(new_fabric_config, reliability_mode, fabric_setup);
 
             // Assert that channel trimming replay's fabric was actually built from the capture
             if (fabric_setup.enable_channel_trimming.value_or(false) &&
@@ -453,7 +452,6 @@ public:
         mesh_device_.reset();
         mesh_workload_.reset();
         current_fabric_config_ = tt::tt_fabric::FabricConfig::DISABLED;
-        current_fabric_tensix_config_ = tt_fabric::FabricTensixConfig::DISABLED;
         current_fabric_reliability_mode_ = tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE;
         current_max_packet_size_ = std::nullopt;
         current_channel_trimming_ = {};
@@ -2125,7 +2123,6 @@ private:
     std::vector<FabricNodeId> local_available_node_ids_;
     std::vector<FabricNodeId> global_available_node_ids_;
     tt::tt_fabric::FabricConfig current_fabric_config_{FabricConfig::DISABLED};
-    tt_fabric::FabricTensixConfig current_fabric_tensix_config_{tt_fabric::FabricTensixConfig::DISABLED};
     tt_fabric::FabricReliabilityMode current_fabric_reliability_mode_{
         tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE};
     std::optional<uint32_t> current_max_packet_size_{std::nullopt};
@@ -2187,7 +2184,6 @@ private:
 
     void open_devices_internal(
         tt::tt_fabric::FabricConfig fabric_config,
-        tt_fabric::FabricTensixConfig fabric_tensix_config,
         tt_fabric::FabricReliabilityMode reliability_mode,
         const TestFabricSetup& fabric_setup) {
         // Set fabric config FIRST, before any control plane access, this will reset control plane in metal context
@@ -2199,13 +2195,7 @@ private:
 
         // When no topology is specified, fabric_config is MGD_DEFAULT and the control plane resolves it per rank.
         tt::tt_fabric::SetFabricConfig(
-            fabric_config,
-            reliability_mode,
-            std::nullopt,
-            fabric_tensix_config,
-            tt::tt_fabric::FabricUDMMode::DISABLED,
-            tt::tt_fabric::FabricManagerMode::DEFAULT,
-            router_config);
+            fabric_config, reliability_mode, std::nullopt, tt::tt_fabric::FabricManagerMode::DEFAULT, router_config);
 
         // Now it's safe to initialize control plane (will use correct mesh graph descriptor)
         // first need to re-init contorl plane so that it checks out the latest fabric config.
@@ -2248,7 +2238,6 @@ private:
         TT_FATAL(mesh_device_ != nullptr, "Failed to create MeshDevice with shape {}", mesh_shape_);
 
         current_fabric_config_ = fabric_config;
-        current_fabric_tensix_config_ = fabric_tensix_config;
         current_fabric_reliability_mode_ = reliability_mode;
         current_max_packet_size_ = fabric_setup.max_packet_size;
         current_use_vc2_ = fabric_setup.use_vc2;

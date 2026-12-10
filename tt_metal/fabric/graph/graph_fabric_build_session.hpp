@@ -13,7 +13,6 @@
 namespace tt::tt_fabric::graph {
 
 // Builds and checks the fabric graph once per launch, then builds each chip from it.
-// Tensix mux/UDM fabrics aren't covered by the graph yet and get the stock builder.
 class GraphFabricBuildSession : public FabricBuildSession {
 public:
     explicit GraphFabricBuildSession(FabricContext& fabric_context);

@@ -108,11 +108,6 @@ static const StringEnumMapper<Topology> topology_mapper({
     {"NeighborExchange", Topology::NeighborExchange},
 });
 
-static const StringEnumMapper<FabricTensixConfig> fabric_tensix_type_mapper({
-    {"Default", FabricTensixConfig::DISABLED},
-    {"Mux", FabricTensixConfig::MUX},
-});
-
 static const StringEnumMapper<FabricReliabilityMode> fabric_reliability_mode_mapper({
     {"STRICT_SYSTEM_HEALTH_SETUP_MODE", FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE},
     {"RELAXED_SYSTEM_HEALTH_SETUP_MODE", FabricReliabilityMode::RELAXED_SYSTEM_HEALTH_SETUP_MODE},
@@ -645,7 +640,6 @@ private:
     static std::string to_string(NocSendType ntype);
     static void to_yaml(YAML::Emitter& out, const NocSendTypeSpec& spec);
     static std::string to_string(RoutingDirection dir);
-    static std::string to_string(FabricTensixConfig ftype);
     static std::string to_string(FabricReliabilityMode mode);
     static std::string to_string(tt::tt_fabric::Topology topology);
 

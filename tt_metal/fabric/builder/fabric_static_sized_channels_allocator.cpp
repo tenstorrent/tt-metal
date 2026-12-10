@@ -88,8 +88,6 @@ FabricStaticSizedChannelsAllocator::FabricStaticSizedChannelsAllocator(
     std::array<std::array<size_t, builder_config::num_max_receiver_channels>, builder_config::MAX_NUM_VCS>
         num_receiver_buffer_slots_per_vc = {};
 
-    bool has_tensix_extension = options.fabric_tensix_config != tt::tt_fabric::FabricTensixConfig::DISABLED;
-
     configure_buffer_slots_helper(topology, options, num_sender_buffer_slots_per_vc, num_receiver_buffer_slots_per_vc);
 
     // Calculate total slots across all VCs
@@ -136,23 +134,14 @@ FabricStaticSizedChannelsAllocator::FabricStaticSizedChannelsAllocator(
 
     log_trace(tt::LogFabric, "Available channel buffering space: {}", this->available_channel_buffering_space);
 
-    auto skip_current_sender_channel = [&](uint32_t vc_id, uint32_t idx) -> bool {
-        // for fabric with tensix extension, only check the worker channel (VC0 channel 0), other channels are skipped
-        uint32_t target_channel = get_worker_connected_sender_channel();
-        return !((vc_id == 0 && idx == target_channel) || !has_tensix_extension);
-    };
-
     // Validate sender channels per VC
     for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
         for (uint32_t i = 0; i < num_used_sender_channels_per_vc[vc]; i++) {
-            if (!skip_current_sender_channel(vc, i)) {
-                TT_FATAL(
-                    this->sender_channels_size_bytes[vc][i] > 0,
-                    "Internal error when computing `sender_channels_size_bytes[VC{}][{}]` which was computed to be "
-                    "size 0",
-                    vc,
-                    i);
-            }
+            TT_FATAL(
+                this->sender_channels_size_bytes[vc][i] > 0,
+                "Internal error when computing `sender_channels_size_bytes[VC{}][{}]` which was computed to be size 0",
+                vc,
+                i);
         }
     }
 
@@ -321,48 +310,6 @@ void FabricStaticSizedChannelsAllocator::configure_buffer_slots_helper(
         size_t vc2_sender_slots;
         size_t vc2_receiver_slots;
     };
-
-    // fabric with tensix extension uses different buffer slots options, since only one or two sender channels are
-    // used by fabric router, while other sender channels are skipped and have 0 buffer slots.
-    // Format: {vc0_sender, vc0_receiver, vc1_sender, vc1_receiver}
-    static const std::vector<std::vector<PerVcBufferSlots>> default_with_tensix_buffer_slot_options = {
-        // WORMHOLE_B0
-        {
-            {16, 16, 0, 0, 0, 0},  // Option 1
-            {8, 16, 0, 0, 0, 0},   // Option 2
-            {8, 8, 0, 0, 0, 0},    // Option 3
-            {4, 8, 0, 0, 0, 0},    // Option 4
-            {4, 4, 0, 0, 0, 0},    // Option 5: VC0 only, smaller
-            {2, 4, 0, 0, 0, 0},    // Option 6: VC0 only, smaller
-            {2, 2, 0, 0, 0, 0},    // Option 7: VC0 only, smaller
-            {1, 2, 0, 0, 0, 0},    // Option 8: VC0 only, smallest
-            {1, 1, 0, 0, 0, 0},    // Option 9: VC0 only, smallest
-            {4, 8, 4, 4, 0, 0},    // Option 10: supports VC0+VC1
-            {4, 8, 2, 2, 0, 0},    // Option 11: supports VC0+VC1
-            {4, 4, 2, 2, 0, 0},    // Option 12: supports VC0+VC1
-            {2, 2, 2, 2, 0, 0}     // Option 13: supports VC0+VC1
-        },
-        // BLACKHOLE
-        {
-            {32, 32, 0, 0, 0, 0},  // Option 1
-            {16, 32, 0, 0, 0, 0},  // Option 2
-            {16, 16, 0, 0, 0, 0},  // Option 3
-            {8, 16, 0, 0, 0, 0},   // Option 4
-            {8, 8, 0, 0, 0, 0},    // Option 5
-            {4, 8, 0, 0, 0, 0},    // Option 6
-            {4, 4, 0, 0, 0, 0},    // Option 7
-            {2, 4, 0, 0, 0, 0},    // Option 8
-            {2, 2, 0, 0, 0, 0},    // Option 9
-            {1, 2, 0, 0, 0, 0},    // Option 10
-            {1, 1, 0, 0, 0, 0},    // Option 11
-            {4, 8, 2, 4, 0, 0},    // Option 12: supports VC0+VC1
-            {4, 8, 2, 2, 0, 0},    // Option 13: supports VC0+VC1, smaller VC1 receiver
-            {2, 4, 2, 2, 0, 0},    // Option 14: supports VC0+VC1, smaller overall
-            {2, 4, 1, 1, 0, 0},    // Option 15: supports VC0+VC1, smaller overall
-            {2, 2, 1, 1, 0, 0},    // Option 16: supports VC0+VC1, smaller overall
-            {1, 1, 1, 1, 0, 0}     // Option 17: supports VC0+VC1, smaller overall
-
-        }};
 
     auto get_num_buffer_slots = [](Topology topology,
                                    size_t arch_index,
@@ -634,43 +581,6 @@ void FabricStaticSizedChannelsAllocator::configure_buffer_slots_helper(
         TT_THROW("Unsupported architecture: {}", enchantum::to_string(arch));
     }
 
-    switch (options.fabric_tensix_config) {
-        case tt::tt_fabric::FabricTensixConfig::MUX: {
-            // MUX mode: Only VC0 channel 0 is used for worker
-            uint32_t target_channel = get_worker_connected_sender_channel();
-            size_t vc0_sender_buffer_slots, vc0_receiver_buffer_slots;
-            size_t vc1_sender_buffer_slots, vc1_receiver_buffer_slots;
-            size_t vc2_sender_buffer_slots, vc2_receiver_buffer_slots;
-
-            // get the optimal buffer slots for MUX mode (per-VC)
-            get_optimal_num_slots_per_vc(
-                default_with_tensix_buffer_slot_options[arch_index],
-                num_used_sender_channels_per_vc[0],
-                num_used_receiver_channels_per_vc[0],
-                num_used_sender_channels_per_vc[1],
-                num_used_receiver_channels_per_vc[1],
-                num_used_sender_channels_per_vc[2],
-                num_used_receiver_channels_per_vc[2],
-                vc0_sender_buffer_slots,
-                vc0_receiver_buffer_slots,
-                vc1_sender_buffer_slots,
-                vc1_receiver_buffer_slots,
-                vc2_sender_buffer_slots,
-                vc2_receiver_buffer_slots);
-
-            // set buffer slots for VC0 worker channel only
-            num_sender_buffer_slots_per_vc[0][target_channel] = vc0_sender_buffer_slots;
-
-            // Fill receiver buffer slots for all VCs
-            num_receiver_buffer_slots_per_vc[0].fill(vc0_receiver_buffer_slots);
-            num_receiver_buffer_slots_per_vc[1].fill(vc1_receiver_buffer_slots);
-            num_receiver_buffer_slots_per_vc[2].fill(vc2_receiver_buffer_slots);
-            return;
-        }
-        default: break;
-    }
-
-    // Default case: Configure buffer slots with per-VC options
     size_t vc0_sender_buffer_slots, vc0_receiver_buffer_slots;
     size_t vc1_sender_buffer_slots, vc1_receiver_buffer_slots;
     size_t vc2_sender_buffer_slots, vc2_receiver_buffer_slots;
@@ -719,7 +629,7 @@ void FabricStaticSizedChannelsAllocator::configure_buffer_slots_helper(
     // downstream depth per VC (downstream_sender_channels_num_buffers). All to the worker would leave a mesh router's
     // forwarding channels far shallower than its worker channel, which limits forwarded traffic, and a line's worker
     // channel, deeper than its forwarding channel, would take link share from forwarded traffic.
-    if (options.fabric_tensix_config == tt::tt_fabric::FabricTensixConfig::DISABLED) {
+    {
         size_t allocated_slots = 0;
         for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
             allocated_slots += std::accumulate(

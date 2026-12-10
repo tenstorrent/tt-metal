@@ -90,7 +90,6 @@ TEST_F(RouterLayoutMockTest, Vc2BookkeepingAtRouterIndex) {
             std::vector<bool>(config.num_used_sender_channels, false),
             worker_connection_mode,
             direction,
-            false,
             counts);
         // Pack the runtime args, then read them back with the walk the router reads them with: the VC2 sender's
         // values must come back at its index, and every word must survive the round trip.
@@ -113,8 +112,6 @@ TEST_F(RouterLayoutMockTest, ManagedClientHasRouterLayouts) {
         FabricConfig::FABRIC_2D,
         FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE,
         std::nullopt,
-        FabricTensixConfig::DISABLED,
-        FabricUDMMode::DISABLED,
         FabricManagerMode::ENABLED);
     auto mesh = MeshDevice::create(MeshDeviceConfig(SystemMesh::instance().shape()));
     const auto& control_plane = MetalContext::instance().get_control_plane();

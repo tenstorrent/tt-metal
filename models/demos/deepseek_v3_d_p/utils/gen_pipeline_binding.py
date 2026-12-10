@@ -30,6 +30,7 @@ Usage (galaxy must be idle):
 
 Writes <template stem>.<hostname>.yaml next to the template by default and prints the path.
 """
+
 import argparse
 import os
 import re
@@ -61,8 +62,6 @@ def probe_submeshes(shape, count):
         ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
         ttnn.FabricReliabilityMode.RELAXED_INIT,
         None,
-        ttnn.FabricTensixConfig.DISABLED,
-        ttnn.FabricUDMMode.DISABLED,
         ttnn.FabricManagerMode.DEFAULT,
         create_fabric_router_config(max_payload_size=MistralSmall4Config.FABRIC_PAYLOAD_SIZE),
     )

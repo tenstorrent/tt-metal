@@ -46,8 +46,6 @@ Tests:
     fabric_setup:
       topology: Linear/Mesh/Ring/Torus/NeighborExchange # The logical topology we're testing.
       # NOTE: NeighborExchange topology does not support message forwarding, and so many test patterns will fail
-      # Tensix extension for fabric routers, used to build connections between worker->fabric router, upstream fabric router->downstream fabric router.
-      (optional) fabric_tensix_config: Default/Mux
       # Controls the number of ETH links on each chip that is used in the test.
       # Each sender is duplicated N times, 1 for each link. Allows a single traffic pattern to be sent multiple times simultaneously to the same destination
       # Use an explicit integer, or "max" to resolve to this platform's maximum usable links.

@@ -196,34 +196,6 @@
     "remove_when": "This header stops depending on the legacy header, or moves to legacy/ itself."
   },
   {
-    "source": "tt-metalium/experimental/udm/mesh_circular_buffer.hpp",
-    "include": "tt-metalium/workload/legacy/circular_buffer_config.hpp",
-    "owner": "@tenstorrent/metalium-api-owners",
-    "reason": "Includes <tt-metalium/workload/legacy/circular_buffer_config.hpp>, which moved to legacy/ (its replacement is the mesh / Metal 2.0 API); the dependency cannot be cut yet.",
-    "remove_when": "This header stops depending on the legacy header, or moves to legacy/ itself."
-  },
-  {
-    "source": "tt-metalium/experimental/udm/mesh_kernel.hpp",
-    "include": "tt-metalium/workload/legacy/kernel_types.hpp",
-    "owner": "@tenstorrent/metalium-api-owners",
-    "reason": "Includes <tt-metalium/workload/legacy/kernel_types.hpp>, which moved to legacy/ (its replacement is the mesh / Metal 2.0 API); the dependency cannot be cut yet.",
-    "remove_when": "This header stops depending on the legacy header, or moves to legacy/ itself."
-  },
-  {
-    "source": "tt-metalium/experimental/udm/types.hpp",
-    "include": "tt-metalium/workload/legacy/circular_buffer_config.hpp",
-    "owner": "@tenstorrent/metalium-api-owners",
-    "reason": "Includes <tt-metalium/workload/legacy/circular_buffer_config.hpp>, which moved to legacy/ (its replacement is the mesh / Metal 2.0 API); the dependency cannot be cut yet.",
-    "remove_when": "This header stops depending on the legacy header, or moves to legacy/ itself."
-  },
-  {
-    "source": "tt-metalium/experimental/udm/types.hpp",
-    "include": "tt-metalium/workload/legacy/kernel_types.hpp",
-    "owner": "@tenstorrent/metalium-api-owners",
-    "reason": "Includes <tt-metalium/workload/legacy/kernel_types.hpp>, which moved to legacy/ (its replacement is the mesh / Metal 2.0 API); the dependency cannot be cut yet.",
-    "remove_when": "This header stops depending on the legacy header, or moves to legacy/ itself."
-  },
-  {
     "source": "tt-metalium/memory/cross_program/global_circular_buffer.hpp",
     "include": "tt-metalium/workload/legacy/circular_buffer_config.hpp",
     "owner": "@tenstorrent/metalium-api-owners",

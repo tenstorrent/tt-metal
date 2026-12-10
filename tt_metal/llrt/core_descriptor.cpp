@@ -77,10 +77,6 @@ inline std::string get_core_descriptor_file(
             };
         }
     }
-    // Check if fabric tensix is enabled based on fabric tensix config
-    tt_fabric::FabricTensixConfig fabric_tensix_config = env.get_fabric_tensix_config();
-    bool use_fabric_tensix = (fabric_tensix_config != tt_fabric::FabricTensixConfig::DISABLED);
-
     auto core_type = get_core_type_from_config(dispatch_core_config);
     switch (arch) {
         default:
@@ -89,16 +85,12 @@ inline std::string get_core_descriptor_file(
         case tt::ARCH::WORMHOLE_B0:
             if (core_type == CoreType::ETH) {
                 return core_desc_dir + "wormhole_b0_80_arch_eth_dispatch.yaml";
-            } else if (use_fabric_tensix) {
-                return core_desc_dir + "wormhole_b0_80_arch_fabric_mux.yaml";
             } else {
                 return core_desc_dir + "wormhole_b0_80_arch.yaml";
             }
         case tt::ARCH::BLACKHOLE:
             if (core_type == CoreType::ETH) {
                 return core_desc_dir + "blackhole_140_arch_eth_dispatch.yaml";
-            } else if (use_fabric_tensix) {
-                return core_desc_dir + "blackhole_140_arch_fabric_mux.yaml";
             } else {
                 return core_desc_dir + "blackhole_140_arch.yaml";
             }
@@ -123,13 +115,11 @@ using tt_metal::RelativeCoreCoord;
 
 bool MetalEnvImpl::CoreDescriptorCacheKey::operator==(const CoreDescriptorCacheKey& other) const {
     return product_name == other.product_name && dispatch_core_config == other.dispatch_core_config &&
-           fabric_tensix_config == other.fabric_tensix_config && num_hw_cqs == other.num_hw_cqs &&
-           fast_dispatch == other.fast_dispatch;
+           num_hw_cqs == other.num_hw_cqs && fast_dispatch == other.fast_dispatch;
 }
 
 std::size_t MetalEnvImpl::CoreDescriptorCacheKeyHash::operator()(const CoreDescriptorCacheKey& key) const {
     return std::hash<std::string>{}(key.product_name) ^ std::hash<DispatchCoreConfig>{}(key.dispatch_core_config) ^
-           (static_cast<std::size_t>(key.fabric_tensix_config) << 1) ^
            (static_cast<std::size_t>(key.num_hw_cqs) << 8) ^ (static_cast<std::size_t>(key.fast_dispatch) << 16);
 }
 
@@ -158,7 +148,6 @@ const tt::core_descriptor_t& MetalEnvImpl::get_core_descriptor_config(
         }
     }
 
-    tt_fabric::FabricTensixConfig fabric_tensix_config = get_fabric_tensix_config();
     bool fast_dispatch = get_rtoptions().get_fast_dispatch();
     // Only Quasar registers HalProgrammableCoreType::DISPATCH; resolve_dispatch_core_type returns DISPATCH only then.
     const bool quasar_dispatch_engine_fd =
@@ -169,13 +158,11 @@ const tt::core_descriptor_t& MetalEnvImpl::get_core_descriptor_config(
             get_cluster().get_soc_desc(device_id),
             /*use_quasar_tensix_dispatch_cores=*/false) == tt::CoreType::DISPATCH;
 
-    tt_metal::DispatchCoreAxis resolved_axis =
-        tt_metal::resolve_dispatch_core_axis(dispatch_core_config, arch, fabric_tensix_config);
+    tt_metal::DispatchCoreAxis resolved_axis = tt_metal::resolve_dispatch_core_axis(dispatch_core_config, arch);
 
     const CoreDescriptorCacheKey cache_key{
         .product_name = product_name,
         .dispatch_core_config = dispatch_core_config,
-        .fabric_tensix_config = fabric_tensix_config,
         .num_hw_cqs = num_hw_cqs,
         .fast_dispatch = fast_dispatch,
     };
@@ -315,21 +302,6 @@ const tt::core_descriptor_t& MetalEnvImpl::get_core_descriptor_config(
             get_rtoptions().get_target_device() == tt::TargetDevice::Mock,
         "Dispatch cores size must be positive");
 
-    // Parse fabric_mux_cores
-    std::vector<RelativeCoreCoord> fabric_mux_cores;
-    if (desc_yaml["fabric_mux_cores"]) {
-        fabric_mux_cores.reserve(desc_yaml["fabric_mux_cores"].size());
-        for (const auto& core_node : desc_yaml["fabric_mux_cores"]) {
-            RelativeCoreCoord coord = {};
-            if (core_node.IsSequence()) {
-                coord = RelativeCoreCoord({.x = core_node[0].as<int>(), .y = core_node[1].as<int>()});
-            } else {
-                TT_THROW("Only logical relative coords supported for fabric_mux_cores");
-            }
-            fabric_mux_cores.push_back(coord);
-        }
-    }
-
     std::vector<tt::tt_metal::CoreCoord> logical_compute_cores;
     logical_compute_cores.reserve(compute_cores.size());
     std::transform(
@@ -350,23 +322,12 @@ const tt::core_descriptor_t& MetalEnvImpl::get_core_descriptor_config(
             [&grid_size](RelativeCoreCoord rel_coord) { return get_core_coord_from_relative(rel_coord, grid_size); });
     }
 
-    // Convert fabric mux cores to logical coordinates
-    std::vector<tt::tt_metal::CoreCoord> logical_fabric_mux_cores;
-    logical_fabric_mux_cores.reserve(fabric_mux_cores.size());
-    std::transform(
-        fabric_mux_cores.cbegin(),
-        fabric_mux_cores.cend(),
-        std::back_inserter(logical_fabric_mux_cores),
-        [&grid_size](RelativeCoreCoord rel_coord) { return get_core_coord_from_relative(rel_coord, grid_size); });
-
     tt::core_descriptor_t config{
         .compute_grid_size = compute_grid_size,
         .relative_compute_cores = std::move(compute_cores),
         .relative_dispatch_cores = std::move(dispatch_cores),
-        .relative_fabric_mux_cores = std::move(fabric_mux_cores),
         .logical_compute_cores = std::move(logical_compute_cores),
         .logical_dispatch_cores = std::move(logical_dispatch_cores),
-        .logical_fabric_mux_cores = std::move(logical_fabric_mux_cores),
     };
     core_descriptor_cache_.emplace(cache_key, std::move(config));
     return core_descriptor_cache_.at(cache_key);
@@ -376,94 +337,14 @@ const tt::core_descriptor_t& MetalEnvImpl::get_core_descriptor_config(
 
 namespace tt {
 
-std::vector<tt::tt_metal::CoreCoord> get_logical_fabric_mux_cores_wh_b0_worker_fabric_mux_yaml_overlay(
-    tt::tt_metal::MetalEnvImpl& env,
-    ChipId device_id,
-    uint8_t num_hw_cqs,
-    const tt_metal::DispatchCoreConfig& dispatch_core_config) {
-    if (env.get_rtoptions().get_simulator_enabled()) {
-        return {};
-    }
-    if (env.get_cluster().arch() != ARCH::WORMHOLE_B0) {
-        return {};
-    }
-    if (tt_metal::get_core_type_from_config(dispatch_core_config) != CoreType::WORKER) {
-        return {};
-    }
-    if (env.get_fabric_tensix_config() != tt_fabric::FabricTensixConfig::DISABLED) {
-        return {};
-    }
-
-    std::string core_desc_dir = env.get_rtoptions().get_root_dir();
-    if (core_desc_dir.back() != '/') {
-        core_desc_dir += "/";
-    }
-    core_desc_dir += "tt_metal/core_descriptors/wormhole_b0_80_arch_fabric_mux.yaml";
-
-    ARCH arch = env.get_cluster().arch();
-    uint32_t harvesting_mask = env.get_cluster().get_harvesting_mask(device_id);
-    std::bitset<32> mask_bitset(harvesting_mask);
-    uint32_t num_harvested_on_axis = mask_bitset.count();
-    if (num_harvested_on_axis > 2) {
-        return {};
-    }
-
-    std::string product_name = get_product_name(arch, num_harvested_on_axis);
-    if (env.get_cluster().is_galaxy_cluster()) {
-        if (env.get_cluster().get_board_type(device_id) == BoardType::N150) {
-            product_name = "nebula_x1";
-        }
-    }
-
-    tt_fabric::FabricTensixConfig fabric_tensix_config = env.get_fabric_tensix_config();
-    tt_metal::DispatchCoreAxis resolved_axis =
-        tt_metal::resolve_dispatch_core_axis(dispatch_core_config, arch, fabric_tensix_config);
-
-    YAML::Node core_descriptor_yaml;
-    try {
-        core_descriptor_yaml = YAML::LoadFile(core_desc_dir);
-    } catch (const YAML::Exception&) {
-        return {};
-    }
-
-    YAML::Node product_node = core_descriptor_yaml[product_name];
-    if (!product_node || !product_node.IsMap()) {
-        return {};
-    }
-    YAML::Node axis_node = product_node[(resolved_axis == tt_metal::DispatchCoreAxis::ROW) ? "row" : "col"];
-    if (!axis_node || !axis_node.IsMap()) {
-        return {};
-    }
-    YAML::Node desc_yaml = axis_node[std::to_string(num_hw_cqs)];
-    if (!desc_yaml || !desc_yaml.IsMap() || !desc_yaml["fabric_mux_cores"]) {
-        return {};
-    }
-
-    tt::tt_metal::CoreCoord grid_size = env.get_cluster().get_soc_desc(device_id).get_grid_size(CoreType::TENSIX);
-    std::vector<tt::tt_metal::CoreCoord> logical_fabric_mux_cores;
-    logical_fabric_mux_cores.reserve(desc_yaml["fabric_mux_cores"].size());
-    for (const auto& core_node : desc_yaml["fabric_mux_cores"]) {
-        if (!core_node.IsSequence()) {
-            continue;
-        }
-        RelativeCoreCoord coord = {
-            .x = core_node[0].as<int>(),
-            .y = core_node[1].as<int>(),
-        };
-        logical_fabric_mux_cores.push_back(get_core_coord_from_relative(coord, grid_size));
-    }
-    return logical_fabric_mux_cores;
-}
-
 const std::tuple<uint32_t, tt_metal::CoreRange>& get_physical_worker_grid_config(
     tt::tt_metal::MetalEnvImpl& env,
     ChipId device_id,
     uint8_t num_hw_cqs,
     const tt_metal::DispatchCoreConfig& dispatch_core_config) {
     static std::unordered_map<uint64_t, std::tuple<uint32_t, tt_metal::CoreRange>> physical_grid_config_cache = {};
-    tt_fabric::FabricTensixConfig fabric_tensix_config_phys = env.get_fabric_tensix_config();
     tt_metal::DispatchCoreAxis resolved_axis_phys =
-        tt_metal::resolve_dispatch_core_axis(dispatch_core_config, env.get_cluster().arch(), fabric_tensix_config_phys);
+        tt_metal::resolve_dispatch_core_axis(dispatch_core_config, env.get_cluster().arch());
 
     uint64_t config_hash = ((uint8_t)(get_core_type_from_config(dispatch_core_config))) |
                            ((uint64_t)(resolved_axis_phys) << 4) | ((uint64_t)num_hw_cqs << 8) |

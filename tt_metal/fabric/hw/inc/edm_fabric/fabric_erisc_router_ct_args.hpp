@@ -113,7 +113,6 @@ constexpr uint32_t sender_channel_12_free_slots_stream_id =
     NAMED_CT_ARG_OR("SENDER_CHANNEL_12_FREE_SLOTS_STREAM_ID", tt::tt_fabric::k_unused_stream_id);
 constexpr uint32_t sender_channel_13_free_slots_stream_id =
     NAMED_CT_ARG_OR("SENDER_CHANNEL_13_FREE_SLOTS_STREAM_ID", tt::tt_fabric::k_unused_stream_id);
-constexpr uint32_t tensix_relay_local_free_slots_stream_id = NAMED_CT_ARG("TENSIX_RELAY_LOCAL_FREE_SLOTS_STREAM_ID");
 constexpr uint32_t MULTI_RISC_TEARDOWN_SYNC_STREAM_ID = NAMED_CT_ARG("MULTI_RISC_TEARDOWN_SYNC_STREAM_ID");
 constexpr uint32_t ETH_RETRAIN_LINK_SYNC_STREAM_ID = NAMED_CT_ARG("ETH_RETRAIN_LINK_SYNC_STREAM_ID");
 
@@ -218,11 +217,6 @@ constexpr bool services_fabric_position(size_t position) {
 }
 
 // ============================================================================
-// Downstream tensix connections
-// ============================================================================
-constexpr uint32_t num_ds_or_local_tensix_connections = NAMED_CT_ARG("NUM_DS_OR_LOCAL_TENSIX_CONNECTIONS");
-
-// ============================================================================
 // Main configuration
 // ============================================================================
 constexpr size_t NUM_SENDER_CHANNELS = NAMED_CT_ARG("NUM_SENDER_CHANNELS");
@@ -275,8 +269,6 @@ constexpr size_t worker_info_offset_past_connection_semaphore = 32;
 // This should be renamed to channel_slot_size_bytes to avoid confusion/ambiguity:
 //   "is it the payload size or does it include the packet header size?"
 constexpr size_t channel_buffer_size = NAMED_CT_ARG("CHANNEL_BUFFER_SIZE");
-constexpr bool fabric_tensix_extension_mux_mode = NAMED_CT_ARG("FABRIC_TENSIX_EXTENSION_MUX_MODE");
-constexpr bool skip_src_ch_id_update = fabric_tensix_extension_mux_mode;
 
 constexpr bool ENABLE_FIRST_LEVEL_ACK_VC0 = NAMED_CT_ARG("ENABLE_FIRST_LEVEL_ACK_VC0");
 constexpr bool ENABLE_FIRST_LEVEL_ACK_VC1 = NAMED_CT_ARG("ENABLE_FIRST_LEVEL_ACK_VC1");
@@ -323,10 +315,6 @@ constexpr size_t VC1_DOWNSTREAM_EDM_SIZE = NAMED_CT_ARG("VC1_DOWNSTREAM_EDM_SIZE
 constexpr size_t VC2_DOWNSTREAM_EDM_SIZE = NAMED_CT_ARG_OR("VC2_DOWNSTREAM_EDM_SIZE", 0);
 // Remote channel info (always available; 0 when inactive)
 constexpr size_t remote_worker_sender_channel = NAMED_CT_ARG("REMOTE_WORKER_SENDER_CHANNEL");
-
-// UDM mode (always available; 0 when inactive)
-constexpr bool udm_mode = router_shape.udm_mode;
-constexpr uint32_t LOCAL_RELAY_NUM_BUFFERS = NAMED_CT_ARG("LOCAL_RELAY_NUM_BUFFERS");
 
 // ============================================================================
 // Channel allocations (positional args, starting at index 0)
@@ -440,7 +428,6 @@ constexpr std::array<size_t, MAX_NUM_SENDER_CHANNELS> worker_connection_semaphor
 // TODO: CONVERT TO SEMAPHORE
 constexpr uint32_t termination_signal_addr = NAMED_CT_ARG("TERMINATION_SIGNAL_ADDR");
 constexpr uint32_t edm_local_sync_ptr_addr = wait_for_host_signal ? NAMED_CT_ARG("EDM_LOCAL_SYNC_PTR_ADDR") : 0;
-constexpr uint32_t edm_local_tensix_sync_ptr_addr = NAMED_CT_ARG("EDM_LOCAL_TENSIX_SYNC_PTR_ADDR");
 constexpr uint32_t edm_status_ptr_addr = NAMED_CT_ARG("EDM_STATUS_PTR_ADDR");
 
 // for blackhole we need to disable the noc flush in inline writes to L1 for better perf. For wormhole this flag is not

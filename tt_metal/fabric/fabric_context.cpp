@@ -136,7 +136,7 @@ void FabricContext::compute_packet_specifications(
     }
 
     // Compute actual packet sizes based on topology
-    packet_header_size_bytes_ = compute_packet_header_size_bytes(control_plane);
+    packet_header_size_bytes_ = compute_packet_header_size_bytes();
     max_payload_size_bytes_ = compute_max_payload_size_bytes(hal, arch);
     channel_buffer_size_bytes_ = packet_header_size_bytes_ + max_payload_size_bytes_;
 }
@@ -158,7 +158,7 @@ tt::tt_fabric::Topology FabricContext::get_topology_from_config(tt::tt_fabric::F
     return tt::tt_fabric::Topology::Linear;
 }
 
-size_t FabricContext::compute_packet_header_size_bytes(const ControlPlane& control_plane) const {
+size_t FabricContext::compute_packet_header_size_bytes() const {
     const PacketHeaderConfig config{
         .is_2d = is_2D_routing_enabled_,
         .extension_words = routing_1d_extension_words_,
@@ -166,11 +166,6 @@ size_t FabricContext::compute_packet_header_size_bytes(const ControlPlane& contr
     const size_t header_size =
         visit_packet_header_type(config, []<typename Header>(std::type_identity<Header>) { return sizeof(Header); });
 
-    if (control_plane.get_fabric_udm_mode() == tt::tt_fabric::FabricUDMMode::ENABLED) {
-        TT_FATAL(is_2D_routing_enabled_, "UDM mode only supports 2D routing");
-        // The UDM header is the 2D header followed by its control fields
-        return header_size + sizeof(tt::tt_fabric::UDMControlFields);
-    }
     return header_size;
 }
 
@@ -244,9 +239,6 @@ FabricContext::FabricContext(
 
     // Step 5: Compute packet specifications (depends on: routing flags)
     this->compute_packet_specifications(control_plane, hal, cluster.arch());
-
-    // Step 6: Additional independent configs
-    this->fabric_tensix_config_ = control_plane.get_fabric_tensix_config();
 
     // Compute intermesh VC configuration (requires ControlPlane to be initialized)
     // this->intermesh_vc_config_ = this->compute_intermesh_vc_config();
@@ -336,12 +328,6 @@ std::map<std::string, std::string> FabricContext::get_fabric_kernel_defines(cons
 
     // Add routing mode define
     defines["ROUTING_MODE"] = std::to_string(routing_mode_);
-
-    // Add UDM mode define - only define it when enabled (not "0"), since header checks with #ifdef
-    bool udm_enabled = control_plane.get_fabric_udm_mode() == tt::tt_fabric::FabricUDMMode::ENABLED;
-    if (udm_enabled) {
-        defines["UDM_MODE"] = "1";
-    }
 
     // Add dynamic packet header sizing defines based on topology
     if (is_2D_routing_enabled_) {

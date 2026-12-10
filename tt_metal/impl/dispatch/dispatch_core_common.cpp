@@ -15,28 +15,21 @@ CoreType resolve_dispatch_core_type(
 
 namespace tt::tt_metal {
 
-DispatchCoreAxis resolve_dispatch_core_axis(
-    const DispatchCoreConfig& config, tt::ARCH arch, tt_fabric::FabricTensixConfig fabric_tensix_config) {
+namespace {
+DispatchCoreAxis default_dispatch_core_axis(tt::ARCH arch) {
+    return arch == tt::ARCH::BLACKHOLE ? DispatchCoreAxis::COL : DispatchCoreAxis::ROW;
+}
+}  // namespace
+
+DispatchCoreAxis resolve_dispatch_core_axis(const DispatchCoreConfig& config, tt::ARCH arch) {
     const auto& axis = std::get<1>(config.attribute_values());
-    if (axis.has_value()) {
-        return axis.value();
-    }
-    if (arch == tt::ARCH::BLACKHOLE && fabric_tensix_config == tt_fabric::FabricTensixConfig::DISABLED) {
-        return DispatchCoreAxis::COL;
-    }
-    return DispatchCoreAxis::ROW;
+    return axis.value_or(default_dispatch_core_axis(arch));
 }
 
 DispatchCoreConfig resolve_dispatch_core_config(
-    tt::ARCH arch,
-    tt_fabric::FabricTensixConfig fabric_tensix_config,
-    std::optional<DispatchCoreType> type,
-    std::optional<DispatchCoreAxis> axis) {
+    tt::ARCH arch, std::optional<DispatchCoreType> type, std::optional<DispatchCoreAxis> axis) {
     const auto resolved_type = type.value_or(DispatchCoreType::WORKER);
-    const auto resolved_axis = axis.value_or(
-        arch == tt::ARCH::BLACKHOLE && fabric_tensix_config == tt_fabric::FabricTensixConfig::DISABLED
-            ? DispatchCoreAxis::COL
-            : DispatchCoreAxis::ROW);
+    const auto resolved_axis = axis.value_or(default_dispatch_core_axis(arch));
     return DispatchCoreConfig{resolved_type, resolved_axis};
 }
 

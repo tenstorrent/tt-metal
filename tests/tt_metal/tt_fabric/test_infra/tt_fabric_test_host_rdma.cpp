@@ -68,17 +68,13 @@ tt_metal::CoreCoord service_core(ChipId chip) {
 
 }  // namespace
 
-std::optional<std::string> host_rdma_unsupported_reason(
-    tt::tt_fabric::Topology topology, tt::tt_fabric::FabricTensixConfig fabric_tensix_config, bool needs_service) {
+std::optional<std::string> host_rdma_unsupported_reason(tt::tt_fabric::Topology topology, bool needs_service) {
     const auto& context = tt_metal::MetalContext::instance();
     if (context.hal().get_arch() != tt::ARCH::BLACKHOLE) {
         return "the host_rdma channel is built on Blackhole only";
     }
     if (topology != tt::tt_fabric::Topology::Mesh && topology != tt::tt_fabric::Topology::Torus) {
         return "the host_rdma channel is built on 2D fabrics only";
-    }
-    if (fabric_tensix_config != tt::tt_fabric::FabricTensixConfig::DISABLED) {
-        return "the host_rdma channel is not built with a fabric Tensix extension";
     }
     if (context.rtoptions().get_fabric_graph_builder()) {
         return "the host_rdma channel is not built with TT_METAL_FABRIC_GRAPH_BUILDER";

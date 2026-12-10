@@ -194,8 +194,6 @@ TEST(MetalEnv, FabricSettingsDefaults) {
     EXPECT_EQ(desc.fabric_config, tt_fabric::FabricConfig::DISABLED);
     EXPECT_EQ(desc.reliability_mode, tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE);
     EXPECT_FALSE(desc.num_routing_planes.has_value());
-    EXPECT_EQ(desc.fabric_tensix_config, tt_fabric::FabricTensixConfig::DISABLED);
-    EXPECT_EQ(desc.fabric_udm_mode, tt_fabric::FabricUDMMode::DISABLED);
     EXPECT_EQ(desc.fabric_manager, tt_fabric::FabricManagerMode::DEFAULT);
     EXPECT_EQ(desc.mesh_id, tt_fabric::MeshId{0});
     EXPECT_EQ(desc.host_rank, tt_fabric::MESH_HOST_RANK_UNSET);
@@ -210,7 +208,6 @@ TEST(MetalEnv, ConfigureFabricStoresDescriptor) {
     fc.fabric_config = tt_fabric::FabricConfig::FABRIC_1D;
     fc.reliability_mode = tt_fabric::FabricReliabilityMode::RELAXED_SYSTEM_HEALTH_SETUP_MODE;
     fc.num_routing_planes = 4;
-    fc.fabric_tensix_config = tt_fabric::FabricTensixConfig::MUX;
     fc.mesh_id = tt_fabric::MeshId{1};
     fc.host_rank = tt_fabric::MeshHostRankId{2};
 
@@ -222,7 +219,6 @@ TEST(MetalEnv, ConfigureFabricStoresDescriptor) {
     EXPECT_EQ(stored.reliability_mode, tt_fabric::FabricReliabilityMode::RELAXED_SYSTEM_HEALTH_SETUP_MODE);
     EXPECT_TRUE(stored.num_routing_planes.has_value());
     EXPECT_EQ(stored.num_routing_planes.value(), 4);
-    EXPECT_EQ(stored.fabric_tensix_config, tt_fabric::FabricTensixConfig::MUX);
     EXPECT_EQ(stored.mesh_id, tt_fabric::MeshId{1});
     EXPECT_EQ(stored.host_rank, tt_fabric::MeshHostRankId{2});
 }
@@ -260,13 +256,10 @@ TEST(MetalEnv, ConfigureFabricMeshBindingFromDescriptor) {
 TEST(MetalEnv, ConfigureFabricLastCallWins) {
     MetalEnv env(wormhole_mock_descriptor());
     env.configure_fabric({.fabric_config = tt_fabric::FabricConfig::FABRIC_1D});
-    env.configure_fabric(
-        {.fabric_config = tt_fabric::FabricConfig::FABRIC_2D,
-         .fabric_tensix_config = tt_fabric::FabricTensixConfig::MUX});
+    env.configure_fabric({.fabric_config = tt_fabric::FabricConfig::FABRIC_2D});
 
     EXPECT_EQ(env.get_fabric_settings().fabric_config, tt_fabric::FabricConfig::FABRIC_2D);
     EXPECT_EQ(MetalEnvAccessor(env).impl().get_fabric_config(), tt_fabric::FabricConfig::FABRIC_2D);
-    EXPECT_EQ(MetalEnvAccessor(env).impl().get_fabric_tensix_config(), tt_fabric::FabricTensixConfig::MUX);
 }
 
 TEST(MetalEnv, ConfigureFabricNormalizesRoutingPlanes) {
@@ -312,13 +305,10 @@ TEST(MetalEnv, QueryThenConfigureFabric) {
 
 TEST(MetalEnv, AccessorFabricConfigMatchesRequest) {
     MetalEnv env(wormhole_mock_descriptor());
-    env.configure_fabric(
-        {.fabric_config = tt_fabric::FabricConfig::FABRIC_1D_RING,
-         .fabric_udm_mode = tt_fabric::FabricUDMMode::ENABLED});
+    env.configure_fabric({.fabric_config = tt_fabric::FabricConfig::FABRIC_1D_RING});
 
     MetalEnvImpl& accessor = MetalEnvAccessor(env).impl();
     EXPECT_EQ(accessor.get_fabric_config(), tt_fabric::FabricConfig::FABRIC_1D_RING);
-    EXPECT_EQ(accessor.get_fabric_udm_mode(), tt_fabric::FabricUDMMode::ENABLED);
 }
 
 // MGD_DEFAULT is resolved by the control plane from the mesh's dim_types and stored back as soon as the control plane

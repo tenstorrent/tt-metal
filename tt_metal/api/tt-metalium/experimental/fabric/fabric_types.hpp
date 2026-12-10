@@ -29,20 +29,6 @@ enum class FabricConfig : uint32_t {
     MGD_DEFAULT = 9  // The local mesh's default from its mesh graph descriptor dim_types; resolved when set
 };
 
-// tensix extension for fabric routers, used to build connections between worker - fabric router, upstream fabric router
-// - downstream fabric router.
-enum class FabricTensixConfig : uint32_t {
-    DISABLED = 0,  // not using tensix extension
-    MUX = 1,       // using mux kernel as tensix extension
-    UDM = 2,       // in udm (unified datamovement) mode, we build both mux and relay kernels as tensix extension
-};
-
-// Unified Datamovement knob for configuring fabric with different parameters
-enum class FabricUDMMode : uint32_t {
-    DISABLED = 0,
-    ENABLED = 1,
-};
-
 // Fabric manager mode configuration
 enum class FabricManagerMode : uint32_t {
     INIT_FABRIC = 1 << 0,
@@ -242,8 +228,6 @@ struct FabricSettings {
     tt_fabric::FabricReliabilityMode reliability_mode =
         tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE;
     std::optional<uint8_t> num_routing_planes = std::nullopt;
-    tt_fabric::FabricTensixConfig fabric_tensix_config = tt_fabric::FabricTensixConfig::DISABLED;
-    tt_fabric::FabricUDMMode fabric_udm_mode = tt_fabric::FabricUDMMode::DISABLED;
     tt_fabric::FabricManagerMode fabric_manager = tt_fabric::FabricManagerMode::DEFAULT;
     tt_fabric::FabricRouterConfig router_config = {};
     // This process's binding into the mesh graph descriptor. Defaults to mesh 0 with the host rank left to the

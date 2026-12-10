@@ -51,22 +51,6 @@
   budget_type: e2e
 
 # --- unit ---
-- id: bh-fabric-ttnn-udm-unit
-  name: fabric and ttnn UDM unit tests
-  cmd: |
-    ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="*Fabric2DUDMModeFixture.*"
-    ./build/test/ttnn/unit_tests_ttnn_udm
-  skus:
-    bh_loudbox:
-      timeout: 20
-    # bh_p300:
-    #   timeout: 20
-    bh_quietbox_2:
-      timeout: 20
-  owner_id: U07D5N7QL4U # Joseph Chu
-  team: scaleout
-  budget_type: e2e
-
 - id: bh-grid-20-cores-ttnn-sharding
   name: ttnn 20-core sharding unit tests
   cmd: pytest tests/ttnn/unit_tests/base_functionality/test_bh_20_cores_sharding.py::test_sharding_on_bh_20_cores

@@ -173,10 +173,6 @@ private:
     // One past the last byte of the last channel buffer.
     size_t channel_buffers_end_address = 0;
 
-    // Tensix configuration channel counts
-    static constexpr size_t num_sender_channels_with_tensix_config =
-        builder_config::num_sender_channels_with_tensix_config;
-
     // Channel size and buffer information per VC (VC × channel)
     std::array<std::array<std::size_t, builder_config::num_max_sender_channels>, builder_config::MAX_NUM_VCS>
         sender_channels_size_bytes = {};

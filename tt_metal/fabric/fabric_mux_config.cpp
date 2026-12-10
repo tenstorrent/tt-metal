@@ -208,10 +208,6 @@ FabricMuxConfig::FabricMuxConfig(
             fabric_router_config.channel_allocator.get())) {
         fabric_router_channel_num_buffers_ = static_channel_allocator->get_sender_channel_number_of_slots(0);
     }
-    connect_via_tensix_ = fabric_context.is_tensix_enabled();
-    if (connect_via_tensix_ && builder_context.has_tensix_config()) {
-        fabric_tensix_channel_num_buffers_ = builder_context.get_tensix_config().get_num_buffers_per_channel();
-    }
 }
 
 std::vector<uint32_t> FabricMuxConfig::get_fabric_mux_compile_time_main_args(
@@ -243,15 +239,9 @@ std::vector<uint32_t> FabricMuxConfig::get_fabric_mux_compile_time_main_args(
 }
 
 std::vector<uint32_t> FabricMuxConfig::get_fabric_mux_compile_time_args() const {
-    if (connect_via_tensix_) {
-        TT_FATAL(fabric_tensix_channel_num_buffers_ > 0, "Error, fabric tensix config is uninitialized");
-    } else {
-        TT_FATAL(
-            fabric_router_channel_num_buffers_ > 0, "Channel allocator must be a FabricStaticSizedChannelsAllocator.");
-    }
+    TT_FATAL(fabric_router_channel_num_buffers_ > 0, "Channel allocator must be a FabricStaticSizedChannelsAllocator.");
     auto ct_args = get_fabric_mux_compile_time_main_args(
-        connect_via_tensix_ ? fabric_tensix_channel_num_buffers_ : fabric_router_channel_num_buffers_,
-        /*wait_for_fabric_endpoint_ready=*/false);
+        fabric_router_channel_num_buffers_, /*wait_for_fabric_endpoint_ready=*/false);
     append_default_stream_ids_to_ct_args(ct_args);
     return ct_args;
 }

@@ -31,7 +31,7 @@
   owner_id: U08RRAU5E15 # Ridvan Song
 
 # ============================================================================
-# WH T3K (llmbox) — port of run_t3000_ttfabric_tests + wh-t3k-udm-tests inline block.
+# WH T3K (llmbox) — port of run_t3000_ttfabric_tests.
 # The `t3k fabric tests` entry below is also mirrored in
 # tests/pipeline_reorg/fabric_sanity_tests.yaml so the sanity pipeline retains
 # T3K fabric coverage (deliberate duplication — sanity smoke gate vs. deeper
@@ -48,18 +48,6 @@
   budget_type: unit
   owner_id: U06US5C7M7X # Sean Nijjar
   upload_benchmarks: true
-
-- name: t3k UDM tests
-  cmd: |
-    ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="Fabric2DUDMModeFixture.*"
-    ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="NightlyFabric2DUDMModeFixture.*"
-    ./build/test/ttnn/unit_tests_ttnn_udm
-  skus:
-    wh_llmbox_civ2:
-      timeout: 30
-  team: scaleout
-  budget_type: unit
-  owner_id: U06US5C7M7X # Sean Nijjar
 
 # ============================================================================
 # WH Galaxy 6U — port of wh-6u-fabric-tests inline block.
@@ -154,21 +142,6 @@
   budget_type: unit
   owner_id: U06US5C7M7X # Sean Nijjar
 
-- name: BH fabric UDM mode unit tests
-  cmd: |
-    ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="Fabric2DUDMModeFixture.*"
-    ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="NightlyFabric2DUDMModeFixture.*"
-  skus:
-    bh_loudbox:
-      timeout: 15
-    # bh_p300:
-    #   timeout: 15
-    bh_quietbox_2:
-      timeout: 15
-  team: scaleout
-  budget_type: unit
-  owner_id: U06US5C7M7X # Sean Nijjar
-
 # Every channel trimming gtest (fixtures and scenario suites are all named ChannelTrimming*), with both ERISCs and
 # with a single ERISC. Trimming mode decides which channels each ERISC services.
 - name: BH fabric channel trimming tests
@@ -185,19 +158,6 @@
   team: scaleout
   budget_type: unit
   owner_id: U0BRTUH9VE0 # Amogh Rajagopal
-
-- name: BH ttnn UDM unit tests
-  cmd: ./build/test/ttnn/unit_tests_ttnn_udm
-  skus:
-    bh_loudbox:
-      timeout: 10
-    # bh_p300:
-    #   timeout: 10
-    bh_quietbox_2:
-      timeout: 10
-  team: scaleout
-  budget_type: unit
-  owner_id: U06US5C7M7X # Sean Nijjar
 
 - name: BH fabric system health tests
   cmd: ./build/test/tt_metal/tt_fabric/test_system_health
