@@ -63,6 +63,7 @@ from helpers.stimuli_generator import (
     generate_stimuli,
 )
 from helpers.target_config import TestTargetConfig
+from helpers.test_config import BuildMode, TestConfig
 from helpers.test_variant_parameters import (
     APPROX_MODE,
     DATA_COPY_TYPE,
@@ -1940,7 +1941,14 @@ def formats_for_op(cfg: OpConfig) -> List[InputOutputFormat]:
 _assert_op_format_pairs_partition_configs()
 
 
+# Ops whose Quasar kernel ignores approx_mode and always runs one path, labelled with that path.
+# Sqrt calls _calculate_sqrt_ with APPROX hard-coded true (sfpu_operations_quasar.h).
+_FIXED_APPROX_MATHOPS = {MathOperation.Sqrt: ApproximationMode.Yes}
+
+
 def _approx_modes_for_mathop(mathop):
+    if mathop in _FIXED_APPROX_MATHOPS:
+        return [_FIXED_APPROX_MATHOPS[mathop]]
     if mathop in _APPROX_MATHOPS:
         return [ApproximationMode.No, ApproximationMode.Yes]
     return [ApproximationMode.No]
@@ -2308,6 +2316,10 @@ def run_eltwise_unary_sfpu_quasar(
     format_variant.apply_formats(configuration.formats_config)
 
     if is_perf:
+        # PerfConfig.run writes no stimuli, so write them here as the Wormhole/Blackhole perf path
+        # does: the SFPU timing is data-dependent. A compile-only run has no device to write to.
+        if TestConfig.BUILD_MODE != BuildMode.PRODUCE:
+            configuration.variant_stimuli.write(TestConfig.TENSIX_LOCATION)
         configuration.run(perf_report)
         return
 
