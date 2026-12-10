@@ -44,9 +44,7 @@ const KernelSpecName COMPUTE{"compute"};
 // block taller than 8 tiles, packs full tile rows into a staging buffer, and the writer copies the H datums of
 // each row into the shard at its row pitch. Quasar has no narrow-row pack, so it always stages and the writer
 // drops each row's padding.
-// Blocks taller than this many tiles always pack through the staging buffer, as on main. #12278 set the limit as a
-// temporary fix until pack_untilize is fully fixed; before it, such blocks couldn't pack_untilize at all, because
-// their tiles didn't fit in DEST.
+// Blocks taller than this many tiles always pack through the staging buffer.
 constexpr uint32_t MAX_UNSTAGED_HT = 8;
 
 TransposeWHShardedRMProgramFactory::OutputPath TransposeWHShardedRMProgramFactory::select_output_path(
@@ -202,9 +200,7 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
     });
 
     // Output staging buffer (only on the staging path, which Quasar always takes): compute packs each
-    // transposed column here and the writer copies it into the output shard. The legacy factory also
-    // allocated an "untilize" intermediate (c_26) on this path that no kernel referenced; it is not
-    // re-created here.
+    // transposed column here and the writer copies it into the output shard.
     if (use_out_staging) {
         uint32_t num_out_tiles = ht * 2;  // double buffer
         spec.dataflow_buffers.push_back(DataflowBufferSpec{
