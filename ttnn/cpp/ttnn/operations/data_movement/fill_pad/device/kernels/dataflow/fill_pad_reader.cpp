@@ -48,8 +48,8 @@
 void kernel_main() {
     constexpr auto W_tiles = get_arg(args::W_tiles);
     constexpr auto H_tiles = get_arg(args::H_tiles);
-    constexpr auto has_right_pad = get_arg(args::has_right_pad);
-    constexpr auto has_bottom_pad = get_arg(args::has_bottom_pad);
+    constexpr bool has_right_pad = get_arg(args::has_right_pad);
+    constexpr bool has_bottom_pad = get_arg(args::has_bottom_pad);
     [[maybe_unused]] constexpr auto elem_size = get_arg(args::elem_size);
 
     // Per-phase slice strides (meaningful only when the corresponding phase is active).

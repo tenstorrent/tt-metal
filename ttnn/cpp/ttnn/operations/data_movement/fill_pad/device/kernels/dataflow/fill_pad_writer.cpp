@@ -49,14 +49,14 @@ void kernel_main() {
     // has_right_pad / has_bottom_pad are carried as preprocessor defines (not CTAs),
     // because they gate references to the conditionally-bound right / bottom mask DFBs.
 #ifdef HAS_RIGHT_PAD
-    constexpr std::uint32_t has_right_pad = 1;
+    constexpr bool has_right_pad = true;
 #else
-    constexpr std::uint32_t has_right_pad = 0;
+    constexpr bool has_right_pad = false;
 #endif
 #ifdef HAS_BOTTOM_PAD
-    constexpr std::uint32_t has_bottom_pad = 1;
+    constexpr bool has_bottom_pad = true;
 #else
-    constexpr std::uint32_t has_bottom_pad = 0;
+    constexpr bool has_bottom_pad = false;
 #endif
 
     // Per-phase slice strides (meaningful only when the corresponding phase is active).
