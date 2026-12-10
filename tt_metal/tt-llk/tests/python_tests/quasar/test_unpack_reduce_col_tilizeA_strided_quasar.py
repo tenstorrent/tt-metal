@@ -12,6 +12,7 @@ from helpers.constraints import (
 )
 from helpers.format_config import DataFormat, FormatConfig
 from helpers.golden_generators import (
+    ReduceGapoolGolden,
     ReduceGolden,
     TilizeGolden,
     get_golden_generator,
@@ -57,6 +58,10 @@ from helpers.tile_shape import TileShape, construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 
 UNPACK_REDUCE_COL_TILIZEA_STRIDED_TILE_SIZES = SUPPORTED_TILE_SIZES
+# Tolerance against the Tf32 fidelity-phase model. tt-perfsim matches the model bit for bit, and a
+# kernel left at LoFi fails it on every Float32 Sum/Average row with a 32-bit dest.
+FIDELITY_PHASE_ATOL = 1e-3
+FIDELITY_PHASE_RTOL = 1e-3
 
 
 def generate_corner_case_input_dimensions(
@@ -98,6 +103,19 @@ def unpack_reduce_col_tilizeA_strided_math_fidelity(
     if pool_type == ReducePool.Max or formats.input_format.is_integer():
         return MathFidelity.LoFi
     return MathFidelity.HiFi4
+
+
+def runs_fidelity_phases(
+    math_fidelity: MathFidelity, formats: FormatConfig, dest_acc: DestAccumulation
+) -> bool:
+    """Only Float32 unpacked to Tf32 (32-bit dest) gives SrcA/SrcB low mantissa bits, so only then
+    does math_fidelity_schedule issue more than the LoFi phase; Float16_b sources run one phase.
+    """
+    return (
+        math_fidelity != MathFidelity.LoFi
+        and formats.input_format == DataFormat.Float32
+        and dest_acc == DestAccumulation.Yes
+    )
 
 
 def generate_unpack_reduce_col_tilizeA_strided_combinations(
@@ -368,3 +386,30 @@ def test_unpack_reduce_col_tilizeA_strided_quasar(
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format, tile_shape=tile_shape
     ), "Assert against golden failed"
+
+    if runs_fidelity_phases(math_fidelity, formats, dest_acc):
+        # The exact golden cannot tell the fidelity phases ran; the Tf32 phase model can.
+        fidelity_golden = get_golden_generator(ReduceGapoolGolden)(
+            golden_A,
+            src_B,
+            DataFormat.Float32,
+            reduce_dim,
+            math_fidelity,
+            tile_cnt_A,
+            tile_shape=tile_shape,
+            input_format=formats.input_format,
+            dest_acc=dest_acc,
+        )
+        fidelity_golden = torch.where(
+            reduced_row_mask(tile_cnt_A, tile_shape),
+            fidelity_golden,
+            torch.zeros_like(fidelity_golden),
+        )
+        assert passed_test(
+            fidelity_golden,
+            res_tensor,
+            formats.output_format,
+            tile_shape=tile_shape,
+            custom_atol=FIDELITY_PHASE_ATOL,
+            custom_rtol=FIDELITY_PHASE_RTOL,
+        ), f"{math_fidelity.name} phases did not run: result is off the phase model"
