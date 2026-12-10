@@ -2,6 +2,8 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import os
+
 import pytest
 
 import math
@@ -342,8 +344,10 @@ def test_matmul_decode_row_major_width_sharded_multi_row(device, m, k, n, num_in
     """ROW_MAJOR WIDTH_SHARDED A with M rows: each A core holds [M, K / cores], gathered and restriped
     into whole K rows so custom_mm runs once per row against the same weights. ``silu_mul`` builds A
     with ``silu(gate) * up`` on the sharded rows, as a shared expert feeds its down projection."""
-    if not is_blackhole() and m > 1:
-        pytest.skip("M > 1 ROW_MAJOR width-sharded A needs custom_mm (Blackhole)")
+    if not is_blackhole() and m > 1 and os.environ.get("TT_MATMUL_DECODE_WH_CUSTOM_MM") != "1":
+        pytest.skip(
+            "M > 1 ROW_MAJOR width-sharded A needs custom_mm (Blackhole, or Wormhole with TT_MATMUL_DECODE_WH_CUSTOM_MM=1)"
+        )
     torch.manual_seed(0)
     num_inputB_cores = n // 64
     grid = device.compute_with_storage_grid_size()

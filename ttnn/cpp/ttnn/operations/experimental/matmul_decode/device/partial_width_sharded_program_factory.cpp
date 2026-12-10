@@ -231,13 +231,13 @@ ttnn::device_operation::ProgramArtifacts create_two_hub_partial_artifacts(
     const uint32_t in1_k_block_tiles = Kc_tiles / num_k_blocks;
     // Streaming issues one custom_mm_block per pipe entry into the same DST tiles, so an entry's share
     // of Kc -- not just Kc itself -- has to be a legal kt_dim.
-    const bool use_custom_mm = device->arch() == tt::ARCH::BLACKHOLE && M_tiles == 1 &&
+    const bool use_custom_mm = custom_mm_arch(device->arch()) && M_tiles == 1 &&
                                is_custom_mm_in0_tile_height(inputA_tile_height) &&
                                is_custom_mm_kt_dim(in1_k_block_tiles) && is_custom_mm_ct_dim(Nc_tiles);
     if (!use_custom_mm) {
         std::string_view reason;
-        if (device->arch() != tt::ARCH::BLACKHOLE) {
-            reason = "custom_mm is Blackhole-only";
+        if (!custom_mm_arch(device->arch())) {
+            reason = "custom_mm needs Blackhole, or Wormhole with TT_MATMUL_DECODE_WH_CUSTOM_MM=1";
         } else if (!is_custom_mm_in0_tile_height(inputA_tile_height)) {
             reason = "in0 tile height is not in {1, 2, 4, 8}";
         } else if (M_tiles != 1) {

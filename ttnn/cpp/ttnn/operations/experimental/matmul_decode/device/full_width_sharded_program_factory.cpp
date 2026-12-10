@@ -369,7 +369,7 @@ ttnn::device_operation::ProgramArtifacts create_two_hub_artifacts(
     const bool in0_custom_mm_tile =
         in0_rm || (is_custom_mm_in0_tile_height(inputA_tile_height) && (inputA_tile_height > 1 || in0_rm_hs));
     const bool custom_mm_streams_ok = num_k_blocks == 1 || M_tiles == 1;
-    const bool use_custom_mm = in0_custom_mm_tile && device->arch() == tt::ARCH::BLACKHOLE &&
+    const bool use_custom_mm = in0_custom_mm_tile && custom_mm_arch(device->arch()) &&
                                !operation_attributes.all_gather && custom_mm_streams_ok &&
                                is_custom_mm_kt_dim(k_block_tiles) && is_custom_mm_ct_dim(inB_N_tiles_per_core);
     // custom_mm reads each row's K tiles contiguously, but the gather lays A out sender-major
@@ -397,8 +397,8 @@ ttnn::device_operation::ProgramArtifacts create_two_hub_artifacts(
         std::string_view reason;
         if (!in0_custom_mm_tile) {
             reason = "input A is neither ROW_MAJOR nor a TILE row block with an [h, 32] tile, h in {2, 4, 8}";
-        } else if (device->arch() != tt::ARCH::BLACKHOLE) {
-            reason = "custom_mm is Blackhole-only";
+        } else if (!custom_mm_arch(device->arch())) {
+            reason = "custom_mm needs Blackhole, or Wormhole with TT_MATMUL_DECODE_WH_CUSTOM_MM=1";
         } else if (operation_attributes.all_gather) {
             reason = "fused all-gather is not supported by custom_mm";
         } else if (!custom_mm_streams_ok) {
