@@ -63,8 +63,11 @@ struct SrcsLayout {
 
 /**
  * @brief CRTP base of a SrcS op: the SFPU-thread pipeline that unpacks L1_INPUTS inputs from L1 into SrcS, runs the
- *        op and packs the result to L1. Op supplies Layout, calculate() and optionally init_op() and
- *        hw_clears_valids.
+ *        op and packs the result to L1. Op supplies Layout and either calculate() or, with split_release = true,
+ *        load() and op_store(); it may supply init_op() and hw_clears_valids.
+ *
+ * A split op (see SfpuSrcsOpCommon) must set hw_clears_valids; run() calls load(), then issues the unpack of slice g+2,
+ * then calls op_store(). The done-bit rule it relies on is stated once, at split_release in ckernel_sfpu_add.h.
  *
  * @tparam Op: The op type deriving from this base.
  * @tparam L1_INPUTS: Number of inputs unpacked from L1, values = <1/2>
@@ -81,9 +84,10 @@ template <typename Op>
 struct SfpuSrcsOpCommon {
     // True when the op's own instructions release the SrcS banks (SFPLOADMACRO, or the SFPLOAD/SFPSTORE done bits).
     static constexpr bool hw_clears_valids = false;
-    // True when the op has load() / op_store() phases and releases the SrcS read bank on its last load (done=1). run()
-    // then issues the in0 unpack of slice g+2 before load() of slice g (its SrcS write stalls until the bank is released)
-    // and the in1 unpack of slice g+2 between load() and op_store().
+    // True when the op has load() / op_store() phases instead of calculate() and releases the SrcS read bank on its last
+    // load (done=1). run() then issues the in0 unpack of slice g+2 before load() of slice g (its SrcS write stalls until
+    // the bank is released) and the in1 unpack of slice g+2 between load() and op_store(). The done-bit rule is in
+    // ckernel_sfpu_add.h (split_release).
     static constexpr bool split_release = false;
 
     static void init_op() {}
