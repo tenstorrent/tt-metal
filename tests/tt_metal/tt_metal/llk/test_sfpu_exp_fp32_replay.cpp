@@ -71,8 +71,7 @@ struct ExpScale {
     std::string name() const { return fp32 ? fmt::format("fp32 0x{:08x}", bits) : fmt::format("fp16b 0x{:04x}", bits); }
     // The init and the call, as an SFPU_OP_CHAIN_0 define.
     std::string chain() const {
-        return fp32 ? fmt::format(
-                          "exp_scaled_tile_init(); exp_scaled_tile<false, true>(0, VectorMode::RC, 0x{:08x}u);", bits)
+        return fp32 ? fmt::format("exp_scaled_tile_init(); exp_scaled_tile<false>(0, 0x{:08x}u);", bits)
                     : fmt::format("exp_tile_init(); exp_tile<false, true>(0, VectorMode::RC, 0x{:04x});", bits);
     }
 };
@@ -321,7 +320,7 @@ void check_replay_against_sfpi(
 }
 
 // matmul_exp_matmul.cpp on one core; returns its two output tiles. With a scale, the exp between the products is
-// exp_tile<false, true> (fp16b scale) or exp_scaled_tile<false, true> (fp32 scale). The CBs stay Float32 in either
+// exp_tile<false, true> (fp16b scale) or exp_scaled_tile<false> (fp32 scale). The CBs stay Float32 in either
 // DEST mode; the inputs are exact in bf16.
 std::vector<uint32_t> run_matmul_exp_matmul(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device,

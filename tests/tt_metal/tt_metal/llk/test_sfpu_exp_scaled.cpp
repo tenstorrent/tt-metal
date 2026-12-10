@@ -34,8 +34,8 @@
 //
 // For each DEST mode and each fp32 scale s (neither exact in fp16b), one core runs reader_unary -> eltwise_sfpu ->
 // writer_unary three times over the same inputs:
-//   - exp_scaled_tile<false, true>(s): held against the host's exp(x * s), the product rounded to fp32;
-//   - exp_tile<false, true>(s >> 16) and exp_scaled_tile<false, true>(s & 0xFFFF0000): bit-identical, since exp_tile
+//   - exp_scaled_tile<false>(s): held against the host's exp(x * s), the product rounded to fp32;
+//   - exp_tile<false, true>(s >> 16) and exp_scaled_tile<false>(s & 0xFFFF0000): bit-identical, since exp_tile
 //     is exp_scaled_tile with the fp16b scale in the high half.
 // fp32 DEST takes the unpack-to-dest path from Float32 CBs; bf16 DEST uses Float16_b CBs and inputs exact in bf16.
 // The inputs times s stay inside [-80, 80], where the fp32 DEST exp is within 2e-6 of the host and the bf16 DEST
@@ -175,8 +175,7 @@ std::string exp_tile_chain(uint32_t scale_fp16b) {
 }
 
 std::string exp_scaled_tile_chain(uint32_t scale_fp32) {
-    return fmt::format(
-        "exp_scaled_tile_init(); exp_scaled_tile<false, true>(0, VectorMode::RC, 0x{:08x}u);", scale_fp32);
+    return fmt::format("exp_scaled_tile_init(); exp_scaled_tile<false>(0, 0x{:08x}u);", scale_fp32);
 }
 
 void check_exp_scaled(const std::shared_ptr<distributed::MeshDevice>& mesh_device, bool fp32_dest, uint32_t scale) {
