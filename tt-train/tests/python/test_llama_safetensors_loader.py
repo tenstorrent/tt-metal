@@ -43,8 +43,6 @@ from ttml.models.llama import (
     Llama,
     LlamaConfig,
     LlamaRopeScalingConfig,
-    export_hf_checkpoint,
-    export_hf_model,
     hf_layout,
     load_from_safetensors,
     safetensors_loader,
@@ -1227,6 +1225,11 @@ class TestWriteHf:
             write_hf([], self.LAYOUT, nested, np.float32)
         assert not (tmp_path / "missing_a").exists()
 
+    def test_export_hf_requires_model_hf_layout_when_layout_omitted(self, tmp_path, expect_error):
+        with expect_error(TypeError, "does not define hf_layout"):
+            export_hf(object(), tmp_path / "out")
+        assert not (tmp_path / "out").exists()
+
     def test_validates_hf_source_dir_and_preserves_prior_export_on_error(self, tmp_path, expect_error):
         src = tmp_path / "src"
         src.mkdir()
@@ -1428,7 +1431,7 @@ class TestExportHfModel:
         model = Llama(LlamaConfig.from_hf(source, max_position_embeddings=SEQ_LEN))
         load_from_safetensors(model, source)
 
-        export = export_hf_model(model, tmp_path / "export", hf_source_dir=source)
+        export = export_hf(model, tmp_path / "export", hf_source_dir=source)
 
         exported = read_safetensors_dir(export)
         assert_same_tensors(exported, read_safetensors_dir(source))
@@ -1447,7 +1450,7 @@ class TestExportHfModel:
         model = Llama(LlamaConfig.from_hf(source, max_position_embeddings=SEQ_LEN))
         load_from_safetensors(model, source)
 
-        export = export_hf_model(model, tmp_path / "export", hf_source_dir=source, max_shard_size=SHARD_BYTES)
+        export = export_hf(model, tmp_path / "export", hf_source_dir=source, max_shard_size=SHARD_BYTES)
         assert (export / "model.safetensors.index.json").is_file()
 
         reference = transformers.AutoModelForCausalLM.from_pretrained(source, dtype=torch.float32)
@@ -1462,16 +1465,16 @@ class TestExportHfModel:
     def test_drops_the_vocab_padding(self, tmp_path):
         model, hf = loaded_model(tmp_path / "source", vocab_size=VOCAB - 8)
         assert model.padded_vocab_size > VOCAB - 8, "premise: the model rounds the vocab up"
-        assert_same_tensors(read_safetensors_dir(export_hf_model(model, tmp_path / "export")), hf)
+        assert_same_tensors(read_safetensors_dir(export_hf(model, tmp_path / "export")), hf)
 
     def test_writes_an_fp32_model_as_fp32(self, tmp_path):
         model, hf = loaded_model(tmp_path / "source", dtype=np.float32, stored=ttnn.DataType.FLOAT32)
-        assert_same_tensors(read_safetensors_dir(export_hf_model(model, tmp_path / "export")), hf)
+        assert_same_tensors(read_safetensors_dir(export_hf(model, tmp_path / "export")), hf)
 
     @pytest.mark.parametrize("dtype", [np.float32, np.float16], ids=["f32", "f16"])
     def test_writes_the_dtype_it_is_asked_for(self, tmp_path, dtype):
         model, hf = loaded_model(tmp_path / "source")
-        exported = read_safetensors_dir(export_hf_model(model, tmp_path / "export", dtype=dtype))
+        exported = read_safetensors_dir(export_hf(model, tmp_path / "export", dtype=dtype))
         assert_same_tensors(exported, {name: value.astype(dtype) for name, value in hf.items()})
 
     def test_writes_shards_that_load_back(self, tmp_path):
@@ -1479,10 +1482,10 @@ class TestExportHfModel:
         the loader would read too. Loading them gives back the model's values."""
         model, hf = loaded_model(tmp_path / "source")
         export = tmp_path / "export"
-        export_hf_model(model, export)
+        export_hf(model, export)
         assert (export / "model.safetensors").is_file(), "premise: the first export is one file"
 
-        export_hf_model(model, export, max_shard_size=SHARD_BYTES)
+        export_hf(model, export, max_shard_size=SHARD_BYTES)
 
         shards = sorted(path.name for path in export.glob("*.safetensors"))
         assert len(shards) > 1 and "model.safetensors" not in shards, shards
@@ -1512,7 +1515,7 @@ class TestExportHfModel:
         earlier.write_bytes(b"an earlier export")
 
         with expect_error(NotImplementedError, biases[0]):
-            export_hf_model(model, export)
+            export_hf(model, export)
 
         assert sorted(path.name for path in export.iterdir()) == ["model.safetensors"]
         assert earlier.read_bytes() == b"an earlier export"
@@ -1522,7 +1525,7 @@ class TestExportHfModel:
         model, _ = loaded_model(tmp_path / "source", weight_tying=WeightTyingType.Enabled)
         untied_layout = hf_layout(coverage_config(weight_tying=WeightTyingType.Disabled))
         with expect_error(RuntimeError, "has no parameters"):
-            export_hf(model, untied_layout, tmp_path / "export", dtype=dtype)
+            export_hf(model, tmp_path / "export", dtype=dtype, layout=untied_layout)
         assert not (tmp_path / "export").exists()
 
     @pytest.mark.parametrize("tying", TYINGS, ids=lambda v: v.name)
@@ -1531,7 +1534,7 @@ class TestExportHfModel:
         model, hf = loaded_model(tmp_path / "source", weight_tying=tying)
         ckpt = tmp_path / "ckpt"
         dcp.save(str(ckpt), model=model)
-        export = export_hf_checkpoint(ckpt, model.config, tmp_path / "export")
+        export = export_hf_from_checkpoint(ckpt, model.config, tmp_path / "export")
         assert_same_tensors(read_safetensors_dir(export), hf)
 
 
@@ -1603,7 +1606,7 @@ class TestExportTensorParallelModel:
         hf = write_hf_checkpoint(source, hf_tensors(vocab=vocab, dtype=ml_dtypes.bfloat16, tied=tied))
         model = Llama(e2e_config(TPStrategy.TENSOR, placement, tying, vocab_size=vocab))
         load_from_safetensors(model, source)
-        assert_same_tensors(read_safetensors_dir(export_hf_model(model, tmp_path / "export")), hf)
+        assert_same_tensors(read_safetensors_dir(export_hf(model, tmp_path / "export")), hf)
 
     def test_a_tp_dcp_checkpoint_exports_offline(self, tmp_path):
         source = tmp_path / "source"
@@ -1612,7 +1615,7 @@ class TestExportTensorParallelModel:
         model = Llama(e2e_config(TPStrategy.TENSOR, EmbeddingPlacement.VocabParallel))
         load_from_safetensors(model, source)
         dcp.save(str(tmp_path / "ckpt"), model=model)
-        export = export_hf_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "export")
+        export = export_hf_from_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "export")
         assert_same_tensors(read_safetensors_dir(export), hf)
 
     def test_segments_the_layer_declares_wrong_are_refused_before_anything_is_written(self, tmp_path, expect_error):
@@ -1626,11 +1629,11 @@ class TestExportTensorParallelModel:
         # and v out of the wrong rows.
         model.blocks[0].attention.qkv_linear.weight.checkpoint_layout = {"fused": (2, (kv_rows, q_rows, kv_rows))}
         with expect_error(ValueError, "disagree"):
-            export_hf_model(model, tmp_path / "export")
+            export_hf(model, tmp_path / "export")
         assert not (tmp_path / "export").exists()
         dcp.save(str(tmp_path / "ckpt"), model=model)  # the checkpoint records the declaration as well
         with expect_error(ValueError, "disagree"):
-            export_hf_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "offline")
+            export_hf_from_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "offline")
         assert not (tmp_path / "offline").exists()
 
 

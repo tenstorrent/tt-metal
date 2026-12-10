@@ -459,39 +459,3 @@ def hf_layout(config: LlamaConfig, parameter_names: Iterable[str] | None = None)
         )
         for rule in _rules(config, names)
     }
-
-
-def export_hf_model(
-    model: Llama,
-    out_dir: str | os.PathLike,
-    hf_source_dir: str | os.PathLike | None = None,
-    max_shard_size: int | str = "5GB",
-    dtype: np.dtype | type | None = None,
-) -> Path:
-    """Write *model* as a HuggingFace Llama model directory, the inverse of ``load_from_safetensors``.
-
-    q/k rows are permuted back, fused parameters split, vocab padding dropped, and a tied embedding written once; the
-    files are laid out by ``ttml.export.export_hf``, which has the arguments and what it raises. The model may be
-    sharded over DP, FSDP or TP: each parameter is gathered and put in canonical layout first. A parameter with no HF
-    tensor to write it to (an attention bias) fails the export instead of being dropped.
-    """
-    from ttml.export import export_hf
-
-    return export_hf(model, hf_layout(model.config, model.parameters()), out_dir, hf_source_dir, max_shard_size, dtype)
-
-
-def export_hf_checkpoint(
-    ckpt_dir: str | os.PathLike,
-    config: LlamaConfig,
-    out_dir: str | os.PathLike,
-    hf_source_dir: str | os.PathLike | None = None,
-    max_shard_size: int | str = "5GB",
-    dtype: np.dtype | type | None = None,
-) -> Path:
-    """Write the Llama in the dcp checkpoint at *ckpt_dir*, built from *config*, as a HuggingFace model directory,
-    on the host with no device (``ttml.export.export_hf_from_checkpoint``)."""
-    from ttml.export import export_hf_from_checkpoint
-
-    return export_hf_from_checkpoint(
-        ckpt_dir, lambda names: hf_layout(config, names), out_dir, hf_source_dir, max_shard_size, dtype
-    )

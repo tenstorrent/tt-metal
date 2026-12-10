@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from math import sqrt
 from pathlib import Path
@@ -210,6 +210,10 @@ class LlamaConfig:
             rope_scaling=rope_scaling,
         )
         return cls(**{**architecture, **overrides})
+
+    def hf_layout(self, parameter_names: Optional[Iterable[str]] = None):
+        """Map each parameter of a Llama built from this config to the HF tensors its rows hold."""
+        return hf_layout(self, parameter_names)
 
 
 class Llama(AbstractModuleBase):
@@ -420,8 +424,12 @@ class Llama(AbstractModuleBase):
             )
         return ttml.autograd.create_tensor(self._tp_vocab_pad_bias, requires_grad=False)
 
+    def hf_layout(self):
+        """Map each parameter of this Llama to the HF tensors its rows hold."""
+        return hf_layout(self.config, self.parameters())
 
-from .safetensors_loader import export_hf_checkpoint, export_hf_model, hf_layout, load_from_safetensors
+
+from .safetensors_loader import hf_layout, load_from_safetensors
 from .flops import calculate_flops_per_token
 
 __all__ = [
@@ -429,8 +437,6 @@ __all__ = [
     "LlamaConfig",
     "LlamaRopeScalingConfig",
     "calculate_flops_per_token",
-    "export_hf_checkpoint",
-    "export_hf_model",
     "hf_layout",
     "load_from_safetensors",
 ]
