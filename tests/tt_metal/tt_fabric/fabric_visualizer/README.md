@@ -28,8 +28,8 @@ fabric_visualizer/
 
 | Binary | Sources | Tests |
 |---|---|---|
-| `fabric_visualizer_common_unit_tests` | `common/unit/` | The JSON reader, the serializer's generic rules and the enum and kind spellings. Links no `tt_metal`. |
-| `fabric_manifest_unit_tests` | `manifest/unit/`, `manifest/support/` | The manifest's model, writer, reader, validators and docs, on hand-built facts. |
+| `fabric_visualizer_common_unit_tests` | `common/unit/` | The serializer's generic rules, TypeScript emitter, and enum/kind spellings. Links no `tt_metal`. |
+| `fabric_manifest_unit_tests` | `manifest/unit/`, `manifest/support/` | The manifest's model, writer, reader, and validators, on hand-built facts. |
 
 ## Device tests
 
@@ -102,6 +102,3 @@ suite from the script.
   `every_fixture_check` in `fixture/test_visualizer_fixtures.cpp`,
 - an entry in the script's `fixture_check_prefix`, so `COMPONENT` can select it,
 - any after-run checks, in stage 3 of the script.
-
-The manifest's own testing notes, such as what a manifest check compares against, are in the manifest's
-[README](../../../../tt_metal/fabric/debug/visualizer/manifest/README.md), under "Testing".

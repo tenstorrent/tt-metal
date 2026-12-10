@@ -795,8 +795,7 @@ struct FabricInfo {
     IntermeshVc intermesh_vc;
 };
 
-// Everything the sources read for one rank's manifest, one member per block they fill. The writer turns it into the
-// JSON, and derives the types and vocabulary blocks from it.
+// Everything the sources read for one rank's manifest, one member per block they fill.
 struct ManifestFacts {
     RunInfo run;
     FabricInfo fabric;

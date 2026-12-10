@@ -75,7 +75,6 @@ set(FABRIC_VISUALIZER_COMMON_UNIT_TESTS_SRC
 set(FABRIC_MANIFEST_UNIT_TESTS_SRC
     fabric_visualizer/manifest/support/manifest_checks.cpp
     fabric_visualizer/manifest/support/manifest_test_facts.cpp
-    fabric_visualizer/manifest/unit/test_docs.cpp
     fabric_visualizer/manifest/unit/test_model.cpp
     fabric_visualizer/manifest/unit/test_names.cpp
     fabric_visualizer/manifest/unit/test_padding.cpp

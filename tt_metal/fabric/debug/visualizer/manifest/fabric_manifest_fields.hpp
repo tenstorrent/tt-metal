@@ -24,7 +24,6 @@
 #include <reflect>
 #include <hostdevcommon/fabric_common.h>
 #include <tt_stl/assert.hpp>
-#include <tt_stl/type_name.hpp>
 
 #include "tt_metal/fabric/erisc_datamover_builder.hpp"
 #include "tt_metal/hw/inc/hostdev/fabric_edm_packet_header.hpp"
@@ -156,7 +155,6 @@ enum class FieldsOwner : uint8_t { ROUTER, SENDER_CHANNEL, RECEIVER_CHANNEL, DOW
 
 // A typed fields struct's source table:
 //   - `static constexpr FieldsOwner owner`: what the fields belong to.
-//   - `static constexpr std::string_view fields_path`: where each owner's fields sit in the manifest, below the chip.
 //   - `static constexpr std::array<MemberSource, N> sources`: one per member.
 // A table is also listed in SourcedFieldsTypes, below the tables, which every walk over all tables reads.
 template <typename Fields>
@@ -196,21 +194,6 @@ consteval MemberKind member_kind() {
 // The type of Fields' member at Index.
 template <typename Fields, std::size_t Index>
 using fields_member_t = std::remove_cvref_t<decltype(reflect::get<Index>(std::declval<Fields&>()))>;
-
-// The name a member's value is read as: an L1At's or StreamReg's T's registered name, or an enum's name. Empty for a
-// number or flag.
-template <typename Member>
-constexpr std::string_view member_value_type_name() {
-    if constexpr (ttsl::is_specialization_v<Member, std::optional>) {
-        return member_value_type_name<typename Member::value_type>();
-    } else if constexpr (is_l1_at_v<Member> || is_stream_reg_v<Member>) {
-        return get_manifest_type_name<typename Member::value_type>();
-    } else if constexpr (std::is_enum_v<Member>) {
-        return ttsl::short_type_name<Member>;
-    } else {
-        return {};
-    }
-}
 
 // Whether the builder feeds `source` only in some configs.
 constexpr bool is_gated(const Source& source) {
@@ -324,18 +307,9 @@ consteval bool sources_match_members() {
     }(std::make_index_sequence<num_members>{});
 }
 
-// Calls f(source, std::type_identity<Member>{}) for each member of Fields, with its source table entry, in order.
-template <typename Fields, typename F>
-constexpr void for_each_sourced_member(F&& f) {
-    [&]<std::size_t... Index>(std::index_sequence<Index...>) {
-        (f(SourceTable<Fields>::sources[Index], std::type_identity<fields_member_t<Fields, Index>>{}), ...);
-    }(std::make_index_sequence<reflect::size<Fields>()>{});
-}
-
 template <>
 struct SourceTable<RouterFields> {
     static constexpr FieldsOwner owner = FieldsOwner::ROUTER;
-    static constexpr std::string_view fields_path = "routers.<key>.fields";
     static constexpr auto sources = [] {
         using enum FieldCategory;
         return std::to_array<MemberSource>({
@@ -608,7 +582,6 @@ static_assert(sources_match_members<RouterFields>());
 template <>
 struct SourceTable<SenderChannelFields> {
     static constexpr FieldsOwner owner = FieldsOwner::SENDER_CHANNEL;
-    static constexpr std::string_view fields_path = "routers.<key>.channels.senders.vc<v>.ch<c>.fields";
     static constexpr auto sources = [] {
         using enum FieldCategory;
         return std::to_array<MemberSource>({
@@ -674,7 +647,6 @@ static_assert(sources_match_members<SenderChannelFields>());
 template <>
 struct SourceTable<ReceiverChannelFields> {
     static constexpr FieldsOwner owner = FieldsOwner::RECEIVER_CHANNEL;
-    static constexpr std::string_view fields_path = "routers.<key>.channels.receivers.vc<v>.ch<c>.fields";
     static constexpr auto sources = [] {
         using enum FieldCategory;
         return std::to_array<MemberSource>({
@@ -751,7 +723,6 @@ static_assert(sources_match_members<ReceiverChannelFields>());
 template <>
 struct SourceTable<DownstreamEdgeFields> {
     static constexpr FieldsOwner owner = FieldsOwner::DOWNSTREAM_EDGE;
-    static constexpr std::string_view fields_path = "routers.<key>.intra_chip_downstream_edges.vc<v>.edge<n>.fields";
     static constexpr auto sources = [] {
         using enum FieldCategory;
         return std::to_array<MemberSource>({

@@ -118,49 +118,6 @@ void check_optional_l1(const std::optional<Region>& region, const std::string& p
     }
 }
 
-// Calls f(region) for every L1 region the router describes.
-template <typename F>
-void for_each_router_l1(const Router& router, F&& f) {
-    for (const content::L1& counters : router.credit_counters.entries) {
-        f(counters);
-    }
-    const auto each_typed_region = [&](const auto& fields_by_erisc) {
-        for (const auto& fields : fields_by_erisc) {
-            for_each_region_member(
-                fields,
-                ttsl::overloaded{
-                    [&](std::string_view /*member*/, const content::L1& region) { f(region); },
-                    [](std::string_view /*member*/, const content::StreamReg& /*stream*/) {},
-                });
-        }
-    };
-    each_typed_region(router.fields);
-    for (const auto& senders : router.channels.senders) {
-        for (const auto& sender : senders) {
-            if (sender.ring_buffer.has_value()) {
-                f(*sender.ring_buffer);
-            }
-            each_typed_region(sender.fields);
-        }
-    }
-    for (const auto& receivers : router.channels.receivers) {
-        for (const auto& receiver : receivers) {
-            if (receiver.ring_buffer.has_value()) {
-                f(*receiver.ring_buffer);
-            }
-            each_typed_region(receiver.fields);
-        }
-    }
-    for (const auto& edges : router.intra_chip_downstream_edges) {
-        for (const auto& edge : edges) {
-            each_typed_region(edge.fields);
-        }
-    }
-    if (router.leftover_l1.has_value()) {
-        f(*router.leftover_l1);
-    }
-}
-
 // A 2D router's live downstreams: each VC's holds real directions, in enum order, each once.
 void check_live_downstreams(const Router& router, const std::string& path, Violations& violations) {
     if (!router.live_downstreams.has_value()) {
@@ -457,9 +414,14 @@ void check_host_clears(const ManifestFacts& facts, Violations& violations) {
                 }
                 for (const Router& router : chip.local->routers) {
                     bool starts_a_region = false;
-                    for_each_router_l1(router, [&](const content::L1& region) {
-                        starts_a_region = starts_a_region || region.address == clear.address;
-                    });
+                    for_each_router_region(
+                        router,
+                        ttsl::overloaded{
+                            [&](std::string_view /*path*/, const content::L1& region) {
+                                starts_a_region = starts_a_region || region.address == clear.address;
+                            },
+                            [](std::string_view /*path*/, const content::StreamReg& /*stream*/) {},
+                        });
                     if (!starts_a_region) {
                         violations.add(
                             fmt::format("/fabric/host_clears/{}", index),
