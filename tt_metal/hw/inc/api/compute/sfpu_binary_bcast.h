@@ -197,7 +197,8 @@ ALWI void sfpu_mul_bcast_col(uint32_t dst_data_idx, uint32_t dst_col_vec_idx, Ve
  * Inf/NaN in non-zero columns cannot corrupt the result).
  *
  * The DST register buffer must be in acquired state via *acquire_dst* call.
- * Requires a prior call to `sfpu_bcast_col_init()` (or any `sfpu_*_bcast_col_init()`).
+ * Does not rely on the persistent column-broadcast mask in LREG6 or replay
+ * slots from `sfpu_bcast_col_init()` (standard SFPU config only).
  * Not supported on Quasar: a kernel that calls it fails to build.
  *
  * Return value: None
