@@ -6,6 +6,8 @@
 import ttnn
 from models.experimental.ops.quasar.gpt_oss.config import Mode
 
+from models.experimental.ops.quasar.gpt_oss.tt import prefetch
+
 from .config import ExpertConfig, ProgramConfig
 from .operations import apply_expert_parallel_allreduce, apply_swiglu, apply_tensor_parallel_allreduce
 from .weights import ExpertWeights
@@ -27,6 +29,27 @@ def down_output_memory_config(down_input, output_width, mesh_device):
     output_bytes = input_bytes // down_input.padded_shape[-1] * output_width
     l1_bank_size = ttnn._ttnn.reports.get_device_info(mesh_device).l1_bank_size
     if (input_bytes + output_bytes) / num_banks > l1_bank_size / 2:
+        return ttnn.DRAM_MEMORY_CONFIG
+    return ttnn.L1_MEMORY_CONFIG
+
+
+def gate_up_output_memory_config(num_experts, width, mesh_device):
+    """Memory config for the gate and up projection outputs: SRAM, unless they do not fit there.
+
+    Each output is `[1, num_experts, 32, width]` in bfloat8_b, interleaved over every core's SRAM bank. `gate` and
+    `up` are live together, and SwiGLU adds two more temporaries of the same size (`gate_alpha`, `gate_sigmoid`), so
+    four such tensors must fit. On a small device (for example 2 cores) they take more than a bank holds and push
+    the SRAM allocations down into the region the next op's circular buffers need, so they go to DRAM. Half a
+    bank is the limit, which leaves the other half for the op's circular buffers and other live tensors.
+    """
+    grid = mesh_device.compute_with_storage_grid_size()
+    num_banks = grid.x * grid.y
+    tile_h = tile_w = 32
+    bfloat8_b_tile_bytes = tile_h * tile_w + 64  # 1 byte per element plus the shared exponents
+    tiles = num_experts * (-(-width // tile_w))
+    tensor_bytes = tiles * bfloat8_b_tile_bytes
+    l1_bank_size = ttnn._ttnn.reports.get_device_info(mesh_device).l1_bank_size
+    if 4 * tensor_bytes / num_banks > l1_bank_size / 2:
         return ttnn.DRAM_MEMORY_CONFIG
     return ttnn.L1_MEMORY_CONFIG
 
@@ -89,8 +112,12 @@ def decode_forward(
     num_experts_per_tok = config.num_experts_per_tok // ep
     output_tile = ttnn.Tile([32, 32])
 
+    gate_up_memory_config = gate_up_output_memory_config(
+        config.num_experts, weights.intermediate_size_per_device, mesh_device
+    )
+
     # Gate projection
-    gate = ttnn.sparse_matmul(
+    gate = prefetch.sparse_matmul(
         hidden_states,
         weights.gate_proj,
         sparsity=sparsity,
@@ -102,7 +129,7 @@ def decode_forward(
         # the receivers deadlock in noc_semaphore_wait. Inferring the count is robust.
         # See tenstorrent/tt-metal#45943 (op deadlock) / #45052 (gpt-oss hang).
         nnz=None,
-        memory_config=ttnn.L1_MEMORY_CONFIG,
+        memory_config=gate_up_memory_config,
         output_tile=output_tile,
         program_config=program_config.get_decode_gate_up_config(
             hidden_states.shape[2], weights.gate_proj.shape[3], k=hidden_states.shape[-1]
@@ -116,7 +143,7 @@ def decode_forward(
     gate = ttnn.add(gate, weights.gate_proj_bias, output_tensor=gate)
 
     # Up projection
-    up = ttnn.sparse_matmul(
+    up = prefetch.sparse_matmul(
         hidden_states,
         weights.up_proj,
         sparsity=sparsity,
@@ -128,7 +155,7 @@ def decode_forward(
         # the receivers deadlock in noc_semaphore_wait. Inferring the count is robust.
         # See tenstorrent/tt-metal#45943 (op deadlock) / #45052 (gpt-oss hang).
         nnz=None,
-        memory_config=ttnn.L1_MEMORY_CONFIG,
+        memory_config=gate_up_memory_config,
         output_tile=output_tile,
         program_config=program_config.get_decode_gate_up_config(
             hidden_states.shape[2], weights.up_proj.shape[3], k=hidden_states.shape[-1]
@@ -148,7 +175,7 @@ def decode_forward(
     down_input = ttnn.transpose(down_input, 1, 0)
     down_input = ttnn.reshape(down_input, (1, config.num_experts, seq_len, weights.intermediate_size_per_device))
     # Down projection
-    down = ttnn.sparse_matmul(
+    down = prefetch.sparse_matmul(
         down_input,
         weights.down_proj,
         sparsity=sparsity,

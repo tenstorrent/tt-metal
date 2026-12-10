@@ -12,11 +12,11 @@
 
 #include <enchantum/enchantum.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
-#include <tt-metalium/experimental/fabric/physical_descriptor_builder.hpp>
-#include <tt-metalium/experimental/fabric/physical_node_id.hpp>
-#include <tt-metalium/experimental/fabric/physical_system_descriptor.hpp>
-#include <tt-metalium/experimental/fabric/topology_mapper.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
+#include "tt_metal/fabric/physical_descriptor_builder.hpp"
+#include "tt_metal/fabric/physical_node_id.hpp"
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
+#include "tt_metal/fabric/topology_mapper.hpp"
 #include <tt_stl/assert.hpp>
 
 #include "llrt/tt_cluster.hpp"
@@ -143,13 +143,12 @@ std::vector<UnusedLink> unused_links(
                 .trained = cluster.is_ethernet_link_up(chip, core)});
         }
 
-        const auto asic = control_plane.get_asic_id_from_fabric_node_id(node);
+        const auto address = mapper.get_physical_node_id_from_fabric_node_id(node);
         std::map<chan_id_t, uint64_t> live;
-        for (const auto& [peer, c] : psd.get_eth_links(asic, /*outside_job=*/true)) {
+        for (const auto& [peer, c] : psd.get_eth_links(psd.get_asic_id(address), /*outside_job=*/true)) {
             live.emplace(c.src_chan, *peer);
         }
-        const auto address = psd.find_physical_node_id(asic);
-        const auto fsd_asic = fsd && address ? fsd->find_asic_id(*address) : std::nullopt;
+        const auto fsd_asic = fsd ? fsd->find_asic_id(address) : std::nullopt;
         if (!fsd_asic) {
             continue;
         }
@@ -233,25 +232,76 @@ std::vector<PerimeterPort> perimeter_ports(
             .peer_asic = l.peer_asic,
             .peer_chan = l.peer_chan});
     }
-    std::sort(out.begin(), out.end(), [](const PerimeterPort& a, const PerimeterPort& b) {
-        return std::tie(a.node, a.direction, a.plane) < std::tie(b.node, b.direction, b.plane);
-    });
+    number_live_planes_first(out);
     return out;
 }
 
-std::vector<Port> ports_from_perimeter(const std::vector<PerimeterPort>& perimeter) {
-    std::vector<Port> ports;
+void number_live_planes_first(std::vector<PerimeterPort>& perimeter) {
+    // per side: live before down, each in channel order
+    std::sort(perimeter.begin(), perimeter.end(), [](const PerimeterPort& a, const PerimeterPort& b) {
+        return std::make_tuple(a.node, a.direction, !a.link_trained, a.eth_chan) <
+               std::make_tuple(b.node, b.direction, !b.link_trained, b.eth_chan);
+    });
+    std::map<std::pair<FabricNodeId, RoutingDirection>, uint32_t> next_plane;
+    for (auto& p : perimeter) {
+        p.plane = next_plane[{p.node, *p.direction}]++;
+    }
+}
+
+std::map<std::tuple<FabricNodeId, RoutingDirection, uint32_t>, uint32_t> relay_planes(
+    const std::vector<PerimeterPort>& perimeter) {
+    std::map<std::pair<FabricNodeId, RoutingDirection>, std::pair<std::vector<uint32_t>, std::vector<uint32_t>>> sides;
     for (const auto& p : perimeter) {
-        // no router on a dead link yet, so its plane is a gap (#65596)
-        if (!p.link_trained) {
+        auto& [live, dead] = sides[{p.node, *p.direction}];
+        (p.link_trained ? live : dead).push_back(p.plane);
+    }
+    std::map<std::tuple<FabricNodeId, RoutingDirection, uint32_t>, uint32_t> relays;
+    for (auto& [side, planes] : sides) {
+        auto& [live, dead] = planes;
+        if (live.empty()) {
             continue;
+        }
+        std::sort(live.begin(), live.end());
+        std::sort(dead.begin(), dead.end());
+        // one relay into each router: the first dead planes into the live ones, the rest down the chain
+        for (size_t k = 0; k < dead.size(); ++k) {
+            relays[{side.first, side.second, dead[k]}] = k < live.size() ? live[k] : dead[k - live.size()];
+        }
+    }
+    return relays;
+}
+
+std::vector<Port> ports_from_perimeter(const std::vector<PerimeterPort>& perimeter, const std::vector<Port>& domain_ports) {
+    // a down link relays only on a plane its chip routes on: the down links take the planes after the live ones, so one
+    // past the chip's planes carries nothing (a chip with no domain port is its whole domain and keeps them all)
+    std::map<FabricNodeId, std::set<uint32_t>> chip_planes;
+    for (const auto& p : domain_ports) {
+        chip_planes[p.node].insert(p.plane);
+    }
+    std::vector<PerimeterPort> kept;
+    std::copy_if(perimeter.begin(), perimeter.end(), std::back_inserter(kept), [&](const PerimeterPort& p) {
+        const auto it = chip_planes.find(p.node);
+        return p.link_trained || it == chip_planes.end() || it->second.contains(p.plane);
+    });
+    const auto relays = relay_planes(kept);
+    std::vector<Port> ports;
+    for (const auto& p : kept) {
+        std::optional<uint32_t> relay_plane;
+        if (!p.link_trained) {
+            const auto it = relays.find({p.node, *p.direction, p.plane});
+            if (it == relays.end()) {
+                // no live link on this side to relay through, so its plane is a gap
+                continue;
+            }
+            relay_plane = it->second;
         }
         ports.push_back(Port{
             .node = p.node,
             .direction = p.direction,
             .plane = p.plane,
             .peer = p.node,
-            .capability = EdgeCapability::INTERDOMAIN});
+            .capability = EdgeCapability::INTERDOMAIN,
+            .relay_plane = relay_plane});
     }
     return ports;
 }

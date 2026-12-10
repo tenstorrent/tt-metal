@@ -231,16 +231,33 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 // outside the selected set keep what Dest held before SFPU ran (the cond tile when
                 // SFPU_WHERE_OUT_TILE == 0, otherwise cleared Dest). Python checks the processed faces against golden and, with a
                 // separate out tile, that the other faces read 0.
-                SFPU_TERNARY_CALL(
-                    dest_sync,
-                    is_fp32_dest_acc_en,
-                    calculate_where,
-                    (APPROX_MODE),
-                    DST_INDEX + 0u /*DST_IN0*/,
-                    DST_INDEX + 1u /*DST_IN1*/,
-                    DST_INDEX + 2u /*DST_IN2*/,
-                    DST_INDEX + SFPU_WHERE_OUT_TILE /*DST_OUT*/,
-                    VECTOR_MODE);
+                // The sfpmem load/store mode is a compile-time property of the kernel: Int32 uses INT32, others DEFAULT.
+                if (src_format == DataFormat::Int32)
+                {
+                    SFPU_TERNARY_CALL(
+                        dest_sync,
+                        is_fp32_dest_acc_en,
+                        calculate_where,
+                        (DataFormat::Int32, APPROX_MODE),
+                        DST_INDEX + 0u /*DST_IN0*/,
+                        DST_INDEX + 1u /*DST_IN1*/,
+                        DST_INDEX + 2u /*DST_IN2*/,
+                        DST_INDEX + SFPU_WHERE_OUT_TILE /*DST_OUT*/,
+                        VECTOR_MODE);
+                }
+                else
+                {
+                    SFPU_TERNARY_CALL(
+                        dest_sync,
+                        is_fp32_dest_acc_en,
+                        calculate_where,
+                        (DataFormat::Float32, APPROX_MODE),
+                        DST_INDEX + 0u /*DST_IN0*/,
+                        DST_INDEX + 1u /*DST_IN1*/,
+                        DST_INDEX + 2u /*DST_IN2*/,
+                        DST_INDEX + SFPU_WHERE_OUT_TILE /*DST_OUT*/,
+                        VECTOR_MODE);
+                }
 
                 if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                 {

@@ -82,18 +82,12 @@ ALWI void unary_bcast_init(uint32_t icb) {
 #endif
 #else
 #if defined(TRISC_UNPACK) || defined(TRISC_MATH)
-    // 32bit formats require the A2D unpack-to-dest path (SrcB is only 19 bits wide), which is not
-    // implemented for Quasar yet; only the B2D path is supported here.
-    const std::uint32_t dst_format = get_operand_dst_format(icb);
-    const bool enable_unpack_to_dest =
-        (dst_format == (std::uint32_t)DataFormat::Float32) || (dst_format == (std::uint32_t)DataFormat::Int32);
-    LLK_ASSERT(!enable_unpack_to_dest, "32-bit unary broadcast (unpack-to-dest) not supported on Quasar");
-    UNPACK((llk_unpack_A_init<
-            bcast_type,
-            false /*acc_to_dest*/,
-            EltwiseBinaryReuseDestType::NONE,
-            false /*unpack_to_dest*/>(false /*transpose_of_faces*/, false /*within_face_16x16_transpose*/, icb)));
-    MATH((llk_math_eltwise_unary_datacopy_init<DataCopyType::B2D, is_fp32_dest_acc_en, bcast_type>(icb)));
+    // With UnpackToDestEn, operands that fit DEST (32-bit on a 32-bit DEST, 16-bit on a 16-bit one) broadcast from
+    // DEST; the rest broadcast from SrcB (B2D).
+    UNPACK((llk_unpack_A_init<bcast_type, false /*acc_to_dest*/, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
+        false /*transpose_of_faces*/, false /*within_face_16x16_transpose*/, icb)));
+    MATH((
+        llk_math_eltwise_unary_datacopy_init<DataCopyType::B2D, is_fp32_dest_acc_en, bcast_type, UnpackToDestEn>(icb)));
 #endif
 #endif
 }
@@ -123,15 +117,13 @@ ALWI void unary_bcast(uint32_t icb, uint32_t in_tile_index, uint32_t dst_tile_in
 #endif
 #else
 #if defined(TRISC_UNPACK) || defined(TRISC_MATH)
-    // Broadcast mode and B2D vs A2D are fixed in unary_bcast_init; pass logical operand ids through to LLK.
-    // 32bit formats would require the A2D unpack-to-dest path (SrcB is only 19 bits wide), which is not
-    // implemented for Quasar yet; only the B2D path is supported here.
-    const std::uint32_t dst_format = get_operand_dst_format(icb);
-    const bool enable_unpack_to_dest =
-        (dst_format == (std::uint32_t)DataFormat::Float32) || (dst_format == (std::uint32_t)DataFormat::Int32);
-    LLK_ASSERT(!enable_unpack_to_dest, "32-bit unary broadcast (unpack-to-dest) not supported on Quasar");
-    UNPACK((llk_unpack_A<bcast_type, false, EltwiseBinaryReuseDestType::NONE, false>(icb, in_tile_index)));
-    MATH((llk_math_eltwise_unary_datacopy<DataCopyType::B2D, is_fp32_dest_acc_en, bcast_type, false>(
+    // Broadcast mode is fixed in unary_bcast_init. A DEST operand is unpacked under a loan from MATH and broadcast by
+    // math after the return; with UnpackToDestEn false the borrow and return do nothing.
+    tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
+    UNPACK((llk_unpack_A<bcast_type, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
+        icb, in_tile_index, dst_tile_index)));
+    tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+    MATH((llk_math_eltwise_unary_datacopy<DataCopyType::B2D, is_fp32_dest_acc_en, bcast_type, UnpackToDestEn>(
         dst_tile_index, icb)));
 #endif
 #endif

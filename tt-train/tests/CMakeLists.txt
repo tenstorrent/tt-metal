@@ -48,6 +48,8 @@ set(SOURCES
     ops/k_split_gram_matmul_op_test.cpp
     ops/all_gather_minimal_matmul_outer_dim_stripe_layout_test.cpp
     optimizers/adamw_fp32_parameter_test.cpp
+    ops/matmul_op_test.cpp
+    ops/grad_skipping_test.cpp
     optimizers/no_op_test.cpp
     modules/distributed/linear_test.cpp
     serialization/model_serializer_test.cpp
@@ -58,7 +60,6 @@ set(SOURCES
     ops/cross_entropy_fw_op_test.cpp
     ops/select_target_logit_op_test.cpp
     ops/subtract_at_target_op_test.cpp
-    ops/positional_embedding_test.cpp
     ops/layernorm_composite_test.cpp
     ops/distributed/comm_ops_test.cpp
     ops/distributed/all_gather_minimal_matmul_outer_dim_async_test.cpp
@@ -86,6 +87,7 @@ set(SOURCES
     ops/softmax_backward_op_test.cpp
     ops/silu_op_test.cpp
     ops/qkv_causal_conv1d_silu_op_test.cpp
+    ops/chunk_gated_delta_rule_fw_composite_test.cpp
     ops/sdpa_fw_op_test.cpp
     ops/sdpa_bw_op_test.cpp
     ops/layernorm_bw_fused_op_test.cpp
@@ -192,6 +194,15 @@ target_link_libraries(
         TTNN::TTNN
 )
 tt_reuse_precompile_headers(swiglu_packed_benchmark ttml_pch)
+
+add_executable(ring_attention_benchmark benchmark/ring_attention_benchmark.cpp)
+target_link_libraries(
+    ring_attention_benchmark
+    PUBLIC
+        ttml
+        TTNN::TTNN
+)
+tt_reuse_precompile_headers(ring_attention_benchmark ttml_pch)
 ############################################################################################################################
 # Benchmark tests (using Google Benchmark)
 # Only available when building via tt-metal (Build from tt-train would require adding new dependency)
@@ -205,6 +216,7 @@ if(TARGET benchmark::benchmark)
         benchmark/frobenius_normalize_benchmark.cpp
         benchmark/polynorm_fusion_benchmark.cpp
         benchmark/rmsnorm_benchmark.cpp
+        benchmark/grad_skipping_benchmark.cpp
         benchmark/gram_matmul_benchmark.cpp
         benchmark/mla_q_rope_benchmark.cpp
         benchmark/mla_kv_assemble_benchmark.cpp
