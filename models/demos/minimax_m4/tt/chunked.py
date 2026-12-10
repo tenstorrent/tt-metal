@@ -29,7 +29,7 @@ from models.demos.common.prefill.adapter import KvCaches
 from m4ref.model import rope_cos_sin
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache
 
-from .attention import FORCED, SENTINEL, M4PrefillAttention
+from .attention import FORCED, SENTINEL, M4PrefillAttention, rope_rows
 from .layer import M4PrefillLayer
 
 
@@ -71,7 +71,7 @@ class M4ChunkedAttention(M4PrefillAttention):
     def chunk_tables(self, pos: torch.Tensor):
         c, (sp, cl) = self.cfg, pos.shape
         flat = pos.reshape(-1)
-        cs = lambda a, n: torch.cat((a, a), -1).reshape(sp, 1, n, -1)  # noqa: E731  split-half: same freq twice
+        cs = lambda a, n: rope_rows(a).reshape(sp, 1, n, -1)  # noqa: E731
         cos, sin = rope_cos_sin(c, c.rotary_dim, flat)
         icos, isin = rope_cos_sin(c, c.idx_rotary_dim, flat)
         acos, asin = rope_cos_sin(c, c.idx_rotary_dim, pos[:, :: c.pool_ratio].reshape(-1))

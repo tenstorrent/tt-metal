@@ -55,6 +55,7 @@ def model_dims() -> SimpleNamespace:
         EMB_SIZE=raw["hidden_size"],
         FABRIC_PAYLOAD_SIZE=raw["hidden_size"],
         NUM_LAYERS=raw["num_hidden_layers"],
+        LOOKAHEAD=raw.get("sparse_attention_config", raw).get("sparse_index_lookahead", 2),
         VOCAB_SIZE=raw["vocab_size"],
     )
 
@@ -81,12 +82,9 @@ class MiniMaxM4PrefillAdapter(PrefillModelAdapter):
         return moe_fabric_payload(DeepSeekV3Config)
 
     def pipeline_activation_planes(self, boundary_layer_idx: int) -> int:
-        """Layer l's index query reads layer (l-2)'s pre-FFN rows: a boundary at b >= 2 also carries b-2 and b-1."""
-        return 3 if boundary_layer_idx >= 2 else 1
-
-    def layer_split_boundaries(self, num_layers: int) -> Optional[set]:
-        """Until the 3-plane payload is wired (TtM4PrefillRuntime raises), a rank may only start at layer 0 or 1."""
-        return {0, 1}
+        """Layer l's index query reads layer (l-2)'s pre-FFN rows, so a boundary before b also carries the pre-FFN of
+        max(0, b-2) .. b-1 (runtime.activation_planes; kept import-light here)."""
+        return 1 + min(boundary_layer_idx, self.model_config.LOOKAHEAD)
 
     def load_hf_config(self):
         """M4Config as an HF-like namespace (the runner sets max_seq_len on it)."""

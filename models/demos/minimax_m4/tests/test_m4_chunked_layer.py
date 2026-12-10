@@ -23,7 +23,7 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import moe_fabric_payloa
 from models.demos.minimax_m4.tests.test_m4_layer_vs_ref import _selection_margins
 from models.demos.minimax_m4.tt.chunked import M4ChunkedLayer, allocate_m4_caches
 from models.demos.minimax_m4.tt.expert_bank import BankedSyntheticM4Weights
-from models.demos.minimax_m4.tt.weights import latent_perm
+from models.demos.minimax_m4.tt.weights import index_perm, latent_perm
 
 SEED, TOTAL, USERS = 51, 8192, 2
 
@@ -116,7 +116,8 @@ def test_m4_chunked_layer(mesh_device, device_params, layer, chunk):
     results["latent"] = _pcc("latent cache (user 1)", ref.kv_rows, lat[:, inv], 0.99)
     keys = _natural(_host(dut.attn._slot_prefix(caches.keys, 1, TOTAL // sp // cfg.pool_ratio)).reshape(
         -1, cfg.idx_dim), sp, cl // cfg.pool_ratio)
-    results["index_keys"] = _pcc("key cache (user 1)", ref.index_keys, keys, 0.99)
+    results["index_keys"] = _pcc("key cache (user 1)", ref.index_keys[:, index_perm(cfg.idx_dim, cfg.idx_rotary_dim)], keys,
+                                  0.99)
     agree, overlap = 0, 0.0
     for p in range(TOTAL):
         a = set(i for i in ids[p].tolist() if i != 0xFFFFFFFF)

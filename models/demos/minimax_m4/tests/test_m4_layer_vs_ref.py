@@ -20,7 +20,7 @@ from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import moe_fabric_payload, torus_y_device_params
 from models.demos.minimax_m4.tt.expert_bank import BankedSyntheticM4Weights
 from models.demos.minimax_m4.tt.layer import M4PrefillLayer
-from models.demos.minimax_m4.tt.weights import latent_perm
+from models.demos.minimax_m4.tt.weights import index_perm, latent_perm
 
 SEED = 51
 
@@ -127,7 +127,7 @@ def test_m4_layer_vs_ref(mesh_device, device_params, layer, total_tokens):
     results = {}
     # Indexer keys (gathered: every chip holds all T/4).
     keys = ttnn.to_torch(ttnn.get_device_tensors(out["keys"])[0]).reshape(-1, cfg.idx_dim)
-    results["index_keys"] = _pcc("index keys", ref.index_keys, keys, 0.99)
+    results["index_keys"] = _pcc("index keys", ref.index_keys[:, index_perm(cfg.idx_dim, cfg.idx_rotary_dim)], keys, 0.99)
     # Latent rows: device [V|rope] -> logical [rope|V].
     lat = ttnn.to_torch(ttnn.get_device_tensors(out["latent"])[0]).reshape(-1, cfg.head_dim)
     inv = torch.argsort(latent_perm(cfg.head_dim, cfg.rotary_dim))
