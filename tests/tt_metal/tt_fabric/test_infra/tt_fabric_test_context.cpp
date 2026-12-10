@@ -625,7 +625,11 @@ void TestContext::prepare_in_program_host_rdma_services() {
             core.str());
         const uint32_t layout = host_rdma_driver_.create_in_program_service(
             fixture_->get_mesh_device(), pending.flow.src_chip, pending.flow.src_coord, core);
-        device.add_shared_kernel_core({.src = tt::tt_fabric::host_rdma::kServiceKernelSource}, core, {layout});
+        device.add_shared_kernel_core(
+            {.src = tt::tt_fabric::host_rdma::service_kernel_source(),
+             .defines = tt::tt_fabric::host_rdma::service_kernel_extra_defines()},
+            core,
+            {layout});
     }
 }
 

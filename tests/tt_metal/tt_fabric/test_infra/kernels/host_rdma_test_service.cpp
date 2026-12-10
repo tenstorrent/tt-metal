@@ -1,0 +1,565 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// Test host_rdma service (fabric_domains_perf exp 13, measurement only; never ships). Same ABI and behaviour as the
+// library service (tt_metal/fabric/impl/kernels/host_rdma_service.cpp): the host, the posters and the cross-domain
+// encode cannot tell them apart. Its loop is rebuilt from the test infra's benchmark sender
+// (tt_fabric_test_sender.cpp send_stream_benchmark, tt_fabric_test_kernels_utils.hpp send_packets_stateful):
+// - a round robin over open channels only (one channel per service is the intended use);
+// - router slots counted down and checked again only when used up (one cache invalidate and L1 read per batch);
+// - a channel's `produced` read again only when every request seen so far is loaded;
+// - each staging slot keeps the route it last carried; the route is written only when a packet's destination or
+//   exit differs. The NoC address, size and command are written for every packet, as a real migration's are.
+// Modes (TEST_SERVICE_MODE):
+// - DATA (0): payload read from its source into staging, then written to the router. The production shape.
+// - L1 (1): no per-packet read (staging holds stale bytes); header and payload still written to the router.
+// - REPLAY (2): the benchmark sender's path: the first request's header written to each router slot once, then credits
+//   only (update_credits_and_slots). No payload moves. The host_rdma channel's own ceiling; valid only when every
+//   request is one packet to the same place (the scheduled benchmark flows).
+// TEST_SERVICE_DELAY (cycles, default 0): a busy wait per packet started, to check whether a run is service bound.
+// At exit the counters go to the header's pad words: mode, packets, router-slot waits, their cycles, cycles from the
+// first packet started to the last retired, route writes, starved cycles, window-full passes; pad[8] = 1 last (the
+// host waits for it).
+
+#include <cstdint>
+#include <limits>
+#include <new>
+
+#include "api/alignment.h"
+#include "api/dataflow/dataflow_api.h"
+#include "hostdev/fabric_edm_packet_header.hpp"
+#include "tt_metal/fabric/hw/inc/noc_addr.h"
+#include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_flow_control_helpers.hpp"
+#include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
+#include "tt_metal/fabric/hw/inc/edm_fabric/fabric_stream_regs.hpp"
+#include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
+#include "tt_metal/fabric/hw/inc/edm_fabric/host_rdma_service_abi.hpp"
+
+namespace abi = tt::tt_fabric::host_rdma::service_abi;
+
+#ifndef TEST_SERVICE_MODE
+#define TEST_SERVICE_MODE 0
+#endif
+#ifndef TEST_SERVICE_DELAY
+#define TEST_SERVICE_DELAY 0
+#endif
+
+namespace {
+
+constexpr uint32_t MODE_DATA = 0;
+constexpr uint32_t MODE_L1 = 1;
+constexpr uint32_t MODE_REPLAY = 2;
+constexpr uint32_t MODE = TEST_SERVICE_MODE;
+static_assert(MODE == MODE_DATA || MODE == MODE_L1 || MODE == MODE_REPLAY);
+constexpr uint32_t DELAY_CYCLES = TEST_SERVICE_DELAY;
+
+constexpr uint32_t HEADER_BYTES = sizeof(PACKET_HEADER_TYPE);
+static_assert(HEADER_BYTES % abi::NOC_ALIGNMENT == 0);
+// Puts each packet's payload on a PAYLOAD_ALIGNMENT boundary of its staging slot.
+constexpr uint32_t HEADER_PAD =
+    (abi::PAYLOAD_ALIGNMENT - HEADER_BYTES % abi::PAYLOAD_ALIGNMENT) % abi::PAYLOAD_ALIGNMENT;
+
+#ifdef COMPILE_FOR_DRISC
+constexpr ProgrammableCoreType SERVICE_CORE_TYPE = ProgrammableCoreType::DRAM;
+#else
+constexpr ProgrammableCoreType SERVICE_CORE_TYPE = ProgrammableCoreType::TENSIX;
+#endif
+
+// What a packet's route depends on: its destination, and for a write out of the domain, the exit.
+struct RouteKey {
+    uint16_t dst_dev_id;
+    uint16_t dst_mesh_id;
+    uint16_t exit_dev_id;
+    uint16_t exit_mesh_id;
+    uint8_t route;
+    uint8_t out_cable;
+    bool operator==(const RouteKey& o) const {
+        return dst_dev_id == o.dst_dev_id && dst_mesh_id == o.dst_mesh_id && exit_dev_id == o.exit_dev_id &&
+               exit_mesh_id == o.exit_mesh_id && route == o.route && out_cable == o.out_cable;
+    }
+};
+
+struct ChannelState {
+    tt::tt_fabric::WorkerToFabricEdmSender conn;
+    uint32_t loaded;
+    uint32_t consumed;
+    uint32_t produced_seen;
+    uint32_t packets_reading;
+    // Router slots known free and not yet taken by a started packet.
+    uint32_t free_slots;
+    uint32_t bytes_packetized;
+    uint32_t replay_headers_written;
+    uint32_t wait_start;
+    bool packetizing;
+    bool waiting;
+    abi::Request req;
+    RouteKey key;
+};
+
+struct Packet {
+    uint32_t header_and_payload_bytes;
+    uint8_t channel;
+    bool last_of_request;
+};
+
+volatile tt_l1_ptr abi::Header* header;
+volatile tt_l1_ptr abi::Channel* channels;
+#ifdef COMPILE_FOR_DRISC
+const tt_l1_ptr tt::tt_fabric::routing_l1_info_t* routing_table;
+#endif
+// Kernels run no static constructors: each state is constructed in open_channel().
+alignas(ChannelState) uint8_t state_storage[sizeof(ChannelState) * abi::MAX_CHANNELS];
+bool initialized[abi::MAX_CHANNELS];
+FORCE_INLINE ChannelState& state(uint32_t c) { return reinterpret_cast<ChannelState*>(state_storage)[c]; }
+// Open channels, in entry order.
+uint8_t active[abi::MAX_CHANNELS];
+uint32_t num_active = 0;
+uint32_t next_active = 0;
+
+constexpr uint32_t NO_CHANNEL = abi::MAX_CHANNELS;
+uint32_t stateful_cmd_bufs_channel = NO_CHANNEL;
+FORCE_INLINE void forget_stateful_cmd_bufs() { stateful_cmd_bufs_channel = NO_CHANNEL; }
+FORCE_INLINE void use_stateful_cmd_bufs(uint32_t c) {
+    if (stateful_cmd_bufs_channel != c) {
+        state(c).conn.setup_stateful_send_cmd_bufs(noc_index);
+        stateful_cmd_bufs_channel = c;
+    }
+}
+
+constexpr uint32_t NO_PACKET_TRID = 0;
+FORCE_INLINE StreamId unused_stream() { return StreamId{std::numeric_limits<uint32_t>::max()}; }
+
+Packet window[abi::WINDOW];
+// The route each staging slot's header carries; valid once the slot has carried a packet.
+RouteKey slot_route[abi::WINDOW];
+bool slot_route_valid[abi::WINDOW];
+uint32_t head = 0;
+uint32_t in_flight = 0;
+uint32_t writes_issued = 0;
+
+// Counters (written to the header's pad at exit).
+uint32_t packets_started = 0;
+uint32_t slot_waits = 0;
+uint32_t wait_cycles = 0;
+uint32_t route_writes = 0;
+// Passes that stopped because the window was full while the channel still had work (window bound, not router bound).
+uint32_t window_fulls = 0;
+// Cycles with no request to start, counted only up to the next packet started (so the idle tail after the last request
+// is not counted): a run with many of them was limited by its poster, not by the service or the router.
+uint32_t starve_cycles = 0;
+uint32_t starve_start = 0;
+bool starving = false;
+uint32_t first_start = 0;
+uint32_t last_retire = 0;
+
+FORCE_INLINE uint32_t trid_of(uint32_t index) { return index + 1; }
+FORCE_INLINE uint32_t staging_of(uint32_t index) {
+    return header->staging_addr + index * header->staging_stride + HEADER_PAD;
+}
+
+// Blackhole's BabyRISCV can perform a later load before the stores that issued a NoC request, so a poll of the
+// request's transaction ID could otherwise see nothing outstanding.
+FORCE_INLINE void wait_until_noc_took_request(uint32_t cmd_buf) {
+    asm volatile("fence" ::: "memory");
+    while (!noc_cmd_buf_ready(noc_index, cmd_buf)) {
+    }
+    asm volatile("fence" ::: "memory");
+}
+
+FORCE_INLINE void busy_wait(uint32_t cycles) {
+    const uint32_t start = get_timestamp_32b();
+    while (get_timestamp_32b() - start < cycles) {
+    }
+}
+
+FORCE_INLINE abi::Endpoint load_endpoint(const volatile abi::Endpoint& e) {
+    abi::Endpoint out;
+    out.addr = e.addr;
+    out.x = e.x;
+    out.y = e.y;
+    return out;
+}
+
+FORCE_INLINE abi::Request load_request(const volatile abi::Request& r) {
+    abi::Request q{};
+    q.src = load_endpoint(r.src);
+    q.dst = load_endpoint(r.dst);
+    q.completion = load_endpoint(r.completion);
+    q.size = r.size;
+    q.completion_inc = r.completion_inc;
+    q.dst_dev_id = r.dst_dev_id;
+    q.dst_mesh_id = r.dst_mesh_id;
+    q.route = r.route;
+    if (q.route != abi::ROUTE_IN_DOMAIN) {  // the exit only for a write into another domain
+        q.out_cable = r.out_cable;
+        q.exit_dev_id = r.exit_dev_id;
+        q.exit_mesh_id = r.exit_mesh_id;
+    }
+    return q;
+}
+
+FORCE_INLINE RouteKey key_of(const abi::Request& r) {
+    return RouteKey{r.dst_dev_id, r.dst_mesh_id, r.exit_dev_id, r.exit_mesh_id, r.route, r.out_cable};
+}
+
+FORCE_INLINE void set_unicast_route(volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr, uint16_t dev_id, uint16_t mesh_id) {
+#ifdef COMPILE_FOR_DRISC
+    fabric_set_unicast_route(hdr, dev_id, mesh_id, routing_table);
+#else
+    fabric_set_unicast_route(hdr, dev_id, mesh_id);
+#endif
+}
+
+// As the library service's set_route: into another domain as
+// tests/tt_metal/tt_fabric/inter_domain/kernels/inter_domain_sender.cpp sends.
+FORCE_INLINE void set_route(volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr, const abi::Request& r) {
+    const bool in_domain = r.route == abi::ROUTE_IN_DOMAIN;
+    if (r.route != abi::ROUTE_ON_CABLE) {
+        set_unicast_route(hdr, in_domain ? r.dst_dev_id : r.exit_dev_id, in_domain ? r.dst_mesh_id : r.exit_mesh_id);
+    }
+    if (in_domain) {
+        return;
+    }
+    if (r.route == abi::ROUTE_ON_CABLE) {
+        for (uint32_t b = 0; b < sizeof(hdr->route_buffer); b++) {
+            hdr->route_buffer[b] = 0;
+        }
+        hdr->routing_fields.value = 0;
+        hdr->mcast_params_64 = 0;
+    } else if (r.route == abi::ROUTE_TO_EXIT_CHIP) {
+        for (uint32_t b = 0; b < sizeof(hdr->route_buffer); b++) {
+            if (hdr->route_buffer[b] & Routing2DCodec::ACTION_LOCAL_DELIVER) {
+                hdr->route_buffer[b] = r.out_cable;
+            }
+        }
+    } else {
+        hdr->inter_domain_exit.mesh_id = r.exit_mesh_id;
+        hdr->inter_domain_exit.chip_id = static_cast<uint8_t>(r.exit_dev_id);
+        hdr->inter_domain_exit.action = r.out_cable;
+    }
+    hdr->dst_start_mesh_id = r.dst_mesh_id;
+    hdr->dst_start_chip_id = r.dst_dev_id;
+}
+
+// The header of the packet in staging slot `index`: the route only when it differs from the slot's last one.
+FORCE_INLINE void form_header(uint32_t index, const ChannelState& s, uint32_t payload, bool last) {
+    auto* hdr = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(staging_of(index));
+    if (!slot_route_valid[index] || !(slot_route[index] == s.key)) {
+        set_route(hdr, s.req);
+        slot_route[index] = s.key;
+        slot_route_valid[index] = true;
+        route_writes++;
+    }
+    const uint64_t dst = get_noc_addr(s.req.dst.x, s.req.dst.y, s.req.dst.addr + s.bytes_packetized);
+    if (last && s.req.completion_inc != 0) {
+        hdr->to_noc_fused_unicast_write_atomic_inc(
+            tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
+                dst,
+                get_noc_addr(s.req.completion.x, s.req.completion.y, s.req.completion.addr),
+                s.req.completion_inc,
+                /*flush=*/true},
+            payload);
+    } else {
+        hdr->to_noc_unicast_write(tt::tt_fabric::NocUnicastCommandHeader{dst}, payload);
+    }
+}
+
+FORCE_INLINE void publish_consumed() {
+    for (uint32_t i = 0; i < num_active; i++) {
+        const uint32_t c = active[i];
+        channels[c].consumed = state(c).consumed;
+    }
+}
+
+void retire_acked_packets() {
+    bool any = false;
+    while (writes_issued != 0 && ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, trid_of(head))) {
+        const Packet& p = window[head];
+        if (p.last_of_request) {
+            state(p.channel).consumed++;
+        }
+        head = tt::tt_fabric::wrap_increment<abi::WINDOW>(head);
+        in_flight--;
+        writes_issued--;
+        any = true;
+    }
+    if (any) {
+        last_retire = get_timestamp_32b();
+        publish_consumed();
+    }
+}
+
+void send_packets_whose_reads_landed() {
+    while (writes_issued != in_flight) {
+        const uint32_t index = tt::tt_fabric::wrap_increment_n<abi::WINDOW>(head, writes_issued);
+        if constexpr (MODE == MODE_DATA) {
+            if (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, trid_of(index))) {
+                return;
+            }
+        }
+        const Packet& p = window[index];
+        ChannelState& s = state(p.channel);
+        use_stateful_cmd_bufs(p.channel);
+        s.conn.send_current_slot_stateful_non_blocking_from_address_with_trid(
+            staging_of(index), p.header_and_payload_bytes, trid_of(index), noc_index);
+        wait_until_noc_took_request(s.conn.get_stateful_send_data_noc_cmd_buf());
+        s.packets_reading--;
+        writes_issued++;
+    }
+}
+
+// The next request of channel c into s.req. False when the channel has none.
+FORCE_INLINE bool load_next_request(uint32_t c, ChannelState& s) {
+    if (s.loaded == s.produced_seen) {
+        s.produced_seen = channels[c].produced;
+        if (s.loaded == s.produced_seen) {
+            if (!starving && packets_started != 0) {
+                starving = true;
+                starve_start = get_timestamp_32b();
+            }
+            return false;
+        }
+    }
+    s.req = load_request(channels[c].queue[s.loaded & (abi::QUEUE_DEPTH - 1)]);
+    s.key = key_of(s.req);
+    s.loaded++;
+    s.bytes_packetized = 0;
+    s.packetizing = true;
+    return true;
+}
+
+// Takes one router slot for a packet. False (and the wait recorded) when the router has none free.
+FORCE_INLINE bool take_router_slot(ChannelState& s) {
+    if (s.free_slots == 0) {
+        const uint32_t free = s.conn.get_num_free_write_slots();
+        s.free_slots = free > s.packets_reading ? free - s.packets_reading : 0;
+        if (s.free_slots == 0) {
+            if (!s.waiting) {
+                s.waiting = true;
+                s.wait_start = get_timestamp_32b();
+                slot_waits++;
+            }
+            return false;
+        }
+    }
+    if (s.waiting) {
+        s.waiting = false;
+        wait_cycles += get_timestamp_32b() - s.wait_start;
+    }
+    s.free_slots--;
+    return true;
+}
+
+FORCE_INLINE void count_start() {
+    if (packets_started++ == 0) {
+        first_start = get_timestamp_32b();
+    }
+    if (starving) {
+        starving = false;
+        starve_cycles += get_timestamp_32b() - starve_start;
+    }
+    if constexpr (DELAY_CYCLES != 0) {
+        busy_wait(DELAY_CYCLES);
+    }
+}
+
+// DATA and L1: packets of channel c into the window until it is full, the channel is empty or the router is full.
+void start_packets_of(uint32_t c) {
+    volatile abi::Channel& ch = channels[c];
+    ChannelState& s = state(c);
+    while (in_flight != abi::WINDOW) {
+        if (!s.packetizing && !load_next_request(c, s)) {
+            return;
+        }
+        if (!take_router_slot(s)) {
+            return;
+        }
+        const uint32_t remaining = s.req.size - s.bytes_packetized;
+        const uint32_t payload = remaining < ch.max_payload ? remaining : ch.max_payload;
+        const bool last = payload == remaining;
+        const uint32_t index = tt::tt_fabric::wrap_increment_n<abi::WINDOW>(head, in_flight);
+
+        form_header(index, s, payload, last);
+        if constexpr (MODE == MODE_DATA) {
+            noc_async_read_set_trid(trid_of(index));
+            noc_async_read_one_packet(
+                get_noc_addr(s.req.src.x, s.req.src.y, s.req.src.addr + s.bytes_packetized),
+                staging_of(index) + HEADER_BYTES,
+                payload);
+            wait_until_noc_took_request(read_cmd_buf);
+        }
+
+        Packet& p = window[index];
+        p.channel = static_cast<uint8_t>(c);
+        p.last_of_request = last;
+        p.header_and_payload_bytes = align(HEADER_BYTES + payload, abi::NOC_ALIGNMENT);
+        s.packets_reading++;
+        in_flight++;
+        s.bytes_packetized += payload;
+        s.packetizing = !last;
+        count_start();
+    }
+    if (s.packetizing || s.loaded != s.produced_seen) {
+        window_fulls++;
+    }
+}
+
+// REPLAY: one packet per request. The first request's header goes to each router slot once (from staging slot 0);
+// after that a packet is a credit to the router, which sends the slot's header again.
+void replay_packets_of(uint32_t c) {
+    ChannelState& s = state(c);
+    bool any = false;
+    while (true) {
+        if (!load_next_request(c, s)) {
+            break;
+        }
+        ASSERT(s.req.size <= channels[c].max_payload);
+        if (!take_router_slot(s)) {
+            // Not sent: give the request back.
+            s.loaded--;
+            s.packetizing = false;
+            break;
+        }
+        use_stateful_cmd_bufs(c);
+        if (s.replay_headers_written < s.conn.num_buffers_per_channel) {
+            if (s.replay_headers_written == 0) {
+                form_header(0, s, s.req.size, /*last=*/true);
+            }
+            s.conn.send_current_slot_stateful_non_blocking_from_address(staging_of(0), HEADER_BYTES, noc_index);
+            s.replay_headers_written++;
+        } else {
+            tt::tt_fabric::fabric_detail::update_credits_and_slots</*STATEFUL_NOC=*/true>(&s.conn);
+        }
+        s.packetizing = false;
+        s.consumed++;
+        any = true;
+        count_start();
+    }
+    if (any) {
+        last_retire = get_timestamp_32b();
+        channels[c].consumed = s.consumed;
+    }
+}
+
+void start_packets_round_robin() {
+    for (uint32_t i = 0; i < num_active; i++) {
+        const uint32_t c = active[next_active];
+        next_active = next_active + 1 == num_active ? 0 : next_active + 1;
+        if constexpr (MODE == MODE_REPLAY) {
+            replay_packets_of(c);
+        } else {
+            if (in_flight == abi::WINDOW) {
+                return;
+            }
+            start_packets_of(c);
+        }
+    }
+}
+
+void open_channel(uint32_t c) {
+    volatile abi::Channel& ch = channels[c];
+    ChannelState& s = *new (&state(c)) ChannelState{};
+    s.loaded = ch.consumed;
+    s.consumed = ch.consumed;
+    s.produced_seen = ch.consumed;
+    s.conn.init<SERVICE_CORE_TYPE>(
+        /*connected_to_persistent_fabric=*/true,
+        static_cast<uint8_t>(ch.router_x),
+        static_cast<uint8_t>(ch.router_y),
+        ch.slots_base,
+        static_cast<uint8_t>(ch.num_slots),
+        ch.connection_semaphore_addr,
+        ch.connection_info_addr,
+        static_cast<uint16_t>(ch.slot_bytes),
+        ch.producer_cursor_addr,
+        &ch.credits,
+        &ch.teardown,
+        reinterpret_cast<uint32_t>(&ch.cursor_scratch[0]),
+        ch.free_slots_stream,
+        unused_stream());
+    noc_async_read_set_trid(NO_PACKET_TRID);
+    s.conn.open();
+    forget_stateful_cmd_bufs();
+}
+
+void close_channel(uint32_t c) {
+    state(c).conn.close();
+    forget_stateful_cmd_bufs();
+}
+
+void open_or_close_channels_by_active_flag() {
+    num_active = 0;
+    for (uint32_t c = 0; c < abi::MAX_CHANNELS; c++) {
+        const bool is_active = channels[c].active != 0;
+        if (is_active && !initialized[c]) {
+            open_channel(c);
+        } else if (!is_active && initialized[c]) {
+            close_channel(c);
+        }
+        initialized[c] = is_active;
+        if (is_active) {
+            active[num_active++] = static_cast<uint8_t>(c);
+        }
+    }
+    if (next_active >= num_active) {
+        next_active = 0;
+    }
+}
+
+}  // namespace
+
+void kernel_main() {
+    header = reinterpret_cast<volatile tt_l1_ptr abi::Header*>(get_arg_val<uint32_t>(0));
+    channels =
+        reinterpret_cast<volatile tt_l1_ptr abi::Channel*>(reinterpret_cast<uint32_t>(header) + sizeof(abi::Header));
+    for (uint32_t c = 0; c < abi::MAX_CHANNELS; c++) {
+        initialized[c] = false;
+    }
+    for (uint32_t i = 0; i < abi::WINDOW; i++) {
+        slot_route_valid[i] = false;
+    }
+#ifdef COMPILE_FOR_DRISC
+    // The control plane gives every Tensix core this chip's routing table, and a DRAM core none.
+    noc_async_read(
+        get_noc_addr(header->routing_table_src_x, header->routing_table_src_y, MEM_TENSIX_ROUTING_TABLE_BASE),
+        header->routing_table_addr,
+        sizeof(tt::tt_fabric::routing_l1_info_t));
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    routing_table = reinterpret_cast<const tt_l1_ptr tt::tt_fabric::routing_l1_info_t*>(header->routing_table_addr);
+#endif
+
+    uint32_t pass = 0;
+    while (true) {
+        invalidate_l1_cache();
+        if ((pass++ & 63) == 0) {
+            header->heartbeat = pass;
+            open_or_close_channels_by_active_flag();
+        }
+        if constexpr (MODE != MODE_REPLAY) {
+            retire_acked_packets();
+            send_packets_whose_reads_landed();
+        }
+        start_packets_round_robin();
+        if (header->terminate != 0) {
+            break;
+        }
+    }
+    noc_async_full_barrier();
+    for (uint32_t c = 0; c < abi::MAX_CHANNELS; c++) {
+        if (initialized[c]) {
+            close_channel(c);
+        }
+    }
+    header->pad[0] = MODE;
+    header->pad[1] = packets_started;
+    header->pad[2] = slot_waits;
+    header->pad[3] = wait_cycles;
+    header->pad[4] = last_retire - first_start;
+    header->pad[5] = route_writes;
+    header->pad[6] = starve_cycles;
+    header->pad[7] = window_fulls;
+    asm volatile("fence" ::: "memory");
+    header->pad[8] = 1;
+}

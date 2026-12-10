@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
@@ -45,6 +46,25 @@ struct ServiceKernel {
 
 namespace {
 
+// exp 13 (measurement only): the test service's mode, or -1 for the library service.
+int test_service_mode() {
+    const char* v = std::getenv("TT_FDP_TEST_SERVICE");
+    if (v == nullptr || v[0] == '\0') {
+        return -1;
+    }
+    const std::string mode(v);
+    if (mode == "data") {
+        return 0;
+    }
+    if (mode == "l1") {
+        return 1;
+    }
+    if (mode == "replay") {
+        return 2;
+    }
+    TT_THROW("TT_FDP_TEST_SERVICE must be data, l1 or replay, not '{}'", mode);
+}
+
 namespace sabi = tt::tt_fabric::host_rdma::service_abi;
 
 // How long drain() waits on a device-posted channel (the client's own timeout covers host-posted ones).
@@ -55,10 +75,12 @@ std::unique_ptr<tt_metal::distributed::MeshWorkload> launch_on_tensix(
     tt_metal::Program program = tt_metal::CreateProgram();
     const auto kernel = tt_metal::CreateKernel(
         program,
-        kServiceKernelSource,
+        service_kernel_source(),
         logical_core,
         tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default});
+            .processor = tt_metal::DataMovementProcessor::RISCV_0,
+            .noc = tt_metal::NOC::RISCV_0_default,
+            .defines = service_kernel_extra_defines()});
     tt_metal::SetRuntimeArgs(program, kernel, logical_core, {layout_addr});
     auto workload = std::make_unique<tt_metal::distributed::MeshWorkload>();
     workload->add_program(tt_metal::distributed::MeshCoordinateRange(mesh_device.shape()), std::move(program));
@@ -73,14 +95,15 @@ std::unique_ptr<tt_metal::Program> launch_on_dram(
     uint32_t layout_addr) {
     auto program = std::make_unique<tt_metal::Program>(tt_metal::CreateProgram(mesh_device));
     // A DRAM-core kernel is not given the fabric defines (the packet header's routing mode) by its build.
+    auto defines = mesh_device.impl().metal_context().get_control_plane().get_fabric_kernel_defines();
+    for (const auto& [name, value] : service_kernel_extra_defines()) {
+        defines[name] = value;
+    }
     const auto kernel = tt_metal::CreateKernel(
         *program,
-        kServiceKernelSource,
+        service_kernel_source(),
         logical_core,
-        tt_metal::DramConfig{
-            .noc = noc,
-            .defines = mesh_device.impl().metal_context().get_control_plane().get_fabric_kernel_defines(),
-            .opt_level = tt_metal::KernelBuildOptLevel::O2});
+        tt_metal::DramConfig{.noc = noc, .defines = defines, .opt_level = tt_metal::KernelBuildOptLevel::O2});
     tt_metal::SetRuntimeArgs(*program, kernel, logical_core, {layout_addr});
     auto* device = mesh_device.get_devices().front();
     program->impl().compile(device, /*force_slow_dispatch=*/true);
@@ -270,6 +293,9 @@ HostRdmaService::~HostRdmaService() noexcept {
     try {
         publish_word(layout_addr_ + offsetof(sabi::Header, terminate), 1);
         finish_service_kernel(*mesh_device_, *kernel_);
+        if (test_service_mode() >= 0) {
+            log_test_service_counters();
+        }
     } catch (const std::exception& e) {
         log_warning(tt::LogFabric, "host_rdma: stopping the service on chip {} failed: {}", chip_, e.what());
     } catch (...) {
@@ -280,6 +306,37 @@ HostRdmaService::~HostRdmaService() noexcept {
 
 uint32_t HostRdmaService::channel_addr(uint32_t entry) const {
     return layout_addr_ + offsetof(sabi::Layout, channels) + entry * static_cast<uint32_t>(sizeof(sabi::Channel));
+}
+
+// exp 13: the test service writes its counters to the header's pad at exit, pad[8] = 1 last. An in-program service
+// exits on its own after `terminate`, so wait for the flag.
+void HostRdmaService::log_test_service_counters() const {
+    const uint32_t pad = layout_addr_ + offsetof(sabi::Header, pad);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (read_word(pad + 8 * sizeof(uint32_t)) != 1) {
+        if (std::chrono::steady_clock::now() > deadline) {
+            log_warning(tt::LogFabric, "TESTSVC chip={}: the test service did not write its counters", chip_);
+            return;
+        }
+    }
+    uint32_t w[8];
+    for (uint32_t i = 0; i < 8; i++) {
+        w[i] = read_word(pad + i * sizeof(uint32_t));
+    }
+    log_info(
+        tt::LogFabric,
+        "TESTSVC chip={} mode={} packets={} slot_waits={} wait_cycles={} span_cycles={} route_writes={} "
+        "starve_cycles={} window_fulls={} delay_env={}",
+        chip_,
+        w[0],
+        w[1],
+        w[2],
+        w[3],
+        w[4],
+        w[5],
+        w[6],
+        w[7],
+        std::getenv("TT_FDP_TEST_SERVICE_DELAY") != nullptr ? std::getenv("TT_FDP_TEST_SERVICE_DELAY") : "0");
 }
 
 uint32_t HostRdmaService::read_word(uint32_t addr) const {
@@ -479,6 +536,23 @@ std::string HostRdmaService::describe() const {
             entry.num_slots);
     }
     return out;
+}
+
+const char* service_kernel_source() {
+    return test_service_mode() >= 0 ? "tests/tt_metal/tt_fabric/test_infra/kernels/host_rdma_test_service.cpp"
+                                    : kServiceKernelSource;
+}
+
+std::map<std::string, std::string> service_kernel_extra_defines() {
+    const int mode = test_service_mode();
+    if (mode < 0) {
+        return {};
+    }
+    std::map<std::string, std::string> defines{{"TEST_SERVICE_MODE", std::to_string(mode)}};
+    if (const char* delay = std::getenv("TT_FDP_TEST_SERVICE_DELAY"); delay != nullptr && delay[0] != '\0') {
+        defines["TEST_SERVICE_DELAY"] = std::to_string(std::stoul(delay));
+    }
+    return defines;
 }
 
 }  // namespace tt::tt_fabric::host_rdma

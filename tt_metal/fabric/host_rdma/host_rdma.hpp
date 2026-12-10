@@ -46,6 +46,11 @@ namespace tt::tt_fabric::host_rdma {
 // (slow_dispatch.cpp, program_targets_only_dram_cores).
 enum class ServiceCore { Tensix, Dram, TensixInCallerProgram };
 inline constexpr const char* kServiceKernelSource = "tt_metal/fabric/impl/kernels/host_rdma_service.cpp";
+// Measurement only (fabric_domains_perf exp 13; must never ship): TT_FDP_TEST_SERVICE=data|l1|replay runs the test
+// service (tests/tt_metal/tt_fabric/test_infra/kernels/host_rdma_test_service.cpp) in place of kServiceKernelSource;
+// TT_FDP_TEST_SERVICE_DELAY=<cycles> adds a busy wait per packet. The service's counters are logged as TESTSVC.
+const char* service_kernel_source();
+std::map<std::string, std::string> service_kernel_extra_defines();
 
 // The running service kernel, as launched on either kind of core.
 struct ServiceKernel;
@@ -118,6 +123,7 @@ private:
     uint32_t channel_out_by(const internal::InterDomainPort& exit);
     uint32_t channel_addr(uint32_t entry) const;
     uint32_t read_word(uint32_t addr) const;
+    void log_test_service_counters() const;  // exp 13, measurement only
     void publish_word(uint32_t addr, uint32_t value);
 
     std::shared_ptr<tt_metal::distributed::MeshDevice> mesh_device_;
