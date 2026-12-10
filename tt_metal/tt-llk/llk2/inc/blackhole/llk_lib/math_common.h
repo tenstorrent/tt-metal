@@ -37,10 +37,27 @@
 //                               this thread record from slot 0 too (llk_lib/vec/: up to all 32 slots, the fast exp's
 //                               body), so an SFPU call in between overwrites the FPU ops' tiles, and their next
 //                               configure records them again.
-//                               Nothing relies on a recording made by an earlier configure: every configure records.
+//                               Nothing relies on a recording made by an earlier configure: every configure records,
+//                               except that matmul skips its configure when the math thread still holds it (below).
 //   MOP                         one MopCfg per thread, shared by both templates (9 words, written by the RISC-V
 //                               after a sync with the MOP expander). No FPU op uses it: a tile is its replay played
 //                               once per fidelity phase, as 1.0's matmul_block_no_mop, and (HiFi) the Src release.
+//
+// Configure only when the math thread holds another configuration. matmul's configure (Dest mode and ALU formats behind
+// a drain of math and the SFPU, six address modifiers, the 16-MVMUL replay record) writes only constants of its
+// params, and its execute changes none of them. So a matmul right behind a matmul with the same configuration finds
+// the math thread exactly as its configure would leave it, and the drain only stalls the FPU between two MVMUL
+// streams. The math thread keeps, per kernel launch, which configuration it holds (math_programmed_for: the address of
+// a tag object per configuration, llk_lib/matmul.h), and matmul_configure_once skips the configure on a match. What
+// makes the record true:
+//   - It lives in the math thread's .bss: null (nothing known) at every kernel launch (do_crt1 zeroes .bss), so the
+//     first matmul of every launch configures, whatever an earlier kernel left.
+//   - Every other writer forgets it (math_forget_configuration): configure_math_formats and set_addr_mod below, which
+//     every FPU op's and SFPU function's configure calls before anything else it writes, and every replay record on
+//     this thread outside matmul.h. New math-thread code that writes Dest mode, ALU formats, an address modifier or a
+//     replay slot without going through these must call math_forget_configuration() itself.
+//   - The registers are this thread's (address modifiers, replay slots) or shared config that the other threads do not
+//     write in these fields (pack writes Dstacc, unpack SrcAUnsigned / SrcBUnsigned, each byte-masked).
 //
 // Address modifiers move the math row counters (RWCs) after each FPU instruction that names them. The counters
 // follow the ISA's ApplyAddrMod (tt-isa-documentation, WormholeB0/TensixTile/TensixCoprocessor/RWCs.md): a plain
@@ -77,6 +94,18 @@ inline constexpr std::uint32_t rows_per_fpu_op = 8;
 inline constexpr std::uint32_t matmul_replay_start  = 16; ///< [16, 32): matmul's 16 MVMULs
 inline constexpr std::uint32_t eltwise_replay_start = 8;  ///< [8, 16): an eltwise tile's 8 instructions
 inline constexpr std::uint32_t reduce_replay_start  = 0;  ///< [0, 4 x phases): a reduce tile's pools, at most 16
+
+/// Math thread, this kernel launch: the configuration the FPU's state (Dest mode, ALU formats, address modifiers 0..7,
+/// replay slots) is programmed for, as the address of its tag object (matmul_configured_tag, llk_lib/matmul.h), or null
+/// when unknown. In .bss: unknown at every launch (see the top of this file).
+inline const void* math_programmed_for = nullptr;
+
+/// For math-thread code that writes Dest mode, an ALU format, an address modifier or a replay slot: the next matmul
+/// configures again.
+inline __attribute__((always_inline)) void math_forget_configuration()
+{
+    math_programmed_for = nullptr;
+}
 
 /// Row counter behavior of one address modifier: {increment, clear, carriage return} for SrcA, SrcB or Dest.
 struct counter_step
@@ -145,6 +174,7 @@ inline __attribute__((always_inline)) void set_addr_mod()
     namespace cfg = hal::cfg;
     using cfg::AddrMod;
     static_assert(SlotNumber < 8, "there are 8 address modifier slots");
+    math_forget_configuration(); // a slot of the configuration math_programmed_for names changes
     constexpr cfg::Sec Slot = static_cast<cfg::Sec>(SlotNumber); // the HAL names the slot's config section
     cfg::write<cfg::Access::TensixCfgUnit>(
         cfg::set<AddrMod[cfg::SrcA].Incr, Slot, A.incr>(),
@@ -190,6 +220,7 @@ inline __attribute__((always_inline)) void configure_math_formats()
 {
     using hal::sync::StallCondition;
     using hal::sync::StallTarget;
+    math_forget_configuration(); // Dest mode and ALU formats change
     const auto writes = [] __attribute__((always_inline))
     {
         namespace cfg = hal::cfg;

@@ -281,6 +281,7 @@ inline __attribute__((always_inline)) void eltwise_binary_configure()
     // One tile: faces 0, 1 (top), then 2, 3 (bottom), two instructions each. With one phase the last releases both
     // Src banks; with HiFi that waits until after the last phase.
     constexpr auto release = hifi ? hal::fpu::SourceRelease::None : hal::fpu::SourceRelease::Both;
+    math_forget_configuration(); // replay slots change (math_common.h)
     hal::replay::record<eltwise_tile_replay>(
         []
         {

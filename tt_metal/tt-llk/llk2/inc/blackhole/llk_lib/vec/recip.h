@@ -420,6 +420,7 @@ inline void vec_recip_fp32_init()
         constexpr std::uint32_t offset      = 0;
 
         // The slots are listed at vec_recip_fp32_recorded.
+        math_forget_configuration(); // replay slots change (math_common.h)
         hal::replay::record<vec_recip_fp32_recorded>(
             [e, t2, z, y, offset, prev_offset]
             {
