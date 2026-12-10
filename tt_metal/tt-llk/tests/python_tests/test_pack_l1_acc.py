@@ -118,6 +118,22 @@ PACK_L1_ACC_RECONFIG_SWEEP = {
 }
 
 
+def pack_l1_acc_blocks(formats, dest_acc, tilize, input_dimensions):
+    """(num_blocks, num_tiles_in_block) of the half-Dest split the kernel packs."""
+    return get_num_blocks_and_num_tiles_in_block(
+        DestSync.Half,
+        dest_acc,
+        formats,
+        input_dimensions,
+        TILE_DIMENSIONS,
+        (
+            BlocksCalculationAlgorithm.Standard
+            if tilize == Tilize.No
+            else BlocksCalculationAlgorithm.Tilize
+        ),
+    )
+
+
 def _run_pack_l1_acc_test(
     formats,
     dest_acc,
@@ -166,18 +182,7 @@ def _run_pack_l1_acc_test(
         golden_tensor = generate_golden(src_A, input_dimensions, formats.output_format)
 
     if blocks is None:
-        blocks = get_num_blocks_and_num_tiles_in_block(
-            DestSync.Half,
-            dest_acc,
-            formats,
-            input_dimensions,
-            TILE_DIMENSIONS,
-            (
-                BlocksCalculationAlgorithm.Standard
-                if tilize == Tilize.No
-                else BlocksCalculationAlgorithm.Tilize
-            ),
-        )
+        blocks = pack_l1_acc_blocks(formats, dest_acc, tilize, input_dimensions)
     num_blocks, num_tiles_in_block = blocks
 
     configuration = create_test_or_perf_config(
@@ -221,9 +226,13 @@ def _run_pack_l1_acc_test(
         return
 
     if pack_reconfig == PackReconfig.L1Acc:
-        # Seed the result with the golden: block 0 overwrites it, the later blocks add the copy onto it.
+        # Seed block 0 with -golden and the later blocks with golden. Block 0 must overwrite (golden): a
+        # missing write leaves -golden and an accumulate gives 0. The later blocks accumulate (2 * golden).
+        # Negation only flips the sign bit, so the seed is exact in every swept format.
         assert num_faces == 4, "the seeded result is written as full 32x32 tiles"
-        initial_result = golden_tensor
+        initial_result = golden_tensor.clone().reshape(tile_cnt_A, -1)
+        initial_result[:num_tiles_in_block] *= -1
+        initial_result = initial_result.flatten()
         expected = golden_tensor.clone().reshape(tile_cnt_A, -1)
         expected[num_tiles_in_block:] *= 2
         expected = expected.flatten()
@@ -237,7 +246,7 @@ def _run_pack_l1_acc_test(
 
 
 def _run_functional_pack_l1_acc(
-    configuration, formats, tile_count, num_faces, initial_result, golden_tensor
+    configuration, formats, tile_count, num_faces, initial_result, expected
 ):
     """Run after writing ``initial_result`` to every result tile so L1 accumulation starts from a known state."""
     configuration.generate_variant_hash()
@@ -267,9 +276,9 @@ def _run_functional_pack_l1_acc(
     res_from_L1 = configuration.variant_stimuli.collect_results(
         TestConfig.TENSIX_LOCATION
     )
-    res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
+    res_tensor = result_tensor(res_from_L1, formats.output_format, expected)
 
-    assert passed_test(golden_tensor, res_tensor, formats.output_format)
+    assert passed_test(expected, res_tensor, formats.output_format)
 
 
 @parametrize(**PACK_L1_ACC_SWEEP)
