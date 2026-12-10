@@ -28,6 +28,7 @@ heavyweight/
 │   ├── chain.py                Chain · Step · Registers — no hardware at all
 │   ├── golden.py               Golden · OpConfig — blocks into chainable steps
 │   ├── arch.py                 ArchProfile + the per-architecture factories
+│   ├── specs.py                Op + one typed argument spec per operation
 │   └── pipelines/              one module per operation
 │       ├── datacopy.py · eltwise.py · matmul.py · reuse_dest.py
 │
@@ -300,14 +301,16 @@ class MyOpGolden(Golden):
         return regs[Reg.SRC_A].abs()   # your maths, on register-precision values
 ```
 
-Then two rows and a spec in [`operations/arch.py`](operations/arch.py), no
-new function:
+Then an `Op` member and a spec in [`operations/specs.py`](operations/specs.py),
+and two rows in [`operations/arch.py`](operations/arch.py), no new function:
 
 ```python
+# operations/arch.py
 Op.MyOp: MyOpGolden,                   # _PIPELINES
 Op.MyOp: (ChipArchitecture.QUASAR,),   # _MODELLED_ON
 
 
+# operations/specs.py
 @dataclass(frozen=True)
 class MyOpSpec:                        # and add it to OP_SPECS
     OP: ClassVar[Op] = Op.MyOp

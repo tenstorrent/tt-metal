@@ -32,6 +32,7 @@ that runs them.
 | `chain.py` | `Chain`, `Step`, `Registers`, `StageRecord` — the execution engine. No hardware. |
 | `golden.py` | `Golden`, `OpConfig` — turns blocks into chainable steps, and runs them. |
 | `arch.py` | `ArchProfile`, the three architectures, and the per-architecture factories |
+| `specs.py` | `Op`, and one frozen spec per operation naming its arguments |
 | `pipelines/datacopy.py` | `DataCopyGolden` |
 | `pipelines/matmul.py` | `MatmulGolden` |
 | `pipelines/eltwise.py` | `EltwiseBinaryGolden` |
@@ -648,7 +649,7 @@ rather than inheriting a claim nobody earned. Every pipeline will run on any
 architecture and hand back numbers, which is exactly why the claim has to be
 written down.
 
-Each operation's arguments are a frozen spec dataclass in `OP_SPECS`, such as
+Each operation's arguments are a frozen spec dataclass in `specs.py`, such as
 `MatmulSpec(math_fidelity)`, and the spec builds its pipeline. Nothing is
 forwarded as `*args` or keywords, so a misspelled or missing argument fails at
 the spec rather than leaving the pipeline on its default.
@@ -704,7 +705,7 @@ hides the difference from anyone reading the registries.
    with `chain.dry_run([...pre-loaded slots...])`.
 2. If the maths is not one of the existing `apply` implementations, pass your own
    `fn` to `src_to_dest`, and make `reads` match what it touches.
-3. Add one `Op` member and one `_PIPELINES` row in `arch.py`, plus a `_MODELLED_ON` row naming the architectures you actually checked. If the op multiplies, ask the blocks' `fpu_*` methods for the phases and the operand windows rather than carrying them.
+3. Add one `Op` member and its spec in `specs.py`, one `_PIPELINES` row in `arch.py`, plus a `_MODELLED_ON` row naming the architectures you actually checked. If the op multiplies, ask the blocks' `fpu_*` methods for the phases and the operand windows rather than carrying them.
 4. Validate against silicon at **full Dest width first** — run with a `Float16`
    output so the packed result *is* Dest, and compare in ULPs. Only then move to
    an MX output, where a lattice step is hundreds of ULPs wide and will hide a

@@ -12,11 +12,9 @@ a test never touches the blocks. See `README.md`, "When an architecture differs"
 """
 
 from dataclasses import dataclass
-from enum import Enum, auto
-from typing import Callable, ClassVar, Mapping, Tuple, Union
+from typing import Callable, Mapping, Tuple, Union
 
 from helpers.chip_architecture import ChipArchitecture
-from helpers.llk_params import EltwiseBinaryReuseDestType, MathFidelity, MathOperation
 
 from ..data_transfer_blocks import (
     BlackholeDataTransferBlocks,
@@ -29,6 +27,7 @@ from .pipelines.datacopy import DataCopyGolden
 from .pipelines.eltwise import EltwiseBinaryGolden
 from .pipelines.matmul import MatmulGolden
 from .pipelines.reuse_dest import EltwiseBinaryReuseDestGolden
+from .specs import OP_SPECS, Op, OpSpec
 
 
 @dataclass(frozen=True)
@@ -83,21 +82,8 @@ def profile_for(arch: Arch) -> ArchProfile:
     return profile
 
 
-class Op(Enum):
-    """The operations this package models.
-
-    An enum rather than the pipeline classes, so it cannot collide with the
-    lightweight golden's ``MatmulGolden`` and friends in a test importing both.
-    """
-
-    DataCopy = auto()
-    EltwiseBinary = auto()
-    Matmul = auto()
-    EltwiseBinaryReuseDest = auto()
-
-
-#: The pipeline each operation runs. Adding an operation is one member above,
-#: one row here and one spec below.
+#: The pipeline each operation runs. Adding an operation is a member and a
+#: spec in `specs.py`, one row here and one in `_MODELLED_ON`.
 _PIPELINES: Mapping["Op", type] = {
     Op.DataCopy: DataCopyGolden,
     Op.EltwiseBinary: EltwiseBinaryGolden,
@@ -119,60 +105,6 @@ _MODELLED_ON: Mapping["Op", Tuple[ChipArchitecture, ...]] = {
 #: Empty today. A diverging chain goes here rather than into a branch inside
 #: the operation.
 _ARCH_PIPELINES: Mapping[Tuple["Op", ChipArchitecture], type] = {}
-
-
-@dataclass(frozen=True)
-class DataCopySpec:
-    """``Op.DataCopy``, which takes no arguments."""
-
-    OP: ClassVar[Op] = Op.DataCopy
-
-    def build(self, pipeline: type, arch: ArchProfile) -> Golden:
-        return pipeline(arch=arch)
-
-
-@dataclass(frozen=True)
-class EltwiseBinarySpec:
-    """``Op.EltwiseBinary``."""
-
-    operation: MathOperation
-    math_fidelity: MathFidelity
-    OP: ClassVar[Op] = Op.EltwiseBinary
-
-    def build(self, pipeline: type, arch: ArchProfile) -> Golden:
-        return pipeline(self.operation, self.math_fidelity, arch=arch)
-
-
-@dataclass(frozen=True)
-class MatmulSpec:
-    """``Op.Matmul``."""
-
-    math_fidelity: MathFidelity
-    OP: ClassVar[Op] = Op.Matmul
-
-    def build(self, pipeline: type, arch: ArchProfile) -> Golden:
-        return pipeline(self.math_fidelity, arch=arch)
-
-
-@dataclass(frozen=True)
-class EltwiseBinaryReuseDestSpec:
-    """``Op.EltwiseBinaryReuseDest``."""
-
-    operation: MathOperation
-    math_fidelity: MathFidelity
-    reuse_dest_type: EltwiseBinaryReuseDestType
-    OP: ClassVar[Op] = Op.EltwiseBinaryReuseDest
-
-    def build(self, pipeline: type, arch: ArchProfile) -> Golden:
-        return pipeline(
-            self.operation, self.math_fidelity, self.reuse_dest_type, arch=arch
-        )
-
-
-#: One spec per operation, naming its arguments with their types.
-OP_SPECS = (DataCopySpec, EltwiseBinarySpec, MatmulSpec, EltwiseBinaryReuseDestSpec)
-
-OpSpec = Union[DataCopySpec, EltwiseBinarySpec, MatmulSpec, EltwiseBinaryReuseDestSpec]
 
 
 def get_golden(spec: OpSpec, arch: Arch) -> Golden:
@@ -203,17 +135,10 @@ def get_golden(spec: OpSpec, arch: Arch) -> Golden:
 
 __all__ = [
     "BLACKHOLE",
-    "OP_SPECS",
     "QUASAR",
     "WORMHOLE",
     "Arch",
     "ArchProfile",
-    "DataCopySpec",
-    "EltwiseBinaryReuseDestSpec",
-    "EltwiseBinarySpec",
-    "MatmulSpec",
-    "Op",
-    "OpSpec",
     "get_golden",
     "profile_for",
 ]
