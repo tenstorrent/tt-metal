@@ -10,6 +10,7 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/pack.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
 #include "topk_common_funcs.hpp"
 
@@ -45,26 +46,28 @@
  */
 
 void kernel_main() {
-    constexpr std::uint32_t input_dfb_index = get_compile_time_arg_val(0);
-    constexpr std::uint32_t index_dfb_index = get_compile_time_arg_val(1);
-    constexpr std::uint32_t input_transposed_dfb_index = get_compile_time_arg_val(2);
-    constexpr std::uint32_t index_transposed_dfb_index = get_compile_time_arg_val(3);
-    constexpr std::uint32_t values_dfb_index = get_compile_time_arg_val(4);
-    constexpr std::uint32_t output_ind_dfb_index = get_compile_time_arg_val(5);
-    constexpr std::uint32_t Ht = get_compile_time_arg_val(6);
-    constexpr std::uint32_t Wt = get_compile_time_arg_val(7);  // Leftover row size after multicore processing
-    constexpr std::uint32_t K = get_compile_time_arg_val(8);
-    constexpr std::uint32_t Kt = get_compile_time_arg_val(9);
-    constexpr std::uint32_t logk = get_compile_time_arg_val(10);
-    constexpr std::uint32_t logWt = get_compile_time_arg_val(11);
-    constexpr bool largest = get_compile_time_arg_val(12) == 1;
-    constexpr std::uint32_t sorted = get_compile_time_arg_val(13);
-    constexpr bool stable_sort = get_compile_time_arg_val(14) == 1;  // Ties keep the lowest index
+    // The local cores' gathered values/indices, the final-core workspaces and the outputs. In fused
+    // mode "index" is the small staging DFB for the defused value tiles (see defuse_and_pack_outputs).
+    constexpr std::uint32_t input_dfb_index = dfb::input;
+    constexpr std::uint32_t index_dfb_index = dfb::index;
+    constexpr std::uint32_t input_transposed_dfb_index = dfb::input_transposed;
+    constexpr std::uint32_t index_transposed_dfb_index = dfb::index_transposed;
+    constexpr std::uint32_t values_dfb_index = dfb::values;
+    constexpr std::uint32_t output_ind_dfb_index = dfb::output_ind;
+    constexpr std::uint32_t Ht = get_arg(args::Ht);
+    constexpr std::uint32_t Wt = get_arg(args::Wt);  // Leftover row size after multicore processing
+    constexpr std::uint32_t K = get_arg(args::K);
+    constexpr std::uint32_t Kt = get_arg(args::Kt);
+    constexpr std::uint32_t logk = get_arg(args::logk);
+    constexpr std::uint32_t logWt = get_arg(args::logWt);
+    constexpr bool largest = get_arg(args::largest) == 1;
+    constexpr std::uint32_t sorted = get_arg(args::sorted);
+    constexpr bool stable_sort = get_arg(args::stable_sort) == 1;  // Ties keep the lowest index
 
     // Fused-key stable mode: the local cores sent packed [bf16|u16] key tiles; the merge tree runs
     // the unstable network on them and the defuse splits them back into value + index outputs at
     // the very end.
-    constexpr bool fused_keys = get_compile_time_arg_val(15) == 1;
+    constexpr bool fused_keys = get_arg(args::fused_keys) == 1;
     constexpr bool network_stable = stable_sort && !fused_keys;
 
     // dest indices for where to unpack the tiles for the llk
@@ -88,6 +91,8 @@ void kernel_main() {
     DataflowBuffer index_dfb(index_dfb_index);
     DataflowBuffer input_transposed_dfb(input_transposed_dfb_index);
     DataflowBuffer index_transposed_dfb(index_transposed_dfb_index);
+    DataflowBuffer values_dfb(values_dfb_index);
+    DataflowBuffer output_ind_dfb(output_ind_dfb_index);
 
     // Aggregate results from all local cores for each height row
     for (std::uint32_t ht = 0; ht < Ht; ++ht) {
@@ -161,22 +166,22 @@ void kernel_main() {
         // - Final iteration: Global TopK across all cores' contributions
         for (std::uint32_t m_iter = 0; m_iter < logWt; ++m_iter) {
             process_iteration<network_stable, fused_keys, tie_order>(
-                m_iter,                      // Current merge iteration
-                K,                           // TopK value
-                Wt,                          // Total width tiles (from all cores)
-                num_k_sequences,             // K-sequences in aggregated data
-                tiles_per_seq,               // Tiles per sequence (ceil(K/32))
-                input_transposed_dfb_index,  // Aggregated values buffer
-                index_transposed_dfb_index,  // Aggregated indices buffer
-                input_dest_start,            // Destination register 0
-                input_dest_end,              // Destination register 1
-                index_dest_start,            // Destination register 2
-                index_dest_end,              // Destination register 3
-                largest,                     // Sort direction
-                switch_dir,                  // Direction switching strategy
-                logk,                        // log2(K) for bitonic depth
-                seq_per_2tiles,              // Sequences per tile pair
-                largest);                    // Find largest vs smallest
+                m_iter,                // Current merge iteration
+                K,                     // TopK value
+                Wt,                    // Total width tiles (from all cores)
+                num_k_sequences,       // K-sequences in aggregated data
+                tiles_per_seq,         // Tiles per sequence (ceil(K/32))
+                input_transposed_dfb,  // Aggregated values buffer
+                index_transposed_dfb,  // Aggregated indices buffer
+                input_dest_start,      // Destination register 0
+                input_dest_end,        // Destination register 1
+                index_dest_start,      // Destination register 2
+                index_dest_end,        // Destination register 3
+                largest,               // Sort direction
+                switch_dir,            // Direction switching strategy
+                logk,                  // log2(K) for bitonic depth
+                seq_per_2tiles,        // Sequences per tile pair
+                largest);              // Find largest vs smallest
         }
 
         // Extract the globally optimal TopK values and indices and prepare
@@ -184,22 +189,22 @@ void kernel_main() {
         if constexpr (fused_keys) {
             // Split each packed key tile into staged 16-bit value/index tiles, then transpose
             // those back to row layout and emit (the only defuse of the whole pipeline). In fused
-            // mode the c_5/c_7 CT-arg slots carry the two small final-core staging CBs.
-            constexpr std::uint32_t staging_values_dfb_index = index_dfb_index;  // c_5 by its fused-mode role
+            // mode the "index" and "index_transposed" DFBs are the two small final-core staging DFBs.
+            auto& staging_values_dfb = index_dfb;  // "index" by its fused-mode role
             defuse_and_pack_outputs<largest>(
-                input_transposed_dfb_index,  // packed keys after the merge tree (c_6)
-                staging_values_dfb_index,    // staging: defused bf16 values, column layout (c_5)
-                index_transposed_dfb_index,  // staging: defused u16 indices, column layout (c_7)
-                values_dfb_index,
-                output_ind_dfb_index,
+                input_transposed_dfb,  // packed keys after the merge tree
+                staging_values_dfb,    // staging: defused bf16 values, column layout
+                index_transposed_dfb,  // staging: defused u16 indices, column layout
+                values_dfb,
+                output_ind_dfb,
                 Kt,
                 Wt);
         } else {
             // Extract and output final TopK values (first Kt tiles contain global optimum)
-            transpose_and_pack(input_transposed_dfb_index, values_dfb_index, Kt, Wt);
+            transpose_and_pack(input_transposed_dfb, values_dfb, Kt, Wt);
 
             // Extract and output final TopK indices (corresponding to global optimum values)
-            transpose_and_pack(index_transposed_dfb_index, output_ind_dfb_index, Kt, Wt);
+            transpose_and_pack(index_transposed_dfb, output_ind_dfb, Kt, Wt);
         }
     }  // ht loop
 }
