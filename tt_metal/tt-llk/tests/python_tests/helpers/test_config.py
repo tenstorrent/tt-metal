@@ -649,7 +649,7 @@ class TestConfig:
     @staticmethod
     def setup_compilation_options(
         with_coverage: bool = False,
-        detailed_artefacts: bool = False,
+        detailed_artifacts: bool = False,
         no_debug_symbols: bool = False,
         speed_of_light: bool = False,
     ):
@@ -705,7 +705,7 @@ class TestConfig:
                     f"-I../../hw/inc/internal/tt-2xx/tt-{register_header_version}/meta"
                 )
 
-        if detailed_artefacts:
+        if detailed_artifacts:
             TestConfig.OPTIONS_ALL += (
                 # disable address error as -save-temps macro expansion makes it trigger
                 "-save-temps=obj -fdump-tree-all -fdump-rtl-all -v -Wno-error=address"
@@ -992,14 +992,14 @@ class TestConfig:
     def setup_build(
         sources_path: Path,
         with_coverage: bool = False,
-        detailed_artefacts: bool = False,
+        detailed_artifacts: bool = False,
         no_debug_symbols: bool = False,
         speed_of_light: bool = False,
     ):
         TestConfig.setup_arch()
         TestConfig.setup_paths(sources_path)
         TestConfig.setup_compilation_options(
-            with_coverage, detailed_artefacts, no_debug_symbols, speed_of_light
+            with_coverage, detailed_artifacts, no_debug_symbols, speed_of_light
         )
         device_module.Mailboxes = (
             (MailboxesCoverageQuasar if with_coverage else MailboxesQuasar)

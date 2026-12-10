@@ -315,9 +315,11 @@ def pytest_addoption(parser):
     )
 
     parser.addoption(
-        "--detailed-artefacts",
+        "--detailed-artifacts",
+        "--detailed-artefacts",  # backwards-compatible alias
         action="store_true",
-        help="Insert few more compilation flags to produce binary artefacts suitable for debugging",
+        dest="detailed_artifacts",
+        help="Insert few more compilation flags to produce binary artifacts suitable for debugging",
     )
 
     parser.addoption(
@@ -597,7 +599,7 @@ def pytest_configure(config):
     TestConfig.setup_build(
         Path(os.environ["LLK_HOME"]),
         config.getoption("--coverage", default=False),
-        config.getoption("--detailed-artefacts", default=False),
+        config.getoption("--detailed-artifacts", default=False),
         config.getoption("--no-debug-symbols", default=False),
         config.getoption("--speed-of-light", default=False),
     )
