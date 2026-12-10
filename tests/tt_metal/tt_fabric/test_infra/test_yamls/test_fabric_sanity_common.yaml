@@ -357,22 +357,6 @@ Tests:
       - type: all_to_one_random
         iterations: 10
 
-  - name: "FabricMuxSimpleUnicastWriteLinear"
-    skip: [GALAXY, BLACKHOLE_GALAXY]
-    fabric_setup:
-      topology: Linear
-      fabric_tensix_config: Mux
-
-    senders:
-      - device: [0, 0]
-        patterns:
-          - ftype: unicast
-            ntype: unicast_write
-            size: 1024
-            num_packets: 100
-            destination:
-              device: [0, 1]
-
   - name: "CustomMaxPacketSizeLinear3K"
     enable_flow_control: true
     fabric_setup:

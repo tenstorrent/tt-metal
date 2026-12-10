@@ -29,7 +29,6 @@
 #include "jit_build/build_env_manager.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include "fabric/fabric_host_utils.hpp"
-#include "fabric/fabric_tensix_builder.hpp"
 #include "llrt/core_descriptor.hpp"
 #include "debug/dprint_server.hpp"
 #include "debug/inspector/inspector.hpp"
@@ -170,7 +169,7 @@ void MetalContext::initialize(
     // snapshot complete, which get_dispatch_core_axis() now requires.
     DispatchCoreConfig resolved_config(
         dispatch_core_config.get_dispatch_core_type(),
-        resolve_dispatch_core_axis(dispatch_core_config, get_cluster().arch(), get_fabric_tensix_config()));
+        resolve_dispatch_core_axis(dispatch_core_config, get_cluster().arch()));
 
     if (initialized_) {
         if (dispatch_core_config_ != resolved_config or num_hw_cqs != num_hw_cqs_ or
@@ -593,8 +592,7 @@ DispatchCoreConfig MetalContext::resolve_dispatch_core_config(
     if (!type.has_value()) {
         type = env.get_rtoptions().get_dispatch_core_type_override();
     }
-    return tt::tt_metal::resolve_dispatch_core_config(
-        env.get_cluster().arch(), env.get_fabric_tensix_config(), type, axis);
+    return tt::tt_metal::resolve_dispatch_core_config(env.get_cluster().arch(), type, axis);
 }
 
 dispatch_core_manager& MetalContext::get_dispatch_core_manager() {
@@ -662,49 +660,18 @@ void MetalContext::set_fabric_config(
     tt_fabric::FabricConfig fabric_config,
     tt_fabric::FabricReliabilityMode reliability_mode,
     std::optional<uint8_t> num_routing_planes,
-    tt_fabric::FabricTensixConfig fabric_tensix_config,
-    tt_fabric::FabricUDMMode fabric_udm_mode,
     tt_fabric::FabricManagerMode fabric_manager,
     tt_fabric::FabricRouterConfig router_config) {
     TT_FATAL(env_ != nullptr, "Missing MetalEnv for this MetalContext");
     // This env pointer was provided to both descriptors so they
     // will see the updated config as well
     MetalEnvAccessor(*env_).impl().set_fabric_config(
-        fabric_config,
-        reliability_mode,
-        num_routing_planes,
-        fabric_tensix_config,
-        fabric_udm_mode,
-        fabric_manager,
-        router_config);
+        fabric_config, reliability_mode, num_routing_planes, fabric_manager, router_config);
 }
 
 void MetalContext::initialize_fabric_config() {
     TT_FATAL(env_ != nullptr, "Missing MetalEnv for this MetalContext");
     MetalEnvAccessor(*env_).impl().initialize_fabric_config();
-}
-
-void MetalContext::initialize_fabric_tensix_datamover_config() {
-    TT_FATAL(env_ != nullptr, "Missing MetalEnv for this MetalContext");
-    auto& env_impl = MetalEnvAccessor(*env_).impl();
-    if (!tt_fabric::is_tt_fabric_config(env_impl.get_fabric_config()) ||
-        env_impl.get_fabric_tensix_config() == tt_fabric::FabricTensixConfig::DISABLED) {
-        return;
-    }
-
-    tt_fabric::FabricTensixSessionInputs inputs{.active_devices = device_manager_->get_all_active_devices()};
-    if (!inputs.active_devices.empty()) {
-        // Mux core placement is the same on every device, so take it from the first one.
-        const auto device_id = inputs.active_devices.front()->id();
-        auto& dispatch_core_manager = get_dispatch_core_manager();
-        const auto num_hw_cqs = dispatch_core_manager.get_num_hw_cqs();
-        const auto dispatch_core_config = dispatch_core_manager.get_dispatch_core_config();
-        inputs.logical_fabric_mux_cores =
-            tt::get_logical_fabric_mux_cores(env_impl, device_id, num_hw_cqs, dispatch_core_config);
-        inputs.logical_dispatch_mux_cores =
-            tt::get_logical_dispatch_cores(env_impl, device_id, num_hw_cqs, dispatch_core_config);
-    }
-    env_impl.initialize_fabric_tensix_datamover_config(inputs);
 }
 
 tt_fabric::FabricConfig MetalContext::get_fabric_config() const {
@@ -720,16 +687,6 @@ tt_fabric::FabricReliabilityMode MetalContext::get_fabric_reliability_mode() con
 const tt_fabric::FabricRouterConfig& MetalContext::get_fabric_router_config() const {
     TT_FATAL(env_ != nullptr, "Missing MetalEnv for this MetalContext");
     return MetalEnvAccessor(*env_).impl().get_fabric_router_config();
-}
-
-tt_fabric::FabricTensixConfig MetalContext::get_fabric_tensix_config() const {
-    TT_FATAL(env_ != nullptr, "Missing MetalEnv for this MetalContext");
-    return MetalEnvAccessor(*env_).impl().get_fabric_tensix_config();
-}
-
-tt_fabric::FabricUDMMode MetalContext::get_fabric_udm_mode() const {
-    TT_FATAL(env_ != nullptr, "Missing MetalEnv for this MetalContext");
-    return MetalEnvAccessor(*env_).impl().get_fabric_udm_mode();
 }
 
 tt_fabric::FabricManagerMode MetalContext::get_fabric_manager() const {

@@ -23,7 +23,6 @@ namespace {
 using test_helpers::MakeFabricConnectionForTest;
 using test_helpers::MakeSpecWithFabricConnectionForTest;
 using test_helpers::ProgramSpecFabric1DTest;
-using test_helpers::ProgramSpecFabric2DUDMTest;
 using test_helpers::ProgramSpecFabricDisabledTest;
 using ::testing::HasSubstr;
 using ::testing::ThrowsMessage;
@@ -171,15 +170,6 @@ TEST_F(ProgramSpecFabric1DTest, CPU_TwoFabricConnectionsOnOneLinkWithCheckDisabl
         .fabric_connections_spec_name = second.unique_id, .accessor_name = "second"});
     spec.advanced_options.fabric_connection_options.disable_exclusive_fabric_link_check = true;
     EXPECT_NO_THROW(distributed::MeshWorkload(fixture_device(), spec));
-}
-
-TEST_F(ProgramSpecFabric2DUDMTest, CPU_FabricConnectionOnUDMFabricFails) {
-    // Fabric connections do not support the UDM fabric tensix config.
-    ProgramSpec spec = MakeSpecWithFabricConnectionForTest(
-        MakeFabricConnectionForTest(experimental::Fabric2DTargets{fixture_neighbour_fabric_node_id()}));
-    EXPECT_THAT(
-        [&] { distributed::MeshWorkload(fixture_device(), spec); },
-        ThrowsMessage<std::runtime_error>(HasSubstr("does not support the UDM fabric tensix config")));
 }
 
 }  // namespace

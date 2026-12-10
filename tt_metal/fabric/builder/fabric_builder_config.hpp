@@ -36,24 +36,18 @@ struct MemoryRegion {
 
 // enable extra buffer slots configuration based on sender/receiver channel and EDM type.
 struct FabricEriscDatamoverOptions {
-    FabricTensixConfig fabric_tensix_config = FabricTensixConfig::DISABLED;
-    eth_chan_directions direction = eth_chan_directions::EAST;  // only used by 2D to get the correct router direction
-    tt::ARCH arch = tt::ARCH::Invalid;                          // selects the per-arch buffer slot tables
-    bool vc2_forwards = false;                                  // VC2's senders forward, none is a worker
+    tt::ARCH arch = tt::ARCH::Invalid;  // selects the per-arch buffer slot tables
+    bool vc2_forwards = false;          // VC2's senders forward, none is a worker
 };
 
 namespace builder_config {
 // Number of Virtual Channels supported (VC0 and VC1)
 static constexpr std::size_t MAX_NUM_VCS = 3;
 
-// linear/mesh/ring/torus: for fabric with tensix extension, only one sender channel will be present on fabric router
-static constexpr std::size_t num_sender_channels_with_tensix_config = 1;
-
 // num sender channels based on more accurate topology
 static constexpr std::size_t num_sender_channels_1d_neighbor_exchange = 1;
 static constexpr std::size_t num_sender_channels_1d_linear = 2;
-// Frozen non-express VC0 width used by the tensix/L1 path. router_wiring_rules.hpp asserts that its
-// wiring-side derivation matches this value.
+// Frozen non-express VC0 width. router_wiring_rules.hpp asserts that its wiring-side derivation matches this value.
 static constexpr std::size_t num_sender_channels_2d_mesh = 4;
 
 // Wider family counts are derived from the wiring rules. Express and Z-boundary families both
@@ -122,9 +116,7 @@ static constexpr uint32_t num_mesh_directions_2d = 4;
 // stated here.
 
 // Bubble injection requires at least two downstream slots: the fewest free far-receiver slots an
-// injection channel sends with (bubble_flow_control_injection_min_free_slots), and the mux kernels'
-// BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS (fabric_router_mux_extension.cpp; the
-// host cannot include the device constant).
+// injection channel sends with (bubble_flow_control_injection_min_free_slots).
 static constexpr uint32_t bubble_flow_control_protected_receiver_min_slots = 2;
 
 // The most packets the far router's VC0 receiver may hold when an injection channel sends into it.
@@ -164,8 +156,6 @@ uint32_t get_sender_channel_count(bool is_2D_routing);
 uint32_t get_receiver_channel_count(bool is_2D_routing);
 
 uint32_t get_num_used_sender_channel_count(Topology topology);
-
-uint32_t get_num_tensix_sender_channels(Topology topology, tt::tt_fabric::FabricTensixConfig fabric_tensix_config);
 
 uint32_t get_downstream_edm_count(bool is_2D_routing, bool vc2_forwards = false);
 // The fabric's sender channel ceiling (firmware MAX_NUM_SENDER_CHANNELS, the L1 layout, per-channel args): wider only

@@ -87,7 +87,6 @@ StreamRequirements stream_requirements(const StreamPlacementInputs& placement, c
 
     need.vc2_present = placement.vc2_present;
     need.vc2_forwards = placement.vc2_forwards;
-    need.tensix_relay_present = placement.tensix_relay_present;
     need.plan = plan;
     return need;
 }
@@ -134,7 +133,6 @@ std::set<std::string> expected_stream_name_set(bool vc2_forwards) {
         names.insert(fmt::format("SENDER_CHANNEL_{}_FREE_SLOTS_STREAM_ID", flat));
     }
     names.insert("VC2_RECEIVER_FREE_SLOTS_STREAM_ID");
-    names.insert("TENSIX_RELAY_LOCAL_FREE_SLOTS_STREAM_ID");
     names.insert("MULTI_RISC_TEARDOWN_SYNC_STREAM_ID");
     names.insert("ETH_RETRAIN_LINK_SYNC_STREAM_ID");
     return names;
@@ -239,10 +237,6 @@ std::vector<std::pair<std::string, uint32_t>> StreamAssignment::named_args() con
     out.emplace_back(
         "VC2_RECEIVER_FREE_SLOTS_STREAM_ID",
         vc2_present_ ? StreamRegAssignments::IncrementOnWrite::vc2_receiver_free_slots_stream_id : k_unused_stream_id);
-    out.emplace_back(
-        "TENSIX_RELAY_LOCAL_FREE_SLOTS_STREAM_ID",
-        tensix_relay_present_ ? StreamRegAssignments::IncrementOnWrite::tensix_relay_local_free_slots_stream_id
-                              : k_unused_stream_id);
     // Scratch entries: kernel lifecycle workspace, always emitted with the pinned ids.
     out.emplace_back(
         "MULTI_RISC_TEARDOWN_SYNC_STREAM_ID", StreamRegAssignments::Scratch::multi_risc_teardown_sync_stream_id);
@@ -273,20 +267,11 @@ StreamAssignment make_stream_assignment(const StreamRequirements& need) {
         total,
         k_first_pinned_id,
         describe(need));
-    // The pinned id 30 is dual-use: the VC2 sender and the tensix relay may not both be live. The
-    // upstream derivation (requires_vc2 = !udm && !mux) already makes that unreachable; this is
-    // the allocator's own bookkeeping check from the same inputs, not a second copy of it.
-    TT_FATAL(
-        !(need.vc2_present && need.tensix_relay_present),
-        "Stream id {} has two live consumers: the VC2 sender and the tensix relay",
-        k_first_pinned_id);
-
     StreamAssignment a;
     a.sender_flat_base_ = need.sender_flat_base;
     a.sender_counts_ = need.sender_counts;
     a.vc2_present_ = need.vc2_present;
     a.vc2_forwards_ = need.vc2_forwards;
-    a.tensix_relay_present_ = need.tensix_relay_present;
     a.plan_ = need.plan;
 
     // Placement: the pinned vc0 sender-free-slots base at the worker-facing constant, then every

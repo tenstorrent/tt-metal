@@ -162,11 +162,6 @@ std::vector<PerimeterPort> fabric_perimeter(const FabricContext& fabric_context,
 GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) {
     const auto& rtoptions = fabric_context.get_rtoptions();
     const bool inter_domain = rtoptions.get_fabric_inter_domain();
-    if (fabric_context.is_tensix_enabled()) {
-        TT_FATAL(!inter_domain, "fabric graph: inter-domain doesn't support tensix fabrics");
-        log_info(tt::LogFabric, "fabric graph: tensix fabric, using the stock builder");
-        return;
-    }
     const Topology topology = fabric_context.get_fabric_topology();
     const auto& control_plane = fabric_context.get_control_plane();
     const auto express_axis = express_axes(control_plane);

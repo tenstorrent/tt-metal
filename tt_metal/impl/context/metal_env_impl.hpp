@@ -25,7 +25,6 @@
 
 namespace tt::tt_fabric {
 class ControlPlane;
-struct FabricTensixSessionInputs;
 }  // namespace tt::tt_fabric
 
 namespace tt::tt_metal::distributed {
@@ -68,8 +67,6 @@ public:
     tt_fabric::FabricConfig get_fabric_config() const;
     tt_fabric::FabricReliabilityMode get_fabric_reliability_mode() const;
     const tt_fabric::FabricRouterConfig& get_fabric_router_config() const;
-    tt_fabric::FabricTensixConfig get_fabric_tensix_config() const;
-    tt_fabric::FabricUDMMode get_fabric_udm_mode() const;
     tt_fabric::FabricManagerMode get_fabric_manager() const;
     uint8_t get_num_fabric_active_routing_planes() const;
 
@@ -82,8 +79,6 @@ public:
         tt_fabric::FabricReliabilityMode reliability_mode =
             tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE,
         std::optional<uint8_t> num_routing_planes = std::nullopt,
-        tt_fabric::FabricTensixConfig fabric_tensix_config = tt_fabric::FabricTensixConfig::DISABLED,
-        tt_fabric::FabricUDMMode fabric_udm_mode = tt_fabric::FabricUDMMode::DISABLED,
         tt_fabric::FabricManagerMode fabric_manager = tt_fabric::FabricManagerMode::DEFAULT,
         tt_fabric::FabricRouterConfig router_config = tt_fabric::FabricRouterConfig{});
 
@@ -92,7 +87,6 @@ public:
     // the rebuilt mesh would differ.
     void enable_fabric_for_dispatch();
     void initialize_fabric_config();
-    void initialize_fabric_tensix_datamover_config(const tt_fabric::FabricTensixSessionInputs& inputs);
     void teardown_fabric_config();
 
     // --- Control plane ---
@@ -170,8 +164,6 @@ private:
     tt_fabric::FabricConfig fabric_config_ = tt_fabric::FabricConfig::DISABLED;
     tt_fabric::FabricReliabilityMode fabric_reliability_mode_ =
         tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE;
-    tt_fabric::FabricTensixConfig fabric_tensix_config_ = tt_fabric::FabricTensixConfig::DISABLED;
-    tt_fabric::FabricUDMMode fabric_udm_mode_ = tt_fabric::FabricUDMMode::DISABLED;
     tt_fabric::FabricManagerMode fabric_manager_ = tt_fabric::FabricManagerMode::DEFAULT;
     tt_fabric::FabricRouterConfig fabric_router_config_ = tt_fabric::FabricRouterConfig{};
     uint8_t num_fabric_active_routing_planes_ = 0;
@@ -219,7 +211,6 @@ private:
     struct CoreDescriptorCacheKey {
         std::string product_name;
         DispatchCoreConfig dispatch_core_config;
-        tt_fabric::FabricTensixConfig fabric_tensix_config;
         uint8_t num_hw_cqs;
         bool fast_dispatch;
 

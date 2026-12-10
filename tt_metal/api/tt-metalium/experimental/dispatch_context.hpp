@@ -46,7 +46,7 @@ class DispatchContext {
 public:
     static DispatchContext& get();
     // Axis of the live dispatch-core configuration: COL (dispatch on the last column, the Blackhole
-    // default) or ROW (last row; Blackhole with fabric tensix enabled, Wormhole). Callers that place
+    // default) or ROW (last row; Wormhole, or Blackhole when asked for). Callers that place
     // data around a manual Fast Dispatch session use it to find the dispatch edge (tt-blaze's two-phase
     // upload writes the shards on that edge under Slow Dispatch, after the session).
     ::tt::tt_metal::DispatchCoreAxis get_dispatch_core_axis(distributed::MeshDevice* mesh_device) const;

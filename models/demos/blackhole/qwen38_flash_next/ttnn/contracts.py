@@ -21,12 +21,10 @@ import ttnn
 
 TP_SIZE = 4
 MESH_SHAPE = (1, TP_SIZE)
-# The fused kernels use all compute cores; fabric must not reserve Tensix cores.
 # Serving workers apply these model defaults before opening the mesh.
 FABRIC_CONFIG = {
     "config": ttnn.FabricConfig.FABRIC_1D,
     "reliability_mode": ttnn.FabricReliabilityMode.STRICT_INIT,
-    "fabric_tensix_config": ttnn.FabricTensixConfig.DISABLED,
 }
 POSITION_SCALAR_SHAPE = (1, 1, 1, 1)
 POSITION_INDEX_ROW_SHAPE = (1, 1, 1, ttnn.TILE_SIZE)

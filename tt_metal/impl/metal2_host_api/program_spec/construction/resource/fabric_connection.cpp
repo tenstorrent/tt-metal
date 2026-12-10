@@ -169,9 +169,6 @@ FabricConnectionsBySpec RegisterFabricConnections(
         "A Program with fabric connections needs the fabric to be enabled");
 
     const auto& control_plane = mesh_device.impl().metal_env().get_control_plane();
-    TT_FATAL(
-        control_plane.get_fabric_tensix_config() != tt::tt_fabric::FabricTensixConfig::UDM,
-        "A Program with fabric connections does not support the UDM fabric tensix config yet");
     const bool is_2d_fabric = control_plane.get_fabric_context().is_2D_routing_enabled();
     const std::vector<distributed::MeshCoordinate> coords(devices.begin(), devices.end());
     std::vector<FabricNodeId> srcs;

@@ -143,7 +143,6 @@ tt_metal/api/tt-metalium/experimental/dispatch_telemetry.hpp @tt-asaigal @tt-aho
 tt_metal/api/tt-metalium/experimental/jit_telemetry.hpp @nsextonTT @cfjchu @ruizhangTT @ckaravasilisTT
 tt_metal/api/tt-metalium/experimental/kernel_config_buffer.hpp @sohaibnadeemTT @cfjchu @tenstorrent/metalium-runtime-performance
 tt_metal/api/tt-metalium/experimental/mesh_device_ownership.hpp @cfjchu @aliuTT @tt-asaigal @tt-aho
-tt_metal/api/tt-metalium/experimental/udm/ @yugaoTT @SeanNijjar
 tt_metal/api/internal/disaggregation/ @SeanNijjar @ubcheema # disaggregation internal APIs (moved from experimental in #48638)
 tt_metal/api/internal/drisc_service/ @tenstorrent/metalium-runtime-performance
 tt_metal/api/internal/fabric/ @ubcheema @aliuTT @aagarwalTT @tt-aho @SeanNijjar @yugaoTT @Riddy21 @cfjchu @p1-0tr @nnyamagoudar-TT # fabric internal APIs
@@ -191,7 +190,6 @@ tt_metal/hw/**/CMakeLists.txt @tenstorrent/metalium-developers-infra @jbaumanTT 
 tt_metal/hw/inc/api/compute/compute_kernel_api.h @davorchap @rtawfik01 @nvelickovicTT @amahmudTT @lpremovicTT @ncvetkovicTT @ndivnicTT @fvranicTT @ldjurovicTT
 tt_metal/hw/inc/api/compute/ @rtawfik01 @nvelickovicTT @amahmudTT @lpremovicTT @ncvetkovicTT @ndivnicTT @fvranicTT @ldjurovicTT
 tt_metal/hw/inc/api/compute/experimental/ @rtawfik01 @nvelickovicTT @amahmudTT @lpremovicTT @ncvetkovicTT @ndivnicTT @fvranicTT @ldjurovicTT @atatuzunerTT
-tt_metal/hw/inc/experimental/udm/ @yugaoTT @SeanNijjar
 tt_metal/impl/allocator/ @abhullar-tt @tt-aho
 tt_metal/impl/buffers/ @abhullar-tt @jbaumanTT @cfjchu @TT-BrianLiu
 tt_metal/impl/context/ @jbaumanTT @aliuTT @cfjchu @ruizhangTT @abhullar-tt
@@ -212,8 +210,6 @@ tt_metal/impl/experimental/disaggregation/ @SeanNijjar @ubcheema # disaggregatio
 tt_metal/impl/experimental/noc_estimator/ @nstamatovicTT @atatuzunerTT
 tt_metal/impl/experimental/noc_estimator/**/CMakeLists.txt @nstamatovicTT @atatuzunerTT @tenstorrent/metalium-developers-infra
 tt_metal/impl/experimental/offline_compile/ @ruizhangTT @tenstorrent/metalium-runtime
-tt_metal/impl/experimental/udm/ @yugaoTT @SeanNijjar
-tt_metal/impl/experimental/udm/**/CMakeLists.txt @yugaoTT @SeanNijjar @tenstorrent/metalium-developers-infra
 tt_metal/impl/flatbuffer/ @cfjchu @kmabeeTT @nsmithtt
 tt_metal/impl/graph/ @tenstorrent/metalium-developers-ttnn-core
 tt_metal/impl/host_api/ @abhullar-tt @jbaumanTT @akerteszTT @kstevensTT
@@ -582,8 +578,6 @@ tests/ttnn/stress_tests/test_data_movement.py @tenstorrent/metalium-developers-o
 tests/ttnn/unit_tests/gtests/ccl/ @tenstorrent/metalium-developers-ops-data-movement
 tests/ttnn/unit_tests/gtests/conv/ @tenstorrent/metalium-developers-convolutions
 tests/ttnn/unit_tests/gtests/sdpa/ @tenstorrent/metalium-developers-sdpa
-tests/ttnn/unit_tests/gtests/udm/ @yugaoTT @SeanNijjar
-tests/ttnn/unit_tests/gtests/udm/**/CMakeLists.txt @yugaoTT @SeanNijjar @tenstorrent/metalium-developers-infra
 tests/ttnn/unit_tests/kernel_lib/ @tenstorrent/metalium-developers-kernel-lib
 tests/ttnn/unit_tests/operations/ccl/ @tenstorrent/metalium-developers-ops-data-movement
 tests/ttnn/unit_tests/operations/ccl/**/test_matmul_reduce_scatter_prefill*_bh.py @tenstorrent/metalium-developers-ops-data-movement @tenstorrent/tt-ops-code-gen

@@ -82,8 +82,6 @@ def _open_ccl(mesh_shape, *, fabric_config=ttnn.FabricConfig.FABRIC_1D):
         fabric_config,
         ttnn.FabricReliabilityMode.STRICT_INIT,
         None,
-        ttnn.FabricTensixConfig.DISABLED,
-        ttnn.FabricUDMMode.DISABLED,
         ttnn.FabricManagerMode.DEFAULT,
     )
     mesh = None

@@ -65,7 +65,6 @@
 #include "fabric/fabric_builder_context.hpp"
 #include "fabric/fabric_context.hpp"
 #include "fabric/fabric_host_utils.hpp"
-#include "fabric/fabric_tensix_builder.hpp"
 #include <tt-umd/coordinates/coordinate_manager.hpp>
 #include <tt-umd/tt_device/tt_device.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
@@ -372,28 +371,17 @@ void Device::init_command_queue_host() {
 }
 
 std::unordered_set<CoreCoord> Device::dispatch_mode_worker_cores() {
-    MetalEnvImpl& env_impl = MetalEnvAccessor(*env_).impl();
-
-    // Claimed service cores and fabric mux cores run persistent kernels that outlive a dispatch mode switch. Their
-    // mailboxes belong to whoever launched them: a cleared go reads as done, and a launch message switched to DEV
-    // makes the kernel report to the dispatcher when it returns. Fabric launches its mux kernels itself, resetting
-    // the read pointer, so leaving them out is also safe while dispatch first comes up.
+    // Claimed service cores run persistent kernels that outlive a dispatch mode switch. Their mailboxes belong to
+    // whoever launched them: a cleared go reads as done, and a launch message switched to DEV makes the kernel report
+    // to the dispatcher when it returns.
     const auto& service_cores = context_->get_service_core_manager().impl();
-    std::unordered_set<CoreCoord> fabric_mux_cores;
-    if (tt::tt_fabric::is_tt_fabric_config(env_impl.get_fabric_config()) &&
-        env_impl.get_fabric_tensix_config() != tt::tt_fabric::FabricTensixConfig::DISABLED) {
-        const auto& builder_ctx = env_impl.get_control_plane().get_fabric_context().get_builder_context();
-        if (builder_ctx.has_tensix_config()) {
-            fabric_mux_cores = builder_ctx.get_tensix_config().get_translated_fabric_mux_cores();
-        }
-    }
 
     std::unordered_set<CoreCoord> workers;
     for (uint32_t y = 0; y < logical_grid_size().y; y++) {
         for (uint32_t x = 0; x < logical_grid_size().x; x++) {
             const CoreCoord logical_core(x, y);
             const CoreCoord virtual_core = this->worker_core_from_logical_core(logical_core);
-            if (!service_cores.is_service_core(id_, logical_core) && !fabric_mux_cores.contains(virtual_core)) {
+            if (!service_cores.is_service_core(id_, logical_core)) {
                 workers.insert(virtual_core);
             }
         }

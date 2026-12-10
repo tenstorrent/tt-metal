@@ -206,7 +206,6 @@ int main(int argc, char** argv) {
         log_info(tt::LogTest, "Running Test Group: {}", test_config.name);
 
         const auto& topology = test_config.fabric_setup.topology;
-        const auto& fabric_tensix_config = test_config.fabric_setup.fabric_tensix_config.value();
         if (test_config.performance_test_mode != PerformanceTestMode::NONE || perf_bd::router_telemetry()) {
             tt::tt_metal::MetalContext::instance().rtoptions().set_enable_fabric_bw_telemetry(true);
         }
@@ -223,7 +222,7 @@ int main(int argc, char** argv) {
             const auto checked_topology =
                 test_config.fabric_setup.fabric_config_from_mgd ? tt::tt_fabric::Topology::Mesh : topology;
             if (const auto reason = tt::tt_fabric::fabric_tests::host_rdma_unsupported_reason(
-                    checked_topology, fabric_tensix_config, has_host_rdma_traffic)) {
+                    checked_topology, has_host_rdma_traffic)) {
                 log_warning(tt::LogTest, "Skipping Test Group: {} because {}", test_config.name, *reason);
                 groups_skipped_unsupported++;
                 group_results.emplace_back(test_config.name, "SKIP:host_rdma_unsupported");
@@ -233,11 +232,7 @@ int main(int argc, char** argv) {
         tt::tt_metal::MetalContext::instance().rtoptions().set_enable_fabric_host_rdma(
             host_rdma_from_environment || test_config.fabric_setup.host_rdma);
 
-        log_info(
-            tt::LogTest,
-            "Opening devices with topology: {} and fabric_tensix_config: {}",
-            topology,
-            fabric_tensix_config);
+        log_info(tt::LogTest, "Opening devices with topology: {}", topology);
 
         bool open_devices_success = false;
         {

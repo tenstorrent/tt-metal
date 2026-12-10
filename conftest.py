@@ -495,22 +495,13 @@ def reset_fabric(fabric_config):
 # Set fabric config to passed in value
 # Do nothing if not set
 # Must be called before creating the mesh device
-def set_fabric(
-    fabric_config, reliability_mode=None, fabric_tensix_config=None, fabric_manager=None, fabric_router_config=None
-):
+def set_fabric(fabric_config, reliability_mode=None, fabric_manager=None, fabric_router_config=None):
     import ttnn
 
     # If fabric_config is not None, set it to fabric_config
     if fabric_config:
         if reliability_mode is None:
             reliability_mode = ttnn.FabricReliabilityMode.STRICT_INIT
-
-        # Apply default logic for fabric_tensix_config,
-        # fabric_tensix_config is used for enabling tensix extensions for the fabric router,
-        # some sender channels in the fabric router are moved to the fabric tensix extension
-        # (currently the extension is mux kernel, can have other kernels in future as well).
-        if fabric_tensix_config is None:
-            fabric_tensix_config = get_default_fabric_tensix_config()
 
         if fabric_manager is None:
             fabric_manager = ttnn.FabricManagerMode.DEFAULT
@@ -530,8 +521,6 @@ def set_fabric(
                 fabric_config,
                 reliability_mode,
                 None,
-                fabric_tensix_config,
-                ttnn.FabricUDMMode.DISABLED,
                 fabric_manager,
                 fabric_router_config,
             )
@@ -540,8 +529,6 @@ def set_fabric(
                 fabric_config,
                 reliability_mode,
                 None,
-                fabric_tensix_config,
-                ttnn.FabricUDMMode.DISABLED,
                 fabric_manager,
             )
 
@@ -554,13 +541,6 @@ def skip_fabric_on_one_chip(fabric_config):
     num_devices = ttnn.get_num_devices()
     if fabric_config not in (None, ttnn.FabricConfig.DISABLED) and num_devices < 2 and not ttnn.using_distributed_env():
         pytest.skip(f"{fabric_config} needs at least 2 chips, but this machine has {num_devices}")
-
-
-def get_default_fabric_tensix_config():
-    import ttnn
-
-    # Default to DISABLED for all architectures
-    return ttnn.FabricTensixConfig.DISABLED
 
 
 @pytest.fixture(scope="function")
@@ -668,12 +648,11 @@ def mesh_device(request, silicon_arch_name, device_params):
     updated_device_params = get_updated_device_params(device_params)
     updated_device_params.pop("require_exact_physical_num_devices", False)
     fabric_config = updated_device_params.pop("fabric_config", None)
-    fabric_tensix_config = updated_device_params.pop("fabric_tensix_config", None)
     reliability_mode = updated_device_params.pop("reliability_mode", None)
     fabric_manager = updated_device_params.pop("fabric_manager", None)
     fabric_router_config = updated_device_params.pop("fabric_router_config", None)
     skip_fabric_on_one_chip(fabric_config)
-    set_fabric(fabric_config, reliability_mode, fabric_tensix_config, fabric_manager, fabric_router_config)
+    set_fabric(fabric_config, reliability_mode, fabric_manager, fabric_router_config)
     # Fabric requires every device in the system to be active, so on all-PCIe systems a smaller fabric mesh is opened
     # as a submesh of the full system mesh. On clusters with remote chips, fast dispatch already opens every chip once a
     # remote chip is requested.
@@ -755,9 +734,8 @@ def pcie_mesh_device(request, silicon_arch_name, silicon_arch_wormhole_b0, devic
 
     updated_device_params = get_updated_device_params(device_params)
     fabric_config = updated_device_params.pop("fabric_config", None)
-    fabric_tensix_config = updated_device_params.pop("fabric_tensix_config", None)
     reliability_mode = updated_device_params.pop("reliability_mode", None)
-    set_fabric(fabric_config, reliability_mode, fabric_tensix_config)
+    set_fabric(fabric_config, reliability_mode)
     mesh_device = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(2, 2),
         **updated_device_params,
@@ -789,12 +767,11 @@ def bh_1d_mesh_device(request, silicon_arch_name, silicon_arch_blackhole, device
     request.node.pci_ids = ttnn.get_pcie_device_ids()
     updated_device_params = get_updated_device_params(device_params)
     fabric_config = updated_device_params.pop("fabric_config", None)
-    fabric_tensix_config = updated_device_params.pop("fabric_tensix_config", None)
     reliability_mode = updated_device_params.pop("reliability_mode", None)
     fabric_manager = updated_device_params.pop("fabric_manager", None)
     fabric_router_config = updated_device_params.pop("fabric_router_config", None)
     skip_fabric_on_one_chip(fabric_config)
-    set_fabric(fabric_config, reliability_mode, fabric_tensix_config, fabric_manager, fabric_router_config)
+    set_fabric(fabric_config, reliability_mode, fabric_manager, fabric_router_config)
 
     mesh_device = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(ttnn.get_num_devices(), 1),
@@ -819,11 +796,10 @@ def bh_2d_mesh_device_context(device_params):
         raise RuntimeError("bh_2d_mesh_device requires 1, 2, 4, 8, or 32 devices (got %s)" % ttnn.get_num_devices())
     updated_device_params = get_updated_device_params(device_params)
     fabric_config = updated_device_params.pop("fabric_config", None)
-    fabric_tensix_config = updated_device_params.pop("fabric_tensix_config", None)
     reliability_mode = updated_device_params.pop("reliability_mode", None)
     fabric_manager = updated_device_params.pop("fabric_manager", None)
     fabric_router_config = updated_device_params.pop("fabric_router_config", None)
-    set_fabric(fabric_config, reliability_mode, fabric_tensix_config, fabric_manager, fabric_router_config)
+    set_fabric(fabric_config, reliability_mode, fabric_manager, fabric_router_config)
 
     # TODO #50463: Revisit MGD path handling
     if os.environ.get("TT_MESH_GRAPH_DESC_PATH"):

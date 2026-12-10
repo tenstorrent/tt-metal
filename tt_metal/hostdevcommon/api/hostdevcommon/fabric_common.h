@@ -1250,7 +1250,7 @@ static_assert(sizeof(fabric_connection_sync_t) == 8, "fabric_connection_sync_t m
 
 // Offset to connection object storage within the sync region
 static constexpr uint32_t FABRIC_CONNECTION_OBJECT_OFFSET = 8;
-// Size reserved for WorkerToFabricEdmSender object (verified by static_assert in tt_fabric_udm_impl.hpp)
+// Size reserved for WorkerToFabricEdmSender object
 static constexpr uint32_t FABRIC_CONNECTION_OBJECT_SIZE = 128;
 
 }  // namespace tt::tt_fabric

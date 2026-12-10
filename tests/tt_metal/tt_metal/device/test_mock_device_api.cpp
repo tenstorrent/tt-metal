@@ -172,21 +172,6 @@ TEST_F(MockDeviceAPIFixture, FabricProgramIsCompiledOnMock) {
     tt::tt_fabric::SetFabricConfig(tt::tt_fabric::FabricConfig::DISABLED);
 }
 
-// Same with the tensix mux, which additionally needs the control plane's tensix datamover config.
-TEST_F(MockDeviceAPIFixture, FabricProgramIsCompiledOnMockWithTensixMux) {
-    if (mock_fabric_compile_is_disabled()) {
-        GTEST_SKIP() << "erisc IRAM disabled; mock fabric compile is skipped";
-    }
-    experimental::configure_mock_mode(tt::ARCH::WORMHOLE_B0, 2);
-    tt::tt_fabric::SetFabricConfig(
-        tt::tt_fabric::FabricConfig::FABRIC_1D,
-        tt::tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE,
-        /*num_routing_planes=*/std::nullopt,
-        tt::tt_fabric::FabricTensixConfig::MUX);
-    expect_mock_fabric_compiles_on_2_chips();
-    tt::tt_fabric::SetFabricConfig(tt::tt_fabric::FabricConfig::DISABLED);
-}
-
 class MockDeviceSocketFixture : public MockDeviceAPIFixture, public ::testing::WithParamInterface<tt::ARCH> {};
 
 // Nothing on mock advances the bytes_acked counter H2D credit accounting polls, so without the

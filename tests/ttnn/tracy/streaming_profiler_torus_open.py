@@ -13,8 +13,6 @@ ttnn.set_fabric_config(
     ttnn.FabricConfig.FABRIC_2D_TORUS_Y,
     ttnn.FabricReliabilityMode.STRICT_INIT,
     None,
-    ttnn.FabricTensixConfig.DISABLED,
-    ttnn.FabricUDMMode.DISABLED,
     ttnn.FabricManagerMode.DEFAULT,
     router_config,
 )

@@ -39,20 +39,16 @@ TEST_F(MetalContextTest, UnresolvedDispatchCoreAxisThrowsWithoutCreatingDefaultC
 
 TEST(DispatchCoreConfigTest, ResolvesPlatformDefaults) {
     EXPECT_EQ(
-        resolve_dispatch_core_config(tt::ARCH::WORMHOLE_B0, tt_fabric::FabricTensixConfig::DISABLED),
+        resolve_dispatch_core_config(tt::ARCH::WORMHOLE_B0),
         DispatchCoreConfig(DispatchCoreType::WORKER, DispatchCoreAxis::ROW));
     EXPECT_EQ(
-        resolve_dispatch_core_config(tt::ARCH::BLACKHOLE, tt_fabric::FabricTensixConfig::DISABLED),
+        resolve_dispatch_core_config(tt::ARCH::BLACKHOLE),
         DispatchCoreConfig(DispatchCoreType::WORKER, DispatchCoreAxis::COL));
-    EXPECT_EQ(
-        resolve_dispatch_core_config(tt::ARCH::BLACKHOLE, tt_fabric::FabricTensixConfig::MUX),
-        DispatchCoreConfig(DispatchCoreType::WORKER, DispatchCoreAxis::ROW));
 }
 
 TEST(DispatchCoreConfigTest, PreservesExplicitPreferences) {
     EXPECT_EQ(
-        resolve_dispatch_core_config(
-            tt::ARCH::BLACKHOLE, tt_fabric::FabricTensixConfig::DISABLED, DispatchCoreType::ETH, DispatchCoreAxis::ROW),
+        resolve_dispatch_core_config(tt::ARCH::BLACKHOLE, DispatchCoreType::ETH, DispatchCoreAxis::ROW),
         DispatchCoreConfig(DispatchCoreType::ETH, DispatchCoreAxis::ROW));
 }
 

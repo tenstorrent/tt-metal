@@ -242,16 +242,12 @@ void device_module(nb::module_& m_device) {
 
     m_device.def(
         "create_dispatch_core_config",
-        [](std::optional<tt::tt_metal::DispatchCoreType> type,
-           std::optional<tt::tt_metal::DispatchCoreAxis> axis,
-           std::optional<tt::tt_fabric::FabricTensixConfig> fabric_tensix_config) {
-            return ttnn::device::create_cluster_aware_dispatch_config(
-                type, axis, fabric_tensix_config.value_or(tt::tt_fabric::FabricTensixConfig::DISABLED));
+        [](std::optional<tt::tt_metal::DispatchCoreType> type, std::optional<tt::tt_metal::DispatchCoreAxis> axis) {
+            return ttnn::device::create_cluster_aware_dispatch_config(type, axis);
         },
         nb::kw_only(),
         nb::arg("type") = nb::none(),
         nb::arg("axis") = nb::none(),
-        nb::arg("fabric_tensix_config") = nb::none(),
         "Build a cluster/arch-aware DispatchCoreConfig (TTNN default that prefers maximum available worker cores).");
 
     m_device.def(
@@ -517,7 +513,7 @@ void device_module(nb::module_& m_device) {
         Return the axis (ROW or COL) of the device's live dispatch-core configuration.
 
         COL means dispatch sits on the last column of the worker grid (the Blackhole default); ROW means
-        the last row (Blackhole with fabric tensix enabled, or Wormhole). tt-blaze's two-phase upload uses
+        the last row (Wormhole). tt-blaze's two-phase upload uses
         it to find that edge: cargo shards off the edge are written under Fast Dispatch, and shards on it
         are written under Slow Dispatch after the session, because dispatch firmware occupies those cores
         during it.

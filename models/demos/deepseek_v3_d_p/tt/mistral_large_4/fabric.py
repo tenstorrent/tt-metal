@@ -68,8 +68,6 @@ def set_from_env() -> dict:
             cfg,
             ttnn.FabricReliabilityMode.RELAXED_INIT if fabric != "ring1d" else ttnn.FabricReliabilityMode.STRICT_INIT,
             None,
-            ttnn.FabricTensixConfig.DISABLED,
-            ttnn.FabricUDMMode.DISABLED,
             ttnn.FabricManagerMode.DEFAULT,
         ]
         if router is not None:

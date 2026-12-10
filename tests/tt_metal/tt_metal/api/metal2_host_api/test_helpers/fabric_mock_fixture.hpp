@@ -36,20 +36,15 @@
 
 namespace tt::tt_metal::test_helpers {
 
-// The four unit meshes of a mock 4-chip (2x2) Wormhole cluster, with the fabric in mode `Config` and with the tensix
-// config `TensixConfig` and the UDM mode `UDMMode`.
+// The four unit meshes of a mock 4-chip (2x2) Wormhole cluster, with the fabric in mode `Config`.
 // The fabric config is scoped to the fixture's own mock MetalEnv.
-template <
-    tt_fabric::FabricConfig Config,
-    tt_fabric::FabricTensixConfig TensixConfig = tt_fabric::FabricTensixConfig::DISABLED,
-    tt_fabric::FabricUDMMode UDMMode = tt_fabric::FabricUDMMode::DISABLED>
+template <tt_fabric::FabricConfig Config>
 class FabricMockDeviceFixture : public ::testing::Test {
 protected:
     void SetUp() override {
         env_ = std::make_unique<MetalEnv>(MetalEnvDescriptor{
             .mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 4)});
-        env_->configure_fabric(
-            {.fabric_config = Config, .fabric_tensix_config = TensixConfig, .fabric_udm_mode = UDMMode});
+        env_->configure_fabric({.fabric_config = Config});
         devices_ = distributed::MeshDevice::open_unit_meshes(*env_, std::array{0, 1, 2, 3});
     }
     void TearDown() override {
@@ -161,11 +156,6 @@ private:
 
 class ProgramSpecFabric1DMeshTest : public FabricMockMeshFixture<tt_fabric::FabricConfig::FABRIC_1D> {};
 class ProgramSpecFabric2DMeshTest : public FabricMockMeshFixture<tt_fabric::FabricConfig::FABRIC_2D> {};
-
-class ProgramSpecFabric2DUDMTest : public FabricMockDeviceFixture<
-                                       tt_fabric::FabricConfig::FABRIC_2D,
-                                       tt_fabric::FabricTensixConfig::UDM,
-                                       tt_fabric::FabricUDMMode::ENABLED> {};
 
 // A fabric connections spec "conn" with `targets`, opened from node {0, 0} over link 0.
 inline experimental::FabricConnectionsSpec MakeFabricConnectionForTest(experimental::FabricTargets targets) {

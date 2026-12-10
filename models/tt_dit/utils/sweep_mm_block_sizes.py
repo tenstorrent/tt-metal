@@ -845,8 +845,6 @@ def open_mesh(cfg, trace_region_size=None):
         cfg["fabric_config"],
         ttnn.FabricReliabilityMode.STRICT_INIT,
         None,
-        ttnn.FabricTensixConfig.DISABLED,
-        ttnn.FabricUDMMode.DISABLED,
         ttnn.FabricManagerMode.DEFAULT,
     ]
     if cfg["fabric_router_config_payload"] is not None:

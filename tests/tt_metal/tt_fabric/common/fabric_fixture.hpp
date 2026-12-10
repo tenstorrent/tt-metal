@@ -86,10 +86,7 @@ public:
     }
 
     static void DoSetUpTestSuite(
-        tt_fabric::FabricConfig fabric_config,
-        std::optional<uint8_t> num_routing_planes = std::nullopt,
-        tt_fabric::FabricTensixConfig fabric_tensix_config = tt_fabric::FabricTensixConfig::DISABLED,
-        tt_fabric::FabricUDMMode fabric_udm_mode = tt_fabric::FabricUDMMode::DISABLED) {
+        tt_fabric::FabricConfig fabric_config, std::optional<uint8_t> num_routing_planes = std::nullopt) {
         slow_dispatch_ = getenv("TT_METAL_SLOW_DISPATCH_MODE");
         if (slow_dispatch_) {
             log_info(tt::LogTest, "Running fabric api tests with slow dispatch");
@@ -123,8 +120,7 @@ public:
         for (unsigned int id = 0; id < num_devices; id++) {
             ids.push_back(id);
         }
-        tt::tt_fabric::SetFabricConfig(
-            fabric_config, reliability_mode, num_routing_planes, fabric_tensix_config, fabric_udm_mode);
+        tt::tt_fabric::SetFabricConfig(fabric_config, reliability_mode, num_routing_planes);
         const auto& dispatch_core_config = tt::tt_metal::MetalContext::instance().resolve_dispatch_core_config();
         devices_map_ = tt::tt_metal::distributed::MeshDevice::create_unit_meshes(
             ids, DEFAULT_L1_SMALL_SIZE, DEFAULT_TRACE_REGION_SIZE, 1, dispatch_core_config, {}, DEFAULT_WORKER_L1_SIZE);
@@ -189,48 +185,6 @@ protected:
     static void TearDownTestSuite() { BaseFabricFixture::DoTearDownTestSuite(); }
 };
 
-// Template base class for Tensix fixtures with Galaxy skip logic
-template <
-    tt::tt_fabric::FabricConfig FabricConfigValue,
-    tt::tt_fabric::FabricTensixConfig TensixConfigValue,
-    tt::tt_fabric::FabricUDMMode UDMModeValue = tt::tt_fabric::FabricUDMMode::DISABLED>
-class FabricTensixFixtureTemplate : public BaseFabricFixture {
-private:
-    inline static bool should_skip_ = false;
-
-protected:
-    static void SetUpTestSuite() {
-        if (tt::tt_metal::MetalContext::instance().get_cluster().is_ubb_galaxy()) {
-            should_skip_ = true;
-            return;
-        }
-        BaseFabricFixture::DoSetUpTestSuite(FabricConfigValue, std::nullopt, TensixConfigValue, UDMModeValue);
-    }
-
-    static void TearDownTestSuite() {
-        if (!should_skip_) {
-            BaseFabricFixture::DoTearDownTestSuite();
-        }
-    }
-
-    void SetUp() override {
-        if (should_skip_) {
-            GTEST_SKIP() << "Tensix fixture tests are not supported on Galaxy systems";
-        }
-        BaseFabricFixture::SetUp();
-    }
-};
-
-// Concrete fixture types using the template
-using Fabric1DTensixFixture =
-    FabricTensixFixtureTemplate<tt::tt_fabric::FabricConfig::FABRIC_1D, tt::tt_fabric::FabricTensixConfig::MUX>;
-
-using NightlyFabric1DTensixFixture =
-    FabricTensixFixtureTemplate<tt::tt_fabric::FabricConfig::FABRIC_1D, tt::tt_fabric::FabricTensixConfig::MUX>;
-
-using NightlyFabric2DTensixFixture =
-    FabricTensixFixtureTemplate<tt::tt_fabric::FabricConfig::FABRIC_2D, tt::tt_fabric::FabricTensixConfig::MUX>;
-
 class NightlyFabric1DFixture : public BaseFabricFixture {
 protected:
     static void SetUpTestSuite() { BaseFabricFixture::DoSetUpTestSuite(tt::tt_fabric::FabricConfig::FABRIC_1D); }
@@ -241,71 +195,6 @@ class Fabric2DFixture : public BaseFabricFixture {
 protected:
     static void SetUpTestSuite() { BaseFabricFixture::DoSetUpTestSuite(tt::tt_fabric::FabricConfig::FABRIC_2D); }
     static void TearDownTestSuite() { BaseFabricFixture::DoTearDownTestSuite(); }
-};
-
-class Fabric2DUDMModeFixture : public BaseFabricFixture {
-private:
-    inline static bool should_skip_ = false;
-
-protected:
-    static void SetUpTestSuite() {
-        // Check specifically for Wormhole Galaxy
-        arch_ = tt::get_arch_from_string(tt::test_utils::get_umd_arch_name());
-        bool is_wormhole_galaxy =
-            (arch_ == tt::ARCH::WORMHOLE_B0) && tt::tt_metal::MetalContext::instance().get_cluster().is_ubb_galaxy();
-
-        if (is_wormhole_galaxy) {
-            should_skip_ = true;
-            return;
-        }
-
-        BaseFabricFixture::DoSetUpTestSuite(
-            tt::tt_fabric::FabricConfig::FABRIC_2D,
-            std::nullopt,
-            tt_fabric::FabricTensixConfig::UDM,
-            tt_fabric::FabricUDMMode::ENABLED);
-    }
-
-    static void TearDownTestSuite() {
-        if (!should_skip_) {
-            BaseFabricFixture::DoTearDownTestSuite();
-        }
-    }
-
-    void SetUp() override {
-        if (should_skip_) {
-            GTEST_SKIP() << "Tensix fixture tests are not supported on Wormhole Galaxy systems";
-        }
-        BaseFabricFixture::SetUp();
-    }
-};
-
-class NightlyFabric2DUDMModeFixture : public Fabric2DUDMModeFixture {
-private:
-    inline static bool insufficient_devices_ = false;
-
-protected:
-    static void SetUpTestSuite() {
-        insufficient_devices_ = tt::tt_metal::GetNumAvailableDevices() < 8;
-        if (insufficient_devices_) {
-            return;
-        }
-        Fabric2DUDMModeFixture::SetUpTestSuite();
-    }
-
-    static void TearDownTestSuite() {
-        if (!insufficient_devices_) {
-            Fabric2DUDMModeFixture::TearDownTestSuite();
-        }
-    }
-
-    void SetUp() override {
-        if (insufficient_devices_) {
-            GTEST_SKIP() << "Test requires at least 8 devices (2x4 mesh), found "
-                         << tt::tt_metal::GetNumAvailableDevices();
-        }
-        Fabric2DUDMModeFixture::SetUp();
-    }
 };
 
 class NightlyFabric2DFixture : public BaseFabricFixture {
@@ -426,18 +315,6 @@ void FabricUnicastCommon(
     const std::vector<std::tuple<RoutingDirection, uint32_t /*num_hops*/>>& pair_ordered_dirs,
     FabricApiType api_type = FabricApiType::Linear,
     bool with_state = false);
-
-void UDMFabricUnicastCommon(
-    BaseFabricFixture* fixture,
-    NocPacketType noc_packet_type,
-    const std::variant<
-        std::tuple<RoutingDirection, uint32_t /*num_hops*/>,
-        std::tuple<uint32_t /*src_node*/, uint32_t /*dest_node*/>>& routing_info,
-    std::optional<RoutingDirection> override_initial_direction = std::nullopt,
-    std::optional<std::vector<std::pair<tt::tt_metal::CoreCoord, tt::tt_metal::CoreCoord>>> worker_coords_list = std::nullopt,
-    bool dual_risc = false);
-
-void UDMFabricUnicastAllToAllCommon(BaseFabricFixture* fixture, NocPacketType noc_packet_type, bool dual_risc = false);
 
 void FabricMulticastCommon(
     BaseFabricFixture* fixture,

@@ -162,8 +162,6 @@ from ttnn._ttnn.fabric import (
     FabricConfig,
     FabricType,
     FabricReliabilityMode,
-    FabricTensixConfig,
-    FabricUDMMode,
     FabricManagerMode,
     FabricRouterConfig,
     set_fabric_config,

@@ -107,8 +107,6 @@ protected:
         uint32_t trace_region_size = DEFAULT_TRACE_REGION_SIZE;
         uint32_t worker_l1_size = DEFAULT_WORKER_L1_SIZE;
         tt_fabric::FabricConfig fabric_config = tt_fabric::FabricConfig::DISABLED;
-        tt_fabric::FabricTensixConfig fabric_tensix_config = tt_fabric::FabricTensixConfig::DISABLED;
-        tt_fabric::FabricUDMMode fabric_udm_mode = tt_fabric::FabricUDMMode::DISABLED;
 
         // Mesh device suites skip hardware slow dispatch unless this is set.
         bool allow_slow_dispatch = false;
@@ -162,11 +160,7 @@ protected:
 
         if (config_.fabric_config != tt_fabric::FabricConfig::DISABLED) {
             tt_fabric::SetFabricConfig(
-                config_.fabric_config,
-                tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE,
-                std::nullopt,
-                config_.fabric_tensix_config,
-                config_.fabric_udm_mode);
+                config_.fabric_config, tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE, std::nullopt);
         }
         // Fabric requires every device in the system to be active, so a smaller fabric mesh is opened as a submesh of
         // the full system mesh.
@@ -251,11 +245,7 @@ protected:
 
         if (config_.fabric_config != tt_fabric::FabricConfig::DISABLED) {
             tt_fabric::SetFabricConfig(
-                config_.fabric_config,
-                tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE,
-                std::nullopt,
-                config_.fabric_tensix_config,
-                config_.fabric_udm_mode);
+                config_.fabric_config, tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE, std::nullopt);
         }
         mesh_device_ = MeshDevice::create(
             MeshDeviceConfig(config_.mesh_shape.value_or(system_mesh_shape), config_.mesh_offset),
@@ -333,28 +323,6 @@ protected:
     MeshDevice2x4Fabric2DFixture() :
         MeshDeviceFixtureBase(
             Config{.mesh_shape = MeshShape{2, 4}, .num_cqs = 1, .fabric_config = tt_fabric::FabricConfig::FABRIC_2D}) {}
-};
-
-class MeshDevice1x4Fabric2DUDMFixture : public MeshDeviceFixtureBase {
-protected:
-    MeshDevice1x4Fabric2DUDMFixture() :
-        MeshDeviceFixtureBase(Config{
-            .mesh_shape = MeshShape{1, 4},
-            .num_cqs = 1,
-            .fabric_config = tt_fabric::FabricConfig::FABRIC_2D,
-            .fabric_tensix_config = tt_fabric::FabricTensixConfig::UDM,
-            .fabric_udm_mode = tt_fabric::FabricUDMMode::ENABLED}) {}
-};
-
-class MeshDevice2x4Fabric2DUDMFixture : public MeshDeviceFixtureBase {
-protected:
-    MeshDevice2x4Fabric2DUDMFixture() :
-        MeshDeviceFixtureBase(Config{
-            .mesh_shape = MeshShape{2, 4},
-            .num_cqs = 1,
-            .fabric_config = tt_fabric::FabricConfig::FABRIC_2D,
-            .fabric_tensix_config = tt_fabric::FabricTensixConfig::UDM,
-            .fabric_udm_mode = tt_fabric::FabricUDMMode::ENABLED}) {}
 };
 
 }  // namespace tt::tt_metal

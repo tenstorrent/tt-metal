@@ -45,8 +45,6 @@ void configure_fabric_routing(
     const std::optional<tt::tt_fabric::FabricConfig>& fabric_config,
     const std::optional<tt::tt_fabric::FabricReliabilityMode>& reliability_mode,
     const std::optional<uint8_t>& num_routing_planes,
-    const std::optional<tt::tt_fabric::FabricTensixConfig>& fabric_tensix_config,
-    const std::optional<tt::tt_fabric::FabricUDMMode>& fabric_udm_mode,
     const tt::tt_fabric::FabricManagerMode& fabric_manager,
     const tt::tt_metal::distributed::MeshShape& mesh_shape,
     const std::filesystem::path& output_path) {
@@ -56,10 +54,6 @@ void configure_fabric_routing(
     tt::tt_fabric::FabricConfig fabric_config_enum = fabric_config.value_or(tt::tt_fabric::FabricConfig::DISABLED);
     tt::tt_fabric::FabricReliabilityMode reliability_mode_enum =
         reliability_mode.value_or(tt::tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE);
-    tt::tt_fabric::FabricTensixConfig fabric_tensix_config_enum =
-        fabric_tensix_config.value_or(tt::tt_fabric::FabricTensixConfig::DISABLED);
-    tt::tt_fabric::FabricUDMMode fabric_udm_mode_enum =
-        fabric_udm_mode.value_or(tt::tt_fabric::FabricUDMMode::DISABLED);
 
     if (fabric_config.has_value()) {
         log_output_rank(fmt::format("Setting fabric config to: {}", enchantum::to_string(fabric_config_enum)), 0);
@@ -67,22 +61,9 @@ void configure_fabric_routing(
     if (reliability_mode.has_value()) {
         log_output_rank(fmt::format("Setting reliability mode to: {}", enchantum::to_string(reliability_mode_enum)), 0);
     }
-    if (fabric_tensix_config.has_value()) {
-        log_output_rank(
-            fmt::format("Setting fabric tensix config to: {}", enchantum::to_string(fabric_tensix_config_enum)), 0);
-    }
-    if (fabric_udm_mode.has_value()) {
-        log_output_rank(fmt::format("Setting fabric UDM mode to: {}", enchantum::to_string(fabric_udm_mode_enum)), 0);
-    }
     log_output_rank(fmt::format("Using mesh shape: {}x{}", mesh_shape[0], mesh_shape[1]), 0);
 
-    tt::tt_fabric::SetFabricConfig(
-        fabric_config_enum,
-        reliability_mode_enum,
-        num_routing_planes,
-        fabric_tensix_config_enum,
-        fabric_udm_mode_enum,
-        fabric_manager);
+    tt::tt_fabric::SetFabricConfig(fabric_config_enum, reliability_mode_enum, num_routing_planes, fabric_manager);
 
     tt::tt_metal::distributed::MeshDeviceConfig mesh_device_config(mesh_shape);
     auto mesh_device = tt::tt_metal::distributed::MeshDevice::create(mesh_device_config);
@@ -113,8 +94,6 @@ FabricStatus get_fabric_status() {
         // Get SetFabricConfig parameters from MetalContext
         status.fabric_config = context.get_fabric_config();
         status.fabric_configured = (status.fabric_config != tt::tt_fabric::FabricConfig::DISABLED);
-        status.fabric_tensix_config = context.get_fabric_tensix_config();
-        status.fabric_udm_mode = context.get_fabric_udm_mode();
         status.fabric_manager = context.get_fabric_manager();
 
         // Print fabric node IDs
@@ -152,8 +131,6 @@ void log_fabric_status_to_file(const FabricStatus& status, const std::filesystem
         file << "  Fabric Config: " << enchantum::to_string(status.fabric_config) << std::endl;
         file << "  Reliability Mode: " << enchantum::to_string(status.reliability_mode) << std::endl;
         file << "  Num Routing Planes: " << static_cast<int>(status.num_routing_planes) << std::endl;
-        file << "  Fabric Tensix Config: " << enchantum::to_string(status.fabric_tensix_config) << std::endl;
-        file << "  Fabric UDM Mode: " << enchantum::to_string(status.fabric_udm_mode) << std::endl;
         file << "  Fabric Manager: " << enchantum::to_string(status.fabric_manager) << std::endl;
         file << std::endl;
         file << "Additional Status:" << std::endl;

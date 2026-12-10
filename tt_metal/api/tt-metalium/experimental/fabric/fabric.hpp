@@ -181,8 +181,6 @@ tt::tt_metal::KernelHandle generate_erisc_datamover_kernel(const FabricEriscData
  * | fabric_config       | Fabric config to set             | FabricConfig           | Yes      |
  * | reliability_mode    | Reliability mode for fabric      | FabricReliabilityMode  | No       |
  * | num_routing_planes  | Number of routing planes         | optional<uint8_t>      | No       |
- * | fabric_tensix_config| Tensix fabric configuration      | FabricTensixConfig     | No       |
- * | fabric_udm_mode     | Unified DataMovement mode        | FabricUDMMode          | No       |
  * | fabric_manager      | Fabric manager mode              | FabricManagerMode      | No       |
  * | router_config       | Router-level configuration       | FabricRouterConfig     | No       |
  */
@@ -190,8 +188,6 @@ void SetFabricConfig(
     FabricConfig fabric_config,
     FabricReliabilityMode reliability_mode = FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE,
     std::optional<uint8_t> num_routing_planes = std::nullopt,
-    FabricTensixConfig fabric_tensix_config = FabricTensixConfig::DISABLED,
-    FabricUDMMode fabric_udm_mode = FabricUDMMode::DISABLED,
     FabricManagerMode fabric_manager = FabricManagerMode::DEFAULT,
     FabricRouterConfig router_config = FabricRouterConfig{});
 
@@ -257,12 +253,11 @@ public:
         CoreType core_type = CoreType::WORKER,
         size_t usable_l1_end_address = 0);
 
-    // Returns the compile time args to be passed for the mux kernel. The mux connects to the fabric tensix extension
-    // when the context's fabric has it enabled, and to the fabric router otherwise.
+    // Returns the compile time args to be passed for the mux kernel. The mux connects to the fabric router.
     std::vector<uint32_t> get_fabric_mux_compile_time_args() const;
 
-    // Returns the compile time args for relay mux. The relay mux always connects to the fabric router (never a
-    // tensix extension) and waits for the router to be ready.
+    // Returns the compile time args for relay mux. The relay mux connects to the fabric router and waits for the
+    // router to be ready.
     std::vector<uint32_t> get_fabric_mux_compile_time_args_for_relay_mux() const;
 
     // Returns the run-time arguments for the mux kernel depending on the connection setup with fabric router.
@@ -420,9 +415,7 @@ private:
     size_t num_iters_between_teardown_checks_ = default_num_iters_between_teardown_checks;
     // The fabric endpoints the mux can connect to, read from the fabric context when the config is built. A channel
     // count of 0 means that endpoint is unavailable in the context.
-    bool connect_via_tensix_ = false;
     size_t fabric_router_channel_num_buffers_ = 0;
-    size_t fabric_tensix_channel_num_buffers_ = 0;
     size_t fabric_endpoint_status_address_ = 0;
 
     MemoryMap memory_map_{};

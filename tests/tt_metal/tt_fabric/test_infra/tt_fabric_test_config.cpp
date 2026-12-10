@@ -424,15 +424,6 @@ TestFabricSetup YamlConfigParser::parse_fabric_setup(const YAML::Node& fabric_se
         fabric_setup.topology = detail::topology_mapper.from_string(topology_str, "Topology");
     }
 
-    if (fabric_setup_yaml["fabric_tensix_config"]) {
-        auto fabric_type_str = parse_scalar<std::string>(fabric_setup_yaml["fabric_tensix_config"]);
-        fabric_setup.fabric_tensix_config =
-            detail::fabric_tensix_type_mapper.from_string(fabric_type_str, "FabricTensixConfig");
-    } else {
-        log_info(tt::LogTest, "No fabric tensix config specified, defaulting to DISABLED");
-        fabric_setup.fabric_tensix_config = FabricTensixConfig::DISABLED;
-    }
-
     if (fabric_setup_yaml["fabric_reliability_mode"]) {
         auto reliability_mode_str = parse_scalar<std::string>(fabric_setup_yaml["fabric_reliability_mode"]);
         fabric_setup.fabric_reliability_mode =
@@ -3174,10 +3165,6 @@ std::string YamlTestConfigSerializer::to_string(RoutingDirection dir) {
     return detail::routing_direction_mapper.to_string(dir, "RoutingDirection");
 }
 
-std::string YamlTestConfigSerializer::to_string(FabricTensixConfig ftype) {
-    return detail::fabric_tensix_type_mapper.to_string(ftype, "FabricTensixConfig");
-}
-
 std::string YamlTestConfigSerializer::to_string(FabricReliabilityMode mode) {
     return detail::fabric_reliability_mode_mapper.to_string(mode, "FabricReliabilityMode");
 }
@@ -3363,10 +3350,6 @@ void YamlTestConfigSerializer::to_yaml(YAML::Emitter& out, const TestFabricSetup
     out << YAML::BeginMap;
     out << YAML::Key << "topology";
     out << YAML::Value << to_string(config.topology);
-    if (config.fabric_tensix_config.has_value()) {
-        out << YAML::Key << "fabric_tensix_config";
-        out << YAML::Value << to_string(config.fabric_tensix_config.value());
-    }
     if (config.fabric_reliability_mode.has_value()) {
         out << YAML::Key << "fabric_reliability_mode";
         out << YAML::Value << to_string(config.fabric_reliability_mode.value());

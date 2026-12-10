@@ -49,7 +49,7 @@ STREAM_ID_NAMES = (
     + [f"to_sender_{i}_pkts_completed_id" for i in range(9)]
     + [f"vc_{vc}_free_slots_from_downstream_edge_{edge}_stream_id" for vc in (0, 1) for edge in range(1, 5)]
     + [f"sender_channel_{i}_free_slots_stream_id" for i in range(10)]
-    + ["vc2_receiver_free_slots_stream_id", "tensix_relay_local_free_slots_stream_id"]
+    + ["vc2_receiver_free_slots_stream_id"]
     + ["MULTI_RISC_TEARDOWN_SYNC_STREAM_ID", "ETH_RETRAIN_LINK_SYNC_STREAM_ID"]
 )
 

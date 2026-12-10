@@ -619,7 +619,7 @@ KernelHandle CreateDataMovementKernel(
     std::shared_ptr<Kernel> kernel =
         std::make_shared<DataMovementKernel>(context_id, kernel_src, core_range_set, config);
 
-    // Inject all fabric-related defines (routing mode, UDM mode, dynamic header sizes, etc.)
+    // Inject all fabric-related defines (routing mode, dynamic header sizes, etc.)
     const auto fabric_defines = MetalContext::instance(context_id).get_control_plane().get_fabric_kernel_defines();
     if (!fabric_defines.empty()) {
         kernel->add_defines(fabric_defines);
@@ -656,7 +656,7 @@ KernelHandle CreateEthernetKernel(
     auto& metal_context = MetalContext::instance(context_id);
     std::shared_ptr<Kernel> kernel = std::make_shared<EthernetKernel>(context_id, kernel_src, core_range_set, config);
 
-    // Inject all fabric-related defines (routing mode, UDM mode, dynamic header sizes, etc.)
+    // Inject all fabric-related defines (routing mode, dynamic header sizes, etc.)
     const auto fabric_defines = metal_context.get_control_plane().get_fabric_kernel_defines();
     if (!fabric_defines.empty()) {
         kernel->add_defines(fabric_defines);

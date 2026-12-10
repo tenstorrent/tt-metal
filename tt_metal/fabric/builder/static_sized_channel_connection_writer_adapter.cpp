@@ -6,7 +6,6 @@
 #include "tt_metal/fabric/builder/fabric_builder_helpers.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
-#include "tt_metal/fabric/fabric_tensix_builder.hpp"
 
 namespace tt::tt_fabric {
 
@@ -145,24 +144,6 @@ uint32_t StaticSizedChannelConnectionWriterAdapter::get_packed_downstream_sender
     return packed_positions;
 }
 
-void StaticSizedChannelConnectionWriterAdapter::add_local_tensix_connection(
-    const SenderWorkerAdapterSpec& adapter_spec, eth_chan_directions /*tensix_direction*/, tt::tt_metal::CoreCoord tensix_noc_xy) {
-    this->relay_connection_info.noc_xy = tensix_noc_xy;
-    this->relay_connection_info.buffer_base_address = adapter_spec.edm_buffer_base_addr;
-    this->relay_connection_info.worker_registration_address = adapter_spec.edm_connection_handshake_addr;
-    this->relay_connection_info.worker_location_info_address = adapter_spec.edm_worker_location_info_addr;
-
-    // Get relay-specific info from the builder context
-    const auto& tensix_config = builder_context_.get_tensix_config();
-
-    // Store free slots stream ID
-    constexpr uint32_t relay_channel_id = static_cast<uint32_t>(UdmRelayChannelId::ROUTER_CHANNEL);
-    this->relay_connection_info.free_slots_stream_id =
-        tensix_config.get_channel_credits_stream_id(relay_channel_id, FabricTensixCoreType::RELAY);
-
-    this->relay_connection_info.is_connected = true;
-}
-
 void StaticSizedChannelConnectionWriterAdapter::fill_downstream_block(
     uint32_t vc_idx, RouterDownstreamBlockValues& block) const {
     // IMPORTANT: All connections on the same VC share the same downstream buffer address.
@@ -202,33 +183,6 @@ void StaticSizedChannelConnectionWriterAdapter::fill_downstream_block(
             this->downstream_edm_worker_location_info_addresses[vc_idx][compact_idx].value_or(0));
         dense++;
     }
-}
-
-void StaticSizedChannelConnectionWriterAdapter::fill_relay_block(RouterRelay& relay) const {
-    // Local tensix (relay) connection info. The walk packs this block only on UDM routers (the router reads it only in
-    // UDM mode); other routers get no relay words. A UDM router with no relay connected (a dispatch link's) leaves
-    // present = 0, and the walk then packs only that word.
-    relay = {};
-    if (!this->relay_connection_info.is_connected) {
-        return;
-    }
-    // has_local_tensix_relay_connection = true
-    relay.present = 1;
-    // relay_buffer_base_addr
-    relay.first_slot_addr = static_cast<uint32_t>(this->relay_connection_info.buffer_base_address);
-    // relay_noc_x
-    relay.noc_x = static_cast<uint32_t>(this->relay_connection_info.noc_xy.x);
-    // relay_noc_y
-    relay.noc_y = static_cast<uint32_t>(this->relay_connection_info.noc_xy.y);
-    // relay_connection_handshake_addr
-    relay.registration = static_cast<uint32_t>(this->relay_connection_info.worker_registration_address);
-    // relay_worker_location_info_addr
-    relay.location_info = static_cast<uint32_t>(this->relay_connection_info.worker_location_info_address);
-    // relay_free_slots_stream_id
-    relay.free_slots_stream = static_cast<uint32_t>(this->relay_connection_info.free_slots_stream_id);
-    // relay_connection_buffer_index_id (queried from fabric context)
-    relay.teardown_word = static_cast<uint32_t>(
-        builder_context_.get_fabric_router_config().tensix_relay_connection_buffer_index_id);
 }
 
 uint32_t StaticSizedChannelConnectionWriterAdapter::pack_downstream_noc_y_rt_arg(uint32_t vc_idx) const {

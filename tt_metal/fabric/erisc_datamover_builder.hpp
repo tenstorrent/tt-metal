@@ -46,7 +46,6 @@ class FabricRouterBuilder;
 class ComputeMeshRouterBuilder;
 
 class FabricEriscDatamoverBuilder;
-class FabricTensixDatamoverBuilder;
 
 enum class FabricEriscDatamoverContextSwitchType : uint8_t {
     // Context switch at the interval only if idle for a certain number of cycles
@@ -164,7 +163,6 @@ struct FabricEriscDatamoverConfig {
     std::size_t edm_channel_ack_addr = 0;
     std::size_t termination_signal_address = 0;  // pad extra bytes to match old EDM so handshake logic will still work
     std::size_t edm_local_sync_address = 0;
-    std::size_t edm_local_tensix_sync_address = 0;
     std::size_t edm_status_address = 0;
     std::size_t notify_worker_of_read_counter_update_src_address = 0;
 
@@ -217,9 +215,8 @@ struct FabricEriscDatamoverConfig {
     size_t sender_channels_bookkeeping_start = 0;
     size_t sender_channels_bookkeeping_end = 0;
 
-    // ----------- Local Tensix Relay Connection (UDM mode only)
-    // Connection buffer index for the local tensix relay interface
-    size_t tensix_relay_connection_buffer_index_id = 0;
+    // The teardown word of a relaying inter-domain router's connection into its relay target
+    size_t inter_domain_relay_teardown_word_address = 0;
 
     size_t datapath_usage_l1_address = 0;
     size_t datapath_usage_buffer_size = 0;
@@ -383,7 +380,7 @@ struct RouterGraphInputs {
  *
  * Note on 2-ERISC enablement (Blackhole):
  *   Builder logic may enable an effective "fabric 2-ERISC" mode by default when the platform exposes
- *   two ERISCs on the Ethernet core and Fabric Tensix MUX is enabled. Decisions such as ERISC count and
+ *   two ERISCs on the Ethernet core. Decisions such as ERISC count and
  *   TXQ selection are derived from this effective mode. A presence-based disable env exists to force-disable.
  */
 class FabricEriscDatamoverBuilder : public FabricDatamoverBuilderBase {
@@ -408,7 +405,7 @@ public:
     //
     // Where:
     //   - Max NoC packet size: Wormhole = 8192 bytes, Blackhole = 16384 bytes
-    //   - Max packet header size: 144 bytes (UDMHybridMeshPacketHeader)
+    //   - Max packet header size: 144 bytes (PACKET_HEADER_MAX_SIZE, the L1 reservation)
     //   - Tile size (Bfp8_b): 1088 bytes
     //
     // Payload is rounded down to tile boundaries for efficient tile-aligned transfers.
@@ -447,7 +444,6 @@ public:
         eth_chan_directions direction,
         std::vector<bool>&& sender_channel_injection_flags,
         bool build_in_worker_connection_mode = false,
-        bool has_tensix_extension = false,
         std::optional<std::array<std::size_t, builder_config::MAX_NUM_VCS>> actual_sender_channels_per_vc =
             std::nullopt,
         std::optional<std::array<std::size_t, builder_config::MAX_NUM_VCS>> actual_receiver_channels_per_vc =
@@ -469,7 +465,6 @@ public:
         std::vector<bool>&& sender_channel_injection_flags,
         bool build_in_worker_connection_mode = false,
         eth_chan_directions direction = eth_chan_directions::EAST,
-        bool has_tensix_extension = false,
         std::optional<std::array<std::size_t, builder_config::MAX_NUM_VCS>> actual_sender_channels_per_vc =
             std::nullopt,
         std::optional<std::array<std::size_t, builder_config::MAX_NUM_VCS>> actual_receiver_channels_per_vc =
@@ -574,7 +569,6 @@ public:
 
     size_t termination_signal_ptr = 0;
     size_t edm_local_sync_ptr = 0;
-    size_t edm_local_tensix_sync_ptr = 0;
     size_t edm_status_ptr = 0;
     size_t downstream_edms_connected = 0;
 
@@ -612,10 +606,6 @@ public:
     uint32_t eth_txq_seq_update_timeout = 0;
     bool fuse_receiver_flush_and_completion_ptr = true;
     bool wait_for_host_signal = false;
-    bool has_tensix_extension = false;
-    uint32_t num_downstream_tensix_connections = 0;
-    bool udm_mode = false;                        // UDM mode: router connects to local tensix relay
-    uint32_t local_tensix_relay_num_buffers = 0;  // Number of buffers in the local relay channel
 
 private:
     // The number of sender channels this router has on a VC (its actual counts, else the config's).
@@ -690,7 +680,7 @@ private:
     // For normal connections: upstream_vc_idx == downstream_vc_idx
     // For crossover (inter-mesh to intra-mesh): upstream_vc_idx=0, downstream_vc_idx=1
     void setup_downstream_vc_connection(
-        FabricDatamoverBuilderBase* downstream_builder,
+        FabricEriscDatamoverBuilder* downstream_builder,
         uint32_t upstream_vc_idx,
         uint32_t downstream_vc_idx,
         uint32_t absolute_channel_id,

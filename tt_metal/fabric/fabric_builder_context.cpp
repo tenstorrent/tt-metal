@@ -61,7 +61,6 @@ StreamAssignment FabricBuilderContext::compute_stream_assignment([[maybe_unused]
         .max_sender_counts = max_senders,
         .max_receiver_counts = max_receivers,
         .vc2_present = intermesh_vc_config_.requires_vc2,
-        .tensix_relay_present = fabric_context_.get_fabric_tensix_config() == tt::tt_fabric::FabricTensixConfig::UDM,
         .vc2_forwards = intermesh_vc_config_.vc2_forwards};
     return make_stream_assignment(stream_requirements(placement, plan));
 }
@@ -222,14 +221,8 @@ FabricBuilderContext::FabricBuilderContext(const FabricContext& fabric_context) 
     // Compute max channel counts for this fabric instance
     compute_max_channel_counts();
 
-    tensix_config_ = nullptr;
-
     if (!fabric_context.get_control_plane().fabric_uses_flat_addressing()) {
         router_config_ = create_edm_config();
-        for (size_t direction = 0; direction < eth_chan_directions::COUNT; direction++) {
-            router_with_mux_config_[direction] =
-                create_edm_config(FabricTensixConfig::MUX, static_cast<eth_chan_directions>(direction));
-        }
 
         // Populate immutable per-mesh assignments before concurrent per-device kernel creation reads them.
         const auto& control_plane = fabric_context.get_control_plane();
@@ -249,47 +242,24 @@ FabricBuilderContext::FabricBuilderContext(const FabricContext& fabric_context) 
     num_initialized_routers_.resize(num_devices_, UNINITIALIZED_ROUTERS);
 }
 
-std::unique_ptr<FabricEriscDatamoverConfig> FabricBuilderContext::create_edm_config(
-    FabricTensixConfig fabric_tensix_config, eth_chan_directions direction) const {
+std::unique_ptr<FabricEriscDatamoverConfig> FabricBuilderContext::create_edm_config() const {
     auto edm_options = FabricEriscDatamoverOptions{
-        .fabric_tensix_config = fabric_tensix_config,
-        .direction = direction,
         .arch = fabric_context_.get_hal().get_arch(),
         .vc2_forwards = intermesh_vc_config_.vc2_forwards,
     };
-
-    // MUX/UDM modes are mutually exclusive with VC2 — zero out VC2 channels
-    auto sender_channels = max_sender_channels_per_vc_;
-    auto receiver_channels = max_receiver_channels_per_vc_;
-    if (fabric_tensix_config == FabricTensixConfig::MUX || fabric_tensix_config == FabricTensixConfig::UDM) {
-        sender_channels[2] = 0;
-        receiver_channels[2] = 0;
-    }
 
     return std::make_unique<FabricEriscDatamoverConfig>(
         fabric_context_,
         fabric_context_.get_fabric_channel_buffer_size_bytes(),
         fabric_context_.get_fabric_topology(),
         edm_options,
-        sender_channels,
-        receiver_channels);
+        max_sender_channels_per_vc_,
+        max_receiver_channels_per_vc_);
 }
 
-FabricEriscDatamoverConfig& FabricBuilderContext::get_fabric_router_config(
-    FabricTensixConfig fabric_tensix_config, eth_chan_directions direction) const {
-    switch (fabric_tensix_config) {
-        case FabricTensixConfig::DISABLED:
-        case FabricTensixConfig::UDM:
-            TT_FATAL(router_config_ != nullptr, "Error, fabric router config is uninitialized");
-            return *router_config_;
-        case FabricTensixConfig::MUX:
-            TT_FATAL(
-                router_with_mux_config_[direction] != nullptr,
-                "Error, fabric router config with mux extension is uninitialized for direction {}",
-                direction);
-            return *router_with_mux_config_[direction].get();
-        default: TT_FATAL(false, "Error, invalid fabric_tensix_config: {}", fabric_tensix_config);
-    }
+FabricEriscDatamoverConfig& FabricBuilderContext::get_fabric_router_config() const {
+    TT_FATAL(router_config_ != nullptr, "Error, fabric router config is uninitialized");
+    return *router_config_;
 }
 
 void FabricBuilderContext::set_num_fabric_initialized_routers(ChipId chip_id, size_t num_routers) {
@@ -330,9 +300,7 @@ chan_id_t FabricBuilderContext::get_fabric_master_router_chan(ChipId chip_id) co
 
 std::vector<size_t> FabricBuilderContext::get_fabric_router_addresses_to_clear() const {
     std::vector<size_t> addresses_to_clear = {
-        router_config_->edm_local_sync_address,
-        router_config_->edm_local_tensix_sync_address,
-        router_config_->termination_signal_address};
+        router_config_->edm_local_sync_address, router_config_->termination_signal_address};
 
     if (router_config_->multi_txq_enabled()) {
         addresses_to_clear.push_back(router_config_->to_sender_channel_remote_ack_counters_base_addr);
@@ -354,21 +322,6 @@ std::optional<std::pair<uint32_t, EDMStatus>> FabricBuilderContext::get_fabric_r
 
 std::pair<uint32_t, uint32_t> FabricBuilderContext::get_fabric_router_termination_address_and_signal() const {
     return std::make_pair(router_config_->termination_signal_address, TerminationSignal::IMMEDIATELY_TERMINATE);
-}
-
-FabricTensixDatamoverConfig& FabricBuilderContext::get_tensix_config() const {
-    TT_FATAL(tensix_config_ != nullptr, "Error, fabric tensix config is uninitialized");
-    return *tensix_config_;
-}
-
-void FabricBuilderContext::initialize_tensix_config(const FabricTensixSessionInputs& inputs) {
-    TT_FATAL(tensix_config_ == nullptr, "Trying to re-initialize fabric tensix config");
-
-    if (fabric_context_.is_tensix_enabled()) {
-        // Now it's safe to call get_active_fabric_eth_channels() because
-        // configure_routing_tables_for_fabric_ethernet_channels() has already run
-        tensix_config_ = std::make_unique<FabricTensixDatamoverConfig>(fabric_context_, inputs);
-    }
 }
 
 IntermeshVCConfig FabricBuilderContext::compute_intermesh_vc_config() const {
@@ -422,19 +375,14 @@ IntermeshVCConfig FabricBuilderContext::compute_intermesh_vc_config() const {
         }
     }
 
-    // VC2 is independent of VC1 — only requires: RT option + Blackhole + no UDM/mux + 2D topology
+    // VC2 is independent of VC1 — only requires: RT option + Blackhole + 2D topology
     // (2D topology check happens in initialize_vc2_mappings, not here)
     if (fabric_context_.get_rtoptions().get_enable_fabric_vc2() ||
         fabric_context_.get_rtoptions().get_fabric_inter_domain()) {
-        auto arch = fabric_context_.get_hal().get_arch();
-        auto tensix_config = fabric_context_.get_fabric_tensix_config();
-        bool is_blackhole = (arch == tt::ARCH::BLACKHOLE);
-        bool is_udm_mode = (tensix_config == FabricTensixConfig::UDM);
-        bool is_mux_extension = (tensix_config == FabricTensixConfig::MUX);
-        config.requires_vc2 = is_blackhole && !is_udm_mode && !is_mux_extension;
+        config.requires_vc2 = fabric_context_.get_hal().get_arch() == tt::ARCH::BLACKHOLE;
     }
     if (fabric_context_.get_rtoptions().get_fabric_inter_domain()) {
-        TT_FATAL(config.requires_vc2, "inter-domain fabric needs VC2: Blackhole, no UDM or mux");
+        TT_FATAL(config.requires_vc2, "inter-domain fabric needs VC2, which needs Blackhole");
         config.vc2_forwards = true;
     }
 
@@ -448,20 +396,8 @@ IntermeshVCConfig FabricBuilderContext::compute_intermesh_vc_config() const {
         TT_FATAL(
             !fabric_context_.get_rtoptions().get_fabric_graph_builder(),
             "TT_METAL_ENABLE_FABRIC_HOST_RDMA is not supported with TT_METAL_FABRIC_GRAPH_BUILDER");
-        const auto tensix_config = fabric_context_.get_fabric_tensix_config();
-        TT_FATAL(
-            tensix_config == FabricTensixConfig::DISABLED,
-            "TT_METAL_ENABLE_FABRIC_HOST_RDMA is not supported with the Tensix {} extension",
-            tensix_config == FabricTensixConfig::UDM ? "UDM" : "mux");
         config.requires_host_rdma = true;
     }
-
-    // The fabric router runs neither Tensix extension (mux, UDM) with an inter-mesh VC.
-    const auto tensix_config = fabric_context_.get_fabric_tensix_config();
-    TT_FATAL(
-        !config.requires_vc1 || tensix_config == FabricTensixConfig::DISABLED,
-        "The fabric router does not support the Tensix {} extension on a multi-mesh fabric with an inter-mesh VC (VC1)",
-        tensix_config == FabricTensixConfig::UDM ? "UDM" : "mux");
 
     return config;
 }

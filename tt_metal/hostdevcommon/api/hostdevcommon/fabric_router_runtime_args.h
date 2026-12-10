@@ -31,39 +31,30 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <type_traits>
 
 #include "hostdevcommon/fabric_router_shape.h"
 
 namespace tt::tt_fabric {
 
 enum class RouterRuntimeArg : uint8_t {
-    SENDER_CONNECTION_SEMAPHORE,        // per sender channel: the semaphore a worker's connection request lands on
-    SENDER_BUFFER_INDEX_SEMAPHORE,      // per sender channel: the semaphore holding the worker's buffer index
-    DOWNSTREAM_MASK,                    // per VC: the downstream routers this router forwards to, one bit per direction
-    DOWNSTREAM_BUFFER_BASE,             // per VC and downstream: the downstream channel's first slot
-    DOWNSTREAM_NOC_X,                   // per VC
-    DOWNSTREAM_NOC_Y,                   // per VC
-    DOWNSTREAM_REGISTRATION_ADDR,       // per VC and downstream: the downstream channel's connection handshake word
-    DOWNSTREAM_LOCATION_INFO_ADDR,      // per VC and downstream: the downstream channel's location-info block
-    TEARDOWN_SEMAPHORE,                 // per sender channel: the downstream connection's teardown semaphore
-    RELAY_PRESENT,                      // UDM: the host connected a relay
-    RELAY_BUFFER_BASE,                  // UDM, with a relay: the relay's first slot
-    RELAY_NOC_X,
-    RELAY_NOC_Y,
-    RELAY_REGISTRATION_ADDR,
-    RELAY_LOCATION_INFO_ADDR,
-    RELAY_FREE_SLOTS_STREAM_ID,
-    RELAY_TEARDOWN_WORD,
-    INTER_DOMAIN_RELAY_BUFFER_BASE,           // a relaying inter-domain router: the live router's relay sender's first slot
-    INTER_DOMAIN_RELAY_NOC_X,                 // that router's NoC x
-    INTER_DOMAIN_RELAY_NOC_Y,                 // and y
-    INTER_DOMAIN_RELAY_REGISTRATION_ADDR,     // the relay sender's connection handshake word
-    INTER_DOMAIN_RELAY_LOCATION_INFO_ADDR,    // the relay sender's location-info block for this connection
-    INTER_DOMAIN_RELAY_TEARDOWN_WORD,         // the connection's teardown word on this router (never closed)
-    INTER_DOMAIN_RX_RELAY_NOC_X,              // a receive relay: the other router's NoC x
-    INTER_DOMAIN_RX_RELAY_NOC_Y,              // and y
-    INTER_DOMAIN_RX_RELAY_FIRST_SLOT,         // on an aux router: the owner's receive relay's first slot (0 on an owner)
+    SENDER_CONNECTION_SEMAPHORE,     // per sender channel: the semaphore a worker's connection request lands on
+    SENDER_BUFFER_INDEX_SEMAPHORE,   // per sender channel: the semaphore holding the worker's buffer index
+    DOWNSTREAM_MASK,                 // per VC: the downstream routers this router forwards to, one bit per direction
+    DOWNSTREAM_BUFFER_BASE,          // per VC and downstream: the downstream channel's first slot
+    DOWNSTREAM_NOC_X,                // per VC
+    DOWNSTREAM_NOC_Y,                // per VC
+    DOWNSTREAM_REGISTRATION_ADDR,    // per VC and downstream: the downstream channel's connection handshake word
+    DOWNSTREAM_LOCATION_INFO_ADDR,   // per VC and downstream: the downstream channel's location-info block
+    TEARDOWN_SEMAPHORE,              // per sender channel: the downstream connection's teardown semaphore
+    INTER_DOMAIN_RELAY_BUFFER_BASE,  // a relaying inter-domain router: the live router's relay sender's first slot
+    INTER_DOMAIN_RELAY_NOC_X,        // that router's NoC x
+    INTER_DOMAIN_RELAY_NOC_Y,        // and y
+    INTER_DOMAIN_RELAY_REGISTRATION_ADDR,   // the relay sender's connection handshake word
+    INTER_DOMAIN_RELAY_LOCATION_INFO_ADDR,  // the relay sender's location-info block for this connection
+    INTER_DOMAIN_RELAY_TEARDOWN_WORD,       // the connection's teardown word on this router (never closed)
+    INTER_DOMAIN_RX_RELAY_NOC_X,            // a receive relay: the other router's NoC x
+    INTER_DOMAIN_RX_RELAY_NOC_Y,            // and y
+    INTER_DOMAIN_RX_RELAY_FIRST_SLOT,       // on an aux router: the owner's receive relay's first slot (0 on an owner)
 };
 
 // A word's label: what it is, and for the per-VC words which VC's block it's in (0 otherwise).
@@ -84,25 +75,6 @@ struct RouterDownstreamBlock {
     std::array<uint32_t, N> location_info;
 };
 
-// The relay block (UDM): the connection to the relay, a Tensix kernel that does this chip's NoC work for packets the
-// router delivers here.
-struct RouterRelay {
-    uint32_t present;            // the host connected a relay (every UDM router but a dispatch link's)
-    uint32_t first_slot_addr;    // the relay's first slot
-    uint32_t noc_x;
-    uint32_t noc_y;
-    uint32_t registration;       // the relay's connection handshake word
-    uint32_t location_info;      // the relay's location-info block for this connection
-    uint32_t free_slots_stream;  // the relay's free-slots register
-    // A word on this router the host reserves for the relay connection (its buffer index; unused by a persistent
-    // connection). It is the connection's teardown word: the open writes its address to the relay and zeroes it, and
-    // the relay would ack a close there, which never comes.
-    uint32_t teardown_word;
-};
-
-// The relay storage of a router that is never in UDM mode: no members, and the walk visits nothing for it.
-struct RouterNoRelay {};
-
 // The inter-domain relay block: an inter-domain router whose link is down relays all it sends over the NoC into the
 // relay sender (VC0) of a same-side router whose link is live (routing plane mismatch, scenario 1).
 struct RouterInterDomainRelay {
@@ -111,8 +83,8 @@ struct RouterInterDomainRelay {
     uint32_t noc_y;
     uint32_t registration;     // the relay sender's connection handshake word
     uint32_t location_info;    // the relay sender's location-info block for this connection
-    // A word on this router the host reserves for the connection (the UDM relay's buffer-index word, which a non-UDM
-    // router does not use). It is the connection's teardown word; the relay lasts the router's lifetime.
+    // A word on this router the host reserves for the connection. It is the connection's teardown word; the relay
+    // lasts the router's lifetime.
     uint32_t teardown_word;
 };
 
@@ -126,8 +98,8 @@ struct RouterInterDomainReceiveRelay {
 };
 
 // All of a router's runtime args. MaxSenders sizes the per-sender-channel arrays, N0..N2 the VC downstream blocks
-// (the VC1 and VC2 blocks are present even when the walk doesn't visit them), and HasRelay picks the relay storage.
-template <size_t MaxSenders, size_t N0, size_t N1, size_t N2, bool HasRelay>
+// (the VC1 and VC2 blocks are present even when the walk doesn't visit them).
+template <size_t MaxSenders, size_t N0, size_t N1, size_t N2>
 struct RouterRuntimeArgStorage {
     std::array<uint32_t, MaxSenders> connection_semaphores;
     std::array<uint32_t, MaxSenders> producer_cursors;
@@ -135,7 +107,6 @@ struct RouterRuntimeArgStorage {
     RouterDownstreamBlock<N1> vc1_args;
     RouterDownstreamBlock<N2> vc2_args;
     std::array<uint32_t, MaxSenders> teardown_sems;
-    [[no_unique_address]] std::conditional_t<HasRelay, RouterRelay, RouterNoRelay> relay;
     RouterInterDomainRelay inter_domain_relay{};  // visited on a relaying or splitting inter-domain router only
     RouterInterDomainReceiveRelay inter_domain_receive_relay{};  // visited on an aux router or its owner only
 };
@@ -152,25 +123,6 @@ inline __attribute__((always_inline)) void walk_router_downstream_block(
     visit.array({RouterRuntimeArg::DOWNSTREAM_REGISTRATION_ADDR, vc}, b.registration, n);
     visit.array({RouterRuntimeArg::DOWNSTREAM_LOCATION_INFO_ADDR, vc}, b.location_info, n);
 }
-
-// Visits the relay block (UDM only). `Relay` is a RouterRelay, and RouterNoRelay picks the overload below, which visits
-// nothing.
-template <typename Visitor, typename Relay>
-inline __attribute__((always_inline)) void walk_router_relay_block(Visitor& visit, Relay& r) {
-    visit.word({RouterRuntimeArg::RELAY_PRESENT, 0}, r.present);
-    if (r.present) {
-        visit.word({RouterRuntimeArg::RELAY_BUFFER_BASE, 0}, r.first_slot_addr);
-        visit.word({RouterRuntimeArg::RELAY_NOC_X, 0}, r.noc_x);
-        visit.word({RouterRuntimeArg::RELAY_NOC_Y, 0}, r.noc_y);
-        visit.word({RouterRuntimeArg::RELAY_REGISTRATION_ADDR, 0}, r.registration);
-        visit.word({RouterRuntimeArg::RELAY_LOCATION_INFO_ADDR, 0}, r.location_info);
-        visit.word({RouterRuntimeArg::RELAY_FREE_SLOTS_STREAM_ID, 0}, r.free_slots_stream);
-        visit.word({RouterRuntimeArg::RELAY_TEARDOWN_WORD, 0}, r.teardown_word);
-    }
-}
-
-template <typename Visitor>
-inline __attribute__((always_inline)) void walk_router_relay_block(Visitor& /*visit*/, RouterNoRelay& /*r*/) {}
 
 // Visits the inter-domain relay block. `Relay` is a RouterInterDomainRelay (const for a visitor that only reads).
 template <typename Visitor, typename Relay>
@@ -214,11 +166,6 @@ inline __attribute__((always_inline)) void walk_router_runtime_args(Visitor& vis
 
     // The per-sender-channel teardown semaphores.
     visit.array({RouterRuntimeArg::TEARDOWN_SEMAPHORE, 0}, a.teardown_sems, shape.max_sender_channels);
-
-    // The relay block (UDM only).
-    if (shape.udm_mode) {
-        walk_router_relay_block(visit, a.relay);
-    }
 
     // The inter-domain relay block (a relaying or splitting inter-domain router only).
     if (shape.inter_domain_relay) {

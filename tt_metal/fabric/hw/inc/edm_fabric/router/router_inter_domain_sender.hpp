@@ -59,9 +59,7 @@ __attribute__((noinline)) void visit_forwarding_channel_out_of_line(
         const uint32_t slot_addr = progress.next_slot_addr;
         auto* header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(slot_addr);
         const uint32_t size = header->get_payload_size_excluding_header() + sizeof(PACKET_HEADER_TYPE);
-        if constexpr (!skip_src_ch_id_update) {
-            header->src_ch_id = static_cast<uint8_t>(c.ch);
-        }
+        header->src_ch_id = static_cast<uint8_t>(c.ch);
         if (txq_busy(read_txq_status(sender_txq_id))) {
             send_yielded = true;
         } else {

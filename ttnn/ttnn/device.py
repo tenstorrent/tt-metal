@@ -9,7 +9,6 @@ from typing import Optional, List
 import ttnn
 from loguru import logger
 
-
 # TODO: Device = ttnn._ttnn.Device
 Device = ttnn._ttnn.multi_device.MeshDevice
 DispatchCoreType = ttnn._ttnn.device.DispatchCoreType
@@ -34,11 +33,8 @@ class DispatchCoreConfig(_DispatchCoreConfig):
         self,
         type: Optional[DispatchCoreType] = None,
         axis: Optional[DispatchCoreAxis] = None,
-        fabric_tensix_config=None,
     ):
-        resolved_config = ttnn._ttnn.device.create_dispatch_core_config(
-            type=type, axis=axis, fabric_tensix_config=fabric_tensix_config
-        )
+        resolved_config = ttnn._ttnn.device.create_dispatch_core_config(type=type, axis=axis)
         super().__init__(resolved_config.type, resolved_config.axis)
 
 

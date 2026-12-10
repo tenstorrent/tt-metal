@@ -53,13 +53,6 @@ TEST_F(RouterWiringRulesTest, Linear_VC0OnlyLayout) {
     EXPECT_EQ(shape.flat_sender_id(0, 1), 1);
 }
 
-TEST_F(RouterWiringRulesTest, BuilderOwnership_TensixTakesVC0Only) {
-    EXPECT_EQ(builder_type_for_vc(0, /*downstream_is_tensix_builder=*/true), BuilderType::TENSIX);
-    EXPECT_EQ(builder_type_for_vc(1, true), BuilderType::ERISC);
-    EXPECT_EQ(builder_type_for_vc(2, true), BuilderType::ERISC);
-    EXPECT_EQ(builder_type_for_vc(0, false), BuilderType::ERISC);
-}
-
 // ============ VC1 on ordinary mesh routers (intermesh config) ============
 
 TEST_F(RouterWiringRulesTest, MeshRouter_IntermeshVC1Layout) {

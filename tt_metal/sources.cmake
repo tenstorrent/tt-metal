@@ -154,14 +154,6 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/memory/tensor/spec/tensor_spec.hpp
     api/tt-metalium/memory/tensor/tensor_apis.hpp
     api/tt-metalium/memory/tensor/tensor_types.hpp
-    api/tt-metalium/experimental/udm/mesh_builder.hpp
-    api/tt-metalium/experimental/udm/mesh_circular_buffer.hpp
-    api/tt-metalium/experimental/udm/mesh_kernel.hpp
-    api/tt-metalium/experimental/udm/mesh_program.hpp
-    api/tt-metalium/experimental/udm/mesh_semaphore.hpp
-    api/tt-metalium/experimental/udm/mesh_tensor_builder.hpp
-    api/tt-metalium/experimental/udm/mesh_utils.hpp
-    api/tt-metalium/experimental/udm/types.hpp
     api/tt-metalium/data_formats/face_geometry.hpp
     api/tt-metalium/memory/cross_program/global_circular_buffer.hpp
     api/tt-metalium/memory/cross_program/global_semaphore.hpp
@@ -332,9 +324,7 @@ set(JITAPI_FILES
     api/tt-metalium/experimental/fabric/edm_fabric_counters.hpp
     core_descriptors/blackhole_140_arch.yaml
     core_descriptors/blackhole_140_arch_eth_dispatch.yaml
-    core_descriptors/blackhole_140_arch_fabric_mux.yaml
     core_descriptors/wormhole_b0_80_arch.yaml
-    core_descriptors/wormhole_b0_80_arch_fabric_mux.yaml
     core_descriptors/wormhole_b0_80_arch_eth_dispatch.yaml
     fabric/mesh_graph_descriptors/n150_mesh_graph_descriptor.textproto
     fabric/mesh_graph_descriptors/n300_mesh_graph_descriptor.textproto
@@ -394,9 +384,6 @@ set(JITAPI_FILES
     impl/buffers/tensor_prefetcher_fifo.hpp
     impl/buffers/tensor_prefetcher_request.hpp
     fabric/impl/kernels/edm_fabric/fabric_erisc_router.cpp
-    fabric/impl/kernels/edm_fabric/fabric_router_mux_extension.cpp
-    fabric/impl/kernels/edm_fabric/fabric_router_relay_extension.cpp
-    fabric/impl/kernels/edm_fabric/fabric_router_udm_mux_extension.cpp
     fabric/impl/kernels/host_rdma_service.cpp
     fabric/impl/kernels/tt_fabric_mux.cpp
     fabric/impl/kernels/tt_fabric_mux_v2.cpp

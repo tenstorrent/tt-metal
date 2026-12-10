@@ -20,14 +20,12 @@
 namespace tt::tt_fabric {
 
 // Every runtime-arg value of one router, sized to the fabric's maximums: up to num_max_sender_channels sender
-// channels, up to num_downstream_edms_2d_vc1_wide downstreams per VC (the widest fanout, 3 mesh directions + Z), and a
-// relay block.
+// channels and up to num_downstream_edms_2d_vc1_wide downstreams per VC (the widest fanout, 3 mesh directions + Z).
 using RouterRuntimeArgValues = RouterRuntimeArgStorage<
     builder_config::num_max_sender_channels,
     builder_config::num_downstream_edms_2d_vc1_wide,
     builder_config::num_downstream_edms_2d_vc1_wide,
-    builder_config::num_downstream_edms_2d_vc1_wide,
-    /*HasRelay=*/true>;
+    builder_config::num_downstream_edms_2d_vc1_wide>;
 using RouterDownstreamBlockValues = RouterDownstreamBlock<builder_config::num_downstream_edms_2d_vc1_wide>;
 
 // The walk's visitor on the host: appends each value in turn.

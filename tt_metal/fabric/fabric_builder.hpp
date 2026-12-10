@@ -32,7 +32,7 @@ class FabricBuilderContext;
  *   1. Construct with device, program, and contexts
  *   2. Call build phases in order:
  *      discover_channels() -> create_routers() -> connect_routers() ->
- *      compile_ancillary_kernels() -> choose_master_router() -> create_kernels()
+ *      choose_master_router() -> create_kernels()
  *   3. FabricBuilder is destroyed, router builders are destroyed
  *
  * A subclass builds routers another way through make_router() and wires them through connect_routers().
@@ -61,11 +61,6 @@ public:
      * Connect routers using topology-appropriate connections.
      */
     virtual void connect_routers();
-
-    /**
-     * Compile ancillary kernels (e.g., tensix mux) for each router.
-     */
-    void compile_ancillary_kernels();
 
     /**
      * Choose the router that leads the chip's local handshake. A heuristic finds the optimal router, which is a router
@@ -122,17 +117,6 @@ protected:
      * Get pairs of routers to connect based on topology.
      */
     std::vector<RouterConnectionPair> get_router_connection_pairs() const;
-
-    /**
-     * Compile kernels for directions that have no router/eth channel.
-     *
-     * In UDM mode, edge devices (e.g., corner of a mesh) don't have neighbors
-     * in all 4 directions, but still need mux cores for inter-mux forwarding.
-     * These kernels are not associated with any router.
-     *
-     * No-op for non-UDM modes or devices with neighbors in all directions.
-     */
-    void compile_kernels_for_missing_directions();
 
     tt::tt_metal::IDevice* device_;
     tt::tt_metal::Program& program_;

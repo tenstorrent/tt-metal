@@ -46,11 +46,7 @@ struct StreamRegAssignments {
 
     // The pinned inc-on-write ids, deliberately multiplexed among mutually exclusive consumers.
     struct IncrementOnWrite {
-        // Local tensix relay free slots stream ID (UDM mode only)
-        // Dual-use: also used as scratch for eth_retrain (see Scratch::eth_retrain_link_sync_stream_id)
-        static constexpr uint32_t tensix_relay_local_free_slots_stream_id = 30;
-        // VC2 sender flow control: free-slots from worker (dual-use with tensix_relay at ID 30; VC2 and
-        // UDM/mux mutually exclusive)
+        // VC2 sender flow control: free-slots from worker
         static constexpr uint32_t vc2_sender_free_slots_stream_id = 30;
         // VC2 receiver flow control: free-slots from sender (non-Z routers only; dual-use with scratch
         // multi_risc_teardown at ID 31)
@@ -60,8 +56,6 @@ struct StreamRegAssignments {
     // Stream registers used as scratch/overlay storage. Writing overwrites the register value.
     struct Scratch {
         // Eth retrain synchronization stream ID
-        // Dual-use: also used as inc-on-write for tensix_relay (see
-        // IncrementOnWrite::tensix_relay_local_free_slots_stream_id)
         static constexpr uint32_t eth_retrain_link_sync_stream_id = 30;
         // Multi-RISC teardown synchronization stream ID
         static constexpr uint32_t multi_risc_teardown_sync_stream_id = 31;
@@ -80,10 +74,10 @@ constexpr uint32_t num_downstream_free_slots_names_per_vc = 4;  // VC{0,1}_..._E
 // Sender free slots: the fabric's sender channel ceiling (builder_config::get_max_sender_channel_count).
 
 // The total declared set size where VC2 doesn't forward: receivers + acked + completed + both VCs' downstream + sender
-// free + the two pinned entries + the two scratch entries. A forwarding VC2 adds its downstream and senders.
+// free + the pinned VC2 receiver entry + the two scratch entries. A forwarding VC2 adds its downstream and senders.
 constexpr uint32_t num_stream_register_names = num_receiver_pkts_sent_names + num_pkts_acked_names +
                                                num_pkts_completed_names + 2 * num_downstream_free_slots_names_per_vc +
-                                               builder_config::num_max_sender_channels_without_vc2_forwarding + 2 + 2;
+                                               builder_config::num_max_sender_channels_without_vc2_forwarding + 1 + 2;
 
 // ============================================================================
 // Requirement-driven stream-register assignment
@@ -99,9 +93,8 @@ enum class StreamRole : uint8_t {
     SENDER_PKTS_COMPLETED,    // per sender channel, per VC still on registers
     DOWNSTREAM_FREE_SLOTS,    // per downstream compact index (span 4, direction-keyed), per VC
     SENDER_FREE_SLOTS,        // per sender channel
-    VC2_SENDER_FREE_SLOTS,    // pinned to id 30 -- dual-use with tensix relay; see the aliasing note
+    VC2_SENDER_FREE_SLOTS,    // pinned to id 30
     VC2_RECEIVER_FREE_SLOTS,  // pinned to id 31
-    TENSIX_RELAY_FREE_SLOTS,  // pinned to id 30 -- dual-use with VC2 sender; see the aliasing note
 };
 
 // Placement inputs, fabric-scoped by type: the kernel resolves a downstream router's register id
@@ -112,8 +105,7 @@ enum class StreamRole : uint8_t {
 struct StreamPlacementInputs {
     std::array<uint32_t, builder_config::MAX_NUM_VCS> max_sender_counts;    // FabricBuilderContext
     std::array<uint32_t, builder_config::MAX_NUM_VCS> max_receiver_counts;  // FabricBuilderContext
-    bool vc2_present;           // IntermeshVCConfig::requires_vc2 -- config, not per router
-    bool tensix_relay_present;  // UDM mode -- config, not per router
+    bool vc2_present;  // IntermeshVCConfig::requires_vc2 -- config, not per router
     bool vc2_forwards = false;
 };
 
@@ -137,10 +129,9 @@ struct StreamRequirements {
     std::array<uint32_t, builder_config::MAX_NUM_VCS> sender_counts{};
 
     // Pinned consumers that are live in this configuration, declared from the build site's facts
-    // (requires_vc2, UDM mode) -- the allocator asserts its own bookkeeping on them, it does not
+    // (requires_vc2) -- the allocator asserts its own bookkeeping on them, it does not
     // re-derive the upstream exclusivity.
     bool vc2_present = false;
-    bool tensix_relay_present = false;
     bool vc2_forwards = false;
 
     // The credit plan this need was derived from, carried so the assignment stays one object.
@@ -185,7 +176,6 @@ private:
     std::array<uint32_t, builder_config::MAX_NUM_VCS> sender_counts_{};
     bool vc2_present_ = false;
     bool vc2_forwards_ = false;
-    bool tensix_relay_present_ = false;
     CreditTransportPlan plan_;
 
     // One group entry's count (0 when the group is absent): an entry read, not a scan.

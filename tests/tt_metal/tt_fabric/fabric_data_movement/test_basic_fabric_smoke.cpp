@@ -13,6 +13,7 @@
 #include "hostdevcommon/fabric_common.h"
 #include <vector>
 #include "tt_metal/fabric/fabric_context.hpp"
+#include "tt_metal/fabric/erisc_datamover_builder.hpp"
 
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>

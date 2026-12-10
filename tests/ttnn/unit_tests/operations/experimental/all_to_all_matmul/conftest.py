@@ -37,8 +37,6 @@ def a2amm_ring_mesh():
         fabric_config,
         ttnn.FabricReliabilityMode.STRICT_INIT,
         None,
-        ttnn.FabricTensixConfig.DISABLED,
-        ttnn.FabricUDMMode.DISABLED,
         ttnn.FabricManagerMode.DEFAULT,
         fabric_router_config,
     )

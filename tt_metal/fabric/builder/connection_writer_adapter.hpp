@@ -16,16 +16,6 @@ namespace tt::tt_fabric {
 
 class FabricBuilderContext;
 
-// Local tensix (relay) connection info for UDM mode
-struct LocalTensixRelayConnectionInfo {
-    tt::tt_metal::CoreCoord noc_xy = {0, 0};
-    size_t buffer_base_address = 0;
-    size_t worker_registration_address = 0;
-    size_t worker_location_info_address = 0;
-    size_t free_slots_stream_id = 0;
-    bool is_connected = false;
-};
-
 struct SenderWorkerAdapterSpec {
     size_t edm_noc_x = 0;
     size_t edm_noc_y = 0;
@@ -67,12 +57,7 @@ public:
 
     // Fills one VC's downstream block of the router's runtime args.
     virtual void fill_downstream_block(uint32_t vc_idx, RouterDownstreamBlockValues& block) const = 0;
-    // Fills the relay block of the router's runtime args (UDM). Not present when no relay is connected.
-    virtual void fill_relay_block(RouterRelay& relay) const = 0;
     virtual void emit_ct_args(std::vector<uint32_t>& ct_args_out, size_t num_fwd_paths) const = 0;
-
-    // Add connection to local tensix (relay in UDM mode)
-    virtual void add_local_tensix_connection(const SenderWorkerAdapterSpec&, eth_chan_directions, tt::tt_metal::CoreCoord) = 0;
 
     // Get the number of downstream EDMs connected for a specific VC
     virtual uint32_t get_downstream_edm_count_for_vc(uint32_t vc_idx) const = 0;
@@ -129,13 +114,7 @@ public:
         tt::tt_metal::CoreCoord downstream_noc_xy,
         bool is_2D_routing) override;
 
-    void add_local_tensix_connection(
-        const SenderWorkerAdapterSpec& adapter_spec,
-        eth_chan_directions tensix_direction,
-        tt::tt_metal::CoreCoord tensix_noc_xy) override;
-
     void fill_downstream_block(uint32_t vc_idx, RouterDownstreamBlockValues& block) const override;
-    void fill_relay_block(RouterRelay& relay) const override;
 
     uint32_t get_downstream_edms_connected() const;
 
@@ -216,9 +195,6 @@ private:
     const FabricBuilderContext& builder_context_;
     bool is_2D_routing = false;
     eth_chan_directions my_direction = eth_chan_directions::EAST;
-
-    // Local tensix (relay) connection info for UDM mode
-    LocalTensixRelayConnectionInfo relay_connection_info;
 };
 
 

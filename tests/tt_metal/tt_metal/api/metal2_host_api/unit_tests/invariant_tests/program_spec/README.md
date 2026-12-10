@@ -89,7 +89,6 @@ struct ProgramSpec {
     // - Each node in its links has two free semaphores for each of its targets.
     // - On each device, each (direction, link) is used by at most one connection of the Program, unless
     //   ProgramAdvancedOptions::fabric_connection_options.disable_exclusive_fabric_link_check is set.
-    // - The fabric tensix config is not UDM.
     //
     // All subobjects uphold their own invariants.
 

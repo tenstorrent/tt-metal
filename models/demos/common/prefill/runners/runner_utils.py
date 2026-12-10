@@ -101,8 +101,6 @@ def open_mesh_device(
         fabric_config,
         ttnn.FabricReliabilityMode.RELAXED_INIT,
         None,
-        ttnn.FabricTensixConfig.DISABLED,
-        ttnn.FabricUDMMode.DISABLED,
         ttnn.FabricManagerMode.DEFAULT,
         fabric_router_config,
     )

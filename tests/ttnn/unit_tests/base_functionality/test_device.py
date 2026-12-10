@@ -64,15 +64,8 @@ def test_dispatch_core_config_constructor_rules(expect_error):
 
     is_blackhole = "blackhole" in ttnn._ttnn.device.get_arch_name()
     if is_blackhole:
-        with expect_error(
-            Exception, "ROW dispatch core axis is not supported for blackhole arch unless fabric tensix MUX"
-        ):
-            ttnn.DispatchCoreConfig(
-                axis=ttnn.DispatchCoreAxis.ROW, fabric_tensix_config=ttnn.FabricTensixConfig.DISABLED
-            )
-        assert (
-            ttnn.DispatchCoreConfig(fabric_tensix_config=ttnn.FabricTensixConfig.MUX).axis == ttnn.DispatchCoreAxis.ROW
-        )
+        with expect_error(Exception, "ROW dispatch core axis is not supported for blackhole arch"):
+            ttnn.DispatchCoreConfig(axis=ttnn.DispatchCoreAxis.ROW)
 
 
 def test_manage_device():
