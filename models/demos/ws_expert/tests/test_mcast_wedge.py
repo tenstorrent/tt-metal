@@ -46,9 +46,14 @@ def test_mcast_wedge(device):
     assert all(k in BG_BITS for k in bg), bg
     self_rd = int(os.environ.get("MW_SELF", "0"))
     mcast = os.environ.get("MW_MC", "1") != "0"  # 0: a control without the multicast (MW_NO_MCAST)
-    bg_noc1 = os.environ.get("MW_BG_NOC1", "0") != "0"  # the group cores' background on NCRISC / NOC1, receivers on BRISC
+    bg_noc1 = (
+        os.environ.get("MW_BG_NOC1", "0") != "0"
+    )  # the group cores' background on NCRISC / NOC1, receivers on BRISC
     gq = int(os.environ.get("MW_GQ", "32"))  # gather reads in flight
     mc_bar = os.environ.get("MW_MC_BARRIER", "0") != "0"  # write barrier after each multicast
+    mc_link = int(
+        os.environ.get("MW_MC_LINK", "0")
+    )  # BH-85 fix: 1 linked chain + previous chain's acks first, 2 linked only
     rect_mode = sum(BG_BITS[k] for k in bg if k != "stream")
     stream = "stream" in bg
 
@@ -100,12 +105,16 @@ def test_mcast_wedge(device):
             ttnn.KernelDescriptor(
                 kernel_source=kpath("mw_mcast.cpp"),
                 core_ranges=crs([mc]),
-                compile_time_args=[ITER, PB, NX] + r0 + [GC]
+                compile_time_args=[ITER, PB, NX]
+                + r0
+                + [GC]
                 + [a64(ring), a64(flags), a64(prog), a64(src)]
                 + [a64(scr), st.buffer_address(), a64(stop), self_rd, a64(land), NPAGES]
                 + dacc,
                 runtime_args=rt,
-                defines=([] if mcast else [("MW_NO_MCAST", "1")]) + ([("MW_MC_BARRIER", "1")] if mc_bar else []),
+                defines=([] if mcast else [("MW_NO_MCAST", "1")])
+                + ([("MW_MC_BARRIER", "1")] if mc_bar else [])
+                + ([("MW_MC_LINK", str(mc_link))] if mc_link else []),
                 config=dm(0),
             )
         )
@@ -147,7 +156,7 @@ def test_mcast_wedge(device):
     logger.info(
         f"MW knobs: ITER {ITER}, PB {PB}, NX {NX}, multicaster {mc}, background {bg or 'none'} on "
         f"{len(bgc)} cores (NOC{int(bg_noc1)}, {gq} gather reads in flight), self reads {self_rd}, multicast {int(mcast)}"
-        f"{' with a write barrier' if mc_bar else ''}, {secs:.0f} s"
+        f"{' with a write barrier' if mc_bar else ''}{['', ' linked + ack wait', ' linked only'][mc_link]}, {secs:.0f} s"
     )
     t0, n = time.time(), 0
     while time.time() - t0 < secs:

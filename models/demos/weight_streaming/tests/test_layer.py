@@ -29,6 +29,7 @@ from models.demos.weight_streaming.config import (
     PAYLOAD,
     LayerConfig,
     bfp8_stream,
+    chip_stream,
     group_config,
     ring_stream,
     torus_stream,
@@ -75,14 +76,32 @@ def _assert_ok(res):
     assert not res or (min(r["y_pcc"] for r in res) > 0.999 and min(r["rows_pcc"] for r in res) > 0.999)
 
 
+def _ovr(obj, var):
+    """obj with the fields of the JSON object in env var (scratch sweeps: WS_LC for the LayerConfig, WS_SC for the
+    StreamConfig, e.g. WS_LC='{"dn_lag":5,"NS":7}')."""
+    import dataclasses
+
+    return dataclasses.replace(obj, **json.loads(os.environ[var])) if os.environ.get(var) else obj
+
+
 def _layer(G=4):
     w_dt = ttnn.bfloat8_b if W8 else ttnn.bfloat4_b
-    return LayerConfig(T=int(os.environ.get("WS_T", "31250")), G=G, w_dt=w_dt, fidelity=FID, side_rows=SIDE)
+    return _ovr(
+        LayerConfig(
+            T=int(os.environ.get("WS_T", "31250")),
+            G=G,
+            nexp=int(os.environ.get("WS_NEXP", "640")),
+            w_dt=w_dt,
+            fidelity=FID,
+            side_rows=SIDE,
+        ),
+        "WS_LC",
+    )
 
 
 def _weights(sc):
-    """sc for the run's weights (WS_WDT=bfp8: bfp8_stream) and stream knobs (WS_MM, WS_OVERLAP)."""
-    sc = bfp8_stream(sc) if W8 else sc
+    """sc for the run's weights (WS_WDT=bfp8: bfp8_stream), WS_SC's fields and stream knobs (WS_MM, WS_OVERLAP)."""
+    sc = _ovr(bfp8_stream(sc) if W8 else sc, "WS_SC")
     mm = int(os.environ.get("WS_MM", sc.matmul))
     ovl = os.environ.get("WS_OVERLAP", "1" if sc.overlap else "0") == "1"
     return replace(sc, matmul=mm, overlap=ovl)
@@ -230,6 +249,20 @@ def test_layer_qb_perf(mesh_device):
         sc = _weights(ring_stream(4, oneway=not bidir))
         tag = f"perf qb G {lc.G} e{lc.nexp} T {lc.T}" + (" bfp8" if W8 else "")
         run_layer(mesh_device, lc, sc, tag, [], 0, warm, meas)
+
+
+# ---------------------------------------------------------------- one chip (config.chip_stream: no fabric)
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+def test_layer_chip(mesh_device):
+    """The layer on one chip: every expert the chip's own, its weights read from DRAM by its group (4 x 25 cores, the
+    12 x 10 grid: TT_METAL_SLOW_DISPATCH_MODE=1 on p300c). WS_NEXP experts (default 640), WS_T tokens; checked like
+    test_layer_qb."""
+    lc, sc = _layer(4), _weights(chip_stream())
+    tag = f"chip G {lc.G} e{lc.nexp} T {lc.T}"
+    res = run_layer(mesh_device, lc, sc, tag, _chips("0"), TOKENS, WARM, MEAS, HASH and not PERF, FULL)
+    _assert_ok(res)
 
 
 @pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)

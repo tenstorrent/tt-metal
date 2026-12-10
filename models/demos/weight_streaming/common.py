@@ -303,3 +303,10 @@ def first_visible():
         return int(os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0])
     except ValueError:
         return 0
+
+
+def mclink_defines():
+    """The BH-85 multicast pattern (kernels/mclink.hpp) for every hub multicast: on unless WS_MCLINK=0."""
+    import os
+
+    return [] if os.environ.get("WS_MCLINK", "1") == "0" else [("WS_MCLINK", "1")]
