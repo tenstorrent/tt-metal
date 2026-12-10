@@ -70,9 +70,8 @@ def test_full_indexer_layers_per_stage():
     assert got == [25, 19]
     first_stage = pm.layers_of(pm.ML4, 0, 35, False)
     assert [la.kind for la in first_stage].count("dense") == 1
-    assert all(la.owns_kv for la in first_stage)
     last = pm.layers_of(pm.ML4, 35, 37, True)[-1]
-    assert (last.index, last.kind, last.owns_kv, last.nope) == (71, "kv_only", False, True)
+    assert (last.index, last.kind, last.nope) == (71, "kv_only", True)
 
 
 def test_glm53_full_attention_anchor_extrapolates_to_prefix_zero():

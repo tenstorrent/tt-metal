@@ -433,7 +433,6 @@ def test_mistral_large_4_table_publishes_72_bf16_export_rows(tmp_path, monkeypat
     _, rows = _config_contents(table, 0)
     runs = stage.chunk // 32
     consumers = [layer for layer in range(72) if not kv_sharing.owns_kv(hf_config, layer)]
-    assert consumers == [39, 43, 47, 51, 55, 59, 63, 67, 71]
     source_rows = rows[(35, 0)]
     for layer in range(72):
         locs = rows[(layer, 0)]

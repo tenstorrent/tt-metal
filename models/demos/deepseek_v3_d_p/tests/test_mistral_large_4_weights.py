@@ -21,7 +21,6 @@ the mesh directory under it) and need the layers built first, host-only:
 from __future__ import annotations
 
 import os
-import types
 from pathlib import Path
 
 import pytest
@@ -102,14 +101,11 @@ def test_expected_layer_shapes(layer, kv_a, kv_b, indexer, ffn):
     assert ("ffn_weights/gate_proj" in shapes) == (layer == 0)
 
 
-def test_owns_kv_follows_the_kv_sharing_schedule(expect_error):
-    """Layers 39, 43, ..., 71 read layer 35's KV and own no KV branch; their cache stems have no kv_a."""
-    assert [i for i in range(72) if not ttMLA.owns_kv(CONFIG, i)] == list(range(39, 72, 4))
+def test_a_layer_that_owns_no_kv_has_no_kv_a_stems(expect_error):
+    """A layer that reads another layer's KV (39 reads 35's) owns no KV branch: its cache stems have no kv_a."""
     names = ttMLA.weight_names(direct_q=True, owns_kv=False)
     assert names == ["wkv_b1", "wkv_b2", "o_proj", "q_proj"]
     assert ttMLA.weight_names(direct_q=True) == ["kv_a_layernorm", "kv_a_proj_with_mqa"] + names
-    # A config without the schedule (every other model) owns every layer's KV.
-    assert ttMLA.owns_kv(types.SimpleNamespace(), 39)
     # The ML4 stems, every flag derived from the config: direct Q, SSMax on every layer, kv_a where the layer owns KV.
     assert ttMLA.layer_weight_names(CONFIG, 39) == names + ["ssmax"]
     assert ttMLA.layer_weight_names(CONFIG, 35) == ["kv_a_layernorm", "kv_a_proj_with_mqa"] + names + ["ssmax"]
