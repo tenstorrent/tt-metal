@@ -233,3 +233,51 @@ def test_vae_flux2_encoder(
         0, 3, 1, 2
     )  # [B, C, H / 8, W / 8]
     assert_quality(torch_output, tt_out_torch, pcc=0.999, relative_rmse=0.03)
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [[(2, 2), line_params_flux2], [(2, 4), line_params_flux2], [(4, 8), line_params_flux2]],
+    ids=["2x2", "2x4", "4x8"],
+    indirect=True,
+)
+@pytest.mark.parametrize("split", ["tp_h", "h_w"])
+def test_vae_flux2_decoder_sizes_one_program_set(*, mesh_device: ttnn.Device, split: str) -> None:
+    """After one image size, a decode at another size, padded or not, adds no
+    program: the decoder's ops take the sizes at run time. Every decode,
+    each one after the first a cache hit, matches torch."""
+    torch.manual_seed(0)
+    torch_model = _load_pruned_torch_model()
+    ccl_manager = CCLManager(mesh_device, topology=ttnn.Topology.Linear)
+    vae_parallel_config = Flux2VaeParallelConfig.from_axes(
+        mesh_device, tp_axis=0 if split == "tp_h" else None, h_axis=1, w_axis=0 if split == "h_w" else None
+    )
+    tt_model = Flux2VaeDecoder(
+        out_channels=torch_model.config.out_channels,
+        block_out_channels=list(torch_model.config.block_out_channels),
+        layers_per_block=_LAYERS_PER_BLOCK,
+        z_channels=torch_model.config.latent_channels,
+        device=mesh_device,
+        parallel_config=vae_parallel_config,
+        ccl_manager=ccl_manager,
+        use_conv3d=False,
+    )
+    tt_model.load_torch_state_dict(torch_model.state_dict())
+    sizes = [(1024, 1024), (1088, 1184), (272, 1040), (1024, 1024)]
+    tt_model.warm_sdpa(sizes)
+    h_mesh_axis = vae_parallel_config.h_parallel.mesh_axis if vae_parallel_config.h_parallel is not None else None
+    w_mesh_axis = vae_parallel_config.w_parallel.mesh_axis if vae_parallel_config.w_parallel is not None else None
+
+    added = []
+    for height, width in sizes:
+        inp = torch.randn(1, torch_model.config.latent_channels * 4, height // 16, width // 16)
+        tt_inp = prep_data(inp, tt_model)
+        before = mesh_device.num_program_cache_entries()
+        tt_out = tt_model.forward(tt_inp, *tt_model.padding(height=inp.shape[2] * 2, width=inp.shape[3] * 2))
+        ttnn.synchronize_device(mesh_device)
+        added.append(mesh_device.num_program_cache_entries() - before)
+        tt_out = flat_to_row_major(tt_out, tt_model.output_hw((tt_inp.shape[1], tt_inp.shape[2])))
+        tt_out_torch = tensor.to_torch(tt_out, mesh_axes=[None, h_mesh_axis, w_mesh_axis, None]).permute(0, 3, 1, 2)
+        torch_output = _torch_decode_reference(torch_model, inp)
+        assert_quality(torch_output, tt_out_torch[:, :, :height, :width], pcc=0.9978, relative_rmse=0.034)
+    assert added[0] > 0 and all(a == 0 for a in added[1:]), f"program cache entries added per size: {added}"
