@@ -26,6 +26,7 @@ SOL_TAU_ENV = "MINIMAX_H3_SOL_TAU"
 SOL_K_CHUNK_ENV = "MINIMAX_H3_SOL_K_CHUNK"
 SOL_PREFIX_ENV = "MINIMAX_H3_SOL_PREFIX"
 SOL_DENSITY_ENV = "MINIMAX_H3_SOL_REPORT_DENSITY"
+SOL_SINK_ENV = "MINIMAX_H3_SOL_SINK"
 SOL_LOFI_ENV = "MINIMAX_H3_SOL_LOFI"
 SOL_KV_DTYPE_ENV = "MINIMAX_H3_SOL_KV_DTYPE"
 SOL_LENGTH_TENSOR_ENV = "MINIMAX_H3_SOL_LENGTH_TENSOR"
@@ -61,7 +62,10 @@ class SolAttnState:
     length_tensor: bool = False
     active: bool = True
     logical_n: int | None = None
-    sink_tokens: int = 0
+    # "prefix": every row before the video rows is an exact sink. "text_audio": only the text and audio rows are, when
+    # the request supplies them as ranges; reference media then goes through routing like the video rows.
+    sink_mode: str = "prefix"
+    sink_tokens: int | tuple[tuple[int, int], ...] = 0
     prepass: SolPrepass | None = None
     # Kept fraction of the real (Q block, K block) cells of the last routed call; reads the mask back to the host.
     report_density: bool = False
@@ -91,7 +95,11 @@ class SolAttnState:
         length_tensor = os.environ.get(SOL_LENGTH_TENSOR_ENV, "0")
         if length_tensor not in ("0", "1"):
             raise ValueError(f"{SOL_LENGTH_TENSOR_ENV}={length_tensor!r} must be '0' or '1'")
+        sink_mode = os.environ.get(SOL_SINK_ENV, "prefix")
+        if sink_mode not in ("prefix", "text_audio"):
+            raise ValueError(f"{SOL_SINK_ENV}={sink_mode!r} must be 'prefix' or 'text_audio'")
         return cls(
+            sink_mode=sink_mode,
             tau=float(os.environ.get(SOL_TAU_ENV, DEFAULT_TAU)),
             k_chunk=int(os.environ.get(SOL_K_CHUNK_ENV, DEFAULT_K_CHUNK)),
             dense_prefix_queries=prefix == "fused",
@@ -114,9 +122,12 @@ class SolAttnState:
         """K piece length for a shard: grows with the shard so it never holds more than the op's 64 pieces."""
         return max(self.k_chunk, -(-(-(-rows_per_shard // MAX_K_PIECES_PER_SHARD)) // SOL_BLOCK) * SOL_BLOCK)
 
-    def set_request(self, *, logical_n: int, sink_tokens: int) -> None:
+    def set_request(
+        self, *, logical_n: int, sink_tokens: int, sink_ranges: tuple[tuple[int, int], ...] | None = None
+    ) -> None:
         self.logical_n = logical_n
-        self.sink_tokens = sink_tokens
+        use_ranges = self.sink_mode == "text_audio" and sink_ranges is not None
+        self.sink_tokens = sink_ranges if use_ranges else sink_tokens
 
     def route(
         self,
