@@ -458,6 +458,17 @@ def test_hypot_special_values(device):
     assert_with_ulp(expected_result=golden[kept], actual_result=result[kept], ulp_threshold=1, allow_nonfinite=True)
 
 
+def test_hypot_overflow_boundary(device):
+    """hypot(FLT_MAX, b) for adjacent b on either side of the overflow midpoint: 0x1.fffffep+115 stays FLT_MAX and
+    0x1p+116 rounds to inf, although both give the same float32 sum of scaled squares."""
+    flt_max = torch.finfo(torch.float32).max
+    input_b = torch.tensor([[0x1.FFFFFEP115, 2.0**116, -(0x1.FFFFFEP115), -(2.0**116)]], dtype=torch.float32)
+    input_a = torch.full_like(input_b, flt_max)
+    golden, _, result = _run_f64(device, ttnn.hypot, torch.hypot, input_a, input_b)
+    assert torch.equal(golden, torch.tensor([[flt_max, float("inf"), flt_max, float("inf")]]))
+    assert torch.equal(result, golden), f"hypot overflow boundary: {result}"
+
+
 def test_hypot_full_mantissa(device):
     """Random float32 operands with full mantissas over the whole exponent range, plus pairs near the overflow
     boundary and near the smallest normal: within 1 ULP of float64 hypot, inf exactly where it overflows."""

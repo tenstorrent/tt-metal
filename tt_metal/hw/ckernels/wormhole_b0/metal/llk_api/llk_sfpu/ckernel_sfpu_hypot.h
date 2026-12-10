@@ -20,6 +20,7 @@ namespace ckernel::sfpu {
 // for every normal m, so m' is in [2, 4) and the scaling is exact (n' may flush to zero, but then n'^2 is below m'^2's
 // ulp). r = sqrt(m'^2 + n'^2) is in [2, 4 * sqrt(2)), and r / 2 times 2^(e - 127), again a normal value, scales it
 // back; past the top of the range that multiply saturates to inf.
+template <bool is_fp32_dest_acc_en>
 sfpi_inline sfpi::vFloat _sfpu_hypot_(sfpi::vFloat a, sfpi::vFloat b) {
     // setsgn rather than abs, which keeps a -NaN's sign and would sort it below every magnitude.
     const auto [n, m] = sfpi::min_max(sfpi::setsgn(a, 0), sfpi::setsgn(b, 0));
@@ -27,7 +28,8 @@ sfpi_inline sfpi::vFloat _sfpu_hypot_(sfpi::vFloat a, sfpi::vFloat b) {
     const sfpi::vFloat scale = sfpi::setexp(sfpi::vFloat(1.0f), sfpi::vInt(255) - e);
     const sfpi::vFloat ms = m * scale;
     const sfpi::vFloat ns = n * scale;
-    const sfpi::vFloat s = ms * ms + ns * ns;
+    const sfpi::vFloat ns2 = ns * ns;
+    const sfpi::vFloat s = ms * ms + ns2;
 
     // sqrt(s) for s in [4, 32), the 23-bit algorithm of the Wormhole and Blackhole ckernel_sfpu_sqrt.h without its
     // zero, inf and negative cases: an initial reciprocal root from the bit pattern, one polynomial step and a final
@@ -38,7 +40,17 @@ sfpi_inline sfpi::vFloat _sfpu_hypot_(sfpi::vFloat a, sfpi::vFloat b) {
     const sfpi::vFloat c = -y * sy;
     y = y * (sfpi::vConstFloatPrgm1 + c * (sfpi::vConstFloatPrgm2 + c));
     sy = s * y;
-    const sfpi::vFloat r = (1.0f - y * sy) * sfpi::addexp(sy, -1 /*delta*/) + sy;
+    sfpi::vFloat r;
+    if constexpr (is_fp32_dest_acc_en) {
+        // The Newton step on the operands rather than on s, which has already rounded away the low bits of ns^2:
+        // the residual ms^2 + ns^2 - sy^2 is (ms - sy) * (ms + sy) + ns^2, where ms - sy is exact (sy is within a
+        // factor of 2 of ms). r is then rounded once, so a hypot near the overflow midpoint, such as
+        // hypot(FLT_MAX, 0x1.fffffep+115), falls on the right side of it.
+        r = (ms - sy) * (ms + sy) + ns2;
+        r = r * sfpi::addexp(y, -1 /*delta*/) + sy;
+    } else {
+        r = (1.0f - y * sy) * sfpi::addexp(sy, -1 /*delta*/) + sy;
+    }
 
     sfpi::vFloat result = sfpi::addexp(r, -1 /*delta*/) * sfpi::setexp(sfpi::vFloat(1.0f), e);
     // A zero or flushed m makes both operands zero. An inf or NaN m: hypot(±inf, x) is inf even for a NaN x, and a
@@ -63,7 +75,7 @@ inline void calculate_sfpu_hypot(
     for (int d = 0; d < ITERATIONS; d++) {
         const sfpi::vFloat a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
         const sfpi::vFloat b = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
-        sfpi::vFloat result = _sfpu_hypot_(a, b);
+        sfpi::vFloat result = _sfpu_hypot_<is_fp32_dest_acc_en>(a, b);
         if constexpr (!is_fp32_dest_acc_en) {
             // SFPSTORE truncates to bfloat16; round to nearest instead, ties away from zero.
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
