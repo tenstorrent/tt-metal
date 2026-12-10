@@ -41,3 +41,18 @@ State at 23:00 EST 12-09 (run 6487, 3rd compaction). Nothing submitted yet; 0 of
 Check the host use of min_blocked_pack_tiles and the pack widths; write patch1685.py, run1685.sh, chain1685.sh,
 blx04-submit.sh, drive copy, reduce1685.py; CPU fit proof (cc1496.py method) and `run1685.sh check`; device
 preamble + lint; launch the warm-up chain detached; hand off `waiting`.
+
+## State at 23:12 EST 12-09 (5th compaction; still nothing submitted, 0 of 2 jobs used)
+Found since the design above:
+- The host C++ only writes the pack value into the kernel define map (B's ring_joint_sdpa_program_factory.cpp
+  2489-2490), so the 4096 switch works: v >= 4096 = marks on, real value v % 4096 (CS line 42 gets `% 4096`).
+- Pack arm value: 64 (blocked pack off at every width; `should_use_blocked_pack_width` in
+  sdpa_streaming_common.hpp 201 and 257). 2 is already the lowest threshold, so only a higher value differs.
+  It runs last in each job (per-tile pack at width >= 8 is untried on Blackhole).
+- Own tree copy needed (task 1496's is 254 M and the run script writes the driver into it):
+  /home/smarton/fasth3/data/t1685/tree-a918af9bf47e; there models/tt_dit/blocks/attention.py line 84
+  `min_blocked_pack_tiles=2` reads env T1685_PACK_TILES (4098 marked, 2 unmarked, 64 pack arm).
+- New compute marks (lines of B): S(0) b997, S(7) a997, L(0) a1014, S(7) a1025, S(5) a1088, S(7) a1091,
+  S(0) a1183, S(10) a311, S(6) a315, S(2) a1216, S(7) a1321, S(7) a1472, S(7) a1508; the rest as task 1496.
+Next step: write t1496_prof.hpp copy, patch1685.py, setup1685.sh, run1685.sh, chain1685.sh, blx04-submit.sh;
+CPU fit proof; lint; launch J1 (warm-ups: marked, unmarked, pack) detached; hand off `waiting`.
