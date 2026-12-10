@@ -108,9 +108,20 @@ def scene2():
     if any(r and r["own"] for r in got.values()):  # rows made by bg2local-1700.sh
         t[-1:-1] = [
             "Source: the device job's own mp4 exports, read on blx04 (bg2local-1700.sh), not exports made from the frames",
-            "as in the first scene: the frame packs did not cross the tunnel. Cross-check of what the export changes:",
-            "post/bg2local/ in the task's data folder (first scene, arm E, seed 44) beside the row above.",
+            "as in the first scene: the frame packs did not cross the tunnel. Cross-check of what the export changes,",
+            "the first scene's pair of arm E, seed 44, read from the job's own exports (post/bg2local/ in the task's data folder):",
         ]
+        x = D / "post/bg2local/xcheck-mos-n243-f6-t-s44.jsonl"
+        if x.is_file() and x.stat().st_size:
+            r = json.loads(x.read_text().splitlines()[0])
+            d, a = r["dense"], r["arm"]
+            t[-1:-1] = [
+                f"  ratio_own {r['ratio_own']:.3f}, still share {d['static_frac']:.3f} / {a['static_frac']:.3f} "
+                f"(kept {a['static_frac'] / d['static_frac']:.2f}), camera {d['cam_px']:.2f} / {a['own']['cam_px']:.2f};",
+                "  the same pair from the frame exports is the first row of arm E above. Read the ratios below with that difference.",
+            ]
+        else:
+            t[-1:-1] = ["  no cross-check row."]
     for a, lab, what in ARMS2:
         t.append(f"Arm {a}: {what} ({lab})")
         t.append(f"  {'seed':5} {'ratio_own':9} {'still share stock / arm':22} {'kept':5} {'sheet word':10} camera stock / arm")

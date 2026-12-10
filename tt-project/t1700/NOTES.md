@@ -108,3 +108,29 @@ Next steps (the wake after t1700-bg2 ends)
    key MINIMAX_H3_SDPA_LOFI_FORWARDS for Flash 10 s text, the arm the user picks (E = 4,5,6 or F = 3,4,5,6), off
    switch = the key unset; it starts only on the user's word. Run 6612 handed off waiting with the chat answer in
    `message` (scene 2 named as still to come) and no follow-up.
+
+## Run 6616 (2026-12-10, 14:50 to 15:05 EST): second scene's background rows, the end
+
+- t1700-bg2 and t1700-bg2p ended rc 4 at 14:49 EST: rsync 255 forty times, the tunnel to yyz2-c21u08 refuses
+  connections (`ssh: connect to host 127.0.0.1 port 2244: Connection refused`). About 0.55 of 1.7 GB of frame packs
+  arrived; the partial packs sit in `/home/smarton/fasth3/data/t1700/out/fl1700d-*/pack/`, the whole packs (with
+  sha256) stay on the lane.
+- Route taken instead: `bg2local-1700.sh` reads the six pairs on blx04 from the device job's own mp4 exports
+  (`out/fl1700d-*/…sc1s-n243-f6-t-s{44,42}.mp4`) with the sheet's tool through fasth3-cpu, 14 s a pair, plus one
+  cross-check pair (first scene, E, seed 44). Job t1700-bg2l, rc 0 at 14:54 EST.
+- Rows (seeds 44 / 42): stock still share 0.905 / 0.912. C ratio_own 0.964 / 0.875, still 0.896 / 0.896. E 0.987 /
+  0.962, still 0.898 / 0.903. F 1.029 / 0.923, still 0.906 / 0.905. All six inside by the sheet's rule. Camera 7.79
+  and 7.60 px a frame.
+- Cross-check, first scene E seed 44: from the job's exports ratio 0.995, still share 0.177 / 0.137 (kept 0.77);
+  from the frame exports (the sheet's row) 1.079, 0.181 / 0.119 (kept 0.66, "outside"). So the export source moves a
+  ratio by about 0.08 and the seed-44 "outside" word does not survive it.
+- `bgsheet1700.py` prints the source and the cross-check numbers; rows/BACKGROUND.txt rebuilt. `clips/scene2/` in
+  the look folder holds the 8 clips (144 MB); README names them.
+- BACKGROUND note sent 14:56 EST with the seconds job's 1-minute host load (6.3 to 11.2, block means 6.4 to 9.5).
+- MESSAGE-6612.md is the chat answer (second-scene block filled); result.json `message` is that file.
+- Not done: Update B, the toolkit trim (stagebuild1700.sh, which chain1700.sh and undo1700.sh name; 24 LightX2V or
+  HyperFlow lines in drive_flash1700.py; 15 and 56 lines with task 1634's hedgehog path, thresholds and HOLD/MISS
+  words in rows1700.sh and qual1700.sh). No verdict here used those branches.
+- Open on the boxes: ledger entries 9160 (look folder on blx04) and 9161 (one known_hosts line for yyz2-c21u08).
+  Nothing of this task runs on blx04; the lane could not be read (tunnel down), its last jobs of this task ended
+  in run 6605.
