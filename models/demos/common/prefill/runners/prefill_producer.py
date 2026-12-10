@@ -4,6 +4,7 @@
 
 
 import argparse
+import functools
 import json
 import math
 import os
@@ -35,6 +36,7 @@ from models.demos.common.prefill.prefill_chunk import (
     sentinel_metadata,
     validate_media_refs,
 )
+from models.demos.common.prefill.runners.kv_error_bars import KvErrorBars
 from models.demos.common.prefill.runners.layer_completion_ring_reader import (
     chunk_key,
     connect_layer_completion_channel,
@@ -854,22 +856,26 @@ def run_schedule(cfg: ProducerConfig, *, push_fn, now_fn=time.perf_counter, slee
 
 
 def _read_slot_kv_and_check_pcc(
-    table, device_map: dict, slot_id: int, real_len: int, trace_dir, num_ranks: int | None = None
+    table, device_map: dict, slot_id: int, real_len: int, trace_dir, num_ranks: int | None = None, error_bars=None
 ):
+    """Per-cache minimum PCC of one slot. ``error_bars`` (a ``KvErrorBars``) also scores each KVPE layer's NRMSE and
+    gain into it; only the MLA path has those bars, so any other model rejects them."""
     golden_cap = int(os.environ.get("PREFILL_PCC_GOLDEN_LEN", "0"))
     if golden_cap:
         real_len = min(real_len, golden_cap)
     if ADAPTER.name == "gemma4_d_p":
-        from models.demos.gemma4_d_p.tt.runners.kv_validation import read_slot_kv_and_check_pcc
-
-        return read_slot_kv_and_check_pcc(table, device_map, slot_id, real_len, trace_dir)
-    if ADAPTER.name == "minimax_m3":
-        return _read_slot_kv_and_check_pcc_m3(table, device_map, slot_id, real_len, trace_dir)
-    if ADAPTER.name == "llama_3p1_8b":
-        return _read_slot_kv_and_check_pcc_llama(table, device_map, slot_id, real_len, trace_dir)
-    if ADAPTER.name == "gpt_oss_d_p":
-        return _read_slot_kv_and_check_pcc_gpt_oss(table, device_map, slot_id, real_len, trace_dir, num_ranks)
-    return _read_slot_kv_and_check_pcc_mla(table, device_map, slot_id, real_len, trace_dir)
+        from models.demos.gemma4_d_p.tt.runners.kv_validation import read_slot_kv_and_check_pcc as check
+    elif ADAPTER.name == "minimax_m3":
+        check = _read_slot_kv_and_check_pcc_m3
+    elif ADAPTER.name == "llama_3p1_8b":
+        check = _read_slot_kv_and_check_pcc_llama
+    elif ADAPTER.name == "gpt_oss_d_p":
+        check = functools.partial(_read_slot_kv_and_check_pcc_gpt_oss, num_ranks=num_ranks)
+    else:
+        return _read_slot_kv_and_check_pcc_mla(table, device_map, slot_id, real_len, trace_dir, error_bars)
+    if error_bars is not None:
+        raise ValueError(f"{error_bars.path}: KV error bars are scored only on the MLA KVPE cache, not {ADAPTER.name}")
+    return check(table, device_map, slot_id, real_len, trace_dir)
 
 
 def _config_names(table) -> list:
@@ -1446,7 +1452,7 @@ def _resolve_pcc_window(trace_dir, real_len: int, tokens_per_block: int) -> tupl
     return first_pos, gold_start - first_pos, min(gold_end, real_len) - gold_start, 0
 
 
-def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_len: int, trace_dir):
+def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_len: int, trace_dir, error_bars=None):
     from models.demos.deepseek_v3_d_p.tt.mla.indexer import rotate_index_keys
     from models.demos.deepseek_v3_d_p.tt.runners.prefill_kv_validation import (
         _load_golden_index_k,
@@ -1456,7 +1462,7 @@ def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_
         kvpe_golden_present,
     )
     from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
-    from models.demos.deepseek_v3_d_p.utils.test_utils import cache_half_pccs
+    from models.demos.deepseek_v3_d_p.utils.test_utils import cache_half_pccs, cache_halves
     from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
     # The pe half needs re-basing only if the model rotates it. The adapter's own declaration wins:
@@ -1537,8 +1543,13 @@ def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_
 
         min_pcc = min(min_pcc, pcc_nope, pcc_pe)
         checked += 1
+        scale_note = ""
+        if error_bars is not None:
+            errors = error_bars.check(layer, cache_halves(golden, device_kv, KV_LORA, pe_interleave=_KVPE_INTERLEAVE))
+            scale_note = " " + " ".join(f"{half}: {e}" for half, e in errors.items())
         logger.info(
             f"[producer] slot {slot_id} layer {layer:>2} KV PCC: nope={pcc_nope:.5f} pe={pcc_pe:.5f}"
+            + scale_note
             + (f" (vs its KV source {golden_layer}'s golden)" if golden_layer != layer else "")
         )
 
@@ -1683,7 +1694,13 @@ def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_
 
 
 def _write_pcc_verdict(
-    rank: int, ok: bool, min_pcc: float, checked: int, threshold: float, per_cache: dict | None = None
+    rank: int,
+    ok: bool,
+    min_pcc: float,
+    checked: int,
+    threshold: float,
+    per_cache: dict | None = None,
+    kv_error_bars: dict | None = None,
 ) -> None:
     summary_dir = os.environ.get("PREFILL_PCC_SUMMARY_DIR")
     if not summary_dir:
@@ -1697,6 +1714,8 @@ def _write_pcc_verdict(
         "slots_checked": checked,
         "threshold": threshold,
     }
+    if kv_error_bars is not None:
+        verdict["kv_error_bars"] = kv_error_bars
     with open(os.path.join(summary_dir, f"rank{rank}.json"), "w") as f:
         json.dump(verdict, f)
 
@@ -1744,6 +1763,7 @@ def _verify_resident_slots(
     # inherits the trunk error and adds one block's worth per level -- GLM-5.3 measures ~0.03/level
     # against its own CPU reference. Relaxing the shared threshold instead would weaken the trunk gate.
     mtp_threshold = float(os.environ.get("PREFILL_MTP_PCC", threshold))
+    error_bars = KvErrorBars.from_env()
     check_dflash = any(name.startswith("dflash_") for name in _config_names(kv_table))
     if check_dflash and not _dflash_caches_are_local(kv_table, device_map, slot_id=min(stats.resident, default=0)):
         logger.info(
@@ -1770,7 +1790,7 @@ def _verify_resident_slots(
         if real_len <= 0:
             continue
         slot_mins = _read_slot_kv_and_check_pcc(
-            kv_table, device_map, slot_id, real_len, slot_traces[slot_id], num_ranks=num_ranks
+            kv_table, device_map, slot_id, real_len, slot_traces[slot_id], num_ranks=num_ranks, error_bars=error_bars
         )
         for cache, value in slot_mins.items():
             per_cache[cache] = value if cache not in per_cache else min(per_cache[cache], value)
@@ -1805,8 +1825,17 @@ def _verify_resident_slots(
         f"[producer] kv_cache_pcc_complete slots_checked={checked} min_pcc={min_pcc_overall:.6f}"
         f"{dflash_field}{per_cache_field}"
     )
-    ok = bool(checked) and not failures and not dflash_failures
-    _write_pcc_verdict(rank, ok=ok, min_pcc=min_pcc_overall, checked=checked, threshold=threshold, per_cache=per_cache)
+    bar_failures = error_bars.failures if error_bars is not None else []
+    ok = bool(checked) and not failures and not dflash_failures and not bar_failures
+    _write_pcc_verdict(
+        rank,
+        ok=ok,
+        min_pcc=min_pcc_overall,
+        checked=checked,
+        threshold=threshold,
+        per_cache=per_cache,
+        kv_error_bars=error_bars.verdict() if error_bars is not None else None,
+    )
     if failures:
         logger.error(
             f"[producer] KV cache PCC below {threshold} (MTP caches: {mtp_threshold}) "
@@ -1814,7 +1843,9 @@ def _verify_resident_slots(
         )
     if dflash_failures:
         logger.error(f"[producer] drafter KV PCC below {dflash_threshold} for (slot, real_len, pcc): {dflash_failures}")
-    if failures or dflash_failures:
+    if bar_failures:
+        logger.error(f"[producer] KV error bars ({error_bars.path}) breached: {'; '.join(bar_failures)}")
+    if failures or dflash_failures or bar_failures:
         return False
     if not checked:
         logger.error("[producer] verify requested but no resident slots had data to check.")
@@ -1824,6 +1855,8 @@ def _verify_resident_slots(
         f"[producer] KV cache PCC PASSED (min {min_pcc_overall:.6f} >= {threshold} across {checked} slots"
         f"{f'; per cache: {per_cache_note}' if per_cache_note else ''})"
     )
+    if error_bars is not None:
+        logger.success(f"[producer] KV error bars PASSED on layers {error_bars.layers_checked} ({error_bars.path})")
     if min_dflash_overall is not None:
         logger.success(
             f"[producer] drafter KV PCC PASSED (min {min_dflash_overall:.6f} >= {dflash_threshold} "
