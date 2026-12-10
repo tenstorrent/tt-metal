@@ -1,0 +1,14 @@
+  align arm-S v00: shape (1, 1, 111712, 96), N 111712 rows, offset 0 (PCC by offset 0: +0.8459, 2016: +0.3133), sign +1 (applied); 39136 extra rows at the end (rms 1.2968)
+  align arm-F v00: shape (1, 1, 111712, 96), N 111712 rows, offset 0 (PCC by offset 0: +0.8429, 2016: +0.3105), sign +1 (applied); 39136 extra rows at the end (rms 1.2948)
+  arm-P: no /mnt/raid/smarton/fasth3-t1678/dev1691/arm-P/v00.pt
+  align arm-Pc v00: shape (1, 1, 111712, 96), N 111712 rows, offset 0 (PCC by offset 0: +0.8689, 2016: +0.3317), sign +1 (applied); 39136 extra rows at the end (rms 1.2891)
+forward 1, v      12-42     0-11    43-71      all | rel err 12-42 / 0-11 / 43-71
+arm-S / fp32     0.7363   0.9042   0.9386   0.8459 | 0.7277 / 0.4409 / 0.3521
+arm-F / fp32     0.7364   0.9065   0.9297   0.8429 | 0.7251 / 0.4346 / 0.3762
+arm-P / fp32   missing
+arm-Pc / fp32    0.7464   0.9227   0.9780   0.8689 | 0.7125 / 0.3955 / 0.2101
+arm-F / arm-S    0.9667   0.9940   0.9775   0.9757 | 0.2570 / 0.1095 / 0.2117
+arm-P / arm-S  missing
+arm-Pc / arm-S   0.8386   0.9406   0.9476   0.8997 | 0.5670 / 0.3443 / 0.3225
+SELFCHECK ok (arm-S / fp32 must give the twin's 0.7363 / 0.9042 / 0.9386 within 0.0005)
+numbers written to /mnt/raid/smarton/fasth3-t1678/dev1691/rows.json

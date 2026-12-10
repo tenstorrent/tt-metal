@@ -1,0 +1,36 @@
+job1691 03:00:02 EST: start arm-P: 268 s to the driver's deadline, tree c1c2bd5c8ad3, build a29b7b89691c, load 6.70, extra: T1691_PATCH=sdpa,out,ff
+2026-12-10 08:00:36.514 | INFO     | models.tt_dit.tests.models.minimax_h3.drive1691:_run:1190 - T1691 arm arm-P (fl) starts, 234 s left
+2026-12-10 08:00:41.189 | INFO     | models.tt_dit.tests.models.minimax_h3.drive1691:dump:1053 - T1691 dump arm-P/text-state.pt {'prompt_embeds': [[1, 4096, 5120], 'bfloat16'], 'text_token_tags': [[2288], 'int64']}
+2026-12-10 08:00:43.988 | INFO     | models.tt_dit.tests.models.minimax_h3.drive1691:dump:1053 - T1691 dump arm-P/x00.pt {'x': [[1, 1, 111712, 96], 'bfloat16'], 'xa': [[1, 1, 1216, 32], 'bfloat16']}
+2026-12-10 08:00:43.990 | INFO     | models.tt_dit.tests.models.minimax_h3.drive1691:before_step:1156 - T1691 patches arm-P: asked ['sdpa', 'out', 'ff'] chunks None: {"asked": ["sdpa", "out", "ff"], "chunks_asked": null, "blocks": 50, "clas
+2026-12-10 08:00:45.120 | INFO     | models.tt_dit.tests.models.minimax_h3.drive1691:_enter:664 - T1691 blocks: E read [1, 1, 11296, 1344] x 8 SP, TP parts True (bf16 bit patterns (int16)), logical_n 77690, 0.258 s
+2026-12-10 08:00:47.110 | WARNING  | models.tt_dit.tests.models.minimax_h3.drive1691:_run:1211 - T1691 refused arm-P: memory=True: RuntimeError: TT_THROW @ /home/smarton/fasth3/data/builds/a29b7b89691c/tt_metal/impl/program/program.cpp:2716
+2026-12-10 08:00:47.113 | INFO     | models.tt_dit.tests.models.minimax_h3.drive1691:finish:760 - T1691 blocks: E True, blocks saved 0, whole [], 0.3 s in the saver, cut False, disabled None
+        logger.info("T1691 body: the device is open")
+job1691 03:00:52 EST: end arm-P: fail, pytest rc 1, 0 passed, 192 s from the gate's end, load 5.27
+job1691 03:00:52 EST: first error lines of arm-P, then its last 20 lines
+233:2026-12-10 08:00:47.038 | critical |          Always | TT_THROW: Statically allocated circular buffers on core range [0-0 - 10-9] grow to 1712128 B which is beyond max L1 size of 1572864 B (assert.hpp:104)
+234:2026-12-10 08:00:47.038 | critical |          Always | TT_THROW: Statically allocated circular buffers on core range [0-0 - 10-9] grow to 1712128 B which is beyond max L1 size of 1572864 B (assert.hpp:104)
+235:2026-12-10 08:00:47.038 | critical |          Always | TT_THROW: Statically allocated circular buffers on core range [0-0 - 10-9] grow to 1712128 B which is beyond max L1 size of 1572864 B (assert.hpp:104)
+FAILED ../tree-c1c2bd5c8ad3/models/tt_dit/tests/models/minimax_h3/drive1691.py::test_t1691[blackhole-4x8] - RuntimeError: TT_THROW @ /home/smarton/fasth3/data/builds/a29b7b89691c/tt_metal/impl/program/program.cpp:2716: tt::exception
+info:
+Statically allocated circular buffers on core range [0-0 - 10-9] grow to 1712128 B which is beyond max L1 size of 1572864 B
+backtrace:
+ --- /mnt/raid/smarton/fasth3-d30u08/build-a29b7b89691c/build_Release/lib/_ttnncpp.so(+0x312111a) [0x7b578472111a]
+ --- tt::tt_metal::detail::ProgramImpl::validate_circular_buffer_region(tt::tt_metal::IDevice const*)
+ --- tt::tt_metal::detail::ProgramImpl::compile_and_allocate(tt::tt_metal::IDevice*, bool)
+ --- /mnt/raid/smarton/fasth3-d30u08/build-a29b7b89691c/build_Release/lib/libtt_metal.so(+0xe2e744) [0x7b5780a2e744]
+ --- /lib/x86_64-linux-gnu/libstdc++.so.6(+0xdc253) [0x7b583b0dc253]
+ --- /lib/x86_64-linux-gnu/libc.so.6(+0x94a83) [0x7b583e894a83]
+ --- /lib/x86_64-linux-gnu/libc.so.6(+0x1268e0) [0x7b583e9268e0]
+======================== 1 failed, 3 warnings in 40.81s ========================
+sys:1: DeprecationWarning: builtin type swigvarlink has no __module__ attribute
+2026-12-10 08:00:49.840 | info     |    BuildKernels | JIT cache stats: 1264/1269 hits (99.6%) [1264 cached, 5079 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:386)
+2026-12-10 08:00:49.840 | info     |    BuildKernels | JIT telemetry: 49 registered TelemetryTokens (build_cache_telemetry.cpp:599)
+2026-12-10 08:00:50.100 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:628)
+2026-12-10 08:00:50.100 | info     |             UMD | Closing devices in cluster (cluster.cpp:1599)
+2026-12-10 08:00:52.408 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1609)
+2026-12-10 08:00:52.408 | info     |             UMD | Cluster destructor started. (cluster.cpp:1290)
+2026-12-10 08:00:52.408 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1303)
+job1691 03:00:52 EST: arm-P was refused ("error": "RuntimeError: TT_THROW @ /home/smarton/fasth3/data/builds/a29b7b89691c/tt_metal/impl/program/program.cpp:2716: tt::exception\ninfo:\nStatically allocated circular buffers on core range [0-0 - 10-9] gr): one try at chunks 128,256 in a new process
+job1691 03:00:55 EST: start arm-Pc: 335 s to the driver's deadline, tree c1c2bd5c8ad3, build a29b7b89691c, load 5.27, extra: T1691_PATCH=sdpa,out,ff T1691_CHUNKS=128,256

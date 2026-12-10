@@ -80,6 +80,20 @@ holds of under 4 min), pushes them to yyz2-c31u02 `/mnt/raid/smarton/fasth3-t167
 - A second start of the chain sends no job once the box's DEVICE-JOBS has a line; markers in
   `/home/smarton/fasth3/data/t1691/marks` let it resume the pulls, pushes and the compare.
 
+## Run 6538 (04:00-04:20 EST 12-10): the job is judged, the result is written
+
+- Chain: `CHAIN1691 done rc=0` at 03:55 EST. Job `c1210-0754-1` on yyz2-d30u08, 02:57-03:02 EST, rc 0:
+  `RESULT1691 S=ok F=ok P=fail Pc=ok twinS=equal`. 1 of 2 device jobs used. Chain pid 3559866 is gone; nothing of this
+  task runs on any box.
+- By RULE-1691.md: end 2, 'partly'. Frames 12-42 against fp32: arm S 0.7363 (SELFCHECK ok), arm F 0.7364, arm P
+  refused for L1 room at the served chunks (1712128 B against 1572864 B), arm Pc (chunks 128/256) 0.7464. Line 0.95.
+- No second job: arm P misses the line, and no visible artifact is on record (FAULT-1691.md). No further arm.
+- Files: `RESULT-1691.md` (the hand-off's text), `rows1691.txt`, `rows1691.json`, `blk1691.txt`, `patches1691.json`,
+  `arm-P-refusal.txt`. Full results: `/home/smarton/fasth3/data/t1691/job1` and `/home/smarton/fasth3/data/t1691/cmp`.
+- `FIRST:` note sent 04:02 EST. Ledger entries 8856 (yyz2-d30u08) and 8857 (yyz2-c31u02) hold the dumps to 2026-12-17.
+- Left: nothing but the hand-off (result.json, the receipt for o569). The end of the line is the coordinator's to
+  propose; no follow-up starts a seventh task.
+
 ## Exact next step (the wake)
 
 1. `tail -n 30 tt-project/state/runs/6520/chain1691.log`; `cat /home/smarton/fasth3/data/t1691/job1/RESULT1691`.

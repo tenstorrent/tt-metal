@@ -1,0 +1,348 @@
+{
+ "arm-S": {
+  "asked": [],
+  "chunks_asked": null,
+  "calls": {
+   "to_out": 50,
+   "ff2": 50,
+   "adaln_proj": 0,
+   "sdpa": 50
+  },
+  "given": {
+   "sdpa": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "math_approx_mode": "False",
+    "fp32_dest_acc_en": "False",
+    "packer_l1_acc": "False",
+    "dst_full_sync_en": "False",
+    "matmul_math_fidelity": "None",
+    "q_chunk_size": "256",
+    "k_chunk_size": "512",
+    "exp_approx_mode": "False",
+    "positional": 0,
+    "dynamic_local_n": "False"
+   },
+   "to_out": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "math_approx_mode": "True",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "dst_full_sync_en": "False",
+    "method": "forward",
+    "passed": true,
+    "passed_was": {
+     "math_fidelity": "MathFidelity.HiFi2",
+     "math_approx_mode": "True",
+     "fp32_dest_acc_en": "True",
+     "packer_l1_acc": "True",
+     "dst_full_sync_en": "False"
+    },
+    "positional": 1,
+    "kw": [
+     "addcmul_a",
+     "addcmul_b",
+     "compute_kernel_config",
+     "default_block_size",
+     "force_transpose",
+     "parallel_config",
+     "use_persistent_buffer"
+    ]
+   },
+   "ff2": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "math_approx_mode": "True",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "dst_full_sync_en": "False",
+    "method": "forward_fused_addcmul",
+    "passed": false,
+    "passed_was": {},
+    "positional": 3,
+    "kw": [
+     "scalar",
+     "use_persistent_buffer"
+    ]
+   }
+  },
+  "applied": {},
+  "errors": [],
+  "path": {
+   "use_ring": true,
+   "use_exp_ring_sdpa": false,
+   "sol_on": false,
+   "ring_sdpa_configs_none": true,
+   "dynamic_length": "False"
+  }
+ },
+ "arm-F": {
+  "asked": [
+   "out",
+   "ff"
+  ],
+  "chunks_asked": null,
+  "calls": {
+   "to_out": 50,
+   "ff2": 50,
+   "adaln_proj": 0,
+   "sdpa": 50
+  },
+  "given": {
+   "sdpa": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "math_approx_mode": "False",
+    "fp32_dest_acc_en": "False",
+    "packer_l1_acc": "False",
+    "dst_full_sync_en": "False",
+    "matmul_math_fidelity": "None",
+    "q_chunk_size": "256",
+    "k_chunk_size": "512",
+    "exp_approx_mode": "False",
+    "positional": 0,
+    "dynamic_local_n": "False"
+   },
+   "to_out": {
+    "math_fidelity": "MathFidelity.HiFi4",
+    "math_approx_mode": "False",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "dst_full_sync_en": "False",
+    "method": "forward",
+    "passed": true,
+    "passed_was": {
+     "math_fidelity": "MathFidelity.HiFi2",
+     "math_approx_mode": "True",
+     "fp32_dest_acc_en": "True",
+     "packer_l1_acc": "True",
+     "dst_full_sync_en": "False"
+    },
+    "positional": 1,
+    "kw": [
+     "addcmul_a",
+     "addcmul_b",
+     "compute_kernel_config",
+     "default_block_size",
+     "force_transpose",
+     "parallel_config",
+     "use_persistent_buffer"
+    ]
+   },
+   "ff2": {
+    "math_fidelity": "MathFidelity.HiFi4",
+    "math_approx_mode": "False",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "dst_full_sync_en": "False",
+    "method": "forward_fused_addcmul",
+    "passed": false,
+    "passed_was": {},
+    "positional": 3,
+    "kw": [
+     "scalar",
+     "use_persistent_buffer"
+    ]
+   }
+  },
+  "applied": {
+   "out": {
+    "to_out_own_config": 50,
+    "passed_config": "swapped at each call"
+   },
+   "ff": {
+    "ff2_own_config": 50,
+    "block_mm_config": 50,
+    "block_mm_now": {
+     "math_fidelity": "MathFidelity.HiFi4",
+     "math_approx_mode": "False",
+     "fp32_dest_acc_en": "True",
+     "packer_l1_acc": "True",
+     "dst_full_sync_en": "False"
+    },
+    "ff2_own_now": {
+     "math_fidelity": "MathFidelity.HiFi4",
+     "math_approx_mode": "False",
+     "fp32_dest_acc_en": "True",
+     "packer_l1_acc": "True",
+     "dst_full_sync_en": "False"
+    }
+   }
+  },
+  "errors": [],
+  "path": {
+   "use_ring": true,
+   "use_exp_ring_sdpa": false,
+   "sol_on": false,
+   "ring_sdpa_configs_none": true,
+   "dynamic_length": "False"
+  }
+ },
+ "arm-Pc": {
+  "asked": [
+   "sdpa",
+   "out",
+   "ff"
+  ],
+  "chunks_asked": [
+   128,
+   256
+  ],
+  "calls": {
+   "to_out": 50,
+   "ff2": 50,
+   "adaln_proj": 0,
+   "sdpa": 50
+  },
+  "given": {
+   "sdpa": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "math_approx_mode": "False",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "False",
+    "dst_full_sync_en": "False",
+    "matmul_math_fidelity": "None",
+    "q_chunk_size": "128",
+    "k_chunk_size": "256",
+    "exp_approx_mode": "False",
+    "positional": 0,
+    "dynamic_local_n": "False"
+   },
+   "to_out": {
+    "math_fidelity": "MathFidelity.HiFi4",
+    "math_approx_mode": "False",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "dst_full_sync_en": "False",
+    "method": "forward",
+    "passed": true,
+    "passed_was": {
+     "math_fidelity": "MathFidelity.HiFi2",
+     "math_approx_mode": "True",
+     "fp32_dest_acc_en": "True",
+     "packer_l1_acc": "True",
+     "dst_full_sync_en": "False"
+    },
+    "positional": 1,
+    "kw": [
+     "addcmul_a",
+     "addcmul_b",
+     "compute_kernel_config",
+     "default_block_size",
+     "force_transpose",
+     "parallel_config",
+     "use_persistent_buffer"
+    ]
+   },
+   "ff2": {
+    "math_fidelity": "MathFidelity.HiFi4",
+    "math_approx_mode": "False",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "dst_full_sync_en": "False",
+    "method": "forward_fused_addcmul",
+    "passed": false,
+    "passed_was": {},
+    "positional": 3,
+    "kw": [
+     "scalar",
+     "use_persistent_buffer"
+    ]
+   }
+  },
+  "applied": {
+   "out": {
+    "to_out_own_config": 50,
+    "passed_config": "swapped at each call"
+   },
+   "ff": {
+    "ff2_own_config": 50,
+    "block_mm_config": 50,
+    "block_mm_now": {
+     "math_fidelity": "MathFidelity.HiFi4",
+     "math_approx_mode": "False",
+     "fp32_dest_acc_en": "True",
+     "packer_l1_acc": "True",
+     "dst_full_sync_en": "False"
+    },
+    "ff2_own_now": {
+     "math_fidelity": "MathFidelity.HiFi4",
+     "math_approx_mode": "False",
+     "fp32_dest_acc_en": "True",
+     "packer_l1_acc": "True",
+     "dst_full_sync_en": "False"
+    }
+   },
+   "sdpa": {
+    "attentions": 50,
+    "config_now": {
+     "math_fidelity": "MathFidelity.HiFi2",
+     "math_approx_mode": "False",
+     "fp32_dest_acc_en": "True",
+     "packer_l1_acc": "False",
+     "dst_full_sync_en": "False"
+    },
+    "chunks_forced": [
+     128,
+     256
+    ]
+   }
+  },
+  "errors": [],
+  "path": {
+   "use_ring": true,
+   "use_exp_ring_sdpa": false,
+   "sol_on": false,
+   "ring_sdpa_configs_none": true,
+   "dynamic_length": "False"
+  }
+ },
+ "arm-P": {
+  "refused": true,
+  "memory": true,
+  "from_sdpa": true,
+  "first_error": "RuntimeError: TT_THROW @ /home/smarton/fasth3/data/builds/a29b7b89691c/tt_metal/impl/program/program.cpp:2716: tt::exception\ninfo:\nStatically allocated circular buffers on core range [0-0 - 10-9] grow to 1712128 B which is beyond max L1 size of 1572864 B\n"
+ },
+ "served": {
+  "sdpa": {
+   "math_fidelity": "MathFidelity.HiFi2",
+   "math_approx_mode": "False",
+   "fp32_dest_acc_en": "False",
+   "packer_l1_acc": "False",
+   "dst_full_sync_en": "False"
+  },
+  "sdpa_matmul_fidelity": "None",
+  "attn_mm": {
+   "math_fidelity": "MathFidelity.HiFi2",
+   "math_approx_mode": "True",
+   "fp32_dest_acc_en": "True",
+   "packer_l1_acc": "True",
+   "dst_full_sync_en": "False"
+  },
+  "to_out_own": {
+   "math_fidelity": "MathFidelity.HiFi2",
+   "math_approx_mode": "False",
+   "fp32_dest_acc_en": "True",
+   "packer_l1_acc": "True",
+   "dst_full_sync_en": "False"
+  },
+  "block_mm": {
+   "math_fidelity": "MathFidelity.HiFi2",
+   "math_approx_mode": "True",
+   "fp32_dest_acc_en": "True",
+   "packer_l1_acc": "True",
+   "dst_full_sync_en": "False"
+  },
+  "ff2_own": {
+   "math_fidelity": "MathFidelity.HiFi2",
+   "math_approx_mode": "True",
+   "fp32_dest_acc_en": "True",
+   "packer_l1_acc": "True",
+   "dst_full_sync_en": "False"
+  },
+  "ff1": {
+   "math_fidelity": "MathFidelity.HiFi2",
+   "math_approx_mode": "True",
+   "fp32_dest_acc_en": "True",
+   "packer_l1_acc": "True",
+   "dst_full_sync_en": "False"
+  }
+ }
+}
