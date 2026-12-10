@@ -90,8 +90,8 @@ void kernel_main() {
     constexpr uint32_t block_size_t = get_arg(args::block_size_t);
     constexpr uint32_t page_table_stick_size = get_arg(args::page_table_stick_size);
     constexpr uint32_t use_attention_sink = get_arg(args::use_attention_sink) == 1;
-    constexpr uint32_t use_mla = get_arg(args::use_mla) == 1;
-    constexpr uint32_t mla_kv_overlap = get_arg(args::mla_kv_overlap) == 1;
+    constexpr bool use_mla = get_arg(args::use_mla) == 1;
+    constexpr bool mla_kv_overlap = get_arg(args::mla_kv_overlap) == 1;
     constexpr uint32_t qk_subblock_h = get_arg(args::qk_subblock_h);
     constexpr uint32_t sliding_window_size = get_arg(args::sliding_window_size);
     constexpr bool use_streaming_compute = get_arg(args::use_streaming_compute) == 1;

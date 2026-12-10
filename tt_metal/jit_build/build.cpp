@@ -613,7 +613,8 @@ void JitBuildEnv::init(
             "-fno-jump-tables " +
             fmt::format(
                 "--sysroot={} -nostdinc++ -isystem {} -isystem {} -isystem {} "
-                "-ffreestanding -fno-extern-tls-init -fno-unwind-tables -fno-asynchronous-unwind-tables "
+                // Match SFPI's hosted header selection while keeping implicit builtins disabled.
+                "-fno-builtin -fno-extern-tls-init -fno-unwind-tables -fno-asynchronous-unwind-tables "
                 "-MMD -Wall -Werror -Wglobal-constructors -Wno-error=deprecated-declarations "
                 "-Wno-error=parentheses -Wno-error=unused-but-set-variable "
                 "-Wno-unused-variable -Wno-unused-function -Wno-unknown-attributes -Wno-unknown-pragmas ",
