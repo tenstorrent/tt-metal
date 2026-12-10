@@ -7776,8 +7776,20 @@ Each gap gives the suspected mechanism and the probe that would settle it.
     The rest of the candidates are skipped by their whole-run bound. The driver is still the count of near-tied
     candidates (whole-run bound below the best); CMO's compute removes the 1x1 picks and leaves more ties on the QB2 dies
     (p03t06 d1-d3 33-37 % of the requests simulated, round 10 25-30 %). Over the 5 s target except p01t06 d1 / p03t06 d0.
-    Device checks of these picks: exabox 270443 (QB2 p03t06 d0-d3) and 270211 (Galaxy chips 0 / 1: pcn 81 / pcn 93
-    swapped in), queued.
+    Device check on QB2: exabox 270443 (p03t06 d0-d3), queued.
+  - **Galaxy picks measured (exabox 270543, a09u20: device 1 has chip 0's harvest (mask 0x3ffb), device 22 chip 1's
+    (0x1fff); cmp4.py sustained, ABBA, us; priced = the request price at 1.349 GHz).** Chip 0's harvest: n81 (pcn 81 ibw
+    1 1x3 tt, its pick) 836.0 vs tt 876.8 (0.953; priced 809.1, -3.2 %), n93 860.7 (863.1), p45 857.1 (877.9). Chip 1's
+    harvest: n93 (its pick) 858.5 vs tt 908.2 (0.945; priced 826.8, -3.7 %), p45 856.3 (864.8), n81 912.6 (895.0). Both
+    picks pass the bar; on chip 1's harvest p45 measures 0.3 % under the pick (priced 4.6 % over). (270211 / 270147
+    measured nothing: another user's inference-server container still held the devices on a08u02 / a09u08; the job
+    script now checks the device holders read-only before any reset and stops with a LOCKED marker.)
+  - **Galaxy row probe (270543, the pre-registered round 10 predictions `results/pred10`, the same cases on both
+    harvests):** R again, on both: one row's west readers into its own door (r3_W_d5) R 0.063 / W 0.183 mean |error|
+    (chip 0's harvest), 0.080 / 0.245 (chip 1's), R's reader order 0.50 / 0.71 rank agreement, W's 0.00 / 0.14; west + east
+    into one door (r3_WE_d5) R 0.103 / 0.114, W 0.175 / 0.187; over all cases R 0.080 / 0.087, W 0.103 / 0.107 (I, IP
+    = R within 0.001; PW 0.103 / 0.106). As on QB2 the measured ends run 4-12 % over every rule on one door and ~15 % on
+    all banks (GDDR row locality, CMO's door term).
   - **Wired into the planner** (C++ `cost1d.cpp` `il_req_refine`, `estimate_req`, `req_bound`; _pyref `_mode1d`
     `_il_req_refine`, `estimate_req`, `req_bound`; same order of operations). choose() takes the 1D il candidates (the
     il price applies: in-place interleaved, a die geometry, 1D_ILQ on) out of its fluid branch and bound (their fluid
