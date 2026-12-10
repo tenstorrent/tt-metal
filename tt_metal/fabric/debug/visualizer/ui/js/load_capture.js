@@ -1,11 +1,25 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
+// @ts-check
 
 // Reads and checks every rank's decoded file of one run of a capture. A problem that makes the capture unreadable
 // throws a CaptureLoadError; one that only limits what can be shown is returned as a warning.
 
 import { describeDecodedFile } from "./capture_model.js";
 import { formatCount } from "./format.js";
+
+/**
+ * @typedef {import("./decoded_types.js").DecodedFile} DecodedFile
+ * @typedef {import("./model_types.js").BinStatus} BinStatus
+ * @typedef {import("./model_types.js").CaptureListing} CaptureListing
+ * @typedef {import("./model_types.js").CaptureSource} CaptureSource
+ * @typedef {import("./model_types.js").DescribedDecodedFile} DescribedDecodedFile
+ * @typedef {import("./model_types.js").LoadProgress} LoadProgress
+ * @typedef {import("./model_types.js").LoadedCapture} LoadedCapture
+ * @typedef {import("./model_types.js").LoadedRank} LoadedRank
+ * @typedef {import("./model_types.js").RankFileListing} RankFileListing
+ * @typedef {import("./model_types.js").RunListing} RunListing
+ */
 
 export const READABLE_DECODED_VERSION = 1;
 
@@ -14,6 +28,13 @@ export class CaptureLoadError extends Error {}
 // Returns { captureListing, run, ranks, missingRankNumbers, warnings }. Each rank is { number, rankFile, decoded, bin },
 // where bin is { readable, reason }: raw bytes are read from the rank's .bin only when it is readable.
 // reportProgress({ rankFile, step, bytesDone, totalBytes }) is called while the files are read and parsed.
+/**
+ * @param {CaptureSource} source
+ * @param {CaptureListing} captureListing
+ * @param {RunListing} run
+ * @param {(progress: LoadProgress) => void} [reportProgress]
+ * @returns {Promise<LoadedCapture>}
+ */
 export async function loadCapture(source, captureListing, run, reportProgress) {
     const worldSizes = new Set(run.ranks.map((rankFile) => rankFile.world_size));
     if (worldSizes.size !== 1) {
@@ -22,6 +43,7 @@ export async function loadCapture(source, captureListing, run, reportProgress) {
     }
     const [worldSize] = worldSizes;
     const foundRankNumbers = new Set(run.ranks.map((rankFile) => rankFile.rank));
+    /** @type {number[]} */
     const missingRankNumbers = [];
     for (let rankNumber = 1; rankNumber <= worldSize; rankNumber++) {
         if (!foundRankNumbers.has(rankNumber)) missingRankNumbers.push(rankNumber);
@@ -29,27 +51,37 @@ export async function loadCapture(source, captureListing, run, reportProgress) {
 
     const totalBytes = run.ranks.reduce((total, rankFile) => total + rankFile.decoded.size_bytes, 0);
     let bytesBeforeThisRank = 0;
+    /** @type {LoadedRank[]} */
     const ranks = [];
     for (const rankFile of run.ranks) {
+        /** @param {"reading" | "parsing"} step @param {number} bytesDone */
         const report = (step, bytesDone) => reportProgress?.({ rankFile, step, bytesDone, totalBytes });
         report("reading", bytesBeforeThisRank);
+        /** @type {string} */
         let text;
         try {
             text = await source.readDecodedText(rankFile, (bytesRead) => report("reading", bytesBeforeThisRank + bytesRead));
         } catch (error) {
-            throw new CaptureLoadError(`Couldn't read ${rankFile.decoded.name}: ${error.message}`);
+            throw new CaptureLoadError(`Couldn't read ${rankFile.decoded.name}: ${errorMessage(error)}`);
         }
         report("parsing", bytesBeforeThisRank + rankFile.decoded.size_bytes);
         await waitForPaint();
-        let decoded;
+        /** @type {unknown} */
+        let parsed;
         try {
-            decoded = JSON.parse(text);
+            parsed = JSON.parse(text);
         } catch (error) {
-            throw new CaptureLoadError(`${rankFile.decoded.name} isn't valid JSON: ${error.message}`);
+            throw new CaptureLoadError(`${rankFile.decoded.name} isn't valid JSON: ${errorMessage(error)}`);
         }
-        const described = describeDecodedFile(decoded);
+        const described = describeDecodedFile(parsed);
         checkDecodedFile(rankFile, described);
-        ranks.push({ number: rankFile.rank, rankFile, decoded, captureId: described.captureId, bin: checkBin(rankFile, described) });
+        ranks.push({
+            number: rankFile.rank,
+            rankFile,
+            decoded: /** @type {DecodedFile} */ (parsed),
+            captureId: described.captureId,
+            bin: checkBin(rankFile, described),
+        });
         bytesBeforeThisRank += rankFile.decoded.size_bytes;
     }
 
@@ -59,6 +91,7 @@ export async function loadCapture(source, captureListing, run, reportProgress) {
             `The ranks come from different captures (${[...captureIds].join(", ")}). Each rank of a run must be from the same capture.`);
     }
 
+    /** @type {string[]} */
     const warnings = [];
     if (missingRankNumbers.length > 0) {
         warnings.push(
@@ -72,6 +105,10 @@ export async function loadCapture(source, captureListing, run, reportProgress) {
     return { captureListing, run, ranks, missingRankNumbers, warnings };
 }
 
+/**
+ * @param {RankFileListing} rankFile
+ * @param {DescribedDecodedFile} described
+ */
 function checkDecodedFile(rankFile, described) {
     const name = rankFile.decoded.name;
     if (described.fileKind !== "fabric_decoded") {
@@ -89,6 +126,11 @@ function checkDecodedFile(rankFile, described) {
     }
 }
 
+/**
+ * @param {RankFileListing} rankFile
+ * @param {DescribedDecodedFile} described
+ * @returns {BinStatus}
+ */
 function checkBin(rankFile, described) {
     const expected = described.bin;
     if (!expected) return { readable: false, reason: "the decoded file doesn't name its .bin" };
@@ -104,9 +146,16 @@ function checkBin(rankFile, described) {
     return { readable: true, reason: null };
 }
 
+/** @param {unknown} error @returns {string} */
+function errorMessage(error) {
+    return error instanceof Error ? error.message : String(error);
+}
+
 // Lets the browser show the latest progress before a long synchronous step such as JSON.parse. A tab in the background
 // gets no animation frames, so the timeout lets loading go on there.
+/** @returns {Promise<void>} */
 function waitForPaint() {
+    if (typeof requestAnimationFrame !== "function") return Promise.resolve();
     return new Promise((resolve) => {
         requestAnimationFrame(() => setTimeout(resolve));
         setTimeout(resolve, 100);
