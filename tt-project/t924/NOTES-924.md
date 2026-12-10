@@ -92,3 +92,16 @@ See the bottom section "State" (kept current).
   need a device job after the stop line. Reported in `self_check`.
   ab-check: `fasth3-reconcile bucket` passes for today's whole decode (1390 ms against task 1675's 1366 ms) and its chips part.
   LEFT: `ROWS` note, obligations o172/o167/o93, `tp-commit --check`, result.json (`done`, outcome shelved, `no_push`, `message`).
+- (06:51 EST 12-10, run 6557, 4 compactions) result.json WRITTEN (done, shelved, no_push, message). Stop hook sent it back (1 of 2):
+  (a) show the 5 new tests of `test_vae_sol_h3.py` failing on base d9649bb06011 (command + failing line into `self_check`);
+  (b) answer the de-slop counts (models: magic +49, magic timing +1, longest function 3728 lines). Doing: a detached base
+  worktree `/home/smarton/fasth3/data/t924/base-wt` with the test file copied in, same pytest command on base and head
+  (logs `/home/smarton/fasth3/data/t924/{base,head}-test.log`); then patch `self_check` only and stop. No code change planned
+  (checks and ponytail are recorded on 606bbb2b9876).
+- (07:02 EST 12-10, run 6557) Send-back 1 answered, result.json written again (only `self_check`, `artifacts`, `machines` changed).
+  New tests on base d9649bb06011 (`/home/smarton/fasth3/data/t924/newtests.sh <tree>`, the host checks' invocation; base export
+  `/home/smarton/fasth3/data/t924/base-d9649bb06011`): rc 2, `ModuleNotFoundError: No module named 'models.tt_dit.models.vae.sol_h3'`,
+  0 collected; on the head: `15 passed`. De-slop answer: 49 literals = 8 named already, 23 axis numbers, 7 "two grids / two blocks",
+  6 maths constants, 5 to name if the port is taken up (tile 32 at layout line 55; 4 frames a latent frame at lines 149, 151);
+  magic timing = false match (layout line 80); the 3728-line function is deepseek_v3_b1's, untouched. No code change: head stays
+  606bbb2b9876. NEXT: nothing; if the hook sends back again, fix only what it names in result.json.
