@@ -1,0 +1,75 @@
+{
+ "op": "matmul_reduce_scatter",
+ "case": "Perf 2: A slab load shared across halves: one sender per column (10), mcast to 9 cores",
+ "groups": [
+  {
+   "name": "a_read_shared",
+   "family": "dram_read",
+   "placement": "interleaved",
+   "bytes": 2048,
+   "noc": 0,
+   "batch": 128,
+   "pages_per_core": 128,
+   "cores": [
+    [
+     0,
+     0
+    ],
+    [
+     1,
+     0
+    ],
+    [
+     2,
+     0
+    ],
+    [
+     3,
+     0
+    ],
+    [
+     4,
+     0
+    ],
+    [
+     5,
+     0
+    ],
+    [
+     6,
+     0
+    ],
+    [
+     7,
+     0
+    ],
+    [
+     8,
+     0
+    ],
+    [
+     9,
+     0
+    ]
+   ]
+  },
+  {
+   "name": "a_mcast_shared",
+   "family": "multicast",
+   "sender": [
+    0,
+    0
+   ],
+   "rect": [
+    0,
+    1,
+    0,
+    9
+   ],
+   "bytes": 2048,
+   "pages": 128,
+   "batch": 128,
+   "noc": 0
+  }
+ ]
+}

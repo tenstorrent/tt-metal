@@ -1,0 +1,8 @@
+dev0 span   39.1  rd_a_load win [  3.4,  15.2] core-sum max   11.7 mean    6.2 n=100  rd_w_load win [  0.4,  38.9] core-sum max   36.6 mean   30.0 n=110
+dev1 span   52.8  rd_a_load win [  1.5,  13.8] core-sum max    8.3 mean    5.6 n=100  rd_w_load win [  0.4,  52.6] core-sum max   45.3 mean   39.2 n=110
+dev2 span   40.0  rd_a_load win [  3.4,  16.1] core-sum max   12.6 mean    6.5 n=100  rd_w_load win [  0.4,  39.8] core-sum max   37.5 mean   30.3 n=110
+dev3 span   52.7  rd_a_load win [  1.6,  13.7] core-sum max    8.6 mean    5.7 n=100  rd_w_load win [  0.4,  52.5] core-sum max   45.1 mean   39.1 n=110
+dev4 span   39.1  rd_a_load win [  3.4,  15.2] core-sum max   11.3 mean    6.2 n=100  rd_w_load win [  0.4,  38.9] core-sum max   36.6 mean   29.3 n=110
+dev5 span   53.2  rd_a_load win [  1.5,  14.2] core-sum max    9.0 mean    5.7 n=100  rd_w_load win [  0.4,  53.0] core-sum max   45.6 mean   39.5 n=110
+dev6 span   39.2  rd_a_load win [  3.4,  15.3] core-sum max   11.5 mean    6.4 n=100  rd_w_load win [  0.4,  39.0] core-sum max   36.8 mean   30.6 n=110
+dev7 span   52.7  rd_a_load win [  1.6,  13.7] core-sum max    9.1 mean    5.8 n=100  rd_w_load win [  0.4,  52.5] core-sum max   45.3 mean   39.2 n=110

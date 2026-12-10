@@ -208,6 +208,37 @@ def _piece_rot(plan, owner, ch):
     return rm, rn
 
 
+def _a_halves_match(plan, items):
+    """True iff, on this chip, every item's A window is identical in both halves for every M line: same LOAD bit (a
+    function of the item index only), same core_m and same first global A row (twins of the reader's line_extent /
+    row0). Then an M_ON_X plan's two half-column A-lines carry the same bytes in the same push order, and one
+    full-column A-line (one DRAM read, one multicast to all gy cores) feeds both halves (a_shared_halves, Perf 2).
+    Holds for -1 when the chunks cut the block's columns (every piece has all blk_rows rows) and the A rotation is
+    0 (A resident) or the halves walk the same owners (Line); never when the chunks cut rows (the halves own
+    different rows)."""
+    lm = plan.lines_m
+    for i in range(len(items[0])):
+        rows = []
+        for h in range(HALVES):
+            o, ch, _ = items[h][i]
+            pr, _, r0, _ = plan.pieces[h][ch]
+            rm, _ = _piece_rot(plan, o, ch)
+            per = -(-pr // lm)
+            base = (o * plan.blk_rows if plan.scatter_rows else 0) + r0
+            rows.append(
+                tuple(
+                    (
+                        0 if ((m + rm) % lm) * per >= pr else min(per, pr - ((m + rm) % lm) * per),
+                        base + ((m + rm) % lm) * per,
+                    )
+                    for m in range(lm)
+                )
+            )
+        if rows[0] != rows[1]:
+            return False
+    return True
+
+
 def _fidelity_name(fid):
     return str(fid).split(".")[-1]
 
@@ -1191,6 +1222,10 @@ def create_mesh_program_descriptor(
             (half_h, ttnn.McastCoreOrder.ColumnMajor) if a_lines_rows else (rect_w, ttnn.McastCoreOrder.RowMajor)
         )
         sender_cfg = ttnn.McastFixedSenderConfig(sender_index=0, placement=sender_placement)
+        if not a_lines_rows and _a_halves_match(plan, items_by_pos[p]):
+            # both halves need the same A rows: the A-lines are whole rect columns (one sender per column; with
+            # Staggered placement column g's sender is cell y = g, the W-line sender of row g)
+            a_group = gy
         mc_a = ttnn.Mcast(mesh, mc_cfg, rect, a_group, sender_cfg, a_order)
         mc_w = ttnn.Mcast(mesh, mc_cfg, rect, w_group, sender_cfg, w_order)
         mc_a.attach(program, "a", [reader], SEM_COUNT)

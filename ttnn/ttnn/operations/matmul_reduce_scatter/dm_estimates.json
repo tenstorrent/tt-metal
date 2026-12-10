@@ -4415,6 +4415,304 @@
      "note": ""
     }
    ]
+  },
+  {
+   "id": "ce2139b3",
+   "utc": "2026-12-10T15:00:40.533794+00:00",
+   "phase": "Perf 2",
+   "label": "current_a_per_half",
+   "schedule": {
+    "op": "matmul_reduce_scatter",
+    "case": "Perf 2: A slab load, current: one A-line sender per half-column (20), mcast to 4 cores",
+    "groups": [
+     {
+      "name": "a_read_cur",
+      "family": "dram_read",
+      "placement": "interleaved",
+      "bytes": 2048,
+      "noc": 0,
+      "batch": 128,
+      "pages_per_core": 128,
+      "cores": [
+       [
+        0,
+        0
+       ],
+       [
+        1,
+        0
+       ],
+       [
+        2,
+        0
+       ],
+       [
+        3,
+        0
+       ],
+       [
+        4,
+        0
+       ],
+       [
+        5,
+        0
+       ],
+       [
+        6,
+        0
+       ],
+       [
+        7,
+        0
+       ],
+       [
+        8,
+        0
+       ],
+       [
+        9,
+        0
+       ],
+       [
+        0,
+        5
+       ],
+       [
+        1,
+        5
+       ],
+       [
+        2,
+        5
+       ],
+       [
+        3,
+        5
+       ],
+       [
+        4,
+        5
+       ],
+       [
+        5,
+        5
+       ],
+       [
+        6,
+        5
+       ],
+       [
+        7,
+        5
+       ],
+       [
+        8,
+        5
+       ],
+       [
+        9,
+        5
+       ]
+      ]
+     },
+     {
+      "name": "a_mcast_cur",
+      "family": "multicast",
+      "sender": [
+       0,
+       0
+      ],
+      "rect": [
+       0,
+       1,
+       0,
+       4
+      ],
+      "bytes": 2048,
+      "pages": 128,
+      "batch": 128,
+      "noc": 0
+     }
+    ]
+   },
+   "result": {
+    "op": "matmul_reduce_scatter",
+    "case": "Perf 2: A slab load, current: one A-line sender per half-column (20), mcast to 4 cores",
+    "aiclk_mhz": 1350,
+    "groups": [
+     {
+      "name": "a_read_cur",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 12782.222222222223,
+      "details": {
+       "pass_cycles": 17256.0,
+       "steady_cycles_per_pass": 16897.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 16896.0,
+        "dram_channel": 14080.000000000002
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 20
+      },
+      "steady_ns_per_pass": 12516.296296296296
+     },
+     {
+      "name": "a_mcast_cur",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 11035.972222222223,
+      "details": {
+       "pass_cycles": 14898.5625,
+       "steady_cycles_per_pass": 14898.5625,
+       "binding": "path reservation (82 cycles per multicast) and tree delivery",
+       "recipients": 4,
+       "tree_depth_hops": 4,
+       "noc": 0,
+       "issue_cycles_per_request": 48.5625
+      },
+      "steady_ns_per_pass": 11035.972222222223
+     }
+    ],
+    "note": "pass_ns: one pass over the group's pages, first-request latency included (compare with a single-pass measurement). steady_ns_per_pass: per pass once repeated. Every estimate ranks schedules; none is a target."
+   },
+   "calculator": "8300e0e3443a9fb1",
+   "measurements": []
+  },
+  {
+   "id": "967420a3",
+   "utc": "2026-12-10T15:00:41.386524+00:00",
+   "phase": "Perf 2",
+   "label": "a_shared_across_halves",
+   "schedule": {
+    "op": "matmul_reduce_scatter",
+    "case": "Perf 2: A slab load shared across halves: one sender per column (10), mcast to 9 cores",
+    "groups": [
+     {
+      "name": "a_read_shared",
+      "family": "dram_read",
+      "placement": "interleaved",
+      "bytes": 2048,
+      "noc": 0,
+      "batch": 128,
+      "pages_per_core": 128,
+      "cores": [
+       [
+        0,
+        0
+       ],
+       [
+        1,
+        0
+       ],
+       [
+        2,
+        0
+       ],
+       [
+        3,
+        0
+       ],
+       [
+        4,
+        0
+       ],
+       [
+        5,
+        0
+       ],
+       [
+        6,
+        0
+       ],
+       [
+        7,
+        0
+       ],
+       [
+        8,
+        0
+       ],
+       [
+        9,
+        0
+       ]
+      ]
+     },
+     {
+      "name": "a_mcast_shared",
+      "family": "multicast",
+      "sender": [
+       0,
+       0
+      ],
+      "rect": [
+       0,
+       1,
+       0,
+       9
+      ],
+      "bytes": 2048,
+      "pages": 128,
+      "batch": 128,
+      "noc": 0
+     }
+    ]
+   },
+   "result": {
+    "op": "matmul_reduce_scatter",
+    "case": "Perf 2: A slab load shared across halves: one sender per column (10), mcast to 9 cores",
+    "aiclk_mhz": 1350,
+    "groups": [
+     {
+      "name": "a_read_shared",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 6560.0,
+      "details": {
+       "pass_cycles": 8856.0,
+       "steady_cycles_per_pass": 8471.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 8448.0,
+        "dram_channel": 7040.000000000001
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 10
+      },
+      "steady_ns_per_pass": 6274.814814814815
+     },
+     {
+      "name": "a_mcast_shared",
+      "family": "multicast",
+      "status": "estimated",
+      "pass_ns": 19573.00925925926,
+      "details": {
+       "pass_cycles": 26423.5625,
+       "steady_cycles_per_pass": 26423.5625,
+       "binding": "path reservation (172 cycles per multicast) and tree delivery",
+       "recipients": 9,
+       "tree_depth_hops": 9,
+       "noc": 0,
+       "issue_cycles_per_request": 48.5625
+      },
+      "steady_ns_per_pass": 19573.00925925926
+     }
+    ],
+    "note": "pass_ns: one pass over the group's pages, first-request latency included (compare with a single-pass measurement). steady_ns_per_pass: per pass once repeated. Every estimate ranks schedules; none is a target."
+   },
+   "calculator": "8300e0e3443a9fb1",
+   "measurements": []
   }
  ]
 }
