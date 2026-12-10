@@ -251,4 +251,46 @@ auto narrow(const DeferredFront<S, Buffer>&, std::uint32_t)
     static_assert(detail::deferred_false<Buffer>, "narrow: not ported for a deferred handle (wait_front_deferred): no views of it; an op takes it whole");
 }
 
+template <Dim Along, std::uint32_t Length, std::uint32_t Start, const Spec& S, class Buffer>
+auto narrow(const DeferredFront<S, Buffer>&)
+{
+    static_assert(detail::deferred_false<Buffer>, "narrow: not ported for a deferred handle (wait_front_deferred): no views of it; an op takes it whole");
+}
+
+template <Dim Along, std::uint32_t Bound, const Spec& S, class Buffer>
+auto narrow_up_to(const DeferredFront<S, Buffer>&, std::uint32_t, std::uint32_t)
+{
+    static_assert(detail::deferred_false<Buffer>, "narrow_up_to: not ported for a deferred handle (wait_front_deferred): no views of it; an op takes it whole");
+}
+
+template <Dim Along, const Spec& S, class Buffer>
+auto select(const DeferredFront<S, Buffer>&, std::uint32_t)
+{
+    static_assert(detail::deferred_false<Buffer>, "select: not ported for a deferred handle (wait_front_deferred): no views of it; an op takes it whole");
+}
+
+template <std::uint32_t Bound, const Spec& S, class Buffer>
+auto rows_up_to(const DeferredFront<S, Buffer>&, std::uint32_t, std::uint32_t)
+{
+    static_assert(detail::deferred_false<Buffer>, "rows_up_to: not ported for a deferred handle (wait_front_deferred): no views of it; an op takes it whole");
+}
+
+template <std::uint32_t Bound, const Spec& S, class Buffer>
+auto cols_up_to(const DeferredFront<S, Buffer>&, std::uint32_t, std::uint32_t)
+{
+    static_assert(detail::deferred_false<Buffer>, "cols_up_to: not ported for a deferred handle (wait_front_deferred): no views of it; an op takes it whole");
+}
+
+template <std::uint32_t N, const Spec& S, class Buffer>
+auto row_major_cols(const DeferredFront<S, Buffer>&, std::uint32_t)
+{
+    static_assert(detail::deferred_false<Buffer>, "row_major_cols: not ported for a deferred handle (wait_front_deferred): no views of it; an op takes it whole");
+}
+
+template <std::uint32_t N, std::uint32_t I0, const Spec& S, class Buffer>
+auto tiles(const DeferredFront<S, Buffer>&)
+{
+    static_assert(detail::deferred_false<Buffer>, "tiles: not ported for a deferred handle (wait_front_deferred): no views of it; an op takes it whole");
+}
+
 } // namespace llk
