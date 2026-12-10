@@ -165,6 +165,7 @@ def test_top32_rm(
     dest_acc,
     via_wrappers=False,
     *,
+    held_addrmod=False,
     is_perf=False,
     perf_report=None,
     run_types=None,
@@ -198,6 +199,7 @@ def test_top32_rm(
                 top_min=False,
                 top32_mode=0,
                 via_wrappers=via_wrappers,
+                held_addrmod=held_addrmod,
             ),
         ],
         runtimes=[
@@ -359,6 +361,7 @@ def test_top32_rm_pre_sorted(
     row_elements,
     via_wrappers=False,
     *,
+    held_addrmod=False,
     is_perf=False,
     perf_report=None,
     run_types=None,
@@ -404,6 +407,7 @@ def test_top32_rm_pre_sorted(
                 top_min=False,
                 top32_mode=1,
                 via_wrappers=via_wrappers,
+                held_addrmod=held_addrmod,
             ),
         ],
         runtimes=[
@@ -656,6 +660,71 @@ def test_top32_rm_pre_sorted_via_metal_wrappers(
         formats,
         row_elements,
         via_wrappers=True,
+        is_perf=is_perf,
+        perf_report=perf_report,
+        run_types=run_types,
+        loop_factor=loop_factor,
+    )
+
+
+@parametrize(
+    formats=FORMATS,
+    row_elements=[64, 160],
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    via_wrappers=[False, True],
+)
+def test_top32_rm_held_addrmod(
+    formats,
+    row_elements,
+    dest_acc,
+    via_wrappers,
+    *,
+    is_perf=False,
+    perf_report=None,
+    run_types=None,
+    loop_factor=1,
+):
+    """The plain mode with ADDR_MOD_6 held across the whole row, direct and through the wrappers.
+
+    `_top32_rm_configure_addrmod_` runs once after the init, every step runs with
+    own_addrmod = false, and `_top32_rm_restore_addrmod_` runs once per row. The chunk copies in
+    between must leave ADDR_MOD_6 alone for the answer to stay exact.
+    """
+    test_top32_rm(
+        formats,
+        row_elements,
+        dest_acc,
+        via_wrappers=via_wrappers,
+        held_addrmod=True,
+        is_perf=is_perf,
+        perf_report=perf_report,
+        run_types=run_types,
+        loop_factor=loop_factor,
+    )
+
+
+@parametrize(
+    formats=PRE_SORTED_FORMATS,
+    row_elements=[1024, 1088, 2048],
+    via_wrappers=[False, True],
+)
+def test_top32_rm_pre_sorted_held_addrmod(
+    formats,
+    row_elements,
+    via_wrappers,
+    *,
+    is_perf=False,
+    perf_report=None,
+    run_types=None,
+    loop_factor=1,
+):
+    """The pre-sorted mode with ADDR_MOD_6 held: 2048 runs a whole-tile transpose and combine inside
+    the held window, 1088 the tail."""
+    test_top32_rm_pre_sorted(
+        formats,
+        row_elements,
+        via_wrappers=via_wrappers,
+        held_addrmod=True,
         is_perf=is_perf,
         perf_report=perf_report,
         run_types=run_types,
