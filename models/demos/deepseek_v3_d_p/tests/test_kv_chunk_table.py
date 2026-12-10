@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 
+import json
 import re
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -362,16 +364,19 @@ def test_kimi_k3_kda_slab_must_match_the_geometry(
 
 
 def test_mistral_large_4_table_publishes_72_bf16_export_rows(tmp_path, monkeypatch):
-    """Mistral Large 4's KV table (tt_metal_tracker-5nmd.2.14), as its runtime builds it over the two 36-layer 4x4
-    stages: config 00 publishes the KVPE cache's bf16 export copy (decode's 32 x 576 bf16 row-major chunk, 36,864 B)
-    on 72 rows, one per decode layer, and each KV-sharing consumer's row is layer 35's rows (decode's mirrors), on the
-    first stage's chips; every KV owner keeps rows of its own on its own stage."""
+    """Mistral Large 4's KV table (tt_metal_tracker-5nmd.2.14), as its runtime builds it over the two 4x4 stages of
+    its manifest's cut: config 00 publishes the KVPE cache's bf16 export copy (decode's 32 x 576 bf16 row-major chunk,
+    36,864 B) on 72 rows, one per decode layer, and each KV-sharing consumer's row is layer 35's rows (decode's
+    mirrors), on layer 35's stage's chips; every KV owner keeps rows of its own on its own stage."""
     from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import mistral_large_4_hf_config
     from models.demos.deepseek_v3_d_p.tt.mla import kv_sharing
     from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank
+    from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
     from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
 
     hf_config = mistral_large_4_hf_config()
+    manifest = Path(mistral_large_4.__file__).parents[1] / "manifests" / "mistral_large_4_4x4.json"
+    cut, _ = (int(c) for c in json.loads(manifest.read_text())["env"]["PREFILL_PP_LAYER_COUNTS"].split(","))
     stage = SimpleNamespace(mesh=(4, 4), sp_axis=0, chunk=2560)
     monkeypatch.setattr(kv_chunk_table, "is_tp_deduped_kv_cache", lambda *_: True)  # ML4 TP-dedups its caches
     monkeypatch.setattr(ttnn, "distributed_context_get_rank", lambda: 0)
@@ -388,9 +393,9 @@ def test_mistral_large_4_table_publishes_72_bf16_export_rows(tmp_path, monkeypat
     export = SimpleNamespace(storage=page_cache(576, ttnn.bfloat16, 1152, 0x1000_0000))
     kvpe = SimpleNamespace(storage=page_cache(704, ttnn.fp8_e4m3, 704, 0x5000_0000), export=export, migrated=export)
     index = SimpleNamespace(shape=(1, 1, 32, 128), dtype=ttnn.bfloat8_b, buffer_address=lambda: 0x2000_0000)
-    full = [full_indexer_rank(hf_config, layer) for layer in (0, 36, 72)]
+    full = [full_indexer_rank(hf_config, layer) for layer in (0, cut, 72)]
     stage_layouts = [
-        [_k31_stage(stage, 0, 0, 36, 0x1000_0000), _k31_stage(stage, 1, 36, 36, 0x1800_0000)],
+        [_k31_stage(stage, 0, 0, cut, 0x1000_0000), _k31_stage(stage, 1, cut, 72 - cut, 0x1800_0000)],
         [
             _k31_stage(stage, 0, full[0], full[1] - full[0], 0x2000_0000),
             _k31_stage(stage, 1, full[1], full[2] - full[1], 0x2800_0000),
@@ -401,7 +406,7 @@ def test_mistral_large_4_table_publishes_72_bf16_export_rows(tmp_path, monkeypat
         hf_config=hf_config,
         config=SimpleNamespace(
             first_layer_idx=0,
-            num_layers=36,
+            num_layers=cut,
             max_seq_len=stage.chunk,
             mesh_shape=stage.mesh,
             sp_axis=0,
@@ -437,6 +442,6 @@ def test_mistral_large_4_table_publishes_72_bf16_export_rows(tmp_path, monkeypat
             assert locs == source_rows, f"consumer {layer} is not published at layer 35's export rows"
         elif layer != 35:
             assert not set(locs) & set(source_rows), f"owner {layer} shares a chunk with layer 35"
-        # Owners on their own stage's chips (mesh id = stage rank); consumers on layer 35's, the first stage.
-        rank = 0 if layer < 36 or layer in consumers else 1
+        # Owners on their own stage's chips (mesh id = stage rank); consumers on layer 35's.
+        rank = int((35 if layer in consumers else layer) >= cut)
         assert all(chips[0][0].startswith(f"FabricNodeId(M{rank},") for _, _, chips in locs), layer
