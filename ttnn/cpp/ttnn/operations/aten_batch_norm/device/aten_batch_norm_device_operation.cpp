@@ -233,17 +233,21 @@ ttsl::hash::hash_t AtenBatchNormDeviceOperation::compute_program_hash(
     const operation_attributes_t& attrs, const tensor_args_t& t) {
     // eps and momentum are left out: override_runtime_arguments re-applies eps_bits / momentum_bits on every hit.
     // The preallocated outputs must match the computed specs exactly, so they add nothing to the key.
-    auto spec_of = [](const std::optional<Tensor>& p) -> std::optional<TensorSpec> {
-        return p.has_value() ? std::optional<TensorSpec>(p->tensor_spec()) : std::nullopt;
-    };
-    return tt::tt_metal::operation::hash_operation<AtenBatchNormDeviceOperation>(
+    auto hash = tt::tt_metal::operation::hash_operation<AtenBatchNormDeviceOperation>(
         attrs.training,
         attrs.output_memory_config,
         t.x.tensor_spec(),
-        spec_of(t.weight),
-        spec_of(t.bias),
-        spec_of(t.running_mean),
-        spec_of(t.running_var));
+        t.weight.has_value(),
+        t.bias.has_value(),
+        t.running_mean.has_value(),
+        t.running_var.has_value());
+    const std::array<const std::optional<Tensor>*, 4> params{&t.weight, &t.bias, &t.running_mean, &t.running_var};
+    for (const std::optional<Tensor>* p : params) {
+        if (p->has_value()) {
+            hash = ttsl::hash::hash_objects(hash, (*p)->tensor_spec());
+        }
+    }
+    return hash;
 }
 
 AtenBatchNormDeviceOperation::spec_return_value_t AtenBatchNormDeviceOperation::compute_output_specs(
