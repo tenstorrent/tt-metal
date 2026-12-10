@@ -10,14 +10,12 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "work_split.hpp"
 
 void kernel_main() {
     const uint32_t src_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t dst_addr = get_common_arg_val<uint32_t>(1);
-    const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
-    constexpr uint32_t BASE = MHC_TOTAL / MHC_NCORES, REM = MHC_TOTAL % MHC_NCORES;
-    const uint32_t num_pos = BASE + (core_i < REM ? 1 : 0);
-    const uint32_t start_pos = core_i * BASE + (core_i < REM ? core_i : REM);
+    const auto [start_pos, num_pos] = core_work();
 
     constexpr uint32_t cb = get_compile_time_arg_val(0);
     constexpr uint32_t Ct = get_compile_time_arg_val(1);

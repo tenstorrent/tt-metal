@@ -26,6 +26,7 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/dataflow/circular_buffer.h"
+#include "work_split.hpp"
 
 namespace {
 constexpr uint32_t CB_X = get_compile_time_arg_val(0);
@@ -69,10 +70,7 @@ FORCE_INLINE uint32_t read_flag() {
 
 void kernel_main() {
     compute_kernel_hw_startup(CB_X, CB_OUT);
-    const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
-    constexpr uint32_t BASE = MHC_TOTAL / MHC_NCORES, REM = MHC_TOTAL % MHC_NCORES;
-    const uint32_t num_pos = BASE + (core_i < REM ? 1 : 0);
-    const uint32_t start_pos = core_i * BASE + (core_i < REM ? core_i : REM);
+    const auto [start_pos, num_pos] = core_work();
 
     CircularBuffer cbx(CB_X), cbrb(CB_RB), cbw(CB_W), cbo(CB_OUT);
     CircularBuffer cbrs(CB_RS);

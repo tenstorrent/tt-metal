@@ -14,6 +14,7 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "work_split.hpp"
 
 void kernel_main() {
     const uint32_t qkv_addr = get_common_arg_val<uint32_t>(0);
@@ -46,10 +47,8 @@ void kernel_main() {
     constexpr uint32_t ROW_PAGES = 3 * HH * DT;  // qkv pages per row tile
     constexpr uint32_t R1T = RTM - R0T;
 
-    const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
-    constexpr uint32_t BASE = MHC_TOTAL / MHC_NCORES, REM = MHC_TOTAL % MHC_NCORES;
-    const uint32_t count = BASE + (core_i < REM ? 1 : 0);
-    const uint32_t start = core_i * BASE + (core_i < REM ? core_i : REM);
+    const uint32_t core_i = core_index();
+    const auto [start, count] = core_work();
     constexpr uint32_t VBASE = V_TOTAL / MHC_NCORES, VREM = V_TOTAL % MHC_NCORES;
     const uint32_t vcount = VBASE + (core_i < VREM ? 1 : 0);
     const uint32_t vstart = core_i * VBASE + (core_i < VREM ? core_i : VREM);

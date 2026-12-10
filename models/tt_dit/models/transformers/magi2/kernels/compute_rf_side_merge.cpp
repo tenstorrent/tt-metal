@@ -28,7 +28,22 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/dataflow/circular_buffer.h"
-#include "dest_zero.hpp"
+#include "work_split.hpp"
+
+// The dest register file is not cleared when a kernel starts (_llk_math_pack_sync_init_ only resets the
+// section pointers); each pack release clears the half it used. A kernel that accumulates into dest from its first
+// acquire (matmul, eltwise with acc_to_dest) therefore adds whatever an earlier kernel on the core left there. Call
+// dest_zero_all() once at kernel start (math thread, before any dest use): both halves cleared, in 16- and 32-bit
+// mode.
+FORCE_INLINE void dest_zero_all() {
+    MATH(({
+        using namespace ckernel;
+        addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_1);
+        TTI_ZEROACC(p_zeroacc::CLR_ALL, 0, 0, ADDR_MOD_1, 0);
+        TTI_ZEROACC(p_zeroacc::CLR_ALL, 1, 0, ADDR_MOD_1, 0);
+        TTI_STALLWAIT(p_stall::STALL_SFPU | p_stall::STALL_SYNC, p_stall::MATH);
+    }));
+}
 
 namespace {
 constexpr uint32_t CB_O = get_compile_time_arg_val(0);     // SP * DT bf16 output tiles of the unit
@@ -71,8 +86,7 @@ FORCE_INLINE void pack_one(uint32_t d, uint32_t cb) {
 void kernel_main() {
     compute_kernel_hw_startup(CB_O, CB_WHI, CB_OUT);
     dest_zero_all();
-    const uint32_t core_i = get_absolute_logical_x() * MHC_GRID_Y + get_absolute_logical_y();
-    const uint32_t num_pos = MHC_TOTAL / MHC_NCORES + (core_i < MHC_TOTAL % MHC_NCORES ? 1 : 0);
+    const uint32_t num_pos = core_work().count;
     CircularBuffer cbo(CB_O), cbst(CB_ST), cbmx(CB_MX), cbw(CB_W), cbrd(CB_RD), cbwn(CB_WN), cbwhi(CB_WHI),
         cbwlo(CB_WLO), cbout(CB_OUT);
     for (uint32_t p = 0; p < num_pos; ++p) {
