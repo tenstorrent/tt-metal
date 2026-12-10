@@ -410,3 +410,55 @@ def test_minimal_matmul_strided_reduce_scatter_fused_concat_non_aligned(mesh_dev
 
 # Optional-feature tests (addcmul, fused_activation, bias) live in
 # models/tt_dit/tests/models/wan2_2/test_strided_reduce_scatter_wan_t3000.py
+
+
+# MinimalMatmulConfig.transpose_core_grid pins minimal_matmul's grid orientation. The fused op chooses
+# its own orientation and does not read the field, so it must refuse a config that sets it rather than
+# silently run the other orientation. The shared impl builds its own config, so the field is injected
+# by wrapping ttnn.MinimalMatmulConfig.
+@pytest.mark.parametrize("mesh_device", [(1, 8)], indirect=True, ids=["1x8"])
+@pytest.mark.parametrize("transpose_core_grid", [True, False], ids=["transposed", "not_transposed"])
+@pytest.mark.parametrize(
+    "device_params, topology",
+    [
+        ({"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING, "trace_region_size": 1531456}, ttnn.Topology.Ring),
+    ],
+    indirect=["device_params"],
+    ids=["fabric_ring"],
+)
+@skip_for_blackhole("t3000 tests are wormhole_b0 only")
+def test_minimal_matmul_strided_reduce_scatter_rejects_transpose_core_grid(
+    mesh_device, transpose_core_grid, topology, expect_error, monkeypatch
+):
+    original_config = ttnn.MinimalMatmulConfig
+
+    def config_with_transpose_core_grid(**kwargs):
+        return original_config(**kwargs, transpose_core_grid=transpose_core_grid)
+
+    monkeypatch.setattr(ttnn, "MinimalMatmulConfig", config_with_transpose_core_grid)
+
+    mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM)
+    with expect_error(RuntimeError, "config must not set transpose_core_grid"):
+        run_minimal_matmul_strided_reduce_scatter_impl(
+            mesh_device,
+            M=128,
+            K=256,
+            N=512,
+            dim=3,
+            num_links=1,
+            input_dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            mem_config_input=mem_config,
+            mem_config_mm=mem_config,
+            mem_config_rs=mem_config,
+            topology=topology,
+            mm_block_m=64,
+            mm_block_k=64,
+            mm_block_n=64,
+            subblock_h=1,
+            subblock_w=1,
+            mm_core_grid=ttnn.CoreCoord(8, 2),
+            chunk_width_in_mm_blocks=1,
+            rs_mode="fused",
+            cluster_axis=1,
+        )
