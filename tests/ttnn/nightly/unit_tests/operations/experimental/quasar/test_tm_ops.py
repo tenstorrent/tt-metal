@@ -1905,3 +1905,29 @@ def test_quasar_transpose_wh_sharded_rm_output_row_widths(h, w, device):
 
     assert out.memory_config().memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED
     assert_equal(x.transpose(2, 3), ttnn.to_torch(out.cpu()))
+
+
+# Row-major WH transpose through the fork's sharded factory of one [h, w] plane, height sharded on one core, into a
+# WIDTH_SHARDED output on the same core. Each output row of h datums is 8704 or 9216 B, more than one NoC burst on
+# Wormhole (8192 B).
+@pytest.mark.parametrize("h, w", [(4352, 8), (4608, 8)])
+def test_quasar_transpose_wh_sharded_rm_output_rows_longer_than_a_noc_burst(h, w, device):
+    torch.manual_seed(0)
+    x = torch.randn((1, 1, h, w), dtype=torch.float32).to(torch.bfloat16)
+    core = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
+    in_mc = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(core, (h, w), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    out_mc = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(core, (w, h), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    tt_in = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, device=device, memory_config=in_mc)
+
+    out = ttnn.experimental.quasar.transpose(tt_in, 2, 3, memory_config=out_mc)
+
+    assert out.memory_config().memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED
+    assert_equal(x.transpose(2, 3), ttnn.to_torch(out.cpu()))
