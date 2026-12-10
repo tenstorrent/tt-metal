@@ -25,9 +25,18 @@ def _inputs(device, row_counts, width, batch, dtype):
     return torch_inputs, inputs
 
 
-def _run(device, row_counts, width, batch, dtype, runtime_shapes=True):
+def _run(device, row_counts, width, batch, dtype, runtime_shapes=True, row_shift=None):
+    # With row_shift set, the program cache shows which path ran for rows that
+    # aren't whole tiles: the row-shift factory is one program, the untilize,
+    # row-major concat and retilize path several.
     torch_inputs, inputs = _inputs(device, row_counts, width, batch, dtype)
+    if row_shift is not None:
+        device.enable_program_cache()
+        device.clear_program_cache()
     output = ttnn.concat(inputs, dim=-2, runtime_shapes=runtime_shapes)
+    if row_shift is not None and any(rows % 32 for rows in row_counts):
+        programs = device.num_program_cache_entries()
+        assert (programs == 1) == row_shift, f"rows {row_counts}: {programs} programs"
     expected = torch.cat(torch_inputs, dim=-2)
     actual = ttnn.to_torch(output)
     assert actual.shape == expected.shape
@@ -53,12 +62,12 @@ def _run(device, row_counts, width, batch, dtype, runtime_shapes=True):
 )
 @pytest.mark.parametrize("width", [32, 128, 96])
 def test_concat_row_shift_exact(device, row_counts, width, dtype):
-    _run(device, row_counts, width, [1], dtype)
+    _run(device, row_counts, width, [1], dtype, row_shift=True)
 
 
 @pytest.mark.parametrize("batch", [[2], [2, 3]])
 def test_concat_row_shift_batched(device, batch):
-    _run(device, [45, 19], 64, batch, ttnn.bfloat16)
+    _run(device, [45, 19], 64, batch, ttnn.bfloat16, row_shift=True)
 
 
 @pytest.mark.parametrize("row_counts", [[17, 20], [3, 1], [40, 1, 30]])
@@ -86,6 +95,11 @@ def test_concat_row_shift_one_program(device):
     for row_counts in [[3317, 1003], [3685, 987], [17, 15], [1, 1], [4500, 2000], [1003, 3317], [33, 64], [64, 32]]:
         _run(device, row_counts, 128, [1], ttnn.bfloat16)
     assert device.num_program_cache_entries() == entries
+    # A new width, then a new batch shape, adds exactly one program each.
+    for width, batch in [(96, [1]), (96, [2])]:
+        _run(device, [45, 19], width, batch, ttnn.bfloat16)
+        assert device.num_program_cache_entries() == entries + 1, f"width {width}, batch {batch}"
+        entries += 1
 
 
 @pytest.mark.parametrize("row_counts", [[17, 15], [32, 64], [3317, 1003]])
@@ -112,5 +126,10 @@ def test_concat_row_shift_extra_width_padding(device, row_counts):
         row_major = ttnn.from_torch(t, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
         padded_rows = -(-t.shape[-2] // 32) * 32
         inputs.append(ttnn.tilize_with_val_padding(row_major, [1, 1, padded_rows, 64], 0.0))
+    device.enable_program_cache()
+    device.clear_program_cache()
     output = ttnn.concat(inputs, dim=-2, runtime_shapes=True)
+    # The row-shift factory would be one program; the per-shape path
+    # untilizes, concatenates and retilizes.
+    assert device.num_program_cache_entries() > 1, "the extra-width inputs took the row-shift program"
     assert torch.equal(ttnn.to_torch(output), torch.cat(torch_inputs, dim=-2)), f"rows {row_counts}"
