@@ -344,7 +344,7 @@ ttnn::device_operation::ProgramArtifacts UntilizeWithUnpaddingMultiCoreShardedPr
         compute.source = "ttnn/cpp/ttnn/kernel/compute/eltwise_copy_metal2.cpp";
         compute.compile_time_args = {{"per_core_tile_cnt", num_input_tiles}};
     } else {
-        compute.source = "ttnn/cpp/ttnn/operations/data_movement/untilize/device/kernels/compute/untilize_metal2.cpp";
+        compute.source = "ttnn/cpp/ttnn/operations/data_movement/untilize/device/kernels/compute/untilize_variable_num_blocks_metal2.cpp";
         compute.compile_time_args = {{"per_core_block_tile_cnt", (uint32_t)ntiles_per_block}};
         compute.runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt"}};
     }
