@@ -182,4 +182,4 @@ Step 4 done:
 Open question sent to sulphur: its worker logs on the project host show a ladder line of its own ('68 rungs (51 added, every 2048
 rows up to 131072)') and 'h3_warm skipped=kernel_cache_complete'; our rows hold for the tree's 18-rung ladder with nothing else resident.
 - 21:39 EST: time labels corrected (this section was written at 21:35 EST, not 21:45; the serve line was set at 21:31 EST and its label now says so, the sha unchanged). The clean-up of ledger entry 8795 still waits on the yyz2-d30u08 lock (another project holds it since 21:29 EST); it closes the entry itself.
-- 21:42 EST: the seconds column is out of the rows table and the decoder-warm seconds out of the job line (the spec orders no timing table); the raw rows log keeps them.
+- 21:39 EST: the seconds column is out of the rows table and the decoder-warm seconds out of the job line (the spec orders no timing table); the raw rows log keeps them.
