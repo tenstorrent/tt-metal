@@ -246,6 +246,15 @@ repos:
       files: ^tools/triage/
 - repo: local
   hooks:
+    - id: fabric-visualizer-ui-checks
+      name: Fabric visualizer UI type checks and unit tests
+      entry: bash tests/tt_metal/tt_fabric/fabric_visualizer/ui/run_ui_checks.sh
+      language: node
+      additional_dependencies: ["typescript@7.0.2"]
+      pass_filenames: false
+      files: ^(tt_metal/fabric/debug/visualizer/ui/|tests/tt_metal/tt_fabric/fabric_visualizer/ui/)
+- repo: local
+  hooks:
     - id: compile-agentic-workflows
       name: Regenerate agentic workflow lock files
       entry: python3 .github/scripts/utils/update_agentic_workflows.py
