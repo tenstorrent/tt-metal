@@ -14,7 +14,7 @@
   "perf_generalized_moe_gate": 1280.0,
   "perf_fused": 0.0,
   "perf_math_matmul": 11894.6,
-  "perf_matmul": 2736.2,
+  "perf_matmul": 1101.2,
   "perf_matmul_custom": 2831.7,
   "perf_matmul_in1_column_stride": 9.1,
   "perf_pack": 468.4,
@@ -63,7 +63,7 @@
   "perf_fused": 0.0,
   "perf_hadamard": 47.7,
   "perf_math_matmul": 19132.8,
-  "perf_matmul": 4257.8,
+  "perf_matmul": 1713.6,
   "perf_matmul_custom": 2831.7,
   "perf_matmul_custom_compressed": 397.7,
   "perf_matmul_face_compressed": 332.0,
@@ -110,6 +110,6 @@
   "perf_unpack_A_sdpa": 43.0,
   "perf_unpack_tilize": 531.6,
   "perf_unpack_transpose": 8.8,
-  "perf_vif_equiv_sweep": 0.0
+  "perf_vif_equiv_sweep": 8.2
  }
 }

@@ -241,7 +241,8 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     make_cb(cb_acc_strip_arg, std::max(2u * KC, QC * KC), acc_fmt, acc_tile);
 
     // Common dimensions (including compressed-key ratio), then CB indices. chunk_t stays a runtime arg.
-    std::vector<uint32_t> common_ct = {Hi, Sqt, Tt, Dt, QC, KC, HB, G, block_tiles, args.key_compression_ratio};
+    std::vector<uint32_t> common_ct = {
+        Hi, Sqt, Tt, Dt, QC, KC, HB, G, block_tiles, args.key_compression_ratio, /*block maxima off*/ 0u, 0u};
     common_ct.insert(common_ct.end(), cb_id.begin(), cb_id.end());
 
     // MSA synthesizes the constant gate in-kernel (no weights tensor / no fill op): the reader fills cb_w
@@ -326,6 +327,7 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     tt::tt_metal::TensorAccessorArgs(*out.buffer()).append_to(writer_ct);
     writer_ct.push_back(0u);
     writer_ct.push_back(0u);
+    tt::tt_metal::TensorAccessorArgs(*out.buffer()).append_to(writer_ct);  // block maxima off: placeholder accessor
 
     std::vector<uint32_t> compute_ct = common_ct;
     compute_ct.push_back(qk_subblock_h);
@@ -390,11 +392,18 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     append_multicast_axes(reader_values, phys);
     tt::tt_metal::SetCommonRuntimeArgs(program, reader_id, reader_values);
     tt::tt_metal::SetCommonRuntimeArgs(
-        program, compute_id, {kv_len_tiles, chunk_t, geom.straddle_q_tile, geom.straddle_jump_tiles});
+        program,
+        compute_id,
+        {kv_len_tiles, chunk_t, geom.straddle_q_tile, geom.straddle_jump_tiles, /*BlockMaxFrom*/ 0u});
     tt::tt_metal::SetCommonRuntimeArgs(
         program,
         writer_id,
-        {out.mesh_buffer().address(), kv_len_tiles, chunk_t, geom.straddle_q_tile, geom.straddle_jump_tiles});
+        {out.mesh_buffer().address(),
+         kv_len_tiles,
+         chunk_t,
+         geom.straddle_q_tile,
+         geom.straddle_jump_tiles,
+         /*BlockMaxFrom*/ 0u});
     for (uint32_t row = 0; row < rows_used; ++row) {
         for (uint32_t col = 0; col < cols_used; ++col) {
             const CoreCoord core{col, row};
@@ -460,7 +469,7 @@ void IndexerScoreProgramFactory::override_runtime_arguments(
         auto& writer_args = tt::tt_metal::GetCommonRuntimeArgs(program, shared.writer_kernel);
         const auto geom = device_causal_geometry(args, shared.device_index, shared.tp_index, Sq);
         const std::array<uint32_t, indexer_common::compute::Count> causal_values = {
-            kv_len_tiles, geom.chunk_start_tiles, geom.straddle_q_tile, geom.straddle_jump_tiles};
+            kv_len_tiles, geom.chunk_start_tiles, geom.straddle_q_tile, geom.straddle_jump_tiles, /*BlockMaxFrom*/ 0u};
         std::copy(reader_values.begin(), reader_values.end(), reader_args.data());
         std::copy(causal_values.begin(), causal_values.end(), compute_args.data());
         writer_args[indexer_common::writer::Output] = out_address;
