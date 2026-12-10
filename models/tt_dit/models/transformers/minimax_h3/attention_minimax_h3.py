@@ -705,7 +705,7 @@ class MiniMaxH3Attention(Module):
         if self.vsa_prepass is not None:
             spatial_BHNE, coarse_1BND = self._vsa_attention(q_BHNE, k_BHNE, v_BHNE)
         elif self.sol_prepass is not None:
-            spatial_BHNE = self._sol_attention(q_BHNE, k_BHNE, v_BHNE)
+            spatial_BHNE = self._sol_attention(q_BHNE, k_BHNE, v_BHNE, logical_n)
         elif self.use_ring:
             spatial_BHNE = self._ring_attention(q_BHNE, k_BHNE, v_BHNE, logical_n)
         else:
@@ -768,7 +768,7 @@ class MiniMaxH3Attention(Module):
         ttnn.deallocate(routing["block_mask"])
         return spatial_BHNE, routing["coarse_out"]
 
-    def _sol_attention(self, q_BHNE, k_BHNE, v_BHNE) -> ttnn.Tensor:
+    def _sol_attention(self, q_BHNE, k_BHNE, v_BHNE, logical_n: ttnn.Tensor) -> ttnn.Tensor:
         """Sol-Attn: the pre-pass picks each Q block's exact K blocks; every other block enters the same softmax
         through its pooled K / V."""
         if ttnn.is_trace_capture_active(self.mesh_device):
@@ -780,6 +780,7 @@ class MiniMaxH3Attention(Module):
             raise RuntimeError("the transformer's set_sol_request must run before a Sol-Attn forward")
         if geo.rows != rows:
             raise RuntimeError(f"Sol-Attn was prepared for {geo.rows} rows/device, the forward has {rows}")
+        length_tensor = self.sol_config.length_tensor
         routed = prepass(
             q_BHNE, k_BHNE, v_BHNE, scale=self.head_dim**-0.5, report_density=self.sol_config.report_density
         )
@@ -796,7 +797,8 @@ class MiniMaxH3Attention(Module):
             persistent_output_buffer_v=self.ccl_manager.get_ag_ping_pong_buffer(
                 v_BHNE.shape, 2, self.sp_mesh_axis, dtype=v_BHNE.dtype, capacity=self.kv_gather_capacity
             ),
-            logical_n=geo.logical_n,
+            # With the length tensor the host length is a placeholder: the padded length keeps it out of the program hash.
+            logical_n=rows * self.parallel_config.sequence_parallel.factor if length_tensor else geo.logical_n,
             program_config=ttnn.SDPAProgramConfig(
                 compute_with_storage_grid_size=ttnn.CoreCoord(*self.sdpa_worker_grid),
                 q_chunk_size=SOL_BLOCK,
@@ -814,6 +816,7 @@ class MiniMaxH3Attention(Module):
             ccl_core_grid_offset=(self.sdpa_worker_grid[0], 0),
             use_column_major_ccl=True,
             block_size=SOL_BLOCK,
+            logical_n_tensor=logical_n if length_tensor else None,
         )
         for t in routed.values():
             ttnn.deallocate(t)
