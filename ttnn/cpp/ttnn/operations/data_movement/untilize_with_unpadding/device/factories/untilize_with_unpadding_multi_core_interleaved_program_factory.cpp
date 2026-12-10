@@ -35,27 +35,9 @@ const DFBSpecName MCI_OUT{"mci_out"};
 const TensorParamName MCI_INPUT{"mci_input"};
 const TensorParamName MCI_OUTPUT{"mci_output"};
 
-// A shape-free program gives every core of the grid this many writer varargs,
-// five words per run of equal BlockReps. A core's blocks are one contiguous
-// range of the row pattern, which is a repeat of one BlockRep. The shape-free
-// check admits padding in the last two dims only, and at most 4D shapes (read
-// as 4D, padded with ones). So a core has at most two pieces of a split rep at
-// either end, one run of whole reps between them and the empty trailing pad
-// entry, which makes six runs. The cap leaves two runs of margin.
-constexpr uint32_t MCI_MAX_WRITER_RUNS = 8;
-constexpr uint32_t MCI_WORDS_PER_RUN = 5;
-
 uint32_t mci_num_blocks(const Tensor& input) {
     const auto& input_shape = input.padded_shape();
     return input_shape[-1] == 0 ? 0 : input.physical_volume() / input_shape[-1] / TILE_HEIGHT;
-}
-
-CoreRangeSet mci_available_grid(const UntilizeWithUnpaddingParams& operation_attributes, const Tensor& input) {
-    if (operation_attributes.sub_core_grids.has_value()) {
-        return operation_attributes.sub_core_grids.value();
-    }
-    const CoreCoord grid_size = input.device()->compute_with_storage_grid_size();
-    return CoreRangeSet(CoreRange({0, 0}, {grid_size.x - 1, grid_size.y - 1}));
 }
 
 struct MciRunArgs {
@@ -76,7 +58,8 @@ MciRunArgs mci_run_args(
     bool shape_free) {
     const auto& input_shape = input.padded_shape();
     const auto& output_shape = output.padded_shape();
-    const CoreRangeSet available_grid = mci_available_grid(operation_attributes, input);
+    const CoreRangeSet available_grid =
+        available_cores_or_grid(operation_attributes.sub_core_grids, input.device()->compute_with_storage_grid_size());
     const uint32_t num_blocks = mci_num_blocks(input);
     const uint32_t num_tiles_per_row = input_shape[-1] / TILE_WIDTH;
 
@@ -142,12 +125,12 @@ MciRunArgs mci_run_args(
         }
         if (shape_free) {
             TT_FATAL(
-                writer_varargs.size() <= MCI_MAX_WRITER_RUNS * MCI_WORDS_PER_RUN,
+                writer_varargs.size() <= SHAPE_FREE_MAX_RUNS * SHAPE_FREE_WORDS_PER_RUN,
                 "untilize_with_unpadding: core {} needs {} BlockRep runs, more than the {} a shape-free program has",
                 i,
-                writer_varargs.size() / MCI_WORDS_PER_RUN,
-                MCI_MAX_WRITER_RUNS);
-            writer_varargs.resize(MCI_MAX_WRITER_RUNS * MCI_WORDS_PER_RUN, 0);
+                writer_varargs.size() / SHAPE_FREE_WORDS_PER_RUN,
+                SHAPE_FREE_MAX_RUNS);
+            writer_varargs.resize(SHAPE_FREE_MAX_RUNS * SHAPE_FREE_WORDS_PER_RUN, 0);
         }
 
         const uint32_t num_tiles_per_core = num_tiles_per_row * nblocks_per_core_core;
@@ -182,7 +165,7 @@ bool untilize_with_unpadding_interleaved_is_shape_free(
     // any shape with the same last dim. That costs host time on every hit,
     // because all cores' runtime args are rebuilt, and it leaves cores idle
     // when there is less than one block per core. This is why the mode is
-    // opt-in. The writer's vararg count (MCI_MAX_WRITER_RUNS) holds only while
+    // opt-in. The writer's vararg count (SHAPE_FREE_MAX_RUNS) holds only while
     // the unpadding is in the last two dims, and the block count assumes
     // 32-row tiles.
     const auto& padded_shape = input.padded_shape();
@@ -234,7 +217,8 @@ UntilizeWithUnpaddingMultiCoreInterleavedProgramFactory::create_program_artifact
 
     const auto& output_shape = output.padded_shape();
     const bool shape_free = untilize_with_unpadding_interleaved_is_shape_free(operation_attributes, input);
-    const CoreRangeSet available_grid = mci_available_grid(operation_attributes, input);
+    const CoreRangeSet available_grid =
+        available_cores_or_grid(operation_attributes.sub_core_grids, input.device()->compute_with_storage_grid_size());
     const uint32_t num_tiles_per_row = a.padded_shape()[-1] / TILE_WIDTH;
 
     auto [ncores, all_cores, core_range, core_range_cliff, nblocks_per_core, nblocks_per_core_cliff] =
@@ -365,7 +349,7 @@ UntilizeWithUnpaddingMultiCoreInterleavedProgramFactory::create_program_artifact
     // the run count differs per core, which is what the per-node vararg-count
     // override says.
     if (shape_free) {
-        writer.advanced_options.num_runtime_varargs = MCI_MAX_WRITER_RUNS * MCI_WORDS_PER_RUN;
+        writer.advanced_options.num_runtime_varargs = SHAPE_FREE_MAX_RUNS * SHAPE_FREE_WORDS_PER_RUN;
     } else {
         for (const auto& [core, num_varargs] : run_args.writer_varargs_per_node) {
             writer.advanced_options.num_runtime_varargs_per_node[core] = num_varargs;
