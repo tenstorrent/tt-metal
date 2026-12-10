@@ -28,6 +28,11 @@
  *   that take the whole address. The DRAM window keeps grendel_qsr1's place
  *   and shape but translates, and its rows are ttsim's two tiles.
  *
+ * The frame conversion below (package_to_descriptor_frame) is here only
+ * because of the first difference. Which frame Quasar uses is being settled in
+ * tenstorrent/tt-umd#4151. If ttsim moves to the package frame, the conversion
+ * and this map's zero offset go away and only the DRAM difference is left.
+ *
  * ttsim has no boot firmware, so the firmware's bring-up replay programs these
  * tables (temporary_programming/quasar_ttsim_8x4_att_data.h).
  *
@@ -94,6 +99,11 @@ static_assert(every_word_has_a_descriptor_coordinate(qsr1::ATT_FULL_TILE_ENDPOIN
 // Endpoint words by selector: worker window rows 128..159 and full-tile window
 // rows 256..315. They are both the inverse map a core finds its own selector
 // with and the source the bring-up replay programs the endpoint table from.
+//
+// The full-tile table is grendel_qsr1's in full. Selectors 0..31 are the
+// workers and 56..58 the dispatch engines. Selectors 32..55 and 59 (rows
+// 288..311 and 315) are QSR1 perimeter tiles that ttsim's descriptor does not
+// have; the replay writes their rows and nothing addresses them.
 inline constexpr EndpointWords<sizeof(qsr1::ATT_WORKER_ENDPOINT_WORDS) / sizeof(std::uint16_t)> WORKER_ENDPOINTS =
     package_to_descriptor_frame(qsr1::ATT_WORKER_ENDPOINT_WORDS);
 inline constexpr EndpointWords<sizeof(qsr1::ATT_FULL_TILE_ENDPOINT_WORDS) / sizeof(std::uint16_t)> FULL_TILE_ENDPOINTS =

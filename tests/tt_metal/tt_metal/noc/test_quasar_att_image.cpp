@@ -295,7 +295,7 @@ TEST(QuasarAttImageTtsim8x4, MaskEntriesAreTheQsr1ImagesExceptThatDramTranslates
     ASSERT_EQ(program.mask_count, 4u);
     for (std::uint32_t i = 0; i < program.mask_count; ++i) {
         const noc_att::MaskEntry& entry = program.masks[i];
-        SCOPED_TRACE(entry.slot);
+        SCOPED_TRACE(static_cast<int>(entry.slot));
         EXPECT_EQ(entry.slot, slots[i]);
         EXPECT_EQ(noc_att::mask_entry_control_word(entry.window), noc_att::mask_entry_control_word(*windows[i]));
         EXPECT_EQ(entry.window.compare, windows[i]->compare);

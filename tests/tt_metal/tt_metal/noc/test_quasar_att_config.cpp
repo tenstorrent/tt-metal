@@ -6,12 +6,19 @@
 // map configurations. Every window field is asserted against its source dump:
 // the QSR1 values against the grendelemulation qmk_att_dump.md mask table, the
 // aether values against firmware/datamover/perf_testing_lib/aether_utils.h.
+// The ttsim map's tiles are checked against tt_metal/soc_descriptors/quasar_32_arch.yaml.
 // No device is opened.
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <filesystem>
 #include <set>
+#include <tuple>
+#include <vector>
+
+#include <tt-umd/soc_arch_descriptor.hpp>
 
 #include "internal/tt-2xx/quasar/noc/att/att.h"
 #include "internal/tt-2xx/quasar/noc/att/configs/grendel_qsr1_att_config.h"
@@ -19,6 +26,7 @@
 #include "internal/tt-2xx/quasar/noc/att/configs/quasar_aether_2x3_att_config.h"
 #include "internal/tt-2xx/quasar/noc/att/configs/quasar_aether_2x3_uncapped_att_config.h"
 #include "internal/tt-2xx/quasar/noc/att/configs/quasar_ttsim_8x4_att_config.h"
+#include "llrt/rtoptions.hpp"
 
 namespace {
 
@@ -35,6 +43,19 @@ template <typename T, std::size_t N>
 bool all_unique(const T (&values)[N]) {
     std::set<T> seen(std::begin(values), std::end(values));
     return seen.size() == N;
+}
+
+// The soc descriptor ttsim's Quasar model runs with, read from the repository. No device is opened.
+tt::umd::SocArchDescriptor quasar_32_arch_descriptor() {
+    const tt::llrt::RunTimeOptions options;
+    const std::filesystem::path path =
+        std::filesystem::path(options.get_root_dir()) / "tt_metal" / "soc_descriptors" / "quasar_32_arch.yaml";
+    return tt::umd::SocArchDescriptor(path.string());
+}
+
+// A descriptor tile as an ATT endpoint word: (y << 6) | x.
+std::uint32_t descriptor_endpoint_word(const tt_xy_pair& tile) {
+    return static_cast<std::uint32_t>((tile.y << 6) | tile.x);
 }
 
 // ---------------------------------------------------------------------------
@@ -419,23 +440,63 @@ TEST(QuasarAttTtsim8x4Config, EndpointWordsAreQsr1sInTheDescriptorsFrame) {
     for (std::uint32_t index = 0; index < map.worker_selectors.size(); ++index) {
         EXPECT_EQ(map.worker_selectors[index], qsr1.worker_selectors[index]) << "worker " << index;
     }
+}
 
-    // Against quasar_32_arch.yaml, independent of grendel_qsr1's tables.
-    // functional_workers 2-2..9-5, row-major: selector s is tile (2 + s % 8, 2 + s / 8).
-    ASSERT_EQ(map.worker_endpoint_words.size(), 32u);
-    for (std::uint32_t selector = 0; selector < 32; ++selector) {
-        const std::uint32_t word = ((2 + selector / 8) << 6) | (2 + selector % 8);
+// The map's tiles are quasar_32_arch.yaml's, read from the file and independent of grendel_qsr1's tables, so the
+// map and the descriptor cannot drift apart unnoticed.
+TEST(QuasarAttTtsim8x4Config, TilesAreTheSocDescriptors) {
+    using noc_att::Address;
+    using noc_att::WindowClass;
+    constexpr const noc_att::MapData& map = quasar_ttsim_8x4_att_config::MAP;
+    const tt::umd::SocArchDescriptor descriptor = quasar_32_arch_descriptor();
+
+    // functional_workers in row-major order are worker selectors 0, 1, ..., and lead the full-tile table.
+    std::vector<tt_xy_pair> workers = descriptor.get_tensix_cores();
+    std::sort(workers.begin(), workers.end(), [](const tt_xy_pair& a, const tt_xy_pair& b) {
+        return std::tie(a.y, a.x) < std::tie(b.y, b.x);
+    });
+    ASSERT_EQ(map.worker_endpoint_words.size(), workers.size());
+    ASSERT_GE(map.full_tile_endpoint_words.size(), workers.size());
+    for (std::uint32_t selector = 0; selector < workers.size(); ++selector) {
+        const std::uint32_t word = descriptor_endpoint_word(workers[selector]);
         EXPECT_EQ(map.worker_endpoint_words[selector], word) << "selector " << selector;
         EXPECT_EQ(map.full_tile_endpoint_words[selector], word) << "selector " << selector;
     }
-    // dispatch: 10-6, 10-1, 1-6 at full-tile selectors 56..58.
-    EXPECT_EQ(map.full_tile_endpoint_words[56], (6u << 6) | 10u);
-    EXPECT_EQ(map.full_tile_endpoint_words[57], (1u << 6) | 10u);
-    EXPECT_EQ(map.full_tile_endpoint_words[58], (6u << 6) | 1u);
-    // dram: 2-7, 4-0.
-    ASSERT_EQ(map.dram_endpoint_words.size(), 2u);
-    EXPECT_EQ(map.dram_endpoint_words[0], (7u << 6) | 2u);
-    EXPECT_EQ(map.dram_endpoint_words[1], (0u << 6) | 4u);
+
+    // dispatch: each engine is reached through the full-tile window, at the row that holds its tile.
+    const std::vector<tt_xy_pair>& engines = descriptor.get_dispatch_cores();
+    ASSERT_FALSE(engines.empty());
+    for (const tt_xy_pair& engine : engines) {
+        SCOPED_TRACE(engine.str());
+        const noc_att::ResolvedTile tile = noc_att::resolve(map, Address::dispatch(engine.x, engine.y, 0));
+        ASSERT_TRUE(tile.valid);
+        EXPECT_EQ(tile.window, WindowClass::FullTile);
+        ASSERT_LT(tile.selector, map.full_tile_endpoint_words.size());
+        EXPECT_EQ(map.full_tile_endpoint_words[tile.selector], descriptor_endpoint_word(engine));
+    }
+    // The rest of the full-tile table is the engines and QSR1 perimeter tiles the descriptor does not have.
+    std::uint32_t engine_rows = 0;
+    for (std::uint32_t selector = workers.size(); selector < map.full_tile_endpoint_words.size(); ++selector) {
+        const std::uint32_t word = map.full_tile_endpoint_words[selector];
+        const tt_xy_pair tile(word & 0x3f, word >> 6);
+        if (descriptor.get_cores().contains(tile)) {
+            EXPECT_TRUE(std::find(engines.begin(), engines.end(), tile) != engines.end())
+                << "full-tile selector " << selector << " is " << tile.str() << ", which is not a dispatch engine";
+            ++engine_rows;
+        }
+    }
+    EXPECT_EQ(engine_rows, engines.size());
+
+    // dram: channel c is DRAM selector c, and its row is the channel's tile.
+    const std::vector<std::vector<tt_xy_pair>>& dram = descriptor.get_dram_cores();
+    ASSERT_EQ(map.dram_selectors.size(), dram.size());
+    ASSERT_EQ(map.dram_endpoint_words.size(), dram.size());
+    for (std::uint32_t channel = 0; channel < dram.size(); ++channel) {
+        ASSERT_EQ(dram[channel].size(), 1u) << "channel " << channel;
+        EXPECT_EQ(map.dram_selectors[channel], channel);
+        EXPECT_EQ(map.dram_endpoint_words[channel], descriptor_endpoint_word(dram[channel][0]))
+            << "channel " << channel;
+    }
 }
 
 TEST(QuasarAttTtsim8x4Config, OperandsAreQsr1sAndTilesResolveInTheDescriptorsFrame) {
@@ -484,9 +545,12 @@ TEST(QuasarAttTtsim8x4Config, OperandsAreQsr1sAndTilesResolveInTheDescriptorsFra
     EXPECT_FALSE(Address::worker(2, 2, (1ull << 24) - 4).encode<quasar_ttsim_8x4_att_config::MAP>(8).has_value());
 
     // A tile finds itself from NOC_NODE_ID with no offset: (4,4) is worker 4-4 here, worker 2-2 under grendel_qsr1.
+    // Selector 0 is also what a failed lookup returns, so the window is checked with it.
     EXPECT_EQ(noc_att::resolve_current(map, 2, 2).selector, 0u);
+    EXPECT_EQ(noc_att::resolve_current(map, 2, 2).window, WindowClass::Worker);
     EXPECT_EQ(noc_att::resolve_current(map, 4, 4).selector, 18u);
     EXPECT_EQ(noc_att::resolve_current(grendel_qsr1_att_config::MAP, 4, 4).selector, 0u);
+    EXPECT_EQ(noc_att::resolve_current(grendel_qsr1_att_config::MAP, 4, 4).window, WindowClass::Worker);
     EXPECT_EQ(noc_att::resolve_current(map, 9, 5).selector, 31u);
     EXPECT_EQ(noc_att::resolve_current(map, 9, 5).window, WindowClass::Worker);
     EXPECT_EQ(noc_att::resolve_current(map, 10, 6).selector, 56u);
