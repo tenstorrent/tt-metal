@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <csignal>
 #include <cstdlib>
 #include <mutex>
@@ -17,7 +18,6 @@
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
 
-#include "rank_process.hpp"
 #include "tt_run/mpi_rank_control.hpp"
 #include "single_host_context.hpp"
 #if defined(OPEN_MPI)
@@ -63,16 +63,19 @@ bool use_mpi() {
 }
 #endif
 
+// STOP can arrive before MPI assigns this process a rank.
+std::atomic<int> world_rank_for_teardown{-1};
+
 }  // namespace
 
-std::atomic<int> rank_process::world_rank{-1};
+void rank_process::set_world_rank(Rank rank) { world_rank_for_teardown.store(*rank); }
 
 void rank_process::teardown(const std::string& reason) {
     static std::once_flag teardown_once;
     std::call_once(teardown_once, [&] {
         const auto failure = job_stop::rank_failure();
         const int code = failure ? failure->code : 128 + SIGTERM;
-        const int rank = world_rank.load();
+        const int rank = world_rank_for_teardown.load();
         const auto rank_label = rank < 0 ? std::string("initializing") : std::to_string(rank);
         const auto line = "[rank " + rank_label + "] teardown initiated: " + (failure ? failure->reason : reason) +
                           "; exiting with code " + std::to_string(code) + "\n";

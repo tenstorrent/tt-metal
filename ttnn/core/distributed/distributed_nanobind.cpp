@@ -34,6 +34,7 @@
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/mesh/mesh_device_view.hpp>
+#include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <tt-metalium/mesh/sub_device.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
 #include <tt-metalium/vocabulary/maybe_remote.hpp>
@@ -46,7 +47,6 @@
 #include "ttnn/distributed/types.hpp"
 #include "ttnn/distributed/tensor_topology.hpp"
 #include "distribution_mode.hpp"
-#include "rank_process.hpp"
 #include "tt_run/mpi_rank_control.hpp"
 
 #include "ttnn/tensor/types.hpp"

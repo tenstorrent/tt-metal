@@ -338,7 +338,6 @@ if(WITH_PYTHON_BINDINGS)
         ttnn
         PRIVATE
             ${Metalium_SOURCE_DIR}/tools/scaleout
-            ${Metalium_SOURCE_DIR}/tt_metal/distributed/multihost
         PUBLIC
             "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>"
             "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/cpp>"

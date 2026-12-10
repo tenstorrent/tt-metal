@@ -313,4 +313,12 @@ protected:
     virtual bool is_runtime_initialized() const { return true; }
 };
 
+// Internal hooks shared by the MPI context and the TTNN bindings. These act on the whole rank process.
+namespace rank_process {
+void install_termination_handler();
+void set_world_rank(Rank rank);  // Cache MPI_COMM_WORLD rank for diagnostics during shutdown.
+// Log the first failure or STOP and exit this process immediately, without stack unwinding.
+[[noreturn]] void teardown(const std::string& reason);
+}  // namespace rank_process
+
 }  // namespace tt::tt_metal::distributed::multihost
