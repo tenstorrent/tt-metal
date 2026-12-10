@@ -54,6 +54,10 @@ fixed inside a `PerfConfig` call: read the code for those (`perf-test`,
   catalog entry in `helpers/perf/test_schemas.py` and its `test_name_aliases`
   in step, and the sibling `test_<op>_quasar.py` must have the same stem,
   because the schema gate derives columns through it.
+  A functional-only Quasar module is renamed the same way
+  (`test_eltwise_sub_bcast_col_custom_quasar.py` became
+  `test_eltwise_bcast_col_custom_quasar.py`); with no perf module it has no
+  catalog entry to update.
 - `CROSS_ARCH_FUNCTION_EXCEPTIONS` pairs a function that lives in a different
   module on the other side. Use it only for that. Two modules of one op whose
   stems differ (`pack_dest_bank` against `pack_l1_acc`) are a naming bug: rename

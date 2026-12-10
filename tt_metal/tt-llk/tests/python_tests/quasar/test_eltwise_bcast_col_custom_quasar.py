@@ -127,7 +127,7 @@ def _fitting_ct_dims(
         ]
     ),
 )
-def test_eltwise_sub_bcast_col_custom_quasar(
+def test_eltwise_bcast_col_custom_quasar(
     formats,
     dest_acc,
     dest_sync,
