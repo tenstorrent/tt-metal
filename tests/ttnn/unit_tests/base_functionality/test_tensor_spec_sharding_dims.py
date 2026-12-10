@@ -21,16 +21,19 @@ def test_sharding_dims_reject_out_of_range_negative_dim(method, expect_error):
     # write the padding and leave the dimension untouched instead of raising.
     spec = _rank2_spec()
 
-    with expect_error(RuntimeError, "out of range for a tensor of rank 2"):
+    with expect_error(RuntimeError, "Index -3 is out of range for a shape of rank 2"):
         getattr(spec, method)([-3], _two_core_grid())
 
 
-@pytest.mark.parametrize("method", ["sharded_across_dims", "sharded_across_dims_except"])
-def test_sharding_dims_valid_negative_dim_control(method):
+@pytest.mark.parametrize(
+    "method, shard_shape",
+    [("sharded_across_dims", ttnn.Shape([32, 64])), ("sharded_across_dims_except", ttnn.Shape([64, 32]))],
+)
+def test_sharding_dims_valid_negative_dim_control(method, shard_shape):
     spec = _rank2_spec()
 
     sharded = getattr(spec, method)([-2], _two_core_grid())
 
     assert sharded.memory_config.is_sharded()
-    assert sharded.memory_config.nd_shard_spec is not None
+    assert sharded.memory_config.nd_shard_spec.shard_shape == shard_shape
     assert sharded.shape == spec.shape
