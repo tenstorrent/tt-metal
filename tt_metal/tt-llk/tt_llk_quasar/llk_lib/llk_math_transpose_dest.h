@@ -260,8 +260,8 @@ inline void _llk_math_transpose_dest_(const std::uint32_t tile_idx)
     {
         if (transpose_dest_issue_from_risc)
         {
-            // Same transposes as the 8-row MOP, in the old order (F0, F1/F2 swap via replay, F3 as F0): the 8-row {F0,F3} then {F1,F2} layout
-            // does not fit one REPLAY here; then clear SrcB valid.
+            // Same transposes as the 8-row MOP, issued as F0, F1/F2 swap via replay, F3 as F0: the 8-row {F0,F3} then {F1,F2}
+            // layout does not fit one REPLAY here; then clear SrcB valid.
             for (std::uint32_t face = 0; face < 2; face++)
             {
                 _llk_math_transpose_dest_emit_face_read_<true>(0, 0);
