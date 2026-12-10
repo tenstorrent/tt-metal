@@ -417,7 +417,7 @@ ELTWISE_BINARY_LOFI_HIFI4 = [MathFidelity.LoFi, MathFidelity.HiFi4]
     math_fidelity=lambda formats, mathop: [
         fidelity
         for fidelity in get_valid_math_fidelities(formats, mathop)
-        if fidelity in ELTWISE_BINARY_LOFI_HIFI4
+        if fidelity in ELTWISE_BINARY_LOFI_HIFI4 or mathop == MathOperation.Elwmul
     ],
     dest_sync=lambda: quasar_dest_sync_modes(),
     dest_acc=eltwise_binary_dest_acc,
