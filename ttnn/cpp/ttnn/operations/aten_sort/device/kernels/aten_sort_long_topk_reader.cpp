@@ -358,7 +358,8 @@ void kernel_main() {
     const uint32_t line_stride = get_common_arg_val<uint32_t>(aten_sort_args::topk_reader_common::LINE_STRIDE);
     const uint32_t t0 = get_arg_val<uint32_t>(rt::T0);
     const uint32_t t1 = get_arg_val<uint32_t>(rt::T1);
-    const uint32_t coord_xy = get_arg_val<uint32_t>(rt::COORD_XY);  // NoC x | y << 16 of the collector (rank 0)
+    // NoC x | y << 16 of the group's collector (rank 0): the group's word, first_line its index
+    const uint32_t coord_xy = get_common_arg_val<uint32_t>(aten_sort_args::topk_reader_common::COORDS + first_line);
 
     const auto x_acc = TensorAccessor(x_args, x_addr, X_TILE_BYTES);
     Noc noc;

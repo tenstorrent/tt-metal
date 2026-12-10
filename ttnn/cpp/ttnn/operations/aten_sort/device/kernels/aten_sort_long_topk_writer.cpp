@@ -73,8 +73,6 @@ constexpr uint32_t OUT_RANKS = OUT_LINE_TILES * TILE_DIM;  // the output row inc
 constexpr uint32_t LAST_TILE_ROW_ROWS = MATRIX_ROWS - TILE_DIM * (MATRIX_TILE_ROWS - 1);
 constexpr uint32_t SLOT_BYTES = 2 * RUN_STRIDE * sizeof(uint32_t);
 constexpr uint32_t SLAB_SOURCE_TILES = 2 * TILE_DIM;  // source tiles (dense rows) per slab (the reader's)
-constexpr uint32_t PEERS_ARG =
-    aten_sort_args::topk_writer_rt::PEERS;  // GROUP_SIZE runtime args: NoC x | y << 16 of the group's cores
 constexpr bool PATCH_NANS = aten_sort::patches_nans(VALUE_KIND);
 constexpr bool INT_KEYS = VALUE_KIND == aten_sort::KIND_INT32;
 constexpr uint32_t VALUE_BYTES = aten_sort::value_bytes(VALUE_KIND);  // x's and the values' element bytes
@@ -136,6 +134,8 @@ void kernel_main() {
     const uint32_t zero_end = get_arg_val<uint32_t>(rt::ZERO_END);
     const uint32_t t0 = get_arg_val<uint32_t>(rt::T0);  // this core's slice of source tiles (split reads)
     const uint32_t t1 = get_arg_val<uint32_t>(rt::T1);
+    // GROUP_SIZE common words: NoC x | y << 16 of the group's workers (the group's row, first_line its index)
+    const uint32_t peers_arg = common::PEERS + first_line * GROUP_SIZE;
 
     const auto values_acc = TensorAccessor(values_args, values_addr, VALUE_TILE_BYTES);
     const auto indices_acc = TensorAccessor(indices_args, indices_addr, TILE_BYTES);
@@ -191,7 +191,7 @@ void kernel_main() {
     aten_sort::NanPatcher<decltype(x_acc), NAN_FETCH_SLOTS> patcher{x_acc, nan_base};
     auto free_slots = [&]() {
         for (uint32_t c = 0; c < GROUP_SIZE; ++c) {
-            const uint32_t xy = get_arg_val<uint32_t>(PEERS_ARG + c);
+            const uint32_t xy = get_common_arg_val<uint32_t>(peers_arg + c);
             freed.up(noc, xy & 0xFFFF, xy >> 16, 1);
         }
     };

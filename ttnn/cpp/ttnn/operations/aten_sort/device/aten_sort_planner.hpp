@@ -16,28 +16,52 @@
 // split_work_to_cores row-wise for the short ones, as the Python).
 namespace ttnn::operations::aten_sort::plan {
 
-// ---- knobs (single source; values of the Python module) ----
+// ---- knobs (single source; values, units and reasons of the Python module) ----
+// The topk network's slab: 2 key tiles (+ 2 position tiles) per DEST residency. A mechanism cap
+// (ckernel_sfpu_topk.h dst_indices_offset), not a tunable; every CB capacity and push / pop quantum derives from it.
 constexpr uint32_t SLAB_TILES = 2;
+// Bytes of the resident work area (keys + positions) per core; bounds the short-line length (block_tile_rows).
 constexpr uint32_t WORK_L1_BUDGET_BYTES = 512 * 1024;
+// cb_x_tiles depth, in slabs (double buffering: slab s + 1 is read while slab s sorts).
 constexpr uint32_t IN_DEPTH_SLABS = 2;
+// cb_values_out / cb_indices_out depth, in slabs (double buffering).
 constexpr uint32_t OUT_DEPTH_SLABS = 2;
+// Outstanding 64-B x face-row reads per barrier (nan_patch).
 constexpr uint32_t NAN_FETCH_SLOTS = 16;
+// One face row of a 32-bit tile (the DRAM read alignment).
 constexpr uint32_t NAN_FETCH_ROW_BYTES = 64;
+// The position word's bound: (tie bit 30) | (2 pos + 1) stays below SENT_POS (aten_sort_common.h).
 constexpr uint32_t MAX_LINE_POSITIONS = 1u << 29;
+// topk_select mechanism caps, not tunables: the in-register network keeps one run of 8 (two SFPU vectors of 4 rows);
+// a chunk's tiles sit in DEST tiles 0..3 below the running top 8.
 constexpr uint32_t SELECT_RUN = 8;
 constexpr uint32_t SELECT_CHUNK_TILES = 4;
+// topk_select's cb_x_tiles depth, in chunks (the reader fills chunk c + 1 while compute selects c).
 constexpr uint32_t IN_DEPTH_CHUNKS = 2;
+// Lines of more tiles than a short resident line (row_length "long") split over cores.
 constexpr uint32_t LONG_PATH_MIN_LINE_TILES = 65;
+// long_line_sort: source tiles per core's slice (fewer when the grid runs out): under 2/3 of the minimum dense block,
+// so a bucket (about one slice plus its granule neighbours) still sorts as a 2-tile block.
 constexpr uint32_t LONG_SLICE_TILES = 40;
+// Regular samples per core: >= 32 keeps every bucket >= 32 elements (one left neighbour per lead).
 constexpr uint32_t LONG_SAMPLES = 32;
+// Cap of the samples per core that fill the sample block (more samples shrink the bucket spread).
 constexpr uint32_t LONG_SAMPLES_MAX = 64;
+// Words per 16-B NoC granule: a pulled piece lands congruent to its source mod 4 words.
 constexpr uint32_t LONG_GRANULE = 4;
+// Bytes of circular buffers per core the long path may take (refused with ValueError instead of an allocation
+// failure).
 constexpr uint32_t LONG_L1_BUDGET_BYTES = 1024 * 1024;
+// long_line_topk: source tiles per core's slice, one dense slab (fuller slices cut the collector's runs).
 constexpr uint32_t LONG_TOPK_SLICE_TILES = 64;
+// long_line_topk's cb_run_* depth, in slabs (compute sorts slab s + 1 while the reader selects s).
 constexpr uint32_t RUN_DEPTH_SLABS = 2;
+// long_merge_split: tiles per core at most (L1: work area + the partner's landed range, keys + positions =
+// 4 x 32 x 4 KiB = 512 KiB).
 constexpr uint32_t SPLIT_MAX_TILES = 32;
+// across_tiles: the position field above a NaN's 24-bit payload holds 6 bits (aten_sort_common.h ACROSS_MAX_LINE).
 constexpr uint32_t ACROSS_MAX_LINE = 64;
-constexpr uint32_t CTRL_PAGE_BYTES = 64;
+constexpr uint32_t CTRL_PAGE_BYTES = 64;  // one control page (a few words, a 64-B L1 slot)
 // The Python's LONG_SORT_SPLIT_READS / LONG_SORT_WRITER_ASSIST / LONG_TOPK_SPLIT_READS are always true and
 // LONG_SORT_READER_INDEX_ROWS always false: collapsed to those values (the kernels still take the flags).
 
@@ -150,8 +174,8 @@ struct Plan {
 };
 
 // The memoized solve. Throws std::invalid_argument where the Python raised ValueError (a long line that does not
-// fit split_geometry's L1 or the long path's LONG_L1_BUDGET_BYTES), TT_FATAL where it asserted. The reference stays
-// valid for the process's life.
+// fit split_geometry's L1; the long path's LONG_L1_BUDGET_BYTES is checked by the factory against the program's own
+// circular buffers), TT_FATAL where it asserted. The reference stays valid for the process's life.
 const Plan& solve_plan(const PlanInputs& inputs);
 
 }  // namespace ttnn::operations::aten_sort::plan

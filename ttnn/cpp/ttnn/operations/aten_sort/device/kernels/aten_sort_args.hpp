@@ -59,25 +59,6 @@ namespace kernel {
 enum : uint32_t { READER, WRITER, COMPUTE, COUNT };
 }  // namespace kernel
 
-// Defines the host emits by name.
-namespace define {
-constexpr const char* FACE_SPLIT = "FACE_SPLIT";
-constexpr const char* FS_PERIOD = "FS_PERIOD";
-constexpr const char* FS_LAST_VALID = "FS_LAST_VALID";
-constexpr const char* FS_DOWN = "FS_DOWN";
-constexpr const char* LS_CB_LIN = "LS_CB_LIN";
-constexpr const char* LS_CHECKIN_OFF = "LS_CHECKIN_OFF";
-constexpr const char* LS_SEM_PULLED = "LS_SEM_PULLED";
-constexpr const char* DENSE_ROW = "DENSE_ROW";  // compute and (new) long writer on dense_row programs
-constexpr const char* TK_WALK = "TK_WALK";
-constexpr const char* TK_COLLECTOR_CORE = "TK_COLLECTOR_CORE";
-constexpr const char* TK_CO_OFF = "TK_CO_OFF";
-}  // namespace define
-
-constexpr uint32_t DIM_LAST = 0;
-constexpr uint32_t DIM_DOWN = 1;
-constexpr uint32_t DIM_ACROSS = 2;
-
 // ===================== aten_sort_reader.cpp (short regimes, long_merge_split) =====================
 namespace reader_ct {
 enum : uint32_t {
@@ -269,10 +250,12 @@ enum : uint32_t {
 };
 }  // namespace long_reader_ct
 namespace long_reader_rt {
-enum : uint32_t { RANK, ROUNDS, FIRST_LINE, T0, T1, ZERO_BEGIN, ZERO_END, PEERS /* group NoC xy words */ };
+enum : uint32_t { RANK, ROUNDS, FIRST_LINE, T0, T1, ZERO_BEGIN, ZERO_END, COUNT };  // then the multicast helper's
 }  // namespace long_reader_rt
+// PEERS: one row of GROUP_SIZE NoC x | y << 16 words per group (the same on every core of the group), group g's at
+// PEERS + g * GROUP_SIZE (g = the core's FIRST_LINE); [0] = the group's coordinator.
 namespace long_reader_common {
-enum : uint32_t { X_ADDR, LINE_STRIDE, VALUES_ADDR, INDICES_ADDR, COUNT };
+enum : uint32_t { X_ADDR, LINE_STRIDE, VALUES_ADDR, INDICES_ADDR, PEERS };
 }  // namespace long_reader_common
 
 // ===================== aten_sort_long_writer.cpp (long_line_sort, dense_row) =====================
@@ -384,10 +367,12 @@ enum : uint32_t {
 };
 }  // namespace topk_reader_ct
 namespace topk_reader_rt {
-enum : uint32_t { RANK, ROUNDS, FIRST_LINE, T0, T1, COORD_XY, COUNT };
+enum : uint32_t { RANK, ROUNDS, FIRST_LINE, T0, T1, COUNT };
 }  // namespace topk_reader_rt
+// COORDS: one NoC x | y << 16 word per group, its collector's (rank 0), group g's at COORDS + g (g = the core's
+// FIRST_LINE).
 namespace topk_reader_common {
-enum : uint32_t { X_ADDR, LINE_STRIDE, COUNT };
+enum : uint32_t { X_ADDR, LINE_STRIDE, COORDS };
 }  // namespace topk_reader_common
 
 // ===================== aten_sort_long_topk_writer.cpp =====================
@@ -418,10 +403,12 @@ enum : uint32_t {
 };
 }  // namespace topk_writer_ct
 namespace topk_writer_rt {
-enum : uint32_t { RANK, ROUNDS, FIRST_LINE, ZERO_BEGIN, ZERO_END, T0, T1, PEERS /* workers' NoC xy words */ };
+enum : uint32_t { RANK, ROUNDS, FIRST_LINE, ZERO_BEGIN, ZERO_END, T0, T1, COUNT };
 }  // namespace topk_writer_rt
+// PEERS: one row of GROUP_SIZE NoC x | y << 16 words per group (its workers, the same on every core of the group),
+// group g's at PEERS + g * GROUP_SIZE (g = the core's FIRST_LINE).
 namespace topk_writer_common {
-enum : uint32_t { VALUES_ADDR, INDICES_ADDR, X_ADDR, LINE_STRIDE, COUNT };
+enum : uint32_t { VALUES_ADDR, INDICES_ADDR, X_ADDR, LINE_STRIDE, PEERS };
 }  // namespace topk_writer_common
 
 }  // namespace aten_sort_args

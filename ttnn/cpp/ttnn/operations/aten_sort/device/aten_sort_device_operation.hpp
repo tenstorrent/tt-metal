@@ -14,8 +14,8 @@
 
 namespace ttnn::operations::aten_sort {
 
-// The public entry checks the support contract before launch. Every attribute is structural, so the default
-// program hash (attributes + tensor specs) is the key; a hit re-checks only the preallocated outputs.
+// The public entry checks the support contract before launch. Every attribute is structural; the key is the
+// attributes and x's spec (compute_program_hash), and a hit re-checks only the preallocated outputs.
 struct AtenSortDeviceOperation {
     using operation_attributes_t = AtenSortParams;
     using tensor_args_t = AtenSortInputs;
@@ -26,6 +26,7 @@ struct AtenSortDeviceOperation {
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
     static void validate_on_program_cache_hit(const operation_attributes_t&, const tensor_args_t&);
+    static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t&, const tensor_args_t&);
     static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t&);
     static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t&);
 };
