@@ -323,6 +323,24 @@ void HostRdmaService::log_test_service_counters() const {
     for (uint32_t i = 0; i < 8; i++) {
         w[i] = read_word(pad + i * sizeof(uint32_t));
     }
+    if (const char* icount = std::getenv("TT_FDP_TEST_SERVICE_ICOUNT"); icount != nullptr && icount[0] != '\0') {
+        const uint32_t staging = read_word(layout_addr_ + offsetof(sabi::Header, staging_addr));
+        static constexpr const char* kSteps[] = {
+            "pass", "retire", "fill", "req", "header", "read", "send", "slot", "write", "cal"};
+        std::string line = fmt::format(
+            "TESTICOUNT chip={} kind={} packets={}",
+            chip_,
+            read_word(staging) & 0xFF,
+            read_word(staging + sizeof(uint32_t)));
+        for (uint32_t i = 0; i < std::size(kSteps); i++) {
+            line += fmt::format(
+                " {}={}/{}",
+                kSteps[i],
+                read_word(staging + (2 + 2 * i) * sizeof(uint32_t)),
+                read_word(staging + (3 + 2 * i) * sizeof(uint32_t)));
+        }
+        log_info(tt::LogFabric, "{}", line);
+    }
     if (const char* pmc = std::getenv("TT_FDP_TEST_SERVICE_PMC"); pmc != nullptr && pmc[0] != '\0') {
         log_info(
             tt::LogFabric,
@@ -592,6 +610,9 @@ std::map<std::string, std::string> service_kernel_extra_defines() {
         defines["TEST_SERVICE_PMC_EV3"] = std::to_string(std::stoul(sel.substr(0, comma), nullptr, 0));
         defines["TEST_SERVICE_PMC_EV4"] =
             comma == std::string::npos ? "0" : std::to_string(std::stoul(sel.substr(comma + 1), nullptr, 0));
+    }
+    if (const char* icount = std::getenv("TT_FDP_TEST_SERVICE_ICOUNT"); icount != nullptr && icount[0] != '\0') {
+        defines["TEST_SERVICE_ICOUNT"] = std::string(1, icount[0]);
     }
     if (const char* group = std::getenv("TT_FDP_TEST_SERVICE_GROUP"); group != nullptr && group[0] != '\0') {
         defines["TEST_SERVICE_GROUP"] = std::to_string(std::stoul(group));

@@ -77,6 +77,12 @@ namespace abi = tt::tt_fabric::host_rdma::service_abi;
 // TEST_SERVICE_PMC_EV3 / _EV4 (Blackhole mhpmevent selects, tt-llk riscv_pmc_blackhole.h; either non-zero turns the
 // window on): mcycle, minstret and the two event counters from packet PMC_FIRST to packet PMC_LAST started, written at
 // exit in place of the usual counters (packets, cycles, instructions, event 3, event 4). Two compares per packet.
+// TEST_SERVICE_ICOUNT (default 0): per-step counters in the batched loop, read around each step: 1 instructions
+// retired (minstret, exact but for the reads themselves: see the S_CAL step), 2 cycles (mcycle; the reads serialize).
+// Written at exit to the start of the staging area: magic, packets, then each step's total and calls.
+#ifndef TEST_SERVICE_ICOUNT
+#define TEST_SERVICE_ICOUNT 0
+#endif
 #ifndef TEST_SERVICE_GROUP
 #define TEST_SERVICE_GROUP 2
 #endif
@@ -254,6 +260,32 @@ FORCE_INLINE void pmc_snapshot(uint32_t* out) {
     out[3] = read_pmc_csr<0xB04>();  // mhpmcounter4
 }
 
+// Per-step counters (TEST_SERVICE_ICOUNT).
+constexpr uint32_t ICOUNT = TEST_SERVICE_ICOUNT;
+enum Step : uint32_t { S_PASS, S_RETIRE, S_FILL, S_REQ, S_HEADER, S_READ, S_SEND, S_SLOT, S_WRITE, S_CAL, NUM_STEPS };
+uint32_t step_total[NUM_STEPS];
+uint32_t step_calls[NUM_STEPS];
+FORCE_INLINE uint32_t step_counter_now() {
+    if constexpr (ICOUNT == 1) {
+        return read_pmc_csr<0xB02>();  // minstret
+    } else if constexpr (ICOUNT == 2) {
+        return read_pmc_csr<0xB00>();  // mcycle
+    } else {
+        return 0;
+    }
+}
+struct StepScope {
+    Step step;
+    uint32_t start;
+    FORCE_INLINE explicit StepScope(Step s) : step(s), start(step_counter_now()) {}
+    FORCE_INLINE ~StepScope() {
+        if constexpr (ICOUNT != 0) {
+            step_total[step] += step_counter_now() - start;
+            step_calls[step]++;
+        }
+    }
+};
+
 FORCE_INLINE uint32_t trid_of(uint32_t index) { return index + 1; }
 // Local layout fields: each staging slot's address, read once at start.
 uint32_t staging_addr_local[abi::WINDOW];
@@ -389,6 +421,7 @@ FORCE_INLINE bool flush_for(const abi::Request& r) {
 }
 
 FORCE_INLINE void form_header(uint32_t index, const ChannelState& s, uint32_t payload, bool last) {
+    StepScope scope(S_HEADER);
     auto* hdr = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(staging_of(index));
     if (!slot_route_valid[index] || !(slot_route[index] == s.key)) {
         set_route(hdr, s.req);
@@ -536,6 +569,7 @@ void send_packets_whose_reads_landed() {
 
 // The next request of channel c into s.req. False when the channel has none.
 FORCE_INLINE bool load_next_request(uint32_t c, ChannelState& s) {
+    StepScope scope(S_REQ);
     if (s.loaded == s.produced_seen) {
         s.produced_seen = channels[c].produced;
         if (s.loaded == s.produced_seen) {
@@ -741,6 +775,7 @@ FORCE_INLINE uint32_t next_group(uint32_t g) { return g + 1 == NUM_GROUPS ? 0 : 
 
 // Fills group g from the next channel with work: headers, then reads (DATA). False when no channel has work.
 bool fill_group_from_next_channel(uint32_t g) {
+    StepScope scope(S_FILL);
     for (uint32_t tried = 0; tried < num_active; tried++) {
         const uint32_t c = active[next_active];
         next_active = next_active + 1 == num_active ? 0 : next_active + 1;
@@ -771,6 +806,7 @@ bool fill_group_from_next_channel(uint32_t g) {
             const bool last = payload == remaining;
             form_header(index, s, payload, last);
             if constexpr (MODE == MODE_DATA) {
+                StepScope read_scope(S_READ);
                 noc_async_read_one_packet(
                     get_noc_addr(s.req.src.x, s.req.src.y, s.req.src.addr + s.bytes_packetized),
                     staging_of(index) + HEADER_BYTES,
@@ -802,13 +838,18 @@ FORCE_INLINE bool group_reads_landed(uint32_t g) {
 }
 
 void send_group_packets(uint32_t g) {
+    StepScope scope(S_SEND);
     Group& grp = groups[g];
     ChannelState& s = state(grp.channel);
     use_stateful_cmd_bufs(grp.channel);
     for (uint32_t i = 0; i < grp.count; i++) {
         const uint32_t index = g * GROUP_SLOTS + i;
-        while (!take_router_slot(s)) {
+        {
+            StepScope slot_scope(S_SLOT);
+            while (!take_router_slot(s)) {
+            }
         }
+        StepScope write_scope(S_WRITE);
         s.conn.send_current_slot_stateful_non_blocking_from_address_with_trid(
             staging_of(index), window[index].header_and_payload_bytes, write_trid_of_group(g), noc_index);
     }
@@ -826,15 +867,18 @@ FORCE_INLINE bool group_writes_done(uint32_t g) {
 
 void batched_pass() {
     // Retire written groups, oldest first: their staging slots are free and their requests done.
-    while (groups[retire_group].state == GROUP_WRITING && group_writes_done(retire_group)) {
-        Group& grp = groups[retire_group];
-        ChannelState& s = state(grp.channel);
-        s.consumed += grp.requests_done;
-        channels[grp.channel].consumed = s.consumed;
-        retired_total += grp.count;
-        last_retire = get_timestamp_32b();
-        grp.state = GROUP_FREE;
-        retire_group = next_group(retire_group);
+    {
+        StepScope retire_scope(S_RETIRE);
+        while (groups[retire_group].state == GROUP_WRITING && group_writes_done(retire_group)) {
+            Group& grp = groups[retire_group];
+            ChannelState& s = state(grp.channel);
+            s.consumed += grp.requests_done;
+            channels[grp.channel].consumed = s.consumed;
+            retired_total += grp.count;
+            last_retire = get_timestamp_32b();
+            grp.state = GROUP_FREE;
+            retire_group = next_group(retire_group);
+        }
     }
     // Send the oldest group whose reads landed.
     if (groups[send_group].state == GROUP_READING && group_reads_landed(send_group)) {
@@ -953,6 +997,10 @@ void kernel_main() {
         }
         const uint32_t t2 = prof_now();
         if constexpr (MODE != MODE_REPLAY && BATCH_LOOP) {
+            {
+                StepScope calibration(S_CAL);  // an empty step: the counter reads' own cost
+            }
+            StepScope pass_scope(S_PASS);
             batched_pass();
         } else {
             start_packets_round_robin();
@@ -1010,6 +1058,15 @@ void kernel_main() {
         header->pad[5] = route_writes;
         header->pad[6] = starve_cycles;
         header->pad[7] = window_fulls;
+    }
+    if constexpr (ICOUNT != 0) {
+        auto* out = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(header->staging_addr);
+        out[0] = 0x1C0F0000 | ICOUNT;
+        out[1] = packets_started;
+        for (uint32_t i = 0; i < NUM_STEPS; i++) {
+            out[2 + 2 * i] = step_total[i];
+            out[3 + 2 * i] = step_calls[i];
+        }
     }
     asm volatile("fence" ::: "memory");
     header->pad[8] = 1;
