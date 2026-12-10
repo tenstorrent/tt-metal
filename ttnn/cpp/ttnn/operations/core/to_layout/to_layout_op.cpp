@@ -140,35 +140,12 @@ Tensor to_layout_impl(
         const bool float_dtype =
             tensor.dtype() == ttnn::DataType::BFLOAT16 || tensor.dtype() == ttnn::DataType::FLOAT32;
         const auto rank = tensor.logical_shape().rank();
-        if (runtime_shapes && float_dtype && !tensor.is_sharded() && !output_memory_config.is_sharded() &&
-            output_memory_config.buffer_type() == tt::tt_metal::BufferType::DRAM &&
-            tensor.tensor_spec().tile() == tt::tt_metal::Tile() && rank >= 2 && rank <= 4) {
-            if (layout == ttnn::ROW_MAJOR_LAYOUT) {
-                TT_FATAL(is_allowed_row_major_dtype(tensor_arg.dtype(), dtype), "{}", kRowMajorDtypeErrorMessage);
-                Shape output_tensor_end(ttsl::SmallVector<uint32_t>(rank, 0));
-                for (int index = 0; index < static_cast<int>(rank); ++index) {
-                    output_tensor_end[index] = tensor.logical_shape()[index] - 1;
-                }
-                return ttnn::untilize_with_unpadding(
-                    tensor,
-                    output_tensor_end,
-                    output_memory_config,
-                    use_multicore_untilize,
-                    sub_core_grids,
-                    /*runtime_shapes=*/true);
-            }
-            return ttnn::tilize_with_val_padding(
-                tensor,
-                Shape(padded_output_shape),
-                PadValue(pad_value),
-                output_memory_config,
-                dtype,
-                use_multicore_tilize,
-                sub_core_grids,
-                /*runtime_shapes=*/true);
-        }
+        const bool shape_free = runtime_shapes && float_dtype && !tensor.is_sharded() &&
+                                !output_memory_config.is_sharded() &&
+                                output_memory_config.buffer_type() == tt::tt_metal::BufferType::DRAM &&
+                                tensor.tensor_spec().tile() == tt::tt_metal::Tile() && rank >= 2 && rank <= 4;
 
-        if (not requires_padding_change(tensor, layout)) {
+        if (!shape_free && not requires_padding_change(tensor, layout)) {
             if (layout == ttnn::ROW_MAJOR_LAYOUT) {
                 TT_FATAL(is_allowed_row_major_dtype(tensor_arg.dtype(), dtype), "{}", kRowMajorDtypeErrorMessage);
                 return ttnn::untilize(tensor, output_memory_config, use_multicore_untilize, sub_core_grids);
@@ -221,7 +198,7 @@ Tensor to_layout_impl(
                 output_tensor_end[index] = tensor.logical_shape()[index] - 1;
             }
             return ttnn::untilize_with_unpadding(
-                tensor, output_tensor_end, output_memory_config, use_multicore_untilize, sub_core_grids);
+                tensor, output_tensor_end, output_memory_config, use_multicore_untilize, sub_core_grids, shape_free);
         }
         if (layout == ttnn::TILE_LAYOUT) {
             if (tensor.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED) {
@@ -268,7 +245,8 @@ Tensor to_layout_impl(
                     output_memory_config,
                     dtype,
                     use_multicore_tilize,
-                    sub_core_grids);
+                    sub_core_grids,
+                    shape_free);
             }
             if (original_rank < 2) {
                 return ttnn::reshape(
