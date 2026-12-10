@@ -304,15 +304,24 @@ static std::uint8_t unpack_num_faces_c_dim[1];
 // Per-tile route, or with COPY_BLOCK the production llk_math_eltwise_unary_datacopy_block_route.
 __attribute__((always_inline)) inline void datacopy_tiles(RUNTIME_PARAMETERS params, const std::uint32_t dst_index, const std::uint32_t ntiles)
 {
+#if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
+    const FormatConfig& formats = params.formats;
+#endif
+#ifndef SPEED_OF_LIGHT
+    const std::uint32_t num_faces         = params.num_faces;
+    const std::uint32_t TEST_FACE_R_DIM   = params.TEST_FACE_R_DIM;
+    const std::uint32_t num_faces_r_dim_A = params.num_faces_r_dim_A;
+    const std::uint32_t num_faces_c_dim_A = params.num_faces_c_dim_A;
+#endif
     if constexpr (COPY_BLOCK)
     {
-        unpack_src_format[0]      = params.formats.math;
-        unpack_dst_format[0]      = params.formats.math;
-        unpack_tile_num_faces[0]  = params.num_faces;
-        unpack_tile_face_r_dim[0] = params.TEST_FACE_R_DIM;
+        unpack_src_format[0]      = formats.math;
+        unpack_dst_format[0]      = formats.math;
+        unpack_tile_num_faces[0]  = num_faces;
+        unpack_tile_face_r_dim[0] = TEST_FACE_R_DIM;
         unpack_narrow_tile[0]     = 0;
-        unpack_num_faces_r_dim[0] = params.num_faces_r_dim_A;
-        unpack_num_faces_c_dim[0] = params.num_faces_c_dim_A;
+        unpack_num_faces_r_dim[0] = num_faces_r_dim_A;
+        unpack_num_faces_c_dim[0] = num_faces_c_dim_A;
         llk_math_eltwise_unary_datacopy_block_route<DATA_COPY_TYPE, is_fp32_dest_acc_en>(dst_index, ntiles, 0);
     }
     else
