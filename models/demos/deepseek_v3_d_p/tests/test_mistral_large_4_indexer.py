@@ -236,7 +236,7 @@ def _check_chunk(case, label, positions, k, device_topk, device_logits, expected
     failures = list(scores.failures)
     if not recall >= RECALL_GATE[case]:
         failures.append(f"{_GATE_MESSAGE} top-k recall {recall:.4f} < {RECALL_GATE[case]}")
-    assert not failures, "; ".join(failures) + f" ({label})"
+    assert not failures, "; ".join(failures) + f" (score gain {scores.gain:.5f}; {label})"
 
 
 def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_path=None):

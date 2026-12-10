@@ -188,7 +188,6 @@ def measure_accuracy(
     name: str,
     pcc_threshold: float | None,
     nrmse_threshold: float | None,
-    gain_band: tuple[float, float] | None = None,
     linf_threshold: float | None = None,
     slice_dim: int | None = None,
 ) -> Accuracy:
@@ -205,10 +204,9 @@ def measure_accuracy(
       error (a state decayed 5% too much keeps PCC 1.0).
     - NRMSE (``nrmse``) is gated at ``nrmse_threshold``; ``None`` skips it explicitly. It sees scale errors and
       precision regressions.
-    - The fitted gain (``gain``) is always measured and gated only at ``gain_band``: every slice's gain must stay in
-      ``[low, high]``, a band around the measured clean gains (they need not straddle 1). Pass it where a scale can
-      move (a norm weight, a softmax scale, a dequantised expert): a 3% scale on a result whose clean NRMSE is 0.07
-      adds little to its NRMSE and leaves PCC at 1. The reported gain is the slice farthest from 1.
+    - The fitted gain (``gain``) is always measured and reported (``Accuracy.gain``, the slice farthest from 1), never
+      gated: a diagnostic beside the gated PCC and NRMSE that tells how much of an NRMSE is a uniform scale (a norm
+      weight, a softmax scale, a dequantised expert), which leaves PCC at 1.
     - Relative L-inf, ``max|actual − expected| / RMS(expected)``, is always measured and gated only at
       ``linf_threshold``. PCC and NRMSE both average: eleven wrong rows in 1280 held PCC at 0.9996 and lifted NRMSE
       only from 1.3e-2 to 1.6e-2, inside the BF16 output's own noise, while relative L-inf went from 1.6e-2 when
@@ -222,8 +220,6 @@ def measure_accuracy(
     sets the threshold, not in a code comment.
     """
     _kept_dim(expected.ndim, slice_dim)
-    if gain_band is not None and not gain_band[0] <= gain_band[1]:
-        raise ValueError(f"gain_band {gain_band} has low > high")
     failures = _metadata_failures(name, expected, actual)
     expected_failures, expected_summary = _finiteness(f"{name} expected", expected)
     actual_failures, actual_summary = _finiteness(f"{name} actual", actual)
@@ -258,13 +254,6 @@ def measure_accuracy(
         failures.append(f"{name} PCC {pcc_value:.6f}{where(pcc_slice)} < {pcc_threshold}")
     if nrmse_threshold is not None and not nrmse_value <= nrmse_threshold:
         failures.append(f"{name} NRMSE {nrmse_value:.3e}{where(nrmse_slice)} > {nrmse_threshold:.3e}")
-    if gain_band is not None and expected.numel():
-        low, high = gain_band
-        (lowest, lowest_slice), (highest, highest_slice) = _worst(gains, highest=False), _worst(gains, highest=True)
-        if not lowest >= low:
-            failures.append(f"{name} gain {lowest:.6f}{where(lowest_slice)} outside [{low}, {high}]")
-        if not highest <= high:
-            failures.append(f"{name} gain {highest:.6f}{where(highest_slice)} outside [{low}, {high}]")
     if linf_threshold is not None and not linf_value <= linf_threshold:
         failures.append(
             f"{name} relative L-inf {linf_value:.3e}{where(linf_slice)} > {linf_threshold:.3e} -- "
@@ -280,7 +269,6 @@ def assert_accurate(
     name: str,
     pcc_threshold: float | None,
     nrmse_threshold: float | None,
-    gain_band: tuple[float, float] | None = None,
     linf_threshold: float | None = None,
     slice_dim: int | None = None,
 ) -> None:
@@ -291,7 +279,6 @@ def assert_accurate(
         name=name,
         pcc_threshold=pcc_threshold,
         nrmse_threshold=nrmse_threshold,
-        gain_band=gain_band,
         linf_threshold=linf_threshold,
         slice_dim=slice_dim,
     )

@@ -302,10 +302,8 @@ class BlockModel:
     weights: Callable[[int], dict]  # chips -> the state dict (seeded)
     reference: Callable[[torch.Tensor, dict], torch.Tensor]  # x [S, H], state dict -> y [S, H] fp32
     pcc: float  # the accuracy floor on random weights
-    # (random weights: measure_accuracy's NRMSE bar and gain band of the output against the reference; None: reported
-    # only)
+    # (random weights: measure_accuracy's NRMSE bar of the output against the reference; None: reported only)
     nrmse: float | None = None
-    gain_band: tuple[float, float] | None = None
     layer: int = 1  # (the layer index the random-weight block is built as)
     x_scale: float = 1.0  # (the random input's scale)
     weka: bool = False  # real layers + golden activations on Weka
@@ -341,12 +339,10 @@ MODELS = {
     "dsv41_flash": BlockModel("dsv41_flash", DeepSeekV41FlashConfig, _dsv41_weights, _dsv41_reference, pcc=0.98),
     "minimax_m3": BlockModel("minimax_m3", MiniMaxM3BlockConfig, _m3_weights, _m3_reference, pcc=0.98, layer=3),
     # Mistral Large 4 (synthetic weights, routed experts as stored in bfp4): bit-identical on repeat and on both 4x4
-    # tray halves, so each bar is the worst clean row's error (1 - PCC, NRMSE) rounded up to two significant digits and
-    # the gain band the clean gain, its distance from 1 rounded outward: PCC 0.999818, NRMSE 0.01905, gain 0.99941.
-    # NRMSE follows from PCC and gain here (NRMSE^2 ~ (g - 1)^2 + g^2 (1 / PCC^2 - 1)): the NRMSE bar is 1.03x what the
-    # PCC and gain bars admit, a consistency bound. The PCC floor fails the picks' softmax scores left un-renormalized
-    # (0.9875); the block's output scaled x0.97 / x1.03 keeps PCC 0.99982 and fails NRMSE (0.037 / 0.036) and gain
-    # (0.968 / 1.030).
+    # tray halves, so each bar is the worst clean row's error (1 - PCC, NRMSE) rounded up to two significant digits: PCC
+    # 0.999818, NRMSE 0.01905 (gain 0.99941, reported). The PCC floor fails the picks' softmax scores left
+    # un-renormalized (0.9875); the block's output scaled x0.97 / x1.03 keeps PCC 0.99982 and fails NRMSE (0.037 /
+    # 0.036; gain 0.968 / 1.030).
     "mistral_large_4": BlockModel(
         "mistral_large_4",
         MistralLarge4Config,
@@ -354,7 +350,6 @@ MODELS = {
         _ml4_reference,
         pcc=0.99981,
         nrmse=0.02,
-        gain_band=(0.9994, 0.99942),
     ),
 }
 

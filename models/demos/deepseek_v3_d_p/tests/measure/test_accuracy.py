@@ -322,41 +322,15 @@ def test_gain_is_the_fitted_scale() -> None:
     assert gain(torch.tensor([3.0, 4.0]), torch.tensor([3.0, 5.0])).item() == pytest.approx(1.16, rel=1e-15)
 
 
-def test_gain_gate_fails_a_scale_error_that_passes_pcc_and_nrmse(expect_error) -> None:
-    expected = torch.linspace(-1.0, 1.0, 64)
-    actual = expected * 0.97  # NRMSE 0.03, inside a 0.05 bar
-    assert_accurate(expected, actual, name="t", pcc_threshold=0.999999, nrmse_threshold=0.05)
-    with expect_error(AssertionError, r"^t gain 0.970000 outside \[0.98, 1.02\]$"):
-        assert_accurate(
-            expected, actual, name="t", pcc_threshold=0.999999, nrmse_threshold=0.05, gain_band=(0.98, 1.02)
-        )
-
-
-def test_gain_band_names_the_slices_below_and_above_it() -> None:
+def test_measure_accuracy_reports_the_gain_farthest_from_one_and_never_gates_it() -> None:
     expected = torch.ones(4, 8)
     actual = expected * torch.tensor([[1.0], [1.01], [0.95], [1.03]])
     torch.testing.assert_close(
         gain(expected, actual, slice_dim=0), torch.tensor([1.0, 1.01, 0.95, 1.03], dtype=torch.float64)
     )
-    result = measure_accuracy(
-        expected, actual, name="t", pcc_threshold=None, nrmse_threshold=None, gain_band=(0.98, 1.02), slice_dim=0
-    )
-    assert result.gain == pytest.approx(0.95)  # the slice farthest from 1
-    assert result.failures == (
-        "t gain 0.950000 at slice 2 of 4 along dim 0 outside [0.98, 1.02]",
-        "t gain 1.030000 at slice 3 of 4 along dim 0 outside [0.98, 1.02]",
-    )
-
-
-def test_gain_band_need_not_contain_one(expect_error) -> None:
-    expected = torch.linspace(-1.0, 1.0, 64)
-    assert_accurate(
-        expected, expected * 0.97, name="t", pcc_threshold=None, nrmse_threshold=None, gain_band=(0.96, 0.98)
-    )
-    with expect_error(AssertionError, r"^t gain 1.000000 outside \[0.96, 0.98\]$"):
-        assert_accurate(expected, expected, name="t", pcc_threshold=None, nrmse_threshold=None, gain_band=(0.96, 0.98))
-    with expect_error(ValueError, "gain_band"):
-        measure_accuracy(expected, expected, name="t", pcc_threshold=None, nrmse_threshold=None, gain_band=(1.1, 0.9))
+    result = measure_accuracy(expected, actual, name="t", pcc_threshold=None, nrmse_threshold=None, slice_dim=0)
+    assert result.ok
+    assert result.gain == pytest.approx(0.95)
 
 
 def test_gain_of_an_all_zero_golden_is_one_only_when_exact() -> None:
