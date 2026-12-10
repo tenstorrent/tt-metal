@@ -28,10 +28,10 @@
 #include <tt-metalium/mesh/mesh_device_view.hpp>
 #include <distributed/mesh_device_view_impl.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <internal/fabric/inter_domain.hpp>
-#include <tt-metalium/experimental/fabric/fabric_telemetry_reader.hpp>
+#include "tt_metal/fabric/fabric_telemetry_reader.hpp"
 
 #include <internal/cluster.hpp>
 

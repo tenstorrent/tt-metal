@@ -18,7 +18,7 @@
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
