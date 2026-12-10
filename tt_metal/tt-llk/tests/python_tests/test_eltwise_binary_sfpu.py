@@ -3359,6 +3359,9 @@ def test_eltwise_binary_sfpu_atan2_shallow(
 def test_eltwise_binary_sfpu_max_min_shallow(
     formats, dest_acc, mathop, input_dimensions, **run_kwargs
 ):
+    # Skip here as well as in the wrapped driver: the accuracy-budget gate reads each
+    # driver's own source for its skip predicates.
+    skip_if_32bit_input_without_dest_acc(formats, dest_acc)
     test_eltwise_binary_sfpu_float_extended(
         formats, dest_acc, mathop, input_dimensions=input_dimensions, **run_kwargs
     )
