@@ -310,9 +310,9 @@ def test_text_only_prefill_and_kv_ordering(monkeypatch):
                 assert torch.equal(v[layer_idx, pos, h], (-raw))
 
 
-def test_last_token_cannot_be_image_token(monkeypatch):
+def test_last_token_cannot_be_image_token(monkeypatch, expect_error):
     engine, _ = _build_engine(monkeypatch, image_token_id=50)
-    with pytest.raises(AssertionError, match="last prompt token must be text"):
+    with expect_error(AssertionError, "last prompt token must be text"):
         engine.prefill([1, 2, 50])
 
 
