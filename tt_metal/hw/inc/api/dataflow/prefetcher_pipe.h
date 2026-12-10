@@ -1045,7 +1045,7 @@ private:
     }
 
     CrossNodeDFBInterface interface_;
-    uint8_t prefetcher_pipe_id_ = 0;
+    [[maybe_unused]] uint8_t prefetcher_pipe_id_ = 0;
     uint8_t num_credit_lanes_ = 1;  // active lanes P (kernel-config slot), read once in the ctor
     uint32_t fifo_size_ = 0;        // full ring allocation (config word[3]); credit modulus
     uint32_t destination_offset_bytes_ = 0;

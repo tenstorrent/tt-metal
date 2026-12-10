@@ -109,6 +109,8 @@ uint64_t compute_build_key(const JitDeviceConfig& config, const llrt::RunTimeOpt
 
     hasher.update(rtoptions.get_compile_hash_string());
     if (config.arch == tt::ARCH::QUASAR) {
+        // The NoC API version changes the firmware symbols available to kernels.
+        hasher.update(rtoptions.get_quasar_noc_api_version());
         hasher.update(rtoptions.get_riscv_pmc_dm_hash_string());
     }
 

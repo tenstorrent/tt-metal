@@ -425,7 +425,7 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
         content << "#include \"api/dataflow/dfb_binding_token.h\"\n";
     }
     if (scratch_entries.empty()) {
-        content << "struct ScratchpadBindingToken;\n";
+        content << "class ScratchpadBindingToken;\n";
     }
 
     // Bit per DFB this kernel binds. Quasar's kernel-exit finish (dataflow_buffer_finish.h) walks these.
