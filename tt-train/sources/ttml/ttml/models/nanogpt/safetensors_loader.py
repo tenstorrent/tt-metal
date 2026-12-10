@@ -203,7 +203,7 @@ def export_hf_model(
     """
     from ttml.export import export_hf
 
-    path = export_hf(model, hf_layout(model.config, model.parameters()), out_dir, hf_source_dir, max_shard_size, dtype)
+    path = export_hf(model, out_dir, hf_source_dir, max_shard_size, dtype)
     return _update_config_json(model.config, path)
 
 
@@ -257,7 +257,5 @@ def export_hf_checkpoint(
     copied ``config.json`` is updated for weight tying and ``n_positions`` as ``export_hf_model`` does."""
     from ttml.export import export_hf_from_checkpoint
 
-    path = export_hf_from_checkpoint(
-        ckpt_dir, lambda names: hf_layout(config, names), out_dir, hf_source_dir, max_shard_size, dtype
-    )
+    path = export_hf_from_checkpoint(ckpt_dir, config, out_dir, hf_source_dir, max_shard_size, dtype)
     return _update_config_json(config, path)

@@ -53,6 +53,10 @@ class NanoGPTConfig:
     positional_embedding_type: Literal["trainable", "fixed"] = "trainable"
     experimental: NanoGPTExperimentalConfig = field(default_factory=NanoGPTExperimentalConfig)
 
+    def hf_layout(self, parameter_names=None):
+        """Map each parameter of a NanoGPT built from this config to the HF tensors its rows hold."""
+        return hf_layout(self, parameter_names)
+
 
 class NanoGPT(AbstractModuleBase):
     """NanoGPT model implemented in Python using ttml operations."""
@@ -163,6 +167,10 @@ class NanoGPT(AbstractModuleBase):
             safetensors_path: Directory holding the .safetensors file(s)
         """
         load_gpt2_from_safetensors(self, safetensors_path, self.config)
+
+    def hf_layout(self):
+        """Map each parameter of this NanoGPT to the HF tensors its rows hold."""
+        return hf_layout(self.config, self.parameters())
 
 
 def create_nanogpt(config: NanoGPTConfig) -> NanoGPT:

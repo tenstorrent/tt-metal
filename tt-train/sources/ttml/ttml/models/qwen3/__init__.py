@@ -53,6 +53,10 @@ class Qwen3Config:
     weight_tying: WeightTyingType = WeightTyingType.Disabled
     rope_scaling: Qwen3RopeScalingConfig = field(default_factory=Qwen3RopeScalingConfig)
 
+    def hf_layout(self, parameter_names=None):
+        """Map each parameter of a Qwen3 built from this config to the HF tensors its rows hold."""
+        return hf_layout(self, parameter_names)
+
 
 def create_qwen3_config_from_hf(
     hf_config,
@@ -211,6 +215,10 @@ class Qwen3(AbstractModuleBase):
         logits = self.fc(out)
         logits = self._snapshot(logits, "AFTER_LM_HEAD_FWD", "AFTER_LM_HEAD_BWD")
         return logits
+
+    def hf_layout(self):
+        """Map each parameter of this Qwen3 to the HF tensors its rows hold."""
+        return hf_layout(self.config, self.parameters())
 
 
 from .flops import calculate_flops_per_token
