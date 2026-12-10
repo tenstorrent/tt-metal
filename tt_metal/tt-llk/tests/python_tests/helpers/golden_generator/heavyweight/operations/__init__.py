@@ -6,7 +6,7 @@
 The operations live in :mod:`.pipelines`. Everything here is the machinery
 that builds and runs them. Ask the factory for the golden you want::
 
-    get_golden(Op.Matmul, QUASAR, MathFidelity.HiFi4)
+    get_golden(MatmulSpec(MathFidelity.HiFi4), QUASAR)
 
 The pipeline classes are exported too, for a caller subclassing one or passing
 ``blocks=`` directly.
@@ -14,12 +14,17 @@ The pipeline classes are exported too, for a caller subclassing one or passing
 
 from .arch import (
     BLACKHOLE,
-    OPERATION_ARGUMENTS,
+    OP_SPECS,
     QUASAR,
     WORMHOLE,
     Arch,
     ArchProfile,
+    DataCopySpec,
+    EltwiseBinaryReuseDestSpec,
+    EltwiseBinarySpec,
+    MatmulSpec,
     Op,
+    OpSpec,
     get_golden,
     profile_for,
 )
@@ -34,9 +39,14 @@ __all__ = [
     "BLACKHOLE",
     "QUASAR",
     "WORMHOLE",
-    "OPERATION_ARGUMENTS",
+    "OP_SPECS",
     "Arch",
     "ArchProfile",
+    "DataCopySpec",
+    "EltwiseBinaryReuseDestSpec",
+    "EltwiseBinarySpec",
+    "MatmulSpec",
+    "OpSpec",
     "profile_for",
     "Chain",
     "DataCopyGolden",

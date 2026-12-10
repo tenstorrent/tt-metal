@@ -12,9 +12,13 @@ Writing a test never touches the data-transfer blocks. Pick the golden for your
 architecture and hand it tensors:
 
 ```python
-from helpers.golden_generator.heavyweight.operations import QUASAR, Op, get_golden
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    DataCopySpec,
+    get_golden,
+)
 
-result = get_golden(Op.DataCopy, QUASAR).run(stimuli, in_format, out_format)
+result = get_golden(DataCopySpec(), QUASAR).run(stimuli, in_format, out_format)
 ```
 
 ## Contents
@@ -595,7 +599,7 @@ every operation takes one as an argument:
 ```python
 QUASAR = ArchProfile(ChipArchitecture.QUASAR, QuasarDataTransferBlocks)
 
-golden = get_golden(Op.EltwiseBinary, QUASAR, MathOperation.Elwmul, MathFidelity.HiFi4)
+golden = get_golden(EltwiseBinarySpec(MathOperation.Elwmul, MathFidelity.HiFi4), QUASAR)
 ```
 
 The key is `ChipArchitecture`, the same handle `get_chip_architecture()` returns
@@ -606,7 +610,7 @@ other, so a test that reads its own architecture at run time passes it through
 unchanged:
 
 ```python
-golden = get_golden(Op.Matmul, get_chip_architecture(), MathFidelity.HiFi4)
+golden = get_golden(MatmulSpec(MathFidelity.HiFi4), get_chip_architecture())
 ```
 
 Before this each fact was restated per operation — `blocks` in five files, the
@@ -623,7 +627,7 @@ three, and `Op.EltwiseBinaryReuseDest` on Quasar only.
 
 ## One factory, three registries
 
-`get_golden(op, arch, ...)` is the only entry point. Neither the operation nor
+`get_golden(spec, arch)` is the only entry point. Neither the operation nor
 the architecture is part of a name, so a test that resolves either at run time
 hands it straight over, and a fourth architecture or a fifth operation adds no
 functions.
@@ -644,10 +648,12 @@ rather than inheriting a claim nobody earned. Every pipeline will run on any
 architecture and hand back numbers, which is exactly why the claim has to be
 written down.
 
-`get_golden` forwards everything after `arch` to the pipeline, so its docstring
-carries the argument table and `OPERATION_ARGUMENTS` carries it as data.
-`test_get_golden_documents_every_pipeline_s_arguments` reads that against the
-real `__init__` signatures, so the table cannot go stale.
+Each operation's arguments are a frozen spec dataclass in `OP_SPECS`, such as
+`MatmulSpec(math_fidelity)`, and the spec builds its pipeline. Nothing is
+forwarded as `*args` or keywords, so a misspelled or missing argument fails at
+the spec rather than leaving the pipeline on its default.
+`test_every_operation_has_a_spec_matching_its_pipeline` reads each spec's
+fields against the real `__init__` signature.
 
 `_ARCH_PIPELINES` is empty today. The day Quasar needs its own datacopy chain it
 gains one row, `(Op.DataCopy, QUASAR): QuasarDataCopyGolden`, and no caller
