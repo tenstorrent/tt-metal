@@ -16,6 +16,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
+#include <string>
 #include <string_view>
 
 #include "internal/tt-2xx/quasar/noc/att/att_address.h"
@@ -43,9 +45,17 @@ inline constexpr MapInfo MAPS[] = {
     {"quasar_ttsim_8x4", "NOC_ATT_CONFIG_QUASAR_TTSIM_8X4", quasar_ttsim_8x4_att_config::MAP},
 };
 
-/// Names accepted by TT_METAL_NOC_ATT, for diagnostics (keep in step with MAPS).
-inline constexpr std::string_view KNOWN_MAP_NAMES =
-    "grendel_qsr1, quasar_aether_2x3, quasar_aether_2x3_uncapped, horizon_2x3 or quasar_ttsim_8x4";
+/// Names accepted by TT_METAL_NOC_ATT, for diagnostics: MAPS' names as "a, b or c".
+inline std::string known_map_names() {
+    std::string names;
+    for (std::size_t i = 0; i < std::size(MAPS); ++i) {
+        if (i != 0) {
+            names += i + 1 == std::size(MAPS) ? " or " : ", ";
+        }
+        names += MAPS[i].name;
+    }
+    return names;
+}
 
 /// @brief The registry row for @p name, or nullptr for an unknown map.
 constexpr const MapInfo* find_map(std::string_view name) {
