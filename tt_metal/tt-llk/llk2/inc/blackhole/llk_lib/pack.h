@@ -114,7 +114,9 @@
 //       1. One wait for the packer per pack: pack_configure's. pack_execute's wait in front of the Dest offset
 //          waits for the scalar unit only. With a second packer-idle wait behind it, such a compiler deletes
 //          configure's whenever the only write left of a configure is the Pack_L1_Acc word, and the word is then
-//          written one instruction behind the previous pack's MOP.
+//          written one instruction behind the previous pack's MOP. pack_configure_once issues configure's wait
+//          itself, in front of its hit test, so a miss waits twice in a row with nothing between: whichever of the
+//          two such a compiler deletes, one wait stays in front of every write.
 //       2. The sum form's switch waits with the packer held too (Config | Pack): a wait that holds only config
 //          writes is deleted when PACRs are the last thing issued.
 //
@@ -658,11 +660,13 @@ constexpr bool pack_sum_switches_l1_acc(const pack_params& params)
 // MOP's programming between the Dest hand-off and the first PACR, on the pack thread's critical path when packs come
 // back to back (a single-buffered output). The pack thread therefore keeps, per kernel launch, the key of the P the
 // packer is programmed for (pack_programmed_for), and pack_configure_once<P> runs configure only when it differs.
-// The hit test compares one 32-bit word, the address of the key's tag (pack_config_tag<key>, pack_programmed_tag),
-// with a constant, and the hit is the fall-through: on a back-to-back pack every RISC-V instruction between the wait
-// for output space and the first PACR is on the critical path (evidence/opt.pack_launch: the 64-bit compare, its
-// stack reload and the out-of-line hit block cost ~10 cycles a pack on silicon). The 64-bit key stays the record
-// (the tile-count path compares it without the tile count); the tag is only its stand-in.
+// The hit test. It compares one 32-bit word, the address of the key's tag (pack_config_tag<key>,
+// pack_programmed_tag), with a constant, and a hit only branches over the miss's call. On back-to-back packs every
+// RISC-V instruction between the wait for output space and the first PACR is on the critical path: the 64-bit
+// compare, its stack reload and an out-of-line hit block (wait, then a jump back) cost ~15 cycles a pack on silicon
+// (evidence/opt.pack_launch). The hit is deliberately not marked likely: that moves every miss's call out of line,
+// which costs kernels whose packs alternate configurations (ql2 hub). The 64-bit key stays the record (the
+// tile-count path compares it without the tile count); the tag is only its stand-in.
 //
 // What makes the record true:
 //   - It lives in the pack thread's .bss: 0 (nothing known) at every kernel launch (do_crt0 / do_crt1 zero it, as
@@ -825,7 +829,7 @@ LLK2_OUTLINE void pack_configure_miss(const std::uint64_t key, const std::uint32
 // would only add three SETADCs to every pack's critical path (evidence/opt.pack_launch). New pack-thread code that
 // moves a packer counter otherwise must call pack_forget_configuration(), as for any other register configure writes.
 /// pack_configure<P>, or, when the packer is already programmed for P, only configure's wait for the packer (the
-/// comment above).
+/// comments above).
 template <pack_params P>
 inline __attribute__((always_inline)) void pack_configure_once()
 {
@@ -833,19 +837,20 @@ inline __attribute__((always_inline)) void pack_configure_once()
     {
         static_assert(pack_config_key_fits(P), "pack_config_key: a field does not fit its byte");
         constexpr std::uint64_t key = pack_config_key(P);
-        if (__builtin_expect(pack_programmed_tag == &pack_config_tag<key>, 1))
+        // configure's one wait for the packer, on a hit and a miss alike, before the hit test: a hit is then the
+        // branch over the miss's call, with no out-of-line block to jump to and back from (see "The hit test",
+        // above). A miss's configure waits again, for nothing: the packer is idle and nothing was issued since; this
+        // wait stays ahead of every write either way. No counter reset on a hit ("The address counters on a hit").
+        hal::sync::wait::stall<StallTarget::Config | StallTarget::Tdma, StallCondition::PackerIdle>();
+        if (pack_programmed_tag != &pack_config_tag<key>)
         {
-            // configure's one wait for the packer (see pack_configure). No counter reset: the counters are where
-            // configure set them ("The address counters on a hit").
-            hal::sync::wait::stall<StallTarget::Config | StallTarget::Tdma, StallCondition::PackerIdle>();
-            return;
+            static_assert(pack_run_tiles(P) <= platform::mop_max_loop_count, "a run's tiles must fit the MOP's outer loop count");
+            static_assert(pack_runtime_mop(pack_configure_params(P)) == pack_runtime_mop(P) && pack_tiny(pack_configure_params(P)) == pack_tiny(P),
+                          "pack_configure_params keeps what step 8 reads but the tile count");
+            static_assert(pack_config_key_but_tiles(pack_configure_params(P)) == pack_config_key_but_tiles(P), "pack_configure_params changes only the tile count");
+            pack_configure_miss<pack_configure_params(P)>(key, pack_run_tiles(P)); // another tile count only, or everything
+            pack_programmed_tag = &pack_config_tag<key>; // with pack_programmed_for = key; set here, so the compiler knows it
         }
-        static_assert(pack_run_tiles(P) <= platform::mop_max_loop_count, "a run's tiles must fit the MOP's outer loop count");
-        static_assert(pack_runtime_mop(pack_configure_params(P)) == pack_runtime_mop(P) && pack_tiny(pack_configure_params(P)) == pack_tiny(P),
-                      "pack_configure_params keeps what step 8 reads but the tile count");
-        static_assert(pack_config_key_but_tiles(pack_configure_params(P)) == pack_config_key_but_tiles(P), "pack_configure_params changes only the tile count");
-        pack_configure_miss<pack_configure_params(P)>(key, pack_run_tiles(P)); // another tile count only, or everything
-        pack_programmed_tag = &pack_config_tag<key>;                           // with pack_programmed_for = key
     }
     else
     {
