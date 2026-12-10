@@ -1,0 +1,175 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""``Qwen35PupPrefillAdapter``: the FLUX.3 Klein prompt upsampler (Qwen3.5-9B VLM) as a tt-d-gen prefill runner model.
+
+Plugs into ``models/demos/common/prefill/runners/prefill_runner.py`` (``PREFILL_MODEL=qwen35_9b_pup``, manifest
+``manifests/qwen35_9b_pup.json``). The adapter is a factory + descriptor; the runtime (``runtime.py``) runs chunks and
+publishes state. Precedents: MiniMax-M3 (GQA K/V per TP head, media spliced from the embedding store) and Kimi-K3
+(linear-attention state as Snapshot table configs).
+
+What it publishes (``kv_table.py``): the 8 attention layers' K / V (configs 00-07, Kv) and the 24 GDN layers'
+recurrent + convolution state (configs 08 / 09, Snapshot, the decode ring's form). Nothing else: no logits / first
+token (decode computes the last prompt token), no hidden state (one rank), no per-request decode parameters (tt-d-gen
+writes the M-RoPE offset and presence penalty on decode's pages).
+
+Env read here (the runner's convention, not model knobs): ``PREFILL_HF_MODEL`` / ``HF_MODEL`` (checkpoint dir),
+``TT_CACHE_PATH`` (weight cache root, read by ``Qwen36ModelArgs``), ``PREFILL_MEDIA_STORE_*`` (the embedding store),
+``PUP_PREFILL_PREFIX=0`` (A/B: no system-turn snapshot). Every model setting is ``config.PupPrefillConfig``.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Optional
+
+from models.demos.blackhole.qwen36.tt.runners.config import DEFAULT_CONFIG, PupPrefillConfig
+from models.demos.blackhole.qwen36.tt.runners.gdn_state import GdnGeometry
+from models.demos.common.prefill.adapter import PrefillModelAdapter, PrefillRunParams
+
+_DEFAULT_CKPT = (
+    "/mnt/models/huggingface/hub/models--black-forest-labs--flux-3-image-klein-pup/snapshots/"
+    "3f3edb52b2c55de0d49feab28598b68f7f8e4830"
+)
+_FULL_ATTENTION_INTERVAL = 4  # Qwen3.5: every 4th layer is full attention (3, 7, ..., 31)
+
+
+def _model_path() -> str:
+    return os.environ.get("PREFILL_HF_MODEL") or os.environ.get("HF_MODEL") or _DEFAULT_CKPT
+
+
+def layer_ids(num_layers: int, layer_types=None):
+    """(attention layer ids, GDN layer ids) of the text model."""
+    if layer_types:
+        attn = tuple(i for i, t in enumerate(layer_types[:num_layers]) if t == "full_attention")
+    else:
+        attn = tuple(i for i in range(num_layers) if (i + 1) % _FULL_ATTENTION_INTERVAL == 0)
+    return attn, tuple(i for i in range(num_layers) if i not in attn)
+
+
+def gdn_geometry(hf_config=None, mesh_shape=(1, 4), sp_axis: int = 0, tp_axis: int = 1) -> GdnGeometry:
+    """The published GDN geometry: the decode ring's form (tt-blaze qwen35_9b ``cache_migration``: q / k conv
+    histories per value head), Qwen3.5-9B's head counts unless ``hf_config`` says otherwise."""
+    g = lambda name, default: int(getattr(hf_config, name, default))  # noqa: E731
+    return GdnGeometry(
+        num_k_heads=g("linear_num_key_heads", 16),
+        num_v_heads=g("linear_num_value_heads", 32),
+        head_dim=g("linear_key_head_dim", 128),
+        conv_history=g("linear_conv_kernel_dim", 4) - 1,
+        sequence_parallel_size=int(mesh_shape[sp_axis]),
+        tensor_parallel_size=int(mesh_shape[tp_axis]),
+        conv_per_value_head=True,
+    )
+
+
+class Qwen35PupPrefillAdapter(PrefillModelAdapter):
+    name = "qwen35_9b_pup"
+    model_config = SimpleNamespace(NUM_LAYERS=32, EMB_SIZE=4096, FABRIC_PAYLOAD_SIZE=4096, NUM_KEY_VALUE_HEADS=4)
+    hf_model_default = _DEFAULT_CKPT
+    ttnn_cache_default = ""
+    prefill_trace_default = ""
+    default_gate_mode = "DEVICE_FP32"  # unused (dense)
+    supports_media = True
+    # The GDN conv1d's L1_SMALL (model_config.GDN_CONV1D_L1_SMALL_SIZE) and the runtime's own bucket traces.
+    l1_small_size = 24576
+    trace_region_size = 1024 * 1024 * 1024
+    supports_pretrained = False
+
+    def __init__(self, pup_config: PupPrefillConfig = DEFAULT_CONFIG, media_reader=None):
+        super().__init__()
+        self.pup_config = pup_config
+        self.media_reader = media_reader
+
+    # --- HF config / weights -----------------------------------------------------------------------------------
+    def load_hf_config(self):
+        from transformers import AutoConfig
+
+        cfg = AutoConfig.from_pretrained(_model_path())
+        return getattr(cfg, "text_config", cfg)
+
+    def weight_cache_path(self, mesh_shape: tuple, sp_axis: int = 0) -> Optional[Path]:
+        root = os.environ.get("TT_CACHE_PATH")
+        return Path(root) if root else None
+
+    # --- table semantics ---------------------------------------------------------------------------------------
+    def cache_kind(self, config_id: int) -> str:
+        from models.demos.blackhole.qwen36.tt.runners.kv_table import cache_kind
+
+        return cache_kind(config_id, int(self.model_config.NUM_KEY_VALUE_HEADS))
+
+    def layer_position_range(self, layer_idx: int, real_len: int) -> tuple[int, int]:
+        from models.demos.blackhole.qwen36.tt.runners.kv_table import layer_position_range
+
+        _, gdn = layer_ids(int(self.model_config.NUM_LAYERS))
+        return layer_position_range(layer_idx, real_len, gdn, gdn_geometry())
+
+    # --- caches + runtime --------------------------------------------------------------------------------------
+    def _serving_config(self, params: PrefillRunParams) -> PupPrefillConfig:
+        return self.pup_config.with_serving(
+            num_users=params.num_users, max_seq_len=params.max_seq_len, chunk_size=params.chunk_size
+        )
+
+    def allocate_kv_cache(self, *, mesh_device, hf_config, params: PrefillRunParams):
+        from models.demos.blackhole.qwen36.tt.runners import kv_table
+
+        assert params.is_first_rank and params.is_last_rank, "the PUP prefill is one rank (one (1, 4) column)"
+        cfg = self._serving_config(params)
+        n = int(getattr(hf_config, "num_hidden_layers", self.model_config.NUM_LAYERS))
+        attn, gdn = layer_ids(n, getattr(hf_config, "layer_types", None))
+        return kv_table.allocate(
+            mesh_device,
+            attn_layer_ids=attn,
+            gdn_layer_ids=gdn,
+            geometry=gdn_geometry(hf_config, params.mesh_shape, params.sp_axis, params.tp_axis),
+            num_users=cfg.num_users,
+            max_seq_len=cfg.max_seq_len,
+            head_dim=int(getattr(hf_config, "head_dim", 256)),
+        )
+
+    def build_runtime(self, *, mesh_device, hf_config, params: PrefillRunParams):
+        import ttnn
+        from models.demos.blackhole.qwen36.tt.model import Qwen36Model
+        from models.demos.blackhole.qwen36.tt.runners.runtime import RuntimeConfig, TtQwen35PupPrefillRuntime
+
+        os.environ["HF_MODEL"] = _model_path()  # Qwen36ModelArgs reads the checkpoint from HF_MODEL
+        cfg = self._serving_config(params)
+        model = Qwen36Model.from_pretrained(
+            mesh_device, max_batch_size=1, max_seq_len=cfg.max_seq_len, enable_mtp=False, prefill_profile="column"
+        )
+        # the model's working paged cache: the slot's blocks, then the trash block the padded rows of a bucket land
+        # in; the published copy is the engine's M3-layout cache
+        args = model.args
+        model.allocate_kv_caches(
+            [TtQwen35PupPrefillRuntime.paged_cache_blocks(cfg), args.n_local_kv_heads, cfg.block_size, args.head_dim],
+            ttnn.bfloat8_b,
+            batch_size=1,
+        )
+        rc = RuntimeConfig(
+            chunk_size=cfg.chunk_size,
+            max_seq_len=cfg.max_seq_len,
+            num_users=cfg.num_users,
+            num_layers=int(self.model_config.NUM_LAYERS),
+            pup=cfg,
+        )
+        reader = self.media_reader
+        if reader is None:
+            # The encoder service writes image embeddings into this host's segment of the media store; the store is
+            # on when PREFILL_MEDIA_STORE_MASTER is set.
+            from models.common.multimedia_store.config import MediaEmbeddingStoreConfig
+
+            store = MediaEmbeddingStoreConfig.from_env()
+            if store is not None:
+                from models.common.multimedia_store.mooncake_store import MooncakeEmbeddingReader
+
+                reader = self.media_reader = MooncakeEmbeddingReader.open(store)
+        end_tok = None
+        if os.environ.get("PUP_PREFILL_PREFIX", "1") != "0":
+            from transformers import AutoTokenizer
+
+            # the system turn ends at the first <|im_end|> (Qwen chat template): the snapshot boundary
+            end_tok = AutoTokenizer.from_pretrained(_model_path()).convert_tokens_to_ids("<|im_end|>")
+        return TtQwen35PupPrefillRuntime(
+            mesh_device=mesh_device, model=model, config=rc, media_reader=reader, prefix_end_token=end_tok
+        )
