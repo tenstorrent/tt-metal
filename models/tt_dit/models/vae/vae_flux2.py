@@ -38,6 +38,14 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
 
+def _mid_block_tokens(image_size: tuple[int, int], *, num_levels: int, ctx: VaeContext) -> int:
+    """Return the tokens per device of a mid block's attention for an image of
+    size (height, width), whose mid block runs num_levels - 1 halvings away."""
+    scale = 2 ** (num_levels - 1)
+    h, w = image_size
+    return math.ceil(h / scale / ctx.h_factor) * math.ceil(w / scale / ctx.w_factor)
+
+
 # https://github.com/black-forest-labs/flux2/blob/6bb103559da75b67d75bf77cebba0027ba412ebc/src/flux2/autoencoder.py#L271
 class Flux2VaeDecoder(Module):
     _PATCH_SIZE = 2
@@ -156,9 +164,7 @@ class Flux2VaeDecoder(Module):
     def attention_tokens(self, image_size: tuple[int, int]) -> int:
         """Return the tokens per device of the mid block's attention for an
         image of size (height, width)."""
-        scale = 2 ** (len(self._conv_levels()) - 1)
-        h, w = image_size
-        return math.ceil(h / scale / self._ctx.h_factor) * math.ceil(w / scale / self._ctx.w_factor)
+        return _mid_block_tokens(image_size, num_levels=len(self._conv_levels()), ctx=self._ctx)
 
     def warm_sdpa(self, image_sizes: Iterable[tuple[int, int]]) -> None:
         """Build the mid block's attention programs that images of the given
@@ -419,11 +425,8 @@ class Flux2VaeEncoder(Module):
     def warm_sdpa(self, image_sizes: Iterable[tuple[int, int]]) -> None:
         """Build the mid block's attention programs that images of the given
         sizes (height, width) reach; see VaeAttention.warm_sdpa."""
-        scale = 2 ** (len(self._conv_levels()) - 1)
-        tokens = max(
-            math.ceil(h / scale / self._ctx.h_factor) * math.ceil(w / scale / self._ctx.w_factor)
-            for h, w in image_sizes
-        )
+        num_levels = len(self._conv_levels())
+        tokens = max(_mid_block_tokens(size, num_levels=num_levels, ctx=self._ctx) for size in image_sizes)
         for attention in self.mid_block.attentions:
             attention.warm_sdpa(tokens)
 
