@@ -90,6 +90,20 @@ inline __attribute__((always_inline)) auto reduce(const Tensor<A, RA>& in, const
     llk_lib::reduce<Thread::Math, r.plan>(counts, acc.address);
     return as_owned<Thread::Math, Exu::Fpu>(acc); // one tile per tile row, whatever the run-time row length: no count to carry
 }
+
+/// reduce's deferred entry: holds the DeferredKey to the handles' tensors.
+struct ReduceDeferred
+{
+    template <reduce_modifiers Mods, class In, class Scaler, const auto& Dst, class RD>
+    static inline __attribute__((always_inline)) auto run(const In& in, const Scaler& scaler, const Tensor<Dst, RD>& acc)
+    {
+        const DeferredKey key;
+        return reduce<Mods>(operand_tensor(key, in), operand_tensor(key, scaler), acc, [&]() __attribute__((always_inline)) {
+            arrive(in);
+            arrive(scaler);
+        });
+    }
+};
 } // namespace detail
 
 /// The Mods.kind reduction of every row of in (over all its tile row's tiles) into column 0 of acc, returned as the
@@ -105,10 +119,7 @@ inline __attribute__((always_inline)) auto reduce(const Tensor<A, RA>& in, const
 template <reduce_modifiers Mods = reduce_modifiers {}, class In, class Scaler, const auto& Dst, class RD, if_deferred_operands<In, Scaler> = 0>
 inline __attribute__((always_inline)) auto reduce(const In& in, const Scaler& scaler, const Tensor<Dst, RD>& acc)
 {
-    return detail::reduce<Mods>(detail::operand_tensor(in), detail::operand_tensor(scaler), acc, [&]() __attribute__((always_inline)) {
-        detail::arrive(in);
-        detail::arrive(scaler);
-    });
+    return detail::ReduceDeferred::run<Mods>(in, scaler, acc);
 }
 
 /// Seeded: the Mods.kind reduction of every row of in folded into seed's column 0 (a previous result), written to acc

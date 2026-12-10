@@ -14,7 +14,9 @@
 // a call with Tensors only still takes the op's own overload.
 //
 // -DEXPECT_FAIL=<n> adds one statement that must NOT compile (the cases at the end): RISC-side access to a handle's
-// data, its views, the forms not ported, and an op that does not take a handle. The driver
+// data, its views, the forms not ported, an op that does not take a handle, copying a handle, and the library's own
+// path to the handle's tensor (detail::DeferredAccess::tensor, detail::operand_tensor: they need a DeferredKey, which
+// only the ops' deferred entries can make). The driver
 // tests/hardware_free/kernels/test_llk2_deferred_wait.py builds each and checks the compiler's message.
 
 #include <cstdint>
@@ -251,6 +253,14 @@ namespace
     other      = std::move(moved); // move assignment: other's pending pages would be dropped
 #elif EXPECT_FAIL == 26
     [](auto by_value) { static_cast<void>(by_value); }(h); // passed by value: a copy
+#elif EXPECT_FAIL == 27
+    static_cast<void>(detail::DeferredAccess::tensor(h).address); // the library's path: needs a DeferredKey
+#elif EXPECT_FAIL == 28
+    static_cast<void>(detail::operand_tensor(h).address); // the same through operand_tensor
+#elif EXPECT_FAIL == 29
+    static_cast<void>(detail::DeferredAccess::tensor(detail::DeferredKey {}, h).address); // no key from outside
+#elif EXPECT_FAIL == 30
+    static_cast<void>(detail::operand_tensor({}, h).address); // nor by copy-list-initialization
 #else
 #error "EXPECT_FAIL: no such case"
 #endif
@@ -264,12 +274,12 @@ int main()
 {
     int failed = 0;
 
-    // Nothing waits at wait_front_deferred; the handle's address is the read pointer's, for the op.
+    // Nothing waits at wait_front_deferred. (The handle's address, the read pointer's, reaches only the op: the device
+    // tests check the op reads the right pages.)
     {
         Buffer in;
         const auto h = wait_front_deferred<x_spec>(in);
         failed += in.waits != 0 || in.pops != 0;
-        failed += detail::operand_tensor(h).address != 0x100 * l1_word_bytes;
         // An op's arrive waits once (two inputs of one op on the same handle: still once); release pops, no wait.
         detail::arrive(h);
         detail::arrive(h);
@@ -288,29 +298,31 @@ int main()
         Buffer in;
         volatile std::uint32_t three = 3;
         const auto h                 = wait_front_deferred<rt_spec>(in, three);
-        failed += in.waits != 0 || detail::operand_tensor(h).count != 3;
+        failed += in.waits != 0;
         release(h);
         failed += in.waits != 1 || in.waited != 3 || in.popped != 3;
     }
     // Moved: the new handle waits and pops; the moved-from one is empty, and an op's arrive on it or its release is an
-    // LLK_ASSERT that does nothing else.
+    // LLK_ASSERT and the always-on trap (asserts compiled out: still the trap), with no wait or pop.
     {
         Buffer in;
-        auto h                 = wait_front_deferred<x_spec>(in);
-        const int asserts      = llk_assert_failures;
-        auto moved             = std::move(h);
+        auto h            = wait_front_deferred<x_spec>(in);
+        const int asserts = llk_assert_failures;
+        const int traps   = llk_deferred_traps;
+        auto moved        = std::move(h);
         detail::arrive(moved); // waited before the move or after: the record moves with the pages
         detail::arrive(h);
+        failed += llk_deferred_traps != traps + 1;
         release(h);
-        failed += llk_assert_failures != asserts + 2 || in.waits != 1 || in.pops != 0;
+        failed += llk_assert_failures != asserts + 2 || llk_deferred_traps != traps + 2 || in.waits != 1 || in.pops != 0;
         release(moved);
-        failed += in.waits != 1 || in.pops != 1 || in.popped != 2 || llk_assert_failures != asserts + 2;
+        failed += in.waits != 1 || in.pops != 1 || in.popped != 2 || llk_assert_failures != asserts + 2 || llk_deferred_traps != traps + 2;
         // Moved after an op waited: the new handle does not wait again.
         auto w = wait_front_deferred<x_spec>(in);
         detail::arrive(w);
         auto w2 = std::move(w);
         release(w2);
-        failed += in.waits != 2 || in.pops != 2 || llk_assert_failures != asserts + 2;
+        failed += in.waits != 2 || in.pops != 2 || llk_assert_failures != asserts + 2 || llk_deferred_traps != traps + 2;
     }
     // A Tensor operand: arrive is nothing.
     {

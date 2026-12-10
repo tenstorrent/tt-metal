@@ -88,11 +88,25 @@ inline __attribute__((always_inline)) auto copy(const Tensor<SrcSpec, RA>& src, 
     return detail::copy<Mods>(src, acc, detail::NoArrive {});
 }
 
+namespace detail
+{
+/// copy's deferred entry: holds the DeferredKey to the handle's tensor.
+struct CopyDeferred
+{
+    template <copy_modifiers Mods, class Src, const auto& AccSpec, class RD>
+    static inline __attribute__((always_inline)) auto run(const Src& src, const Tensor<AccSpec, RD>& acc)
+    {
+        const DeferredKey key;
+        return copy<Mods>(operand_tensor(key, src), acc, [&]() __attribute__((always_inline)) { arrive(src); });
+    }
+};
+} // namespace detail
+
 /// copy of a deferred src (compute_api/deferred.h): waited for after the unpack configure.
 template <copy_modifiers Mods = copy_modifiers {}, class Src, const auto& AccSpec, class RD, if_deferred_operands<Src> = 0>
 inline __attribute__((always_inline)) auto copy(const Src& src, const Tensor<AccSpec, RD>& acc)
 {
-    return detail::copy<Mods>(detail::operand_tensor(src), acc, [&]() __attribute__((always_inline)) { detail::arrive(src); });
+    return detail::CopyDeferred::run<Mods>(src, acc);
 }
 
 } // namespace llk

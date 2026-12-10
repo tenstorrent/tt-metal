@@ -28,7 +28,12 @@
 // Not ported: the conditional form (`when`), peek forms, an AbsentBuffer (use wait_front there), views of a handle.
 //
 // A handle is move-only (copy and assignment refused at compile time): one handle per wait. Moving leaves the source
-// empty; an op on an empty handle, or its release, is an LLK_ASSERT (no compile-time check can follow a move).
+// empty; an op on an empty handle, or its release, is an LLK_ASSERT (no compile-time check can follow a move), and
+// with asserts compiled out still a trap (LLK_DEFERRED_EMPTY_TRAP, always on): never a read of stale pages.
+//
+// The handle's tensor is reachable only through a DeferredKey, which only the ops' deferred entries
+// (detail::EltwiseBinaryDeferred, MatmulDeferred, ReduceDeferred, CopyDeferred) can make: a kernel has no way to its
+// address, detail:: included.
 //
 // The ops' part is compute_api/deferred_ops.h (device only); this file also compiles on the host (tests/host).
 
@@ -46,10 +51,37 @@ namespace llk
 template <const Spec& S, class Buffer>
 class DeferredFront;
 
+/// An empty (moved-from) handle used by an op or released: always stops the core, asserts on or off. An empty handle
+/// holds no buffer; the op would otherwise unpack from the address it held (pages popped or never waited for).
+#ifndef LLK_DEFERRED_EMPTY_TRAP
+#define LLK_DEFERRED_EMPTY_TRAP() __builtin_trap()
+#endif
+
 namespace detail
 {
-/// The library's access to a DeferredFront: its tensor for the op, and the wait. The kernel has none.
+/// The library's access to a DeferredFront: the wait, the release, and (with a DeferredKey) its tensor for the op.
 struct DeferredAccess;
+
+// The ops' deferred entries (defined in their headers): the only holders of a DeferredKey.
+struct EltwiseBinaryDeferred;
+struct MatmulDeferred;
+struct ReduceDeferred;
+struct CopyDeferred;
+
+/// The pass to a handle's tensor (DeferredAccess::tensor, operand_tensor). Only the ops' deferred entries can make one
+/// (a user-provided private constructor: not an aggregate, so no `DeferredKey {}` from outside either); they use it
+/// to hand the tensor to the op's body, which reads it only after the handle's wait.
+class DeferredKey
+{
+    explicit DeferredKey()
+    {
+    }
+
+    friend struct EltwiseBinaryDeferred;
+    friend struct MatmulDeferred;
+    friend struct ReduceDeferred;
+    friend struct CopyDeferred;
+};
 } // namespace detail
 
 /// An input tensor of spec S at the front of a Buffer whose wait has not been done yet: wait_front_deferred. It holds
@@ -57,8 +89,8 @@ struct DeferredAccess;
 ///
 /// Move-only: one handle per wait, so the pages are waited for once and popped once. Copying is refused (a copy would
 /// carry its own "waited" record and wait again); so is assignment (it would drop the target's pending pages). A
-/// moved-from handle is empty (no buffer): an op on it or its release is an LLK_ASSERT and does nothing else; the
-/// handle it was moved into waits and pops.
+/// moved-from handle is empty (no buffer): an op on it or its release is an LLK_ASSERT, and a trap with asserts
+/// compiled out (LLK_DEFERRED_EMPTY_TRAP); the handle it was moved into waits and pops.
 template <const Spec& S, class Buffer>
 class DeferredFront
 {
@@ -121,9 +153,9 @@ struct DeferredAccess
         return DeferredFront<owned_by<S, Thread::Unpack, Exu::Unpacker>, Buffer>(&buffer, pages, t);
     }
 
-    /// The tensor the op reads (valid once waited for).
+    /// The tensor the op reads (valid once waited for). Only with a DeferredKey: the ops' deferred entries.
     template <const Spec& S, class Buffer>
-    static constexpr const typename DeferredFront<S, Buffer>::Inner& tensor(const DeferredFront<S, Buffer>& h)
+    static constexpr const typename DeferredFront<S, Buffer>::Inner& tensor(DeferredKey, const DeferredFront<S, Buffer>& h)
     {
         return h.tensor_;
     }
@@ -135,11 +167,23 @@ struct DeferredAccess
         return h.buffer_ != nullptr;
     }
 
-    /// Waits for the handle's pages, once per handle. A moved-from handle: LLK_ASSERT, nothing else.
+    /// An empty handle: the trap, asserts on or off (one compare of the buffer pointer, folded away for a handle the
+    /// compiler sees was not moved from).
+    template <const Spec& S, class Buffer>
+    static inline __attribute__((always_inline)) void refuse_empty(const DeferredFront<S, Buffer>& h)
+    {
+        if (__builtin_expect(!holds(h), 0))
+        {
+            LLK_DEFERRED_EMPTY_TRAP();
+        }
+    }
+
+    /// Waits for the handle's pages, once per handle. A moved-from handle: LLK_ASSERT, then the trap.
     template <const Spec& S, class Buffer>
     static inline __attribute__((always_inline)) void wait(const DeferredFront<S, Buffer>& h)
     {
         LLK_ASSERT(holds(h), "a deferred handle used by an op after it was moved from");
+        refuse_empty(h);
         if (holds(h) && !h.waited_)
         {
             h.buffer_->wait_front(h.pages_);
@@ -147,11 +191,12 @@ struct DeferredAccess
         }
     }
 
-    /// Pops the handle's pages, after waiting for them if nothing has. A moved-from handle: LLK_ASSERT, nothing else.
+    /// Pops the handle's pages, after waiting for them if nothing has. A moved-from handle: LLK_ASSERT, then the trap.
     template <const Spec& S, class Buffer>
     static inline __attribute__((always_inline)) void release(const DeferredFront<S, Buffer>& h)
     {
         LLK_ASSERT(holds(h), "a deferred handle released after it was moved from");
+        refuse_empty(h);
         if (holds(h))
         {
             if (!h.waited_)
@@ -196,15 +241,16 @@ inline __attribute__((always_inline)) auto wait_front_deferred(Buffer& buffer, C
 namespace detail
 {
 /// An op's L1 operand as a Tensor: a Tensor as it is, a DeferredFront's tensor (read by the op only after arrive).
+/// Only with a DeferredKey: the ops' deferred entries.
 template <const auto& S, class R>
-constexpr const Tensor<S, R>& operand_tensor(const Tensor<S, R>& t)
+constexpr const Tensor<S, R>& operand_tensor(DeferredKey, const Tensor<S, R>& t)
 {
     return t;
 }
 template <const Spec& S, class Buffer>
-constexpr const auto& operand_tensor(const DeferredFront<S, Buffer>& h)
+constexpr const auto& operand_tensor(DeferredKey key, const DeferredFront<S, Buffer>& h)
 {
-    return DeferredAccess::tensor(h);
+    return DeferredAccess::tensor(key, h);
 }
 
 /// The wait an op does for an operand between its configure and its first unpack: none for a Tensor (its wait, if

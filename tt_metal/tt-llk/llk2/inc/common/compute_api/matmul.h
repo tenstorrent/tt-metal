@@ -76,14 +76,28 @@ inline __attribute__((always_inline)) auto matmul(const Tensor<A, RA>& in0, cons
     return detail::matmul<Mods>(in0, in1, acc, detail::NoArrive {});
 }
 
+namespace detail
+{
+/// matmul's deferred entry: holds the DeferredKey to the handles' tensors.
+struct MatmulDeferred
+{
+    template <matmul_modifiers Mods, class In0, class In1, const auto& Dst, class RD>
+    static inline __attribute__((always_inline)) auto run(const In0& in0, const In1& in1, const Tensor<Dst, RD>& acc)
+    {
+        const DeferredKey key;
+        return matmul<Mods>(operand_tensor(key, in0), operand_tensor(key, in1), acc, [&]() __attribute__((always_inline)) {
+            arrive(in0);
+            arrive(in1);
+        });
+    }
+};
+} // namespace detail
+
 /// matmul with deferred inputs (compute_api/deferred.h): each DeferredFront is waited for after the unpack configure.
 template <matmul_modifiers Mods = matmul_modifiers {}, class In0, class In1, const auto& Dst, class RD, if_deferred_operands<In0, In1> = 0>
 inline __attribute__((always_inline)) auto matmul(const In0& in0, const In1& in1, const Tensor<Dst, RD>& acc)
 {
-    return detail::matmul<Mods>(detail::operand_tensor(in0), detail::operand_tensor(in1), acc, [&]() __attribute__((always_inline)) {
-        detail::arrive(in0);
-        detail::arrive(in1);
-    });
+    return detail::MatmulDeferred::run<Mods>(in0, in1, acc);
 }
 
 } // namespace llk

@@ -113,6 +113,11 @@ _MUST_NOT_COMPILE = {
     24: "use of deleted function",  # copy assignment
     25: "use of deleted function",  # move assignment
     26: "use of deleted function",  # passed by value
+    # the library's path to a handle's tensor needs a DeferredKey (only the ops' deferred entries make one)
+    27: "DeferredAccess::tensor(const llk::DeferredFront",  # no overload without the key
+    28: "operand_tensor(const llk::DeferredFront",  # no overload without the key
+    29: "is private within this context",  # DeferredKey {}
+    30: "is private within this context",  # operand_tensor({}, h)
 }
 _DEVICE_ONLY = {21, 22}
 

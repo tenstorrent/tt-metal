@@ -10,3 +10,8 @@
 inline int llk_assert_failures = 0;
 
 #define LLK_ASSERT(condition, message) ((condition) ? void(0) : void(++llk_assert_failures))
+
+// compute_api/deferred.h's always-on trap for an empty (moved-from) deferred handle: counted here too, so the host test
+// sees it fire (on the device it stops the core).
+inline int llk_deferred_traps = 0;
+#define LLK_DEFERRED_EMPTY_TRAP() void(++llk_deferred_traps)
