@@ -109,3 +109,17 @@ Next, in this order:
   lane's lock" -- bash tt-project/t1666/box1666.sh yyz2-c21u08`, then `finish1666.sh <its run folder>`); a clean-up that
   could not run: ledger entry for task 1656's files with undo `bash tt-project/t1666/scratch/undo/undo1656.sh yyz2-c21u08`,
   7 d, entry 8583 stays open. Then the hand-off (no_push).
+
+## State at 19:04 EST (run 6439, after its 3rd compaction)
+
+- Dry runs, all ok (8 ok, 0 miss each): 1603, 1653, 1622, 1633, 1644, 1654, 1660 (`dry1666.sh`), `t1526/arm1526d.sh`
+  (`dry1526d.sh`: static, A, B, C, D, E, G, F; rc 0 at 19:03 EST). `t1467/flashtask1467.sh` (`dry1467t.sh`, new):
+  static, A, B, C, D, E, G ok; case F (about 90 s) was still running at 19:03 EST, rc file
+  `state/runs/6439/dry1467t.rc`.
+- yyz2-d30u08: done at 18:54 EST (ledger entry 8783). yyz2-c21u08: `box1666-c21u08-2` still waits on the lane's
+  lock (a ttproject post-land check, pid 2027929, shared, since 18:46 EST).
+- Bodies left with the old trap in the tracked tree (git grep at 19:02 EST): `t1486/author1486.sh`, `port1486.sh`,
+  `prof1486.sh` (finished task 1486, not in the spec's list). `port1467task.py` names port1486.sh and prof1486.sh as
+  inputs it can take: next, try it on both into `scratch/`; author1486.sh runs the authors' own test under
+  `timeout -k`, which the stop-file port does not fit.
+- Exact next step: as in "State at 18:58 EST" (finish1666.sh once the c21u08 run ended, then the hand-off).
