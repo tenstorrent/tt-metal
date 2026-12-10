@@ -653,6 +653,14 @@
     DS_PREFILL_REUSE_MODEL=1 pytest models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_determinism.py -vvv --tb=short -k kimi_k3_1 || exit $?
     LOGURU_LEVEL=ERROR pytest models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_perf.py::test_sparse_mla_perf -k kimi_k3_1 -vvv --tb=short || exit $?
     LOGURU_LEVEL=ERROR pytest models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_perf.py::test_sparse_mla_perf -k glm_5_3 -vvv --tb=short || exit $?
+    # Mistral Large 4 host contracts on a mock Galaxy (no device): config and layer schedules, stage layout and DRAM
+    # capacity, weight shapes and cache rules, start-up cache completeness, LeRoPE/SSMax tables, the checkpoint reader on
+    # hand-made files, the perf model, the KV migration table. Last, so it cannot mask the device tests above. The tests
+    # that read the real checkpoint, the serving golden or a prepared weight cache are deselected by node id: CI stages
+    # none of them. A skip fails the step, so a test that starts skipping cannot pass green.
+    T=models/demos/deepseek_v3_d_p/tests
+    TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_galaxy.yaml pytest $T/test_mistral_large_4_config.py $T/test_mistral_large_4_layout.py $T/test_mistral_large_4_startup.py $T/test_mistral_large_4_weights.py $T/test_mistral_large_4_ssmax_lerope.py $T/test_mistral_large_4_perf_model.py $T/test_kv_sharing.py $T/test_kv_chunk_table.py::test_mistral_large_4_table_publishes_72_bf16_export_rows models/demos/deepseek_v3_d_p/reference/mistral_large_4/tests/test_checkpoint.py::test_dequantize_fp8_blocks_hand_values models/demos/deepseek_v3_d_p/reference/mistral_large_4/tests/test_checkpoint.py::test_reader_reads_a_written_checkpoint --deselect $T/test_mistral_large_4_config.py::test_hf_config_equals_the_checkpoint_config_on_disk --deselect $T/test_mistral_large_4_config.py::test_serving_golden_covers_every_kv_slot --deselect $T/test_mistral_large_4_startup.py::test_set_lerope_alpha_from_the_checkpoint --deselect $T/test_mistral_large_4_startup.py::test_runtime_start_up_from_the_prepared_cache --deselect $T/test_mistral_large_4_weights.py::test_real_layer_state_dict --deselect $T/test_mistral_large_4_weights.py::test_moe_block_nonrouted_weights --deselect $T/test_mistral_large_4_weights.py::test_prepared_layer_cache --deselect $T/test_mistral_large_4_weights.py::test_routed_expert_slot_holds_the_block_expert -vvv --tb=short -rs | tee /tmp/ml4_host_contracts.out
+    if grep -qE "[0-9]+ skipped" /tmp/ml4_host_contracts.out; then echo "ML4 host contracts: a test skipped" >&2; exit 1; fi
     exit $exit_code
   # The D2DStreamServiceTest gtest negative tests log the TT_FATALs they provoke, unmarked.
   ai_summary:
