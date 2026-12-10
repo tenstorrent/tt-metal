@@ -13,11 +13,8 @@
  * sticks, one forwarder per link); GroupNorm uses the same protocol with its
  * own stick_bytes and one forwarder per exchanged mesh axis. Each GroupNorm
  * forwarder is set up as a lone forwarder (num_forwarders = 1, max_rounds = 1,
- * num_chunks_per_device = 1) and passes the first DRAM page of its axis as
- * forwarder_index, 0 for the first axis and ring_size of the first axis for the
- * second. A check that forwarder_index < num_forwarders, or
- * DIT_NORM_RUNTIME_ROWS on the GroupNorm side (its present counts scale with
- * forwarder_index), would break that.
+ * num_chunks_per_device = 1) and gets the first DRAM page of its axis as
+ * page_offset: 0 for the first axis, the first axis's ring_size for the second.
  *
  * One forwarder core per fabric link (num_forwarders = min(num_links,
  * num_workers)). It owns a contiguous GROUP of worker cores on this chip and
@@ -81,6 +78,7 @@ constexpr uint32_t ring_size = get_arg(args::ring_size);
 constexpr uint32_t num_forwarders = get_arg(args::num_forwarders);
 constexpr uint32_t stick_bytes = get_arg(args::stick_bytes);    // 128 (32 fp32)
 constexpr uint32_t packet_bytes = get_arg(args::packet_bytes);  // one of the two packet buffers
+constexpr uint32_t page_offset = get_arg(args::page_offset);    // first stats page of this exchange
 #ifdef DIT_NORM_RUNTIME_ROWS
 constexpr uint32_t num_workers = get_arg(args::num_workers);
 constexpr uint32_t workers_per_forwarder = get_arg(args::workers_per_forwarder);
@@ -210,7 +208,8 @@ void kernel_main() {
         }
 
         // Page (my_device, forwarder, r) — same DRAM address on every chip.
-        const uint32_t page_idx = my_device_index * num_chunks_per_device + forwarder_index * max_rounds + r;
+        const uint32_t page_idx =
+            page_offset + my_device_index * num_chunks_per_device + forwarder_index * max_rounds + r;
         const uint64_t dram_dest = tt::tt_fabric::linear::addrgen_detail::get_noc_address(stats_dram, page_idx, 0);
         {
             DeviceZoneScopedN("F_FABRIC");

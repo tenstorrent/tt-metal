@@ -345,9 +345,9 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
         uint32_t device_index = 0;
         uint32_t num_targets_forward = 0;
         uint32_t num_targets_backward = 0;
-        // First stats page this axis's forwarder writes; it gets this as its
-        // forwarder_index, so its pages are page_offset + device_index
-        // (num_chunks_per_device == 1, max_rounds == 1).
+        // First stats page this axis's forwarder writes, so its pages are
+        // page_offset + device_index (num_chunks_per_device == 1,
+        // max_rounds == 1).
         uint32_t page_offset = 0;
     };
     std::vector<AxisExchange> exchanges;
@@ -1221,6 +1221,7 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
                         {"packet_bytes", packet_bytes},
                         {"max_rounds", max_rounds},
                         {"num_chunks_per_device", num_chunks_per_device},
+                        {"page_offset", ex.page_offset},
                     },
                 .runtime_arg_schema =
                     {
@@ -1278,14 +1279,12 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
 
             KernelRunArgs forwarder_run_args{.kernel = FORWARDER[f]};
             forwarder_run_args.common_runtime_arg_values = {{"my_device_index", ex.device_index}};
-            // forwarder_index. The kernel writes page device_index *
-            // num_chunks_per_device + forwarder_index * max_rounds, so this
-            // places the axis's pages at page_offset. group_size: the masters
-            // coalesced by this forwarder.
+            // forwarder_index 0, the only forwarder on this axis; group_size: the masters coalesced by this
+            // forwarder.
             AddRuntimeArgsForNode(
                 forwarder_run_args.runtime_arg_values,
                 forwarder_core,
-                {{"forwarder_index", ex.page_offset}, {"group_size", num_masters}});
+                {{"forwarder_index", 0u}, {"group_size", num_masters}});
             forwarder_run_args.runtime_array_arg_values["worker_noc_x"][forwarder_core] = master_noc_x;
             forwarder_run_args.runtime_array_arg_values["worker_noc_y"][forwarder_core] = master_noc_y;
             forwarder_run_args.common_runtime_array_arg_values = {

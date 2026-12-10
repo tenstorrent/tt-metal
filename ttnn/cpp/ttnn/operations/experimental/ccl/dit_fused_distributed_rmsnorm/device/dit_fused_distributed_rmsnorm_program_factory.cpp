@@ -1387,6 +1387,7 @@ std::pair<ProgramSpec, ProgramRunArgs> build_program(
                     {"packet_bytes", unit_packet_bytes},
                     {"num_workers", num_workers},
                     {"workers_per_forwarder", workers_per_forwarder},
+                    {"page_offset", 0u},
                 },
             .runtime_arg_schema =
                 {
