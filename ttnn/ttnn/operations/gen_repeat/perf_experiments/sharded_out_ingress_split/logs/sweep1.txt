@@ -1,0 +1,80 @@
+== r1 base
+BENCH_OK case=r1 impl=gen bit-exact against torch x.repeat (launch 1)
+BENCH_MEDIAN r1_gen median_us=1.353 programs_per_launch=1 launches=11 brisc_us=1.346 ncrisc_us=0.988 cores=110 fw_us=1.921
+== r1 cand
+BENCH_OK case=r1 impl=gen bit-exact against torch x.repeat (launch 1)
+BENCH_MEDIAN r1_gen median_us=1.129 programs_per_launch=1 launches=11 brisc_us=1.127 ncrisc_us=0.790 cores=110 fw_us=2.171
+== r2 base
+BENCH_OK case=r2 impl=gen bit-exact against torch x.repeat (launch 1)
+BENCH_MEDIAN r2_gen median_us=1.753 programs_per_launch=1 launches=11 brisc_us=1.741 ncrisc_us=1.400 cores=110 fw_us=2.321
+== r2 cand
+BENCH_OK case=r2 impl=gen bit-exact against torch x.repeat (launch 1)
+BENCH_MEDIAN r2_gen median_us=1.430 programs_per_launch=1 launches=11 brisc_us=1.428 ncrisc_us=1.085 cores=110 fw_us=2.473
+== r3 base
+BENCH_OK case=r3 impl=gen bit-exact against torch x.repeat (launch 1)
+BENCH_MEDIAN r3_gen median_us=1.379 programs_per_launch=1 launches=11 brisc_us=1.372 ncrisc_us=1.030 cores=110 fw_us=1.945
+== r3 cand
+BENCH_OK case=r3 impl=gen bit-exact against torch x.repeat (launch 1)
+BENCH_MEDIAN r3_gen median_us=1.256 programs_per_launch=1 launches=11 brisc_us=1.256 ncrisc_us=0.902 cores=110 fw_us=2.293
+== r8 base
+BENCH_OK case=r8 impl=gen bit-exact against torch x.repeat (launch 1)
+BENCH_MEDIAN r8_gen median_us=2.259 programs_per_launch=1 launches=11 brisc_us=2.249 ncrisc_us=1.607 cores=110 fw_us=2.825
+== r8 cand
+Traceback (most recent call last):
+  File "/localdev/pmilojevic/campaign/bh-qb-15/slots/chip0/generated/meta/gen_repeat/bench/bench_median.py", line 19, in <module>
+    for row in csv.DictReader(open(sys.argv[1])):
+IndexError: list index out of range
+BENCH_OK case=r8 impl=gen bit-exact against torch x.repeat (launch 1)
+SAFE_PYTEST_RESULT: FAIL (pytest exit code: 70; wrapper exit: 1)
+== r9 base
+BENCH_OK case=r9 impl=gen bit-exact against torch x.repeat (launch 1)
+BENCH_MEDIAN r9_gen median_us=2.575 programs_per_launch=1 launches=11 brisc_us=2.571 ncrisc_us=1.633 cores=110 fw_us=3.146
+== r9 cand
+BENCH_OK case=r9 impl=gen bit-exact against torch x.repeat (launch 1)
+BENCH_MEDIAN r9_gen median_us=2.241 programs_per_launch=1 launches=11 brisc_us=2.241 ncrisc_us=1.740 cores=110 fw_us=3.292
+== r7 base
+BENCH_OK case=r7 impl=gen bit-exact against torch x.repeat (launch 1)
+BENCH_MEDIAN r7_gen median_us=2.050 programs_per_launch=1 launches=11 brisc_us=2.043 ncrisc_us=1.631 cores=110 fw_us=2.618
+== r7 cand
+BENCH_OK case=r7 impl=gen bit-exact against torch x.repeat (launch 1)
+BENCH_MEDIAN r7_gen median_us=1.696 programs_per_launch=1 launches=11 brisc_us=1.696 ncrisc_us=1.349 cores=110 fw_us=2.737
+== r13 base
+BENCH_OK case=r13 impl=gen bit-exact against torch x.repeat (launch 1)
+BENCH_MEDIAN r13_gen median_us=2.419 programs_per_launch=1 launches=11 brisc_us=2.419 ncrisc_us=1.770 cores=110 fw_us=2.987
+== r13 cand
+BENCH_OK case=r13 impl=gen bit-exact against torch x.repeat (launch 1)
+BENCH_MEDIAN nosignposts_11 median_us=2.088 programs_per_launch=1 launches=11 brisc_us=2.088 ncrisc_us=1.405 cores=nan fw_us=3.132
+== r14 base
+BENCH_OK case=r14 impl=gen bit-exact against torch x.repeat (launch 1)
+BENCH_MEDIAN r14_gen median_us=7.811 programs_per_launch=1 launches=11 brisc_us=7.796 ncrisc_us=2.499 cores=110 fw_us=8.376
+== r14 cand
+== r8 cand
+BENCH_OK case=r8 impl=gen bit-exact against torch x.repeat (launch 1)
+BENCH_MEDIAN r8_gen median_us=2.076 programs_per_launch=1 launches=11 brisc_us=2.076 ncrisc_us=1.584 cores=110 fw_us=3.125
+== r14 cand
+BENCH_OK case=r14 impl=gen bit-exact against torch x.repeat (launch 1)
+BENCH_MEDIAN r14_gen median_us=7.417 programs_per_launch=1 launches=11 brisc_us=7.411 ncrisc_us=1.572 cores=110 fw_us=8.450
+== r12 base
+BENCH_OK case=r12 impl=gen bit-exact against torch x.repeat (launch 1)
+BENCH_MEDIAN r12_gen median_us=16.973 programs_per_launch=1 launches=11 brisc_us=16.967 ncrisc_us=4.559 cores=4 fw_us=17.463
+== r12 cand
+BENCH_OK case=r12 impl=gen bit-exact against torch x.repeat (launch 1)
+BENCH_MEDIAN r12_gen median_us=16.977 programs_per_launch=1 launches=11 brisc_us=16.961 ncrisc_us=4.558 cores=4 fw_us=17.476
+== r16 base
+BENCH_OK case=r16 impl=gen bit-exact against torch x.repeat (launch 1)
+BENCH_MEDIAN r16_gen median_us=3.994 programs_per_launch=1 launches=11 brisc_us=3.981 ncrisc_us=3.624 cores=110 fw_us=4.554
+== r16 cand
+BENCH_OK case=r16 impl=gen bit-exact against torch x.repeat (launch 1)
+BENCH_MEDIAN r16_gen median_us=3.777 programs_per_launch=1 launches=11 brisc_us=3.777 ncrisc_us=3.244 cores=110 fw_us=4.820
+== r23 base
+BENCH_OK case=r23 impl=gen bit-exact against torch x.repeat (launch 1)
+BENCH_MEDIAN r23_gen median_us=2.356 programs_per_launch=1 launches=11 brisc_us=2.350 ncrisc_us=1.952 cores=110 fw_us=2.916
+== r23 cand
+BENCH_OK case=r23 impl=gen bit-exact against torch x.repeat (launch 1)
+BENCH_MEDIAN r23_gen median_us=2.263 programs_per_launch=1 launches=11 brisc_us=2.261 ncrisc_us=1.878 cores=110 fw_us=3.304
+== r21 base
+BENCH_OK case=r21 impl=gen bit-exact against torch x.repeat (launch 1)
+BENCH_MEDIAN r21_gen median_us=47.673 programs_per_launch=1 launches=11 brisc_us=47.662 ncrisc_us=1.125 cores=110 fw_us=48.236
+== r21 cand
+BENCH_OK case=r21 impl=gen bit-exact against torch x.repeat (launch 1)
+BENCH_MEDIAN r21_gen median_us=45.668 programs_per_launch=1 launches=11 brisc_us=45.661 ncrisc_us=1.216 cores=110 fw_us=46.722

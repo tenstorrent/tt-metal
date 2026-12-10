@@ -13,3 +13,7 @@
 {"event":"verdict","idea":"sharded_out_ingress_split","verdict":"WIN","r0":[1.824,1.227],"note":"r0 superseded by shard_gather dual3 (0.98); guards r2 1.753->1.604, r7 2.05->1.72, r13 2.42->2.19, r14 7.81->7.35, r3 +2.5%","ts":"2026-12-10T15:34:12+01:00"}
 {"event":"verdict","idea":"shard_gather_issue_cost","verdict":"WIN","r0":[1.824,0.98],"r1":[1.357,0.982],"r18":[6.412,2.603],"s2":"+3.6% (3.91->4.05)","ts":"2026-12-10T15:34:12+01:00"}
 {"event":"graduation","idea":"shard_gather_issue_cost dual3 + always-gather rule","r0":[1.83,0.981],"r1":[1.357,0.984],"r18":[6.45,2.587],"carve_out":"stick > NOC_MAX_BURST_SIZE -> spread (feasibility)","golden":"74/6","unit":"376 passed","ts":"2026-12-10T15:34:12+01:00"}
+{"event":"not_graduated","idea":"dram_aware_placement","reason":"traced e2e regression r25 1.74->4.40, r10 3.05->8.83 us/call","ts":"2026-12-10T15:44:42+01:00"}
+{"event":"not_graduated","idea":"single_risc_small_core","reason":"traced e2e flat; dual path; split_smart r12 17->45","ts":"2026-12-10T15:44:42+01:00"}
+{"event":"not_graduated","idea":"sharded_out_ingress_split","reason":"superseded on r0 by shard gather (0.98); guard-only wins recorded as next lever","ts":"2026-12-10T15:44:42+01:00"}
+{"event":"final","r0":[1.979,0.979,1.897],"r10":[1.042,0.888,0.903],"r11":[0.993,0.836,0.899],"r25":[0.989,0.841,0.941],"golden":"74/6","no_regression":true,"ts":"2026-12-10T15:44:42+01:00"}

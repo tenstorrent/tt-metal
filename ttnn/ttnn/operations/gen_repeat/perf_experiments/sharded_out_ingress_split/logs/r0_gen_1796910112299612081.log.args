@@ -1,0 +1,1 @@
+BENCH_KERNEL_DIR=/localdev/pmilojevic/campaign/bh-qb-15/slots/chip0/ttnn/ttnn/operations/gen_repeat/perf_experiments/sharded_out_ingress_split/kernels_dyn EXP_DYN=1 EXP_DEFS=GR_WALT,GR_RALT

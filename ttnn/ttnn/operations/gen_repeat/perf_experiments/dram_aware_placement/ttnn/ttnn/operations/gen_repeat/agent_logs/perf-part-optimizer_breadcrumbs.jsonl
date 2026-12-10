@@ -1,0 +1,1 @@
+{"event":"measure","details":"r25: base 0.841; opt(rNoC1,wNoC0) 0.838/0.861 flat; base with NoC swaps flat or worse; opt with reader+writer on NoC0 0.750; column stacks 0.92 (worse). Re-checking opt r0w0.","ts":"2026-12-10T14:44:26+01:00"}

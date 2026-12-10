@@ -204,3 +204,101 @@ deleted · `49e13b589e2` 4-page blocks. Experiment dirs: `perf_experiments/{spre
 Summary: 3 subagent ideas measured plus 1 follow-up. 3 graduated plus the deletion (operator candidate 1); 1 was a WIN that was not
 graduated (stationary_direct_write, superseded on most of its domain). r2 is 7.81 → 2.01 us and r3 is 7.82 → 1.63 us, both now
 ahead of stock. No in-scope regression. r23 is a pre-existing loss that remains.
+
+## Perf 2 — round 2 of 2 (perf tournament)
+- Date: 2026-12-10. Board: Blackhole p150b, chip 0 of bh-qb-15, 110 worker cores (11x10), 1350 MHz.
+- Instrument: `DEVICE KERNEL DURATION [ns]`, median of 11 launches after the first, one profiled process per case
+  and side (`generated/meta/gen_repeat/bench/bench_cases.py::test_bench_direct` + `bench_median.py`), summed over a
+  call's programs. One run per cell; a difference within 2–3 % is noise.
+- Scope (operator): r0, r10, r11 and the control r25 (6 to 32 tiles), measured and targeted. The guard set is
+  r1..r9, r12..r24. The flagged p1 was not a target of this round. No SUPPORTED change, and no precision lever
+  touched: this is pure data movement under a bit-exact gate.
+- `ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp` does not exist in this tree. The permanent zones are now
+  `GEN_REPEAT_ZONE("<stage>")` (`kernels/gen_repeat_zones.hpp`, see graduation 1).
+
+### Measured breakdown (zones off; ablation stubs the payload and keeps the CB sync, peeled cumulatively; us)
+| case | full | no NoC writes | no NoC reads | neither | empty kernels |
+|---|---|---|---|---|---|
+| r10 (16x16 tile, 24 cores x 1 unit) | 0.890 | 0.684 | 0.604 | 0.399 | 0.184 |
+| r25 (32x32, 6 cores x 1 unit) | 0.839 | 0.626 | 0.533 | 0.304 | 0.090 |
+| r0 (110-core spread split) | 1.830 | 1.065 | 1.700 | 0.416 | 0.181 |
+
+Ranked:
+1. **r0: spread-split writes into the 4 out-shard cores (0.77 us).** The reads are hidden behind them: 0.65 us once the
+   writes are gone. 110 cores store 32 KiB into each of 4 cores in grid row 0. Forcing today's out-stationary gather
+   onto r0 gave 2.48 us (4.67 on one RISC): it was issue-bound at ~34 ns per 256 B local read.
+2. **r10/r11/r25: a serial, latency-bound chain.** It runs launch → DRAM read round trip (~0.3 us) → CB handoff →
+   write + ack (~0.23 us). The writer's non-NoC setup costs ~0.2 us on BRISC (r25 'neither' 0.255 vs empty 0.056),
+   but it is hidden behind the read.
+
+No DM roofline applies: r10/r25 move 16 KiB and are latency-bound. For the r0 write ingress, a link-width estimate
+(no NPE binary on this host) gives a floor of 0.38 us on one NoC, against a 0.77 us measured cost.
+
+### Portfolio and verdicts (one perf-part-optimizer each, in parallel; all variants bit-exact)
+| idea | verdict | before → after (us) | domain / decision |
+|---|---|---|---|
+| operator candidate 1: stage zones compiled only on request (coordinator, no subagent) | **WIN, graduated** | r10 1.034 → 0.890, r11 0.985 → 0.846, r25 0.987 → 0.839, r0 1.996 → 1.830 | every kernel of every regime: removes instructions only |
+| `shard_gather_issue_cost`: out-stationary gather with the read state set once, raw cmd-buf issue, the shard walk per run of pages, reads alternating over 2 command buffers (`k_dual3`) | **WIN, graduated** | r0 1.830 → **0.981**, r1 1.357 → 0.984, r18 6.45 → 2.587; subagent extras: one-core shard 16.13 → 5.93 (spread 7.22), s8 x in DRAM 2.10 → 1.32 | every sharded out (the GATHER_BALANCE / GATHER_MIN_BYTES rule is deleted). Measured regression s2 (TILE, H x2, sources on other cores) 3.91 → 4.05 (+3.6 %, still 2.7x faster than spread): accepted rather than a second walk path. Feasibility carve-out: sticks over NOC_MAX_BURST_SIZE go to the spread split. 3 or 4 command buffers measured slower (1.71 / 1.80) |
+| `sharded_out_ingress_split`: per-core runtime NoC (rows ≥ grid.y/2: reader NoC1, writer NoC0), one kernel group, `noc_local_state_init` | WIN, **not graduated** | r0 1.824 → 1.227; guards r2 1.753 → 1.604, r7 2.05 → 1.72, r13 2.42 → 2.19, r14 7.81 → 7.35, r21 47.7 → 46.0, r3 1.378 → 1.413 (+2.5 %) | superseded on r0, the only target it served, by the gather (0.98). Its other wins are on guard cases outside this round's targets, and it needs firmware-internal NoC re-init in two kernels. Recorded as the next lever for the spread split. Per-core-group variants raised FW duration 2–3x |
+| `dram_aware_placement`: per-unit core choice by a DRAM-port row model, reader + writer on NoC0 (host only) | WIN on kernel time, **not graduated: measured end-to-end regression** | kernel r25 0.843 → 0.759, r10 0.891 → 0.675, r11 0.841 → 0.758; but traced back-to-back calls (`perf_experiments/dram_aware_placement/test_e2e_trace.py`, 500 calls per trace) r25 1.74 → **4.40**, r10 3.05 → **8.83**, r11 1.75 → **4.45** us per call | scattered single-core ranges multiply dispatch cost (FW duration r25 1.31 → 2.67). Ungated NoC0+NoC0 also regresses busy grids (r20 45.6 → 82.6). The kernel-time win is not real end-to-end |
+| `single_risc_small_core`: `tiny_smart`, a host page list and each RISC running read → write for its half of the units, BRISC-only on one-unit cores | WIN on kernel time, **not graduated** | kernel r25 0.842 → 0.774, r11 0.844 → 0.775, r10 0.891 → 0.844 (24 cores) / 0.807 (12); traced per call flat (r25 1.74 → 1.74, r10 3.05 → 3.05; at 12 cores 2.45 both) | it needs a second kernel path on top of the reader + writer pair. The one-path form (`split_smart`) is flat on the focus cases and a measured regression on r12 (17.0 → 45.0). The targets already meet stock after graduation 1, and the gain does not survive end-to-end, so the dual-path debt is not paid. Recorded option |
+
+### Graduated
+1. **operator candidate 1: graduated** — `46ad042ed1a`. Every `DeviceZoneScopedN` became `GEN_REPEAT_ZONE`, which is a
+   zone only when the descriptor sets the define `GEN_REPEAT_STAGE_ZONES`. That happens with knob `STAGE_ZONES`,
+   default from env `GEN_REPEAT_STAGE_ZONES=1` at import, and the knob is in the plan cache key; the define is in
+   generic_op's program hash. Every zone stays in source. Before → after: r10 1.034 → 0.890, r11 0.985 → 0.846,
+   r25 0.987 → 0.839, r0 1.996 → 1.830 us. Zones on, it reproduces the old numbers (r10 1.023). Golden is green
+   with zones off and on.
+2. **shard gather issue cost** — `82c0f61e71e`. It is the only sharded-out kernel, applied wherever the out shape
+   allows it. The predicate that kept small sharded outs on the spread split is deleted. Carve-out (feasibility): a
+   stick over NOC_MAX_BURST_SIZE (16 KiB on Blackhole) takes the spread split. It is now the path for r0 and r1 (4
+   cores, one program), and r18 stays on it.
+
+### Whole op, gen (final) vs stock, us (median of 11; gen zones off; stock from this round where marked *, else the operator's A/B)
+| case | gen before Perf 2 (operator) | gen final | stock | |
+|---|---|---|---|---|
+| r0 fp32 RM HS4 → HS4, W x2 | 1.979 | **0.979** | 1.897* | win 1.94x (was 0.96x) |
+| r1 bf16 twin of r0 | 1.54 | 0.980 | 1.86 | win |
+| r2 | 2.03 | 1.764 | 5.90 | win |
+| r3 | 1.65 | 1.381 | 5.81 | win |
+| r4 | 2.16 | 1.998 | 2.226* | win |
+| r5 | 2.20 | 2.038 | 2.328* | win |
+| r6 | 2.18 | 2.014 | 2.178* | win |
+| r7 | 2.21 | 2.041 | 2.260* | win |
+| r8 | 2.42 | 2.259 | 2.75 | win |
+| r9 | 2.73 | 2.590 | 2.91 | win |
+| r10 16x16 tile | 1.042 | **0.888** | 0.903* | tie (1.7 %, inside noise; was 0.86x) |
+| r11 transposed tile | 0.993 | **0.836** | 0.899* | win 1.08x (was 0.90x) |
+| r12 | 17.14 | 17.005 | 37.08 | win |
+| r25 control, default tile | 0.989 | **0.841** | 0.941* | win 1.12x (was 0.95x) |
+Guard set (Perf 1 table → now): r13 2.55 → 2.375, r14 7.88 → 7.735, r15 2.75 → 2.536, r16 4.21 → 3.980,
+r17 15.47 → 15.351, r18 6.45 → 2.579, r19 8.21 → 7.985, r20 46.00 → 45.887, r21 47.45 → 47.259, r22 15.99 → 15.839,
+r23 2.51 → 2.347 (stock 2.274*: still trails, by 3.2 %, and it is no worse), r24 5.39 → 5.256. Programs per call:
+1 everywhere. No case regressed. Every case that beat stock before still does.
+
+- Traced end-to-end (`ttnn.execute_trace` of 500 back-to-back calls, us per call): gen r0 1.64, r10 3.05, r11 1.74,
+  r25 1.74. Stock is r0 5.23, r10 5.22, r11 5.24. Finding for the operator: in a trace a tiny call is dispatch-bound,
+  with a floor of ~1.74 us for ≤ 6 cores. On r10 the per-call cost follows the core count: 24 cores 3.05, 12 cores
+  2.45, 11 cores 2.08, 6 cores 1.74. Fewer cores loses on kernel time (6 cores 0.956), so the core count was left
+  alone under this round's kernel-time goal.
+- Host time per call: not measured. The changes add one cache-key element and no per-call work.
+- Golden: 74 passed / 6 skipped (INVALID), bit-exact. Unit dir `tests/ttnn/unit_tests/operations/gen_repeat/`: 376
+  passed. A decoy-call gather check (output landing on stale L1) passes on r0, r1, r8, r9 and r18
+  (`perf_experiments/shard_gather_issue_cost/test_gather_correct.py`).
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| `noc_async_read` (and `noc_async_read_one_packet_set_state` / `_with_state`) | capability | No stateful read that keeps the source coordinate across reads while only the source address and destination change. No batched-count variant: the read counter is bumped per read. No way to issue a read on a second command buffer (the RISC's idle `write_cmd_buf`) so that one buffer's ~25–35-cycle busy window is hidden; kernel_lib has no stateful or multi-buffer read helper. | 2476 (r0 gather, `noc_async_read`) | 980 (set state once + raw cmd-buf issue + per-run walk + 2 buffers) | gen_repeat_shard_gather.cpp:62 (issue_read / issue_read_on) |
+| `TensorAccessor::shard_pages` iteration | ergonomics | Walking a shard page by page pays the iterator's per-page decomposition. To skip it the caller has to combine `num_contiguous_pages` with `page_in_shard()` and advance the iterator by a run by hand (`it += run`), clamped to a slice end. Nothing in the header says that this combination is the cheap way to stream a height shard. | 2401 (per-page walk, stateful issue) | 1679 (per-run walk, same issue) | gen_repeat_shard_gather.cpp:164 (the `out_runs` loop) |
+The kernel-head `RAW-LLK BYPASS (Perf 2 ...)` comment in `gen_repeat_shard_gather.cpp` carries the justification. Graduation 1 bypasses
+nothing: it wraps `DeviceZoneScopedN` in a macro.
+
+### Commits
+`46ad042ed1a` stage zones on request · `82c0f61e71e` shard gather issue cost + always-gather rule. Experiment dirs:
+`perf_experiments/{ablation_r2,shard_gather_issue_cost,sharded_out_ingress_split,dram_aware_placement,single_risc_small_core}`.
+Summary: 4 subagent ideas plus operator candidate 1 were measured. 2 graduated (candidate 1, shard_gather_issue_cost),
+and 3 were kernel-time WINs not graduated: one superseded, one an end-to-end regression, one flat end-to-end with
+dual-path debt. r0 is 1.979 → 0.979 us (stock 1.897), r11 0.993 → 0.836 (stock 0.899), r25 0.989 → 0.841
+(stock 0.941), and r10 1.042 → 0.888 (stock 0.903, a tie). No regression.
