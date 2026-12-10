@@ -1966,3 +1966,37 @@ def test_transpose_hw_sharded_rm_output_row_widths(device, h, w, dtype):
     actual = ttnn.to_torch(tt_output)
     mismatches = int((actual != expected).sum())
     assert mismatches == 0, f"{mismatches} of {expected.numel()} values differ"
+
+
+@pytest.mark.parametrize(
+    "h, dtype", [(2304, ttnn.float32), (4608, ttnn.bfloat16)], ids=["float32-2304", "bfloat16-4608"]
+)
+def test_transpose_hw_sharded_rm_output_rows_longer_than_a_noc_burst(device, h, dtype):
+    """Row-major WH transpose of one [h, 8] plane, height sharded on one core, into a WIDTH_SHARDED output on the
+    same core. Each output row of h datums is 9216 B, more than one NoC burst on Wormhole (8192 B)."""
+    torch.manual_seed(0)
+    torch_input = torch.randn((1, 1, h, 8), dtype=torch.float32).to(
+        torch.bfloat16 if dtype == ttnn.bfloat16 else torch.float32
+    )
+    core = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))})
+    input_mem_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(core, (h, 8), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    output_mem_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(core, (8, h), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    tt_input = ttnn.from_torch(
+        torch_input, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=input_mem_config
+    )
+
+    tt_output = ttnn.transpose(tt_input, 2, 3, memory_config=output_mem_config)
+
+    assert tt_output.memory_config().memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED
+    expected = torch_input.transpose(2, 3)
+    actual = ttnn.to_torch(tt_output)
+    mismatches = int((actual != expected).sum())
+    assert mismatches == 0, f"{mismatches} of {expected.numel()} values differ"
