@@ -54,7 +54,7 @@ def generate_input_dimensions(max_size: int) -> list[tuple[int, int]]:
     return dimensions
 
 
-# perf_fast_tilize.py publishes the 16-tile grid; functional checks that grid as well as the 25-tile one.
+# perf_fast_tilize.py imports the 16-tile grid; functional checks it as well as the 25-tile one.
 PERF_DIMENSIONS = generate_input_dimensions(16)
 DIMENSIONS = generate_input_dimensions(25)
 DIMENSIONS += [d for d in PERF_DIMENSIONS if d not in DIMENSIONS]

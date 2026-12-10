@@ -40,19 +40,20 @@ TILE_C = 32
 # Shared with perf_fast_tilize_full.py so the two sweeps stay aligned. The kernel
 # is row-only (rt_dim=1); ct_dim reaches 64, the most its MAX_UNITS_PER_ROW=16
 # four-tile units cover.
+FAST_TILIZE_FORMATS = [
+    *input_output_formats([DataFormat.Float16_b, DataFormat.Float32], same=True),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Bfp8_b),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Bfp4_b),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Bfp8_b),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Bfp4_b),
+]
 FAST_TILIZE_DEST_ACC = [DestAccumulation.No, DestAccumulation.Yes]
 FAST_TILIZE_CT_DIMS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 32, 64]
 
 
 @parametrize(
-    formats=[
-        *input_output_formats([DataFormat.Float16_b], same=True),
-        InputOutputFormat(DataFormat.Float16_b, DataFormat.Bfp8_b),
-        InputOutputFormat(DataFormat.Float16_b, DataFormat.Bfp4_b),
-        InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
-        InputOutputFormat(DataFormat.Float32, DataFormat.Bfp8_b),
-        InputOutputFormat(DataFormat.Float32, DataFormat.Bfp4_b),
-    ],
+    formats=FAST_TILIZE_FORMATS,
     dest_acc=FAST_TILIZE_DEST_ACC,
     dimensions=[(1, ct_dim) for ct_dim in FAST_TILIZE_CT_DIMS],
 )
