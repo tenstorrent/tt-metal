@@ -20,6 +20,7 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "api/dataflow/circular_buffer.h"
+#include "ttnn/cpp/ttnn/operations/aten_group_norm/device/kernels/aten_group_norm_args.hpp"
 
 namespace {
 constexpr uint32_t mode = get_named_compile_time_arg_val("mode");
@@ -76,12 +77,13 @@ void kernel_main() {
     constexpr auto out_args = TensorAccessorArgs<0>();
     constexpr auto mean_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
     constexpr auto rstd_args = TensorAccessorArgs<mean_args.next_compile_time_args_offset()>();
-    const uint32_t out_addr = get_common_arg_val<uint32_t>(0);
-    [[maybe_unused]] const uint32_t mean_addr = get_common_arg_val<uint32_t>(1);
-    [[maybe_unused]] const uint32_t rstd_addr = get_common_arg_val<uint32_t>(2);
-    const uint32_t unit_first = get_arg_val<uint32_t>(0);
-    const uint32_t unit_count = get_arg_val<uint32_t>(1);
-    [[maybe_unused]] const uint32_t is_stats_core = get_arg_val<uint32_t>(2);
+    namespace args = ::aten_group_norm::lanes;
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(args::writer_common::OUT_ADDR);
+    [[maybe_unused]] const uint32_t mean_addr = get_common_arg_val<uint32_t>(args::writer_common::MEAN_ADDR);
+    [[maybe_unused]] const uint32_t rstd_addr = get_common_arg_val<uint32_t>(args::writer_common::RSTD_ADDR);
+    const uint32_t unit_first = get_arg_val<uint32_t>(args::writer_rt::UNIT_FIRST);
+    const uint32_t unit_count = get_arg_val<uint32_t>(args::writer_rt::UNIT_COUNT);
+    [[maybe_unused]] const uint32_t is_stats_core = get_arg_val<uint32_t>(args::writer_rt::IS_STATS_CORE);
 
     Noc noc;
     const auto out_accessor = TensorAccessor(out_args, out_addr);
@@ -161,7 +163,8 @@ void kernel_main() {
             const auto mean_accessor = TensorAccessor(mean_args, mean_addr);
             const auto rstd_accessor = TensorAccessor(rstd_args, rstd_addr);
             for (uint32_t t = 0; t < group_tiles; ++t) {
-                noc_async_write(image_base + t * tile_bytes, mean_accessor.get_noc_addr(row0 * group_tiles + t), tile_bytes);
+                noc_async_write(
+                    image_base + t * tile_bytes, mean_accessor.get_noc_addr(row0 * group_tiles + t), tile_bytes);
                 noc_async_write(
                     image_base + (group_tiles + t) * tile_bytes,
                     rstd_accessor.get_noc_addr(row0 * group_tiles + t),
@@ -182,13 +185,15 @@ void kernel_main() {
             noc.write_zeros_l1_barrier();
             Semaphore<> arrived(sem_stats);
             arrived.wait_min(n_samples * num_groups);
-            auto* inbox = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(CircularBuffer(cb_stats_inbox).get_write_ptr());
+            auto* inbox =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(CircularBuffer(cb_stats_inbox).get_write_ptr());
             constexpr uint32_t group_cols_tiles = (num_groups + TILE_DIM - 1) / TILE_DIM;
             for (uint32_t gg = 0; gg < n_samples * num_groups; ++gg) {
                 const uint32_t n = gg / num_groups;
                 const uint32_t g = gg % num_groups;
                 const uint32_t tile = (n / TILE_DIM) * group_cols_tiles + g / TILE_DIM;
-                put_element(image_base + tile * tile_bytes, n % TILE_DIM, g % TILE_DIM, inbox[gg * seg_words + REC_MEAN]);
+                put_element(
+                    image_base + tile * tile_bytes, n % TILE_DIM, g % TILE_DIM, inbox[gg * seg_words + REC_MEAN]);
                 put_element(
                     image_base + (stat_tiles + tile) * tile_bytes,
                     n % TILE_DIM,

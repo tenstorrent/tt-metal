@@ -20,6 +20,7 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "api/dataflow/circular_buffer.h"
+#include "ttnn/cpp/ttnn/operations/aten_group_norm/device/kernels/aten_group_norm_args.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp"
 
 namespace {
@@ -42,10 +43,11 @@ constexpr bool ablate_bank_writes = (get_named_compile_time_arg_val("ablate") & 
 
 void kernel_main() {
     constexpr auto out_args = TensorAccessorArgs<0>();
-    const uint32_t out_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t start = get_arg_val<uint32_t>(0);
-    const uint32_t count = get_arg_val<uint32_t>(1);
-    [[maybe_unused]] const uint32_t write_noc_mask = get_arg_val<uint32_t>(3);
+    namespace args = ::aten_group_norm::nchw;
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(args::writer_common::OUT_ADDR);
+    const uint32_t start = get_arg_val<uint32_t>(args::writer_rt::START);
+    const uint32_t count = get_arg_val<uint32_t>(args::writer_rt::COUNT_TILES);
+    [[maybe_unused]] const uint32_t write_noc_mask = get_arg_val<uint32_t>(args::writer_rt::WRITE_NOC_MASK);
 
     Noc noc;
     const auto out_accessor = TensorAccessor(out_args, out_addr);
@@ -74,7 +76,10 @@ void kernel_main() {
                 if constexpr (ablate_writes) {
                 } else if constexpr (ablate_bank_writes) {
                     const uint32_t t = start + done + i;
-                    noc_async_write(src, out_accessor.get_noc_addr(t - t % 8 + get_arg_val<uint32_t>(2)), tile_bytes);
+                    noc_async_write(
+                        src,
+                        out_accessor.get_noc_addr(t - t % 8 + get_arg_val<uint32_t>(args::writer_rt::ABLATE_BANK)),
+                        tile_bytes);
                 } else if constexpr (write_noc_spread) {
                     const uint8_t tile_noc =
                         write_noc_policy == 1

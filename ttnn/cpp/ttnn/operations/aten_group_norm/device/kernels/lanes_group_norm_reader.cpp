@@ -30,6 +30,7 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "api/dataflow/circular_buffer.h"
+#include "ttnn/cpp/ttnn/operations/aten_group_norm/device/kernels/aten_group_norm_args.hpp"
 
 namespace {
 constexpr uint32_t mode = get_named_compile_time_arg_val("mode");
@@ -142,8 +143,8 @@ Unit unit_of(uint32_t u) {
         unit.row0 = (u % units_per_mat) * block_rows;
         unit.nrows = row_tiles - unit.row0 < block_rows ? row_tiles - unit.row0 : block_rows;
         const uint32_t ch_lo = unit.row0 * TILE_DIM;
-        const uint32_t ch_end = (unit.row0 + unit.nrows) * TILE_DIM < channels ? (unit.row0 + unit.nrows) * TILE_DIM
-                                                                               : channels;
+        const uint32_t ch_end =
+            (unit.row0 + unit.nrows) * TILE_DIM < channels ? (unit.row0 + unit.nrows) * TILE_DIM : channels;
         unit.g_lo = ch_lo / group_channels;
         unit.g_hi = (ch_end + group_channels - 1) / group_channels;
     } else if constexpr (cols_mode) {
@@ -169,13 +170,14 @@ void kernel_main() {
     constexpr auto x_args = TensorAccessorArgs<0>();
     constexpr auto w_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto b_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
-    const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
-    [[maybe_unused]] const uint32_t w_addr = get_common_arg_val<uint32_t>(1);
-    [[maybe_unused]] const uint32_t b_addr = get_common_arg_val<uint32_t>(2);
-    const uint32_t unit_first = get_arg_val<uint32_t>(0);
-    const uint32_t unit_count = get_arg_val<uint32_t>(1);
-    [[maybe_unused]] const uint32_t stats_x = get_arg_val<uint32_t>(2);
-    [[maybe_unused]] const uint32_t stats_y = get_arg_val<uint32_t>(3);
+    namespace args = ::aten_group_norm::lanes;
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(args::reader_common::X_ADDR);
+    [[maybe_unused]] const uint32_t w_addr = get_common_arg_val<uint32_t>(args::reader_common::WEIGHT_ADDR);
+    [[maybe_unused]] const uint32_t b_addr = get_common_arg_val<uint32_t>(args::reader_common::BIAS_ADDR);
+    [[maybe_unused]] const uint32_t stats_x = get_common_arg_val<uint32_t>(args::reader_common::STATS_X);
+    [[maybe_unused]] const uint32_t stats_y = get_common_arg_val<uint32_t>(args::reader_common::STATS_Y);
+    const uint32_t unit_first = get_arg_val<uint32_t>(args::reader_rt::UNIT_FIRST);
+    const uint32_t unit_count = get_arg_val<uint32_t>(args::reader_rt::UNIT_COUNT);
 
     Noc noc;
     const auto x_accessor = TensorAccessor(x_args, x_addr);
@@ -277,9 +279,9 @@ void kernel_main() {
             for (uint32_t gi = 0; gi < unit.g_hi - unit.g_lo; ++gi) {
                 uint32_t t, r, c;
                 pivot_site(unit.g_lo + gi, t, r, c);
-                const uint32_t offset = (((r / FACE_DIM) * 2 + c / FACE_DIM) * FACE_ELEMS + (r % FACE_DIM) * FACE_DIM +
-                                         c % FACE_DIM) *
-                                        elem_bytes;
+                const uint32_t offset =
+                    (((r / FACE_DIM) * 2 + c / FACE_DIM) * FACE_ELEMS + (r % FACE_DIM) * FACE_DIM + c % FACE_DIM) *
+                    elem_bytes;
                 noc_async_read(
                     x_accessor.get_noc_addr(unit.first + t, offset & ~(row_read_bytes - 1)),
                     pivot_rows_base + gi * row_read_bytes,
@@ -289,17 +291,19 @@ void kernel_main() {
             for (uint32_t gi = 0; gi < unit.g_hi - unit.g_lo; ++gi) {
                 uint32_t t, r, c;
                 pivot_site(unit.g_lo + gi, t, r, c);
-                const uint32_t offset = (((r / FACE_DIM) * 2 + c / FACE_DIM) * FACE_ELEMS + (r % FACE_DIM) * FACE_DIM +
-                                         c % FACE_DIM) *
-                                        elem_bytes;
+                const uint32_t offset =
+                    (((r / FACE_DIM) * 2 + c / FACE_DIM) * FACE_ELEMS + (r % FACE_DIM) * FACE_DIM + c % FACE_DIM) *
+                    elem_bytes;
                 const uint32_t addr = pivot_rows_base + gi * row_read_bytes + (offset & (row_read_bytes - 1));
-                record(gi)[REC_P] = elem_bytes == 4 ? reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr)[0]
-                                                    : uint32_t(reinterpret_cast<volatile tt_l1_ptr uint16_t*>(addr)[0])
-                                                          << 16;
+                record(gi)[REC_P] = elem_bytes == 4
+                                        ? reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr)[0]
+                                        : uint32_t(reinterpret_cast<volatile tt_l1_ptr uint16_t*>(addr)[0]) << 16;
             }
         }
         // Element (r, c) of the unit's local tile t, as float32 bits (resident).
-        auto x_bits = [&](uint32_t t, uint32_t r, uint32_t c) { return tile_element_bits(x_base + t * tile_bytes, r, c); };
+        auto x_bits = [&](uint32_t t, uint32_t r, uint32_t c) {
+            return tile_element_bits(x_base + t * tile_bytes, r, c);
+        };
         // Streamed: window w's tiles through the cb_x ring, one page pushed at a time (the pointer wraps exactly at
         // the ring's end), LOAD_BATCH tiles per barrier.
         auto stream_window = [&](uint32_t w) {
@@ -441,7 +445,8 @@ void kernel_main() {
                 if (ch < channels) {
                     auto* rec = record(ch / group_channels - unit.g_lo);
                     mt[word] = rec[REC_MEAN];
-                    at[word] = has_weight ? as_bits(as_float(rec[REC_RSTD]) * as_float(weight_bits(ch))) : rec[REC_RSTD];
+                    at[word] =
+                        has_weight ? as_bits(as_float(rec[REC_RSTD]) * as_float(weight_bits(ch))) : rec[REC_RSTD];
                     bt[word] = bias_bits(ch);
                 } else {
                     mt[word] = 0u;

@@ -100,6 +100,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
 #include "adopt_compat_dataflow.hpp"  // adopt-eval shim
+#include "ttnn/cpp/ttnn/operations/aten_group_norm/device/kernels/aten_group_norm_args.hpp"
 
 namespace {
 
@@ -445,27 +446,31 @@ void kernel_main() {
     [[maybe_unused]] constexpr auto mean_args = TensorAccessorArgs<bias_args.next_compile_time_args_offset()>();
     [[maybe_unused]] constexpr auto rstd_args = TensorAccessorArgs<mean_args.next_compile_time_args_offset()>();
 
-    const uint32_t num_blocks_this_core = get_arg_val<uint32_t>(0);
-    const uint32_t first_tile_row = get_arg_val<uint32_t>(1);
-    const uint32_t block_rows_tiles = get_arg_val<uint32_t>(2);  // this core's actual rows per block
-    const uint32_t block_col_start = get_arg_val<uint32_t>(3);
-    [[maybe_unused]] const bool masks_tail = get_arg_val<uint32_t>(4) != 0;  // owns a sample's last tile row
+    namespace rt = ::aten_group_norm::engine::reader_rt;
+    namespace common = ::aten_group_norm::engine::reader_common;
+    const uint32_t num_blocks_this_core = get_arg_val<uint32_t>(rt::NUM_BLOCKS);
+    const uint32_t first_tile_row = get_arg_val<uint32_t>(rt::FIRST_TILE_ROW);
+    const uint32_t block_rows_tiles = get_arg_val<uint32_t>(rt::BLOCK_ROWS_TILES);  // this core's actual rows per block
+    const uint32_t block_col_start = get_arg_val<uint32_t>(rt::BLOCK_COL_START);
+    [[maybe_unused]] const bool masks_tail =
+        get_arg_val<uint32_t>(rt::MASKS_TAIL) != 0;  // owns a sample's last tile row
     // First stick of this core's channel chunk in the packed weight / bias (root): chunks are packed one after
     // the other, each padded to whole sticks.
-    [[maybe_unused]] const uint32_t affine_stick_start = get_arg_val<uint32_t>(5);
+    [[maybe_unused]] const uint32_t affine_stick_start = get_arg_val<uint32_t>(rt::AFFINE_STICK_START);
     // Column this core's bank-order walks start at (0 when nothing is loaded: a resident shard).
-    [[maybe_unused]] const uint32_t stagger_col = get_arg_val<uint32_t>(6);
+    [[maybe_unused]] const uint32_t stagger_col = get_arg_val<uint32_t>(rt::STAGGER_COL);
     // Chunks the load may run ahead of the compute kernel (0: not throttled, no credit is exchanged).
-    [[maybe_unused]] const uint32_t load_ahead_chunks = get_arg_val<uint32_t>(7);
+    [[maybe_unused]] const uint32_t load_ahead_chunks = get_arg_val<uint32_t>(rt::LOAD_AHEAD_CHUNKS);
     // Slots of this core's block: its tile columns, or (banked split) the row ranges it owns.
-    const uint32_t num_slots = row_slots ? get_arg_val<uint32_t>(8) : block_width_tiles;
+    const uint32_t num_slots = row_slots ? get_arg_val<uint32_t>(rt::NUM_SLOTS) : block_width_tiles;
     // Tile rows of the block's last slot (streamed two pass: what the core's rows leave for it).
-    [[maybe_unused]] const uint32_t last_slot_rows = two_pass ? get_arg_val<uint32_t>(9) : block_rows_tiles;
-    [[maybe_unused]] const uint32_t input_addr = get_common_arg_val<uint32_t>(0);
-    [[maybe_unused]] const uint32_t weight_addr = get_common_arg_val<uint32_t>(1);
-    [[maybe_unused]] const uint32_t bias_addr = get_common_arg_val<uint32_t>(2);
-    [[maybe_unused]] const uint32_t mean_addr = get_common_arg_val<uint32_t>(3);
-    [[maybe_unused]] const uint32_t rstd_addr = get_common_arg_val<uint32_t>(4);
+    [[maybe_unused]] const uint32_t last_slot_rows =
+        two_pass ? get_arg_val<uint32_t>(rt::LAST_SLOT_ROWS) : block_rows_tiles;
+    [[maybe_unused]] const uint32_t input_addr = get_common_arg_val<uint32_t>(common::INPUT_ADDR);
+    [[maybe_unused]] const uint32_t weight_addr = get_common_arg_val<uint32_t>(common::WEIGHT_ADDR);
+    [[maybe_unused]] const uint32_t bias_addr = get_common_arg_val<uint32_t>(common::BIAS_ADDR);
+    [[maybe_unused]] const uint32_t mean_addr = get_common_arg_val<uint32_t>(common::MEAN_ADDR);
+    [[maybe_unused]] const uint32_t rstd_addr = get_common_arg_val<uint32_t>(common::RSTD_ADDR);
 
     Noc noc;
 
@@ -474,14 +479,13 @@ void kernel_main() {
     // [g_lo, g_hi) this root owns, its row in the landing of the window it contributes to (0: none) and that
     // window's owner, and the contributors to its own last window.
     [[maybe_unused]] auto write_block_stats = [&](uint32_t block_idx) {
-        constexpr uint32_t STATS_ARGS_BASE = 10;
-        const uint32_t stats_sample0 = get_arg_val<uint32_t>(STATS_ARGS_BASE);
-        const uint32_t stats_g_lo = get_arg_val<uint32_t>(STATS_ARGS_BASE + 1);
-        const uint32_t stats_g_hi = get_arg_val<uint32_t>(STATS_ARGS_BASE + 2);
-        const uint32_t stats_rank = get_arg_val<uint32_t>(STATS_ARGS_BASE + 3);
-        const uint32_t owner_x = get_arg_val<uint32_t>(STATS_ARGS_BASE + 4);
-        const uint32_t owner_y = get_arg_val<uint32_t>(STATS_ARGS_BASE + 5);
-        const uint32_t stats_contributors = get_arg_val<uint32_t>(STATS_ARGS_BASE + 6);
+        const uint32_t stats_sample0 = get_arg_val<uint32_t>(rt::STATS_SAMPLE);
+        const uint32_t stats_g_lo = get_arg_val<uint32_t>(rt::STATS_G_LO);
+        const uint32_t stats_g_hi = get_arg_val<uint32_t>(rt::STATS_G_HI);
+        const uint32_t stats_rank = get_arg_val<uint32_t>(rt::STATS_RANK);
+        const uint32_t owner_x = get_arg_val<uint32_t>(rt::STATS_OWNER_X);
+        const uint32_t owner_y = get_arg_val<uint32_t>(rt::STATS_OWNER_Y);
+        const uint32_t stats_contributors = get_arg_val<uint32_t>(rt::STATS_CONTRIBUTORS);
 
         constexpr uint32_t out_elem_bytes = stats_row_bytes / TILE_ROWS;  // the output dtype: 2 or 4
         constexpr uint32_t half_row_bytes = FACE_ROW_ELEMS * out_elem_bytes;

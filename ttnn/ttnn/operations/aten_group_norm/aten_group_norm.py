@@ -36,7 +36,11 @@ units of whole statistics).
 Refinement 5 (2026-12-05): float32 on every path (x, weight, bias, out, mean, rstd all float32). The NCHW and lanes
 programs unpack a float32 x straight to DEST (their x is read only by the SFPU passes), so they are float32-exact; the
 engine (channels_last, tile-aligned) is tf32-grade in float32, as the float32 bar allows.
-op_requirements.md queues the rest: perf. Every call dispatches exactly one `ttnn.generic_op` program.
+op_requirements.md queues the rest: perf.
+Native port (2026-12-09): the operation is the C++ ttnn.aten_group_norm (ttnn/cpp/ttnn/operations/aten_group_norm), a
+DeviceOperation running the same three programs on the same kernels; it checks this support contract and refuses
+with the same exceptions. Every call dispatches exactly one program. This file keeps the contract tables, validate()
+and the public entry point.
 """
 
 from __future__ import annotations
@@ -47,10 +51,6 @@ import numbers
 import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
-
-from . import aten_group_norm_engine as _engine
-from . import aten_group_norm_lanes as _lanes
-from . import aten_group_norm_nchw as _nchw
 
 TILE = 32
 
@@ -152,14 +152,6 @@ def compute_kernel_config():
         packer_l1_acc=False,
         dst_full_sync_en=False,
     )
-
-
-# The engine validates weight / bias packing against the native op's channel split n, which it derives from a core
-# grid; its default (core_grid=None) calls ttnn.determine_expected_group_norm_dram_grid_size, whose binding
-# (_find_expected_dram_grid) this tt-metal base no longer has. A 1x1 grid gives n = 1: the packed weight / bias is
-# then the plain channel order padded to a multiple of 32, [1, 1, ceil(C / 32), 32]. The grid does NOT set the
-# engine's work split (its plan uses the whole device grid).
-_PACKING_GRID = ttnn.CoreGrid(x=1, y=1)
 
 
 # ---------------------------------------------------------------------------
@@ -296,122 +288,7 @@ def validate(
 # ---------------------------------------------------------------------------
 
 
-def aten_group_norm(
-    x: ttnn.Tensor,
-    weight: ttnn.Tensor | None,
-    bias: ttnn.Tensor | None,
-    N: int,
-    C: int,
-    HxW: int,
-    group: int,
-    eps: float,
-    *,
-    return_stats: bool = True,
-    memory_format: str = "contiguous",
-    memory_config: ttnn.MemoryConfig = None,
-):
-    """torch's `native_group_norm(x, weight, bias, N, C, HxW, group, eps)` on device: returns (out, mean, rstd).
-
-    - x: bfloat16 | float32, TILE, interleaved DRAM or L1. memory_format="contiguous" (torch's default): x has the
-      logical torch shape (N, C, *) of any rank >= 2, prod(*) = HxW, with tile padding on its last two dims.
-      memory_format="channels_last": x is the channels-last (NHWC) buffer of an (N, C, H, W) tensor, given as
-      (N, 1, HxW, C); out has the same form.
-    - weight, bias: None or a TILE tensor of shape (C,) and x's dtype.
-    - return_stats=True: native_group_norm, (out, mean, rstd) with mean, rstd of shape (N, group), x's dtype, TILE.
-      return_stats=False: aten::group_norm, (out, None, None) (the statistics are not written).
-    - memory_config: where the outputs go (DRAM interleaved by default).
-    out: x's shape (as given) and dtype, TILE, a new buffer. Exactly one native program per call.
-    """
-    axes = validate(
-        x,
-        weight,
-        bias,
-        N,
-        C,
-        HxW,
-        group,
-        eps,
-        return_stats=return_stats,
-        memory_format=memory_format,
-        memory_config=memory_config,
-    )
-    output_memory_config = memory_config if memory_config is not None else ttnn.DRAM_MEMORY_CONFIG
-
-    if axes["rank"] in ("2", "3") or (axes["memory_format"] == "channels_last" and axes["alignment"] != "tile_aligned"):
-        # The lanes program (one generic_op): rank 3 (channels are tile rows), rank 2 (samples are tile rows, groups
-        # column ranges) and channels_last with tile padding (channels are tile columns); the engine's channels_last
-        # program needs whole tiles.
-        stats = None
-        if return_stats:
-            device = x.device()
-            stats = tuple(
-                ttnn.allocate_tensor_on_device(
-                    ttnn.Shape([int(N), int(group)]), x.dtype, ttnn.TILE_LAYOUT, device, output_memory_config
-                )
-                for _ in range(2)
-            )
-        out = _lanes.lanes_group_norm(
-            x,
-            weight,
-            bias,
-            int(group),
-            float(eps),
-            memory_format=axes["memory_format"],
-            stats_outputs=stats,
-            output_memory_config=output_memory_config,
-            cfg=compute_kernel_config(),
-        )
-        mean, rstd = stats if stats is not None else (None, None)
-        return out, mean, rstd
-    if axes["memory_format"] == "channels_last":
-        # The engine, one generic_op program: weight / bias are the (C,) TILE tensors as given (the root's reader takes
-        # row 0 of their tiles), and with return_stats the program also writes mean and rstd into these two tensors.
-        stats = None
-        if return_stats:
-            device = x.device()
-            stats = tuple(
-                ttnn.allocate_tensor_on_device(
-                    ttnn.Shape([int(N), int(group)]), x.dtype, ttnn.TILE_LAYOUT, device, output_memory_config
-                )
-                for _ in range(2)
-            )
-        out = _engine.gen_group_norm(
-            x,
-            num_groups=int(group),
-            epsilon=float(eps),
-            weight=weight,
-            bias=bias,
-            memory_config=output_memory_config,
-            core_grid=_PACKING_GRID,
-            inplace=False,
-            output_layout=ttnn.TILE_LAYOUT,
-            compute_kernel_config=compute_kernel_config(),
-            stats_outputs=stats,
-        )
-        mean, rstd = stats if stats is not None else (None, None)
-        return out, mean, rstd
-    if axes["memory_format"] == "contiguous":
-        # NCHW (rank >= 4, tile-aligned): one generic_op program of its own (aten_group_norm_nchw.py), which reads the
-        # (C,) TILE weight / bias and, with return_stats, writes mean and rstd into these two tensors.
-        stats = None
-        if return_stats:
-            device = x.device()
-            stats = tuple(
-                ttnn.allocate_tensor_on_device(
-                    ttnn.Shape([int(N), int(group)]), x.dtype, ttnn.TILE_LAYOUT, device, output_memory_config
-                )
-                for _ in range(2)
-            )
-        out = _nchw.nchw_group_norm(
-            x,
-            weight,
-            bias,
-            int(group),
-            float(eps),
-            stats_outputs=stats,
-            output_memory_config=output_memory_config,
-            cfg=compute_kernel_config(),
-        )
-        mean, rstd = stats if stats is not None else (None, None)
-        return out, mean, rstd
-    raise AssertionError("unreachable: validate() refused this cell")
+# The registered C++ operation: aten_group_norm(x, weight, bias, N, C, HxW, group, eps, *, return_stats=True,
+# memory_format="contiguous", memory_config=None, output_tensors=None) -> (out, mean, rstd); mean / rstd are None
+# when return_stats is False. It checks the contract above (ValueError, UnsupportedAxisValue) before allocating.
+aten_group_norm = ttnn.aten_group_norm

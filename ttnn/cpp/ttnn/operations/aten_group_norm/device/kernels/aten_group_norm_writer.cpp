@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// aten_group_norm writer (the adopted gen_group_norm engine's) (BRISC; root and worker variants of one source, compile-time `is_root`).
+// aten_group_norm writer (the adopted gen_group_norm engine's) (BRISC; root and worker variants of one source,
+// compile-time `is_root`).
 //
 // It owns every cross-core step of the block schedule, and the output (and, on a root, the SUM scaler):
 //   pivot           root: cb_handoff_out -> multicast -> every group core's cb_bcast_in (the root included)
@@ -81,6 +82,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
 #include "adopt_compat_dataflow.hpp"  // adopt-eval shim
+#include "ttnn/cpp/ttnn/operations/aten_group_norm/device/kernels/aten_group_norm_args.hpp"
 
 namespace {
 
@@ -132,7 +134,7 @@ constexpr uint32_t spread_in_tiles_per_run = get_named_compile_time_arg_val("spr
 constexpr uint32_t sem_spread = get_named_compile_time_arg_val("sem_spread");
 constexpr bool spread_exchange = is_root && spread_peers > 0;
 // Runtime arguments of the exchange, behind the ones every core has: this root's row, then (x, y) per peer.
-constexpr uint32_t SPREAD_ARGS_BASE = 11;
+constexpr uint32_t SPREAD_ARGS_BASE = ::aten_group_norm::engine::writer_rt::SPREAD_BASE;
 // Compact statistics (see the file header).
 constexpr bool compact_stats = get_named_compile_time_arg_val("compact_stats") != 0;
 constexpr uint32_t cb_packed_in = get_named_compile_time_arg_val("cb_packed_in");
@@ -246,22 +248,24 @@ void kernel_main() {
         get_named_compile_time_arg_val("mcast_ct_offset"),
         get_named_compile_time_arg_val("mcast_rt_offset")>();
 
-    const uint32_t num_blocks_this_core = get_arg_val<uint32_t>(0);
-    [[maybe_unused]] const uint32_t first_tile_row = get_arg_val<uint32_t>(1);
-    const uint32_t block_rows_tiles = get_arg_val<uint32_t>(2);  // this core's actual rows per block
-    [[maybe_unused]] const uint32_t block_col_start = get_arg_val<uint32_t>(3);
-    [[maybe_unused]] const uint32_t index_in_group = get_arg_val<uint32_t>(4);
-    [[maybe_unused]] const uint32_t root_x = get_arg_val<uint32_t>(5);
-    [[maybe_unused]] const uint32_t root_y = get_arg_val<uint32_t>(6);
+    namespace rt = ::aten_group_norm::engine::writer_rt;
+    const uint32_t num_blocks_this_core = get_arg_val<uint32_t>(rt::NUM_BLOCKS);
+    [[maybe_unused]] const uint32_t first_tile_row = get_arg_val<uint32_t>(rt::FIRST_TILE_ROW);
+    const uint32_t block_rows_tiles = get_arg_val<uint32_t>(rt::BLOCK_ROWS_TILES);  // this core's actual rows per block
+    [[maybe_unused]] const uint32_t block_col_start = get_arg_val<uint32_t>(rt::BLOCK_COL_START);
+    [[maybe_unused]] const uint32_t index_in_group = get_arg_val<uint32_t>(rt::INDEX_IN_GROUP);
+    [[maybe_unused]] const uint32_t root_x = get_arg_val<uint32_t>(rt::ROOT_X);
+    [[maybe_unused]] const uint32_t root_y = get_arg_val<uint32_t>(rt::ROOT_Y);
     // Tensor column of the block's slot 0 on this core, where normalize_block starts (0 for a resident shard).
-    [[maybe_unused]] const uint32_t stagger_col = get_arg_val<uint32_t>(7);
+    [[maybe_unused]] const uint32_t stagger_col = get_arg_val<uint32_t>(rt::STAGGER_COL);
     // Columns of the block per moment hand-over of the compute kernel on this core (host knob, per core).
-    [[maybe_unused]] const uint32_t moment_chunk_cols = get_arg_val<uint32_t>(8);
+    [[maybe_unused]] const uint32_t moment_chunk_cols = get_arg_val<uint32_t>(rt::MOMENT_CHUNK_COLS);
     // Slots of this core's block: its tile columns, or (banked split) the row ranges it owns.
-    const uint32_t num_slots = row_slots ? get_arg_val<uint32_t>(9) : block_width_tiles;
+    const uint32_t num_slots = row_slots ? get_arg_val<uint32_t>(rt::NUM_SLOTS) : block_width_tiles;
     // Tile rows of the block's last slot (streamed two pass: what the core's rows leave for it).
-    const uint32_t last_slot_rows = two_pass ? get_arg_val<uint32_t>(10) : block_rows_tiles;
-    [[maybe_unused]] const uint32_t output_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t last_slot_rows = two_pass ? get_arg_val<uint32_t>(rt::LAST_SLOT_ROWS) : block_rows_tiles;
+    [[maybe_unused]] const uint32_t output_addr =
+        get_common_arg_val<uint32_t>(::aten_group_norm::engine::writer_common::OUTPUT_ADDR);
 
     Noc noc;
     [[maybe_unused]] Semaphore<> gathered(sem_gather);
