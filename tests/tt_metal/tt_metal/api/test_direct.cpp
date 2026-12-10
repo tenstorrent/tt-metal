@@ -63,9 +63,6 @@ bool reader_only(
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
     distributed::MeshWorkload workload;
-    tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
-    workload.add_program(device_range, std::move(program));
-    auto& program_ = workload.get_programs().at(device_range);
 
     auto input_dram_buffer = distributed::MeshBuffer::create(
         distributed::ReplicatedBufferConfig{.size = byte_size},
@@ -77,12 +74,33 @@ bool reader_only(
     // auto l1_buffer =
     //     CreateBuffer(device, byte_size, l1_byte_address, byte_size, tt_metal::BufferType::L1);
 
-    auto reader_kernel = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/dram/direct_reader_dram_to_l1.cpp",
-        reader_core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default});
+    const KernelSpecName kernel_name{"direct_reader"};
+    KernelSpec kernel_spec{
+        .unique_id = kernel_name,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/dram/direct_reader_dram_to_l1.cpp",
+        .runtime_arg_schema =
+            {.runtime_arg_names =
+                 {"dram_buffer_src_addr_base",
+                  "src_dram_bank_id",
+                  "l1_buffer_dst_addr_base",
+                  "dram_buffer_size"}},
+        .hw_config =
+            DataMovementHardwareConfig{
+                .config_1xx =
+                    DataMovementHardwareConfig::DataMovement1XXConfig{
+                        .processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default}},
+    };
+    WorkUnitSpec work_unit{
+        .name = "direct_reader_wu",
+        .kernels = {kernel_name},
+        .target_nodes = reader_core,
+    };
+    ProgramSpec spec{
+        .name = "direct_reader",
+        .kernels = {kernel_spec},
+        .work_units = {work_unit},
+    };
+    Program program = Program(*mesh_device, spec);
 
     ////////////////////////////////////////////////////////////////////////////
     //                      Compile and Execute Application
@@ -91,16 +109,18 @@ bool reader_only(
     auto inputs = generate_uniform_random_vector<uint32_t>(0, 100, byte_size / sizeof(uint32_t));
     slow_dispatch::WriteToBuffer(*input_dram_buffer, inputs);
 
-    tt_metal::SetRuntimeArgs(
-        program_,
-        reader_kernel,
-        reader_core,
-        {
-            static_cast<uint32_t>(dram_byte_address),
-            0,
-            static_cast<uint32_t>(l1_byte_address),
-            static_cast<uint32_t>(byte_size),
-        });
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
+        .kernel = kernel_name,
+        .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+            reader_core,
+            {{"dram_buffer_src_addr_base", static_cast<uint32_t>(dram_byte_address)},
+             {"src_dram_bank_id", 0u},
+             {"l1_buffer_dst_addr_base", static_cast<uint32_t>(l1_byte_address)},
+             {"dram_buffer_size", static_cast<uint32_t>(byte_size)}}),
+    }};
+    program.set_program_run_args(run_args);
+    workload.add_program(device_range, std::move(program));
 
     distributed::EnqueueMeshWorkload(cq, workload, false);
     distributed::Finish(cq);
@@ -132,9 +152,6 @@ bool writer_only(
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
     distributed::MeshWorkload workload;
-    tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
-    workload.add_program(device_range, std::move(program));
-    auto& program_ = workload.get_programs().at(device_range);
 
     auto output_dram_buffer = distributed::MeshBuffer::create(
         distributed::ReplicatedBufferConfig{.size = byte_size},
@@ -146,12 +163,33 @@ bool writer_only(
     // auto l1_buffer =
     //     CreateBuffer(device, byte_size, l1_byte_address, byte_size, tt_metal::BufferType::L1);
 
-    auto writer_kernel = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/dram/direct_writer_l1_to_dram.cpp",
-        writer_core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default});
+    const KernelSpecName kernel_name{"direct_writer"};
+    KernelSpec kernel_spec{
+        .unique_id = kernel_name,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/dram/direct_writer_l1_to_dram.cpp",
+        .runtime_arg_schema =
+            {.runtime_arg_names =
+                 {"dram_buffer_dst_addr_base",
+                  "dram_bank_id",
+                  "l1_buffer_src_addr_base",
+                  "dram_buffer_size"}},
+        .hw_config =
+            DataMovementHardwareConfig{
+                .config_1xx =
+                    DataMovementHardwareConfig::DataMovement1XXConfig{
+                        .processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default}},
+    };
+    WorkUnitSpec work_unit{
+        .name = "direct_writer_wu",
+        .kernels = {kernel_name},
+        .target_nodes = writer_core,
+    };
+    ProgramSpec spec{
+        .name = "direct_writer",
+        .kernels = {kernel_spec},
+        .work_units = {work_unit},
+    };
+    Program program = Program(*mesh_device, spec);
 
     ////////////////////////////////////////////////////////////////////////////
     //                      Compile and Execute Application
@@ -161,16 +199,18 @@ bool writer_only(
     slow_dispatch::WriteToL1(*mesh_device, writer_core, l1_byte_address, inputs);
     // tt_metal::detail::WriteToBuffer(l1_buffer, inputs);
 
-    tt_metal::SetRuntimeArgs(
-        program_,
-        writer_kernel,
-        writer_core,
-        {
-            static_cast<uint32_t>(dram_byte_address),
-            0,
-            static_cast<uint32_t>(l1_byte_address),
-            static_cast<uint32_t>(byte_size),
-        });
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
+        .kernel = kernel_name,
+        .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+            writer_core,
+            {{"dram_buffer_dst_addr_base", static_cast<uint32_t>(dram_byte_address)},
+             {"dram_bank_id", 0u},
+             {"l1_buffer_src_addr_base", static_cast<uint32_t>(l1_byte_address)},
+             {"dram_buffer_size", static_cast<uint32_t>(byte_size)}}),
+    }};
+    program.set_program_run_args(run_args);
+    workload.add_program(device_range, std::move(program));
 
     distributed::EnqueueMeshWorkload(cq, workload, false);
     distributed::Finish(cq);

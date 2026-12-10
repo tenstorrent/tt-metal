@@ -21,14 +21,14 @@
 #include "tt-metalium/mesh/mesh_device.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt_stl/span.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
 
-namespace {
+namespace test_core_local_mem_api_ns {
 
 void RunTest(tt::tt_metal::distributed::MeshDevice* mesh_device) {
     const tt::tt_metal::CoreCoord core = {0, 0};
-    tt::tt_metal::Program program = tt::tt_metal::CreateProgram(*mesh_device);
     tt::tt_metal::distributed::MeshWorkload workload;
 
     auto zero_coord = tt::tt_metal::distributed::MeshCoordinate(0, 0);
@@ -57,24 +57,36 @@ void RunTest(tt::tt_metal::distributed::MeshDevice* mesh_device) {
     std::uniform_int_distribution<uint32_t> dist(0, UINT32_MAX);
     uint32_t pattern = dist(gen);
 
-    std::vector<uint32_t> compile_args = {
-        cycles_addr,
-        src_addr,
-        num_bytes,
-        num_iterations,
-        neighbor_virtual_core.x,
-        neighbor_virtual_core.y,
-        pattern,
+    using namespace tt::tt_metal;
+    const KernelSpecName KERNEL{"core_local_mem_api"};
+    ProgramSpec spec{
+        .name = "core_local_mem_api",
+        .kernels = {KernelSpec{
+            .unique_id = KERNEL,
+            .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/core_local_mem_api.cpp",
+            .num_threads = 1,
+            .compile_time_args =
+                {{"cycles_addr", cycles_addr},
+                 {"src_addr", src_addr},
+                 {"num_bytes", num_bytes},
+                 {"num_iterations", num_iterations},
+                 {"neighbor_worker_core_x", static_cast<uint32_t>(neighbor_virtual_core.x)},
+                 {"neighbor_worker_core_y", static_cast<uint32_t>(neighbor_virtual_core.y)},
+                 {"pattern", pattern}},
+            .hw_config =
+                DataMovementHardwareConfig{
+                    .config_1xx =
+                        DataMovementHardwareConfig::DataMovement1XXConfig{
+                            .processor = tt::tt_metal::DataMovementProcessor::RISCV_0,
+                            .noc = tt::tt_metal::NOC::NOC_0,
+                        },
+                },
+        }},
+        .work_units = {WorkUnitSpec{
+            .name = "main", .kernels = {KERNEL}, .target_nodes = NodeCoord{core.x, core.y}}},
     };
-
-    tt::tt_metal::CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/core_local_mem_api.cpp",
-        core,
-        tt::tt_metal::DataMovementConfig{
-            .processor = tt::tt_metal::DataMovementProcessor::RISCV_0,
-            .noc = tt::tt_metal::NOC::NOC_0,
-            .compile_args = compile_args});
+    tt::tt_metal::Program program = Program(*mesh_device, spec);
+    program.set_program_run_args(ProgramRunArgs{.kernel_run_args = {{.kernel = KERNEL}}});
     workload.add_program(device_range, std::move(program));
 
     tt::tt_metal::distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload, true);
@@ -122,7 +134,7 @@ void RunTest(tt::tt_metal::distributed::MeshDevice* mesh_device) {
     ASSERT_EQ(data, expected_data);
 }
 
-}  // namespace
+}  // namespace test_core_local_mem_api_ns
 
 namespace tt::tt_metal {
 
@@ -130,8 +142,21 @@ namespace tt::tt_metal {
 // PR #45624 (2026-05-29) but still failing (0.545%). Pending codeowner fix; see
 // https://github.com/tenstorrent/tt-metal/actions/runs/26685226265/job/78652589121
 TEST_F(UnitMeshCQSingleCardSharedFixture, DISABLED_TestSimpleL1Read) {
+    // The kernel compares the cycle counts of raw-pointer and CoreLocalMem L1 reads, which it measures with
+    // c_tensix_core::read_wall_clock().
+    if (this->arch_ == tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "Skipped on Quasar: the kernel of this test times its L1 reads with "
+                        "c_tensix_core::read_wall_clock(), which exists only in the Wormhole/Blackhole (tt-1xx) "
+                        "kernel headers; the Quasar (tt-2xx) headers have no c_tensix_core.";
+    }
     for (auto& mesh_device : devices_) {
-        RunTest(mesh_device.get());
+        const auto grid = mesh_device->compute_with_storage_grid_size();
+        if (grid.x < 2) {
+            GTEST_SKIP() << "Needs a compute grid at least 2 cores wide (the kernel sends to core (1, 0)); this "
+                            "device has "
+                         << grid.x << "x" << grid.y << ".";
+        }
+        test_core_local_mem_api_ns::RunTest(mesh_device.get());
     }
 }
 

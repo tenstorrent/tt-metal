@@ -30,6 +30,7 @@
 #include <tt_stl/span.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
 #include "tt_metal/test_utils/stimulus.hpp"
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
 using namespace tt::test_utils;
 using namespace tt::tt_metal;
@@ -69,56 +70,82 @@ bool SimpleTiledL1WriteCBRead(
     distributed::MeshWorkload workload;
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
-    workload.add_program(device_range, std::move(program));
-    auto& program_ = workload.get_programs().at(device_range);
 
-    const uint32_t cb_index = 0;
     const CoreCoord phys_core = mesh_device->worker_core_from_logical_core(core);
 
-    tt_metal::CircularBufferConfig l1_cb_config =
-        tt_metal::CircularBufferConfig(byte_size, {{cb_index, tt::DataFormat::Float16_b}})
-            .set_page_size(cb_index, page_size);
-    tt_metal::CreateCircularBuffer(program_, core, l1_cb_config);
-    std::map<std::string, std::string> defines = {{"INTERFACE_WITH_L1", "1"}};
-    uint32_t bank_id = mesh_device->allocator()->get_bank_ids_from_logical_core(tt_metal::BufferType::L1, core)[0];
-    auto reader_kernel = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/direct_reader_unary.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_1,
-            .noc = tt_metal::NOC::NOC_0,
-            .compile_args = {cb_index},
-            .defines = defines});
-    auto writer_kernel = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/direct_writer_unary.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0,
-            .noc = tt_metal::NOC::NOC_1,
-            .compile_args = {cb_index},
-            .defines = defines});
+    // L1 DFB (one entry per tile) between the reader and the writer; the reader/writer interface with L1 banks.
+    const DFBSpecName L1_DFB{"l1_dfb"};
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
 
-    tt_metal::SetRuntimeArgs(
-        program_,
-        reader_kernel,
-        core,
-        {
-            (uint32_t)input_local_address,
-            bank_id,
-            (uint32_t)num_tiles,
-        });
-    tt_metal::SetRuntimeArgs(
-        program_,
-        writer_kernel,
-        core,
-        {
-            (uint32_t)output_local_address,
-            bank_id,
-            (uint32_t)num_tiles,
-        });
+    DataflowBufferSpec l1_dfb_spec{
+        .unique_id = L1_DFB,
+        .entry_size = static_cast<uint32_t>(page_size),
+        .num_entries = static_cast<uint32_t>(num_tiles),
+        .data_format_metadata = tt::DataFormat::Float16_b,
+    };
+
+    uint32_t bank_id = mesh_device->allocator()->get_bank_ids_from_logical_core(tt_metal::BufferType::L1, core)[0];
+    KernelSpec reader_spec{
+        .unique_id = READER,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/dram/direct_reader_unary_2_0_named_args.cpp",
+        .compiler_options = {.defines = {{"INTERFACE_WITH_L1", "1"}}},
+        .dfb_bindings = {ProducerOf(L1_DFB, "out")},
+        .runtime_arg_schema = {.runtime_arg_names = {"src_addr", "src_bank_id", "num_tiles", "dram_page_stride"}},
+        .hw_config =
+            DataMovementHardwareConfig{
+                .config_1xx =
+                    DataMovementHardwareConfig::DataMovement1XXConfig{
+                        .processor = tt_metal::DataMovementProcessor::RISCV_1, .noc = tt_metal::NOC::NOC_0}},
+    };
+    KernelSpec writer_spec{
+        .unique_id = WRITER,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/dram/direct_writer_unary_2_0_named_args.cpp",
+        .compiler_options = {.defines = {{"INTERFACE_WITH_L1", "1"}}},
+        .dfb_bindings = {ConsumerOf(L1_DFB, "in")},
+        .runtime_arg_schema = {.runtime_arg_names = {"dst_addr", "dst_bank_id", "num_tiles", "dram_page_stride"}},
+        .hw_config =
+            DataMovementHardwareConfig{
+                .config_1xx =
+                    DataMovementHardwareConfig::DataMovement1XXConfig{
+                        .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::NOC_1}},
+    };
+    WorkUnitSpec work_unit{
+        .name = "main",
+        .kernels = {READER, WRITER},
+        .target_nodes = core,
+    };
+    ProgramSpec spec{
+        .name = "simple_l1_read_write",
+        .kernels = {reader_spec, writer_spec},
+        .dataflow_buffers = {l1_dfb_spec},
+        .work_units = {work_unit},
+    };
+    Program program = Program(*mesh_device, spec);
+
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = READER,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                core,
+                {{"src_addr", static_cast<uint32_t>(input_local_address)},
+                 {"src_bank_id", bank_id},
+                 {"num_tiles", static_cast<uint32_t>(num_tiles)},
+                 {"dram_page_stride", static_cast<uint32_t>(page_size)}}),
+        },
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = WRITER,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                core,
+                {{"dst_addr", static_cast<uint32_t>(output_local_address)},
+                 {"dst_bank_id", bank_id},
+                 {"num_tiles", static_cast<uint32_t>(num_tiles)},
+                 {"dram_page_stride", static_cast<uint32_t>(page_size)}}),
+        },
+    };
+    program.set_program_run_args(run_args);
+    workload.add_program(device_range, std::move(program));
 
     slow_dispatch::WriteToL1(*mesh_device, core, input_local_address, inputs);
     distributed::EnqueueMeshWorkload(cq, workload, false);
@@ -193,6 +220,11 @@ TEST_F(MeshDeviceFixture, TensixTestSimpleL1ReadWriteTileHi) {
 
 TEST_F(MeshDeviceFixture, TensixTestSimpleL1ReadWritex2y2TileLo) {
     for (auto& device : this->devices_) {
+        const CoreCoord grid = device->compute_with_storage_grid_size();
+        if (grid.x < 3 || grid.y < 3) {
+            GTEST_SKIP() << "Needs a compute grid of at least 3x3 (the test targets core {2, 2}); this device has "
+                         << grid.x << "x" << grid.y << ".";
+        }
         size_t lo_address = 768 * 1024;
         ASSERT_TRUE(SimpleTiledL1WriteCBRead(device, {2, 2}, lo_address + 8 * 1024, lo_address + 16 * 1024, 2 * 1024));
         ASSERT_TRUE(SimpleTiledL1WriteCBRead(device, {2, 2}, lo_address + 8 * 1024, lo_address + 16 * 1024, 4 * 1024));
@@ -202,6 +234,11 @@ TEST_F(MeshDeviceFixture, TensixTestSimpleL1ReadWritex2y2TileLo) {
 
 TEST_F(MeshDeviceFixture, TensixTestSimpleL1ReadWritex2y2TileHi) {
     for (auto& device : this->devices_) {
+        const CoreCoord grid = device->compute_with_storage_grid_size();
+        if (grid.x < 3 || grid.y < 3) {
+            GTEST_SKIP() << "Needs a compute grid of at least 3x3 (the test targets core {2, 2}); this device has "
+                         << grid.x << "x" << grid.y << ".";
+        }
         size_t hi_address = device->l1_size_per_core() - (24 * 1024);
         ASSERT_TRUE(SimpleTiledL1WriteCBRead(device, {2, 2}, hi_address + 8 * 1024, hi_address + 16 * 1024, 2 * 1024));
         ASSERT_TRUE(SimpleTiledL1WriteCBRead(device, {2, 2}, hi_address + 8 * 1024, hi_address + 16 * 1024, 4 * 1024));

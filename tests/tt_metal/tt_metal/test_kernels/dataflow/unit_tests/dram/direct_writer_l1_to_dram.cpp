@@ -4,6 +4,9 @@
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "api/core_local_mem.h"
+#include "api/dataflow/endpoints.h"
+#include "experimental/kernel_args.h"
 
 /**
  * NOC APIs are prefixed w/ "ncrisc" (legacy name) but there's nothing NCRISC specific, they can be used on NCRISC or
@@ -11,16 +14,20 @@
  * APIs explicit flushes need to be used since the calls are non-blocking
  * */
 void kernel_main() {
-    std::uint32_t dram_buffer_dst_addr_base = get_arg_val<uint32_t>(0);
-    std::uint32_t dram_bank_id = get_arg_val<uint32_t>(1);
-    std::uint32_t l1_buffer_src_addr_base = get_arg_val<uint32_t>(2);
-    std::uint32_t dram_buffer_size = get_arg_val<uint32_t>(3);
+    std::uint32_t dram_buffer_dst_addr_base = get_arg(args::dram_buffer_dst_addr_base);
+    std::uint32_t dram_bank_id = get_arg(args::dram_bank_id);
+    std::uint32_t l1_buffer_src_addr_base = get_arg(args::l1_buffer_src_addr_base);
+    std::uint32_t dram_buffer_size = get_arg(args::dram_buffer_size);
 
     std::uint32_t dram_buffer_dst_addr = dram_buffer_dst_addr_base;
 
-    // DRAM NOC dst address
-    std::uint64_t dram_buffer_dst_noc_addr = get_noc_addr_from_bank_id<true>(dram_bank_id, dram_buffer_dst_addr);
-
-    noc_async_write(l1_buffer_src_addr_base, dram_buffer_dst_noc_addr, dram_buffer_size);
-    noc_async_write_barrier();
+    CoreLocalMem<std::uint32_t> local_buffer(l1_buffer_src_addr_base);
+    Noc noc;
+    noc.async_write(
+        local_buffer,
+        AllocatorBank<AllocatorBankType::DRAM>{},
+        dram_buffer_size,
+        {},
+        {.bank_id = dram_bank_id, .addr = dram_buffer_dst_addr});
+    noc.async_write_barrier();
 }

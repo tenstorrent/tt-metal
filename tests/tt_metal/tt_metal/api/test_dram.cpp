@@ -36,6 +36,7 @@
 #include <tt-metalium/utils/math.hpp>
 #include <tt-umd/types/xy_pair.hpp>
 #include "distributed/mesh_device_impl.hpp"
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
 using namespace tt;
 
@@ -76,9 +77,6 @@ bool dram_single_core_db(
     distributed::MeshWorkload workload;
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
-    workload.add_program(device_range, std::move(program));
-    auto& program_ = workload.get_programs().at(device_range);
 
     CoreCoord core = {0, 0};
 
@@ -103,30 +101,60 @@ bool dram_single_core_db(
     auto output_dram_buffer = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
     uint32_t output_dram_buffer_addr = output_dram_buffer->address();
 
-    auto dram_copy_kernel = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/dram_copy_db.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default});
+    const KernelSpecName kernel_name{"dram_copy_db"};
+    KernelSpec dram_copy_kernel_spec{
+        .unique_id = kernel_name,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/dram_copy_db.cpp",
+        .runtime_arg_schema =
+            {.runtime_arg_names =
+                 {"dram_buffer_src_addr_base",
+                  "dram_src_bank_id",
+                  "dram_buffer_dst_addr_base",
+                  "dram_dst_bank_id",
+                  "dram_buffer_size",
+                  "num_tiles",
+                  "l1_buffer_addr",
+                  "l1_buffer_size_tiles",
+                  "l1_buffer_size_bytes"}},
+        .hw_config =
+            DataMovementHardwareConfig{
+                .config_1xx =
+                    DataMovementHardwareConfig::DataMovement1XXConfig{
+                        .processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default}},
+    };
+    WorkUnitSpec work_unit{
+        .name = "dram_copy_db_wu",
+        .kernels = {kernel_name},
+        .target_nodes = core,
+    };
+    ProgramSpec spec{
+        .name = "dram_copy_db",
+        .kernels = {dram_copy_kernel_spec},
+        .work_units = {work_unit},
+    };
+    Program program = Program(*mesh_device, spec);
 
     std::vector<uint32_t> input_vec = create_random_vector_of_bfloat16(
         dram_buffer_size_bytes, 100, std::chrono::system_clock::now().time_since_epoch().count());
     fixture->WriteBuffer(mesh_device, input_dram_buffer, input_vec);
 
-    tt_metal::SetRuntimeArgs(
-        program_,
-        dram_copy_kernel,
-        core,
-        {input_dram_buffer_addr,
-         (std::uint32_t)0,
-         output_dram_buffer_addr,
-         (std::uint32_t)0,
-         dram_buffer_size_bytes,
-         num_tiles,
-         l1_buffer_addr,
-         total_l1_buffer_size_tiles,
-         total_l1_buffer_size_bytes});
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
+        .kernel = kernel_name,
+        .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+            core,
+            {{"dram_buffer_src_addr_base", input_dram_buffer_addr},
+             {"dram_src_bank_id", 0u},
+             {"dram_buffer_dst_addr_base", output_dram_buffer_addr},
+             {"dram_dst_bank_id", 0u},
+             {"dram_buffer_size", dram_buffer_size_bytes},
+             {"num_tiles", num_tiles},
+             {"l1_buffer_addr", l1_buffer_addr},
+             {"l1_buffer_size_tiles", total_l1_buffer_size_tiles},
+             {"l1_buffer_size_bytes", total_l1_buffer_size_bytes}}),
+    }};
+    program.set_program_run_args(run_args);
+    workload.add_program(device_range, std::move(program));
 
     fixture->RunProgram(mesh_device, workload);
 
@@ -136,12 +164,113 @@ bool dram_single_core_db(
     return input_vec == result_vec;
 }
 
+// Metal 2.0 (ProgramSpec) version of dram_single_core for Tensix data movement; pre_allocated additionally aliases
+// the DRAM buffers at their existing addresses. cfg.kernel_cfg must hold a DataMovementConfig: its processor and
+// noc select the WH/BH (config_1xx) data movement processor.
+bool dram_single_core_m2(
+    tt::tt_metal::MeshDispatchFixture* fixture,
+    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
+    const DRAMConfig& cfg,
+    bool pre_allocated,
+    bool skip_finish) {
+    std::vector<uint32_t> src_vec = create_random_vector_of_bfloat16(
+        cfg.dram_buffer_size, 100, std::chrono::system_clock::now().time_since_epoch().count());
+
+    distributed::MeshWorkload workload;
+    auto zero_coord = distributed::MeshCoordinate(0, 0);
+    distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
+
+    distributed::DeviceLocalBufferConfig dram_config{
+        .page_size = cfg.dram_buffer_size, .buffer_type = tt_metal::BufferType::DRAM, .bottom_up = false};
+    distributed::ReplicatedBufferConfig buffer_config{.size = cfg.dram_buffer_size};
+
+    auto input_dram_buffer = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
+    uint32_t input_dram_buffer_addr = input_dram_buffer->address();
+    auto output_dram_buffer = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
+    uint32_t output_dram_buffer_addr = output_dram_buffer->address();
+    // As in the Gen 1 test, the original buffers stay alive while the pre-allocated ones alias their addresses.
+    // Reassigning would free the original allocation and leave the aliasing buffers pointing at released DRAM.
+    std::shared_ptr<distributed::MeshBuffer> input_pre_allocated_buffer;
+    std::shared_ptr<distributed::MeshBuffer> output_pre_allocated_buffer;
+    if (pre_allocated) {
+        input_pre_allocated_buffer =
+            distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get(), input_dram_buffer_addr);
+        EXPECT_EQ(input_dram_buffer_addr, input_pre_allocated_buffer->address());
+        output_pre_allocated_buffer =
+            distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get(), output_dram_buffer_addr);
+        EXPECT_EQ(output_dram_buffer_addr, output_pre_allocated_buffer->address());
+    }
+    auto& input_for_io = pre_allocated ? input_pre_allocated_buffer : input_dram_buffer;
+    auto& output_for_io = pre_allocated ? output_pre_allocated_buffer : output_dram_buffer;
+
+    log_info(tt::LogTest, "Creating kernel at {}", cfg.core_range.str());
+    log_info(tt::LogTest, "Input DRAM Address  = {:#x}", input_dram_buffer_addr);
+    log_info(tt::LogTest, "Output DRAM Address = {:#x}", output_dram_buffer_addr);
+    log_info(tt::LogTest, "L1 Buffer Address   = {:#x}", cfg.l1_buffer_addr);
+
+    const NodeCoord node = cfg.core_range.start_coord;
+    const auto& dm_cfg = std::get<tt_metal::DataMovementConfig>(cfg.kernel_cfg);
+    const KernelSpecName kernel_name{"dram_copy"};
+    KernelSpec kernel_spec{
+        .unique_id = kernel_name,
+        .source = cfg.kernel_file,
+        .runtime_arg_schema =
+            {.runtime_arg_names =
+                 {"l1_buffer_addr",
+                  "dram_buffer_src_addr",
+                  "dram_src_bank_id",
+                  "dram_buffer_dst_addr",
+                  "dram_dst_bank_id",
+                  "dram_buffer_size"}},
+        .hw_config =
+            DataMovementHardwareConfig{
+                .config_1xx =
+                    DataMovementHardwareConfig::DataMovement1XXConfig{
+                        .processor = dm_cfg.processor, .noc = dm_cfg.noc}},
+    };
+    WorkUnitSpec work_unit{
+        .name = "dram_copy_wu",
+        .kernels = {kernel_name},
+        .target_nodes = node,
+    };
+    ProgramSpec spec{
+        .name = "dram_copy",
+        .kernels = {kernel_spec},
+        .work_units = {work_unit},
+    };
+    Program program = Program(*mesh_device, spec);
+
+    fixture->WriteBuffer(mesh_device, input_for_io, src_vec);
+
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
+        .kernel = kernel_name,
+        .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+            node,
+            {{"l1_buffer_addr", cfg.l1_buffer_addr},
+             {"dram_buffer_src_addr", input_dram_buffer_addr},
+             {"dram_src_bank_id", 0u},
+             {"dram_buffer_dst_addr", output_dram_buffer_addr},
+             {"dram_dst_bank_id", 0u},
+             {"dram_buffer_size", cfg.dram_buffer_size}}),
+    }};
+    program.set_program_run_args(run_args);
+    workload.add_program(device_range, std::move(program));
+
+    fixture->RunProgram(mesh_device, workload, skip_finish);
+
+    std::vector<uint32_t> result_vec(cfg.dram_buffer_size / sizeof(uint32_t));
+    fixture->ReadBuffer(mesh_device, output_for_io, result_vec);
+
+    return result_vec == src_vec;
+}
+
 bool dram_single_core(
     tt::tt_metal::MeshDispatchFixture* fixture,
     const std::shared_ptr<distributed::MeshDevice>& mesh_device,
     const DRAMConfig& cfg) {
-    std::vector<uint32_t> src_vec =
-        create_random_vector_of_bfloat16(cfg.dram_buffer_size, 100, std::chrono::system_clock::now().time_since_epoch().count());
+    std::vector<uint32_t> src_vec = create_random_vector_of_bfloat16(
+        cfg.dram_buffer_size, 100, std::chrono::system_clock::now().time_since_epoch().count());
 
     // Create a program
     distributed::MeshWorkload workload;
@@ -188,63 +317,6 @@ bool dram_single_core(
 
     return result_vec == src_vec;
 }
-
-bool dram_single_core_pre_allocated(
-    tt::tt_metal::MeshDispatchFixture* fixture,
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
-    const DRAMConfig& cfg) {
-    std::vector<uint32_t> src_vec =
-        create_random_vector_of_bfloat16(cfg.dram_buffer_size, 100, std::chrono::system_clock::now().time_since_epoch().count());
-    // Create a program
-    distributed::MeshWorkload workload;
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
-    workload.add_program(device_range, std::move(program));
-    auto& program_ = workload.get_programs().at(device_range);
-
-    distributed::DeviceLocalBufferConfig dram_config{
-        .page_size = cfg.dram_buffer_size, .buffer_type = tt_metal::BufferType::DRAM, .bottom_up = false};
-    distributed::ReplicatedBufferConfig buffer_config{.size = cfg.dram_buffer_size};
-
-    auto input_dram_buffer = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
-    uint32_t input_dram_buffer_addr = input_dram_buffer->address();
-    auto input_dram_pre_allocated_buffer =
-        distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get(), input_dram_buffer_addr);
-    uint32_t input_dram_pre_allocated_buffer_addr = input_dram_pre_allocated_buffer->address();
-
-    EXPECT_EQ(input_dram_buffer_addr, input_dram_pre_allocated_buffer_addr);
-
-    auto output_dram_buffer = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
-    uint32_t output_dram_buffer_addr = output_dram_buffer->address();
-    auto output_dram_pre_allocated_buffer =
-        distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get(), output_dram_buffer_addr);
-    uint32_t output_dram_pre_allocated_buffer_addr = output_dram_pre_allocated_buffer->address();
-
-    EXPECT_EQ(output_dram_buffer_addr, output_dram_pre_allocated_buffer_addr);
-
-    // Create the kernel
-    tt::tt_metal::KernelHandle dram_kernel = CreateKernelFromVariant(program_, cfg);
-    fixture->WriteBuffer(mesh_device, input_dram_pre_allocated_buffer, src_vec);
-
-    tt_metal::SetRuntimeArgs(
-        program_,
-        dram_kernel,
-        cfg.core_range,
-        {cfg.l1_buffer_addr,
-         input_dram_pre_allocated_buffer_addr,
-         (std::uint32_t)0,
-         output_dram_pre_allocated_buffer_addr,
-         (std::uint32_t)0,
-         cfg.dram_buffer_size});
-
-    fixture->RunProgram(mesh_device, workload);
-
-    std::vector<uint32_t> result_vec;
-    fixture->ReadBuffer(mesh_device, output_dram_pre_allocated_buffer, result_vec);
-
-    return result_vec == src_vec;
-}
 }  // namespace unit_tests_common::dram::test_dram
 
 TEST_F(MeshDispatchFixture, TensixDRAMLoopbackSingleCore) {
@@ -252,14 +324,16 @@ TEST_F(MeshDispatchFixture, TensixDRAMLoopbackSingleCore) {
 
     unit_tests_common::dram::test_dram::DRAMConfig dram_test_config = {
         .core_range = {{0, 0}, {0, 0}},
-        .kernel_file = "tests/tt_metal/tt_metal/test_kernels/dataflow/dram_copy.cpp",
+        .kernel_file = "tests/tt_metal/tt_metal/test_kernels/dataflow/dram_copy_named_args.cpp",
         .dram_buffer_size = buffer_size,
         .l1_buffer_addr = 400 * 1024,
         .kernel_cfg =
-            tt::tt_metal::DataMovementConfig{.processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default},
+            tt::tt_metal::DataMovementConfig{
+                .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default},
     };
     for (const auto& mesh_device : devices_) {
-        ASSERT_TRUE(unit_tests_common::dram::test_dram::dram_single_core(this, mesh_device, dram_test_config));
+        ASSERT_TRUE(unit_tests_common::dram::test_dram::dram_single_core_m2(
+            this, mesh_device, dram_test_config, /*pre_allocated=*/false, /*skip_finish=*/true));
     }
 }
 
@@ -267,15 +341,16 @@ TEST_F(MeshDispatchFixture, TensixDRAMLoopbackSingleCorePreAllocated) {
     constexpr uint32_t buffer_size = 2 * 1024 * 25;
     unit_tests_common::dram::test_dram::DRAMConfig dram_test_config = {
         .core_range = {{0, 0}, {0, 0}},
-        .kernel_file = "tests/tt_metal/tt_metal/test_kernels/dataflow/dram_copy.cpp",
+        .kernel_file = "tests/tt_metal/tt_metal/test_kernels/dataflow/dram_copy_named_args.cpp",
         .dram_buffer_size = buffer_size,
         .l1_buffer_addr = 400 * 1024,
         .kernel_cfg =
-            tt::tt_metal::DataMovementConfig{.processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default},
+            tt::tt_metal::DataMovementConfig{
+                .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default},
     };
     for (const auto& mesh_device : devices_) {
-        ASSERT_TRUE(
-            unit_tests_common::dram::test_dram::dram_single_core_pre_allocated(this, mesh_device, dram_test_config));
+        ASSERT_TRUE(unit_tests_common::dram::test_dram::dram_single_core_m2(
+            this, mesh_device, dram_test_config, /*pre_allocated=*/true, /*skip_finish=*/false));
     }
 }
 
@@ -290,6 +365,9 @@ TEST_F(MeshDispatchFixture, TensixDRAMLoopbackSingleCoreDB) {
 }
 
 TEST_F(MeshDispatchFixture, ActiveEthDRAMLoopbackSingleCore) {
+    if (this->arch_ == tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "Skipped on Quasar: Quasar has no ethernet cores.";
+    }
     if (not this->slow_dispatch_) {
         GTEST_SKIP() << "fast dispatch to active ethernet has been removed";
     }
@@ -325,6 +403,9 @@ TEST_F(MeshDispatchFixture, ActiveEthDRAMLoopbackSingleCore) {
 }
 
 TEST_F(MeshDispatchFixture, IdleEthDRAMLoopbackSingleCore) {
+    if (this->arch_ == tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "Skipped on Quasar: Quasar has no ethernet cores.";
+    }
     constexpr uint32_t buffer_size = 2 * 1024 * 25;
 
     if (!this->IsSlowDispatch()) {
@@ -364,7 +445,8 @@ TEST_F(MeshDispatchFixture, IdleEthDRAMLoopbackSingleCore) {
 // This test will hang on BH when both nocs use the same DRAM endpoint due to SYS-1419, hang can be reproduced by
 // increasing `num_iterations` DRAM arbiter seems to drop requests from one noc when both nocs are issuing requests to
 // the same DRAM endpoint at a fast rate.
-// This test should be kept to facilitate getting a scandump for root-causing SYS-1419 but keep it DISABLED so it doesn't run on CI
+// This test should be kept to facilitate getting a scandump for root-causing SYS-1419 but keep it DISABLED so it
+// doesn't run on CI
 TEST_F(MeshDispatchFixture, DISABLED_TensixLoopDRAMReadSingleCoreBothProcessors) {
     if (this->arch_ != tt::ARCH::BLACKHOLE) {
         GTEST_SKIP() << "This test has hardcoded parameters for Blackhole to repro hang described in SYS-1419";
@@ -373,10 +455,7 @@ TEST_F(MeshDispatchFixture, DISABLED_TensixLoopDRAMReadSingleCoreBothProcessors)
     distributed::MeshWorkload workload;
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
-    workload.add_program(device_range, std::move(program));
-    auto& program_ = workload.get_programs().at(device_range);
-    CoreCoord core = {0, 0};
+    const NodeCoord core{0, 0};
 
     const uint32_t l1_address = mesh_device->allocator()->get_base_allocator_addr(HalMemType::L1);
     const uint32_t num_drams = mesh_device->num_dram_channels();
@@ -390,47 +469,62 @@ TEST_F(MeshDispatchFixture, DISABLED_TensixLoopDRAMReadSingleCoreBothProcessors)
     uint32_t brisc_num_pages_to_read = 43264;
     uint32_t ncrisc_num_pages_to_read = ((brisc_base_addr - ncrisc_base_addr) / page_size) * num_drams;
 
-    std::vector<uint32_t> brisc_compile_time_args = {};
-    tt_metal::TensorAccessorArgs::create_dram_interleaved().append_to(brisc_compile_time_args);
+    // Metal 2.0 program: the same kernel on both data-movement processors of the core, each on its own NOC, each
+    // reading its own interleaved DRAM region (all banks) into the same L1 address.
+    const KernelSpecName BRISC_KERNEL{"brisc_reader"};
+    const KernelSpecName NCRISC_KERNEL{"ncrisc_reader"};
+    auto make_kernel_spec = [](const KernelSpecName& name, DataMovementProcessor processor, NOC noc) {
+        return KernelSpec{
+            .unique_id = name,
+            .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/dram_arbiter_hang.cpp",
+            .num_threads = 1,
+            .runtime_arg_schema =
+                {.runtime_arg_names =
+                     {"bank_base_address",
+                      "page_size",
+                      "dst_l1_addr",
+                      "num_pages_to_read",
+                      "num_iterations",
+                      "num_dram_banks"}},
+            .hw_config =
+                DataMovementHardwareConfig{
+                    .config_1xx =
+                        DataMovementHardwareConfig::DataMovement1XXConfig{
+                            .processor = processor,
+                            .noc = noc,
+                        },
+                },
+        };
+    };
+    ProgramSpec spec{
+        .name = "dram_arbiter_hang",
+        .kernels =
+            {make_kernel_spec(BRISC_KERNEL, DataMovementProcessor::RISCV_0, NOC::RISCV_0_default),
+             make_kernel_spec(NCRISC_KERNEL, DataMovementProcessor::RISCV_1, NOC::RISCV_1_default)},
+        .work_units = {WorkUnitSpec{
+            .name = "main", .kernels = {BRISC_KERNEL, NCRISC_KERNEL}, .target_nodes = core}},
+    };
+    workload.add_program(device_range, Program(*mesh_device, spec));
+    auto& program_ = workload.get_programs().at(device_range);
 
-    tt_metal::KernelHandle brisc_kernel = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/dram_arbiter_hang.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0,
-            .noc = tt_metal::NOC::RISCV_0_default,
-            .compile_args = brisc_compile_time_args});
-
-    tt_metal::SetRuntimeArgs(
-        program_,
-        brisc_kernel,
-        core,
-        {brisc_base_addr, page_size, l1_address, brisc_num_pages_to_read, num_iterations});
-
-    std::vector<uint32_t> ncrisc_compile_time_args = {};
-    tt_metal::TensorAccessorArgs::create_dram_interleaved().append_to(ncrisc_compile_time_args);
-
-    tt_metal::KernelHandle ncrisc_kernel = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/dram_arbiter_hang.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_1,
-            .noc = tt_metal::NOC::RISCV_1_default,
-            .compile_args = ncrisc_compile_time_args});
-
-    tt_metal::SetRuntimeArgs(
-        program_,
-        ncrisc_kernel,
-        core,
-        {
-            ncrisc_base_addr,
-            page_size,
-            l1_address,
-            ncrisc_num_pages_to_read,
-            num_iterations,
-        });
+    auto make_run_args = [&](const KernelSpecName& name, uint32_t base_addr, uint32_t num_pages) {
+        return ProgramRunArgs::KernelRunArgs{
+            .kernel = name,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                core,
+                {{"bank_base_address", base_addr},
+                 {"page_size", page_size},
+                 {"dst_l1_addr", l1_address},
+                 {"num_pages_to_read", num_pages},
+                 {"num_iterations", num_iterations},
+                 {"num_dram_banks", num_drams}}),
+        };
+    };
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {
+        make_run_args(BRISC_KERNEL, brisc_base_addr, brisc_num_pages_to_read),
+        make_run_args(NCRISC_KERNEL, ncrisc_base_addr, ncrisc_num_pages_to_read)};
+    program_.set_program_run_args(run_args);
 
     this->RunProgram(mesh_device, workload);
 }

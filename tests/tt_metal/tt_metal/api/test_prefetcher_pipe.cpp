@@ -106,6 +106,7 @@ constexpr const char* relay_receiver_kernel_path =
 constexpr const char* relay_trisc_kernel_path =
     "tests/tt_metal/tt_metal/test_kernels/compute/prefetcher_pipe_relay_trisc.cpp";
 constexpr const char* blank_kernel_path = "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp";
+constexpr const char* blank_compute_kernel_path = "tests/tt_metal/tt_metal/test_kernels/compute/blank.cpp";
 
 // The one PrefetcherPipeParameter of a single-pipe Program.
 const experimental::PrefetcherPipeParamName pipe_param{"pipe"};
@@ -328,18 +329,30 @@ Program& persistent_run_on_mesh_device(
     return workload_out.get_programs().at(device_range);
 }
 
-// Enqueue a blank kernel with a CB on `cores` and hand back its workload. While the workload is
-// alive its Program keeps that program-local L1 placed, as an op held in the program cache does.
-distributed::MeshWorkload run_program_with_cb(
+// Enqueue blank kernels with a DataflowBuffer on `cores` and hand back the workload. While the workload
+// is alive its Program keeps that program-local L1 placed, as an op held in the program cache does.
+distributed::MeshWorkload run_program_with_dfb(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device, const CoreRangeSet& cores) {
-    Program program = CreateProgram(*mesh_device);
-    CreateKernel(
-        program,
-        blank_kernel_path,
-        cores,
-        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
-    CreateCircularBuffer(
-        program, cores, CircularBufferConfig(2048, {{0, tt::DataFormat::Float16_b}}).set_page_size(0, 2048));
+    const m2::DFBSpecName dfb_name{"dfb"};
+    m2::KernelSpec producer = make_dm_kernel("producer", blank_kernel_path);
+    producer.dfb_bindings.push_back(m2::ProducerOf(dfb_name, "dfb"));
+    m2::KernelSpec consumer = make_compute_kernel("consumer", blank_compute_kernel_path);
+    consumer.dfb_bindings.push_back(m2::ConsumerOf(dfb_name, "dfb"));
+    m2::ProgramSpec spec{
+        .name = "program_local_l1",
+        .kernels = {producer, consumer},
+        .dataflow_buffers = {m2::DataflowBufferSpec{
+            .unique_id = dfb_name,
+            .entry_size = 2048,
+            .num_entries = 1,
+            .data_format_metadata = tt::DataFormat::Float16_b,
+        }},
+        .work_units = {work_unit("program_local_l1_wu", {"producer", "consumer"}, cores)},
+    };
+    Program program(*mesh_device, spec);
+    program.set_program_run_args(m2::ProgramRunArgs{
+        .kernel_run_args = {{.kernel = producer.unique_id}, {.kernel = consumer.unique_id}},
+    });
     distributed::MeshWorkload workload;
     persistent_run_on_mesh_device(mesh_device, std::move(program), workload);
     return workload;
@@ -1370,17 +1383,14 @@ TEST_F(PrefetcherPipeFixture, AllocatorSpaceCanBeCreatedAfterProgramLocalL1) {
     if (const auto reason = insufficient_worker_grid_reason(3); !reason.empty()) {
         GTEST_SKIP() << reason;
     }
-    if (is_quasar()) {
-        GTEST_SKIP() << "Places its CB through the legacy host API";
-    }
     auto mesh_device = devices_[0];
     constexpr uint32_t entry_size = 256;
     constexpr uint32_t num_entries = 4;
     const CoreCoord sender(0, 0);
     const CoreRangeSet receivers(CoreRange({1, 0}, {2, 0}));
-    const distributed::MeshWorkload cached_workload = run_program_with_cb(mesh_device, receivers);
+    const distributed::MeshWorkload cached_workload = run_program_with_dfb(mesh_device, receivers);
 
-    // The live program's CB seals the persistent arena on the receivers.
+    // The live program's DataflowBuffer seals the persistent arena on the receivers.
     auto config = one_pipe_space_config(sender, receivers, entry_size * num_entries);
     config.l1_source = experimental::PrefetcherPipeL1Source::PersistentArena;
     EXPECT_THROW(experimental::CreatePrefetcherPipeSpace(mesh_device->mesh_command_queue(0), config), std::exception);

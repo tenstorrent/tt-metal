@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <numeric>
+#include <optional>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
@@ -26,6 +27,7 @@
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt_stl/span.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
 #include "tt_metal/test_utils/env_vars.hpp"
@@ -202,11 +204,123 @@ TEST(NOC, TensixVerifyNocIdentityTranslationTable) {
     ASSERT_TRUE(mesh_device->close());
 }
 
+namespace unit_tests::basic::test_noc {
+
+// Data-movement kernel config: `processor`, `noc` and `noc_mode` select the Wormhole/Blackhole processor and NOC,
+// and are ignored on Quasar.
+DataMovementHardwareConfig make_dm_config(
+    tt_metal::DataMovementProcessor processor,
+    tt_metal::NOC noc,
+    tt_metal::NOC_MODE noc_mode = tt_metal::NOC_MODE::DM_DEDICATED_NOC) {
+    return DataMovementHardwareConfig{
+        .config_1xx =
+            DataMovementHardwareConfig::DataMovement1XXConfig{
+                .processor = processor,
+                .noc = noc,
+                .noc_mode = noc_mode,
+            },
+    };
+}
+
+const char* const kInlineWriterKernelPath = "tests/tt_metal/tt_metal/test_kernels/dataflow/inline_writer.cpp";
+
+// Arguments of one inline_writer.cpp kernel: it issues `num_writes` inline writes to the receiver core, starting
+// with `value_to_write` at `dst_addr`, and adds 1 to the value and `dst_addr_increment` to the address after each.
+struct InlineWriter {
+    DataMovementHardwareConfig hw_config;
+    uint32_t dst_addr;
+    uint32_t value_to_write;
+    uint32_t num_writes;
+    uint32_t dst_addr_increment;
+};
+
+// A Metal 2.0 program with one inline_writer.cpp kernel per entry of `writers`, all on `writer_core`.
+Program make_inline_writer_program(
+    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
+    const CoreCoord& writer_core,
+    const CoreCoord& virtual_receiver_core,
+    const std::vector<InlineWriter>& writers) {
+    std::vector<KernelSpec> kernel_specs;
+    std::vector<KernelSpecName> kernel_names;
+    ProgramRunArgs run_args;
+    for (size_t i = 0; i < writers.size(); i++) {
+        const KernelSpecName name{"inline_writer_" + std::to_string(i)};
+        kernel_names.push_back(name);
+        kernel_specs.push_back(KernelSpec{
+            .unique_id = name,
+            .source = kInlineWriterKernelPath,
+            .num_threads = 1,
+            .runtime_arg_schema =
+                {.runtime_arg_names =
+                     {"dst_noc_x", "dst_noc_y", "dst_addr", "value_to_write", "num_writes", "dst_addr_increment"}},
+            .hw_config = writers[i].hw_config,
+        });
+        run_args.kernel_run_args.push_back(ProgramRunArgs::KernelRunArgs{
+            .kernel = name,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                writer_core,
+                {{"dst_noc_x", static_cast<uint32_t>(virtual_receiver_core.x)},
+                 {"dst_noc_y", static_cast<uint32_t>(virtual_receiver_core.y)},
+                 {"dst_addr", writers[i].dst_addr},
+                 {"value_to_write", writers[i].value_to_write},
+                 {"num_writes", writers[i].num_writes},
+                 {"dst_addr_increment", writers[i].dst_addr_increment}}),
+        });
+    }
+    ProgramSpec spec{
+        .name = "inline_writer",
+        .kernels = kernel_specs,
+        .work_units = {WorkUnitSpec{
+            .name = "main",
+            .kernels = kernel_names,
+            .target_nodes = writer_core,
+        }},
+    };
+    Program program = Program(*mesh_device, spec);
+    program.set_program_run_args(run_args);
+    return program;
+}
+
+// The core the inline-write tests write to from core (0, 0): (0, 1), or (1, 0) on a device whose compute grid has a
+// single row (the Quasar 2x3_DISPATCH device has a 2x1 compute grid). Empty if there is no second compute core.
+std::optional<CoreCoord> pick_inline_write_receiver_core(const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
+    const CoreCoord grid = mesh_device->compute_with_storage_grid_size();
+    if (grid.y >= 2) {
+        return CoreCoord(0, 1);
+    }
+    if (grid.x >= 2) {
+        return CoreCoord(1, 0);
+    }
+    return std::nullopt;
+}
+
+}  // namespace unit_tests::basic::test_noc
+
+// Skip the calling test on a device whose NOC has no stream registers (Quasar).
+#define SKIP_IF_NO_STREAM_REGISTERS()                                                                             \
+    do {                                                                                                          \
+        if (!tt::tt_metal::MetalContext::instance().hal().has_stream_registers()) {                               \
+            GTEST_SKIP() << "This test reads and writes NOC stream registers, and the NOC of this architecture (" \
+                         << get_umd_arch_name() << ") has none (Hal::has_stream_registers() is false).";          \
+        }                                                                                                         \
+    } while (0)
+
+// Skip the calling test on a device with fewer than two compute cores (a writer and a receiver).
+#define SKIP_IF_NO_INLINE_WRITE_RECEIVER_CORE(receiver_core, mesh_device)                                \
+    do {                                                                                                 \
+        if (!(receiver_core)) {                                                                          \
+            const CoreCoord grid_ = (mesh_device)->compute_with_storage_grid_size();                     \
+            GTEST_SKIP() << "Needs at least 2 compute cores (a writer and a receiver); this device has " \
+                         << "a " << grid_.x << "x" << grid_.y << " compute grid.";                       \
+        }                                                                                                \
+    } while (0)
+
 namespace tt::tt_metal {
 
 // Tests that kernel can write to and read from a stream register address
 // This is meant to exercise noc_inline_dw_write API
 TEST_F(MeshDeviceFixture, TensixDirectedStreamRegWriteRead) {
+    SKIP_IF_NO_STREAM_REGISTERS();
     CoreCoord start_core{0, 0};
     const uint32_t stream_id = 32;
     const uint32_t stream_reg = 4;
@@ -216,22 +330,37 @@ TEST_F(MeshDeviceFixture, TensixDirectedStreamRegWriteRead) {
         auto zero_coord = distributed::MeshCoordinate(0, 0);
         auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
         distributed::MeshWorkload workload;
-        tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
-        workload.add_program(device_range, std::move(program));
-        auto& program_ = workload.get_programs().at(device_range);
 
         CoreCoord logical_grid_size = mesh_device->compute_with_storage_grid_size();
         CoreCoord end_core{logical_grid_size.x - 1, logical_grid_size.y - 1};
         CoreRange all_cores(start_core, end_core);
-        tt_metal::KernelHandle kernel_id = tt_metal::CreateKernel(
-            program_,
-            "tests/tt_metal/tt_metal/test_kernels/dataflow/streams/stream_reg_read_write.cpp",
-            all_cores,
-            tt_metal::DataMovementConfig{
-                .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::NOC_0});
+
+        const KernelSpecName KERNEL{"stream_reg_read_write"};
+        KernelSpec kernel_spec{
+            .unique_id = KERNEL,
+            .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/streams/stream_reg_read_write_named_args.cpp",
+            .num_threads = 1,
+            .runtime_arg_schema =
+                {.runtime_arg_names =
+                     {"target_noc_x", "target_noc_y", "stream_id", "stream_reg", "value_to_write", "l1_write_addr"}},
+            .hw_config = unit_tests::basic::test_noc::make_dm_config(
+                tt_metal::DataMovementProcessor::RISCV_0, tt_metal::NOC::NOC_0),
+        };
+        ProgramSpec spec{
+            .name = "stream_reg_read_write",
+            .kernels = {kernel_spec},
+            .work_units = {WorkUnitSpec{
+                .name = "main",
+                .kernels = {KERNEL},
+                .target_nodes = all_cores,
+            }},
+        };
+        workload.add_program(device_range, Program(*mesh_device, spec));
+        auto& program_ = workload.get_programs().at(device_range);
 
         uint32_t l1_unreserved_base = mesh_device->allocator()->get_base_allocator_addr(HalMemType::L1);
         uint32_t value_to_write = 0x1234;
+        ProgramRunArgs::KernelRunArgs kernel_run_args{.kernel = KERNEL};
         for (uint32_t x = 0; x < logical_grid_size.x; x++) {
             for (uint32_t y = 0; y < logical_grid_size.y; y++) {
                 CoreCoord logical_core(x, y);
@@ -240,20 +369,22 @@ TEST_F(MeshDeviceFixture, TensixDirectedStreamRegWriteRead) {
                 CoreCoord logical_target_core(logical_target_x, logical_target_y);
                 CoreCoord worker_target_core = mesh_device->worker_core_from_logical_core(logical_target_core);
 
-                tt_metal::SetRuntimeArgs(
-                    program_,
-                    kernel_id,
+                AddRuntimeArgsForNode(
+                    kernel_run_args.runtime_arg_values,
                     logical_core,
-                    {worker_target_core.x,
-                     worker_target_core.y,
-                     stream_id,
-                     stream_reg,
-                     value_to_write,
-                     l1_unreserved_base});
+                    {{"target_noc_x", static_cast<uint32_t>(worker_target_core.x)},
+                     {"target_noc_y", static_cast<uint32_t>(worker_target_core.y)},
+                     {"stream_id", stream_id},
+                     {"stream_reg", stream_reg},
+                     {"value_to_write", value_to_write},
+                     {"l1_write_addr", l1_unreserved_base}});
 
                 value_to_write++;
             }
         }
+        ProgramRunArgs run_args;
+        run_args.kernel_run_args.push_back(std::move(kernel_run_args));
+        program_.set_program_run_args(run_args);
 
         distributed::EnqueueMeshWorkload(cq, workload, true);
 
@@ -272,6 +403,7 @@ TEST_F(MeshDeviceFixture, TensixDirectedStreamRegWriteRead) {
 
 // Test inline writes from many cores to an auto-incrementing register on one core.
 TEST_F(MeshDeviceFixture, TensixIncrementStreamRegWrite) {
+    SKIP_IF_NO_STREAM_REGISTERS();
     CoreCoord start_core{0, 0};
     const uint32_t stream_id = 1;
 
@@ -280,48 +412,79 @@ TEST_F(MeshDeviceFixture, TensixIncrementStreamRegWrite) {
         auto zero_coord = distributed::MeshCoordinate(0, 0);
         auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
         distributed::MeshWorkload workload;
-        tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
-        workload.add_program(device_range, std::move(program));
-        auto& program_ = workload.get_programs().at(device_range);
 
         CoreCoord logical_grid_size = mesh_device->compute_with_storage_grid_size();
         CoreCoord end_core{logical_grid_size.x - 1, logical_grid_size.y - 1};
         CoreRange all_cores(start_core, end_core);
-        tt_metal::KernelHandle kernel_id = tt_metal::CreateKernel(
-            program_,
-            "tests/tt_metal/tt_metal/test_kernels/dataflow/streams/stream_increment_reg_write.cpp",
-            all_cores,
-            tt_metal::DataMovementConfig{
-                .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::NOC_0});
+
+        // The target core sets this semaphore on all cores to signal that it is safe to send.
+        const SemaphoreSpecName GO_SEMAPHORE{"go"};
+        const KernelSpecName KERNEL{"stream_increment_reg_write"};
+        KernelSpec kernel_spec{
+            .unique_id = KERNEL,
+            .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/streams/stream_increment_reg_write.cpp",
+            .num_threads = 1,
+            .semaphore_bindings = {{.semaphore_spec_name = GO_SEMAPHORE, .accessor_name = "go"}},
+            .runtime_arg_schema =
+                {.runtime_arg_names =
+                     {"target_noc_x",
+                      "target_noc_y",
+                      "stream_id",
+                      "target_core_value",
+                      "multicast_start_x",
+                      "multicast_end_x",
+                      "multicast_start_y",
+                      "multicast_end_y",
+                      "num_dests"}},
+            .hw_config = unit_tests::basic::test_noc::make_dm_config(
+                tt_metal::DataMovementProcessor::RISCV_0, tt_metal::NOC::NOC_0),
+        };
+        ProgramSpec spec{
+            .name = "stream_increment_reg_write",
+            .kernels = {kernel_spec},
+            .semaphores = {SemaphoreSpec{.unique_id = GO_SEMAPHORE, .target_nodes = all_cores}},
+            .work_units = {WorkUnitSpec{
+                .name = "main",
+                .kernels = {KERNEL},
+                .target_nodes = all_cores,
+            }},
+        };
+        workload.add_program(device_range, Program(*mesh_device, spec));
+        auto& program_ = workload.get_programs().at(device_range);
+
         const uint32_t logical_target_x = 0;
         const uint32_t logical_target_y = 0;
         CoreCoord logical_target_core(logical_target_x, logical_target_y);
         CoreCoord worker_target_core = mesh_device->worker_core_from_logical_core(logical_target_core);
 
-        uint32_t semaphore = tt_metal::CreateSemaphore(program_, all_cores, 0);
         auto top_left = mesh_device->virtual_core_from_logical_core({0, 0}, CoreType::WORKER);
         auto bottom_right = mesh_device->virtual_core_from_logical_core(end_core, CoreType::WORKER);
 
+        ProgramRunArgs::KernelRunArgs kernel_run_args{.kernel = KERNEL};
         for (uint32_t x = 0; x < logical_grid_size.x; x++) {
             for (uint32_t y = 0; y < logical_grid_size.y; y++) {
                 CoreCoord logical_core(x, y);
 
-                tt_metal::SetRuntimeArgs(
-                    program_,
-                    kernel_id,
+                AddRuntimeArgsForNode(
+                    kernel_run_args.runtime_arg_values,
                     logical_core,
-                    {worker_target_core.x,
-                     worker_target_core.y,
-                     stream_id,
-                     logical_core == logical_target_core ? logical_grid_size.x * logical_grid_size.y : 0,
-                     semaphore,
-                     top_left.x,
-                     bottom_right.x,
-                     top_left.y,
-                     bottom_right.y,
-                     all_cores.size() - 1});
+                    {{"target_noc_x", static_cast<uint32_t>(worker_target_core.x)},
+                     {"target_noc_y", static_cast<uint32_t>(worker_target_core.y)},
+                     {"stream_id", stream_id},
+                     {"target_core_value",
+                      logical_core == logical_target_core
+                          ? static_cast<uint32_t>(logical_grid_size.x * logical_grid_size.y)
+                          : 0u},
+                     {"multicast_start_x", static_cast<uint32_t>(top_left.x)},
+                     {"multicast_end_x", static_cast<uint32_t>(bottom_right.x)},
+                     {"multicast_start_y", static_cast<uint32_t>(top_left.y)},
+                     {"multicast_end_y", static_cast<uint32_t>(bottom_right.y)},
+                     {"num_dests", static_cast<uint32_t>(all_cores.size() - 1)}});
             }
         }
+        ProgramRunArgs run_args;
+        run_args.kernel_run_args.push_back(std::move(kernel_run_args));
+        program_.set_program_run_args(run_args);
 
         distributed::EnqueueMeshWorkload(cq, workload, true);
     }
@@ -329,9 +492,11 @@ TEST_F(MeshDeviceFixture, TensixIncrementStreamRegWrite) {
 
 TEST_F(MeshDeviceFixture, TensixInlineWrite4BAlignment) {
     CoreCoord writer_core{0, 0};
-    CoreCoord receiver_core(0, 1);
     uint32_t value_to_write = 39;
     for (const std::shared_ptr<distributed::MeshDevice>& mesh_device : this->devices_) {
+        const auto receiver_core_opt = unit_tests::basic::test_noc::pick_inline_write_receiver_core(mesh_device);
+        SKIP_IF_NO_INLINE_WRITE_RECEIVER_CORE(receiver_core_opt, mesh_device);
+        const CoreCoord receiver_core = *receiver_core_opt;
         auto& cq = mesh_device->mesh_command_queue();
         auto zero_coord = distributed::MeshCoordinate(0, 0);
         auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
@@ -344,22 +509,18 @@ TEST_F(MeshDeviceFixture, TensixInlineWrite4BAlignment) {
 
         CoreCoord virtual_receiver_core = mesh_device->worker_core_from_logical_core(receiver_core);
 
-        tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
-        workload.add_program(device_range, std::move(program));
-        auto& program_ = workload.get_programs().at(device_range);
-
-        tt_metal::KernelHandle kernel0 = tt_metal::CreateKernel(
-            program_,
-            "tests/tt_metal/tt_metal/test_kernels/dataflow/inline_writer.cpp",
-            writer_core,
-            tt_metal::DataMovementConfig{
-                .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::NOC_0});
-
-        tt_metal::SetRuntimeArgs(
-            program_,
-            kernel0,
-            writer_core,
-            {virtual_receiver_core.x, virtual_receiver_core.y, receiver_addr, value_to_write, 1, 0});
+        workload.add_program(
+            device_range,
+            unit_tests::basic::test_noc::make_inline_writer_program(
+                mesh_device,
+                writer_core,
+                virtual_receiver_core,
+                {{.hw_config = unit_tests::basic::test_noc::make_dm_config(
+                      tt_metal::DataMovementProcessor::RISCV_0, tt_metal::NOC::NOC_0),
+                  .dst_addr = receiver_addr,
+                  .value_to_write = value_to_write,
+                  .num_writes = 1,
+                  .dst_addr_increment = 0}}));
 
         distributed::EnqueueMeshWorkload(cq, workload, true);
 
@@ -368,13 +529,15 @@ TEST_F(MeshDeviceFixture, TensixInlineWrite4BAlignment) {
     }
 }
 
-// Both data movement riscs issue inline writes
+// Both data movement riscs issue inline writes (on Quasar: two data-movement kernels on the same core)
 TEST_F(MeshDeviceFixture, TensixInlineWriteDedicatedNoc) {
     CoreCoord writer_core{0, 0};
-    CoreCoord receiver_core(0, 1);
     uint32_t value_to_write = 39;
 
     for (const std::shared_ptr<distributed::MeshDevice>& mesh_device : this->devices_) {
+        const auto receiver_core_opt = unit_tests::basic::test_noc::pick_inline_write_receiver_core(mesh_device);
+        SKIP_IF_NO_INLINE_WRITE_RECEIVER_CORE(receiver_core_opt, mesh_device);
+        const CoreCoord receiver_core = *receiver_core_opt;
         auto& cq = mesh_device->mesh_command_queue();
         auto zero_coord = distributed::MeshCoordinate(0, 0);
         auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
@@ -382,56 +545,50 @@ TEST_F(MeshDeviceFixture, TensixInlineWriteDedicatedNoc) {
         uint32_t first_receiver_addr = mesh_device->allocator()->get_base_allocator_addr(tt_metal::HalMemType::L1);
         uint32_t second_receiver_addr =
             first_receiver_addr + MetalContext::instance().hal().get_alignment(HalMemType::L1);
-        std::vector<uint32_t> readback(32 / sizeof(uint32_t), 0);
+        // Two values, one L1 alignment apart (32 bytes on Wormhole and Blackhole).
+        std::vector<uint32_t> readback(2 * (second_receiver_addr - first_receiver_addr) / sizeof(uint32_t), 0);
         slow_dispatch::WriteToL1(*mesh_device, receiver_core, first_receiver_addr, readback);
 
         CoreCoord virtual_receiver_core = mesh_device->worker_core_from_logical_core(receiver_core);
 
-        tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
-        workload.add_program(device_range, std::move(program));
-        auto& program_ = workload.get_programs().at(device_range);
-
-        tt_metal::KernelHandle kernel0 = tt_metal::CreateKernel(
-            program_,
-            "tests/tt_metal/tt_metal/test_kernels/dataflow/inline_writer.cpp",
-            writer_core,
-            tt_metal::DataMovementConfig{
-                .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::NOC_0});
-
-        tt_metal::SetRuntimeArgs(
-            program_,
-            kernel0,
-            writer_core,
-            {virtual_receiver_core.x, virtual_receiver_core.y, first_receiver_addr, value_to_write, 1, 0});
-
-        tt_metal::KernelHandle kernel1 = tt_metal::CreateKernel(
-            program_,
-            "tests/tt_metal/tt_metal/test_kernels/dataflow/inline_writer.cpp",
-            writer_core,
-            tt_metal::DataMovementConfig{
-                .processor = tt_metal::DataMovementProcessor::RISCV_1, .noc = tt_metal::NOC::NOC_1});
-
-        tt_metal::SetRuntimeArgs(
-            program_,
-            kernel1,
-            writer_core,
-            {virtual_receiver_core.x, virtual_receiver_core.y, second_receiver_addr, value_to_write + 1, 1, 0});
+        workload.add_program(
+            device_range,
+            unit_tests::basic::test_noc::make_inline_writer_program(
+                mesh_device,
+                writer_core,
+                virtual_receiver_core,
+                {{.hw_config = unit_tests::basic::test_noc::make_dm_config(
+                      tt_metal::DataMovementProcessor::RISCV_0, tt_metal::NOC::NOC_0),
+                  .dst_addr = first_receiver_addr,
+                  .value_to_write = value_to_write,
+                  .num_writes = 1,
+                  .dst_addr_increment = 0},
+                 {.hw_config = unit_tests::basic::test_noc::make_dm_config(
+                      tt_metal::DataMovementProcessor::RISCV_1, tt_metal::NOC::NOC_1),
+                  .dst_addr = second_receiver_addr,
+                  .value_to_write = value_to_write + 1,
+                  .num_writes = 1,
+                  .dst_addr_increment = 0}}));
 
         distributed::EnqueueMeshWorkload(cq, workload, true);
 
-        slow_dispatch::ReadFromL1(*mesh_device, receiver_core, first_receiver_addr, 32, readback);
+        slow_dispatch::ReadFromL1(
+            *mesh_device, receiver_core, first_receiver_addr, readback.size() * sizeof(uint32_t), readback);
+        const uint32_t second_value_idx = (second_receiver_addr - first_receiver_addr) / sizeof(uint32_t);
         EXPECT_EQ(readback[0], value_to_write);
-        EXPECT_EQ(readback[4], value_to_write + 1);
+        EXPECT_EQ(readback[second_value_idx], value_to_write + 1);
     }
 }
 
 TEST_F(MeshDeviceFixture, TensixInlineWriteDedicatedNocMisaligned) {
     CoreCoord writer_core{0, 0};
-    CoreCoord receiver_core(0, 1);
     uint32_t value_to_write = 39;
     uint32_t num_writes = 8;
 
     for (const std::shared_ptr<distributed::MeshDevice>& mesh_device : this->devices_) {
+        const auto receiver_core_opt = unit_tests::basic::test_noc::pick_inline_write_receiver_core(mesh_device);
+        SKIP_IF_NO_INLINE_WRITE_RECEIVER_CORE(receiver_core_opt, mesh_device);
+        const CoreCoord receiver_core = *receiver_core_opt;
         auto& cq = mesh_device->mesh_command_queue();
         auto zero_coord = distributed::MeshCoordinate(0, 0);
         auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
@@ -442,27 +599,18 @@ TEST_F(MeshDeviceFixture, TensixInlineWriteDedicatedNocMisaligned) {
 
         CoreCoord virtual_receiver_core = mesh_device->worker_core_from_logical_core(receiver_core);
 
-        tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
-        workload.add_program(device_range, std::move(program));
-        auto& program_ = workload.get_programs().at(device_range);
-
-        tt_metal::KernelHandle kernel0 = tt_metal::CreateKernel(
-            program_,
-            "tests/tt_metal/tt_metal/test_kernels/dataflow/inline_writer.cpp",
-            writer_core,
-            tt_metal::DataMovementConfig{
-                .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::NOC_0});
-
-        tt_metal::SetRuntimeArgs(
-            program_,
-            kernel0,
-            writer_core,
-            {virtual_receiver_core.x,
-             virtual_receiver_core.y,
-             base_receiver_addr,
-             value_to_write,
-             num_writes,
-             sizeof(uint32_t)});
+        workload.add_program(
+            device_range,
+            unit_tests::basic::test_noc::make_inline_writer_program(
+                mesh_device,
+                writer_core,
+                virtual_receiver_core,
+                {{.hw_config = unit_tests::basic::test_noc::make_dm_config(
+                      tt_metal::DataMovementProcessor::RISCV_0, tt_metal::NOC::NOC_0),
+                  .dst_addr = base_receiver_addr,
+                  .value_to_write = value_to_write,
+                  .num_writes = num_writes,
+                  .dst_addr_increment = sizeof(uint32_t)}}));
 
         distributed::EnqueueMeshWorkload(cq, workload, true);
 
@@ -478,14 +626,20 @@ TEST_F(MeshDeviceFixture, TensixInlineWriteDedicatedNocMisaligned) {
 
 // Both data movement riscs issue inline writes using the same noc
 TEST_F(MeshDeviceFixture, TensixInlineWriteDynamicNoc) {
+    if (this->devices_[0]->arch() == tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "This test checks inline writes in DM_DYNAMIC_NOC mode, where each data-movement kernel "
+                        "alternates between the two NOCs. Quasar has a single NOC and no DM_DYNAMIC_NOC mode.";
+    }
     CoreCoord writer_core{0, 0};
-    CoreCoord receiver_core(0, 1);
     uint32_t value_to_write = 39;
     uint32_t num_writes_per_risc = 2;
     uint32_t num_writes_total = num_writes_per_risc * 2;
     uint32_t l1_alignment = MetalContext::instance().hal().get_alignment(HalMemType::L1);
 
     for (const std::shared_ptr<distributed::MeshDevice>& mesh_device : this->devices_) {
+        const auto receiver_core_opt = unit_tests::basic::test_noc::pick_inline_write_receiver_core(mesh_device);
+        SKIP_IF_NO_INLINE_WRITE_RECEIVER_CORE(receiver_core_opt, mesh_device);
+        const CoreCoord receiver_core = *receiver_core_opt;
         auto& cq = mesh_device->mesh_command_queue();
         auto zero_coord = distributed::MeshCoordinate(0, 0);
         auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
@@ -497,49 +651,28 @@ TEST_F(MeshDeviceFixture, TensixInlineWriteDynamicNoc) {
 
         CoreCoord virtual_receiver_core = mesh_device->worker_core_from_logical_core(receiver_core);
 
-        tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
-        workload.add_program(device_range, std::move(program));
-        auto& program_ = workload.get_programs().at(device_range);
-
-        tt_metal::KernelHandle kernel0 = tt_metal::CreateKernel(
-            program_,
-            "tests/tt_metal/tt_metal/test_kernels/dataflow/inline_writer.cpp",
-            writer_core,
-            tt_metal::DataMovementConfig{
-                .processor = tt_metal::DataMovementProcessor::RISCV_0,
-                .noc = tt_metal::NOC::NOC_0,
-                .noc_mode = tt_metal::NOC_MODE::DM_DYNAMIC_NOC});
-
-        tt_metal::SetRuntimeArgs(
-            program_,
-            kernel0,
-            writer_core,
-            {virtual_receiver_core.x,
-             virtual_receiver_core.y,
-             receiver_addr0,
-             value_to_write,
-             num_writes_per_risc,
-             l1_alignment});
-
-        tt_metal::KernelHandle kernel1 = tt_metal::CreateKernel(
-            program_,
-            "tests/tt_metal/tt_metal/test_kernels/dataflow/inline_writer.cpp",
-            writer_core,
-            tt_metal::DataMovementConfig{
-                .processor = tt_metal::DataMovementProcessor::RISCV_1,
-                .noc = tt_metal::NOC::NOC_1,
-                .noc_mode = tt_metal::NOC_MODE::DM_DYNAMIC_NOC});
-
-        tt_metal::SetRuntimeArgs(
-            program_,
-            kernel1,
-            writer_core,
-            {virtual_receiver_core.x,
-             virtual_receiver_core.y,
-             receiver_addr2,
-             value_to_write + num_writes_per_risc,
-             num_writes_per_risc,
-             l1_alignment});
+        workload.add_program(
+            device_range,
+            unit_tests::basic::test_noc::make_inline_writer_program(
+                mesh_device,
+                writer_core,
+                virtual_receiver_core,
+                {{.hw_config = unit_tests::basic::test_noc::make_dm_config(
+                      tt_metal::DataMovementProcessor::RISCV_0,
+                      tt_metal::NOC::NOC_0,
+                      tt_metal::NOC_MODE::DM_DYNAMIC_NOC),
+                  .dst_addr = receiver_addr0,
+                  .value_to_write = value_to_write,
+                  .num_writes = num_writes_per_risc,
+                  .dst_addr_increment = l1_alignment},
+                 {.hw_config = unit_tests::basic::test_noc::make_dm_config(
+                      tt_metal::DataMovementProcessor::RISCV_1,
+                      tt_metal::NOC::NOC_1,
+                      tt_metal::NOC_MODE::DM_DYNAMIC_NOC),
+                  .dst_addr = receiver_addr2,
+                  .value_to_write = value_to_write + num_writes_per_risc,
+                  .num_writes = num_writes_per_risc,
+                  .dst_addr_increment = l1_alignment}}));
 
         distributed::EnqueueMeshWorkload(cq, workload, true);
 
@@ -550,7 +683,6 @@ TEST_F(MeshDeviceFixture, TensixInlineWriteDynamicNoc) {
             readback[i] = readback[i * l1_alignment / sizeof(uint32_t)];
         }
         readback.resize(num_writes_total);
-
         std::vector<uint32_t> expected_values(num_writes_total);
         std::iota(expected_values.begin(), expected_values.end(), value_to_write);
         EXPECT_EQ(readback, expected_values);
@@ -568,55 +700,76 @@ void run_local_noc_stream_reg_inc(
     distributed::MeshWorkload workload;
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    Program program = CreateProgram(*mesh_device);
-    workload.add_program(device_range, std::move(program));
-    auto& program_ = workload.get_programs().at(device_range);
 
     // Create the kernel
-    KernelHandle stream_reg_kernel;
     CoreType core_type = CoreType::COUNT;
     uint32_t unreserved_base_addr = 0;
     if (hal_programmable_core_type == HalProgrammableCoreType::TENSIX) {
         core_type = CoreType::WORKER;
         unreserved_base_addr = mesh_device->allocator()->get_base_allocator_addr(tt_metal::HalMemType::L1);
-        auto config = tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0,
-            .noc = tt_metal::NOC::NOC_0,
+        const KernelSpecName KERNEL{"local_noc_stream_reg_inc"};
+        KernelSpec kernel_spec{
+            .unique_id = KERNEL,
+            .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/streams/local_noc_stream_reg_inc_named_args.cpp",
+            .num_threads = 1,
+            .runtime_arg_schema = {.runtime_arg_names = {"status_addr"}},
+            .hw_config = unit_tests::basic::test_noc::make_dm_config(
+                tt_metal::DataMovementProcessor::RISCV_0, tt_metal::NOC::NOC_0),
         };
-        stream_reg_kernel = CreateKernel(
-            program_,
-            "tests/tt_metal/tt_metal/test_kernels/dataflow/streams/local_noc_stream_reg_inc.cpp",
-            core,
-            config);
-    } else if (hal_programmable_core_type == HalProgrammableCoreType::DRAM) {
-        core_type = CoreType::DRAM;
-        unreserved_base_addr =
-            MetalContext::instance().hal().get_dev_addr(HalProgrammableCoreType::DRAM, HalL1MemAddrType::UNRESERVED);
-        auto config = tt_metal::DramConfig{
-            .noc = tt_metal::NOC::NOC_0,
+        ProgramSpec spec{
+            .name = "local_noc_stream_reg_inc",
+            .kernels = {kernel_spec},
+            .work_units = {WorkUnitSpec{
+                .name = "main",
+                .kernels = {KERNEL},
+                .target_nodes = core,
+            }},
         };
-        stream_reg_kernel = CreateKernel(
-            program_,
-            "tests/tt_metal/tt_metal/test_kernels/dataflow/streams/local_noc_stream_reg_inc.cpp",
-            core,
-            config);
+        Program program = Program(*mesh_device, spec);
+        ProgramRunArgs run_args;
+        run_args.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
+            .kernel = KERNEL,
+            .runtime_arg_values =
+                MakeRuntimeArgsForSingleNode(core, {{"status_addr", unreserved_base_addr}}),
+        }};
+        program.set_program_run_args(run_args);
+        workload.add_program(device_range, std::move(program));
     } else {
-        core_type = CoreType::ETH;
-        unreserved_base_addr =
-            MetalContext::instance().hal().get_dev_addr(hal_programmable_core_type, HalL1MemAddrType::UNRESERVED);
-        tt_metal::EthernetConfig config = {.noc = tt_metal::NOC::NOC_0};
-        if (hal_programmable_core_type == HalProgrammableCoreType::ACTIVE_ETH) {
-            config.eth_mode = Eth::SENDER;
-        } else if (hal_programmable_core_type == HalProgrammableCoreType::IDLE_ETH) {
-            config.eth_mode = Eth::IDLE;
+        // DRAM and ethernet kernels exist only in the Gen 1 API (DramConfig / EthernetConfig): a Metal 2.0
+        // KernelSpec is a data-movement or compute kernel on a Tensix node.
+        Program program = CreateProgram(*mesh_device);
+        KernelHandle stream_reg_kernel;
+        if (hal_programmable_core_type == HalProgrammableCoreType::DRAM) {
+            core_type = CoreType::DRAM;
+            unreserved_base_addr = MetalContext::instance().hal().get_dev_addr(
+                HalProgrammableCoreType::DRAM, HalL1MemAddrType::UNRESERVED);
+            auto config = tt_metal::DramConfig{
+                .noc = tt_metal::NOC::NOC_0,
+            };
+            stream_reg_kernel = CreateKernel(
+                program,
+                "tests/tt_metal/tt_metal/test_kernels/dataflow/streams/local_noc_stream_reg_inc.cpp",
+                core,
+                config);
+        } else {
+            core_type = CoreType::ETH;
+            unreserved_base_addr =
+                MetalContext::instance().hal().get_dev_addr(hal_programmable_core_type, HalL1MemAddrType::UNRESERVED);
+            tt_metal::EthernetConfig config = {.noc = tt_metal::NOC::NOC_0};
+            if (hal_programmable_core_type == HalProgrammableCoreType::ACTIVE_ETH) {
+                config.eth_mode = Eth::SENDER;
+            } else if (hal_programmable_core_type == HalProgrammableCoreType::IDLE_ETH) {
+                config.eth_mode = Eth::IDLE;
+            }
+            stream_reg_kernel = CreateKernel(
+                program,
+                "tests/tt_metal/tt_metal/test_kernels/dataflow/streams/local_noc_stream_reg_inc.cpp",
+                core,
+                config);
         }
-        stream_reg_kernel = CreateKernel(
-            program_,
-            "tests/tt_metal/tt_metal/test_kernels/dataflow/streams/local_noc_stream_reg_inc.cpp",
-            core,
-            config);
+        tt_metal::SetRuntimeArgs(program, stream_reg_kernel, core, {unreserved_base_addr});
+        workload.add_program(device_range, std::move(program));
     }
-    tt_metal::SetRuntimeArgs(program_, stream_reg_kernel, core, {unreserved_base_addr});
 
     uint64_t noc_addr =
         unreserved_base_addr + MetalContext::instance().hal().get_l1_noc_offset(hal_programmable_core_type);
@@ -649,6 +802,7 @@ void run_local_noc_stream_reg_inc(
 }
 
 TEST_F(MeshDeviceFixture, TensixTestNocStreamRegs) {
+    SKIP_IF_NO_STREAM_REGISTERS();
     auto mesh_device = this->devices_[0];
 
     // Get first tensix core (0,0)
@@ -663,7 +817,7 @@ TEST_F(MeshDeviceFixture, ActiveEthTestNocStreamRegs) {
 
     // Skip if no active ethernet cores on this device
     if (device->get_active_ethernet_cores(true).empty()) {
-        GTEST_SKIP() << "Skipping device due to no active ethernet cores...";
+        GTEST_SKIP() << "This test runs its kernel on an active ethernet core, and this device has none.";
     }
 
     // Get first active ethernet core
@@ -678,7 +832,7 @@ TEST_F(MeshDeviceFixture, IdleEthTestNocStreamRegs) {
 
     // Skip if no idle ethernet cores on this device
     if (device->get_inactive_ethernet_cores().empty()) {
-        GTEST_SKIP() << "Skipping device due to no idle ethernet cores...";
+        GTEST_SKIP() << "This test runs its kernel on an idle ethernet core, and this device has none.";
     }
 
     // Get first idle ethernet core
@@ -721,17 +875,41 @@ TEST_F(BlackholeSingleCardFixture, DramKernelTensixWritesDriscStreamReg) {
     CoreCoord drisc_virtual = mesh_device->virtual_core_from_logical_core(logical_core_drisc, CoreType::DRAM);
     uint32_t tensix_l1_addr = mesh_device->allocator()->get_base_allocator_addr(tt_metal::HalMemType::L1);
 
-    Program program = CreateProgram(*mesh_device);
-
-    CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/misc/tensix_read_from_drisc.cpp",
-        logical_core_tensix,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_0,
-            .noc = NOC::NOC_0,
-            .compile_args = {tensix_l1_addr, kStreamId, drisc_virtual.x, drisc_virtual.y, kStreamReg, kTestValue},
-            .defines = {{"MODE_TENSIX_STREAM_REG_TO_DRISC", "1"}}});
+    // Metal 2.0 program with one data-movement kernel on the Tensix core. The kernel source is shared with
+    // api/test_dram_kernels.cpp and reads its arguments by position (get_compile_time_arg_val), which a KernelSpec
+    // provides as compile-time varargs.
+    const KernelSpecName KERNEL{"tensix_read_from_drisc"};
+    KernelSpec kernel_spec{
+        .unique_id = KERNEL,
+        .source = "tests/tt_metal/tt_metal/test_kernels/misc/tensix_read_from_drisc.cpp",
+        .num_threads = 1,
+        .compiler_options = {.defines = {{"MODE_TENSIX_STREAM_REG_TO_DRISC", "1"}}},
+        .hw_config =
+            DataMovementHardwareConfig{
+                .config_1xx =
+                    DataMovementHardwareConfig::DataMovement1XXConfig{
+                        .processor = DataMovementProcessor::RISCV_0,
+                        .noc = NOC::NOC_0,
+                    },
+            },
+    };
+    kernel_spec.advanced_options.compile_time_varargs = {
+        tensix_l1_addr,
+        kStreamId,
+        static_cast<uint32_t>(drisc_virtual.x),
+        static_cast<uint32_t>(drisc_virtual.y),
+        kStreamReg,
+        kTestValue};
+    ProgramSpec spec{
+        .name = "tensix_writes_drisc_stream_reg",
+        .kernels = {kernel_spec},
+        .work_units = {WorkUnitSpec{
+            .name = "main",
+            .kernels = {KERNEL},
+            .target_nodes = NodeCoord{logical_core_tensix.x, logical_core_tensix.y}}},
+    };
+    Program program = Program(*mesh_device, spec);
+    program.set_program_run_args(ProgramRunArgs{.kernel_run_args = {{.kernel = KERNEL}}});
 
     distributed::MeshWorkload workload;
     workload.add_program(device_range, std::move(program));
@@ -767,6 +945,9 @@ TEST_F(BlackholeSingleCardFixture, DramKernelDriscWritesTensixStreamReg) {
     CoreCoord drisc_virtual = mesh_device->virtual_core_from_logical_core(logical_core_drisc, CoreType::DRAM);
     uint32_t drisc_l1_addr = hal.get_dev_addr(HalProgrammableCoreType::DRAM, HalL1MemAddrType::UNRESERVED);
 
+    // The kernel of this test runs on a DRAM (DRISC) core. DRAM kernels exist only in the Gen 1 API (DramConfig): a
+    // Metal 2.0 KernelSpec is a data-movement or compute kernel on a Tensix node, so there is nothing to port this
+    // to. Only Blackhole has programmable DRAM cores.
     Program program = CreateProgram(*mesh_device);
     auto kid = CreateKernel(
         program,

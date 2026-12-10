@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <map>
 #include <memory>
+#include <optional>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -32,6 +33,7 @@
 #include <tt-metalium/workload/specification/program_spec.hpp>
 
 #include "device_fixture.hpp"
+#include "quasar_skip.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 #include <tt-umd/types/xy_pair.hpp>
 
@@ -264,12 +266,27 @@ std::pair<distributed::MeshWorkload, std::vector<std::string>> initialize_progra
     return {std::move(workload), kernel_names};
 }
 
-tt::tt_metal::KernelHandle initialize_program_compute(
+KernelSpecName compute_rta_kernel_name(size_t kernel_idx) {
+    return KernelSpecName{"compute_runtime_args_" + std::to_string(kernel_idx)};
+}
+
+// Builds a Metal 2.0 program with one compute KernelSpec per entry of core_range_sets. Each kernel reads
+// num_unique_rt_args positional runtime args and num_common_rt_args positional common runtime args, adds a fixed
+// increment to each and writes the results to L1 (see increment_runtime_arg_2_0.cpp).
+//
+// By default every core gets num_unique_rt_args runtime args. If unique_rt_args_per_core is given, it holds the
+// number of runtime args each core is given instead (cores that are not listed get none); the kernel still reads
+// num_unique_rt_args of them, so a core with fewer just increments unused memory.
+distributed::MeshWorkload initialize_program_compute(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device,
-    tt::tt_metal::Program& program,
-    const CoreRangeSet& core_range_set,
+    const std::vector<CoreRangeSet>& core_range_sets,
     uint32_t num_unique_rt_args,
-    uint32_t num_common_rt_args) {
+    uint32_t num_common_rt_args,
+    const std::map<CoreCoord, uint32_t>* unique_rt_args_per_core = nullptr) {
+    distributed::MeshWorkload workload;
+    auto zero_coord = distributed::MeshCoordinate(0, 0);
+    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
+
     // Tell kernel how many unique and common RT args to expect. Will increment each.
     uint32_t rta_base_compute = get_runtime_arg_addr(
         mesh_device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1),
@@ -281,59 +298,98 @@ tt::tt_metal::KernelHandle initialize_program_compute(
         tt::tt_metal::HalProcessorClassType::COMPUTE,
         0,
         true);
-    std::vector<uint32_t> compile_args = {
-        num_unique_rt_args, num_common_rt_args, rta_base_compute, common_rta_base_compute};
-    bool fp32_dest_acc_en = false;
-    bool math_approx_mode = false;
 
-    auto compute_kernel_id = tt_metal::CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/compute/increment_runtime_arg.cpp",
-        core_range_set,
-        tt_metal::ComputeConfig{
-            .math_fidelity = MathFidelity::HiFi4,
-            .fp32_dest_acc_en = fp32_dest_acc_en,
-            .math_approx_mode = math_approx_mode,
-            .compile_args = compile_args});
-
-    return compute_kernel_id;
-}
-
-std::pair<distributed::MeshWorkload, tt::tt_metal::KernelHandle> initialize_program_compute(
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
-    const CoreRangeSet& core_range_set,
-    uint32_t num_unique_rt_args,
-    uint32_t num_common_rt_args) {
-    distributed::MeshWorkload workload;
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    tt::tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
-
-    auto kernel_id =
-        initialize_program_compute(mesh_device, program, core_range_set, num_unique_rt_args, num_common_rt_args);
-    workload.add_program(device_range, std::move(program));
-    return {std::move(workload), kernel_id};
-}
-
-std::pair<distributed::MeshWorkload, std::vector<tt::tt_metal::KernelHandle>>
-initialize_program_compute_multi_range_sets(
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
-    const std::vector<CoreRangeSet>& core_range_sets,
-    uint32_t num_unique_rt_args,
-    uint32_t num_common_rt_args) {
-    distributed::MeshWorkload workload;
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    tt::tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
-    std::vector<tt::tt_metal::KernelHandle> kernel_ids;
-
-    kernel_ids.reserve(core_range_sets.size());
-    for (const auto& core_range_set : core_range_sets) {
-        kernel_ids.push_back(
-            initialize_program_compute(mesh_device, program, core_range_set, num_unique_rt_args, num_common_rt_args));
+    std::vector<KernelSpec> kernel_specs;
+    std::vector<WorkUnitSpec> work_units;
+    for (size_t i = 0; i < core_range_sets.size(); i++) {
+        experimental::KernelAdvancedOptions advanced_options{
+            .num_runtime_varargs = unique_rt_args_per_core ? 0u : num_unique_rt_args,
+            .num_common_runtime_varargs = num_common_rt_args,
+        };
+        // num_runtime_varargs_per_node is deprecated. It is used here because it is the subject of the two tests
+        // that pass unique_rt_args_per_core (TensixSetRuntimeArgsSubsetOfCoresCompute and
+        // TensixSetRuntimeArgsVaryingLengthPerCore): they check that cores of one kernel can have different numbers
+        // of unique runtime args, and Metal 2.0 has no other way to say that.
+        if (unique_rt_args_per_core) {
+            for (const CoreRange& core_range : core_range_sets[i].ranges()) {
+                for (const CoreCoord& core : core_range) {
+                    auto it = unique_rt_args_per_core->find(core);
+                    if (it != unique_rt_args_per_core->end() && it->second > 0) {
+                        advanced_options.num_runtime_varargs_per_node.emplace(core, it->second);
+                    }
+                }
+            }
+        }
+        kernel_specs.push_back(KernelSpec{
+            .unique_id = compute_rta_kernel_name(i),
+            .source = "tests/tt_metal/tt_metal/test_kernels/compute/increment_runtime_arg_2_0.cpp",
+            .compile_time_args =
+                {{"num_unique_rt_args", num_unique_rt_args},
+                 {"num_common_rt_args", num_common_rt_args},
+                 {"rt_args_base", rta_base_compute},
+                 {"common_rt_args_base", common_rta_base_compute}},
+            .hw_config =
+                ComputeHardwareConfig{
+                    .fpu_math_fidelity = MathFidelity::HiFi4,
+                    .enable_32_bit_dest = false,
+                },
+            .advanced_options = advanced_options,
+        });
+        work_units.push_back(WorkUnitSpec{
+            .name = "work_unit_" + std::to_string(i),
+            .kernels = {compute_rta_kernel_name(i)},
+            .target_nodes = core_range_sets[i],
+        });
     }
-    workload.add_program(device_range, std::move(program));
-    return {std::move(workload), kernel_ids};
+
+    ProgramSpec spec{
+        .name = "compute_runtime_args",
+        .kernels = kernel_specs,
+        .work_units = work_units,
+    };
+    workload.add_program(device_range, Program(*mesh_device, spec));
+    return workload;
+}
+
+// Run args for a program made by initialize_program_compute with the same core_range_sets. A core that is missing
+// from core_to_rt_args (or has no args there) is given no runtime args.
+ProgramRunArgs make_compute_program_run_args(
+    const std::vector<CoreRangeSet>& core_range_sets,
+    const std::map<CoreCoord, std::vector<uint32_t>>& core_to_rt_args,
+    const std::vector<uint32_t>& common_runtime_args) {
+    ProgramRunArgs params;
+    for (size_t i = 0; i < core_range_sets.size(); i++) {
+        ProgramRunArgs::KernelRunArgs kernel_args{.kernel = compute_rta_kernel_name(i)};
+        for (const CoreRange& core_range : core_range_sets[i].ranges()) {
+            for (const CoreCoord& core : core_range) {
+                auto it = core_to_rt_args.find(core);
+                if (it != core_to_rt_args.end() && !it->second.empty()) {
+                    kernel_args.advanced_options.runtime_varargs[core] = it->second;
+                }
+            }
+        }
+        kernel_args.advanced_options.common_runtime_varargs = common_runtime_args;
+        params.kernel_run_args.push_back(std::move(kernel_args));
+    }
+    return params;
+}
+
+// Two disjoint core ranges for the multi-core compute tests. On a compute grid of at least 6x6 these are the ranges
+// the tests have always used. On a smaller grid (e.g. the 2x1 compute grid of the Quasar 2x3_DISPATCH device) each
+// range is a single core. Empty if the device has fewer than two compute cores.
+std::optional<std::pair<CoreRange, CoreRange>> pick_two_core_ranges(
+    const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
+    const CoreCoord grid = mesh_device->compute_with_storage_grid_size();
+    if (grid.x >= 6 && grid.y >= 6) {
+        return std::make_pair(CoreRange(CoreCoord(0, 0), CoreCoord(1, 1)), CoreRange(CoreCoord(3, 3), CoreCoord(5, 5)));
+    }
+    if (grid.x >= 2 && grid.y >= 1) {
+        return std::make_pair(CoreRange(CoreCoord(0, 0)), CoreRange(CoreCoord(1, 0)));
+    }
+    if (grid.x >= 1 && grid.y >= 2) {
+        return std::make_pair(CoreRange(CoreCoord(0, 0)), CoreRange(CoreCoord(0, 1)));
+    }
+    return std::nullopt;
 }
 
 // Verify the runtime args for a single core (apply optional non-zero increment amounts to values written to match
@@ -377,12 +433,20 @@ void verify_results(
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
     const auto& program = workload.get_programs().at(device_range);
 
+    // A Quasar data-movement kernel (runtime_args_kernel_2_0.cpp) runs on the user DMs (DM2..DM7), not on DM0, but
+    // publishes relative to RESULTS_ADDR, which initialize_program_data_movement_rta anchors at the DM0 slot:
+    // every DM writes the unique args to the start of that slot, and DM<hartid> writes the common args
+    // kCommonRTASeparation + hartid * num_common_args words into it.
+    const bool is_quasar = mesh_device->arch() == tt::ARCH::QUASAR;
+
     for (size_t kernel_id = 0; kernel_id < program.impl().num_kernels(); kernel_id++) {
         const auto kernel = program.impl().get_kernel(kernel_id);
+        const bool is_quasar_dm_kernel =
+            is_quasar && kernel->get_kernel_processor_class() == tt::tt_metal::HalProcessorClassType::DM;
         auto rt_args_base_addr = get_runtime_arg_addr(
             mesh_device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1),
             kernel->get_kernel_processor_class(),
-            kernel->get_kernel_processor_type(0),
+            is_quasar_dm_kernel ? 0 : kernel->get_kernel_processor_type(0),
             false);
 
         // Verify Unique RT Args (per core)
@@ -397,11 +461,26 @@ void verify_results(
 
         // Verify common RT Args (same for all cores) if they exist.
         if (!common_rt_args.empty()) {
-            auto common_rt_args_base_addr = get_runtime_arg_addr(
-                mesh_device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1),
-                kernel->get_kernel_processor_class(),
-                kernel->get_kernel_processor_type(0),
-                true);
+            // Where each processor that runs the kernel publishes the common args.
+            std::vector<uint32_t> common_rt_args_addrs;
+            if (is_quasar_dm_kernel) {
+                constexpr uint32_t kCommonRTASeparation = 1024;
+                const uint32_t results_addr = get_runtime_arg_addr(
+                    mesh_device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1),
+                    tt::tt_metal::HalProcessorClassType::DM,
+                    0,
+                    true);
+                for (uint32_t dm_id = kQuasarFirstUserDm; dm_id < kQuasarFirstUserDm + kQuasarNumUserDms; dm_id++) {
+                    common_rt_args_addrs.push_back(
+                        results_addr + ((kCommonRTASeparation + dm_id * common_rt_args.size()) * sizeof(uint32_t)));
+                }
+            } else {
+                common_rt_args_addrs.push_back(get_runtime_arg_addr(
+                    mesh_device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1),
+                    kernel->get_kernel_processor_class(),
+                    kernel->get_kernel_processor_type(0),
+                    true));
+            }
 
             for (auto& core_range : kernel->logical_coreranges()) {
                 for (auto x = core_range.start_coord.x; x <= core_range.end_coord.x; x++) {
@@ -409,13 +488,15 @@ void verify_results(
                         CoreCoord logical_core({x, y});
                         auto rt_args = kernel->common_runtime_args();
                         EXPECT_EQ(rt_args, common_rt_args) << "(common rta)";
-                        verify_core_rt_args(
-                            mesh_device,
-                            true,
-                            logical_core,
-                            common_rt_args_base_addr,
-                            common_rt_args,
-                            common_arg_incr_val);
+                        for (uint32_t common_rt_args_base_addr : common_rt_args_addrs) {
+                            verify_core_rt_args(
+                                mesh_device,
+                                true,
+                                logical_core,
+                                common_rt_args_base_addr,
+                                common_rt_args,
+                                common_arg_incr_val);
+                        }
                     }
                 }
             }
@@ -495,9 +576,14 @@ namespace tt::tt_metal {
 // Write unique and common runtime args to device and readback to verify written correctly.
 TEST_F(MeshDeviceFixture, TensixLegallyModifyRTArgsDataMovement) {
     for (auto& mesh_device : this->devices_) {
+        const auto core_ranges = unit_tests::runtime_args::pick_two_core_ranges(mesh_device);
+        if (!core_ranges) {
+            const CoreCoord grid = mesh_device->compute_with_storage_grid_size();
+            GTEST_SKIP() << "Needs at least 2 compute cores; this device has a " << grid.x << "x" << grid.y
+                         << " compute grid.";
+        }
         // First run the program with the initial runtime args
-        CoreRange first_core_range(CoreCoord(0, 0), CoreCoord(1, 1));
-        CoreRange second_core_range(CoreCoord(3, 3), CoreCoord(5, 5));
+        const auto& [first_core_range, second_core_range] = *core_ranges;
         CoreRangeSet core_range_set(std::vector{first_core_range, second_core_range});
         auto& cq = mesh_device->mesh_command_queue();
         auto workload = unit_tests::runtime_args::initialize_program_data_movement_rta(mesh_device, core_range_set, 2);
@@ -552,17 +638,21 @@ TEST_F(MeshDeviceFixture, TensixLegallyModifyRTArgsCompute) {
         auto& cq = mesh_device->mesh_command_queue();
         auto zero_coord = distributed::MeshCoordinate(0, 0);
         auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
+        const auto core_ranges = unit_tests::runtime_args::pick_two_core_ranges(mesh_device);
+        if (!core_ranges) {
+            const CoreCoord grid = mesh_device->compute_with_storage_grid_size();
+            GTEST_SKIP() << "Needs at least 2 compute cores; this device has a " << grid.x << "x" << grid.y
+                         << " compute grid.";
+        }
         // First run the program with the initial runtime args
-        CoreRange first_core_range(CoreCoord(0, 0), CoreCoord(1, 1));
-        CoreRange second_core_range(CoreCoord(3, 3), CoreCoord(5, 5));
+        const auto& [first_core_range, second_core_range] = *core_ranges;
         CoreRangeSet core_range_set(std::vector{first_core_range, second_core_range});
         std::vector<uint32_t> initial_runtime_args = {0xfeadbeee, 0xabababab};
         std::vector<uint32_t> common_runtime_args = {0x11001100, 0x22002200, 0x33003300, 0x44004400};
-        auto [workload, kernel] = unit_tests::runtime_args::initialize_program_compute(
-            mesh_device, core_range_set, initial_runtime_args.size(), common_runtime_args.size());
+        auto workload = unit_tests::runtime_args::initialize_program_compute(
+            mesh_device, {core_range_set}, initial_runtime_args.size(), common_runtime_args.size());
 
         auto& program = workload.get_programs().at(device_range);
-        SetRuntimeArgs(program, kernel, core_range_set, initial_runtime_args);
 
         std::map<CoreCoord, std::vector<uint32_t>> core_to_rt_args;
         for (auto core_range : core_range_set.ranges()) {
@@ -574,8 +664,9 @@ TEST_F(MeshDeviceFixture, TensixLegallyModifyRTArgsCompute) {
             }
         }
 
-        // Set common runtime args, automatically sent to all cores used by kernel.
-        SetCommonRuntimeArgs(program, kernel, common_runtime_args);
+        // Common runtime args are automatically sent to all cores used by kernel.
+        program.set_program_run_args(unit_tests::runtime_args::make_compute_program_run_args(
+                {core_range_set}, core_to_rt_args, common_runtime_args));
 
         distributed::EnqueueMeshWorkload(cq, workload, false);
         distributed::Finish(cq);
@@ -583,34 +674,47 @@ TEST_F(MeshDeviceFixture, TensixLegallyModifyRTArgsCompute) {
     }
 }
 
-// Don't cover all cores of kernel with SetRuntimeArgs. Verify that correct offset used to access common runtime args.
+// Don't give all cores of the kernel unique runtime args. Verify that correct offset used to access common runtime
+// args.
 TEST_F(MeshDeviceFixture, TensixSetRuntimeArgsSubsetOfCoresCompute) {
     for (auto& mesh_device : this->devices_) {
         auto& cq = mesh_device->mesh_command_queue();
         auto zero_coord = distributed::MeshCoordinate(0, 0);
         auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
+        const auto core_ranges = unit_tests::runtime_args::pick_two_core_ranges(mesh_device);
+        if (!core_ranges) {
+            const CoreCoord grid = mesh_device->compute_with_storage_grid_size();
+            GTEST_SKIP() << "Needs at least 2 compute cores; this device has a " << grid.x << "x" << grid.y
+                         << " compute grid.";
+        }
         // First run the program with the initial runtime args
-        CoreRange first_core_range(CoreCoord(0, 0), CoreCoord(1, 1));
-        CoreRange second_core_range(CoreCoord(3, 3), CoreCoord(5, 5));
+        const auto& [first_core_range, second_core_range] = *core_ranges;
         CoreRangeSet core_range_set(std::vector{first_core_range, second_core_range});
         std::vector<uint32_t> initial_runtime_args = {0xfeadbeee, 0xabababab};
         std::vector<uint32_t> common_runtime_args = {0x11001100, 0x22002200, 0x33003300, 0x44004400};
 
-        auto [workload, kernel] = unit_tests::runtime_args::initialize_program_compute(
-            mesh_device, core_range_set, initial_runtime_args.size(), common_runtime_args.size());
-        auto& program = workload.get_programs().at(device_range);
-        SetRuntimeArgs(program, kernel, first_core_range, initial_runtime_args);  // First core range only.
-
+        // Unique runtime args on the first core range only.
         std::map<CoreCoord, std::vector<uint32_t>> core_to_rt_args;
+        std::map<CoreCoord, uint32_t> unique_rt_args_per_core;
         for (auto x = first_core_range.start_coord.x; x <= first_core_range.end_coord.x; x++) {
             for (auto y = first_core_range.start_coord.y; y <= first_core_range.end_coord.y; y++) {
                 CoreCoord logical_core(x, y);
                 core_to_rt_args[logical_core] = initial_runtime_args;
+                unique_rt_args_per_core[logical_core] = initial_runtime_args.size();
             }
         }
 
-        // Set common runtime args, automatically sent to all cores used by kernel.
-        SetCommonRuntimeArgs(program, kernel, common_runtime_args);
+        auto workload = unit_tests::runtime_args::initialize_program_compute(
+            mesh_device,
+            {core_range_set},
+            initial_runtime_args.size(),
+            common_runtime_args.size(),
+            &unique_rt_args_per_core);
+        auto& program = workload.get_programs().at(device_range);
+
+        // Common runtime args are automatically sent to all cores used by kernel.
+        program.set_program_run_args(unit_tests::runtime_args::make_compute_program_run_args(
+                {core_range_set}, core_to_rt_args, common_runtime_args));
         distributed::EnqueueMeshWorkload(cq, workload, false);
         distributed::Finish(cq);
         unit_tests::runtime_args::verify_results(true, mesh_device, workload, core_to_rt_args, common_runtime_args);
@@ -623,13 +727,18 @@ TEST_F(MeshDeviceFixture, TensixSetRuntimeArgsUniqueValuesCompute) {
         auto& cq = mesh_device->mesh_command_queue();
         auto zero_coord = distributed::MeshCoordinate(0, 0);
         auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
+        const auto core_ranges = unit_tests::runtime_args::pick_two_core_ranges(mesh_device);
+        if (!core_ranges) {
+            const CoreCoord grid = mesh_device->compute_with_storage_grid_size();
+            GTEST_SKIP() << "Needs at least 2 compute cores; this device has a " << grid.x << "x" << grid.y
+                         << " compute grid.";
+        }
         // First run the program with the initial runtime args
-        CoreRange first_core_range(CoreCoord(0, 0), CoreCoord(1, 1));
-        CoreRange second_core_range(CoreCoord(3, 3), CoreCoord(5, 5));
+        const auto& [first_core_range, second_core_range] = *core_ranges;
         CoreRangeSet core_range_set(std::vector{first_core_range, second_core_range});
         std::vector<uint32_t> common_runtime_args = {0x11001100, 0x22002200, 0x33003300, 0x44004400};
-        auto [workload, kernel] = unit_tests::runtime_args::initialize_program_compute(
-            mesh_device, core_range_set, 2, common_runtime_args.size());
+        auto workload = unit_tests::runtime_args::initialize_program_compute(
+            mesh_device, {core_range_set}, 2, common_runtime_args.size());
         auto& program = workload.get_programs().at(device_range);
 
         std::map<CoreCoord, std::vector<uint32_t>> core_to_rt_args;
@@ -639,15 +748,14 @@ TEST_F(MeshDeviceFixture, TensixSetRuntimeArgsUniqueValuesCompute) {
                     CoreCoord logical_core(x, y);
                     // Generate an rt arg val based on x and y.
                     uint32_t val_offset = (x * 100) + (y * 10);
-                    std::vector<uint32_t> initial_runtime_args = {101 + val_offset, 202 + val_offset};
-                    SetRuntimeArgs(program, kernel, logical_core, initial_runtime_args);
-                    core_to_rt_args[logical_core] = initial_runtime_args;
+                    core_to_rt_args[logical_core] = {101 + val_offset, 202 + val_offset};
                 }
             }
         }
 
-        // Set common runtime args, automatically sent to all cores used by kernel.
-        SetCommonRuntimeArgs(program, kernel, common_runtime_args);
+        // Common runtime args are automatically sent to all cores used by kernel.
+        program.set_program_run_args(unit_tests::runtime_args::make_compute_program_run_args(
+                {core_range_set}, core_to_rt_args, common_runtime_args));
 
         distributed::EnqueueMeshWorkload(cq, workload, false);
         distributed::Finish(cq);
@@ -662,50 +770,48 @@ TEST_F(MeshDeviceFixture, TensixSetRuntimeArgsVaryingLengthPerCore) {
         auto& cq = mesh_device->mesh_command_queue();
         auto zero_coord = distributed::MeshCoordinate(0, 0);
         auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
+        const auto core_ranges = unit_tests::runtime_args::pick_two_core_ranges(mesh_device);
+        if (!core_ranges) {
+            const CoreCoord grid = mesh_device->compute_with_storage_grid_size();
+            GTEST_SKIP() << "Needs at least 2 compute cores; this device has a " << grid.x << "x" << grid.y
+                         << " compute grid.";
+        }
         // First run the program with the initial runtime args
-        CoreRange first_core_range(CoreCoord(0, 0), CoreCoord(1, 1));
-        CoreRange second_core_range(CoreCoord(3, 3), CoreCoord(5, 5));
+        const auto& [first_core_range, second_core_range] = *core_ranges;
         CoreRangeSet core_range_set(std::vector{first_core_range, second_core_range});
         std::vector<uint32_t> common_runtime_args = {0x11001100, 0x22002200, 0x33003300, 0x44004400};
 
-        // Figure out max number of unique runtime args across all cores, so kernel
-        // can attempt to increment that many unique rt args per core. Kernels
+        // Generate rt args length and val based on x,y arbitrarily. Also figure out max number of unique runtime
+        // args across all cores, so kernel can attempt to increment that many unique rt args per core. Kernels
         // with fewer will just increment unused memory, no big deal.
         uint32_t max_unique_rt_args = 0;
-        for (auto core_range : core_range_set.ranges()) {
-            for (auto x = core_range.start_coord.x; x <= core_range.end_coord.x; x++) {
-                for (auto y = core_range.start_coord.y; y <= core_range.end_coord.y; y++) {
-                    uint32_t num_rt_args = 2 + x + y;
-                    max_unique_rt_args = std::max(max_unique_rt_args, num_rt_args);
-                }
-            }
-        }
-
-        auto [workload, kernel] = unit_tests::runtime_args::initialize_program_compute(
-            mesh_device, core_range_set, max_unique_rt_args, common_runtime_args.size());
-        auto& program = workload.get_programs().at(device_range);
-
         std::map<CoreCoord, std::vector<uint32_t>> core_to_rt_args;
+        std::map<CoreCoord, uint32_t> unique_rt_args_per_core;
         for (auto core_range : core_range_set.ranges()) {
             for (auto x = core_range.start_coord.x; x <= core_range.end_coord.x; x++) {
                 for (auto y = core_range.start_coord.y; y <= core_range.end_coord.y; y++) {
                     CoreCoord logical_core(x, y);
-                    // Generate rt args length and val based on x,y arbitrarily.
                     uint32_t val_offset = (x * 100) + (y * 10);
                     uint32_t num_rt_args = 2 + x + y;
+                    max_unique_rt_args = std::max(max_unique_rt_args, num_rt_args);
                     std::vector<uint32_t> initial_runtime_args;
                     initial_runtime_args.reserve(num_rt_args);
                     for (uint32_t i = 0; i < num_rt_args; i++) {
                         initial_runtime_args.push_back(101 + val_offset + (i * 66));
                     }
-                    SetRuntimeArgs(program, kernel, logical_core, initial_runtime_args);
                     core_to_rt_args[logical_core] = initial_runtime_args;
+                    unique_rt_args_per_core[logical_core] = num_rt_args;
                 }
             }
         }
 
-        // Set common runtime args, automatically sent to all cores used by kernel.
-        SetCommonRuntimeArgs(program, 0, common_runtime_args);
+        auto workload = unit_tests::runtime_args::initialize_program_compute(
+            mesh_device, {core_range_set}, max_unique_rt_args, common_runtime_args.size(), &unique_rt_args_per_core);
+        auto& program = workload.get_programs().at(device_range);
+
+        // Common runtime args are automatically sent to all cores used by kernel.
+        program.set_program_run_args(unit_tests::runtime_args::make_compute_program_run_args(
+                {core_range_set}, core_to_rt_args, common_runtime_args));
 
         distributed::EnqueueMeshWorkload(cq, workload, false);
         distributed::Finish(cq);
@@ -713,17 +819,17 @@ TEST_F(MeshDeviceFixture, TensixSetRuntimeArgsVaryingLengthPerCore) {
     }
 }
 
-// Too many unique and common runtime args, overflows allowed space and throws expected exception from both
-// unique/common APIs.
+// Too many unique and common runtime args, overflows allowed space and throws expected exception whichever of the
+// two is the oversized one.
 TEST_F(MeshDeviceFixture, TensixIllegalTooManyRuntimeArgs) {
     for (auto& mesh_device : this->devices_) {
         auto zero_coord = distributed::MeshCoordinate(0, 0);
         auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-        CoreRange first_core_range(CoreCoord(1, 1), CoreCoord(2, 2));
+        // Kernel isn't run here. Use the cores the test has always used where the grid has them.
+        const CoreCoord grid = mesh_device->compute_with_storage_grid_size();
+        CoreRange first_core_range =
+            (grid.x >= 3 && grid.y >= 3) ? CoreRange(CoreCoord(1, 1), CoreCoord(2, 2)) : CoreRange(CoreCoord(0, 0));
         CoreRangeSet core_range_set(first_core_range);
-        auto [workload, kernel] = unit_tests::runtime_args::initialize_program_compute(
-            mesh_device, core_range_set, 0, 0);  // Kernel isn't run here.
-        auto& program = workload.get_programs().at(device_range);
 
         // A count comfortably above the enforced TENSIX ceiling (see Kernel::validate_runtime_args_size).
         // The RTA-offset field is a uint16_t region size in bytes, so its hard maximum is 65535 B = 16383 words;
@@ -731,17 +837,25 @@ TEST_F(MeshDeviceFixture, TensixIllegalTooManyRuntimeArgs) {
         // exact enforced cap.
         constexpr uint32_t over_tensix_ceiling_rt_args = 16384;
 
-        // Set 100 unique args, then try to set enough common args to overflow the combined ceiling and fail.
-        std::vector<uint32_t> initial_runtime_args(100);
-        SetRuntimeArgs(program, kernel, core_range_set, initial_runtime_args);
-        std::vector<uint32_t> common_runtime_args(over_tensix_ceiling_rt_args);
-        EXPECT_ANY_THROW(SetCommonRuntimeArgs(program, 0, common_runtime_args));
+        // The argument counts of a Metal 2.0 kernel are fixed by its KernelSpec, so each case is its own program.
+        auto make_program_and_set_args = [&](uint32_t num_unique_rt_args, uint32_t num_common_rt_args) {
+            auto workload = unit_tests::runtime_args::initialize_program_compute(
+                mesh_device, {core_range_set}, num_unique_rt_args, num_common_rt_args);
+            auto& program = workload.get_programs().at(device_range);
+            std::map<CoreCoord, std::vector<uint32_t>> core_to_rt_args;
+            for (const CoreCoord& core : first_core_range) {
+                core_to_rt_args[core] = std::vector<uint32_t>(num_unique_rt_args);
+            }
+            program.set_program_run_args(unit_tests::runtime_args::make_compute_program_run_args(
+                    {core_range_set}, core_to_rt_args, std::vector<uint32_t>(num_common_rt_args)));
+        };
 
-        // Set 100 common args, then try to set enough unique args to overflow the combined ceiling and fail.
-        std::vector<uint32_t> more_common_runtime_args(100);
-        SetCommonRuntimeArgs(program, kernel, more_common_runtime_args);
-        std::vector<uint32_t> more_unique_args(over_tensix_ceiling_rt_args);
-        EXPECT_ANY_THROW(SetRuntimeArgs(program, 0, core_range_set, more_unique_args));
+        // 100 unique args and 100 common args fit.
+        EXPECT_NO_THROW(make_program_and_set_args(100, 100));
+        // 100 unique args, plus enough common args to overflow the combined ceiling, fails.
+        EXPECT_ANY_THROW(make_program_and_set_args(100, over_tensix_ceiling_rt_args));
+        // 100 common args, plus enough unique args to overflow the combined ceiling, fails.
+        EXPECT_ANY_THROW(make_program_and_set_args(over_tensix_ceiling_rt_args, 100));
     }
 }
 
@@ -750,9 +864,14 @@ TEST_F(MeshDeviceFixture, TensixIllegallyModifyRTArgs) {
         auto& cq = mesh_device->mesh_command_queue();
         auto zero_coord = distributed::MeshCoordinate(0, 0);
         auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
+        const auto core_ranges = unit_tests::runtime_args::pick_two_core_ranges(mesh_device);
+        if (!core_ranges) {
+            const CoreCoord grid = mesh_device->compute_with_storage_grid_size();
+            GTEST_SKIP() << "Needs at least 2 compute cores; this device has a " << grid.x << "x" << grid.y
+                         << " compute grid.";
+        }
         // First run the program with the initial runtime args
-        CoreRange first_core_range(CoreCoord(0, 0), CoreCoord(1, 1));
-        CoreRange second_core_range(CoreCoord(3, 3), CoreCoord(5, 5));
+        const auto& [first_core_range, second_core_range] = *core_ranges;
         CoreRangeSet core_range_set(std::vector{first_core_range, second_core_range});
         auto workload = unit_tests::runtime_args::initialize_program_data_movement_rta(mesh_device, core_range_set, 2);
         auto& program = workload.get_programs().at(device_range);
@@ -827,27 +946,44 @@ TEST_F(MeshDeviceFixture, TensixSetCommonRuntimeArgsMultipleCreateKernel) {
         auto zero_coord = distributed::MeshCoordinate(0, 0);
         auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
         auto grid_size = mesh_device->logical_grid_size();
+        if (grid_size.x * grid_size.y < 2) {
+            GTEST_SKIP() << "Needs at least 2 cores (one per kernel); this device has a " << grid_size.x << "x"
+                         << grid_size.y << " grid.";
+        }
         auto max_x = grid_size.x - 1;
         auto max_y = grid_size.y - 1;
 
-        // Split into 4 quads
+        // Two kernels, each on its own half of the grid.
         // Slow dispatch test. All coords are available for use
-        CoreRange core_range_0(CoreCoord(0, 0), CoreCoord(max_x / 2, max_y / 2));
-        CoreRange core_range_1(CoreCoord((max_x / 2) + 1, 0), CoreCoord(max_x, max_y / 2));
-        CoreRange core_range_2(CoreCoord(0, (max_y / 2) + 1), CoreCoord(max_x / 2, max_y));
-        CoreRange core_range_3(CoreCoord((max_x / 2) + 1, (max_y / 2) + 1), CoreCoord(max_x, max_y));
-
-        CoreRangeSet core_range_set_0(std::vector{core_range_0, core_range_1});
-        CoreRangeSet core_range_set_1(std::vector{core_range_2, core_range_3});
+        std::vector<CoreRangeSet> core_range_sets;
+        if (max_x >= 1 && max_y >= 1) {
+            // Split into 4 quads
+            CoreRange core_range_0(CoreCoord(0, 0), CoreCoord(max_x / 2, max_y / 2));
+            CoreRange core_range_1(CoreCoord((max_x / 2) + 1, 0), CoreCoord(max_x, max_y / 2));
+            CoreRange core_range_2(CoreCoord(0, (max_y / 2) + 1), CoreCoord(max_x / 2, max_y));
+            CoreRange core_range_3(CoreCoord((max_x / 2) + 1, (max_y / 2) + 1), CoreCoord(max_x, max_y));
+            core_range_sets = {
+                CoreRangeSet(std::vector{core_range_0, core_range_1}),
+                CoreRangeSet(std::vector{core_range_2, core_range_3})};
+        } else if (max_x >= 1) {
+            // A single row (e.g. the Quasar 2x3_DISPATCH device) cannot be split into quads: split it in two.
+            core_range_sets = {
+                CoreRangeSet(CoreRange(CoreCoord(0, 0), CoreCoord(max_x / 2, 0))),
+                CoreRangeSet(CoreRange(CoreCoord((max_x / 2) + 1, 0), CoreCoord(max_x, 0)))};
+        } else {
+            // A single column: split it in two.
+            core_range_sets = {
+                CoreRangeSet(CoreRange(CoreCoord(0, 0), CoreCoord(0, max_y / 2))),
+                CoreRangeSet(CoreRange(CoreCoord(0, (max_y / 2) + 1), CoreCoord(0, max_y)))};
+        }
 
         std::vector<uint32_t> common_rtas{0xdeadbeef, 0xabcd1234, 101};
 
-        auto [workload, kernels] = unit_tests::runtime_args::initialize_program_compute_multi_range_sets(
-            mesh_device, {core_range_set_0, core_range_set_1}, 0, common_rtas.size());
+        auto workload =
+            unit_tests::runtime_args::initialize_program_compute(mesh_device, core_range_sets, 0, common_rtas.size());
         auto& program = workload.get_programs().at(device_range);
-        for (const auto& kernel : kernels) {
-            SetCommonRuntimeArgs(program, kernel, common_rtas);
-        }
+        ASSERT_EQ(program.impl().num_kernels(), core_range_sets.size());
+        program.set_program_run_args(unit_tests::runtime_args::make_compute_program_run_args(core_range_sets, {}, common_rtas));
         distributed::EnqueueMeshWorkload(cq, workload, false);
         distributed::Finish(cq);
         unit_tests::runtime_args::verify_results(true, mesh_device, workload, {}, common_rtas);
@@ -856,6 +992,11 @@ TEST_F(MeshDeviceFixture, TensixSetCommonRuntimeArgsMultipleCreateKernel) {
 
 // Test that active ethernet cores correctly validate max runtime args
 TEST_F(MeshDeviceFixture, ActiveEthIllegalTooManyRuntimeArgs) {
+    // Ethernet kernels exist only in the Gen 1 API (EthernetConfig): a Metal 2.0 KernelSpec is either a
+    // data-movement or a compute kernel on a Tensix node, so there is nothing to port this to.
+    SKIP_ON_QUASAR(
+        "this test checks the runtime-argument limit of a kernel on an active ethernet core, and Quasar has no "
+        "ethernet cores.");
     const auto& hal = tt::tt_metal::MetalContext::instance().hal();
     // Mirror the enforced ceiling in Kernel::validate_runtime_args_size: 2 words are reserved for the watcher
     // count words (one for the unique RTA region, one for the common) unconditionally, whether or not watcher
@@ -941,6 +1082,11 @@ TEST_F(MeshDeviceFixture, ActiveEthIllegalTooManyRuntimeArgs) {
 
 // Test that idle ethernet cores correctly validate max runtime args using IDLE_ETH kernel config size
 TEST_F(MeshDeviceFixture, IdleEthIllegalTooManyRuntimeArgs) {
+    // Ethernet kernels exist only in the Gen 1 API (EthernetConfig): a Metal 2.0 KernelSpec is either a
+    // data-movement or a compute kernel on a Tensix node, so there is nothing to port this to.
+    SKIP_ON_QUASAR(
+        "this test checks the runtime-argument limit of a kernel on an idle ethernet core, and Quasar has no "
+        "ethernet cores.");
     const auto& hal = tt::tt_metal::MetalContext::instance().hal();
     // Mirror the enforced ceiling in Kernel::validate_runtime_args_size: 2 words are reserved for the watcher
     // count words (one for the unique RTA region, one for the common) unconditionally, whether or not watcher
