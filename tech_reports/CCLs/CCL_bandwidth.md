@@ -243,7 +243,7 @@ Poor packet fill produces a flat plateau instead. At a given fill, neither data 
 
 In our data, every curve keeps falling as size shrinks, and none of them flatten. Hence per-invocation cost sets the small-size behavior, not packet fill.
 
-**The ramp.** Fixed costs amortize as the payload grows. In our data, the floor-plus-ceiling model predicts `all_gather` on a line within about 2% at typical sizes, and within 13% in the ramp, on the Wormhole LoudBox and the Blackhole Galaxy. On the Blackhole LoudBox the ramp misses by up to 33%: small sizes multicast, and the model assumes the unicast peak. `reduce_scatter` runs slower than `all_gather`'s model: up to 35% at large sizes, and up to 90% at small sizes on a line. On a line, it passes data through a worker at every hop, which adds and forwards it. So each hop costs two to three times as much as in `all_gather`.
+**The ramp.** Fixed costs amortize as the payload grows. In our data, the floor-plus-ceiling model predicts `all_gather` on a line within about 2% at typical sizes, and within 13% in the ramp, on the Wormhole LoudBox and the Blackhole Galaxy. On the Blackhole LoudBox the ramp misses by up to 33%: small sizes multicast, and the model assumes the unicast peak. `reduce_scatter` runs slower than `all_gather`'s model. On the Wormhole LoudBox and the Blackhole Galaxy, that is up to 35% at large sizes, and up to 90% at small sizes on a line. On the Blackhole LoudBox, its line takes about twice the model's time at large sizes. On a line, it passes data through a worker at every hop, which adds and forwards it. So each hop costs two to three times as much as in `all_gather`.
 
 **Steps in the ramp.** Worker cores per link, synchronization granularity and, for some ops, the algorithm itself are chosen by size-thresholded heuristics, so bandwidth can step or dip where a threshold sits.
 
@@ -251,7 +251,7 @@ In our data, every curve keeps falling as size shrinks, and none of them flatten
 
 **Line versus ring.** A ring halves both the bytes per link and the distance, so at eight devices it should finish twice as fast. In our data, the Blackhole LoudBox runs 1.7× faster for `all_gather` up to 2.3× for `reduce_scatter`, whose line run is held back by the op rather than its links. The Blackhole Galaxy lands within a few percent of 2× for every collective. The Wormhole LoudBox runs 1.5× to 1.8× faster. Besides the fabric cost of a ring, the ops behave differently there:
 
-- `all_gather` multicasts small tensors, and the routers forward. Past a size threshold it unicasts, relaying each chunk through worker cores hop by hop.
+- `all_gather` multicasts small tensors, and the routers forward. Past a size threshold it unicasts, relaying each chunk through worker cores hop by hop. On Wormhole, a line on a 1D fabric multicasts at every size.
 - `reduce_scatter` synchronizes with its neighbor every 4 chunks or fewer on a ring, against 20 or fewer on a line. For small tensors on a ring, it runs a one-shot direct algorithm instead.
 - `all_reduce` is a reduce-scatter followed by an all-gather, so it inherits both.
 

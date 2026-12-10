@@ -36,7 +36,7 @@ CONFIGS="${REPORT_DIR}/data/ccl_bench_configs.jsonl"
 
 case "${1:-loudbox}" in
     loudbox) MESH=1x8  SUBMESHES=1x2,1x4,1x8  AXIS=1  MACHINE=loudbox ;;
-    galaxy)  MESH=8x4  SUBMESHES=2x1,4x1,8x1  AXIS=0  MACHINE=galaxy; export CCL_LINE_RATE=${CCL_LINE_RATE:-25} ;;
+    galaxy)  MESH=8x4  SUBMESHES=2x1,4x1,8x1  AXIS=0  MACHINE=galaxy ;;
     *) echo "usage: $0 [loudbox|galaxy] [check]" >&2; exit 1 ;;
 esac
 export CCL_MESH=${CCL_MESH:-$MESH}
