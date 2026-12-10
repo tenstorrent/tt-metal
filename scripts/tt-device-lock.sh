@@ -100,6 +100,19 @@ _tt_device_dirty_flag_of() {
     echo "/tmp/tt-device.dirty.$(tr ', ' '\n\n' <<< "$1" | grep . | sort -n -u | paste -sd-)"
 }
 
+# 0 when a dirty flag names any chip of comma-separated list $1 (any chip set: regions of other files overlap).
+_tt_device_dirty_overlap() {
+    local f set chip
+    for f in /tmp/tt-device.dirty.*; do
+        [[ -e "$f" ]] || continue
+        set="-${f#/tmp/tt-device.dirty.}-"
+        for chip in ${1//,/ }; do
+            [[ "$set" == *"-${chip}-"* ]] && return 0
+        done
+    done
+    return 1
+}
+
 _tt_device_lease_region() {
     local n=${#TT_DEVICE_REGION_POOL[@]} start i name chips scope exports waited=0 quarantined
     start=$(($$ % n))
@@ -109,10 +122,11 @@ _tt_device_lease_region() {
             for ((i = 0; i < n; i++)); do
                 IFS=$'\t' read -r name chips scope exports <<< "${TT_DEVICE_REGION_POOL[$(((start + i) % n))]}"
                 if _tt_device_try_chips ${chips//,/ }; then
-                    # reset=none: a run keeps its region's dirty flag while it runs and removes it when it ends
-                    # clean, so a flag on a region nobody holds was left by a hang (or a killed run), and nothing
-                    # here may reset it: release the chips and skip it. A busy region's flag is its run's own.
-                    if [[ "$scope" == none && -e "$(_tt_device_dirty_flag_of "$chips")" ]]; then
+                    # reset=none: a run keeps its chips' dirty flag while it runs and removes it when it ends clean.
+                    # Holding every chip here, no run holds any of them, so a flag that names one of them (this
+                    # region's, or an overlapping region's from another regions file) was left by a hang or a killed
+                    # run, and nothing here may reset it: release the chips and skip the region.
+                    if [[ "$scope" == none ]] && _tt_device_dirty_overlap "$chips"; then
                         _tt_device_release_chips ${chips//,/ }
                         quarantined+=("$name")
                         continue
