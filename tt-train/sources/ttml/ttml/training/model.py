@@ -63,7 +63,7 @@ class BuiltModel:
     Attributes:
         model: What trains: a ``LoraModel`` with LoRA, whose adapters alone take a gradient.
         base: The model under the adapters; ``model`` itself without LoRA.
-        layout: Each base parameter's HF tensors (``ttml.models.hf.HfTensors``), which the ``peft`` and ``hf``
+        layout: Each base parameter's HF tensors (``ttml.models.hf_layout.HfTensors``), which the ``peft`` and ``hf``
             checkpoint formats write by; None when the model has no HF form (it saves ``tt`` checkpoints alone).
         hf_source_dir: An HF directory whose config and tokenizer files an ``hf`` checkpoint copies.
     """
