@@ -8,6 +8,7 @@
 
 #include <exception>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -19,7 +20,7 @@ namespace command_list_ladder {
 
 // A rung is  TEST_P(CommandListLadder, <rung id>_<name>)  with the body
 //
-//     replay_X(cross_seam(record_X(*mesh_device_), GetParam()))
+//     replay_X(cross_seam(record_X(*mesh_device_), GetParam(), allocation_log()))
 //
 // Each test opens its own single device, so every rung starts from the same allocator state.
 class CommandListLadder : public tt::tt_metal::MeshDeviceFixtureBase, public ::testing::WithParamInterface<Transport> {
@@ -47,14 +48,20 @@ protected:
         if (arch != tt::ARCH::WORMHOLE_B0 && arch != tt::ARCH::BLACKHOLE) {
             GTEST_SKIP() << "The command-list ladder requires Wormhole B0 or Blackhole hardware";
         }
-        // For Transport::ScrubRestore: see seam.hpp.
-        start_allocation_log();
+        // Started here, once the device is open, so that it holds everything the record half allocates.
+        allocation_log_.emplace();
     }
 
     void TearDown() override {
-        stop_allocation_log();
+        allocation_log_.reset();
         MeshDeviceFixtureBase::TearDown();
     }
+
+    // What the record half allocated on the device; cross_seam() needs it for Transport::ScrubRestore.
+    AllocationLog& allocation_log() { return *allocation_log_; }
+
+private:
+    std::optional<AllocationLog> allocation_log_;
 };
 
 // Probes a known gap. fn is expected to throw an error whose message contains `substring`: the test is then skipped

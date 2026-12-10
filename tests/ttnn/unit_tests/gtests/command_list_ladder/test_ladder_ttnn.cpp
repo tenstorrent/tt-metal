@@ -22,7 +22,7 @@ namespace command_list_ladder {
 namespace {
 
 TEST_P(CommandListLadder, T1_Abs) {
-    ReplaySession session = cross_seam(record_T1(*mesh_device_), GetParam());
+    ReplaySession session = cross_seam(record_T1(*mesh_device_), GetParam(), allocation_log());
     replay_refill(session);
 }
 
@@ -30,34 +30,34 @@ TEST_P(CommandListLadder, T1_Abs) {
 // and the list it leaves has no parameter to patch.
 TEST_P(CommandListLadder, T1_AbsOwnInputIsNotPatchable) {
     expect_known_gap("Unknown TTNN command-list parameter 'input'", [&] {
-        ReplaySession session = cross_seam(record_T1_native_bind(*mesh_device_), GetParam());
+        ReplaySession session = cross_seam(record_T1_native_bind(*mesh_device_), GetParam(), allocation_log());
         replay_T1_native_bind(session);
     });
 }
 
 TEST_P(CommandListLadder, T2_IngressAbsEgress) {
-    ReplaySession session = cross_seam(record_T2(*mesh_device_), GetParam());
+    ReplaySession session = cross_seam(record_T2(*mesh_device_), GetParam(), allocation_log());
     replay_T2(session);
 }
 
 TEST_P(CommandListLadder, T3_CacheHitCold) {
-    ReplaySession session = cross_seam(record_T3(*mesh_device_, Cache::Cold), GetParam());
+    ReplaySession session = cross_seam(record_T3(*mesh_device_, Cache::Cold), GetParam(), allocation_log());
     replay_refill(session);
 }
 
 TEST_P(CommandListLadder, T3_CacheHitWarm) {
-    ReplaySession session = cross_seam(record_T3(*mesh_device_, Cache::Warm), GetParam());
+    ReplaySession session = cross_seam(record_T3(*mesh_device_, Cache::Warm), GetParam(), allocation_log());
     replay_refill(session);
 }
 
 TEST_P(CommandListLadder, T4_ChainWithFreedIntermediates) {
-    ReplaySession session = cross_seam(record_T4(*mesh_device_), GetParam());
+    ReplaySession session = cross_seam(record_T4(*mesh_device_), GetParam(), allocation_log());
     replay_refill(session);
 }
 
 // Under ScrubRestore the mask's memory is overwritten and only the manifest brings it back.
 TEST_P(CommandListLadder, T5a_HostUploadWhileRecording) {
-    ReplaySession session = cross_seam(record_T5a(*mesh_device_), GetParam());
+    ReplaySession session = cross_seam(record_T5a(*mesh_device_), GetParam(), allocation_log());
     ASSERT_EQ(session.manifest.persistent.size(), 1u);
     replay_refill(session);
 }
@@ -67,7 +67,7 @@ TEST_P(CommandListLadder, T5a_UnlistedMaskIsScrubbed) {
     if (GetParam() != Transport::ScrubRestore) {
         GTEST_SKIP() << "Only ScrubRestore overwrites what the manifest does not list";
     }
-    ReplaySession session = cross_seam(record_T5a(*mesh_device_, Mask::Unlisted), GetParam());
+    ReplaySession session = cross_seam(record_T5a(*mesh_device_, Mask::Unlisted), GetParam(), allocation_log());
     ASSERT_TRUE(session.manifest.persistent.empty());
     replay_unlisted(session);
 }
@@ -78,7 +78,7 @@ TEST_P(CommandListLadder, T5a_FreedMaskIsSwept) {
     if (GetParam() == Transport::InProcess) {
         GTEST_SKIP() << "Teardown and ScrubRestore are the two sides of this control";
     }
-    ReplaySession session = cross_seam(record_T5a(*mesh_device_, Mask::Freed), GetParam());
+    ReplaySession session = cross_seam(record_T5a(*mesh_device_, Mask::Freed), GetParam(), allocation_log());
     ASSERT_TRUE(session.manifest.persistent.empty());
     if (GetParam() == Transport::Teardown) {
         replay_refill(session);
@@ -90,7 +90,7 @@ TEST_P(CommandListLadder, T5a_FreedMaskIsSwept) {
 // This passes under ScrubRestore only because the list keeps the pad-value tensor allocated, so the transport never
 // overwrites it. See the disabled test below.
 TEST_P(CommandListLadder, T5b_OpOwnedState) {
-    ReplaySession session = cross_seam(record_T5b(*mesh_device_), GetParam());
+    ReplaySession session = cross_seam(record_T5b(*mesh_device_), GetParam(), allocation_log());
     replay_refill(session);
 }
 
@@ -101,7 +101,7 @@ TEST_P(CommandListLadder, T5b_OpOwnedState) {
 //     std::vector<std::reference_wrapper<const tt::tt_metal::MeshTensor>> CommandList::op_owned_tensors() const
 // Until then, the L1 a list still holds after a teardown is state that no manifest accounts for.
 TEST_P(CommandListLadder, DISABLED_T5b_OpOwnedStateIsListedInTheManifest) {
-    ReplaySession session = cross_seam(record_T5b(*mesh_device_), Transport::Teardown);
+    ReplaySession session = cross_seam(record_T5b(*mesh_device_), Transport::Teardown, allocation_log());
     size_t listed_l1_bytes = 0;
     for (const Slot& slot : session.manifest.persistent) {
         if (slot.spec.memory_config().buffer_type() == tt::tt_metal::BufferType::L1) {
@@ -117,7 +117,7 @@ TEST_P(CommandListLadder, DISABLED_T5b_OpOwnedStateIsListedInTheManifest) {
 }
 
 TEST_P(CommandListLadder, T6_TilizeAbsUntilize) {
-    ReplaySession session = cross_seam(record_T6_tilize_untilize(*mesh_device_), GetParam());
+    ReplaySession session = cross_seam(record_T6_tilize_untilize(*mesh_device_), GetParam(), allocation_log());
     replay_refill(session);
 }
 
@@ -127,18 +127,19 @@ TEST_P(CommandListLadder, T6_TilizeAbsUntilize) {
 // this gap. Put the op's name in front, copied from the skip message of a run.
 TEST_P(CommandListLadder, T6_UntilizeDefaultRouteIsNotRecordable) {
     expect_known_gap("cannot be recorded into a command list", [&] {
-        ReplaySession session = cross_seam(record_T6_untilize_default_route(*mesh_device_), GetParam());
+        ReplaySession session =
+            cross_seam(record_T6_untilize_default_route(*mesh_device_), GetParam(), allocation_log());
         replay_refill(session);
     });
 }
 
 TEST_P(CommandListLadder, T6_ShardReluReshardUnshard) {
-    ReplaySession session = cross_seam(record_T6_sharding(*mesh_device_), GetParam());
+    ReplaySession session = cross_seam(record_T6_sharding(*mesh_device_), GetParam(), allocation_log());
     replay_refill(session);
 }
 
 TEST_P(CommandListLadder, T6_ReshapeView) {
-    ReplaySession session = cross_seam(record_T6_reshape_view(*mesh_device_), GetParam());
+    ReplaySession session = cross_seam(record_T6_reshape_view(*mesh_device_), GetParam(), allocation_log());
     replay_refill(session);
 }
 

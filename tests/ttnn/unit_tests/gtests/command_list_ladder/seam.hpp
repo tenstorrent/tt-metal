@@ -160,15 +160,33 @@ struct ReplaySession {
     std::vector<tt::tt_metal::MeshTensor> allocated;
 };
 
-// The one place a recording becomes a replay session.
-ReplaySession cross_seam(Recording recording, Transport transport);
+// The allocation log: every DRAM, L1 and L1_SMALL buffer allocated on the constructing thread while the object is
+// alive, with where it was. The fixture makes one once the device is open, so it holds what the record half
+// allocated, including what it freed again, and no record half has to fill it in or can leave an allocation out.
+//
+// It listens through GraphTracker's processor stack, which is per thread. It must be on top of that stack when it
+// stops, so whatever is pushed while it is alive has to be popped again before then.
+class AllocationLog {
+public:
+    AllocationLog();
+    ~AllocationLog();
+    AllocationLog(const AllocationLog&) = delete;
+    AllocationLog& operator=(const AllocationLog&) = delete;
 
-// The allocation log: every device buffer allocated on the calling thread between start and stop, with where it was.
-// The fixture starts it once the device is open, so it holds what the record half allocated, including what it freed
-// again. Transport::ScrubRestore reads it in cross_seam(); the other transports ignore it. It is process state and not
-// part of the Recording: no record half has to fill it in, and none can leave an allocation out.
-void start_allocation_log();
-void stop_allocation_log();
+    // Defined in seam.cpp.
+    struct Listener;
+
+private:
+    friend ReplaySession cross_seam(Recording recording, Transport transport, AllocationLog& log);
+    // Stops listening. The log is empty afterwards.
+    void stop();
+
+    std::shared_ptr<Listener> listener_;
+};
+
+// The one place a recording becomes a replay session. Transport::ScrubRestore takes what the log holds and stops it,
+// so a log serves one ScrubRestore crossing; the other transports leave it alone.
+ReplaySession cross_seam(Recording recording, Transport transport, AllocationLog& log);
 
 // Helpers of the record half. The session's write() and read() are these on the list's command queue. The hazard
 // rungs of the replay half (M3 bystander, M8) also call slot_of(), on tensors they allocate straight from the device.

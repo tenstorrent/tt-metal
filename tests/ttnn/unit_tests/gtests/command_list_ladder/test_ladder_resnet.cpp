@@ -71,12 +71,9 @@ constexpr std::chrono::seconds kHangTimeout{300};
 constexpr std::string_view kAddGap = "BinaryNgDeviceOperation cannot be recorded into a command list";
 // Stable: every convolution that is not a 1x1 stride-1 matmul, the max pool and the average pool start with a halo.
 constexpr std::string_view kHaloGap = "HaloDeviceOperation cannot be recorded into a command list";
-// Quasar: avg_pool2d sums each image's 49 rows into a tiled [16, 1, 1, 2048] and reshapes that to [1, 1, 16, 2048]
-// (experimental/quasar/pool_generic/generic_pools.cpp, "For batch>1 we reshape"). Neither second-to-last dimension
-// is a whole tile, so the reshape is not a view and launches ReshapeViewDeviceOperation, whose ProgramSpec factories
-// are selected on ARCH::QUASAR only (experimental/quasar/reshape_view/device/reshape_device_operation.cpp,
-// select_program_factory). The Python Quasar model calls the same avg_pool2d.
-constexpr std::string_view kReshapeGap = "ReshapeViewDeviceOperation cannot be recorded into a command list";
+// Quasar has no gap left. Its avg_pool2d reshapes a tiled [16, 1, 1, 2048] to [1, 1, 16, 2048], which is not a view
+// and launches ReshapeViewDeviceOperation. That op used to pick its ProgramSpec factories on ARCH::QUASAR only, so on
+// Wormhole the head's pool could not be recorded; since the factories were unified it can.
 
 class CommandListLadderResnet : public CommandListLadder {
 protected:
@@ -107,7 +104,7 @@ protected:
 
     // Records, crosses the seam and replays every case at the recorded addresses.
     void refill(const std::function<Recording()>& record) {
-        ReplaySession session = cross_seam(record(), GetParam());
+        ReplaySession session = cross_seam(record(), GetParam(), allocation_log());
         replay_refill(session);
     }
 
@@ -116,7 +113,8 @@ protected:
         if (GetParam() != Transport::ScrubRestore) {
             GTEST_SKIP() << "Only ScrubRestore overwrites what the manifest does not list";
         }
-        ReplaySession session = cross_seam(record_T8_linear(*mesh_device_, ops, /*list_bias=*/false), GetParam());
+        ReplaySession session =
+            cross_seam(record_T8_linear(*mesh_device_, ops, /*list_bias=*/false), GetParam(), allocation_log());
         ASSERT_EQ(session.manifest.persistent.size(), 1u);
         replay_unlisted(session);
     }
@@ -124,7 +122,8 @@ protected:
     // T18: records the model between an ingress and an egress, crosses the seam, replays and patches.
     std::function<void()> patched_io(OpSet ops, Extent extent) {
         return [this, ops, extent] {
-            ReplaySession session = cross_seam(record_T18_resnet50_patchable(*mesh_device_, ops, extent), GetParam());
+            ReplaySession session =
+                cross_seam(record_T18_resnet50_patchable(*mesh_device_, ops, extent), GetParam(), allocation_log());
             replay_T2(session);
         };
     }
@@ -174,12 +173,12 @@ TEST_P(CommandListLadderResnet, T9_Conv1x1Stride1_Quasar) {
     refill([&] { return record_T9_conv_1x1(*mesh_device_, OpSet::Quasar); });
 }
 
-// The global average pool is the gap on both op sets.
+// The global average pool is the gap on Stable.
 TEST_P(CommandListLadderResnet, T10_Head_Stable) {
     refill_gap(kHaloGap, [&] { return record_T10_head(*mesh_device_, OpSet::Stable); });
 }
 TEST_P(CommandListLadderResnet, T10_Head_Quasar) {
-    refill_gap(kReshapeGap, [&] { return record_T10_head(*mesh_device_, OpSet::Quasar); });
+    refill([&] { return record_T10_head(*mesh_device_, OpSet::Quasar); });
 }
 
 // The head behind the pool: reshard, fully connected layer, untilize, reshape.
@@ -295,12 +294,12 @@ TEST_P(CommandListLadderResnet, T17_Resnet50BodyRefill_Quasar) {
     refill([&] { return record_T17_resnet50(*mesh_device_, OpSet::Quasar, Extent::Body); });
 }
 
-// The whole model. On Quasar everything records but the head's pool.
+// The whole model.
 TEST_P(CommandListLadderResnet, T17_Resnet50Refill_Stable) {
     refill_gap(kHaloGap, [&] { return record_T17_resnet50(*mesh_device_, OpSet::Stable, Extent::Full); });
 }
 TEST_P(CommandListLadderResnet, T17_Resnet50Refill_Quasar) {
-    refill_gap(kReshapeGap, [&] { return record_T17_resnet50(*mesh_device_, OpSet::Quasar, Extent::Full); });
+    refill([&] { return record_T17_resnet50(*mesh_device_, OpSet::Quasar, Extent::Full); });
 }
 
 // The model between an ingress and an egress copy: two replays at the recorded addresses, then one with "input" and
@@ -313,9 +312,7 @@ TEST_P(CommandListLadderResnet, T18_Resnet50BodyPatchedIo_Quasar) { patched_io(O
 TEST_P(CommandListLadderResnet, T18_Resnet50PatchedIo_Stable) {
     known_gap(kHaloGap, patched_io(OpSet::Stable, Extent::Full));
 }
-TEST_P(CommandListLadderResnet, T18_Resnet50PatchedIo_Quasar) {
-    known_gap(kReshapeGap, patched_io(OpSet::Quasar, Extent::Full));
-}
+TEST_P(CommandListLadderResnet, T18_Resnet50PatchedIo_Quasar) { patched_io(OpSet::Quasar, Extent::Full)(); }
 
 }  // namespace
 }  // namespace command_list_ladder

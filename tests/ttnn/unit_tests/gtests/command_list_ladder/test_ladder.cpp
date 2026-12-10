@@ -28,28 +28,28 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<Transport>& info) { return std::string(to_string(info.param)); });
 
 TEST_P(CommandListLadder, M1_ReaderAbsWriter) {
-    ReplaySession session = cross_seam(record_M1(*mesh_device_), GetParam());
+    ReplaySession session = cross_seam(record_M1(*mesh_device_), GetParam(), allocation_log());
     replay_M1(session);
 }
 
 TEST_P(CommandListLadder, M2_MultiCorePerNodeArgs) {
-    ReplaySession session = cross_seam(record_M2(*mesh_device_), GetParam());
+    ReplaySession session = cross_seam(record_M2(*mesh_device_), GetParam(), allocation_log());
     replay_M2(session);
 }
 
 TEST_P(CommandListLadder, M3_ChainThroughFreedIntermediate) {
-    ReplaySession session = cross_seam(record_M3(*mesh_device_), GetParam());
+    ReplaySession session = cross_seam(record_M3(*mesh_device_), GetParam(), allocation_log());
     replay_M3(session);
 }
 
 // Hazard: asserts what happens today to a tensor allocated onto the list's freed intermediate.
 TEST_P(CommandListLadder, M3_BystanderOnFreedIntermediate) {
-    ReplaySession session = cross_seam(record_M3(*mesh_device_), GetParam());
+    ReplaySession session = cross_seam(record_M3(*mesh_device_), GetParam(), allocation_log());
     replay_M3_bystander(session);
 }
 
 TEST_P(CommandListLadder, M4_ConstantOperand) {
-    ReplaySession session = cross_seam(record_M4(*mesh_device_), GetParam());
+    ReplaySession session = cross_seam(record_M4(*mesh_device_), GetParam(), allocation_log());
     replay_M4(session);
 }
 
@@ -58,50 +58,51 @@ TEST_P(CommandListLadder, M4_UnlistedConstantIsScrubbed) {
     if (GetParam() != Transport::ScrubRestore) {
         GTEST_SKIP() << "Only ScrubRestore overwrites what the manifest does not list";
     }
-    ReplaySession session = cross_seam(record_M4(*mesh_device_, /*list_weights=*/false), GetParam());
+    ReplaySession session = cross_seam(record_M4(*mesh_device_, /*list_weights=*/false), GetParam(), allocation_log());
     replay_M4_unlisted(session);
 }
 
 TEST_P(CommandListLadder, M5_SameProgramAddedTwice) {
-    ReplaySession session = cross_seam(record_M5(*mesh_device_), GetParam());
+    ReplaySession session = cross_seam(record_M5(*mesh_device_), GetParam(), allocation_log());
     replay_M5(session);
 }
 
 TEST_P(CommandListLadder, M6_L1ShardedTensorAccessor) {
-    ReplaySession session = cross_seam(record_M6(*mesh_device_), GetParam());
+    ReplaySession session = cross_seam(record_M6(*mesh_device_), GetParam(), allocation_log());
     replay_M6(session);
 }
 
 TEST_P(CommandListLadder, M6_L1ShardedBorrowedDfb) {
-    ReplaySession session = cross_seam(record_M6_borrowed(*mesh_device_), GetParam());
+    ReplaySession session = cross_seam(record_M6_borrowed(*mesh_device_), GetParam(), allocation_log());
     replay_M6_borrowed(session);
 }
 
 TEST_P(CommandListLadder, M6_L1ShardedBorrowedDfbPatched) {
     expect_known_gap("backs borrowed-memory DFB", [&] {
-        ReplaySession session = cross_seam(record_M6_borrowed(*mesh_device_, /*patchable=*/true), GetParam());
+        ReplaySession session =
+            cross_seam(record_M6_borrowed(*mesh_device_, /*patchable=*/true), GetParam(), allocation_log());
         replay_M6(session);
     });
 }
 
 TEST_P(CommandListLadder, M7_DistinctPrograms_04) {
-    ReplaySession session = cross_seam(record_M7(*mesh_device_, 4), GetParam());
+    ReplaySession session = cross_seam(record_M7(*mesh_device_, 4), GetParam(), allocation_log());
     replay_M7(session);
 }
 
 TEST_P(CommandListLadder, M7_DistinctPrograms_16) {
-    ReplaySession session = cross_seam(record_M7(*mesh_device_, 16), GetParam());
+    ReplaySession session = cross_seam(record_M7(*mesh_device_, 16), GetParam(), allocation_log());
     replay_M7(session);
 }
 
 TEST_P(CommandListLadder, M7_DistinctPrograms_80) {
-    ReplaySession session = cross_seam(record_M7(*mesh_device_, 80), GetParam());
+    ReplaySession session = cross_seam(record_M7(*mesh_device_, 80), GetParam(), allocation_log());
     replay_M7(session);
 }
 
 // Checks the suite's own allocate_like(), not the command list: see replay_metal.hpp.
 TEST_P(CommandListLadder, M8_PatchedTensorKeepsOffFreedIntermediate) {
-    ReplaySession session = cross_seam(record_M8(*mesh_device_), GetParam());
+    ReplaySession session = cross_seam(record_M8(*mesh_device_), GetParam(), allocation_log());
     replay_M8(session);
 }
 
@@ -111,7 +112,7 @@ TEST_P(CommandListLadder, M8_PatchedTensorKeepsOffFreedIntermediate) {
 // from the expected one, and fail with "hazard closed" otherwise; make its landing precondition a failure too. Not
 // done unrun, because it rests on the wrong output being wrong on every run.
 TEST_P(CommandListLadder, DISABLED_M8_PatchedTensorOnFreedIntermediate) {
-    ReplaySession session = cross_seam(record_M8(*mesh_device_), GetParam());
+    ReplaySession session = cross_seam(record_M8(*mesh_device_), GetParam(), allocation_log());
     replay_M8_aliased(session);
 }
 

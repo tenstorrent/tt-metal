@@ -129,10 +129,11 @@ bool same_memory(const Allocation& a, const Allocation& b) {
            a.shard_spec->tensor2d_shape_in_pages == b.shard_spec->tensor2d_shape_in_pages;
 }
 
-// Listens to the allocator for the allocation log of seam.hpp. Not a capture processor: it does not switch the ops
+}  // namespace
+
+// Listens to the allocator for the AllocationLog of seam.hpp. Not a capture processor: it does not switch the ops
 // into graph-capture mode.
-class AllocationLog final : public IGraphProcessor {
-public:
+struct AllocationLog::Listener final : IGraphProcessor {
     bool is_capture_processor() const override { return false; }
 
     void track_allocate(const Buffer* buffer) override {
@@ -152,7 +153,7 @@ public:
     std::vector<Allocation> allocations;
 };
 
-std::shared_ptr<AllocationLog> allocation_log;
+namespace {
 
 void poison(distributed::MeshCommandQueue& cq, const Allocation& allocation) {
     auto view = distributed::MeshBuffer::create(
@@ -186,8 +187,8 @@ void poison(distributed::MeshCommandQueue& cq, const Allocation& allocation) {
 // tensors its ops' factories allocated. So a pass shows that the listed persistent state is enough beside what the
 // list holds. It does not show that the manifest is enough for a replay from disk.
 //
-// The sweep. The fixture logs every DRAM, L1 and L1_SMALL buffer allocated on the test
-// thread from the moment the device is open (start_allocation_log). Each logged allocation that is free now is
+// The sweep. The fixture's AllocationLog holds every DRAM, L1 and L1_SMALL buffer allocated on the test thread from the
+// moment the device is open; cross_seam() passes it in as `logged`. Each logged allocation that is free now is
 // overwritten through a view with the layout it had. So the bound of the sweep is what the record half really
 // allocated, intermediates and uploads inside the record scope included, and not the manifest's highest address.
 // What the sweep leaves:
@@ -196,16 +197,8 @@ void poison(distributed::MeshCommandQueue& cq, const Allocation& allocation) {
 //  - Free memory that no logged allocation covered, and buffers allocated on another thread.
 //  - Padding between a buffer's size and its aligned size.
 // How many logged allocations were overwritten and how many skipped is logged on each call.
-void scrub_and_restore(distributed::MeshCommandQueue& cq, Recording& recording) {
+void scrub_and_restore(distributed::MeshCommandQueue& cq, Recording& recording, const std::vector<Allocation>& logged) {
     auto& device = *cq.device();
-
-    // Nothing below is the record half's.
-    std::vector<Allocation> logged;
-    if (allocation_log) {
-        logged = std::move(allocation_log->allocations);
-        allocation_log->allocations.clear();
-        stop_allocation_log();
-    }
 
     std::vector<Bytes> persistent;
     for (const Slot& slot : recording.manifest.persistent) {
@@ -264,18 +257,27 @@ void scrub_and_restore(distributed::MeshCommandQueue& cq, Recording& recording) 
 
 }  // namespace
 
-void start_allocation_log() {
-    stop_allocation_log();
-    allocation_log = std::make_shared<AllocationLog>();
-    GraphTracker::instance().push_processor(allocation_log);
+AllocationLog::AllocationLog() : listener_(std::make_shared<Listener>()) {
+    GraphTracker::instance().push_processor(listener_);
 }
 
-void stop_allocation_log() {
-    if (allocation_log) {
-        // The log is the only processor this suite pushes, and nothing it calls leaves one behind.
-        GraphTracker::instance().pop_processor();
-        allocation_log.reset();
+AllocationLog::~AllocationLog() { stop(); }
+
+void AllocationLog::stop() {
+    if (!listener_) {
+        return;
     }
+    // pop_processor() pops whatever is on top. This runs from a destructor, so it reports and does not throw.
+    const auto& processors = GraphTracker::instance().get_processors();
+    if (!processors.empty() && processors.back() == listener_) {
+        GraphTracker::instance().pop_processor();
+    } else {
+        log_error(
+            tt::LogTest,
+            "The allocation log is not on top of the graph processor stack, so it was left there: something pushed "
+            "a processor while the log was alive and did not pop it");
+    }
+    listener_.reset();
 }
 
 std::unique_ptr<ReplayList> make_metal_list(CommandList list) { return std::make_unique<MetalList>(std::move(list)); }
@@ -304,12 +306,21 @@ Bytes read_slot(distributed::MeshCommandQueue& cq, const Slot& slot) {
     return bytes;
 }
 
-ReplaySession cross_seam(Recording recording, Transport transport) {
+ReplaySession cross_seam(Recording recording, Transport transport, AllocationLog& log) {
     auto& cq = recording.list->command_queue();
     switch (transport) {
         case Transport::InProcess: break;
         case Transport::Teardown: recording.owners.clear(); break;
-        case Transport::ScrubRestore: scrub_and_restore(cq, recording); break;
+        case Transport::ScrubRestore: {
+            TT_FATAL(
+                log.listener_ != nullptr,
+                "This allocation log was already taken by a ScrubRestore crossing, so there is nothing to sweep");
+            // Taken and stopped first: nothing scrub_and_restore() allocates is the record half's.
+            const std::vector<Allocation> logged = std::move(log.listener_->allocations);
+            log.stop();
+            scrub_and_restore(cq, recording, logged);
+            break;
+        }
         case Transport::Disk:
             // Save and load go here: write the list, manifest, cases and the bytes of the persistent slots to disk,
             // destroy the recording, then load them back and wrap the loaded list in a ReplayList.
