@@ -1284,14 +1284,44 @@ SdpaQScheduleInputs sdpa_q_schedule_inputs(
     return in;
 }
 
-struct SdpaQSchedule {
+// The split of the flat (B, NQH, q_num_chunks) Q chunk space over the cores.
+// The Q buffer factor in a runtime_seq_len program's key follows
+// max_chunks_per_core, so the key and the schedule both take it from here.
+struct SdpaQSplit {
     uint32_t total_q_chunks = 0;
     bool pair_distribute = false;
     uint32_t base_chunks_per_core = 0;
     uint32_t cores_doing_extra = 0;
     uint32_t extra_chunks_per_core = 0;
-    uint32_t first_extra_core = 0;
     uint32_t max_chunks_per_core = 0;
+};
+
+// Global Q scheduling is the single-chip default: distribute the flat
+// B*NQH*q_num_chunks Q-chunk space evenly across cores. Pair-distribute when
+// causal + even q_num_chunks so every core gets balanced light/heavy work after
+// the shared zigzag remap (reader/writer/compute CT 32/20/29).
+SdpaQSplit sdpa_q_split(const SdpaQScheduleInputs& in) {
+    const uint32_t q_num_chunks = in.dims.q_num_chunks;
+    SdpaQSplit s;
+    s.total_q_chunks = in.B * in.NQH * q_num_chunks;
+    s.pair_distribute = in.use_causal_kernel && (q_num_chunks % 2 == 0);
+    if (s.pair_distribute) {
+        const uint32_t total_pairs = s.total_q_chunks / 2;
+        s.base_chunks_per_core = (total_pairs / in.num_cores) * 2;
+        s.cores_doing_extra = total_pairs % in.num_cores;
+        s.extra_chunks_per_core = 2;
+    } else {
+        s.base_chunks_per_core = s.total_q_chunks / in.num_cores;
+        s.cores_doing_extra = s.total_q_chunks % in.num_cores;
+        s.extra_chunks_per_core = 1;
+    }
+    s.max_chunks_per_core = s.base_chunks_per_core + (s.cores_doing_extra > 0 ? s.extra_chunks_per_core : 0);
+    return s;
+}
+
+// The schedule extends the Q split, which the program hash also uses.
+struct SdpaQSchedule : SdpaQSplit {
+    uint32_t first_extra_core = 0;
     uint32_t kv_retain = 0;
     // 0: no K/V chains, 1: the non causal lock step chain, 2 and 3: causal prefix chains (see build_causal_chains).
     uint32_t kv_chain_mode = 0;
@@ -1318,24 +1348,7 @@ SdpaQSchedule sdpa_q_schedule(const SdpaQScheduleInputs& in) {
     const uint32_t q_num_chunks = in.dims.q_num_chunks;
     const uint32_t k_num_chunks = in.dims.k_num_chunks;
     const bool use_causal_kernel = in.use_causal_kernel;
-    SdpaQSchedule s;
-
-    // Global Q scheduling is the single-chip default: distribute the flat B*NQH*q_num_chunks
-    // Q-chunk space evenly across cores. Pair-distribute when causal + even q_num_chunks so every
-    // core gets balanced light/heavy work after the shared zigzag remap (reader/writer/compute CT 32/20/29).
-    s.total_q_chunks = B * NQH * q_num_chunks;
-    s.pair_distribute = use_causal_kernel && (q_num_chunks % 2 == 0);
-    if (s.pair_distribute) {
-        const uint32_t total_pairs = s.total_q_chunks / 2;
-        s.base_chunks_per_core = (total_pairs / num_cores) * 2;
-        s.cores_doing_extra = total_pairs % num_cores;
-        s.extra_chunks_per_core = 2;
-    } else {
-        s.base_chunks_per_core = s.total_q_chunks / num_cores;
-        s.cores_doing_extra = s.total_q_chunks % num_cores;
-        s.extra_chunks_per_core = 1;
-    }
-    s.max_chunks_per_core = s.base_chunks_per_core + (s.cores_doing_extra > 0 ? s.extra_chunks_per_core : 0);
+    SdpaQSchedule s{sdpa_q_split(in)};
 
     s.kv_retain =
         kv_retain_group(in.use_streaming_compute && !in.is_chunked && !in.use_mla, k_num_chunks, NQH, NKH, NVH);
@@ -2412,15 +2425,12 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
 }
 
 uint32_t sdpa_q_buffer_factor(const SDPAParams& operation_attributes, const SDPAInputs& tensor_args) {
-    const auto& q_shape = tensor_args.q.logical_shape();
-    const uint32_t q_chunk_size =
-        operation_attributes.program_config ? operation_attributes.program_config->q_chunk_size : 32;
-    const CoreCoord grid_size = operation_attributes.program_config
-                                    ? operation_attributes.program_config->compute_with_storage_grid_size
-                                    : tensor_args.q.device()->compute_with_storage_grid_size();
-    const uint32_t q_num_chunks = tt::div_up(q_shape[2], q_chunk_size);
-    const uint32_t total_q_chunks = q_shape[0] * q_shape[1] * q_num_chunks;
-    return tt::div_up(total_q_chunks, grid_size.x * grid_size.y) > 1 ? 2 : 1;
+    // The program hash runs before validation, so reject what the schedule
+    // can't read here rather than fail on an empty optional.
+    TT_FATAL(
+        !operation_attributes.chunk_start_idx_tensor.has_value() || tensor_args.page_table.has_value(),
+        "SDPA with a chunk start tensor needs a page table");
+    return sdpa_q_split(sdpa_q_schedule_inputs(operation_attributes, tensor_args)).max_chunks_per_core > 1 ? 2 : 1;
 }
 
 ProgramDescriptor SDPAOperation::SDPARuntimeSeqLenFactory::create_descriptor(
@@ -2444,12 +2454,6 @@ void SDPAOperation::SDPARuntimeSeqLenFactory::override_runtime_arguments(
     // addresses included, over the cached ones.
     const SdpaQScheduleInputs schedule_inputs = sdpa_q_schedule_inputs(operation_attributes, tensor_args);
     const SdpaQSchedule schedule = sdpa_q_schedule(schedule_inputs);
-    // The key holds the Q buffer factor as sdpa_q_buffer_factor derives it. A
-    // schedule that disagreed would put two chunks on a core of a program with
-    // a single-buffered Q.
-    TT_FATAL(
-        (schedule.max_chunks_per_core > 1 ? 2u : 1u) == sdpa_q_buffer_factor(operation_attributes, tensor_args),
-        "SDPA runtime_seq_len: the Q schedule's buffer factor differs from the one in the program key");
     const CoreCoord grid_size = schedule_inputs.grid_size;
     const uint32_t num_cores = schedule_inputs.num_cores;
     const SdpaCoreArgValues core_arg_values{

@@ -65,8 +65,7 @@ struct SDPAOperation {
 
 // Returns 2 when a core may get more than one Q chunk and 1 otherwise. The
 // factor sizes the Q circular buffer, so a runtime_seq_len program keys on it.
-// Mirrors the factory's global Q split for the non-causal calls runtime_seq_len
-// allows.
+// It takes the Q split from sdpa_q_split, which the factory's schedule uses.
 uint32_t sdpa_q_buffer_factor(const SDPAParams& operation_attributes, const SDPAInputs& tensor_args);
 
 Tensor sdpa(
