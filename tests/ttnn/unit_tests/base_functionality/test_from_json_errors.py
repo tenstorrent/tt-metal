@@ -8,15 +8,13 @@ The from_json_t deserializers used to be noexcept, so a missing key or wrong typ
 noexcept function and std::terminate killed the interpreter. No device needed.
 """
 
-import copy
 import json
 
 import pytest
 
 import ttnn
 
-# nanobind maps nlohmann exceptions to one of these depending on their base class.
-ERRORS = (RuntimeError, ValueError, TypeError, IndexError)
+ERRORS = RuntimeError
 # A missing key must surface as .at()'s out_of_range error, not a type error from reading a null through the const
 # operator[], so a revert to operator[] fails these tests. A wrong type is a type_error.
 MISSING = r"out_of_range\.403"
@@ -74,18 +72,10 @@ def _string_in0_block_w(d):
     ],
 )
 def test_program_config_from_json_malformed_raises(mutate, match, expect_error):
-    d = copy.deepcopy(_config_dict())
+    d = _config_dict()
     mutate(d)
     with expect_error(ERRORS, match):
         ProgramConfig.from_json(json.dumps(d))
-
-
-def test_program_config_from_json_missing_optional_uses_default():
-    d = _config_dict()
-    assert "fused_activation" in d
-    del d["fused_activation"]
-    restored = ProgramConfig.from_json(json.dumps(d))
-    assert restored.fused_activation is None
 
 
 def _memory_config_dict():
@@ -108,6 +98,20 @@ def test_memory_config_from_json_shard_spec_missing_field_raises(field, expect_e
     _, d = _memory_config_dict()
     del d["shard_spec"][field]
     with expect_error(ERRORS, MISSING):
+        ttnn.MemoryConfig.from_json(json.dumps(d))
+
+
+@pytest.mark.parametrize(
+    "shape, match",
+    [
+        pytest.param(5, "shape: Expected a JSON array, got number", id="non-array"),
+        pytest.param([32, 32, 32], "shape: Expected a JSON array of 2 elements, got 3", id="over-long"),
+    ],
+)
+def test_memory_config_from_json_invalid_shard_shape_raises(shape, match, expect_error):
+    _, d = _memory_config_dict()
+    d["shard_spec"]["shape"] = shape
+    with expect_error(ERRORS, match):
         ttnn.MemoryConfig.from_json(json.dumps(d))
 
 

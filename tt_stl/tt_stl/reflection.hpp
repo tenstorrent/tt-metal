@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <exception>
 #include <experimental/type_traits>
 #include <map>
 #include <memory>
@@ -16,6 +17,7 @@
 #include <reflect>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -2031,7 +2033,11 @@ struct from_json_t<T> {
                         return;
                     }
                 }
-                reflect::get<I>(object) = from_json<attribute_t>(json_object.at(key));
+                try {
+                    reflect::get<I>(object) = from_json<attribute_t>(json_object.at(key));
+                } catch (const std::exception& error) {
+                    throw std::runtime_error(fmt::format("{}: {}", key, error.what()));
+                }
             },
             object);
         return object;
