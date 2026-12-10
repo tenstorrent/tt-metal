@@ -14,6 +14,8 @@
 //                go to the output (SubblockMajor -> row-major tile ids); SEND -> one increment of this core's
 //                mailbox word on the port of the item's direction; the slot is popped once that port acks
 //                (program semaphore consumed_d), FIFO order.
+//   W multicast  (Perf 2) the W-line multicast of the rounds this core's reader read, issued on NoC1 only once every
+//                receiver acked, so it never blocks the cursors above.
 //   re-arm       at the end the arrival semaphores are decremented by what landed (trace-safe, no host sync).
 //
 // Raw-API note: the hand-off is many-to-one with per-producer acks and the landing is a semaphore -> CB credit
@@ -24,6 +26,14 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "ttnn/ttnn/operations/matmul_reduce_scatter/kernels/matmul_reduce_scatter_common.hpp"
+// w_mcast_brisc_noc1: this kernel (BRISC, NoC1) issues the W-line multicast of the rounds its core's reader read
+// (NCRISC, NoC0). Raw cursor around the kernel_lib McastArgs sender pipe: the consumer-ready count is peeked first
+// so send() never blocks the landing / hand-off duties (the pipe's own send() waits for it); a raw
+// ncrisc_noc_nonposted_writes_sent() check frees a W slot without a blocking barrier. Measured justification (Perf 2,
+// focus stand-in 640x2048x7168 Linear L2, on top of the A-shared lines): reader-side read + multicast 139.61 us
+// fastest -> this hand-off 134.62 us. Do not fold back into the blocking McastArgs send() path.
+#include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
+using namespace dataflow_kernel_lib;
 
 void kernel_main() {
     constexpr uint32_t C = get_compile_time_arg_val(0);
@@ -114,6 +124,34 @@ void kernel_main() {
         noc_async_write_barrier();
     };
 
+    constexpr uint32_t W_CT = get_named_compile_time_arg_val("w_ct_offset");
+    constexpr uint32_t W_RT = get_named_compile_time_arg_val("w_rt_offset");
+    constexpr auto mc_w = McastArgs<W_CT, W_RT>();
+    static_assert(decltype(mc_w)::active, "W multicast channel must be attached to the writer");
+    constexpr uint32_t WMC_RING = MRS_WMC_RING;
+    constexpr uint32_t WMC_LAST = 1u << 31;
+    Noc wnoc;
+    const bool w_sender = mc_w.can_send();
+    auto w_tx = mc_w.optional_sender(wnoc);
+    volatile tt_l1_ptr uint32_t* wmc_ring = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(MRS_WMC_CB));
+    volatile tt_l1_ptr uint32_t* wmc_ready =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(MRS_WMC_SEM_READY));
+    volatile tt_l1_ptr uint32_t* wmc_freed =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(MRS_WMC_SEM_FREED));
+    constexpr uint32_t W_CR_SEM = detail::positional_mcast_semaphore<W_CT, mcast_wire::CONSUMER_READY>();
+    volatile tt_l1_ptr uint32_t* w_consumer_ready =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(W_CR_SEM));
+    uint32_t w_acks = 0;
+    if (w_sender) {
+        constexpr uint32_t ct_acks = decltype(mc_w)::ack_count;
+        if constexpr (ct_acks != ACK_EQUALS_FANOUT) {
+            w_acks = ct_acks;
+        } else {
+            w_acks = get_arg_val<uint32_t>(W_RT + decltype(mc_w)::runtime_layout.ack);
+        }
+    }
+    bool w_done = !w_sender;
+    uint32_t w_taken = 0, w_win_issued = 0, w_win_freed = 0;
     uint32_t landed_fwd = 0, landed_bwd = 0;  // arrivals pushed into cb_landing_*
     uint32_t sig = 0, popped = 0;             // items handed off / stored, items popped
     uint32_t acked_fwd = 0, acked_bwd = 0;
@@ -121,7 +159,7 @@ void kernel_main() {
     // UNPACK thread while its cb_finished pads are pushed by its PACK thread, so an empty item's slot can appear
     // (and be popped) before that item's arrival landed. Leaving early would strand the unpacker on cb_landing_*.
     MaybeDeviceZoneScope("wr_loop");  // land / hand-off / store / pop polling loop (whole call)
-    while (popped < NI || landed_fwd < n_arr_fwd || landed_bwd < n_arr_bwd) {
+    while (popped < NI || landed_fwd < n_arr_fwd || landed_bwd < n_arr_bwd || !w_done) {
         invalidate_l1_cache();
         // land_piece (D_land = every arrival of the call: the reserve never blocks)
         if (landed_fwd < n_arr_fwd && *arr_fwd >= landed_fwd + 1) {
@@ -135,6 +173,26 @@ void kernel_main() {
             cb_push_back(mrs::cb::LANDING_BWD, P_land);
             forward(follow_bwd_idx, n_follow_bwd, arr_bwd_addr);
             ++landed_bwd;
+        }
+        // W multicast cursor: the next posted round goes out once every receiver acked (never blocks)
+        if (!w_done && w_taken < *wmc_ready) {
+            const uint32_t e = w_taken % WMC_RING;
+            const uint32_t addr = wmc_ring[2 * e];
+            const uint32_t word = wmc_ring[2 * e + 1];
+            const uint32_t bytes = word & ~WMC_LAST;
+            if (bytes == 0) {
+                w_done = true;  // sentinel
+                ++w_taken;
+            } else if (*w_consumer_ready >= w_acks) {
+                w_tx->template send<SourceL1Guard::CallerManaged>(addr, addr, bytes);
+                ++w_taken;
+                w_win_issued += (word & WMC_LAST) ? 1 : 0;
+            }
+        }
+        // a window's multicast has left L1 once every issued non-posted NoC1 write was sent: free its slot
+        if (w_win_freed < w_win_issued && ncrisc_noc_nonposted_writes_sent(noc_index)) {
+            w_win_freed = w_win_issued;
+            *wmc_freed = w_win_freed;
         }
         // hand-off / store of the next finished item
         if (sig < NI && sig - popped < D_fin &&
@@ -165,6 +223,11 @@ void kernel_main() {
                 ++popped;
             }
         }
+    }
+    if (w_sender) {
+        noc_async_write_barrier();  // every W multicast completed
+        *wmc_ready = 0;  // re-arm the hand-off counters (the reader posted its sentinel: it is done with them)
+        *wmc_freed = 0;
     }
     // re-arm the arrival counters (every arrival of this call landed: the compute consumed them all)
     if (n_arr_fwd > 0) {

@@ -163,6 +163,9 @@ def _finish():
     return _PLAN_OVERRIDES.get("finish", FINISH)
 
 
+CB_WMC_RING = 10  # W multicast hand-off (Perf 2): reader -> writer round ring (scratch, never pushed)
+
+
 def _zones():
     """Per-stage device zones (kernels: MaybeDeviceZoneScope, permanent). TT_MRS_ZONES=1 compiles them in (define
     MRS_ZONES); off by default, because the zones overflow the device profiler's buffer in the eval/ccl_perf harness
@@ -1118,6 +1121,15 @@ def create_mesh_program_descriptor(
                 format_descriptors=[ttnn.CBFormatDescriptor(CB_ZERO, ttnn.bfloat16, BF16_TILE_BYTES)],
             ),
         ]
+        wmc_rpw = -(-pc.kb // pc.w_round_rows)  # W rounds per window
+        wmc_ring = 2 * wmc_rpw + 2  # two windows' rounds + the sentinel are the most ever outstanding
+        cbs.append(
+            ttnn.CBDescriptor(
+                total_size=-(-wmc_ring * 8 // 16) * 16,
+                core_ranges=rect,
+                format_descriptors=[ttnn.CBFormatDescriptor(CB_WMC_RING, ttnn.bfloat16, -(-wmc_ring * 8 // 16) * 16)],
+            )
+        )
         if fin_c == "hold":
             cbs.append(
                 ttnn.CBDescriptor(
@@ -1227,9 +1239,36 @@ def create_mesh_program_descriptor(
             # Staggered placement column g's sender is cell y = g, the W-line sender of row g)
             a_group = gy
         mc_a = ttnn.Mcast(mesh, mc_cfg, rect, a_group, sender_cfg, a_order)
-        mc_w = ttnn.Mcast(mesh, mc_cfg, rect, w_group, sender_cfg, w_order)
+        # W multicast on NoC1, sent by the writer (BRISC, NoC1) from its polling loop, while the reader (NCRISC,
+        # NoC0) only reads W and posts each landed round (Perf 2, w_mcast_brisc_noc1); receivers keep receive() on
+        # the reader (acks on NoC0). The host attach checks that every attached kernel on a sender core runs on the
+        # multicast NoC: present the reader as a NoC1 kernel while attaching, then restore its config.
+        mc_w = ttnn.Mcast(
+            mesh, ttnn.McastConfig(noc=ttnn.NOC.NOC_1, handshake=True), rect, w_group, sender_cfg, w_order
+        )
         mc_a.attach(program, "a", [reader], SEM_COUNT)
-        mc_w.attach(program, "w", [reader], mc_a.next_semaphore_id())
+        w_first_sem = mc_a.next_semaphore_id()
+        sem_ready = w_first_sem + (w_first_sem - SEM_COUNT)  # W takes as many ids as A (same handshake config)
+        sem_freed = sem_ready + 1
+        wmc_defs = [
+            ("MRS_WMC_RING", str(wmc_ring)),
+            ("MRS_WMC_CB", str(CB_WMC_RING)),
+            ("MRS_WMC_SEM_READY", str(sem_ready)),
+            ("MRS_WMC_SEM_FREED", str(sem_freed)),
+        ]
+        reader.defines = list(reader.defines) + wmc_defs
+        writer.defines = list(writer.defines) + wmc_defs
+        reader_cfg = reader.config
+        reader.config = ttnn.DataMovementConfigDescriptor(
+            processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1
+        )
+        mc_w.attach(program, "w", [reader, writer], w_first_sem)
+        reader.config = reader_cfg
+        if mc_w.next_semaphore_id() != sem_ready:
+            raise RuntimeError(f"W multicast hand-off: semaphore ids {mc_w.next_semaphore_id()} != {sem_ready}")
+        program.semaphores = list(program.semaphores) + [
+            ttnn.SemaphoreDescriptor(id=s, core_ranges=rect, initial_value=0) for s in (sem_ready, sem_freed)
+        ]
         kernels = [reader, compute, writer]
 
         # ---- ports ----

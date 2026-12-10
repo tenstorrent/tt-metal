@@ -27,6 +27,11 @@
 // other id of a two-deep transaction-id ring, retires round r's id only, and multicasts round r while round r + 1 is
 // still on the wire; receivers receive() once per round. One round per window is the old read-all / barrier / send
 // schedule.
+//
+// W multicast hand-off (Perf 2, w_mcast_brisc_noc1): on a W-line sender this kernel only READS the W window (NoC0)
+// and posts each landed round (addr, bytes) to its core's writer, which multicasts it on NoC1 (read_window_post).
+// Reads of the next window and the multicast of this one then run on two RISCs and two NoCs (operand path alone
+// 92.9 -> 73.2 us on the focus stand-in). A keeps the read + multicast on this kernel.
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
@@ -117,6 +122,45 @@ FORCE_INLINE void stream_window(
     }
 }
 
+// w_mcast_brisc_noc1: the W sender core's reader only READS (NoC0) and posts each landed round to the writer
+// (BRISC, NoC1), which issues that round's multicast from its polling loop. Same two-deep trid pipeline as
+// stream_window; `post(addr, bytes, last)` hands one round over (last = the window's final round).
+template <uint32_t ROUND_ROWS, uint32_t STRIDE, typename ReadRows, typename Post>
+FORCE_INLINE void read_window_post(
+    const Noc& noc, uint32_t dst, uint32_t rows, uint32_t tile_bytes, ReadRows read_rows, Post post) {
+    const uint32_t rounds = (rows + ROUND_ROWS - 1) / ROUND_ROWS;
+    const bool tagged = rounds > 1;
+    auto issue = [&](uint32_t r) {
+        if (tagged) {
+            set_read_trid(noc, (r & 1) + 1);
+        }
+        const uint32_t r0 = r * ROUND_ROWS;
+        const uint32_t r1 = r0 + ROUND_ROWS < rows ? r0 + ROUND_ROWS : rows;
+        if constexpr (!mrs::ablate::NO_DRAM) {
+            read_rows(r0, r1);
+        }
+    };
+    issue(0);
+    for (uint32_t r = 0; r < rounds; ++r) {
+        if (r + 1 < rounds) {
+            issue(r + 1);
+        }
+        if (tagged) {
+            async_read_barrier_with_trid(noc, (r & 1) + 1);
+        } else {
+            noc_async_read_barrier();
+        }
+        const uint32_t r0 = r * ROUND_ROWS;
+        const uint32_t n_rows = r0 + ROUND_ROWS < rows ? ROUND_ROWS : rows - r0;
+        if constexpr (!mrs::ablate::NO_MCAST) {
+            post(dst + r0 * STRIDE * tile_bytes, n_rows * STRIDE * tile_bytes, r + 1 == rounds);
+        }
+    }
+    if (tagged) {
+        set_read_trid(noc, 0);
+    }
+}
+
 void kernel_main() {
     constexpr uint32_t Kt = get_compile_time_arg_val(0);
     constexpr uint32_t kb = get_compile_time_arg_val(1);
@@ -176,10 +220,30 @@ void kernel_main() {
     CircularBuffer a_buf(mrs::cb::ACT_WINDOW), w_buf(mrs::cb::WEIGHT_WINDOW);
     auto a_tx = mc_a.optional_sender(noc);
     auto a_rx = mc_a.optional_receiver(noc);
-    auto w_tx = mc_w.optional_sender(noc);
+    auto& w_tx = a_tx;  // never sent on: stream_window only sends from a W sender, which takes read_window_post
     auto w_rx = mc_w.optional_receiver(noc);
     const bool a_sender = mc_a.can_send();
     const bool w_sender = mc_w.can_send();
+    // reader -> writer hand-off of the W rounds (w_mcast_brisc_noc1): ring of (addr, bytes | LAST) entries in a
+    // scratch CB, `ready` = entries posted (reader), `freed` = W windows whose multicast left L1 (writer)
+    constexpr uint32_t WMC_RING = MRS_WMC_RING;
+    constexpr uint32_t WMC_LAST = 1u << 31;
+    volatile tt_l1_ptr uint32_t* wmc_ring = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(MRS_WMC_CB));
+    volatile tt_l1_ptr uint32_t* wmc_ready =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(MRS_WMC_SEM_READY));
+    volatile tt_l1_ptr uint32_t* wmc_freed =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(MRS_WMC_SEM_FREED));
+    uint32_t wmc_posted = 0;      // entries posted
+    uint32_t wmc_win = 0;         // W LOAD windows posted
+    uint32_t wmc_pos = 0;         // W windows pushed (LOAD or credit-only): the CB slot sequence
+    uint32_t wmc_last_pos = ~0u;  // position of the last LOAD window
+    auto wmc_post = [&](uint32_t addr, uint32_t bytes, bool last) {
+        // ring space: at most two windows' rounds + the sentinel are ever outstanding (host sizes the ring)
+        wmc_ring[2 * (wmc_posted % WMC_RING)] = addr;
+        wmc_ring[2 * (wmc_posted % WMC_RING) + 1] = bytes | (last ? WMC_LAST : 0u);
+        ++wmc_posted;
+        *wmc_ready = wmc_posted;
+    };
 
     for (uint32_t i = 0; i < NI; ++i) {
         const uint32_t word = get_common_arg_val<uint32_t>(items_idx + half * NI + i);
@@ -245,28 +309,46 @@ void kernel_main() {
                             }
                         }
                     }
-                    stream_window<w_round_rows, nom_n, async_mcast, w_single_slot>(
-                        noc, w_sender, mc_w, w_tx, w_rx, dst, kb, w_tile_bytes, [&](uint32_t r0, uint32_t r1) {
-                            if constexpr (w_bank_columns) {
-                                // row-major (the core's banks interleaved: a column-major walk sits on one bank at a
-                                // time and measured slower)
-                                for (uint32_t k = r0; k < r1; ++k) {
-                                    const uint32_t d = dst + k * nom_n * w_tile_bytes;
-                                    for (uint32_t n = 0; n < core_n; ++n) {
-                                        noc_async_read(
-                                            w_col_base[n] + k * w_row_step, d + n * w_tile_bytes, w_tile_bytes);
-                                    }
-                                }
-                            } else {
-                                for (uint32_t k = r0; k < r1; ++k) {
-                                    for (uint32_t n = 0; n < core_n; ++n) {
-                                        noc_async_read_page(
-                                            (k0 + k) * Nt + col0 + n, w_acc, dst + (k * nom_n + n) * w_tile_bytes);
-                                    }
+                    auto w_read_rows = [&](uint32_t r0, uint32_t r1) {
+                        if constexpr (w_bank_columns) {
+                            // row-major (the core's banks interleaved: a column-major walk sits on one bank at a
+                            // time and measured slower)
+                            for (uint32_t k = r0; k < r1; ++k) {
+                                const uint32_t d = dst + k * nom_n * w_tile_bytes;
+                                for (uint32_t n = 0; n < core_n; ++n) {
+                                    noc_async_read(w_col_base[n] + k * w_row_step, d + n * w_tile_bytes, w_tile_bytes);
                                 }
                             }
-                        });
+                        } else {
+                            for (uint32_t k = r0; k < r1; ++k) {
+                                for (uint32_t n = 0; n < core_n; ++n) {
+                                    noc_async_read_page(
+                                        (k0 + k) * Nt + col0 + n, w_acc, dst + (k * nom_n + n) * w_tile_bytes);
+                                }
+                            }
+                        }
+                    };
+                    if (w_sender) {
+                        // the slot this window reads into last sourced an earlier multicast: wait until it left L1.
+                        // The window right after the previous LOAD sits in another slot (CB holds >= 2 windows),
+                        // so only the LOAD before that one must be done; otherwise every earlier one.
+                        const uint32_t need =
+                            (!w_single_slot && wmc_pos == wmc_last_pos + 1) ? (wmc_win > 0 ? wmc_win - 1 : 0) : wmc_win;
+                        {
+                            MaybeDeviceZoneScope("rd_w_freed");
+                            do {
+                                invalidate_l1_cache();
+                            } while (*wmc_freed < need);
+                        }
+                        read_window_post<w_round_rows, nom_n>(noc, dst, kb, w_tile_bytes, w_read_rows, wmc_post);
+                        ++wmc_win;
+                        wmc_last_pos = wmc_pos;
+                    } else {
+                        stream_window<w_round_rows, nom_n, async_mcast, w_single_slot>(
+                            noc, w_sender, mc_w, w_tx, w_rx, dst, kb, w_tile_bytes, w_read_rows);
+                    }
                 }
+                ++wmc_pos;
                 w_buf.push_back(w_push);
             };
             // The credit-only (resident) family goes LAST: its CB holds exactly the slab set, so its re-push for
@@ -280,6 +362,9 @@ void kernel_main() {
                 w_window();
             }
         }
+    }
+    if (w_sender) {
+        wmc_post(0, 0, false);  // sentinel: no more W rounds this call
     }
     if constexpr (async_mcast) {
         noc_async_write_barrier();  // the last caller-managed multicast completes before the kernel ends

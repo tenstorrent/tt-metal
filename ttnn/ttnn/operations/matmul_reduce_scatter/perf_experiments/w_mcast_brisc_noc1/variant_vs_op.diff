@@ -1,0 +1,370 @@
+--- kernels/matmul_reduce_scatter_reader.cpp	2026-12-10 04:34:57.959520682 +0000
++++ kernels/matmul_reduce_scatter_reader.cpp	2026-12-10 15:06:19.163910334 +0000
+@@ -34,7 +34,7 @@
+ #include "api/dataflow/circular_buffer.h"
+ #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
+ #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
+-#include "ttnn/ttnn/operations/matmul_reduce_scatter/kernels/matmul_reduce_scatter_common.hpp"
++#include "ttnn/ttnn/operations/matmul_reduce_scatter/kernels/matmul_reduce_scatter_common.hpp"
+
+ using namespace dataflow_kernel_lib;
+
+@@ -117,6 +117,45 @@
+     }
+ }
+
++// w_mcast_brisc_noc1: the W sender core's reader only READS (NoC0) and posts each landed round to the writer
++// (BRISC, NoC1), which issues that round's multicast from its polling loop. Same two-deep trid pipeline as
++// stream_window; `post(addr, bytes, last)` hands one round over (last = the window's final round).
++template <uint32_t ROUND_ROWS, uint32_t STRIDE, typename ReadRows, typename Post>
++FORCE_INLINE void read_window_post(
++    const Noc& noc, uint32_t dst, uint32_t rows, uint32_t tile_bytes, ReadRows read_rows, Post post) {
++    const uint32_t rounds = (rows + ROUND_ROWS - 1) / ROUND_ROWS;
++    const bool tagged = rounds > 1;
++    auto issue = [&](uint32_t r) {
++        if (tagged) {
++            set_read_trid(noc, (r & 1) + 1);
++        }
++        const uint32_t r0 = r * ROUND_ROWS;
++        const uint32_t r1 = r0 + ROUND_ROWS < rows ? r0 + ROUND_ROWS : rows;
++        if constexpr (!mrs::ablate::NO_DRAM) {
++            read_rows(r0, r1);
++        }
++    };
++    issue(0);
++    for (uint32_t r = 0; r < rounds; ++r) {
++        if (r + 1 < rounds) {
++            issue(r + 1);
++        }
++        if (tagged) {
++            async_read_barrier_with_trid(noc, (r & 1) + 1);
++        } else {
++            noc_async_read_barrier();
++        }
++        const uint32_t r0 = r * ROUND_ROWS;
++        const uint32_t n_rows = r0 + ROUND_ROWS < rows ? ROUND_ROWS : rows - r0;
++        if constexpr (!mrs::ablate::NO_MCAST) {
++            post(dst + r0 * STRIDE * tile_bytes, n_rows * STRIDE * tile_bytes, r + 1 == rounds);
++        }
++    }
++    if (tagged) {
++        set_read_trid(noc, 0);
++    }
++}
++
+ void kernel_main() {
+     constexpr uint32_t Kt = get_compile_time_arg_val(0);
+     constexpr uint32_t kb = get_compile_time_arg_val(1);
+@@ -176,10 +215,36 @@
+     CircularBuffer a_buf(mrs::cb::ACT_WINDOW), w_buf(mrs::cb::WEIGHT_WINDOW);
+     auto a_tx = mc_a.optional_sender(noc);
+     auto a_rx = mc_a.optional_receiver(noc);
++#if defined(MRS_WMC_BRISC)
++    auto& w_tx = a_tx;  // never sent on: stream_window only sends from a W sender, which takes read_window_post
++#else
+     auto w_tx = mc_w.optional_sender(noc);
++#endif
+     auto w_rx = mc_w.optional_receiver(noc);
+     const bool a_sender = mc_a.can_send();
+     const bool w_sender = mc_w.can_send();
++#if defined(MRS_WMC_BRISC)
++    // reader -> writer hand-off of the W rounds (w_mcast_brisc_noc1): ring of (addr, bytes | LAST) entries in a
++    // scratch CB, `ready` = entries posted (reader), `freed` = W windows whose multicast left L1 (writer)
++    constexpr uint32_t WMC_RING = MRS_WMC_RING;
++    constexpr uint32_t WMC_LAST = 1u << 31;
++    volatile tt_l1_ptr uint32_t* wmc_ring = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(MRS_WMC_CB));
++    volatile tt_l1_ptr uint32_t* wmc_ready =
++        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(MRS_WMC_SEM_READY));
++    volatile tt_l1_ptr uint32_t* wmc_freed =
++        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(MRS_WMC_SEM_FREED));
++    uint32_t wmc_posted = 0;     // entries posted
++    uint32_t wmc_win = 0;        // W LOAD windows posted
++    uint32_t wmc_pos = 0;        // W windows pushed (LOAD or credit-only): the CB slot sequence
++    uint32_t wmc_last_pos = ~0u;  // position of the last LOAD window
++    auto wmc_post = [&](uint32_t addr, uint32_t bytes, bool last) {
++        // ring space: at most two windows' rounds + the sentinel are ever outstanding (host sizes the ring)
++        wmc_ring[2 * (wmc_posted % WMC_RING)] = addr;
++        wmc_ring[2 * (wmc_posted % WMC_RING) + 1] = bytes | (last ? WMC_LAST : 0u);
++        ++wmc_posted;
++        *wmc_ready = wmc_posted;
++    };
++#endif
+
+     for (uint32_t i = 0; i < NI; ++i) {
+         const uint32_t word = get_common_arg_val<uint32_t>(items_idx + half * NI + i);
+@@ -245,8 +310,7 @@
+                             }
+                         }
+                     }
+-                    stream_window<w_round_rows, nom_n, async_mcast, w_single_slot>(
+-                        noc, w_sender, mc_w, w_tx, w_rx, dst, kb, w_tile_bytes, [&](uint32_t r0, uint32_t r1) {
++                    auto w_read_rows = [&](uint32_t r0, uint32_t r1) {
+                             if constexpr (w_bank_columns) {
+                                 // row-major (the core's banks interleaved: a column-major walk sits on one bank at a
+                                 // time and measured slower)
+@@ -265,8 +329,35 @@
+                                     }
+                                 }
+                             }
+-                        });
++                    };
++#if defined(MRS_WMC_BRISC)
++                    if (w_sender) {
++                        // the slot this window reads into last sourced an earlier multicast: wait until it left L1.
++                        // The window right after the previous LOAD sits in another slot (CB holds >= 2 windows),
++                        // so only the LOAD before that one must be done; otherwise every earlier one.
++                        const uint32_t need =
++                            (!w_single_slot && wmc_pos == wmc_last_pos + 1) ? (wmc_win > 0 ? wmc_win - 1 : 0) : wmc_win;
++                        {
++                            MaybeDeviceZoneScope("rd_w_freed");
++                            do {
++                                invalidate_l1_cache();
++                            } while (*wmc_freed < need);
++                        }
++                        read_window_post<w_round_rows, nom_n>(noc, dst, kb, w_tile_bytes, w_read_rows, wmc_post);
++                        ++wmc_win;
++                        wmc_last_pos = wmc_pos;
++                    } else {
++                        stream_window<w_round_rows, nom_n, async_mcast, w_single_slot>(
++                            noc, w_sender, mc_w, w_tx, w_rx, dst, kb, w_tile_bytes, w_read_rows);
++                    }
++#else
++                    stream_window<w_round_rows, nom_n, async_mcast, w_single_slot>(
++                        noc, w_sender, mc_w, w_tx, w_rx, dst, kb, w_tile_bytes, w_read_rows);
++#endif
+                 }
++#if defined(MRS_WMC_BRISC)
++                ++wmc_pos;
++#endif
+                 w_buf.push_back(w_push);
+             };
+             // The credit-only (resident) family goes LAST: its CB holds exactly the slab set, so its re-push for
+@@ -281,6 +372,11 @@
+             }
+         }
+     }
++#if defined(MRS_WMC_BRISC)
++    if (w_sender) {
++        wmc_post(0, 0, false);  // sentinel: no more W rounds this call
++    }
++#endif
+     if constexpr (async_mcast) {
+         noc_async_write_barrier();  // the last caller-managed multicast completes before the kernel ends
+     }
+--- kernels/matmul_reduce_scatter_writer.cpp	2026-12-10 04:34:57.960520698 +0000
++++ kernels/matmul_reduce_scatter_writer.cpp	2026-12-10 15:06:37.870195154 +0000
+@@ -23,7 +23,14 @@
+ #include "api/dataflow/dataflow_api.h"
+ #include "api/dataflow/noc.h"
+ #include "api/dataflow/circular_buffer.h"
+-#include "ttnn/ttnn/operations/matmul_reduce_scatter/kernels/matmul_reduce_scatter_common.hpp"
++#include "ttnn/ttnn/operations/matmul_reduce_scatter/kernels/matmul_reduce_scatter_common.hpp"
++#if defined(MRS_WMC_BRISC)
++// w_mcast_brisc_noc1: this kernel (BRISC, NoC1) issues the W-line multicast of the rounds its core's reader read
++// (NCRISC, NoC0). Raw cursor around the kernel_lib McastArgs sender pipe: the consumer-ready count is peeked first
++// so send() never blocks the landing / hand-off duties (the pipe's own send() waits for it).
++#include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
++using namespace dataflow_kernel_lib;
++#endif
+
+ void kernel_main() {
+     constexpr uint32_t C = get_compile_time_arg_val(0);
+@@ -114,6 +121,38 @@
+         noc_async_write_barrier();
+     };
+
++#if defined(MRS_WMC_BRISC)
++    constexpr uint32_t W_CT = get_named_compile_time_arg_val("w_ct_offset");
++    constexpr uint32_t W_RT = get_named_compile_time_arg_val("w_rt_offset");
++    constexpr auto mc_w = McastArgs<W_CT, W_RT>();
++    static_assert(decltype(mc_w)::active, "W multicast channel must be attached to the writer");
++    constexpr uint32_t WMC_RING = MRS_WMC_RING;
++    constexpr uint32_t WMC_LAST = 1u << 31;
++    Noc wnoc;
++    const bool w_sender = mc_w.can_send();
++    auto w_tx = mc_w.optional_sender(wnoc);
++    volatile tt_l1_ptr uint32_t* wmc_ring = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(MRS_WMC_CB));
++    volatile tt_l1_ptr uint32_t* wmc_ready =
++        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(MRS_WMC_SEM_READY));
++    volatile tt_l1_ptr uint32_t* wmc_freed =
++        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(MRS_WMC_SEM_FREED));
++    constexpr uint32_t W_CR_SEM = detail::positional_mcast_semaphore<W_CT, mcast_wire::CONSUMER_READY>();
++    volatile tt_l1_ptr uint32_t* w_consumer_ready =
++        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(W_CR_SEM));
++    uint32_t w_acks = 0;
++    if (w_sender) {
++        constexpr uint32_t ct_acks = decltype(mc_w)::ack_count;
++        if constexpr (ct_acks != ACK_EQUALS_FANOUT) {
++            w_acks = ct_acks;
++        } else {
++            w_acks = get_arg_val<uint32_t>(W_RT + decltype(mc_w)::runtime_layout.ack);
++        }
++    }
++    bool w_done = !w_sender;
++    uint32_t w_taken = 0, w_win_issued = 0, w_win_freed = 0;
++#else
++    constexpr bool w_done = true;
++#endif
+     uint32_t landed_fwd = 0, landed_bwd = 0;  // arrivals pushed into cb_landing_*
+     uint32_t sig = 0, popped = 0;             // items handed off / stored, items popped
+     uint32_t acked_fwd = 0, acked_bwd = 0;
+@@ -121,7 +160,7 @@
+     // UNPACK thread while its cb_finished pads are pushed by its PACK thread, so an empty item's slot can appear
+     // (and be popped) before that item's arrival landed. Leaving early would strand the unpacker on cb_landing_*.
+     MaybeDeviceZoneScope("wr_loop");  // land / hand-off / store / pop polling loop (whole call)
+-    while (popped < NI || landed_fwd < n_arr_fwd || landed_bwd < n_arr_bwd) {
++    while (popped < NI || landed_fwd < n_arr_fwd || landed_bwd < n_arr_bwd || !w_done) {
+         invalidate_l1_cache();
+         // land_piece (D_land = every arrival of the call: the reserve never blocks)
+         if (landed_fwd < n_arr_fwd && *arr_fwd >= landed_fwd + 1) {
+@@ -136,6 +175,28 @@
+             forward(follow_bwd_idx, n_follow_bwd, arr_bwd_addr);
+             ++landed_bwd;
+         }
++#if defined(MRS_WMC_BRISC)
++        // W multicast cursor: the next posted round goes out once every receiver acked (never blocks)
++        if (!w_done && w_taken < *wmc_ready) {
++            const uint32_t e = w_taken % WMC_RING;
++            const uint32_t addr = wmc_ring[2 * e];
++            const uint32_t word = wmc_ring[2 * e + 1];
++            const uint32_t bytes = word & ~WMC_LAST;
++            if (bytes == 0) {
++                w_done = true;  // sentinel
++                ++w_taken;
++            } else if (*w_consumer_ready >= w_acks) {
++                w_tx->template send<SourceL1Guard::CallerManaged>(addr, addr, bytes);
++                ++w_taken;
++                w_win_issued += (word & WMC_LAST) ? 1 : 0;
++            }
++        }
++        // a window's multicast has left L1 once every issued non-posted NoC1 write was sent: free its slot
++        if (w_win_freed < w_win_issued && ncrisc_noc_nonposted_writes_sent(noc_index)) {
++            w_win_freed = w_win_issued;
++            *wmc_freed = w_win_freed;
++        }
++#endif
+         // hand-off / store of the next finished item
+         if (sig < NI && sig - popped < D_fin &&
+             cb_pages_available_at_front(mrs::cb::FINISHED, (sig - popped + 1) * P_fin)) {
+@@ -166,6 +227,13 @@
+             }
+         }
+     }
++#if defined(MRS_WMC_BRISC)
++    if (w_sender) {
++        noc_async_write_barrier();  // every W multicast completed
++        *wmc_ready = 0;  // re-arm the hand-off counters (the reader posted its sentinel: it is done with them)
++        *wmc_freed = 0;
++    }
++#endif
+     // re-arm the arrival counters (every arrival of this call landed: the compute consumed them all)
+     if (n_arr_fwd > 0) {
+         noc_semaphore_inc(get_noc_addr(arr_fwd_addr), 0u - n_arr_fwd);
+--- matmul_reduce_scatter_program_descriptor.py	2026-12-10 13:23:32.540035467 +0000
++++ perf_experiments/w_mcast_brisc_noc1/mrs_copy/matmul_reduce_scatter_program_descriptor.py	2026-12-10 15:07:06.742634750 +0000
+@@ -163,6 +163,23 @@
+     return _PLAN_OVERRIDES.get("finish", FINISH)
+
+
++def _wmc():
++    """w_mcast_brisc_noc1 experiment: MRS_WMC = base (the op today: reader reads + multicasts W on NoC0) | brisc
++    (reader reads W on NoC0, the writer multicasts it on NoC1 from its polling loop)."""
++    v = os.environ.get("MRS_WMC", "base")
++    if v not in ("base", "brisc"):
++        raise ValueError(f"MRS_WMC: unknown variant {v!r}")
++    return v == "brisc"
++
++
++def _wmc_round():
++    """MRS_WMC_ROUND: W tiles per multicast round (W only; 0 = the plan's round, today one round per window)."""
++    return int(os.environ.get("MRS_WMC_ROUND", "0"))
++
++
++CB_WMC_RING = 10  # w_mcast_brisc_noc1: reader -> writer round ring (scratch, never pushed)
++
++
+ def _zones():
+     """Per-stage device zones (kernels: MaybeDeviceZoneScope, permanent). TT_MRS_ZONES=1 compiles them in (define
+     MRS_ZONES); off by default, because the zones overflow the device profiler's buffer in the eval/ccl_perf harness
+@@ -287,7 +304,7 @@
+     @property
+     def w_round_rows(self):
+         """W k-rows (nom_n tiles each) per multicast round."""
+-        want = (self.round_tiles or self.kb * self.nom_n) // self.nom_n
++        want = (_wmc_round() or self.round_tiles or self.kb * self.nom_n) // self.nom_n
+         return max(1, min(want, self.kb, MAX_ROUND_TILES // self.nom_n))
+
+     def cap_pages(self, which):
+@@ -1062,6 +1079,9 @@
+                 _zones(),
+                 fin_c,
+                 sorted((d, l) for (c, d, l) in swapped if c == coord),
++                "wmc",
++                _wmc(),
++                _wmc_round(),
+             )
+         )
+         program.custom_program_hash = int.from_bytes(hashlib.sha1(key.encode()).digest()[:8], "little") >> 1
+@@ -1087,6 +1107,19 @@
+                 format_descriptors=[ttnn.CBFormatDescriptor(CB_ZERO, ttnn.bfloat16, BF16_TILE_BYTES)],
+             ),
+         ]
++        wmc = _wmc()
++        wmc_rpw = -(-pc.kb // pc.w_round_rows)  # W rounds per window
++        wmc_ring = 2 * wmc_rpw + 2  # two windows' rounds + the sentinel are the most ever outstanding
++        if wmc:
++            cbs.append(
++                ttnn.CBDescriptor(
++                    total_size=-(-wmc_ring * 8 // 16) * 16,
++                    core_ranges=rect,
++                    format_descriptors=[
++                        ttnn.CBFormatDescriptor(CB_WMC_RING, ttnn.bfloat16, -(-wmc_ring * 8 // 16) * 16)
++                    ],
++                )
++            )
+         if fin_c == "hold":
+             cbs.append(
+                 ttnn.CBDescriptor(
+@@ -1192,9 +1225,39 @@
+         )
+         sender_cfg = ttnn.McastFixedSenderConfig(sender_index=0, placement=sender_placement)
+         mc_a = ttnn.Mcast(mesh, mc_cfg, rect, a_group, sender_cfg, a_order)
+-        mc_w = ttnn.Mcast(mesh, mc_cfg, rect, w_group, sender_cfg, w_order)
+-        mc_a.attach(program, "a", [reader], SEM_COUNT)
+-        mc_w.attach(program, "w", [reader], mc_a.next_semaphore_id())
++        if not wmc:
++            mc_w = ttnn.Mcast(mesh, mc_cfg, rect, w_group, sender_cfg, w_order)
++            mc_a.attach(program, "a", [reader], SEM_COUNT)
++            mc_w.attach(program, "w", [reader], mc_a.next_semaphore_id())
++        else:
++            # W multicast on NoC1, sent by the writer (BRISC, NoC1); the reader keeps the receiver face (its
++            # consumer-ready acks go out on NoC0). The host attach checks every attached kernel on a sender core
++            # runs on the multicast NoC: present the reader as a NoC1 kernel while attaching, then restore it.
++            mc_w = ttnn.Mcast(mesh, ttnn.McastConfig(noc=ttnn.NOC.NOC_1, handshake=True), rect, w_group, sender_cfg,
++                              w_order)
++            mc_a.attach(program, "a", [reader], SEM_COUNT)
++            w_first_sem = mc_a.next_semaphore_id()
++            sem_ready = w_first_sem + (w_first_sem - SEM_COUNT)  # W takes as many ids as A (same config)
++            sem_freed = sem_ready + 1
++            wmc_defs = [
++                ("MRS_WMC_BRISC", "1"),
++                ("MRS_WMC_RING", str(wmc_ring)),
++                ("MRS_WMC_CB", str(CB_WMC_RING)),
++                ("MRS_WMC_SEM_READY", str(sem_ready)),
++                ("MRS_WMC_SEM_FREED", str(sem_freed)),
++            ]
++            reader.defines = list(reader.defines) + wmc_defs
++            writer.defines = list(writer.defines) + wmc_defs
++            reader.config = ttnn.DataMovementConfigDescriptor(
++                processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1
++            )
++            mc_w.attach(program, "w", [reader, writer], w_first_sem)
++            reader.config = ttnn.ReaderConfigDescriptor()
++            if mc_w.next_semaphore_id() != sem_ready:
++                raise RuntimeError(f"wmc: semaphore ids {mc_w.next_semaphore_id()} != {sem_ready}")
++            program.semaphores = list(program.semaphores) + [
++                ttnn.SemaphoreDescriptor(id=s, core_ranges=rect, initial_value=0) for s in (sem_ready, sem_freed)
++            ]
+         kernels = [reader, compute, writer]
+
+         # ---- ports ----
