@@ -105,7 +105,7 @@ def permute_heads_rows(w_out_in: torch.Tensor, n_heads: int, head_dim: int, perm
 
 
 def swiglu_interleave(gate_out_in: torch.Tensor, up_out_in: torch.Tensor, tile: int = 32) -> torch.Tensor:
-    """Build the tile-pair-interleaved [K, 2N] matmul weight expected by minimal_matmul(fuse_swiglu=True):
+    """Build the tile-pair-interleaved [K, 2N] matmul weight expected by minimal_matmul(swiglu_mode=Silu):
     column tile 2p = gate tile p, column tile 2p+1 = up tile p."""
     g = linear_to_mm(gate_out_in)  # [K, N]
     u = linear_to_mm(up_out_in)

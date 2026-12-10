@@ -20,8 +20,7 @@ ttnn::Tensor minimal_matmul(
     const std::optional<MemoryConfig>& memory_config,
     std::optional<const DataType> dtype,
     std::optional<DeviceComputeKernelConfig> compute_kernel_config,
-    bool fuse_swiglu,
-    bool swiglu_oai) {
+    prim::SwigluMode swiglu_mode) {
     // Unpack: single Tensor, or [prefix, suffix] virtually concatenated over K (concat-free).
     ttnn::Tensor main_input;
     std::optional<ttnn::Tensor> second_input;
@@ -51,9 +50,8 @@ ttnn::Tensor minimal_matmul(
         /*fused_ternary_scalar=*/std::nullopt,
         /*fused_ternary_input_a=*/std::nullopt,
         /*fused_ternary_input_b=*/std::nullopt,
-        fuse_swiglu,
-        second_input,
-        swiglu_oai);
+        swiglu_mode,
+        second_input);
 
     // Extract and return the single output
     TT_FATAL(outputs.size() == 1, "Expected single output from minimal_matmul, got {}", outputs.size());

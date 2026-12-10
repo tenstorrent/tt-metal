@@ -81,7 +81,7 @@ std::vector<Tensor> strided_all_gather_minimal_matmul_async(
     int32_t chunks,
     ttnn::experimental::prim::MMSignalAggregatorMode mm_signal_aggregator_mode,
     // Fused SwiGLU: the weight is a tile-pair-interleaved [gate|up] matrix of width 2N; the matmul
-    // emits silu(gate) * up of width N. See MinimalMatmulParams::fuse_swiglu.
+    // emits silu(gate) * up of width N. See MinimalMatmulParams::swiglu_mode.
     bool fuse_swiglu = false);
 
 }  // namespace ttnn::prim
