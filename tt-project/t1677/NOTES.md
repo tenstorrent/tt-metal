@@ -79,3 +79,7 @@ yyz2-c28u02 (task 1446, `tt-project/t1446/NOTES.md` lines 96-97). Three clips (4
 - 19:06 EST: `pairs1677.sh <seed>...` written and tried on a 1 s test pair (1280x1156, labels read); `onpass1677.sh` runs it
   for 52 and 51 into `.../sweep1668/t1677/` (log and still sheets `/home/smarton/fasth3/data/t1677/post/pairs/`). It is the
   wait's `on_pass_cmd`; if `pairs.log` is missing at the wake, run `tt-project/t1677/onpass1677.sh` by hand.
+- 19:10 EST: the hand-off's `on_pass_cmd` was refused (an on-pass step must itself write a done hand-off; this wake needs a
+  read and a verdict). It is dropped: at the wake run `tt-project/t1677/onpass1677.sh` by hand (pairs of 52 and 51), then
+  read `/home/smarton/fasth3/data/t1677/post/pairs/pairs.log` and the still sheets. Wait check unchanged (the rc file of
+  chain1677b under run 6436).
