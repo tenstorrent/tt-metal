@@ -13,7 +13,7 @@ from ...layers.linear import ColParallelLinear, Linear, RowParallelLinear, prepa
 from ...parallel.config import DiTParallelConfig
 from ...parallel.manager import CCLManager
 from ...utils.check import assert_quality
-from ...utils.matmul import get_matmul_config, get_matmul_core_grid
+from ...utils.matmul import get_matmul_config, get_matmul_core_grid, has_row_independent_matmul_config
 from ...utils.tensor import bf16_tensor, to_torch
 from ...utils.test import mesh_device_config_to_string
 
@@ -399,3 +399,31 @@ def test_col_parallel_linear_chunks_gathered_k(mesh_device: ttnn.MeshDevice, mon
     for i, output in enumerate(outputs):
         actual = ttnn.to_torch(output, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=-1))
         assert_quality(expected[i], actual, pcc=0.9995)
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+@pytest.mark.parametrize(("in_features", "out_features"), [(512, 1536), (512, 512), (32, 32)])
+def test_row_independent_linear_one_program(mesh_device: ttnn.MeshDevice, in_features: int, out_features: int) -> None:
+    """A Linear with row_independent_matmul_config and a shape in the table
+    compiles one program for every row count, on both sides of the 128-row
+    switch to the 1D kernel."""
+    core_grid = get_matmul_core_grid(mesh_device)
+    if not has_row_independent_matmul_config(in_features, out_features, core_grid, tuple(mesh_device.shape)):
+        pytest.skip(f"no row-independent config for a {core_grid.x}x{core_grid.y} grid")
+    torch.manual_seed(0)
+    torch_model = torch.nn.Linear(in_features, out_features, bias=False)
+    tt_model = Linear(
+        in_features, out_features, bias=False, mesh_device=mesh_device, row_independent_matmul_config=True
+    )
+    tt_model.load_torch_state_dict(torch_model.state_dict())
+
+    added = []
+    for rows in (256, 32, 4096, 224):
+        x = torch.randn(1, rows, in_features)
+        tt_x = bf16_tensor(x, device=mesh_device)
+        entries = mesh_device.num_program_cache_entries()
+        actual = to_torch(tt_model.forward(tt_x))
+        added.append(mesh_device.num_program_cache_entries() - entries)
+        with torch.no_grad():
+            assert_quality(torch_model(x), actual, pcc=0.999)
+    assert added[1:] == [0, 0, 0], f"programs added per row count: {added}"
