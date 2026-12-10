@@ -82,3 +82,10 @@ Times are EST (America/Toronto). Run dir of the first run: tt-project/state/runs
 - Step 3: a top-rung clip after a full walk does not fit a 570 s job; stand-in = the walk's first forced run (top rung).
 - Next: write job1679.sh, drive1679.py, stage1679.sh, chain1679.sh here; py_compile, bash -n, killscan; read-only box checks;
   ledger entry; `ttp detach t1679-chain`; hand off waiting.
+
+## 20:10 EST state (6th compaction)
+- job1679.sh written (sed of job1667.sh; arms `walk|tables`; MINIMAX_H3_DRAM_PROBE=1 added; rungs.jsonl in the collect list). Header comment still names the old arms: fix.
+- Update 20:07 EST (sulphur's reply a2eebb6a32881fce): the verdict note is what lets them roll; on a pass name the checked commit, on a fail say the rung commit must not be rolled. They lack a free-device-memory number after a complete warm-up: write free memory beside each rung's row and after the last rung, and put it in the note to sulphur.
+- tables arm `done` = phase 1 whole (every rung's tables bound or skipped, free memory after each) AND the top rung's forced run passed in phase 2. walk arm `done` = the tree's walk returned.
+- Chain (at most 3 started jobs): walk; walk again if the first only built a leaf; else tables; else walk. rc 0 or 7 or 255 -> next turn; other -> stop with log lines.
+- Next: write drive1679.py (from drive1667.py lines 21-233 + new wrappers), stage1679.sh, chain1679.sh; py_compile, bash -n, killscan; read-only box checks; ledger entry; `ttp detach t1679-chain`; `ttp obligation progress o569`; hand off waiting.
