@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import os
 import struct
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
@@ -67,6 +68,18 @@ def _pad32(n: int) -> int:
 
 def _f32_bits(x: float) -> int:
     return struct.unpack("<I", struct.pack("<f", float(x)))[0]
+
+
+def sink_ranges(sink: int | Sequence[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
+    """Half-open token ranges of the exact sink; a bare length is the prefix [0, length). Hashable, so it can key the
+    per-geometry constants."""
+    if isinstance(sink, int):
+        return ((0, sink),)
+    return tuple((int(start), int(stop)) for start, stop in sink)
+
+
+def _touches(ranges: tuple[tuple[int, int], ...], start: int, stop: int) -> bool:
+    return any(lo < stop and start < hi for lo, hi in ranges)
 
 
 @dataclass(frozen=True)
@@ -106,7 +119,7 @@ def build_constants(
     geo: SolGeometry,
     *,
     band: int,
-    sink_tokens: int,
+    sink_tokens: int | Sequence[tuple[int, int]],
     force_first_block: bool,
     scale: float,
     dense_prefix_queries: bool = True,
@@ -118,6 +131,7 @@ def build_constants(
     so a column bias of ln(len)/scale weights the pooled column by exactly `len`.
     """
     S, nb, nbp, nbg = geo.shards, geo.nb, geo.nb_pad, geo.n_blocks_pad
+    sink = sink_ranges(sink_tokens)
     lengths = geo.block_lengths()  # [S, nbp]
     # Pooling matrix transposed, per shard: [S, 1, rows, nb_pad], entry 1/len for a block's valid rows.
     pool_t = torch.zeros(S, 1, geo.rows, nbp)
@@ -141,17 +155,19 @@ def build_constants(
         band_m[s, 0] = ((qg[:, None] - gidx[None, :]).abs() <= band).float() * valid_row[None, :]
         if dense_prefix_queries:
             # Prefix (text + condition) QUERY rows attend densely, as the reference implementation recomputes them
-            # outside the sparse kernel: every Q block whose first token lies before sink_tokens keeps all valid K
-            # blocks. Folded into the band constant so it costs no extra op. (The ragged last block stays pooled:
-            # the kernel only gathers full blocks.)
+            # outside the sparse kernel: every Q block that touches the sink keeps all valid K blocks. Folded into
+            # the band constant so it costs no extra op. (The ragged last block stays pooled: the kernel only
+            # gathers full blocks.)
             for b in range(nb):
-                if s * geo.rows + b * geo.block < sink_tokens:
+                start = s * geo.rows + b * geo.block
+                if _touches(sink, start, start + geo.block):
                     band_m[s, 0, b] = valid_row
-    # Sink columns: blocks whose first token lies before sink_tokens.
+    # Sink columns: blocks that touch the sink.
     sink_row = torch.zeros(1, 1, 1, nbg)
     for s in range(S):
         for b in range(nb):
-            if s * geo.rows + b * geo.block < sink_tokens and lengths[s, b] > 0:
+            start = s * geo.rows + b * geo.block
+            if _touches(sink, start, start + geo.block) and lengths[s, b] > 0:
                 sink_row[0, 0, 0, s * nbp + b] = 1.0
     # Forced columns: block 0 of every shard (every Q block computes at least one block per ring iteration)
     force_row = torch.zeros(1, 1, 1, nbg)
@@ -178,7 +194,13 @@ def build_constants(
 
 
 def build_route_constants(
-    geo: SolGeometry, *, band: int, sink_tokens: int, force_first_block: bool, scale: float, dense_prefix_queries: bool
+    geo: SolGeometry,
+    *,
+    band: int,
+    sink_tokens: int | Sequence[tuple[int, int]],
+    force_first_block: bool,
+    scale: float,
+    dense_prefix_queries: bool,
 ) -> dict:
     """Host constants of the route program (torch fp32), derived from build_constants.
 
@@ -300,16 +322,17 @@ class SolPrepass(Module):
             mapper = ttnn.ReplicateTensorToMesh(self.mesh_device)
         return ttnn.from_torch(t, dtype=dtype, layout=layout, device=self.mesh_device, mesh_mapper=mapper)
 
-    def prepare(self, geo: SolGeometry, sink_tokens: int, scale: float) -> None:
+    def prepare(self, geo: SolGeometry, sink_tokens: int | Sequence[tuple[int, int]], scale: float) -> None:
         """Build and upload the constants of a geometry; a no-op while geometry, sink and scale are unchanged."""
-        key = (geo, sink_tokens, scale)
+        sink = sink_ranges(sink_tokens)
+        key = (geo, sink, scale)
         if key == self._key:
             return
         self._release_state()
         c = build_route_constants(
             geo,
             band=self.band,
-            sink_tokens=sink_tokens,
+            sink_tokens=sink,
             force_first_block=self.force_first_block,
             scale=scale,
             dense_prefix_queries=self.dense_prefix_queries,
