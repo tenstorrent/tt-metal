@@ -50,8 +50,10 @@ constexpr std::array<uint32_t, 3> kXRingBlocks = {24, 16, 12};
 constexpr uint32_t kMaxGateUpTilesPerCore = 8;
 constexpr uint32_t kMaxGateUpCores = 64;
 // The gate/up weight ring holds two experts' gate/up weights (with pinning: the pinned expert's and one cycling), or
-// one where two do not fit (I 6144 at H 6144: the next expert's blocks then land as the last pass frees the current's)
-constexpr std::array<uint32_t, 2> kGateUpRingExperts = {2, 1};
+// where two do not fit (I 6144 at H 6144) the largest of these: the next expert's blocks then land in the ring's
+// free blocks while the current runs, and its last pass frees the current's (one expert alone: the next expert's
+// weights wait for that last pass; 1.75: Mistral Large 4 -19% at 8K tokens, M4 -18% at 16K)
+constexpr std::array<float, 5> kGateUpRingExperts = {2.0f, 1.75f, 1.5f, 1.25f, 1.0f};
 // The DST budget of a gate/up sub-block with row passes: 8 tiles - the sub-block's rows go in passes of
 // kDstFp32HalfSyncTiles - for blocks of at most 2 gate / up pairs (4 tiles a row); 16-column units of 3 / 4 pairs'
 // width run a sub-block of one row tile in a full-sync fp32 DST, 8 tiles too. Set with the op.
@@ -438,24 +440,30 @@ FlatRoutedExpertPlan make_plan(
         const bool pairs_ok =
             per % 2 == 0 && p.intermediate_tiles % np == 0 && (p.intermediate_tiles / np) % slots == 0;
         // whole pairs where DST holds a row of them, else 16-column units (a width of 3 / 4 pairs: a full-sync DST)
-        for (uint32_t ring : kGateUpRingExperts) {
+        // (the K-blocks over H; a K row wider than the largest x ring option - M4: 28 - is its own option)
+        const uint32_t k_blocks = p.hidden_tiles / kKBlk;
+        std::vector<uint32_t> x_rings(kXRingBlocks.begin(), kXRingBlocks.end());
+        if (k_blocks > x_rings.front()) {
+            x_rings.insert(x_rings.begin(), k_blocks);
+        }
+        for (float ring_experts : kGateUpRingExperts) {
+            const uint32_t ring_blocks = static_cast<uint32_t>(std::lround(ring_experts * k_blocks));
             for (bool pairs : {true, false}) {
                 if (pairs && !pairs_ok) {
                     continue;
                 }
-                for (uint32_t xs : kXRingBlocks) {
+                for (uint32_t xs : x_rings) {
                     const uint32_t dst = pairs ? gu_dst(np, p.hidden_tiles, xs).first
                                                : gu_dst((per + 1) / 2, p.hidden_tiles, xs, true).first;
                     const uint32_t mt_ = std::min(dst / per, mt_max);
                     // (a gate/up core's arena: the weight ring and the x ring)
                     if (mt_ >= 1 &&
-                        ring * p.hidden_tiles * per * p.weight_tile_bytes + xs * mt_ * kKBlk * p.x_tile_bytes <=
-                            budget) {
+                        ring_blocks * kKBlk * per * p.weight_tile_bytes + xs * mt_ * kKBlk * p.x_tile_bytes <= budget) {
                         p.gate_up_pairs_per_core = pairs ? np : 0;
                         p.units_per_core = pairs ? 0 : per;
                         p.half_width_gate_up = !pairs;
                         p.x_ring_blocks = xs;
-                        p.gate_up_ring_experts = ring;
+                        p.gate_up_weight_ring_blocks = ring_blocks;
                         found = true;
                         break;
                     }
@@ -534,6 +542,21 @@ FlatRoutedExpertPlan make_plan(
     // wide gate/up blocks (gwt > 4) with row passes: gate/up in a full-sync DST
     p.gate_up_full_sync = p.gate_up_weight_tiles_per_row > kDstFp32HalfSyncTiles && p.gate_up_row_passes &&
                           p.row_tiles_per_sub_block * p.gate_up_weight_tiles_per_row > kDstFp32HalfSyncTiles;
+    // A full-sync row of 16-column units (an even width over 4 tiles, one row tile a sub-block): column passes of
+    // kDstFp32HalfSyncTiles units in a half-sync DST. Each pass runs every K block over its columns, so the x ring
+    // holds the row's K-blocks until the last pass (Mistral Large 4: -8% an expert at 512 rows, -9% at 16K tokens)
+    // Split any full-sync width (> 4 units) into balanced half-sync column passes (e.g. 5 -> 3+2/2+3, 6 -> 3+3,
+    // 8 -> 4+4), keeping each pass wide enough for FPU efficiency while hiding GLU SFPU behind half-sync DST.
+    if (p.gate_up_full_sync && p.row_tiles_per_sub_block == 1 && p.x_ring_blocks >= p.hidden_tiles / kKBlk) {
+        const uint32_t passes = (p.units_per_core + kDstFp32HalfSyncTiles - 1) / kDstFp32HalfSyncTiles;
+        p.gate_up_col_pass_units = (p.units_per_core + passes - 1) / passes;
+    } else {
+        p.gate_up_col_pass_units = 0;
+    }
+    TT_FATAL(
+        p.gate_up_col_pass_units == 0 ||
+            (p.units_per_core && p.row_tiles_per_sub_block == 1 && p.x_ring_blocks >= p.hidden_tiles / kKBlk),
+        "flat_routed_expert: column passes need 16-column units, one row tile a sub-block and an x ring of the K row");
     TT_FATAL(
         p.row_tiles_per_sub_block * p.gate_up_weight_tiles_per_row <= p.gate_up_dst_tiles,
         "flat_routed_expert: sub-block split");
@@ -541,8 +564,11 @@ FlatRoutedExpertPlan make_plan(
     const uint32_t m_pad = (p.max_tokens_per_expert + sub_block_rows - 1) / sub_block_rows * sub_block_rows;
     p.helper_relays_per_primary = 1;
     p.relay_landing_slots = kRelayLandingSlots;
+    // pinning needs the gate/up ring's two whole-expert regions (the pinned expert's and a cycling one); a stream ring
+    // (not whole experts) only runs the plain order
+    p.pin = p.gate_up_weight_ring_blocks == 2 * (p.hidden_tiles / kKBlk) ? cfg.pin : 0;
     // the down weight ring: two whole experts with pinning (the pinned schedule's regions), else 1.5
-    p.down_weight_ring_experts = cfg.pin ? kDownRingExpertsPinned : kDownRingExperts;
+    p.down_weight_ring_experts = p.pin ? kDownRingExpertsPinned : kDownRingExperts;
 
     // ---- layout ----
     p.bank_anchor_cores = opt;
@@ -695,8 +721,6 @@ FlatRoutedExpertPlan make_plan(
         "flat_routed_expert: {} gate/up column groups over {} weight slots",
         p.column_groups,
         p.gate_up_weight_slots);
-    // gate/up weight ring: 2 expert slices (with pinning: the pinned expert's and one cycling), or 1 (the split's)
-    p.gate_up_weight_ring_blocks = p.gate_up_ring_experts * p.gate_up_k_blocks;
     // each gate/up core writes its h slice to every chain head, the chains forward it
     p.down_chains = D_CHAINS;
     p.down_output_columns = p.hidden_tiles;
