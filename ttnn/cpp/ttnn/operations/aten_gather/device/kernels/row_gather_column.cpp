@@ -121,12 +121,7 @@ void kernel_main() {
     const uint32_t units_per_key = get_common_arg_val<uint32_t>(common::UNITS_PER_KEY);
     const uint32_t mpk = get_common_arg_val<uint32_t>(common::MPK);
     const uint32_t share_role = get_arg_val<uint32_t>(rt::SHARE_ROLE);
-    const uint32_t mc_x0 = get_arg_val<uint32_t>(rt::MC_X0);
-    const uint32_t mc_y0 = get_arg_val<uint32_t>(rt::MC_Y0);
-    const uint32_t mc_x1 = get_arg_val<uint32_t>(rt::MC_X1);
-    const uint32_t mc_y1 = get_arg_val<uint32_t>(rt::MC_Y1);
-    const uint32_t mc_dests = get_arg_val<uint32_t>(rt::MC_DESTS);
-    const uint32_t mc_loopback = get_arg_val<uint32_t>(rt::MC_LOOPBACK);
+    const uint32_t mc_slot = get_arg_val<uint32_t>(rt::MC_ROW);  // its group's mc_row in the common args (root only)
     const uint32_t sem_id = get_common_arg_val<uint32_t>(common::SEM_ID);
     const uint32_t my_first = get_arg_val<uint32_t>(rt::MY_FIRST);  // this RISC's units: [my_first, my_first + my_n)
     const uint32_t my_n = get_arg_val<uint32_t>(rt::MY_N);
@@ -232,6 +227,13 @@ void kernel_main() {
                     read_rows(first_key + j, 0, x_tile_rows);
                 }
             } else if (share_role == 1) {
+                namespace mcw = ::aten_gather::row_gather_column::mc_row;
+                const uint32_t mc_x0 = get_common_arg_val<uint32_t>(mc_slot + mcw::X0);
+                const uint32_t mc_y0 = get_common_arg_val<uint32_t>(mc_slot + mcw::Y0);
+                const uint32_t mc_x1 = get_common_arg_val<uint32_t>(mc_slot + mcw::X1);
+                const uint32_t mc_y1 = get_common_arg_val<uint32_t>(mc_slot + mcw::Y1);
+                const uint32_t mc_dests = get_common_arg_val<uint32_t>(mc_slot + mcw::DESTS);
+                const uint32_t mc_loopback = get_common_arg_val<uint32_t>(mc_slot + mcw::LOOPBACK);
                 const uint32_t chunk = (x_tile_rows + mc_chunks - 1) / mc_chunks;
                 const uint32_t nch = (x_tile_rows + chunk - 1) / chunk;
                 uint32_t sent = 0;  // chunks multicast

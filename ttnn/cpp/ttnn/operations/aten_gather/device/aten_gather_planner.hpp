@@ -21,11 +21,23 @@
 namespace ttnn::operations::aten_gather::planner {
 
 // Knobs the source fixes (one value each; named once, kernel-visible ones become CT args).
+// Streaming quantum (tuning choice, rows): a cb_staging page carries the row spans of STAGING_ROWS consecutive rows of
+// one output tile behind one transaction id, so the writer moves a page's rows while the tile's later pages are still
+// in flight. Measured (Qwen3 prefill, device kernel ns): 32 rows 15.0 us, 16 -> 14.8, 8 -> 14.5, 4 -> 15.6.
 constexpr uint32_t STAGING_ROWS = 8;
+// Buffering depth (tuning choice, cb_ids pages): the next segment's ids read is in flight while this segment's rows
+// are read.
 constexpr uint32_t IDS_DEPTH = 2;
+// Buffering depth (tuning choice, cb_output_tiles slots): both RISCs assemble tile k + 1 while tile k's DRAM write
+// drains; the writer hands a slot back OUT_DEPTH - 1 tiles after issuing its write, so 3 makes that wait free and 2
+// would stall the writer on the write it just issued.
 constexpr uint32_t OUT_DEPTH = 3;
+// Landing alignment (bytes): a span lands in L1 congruent to its DRAM address mod this (Blackhole's DRAM read
+// alignment, a multiple of Wormhole's and of the L1 read rule, so one value serves every placement of x).
 constexpr uint32_t LANDING_ALIGN_BYTES = 64;
+// Mechanism cap: NoC transaction ids 1..15; the reader tags each cb_ids page and each cb_staging page with its own id.
 constexpr uint32_t NOC_MAX_TRANSACTION_ID = 0xF;
+// Mechanism cap: reads outstanding per transaction id (one staging page carries <= STAGING_ROWS reads).
 constexpr uint32_t NOC_MAX_TRANSACTION_ID_COUNT = 255;
 constexpr uint32_t RESIDENT_BUDGET_BYTES = 1U << 20U;  // a gather stage above this is refused (SupportRefusal)
 constexpr uint32_t MAX_RANK = 8;
@@ -84,10 +96,13 @@ struct RowGatherColumnPlan {
     struct Core {
         CoreWork work;
         uint32_t share_role = 0;
-        std::array<uint32_t, 6> mc{};  // mc_x0, mc_y0, mc_x1, mc_y1, mc_dests, mc_loopback (virtual NoC coords)
-        uint32_t brisc_units = 0;      // nb: the BRISC takes [0, nb), the NCRISC [nb, n)
+        uint32_t mc_group = 0;     // share_role 1 / 2: the ordinal of its group's row in mc_rows
+        uint32_t brisc_units = 0;  // nb: the BRISC takes [0, nb), the NCRISC [nb, n)
     };
     std::vector<Core> cores;  // the groups' members, then the rectangle's idle cores (count 0)
+    // One row per multicast group (key), the same for each of its cores (virtual NoC coordinates); none when every
+    // group is one core.
+    std::vector<std::array<uint32_t, ::aten_gather::row_gather_column::mc_row::WORDS>> mc_rows;
 };
 
 struct TileGatherPlan {

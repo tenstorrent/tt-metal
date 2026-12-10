@@ -75,8 +75,9 @@ void kernel_main() {
     constexpr uint32_t cb_done0 = get_compile_time_arg_val(ct::CB_DONE0);  // TRISC t's tiles_received = its tiles done
     constexpr auto out_args = TensorAccessorArgs<ct::COUNT>();
     // I9 row bands (named CT args)
-    constexpr uint32_t bands = get_named_compile_time_arg_val("bands");
-    constexpr uint32_t br = get_named_compile_time_arg_val("band_rows");
+    namespace named = ::aten_gather::named;
+    constexpr uint32_t bands = get_named_compile_time_arg_val(named::BANDS);
+    constexpr uint32_t br = get_named_compile_time_arg_val(named::BAND_ROWS);
     static_assert(bands == 1 || !sparse_writes, "sparse writes keep whole tiles");
 
     static_assert(regime <= REGIME_OUTER);
@@ -94,11 +95,11 @@ void kernel_main() {
     const uint32_t end = g.core_first + g.core_num;
 
     // ---- I6 split pushes (gs_share.hpp): this core's shared slices to its NoC1 peers ----
-    constexpr bool gs_share = get_named_compile_time_arg_val("gs_share") != 0;
+    constexpr bool gs_share = get_named_compile_time_arg_val(named::GS_SHARE) != 0;
     if constexpr (gs_share) {
-        constexpr uint32_t gs_sem0 = get_named_compile_time_arg_val("gs_sem0");
-        constexpr uint32_t gs_landed0 = get_named_compile_time_arg_val("gs_landed0");
-        constexpr uint32_t stage_page_bytes = get_named_compile_time_arg_val("gs_stage_page_bytes");
+        constexpr uint32_t gs_sem0 = get_named_compile_time_arg_val(named::GS_SEM0);
+        constexpr uint32_t gs_landed0 = get_named_compile_time_arg_val(named::GS_LANDED0);
+        constexpr uint32_t stage_page_bytes = get_named_compile_time_arg_val(named::GS_STAGE_PAGE_BYTES);
         const uint32_t me = get_arg_val<uint32_t>(rt::GS_ME);
         const uint32_t stage_base = get_read_ptr(cb_stage);  // fresh CB: the slot ring's base
         for (uint32_t j = 0; j < ::aten_gather::GS_BLOCKS; ++j) {

@@ -22,7 +22,7 @@ from ttnn.operations.aten_group_norm import aten_group_norm_engine as E
 
 
 def torch_dtype(dtype):
-    """The torch dtype of a ttnn dtype (torch is imported where it is used: ttnn has no global torch import)."""
+    """The torch dtype of a ttnn dtype (torch is imported where it is used: ttnn imports no torch globally)."""
     import torch
 
     return {ttnn.bfloat16: torch.bfloat16, ttnn.float32: torch.float32}[dtype]

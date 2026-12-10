@@ -29,34 +29,62 @@ namespace pl = planner;
 
 namespace {
 
-// Knobs of the descriptor builder (aten_gather_program_descriptor.py) that only the factory reads.
+// Knobs of the descriptor builder (aten_gather_program_descriptor.py) that only the factory reads. The depths, batch
+// sizes and slot counts below are tuning choices (units and pipeline reason on each), not hardware facts.
 constexpr uint32_t kStagingPagesPerTile = (tt::constants::TILE_HEIGHT + pl::STAGING_ROWS - 1) / pl::STAGING_ROWS;
+// cb_staging pages: the row reads of two output tiles in flight per core, capped by the transaction-id ring (one id
+// per cb_ids page, per cb_staging page, and one for the reader's face-row moves).
 constexpr uint32_t kStagingDepth = std::min(2 * kStagingPagesPerTile, pl::NOC_MAX_TRANSACTION_ID - pl::IDS_DEPTH - 1);
+// Read mode (choice): ids of a tile row with > 16 valid rows as two 64-B face-row reads (1) instead of one span (0);
+// the ids pages share the DRAM banks that serve x's spans, and the read phase is bound by those banks.
 constexpr uint32_t kIdsSplitRead = 1;
 // column-resident realization
+// Batch (tiles per RISC): tiles whose ids are read / resolved per batch (the first batch under the column load).
 constexpr uint32_t kColIdsBatch = 16;
+// Buffering depth (output slots per RISC).
 constexpr uint32_t kColOutDepth = 3;
+// Chunk count: the root's column load in chunks, each multicast as soon as it lands.
 constexpr uint32_t kColMcChunks = 4;
 constexpr uint32_t kColMaxKeys = 1;  // one key per group
 // tile_gather
+// Buffering depth (cb_tiles pages, one staged source tile each): the reads of up to this many tiles are in flight per
+// core behind their own transaction ids while the writer writes earlier pages.
 constexpr uint32_t kTgDepth = 8;
 // col_select
+// Read-ahead (output tiles): tiles whose source reads are in flight while the reader copies the current one.
 constexpr uint32_t kCsReadAhead = 1;
+// Block size (distinct source tiles): a block of a core's output tiles of one tile row stages at most this many; a
+// source staged for an earlier tile of the block is not re-read (one output tile may need 32 distinct tiles).
 constexpr uint32_t kCsBlockSlots = 32;
+// Ring of x tiles (tiles): the tiles not yet copied span at most kCsReadAhead + 1 blocks, + one block a slower picker
+// may still read.
 constexpr uint32_t kCsXSlots = (kCsReadAhead + 2) * kCsBlockSlots;
+// Open-addressing table on the reader's stack (buckets): load <= 1/2.
 constexpr uint32_t kCsDedupBuckets = 2 * kCsBlockSlots;
+// Buffering depth (cb_out pages): the reader copies tile k + 1 while the writer writes tile k.
 constexpr uint32_t kCsOutDepth = 2;
+// One tile's plan page (cb_plan, bytes).
 constexpr uint32_t kCsPlanBytes = 128;
+// The stream-counter CBs' page (bytes): no data, their tiles_received registers are the counters.
 constexpr uint32_t kSyncCbBytes = 16;
 constexpr uint32_t kCsNumTrisc = 3;
 constexpr uint32_t kCsWriterPicks = 1;
+// Split points (cumulative, of a tile's 256 units): picker p copies units [cum[p - 1], cum[p]).
 constexpr std::array<uint32_t, 5> kCsPickCum{51, 102, 154, 205, 256};
 // gather (staged / direct)
+// Buffering depth (cb_idx pages): index tiles k + 1, k + 2 on the wire while tile k is picked (one id each).
 constexpr uint32_t kGaIdxDepth = 3;
+// Buffering depth (cb_out pages): the RISCs pick tile k + 1 while tile k's write drains.
 constexpr uint32_t kGaOutDepth = 2;
+// The writer picks too: staged, its pick_rows range [cum[0], cum[1]); direct, face column 1.
 constexpr uint32_t kGaWriterPicks = 1;
+// Batch (elements of a face row picked per batch, a divisor of 16): index loads issued back to back, then the
+// clamps and addresses, then the element loads, then the stores.
 constexpr uint32_t kGaPickBatch = 16;
+// Valid rows (<= 16) up to which an index tile is read as its two face-row runs instead of one span; 0 = always the
+// span (measured flat, so parked at 0).
 constexpr uint32_t kGaIdxFaceRowsMax = 0;
+// Scratch slots per RISC (gather direct): tile k + 1's reads in flight while tile k is picked.
 constexpr uint32_t kGaDirectSlots = 2;
 constexpr uint32_t kGaNumTriscDone = 3;
 const tt::tt_metal::CoreCoord kSharedRowRoot{0, 0};
@@ -445,6 +473,10 @@ ProgramDescriptor RowGatherColumnProgramFactory::create_descriptor(
     shared_args[rc::common::UNITS_PER_KEY] = g.units_per_key;
     shared_args[rc::common::MPK] = g.mpk;
     shared_args[rc::common::SEM_ID] = sem_col;
+    // one mc_row per multicast group, from MC_ROWS; each core of a group gets its row's slot
+    for (const auto& row : p.mc_rows) {
+        shared_args.insert(shared_args.end(), row.begin(), row.end());
+    }
     reader.emplace_common_runtime_args(fx_list(shared_args));
     writer.emplace_common_runtime_args(fx_list(shared_args));
 
@@ -453,12 +485,10 @@ ProgramDescriptor RowGatherColumnProgramFactory::create_descriptor(
         a[rc::rt::FIRST_UNIT] = c.work.first;
         a[rc::rt::NUM_UNITS] = c.work.count;
         a[rc::rt::SHARE_ROLE] = c.share_role;
-        a[rc::rt::MC_X0] = c.mc[0];
-        a[rc::rt::MC_Y0] = c.mc[1];
-        a[rc::rt::MC_X1] = c.mc[2];
-        a[rc::rt::MC_Y1] = c.mc[3];
-        a[rc::rt::MC_DESTS] = c.mc[4];
-        a[rc::rt::MC_LOOPBACK] = c.mc[5];
+        if (c.share_role != 0) {
+            TT_FATAL(c.mc_group < p.mc_rows.size(), "aten_gather: a group member without its multicast row");
+            a[rc::rt::MC_ROW] = rc::common::MC_ROWS + (c.mc_group * rc::mc_row::WORDS);
+        }
         // the BRISC takes local units [0, nb), the NCRISC [nb, n)
         a[rc::rt::MY_FIRST] = c.brisc_units;
         a[rc::rt::MY_N] = c.work.count - c.brisc_units;
