@@ -600,12 +600,37 @@ def closed(r, ranks=(0, 1)) -> None:
         ), f"rank {rank} did not close its mesh; it ended at {r.reached.get(rank)!r}\n{r.log[-3000:]}"
 
 
-def tore_down(r, ranks=(0, 1), reason: str = "SIGTERM") -> None:
+def tore_down(r, ranks=(0, 1), reason: str = "SIGTERM", code: int | None = None) -> None:
     """Check each rank's terminal diagnostic. Mesh cases check the close completion separately."""
     for rank in ranks:
         m = re.search(rf"\[rank {rank}\] teardown initiated: (.*?); exiting with code (\d+)", r.log)
         assert m, f"rank {rank} did not go through teardown; it ended at {r.reached.get(rank)!r}\n{r.log[-3000:]}"
         assert reason in m.group(1), f"rank {rank} tore down for {m.group(1)!r}, expected {reason!r}"
+        if code is not None:
+            assert int(m.group(2)) == code, f"rank {rank} exited with {m.group(2)}, expected {code}"
+
+
+def check_uncaught_peer_exit(cmd, *, survivors, reason, mesh_marker=None, operation="barrier") -> None:
+    """Kill rank 1 and check each survivor's failure separately from the job's original status."""
+    r = run_case(
+        "uncaught_peer_exit",
+        {"PROBE_SCENARIO": "sigkill", "PROBE_COLL": operation, "TT_LOGGER_LEVEL": "info", "TT_LOGGER_TYPES": "UMD"},
+        DEADLINE_END,
+        cmd=cmd,
+    )
+    ended(r)
+    tore_down(r, ranks=survivors, reason=reason, code=1)
+    for rank in survivors:
+        if operation == "barrier":
+            rc_contains(r, rank, "PeerExitError")
+        else:
+            rank_saw(r, rank, "coll_sleep:")
+        if mesh_marker is not None:
+            rank_saw(r, rank, mesh_marker)
+    if mesh_marker is not None:
+        assert r.log.count("Cluster destructor completed.") == len(survivors), r.log[-4000:]
+    assert r.exit == 137 and "origin=rank 1 on " in r.log, r.log[-4000:]
+    clean(r)
 
 
 def stopped_by(r, rank: int, reason: str, code: int) -> None:

@@ -44,7 +44,7 @@ def inject_after_open() -> None:
     time.sleep(DELAY_MS / 1000.0)
     mark(f"victim acting: {SCENARIO} at after_open")
     if SCENARIO == "raise":
-        raise RuntimeError("injected failure at after_open")  # the Python exception path: unwinds, atexit runs
+        raise RuntimeError("injected failure\nat after_open\nbacktrace: test frame")
     if SCENARIO == "exit_nofinalize":
         os._exit(1)
     if SCENARIO == "sigkill":
@@ -252,6 +252,7 @@ from sanity_common import (  # noqa: E402
     THREE_RANK_BINDING,
     _session_dirs,
     _singleton,
+    check_uncaught_peer_exit,
     clean,
     closed,
     ended,
@@ -811,31 +812,31 @@ def test_raise_after_open():
     waiting on rank 0. tt-run returns 1 naming rank 1 and the exception."""
     r = run_mesh_case("raise_after_open", {"PROBE_SCENARIO": "raise"}, DEADLINE_END)
     ended(r)
-    stopped_by(r, 1, "Python exception RuntimeError: injected failure at after_open", 1)
+    reason = "Python exception RuntimeError: injected failure at after_open"
+    stopped_by(r, 1, reason, 1)
+    assert f"[rank 1] {reason} (on " in r.log, r.log[-3000:]
     tore_down(r, ranks=(0,))
     tore_down(r, ranks=(1,), reason="Python exception")
     clean(r)
 
 
-def test_uncaught_peer_exit_closes_mesh():
-    """Rank 1 dies; rank 0 unwinds through its mesh finally and leaves through normal runtime cleanup."""
-    r = run_case(
-        "py_uncaught_peer_mesh",
-        {
-            "PROBE_SCENARIO": "sigkill",
-            "PROBE_COLL": "barrier",
-            "PROBE_ON_ERROR": "exit",
-            "TT_LOGGER_LEVEL": "info",
-            "TT_LOGGER_TYPES": "UMD",
-        },
-        DEADLINE_END,
-        cmd=ttrun_cmd(rank_program=[PYTHON, __file__, "--mesh"], ttrun_extra=("--on-peer-exit", "notify")),
+@pytest.mark.parametrize("operation", ["barrier", "sleep"], ids=["in_mpi", "outside_mpi"])
+def test_uncaught_peer_exit_closes_mesh(operation):
+    check_uncaught_peer_exit(
+        ttrun_cmd(rank_program=[PYTHON, __file__, "--mesh"], ttrun_extra=("--on-peer-exit", "notify")),
+        survivors=(0,),
+        reason="Python exception PeerExitError",
+        mesh_marker="native_mesh_close_returned",
+        operation=operation,
     )
-    ended(r)
-    rank_saw(r, 0, "native_mesh_close_returned")
-    tore_down(r, ranks=(0,), reason="Python exception PeerExitError")
-    assert r.exit == 137 and "Cluster destructor completed." in r.log, r.log[-4000:]
-    clean(r)
+
+
+def test_uncaught_peer_exit_on_both_survivors():
+    check_uncaught_peer_exit(
+        context_cmd(binding=THREE_RANK_BINDING, mapping=None, ttrun_extra=("--on-peer-exit", "notify")),
+        survivors=(0, 2),
+        reason="Python exception PeerExitError",
+    )
 
 
 def test_sigint_one_rank():
@@ -852,8 +853,8 @@ def test_sigint_one_rank():
         rank_saw(r, rank, "native_mesh_close_returned")
     # Each rank owns one cluster. Its destructor finishes after mesh close, during runtime shutdown.
     assert r.log.count("Cluster destructor completed.") == 2, r.log[-4000:]
-    tore_down(r, ranks=(0,))
-    tore_down(r, ranks=(1,), reason="Python exception")
+    tore_down(r, ranks=(0,), code=143)
+    tore_down(r, ranks=(1,), reason="Python exception", code=130)
     clean(r)
 
 

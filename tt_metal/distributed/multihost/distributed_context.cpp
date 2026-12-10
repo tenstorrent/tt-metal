@@ -74,13 +74,12 @@ void rank_process::set_world_rank(Rank rank) { world_rank_for_teardown.store(*ra
 
 void rank_process::teardown(ExitMode mode) {
     static std::once_flag teardown_once;
-    const auto failure = job_stop::rank_failure();
-    const int code = failure ? failure->code : 128 + SIGTERM;
+    const auto [code, reason] = job_stop::teardown_outcome();
     std::call_once(teardown_once, [&] {
         const int rank = world_rank_for_teardown.load();
         const auto rank_label = rank < 0 ? std::string("initializing") : std::to_string(rank);
-        const auto line = "[rank " + rank_label + "] teardown initiated: " + (failure ? failure->reason : "SIGTERM") +
-                          "; exiting with code " + std::to_string(code) + "\n";
+        const auto line = "[rank " + rank_label + "] teardown initiated: " + reason + "; exiting with code " +
+                          std::to_string(code) + "\n";
         // MPI and stdio can be busy on another thread.
         (void)!::write(STDERR_FILENO, line.data(), line.size());
     });

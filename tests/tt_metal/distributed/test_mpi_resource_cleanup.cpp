@@ -445,6 +445,16 @@ TEST(MpiResourceCleanupChild, MpiWorldOfTwo) {
     mark_child_ran(*scratch, *world->rank());
 }
 
+// Application code can inspect a peer exit through the public context header alone.
+TEST(DistributedContextException, PeerExitPublicInterface) {
+    const multihost::PeerExitError error(multihost::Rank{2}, 1, 137, "rank 1 exited");
+    const multihost::DistributedException& failure = error;
+    EXPECT_EQ(*failure.rank(), 2);
+    EXPECT_EQ(error.peer_rank(), 1);
+    EXPECT_EQ(failure.error_code(), 137);
+    EXPECT_STREQ(failure.what(), "rank 1 exited");
+}
+
 // Run these checks on the ranks themselves. The parent checks the job exit and MPI leftovers.
 class DistributedContextWait : public ::testing::Test {
 protected:

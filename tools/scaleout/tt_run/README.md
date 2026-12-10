@@ -48,9 +48,10 @@ STOP returns `false`. Calling `fail()` alone does not exit the process.
 
 ## Read peer exits
 
-In `tt-run --on-peer-exit notify` mode, an MPI wait involving the departed peer can throw
-`tt::tt_metal::distributed::multihost::PeerExitError`. Under ULFM the surviving ranks can collectively call
-`revoke_and_shrink()` and continue using the recovered communicator. The default `stop` mode stops the job.
+For the application-level C++ and Python APIs, see
+[handling a peer exit in a workload](../../../tt_metal/distributed/multihost/README.md#handling-a-peer-exit-in-a-workload).
+The public C++ distributed-context header exposes the exception. The private rank-control API below
+gives in-tree consumers access to the underlying notifications.
 
 Use `rc::peer_exits()` for a snapshot of all recorded peer exits. For repeated polling, keep a cursor:
 
