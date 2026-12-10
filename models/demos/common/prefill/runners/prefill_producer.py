@@ -134,9 +134,9 @@ def _parse_media(spec: str) -> list:
 
 def _load_env_config(check_budget: bool = True) -> None:
     global SP_FACTOR, CHUNK_SIZE, MAX_SEQ_LEN, NUM_LAYERS, ADAPTER, NUM_ACK_LAYERS, MTP_LEVELS
-    global MTP_DECODE_LEVELS, FORWARD_CHUNKS, H2D_METADATA_SIZE_BYTES, MEDIA_MAX_REFS, MEDIA
+    global MTP_DECODE_LEVELS, FORWARD_CHUNKS, H2D_METADATA_SIZE_BYTES, MEDIA_MAX_REFS, MEDIA, PASS_SCHEDULE
     # The host payload is one row per SP chip, in SP order, whichever mesh axis SP runs on; the
-    # runner's H2D mapper (PREFILL_SP_AXIS) places the rows, so the producer needs only the factor.
+    # runner's H2D mapper places the rows, so the producer needs only the factor.
     SP_FACTOR = int(os.environ.get("PREFILL_SP", 8))
     CHUNK_SIZE = prefill_chunk_tokens()
     # Tokens per forward, a multiple of the chunk size; must match the runner's.
@@ -168,7 +168,10 @@ def _load_env_config(check_budget: bool = True) -> None:
     # Default from the adapter's own depth (see prefill_runner.py's MODEL_CFG.NUM_LAYERS
     # pattern) rather than a literal -- a hardcoded default silently under-covers any model
     # deeper than that literal when a manifest omits PREFILL_NUM_LAYERS.
-    NUM_LAYERS = int(os.environ.get("PREFILL_NUM_LAYERS", ADAPTER.model_config.NUM_LAYERS))
+    # A looped model (GLM-5.4) counts layer PASSES, as the runner does (prefill_runner.MODEL_POSITIONS).
+    PASS_SCHEDULE = ADAPTER.pipeline_schedule()
+    model_depth = len(PASS_SCHEDULE) if PASS_SCHEDULE is not None else ADAPTER.model_config.NUM_LAYERS
+    NUM_LAYERS = int(os.environ.get("PREFILL_NUM_LAYERS", model_depth))
     NUM_ACK_LAYERS = NUM_LAYERS
 
 
@@ -439,8 +442,10 @@ def _completion_layers_per_chunk(kv_table) -> int:
 
 
 def _completion_layer_bound(chunk_layers: int) -> int:
-    """Global ack-layer axis per chunk: the model's layers plus the rows acked past them (MTP, DFlash)."""
-    return NUM_LAYERS + (chunk_layers - NUM_ACK_LAYERS)
+    """Global ack-layer axis per chunk: the model's layers plus the rows acked past them (MTP, DFlash). A looped
+    model's later passes ack under ids past its layers (pass_schedule.loop_ack_id), which the axis also covers."""
+    bound = NUM_LAYERS + (chunk_layers - NUM_ACK_LAYERS)
+    return bound if PASS_SCHEDULE is None else max(bound, PASS_SCHEDULE.ack_id_bound)
 
 
 def _decode_bfp8_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
@@ -559,6 +564,9 @@ class ProducerConfig:
     seed: int
     verify: bool
     pcc_threshold: float
+    # A single producer without verification (a perf-only leg) still drains every rank's layer acks, which time its
+    # chunks (CHUNK_RETIRE lines), and fails unless one ack per layer per chunk arrived.
+    drain_acks: bool = False
     interleave: str = "random"
     slot_lengths: dict = None
     multi_turn_prob: float = 0.0
@@ -595,6 +603,7 @@ def _config_from_env() -> ProducerConfig:
         mid_chunk_end_prob=float(os.environ.get("PREFILL_PRODUCER_MID_END_PROB", "0.0")),
         seed=int(os.environ.get("PREFILL_PRODUCER_SEED", "1234")),
         verify=os.environ.get("PREFILL_PRODUCER_CHECK_PCC", "0") == "1",
+        drain_acks=os.environ.get("PREFILL_PRODUCER_DRAIN_ACKS", "0") == "1",
         pcc_threshold=float(os.environ.get("PREFILL_STANDALONE_CHUNKED_PCC", "0.93")),
         interleave=interleave,
         multi_turn_prob=float(os.environ.get("PREFILL_PRODUCER_MULTI_TURN_PROB", "0.0")),
@@ -869,6 +878,8 @@ def _read_slot_kv_and_check_pcc(
         return _read_slot_kv_and_check_pcc_llama(table, device_map, slot_id, real_len, trace_dir)
     if ADAPTER.name == "gpt_oss_d_p":
         return _read_slot_kv_and_check_pcc_gpt_oss(table, device_map, slot_id, real_len, trace_dir, num_ranks)
+    if hasattr(ADAPTER, "read_slot_kv_and_check_pcc"):
+        return ADAPTER.read_slot_kv_and_check_pcc(table, device_map, slot_id, real_len, trace_dir)
     return _read_slot_kv_and_check_pcc_mla(table, device_map, slot_id, real_len, trace_dir)
 
 
@@ -2003,7 +2014,8 @@ def main() -> None:
     logger.info(
         f"[producer] service_id={service_id!r} users={cfg.num_users} chunks=[{cfg.chunks_min},{cfg.chunks_max}] "
         f"max_requests={cfg.max_requests} duration={cfg.duration_s}s p_gap={cfg.p_gap} p_burst={cfg.p_burst} "
-        f"mid_end={cfg.mid_chunk_end_prob} interleave={cfg.interleave} verify={cfg.verify} seed={cfg.seed}"
+        f"mid_end={cfg.mid_chunk_end_prob} interleave={cfg.interleave} verify={cfg.verify} drain_acks={cfg.drain_acks} "
+        f"seed={cfg.seed}"
     )
 
     service = ttnn.H2DStreamService.connect(service_id, timeout_ms=timeout_s * 1000)
@@ -2012,16 +2024,18 @@ def main() -> None:
 
     kv_table = _read_kv_chunk_table(timeout_s) if cfg.verify else None
 
-    # Without verification the completions are left to whatever consumer owns the channel.
-    completion_channel = connect_layer_completion_channel(timeout_s) if cfg.verify else None
-    if cfg.verify and completion_channel is None:
+    # Without verification or PREFILL_PRODUCER_DRAIN_ACKS the completions are left to whatever consumer owns the
+    # channel.
+    consume_acks = cfg.verify or cfg.drain_acks
+    completion_channel = connect_layer_completion_channel(timeout_s) if consume_acks else None
+    if consume_acks and completion_channel is None:
         logger.error(
-            "[producer] CHECK_PCC=1 but LayerAck channel missing — UMD read would race the runner's "
-            "prefill (H2D push return ≠ layers done). The master rank always owns this channel, so "
-            "either the runner is not up yet or it died before wiring acks."
+            "[producer] CHECK_PCC=1 or DRAIN_ACKS=1 but LayerAck channel missing — the UMD read would race the "
+            "runner's prefill (H2D push return ≠ layers done), and no chunk can be timed. The master rank always owns "
+            "this channel, so either the runner is not up yet or it died before wiring acks."
         )
         sys.exit(1)
-    if not cfg.verify:
+    if not consume_acks:
         logger.info(
             "[producer] CHECK_PCC off — skipping the KV table read and not consuming the completion "
             "channel (pure token feeder; the real consumer owns it). Some consumer must be attached, or "
@@ -2109,7 +2123,9 @@ def main() -> None:
     elif cfg.verify:
         logger.error("[producer] PREFILL_PRODUCER_CHECK_PCC=1 but no KV chunk table available; skipping PCC.")
         verify_ok = False
-    if cfg.verify and ADAPTER.verify_layer_completions and received_completions != expected_completions:
+    if (cfg.drain_acks or (cfg.verify and ADAPTER.verify_layer_completions)) and (
+        received_completions != expected_completions
+    ):
         logger.error(f"[producer] layer completions: received {received_completions}/{expected_completions}")
         verify_ok = False
 
@@ -2129,7 +2145,7 @@ def main() -> None:
     else:
         logger.info("[producer] exiting (the runner keeps its sync-op loop running).")
 
-    if cfg.verify and not verify_ok:
+    if not verify_ok:
         sys.exit(1)
 
 
