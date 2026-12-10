@@ -52,6 +52,9 @@ namespace abi = tt::tt_fabric::host_rdma::service_abi;
 // - 2 deferred read check: the same for reads; send checks it only before polling the newest read.
 // - 4 lean header: the request's NoC addresses converted once per request; per packet only the command type, the
 //   NoC address and the size (the fields to_noc_unicast_write / to_noc_fused_unicast_write_atomic_inc write).
+// - 16 changed-fields header (implies 4's per-request conversion): each staging slot keeps a local copy of the
+//   command fields it holds and writes only those that differ; the NoC address is written every packet, as a real
+//   migration's changes (the benchmark posts the same request again, which would otherwise skip it).
 // - 8 non-blocking send (implies 1): a router write is issued only when the write command buffer is free; while the
 //   previous 8 KB streams out the loop goes on with retires, headers and reads instead of waiting for the buffer.
 #ifndef TEST_SERVICE_OPT
@@ -82,7 +85,8 @@ constexpr bool PROFILE = TEST_SERVICE_PROFILE != 0;
 constexpr bool NONBLOCKING_SEND = (TEST_SERVICE_OPT & 8) != 0;
 constexpr bool DEFER_WRITE_CHECK = (TEST_SERVICE_OPT & 1) != 0 || NONBLOCKING_SEND;
 constexpr bool DEFER_READ_CHECK = (TEST_SERVICE_OPT & 2) != 0;
-constexpr bool LEAN_HEADER = (TEST_SERVICE_OPT & 4) != 0;
+constexpr bool CHANGED_FIELDS_HEADER = (TEST_SERVICE_OPT & 16) != 0;
+constexpr bool LEAN_HEADER = (TEST_SERVICE_OPT & 4) != 0 || CHANGED_FIELDS_HEADER;
 
 constexpr uint32_t HEADER_BYTES = sizeof(PACKET_HEADER_TYPE);
 static_assert(HEADER_BYTES % abi::NOC_ALIGNMENT == 0);
@@ -314,6 +318,18 @@ FORCE_INLINE void set_route(volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr, const ab
 }
 
 // The header of the packet in staging slot `index`: the route only when it differs from the slot's last one.
+// Changed-fields header: what each staging slot's header holds (besides its route and NoC address).
+struct HeaderCopy {
+    bool valid;
+    bool fused_valid;
+    uint8_t send_type;
+    uint16_t payload;
+    uint64_t semaphore_noc;
+    uint32_t val;
+    bool flush;
+};
+HeaderCopy header_copy[abi::WINDOW];
+
 // A NoC address as the receiving router uses it (what the header's to_noc_* setters store).
 FORCE_INLINE uint64_t edm_noc_addr(uint32_t x, uint32_t y, uint32_t addr) {
     const auto components = get_noc_address_components(get_noc_addr(x, y, addr));
@@ -333,6 +349,39 @@ FORCE_INLINE void form_header(uint32_t index, const ChannelState& s, uint32_t pa
         slot_route[index] = s.key;
         slot_route_valid[index] = true;
         route_writes++;
+    }
+    if constexpr (CHANGED_FIELDS_HEADER) {
+        const bool fused = last && s.req.completion_inc != 0;
+        const uint8_t send_type =
+            fused ? tt::tt_fabric::NOC_FUSED_UNICAST_ATOMIC_INC : tt::tt_fabric::NOC_UNICAST_WRITE;
+        HeaderCopy& h = header_copy[index];
+        // Both command layouts start with the write's NoC address.
+        hdr->command_fields.unicast_write.noc_address = s.dst_noc_base + s.bytes_packetized;
+        if (!h.valid || h.send_type != send_type) {
+            hdr->noc_send_type = static_cast<tt::tt_fabric::NocSendType>(send_type);
+            h.send_type = send_type;
+        }
+        if (!h.valid || h.payload != payload) {
+            hdr->payload_size_bytes = payload;
+            h.payload = static_cast<uint16_t>(payload);
+        }
+        if (fused) {
+            if (!h.fused_valid || h.semaphore_noc != s.completion_noc) {
+                hdr->command_fields.unicast_seminc_fused.semaphore_noc_address = s.completion_noc;
+                h.semaphore_noc = s.completion_noc;
+            }
+            if (!h.fused_valid || h.val != s.req.completion_inc) {
+                hdr->command_fields.unicast_seminc_fused.val = s.req.completion_inc;
+                h.val = s.req.completion_inc;
+            }
+            if (!h.fused_valid || h.flush != s.flush) {
+                hdr->command_fields.unicast_seminc_fused.flush = s.flush;
+                h.flush = s.flush;
+            }
+            h.fused_valid = true;
+        }
+        h.valid = true;
+        return;
     }
     if constexpr (LEAN_HEADER) {
         const uint64_t dst = s.dst_noc_base + s.bytes_packetized;
@@ -668,6 +717,8 @@ void kernel_main() {
     }
     for (uint32_t i = 0; i < abi::WINDOW; i++) {
         slot_route_valid[i] = false;
+        header_copy[i].valid = false;
+        header_copy[i].fused_valid = false;
     }
 #ifdef COMPILE_FOR_DRISC
     // The control plane gives every Tensix core this chip's routing table, and a DRAM core none.
