@@ -723,7 +723,10 @@ class MetaliumPolicyTests(RepoTestCase):
         kernel = "ttnn/cpp/ttnn/operations/foo/device/kernels/compute/k.cpp"
         self.repo.commit("base", "2026-01-01", {kernel: "void MAIN { }\n"})
         target = self.repo.commit("kernel", "2026-01-02", {kernel: "void MAIN { if constexpr (A or) { } }\n"})
-        report = self.check(target_commit=target)
+        skipped = self.check(target_commit=target)
+        self.assertIsNotNone(skipped.skipped)
+        self.assertEqual(self.rules(skipped), [])
+        report = self.check(target_commit=target, always_run=True)
         self.assertEqual(self.rules(report), [])
         self.assertEqual(report.stats["parsed_target_files"], 0)
 

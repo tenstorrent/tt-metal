@@ -35,8 +35,9 @@ import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
+from enum import Enum, IntEnum
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Protocol
 
 import tree_sitter_cpp
 import tree_sitter_python
@@ -44,6 +45,243 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
 from tree_sitter import Language as TreeSitterLanguage
 from tree_sitter import Node, Parser
+
+
+class _StrEnum(str, Enum):
+    """String enumeration that formats as its value."""
+
+    def __str__(self) -> str:
+        """Return the string value of this member."""
+        return self.value
+
+
+class ParameterKind(_StrEnum):
+    """Parameter passing kind for Python and C++ callables."""
+
+    POSITIONAL_ONLY = "positional_only"
+    POSITIONAL_OR_KEYWORD = "positional_or_keyword"
+    VAR_POSITIONAL = "var_positional"
+    KEYWORD_ONLY = "keyword_only"
+    VAR_KEYWORD = "var_keyword"
+    CPP = "cpp"
+
+
+class SignalKind(_StrEnum):
+    """Kind of recognized deprecation marker."""
+
+    CPP_ATTRIBUTE = "cpp_attribute"
+    PYTHON_HELPER = "python_helper"
+    CPP_HELPER = "cpp_helper"
+    WARNINGS_WARN = "warnings_warn"
+    PYERR_WARNEX = "pyerr_warnex"
+    LOG_MESSAGE = "log_message"
+    DOCSTRING_NOTE = "docstring_note"
+    DOCSTRING_TEXT = "docstring_text"
+
+
+class DeclKind(_StrEnum):
+    """Kind of extracted language declaration."""
+
+    FUNCTION = "function"
+    METHOD = "method"
+    CONSTRUCTOR = "constructor"
+    DESTRUCTOR = "destructor"
+    OPERATOR = "operator"
+    CLASS = "class"
+    STRUCT = "struct"
+    UNION = "union"
+    ENUM = "enum"
+    ENUMERATOR = "enumerator"
+    FIELD = "field"
+    VARIABLE = "variable"
+    ALIAS = "alias"
+    CONCEPT = "concept"
+    EXPLICIT_INSTANTIATION = "explicit_instantiation"
+
+
+class SourceLanguage(_StrEnum):
+    """Source language of a declaration record."""
+
+    CPP = "cpp"
+    PYTHON = "python"
+    BINDING = "binding"
+
+
+class Access(_StrEnum):
+    """C++ member access specifier."""
+
+    PUBLIC = "public"
+    PROTECTED = "protected"
+    PRIVATE = "private"
+
+
+class TemplateKind(_StrEnum):
+    """C++ template classification of a declaration."""
+
+    PRIMARY = "primary"
+    SPECIALIZATION = "specialization"
+    EXPLICIT_INSTANTIATION = "explicit_instantiation"
+
+
+class ParseIssueKind(_StrEnum):
+    """Kind of tree-sitter syntax issue."""
+
+    ERROR = "error"
+    MISSING = "missing"
+    UNSUPPORTED = "unsupported"
+
+
+class FileLanguage(_StrEnum):
+    """Detected language category of a parsed file."""
+
+    CPP = "cpp"
+    PYTHON = "python"
+    OTHER = "other"
+
+
+class SnapshotOrigin(_StrEnum):
+    """Source type of a comparison snapshot."""
+
+    INDEX = "index"
+    COMMIT = "commit"
+    WORKTREE = "worktree"
+    EMPTY = "empty"
+
+
+class Surface(_StrEnum):
+    """Public API surface monitored by the checker."""
+
+    METALIUM = "metalium"
+    TTNN_PYTHON = "ttnn_python"
+    TTNN_CPP = "ttnn_cpp"
+
+
+class Tier(_StrEnum):
+    """Stability tier assigned to a public API symbol."""
+
+    STABLE = "stable"
+    LEGACY = "legacy"
+    EXPERIMENTAL = "experimental"
+    INTERNAL = "internal"
+    PUBLIC = "public"
+
+
+class Confidence(_StrEnum):
+    """Resolution confidence for a public API symbol."""
+
+    EXPORT = "export"
+    MODULE = "module"
+    BINDING = "binding"
+    DECLARED = "declared"
+
+
+class ChangeStatus(_StrEnum):
+    """Change classification of a public symbol across endpoints."""
+
+    REMOVED = "removed"
+    CHANGED = "changed"
+    ADDED = "added"
+
+
+class HistoryEventKind(_StrEnum):
+    """Kind of recorded symbol history transition."""
+
+    INTRODUCED = "introduced"
+    DEPRECATED = "deprecated"
+    WARNING_STARTED = "warning_started"
+    REMOVED = "removed"
+
+
+class HistoryStatus(_StrEnum):
+    """Outcome of a deprecation history search."""
+
+    FOUND = "found"
+    NOT_ON_MAINLINE = "not_on_mainline"
+    UNAVAILABLE = "unavailable"
+
+
+class EvidenceKind(_StrEnum):
+    """Kind of external date evidence requested."""
+
+    PR_MERGE = "pr_merge"
+    FIRST_RELEASE = "first_release"
+    RELEASE_UPLOAD = "release_upload"
+
+
+class EvidenceStatus(_StrEnum):
+    """Verification status returned by an evidence provider."""
+
+    VERIFIED = "verified"
+    UNAVAILABLE = "unavailable"
+    AMBIGUOUS = "ambiguous"
+
+
+class MainlineStatus(_StrEnum):
+    """Resolution state of the mainline reference."""
+
+    TARGET = "target"
+    RESOLVED = "resolved"
+    UNAVAILABLE = "unavailable"
+
+
+class Outcome(_StrEnum):
+    """Severity outcome of a diagnostic finding."""
+
+    BLOCKING = "blocking"
+    UNVERIFIED = "unverified"
+
+
+class OutputFormat(_StrEnum):
+    """Standard output format for checker reports."""
+
+    TEXT = "text"
+    JSON = "json"
+
+
+class EvidenceVersion(IntEnum):
+    """Supported schema version for offline evidence files."""
+
+    V1 = 1
+
+
+class Rule(_StrEnum):
+    """Diagnostic rule identifiers enforced by the checker."""
+
+    METAL_REMOVAL_WITHOUT_DEPRECATION = "metal.removal-without-deprecation"
+    METAL_BREAKING_SIGNATURE_CHANGE = "metal.breaking-signature-change"
+    METAL_SIGNATURE_CHANGE = "metal.signature-change"
+    METAL_SPECIALIZATION_CHANGE = "metal.specialization-change"
+    METAL_TIER_CHANGE = "metal.tier-change"
+    METAL_REMOVAL_WINDOW = "metal.removal-window"
+    METAL_DEPRECATION_MESSAGE = "metal.deprecation-message"
+    TTNN_REMOVAL_WITHOUT_DEPRECATION = "ttnn.removal-without-deprecation"
+    TTNN_ARGUMENT_REMOVED = "ttnn.argument-removed"
+    TTNN_SIGNATURE_CHANGE = "ttnn.signature-change"
+    TTNN_REMOVAL_UNRESOLVED_EXPORT = "ttnn.removal-unresolved-export"
+    TTNN_REMOVAL_LEGACY_DEPRECATION = "ttnn.removal-legacy-deprecation"
+    TTNN_REMOVAL_WINDOW = "ttnn.removal-window"
+    TTNN_HAND_WRITTEN_WARNING = "ttnn.hand-written-warning"
+    TTNN_PYERR_WARNING = "ttnn.pyerr-warning"
+    TTNN_LOG_DEPRECATION = "ttnn.log-deprecation"
+    TTNN_HELPER_ARGUMENTS = "ttnn.helper-arguments"
+    TTNN_HELPER_ORDER = "ttnn.helper-order"
+    TTNN_HELPER_EXCEPTION = "ttnn.helper-exception"
+    TTNN_HELPER_OUTSIDE_BINDING = "ttnn.helper-outside-binding"
+    TTNN_DEPRECATION_WARNING_SUPPRESSION = "ttnn.deprecation-warning-suppression"
+    TTNN_DOCSTRING_NOTE = "ttnn.docstring-note"
+    TTNN_DOCSTRING_VERSION = "ttnn.docstring-version"
+    TTNN_MANIFEST_ENTRY = "ttnn.manifest-entry"
+    TTNN_MANIFEST_FIELDS = "ttnn.manifest-fields"
+    TTNN_MANIFEST_NOT_REMOVED = "ttnn.manifest-not-removed"
+    TTNN_PYTEST_INI_FUTURE_WARNING = "ttnn.pytest-ini-future-warning"
+    CHECK_PARSE_INCOMPLETE = "check.parse-incomplete"
+
+
+class _BindingOwner(_StrEnum):
+    """Sentinel owner kind for module-level nanobind registrations."""
+
+    MODULE = "module"
+
 
 CHECKER_VERSION = "1.1.0"
 
@@ -55,14 +293,22 @@ PYTEST_INI = "pytest.ini"
 PYTHON_HELPER_PATH = "ttnn/ttnn/_deprecation.py"
 CPP_SUFFIXES = (".h", ".hpp", ".hh", ".hxx", ".inl", ".cpp", ".cc", ".cxx")
 HEADER_SUFFIXES = (".h", ".hpp", ".hh", ".hxx", ".inl")
-VENDORED_ROOTS = ("tt_metal/third_party/", "tt_metal/tt-llk/")
 FOUR_WEEKS = dt.timedelta(weeks=4)
 # Bounds the blame walk that looks for the start of an uninterrupted deprecation.
 MAX_HISTORY_STEPS = 25
 # Supporting files added to resolve moves and exports; larger expansions are reported as unverified.
 MAX_SUPPORT_FILES = 300
 MANIFEST_FIELDS = {"id", "description", "files", "introduced_by_pr", "deprecated_in", "grace", "owners"}
-PYTHON_WARNING_SIGNALS = frozenset({"python_helper", "cpp_helper", "warnings_warn", "pyerr_warnex"})
+PYTHON_WARNING_SIGNALS = frozenset(
+    {SignalKind.PYTHON_HELPER, SignalKind.CPP_HELPER, SignalKind.WARNINGS_WARN, SignalKind.PYERR_WARNEX}
+)
+# Documentation-only deprecations: users never received a warning from them.
+DOCUMENTATION_SIGNALS = frozenset({SignalKind.DOCSTRING_NOTE, SignalKind.DOCSTRING_TEXT, SignalKind.LOG_MESSAGE})
+STABLE_METALIUM_TIERS = frozenset({Tier.STABLE, Tier.LEGACY})
+UNSTABLE_TIERS = frozenset({Tier.INTERNAL, Tier.EXPERIMENTAL})
+CHECKED_REMOVAL_TIERS = frozenset({Tier.STABLE, Tier.LEGACY, Tier.PUBLIC})
+CALLABLE_KINDS = frozenset({DeclKind.FUNCTION, DeclKind.METHOD, DeclKind.CONSTRUCTOR, DeclKind.OPERATOR})
+TYPE_SCOPE_KINDS = frozenset({DeclKind.CLASS, DeclKind.STRUCT, DeclKind.UNION, DeclKind.ENUM})
 DEPRECATION_CATEGORIES = frozenset({"FutureWarning", "DeprecationWarning", "PendingDeprecationWarning"})
 EMPTY_TREE_SHA1 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 # Specifier of a synthesized declaration for a re-export whose target was not parsed or not found.
@@ -74,35 +320,35 @@ CPP_LANGUAGE = TreeSitterLanguage(tree_sitter_cpp.language())
 PYTHON_LANGUAGE = TreeSitterLanguage(tree_sitter_python.language())
 
 # Human-readable statement of each rule, keyed by the diagnostic `rule` field.
-RULES = {
-    "metal.removal-without-deprecation": "A stable or legacy Metalium symbol is removed without a prior deprecation.",
-    "metal.breaking-signature-change": "No remaining overload of a stable Metalium function accepts the old call arity.",
-    "metal.signature-change": "A stable Metalium overload changed; source and ABI compatibility are unverified.",
-    "metal.specialization-change": "A specialization or constrained-template identity changed; semantics are unverified.",
-    "metal.tier-change": "A stable Metalium symbol moved to a less stable tier.",
-    "metal.removal-window": "A deprecated Metalium symbol is removed before its removal window opens.",
-    "metal.deprecation-message": "A new [[deprecated]] message lacks a removal notice or migration instruction.",
-    "ttnn.removal-without-deprecation": "A public TTNN Python name is removed without a prior deprecation.",
-    "ttnn.argument-removed": "A keyword-capable argument of a public TTNN Python function is removed without deprecation.",
-    "ttnn.signature-change": "A public TTNN Python signature changed in a way the policy may not allow.",
-    "ttnn.removal-unresolved-export": "A TTNN Python name is removed whose public export cannot be resolved statically.",
-    "ttnn.removal-legacy-deprecation": "A TTNN interface deprecated only by a docstring or log message is removed.",
-    "ttnn.removal-window": "A deprecated TTNN interface is removed before its removal window opens.",
-    "ttnn.hand-written-warning": "A new deprecation uses warnings.warn instead of the shared helper.",
-    "ttnn.pyerr-warning": "A new deprecation uses PyErr_WarnEx instead of the shared helper.",
-    "ttnn.log-deprecation": "A new deprecation is signalled only by a log message.",
-    "ttnn.helper-arguments": "A new warn_deprecated call breaks the helper's argument contract.",
-    "ttnn.helper-order": "A new warn_deprecated call may run after work for the deprecated path.",
-    "ttnn.helper-exception": "A new warn_deprecated call is inside a try block that may swallow its exception.",
-    "ttnn.helper-outside-binding": "The C++ warn_deprecated wrapper is called outside binding code.",
-    "ttnn.deprecation-warning-suppression": "Binding code adds a -Wdeprecated-declarations suppression.",
-    "ttnn.docstring-note": "A new deprecation lacks a Sphinx `.. deprecated::` note.",
-    "ttnn.docstring-version": "A new `.. deprecated::` note names a version older than the latest -dev tag.",
-    "ttnn.manifest-entry": "A new TTNN deprecation has no .github/deprecations.json entry.",
-    "ttnn.manifest-fields": "A new or changed manifest entry breaks the manifest contract.",
-    "ttnn.manifest-not-removed": "A removed deprecated interface still has its manifest entry.",
-    "ttnn.pytest-ini-future-warning": "pytest.ini turns FutureWarning into an error.",
-    "check.parse-incomplete": "A changed API file has syntax tree-sitter cannot parse; removals in it are unverified.",
+RULES: dict[Rule, str] = {
+    Rule.METAL_REMOVAL_WITHOUT_DEPRECATION: "A stable or legacy Metalium symbol is removed without a prior deprecation.",
+    Rule.METAL_BREAKING_SIGNATURE_CHANGE: "No remaining overload of a stable Metalium function accepts the old call arity.",
+    Rule.METAL_SIGNATURE_CHANGE: "A stable Metalium overload changed; source and ABI compatibility are unverified.",
+    Rule.METAL_SPECIALIZATION_CHANGE: "A specialization or constrained-template identity changed; semantics are unverified.",
+    Rule.METAL_TIER_CHANGE: "A stable Metalium symbol moved to a less stable tier.",
+    Rule.METAL_REMOVAL_WINDOW: "A deprecated Metalium symbol is removed before its removal window opens.",
+    Rule.METAL_DEPRECATION_MESSAGE: "A new [[deprecated]] message lacks a removal notice or migration instruction.",
+    Rule.TTNN_REMOVAL_WITHOUT_DEPRECATION: "A public TTNN Python name is removed without a prior deprecation.",
+    Rule.TTNN_ARGUMENT_REMOVED: "A keyword-capable argument of a public TTNN Python function is removed without deprecation.",
+    Rule.TTNN_SIGNATURE_CHANGE: "A public TTNN Python signature changed in a way the policy may not allow.",
+    Rule.TTNN_REMOVAL_UNRESOLVED_EXPORT: "A TTNN Python name is removed whose public export cannot be resolved statically.",
+    Rule.TTNN_REMOVAL_LEGACY_DEPRECATION: "A TTNN interface deprecated only by a docstring or log message is removed.",
+    Rule.TTNN_REMOVAL_WINDOW: "A deprecated TTNN interface is removed before its removal window opens.",
+    Rule.TTNN_HAND_WRITTEN_WARNING: "A new deprecation uses warnings.warn instead of the shared helper.",
+    Rule.TTNN_PYERR_WARNING: "A new deprecation uses PyErr_WarnEx instead of the shared helper.",
+    Rule.TTNN_LOG_DEPRECATION: "A new deprecation is signalled only by a log message.",
+    Rule.TTNN_HELPER_ARGUMENTS: "A new warn_deprecated call breaks the helper's argument contract.",
+    Rule.TTNN_HELPER_ORDER: "A new warn_deprecated call may run after work for the deprecated path.",
+    Rule.TTNN_HELPER_EXCEPTION: "A new warn_deprecated call is inside a try block that may swallow its exception.",
+    Rule.TTNN_HELPER_OUTSIDE_BINDING: "The C++ warn_deprecated wrapper is called outside binding code.",
+    Rule.TTNN_DEPRECATION_WARNING_SUPPRESSION: "Binding code adds a -Wdeprecated-declarations suppression.",
+    Rule.TTNN_DOCSTRING_NOTE: "A new deprecation lacks a Sphinx `.. deprecated::` note.",
+    Rule.TTNN_DOCSTRING_VERSION: "A new `.. deprecated::` note names a version older than the latest -dev tag.",
+    Rule.TTNN_MANIFEST_ENTRY: "A new TTNN deprecation has no .github/deprecations.json entry.",
+    Rule.TTNN_MANIFEST_FIELDS: "A new or changed manifest entry breaks the manifest contract.",
+    Rule.TTNN_MANIFEST_NOT_REMOVED: "A removed deprecated interface still has its manifest entry.",
+    Rule.TTNN_PYTEST_INI_FUTURE_WARNING: "pytest.ini turns FutureWarning into an error.",
+    Rule.CHECK_PARSE_INCOMPLETE: "A changed API file has syntax tree-sitter cannot parse; removals in it are unverified.",
 }
 
 
@@ -132,13 +378,16 @@ class QName(BaseModel):
 
     @classmethod
     def from_parts(cls, parts: Iterable[str], scope: QName | None = None) -> QName | None:
-        """Chain ``parts`` under ``scope``; an empty sequence returns ``scope`` unchanged."""
+        """Build a qualified name from ordered name parts under ``scope``.
+
+        Return ``scope`` when ``parts`` is empty.
+        """
         for part in parts:
             scope = cls(name=part, scope=scope)
         return scope
 
     def chain(self) -> list[QName]:
-        """This name and its scopes, outermost first."""
+        """Return this name and each parent scope from outermost to innermost."""
         names = []
         current: QName | None = self
         while current is not None:
@@ -147,15 +396,17 @@ class QName(BaseModel):
         return names[::-1]
 
     def render(self, separator: str = "::") -> str:
+        """Format this qualified name and its template parameters as text."""
         prefix = self.scope.render(separator) + separator if self.scope is not None else ""
         params = "[" + ", ".join(param.render(separator) for param in self.params) + "]" if self.params else ""
         return prefix + self.name + params
 
     def without_params(self) -> QName:
+        """Return a copy of this name without template or constraint parameters."""
         return QName(name=self.name, scope=self.scope)
 
     def within(self, ancestor: QName) -> bool:
-        """True when ``ancestor`` is a proper enclosing scope of this name."""
+        """Return True if ``ancestor`` encloses this qualified name."""
         current = self.scope
         while current is not None:
             if current == ancestor:
@@ -164,7 +415,7 @@ class QName(BaseModel):
         return False
 
     def rebase(self, old: QName, new: QName) -> QName:
-        """Replace the enclosing scope ``old`` (or this name itself) with ``new``."""
+        """Replace the scope or name ``old`` with ``new`` and return the updated name."""
         if self == old:
             return new
         if self.scope is None:
@@ -172,6 +423,7 @@ class QName(BaseModel):
         return QName(name=self.name, scope=self.scope.rebase(old, new), params=self.params)
 
     def __str__(self) -> str:
+        """Return the default C++-style text form of this qualified name."""
         return self.render()
 
 
@@ -187,25 +439,22 @@ class SourceRef(Model):
     end_line: int
 
     def lines(self) -> range:
+        """Return the inclusive range of 1-based line numbers for this reference."""
         return range(self.start_line, self.end_line + 1)
 
     def __str__(self) -> str:
+        """Return the path and start line in ``path:line`` format."""
         return f"{self.path}:{self.start_line}"
 
 
-ParameterKind = Literal[
-    "positional_only", "positional_or_keyword", "var_positional", "keyword_only", "var_keyword", "cpp"
-]
-
-
 class Parameter(Model):
-    """One callable parameter; ``kind`` is "cpp" for C++, whose parameter names are not part of calls."""
+    """One callable parameter; ``kind`` is CPP for C++, whose parameter names are not part of calls."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     name: str | None = None
     type: str | None = None
-    kind: ParameterKind = "positional_or_keyword"
+    kind: ParameterKind = ParameterKind.POSITIONAL_OR_KEYWORD
     default: str | None = None
 
 
@@ -219,49 +468,57 @@ class Signature(Model):
     qualifiers: tuple[str, ...] = Field((), description="C++ cv/ref qualifiers of a member function.")
     variadic: bool = Field(False, description="Accepts any number of trailing arguments (C varargs or a pack).")
 
-    def key(self, language: str) -> str:
-        """Overload identity: C++ parameter types and qualifiers; Python names, kinds, and defaults."""
-        if language == "cpp":
+    def key(self, language: SourceLanguage) -> str:
+        """Return a stable overload key for ``language``.
+
+        Use parameter types and qualifiers for C++, and names, kinds, and defaults for Python.
+        """
+        if language == SourceLanguage.CPP:
             types = ",".join(param.type or "?" for param in self.parameters)
             return f"({types}{',...' if self.variadic else ''}){' '.join(self.qualifiers)}"
         return "(" + ",".join(f"{p.kind}:{p.name}{'=' if p.default is not None else ''}" for p in self.parameters) + ")"
 
     def arity(self) -> tuple[int, int | None]:
-        """Minimum and maximum positional argument counts; None means unbounded."""
-        positional = [p for p in self.parameters if p.kind in ("cpp", "positional_only", "positional_or_keyword")]
+        """Return the minimum and maximum positional argument counts.
+
+        Return None as the maximum count when the callable accepts unlimited arguments.
+        """
+        positional = [
+            p
+            for p in self.parameters
+            if p.kind in (ParameterKind.CPP, ParameterKind.POSITIONAL_ONLY, ParameterKind.POSITIONAL_OR_KEYWORD)
+        ]
         required = sum(1 for p in positional if p.default is None)
-        unbounded = self.variadic or any(p.kind == "var_positional" for p in self.parameters)
+        unbounded = self.variadic or any(p.kind == ParameterKind.VAR_POSITIONAL for p in self.parameters)
         return required, None if unbounded else len(positional)
 
     def keyword_names(self) -> set[str]:
-        return {p.name for p in self.parameters if p.name and p.kind in ("positional_or_keyword", "keyword_only")}
+        """Return the names of parameters that callers can pass by keyword."""
+        return {
+            p.name
+            for p in self.parameters
+            if p.name and p.kind in (ParameterKind.POSITIONAL_OR_KEYWORD, ParameterKind.KEYWORD_ONLY)
+        }
 
     def render(self) -> str:
+        """Format this signature as readable parameter and qualifier text."""
         parts = []
         for param in self.parameters:
-            text = param.type or ""
-            if param.kind != "cpp":
-                text = {"var_positional": "*", "var_keyword": "**"}.get(param.kind, "") + (param.name or "?")
+            match param.kind:
+                case ParameterKind.CPP:
+                    text = param.type or ""
+                case ParameterKind.VAR_POSITIONAL:
+                    text = "*" + (param.name or "?")
+                case ParameterKind.VAR_KEYWORD:
+                    text = "**" + (param.name or "?")
+                case _:
+                    text = param.name or "?"
             if param.default is not None:
                 text += "=…"
             parts.append(text)
         if self.variadic:
             parts.append("...")
         return "(" + ", ".join(parts) + ")" + (" " + " ".join(self.qualifiers) if self.qualifiers else "")
-
-
-SignalKind = Literal[
-    "cpp_attribute",
-    "python_helper",
-    "cpp_helper",
-    "warnings_warn",
-    "pyerr_warnex",
-    "log_message",
-    "docstring_note",
-    "docstring_text",
-]
-# Documentation-only deprecations: users never received a warning from them.
-DOCUMENTATION_SIGNALS = frozenset({"docstring_note", "docstring_text", "log_message"})
 
 
 class DeprecationSignal(Model):
@@ -286,32 +543,13 @@ class DeprecationSignal(Model):
     in_try: bool = False
 
     def identity(self) -> tuple[str, str | None]:
-        """Equivalence class used to decide whether a deprecation is new in a change."""
-        family = "python_warning" if self.kind in PYTHON_WARNING_SIGNALS else self.kind
+        """Return the equivalence key that groups matching deprecation signals across changes."""
+        family: str = "python_warning" if self.kind in PYTHON_WARNING_SIGNALS else self.kind
         return family, self.argument
 
     def content(self) -> tuple[str | None, ...]:
+        """Return the message fields used to detect edits to a deprecation signal."""
         return self.message, self.what, self.instead, self.earliest_removal_date
-
-
-DeclKind = Literal[
-    "function",
-    "method",
-    "constructor",
-    "destructor",
-    "operator",
-    "class",
-    "struct",
-    "union",
-    "enum",
-    "enumerator",
-    "field",
-    "variable",
-    "alias",
-    "concept",
-    "explicit_instantiation",
-]
-SourceLanguage = Literal["cpp", "python", "binding"]
 
 
 class Declaration(Model):
@@ -326,38 +564,40 @@ class Declaration(Model):
     name_ref: SourceRef
     head_ref: SourceRef | None = Field(None, description="Whole declaration or definition head.")
     signature: Signature | None = None
-    access: Literal["public", "protected", "private"] | None = None
+    access: Access | None = None
     specifiers: tuple[str, ...] = Field((), description="Storage/function specifiers and non-deprecation attributes.")
     decorators: tuple[str, ...] = ()
     constraints: tuple[str, ...] = Field((), description="requires-clause text.")
     conditions: tuple[str, ...] = Field((), description="Enclosing preprocessor or Python conditional alternatives.")
-    template: Literal["primary", "specialization", "explicit_instantiation"] | None = None
+    template: TemplateKind | None = None
     deleted: bool = False
     out_of_line: bool = Field(False, description="Qualified definition of a member or function declared elsewhere.")
     docstring: str | None = None
     docstring_ref: SourceRef | None = None
     deprecations: list[DeprecationSignal] = Field(default_factory=list)
-    binding_target: str | None = Field(None, description="C++ callable text bound by a nanobind registration.")
     alias_target: str | None = None
     public_names: tuple[str, ...] = Field((), description="Fully qualified names registered by decorators or bindings.")
 
     def is_deprecated(self, argument: str | None = None) -> bool:
+        """Return True if this declaration has a deprecation signal for ``argument``."""
         return any(signal.argument == argument for signal in self.deprecations)
 
     def signature_key(self) -> str:
+        """Return the overload comparison key for this declaration, or an empty string."""
         if self.signature is None:
             return ""
-        return self.signature.key("cpp" if self.language == "cpp" else "python")
+        return self.signature.key(SourceLanguage.CPP if self.language == SourceLanguage.CPP else SourceLanguage.PYTHON)
 
     def display(self) -> str:
-        separator = "::" if self.language == "cpp" else "."
+        """Format this declaration name and signature for diagnostics."""
+        separator = "::" if self.language == SourceLanguage.CPP else "."
         return self.qname.render(separator) + (self.signature.render() if self.signature else "")
 
 
 class ParseIssue(Model):
     """Syntax tree-sitter could not parse. "missing" nodes are recovered tokens and do not hide declarations."""
 
-    kind: Literal["error", "missing", "unsupported"]
+    kind: ParseIssueKind
     ref: SourceRef
     detail: str
 
@@ -384,7 +624,7 @@ class FileInventory(Model):
     path: str
     blob: str | None
     revision: str | None
-    language: Literal["cpp", "python", "other"]
+    language: FileLanguage
     declarations: list[Declaration] = Field(default_factory=list)
     issues: list[ParseIssue] = Field(default_factory=list)
     signals: list[DeprecationSignal] = Field(default_factory=list, description="Every signal, attached or not.")
@@ -393,16 +633,14 @@ class FileInventory(Model):
     suppressions: list[Suppression] = Field(default_factory=list)
 
     def has_errors(self) -> bool:
-        return any(issue.kind != "missing" for issue in self.issues)
-
-    def error_ranges(self) -> list[tuple[int, int]]:
-        return [(issue.ref.start_byte, issue.ref.end_byte) for issue in self.issues if issue.kind == "error"]
+        """Return True if this inventory records any non-missing syntax issue."""
+        return any(issue.kind != ParseIssueKind.MISSING for issue in self.issues)
 
 
 class SnapshotInfo(Model):
     """Identity of one comparison endpoint."""
 
-    origin: Literal["index", "commit", "worktree", "empty"]
+    origin: SnapshotOrigin
     label: str
     revision: str | None = None
     committer_time: dt.datetime | None = None
@@ -416,17 +654,12 @@ class ChangedPath(Model):
     old_path: str | None = None
 
 
-Surface = Literal["metalium", "ttnn_python", "ttnn_cpp"]
-Tier = Literal["stable", "legacy", "experimental", "internal", "public"]
-Confidence = Literal["export", "module", "binding", "declared"]
-
-
 class ApiSymbol(Model):
     """A declaration that survived filtering, under the public identity used for comparison.
 
-    ``confidence`` is "export" for statically registered public names, "module" for public names
-    only reachable through a module path, "binding" for nanobind registrations whose module is not
-    resolved, and "declared" for C++ declarations.
+    ``confidence`` is EXPORT for statically registered public names, MODULE for public names
+    only reachable through a module path, BINDING for nanobind registrations whose module is not
+    resolved, and DECLARED for C++ declarations.
     """
 
     key: QName
@@ -451,8 +684,9 @@ class ApiSurface(Model):
     symbols: list[ApiSymbol] = Field(default_factory=list)
     exclusions: list[Exclusion] = Field(default_factory=list)
 
-    def grouped(self) -> dict[tuple[str, QName], list[ApiSymbol]]:
-        groups: dict[tuple[str, QName], list[ApiSymbol]] = defaultdict(list)
+    def grouped(self) -> dict[tuple[Surface, QName], list[ApiSymbol]]:
+        """Group public symbols by their API surface and qualified key."""
+        groups: dict[tuple[Surface, QName], list[ApiSymbol]] = defaultdict(list)
         for symbol in self.symbols:
             groups[(symbol.surface, symbol.key)].append(symbol)
         return groups
@@ -463,12 +697,13 @@ class SymbolChange(Model):
 
     surface: Surface
     key: QName
-    status: Literal["removed", "changed", "added"]
+    status: ChangeStatus
     before: list[ApiSymbol] = Field(default_factory=list)
     after: list[ApiSymbol] = Field(default_factory=list)
 
     def display(self) -> str:
-        return self.key.render("." if self.surface == "ttnn_python" else "::")
+        """Format this changed symbol key with the separator for its surface."""
+        return self.key.render("." if self.surface == Surface.TTNN_PYTHON else "::")
 
 
 class CommitInfo(Model):
@@ -485,7 +720,7 @@ class CommitInfo(Model):
 class HistoryEvent(Model):
     """One verified transition of a symbol or its deprecation."""
 
-    kind: Literal["introduced", "deprecated", "warning_started", "removed"]
+    kind: HistoryEventKind
     commit: CommitInfo | None = Field(None, description="None for a proposed (staged) event.")
     mainline_commit: CommitInfo | None = Field(None, description="First-parent mainline commit that integrated it.")
     proposed: bool = False
@@ -496,7 +731,7 @@ class HistoryEvent(Model):
 class DeprecationHistory(Model):
     """Start of the uninterrupted deprecation period that a removal relies on."""
 
-    status: Literal["found", "not_on_mainline", "unavailable"]
+    status: HistoryStatus
     start: HistoryEvent | None = None
     events: list[HistoryEvent] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
@@ -505,7 +740,7 @@ class DeprecationHistory(Model):
 class EvidenceRequest(Model):
     """A question for evidence providers. Evidence dated after ``not_after`` is excluded."""
 
-    kind: Literal["pr_merge", "first_release", "release_upload"]
+    kind: EvidenceKind
     not_after: dt.datetime
     commit: str | None = None
     pr: int | None = None
@@ -514,10 +749,10 @@ class EvidenceRequest(Model):
 
 
 class EvidenceResult(Model):
-    """A provider's answer. Only "verified" results may establish a deadline."""
+    """A provider's answer. Only VERIFIED results may establish a deadline."""
 
     request: EvidenceRequest
-    status: Literal["verified", "unavailable", "ambiguous"]
+    status: EvidenceStatus
     source: str
     timestamp: dt.datetime | None = None
     value: str | None = None
@@ -530,6 +765,7 @@ class EvidenceProvider(Protocol):
     name: str
 
     def lookup(self, request: EvidenceRequest) -> EvidenceResult | None:
+        """Return date evidence for ``request``, or None if this provider has no data."""
         ...
 
 
@@ -552,7 +788,7 @@ class ReleaseUploadEvidence(Model):
 class EvidenceFile(Model):
     """Versioned offline evidence input (``--evidence-path``)."""
 
-    version: Literal[1]
+    version: EvidenceVersion
     pr_merges: list[PrMergeEvidence] = Field(default_factory=list)
     pypi_uploads: list[ReleaseUploadEvidence] = Field(default_factory=list)
 
@@ -582,16 +818,16 @@ class MainlineInfo(Model):
 
     ref: str
     sha: str | None = None
-    status: Literal["target", "resolved", "unavailable"]
+    status: MainlineStatus
     note: str = ""
 
 
 class Diagnostic(Model):
-    """A finding. "blocking" is backed by evidence; "unverified" needs a human or LLM decision."""
+    """A finding. BLOCKING is backed by evidence; UNVERIFIED needs a human or LLM decision."""
 
     id: str = Field(description="Deterministic: rule plus a hash of the symbol, signature, and location.")
-    rule: str
-    outcome: Literal["blocking", "unverified"]
+    rule: Rule | str
+    outcome: Outcome
     surface: Surface | None = None
     symbol: str | None = None
     qname: QName | None = None
@@ -636,9 +872,12 @@ class Report(Model):
     exit_code: int = Field(0, description="0 clean or unverified only, 1 blocking findings, 2 execution failure.")
 
     def finalize(self) -> Report:
-        order = {"blocking": 0, "unverified": 1}
+        """Sort diagnostics by severity and set the process exit code."""
+        order = {Outcome.BLOCKING: 0, Outcome.UNVERIFIED: 1}
         self.diagnostics.sort(key=lambda d: (order[d.outcome], d.rule, d.symbol or "", d.id))
-        self.exit_code = 2 if self.failures else 1 if any(d.outcome == "blocking" for d in self.diagnostics) else 0
+        self.exit_code = (
+            2 if self.failures else 1 if any(d.outcome == Outcome.BLOCKING for d in self.diagnostics) else 0
+        )
         return self
 
 
@@ -650,6 +889,7 @@ _REVISION = re.compile(r"[A-Za-z0-9_./^~+-]{1,256}")
 
 
 def _check_revision(value: str | None) -> str | None:
+    """Validate a git revision string and reject unsafe values."""
     if value is None:
         return None
     if not _REVISION.fullmatch(value) or value[0] in "-.":
@@ -676,7 +916,7 @@ class CheckerSettings(BaseSettings):
     source_commit: str | None = Field(None, description="Base commit; alone, it is compared with HEAD.")
     target_commit: str | None = Field(None, description="Proposed commit; alone, it is compared with its first parent.")
     mainline_ref: str = Field("origin/main", description="Mainline ref for deprecation history; never fetched.")
-    output_format: Literal["text", "json"] = Field("text", description="Standard output format.")
+    output_format: OutputFormat = Field(OutputFormat.TEXT, description="Standard output format.")
     report_path: Path | None = Field(None, description="Also write the JSON report to this file.")
     evidence_path: Path | None = Field(None, description="Versioned JSON with PR-merge and PyPI-upload evidence.")
     clock: dt.datetime | None = Field(
@@ -690,11 +930,13 @@ class CheckerSettings(BaseSettings):
     @field_validator("source_commit", "target_commit", "mainline_ref")
     @classmethod
     def _revision(cls, value: str | None) -> str | None:
+        """Validate revision settings before git commands use them."""
         return _check_revision(value)
 
     @field_validator("clock")
     @classmethod
     def _aware(cls, value: dt.datetime | None) -> dt.datetime | None:
+        """Attach UTC to a naive clock datetime and return it."""
         if value is not None and value.tzinfo is None:
             return value.replace(tzinfo=dt.timezone.utc)
         return value
@@ -709,6 +951,7 @@ class CheckError(RuntimeError):
     """The requested check cannot be performed; reported as an execution failure."""
 
     def __init__(self, stage: str, message: str, path: str | None = None):
+        """Store the failing stage, error message, and optional file path."""
         super().__init__(message)
         self.stage = stage
         self.path = path
@@ -718,6 +961,7 @@ class GitError(CheckError):
     """A git command failed."""
 
     def __init__(self, message: str):
+        """Create a check error for the git stage with ``message``."""
         super().__init__("git", message)
 
 
@@ -732,6 +976,7 @@ class BlameLine:
 
 
 def _timestamp(seconds: str) -> dt.datetime:
+    """Convert Unix epoch seconds as text into a UTC datetime."""
     return dt.datetime.fromtimestamp(int(seconds), tz=dt.timezone.utc)
 
 
@@ -762,6 +1007,7 @@ class Git:
     )
 
     def __init__(self, root: Path):
+        """Prepare offline git environments and empty lookup caches for ``root``."""
         self.root = root
         env = dict(os.environ)
         env.update(
@@ -788,7 +1034,7 @@ class Git:
 
     @classmethod
     def discover(cls, path: Path) -> Git:
-        """Locate the work tree containing ``path``."""
+        """Find the top-level git work tree that contains ``path``."""
         result = subprocess.run(
             ["git", "-C", str(path), "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=False
         )
@@ -799,6 +1045,7 @@ class Git:
     def _run(
         self, args: Sequence[str], *, cwd: Path | None = None, input: bytes | None = None, isolated: bool = False
     ) -> subprocess.CompletedProcess:
+        """Run one git command with offline config and return the process result."""
         return subprocess.run(
             ["git", *self._CONFIG, *args],
             cwd=cwd or self.root,
@@ -809,6 +1056,7 @@ class Git:
         )
 
     def run(self, *args: str, cwd: Path | None = None, input: bytes | None = None, isolated: bool = False) -> bytes:
+        """Run one git command and return stdout, or raise GitError on failure."""
         result = self._run(args, cwd=cwd, input=input, isolated=isolated)
         if result.returncode != 0:
             detail = result.stderr.decode("utf-8", "replace").strip().splitlines()
@@ -816,13 +1064,14 @@ class Git:
         return result.stdout
 
     def resolve(self, revision: str) -> str | None:
-        """Full SHA of a commit, or None when the revision is absent locally."""
+        """Return the full commit SHA for ``revision``, or None if absent locally."""
         if revision not in self._resolved:
             result = self._run(["rev-parse", "--verify", "--quiet", "--end-of-options", f"{revision}^{{commit}}"])
             self._resolved[revision] = result.stdout.decode().strip() if result.returncode == 0 else None
         return self._resolved[revision]
 
     def commit(self, sha: str) -> CommitInfo:
+        """Read and cache commit metadata for ``sha``."""
         if sha not in self._commits:
             out = self.run("log", "-1", "--no-show-signature", "--format=%H%x00%at%x00%ct%x00%P%x00%s", sha, "--")
             full, author, committer, parents, subject = out.decode("utf-8", "replace").rstrip("\n").split("\0", 4)
@@ -838,6 +1087,7 @@ class Git:
         return self._commits[sha]
 
     def is_ancestor(self, ancestor: str, descendant: str) -> bool:
+        """Return True if ``ancestor`` is in the history of ``descendant``."""
         key = (ancestor, descendant)
         if key not in self._ancestors:
             result = self._run(["merge-base", "--is-ancestor", ancestor, descendant])
@@ -847,7 +1097,7 @@ class Git:
         return self._ancestors[key]
 
     def integration_commit(self, commit: str, tip: str) -> str | None:
-        """First-parent mainline commit of ``tip`` that integrated ``commit``, or None if it did not."""
+        """Return the first-parent commit on ``tip`` that integrated ``commit``, or None."""
         if tip not in self._first_parent:
             self._first_parent[tip] = set(self.run("rev-list", "--first-parent", tip).decode().split())
         if commit in self._first_parent[tip]:
@@ -858,10 +1108,11 @@ class Git:
         return out.split()[0] if out.split() else None
 
     def empty_tree(self) -> str:
+        """Return the object SHA of an empty git tree."""
         return self.run("hash-object", "-t", "tree", "--stdin", input=b"").decode().strip() or EMPTY_TREE_SHA1
 
     def tree_entries(self, revision: str, paths: Iterable[str]) -> dict[str, str]:
-        """Blob SHAs of ``paths`` in a commit; absent paths are omitted."""
+        """Return blob SHAs for existing ``paths`` in ``revision``."""
         wanted = [path for path in paths if (revision, path) not in self._trees]
         if wanted:
             found: dict[str, str] = {}
@@ -882,7 +1133,7 @@ class Git:
         return result
 
     def index_entries(self, paths: Iterable[str] | None = None) -> tuple[dict[str, str], set[str]]:
-        """Stage-0 index blobs and the paths with unresolved (stage 1-3) entries."""
+        """Return stage-0 index blob SHAs and paths with unresolved merge stages."""
         args = ["ls-files", "-s", "-z"]
         if paths is not None:
             paths = sorted(set(paths))
@@ -904,7 +1155,7 @@ class Git:
         return entries, unresolved
 
     def cat_blobs(self, shas: Iterable[str]) -> dict[str, bytes]:
-        """Contents of blobs by SHA; missing objects are omitted."""
+        """Read blob contents for ``shas`` and omit missing objects."""
         shas = sorted(set(shas))
         if not shas:
             return {}
@@ -923,6 +1174,7 @@ class Git:
         return result
 
     def blob_at(self, revision: str, path: str) -> tuple[str, bytes] | None:
+        """Return the blob SHA and bytes for ``path`` at ``revision``, or None."""
         entries = self.tree_entries(revision, [path])
         if path not in entries:
             return None
@@ -930,7 +1182,7 @@ class Git:
         return None if content is None else (entries[path], content)
 
     def diff_name_status(self, base: str, target: str | None) -> list[ChangedPath]:
-        """Changed paths from ``base`` to ``target``, or to the index when ``target`` is None."""
+        """List changed paths from ``base`` to ``target``, or to the index if ``target`` is None."""
         args = ["diff", "--name-status", "-z", "-M", "--no-ext-diff", "--no-textconv", "--ignore-submodules"]
         args += ["--cached", base] if target is None else [base, target]
         parts = self.run(*args, "--").decode("utf-8", "replace").split("\0")
@@ -938,16 +1190,17 @@ class Git:
         index = 0
         while index < len(parts) and parts[index]:
             status = parts[index]
-            if status[0] in "RC":
-                changes.append(ChangedPath(status=status[0], old_path=parts[index + 1], path=parts[index + 2]))
-                index += 3
-            else:
-                changes.append(ChangedPath(status=status[0], path=parts[index + 1]))
-                index += 2
+            match status[0]:
+                case "R" | "C":
+                    changes.append(ChangedPath(status=status[0], old_path=parts[index + 1], path=parts[index + 2]))
+                    index += 3
+                case _:
+                    changes.append(ChangedPath(status=status[0], path=parts[index + 1]))
+                    index += 2
         return changes
 
     def added_lines(self, base: str, target: str | None) -> dict[str, set[int]]:
-        """Line numbers added in each target-side file."""
+        """Collect 1-based line numbers added in each target file between ``base`` and ``target``."""
         args = ["diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "--ignore-submodules"]
         args += ["--src-prefix=a/", "--dst-prefix=b/"]
         args += ["--cached", base] if target is None else [base, target]
@@ -967,7 +1220,7 @@ class Git:
     def grep(
         self, revision: str | None, patterns: Sequence[str], pathspecs: Sequence[str], *, word: bool = True
     ) -> list[str]:
-        """Paths whose content contains a fixed-string pattern, in a commit or (None) the index."""
+        """List sorted paths that match any fixed string in ``patterns``."""
         if not patterns:
             return []
         args = ["grep", "-l", "-I", "-F", "--no-color"] + (["-w"] if word else [])
@@ -985,7 +1238,7 @@ class Git:
     def grep_output(
         self, revision: str | None, flags: Sequence[str], patterns: Sequence[str], pathspecs: Sequence[str]
     ) -> list[tuple[str, str]]:
-        """``(path, rest)`` per output line of a fixed-string grep with extra ``flags`` such as -n or -o."""
+        """Run fixed-string git grep with ``flags`` and return ``(path, rest)`` pairs."""
         if not patterns:
             return []
         args = ["grep", "-I", "-F", "--no-color", *flags]
@@ -1005,7 +1258,7 @@ class Git:
         return lines
 
     def blame(self, revision: str, path: str, start: int, end: int) -> list[BlameLine] | None:
-        """Porcelain blame of a line range; None when the blob or range is unavailable."""
+        """Run porcelain git blame for lines ``start`` through ``end``, or return None on error."""
         key = (revision, path, start, end)
         if key not in self._blame:
             result = self._run(["blame", "--porcelain", "-w", "-M", "-L", f"{start},{end}", revision, "--", path])
@@ -1016,6 +1269,7 @@ class Git:
         return self._blame[key]
 
     def _parse_blame(self, text: str) -> list[BlameLine]:
+        """Parse porcelain git blame output into structured BlameLine records."""
         lines: list[BlameLine] = []
         headers: dict[str, dict[str, str]] = {}
         current: str | None = None
@@ -1038,7 +1292,7 @@ class Git:
         return lines
 
     def tags(self, *, pattern: str, merged: str, contains: str | None = None) -> list[str]:
-        """Local tags matching ``pattern`` reachable from ``merged``, newest creation date first."""
+        """List local tags that match ``pattern`` and reach ``merged``, newest first."""
         args = ["tag", "--list", pattern, "--merged", merged, "--sort=-creatordate"]
         if contains:
             args += ["--contains", contains]
@@ -1046,6 +1300,7 @@ class Git:
 
 
 def _chunks(items: Sequence[str], size: int) -> Iterator[Sequence[str]]:
+    """Yield consecutive slices of ``items`` with at most ``size`` elements."""
     for start in range(0, len(items), size):
         yield items[start : start + size]
 
@@ -1059,23 +1314,25 @@ class Snapshot:
     """Read access to one endpoint. ``info`` is the exchanged model; content stays in the adapter."""
 
     def __init__(self, git: Git, info: SnapshotInfo):
+        """Attach this snapshot adapter to ``git`` and its metadata ``info``."""
         self.git = git
         self.info = info
 
     @property
     def revision(self) -> str | None:
+        """Return the commit SHA for this snapshot, or None for index or empty snapshots."""
         return self.info.revision
 
     def load(self, paths: Iterable[str]) -> dict[str, tuple[str, bytes]]:
-        """Blob SHA and content of each existing path."""
+        """Read blob SHAs and file bytes for each existing path in ``paths``."""
         raise NotImplementedError
 
     def grep(self, patterns: Sequence[str], pathspecs: Sequence[str], *, word: bool = True) -> list[str]:
-        """Paths containing any fixed-string pattern."""
+        """List paths in this snapshot that contain any fixed string in ``patterns``."""
         return self.git.grep(self.revision, patterns, pathspecs, word=word)
 
     def grep_matches(self, patterns: Sequence[str], pathspecs: Sequence[str]) -> list[tuple[str, str]]:
-        """``(path, pattern)`` for every whole-word occurrence of a pattern."""
+        """Return ``(path, pattern)`` pairs for each whole-word match in this snapshot."""
         return self.git.grep_output(self.revision, ["-o", "-w"], patterns, pathspecs)
 
 
@@ -1083,15 +1340,19 @@ class EmptySnapshot(Snapshot):
     """The side of an initial commit or an unborn branch: no files."""
 
     def __init__(self, git: Git, label: str):
-        super().__init__(git, SnapshotInfo(origin="empty", label=label))
+        """Create an empty snapshot with ``label``."""
+        super().__init__(git, SnapshotInfo(origin=SnapshotOrigin.EMPTY, label=label))
 
     def load(self, paths: Iterable[str]) -> dict[str, tuple[str, bytes]]:
+        """Return an empty mapping because this snapshot contains no files."""
         return {}
 
     def grep(self, patterns: Sequence[str], pathspecs: Sequence[str], *, word: bool = True) -> list[str]:
+        """Return an empty list because this snapshot contains no files."""
         return []
 
     def grep_matches(self, patterns: Sequence[str], pathspecs: Sequence[str]) -> list[tuple[str, str]]:
+        """Return an empty list because this snapshot contains no files."""
         return []
 
 
@@ -1099,12 +1360,15 @@ class TreeSnapshot(Snapshot):
     """A commit read from the object database; used for HEAD in staged mode."""
 
     def __init__(self, git: Git, sha: str, label: str):
+        """Create a snapshot that reads blobs for commit ``sha`` from the object store."""
         commit = git.commit(sha)
         super().__init__(
-            git, SnapshotInfo(origin="commit", label=label, revision=sha, committer_time=commit.committer_time)
+            git,
+            SnapshotInfo(origin=SnapshotOrigin.COMMIT, label=label, revision=sha, committer_time=commit.committer_time),
         )
 
     def load(self, paths: Iterable[str]) -> dict[str, tuple[str, bytes]]:
+        """Read blob SHAs and bytes for ``paths`` from the git object store."""
         entries = self.git.tree_entries(self.info.revision, list(paths))
         blobs = self.git.cat_blobs(entries.values())
         missing = [path for path, sha in entries.items() if sha not in blobs]
@@ -1117,9 +1381,11 @@ class IndexSnapshot(Snapshot):
     """Staged content: stage-0 index blobs, never working-tree files."""
 
     def __init__(self, git: Git):
-        super().__init__(git, SnapshotInfo(origin="index", label="staged index"))
+        """Create a snapshot that reads stage-0 entries from the git index."""
+        super().__init__(git, SnapshotInfo(origin=SnapshotOrigin.INDEX, label="staged index"))
 
     def load(self, paths: Iterable[str]) -> dict[str, tuple[str, bytes]]:
+        """Read staged blob SHAs and bytes for ``paths`` from the git index."""
         entries, _ = self.git.index_entries(paths)
         blobs = self.git.cat_blobs(entries.values())
         missing = [path for path, sha in entries.items() if sha not in blobs]
@@ -1136,9 +1402,13 @@ class WorktreeSnapshot(Snapshot):
     """
 
     def __init__(self, git: Git, sha: str, label: str):
+        """Create a detached temporary worktree at commit ``sha`` without checking out files."""
         commit = git.commit(sha)
         super().__init__(
-            git, SnapshotInfo(origin="worktree", label=label, revision=sha, committer_time=commit.committer_time)
+            git,
+            SnapshotInfo(
+                origin=SnapshotOrigin.WORKTREE, label=label, revision=sha, committer_time=commit.committer_time
+            ),
         )
         self.directory = Path(tempfile.mkdtemp(prefix="check-deprecations-"))
         self.path = self.directory / f"{label.replace('/', '-')}-{sha[:12]}"
@@ -1153,6 +1423,7 @@ class WorktreeSnapshot(Snapshot):
             raise
 
     def load(self, paths: Iterable[str]) -> dict[str, tuple[str, bytes]]:
+        """Check out missing ``paths`` into this worktree and read their bytes."""
         entries = self.git.tree_entries(self.info.revision, list(paths))
         pending = sorted(path for path in entries if path not in self._present)
         if pending:
@@ -1177,7 +1448,7 @@ class WorktreeSnapshot(Snapshot):
         return result
 
     def close(self) -> None:
-        """Remove only this worktree; never prunes worktrees the checker did not create."""
+        """Delete this temporary worktree and its git administrative directory."""
         if self.path.exists():
             result = self.git._run(["worktree", "remove", "--force", str(self.path)], isolated=True)
             if result.returncode != 0:
@@ -1200,6 +1471,7 @@ class Comparison:
     clock_source: str
 
     def info(self) -> ComparisonInfo:
+        """Build the serializable ComparisonInfo summary for this comparison."""
         return ComparisonInfo(
             source=self.source.info,
             target=self.target.info,
@@ -1210,11 +1482,7 @@ class Comparison:
 
 
 def collect_comparison(settings: CheckerSettings, git: Git, stack: contextlib.ExitStack) -> Comparison:
-    """Resolve the configured endpoints and the diff between them.
-
-    Neither commit: HEAD versus the staged index. Only ``source_commit``: it versus HEAD. Only
-    ``target_commit``: its first parent versus it. The exact endpoints are compared, never a merge base.
-    """
+    """Resolve the comparison endpoints, diff data, mainline reference, and clock."""
     source_rev, target_rev = settings.source_commit, settings.target_commit
     if source_rev is None and target_rev is None:
         from_ref, to_ref = os.environ.get("PRE_COMMIT_FROM_REF"), os.environ.get("PRE_COMMIT_TO_REF")
@@ -1235,9 +1503,11 @@ def collect_comparison(settings: CheckerSettings, git: Git, stack: contextlib.Ex
         changes, added = git.diff_name_status(base, None), git.added_lines(base, None)
         clock, clock_source = (settings.clock, "clock setting") if settings.clock else (_now(), "current time")
         mainline = (
-            MainlineInfo(ref=settings.mainline_ref, sha=mainline_sha, status="resolved")
+            MainlineInfo(ref=settings.mainline_ref, sha=mainline_sha, status=MainlineStatus.RESOLVED)
             if mainline_sha
-            else MainlineInfo(ref=settings.mainline_ref, status="unavailable", note="mainline ref is absent locally")
+            else MainlineInfo(
+                ref=settings.mainline_ref, status=MainlineStatus.UNAVAILABLE, note="mainline ref is absent locally"
+            )
         )
         return Comparison(source, target, changes, added, mainline, clock, clock_source)
 
@@ -1266,17 +1536,23 @@ def collect_comparison(settings: CheckerSettings, git: Git, stack: contextlib.Ex
         clock, clock_source = git.commit(target_sha).committer_time, "target committer time"
     if mainline_sha and git.is_ancestor(target_sha, mainline_sha):
         mainline = MainlineInfo(
-            ref=settings.mainline_ref, sha=target_sha, status="target", note="history limited to the target's ancestry"
+            ref=settings.mainline_ref,
+            sha=target_sha,
+            status=MainlineStatus.TARGET,
+            note="history limited to the target's ancestry",
         )
     elif mainline_sha:
-        mainline = MainlineInfo(ref=settings.mainline_ref, sha=mainline_sha, status="resolved")
+        mainline = MainlineInfo(ref=settings.mainline_ref, sha=mainline_sha, status=MainlineStatus.RESOLVED)
     else:
-        mainline = MainlineInfo(ref=settings.mainline_ref, status="unavailable", note="mainline ref is absent locally")
+        mainline = MainlineInfo(
+            ref=settings.mainline_ref, status=MainlineStatus.UNAVAILABLE, note="mainline ref is absent locally"
+        )
     return Comparison(source, target, changes, added, mainline, clock, clock_source)
 
 
 @contextlib.contextmanager
 def _closing(snapshot: WorktreeSnapshot) -> Iterator[WorktreeSnapshot]:
+    """Yield ``snapshot`` and close its temporary worktree on exit."""
     try:
         yield snapshot
     finally:
@@ -1284,6 +1560,7 @@ def _closing(snapshot: WorktreeSnapshot) -> Iterator[WorktreeSnapshot]:
 
 
 def _now() -> dt.datetime:
+    """Return the current UTC time truncated to whole seconds."""
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
 
 
@@ -1316,19 +1593,35 @@ _CONDITION_SKIP = {
 
 
 def _text(node: Node | None) -> str:
+    """Decode the UTF-8 source text of ``node``, or return an empty string."""
     return "" if node is None or node.text is None else node.text.decode("utf-8", "replace")
 
 
 def _squash(text: str) -> str:
+    """Collapse internal whitespace runs to single spaces and trim both ends."""
     return _SPACE.sub(" ", text).strip()
 
 
 def _normalize_type(text: str) -> str:
+    """Normalize whitespace around punctuation in a C++ type string."""
     return _PUNCT_SPACE.sub(r"\1", _squash(text))
 
 
+def _parse_access(text: str) -> Access | None:
+    """Convert a C++ access specifier token into an Access enum member."""
+    match text.rstrip(":").strip():
+        case Access.PUBLIC:
+            return Access.PUBLIC
+        case Access.PROTECTED:
+            return Access.PROTECTED
+        case Access.PRIVATE:
+            return Access.PRIVATE
+        case _:
+            return None
+
+
 def _descendants(node: Node, stop: Callable[[Node], bool] | None = None) -> Iterator[Node]:
-    """Named descendants in document order; children of nodes matching ``stop`` are skipped."""
+    """Yield named descendants in document order and skip children of nodes matching ``stop``."""
     stack = list(reversed(node.named_children))
     while stack:
         current = stack.pop()
@@ -1338,6 +1631,7 @@ def _descendants(node: Node, stop: Callable[[Node], bool] | None = None) -> Iter
 
 
 def _ancestor(node: Node, types: Iterable[str], limit: Node | None = None) -> Node | None:
+    """Return the nearest ancestor of ``node`` with a type in ``types`` below ``limit``."""
     types = set(types)
     current = node.parent
     while current is not None and current != limit:
@@ -1348,13 +1642,14 @@ def _ancestor(node: Node, types: Iterable[str], limit: Node | None = None) -> No
 
 
 def python_module(path: str) -> str:
-    """Import name of a Python file: ``ttnn/ttnn/a/__init__.py`` is ``ttnn.a``."""
+    """Convert a Python file path into its dotted import module name."""
     module = path[len("ttnn/") :] if path.startswith(TTNN_PYTHON_ROOT) else path
     module = module.removesuffix(".py").removesuffix("/__init__")
     return module.replace("/", ".")
 
 
 def is_binding_file(path: str) -> bool:
+    """Return True if ``path`` is a TTNN nanobind binding source or header."""
     return path.startswith("ttnn/") and (
         "/ttnn-nanobind/" in path or "/nanobind/" in path or bool(re.search(r"_nanobind\.(cpp|hpp)$", path))
     )
@@ -1368,45 +1663,43 @@ _ATTRIBUTE = re.compile(rb"\[\[.*?\]\]", re.S)
 
 
 def _matching_brace(src: bytes, open_index: int) -> int:
-    """Index of the brace closing ``src[open_index]``, skipping literals and comments; len on failure."""
+    """Find the closing brace index for ``src[open_index]``, or return ``len(src)``."""
     depth, index, size = 0, open_index, len(src)
     while index < size:
         char = src[index : index + 1]
-        if char in (b'"', b"'"):
-            index += 1
-            while index < size and src[index : index + 1] != char:
-                index += 2 if src[index : index + 1] == b"\\" else 1
-        elif src.startswith(b"//", index):
-            index = src.find(b"\n", index)
-            if index < 0:
-                return size
-        elif src.startswith(b"/*", index):
-            index = src.find(b"*/", index)
-            if index < 0:
-                return size
-            index += 1
-        elif char == b"{":
-            depth += 1
-        elif char == b"}":
-            depth -= 1
-            if depth == 0:
-                return index
+        match char:
+            case b'"' | b"'":
+                index += 1
+                while index < size and src[index : index + 1] != char:
+                    index += 2 if src[index : index + 1] == b"\\" else 1
+            case b"/" if src.startswith(b"//", index):
+                index = src.find(b"\n", index)
+                if index < 0:
+                    return size
+            case b"/" if src.startswith(b"/*", index):
+                index = src.find(b"*/", index)
+                if index < 0:
+                    return size
+                index += 1
+            case b"{":
+                depth += 1
+            case b"}":
+                depth -= 1
+                if depth == 0:
+                    return index
         index += 1
     return size
 
 
 def mask_enum_attributes(src: bytes) -> tuple[bytes, dict[int, list[tuple[int, int]]]]:
-    """Blank ``[[...]]`` on enum heads and enumerators, which tree-sitter-cpp cannot parse.
-
-    Byte offsets are preserved. Each blanked attribute is keyed by its anchor: the enum name's start or
-    the enumerator name's end, so extraction can reattach it to the declaration.
-    """
+    """Blank enum ``[[...]]`` attributes for tree-sitter and return their anchor byte spans."""
     if b"[[" not in src or b"enum" not in src:
         return src, {}
     out = bytearray(src)
     anchors: dict[int, list[tuple[int, int]]] = defaultdict(list)
 
     def blank(start: int, end: int) -> None:
+        """Overwrite non-newline bytes in ``out[start:end]`` with spaces."""
         out[start:end] = re.sub(rb"[^\n]", b" ", src[start:end])
 
     for head in _ENUM_HEAD.finditer(src):
@@ -1427,37 +1720,41 @@ def mask_enum_attributes(src: bytes) -> tuple[bytes, dict[int, list[tuple[int, i
 
 
 def _cpp_string(node: Node | None) -> str | None:
-    """Value of a C++ string literal or concatenation; None when the node is not a literal."""
+    """Return the text of a C++ string literal node, or None if not a literal."""
     if node is None:
         return None
-    if node.type == "string_literal":
-        return "".join(
-            _text(child) for child in node.named_children if child.type in ("string_content", "escape_sequence")
-        )
-    if node.type == "raw_string_literal":
-        return "".join(_text(child) for child in node.named_children if child.type == "raw_string_content")
-    if node.type == "concatenated_string":
-        parts = [_cpp_string(child) for child in node.named_children if child.type != "comment"]
-        return None if any(part is None for part in parts) else "".join(parts)  # type: ignore[arg-type]
-    return None
+    match node.type:
+        case "string_literal":
+            return "".join(
+                _text(child) for child in node.named_children if child.type in ("string_content", "escape_sequence")
+            )
+        case "raw_string_literal":
+            return "".join(_text(child) for child in node.named_children if child.type == "raw_string_content")
+        case "concatenated_string":
+            parts = [_cpp_string(child) for child in node.named_children if child.type != "comment"]
+            return None if any(part is None for part in parts) else "".join(parts)  # type: ignore[arg-type]
+        case _:
+            return None
 
 
 def _python_string(node: Node | None) -> str | None:
-    """Value of a Python string literal; None for f-strings with interpolation or non-literals."""
+    """Return the text of a Python string literal node, or None for non-literals."""
     if node is None:
         return None
-    if node.type == "string":
-        if any(child.type == "interpolation" for child in node.named_children):
+    match node.type:
+        case "string":
+            if any(child.type == "interpolation" for child in node.named_children):
+                return None
+            return "".join(_text(child) for child in node.named_children if child.type == "string_content")
+        case "concatenated_string":
+            parts = [_python_string(child) for child in node.named_children]
+            return None if any(part is None for part in parts) else "".join(parts)  # type: ignore[arg-type]
+        case _:
             return None
-        return "".join(_text(child) for child in node.named_children if child.type == "string_content")
-    if node.type == "concatenated_string":
-        parts = [_python_string(child) for child in node.named_children]
-        return None if any(part is None for part in parts) else "".join(parts)  # type: ignore[arg-type]
-    return None
 
 
 def _condition_argument(condition: Node | None) -> str | None:
-    """First meaningful identifier of a guarding condition, e.g. ``x`` in ``if x is not None``."""
+    """Return the first non-keyword identifier in a guarding condition, or None."""
     for name in _IDENTIFIER.findall(_text(condition)):
         if name not in _CONDITION_SKIP:
             return name
@@ -1468,6 +1765,7 @@ class _Base:
     """Shared reference construction for one blob."""
 
     def __init__(self, path: str, src: bytes, blob: str | None, revision: str | None):
+        """Initialize line offsets and empty extraction lists for one source blob."""
         self.path = path
         self.src = src
         self.blob = blob
@@ -1478,9 +1776,11 @@ class _Base:
         self.declarations: list[Declaration] = []
 
     def ref(self, node: Node) -> SourceRef:
+        """Build a SourceRef that spans the byte range of ``node``."""
         return self.span(node.start_byte, node.end_byte)
 
     def span(self, start: int, end: int) -> SourceRef:
+        """Build a SourceRef with 1-based line numbers for bytes ``start`` to ``end``."""
         return SourceRef(
             path=self.path,
             revision=self.revision,
@@ -1492,10 +1792,10 @@ class _Base:
         )
 
     def note_signals(self, start: int, end: int) -> list[DeprecationSignal]:
-        """Sphinx ``.. deprecated::`` notes in a docstring, else prose such as "Deprecated in favor of X"."""
+        """Extract Sphinx deprecated notes from ``start`` to ``end``, or fall back to prose."""
         notes = [
             DeprecationSignal(
-                kind="docstring_note",
+                kind=SignalKind.DOCSTRING_NOTE,
                 ref=self.span(match.start(), match.end()),
                 version=match.group(1).decode() or None,
             )
@@ -1511,23 +1811,27 @@ class _Base:
         line = self.src[max(line_start, start) : line_end if line_end >= 0 else end]
         return [
             DeprecationSignal(
-                kind="docstring_text",
+                kind=SignalKind.DOCSTRING_TEXT,
                 ref=self.span(prose.start(), prose.end()),
                 message=_squash(line.decode("utf-8", "replace"))[:200],
             )
         ]
 
     def collect_issues(self, root: Node, opaque: frozenset[str] = frozenset()) -> None:
-        """Record ERROR and missing nodes, skipping subtrees of ``opaque`` node types."""
+        """Record ERROR and missing syntax nodes under ``root``, skipping ``opaque`` subtrees."""
         stack = [root]
         while stack and len(self.issues) < 50:
             node = stack.pop()
             if node.type in opaque:
                 continue
             if node.type == "ERROR":
-                self.issues.append(ParseIssue(kind="error", ref=self.ref(node), detail=_squash(_text(node))[:80]))
+                self.issues.append(
+                    ParseIssue(kind=ParseIssueKind.ERROR, ref=self.ref(node), detail=_squash(_text(node))[:80])
+                )
             elif node.is_missing:
-                self.issues.append(ParseIssue(kind="missing", ref=self.ref(node), detail=f"missing {node.type}"))
+                self.issues.append(
+                    ParseIssue(kind=ParseIssueKind.MISSING, ref=self.ref(node), detail=f"missing {node.type}")
+                )
             elif node.has_error:
                 stack.extend(reversed(node.children))
 
@@ -1535,7 +1839,7 @@ class _Base:
 @dataclass(frozen=True)
 class _CppContext:
     scope: QName | None = None
-    access: str | None = None
+    access: Access | None = None
     conditions: tuple[str, ...] = ()
     class_name: str | None = None
 
@@ -1570,6 +1874,7 @@ class CppExtractor(_Base):
     """Extracts C++ declarations, ``[[deprecated]]`` attributes, helper calls, and nanobind registrations."""
 
     def __init__(self, path: str, src: bytes, blob: str | None, revision: str | None):
+        """Parse ``src`` with tree-sitter-cpp after masking enum attributes."""
         super().__init__(path, src, blob, revision)
         masked, self.masked_attributes = mask_enum_attributes(src)
         self.tree = Parser(CPP_LANGUAGE).parse(masked)
@@ -1578,9 +1883,10 @@ class CppExtractor(_Base):
         self._containers: dict[tuple[int, int], list[DeprecationSignal]] = defaultdict(list)
         self._doc_notes: dict[tuple[int, int], list[DeprecationSignal]] = defaultdict(list)
         self._functions: dict[str, list[tuple[Node, Declaration]]] = defaultdict(list)
-        self._binding_vars: dict[tuple[int, int], dict[str, QName | str]] = {}
+        self._binding_vars: dict[tuple[int, int], dict[str, QName | _BindingOwner]] = {}
 
     def run(self) -> FileInventory:
+        """Extract all declarations, signals, pragmas, and bindings into a FileInventory."""
         root = self.tree.root_node
         # Function bodies declare no API, except in binding files, whose registrations live in them.
         self.collect_issues(root, frozenset() if is_binding_file(self.path) else frozenset({"compound_statement"}))
@@ -1596,7 +1902,7 @@ class CppExtractor(_Base):
             path=self.path,
             blob=self.blob,
             revision=self.revision,
-            language="cpp",
+            language=FileLanguage.CPP,
             declarations=self.declarations,
             issues=self.issues,
             signals=self.signals,
@@ -1606,53 +1912,56 @@ class CppExtractor(_Base):
     # Declarations -------------------------------------------------------------------------------
 
     def _visit_children(self, node: Node, ctx: _CppContext) -> None:
+        """Visit each named child of ``node`` and track member access specifiers."""
         access = ctx.access
         for child in node.named_children:
             if child.type == "access_specifier":
-                access = _text(child).rstrip(":").strip()
+                access = _parse_access(_text(child))
                 continue
             self._visit(child, replace(ctx, access=access))
 
     def _visit(self, node: Node, ctx: _CppContext, template: _Template | None = None) -> None:
-        kind = node.type
-        if kind == "namespace_definition":
-            name = node.child_by_field_name("name")
-            parts = [part for part in re.split(r"\s*::\s*", _text(name)) if part] if name else ["(anonymous)"]
-            body = node.child_by_field_name("body")
-            if body is not None:
-                self._visit_children(
-                    body, _CppContext(scope=QName.from_parts(parts, ctx.scope), conditions=ctx.conditions)
-                )
-        elif kind == "linkage_specification":
-            body = node.child_by_field_name("body")
-            if body is not None and body.type == "declaration_list":
-                self._visit_children(body, ctx)
-            elif body is not None:
-                self._visit(body, ctx)
-        elif kind in _PREPROC:
-            self._preproc(node, ctx)
-        elif kind == "template_declaration":
-            self._template(node, ctx)
-        elif kind == "template_instantiation":
-            self._instantiation(node, ctx)
-        elif kind in _CLASS_TYPES:
-            self._class(node, ctx, template)
-        elif kind == "enum_specifier":
-            self._enum(node, ctx)
-        elif kind in ("declaration", "field_declaration"):
-            self._declaration(node, ctx, template)
-        elif kind == "function_definition":
-            self._declaration(node, ctx, template, definition=True)
-        elif kind in ("alias_declaration", "type_definition", "using_declaration"):
-            self._alias(node, ctx, template)
-        elif kind == "concept_definition":
-            name = node.child_by_field_name("name")
-            if name is not None:
-                self._add(QName(name=_text(name), scope=ctx.scope), "concept", name, node, ctx)
-        elif kind in ("declaration_list", "field_declaration_list"):
-            self._visit_children(node, ctx)
+        """Dispatch a C++ AST node to the matching declaration visitor."""
+        match node.type:
+            case "namespace_definition":
+                name = node.child_by_field_name("name")
+                parts = [part for part in re.split(r"\s*::\s*", _text(name)) if part] if name else ["(anonymous)"]
+                body = node.child_by_field_name("body")
+                if body is not None:
+                    self._visit_children(
+                        body, _CppContext(scope=QName.from_parts(parts, ctx.scope), conditions=ctx.conditions)
+                    )
+            case "linkage_specification":
+                body = node.child_by_field_name("body")
+                if body is not None and body.type == "declaration_list":
+                    self._visit_children(body, ctx)
+                elif body is not None:
+                    self._visit(body, ctx)
+            case kind if kind in _PREPROC:
+                self._preproc(node, ctx)
+            case "template_declaration":
+                self._template(node, ctx)
+            case "template_instantiation":
+                self._instantiation(node, ctx)
+            case kind if kind in _CLASS_TYPES:
+                self._class(node, ctx, template)
+            case "enum_specifier":
+                self._enum(node, ctx)
+            case "declaration" | "field_declaration":
+                self._declaration(node, ctx, template)
+            case "function_definition":
+                self._declaration(node, ctx, template, definition=True)
+            case "alias_declaration" | "type_definition" | "using_declaration":
+                self._alias(node, ctx, template)
+            case "concept_definition":
+                name = node.child_by_field_name("name")
+                if name is not None:
+                    self._add(QName(name=_text(name), scope=ctx.scope), DeclKind.CONCEPT, name, node, ctx)
+            case "declaration_list" | "field_declaration_list":
+                self._visit_children(node, ctx)
 
     def _preproc(self, node: Node, ctx: _CppContext, label: str | None = None) -> None:
+        """Visit preprocessor conditional branches and record each branch condition."""
         condition = node.child_by_field_name("condition") or node.child_by_field_name("name")
         alternative = node.child_by_field_name("alternative")
         if label is None:
@@ -1664,7 +1973,7 @@ class CppExtractor(_Base):
             if child == condition or child == alternative:
                 continue
             if child.type == "access_specifier":
-                access = _text(child).rstrip(":").strip()
+                access = _parse_access(_text(child))
                 continue
             self._visit(child, replace(inner, access=access))
         if alternative is not None:
@@ -1673,6 +1982,7 @@ class CppExtractor(_Base):
             self._preproc(alternative, ctx, alt_label)
 
     def _template(self, node: Node, ctx: _CppContext) -> None:
+        """Extract template constraints and requires clauses, then visit the templated declaration."""
         params = node.child_by_field_name("parameters")
         info = _Template(empty=params is None or params.named_child_count == 0)
         if params is not None:
@@ -1695,25 +2005,34 @@ class CppExtractor(_Base):
             self._visit(child, ctx, info)
 
     def _constraint_terms(self, clause: Node) -> list[QName]:
-        """Concept names in a requires clause, without arguments, which name template parameters."""
+        """Extract concept names from a requires clause without template arguments."""
         terms = []
         for node in _descendants(clause, stop=lambda n: n.type in ("template_type", "qualified_identifier")):
-            if node.type == "template_type":
-                terms.append(QName(name=_text(node.child_by_field_name("name"))))
-            elif node.type == "qualified_identifier":
-                qname = self._qualified(node, None, keep_params=False)
-                if qname is not None:
-                    terms.append(qname)
+            match node.type:
+                case "template_type":
+                    terms.append(QName(name=_text(node.child_by_field_name("name"))))
+                case "qualified_identifier":
+                    qname = self._qualified(node, None, keep_params=False)
+                    if qname is not None:
+                        terms.append(qname)
         return terms
 
     def _instantiation(self, node: Node, ctx: _CppContext) -> None:
+        """Record an explicit class or function template instantiation declaration."""
         type_node = node.child_by_field_name("type")
         if type_node is not None and type_node.type in _CLASS_TYPES:
             name = type_node.child_by_field_name("name")
             if name is not None:
                 qname, _ = self._resolve(name, ctx, None)
                 if qname is not None:
-                    self._add(qname, "explicit_instantiation", name, node, ctx, template="explicit_instantiation")
+                    self._add(
+                        qname,
+                        DeclKind.EXPLICIT_INSTANTIATION,
+                        name,
+                        node,
+                        ctx,
+                        template=TemplateKind.EXPLICIT_INSTANTIATION,
+                    )
             return
         for declarator in node.children_by_field_name("declarator"):
             function, _ = self._function_declarator(declarator)
@@ -1724,15 +2043,16 @@ class CppExtractor(_Base):
                     signature = self._signature(function, type_node, "")
                     self._add(
                         qname,
-                        "explicit_instantiation",
+                        DeclKind.EXPLICIT_INSTANTIATION,
                         name,
                         node,
                         ctx,
                         signature=signature,
-                        template="explicit_instantiation",
+                        template=TemplateKind.EXPLICIT_INSTANTIATION,
                     )
 
     def _class(self, node: Node, ctx: _CppContext, template: _Template | None) -> None:
+        """Record a class, struct, or union definition and visit its member declarations."""
         body = node.child_by_field_name("body")
         name = node.child_by_field_name("name")
         if body is None or name is None:
@@ -1740,11 +2060,17 @@ class CppExtractor(_Base):
         qname, out_of_line = self._resolve(name, ctx, template)
         if qname is None:
             return
-        kind = node.type.split("_")[0]
+        match node.type:
+            case "class_specifier":
+                kind = DeclKind.CLASS
+            case "struct_specifier":
+                kind = DeclKind.STRUCT
+            case _:
+                kind = DeclKind.UNION
         signals, specifiers = self._attributes(node)
         decl = self._add(
             qname,
-            kind,  # type: ignore[arg-type]
+            kind,
             name,
             node,
             ctx,
@@ -1755,12 +2081,13 @@ class CppExtractor(_Base):
             specifiers=specifiers,
             constraints=tuple(template.requires) if template else (),
         )
-        default_access = "private" if kind == "class" else "public"
+        default_access = Access.PRIVATE if kind == DeclKind.CLASS else Access.PUBLIC
         self._visit_children(
             body, _CppContext(scope=decl.qname, access=default_access, conditions=ctx.conditions, class_name=qname.name)
         )
 
     def _enum(self, node: Node, ctx: _CppContext) -> None:
+        """Record an enum definition and visit its enumerator list."""
         name = node.child_by_field_name("name")
         body = node.child_by_field_name("body")
         if name is None or body is None:
@@ -1771,30 +2098,33 @@ class CppExtractor(_Base):
         signals, specifiers = self._attributes(node)
         signals += self._masked_signals(name.start_byte)
         decl = self._add(
-            qname, "enum", name, node, ctx, head_end=body.start_byte, signals=signals, specifiers=specifiers
+            qname, DeclKind.ENUM, name, node, ctx, head_end=body.start_byte, signals=signals, specifiers=specifiers
         )
         self._enumerators(body, replace(ctx, scope=decl.qname, class_name=None))
 
     def _enumerators(self, body: Node, ctx: _CppContext) -> None:
+        """Record enumerators inside ``body``, descending into preprocessor blocks."""
         for child in body.named_children:
-            if child.type == "enumerator":
-                name = child.child_by_field_name("name")
-                if name is not None:
-                    signals, specifiers = self._attributes(child)
-                    signals += self._masked_signals(name.end_byte)
-                    self._add(
-                        QName(name=_text(name), scope=ctx.scope),
-                        "enumerator",
-                        name,
-                        child,
-                        replace(ctx, access="public"),
-                        signals=signals,
-                        specifiers=specifiers,
-                    )
-            elif child.type in _PREPROC:
-                self._enumerators(child, ctx)
+            match child.type:
+                case "enumerator":
+                    name = child.child_by_field_name("name")
+                    if name is not None:
+                        signals, specifiers = self._attributes(child)
+                        signals += self._masked_signals(name.end_byte)
+                        self._add(
+                            QName(name=_text(name), scope=ctx.scope),
+                            DeclKind.ENUMERATOR,
+                            name,
+                            child,
+                            replace(ctx, access=Access.PUBLIC),
+                            signals=signals,
+                            specifiers=specifiers,
+                        )
+                case kind if kind in _PREPROC:
+                    self._enumerators(child, ctx)
 
     def _declaration(self, node: Node, ctx: _CppContext, template: _Template | None, definition: bool = False) -> None:
+        """Record inline type bodies and every declarator in a declaration or function definition."""
         signals, specifiers = self._attributes(node)
         specifiers += tuple(
             _squash(_text(child))
@@ -1810,10 +2140,11 @@ class CppExtractor(_Base):
         )
         type_node = node.child_by_field_name("type")
         if type_node is not None and type_node.child_by_field_name("body") is not None:
-            if type_node.type in _CLASS_TYPES:
-                self._class(type_node, ctx, template)
-            elif type_node.type == "enum_specifier":
-                self._enum(type_node, ctx)
+            match type_node.type:
+                case kind if kind in _CLASS_TYPES:
+                    self._class(type_node, ctx, template)
+                case "enum_specifier":
+                    self._enum(type_node, ctx)
         deleted = any(child.type == "delete_method_clause" for child in node.children)
         declarators = node.children_by_field_name("declarator")
         for declarator in declarators:
@@ -1831,6 +2162,7 @@ class CppExtractor(_Base):
         deleted: bool,
         definition: bool,
     ) -> None:
+        """Record one function, conversion operator, field, or variable declarator."""
         if declarator.type == "operator_cast":
             inner = declarator.child_by_field_name("declarator")
             qname = QName(
@@ -1838,7 +2170,14 @@ class CppExtractor(_Base):
             )
             signature = self._signature(inner, None, "") if inner is not None else Signature()
             self._add(
-                qname, "operator", declarator, node, ctx, signature=signature, signals=signals, specifiers=specifiers
+                qname,
+                DeclKind.OPERATOR,
+                declarator,
+                node,
+                ctx,
+                signature=signature,
+                signals=signals,
+                specifiers=specifiers,
             )
             return
         function, suffix = self._function_declarator(declarator)
@@ -1880,7 +2219,7 @@ class CppExtractor(_Base):
             return
         self._add(
             qname,
-            "field" if ctx.class_name else "variable",
+            DeclKind.FIELD if ctx.class_name else DeclKind.VARIABLE,
             name,
             node,
             ctx,
@@ -1891,24 +2230,27 @@ class CppExtractor(_Base):
         )
 
     def _alias(self, node: Node, ctx: _CppContext, template: _Template | None) -> None:
-        if node.type == "alias_declaration":
-            name = node.child_by_field_name("name")
-            target = node.child_by_field_name("type")
-            names = [name] if name is not None else []
-        elif node.type == "type_definition":
-            target = node.child_by_field_name("type")
-            names = [self._variable_name(d) for d in node.children_by_field_name("declarator")]
-        else:
-            qualified = next(
-                (child for child in node.named_children if child.type in ("qualified_identifier", "identifier")), None
-            )
-            if qualified is None or "namespace" in _text(node).split("using", 1)[-1].split()[:1]:
-                return
-            target = qualified
-            leaf = qualified
-            while leaf.type == "qualified_identifier" and leaf.child_by_field_name("name") is not None:
-                leaf = leaf.child_by_field_name("name")
-            names = [leaf]
+        """Record a C++ type alias, typedef, or using declaration."""
+        match node.type:
+            case "alias_declaration":
+                name = node.child_by_field_name("name")
+                target = node.child_by_field_name("type")
+                names = [name] if name is not None else []
+            case "type_definition":
+                target = node.child_by_field_name("type")
+                names = [self._variable_name(d) for d in node.children_by_field_name("declarator")]
+            case _:
+                qualified = next(
+                    (child for child in node.named_children if child.type in ("qualified_identifier", "identifier")),
+                    None,
+                )
+                if qualified is None or "namespace" in _text(node).split("using", 1)[-1].split()[:1]:
+                    return
+                target = qualified
+                leaf = qualified
+                while leaf.type == "qualified_identifier" and leaf.child_by_field_name("name") is not None:
+                    leaf = leaf.child_by_field_name("name")
+                names = [leaf]
         signals, specifiers = self._attributes(node)
         for name in names:
             if name is None:
@@ -1916,14 +2258,14 @@ class CppExtractor(_Base):
             qname = QName(name=_text(name), scope=ctx.scope, params=tuple(template.constraints) if template else ())
             self._add(
                 qname,
-                "alias",
+                DeclKind.ALIAS,
                 name,
                 node,
                 ctx,
                 signals=signals,
                 specifiers=specifiers,
                 alias_target=_normalize_type(_text(target)) if target is not None else None,
-                template="primary" if template and not template.empty else None,
+                template=TemplateKind.PRIMARY if template and not template.empty else None,
             )
 
     def _add(
@@ -1936,7 +2278,7 @@ class CppExtractor(_Base):
         *,
         signature: Signature | None = None,
         head_end: int | None = None,
-        template: str | None = None,
+        template: TemplateKind | None = None,
         out_of_line: bool = False,
         deleted: bool = False,
         signals: list[DeprecationSignal] | None = None,
@@ -1944,32 +2286,33 @@ class CppExtractor(_Base):
         constraints: tuple[str, ...] = (),
         alias_target: str | None = None,
     ) -> Declaration:
+        """Create and store a C++ Declaration and record its attribute signals."""
         decl = Declaration(
             qname=qname,
-            language="cpp",
+            language=SourceLanguage.CPP,
             kind=kind,
             path=self.path,
             name_ref=self.ref(name),
             head_ref=self.span(node.start_byte, head_end if head_end is not None else node.end_byte),
             signature=signature,
-            access=ctx.access if ctx.access in ("public", "protected", "private") else None,  # type: ignore[arg-type]
+            access=ctx.access,
             specifiers=specifiers,
             constraints=constraints,
             conditions=ctx.conditions,
-            template=template,  # type: ignore[arg-type]
+            template=template,
             deleted=deleted,
             out_of_line=out_of_line,
             deprecations=list(signals or []),
             alias_target=alias_target,
         )
         self.declarations.append(decl)
-        self.signals.extend(signal for signal in decl.deprecations if signal.kind == "cpp_attribute")
+        self.signals.extend(signal for signal in decl.deprecations if signal.kind == SignalKind.CPP_ATTRIBUTE)
         return decl
 
     # Names --------------------------------------------------------------------------------------
 
     def _resolve(self, name: Node, ctx: _CppContext, template: _Template | None) -> tuple[QName | None, bool]:
-        """QName of a declarator name under the current scope, and whether it is qualified."""
+        """Resolve a declarator name in ``ctx`` and return ``(qname, is_qualified)``."""
         if name.type == "qualified_identifier":
             qname = self._qualified(name, ctx.scope, keep_params=True)
             if qname is not None and template and not template.empty and not qname.params:
@@ -1983,6 +2326,7 @@ class CppExtractor(_Base):
         return leaf, False
 
     def _qualified(self, node: Node, base: QName | None, *, keep_params: bool) -> QName | None:
+        """Build a QName from a qualified identifier under ``base``."""
         scope_node = node.child_by_field_name("scope")
         name = node.child_by_field_name("name")
         if scope_node is not None:
@@ -1999,82 +2343,99 @@ class CppExtractor(_Base):
         return leaf
 
     def _scope_qname(self, node: Node, base: QName | None, keep_params: bool) -> QName | None:
-        if node.type == "qualified_identifier":
-            return self._qualified(node, base, keep_params=keep_params)
-        if node.type in ("template_type", "template_function"):
-            params = self._template_args(node) if keep_params else ()
-            return QName(name=_text(node.child_by_field_name("name")), scope=base, params=params)
-        return QName(name=_text(node), scope=base)
+        """Convert a scope prefix AST node into a QName under ``base``."""
+        match node.type:
+            case "qualified_identifier":
+                return self._qualified(node, base, keep_params=keep_params)
+            case "template_type" | "template_function":
+                params = self._template_args(node) if keep_params else ()
+                return QName(name=_text(node.child_by_field_name("name")), scope=base, params=params)
+            case _:
+                return QName(name=_text(node), scope=base)
 
     def _leaf(self, name: Node, scope: QName | None) -> QName | None:
-        kind = name.type
-        if kind in ("template_type", "template_function"):
-            return QName(name=_text(name.child_by_field_name("name")), scope=scope, params=self._template_args(name))
-        if kind == "operator_name":
-            return QName(name=_text(name).replace(" ", ""), scope=scope)
-        if kind == "destructor_name":
-            return QName(name="~" + _text(name).lstrip("~").strip(), scope=scope)
-        if kind in ("identifier", "field_identifier", "type_identifier", "namespace_identifier", "primitive_type"):
-            return QName(name=_text(name), scope=scope)
-        return None
+        """Convert an unqualified leaf name node into a QName under ``scope``."""
+        match name.type:
+            case "template_type" | "template_function":
+                return QName(
+                    name=_text(name.child_by_field_name("name")), scope=scope, params=self._template_args(name)
+                )
+            case "operator_name":
+                return QName(name=_text(name).replace(" ", ""), scope=scope)
+            case "destructor_name":
+                return QName(name="~" + _text(name).lstrip("~").strip(), scope=scope)
+            case "identifier" | "field_identifier" | "type_identifier" | "namespace_identifier" | "primitive_type":
+                return QName(name=_text(name), scope=scope)
+            case _:
+                return None
 
     def _template_args(self, node: Node) -> tuple[QName, ...]:
+        """Extract normalized QName arguments from a template argument list node."""
         arguments = node.child_by_field_name("arguments")
         if arguments is None:
             return ()
         return tuple(self._type_qname(arg) for arg in arguments.named_children if arg.type != "comment")
 
     def _type_qname(self, node: Node) -> QName:
-        """Structured QName for simple named types; normalized text for anything else."""
-        if node.type == "type_descriptor":
-            inner = node.child_by_field_name("type")
-            if inner is not None and node.child_by_field_name("declarator") is None and node.named_child_count == 1:
-                return self._type_qname(inner)
-            return QName(name=_normalize_type(_text(node)))
-        if node.type == "qualified_identifier":
-            return self._qualified(node, None, keep_params=True) or QName(name=_normalize_type(_text(node)))
-        if node.type == "template_type":
-            return QName(name=_text(node.child_by_field_name("name")), params=self._template_args(node))
-        return QName(name=_normalize_type(_text(node)))
+        """Convert a type AST node into a structured QName or normalized type text."""
+        match node.type:
+            case "type_descriptor":
+                inner = node.child_by_field_name("type")
+                if inner is not None and node.child_by_field_name("declarator") is None and node.named_child_count == 1:
+                    return self._type_qname(inner)
+                return QName(name=_normalize_type(_text(node)))
+            case "qualified_identifier":
+                return self._qualified(node, None, keep_params=True) or QName(name=_normalize_type(_text(node)))
+            case "template_type":
+                return QName(name=_text(node.child_by_field_name("name")), params=self._template_args(node))
+            case _:
+                return QName(name=_normalize_type(_text(node)))
 
-    def _template_kind(self, name: Node, template: _Template | None) -> str | None:
+    def _template_kind(self, name: Node, template: _Template | None) -> TemplateKind | None:
+        """Classify a declaration as a primary template, specialization, or non-template."""
         leaf = name
         while leaf.type == "qualified_identifier" and leaf.child_by_field_name("name") is not None:
             leaf = leaf.child_by_field_name("name")
         if leaf.type in ("template_type", "template_function"):
-            return "specialization"
+            return TemplateKind.SPECIALIZATION
         if template is not None:
-            return "specialization" if template.empty else "primary"
+            return TemplateKind.SPECIALIZATION if template.empty else TemplateKind.PRIMARY
         return None
 
     @staticmethod
     def _function_kind(qname: QName, name: Node, ctx: _CppContext, out_of_line: bool) -> DeclKind:
+        """Classify a callable declaration as destructor, operator, constructor, method, or function."""
         leaf = qname.name
         if leaf.startswith("~"):
-            return "destructor"
+            return DeclKind.DESTRUCTOR
         if leaf.startswith("operator"):
-            return "operator"
+            return DeclKind.OPERATOR
         if (ctx.class_name and leaf == ctx.class_name) or (out_of_line and qname.scope and leaf == qname.scope.name):
-            return "constructor"
-        return "method" if ctx.class_name else "function"
+            return DeclKind.CONSTRUCTOR
+        return DeclKind.METHOD if ctx.class_name else DeclKind.FUNCTION
 
     @staticmethod
     def _function_declarator(node: Node | None) -> tuple[Node | None, str]:
+        """Unwrap pointer and reference declarators to find a function declarator and return suffix."""
         suffix = ""
         while node is not None:
-            if node.type == "function_declarator":
-                return node, suffix
-            if node.type not in _WRAPPERS:
-                return None, suffix
-            if node.type == "pointer_declarator":
-                suffix += "*"
-            elif node.type == "reference_declarator":
-                suffix += "&&" if _text(node).lstrip().startswith("&&") else "&"
+            match node.type:
+                case "function_declarator":
+                    return node, suffix
+                case "pointer_declarator":
+                    suffix += "*"
+                case "reference_declarator":
+                    suffix += "&&" if _text(node).lstrip().startswith("&&") else "&"
+                case kind if kind in _WRAPPERS:
+                    pass
+                case _:
+                    return None, suffix
             node = node.child_by_field_name("declarator") or (node.named_children[0] if node.named_children else None)
         return None, suffix
 
     @staticmethod
     def _variable_name(node: Node | None) -> Node | None:
+        """Unwrap declarator wrappers and return the identifier node of a variable or typedef."""
         while node is not None:
             if node.type in ("identifier", "field_identifier", "type_identifier", "qualified_identifier"):
                 return node
@@ -2085,6 +2446,7 @@ class CppExtractor(_Base):
 
     @staticmethod
     def _parameter_name(node: Node | None) -> Node | None:
+        """Unwrap declarator wrappers and return the identifier node of a parameter."""
         while node is not None:
             if node.type in ("identifier", "field_identifier"):
                 return node
@@ -2099,6 +2461,7 @@ class CppExtractor(_Base):
         return None
 
     def _signature(self, function: Node, type_node: Node | None, suffix: str) -> Signature:
+        """Extract parameter types, defaults, qualifiers, and return type into a Signature."""
         params_node = function.child_by_field_name("parameters")
         params = []
         variadic = False
@@ -2125,7 +2488,7 @@ class CppExtractor(_Base):
                     Parameter(
                         name=_text(name) if name is not None else None,
                         type=_normalize_type(text),
-                        kind="cpp",
+                        kind=ParameterKind.CPP,
                         default=_squash(_text(default)) if default is not None else None,
                     )
                 )
@@ -2144,25 +2507,27 @@ class CppExtractor(_Base):
     # Attributes and signals ---------------------------------------------------------------------
 
     def _attributes(self, node: Node) -> tuple[list[DeprecationSignal], tuple[str, ...]]:
-        """Deprecation signals and other attribute names written directly on ``node``."""
+        """Extract deprecation signals and non-deprecation attribute names written on ``node``."""
         signals: list[DeprecationSignal] = []
         names: list[str] = []
         for child in node.children:
-            if child.type == "attribute_declaration":
-                for attribute in child.named_children:
-                    if attribute.type != "attribute":
-                        continue
-                    name = _text(attribute.child_by_field_name("name"))
-                    if name == "deprecated":
-                        arguments = next((c for c in attribute.named_children if c.type == "argument_list"), None)
-                        signals.append(self._attribute_signal(attribute, arguments))
-                    else:
-                        names.append(f"[[{name}]]")
-            elif child.type in ("attribute_specifier", "ms_declspec_modifier") and "deprecated" in _text(child):
-                signals.extend(self._text_signals(child.start_byte, child.end_byte))
+            match child.type:
+                case "attribute_declaration":
+                    for attribute in child.named_children:
+                        if attribute.type != "attribute":
+                            continue
+                        name = _text(attribute.child_by_field_name("name"))
+                        if name == "deprecated":
+                            arguments = next((c for c in attribute.named_children if c.type == "argument_list"), None)
+                            signals.append(self._attribute_signal(attribute, arguments))
+                        else:
+                            names.append(f"[[{name}]]")
+                case "attribute_specifier" | "ms_declspec_modifier" if "deprecated" in _text(child):
+                    signals.extend(self._text_signals(child.start_byte, child.end_byte))
         return signals, tuple(names)
 
     def _declarator_attributes(self, declarator: Node) -> list[DeprecationSignal]:
+        """Collect deprecation signals attached to wrapper nodes around ``declarator``."""
         signals: list[DeprecationSignal] = []
         node: Node | None = declarator
         while node is not None and node.type in _WRAPPERS:
@@ -2172,14 +2537,18 @@ class CppExtractor(_Base):
         return signals
 
     def _attribute_signal(self, attribute: Node, arguments: Node | None) -> DeprecationSignal:
+        """Build a CPP_ATTRIBUTE signal from a ``[[deprecated]]`` AST node and its arguments."""
         message: str | None = None
         literal = True
         if arguments is not None and arguments.named_children:
             message = _cpp_string(arguments.named_children[0])
             literal = message is not None
-        return DeprecationSignal(kind="cpp_attribute", ref=self.ref(attribute), message=message, literal=literal)
+        return DeprecationSignal(
+            kind=SignalKind.CPP_ATTRIBUTE, ref=self.ref(attribute), message=message, literal=literal
+        )
 
     def _text_signals(self, start: int, end: int) -> list[DeprecationSignal]:
+        """Extract a CPP_ATTRIBUTE signal from raw GNU, MSVC, or masked attribute text."""
         text = self.src[start:end].decode("utf-8", "replace")
         if "deprecated" not in text:
             return []
@@ -2187,12 +2556,14 @@ class CppExtractor(_Base):
         message = None
         if call:
             message = "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', call.group(1)))
-        return [DeprecationSignal(kind="cpp_attribute", ref=self.span(start, end), message=message)]
+        return [DeprecationSignal(kind=SignalKind.CPP_ATTRIBUTE, ref=self.span(start, end), message=message)]
 
     def _masked_signals(self, anchor: int) -> list[DeprecationSignal]:
+        """Convert blanked enum attributes stored at ``anchor`` into DeprecationSignal objects."""
         return [signal for span in self.masked_attributes.get(anchor, []) for signal in self._text_signals(*span)]
 
     def _collect_calls(self, root: Node) -> None:
+        """Scan C++ function bodies for deprecation helper, warning, log, and docstring signals."""
         for call in _descendants(root):
             if call.type != "call_expression":
                 continue
@@ -2203,31 +2574,32 @@ class CppExtractor(_Base):
             container = _ancestor(call, ("function_definition", "lambda_expression"))
             body = container.child_by_field_name("body") if container is not None else None
             signal: DeprecationSignal | None = None
-            if callee in _CPP_HELPERS:
-                values = [_cpp_string(arg) for arg in args]
-                what = values[0] if values else None
-                if_node = _ancestor(call, ("if_statement",), body)
-                argument_match = _ARGUMENT_WHAT.match(what or "")
-                signal = DeprecationSignal(
-                    kind="cpp_helper",
-                    ref=self.ref(call),
-                    what=what,
-                    instead=values[1] if len(values) > 1 else None,
-                    earliest_removal_date=values[2] if len(values) > 2 else None,
-                    argument=argument_match.group(1)
-                    if argument_match
-                    else _condition_argument(if_node.child_by_field_name("condition") if if_node else None),
-                    literal=all(value is not None for value in values) and len(values) >= 2,
-                    leading=self._leading(call, body),
-                    in_try=_ancestor(call, ("try_statement",), body) is not None,
-                )
-            elif callee.endswith(("PyErr_WarnEx", "PyErr_WarnFormat", "PyErr_WarnExplicit")):
-                signal = DeprecationSignal(
-                    kind="pyerr_warnex", ref=self.ref(call), message=_squash(_text(arguments))[:200]
-                )
-            elif callee in _LOG_CALLS and "deprecat" in _text(arguments).lower():
-                message = next((value for value in (_cpp_string(arg) for arg in args) if value), None)
-                signal = DeprecationSignal(kind="log_message", ref=self.ref(call), message=message)
+            match callee:
+                case name if name in _CPP_HELPERS:
+                    values = [_cpp_string(arg) for arg in args]
+                    what = values[0] if values else None
+                    if_node = _ancestor(call, ("if_statement",), body)
+                    argument_match = _ARGUMENT_WHAT.match(what or "")
+                    signal = DeprecationSignal(
+                        kind=SignalKind.CPP_HELPER,
+                        ref=self.ref(call),
+                        what=what,
+                        instead=values[1] if len(values) > 1 else None,
+                        earliest_removal_date=values[2] if len(values) > 2 else None,
+                        argument=argument_match.group(1)
+                        if argument_match
+                        else _condition_argument(if_node.child_by_field_name("condition") if if_node else None),
+                        literal=all(value is not None for value in values) and len(values) >= 2,
+                        leading=self._leading(call, body),
+                        in_try=_ancestor(call, ("try_statement",), body) is not None,
+                    )
+                case name if name.endswith(("PyErr_WarnEx", "PyErr_WarnFormat", "PyErr_WarnExplicit")):
+                    signal = DeprecationSignal(
+                        kind=SignalKind.PYERR_WARNEX, ref=self.ref(call), message=_squash(_text(arguments))[:200]
+                    )
+                case name if name in _LOG_CALLS and "deprecat" in _text(arguments).lower():
+                    message = next((value for value in (_cpp_string(arg) for arg in args) if value), None)
+                    signal = DeprecationSignal(kind=SignalKind.LOG_MESSAGE, ref=self.ref(call), message=message)
             if signal is None:
                 continue
             self.signals.append(signal)
@@ -2242,6 +2614,7 @@ class CppExtractor(_Base):
                         self._doc_notes[(container.start_byte, container.end_byte)].append(signal)
 
     def _leading(self, call: Node, body: Node | None) -> bool:
+        """Return True if no earlier non-helper statement runs before ``call`` in ``body``."""
         if body is None:
             return True
         top = call
@@ -2262,6 +2635,7 @@ class CppExtractor(_Base):
         return True
 
     def _collect_pragmas(self) -> None:
+        """Record all ``-Wdeprecated`` pragma suppressions found in this file."""
         for pattern in (_PRAGMA, _PRAGMA_OPERATOR):
             for match in pattern.finditer(self.src):
                 self.suppressions.append(
@@ -2271,6 +2645,7 @@ class CppExtractor(_Base):
     # Bindings -----------------------------------------------------------------------------------
 
     def _collect_bindings(self, root: Node) -> None:
+        """Extract nanobind function, class, enum, and member registrations under ``root``."""
         seen_classes: set[tuple[int, int]] = set()
         for call in _descendants(root):
             if call.type != "call_expression":
@@ -2285,21 +2660,23 @@ class CppExtractor(_Base):
             ):
                 template_function = template_function.child_by_field_name("name")
             if template_function.type == "template_function":
-                base = _text(template_function.child_by_field_name("name"))
-                if base == "bind_function":
-                    self._bind_function(call, template_function)
-                elif base in ("class_", "enum_") and (call.start_byte, call.end_byte) not in seen_classes:
-                    seen_classes.add((call.start_byte, call.end_byte))
-                    qname = self._class_binding(call)
-                    if qname is not None:
-                        args = call.child_by_field_name("arguments").named_children
-                        self._binding_decl(qname, "enum" if base == "enum_" else "class", args[1], call, None, None, ())
+                match _text(template_function.child_by_field_name("name")):
+                    case "bind_function":
+                        self._bind_function(call, template_function)
+                    case ("class_" | "enum_") as base if (call.start_byte, call.end_byte) not in seen_classes:
+                        seen_classes.add((call.start_byte, call.end_byte))
+                        qname = self._class_binding(call)
+                        if qname is not None:
+                            args = call.child_by_field_name("arguments").named_children
+                            kind = DeclKind.ENUM if base == "enum_" else DeclKind.CLASS
+                            self._binding_decl(qname, kind, args[1], call, None, None, ())
             elif function.type == "field_expression":
                 member = _text(function.child_by_field_name("field"))
                 if member in ("def", "def_static", "def_prop_ro", "def_prop_rw", "def_rw", "def_ro", "value"):
                     self._binding_member(call, member, function.child_by_field_name("argument"))
 
     def _bind_function(self, call: Node, template_function: Node) -> None:
+        """Record one or more function overloads registered through ``ttnn::bind_function``."""
         names = [_cpp_string(arg) for arg in template_function.child_by_field_name("arguments").named_children]
         if not names or names[0] is None:
             return
@@ -2323,11 +2700,14 @@ class CppExtractor(_Base):
                     arg for arg in overload.child_by_field_name("arguments").named_children if arg.type != "comment"
                 ]
                 if inner:
-                    self._binding_decl(qname, "function", name_node, call, inner[0], inner[1:], doc_signals, full_name)
+                    self._binding_decl(
+                        qname, DeclKind.FUNCTION, name_node, call, inner[0], inner[1:], doc_signals, full_name
+                    )
         elif args:
-            self._binding_decl(qname, "function", name_node, call, args[0], args[1:], doc_signals, full_name)
+            self._binding_decl(qname, DeclKind.FUNCTION, name_node, call, args[0], args[1:], doc_signals, full_name)
 
     def _binding_member(self, call: Node, member: str, owner: Node | None) -> None:
+        """Record a method, property, field, enumerator, or module function bound on ``owner``."""
         args = [arg for arg in call.child_by_field_name("arguments").named_children if arg.type != "comment"]
         if not args or owner is None:
             return
@@ -2342,17 +2722,21 @@ class CppExtractor(_Base):
                 name, rest = "__init__", args
             else:
                 return
-        if scope == "module":
+        if scope == _BindingOwner.MODULE:
             if member != "def":
                 return
-            qname, kind = QName(name=name, scope=_BINDING_SCOPE), "function"
+            qname, kind = QName(name=name, scope=_BINDING_SCOPE), DeclKind.FUNCTION
         else:
-            qname = QName(name=name, scope=scope)  # type: ignore[arg-type]
-            kind = {
-                "def": "constructor" if name == "__init__" else "method",
-                "def_static": "method",
-                "value": "enumerator",
-            }.get(member, "field")
+            qname = QName(name=name, scope=scope)
+            match member:
+                case "def":
+                    kind = DeclKind.CONSTRUCTOR if name == "__init__" else DeclKind.METHOD
+                case "def_static":
+                    kind = DeclKind.METHOD
+                case "value":
+                    kind = DeclKind.ENUMERATOR
+                case _:
+                    kind = DeclKind.FIELD
         target = rest[0] if rest and member != "value" and name != "__init__" else None
         nb_args = rest[1:] if target is not None else rest
         docs = [
@@ -2363,8 +2747,8 @@ class CppExtractor(_Base):
         ]
         self._binding_decl(qname, kind, first, call, target, nb_args if member in ("def", "def_static") else None, docs)
 
-    def _binding_owner(self, node: Node) -> QName | str | None:
-        """Class bound by the receiver of a ``.def`` chain, "module" for a module, or None if unknown."""
+    def _binding_owner(self, node: Node) -> QName | _BindingOwner | None:
+        """Resolve the bound class QName or module sentinel for a ``.def`` receiver expression."""
         while node.type == "call_expression":
             function = node.child_by_field_name("function")
             if function is not None and function.type == "field_expression":
@@ -2376,6 +2760,7 @@ class CppExtractor(_Base):
         return None
 
     def _class_binding(self, call: Node) -> QName | None:
+        """Return the Python QName registered by an ``nb::class_`` or ``nb::enum_`` call."""
         function = call.child_by_field_name("function")
         leaf = function
         while leaf is not None and leaf.type == "qualified_identifier":
@@ -2390,13 +2775,14 @@ class CppExtractor(_Base):
         name = _cpp_string(args[1]) if len(args) > 1 else None
         return QName(name=name, scope=_BINDING_SCOPE) if name else None
 
-    def _binding_variable(self, identifier: Node) -> QName | str | None:
+    def _binding_variable(self, identifier: Node) -> QName | _BindingOwner | None:
+        """Look up the class QName or module sentinel bound to local variable ``identifier``."""
         function = _ancestor(identifier, ("function_definition",))
         if function is None:
             return None
         key = (function.start_byte, function.end_byte)
         if key not in self._binding_vars:
-            variables: dict[str, QName | str] = {}
+            variables: dict[str, QName | _BindingOwner] = {}
             declarator = function.child_by_field_name("declarator")
             params = declarator.child_by_field_name("parameters") if declarator is not None else None
             for param in params.named_children if params is not None else []:
@@ -2405,7 +2791,7 @@ class CppExtractor(_Base):
                 if name is None:
                     continue
                 if "module_" in param_type:
-                    variables[_text(name)] = "module"
+                    variables[_text(name)] = _BindingOwner.MODULE
                 elif "class_<" in param_type or "enum_<" in param_type:
                     cpp_name = re.search(r"<\s*([\w:]+)", param_type)
                     if cpp_name:
@@ -2419,12 +2805,12 @@ class CppExtractor(_Base):
                         if qname is not None:
                             variables[_text(name)] = qname
                         elif "def_submodule" in _text(value.child_by_field_name("function")):
-                            variables[_text(name)] = "module"
+                            variables[_text(name)] = _BindingOwner.MODULE
             self._binding_vars[key] = variables
         return self._binding_vars[key].get(_text(identifier))
 
     def _doc_signals(self, call: Node, doc: Node | None) -> list[DeprecationSignal]:
-        """Notes in a literal or local-variable docstring; for a computed docstring, notes anywhere in the function."""
+        """Extract deprecation notes from a binding docstring argument or its enclosing function."""
         container = _ancestor(call, ("function_definition",))
         if doc is not None and doc.type == "identifier" and container is not None:
             doc = self._local_string(container, _text(doc)) or doc
@@ -2435,7 +2821,7 @@ class CppExtractor(_Base):
         return list(self._doc_notes.get((container.start_byte, container.end_byte), []))
 
     def _local_string(self, function: Node, name: str) -> Node | None:
-        """String literal initializing the local variable ``name`` in ``function``."""
+        """Find the string literal initializer for local variable ``name`` in ``function``."""
         for node in _descendants(function):
             if node.type == "init_declarator":
                 value = node.child_by_field_name("value")
@@ -2452,7 +2838,7 @@ class CppExtractor(_Base):
     def _binding_decl(
         self,
         qname: QName,
-        kind: str,
+        kind: DeclKind,
         name_node: Node,
         call: Node,
         target: Node | None,
@@ -2460,8 +2846,8 @@ class CppExtractor(_Base):
         doc_signals: Sequence[DeprecationSignal],
         public_name: str | None = None,
     ) -> None:
+        """Create and store a nanobind Declaration with its signature and deprecation signals."""
         signals: list[DeprecationSignal] = list(doc_signals)
-        target_text = None
         if target is not None:
             target_text = _squash(_text(target))
             if target.type == "lambda_expression":
@@ -2469,33 +2855,33 @@ class CppExtractor(_Base):
             else:
                 leaf = re.sub(r"^&", "", target_text).split("::")[-1].split("<")[0].strip()
                 for _, decl in self._functions.get(leaf, []):
-                    signals += [s for s in decl.deprecations if s.kind != "cpp_attribute"]
+                    signals += [s for s in decl.deprecations if s.kind != SignalKind.CPP_ATTRIBUTE]
         signature = self._nb_signature(nb_args) if nb_args is not None else None
         self.declarations.append(
             Declaration(
                 qname=qname,
-                language="binding",
-                kind=kind,  # type: ignore[arg-type]
+                language=SourceLanguage.BINDING,
+                kind=kind,
                 path=self.path,
                 name_ref=self.ref(name_node),
                 head_ref=self.ref(call),
                 signature=signature,
                 deprecations=signals,
-                binding_target=target_text,
                 public_names=(public_name,) if public_name else (),
             )
         )
 
     def _nb_signature(self, nb_args: Sequence[Node]) -> Signature:
+        """Build a Python-like Signature from nanobind ``arg``, ``kw_only``, and ``pos_only`` items."""
         params: list[Parameter] = []
-        kind: ParameterKind = "positional_or_keyword"
+        kind = ParameterKind.POSITIONAL_OR_KEYWORD
         for arg in nb_args:
             callee = _squash(_text(arg.child_by_field_name("function"))) if arg.type == "call_expression" else ""
             if callee.endswith("kw_only"):
-                kind = "keyword_only"
+                kind = ParameterKind.KEYWORD_ONLY
                 continue
             if callee.endswith("pos_only"):
-                params = [replace_param(p, kind="positional_only") for p in params]
+                params = [replace_param(p, kind=ParameterKind.POSITIONAL_ONLY) for p in params]
                 continue
             parsed = self._nb_arg(arg)
             if parsed is not None:
@@ -2504,6 +2890,7 @@ class CppExtractor(_Base):
 
     @staticmethod
     def _nb_arg(node: Node) -> tuple[str, str | None] | None:
+        """Extract ``(name, default)`` from one nanobind ``nb::arg`` or ``_a`` expression."""
         default = None
         if node.type == "assignment_expression":
             default = _squash(_text(node.child_by_field_name("right")))
@@ -2531,6 +2918,7 @@ class CppExtractor(_Base):
 
 
 def replace_param(param: Parameter, **changes: str) -> Parameter:
+    """Return a copy of ``param`` with fields updated from ``changes``."""
     return param.model_copy(update=changes)
 
 
@@ -2549,6 +2937,7 @@ class PythonExtractor(_Base):
     """Extracts Python declarations, exports, helper/warning/log calls, and docstring notes."""
 
     def __init__(self, path: str, src: bytes, blob: str | None, revision: str | None):
+        """Parse ``src`` with tree-sitter-python and compute its module metadata."""
         super().__init__(path, src, blob, revision)
         self.tree = Parser(PYTHON_LANGUAGE).parse(src)
         self.module = python_module(path)
@@ -2558,6 +2947,7 @@ class PythonExtractor(_Base):
         self._containers: dict[tuple[int, int], Declaration] = {}
 
     def run(self) -> FileInventory:
+        """Extract all Python declarations, exports, signals, and syntax issues into a FileInventory."""
         root = self.tree.root_node
         self.collect_issues(root)
         module_qname = QName.from_parts(self.module.split("."))
@@ -2567,7 +2957,7 @@ class PythonExtractor(_Base):
             path=self.path,
             blob=self.blob,
             revision=self.revision,
-            language="python",
+            language=FileLanguage.PYTHON,
             declarations=self.declarations,
             issues=self.issues,
             signals=self.signals,
@@ -2576,53 +2966,57 @@ class PythonExtractor(_Base):
         )
 
     def _block(self, node: Node, ctx: _PythonContext) -> None:
+        """Visit every named statement inside a Python block or module node."""
         for statement in node.named_children:
             self._statement(statement, ctx)
 
     def _statement(self, node: Node, ctx: _PythonContext, decorators: Sequence[Node] = ()) -> None:
-        kind = node.type
-        if kind == "decorated_definition":
-            definition = node.child_by_field_name("definition")
-            if definition is not None:
-                self._statement(definition, ctx, [c for c in node.named_children if c.type == "decorator"])
-        elif kind == "function_definition":
-            self._function(node, ctx, decorators)
-        elif kind == "class_definition":
-            self._class(node, ctx, decorators)
-        elif kind == "expression_statement":
-            self._assignment(node, ctx)
-        elif kind == "import_from_statement" and ctx.module_level and self.is_package:
-            self._import_from(node)
-        elif kind == "if_statement":
-            condition = _squash(_text(node.child_by_field_name("condition")))
-            consequence = node.child_by_field_name("consequence")
-            if consequence is not None:
-                self._block(consequence, replace(ctx, conditions=ctx.conditions + (f"if {condition}",)))
-            for alternative in node.children_by_field_name("alternative"):
-                label = f"not ({condition})"
-                if alternative.type == "elif_clause":
-                    label += f" and {_squash(_text(alternative.child_by_field_name('condition')))}"
-                body = alternative.child_by_field_name("consequence") or alternative.child_by_field_name("body")
-                if body is not None:
-                    self._block(body, replace(ctx, conditions=ctx.conditions + (label,)))
-        elif kind == "try_statement":
-            for child in node.named_children:
-                if child.type == "block":
-                    self._block(child, replace(ctx, conditions=ctx.conditions + ("try",)))
-                elif child.type in ("except_clause", "else_clause", "finally_clause"):
-                    body = next((c for c in child.named_children if c.type == "block"), None)
+        """Dispatch a Python statement node to the matching extractor method."""
+        match node.type:
+            case "decorated_definition":
+                definition = node.child_by_field_name("definition")
+                if definition is not None:
+                    self._statement(definition, ctx, [c for c in node.named_children if c.type == "decorator"])
+            case "function_definition":
+                self._function(node, ctx, decorators)
+            case "class_definition":
+                self._class(node, ctx, decorators)
+            case "expression_statement":
+                self._assignment(node, ctx)
+            case "import_from_statement" if ctx.module_level and self.is_package:
+                self._import_from(node)
+            case "if_statement":
+                condition = _squash(_text(node.child_by_field_name("condition")))
+                consequence = node.child_by_field_name("consequence")
+                if consequence is not None:
+                    self._block(consequence, replace(ctx, conditions=ctx.conditions + (f"if {condition}",)))
+                for alternative in node.children_by_field_name("alternative"):
+                    label = f"not ({condition})"
+                    if alternative.type == "elif_clause":
+                        label += f" and {_squash(_text(alternative.child_by_field_name('condition')))}"
+                    body = alternative.child_by_field_name("consequence") or alternative.child_by_field_name("body")
                     if body is not None:
-                        label = _squash(_text(child).split(":", 1)[0])
                         self._block(body, replace(ctx, conditions=ctx.conditions + (label,)))
+            case "try_statement":
+                for child in node.named_children:
+                    match child.type:
+                        case "block":
+                            self._block(child, replace(ctx, conditions=ctx.conditions + ("try",)))
+                        case "except_clause" | "else_clause" | "finally_clause":
+                            body = next((c for c in child.named_children if c.type == "block"), None)
+                            if body is not None:
+                                label = _squash(_text(child).split(":", 1)[0])
+                                self._block(body, replace(ctx, conditions=ctx.conditions + (label,)))
 
     def _function(self, node: Node, ctx: _PythonContext, decorators: Sequence[Node]) -> None:
+        """Record a Python function, method, or constructor declaration and register its body span."""
         name = node.child_by_field_name("name")
         body = node.child_by_field_name("body")
         qname = QName(name=_text(name), scope=ctx.scope)
         decorator_texts = tuple(_squash(_text(d)).lstrip("@").strip() for d in decorators)
-        kind: DeclKind = "method" if ctx.class_name else "function"
+        kind = DeclKind.METHOD if ctx.class_name else DeclKind.FUNCTION
         if ctx.class_name and qname.name == "__init__":
-            kind = "constructor"
+            kind = DeclKind.CONSTRUCTOR
         docstring, docstring_ref = self._docstring(body)
         decl = self._add(
             qname,
@@ -2640,6 +3034,7 @@ class PythonExtractor(_Base):
         self._containers[(node.start_byte, node.end_byte)] = decl
 
     def _class(self, node: Node, ctx: _PythonContext, decorators: Sequence[Node]) -> None:
+        """Record a Python class declaration and visit its body statements."""
         name = node.child_by_field_name("name")
         body = node.child_by_field_name("body")
         qname = QName(name=_text(name), scope=ctx.scope)
@@ -2647,7 +3042,7 @@ class PythonExtractor(_Base):
         superclasses = node.child_by_field_name("superclasses")
         self._add(
             qname,
-            "class",
+            DeclKind.CLASS,
             name,
             node,
             ctx,
@@ -2663,6 +3058,7 @@ class PythonExtractor(_Base):
             )
 
     def _assignment(self, node: Node, ctx: _PythonContext) -> None:
+        """Record literal ``__all__`` lists and module or class attribute assignments."""
         for child in node.named_children:
             if child.type != "assignment":
                 continue
@@ -2677,7 +3073,7 @@ class PythonExtractor(_Base):
                 continue
             self._add(
                 QName(name=name, scope=ctx.scope),
-                "field" if ctx.class_name else "variable",
+                DeclKind.FIELD if ctx.class_name else DeclKind.VARIABLE,
                 left,
                 child,
                 ctx,
@@ -2687,6 +3083,7 @@ class PythonExtractor(_Base):
             )
 
     def _import_from(self, node: Node) -> None:
+        """Record package re-exports from a module-level ``from ... import ...`` statement."""
         module_node = node.child_by_field_name("module_name")
         module = self._resolve_module(module_node)
         if module is None:
@@ -2707,21 +3104,24 @@ class PythonExtractor(_Base):
             )
 
     def _resolve_module(self, node: Node | None) -> str | None:
+        """Resolve an absolute or relative import target node into a dotted module name."""
         if node is None:
             return None
-        if node.type == "dotted_name":
-            return _text(node)
-        if node.type == "relative_import":
-            prefix = next((c for c in node.children if c.type == "import_prefix"), None)
-            dots = len(_text(prefix))
-            parts = self.module.split(".")
-            if not self.is_package:
-                parts = parts[:-1]
-            if dots > 1:
-                parts = parts[: len(parts) - (dots - 1)]
-            name = next((c for c in node.named_children if c.type == "dotted_name"), None)
-            return ".".join(parts + ([_text(name)] if name is not None else []))
-        return None
+        match node.type:
+            case "dotted_name":
+                return _text(node)
+            case "relative_import":
+                prefix = next((c for c in node.children if c.type == "import_prefix"), None)
+                dots = len(_text(prefix))
+                parts = self.module.split(".")
+                if not self.is_package:
+                    parts = parts[:-1]
+                if dots > 1:
+                    parts = parts[: len(parts) - (dots - 1)]
+                name = next((c for c in node.named_children if c.type == "dotted_name"), None)
+                return ".".join(parts + ([_text(name)] if name is not None else []))
+            case _:
+                return None
 
     def _add(
         self,
@@ -2739,13 +3139,14 @@ class PythonExtractor(_Base):
         specifiers: tuple[str, ...] = (),
         public_names: tuple[str, ...] = (),
     ) -> Declaration:
+        """Create and store a Python Declaration along with any docstring deprecation signals."""
         signals = []
         if docstring and docstring_ref is not None and "deprecated" in docstring.lower():
             signals = self.note_signals(docstring_ref.start_byte, docstring_ref.end_byte)
             self.signals.extend(signals)
         decl = Declaration(
             qname=qname,
-            language="python",
+            language=SourceLanguage.PYTHON,
             kind=kind,
             path=self.path,
             name_ref=self.ref(name),
@@ -2763,6 +3164,7 @@ class PythonExtractor(_Base):
         return decl
 
     def _docstring(self, body: Node | None) -> tuple[str | None, SourceRef | None]:
+        """Return the leading docstring text and SourceRef of ``body``, or ``(None, None)``."""
         if body is None or not body.named_children:
             return None, None
         first = body.named_children[0]
@@ -2774,6 +3176,7 @@ class PythonExtractor(_Base):
 
     @staticmethod
     def _registered_names(decorators: Sequence[Node]) -> Iterator[str]:
+        """Yield literal public names passed to ``register_python_operation`` decorators."""
         for decorator in decorators:
             call = decorator.named_children[0] if decorator.named_children else None
             if (
@@ -2789,37 +3192,43 @@ class PythonExtractor(_Base):
                         yield value
 
     def _parameters(self, node: Node) -> Signature:
+        """Extract Python function parameters, kinds, defaults, and return annotation into a Signature."""
         params_node = node.child_by_field_name("parameters")
         params: list[Parameter] = []
-        kind: ParameterKind = "positional_or_keyword"
+        kind = ParameterKind.POSITIONAL_OR_KEYWORD
         for child in params_node.named_children if params_node is not None else []:
             kind_now = kind
             default = None
             annotation = None
             target = child
-            if child.type == "positional_separator":
-                params = [
-                    replace_param(p, kind="positional_only") if p.kind == "positional_or_keyword" else p for p in params
-                ]
-                continue
-            if child.type == "keyword_separator":
-                kind = "keyword_only"
-                continue
-            if child.type in ("default_parameter", "typed_default_parameter"):
-                target = child.child_by_field_name("name")
-                default = _squash(_text(child.child_by_field_name("value")))
-                annotation = child.child_by_field_name("type")
-            elif child.type == "typed_parameter":
-                target = child.named_children[0]
-                annotation = child.child_by_field_name("type")
+            match child.type:
+                case "positional_separator":
+                    params = [
+                        replace_param(p, kind=ParameterKind.POSITIONAL_ONLY)
+                        if p.kind == ParameterKind.POSITIONAL_OR_KEYWORD
+                        else p
+                        for p in params
+                    ]
+                    continue
+                case "keyword_separator":
+                    kind = ParameterKind.KEYWORD_ONLY
+                    continue
+                case "default_parameter" | "typed_default_parameter":
+                    target = child.child_by_field_name("name")
+                    default = _squash(_text(child.child_by_field_name("value")))
+                    annotation = child.child_by_field_name("type")
+                case "typed_parameter":
+                    target = child.named_children[0]
+                    annotation = child.child_by_field_name("type")
             if target is None:
                 continue
-            if target.type == "list_splat_pattern":
-                kind_now, kind = "var_positional", "keyword_only"
-                target = target.named_children[0] if target.named_children else target
-            elif target.type == "dictionary_splat_pattern":
-                kind_now = "var_keyword"
-                target = target.named_children[0] if target.named_children else target
+            match target.type:
+                case "list_splat_pattern":
+                    kind_now, kind = ParameterKind.VAR_POSITIONAL, ParameterKind.KEYWORD_ONLY
+                    target = target.named_children[0] if target.named_children else target
+                case "dictionary_splat_pattern":
+                    kind_now = ParameterKind.VAR_KEYWORD
+                    target = target.named_children[0] if target.named_children else target
             if target.type != "identifier":
                 continue
             params.append(
@@ -2834,6 +3243,7 @@ class PythonExtractor(_Base):
         return Signature(parameters=tuple(params), return_type=_squash(_text(return_type)) if return_type else None)
 
     def _collect_calls(self, root: Node) -> None:
+        """Scan TTNN Python calls for helper, warning, and log deprecation signals."""
         if not self.path.startswith("ttnn/"):
             return
         for call in _descendants(root):
@@ -2851,56 +3261,57 @@ class PythonExtractor(_Base):
             container = _ancestor(call, ("function_definition",))
             body = container.child_by_field_name("body") if container is not None else None
             signal = None
-            if leaf == "warn_deprecated" and self.path != PYTHON_HELPER_PATH:
-                values = [_python_string(arg) for arg in positional[:2]]
-                for name in ("what", "instead"):
-                    if name in keywords:
-                        values.append(_python_string(keywords[name]))
-                date_node = keywords.get("earliest_removal_date")
-                date = _python_string(date_node) if date_node is not None else None
-                what = values[0] if values else None
-                if_node = _ancestor(call, ("if_statement",), body)
-                argument_match = _ARGUMENT_WHAT.match(what or "")
-                signal = DeprecationSignal(
-                    kind="python_helper",
-                    ref=self.ref(call),
-                    what=what,
-                    instead=values[1] if len(values) > 1 else None,
-                    earliest_removal_date=date,
-                    argument=argument_match.group(1)
-                    if argument_match
-                    else _condition_argument(if_node.child_by_field_name("condition") if if_node else None),
-                    keywords=tuple(sorted(keywords)),
-                    literal=len(values) >= 2
-                    and all(value is not None for value in values)
-                    and (date_node is None or date is not None),
-                    leading=self._leading(call, body),
-                    in_try=_ancestor(call, ("try_statement",), body) is not None,
-                )
-            elif callee in ("warnings.warn", "warn", "_warnings.warn") and self.path != PYTHON_HELPER_PATH:
-                category_node = keywords.get("category") or (positional[1] if len(positional) > 1 else None)
-                category = _text(category_node).rsplit(".", 1)[-1] if category_node is not None else "UserWarning"
-                if category in DEPRECATION_CATEGORIES:
+            match leaf:
+                case "warn_deprecated" if self.path != PYTHON_HELPER_PATH:
+                    values = [_python_string(arg) for arg in positional[:2]]
+                    for name in ("what", "instead"):
+                        if name in keywords:
+                            values.append(_python_string(keywords[name]))
+                    date_node = keywords.get("earliest_removal_date")
+                    date = _python_string(date_node) if date_node is not None else None
+                    what = values[0] if values else None
+                    if_node = _ancestor(call, ("if_statement",), body)
+                    argument_match = _ARGUMENT_WHAT.match(what or "")
                     signal = DeprecationSignal(
-                        kind="warnings_warn",
+                        kind=SignalKind.PYTHON_HELPER,
                         ref=self.ref(call),
-                        message=_python_string(positional[0]) if positional else None,
-                        category=category,
+                        what=what,
+                        instead=values[1] if len(values) > 1 else None,
+                        earliest_removal_date=date,
+                        argument=argument_match.group(1)
+                        if argument_match
+                        else _condition_argument(if_node.child_by_field_name("condition") if if_node else None),
                         keywords=tuple(sorted(keywords)),
+                        literal=len(values) >= 2
+                        and all(value is not None for value in values)
+                        and (date_node is None or date is not None),
+                        leading=self._leading(call, body),
+                        in_try=_ancestor(call, ("try_statement",), body) is not None,
                     )
-            elif leaf in ("warning", "warn") and callee.split(".")[0] in (
-                "logger",
-                "logging",
-                "log",
-                "_logger",
-                "LOGGER",
-            ):
-                if "deprecat" in _text(arguments).lower():
-                    signal = DeprecationSignal(
-                        kind="log_message",
-                        ref=self.ref(call),
-                        message=_python_string(positional[0]) if positional else None,
-                    )
+                case _ if callee in ("warnings.warn", "warn", "_warnings.warn") and self.path != PYTHON_HELPER_PATH:
+                    category_node = keywords.get("category") or (positional[1] if len(positional) > 1 else None)
+                    category = _text(category_node).rsplit(".", 1)[-1] if category_node is not None else "UserWarning"
+                    if category in DEPRECATION_CATEGORIES:
+                        signal = DeprecationSignal(
+                            kind=SignalKind.WARNINGS_WARN,
+                            ref=self.ref(call),
+                            message=_python_string(positional[0]) if positional else None,
+                            category=category,
+                            keywords=tuple(sorted(keywords)),
+                        )
+                case "warning" | "warn" if callee.split(".")[0] in (
+                    "logger",
+                    "logging",
+                    "log",
+                    "_logger",
+                    "LOGGER",
+                ):
+                    if "deprecat" in _text(arguments).lower():
+                        signal = DeprecationSignal(
+                            kind=SignalKind.LOG_MESSAGE,
+                            ref=self.ref(call),
+                            message=_python_string(positional[0]) if positional else None,
+                        )
             if signal is None:
                 continue
             self.signals.append(signal)
@@ -2908,6 +3319,7 @@ class PythonExtractor(_Base):
                 self._containers[(container.start_byte, container.end_byte)].deprecations.append(signal)
 
     def _leading(self, call: Node, body: Node | None) -> bool:
+        """Return True if no earlier non-helper statement runs before ``call`` in ``body``."""
         if body is None:
             return True
         top = call
@@ -2931,23 +3343,26 @@ class Extractor:
     """Parses blobs into inventories, cached by blob so history walks reuse results."""
 
     def __init__(self) -> None:
+        """Initialize an empty extraction cache keyed by path, revision, and blob hash."""
         self._cache: dict[tuple[str, str | None, str], FileInventory] = {}
 
     def extract(self, path: str, content: bytes, blob: str | None, revision: str | None) -> FileInventory:
+        """Parse ``content`` for ``path`` into a cached FileInventory."""
         key = (path, revision, blob or hashlib.sha1(content).hexdigest())
         if key not in self._cache:
-            if path.endswith(".py"):
-                inventory = PythonExtractor(path, content, blob, revision).run()
-            elif path.endswith(CPP_SUFFIXES):
-                inventory = CppExtractor(path, content, blob, revision).run()
-            else:
-                inventory = FileInventory(path=path, blob=blob, revision=revision, language="other")
+            match path:
+                case p if p.endswith(".py"):
+                    inventory = PythonExtractor(path, content, blob, revision).run()
+                case p if p.endswith(CPP_SUFFIXES):
+                    inventory = CppExtractor(path, content, blob, revision).run()
+                case _:
+                    inventory = FileInventory(path=path, blob=blob, revision=revision, language=FileLanguage.OTHER)
             self._cache[key] = inventory
         return self._cache[key]
 
 
 def parseable(path: str) -> bool:
-    """API-root files whose declarations or registrations can affect the public surfaces."""
+    """Return True if ``path`` belongs to an API root that the checker parses."""
     if path.startswith(METALIUM_ROOT):
         return path.endswith(HEADER_SUFFIXES)
     if path.startswith(TTNN_PYTHON_ROOT):
@@ -2958,12 +3373,12 @@ def parseable(path: str) -> bool:
 
 
 def is_device_code(path: str) -> bool:
-    """TTNN device kernels and their libraries: compiled for the device, never part of a host API."""
+    """Return True if ``path`` is inside a device kernel directory."""
     return bool(re.search(r"/(kernels?|kernels_\w+|kernel_lib)/", path))
 
 
 def on_api_surface(path: str) -> bool:
-    """Files whose declarations ApiFilter can turn into public symbols."""
+    """Return True if ApiFilter can produce public symbols from ``path``."""
     if path.startswith(METALIUM_ROOT):
         return path.endswith(HEADER_SUFFIXES)
     if path.startswith(TTNN_PYTHON_ROOT):
@@ -2982,20 +3397,23 @@ _TTNN_CPP_PRIVATE = re.compile(r"/(device|kernels?|kernels_\w+|kernel_lib)/")
 
 
 def metalium_tier(path: str) -> Tier | None:
-    """Stability tier of a Metalium header from its location under tt_metal/api/."""
+    """Return the Metalium stability tier for a header path under ``tt_metal/api/``."""
     rel = path[len(METALIUM_ROOT) :]
-    if rel.startswith("tt-metalium/internal/") or rel.startswith("internal/"):
-        return "internal"
-    if rel.startswith("tt-metalium/experimental/"):
-        return "experimental"
-    if rel.startswith("tt-metalium/") and "/legacy/" in rel:
-        return "legacy"
-    if rel.startswith("tt-metalium/"):
-        return "stable"
-    return None
+    match rel:
+        case p if p.startswith(("tt-metalium/internal/", "internal/")):
+            return Tier.INTERNAL
+        case p if p.startswith("tt-metalium/experimental/"):
+            return Tier.EXPERIMENTAL
+        case p if p.startswith("tt-metalium/") and "/legacy/" in p:
+            return Tier.LEGACY
+        case p if p.startswith("tt-metalium/"):
+            return Tier.STABLE
+        case _:
+            return None
 
 
 def _cpp_exclusion(decl: Declaration, excluded_scopes: set[QName]) -> str | None:
+    """Return an exclusion reason if ``decl`` is not part of the public C++ surface, else None."""
     names = [qname.name for qname in decl.qname.chain()]
     if decl.out_of_line:
         return "out-of-line definition of a member declared elsewhere"
@@ -3003,7 +3421,7 @@ def _cpp_exclusion(decl: Declaration, excluded_scopes: set[QName]) -> str | None
         return "anonymous namespace"
     if any(name in ("detail", "details") for name in names[:-1]):
         return "implementation namespace"
-    if decl.access == "private":
+    if decl.access == Access.PRIVATE:
         return "private member"
     if decl.deleted:
         return "deleted function"
@@ -3018,55 +3436,58 @@ class ApiFilter:
     """Selects public symbols from complete inventories and assigns their comparison keys."""
 
     def build(self, inventories: dict[str, FileInventory]) -> ApiSurface:
+        """Filter file inventories into an ApiSurface of public symbols and exclusions."""
         surface = ApiSurface()
         python_decls: dict[QName, list[Declaration]] = defaultdict(list)
         binding_decls: dict[QName, list[Declaration]] = defaultdict(list)
         for path in sorted(inventories):
             inventory = inventories[path]
-            if path.startswith(METALIUM_ROOT) and path.endswith(HEADER_SUFFIXES):
-                self._cpp(inventory, surface, "metalium")
-            elif is_binding_file(path):
-                for decl in inventory.declarations:
-                    if decl.language == "binding":
-                        binding_decls[decl.qname].append(decl)
-                        self._binding(decl, surface)
-            elif path.startswith(TTNN_CPP_ROOTS) and path.endswith(HEADER_SUFFIXES):
-                if _TTNN_CPP_PRIVATE.search(path):
-                    surface.exclusions.append(Exclusion(symbol="*", path=path, reason="device implementation file"))
-                else:
-                    self._cpp(inventory, surface, "ttnn_cpp")
-            elif path.startswith(TTNN_PYTHON_ROOT) and path.endswith(".py"):
-                for decl in inventory.declarations:
-                    python_decls[decl.qname].append(decl)
-                self._python(inventory, surface)
+            match path:
+                case p if p.startswith(METALIUM_ROOT) and p.endswith(HEADER_SUFFIXES):
+                    self._cpp(inventory, surface, Surface.METALIUM)
+                case p if is_binding_file(p):
+                    for decl in inventory.declarations:
+                        if decl.language == SourceLanguage.BINDING:
+                            binding_decls[decl.qname].append(decl)
+                            self._binding(decl, surface)
+                case p if p.startswith(TTNN_CPP_ROOTS) and p.endswith(HEADER_SUFFIXES):
+                    if _TTNN_CPP_PRIVATE.search(p):
+                        surface.exclusions.append(Exclusion(symbol="*", path=p, reason="device implementation file"))
+                    else:
+                        self._cpp(inventory, surface, Surface.TTNN_CPP)
+                case p if p.startswith(TTNN_PYTHON_ROOT) and p.endswith(".py"):
+                    for decl in inventory.declarations:
+                        python_decls[decl.qname].append(decl)
+                    self._python(inventory, surface)
         self._exports(inventories, python_decls, binding_decls, surface)
         return surface
 
     def _cpp(self, inventory: FileInventory, surface: ApiSurface, kind: Surface) -> None:
+        """Filter C++ declarations in ``inventory`` and add public symbols to ``surface``."""
         excluded: set[QName] = set()
         deprecated_scopes = {
             decl.qname: decl.qname
             for decl in inventory.declarations
-            if decl.kind in ("class", "struct", "union", "enum") and decl.deprecations
+            if decl.kind in TYPE_SCOPE_KINDS and decl.deprecations
         }
         for decl in inventory.declarations:
             reason = _cpp_exclusion(decl, excluded)
-            if reason is None and decl.language != "cpp":
+            if reason is None and decl.language != SourceLanguage.CPP:
                 reason = "binding registration in a header"
             if reason is not None:
-                if decl.kind in ("class", "struct", "union", "enum"):
+                if decl.kind in TYPE_SCOPE_KINDS:
                     excluded.add(decl.qname)
                 surface.exclusions.append(Exclusion(symbol=decl.display(), path=decl.path, reason=reason))
                 continue
             names = [qname.name for qname in decl.qname.chain()]
-            if kind == "metalium":
-                tier = metalium_tier(decl.path) or "internal"
-                if tier in ("stable", "legacy") and "experimental" in names[:-1]:
-                    tier = "experimental"
-                if tier in ("stable", "legacy") and "internal" in names[:-1]:
-                    tier = "internal"
+            if kind == Surface.METALIUM:
+                tier = metalium_tier(decl.path) or Tier.INTERNAL
+                if tier in STABLE_METALIUM_TIERS and "experimental" in names[:-1]:
+                    tier = Tier.EXPERIMENTAL
+                if tier in STABLE_METALIUM_TIERS and "internal" in names[:-1]:
+                    tier = Tier.INTERNAL
             else:
-                tier = "experimental" if "/experimental/" in decl.path or "experimental" in names else "public"
+                tier = Tier.EXPERIMENTAL if "/experimental/" in decl.path or "experimental" in names else Tier.PUBLIC
             scope = next(
                 (scope for scope in reversed(decl.qname.chain()[:-1]) if scope in deprecated_scopes),
                 None,
@@ -3076,25 +3497,27 @@ class ApiFilter:
                     key=decl.qname,
                     surface=kind,
                     tier=tier,
-                    confidence="declared",
+                    confidence=Confidence.DECLARED,
                     declaration=decl,
                     deprecated_scope=scope,
                 )
             )
 
     def _binding(self, decl: Declaration, surface: ApiSurface) -> None:
+        """Add a public nanobind declaration to ``surface``, or record a private exclusion."""
         names = [qname.name for qname in decl.qname.chain()]
-        tier: Tier = "experimental" if "experimental" in names else "public"
-        confidence: Confidence = "export" if decl.public_names else "binding"
+        tier = Tier.EXPERIMENTAL if "experimental" in names else Tier.PUBLIC
+        confidence = Confidence.EXPORT if decl.public_names else Confidence.BINDING
         if names[-1].startswith("_") and not (names[-1].startswith("__") and names[-1].endswith("__")):
             surface.exclusions.append(Exclusion(symbol=decl.display(), path=decl.path, reason="private binding name"))
             return
         surface.symbols.append(
-            ApiSymbol(key=decl.qname, surface="ttnn_python", tier=tier, confidence=confidence, declaration=decl)
+            ApiSymbol(key=decl.qname, surface=Surface.TTNN_PYTHON, tier=tier, confidence=confidence, declaration=decl)
         )
 
     @staticmethod
     def _python_private(decl: Declaration, module_parts: list[str]) -> str | None:
+        """Return an exclusion reason if a Python declaration is private, else None."""
         if any(part.startswith("_") for part in module_parts):
             return "private module"
         scope_names = [qname.name for qname in decl.qname.chain()[len(module_parts) : -1]]
@@ -3102,15 +3525,16 @@ class ApiFilter:
         if any(part.startswith("_") and not part.endswith("__") for part in scope_names):
             return "member of a private scope"
         dunder = name.startswith("__") and name.endswith("__")
-        if dunder and decl.kind not in ("method", "constructor"):
+        if dunder and decl.kind not in (DeclKind.METHOD, DeclKind.CONSTRUCTOR):
             return "module or class dunder variable"
         if name.startswith("_") and not dunder:
             return "private name"
-        if decl.kind == "variable" and not name.isupper():
+        if decl.kind == DeclKind.VARIABLE and not name.isupper():
             return "module variable that is not a constant"
         return None
 
     def _python(self, inventory: FileInventory, surface: ApiSurface) -> None:
+        """Filter Python declarations in ``inventory`` and add public symbols to ``surface``."""
         module_parts = python_module(inventory.path).split(".")
         for decl in inventory.declarations:
             reason = self._python_private(decl, module_parts)
@@ -3118,7 +3542,11 @@ class ApiFilter:
                 key = QName.from_parts(public.split("."))
                 surface.symbols.append(
                     ApiSymbol(
-                        key=key, surface="ttnn_python", tier=_python_tier(key), confidence="export", declaration=decl
+                        key=key,
+                        surface=Surface.TTNN_PYTHON,
+                        tier=_python_tier(key),
+                        confidence=Confidence.EXPORT,
+                        declaration=decl,
                     )
                 )
             if reason is not None:
@@ -3128,9 +3556,9 @@ class ApiFilter:
             surface.symbols.append(
                 ApiSymbol(
                     key=decl.qname,
-                    surface="ttnn_python",
+                    surface=Surface.TTNN_PYTHON,
                     tier=_python_tier(decl.qname),
-                    confidence="module",
+                    confidence=Confidence.MODULE,
                     declaration=decl,
                 )
             )
@@ -3142,7 +3570,7 @@ class ApiFilter:
         binding_decls: dict[QName, list[Declaration]],
         surface: ApiSurface,
     ) -> None:
-        """Re-key declarations reached through package re-exports, including their members."""
+        """Resolve static package re-exports and add exported symbols and members to ``surface``."""
         by_scope: dict[QName, list[Declaration]] = defaultdict(list)
         for decls in list(python_decls.values()) + list(binding_decls.values()):
             for decl in decls:
@@ -3175,8 +3603,8 @@ class ApiFilter:
                 if not candidates:
                     alias = Declaration(
                         qname=export.public,
-                        language="python",
-                        kind="alias",
+                        language=SourceLanguage.PYTHON,
+                        kind=DeclKind.ALIAS,
                         path=path,
                         name_ref=export.ref,
                         specifiers=(UNRESOLVED_EXPORT,),
@@ -3185,9 +3613,9 @@ class ApiFilter:
                     surface.symbols.append(
                         ApiSymbol(
                             key=export.public,
-                            surface="ttnn_python",
+                            surface=Surface.TTNN_PYTHON,
                             tier=_python_tier(export.public),
-                            confidence="module",
+                            confidence=Confidence.MODULE,
                             declaration=alias,
                         )
                     )
@@ -3198,9 +3626,12 @@ class ApiFilter:
     def _export(
         public: QName, decl: Declaration, by_scope: dict[QName, list[Declaration]], surface: ApiSurface
     ) -> None:
+        """Add ``decl`` and its public members to ``surface`` under the exported key ``public``."""
         tier = _python_tier(public)
         surface.symbols.append(
-            ApiSymbol(key=public, surface="ttnn_python", tier=tier, confidence="export", declaration=decl)
+            ApiSymbol(
+                key=public, surface=Surface.TTNN_PYTHON, tier=tier, confidence=Confidence.EXPORT, declaration=decl
+            )
         )
         for member in by_scope.get(decl.qname, []):
             name = member.qname.name
@@ -3209,22 +3640,24 @@ class ApiFilter:
             surface.symbols.append(
                 ApiSymbol(
                     key=member.qname.rebase(decl.qname, public),
-                    surface="ttnn_python",
+                    surface=Surface.TTNN_PYTHON,
                     tier=tier,
-                    confidence="export",
+                    confidence=Confidence.EXPORT,
                     declaration=member,
                 )
             )
 
 
 def python_decls_in(decls: dict[QName, list[Declaration]], module: QName | None) -> Iterator[Declaration]:
+    """Yield Python declarations whose direct enclosing scope equals ``module``."""
     for qname, items in decls.items():
         if qname.scope == module:
             yield from items
 
 
 def _python_tier(key: QName) -> Tier:
-    return "experimental" if any(q.name == "experimental" for q in key.chain()) else "public"
+    """Return EXPERIMENTAL if ``key`` contains an ``experimental`` segment, else PUBLIC."""
+    return Tier.EXPERIMENTAL if any(q.name == "experimental" for q in key.chain()) else Tier.PUBLIC
 
 
 # --------------------------------------------------------------------------------------------------
@@ -3233,6 +3666,7 @@ def _python_tier(key: QName) -> Tier:
 
 
 def _signals_of(symbols: Iterable[ApiSymbol]) -> dict[tuple[str, str | None], DeprecationSignal]:
+    """Collect the first deprecation signal for each signal identity across ``symbols``."""
     signals = {}
     for symbol in symbols:
         for signal in symbol.declaration.deprecations:
@@ -3241,24 +3675,21 @@ def _signals_of(symbols: Iterable[ApiSymbol]) -> dict[tuple[str, str | None], De
 
 
 def _unresolved(symbols: Sequence[ApiSymbol]) -> bool:
+    """Return True if ``symbols`` is non-empty and every entry is an unresolved re-export."""
     return bool(symbols) and all(UNRESOLVED_EXPORT in s.declaration.specifiers for s in symbols)
 
 
 def compare_surfaces(before: ApiSurface, after: ApiSurface) -> list[SymbolChange]:
-    """Changes per public identity, independent of the files that declare them.
-
-    An export that resolved before but no longer resolves is a removal: the re-export line survived
-    the deletion of its target.
-    """
+    """Compare ``before`` and ``after`` API surfaces and return all symbol changes."""
     before_groups, after_groups = before.grouped(), after.grouped()
     changes = []
     for surface, key in sorted(set(before_groups) | set(after_groups), key=lambda item: (item[0], item[1].render())):
         old, new = before_groups.get((surface, key), []), after_groups.get((surface, key), [])
         if not new or (_unresolved(new) and old and not _unresolved(old)):
-            changes.append(SymbolChange(surface=surface, key=key, status="removed", before=old))  # type: ignore[arg-type]
+            changes.append(SymbolChange(surface=surface, key=key, status=ChangeStatus.REMOVED, before=old))
         elif not old:
             if _signals_of(new):
-                changes.append(SymbolChange(surface=surface, key=key, status="added", after=new))  # type: ignore[arg-type]
+                changes.append(SymbolChange(surface=surface, key=key, status=ChangeStatus.ADDED, after=new))
         else:
             old_sigs = {s.declaration.signature_key() for s in old}
             new_sigs = {s.declaration.signature_key() for s in new}
@@ -3266,7 +3697,9 @@ def compare_surfaces(before: ApiSurface, after: ApiSurface) -> list[SymbolChange
             new_signals = {k: v.content() for k, v in _signals_of(new).items()}
             tiers_changed = {s.tier for s in old} != {s.tier for s in new}
             if old_sigs != new_sigs or old_signals != new_signals or tiers_changed:
-                changes.append(SymbolChange(surface=surface, key=key, status="changed", before=old, after=new))  # type: ignore[arg-type]
+                changes.append(
+                    SymbolChange(surface=surface, key=key, status=ChangeStatus.CHANGED, before=old, after=new)
+                )
     return changes
 
 
@@ -3281,38 +3714,42 @@ class GitEvidenceProvider:
     name = "local-git"
 
     def __init__(self, git: Git):
+        """Attach this evidence provider to ``git`` for local tag lookups."""
         self.git = git
 
     def lookup(self, request: EvidenceRequest) -> EvidenceResult | None:
-        if request.kind == "first_release" and request.commit and request.tip:
-            tags = [
-                tag
-                for tag in self.git.tags(pattern="v*", merged=request.tip, contains=request.commit)
-                if re.fullmatch(r"v\d+\.\d+\.\d+", tag)
-            ]
-            if not tags:
+        """Look up first-release tag evidence from local git, or mark PR merge dates unavailable."""
+        match request.kind:
+            case EvidenceKind.FIRST_RELEASE if request.commit and request.tip:
+                tags = [
+                    tag
+                    for tag in self.git.tags(pattern="v*", merged=request.tip, contains=request.commit)
+                    if re.fullmatch(r"v\d+\.\d+\.\d+", tag)
+                ]
+                if not tags:
+                    return EvidenceResult(
+                        request=request,
+                        status=EvidenceStatus.UNAVAILABLE,
+                        source=self.name,
+                        note="no local final release tag contains the deprecation; local tags may be stale",
+                    )
+                first = min(tags, key=lambda tag: tuple(int(part) for part in tag[1:].split(".")))
                 return EvidenceResult(
                     request=request,
-                    status="unavailable",
+                    status=EvidenceStatus.VERIFIED,
                     source=self.name,
-                    note="no local final release tag contains the deprecation; local tags may be stale",
+                    value=first,
+                    note="release content from the local tag; its PyPI upload time needs separate evidence",
                 )
-            first = min(tags, key=lambda tag: tuple(int(part) for part in tag[1:].split(".")))
-            return EvidenceResult(
-                request=request,
-                status="verified",
-                source=self.name,
-                value=first,
-                note="release content from the local tag; its PyPI upload time needs separate evidence",
-            )
-        if request.kind == "pr_merge":
-            return EvidenceResult(
-                request=request,
-                status="unavailable",
-                source=self.name,
-                note="commit timestamps are observations, not authoritative PR merge times",
-            )
-        return None
+            case EvidenceKind.PR_MERGE:
+                return EvidenceResult(
+                    request=request,
+                    status=EvidenceStatus.UNAVAILABLE,
+                    source=self.name,
+                    note="commit timestamps are observations, not authoritative PR merge times",
+                )
+            case _:
+                return None
 
 
 class JsonEvidenceProvider:
@@ -3321,74 +3758,87 @@ class JsonEvidenceProvider:
     name = "json-evidence"
 
     def __init__(self, path: Path):
+        """Load and validate a versioned JSON evidence file from ``path``."""
         try:
             self.data = EvidenceFile.model_validate_json(path.read_text(encoding="utf-8"))
         except (OSError, ValidationError) as error:
             raise CheckError("evidence", f"invalid evidence file {path}: {error}") from error
 
     def lookup(self, request: EvidenceRequest) -> EvidenceResult | None:
-        if request.kind == "pr_merge":
-            matches = [e for e in self.data.pr_merges if request.pr is not None and e.pr == request.pr]
-            if not matches:
+        """Return matching PR merge or release upload evidence from the JSON file."""
+        match request.kind:
+            case EvidenceKind.PR_MERGE:
+                matches = [e for e in self.data.pr_merges if request.pr is not None and e.pr == request.pr]
+                if not matches:
+                    return None
+                entry = matches[0]
+                if entry.merge_commit and request.commit and not entry.merge_commit.startswith(request.commit[:12]):
+                    return EvidenceResult(
+                        request=request,
+                        status=EvidenceStatus.AMBIGUOUS,
+                        source=self.name,
+                        note=f"PR #{entry.pr} evidence names merge commit {entry.merge_commit[:12]}",
+                    )
+                return self._dated(request, entry.merged_at, str(entry.pr))
+            case EvidenceKind.RELEASE_UPLOAD if request.release:
+                matches = [e for e in self.data.pypi_uploads if e.release.lstrip("v") == request.release.lstrip("v")]
+                if not matches:
+                    return None
+                return self._dated(request, matches[0].uploaded_at, matches[0].release)
+            case _:
                 return None
-            entry = matches[0]
-            if entry.merge_commit and request.commit and not entry.merge_commit.startswith(request.commit[:12]):
-                return EvidenceResult(
-                    request=request,
-                    status="ambiguous",
-                    source=self.name,
-                    note=f"PR #{entry.pr} evidence names merge commit {entry.merge_commit[:12]}",
-                )
-            return self._dated(request, entry.merged_at, str(entry.pr))
-        if request.kind == "release_upload" and request.release:
-            matches = [e for e in self.data.pypi_uploads if e.release.lstrip("v") == request.release.lstrip("v")]
-            if not matches:
-                return None
-            return self._dated(request, matches[0].uploaded_at, matches[0].release)
-        return None
 
     def _dated(self, request: EvidenceRequest, timestamp: dt.datetime, value: str) -> EvidenceResult:
+        """Normalize ``timestamp`` to UTC and reject evidence dated after ``request.not_after``."""
         if timestamp.tzinfo is None:
             timestamp = timestamp.replace(tzinfo=dt.timezone.utc)
         if timestamp > request.not_after:
             return EvidenceResult(
                 request=request,
-                status="unavailable",
+                status=EvidenceStatus.UNAVAILABLE,
                 source=self.name,
                 value=value,
                 note="dated after the evaluation clock",
             )
-        return EvidenceResult(request=request, status="verified", source=self.name, timestamp=timestamp, value=value)
+        return EvidenceResult(
+            request=request, status=EvidenceStatus.VERIFIED, source=self.name, timestamp=timestamp, value=value
+        )
 
 
 class EvidenceBroker:
     """Asks providers in order and returns the first verified or ambiguous answer, else the notes."""
 
     def __init__(self, providers: Sequence[EvidenceProvider]):
+        """Store the ordered sequence of evidence providers to query."""
         self.providers = list(providers)
 
     def lookup(self, request: EvidenceRequest) -> EvidenceResult:
+        """Query providers in order and return the first verified, ambiguous, or fallback result."""
         notes = []
         for provider in self.providers:
             result = provider.lookup(request)
             if result is None:
                 continue
-            if result.status in ("verified", "ambiguous"):
+            if result.status in (EvidenceStatus.VERIFIED, EvidenceStatus.AMBIGUOUS):
                 return result
             notes.append(f"{provider.name}: {result.note}")
         return EvidenceResult(
-            request=request, status="unavailable", source="none", note="; ".join(notes) or "no evidence provider"
+            request=request,
+            status=EvidenceStatus.UNAVAILABLE,
+            source="none",
+            note="; ".join(notes) or "no evidence provider",
         )
 
 
 def _matching_decl(inventory: FileInventory, target: Declaration) -> Declaration | None:
+    """Find the declaration in ``inventory`` that best matches ``target`` by name and signature."""
     candidates = [d for d in inventory.declarations if d.qname == target.qname and d.language == target.language]
     exact = [d for d in candidates if d.signature_key() == target.signature_key()]
     return (exact or candidates or [None])[0]
 
 
-def _signal_class(signal: DeprecationSignal) -> frozenset[str]:
-    """Signals that continue the same deprecation clock when walking back through history."""
+def _signal_class(signal: DeprecationSignal) -> frozenset[SignalKind]:
+    """Return the set of signal kinds that continue the same deprecation clock as ``signal``."""
     if signal.kind in PYTHON_WARNING_SIGNALS:
         return PYTHON_WARNING_SIGNALS
     return frozenset({signal.kind})
@@ -3407,14 +3857,18 @@ class HistoryAnnotator:
     """
 
     def __init__(self, git: Git, extractor: Extractor, mainline: MainlineInfo, clock: dt.datetime):
+        """Store git access, extractor cache, mainline metadata, and evaluation clock."""
         self.git = git
         self.extractor = extractor
         self.mainline = mainline
         self.clock = clock
 
     def annotate(self, subject: RemovalSubject, revision: str | None) -> DeprecationHistory:
+        """Walk git blame and parent inventories to find when the deprecation of ``subject`` started."""
         if revision is None:
-            return DeprecationHistory(status="unavailable", limitations=["the source endpoint has no commit to blame"])
+            return DeprecationHistory(
+                status=HistoryStatus.UNAVAILABLE, limitations=["the source endpoint has no commit to blame"]
+            )
         owner, signal = subject.signal_owner, subject.signal
         path, lines = signal.ref.path, (signal.ref.start_line, signal.ref.end_line)
         continuing = _signal_class(signal)
@@ -3423,7 +3877,7 @@ class HistoryAnnotator:
             blame = self.git.blame(revision, path, *lines)
             if not blame:
                 return DeprecationHistory(
-                    status="unavailable", limitations=[f"cannot blame {path}:{lines[0]} at {revision[:12]}"]
+                    status=HistoryStatus.UNAVAILABLE, limitations=[f"cannot blame {path}:{lines[0]} at {revision[:12]}"]
                 )
             infos = {line.commit: self.git.commit(line.commit) for line in blame}
             candidate = max(infos.values(), key=lambda info: (info.committer_time, info.sha))
@@ -3431,26 +3885,31 @@ class HistoryAnnotator:
             try:
                 parent_signal = self._parent_signal(owner, subject.argument, continuing, previous)
             except _Inconclusive as error:
-                return DeprecationHistory(status="unavailable", events=events, limitations=[str(error)])
+                return DeprecationHistory(status=HistoryStatus.UNAVAILABLE, events=events, limitations=[str(error)])
             if parent_signal is None:
                 return self._found(candidate, events, signal)
             revision, (path, ref) = previous[0], parent_signal  # type: ignore[index]
             lines = (ref.ref.start_line, ref.ref.end_line)
             events.append(
                 HistoryEvent(
-                    kind="deprecated",
+                    kind=HistoryEventKind.DEPRECATED,
                     commit=candidate,
                     provenance="git blame + parent inventory",
                     note="the deprecation already existed in the parent; continuing to the earlier transition",
                 )
             )
         return DeprecationHistory(
-            status="unavailable", events=events, limitations=["history walk exceeded its step limit"]
+            status=HistoryStatus.UNAVAILABLE, events=events, limitations=["history walk exceeded its step limit"]
         )
 
     def _parent_signal(
-        self, owner: Declaration, argument: str | None, continuing: frozenset[str], previous: tuple[str, str] | None
+        self,
+        owner: Declaration,
+        argument: str | None,
+        continuing: frozenset[SignalKind],
+        previous: tuple[str, str] | None,
     ) -> tuple[str, DeprecationSignal] | None:
+        """Find a continuing deprecation signal for ``owner`` in the parent commit ``previous``."""
         if previous is None:
             return None
         parent, parent_path = previous
@@ -3464,6 +3923,7 @@ class HistoryAnnotator:
         return None
 
     def _locate(self, revision: str, path: str, owner: Declaration) -> tuple[str, Declaration] | None:
+        """Extract ``path`` at ``revision`` and return ``(path, matching_decl)``, or None."""
         content = self.git.blob_at(revision, path)
         if content is None:
             return None
@@ -3471,9 +3931,9 @@ class HistoryAnnotator:
         return (path, decl) if decl is not None else None
 
     def _relocated(self, revision: str, owner: Declaration) -> tuple[str, Declaration] | None:
-        """The owner in another file of the parent, for declarations moved between files."""
+        """Search other API files at ``revision`` when ``owner`` moved across files."""
         root = METALIUM_ROOT if owner.path.startswith(METALIUM_ROOT) else "ttnn/"
-        name = owner.qname.name if owner.language != "binding" else f'"{owner.qname.name}"'
+        name = owner.qname.name if owner.language != SourceLanguage.BINDING else f'"{owner.qname.name}"'
         paths = [p for p in self.git.grep(revision, [name], [root]) if parseable(p) or is_binding_file(p)]
         if len(paths) > MAX_MOVE_CANDIDATES:
             raise _Inconclusive(
@@ -3486,11 +3946,14 @@ class HistoryAnnotator:
         return None
 
     def _found(self, commit: CommitInfo, events: list[HistoryEvent], signal: DeprecationSignal) -> DeprecationHistory:
-        kind = "warning_started" if signal.kind in PYTHON_WARNING_SIGNALS else "deprecated"
+        """Build the final DeprecationHistory for the earliest deprecating ``commit``."""
+        kind = (
+            HistoryEventKind.WARNING_STARTED if signal.kind in PYTHON_WARNING_SIGNALS else HistoryEventKind.DEPRECATED
+        )
         if self.mainline.sha is None:
             event = HistoryEvent(kind=kind, commit=commit, provenance="git blame + parent inventory")
             return DeprecationHistory(
-                status="unavailable",
+                status=HistoryStatus.UNAVAILABLE,
                 start=event,
                 events=events + [event],
                 limitations=["mainline ref unavailable locally"],
@@ -3502,12 +3965,12 @@ class HistoryAnnotator:
         )
         if mainline is None or mainline.committer_time > self.clock:
             return DeprecationHistory(
-                status="not_on_mainline",
+                status=HistoryStatus.NOT_ON_MAINLINE,
                 start=event,
                 events=events + [event],
                 limitations=[f"the deprecating commit is not on {self.mainline.ref} as of the evaluation clock"],
             )
-        return DeprecationHistory(status="found", start=event, events=events + [event])
+        return DeprecationHistory(status=HistoryStatus.FOUND, start=event, events=events + [event])
 
 
 # --------------------------------------------------------------------------------------------------
@@ -3526,7 +3989,7 @@ _DEV_TAG = re.compile(r"v(\d+)\.(\d+)\.\d+-dev")
 
 
 def promised_date(signal: DeprecationSignal) -> tuple[dt.date, bool] | None:
-    """Promised removal date and whether removal must wait until after it (exclusive)."""
+    """Return the promised removal date and whether removal must wait until after that date."""
     if signal.earliest_removal_date:
         with contextlib.suppress(ValueError):
             return dt.date.fromisoformat(signal.earliest_removal_date), False
@@ -3539,6 +4002,7 @@ def promised_date(signal: DeprecationSignal) -> tuple[dt.date, bool] | None:
 
 
 def parse_grace(value: str | None) -> dt.timedelta | None:
+    """Parse a grace period string such as ``4w`` or ``30d`` into a timedelta."""
     match = re.fullmatch(r"\s*(\d+)\s*([dw])\s*", value or "")
     if not match:
         return None
@@ -3562,15 +4026,17 @@ class PolicyContext:
     manifest_error: str | None
     latest_dev_minor: tuple[int, int] | None
     pytest_ini: str | None = None
-    unchecked_moves: set[tuple[str, str]] = field(default_factory=set)
+    unchecked_moves: set[tuple[Surface, str]] = field(default_factory=set)
 
 
 def subject_id(subject: RemovalSubject) -> str:
+    """Return a short deterministic SHA-1 identifier for ``subject``."""
     basis = f"{subject.surface}|{subject.key.render()}|{subject.symbol.declaration.signature_key()}|{subject.argument}"
     return hashlib.sha1(basis.encode()).hexdigest()[:16]
 
 
 def _manifest_entry_for(entries: list[dict] | None, decl: Declaration, leaf: str) -> dict | None:
+    """Find the manifest entry in ``entries`` that matches ``decl.path`` and optionally ``leaf``."""
     for entry in entries or []:
         files = entry.get("files") if isinstance(entry.get("files"), list) else []
         if decl.path in files and leaf in str(entry.get("description", "")) + str(entry.get("id", "")):
@@ -3585,11 +4051,12 @@ def _manifest_entry_for(entries: list[dict] | None, decl: Declaration, leaf: str
 def removal_subjects(
     changes: Sequence[SymbolChange], inventories: dict[str, FileInventory], manifest: list[dict] | None
 ) -> list[RemovalSubject]:
-    """Deprecated symbols, overloads, and arguments the change removes; these need history."""
-    removed_keys = {(c.surface, c.key) for c in changes if c.status == "removed"}
+    """Collect deprecated symbols, overloads, and arguments removed by ``changes`` for history lookup."""
+    removed_keys = {(c.surface, c.key) for c in changes if c.status == ChangeStatus.REMOVED}
     subjects: list[RemovalSubject] = []
 
     def owner_signal(symbol: ApiSymbol, argument: str | None) -> tuple[Declaration, DeprecationSignal] | None:
+        """Find the strongest deprecation signal and owning declaration for ``symbol`` and ``argument``."""
         decl = symbol.declaration
         for signal in decl.deprecations:
             if signal.argument == argument and signal.kind not in DOCUMENTATION_SIGNALS:
@@ -3605,28 +4072,29 @@ def removal_subjects(
         return None
 
     for change in changes:
-        if change.status == "removed":
-            if change.key.scope is not None and (change.surface, change.key.scope) in removed_keys:
-                continue
-            for symbol in change.before:
-                found = owner_signal(symbol, None)
-                if found:
-                    subjects.append(_subject(change, symbol, found, None, manifest))
-                    break
-        elif change.status == "changed":
-            after_keys = {s.declaration.signature_key() for s in change.after}
-            for symbol in change.before:
-                if change.surface != "ttnn_python" and symbol.declaration.signature_key() not in after_keys:
+        match change.status:
+            case ChangeStatus.REMOVED:
+                if change.key.scope is not None and (change.surface, change.key.scope) in removed_keys:
+                    continue
+                for symbol in change.before:
                     found = owner_signal(symbol, None)
                     if found:
                         subjects.append(_subject(change, symbol, found, None, manifest))
-            if change.surface == "ttnn_python":
-                for argument in _removed_arguments(change):
-                    for symbol in change.before:
-                        found = owner_signal(symbol, argument)
+                        break
+            case ChangeStatus.CHANGED:
+                after_keys = {s.declaration.signature_key() for s in change.after}
+                for symbol in change.before:
+                    if change.surface != Surface.TTNN_PYTHON and symbol.declaration.signature_key() not in after_keys:
+                        found = owner_signal(symbol, None)
                         if found:
-                            subjects.append(_subject(change, symbol, found, argument, manifest))
-                            break
+                            subjects.append(_subject(change, symbol, found, None, manifest))
+                if change.surface == Surface.TTNN_PYTHON:
+                    for argument in _removed_arguments(change):
+                        for symbol in change.before:
+                            found = owner_signal(symbol, argument)
+                            if found:
+                                subjects.append(_subject(change, symbol, found, argument, manifest))
+                                break
     return subjects
 
 
@@ -3635,8 +4103,9 @@ def _subject(
     symbol: ApiSymbol,
     found: tuple[Declaration, DeprecationSignal],
     argument: str | None,
-    manifest,
+    manifest: list[dict] | None,
 ) -> RemovalSubject:
+    """Build a RemovalSubject record from a symbol change and its matched deprecation signal."""
     owner, signal = found
     return RemovalSubject(
         surface=change.surface,
@@ -3650,6 +4119,7 @@ def _subject(
 
 
 def _removed_arguments(change: SymbolChange) -> list[str]:
+    """Return sorted keyword-capable parameter names present before ``change`` and absent after."""
     before = set().union(*(s.declaration.signature.keyword_names() for s in change.before if s.declaration.signature))
     after_sigs = [s.declaration.signature for s in change.after if s.declaration.signature]
     if not after_sigs:
@@ -3662,16 +4132,17 @@ class Policy:
     """Evaluates the deprecation rules on changes, annotations, and lexical findings."""
 
     def __init__(self, ctx: PolicyContext):
+        """Initialize policy state and index target symbols by base qualified name."""
         self.ctx = ctx
         self.diagnostics: list[Diagnostic] = []
         self.clock = ctx.comparison.clock
         self._reported: set[tuple[str, str, int]] = set()
-        self._by_base: dict[tuple[str, QName], list[QName]] = defaultdict(list)
+        self._by_base: dict[tuple[Surface, QName], list[QName]] = defaultdict(list)
         for surface, key in ctx.after.grouped():
             self._by_base[(surface, key.without_params())].append(key)
 
     def _first_report(self, aspect: str, symbols: Sequence[ApiSymbol]) -> bool:
-        """False when every declaration was already reported for ``aspect`` under another key."""
+        """Return True and record ``symbols`` under ``aspect`` when any symbol is new."""
         ids = {(aspect, s.declaration.path, s.declaration.name_ref.start_byte) for s in symbols}
         if ids and ids <= self._reported:
             return False
@@ -3679,26 +4150,32 @@ class Policy:
         return True
 
     def evaluate(self) -> list[Diagnostic]:
-        removed_keys = {(c.surface, c.key) for c in self.ctx.changes if c.status == "removed"}
+        """Run all symbol-level and file-level policy checks and return all diagnostics."""
+        removed_keys = {(c.surface, c.key) for c in self.ctx.changes if c.status == ChangeStatus.REMOVED}
         annotated = {
             (a.subject.surface, a.subject.key, a.subject.argument, a.subject.symbol.declaration.signature_key()): a
             for a in self.ctx.annotations.values()
         }
         # Export keys first, so a declaration reachable under several names is reported once, publicly.
-        rank = {"export": 0, "binding": 1, "declared": 1, "module": 2}
+        rank = {Confidence.EXPORT: 0, Confidence.BINDING: 1, Confidence.DECLARED: 1, Confidence.MODULE: 2}
         ordered = sorted(
             self.ctx.changes, key=lambda c: min((rank[s.confidence] for s in c.before + c.after), default=3)
         )
         for change in ordered:
-            if change.status == "removed":
-                if change.key.scope is not None and (change.surface, change.key.scope) in removed_keys:
-                    continue
-                if self._first_report("removed", change.before):
-                    self._removed(change, annotated)
-            elif change.status == "changed" and self._first_report("changed", change.before + change.after):
-                self._changed(change, annotated)
-            if change.status in ("changed", "added") and self._first_report("deprecated", change.after):
-                self._new_deprecations(change)
+            match change.status:
+                case ChangeStatus.REMOVED:
+                    if change.key.scope is not None and (change.surface, change.key.scope) in removed_keys:
+                        continue
+                    if self._first_report(ChangeStatus.REMOVED, change.before):
+                        self._removed(change, annotated)
+                case ChangeStatus.CHANGED:
+                    if self._first_report(ChangeStatus.CHANGED, change.before + change.after):
+                        self._changed(change, annotated)
+                    if self._first_report(HistoryEventKind.DEPRECATED, change.after):
+                        self._new_deprecations(change)
+                case ChangeStatus.ADDED:
+                    if self._first_report(HistoryEventKind.DEPRECATED, change.after):
+                        self._new_deprecations(change)
         self._parse_issues()
         self._added_signals()
         self._suppressions()
@@ -3710,8 +4187,8 @@ class Policy:
 
     def emit(
         self,
-        rule: str,
-        outcome: Literal["blocking", "unverified"],
+        rule: Rule,
+        outcome: Outcome,
         explanation: str,
         *,
         change: SymbolChange | None = None,
@@ -3723,6 +4200,7 @@ class Policy:
         limitations: Sequence[str] = (),
         detail: str = "",
     ) -> None:
+        """Build a Diagnostic with a deterministic identifier and append it to ``self.diagnostics``."""
         decl = symbol.declaration if symbol is not None else None
         name = change.display() if change is not None else (decl.display() if decl else None)
         signature = decl.signature.render() if decl is not None and decl.signature else None
@@ -3749,6 +4227,7 @@ class Policy:
     # Removals -----------------------------------------------------------------------------------
 
     def _parse_limitations(self, paths: Iterable[str]) -> list[str]:
+        """Return parse-error limitation notes for target inventories of ``paths``."""
         notes = []
         for path in sorted(set(paths)):
             inventory = self.ctx.target_inventories.get(path)
@@ -3759,6 +4238,7 @@ class Policy:
         return notes
 
     def _removed(self, change: SymbolChange, annotated: dict) -> None:
+        """Evaluate removal rules and deprecation windows for a removed public symbol."""
         symbol = change.before[0]
         deprecated = [s for s in change.before if s.declaration.is_deprecated() or s.deprecated_scope is not None]
         paths = {s.declaration.path for s in change.before}
@@ -3766,85 +4246,90 @@ class Policy:
         if (change.surface, change.key.name) in self.ctx.unchecked_moves:
             hidden.append("the name occurs in too many files to search for a move to another file")
         rename = self._alternative_identity(change)
-        if change.surface == "metalium":
-            if not deprecated:
-                if symbol.tier not in ("stable", "legacy"):
-                    return
-                if rename or hidden:
+        match change.surface:
+            case Surface.METALIUM:
+                if not deprecated:
+                    if symbol.tier not in STABLE_METALIUM_TIERS:
+                        return
+                    if rename or hidden:
+                        self.emit(
+                            Rule.METAL_SPECIALIZATION_CHANGE if rename else Rule.METAL_REMOVAL_WITHOUT_DEPRECATION,
+                            Outcome.UNVERIFIED,
+                            rename or "A stable Metalium symbol disappeared, but its file did not parse completely.",
+                            change=change,
+                            symbol=symbol,
+                            before=symbol.declaration.name_ref,
+                            limitations=hidden,
+                        )
+                        return
                     self.emit(
-                        "metal.specialization-change" if rename else "metal.removal-without-deprecation",
-                        "unverified",
-                        rename or "A stable Metalium symbol disappeared, but its file did not parse completely.",
-                        change=change,
-                        symbol=symbol,
-                        before=symbol.declaration.name_ref,
-                        limitations=hidden,
-                    )
-                    return
-                self.emit(
-                    "metal.removal-without-deprecation",
-                    "blocking",
-                    f"The {symbol.tier} Metalium {symbol.declaration.kind} was removed without a prior [[deprecated]] "
-                    "commit on main. Deprecate it first, migrate callers, and remove it in a separate PR at least four "
-                    "weeks later.",
-                    change=change,
-                    symbol=symbol,
-                    before=symbol.declaration.name_ref,
-                )
-                return
-        elif change.surface == "ttnn_python":
-            if not deprecated:
-                if symbol.tier == "experimental":
-                    return
-                kinds_python = all(s.declaration.kind != "alias" for s in change.before)
-                if symbol.confidence == "export" and kinds_python and not hidden and not rename:
-                    self.emit(
-                        "ttnn.removal-without-deprecation",
-                        "blocking",
-                        "A public TTNN Python name was removed without a prior deprecation. Deprecate it with "
-                        "warn_deprecated, migrate callers, and remove it after its removal window opens.",
+                        Rule.METAL_REMOVAL_WITHOUT_DEPRECATION,
+                        Outcome.BLOCKING,
+                        f"The {symbol.tier} Metalium {symbol.declaration.kind} was removed without a prior [[deprecated]] "
+                        "commit on main. Deprecate it first, migrate callers, and remove it in a separate PR at least four "
+                        "weeks later.",
                         change=change,
                         symbol=symbol,
                         before=symbol.declaration.name_ref,
                     )
-                else:
-                    self.emit(
-                        "ttnn.removal-unresolved-export",
-                        "unverified",
-                        "A TTNN Python name disappeared, but whether it is a public, statically exported name could not "
-                        "be resolved.",
-                        change=change,
-                        symbol=symbol,
-                        before=symbol.declaration.name_ref,
-                        limitations=hidden + ([rename] if rename else []) + [f"export confidence: {symbol.confidence}"],
-                    )
-                return
-        elif not deprecated:
-            return
-        if deprecated[0].tier not in ("stable", "legacy", "public"):
+                    return
+            case Surface.TTNN_PYTHON:
+                if not deprecated:
+                    if symbol.tier == Tier.EXPERIMENTAL:
+                        return
+                    kinds_python = all(s.declaration.kind != DeclKind.ALIAS for s in change.before)
+                    if symbol.confidence == Confidence.EXPORT and kinds_python and not hidden and not rename:
+                        self.emit(
+                            Rule.TTNN_REMOVAL_WITHOUT_DEPRECATION,
+                            Outcome.BLOCKING,
+                            "A public TTNN Python name was removed without a prior deprecation. Deprecate it with "
+                            "warn_deprecated, migrate callers, and remove it after its removal window opens.",
+                            change=change,
+                            symbol=symbol,
+                            before=symbol.declaration.name_ref,
+                        )
+                    else:
+                        self.emit(
+                            Rule.TTNN_REMOVAL_UNRESOLVED_EXPORT,
+                            Outcome.UNVERIFIED,
+                            "A TTNN Python name disappeared, but whether it is a public, statically exported name could not "
+                            "be resolved.",
+                            change=change,
+                            symbol=symbol,
+                            before=symbol.declaration.name_ref,
+                            limitations=hidden
+                            + ([rename] if rename else [])
+                            + [f"export confidence: {symbol.confidence}"],
+                        )
+                    return
+            case _:
+                if not deprecated:
+                    return
+        if deprecated[0].tier not in CHECKED_REMOVAL_TIERS:
             return
         self._removal_window(change, deprecated[0], None, annotated)
 
     def _alternative_identity(self, change: SymbolChange) -> str | None:
-        """Describe a target identity with the same name and scope but different template arguments."""
+        """Describe a target symbol that shares the base name of ``change`` with different template arguments."""
         for key in self._by_base.get((change.surface, change.key.without_params()), []):
             if key != change.key:
                 return (
                     f"The identity {change.display()} now appears as "
-                    f"{key.render('.' if change.surface == 'ttnn_python' else '::')}; the semantic effect of the "
+                    f"{key.render('.' if change.surface == Surface.TTNN_PYTHON else '::')}; the semantic effect of the "
                     "specialization or constraint change is unverified."
                 )
         return None
 
     def _removal_window(self, change: SymbolChange, symbol: ApiSymbol, argument: str | None, annotated: dict) -> None:
-        rule = "metal.removal-window" if change.surface == "metalium" else "ttnn.removal-window"
+        """Check whether the deprecation grace window and release requirements elapsed before removal."""
+        rule = Rule.METAL_REMOVAL_WINDOW if change.surface == Surface.METALIUM else Rule.TTNN_REMOVAL_WINDOW
         key = (change.surface, change.key, argument, symbol.declaration.signature_key())
         annotation = annotated.get(key)
         what = f"argument {argument} of {change.display()}" if argument else change.display()
         if annotation is None:
             self.emit(
                 rule,
-                "unverified",
+                Outcome.UNVERIFIED,
                 f"The deprecated {what} was removed; its deprecation history was not annotated.",
                 change=change,
                 symbol=symbol,
@@ -3854,10 +4339,10 @@ class Policy:
             )
             return
         subject, history = annotation.subject, annotation.history
-        if subject.signal.kind in DOCUMENTATION_SIGNALS and change.surface == "ttnn_python":
+        if subject.signal.kind in DOCUMENTATION_SIGNALS and change.surface == Surface.TTNN_PYTHON:
             self.emit(
-                "ttnn.removal-legacy-deprecation",
-                "unverified",
+                Rule.TTNN_REMOVAL_LEGACY_DEPRECATION,
+                Outcome.UNVERIFIED,
                 f"The {what} was deprecated only by a {subject.signal.kind.replace('_', ' ')}; users never received a "
                 "Python warning, so whether its removal window opened is a policy decision.",
                 change=change,
@@ -3884,51 +4369,54 @@ class Policy:
             if entry_grace is not None and entry_grace > grace:
                 grace = entry_grace
         evidence = list(annotation.evidence)
-        if history.status == "not_on_mainline":
-            unknown.append("the deprecating commit was not found on the mainline ref; it may be stale")
-        elif history.status == "unavailable" or history.start is None or history.start.commit is None:
-            unknown.append("the start of the deprecation could not be located")
-        else:
-            start = history.start
-            merge = next((e for e in evidence if e.request.kind == "pr_merge"), None)
-            if merge is not None and merge.status == "verified" and merge.timestamp is not None:
-                if self.clock < merge.timestamp + grace:
+        match history.status:
+            case HistoryStatus.NOT_ON_MAINLINE:
+                unknown.append("the deprecating commit was not found on the mainline ref; it may be stale")
+            case HistoryStatus.UNAVAILABLE:
+                unknown.append("the start of the deprecation could not be located")
+            case HistoryStatus.FOUND if history.start is None or history.start.commit is None:
+                unknown.append("the start of the deprecation could not be located")
+            case HistoryStatus.FOUND:
+                start = history.start
+                merge = next((e for e in evidence if e.request.kind == EvidenceKind.PR_MERGE), None)
+                if merge is not None and merge.status == EvidenceStatus.VERIFIED and merge.timestamp is not None:
+                    if self.clock < merge.timestamp + grace:
+                        blocking.append(
+                            f"the deprecation PR merged {merge.timestamp:%Y-%m-%d}, less than {grace.days} days earlier"
+                        )
+                elif self.clock < start.commit.author_time + grace:
                     blocking.append(
-                        f"the deprecation PR merged {merge.timestamp:%Y-%m-%d}, less than {grace.days} days earlier"
+                        f"even the deprecating commit's author time {start.commit.author_time:%Y-%m-%d} is less than "
+                        f"{grace.days} days before the evaluation clock"
                     )
-            elif self.clock < start.commit.author_time + grace:
-                blocking.append(
-                    f"even the deprecating commit's author time {start.commit.author_time:%Y-%m-%d} is less than "
-                    f"{grace.days} days before the evaluation clock"
-                )
-            else:
-                observed = (
-                    start.mainline_commit.committer_time if start.mainline_commit else start.commit.committer_time
-                )
-                unknown.append(
-                    f"commit observation ({observed:%Y-%m-%d}) suggests {(self.clock - observed).days} days elapsed "
-                    f"(window: {grace.days}); the authoritative merge time is unavailable offline"
-                    if self.clock >= observed + grace
-                    else f"the deprecation was observed on main {observed:%Y-%m-%d}; the authoritative merge time is unavailable"
-                )
-            if change.surface != "metalium":
-                release = next((e for e in evidence if e.request.kind == "first_release"), None)
-                upload = next((e for e in evidence if e.request.kind == "release_upload"), None)
-                if release is None or release.status != "verified":
+                else:
+                    observed = (
+                        start.mainline_commit.committer_time if start.mainline_commit else start.commit.committer_time
+                    )
                     unknown.append(
-                        release.note if release else "the first release containing the deprecation is unknown"
+                        f"commit observation ({observed:%Y-%m-%d}) suggests {(self.clock - observed).days} days elapsed "
+                        f"(window: {grace.days}); the authoritative merge time is unavailable offline"
+                        if self.clock >= observed + grace
+                        else f"the deprecation was observed on main {observed:%Y-%m-%d}; the authoritative merge time is unavailable"
                     )
-                elif upload is None or upload.status != "verified":
-                    unknown.append(f"the PyPI upload time of {release.value} is unavailable offline")
-                elif upload.timestamp is not None and upload.timestamp > self.clock:
-                    blocking.append(f"{release.value} was uploaded after the evaluation clock")
+                if change.surface != Surface.METALIUM:
+                    release = next((e for e in evidence if e.request.kind == EvidenceKind.FIRST_RELEASE), None)
+                    upload = next((e for e in evidence if e.request.kind == EvidenceKind.RELEASE_UPLOAD), None)
+                    if release is None or release.status != EvidenceStatus.VERIFIED:
+                        unknown.append(
+                            release.note if release else "the first release containing the deprecation is unknown"
+                        )
+                    elif upload is None or upload.status != EvidenceStatus.VERIFIED:
+                        unknown.append(f"the PyPI upload time of {release.value} is unavailable offline")
+                    elif upload.timestamp is not None and upload.timestamp > self.clock:
+                        blocking.append(f"{release.value} was uploaded after the evaluation clock")
         if blocking:
-            outcome: Literal["blocking", "unverified"] = "blocking"
+            outcome = Outcome.BLOCKING
             explanation = (
                 f"The deprecated {what} was removed before its removal window opened: " + "; ".join(blocking) + "."
             )
         elif unknown:
-            outcome = "unverified"
+            outcome = Outcome.UNVERIFIED
             explanation = f"The deprecated {what} was removed; whether its removal window opened is unverified."
         else:
             return
@@ -3948,51 +4436,53 @@ class Policy:
     # Changes ------------------------------------------------------------------------------------
 
     def _changed(self, change: SymbolChange, annotated: dict) -> None:
+        """Check tier downgrades, C++ overload removals, and Python argument changes for ``change``."""
         before_tiers = {s.tier for s in change.before}
         after_tiers = {s.tier for s in change.after}
         if (
-            change.surface == "metalium"
-            and before_tiers & {"stable", "legacy"}
-            and not after_tiers & {"stable", "legacy"}
+            change.surface == Surface.METALIUM
+            and before_tiers & STABLE_METALIUM_TIERS
+            and not after_tiers & STABLE_METALIUM_TIERS
         ):
             self.emit(
-                "metal.tier-change",
-                "unverified",
+                Rule.METAL_TIER_CHANGE,
+                Outcome.UNVERIFIED,
                 f"The symbol moved from the {'/'.join(sorted(before_tiers))} tier to {'/'.join(sorted(after_tiers))}.",
                 change=change,
                 symbol=change.before[0],
                 before=change.before[0].declaration.name_ref,
                 after=change.after[0].declaration.name_ref,
             )
-        if change.surface in ("metalium", "ttnn_cpp"):
-            self._overloads(change, annotated)
-        elif change.surface == "ttnn_python":
-            self._arguments(change, annotated)
+        match change.surface:
+            case Surface.METALIUM | Surface.TTNN_CPP:
+                self._overloads(change, annotated)
+            case Surface.TTNN_PYTHON:
+                self._arguments(change, annotated)
 
     def _overloads(self, change: SymbolChange, annotated: dict) -> None:
+        """Check removed or altered C++ overloads for deprecation windows and call-arity breaks."""
         after = {s.declaration.signature_key(): s for s in change.after}
-        callable_kinds = ("function", "method", "constructor", "operator")
         for symbol in change.before:
             decl = symbol.declaration
-            if decl.signature_key() in after or decl.kind not in callable_kinds or decl.signature is None:
+            if decl.signature_key() in after or decl.kind not in CALLABLE_KINDS or decl.signature is None:
                 continue
             if decl.is_deprecated() or symbol.deprecated_scope is not None:
                 self._removal_window(change, symbol, None, annotated)
                 continue
-            if change.surface != "metalium" or symbol.tier not in ("stable", "legacy"):
+            if change.surface != Surface.METALIUM or symbol.tier not in STABLE_METALIUM_TIERS:
                 continue
             low, high = decl.signature.arity()
             counts = str(low) if high == low else f"{low}-{'any' if high is None else high}"
             replacements = [
-                s for s in change.after if s.declaration.signature is not None and s.declaration.kind in callable_kinds
+                s for s in change.after if s.declaration.signature is not None and s.declaration.kind in CALLABLE_KINDS
             ]
             accepting = [s for s in replacements if _accepts(s.declaration.signature, low, high)]
             if not replacements:
                 continue
             if accepting:
                 self.emit(
-                    "metal.signature-change",
-                    "unverified",
+                    Rule.METAL_SIGNATURE_CHANGE,
+                    Outcome.UNVERIFIED,
                     f"The overload {decl.display()} changed. A remaining overload accepts the same argument counts, "
                     "but source compatibility, ABI, and whether the policy requires a deprecation are unverified.",
                     change=change,
@@ -4004,8 +4494,8 @@ class Policy:
                 )
             elif not self._parse_limitations({s.declaration.path for s in change.after}):
                 self.emit(
-                    "metal.breaking-signature-change",
-                    "blocking",
+                    Rule.METAL_BREAKING_SIGNATURE_CHANGE,
+                    Outcome.BLOCKING,
                     f"The overload {decl.display()} was removed without deprecation, and no remaining overload accepts "
                     f"{counts} argument(s). Keep the old "
                     "overload deprecated for at least four weeks.",
@@ -4017,22 +4507,23 @@ class Policy:
                 )
 
     def _arguments(self, change: SymbolChange, annotated: dict) -> None:
+        """Check removed keyword parameters and added required parameters on a TTNN Python callable."""
         symbol = change.before[0]
         after_sigs = [s.declaration.signature for s in change.after if s.declaration.signature is not None]
         if not after_sigs or not any(s.declaration.signature for s in change.before):
             return
-        kwargs = any(p.kind == "var_keyword" for sig in after_sigs for p in sig.parameters)
+        kwargs = any(p.kind == ParameterKind.VAR_KEYWORD for sig in after_sigs for p in sig.parameters)
         for argument in _removed_arguments(change):
             owner = next((s for s in change.before if s.declaration.is_deprecated(argument)), None)
             if owner is not None:
                 self._removal_window(change, owner, argument, annotated)
                 continue
-            if symbol.tier == "experimental":
+            if symbol.tier == Tier.EXPERIMENTAL:
                 continue
-            if symbol.confidence == "export" and not kwargs:
+            if symbol.confidence == Confidence.EXPORT and not kwargs:
                 self.emit(
-                    "ttnn.argument-removed",
-                    "blocking",
+                    Rule.TTNN_ARGUMENT_REMOVED,
+                    Outcome.BLOCKING,
                     f"The argument {argument} of {change.display()} was removed or renamed without a prior deprecation. "
                     "Deprecate it with warn_deprecated first.",
                     change=change,
@@ -4043,8 +4534,8 @@ class Policy:
                 )
             else:
                 self.emit(
-                    "ttnn.argument-removed",
-                    "unverified",
+                    Rule.TTNN_ARGUMENT_REMOVED,
+                    Outcome.UNVERIFIED,
                     f"The argument {argument} of {change.display()} disappeared.",
                     change=change,
                     symbol=symbol,
@@ -4062,14 +4553,15 @@ class Policy:
                 p.name
                 for p in sig.parameters
                 if p.default is None
-                and p.kind in ("positional_or_keyword", "keyword_only", "positional_only")
+                and p.kind
+                in (ParameterKind.POSITIONAL_OR_KEYWORD, ParameterKind.KEYWORD_ONLY, ParameterKind.POSITIONAL_ONLY)
                 and p.name not in before_names
                 and p.name not in ("self", "cls")
             ]
-            if added_required and symbol.tier != "experimental":
+            if added_required and symbol.tier != Tier.EXPERIMENTAL:
                 self.emit(
-                    "ttnn.signature-change",
-                    "unverified",
+                    Rule.TTNN_SIGNATURE_CHANGE,
+                    Outcome.UNVERIFIED,
                     f"{change.display()} gained required argument(s) {', '.join(added_required)}; existing calls may break.",
                     change=change,
                     symbol=symbol,
@@ -4081,6 +4573,7 @@ class Policy:
     # New deprecations ---------------------------------------------------------------------------
 
     def _new_deprecations(self, change: SymbolChange) -> None:
+        """Check newly added or modified deprecation markers on declarations in ``change.after``."""
         old = {k: v.content() for k, v in _signals_of(change.before).items()}
         for symbol in change.after:
             decl = symbol.declaration
@@ -4088,19 +4581,21 @@ class Policy:
                 identity = signal.identity()
                 if identity in old and old[identity] == signal.content():
                     continue
-                if signal.kind == "cpp_attribute" and change.surface in ("metalium", "ttnn_cpp"):
-                    if symbol.tier in ("internal", "experimental"):
-                        continue
-                    self._attribute_message(change, symbol, signal)
-                elif signal.kind in PYTHON_WARNING_SIGNALS and identity not in old:
-                    self._python_deprecation(change, symbol, signal)
+                match signal.kind:
+                    case SignalKind.CPP_ATTRIBUTE if change.surface in (Surface.METALIUM, Surface.TTNN_CPP):
+                        if symbol.tier in UNSTABLE_TIERS:
+                            continue
+                        self._attribute_message(change, symbol, signal)
+                    case kind if kind in PYTHON_WARNING_SIGNALS and identity not in old:
+                        self._python_deprecation(change, symbol, signal)
 
     def _attribute_message(self, change: SymbolChange, symbol: ApiSymbol, signal: DeprecationSignal) -> None:
-        rule = "metal.deprecation-message"
+        """Validate that a new C++ ``[[deprecated]]`` attribute has a removal notice and migration hint."""
+        rule = Rule.METAL_DEPRECATION_MESSAGE
         if not signal.literal:
             self.emit(
                 rule,
-                "unverified",
+                Outcome.UNVERIFIED,
                 "The [[deprecated]] message is not a string literal.",
                 change=change,
                 symbol=symbol,
@@ -4111,7 +4606,7 @@ class Policy:
         if not message.strip():
             self.emit(
                 rule,
-                "blocking",
+                Outcome.BLOCKING,
                 "The new [[deprecated]] attribute has no message. State that the interface will be removed and how to "
                 'migrate, e.g. "X is deprecated and will be removed; replace with Y."',
                 change=change,
@@ -4122,7 +4617,7 @@ class Policy:
         if not _REMOVAL_NOTICE.search(message):
             self.emit(
                 rule,
-                "blocking",
+                Outcome.BLOCKING,
                 f'The [[deprecated]] message has no expiration notice: {message!r}. Add, e.g., "will be removed".',
                 change=change,
                 symbol=symbol,
@@ -4131,7 +4626,7 @@ class Policy:
         if not _INSTRUCTION.search(message):
             self.emit(
                 rule,
-                "unverified",
+                Outcome.UNVERIFIED,
                 f"No migration instruction was recognized in the [[deprecated]] message: {message!r}.",
                 change=change,
                 symbol=symbol,
@@ -4141,14 +4636,15 @@ class Policy:
             )
 
     def _python_deprecation(self, change: SymbolChange, symbol: ApiSymbol, signal: DeprecationSignal) -> None:
+        """Check that a new TTNN runtime deprecation has a docstring note and a manifest entry."""
         decl = symbol.declaration
-        notes = [s for s in decl.deprecations if s.kind == "docstring_note"]
+        notes = [s for s in decl.deprecations if s.kind == SignalKind.DOCSTRING_NOTE]
         docstring_has_note = bool(notes) or bool(decl.docstring and _DOC_NOTE.search(decl.docstring))
         if not docstring_has_note:
-            definite = decl.language == "python" and signal.argument is None
+            definite = decl.language == SourceLanguage.PYTHON and signal.argument is None
             self.emit(
-                "ttnn.docstring-note",
-                "blocking" if definite else "unverified",
+                Rule.TTNN_DOCSTRING_NOTE,
+                Outcome.BLOCKING if definite else Outcome.UNVERIFIED,
                 "The new deprecation has no `.. deprecated:: <minor version>` note in the docstring"
                 + ("" if definite else " that could be located"),
                 change=change,
@@ -4160,6 +4656,7 @@ class Policy:
         self._manifest_entry(change, symbol, signal)
 
     def _manifest_entry(self, change: SymbolChange, symbol: ApiSymbol, signal: DeprecationSignal) -> None:
+        """Check that a new TTNN deprecation is covered by an entry in ``.github/deprecations.json``."""
         if self.ctx.manifest_after is None:
             return
         path = symbol.declaration.path
@@ -4175,8 +4672,8 @@ class Policy:
         ):
             return
         self.emit(
-            "ttnn.manifest-entry",
-            "unverified" if new_ids else "blocking",
+            Rule.TTNN_MANIFEST_ENTRY,
+            Outcome.UNVERIFIED if new_ids else Outcome.BLOCKING,
             f"No {MANIFEST_PATH} entry lists {path}"
             + (
                 " although new entries were added; check their files."
@@ -4192,13 +4689,15 @@ class Policy:
     # File-level lexical rules -------------------------------------------------------------------
 
     def _added(self, path: str, ref: SourceRef) -> bool:
+        """Return True if ``ref`` overlaps at least one added line in ``path``."""
         lines = self.ctx.comparison.added_lines.get(path, set())
         return any(line in lines for line in ref.lines())
 
     def _parse_issues(self) -> None:
+        """Report unverified diagnostics when a changed API file has syntax errors on added lines."""
         changed = {c.path for c in self.ctx.comparison.changes}
         for path, inventory in sorted(self.ctx.target_inventories.items()):
-            errors = [i for i in inventory.issues if i.kind == "error"]
+            errors = [i for i in inventory.issues if i.kind == ParseIssueKind.ERROR]
             if (
                 path in changed
                 and on_api_surface(path)
@@ -4206,8 +4705,8 @@ class Policy:
                 and any(self._added(path, issue.ref) for issue in errors)
             ):
                 self.emit(
-                    "check.parse-incomplete",
-                    "unverified",
+                    Rule.CHECK_PARSE_INCOMPLETE,
+                    Outcome.UNVERIFIED,
                     f"tree-sitter could not parse {len(errors)} region(s) of {path}, including added lines; declarations "
                     "there are not compared.",
                     after=errors[0].ref,
@@ -4215,6 +4714,7 @@ class Policy:
                 )
 
     def _added_signals(self) -> None:
+        """Evaluate lexical deprecation rules for every signal on added target lines."""
         for path, inventory in sorted(self.ctx.target_inventories.items()):
             if path not in self.ctx.comparison.added_lines:
                 continue
@@ -4222,42 +4722,44 @@ class Policy:
             for signal in inventory.signals:
                 if not self._added(path, signal.ref):
                     continue
-                if signal.kind == "warnings_warn":
-                    self.emit(
-                        "ttnn.hand-written-warning",
-                        "blocking",
-                        f"A new {signal.category} is raised with warnings.warn. Use ttnn._deprecation.warn_deprecated.",
-                        after=signal.ref,
-                    )
-                elif signal.kind == "pyerr_warnex":
-                    self.emit(
-                        "ttnn.pyerr-warning",
-                        "blocking" if binding else "unverified",
-                        "A new Python warning is raised with PyErr_WarnEx. Use ttnn::warn_deprecated in binding code.",
-                        after=signal.ref,
-                    )
-                elif signal.kind == "log_message":
-                    python_api = path.startswith(TTNN_PYTHON_ROOT) or binding
-                    self.emit(
-                        "ttnn.log-deprecation",
-                        "blocking" if python_api else "unverified",
-                        "A deprecation is announced with a log message. Signal it with warn_deprecated (Python API) or "
-                        "[[deprecated]] (C++ API).",
-                        after=signal.ref,
-                        limitations=[]
-                        if python_api
-                        else ["TTNN C++ code: whether this deprecates a Python interface is unverified"],
-                    )
-                elif signal.kind in ("python_helper", "cpp_helper"):
-                    self._helper_call(path, binding, signal)
-                elif signal.kind == "docstring_note":
-                    self._doc_version(signal)
+                match signal.kind:
+                    case SignalKind.WARNINGS_WARN:
+                        self.emit(
+                            Rule.TTNN_HAND_WRITTEN_WARNING,
+                            Outcome.BLOCKING,
+                            f"A new {signal.category} is raised with warnings.warn. Use ttnn._deprecation.warn_deprecated.",
+                            after=signal.ref,
+                        )
+                    case SignalKind.PYERR_WARNEX:
+                        self.emit(
+                            Rule.TTNN_PYERR_WARNING,
+                            Outcome.BLOCKING if binding else Outcome.UNVERIFIED,
+                            "A new Python warning is raised with PyErr_WarnEx. Use ttnn::warn_deprecated in binding code.",
+                            after=signal.ref,
+                        )
+                    case SignalKind.LOG_MESSAGE:
+                        python_api = path.startswith(TTNN_PYTHON_ROOT) or binding
+                        self.emit(
+                            Rule.TTNN_LOG_DEPRECATION,
+                            Outcome.BLOCKING if python_api else Outcome.UNVERIFIED,
+                            "A deprecation is announced with a log message. Signal it with warn_deprecated (Python API) or "
+                            "[[deprecated]] (C++ API).",
+                            after=signal.ref,
+                            limitations=[]
+                            if python_api
+                            else ["TTNN C++ code: whether this deprecates a Python interface is unverified"],
+                        )
+                    case SignalKind.PYTHON_HELPER | SignalKind.CPP_HELPER:
+                        self._helper_call(path, binding, signal)
+                    case SignalKind.DOCSTRING_NOTE:
+                        self._doc_version(signal)
 
     def _helper_call(self, path: str, binding: bool, signal: DeprecationSignal) -> None:
-        if signal.kind == "cpp_helper" and not binding:
+        """Check placement, arguments, ordering, and try-block safety for a ``warn_deprecated`` call."""
+        if signal.kind == SignalKind.CPP_HELPER and not binding:
             self.emit(
-                "ttnn.helper-outside-binding",
-                "blocking",
+                Rule.TTNN_HELPER_OUTSIDE_BINDING,
+                Outcome.BLOCKING,
                 "ttnn::warn_deprecated is called outside binding code. Only nanobind sources may emit Python warnings; "
                 "the C++ library uses [[deprecated]].",
                 after=signal.ref,
@@ -4285,18 +4787,18 @@ class Policy:
         if "stacklevel" in signal.keywords:
             problems.append("the helper computes attribution itself; do not pass stacklevel")
         if problems:
-            self.emit("ttnn.helper-arguments", "blocking", "; ".join(problems) + ".", after=signal.ref)
+            self.emit(Rule.TTNN_HELPER_ARGUMENTS, Outcome.BLOCKING, "; ".join(problems) + ".", after=signal.ref)
         elif not signal.literal:
             self.emit(
-                "ttnn.helper-arguments",
-                "unverified",
+                Rule.TTNN_HELPER_ARGUMENTS,
+                Outcome.UNVERIFIED,
                 "warn_deprecated is called with computed arguments; the message contract cannot be checked statically.",
                 after=signal.ref,
             )
         if not signal.leading:
             self.emit(
-                "ttnn.helper-order",
-                "unverified",
+                Rule.TTNN_HELPER_ORDER,
+                Outcome.UNVERIFIED,
                 "warn_deprecated is not among the first statements of its function; it must run before any work for "
                 "the deprecated path.",
                 after=signal.ref,
@@ -4304,19 +4806,20 @@ class Policy:
             )
         if signal.in_try:
             self.emit(
-                "ttnn.helper-exception",
-                "unverified",
+                Rule.TTNN_HELPER_EXCEPTION,
+                Outcome.UNVERIFIED,
                 "warn_deprecated runs inside a try block; the FutureWarning raised under an error filter must reach the caller.",
                 after=signal.ref,
             )
 
     def _doc_version(self, signal: DeprecationSignal) -> None:
+        """Check that a Sphinx ``.. deprecated::`` note names a valid current minor version."""
         latest = self.ctx.latest_dev_minor
         match = re.fullmatch(r"(\d+)\.(\d+)", signal.version or "")
         if match is None:
             self.emit(
-                "ttnn.docstring-version",
-                "unverified" if signal.version else "blocking",
+                Rule.TTNN_DOCSTRING_VERSION,
+                Outcome.UNVERIFIED if signal.version else Outcome.BLOCKING,
                 f"The `.. deprecated::` note needs a minor version such as 0.84, got {signal.version!r}.",
                 after=signal.ref,
             )
@@ -4326,40 +4829,46 @@ class Policy:
         version = (int(match.group(1)), int(match.group(2)))
         if version < latest:
             self.emit(
-                "ttnn.docstring-version",
-                "blocking",
+                Rule.TTNN_DOCSTRING_VERSION,
+                Outcome.BLOCKING,
                 f"The note says {signal.version}, older than {latest[0]}.{latest[1]} from the latest -dev tag merged into "
                 "the target.",
                 after=signal.ref,
             )
         elif version > latest:
             self.emit(
-                "ttnn.docstring-version",
-                "unverified",
+                Rule.TTNN_DOCSTRING_VERSION,
+                Outcome.UNVERIFIED,
                 f"The note says {signal.version}, newer than the latest local -dev tag ({latest[0]}.{latest[1]}).",
                 after=signal.ref,
                 limitations=["local tags may be stale"],
             )
 
     def _suppressions(self) -> None:
+        """Report blocking diagnostics for newly added ``-Wdeprecated-declarations`` pragmas in bindings."""
         for path, inventory in sorted(self.ctx.target_inventories.items()):
             if not is_binding_file(path):
                 continue
             for suppression in inventory.suppressions:
                 if self._added(path, suppression.ref):
                     self.emit(
-                        "ttnn.deprecation-warning-suppression",
-                        "blocking",
+                        Rule.TTNN_DEPRECATION_WARNING_SUPPRESSION,
+                        Outcome.BLOCKING,
                         "Binding code adds a suppression of -Wdeprecated-declarations. Call the deprecated C++ function "
                         "without suppressing the warning; the build already controls it.",
                         after=suppression.ref,
                     )
 
     def _manifest(self) -> None:
+        """Validate added, changed, and stale entries in ``.github/deprecations.json``."""
         if MANIFEST_PATH not in {c.path for c in self.ctx.comparison.changes}:
             return
         if self.ctx.manifest_error:
-            self.emit("ttnn.manifest-fields", "blocking", f"{MANIFEST_PATH} is not valid: {self.ctx.manifest_error}.")
+            self.emit(
+                Rule.TTNN_MANIFEST_FIELDS,
+                Outcome.BLOCKING,
+                f"{MANIFEST_PATH} is not valid: {self.ctx.manifest_error}.",
+            )
             return
         before = {e.get("id"): e for e in self.ctx.manifest_before or [] if isinstance(e, dict)}
         for entry in self.ctx.manifest_after or []:
@@ -4378,8 +4887,8 @@ class Policy:
             if previous is not None:
                 changed = sorted(k for k in set(previous) | set(entry) if previous.get(k) != entry.get(k))
                 self.emit(
-                    "ttnn.manifest-fields",
-                    "unverified",
+                    Rule.TTNN_MANIFEST_FIELDS,
+                    Outcome.UNVERIFIED,
                     f"The existing manifest entry {ident!r} changed fields {', '.join(changed)}; existing fields are "
                     "normally preserved.",
                     after=ref,
@@ -4407,16 +4916,16 @@ class Policy:
                 problems.append("introduced_by_pr must be a PR number")
             if problems:
                 self.emit(
-                    "ttnn.manifest-fields",
-                    "blocking",
+                    Rule.TTNN_MANIFEST_FIELDS,
+                    Outcome.BLOCKING,
                     f"New manifest entry {ident!r}: " + "; ".join(problems) + ".",
                     after=ref,
                     detail=str(ident),
                 )
             elif set(extra) - set(removal_fields):
                 self.emit(
-                    "ttnn.manifest-fields",
-                    "unverified",
+                    Rule.TTNN_MANIFEST_FIELDS,
+                    Outcome.UNVERIFIED,
                     f"New manifest entry {ident!r} has unknown fields {', '.join(sorted(set(extra) - set(removal_fields)))}.",
                     after=ref,
                     detail=str(ident),
@@ -4427,14 +4936,15 @@ class Policy:
         after_ids = {e.get("id") for e in self.ctx.manifest_after or []}
         for ident in sorted(i for i in removed_entries & after_ids if i):
             self.emit(
-                "ttnn.manifest-not-removed",
-                "unverified",
+                Rule.TTNN_MANIFEST_NOT_REMOVED,
+                Outcome.UNVERIFIED,
                 f"A removed deprecated interface belongs to manifest entry {ident!r}, which still exists. The removal PR "
                 "deletes the entry once all its interfaces are gone.",
                 detail=str(ident),
             )
 
     def _pytest_ini(self) -> None:
+        """Report blocking diagnostics when added lines in ``pytest.ini`` turn FutureWarning into errors."""
         lines = self.ctx.comparison.added_lines.get(PYTEST_INI)
         text = self.ctx.pytest_ini
         if not lines or text is None:
@@ -4450,14 +4960,15 @@ class Policy:
                     end_line=number,
                 )
                 self.emit(
-                    "ttnn.pytest-ini-future-warning",
-                    "blocking",
+                    Rule.TTNN_PYTEST_INI_FUTURE_WARNING,
+                    Outcome.BLOCKING,
                     "pytest.ini must not turn FutureWarning into errors; compatibility tests and migrations rely on it.",
                     after=ref,
                 )
 
 
 def _accepts(signature: Signature, low: int, high: int | None) -> bool:
+    """Return True if ``signature`` accepts every positional argument count from ``low`` through ``high``."""
     new_low, new_high = signature.arity()
     if new_low > low:
         return False
@@ -4477,6 +4988,7 @@ class Checker:
     def __init__(
         self, settings: CheckerSettings, git: Git, comparison: Comparison, providers: Sequence[EvidenceProvider]
     ):
+        """Initialize the checker pipeline with settings, git access, comparison, and evidence providers."""
         self.settings = settings
         self.git = git
         self.comparison = comparison
@@ -4487,10 +4999,10 @@ class Checker:
         self.source_inventories: dict[str, FileInventory] = {}
         self.target_inventories: dict[str, FileInventory] = {}
         self.requested: set[str] = set()
-        self.unchecked_moves: set[tuple[str, str]] = set()
+        self.unchecked_moves: set[tuple[Surface, str]] = set()
 
     def _load(self, paths: Iterable[str]) -> None:
-        """Parse ``paths`` in both endpoints; a path absent from an endpoint has no inventory there."""
+        """Load and extract each unvisited path in ``paths`` from both comparison snapshots."""
         paths = sorted(set(paths) - self.requested)
         self.requested.update(paths)
         for snapshot, inventories in (
@@ -4504,6 +5016,7 @@ class Checker:
                     self.failures.append(ExecutionFailure(stage="extraction", message=str(error), path=path))
 
     def run(self) -> tuple[list[Diagnostic], dict[str, int]]:
+        """Execute extraction, filtering, comparison, history annotation, and policy evaluation."""
         changed = self.comparison.changes
         paths = {c.path for c in changed} | {c.old_path for c in changed if c.old_path}
         api_paths = {p for p in paths if parseable(p)}
@@ -4551,9 +5064,10 @@ class Checker:
         return diagnostics, stats
 
     def _export_support(self) -> set[str]:
-        """Modules behind exports that differ between endpoints, so removed exports can be resolved."""
+        """Find target modules and binding files for package re-exports that differ across endpoints."""
 
         def exports(inventories: dict[str, FileInventory]) -> set[tuple[str, str, str | None]]:
+            """Collect ``(public_name, module, name)`` tuples for all exports in ``inventories``."""
             return {(e.public.render("."), e.module, e.name) for inv in inventories.values() for e in inv.exports}
 
         differing = exports(self.source_inventories) ^ exports(self.target_inventories)
@@ -4573,26 +5087,28 @@ class Checker:
         return paths
 
     def _move_support(self, changes: Sequence[SymbolChange]) -> set[str]:
-        """Unchanged files that may declare a removed identity, so moves between files are not removals.
-
-        Names matching more than MAX_MOVE_CANDIDATES files are not searched; their removals are unverified.
-        """
+        """Find unchanged API files that may hold moved symbols, and record skipped high-frequency names."""
         wanted: dict[tuple[str, str], set[tuple[Surface, str]]] = defaultdict(set)
         for change in changes:
-            if change.status != "removed" or not change.before:
+            if change.status != ChangeStatus.REMOVED or not change.before:
                 continue
             decl = change.before[0].declaration
             leaf = decl.qname.name.lstrip("~")
             if not re.fullmatch(r"[A-Za-z_]\w*", leaf):
                 continue
-            if change.surface == "metalium":
-                patterns = [("tt_metal/api", leaf)]
-            elif change.surface == "ttnn_cpp":
-                patterns = [(root.rstrip("/"), leaf) for root in TTNN_CPP_ROOTS]
-            elif decl.language == "binding":
-                patterns = [("ttnn", f'"{leaf}"')]
-            else:
-                patterns = [("ttnn/ttnn", f"def {leaf}"), ("ttnn/ttnn", f"class {leaf}"), ("ttnn/ttnn", f"{leaf} =")]
+            match (change.surface, decl.language):
+                case (Surface.METALIUM, _):
+                    patterns = [("tt_metal/api", leaf)]
+                case (Surface.TTNN_CPP, _):
+                    patterns = [(root.rstrip("/"), leaf) for root in TTNN_CPP_ROOTS]
+                case (_, SourceLanguage.BINDING):
+                    patterns = [("ttnn", f'"{leaf}"')]
+                case _:
+                    patterns = [
+                        ("ttnn/ttnn", f"def {leaf}"),
+                        ("ttnn/ttnn", f"class {leaf}"),
+                        ("ttnn/ttnn", f"{leaf} ="),
+                    ]
             for pattern in patterns:
                 wanted[pattern].add((change.surface, change.key.name))
         by_root: dict[str, list[str]] = defaultdict(list)
@@ -4617,6 +5133,7 @@ class Checker:
         return paths
 
     def _manifest(self, snapshot: Snapshot) -> tuple[list[dict] | None, str | None]:
+        """Load and validate ``.github/deprecations.json`` entries from ``snapshot``."""
         loaded = snapshot.load([MANIFEST_PATH])
         if MANIFEST_PATH not in loaded:
             return None, None
@@ -4630,6 +5147,7 @@ class Checker:
         return entries, None
 
     def _annotate(self, subjects: Sequence[RemovalSubject]) -> dict[str, RemovalAnnotation]:
+        """Collect git deprecation history and external date evidence for each removal subject."""
         if not self.settings.history:
             return {}
         annotator = HistoryAnnotator(self.git, self.extractor, self.comparison.mainline, self.comparison.clock)
@@ -4638,7 +5156,7 @@ class Checker:
             try:
                 history = annotator.annotate(subject, self.comparison.source.revision)
             except GitError as error:
-                history = DeprecationHistory(status="unavailable", limitations=[str(error)])
+                history = DeprecationHistory(status=HistoryStatus.UNAVAILABLE, limitations=[str(error)])
             evidence = []
             start = history.start
             if start is not None and start.commit is not None:
@@ -4648,24 +5166,28 @@ class Checker:
                     pr = subject.manifest_entry["introduced_by_pr"]
                 evidence.append(
                     self.broker.lookup(
-                        EvidenceRequest(kind="pr_merge", not_after=self.comparison.clock, commit=mainline.sha, pr=pr)
+                        EvidenceRequest(
+                            kind=EvidenceKind.PR_MERGE, not_after=self.comparison.clock, commit=mainline.sha, pr=pr
+                        )
                     )
                 )
-                if subject.surface != "metalium" and self.comparison.mainline.sha:
+                if subject.surface != Surface.METALIUM and self.comparison.mainline.sha:
                     release = self.broker.lookup(
                         EvidenceRequest(
-                            kind="first_release",
+                            kind=EvidenceKind.FIRST_RELEASE,
                             not_after=self.comparison.clock,
                             commit=start.commit.sha,
                             tip=self.comparison.mainline.sha,
                         )
                     )
                     evidence.append(release)
-                    if release.status == "verified" and release.value:
+                    if release.status == EvidenceStatus.VERIFIED and release.value:
                         evidence.append(
                             self.broker.lookup(
                                 EvidenceRequest(
-                                    kind="release_upload", not_after=self.comparison.clock, release=release.value
+                                    kind=EvidenceKind.RELEASE_UPLOAD,
+                                    not_after=self.comparison.clock,
+                                    release=release.value,
                                 )
                             )
                         )
@@ -4673,13 +5195,14 @@ class Checker:
         return annotations
 
     def _pytest_ini(self) -> str | None:
-        """Target pytest.ini text when the change adds lines to it."""
+        """Read target ``pytest.ini`` text when the diff adds lines to that file."""
         if PYTEST_INI not in self.comparison.added_lines:
             return None
         loaded = self.comparison.target.load([PYTEST_INI]).get(PYTEST_INI)
         return loaded[1].decode("utf-8", "replace") if loaded else None
 
     def _latest_dev_minor(self) -> tuple[int, int] | None:
+        """Return the ``(major, minor)`` version from the newest ``v*-dev*`` tag on mainline."""
         tip = self.comparison.mainline.sha
         if tip is None:
             return None
@@ -4694,14 +5217,12 @@ class Checker:
 
 
 def affects_verdict(path: str) -> bool:
-    """Paths whose change can produce a finding; anything else takes the cheap exit."""
-    if path.startswith(VENDORED_ROOTS):
-        return False
-    return path.endswith(CPP_SUFFIXES + (".py",)) or path in (MANIFEST_PATH, PYTEST_INI)
+    """Return True if changes to ``path`` can produce a deprecation finding."""
+    return parseable(path) or path in (MANIFEST_PATH, PYTEST_INI)
 
 
 def run_check(settings: CheckerSettings, providers: Sequence[EvidenceProvider] | None = None) -> Report:
-    """Run the whole check and return a finalized report; execution problems become failures."""
+    """Run the full deprecation check for ``settings`` and return a finalized Report."""
     started = time.monotonic()
     report = Report()
     try:
@@ -4734,10 +5255,12 @@ def run_check(settings: CheckerSettings, providers: Sequence[EvidenceProvider] |
 
 
 def render_json(report: Report) -> str:
+    """Serialize ``report`` as indented JSON text."""
     return report.model_dump_json(indent=2)
 
 
 def render_text(report: Report) -> str:
+    """Format ``report`` as human-readable terminal text."""
     lines = []
     if report.comparison is not None:
         c = report.comparison
@@ -4765,7 +5288,7 @@ def render_text(report: Report) -> str:
         lines.append(f"    id: {diagnostic.id}")
     for failure in report.failures:
         lines.append(f"FAILURE    [{failure.stage}] {failure.message}" + (f" ({failure.path})" if failure.path else ""))
-    blocking = sum(1 for d in report.diagnostics if d.outcome == "blocking")
+    blocking = sum(1 for d in report.diagnostics if d.outcome == Outcome.BLOCKING)
     lines.append(
         f"check-deprecations: {blocking} blocking, {len(report.diagnostics) - blocking} unverified, "
         f"{len(report.failures)} execution failure(s) in {report.duration_seconds:.1f}s"
@@ -4774,13 +5297,14 @@ def render_text(report: Report) -> str:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    """Parse CLI settings, run the check, print the report, and return the exit code."""
     try:
         settings = CheckerSettings(_cli_parse_args=list(sys.argv[1:] if argv is None else argv))
     except (ValidationError, SettingsError) as error:
         print(f"check-deprecations: invalid settings: {error}", file=sys.stderr)
         return 2
     report = run_check(settings)
-    print(render_json(report) if settings.output_format == "json" else render_text(report))
+    print(render_json(report) if settings.output_format == OutputFormat.JSON else render_text(report))
     if settings.report_path is not None:
         try:
             settings.report_path.write_text(render_json(report) + "\n", encoding="utf-8")

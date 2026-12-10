@@ -131,7 +131,8 @@ uv run scripts/validate_api/check_deprecations.py --source-commit origin/main --
 
 The `check-api-deprecations` pre-commit hook runs it on every commit. It reads
 the diff itself, so deleted files count, and it exits immediately when no
-changed path is C++, Python, `.github/deprecations.json`, or `pytest.ini`.
+changed path is a monitored API file, `.github/deprecations.json`, or
+`pytest.ini`.
 
 ### Configuration
 
