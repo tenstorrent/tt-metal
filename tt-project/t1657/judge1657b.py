@@ -53,6 +53,7 @@ def verdict(name, med, arm, base):
 
 
 if __name__ == "__main__":
+    BOX = sys.argv[2] if len(sys.argv) > 2 else "blx04"
     new = rows(sys.argv[1] if len(sys.argv) > 1 else f"{R}/out2/results.jsonl")
     bad, med = judge(new, rows(f"{R}/out/results.jsonl"))
     print("arm  decode_s  blend_s  wall_s  callback_s  load1  clips")
@@ -67,4 +68,4 @@ if __name__ == "__main__":
     lines = [verdict("the tree's trim", med, "T7", "S7"), verdict("the server's band hold", med, "S9", "S7")]
     print("\n".join(lines))
     cells = "; ".join(f"{a} decode {med[a]['decode']:.2f} blend {med[a]['blend']:.2f} load {med[a]['load']:.0f}" for a in TWIN)
-    print(f"FIRST: t1657 callback job (blx04, medians of 3 clips, s): {cells}. {lines[0]}. {lines[1]}.")
+    print(f"FIRST: t1657 callback job ({BOX}, medians of 3 clips, s): {cells}. {lines[0]}. {lines[1]}.")

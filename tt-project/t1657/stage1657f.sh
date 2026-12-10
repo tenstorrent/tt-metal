@@ -57,6 +57,7 @@ small)
     fi
     say "SMALL tree-$c: $($SSH $BOX "cat $T/tree-$c/COMMIT")"
   done
+  rssh "mkdir -p $T/in/t1657" || exit 4
   "${RS[@]}" -z --delete --exclude='__pycache__' --exclude='.git' $R/srv/ $BOX:$T/in/t1657/srv/ > $W/srv.log 2>&1 || { say "SMALL_FAILED srv"; exit 4; }
   "${RS[@]}" -z $P/t1657/drive_flash1657.py $BOX:$T/in/drive_flash1657.py.new > $W/drv.log 2>&1 || { say "SMALL_FAILED driver"; exit 4; }
   "${RS[@]}" -z $P/t1657/t1657.env $BOX:$T/tasks/t1657.env.new >> $W/drv.log 2>&1 || { say "SMALL_FAILED tasks file"; exit 4; }
