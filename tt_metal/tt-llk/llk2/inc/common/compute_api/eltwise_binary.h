@@ -60,6 +60,7 @@
 #pragma once
 
 #include "compute_api/counts.h"
+#include "compute_api/deferred_ops.h"
 #include "compute_api/modifiers.h"
 #include "llk_lib/eltwise_binary.h"
 #include "llk_lib/sync.h"
@@ -73,8 +74,10 @@ namespace detail
 {
 /// The body add, sub and mul share: one eltwise binary op resolved through Api, written to acc and returned as the
 /// FPU's.
-template <const auto& Api, eltwise_binary_modifiers Mods, const auto& A, class RA, const auto& B, class RB, const auto& Dst, class RD>
-inline __attribute__((always_inline)) auto eltwise_binary(const Tensor<A, RA>& in0, const Tensor<B, RB>& in1, const Tensor<Dst, RD>& acc)
+/// arrive: the inputs' deferred waits, issued between the unpack configure and execute (deferred_ops.h); NoArrive for
+/// Tensor inputs.
+template <const auto& Api, eltwise_binary_modifiers Mods, const auto& A, class RA, const auto& B, class RB, const auto& Dst, class RD, class Arrive = NoArrive>
+inline __attribute__((always_inline)) auto eltwise_binary(const Tensor<A, RA>& in0, const Tensor<B, RB>& in1, const Tensor<Dst, RD>& acc, const Arrive& arrive = Arrive {})
 {
     static_assert(Dst.storage == Storage::Dest, "add, sub and mul write Dest");
     constexpr bool in0_dest = A.storage == Storage::Dest;
@@ -117,9 +120,21 @@ inline __attribute__((always_inline)) auto eltwise_binary(const Tensor<A, RA>& i
     }
     LLK_ASSERT(same_runtime_count(in0, in1), "in0 and in1 hold different run-time sizes");
     const auto counts = work_counts<r.work>(in0, in1); // the Work's run-time counts; empty when every size is compile time
-    llk_lib::unpack<Thread::Unpack, r.plan>(counts, in0.address, in1.address);
+    unpack_arriving<r.plan>(counts, arrive, in0.address, in1.address);
     llk_lib::eltwise_binary<Thread::Math, r.plan>(counts, acc.address);
     return result_of<Thread::Math, Exu::Fpu, r.work>(acc, counts);
+}
+/// eltwise_binary with deferred inputs (compute_api/deferred.h): each DeferredFront is waited for after the unpack
+/// configure.
+template <const auto& Api, eltwise_binary_modifiers Mods, class In0, class In1, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto eltwise_binary_deferred(const In0& in0, const In1& in1, const Tensor<Dst, RD>& acc)
+{
+    static_assert(
+        !is_deferred_front<In0> || In0::spec.storage == Storage::L1, "a deferred handle is an L1 tensor");
+    return eltwise_binary<Api, Mods>(operand_tensor(in0), operand_tensor(in1), acc, [&]() __attribute__((always_inline)) {
+        arrive(in0);
+        arrive(in1);
+    });
 }
 } // namespace detail
 
@@ -143,6 +158,29 @@ template <mul_modifiers Mods = mul_modifiers {}, const auto& A, class RA, const 
 inline __attribute__((always_inline)) auto mul(const Tensor<A, RA>& in0, const Tensor<B, RB>& in1, const Tensor<Dst, RD>& acc)
 {
     return detail::eltwise_binary<mul_op, Mods>(in0, in1, acc);
+}
+
+// ---- with deferred inputs (compute_api/deferred.h): any of in0, in1 a DeferredFront ----------------------------------
+
+/// add, an input's wait deferred into the op: configure, wait, unpack.
+template <add_modifiers Mods = add_modifiers {}, class In0, class In1, const auto& Dst, class RD, if_deferred_operands<In0, In1> = 0>
+inline __attribute__((always_inline)) auto add(const In0& in0, const In1& in1, const Tensor<Dst, RD>& acc)
+{
+    return detail::eltwise_binary_deferred<add_op, Mods>(in0, in1, acc);
+}
+
+/// sub, an input's wait deferred into the op: configure, wait, unpack.
+template <sub_modifiers Mods = sub_modifiers {}, class In0, class In1, const auto& Dst, class RD, if_deferred_operands<In0, In1> = 0>
+inline __attribute__((always_inline)) auto sub(const In0& in0, const In1& in1, const Tensor<Dst, RD>& acc)
+{
+    return detail::eltwise_binary_deferred<sub_op, Mods>(in0, in1, acc);
+}
+
+/// mul, an input's wait deferred into the op: configure, wait, unpack.
+template <mul_modifiers Mods = mul_modifiers {}, class In0, class In1, const auto& Dst, class RD, if_deferred_operands<In0, In1> = 0>
+inline __attribute__((always_inline)) auto mul(const In0& in0, const In1& in1, const Tensor<Dst, RD>& acc)
+{
+    return detail::eltwise_binary_deferred<mul_op, Mods>(in0, in1, acc);
 }
 
 } // namespace llk

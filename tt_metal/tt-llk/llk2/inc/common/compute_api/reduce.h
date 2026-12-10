@@ -57,10 +57,11 @@
 namespace llk
 {
 
-/// The Mods.kind reduction of every row of in (over all its tile row's tiles) into column 0 of acc, returned as the
-/// FPU's. With Mods.accumulate, folded into the seed acc already holds (see the top of this file).
-template <reduce_modifiers Mods = reduce_modifiers {}, const auto& A, class RA, const auto& B, class RB, const auto& Dst, class RD>
-inline __attribute__((always_inline)) auto reduce(const Tensor<A, RA>& in, const Tensor<B, RB>& scaler, const Tensor<Dst, RD>& acc)
+namespace detail
+{
+/// reduce's body; arrive: the inputs' deferred waits between the unpack configure and execute (deferred_ops.h).
+template <reduce_modifiers Mods, const auto& A, class RA, const auto& B, class RB, const auto& Dst, class RD, class Arrive>
+inline __attribute__((always_inline)) auto reduce(const Tensor<A, RA>& in, const Tensor<B, RB>& scaler, const Tensor<Dst, RD>& acc, const Arrive& arrive)
 {
     static_assert(Dst.storage == Storage::Dest, "reduce writes Dest");
     constexpr const Accepts& ok = accepted_parts<reduce_op, A, B, Mods>;
@@ -85,9 +86,29 @@ inline __attribute__((always_inline)) auto reduce(const Tensor<A, RA>& in, const
     llk_lib::acquire<Thread::Unpack, Exu::Unpacker, B>();
     llk_lib::acquire<Thread::Math, Exu::Fpu, Dst>();
     const auto counts = work_counts<r.work>(in, scaler); // the Work's run-time counts; empty when every size is compile time
-    llk_lib::unpack<Thread::Unpack, r.plan>(counts, in.address, scaler.address);
+    unpack_arriving<r.plan>(counts, arrive, in.address, scaler.address);
     llk_lib::reduce<Thread::Math, r.plan>(counts, acc.address);
     return as_owned<Thread::Math, Exu::Fpu>(acc); // one tile per tile row, whatever the run-time row length: no count to carry
+}
+} // namespace detail
+
+/// The Mods.kind reduction of every row of in (over all its tile row's tiles) into column 0 of acc, returned as the
+/// FPU's. With Mods.accumulate, folded into the seed acc already holds (see the top of this file).
+template <reduce_modifiers Mods = reduce_modifiers {}, const auto& A, class RA, const auto& B, class RB, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto reduce(const Tensor<A, RA>& in, const Tensor<B, RB>& scaler, const Tensor<Dst, RD>& acc)
+{
+    return detail::reduce<Mods>(in, scaler, acc, detail::NoArrive {});
+}
+
+/// reduce with deferred inputs (compute_api/deferred.h): each DeferredFront is waited for after the unpack
+/// configure. Not ported: the seeded form with a deferred input.
+template <reduce_modifiers Mods = reduce_modifiers {}, class In, class Scaler, const auto& Dst, class RD, if_deferred_operands<In, Scaler> = 0>
+inline __attribute__((always_inline)) auto reduce(const In& in, const Scaler& scaler, const Tensor<Dst, RD>& acc)
+{
+    return detail::reduce<Mods>(detail::operand_tensor(in), detail::operand_tensor(scaler), acc, [&]() __attribute__((always_inline)) {
+        detail::arrive(in);
+        detail::arrive(scaler);
+    });
 }
 
 /// Seeded: the Mods.kind reduction of every row of in folded into seed's column 0 (a previous result), written to acc

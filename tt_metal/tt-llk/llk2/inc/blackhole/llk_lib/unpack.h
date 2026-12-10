@@ -1441,4 +1441,37 @@ inline __attribute__((always_inline)) void unpack(const WorkCounts<Pl.work>& cou
     }
 }
 
+/// unpack<On, Plan>'s configure half, for a Compute API call whose inputs may still be arriving (deferred waits,
+/// compute_api/deferred.h): configure reads neither input, so it is issued before their waits. Followed, after the
+/// waits, by unpack_execute_entry with the same On and Plan. The pair issues what unpack<On, Plan> issues.
+template <Thread On, Plan Pl>
+inline __attribute__((always_inline)) void unpack_configure_entry()
+{
+    static_assert(On == Thread::Unpack, "the unpackers are driven from the unpack thread");
+    if constexpr (runs_on<On>)
+    {
+        unpack_configure_once<unpack_params_from(Pl)>(); // configure, unless the unpackers are already programmed for params
+    }
+}
+
+/// unpack<On, Plan>'s execute half, after unpack_configure_entry<On, Plan>() and the inputs' waits: the arguments are
+/// unpack<On, Plan>'s.
+template <Thread On, Plan Pl>
+inline __attribute__((always_inline)) void unpack_execute_entry(const WorkCounts<Pl.work>& counts, std::uint32_t in0_address, std::uint32_t in1_address = 0)
+{
+    static_assert(On == Thread::Unpack, "the unpackers are driven from the unpack thread");
+    constexpr unpack_params params = unpack_params_from(Pl);
+    if constexpr (runs_on<On>)
+    {
+        const std::uint32_t src_a_address = unpack_input_of(Pl, unpacker0) == 1 ? in1_address : in0_address;
+        const std::uint32_t src_b_address = unpack_input_of(Pl, unpacker1) == 1 ? in1_address : in0_address;
+        unpack_execute<params>(
+            src_a_address,
+            src_b_address,
+            plan_count<Pl.walk.steps_of, Pl.walk.steps>(counts),
+            plan_count<Pl.walk.runs_of, Pl.walk.runs>(counts),
+            plan_count<Pl.walk.tiles_of, Pl.walk.tiles_per_run>(counts));
+    }
+}
+
 } // namespace llk::llk_lib

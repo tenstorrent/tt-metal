@@ -36,6 +36,7 @@
 #pragma once
 
 #include "compute_api/counts.h"
+#include "compute_api/deferred_ops.h"
 #include "compute_api/modifiers.h"
 #include "llk_lib/copy.h"
 #include "llk_lib/sync.h"
@@ -45,9 +46,11 @@
 namespace llk
 {
 
-/// src, tile i to tile i, each tile transposed when Mods.transpose is set, written to acc and returned as math's.
-template <copy_modifiers Mods = copy_modifiers {}, const auto& SrcSpec, class RA, const auto& AccSpec, class RD>
-inline __attribute__((always_inline)) auto copy(const Tensor<SrcSpec, RA>& src, const Tensor<AccSpec, RD>& acc)
+namespace detail
+{
+/// copy's body; arrive: src's deferred wait between the unpack configure and execute (deferred_ops.h).
+template <copy_modifiers Mods, const auto& SrcSpec, class RA, const auto& AccSpec, class RD, class Arrive>
+inline __attribute__((always_inline)) auto copy(const Tensor<SrcSpec, RA>& src, const Tensor<AccSpec, RD>& acc, const Arrive& arrive)
 {
     static_assert(AccSpec.storage == Storage::Dest, "copy writes Dest");
     constexpr const Accepts& ok = accepted_parts<copy_op, SrcSpec, SrcSpec, Mods>;
@@ -72,9 +75,24 @@ inline __attribute__((always_inline)) auto copy(const Tensor<SrcSpec, RA>& src, 
     llk_lib::acquire<Thread::Unpack, Exu::Unpacker, SrcSpec>();
     llk_lib::acquire<Thread::Math, Exu::Fpu, AccSpec>();
     const auto counts = work_counts<r.work>(src, src); // the Work's run-time counts; empty: copy takes no run-time size
-    llk_lib::unpack<Thread::Unpack, r.plan>(counts, src.address);
+    unpack_arriving<r.plan>(counts, arrive, src.address);
     llk_lib::copy<Thread::Math, r.plan>(counts, acc.address);
     return result_of<Thread::Math, Exu::Fpu, r.work>(acc, counts);
+}
+} // namespace detail
+
+/// src, tile i to tile i, each tile transposed when Mods.transpose is set, written to acc and returned as math's.
+template <copy_modifiers Mods = copy_modifiers {}, const auto& SrcSpec, class RA, const auto& AccSpec, class RD>
+inline __attribute__((always_inline)) auto copy(const Tensor<SrcSpec, RA>& src, const Tensor<AccSpec, RD>& acc)
+{
+    return detail::copy<Mods>(src, acc, detail::NoArrive {});
+}
+
+/// copy of a deferred src (compute_api/deferred.h): waited for after the unpack configure.
+template <copy_modifiers Mods = copy_modifiers {}, class Src, const auto& AccSpec, class RD, if_deferred_operands<Src> = 0>
+inline __attribute__((always_inline)) auto copy(const Src& src, const Tensor<AccSpec, RD>& acc)
+{
+    return detail::copy<Mods>(detail::operand_tensor(src), acc, [&]() __attribute__((always_inline)) { detail::arrive(src); });
 }
 
 } // namespace llk
