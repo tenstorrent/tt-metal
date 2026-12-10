@@ -56,7 +56,9 @@ void validate_specs(const SparseKvDispatchInputs& t) {
     };
     check_dram_interleaved(t.output_tensor, "output");
     check_dram_interleaved(t.table, "table");
-    check_dram_interleaved(t.rank_table, "rank_table");
+    if (t.rank_table.has_value()) {
+        check_dram_interleaved(*t.rank_table, "rank_table");
+    }
     TT_FATAL(
         (t.inbox.memory_config().buffer_type() == BufferType::DRAM ||
          t.inbox.memory_config().buffer_type() == BufferType::L1) &&
@@ -85,8 +87,13 @@ void validate_specs(const SparseKvDispatchInputs& t) {
 
 void validate_runtime(const SparseKvDispatchParams& p, const SparseKvDispatchInputs& t) {
     auto* mesh_device = t.input_tensor.device();
-    for (const Tensor* x : {&t.input_tensor, &t.output_tensor, &t.table, &t.rank_table, &t.inbox}) {
+    for (const Tensor* x : {&t.input_tensor, &t.output_tensor, &t.table, &t.inbox}) {
         TT_FATAL(x->buffer() != nullptr && x->device() == mesh_device, "sparse_kv_dispatch tensors must be on device");
+    }
+    if (t.rank_table.has_value()) {
+        TT_FATAL(
+            t.rank_table->buffer() != nullptr && t.rank_table->device() == mesh_device,
+            "sparse_kv_dispatch tensors must be on device");
     }
     if (t.chunk_start_tensor.has_value()) {
         const auto& start = *t.chunk_start_tensor;
@@ -128,10 +135,13 @@ void validate_runtime(const SparseKvDispatchParams& p, const SparseKvDispatchInp
     TT_FATAL(
         disjoint(t.inbox.buffer(), t.input_tensor.buffer()),
         "sparse_kv_dispatch inbox must not overlap the cache it reads");
-    for (const Tensor* x : {&t.table, &t.rank_table, &t.inbox}) {
+    for (const Tensor* x : {&t.table, &t.inbox}) {
         TT_FATAL(
             disjoint(out, x->buffer()), "sparse_kv_dispatch output must not overlap its table, rank table or inbox");
     }
+    TT_FATAL(
+        !t.rank_table.has_value() || disjoint(out, t.rank_table->buffer()),
+        "sparse_kv_dispatch output must not overlap its table, rank table or inbox");
     TT_FATAL(
         !t.batch_index_tensor.has_value() || disjoint(out, t.batch_index_tensor->buffer()),
         "sparse_kv_dispatch output must not overlap its batch_index_tensor");
@@ -167,8 +177,8 @@ void validate_config(const SparseKvDispatchParams& p, const SparseKvDispatchInpu
     TT_FATAL(p.replay <= 2, "sparse_kv_dispatch replay must be 0 (off), 1 (record) or 2 (replay), got {}", p.replay);
     TT_FATAL(p.replay == 0 || t.replay_buffer.has_value(), "sparse_kv_dispatch replay needs replay_buffer");
     TT_FATAL(
-        p.active_from == 0 || t.chunk_start_tensor.has_value(),
-        "sparse_kv_dispatch active_from needs chunk_start_tensor");
+        (p.active_from != 0) == t.chunk_start_tensor.has_value(),
+        "sparse_kv_dispatch takes active_from and chunk_start_tensor together (one gates on the other)");
     // natural_landing puts owner o's rows at o * (max_rows / chips), where a full-mesh gather of a cache of exactly
     // max_rows / chips rows a chip puts them (owner order = the gather's rank order with full_mesh_outer_axis =
     // sp_axis: row-major on 0, column-major on 1).
@@ -229,15 +239,20 @@ void validate_config(const SparseKvDispatchParams& p, const SparseKvDispatchInpu
         "sparse_kv_dispatch table and inbox must be {} pages of {} B (sparse_kv_plan's table)",
         n,
         slot);
-    const auto& rank_shape = t.rank_table.padded_shape();
     TT_FATAL(
-        t.rank_table.dtype() == DataType::UINT32 && t.rank_table.layout() == Layout::ROW_MAJOR &&
-            rank_shape.rank() == 4 && rank_shape[0] == 1 && rank_shape[1] == 1 &&
-            rank_shape[2] == 1 + p.max_rows / p.stripe_chunk &&
-            rank_shape[3] == rank_table_page_words(p.stripe_chunk) &&
-            t.rank_table.buffer()->aligned_page_size() == rank_table_page_words(p.stripe_chunk) * 4,
-        "sparse_kv_dispatch rank_table must be sparse_kv_plan's rank table for this cache, got {}",
-        rank_shape);
+        p.natural_landing != t.rank_table.has_value(),
+        "sparse_kv_dispatch takes rank_table exactly when it lands at compact pages (natural_landing off)");
+    if (t.rank_table.has_value()) {
+        const auto& rank_shape = t.rank_table->padded_shape();
+        TT_FATAL(
+            t.rank_table->dtype() == DataType::UINT32 && t.rank_table->layout() == Layout::ROW_MAJOR &&
+                rank_shape.rank() == 4 && rank_shape[0] == 1 && rank_shape[1] == 1 &&
+                rank_shape[2] == 1 + p.max_rows / p.stripe_chunk &&
+                rank_shape[3] == rank_table_page_words(p.stripe_chunk) &&
+                t.rank_table->buffer()->aligned_page_size() == rank_table_page_words(p.stripe_chunk) * 4,
+            "sparse_kv_dispatch rank_table must be sparse_kv_plan's rank table for this cache, got {}",
+            rank_shape);
+    }
     if (t.batch_index_tensor.has_value()) {
         TT_FATAL(
             t.batch_index_tensor->dtype() == DataType::UINT32 && t.batch_index_tensor->logical_volume() == 1,
@@ -295,7 +310,8 @@ ttsl::hash::hash_t SparseKvDispatchDeviceOperation::compute_program_hash(
             t.chunk_start_tensor.has_value(),
             t.replay_buffer.has_value() ? std::optional<tt::tt_metal::TensorSpec>(t.replay_buffer->tensor_spec())
                                         : std::nullopt,
-            t.rank_table.tensor_spec()));
+            t.rank_table.has_value() ? std::optional<tt::tt_metal::TensorSpec>(t.rank_table->tensor_spec())
+                                     : std::nullopt));
 }
 
 void SparseKvDispatchDeviceOperation::validate_on_program_cache_miss(
@@ -331,7 +347,7 @@ Tensor sparse_kv_dispatch(
     const Tensor& input_tensor,
     const Tensor& output_tensor,
     const Tensor& table,
-    const Tensor& rank_table,
+    const std::optional<Tensor>& rank_table,
     const Tensor& inbox,
     uint32_t stripe_chunk,
     uint32_t max_rows,

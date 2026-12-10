@@ -19,6 +19,8 @@ struct SparseKvPlanParams {
     // The plan runs only for chunks starting at or after this row (0: always); for an earlier chunk the outputs stay
     // unwritten. Needs a chunk start. Hashed.
     uint32_t active_from = 0;
+    // Build only the table, for a natural_landing dispatch: no compact indices or rank table (one output). Hashed.
+    bool table_only = false;
 };
 
 struct SparseKvPlanInputs {

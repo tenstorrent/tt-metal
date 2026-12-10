@@ -45,6 +45,9 @@ constexpr bool has_split = split_source != kPlanNoSplit;
 // The plan runs only for chunks starting at or after this row (0: always), read from the chunk start.
 constexpr uint32_t active_from = get_named_compile_time_arg_val("active_from");
 static_assert(active_from == 0 || has_split, "active_from needs the chunk start");
+// Only the table (for a natural_landing dispatch): steps 0-2 and the owner slots, no ranks, compact indices or rank
+// table.
+constexpr bool table_only = get_named_compile_time_arg_val("table_only") != 0;
 constexpr uint32_t bitmap_words = get_named_compile_time_arg_val("bitmap_words");
 constexpr uint32_t bucket_cap = get_named_compile_time_arg_val("bucket_cap");  // indices per (from, to) scatter bucket
 constexpr uint32_t range_blocks =
@@ -323,8 +326,10 @@ struct PlanWorker {
 
         // 3. Ranks; then, while BRISC is in exchange 3, owner core_idx's slot (with the TRISCs), written from here.
         wait_for_step(kStepRanks);
-        ranks(worker);
-        post(sem_done(worker), kRanked);  // report only: BRISC waits for it
+        if constexpr (!table_only) {
+            ranks(worker);
+            post(sem_done(worker), kRanked);  // report only: BRISC waits for it
+        }
         if (core_idx < num_devices) {
             const uint32_t active_blocks = misc[kPlanMiscActiveBlocks];
             const uint32_t owner_words =
@@ -351,6 +356,10 @@ struct PlanWorker {
                 scratch[w] = 0;  // (the write is whole 64 B: a deterministic tail)
             }
             noc_async_write(scratch_l1, table.get_noc_addr(core_idx), padded * word_bytes);
+        }
+        if constexpr (table_only) {
+            noc_async_write_barrier();
+            return;
         }
 
         // 4. Bases and 5. rewrite; then write back the second half of the indices and of the rank pages.
@@ -482,6 +491,10 @@ struct PlanWorker {
         const uint32_t ranges = div_up(active_blocks, range_blocks);
         misc[kPlanMiscRanges] = ranges;
         post(sem_step, kStepRanks);
+        if constexpr (table_only) {
+            noc_async_write_barrier();  // (exchange 2's multicasts) NCRISC and the TRISCs build the owner slot
+            return;
+        }
         ranks(worker);
         wait_workers(kRanked);
         for_my_ranges([&](uint32_t range, uint32_t first_block, uint32_t end_block) {

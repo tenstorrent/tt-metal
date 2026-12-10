@@ -90,21 +90,27 @@ void kernel_main() {
     or_copies<cores>(scratch, lists, copies, misc[kPlanMiscChunks], core_idx, bitmap, worker);
     post(sem_done(worker), kOred);
 
-    // 3. Ranks of this core's ranges.
+    // 3. Ranks of this core's ranges (not table_only).
+    constexpr bool table_only = get_named_compile_time_arg_val("table_only") != 0;
     wait_at_least(sem_step, kStepRanks);
-    visit_ranges<cores, range_blocks>(
-        core_idx,
-        misc[kPlanMiscRanges],
-        misc[kPlanMiscActiveBlocks],
-        [&](uint32_t range, uint32_t first_block, uint32_t end) {
-            range_ranks<num_devices, words_per_block>(
-                bitmap, word_ranks, partials + range * range_words, first_block, end, worker);
-        });
-    post(sem_done(worker), kRanked);
+    if constexpr (!table_only) {
+        visit_ranges<cores, range_blocks>(
+            core_idx,
+            misc[kPlanMiscRanges],
+            misc[kPlanMiscActiveBlocks],
+            [&](uint32_t range, uint32_t first_block, uint32_t end) {
+                range_ranks<num_devices, words_per_block>(
+                    bitmap, word_ranks, partials + range * range_words, first_block, end, worker);
+            });
+        post(sem_done(worker), kRanked);
+    }
     // NCRISC waits for kSlotted before writing the owner slot. BRISC can exchange ranks in parallel.
     if (core_idx < num_devices) {
         build_slot_share<num_devices, words_per_block>(bitmap, scratch, core_idx, misc[kPlanMiscActiveBlocks], worker);
         post(sem_done(worker), kSlotted);
+    }
+    if constexpr (table_only) {
+        return;
     }
 
     // 4. Bases and 5. rewrite of this worker's share of the indices, and its share of the core's rank pages.

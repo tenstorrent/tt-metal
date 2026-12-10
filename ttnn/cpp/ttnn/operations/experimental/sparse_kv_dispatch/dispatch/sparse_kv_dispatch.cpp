@@ -14,7 +14,7 @@ Tensor sparse_kv_dispatch(
     const Tensor& input_tensor,
     const Tensor& output_tensor,
     const Tensor& table,
-    const Tensor& rank_table,
+    const std::optional<Tensor>& rank_table,
     const Tensor& inbox,
     uint32_t stripe_chunk,
     uint32_t max_rows,

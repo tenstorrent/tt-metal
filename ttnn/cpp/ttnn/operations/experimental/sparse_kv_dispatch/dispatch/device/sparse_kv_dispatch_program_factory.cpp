@@ -159,8 +159,12 @@ void common_args(tt::tt_metal::KernelDescriptor& k, const SparseKvDispatchParams
     c.push_back(static_cast<uint32_t>(p.barrier_semaphore->address()));  // smuggled-rta-ok: semaphore
     c.push_back(static_cast<uint32_t>(p.inbox_semaphore->address()));    // smuggled-rta-ok: semaphore
     c.push_back(t.table.buffer());
-    c.push_back(t.rank_table.buffer());  // 12
-    if (t.replay_buffer.has_value()) {   // 13: the routing record (replay)
+    if (t.rank_table.has_value()) {  // 12: the rank table (not with natural_landing)
+        c.push_back(t.rank_table->buffer());
+    } else {
+        c.push_back(0u);
+    }
+    if (t.replay_buffer.has_value()) {  // 13: the routing record (replay)
         c.push_back(t.replay_buffer->buffer());
     } else {
         c.push_back(0u);
@@ -189,7 +193,7 @@ void patch_common(Args& c, const SparseKvDispatchParams& p, const SparseKvDispat
     c[DispatchRuntimeArgs::barrier_semaphore] = p.barrier_semaphore->address();
     c[DispatchRuntimeArgs::inbox_semaphore] = p.inbox_semaphore->address();
     c[DispatchRuntimeArgs::plan_table] = t.table.buffer()->address();
-    c[DispatchRuntimeArgs::rank_table] = t.rank_table.buffer()->address();
+    c[DispatchRuntimeArgs::rank_table] = t.rank_table.has_value() ? t.rank_table->buffer()->address() : 0u;
     c[DispatchRuntimeArgs::replay_buffer] = t.replay_buffer.has_value() ? t.replay_buffer->buffer()->address() : 0u;
     c[DispatchRuntimeArgs::replay_generation] = p.replay_generation;
     c[DispatchRuntimeArgs::chunk_start] =
@@ -772,13 +776,18 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
     auto acc = [](std::vector<uint32_t>& ct, const Tensor& x) {
         tt::tt_metal::TensorAccessorArgs(x.buffer()).append_to(ct);
     };
+    // Last on every data movement kernel: the chunk start's accessor (dispatch_active.hpp), at the named arg
+    // chunk_start_args_base (without one, any valid accessor).
+    const Tensor& chunk_start = t.chunk_start_tensor.has_value() ? *t.chunk_start_tensor : t.table;
     std::vector<uint32_t> tx_ct;
     acc(tx_ct, t.table);
     acc(tx_ct, t.inbox);
     tx_ct.insert(tx_ct.end(), placement.destinations.begin(), placement.destinations.end());
+    const uint32_t tx_chunk_start_base = tx_ct.size();
+    acc(tx_ct, chunk_start);
     std::vector<uint32_t> w_ct;
     acc(w_ct, t.output_tensor);
-    acc(w_ct, t.rank_table);
+    acc(w_ct, t.rank_table.has_value() ? *t.rank_table : t.output_tensor);  // (any valid accessor without one)
     acc(w_ct, t.input_tensor);
     acc(w_ct, t.inbox);
     acc(w_ct, t.table);
@@ -786,6 +795,10 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
     if (p.replay != 0) {
         acc(w_ct, *t.replay_buffer);
     }
+    const uint32_t w_chunk_start_base = w_ct.size();
+    acc(w_ct, chunk_start);
+    std::vector<uint32_t> reader_ct;
+    acc(reader_ct, chunk_start);
     auto tx = make_kernel(
         "port_sender.cpp",
         tx_range,
@@ -812,7 +825,8 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
          {"sequence_stamps", seq},
          {"sequence_parallel_axis", p.sp_axis},
          {"mesh_rows", R},
-         {"mesh_columns", C}},
+         {"mesh_columns", C},
+         {"chunk_start_args_base", tx_chunk_start_base}},
         tt::tt_metal::DataMovementProcessor::RISCV_0,
         tt::tt_metal::NOC::RISCV_1_default);
     for (const auto& define :
@@ -861,7 +875,8 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
         {"rank_cb", kRank},
         {"active_from", p.active_from},
         {"chunk_start_cb", kChunkStart},
-        {"natural_landing", p.natural_landing}};
+        {"natural_landing", p.natural_landing},
+        {"chunk_start_args_base", w_chunk_start_base}};
     auto wk = make_kernel(
         "worker.cpp",
         w_range,
@@ -881,7 +896,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
     auto reader_kernel = make_kernel(
         "port_reader.cpp",
         tx_range,
-        {},
+        reader_ct,
         {{"links_per_direction", L},
          {"workers_per_link", K},
          {"planner_count", P},
@@ -897,7 +912,8 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
          {"reader_done_semaphore", kSemReaderDone},
          {"sequence_stamps", seq},
          {"active_from", p.active_from},
-         {"chunk_start_cb", kChunkStart}},
+         {"chunk_start_cb", kChunkStart},
+         {"chunk_start_args_base", 0}},
         tt::tt_metal::DataMovementProcessor::RISCV_1,
         tt::tt_metal::NOC::RISCV_0_default);
     common_args(tx, p, t);

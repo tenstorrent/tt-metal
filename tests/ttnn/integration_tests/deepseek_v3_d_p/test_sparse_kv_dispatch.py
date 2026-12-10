@@ -101,17 +101,20 @@ def _semaphores(mesh_device):
 
 class Plan:
     """One sparse_kv_plan build: the table the dispatch exchanges, the rank table it lands rows by, and the indices
-    rewritten to compact pages."""
+    rewritten to compact pages (table_only: the table alone, for a natural_landing dispatch)."""
 
-    def __init__(self, indices, max_rows, chunk_start=None, chunk_start_tensor=None, active_from=0):
-        self.table, self.pages, self.rank = ttnn.experimental.sparse_kv_plan(
+    def __init__(self, indices, max_rows, chunk_start=None, chunk_start_tensor=None, active_from=0, table_only=False):
+        outputs = ttnn.experimental.sparse_kv_plan(
             indices,
             stripe_chunk=STRIPE,
             max_rows=max_rows,
             chunk_start=chunk_start,
             chunk_start_tensor=chunk_start_tensor,
             active_from=active_from,
+            table_only=table_only,
         )
+        assert len(outputs) == (1 if table_only else 3)
+        self.table, self.pages, self.rank = (*outputs, None, None) if table_only else outputs
 
 
 class Dispatch:
@@ -167,7 +170,7 @@ class Dispatch:
         args = dict(
             output_tensor=self.output,
             table=plan.table,
-            rank_table=plan.rank,
+            rank_table=None if kw.get("natural_landing") else plan.rank,
             inbox=self.inbox,
             stripe_chunk=STRIPE,
             max_rows=self.max_rows,
@@ -462,11 +465,11 @@ def _case_traced(mesh_device, fabric):
 
 
 def _case_gated(mesh_device, fabric, plan_gated, sp_axis):
-    """The full-layer path as the model captures it: a plan (from active_from too, or not: a shared plan) and an ALL
-    dispatch with natural_landing from active_from, both reading the chunk start from a tensor. Captured once, then
-    replayed with the chunk start crossing the cutoff both ways: an active replay lands every needed row where a
-    high_bw_all_gather of the whole cache puts it (ranks in owner order: full_mesh_outer_axis = sp_axis) and writes
-    nothing else; a skipped one writes nothing, and a gated plan keeps its last table."""
+    """The full-layer path as the model captures it: a plan (a table-only one from active_from too, or a shared full
+    one) and an ALL dispatch with natural_landing from active_from, both reading the chunk start from a tensor.
+    Captured once, then replayed with the chunk start crossing the cutoff both ways: an active replay lands every
+    needed row where a high_bw_all_gather of the whole cache puts it (ranks in owner order: full_mesh_outer_axis =
+    sp_axis) and writes nothing else; a skipped one writes nothing, and a gated plan keeps its last table."""
     n = mesh_device.get_num_devices()
     max_rows, cutoff = 8 * n * STRIPE, 4 * n * STRIPE
     cache, width, dtype = _cache(mesh_device, 1, max_rows, "fp8", seed=37)
@@ -507,7 +510,7 @@ def _case_gated(mesh_device, fabric, plan_gated, sp_axis):
     gate = dict(chunk_start_tensor=start_t, active_from=cutoff)
 
     def step():
-        plan = Plan(idx, max_rows, **(gate if plan_gated else dict(chunk_start_tensor=start_t)))
+        plan = Plan(idx, max_rows, **(dict(gate, table_only=True) if plan_gated else dict(chunk_start_tensor=start_t)))
         d(
             cache,
             plan,
@@ -847,7 +850,8 @@ def test_dispatch_rejects(mesh_device, expect_error):
     gathered = _filled(mesh_device, (1, 1, max_rows, width), dtype)
     natural = dict(natural_landing=True, output_tensor=gathered)
     dispatch_cases |= {
-        "active_from needs chunk_start_tensor": dict(active_from=start),
+        "takes active_from and chunk_start_tensor together": dict(active_from=start),
+        "one gates on the other": dict(chunk_start_tensor=words((1, 1, 1, 1))),
         "chunk_start_tensor must be a 1-element uint32": dict(
             active_from=start, chunk_start_tensor=words((1, 1, 1, 2))
         ),
@@ -858,6 +862,8 @@ def test_dispatch_rejects(mesh_device, expect_error):
             natural, input=_cache(mesh_device, 1, 2 * max_rows, "bf16", seed=2)[0]
         ),
         "sends every needed row": dict(natural, part=1),
+        "takes rank_table exactly when": dict(natural, rank_table=plan.rank),
+        "exactly when it lands at compact pages": dict(rank_table=None),
     }
     for error, change in dispatch_cases.items():
         kw = dict(change)
