@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_files.hpp"
+#include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_load.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_files.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
 
@@ -231,6 +232,21 @@ TEST_F(CaptureFilesTest, FindsTheRanksManifestInTheNewestRunHoldingIt) {
     EXPECT_EQ(
         visualizer::find_latest_manifest(directory_, rank),
         visualizer::make_run_directory(directory_, "20261102T000000Z-bbbbbbbb") / file_name);
+}
+
+TEST_F(CaptureFilesTest, LoadCaptureReportsRecordDigest) {
+    const std::filesystem::path bin_path = directory_ / "capture.bin";
+    CaptureBinWriter writer(bin_path);
+    const visualizer::FileDigest bin_digest = writer.finish();
+
+    const std::filesystem::path record_path = directory_ / "capture.json";
+    write_capture_record(record_path, CaptureRecord{.bin = bin_digest});
+
+    const LoadedCapture loaded = load_capture(record_path);
+    const std::vector<std::byte> record_bytes = read_file(record_path);
+    EXPECT_EQ(loaded.get_record_digest().file, "capture.json");
+    EXPECT_EQ(loaded.get_record_digest().size_bytes, record_bytes.size());
+    EXPECT_EQ(loaded.get_record_digest().blake3, compute_blake3_hex(record_bytes));
 }
 
 }  // namespace
