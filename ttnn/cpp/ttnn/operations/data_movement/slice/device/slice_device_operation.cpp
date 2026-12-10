@@ -464,19 +464,20 @@ ttsl::hash::hash_t SliceDeviceOperation::compute_program_hash(
     auto factory = select_program_factory(operation_attributes, tensor_args);
     if (std::holds_alternative<SliceTileProgramFactory>(factory) &&
         slice_tile_program_is_row_free(operation_attributes, tensor_args)) {
-        // Input rows and the slice's start/end rows are runtime arguments, so
-        // they stay out of the key. Output rows stay out too when the output
-        // has at least one tile per core, because the core set is then the
-        // whole grid. With fewer output tiles than cores, the core set depends
-        // on the output's tile count and is compiled into the program, so the
-        // full output spec stays in the key.
-        const bool fills_grid = slice_tile_program_fills_grid(operation_attributes, tensor_args);
+        // Input rows, output rows and the slice's start/end rows are runtime
+        // arguments, so they stay out of the key. The core set is compiled
+        // into the program: the whole grid when the output has at least one
+        // tile per core, otherwise one core per output tile. So the key holds
+        // the number of cores.
         auto start = operation_attributes.slice_start;
         auto end = operation_attributes.slice_end;
         start[-2] = 0;
         end[-2] = 0;
         using ttnn::operations::common::hash_spec_without_rows;
         const auto output_spec = compute_output_specs(operation_attributes, tensor_args);
+        const CoreCoord grid = tensor_args.input.device()->compute_with_storage_grid_size();
+        const uint64_t num_cores = std::min<uint64_t>(
+            output_spec.padded_shape().volume() / tt::constants::TILE_HW, static_cast<uint64_t>(grid.x) * grid.y);
         return tt::tt_metal::operation::hash_operation<SliceDeviceOperation>(
             start,
             end,
@@ -484,9 +485,9 @@ ttsl::hash::hash_t SliceDeviceOperation::compute_program_hash(
             operation_attributes.output_mem_config,
             operation_attributes.output_mem_config_inherited,
             factory.index(),
-            fills_grid,
+            num_cores,
             hash_spec_without_rows(tensor_args.input),
-            fills_grid ? hash_spec_without_rows(output_spec) : ttsl::hash::hash_objects_with_default_seed(output_spec));
+            hash_spec_without_rows(output_spec));
     }
     auto hash = tt::tt_metal::operation::hash_operation<SliceDeviceOperation>(
         operation_attributes.slice_start,
