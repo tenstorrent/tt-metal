@@ -18,6 +18,7 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include "gen_repeat_zones.hpp"
 
 constexpr uint32_t MAX_DIMS = 8;
 
@@ -142,7 +143,7 @@ void kernel_main() {
         }
     }
     {
-        DeviceZoneScopedN("read_barrier");
+        GEN_REPEAT_ZONE("read_barrier");
         noc_async_read_barrier();
     }
 }

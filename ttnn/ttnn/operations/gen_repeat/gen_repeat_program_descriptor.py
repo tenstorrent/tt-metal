@@ -24,6 +24,7 @@ count; the CB sizes and every kernel trip count derive from them.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -35,6 +36,10 @@ KERNEL_DIR = Path(__file__).parent / "kernels"
 # Knobs (read at call time, so a test or a tuning pass can monkeypatch them)
 # ---------------------------------------------------------------------------
 
+# Stage zones of every kernel (GEN_REPEAT_ZONE in kernels/gen_repeat_zones.hpp): compiled only when True, so a
+# profiled run of record carries no zone cost (Perf 2, operator candidate 1: zones on -> off r10 1.034 -> 0.89,
+# r11 0.985 -> 0.84, r0 1.996 -> 1.82 us). Default from env GEN_REPEAT_STAGE_ZONES=1 at import; turn on for a breakdown.
+STAGE_ZONES = os.environ.get("GEN_REPEAT_STAGE_ZONES", "0") == "1"
 # Slot sets of cb_repeat_tiles; > 1 lets block b's writes drain while block b+1 loads.
 REPEAT_BUFFER_DEPTH = 1
 # L1 the model leaves to the op on every core (BB-05).
@@ -243,6 +248,7 @@ def _cache_key(input_tensor, output_tensor, in_shape, reps):
         GATHER_BALANCE,
         GATHER_MIN_BYTES,
         GATHER_RISCS,
+        STAGE_ZONES,
     )
 
 
@@ -372,6 +378,7 @@ def _build_descriptor(plan: RepeatPlan, input_tensor, output_tensor) -> ttnn.Pro
         rt_args[core.x][core.y] = [start_tile_col, core_w_tiles]
 
     kernel = ttnn.KernelDescriptor(
+        defines=_kernel_defines(),
         kernel_source=str(KERNEL_DIR / "gen_repeat_dataflow.cpp"),
         core_ranges=plan.all_cores,
         compile_time_args=ct_args,
@@ -413,6 +420,11 @@ class PagePlan:
     out_row_pages: int
     out_seg_bytes: int
     out_seg_stride: int
+
+
+def _kernel_defines():
+    """Defines of every kernel: GEN_REPEAT_STAGE_ZONES compiles the stage zones (STAGE_ZONES)."""
+    return [("GEN_REPEAT_STAGE_ZONES", "1")] if STAGE_ZONES else []
 
 
 def _noc_alignment(tensor):
@@ -621,6 +633,7 @@ def _build_page_descriptor(plan: PagePlan, input_tensor, output_tensor) -> ttnn.
 
     addresses = [input_tensor.buffer_address(), output_tensor.buffer_address()]
     reader = ttnn.KernelDescriptor(
+        defines=_kernel_defines(),
         kernel_source=str(KERNEL_DIR / "gen_repeat_page_reader.cpp"),
         core_ranges=plan.all_cores,
         compile_time_args=reader_ct,
@@ -629,6 +642,7 @@ def _build_page_descriptor(plan: PagePlan, input_tensor, output_tensor) -> ttnn.
         config=ttnn.ReaderConfigDescriptor(),
     )
     writer = ttnn.KernelDescriptor(
+        defines=_kernel_defines(),
         kernel_source=str(KERNEL_DIR / "gen_repeat_page_writer.cpp"),
         core_ranges=plan.all_cores,
         compile_time_args=writer_ct,
@@ -750,6 +764,7 @@ def _build_shard_gather_descriptor(plan: ShardGatherPlan, input_tensor, output_t
         ct = [plan.x_page_size, plan.out_page_size, plan.stick_bytes, plan.rep_w, len(plan.dims), plan.num_parts, part]
         kernels.append(
             ttnn.KernelDescriptor(
+                defines=_kernel_defines(),
                 kernel_source=str(KERNEL_DIR / "gen_repeat_shard_gather.cpp"),
                 core_ranges=plan.all_cores,
                 compile_time_args=ct + list(accessor_ct),
@@ -876,6 +891,7 @@ def _build_gather_descriptor(plan: GatherPlan, input_tensor, output_tensor) -> t
             rt[core.x][core.y] = [part_first, base + (1 if part < extra else 0)]
         kernels.append(
             ttnn.KernelDescriptor(
+                defines=_kernel_defines(),
                 kernel_source=str(KERNEL_DIR / "gen_repeat_tile_gather.cpp"),
                 core_ranges=plan.all_cores,
                 compile_time_args=ct + list(accessor_ct),

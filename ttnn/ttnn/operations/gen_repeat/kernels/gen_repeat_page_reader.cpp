@@ -34,6 +34,7 @@
 #include <type_traits>
 
 #include "api/dataflow/dataflow_api.h"
+#include "gen_repeat_zones.hpp"
 
 // Bytes of segment j of a row of row_bytes cut into pages of seg_bytes (the last one partial).
 template <uint32_t seg_bytes, uint32_t row_bytes>
@@ -95,12 +96,12 @@ void kernel_main() {
         const uint32_t n = left < block_pages ? left : block_pages;
 
         {
-            DeviceZoneScopedN("reserve_wait");
+            GEN_REPEAT_ZONE("reserve_wait");
             cb_reserve_back(cb_pages, n);
         }
         const uint32_t base = get_write_ptr(cb_pages);
         {
-            DeviceZoneScopedN("read_block");
+            GEN_REPEAT_ZONE("read_block");
             uint32_t slot = base;
             if (coalesce && unit_runs) {
                 // One read per bank-contiguous run of the block's pages (slots are packed at the page stride).
@@ -135,7 +136,7 @@ void kernel_main() {
         }
 
         if constexpr (compact_x) {
-            DeviceZoneScopedN("compact_block");
+            GEN_REPEAT_ZONE("compact_block");
             invalidate_l1_cache();
             uint32_t slot = base;
             for (uint32_t k = 0; k < n; ++k) {
@@ -148,7 +149,7 @@ void kernel_main() {
         }
 
         if constexpr (rep_w > 1) {
-            DeviceZoneScopedN("widen_block");
+            GEN_REPEAT_ZONE("widen_block");
             uint32_t slot = base;
             if constexpr (widen_by_noc) {
                 for (uint32_t k = 0; k < n; ++k) {
@@ -188,7 +189,7 @@ void kernel_main() {
         }
 
         if constexpr (spread_out) {
-            DeviceZoneScopedN("spread_block");
+            GEN_REPEAT_ZONE("spread_block");
             invalidate_l1_cache();
             uint32_t slot = base;
             for (uint32_t k = 0; k < n; ++k) {

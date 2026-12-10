@@ -29,6 +29,7 @@
 #include <type_traits>
 
 #include "api/dataflow/dataflow_api.h"
+#include "gen_repeat_zones.hpp"
 
 constexpr uint32_t TILE_HW = 32;  // largest tile side
 constexpr uint32_t FACE_HW = 16;  // face side of the default tile (block-float and row-band paths)
@@ -224,7 +225,7 @@ void kernel_main() {
         }
 
         {
-            DeviceZoneScopedN("load_sources");
+            GEN_REPEAT_ZONE("load_sources");
             bool issued = false;
             for (uint32_t a = 0; a < num_row_tiles; ++a) {
                 for (uint32_t b = 0; b < num_col_tiles; ++b) {
@@ -246,7 +247,7 @@ void kernel_main() {
 
         const uint32_t out_slot = scratch + (NUM_SRC_SLOTS + (n & 1)) * slot_bytes;
         {
-            DeviceZoneScopedN("gather");
+            GEN_REPEAT_ZONE("gather");
             // The write that last used this out slot must have left L1 before it is rebuilt.
             if (n >= 2) {
                 noc_async_writes_flushed();
@@ -359,7 +360,7 @@ void kernel_main() {
         }
 
         {
-            DeviceZoneScopedN("store");
+            GEN_REPEAT_ZONE("store");
             if constexpr (row_parts == 1) {
                 noc_async_write(out_slot, out_accessor.get_noc_addr(t), page_size);
             } else {
@@ -375,7 +376,7 @@ void kernel_main() {
 
     {
         // The next program starts right after this one: no write may stay in flight.
-        DeviceZoneScopedN("write_barrier");
+        GEN_REPEAT_ZONE("write_barrier");
         noc_async_write_barrier();
     }
 }

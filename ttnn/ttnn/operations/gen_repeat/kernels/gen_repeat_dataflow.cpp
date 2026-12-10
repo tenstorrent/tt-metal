@@ -19,6 +19,7 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include "gen_repeat_zones.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/local_copy_helpers_dataflow.hpp"
 
 void kernel_main() {
@@ -61,7 +62,7 @@ void kernel_main() {
         const uint32_t slot_set_base = slots_base + (block_idx % repeat_buffer_depth) * slot_set_bytes;
 
         {
-            DeviceZoneScopedN("load_row0_faces_block");
+            GEN_REPEAT_ZONE("load_row0_faces_block");
             // The NoC reads a write source after issue: the writes that last used this
             // slot set must have left L1 before new x data lands on it.
             if (block_idx >= repeat_buffer_depth) {
@@ -78,7 +79,7 @@ void kernel_main() {
         }
 
         if constexpr (rows_to_fill > 1) {
-            DeviceZoneScopedN("replicate_row0_block");
+            GEN_REPEAT_ZONE("replicate_row0_block");
             // Must follow the load barrier: the load also writes padding into rows 1..face_h-1,
             // which would overwrite an earlier copy.
             uint32_t slot = slot_set_base;
@@ -98,7 +99,7 @@ void kernel_main() {
         }
 
         {
-            DeviceZoneScopedN("store_block");
+            GEN_REPEAT_ZONE("store_block");
             uint32_t slot = slot_set_base;
             for (uint32_t j = 0; j < block_extent; ++j) {
                 const uint32_t col = block_start_col + j;
@@ -112,7 +113,7 @@ void kernel_main() {
 
     {
         // The next program starts right after this one: no write may stay in flight.
-        DeviceZoneScopedN("write_barrier");
+        GEN_REPEAT_ZONE("write_barrier");
         noc_async_write_barrier();
     }
 }

@@ -33,6 +33,7 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include "gen_repeat_zones.hpp"
 
 constexpr uint32_t MAX_DIMS = 8;
 
@@ -166,11 +167,11 @@ void kernel_main() {
         const uint32_t n = left < block_pages ? left : block_pages;
 
         {
-            DeviceZoneScopedN("front_wait");
+            GEN_REPEAT_ZONE("front_wait");
             cb_wait_front(cb_pages, n);
         }
         {
-            DeviceZoneScopedN("store_block");
+            GEN_REPEAT_ZONE("store_block");
             uint32_t slot = get_read_ptr(cb_pages);
             for (uint32_t p = 0; p < n; ++p) {
                 // Units of this x page in the core's range: up to the end of R or of the range.
@@ -272,7 +273,7 @@ void kernel_main() {
 
     {
         // The next program starts right after this one: no write may stay in flight.
-        DeviceZoneScopedN("write_barrier");
+        GEN_REPEAT_ZONE("write_barrier");
         noc_async_write_barrier();
     }
 }

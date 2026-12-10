@@ -4,3 +4,5 @@
 {"event":"graduation","commits":["coalesce+colmajor","writer issue cost","delete shard-stationary split"],"golden":"74 passed 6 skipped","unit":"376 passed","ts":"2026-12-10T13:45:01+01:00"}
 {"event":"graduation","idea":"MAX_PAGE_BLOCK 8->4 (coordinator follow-up from r23 breakdown)","zones_off_us":{"r23":"2.62->2.36","r16":"4.26->3.99","r2":"1.84->1.76","r3":"1.40->1.38","r17":"15.35->15.38"},"ts":"2026-12-10T14:00:23+01:00"}
 {"event":"record","changelog":"Perf 1 appended","final":{"r2":"7.81->2.01 (stock 5.89)","r3":"7.82->1.63 (stock 5.80)"},"remaining_loss":"r23 2.51 vs 2.28 (pre-existing)","ts":"2026-12-10T14:01:20+01:00"}
+{"event":"baseline","r10":{"gen":1.034,"stock":0.903},"r11":{"gen":0.985,"stock":0.899},"r25":{"gen":0.987,"stock":0.941},"r0":{"gen":1.996,"stock":1.897},"ts":"2026-12-10T14:27:47+01:00"}
+{"event":"graduation","idea":"operator_candidate_1_stage_zones_on_request","r10":[1.034,0.89],"r11":[0.985,0.846],"r25":[0.987,0.839],"r0":[1.996,1.83],"golden":"74 passed 6 skipped (zones off and on)","ts":"2026-12-10T14:27:47+01:00"}
