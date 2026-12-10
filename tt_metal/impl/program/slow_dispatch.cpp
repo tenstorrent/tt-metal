@@ -544,7 +544,6 @@ void LaunchProgramAsync(
             const uint32_t eth_cce = programmable_core_type == HalProgrammableCoreType::IDLE_ETH
                                          ? metal_ctx.get_cluster().get_keraunos_eth_cce(device_id, physical_core)
                                          : 0;
-            dev_msgs::launch_msg_t launch_msg = kg->launch_msg;
             if (eth_cce != 0) {
                 const uint32_t cce_base = eth_cce * hal.get_dev_size(programmable_core_type, HalL1MemAddrType::BASE);
                 auto kernel_text_offsets = launch_msg.view().kernel_config().kernel_text_offset();

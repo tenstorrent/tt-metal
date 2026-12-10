@@ -326,7 +326,7 @@ void MetalEnvImpl::initialize_base_objects() {
         reserve_dram_kernel_seats(*this->cluster_, this->rtoptions_->get_dram_kernel_seats());
     }
     if (platform_arch == tt::ARCH::QUASAR) {
-        if (!should_enable_cce_programmable_cores(*this->cluster_)) {
+        if (!should_enable_quasar_dram_programmable_cores(*this->cluster_)) {
             dram_cores_off_reason_ = "the SoC descriptor marks no DRAM view programmable";
         }
     } else if (!enable_dram_cores) {

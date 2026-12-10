@@ -26,9 +26,9 @@
 #include "impl/kernels/kernel.hpp"
 #include "llrt/hal.hpp"
 #include "dev_mem_map.h"
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include "mimir_contract.hpp"
 
 namespace tt::tt_metal::keraunos_test {
