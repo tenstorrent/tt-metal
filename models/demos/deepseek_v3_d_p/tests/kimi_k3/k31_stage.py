@@ -5,7 +5,7 @@
 measured user capacity of each layout, and any stage of either layout built with the K3 manifest's knobs.
 
 Two layouts: PP4 (one 8x4 stage per galaxy, SP=8 on axis 0, 5120-token chunks), and the manifest's default, K3's
-4x4 stages (two per galaxy, SP=4 on axis 1, TP=4 on axis 0, 2560-token chunks), eight of them for the 93 layers.
+4x4 stages (two per galaxy, SP=4 on axis 0, TP=4 on axis 1, 2560-token chunks), eight of them for the 93 layers.
 `STAGE_LAYOUTS` holds both; it is the one owner of the layouts in the tests (synthetic.py derives from it)."""
 
 from __future__ import annotations
@@ -17,13 +17,9 @@ import pytest
 from loguru import logger
 
 from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
-from models.demos.common.prefill.runners.runner_utils import compute_layer_split, stage_sp_axis
+from models.demos.common.prefill.runners.runner_utils import SP_AXIS, compute_layer_split
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import KimiK31Config
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
-    SKIP_8X4_SP_AXIS_1,
-    torus_x_device_params,
-    torus_xy_device_params,
-)
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size
 
 ADAPTER = get_adapter("kimi_k3_1")
@@ -54,11 +50,8 @@ STAGE0_4X4_MAX_USERS = 103
 # keeps its measured maximum (PP4_MAX_USERS).
 MANIFEST_4X4_USERS = 100
 
-# The 4x4 stage of kimi_k3_1.json: by default SP on the tray half's axis-1 ring, TP on axis 0; the SP-axis knob
-# ($PREFILL_SP_AXIS, runner_utils.stage_sp_axis) moves SP to axis 0 for the whole process, as it does the runner's.
+# The 4x4 stage of kimi_k3_1.json: SP on axis 0 and TP on the tray half's axis-1 ring, as the runner places them.
 MESH_4X4 = (4, 4)
-SP_AXIS_4X4 = stage_sp_axis(MESH_4X4)
-TP_AXIS_4X4 = 1 - SP_AXIS_4X4
 CHUNK_4X4 = 2560
 NUM_STAGES_4X4 = 8
 # (first layer, layer count) of each 4x4 stage: twelve layers (one AttnRes block) each, nine on the last.
@@ -85,14 +78,13 @@ class StageLayout:
 
 # Mesh shape -> layout: one Galaxy as one 8x4 stage, or one tray half as one 4x4 stage.
 STAGE_LAYOUTS = {
-    MESH: StageLayout(sp_axis=0, chunk=CHUNK, stages=tuple(STAGES)),
-    MESH_4X4: StageLayout(sp_axis=SP_AXIS_4X4, chunk=CHUNK_4X4, stages=tuple(STAGES_4X4)),
+    MESH: StageLayout(sp_axis=SP_AXIS, chunk=CHUNK, stages=tuple(STAGES)),
+    MESH_4X4: StageLayout(sp_axis=SP_AXIS, chunk=CHUNK_4X4, stages=tuple(STAGES_4X4)),
 }
-assert STAGE_LAYOUTS[MESH_4X4].tp_axis == TP_AXIS_4X4
 
 # The runner's mesh for each layout, at the adapter's fabric payload (raised to one combine row of the MoE block, K3.1's
 # MoE, as the runner raises it) and L1_SMALL and the default trace region:
-# 8x4 Ring/Ring; 4x4 Linear/Ring (FABRIC_2D_TORUS_X), the wraps of the runner's 4x4 descriptor, on either SP axis.
+# 8x4 Ring/Ring; 4x4 Linear/Ring (FABRIC_2D_TORUS_X), the wraps of the runner's 4x4 descriptor.
 # The 4x4 row needs the Galaxy narrowed to one tray half (TT_VISIBLE_DEVICES and the 4x4 descriptor, set by
 # tests/run_4x4_stage_tests.sh); unnarrowed, the system mesh is 8x4 and requires_mesh_topology skips it.
 PLACEMENT = [
@@ -103,7 +95,7 @@ PLACEMENT = [
             l1_small_size=ADAPTER.l1_small_size,
             trace_region_size=TRACE_REGION_SIZE,
         ),
-        marks=[pytest.mark.requires_mesh_topology(mesh_shape=MESH, topology="mesh-8x4"), SKIP_8X4_SP_AXIS_1],
+        marks=pytest.mark.requires_mesh_topology(mesh_shape=MESH, topology="mesh-8x4"),
         id="torus-xy-8x4",
     ),
     pytest.param(
@@ -114,7 +106,7 @@ PLACEMENT = [
             trace_region_size=TRACE_REGION_SIZE,
         ),
         marks=pytest.mark.requires_mesh_topology(mesh_shape=MESH_4X4, topology="mesh-4x4"),
-        id=f"4x4-sp{SP_AXIS_4X4}",
+        id="4x4",
     ),
 ]
 

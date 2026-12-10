@@ -19,7 +19,7 @@
 // counters are compiled (the counter machinery in counters.h is gated by the same flag).
 
 // FIXME: this shouldn't be statically allocated
-constexpr std::uint32_t PERF_RING_TILES = 16; // Keep in sync with helpers/matmul_sweep.py
+constexpr std::uint32_t PERF_RING_TILES = 16;
 constexpr std::uint32_t PERF_INPUT_A    = 0x21000;
 constexpr std::uint32_t PERF_INPUT_B    = PERF_INPUT_A + PERF_RING_TILES * 4096;
 constexpr std::uint32_t PERF_INPUT_C    = PERF_INPUT_B + PERF_RING_TILES * 4096;
@@ -27,10 +27,17 @@ constexpr std::uint32_t PERF_OUTPUT     = PERF_INPUT_C + PERF_RING_TILES * 4096;
 
 // Perf-counter shared config + per-zone data. Must stay below the profiler boundary at
 // 0x16AFF0 (asserted in counters.h) and must not overlap the stimuli buffers above; both builds use it.
-#define PERF_COUNTERS_BASE_ADDR         0x169000
-#define PERF_COUNTERS_CONFIG_WORDS      200
-#define PERF_COUNTERS_DATA_WORDS        200
-#define PERF_COUNTERS_BANK_CYCLES_WORDS 5
+// The Tensix inventory must fit the config and data words (counters.h asserts it). The RISC-V monitor keeps one block per
+// thread in each zone, four threads for Quasar's four TRISCs (three on the others) of eight words (seven used, one spare);
+// the tile counters keep one block per launch (counters.h lays them out).
+#define PERF_COUNTERS_BASE_ADDR          0x169000
+#define PERF_COUNTERS_CONFIG_WORDS       128
+#define PERF_COUNTERS_DATA_WORDS         128
+#define PERF_COUNTERS_BANK_CYCLES_WORDS  5
+#define PERF_COUNTERS_RISCV_THREADS      4
+#define PERF_COUNTERS_RISCV_THREAD_WORDS 8
+#define PERF_COUNTERS_TILE_VALUE_WORDS   32
+#define PERF_COUNTERS_LAUNCH_BLOCK_WORDS (4 + 2 * PERF_COUNTERS_TILE_VALUE_WORDS)
 
 constexpr std::uint32_t PERF_ADDRESS(std::uint32_t buffer, std::uint32_t tile)
 {
@@ -391,8 +398,8 @@ inline void _perf_mock_srcb_reuse_(const std::uint32_t a_count, const std::uint3
 
 inline void _perf_unpack_set_valid(std::uint32_t source)
 {
-    std::uint32_t set_a = source == ckernel::SrcA ? 1 : 0;
-    std::uint32_t set_b = source == ckernel::SrcB ? 1 : 0;
+    std::uint32_t set_a = source == ckernel::p_srcs::SrcA ? 1 : 0;
+    std::uint32_t set_b = source == ckernel::p_srcs::SrcB ? 1 : 0;
 
     std::uint32_t wait_clear_a = set_a ? ckernel::p_stall::SRCA_CLR : 0;
     std::uint32_t wait_clear_b = set_b ? ckernel::p_stall::SRCB_CLR : 0;
@@ -421,8 +428,8 @@ inline void _perf_unpack_set_valid(std::uint32_t source)
 
 inline void _perf_math_clear_valid(std::uint32_t source)
 {
-    std::uint32_t clear_a = source == ckernel::SrcA ? 1 : 0;
-    std::uint32_t clear_b = source == ckernel::SrcB ? 1 : 0;
+    std::uint32_t clear_a = source == ckernel::p_srcs::SrcA ? 1 : 0;
+    std::uint32_t clear_b = source == ckernel::p_srcs::SrcB ? 1 : 0;
 
     std::uint32_t wait_valid_a = clear_a ? ckernel::p_stall::SRCA_VLD : 0;
     std::uint32_t wait_valid_b = clear_b ? ckernel::p_stall::SRCB_VLD : 0;
@@ -578,10 +585,10 @@ inline void _perf_unpack_matmul_mock(std::uint32_t loop_factor, std::uint32_t rt
         {
             for (std::uint32_t j = 0; j < kt_dim; j++)
             {
-                const std::uint32_t reuse_reg  = ct_dim >= rt_dim ? ckernel::SrcB : ckernel::SrcA;
+                const std::uint32_t reuse_reg  = ct_dim >= rt_dim ? ckernel::p_srcs::SrcB : ckernel::p_srcs::SrcA;
                 const std::uint32_t reuse_loop = std::min(ct_dim, rt_dim);
 
-                const std::uint32_t reload_reg  = ct_dim >= rt_dim ? ckernel::SrcA : ckernel::SrcB;
+                const std::uint32_t reload_reg  = ct_dim >= rt_dim ? ckernel::p_srcs::SrcA : ckernel::p_srcs::SrcB;
                 const std::uint32_t reload_loop = std::max(ct_dim, rt_dim);
 
 #ifdef ARCH_WORMHOLE
@@ -655,10 +662,10 @@ inline void _perf_math_matmul_mock(std::uint32_t loop_factor, std::uint32_t rt_d
         {
             for (std::uint32_t j = 0; j < kt_dim; j++)
             {
-                const std::uint32_t reuse_reg  = ct_dim >= rt_dim ? ckernel::SrcB : ckernel::SrcA;
+                const std::uint32_t reuse_reg  = ct_dim >= rt_dim ? ckernel::p_srcs::SrcB : ckernel::p_srcs::SrcA;
                 const std::uint32_t reuse_loop = std::min(ct_dim, rt_dim);
 
-                const std::uint32_t reload_reg  = ct_dim >= rt_dim ? ckernel::SrcA : ckernel::SrcB;
+                const std::uint32_t reload_reg  = ct_dim >= rt_dim ? ckernel::p_srcs::SrcA : ckernel::p_srcs::SrcB;
                 const std::uint32_t reload_loop = std::max(ct_dim, rt_dim);
 
 #ifdef ARCH_WORMHOLE

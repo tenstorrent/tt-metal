@@ -2235,9 +2235,17 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_RingPrimitive_SingleDevice) {
             const auto query = core::from_xtensor(q, device);
             const auto key = core::from_xtensor(k, device);
             const auto value = core::from_xtensor(v, device);
+            const auto output = core::zeros(ttnn::Shape{1U, 2U, 64U, 64U}, device);
+            const auto intermediates =
+                core::zeros(ttnn::Shape{1U, 2U, 64U, tt::constants::TILE_WIDTH}, device, ttnn::DataType::FLOAT32);
             // Invoke the ring factory itself, including its runtime-argument override on the second call.
-            const auto [output, intermediates] = ttnn::prim::ttml_ring_sdpa_fw(
-                query, key, value, /*ring_size=*/1U, /*ring_axis=*/0U, /*step=*/0U, mask_type);
+            ttnn::prim::ttml_ring_sdpa_fw(
+                {metal::ops::ring_sdpa_fw::RingSDPAFwChunk{
+                    .query = query, .key = key, .value = value, .output = output, .intermediates = intermediates}},
+                /*ring_size=*/1U,
+                /*ring_axis=*/0U,
+                /*step=*/0U,
+                mask_type);
             const std::vector<ttnn::Tensor> buffers{query, key, value, output, intermediates};
             if (run == 0U) {
                 first_buffers = buffers;

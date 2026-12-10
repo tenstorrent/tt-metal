@@ -20,8 +20,13 @@
 #include "internal/firmware_common.h"
 #include "api/debug/kernel_profiler.hpp"
 #include "internal/profiler/perf_counters.hpp"
+#include "internal/profiler/tile_counters.hpp"
 #include "hostdev/dev_msgs.h"
+#include "hostdev/device_events.h"
 #include "hostdev/l1_ecc_halt_constants.h"
+#if defined(L1_ECC_HALT)
+#include "arc_pmm.h"
+#endif
 #include "internal/risc_attribs.h"
 #include "internal/circular_buffer_interface.h"
 #include "internal/circular_buffer_init.h"
@@ -227,9 +232,35 @@ inline __attribute__((always_inline)) void clear_l1_ecc_error() {
     *ecc_ctrl = l1_ecc_ctrl_armed;
 }
 
-// Records the ECC state for the host and halts the core until the next device open releases it.
+// Announces the halt record to ARC with one PMM message on BRISC_WR_CMD_BUF. The interrupted code may have changed the
+// MID registers and source coordinate, so they are reprogrammed.
+inline __attribute__((always_inline)) void send_pmm_message(tt_l1_ptr l1_ecc_halt_slot_t* slot) {
+    const uint32_t noc = noc_index;
+    constexpr uint32_t cmd_buf = BRISC_WR_CMD_BUF;
+    if (!arc_pmm_prepare_message<MEM_L1_ECC_HALT_BASE>(noc, &slot->pmm_message)) {
+        return;
+    }
+    while (!noc_cmd_buf_ready(noc, cmd_buf));
+    NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_TARG_ADDR_MID, 0);
+    NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_RET_ADDR_MID, 0);
+    noc_cmd_buf_set_targ_addr_coordinate(noc, cmd_buf, NOC_XY_COORD(my_x[noc], my_y[noc]));
+    ncrisc_noc_fast_write<DM_DEDICATED_NOC, /*use_trid=*/true, /*update_counter=*/false>(
+        noc,
+        cmd_buf,
+        reinterpret_cast<uint32_t>(&slot->pmm_message),
+        NOC_XY_ADDR(arc_noc_x, arc_noc_y, arc_pmm_message_addr),
+        sizeof(slot->pmm_message),
+        NOC_UNICAST_WRITE_VC,
+        /*mcast=*/false,
+        /*linked=*/false,
+        /*num_dests=*/1,
+        /*multicast_path_reserve=*/false);
+}
+
+// Records the ECC state for the host and ARC, and halts the core until the next device open releases it.
 inline __attribute__((always_inline, noreturn)) void halt_on_ecc_error(uint32_t last_l1_error_banks_0_15) {
     tt_l1_ptr l1_ecc_halt_slot_t* const slot = reinterpret_cast<tt_l1_ptr l1_ecc_halt_slot_t*>(MEM_L1_ECC_HALT_BASE);
+    slot->record.type = DEVICE_EVENT_L1_ECC_HALT;
     slot->record.ecc_ctrl = *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_ECC_CTRL);
     slot->record.l1_counts = read_ecc_view(EccView::L1_COUNTS);
     slot->record.last_l1_error_banks_0_15 = last_l1_error_banks_0_15;
@@ -239,8 +270,18 @@ inline __attribute__((always_inline, noreturn)) void halt_on_ecc_error(uint32_t 
     // A valid last error here is in a populated row and is treated as a DBE: a DBE in the last error's word interrupts
     // without counting, so the DBE count can be 0. Without one, IRQ 3 came from another source (the watchdog).
     bool l1_dbe = last_l1_error_banks_0_15 & ECC_LAST_ERR_VALID_MASK;
+    // The host takes a known reason, and ARC a set magic, as a complete record.
     slot->record.reason = l1_dbe ? L1_ECC_HALT_REASON_DBE : L1_ECC_HALT_REASON_UNEXPECTED;
+    slot->record.magic = tile_event_record_magic;
     WAYPOINT("ECCH");
+    // When both kernels share one NOC (SHARED_DISJOINT_TRAFFIC), NCRISC can write through the command buffer the PMM
+    // message borrows; left running, it could change the message or send its own stateful writes to ARC. NCRISC is in
+    // reset once the register reads back with its bit set. Register writes it sent before then reach the NIU ahead of
+    // BRISC's, since one region processes requests in order.
+    WRITE_REG(RISCV_DEBUG_REG_SOFT_RESET_0, READ_REG(RISCV_DEBUG_REG_SOFT_RESET_0) | RISCV_SOFT_RESET_0_NCRISC);
+    while ((READ_REG(RISCV_DEBUG_REG_SOFT_RESET_0) & RISCV_SOFT_RESET_0_NCRISC) == 0) {
+    }
+    send_pmm_message(slot);
     while (true) {
     }
 }
@@ -472,19 +513,7 @@ inline void start_ncrisc_kernel_run(uint32_t enables) {
 #endif
 }
 
-inline void wait_ncrisc_trisc() {
-    WAYPOINT("NTW");
-    while (subordinate_sync->all != RUN_SYNC_MSG_ALL_SUBORDINATES_DONE) {
-#if defined(ARCH_WORMHOLE)
-        // Avoid hammering L1 while other cores are trying to work. Seems not to
-        // be needed on Blackhole, probably because invalidate_l1_cache takes
-        // time.
-        asm volatile("nop; nop; nop; nop; nop");
-#endif
-        invalidate_l1_cache();
-    }
-    WAYPOINT("NTD");
-}
+inline void wait_ncrisc_trisc() { wait_subordinates_done(subordinate_sync); }
 
 inline void trigger_sync_register_init() { subordinate_sync->trisc0 = RUN_SYNC_MSG_INIT_SYNC_REGISTERS; }
 
@@ -617,6 +646,8 @@ int main() {
 #ifdef DEBUG_CHECKPOINT_ENABLED
                 debug_checkpoint_init(enables);
 #endif
+                // The tile counter windows open before any core of the launch can issue a request.
+                TileCountersBegin();
                 run_triscs(enables);
 
                 noc_index = launch_msg_address->kernel_config.brisc_noc_id;
