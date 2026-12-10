@@ -22,8 +22,7 @@
 // last input's are padding and written as zeros. A run of rows that comes from
 // one source tile is copied from a scratch copy of that tile, face row by face
 // row. In a 32x32 tile, row k is the k % 16-th row of faces 2 * (k / 16) and 2
-// * (k / 16) + 1, each 16 elements. Every count that follows the rows is a
-// runtime argument, so one program serves every row count.
+// * (k / 16) + 1, each 16 elements.
 //
 // The runtime args are start_tile, num_tiles (this core's range of output
 // tiles), out_tile_rows (output tile rows per block). The varargs are
