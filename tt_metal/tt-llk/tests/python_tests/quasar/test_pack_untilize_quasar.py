@@ -48,6 +48,9 @@ PACK_UNTILIZE_TILE_SIZES = [
     (2, 32),
 ]
 
+# Quasar has no UInt16 encoding: UInt16 rides the Int16 datapath (see infer_data_formats).
+INT16_FORMATS = (DataFormat.Int16, DataFormat.UInt16)
+
 # Largest magnitude a sign-magnitude Int8 holds. The packer clamps to +/- this.
 INT8_SATURATION_BOUND = 127
 
@@ -68,9 +71,11 @@ def stimuli_spec_for(formats: FormatConfig) -> StimuliSpec:
 
 
 def pack_untilize_perf_input_dimensions(dest_acc, dest_sync, tile_shape):
+    # Besides the dest-full row and column, time the 2x2-tile block models untilize.
+    # The functional sweep already runs it (generate_unary_input_dimensions).
     return generate_perf_input_dimensions(
         dest_acc, dest_sync, tile_shape, use_largest_fallback=True
-    )
+    ) + [[2 * tile_shape.total_row_dim(), 2 * tile_shape.total_col_dim()]]
 
 
 def generate_pack_untilize_combinations(
@@ -93,14 +98,14 @@ def generate_pack_untilize_combinations(
         # Skip if mixing integer and non-integer formats
         if in_fmt.is_integer() ^ out_fmt.is_integer():
             return False
-        # If input format is Int16, output format must also be Int16, and vice versa
-        if (in_fmt == DataFormat.Int16) ^ (out_fmt == DataFormat.Int16):
+        # A 16-bit integer input packs only to the same 16-bit integer format
+        if (in_fmt in INT16_FORMATS or out_fmt in INT16_FORMATS) and in_fmt != out_fmt:
             return False
         return True
 
     def get_dest_acc_modes(in_fmt):
-        # Int16 requires 16bit mode dest register
-        if in_fmt == DataFormat.Int16:
+        # Int16 (and UInt16, which rides the Int16 datapath) requires 16bit mode dest register
+        if in_fmt in INT16_FORMATS:
             return (DestAccumulation.No,)
         # Int32, Float32 (unpack_to_dest) requires 32bit mode dest register
         if in_fmt.is_32_bit():
@@ -173,7 +178,7 @@ PACK_UNTILIZE_FORMATS = input_output_formats(
         DataFormat.MxInt4,
         DataFormat.MxInt2,
     ],
-)
+) + [InputOutputFormat(DataFormat.UInt16, DataFormat.UInt16)]
 # Column names of the tuples ``generate_pack_untilize_combinations`` returns.
 PACK_UNTILIZE_FLAT_NAMES = (
     "formats",
