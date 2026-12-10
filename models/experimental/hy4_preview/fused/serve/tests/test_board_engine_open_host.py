@@ -24,15 +24,15 @@ import pytest
 
 from models.experimental.hy4_preview.fused.serve.board_engine import BoardEngine
 
-HY4 = os.environ.get("HY4_DF8O_HY4", "/mnt/data/zni/models/Hy4")
-PREVIEW = os.environ.get("HY4_DF8O_PREVIEW", "/mnt/data/zni/models/Hy4-preview")
+HY4 = os.environ.get("HY4_DF8O_HY4") or "generated/hy4_preview/models/Hy4"
+PREVIEW = os.environ.get("HY4_DF8O_PREVIEW") or "generated/hy4_preview/models/Hy4-preview"
 have = pytest.mark.skipif(
     not (
         os.path.isfile(os.environ.get("HY4_DFLY_SHARD", ""))
         and os.path.isfile(os.path.join(HY4, "config.json"))
         and os.path.isfile(os.path.join(PREVIEW, "config.json"))
     ),
-    reason="HY4_DFLY_SHARD and the Hy4 / Hy4-preview config.json",
+    reason="set HY4_DFLY_SHARD, HY4_DF8O_HY4, and HY4_DF8O_PREVIEW (Hy4 / Hy4-preview config.json)",
 )
 
 

@@ -23,8 +23,8 @@ Runs without ttnn and without a conftest (the golden recorder's environment) as 
 two config.json files, the safetensors index and header of the embedding's shard, 192 embedding rows a checkpoint and
 the drafter's stamp.json files; writes only under pytest's tmp_path. The directories: $HY4_DF8O_HY4 and
 $HY4_DF8O_PREVIEW (the two checkpoints, as fused/serve/tests/test_board_engine_open_host.py names them) and
-$HY4_DFLY2_CONVERSIONS (the directory of the drafter's conversions hy4 and mechanical), with this host's paths as
-defaults. Without the two checkpoints nearly every case skips.
+$HY4_DFLY2_CONVERSIONS (the directory of the drafter's conversions hy4 and mechanical), defaulting under
+generated/hy4_preview/. Without the two checkpoints nearly every case skips.
 """
 
 from __future__ import annotations
@@ -52,11 +52,11 @@ from models.experimental.hy4_preview.reference.indexer import IndexerConfig
 T = Path(__file__).resolve().parents[1]  # models/experimental/hy4_preview
 TREE = T.parents[2]
 DIRS = {
-    "hy4": Path(os.environ.get("HY4_DF8O_HY4", "/mnt/data/zni/models/Hy4")),
-    "preview": Path(os.environ.get("HY4_DF8O_PREVIEW", "/mnt/data/zni/models/Hy4-preview")),
+    "hy4": Path(os.environ.get("HY4_DF8O_HY4") or "generated/hy4_preview/models/Hy4"),
+    "preview": Path(os.environ.get("HY4_DF8O_PREVIEW") or "generated/hy4_preview/models/Hy4-preview"),
 }
 # the drafter's conversions: hy4, mechanical
-DRAFTER = Path(os.environ.get("HY4_DFLY2_CONVERSIONS", "/mnt/data/zni/hy4/kernel/weights/dfly2"))
+DRAFTER = Path(os.environ.get("HY4_DFLY2_CONVERSIONS") or "generated/hy4_preview/weights/dfly2")
 # the spec's header table and row 10 of its section 2
 WANT = {
     "hy4": {
@@ -91,7 +91,8 @@ WANT = {
     },
 }
 needs_dirs = pytest.mark.skipif(
-    not all((d / "config.json").is_file() for d in DIRS.values()), reason=f"the two checkpoints: {DIRS}"
+    not all((d / "config.json").is_file() for d in DIRS.values()),
+    reason=f"the two checkpoints (set HY4_DF8O_HY4 and HY4_DF8O_PREVIEW): {DIRS}",
 )
 
 
@@ -541,7 +542,7 @@ def test_drafter_stamps_on_disk_still_load(configuration, monkeypatch):
     layout part of the stamp (fused/moe's container stamp, a module that imports ttnn) is the record's as well."""
     out = DRAFTER / configuration
     if not (out / WT.STAMP_FILE).is_file():
-        pytest.skip(f"no drafter conversion at {out}")
+        pytest.skip(f"no drafter conversion at {out} (set HY4_DFLY2_CONVERSIONS)")
     record = json.loads((out / WT.STAMP_FILE).read_text())
     backbone = DIRS["hy4" if configuration == "hy4" else "preview"]
     monkeypatch.setenv(C.ROOT_ENV, str(backbone))

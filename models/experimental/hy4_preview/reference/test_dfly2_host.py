@@ -6,8 +6,8 @@ to 3, at small random dimensions.
 
 * Item 1: against AngelSpec's own torch classes (``angelspec/models/draft/dfly2.py`` and what it builds on), loaded
   from the clone with the same state dict: x, z, c and the drafts of a block equal to fp32 tolerance. Dense form
-  only (every history key kept), the one their CPU path computes; skipped when the clone cannot be imported
-  ($HY4_ANGELSPEC, default /mnt/data/zni/hy4/dfly2_ref/AngelSpec).
+  only (every history key kept), the one their CPU path computes; skipped when $HY4_ANGELSPEC is unset or the clone
+  cannot be imported.
 * Item 2: the absorbed latent attention equals the expanded one (keys and values through kv_b_proj) on explicit key
   lists, equals dense attention under the block-causal mask when the context is below the top-k, and, with a
   top-k-limited history, equals dense attention under the mask of exactly "the source row's picks below a, then
@@ -37,8 +37,8 @@ from models.experimental.hy4_preview.reference.attention import AttentionConfig,
 
 HIDDEN, VOCAB, MASK, TOPK = 64, 101, 100, 6
 LATENT = 24 + 8  # kv_lora + rope of the small config
-ANGELSPEC = os.environ.get("HY4_ANGELSPEC", "/mnt/data/zni/hy4/dfly2_ref/AngelSpec")
-HEADER = os.environ.get("HY4_DFLY_HEADER", "/mnt/data/zni/hy4/dfly2_ref/hf_headers/shard245.header.json")
+ANGELSPEC = os.environ.get("HY4_ANGELSPEC") or "generated/hy4_preview/dfly2_ref/AngelSpec"
+HEADER = os.environ.get("HY4_DFLY_HEADER") or "generated/hy4_preview/dfly2_ref/hf_headers/shard245.header.json"
 SHARD = os.environ.get("HY4_DFLY_SHARD")
 
 
@@ -151,7 +151,7 @@ def test_parameter_map_and_count():
     per_layer = sum(p.numel() for p in full.layers[0].parameters())
     assert per_layer == 605_436_480 and sum(p.numel() for p in full.layers[0].mlp.parameters()) == 339_738_624
     if not Path(HEADER).is_file():
-        pytest.skip(f"no shard 245 header at {HEADER}: the names and shapes are not compared")
+        pytest.skip(f"no shard 245 header at {HEADER} (set HY4_DFLY_HEADER): the names and shapes are not compared")
     header = {k: v for k, v in json.loads(Path(HEADER).read_text()).items() if k != "__metadata__"}
     local = {k[len(D.CHECKPOINT_PREFIX) :]: v for k, v in header.items()}
     assert set(local) == set(D.DFLY2_PARAMETERS) | set(D.IGNORED)
@@ -297,7 +297,7 @@ def test_explicit_lists_with_holes():
 @pytest.fixture(scope="module")
 def angelspec():
     if not Path(ANGELSPEC).is_dir():
-        pytest.skip(f"no AngelSpec clone at {ANGELSPEC}")
+        pytest.skip(f"no AngelSpec clone at {ANGELSPEC} (set HY4_ANGELSPEC)")
     sys.path.insert(0, ANGELSPEC)
     try:
         from angelspec.models.draft.dfly2 import DFly2Config, DFly2DraftModel

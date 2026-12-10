@@ -23,7 +23,7 @@ hy4_backbone_decode_spec.md sections 5.1 and 3.4, work package B3.
   as such and kept out of golden directories; spec 5.3 gate 1's evaluator (``decode_gate``).
 
 No device, no ttnn. Writes only under pytest's tmp_path. The two checkpoint directories: $HY4_DF8O_HY4 and
-$HY4_DF8O_PREVIEW, with this host's paths as defaults (as tests/test_checkpoint_host.py).
+$HY4_DF8O_PREVIEW, defaulting under generated/hy4_preview/models/ (as tests/test_checkpoint_host.py).
 """
 
 from __future__ import annotations
@@ -39,9 +39,16 @@ from models.experimental.hy4_preview import checkpoint as C
 from models.experimental.hy4_preview.reference import hf_harness as H
 
 DIRS = {
-    "hy4": Path(os.environ.get("HY4_DF8O_HY4", "/mnt/data/zni/models/Hy4")),
-    "preview": Path(os.environ.get("HY4_DF8O_PREVIEW", "/mnt/data/zni/models/Hy4-preview")),
+    "hy4": Path(os.environ.get("HY4_DF8O_HY4") or "generated/hy4_preview/models/Hy4"),
+    "preview": Path(os.environ.get("HY4_DF8O_PREVIEW") or "generated/hy4_preview/models/Hy4-preview"),
 }
+
+
+def _require_dir(family: str) -> Path:
+    if not (DIRS[family] / "config.json").is_file():
+        env = "HY4_DF8O_HY4" if family == "hy4" else "HY4_DF8O_PREVIEW"
+        pytest.skip(f"{DIRS[family]} is not on this host (set {env})")
+    return DIRS[family]
 
 
 def _ck(family: str, latent_eps: float | None = None) -> C.CheckpointInfo:
@@ -135,8 +142,7 @@ def test_load_golden_default_is_the_process(tmp_path, interleaved, monkeypatch):
 @pytest.mark.parametrize("family", ["hy4", "preview"])
 def test_load_golden_real_process(tmp_path, interleaved, monkeypatch, family):
     """With HY4_HF_MODEL at a real directory (and HY4_FAMILY naming it): that checkpoint's goldens only."""
-    if not (DIRS[family] / "config.json").is_file():
-        pytest.skip(f"{DIRS[family]} is not on this host")
+    _require_dir(family)
     monkeypatch.setenv(C.ROOT_ENV, str(DIRS[family]))
     monkeypatch.setenv(C.FAMILY_ENV, family)
     ck = C.checkpoint()
@@ -541,8 +547,7 @@ def test_hf_config_of_the_real_checkpoints(family):
     _hy_v4()
     from transformers.models.hy_v4.configuration_hy_v4 import HYV4Config
 
-    if not (DIRS[family] / "config.json").is_file():
-        pytest.skip(f"{DIRS[family]} is not on this host")
+    _require_dir(family)
     ck = C.checkpoint(DIRS[family])
     config, dropped = H.hf_config(ck)
     assert config.num_hidden_layers == 78 and list(config.mlp_layer_types) == ["dense"] + ["sparse"] * 77
@@ -567,8 +572,7 @@ def test_hf_config_checks_the_layer_lists(monkeypatch):
     """hf_config refuses an HF config whose per-layer lists are not the text config's (a list HF re-derived from other
     keys would be another model)."""
     _hy_v4()
-    if not (DIRS["hy4"] / "config.json").is_file():
-        pytest.skip(f"{DIRS['hy4']} is not on this host")
+    _require_dir("hy4")
     ck = C.checkpoint(DIRS["hy4"])
     monkeypatch.setattr(H, "_hf_layer_types", lambda values: list(reversed(list(values))))
     with pytest.raises(  # allow-pytest.raises
@@ -586,8 +590,7 @@ def real(rotary_state, monkeypatch, request):
     module's RoPE function is put back after the test."""
     M = _hy_v4()
     family = request.param
-    if not (DIRS[family] / "config.json").is_file():
-        pytest.skip(f"{DIRS[family]} is not on this host")
+    _require_dir(family)
     monkeypatch.setattr(M, "apply_rotary_pos_emb", M.apply_rotary_pos_emb)
     monkeypatch.setenv(C.ROOT_ENV, str(DIRS[family]))
     monkeypatch.setenv(C.FAMILY_ENV, family)

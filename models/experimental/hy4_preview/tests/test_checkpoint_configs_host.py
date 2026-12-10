@@ -8,8 +8,8 @@ fused/serve/host_model.py ``HostDecodeModel``'s configs. A default AttentionConf
 1e-6 model that no PCC gate notices (about 1e-4 relative), so the eps is checked by value here.
 
 Environment of spec 4.2 (the modules import ttnn-side test code: mock cluster, no device is opened). Reads layer 0's
-attention weights from each real checkpoint directory ($HY4_DF8O_HY4 / $HY4_DF8O_PREVIEW, this host's paths by
-default); HostDecodeModel is built without loading its layers.
+attention weights from each real checkpoint directory ($HY4_DF8O_HY4 / $HY4_DF8O_PREVIEW, defaulting under
+generated/hy4_preview/models/); HostDecodeModel is built without loading its layers.
 """
 
 from __future__ import annotations
@@ -24,15 +24,16 @@ from models.experimental.hy4_preview import checkpoint as C
 from models.experimental.hy4_preview.reference import hf_harness
 
 DIRS = {
-    "hy4": Path(os.environ.get("HY4_DF8O_HY4", "/mnt/data/zni/models/Hy4")),
-    "preview": Path(os.environ.get("HY4_DF8O_PREVIEW", "/mnt/data/zni/models/Hy4-preview")),
+    "hy4": Path(os.environ.get("HY4_DF8O_HY4") or "generated/hy4_preview/models/Hy4"),
+    "preview": Path(os.environ.get("HY4_DF8O_PREVIEW") or "generated/hy4_preview/models/Hy4-preview"),
 }
 FAMILIES = ["hy4", "preview"]
 
 
 def _dir(family: str) -> Path:
     if not (DIRS[family] / "config.json").is_file():
-        pytest.skip(f"{DIRS[family]} is not on this host")
+        env = "HY4_DF8O_HY4" if family == "hy4" else "HY4_DF8O_PREVIEW"
+        pytest.skip(f"{DIRS[family]} is not on this host (set {env})")
     return DIRS[family]
 
 

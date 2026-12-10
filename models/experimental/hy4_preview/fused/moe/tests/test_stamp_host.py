@@ -22,11 +22,11 @@ test_files_on_disk           the converted layers under $HY4_MOE_STREAMS (skippe
                              (manifest.json and files.json, equal) names the run's checkpoint (run it with the family
                              of the directory: $HY4_HF_MODEL). It skips under spec 4.2's block, which sets no weight
                              variable; the B2 gate on the preview's adopted sets is
-                                 HY4_FAMILY=preview HY4_HF_MODEL=/mnt/data/zni/models/Hy4-preview \
-                                 HY4_MOE_STREAMS=/mnt/data/zni/hy4/kernel/weights/moe \
-                                 HY4_SHARED_STREAMS=/mnt/data/zni/hy4/kernel/weights/moe_shared \
-                                 HY4_MTP_STREAMS=/mnt/data/zni/hy4/kernel/weights/moe_mtp \
-                                 HY4_MTP_SHARED_STREAMS=/mnt/data/zni/hy4/kernel/weights/moe_mtp_shared \
+                                 HY4_FAMILY=preview HY4_HF_MODEL=<preview-checkpoint-dir> \
+                                 HY4_MOE_STREAMS=<weights-dir>/moe \
+                                 HY4_SHARED_STREAMS=<weights-dir>/moe_shared \
+                                 HY4_MTP_STREAMS=<weights-dir>/moe_mtp \
+                                 HY4_MTP_SHARED_STREAMS=<weights-dir>/moe_mtp_shared \
                                  pytest <this file> -k on_disk        -> "4 passed, 0 skipped" (after C2's adoption)
 test_shared_files_on_disk    the same for the shared-order layers under $HY4_SHARED_STREAMS (format 2: shared_state,
                              check_shared_stamp, the record in manifest.shared.json and files.shared.json)

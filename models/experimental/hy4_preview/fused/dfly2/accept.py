@@ -207,17 +207,18 @@ def expected_count(sets) -> int:
 
 
 def default_dirs() -> dict:
-    """The sources' locations (environment, defaults this host's): the goldens (G78a / G78d), the preview's MTP study
-    (C, E, A, L), the recorded AgentX request bodies (S4), the text heapq P3000 is cut from (default: this Python's
-    own heapq.py; its ids are checked against SPEC_DIGESTS and against a P3000 golden's name when one exists)."""
+    """The sources' locations (environment, defaults under generated/hy4_preview/): the goldens (G78a / G78d), the
+    preview's MTP study (C, E, A, L), the recorded AgentX request bodies (S4), the text heapq P3000 is cut from
+    (default: this Python's own heapq.py; its ids are checked against SPEC_DIGESTS and against a P3000 golden's name
+    when one exists)."""
     import heapq
 
     return {
         "golden": os.environ.get(
-            "HY4_DF9_GOLDEN_DIR", os.environ.get("HY4_GOLDEN_DIR", "/mnt/data/zni/hy4/golden_hy4")
+            "HY4_DF9_GOLDEN_DIR", os.environ.get("HY4_GOLDEN_DIR", "generated/hy4_preview/golden_hy4")
         ),
-        "mtp": os.environ.get("HY4_DF9_MTP_DIR", "/mnt/data/zni/hy4/kernel/goal50/mtp"),
-        "bodies": os.environ.get("HY4_DF9_BODIES", "/mnt/data/zni/hy4/serve_runs/capture1/bodies"),
+        "mtp": os.environ.get("HY4_DF9_MTP_DIR", "generated/hy4_preview/mtp"),
+        "bodies": os.environ.get("HY4_DF9_BODIES", "generated/hy4_preview/serve_runs/capture1/bodies"),
         "heapq": os.environ.get("HY4_DF9_HEAPQ", heapq.__file__),
     }
 

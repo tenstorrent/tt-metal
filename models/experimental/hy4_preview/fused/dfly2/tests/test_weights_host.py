@@ -231,7 +231,7 @@ def test_model_name():
     assert WT.model_name(HY4_CONFIG) == WT.MODEL
     assert WT.model_name({"text_config": dict(HY4_CONFIG), "architectures": HY4_CONFIG["architectures"]}) == WT.MODEL
     assert WT.model_name(PREVIEW_CONFIG) == "tencent/Hy4-preview"
-    preview = Path(os.environ.get("HY4_PREVIEW_MODEL", "/mnt/data/zni/models/Hy4-preview")) / "config.json"
+    preview = Path(os.environ.get("HY4_PREVIEW_MODEL") or "generated/hy4_preview/models/Hy4-preview") / "config.json"
     if preview.is_file():  # (the preview checkpoint's own config, where it is on the host)
         assert WT.model_name(json.loads(preview.read_text())) == "tencent/Hy4-preview"
     with pytest.raises(ValueError):  # allow-pytest.raises: a host assertion, no device

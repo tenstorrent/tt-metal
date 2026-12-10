@@ -38,10 +38,10 @@ A complete layer without a record is skipped as before and reported; the loaders
     itself as <name>.pre_adopt (an existing copy is kept: it is the older one); JSON files only are written, by
     rename (a JSON file that is a hard link of another directory's is replaced here only). A layer that fails the
     check gets nothing.
-    Hard-linked twins: the preview's sets under /mnt/data/zni/hy4/kernel/weights/{moe,moe_shared,moe_mtp,
-    moe_mtp_shared} share every file (tensor and JSON: link count 2) with the serving volume's copy,
-    /mnt/data/zni/hy4/tis-volume/volume_id_hy4_preview-Hy4-preview-v0.26.1/tt_metal_cache/cache_Hy4-preview/
-    BH-Galaxy/weights/<the same names>. Adopting one directory leaves the other's JSON without a record (and without
+    Hard-linked twins: when the host's data directory stores the preview's weight sets
+    ({moe,moe_shared,moe_mtp,moe_mtp_shared}) hard-linked with a serving volume's copy
+    (BH-Galaxy/weights/<the same names>, link count 2 for both tensor and JSON files), adopting one directory leaves
+    the other's JSON without a record (and without
     .pre_adopt): the released image (a tree from before the record) is unaffected, but a tree with the record check
     started on that volume refuses its expert files until the same adoption is also run with --out there (the
     tensor files are the same inodes, so the source check is the same).
