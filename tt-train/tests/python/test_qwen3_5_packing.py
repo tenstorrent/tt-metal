@@ -75,25 +75,40 @@ def test_empty_prompt_puts_no_loss_on_the_previous_gap():
 
 
 @pytest.mark.requires_device
-def test_packed_sft_trainer_loss(tmp_path):
+def test_packed_sft_trainer_matches_with_the_memory_efficient_runner(tmp_path):
+    """PackedSFTTrainer's loss and gradients are the same when backward recomputes each block (MemoryEfficient)."""
     pytest.importorskip("torch")
     pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+    from dataclasses import replace
     from types import SimpleNamespace
 
     import qwen3_5_tiny as tiny
     import ttml
+    from ttml.models import RunnerType
     from ttml.models.qwen3_5.packing import PackedSFTTrainer, packed_collate
 
     path, _, cfg = tiny.make_tiny_checkpoint(tmp_path)
-    model = tiny.ttml_model(path, cfg)
-    batch = packed_collate([_examples()], eos_id=1, seq=128, num_v_heads=cfg.linear_num_value_heads, mapper=None)
-    loss = PackedSFTTrainer._compute_loss(SimpleNamespace(model=model), batch)
-    deltanets = [b.linear_attn for b in model.blocks if b.layer_type == "linear_attention"]
-    assert all(d.sequence_reset is None and d.conv_keep is None for d in deltanets)  # not left on the model
-    value = float(loss.to_numpy(tiny.FP32).reshape(-1)[0])
-    loss.backward(False)
-    ttml.autograd.AutoContext.get_instance().reset_graph()
-    assert np.isfinite(value) and value > 0
+    rng = np.random.default_rng(2)
+    examples = [
+        (rng.integers(2, cfg.vocab_size, n_p).tolist(), rng.integers(2, cfg.vocab_size, n_a).tolist())
+        for n_p, n_a in ((30, 20), (20, 30), (25, 15))
+    ]
+    results = []
+    for runner in (RunnerType.Default, RunnerType.MemoryEfficient):
+        model = tiny.ttml_model(path, replace(cfg, runner_type=runner))
+        batch = packed_collate([examples], eos_id=1, seq=192, num_v_heads=cfg.linear_num_value_heads, mapper=None)
+        loss = PackedSFTTrainer._compute_loss(SimpleNamespace(model=model), batch)
+        deltanets = [b.linear_attn for b in model.blocks if b.layer_type == "linear_attention"]
+        assert all(d.sequence_reset is not None for d in deltanets)  # still set for the backward recompute
+        value = float(loss.to_numpy(tiny.FP32).reshape(-1)[0])
+        loss.backward(False)
+        ttml.autograd.AutoContext.get_instance().reset_graph()
+        grads = {n: tiny.grad(model, n) for n in ("blocks/0/linear_attn/conv_tap0", "blocks/1/linear_attn/A_log")}
+        results.append((value, grads))
+    (loss_d, grads_d), (loss_m, grads_m) = results
+    assert np.isfinite(loss_d) and abs(loss_m - loss_d) <= 1e-3 * abs(loss_d)
+    for name in grads_d:
+        assert tiny.pcc(grads_m[name], grads_d[name]) > 0.999, name
 
 
 @pytest.mark.requires_device

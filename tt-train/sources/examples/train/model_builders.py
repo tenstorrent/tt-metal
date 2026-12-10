@@ -34,7 +34,7 @@ FLOPS_REGISTRY: dict[str, Callable] = {
     "qwen3_5": _qwen3_5_flops,
 }
 
-# Parameters FSDP keeps replicated when device_config.fsdp_replicate_params is empty: ones too small to shard into
+# Parameters FSDP keeps replicated when device_config.fsdp_replicate_params is not set: ones too small to shard into
 # whole tiles over a mesh axis (Qwen3.5's per-head DeltaNet gates and conv taps).
 FSDP_REPLICATE_DEFAULTS: dict[str, list[str]] = {
     "qwen3_5": _QWEN3_5_FSDP_REPLICATE,
