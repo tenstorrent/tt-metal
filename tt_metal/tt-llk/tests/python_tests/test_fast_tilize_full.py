@@ -37,6 +37,12 @@ pytestmark = blackhole_only
 TILE_R = 32
 TILE_C = 32
 
+# Shared with perf_fast_tilize_full.py so the two sweeps stay aligned. The kernel
+# is row-only (rt_dim=1); ct_dim reaches 64, the most its MAX_UNITS_PER_ROW=16
+# four-tile units cover.
+FAST_TILIZE_DEST_ACC = [DestAccumulation.No, DestAccumulation.Yes]
+FAST_TILIZE_CT_DIMS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 32, 64]
+
 
 @parametrize(
     formats=[
@@ -47,18 +53,8 @@ TILE_C = 32
         InputOutputFormat(DataFormat.Float32, DataFormat.Bfp8_b),
         InputOutputFormat(DataFormat.Float32, DataFormat.Bfp4_b),
     ],
-    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
-    dimensions=[
-        (1, 1),
-        (1, 2),
-        (1, 3),
-        (1, 4),
-        (1, 5),
-        (1, 6),
-        (1, 7),
-        (1, 8),
-        (1, 9),
-    ],
+    dest_acc=FAST_TILIZE_DEST_ACC,
+    dimensions=[(1, ct_dim) for ct_dim in FAST_TILIZE_CT_DIMS],
 )
 def test_fast_tilize_full(formats, dest_acc, dimensions):
     input_height_tiles, input_width_tiles = dimensions
