@@ -69,3 +69,17 @@ Decided, not yet written (no 1682 script exists, nothing staged, 0 of 6 device j
 
 Exact next step: write drive1682.py, job1682.sh, stage1682.sh, plan1682.py, chain1682.sh here; check them
 (py_compile, bash -n, ttp killscan); commit; stage; ledger entry; `ttp detach t1682-chain ...`; hand off waiting.
+
+## State 22:27 EST 12-09 (after compaction 6)
+- Coordinator update 22:21 EST: the serving freeze ended; serving rolls the tip only after this task's check. Done: note
+  1db096ce0f2d1639 to serving (f45ee407c95d can roll now; the tip waits). Each case's verdict goes to serving as its own
+  short note (reply to 5a62a5ea3786809c) and as a progress line (`FIRST:` for the first). The 4 s clip runs last. The note
+  after the third of {whole warm-up, 13 s clip, 69 tables} says whether the tip is clear to roll.
+- Chain order now: A (whole warm-up; job 1 also converts the FSDP leaf) -> A2 if A was cut -> B2 (clip b2, the 13 s clip)
+  -> C (69 tables, clips b1 then b2) -> C68 only if C fails, else B1 (clips b1, then b3 = the 4 s clip, last).
+- drive1682.py: part 1 of the patch is applied (config SKIP/CLIPS/EST/CLIP_NEED, arms A A2 A3 B1 B2 C C68, tables-only
+  walk that returns `fitted`, the 69/68 ladder for C, stage wrappers with skip and cut records, the before-step hook with
+  the rung check and the deadline cut). Left: part 2 = the clips in `_run` (b1, b2, b3 with per-step memory rows and the
+  sha256 compare of b2 with 1667's files), then py_compile.
+- Not written yet: job1682.sh, stage1682.sh, plan1682.py, chain1682.sh (templates: ../t1679/). Nothing staged, no ledger
+  entry, 0 of 6 device jobs used.
