@@ -132,7 +132,7 @@ inline void _llk_math_transpose_dest_mop_config_()
     constexpr std::uint32_t face_moves      = ckernel::FACE_R_DIM / ELTWISE_MATH_ROWS;
     constexpr std::uint32_t face_replay_len = EN_32BIT_DEST ? (4 * face_moves) : (2 * face_moves);
 
-    if constexpr (!TRANSPOSE_OF_FACES && !EN_32BIT_DEST)
+    if constexpr (!EN_32BIT_DEST)
     {
         // On the 4-row arch this fills slots 0-31; slot 31 is the bank switch slot that ema and cumsum overwrite, so re-init after them.
         constexpr std::uint32_t replay_buf_len = 4 * face_replay_len;
@@ -145,8 +145,8 @@ inline void _llk_math_transpose_dest_mop_config_()
                 _llk_math_transpose_dest_emit_face_read_<false>(48, 48);
 
                 _llk_math_transpose_dest_emit_face_write_<false>(0, 0);
-                _llk_math_transpose_dest_emit_face_write_<false>(16, 16);
-                _llk_math_transpose_dest_emit_face_write_<false>(32, 32);
+                _llk_math_transpose_dest_emit_face_write_<false>(16, TRANSPOSE_OF_FACES ? 32 : 16);
+                _llk_math_transpose_dest_emit_face_write_<false>(32, TRANSPOSE_OF_FACES ? 16 : 32);
                 _llk_math_transpose_dest_emit_face_write_<false>(48, 48);
             });
 
@@ -185,7 +185,7 @@ inline void _llk_math_transpose_dest_mop_config_()
                 _llk_math_transpose_dest_emit_face_write_<true>(0, 0, ADDR_MOD_0);
             });
     }
-    else if constexpr (EN_32BIT_DEST)
+    else
     {
         // One 32-bit face read or write is face_group_len instructions; the paired layout holds TRANSPOSE_DEST_PAIRED_FACE_GROUPS of them.
         constexpr std::uint32_t face_group_len = TRANSPOSE_DEST_FACE_BLOCK_LEN;
@@ -214,27 +214,6 @@ inline void _llk_math_transpose_dest_mop_config_()
         ckernel_template temp(1, 1, TT_OP_REPLAY(face_group_len, 3 * face_group_len, 0, 0, 0, 0), TT_OP_REPLAY(0, face_group_len, 0, 0, 0, 0));
         temp.set_start_op(TT_OP_REPLAY(0, face_group_len, 0, 0, 0, 0));
         temp.set_end_ops(TT_OP_REPLAY(4 * face_group_len, 3 * face_group_len, 0, 0, 0, 0), TT_OP_CLEARDVALID(p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0));
-        temp.program_bank0_sw_cntl(instrn_buffer);
-    }
-    else
-    {
-        constexpr std::uint32_t replay_buf_len = 4 * face_replay_len;
-        load_replay_buf<0, replay_buf_len>(
-            []
-            {
-                _llk_math_transpose_dest_emit_face_read_<false>(0, 0);
-                _llk_math_transpose_dest_emit_face_read_<false>(16, 16);
-                _llk_math_transpose_dest_emit_face_read_<false>(32, 32);
-                _llk_math_transpose_dest_emit_face_read_<false>(48, 48);
-
-                _llk_math_transpose_dest_emit_face_write_<false>(0, 0);
-                _llk_math_transpose_dest_emit_face_write_<false>(16, 32);
-                _llk_math_transpose_dest_emit_face_write_<false>(32, 16);
-                _llk_math_transpose_dest_emit_face_write_<false>(48, 48);
-            });
-
-        ckernel_template temp(1, 1, TT_OP_REPLAY(0, replay_buf_len, 0, 0, 0, 0));
-        temp.set_end_op(TT_OP_CLEARDVALID(p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0));
         temp.program_bank0_sw_cntl(instrn_buffer);
     }
 }
