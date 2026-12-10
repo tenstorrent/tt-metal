@@ -1147,3 +1147,33 @@ def test_distributed_group_norm_image_padding(*, mesh_device: ttnn.MeshDevice, h
         )
         assert_quality(torch_output, corrected, pcc=0.999_300)
         assert error < uncorrected_error / 4, "the padding still shifts the statistics"
+
+    # Padded sizes with more tile rows per device than a group column has cores
+    # share one program; the ratio is a runtime arg. Smaller sizes, as above,
+    # get a program each, as test_distributed_group_norm_sizes_one_program
+    # shows. The caller may pad past what the split needs, so the two sizes
+    # here carry ratios far apart, and the hit's output shows whether it took
+    # its own ratio.
+    added = []
+    # (real H, real W, padded H, padded W), the padded sizes rounded up to the split.
+    big_sizes = (
+        [(100, 64, 136, 64), (150, 64, 152, 64)] if not two_axes else [(100, 96, 136, 128), (150, 126, 152, 126)]
+    )
+    for h, w, padded_h, padded_w in big_sizes:
+        padded_h, padded_w = -(-padded_h // h_parts) * h_parts, -(-padded_w // w_parts) * w_parts
+        ratio = (padded_h * padded_w) / (h * w)
+        torch_input = torch.randn((1, channels, h, w), dtype=torch.bfloat16) + 1.0
+        with torch.no_grad():
+            torch_output = torch.nn.functional.silu(torch_model(torch_input.float()))
+        padded = torch.nn.functional.pad(torch_input, (0, padded_w - w, 0, padded_h - h))
+        tt_input = _spatial_chunks_to_mesh(padded, mesh_device, h_axis)
+        entries_before = mesh_device.num_program_cache_entries()
+        tt_output = tt_model(tt_input, padded_to_real_ratio=ratio)
+        added.append(mesh_device.num_program_cache_entries() - entries_before)
+        corrected = _mesh_to_spatial(tt_output, mesh_device, h_axis, padded_h, padded_w)[:, :, :h, :w]
+        error = (corrected - torch_output).abs().mean().item()
+        logger.info(f"{h}x{w} padded to {padded_h}x{padded_w} (ratio {ratio:.3f}): mean error {error:.4f}")
+        assert_quality(torch_output, corrected, pcc=0.999_300)
+        # The other size's ratio would shift the statistics by a third.
+        assert error < 0.015, "the statistics don't follow this call's ratio"
+    assert added[1] == 0, f"program cache entries added per size: {added}"
