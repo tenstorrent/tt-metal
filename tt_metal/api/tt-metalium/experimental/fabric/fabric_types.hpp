@@ -26,7 +26,8 @@ enum class FabricConfig : uint32_t {
     FABRIC_2D_TORUS_Y = 6,            // 2D routing and deadlock avoidance along Y axis
     FABRIC_2D_TORUS_XY = 7,           // 2D routing and deadlock avoidance along XY axes
     CUSTOM = 8,
-    MGD_DEFAULT = 9  // The local mesh's default from its mesh graph descriptor dim_types; resolved when set
+    MGD_DEFAULT = 9,         // The local mesh's default from its mesh graph descriptor dim_types; resolved when set
+    FABRIC_ALL_TO_ALL = 10,  // Every device reaches every other directly (one hop); no forwarding
 };
 
 // tensix extension for fabric routers, used to build connections between worker - fabric router, upstream fabric router
