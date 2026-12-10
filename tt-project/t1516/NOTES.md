@@ -518,3 +518,29 @@ Coordinator update: the driver of run 5699 submitted a pre-check about every 6 m
   /home/smarton/fasth3/data/exabox/stage-b03u08-1210T085607) before naming a cause. rc 4: a sum differs: read
   /home/smarton/fasth3/data/t1516/match/match.md. rc 14: `tt-project/exabox/submit.sh jobs`, resolve by hand, never
   submit again before that. rc 9/11: node marked; chips that do not read go to Quad by note; back to the probe.
+
+## Run 6542 (task 1557, 12-10 04:21-04:30 EST): driver rc 0 judged, byte match recorded, task done
+
+- wait1516.rc of run 6536 is 0. Match table tt-project/t1516/match.md (commit 9c55e27175e7 and the one after):
+  both smoke clips from bh-glx-120-b03u08 (bh_wan_machines) equal blx04's twins: 243 frames each, every frame byte
+  for byte, crc32, latent, noise and request sums equal. Checked by hand at 04:22 EST: sha256 of the decoded frames,
+  exabox (parts/clips.sha256 of run stage-b03u08-1210T085607) against `fasth3-cpu sha256sum` of
+  /home/smarton/fasth3/data/t1422/out/srv/<clip>.yuv: match-1pass4 (srv-ex4fl-10-f4-eu-s44) 01dc79d6...4fa988,
+  match-fast (srv-ex4fl-10-f3r1-2e-s44) 6dc2bc1f...cd788c, equal on both boxes.
+- Slurm jobs (cluster exabox, node bh-glx-120-b03u08, partition bh_wan_machines; rows in tt-project/exabox/JOBS.md):
+  269549 pre-check 03:54:51-03:55:06 EST 12-10 COMPLETED; 269553 staging batch with both clips 03:56:19-04:12:47 EST
+  COMPLETED (limit 30 min; the run stopped after job 1 of at most 4).
+- Nothing of ours left on the cluster: one read at 04:22 EST under `ttp lock exabox` (squeue of the shared account:
+  only ttproject's held jobs 267330 and 266813; our run's driver pid 1198150 gone; b03u08 now allocated to another
+  user's job 269556).
+- AUTOMOVE-FIRST: clean. tmp/t1516/submit-sacct.txt (read 04:14:29 EST, jobs of the last 21 min on b03u08): ours
+  269549 and 269553 COMPLETED, nwoodall's 269556 RUNNING from 04:13:10 EST (after ours ended at 04:12:47 EST); no job
+  of another user ended PREEMPTED or CANCELLED there.
+- Notes posted: ROWS, one per Slurm job, AUTOMOVE-FIRST. No ttp notify, no note to Quad (nothing failed).
+- Ledger (exabox): the coordinator has not said whether the lane keeps or drops its tree, so nothing was undone;
+  entries 7943, 8078, 8180, 8226, 8228-8231, 8410, 8440, 8442, 8866, 8867, 8868 and 8875 now end together at
+  2026-12-17 10:00 EST. Keep: 7943 + 8180 (tree, weights, caches, 119 G), 8867 + 8875 (b03u08's .fit and .ok marks:
+  with them the toolkit takes the node without a new staging batch). Drop: the run folders (all fetched under
+  /home/smarton/fasth3/data/exabox/) with each entry's own undo, then `ttp machines change close <id>`.
+- Local marks left as they are: tt-project/t1516/state/bad.bh-glx-120-b04u08 and bad.bh-glx-120-b05u08 (b05u08 is
+  Quad's to repair; a passing pre-check of ours clears its mark).

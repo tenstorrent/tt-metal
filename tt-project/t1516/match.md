@@ -25,11 +25,11 @@ srv-ex4fl-10-f3r1-2e-s44: fur window 100,330,320,240 against the start picture; 
 /home/smarton/fasth3/data/t1516/match/crop-fur-srv-ex4fl-10-f3r1-2e-s44.jpg
 /home/smarton/fasth3/data/t1516/match/crop-sign-srv-ex4fl-10-f3r1-2e-s44.jpg
 
-## Added by run 6542 (task 1557, 12-10 04:30 EST): sha256 of the decoded frames, checked by hand
+## Added by run 6542 (task 1557, 12-10 04:23 EST): sha256 of the decoded frames, checked by hand
 Node bh-glx-120-b03u08, partition bh_wan_machines. Pre-check: Slurm job 269549 (03:54:51-03:55:06 EST 12-10, COMPLETED).
 Staging batch with both clips: Slurm job 269553 (03:56:19-04:12:47 EST 12-10, COMPLETED, limit 30 min).
 Each .yuv is 376,233,984 bytes = 243 frames of 1344x768 4:2:0. Exabox sums: parts/clips.sha256 of the run (made on the node);
-blx04 sums: `fasth3-cpu sha256sum /home/smarton/fasth3/data/t1422/out/srv/<clip>.yuv` at 04:25 EST 12-10.
+blx04 sums: `fasth3-cpu sha256sum /home/smarton/fasth3/data/t1422/out/srv/<clip>.yuv` at 04:22 EST 12-10.
 | cell | clip | frames | sha256 exabox | sha256 blx04 twin | equal |
 |---|---|---|---|---|---|
 | match-1pass4 | srv-ex4fl-10-f4-eu-s44 (one pass, 4 forwards) | 243 | 01dc79d6e15911a19bac80098672e56e0ca8a3e86263a6c9fe0a5404e94fa988 | 01dc79d6e15911a19bac80098672e56e0ca8a3e86263a6c9fe0a5404e94fa988 | yes |
