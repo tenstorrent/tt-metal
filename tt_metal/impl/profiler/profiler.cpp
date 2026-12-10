@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <string_view>
 
 #include <mutex>
 #include <unordered_map>
@@ -305,14 +306,19 @@ void populateZoneSrcLocations(
     std::unordered_set<std::string>& zone_src_locations) {
     std::ifstream log_file_read(new_log_name);
     std::string line;
-    static const std::string delimiter = "'#pragma message: ";
+    constexpr std::string_view gcc_delimiter = "'#pragma message: ";
+    constexpr std::string_view clang_delimiter = ": warning: ";
+    constexpr std::string_view clang_suffix = " [-W#pragma-messages]";
     while (std::getline(log_file_read, line)) {
+        const bool is_clang_pragma = line.ends_with(clang_suffix);
+        const auto delimiter = is_clang_pragma ? clang_delimiter : gcc_delimiter;
         auto pos = line.find(delimiter);
         if (pos == std::string::npos) {
             continue;
         }
         size_t delimiter_index = pos + delimiter.length();
-        std::string zone_src_location = line.substr(delimiter_index, line.length() - delimiter_index - 1);
+        const size_t suffix_size = is_clang_pragma ? clang_suffix.length() : 1;
+        std::string zone_src_location = line.substr(delimiter_index, line.length() - delimiter_index - suffix_size);
 
         uint16_t hash_16bit = hash16CT(zone_src_location);
 

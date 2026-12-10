@@ -135,9 +135,9 @@ def import_device_profile_log(logPath):
 
     df = pd.read_csv(logPath, skiprows=1, header=0, na_filter=False)
 
-    # Convert trace_id and trace_id_count columns to integers
-    df.iloc[:, 8] = pd.to_numeric(df.iloc[:, 8], errors="coerce").fillna(-1).astype(int)  # trace_id
-    df.iloc[:, 9] = pd.to_numeric(df.iloc[:, 9], errors="coerce").fillna(-1).astype(int)  # trace_id_count
+    # Replace these columns so an inferred string dtype can change to integer.
+    for column in (8, 9):  # trace_id, trace_id_count
+        df.isetitem(column, pd.to_numeric(df.iloc[:, column], errors="coerce").fillna(-1).astype(int))
 
     for row in df.itertuples():
         assert len(row) == 16
