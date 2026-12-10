@@ -35,6 +35,7 @@ from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
 KERNEL = Path(__file__).parent / "kernels" / "gen_reshape_mover.cpp"
 RM_KERNEL = Path(__file__).parent / "kernels" / "gen_reshape_rm_mover.cpp"
+BAND_KERNEL = Path(__file__).parent / "kernels" / "gen_reshape_band_mover.cpp"
 
 
 # ---------------------------------------------------------------------------
@@ -134,6 +135,10 @@ RUN_ENTRY_BYTES = 4  # read-lane run table entry: the run's staging address
 # exponent row has one owner), and 128 such atoms on 110 cores left 18 cores with two atoms setting the kernel's max
 # (bf8 (1,1,2048,24)->(1,1,1024,48)). Per placement class: "bfp8" / "other".
 TILE_UNIT_SPLIT = {"bfp8": True, "other": False}
+# Perf 2 (whole_tile_band): tile_bands, the regime of every TILE copy with no tile padding (W_in, W_out, H_in, H_out all
+# multiples of 32, not block-float). Its permute is unrolled per (unit, parity); a unit of more face-rows than this
+# keeps the image path (kernel code size: the unrolled copies of one unit and its items).
+BAND_MAX_FACE_ROWS = 128
 
 # BB-05: L1 the model leaves to the op on every core.
 L1_OP_BUDGET = 1347776
@@ -193,6 +198,7 @@ def _knobs():
         tuple(sorted(TILE_READ_LANES.items())),
         TILE_READ_GAP_BYTES,
         tuple(sorted(TILE_UNIT_SPLIT.items())),
+        BAND_MAX_FACE_ROWS,
     )
 
 
@@ -899,6 +905,139 @@ def _make_plan(in_shape, out_shape, elem, cores, dram_align, bfp8=False, sharded
 
 
 @dataclass(frozen=True)
+class _BandPlan(_CoreRangesMixin):
+    """tile_bands (Perf 2, whole_tile_band; gen_reshape_band_mover.cpp). Unit = a pair of matching row bands:
+    Bo = 16 * W_in / g output rows <- Bi = 16 * W_out / g input rows (g = gcd(W_in, W_out)), read and written as whole
+    faces, permuted in L1. Both movers of a core take the same units, mover m face parity m. Each core takes
+    floor(units / cores) whole units (in blocks of block_units); the remainder units are items (unit, output
+    half-band, parity) spread over every mover."""
+
+    elem: int
+    src: _Geometry
+    dst: _Geometry
+    face_row_bytes: int
+    bih: int  # input half-bands per unit (Bi / 16)
+    boh: int  # output half-bands per unit (Bo / 16)
+    units: int
+    block_units: int
+    stage_slot_bytes: int  # per mover: block_units unit slots + the item slots
+    image_slot_bytes: int
+    cores: tuple
+    num_cores: int
+    roles: tuple  # per mover: tuple of ((x, y), unit_begin, unit_count, parity, item_begin, item_count)
+    regime: str = "tile_bands"
+    plan_bytes: int = 0
+    src_face_rows_bound: int = 1
+
+    @property
+    def atom_rows(self):  # output rows of a unit
+        return 16 * self.boh
+
+    @property
+    def atoms_total(self):
+        return self.units
+
+    @property
+    def block_atoms(self):
+        return max(1, self.block_units)
+
+    @property
+    def stage_bytes(self):
+        return self.stage_slot_bytes
+
+    @property
+    def image_bytes(self):
+        return self.image_slot_bytes
+
+    @property
+    def l1_bytes_per_core(self):
+        return self.movers * (self.stage_slot_bytes + self.image_slot_bytes)
+
+    @property
+    def out_pages(self):
+        return self.dst.num_pages
+
+
+def _band_plan(in_shape, out_shape, elem, cores, bfp8=False, pad_bits=None):
+    """The tile_bands plan, or None where it cannot apply (each a carve-out, not an allow-list):
+    - block-float tiles (bfloat8_b / bfloat4_b): exponent sections need the image path's requant / exponent copies;
+    - tile padding anywhere (W_in, W_out, H_in or H_out not a multiple of 32): the flat face-row correspondence of a
+      unit breaks across padding rows / columns (pad_value only exists there);
+    - an output row count that is not a whole number of units (16 * W_in / g rows);
+    - a unit of more than BAND_MAX_FACE_ROWS face-rows per parity (unrolled permute: kernel code size);
+    - L1: no block of one unit (plus the item slots) fits the budget."""
+    if bfp8 or pad_bits is not None:
+        return None
+    src, dst = _Geometry.of(in_shape), _Geometry.of(out_shape)
+    if any(v % TILE for v in (src.W, dst.W, src.H, dst.H)):
+        return None
+    g = math.gcd(src.W, dst.W)
+    boh, bih = src.W // g, dst.W // g
+    rows_out = dst.B * dst.H
+    if rows_out % (16 * boh):
+        return None
+    if boh * 16 * dst.Wt > BAND_MAX_FACE_ROWS:
+        return None
+    units = rows_out // (16 * boh)
+    face_bytes = FACE * FACE * elem
+    unit_in, unit_out = bih * src.Wt * face_bytes, boh * dst.Wt * face_bytes
+    max_cores = len(cores) if MAX_CORES is None else min(MAX_CORES, len(cores))
+    per, rem = divmod(units, max_cores)
+    items = rem * 2 * boh
+    num_cores = max_cores if per > 0 else max(1, min(max_cores, -(-items // 2)))
+    slots = 2 * num_cores
+    ip, ir = divmod(items, slots)
+    max_items = ip + (1 if ir else 0)
+    budget = _l1_budget()
+    block_units = per
+    while True:
+        stage = _round_up(block_units * unit_in + max_items * unit_in, CB_ALIGN)
+        image = _round_up(block_units * unit_out + max_items * unit_out, CB_ALIGN)
+        if 2 * (stage + image) <= budget or block_units <= 1:
+            break
+        block_units = max(1, block_units // 2)
+    if 2 * (stage + image) > budget:
+        return None
+    roles = ([], [])
+    item = per * num_cores * 2 * boh
+    for k in range(num_cores):
+        xy = cores[k]
+        for m in range(2):
+            n_items = ip + (1 if 2 * k + m < ir else 0)
+            roles[m].append((xy, k * per, per, m, item, n_items))
+            item += n_items
+    assert item == units * 2 * boh
+    return _BandPlan(
+        elem=elem,
+        src=src,
+        dst=dst,
+        face_row_bytes=FACE * elem,
+        bih=bih,
+        boh=boh,
+        units=units,
+        block_units=block_units,
+        stage_slot_bytes=stage,
+        image_slot_bytes=image,
+        cores=cores,
+        num_cores=num_cores,
+        roles=(tuple(roles[0]), tuple(roles[1])),
+    )
+
+
+def _band_compile_args(plan, cb_stage, cb_image, cb_plan, mover):  # cb_plan, mover: unused
+    return [
+        plan.src.Wt,
+        plan.dst.Wt,
+        plan.bih,
+        plan.boh,
+        plan.face_row_bytes,
+        cb_stage,
+        cb_image,
+        plan.block_units,
+    ]
+
+
+@dataclass(frozen=True)
 class _RmPlan(_CoreRangesMixin):
     """rm_row_gather: page = one logical row; atom = one A-byte chunk of an output page slot
     (align(W_out·e, A) bytes), folded bank-affine on the device (see gen_reshape_rm_mover.cpp)."""
@@ -1137,6 +1276,13 @@ def _plan_for(input_tensor, req, out_mc, cores, pad_bits=None):
         return plan
     bfp_bits = _BFP_MANTISSA_BITS.get(input_tensor.dtype)
     bfp8 = bfp_bits is not None
+    plan = None if bfp8 else _band_plan(in_geom, out_geom, input_tensor.element_size(), cores, bfp8, pad_bits)
+    if plan is not None:
+        if input_tensor.buffer_num_pages() < plan.src.num_pages:
+            raise RuntimeError(
+                f"gen_reshape: input holds {input_tensor.buffer_num_pages()} pages, geometry expects {plan.src.num_pages}"
+            )
+        return plan
     plan = _make_plan(
         in_geom,
         out_geom,
@@ -1244,8 +1390,9 @@ def _build_descriptor(plan, input_tensor, output_tensor):
     out_accessor = ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args()
     common_args = [input_tensor.buffer_address(), output_tensor.buffer_address()]
     row_major = isinstance(plan, _RmPlan)
-    kernel_source = RM_KERNEL if row_major else KERNEL
-    compile_args_fn = _rm_compile_args if row_major else _tile_compile_args
+    band = isinstance(plan, _BandPlan)
+    kernel_source = RM_KERNEL if row_major else (BAND_KERNEL if band else KERNEL)
+    compile_args_fn = _rm_compile_args if row_major else (_band_compile_args if band else _tile_compile_args)
 
     # rm shared read: every mover stages into mover 0's staging CB, which pools all movers' slots.
     shared_read = row_major and plan.shared_read
@@ -1488,6 +1635,8 @@ def describe_plan(
         _, processor = MOVERS[mover]
         noc = MOVER_NOCS[mover]
         for xy, begin, count, *halves in plan.roles[mover]:
+            if isinstance(plan, _BandPlan):  # tile_bands: (parity, item_begin, item_count); units = atoms
+                halves = (halves[0], halves[0] + 1)
             half_lo, half_hi = halves or (0, 2)
             roles.append(
                 {

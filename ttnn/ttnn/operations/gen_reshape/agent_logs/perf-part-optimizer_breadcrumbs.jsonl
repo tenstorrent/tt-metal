@@ -1,0 +1,15 @@
+{"event":"start","details":"whole_tile_band idea; surveying assets","ts":"2026-12-10T13:18:38+01:00"}
+{"event":"start","details":"fast_permute idea: speed up permute_block copies","ts":"2026-12-10T13:18:51+01:00"}
+{"event":"setup","details":"lane_walk: copied op host+kernels into perf_experiments/lane_walk","ts":"2026-12-10T13:21:56+01:00"}
+{"event":"measure","details":"fr8_37: base 2362/2346ns, batch 1052, batch2 934, swp 1215, noc 925, noctrid 1206, hybrid 1004; all bit-exact","ts":"2026-12-10T13:24:05+01:00"}
+{"event":"first_run","details":"wtb split1 copy2 lcm bit-exact 2772 ns","ts":"2026-12-10T13:24:11+01:00"}
+{"event":"correctness","details":"mover_cf (closed-form lanes) passes 22 exact cases incl. f32/i32/u16/L1/height-sharded/pad_value under --dev","ts":"2026-12-10T13:25:59+01:00"}
+{"event":"hang","details":"nocraw_trid variant (raw trid tag + NIU per-trid outstanding poll) hung; dropped - full write barrier measured costless (sb=0 nocraw 713 vs sb=1 716)","ts":"2026-12-10T13:26:45+01:00"}
+{"event":"measure","details":"lcm: base1 10844, base lanes2 7497, cf 5723 ns; gather 3349/3881/2200; ablation no-body 541, no-read 2084 -> walk body ~56 cyc/face-row; trying register lanes + closed-form source at opens (cf2)","ts":"2026-12-10T13:31:35+01:00"}
+{"event":"e2e","details":"lcm real-op A/B via plugin kernel swap: base 10916 ns (permute 2420) -> cand 9273 ns (permute 687); BENCH_OK both","ts":"2026-12-10T13:33:04+01:00"}
+{"event":"complete","details":"WIN. e2e: lcm 10916->9273, q370 8184->7113, q349 2846->2517, rt_64x1024 9713->8621; golden+regression 65/65 pass with cand mover+rm kernels. Replacement in perf_experiments/fast_permute/permute_block_replacement.hpp","ts":"2026-12-10T13:37:54+01:00"}
+{"event":"results","details":"lcm: op 10825; s1 copy0 4884, c1 2730, c2 2772, c3(noc) 2934, c4(rolled) 3460z, hybrid n8 2636 n16 2557; s0c2 3522; s2(quarter) c1 2711, c5n6 2733; direct 32B DRAM reads incorrect (64B DRAM align) and 10us","ts":"2026-12-10T13:39:12+01:00"}
+{"event":"measure","details":"cf2 lcm 5086 (gather 1521); guards base1/cf2/base2: q370 8187/8114/8382, q349 2864/2779/3004, rt_64x1024 9730/5093/9687, q364 3909/3902/3892","ts":"2026-12-10T13:39:16+01:00"}
+{"event":"results","details":"split3 (whole units + remainder items) c1 2587, c5 eighths5 2338 (best); hybrid n20 split1 2503; starting domain sweep","ts":"2026-12-10T13:42:43+01:00"}
+{"event":"result","details":"WIN: final kernels/mover_lane_walk.cpp + TILE_READ_LANES interleaved=2: lcm 10844->5084; rt_64x1024 9730->5093; w4x 10685->5285; wx2 11193->5236; w3 16244->7793; lcm_f32 12544->7877; lcm_hs (sharded, base lanes2) 7970->5810; q370/q349/q364 flat. 22 exact correctness cases pass under --dev. Patch: perf_experiments/lane_walk/lane_walk_kernel.patch","ts":"2026-12-10T13:44:11+01:00"}
+{"event":"done","details":"WIN lcm 10825->2335 (split3+hybrid 5/8 NoC). Domain sweep all bit-exact, 3.0-6.3x vs op: w128 3530/10524, inv 2817/11250, bat 2358/10853, w96 3543/16201, lcm_f32 3321/12558, inv128 3054/10821, big 7085/44433","ts":"2026-12-10T13:47:08+01:00"}

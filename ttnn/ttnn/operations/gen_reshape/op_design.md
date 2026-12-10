@@ -357,3 +357,8 @@ Helpers considered and rejected:
   plans above `L1_CHECK_BYTES`. Free L1 is the free block at the allocator base (the lowest allocated L1 address, the
   output already allocated), where the CBs go. Where no block of the `MOVERS_PER_CORE`-mover plan fits, the plan falls
   back to one mover per core (`_fit_movers`; Refinement 12).
+
+## Perf 2 addendum: tile_bands regime
+- `tile_bands` (kernels/gen_reshape_band_mover.cpp) is the regime of every TILE copy with no tile padding: W_in, W_out, H_in, H_out all multiples of 32, not block-float. With g = gcd(W_in, W_out) a unit is the band pair Bo = 16·W_in/g output rows ← Bi = 16·W_out/g input rows, read as whole faces, permuted in L1 with compile-time offsets (5/8 of the face-rows by local NoC reads, the rest by CPU 8-word batches), written as whole faces. Both movers of a core take the same units by face parity; each core takes floor(U/cores) units (blocked to fit L1), and the remainder units are items (unit, output half-band, parity) spread over every mover.
+- Carve-outs (image path keeps them): block-float, any tile padding, an output row count that is not whole units, more than `BAND_MAX_FACE_ROWS` (128) face-rows per (unit, parity), no one-unit block fits L1.
+- Image path (Perf 2): face-row gathers walk closed-form lanes (`kCfWalk`), and the permute copies face-rows by local NoC writes.
