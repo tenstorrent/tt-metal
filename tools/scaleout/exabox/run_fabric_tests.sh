@@ -692,9 +692,8 @@ fi
 # TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS matches the Z-config / full_rank_binding
 # path so slow ethernet handshakes after reset don't trip the default 10s sync.
 NONZ_SEGMENTS=()
-# Without docker each rank runs in tt-run-rank, which needs to be the MPI daemon's own child.
-RANK_WRAPPER=()
-[[ "$DOCKER_IMAGE" == "none" ]] && RANK_WRAPPER=(./build/tools/scaleout/tt-run-rank --)
+# Each rank runs in tt-run-rank (inside the container with docker), so a failed rank stops the others gracefully.
+RANK_WRAPPER=(./build/tools/scaleout/tt-run-rank --)
 for ((i = 0; i < NONZ_NUM_RANKS; i++)); do
     [[ $i -gt 0 ]] && NONZ_SEGMENTS+=(":")
     NONZ_SEGMENTS+=(-np 1)
@@ -1203,6 +1202,7 @@ if [[ "$CONFIG" == "4x8z" || "$CONFIG" == "2x4x4z" || "$CONFIG" == "4x32z" || -n
         ./tools/scaleout/exabox/mpi-docker --image "$DOCKER_IMAGE" \
             --empty-entrypoint \
             --mpi-interface "$MPI_IF" \
+            --mca mpi_ft_enable 1 \
             "${Z_DOCKER_MPI_ARGS[@]}" \
             "${MPI_EXTRA_ARGS[@]}" \
             --bind-to none \
@@ -1251,6 +1251,7 @@ elif [[ "$CONFIG" == "4x8" || "$CONFIG" == "4x8wh" || "$CONFIG" == "4x8express" 
     ./tools/scaleout/exabox/mpi-docker --image "$DOCKER_IMAGE" \
         --empty-entrypoint \
         --mpi-interface "$MPI_IF" \
+        --mca mpi_ft_enable 1 \
         "${MPI_EXTRA_ARGS[@]}" \
         --bind-to none \
         --host "$SINGLE_HOST" \
@@ -1258,7 +1259,7 @@ elif [[ "$CONFIG" == "4x8" || "$CONFIG" == "4x8wh" || "$CONFIG" == "4x8express" 
         -x TT_MESH_ID=0 \
         -x TT_MESH_GRAPH_DESC_PATH="$MESH_GRAPH_DESC_PATH" \
         -x TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS=1000000 \
-        "$TEST_BINARY" \
+        "${RANK_WRAPPER[@]}" "$TEST_BINARY" \
         --test_config "$TEST_CONFIG" "${EXTRA_BINARY_ARGS[@]}" |& tee "$LOG_FILE" | highlight_fabric_test_success
 else
     echo "Running single-mesh $CONFIG across $NONZ_NUM_RANKS hosts: $HOSTS"
@@ -1267,6 +1268,7 @@ else
     ./tools/scaleout/exabox/mpi-docker --image "$DOCKER_IMAGE" \
         --empty-entrypoint \
         --mpi-interface "$MPI_IF" \
+        --mca mpi_ft_enable 1 \
         "${MPI_EXTRA_ARGS[@]}" \
         --bind-to none \
         --host "$HOSTS" \

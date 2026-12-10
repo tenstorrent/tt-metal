@@ -676,7 +676,8 @@ run_cross_host_port_down() {
             "${MPI_EXTRA_ARGS[@]}" \
             --host "$HOSTS" \
             --timeout "$CROSS_HOST_PORT_DOWN_TIMEOUT_S" \
-            ./build/tools/scaleout/run_cluster_validation \
+            --mca mpi_ft_enable 1 \
+            ./build/tools/scaleout/tt-run-rank -- ./build/tools/scaleout/run_cluster_validation \
             "${DESCRIPTOR_ARGS[@]}" \
             --cross-host-port-down
     else
@@ -1221,7 +1222,8 @@ elif [[ "$SKIP_VALIDATION" == false ]]; then
                 "${DOCKER_ARG_FLAGS[@]}" \
                 "${MPI_EXTRA_ARGS[@]}" \
                 --host "$HOSTS" \
-                ./build/tools/scaleout/run_cluster_validation \
+                --mca mpi_ft_enable 1 \
+                ./build/tools/scaleout/tt-run-rank -- ./build/tools/scaleout/run_cluster_validation \
                 "${round_args[@]}"
         else
             # Bare [host] tag on the rank (only the rank knows its hostname); tag_stream
