@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "neighbor_pad_async_device_operation.hpp"
+#include "ttnn/operations/common/hash_without_rows.hpp"
 
 #include <algorithm>
 
@@ -184,18 +185,12 @@ ttsl::hash::hash_t NeighborPadAsyncDeviceOperation::compute_program_hash(
         }
         corner_sticks_per_row = std::min(args.pad2_left + args.pad2_right, num_sticks_per_halo_dim);
     }
-    const auto& layout = input.tensor_spec().tensor_layout();
     return tt::tt_metal::operation::hash_operation<NeighborPadAsyncDeviceOperation>(
         args,
-        shape.rank(),
-        shape[-1],
         outer_dim_size,
         corner_sticks_per_row,
         tensor_args.preallocated_output.has_value(),
-        layout.get_data_type(),
-        layout.get_page_config(),
-        layout.get_memory_config(),
-        layout.get_alignment());
+        ttnn::operations::common::hash_spec_row_width(input));
 }
 
 }  // namespace ttnn::experimental::prim
