@@ -33,12 +33,6 @@ constexpr std::uint32_t SIGMOID_MACRO_MAD_DELAY = 0;
 constexpr std::uint32_t SIGMOID_MACRO_EXP_TEMPLATE = 4;
 constexpr std::uint32_t SIGMOID_MACRO_MAD_TEMPLATE = 5;
 constexpr std::uint32_t SIGMOID_MACRO_VB_IS_VD = 0x80;
-// Group of 4 macros: the last MAD slot fires in cycle 4 + MAD delay, so the first thread SFPADD waits that many slots.
-constexpr int SIGMOID_MACRO_PAD = 1 + SIGMOID_MACRO_MAD_DELAY;
-// The 4 - N NOPs of a 1 to 3 pair group (no PAD) are right only for these delays.
-static_assert(
-    SIGMOID_MACRO_EXP_DELAY == 2 && SIGMOID_MACRO_MAD_DELAY == 0,
-    "the NOP count of _calculate_sigmoid_group_ assumes these delays");
 #endif
 
 // Runs one pipeline stage: f(j) issues the stage op of row pair j, j = 0..N-1, unrolled in the instruction stream.
@@ -50,14 +44,11 @@ inline void _for_each_pair_(F f) {
     }
 }
 
-// Stage-ordered group of N row-pairs. With DISABLE_SFPLOADMACRO the ops are those of _calculate_silu_group_ (negate
-// with SFPMOV); with SFPLOADMACRO the macro negates with SFPMAD instead. Pair j uses LREG(j) and LREG(4+j) with
-// SFPLOADMACRO, LREG(2j) and LREG(2j+1) without.
-template <int N>
-inline void _calculate_sigmoid_group_() {
-    static_assert(N >= 1 && N <= 4, "group size limited by LREG file (2 regs per pair)");
 #ifndef DISABLE_SFPLOADMACRO
-    // Pair j: the macro leaves exp(-x) in LREG(j); the sum goes to LREG(4+j), the result back to LREG(j).
+// Issues the N sequence-0 SFPLOADMACROs of a group: pair j loads its x into LREG(j), the macro leaves exp(-x) there.
+// Shared by the sigmoid and silu macro groups.
+template <int N>
+inline void _issue_sigmoid_macros_() {
     _for_each_pair_<N>([&](int j) {
         TT_SFPLOADMACRO(
             SIGMOID_MACRO_SEQ_ID,
@@ -68,10 +59,27 @@ inline void _calculate_sigmoid_group_() {
             (j * ckernel::math::SFP_ROWS) >> 1,
             0 /*lreg_ind_hi*/);
     });
-    // No thread op on the sub-unit of a firing macro slot (MAD slots fire in cycles 1..N, EXP slots in 3..N+2); the NOPs
-    // hold SFPADD j until after the last MAD slot and after EXP j (cycle j+3).
+}
+#endif
+
+// Stage-ordered group of N row-pairs. With DISABLE_SFPLOADMACRO the ops are those of _calculate_silu_group_ (negate
+// with SFPMOV); with SFPLOADMACRO the macro negates with SFPMAD instead. Pair j uses LREG(j) and LREG(4+j) with
+// SFPLOADMACRO, LREG(2j) and LREG(2j+1) without.
+template <int N>
+inline void _calculate_sigmoid_group_() {
+    static_assert(N >= 1 && N <= 4, "group size limited by LREG file (2 regs per pair)");
+#ifndef DISABLE_SFPLOADMACRO
+    // Pair j: the macro leaves exp(-x) in LREG(j); the sum goes to LREG(4+j), the result back to LREG(j).
+    _issue_sigmoid_macros_<N>();
+    // No thread op on the sub-unit of a firing macro slot (MAD slots fire in cycles 1..N, EXP slots in 3..N+2). The
+    // NOPs hold SFPADD j until after the last MAD slot (cycle N + MAD delay) and after EXP j (cycle j + 1 + EXP delay):
+    // they fill cycles N .. max(N + MAD delay, 1 + EXP delay), which is 3, 2, 1, 1 NOPs for N = 1..4.
+    constexpr int nop_end = (N + SIGMOID_MACRO_MAD_DELAY > 1 + SIGMOID_MACRO_EXP_DELAY ? N + SIGMOID_MACRO_MAD_DELAY
+                                                                                       : 1 + SIGMOID_MACRO_EXP_DELAY) +
+                            1;
+    static_assert(nop_end - N == (N == 4 ? 1 : 4 - N), "the NOP count follows the schedule: 3, 2, 1, 1 for N = 1..4");
 #pragma GCC unroll 4
-    for (int j = N; j < 4 + (N == 4 ? SIGMOID_MACRO_PAD : 0); j++) {
+    for (int j = N; j < nop_end; j++) {
         TTI_SFPNOP(0, 0, 0);
     }
     _for_each_pair_<N>([&](int j) {

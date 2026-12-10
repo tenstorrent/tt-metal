@@ -18,20 +18,12 @@ namespace sfpu {
 #ifndef DISABLE_SFPLOADMACRO
 // Four silu row pairs. Pair j: one SFPLOADMACRO leaves exp(-x) in LREG(j) (the sigmoid sequence of
 // ckernel_sfpu_sigmoid.h), LREG(4+j) holds x from a plain reload, then ADD, RECIP, MUL, STORE.
-// Only full groups of four use it; a tail of 1 to 3 pairs runs _calculate_silu_group_ (a 1-pair silu macro tail hung on
-// the emulator; 2 and 3 pairs untested).
+// Only full groups of four use it; a tail of 1 to 3 pairs runs _calculate_silu_group_. The boundary rests on one
+// observation: a 1-pair silu macro tail hung on the emulator (tt-metal#68884); 2 and 3 pairs were not tried on their
+// own.
 inline void _calculate_silu_macro_group_() {
     constexpr int N = 4;
-    _for_each_pair_<N>([&](int j) {
-        TT_SFPLOADMACRO(
-            SIGMOID_MACRO_SEQ_ID,
-            j,
-            p_sfpu::sfpmem::DEFAULT,
-            ADDR_MOD_7,
-            0 /*done*/,
-            (j * ckernel::math::SFP_ROWS) >> 1,
-            0 /*lreg_ind_hi*/);
-    });
+    _issue_sigmoid_macros_<N>();
     _for_each_pair_<N>([&](int j) {
         TT_SFPLOAD(p_sfpu::LREG4 + j, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /*done*/, j * ckernel::math::SFP_ROWS);
     });
