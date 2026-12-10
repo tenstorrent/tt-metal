@@ -74,11 +74,25 @@ PCC is against `reference/torch_pi07.py` with the same weights (real Gemma3-4B, 
 
 | | 1 chip | 1×8 mesh | 16-chip socket pipeline |
 |---|---|---|---|
-| Full forward | 180.3 ms | 64.5 ms | 46.8 ms |
-| Actions PCC vs reference | 0.99952 | 0.99949 | 0.99923 (new noise 0.99934) |
+| Full forward | 180.3 ms | 64.5 ms | 49.3 ms |
+| Actions PCC vs reference | 0.99952 | 0.99949 | 0.99952 (new noise 0.99962) |
 
-With 3 subgoal images (`PI07_SUBGOALS=3`, 1,856 prefix tokens; the subgoals are encoded in row 0's padding vision
-slots): 16-chip **59.7 ms** (row 0 40.0, denoise 19.7), throughput 40.4 ms, actions PCC 0.99917 (new noise 0.99929).
+The 16-chip column was 46.8 ms / 0.99923 until 2026-12-10: its vision tower had silently run π0.5's SigLIP settings
+(bf8 activations, approximate GELU; see post_mortem.md). With π0.7's settings it matches the 1-chip PCC.
+
+Full variant on 16 chips (`test_pcc_pi07_pipeline16.py`, traced):
+
+| Configuration | Knobs | Prefix tokens | e2e | Row 0 | Denoise | Throughput | Actions PCC (new noise) |
+|---|---|---|---|---|---|---|---|
+| 4 cameras | — | 1,088 | 49.3 ms | 32.0 | 17.3 | 32.4 | 0.99952 (0.99962) |
+| + 3 subgoal images | `PI07_SUBGOALS=3` | 1,856 | 62.2 ms | 42.5 | 19.7 | 42.9 | 0.99952 (0.99960) |
+| 4 cameras × 6 MEM history frames | `PI07_HISTORY=6` | 1,088 | 88.8 ms | 71.5 | 17.3 | 73.4 | 0.99949 (0.99958) |
+| **× 6 history frames + 3 subgoals** | `PI07_HISTORY=6 PI07_SUBGOALS=3` | 1,856 | **101.7 ms** | 82.0 | 19.7 | 83.9 | **0.99952 (0.99960)** |
+
+Paper (π0.7, one H100): 38 ms minimal, 127 ms with history and subgoals. With history, each camera's 6 frames are split
+over a chip pair of row 0 (`tt/mem_vision.py`: temporal attention as stock SDPA + one merge kernel, `tt/mem_merge.py`;
+the older half's K/V go to the newer half over 2 fabric links at the 6 temporal layers), and the subgoal views are
+encoded apart and cached (`TtPi07.encode_subgoals`, run when they change; π0.7 refreshes them every ~4 s).
 
 On a mesh the language-model prefix is **sequence parallel**: every chip holds the full Gemma3-4B weights and 160 of
 the prompt rows, and the only per-layer collective is the K/V all-gather the expert needs anyway (62.1 -> 29.2 ms vs
@@ -100,10 +114,10 @@ tensor parallel; details in `post_mortem.md`).
 
 | Stage | Time | How it runs |
 |---|---|---|
-| Row 0: vision + prefix + K/V send | 29.5 ms | as above on the 1×8 row, with the residual stream width-sharded and each post norm + add + pre norm one kernel (`tt/fused_res_norm.py`), plus the MLP's gate \| up + GELU as one kernel streaming both weights (`tt/fused_pmlp.py`), its first weight pair prefetched by the attention kernel, and the down matmul split over K on the whole grid (`tt/fused_sp_down.py`); per-layer bf8 K/V socket sends over 2 fabric links (4 tiles per packet) |
+| Row 0: vision + prefix + K/V send | 32.0 ms | as above on the 1×8 row, with the residual stream width-sharded and each post norm + add + pre norm one kernel (`tt/fused_res_norm.py`), plus the MLP's gate \| up + GELU as one kernel streaming both weights (`tt/fused_pmlp.py`), its first weight pair prefetched by the attention kernel, and the down matmul split over K on the whole grid (`tt/fused_sp_down.py`); per-layer bf8 K/V socket sends over 2 fabric links (4 tiles per packet) |
 | Row 1: 5 denoise steps | ≈17.3 ms (end to end minus row 0) | 34 expert layers split (2,3,5,5,5,5,5,4; stage 0 light so step 0 starts after fewer K/V receives) over 8 chips, hidden state hops chip to chip, velocity wraps back to chip 0 (≈ 4.0 ms/step); up\|gate matmul + geglu is one kernel on per-core L1 weight shards, which also prefetches the down weights for a split-K down kernel and part of the next layer's qkv weights (the norm after it reads the rest); qkv + q/k norm + RoPE is one kernel; each stage's first norm (and the sharded copy of the received hidden state) is one kernel; K/V in bf8 |
-| End to end | 46.8 ms | |
-| Throughput mode (`Pi07Pipeline16.stream`) | 29.9 ms per inference (33.4/s) | row 0 runs inference N+1 while row 1 denoises N; printed by the 16-chip test |
+| End to end | 49.3 ms | |
+| Throughput mode (`Pi07Pipeline16.stream`) | 32.4 ms per inference (30.9/s) | row 0 runs inference N+1 while row 1 denoises N; printed by the 16-chip test |
 
 **Reading it:** the denoise step is a 34-layer chain whatever the chip count, and its ops are kernel-bound at 64 rows, so
 moving the expert to its own row gives ~8.9 ms over the 1×8 mesh today. The 16-chip layout pays off for throughput:

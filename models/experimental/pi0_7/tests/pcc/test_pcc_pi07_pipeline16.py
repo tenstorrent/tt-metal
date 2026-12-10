@@ -9,6 +9,8 @@ The chips are picked like pi0.5's 16-chip pipeline (cached in ~/.cache/tt-metal/
 do not set TT_VISIBLE_DEVICES.
 
 PI07_SUBGOALS=3 adds 3 subgoal images after the 4 cameras (prefix 1,088 -> 1,856 tokens).
+PI07_HISTORY=6 gives each camera 6 MEM frames (1 s apart, the example image last), split over a chip pair of row 0;
+the reference then runs full_variant's MEM encoder for the cameras.
 """
 import os
 import statistics
@@ -29,6 +31,7 @@ from models.experimental.pi0_7.tt.pipeline_16 import Pi07Pipeline16
 
 CKPT = os.environ.get("HF_MODEL", "/home/user/hf_models/gemma-3-4b-it")
 NSG = int(os.environ.get("PI07_SUBGOALS", "0"))
+HIST = int(os.environ.get("PI07_HISTORY", "1"))
 
 
 def pcc(a, b):
@@ -45,6 +48,22 @@ def test_pi07_pipeline16():
     if NSG:  # subgoal views from their own generator, so the camera images stay the same
         sg = torch.rand(1, NSG, *images.shape[2:], generator=torch.Generator().manual_seed(2)) * 2 - 1
         images = torch.cat([images, sg], 1)
+    if HIST > 1:  # camera-major frames, oldest first; the example image is each camera's newest frame
+        cams = images[:, :4]
+        old = torch.rand(1, 4, HIST - 1, *cams.shape[2:], generator=torch.Generator().manual_seed(3)) * 2 - 1
+        frames = torch.cat([old, cams[:, :, None]], 2)  # [1, 4, K, 3, H, W]
+        from models.experimental.pi0_7.full_variant.torch_pi07_full import Pi07FullConfig, Pi07FullReference
+
+        vis = Pi07FullReference(
+            Pi07FullConfig(), {k: v for k, v in weights.items() if k.startswith(("vision.", "proj."))}
+        )
+        stock = ref.embed_images
+
+        def embed_images(imgs):  # cameras through MEM (the frames above), subgoal views through the stock tower
+            cam = vis.project_vision(vis.encode_frames(frames[0])).reshape(1, -1, cfg.width)
+            return torch.cat([cam, stock(imgs[:, 4:])], 1) if imgs.shape[1] > 4 else cam
+
+        ref.embed_images = embed_images
     noise2 = torch.randn(noise.shape, generator=torch.Generator().manual_seed(1))
     with torch.no_grad():
         want = ref.sample_actions(images, tokens, mask, state, noise, num_subgoals=NSG)[0]
@@ -59,8 +78,11 @@ def test_pi07_pipeline16():
             l1_mlp=os.environ.get("PI07_L1_MLP", "1") == "1",
             l1_kv=os.environ.get("PI07_L1_KV", "1") == "1",
             num_subgoals=NSG,
+            history=HIST,
         )
         print(f"\npipeline init {time.time() - t0:.0f}s, stages {pipe.bounds}")
+        if HIST > 1:  # the TT inputs: every camera frame (camera-major), then the subgoal views
+            images = torch.cat([frames.flatten(1, 2), images[:, 4:]], 1)
         pipe.set_inputs(images, tokens, mask, state, noise)
         eager = pipe.build()
         res = {"eager actions": pcc(eager, want)}

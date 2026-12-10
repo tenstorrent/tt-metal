@@ -23,13 +23,22 @@ CONST_DIM, MARKER_DIM = 95, 82
 
 
 class TtMemVision:
-    def __init__(self, tower, cfg, num_frames, device, batch=2):
+    """K-frame window, oldest first. One chip: every frame local (pairs=None). Frame split over chip pairs
+    (pairs = [(sender socket, receiver socket)] per pair, device 2c / 2c+1 of a 1 x 2n mesh): each chip runs K/2
+    frames as window positions K/2..K-1 (even chip: frames 0..K/2-1, odd chip: frames K/2..K-1, by its time
+    embedding); at the temporal layers the even chip sends its K/V to the odd one, which merges them as positions
+    0..K/2-1. The even chip's own received slots are zeros and masked off, so every chip runs the same program."""
+
+    def __init__(self, tower, cfg, num_frames, device, batch=2, pairs=None, kv_bf8=None):
         from models.experimental.pi0_7.full_variant.torch_pi07_full import temporal_embedding
 
-        self.tower, self.cfg, self.K, self.device, self.B = tower, cfg, num_frames, device, batch
+        self.tower, self.cfg, self.K, self.device, self.pairs = tower, cfg, num_frames, device, pairs
         K = num_frames
-        assert K % batch == 0
-        self.chunks = [(a, a + batch) for a in range(0, K, batch)]
+        self.L = K // 2 if pairs else K  # local frames per chip
+        self.T0 = K - self.L
+        self.B = batch  # frames per tower batch: the SigLIP block's buffers clash with L1 at batch 3
+        self._chunks0 = [(a, min(a + batch, self.L)) for a in range(0, self.L, batch)]  # local frame ranges
+        self.chunks = list(self._chunks0)
         self.temporal = set(cfg.temporal_layers) if K > 1 else set()
         self.drop = cfg.drop_layer
         at = tower.blocks[0].attention
@@ -38,41 +47,74 @@ class TtMemVision:
         W = cfg.vision_width
         P = (cfg.image_size // cfg.patch_size) ** 2
         self.P, self.W = P, W
-        tl = lambda t, dt=ttnn.bfloat16, mc=ttnn.DRAM_MEMORY_CONFIG: ttnn.from_torch(
-            t, dt, layout=ttnn.TILE_LAYOUT, device=device, memory_config=mc
+        self.ndev = device.get_num_devices() if hasattr(device, "get_num_devices") else 1
+        assert not pairs or self.ndev == 2 * len(pairs)
+        rep = lambda t, dt=ttnn.bfloat16: ttnn.from_torch(  # noqa: E731
+            t, dt, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
         )
-        # e(t) per chunk, broadcast over the patches: [B, 1, P, W] rows of frame b hold e(t_b)
+        # per device, stacked on dim 0 (pair mode) or one copy (one chip)
+        self.per_dev = lambda ts: (  # noqa: E731
+            ttnn.from_torch(
+                torch.cat(ts),
+                ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=device,
+                mesh_mapper=ttnn.ShardTensorToMesh(device, dim=0),
+            )
+            if self.ndev > 1
+            else ttnn.from_torch(ts[0], ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+        )
+        # e(t) per local chunk, broadcast over the patches: rows of local frame b hold e(t_b) for this chip's frames
         times = -cfg.history_stride_s * torch.arange(K - 1, -1, -1, dtype=torch.float32)
         e = temporal_embedding(times, W, cfg.time_min_period, cfg.time_max_period)
-        self.E = [
-            tl(e[a:b, None, None, :].expand(b - a, 1, P, W).reshape(1, 1, (b - a) * P, W)) for a, b in self.chunks
-        ]
+
+        def e_rows(f0, a, b):  # frames f0 + a .. f0 + b - 1
+            return e[f0 + a : f0 + b, None, None, :].expand(b - a, 1, P, W).reshape(1, 1, (b - a) * P, W)
+
+        firsts = [0 if d % 2 == 0 else self.L for d in range(self.ndev)] if pairs else [0]
+        self.E = [self.per_dev([e_rows(f, a, b) for f in firsts]) for a, b in self.chunks]
         # marker + pad keys / values, shared by every frame and head
         kx = torch.zeros(1, self.H, 32, self.dp)
         vx = torch.zeros(1, self.H, 32, self.dp)
         kx[..., 0, CONST_DIM] = KXV
         kx[..., 1:, CONST_DIM] = -30000.0
         vx[..., 0, MARKER_DIM] = 1
-        self.kx = tl(kx.expand(batch, -1, -1, -1).contiguous())
-        self.vx = tl(vx.expand(batch, -1, -1, -1).contiguous())
+        self.kx = {n: rep(kx.expand(n, -1, -1, -1).contiguous()) for n in {b - a for a, b in self.chunks}}
+        self.vx = {n: rep(vx.expand(n, -1, -1, -1).contiguous()) for n in {b - a for a, b in self.chunks}}
         self.mu = float(torch.tensor(self.scale, dtype=torch.float32) * KXV)
         # temporal layers: q bias 1 in the constant dim of every head
         self.bqkv = {}
         for i in self.temporal:
             at_i = tower.blocks[i].attention
-            bias = ttnn.to_torch(at_i.bqkv).float().contiguous()
+            bq = ttnn.get_device_tensors(at_i.bqkv)[0] if self.ndev > 1 else at_i.bqkv
+            bias = ttnn.to_torch(bq).float().contiguous()
             bias.view(*bias.shape[:-1], 3, self.H, self.dp)[..., 0, :, CONST_DIM] = 1.0
-            self.bqkv[i] = ttnn.from_torch(bias, at_i.bqkv.dtype, layout=ttnn.TILE_LAYOUT, device=device)
+            self.bqkv[i] = rep(bias, at_i.bqkv.dtype)
+        # pair mode: the earlier half's K/V arrive here (zeros, and masked off, on the even chips)
+        # the K/V the merge reads (and the pairs send): bf8 halves the chip-to-chip bytes (2 fabric links: 17 GB/s)
+        self.kv_dt = ttnn.bfloat8_b if (bool(pairs) if kv_bf8 is None else kv_bf8) else ttnn.bfloat16
+        if pairs:
+            zs = [torch.zeros(b - a, self.H, P, self.dp) for a, b in self.chunks]
+            self.kr, self.vr = [rep(z, self.kv_dt) for z in zs], [rep(z, self.kv_dt) for z in zs]
+        self.valid = None
         self.set_frame_valid(torch.ones(K, dtype=torch.bool))
 
     def set_frame_valid(self, frame_valid):
         """frame_valid [K] bool (frame K-1 must be valid): tile j of the validity tensor is all 1.0 or 0.0."""
-        v = torch.tensor([1.0 if bool(x) else 0.0 for x in frame_valid])
-        v = v[:, None, None].expand(-1, 32, 32).permute(1, 0, 2).reshape(1, 1, 32, 32 * self.K)
-        if getattr(self, "valid", None) is None:
-            self.valid = ttnn.from_torch(v, ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device)
+        fv = [1.0 if bool(x) else 0.0 for x in frame_valid]
+        tiles = lambda v: torch.tensor(v)[:, None, None].expand(-1, 32, 32).permute(1, 0, 2).reshape(1, 1, 32, -1)
+        if self.pairs:  # window positions: even chip [nothing | its frames], odd chip [even's frames | its frames]
+            L = self.L
+            per = [tiles([0.0] * L + fv[:L]) if d % 2 == 0 else tiles(fv) for d in range(self.ndev)]
+        else:
+            per = [tiles(fv)]
+        if self.valid is None:
+            self.valid = self.per_dev(per)
         else:  # in place, so a captured trace sees the new mask
-            ttnn.copy_host_to_device_tensor(ttnn.from_torch(v, ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), self.valid)
+            src = torch.cat(per)
+            mapper = ttnn.ShardTensorToMesh(self.device, dim=0) if self.ndev > 1 else None
+            t = ttnn.from_torch(src, ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper, device=None)
+            ttnn.copy_host_to_device_tensor(t, self.valid)
 
     # ------------------------------------------------------------------ pieces
     def _embed(self, px):
@@ -115,8 +157,9 @@ class TtMemVision:
 
     def _sdpa(self, blk, q, k, v):
         at = blk.attention
-        k2 = ttnn.concat([k, self.kx], dim=2)
-        v2 = ttnn.concat([v, self.vx], dim=2)
+        n = int(k.shape[0])
+        k2 = ttnn.concat([k, self.kx[n]], dim=2)
+        v2 = ttnn.concat([v, self.vx[n]], dim=2)
         pcfg = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=at.grid_size,
             q_chunk_size=256,
@@ -170,9 +213,30 @@ class TtMemVision:
             qs.append(q)
             ks.append(k)
             vs.append(v)
-            os_.append(self._sdpa(blk, q, k, v))
-        mem_merge(qs, ks, vs, os_, self.valid, num_frames=self.K, scale=self.scale, mu=self.mu, marker_dim=MARKER_DIM)
-        for t in qs + ks + vs:
+        if self.kv_dt != ttnn.bfloat16:
+            km = [ttnn.typecast(k, self.kv_dt, memory_config=ttnn.DRAM_MEMORY_CONFIG) for k in ks]
+            vm = [ttnn.typecast(v, self.kv_dt, memory_config=ttnn.DRAM_MEMORY_CONFIG) for v in vs]
+        else:
+            km, vm = ks, vs
+        if self.pairs:  # even chip -> odd chip: its frames' K/V, while both run the local SDPA
+            for snd, _ in self.pairs:
+                for c in range(len(self.chunks)):
+                    ttnn.experimental.send_direct_async(km[c], snd)
+                    ttnn.experimental.send_direct_async(vm[c], snd)
+        for c in range(len(self.chunks)):
+            os_.append(self._sdpa(blk, qs[c], ks[c], vs[c]))
+        if self.pairs:
+            for _, rcv in self.pairs:
+                for c in range(len(self.chunks)):
+                    ttnn.experimental.recv_direct_async(self.kr[c], rcv)
+                    ttnn.experimental.recv_direct_async(self.vr[c], rcv)
+        frames = lambda xs: [(x, b) for x, (a, e) in zip(xs, self.chunks) for b in range(e - a)]  # noqa: E731
+        kv = [(k, v, b) for (k, b), (v, _) in zip(frames(km), frames(vm))]
+        if self.pairs:
+            kv = [(k, v, b) for (k, b), (v, _) in zip(frames(self.kr), frames(self.vr))] + kv
+        qo = [(q, o, b) for (q, b), (o, _) in zip(frames(qs), frames(os_))]
+        mem_merge(kv, qo, self.valid, scale=self.scale, mu=self.mu, marker_dim=MARKER_DIM)
+        for t in qs + ks + vs + (km + vm if km is not ks else []):
             ttnn.deallocate(t)
         for c, (a, b) in enumerate(self.chunks):
             mh, _, _, mi = self._mcs(b - a)
@@ -184,7 +248,8 @@ class TtMemVision:
 
     # ------------------------------------------------------------------ forward
     def forward(self, px, upto=None):
-        """px: [K, P, 608] host-unfolded patches on device (TtPi07._pixels). -> [1, P, W] features of frame K-1.
+        """px: [L, P, 608] host-unfolded patches of the local frames on device (TtPi07._pixels).
+        -> [1, P, W] features of the newest local frame (frame K-1 on one chip / on the odd chip of a pair).
         upto=i: return the hidden states after layer i as a list of per-chunk tensors (tests)."""
         tw = self.tower
         zs = []
@@ -198,15 +263,15 @@ class TtMemVision:
                 zs = [self._block(blk, z, b - a) for z, (a, b) in zip(zs, self.chunks)]
             if i == upto:
                 return zs
-            if i == self.drop and len(self.chunks) * self.B > 1:  # MEM-DROP: keep frame K-1 only
+            if i == self.drop and self.L > 1:  # MEM-DROP: keep the newest local frame only
                 last = ttnn.sharded_to_interleaved(zs[-1], memory_config=ttnn.L1_MEMORY_CONFIG)
                 n = int(last.shape[-2])
                 last = ttnn.slice(last, (0, 0, n - self.P, 0), (1, 1, n, self.W))
                 for z in zs:
                     ttnn.deallocate(z)
                 zs = [ttnn.to_memory_config(last, self._mcs(1)[0])]
-                self.chunks = [(self.K - 1, self.K)]
-        self.chunks = [(a, a + self.B) for a in range(0, self.K, self.B)]
+                self.chunks = [(self.L - 1, self.L)]
+        self.chunks = list(self._chunks0)
         h = ttnn.sharded_to_interleaved(zs[0], memory_config=ttnn.L1_MEMORY_CONFIG)
         h = ttnn.reshape(h, (1, self.P, self.W))
         return ttnn.layer_norm(

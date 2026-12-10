@@ -52,12 +52,15 @@ def _pair(src_mesh, src_coord, dst_mesh, cores):
 
 
 class Pi07Pipeline16:
-    def __init__(self, handles, cfg, weights, num_cams=4, splits=SPLITS, l1_mlp=True, l1_kv=True, num_subgoals=0):
+    def __init__(
+        self, handles, cfg, weights, num_cams=4, splits=SPLITS, l1_mlp=True, l1_kv=True, num_subgoals=0, history=1
+    ):
         assert sum(splits) == cfg.depth and len(splits) == len(handles.denoise_per_chip)
         self.cfg, self.num_cams = cfg, num_cams
         self.pmesh, self.dmeshes = handles.prefill_submesh, handles.denoise_per_chip
         sg = dict(num_cams=num_cams, num_subgoals=num_subgoals)  # images: cameras, then subgoal views
-        self.prefix = TtPi07(self.pmesh, cfg, weights, **sg, expert_layers=[])
+        # history > 1: MEM frames, each camera's split over a chip pair of row 0 (subgoals then encoded apart, cached)
+        self.prefix = TtPi07(self.pmesh, cfg, weights, **sg, expert_layers=[], history=history)
         self.bounds, lo = [], 0
         for n in splits:
             self.bounds.append((lo, lo + n))
@@ -90,11 +93,15 @@ class Pi07Pipeline16:
             self.x_t = ttnn.from_torch(
                 x0, ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.dmeshes[0], memory_config=ttnn.L1_MEMORY_CONFIG
             )
+            if "sg_pixels" in self.inp:
+                self.prefix.encode_subgoals(self.inp["sg_pixels"])
             return
         # masks and RoPE tables are baked per prompt padding: a different token mask needs a new pipeline
         new = self.prefix.prepare_inputs(images, tokens, token_mask, state, noise)
         for k in ("pixels", "tokens", "state"):
             ttnn.copy(new[k], self.inp[k])
+        if "sg_pixels" in new:  # MEM layout: the subgoal tokens are cached; re-encode (eager, outside the traces)
+            self.prefix.encode_subgoals(new["sg_pixels"])
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(x0, ttnn.float32, layout=ttnn.TILE_LAYOUT), self.x_t)
 
     def _prefix_inputs(self, images, tokens, state):
@@ -104,7 +111,8 @@ class Pi07Pipeline16:
         in throughput mode)."""
         p, m = self.prefix, self.pmesh
         rep = ttnn.ReplicateTensorToMesh(m)
-        px = p._pixels(images[0].float(), host=True)
+        cams = images[0][: p.num_cams * p.history] if p.history > 1 else images[0]  # MEM: subgoals are cached
+        px = p._pixels(cams.float(), host=True)
         if self._px_staging is None:
             self._px_staging = ttnn.allocate_tensor_on_device(px.spec, m)
         ttnn.copy_host_to_device_tensor(px, self._px_staging)

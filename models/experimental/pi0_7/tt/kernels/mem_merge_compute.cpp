@@ -6,7 +6,7 @@
 //   w_j = valid_j * exp(scale * q_t . k_j - mu + ln m)      for the earlier frames j < t
 //   out = (o + sum_j w_j v_j) / (1 - m + sum_j w_j)
 // which is the joint softmax over the frame's keys and the same patch's earlier frames (MEM-ATTN), exactly.
-// Compile-time args: K, Dt, scale bits, -mu bits. Runtime args: n_units.
+// Compile-time args: K, Dt, scale bits, -mu bits, T0 (first frame written). Runtime args: n_units.
 #include <cstdint>
 
 #include "api/compute/compute_kernel_api.h"
@@ -40,6 +40,7 @@ void kernel_main() {
     constexpr uint32_t Dt = get_compile_time_arg_val(1);
     constexpr uint32_t scale_bits = get_compile_time_arg_val(2);
     constexpr uint32_t negmu_bits = get_compile_time_arg_val(3);
+    constexpr uint32_t T0 = get_compile_time_arg_val(4);
     constexpr uint32_t ONE = 0x3f800000u, MINUS_ONE = 0xbf800000u;
     compute_kernel_hw_startup(cb_q, cb_k, cb_out);
     const uint32_t n_units = get_arg_val<uint32_t>(0);
@@ -50,7 +51,7 @@ void kernel_main() {
     for (uint32_t u = 0; u < n_units; ++u) {
         cb_wait_front(cb_k, K * Dt);
         cb_wait_front(cb_v, K * Dt);
-        for (uint32_t t = 0; t < K; ++t) {
+        for (uint32_t t = T0; t < K; ++t) {
             cb_wait_front(cb_q, Dt);
             cb_wait_front(cb_o, Dt);
 

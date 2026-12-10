@@ -68,9 +68,11 @@ def test_mem_merge_kernel(device):
         want[t] = (aa[..., :P] @ v[t] + (aa[..., P:, None] * v.permute(1, 2, 0, 3)).sum(-2))[..., :d]
     T = lambda x: ttnn.from_torch(x.bfloat16(), ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)  # noqa
     ch = lambda x: [T(x[c * B : (c + 1) * B]) for c in range(K // B)]  # noqa
-    os_ = ch(o)
+    qs, ks, vs, os_ = ch(q), ch(k), ch(v), ch(o)
     vt = valid[:, None, None].expand(-1, 32, 32).permute(1, 0, 2).reshape(1, 1, 32, 32 * K)
-    mem_merge(ch(q), ch(k), ch(v), os_, T(vt), num_frames=K, scale=scale, mu=mu, marker_dim=82)
+    kv = [(ks[t // B], vs[t // B], t % B) for t in range(K)]
+    qo = [(qs[t // B], os_[t // B], t % B) for t in range(K)]
+    mem_merge(kv, qo, T(vt), scale=scale, mu=mu, marker_dim=82)
     got = torch.cat([ttnn.to_torch(x).float() for x in os_])[..., :d]
     p = [pcc(got[t], want[t]) for t in range(K)]
     print(f"\nmerge kernel PCC per frame {[round(x, 6) for x in p]}")

@@ -2,29 +2,30 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // MEM temporal merge: reader. A core runs (head, tile row) units; per unit it pushes every frame's k and v tiles
-// (K * Dt each), then per frame t its q and SDPA-output tiles (Dt each). Frame t lives in chunk t / B, batch t % B.
-// Compile-time args: K, B, H, Rt (tile rows per head), Dt (tiles per head row), mcol (marker column in tile Dt-1),
-//   then the TensorAccessor args (all head tensors share one interleaved layout).
-// Runtime args: valid_addr, n_units, then NC addresses each of q, k, v, o (NC = K / B), then per unit (h, r).
+// (K * Dt each), then per output frame t >= T0 its q and SDPA-output tiles (Dt each).
+// Compile-time args: K, H, Rt (tile rows per head), Dt (tiles per head row), mcol (marker column in tile Dt-1),
+//   T0 (first frame written: frames < T0 only provide keys), then the TensorAccessor args (one interleaved layout).
+// Runtime args: valid_addr, n_units, per frame t < K (k_addr, v_addr, batch index), per output frame
+//   (q_addr, o_addr, batch index), then per unit (h, r).
 #include "api/dataflow/dataflow_api.h"
 #include "api/tensor/tensor_accessor.h"
 
 void kernel_main() {
     constexpr uint32_t K = get_compile_time_arg_val(0);
-    constexpr uint32_t B = get_compile_time_arg_val(1);
-    constexpr uint32_t H = get_compile_time_arg_val(2);
-    constexpr uint32_t Rt = get_compile_time_arg_val(3);
-    constexpr uint32_t Dt = get_compile_time_arg_val(4);
-    constexpr uint32_t mcol = get_compile_time_arg_val(5);
+    constexpr uint32_t H = get_compile_time_arg_val(1);
+    constexpr uint32_t Rt = get_compile_time_arg_val(2);
+    constexpr uint32_t Dt = get_compile_time_arg_val(3);
+    constexpr uint32_t mcol = get_compile_time_arg_val(4);
+    constexpr uint32_t T0 = get_compile_time_arg_val(5);
     constexpr auto ta = TensorAccessorArgs<6>();
-    constexpr uint32_t NC = K / B;
 
     constexpr uint32_t cb_q = 0, cb_o = 1, cb_k = 2, cb_v = 3, cb_valid = 4, cb_ones = 5, cb_sel = 6;
     const uint32_t tb = get_tile_size(cb_q);
+    const uint32_t tbk = get_tile_size(cb_k);  // k / v may be bf8 (received from another chip)
     const uint32_t valid_addr = get_arg_val<uint32_t>(0);
     const uint32_t n_units = get_arg_val<uint32_t>(1);
-    constexpr uint32_t A0 = 2;  // q addrs at A0, k at A0 + NC, v at A0 + 2 NC, o at A0 + 3 NC
-    constexpr uint32_t U0 = A0 + 4 * NC;
+    constexpr uint32_t F0 = 2, Q0 = F0 + 3 * K;  // per-frame k / v args, per-output-frame q / o args
+    constexpr uint32_t U0 = Q0 + 3 * (K - T0);
 
     // constants: validity tiles (one per frame), ones (row-sum scaler), marker-column selector
     {
@@ -60,30 +61,32 @@ void kernel_main() {
     for (uint32_t u = 0; u < n_units; ++u) {
         const uint32_t h = get_arg_val<uint32_t>(U0 + 2 * u);
         const uint32_t r = get_arg_val<uint32_t>(U0 + 2 * u + 1);
-        auto tile0 = [&](uint32_t t) { return (((t % B) * H + h) * Rt + r) * Dt; };
+        auto tile0 = [&](uint32_t b) { return ((b * H + h) * Rt + r) * Dt; };
         cb_reserve_back(cb_k, K * Dt);
         cb_reserve_back(cb_v, K * Dt);
         const uint32_t pk = get_write_ptr(cb_k), pv = get_write_ptr(cb_v);
         for (uint32_t t = 0; t < K; ++t) {
-            const auto ak = TensorAccessor(ta, get_arg_val<uint32_t>(A0 + NC + t / B), tb);
-            const auto av = TensorAccessor(ta, get_arg_val<uint32_t>(A0 + 2 * NC + t / B), tb);
+            const auto ak = TensorAccessor(ta, get_arg_val<uint32_t>(F0 + 3 * t), tbk);
+            const auto av = TensorAccessor(ta, get_arg_val<uint32_t>(F0 + 3 * t + 1), tbk);
+            const uint32_t s0 = tile0(get_arg_val<uint32_t>(F0 + 3 * t + 2));
             for (uint32_t i = 0; i < Dt; ++i) {
-                noc_async_read_page(tile0(t) + i, ak, pk + (t * Dt + i) * tb);
-                noc_async_read_page(tile0(t) + i, av, pv + (t * Dt + i) * tb);
+                noc_async_read_page(s0 + i, ak, pk + (t * Dt + i) * tbk);
+                noc_async_read_page(s0 + i, av, pv + (t * Dt + i) * tbk);
             }
         }
         noc_async_read_barrier();
         cb_push_back(cb_k, K * Dt);
         cb_push_back(cb_v, K * Dt);
-        for (uint32_t t = 0; t < K; ++t) {
-            const auto aq = TensorAccessor(ta, get_arg_val<uint32_t>(A0 + t / B), tb);
-            const auto ao = TensorAccessor(ta, get_arg_val<uint32_t>(A0 + 3 * NC + t / B), tb);
+        for (uint32_t t = T0; t < K; ++t) {
+            const auto aq = TensorAccessor(ta, get_arg_val<uint32_t>(Q0 + 3 * (t - T0)), tb);
+            const auto ao = TensorAccessor(ta, get_arg_val<uint32_t>(Q0 + 3 * (t - T0) + 1), tb);
+            const uint32_t s0 = tile0(get_arg_val<uint32_t>(Q0 + 3 * (t - T0) + 2));
             cb_reserve_back(cb_q, Dt);
             cb_reserve_back(cb_o, Dt);
             const uint32_t pq = get_write_ptr(cb_q), po = get_write_ptr(cb_o);
             for (uint32_t i = 0; i < Dt; ++i) {
-                noc_async_read_page(tile0(t) + i, aq, pq + i * tb);
-                noc_async_read_page(tile0(t) + i, ao, po + i * tb);
+                noc_async_read_page(s0 + i, aq, pq + i * tb);
+                noc_async_read_page(s0 + i, ao, po + i * tb);
             }
             noc_async_read_barrier();
             cb_push_back(cb_q, Dt);

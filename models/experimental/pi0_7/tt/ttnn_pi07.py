@@ -89,13 +89,17 @@ class TtPi07:
         prefix=True,
         expert_layers=None,
         expert_l1_mlp=False,
+        history=1,
     ):
         """prefix=False builds no vision/backbone weights; expert_layers (default all, [] for none) picks the expert
         layers this instance owns, so a pipeline stage can hold a slice of the expert (see tt/pipeline_16.py).
         expert_l1_mlp keeps the expert's [up | gate] weights in L1 (fits when a chip holds only a few expert layers).
         num_subgoals: subgoal images after the cameras (same encoder, 256 tokens each); in the prefix they form a second
         bidirectional block that sees the cameras but is not seen by them. images then carry num_cams + num_subgoals
-        views; set self.subgoal_valid ([num_subgoals] bool) before host_inputs to hide some (pad masks, same shapes)."""
+        views; set self.subgoal_valid ([num_subgoals] bool) before host_inputs to hide some (pad masks, same shapes).
+        history: MEM frames per camera (tt/mem_vision.py), oldest first. With history > 1 on a 1 x 2*num_cams mesh each
+        camera's frames are split over a chip pair, images carry num_cams * history camera frames (camera-major) then
+        the subgoal views, and the subgoal views are encoded apart (encode_subgoals: cached, they change every ~4 s)."""
         self.device, self.cfg, self.num_cams, self.text_len = device, cfg, num_cams, text_len
         self.num_subgoals, self.subgoal_valid = num_subgoals, None
         self.num_images = num_cams + num_subgoals
@@ -106,7 +110,11 @@ class TtPi07:
             os.environ.setdefault(k, "1")
         self.tp = device.get_num_devices() if hasattr(device, "get_num_devices") else 1
         assert cfg.num_kv_heads % self.tp == 0 or self.tp % cfg.num_kv_heads == 0, self.tp
-        assert self.tp == 1 or self.num_images <= self.tp, "vision runs one image per chip"
+        self.history = history
+        if history > 1:
+            assert self.tp == 2 * num_cams and num_subgoals <= self.tp, "MEM: one chip pair per camera"
+        else:
+            assert self.tp == 1 or self.num_images <= self.tp, "vision runs one image per chip"
         self.prefix_len = self.num_images * cfg.tokens_per_image + text_len + 1
         assert self.prefix_len % 32 == 0, self.prefix_len
         # Prefix parallelism on a mesh: "seq" (default) gives each chip 1/tp of the tokens and a full copy of the
@@ -328,7 +336,29 @@ class TtPi07:
         os.environ.setdefault("PI0_SDPA_HIFI", "4")
         os.environ.setdefault("PI0_SIGLIP_QKV_IL", "1")  # QKV -> L1 interleaved, O-proj reads concat heads as is
         from models.experimental.pi0_5.common.configs import SigLIPConfig
+        from models.experimental.pi0_5.tt import ttnn_siglip as sg
         from models.experimental.pi0_5.tt.ttnn_siglip import SigLIPVisionTowerTTNN
+
+        # ttnn_siglip reads these knobs once, at import, and the 16-chip mesh setup imports it before this runs: apply
+        # them again so the settings above hold however the module was first imported
+        e = os.environ.get
+        sg._SIGLIP_ACT_DTYPE = ttnn.bfloat16 if e("PI0_SIGLIP_ACT_DTYPE", "bf8") == "bf16" else ttnn.bfloat8_b
+        sg._SIGLIP_W_DTYPE = ttnn.bfloat16 if e("PI0_SIGLIP_W_DTYPE", "bf8") == "bf16" else ttnn.bfloat8_b
+        sg._SIGLIP_GELU_APPROX = e("PI0_SIGLIP_GELU_APPROX", "1") != "0"
+        sg._SIGLIP_GELU_ACT = (
+            ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU_TANH)
+            if e("PI0_SIGLIP_GELU") == "tanh"
+            else (ttnn.UnaryOpType.GELU, sg._SIGLIP_GELU_APPROX)
+        )
+        sg._SIGLIP_FIDELITY = ttnn.MathFidelity.HiFi4 if e("PI0_SIGLIP_HIFI4") == "1" else ttnn.MathFidelity.HiFi2
+        sg._SIGLIP_LN_CFG = (
+            ttnn.WormholeComputeKernelConfig(
+                math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True
+            )
+            if e("PI0_SIGLIP_LN_FP32") == "1"
+            else sg._RMS_NORM_COMPUTE_CONFIG
+        )
+        sg._SIGLIP_QKV_IL = e("PI0_SIGLIP_QKV_IL") == "1"
         from models.experimental.pi0_7.common.vision import interp_pos
 
         cfg = self.cfg
@@ -344,6 +374,8 @@ class TtPi07:
             patch_size=cfg.patch_size,
         )
         self.tower = SigLIPVisionTowerTTNN(scfg, vw, self.device)
+        if self.history > 1:
+            self._init_mem()
         # 2x2 average pool of the 32x32 patch grid as one block-diagonal matmul over all cameras
         side = cfg.image_size // cfg.patch_size
         out_side = int(cfg.tokens_per_image**0.5)
@@ -358,6 +390,31 @@ class TtPi07:
         self.mm_proj = ttnn.from_torch(
             w["proj.mm_input_projection_weight"], ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device
         )
+
+    def _init_mem(self):
+        from models.experimental.pi0_7.full_variant.torch_pi07_full import Pi07FullConfig
+        from models.experimental.pi0_7.tt.mem_vision import TtMemVision
+
+        m, pairs = self.device, []
+        for c in range(self.num_cams):  # chip 2c (older half of camera c's frames) -> chip 2c + 1, 2 fabric links
+            conns = [
+                ttnn.SocketConnection(
+                    ttnn.MeshCoreCoord(ttnn.MeshCoordinate(0, 2 * c), ttnn.CoreCoord(k, 9)),
+                    ttnn.MeshCoreCoord(ttnn.MeshCoordinate(0, 2 * c + 1), ttnn.CoreCoord(k, 9)),
+                )
+                for k in range(2)
+            ]
+            # direct-write sockets use the FIFO only for the handshake; every socket's FIFO takes L1 at the same
+            # address on all 8 chips, and 4 x 16 KB pushed the prefix kernels' circular buffers into L1 tensors
+            mem = ttnn.SocketMemoryConfig(ttnn.BufferType.L1, 2048)
+            pairs.append(ttnn.create_socket_pair(m, m, ttnn.SocketConfig(conns, mem)))
+        fcfg = Pi07FullConfig(image_size=self.cfg.image_size, patch_size=self.cfg.patch_size)
+        self.mem = TtMemVision(self.tower, fcfg, self.history, m, pairs=pairs)
+        if self.num_subgoals:  # the cached subgoal tokens the prefix reads (encode_subgoals writes them)
+            n = self.num_subgoals * self.cfg.tokens_per_image
+            self.sg_img = ttnn.from_torch(
+                torch.zeros(1, 1, n, self.cfg.width), ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=m
+            )
 
     def _init_modulations(self, w):
         """adaRMS (1+scale, shift, gate) per step and layer: constants, since the time schedule is fixed."""
@@ -496,13 +553,19 @@ class TtPi07:
         }
         if self.sp:
             out.update(self._sp_inputs(h))
-        out["pixels"] = self._pixels(h["pixels"])
+        if self.history > 1:
+            nc = self.num_cams * self.history
+            out["pixels"] = self._pixels(h["pixels"][:nc])
+            if self.num_subgoals:
+                out["sg_pixels"] = self._pixels(h["pixels"][nc:], pad=True)
+        else:
+            out["pixels"] = self._pixels(h["pixels"])
         out["tokens"] = ttnn.from_torch(
             h["tokens"].to(torch.int32), ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev
         )
         return out
 
-    def _pixels(self, px, host=False):
+    def _pixels(self, px, host=False, pad=None):
         """Images -> patches unfolded on the host ([N, 1024, 608]); the tower then skips its device permutes.
         host=True: a row-major host tensor only (host tilizing is ~18 ms for 8 cameras; tilize it on the device)."""
         pe = self.tower.patch_embed
@@ -512,7 +575,8 @@ class TtPi07:
             px = px.bfloat16()
         if self.tp == 1:
             return ttnn.from_torch(px, ttnn.bfloat16, **kw)
-        px = torch.cat([px, px[:1].expand(self.tp - px.shape[0], -1, -1)])  # pad cameras to one per chip
+        if pad if pad is not None else self.history == 1:  # pad cameras to one per chip
+            px = torch.cat([px, px[:1].expand(self.tp - px.shape[0], -1, -1)])
         return ttnn.from_torch(px, ttnn.bfloat16, mesh_mapper=ttnn.ShardTensorToMesh(self.device, dim=0), **kw)
 
     def to_host(self, t):
@@ -673,8 +737,35 @@ class TtPi07:
         )
         return ttnn.to_memory_config(y, self._mc(x))
 
+    def _project(self, feats):
+        n, p, c = feats.shape
+        feats = ttnn.reshape(feats, (1, 1, n * p, c))
+        pooled = ttnn.matmul(self.pool, feats, compute_kernel_config=self.norm_cfg)
+        return ttnn.matmul(self._norm(pooled, self.soft_norm), self.mm_proj, compute_kernel_config=self.mm_cfg)
+
+    def encode_subgoals(self, sg_pixels):
+        """MEM layout: the subgoal views (one per chip, padded) through the plain tower, into the cached tokens the
+        prefix reads. Run when the subgoals change (eagerly, outside the prefix trace)."""
+        cfg = self.cfg
+        img = ttnn.all_gather(self._project(self.tower.forward(sg_pixels)), 2, **_ccl_kwargs())
+        img = ttnn.slice(img, (0, 0, 0, 0), (1, 1, self.num_subgoals * cfg.tokens_per_image, cfg.width))
+        ttnn.copy(img, self.sg_img)
+
+    def _embed_mem(self, pixels):
+        """MEM: camera c's features come out of chip 2c + 1 (the newer half of its frames)."""
+        cfg, T = self.cfg, self.cfg.tokens_per_image
+        img = ttnn.all_gather(self._project(self.mem.forward(pixels)), 2, **_ccl_kwargs())  # [1, 1, tp * T, W]
+        img = ttnn.reshape(img, (1, self.num_cams, 2 * T, cfg.width))
+        img = ttnn.slice(img, (0, 0, T, 0), (1, self.num_cams, 2 * T, cfg.width))
+        img = ttnn.reshape(img, (1, 1, self.num_cams * T, cfg.width))
+        if self.num_subgoals:
+            img = ttnn.concat([img, self.sg_img], dim=2)
+        return img
+
     def embed_images(self, pixels):
         cfg = self.cfg
+        if self.history > 1:
+            return self._embed_mem(pixels)
         n = pixels.shape[0]
         if n > 3:  # the SigLIP tower's circular buffers clash with L1 at batch 4: run it in batches of 2
             parts = [

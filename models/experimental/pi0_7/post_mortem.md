@@ -1617,3 +1617,65 @@ tower's (Gemma3 SigLIP outliers, vision entry above); the temporal layers themse
 Next: split each camera's 6 frames over 2 chips (frames -5..-3 / -2..0; the second chip needs the first chip's K/V at
 the 6 temporal layers), which with 4 cameras uses all 8 row-0 chips; the subgoal encode then moves off the per-inference
 path (cached, refreshed every ~4 s).
+
+### 2026-12-10: The 16-chip vision ran π0.5's SigLIP settings (46.8 -> 49.3 ms, actions PCC 0.99923 -> 0.99952)
+
+`ttnn_siglip.py` reads its knobs (activation / weight dtype, GELU mode, matmul fidelity, layer-norm accumulation, QKV
+layout) once, at import. `TtPi07._init_vision` sets π0.7's values with `os.environ.setdefault` and then imports the
+module, which works on one chip. In the 16-chip test, `tt_bh_glx/mesh_setup.py` imports `ttnn_siglip` first, so every
+16-chip run so far used π0.5's defaults: bf8 activations, approximate GELU, bf16 layer-norm accumulation. Found when
+the MEM path's K/V came out bf8. `_init_vision` now applies the knobs to the module after importing it.
+
+| Traced, 16 chips, 4 cameras | e2e | row 0 | denoise after | throughput | Actions PCC (new noise) |
+|---|---|---|---|---|---|
+| π0.5 SigLIP settings (all runs before) | 46.8 ms | 29.5 | 17.3 | 29.9 | 0.99923 (0.99934) |
+| **π0.7 SigLIP settings** | **49.3** | **32.0** | **17.3** | **32.4** | **0.99952 (0.99962)** |
+
+The 16-chip PCC now equals the 1-chip one (0.99951); the cost is 2.5 ms of vision on row 0. Every 16-chip latency in
+this file before this entry used the faster, less accurate vision. The subgoal configuration moves 59.7 -> 62.2 ms
+(PCC 0.99917 -> 0.99952).
+
+### 2026-12-10: MEM history frames on 16 chips: each camera's 6 frames over a chip pair (88.8 ms; + subgoals 101.7 ms)
+
+`FULL_VARIANT_PLAN.md` step 2. Row 0's 8 chips form 4 pairs: chip 2c runs frames -5..-3 of camera c, chip 2c+1 frames
+-2..0. Both run the same program (row 0 is one SPMD mesh): every chip holds its 3 frames as window positions 3..5
+with its own time embedding (a per-device tensor). At the 6 temporal layers the even chip sends its K/V to the odd
+one over a device-direct socket inside the mesh; the merge kernel reads 6 frames (3 received + 3 local), and on the
+even chips the received slots are zeros and masked off by a per-device validity tensor. After the drop layer only
+the odd chip's newest frame matters (the even chip computes 3 throw-away layers in step). Camera c's tokens are taken
+from chip 2c+1 after the image-token all-gather. The subgoal views no longer fit in vision slots, so
+`TtPi07.encode_subgoals` encodes them apart (plain tower, one per chip) into a cached device tensor that the prefix
+trace reads; the pipeline re-encodes them when they change (eager, outside the traces).
+
+- **Merge kernel:** now takes a (tensor, batch index) per frame and writes only frames ≥ T0, so received frames just
+  provide keys.
+- **Batch:** 3 frames per chip as one tower batch clashes with L1 (the stock QKV matmul's buffers), so 2 + 1.
+- **`ttnn.point_to_point` hung** (device timeout) even on a 32 × 7168 tensor on the 1×8 submesh; sockets with both ends
+  in the same mesh (`create_socket_pair(m, m, ...)`) work: 17 GB/s per pair over 2 links (a 3rd connection is
+  refused: 2 links between neighbours), all 4 pairs at once.
+- **K/V in bf8 for the merge and the sends:** 48.3 -> 45.6 ms for the 4 cameras' encoders (sends ~1.3 -> ~0.8 ms per
+  temporal layer). The send runs in the even chip's queue, so it is not hidden: the even chip falls behind by it at
+  each temporal layer and the odd chip waits.
+- **Socket FIFOs:** a socket's L1 FIFO is allocated at the same address on all 8 chips; 4 × 16 KB pushed a prefix
+  kernel's circular buffers into an L1 tensor. 2 KB (direct-write sockets use it only for the handshake) fits.
+
+| 4 cameras × 6 frames on row 0's 8 chips (encoder alone, traced) | ms |
+|---|---|
+| temporal step off (frames independent, no sends) | 37.1 |
+| temporal step, no sends (merge over local frames only) | 40.3 |
+| full, bf16 K/V sends | 48.3 |
+| **full, bf8 K/V** | **45.6** |
+
+Per frame after the first temporal layers, every camera matches the 1-chip encoder (0.99945-0.99985); camera 0's
+end-to-end output is bit-identical to the 1-chip run with bf16 K/V (0.94486), 0.9413-0.9718 per camera with bf8.
+
+| Traced, 16 chips | Prefix tokens | e2e | row 0 | denoise after | throughput | Actions PCC (new noise) |
+|---|---|---|---|---|---|---|
+| 4 cameras | 1,088 | 49.3 ms | 32.0 | 17.3 | 32.4 | 0.99952 (0.99962) |
+| + 3 subgoals | 1,856 | 62.2 | 42.5 | 19.7 | 42.9 | 0.99952 (0.99960) |
+| 4 cameras × 6 history frames | 1,088 | 88.8 | 71.5 | 17.3 | 73.4 | 0.99949 (0.99958) |
+| **× 6 history frames + 3 subgoals** | 1,856 | **101.7** | **82.0** | **19.7** | **83.9** | **0.99952 (0.99960)** |
+
+The paper's H100 takes 127 ms for history + subgoals. Row 0 is now 80% of the latency: the MEM encoder (~46 ms of it)
+then the prefix. Next: the even chip's K/V send blocks its queue (~5 ms over 6 layers); the 6 history state tokens
+(one per frame) are not in the prefix yet; `fused_pmlp` / `fused_sp_down` are still off at 256 rows.
