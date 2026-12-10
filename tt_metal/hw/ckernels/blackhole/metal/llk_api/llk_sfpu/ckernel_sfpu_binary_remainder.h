@@ -208,63 +208,37 @@ sfpi_inline void calculate_remainder_uint32_body(
 }
 
 template <bool is_fp32_dest_acc_en>
-sfpi_inline sfpi::vFloat _sfpu_binary_remainder_(sfpi::vFloat in0, sfpi::vFloat in1) {
-    // remainder(a, b) = a - floor(a/b) * b
-
-    sfpi::vFloat a = in0;
-    sfpi::vFloat b = in1;
-
-    // Compute a/b = a * (1/b)
+sfpi_inline sfpi::vFloat _sfpu_binary_remainder_(sfpi::vFloat a, sfpi::vFloat b) {
+    // remainder(a, b) = a - floor(a/b) * b, sign of b
     sfpi::vFloat div_result = a * sfpu_reciprocal_iter<2>(b);
-
-    // Compute floor(a/b)
     sfpi::vFloat floor_div = _floor_body_(div_result);
 
-    // Compute remainder = a - floor(a/b) * b, and the product for the next quotient that the magnitude
-    // correction below needs, next to it.
-    const sfpi::vFloat prod = floor_div * b;
-    const sfpi::vFloat floor_div_next = floor_div + 1.0f;
-    const sfpi::vFloat prod_next = floor_div_next * b;
-    sfpi::vFloat result = a - prod;
+    // q = (a - floor_div * b) * sign(b); SFPMAD/SFPMUL flush -0 to +0, so the q < 0
+    // sign correction never fires on a zero remainder.
+    sfpi::vFloat sign_b = sfpi::copysgn(sfpi::vFloat(1.0f), b);
+    sfpi::vFloat b_abs = sfpi::abs(b);
+    sfpi::vFloat a_rel = a * sign_b;
+    sfpi::vFloat q = a_rel - floor_div * b_abs;
+    // Taken before the sign correction: where that correction fires (q < 0),
+    // diff is negative either way and the magnitude correction doesn't apply.
+    sfpi::vFloat diff = q - b_abs;
 
-    // Sign correction: remainder must match the sign of b (or be zero).
-    // XOR of the float bit-patterns detects sign mismatch via the MSB,
-    // avoiding a compound conditional with four comparisons and an OR.
-    // SFPSETCC compares the raw bits, so -0.0 (0x80000000) counts as nonzero and a bare compare
-    // adds b to an answer that is already correct. SFPABS clears the sign bit.
-    v_if(sfpi::abs(result) != 0.0f) {
-        sfpi::vInt signs = sfpi::as<sfpi::vInt>(result) ^ sfpi::as<sfpi::vInt>(b);
-        v_and(signs < 0);
-        result += b;
-    }
+    // Sign correction: a result of the wrong sign (or a floor one too high) gets +b.
+    v_if(q < sfpi::vFloat(0.0f)) { q += b_abs; }
     v_endif;
 
-    // Magnitude correction: reciprocal imprecision can make floor() one too low, leaving |result| >= |b|.
-    // Gate it on the sign of b alone: for an exact multiple with a and b of opposite signs the raw
-    // result is b itself, which the sign correction above does not touch. A correct floor can also
-    // give a result that rounds to b (remainder(-1, 2^26) is 2^26 - 1, which rounds to 2^26), so for
-    // opposite signs only correct when the remainder for the next quotient, computed from a, has the
-    // sign of b. With the same sign a correct floor leaves a - q * b exact, so those lanes always
-    // correct: there the product rounding in next could block a needed correction. Quasar's copy uses a single
-    // |result| >= |b| check without this guard, so there remainder(-1, 2^26) gives 0 (#68018).
-    // The gates test sign bits: with b >= 0, correct when diff >= 0 and (a >= 0 or next >= 0); with b < 0, when
-    // diff <= 0 and (a < 0 or next <= 0). Same-sign lanes always correct.
-    const sfpi::vFloat diff = result - b;
-    const sfpi::vFloat next = a - prod_next;
-    const auto a_bits = sfpi::as<sfpi::vInt>(a);
-    const auto diff_bits = sfpi::as<sfpi::vInt>(diff);
-    const auto next_bits = sfpi::as<sfpi::vInt>(next);
-    const sfpi::vInt neg_gate = (diff_bits - 1) & (a_bits | (next_bits - 1));
-    const sfpi::vInt pos_gate = diff_bits | (a_bits & next_bits);
-    v_if(sfpi::as<sfpi::vInt>(b) >= 0) {
-        v_and(pos_gate >= 0);
-        result = diff;
-    }
-    v_elseif(sfpi::as<sfpi::vInt>(b) < 0) {
-        v_and(neg_gate < 0);
-        result = diff;
-    }
+    // Magnitude correction: a floor one too low leaves q >= |b|. With a and b of the same sign (a_rel >= 0) a correct
+    // floor leaves q exact, so those lanes always correct. With opposite signs an exact multiple also gives q = |b|
+    // when the reciprocal puts a/b a hair past the integer, but so can a correct floor whose q rounds up to |b|
+    // (remainder(-1, 2^26) is 2^26 - 1, which rounds to 2^26). Those lanes only correct when the remainder for the next
+    // quotient, computed from a, is not negative. As sign bits: diff >= 0 and (a_rel >= 0 or next >= 0); SFPMAD and
+    // SFPMUL give +0, never -0, for all three.
+    const sfpi::vFloat next = a_rel - (floor_div + 1.0f) * b_abs;
+    const sfpi::vInt gate = sfpi::as<sfpi::vInt>(diff) | (sfpi::as<sfpi::vInt>(a_rel) & sfpi::as<sfpi::vInt>(next));
+    v_if(gate >= 0) { q = diff; }
     v_endif;
+
+    sfpi::vFloat result = q * sign_b;
 
     // Handle division by zero - return NaN
     v_if(b == sfpi::vFloat(0.0f)) { result = sfpi::vFloat(std::numeric_limits<float>::quiet_NaN()); }
