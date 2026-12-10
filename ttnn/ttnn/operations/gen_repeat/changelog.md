@@ -117,3 +117,90 @@
 - Golden test progress: `non_aligned or bfloat8` slice 51 passed (6 skipped); full golden last measured 74/74. Unit dir: 376 passed (311 before plus 65 new).
 - Issues encountered: none blocking. The transposed tile's in-page layout was taken as "the plain tile of the transpose", and device tests confirmed it for square and 32x16 tiles.
 - Tests added: `test_gen_repeat_non_default_tile.py` (65 cases: tiles × whole-page and gather shapes, bf16 + fp32, the pinned routing forms vs stock's spec, prealloc tile mismatch).
+
+## Perf 1 — round 1 of 1 (perf tournament)
+- Date: 2026-12-10. Board: Blackhole p150b, chip 0 of bh-qb-15, 110 worker cores (11x10), 1350 MHz profiler clock.
+- Instrument: `DEVICE KERNEL DURATION [ns]`, median of 11 launches after the first, one process per case and side
+  (`generated/meta/gen_repeat/bench/bench_cases.py::test_bench_direct` + `bench_median.py`), summed over a call's
+  programs. Profiled gen runs carry the kernels' `DeviceZoneScopedN` zones (~50 cyc each), so gen numbers below are
+  slightly pessimistic; where a decision hinged on it, it was re-measured with the zones compiled out (marked "zones off").
+  `ttnn/cpp/ttnn/kernel_lib/perf_instrumentation.hpp` does not exist in this tree, so the permanent zones are
+  `DeviceZoneScopedN` (compiled out without the profiler).
+- **Scope rule of this round**: only cells over 32 tiles were measured. Tile counts (largest tensor): p1 8, r0/r1 32,
+  r4..r9 32, r10/r11 6 — **not measured, golden-only**. The flagged focus case p1 (8 tiles) is therefore out of
+  measurement scope; in-scope losses at the start were r2 and r3 (128 out tiles). r12 (24576) and r13..r24 (below) are
+  the guard set.
+- No SUPPORTED change. No precision lever touched (pure data movement, bit-exact gate).
+
+### Measured breakdown (r2: x [1,2,256,128] fp32 RM height-sharded L1 on 8 cores, reps [2,1,1,1], out L1 interleaved)
+New zones: `reserve_wait` (reader CB reserve) and `front_wait` (writer CB wait), split off the payload zones.
+| split | full | no NoC reads | no NoC writes | neither | dominant zone |
+|---|---|---|---|---|---|
+| shard-stationary (8 cores, the op's choice) | 8.18 us | 7.93 | 3.11 | — | BRISC `store_block` 9266 cyc / 128 writes = 72 cyc per write, identical for bf16 r3 (byte-independent issue cost); NCRISC waits 5.1k cyc |
+| spread (110 cores, `SHARD_STATIONARY=0`) | 3.83 us | 1.18 | 3.22 | 0.50 | NCRISC `read_block` median 2.9k / max 3.76k cyc for ~5 pages (bf16 r3: max 2.1k) → byte-scaling read hotspot on the 8 shard cores; writer starved |
+Ranked: (1) spread-split read hotspot, ~9-10 B/cyc per shard core vs 60 B/cyc per NoC port (far from the DM ceiling);
+(2) per-write issue cost of the page writer (CPU-bound, byte-independent); (3) stationary split's single writing RISC.
+
+### Portfolio and verdicts (one perf-part-optimizer each, in parallel)
+| idea | verdict | measured | domain |
+|---|---|---|---|
+| `spread_read_coalesce`: one NoC read per bank-contiguous run of a sharded x's pages + cores laid column-major for a sharded x (also tried: reader/writer NoC swap, half-grid swap) | **WIN, graduated** | spread r2 3.84 → 2.09, r3 2.63 → 1.64, r14 9.38 → 7.83, r16 11.21 → 4.70, r17 18.24 → 15.53 us. Diagnosis: the reader is on NoC0 and all 8 shard cores sit in grid row 0, so every response crossed row 0's eastward links. Swap (reader NoC1) was faster on L1 out (r2 1.78) but a measured regression on DRAM out (r12 17.1 → 49.4, r17 → 24.9): recorded option, not graduated | coalesce: everywhere (compile-time no-op for interleaved x and for widened / segmented slots). Column-major: carve-out for interleaved x — measured regression r12 17.12 → 35.37 us (4 cores stacked in one column) |
+| `writer_issue_cost`: batched software write counters + (bank, bank-row) repetition table for interleaved out + raw stateful command-buffer issue | **WIN, graduated** | write-loop bench 51 → 36 cyc per write (8 cores x 128 x 512 B); in-op stationary r2 8.17 → 6.62, r19 25.57 → 17.10 us; spread ~-3%. Stateful API alone was worse (58 cyc); trid double-buffering and two alternating cmd bufs null / regression | every page_replicate writer path; the table + raw issue compile only for interleaved out with one-packet pages (sharded out keeps the accessor + batched counters; pages over one packet keep `noc_async_write`) |
+| `stationary_direct_write`: stationary split writing straight from the resident x shard, both RISCs, NoC chosen orthogonal to the shard line | WIN vs the old stationary split, **not graduated** | r2 8.18 → 3.19, r13 4.25 → 2.56, r14 8.18 → 6.69, r17 16.82 → 14.05, r16 15.75 → 5.68 us. Against the improved spread split it wins only TILE → DRAM out (r14 6.69 vs 7.88, r17 14.05 vs 15.47) and loses r2/r3/r15/r16/r19 | would need its own kernel (dynamic NoC mode, placement-dependent NoC rule, 2-D shard grids untested) and a routing predicate that keeps a second split alive for two cases that already beat stock 1.9x / 1.8x. Dual-path debt not paid this round; recorded as the next lever for height-sharded TILE → DRAM |
+| (coordinator follow-up from the r23 breakdown) `MAX_PAGE_BLOCK` 8 → 4: finer read/write overlap on the 110-core split | **WIN, graduated** | zones off: r23 2.62 → 2.36, r16 4.26 → 3.99, r2 1.84 → 1.76, r3 1.40 → 1.38 (flat), r17 flat. Blocks of 2 and 1 were slower (2.59, 3.95 on r23) | everywhere (profiled-with-zones r3 showed +4.8%: zones-off flat, so it is zone overhead) |
+
+### operator candidate 1: graduated — the shard-stationary split is deleted (`_shard_stationary_split`, `SHARD_STATIONARY`, `STATIONARY_MAX_SHARDS`, `STATIONARY_MIN_RM_BYTES`)
+With the three changes above, the spread split beat the stationary split on every measured case (both with the new
+reader/writer, us): r2 2.00 vs ~6.6, r13 2.58 vs 3.61, r14 7.91 vs 8.34, r15 3.03 vs 12.00, r16 4.52 vs 12.09,
+r17 15.44 vs 16.80, r19 8.34 vs 16.96. The re-derived eligibility rule is empty, so the split is gone: one split for
+every placement (no carve-out). r2 before → after: 7.81 (operator) / 8.18 (profiled with zones) → 2.00 us; r3 7.82 →
+1.63 us (zones off 1.38).
+- operator candidate B (fp32 RM per-byte cost): **not measured.** r9 and r0 hold 32 tiles, outside this round's scope.
+  The r2 breakdown shows the same per-byte effect, and it was the read hotspot. Coalescing plus column-major order
+  removes it there: r2 fp32 now lands near r3 bf16.
+- operator candidate C (fixed cost of a tiny call): **not measured.** r10 and r11 hold 6 tiles, outside scope.
+
+### Whole op, gen (final) vs stock, us (median of 11; gen profiled with zones)
+| case | pre-round gen | final gen | stock | |
+|---|---|---|---|---|
+| p1 FLUX 75 (8 tiles) | 1.43 (operator) | not measured (≤32 tiles) | 9.46 | golden green |
+| r0, r1, r4..r11 (≤32 tiles) | operator figures | not measured (≤32 tiles) | operator figures | golden green; r0 now takes the spread split (stationary deleted) |
+| r2 fp32 RM HS8 → L1 | 7.81 | **2.01** | 5.89 | win (was 0.75x) |
+| r3 bf16 RM HS8 → L1 | 7.82 | **1.63** | 5.80 | win (was 0.74x) |
+| r12 RM DRAM W×3 | 17.13 | 17.14 | 37.25 | flat, win |
+| r13 TILE bf16 HS8 W×2 → L1 | 4.25 | 2.55 | 3.91 | win |
+| r14 TILE bf16 HS8 N×4 → DRAM | 8.18 | 7.88 | 15.07 (2 programs) | win |
+| r15 RM bf16 HS8 N×2 → L1 | 15.76 | 2.75 | 11.02 | win |
+| r16 RM fp32 HS8 N×2 → L1 | 15.75 | 4.21 | 11.65 | win |
+| r17 TILE fp32 HS8 N×4 → DRAM | 16.82 | 15.47 | 27.59 | win |
+| r18 RM bf16 HS8 W×3 (sharded-out gather) | 6.44 | 6.45 | 6.48 | unchanged path, tie |
+| r19 RM bf16 HS8 N×4 → DRAM | 25.58 | 8.21 | 21.10 | win |
+| r20 il_N64 TILE DRAM | 45.64 | 46.00 | 60.76 | flat, win |
+| r21 il_rm_N64 RM DRAM | 47.23 | 47.45 | 60.70 | flat, win |
+| r22 il_mla TILE DRAM | 15.79 | 15.99 | 19.90 | flat, win |
+| r23 RM L1-interleaved (1,1,1024,256) W×2 | 2.88 | 2.51 (zones off 2.36) | 2.28 | **still a loss** (pre-existing since Refinement 2; 1.10x profiled, 1.04x zones off) |
+| r24 il_9600 TILE DRAM H×16 | 5.35 | 5.39 | 20.38 | flat, win |
+Pre-round values are from the operator's logs for r2, r3 and r12; from the subagents' bench for r13, r17 and r19 (old stationary
+split); and from the pre-round kernels (`perf_experiments/writer_issue_cost/op_kernels_base`) for the interleaved rows.
+Programs per call: 1 everywhere (stock: 2 on r14).
+- Guard-set no-regression: every in-scope case is at or faster than before this round. The interleaved rows (r12, r20..r24)
+  sit within the ~2-3% noise band. Golden 74 passed / 6 skipped (INVALID), bit-exact. Unit dir: 376 passed.
+- Remaining finding: r23 (ROW_MAJOR L1-interleaved widen, ~9 pages per core) still trails stock by 0.08-0.23 us.
+  Its BRISC waits on the reader's first block and then stores 1 KiB sticks. The next levers are widen-on-write
+  (`WIDEN_ON_WRITE`, parked) or a deeper pipeline at 2-page blocks without the per-block handshake cost.
+
+### Helper bypasses
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| `noc_async_write_one_packet_set_state` / `_with_state` | capability | The state fixes the destination NoC coordinate, so it cannot serve an interleaved out whose consecutive pages sit on different banks. There is no per-write "coordinate + address" with-state variant, and kernel_lib has only a read-state helper. | 42.8 ns/write (accessor + set_state, bench) | 27.0 ns/write (raw cmd-buf regs + bank table + batched counters, bench) | gen_repeat_page_writer.cpp:191 |
+| `noc_async_write` | capability | Every call does a read-modify-write of the software write counters between the NoC register stores, and there is no batched-count variant to bump them once per block before `noc_async_writes_flushed()`. | 37.6 ns/write (bench) | 33.4 ns/write (counters batched, bench) | gen_repeat_page_writer.cpp:212 |
+| `TensorAccessor::get_noc_addr` (interleaved) | capability | It divides every page id by the bank count, and there is no incremental (bank, bank-row) walk for a strided page sequence. | 37.6 ns/write (bench) | 34.5 ns/write (walk alone, bench) | gen_repeat_page_writer.cpp:178 |
+Justification comment at the writer's kernel head (`RAW-LLK BYPASS (Perf 1 ...)`). The reader's coalesced path uses no
+new raw LLK: `num_contiguous_pages` and `contiguous_page_stride` are TensorAccessor API.
+
+### Commits
+`032afed126e` coalesced reads + column-major order · `2c4bc977ac6` writer issue cost · `b9b1e07a822` stationary split
+deleted · `49e13b589e2` 4-page blocks. Experiment dirs: `perf_experiments/{spread_read_coalesce,writer_issue_cost,stationary_direct_write}`.
+Summary: 3 subagent ideas measured plus 1 follow-up. 3 graduated plus the deletion (operator candidate 1); 1 was a WIN that was not
+graduated (stationary_direct_write, superseded on most of its domain). r2 is 7.81 → 2.01 us and r3 is 7.82 → 1.63 us, both now
+ahead of stock. No in-scope regression. r23 is a pre-existing loss that remains.
