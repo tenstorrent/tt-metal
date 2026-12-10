@@ -1247,7 +1247,7 @@ def create_rope_tensors(
     position_ids: torch.Tensor | None = None,
     interleaved: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """`(cos, sin)` of shape `(batch, 1, seq, head_dim)` for the decoder's rotary embedding, in the half-split layout.
+    """`(cos, sin)` of shape `(batch, 1, seq, head_dim)` for the decoder's rotary embedding.
 
     Args:
         position_ids: `(3, batch, sequence_length)` from [`mrope_position_ids`]. Defaults to the token
