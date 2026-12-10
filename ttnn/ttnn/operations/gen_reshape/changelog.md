@@ -986,3 +986,84 @@ No raw LLK was graduated. Both graduated paths use the dataflow_api NoC calls an
     the change every one fails with `UnsupportedAxisValue`.
   - `test_model_call_forms_perf.py`: 12 bf4 A/B forms and 2 bf8 sharded A/B forms.
   - Probes 047 / 050 / 051: stock's bfloat4_b behaviour (grid survey, round-trip equivalence) and the truncation rule.
+
+## Perf 2 — fan-out perf tournament, round 2 (focus: operator G1 `lcm`; guard: flagged L0)
+- Date: 2026-12-10. Board: Blackhole p150b, chip 1, 1350 MHz, 110 cores. Times are `DEVICE KERNEL DURATION [ns]` (1 program per call), median of launches 2..12, one process per case, the operator's bench `generated/meta/gen_reshape/bench/bench_cases.py` via `perf_experiments/_coord2/bench.sh`. Differences within ~2–3 % are noise. Only cells of more than 32 tiles were measured.
+- Focus: the flagged LOOSE_CASES[0] (L0, int32 RM [1,4096]→[4096,1]) already beats stock about 200x, so it is a guard here. The target is the operator's loss G1, `lcm` = bf16 TILE DRAM interleaved [1,1,2048,64]→[1,1,4096,32] (128 tiles, in SUPPORTED). SUPPORTED unchanged.
+- Operator findings confirmed: lcm 10889 ns before this pass (operator 10890), stock 2821 ns (operator 2810).
+
+### Measured breakdown (lcm, before; image path, tile_face_row, H_out > 1)
+- Work split: 2048 two-row atoms on 110 cores. Both movers of a core take the same ~18.6 atoms, each doing one face-column half: ~37 output face-rows per mover. Consecutive output rows alternate between the two input tile columns, so with 1 read lane nothing coalesces: ~8192 reads of 32 B chip-wide.
+- Per-mover zones (median ns, NCRISC / BRISC): g6.gather 3347 / 3236 (walk + plan + read issue; max 7.6 µs, the read issue backs up), g6.await 712 / 1689, g6.permute 2419 / 2422, g6.store 149 / 151, g6.drain 198 / 196.
+- Cumulative ablation (whole op): full 10889. An empty kernel is 235. With the permute stubbed: 8541. With permute and NoC reads stubbed: 3849 (walk ≈ 2.65 µs left). With TILE_READ_LANES interleaved=2 instead (reads coalesce): 7470, await ~35, gather 3877.
+- Ranked: reads ~4.7 µs (transaction count; DRAM-bank request-bound) > walk ~2.65 µs > permute ~2.35 µs > store+drain ~0.4 µs. Roofline (/perf-ceiling-dm, operator's figure): ~1.03 µs whole-chip DRAM.
+
+### Portfolio floated (3 perf-part-optimizer subagents in parallel)
+1. `whole_tile_band`: whole-output-tile work with covering half-tile reads (operator candidate G1). Supersedes 2+3 on its domain.
+2. `fast_permute`: a faster image-path permute stage (CPU copy forms, local NoC L1→L1 copies).
+3. `lane_walk`: a cheap, read-coalescing gather walk on the image path (closed-form lanes).
+
+### Per-idea verdicts (subagent numbers, each against its own baseline run, chip 1)
+- **whole_tile_band: WIN.** lcm 10825 → 2335 (no zones).
+  - Menu on lcm:
+    - whole units per mover: 3522
+    - movers split by face parity, with the volatile word copy: 4884; batch-8 copy: 2730; batch-16: 2772; all-NoC loopback copy: 2934
+    - NoC/CPU hybrid copy: 2503–2636
+    - quarter items everywhere: 2711
+    - **whole units + remainder units as items, hybrid 5/8 NoC: 2335**
+    - direct 32-B DRAM reads in output order: incorrect (64-B DRAM read alignment) and ~10000 ns
+  - Domain sweep, all bit-exact: w128 10524→3530, inv 11250→2817, bat 10853→2358, w96 16201→3543, lcm fp32 12558→3321, inv128 10821→3054, big (512 tiles) 44433→7085.
+  - Exceptions:
+    - inexpressible: tile padding, block-float, unrolled code size past ~128 face-rows per unit
+    - L1: very large units
+- **fast_permute: WIN.**
+  - Permute zone menu, lcm bf16, 37 copies: base 2346; batch 1050; batch2 934; noc 925; noc_pf (dataflow_api) 798; nocraw_pf (raw issue, counters once) 616. fp32 4340 → 805 (noc_pf).
+  - Element runs, batched CPU copy: 1.29–1.42x.
+  - Whole op: lcm −15 %, q370 −13 %, q349 −12 %, rt_64x1024 −11 %.
+  - Domain: every face-row copy (NoC). Element runs and the RM mover use the batched CPU copy. No exceptions found.
+- **lane_walk: WIN.**
+  - lcm 10844 → 5084, gather 3349 → 1521.
+  - Other cells: rt_64x1024 9730→5093, w4x 2.02x, wx2 2.14x, w3 2.08x, lcm fp32 1.59x, height-sharded lcm 1.37x. q349 −3 % and q370 flat. q364 is not affected (direct path).
+  - Lanes=2 with the old walk instead: q349 +4.9 %, q370 +2.4 %. The flip alone is not worth it.
+  - Domain: every face-row-aligned, non-block-float image-path copy on every placement. No exceptions.
+- Nulls: none of the three ideas. The nulls inside menus are above (e.g. per-mover whole units, quarter items everywhere, the lanes-only flip, direct DRAM reads).
+
+### Graduated (three commits, in order; each golden 65/65 + unit dir under --dev)
+1. **fast_permute** (commit "Perf 2: face-row permute as local NoC L1->L1 writes …").
+   - `permute_block` issues one `noc_async_write_one_packet_with_state` per face-row copy entry.
+   - `copy_run` / element runs and the RM mover's copies use a 4-word load-then-store CPU batch.
+   - Graduated the dataflow_api variant (noc_pf), not the raw counter-bypass one (616 vs 798 ns on the lcm permute zone): that gain is below dataflow_api and was not shown above noise on the whole op. It is recorded as an option.
+   - Carve-out (cannot): bfloat4_b face-rows (8 B) are below the 16-B NoC L1 granule and keep the CPU copy.
+   - Old volatile word copy deleted.
+2. **lane_walk** (commit "Perf 2: closed-form lane walk …"). `kCfWalk` branch of the image-path gather (face-row aligned, not block-float, every placement); the open-run / lane search plus patch pass no longer run there.
+   - Host: the cf walk sizes no run table. Read-through gap staging (read lanes 2) is sized only where W_out/gcd == 2, the only place it is read.
+   - A first integration set interleaved lanes=2 everywhere. The bigger plans failed 2 L1-pressure tests (`test_l1_pressure_traces[out_l1]`, `test_cache_entries_at_most_stock[tile-l1-large]`: a repeat call compiled a program). The trimmed sizing passes.
+   - Element-run and block-float gathers keep their walk: outside the pattern's domain, not a guard.
+3. **tile_bands** = whole_tile_band (commit "Perf 2: tile_bands regime …"). New kernel `kernels/gen_reshape_band_mover.cpp`, `_band_plan` / `_BandPlan` in the host. It is the regime of every TILE copy without tile padding, on every dtype of 2 or 4 bytes and every placement (DRAM, L1, sharded; tested).
+   - Carve-outs, each one cannot be done or is inexpressible (image path keeps them): block-float exponents; tile padding (the flat face-row correspondence breaks); an output row count that is not whole units; more than 128 face-rows per (unit, parity) (`BAND_MAX_FACE_ROWS`, unrolled code size); no one-unit block fits L1.
+   - Added unit blocking (L1), which the experiment lacked.
+   - Integration finding: inlined into the block loop, the unrolled 8-word copies spilled to the stack (lcm 3044–3124 ns). Moving the permutes into `noinline` functions brought it back to 2591–2605 (the experiment's zoned form measured 2567).
+   - New test `tests/ttnn/unit_tests/operations/gen_reshape/test_gen_reshape_tile_bands.py`, 41 cases: geometry family, dtypes, L1, height-sharded, multi-block, cap edge, carve-outs.
+- Zones: image path unchanged (g6.*). tile_bands: g6b.read / g6b.await / g6b.permute_store per block, g6b.item_permute_store, g6b.drain (phase level, not per unit: the per-RISC marker budget).
+
+### Whole-op before/after (chip 1, my runs; before = commit 6277a1c)
+| case | before | + fast_permute | + lane_walk | final (+ tile_bands) | stock |
+|---|---|---|---|---|---|
+| lcm (G1, 128 tiles) | 10889 | 9395 | 3544 | **2591** (re-run 2603) | 2821 (mine), 2810 (operator) |
+| q370 | 8107 | 7298 | 7149 | **7119** | 25980 (operator) |
+| q349 | 2852 | 2587 | 2504 | **2494** | 10420 (operator) |
+| rt_64x1024 | 9790 | 8692 | 4688 | **4601** | 11340 (operator) |
+| q364 (direct path) | 3856 | 3867 | 3856 | **3863** | 30640 (operator) |
+| L0 (flagged, RM path) | 1872 | 1874 | 1881 | **1887** | 366660 (operator) |
+- L0: 1872 vs 1887 is +0.8 %, noise (four interleaved base/candidate re-runs: 1873/1872 vs 1879/1869).
+- Guard-set no-regression: one representative per distinct path was measured: tile_bands (lcm), image path (q370, q349, rt_64x1024), direct path (q364), RM path (L0). Every one is faster or flat. Cells of ≤ 32 tiles (rt_64x96, rt_32x100, q353, view_sq) were not measured, as the round rules say; they pass the golden suite and the unit dir.
+- Correctness: golden suite 65/65 after each graduation and at the end. `tests/ttnn/unit_tests/operations/gen_reshape/` 975/975 (+1 skip) under --dev after graduations 1 and 2; 1016 (incl. 41 new) after 3. Bit-exact.
+
+### Operator candidates
+- operator candidate G1: graduated - as the `tile_bands` regime (whole-face band reads, L1 permute, whole-face writes, parity-split movers, remainder units as items), plus `fast_permute` and `lane_walk` on the image path - lcm device 10.89 → 2.59 µs (stock 2.82 µs, now 0.92x of stock), 1 → 1 program per call, host 179 → 158 µs per call (stock 30–45 µs; host was not optimized in this pass).
+- operator candidate G2: not graduated - view_sq is a 2-tile cell, and this round measures and targets only cells of more than 32 tiles. The host fast path for view calls was not built or measured - device n/a (0 programs before and after), host 30.7 µs (operator, unchanged), stock 10.5 µs.
+
+### Helper bypasses — none
+No raw LLK and nothing below dataflow_api was graduated. All three paths use dataflow_api NoC calls (`noc_async_read`/`write`, the one-packet `set_state`/`with_state` calls) and TensorAccessor; `ckernel::load_blocking` is the CPU-store → NoC fence the op already used. The fast_permute raw `ncrisc_noc_write_with_state` + one counter update per block variant (lcm permute zone 616 vs 798 ns) was **not** graduated. The op uses no kernel_lib helper on any path (pure data movement).
+
+All ideas measured: 3 graduated, 0 null (nulls only inside the menus). lcm 10889 → 2591 ns (4.2x; now below stock); image-path guards −12 to −53 %; no regression.
