@@ -33,13 +33,14 @@ from models.tt_dit.models.transformers.ming_image.transformer_ming_image import 
     MingImageTransformer,
     MingImageTransformerBlock,
     MingPrecision,
+    dit_topology,
     load_ming_dit_state_dict,
 )
 from models.tt_dit.parallel.config import DiTParallelConfig, ParallelFactor
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.utils import tensor as tensor_utils
 from models.tt_dit.utils.substate import substate
-from models.tt_dit.utils.test import line_params_req_exact_devices
+from models.tt_dit.utils.test import line_params_req_exact_devices, ring_params_req_exact_devices
 
 MING_WEIGHTS = Path(os.environ.get("MING_WEIGHTS", "Ming-Image-0.2-Design"))
 _REFERENCE = MING_WEIGHTS.parent.parent / "reference"  # <root>/weights/<checkpoint> -> <root>/reference
@@ -52,7 +53,9 @@ FLOOR_MARGIN = 1.1
 PCC_BAR = 0.9999
 RRMSE_BAR = 0.01
 MESH = [pytest.param((4, 8), 0, 1, id="4x8sp4tp8")]
-DEVICE_PARAMS = [{**line_params_req_exact_devices, "l1_small_size": 32768}]
+# The 1D ring fabric (the DiT CCLs then run as rings, `dit_topology`); MING_FABRIC=line for the line fabric
+FABRIC = line_params_req_exact_devices if os.environ.get("MING_FABRIC", "ring") == "line" else ring_params_req_exact_devices
+DEVICE_PARAMS = [{**FABRIC, "l1_small_size": 32768}]
 NUM_LINKS = 2
 FIDELITY = {"hifi2": ttnn.MathFidelity.HiFi2, "hifi4": ttnn.MathFidelity.HiFi4}
 MATMUL = os.environ.get("MING_DIT_MATMUL", "hifi4")  # MingPrecision default
@@ -193,7 +196,7 @@ def test_dit_blocks(mesh_device, sp_axis, tp_axis) -> None:
         pytest.skip(f"no 2048 DiT reference in {MING_REF_DIT}")
     res = _Results("dit_blocks_2048")
     parallel = _parallel(mesh_device, sp_axis, tp_axis)
-    ccl = CCLManager(mesh_device=mesh_device, num_links=NUM_LINKS, topology=ttnn.Topology.Linear)
+    ccl = CCLManager(mesh_device=mesh_device, num_links=NUM_LINKS, topology=dit_topology())
     model = _model(mesh_device, ccl, parallel, MingPrecision(), load=False)  # host helpers only
     config, state = _state()
 
@@ -314,7 +317,7 @@ def test_dit_forward(mesh_device, sp_axis, tp_axis, residual) -> None:
         pytest.skip(f"no 2048 DiT reference in {MING_REF_DIT}")
     res = _Results(f"dit_forward_2048_{MATMUL}_res{residual}")
     parallel = _parallel(mesh_device, sp_axis, tp_axis)
-    ccl = CCLManager(mesh_device=mesh_device, num_links=NUM_LINKS, topology=ttnn.Topology.Linear)
+    ccl = CCLManager(mesh_device=mesh_device, num_links=NUM_LINKS, topology=dit_topology())
     model = _model(mesh_device, ccl, parallel, MingPrecision(matmul=FIDELITY[MATMUL], residual_fp32=residual == "fp32"))
 
     cond = _load(MING_REF, "p0_cond_learnable").float()
@@ -364,7 +367,7 @@ def test_dit_forward_512(mesh_device, sp_axis, tp_axis, residual) -> None:
         pytest.skip(f"no 512 DiT reference in {MING_REF}")
     res = _Results(f"dit_forward_512_{MATMUL}_res{residual}")
     parallel = _parallel(mesh_device, sp_axis, tp_axis)
-    ccl = CCLManager(mesh_device=mesh_device, num_links=NUM_LINKS, topology=ttnn.Topology.Linear)
+    ccl = CCLManager(mesh_device=mesh_device, num_links=NUM_LINKS, topology=dit_topology())
     model = _model(mesh_device, ccl, parallel, MingPrecision(matmul=FIDELITY[MATMUL], residual_fp32=residual == "fp32"))
 
     for pi in (0, 1):

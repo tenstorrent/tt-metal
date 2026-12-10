@@ -32,7 +32,7 @@ from loguru import logger
 
 import ttnn
 from models.tt_dit.pipelines.ming_image.pipeline_ming_image import MingImagePipeline
-from models.tt_dit.utils.test import line_params_req_exact_devices
+from models.tt_dit.utils.test import line_params_req_exact_devices, ring_params_req_exact_devices
 
 MING_WEIGHTS = Path(os.environ.get("MING_WEIGHTS", "Ming-Image-0.2-Design"))
 MING_OUT = Path(os.environ.get("MING_OUT", "ming_image_out"))
@@ -48,7 +48,9 @@ STEPS = 12
 SEED = 0
 
 MESH = [pytest.param((4, 8), id="4x8sp4tp8")]
-DEVICE_PARAMS = [{**line_params_req_exact_devices, "l1_small_size": 32768}]
+# The 1D ring fabric (the DiT's CCLs then run as rings); MING_FABRIC=line for the line fabric
+FABRIC = line_params_req_exact_devices if os.environ.get("MING_FABRIC", "ring") == "line" else ring_params_req_exact_devices
+DEVICE_PARAMS = [{**FABRIC, "l1_small_size": 32768}]
 
 # Generous regression bars (seconds, warm, 4x8 at 160 W); a bar catches a pathology, not a tuned number.
 SLACK = 1.25

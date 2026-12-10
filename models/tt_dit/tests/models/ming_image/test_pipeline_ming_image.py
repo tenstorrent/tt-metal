@@ -32,7 +32,7 @@ from PIL import Image
 
 import ttnn
 from models.tt_dit.pipelines.ming_image.pipeline_ming_image import MingImagePipeline
-from models.tt_dit.utils.test import line_params_req_exact_devices
+from models.tt_dit.utils.test import line_params_req_exact_devices, ring_params_req_exact_devices
 
 MING_WEIGHTS = Path(os.environ.get("MING_WEIGHTS", "Ming-Image-0.2-Design"))
 _REFERENCE = MING_WEIGHTS.parent.parent / "reference"  # <root>/weights/<checkpoint> -> <root>/reference
@@ -52,7 +52,9 @@ CLIP_MARGIN = 3.0
 CLIP_FLOORS = [37.63, 35.77]  # reference 40.63 / 38.77 (job 268513), minus CLIP_MARGIN
 
 MESH = [pytest.param((4, 8), id="4x8sp4tp8")]
-DEVICE_PARAMS = [{**line_params_req_exact_devices, "l1_small_size": 32768}]
+# The 1D ring fabric (the DiT's CCLs then run as rings); MING_FABRIC=line for the line fabric
+FABRIC = line_params_req_exact_devices if os.environ.get("MING_FABRIC", "ring") == "line" else ring_params_req_exact_devices
+DEVICE_PARAMS = [{**FABRIC, "l1_small_size": 32768}]
 
 
 def _metrics(ref: torch.Tensor, out: torch.Tensor) -> tuple[float, float]:
