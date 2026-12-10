@@ -10,7 +10,7 @@
 #include "internal/debug/noc_zero_guard.h"
 #include "noc_address_backend.h"
 template <typename DSpecT>
-class TensorAccessor;
+struct TensorAccessor;
 
 struct UnicastEndpoint;
 struct MulticastEndpoint;

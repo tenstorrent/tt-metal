@@ -66,9 +66,6 @@ std::uint32_t _start() {
     }
 
     extern std::uint32_t __tdata_lma[];
-    extern std::uint32_t __ldm_tdata_start[];
-    extern std::uint32_t __ldm_tdata_end[];
-
     // Materialize __tdata_lma's address exactly once. The two references below (do_crt1 in the
     // thread-0 branch and do_thread_crt1) otherwise emit two R_RISCV_HI20 relocations for
     // __tdata_lma. On Quasar the XIP relocation pass (ElfFile::Impl::XIPify) pairs HI20<->LO12

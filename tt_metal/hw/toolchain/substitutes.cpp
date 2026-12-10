@@ -41,7 +41,7 @@ extern "C" void wzerorange(uint32_t* start, uint32_t* end) {
 }
 
 // Let the LTO decide if this needs to be inline.
-void l1_to_local_mem_copy(uint32_t* dst, uint32_t __attribute__((rvtt_l1_ptr)) * src, L1WordCount len_) {
+extern "C" void l1_to_local_mem_copy(uint32_t* dst, uint32_t __attribute__((rvtt_l1_ptr)) * src, L1WordCount len_) {
     int32_t len = static_cast<int32_t>(len_);
 #pragma GCC unroll 0
     while (len >= 3) {
