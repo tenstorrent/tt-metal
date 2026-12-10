@@ -1,0 +1,4 @@
+*.sqlite
+__pycache__/
+# Run output: about 30 MB per pair of models, and it holds local paths. Kept out of git for now.
+runs/

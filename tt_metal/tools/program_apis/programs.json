@@ -1,0 +1,35 @@
+{
+  "_comment": "MOCK DATA. The programs are invented and the models are stand-ins: each is a set of per-op tests from the repo, not a full model. See README.md.",
+
+  "platforms": {
+    "quasar-ttsim": {
+      "simulator": "~/.cache/ttsim/v1.17.1/quasar/libttsim_qsr.so",
+      "env": {
+        "TT_METAL_SLOW_DISPATCH_MODE": "1",
+        "TT_METAL_DISABLE_SFPLOADMACRO": "1",
+        "TT_METAL_QUASAR_NOC_API_VERSION": "1"
+      },
+      "timeout_per_test_s": 180
+    }
+  },
+
+  "models": {
+    "mock-cnn": {
+      "stands_in_for": "a CNN: per-op tests with YOLOv8 shapes",
+      "tests": "models/experimental/ops/quasar/tests/yolo_ops",
+      "pytest_args": ["-m", "emulator"]
+    },
+    "mock-llm": {
+      "stands_in_for": "a transformer LLM: per-op tests generated from a GPT-OSS graph capture",
+      "tests": "models/experimental/ops/quasar/tests/gpt_oss_ops",
+      "pytest_args": ["-m", "emulator"],
+      "env": {"TTNN_GRAPH_OPS_BF8_AS_BF16": "1"},
+      "env_note": "Quasar has no block-float formats; this is the suite's own switch to run its bfloat8 cases as bfloat16."
+    }
+  },
+
+  "programs": {
+    "mock-a": {"platform": "quasar-ttsim", "models": ["mock-cnn", "mock-llm"]},
+    "mock-b": {"platform": "quasar-ttsim", "models": ["mock-llm"]}
+  }
+}
