@@ -3239,3 +3239,28 @@ def test_tile_slice_large_outputs_one_program_over_output_rows(device):
     ]:
         run(rows, start, out_rows)
     assert device.num_program_cache_entries() == entries
+
+
+@pytest.mark.parametrize("fills_grid", [False, True], ids=["fewer_tiles_than_cores", "tile_per_core"])
+def test_tile_slice_row_free_hit_with_column_offset_and_batch(device, fills_grid):
+    """A row-free tile slice of a batched input that also starts at a column
+    offset, and on the batch and head dims, reuses its program at new input row
+    counts and start rows, and each output is exact."""
+    torch.manual_seed(0)
+    grid = device.compute_with_storage_grid_size()
+    cores = grid.x * grid.y
+    # [2, 3] of [3, 3] outer slices, 128 of 256 columns from column 32: 4 tiles wide.
+    out_rows = 32 * (cores // 4 + 1) if fills_grid else 32
+    assert (6 * out_rows * 128 // (32 * 32) >= cores) == fills_grid
+
+    def run(rows, start):
+        torch_input = torch.randn(3, 3, rows, 256, dtype=torch.bfloat16)
+        tt_input = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+        out = ttnn.slice(tt_input, [1, 0, start, 32], [3, 3, start + out_rows, 160])
+        assert torch.equal(ttnn.to_torch(out), torch_input[1:3, :, start : start + out_rows, 32:160])
+
+    run(out_rows + 64, 64)
+    entries = device.num_program_cache_entries()
+    for rows, start in [(out_rows + 128, 64), (out_rows + 320, 160), (2 * out_rows, 0)]:
+        run(rows, start)
+    assert device.num_program_cache_entries() == entries
