@@ -30,6 +30,7 @@ struct ForwardingChannelConstants {
     uint32_t completion_counter_addr;
     uint32_t free_slots_stream;
     uint32_t ch;
+    split_send::Ledger ledger;  // an inter-domain router's (router_inter_domain_split.hpp)
 };
 template <size_t CH>
 constexpr ForwardingChannelConstants forwarding_channel_constants() {
@@ -41,7 +42,8 @@ constexpr ForwardingChannelConstants forwarding_channel_constants() {
         SenderChannel<CH>::last_slot_addr,
         SenderChannel<CH>::completion_counter_addr,
         SenderChannel<CH>::free_slots_stream,
-        CH};
+        CH,
+        split_send::ledger_of<CH>()};
 }
 
 // visit_channel_with_work's, for a forwarding channel given by its constants, into the remote receiver channel whose
@@ -72,7 +74,7 @@ __attribute__((noinline)) void visit_forwarding_channel_out_of_line(
             if constexpr (is_inter_domain_router) {
                 const uint32_t payload = size - sizeof(PACKET_HEADER_TYPE);
                 if (payload > split_send::peer_payload) {
-                    sent = split_send::send(slot_addr, payload, 1, remote);
+                    sent = split_send::send(slot_addr, payload, 1, remote, c.ledger[progress.sent]);
                     split = true;
                 }
             }
@@ -101,14 +103,7 @@ __attribute__((noinline)) void visit_forwarding_channel_out_of_line(
         uint32_t completions = 0;
         if constexpr (is_inter_domain_router) {
             completions = split_send::take_completions(
-                reported,
-                progress.pieces_completed,
-                progress.sent,
-                progress.completed,
-                progress.next_slot_addr,
-                c.first_slot_addr,
-                c.last_slot_addr,
-                remote);
+                reported, progress.pieces_completed, progress.sent, progress.completed, c.ledger, remote);
         } else {
             completions = reported - progress.completed;
         }

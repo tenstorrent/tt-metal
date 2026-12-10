@@ -13,9 +13,11 @@
 //     header is put back once all are sent.
 //   - Splittable: unicast writes, fused with an atomic increment or not. Any other packet too large for a peer slot is
 //     dropped and counted (InterDomainRouterControl::oversized_drops).
-//   - Credits: the peer completes pieces, its counts per sender channel. A local slot is credited to its producer once
-//     every piece of its packet completed; until then the producer leaves it alone, so its header still says how many
-//     pieces it took.
+//   - Credits: the peer completes pieces, its counts per sender channel. A packet completes once all its pieces have,
+//     oldest first. Its piece count is noted at send, by the channel's count of packets sent over the link (the
+//     channel's piece ledger), not read back from its slot: a splitting router (scenario 3) credits a packet relayed to
+//     its aux router as it leaves, so a slot can be refilled while an older packet's pieces are still in flight, and
+//     the in-flight packets need not be the slots just behind the next one.
 
 namespace fabric_router::sender {
 
@@ -57,35 +59,64 @@ FORCE_INLINE uint32_t set_peer(uint32_t peer_slot_size) {
     return active ? (local_payload + peer_payload - 1) / peer_payload : 1;
 }
 
-// The pieces of the packet in the slot at `slot_addr`: 1 unless it is split, 0 for one dropped
-FORCE_INLINE uint32_t pieces_of(uint32_t slot_addr) {
-    const auto* header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(slot_addr);
-    const uint32_t payload = header->payload_size_bytes;
-    if (payload <= peer_payload) {
-        return 1;
+// A channel's piece ledger: an entry per packet in flight over the link, by the channel's link-sent count (a power of
+// two at least its slot count: a channel never has more packets in flight than slots, as its producer is credited no
+// more slots than completed and relayed packets). An entry holds the packet's pieces - 1: 0 (as reset) for a packet
+// sent whole, 0xFFFF for one dropped (no pieces). Only split and dropped packets write theirs.
+constexpr uint32_t ledger_size(uint32_t num_slots) {
+    uint32_t n = 1;
+    while (n < num_slots) {
+        n <<= 1;
     }
-    if (!splittable(header->noc_send_type)) {
-        return 0;
+    return n;
+}
+template <size_t CH>
+constexpr uint32_t ledger_slots = is_inter_domain_router ? ledger_size(SenderChannel<CH>::num_slots) : 1;
+template <size_t CH>
+inline uint16_t piece_ledger[ledger_slots<CH>] = {};
+
+constexpr uint16_t dropped = 0xFFFF;
+
+struct Ledger {
+    uint16_t* entries;
+    uint32_t mask;
+
+    FORCE_INLINE uint16_t& operator[](uint32_t sent_count) const { return entries[sent_count & mask]; }
+};
+template <size_t CH>
+constexpr Ledger ledger_of() {
+    if constexpr (is_inter_domain_router) {
+        return {piece_ledger<CH>, ledger_slots<CH> - 1};
+    } else {
+        return {nullptr, 0};
     }
-    return (payload + peer_payload - 1) / peer_payload;
+}
+
+// Every packet sent whole: at a reset, with nothing in flight
+FORCE_INLINE void clear(const Ledger& ledger) {
+    for (uint32_t i = 0; i <= ledger.mask; i++) {
+        ledger.entries[i] = 0;
+    }
 }
 
 // Sends the packet in the slot at `slot_addr`, `payload` bytes more than a peer slot holds, as pieces, each with its
-// packets-received update. Precondition: the TX queue is free. Returns false (nothing sent) when the peer has fewer
-// than its pieces' slots free, beyond the `min_free` - 1 a sender keeps (bubble flow control). A packet that can't be
-// split is dropped, as sent.
+// packets-received update, and notes its pieces in `entry` (its ledger entry). Precondition: the TX queue is free.
+// Returns false (nothing sent) when the peer has fewer than its pieces' slots free, beyond the `min_free` - 1 a sender
+// keeps (bubble flow control). A packet that can't be split is dropped, as sent.
 __attribute__((noinline, cold)) bool send(
-    uint32_t slot_addr, uint32_t payload, uint32_t min_free, PeerReceiverChannelProgress& remote) {
+    uint32_t slot_addr, uint32_t payload, uint32_t min_free, PeerReceiverChannelProgress& remote, uint16_t& entry) {
     auto* header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(slot_addr);
     const NocSendType type = header->noc_send_type;
     if (!splittable(type)) {
         inter_domain_control()->oversized_drops++;
+        entry = dropped;
         return true;
     }
     const uint32_t pieces = (payload + peer_payload - 1) / peer_payload;
     if (!remote.has_room(pieces + min_free - 1)) {
         return false;
     }
+    entry = static_cast<uint16_t>(pieces - 1);
     // unicast_write and unicast_seminc_fused share the write's address
     const uint64_t noc_address = header->command_fields.unicast_write.noc_address;
     header->payload_size_bytes = static_cast<uint16_t>(peer_payload);
@@ -124,32 +155,30 @@ __attribute__((noinline, cold)) bool send(
     return true;
 }
 
-// The packets a channel's `reported` piece completions (the peer's absolute count) complete, oldest first, from its
-// `completed` + 1st of `sent`; their pieces taken into `pieces_completed` and their slots freed in `remote`.
+// The packets a channel's `reported` piece completions (the peer's absolute count) complete, oldest first, from the
+// `completed`-th of `in_flight`; their pieces taken into `pieces_completed`, their ledger entries reset and their peer
+// slots freed in `remote`.
 __attribute__((noinline, cold)) uint32_t settle(
     uint32_t reported,
     uint32_t& pieces_completed,
+    uint32_t completed,
     uint32_t in_flight,
-    uint32_t next_slot_addr,
-    uint32_t first_slot_addr,
-    uint32_t last_slot_addr,
+    const Ledger& ledger,
     PeerReceiverChannelProgress& remote) {
-    const uint32_t back = in_flight * channel_buffer_size;
-    uint32_t slot = next_slot_addr >= first_slot_addr + back
-                        ? next_slot_addr - back
-                        : next_slot_addr + (last_slot_addr + channel_buffer_size - first_slot_addr) - back;
+    ASSERT(in_flight <= ledger.mask + 1);
     uint32_t available = reported - pieces_completed;
     uint32_t packets = 0;
     while (packets < in_flight) {
-        const uint32_t pieces = pieces_of(slot);
+        uint16_t& entry = ledger[completed + packets];
+        const uint32_t pieces = static_cast<uint16_t>(entry + 1);
         if (pieces > available) {
             break;
         }
+        entry = 0;
         available -= pieces;
         pieces_completed += pieces;
         remote.add_free_slots(pieces);
         packets++;
-        slot = slot == last_slot_addr ? first_slot_addr : slot + channel_buffer_size;
     }
     return packets;
 }
@@ -161,9 +190,7 @@ FORCE_INLINE uint32_t take_completions(
     uint32_t& pieces_completed,
     uint32_t sent,
     uint32_t completed,
-    uint32_t next_slot_addr,
-    uint32_t first_slot_addr,
-    uint32_t last_slot_addr,
+    const Ledger& ledger,
     PeerReceiverChannelProgress& remote) {
     if (!active) {
         const uint32_t n = reported - pieces_completed;
@@ -171,8 +198,7 @@ FORCE_INLINE uint32_t take_completions(
         remote.add_free_slots(n);
         return n;
     }
-    return settle(
-        reported, pieces_completed, sent - completed, next_slot_addr, first_slot_addr, last_slot_addr, remote);
+    return settle(reported, pieces_completed, completed, sent - completed, ledger, remote);
 }
 
 }  // namespace split_send

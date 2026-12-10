@@ -219,6 +219,9 @@ __attribute__((noinline, cold)) void reset_link(const RuntimeArgs& args) {
             auto& state = carried_forwarding.template get<CH>();
             return_forwarding_slots(state.progress, state.upstream_free_slots_addr, SenderChannel<CH>::first_level_ack);
         }
+        if constexpr (is_sender_channel_serviced[CH]) {
+            split_send::clear(split_send::ledger_of<CH>());
+        }
     });
 }
 

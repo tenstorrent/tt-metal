@@ -611,7 +611,12 @@ FORCE_INLINE bool send(
     bool split = false;
     if constexpr (is_inter_domain_router) {
         if (payload_size > split_send::peer_payload) {
-            if (!split_send::send(slot_addr, payload_size, SenderChannel<CH>::remote_free_slots_to_send, remote)) {
+            if (!split_send::send(
+                    slot_addr,
+                    payload_size,
+                    SenderChannel<CH>::remote_free_slots_to_send,
+                    remote,
+                    split_send::ledger_of<CH>()[sent])) {
                 return false;
             }
             split = true;
@@ -766,9 +771,7 @@ FORCE_INLINE void visit_worker(
                 progress.pieces_completed,
                 progress.sent,
                 progress.completed,
-                progress.next_slot_addr,
-                SenderChannel<CH>::first_slot_addr,
-                SenderChannel<CH>::last_slot_addr,
+                split_send::ledger_of<CH>(),
                 remote);
         } else {
             completions = reported_completions - progress.completed;
@@ -828,14 +831,7 @@ FORCE_INLINE void visit_channel_with_work(
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SenderChannel<CH>::completion_counter_addr);
         if constexpr (is_inter_domain_router) {
             completions = split_send::take_completions(
-                reported,
-                state.progress.pieces_completed,
-                sent,
-                completed,
-                state.progress.next_slot_addr,
-                SenderChannel<CH>::first_slot_addr,
-                SenderChannel<CH>::last_slot_addr,
-                remote);
+                reported, state.progress.pieces_completed, sent, completed, split_send::ledger_of<CH>(), remote);
         } else {
             completions = reported - completed;
         }

@@ -888,12 +888,22 @@ TEST(InterDomain, RelayingPlanes) {
     }
     const fs::path dir(dir_env);
 
-    // scenario 3: this domain routes on fewer planes than it has links
+    // scenario 3: this domain routes on fewer planes than it has links. TT_INTER_DOMAIN_PAYLOAD_BYTES: this domain's
+    // packet payload (the fabric's default otherwise); its relay packets are no larger, and a peer with smaller packets
+    // gets them split, by the routers owning planes and their aux routers alike.
     const auto routing_planes = env_u32(("TT_INTER_DOMAIN_ROUTING_PLANES_" + std::to_string(*domain)).c_str());
+    FabricRouterConfig router_config{};
+    if (const auto payload = env_u32("TT_INTER_DOMAIN_PAYLOAD_BYTES")) {
+        router_config.max_packet_payload_size_bytes = *payload;
+    }
     SetFabricConfig(
         FabricConfig::FABRIC_2D,
         FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE,
-        routing_planes ? std::optional<uint8_t>(*routing_planes) : std::nullopt);
+        routing_planes ? std::optional<uint8_t>(*routing_planes) : std::nullopt,
+        FabricTensixConfig::DISABLED,
+        FabricUDMMode::DISABLED,
+        FabricManagerMode::DEFAULT,
+        router_config);
     auto mesh =
         distributed::MeshDevice::create(distributed::MeshDeviceConfig(distributed::SystemMesh::instance().shape()));
     const auto& mesh_graph = MetalContext::instance().get_control_plane().get_mesh_graph();
@@ -1038,6 +1048,24 @@ TEST(InterDomain, RelayingPlanes) {
     const std::vector<RoutedPort> peer_slotted = into(peer_routed, domain_rx);
     ASSERT_LE(domain_slotted.size() * 3, kRelayMaxSlots);
     ASSERT_LE(peer_slotted.size() * 3, kRelayMaxSlots);
+    // each domain's relay packets: kRelayPacketSize, or its payload where smaller (a slot is its header and payload,
+    // the header the same in both domains); a stream is kRelayPackets of them
+    ASSERT_FALSE(mine_routed.empty() || peer_routed.empty());
+    const auto payload = static_cast<uint32_t>(
+        MetalContext::instance().get_control_plane().get_fabric_context().get_fabric_max_payload_size_bytes());
+    const uint32_t header_bytes = mine_routed.front().md.max_packet_size_bytes - payload;
+    const uint32_t peer_payload = peer_routed.front().md.max_packet_size_bytes - header_bytes;
+    const uint32_t relay_packet = std::min(kRelayPacketSize, payload);
+    const uint32_t relay_bytes = kRelayPackets * relay_packet;
+    const uint32_t peer_relay_bytes = kRelayPackets * std::min(kRelayPacketSize, peer_payload);
+    log_info(
+        tt::LogTest,
+        "domain {}: {} B payload, {} B relay packets; peer domain {}: {} B payload",
+        *domain,
+        payload,
+        relay_packet,
+        *peer_domain,
+        peer_payload);
     // a plane down: a relaying router in either domain (a domain whose down links are past its chips' planes has no
     // router on them, so none relays there)
     if (planes_down) {
@@ -1217,7 +1245,7 @@ TEST(InterDomain, RelayingPlanes) {
         IDevice* dev = device_of.at(pr.from_asic);
         const CoreCoord core{0, 1};
         const uint32_t base = dev->allocator()->get_base_allocator_addr(HalMemType::L1);
-        std::vector<uint32_t> data(kRelayBytes / 4);
+        std::vector<uint32_t> data(relay_bytes / 4);
         for (uint32_t w = 0; w < data.size(); ++w) {
             data[w] = relay_pattern(*domain, slot, probe_round, w);
         }
@@ -1235,7 +1263,7 @@ TEST(InterDomain, RelayingPlanes) {
             base + kRelaySrcOffset,
             base + kHeaderOffset,
             kRelayPackets,
-            kRelayPacketSize,
+            relay_packet,
             0,  // straight out of its chip
             0,
             0,
@@ -1259,9 +1287,9 @@ TEST(InterDomain, RelayingPlanes) {
         do {
             std::vector<uint32_t> got;
             tt::tt_metal::detail::ReadFromDeviceL1(
-                device_of.at(pr.to_asic), kCore, rx.at(pr.to_asic).addr + slot * kRelayBytes, kRelayBytes, got);
+                device_of.at(pr.to_asic), kCore, rx.at(pr.to_asic).addr + slot * kRelayBytes, peer_relay_bytes, got);
             bad = 0;
-            for (uint32_t w = 0; w < kRelayBytes / 4; ++w) {
+            for (uint32_t w = 0; w < peer_relay_bytes / 4; ++w) {
                 bad += got[w] != relay_pattern(*peer_domain, slot, probe_round, w);
             }
         } while (bad != 0 && std::chrono::steady_clock::now() < deadline);
@@ -1378,7 +1406,7 @@ TEST(InterDomain, RelayingPlanes) {
                 const CoreCoord core{slot % grid.x, 1 + slot / grid.x};
                 ASSERT_LT(core.y, grid.y) << "more streams than worker cores";
                 const uint32_t base = dev->allocator()->get_base_allocator_addr(HalMemType::L1);
-                std::vector<uint32_t> data(kRelayBytes / 4);
+                std::vector<uint32_t> data(relay_bytes / 4);
                 for (uint32_t w = 0; w < data.size(); ++w) {
                     data[w] = relay_pattern(*domain, slot, round, w);
                 }
@@ -1396,7 +1424,7 @@ TEST(InterDomain, RelayingPlanes) {
                     base + kRelaySrcOffset,
                     base + kHeaderOffset,
                     kRelayPackets,
-                    kRelayPacketSize,
+                    relay_packet,
                     behind.has_value(),
                     behind ? behind->chip_id : 0,
                     behind ? *behind->mesh_id : 0,
@@ -1511,7 +1539,7 @@ TEST(InterDomain, RelayingPlanes) {
                     device_of.at(asic), kCore, rx.at(asic).addr, kRelayMaxSlots * kRelayBytes, got);
                 bad.clear();
                 for (uint32_t slot : slots) {
-                    for (uint32_t w = 0; w < kRelayBytes / 4; ++w) {
+                    for (uint32_t w = 0; w < peer_relay_bytes / 4; ++w) {
                         bad[slot] += got[slot * kRelayBytes / 4 + w] != relay_pattern(*peer_domain, slot, round, w);
                     }
                 }
