@@ -31,6 +31,12 @@ WRITER = str(KERNEL_DIR / "matmul_reduce_scatter_writer.cpp")
 MAX_KB = 64  # K tiles per K-block (largest divisor of Kt <= MAX_KB that fits L1): few multicast rounds per piece
 W_DEPTH = 2  # W K-blocks in flight
 HANDOFF_SLOTS = 4  # bf16 pieces per matmul core in flight to the workers (piece k in slot k % HANDOFF_SLOTS)
+HANDOFF_FOR_KB_FLOOR = True  # per call: HS_LOW handoff slots when HANDOFF_SLOTS would leave a lane a K-block <
+# KB_MIN_STEPS in L1 and HS_LOW restores it (zone profile, GLM FFN packed2: K-block 8 -> 48 small steps whose fixed
+# costs dominate; 2 slots give K-block 16: 318.9 -> 305.8 us; no other case changes plan). False: always HANDOFF_SLOTS.
+HS_LOW = 2
+KB_MIN_STEPS = 16
+_HS_FIT = HANDOFF_SLOTS  # the slot count _fit_l1 charges (build_plan's retry sets it)
 PKT_BATCH = 4  # packets per worker-reader barrier (gather + arrival reads)
 PKT_DEPTH = 2 * PKT_BATCH  # packets per worker CB
 INC_EVERY = 4  # fused write + arrival increment on every INC_EVERY-th packet of an item (and its last)
@@ -325,7 +331,7 @@ def _fit_l1(mt, nt, Kt, ta, tw, rows_const, cols_const, max_kb=None, extra=0, re
             if (a_res or w_res) and kb < min(Kt, res_min_kb):
                 break
             nkb = Kt // kb
-            common = (mt * nt * 4096 if nkb > 1 else 0) + HANDOFF_SLOTS * mt * nt * TB + extra
+            common = (mt * nt * 4096 if nkb > 1 else 0) + _HS_FIT * mt * nt * TB + extra
             a_b = mt * Kt * ta if a_res else 2 * mt * kb * ta
             w_b = Kt * nt * tw if w_res else W_DEPTH * kb * nt * tw
             if common + a_b + w_b <= L1_BUDGET:
@@ -517,6 +523,21 @@ def build_plan(
                 geo, l1arr = g1, True
         except ValueError:
             pass
+    hs = HANDOFF_SLOTS
+    kmin = lambda g: min(l.kb for l in g["lanes"])
+    if HANDOFF_FOR_KB_FLOOR and kmin(geo) < min(KB_MIN_STEPS, K // 32):
+        global _HS_FIT
+        _HS_FIT = HS_LOW
+        try:
+            g2 = plan_geometry(*args, chunks, fidelity, ring, l1arr)
+            key = lambda g: [(l.C, l.Co, l.a_res, l.w_res) for l in g["lanes"]]
+            if key(g2) == key(geo) and kmin(g2) > kmin(geo):
+                geo, hs = g2, HS_LOW
+        except ValueError:
+            pass
+        finally:
+            _HS_FIT = HANDOFF_SLOTS
+    geo["hs"] = hs
     geo["l1arr"] = l1arr
     geo.update(M=M, K=K, N=N, G=G, ring=ring, L=num_links, scatter_dim=scatter_dim, cluster_axis=cluster_axis)
     return geo
@@ -698,7 +719,7 @@ def create_mesh_program_descriptor(a, w, out, scratch_factory, geo, compute_kern
     )
     plan_key = [("MRS_PLAN", f"{Mt}_{Kt}_{Nt}_{G}_{L}_{int(ring)}_{sd}_{'_'.join(str(l.npo) for l in lanes)}")]
     plan_key += [
-        ("MRS_HS", str(HANDOFF_SLOTS)),
+        ("MRS_HS", str(geo.get("hs", HANDOFF_SLOTS))),
         ("MRS_SEM_READY0", str(SEM_READY[0])),
         ("MRS_SEM_BASE0", str(SEM_BASE[0])),
         ("MRS_SEM_DONE0", str(SEM_DONE_G[0])),
@@ -748,7 +769,7 @@ def create_mesh_program_descriptor(a, w, out, scratch_factory, geo, compute_kern
             cbs += [
                 _cb(CB_ACT, a_tiles, ta, a.dtype, act_crs),
                 _cb(CB_WEIGHT, w_tiles, tw, w.dtype, act_crs),
-                _cb(CB_HANDOFF, HANDOFF_SLOTS * lane.P, TB, ttnn.bfloat16, act_crs),
+                _cb(CB_HANDOFF, geo.get("hs", HANDOFF_SLOTS) * lane.P, TB, ttnn.bfloat16, act_crs),
             ]
             if lane.nkb > 1:
                 cbs.append(_cb(CB_INTERM, lane.P, 4096, ttnn.float32, act_crs))
