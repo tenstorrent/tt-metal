@@ -295,13 +295,8 @@ MATMUL_FORMAT = (
 FULL_MATMUL_SHAPES = [((TILE_DIM, TILE_DIM), (TILE_DIM, TILE_DIM))]
 
 
-def heavyweight_golden_applies(
-    *,
-    formats,
-    input_A_tile_dimensions,
-    input_B_tile_dimensions,
-):
-    """Full 32x32 tiles, no MX or 2x formats, A and B formats equal.
+def heavyweight_golden_applies(formats):
+    """No MX or 2x formats, A and B formats equal.
 
     Only the single-tile case was checked against hardware, by hand.
     """
@@ -310,8 +305,6 @@ def heavyweight_golden_applies(
         and not formats.input_format.is_mx_format()
         and not formats.output_format.is_mx_format()
         and formats.register_format_hint is None
-        and tuple(input_A_tile_dimensions) == (TILE_DIM, TILE_DIM)
-        and tuple(input_B_tile_dimensions) == (TILE_DIM, TILE_DIM)
     )
 
 
@@ -849,11 +842,7 @@ def _run_matmul_test(
 
     if not is_perf:
         torch_format = format_dict[formats.output_format]
-        use_heavyweight = heavyweight_golden_applies(
-            formats=formats,
-            input_A_tile_dimensions=input_A_tile_dimensions,
-            input_B_tile_dimensions=input_B_tile_dimensions,
-        )
+        use_heavyweight = heavyweight_golden_applies(formats)
         src_A_golden = src_A
         src_B_golden = src_B
         if formats.input_format.is_mx_format():
@@ -913,14 +902,21 @@ def _run_matmul_test(
                 # bytes the golden read. One format list for both calls, so the
                 # pack and the decode cannot disagree about an operand.
                 operand_formats = [formats.input_format, formats.input_format_B]
+                layout = MatmulLayout(
+                    rt_dim=rt_dim,
+                    ct_dim=ct_dim,
+                    kt_dim=kt_dim,
+                    tile_dims_A=input_A_tile_dimensions,
+                    tile_dims_B=input_B_tile_dimensions,
+                )
                 stimuli_A, stimuli_B = generate_golden.pack_stimuli(
-                    [stimuli_A, stimuli_B], operand_formats
+                    [stimuli_A, stimuli_B], operand_formats, layout=layout
                 )
                 golden_tensor = generate_golden.run(
                     [stimuli_A, stimuli_B],
                     operand_formats,
                     formats.output_format,
-                    layout=MatmulLayout(rt_dim=rt_dim, ct_dim=ct_dim, kt_dim=kt_dim),
+                    layout=layout,
                     dest_acc=dest_acc == DestAccumulation.Yes,
                     # A Float32 input does not name its own register family, so
                     # a 16-bit Dest needs the format the harness configured.
