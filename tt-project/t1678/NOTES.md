@@ -103,3 +103,51 @@ Next step at the wake:
    'Proposal: ...' follow-up. Else step 4: after Quad's back note, `WINDOW_WAIT=0 ttp detach chainref1678 --idle-ok
    "..." -- bash tt-project/t1678/chainref1678.sh` (about 125 min at 24 threads), move the device samples (E, B00..B49,
    R*, layout files) to yyz2-c31u02 through the project host, run `cmpblk1678.py` there at nice 19, read the rule.
+
+## Run 6461 (20:50 EST 12-09): job A read; step 4 prepared, waits for yyz2-c31u02
+
+Job A (the one device job so far, c1210-0117-1 on yyz2-d30u08, 20:19-20:22 EST 12-09, rc 0, device closed):
+`RESULT1678 S=ok O=ok twinS=equal`. Results fetched to `/home/smarton/fasth3/data/t1678/jobA/` (rows.json).
+
+    forward 1, velocity   12-42     0-11    43-71      all     (PCC, pools of latent frames)
+    twin (#1663) / fp32  0.7363   0.9042   0.9386   0.8459
+    arm S / fp32         0.7363   0.9042   0.9386   0.8459    as served; bytes-equal to the twin (max abs diff 0.0)
+    arm O / fp32         0.7430   0.9041   0.9428   0.8507    the seven switches off
+    arm O / arm S        0.9713   0.9884   0.9925   0.9827    the switches do act (rel err 0.24 in 12-42)
+
+Read by RULE-1678.md: arm O is 0.7430 in frames 12-42, far under 0.95: the switchable optimizations of ours do not
+explain it. No switch bisect; step 4 (per block) follows. `FIRST:` note sent, obligation progress recorded.
+
+Records check: no per-block outputs of the authors' fp32 forward 1 exist (`t1542/.../block-ckpt.pt` is one resume
+tensor of 77690 x 5376 fp32, task 1659 kept forward00.pt only). The CPU forward with hooks has to run.
+
+yyz2-c31u02 is paused (Quad's note 07807f53396ffa4a: tray test, back at the latest about 02:00 EST 12-10). The
+coordinator's update: nothing starts, is copied or read there before it passes on Quad's back note.
+
+Done in this run:
+- `chainall1678.sh [pull|all]`: step 4 as one detached chain (pull of the device samples to the project host, the
+  wait for the pause, chainref1678.sh, the samples to c31u02, the wait for ref/DONE, cmpblk1678.py there, the table
+  to `/home/smarton/fasth3/data/t1678/blk/blk1678.json` and `.txt`). Markers in `/home/smarton/fasth3/data/t1678/chainall/`.
+- `chainall1678.sh pull` runs detached as `pull1678b` (run 6461): E, B00..B49, R*, layout files and meta.json of both
+  arms from yyz2-d30u08, in holds of its lane lock of at most 4 min (at 20:50 EST it queued behind task 1679's chain).
+  It touches no other box. Not needed for the next step: `all` resumes it.
+- `probe-go1678.sh`: exit 0 once c31u02's lock is no longer paused, or after 03:00 EST 12-10.
+
+### Next step (exactly)
+1. Read the coordinator's update (`ttp steer`): Quad's back note for yyz2-c31u02. Run
+   `bash tt-project/t1678/probe-go1678.sh`. If it says the box is still paused (it passed by the clock): start
+   nothing; `ttp note` that step 4 has not started; hand off `waiting` with
+   `retry_when` `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp lock --probe yyz2-c31u02`, wake_tier light,
+   the same next step.
+2. Else, from the project root:
+   `ttp detach chainall1678 --idle-ok "waits on yyz2-c31u02: the CPU reference forward and the lock" -- bash tt-project/t1678/chainall1678.sh all`
+   and hand off `waiting` with the `retry_when` it prints (`ttp detach --check .../chainall1678.rc`), wake_tier
+   standard, no next_step. The reference waits on the box for task 1495's render (one render per host) and takes
+   about 125 min at 24 threads.
+3. The wake after it (standard): read the chain's log (the table is printed at its end; last line
+   `CHAINALL1678 done rc=0`) and `blk/blk1678.json`; read the rule on arm S (E >= 0.99 in 12-42; the first block more
+   than 0.03 under the block before it; else no single block). Record the files on c31u02 with
+   `ttp machines change add yyz2-c31u02 "..." --undo "..." --expires 3d`. If a block is named and budget allows:
+   one more job of at most 600 s on yyz2-d30u08 for the op inside it (2 of 3 device jobs are left), from the kept
+   F tensors of the block before; else the final hand-off (first line: which of the three ends).
+Hand-off cells so far: arm-served 0.7363 / 0.9042 / 0.9386, arm-alloff 0.7430 / 0.9041 / 0.9428, cause open.
