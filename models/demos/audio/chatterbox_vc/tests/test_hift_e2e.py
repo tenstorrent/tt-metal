@@ -5,6 +5,7 @@
 """Full device vocoder (bucketed, traced) vs torch HiFT on the same mel, at two lengths.
 python -m models.demos.audio.chatterbox_vc.tests.test_hift_e2e /work/ref_out.pt"""
 
+import os
 import sys
 
 import torch
@@ -19,7 +20,7 @@ def main(path):
     m = ChatterboxVC.from_pretrained("cpu")
     h = m.s3gen.mel2wav.eval()
     mel0 = torch.load(path)["mel"].float()
-    dev = ttnn.open_device(device_id=0, l1_small_size=262144, trace_region_size=1 << 30)
+    dev = ttnn.open_device(device_id=int(os.environ.get("CB_DEVICE", "0")), l1_small_size=262144, trace_region_size=1 << 30)
     try:
         voc = TtHiFTVocoder(dev, h)
         for frames in (500, 333, 120):

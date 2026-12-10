@@ -7,6 +7,7 @@
 Run on a device host:  python -m models.demos.audio.chatterbox_vc.tests.test_estimator_pcc /work/est_io.pt
 """
 
+import os
 import sys
 import time
 
@@ -36,7 +37,7 @@ def main(path, t_pad=1024):
 
     est = ChatterboxVC.from_pretrained("cpu").s3gen.flow.decoder.estimator.eval()
     rec = torch.load(path)["rec"]
-    dev = ttnn.open_device(device_id=0, trace_region_size=400 << 20)
+    dev = ttnn.open_device(device_id=int(os.environ.get("CB_DEVICE", "0")), trace_region_size=400 << 20)
     try:
         tt = TtCfmEstimator(dev, est, t_pad)
         t_real = rec[0]["inp"]["x"].shape[-1]

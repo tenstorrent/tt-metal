@@ -4,6 +4,7 @@
 
 """PCC of the ttnn conformer encoder (+proj) vs torch.  python -m models.demos.audio.chatterbox_vc.tests.test_encoder_pcc /work/ref_out.pt"""
 
+import os
 import sys
 import time
 
@@ -30,7 +31,7 @@ def main(path, t_in=512):
         emb = fl.input_embedding(token.long())  # mask is all ones for batch 1
         h, _ = fl.encoder(emb, torch.tensor([n]))
         ref = fl.encoder_proj(h)  # [1, 2n, 80]
-    dev = ttnn.open_device(device_id=0, trace_region_size=400 << 20)
+    dev = ttnn.open_device(device_id=int(os.environ.get("CB_DEVICE", "0")), trace_region_size=400 << 20)
     try:
         enc = TtUpsampleEncoder(dev, fl.encoder, fl.encoder_proj, t_in)
         enc.set_length(n)

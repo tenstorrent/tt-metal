@@ -31,7 +31,7 @@ extra ~0.5 s (S3Gen `embed_ref` on the host), cached by content hash afterwards.
 
 ### Quality levers that change the output (not enabled by default)
 
-`CB_STEPS=n` Euler steps (default 10) and `CB_PROMPT_S=s` seconds of reference prompt (default 10) scale the flow cost
+`CB_STEPS=n` Euler steps (default 3 since the 2026-12-10 listening tests; the original model uses 10) and `CB_PROMPT_S=s` seconds of reference prompt (default 10) scale the flow cost
 (sequence length and step count). Measured totals for 10 s of speech: 6 steps 0.38 s; 4 steps 0.32 s; 5 s prompt 0.44 s;
 6 steps + 5 s prompt 0.33 s; 4 steps + 3 s prompt 0.27 s. Their effect on voice similarity has not been evaluated.
 

@@ -4,6 +4,7 @@
 
 """python -m models.demos.audio.chatterbox_vc.tests.demo speech.wav reference.wav out.wav [reps]"""
 
+import os
 import sys
 
 import soundfile as sf
@@ -16,7 +17,7 @@ from models.demos.audio.chatterbox_vc.tt.vc import TtChatterboxVC
 def main(speech, ref, out, reps=3):
     from chatterbox.vc import ChatterboxVC
 
-    dev = ttnn.open_device(device_id=0, l1_small_size=262144, trace_region_size=1 << 30)
+    dev = ttnn.open_device(device_id=int(os.environ.get("CB_DEVICE", "0")), l1_small_size=262144, trace_region_size=1 << 30)
     try:
         vc = TtChatterboxVC(dev, ChatterboxVC.from_pretrained("cpu"))
         rd = vc.voice(ref)

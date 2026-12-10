@@ -7,6 +7,7 @@
 python -m models.demos.audio.chatterbox_vc.tests.bench_lengths REF.wav [REF2.wav ...] -- SPEECH.wav [...]
 """
 
+import os
 import sys
 import time
 
@@ -19,7 +20,7 @@ from models.demos.audio.chatterbox_vc.tt.vc import TtChatterboxVC
 def main(refs, clips):
     from chatterbox.vc import ChatterboxVC
 
-    dev = ttnn.open_device(device_id=0, l1_small_size=262144, trace_region_size=1 << 30)
+    dev = ttnn.open_device(device_id=int(os.environ.get("CB_DEVICE", "0")), l1_small_size=262144, trace_region_size=1 << 30)
     try:
         tt = TtChatterboxVC(dev, ChatterboxVC.from_pretrained("cpu"))
         tt.warmup([384, 512, 640, 768, 896, 1024], list(range(128, 1537, 128)))

@@ -51,7 +51,22 @@ def load():
     vc.warmup(WARM_TOKENS, list(range(128, 1537, 128)))
     print(f"warmed {WARM_TOKENS} token buckets in {time.perf_counter() - t0:.0f}s", flush=True)
     state.update(vc=vc, lock=threading.Lock(), voices=collections.OrderedDict())
+    prime(vc)
     ready.set()
+
+
+def prime(vc):
+    """One throw-away conversion so the first real request doesn't pay for cold host paths (tokenizer, voice analysis)."""
+    import numpy as np  # noqa: PLC0415
+
+    with tempfile.TemporaryDirectory() as folder:
+        speech, ref = os.path.join(folder, "s.wav"), os.path.join(folder, "r.wav")
+        rng = np.random.default_rng(0)
+        for path, seconds in ((speech, 3), (ref, 12)):
+            soundfile.write(path, (0.05 * rng.standard_normal(24000 * seconds)).astype("float32"), 24000)
+        t0 = time.perf_counter()
+        vc.convert(speech, vc.voice(ref, cache=False))
+        print(f"primed in {time.perf_counter() - t0:.1f}s", flush=True)
 
 
 def voice_for(reference_bytes, path):

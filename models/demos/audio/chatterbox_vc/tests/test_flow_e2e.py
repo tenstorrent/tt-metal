@@ -7,6 +7,7 @@
 python -m models.demos.audio.chatterbox_vc.tests.test_flow_e2e /work/ref_out.pt
 """
 
+import os
 import sys
 import time
 
@@ -27,7 +28,7 @@ def main(path):
     m = ChatterboxVC.from_pretrained("cpu")
     d = torch.load(path)
     tok, rd, ref_mel = d["tok"], d["rd"], None
-    dev = ttnn.open_device(device_id=0, trace_region_size=400 << 20)
+    dev = ttnn.open_device(device_id=int(os.environ.get("CB_DEVICE", "0")), trace_region_size=400 << 20)
     try:
         f = TtFlow(dev, m.s3gen)
         torch.manual_seed(0)

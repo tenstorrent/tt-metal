@@ -22,7 +22,7 @@ def main(out, ref, clips):
     from chatterbox.vc import ChatterboxVC
 
     os.makedirs(out, exist_ok=True)
-    dev = ttnn.open_device(device_id=0, l1_small_size=262144, trace_region_size=1 << 30)
+    dev = ttnn.open_device(device_id=int(os.environ.get("CB_DEVICE", "0")), l1_small_size=262144, trace_region_size=1 << 30)
     try:
         vc = ChatterboxVC.from_pretrained("cpu")
         tt = TtChatterboxVC(dev, vc)

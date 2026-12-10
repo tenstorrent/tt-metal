@@ -4,6 +4,7 @@
 
 """Device HiFT decode vs torch on the same mel and source.  python -m ...tests.test_hift_pcc /work/ref_out.pt"""
 
+import os
 import sys
 import time
 
@@ -33,7 +34,7 @@ def main(path):
         h.conv_post.register_forward_hook(lambda mod, i, o: cap.__setitem__("o", o.clone()))
         ref_wav = h.decode(x=mel, s=s)
     ref = cap["o"]  # [1,18,Ts]
-    dev = ttnn.open_device(device_id=0, l1_small_size=262144, trace_region_size=1 << 29)
+    dev = ttnn.open_device(device_id=int(os.environ.get("CB_DEVICE", "0")), l1_small_size=262144, trace_region_size=1 << 29)
     try:
         tt = TtHiFT(dev, h)
         up = lambda a: ttnn.from_torch(a.transpose(1, 2)[:, None].contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)  # noqa: E731

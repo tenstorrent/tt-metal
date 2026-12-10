@@ -5,6 +5,7 @@
 """Measures the per-step cost of the estimator's op graph at several sequence lengths in a trace. At T=32 there is
 almost no data, so what remains is launch/dependency latency of the ~800 ops: the floor for this op graph."""
 
+import os
 import time
 
 import torch
@@ -17,7 +18,7 @@ def main():
     from chatterbox.vc import ChatterboxVC
 
     est = ChatterboxVC.from_pretrained("cpu").s3gen.flow.decoder.estimator.eval()
-    dev = ttnn.open_device(device_id=0, trace_region_size=1 << 29)
+    dev = ttnn.open_device(device_id=int(os.environ.get("CB_DEVICE", "0")), trace_region_size=1 << 29)
     try:
         for t in (32, 128, 256, 512, 1024, 2048):
             tt = TtCfmEstimator(dev, est, t, sdpa_chunk=min(256, t))

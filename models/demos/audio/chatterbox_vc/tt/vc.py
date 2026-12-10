@@ -29,7 +29,7 @@ class TtChatterboxVC:
     def __init__(self, device, vc):
         self.device = device
         self.vc = vc
-        self.flow = TtFlow(device, vc.s3gen, n_timesteps=int(os.environ.get("CB_STEPS", "10")))
+        self.flow = TtFlow(device, vc.s3gen, n_timesteps=int(os.environ.get("CB_STEPS", "3")))
         if os.environ.get("CB_PROMPT_S"):  # shorter reference prompt (changes the output slightly; default is 10 s)
             vc.DEC_COND_LEN = int(float(os.environ["CB_PROMPT_S"]) * 24000)
         self.vocoder = None if os.environ.get("CB_HIFT_CPU") else TtHiFTVocoder(device, vc.s3gen.mel2wav)
