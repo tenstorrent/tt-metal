@@ -1062,8 +1062,16 @@ void JitBuildState::write_xip_elf(const std::string& elf_path) {
     ll_api::ElfFile elf;
     elf.ReadImage(elf_path);
     elf.MakeExecuteInPlace();
-    jit_build::utils::FileRenamer out_file(elf_path + ".xip.elf");
-    elf.WriteImage(out_file.path());
+    const std::string xip_path = elf_path + ".xip.elf";
+    const std::string temp_path = jit_build::utils::FileRenamer::generate_temp_path(xip_path);
+    try {
+        elf.WriteImage(temp_path);
+        fs::rename(temp_path, xip_path);
+    } catch (...) {
+        std::error_code ec;
+        fs::remove(temp_path, ec);
+        throw;
+    }
 }
 
 void JitBuildState::xipify(const string& out_dir) const { write_xip_elf(out_dir + target_name_ + ".elf"); }
