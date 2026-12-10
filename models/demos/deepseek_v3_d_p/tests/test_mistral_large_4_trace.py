@@ -23,13 +23,9 @@ trace is the adapter's (``test_prefill_trace_default``, PREFILL_TRACE_DIR overri
   the block's routing rows. The trace recomputed its routing from the gate weight in fp32 (REPORT.md), so near-equal
   expert scores can differ.
 
-Bars: the values below are regression bounds set under the device values the work notes record (.2.20), not
-accuracy bars; the owner sets those. The reference self-noise beside the global bounds is the CPU oracle
-against the same trace on the same rows (measured in the .2.20 work notes): how close an fp32
-implementation of the model's semantics gets to vLLM's bf16 / fp8 numerics. ``LAYER_BOUNDS`` lowers a bound for the
-layers whose device value sits under it, each beside the stored-format oracle (weights as the cache stores them) it is
-judged against. Beside PCC, the structural sanity gate, NRMSE and the fitted gain (the shared long-context
-definitions, ``windowed_errors``) gate precision and scale on the update and the cache halves, which PCC cannot see.
+Bars: one set per layer family (``FAMILY_BARS``, ``_family``) as the shared long-context ``AcceptanceBar``s: PCC,
+overlap and agreement (structural), NRMSE (precision) and the fitted gain (scale), each from the family's worst clean
+value with headroom. The owner sets the accuracy bars; these are regression bars.
 
 Rows: one layer per item, ``layer`` over all 72 layers so the sweep extends as the cache fills. A row skips when its
 layer is not in the cache.
@@ -46,6 +42,7 @@ from loguru import logger
 from ttnn.device import is_blackhole
 
 import ttnn
+from models.demos.common.prefill.long_context_accuracy.acceptance_bars import AcceptanceBar, check
 from models.demos.common.prefill.long_context_accuracy.windowed_errors import gain, nrmse, row_sums
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4.config import ML4Dims
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
@@ -107,74 +104,105 @@ CHUNK = 2560  # the 4x4 manifest's PREFILL_CHUNK_SIZE
 MAX_SEQ_LEN = 20480
 INDEX_TOPK = MistralLarge4Config.INDEX_TOPK
 
-# Regression bounds, not accuracy bars (the owner sets those): each sits under the lowest device value of layers 0, 1,
-# 3, 17, 35, 39 over 7680 rows (.2.20 work notes); in brackets the CPU oracle on the same rows (reference
-# self-noise, .2.20 work notes). A consumer's relayed KV slot must equal its source's record exactly.
-MIN_UPDATE_PCC = 0.993  # device 0.99488 (layer 39) .. 0.99988; oracle 0.99850 (39) .. 0.99999
-MIN_OUTPUT_PCC = 0.9995  # device 0.99979 (layer 35) .. 0.999995
-MIN_LATENT_PCC = 0.9999  # device 0.99993 (35) .. 0.99997; oracle 0.999997
-MIN_ROPE_PCC = 0.9999  # device 0.99997 .. 0.99999 (interleaved basis; the half-split basis read 0.001 .. 0.06)
-MAX_NOPE_ROPE_ABS = 0.0  # a NoPE layer caches a zero rotated key, as the trace does (device: exactly 0 on 3, 35)
-MIN_SELECTION_OVERLAP = 0.96  # device 0.96823 (layer 1) .. 0.98569; oracle 0.9777 (1) .. 0.9963 (39: 0.9775 / 0.9865)
-MIN_EXPERT_AGREEMENT = 0.975  # device 0.98206 (layer 35) .. 0.99596; oracle 0.9872 (35) .. 0.9971
-
-# Precision and scale regression bounds (5nmd.4.8), beside PCC, the structural sanity gate above: NRMSE and the fitted
-# gain <device, trace> / <trace, trace> (the shared windowed_errors definitions). Their detection argument is the one
-# PCC is blind to, a uniform scale: on layer 35's update, injected on device, x0.95 / x1.05 move the gain to 0.945 /
-# 1.041 and fail UPDATE_GAIN_BAND while every PCC, overlap and expert bound passes; x0.97 / x1.03 pass every gate
-# (the clean gain spread, 0.968 .. 1.019, limits the band). The faults measured so far (zero LeRoPE alpha, SSMax
-# terms from chunk-local positions) also fail an existing PCC, overlap or expert bound.
-# The update's NRMSE is bounded per layer, at its own clean value (bit-identical repeats on one host) times
-# UPDATE_NRMSE_HEADROOM for other hosts: tighter against drift than one bar at the worst layer (0.120), at the cost of
-# refreshing the table after any numerics change to a layer: a full sweep of all 72 rows (about 13 device minutes,
-# 67 of them in the slow tier), each value read from the row's log line "layer L vs trace (...): ... update_nrmse V"
-# and rounded to 4 decimals.
-CLEAN_UPDATE_NRMSE = (
-    0.0158, 0.0193, 0.0350, 0.0161, 0.0328, 0.0374, 0.0388, 0.0641,  # 0..7
-    0.0824, 0.0980, 0.0850, 0.0657, 0.0608, 0.0653, 0.0855, 0.1046,  # 8..15
-    0.0682, 0.0788, 0.0735, 0.0489, 0.0552, 0.0754, 0.0789, 0.0962,  # 16..23
-    0.0831, 0.0757, 0.0616, 0.0746, 0.0687, 0.0838, 0.0880, 0.0781,  # 24..31
-    0.0755, 0.0743, 0.0753, 0.0705, 0.0868, 0.0883, 0.0863, 0.1013,  # 32..39
-    0.0990, 0.0987, 0.0948, 0.1034, 0.0988, 0.0985, 0.0979, 0.1121,  # 40..47
-    0.1036, 0.1111, 0.1052, 0.1131, 0.1200, 0.1055, 0.1016, 0.1117,  # 48..55
-    0.0944, 0.0950, 0.1020, 0.1069, 0.0928, 0.0972, 0.0955, 0.0937,  # 56..63
-    0.1009, 0.1034, 0.1100, 0.1163, 0.1061, 0.1053, 0.0823, 0.0680,  # 64..71
-)  # fmt: skip
-UPDATE_NRMSE_HEADROOM = 1.25
-UPDATE_GAIN_BAND = (0.95, 1.04)  # clean 0.968 (layer 26) .. 1.019 (layer 13)
-MAX_LATENT_NRMSE = 0.017  # clean 0.007 .. 0.0136 (layer 10)
-LATENT_GAIN_BAND = (0.988, 1.012)  # clean 0.9927 (layer 15) .. 1.0044 (layer 8)
-MAX_ROPE_NRMSE = 0.010  # clean 0.0055 .. 0.0076
-ROPE_GAIN_BAND = (0.995, 1.005)  # clean 0.9993 .. 1.0027
-
-# Per-layer regression bounds where a layer's device value sits under the bound above: each is its device value
-# (.2.20 / .2.23 sweeps, 7680 rows) floored to 4 decimals. They are snapshot regression bounds with effectively zero
-# headroom by design: any value below the recorded one fails. Repeats were shown bit-identical on layers 8, 52 and 71
-# only. Beside each: device; the stored-format reference; and the exact-weight oracle. On update and output the
-# stored-format reference is the oracle with weights in the cache's stored formats (bfp4 routed experts, bf8 shared
-# expert and attention / indexer weights, bf16 kv_a); update and output follow it (bfp4 experts, by design). On the
-# overlap of 8 and 10 it is the .2.24 host indexer emulation with the stored weights and the device's activation
-# formats; on the overlap of 71 it is the stored-format oracle. Selection overlap on 8, 10 and 71 stays under it: on 8
-# and 10 the indexer score op's LoFi with a bf16 head sum (.2.24), on 71 not diagnosed (.2.25). Regression bounds
-# only; the owner sets the accuracy bars.
-LAYER_BOUNDS = {
-    8: {"selection_overlap": 0.9533},  # 0.953374; stored 0.967553; exact 0.969755
-    10: {"selection_overlap": 0.9387},  # 0.938797; stored 0.965663; exact 0.966802
-    52: {"update_pcc": 0.9927},  # 0.992789; stored 0.993112; exact 0.999123
-    65: {"output_pcc": 0.9994},  # 0.999470; stored 0.999545; exact 0.999895
-    66: {"output_pcc": 0.9991},  # 0.999156; stored 0.999236; exact 0.999874
-    67: {"output_pcc": 0.9993},  # 0.999317; stored 0.999336; exact 0.999917
-    68: {"output_pcc": 0.9992},  # 0.999267; stored 0.999342; exact 0.999879
-    69: {"output_pcc": 0.9988},  # 0.998845; stored 0.998928; exact 0.999845
-    70: {"output_pcc": 0.9989},  # 0.998969; stored 0.999058; exact 0.999819
-    71: {
-        "output_pcc": 0.9990,  # 0.999049; stored 0.999096; exact 0.999779
-        "selection_overlap": 0.9574,  # 0.957498; stored 0.979326; exact 0.979503
-    },
+# Acceptance bars per layer family (``_family``), checked with the shared long-context ``acceptance_bars.check`` (fail
+# closed: a non-finite or unmeasured metric fails). PCC, selection overlap and expert agreement are the structural
+# gates; NRMSE (precision) and the fitted gain <device, trace> / <trace, trace> (scale, which PCC cannot see) come from
+# the shared ``windowed_errors`` definitions. Each bar is its family's worst clean value over 7680 rows (5nmd.4.8
+# sweep of all 72 layers, bit-identical on repeat) with headroom: NRMSE x 1.1, PCC / overlap / agreement 10% of the
+# remaining 1 - value, gain the clean band +- 0.01; the worst value and its layer are beside each bar. A KV consumer's
+# relayed slot must equal its source's record exactly, and a NoPE layer caches a zero rotated key, as the trace does.
+# Detection: a uniform scale of the update by x0.95 / x1.05 on layer 35 moves its gain to 0.945 / 1.041; PCC does not
+# move. Reference self-noise (the CPU oracle against the same trace) is in the .2.20 work notes.
+FAMILY_BARS = {
+    "dense": (
+        AcceptanceBar("update_pcc", "min", 0.9998),  # worst 0.999876 (L0)
+        AcceptanceBar("output_pcc", "min", 0.9999),  # worst 0.999918 (L0)
+        AcceptanceBar("update_nrmse", "max", 0.018),  # worst 0.0158 (L0)
+        AcceptanceBar("update_gain", "min", 0.991),  # lowest 1.0010 (L0)
+        AcceptanceBar("update_gain", "max", 1.012),  # highest 1.0010 (L0)
+        AcceptanceBar("latent_pcc", "min", 0.9999),  # worst 0.999970 (L0)
+        AcceptanceBar("latent_nrmse", "max", 0.009),  # worst 0.0081 (L0)
+        AcceptanceBar("latent_gain", "min", 0.987),  # lowest 0.9975 (L0)
+        AcceptanceBar("latent_gain", "max", 1.008),  # highest 0.9975 (L0)
+        AcceptanceBar("rope_pcc", "min", 0.9999),  # worst 0.999985 (L0)
+        AcceptanceBar("rope_nrmse", "max", 0.007),  # worst 0.0062 (L0)
+        AcceptanceBar("rope_gain", "min", 0.992),  # lowest 1.0027 (L0)
+        AcceptanceBar("rope_gain", "max", 1.013),  # highest 1.0027 (L0)
+        AcceptanceBar("selection_overlap", "min", 0.9827),  # worst 0.984278 (L0)
+    ),
+    "moe-rope-own-idx": (
+        AcceptanceBar("update_pcc", "min", 0.992),  # worst 0.992789 (L52)
+        AcceptanceBar("output_pcc", "min", 0.9991),  # worst 0.999267 (L68)
+        AcceptanceBar("update_nrmse", "max", 0.133),  # worst 0.1200 (L52)
+        AcceptanceBar("update_gain", "min", 0.968),  # lowest 0.9785 (L10)
+        AcceptanceBar("update_gain", "max", 1.029),  # highest 1.0186 (L13)
+        AcceptanceBar("latent_pcc", "min", 0.9999),  # worst 0.999912 (L10)
+        AcceptanceBar("latent_nrmse", "max", 0.015),  # worst 0.0136 (L10)
+        AcceptanceBar("latent_gain", "min", 0.983),  # lowest 0.9935 (L1)
+        AcceptanceBar("latent_gain", "max", 1.015),  # highest 1.0044 (L8)
+        AcceptanceBar("rope_pcc", "min", 0.9999),  # worst 0.999973 (L28)
+        AcceptanceBar("rope_nrmse", "max", 0.009),  # worst 0.0074 (L28)
+        AcceptanceBar("rope_gain", "min", 0.989),  # lowest 0.9993 (L2)
+        AcceptanceBar("rope_gain", "max", 1.013),  # highest 1.0022 (L52)
+        AcceptanceBar("selection_overlap", "min", 0.9326),  # worst 0.938797 (L10)
+        AcceptanceBar("expert_agreement", "min", 0.9836),  # worst 0.985091 (L44)
+    ),
+    "moe-nope-own-idx": (
+        AcceptanceBar("update_pcc", "min", 0.9939),  # worst 0.994519 (L15)
+        AcceptanceBar("output_pcc", "min", 0.9997),  # worst 0.999797 (L31)
+        AcceptanceBar("update_nrmse", "max", 0.116),  # worst 0.1046 (L15)
+        AcceptanceBar("update_gain", "min", 0.979),  # lowest 0.9894 (L15)
+        AcceptanceBar("update_gain", "max", 1.02),  # highest 1.0094 (L11)
+        AcceptanceBar("latent_pcc", "min", 0.9999),  # worst 0.999952 (L35)
+        AcceptanceBar("latent_nrmse", "max", 0.012),  # worst 0.0106 (L15)
+        AcceptanceBar("latent_gain", "min", 0.982),  # lowest 0.9927 (L15)
+        AcceptanceBar("latent_gain", "max", 1.009),  # highest 0.9985 (L7)
+        AcceptanceBar("nope_rope_max_abs", "max", 0.0),  # exactly 0 on every layer
+        AcceptanceBar("selection_overlap", "min", 0.9675),  # worst 0.970520 (L27)
+        AcceptanceBar("expert_agreement", "min", 0.9766),  # worst 0.978743 (L11)
+    ),
+    "moe-rope-shared-idx": (
+        AcceptanceBar("update_pcc", "min", 0.9932),  # worst 0.993850 (L49)
+        AcceptanceBar("output_pcc", "min", 0.9987),  # worst 0.998845 (L69)
+        AcceptanceBar("update_nrmse", "max", 0.123),  # worst 0.1111 (L49)
+        AcceptanceBar("update_gain", "min", 0.958),  # lowest 0.9681 (L26)
+        AcceptanceBar("update_gain", "max", 1.015),  # highest 1.0045 (L29)
+        AcceptanceBar("latent_pcc", "min", 0.9999),  # worst 0.999937 (L62)
+        AcceptanceBar("latent_nrmse", "max", 0.014),  # worst 0.0120 (L61)
+        AcceptanceBar("latent_gain", "min", 0.985),  # lowest 0.9960 (L61)
+        AcceptanceBar("latent_gain", "max", 1.01),  # highest 0.9992 (L38)
+        AcceptanceBar("rope_pcc", "min", 0.9999),  # worst 0.999972 (L22)
+        AcceptanceBar("rope_nrmse", "max", 0.009),  # worst 0.0076 (L29)
+        AcceptanceBar("rope_gain", "min", 0.991),  # lowest 1.0010 (L18)
+        AcceptanceBar("rope_gain", "max", 1.013),  # highest 1.0024 (L58)
+        AcceptanceBar("expert_agreement", "min", 0.9795),  # worst 0.981380 (L29)
+    ),
+    "kv-consumer": (
+        AcceptanceBar("update_pcc", "min", 0.9925),  # worst 0.993235 (L67)
+        AcceptanceBar("output_pcc", "min", 0.9989),  # worst 0.999049 (L71)
+        AcceptanceBar("update_nrmse", "max", 0.128),  # worst 0.1163 (L67)
+        AcceptanceBar("update_gain", "min", 0.971),  # lowest 0.9815 (L71)
+        AcceptanceBar("update_gain", "max", 1.01),  # highest 0.9992 (L51)
+        AcceptanceBar("relayed_kv_max_abs", "max", 0.0),  # exactly 0 on every layer
+        AcceptanceBar("selection_overlap", "min", 0.9532),  # worst 0.957498 (L71)
+        AcceptanceBar("expert_agreement", "min", 0.9869),  # worst 0.988118 (L39)
+    ),
 }
+
 
 CONFIG = mistral_large_4_hf_config(max_seq=MAX_SEQ_LEN)
 DIMS = ML4Dims.from_hf_attr_config(CONFIG)
+
+
+def _family(layer: int) -> str:
+    """``layer``'s family in FAMILY_BARS: the code path it runs (dense or MoE; RoPE or NoPE; its own indexer or the
+    shared top-k; its own KV or a KV source's)."""
+    if not DIMS.is_moe[layer]:
+        return "dense"
+    if DIMS.shares_kv(layer):
+        return "kv-consumer"
+    rope = "rope" if DIMS.rope_dim(layer) else "nope"
+    return f"moe-{rope}-{'own' if DIMS.runs_indexer[layer] else 'shared'}-idx"
 
 
 def _cache_path():
@@ -427,36 +455,13 @@ def _run_layer(mesh_device, device_params, layer: int, chunks: int) -> dict:
 
 
 def _check(layer: int, measured: dict) -> None:
-    message = f"layer {layer}: {measured}"
-    bounds = {
-        "update_pcc": MIN_UPDATE_PCC,
-        "output_pcc": MIN_OUTPUT_PCC,
-        "latent_pcc": MIN_LATENT_PCC,
-        "rope_pcc": MIN_ROPE_PCC,
-        "selection_overlap": MIN_SELECTION_OVERLAP,
-        "expert_agreement": MIN_EXPERT_AGREEMENT,
-        **LAYER_BOUNDS.get(layer, {}),
-    }
-    for name, bound in bounds.items():
-        if name in measured:
-            assert measured[name] >= bound, message
-    assert measured["update_nrmse"] <= CLEAN_UPDATE_NRMSE[layer] * UPDATE_NRMSE_HEADROOM, message
-    assert UPDATE_GAIN_BAND[0] <= measured["update_gain"] <= UPDATE_GAIN_BAND[1], message
-    if "latent_nrmse" in measured:
-        assert measured["latent_nrmse"] <= MAX_LATENT_NRMSE, message
-        assert LATENT_GAIN_BAND[0] <= measured["latent_gain"] <= LATENT_GAIN_BAND[1], message
-    if "rope_nrmse" in measured:
-        assert measured["rope_nrmse"] <= MAX_ROPE_NRMSE, message
-        assert ROPE_GAIN_BAND[0] <= measured["rope_gain"] <= ROPE_GAIN_BAND[1], message
-    if "relayed_kv_max_abs" in measured:
-        assert measured["relayed_kv_max_abs"] == 0.0, message  # the record is written as it is
-    if "nope_rope_max_abs" in measured:
-        assert measured["nope_rope_max_abs"] <= MAX_NOPE_ROPE_ABS, message
+    failures = check([{"start": 0, "end": _CHUNKS * CHUNK, **measured}], FAMILY_BARS[_family(layer)])
+    assert not failures, f"layer {layer} ({_family(layer)}): " + "; ".join(failures)
 
 
 # Every layer over three chunks (the cross-chunk path through the caches).
 _CHUNKS = 3
-# The dev loop's layers (``-m "not slow"``): one layer per family, plus the last layer. Dense 0; MoE RoPE with its own
+# The dev loop's layers (``-m "not slow"``): one layer per family of FAMILY_BARS, so every family's bars run. Dense 0; MoE RoPE with its own
 # indexer 1; MoE RoPE with the shared indexer 17; MoE NoPE with its own indexer 35, also the KV source; MoE NoPE KV
 # consumer 71, also the last layer, whose output is what prefill hands to decode. Within a family the code path is the
 # same and only the weights differ, so the other layers are ``slow`` and run when the work is promoted or closed.
