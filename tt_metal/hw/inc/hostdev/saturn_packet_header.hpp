@@ -39,8 +39,8 @@ namespace tt::tt_fabric {
 //   55  padding             (9B)
 //
 // The to_noc_* setters mirror PacketHeaderBase's for the same command types. On device the destination NOC
-// addresses are translated (safe_get_noc_addr) exactly as the base does; on host (unit tests) they are stored as
-// given, since there is no NOC to translate for.
+// addresses are translated (to_edm_local_chip_noc_addr) exactly as the base does; on host (unit tests) they are
+// stored as given, since there is no NOC to translate for.
 // ASSERT is device-only (as in PacketHeaderBase's setters); host builds skip the checks.
 #if defined(KERNEL_BUILD) || defined(FW_BUILD)
 #define SATURN_HEADER_ASSERT(cond) ASSERT(cond)
@@ -137,8 +137,7 @@ struct SaturnPacketHeader {
 private:
     static uint64_t translate_noc_address(uint64_t noc_address) {
 #if defined(KERNEL_BUILD) || defined(FW_BUILD)
-        const auto components = get_noc_address_components(noc_address);
-        return safe_get_noc_addr(components.first.x, components.first.y, components.second, edm_to_local_chip_noc);
+        return to_edm_local_chip_noc_addr(noc_address);
 #else
         return noc_address;
 #endif
