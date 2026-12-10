@@ -88,6 +88,16 @@ from models.experimental.hy4_preview.fused.serve.config import ServeConfig
 from models.experimental.hy4_preview.fused.serve.scheduler import Request, Scheduler
 from models.experimental.hy4_preview.tt import prefill_bridge as pb
 
+
+def id_bound(model) -> int:
+    """Random prompt ids are drawn below this: the vocabulary, or on a checkpoint with vision tokens (tencent/Hy4) its
+    first vision id (the engine runs text only and refuses them; the preview's draws are unchanged)."""
+    from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
+
+    ck = checkpoint_or_none()
+    return min(ck.vision_token_ids) if ck is not None and ck.vision_token_ids else model.dm.vocab
+
+
 MAX_SEQ = int(os.environ.get("HY4_BE_MAX_SEQ", "32768"))
 POOL = os.environ.get("HY4_BE_POOL", "16")
 POOL = POOL if POOL == "auto" else int(POOL)  # ("auto": what the DRAM has, the server's; stage soak only)
@@ -204,7 +214,7 @@ def fresh(eng, label):
     assert POOL == 16 and MAX_SEQ >= 2 * FRAME, "stage fresh: HY4_BE_POOL=16, a workbench of two frames or more"
     N = FRAME - 24
     gen = torch.Generator().manual_seed(23)
-    prompt = torch.randint(0, model.dm.vocab, (N,), generator=gen).tolist()
+    prompt = torch.randint(0, id_bound(model), (N,), generator=gen).tolist()
     if not is_mock():
         nz, outside, nan, knz, kbad, kmax, n_frame, n_key = pool_content(model)
         logger.info(
@@ -296,7 +306,7 @@ def conversations(eng, label):
     model = eng.model
     store = KvStore(POOL - REF, rows=ROWS, grid=model.prefill_grid)
     gen = torch.Generator().manual_seed(11)
-    rand = lambda n: torch.randint(0, model.dm.vocab, (n,), generator=gen).tolist()
+    rand = lambda n: torch.randint(0, id_bound(model), (n,), generator=gen).tolist()
     max_new = STEPS + 2
     runs, prompts, notes = {}, {}, []
 
@@ -468,7 +478,7 @@ def fine_grid(eng, label):
     ctx, delta = int(os.environ.get("HY4_BE_CTX", "95000")), int(os.environ.get("HY4_BE_DELTA", "1600"))
     reps = int(os.environ.get("HY4_BE_REPS", "5"))
     gen = torch.Generator().manual_seed(29)
-    rand = lambda n: torch.randint(0, model.dm.vocab, (n,), generator=gen).tolist()
+    rand = lambda n: torch.randint(0, id_bound(model), (n,), generator=gen).tolist()
     first = rand(ctx)
     second = first + rand(delta)
     n = len(second)
@@ -1200,7 +1210,7 @@ def scheduled(model, label):
     cfg = ServeConfig.load(policy="ratio", policy_k=3, queue="fifo")
     sched = Scheduler(cfg, eng)
     client = Client(sched)
-    vocab = model.dm.vocab
+    vocab = id_bound(model)
     result = {}
 
     def script():
@@ -1294,7 +1304,7 @@ def blocks(model, label):
     blocks of up to ``model.max_block`` rows: every request's committed tokens must be the same, token for token.
     The requests: six prompts at once (300 to 9,000 tokens, 5 to 64 tokens asked), then a second turn of two of them
     (their own answer and 600 tokens behind it), then ten at once (more than rows)."""
-    vocab = model.dm.vocab
+    vocab = id_bound(model)
     rng = np.random.default_rng(11)
     new = lambda n: rng.integers(0, vocab, n).astype(np.int32)
     prompts, wants = [new(n) for n in (300, 5000, 9000, 4100, 4200, 700)], [48, 40, 33, 20, 64, 5]
@@ -1449,7 +1459,7 @@ def walked(model, label):
     once, nothing queued on the device, status at rest) and the test closes the model the normal way."""
     import json
 
-    vocab, on, mock = model.dm.vocab, bool(getattr(model, "walk", False)), is_mock()
+    vocab, on, mock = id_bound(model), bool(getattr(model, "walk", False)), is_mock()
     rng = np.random.default_rng(23)
     new = lambda n: rng.integers(0, vocab, n).astype(np.int32)
     pa, pb, pc, pd, pe = new(FRAME - 4), new(3 * FRAME + 100), new(FRAME - 6), new(3 * FRAME + 300), new(5000)
@@ -1888,7 +1898,7 @@ def soak(model, label):
     )  # fmt: skip
     sched = Scheduler(cfg, eng)
     client = Client(sched)
-    vocab = model.dm.vocab
+    vocab = id_bound(model)
     longest = min(sched.max_context, eng.bench_frames * FRAME) - max(tokens) - 8
     lengths = [min(n, longest) for n in lengths]
     stop, answers, lock = threading.Event(), [], threading.Lock()

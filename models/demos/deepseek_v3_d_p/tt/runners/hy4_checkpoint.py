@@ -257,6 +257,169 @@ def stamp_mla_cache(cache_path, layers) -> list[int]:
     return done
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# The checkpoint a weight-cache directory was built from
+# ---------------------------------------------------------------------------------------------------------------
+# Nothing in a cache directory's file names says which checkpoint its tensors came from, and two checkpoints of one
+# model class (tencent/Hy4-preview, tencent/Hy4) write the same names. The record below is written into a directory
+# before its first weight file and checked before anything is loaded from it or purged in it.
+
+CHECKPOINT_RECORD = "checkpoint.stamp.json"
+CHECKPOINT_RECORD_FORMAT = 1
+_EMBEDDING = "model.embed_tokens.weight"
+_EMBED_SAMPLE = 64  # rows hashed at the start, the middle and the end of the embedding
+
+
+def _config_json(hf_model_path):
+    """The config.json of a checkpoint directory (or the file itself); None when there is none."""
+    from pathlib import Path
+
+    p = Path(hf_model_path) if hf_model_path else None
+    if p is None:
+        return None
+    if p.is_dir():
+        p = p / "config.json"
+    return p if p.is_file() else None
+
+
+def _identity_of_config(raw: dict) -> dict:
+    from models.demos.deepseek_v3_d_p.reference.hy4_config import text_view
+
+    arch = raw.get("architectures")
+    return {
+        "format": CHECKPOINT_RECORD_FORMAT,
+        "architectures": list(arch) if isinstance(arch, list) else arch,
+        "num_nextn_predict_layers": text_view(raw).get("num_nextn_predict_layers"),
+    }
+
+
+def _embedding_sample(root) -> dict:
+    """Shape and sha256 of rows [0, 64), [vocab // 2 - 32, vocab // 2 + 32) and [vocab - 64, vocab) of the
+    embedding, read by slice (never whole) through the checkpoint's index (192 rows: a few MB)."""
+    import hashlib
+    import json
+    from pathlib import Path
+
+    from safetensors import safe_open
+
+    root = Path(root)
+    shard = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"][_EMBEDDING]
+    h = hashlib.sha256()
+    with safe_open(str(root / shard), framework="pt") as f:
+        rows = f.get_slice(_EMBEDDING)
+        vocab, width = (int(v) for v in rows.get_shape())
+        half = _EMBED_SAMPLE // 2
+        for a, b in ((0, _EMBED_SAMPLE), (vocab // 2 - half, vocab // 2 + half), (vocab - _EMBED_SAMPLE, vocab)):
+            h.update(rows[max(0, a) : b].contiguous().view(torch.uint8).numpy().tobytes())
+    return {"shape": [vocab, width], "sha256": h.hexdigest()}
+
+
+def checkpoint_identity(hf_model_path) -> dict:
+    """``{"format", "architectures", "num_nextn_predict_layers", "embed": {"shape", "sha256"}}`` of a checkpoint
+    directory: the first two from its config.json (the count from the text view), the embedding sample when the
+    directory has ``model.safetensors.index.json`` (a config-only directory has no ``embed``)."""
+    import json
+    from pathlib import Path
+
+    cfg = _config_json(hf_model_path)
+    if cfg is None:
+        raise FileNotFoundError(f"no config.json at {hf_model_path!r}")
+    ident = _identity_of_config(json.loads(cfg.read_text()))
+    if (Path(cfg).parent / "model.safetensors.index.json").is_file():
+        ident["embed"] = _embedding_sample(Path(cfg).parent)
+    return ident
+
+
+def _write_record(cache_dir, ident: dict) -> None:
+    import json
+    import os
+
+    tmp = cache_dir / f"{CHECKPOINT_RECORD}.tmp{os.getpid()}"
+    tmp.write_text(json.dumps(ident, indent=1, sort_keys=True) + "\n")
+    os.replace(tmp, cache_dir / CHECKPOINT_RECORD)
+
+
+def _is_causal_lm(arch) -> bool:
+    from models.demos.deepseek_v3_d_p.reference.hy4_config import ARCH_CAUSAL_LM, ARCH_VL
+
+    arch = arch if isinstance(arch, list) else []
+    return ARCH_CAUSAL_LM in arch and ARCH_VL not in arch
+
+
+def check_cache_identity(cache_dir, hf_model_path) -> str:
+    """Check that the weight-cache directory ``cache_dir`` holds the checkpoint ``hf_model_path``'s weights, before
+    anything is loaded from it or purged in it. Returns:
+
+    ``"equal"``    the directory's record equals the checkpoint's identity (a config-only checkpoint directory:
+                   ``architectures`` and the MTP count only);
+    ``"written"``  the directory had no file: the record was written (before the first weight file);
+    ``"legacy"``   weight files but no record (a directory written before records existed), or no record and a
+                   config-only checkpoint: accepted only for an ``HYV4ForCausalLM`` checkpoint, nothing is written;
+    ``"unchecked"`` no config.json at ``hf_model_path`` (the stack runs on its constants, which are the
+                   ``HYV4ForCausalLM`` checkpoint's) and either no record or a record of that checkpoint.
+
+    The embedding sample is read only when it is compared with a record or written into one. Raises RuntimeError
+    (naming the directory, both identities and PREFILL_TTNN_CACHE) when the record differs or has another format,
+    when a directory without a record is refused, or when a directory records another checkpoint than the constants'
+    and there is no config.json to compare it with. Never deletes or rewrites a file."""
+    import json
+    from pathlib import Path
+
+    from models.demos.deepseek_v3_d_p.reference.hy4_config import ARCH_CAUSAL_LM
+
+    cache_dir = Path(cache_dir)
+    record = cache_dir / CHECKPOINT_RECORD
+
+    def read_record():
+        return json.loads(record.read_text()) if record.is_file() else None
+
+    have = read_record()
+    hint = "point PREFILL_TTNN_CACHE at the directory tree of this checkpoint's own weight cache"
+    cfg = _config_json(hf_model_path)
+    if cfg is None:
+        if have is None or _is_causal_lm(have.get("architectures")):
+            return "unchecked"
+        raise RuntimeError(
+            f"weight cache {cache_dir} records checkpoint {have} but there is no config.json at "
+            f"{hf_model_path!r} to compare it with (the constants are the {ARCH_CAUSAL_LM} checkpoint's); {hint}"
+        )
+    root = Path(cfg).parent
+    want = _identity_of_config(json.loads(cfg.read_text()))  # (config part; "embed" only when it is needed)
+    has_index = (root / "model.safetensors.index.json").is_file()
+
+    def compare(have: dict) -> str:
+        if have.get("format") != CHECKPOINT_RECORD_FORMAT:
+            raise RuntimeError(
+                f"weight cache {cache_dir} has a checkpoint record of format {have.get('format')!r}, this code reads "
+                f"format {CHECKPOINT_RECORD_FORMAT}: {have}; nothing was loaded or deleted; {hint}"
+            )
+        full = {**want, "embed": _embedding_sample(root)} if has_index else want
+        if all(have.get(k) == v for k, v in full.items()):  # a config-only directory's identity has no "embed"
+            return "equal"
+        raise RuntimeError(
+            f"weight cache {cache_dir} was built from another checkpoint: its record {have}, the checkpoint at "
+            f"{root} {full}; nothing was loaded or deleted; {hint}"
+        )
+
+    if have is not None:
+        return compare(have)
+    entries = [e for e in cache_dir.iterdir() if not e.name.startswith(CHECKPOINT_RECORD)] if cache_dir.is_dir() else []
+    if not entries and has_index:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        _write_record(cache_dir, {**want, "embed": _embedding_sample(root)})
+        return "written"
+    if _is_causal_lm(want["architectures"]):
+        return "legacy"
+    have = read_record()  # (another rank may have written it since the first read, then its first weight file)
+    if have is not None:
+        return compare(have)
+    raise RuntimeError(
+        f"weight cache {cache_dir} has {len(entries)} entries and no checkpoint record ({CHECKPOINT_RECORD}); only "
+        f"the {ARCH_CAUSAL_LM} checkpoint's cache was written without one, and the checkpoint at {root} is "
+        f"{want}; nothing was loaded or deleted; {hint}"
+    )
+
+
 def hy4_mla_weights(
     ckpt: Hy4Checkpoint, layer_prefix: str, *, owns_indexer: bool, gated: bool, config, sink: bool = False
 ) -> dict:

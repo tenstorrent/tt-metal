@@ -5,16 +5,17 @@
 drafter on the device in the SERVING form (PrefillDecodeModel(dfly=True, drafter=, attach_drafter=): the drafter's
 state, D-in, the correction, the pass as traces queued with no host write between them: "section" (D-in with the
 walk, the five draft layers, Z, A, B), "step" x S, "verify4"; or "verify2" alone when every block is one row wide).
-The mechanical configuration (the preview backbone, Hy4's drafter; the tables of the preview's embedding): the
-machinery, not acceptance.
+The configuration is the checkpoint's: on tencent/Hy4 the ``hy4`` configuration (its backbone, its drafter, the
+prefill stack at its latent eps), on the preview the mechanical one (the preview backbone, Hy4's drafter; the tables
+of the preview's embedding: the machinery, not acceptance).
 
     mock (the serving form built with the drafter attached, the warm-up's four plain passes compile the forms; a few
     passes of the loop through the driver, every board-path host read once for its shape; nothing runs or compares):
         HY4_MOCK=1 pytest <this file>                     (HY4_DF8_LAYERS=78 for the 78 + 5 layer compile)
     board (the lead's; NOT run without HY4_DFLY2_BOARD=1):
         HY4_DFLY2_BOARD=1 [HY4_DF8_LAYERS=78 HY4_PDM_SHARED=1,..,45] pytest <this file>
-    Both need HY4_DFLY_SHARD (shard 245), HY4_DFLY2_WEIGHTS (the mechanical conversion: dense, halves, tables),
-    HY4_HF_MODEL (the preview), HY4_MOE_STREAMS (its expert streams). The walk and the packs are switched on here
+    Both need HY4_DFLY_SHARD (shard 245), HY4_DFLY2_WEIGHTS (the drafter's conversion for the checkpoint: dense,
+    halves, tables), HY4_HF_MODEL (the checkpoint), HY4_MOE_STREAMS (its expert streams). The walk and the packs are switched on here
     (HY4_DM_WALK=1, HY4_DM_PACK=1).
 
   test_e2    E2 (spec 3.0, the WP8 row): for 1 / 2 / 4 conversations (HY4_DF8_CONVS) of random prompts, each prefilled

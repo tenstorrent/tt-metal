@@ -100,6 +100,15 @@ def test_append_follows_the_stacks_pack(expect_error):
         append_form([cache(fp8_rounding=Rounding.NEAREST), cache()])
     with expect_error(AssertionError, "the decode model appends"):
         append_form([cache(fp8_rounding="even")])
+    # the truncating form's scalar is the checkpoint's (spec 4.4): the preview's is the module's constant, the same float
+    from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
+
+    ck = checkpoint_or_none()
+    if ck is not None:
+        assert append_form([], ck) == ("truncate", ck.latent_scale)
+        assert append_form([cache(fp8_rounding="nearest")], ck) == ("nearest", None)
+        if ck.family == "preview":
+            assert ck.latent_scale == LATENT_SCALE == 1.0430 and append_form([], ck) == append_form([])
 
 
 @galaxy

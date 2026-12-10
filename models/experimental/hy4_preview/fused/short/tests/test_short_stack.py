@@ -265,6 +265,85 @@ def test_stack_alone(mesh_device, rows):
             shared.close()
 
 
+@galaxy
+@pytest.mark.timeout(0)
+def test_latent_norm_eps_on_the_mock(mesh_device):
+    """The latent norms' eps at the OP, not in the config: one stack (HY4_DM_LAYERS layers, the tp32 layout in trace
+    mode) built on the mock with ttnn.rms_norm and ttnn.experimental.dit_fused_distributed_rmsnorm spied; every call
+    whose weight is a q_a / kv_a layernorm weight of the stack's attention modules must carry the checkpoint's eps
+    (checkpoint.py's latent_eps), and both the kv_a norm and a q_a norm must have been called."""
+    if not is_mock():
+        pytest.skip("the mock's test (no pass runs; the build's warm pass calls every latent norm)")
+    import contextlib
+
+    from models.demos.deepseek_v3_d_p.tt.mla.mla import ttMLA
+    from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
+
+    ck = checkpoint_or_none()
+    if ck is None:
+        pytest.skip("no checkpoint (HY4_HF_MODEL)")
+    modules, calls = [], []
+    real_init, real_rms = ttMLA.__init__, ttnn.rms_norm
+    real_dist = ttnn.experimental.dit_fused_distributed_rmsnorm
+
+    def init(self, *args, **kwargs):
+        real_init(self, *args, **kwargs)
+        modules.append(self)
+
+    def rms(*args, **kwargs):
+        calls.append(("rms_norm", kwargs.get("weight"), kwargs.get("epsilon")))
+        return real_rms(*args, **kwargs)
+
+    def dist(*args, **kwargs):
+        calls.append(("dit_fused_distributed_rmsnorm", kwargs.get("weight"), kwargs.get("epsilon")))
+        return real_dist(*args, **kwargs)
+
+    keep_sdm = ttMLA._sub_device_manager
+    ttMLA._sub_device_manager = contextlib.contextmanager(lambda self, manager_id: (yield))
+    os.environ["TT_SPARSE_MLA_OVERLAP_PROFILE"] = "off"
+    ttMLA.__init__, ttnn.rms_norm, ttnn.experimental.dit_fused_distributed_rmsnorm = init, rms, dist
+    bridge = None
+    try:
+        bridge = pb.PrefillBridge(
+            mesh_device,
+            num_layers=TD.LAYERS,
+            num_users=1,
+            max_seq_len=MAX_SEQ,
+            use_trace=True,
+            layout=LAYOUT,
+            overlap_dispatch=False,
+        )
+        bridge.build()
+        names = {
+            "q_a_layernorm_weight": "q_a",
+            "_q_a_norm_weight_tp": "q_a (TP slice)",
+            "kv_a_layernorm_weight": "kv_a",
+        }
+        latent = {}
+        for m in modules:
+            for attr, name in names.items():
+                w = getattr(m, attr, None)
+                if w is not None:
+                    latent[id(w)] = name
+        seen = [(op, latent[id(w)], eps) for op, w, eps in calls if w is not None and id(w) in latent]
+        wrong = [s for s in seen if s[2] is None or float(s[2]) != float(ck.latent_eps)]
+        kinds = sorted({(op, name) for op, name, _ in seen})
+        logger.info(
+            f"HY4_SP latent norms at the op [{TD.LAYERS} layers, {ck.name}]: {len(modules)} attention modules, "
+            f"{len(seen)} latent-norm calls of {len(calls)} norm calls {kinds}, eps {sorted({s[2] for s in seen})}, "
+            f"the checkpoint's {ck.latent_eps}"
+        )
+        assert modules and seen, f"no latent norm was called ({len(modules)} attention modules, {len(calls)} norms)"
+        assert not wrong, f"latent norms called with another eps than {ck.name}'s {ck.latent_eps}: {wrong[:6]}"
+        assert any(n.startswith("kv_a") for _, n in kinds) and any(n.startswith("q_a") for _, n in kinds), kinds
+    finally:
+        ttMLA.__init__, ttnn.rms_norm, ttnn.experimental.dit_fused_distributed_rmsnorm = real_init, real_rms, real_dist
+        ttMLA._sub_device_manager = keep_sdm
+        os.environ.pop("TT_SPARSE_MLA_OVERLAP_PROFILE", None)
+        if bridge is not None:
+            bridge.close()
+
+
 def test_rows_compare():
     """The short stacks' cache rows against the long stack's, of the same prompt (files of test_stack_alone)."""
     ref_path = os.path.join(OUT, f"rows_{pb.CHUNK}.pt")

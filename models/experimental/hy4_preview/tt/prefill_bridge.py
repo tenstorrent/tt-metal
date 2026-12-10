@@ -156,6 +156,7 @@ from dataclasses import dataclass, field
 
 import torch
 
+from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
 from models.experimental.hy4_preview.reference.attention import ROPE_PAIRING_ENV, rope_pairing
 from models.experimental.hy4_preview.tt.kv_cache import INDEX_KEY, LATENT
 from models.experimental.hy4_preview.tt.kv_layout import BlockCyclicLayout
@@ -340,6 +341,38 @@ def l1_small(mesh_device) -> dict:
 
 
 # ---------------------------------------------------------------------------------------------
+def stack_values(ck, adapter_dir, hf_config, mtp_levels: int) -> float:
+    """The checks of a stack's checkpoint against the process's (``ck``, a CheckpointInfo), before the mesh work:
+    the stack reads the same directory (``adapter_dir``: the adapter's PREFILL_HF_MODEL, else HY4_HF_MODEL), its
+    config (``hf_config``, the adapter's) carries the checkpoint's latent norms' eps and MTP count, and the MTP levels
+    asked for exist. Two derivations that must agree: the stack's (reference/hy4_config.py checkpoint_values) and
+    checkpoint.py's. Returns the eps. Raises AssertionError, or CheckpointError for MTP levels without an MTP layer."""
+    from pathlib import Path
+
+    stack_dir = Path(adapter_dir).resolve()
+    assert stack_dir == Path(ck.root).resolve(), (
+        f"the prefill stack reads the checkpoint at {stack_dir} (PREFILL_HF_MODEL, else HY4_HF_MODEL) but this "
+        f"process's checkpoint is {ck.root} (HY4_HF_MODEL): one checkpoint a process"
+    )
+    eps = float(hf_config.mla_low_rank_norm_eps)
+    assert eps == float(ck.latent_eps), (
+        f"the prefill stack's latent norms' eps {eps} is not {ck.name}'s {ck.latent_eps} (reference/hy4_config.py "
+        "checkpoint_values against checkpoint.py)"
+    )
+    count = int(hf_config.num_nextn_predict_layers)
+    assert count == int(
+        ck.mtp_layers
+    ), f"the prefill stack's config has {count} MTP layer(s), {ck.name} has {ck.mtp_layers}"
+    if mtp_levels > int(ck.mtp_layers):
+        from models.experimental.hy4_preview.checkpoint import CheckpointError
+
+        raise CheckpointError(
+            f"PrefillBridge(mtp_levels={mtp_levels}): {ck.name} has no MTP layer (its forms: {', '.join(ck.forms)}; "
+            f"{ck.root})"
+        )
+    return eps
+
+
 def build_settings():
     """``with build_settings():`` around a stack's build. The stack has no arguments for some of what a build decides
     and reads it from the PROCESS while it is built: os.environ (the layout's name, the weight cache's root, the
@@ -389,8 +422,8 @@ class WeightMemo:
     The stacks must be closed together: a shared tensor lives while one of them holds it.
     The routed experts of a whole-expert MoE layer are not loaded that way (tt/moe/tt_routed_expert.py reads host
     tensors from the cache files and places them itself): a load of them from the cache is answered from the lists
-    (gate, up, down tensors of the layer) an earlier build under this memo loaded with the same arguments
-    (``routed_hits`` / ``routed_misses`` count the layers)."""
+    (gate, up, down tensors of the layer) an earlier build under this memo loaded with the same arguments, or
+    converted from the checkpoint into the same cache files (``routed_hits`` / ``routed_misses`` count the layers)."""
 
     def __init__(self):
         self.tensors, self.hits, self.misses = {}, 0, 0
@@ -427,8 +460,17 @@ class WeightMemo:
             def routed_experts(
                 torch_weights, experts_per_chip, mesh_device, weights_dtype, cache_path, prefix, device=None, **kwargs
             ):
+                def key_of(kw):
+                    return (
+                        str(cache_path),
+                        str(prefix),
+                        str(weights_dtype),
+                        int(experts_per_chip),
+                        device.id(),
+                    ) + tuple(str(kw.get(k)) for k in ("emb_dim", "hidden_dim", "weights_dram_nd_sharded", "sp_axis"))
+
                 if torch_weights is not None or device is None or cache_path is None or prefix is None:
-                    return load.__func__(
+                    out = load.__func__(
                         torch_weights,
                         experts_per_chip,
                         mesh_device,
@@ -438,9 +480,18 @@ class WeightMemo:
                         device,
                         **kwargs,
                     )
-                key = (str(cache_path), str(prefix), str(weights_dtype), int(experts_per_chip), device.id()) + tuple(
-                    str(kwargs.get(k)) for k in ("emb_dim", "hidden_dim", "weights_dram_nd_sharded", "sp_axis")
-                )
+                    if torch_weights is not None and device is not None and cache_path is not None and prefix:
+                        # A conversion from the checkpoint writes the cache files and places what it wrote: a later
+                        # load of the same files under this memo (another stack) is answered from it. The load's
+                        # emb_dim / hidden_dim are the gate projection's in / out widths (a key that differs only
+                        # misses; the files are named by cache_path and prefix).
+                        gate = torch_weights[0]["gate_proj"]
+                        memo.routed_misses += 1
+                        memo.routed[
+                            key_of({**kwargs, "emb_dim": int(gate.shape[1]), "hidden_dim": int(gate.shape[0])})
+                        ] = out
+                    return out
+                key = key_of(kwargs)
                 held = memo.routed.get(key)
                 if held is not None and all(t.is_allocated() for part in held for t in part):
                     memo.routed_hits += 1
@@ -552,6 +603,8 @@ class PrefillBridge:
         self.kv_caches = None
         self.lengths = [0] * self.num_users  # context length per user; the caches keep none
         self.indexer_types = None
+        self.hf_config = None  # the stack's config (the adapter's), set by build()
+        self.latent_eps = None  # the latent norms' eps the built stack runs at (ttMLA's)
 
     # ------------------------------------------------------------------------------------------
     # build, prefill
@@ -633,8 +686,18 @@ class PrefillBridge:
         os.environ.setdefault("PREFILL_TTNN_CACHE", self.weight_cache or DEFAULT_WEIGHT_CACHE)
         os.environ["PREFILL_MAX_SEQ_LEN"] = str(self.max_seq_len)
         adapter = get_adapter("hy4_preview")
+        ck = checkpoint_or_none()
+        if ck is None and os.path.isfile(os.path.join(adapter._checkpoint_dir(), "config.json")):
+            # HY4_HF_MODEL unset, but the stack reads a checkpoint (PREFILL_HF_MODEL, else the adapter's default):
+            # that directory is the one cross-checked (stack_values, the cache record), not skipped
+            from models.experimental.hy4_preview.checkpoint import checkpoint
+
+            ck = checkpoint(adapter._checkpoint_dir())
         hf_config = adapter.load_hf_config()
         hf_config.max_seq_len = self.max_seq_len
+        if ck is not None:
+            stack_values(ck, adapter._checkpoint_dir(), hf_config, self.mtp_levels)
+        self.hf_config = hf_config
         self.indexer_types = tuple(hf_config.indexer_types[: self.num_layers])
         # (the caches' slots: the trunk's layers, then the MTP level's: a full-indexer layer of its own)
         self.cache_indexer_types = self.indexer_types + ("full",) * self.mtp_levels
@@ -650,6 +713,16 @@ class PrefillBridge:
                 # it; the level's weights are model.mtp_layers.0 whatever its number (hy4_checkpoint).
                 hf_config.indexer_types = list(hf_config.indexer_types[: self.num_layers])
                 hf_config.num_hidden_layers = self.num_layers
+        cache_path = adapter.weight_cache_path(MESH, sp_axis=0)
+        if ck is not None and cache_path is not None:
+            # The runtime checks again; this one fails before the long build.
+            try:
+                outcome = hy4_checkpoint.check_cache_identity(cache_path, ck.root)
+            except RuntimeError as e:
+                raise RuntimeError(
+                    f"{e} (HY4_FAMILY={ck.family} sets PREFILL_TTNN_CACHE to this checkpoint's own cache)"
+                ) from e
+            print(f"HY4_PB weight cache {cache_path}: checkpoint record {outcome} ({ck.name})", flush=True)
         params = PrefillRunParams(
             mesh_shape=MESH,
             num_layers=self.num_layers,
@@ -665,7 +738,7 @@ class PrefillBridge:
             gate_mode_name=adapter.default_gate_mode,
             kv_only_last_layer=self.kv_only_last_layer and not self.mtp_levels,
             **({"mtp_levels": self.mtp_levels} if self.mtp_levels else {}),
-            weight_cache_path=adapter.weight_cache_path(MESH, sp_axis=0),
+            weight_cache_path=cache_path,
             tp_shard_kv=adapter.tp_shard_kv_default,
             sp_axis=0,
             tp_axis=1,
@@ -706,6 +779,12 @@ class PrefillBridge:
                     adapter._runtime_cls = restore
         ttnn.synchronize_device(self.mesh_device)
         self.seconds["build_runtime"] = time.perf_counter() - t0
+        from models.demos.deepseek_v3_d_p.tt.mla.mla import ttMLA
+
+        self.latent_eps = float(ttMLA.low_rank_norm_eps(self.runtime.hf_config))
+        if ck is not None:
+            assert self.latent_eps == float(ck.latent_eps), (self.latent_eps, ck.latent_eps)
+        print(f"HY4_PB latent eps {self.latent_eps} ({ck.name if ck is not None else 'no checkpoint'})", flush=True)
         t0 = time.perf_counter()
         if not self.decode_stripe:
             # (timing only: the adapter refuses a chunk that writes another stripe; this stack's caches are never

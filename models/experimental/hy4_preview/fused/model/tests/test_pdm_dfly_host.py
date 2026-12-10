@@ -6,8 +6,9 @@ hy4_specs/dfly2_device_spec.md 4.3 and the WP1 review's F1.1), with a stand-in d
 
 * decode(): a plain pass of a model with verify blocks resets the device's advance to 1 a row, in the DFly2 form as
   in the MTP draft form (F1.1: only the MTP form did; behind a verify block the rows would advance by its width).
-* The latent norms' eps: the decode side's must be the prefill stack's (4.3); the stack's is its config's
-  (Hy4Config.LOW_RANK_NORM_EPS, 1e-6 today), so latent_eps=1e-5 is refused at the start and 1e-6 / None pass.
+* The latent norms' eps: the decode side's must be the prefill stack's (4.3); the stack's is the checkpoint's (its
+  config's, derived from config.json: 1e-6 on the preview, 1e-5 on tencent/Hy4; the constant 1e-6 without a
+  checkpoint), so the other checkpoint's value is refused at the start.
 
 Run with the mock cluster variable set (the rule of spec section 6: every pytest of this work), though nothing here
 opens a device.
@@ -59,7 +60,14 @@ def test_decode_resets_the_advance(form):
 
 
 def test_latent_eps_must_be_the_stacks():
-    assert PDM.prefill_latent_eps() == 1e-6  # (Hy4Config.LOW_RANK_NORM_EPS today: the preview's; #68938 moves it)
+    from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
+
+    ck = checkpoint_or_none()
+    own = 1e-6 if ck is None else ck.latent_eps  # (no checkpoint: the stack's constant)
+    assert PDM.prefill_latent_eps() == own
+    if ck is None:
+        pytest.skip("HY4_HF_MODEL is not set: no PrefillDecodeModel without a checkpoint")
+    other = 1e-5 if own == 1e-6 else 1e-6
     with pytest.raises(AssertionError, match="spec 4.3"):  # allow-pytest.raises: the constructor's own check
         # (refused before anything touches the mesh: the check comes before any allocation)
-        PDM.PrefillDecodeModel(None, pool_frames=16, dfly=True, latent_eps=1e-5)
+        PDM.PrefillDecodeModel(None, pool_frames=16, dfly=True, latent_eps=other)

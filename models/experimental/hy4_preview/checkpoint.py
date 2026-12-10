@@ -46,6 +46,14 @@ REVISION_ENV = "HY4_HF_REVISION"
 # the preview's latent norms: HF's RMSNorm default, which its modeling file and our engine use
 PREVIEW_LATENT_EPS = 1e-6
 INDEX_KEY_EPS = 1e-5  # the indexer's k_norm in both checkpoints (the engine's value; spec 2 row 7, ruling D6)
+# The scalar for latent rows a truncating FP8 pack wrote (the prefill stack's), folded into the decode weights w_k / w_v
+# (fused/model/prefill_decode_model.py append_form; hy4_backbone_decode_spec.md 4.4): the inverse of the pack's
+# truncation bias on the stored values, a property of the number format rather than of the weights. Measured on
+# both checkpoints from the same host script on each one's 6-layer 128-token golden (logs lane1_fp8 / lane3_fp8):
+# mean stored gain over layers 0..5 0.95892 (preview) and 0.95862 (tencent/Hy4), inverse 1.0428 / 1.0432; mean
+# relative bias -0.04117 / -0.04123, inverse of 1 + bias 1.0429 / 1.0430. The two differ less than the layers of one
+# checkpoint do, so tencent/Hy4 keeps the preview's value; a board A/B (scalar on / off) confirms its entry.
+LATENT_SCALE = {PREVIEW: 1.0430, MODEL: 1.0430}
 EMBEDDING = "model.embed_tokens.weight"
 STAMP_ROWS = 64  # embedding rows at the start, the middle and the end the embedding's hash is taken over
 # fused/model/ends_fused.py VOCAB_PER_CHIP: the LM head's ids a chip holds (that module imports ttnn, so the value
@@ -352,6 +360,8 @@ class CheckpointInfo:
     forms: tuple  # the decode model's forms this checkpoint has: ("plain", "mtp", "dfly2") | ("plain", "dfly2")
     mask_token_id: int | None  # hy4: dfly_mask_token_id (120009); preview: None
     vision_token_ids: tuple  # hy4: the image / video ids (120118 .. 120124); preview: ()
+    # the scalar for rows a truncating pack wrote, folded into the decode weights (LATENT_SCALE; spec 4.4)
+    latent_scale: float
 
     def stamp(self) -> dict:
         """The identity a stamp of weights, goldens or a model carries."""
@@ -590,6 +600,7 @@ def _read(path: Path, own: bool) -> CheckpointInfo:
         forms=("plain", "dfly2") if hy4 else ("plain", "mtp", "dfly2"),
         mask_token_id=int(text["dfly_mask_token_id"]) if hy4 else None,
         vision_token_ids=tuple(sorted(int(text[k]) for k in VISION_TOKEN_KEYS)) if hy4 else (),
+        latent_scale=LATENT_SCALE[name],
     )
 
 

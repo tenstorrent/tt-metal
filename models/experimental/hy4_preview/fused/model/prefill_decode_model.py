@@ -91,7 +91,7 @@ TRACE_DECODE_MB = 8  # what the build's check keeps for the decode side's captur
 # step about 2 MB more. Set it from the first board build's "trace region with every capture" line (HY4_PDM ...)
 # less the stack's captures, plus 4 MB for verify2_nostate (captured only by time_pass).
 TRACE_DECODE_R4_MB = 20
-LATENT_SCALE = 1.0430  # (fused/README.md "Accuracy": the stack's truncating pack)
+LATENT_SCALE = 1.0430  # (fused/README.md "Accuracy": the stack's truncating pack; a checkpoint's: ck.latent_scale)
 # The decode model's append for each way the prefill stack's pack rounds the FP8 latent (append, latent_scale): a
 # stored row does not say how it was rounded, so the rows a prompt brings and the rows decode appends must be
 # rounded alike. "truncate": the pack cuts the mantissa (per_token_cast_to_fp8 as it is on this base), decode
@@ -150,12 +150,13 @@ TABLE_SHARD_MB = 1370
 MTP_TABLE_DIR = os.environ.get("HY4_MTP_TABLE_DIR", "generated/hy4_preview/weights/mtp")
 
 
-def append_form(kvpe_caches) -> tuple:
+def append_form(kvpe_caches, ck=None) -> tuple:
     """(append, latent_scale) of a decode model that appends to the caches the prefill stacks write (APPEND_FORMS),
     from the rounding each stack's KVPE cache declares (``fp8_rounding``: "truncate" / "nearest", or an enum with
     that value; a cache that declares none truncates: the pack before it had the choice). Refuses stacks that
     round differently and a rounding this model has no append for, at the build: a mismatch would be read as
-    plausible rows about 4 % off, not as a failure."""
+    plausible rows about 4 % off, not as a failure. The truncating form's scalar is the checkpoint's
+    (``ck.latent_scale``), LATENT_SCALE without one."""
     said = []
     for cache in kvpe_caches:
         rounding = getattr(cache, "fp8_rounding", None)
@@ -165,7 +166,10 @@ def append_form(kvpe_caches) -> tuple:
     assert (
         names[0] in APPEND_FORMS
     ), f"the prefill stack's KVPE cache rounds the FP8 latent {names[0]!r}; the decode model appends {sorted(APPEND_FORMS)}"
-    return APPEND_FORMS[names[0]]
+    append, scale = APPEND_FORMS[names[0]]
+    if scale is not None and ck is not None:
+        scale = ck.latent_scale
+    return append, scale
 
 
 def _ints(value) -> list:
@@ -201,20 +205,29 @@ def trace_region_mb(mesh_device) -> tuple:
 
 
 def prefill_latent_eps() -> float:
-    """The eps of the prefill stack's latent norms (q_a_layernorm, kv_a_layernorm): its config's
-    (models/demos/deepseek_v3_d_p reference/hy4_config.py Hy4Config.LOW_RANK_NORM_EPS, which tt/mla/mla.py
-    ttMLA.low_rank_norm_eps reads as mla_low_rank_norm_eps)."""
-    from models.demos.deepseek_v3_d_p.reference.hy4_config import Hy4Config
+    """The eps of the prefill stack's latent norms (q_a_layernorm, kv_a_layernorm) on this process's checkpoint, as
+    the stack derives it: models/demos/deepseek_v3_d_p reference/hy4_config.py checkpoint_values on the checkpoint's
+    config.json (what the stack's config carries as mla_low_rank_norm_eps and tt/mla/mla.py ttMLA.low_rank_norm_eps
+    reads). Without a checkpoint (HY4_HF_MODEL unset): the stack's constant Hy4Config.LOW_RANK_NORM_EPS."""
+    from models.demos.deepseek_v3_d_p.reference.hy4_config import (
+        Hy4Config,
+        checkpoint_values,
+        load_hy4_config_json,
+    )
+    from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
 
-    return float(Hy4Config.LOW_RANK_NORM_EPS)
+    ck = checkpoint_or_none()
+    if ck is None:
+        return float(Hy4Config.LOW_RANK_NORM_EPS)
+    return float(checkpoint_values(load_hy4_config_json(ck.root)).low_rank_norm_eps)
 
 
 def stack_eps_differs() -> str | None:
     """Why no PrefillDecodeModel can be built on this process's checkpoint, or None when one can: the prefill
-    stack's latent eps (prefill_latent_eps) is not the checkpoint's (tencent/Hy4: 1e-5 against the stack's 1e-6
-    until the stack carries Hy4's value; hy4_backbone_decode_spec.md Q2). A test that builds one SKIPS on that reason
-    instead of failing on the constructor's assert. No checkpoint (HY4_HF_MODEL unset): None (the constructor then
-    raises, naming the variable)."""
+    stack's latent eps (prefill_latent_eps, the stack's derivation) is not the checkpoint's (checkpoint.py's). The two
+    derivations agree on both checkpoints, so this is None unless one of them is wrong. A test that builds one SKIPS
+    on that reason instead of failing on the constructor's assert. No checkpoint (HY4_HF_MODEL unset): None (the
+    constructor then raises, naming the variable)."""
     from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
 
     ck = checkpoint_or_none()
@@ -222,7 +235,7 @@ def stack_eps_differs() -> str | None:
         return None
     return (
         f"the prefill stack's latent eps {prefill_latent_eps()} is not {ck.name}'s {ck.latent_eps}: no "
-        f"PrefillDecodeModel on this checkpoint until the stack carries its value (hy4_backbone_decode_spec.md Q2)"
+        f"PrefillDecodeModel on this checkpoint (the stack's derivation and checkpoint.py's disagree)"
     )
 
 
@@ -393,9 +406,9 @@ class PrefillDecodeModel:
         (DecodeModel(dfly=True): no MTP layer, so the pool's frames have the workbench's 78 latent slots and the
         decode range no DRAFT_MB; verify blocks of up to 7 rows through ``decode_blocks``, the walk in the DFly2 form).
         latent_eps: the decode model's latent norms' eps (DecodeModel(latent_eps=); None: the checkpoint's, the
-        preview's 1e-6 or tencent/Hy4's 1e-5). It must equal the prefill stack's (prefill_latent_eps(), 1e-6 today;
-        spec 4.3) and the checkpoint's (a foreign eps is refused: CheckpointError): both asserted at the start, so a
-        model on tencent/Hy4 is refused until the stack has Hy4's value (#68938, hy4_backbone_decode_spec.md Q2).
+        preview's 1e-6 or tencent/Hy4's 1e-5). It must equal the prefill stack's (prefill_latent_eps(), derived from
+        the checkpoint's config.json by the stack's checkpoint_values; spec 4.3) and the checkpoint's (a foreign eps
+        is refused: CheckpointError): both asserted at the start, and the built stacks' own eps after the build.
         draft_steps, prompt_entries: the MTP draft form; refused on a checkpoint without an MTP layer (tencent/Hy4).
         drafter (dfly only): the DFly2 draft section in the decode model (DecodeModel(drafter=); fused/dfly2
         section.py); its draft layers' eps is the drafter's own, not checked against the stack's (spec 4.3). The
@@ -482,10 +495,9 @@ class PrefillDecodeModel:
         self.dfly = bool(dfly)
         assert not self.dfly or (self.pooled and self.draft_steps is None), "dfly: the pool, no MTP draft form"
         # spec 4.3: the decode side's latent norms and the prefill stack's must use the same eps, or the rows of one
-        # conversation mix two norms. The stack's is its config's (models/demos/deepseek_v3_d_p reference/hy4_config
-        # LOW_RANK_NORM_EPS, 1e-6 today); no override. The decode side's is the checkpoint's (None) and nothing
-        # else: a foreign eps serves nothing (hy4_backbone_decode_spec.md 3.3), so tencent/Hy4 (1e-5) is refused
-        # here until the stack carries its value (Q2).
+        # conversation mix two norms. The stack's is its config's, derived from the checkpoint's config.json
+        # (models/demos/deepseek_v3_d_p reference/hy4_config checkpoint_values); no override. The decode side's is
+        # the checkpoint's (None) and nothing else: a foreign eps serves nothing (hy4_backbone_decode_spec.md 3.3).
         self.latent_eps, _ = resolve_latent_eps(latent_eps, ck)
         self.stack_latent_eps = prefill_latent_eps()
         logger.info(
@@ -607,6 +619,11 @@ class PrefillDecodeModel:
                         + f"; DRAM a chip {d1}"
                     )
                 self.bridge = self.stacks[0]["bridge"]
+                # (the built stacks' own eps, ttMLA's reading of their configs: the same as the decode side's)
+                built = [s["bridge"].latent_eps for s in self.stacks]
+                assert all(
+                    e == self.latent_eps for e in built
+                ), f"the built prefill stacks' latent eps {built} is not the decode model's {self.latent_eps}"
                 stores = (self.bridge.kv_caches.kvpe.storage, self.bridge.kv_caches.index)
             t_stack = time.perf_counter() - t0
             self.reserve = RS.DramReserve(mesh_device, reserve // banks)
@@ -715,7 +732,7 @@ class PrefillDecodeModel:
 
                 self.capture_books = tracing.books = CaptureBooks(mesh_device)
             # (the append follows the stacks' pack: APPEND_FORMS; stores handed in, no stack: the truncating pack's)
-            append, latent_scale = append_form([s["bridge"].kv_caches.kvpe for s in self.stacks])
+            append, latent_scale = append_form([s["bridge"].kv_caches.kvpe for s in self.stacks], self.checkpoint)
             self.dm = dm = DecodeModel(
                 mesh_device,
                 mtp=self.draft_steps is not None,

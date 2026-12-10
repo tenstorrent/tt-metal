@@ -5,13 +5,15 @@
 
 Hy4 runs GLM-5.3's prefill stack unchanged: ``TtPrefillTransformer`` with sparse MLA, the DSA indexer
 on Hy4's full/shared layer map, and the prefill MoE. Everything Hy4 changes there is configuration
-(``reference/hy4_config.py``). The runtime differs from ``TtPrefillRuntime`` in two places:
+(``reference/hy4_config.py``). The runtime differs from ``TtPrefillRuntime`` in these places:
 
 * the weight-cache rebuild reads Hy4's checkpoint layout (fused routed experts, MXFP8 scales,
   ``linear_gate``) through ``tt/runners/hy4_checkpoint.py``;
 * MLA / indexer caches built before the RoPE frame reorder (``hy4_checkpoint.HY4_MLA_CACHE_FORMAT``) are stale:
   their layers carry no format stamp, so their files are deleted and rebuilt from the checkpoint, and every layer
   is stamped once the model has built;
+* the weight-cache directory carries a checkpoint record (``hy4_checkpoint.check_cache_identity``), checked before
+  anything in it is loaded or purged: a cache of another checkpoint of the same class is refused;
 * MTP: Hy4 stores its MTP layer as ``model.mtp_layers.0`` (not DeepSeek's ``model.layers.78``), read by
   ``hy4_checkpoint.load_hy4_mtp_state_dict``; it has no iHC and is fed ``norm(hc_head(streams))`` (vLLM hy_v4).
 
@@ -60,6 +62,19 @@ class TtHy4Runtime(TtPrefillRuntime):
         cache = self.config.weight_cache_path
         layers = range(self.config.first_layer_idx, self.config.first_layer_idx + self.config.num_layers)
         if cache:
+            # Which checkpoint the directory holds, before anything in it is loaded or purged (raises on another's).
+            identity = hc.check_cache_identity(cache, self.config.hf_model_path)
+            if identity == "legacy":
+                logger.warning(
+                    f"Hy4: weight cache {cache} has no checkpoint record: taken as the HYV4ForCausalLM checkpoint's cache"
+                )
+            elif identity == "unchecked":
+                logger.warning(
+                    f"Hy4: weight cache {cache}: no config.json at {self.config.hf_model_path!r}, any record is not "
+                    "compared: running on the HYV4ForCausalLM constants"
+                )
+            else:
+                logger.info(f"Hy4: weight cache {cache}: checkpoint record {identity}")
             stale = hc.stale_mla_cache_layers(cache, layers)
             if stale:
                 if not self._can_build_missing_cache():

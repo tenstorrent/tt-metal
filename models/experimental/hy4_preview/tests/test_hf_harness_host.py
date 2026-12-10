@@ -62,6 +62,7 @@ def _ck(family: str, latent_eps: float | None = None) -> C.CheckpointInfo:
         forms=("plain", "dfly2") if hy4 else ("plain", "mtp", "dfly2"),
         mask_token_id=120009 if hy4 else None,
         vision_token_ids=tuple(range(120118, 120125)) if hy4 else (),
+        latent_scale=1.0430,
     )
 
 

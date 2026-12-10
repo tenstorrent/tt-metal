@@ -72,6 +72,7 @@ WANT = {
         "forms": ("plain", "dfly2"),
         "mask_token_id": 120009,
         "vision_token_ids": tuple(range(120118, 120125)),
+        "latent_scale": 1.0430,
     },
     "preview": {
         "family": "preview",
@@ -86,6 +87,7 @@ WANT = {
         "forms": ("plain", "mtp", "dfly2"),
         "mask_token_id": None,
         "vision_token_ids": (),
+        "latent_scale": 1.0430,
     },
 }
 needs_dirs = pytest.mark.skipif(
@@ -649,7 +651,7 @@ def test_mtp_refused_on_hy4(monkeypatch):
     for kw in (dict(draft_steps=1), dict(prompt_entries=True)):
         with pytest.raises(C.CheckpointError, match=no_mtp):  # allow-pytest.raises: a host check, no device
             PDM.PrefillDecodeModel.open(pool_frames=16, **kw)
-    with pytest.raises(AssertionError, match="spec 4.3"):  # allow-pytest.raises: tencent/Hy4's 1e-5, not the stack's
+    with pytest.raises(_Stop):  # allow-pytest.raises: tencent/Hy4's dfly2 form passes the checks, reaches the mesh
         PDM.PrefillDecodeModel.open(pool_frames=16, dfly=True)
     with pytest.raises(_Stop):  # allow-pytest.raises: the preview passes the checks and reaches the mesh
         _process(monkeypatch, "preview")
@@ -664,27 +666,33 @@ def test_mtp_refused_on_hy4(monkeypatch):
 @needs_dirs
 def test_serving_classes_refuse_a_foreign_eps(monkeypatch):
     """PrefillDecodeModel: the eps must be the prefill stack's (spec 4.3, as before) AND the checkpoint's;
-    BoardEngine refuses a model whose stamp is marked foreign. stack_eps_differs names why tencent/Hy4 builds no
-    PrefillDecodeModel today (the stack's 1e-6)."""
+    BoardEngine refuses a model whose stamp is marked foreign. The stack's eps is derived from the checkpoint's
+    config.json (reference/hy4_config.py checkpoint_values), so on both checkpoints it is the checkpoint's and
+    stack_eps_differs is None; a stack at another eps (monkeypatched) is refused by spec 4.3 on both."""
     _needs_ttnn()
     from types import SimpleNamespace
 
     from models.experimental.hy4_preview.fused.model import prefill_decode_model as PDM
     from models.experimental.hy4_preview.fused.serve.board_engine import BoardEngine
 
-    assert PDM.prefill_latent_eps() == 1e-6  # (Hy4Config.LOW_RANK_NORM_EPS today)
-    _process(monkeypatch, "hy4")
-    with pytest.raises(C.CheckpointError, match="takes the checkpoint's eps only"):  # allow-pytest.raises: host
-        PDM.PrefillDecodeModel(None, pool_frames=16, dfly=True, latent_eps=1e-6)
-    with pytest.raises(AssertionError, match="spec 4.3"):  # allow-pytest.raises: the stack's eps, before the mesh
-        PDM.PrefillDecodeModel(None, pool_frames=16, dfly=True)
-    assert "is not tencent/Hy4's 1e-05" in PDM.stack_eps_differs()
-    _process(monkeypatch, "preview")
-    assert PDM.stack_eps_differs() is None
-    monkeypatch.setattr(PDM, "prefill_latent_eps", lambda: 1e-5)  # (a stack at 1e-5 beside the preview)
-    with pytest.raises(C.CheckpointError, match="takes the checkpoint's eps only"):  # allow-pytest.raises: host
-        PDM.PrefillDecodeModel(None, pool_frames=16, dfly=True, latent_eps=1e-5)
+    real = PDM.prefill_latent_eps
+    for family in ("hy4", "preview"):
+        ck = _process(monkeypatch, family)
+        other = 1e-5 if ck.latent_eps == 1e-6 else 1e-6
+        assert real() == ck.latent_eps and PDM.stack_eps_differs() is None, (family, real())
+        with pytest.raises(AssertionError, match="spec 4.3"):  # allow-pytest.raises: not the stack's, before the mesh
+            PDM.PrefillDecodeModel(None, pool_frames=16, dfly=True, latent_eps=other)
+        monkeypatch.setattr(PDM, "prefill_latent_eps", lambda: other)  # (a stack at the other checkpoint's eps)
+        with pytest.raises(AssertionError, match="spec 4.3"):  # allow-pytest.raises: the stack's eps, before the mesh
+            PDM.PrefillDecodeModel(None, pool_frames=16, dfly=True)
+        assert f"is not {ck.name}'s" in PDM.stack_eps_differs()
+        with pytest.raises(C.CheckpointError, match="takes the checkpoint's eps only"):  # allow-pytest.raises: host
+            PDM.PrefillDecodeModel(None, pool_frames=16, dfly=True, latent_eps=other)
+        monkeypatch.setattr(PDM, "prefill_latent_eps", real)
     monkeypatch.delenv(C.ROOT_ENV)
+    from models.demos.deepseek_v3_d_p.reference.hy4_config import Hy4Config
+
+    assert real() == Hy4Config.LOW_RANK_NORM_EPS == 1e-6  # (no checkpoint: the stack's constant)
     assert PDM.stack_eps_differs() is None  # (no checkpoint: the constructor names the variable instead)
 
     stamp = {"latent_eps": 1e-5, "latent_eps_foreign": True, "model": C.checkpoint(DIRS["preview"]).stamp()}

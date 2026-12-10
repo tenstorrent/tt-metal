@@ -8,6 +8,7 @@ indexer layer map, the mesh-layout switch, the pending-delta guard, the manifest
 """
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -15,15 +16,41 @@ import torch
 
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.hy4_config import (
+    Hy4CheckpointValues,
     Hy4Config,
+    checkpoint_values,
     hy4_hf_config,
     load_hy4_config_json,
     rope_theta_from_config,
+    text_view,
     validate_hy4_config_dict,
 )
 from models.demos.deepseek_v3_d_p.tt.hy4 import layout as hy4_layout
 
+
+def _checkpoint_dir(env: str, arch: str) -> Path:
+    """The directory ``env`` names; unset: HY4_HF_MODEL when its config.json names ``arch`` (so a run of either
+    family covers its own checkpoint without further variables); else a directory that does not exist (skip)."""
+    given = os.environ.get(env, "")
+    if given:
+        return Path(given)
+    own = Path(os.environ.get("HY4_HF_MODEL", "") or "/nonexistent")
+    try:
+        names = json.loads((own / "config.json").read_text()).get("architectures") or []
+    except (OSError, ValueError):
+        names = []
+    return own if arch in names else Path("/nonexistent")
+
+
 HY4_CHECKPOINT = Path("/mnt/tt-data/Hy4-Preview")
+# The two checkpoints of the class by explicit path (HY4_CHECKPOINT above is the baked preview path whatever the run):
+# HY4_TEST_PREVIEW_DIR / HY4_TEST_HY4_DIR, else HY4_HF_MODEL for its own family (_checkpoint_dir); their cases skip
+# when a directory is not given or absent.
+PREVIEW_DIR = _checkpoint_dir("HY4_TEST_PREVIEW_DIR", "HYV4ForCausalLM")
+HY4_DIR = _checkpoint_dir("HY4_TEST_HY4_DIR", "HYV4VLForConditionalGeneration")
+# vars(hy4_hf_config(config_dict=<the preview's config.json>)) recorded on the tree before the stack took per-checkpoint
+# values (JSON); the case comparing with it skips without the file
+PREVIEW_NAMESPACE = os.environ.get("HY4_TEST_PREVIEW_NAMESPACE", "")
 MANIFEST = Path(__file__).resolve().parents[1] / "tt" / "runners" / "manifests" / "hy4_preview.json"
 FULL_LAYERS = [0, 1] + list(range(5, 78, 4))
 
@@ -32,6 +59,7 @@ def _config_dict() -> dict:
     """A config.json equivalent to the Hy4-preview release, built from the constants."""
     c = Hy4Config
     return {
+        "architectures": ["HYV4ForCausalLM"],
         "model_type": "hy_v4",
         "hidden_size": c.EMB_SIZE,
         "num_hidden_layers": c.NUM_LAYERS,
@@ -326,6 +354,125 @@ def test_rope_theta_parsing(expect_error):
         rope_theta_from_config({})
 
 
+def _vl_dict() -> dict:
+    """A config.json shaped like tencent/Hy4's (hy_v4_vl): the text backbone under text_config, eps 1e-5, no MTP."""
+    text = _config_dict()
+    text.update(architectures=["HYV4VLForConditionalGeneration"], num_nextn_predict_layers=0, qk_norm=True)
+    text["first_k_dense_replace"] = 1
+    return {
+        "architectures": ["HYV4VLForConditionalGeneration"],
+        "model_type": "hy_v4_vl",
+        "rms_norm_eps": 1e-5,
+        "text_config": text,
+        "vision_config": {"hidden_size": 1152},
+    }
+
+
+def test_text_view():
+    flat = _config_dict()
+    assert text_view(flat) is flat  # the same object, no copy
+    vl = _vl_dict()
+    view = text_view(vl)
+    assert "text_config" not in view and "vision_config" not in view
+    assert view["model_type"] == "hy_v4" and view["num_nextn_predict_layers"] == 0  # text_config over the top level
+
+
+def test_checkpoint_values():
+    assert checkpoint_values() == Hy4CheckpointValues(Hy4Config.NUM_MTP_LAYERS, Hy4Config.LOW_RANK_NORM_EPS)
+    assert checkpoint_values(_config_dict()) == Hy4CheckpointValues(1, 1e-6)
+    assert checkpoint_values(_vl_dict()) == Hy4CheckpointValues(0, 1e-5)
+    assert validate_hy4_config_dict(_vl_dict()) == []
+    cfg = hy4_hf_config(config_dict=_vl_dict())
+    assert (cfg.num_nextn_predict_layers, cfg.mla_low_rank_norm_eps) == (0, 1e-5)
+    assert vars(hy4_hf_config(config_dict=_config_dict())) == vars(hy4_hf_config())  # the preview: the constants
+
+
+def _set(d: dict, path: str, value):
+    """``d`` with ``path`` ("a" or "text_config.a") set to ``value``; the value None deletes the key."""
+    target = d
+    *parents, key = path.split(".")
+    for part in parents:
+        target = target[part]
+    if value is None:
+        target.pop(key, None)
+    else:
+        target[key] = value
+    return d
+
+
+@pytest.mark.parametrize(
+    "make, edits, needle",
+    [
+        (_config_dict, {"architectures": None}, "architectures"),
+        (_config_dict, {"architectures": ["HYV4ForCausalLM", "HYV4VLForConditionalGeneration"]}, "architectures"),
+        (_config_dict, {"architectures": ["SomethingElse"]}, "architectures"),
+        (_config_dict, {"architectures": "HYV4ForCausalLM"}, "architectures"),
+        (_config_dict, {"num_nextn_predict_layers": 2}, "num_nextn_predict_layers"),
+        (_config_dict, {"num_nextn_predict_layers": -1}, "num_nextn_predict_layers"),
+        (_config_dict, {"num_nextn_predict_layers": True}, "num_nextn_predict_layers"),
+        (_config_dict, {"num_nextn_predict_layers": "1"}, "num_nextn_predict_layers"),
+        (_config_dict, {"num_nextn_predict_layers": None}, "num_nextn_predict_layers"),
+        (_config_dict, {"qk_norm": False}, "qk_norm"),
+        (_config_dict, {"first_k_dense_replace": 3}, "first_k_dense_replace"),
+        (_vl_dict, {"text_config.qk_norm": False}, "qk_norm"),
+        (_vl_dict, {"text_config.num_nextn_predict_layers": 2}, "num_nextn_predict_layers"),
+        (_vl_dict, {"architectures": ["HYV4ForCausalLM", "HYV4VLForConditionalGeneration"]}, "architectures"),
+        # the class must agree with the file's shape: a nested file naming the causal class, a flat one the VL class
+        (_vl_dict, {"architectures": ["HYV4ForCausalLM"]}, "text_config"),
+        (_config_dict, {"architectures": ["HYV4VLForConditionalGeneration"]}, "text_config"),
+        # the latent eps of an hy_v4_vl file is its text view's rms_norm_eps: absent from both levels -> refused
+        (_vl_dict, {"text_config.rms_norm_eps": None, "rms_norm_eps": None}, "rms_norm_eps"),
+        (_vl_dict, {"text_config.hidden_size": 7168}, "hidden_size"),
+    ],
+)
+def test_config_dict_refusals(make, edits, needle, expect_error):
+    d = make()
+    for path, value in edits.items():
+        _set(d, path, value)
+    problems = validate_hy4_config_dict(d)
+    assert any(needle in p for p in problems), problems
+    with expect_error(ValueError, "does not match Hy4Config"):
+        hy4_hf_config(config_dict=d)
+
+
+@pytest.mark.parametrize("bad", [None, 2, True, "1", -1])
+def test_checkpoint_values_refuses_a_count(bad, expect_error):
+    d = _set(_config_dict(), "num_nextn_predict_layers", bad)
+    with expect_error(ValueError, "num_nextn_predict_layers"):
+        checkpoint_values(d)
+
+
+@pytest.mark.skipif(not (PREVIEW_DIR / "config.json").is_file(), reason=f"no checkpoint at {PREVIEW_DIR}")
+def test_preview_config_json_values():
+    d = load_hy4_config_json(PREVIEW_DIR)
+    assert validate_hy4_config_dict(d) == []
+    assert checkpoint_values(d) == Hy4CheckpointValues(1, 1e-6)
+    cfg = vars(hy4_hf_config(config_dict=d))
+    assert cfg == vars(hy4_hf_config(max_seq=8192))
+    if not PREVIEW_NAMESPACE or not Path(PREVIEW_NAMESPACE).is_file():
+        pytest.skip("HY4_TEST_PREVIEW_NAMESPACE names no recorded namespace: the before/after comparison is not made")
+    before = json.loads(Path(PREVIEW_NAMESPACE).read_text())["with_dict"]
+    now = json.loads(json.dumps(cfg))
+    assert set(now) == set(before)
+    for key in before:
+        assert now[key] == before[key] and type(now[key]) is type(before[key]), key
+
+
+@pytest.mark.skipif(not (HY4_DIR / "config.json").is_file(), reason=f"no checkpoint at {HY4_DIR}")
+def test_hy4_config_json_values():
+    d = load_hy4_config_json(HY4_DIR)
+    assert validate_hy4_config_dict(d) == []
+    assert checkpoint_values(d) == Hy4CheckpointValues(0, 1e-5)
+    cfg = hy4_hf_config(config_dict=d)
+    assert cfg.mla_low_rank_norm_eps == 1e-5 and cfg.num_nextn_predict_layers == 0
+    assert cfg.indexer_types == Hy4Config.indexer_types()
+    if (PREVIEW_DIR / "config.json").is_file():
+        preview = vars(hy4_hf_config(config_dict=load_hy4_config_json(PREVIEW_DIR)))
+        assert cfg.indexer_types == preview["indexer_types"]
+        differ = sorted(k for k, v in vars(cfg).items() if preview[k] != v)
+        assert differ == ["mla_low_rank_norm_eps", "num_nextn_predict_layers"], differ
+
+
 @pytest.mark.skipif(not (HY4_CHECKPOINT / "config.json").is_file(), reason="Hy4-preview checkpoint not on this host")
 def test_real_config_json_matches_constants():
     d = load_hy4_config_json(HY4_CHECKPOINT)
@@ -508,6 +655,30 @@ def test_pending_deltas_guard(adapter, monkeypatch, expect_error):
         adapter._check_pending_deltas(cfg)
     monkeypatch.setenv(hy4_preview.ALLOW_PENDING_DELTAS_ENV, "1")
     adapter._check_pending_deltas(cfg)  # bring-up override: warns, does not raise
+
+
+@pytest.mark.parametrize("make", [_vl_dict, _config_dict], ids=["no-mtp-layer", "one-mtp-layer"])
+def test_adapter_refuses_mtp_levels_without_an_mtp_layer(adapter, make, expect_error):
+    """build_runtime / allocate_kv_cache: MTP levels the checkpoint has no layer for are refused first, before any
+    other attribute of ``params`` or the mesh is touched; a checkpoint with the layer gets past the check, also with
+    more levels than it has layers (levels run over the same weights: MTPConfig)."""
+    from types import SimpleNamespace
+
+    cfg = hy4_hf_config(config_dict=make())
+    for levels in (1, 2):
+        params = SimpleNamespace(mtp_levels=levels)  # (nothing else: any later step fails on a missing attribute)
+        for call in (adapter.build_runtime, adapter.allocate_kv_cache):
+            if cfg.num_nextn_predict_layers == 0:
+                with expect_error(ValueError, "no MTP layer"):
+                    call(mesh_device=None, hf_config=cfg, params=params)
+            else:
+                with pytest.raises(Exception) as caught:  # allow-pytest.raises: past the MTP check, then any failure
+                    call(mesh_device=None, hf_config=cfg, params=params)
+                assert "MTP layer" not in str(caught.value), caught.value
+    params0 = SimpleNamespace(mtp_levels=0)
+    with pytest.raises(Exception) as caught:  # allow-pytest.raises: 0 levels pass the check on either checkpoint
+        adapter.build_runtime(mesh_device=None, hf_config=cfg, params=params0)
+    assert "MTP layer" not in str(caught.value), caught.value
 
 
 def test_adapter_builds_the_hy4_runtime_class(adapter):

@@ -57,7 +57,7 @@ def test_copies_leave_the_steps_l1(mesh_device):
             return
         dm, hw = model.dm, model.dm.st.hw
         gen = torch.Generator().manual_seed(3)
-        prompt = torch.randint(0, dm.vocab, (5000,), generator=gen).tolist()
+        prompt = torch.randint(0, BE.id_bound(model), (5000,), generator=gen).tolist()
         for start in range(0, len(prompt), fr.PERIOD):
             model.prefill_bench(prompt, start, min(start + fr.PERIOD, len(prompt)))
         # the same conversation in 8 places of the pool: row r on frame r (frames 8 .. are for the copies below)

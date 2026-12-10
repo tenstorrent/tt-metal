@@ -18,7 +18,8 @@ with oracle and wrong drafts through DRAFT rows.
     the preview, 1e-5 on tencent/Hy4)
 Both checkpoints (hy4_backbone_decode_spec.md 3.3): what is the preview's alone (its eps 1e-6 and no HY4P_NORM_EPS
 in test_preview_form_unchanged) is asserted on the preview only; test_dfly_workbench_and_pool builds a
-PrefillDecodeModel and SKIPS while the prefill stack's eps is not the checkpoint's (tencent/Hy4).
+PrefillDecodeModel on either checkpoint (the prefill stack's eps is the checkpoint's) and skips only if the two
+derivations of it disagree.
 Lines start with HY4_DFB.
 """
 
@@ -76,7 +77,7 @@ def test_dfly_backbone(mesh_device):
     ck = checkpoint()
     foreign = {"latent_eps_foreign": True} if model.latent_eps != ck.latent_eps else {}
     assert model.stamp == {"form": "dfly2", "rope_pairing": "interleaved", "latent_eps": model.latent_eps,
-                           "latent_slots": LAYERS, "model": ck.stamp(), **foreign}  # fmt: skip
+                           "latent_slots": LAYERS, "model": ck.stamp(), "latent_scale": None, **foreign}  # fmt: skip
     assert model.st.a.latent_eps == model.latent_eps and model.st.a.kv_norm_eps == model.latent_eps
     assert model.sin is not None and model.sin.deltas == [0] * 8, "the step pages carry the rows' RoPE deltas"
     if walked:
@@ -178,7 +179,7 @@ def test_dfly_workbench_and_pool(mesh_device):
         pytest.skip("the board's form of this needs the prefill stack: WP1's board stage")
     from models.experimental.hy4_preview.fused.model.prefill_decode_model import stack_eps_differs
 
-    if stack_eps_differs():  # (tencent/Hy4: no PrefillDecodeModel until the prefill stack carries its eps)
+    if stack_eps_differs():  # (the stack's eps and the checkpoint's disagree: no PrefillDecodeModel)
         pytest.skip(stack_eps_differs())
     max_seq = 32768
     full = sum(PP.is_full(n) for n in range(LAYERS))
@@ -199,11 +200,13 @@ def test_dfly_workbench_and_pool(mesh_device):
         shard_tables=True,
         dfly=True,
     )
-    # spec 4.3: the decode side's latent eps must be the prefill stack's (1e-6 today): Hy4's 1e-5 is refused at the
-    # start, before anything is allocated, until the stack has it (#68938)
-    assert prefill_latent_eps() == 1e-6
+    # spec 4.3: the decode side's latent eps must be the prefill stack's (the checkpoint's): the other checkpoint's
+    # value is refused at the start, before anything is allocated
+    ck = checkpoint()
+    assert prefill_latent_eps() == ck.latent_eps
+    other = 1e-5 if ck.latent_eps == 1e-6 else 1e-6
     with pytest.raises(AssertionError, match="spec 4.3"):  # allow-pytest.raises: the constructor's own check
-        PrefillDecodeModel(mesh_device, latent_eps=1e-5, **kw)
+        PrefillDecodeModel(mesh_device, latent_eps=other, **kw)
     eps = None if EPS == "preview" else float(EPS)
     if eps is not None and eps != prefill_latent_eps():
         eps = None  # (the stack's value: the only one the workbench + pool form takes today)
@@ -213,7 +216,7 @@ def test_dfly_workbench_and_pool(mesh_device):
         assert model.dfly and dm.dfly and model.max_block == 7 and model.walk == dm.walk
         assert dm.cache_layers == LAYERS and dm.lat_store.kind.layers == LAYERS, (dm.cache_layers, dm.lat_store.kind)
         assert all(st.kind.layers == k.layers for (_, st), k in zip(model.bench, (lat, idx)))
-        assert dm.latent_eps == model.stack_latent_eps == 1e-6
+        assert dm.latent_eps == model.stack_latent_eps == ck.latent_eps
         logger.info(
             f"HY4_DFB the workbench + pool form [{LAYERS} layers, walk {'on' if dm.walk else 'off'}]: built on the "
             f"mock, pool {model.pool_frames} frames of {dm.lat_store.kind.layers} latent slots; stamp {dm.stamp}"

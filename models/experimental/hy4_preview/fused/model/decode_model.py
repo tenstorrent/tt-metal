@@ -333,6 +333,8 @@ class DecodeModel:
             "latent_eps": self.latent_eps,
             "latent_slots": self.cache_layers,
             "model": ck.stamp(),
+            # the scalar folded in for rows a truncating pack wrote (None: none, e.g. a model that appends nearest)
+            "latent_scale": None if latent_scale is None else float(latent_scale),
         }
         if self.latent_eps_foreign:
             self.stamp["latent_eps_foreign"] = True
