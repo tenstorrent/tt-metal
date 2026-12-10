@@ -56,6 +56,8 @@ FLASH_BALANCED_CANVAS = (768, 1344)
 # rung on it as well, so its first request finds those programs made.
 FLASH_TABLE_CANVAS = (672, 1536)
 TABLE_FLOOR_FLAG = "MINIMAX_H3_AGMM_TABLE_FLOOR"
+# Forwards (1-based, comma list) whose ring joint SDPA multiplies run at LoFi; unset or "0": every forward as built.
+SDPA_LOFI_FORWARDS_FLAG = "MINIMAX_H3_SDPA_LOFI_FORWARDS"
 
 FLASH_SUBFOLDERS = {"t2va": "fl2va_bf16", "ref2va": "ref2va_bf16"}
 
@@ -362,6 +364,14 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         if num_inference_steps is None:
             num_inference_steps = FLASH_DEFAULT_FORWARDS + 1
         return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
+
+    def _before_step(self, transformer, step: int) -> None:
+        super()._before_step(transformer, step)
+        lofi = {int(f) for f in os.environ.get(SDPA_LOFI_FORWARDS_FLAG, "").split(",") if f.strip()} - {0}
+        if lofi:
+            # Warmup runs two forwards: its first stands in for the listed ones, so both programs are made there.
+            on = step == 0 if self._warming else step + 1 in lofi
+            transformer.set_sdpa_matmul_fidelity(ttnn.MathFidelity.LoFi if on else None)
 
     def _read_config(self, subfolder: str) -> dict:
         if subfolder != self.transformer_subfolder:
