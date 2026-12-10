@@ -784,14 +784,14 @@ def load_tensor(file_name: Union[str, pathlib.Path], *, device: ttnn.MeshDevice 
 
 
 def release_load_staging(device: ttnn.MeshDevice) -> None:
-    """Frees the pinned host buffers that ``load_tensor(device=)`` keeps for this device.
+    """Frees the pinned host buffers that ``load_tensor(device=)`` keeps for this device and its submeshes.
 
-    Large device loads read into pinned host buffers that stay allocated for the rest of the process,
+    Large device loads read into pinned host buffers that stay allocated until the device is closed,
     so later loads skip pinning. Call this once a model has loaded its weights to give that memory
-    back. A later large load allocates and pins new buffers.
+    back sooner. A later large load allocates and pins new buffers.
 
     Args:
-        device (ttnn.MeshDevice): the device the loads went to.
+        device (ttnn.MeshDevice): the device the loads went to, or its parent mesh.
     """
     ttnn._ttnn.tensor.release_load_staging(device)
 

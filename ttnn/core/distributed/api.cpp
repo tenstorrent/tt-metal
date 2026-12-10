@@ -13,6 +13,7 @@
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <ttnn/tensor/storage.hpp>
 #include <ttnn/tensor/tensor.hpp>
+#include <ttnn/tensor/serialization.hpp>
 #include <ttnn/tensor/host_buffer/functions.hpp>
 #include <ttnn/tensor/tensor_utils.hpp>
 #include <ttnn/tensor/topology_check.hpp>
@@ -64,7 +65,11 @@ std::shared_ptr<MeshDevice> open_mesh_device(
         worker_l1_size);
 }
 
-void close_mesh_device(const std::shared_ptr<MeshDevice>& mesh_device) { mesh_device->close(); }
+void close_mesh_device(const std::shared_ptr<MeshDevice>& mesh_device) {
+    // Staged tensor loads keep host buffers per device, which would otherwise outlive it.
+    ttnn::release_load_staging(*mesh_device);
+    mesh_device->close();
+}
 
 std::vector<Tensor> get_device_tensors(const Tensor& tensor) {
     if (is_cpu_tensor(tensor)) {
