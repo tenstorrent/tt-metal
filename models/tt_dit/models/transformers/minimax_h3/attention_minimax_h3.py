@@ -156,6 +156,7 @@ class MiniMaxH3Attention(Module):
         agmm_mode: AgmmMode | str | None = None,
         agmm_table_floor_rows: Collection[int] = (),
         agmm_balanced_rows: Collection[int] = (),
+        agmm_accurate_qkv_rows: Collection[int] = (),
         sdpa_matmul_fidelity: ttnn.MathFidelity | None = None,
         qkv_matmul_fidelity: ttnn.MathFidelity | None = None,
         vsa_config: MiniMaxH3VSAConfig | None = None,
@@ -163,7 +164,8 @@ class MiniMaxH3Attention(Module):
         """`dynamic_length` freezes every length-keyed choice at construction (one program per op for every
         length); `norm_row_capacity` (per-device rows) sizes the fused QK norms' program on that path, and
         `agmm_mode` picks the all-gather matmul pins (`resolve_agmm_mode`), read with the block table's floor at the
-        per-device `agmm_table_floor_rows` and BALANCED's at the `agmm_balanced_rows` (`agmm_pins`).
+        per-device `agmm_table_floor_rows`, BALANCED's at the `agmm_balanced_rows` and to_qkv's ACCURATE one at the
+        `agmm_accurate_qkv_rows` (`agmm_pins`).
         `qkv_matmul_fidelity` is the to_qkv matmul's (None: HiFi2)."""
         super().__init__()
         self.agmm_table_floor_rows = agmm_table_floor_rows
@@ -305,7 +307,8 @@ class MiniMaxH3Attention(Module):
             self._qkv_pins = agmm_pins(
                 hidden_size,
                 3 * self.inner_dim // tp_factor,
-                **pin_kwargs | {"compute_kernel_config": self.qkv_compute_kernel_config},
+                **pin_kwargs
+                | {"compute_kernel_config": self.qkv_compute_kernel_config, "accurate_rows": agmm_accurate_qkv_rows},
             )
             self._out_pins = agmm_pins(self.inner_dim, hidden_size // tp_factor, **pin_kwargs)
         if dynamic_length and self.use_ring:

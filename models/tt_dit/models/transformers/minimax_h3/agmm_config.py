@@ -235,6 +235,7 @@ def agmm_pins(
     mode: AgmmMode | str | None = None,
     dynamic_length: bool = True,
     balanced_rows: Collection[int] = (),
+    accurate_rows: Collection[int] = (),
 ) -> dict[str | int, AgmmPin] | None:
     """The AGMM program of a `(K, N)` layer per length class in `mode` (`resolve_agmm_mode`): the mode's
     dynamic-length pin for the layer, else its ACCURATE pin. `compute_kernel_config` is the caller's, with the pin's
@@ -242,7 +243,13 @@ def agmm_pins(
 
     With `dynamic_length` off (the bucketed path) only the mode's own `bucketed` pin applies; None without one,
     and the layer keeps the length-keyed table (`agmm_kwargs`). There a mode without one takes BALANCED's at the
-    per-device `balanced_rows` alone, keyed by those rows: a model lists the lengths it measured that pin at."""
+    per-device `balanced_rows` alone, keyed by those rows: a model lists the lengths it measured that pin at. At the
+    per-device `accurate_rows` the layer runs its ACCURATE dynamic-length pin, keyed the same way."""
+    if accurate_rows and not dynamic_length:
+        shared = dict(full_grid=full_grid, num_links=num_links, compute_kernel_config=compute_kernel_config)
+        pins = agmm_pins(k, n, mode=mode, dynamic_length=False, balanced_rows=balanced_rows, **shared) or {}
+        accurate = agmm_pins(k, n, mode=AgmmMode.ACCURATE, **shared)
+        return pins | {rows: accurate[length_class(rows).name] for rows in accurate_rows}
     device_grid = compute_grid_key(full_grid)
     mode = resolve_agmm_mode(mode, full_grid=full_grid)
     by_rows = False

@@ -299,6 +299,7 @@ class MiniMaxH3Transformer3DModel(Module):
         agmm_mode: AgmmMode | str | None = None,
         agmm_table_floor_rows: Collection[int] = (),
         agmm_balanced_rows: Collection[int] = (),
+        agmm_accurate_qkv_rows: Collection[int] = (),
         pruned_speed_defaults: bool = True,
         ff1_output_dtype: ttnn.DataType | None = None,
         # VSA: when set, bind a geometry's pre-pass with `set_vsa_prepass` and feed the sequence in its tile order.
@@ -307,9 +308,9 @@ class MiniMaxH3Transformer3DModel(Module):
         """`dynamic_length`: every length-keyed program choice is frozen at construction and the fused norms are sized
         for `kv_gather_capacity / sp` rows per device. Defaults to the legacy, length-keyed behaviour. `agmm_mode` picks
         the all-gather matmul pins (`resolve_agmm_mode`), read with the block table's floor at the per-device
-        `agmm_table_floor_rows` and BALANCED's at the `agmm_balanced_rows`. `pruned_speed_defaults` False gives a pruned
-        checkpoint's blocks the defaults of a full one. `ff1_output_dtype` is the blocks' feed-forward intermediate
-        dtype (None: bfloat16)."""
+        `agmm_table_floor_rows`, BALANCED's at the `agmm_balanced_rows` and to_qkv's ACCURATE one at the
+        `agmm_accurate_qkv_rows`. `pruned_speed_defaults` False gives a pruned checkpoint's blocks the defaults of a
+        full one. `ff1_output_dtype` is the blocks' feed-forward intermediate dtype (None: bfloat16)."""
         super().__init__()
 
         self.hidden_size = hidden_size
@@ -438,6 +439,7 @@ class MiniMaxH3Transformer3DModel(Module):
                     agmm_mode=agmm_mode,
                     agmm_table_floor_rows=agmm_table_floor_rows,
                     agmm_balanced_rows=agmm_balanced_rows,
+                    agmm_accurate_qkv_rows=agmm_accurate_qkv_rows,
                     pruned_speed_defaults=pruned_speed_defaults,
                     ff1_output_dtype=ff1_output_dtype,
                     vsa_config=vsa_config,
@@ -995,8 +997,9 @@ class MiniMaxH3Transformer3DModel(Module):
             block.attn._sol["dense_step"] = dense
 
     def set_balanced_rows_pins(self, on: bool) -> None:
-        """Run the next forwards with the pins of `agmm_balanced_rows` (True, as built) or, at those rows too, with the
-        swept table (False). The flag is part of `block_stack`'s trace key: a bucket holds a trace of each."""
+        """Run the next forwards with the pins of `agmm_balanced_rows` and `agmm_accurate_qkv_rows` (True, as built) or,
+        at those rows too, with the swept table (False). The flag is part of `block_stack`'s trace key: a bucket holds a
+        trace of each."""
         self._balanced_rows_pins = on
         for block in self.transformer_blocks:
             block.balanced_rows_pins = block.attn.balanced_rows_pins = on

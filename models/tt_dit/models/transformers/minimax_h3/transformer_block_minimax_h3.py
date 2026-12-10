@@ -91,6 +91,7 @@ class MiniMaxH3TransformerBlock(Module):
         agmm_mode: AgmmMode | str | None = None,
         agmm_table_floor_rows: Collection[int] = (),
         agmm_balanced_rows: Collection[int] = (),
+        agmm_accurate_qkv_rows: Collection[int] = (),
         pruned_speed_defaults: bool = True,
         ff1_output_dtype: ttnn.DataType | None = None,
         vsa_config: MiniMaxH3VSAConfig | None = None,
@@ -168,6 +169,7 @@ class MiniMaxH3TransformerBlock(Module):
             agmm_mode=agmm_mode,
             agmm_table_floor_rows=agmm_table_floor_rows,
             agmm_balanced_rows=agmm_balanced_rows,
+            agmm_accurate_qkv_rows=agmm_accurate_qkv_rows,
             # MINIMAX_H3_QKV_MM_FIDELITY sets the to_qkv matmul's fidelity alone, in the DiT blocks only.
             qkv_matmul_fidelity=math_fidelity_from_env("MINIMAX_H3_QKV_MM_FIDELITY", ff_up_qkv_fidelity),
             # Pruned (10Eros) checkpoints with their speed defaults run the ring QK^T / softmax @ V matmuls at LoFi

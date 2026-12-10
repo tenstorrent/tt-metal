@@ -55,6 +55,10 @@ FLASH_BALANCED_CANVAS = (768, 1344)
 # The other served canvas whose 10 s first + last request packs to that rung, where it reads the table: warmup runs the
 # rung on it as well, so its first request finds those programs made.
 FLASH_TABLE_CANVAS = (672, 1536)
+# The text rungs, by the same key, whose to_qkv fused matmul runs its ACCURATE pin while no all-gather matmul mode is
+# asked: the table's blocking there, on that pin's worker grid (11x10 cores, not transposed, where the op's rule gives
+# 12x9). TABLE_FLOOR_FLAG=0 turns it off as well.
+FLASH_ACCURATE_QKV_RUNGS = {("t2va", 4, 8): (73728,)}
 TABLE_FLOOR_FLAG = "MINIMAX_H3_AGMM_TABLE_FLOOR"
 
 FLASH_SUBFOLDERS = {"t2va": "fl2va_bf16", "ref2va": "ref2va_bf16"}
@@ -273,10 +277,16 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         ratio = self.vae_config.spatial_compression_ratio
         return canvas[0] * ratio, canvas[1] * ratio
 
-    def _balanced_pin_rows(self) -> frozenset[int]:
+    def _pin_rows(self, table: dict) -> frozenset[int]:
         if self.agmm_mode is not None or os.environ.get("MINIMAX_H3_AGMM_MODE"):
             return frozenset()
-        return frozenset(rung // self.sp_factor for rung in _own_rungs(self, FLASH_BALANCED_RUNGS))
+        return frozenset(rung // self.sp_factor for rung in _own_rungs(self, table))
+
+    def _balanced_pin_rows(self) -> frozenset[int]:
+        return self._pin_rows(FLASH_BALANCED_RUNGS)
+
+    def _accurate_qkv_pin_rows(self) -> frozenset[int]:
+        return self._pin_rows(FLASH_ACCURATE_QKV_RUNGS)
 
     def _balanced_pins_at(self, rung: int, canvas: tuple[int, int]) -> bool:
         """Off only at a rung of `FLASH_BALANCED_RUNGS` on another canvas than the measured one, so a rung without

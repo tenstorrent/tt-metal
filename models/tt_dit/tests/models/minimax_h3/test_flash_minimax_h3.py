@@ -387,7 +387,7 @@ def test_flash_refuses_other_step_counts(tmp_path, expect_error):
         pipeline._build_schedulers(51)
 
 
-def _one_block_transformer(monkeypatch, floor_rows, balanced_rows=()):
+def _one_block_transformer(monkeypatch, floor_rows, balanced_rows=(), accurate_qkv_rows=()):
     """Built with no device: two patched names upload at construction, and the SDPA config's arguments differ between
     builds."""
     monkeypatch.delenv("MINIMAX_H3_AGMM_MODE", raising=False)
@@ -406,6 +406,7 @@ def _one_block_transformer(monkeypatch, floor_rows, balanced_rows=()):
         parallel_config=SimpleNamespace(tensor_parallel=tp, sequence_parallel=sp),
         agmm_table_floor_rows=frozenset(floor_rows),
         agmm_balanced_rows=frozenset(balanced_rows),
+        agmm_accurate_qkv_rows=frozenset(accurate_qkv_rows),
     )
 
 
@@ -475,6 +476,43 @@ def test_flash_s_balanced_pins_run_at_the_10_s_first_last_rung_on_the_measured_c
         ] * 2
         assert "default_block_size" in attn._agmm_kwargs(attn._out_pins, 7168, 1344, x)
     assert (ff1_pin := block._ff1_pins[9728].matmul_config).M_block_size == 8 and ff1_pin.N_block_size == 16
+
+
+def test_the_10_s_text_rung_runs_to_qkv_on_its_accurate_pin_s_worker_grid(monkeypatch):
+    monkeypatch.setattr(pf, "is_blackhole", lambda: True)
+    monkeypatch.delenv(TABLE_FLOOR_FLAG, raising=False)
+    monkeypatch.delenv("MINIMAX_H3_AGMM_MODE", raising=False)
+    pipeline = _built_base_pipeline()
+    pipeline.agmm_mode = None
+    assert pipeline._accurate_qkv_pin_rows() == frozenset(), "every model but Flash keeps the table there"
+    pipeline.__class__ = MiniMaxH3FlashPipeline
+    assert pipeline._accurate_qkv_pin_rows() == frozenset({9216}), "73728 tokens over 8 devices"
+    monkeypatch.setenv("MINIMAX_H3_AGMM_MODE", "accurate")
+    assert pipeline._accurate_qkv_pin_rows() == frozenset(), "a mode asked keeps the table"
+    monkeypatch.delenv("MINIMAX_H3_AGMM_MODE")
+    monkeypatch.setenv(TABLE_FLOOR_FLAG, "0")
+    assert pipeline._accurate_qkv_pin_rows() == frozenset(), "and so does the flag at 0"
+
+    # The transformer hands those rows to to_qkv alone. There it runs the table's blocking with the same Dst
+    # accumulation, on the grid of a pin that is not transposed; at any other length, and with the gate off, it reads
+    # the table, as ff1 and to_out do at every length.
+    transformer = _one_block_transformer(monkeypatch, (), accurate_qkv_rows={9216})
+    block = transformer.transformer_blocks[0]
+    attn = block.attn
+    for rows, on in ((9216, None), (9728, None), (9216, False)):  # None: as built
+        if on is not None:
+            transformer.set_balanced_rows_pins(on)
+        x = SimpleNamespace(padded_shape=(1, 1, rows, 1))
+        qkv = attn._agmm_kwargs(attn._qkv_pins, 5376, 5376, x, attn.qkv_compute_kernel_config)
+        assert qkv["compute_kernel_config"].fp32_dest_acc_en
+        assert ("matmul_config" in qkv) == (rows == 9216 and on is None)
+        assert "default_block_size" in block._ff1_kwargs(x)
+        assert "default_block_size" in attn._agmm_kwargs(attn._out_pins, 7168, 1344, x)
+    pin = attn._qkv_pins[9216]
+    config, grid = pin.matmul_config, pin.matmul_config.compute_with_storage_grid_size
+    blocking = (config.M_block_size, config.K_block_size, config.N_block_size)
+    assert blocking == agmm_config.agmm_block_size(5376, 5376, 9216) == (4, 6, 16)
+    assert (grid.x, grid.y, pin.transpose_core_grid, pin.num_workers_per_link) == (11, 10, False, 5)
 
 
 def test_warmup_runs_a_balanced_pins_rung_on_the_table_canvas_too(monkeypatch):

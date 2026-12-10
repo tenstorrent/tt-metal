@@ -2085,6 +2085,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         """The token rows per device whose fused matmuls run the BALANCED pins in another mode (`agmm_pins`): none."""
         return frozenset()
 
+    def _accurate_qkv_pin_rows(self) -> frozenset[int]:
+        """The token rows per device whose to_qkv matmul runs its ACCURATE pin on the bucketed path: none."""
+        return frozenset()
+
     def _balanced_pins_at(self, rung: int, canvas: tuple[int, int]) -> bool:
         """Whether a request at `rung` on the latent `canvas` (height, width) runs `_balanced_pin_rows`' pins."""
         return True
@@ -2131,6 +2135,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             agmm_mode=self.agmm_mode,
             agmm_table_floor_rows=self._table_floor_rows(),
             agmm_balanced_rows=self._balanced_pin_rows(),
+            agmm_accurate_qkv_rows=self._accurate_qkv_pin_rows(),
             pruned_speed_defaults=self.transformer_file is None
             or self.transformer_file.stem not in PRUNED_SPEED_DEFAULTS_OFF,
             ff1_output_dtype=self.ff1_output_dtype,
