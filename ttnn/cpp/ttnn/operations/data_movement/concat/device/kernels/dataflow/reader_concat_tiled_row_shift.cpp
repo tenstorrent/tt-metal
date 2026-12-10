@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <stdint.h>
+#include <algorithm>
 #include <utility>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -121,13 +122,11 @@ void kernel_main() {
                 ++tensor_idx;
             }
             const uint32_t src_row_in_tile = src_row % tile_height;
-            uint32_t run_rows = tile_height - out_row_in_tile;
-            if (tile_height - src_row_in_tile < run_rows) {
-                run_rows = tile_height - src_row_in_tile;
-            }
-            if (get_vararg(tensor_idx) - src_row < run_rows) {
-                run_rows = get_vararg(tensor_idx) - src_row;
-            }
+            // A run ends at the output tile's end, the source tile's end or the
+            // input's last row, whichever comes first.
+            const uint32_t run_rows = std::min(
+                std::min(tile_height - out_row_in_tile, tile_height - src_row_in_tile),
+                get_vararg(tensor_idx) - src_row);
             const uint32_t page =
                 (block * get_vararg(in_tile_rows_offset + tensor_idx) + src_row / tile_height) * width_tiles + tile_col;
             if (out_row_in_tile == 0 && src_row_in_tile == 0 && run_rows == tile_height) {
