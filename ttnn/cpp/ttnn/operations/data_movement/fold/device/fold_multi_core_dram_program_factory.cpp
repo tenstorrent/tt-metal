@@ -244,7 +244,6 @@ ttnn::device_operation::ProgramArtifacts fold_multi_core_tiled_interleaved(
         .kernels = {reader_spec, writer_spec, compute_spec},
         .dataflow_buffers = {src0_dfb, src1_dfb, src2_dfb},
         .tensor_parameters = {input_param, output_param},
-        // The full and cliff cores differ only in their runtime args.
         .work_units = {WorkUnitSpec{
             .name = "main",
             .kernels = {READER, WRITER, COMPUTE},
