@@ -68,7 +68,7 @@ ttnn::device_operation::ProgramArtifacts fold_multi_core_tiled_interleaved(
     // lives *beside the original* in the untilize op's directory (created by this port, reused by
     // future Metal 2.0 consumers) — not copied into fold's tree.
     constexpr const char* COMPUTE_UNTILIZE =
-        "ttnn/cpp/ttnn/operations/data_movement/untilize/device/kernels/compute/untilize_metal2.cpp";
+        "ttnn/cpp/ttnn/operations/data_movement/untilize/device/kernels/compute/untilize_variable_num_blocks_metal2.cpp";
 
     const uint32_t input_width = input_tensor.logical_shape()[2];
 
