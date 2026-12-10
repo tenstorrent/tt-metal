@@ -41,6 +41,38 @@ MING_WEIGHTS = Path(os.environ.get("MING_WEIGHTS", "Ming-Image-0.2-Design"))
 MING_OUT = Path(os.environ.get("MING_OUT", "ming_image_out"))
 MING_LOSSLESS_REF = os.environ.get("MING_LOSSLESS_REF")
 REPEATS = int(os.environ.get("MING_PERF_REPEATS", "3"))
+# MING_PROFILE=1 (under `python -m tracy -p -r -v -m pytest ...`): no images; per variant one signposted window
+# `lowp_<name>_start/_stop` of one DiT main layer (layers.0, production shapes), drained before and after
+PROFILE = os.environ.get("MING_PROFILE", "0") == "1"
+
+
+def _profile_layer(pipe: MingImagePipeline, mesh_device: ttnn.MeshDevice, name: str) -> None:
+    from tracy import signpost
+
+    def drain():
+        ttnn.synchronize_device(mesh_device)
+        ttnn.ReadDeviceProfiler(mesh_device)
+
+    dit = pipe.dit
+    drain()
+    cap_feats, cap_feats_2 = pipe.encode_prompt(PROMPTS[0])
+    drain()
+    lh, lw = pipe.latent_size(2048, 2048)
+    geometry = dit.prepare_geometry(latent_h=lh, latent_w=lw, text_len=cap_feats_2.shape[1], caption_bucket=pipe.CAPTION_BUCKET)
+    caption = dit.prepare_caption(cap_feats, cap_feats_2, geometry)
+    drain()
+    x = dit.upload_latents(pipe.initial_latents(lh, lw, dit.in_channels, 0).to(torch.bfloat16))
+    adaln = dit.time_embed(dit.upload_timestep(torch.tensor([0.5])))
+    u0 = dit.unify(dit.run_noise_refiner(dit.embed_image(x), adaln, geometry), caption)
+    drain()
+    dit.run_layers(u0, adaln, geometry, caption, 0, 1)  # warm
+    drain()
+    signpost(f"lowp_{name}_start")
+    dit.run_layers(u0, adaln, geometry, caption, 0, 1)
+    ttnn.synchronize_device(mesh_device)
+    signpost(f"lowp_{name}_stop")
+    drain()
+    logger.info(f"profiled window lowp_{name}")
 
 MESH = [pytest.param((4, 8), id="4x8sp4tp8")]
 DEVICE_PARAMS = [{**line_params_req_exact_devices, "l1_small_size": 32768, "trace_region_size": 400_000_000}]
@@ -113,6 +145,9 @@ def test_ming_image_lowp(mesh_device: ttnn.MeshDevice) -> None:
             with _Env(env):
                 pipe.set_precision(spec)
         logger.info(f"VARIANT|{name}|{pipe.precision}|env={env}|built_s={time.time() - t_v:.1f}")
+        if PROFILE:
+            _profile_layer(pipe, mesh_device, name)
+            continue
         for i, prompt in enumerate(PROMPTS):
             runs = 2 if i == 0 else 1  # prompt 0: compile + capture, then warm; prompt 1 reuses the bucket's trace
             for _ in range(runs):
