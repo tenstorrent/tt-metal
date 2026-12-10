@@ -55,3 +55,51 @@
   B00..B49.npy: channel sample of the joint stream after each block (first channel shard, every 4th channel:
   336 of 5376, all rows, bf16 bits as int16); for blocks 0, 12, 24, 36, 49 the whole tensor too. Whole tensors of
   all 50 blocks for 2 arms do not fit one 600 s job with two loads.
+
+## State at 20:22 EST 12-09 (run 6442, before the waiting hand-off)
+
+Device jobs run: 0 of 3. Spend about $42.5 of $50 (the coordinator's 20:14 EST update: it raises the limit if job A
+has not run by $42; said in the hand-off).
+
+Files written (checked: `bash -n`, `ttp killscan`, a parse of each .py; the job body and the chain were dry-run with
+stand-ins by the subagent that wrote them; nothing has run on a box yet):
+- `drive1678.py`: drive1663.py's job j2, one arm per process (`T1678_ARM` arm-S or arm-O), never converts weights,
+  stops after forward 1 (x00.pt, v00.pt, arm.json), writes twin.json (bytes against out/t1663/lxr-fl), block saver
+  from task 1306 (fails soft, time cut `T1678_BLOCKS_BUDGET` 150 s, `T1678_BLOCKS=0` turns it off).
+- `job1678.sh`: job.lock (75), the soak gate of job1667.sh (76 after 300 s), arm-S (ends by 290 s) then arm-O (ends
+  by 560 s), each its own pytest process; appends `out/t1678/DEVICE-JOBS` when the gate ends; runs `cmp1678.py`;
+  last line `RESULT1678 S=.. O=.. twinS=..`. Exit 0 = arm-S gave v00, 6 = arm-S failed, 7 = stopped.
+- `cmp1678.py`: velocity PCC rows per pool (twin, arm-S, arm-O against fp32; arm-O against arm-S), `SELFCHECK`
+  = the twin row must read 0.7363 / 0.9042 / 0.9386 (it does on the project host's copies).
+- `chain1678.sh`: stages to the lane's in/t1678, ONE job under one hold of lock yyz2-d30u08, fetches rows.json,
+  arm.json, twin.json, blocks/meta.json and logs to /home/smarton/fasth3/data/t1678/jobA/.
+  It sends no job once DEVICE-JOBS has a line; `CHAIN1678_ALLOW=1` or `2` permits a deliberate further job.
+- CPU side (NOT launched): `ref1678.py`, `jobref1678.sh`, `statusref1678.sh`, `chainref1678.sh`,
+  `probe-ref1678.sh`, `cmpblk1678.py` (self-test passes, 19 checks).
+
+Correction to the notes above: in the joint stream of a block the row order is text 2288 | pictures 2016 | sound 810
+| video 72576, so latent frame f is joint rows 5114 + 1008 f. Rows 2016 + 1008 f is the order of the velocity
+tensor only. `cmpblk1678.py` pools through the index files both sides save, so the rule's pools stay as written.
+
+Coordinator update of 19:55 EST: yyz2-c31u02 is paused for FastH3 until Quad's back note (at the latest about 02:00
+EST 12-10). `chainref1678.sh` is therefore NOT launched: no start, copy or large read there before the coordinator
+passes on that note. Records check asked by the update: task 1542's fp32 record on the project host
+(/home/smarton/fasth3/data/t1542/ref-lxr-fl-s44) holds forward00..03.pt and one `block-ckpt.pt` (not opened yet:
+look at its keys at the wake; a resume state of one block is not the 50 block outputs). Task 1659's bf16 record
+holds forward00.pt only. So the CPU forward with hooks is still needed unless block-ckpt.pt says otherwise.
+
+Chain: `chain1678` detached at about 20:22 EST; the lock of yyz2-d30u08 was held by task 1673 since 20:15 EST.
+Block dumps stay on the box under the lane's out/t1678/<arm>/blocks (about 7 GB an arm).
+Not verified before the job: block read time at 243 frames, shard placement (meta.json records it), the soak gate
+against a live soak, that arm-O hits the same cache leaf (the code says the leaf name does not depend on its switches).
+Ledger: the guard `user_undo` refused an undo text that began like the lane folder's own (change 8450); the entry
+names only in/t1678 and out/t1678, relative to the lane folder.
+
+Next step at the wake:
+1. Read /home/smarton/fasth3/data/t1678/jobA/rows.json and twin.json: `SELFCHECK ok` and arm-S v00 equal to the
+   twin, else the job's rows do not count. Send `ttp note "FIRST: arm S <pcc>, arm O <pcc> against fp32 in frames
+   12-42 ..."`, then `ttp obligation progress o569`.
+2. Arm O at 0.95 or more: bisect the seven switches in at most 2 more jobs (`CHAIN1678_ALLOW`), then stop with a
+   'Proposal: ...' follow-up. Else step 4: after Quad's back note, `WINDOW_WAIT=0 ttp detach chainref1678 --idle-ok
+   "..." -- bash tt-project/t1678/chainref1678.sh` (about 125 min at 24 threads), move the device samples (E, B00..B49,
+   R*, layout files) to yyz2-c31u02 through the project host, run `cmpblk1678.py` there at nice 19, read the rule.
