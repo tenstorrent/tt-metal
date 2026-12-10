@@ -360,13 +360,42 @@ inline void load_schedule(ExpertSchedule& schedule, uint32_t args, uint32_t scra
     const uint32_t row_read_bytes = dram_aligned(row_bytes);
     // the ids after the counts row (host: schedule_scratch_bytes holds both, each rounded up)
     const uint32_t ids_l1 = scratch + row_read_bytes;
-    const auto counts_reader = TensorAccessor(flat_acc::counts, counts_address, row_bytes);
-    const auto regions_reader = TensorAccessor(flat_acc::regions, regions_address, row_bytes);
-    const auto ids_reader = TensorAccessor(flat_acc::ids, ids_address, ids_bytes);
-    noc_async_read(counts_reader.get_noc_addr(0), scratch, row_read_bytes);
-    noc_async_read(regions_reader.get_noc_addr(0), scratch + buffer_bytes, row_read_bytes);
-    noc_async_read(ids_reader.get_noc_addr(0), ids_l1, dram_aligned(ids_bytes));
-    noc_async_read_barrier();
+    const uint32_t ids_read_bytes = dram_aligned(ids_bytes);
+    if constexpr (flat_options::sched_leader_is_me != 0) {
+        // Leader (primary relay 0, NCRISC on NOC0): reads schedule from DRAM once, then notifies all work cores.
+        const auto counts_reader = TensorAccessor(flat_acc::counts, counts_address, row_bytes);
+        const auto regions_reader = TensorAccessor(flat_acc::regions, regions_address, row_bytes);
+        const auto ids_reader = TensorAccessor(flat_acc::ids, ids_address, ids_bytes);
+        noc_async_read(counts_reader.get_noc_addr(0), scratch, row_read_bytes);
+        noc_async_read(regions_reader.get_noc_addr(0), scratch + buffer_bytes, row_read_bytes);
+        noc_async_read(ids_reader.get_noc_addr(0), ids_l1, ids_read_bytes);
+        noc_async_read_barrier();
+        const uint32_t n_rects = get_common_arg_val<uint32_t>(0);
+        const uint32_t sem_addr = get_semaphore(flat_options::sched_ready_sem);
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_addr) = 1;
+        for (uint32_t r = 0; r < n_rects; ++r) {
+            const uint32_t lo = get_common_arg_val<uint32_t>(1 + 3 * r);
+            const uint32_t hi = get_common_arg_val<uint32_t>(2 + 3 * r);
+            const uint32_t nd = get_common_arg_val<uint32_t>(3 + 3 * r);
+            const uint64_t msem = get_noc_multicast_addr(lo >> 16, lo & 0xFFFF, hi >> 16, hi & 0xFFFF, sem_addr);
+            noc_semaphore_set_multicast(sem_addr, msem, nd);
+        }
+        noc_async_write_barrier();
+    } else {
+        // Non-leader cores wait for leader signal and pull the schedule from leader L1 (CB 7 + 2 * buffer_bytes).
+        volatile tt_l1_ptr uint32_t* rdy =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(flat_options::sched_ready_sem));
+        while (*rdy == 0) {
+            invalidate_l1_cache();
+        }
+        invalidate_l1_cache();
+        constexpr uint32_t lxy = flat_options::sched_leader_xy;
+        const uint32_t l_src = get_write_ptr(tt::CBIndex::c_7) + 2 * buffer_bytes;
+        noc_async_read(get_noc_addr(lxy >> 16, lxy & 0xFFFF, l_src), scratch, row_read_bytes + ids_read_bytes);
+        noc_async_read(
+            get_noc_addr(lxy >> 16, lxy & 0xFFFF, l_src + buffer_bytes), scratch + buffer_bytes, row_read_bytes);
+        noc_async_read_barrier();
+    }
     volatile tt_l1_ptr uint32_t* counts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
     volatile tt_l1_ptr uint32_t* regions = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch + buffer_bytes);
     volatile tt_l1_ptr uint32_t* ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ids_l1);

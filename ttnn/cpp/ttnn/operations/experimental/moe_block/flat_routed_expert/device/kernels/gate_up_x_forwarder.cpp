@@ -59,8 +59,23 @@ void kernel_main() {
     const uint32_t x_ring = moe_block_args::arg(0);
     const uint32_t pxy = moe_block_args::arg(1), sxy = moe_block_args::arg(3);
     const uint64_t pred_free = get_noc_addr(pxy >> 16, pxy & 0xFFFF, get_semaphore(moe_block_args::arg(2)));
-    const uint32_t rxy = moe_block_args::arg(4);
-    const uint64_t relay_word = get_noc_addr(rxy >> 16, rxy & 0xFFFF, moe_block_args::arg(5));
+    const uint32_t head_idx = moe_block_args::arg(4);  // (0 or 1 on snake heads when pxy == 0)
+    const uint32_t feeder_sem_addr = get_semaphore(5u + head_idx);
+    const uint64_t feeder_freed[4] = {
+        get_noc_addr(flat_options::x_feeder0_xy >> 16, flat_options::x_feeder0_xy & 0xFFFF, feeder_sem_addr),
+        get_noc_addr(flat_options::x_feeder1_xy >> 16, flat_options::x_feeder1_xy & 0xFFFF, feeder_sem_addr),
+        get_noc_addr(flat_options::x_feeder2_xy >> 16, flat_options::x_feeder2_xy & 0xFFFF, feeder_sem_addr),
+        get_noc_addr(flat_options::x_feeder3_xy >> 16, flat_options::x_feeder3_xy & 0xFFFF, feeder_sem_addr),
+    };
+    constexpr uint32_t kFarrSem[4] = {5u, 7u, 12u, 13u};
+    volatile tt_l1_ptr uint32_t* farr[4] = {
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(kFarrSem[0])),
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(kFarrSem[1])),
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(kFarrSem[2])),
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(kFarrSem[3])),
+    };
+    constexpr uint32_t per_sb = flat_options::super_block_tiles / flat_options::x_block_k_tiles;
+    uint32_t head_sb = 0;
     const uint64_t s_ring = get_noc_addr(sxy >> 16, sxy & 0xFFFF, x_ring);
     const uint64_t s_xarr = get_noc_addr(sxy >> 16, sxy & 0xFFFF, get_semaphore(xarr_id));
     auto sem = [](uint32_t id) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id)); };
@@ -107,6 +122,20 @@ void kernel_main() {
     set_np();
     while (true) {
         invalidate_l1_cache();
+        if (pxy == 0) {
+            bool adv = false;
+            constexpr uint32_t kNf = flat_options::x_feeder2_xy != 0 ? 4u : 2u;
+            constexpr uint32_t kNfMask = kNf - 1u;
+            constexpr uint32_t kNfShift = kNf == 4u ? 2u : 1u;
+            while (*farr[head_sb & kNfMask] >= (head_sb >> kNfShift) + 1u) {
+                ++head_sb;
+                adv = true;
+            }
+            if (adv) {
+                *xarr = head_sb * per_sb * xp;
+                asm volatile("fence" ::: "memory");
+            }
+        }
         if (!g_done) {
             g_done = gr.step();
         }
@@ -160,9 +189,19 @@ void kernel_main() {
         }
         const uint32_t cons = *xcons;
         const uint32_t freed = sxy && fwd / xp < cons ? fwd / xp : cons;
+        const uint32_t end_now = *xend;
         if (freed > rep) {
-            noc_semaphore_inc(pxy ? pred_free : relay_word, freed - rep);
-            rep = freed;
+            if (pxy) {
+                noc_semaphore_inc(pred_free, freed - rep);
+                rep = freed;
+            } else if (freed - rep >= per_sb || (end_now && freed == end_now - 1)) {
+                const uint32_t delta = freed - rep;
+                constexpr uint32_t kNf2 = flat_options::x_feeder2_xy != 0 ? 4u : 2u;
+                for (uint32_t f = 0; f < kNf2; ++f) {
+                    noc_semaphore_inc(feeder_freed[f], delta);
+                }
+                rep = freed;
+            }
         }
         const uint32_t end = *xend;
         if (g_done && end && rep == end - 1 && (!sxy || fwd == (end - 1) * xp)) {
