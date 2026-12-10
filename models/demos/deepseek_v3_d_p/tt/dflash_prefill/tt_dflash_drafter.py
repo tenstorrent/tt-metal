@@ -33,7 +33,7 @@ import ttnn
 from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_drafter_config import DFlashDrafterConfig
 from models.demos.deepseek_v3_d_p.tt.dflash_prefill.utils import build_drafter_rope_hf_config
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup, interleaved_to_halfsplit_perm
-from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistributedRmsNorm
+from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistributedRmsNorm, _supports_high_bw_all_gather
 
 WEIGHT_DTYPE = ttnn.bfloat8_b  # fc / k_proj / v_proj projection weights
 NORM_WEIGHT_DTYPE = ttnn.bfloat16  # k_norm RMSNorm weight
@@ -135,6 +135,10 @@ class TtDFlashDrafter:
         self._running_sharded: Optional[ttnn.Tensor] = None
         # False when _running_sharded is the caller's persistent buffer (import_partial(owned=False)).
         self._running_owned = True
+        # Persistent DRAM scratch for high_bw_all_gather of target_hidden [1,1,seq,H]; allocated once during
+        # pre-capture warmup and reused across forwards so traced replays stay allocation-free.
+        self._target_hidden_gathered: Optional[ttnn.Tensor] = None
+        self._target_hidden_from_scratch = False
 
     # ------------------------------------------------------------------ setup
     def _validate_tail_geometry(self) -> None:
@@ -486,7 +490,7 @@ class TtDFlashDrafter:
             ttnn.deallocate(v)
             # Ack AFTER both caches are written, so one ack means draft layer i is complete for K and V.
             self._ack_layer(i, d2h_service, metadata_msg, on_layer_complete, layer_ack_base, trace_controller)
-        ttnn.deallocate(target_hidden)
+        self._release_context_feature(target_hidden)
 
     # ------------------------------------------------------------------ shared finalize helpers
     def _check_forward_args(self, d2h_service, metadata_msg) -> None:
@@ -540,13 +544,43 @@ class TtDFlashDrafter:
         )
 
         # Distributed hidden_norm on the [1,1,seq,H/tp] shard (stats all-gathered internally → correct
-        # full-H norm), then all-gather back to replicated so the column-parallel k/v_proj sees full H.
+        # full-H norm), then gather back to replicated so the column-parallel k/v_proj (or MLA kv_a_proj)
+        # sees full H. Use high_bw_all_gather into a persistent DRAM buffer when the tensor topology covers
+        # tp_axis (allocation-free under trace), falling back to ttnn.all_gather for 1D-distributed partials.
         target_hidden = self.hidden_norm(reduced)  # [1,1,seq,H/tp] (or full H when tp==1)
         ttnn.deallocate(reduced)
+        self._target_hidden_from_scratch = False
         if self.tp_factor > 1:
-            gathered = ttnn.all_gather(
-                target_hidden, dim=3, cluster_axis=self.tp_axis, num_links=self.num_links, topology=self.topology
-            )
+            if _supports_high_bw_all_gather(target_hidden, self.tp_axis):
+                gathered_shape = list(target_hidden.shape)
+                gathered_shape[3] *= self.tp_factor
+                if (
+                    self._target_hidden_gathered is None
+                    or list(self._target_hidden_gathered.shape) != gathered_shape
+                    or self._target_hidden_gathered.dtype != target_hidden.dtype
+                    or self._target_hidden_gathered.layout != target_hidden.layout
+                ):
+                    if self._target_hidden_gathered is not None:
+                        ttnn.deallocate(self._target_hidden_gathered)
+                    self._target_hidden_gathered = ttnn.empty(
+                        gathered_shape,
+                        dtype=target_hidden.dtype,
+                        layout=target_hidden.layout,
+                        device=self.mesh_device,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                gathered = ttnn.experimental.high_bw_all_gather(
+                    target_hidden,
+                    dim=3,
+                    output_tensor=self._target_hidden_gathered,
+                    cluster_axis=self.tp_axis,
+                    num_links=self.num_links,
+                )
+                self._target_hidden_from_scratch = True
+            else:
+                gathered = ttnn.all_gather(
+                    target_hidden, dim=3, cluster_axis=self.tp_axis, num_links=self.num_links, topology=self.topology
+                )
             ttnn.deallocate(target_hidden)
             target_hidden = gathered  # [1,1,seq,H] replicated on TP
 
@@ -554,6 +588,13 @@ class TtDFlashDrafter:
             chunk_global == self.chunk_size
         ), f"chunk_global ({chunk_global}) != chunk_size the rope table was built for ({self.chunk_size})"
         return target_hidden
+
+    def _release_context_feature(self, target_hidden: ttnn.Tensor) -> None:
+        """Release the tensor returned by ``_context_feature`` unless it aliases persistent scratch."""
+        # high_bw_all_gather returns a fresh Python wrapper around self._target_hidden_gathered, so wrapper
+        # identity cannot tell them apart; freeing it would drop the persistent buffer before the next chunk.
+        if not self._target_hidden_from_scratch:
+            ttnn.deallocate(target_hidden)
 
     def _rope_indexed(self, t: ttnn.Tensor, kv_actual_global: int, metadata: Optional[tuple]) -> ttnn.Tensor:
         """Indexed (block-cyclic, whole-cache table) RoPE for this chunk; the op derives each chip's offset

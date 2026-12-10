@@ -210,7 +210,7 @@ class TtDFlashMlaDrafter(TtDFlashDrafter):
             )
             ttnn.deallocate(row)
             self._ack_layer(i, d2h_service, metadata_msg, on_layer_complete, layer_ack_base, trace_controller)
-        ttnn.deallocate(target_hidden)
+        self._release_context_feature(target_hidden)
 
     def _check_cache_dedup(self, latent_cache: ttnn.Tensor) -> None:
         """The write's tp_axis must match how the cache was allocated: a deduped write into a replicated cache

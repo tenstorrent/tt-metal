@@ -132,6 +132,60 @@ def test_resolve_mla_kv_lora_rank_reads_checkpoint_config(tmp_path, monkeypatch)
     assert _resolve_mla_kv_lora_rank(480) == 384
 
 
+def test_context_feature_uses_high_bw_all_gather_with_persistent_scratch(monkeypatch):
+    """_context_feature uses high_bw_all_gather into persistent DRAM scratch when topology covers tp_axis
+    (without deallocating scratch on release), and falls back to ttnn.all_gather on 1D-distributed inputs."""
+    import ttnn
+    from models.demos.deepseek_v3_d_p.tt.dflash_prefill.tt_dflash_drafter import TtDFlashDrafter
+
+    def _fake_tensor(shape, rank_dims):
+        topo = SimpleNamespace(distribution_shape=lambda: [4] * rank_dims, placements=lambda: [0] * rank_dims)
+        return SimpleNamespace(shape=shape, dtype="bf16", layout="tile", tensor_topology=lambda: topo)
+
+    allocated, deallocated, calls = [], [], []
+    monkeypatch.setattr(
+        ttnn,
+        "empty",
+        lambda shape, **kw: allocated.append(tuple(shape)) or _fake_tensor(tuple(shape), 2),
+    )
+    monkeypatch.setattr(ttnn, "deallocate", lambda t: deallocated.append(t))
+    monkeypatch.setattr(
+        ttnn.experimental,
+        "high_bw_all_gather",
+        lambda x, **kw: calls.append(("high_bw", kw)) or SimpleNamespace(wrapper_of=kw["output_tensor"]),
+    )
+    monkeypatch.setattr(
+        ttnn,
+        "all_gather",
+        lambda x, **kw: calls.append(("fallback", kw)) or SimpleNamespace(transient=True),
+    )
+
+    d = TtDFlashDrafter.__new__(TtDFlashDrafter)
+    d.mesh_device = "mesh"
+    d.sp_factor, d.tp_factor, d.tp_axis, d.num_links, d.topology = 4, 4, 1, 2, "ring"
+    d.cache_seq, d.chunk_size = 5120, 2560
+    d._target_hidden_gathered = None
+    d._target_hidden_from_scratch = False
+
+    # 2D topology -> high_bw_all_gather allocates once across two chunks and release does NOT free scratch.
+    d._finalize_sharded_partial = lambda: _fake_tensor((1, 1, 640, 1792), 2)
+    d.hidden_norm = lambda r: _fake_tensor((1, 1, 640, 1792), 2)
+    out1 = d._context_feature(0, actual_end=2560, metadata=None)
+    d._release_context_feature(out1)
+    out2 = d._context_feature(2560, actual_end=5120, metadata=None)
+    d._release_context_feature(out2)
+    assert allocated == [(1, 1, 640, 7168)]
+    assert [c[0] for c in calls] == ["high_bw", "high_bw"]
+    assert out1 not in deallocated and out2 not in deallocated
+
+    # 1D topology -> falls back to ttnn.all_gather and release deallocates the transient output.
+    d.hidden_norm = lambda r: _fake_tensor((1, 1, 640, 1792), 1)
+    out3 = d._context_feature(0, actual_end=2560, metadata=None)
+    d._release_context_feature(out3)
+    assert calls[-1][0] == "fallback"
+    assert out3 in deallocated
+
+
 def test_gqa_config_unchanged():
     c = SimpleNamespace(
         architectures=["DFlashDraftModel"],
