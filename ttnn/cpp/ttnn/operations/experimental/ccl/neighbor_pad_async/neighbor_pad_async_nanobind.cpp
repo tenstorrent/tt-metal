@@ -42,7 +42,7 @@ void bind_neighbor_pad_async(nb::module_& mod) {
             persistent_output_buffer (ttnn.Tensor, optional): Pre-allocated output buffer. When provided, skips the H writer startup barrier since the output buffer is guaranteed to exist on all devices. Defaults to `None`.
             logical_h (int, optional): Zeroes the interior rows at a global index of at least this value. Defaults to `0`, no masking.
             t_front_pad (int, optional): Number of zero frames prepended to dim - 1. Defaults to `0`.
-            runtime_shapes (bool, optional): One program for every size of the padded dims and the dims between them, for an interleaved output and a padded dim other than 0; a cache hit then rewrites the size-dependent runtime args, at more host time per call. Other calls keep one program per shape. Defaults to `False`.
+            runtime_shapes (bool, optional): One program for every size of the padded dims and the dims between them, for an interleaved output and a padded dim other than 0; a cache hit then rewrites the size-dependent runtime args, at more host time per call. Other calls keep one program per shape. logical_h stays in the cache key, so a caller whose logical_h changes with the size still gets one program per logical_h. Defaults to `False`.
 
         Returns:
             ttnn.Tensor: the padded output tensor.
