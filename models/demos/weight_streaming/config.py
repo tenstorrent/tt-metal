@@ -141,6 +141,12 @@ class StreamConfig:
     CHT: int = 20  # tiles a packet (20 x 576 B bfp4 = 11.5 KB): an owner's slice 10 gate/up + 4 down, row 4's 8 + 8
     NL: int = 2  # links a cycle edge (lanes = cycles x links, x 2 with one-way lanes)
     cycles: tuple = None  # Hamiltonian cycles (mesh coordinates in order)
+    # cycles are sub-cycles that together cover the mesh once (e.g. one a mesh column): each lane runs on all of
+    # them at once, every sub-cycle holding the lane's experts (schedule.lanes)
+    subcycles: bool = False
+    # result rows in EP-4's O layout (kernels STREAM_OSIDE): 0 page = row, 1 / 2 the row on its core's chip half's
+    # DRAM banks (4 / 3 of them)
+    oside: int = 0
     nbuf: int = 2  # mux buffers a channel
     slots: str = "d0,d1,d0d1,any"  # weight slots a core and the experts each takes (schedule.slot_types)
     keep: int = 2  # schedule: slots an owner leaves free when it injects

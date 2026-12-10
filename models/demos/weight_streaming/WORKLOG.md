@@ -140,6 +140,56 @@ weights over the fabric (~22 GB/s a link direction) are QB's floor. At 2x tokens
 - Knock out one traffic class at a time (timing only) to find a bottleneck; then confirm with the PCC check before
   trusting any speedup.
 
+## 2026-12-10 - the Galaxy: swap, mclink, full K (6ab0607d84e + ac97ce217a1 on the Galaxy line, uncommitted)
+
+Both QB commits were applied onto the Galaxy line (tt-metal-wsport f9626838: matmul_block_k, STREAM_OVERLAP, test_layer_galaxy_sweep, EP-4 combine).
+
+**Merge.** ac97ce21 conflicted in four files:
+- stream_compute.cpp: took the QB's schedule-planned overlap (order bit 24, schedule.overlap_plan, on unless WS_XOVL=0). STREAM_OVERLAP / WS_OVERLAP now changes nothing in the compute.
+- layer.py and stream.py: both sides kept.
+- test_layer.py: `_weights` takes WS_SC and keeps WS_MM / WS_OVERLAP / WS_SWEEP.
+
+**Setup.** Galaxy c02u08 (8 x 4 torus, 130 W, AICLK 1350), uniform routing, test_layer_galaxy_sweep (WS_SIDE=1, eager, 2 warm-up + 3 measured layers). Times are device ms: max over chips 0 / 31, median. Scripts jobs/cmds/ws_swap1.sh (run jobs/run/devbox/20261209-182701-ws_swap1) and ws_fk1.sh (20261210-085446-ws_fk1).
+
+`fk4` is full K with ring_stream's full-K settings through WS_SC: `{"fk_t4":true,"fk_x_ring":3,"fk_xst":8,"fk_tl":8,"nbuf":3}`. torus_stream does not set them.
+
+| tokens | 12-09 baseline (6cd143d5) | K split, swap + mclink (12-09) | K split, swap + mclink, QB overlap | full K, torus defaults | full K, fk4 |
+|---|---|---|---|---|---|
+| 302K | 24.1 (stream 20.0) | 24.2 (20.04) | 21.5 (17.37) | 23.7 (19.55) | 21.0 (16.87) |
+| 588K | 27.6 (20.1) | 27.9 (20.48) | - | 28.1 (20.74) | 25.7 (18.28) |
+| 874K | 35.3 (24.5) | 33.2 (22.39) | - | 33.2 (22.49) | 31.3 (20.61) |
+| 1M | 39.9 (27.6) | 36.9 (24.64) | 36.4 (24.21) | 35.6 (23.44) | 34.8 (22.61) |
+
+- **Swap.** At 1M: base 27.55 -> swap 24.30 -> swap + mclink 24.64, so mclink costs ~0.3 ms there, maybe noise. No change at 302K, where the stream is weight delivery.
+- **Balanced head exchange.** Under uniform routing it does not show: head 2.85 ms at 1M either way. Its gain is for hot-expert routing; not run on the Galaxy yet.
+- **The K split at 302K, 20.04 -> 17.37 with the QB tree.** This is most likely the planned overlap, not isolated yet (a WS_XOVL=0 arm).
+- **Full K** needs ring_stream's settings on the Galaxy as well. Without them it is behind the K split at 302K.
+- **Checks.** Outputs were checked at 302K only (y and routed rows PCC 0.99988 on chips 0 / 31, head exact); the other lengths are timing only.
+- **Open.** fk4's settings as torus_stream's FK default, a checked 1M run, the WS_XOVL=0 arm, and the all-hot head on the Galaxy.
+
+### bfp8 weights: first look (2026-12-10, host only)
+
+Schedule model run on the host: jobs/run/bfp8_sched.py, output bfp8_sched.out. bfp8 = 1088 B a tile vs bfp4 576 (1.89x), CHT 10, sched_c doubled for HiFi2.
+
+**A weight slot holds the largest slice:**
+- K split: 320 tiles (row 4). 340 KB in bfp8, so 2 / 3 / 4 slots are 680 / 1020 / 1360 KB. The bfp4 default's 4 slots are 720 KB.
+- Full K: 300 tiles (owners). 319 KB in bfp8, so 2 / 3 slots are 638 / 956 KB. The bfp4 default's 4 slots are 675 KB.
+
+**Which slot specs the schedule model completes:**
+
+| lanes | spec | model |
+|---|---|---|
+| WS Galaxy bidirectional (N 32, E 160) | bfp4 default d0,d1,d0d1,any | OK, 1288 steps |
+| WS Galaxy bidirectional | bfp8 with 2 slots: d0,d1 / d0,any / any,any / d0d1,any | all stuck |
+| WS Galaxy bidirectional | bfp8 d0,d1,any (3 slots) | OK, 5884 steps; keep 1: 4160 |
+| WS Galaxy one-way | bfp8 d0,any | OK, 4991 steps |
+| EP-4 column rings one-way (N 8, E 40) | bfp8 d0,any | OK, 1151 steps (bfp4 default 568) |
+
+Notes:
+- The bidirectional 2-slot hang is in the schedule itself: the lane model finds no order.
+- One-way lanes for G 4 on the torus use half the link directions that bidirectional ones do.
+- EP-4 is one-way on its Y rings already, so bfp8 there needs only bfp8_stream's 2 slots.
+
 ## Open
 
 - `stream.place_lanes` still models the muxes on NOC1 (pre-V2); a NOC0-aware placement may lower the QB floor for

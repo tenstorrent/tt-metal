@@ -136,6 +136,19 @@ void kernel_main() {
     const uint32_t hubx = cx[HUB / NR], huby = ry[HUB % NR];
     const uint32_t K0 = get_arg_val<uint32_t>(21), CH0 = get_arg_val<uint32_t>(24);
     const auto os = TensorAccessor(oargs, get_arg_val<uint32_t>(3), HT * 64);
+    // STREAM_OSIDE (StreamConfig.oside, EP-4's O layout): result row d at page (d >> 2) 8 + 4 side + (d & 3), with 2 at
+    // (d / 3) 8 + 4 side + 1 + d % 3 (three banks a side); side 1 on the chip's east half (logical x >= 6), whose DRAM
+    // column is next to it; 3 as 1 with the sides swapped (each half writes the far DRAM column: a control)
+#if defined(STREAM_OSIDE)
+    const uint32_t oside4 = (get_absolute_logical_x() >= 6) != (STREAM_OSIDE == 3) ? 4 : 0;  // (3: sides swapped)
+#if STREAM_OSIDE == 2
+    auto orow = [oside4](uint32_t d) { return (d / 3) * 8 + oside4 + 1 + d % 3; };
+#else
+    auto orow = [oside4](uint32_t d) { return (d >> 2) * 8 + oside4 + (d & 3); };
+#endif
+#else
+    auto orow = [](uint32_t d) { return d; };
+#endif
     const auto xs = TensorAccessor(xargs, get_arg_val<uint32_t>(18), xrow);
     const auto is = TensorAccessor(iargs, get_arg_val<uint32_t>(19), RMAX * 32 * 4);
     const auto cs = TensorAccessor(cargs, get_arg_val<uint32_t>(20), NEXP * 4);
@@ -665,7 +678,7 @@ void kernel_main() {
                 }
 #else
                 for (uint32_t r = 0; r < nr; ++r, l1 += seg) {
-                    noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(l1, os.get_noc_addr(dst[r], DS * 64), seg);
+                    noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(l1, os.get_noc_addr(orow(dst[r]), DS * 64), seg);
                 }
 #endif
             }

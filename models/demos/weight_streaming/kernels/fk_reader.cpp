@@ -96,6 +96,19 @@ void kernel_main() {
     }
     const uint32_t C = J / NR, Y = J % NR;
     const auto os = TensorAccessor(oargs, get_arg_val<uint32_t>(3), HT * 64);
+    // STREAM_OSIDE (StreamConfig.oside, EP-4's O layout): result row d at page (d >> 2) 8 + 4 side + (d & 3), with 2 at
+    // (d / 3) 8 + 4 side + 1 + d % 3 (three banks a side); side 1 on the chip's east half (logical x >= 6), whose DRAM
+    // column is next to it
+#if defined(STREAM_OSIDE)
+    const uint32_t oside4 = (get_absolute_logical_x() >= 6) != (STREAM_OSIDE == 3) ? 4 : 0;  // (3: sides swapped)
+#if STREAM_OSIDE == 2
+    auto orow = [oside4](uint32_t d) { return (d / 3) * 8 + oside4 + 1 + d % 3; };
+#else
+    auto orow = [oside4](uint32_t d) { return (d >> 2) * 8 + oside4 + (d & 3); };
+#endif
+#else
+    auto orow = [](uint32_t d) { return d; };
+#endif
     const auto cs = TensorAccessor(cargs, get_arg_val<uint32_t>(18), NEXP * 4);
     const auto ts = TensorAccessor(targs, get_arg_val<uint32_t>(19), TB);
     const auto dls = TensorAccessor(dargs, get_arg_val<uint32_t>(20), RMAX * 32 * 4);
@@ -443,7 +456,7 @@ void kernel_main() {
             const uint32_t m = counts[16 + (order[d_n] & 0xFFFF)] - d_r * 32;
             const uint32_t nr = m < 32 ? m : 32;
             for (uint32_t r = 0; r < nr; ++r, l1 += seg) {
-                noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(l1, os.get_noc_addr(dst[r], DS * 64), seg);
+                noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(l1, os.get_noc_addr(orow(dst[r]), DS * 64), seg);
             }
             y_state = 2;
             return true;
