@@ -16,12 +16,14 @@ no_push: rows and notes only; nothing for ltx-rt. No device job, no render, no s
   `/mnt/raid/smarton/fasth3-score/runs/1796909592-2347915` (the tool deletes it when the list ends).
   The VB lines land in `/home/smarton/fasth3/data/t1701/vb/ttc-lightx2v-s<seed>-{fast,ms,dd}.log`.
 
-## Next step
+## Done (run 6583, 2026-12-10 09:15 EST)
 
-1. Once `vb-1701.rc` exists: `tt-project/t1701/finish1701.sh` (writes `rows/VBENCH-TTC.txt`, copies it to
-   `/home/smarton/fasth3/private/flash-look-1210/rows/VBENCH-TTC.txt`). A list that ended with rows left:
-   start the same detached command again (scored lines are skipped), never a second route.
-2. `ttp lock yyz2-c31u02 -- tt-project/harness/bin/fasth3-score-bean status yyz2-c31u02`: the run folder above
-   must be gone; else record what stays with `ttp machines change add yyz2-c31u02`.
-3. `ttp note "ROWS ..."` with the full table and the label line; tp-commit the rows file; final hand-off with the
-   table in `message` and cells ttc-s44, ttc-s42, ttc-s43.
+- List vb-1701 ended rc 0 at 09:01 EST: 9 of 9 parts scored, 0 failed; 1691 s of wall time (scoring 1512 s, at most
+  8 at once).
+- `finish1701.sh` wrote `rows/VBENCH-TTC.txt` (commit 10f282fa7b5d) and copied it to
+  `/home/smarton/fasth3/private/flash-look-1210/rows/VBENCH-TTC.txt` (sha256 bf68c01cf17de43f..., a new file there;
+  no other file of the look folder touched). The rows script got one more block: TT Console minus Flash stock.
+- yyz2-c31u02: `fasth3-score-bean status` at 09:14 EST reads `runs=0`: the run folder is gone, no clip of ours
+  stays there. (Two reads at 09:05-09:08 EST failed with the route down while Quad's task 15658 held the box.)
+- blx04: data folder `/home/smarton/fasth3/data/t1701` stays under machine change #9073 (ends 2026-12-17).
+- ROWS note sent. Nothing left to do.
