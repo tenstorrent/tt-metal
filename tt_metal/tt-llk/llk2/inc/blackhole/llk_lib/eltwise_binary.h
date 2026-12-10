@@ -16,7 +16,8 @@
 //                                         tiles is their count: a ct (P's tile_rows * tile_cols) or, for a size known
 //                                         only at run time, an rt of at most that (resolver/work_counts.h)
 //   eltwise_binary<On, Plan>(counts, dest_row)
-//                                         the per-thread call the Compute API makes: configures and executes, only
+//                                         the per-thread call the Compute API makes: configures (eltwise_binary_configure_once:
+//                                         not when the math thread already holds P's configuration) and executes, only
 //                                         when this build is for thread On (the math thread). counts (WorkCounts) is the
 //                                         run-time side of the Plan's Work
 //
@@ -299,6 +300,137 @@ inline __attribute__((always_inline)) void eltwise_binary_configure()
     reset_math_counters();
 }
 
+// ---- configure only when the math thread holds another configuration -----------------------------------------------
+//
+// eltwise_binary_configure writes only constants of P, and eltwise_binary_execute changes none of them (it moves the
+// row counters, which configure's reset_math_counters puts back, the math Dest offset, which execute sets itself, and
+// with mul the Dest faces it zeroes, which are data). So eltwise_binary_configure_once<P> skips the configure when the
+// math thread is still programmed for P's configuration by an earlier eltwise binary op of this kernel launch, and
+// then only resets the row counters, as matmul_configure_once does (matmul.h). Every P is reusable. The record and who
+// forgets it: math_common.h ("Configure only when the math thread holds another configuration").
+//
+// The key is an eltwise_binary_configuration: every field of eltwise_binary_params that configure reads, each at its
+// full width (formats as the DataFormat itself, counts as uint32). tile_rows and tile_cols are execute's (its tile
+// count and its bound): an op on a 4-tile round and one on a single tail tile share a configuration. The record holds
+// the address of the tag object eltwise_binary_configured_tag<C> (matmul.h's scheme): equal tags only for equal
+// configurations, no truncation, no hash. eltwise_binary_configuration_of names every member of eltwise_binary_params
+// in a structured binding, so a new field does not compile until it is keyed or named as ignored; the static_asserts
+// below check each keyed field changes the key and each ignored one does not.
+
+/// The part of eltwise_binary_params that eltwise_binary_configure reads.
+struct eltwise_binary_configuration
+{
+    std::uint32_t face_r_dim;
+    std::uint32_t num_faces;
+    BinaryFunction function;
+    std::uint32_t math_fidelity;
+    Broadcast broadcast;
+    bool accumulate; ///< selects the Dest walk (eltwise_walks_dest): the pass-end address modifier
+    bool dest_fp32;
+    DataFormat src_a_format;
+    DataFormat src_b_format;
+    bool src_a_from_dest;
+};
+
+/// P's configuration. Every member of eltwise_binary_params is named here (see above).
+constexpr eltwise_binary_configuration eltwise_binary_configuration_of(const eltwise_binary_params& params)
+{
+    const auto& [face_r_dim, num_faces, tile_rows, tile_cols, function, math_fidelity, broadcast, accumulate, dest_fp32, src_a_format, src_b_format, src_a_from_dest] =
+        params;
+    static_cast<void>(tile_rows); // execute's: the tile count's bound
+    static_cast<void>(tile_cols); // execute's: the tile count's bound
+    return {
+        .face_r_dim      = face_r_dim,
+        .num_faces       = num_faces,
+        .function        = function,
+        .math_fidelity   = math_fidelity,
+        .broadcast       = broadcast,
+        .accumulate      = accumulate,
+        .dest_fp32       = dest_fp32,
+        .src_a_format    = src_a_format,
+        .src_b_format    = src_b_format,
+        .src_a_from_dest = src_a_from_dest,
+    };
+}
+
+/// Whether two configurations are the same (every member).
+constexpr bool eltwise_binary_same_configuration(const eltwise_binary_configuration& a, const eltwise_binary_configuration& b)
+{
+    return a.face_r_dim == b.face_r_dim && a.num_faces == b.num_faces && a.function == b.function && a.math_fidelity == b.math_fidelity &&
+           a.broadcast == b.broadcast && a.accumulate == b.accumulate && a.dest_fp32 == b.dest_fp32 && a.src_a_format == b.src_a_format &&
+           a.src_b_format == b.src_b_format && a.src_a_from_dest == b.src_a_from_dest;
+}
+
+namespace eltwise_binary_key_check
+{
+inline constexpr eltwise_binary_params base {
+    .face_r_dim      = 16,
+    .num_faces       = 4,
+    .tile_rows       = 1,
+    .tile_cols       = 4,
+    .function        = BinaryFunction::Mul,
+    .math_fidelity   = 4,
+    .broadcast       = Broadcast::None,
+    .accumulate      = false,
+    .dest_fp32       = true,
+    .src_a_format    = DataFormat::Int8,
+    .src_b_format    = DataFormat::Int8,
+    .src_a_from_dest = false,
+};
+/// base with one member changed through the callable.
+template <class Change>
+constexpr eltwise_binary_params changed(Change change)
+{
+    eltwise_binary_params p = base;
+    change(p);
+    return p;
+}
+constexpr bool key_changes(const eltwise_binary_params& p)
+{
+    return !eltwise_binary_same_configuration(eltwise_binary_configuration_of(base), eltwise_binary_configuration_of(p));
+}
+// Each field configure reads changes the key; Int8 / UInt8 and Lf8 / Fp8_e4m3 (one low nibble) are distinct.
+static_assert(key_changes(changed([](eltwise_binary_params& p) { p.face_r_dim = 1; })), "eltwise key: face_r_dim");
+static_assert(key_changes(changed([](eltwise_binary_params& p) { p.num_faces = 2; })), "eltwise key: num_faces");
+static_assert(key_changes(changed([](eltwise_binary_params& p) { p.function = BinaryFunction::Add; })), "eltwise key: function");
+static_assert(key_changes(changed([](eltwise_binary_params& p) { p.math_fidelity = 2; })), "eltwise key: math_fidelity");
+static_assert(key_changes(changed([](eltwise_binary_params& p) { p.broadcast = Broadcast::Scalar; })), "eltwise key: broadcast");
+static_assert(key_changes(changed([](eltwise_binary_params& p) { p.accumulate = true; })), "eltwise key: accumulate");
+static_assert(key_changes(changed([](eltwise_binary_params& p) { p.dest_fp32 = false; })), "eltwise key: dest_fp32");
+static_assert(key_changes(changed([](eltwise_binary_params& p) { p.src_a_format = DataFormat::UInt8; })), "eltwise key: src_a_format (Int8 / UInt8)");
+static_assert(key_changes(changed([](eltwise_binary_params& p) { p.src_b_format = DataFormat::UInt8; })), "eltwise key: src_b_format (Int8 / UInt8)");
+static_assert(key_changes(changed([](eltwise_binary_params& p) { p.src_a_from_dest = true; })), "eltwise key: src_a_from_dest");
+static_assert(
+    !eltwise_binary_same_configuration(
+        eltwise_binary_configuration_of(changed([](eltwise_binary_params& p) { p.src_a_format = DataFormat::Lf8; })),
+        eltwise_binary_configuration_of(changed([](eltwise_binary_params& p) { p.src_a_format = DataFormat::Fp8_e4m3; }))),
+    "eltwise key: Lf8 / Fp8_e4m3");
+// The fields only execute reads do not.
+static_assert(!key_changes(changed([](eltwise_binary_params& p) { p.tile_rows = 3; })), "eltwise key: tile_rows is execute's");
+static_assert(!key_changes(changed([](eltwise_binary_params& p) { p.tile_cols = 1; })), "eltwise key: tile_cols is execute's");
+} // namespace eltwise_binary_key_check
+
+/// The tag of configuration C: math_programmed_for holds its address. A variable (not const), so no two tags share
+/// storage (and none is shared with matmul's tags: another template).
+template <eltwise_binary_configuration C>
+inline char eltwise_binary_configured_tag = 0;
+
+/// eltwise_binary_configure<P>, or, when the math thread is already programmed for P's configuration, only the row
+/// counter reset configure ends with (see above).
+template <eltwise_binary_params P>
+inline __attribute__((always_inline)) void eltwise_binary_configure_once()
+{
+    constexpr eltwise_binary_configuration key = eltwise_binary_configuration_of(P);
+    const void* const tag                      = &eltwise_binary_configured_tag<key>;
+    if (math_programmed_for == tag)
+    {
+        reset_math_counters();
+        return;
+    }
+    eltwise_binary_configure<P>(); // forgets the record first (configure_math_formats, set_addr_mod, the replay record)
+    math_programmed_for = tag;
+}
+
 // ---- execute --------------------------------------------------------------------------------------------------------
 
 /// in0 in Dest: the 64 Dest rows of the current tile (from the math Dest offset plus the Dest row counter) into SrcA
@@ -427,7 +559,7 @@ inline __attribute__((always_inline)) void eltwise_binary(const WorkCounts<Pl.wo
     constexpr eltwise_binary_params params = eltwise_binary_params_from(Pl);
     if constexpr (runs_on<On>)
     {
-        eltwise_binary_configure<params>();
+        eltwise_binary_configure_once<params>(); // configure, unless the math thread is already programmed for params
         eltwise_binary_execute<params>(dest_row, plan_count<WorkCount::Tiles, Pl.work.tile_rows * Pl.work.tile_cols>(counts));
     }
 }
