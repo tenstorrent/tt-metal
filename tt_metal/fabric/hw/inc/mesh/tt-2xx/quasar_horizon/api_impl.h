@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Horizon (Quasar 2xx) mesh API implementation.
-// Uses Horizon crossbar routing via fabric_flat_address_routing_l1_info_t::flat_addr + noc_async_write.
+// Uses Horizon crossbar routing via the a2a API (tt_metal/fabric/hw/inc/a2a/api.h).
 // Implemented: fabric_unicast_noc_unicast_write (stateless + ConnectionManager overload),
 //              fabric_unicast_noc_unicast_write_{set,with}_state,
 //              fabric_unicast_noc_scatter_write (stateless),
@@ -27,37 +27,15 @@
 #include "hostdev/fabric_edm_packet_header.hpp"
 #include "tt_metal/fabric/hw/inc/api_common.h"
 #include "tt_metal/fabric/hw/inc/mesh/addrgen_api.h"
+// Horizon mesh API delegates sends to the a2a crossbar API.
+// Define FABRIC_ALL_TO_ALL here so a2a/api.h's guard passes when included via mesh.
+#ifndef FABRIC_ALL_TO_ALL
+#define FABRIC_ALL_TO_ALL
+#endif
 #include "tt_metal/fabric/hw/inc/a2a/api.h"
 
 using namespace tt::tt_fabric::common::experimental;
 namespace tt::tt_fabric::mesh::experimental {
-
-// ATT endpoint parameters for Horizon x2 (values from horizon_2x3_att_config.h).
-// Defined here as constexpr to avoid pulling in the config header into kernel code.
-static constexpr uint32_t HORIZON_ATT_WORKER_GRID_X = 2;
-static constexpr uint32_t HORIZON_ATT_ENDPOINT_SHIFT = 26;
-static constexpr uint64_t HORIZON_ATT_OFFSET_MASK = (uint64_t(1) << HORIZON_ATT_ENDPOINT_SHIFT) - 1;
-
-namespace horizon_detail {
-// Decodes a Horizon ATT-encoded noc_address (bits [25:0] = local offset, bits [31:26] = ATT selector)
-// and looks up the flat crossbar address for the given destination device and mesh.
-static FORCE_INLINE uint64_t
-resolve_destination_flat_address(uint64_t att_noc_addr, uint8_t dst_dev_id, uint16_t dst_mesh_id) {
-    const uint64_t local_offset = att_noc_addr & HORIZON_ATT_OFFSET_MASK;
-    const uint32_t selector = static_cast<uint32_t>((att_noc_addr >> HORIZON_ATT_ENDPOINT_SHIFT) & 0x3F);
-    const uint32_t tile_x = selector % HORIZON_ATT_WORKER_GRID_X;
-    const uint32_t tile_y = selector / HORIZON_ATT_WORKER_GRID_X;
-    ASSERT(dst_mesh_id < tt::tt_fabric::MAX_HORIZON_MESHES);
-    ASSERT(dst_dev_id < tt::tt_fabric::MAX_HORIZON_DEVS_PER_MESH);
-    ASSERT(tile_x < HORIZON_ATT_WORKER_GRID_X);
-    ASSERT(tile_y < tt::tt_fabric::MAX_HORIZON_NOC_Y);
-    const auto* rt =
-        reinterpret_cast<const tt_l1_ptr tt::tt_fabric::fabric_flat_address_routing_l1_info_t*>(ROUTING_TABLE_BASE);
-    const uint64_t base = rt->flat_addr[dst_mesh_id][dst_dev_id][tile_x][tile_y];
-    ASSERT(base != 0);  // unfilled routing table slot
-    return base + local_offset;
-}
-}  // namespace horizon_detail
 
 // FABRIC_MAX_PACKET_SIZE is available via macro from addrgen_api.h
 
@@ -86,14 +64,8 @@ FORCE_INLINE void fabric_unicast_noc_unicast_write(
     tt::tt_fabric::NocUnicastCommandHeader noc_unicast_command_header) {
 #ifdef FABRIC_2D
     auto& slot = connection_manager.get(route_id);
-    fabric_unicast_noc_unicast_write<decltype(slot.sender), SetRoute>(
-        &slot.sender,
-        (volatile PACKET_HEADER_TYPE*)nullptr,
-        static_cast<uint8_t>(slot.dst_dev_id),
-        slot.dst_mesh_id,
-        src_addr,
-        size,
-        noc_unicast_command_header);
+    tt::tt_fabric::a2a::experimental::fabric_unicast_noc_unicast_write(
+        static_cast<uint8_t>(slot.dst_dev_id), slot.dst_mesh_id, src_addr, size, noc_unicast_command_header);
 #else
     static_assert(!SetRoute, "Horizon ConnectionManager unicast write requires FABRIC_2D");
 #endif
@@ -113,15 +85,12 @@ FORCE_INLINE void fabric_unicast_noc_unicast_write_with_state(
     if constexpr (has_flag(UpdateMask, UnicastWriteUpdateMask::PayloadSize)) {
         packet_header->payload_size_bytes = packet_size_bytes;
     }
-    ASSERT(
-        (packet_header->command_fields.unicast_write.noc_address & HORIZON_ATT_OFFSET_MASK) +
-            packet_header->payload_size_bytes <=
-        (1u << 20));
-    const uint64_t flat = horizon_detail::resolve_destination_flat_address(
-        packet_header->command_fields.unicast_write.noc_address,
+    tt::tt_fabric::a2a::experimental::fabric_unicast_noc_unicast_write(
         static_cast<uint8_t>(packet_header->dst_start_chip_id),
-        packet_header->dst_start_mesh_id);
-    noc_async_write(src_addr, flat, packet_header->payload_size_bytes);
+        packet_header->dst_start_mesh_id,
+        src_addr,
+        packet_header->payload_size_bytes,
+        tt::tt_fabric::NocUnicastCommandHeader{packet_header->command_fields.unicast_write.noc_address});
 }
 
 template <UnicastWriteUpdateMask UpdateMask, typename CommandHeaderT>
@@ -251,15 +220,8 @@ FORCE_INLINE void fabric_unicast_noc_scatter_write(
     tt::tt_fabric::NocUnicastScatterCommandHeader noc_unicast_scatter_command_header) {
 #ifdef FABRIC_2D
     auto& slot = connection_manager.get(route_id);
-    volatile PACKET_HEADER_TYPE* packet_header = PacketHeaderPool::header_table[route_id].first;
-    fabric_unicast_noc_scatter_write<decltype(slot.sender), SetRoute>(
-        &slot.sender,
-        packet_header,
-        static_cast<uint8_t>(slot.dst_dev_id),
-        slot.dst_mesh_id,
-        src_addr,
-        size,
-        noc_unicast_scatter_command_header);
+    tt::tt_fabric::a2a::experimental::fabric_unicast_noc_scatter_write(
+        static_cast<uint8_t>(slot.dst_dev_id), slot.dst_mesh_id, src_addr, size, noc_unicast_scatter_command_header);
 #else
     static_assert(!SetRoute, "Horizon ConnectionManager scatter write requires FABRIC_2D");
 #endif
@@ -383,6 +345,9 @@ FORCE_INLINE void fabric_unicast_noc_scatter_write_with_state(
         packet_header->command_fields.unicast_scatter_write.chunk_encoding =
             expand_encoding_to_all_chunks(NocScatterWriteChunkEncoding::CHUNK_ENCODING_UNICAST_WRITE);
     }
+    // NocUnicastScatterCommandHeader's only constructor takes std::initializer_list, so it cannot be
+    // constructed from the runtime arrays stored in packet_header. We therefore issue each chunk as a
+    // separate unicast write, which is identical to what fabric_unicast_noc_scatter_write does internally.
     const uint8_t n = packet_header->command_fields.unicast_scatter_write.chunk_count;
     const uint8_t dev_id = static_cast<uint8_t>(packet_header->dst_start_chip_id);
     const uint16_t mesh_id = packet_header->dst_start_mesh_id;
@@ -392,13 +357,12 @@ FORCE_INLINE void fabric_unicast_noc_scatter_write_with_state(
         const uint16_t chunk_size = (i < static_cast<uint8_t>(n - 1))
                                         ? packet_header->command_fields.unicast_scatter_write.chunk_size[i]
                                         : static_cast<uint16_t>(total - src_offset);
-        ASSERT(
-            (packet_header->command_fields.unicast_scatter_write.noc_address[i] & HORIZON_ATT_OFFSET_MASK) +
-                chunk_size <=
-            (1u << 20));
-        const uint64_t flat = horizon_detail::resolve_destination_flat_address(
-            packet_header->command_fields.unicast_scatter_write.noc_address[i], dev_id, mesh_id);
-        noc_async_write(src_addr + src_offset, flat, chunk_size);
+        tt::tt_fabric::a2a::experimental::fabric_unicast_noc_unicast_write(
+            dev_id,
+            mesh_id,
+            src_addr + src_offset,
+            chunk_size,
+            tt::tt_fabric::NocUnicastCommandHeader{packet_header->command_fields.unicast_scatter_write.noc_address[i]});
         src_offset += chunk_size;
     }
 }
