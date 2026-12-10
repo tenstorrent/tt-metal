@@ -13,7 +13,6 @@
 
 #include <tt-umd/types/arch.hpp>
 
-#include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_utils.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
 
 namespace tt::tt_fabric::capture {

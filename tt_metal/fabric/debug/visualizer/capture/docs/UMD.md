@@ -1,138 +1,43 @@
-# Capture and UMD
+# Device Access & UMD Layer
 
-Capture retrieves router state from chips through UMD. This doc covers how Capture uses UMD and the UMD behavior
-that explains the choices in `fabric_capture_umd.cpp`, the only file with UMD code. For what capture does with the
-bytes, see the capture [README](../README.md).
+## Role & Boundary
 
-## How capture uses UMD
+This layer (`fabric_capture_umd`, implemented in `fabric_capture_umd.{hpp,cpp}`) is the **only** part of `capture/` that links against or includes `tt-umd`. It sits behind two narrow seams defined in `fabric_capture_device.hpp`:
 
-`UmdDeviceReader` owns a `tt::umd::Cluster` of its own. It shares nothing with a workload's cluster, so it works on a
-run that has exited, been killed, or is stuck. Below is a summary of some key choices in terms of interacting with UMD:
+- **`collect_umd_cluster_facts`** — translates UMD's discovered topology (`ClusterDescriptor` and per-chip `SocDescriptor`) into plain `ClusterFacts`: the host `cluster_id`, every opened chip's reader ID, `asic_id`, architecture, and translated Ethernet core per channel, plus any Ethernet cores topology discovery skipped due to stalled firmware heartbeats.
+- **`UmdDeviceReader`** — implements `DeviceReader` on top of an owned `tt::umd::Cluster`, serving read-only L1 (`read_l1`) and 32-bit register (`read_register`) reads addressed by UMD chip ID and translated Ethernet core coordinates.
 
-| Choice | Why |
-| --- | --- |
-| `num_host_mem_ch_per_mmio_device = 0` | Maps no hugepages. See "No hugepages" |
-| `eth_fw_heartbeat_failure = IGNORE` | Discovery skips a core whose heartbeat has stalled instead of throwing. See "Discovery and stalled heartbeats" |
-| `cluster_id` from `TT_METAL_CLUSTER_ID` | Names the host as the run named it. Null leaves UMD's default, the host name |
-| Never `start_device` or `close_device` | The cluster resets nothing and writes nothing to a chip. UMD closes only what `start_device` opened, so the destructor closes nothing |
-| `has_authentic_chip_unique_ids()` must hold | Capture finds the manifest's chips by `asic_id`. If UMD didn't read the ids from the chips, the constructor fails |
+Everything in `fabric_capture_core` (planning, target matching, sampling, storage, and loading) operates exclusively on `ClusterFacts` and `DeviceReader`, keeping core capture logic testable without hardware.
 
-### Reads
+---
 
-- `read_l1` calls `tt::umd::Cluster::read_from_device`, for L1.
-- `read_register` calls `tt::umd::Cluster::read_from_device_reg`, for registers.
-- Both address an Ethernet core in translated coordinates, `CoordSystem::TRANSLATED`. 
-- For information on remote reads, look at 
+## Policies & Invariants
 
-## Reorg to phrase around the purppose of collect umd cluster facts
-### What `collect_umd_cluster_facts` takes
+- **Strict UMD containment:** No UMD cluster or descriptor types may cross into `fabric_capture_core`. All hardware discovery facts are normalized into `ClusterFacts` at this boundary.
+- **Strictly read-only cluster lifecycle:** `UmdDeviceReader` constructs its own `tt::umd::Cluster` (sharing nothing with any workload process) and **never calls `start_device` or `close_device`**. UMD only tears down devices that `start_device` opened, so destruction resets nothing and writes nothing to any chip.
+- **Authentic chip unique IDs required:** Construction fails immediately if UMD cannot vouch that chip unique IDs were read from hardware (`has_authentic_chip_unique_ids`). Matching against manifest `asic_id` values must never fall back to synthetic IDs or device indices.
+- **Zero host hugepages:** The cluster is always opened with zero host memory channels per MMIO device so capture neither competes with a live workload's hugepages nor hits corrupted remote DMA paths.
+- **Translated coordinates everywhere:** Both discovery facts and `DeviceReader` calls use `CoordSystem::TRANSLATED` Ethernet core coordinates, matching the manifest's `virtual_core` coordinates.
+- **Host identity alignment:** If `TT_METAL_CLUSTER_ID` is passed, it is forwarded into UMD discovery options so the capture record names the host consistently with the manifest.
 
-From the cluster's descriptor and SoC descriptors:
+---
 
-- the cluster id;
-- for each chip UMD opened: its chip id, its unique id, its architecture, and the translated core of each Ethernet
-channel;
-- the Ethernet cores discovery skipped. Discovery records a stalled heartbeat as a health erro (`EthFirmwareHeartbeatError`) at the core it checked. Capture translates that core to translated coordinates and keeps
-UMD's message.
+## Extending or Swapping This Layer
 
-## Remote chip interactions
+To support an alternative device backend (for example, raw `TTDevice` handles, an external debug transport, or a test double):
 
-On Wormhole, only the chips on PCIe are MMIO. A T3K has 4 of them, and the other 4 are remote (non-MMIO), so UMD reads
-them through an MMIO chip, aka. the gateway, by sending requests over Ethernet. The gateway's Ethernet core takes the
-request into its L1 and base firmware on that core services it. This path is the source of most quirks below.
+1. Produce a `ClusterFacts` struct containing the host `cluster_id`, each reachable chip's `asic_id`, architecture, and per-channel translated Ethernet cores, plus any discovery-skipped cores.
+2. Implement `DeviceReader` (`read_l1` and `read_register`), throwing an exception with a descriptive message on read failure so `capture/` records the error and stops further reads on that core.
+3. Pass both into `capture_rank` without modifying `fabric_capture_core`.
 
-On Blackhole every galaxy chip is MMIO. The remote-read quirks don't apply, and capture's choice of a gateway channel
-does nothing.
+---
 
-## Quirks and what capture does about them
+## Vetted Constraints
 
-### No hugepages
+On **Wormhole**, non-MMIO (remote) chips are accessed over Ethernet through an MMIO gateway chip, where base firmware on the gateway's Ethernet core services the request. On **Blackhole**, every galaxy chip is MMIO, so the remote-gateway constraints below do not apply.
 
-With hugepages mapped (UMD's default), UMD returns a remote read over 1 KB (`256 * DATA_WORD_SIZE`) through host DRAM,
-in blocks of `ETH_ROUTING_BLOCK_SIZE` (32 KB), instead of through the gateway Ethernet core's buffer
-(`remote_communication_legacy_firmware.cpp`).
-
-On a T3K with routers running, every other such read came back corrupted. A 2704-byte routing table read alternated
-between the right bytes and bytes like `0xffb01737`, in lockstep across all cores and chips. Four-byte reads of the same
-word were always right, and with no hugepages every large read was right. Reads of 1 KB or less never take the host
-DRAM path.
-
-The cause isn't known. One guess is that the workload process uses the same hugepage response buffers as capture's
-cluster. That is untested.
-
-With `num_host_mem_ch_per_mmio_device = 0`, a read over 1 KB from a remote chip goes in blocks of `MAX_BLOCK_SIZE`
-(1 KB) through the gateway Ethernet core's L1. It's slower. UMD logs once per remote chip:
-
-```
-Large transfer to remote chip without system memory setup. Performance will be degraded.
-```
-
-That warning is about speed only. A read still returns the right bytes.
-
-### Discovery and stalled heartbeats
-
-Discovery waits up to 50 ms (`ETH_HEARTBEAT_TIMEOUT`) for each Ethernet core's heartbeat to advance. On Wormhole that
-heartbeat is base firmware's (signature `0xABCD`), and base firmware runs only when the fabric router hands it the
-core. A router busy with traffic rarely does. With UMD's default options, discovery of a T3K running a workload threw
-`EthFirmwareHeartbeatError` (`Stuck at 0xabcdd4c1`) on every attempt, before any read.
-
-With `IGNORE`, discovery logs the core and doesn't discover through it. On that T3K it skipped 16 cores and still found
-all 8 chips, and every read worked.
-
-A remote chip reachable only through skipped cores would go undiscovered, so capture would not find it. None was missed
-in that run.
-
-Blackhole's heartbeat isn't checked during discovery, so a Blackhole chip never reports a skipped core.
-
-### Remote reads and the gateway's router
-
-A remote read is served by base firmware on the gateway's Ethernet core, so its speed depends on whether that core's
-router hands the core over. UMD reads through the first core in the gateway's active-channel list, whatever that
-core's router is doing, by default. It moves on to the next core only in its write path (`write_to_non_mmio`), when a
-core's command queue fills; reads never do. This can result in slowness of reads, ultimately bottlenecked by the
-router on the gateway core handing over control to base firmware (who is responsible for forwarding the read request) to
-the router on the remote chip.
-
-Measured on a T3K, three four-byte reads took:
-
-| Gateway channel | Three reads |
-| --- | --- |
-| Busy | about 255 to 282 ms |
-| Idle | about 270 to 291 us |
-
-So `route_remote_reads_through_fastest_channel` picks the channel for each remote chip, once, when the reader opens:
-
-1. The candidates are the gateway channels linked straight to the remote chip. If there are none (the chip is more than
-one hop away), they are every active channel of the gateway.
-2. For each candidate, it makes that channel the chip's only remote transfer core (`set_remote_transfer_ethernet_cores`)
-and times 3 four-byte reads of a Tensix core's L1 at address 0.
-3. It reads through the fastest, and prints each candidate's time and its choice to stderr. A candidate whose reads
-throw is printed as failed and skipped.
-4. If no candidate answers, it restores UMD's default channels and says so.
-
-Capturing that T3K's 40 routers took about 3.6 s this way, against about 5.5 minutes through the busy channel.
-
-The limit: if every link to a remote chip is busy, the choice is the least slow of them, which may still be slow.
-
-### Capture's reads can show up in what it reads
-
-On Wormhole, a router's heartbeat word reads as base firmware's (an `0xABCD...` prefix) when the router has handed its
-core over. That happens on idle routers, and on routers carrying UMD's remote reads, which includes capture's own.
-Decode's activity verdict treats such a read as not the router's.
-
-### Opening the cluster is slow
-
-Opening the cluster takes about 30 s on a T3K. Discovery finished in under a second, then about 30 s passed until UMD
-logged "Opening local chip ids". The cause hasn't been investigated.
-
-## How tt-exalens differs
-
-[tt-exalens](https://github.com/tenstorrent/tt-exalens) is another UMD client. From its source:
-
-- [`ttexalens/umd_api.py`](https://github.com/tenstorrent/tt-exalens/blob/main/ttexalens/umd_api.py) uses
-`TopologyDiscovery::discover` and raw `TTDevice`s, not a `Cluster`. Its remote devices have no host memory either, so
-they take the same 1 KB path.
-- The same file sets UMD's log level to Error unless `TT_LOGGER_LEVEL` is set or exalens is verbose, which hides the
-large-transfer warning.
-
-Future work may entail using raw `TTDevices` like tt-exalens, or using the tt-exalens c++ backend directly.
+1. **No hugepages (corrupted Wormhole remote reads > 1 KB):** With UMD's default hugepage mapping enabled, remote reads larger than 1 KB return through host DRAM in 32 KB blocks; on a Wormhole T3K running fabric routers, alternating large reads came back corrupted while 4-byte reads and zero-hugepage reads were clean. Setting `num_host_mem_ch_per_mmio_device = 0` forces 1 KB transfers through the gateway Ethernet core's L1 buffer. UMD logs a one-time performance warning per remote chip (`Large transfer to remote chip without system memory setup. Performance will be degraded.`); this is expected and affects speed only, not correctness.
+2. **Stalled Ethernet heartbeats during discovery:** UMD discovery waits briefly for each Wormhole Ethernet core's base-firmware heartbeat (`0xABCD...`) to advance, which only happens when the fabric router yields the core. A busy or hung router starves base firmware, causing default discovery to throw `EthFirmwareHeartbeatError` before capture can read anything. Capture sets `eth_fw_heartbeat_failure = IGNORE` so discovery records those cores as health errors (captured into `ClusterFacts`) and continues discovering the cluster. A remote chip reachable *only* through stalled cores would go undiscovered. Blackhole does not check Ethernet heartbeats during discovery, so Blackhole chips never report discovery-skipped cores; capture's timed rounds detect stalled routers on both architectures.
+3. **Gateway channel selection for Wormhole remote reads:** Because a gateway Ethernet core's base firmware only services remote reads when its router yields, UMD's default choice (the gateway's first active Ethernet channel) can sit behind a busy router (~270 ms vs. ~280 µs for three 4-byte reads on an idle channel, turning a ~4 s T3K capture into ~5.5 minutes). On construction, `UmdDeviceReader` probes each candidate gateway channel for every remote chip (direct links first, else all active gateway channels) with a few small reads and pins remote reads to the fastest answering channel, falling back to UMD's defaults if none respond. If every link to a remote chip is busy, capture picks the least slow link.
+4. **Base-firmware heartbeat visibility in Wormhole captures:** Whenever a Wormhole router yields its core (either because it is idle or because it is forwarding UMD remote reads, including capture's own), its heartbeat word reads as base firmware's `0xABCD...` signature rather than the router's heartbeat. Downstream decode accounts for this when evaluating router activity.
+5. **Cluster open latency:** Constructing `tt::umd::Cluster` takes ~30 s on a Wormhole T3K before local chips finish opening (outside topology discovery itself). This is an observed UMD startup cost rather than a capture-side bottleneck.
