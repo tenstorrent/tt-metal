@@ -55,6 +55,9 @@ ap.add_argument("--audio-shift", type=float, default=3.0)
 ap.add_argument("--head-chunk", type=int, default=2, help="heads per call of torch's attention function")
 ap.add_argument("--cap-gb", type=float, default=220.0, help="memory cap of this process")
 ap.add_argument("--stop-file", default="", help="when this file exists, leave with exit 75 after the block under way")
+ap.add_argument("--must-resume", type=int, default=-1, help="leave with an error unless forward 1 goes on after this "
+                "block (a run that continues from a whole tensor put there by hand must never start again)")
+ap.add_argument("--last-block", type=int, default=-1, help="leave with exit 0 once this block's files are kept")
 ap.add_argument("--resume", type=int, default=1, help="1: go on after the last kept whole tensor of the same inputs")
 a = ap.parse_args()
 
@@ -477,6 +480,9 @@ def first_rows(hidden_states):
             say(f"E of this launch against the kept E.npy: largest difference {worst:.3g}: going on after block "
                 f"{blk['resume_at']}")
             return
+        if a.must_resume >= 0:
+            raise SystemExit(f"E of this launch differs from the kept E.npy (largest difference {worst:.3g}) and "
+                             f"--must-resume {a.must_resume} is set: stopped, nothing is started again")
         say(f"E of this launch differs from the kept E.npy (largest difference {worst:.3g}): forward 1 starts again")
         blk.update(resume_at=-1, saved=None, seconds={})
     meta["files"]["E"] = save_npy("E", e)
@@ -515,6 +521,11 @@ def wrap_block(index, original):
         if index == 0 or (index + 1) % 5 == 0:
             say(f"forward 1 block {index} (the {index + 1}th of {NBLOCKS}): {row}")
         status_line(f"forward 1, block {index} of 0..{NBLOCKS - 1} done ({row['seconds']:.0f} s, peak {row['hwm_gb']} GB)")
+        if 0 <= a.last_block <= index:
+            say(f"--last-block {a.last_block}: block {index}'s files are kept, leaving with exit 0")
+            status_line(f"left after block {index} (--last-block)")
+            sys.stdout.flush()
+            os._exit(0)
         if index + 1 < NBLOCKS:
             leave_if_asked(f"block {index}")
         return result
@@ -584,6 +595,9 @@ def forward_once(*args, **kwargs):
     blk["key"] = (sha(x)[:32] + sha(xa)[:32] + f"|{steps}|{os.path.basename(os.path.realpath(a.weights))}"
                   f"|{torch.__version__}|{a.seed}|{a.num_frames}")
     k, seconds = find_resume(blk["key"])
+    if a.must_resume >= 0 and k != a.must_resume:
+        raise SystemExit(f"--must-resume {a.must_resume}: the kept files allow going on after block {k} only "
+                         f"(state.json's key or a file is not as this launch needs): stopped, nothing is unlinked")
     if k >= 0:
         blk.update(resume_at=k, seconds=seconds,
                    saved=torch.from_numpy(np.load(out / f"F{k:02d}.npy", allow_pickle=False)))

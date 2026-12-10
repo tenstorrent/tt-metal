@@ -187,3 +187,36 @@ budget 70, 3 device jobs stand.
 If the chain failed (rc 1): its log's last `FAILED:` line says where; a second start of the same command resumes
 from the markers in `/home/smarton/fasth3/data/t1678/chainall/` (delete `ref-started.ok` only if the job on the box
 is gone: `bash tt-project/t1678/probe-ref1678.sh`).
+
+## Run 6502 (12-10, from 23:59 EST 12-09): the per-block table is read; the same-input check
+
+- The first chain ended rc 1 (ref1678.py had unlinked its own three index files); fixed (fixidx1678.py/.sh, commit
+  e37aabe03ad5), the compare ended rc 0 at 00:01 EST 12-10. The hold file of task 1495
+  (`/home/smarton/fasth3/data/t1495/hold-yyz2-c31u02`) was removed at 23:57 EST 12-09 and is absent (looked again at
+  00:25 EST after the coordinator's update of 00:20 EST).
+- Table: `/home/smarton/fasth3/data/t1678/blk/blk1678.txt` (+ .json). E reads 1.0000 on both arms. Arm S, frames 12-42:
+  B00 0.9992, B01-B28 0.9999 down to 0.9969, B29 0.9947, B33 0.9690, B36 0.9472, B39 0.8883, **B40 0.8499 (first fall
+  over 0.03)**, B41 0.7963, B42 0.7432, B43 0.6748, B44 0.5972, B45 0.5142, B46 0.4485, B47 0.4359, B48 0.4611,
+  B49 0.6139; velocity 0.7363. Arm O (seven switches off) agrees with arm S to 0.005 on every block (B40 0.8549,
+  velocity 0.7430): End 1 is out. By the rule: End 2, block 40 first, blocks 41-46 after it.
+- What the table cannot say: both runs are free runs, so every device block after the first small difference gets
+  another input than the authors' block. 1 - PCC grows about 1.3-1.5x a block from block 29 on (0.0010 at B24, 0.053
+  at B36, 0.150 at B40, 0.55 at B46): a block that errs and a model that grows an earlier difference look the same.
+- The same-input check (CPU only, no device job; 1 of 3 device jobs used): the authors' code in fp32 goes on after
+  block K from the DEVICE's own whole tensor F<K> of arm S (ref1678.py `--must-resume K`, `--last-block`):
+  stage tf36 = blocks 37-49 and the velocity from the device's F36, stage tf24 = blocks 25-36 from the device's F24.
+  Scripts: `mktf1678.py` (the folder: device F<K> as fp32 in the reference's rows, links to the reference's files),
+  `jobtf1678.sh` (on yyz2-c31u02, jobref1678.sh's one-render gate, nice 19, CPUs 40-63), `cmptf1678.py` (table),
+  `starttf1678.sh` (remote start | poll | stop), `chaintf1678.sh` (detached chain on the project host: pulls F36 and
+  F24 from yyz2-d30u08, pushes them, starts the job, polls, fetches).
+  Table columns per block k > K, pools 12-42 | 0-11 | 43-71: free (device / reference), forced (device / the authors'
+  blocks on the device's input), carry (the authors' blocks on the device's input / reference).
+  Reading: forced near 1 and carry near free = the device's blocks after K do what the authors' do, the fall is an
+  earlier difference grown by the model itself; forced near free = the device's blocks after K err themselves.
+  B37 of tf36 and B25 of tf24 are one device block alone on the same input.
+- If the job waits over 25 min behind another render (task 1495's arm N), the chain sets the stop file and ends 75:
+  then the hand-off is End 2 with the caveat above and the check as the one "Proposal: ..." follow-up.
+- Next step at the wake: read `/home/smarton/fasth3/data/t1678/blk/tf1678.txt` (and `chaintf/last-poll.txt`,
+  `blk/jobtf.log`), judge errs-or-grows, write the final result.json (message for the chat, cells arm-served,
+  arm-alloff, cause; no_push), `ttp obligation receipt o569`. New files on yyz2-c31u02 (devF/, tf36/, tf24/, tf1678.*,
+  jobtf.log, state-tf, tf.rc, look1678.sh, about 12 GB) lie under the folder of ledger entry 8809 (expires 3 d).
