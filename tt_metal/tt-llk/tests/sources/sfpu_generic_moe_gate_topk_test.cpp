@@ -81,7 +81,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const Operand& buffer_A         = params.buffer_A;
 #endif
-    const std::uint32_t src_handshake_iters = LOOP_FACTOR * _perf_src_handshake_iters_(false /* tilize_en */, MOE_GATE_NUM_INPUT_TILES, TILE_NUM_FACES);
+    constexpr std::uint32_t src_handshake_iters = LOOP_FACTOR * MOE_GATE_NUM_INPUT_TILES * TILE_NUM_FACES;
     {
         START_PERF_MEASURE("INIT")
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
@@ -141,7 +141,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
 #endif
     (void)params;
-    const std::uint32_t src_handshake_iters = LOOP_FACTOR * _perf_src_handshake_iters_(false /* tilize_en */, MOE_GATE_NUM_INPUT_TILES, TILE_NUM_FACES);
+    constexpr std::uint32_t src_handshake_iters = LOOP_FACTOR * MOE_GATE_NUM_INPUT_TILES * TILE_NUM_FACES;
 
     {
         START_PERF_MEASURE("INIT")
@@ -293,19 +293,22 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
                 // The UInt16 index configuration persists in PACK. Restore the
                 // score format before the next repeated iteration.
-                if (loop + 1 < LOOP_FACTOR)
+                if constexpr (LOOP_FACTOR > 1)
                 {
-                    _llk_pack_reconfig_data_format_wrapper_<is_fp32_dest_acc_en, false /* is_tile_dim_reconfig_en */>(
-                        formats.pack_src,
-                        formats.pack_dst,
-                        TILE_SIZE,
-                        FACE_R_DIM,
-                        TILE_C_DIM,
-                        TILE_NUM_FACES,
-                        false /* partial_face */,
-                        false /* narrow_tile */,
-                        1 /* num_tiles */);
-                    _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, FACE_R_DIM, TILE_C_DIM, TILE_NUM_FACES);
+                    if (loop + 1 < LOOP_FACTOR)
+                    {
+                        _llk_pack_reconfig_data_format_wrapper_<is_fp32_dest_acc_en, false /* is_tile_dim_reconfig_en */>(
+                            formats.pack_src,
+                            formats.pack_dst,
+                            TILE_SIZE,
+                            FACE_R_DIM,
+                            TILE_C_DIM,
+                            TILE_NUM_FACES,
+                            false /* partial_face */,
+                            false /* narrow_tile */,
+                            1 /* num_tiles */);
+                        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, FACE_R_DIM, TILE_C_DIM, TILE_NUM_FACES);
+                    }
                 }
 
                 if constexpr (sync_with_math)

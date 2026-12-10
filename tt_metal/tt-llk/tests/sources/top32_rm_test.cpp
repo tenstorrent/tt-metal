@@ -379,17 +379,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     // The row-major Top32 tail leaves specialized unpack geometry behind.
                     // Restore the canonical transpose configuration before the next row.
-                    if (loop + 1 < LOOP_FACTOR && tail_first < top32_row_elements)
+                    if constexpr (LOOP_FACTOR > 1)
                     {
-                        _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-                            formats.unpack_A_src,
-                            formats.unpack_B_src,
-                            formats.unpack_A_dst,
-                            formats.unpack_B_dst,
-                            FACE_R_DIM,
-                            FACE_R_DIM,
-                            TILE_NUM_FACES,
-                            TILE_NUM_FACES);
+                        if (loop + 1 < LOOP_FACTOR && tail_first < top32_row_elements)
+                        {
+                            _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
+                                formats.unpack_A_src,
+                                formats.unpack_B_src,
+                                formats.unpack_A_dst,
+                                formats.unpack_B_dst,
+                                FACE_R_DIM,
+                                FACE_R_DIM,
+                                TILE_NUM_FACES,
+                                TILE_NUM_FACES);
+                        }
                     }
                 }
             }
