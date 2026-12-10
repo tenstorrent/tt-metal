@@ -118,3 +118,32 @@ Next (exact):
    served compute_streaming.hpp of branch ttp/t1673-flash-exact-row-max-without-a-pass-of-it (not the quasar copy)
    and the measured max-pass bucket.
 5. ab-check with fasth3-reconcile, gap line, reconcile line, obligation o569 receipt, tp-commit, result.json.
+
+## Run 6503 state at 00:20 EST 12-10 (after the 4th compaction): measured split done, write-up left
+
+Done: `reduce1685.py tables` ran clean -> `reduce1685.496.txt` / `.json` (job 496, blx04, 23:48-23:57 EST 12-09,
+forwards 2-6, 47 attention calls a forward). 2 of 2 device jobs used (494, 496): no further device job.
+
+Results (attention op, ms a forward, mean of chips):
+- ph2m marked 1,492.7; ph2u unmarked (served) 1,369.6; ph2p (pack define 64) 1,529.4.
+- marks' own overhead +123.1 (+9.0 %); pack arm M3: 64 is +159.8 slower than 2 -> closed, 2 stays.
+- marked split, unpack thread, 5-unit cores (the critical path): other 26.4; wait K 25.3 (2.3..58.3 by chip);
+  max-pass tail 4.5; wait V 2.0; Q.K 526.0; exp+sum 119.1; max reduce 83.2; per-K-chunk set-up 61.4; V 506.0;
+  rescale 106.2; max-pass lead-in 29.4; out 1.9; outside marks 1.6; sum 1,492.9.
+- idle at the end by core group (kernel zones): unmarked 5-unit 2.0, 4-unit 227.3, all 96.2; marked 1.5 / 250.8 / 105.8.
+- laps a K chunk by slot (of 102): 0:12 1:1 2:4 3:1 4:20 5:16 6:4 7:25 8:7 9:7 10:4 11:1 -> marks' share of a slot
+  = laps/102 x 123.1 ms (slot 7: 30.2; slots 10+2: 9.6).
+
+Decisions (50 ms a forward build line), unmarked range = [marked - lap share, marked x 0.9175]:
+- M4 (slot 7): 31-56 ms as a ceiling (0.19-0.34 s a clip), 12 of its 25 laps are the multiply re-arm that a hoist
+  cannot remove -> under the line.
+- X3 (slots 10+2): 24-31 ms (0.15-0.19 s) -> under. Whole max pass (10+6+2) 103-107 ms unmarked against the skip
+  arm's 137.3 (task 1652): fasth3-reconcile passes; the 30-35 ms beyond = the subtract's wait on the max + packer hand-shake.
+- K1 (slots 1+3): 27.3 ms mean on the critical cores (4.2..60.4 by chip), 0.16 s -> under on the mean.
+- Rescale 97.4 against 25 (task 1511) / 4.5 (task 1619): those A/Bs kept the fused accumulate (reconcile in hand-off).
+
+Next steps, in order: (1) ATTN-CUTS-1683.txt section 1 measured column + rows M3, M4, X3, K1; `ttp note "ROWS ..."`;
+(2) FLASH-BEYOND.txt one line on the unpack variant (answer: avoids the fold's stall class but needs a second unpack
+of all 32 tiles or a lagged max; ceiling 24-31 ms, not worth a timing arm); (3) clip seconds per arm from
+/home/smarton/fasth3/data/t1685/out/<arm>/progress.jsonl for the reconcile line; (4) `ttp obligation receipt o569`;
+(5) tp-commit --check; (6) result.json (status done, cells marks-73728, unmarked-arm, pack-block-arm, decision; no_push).
