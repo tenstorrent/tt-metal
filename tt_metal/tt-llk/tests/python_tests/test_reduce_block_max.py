@@ -19,9 +19,9 @@ The scaler B is a single face of 1.0 in F0 (the op's contract), so the pool is a
 pure MAX and the scaler is a no-op multiplier.
 
 Coverage (Blackhole + Wormhole B0):
-  * compile-time path, ``block_ct_dim`` sweep, bf16 and fp32-dest, 32x32 tiles.
+  * compile-time path, ``block_ct_dim`` sweep up to 64, bf16 and fp32-dest, 32x32 tiles.
     16x32 (bf16 only) is Blackhole-only: Wormhole unpack still hardcodes ``y_dim = 4``;
-  * runtime path (dynamic ``block_ct_dim``), including the Blackhole 16x32 sweep;
+  * runtime path (dynamic ``block_ct_dim``, up to 32), including the Blackhole 16x32 sweep;
   * reinit_short / reinit_minimal / reinit (addrmod-only) re-arm after a clobbering op,
     guarding the reconfig-escape path. 32x32 only. Compile-time reinit_short/minimal are
     Blackhole-only lib fns; runtime reinit_short and runtime reinit run on both arches,
@@ -93,6 +93,25 @@ _CLOBBER_FOR_REINIT = {
     "full": "addrmod_all",
 }
 
+# Shared with perf_reduce_block_max.py. Production SDPA reduces blocks of 16-64 tiles
+# (the MOP outer loop); the runtime family stops at 32. 3 is the odd width.
+BLOCK_CT_DIMS = [1, 2, 3, 4, 8, 16, 32, 64]
+BLOCK_CT_DIMS_RUNTIME = [1, 2, 3, 4, 8, 16, 32]
+
+# First bf16 bit pattern of the distinct-value stimulus (1.0).
+_BF16_ONE_BITS = 0x3F80
+
+
+def _distinct_bf16_values(count):
+    """``count`` distinct, ascending bf16 values (consecutive bit patterns from 1.0).
+
+    bf16 holds integers exactly only through 256, so an integer ramp would repeat
+    values past 8 tiles. Consecutive bit patterns stay exact and distinct up to
+    2048 columns (64 tiles ends at 0x477F, about 65000).
+    """
+    bits = torch.arange(_BF16_ONE_BITS, _BF16_ONE_BITS + count, dtype=torch.int32)
+    return bits.to(torch.int16).view(torch.bfloat16)
+
 
 def block_max_tile_dimensions(formats):
     """Tile shapes for one block-max format.
@@ -163,18 +182,15 @@ def _run_reduce_block_max(
     tile_rows = tile_dimensions[0]
     elements_per_tile = tile_rows * TILE_DIM
 
-    # One permutation of 0..width-1 per row. The row max is width-1 only when every
-    # column is read, so a stride into the next tile or into scaler B (all 1.0) fails.
-    # Integers through 255 are exact in bf16 (block_ct_dim <= 8 => width <= 256).
+    # One permutation of `width` distinct bf16 values per row. The row max is the
+    # largest value only when every column is read, so a stride into the next tile or
+    # into scaler B (all 1.0, the smallest value) fails.
     width = block_ct_dim * TILE_DIM
     dimensions = [tile_rows, width]
-    src_A_rowmajor = (
-        torch.stack(
-            [torch.randperm(width, dtype=torch.float32) for _ in range(tile_rows)]
-        )
-        .reshape(-1)
-        .to(torch.bfloat16)
-    )
+    values = _distinct_bf16_values(width)
+    src_A_rowmajor = torch.stack(
+        [values[torch.randperm(width)] for _ in range(tile_rows)]
+    ).reshape(-1)
 
     # Canonical golden: the established fuser oracle for this op. Returns a row-major
     # tensor with the per-row max in column [0], every other column 0.
@@ -293,7 +309,7 @@ def _run_reduce_block_max(
 
 @parametrize(
     formats=FORMATS,
-    block_ct_dim=[1, 2, 3, 4, 8],
+    block_ct_dim=BLOCK_CT_DIMS,
     tile_dimensions=block_max_tile_dimensions,
 )
 def test_reduce_block_max(formats, block_ct_dim, tile_dimensions):
@@ -306,7 +322,7 @@ def test_reduce_block_max(formats, block_ct_dim, tile_dimensions):
 
 @parametrize(
     formats=FORMATS,
-    block_ct_dim=[1, 2, 4, 8],
+    block_ct_dim=BLOCK_CT_DIMS_RUNTIME,
     tile_dimensions=block_max_tile_dimensions,
 )
 def test_reduce_block_max_runtime(formats, block_ct_dim, tile_dimensions):
