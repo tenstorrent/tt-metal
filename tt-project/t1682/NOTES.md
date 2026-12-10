@@ -93,7 +93,7 @@ Exact next step: write drive1682.py, job1682.sh, stage1682.sh, plan1682.py, chai
   commit; read-only box checks; stage; ledger entry; `ttp detach t1682-chain ...`; hand off `waiting`.
 - Nothing staged, no ledger entry, 0 of 6 device jobs used.
 
-## State 22:52 EST 12-09 (after compaction 9): chain relaunched, hand-off `waiting`
+## State 22:43 EST 12-09 (after compaction 9): chain relaunched, hand-off `waiting`
 
 Done:
 - Scripts on fasth3-opt (tp-commit): drive1682.py, job1682.sh, stage1682.sh (98218e854a55), chain1682.sh, plan1682.py,
@@ -102,7 +102,7 @@ Done:
   (`T1682_CLIP_NEED=-` -> ValueError, drive1682.py:60). No device was opened: it does not count toward the 6 jobs.
   Its log: /home/smarton/fasth3/data/t1682/chain/A-1.collect-fail.log; old state file: chain/state.first.
   I stopped that chain by its pid (rc 143). Fix: job1682.sh line 59 turns a `-` clip-need into 0.
-- Second chain: `ttp detach t1682-chain2 ... chain1682.sh 54bc1bd94258...` at 22:51 EST, from run dir 6477
+- Second chain: `ttp detach t1682-chain2 ... chain1682.sh 54bc1bd94258...` at 22:42 EST, from run dir 6477
   (log /home/smarton/fasth3/tt-metal/tt-project/state/runs/6477/t1682-chain2.log). State file reset to the commit line,
   so the stage copies the fixed files again and the jobs start at A-1. At launch the lock was held (shared) by
   ttproject task 11514 since 22:41 EST; the chain waits for it (up to 120 tries of 60 s a job).
