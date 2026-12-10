@@ -9,19 +9,20 @@
 #include <cstdint>
 
 #include "api/compute/compute_kernel_hw_startup.h"
+#include "experimental/kernel_args.h"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/binary/sfpu/basic.hpp"  // MulBinary
 
 namespace ckl = compute_kernel_lib;
 
 void kernel_main() {
-    const uint32_t per_core_tile_cnt = get_arg_val<uint32_t>(0);
+    const uint32_t per_core_tile_cnt = get_arg(args::num_tiles);
 
-    constexpr auto cb_grad_out = tt::CBIndex::c_0;
-    constexpr auto cb_input = tt::CBIndex::c_1;
-    constexpr auto cb_other = tt::CBIndex::c_2;
-    constexpr auto cb_input_grad = tt::CBIndex::c_3;
-    constexpr auto cb_other_grad = tt::CBIndex::c_4;
+    constexpr auto cb_grad_out = dfb::grad_out;
+    constexpr auto cb_input = dfb::input;
+    constexpr auto cb_other = dfb::other;
+    constexpr auto cb_input_grad = dfb::input_grad;
+    constexpr auto cb_other_grad = dfb::other_grad;
     DataflowBuffer cb_grad_out_obj(cb_grad_out);
     DataflowBuffer cb_input_obj(cb_input);
     DataflowBuffer cb_other_obj(cb_other);
