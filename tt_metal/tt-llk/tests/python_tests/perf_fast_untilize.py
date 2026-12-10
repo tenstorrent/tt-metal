@@ -5,7 +5,7 @@ import pytest
 from conftest import skip_for_quasar, skip_for_wormhole
 from fast_untilize_common import (
     FAST_UNTILIZE_CT_DIMS,
-    FAST_UNTILIZE_PERF_DEST_SYNC_MODES,
+    FAST_UNTILIZE_HALF_DEST_SYNC,
     FAST_UNTILIZE_RT_DIMS,
     FAST_UNTILIZE_SKIP_REMAP_CT_DIMS,
     FAST_UNTILIZE_SKIP_REMAP_FORMATS,
@@ -75,9 +75,9 @@ def _run_perf_fast_untilize(
     configuration.run(perf_report)
 
 
-# Perf uses FAST_UNTILIZE_PERF_DEST_SYNC_MODES (Half only) instead of the
-# functional Half and Full: the kernel runs its private fast region in half-sync
-# mode for both, so Full would only repeat the Half measurement.
+# Perf uses FAST_UNTILIZE_HALF_DEST_SYNC instead of the functional Half and
+# Full: the kernel runs its private fast region in half-sync mode for both, so
+# Full would only repeat the Half measurement.
 @pytest.mark.perf
 @skip_for_wormhole
 @skip_for_quasar
@@ -86,7 +86,7 @@ def _run_perf_fast_untilize(
     dest_acc=fast_untilize_dest_acc_modes,
     rt_dim=FAST_UNTILIZE_RT_DIMS,
     ct_dim=FAST_UNTILIZE_CT_DIMS,
-    dest_sync=FAST_UNTILIZE_PERF_DEST_SYNC_MODES,
+    dest_sync=FAST_UNTILIZE_HALF_DEST_SYNC,
     loop_factor=[8, 32, 128],
 )
 def test_perf_fast_untilize(
@@ -97,7 +97,7 @@ def test_perf_fast_untilize(
     )
 
 
-# Shared sweep with test_fast_untilize_wide, minus Full dest_sync (see above).
+# Shared sweep with test_fast_untilize_wide.
 @pytest.mark.perf
 @skip_for_wormhole
 @skip_for_quasar
@@ -106,7 +106,7 @@ def test_perf_fast_untilize(
     dest_acc=fast_untilize_dest_acc_modes,
     rt_dim=[1],
     ct_dim=FAST_UNTILIZE_WIDE_CT_DIMS,
-    dest_sync=FAST_UNTILIZE_PERF_DEST_SYNC_MODES,
+    dest_sync=FAST_UNTILIZE_HALF_DEST_SYNC,
     loop_factor=[32],
 )
 def test_perf_fast_untilize_wide(
@@ -124,8 +124,8 @@ def test_perf_fast_untilize_wide(
     )
 
 
-# Shared sweep with test_fast_untilize_skip_remap, minus Full dest_sync (see
-# above). Only the math INIT zone differs from test_perf_fast_untilize.
+# Shared sweep with test_fast_untilize_skip_remap. Only the math INIT zone
+# differs from test_perf_fast_untilize.
 @pytest.mark.perf
 @skip_for_wormhole
 @skip_for_quasar
@@ -134,19 +134,11 @@ def test_perf_fast_untilize_wide(
     dest_acc=[DestAccumulation.No],
     rt_dim=[1],
     ct_dim=FAST_UNTILIZE_SKIP_REMAP_CT_DIMS,
-    dest_sync=FAST_UNTILIZE_PERF_DEST_SYNC_MODES,
-    configure_remap=[False],
+    dest_sync=FAST_UNTILIZE_HALF_DEST_SYNC,
     loop_factor=[32],
 )
 def test_perf_fast_untilize_skip_remap(
-    perf_report,
-    formats,
-    dest_acc,
-    rt_dim,
-    ct_dim,
-    dest_sync,
-    configure_remap,
-    loop_factor,
+    perf_report, formats, dest_acc, rt_dim, ct_dim, dest_sync, loop_factor
 ):
     _run_perf_fast_untilize(
         perf_report,
@@ -156,5 +148,5 @@ def test_perf_fast_untilize_skip_remap(
         ct_dim,
         dest_sync,
         loop_factor,
-        configure_remap=configure_remap,
+        configure_remap=False,
     )

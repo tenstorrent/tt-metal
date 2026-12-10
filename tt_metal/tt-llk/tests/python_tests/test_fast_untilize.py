@@ -22,6 +22,7 @@ from fast_untilize_common import (
     FAST_UNTILIZE_DIMS,
     FAST_UNTILIZE_FACE_C,
     FAST_UNTILIZE_FACE_R,
+    FAST_UNTILIZE_HALF_DEST_SYNC,
     FAST_UNTILIZE_NUM_FACES,
     FAST_UNTILIZE_SKIP_REMAP_CT_DIMS,
     FAST_UNTILIZE_SKIP_REMAP_FORMATS,
@@ -232,7 +233,7 @@ def test_fast_untilize(formats, dest_acc, dimensions, dest_sync, stimulus_kind):
     dest_acc=fast_untilize_dest_acc_modes,
     rt_dim=[1],
     ct_dim=FAST_UNTILIZE_WIDE_CT_DIMS,
-    dest_sync=FAST_UNTILIZE_DEST_SYNC_MODES,
+    dest_sync=FAST_UNTILIZE_HALF_DEST_SYNC,
     stimulus_kind=runtime(["row_id", "random"]),
 )
 def test_fast_untilize_wide(
@@ -255,19 +256,16 @@ def test_fast_untilize_wide(
     dest_acc=[DestAccumulation.No],
     rt_dim=[1],
     ct_dim=FAST_UNTILIZE_SKIP_REMAP_CT_DIMS,
-    dest_sync=FAST_UNTILIZE_DEST_SYNC_MODES,
-    configure_remap=[False],
+    dest_sync=FAST_UNTILIZE_HALF_DEST_SYNC,
 )
-def test_fast_untilize_skip_remap(
-    formats, dest_acc, rt_dim, ct_dim, dest_sync, configure_remap
-):
+def test_fast_untilize_skip_remap(formats, dest_acc, rt_dim, ct_dim, dest_sync):
     _run_fast_untilize_correctness(
         formats,
         dest_acc,
         (rt_dim, ct_dim),
         dest_sync,
         "row_id",
-        configure_remap=configure_remap,
+        configure_remap=False,
     )
 
 

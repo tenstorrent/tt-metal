@@ -22,9 +22,10 @@ FAST_UNTILIZE_DIMS = [
 ]
 FAST_UNTILIZE_DEST_SYNC_MODES = [DestSync.Half, DestSync.Full]
 # The kernel runs its private fast region in half-sync mode whatever the ambient
-# dest_sync is (FAST_UNTILIZE_INTERNAL_DST_SYNC_MODE), so the two modes build
-# the same measured loop. Functional checks both; perf measures Half only.
-FAST_UNTILIZE_PERF_DEST_SYNC_MODES = [DestSync.Half]
+# dest_sync is (FAST_UNTILIZE_INTERNAL_DST_SYNC_MODE), so Half and Full build the
+# same kernel. Only the original functional sweeps keep both; the wide and
+# skip-remap sweeps and every perf test use Half only.
+FAST_UNTILIZE_HALF_DEST_SYNC = [DestSync.Half]
 
 # Production full-row widths at rt=1 (ttnn untilize: the block is the whole row).
 # Each row is many 4-tile units. With Float16_b output, pack carries the output

@@ -148,7 +148,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // Skip-remap callers (conv3d) rely on an earlier op having enabled the
         // Dest remap. Stand in for that op here, outside the zones, so INIT
         // measures only the skip-remap init.
-        _llk_math_reconfig_remap_(true);
+        _llk_math_reconfig_remap_(true /* remap_enable */);
     }
 
     {

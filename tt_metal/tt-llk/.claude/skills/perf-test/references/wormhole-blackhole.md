@@ -88,8 +88,9 @@ work unless the measured operation itself requires it.
   does.
 - A kernel that runs its own fixed Dest sync builds the same measured loop
   for every ambient `dest_sync`. Perf then measures `DestSync.Half` only,
-  with a comment in the perf module, and functional keeps both. Blackhole
-  fast untilize does this (`FAST_UNTILIZE_PERF_DEST_SYNC_MODES`); the
+  with a comment in the perf module. Functional needs both only where it
+  checks the ambient mode; new sweeps on such a kernel use Half only too.
+  Blackhole fast untilize does this (`FAST_UNTILIZE_HALF_DEST_SYNC`); the
   comparer reports `Full` as an expected perf subset.
 
 ## Measured relations (pack L1 accumulate, Wormhole)
