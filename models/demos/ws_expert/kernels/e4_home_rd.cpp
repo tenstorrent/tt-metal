@@ -8,7 +8,8 @@
 // layer and raises semaphore 0 on every core; every core waits for it before reading P.
 // Per own token t of the core's range: its topk row (the ids: the row's chips c holding >= 1 of its experts, the mask)
 // and P pages t S5 + c for the slots c < C in the mask into CB 0 slot c (4 tiles; an absent slot's row is zeroed in L1
-// instead: P is never read where nobody wrote), then the shared expert's slot (C) always; CB 1: S5 scalar tiles of 1.0
+// instead: P is never read where nobody wrote; E4H_RELAY: the opposite chip's bit moved to its relay's, as the lists'
+// relay_mask), then the shared expert's slot (C) always; CB 1: S5 scalar tiles of 1.0
 // (written once: a constant). The compute (we_compute.cpp, S5 rows) sums them in slot order.
 // CT: 0 S5, 1 C, 2 row bytes, 3 EPC, 4 K, 5 NBUF, 6 tk table (L1, 64 B aligned, 128 B a token of the range), 7 counters
 //     (L1, core 0), 8 counts page scratch (L1, 64 B aligned), 9 page bytes of the ready counts, then
@@ -17,6 +18,10 @@
 // gate
 //     wait cycles), 9 + k core k's NoC x | y << 8.
 #include "api/dataflow/dataflow_api.h"
+
+#ifndef E4H_RELAY
+#define E4H_RELAY 0
+#endif
 
 FORCE_INLINE uint32_t wall() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
 FORCE_INLINE void zero_l1(uint32_t addr, uint32_t bytes) {
@@ -108,6 +113,14 @@ void kernel_main() {
             for (uint32_t k = 0; k < K; ++k) {
                 mask |= 1u << (w(tks + (issued - t0) * 128 + (16 + k) * 4) / EPC);
             }
+#if E4H_RELAY
+            {  // (ring reduce: the opposite chip's partial is in its relay's, e4_lists.cpp relay_mask)
+                const uint32_t src = (CS + 2) % 4, rel = (CS + 1 + 2 * (issued & 1)) % 4;
+                if ((mask >> src) & 1) {
+                    mask = (mask & ~(1u << src)) | 1u << rel;
+                }
+            }
+#endif
             noc_async_read_set_trid(1 + slot);
             for (uint32_t c = 0; c < S5; ++c) {
                 if (c == C || ((mask >> c) & 1)) {

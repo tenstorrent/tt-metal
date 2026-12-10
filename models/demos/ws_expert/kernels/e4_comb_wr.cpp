@@ -18,8 +18,25 @@
 // RT: 0 me, 1 a, 2 nt, 3 CS, 4 P addr, 5 fence addr, 6 stamps (7 credit wait cycles, 8 row wait cycles, 56 me + 1,
 //     57 this core's NOC0 x | y << 8 (its NoC node id), 58 end, 59 go: the ports' go and the run table in), 7 + 2 h + l
 //     the port index for home h on link l (0xFF: none), 15 + p port p's NoC x | y << 8, 23 + 2 h + l the port the
-//     other way round the ring for home h on link l (0xFF: none; the tokens with bit 1 set go there).
+//     other way round the ring for home h on link l (0xFF: none; the tokens with bit 1 set go there), 31 + p this
+//     adder's feeder index in port p (its slots in the port's ring). E4C_LSEL 1: the link is (me >> 2 ^ me) & 1, not
+//     the token's parity (aperm 1 gives adder me a range of home me % 4), E4C_PULL (the ports' retired counts, L1):
+//     the credit is read from the port, not written by it, and with split the odd tokens go the other way.
+// E4C_RELAY RB (ring reduce, no split): the rows of the opposite home go to the port toward its relay (relay_of in
+//     e4_lists.cpp) on link (g >> 1) & 1 (E4C_LSEL: the adder's), descriptor t | relay << 16 | 1 << 18 | inc << 19,
+//     inc the relay counter's increment (every RB-th row of a (relay, link) and its last; else 0).
 #include "api/dataflow/dataflow_api.h"
+
+#ifndef E4C_LSEL
+#define E4C_LSEL 0
+#endif
+#ifndef E4C_PULL
+#define E4C_PULL 0
+#endif
+#ifndef E4C_RELAY
+#define E4C_RELAY 0
+#endif
+#define E4C_RTAG 0x5E1A7A6Du
 
 FORCE_INLINE uint32_t wall() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
 
@@ -54,8 +71,12 @@ void kernel_main() {
         const uint32_t v = get_arg_val<uint32_t>(15 + pi);
         return get_noc_addr(v & 0xFF, v >> 8, addr);
     };
+    uint32_t fidx[8];
     for (uint32_t pi = 0; pi < NPORT; ++pi) {
-        w(cred + pi * 16) = 0;
+        for (uint32_t q = 0; q < 4; ++q) {
+            w(cred + pi * 16 + q * 4) = 0;
+        }
+        fidx[pi] = get_arg_val<uint32_t>(31 + pi);
     }
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0)), NPORT);
     while (w(tab_flag) == 0) {
@@ -63,6 +84,21 @@ void kernel_main() {
     }
     const uint32_t t_go = wall();
     uint32_t seq[8] = {};
+#if E4C_RELAY
+    // (ring reduce: this chip's partials of the opposite home go to its relay, the neighbour relay_of(home, t), on
+    // link lk; per (relay, link) every E4C_RELAY-th row and the last carry the relay's counter increment (the rows
+    // since the previous one), so the relay's reader waits on whole batches)
+    const uint32_t opp = (CS + 2) % 4;
+    auto rel_of = [&](uint32_t t) { return (opp + 1 + 2 * (t & 1)) % 4; };
+    auto rel_lk = [&](uint32_t g) { return E4C_LSEL ? ((me >> 2) ^ me) & 1 : (g >> 1) & 1; };
+    auto rel_b = [&](uint32_t g) { return (rel_of(g % TX) == (CS + 1) % 4 ? 0 : 2) + rel_lk(g); };
+    uint32_t rtot[4] = {}, rsent[4] = {}, rlast[4] = {};
+    for (uint32_t i = 0; i < nt; ++i) {
+        if (w(tab + i * 128 + 4) != 0 && (a + i) / TX == opp) {
+            ++rtot[rel_b(a + i)];
+        }
+    }
+#endif
     uint32_t t_cred = 0, t_row = 0;
     for (uint32_t i = 0; i < nt; ++i) {
         if (w(tab + i * 128 + 4) == 0) {
@@ -77,17 +113,52 @@ void kernel_main() {
             noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(src, ps.get_noc_addr(t * S5 + CS), row_bytes);
             noc_async_posted_writes_flushed();
         } else {
+#if E4C_RELAY
+            uint32_t pi, desc;
+            if (home == opp) {
+                const uint32_t b = rel_b(g), k = ++rsent[b];
+                const uint32_t inc = k % E4C_RELAY == 0 || k == rtot[b] ? k - rlast[b] : 0;
+                rlast[b] = inc ? k : rlast[b];
+                pi = get_arg_val<uint32_t>(7 + 2 * rel_of(t) + rel_lk(g));
+                desc = t | rel_of(t) << 16 | 1u << 18 | inc << 19;
+            } else {
+                pi = get_arg_val<uint32_t>(7 + 2 * home + (E4C_LSEL ? ((me >> 2) ^ me) & 1 : g & 1));
+                desc = t | home << 16;
+            }
+#else
             // (the opposite chip's rows: every other pair of tokens to the port the other way round the ring, if any)
-            const uint32_t alt = get_arg_val<uint32_t>(23 + 2 * home + (g & 1));
-            const uint32_t pi = alt != 0xFF && ((g >> 1) & 1) ? alt : get_arg_val<uint32_t>(7 + 2 * home + (g & 1));
+#if E4C_LSEL
+            const uint32_t lk = ((me >> 2) ^ me) & 1, other = g & 1;
+#else
+            const uint32_t lk = g & 1, other = (g >> 1) & 1;
+#endif
+            const uint32_t alt = get_arg_val<uint32_t>(23 + 2 * home + lk);
+            const uint32_t pi = alt != 0xFF && other ? alt : get_arg_val<uint32_t>(7 + 2 * home + lk);
+            const uint32_t desc = t | home << 16;
+#endif
             const uint32_t n = seq[pi];
             s0 = wall();
+#if E4C_PULL
+            if (n >= NSL && w(cred + pi * 16 + ((E4C_PULL + me * 4) & 15)) + NSL <= n) {
+                // (the port's retired count for this adder; the destination keeps the source's 16-B offset)
+                const uint64_t rsrc = port_at(pi, E4C_PULL + me * 4);
+                do {
+                    noc_async_read(rsrc, cred + pi * 16 + ((E4C_PULL + me * 4) & 15), 4);
+                    noc_async_read_barrier();
+                    invalidate_l1_cache();
+                } while (w(cred + pi * 16 + ((E4C_PULL + me * 4) & 15)) + NSL <= n);
+            }
+#else
             while (n >= NSL && w(cred + pi * 16) + NSL <= n) {
                 invalidate_l1_cache();
             }
+#endif
             t_cred += wall() - s0;
-            w(src + row_bytes) = t | home << 16;
-            noc_async_write(src, port_at(pi, pring + (me * NSL + n % NSL) * SLOTB), row_bytes + 16);
+            w(src + row_bytes) = desc;
+#if E4C_RELAY
+            w(src + row_bytes + 4) = E4C_RTAG;  // (a relayed row's tag, e4_comb_rd.cpp)
+#endif
+            noc_async_write(src, port_at(pi, pring + (fidx[pi] * NSL + n % NSL) * SLOTB), row_bytes + 16);
             w(scr + pi * 16) = n + 1;
             noc_async_write(scr + pi * 16, port_at(pi, pflags + me * 16), 4);
             noc_async_writes_flushed();

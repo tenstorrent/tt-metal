@@ -190,11 +190,15 @@ def dump_chips(viz, mesh, lc, res, louts, sides, clk):
 
 
 def _name(kn):
-    return f"aperm{kn['aperm']}_split{kn['split']}"
+    from models.demos.ws_expert.ep4_layer import COMB_NBUF
+
+    nb = "" if kn["nbuf"] == COMB_NBUF else f"_nbuf{kn['nbuf']}"
+    tb = "_tbar" if kn.get("tbar") else ""
+    return f"aperm{kn['aperm']}_split{kn['split']}{nb}{tb}"
 
 
 def dump_variant(viz, mesh, lc, ast, pst, clk, per_ms, spec):
-    """<aperm>_<split>.json for the combine just run (ep4_layer.LAST_COMBINE its placement; ast / pst its stamps)."""
+    """<aperm>_<split>[_nbuf<n>].json for the combine just run (ep4_layer.LAST_COMBINE its placement; ast / pst its stamps)."""
     from models.demos.ws_expert import ep4_layer as el
 
     L = el.LAST_COMBINE
@@ -253,7 +257,7 @@ def dump_variant(viz, mesh, lc, ast, pst, clk, per_ms, spec):
                     "rows_to_port": {str(int(pi)): int(tp[pi]) for pi in np.nonzero(tp)[0]},
                     "o_banks_read": {str(b): int(bk[b]) for b in range(8) if bk[b]},
                     "t_start": t(row[0]), "t_end": t(row[63]), "t_table_in": t(row[61]), "t_reads_done": t(row[60]),
-                    "t_go": t(row[59]), "t_wr_end": t(row[58]),
+                    "t_go": t(row[59]), "t_wr_end": t(row[58]), "t_tbar": t(row[55]) if row[55] else None,
                     "o_read_wait_us": us(row[5]), "cb_space_wait_us": us(row[6]),
                     "compute_in_wait_us": us(row[1]), "compute_out_wait_us": us(row[2]),
                     "credit_wait_us": us(row[7]), "row_wait_us": us(row[8]),

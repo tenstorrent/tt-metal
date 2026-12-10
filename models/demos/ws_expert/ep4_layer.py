@@ -312,6 +312,7 @@ def build_lists(mesh, lc: EP4Cfg, grp, pos_t, outs, cores=None):
                     core_ranges=cset,
                     compile_time_args=ct,
                     runtime_args=rt,
+                    defines=[("E4L_RELAY", "1")] if relay_rb() else [],
                     config=dm(1),
                 ),
             ]
@@ -334,7 +335,9 @@ def column_cycles(mesh):
 
 def lane_cfgs(mesh, lc: EP4Cfg, G=2, l5kw=None, lkw=None):
     """(GCfg, LCfg, L5Cfg) of the 5 x 5 lane on the Y columns: EPC local experts (lane-local ids), the group's token
-    lists (RMAX 32 = C TX entries), row-major O rows through the row collectors."""
+    lists (RMAX 32 = C TX entries), row-major O rows through the row collectors. EP4_WSS: wss_cfgs."""
+    if wss():
+        return wss_cfgs(mesh, lc, G)
     from models.demos.ws_expert.ws_group import GCfg
     from models.demos.ws_expert.ws_lane import LCfg
     from models.demos.ws_expert.ws_lane5 import L5Cfg
@@ -361,10 +364,54 @@ def lane_cfgs(mesh, lc: EP4Cfg, G=2, l5kw=None, lkw=None):
     return cfg, lane, l5
 
 
+def relay_rb():
+    """EP4_RELAY=RB (ring reduce, 0 off): the opposite chip's partial of a token goes 1 hop to a neighbour (relay_of),
+    which adds it to its own and sends the sum home (every fabric send is 1 hop: no split, ~3/4 of a chip's 1-hop
+    load on each X connection); RB: the source's rows a relay counter increment (a batch the relay's reader waits on).
+    The lists' run records and ready counts, the combine and the home pass all follow it."""
+    rb = int(os.environ.get("EP4_RELAY", "0"))
+    assert 0 <= rb <= 15
+    return rb
+
+
+def relay_of(h, t):
+    """The relay chip column of home h's token t (ring reduce): h + 1 for even t, h + 3 for odd t."""
+    return (h + 1 + 2 * (t & 1)) % 4
+
+
+def wss():
+    """EP4_WSS=1: the experts on weight_streaming's stream (stream.build_stream: NoC swap, linked multicasts, full K,
+    the planned overlap by its WS_* knobs) instead of ws_lane5's lane."""
+    return os.environ.get("EP4_WSS") == "1"
+
+
+WSS_PLACED = {}  # (the last stream build's lane placement, chip -> perm, and its StreamConfig: expert_side_masks)
+
+
+def wss_cfgs(mesh, lc: EP4Cfg, G=4):
+    """(GroupConfig, StreamConfig) of the stream on the Y columns: EPC local experts, one-way lanes on the column rings
+    as sub-cycles (two a link), the QuietBox ring's stream defaults (the column ring is a ring too); EP4_SC: JSON of
+    StreamConfig fields."""
+    import json
+
+    from models.demos.weight_streaming.config import StreamConfig, group_config
+
+    assert G == 4 and not lc.oeast, "EP4_WSS: G 4, no EP4_OEAST"
+    RS = list_width(lc)
+    cfg = group_config(lc.EPC, G, RS)
+    kw = dict(cycles=column_cycles(mesh), subcycles=True, oneway=True, slots="d0,d0,any,any", keep=2, sched_c=7)
+    kw |= dict(CHT=20, x_reads=3, own_reads=2, y_ring=3, fk_t4=True, fk_x_ring=3, fk_xst=8, fk_tl=8, nbuf=3)
+    kw |= dict(oside=lc.oside) | json.loads(os.environ.get("EP4_SC", "{}"))
+    return cfg, StreamConfig(**kw), None
+
+
 def lane_tables(mesh, cfg, lane):
     """ws_lane.make_tables on the Y columns, plus per chip the stream-position key of each local expert (its index in
     its group's compute order x G + g) for the lists' ready records."""
-    from models.demos.ws_expert.ws_lane import make_tables
+    if wss():
+        from models.demos.weight_streaming.schedule import make_tables
+    else:
+        from models.demos.ws_expert.ws_lane import make_tables
 
     R, Cn = tuple(mesh.shape)
     T = make_tables((R, Cn), cfg, lane)
@@ -378,7 +425,10 @@ def lane_tables(mesh, cfg, lane):
 
 def own_slices(cfg, lane, T, lc: EP4Cfg, wg, wu, wd, Cn):
     """Per chip its own experts' slices (ws_lane5.slice_layout5; T["own"][X]: local ids, global EPC c + id)."""
-    from models.demos.ws_expert.ws_lane5 import slice_layout5
+    if wss():
+        from models.demos.weight_streaming.weights import slice_layout as slice_layout5
+    else:
+        from models.demos.ws_expert.ws_lane5 import slice_layout5
 
     out = []
     for X, own in enumerate(T["own"]):
@@ -403,6 +453,15 @@ def lane_program(mesh, lc: EP4Cfg, cfg, lane, l5, T, tab_t, xbuf, louts, ws_t, O
     from models.demos.ws_expert.ws_lane5 import build_lane5
 
     x2 = ttnn.reshape(xbuf, [xbuf.shape[-2], lc.H])
+    if wss():
+        from models.demos.weight_streaming.stream import build_stream
+
+        from models.demos.weight_streaming.stream import lane_placement
+
+        WSS_PLACED.clear()
+        WSS_PLACED.update(lane_placement(mesh, cfg, lane), sc=lane)
+        idx, cnt, dst = louts["idx"], louts["counts"], louts["dest"]
+        return build_stream(mesh, cfg, lane, x2, idx, cnt, ws_t, O, tab_t, T, dst, o_pages(lc))
     return build_lane5(
         mesh,
         cfg,
@@ -430,8 +489,9 @@ COMB_PIPE = 3  # port: packets in flight
 COMB_NB = 0  # port: 1 retires each packet by the NoC's sent-write counter (no blocking flush)
 # 1: the opposite chip's partials (two hops either way on the 4-ring) half each way (token bit 1), so every X connection
 # injects 3/4 of a chip's 1-hop load instead of 1 / 1/2 (the fabric's tie split sends them all one way; one connection
-# takes 7.7-KB packets at ~20 GB/s)
-COMB_SPLIT = 1
+# takes 7.7-KB packets at ~20 GB/s). Off by default: it rewrites this chip's X action in the fabric header's route bytes
+# (e4_comb_port.cpp), which the fabric API does not offer for more than one hop.
+COMB_SPLIT = 0
 # adders' token ranges: 0 in core order, 1 each home's spread over the grid, 2 reversed. In core order the adders of the
 # chip's own tokens (local posted writes, no port) are one block of grid rows and the port feeders the rest, a different
 # block on every mesh column: the slowest columns' adders set the phase. Spread, every chip's load is the same.
@@ -440,9 +500,14 @@ COMB_APERM = 1
 
 def comb_knobs(spec=None):
     """Combine knobs from "k=v,k=v" (EP4_COMB by default): pipe, nb (the port's retire), split, nbuf (an adder's O
-    rows in flight), aperm; diagnostics (e4_comb_port.cpp): syn, synl1, nosend."""
+    rows in flight), aperm, tbar (no O read before every adder's run table is in), lsel (an adder's rows for a
+    direction all on one link, (me >> 2 ^ me) & 1, not the token's parity: each port has about half the adders as
+    feeders), nsl (slots a feeder in a port's ring), pull (an adder reads the port's retired count for it instead of
+    the port writing credits), rnoc (with EP4_RELAY: 1 the adders' reader on NOC1, the router's NoC for the relayed
+    rows, and the writer on NOC0; 0, the default, keeps NOC0 and checks each relayed row's tag instead); diagnostics (e4_comb_port.cpp): syn, synl1, nosend."""
     spec = os.environ.get("EP4_COMB", "") if spec is None else spec
-    out = dict(pipe=COMB_PIPE, nb=COMB_NB, split=COMB_SPLIT, nbuf=COMB_NBUF, aperm=COMB_APERM, syn=0, synl1=0, nosend=0)
+    out = dict(pipe=COMB_PIPE, nb=COMB_NB, split=COMB_SPLIT, nbuf=COMB_NBUF, aperm=COMB_APERM, tbar=0)
+    out.update(lsel=0, nsl=COMB_NSL, pull=0, syn=0, synl1=0, nosend=0, rnoc=0)
     for item in filter(None, (s.strip() for s in spec.split(","))):
         k, v = item.split("=")
         assert k in out, k
@@ -498,10 +563,16 @@ def expert_side_masks(mesh, T, G):
     R, Cn = tuple(mesh.shape)
     out = []
     for X in range(R * Cn):
-        pm = PLACED.get((X // Cn, X % Cn), (tuple(range(G)), None))[0]
+        if wss():  # (the stream's placement: STREAM_OSIDE's side is the rectangle's chip half)
+            pm, sc = WSS_PLACED[(X // Cn, X % Cn)], WSS_PLACED["sc"]
+            east = lambda q: sc.origins[q][0] > 6
+        else:
+            pm = PLACED.get((X // Cn, X % Cn), (tuple(range(G)), None))[0]
+            east = lambda q: RECT_EAST[q]
         w = [0] * 5
+        swap = os.environ.get("EP4_OSIDE") == "3"  # (OSIDE 3: as 1, each lane on the far half's banks)
         for g in range(G):
-            if RECT_EAST[pm[g]]:
+            if east(pm[g]) != swap:
                 for le in T["meta"][(X, g)]["order"]:
                     w[le >> 5] |= 1 << (le & 31)
         out.append(w)
@@ -521,6 +592,13 @@ def build_combine(mesh, lc: EP4Cfg, res, louts, O, P, cnt_t, fence, sides=None, 
     from models.demos.ws_expert.ws_fab import FAB_DEFS, node
     from models.demos.ws_expert.ws_head import dm
 
+    def dm_noc(risc, noc_id):
+        """A data movement RISC (0 BRISC, 1 NCRISC) on a given NoC."""
+        return ttnn.DataMovementConfigDescriptor(
+            processor=ttnn.DataMovementProcessor.RISCV_0 if risc == 0 else ttnn.DataMovementProcessor.RISCV_1,
+            noc=ttnn.NOC.NOC_0 if noc_id == 0 else ttnn.NOC.NOC_1,
+        )
+
     R, Cn = tuple(mesh.shape)
     ports = comb_ports(mesh, res)
     hops = res.first_hops()
@@ -529,6 +607,8 @@ def build_combine(mesh, lc: EP4Cfg, res, louts, O, P, cnt_t, fence, sides=None, 
     NA = len(acores)
     G = lc.C * lc.TX
     kn = comb_knobs() if knobs is None else knobs
+    RB = relay_rb()
+    assert not (RB and (kn["split"] or Cn != 4)), "the ring reduce: a 4-ring, no split"
     rng = token_ranges(G, NA)
     if kn["aperm"] == 1:  # (each home's ranges spread over the grid: core i takes range (i % C) NA / C + i // C)
         q = NA // lc.C
@@ -544,6 +624,13 @@ def build_combine(mesh, lc: EP4Cfg, res, louts, O, P, cnt_t, fence, sides=None, 
     tab_flag = tab.buffer_address() + ntmax * 128
     cred = a16(acores, 4 * 8)
     scr = a16(acores, 4 * 9)
+    bar = a16(acores, 16)  # (tbar: word 0 on the first adder the count, word 4 a core's runs, word 8 its poll)
+    relay_io = []
+    if RB:  # (the relayed rows R [2 TX, H + 32]: page side TX + t, the row then its tag; the adders' counters)
+        R_t = ttnn.empty([2 * lc.TX, lc.H + 32], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                         memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        rcnt = a16(acores, 16)
+        relay_io = [R_t, rcnt]
     NBUF = kn["nbuf"]
     rows_l1 = sharded_l1(mesh, acores, [NBUF * 4 * 32, 32], ttnn.bfloat16, ttnn.TILE_LAYOUT)
 
@@ -573,7 +660,14 @@ def build_combine(mesh, lc: EP4Cfg, res, louts, O, P, cnt_t, fence, sides=None, 
             hit = set()
             for h in range(Cn):  # (the range's tokens of home h, both parities once it has two, both ways if split)
                 g0, g1 = max(a, h * lc.TX), min(a + nt, (h + 1) * lc.TX)
-                if h != c and g1 > g0:
+                if RB and h == (c + 2) % Cn and g1 > g0:  # (to the relays, 1 hop: relay_of, link as e4_comb_wr.cpp)
+                    lk = lambda g: ((me >> 2) ^ me) & 1 if kn["lsel"] else (g >> 1) & 1
+                    hit |= {pidx[(relay_of(h, g % lc.TX), lk(g))] for g in range(g0, min(g1, g0 + 4))}
+                elif h != c and g1 > g0 and kn["lsel"]:  # (link (me >> 2 ^ me) & 1; split: odd tokens the other way)
+                    lk = ((me >> 2) ^ me) & 1
+                    way = lambda g: alt[(h, lk)] if g & 1 and (h, lk) in alt else pidx[(h, lk)]
+                    hit |= {way(g) for g in range(g0, min(g1, g0 + 2))}
+                elif h != c and g1 > g0:
                     hit |= {pidx[(h, g & 1)] for g in range(g0, min(g1, g0 + 2))}
                     hit |= {alt[(h, g & 1)] for g in range(g0, min(g1, g0 + 4)) if (h, g & 1) in alt}
             for pi in sorted(hit):
@@ -581,16 +675,19 @@ def build_combine(mesh, lc: EP4Cfg, res, louts, O, P, cnt_t, fence, sides=None, 
         return out
 
     feed_c = {c: feeders(c) for c in range(Cn)}
-    ring = sharded_l1(mesh, pcores, [NA * COMB_NSL * SLOTB // 4 // 16, 16], U, RM, torch.int32)
+    NFMAX = max(len(f) for fc in feed_c.values() for f in fc)  # (a port's ring: NSL slots a feeder)
+    ring = sharded_l1(mesh, pcores, [NFMAX * kn["nsl"] * SLOTB // 4 // 16, 16], U, RM, torch.int32)
     pfl = a16(pcores, 4 * NA)
     pend = a16(pcores, 4 * NA)
     for t in (tab, rows_l1, ring, pfl, pend, scr):
         assert t.buffer_address() % 64 == 0
-    hdrs = a16(pcores, (4 * kn["pipe"] + 1) * 64 + 3 * NA)  # (the ports' header rings, 256 B a header; scan state)
+    hdrs = a16(pcores, (4 * kn["pipe"] + 1) * 64 + 4 * NA)  # (the ports' header rings, 256 B a header; scan state)
     syn_l1 = a16(pcores, rb // 4) if kn["synl1"] else None
     pt_defs = [("E4C_PIPE", str(kn["pipe"])), ("E4C_NB", str(kn["nb"])), ("E4C_HDR", str(hdrs.buffer_address()))]
     pt_defs += [("E4C_TX", str(lc.TX)), ("E4C_SYN", str(kn["syn"])), ("E4C_NOSEND", str(kn["nosend"]))]
     pt_defs.append(("E4C_MESH_Y", str(R)))
+    ret_l1 = hdrs.buffer_address() + (4 * kn["pipe"] + 1) * 256 + NA * 4  # (the ports' retired counts an adder)
+    pt_defs.append(("E4C_PULL", str(ret_l1 if kn["pull"] else 0)))
     if syn_l1 is not None:
         pt_defs.append(("E4C_SYN_L1", str(syn_l1.buffer_address())))
     ast = stamps_tensor(mesh, acores)
@@ -600,6 +697,16 @@ def build_combine(mesh, lc: EP4Cfg, res, louts, O, P, cnt_t, fence, sides=None, 
     gx = xy(gate_core(mesh))
     aset = crs(acores)
     rd_ct = [NBUF, tab.buffer_address(), tab_flag, rb, NBUF * 2048] + ta(louts["runs"]) + ta(O)
+    rel_rd, rel_wr, rel_pt = [], [], []
+    if RB:
+        rd_ct += ta(R_t)
+        rel_rd = [("E4_RELAY", "1"), ("E4_R_ADDR", str(R_t.buffer_address())), ("E4_RCNT", str(rcnt.buffer_address()))]
+        rel_rd += [("E4_TX", str(lc.TX)), ("E4_LSEL", str(kn["lsel"]))]
+        rel_wr = [("E4C_RELAY", str(RB))]
+        rel_pt = [("E4C_RELAY", "1"), ("E4C_R_ADDR", str(R_t.buffer_address())), ("E4C_RCNT", str(rcnt.buffer_address()))]
+    rd_bar = []
+    if kn["tbar"]:
+        rd_bar = [("E4_TBAR", str(bar.buffer_address())), ("E4_TBAR_XY", str(xy(acores[0]))), ("E4_TBAR_N", str(NA))]
     cp_ct = [tab.buffer_address(), tab_flag]
     mpd = ttnn.MeshProgramDescriptor()
     for r in range(R):
@@ -610,27 +717,30 @@ def build_combine(mesh, lc: EP4Cfg, res, louts, O, P, cnt_t, fence, sides=None, 
             assert all(hops[(r, c, r, h)] == hops[(0, c, 0, h)] for h in range(Cn) if h != c)
             pidx, alt = port_index(c), alt_index(c)
             feed = feed_c[c]
-            wr_ct = [lc.TX, rb, tab.buffer_address(), tab_flag, NP, COMB_NSL, SLOTB, ring.buffer_address()]
+            wr_ct = [lc.TX, rb, tab.buffer_address(), tab_flag, NP, kn["nsl"], SLOTB, ring.buffer_address()]
             wr_ct += [pfl.buffer_address(), pend.buffer_address(), cred.buffer_address(), S5, scr.buffer_address()]
             wr_ct += ta(P) + ta(fence)
             rd_rt, cp_rt, wr_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
             for me, ((x, y), (a, nt)) in enumerate(zip(acores, rng)):
                 rd_rt[x][y] = [louts["runs"].buffer_address(), O.buffer_address(), a, nt, ast.buffer_address()] + (
-                    list(sides[r * Cn + c]) if lc.oside else []
-                )
+                    list(sides[r * Cn + c]) if lc.oside else [0] * 5
+                ) + [c, me]
                 cp_rt[x][y] = [nt, ast.buffer_address()]
                 args = [me, a, nt, c, P.buffer_address(), fence.buffer_address(), ast.buffer_address()]
                 args += [pidx.get((h, l), 0xFF) for h in range(4) for l in range(2)]
                 wr_rt[x][y] = args + [xy(p[2]) for p in pl] + [0] * (8 - NP)
                 wr_rt[x][y].extend([alt.get((h, l), 0xFF) for h in range(4) for l in range(2)])
+                wr_rt[x][y].extend([feed[pi].index(me) if pi < NP and me in feed[pi] else 0 for pi in range(8)])
             kernels = [
                 ttnn.KernelDescriptor(
                     kernel_source=kpath("e4_comb_rd.cpp"),
                     core_ranges=aset,
                     compile_time_args=rd_ct,
-                    defines=[("E4_OEAST", "1")] if lc.oeast else [("E4_OSIDE", str(lc.oside))] if lc.oside else [],
+                    defines=([("E4_OEAST", "1")] if lc.oeast else [("E4_OSIDE", str(lc.oside))] if lc.oside else [])
+                    + rd_bar
+                    + rel_rd,
                     runtime_args=rd_rt,
-                    config=dm(0),
+                    config=dm_noc(0, 1 if RB and kn["rnoc"] else 0),
                 ),
                 ttnn.KernelDescriptor(
                     kernel_source=kpath("e4_comb_cp.cpp"),
@@ -644,12 +754,13 @@ def build_combine(mesh, lc: EP4Cfg, res, louts, O, P, cnt_t, fence, sides=None, 
                     core_ranges=aset,
                     compile_time_args=wr_ct,
                     runtime_args=wr_rt,
-                    config=dm(1),
+                    defines=[("E4C_LSEL", str(kn["lsel"])), ("E4C_PULL", str(ret_l1 if kn["pull"] else 0))] + rel_wr,
+                    config=dm_noc(1, 0 if RB and kn["rnoc"] else 1),
                 ),
             ]
             mycores = [p[2] for p in pl]
-            pt_ct = [NA, COMB_NSL, SLOTB, ring.buffer_address(), pfl.buffer_address(), pend.buffer_address(), rb, S5]
-            pt_ct += [cnt_t.buffer_address(), cred.buffer_address()] + ta(P)
+            pt_ct = [NA, kn["nsl"], SLOTB, ring.buffer_address(), pfl.buffer_address(), pend.buffer_address(), rb, S5]
+            pt_ct += [cnt_t.buffer_address(), cred.buffer_address()] + ta(P) + (ta(R_t) if RB else [])
             pt_rt = ttnn.RuntimeArgs()
             chip_ids = [int(node(mesh, (r, h)).chip_id) if h != c else 0xFF for h in range(4)]
             for pi, (d, li, (x, y), link, peer) in enumerate(pl):
@@ -661,7 +772,7 @@ def build_combine(mesh, lc: EP4Cfg, res, louts, O, P, cnt_t, fence, sides=None, 
                     core_ranges=crs(mycores),
                     compile_time_args=pt_ct,
                     runtime_args=pt_rt,
-                    defines=FAB_DEFS + pt_defs,
+                    defines=FAB_DEFS + pt_defs + rel_pt,
                     config=dm(1),
                 )
             )
@@ -691,7 +802,7 @@ def build_combine(mesh, lc: EP4Cfg, res, louts, O, P, cnt_t, fence, sides=None, 
                 )
             mc = ttnn.MeshCoordinate(r, c)
             mpd[ttnn.MeshCoordinateRange(mc, mc)] = p
-    io = [louts["runs"], O, P, cnt_t, fence, tab, cred, scr, rows_l1, ring, pfl, pend, hdrs, ast, pst]
+    io = [louts["runs"], O, P, cnt_t, fence, tab, cred, scr, bar, rows_l1, ring, pfl, pend, hdrs] + relay_io + [ast, pst]
     LAST_COMBINE.clear()
     LAST_COMBINE.update(
         acores=acores, rng=rng, ports=ports, feed=feed_c, knobs=dict(kn),
@@ -751,6 +862,7 @@ def build_home(mesh, lc: EP4Cfg, P, tk, rcounts, cnt_t, y_t):
                     core_ranges=cset,
                     compile_time_args=rd_ct,
                     runtime_args=rd_rt,
+                    defines=[("E4H_RELAY", "1")] if relay_rb() else [],
                     config=dm(0),
                 ),
                 ttnn.KernelDescriptor(
