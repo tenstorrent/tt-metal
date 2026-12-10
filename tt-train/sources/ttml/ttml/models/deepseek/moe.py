@@ -491,7 +491,7 @@ def update_expert_biases(layers: Iterable[MoE], coeff: float = 0.001) -> None:
     batch since the last update, and resets the counts. Call between training steps (e.g., every N steps).
 
     A bias is replicated, so every device must make the same update, from the counts of the whole batch, while a
-    device's ``_token_counts`` cover only the tokens it routed: every data-parallel axis ("dp" and "fsdp") gives each
+    device's ``_token_counts`` cover only the tokens it routed: the "dp", "fsdp" and "cp" axes each give every
     device its own slice of the batch. The counts are therefore averaged over every mesh axis. Devices along an axis
     that routed the same tokens (tensor or expert parallelism, or ``SparseMoEEP``'s batch gathered over "dp") hold equal
     counts, which the average returns unchanged, and the average gives the update the same signs as the sum. The layers'

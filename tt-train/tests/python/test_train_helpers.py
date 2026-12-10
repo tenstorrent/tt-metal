@@ -195,9 +195,9 @@ def test_data_parallel_size_counts_only_batch_sharding_axes(axes, expected_axes,
     assert resolve_data_parallel_axes(_mesh(**axes)) == (expected_axes, expected_size)
 
 
-def test_context_parallel_rejects_non_llama(expect_error):
+def test_context_parallel_rejects_models_without_ring_attention(expect_error):
     device_cfg = DeviceConfig({"device_config": {"enable_cp": True, "mesh_shape": [1, 2]}})
-    with expect_error(NotImplementedError, "llama only"):
+    with expect_error(NotImplementedError, "llama and deepseek only"):
         init_context_parallel(device_cfg, "gpt2")
 
 
