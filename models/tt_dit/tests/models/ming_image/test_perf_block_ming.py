@@ -39,7 +39,12 @@ from models.tt_dit.tests.models.ming_image.test_transformer import MING_REF, MIN
 RING = os.environ.get("MING_FABRIC", "ring") == "ring"
 FABRIC = ring_params_req_exact_devices if RING else line_params_req_exact_devices
 DEVICE_PARAMS = [{**FABRIC, "l1_small_size": 32768}]
-MESH = [pytest.param((4, 8), 0, 1, id="4x8sp4tp8")]
+# MING_SP_AXIS=1: SP 8 on axis 1, TP 4 on axis 0 (the Wan layout) instead of SP 4 x TP 8
+MESH = (
+    [pytest.param((4, 8), 1, 0, id="4x8sp8tp4")]
+    if os.environ.get("MING_SP_AXIS", "0") == "1"
+    else [pytest.param((4, 8), 0, 1, id="4x8sp4tp8")]
+)
 REPEATS = int(os.environ.get("MING_BLOCK_REPEATS", "5"))
 PROFILE = os.environ.get("MING_PROFILE", "0") == "1"
 
@@ -127,7 +132,7 @@ def test_perf_block(mesh_device, sp_axis, tp_axis) -> None:
             try:
                 out = call()
                 sync()
-            except RuntimeError as e:  # e.g. circular buffers beyond L1 for a chunk size: report, try the next one
+            except (RuntimeError, TypeError) as e:  # e.g. circular buffers beyond L1: report, try the next one
                 logger.info(f"RESULT|block|{name}|env={env}|ERROR|{str(e).splitlines()[0][:300]}")
                 blk.deallocate_weights()
                 failed.append(name)
