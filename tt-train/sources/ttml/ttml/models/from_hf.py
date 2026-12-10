@@ -30,7 +30,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Mapping, Optional
 
-from .hf import HfCheckpoint, HfTensors, load_hf
+from .hf_layout import HfCheckpoint, HfTensors, load_hf
 
 _DEEPSEEK = ("deepseek_v3", "deepseek_v2", "deepseek")
 
@@ -48,7 +48,7 @@ class HfArchitecture:
         layout: ``layout(config, parameter_names=None)``: each parameter's HF tensors (``HfTensors``). The one table
             the checks, the load and the HF and PEFT exports all read. Needs no device.
         load: ``load(model, hf_dir, config)``: load the checkpoint into *model*, returning its ``LoadResult``. None
-            loads with ``ttml.models.hf.load_hf`` over ``layout``.
+            loads with ``ttml.models.hf_layout.load_hf`` over ``layout``.
         check_tensor_parallel: ``check_tensor_parallel(config, tp_size)``: raise ``ValueError`` unless *tp_size*
             devices can split the model. None for a model with no tensor parallel, which ``check_hf`` then refuses.
             With it, ``from_hf`` sets the config's ``tp_strategy`` (a dataclass field) before building.
