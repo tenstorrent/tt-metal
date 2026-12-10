@@ -48,12 +48,12 @@ MESH_1X8 = [pytest.param((1, 8), id="1x8")]
 TOPOLOGIES = [pytest.param(ttnn.Topology.Ring, id="ring"), pytest.param(ttnn.Topology.Linear, id="linear")]
 
 
-def _width_mem(shard_w, grid_xy=GRID):
+def _width_mem(shard_w, grid_xy=GRID, orientation=ttnn.ShardOrientation.ROW_MAJOR):
     grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_xy[0] - 1, grid_xy[1] - 1))})
     return ttnn.MemoryConfig(
         ttnn.TensorMemoryLayout.WIDTH_SHARDED,
         ttnn.BufferType.L1,
-        ttnn.ShardSpec(grid, [ttnn.TILE_SIZE, shard_w], ttnn.ShardOrientation.ROW_MAJOR),
+        ttnn.ShardSpec(grid, [ttnn.TILE_SIZE, shard_w], orientation),
     )
 
 
@@ -153,6 +153,50 @@ def test_all_reduce_async_one_shot_matches_default(mesh_device, topology, fused,
     expected = full.float().sum(dim=1, keepdim=True) + (res.float() if fused else 0)
     err = (outs["one_shot"][0].float() - expected).abs().max().item()
     assert err <= 0.02 * expected.abs().max().item(), f"rows={rows}: |one_shot - torch| = {err:.3e}"
+
+
+@pytest.mark.parametrize("device_params", FABRICS, indirect=True)
+@pytest.mark.parametrize("mesh_device", MESH_1X8, indirect=True)
+@pytest.mark.parametrize("one_shot", [False, True])
+@pytest.mark.parametrize(
+    "buffer_grid, buffer_orientation",
+    [
+        (GRID, ttnn.ShardOrientation.COL_MAJOR),
+        ((12, 4), ttnn.ShardOrientation.ROW_MAJOR),
+    ],
+)
+def test_all_reduce_async_buffer_shard_order_differs_from_output_cores(
+    mesh_device, one_shot, buffer_grid, buffer_orientation
+):
+    """The senders write into the persistent buffer through its accessor, and the accessor numbers the buffer's shards in
+    its own core order. Here that order differs from the row-major order of the output cores (COL_MAJOR shards, or a
+    wider grid), so a slot sent to shard c instead of to the shard on output core c lands on the wrong core. The result
+    must equal the run with the buffer on the output grid, bit for bit, eager and on a program-cache hit."""
+    tp, mem, sems, buf = _setup(mesh_device)
+    shard_w = 1024  # 8 slots of the 4-tile output shard, as in the default buffer
+    ncores = buffer_grid[0] * buffer_grid[1]
+    odd_buf = ttnn.from_torch(
+        torch.zeros([1, 1, ttnn.TILE_SIZE, ncores * shard_w]),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        memory_config=_width_mem(shard_w, buffer_grid, buffer_orientation),
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+    )
+    full, _ = _random(tp, 32, seed=41)
+    inp = _partials_host(mesh_device, full).to(mesh_device, mem)
+
+    ref = _ar(mesh_device, inp, buf, sems[0], mem, one_shot)
+    ref_out = _per_device(ref)
+    ttnn.deallocate(ref)
+    expected = full.float().sum(dim=1, keepdim=True)
+    err = (ref_out[0].float() - expected).abs().max().item()
+    assert err <= 0.02 * expected.abs().max().item(), f"reference run: |out - torch| = {err:.3e}"
+
+    for call in range(2):  # the second call runs on the program cache, with the other semaphore
+        out = _ar(mesh_device, inp, odd_buf, sems[(call + 1) % 2], mem, one_shot)
+        _assert_same(_per_device(out), ref_out, f"buffer grid {buffer_grid} {buffer_orientation}, call {call}")
+        ttnn.deallocate(out)
 
 
 @pytest.mark.parametrize("device_params", FABRICS, indirect=True)

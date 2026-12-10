@@ -30,8 +30,8 @@ constexpr uint32_t out_page_size = get_compile_time_arg_val(5);
 constexpr uint32_t chunk_tiles = get_compile_time_arg_val(6);
 constexpr uint32_t in_pages_per_packet = get_compile_time_arg_val(7);
 constexpr uint32_t out_pages_per_packet = get_compile_time_arg_val(8);
-constexpr uint32_t reduction_cb_id = get_compile_time_arg_val(9);
-constexpr auto out_args = TensorAccessorArgs<10>();
+constexpr auto out_args = TensorAccessorArgs<9>();
+constexpr auto buffer_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
 
 FORCE_INLINE void send_chunk_packet(
     tt::tt_fabric::WorkerToFabricEdmSender& connection,
@@ -60,8 +60,8 @@ void kernel_main() {
     const uint32_t num_ag_chunks = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t fwd_range = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t bwd_range = get_arg_val<uint32_t>(arg_idx++);
-    const size_t rs_arg_base = arg_idx;  // per chunk: (noc x << 16 | y), (direction << 8 | hops)
-    arg_idx += 2 * num_rs_chunks;
+    const size_t rs_arg_base = arg_idx;  // per chunk: (noc x << 16 | y), (direction << 8 | hops), buffer shard id
+    arg_idx += 3 * num_rs_chunks;
     const size_t ag_arg_base = arg_idx;  // per chunk: (noc x << 16 | y), output shard id
     arg_idx += 2 * num_ag_chunks;
 
@@ -72,12 +72,13 @@ void kernel_main() {
 
     const uint32_t sem_addr = get_common_arg_val<uint32_t>(ttnn::ccl::AllReduceSemaphoreCommonArgs::semaphore);
     const uint32_t out_addr = get_common_arg_val<uint32_t>(1);
+    const uint32_t buffer_addr = get_common_arg_val<uint32_t>(2);
 
     Noc noc;
-    CircularBuffer cb_reduction(reduction_cb_id);
     const auto out_tensor = TensorAccessor(out_args, out_addr);
-    // Our slot in every owner's reduction buffer (same address on every core and device).
-    const uint32_t slot_addr = cb_reduction.get_write_ptr() + my_chip_id * chunk_tiles * in_page_size;
+    const auto reduction_buffer = TensorAccessor(buffer_args, buffer_addr);
+    // Our slot in the reduction buffer shard of every owner core. The buffer has the same address on every device.
+    const uint32_t slot_offset = my_chip_id * chunk_tiles * in_page_size;
 
     CircularBuffer cb_packet_header(reserved_packet_header_cb_id);
     CircularBuffer cb_rs(cb_rs_id);
@@ -96,8 +97,9 @@ void kernel_main() {
 
     // 1. Reduce-scatter: unicast each remote-owned chunk into its owner's slot my_chip_id.
     for (uint32_t i = 0; i < num_rs_chunks; i++) {
-        const uint32_t xy = get_arg_val<uint32_t>(rs_arg_base + 2 * i);
-        const uint32_t route = get_arg_val<uint32_t>(rs_arg_base + 2 * i + 1);
+        const uint32_t xy = get_arg_val<uint32_t>(rs_arg_base + 3 * i);
+        const uint32_t route = get_arg_val<uint32_t>(rs_arg_base + 3 * i + 1);
+        const uint32_t buffer_shard_id = get_arg_val<uint32_t>(rs_arg_base + 3 * i + 2);
         const uint8_t noc_x = xy >> 16;
         const uint8_t noc_y = xy & 0xFFFF;
         const bool forward = (route >> 8) == 0;
@@ -116,7 +118,8 @@ void kernel_main() {
                 connection,
                 pkt_hdr,
                 l1_read_addr + t * in_page_size,
-                safe_get_noc_addr(noc_x, noc_y, slot_addr + t * in_page_size, 0),
+                // The packet header needs the destination as a NoC 0 address. Ask the accessor for NoC 0.
+                reduction_buffer.get_shard_noc_addr(buffer_shard_id, slot_offset + t * in_page_size, 0),
                 sem_noc_addr,
                 n * in_page_size,
                 t + n >= chunk_tiles);
