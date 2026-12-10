@@ -175,8 +175,8 @@ def test_block_sharded_group_norm_sdxl_performance():
     # Extract the device kernel duration result
     device_kernel_duration = results["DEVICE KERNEL"]["AVG"]
 
-    # mean of 3 wh_n300_civ2 runs 2026-11-24 on 3 runners (68605-69215 ns)
-    expected_duration_ns = 68943
+    # mean of 7 scheduled wh_n300_civ2 runs 2026-12-04..12-10 on 7 runners (69561-70431 ns)
+    expected_duration_ns = 69928
 
     # Log the performance result
     print(
