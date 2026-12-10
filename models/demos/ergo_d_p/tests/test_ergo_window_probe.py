@@ -20,12 +20,21 @@ import json
 import time
 
 import pytest
+import torch
 from loguru import logger
 
 import ttnn
 from models.demos.common.prefill.adapter import get_adapter
 from models.demos.ergo_d_p.tests.common import CHUNK_SIZE, DEVICE_PARAMS, MESH_SHAPE, TTFT_DOC
-from models.demos.ergo_d_p.tests.test_ergo_capacity_probe import DOC, RESULTS, _chunk, _document, _dram, _runtime
+from models.demos.ergo_d_p.tests.test_ergo_capacity_probe import (
+    DOC,
+    RESULTS,
+    _chunk,
+    _document,
+    _dram,
+    _logit_row,
+    _runtime,
+)
 from models.demos.ergo_d_p.tests.test_ergo_users_probe import _params
 
 DEPTH = 1_049_600
@@ -35,6 +44,7 @@ RESUME_AT = 13_664
 THROUGHPUT_TOKENS = 100_000
 THROUGHPUT_PASSES = 2
 EXPORT_LOOPS = 20
+EXACT_POSITIONS = 16
 
 
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
@@ -175,3 +185,42 @@ def test_window_throughput(mesh_device, device_params, expert_swaps, expert_repl
     )
     mode = "-replicas" if expert_replicas else "-swaps" if expert_swaps else ""
     (RESULTS / f"window-throughput{mode}.json").write_text(json.dumps(row, indent=1))
+
+
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
+@pytest.mark.timeout(3600)
+def test_window_replicas_exact(mesh_device, device_params):
+    """100K logits with planned swaps and replicas equal those of fixed identity and final placements, bit for bit."""
+    adapter = get_adapter("ergo_d_p")
+    params = _params(adapter, 64, DEPTH, 1)
+    hf_config, runtime = _runtime(mesh_device, adapter, params, online_expert_swaps=True, expert_replicas=True)
+    kv = adapter.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf_config, params=params)
+    runtime.compile(kv)
+    ids = json.loads(TTFT_DOC.read_text())["ids"][:THROUGHPUT_TOKENS]
+    last = (len(ids) - 1) // CHUNK_SIZE * CHUNK_SIZE
+    positions = torch.linspace(last, len(ids) - 1, EXACT_POSITIONS).long().tolist()
+    planner = runtime.expert_swaps
+
+    def last_chunk_logits(swaps) -> torch.Tensor:
+        """Prefill the document with ``swaps`` driving the boundaries; logits at ``positions``."""
+        runtime.expert_swaps = swaps
+        for start in range(0, len(ids), CHUNK_SIZE):
+            stop = min(start + CHUNK_SIZE, len(ids))
+            out = _chunk(runtime, ids[start:stop], start, stop, 0, kv, skip_lm_head=start != last)
+        rows = torch.stack([_logit_row(mesh_device, out, last, p, hf_config.vocab_size) for p in positions])
+        out.deallocate(True)
+        return rows
+
+    identity = last_chunk_logits(None)
+    planned = last_chunk_logits(planner)
+    moved = planner.totals()
+    final = last_chunk_logits(None)
+    runtime.expert_swaps = planner
+    logger.info(
+        f"[ergo-window] replicas exact over {len(ids)} tokens: {moved}; max abs vs identity: planned "
+        f"{(planned - identity).abs().max().item()}, final placement {(final - identity).abs().max().item()}"
+    )
+    assert moved["swaps"] + moved["copies"] > 0, "the planner moved no expert"
+    assert torch.equal(planned, identity), "planned placement changed the logits"
+    assert torch.equal(final, identity), "final placement changed the logits"
