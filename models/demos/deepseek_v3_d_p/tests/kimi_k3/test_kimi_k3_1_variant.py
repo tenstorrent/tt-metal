@@ -80,7 +80,7 @@ def test_kimi_k3_1_flags():
     # DFlash2 for K3.1 attaches only with a checkpoint in DFLASH_HF_MODEL; K3's DSpark defaults are not inherited.
     assert K31.supports_dflash and K31.dflash_model_default == ""
     assert K31.dflash_golden_default and K31.dflash_golden_default != K3.dflash_golden_default
-    assert K31.dflash_partial_separate_plane  # the partial rides the AttnRes handoff as one more plane, as on K3
+    assert K31.dflash_partial_separate_plane  # partial travels as its own D2D segment (zero-copy) instead of 2H width
     assert not K31.passes_indexer_indices  # every DSA layer runs its own indexer
     assert K31.reference_attention_cls is None  # no K3.1 CPU reference; K3's MLA has no indexer
 

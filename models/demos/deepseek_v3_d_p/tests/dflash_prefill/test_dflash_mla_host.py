@@ -340,7 +340,7 @@ def test_kv_a_uses_bfloat8_b_and_tuned_640_program_config():
     assert d._kv_a_program_config(640) is None
 
 
-def test_mla_config_parses_sliding_windows_and_fails_closed():
+def test_mla_config_parses_sliding_windows_and_fails_closed(expect_error):
     """MLA config parsing reads per-layer attention windows from layer_types + sliding_window and fails closed."""
     from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_drafter_config import kimi_k3_1_dflash2_mla_config
 
@@ -378,28 +378,28 @@ def test_mla_config_parses_sliding_windows_and_fails_closed():
     assert mixed.layer_sliding_windows == (4096, 4096, 4096, 4096, None)
     assert mixed.context_len == 4096
 
-    with pytest.raises(ValueError, match="layer_types length"):
+    with expect_error(ValueError, "layer_types length"):
         DFlashDrafterConfig.from_hf_config(
             SimpleNamespace(**base, layer_types=["sliding_attention"] * 3, sliding_window=1024)
         )
-    with pytest.raises(ValueError, match="sliding_window"):
+    with expect_error(ValueError, "sliding_window"):
         DFlashDrafterConfig.from_hf_config(
             SimpleNamespace(**base, layer_types=["sliding_attention"] * 5, sliding_window=None)
         )
-    with pytest.raises(ValueError, match="unknown layer_type"):
+    with expect_error(ValueError, "unknown layer_type"):
         DFlashDrafterConfig.from_hf_config(SimpleNamespace(**base, layer_types=["bogus"] * 5, sliding_window=1024))
 
 
-def test_drafter_weight_cache_complete_and_resolver(tmp_path):
+def test_drafter_weight_cache_complete_and_resolver(tmp_path, expect_error):
     """TtDFlashMlaDrafter.check_cache_complete checks fc slices, hidden_norm, and per-layer MLA tail files."""
+    import ttnn
     from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_drafter_config import kimi_k3_1_dflash2_mla_config
+    from models.demos.deepseek_v3_d_p.tt.dflash_prefill.tt_dflash_drafter import WEIGHT_DTYPE
     from models.demos.deepseek_v3_d_p.tt.dflash_prefill.tt_dflash_mla_drafter import (
         KV_A_WEIGHT_DTYPE,
         TtDFlashMlaDrafter,
     )
-    from models.demos.deepseek_v3_d_p.tt.dflash_prefill.tt_dflash_drafter import WEIGHT_DTYPE
     from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
-    import ttnn
 
     cfg = kimi_k3_1_dflash2_mla_config(num_hidden_layers=2)
     cache_dir = tmp_path / "cache"
@@ -453,6 +453,17 @@ def test_drafter_weight_cache_complete_and_resolver(tmp_path):
         str(ckpt), cfg, TtDFlashMlaDrafter, owned_target_layer_ids=owned
     )
     assert seam_resolved is None and seam_complete is False
+
+    # Missing weights with weight_cache_path=None fail closed instead of uploading uninitialized tensors.
+    d = TtDFlashMlaDrafter.__new__(TtDFlashMlaDrafter)
+    d.config = cfg
+    d.weight_cache_path = None
+    d.owned_target_layer_ids = owned
+    d.build_kv_tail = True
+    d.tp_axis, d.sp_axis = 1, 0
+    d._mesh_mappers = lambda: (None, None)
+    with expect_error(KeyError, "fc.weight"):
+        d._load_weights({})
 
 
 def test_separate_segment_zero_copy_d2d_handoff_and_in_place_finalize(monkeypatch):

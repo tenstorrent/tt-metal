@@ -2111,9 +2111,9 @@ def _serve_request(
     _claim_overhang = getattr(runtime, "claim_persistent_overhang", None) if traced and NUM_MTP_TOKENS else None
     tokens = _claim_input() if _claim_input is not None else None
     sockets = SocketBuffers(
-        # Keyed on the runtime having the claim protocol, not on what it claimed: the DFlash non-first
-        # rank claims no input and still replays, and a claiming runtime never frees the metadata
-        # message, so a drain-allocated one would outlive the capture and be live across the replay.
+        # Keyed on the runtime having the claim protocol, not on what it claimed: a claiming runtime
+        # never frees the metadata message, so a drain-allocated one would outlive the capture and be
+        # live across the replay.
         metadata=(
             _make_socket_metadata_buffer(
                 mesh_device, H2D_METADATA_SIZE_BYTES if is_first_rank else D2D_METADATA_SIZE_BYTES

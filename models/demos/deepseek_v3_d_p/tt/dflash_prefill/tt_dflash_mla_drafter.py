@@ -179,8 +179,10 @@ class TtDFlashMlaDrafter(TtDFlashDrafter):
                     kv_a = kv_a.float().clone()
                     kv_a[r:] *= amplitude
                 kv_a_t = kv_a.transpose(-2, -1).contiguous()  # [H, 576]
-            else:
+            elif self.weight_cache_path is not None:
                 kv_a_t = torch.empty(cfg.hidden_size, r + rope)
+            else:
+                raise KeyError(f"{proj_key} missing from drafter state_dict (and weight_cache_path is None)")
             self.kv_a_proj.append(
                 ttnn.as_tensor(
                     kv_a_t,
@@ -197,8 +199,10 @@ class TtDFlashMlaDrafter(TtDFlashDrafter):
             if norm_key in state_dict:
                 kn = state_dict[norm_key]
                 assert kn.numel() == r, f"{norm_key} has {kn.numel()} elements, expected {r}"
-            else:
+            elif self.weight_cache_path is not None:
                 kn = torch.empty(r)
+            else:
+                raise KeyError(f"{norm_key} missing from drafter state_dict (and weight_cache_path is None)")
             self.kv_a_norm.append(self._norm_w(kn, cache_name=self._cache_name(f"layer_{i}.kv_a_layernorm")))
 
     # ------------------------------------------------------------------ forward

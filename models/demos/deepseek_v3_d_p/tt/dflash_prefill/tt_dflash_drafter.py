@@ -251,6 +251,8 @@ class TtDFlashDrafter:
         # @ h_i, so it accumulates at tap time. Build only this rank's owned blocks (columns keyed by target id).
         all_targets = list(cfg.target_layer_ids)
         fc_full = state_dict.get("fc.weight")  # [H, n*H] (absent when loading from a complete TTNN cache)
+        if fc_full is None and self.weight_cache_path is None and self.owned_target_layer_ids:
+            raise KeyError("fc.weight missing from drafter state_dict (and weight_cache_path is None)")
         self.fc_slices = {}  # global_layer_idx -> device tensor [H(in), H(out)]
         for global_idx in self.owned_target_layer_ids:
             if fc_full is not None:
@@ -272,11 +274,14 @@ class TtDFlashDrafter:
         # like the model's attn_norm/ffn_norm. A plain ttnn.rms_norm over the replicated 7168 forces
         # one core to hold 7168-wide (224-tile) CBs and overflows L1. cluster_axis=tp_axis matches the
         # H/tp shard it consumes (see tap(): fused reduce-scatter; forward(): norm -> all_gather).
+        hidden_norm_w = state_dict.get("hidden_norm.weight")
+        if hidden_norm_w is None and self.weight_cache_path is None:
+            raise KeyError("hidden_norm.weight missing from drafter state_dict (and weight_cache_path is None)")
         self.hidden_norm = TtDistributedRmsNorm(
             mesh_device=self.mesh_device,
             emb_dim=cfg.hidden_size,
             epsilon=cfg.rms_norm_eps,
-            torch_weight=state_dict.get("hidden_norm.weight"),
+            torch_weight=hidden_norm_w,
             cluster_axis=self.tp_axis,
             num_links=self.num_links,
             topology=self.topology,
@@ -313,10 +318,12 @@ class TtDFlashDrafter:
                     # exactly into the gain.
                     dspark_attention_factor = 0.1 * math.log(cfg.rope_factor) + 1.0
                     kn = kn * dspark_attention_factor
-            else:
+            elif self.weight_cache_path is not None:
                 kw = torch.empty(kv_dim, H)
                 vw = torch.empty(kv_dim, H)
                 kn = torch.empty(D)
+            else:
+                raise KeyError(f"{k_key} missing from drafter state_dict (and weight_cache_path is None)")
             self.k_proj.append(_linear_w(kw, mapper_col, cache_name=self._cache_name(f"layer_{i}.k_proj")))
             self.v_proj.append(_linear_w(vw, mapper_col, cache_name=self._cache_name(f"layer_{i}.v_proj")))
             self.k_norm.append(_norm_w(kn, cache_name=self._cache_name(f"layer_{i}.k_norm")))
