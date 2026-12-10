@@ -7,7 +7,7 @@ the JSON in another language, such as the UI's JavaScript, can then be checked a
 `TypeDefinitions` it refers to.
 - `find_description_mismatches(json, description, definitions)`, in `fabric_visualizer_describe.hpp` with the
 description types, lists where some JSON differs from a description.
-- `make_json_schema(described)` and `make_typescript_declarations(described, root_name)` print a description.
+- `make_typescript_declarations(described, root_name)` prints a description as TypeScript, for the UI.
 
 ## The rules
 
@@ -58,8 +58,9 @@ without a `describe()` fails the build where `describe` reaches it, as `write_js
 A rule's writing and describing sit side by side in its `detail::Rule`, so a change to one is made beside the other,
 and the rule tests check each rule's writing against its description. A `Serializer`'s `describe()` is written by hand,
 beside its `to_json`, and could say something its `to_json` doesn't write. `find_description_mismatches` checks JSON
-against a description, so a test that writes a value can check it against what `describe` says: `expect_written_as_described(value)`, in the tests' `serialize_checks.hpp`. A test that
-writes whole files with the serializer checks them this way, so each `Serializer` is checked on what it writes.
+against a description, so a test that writes a value can check it against what `describe` says:
+`expect_written_as_described(value)`, in the tests' `serialize_checks.hpp`. A test that writes whole files with the
+serializer checks them this way, so each `Serializer` is checked on what it writes.
 
 Each mismatch names its JSON pointer:
 
@@ -72,12 +73,8 @@ Each mismatch names its JSON pointer:
 
 ## Printing
 
-**JSON Schema** (draft 2020-12): the root's shape, with each definition under `$defs` and referred to by `$ref`. An
-object has every member `required` and `additionalProperties: false`, so it says what the strict reader reads. An
-object under any names has its values' shape as `additionalProperties`. A
-variant is an `anyOf`, not a `oneOf`, since two enum alternatives can share a name and then both match.
-
-**TypeScript**: an `export interface` for each definition, and the root as `export type <root_name>`:
+A description is printed as TypeScript: an `export interface` for each definition, and the root as
+`export type <root_name>`:
 
 | Description | TypeScript |
 | --- | --- |
@@ -90,9 +87,12 @@ variant is an `anyOf`, not a `oneOf`, since two enum alternatives can share a na
 | An object under any names | `Record<string, T>` |
 | A definition | Its interface's name |
 
+TypeScript says less than the description: an array's exact size isn't in its type, and an interface allows keys it
+doesn't list. The checker holds JSON to the whole description; the TypeScript is for checking the UI's reads.
+
 ## Tests
 
-In `fabric_visualizer_common_unit_tests`, with no device: `Describe.*` describes each rule on test-only types, as a
-JSON Schema, including a wire type and `NamedMembers`, checks what `write_json` writes for them against their
-descriptions, checks what a mismatch reports,
-including a `Serializer` whose `describe()` doesn't match its `to_json`, and prints TypeScript.
+In `fabric_visualizer_common_unit_tests`, with no device: `Describe.*` describes each rule on test-only types,
+including a wire type and `NamedMembers`, and checks each as the TypeScript it prints; checks what `write_json` writes
+for them against their descriptions; and checks what a mismatch reports, including a `Serializer` whose `describe()`
+doesn't match its `to_json`.

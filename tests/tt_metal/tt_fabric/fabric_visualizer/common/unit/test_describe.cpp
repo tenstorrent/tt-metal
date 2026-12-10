@@ -3,9 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // What describe (fabric_visualizer_describe.hpp) says the serializer writes, on test-only types: each rule's
-// description as a JSON Schema, that what write_json writes matches it, what the checker reports when JSON doesn't, and
-// the TypeScript printer. A Serializer that writes its type itself and has no describe() fails the build, so it has no
-// test here.
+// description as the TypeScript printer declares it, that what write_json writes matches it, and what the checker
+// reports when JSON doesn't. A Serializer that writes its type itself and has no describe() fails the build, so it has
+// no test here.
 
 #include <gtest/gtest.h>
 
@@ -165,13 +165,12 @@ inline constexpr bool is_written_by_list_v<describe_test::ListKey> = true;
 namespace describe_test {
 namespace {
 
-using serialize_checks::expect_json;
 using serialize_checks::expect_written_as_described;
 
-// The JSON Schema of T's definition `name`.
+// T's description, as the TypeScript printer declares it, with the root named Root.
 template <typename T>
-SerializedJson make_definition_schema(std::string_view name) {
-    return make_json_schema(describe_type<T>()).at("$defs").at(std::string(name));
+std::string make_declarations() {
+    return make_typescript_declarations(describe_type<T>(), "Root");
 }
 
 // Where `json_text` differs from T's description.
@@ -181,77 +180,89 @@ std::vector<std::string> find_mismatches_with(std::string_view json_text) {
     return find_description_mismatches(SerializedJson::parse(json_text), described.root, described.definitions);
 }
 
-constexpr std::string_view k_shade_schema =
-    R"({"anyOf": [{"enum": ["light", "dark_grey"]}, {"type": "string", "pattern": "^-?[0-9]+$"}]})";
-
 TEST(Describe, IntegersBoolsTextAndEnums) {
-    expect_json(
-        make_definition_schema<Scalars>("Scalars"),
-        std::string(R"({"type": "object", "properties": {
-            "flag": {"type": "boolean"}, "small": {"type": "integer"}, "signed_value": {"type": "integer"},
-            "text": {"type": "string"}, "view": {"type": "string"}, "shade": )") +
-            std::string(k_shade_schema) +
-            R"(}, "required": ["flag", "small", "signed_value", "text", "view", "shade"],
-            "additionalProperties": false})");
+    EXPECT_EQ(
+        make_declarations<Scalars>(),
+        "export interface Scalars {\n"
+        "    flag: boolean;\n"
+        "    small: number;\n"
+        "    signed_value: number;\n"
+        "    text: string;\n"
+        "    view: string;\n"
+        "    shade: \"light\" | \"dark_grey\" | `${number}`;\n"
+        "}\n"
+        "\n"
+        "export type Root = Scalars;\n");
 }
 
 TEST(Describe, OptionalsVectorsAndArrays) {
-    expect_json(
-        make_definition_schema<Containers>("Containers"),
-        R"({"type": "object", "properties": {
-            "maybe": {"anyOf": [{"$ref": "#/$defs/Point"}, {"type": "null"}]},
-            "points": {"type": "array", "items": {"$ref": "#/$defs/Point"}},
-            "pair": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2},
-            "bits": {"type": "array", "items": {"type": "boolean"}}},
-            "required": ["maybe", "points", "pair", "bits"], "additionalProperties": false})");
+    EXPECT_EQ(
+        make_declarations<Containers>(),
+        "export interface Containers {\n"
+        "    maybe: Point | null;\n"
+        "    points: Point[];\n"
+        "    pair: number[];\n"
+        "    bits: boolean[];\n"
+        "}\n"
+        "\n"
+        "export interface Point {\n"
+        "    x: number;\n"
+        "    y: number;\n"
+        "}\n"
+        "\n"
+        "export type Root = Containers;\n");
 }
 
 TEST(Describe, VariantsByTheirAlternativesRules) {
-    expect_json(
-        make_definition_schema<Choices>("Choices"),
-        std::string(R"({"type": "object", "properties": {
-            "named_or_shaped": {"anyOf": [)") +
-            std::string(k_shade_schema) + R"(,
-                {"enum": ["empty"]},
-                {"type": "object", "properties": {"kind": {"enum": ["square"]}, "side": {"type": "integer"}},
-                 "required": ["kind", "side"], "additionalProperties": false}]},
-            "written_or_shaped": {"anyOf": [
-                {"type": "string"},
-                {"type": "object",
-                 "properties": {"kind": {"enum": ["point"]}, "x": {"type": "integer"}, "y": {"type": "integer"}},
-                 "required": ["kind", "x", "y"], "additionalProperties": false}]}},
-            "required": ["named_or_shaped", "written_or_shaped"], "additionalProperties": false})");
+    EXPECT_EQ(
+        make_declarations<Choices>(),
+        "export interface Choices {\n"
+        "    named_or_shaped: \"light\" | \"dark_grey\" | `${number}` | \"empty\" | "
+        "{ kind: \"square\"; side: number; };\n"
+        "    written_or_shaped: string | { kind: \"point\"; x: number; y: number; };\n"
+        "}\n"
+        "\n"
+        "export type Root = Choices;\n");
 }
 
 // A wire type is described as its wire type, NamedMembers as an object under any names, or under each of its key enum's
 // names, and an element with a member the names stand for as a definition without that member.
 TEST(Describe, WireTypesAndNamedMembers) {
-    expect_json(
-        make_json_schema(describe_type<Keyed>()).at("$defs"),
-        R"({"Keyed": {"type": "object", "properties": {
-                "version": {"type": "string"},
-                "points": {"type": "object", "additionalProperties": {"$ref": "#/$defs/Point"}},
-                "by_shade": {"type": "object",
-                    "properties": {"light": {"type": "integer"}, "dark_grey": {"type": "integer"}},
-                    "required": ["light", "dark_grey"], "additionalProperties": false},
-                "entries": {"type": "object", "additionalProperties": {"$ref": "#/$defs/ListEntry"}}},
-                "required": ["version", "points", "by_shade", "entries"], "additionalProperties": false},
-            "Point": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}},
-                "required": ["x", "y"], "additionalProperties": false},
-            "ListEntry": {"type": "object", "properties": {"value": {"type": "integer"}},
-                "required": ["value"], "additionalProperties": false}})");
+    EXPECT_EQ(
+        make_declarations<Keyed>(),
+        "export interface Keyed {\n"
+        "    version: string;\n"
+        "    points: Record<string, Point>;\n"
+        "    by_shade: { light: number; dark_grey: number; };\n"
+        "    entries: Record<string, ListEntry>;\n"
+        "}\n"
+        "\n"
+        "export interface Point {\n"
+        "    x: number;\n"
+        "    y: number;\n"
+        "}\n"
+        "\n"
+        "export interface ListEntry {\n"
+        "    value: number;\n"
+        "}\n"
+        "\n"
+        "export type Root = Keyed;\n");
 }
 
 TEST(Describe, StructsAreDefinitionsInTheOrderTheWalkReachesThem) {
-    const SerializedJson schema = make_json_schema(describe_type<Outer>());
-    expect_json(
-        schema,
-        R"({"$schema": "https://json-schema.org/draft/2020-12/schema", "$ref": "#/$defs/Outer", "$defs": {
-            "Outer": {"type": "object", "properties": {
-                "zeta": {"type": "integer"}, "inner": {"$ref": "#/$defs/Inner"}, "alpha": {"type": "string"}},
-                "required": ["zeta", "inner", "alpha"], "additionalProperties": false},
-            "Inner": {"type": "object", "properties": {"flag": {"type": "boolean"}},
-                "required": ["flag"], "additionalProperties": false}}})");
+    EXPECT_EQ(
+        make_declarations<Outer>(),
+        "export interface Outer {\n"
+        "    zeta: number;\n"
+        "    inner: Inner;\n"
+        "    alpha: string;\n"
+        "}\n"
+        "\n"
+        "export interface Inner {\n"
+        "    flag: boolean;\n"
+        "}\n"
+        "\n"
+        "export type Root = Outer;\n");
 }
 
 TEST(Describe, StructUsedTwiceIsOneDefinition) {
@@ -261,11 +272,14 @@ TEST(Describe, StructUsedTwiceIsOneDefinition) {
 }
 
 TEST(Describe, TypeThatHoldsItselfIsOneDefinition) {
-    expect_json(
-        make_json_schema(describe_type<TreeNode>()).at("$defs"),
-        R"({"TreeNode": {"type": "object", "properties": {
-            "id": {"type": "integer"}, "children": {"type": "array", "items": {"$ref": "#/$defs/TreeNode"}}},
-            "required": ["id", "children"], "additionalProperties": false}})");
+    EXPECT_EQ(
+        make_declarations<TreeNode>(),
+        "export interface TreeNode {\n"
+        "    id: number;\n"
+        "    children: TreeNode[];\n"
+        "}\n"
+        "\n"
+        "export type Root = TreeNode;\n");
 }
 
 TEST(Describe, TemplateInstanceIsNamedByItsArguments) {
@@ -349,34 +363,9 @@ TEST(Describe, DescriptionItsSerializerDoesntWriteFails) {
         std::vector<std::string>{R"(/ is "m1", not an integer)"});
 }
 
-TEST(Describe, TypeScriptDeclarations) {
-    EXPECT_EQ(
-        make_typescript_declarations(describe_type<Containers>(), "Root"),
-        "export interface Containers {\n"
-        "    maybe: Point | null;\n"
-        "    points: Point[];\n"
-        "    pair: number[];\n"
-        "    bits: boolean[];\n"
-        "}\n"
-        "\n"
-        "export interface Point {\n"
-        "    x: number;\n"
-        "    y: number;\n"
-        "}\n"
-        "\n"
-        "export type Root = Containers;\n");
-    EXPECT_EQ(
-        make_typescript_declarations(describe_type<Choices>(), "Root"),
-        "export interface Choices {\n"
-        "    named_or_shaped: \"light\" | \"dark_grey\" | `${number}` | \"empty\" | "
-        "{ kind: \"square\"; side: number; };\n"
-        "    written_or_shaped: string | { kind: \"point\"; x: number; y: number; };\n"
-        "}\n"
-        "\n"
-        "export type Root = Choices;\n");
-    EXPECT_EQ(
-        make_typescript_declarations(describe_type<NamedMembers<uint32_t>>(), "Root"),
-        "export type Root = Record<string, number>;\n");
+// A root that isn't a definition is declared as a type of its own.
+TEST(Describe, RootThatIsntAStructIsAType) {
+    EXPECT_EQ(make_declarations<NamedMembers<uint32_t>>(), "export type Root = Record<string, number>;\n");
 }
 
 }  // namespace

@@ -40,7 +40,7 @@ set_target_properties(
             ON
 )
 
-# The descriptions of what the serializer writes, and their checker and printers (JSON Schema, TypeScript).
+# The descriptions of what the serializer writes, their checker, and their TypeScript printer.
 add_library(fabric_visualizer_describe STATIC)
 target_sources(fabric_visualizer_describe PRIVATE fabric_visualizer_describe.cpp)
 target_include_directories(fabric_visualizer_describe PUBLIC ${PROJECT_SOURCE_DIR})

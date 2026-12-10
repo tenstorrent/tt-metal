@@ -18,7 +18,9 @@ for its wrapper types.
 
 1. A type with a `Serializer`: that serializer. Most convert the type to a wire type the rules handle.
 2. An integer, bool or string: as it is.
-3. An enum: its enumerator's name in lower case (`lower_enum_name`, in `fabric_visualizer_names.hpp`).
+3. An enum: its enumerator's name in lower case (`lower_enum_name`, in `fabric_visualizer_names.hpp`), or its number
+as text for a value no enumerator names. An enum enchantum finds no enumerator of fails to build: it needs a
+`Serializer`.
 4. `std::optional<T>`: the value, or `null`.
 5. `std::vector<T>`, `std::array<T, N>`: an array. A `std::vector<bool>`'s elements are bools.
 6. A variant: the alternative it holds, by the first of these that fits it: a `Serializer`; an enum, as its
@@ -27,7 +29,7 @@ enumerator's name; an empty struct, as its `kind_name`; another struct, as `{"ki
 keyed by name.
 8. Any other struct: an object of its members by name, in declaration order. A member the list the struct is an
 element of writes (`is_written_by_list_v`) is left out, and such a struct is written only as that list's element.
-9. Anything else doesn't compile.
+9. Anything else doesn't compile. `has_serialize_rule<T>` says whether a rule other than this one fits `T`.
 
 Each rule is one `detail::Rule` specialization with a `write`, a `read` and a `describe`, and `find_serialize_rule`
 picks a type's rule once, for all three. A variant's alternatives are handled the same way, by one `AlternativeWriter`

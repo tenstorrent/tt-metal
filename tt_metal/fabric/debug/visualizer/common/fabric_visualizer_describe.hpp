@@ -11,7 +11,7 @@
 // it. This header has the descriptions, and what's done with one:
 //   - find_description_mismatches checks JSON against it, so a test can check what write_json wrote against what
 //     describe says it writes;
-//   - make_json_schema and make_typescript_declarations print it, for readers of the JSON in other languages.
+//   - make_typescript_declarations prints it, for the UI, which reads the JSON in JavaScript.
 //
 // docs/DESCRIBE.md has the rules.
 
@@ -178,9 +178,6 @@ std::string make_definition_name() {
 // "/inner/flag is 3, not a boolean"; empty when it matches. Looks definitions up in `definitions`.
 std::vector<std::string> find_description_mismatches(
     const nlohmann::ordered_json& json, const TypeDescription& description, const TypeDefinitions& definitions);
-
-// A JSON Schema (draft 2020-12) of `described`: the root's shape, with each definition under $defs.
-nlohmann::ordered_json make_json_schema(const DescribedType& described);
 
 // TypeScript declarations of `described`: an interface for each definition, and `root_name` as a type for the root.
 std::string make_typescript_declarations(const DescribedType& described, std::string_view root_name);
