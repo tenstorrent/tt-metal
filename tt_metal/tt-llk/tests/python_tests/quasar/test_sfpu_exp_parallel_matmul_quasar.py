@@ -61,13 +61,13 @@ from helpers.test_variant_parameters import (
 )
 from helpers.tilize_untilize import tilize_block
 from helpers.utils import passed_test
-from quasar.test_matmul_quasar import transpose_matmul_b_golden
-from quasar.test_sfpu_add_parallel_matmul_quasar import (
-    parallel_matmul_transpose_modes,
-)
 from quasar.test_eltwise_unary_sfpu_quasar import (
     SFPU_UNARY_FORMATS,
     prepare_inputs_for_operation,
+)
+from quasar.test_matmul_quasar import transpose_matmul_b_golden
+from quasar.test_sfpu_add_parallel_matmul_quasar import (
+    parallel_matmul_transpose_modes,
 )
 
 # (exp_dims, input_A_dims, input_B_dims)
