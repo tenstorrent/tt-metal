@@ -766,11 +766,11 @@ ProgramDescriptor AtenGroupNormProgramFactory::create_descriptor(
     const AtenGroupNormParams& attrs,
     const AtenGroupNormInputs& tensor_args,
     std::vector<std::optional<Tensor>>& outputs) {
-    const detail::PlanInputs inputs = detail::plan_inputs(attrs, tensor_args);
-    switch (inputs.path) {
-        case ProgramPath::LANES: return lanes_descriptor(attrs, tensor_args, outputs, detail::solve_lanes(inputs));
-        case ProgramPath::NCHW: return nchw_descriptor(attrs, tensor_args, outputs, detail::solve_nchw(inputs));
-        case ProgramPath::ENGINE: return engine_descriptor(attrs, tensor_args, outputs, detail::solve_engine(inputs));
+    const detail::PlanCall call = detail::plan_call(attrs, tensor_args);
+    switch (call.inputs.path) {
+        case ProgramPath::LANES: return lanes_descriptor(attrs, tensor_args, outputs, detail::solve_lanes(call));
+        case ProgramPath::NCHW: return nchw_descriptor(attrs, tensor_args, outputs, detail::solve_nchw(call));
+        case ProgramPath::ENGINE: return engine_descriptor(attrs, tensor_args, outputs, detail::solve_engine(call));
     }
     TT_THROW("aten_group_norm: unknown program path");
 }

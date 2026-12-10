@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <exception>
+#include <initializer_list>
 #include <map>
 #include <mutex>
 #include <numeric>
@@ -14,6 +15,7 @@
 #include <stdexcept>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <fmt/format.h>
@@ -54,12 +56,33 @@ uint32_t inventory_bytes(const std::vector<CbEntry>& inventory) {
     return total;
 }
 
+// A plan's CB inventory, one equation for both uses: the L1 bytes it takes per core (the regime, on every call) and,
+// when `entries` is given, its entries (the plan, on a miss).
+class Inventory {
+public:
+    explicit Inventory(std::vector<CbEntry>* entries) : entries_(entries) {}
+
+    void add(uint32_t pages, uint32_t page_bytes, DataType dtype, std::initializer_list<uint32_t> indices) {
+        bytes_ += pages * page_bytes;
+        if (entries_ != nullptr) {
+            entries_->push_back(CbEntry{
+                .pages = pages, .page_bytes = page_bytes, .dtype = dtype, .indices = std::vector<uint32_t>(indices)});
+        }
+    }
+
+    uint32_t bytes() const { return bytes_; }
+
+private:
+    std::vector<CbEntry>* entries_;
+    uint32_t bytes_ = 0;
+};
+
 // =====================================================================================================================
 // lanes (aten_group_norm_lanes._geometry / _plan)
 // =====================================================================================================================
-LanesPlan compute_lanes(const PlanInputs& in) {
+LanesGeometry lanes_geometry(const PlanInputs& in) {
     const auto& s = in.shape;
-    LanesPlan p;
+    LanesGeometry p;
     const auto rank = s.size();
     p.mode = rank == 4 ? lanes_args::mode::COLS : (rank == 3 ? lanes_args::mode::ROWS : lanes_args::mode::GRID);
     const uint32_t groups = in.num_groups;
@@ -101,7 +124,83 @@ LanesPlan compute_lanes(const PlanInputs& in) {
     p.last_cols = p.cols - (kTile * (p.col_tiles - 1));
     p.num_units = p.mats * p.units_per_mat;
     p.unit_tiles = p.block_rows * p.col_tiles;
+    p.unit_groups = p.mode != lanes_args::mode::ROWS
+                        ? groups
+                        : std::min(groups, tt::div_up(kTile * p.block_rows, p.group_channels));
+    p.wb_rows = (in.has_weight || in.has_bias) ? tt::div_up(p.channels, kFaceRowElems) : 0;
+    p.stat_tiles = tt::div_up(p.n_samples, kTile) * tt::div_up(groups, kTile);
+    p.group_tiles = tt::div_up(groups, kTile);
+    return p;
+}
 
+// _plan's inventory with x_pages pages of x: its L1 bytes per core, and its entries into `entries` when given.
+uint32_t lanes_inventory(
+    const LanesGeometry& g, const PlanInputs& in, uint32_t x_pages, bool streamed, std::vector<CbEntry>* entries) {
+    const uint32_t groups = g.num_groups;
+    const uint32_t tile_bytes = tt::tt_metal::tile_size(in.dtype);
+    const uint32_t fp32_tile = tt::tt_metal::tile_size(DataType::FLOAT32);
+    const uint32_t stage_bytes =
+        (2 * kNocRowReadBytes * g.wb_rows) + (2 * kFloat64Bytes * g.unit_groups) + (kSlotBytes * g.unit_groups);
+    const uint32_t n_records = g.n_samples * groups;
+    constexpr uint32_t windows = kLanesTableDepthWindows;
+    const uint32_t stage = stage_bytes + (streamed ? kNocRowReadBytes * g.unit_groups : 0);
+    const uint32_t stage_page = tt::round_up(std::max(stage, kNocRowReadBytes), kNocRowReadBytes);
+    const uint32_t inbox_page = tt::round_up(kSlotBytes * n_records, kNocRowReadBytes);
+
+    Inventory inv(entries);
+    inv.add(x_pages, tile_bytes, in.dtype, {lanes_args::cb::X});
+    inv.add(kLanesOutputDepthBatches * kLanesStoreBatchTiles, tile_bytes, in.dtype, {lanes_args::cb::OUT});
+    inv.add(windows, fp32_tile, DataType::FLOAT32, {lanes_args::cb::PIVOTS});
+    inv.add(1, stage_page, DataType::FLOAT32, {lanes_args::cb::STAGE});
+    if (g.mode == lanes_args::mode::GRID) {
+        inv.add(2 * windows, fp32_tile, DataType::FLOAT32, {lanes_args::cb::COEFS});
+        inv.add(2 * groups, fp32_tile, DataType::FLOAT32, {lanes_args::cb::GSTATS});
+        if (in.write_stats) {
+            inv.add(2 * windows, fp32_tile, DataType::FLOAT32, {lanes_args::cb::GSTATS_OUT});
+            inv.add(2 * g.group_tiles, tile_bytes, in.dtype, {lanes_args::cb::STATS_TILES});
+        }
+    } else {
+        inv.add(2 * windows, fp32_tile, DataType::FLOAT32, {lanes_args::cb::PARTIALS});
+        inv.add(kLanesCoefsPerWindow * windows, fp32_tile, DataType::FLOAT32, {lanes_args::cb::COEFS});
+        if (in.write_stats) {
+            inv.add(1, inbox_page, DataType::FLOAT32, {lanes_args::cb::STATS_INBOX});
+            inv.add(2 * g.stat_tiles, tile_bytes, in.dtype, {lanes_args::cb::STATS_TILES});
+        }
+    }
+    return inv.bytes();
+}
+
+// _plan's choice against `budget`: whole units resident, else (rows / cols) a ring of load batches.
+LanesRegime lanes_regime(const PlanInputs& in, uint32_t budget) {
+    const LanesGeometry g = lanes_geometry(in);
+    LanesRegime regime;
+    regime.streamed = false;
+    regime.x_pages = g.unit_tiles;
+    regime.l1_bytes_per_core = lanes_inventory(g, in, regime.x_pages, false, nullptr);
+    if (g.mode != lanes_args::mode::GRID && regime.l1_bytes_per_core > budget) {
+        regime.streamed = true;
+        regime.x_pages = std::min(g.unit_tiles, kLanesStreamRingBatches * kLanesLoadBatchTiles);
+        regime.l1_bytes_per_core = lanes_inventory(g, in, regime.x_pages, true, nullptr);
+    }
+    if (regime.l1_bytes_per_core > budget) {
+        const char* mode_name = g.mode == lanes_args::mode::ROWS   ? "rows"
+                                : g.mode == lanes_args::mode::COLS ? "cols"
+                                                                   : "grid";
+        throw std::invalid_argument(fmt::format(
+            "aten_group_norm: the {} plan needs {} B of L1 per core (budget {}; units of {} tiles, {} groups)",
+            mode_name,
+            regime.l1_bytes_per_core,
+            budget,
+            g.unit_tiles,
+            g.num_groups));
+    }
+    return regime;
+}
+
+// The plan of a regime (miss): the unit split over the cores and the CB inventory.
+LanesPlan compute_lanes(const PlanInputs& in, const LanesRegime& regime) {
+    LanesPlan p;
+    static_cast<LanesGeometry&>(p) = lanes_geometry(in);
     const uint32_t num_cores = std::max<uint32_t>(1, std::min(in.grid_x * in.grid_y, p.num_units));
     const uint32_t base = p.num_units / num_cores;
     const uint32_t extra = p.num_units % num_cores;
@@ -115,111 +214,9 @@ LanesPlan compute_lanes(const PlanInputs& in) {
         first += count;
     }
     p.all_cores = merged_core_set(coords);
-
-    const uint32_t tile_bytes = tt::tt_metal::tile_size(in.dtype);
-    const uint32_t fp32_tile = tt::tt_metal::tile_size(DataType::FLOAT32);
-    p.unit_groups = p.mode != lanes_args::mode::ROWS
-                        ? groups
-                        : std::min(groups, tt::div_up(kTile * p.block_rows, p.group_channels));
-    p.wb_rows = (in.has_weight || in.has_bias) ? tt::div_up(p.channels, kFaceRowElems) : 0;
-    const uint32_t stage_bytes =
-        (2 * kNocRowReadBytes * p.wb_rows) + (2 * kFloat64Bytes * p.unit_groups) + (kSlotBytes * p.unit_groups);
-    const uint32_t n_records = p.n_samples * groups;
-    p.stat_tiles = tt::div_up(p.n_samples, kTile) * tt::div_up(groups, kTile);
-    p.group_tiles = tt::div_up(groups, kTile);
-    constexpr uint32_t windows = kLanesTableDepthWindows;
-
-    auto inventory = [&](uint32_t x_pages, bool streamed) {
-        const uint32_t stage = stage_bytes + (streamed ? kNocRowReadBytes * p.unit_groups : 0);
-        std::vector<CbEntry> inv{
-            CbEntry{.pages = x_pages, .page_bytes = tile_bytes, .dtype = in.dtype, .indices = {lanes_args::cb::X}},
-            CbEntry{
-                .pages = kLanesOutputDepthBatches * kLanesStoreBatchTiles,
-                .page_bytes = tile_bytes,
-                .dtype = in.dtype,
-                .indices = {lanes_args::cb::OUT}},
-            CbEntry{
-                .pages = windows,
-                .page_bytes = fp32_tile,
-                .dtype = DataType::FLOAT32,
-                .indices = {lanes_args::cb::PIVOTS}},
-            CbEntry{
-                .pages = 1,
-                .page_bytes = tt::round_up(std::max(stage, kNocRowReadBytes), kNocRowReadBytes),
-                .dtype = DataType::FLOAT32,
-                .indices = {lanes_args::cb::STAGE}},
-        };
-        if (p.mode == lanes_args::mode::GRID) {
-            inv.push_back(CbEntry{
-                .pages = 2 * windows,
-                .page_bytes = fp32_tile,
-                .dtype = DataType::FLOAT32,
-                .indices = {lanes_args::cb::COEFS}});
-            inv.push_back(CbEntry{
-                .pages = 2 * groups,
-                .page_bytes = fp32_tile,
-                .dtype = DataType::FLOAT32,
-                .indices = {lanes_args::cb::GSTATS}});
-            if (in.write_stats) {
-                inv.push_back(CbEntry{
-                    .pages = 2 * windows,
-                    .page_bytes = fp32_tile,
-                    .dtype = DataType::FLOAT32,
-                    .indices = {lanes_args::cb::GSTATS_OUT}});
-                inv.push_back(CbEntry{
-                    .pages = 2 * p.group_tiles,
-                    .page_bytes = tile_bytes,
-                    .dtype = in.dtype,
-                    .indices = {lanes_args::cb::STATS_TILES}});
-            }
-        } else {
-            inv.push_back(CbEntry{
-                .pages = 2 * windows,
-                .page_bytes = fp32_tile,
-                .dtype = DataType::FLOAT32,
-                .indices = {lanes_args::cb::PARTIALS}});
-            inv.push_back(CbEntry{
-                .pages = kLanesCoefsPerWindow * windows,
-                .page_bytes = fp32_tile,
-                .dtype = DataType::FLOAT32,
-                .indices = {lanes_args::cb::COEFS}});
-            if (in.write_stats) {
-                inv.push_back(CbEntry{
-                    .pages = 1,
-                    .page_bytes = tt::round_up(kSlotBytes * n_records, kNocRowReadBytes),
-                    .dtype = DataType::FLOAT32,
-                    .indices = {lanes_args::cb::STATS_INBOX}});
-                inv.push_back(CbEntry{
-                    .pages = 2 * p.stat_tiles,
-                    .page_bytes = tile_bytes,
-                    .dtype = in.dtype,
-                    .indices = {lanes_args::cb::STATS_TILES}});
-            }
-        }
-        return inv;
-    };
-
-    p.streamed = false;
-    auto inv = inventory(p.unit_tiles, false);
-    if (p.mode != lanes_args::mode::GRID && inventory_bytes(inv) > in.l1_budget_bytes) {
-        p.streamed = true;
-        inv = inventory(std::min(p.unit_tiles, kLanesStreamRingBatches * kLanesLoadBatchTiles), true);
-    }
-    p.l1_bytes_per_core = inventory_bytes(inv);
-    if (p.l1_bytes_per_core > in.l1_budget_bytes) {
-        const char* mode_name = p.mode == lanes_args::mode::ROWS   ? "rows"
-                                : p.mode == lanes_args::mode::COLS ? "cols"
-                                                                   : "grid";
-        throw std::invalid_argument(fmt::format(
-            "aten_group_norm: the {} plan needs {} B of L1 per core (budget {}; units of {} tiles, {} groups)",
-            mode_name,
-            p.l1_bytes_per_core,
-            in.l1_budget_bytes,
-            p.unit_tiles,
-            groups));
-    }
-    p.x_pages = inv[0].pages;
-    p.cbs = std::move(inv);
+    p.streamed = regime.streamed;
+    p.x_pages = regime.x_pages;
+    p.l1_bytes_per_core = lanes_inventory(p, in, regime.x_pages, regime.streamed, &p.cbs);
     return p;
 }
 
@@ -249,9 +246,76 @@ int64_t floor_div(int64_t a, int64_t b) {
     return q;
 }
 
-NchwPlan compute_nchw(const PlanInputs& in) {
+// _work_split: total tiles over num_cores cores, the first `extra` cores one tile more.
+struct NchwSplit {
+    uint32_t num_cores = 1;
+    uint32_t base = 0;
+    uint32_t extra = 0;
+};
+
+uint32_t split_start(const NchwSplit& split, uint32_t index) {
+    return (index * split.base) + std::min(index, split.extra);
+}
+
+uint32_t split_count(const NchwSplit& split, uint32_t index) { return split.base + (index < split.extra ? 1 : 0); }
+
+uint32_t split_core_of_tile(const NchwSplit& split, uint32_t tile) {
+    uint32_t lo = 0;
+    uint32_t hi = split.num_cores - 1;
+    while (lo < hi) {
+        const uint32_t mid = (lo + hi + 1) / 2;
+        if (split_start(split, mid) <= tile) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return lo;
+}
+
+// One core's share of the split, as integers: its tiles, its group root and the cores it gathers from.
+struct NchwSpan {
+    uint32_t start = 0, count = 0, rank = 0, root = 0;
+    uint32_t last_remote = 0;  // remote cores: index + 1 .. last_remote (none when it equals index)
+    uint32_t group_segments = 0, channel_segments = 0, wb_reads = 0;
+};
+
+NchwSpan nchw_span(const NchwSplit& split, uint32_t index, const NchwGeometry& g, bool affine) {
+    const uint32_t tg = g.group_tiles;
+    const uint32_t pt = g.plane_tiles;
+    NchwSpan span;
+    span.start = split_start(split, index);
+    span.count = split_count(split, index);
+    const uint32_t st = span.start;
+    const uint32_t e = st + span.count;
+    const uint32_t g_first = st / tg;
+    const uint32_t g_last = (e - 1) / tg;
+    span.root = index;
+    if (st % tg != 0) {
+        span.root = split_core_of_tile(split, g_first * tg);
+        span.rank = index - span.root;
+    }
+    span.last_remote = index;
+    if (g_last * tg >= st && (g_last + 1) * tg > e) {
+        span.last_remote = std::max(index, split_core_of_tile(split, ((g_last + 1) * tg) - 1));
+    }
+    span.group_segments = g_last - g_first + 1;
+    span.channel_segments = ((e - 1) / pt) - (st / pt) + 1;
+    span.wb_reads = affine ? wb_row_reads(st, span.count, pt, g.channels) : 0;
+    return span;
+}
+
+// The budget-free layout of the inputs: the geometry, the split and the per-core maxima the inventory sizes by.
+struct NchwLayout {
+    NchwGeometry geometry;  // max_group_segments included
+    NchwSplit split;
+    uint32_t max_tiles = 0, max_channel_segments = 0, max_wb_reads = 0, max_remote = 0;
+};
+
+NchwLayout compute_nchw_layout(const PlanInputs& in) {
     const auto& s = in.shape;
-    NchwPlan p;
+    NchwLayout layout;
+    NchwGeometry& p = layout.geometry;
     p.n_samples = s[0];
     p.channels = s[1];
     p.num_groups = in.num_groups;
@@ -271,82 +335,128 @@ NchwPlan compute_nchw(const PlanInputs& in) {
     p.last_rows = h - (kTile * (p.h_tiles - 1));
     p.last_cols = w - (kTile * (p.w_tiles - 1));
     p.pivot_elems = std::min(kNchwPivotElems, p.w_tiles == 1 ? p.last_cols : kNchwPivotElems);
+    p.stat_tiles = tt::div_up(p.n_samples, kTile) * tt::div_up(p.num_groups, kTile);
 
-    const uint32_t tg = p.group_tiles;
-    const uint32_t pt = p.plane_tiles;
     const uint32_t total = p.total_tiles;
-    const uint32_t gx = in.grid_x;
-    const uint32_t num_cores = std::max<uint32_t>(1, std::min(gx * in.grid_y, total / kNchwMinTilesPerCore));
-    std::vector<uint32_t> starts;
-    std::vector<uint32_t> counts;
-    {
-        const uint32_t base = total / num_cores;
-        const uint32_t extra = total % num_cores;
-        uint32_t start = 0;
-        for (uint32_t i = 0; i < num_cores; ++i) {
-            const uint32_t count = base + (i < extra ? 1 : 0);
-            starts.push_back(start);
-            counts.push_back(count);
-            start += count;
-        }
-    }
-    auto coord_of = [&](uint32_t i) { return CoreCoord(i % gx, i / gx); };
-    auto core_of_tile = [&](uint32_t t) {
-        uint32_t lo = 0;
-        uint32_t hi = num_cores - 1;
-        while (lo < hi) {
-            const uint32_t mid = (lo + hi + 1) / 2;
-            if (starts[mid] <= t) {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        return lo;
-    };
-
-    uint32_t max_tiles = 0;
-    uint32_t max_k = 0;
-    uint32_t max_j = 0;
-    uint32_t max_wb = 0;
-    uint32_t max_remote = 0;
-    std::vector<CoreCoord> coords;
+    const uint32_t num_cores = std::max<uint32_t>(1, std::min(in.grid_x * in.grid_y, total / kNchwMinTilesPerCore));
+    layout.split = NchwSplit{.num_cores = num_cores, .base = total / num_cores, .extra = total % num_cores};
+    const bool affine = in.has_weight || in.has_bias;
     for (uint32_t i = 0; i < num_cores; ++i) {
-        const uint32_t st = starts[i];
-        const uint32_t n = counts[i];
-        const uint32_t e = st + n;
-        const uint32_t g_first = st / tg;
-        const uint32_t g_last = (e - 1) / tg;
-        uint32_t rank = 0;
-        uint32_t root = i;
-        if (st % tg != 0) {
-            root = core_of_tile(g_first * tg);
-            rank = i - root;
-        }
+        const NchwSpan span = nchw_span(layout.split, i, p, affine);
+        layout.max_tiles = std::max(layout.max_tiles, span.count);
+        p.max_group_segments = std::max(p.max_group_segments, span.group_segments);
+        layout.max_channel_segments = std::max(layout.max_channel_segments, span.channel_segments);
+        layout.max_wb_reads = std::max(layout.max_wb_reads, span.wb_reads);
+        layout.max_remote = std::max(layout.max_remote, span.last_remote - i);
+    }
+    return layout;
+}
+
+const NchwLayout& nchw_layout(const PlanInputs& in) {
+    static std::mutex mutex;
+    static std::map<PlanInputs, NchwLayout> memo;
+    const std::lock_guard<std::mutex> lock(mutex);
+    auto it = memo.find(in);
+    if (it == memo.end()) {
+        it = memo.emplace(in, compute_nchw_layout(in)).first;
+    }
+    return it->second;
+}
+
+// _plan's inventory: x resident (prefix_tiles = the core's tiles) or a prefix of it plus the ring; its L1 bytes per
+// core, and its entries into `entries` when given.
+uint32_t nchw_inventory(
+    const NchwLayout& layout,
+    const PlanInputs& in,
+    bool resident,
+    uint32_t prefix_tiles,
+    std::vector<CbEntry>* entries) {
+    const NchwGeometry& g = layout.geometry;
+    const uint32_t tile_bytes = tt::tt_metal::tile_size(in.dtype);
+    const uint32_t fp32_tile = tt::tt_metal::tile_size(DataType::FLOAT32);
+    const uint32_t n_groups_total = g.n_samples * g.num_groups;
+    const uint32_t max_k = g.max_group_segments;
+    const uint32_t partial_segments = resident ? 2 : max_k;
+    const uint32_t pivots_page = tt::round_up(kWordBytes * max_k, kNocRowReadBytes);
+    const uint32_t coefs_words = kNchwCoefWords * layout.max_channel_segments;
+    const uint32_t coefs_page = tt::round_up(kWordBytes * coefs_words, kNocRowReadBytes);
+    const uint32_t stage_page = kNocRowReadBytes * (max_k + (2 * layout.max_wb_reads));
+    const uint32_t segs_page = tt::round_up(kWordBytes * kSegWords * max_k, kNocRowReadBytes);
+    const uint32_t gather_slots = std::max<uint32_t>(1, layout.max_remote);
+    const uint32_t gather_page = tt::round_up(kSlotBytes * gather_slots, kNocRowReadBytes);
+    const uint32_t inbox_page = tt::round_up(kSlotBytes * n_groups_total, kNocRowReadBytes);
+
+    Inventory inv(entries);
+    inv.add(std::max<uint32_t>(1, prefix_tiles), tile_bytes, in.dtype, {nchw_args::cb::X});
+    inv.add(kNchwOutputDepthBatches * kNchwStoreBatchTiles, tile_bytes, in.dtype, {nchw_args::cb::OUT});
+    inv.add(2 * partial_segments, fp32_tile, DataType::FLOAT32, {nchw_args::cb::PARTIALS});
+    inv.add(1, pivots_page, DataType::FLOAT32, {nchw_args::cb::PIVOTS});
+    inv.add(1, coefs_page, DataType::FLOAT32, {nchw_args::cb::COEFS});
+    inv.add(1, stage_page, DataType::FLOAT32, {nchw_args::cb::STAGE});
+    inv.add(1, segs_page, DataType::FLOAT32, {nchw_args::cb::SEGS});
+    inv.add(1, gather_page, DataType::FLOAT32, {nchw_args::cb::GATHER});
+    inv.add(1, kNocRowReadBytes, DataType::FLOAT32, {nchw_args::cb::RESULT});
+    if (!resident) {
+        inv.add(kNchwStreamRingBatches * kNchwLoadBatchTiles, tile_bytes, in.dtype, {nchw_args::cb::X_RING});
+    }
+    if (in.write_stats) {
+        inv.add(1, inbox_page, DataType::FLOAT32, {nchw_args::cb::STATS_INBOX});
+        inv.add(2 * g.stat_tiles, tile_bytes, in.dtype, {nchw_args::cb::STATS_TILES});
+    }
+    return inv.bytes();
+}
+
+// _plan's choice against `budget`: every core's tiles resident, else the largest prefix that fits beside the ring.
+NchwRegime nchw_regime(const NchwLayout& layout, const PlanInputs& in, uint32_t l1_budget_bytes) {
+    const uint32_t max_tiles = layout.max_tiles;
+    NchwRegime regime;
+    regime.resident = true;
+    regime.prefix_tiles = max_tiles;
+    regime.l1_bytes_per_core = nchw_inventory(layout, in, true, max_tiles, nullptr);
+    if (regime.l1_bytes_per_core > l1_budget_bytes) {
+        const uint32_t tile_bytes = tt::tt_metal::tile_size(in.dtype);
+        regime.resident = false;
+        const auto ring_bytes = static_cast<int64_t>(nchw_inventory(layout, in, false, 0, nullptr));
+        const int64_t spare = static_cast<int64_t>(l1_budget_bytes) - ring_bytes + static_cast<int64_t>(tile_bytes);
+        const int64_t fit = floor_div(spare, static_cast<int64_t>(tile_bytes));
+        regime.prefix_tiles = static_cast<uint32_t>(std::max<int64_t>(0, std::min<int64_t>(max_tiles - 1, fit)));
+        regime.l1_bytes_per_core = nchw_inventory(layout, in, false, regime.prefix_tiles, nullptr);
+    }
+    if (regime.l1_bytes_per_core > l1_budget_bytes) {
+        throw std::invalid_argument(fmt::format(
+            "aten_group_norm: the NCHW plan needs {} B of L1 per core (budget {})",
+            regime.l1_bytes_per_core,
+            l1_budget_bytes));
+    }
+    return regime;
+}
+
+// The plan of a regime (miss): the per-core records (_core_nocs included), the core sets and the CB inventory.
+NchwPlan compute_nchw(const NchwLayout& layout, const PlanInputs& in, const NchwRegime& regime) {
+    NchwPlan p;
+    static_cast<NchwGeometry&>(p) = layout.geometry;
+    const uint32_t gx = in.grid_x;
+    auto coord_of = [gx](uint32_t i) { return CoreCoord(i % gx, i / gx); };
+    const bool affine = in.has_weight || in.has_bias;
+    const uint32_t num_cores = layout.split.num_cores;
+    std::vector<CoreCoord> coords;
+    coords.reserve(num_cores);
+    p.cores.reserve(num_cores);
+    for (uint32_t i = 0; i < num_cores; ++i) {
+        const NchwSpan span = nchw_span(layout.split, i, layout.geometry, affine);
         NchwCore core;
         core.core = coord_of(i);
-        core.start = st;
-        core.count = n;
-        core.rank = rank;
-        core.root = coord_of(root);
-        if (g_last * tg >= st && (g_last + 1) * tg > e) {
-            const uint32_t last_core = core_of_tile(((g_last + 1) * tg) - 1);
-            for (uint32_t j = i + 1; j <= last_core; ++j) {
-                core.remote.push_back(coord_of(j));
-            }
+        core.start = span.start;
+        core.count = span.count;
+        core.rank = span.rank;
+        core.root = coord_of(span.root);
+        for (uint32_t j = i + 1; j <= span.last_remote; ++j) {
+            core.remote.push_back(coord_of(j));
         }
         const uint32_t x = core.core.x;
         const uint32_t y = core.core.y;
         core.read_noc = x % 2;
         core.write_noc = y < kNchwWriteNoc1TopRows ? 1 : 1 - core.read_noc;
-        const uint32_t group_segments = g_last - g_first + 1;
-        const uint32_t channel_segments = ((e - 1) / pt) - (st / pt) + 1;
-        const uint32_t wb_reads = (in.has_weight || in.has_bias) ? wb_row_reads(st, n, pt, p.channels) : 0;
-        max_tiles = std::max(max_tiles, n);
-        max_k = std::max(max_k, group_segments);
-        max_j = std::max(max_j, channel_segments);
-        max_wb = std::max(max_wb, wb_reads);
-        max_remote = std::max(max_remote, static_cast<uint32_t>(core.remote.size()));
         coords.push_back(core.core);
         p.cores.push_back(std::move(core));
     }
@@ -370,106 +480,9 @@ NchwPlan compute_nchw(const PlanInputs& in) {
         }
         set.ranges = merged_core_set(set_cores);
     }
-
-    const uint32_t tile_bytes = tt::tt_metal::tile_size(in.dtype);
-    const uint32_t fp32_tile = tt::tt_metal::tile_size(DataType::FLOAT32);
-    const uint32_t n_groups_total = p.n_samples * p.num_groups;
-    p.stat_tiles = tt::div_up(p.n_samples, kTile) * tt::div_up(p.num_groups, kTile);
-    p.max_group_segments = max_k;
-
-    auto inventory = [&](bool resident, uint32_t prefix_tiles) {
-        const uint32_t partial_segments = resident ? 2 : max_k;
-        std::vector<CbEntry> inv{
-            CbEntry{
-                .pages = std::max<uint32_t>(1, prefix_tiles),
-                .page_bytes = tile_bytes,
-                .dtype = in.dtype,
-                .indices = {nchw_args::cb::X}},
-            CbEntry{
-                .pages = kNchwOutputDepthBatches * kNchwStoreBatchTiles,
-                .page_bytes = tile_bytes,
-                .dtype = in.dtype,
-                .indices = {nchw_args::cb::OUT}},
-            CbEntry{
-                .pages = 2 * partial_segments,
-                .page_bytes = fp32_tile,
-                .dtype = DataType::FLOAT32,
-                .indices = {nchw_args::cb::PARTIALS}},
-            CbEntry{
-                .pages = 1,
-                .page_bytes = tt::round_up(kWordBytes * max_k, kNocRowReadBytes),
-                .dtype = DataType::FLOAT32,
-                .indices = {nchw_args::cb::PIVOTS}},
-            CbEntry{
-                .pages = 1,
-                .page_bytes = tt::round_up(kWordBytes * kNchwCoefWords * max_j, kNocRowReadBytes),
-                .dtype = DataType::FLOAT32,
-                .indices = {nchw_args::cb::COEFS}},
-            CbEntry{
-                .pages = 1,
-                .page_bytes = kNocRowReadBytes * (max_k + (2 * max_wb)),
-                .dtype = DataType::FLOAT32,
-                .indices = {nchw_args::cb::STAGE}},
-            CbEntry{
-                .pages = 1,
-                .page_bytes = tt::round_up(kWordBytes * kSegWords * max_k, kNocRowReadBytes),
-                .dtype = DataType::FLOAT32,
-                .indices = {nchw_args::cb::SEGS}},
-            CbEntry{
-                .pages = 1,
-                .page_bytes = tt::round_up(kSlotBytes * std::max<uint32_t>(1, max_remote), kNocRowReadBytes),
-                .dtype = DataType::FLOAT32,
-                .indices = {nchw_args::cb::GATHER}},
-            CbEntry{
-                .pages = 1,
-                .page_bytes = kNocRowReadBytes,
-                .dtype = DataType::FLOAT32,
-                .indices = {nchw_args::cb::RESULT}},
-        };
-        if (!resident) {
-            inv.push_back(CbEntry{
-                .pages = kNchwStreamRingBatches * kNchwLoadBatchTiles,
-                .page_bytes = tile_bytes,
-                .dtype = in.dtype,
-                .indices = {nchw_args::cb::X_RING}});
-        }
-        if (in.write_stats) {
-            inv.push_back(CbEntry{
-                .pages = 1,
-                .page_bytes = tt::round_up(kSlotBytes * n_groups_total, kNocRowReadBytes),
-                .dtype = DataType::FLOAT32,
-                .indices = {nchw_args::cb::STATS_INBOX}});
-            inv.push_back(CbEntry{
-                .pages = 2 * p.stat_tiles,
-                .page_bytes = tile_bytes,
-                .dtype = in.dtype,
-                .indices = {nchw_args::cb::STATS_TILES}});
-        }
-        return inv;
-    };
-
-    bool resident = true;
-    uint32_t prefix_tiles = max_tiles;
-    auto inv = inventory(true, prefix_tiles);
-    if (inventory_bytes(inv) > in.l1_budget_bytes) {
-        resident = false;
-        const int64_t spare = static_cast<int64_t>(in.l1_budget_bytes) -
-                              static_cast<int64_t>(inventory_bytes(inventory(false, 0))) +
-                              static_cast<int64_t>(tile_bytes);
-        const int64_t fit = floor_div(spare, static_cast<int64_t>(tile_bytes));
-        prefix_tiles = static_cast<uint32_t>(std::max<int64_t>(0, std::min<int64_t>(max_tiles - 1, fit)));
-        inv = inventory(false, prefix_tiles);
-    }
-    p.l1_bytes_per_core = inventory_bytes(inv);
-    if (p.l1_bytes_per_core > in.l1_budget_bytes) {
-        throw std::invalid_argument(fmt::format(
-            "aten_group_norm: the NCHW plan needs {} B of L1 per core (budget {})",
-            p.l1_bytes_per_core,
-            in.l1_budget_bytes));
-    }
-    p.resident = resident;
-    p.prefix_tiles = prefix_tiles;
-    p.cbs = std::move(inv);
+    p.resident = regime.resident;
+    p.prefix_tiles = regime.prefix_tiles;
+    p.l1_bytes_per_core = nchw_inventory(layout, in, regime.resident, regime.prefix_tiles, &p.cbs);
     return p;
 }
 
@@ -777,8 +790,7 @@ struct EngineDraft {
     uint32_t max_core_rows_tiles = 0;
 };
 
-bool fits(const EngineDraft& draft, const PlanInputs& in) { return draft.plan.l1_bytes_per_core <= in.l1_budget_bytes; }
-
+// _build_plan of one candidate. It does not read the budget: the selection judges its l1_bytes_per_core.
 EngineDraft build_engine(
     const PlanInputs& in, uint32_t col_chunks, bool use_banked, std::optional<uint32_t> two_pass_rows) {
     EngineDraft draft;
@@ -1159,81 +1171,163 @@ RowSplitKey row_split_of(const EnginePlan& p) {
     return key;
 }
 
-std::optional<EngineDraft> best_fitting(const PlanInputs& in, const std::vector<uint32_t>& chunk_counts) {
-    std::optional<EngineDraft> best;
+EngineDraft build_choice(const PlanInputs& in, const EngineChoice& choice) {
+    return build_engine(
+        in,
+        choice.col_chunks,
+        choice.banked,
+        choice.two_pass_rows != 0 ? std::optional<uint32_t>(choice.two_pass_rows) : std::nullopt);
+}
+
+// The integers _select_plan reads of one candidate. Kept per inputs, so a budget only compares numbers: a candidate
+// is built once per shape, whatever budgets the shape meets.
+struct EngineCandidate {
+    EngineChoice choice;
+    bool row_slots = false;
+    bool two_pass = false;
+    bool group_straddling = false;
+    bool same_row_split = false;  // its row split (the cores of tile column 0) is the base plan's
+    uint32_t l1_bytes_per_core = 0;
+    uint32_t num_cores = 0;
+    uint32_t cores_per_sample = 0;
+    uint32_t max_core_rows_tiles = 0;
+    uint32_t num_samples = 0;
+    uint32_t tail_valid_rows = 0;
+    uint32_t group_tiles = 0;
+    uint32_t group_period_tiles = 0;
+    uint32_t tensor_cols_tiles = 0;
+};
+
+// The candidates of one inputs, built as the selection first needs them.
+struct EngineCandidates {
+    std::map<EngineChoice, EngineCandidate> built;
+    RowSplitKey base_row_split;
+    // The rows per core of the two-pass split (0: none), known once a two-pass candidate is built: neither depends on
+    // the sub-block rows, so a later budget starts its walk there and builds no candidate above it.
+    std::optional<uint32_t> two_pass_core_rows;
+};
+
+const EngineCandidate& candidate_of(EngineCandidates& entry, const PlanInputs& in, const EngineChoice& choice) {
+    const auto it = entry.built.find(choice);
+    if (it != entry.built.end()) {
+        return it->second;
+    }
+    const EngineChoice base_choice{};
+    if (choice != base_choice && !entry.built.contains(base_choice)) {
+        candidate_of(entry, in, base_choice);  // the row split every other candidate is compared with
+    }
+    const EngineDraft draft = build_choice(in, choice);
+    const EnginePlan& p = draft.plan;
+    EngineCandidate candidate;
+    candidate.choice = choice;
+    candidate.row_slots = p.row_slots;
+    candidate.two_pass = p.two_pass;
+    candidate.group_straddling = p.group_straddling;
+    candidate.l1_bytes_per_core = p.l1_bytes_per_core;
+    candidate.num_cores = static_cast<uint32_t>(p.cores.size());
+    candidate.cores_per_sample = p.cores_per_sample;
+    candidate.max_core_rows_tiles = draft.max_core_rows_tiles;
+    candidate.num_samples = p.num_samples;
+    candidate.tail_valid_rows = p.tail_valid_rows;
+    candidate.group_tiles = p.group_tiles;
+    candidate.group_period_tiles = p.group_period_tiles;
+    candidate.tensor_cols_tiles = p.tensor_cols_tiles;
+    RowSplitKey row_split = row_split_of(p);
+    if (choice == base_choice) {
+        candidate.same_row_split = true;
+        entry.base_row_split = std::move(row_split);
+    } else {
+        candidate.same_row_split = row_split == entry.base_row_split;
+    }
+    if (choice.two_pass_rows != 0) {
+        entry.two_pass_core_rows = p.two_pass ? draft.max_core_rows_tiles : 0;
+    }
+    return entry.built.emplace(choice, candidate).first->second;
+}
+
+const EngineCandidate* best_fitting(
+    EngineCandidates& entry, const PlanInputs& in, const std::vector<uint32_t>& chunk_counts, uint32_t budget) {
+    const EngineCandidate* best = nullptr;
     for (const uint32_t col_chunks : chunk_counts) {
-        auto candidate = build_engine(in, col_chunks, false, std::nullopt);
-        if (fits(candidate, in) && (!best.has_value() || candidate.plan.cores.size() > best->plan.cores.size())) {
-            best = std::move(candidate);
+        const EngineCandidate& candidate = candidate_of(entry, in, EngineChoice{.col_chunks = col_chunks});
+        if (candidate.l1_bytes_per_core <= budget && (best == nullptr || candidate.num_cores > best->num_cores)) {
+            best = &candidate;
         }
     }
     return best;
 }
 
-std::optional<EngineDraft> two_pass_plan(const PlanInputs& in, const EngineDraft& plan) {
-    const auto& p = plan.plan;
-    if (p.tail_valid_rows != 0 || p.group_straddling || p.group_tiles != 1) {
-        return std::nullopt;
+const EngineCandidate* two_pass_plan(
+    EngineCandidates& entry, const PlanInputs& in, const EngineCandidate& plan, uint32_t budget) {
+    if (plan.tail_valid_rows != 0 || plan.group_straddling || plan.group_tiles != 1) {
+        return nullptr;
     }
     const int64_t row_bytes = static_cast<int64_t>(kEngineTwoPassRingChunks) * tt::tt_metal::tile_size(in.dtype);
-    int64_t rows = std::max<int64_t>(1, static_cast<int64_t>(in.l1_budget_bytes) / row_bytes);
-    std::optional<EngineDraft> best;
+    int64_t rows = std::max<int64_t>(1, static_cast<int64_t>(budget) / row_bytes);
+    if (entry.two_pass_core_rows.has_value()) {
+        // The walk below would build the candidate at `rows` only to learn this (no split, or rows clamped to it).
+        if (*entry.two_pass_core_rows == 0) {
+            return nullptr;
+        }
+        rows = std::min<int64_t>(rows, *entry.two_pass_core_rows);
+    }
+    const EngineCandidate* best = nullptr;
     while (rows >= 1) {
-        auto candidate = build_engine(in, 1, false, static_cast<uint32_t>(rows));
-        if (!candidate.plan.two_pass) {
-            return std::nullopt;
+        const EngineCandidate& candidate =
+            candidate_of(entry, in, EngineChoice{.two_pass_rows = static_cast<uint32_t>(rows)});
+        if (!candidate.two_pass) {
+            return nullptr;
         }
         if (rows > candidate.max_core_rows_tiles) {
             rows = candidate.max_core_rows_tiles;
             continue;
         }
-        if (fits(candidate, in)) {
-            best = std::move(candidate);
+        if (candidate.l1_bytes_per_core <= budget) {
+            best = &candidate;
             break;
         }
-        const int64_t over =
-            static_cast<int64_t>(candidate.plan.l1_bytes_per_core) - static_cast<int64_t>(in.l1_budget_bytes);
+        const int64_t over = static_cast<int64_t>(candidate.l1_bytes_per_core) - static_cast<int64_t>(budget);
         rows -= std::max<int64_t>(1, (over + row_bytes - 1) / row_bytes);
     }
-    if (!best.has_value()) {
-        return std::nullopt;
+    if (best == nullptr) {
+        return nullptr;
     }
     const auto core_rows = static_cast<int64_t>(best->max_core_rows_tiles);
     const int64_t pieces = (core_rows + rows - 1) / rows;
     const int64_t even = (core_rows + pieces - 1) / pieces;
     if (even != rows) {
-        auto candidate = build_engine(in, 1, false, static_cast<uint32_t>(even));
-        if (fits(candidate, in)) {
-            best = std::move(candidate);
+        const EngineCandidate& candidate =
+            candidate_of(entry, in, EngineChoice{.two_pass_rows = static_cast<uint32_t>(even)});
+        if (candidate.l1_bytes_per_core <= budget) {
+            best = &candidate;
         }
     }
     return best;
 }
 
-EngineDraft select_engine_draft(const PlanInputs& in) {
-    auto plan = build_engine(in, 1, false, std::nullopt);
-    const auto& p = plan.plan;
-    const uint32_t unit = p.group_straddling ? p.group_period_tiles : p.group_tiles;
-    const uint32_t units = p.tensor_cols_tiles / unit;
+// _select_plan against `budget`, over the candidates' integers. Returns the base plan when nothing fits.
+const EngineCandidate& select_candidate(EngineCandidates& entry, const PlanInputs& in, uint32_t budget) {
+    const EngineCandidate& plan = candidate_of(entry, in, EngineChoice{});
+    const auto fits = [budget](const EngineCandidate& candidate) { return candidate.l1_bytes_per_core <= budget; };
+    const uint32_t unit = plan.group_straddling ? plan.group_period_tiles : plan.group_tiles;
+    const uint32_t units = plan.tensor_cols_tiles / unit;
     const uint32_t num_cores = in.grid_x * in.grid_y;
     const uint32_t limit = std::min(units, num_cores);
     // _banked_plan
-    if (fits(plan, in) && p.num_samples == 1 && p.tail_valid_rows == 0 && !p.group_straddling && p.group_tiles == 1 &&
-        !in.banked_columns.empty() && p.cores_per_sample >= in.grid_y) {
-        auto candidate = build_engine(in, 1, true, std::nullopt);
-        if (candidate.plan.row_slots && fits(candidate, in)) {
+    if (fits(plan) && plan.num_samples == 1 && plan.tail_valid_rows == 0 && !plan.group_straddling &&
+        plan.group_tiles == 1 && !in.banked_columns.empty() && plan.cores_per_sample >= in.grid_y) {
+        const EngineCandidate& candidate = candidate_of(entry, in, EngineChoice{.banked = true});
+        if (candidate.row_slots && fits(candidate)) {
             return candidate;
         }
     }
-    if (fits(plan, in)) {
-        const auto reference = row_split_of(p);
-        const auto participating = static_cast<uint32_t>(p.cores.size());
-        for (uint32_t col_chunks = std::min(limit, num_cores / participating); col_chunks > 1; --col_chunks) {
+    if (fits(plan)) {
+        for (uint32_t col_chunks = std::min(limit, num_cores / plan.num_cores); col_chunks > 1; --col_chunks) {
             if (units % col_chunks != 0) {
                 continue;
             }
-            auto candidate = build_engine(in, col_chunks, false, std::nullopt);
-            if (fits(candidate, in) && row_split_of(candidate.plan) == reference) {
+            const EngineCandidate& candidate = candidate_of(entry, in, EngineChoice{.col_chunks = col_chunks});
+            if (fits(candidate) && candidate.same_row_split) {
                 return candidate;
             }
         }
@@ -1245,22 +1339,46 @@ EngineDraft select_engine_draft(const PlanInputs& in) {
             counts.push_back(n);
         }
     }
-    auto best = best_fitting(in, counts);
-    if (!best.has_value() && p.group_straddling) {
-        const uint32_t period = p.group_period_tiles;
-        const uint32_t cols = p.tensor_cols_tiles;
+    const EngineCandidate* best = best_fitting(entry, in, counts, budget);
+    if (best == nullptr && plan.group_straddling) {
+        const uint32_t period = plan.group_period_tiles;
+        const uint32_t cols = plan.tensor_cols_tiles;
         std::vector<uint32_t> spread_counts;
         for (uint32_t n = 2; n <= std::min(cols, num_cores); ++n) {
             if (cols % n == 0 && period % (cols / n) == 0 && cols / n < period) {
                 spread_counts.push_back(n);
             }
         }
-        best = best_fitting(in, spread_counts);
+        best = best_fitting(entry, in, spread_counts, budget);
     }
-    if (!best.has_value()) {
-        best = two_pass_plan(in, plan);
+    if (best == nullptr) {
+        best = two_pass_plan(entry, in, plan, budget);
     }
-    return best.has_value() ? std::move(*best) : std::move(plan);
+    return best != nullptr ? *best : plan;
+}
+
+// The selected candidate's regime against `budget`; not judged against it (the pressured retry compares itself).
+EngineRegime select_engine_regime(const PlanInputs& in, uint32_t budget) {
+    static std::mutex mutex;
+    static std::map<PlanInputs, EngineCandidates> memo;
+    const std::lock_guard<std::mutex> lock(mutex);
+    EngineCandidates& entry = memo.try_emplace(in).first->second;
+    const EngineCandidate& selected = select_candidate(entry, in, budget);
+    return EngineRegime{.choice = selected.choice, .l1_bytes_per_core = selected.l1_bytes_per_core};
+}
+
+// The selected regime, refused (ValueError) when it does not fit `budget` (_check_regime).
+EngineRegime engine_regime(const PlanInputs& in, uint32_t budget) {
+    const EngineRegime regime = select_engine_regime(in, budget);
+    if (regime.l1_bytes_per_core > budget) {
+        throw std::invalid_argument(fmt::format(
+            "gen_group_norm: this shape needs more L1 per core than the op may use ({} B against a budget of {} B: no "
+            "channel chunking holds, and streamed_two_pass holds only for groups inside a tile column, whole tile "
+            "rows and a core per sample and tile column)",
+            regime.l1_bytes_per_core,
+            budget));
+    }
+    return regime;
 }
 
 // The participating set, the root / worker variants and the multicast order of the chosen plan.
@@ -1361,20 +1479,6 @@ void finalize_engine(EnginePlan& p) {
     throw std::invalid_argument("gen_group_norm: the combine groups are not consecutive runs of the core grid");
 }
 
-// The selected engine plan of these inputs, finalized; memoized. Does not judge it against the budget.
-const EnginePlan& select_engine(const PlanInputs& in) {
-    static std::mutex mutex;
-    static std::map<PlanInputs, EnginePlan> memo;
-    const std::lock_guard<std::mutex> lock(mutex);
-    auto it = memo.find(in);
-    if (it != memo.end()) {
-        return it->second;
-    }
-    auto draft = select_engine_draft(in);
-    finalize_engine(draft.plan);
-    return memo.emplace(in, std::move(draft.plan)).first->second;
-}
-
 // _banked_columns: the grid column of each DRAM bank's cores, empty when the device offers none.
 std::vector<uint32_t> compute_banked_columns(tt::tt_metal::IDevice* device, uint32_t grid_x, uint32_t num_banks) {
     std::vector<CoreCoord> workers;
@@ -1443,9 +1547,10 @@ uint32_t quantised_free_budget(uint32_t free_bytes) {
     return over / kL1BudgetQuantumBytes * kL1BudgetQuantumBytes;
 }
 
-PlanInputs plan_inputs(const AtenGroupNormParams& attrs, const AtenGroupNormInputs& tensor_args) {
+PlanCall plan_call(const AtenGroupNormParams& attrs, const AtenGroupNormInputs& tensor_args) {
     const Tensor& input = tensor_args.input;
-    PlanInputs in;
+    PlanCall call;
+    PlanInputs& in = call.inputs;
     in.path = select_path(attrs, input);
     const auto& shape = input.logical_shape();
     for (uint32_t i = 0; i < shape.rank(); ++i) {
@@ -1463,96 +1568,99 @@ PlanInputs plan_inputs(const AtenGroupNormParams& attrs, const AtenGroupNormInpu
 
     switch (in.path) {
         case ProgramPath::NCHW: {
-            in.l1_budget_bytes = quantised_free_budget(l1_free_bytes(device));
+            call.regime = nchw_regime(nchw_layout(in), in, quantised_free_budget(l1_free_bytes(device)));
             break;
         }
         case ProgramPath::LANES: {
-            in.l1_budget_bytes = kEngineL1BudgetBytes;
-            const LanesPlan& first = solve_lanes(in);  // refuses what the 1 MiB plan does not hold
+            // Refuses what the 1 MiB plan does not hold; under L1 pressure, chosen again against the free L1.
+            LanesRegime regime = lanes_regime(in, kEngineL1BudgetBytes);
             const uint32_t free_bytes = l1_free_bytes(device);
-            if (first.l1_bytes_per_core > free_bytes) {
-                in.l1_budget_bytes = quantised_free_budget(free_bytes);
+            if (regime.l1_bytes_per_core > free_bytes) {
+                regime = lanes_regime(in, quantised_free_budget(free_bytes));
             }
+            call.regime = regime;
             break;
         }
         case ProgramPath::ENGINE: {
             in.banked_columns = banked_columns_of(device, in.grid_x, tt::div_up(in.shape[3], kTile));
-            in.l1_budget_bytes = kEngineL1BudgetBytes;
-            const EnginePlan& first = solve_engine(in);  // _check_regime
+            EngineRegime regime = engine_regime(in, kEngineL1BudgetBytes);  // _check_regime
             const uint32_t free_bytes = l1_free_bytes(device);
-            if (first.l1_bytes_per_core > free_bytes) {
-                PlanInputs pressured = in;
-                pressured.l1_budget_bytes = quantised_free_budget(free_bytes);
-                if (select_engine(pressured).l1_bytes_per_core <= pressured.l1_budget_bytes) {
-                    in = std::move(pressured);
+            if (regime.l1_bytes_per_core > free_bytes) {
+                const uint32_t pressured_budget = quantised_free_budget(free_bytes);
+                const EngineRegime pressured = select_engine_regime(in, pressured_budget);
+                if (pressured.l1_bytes_per_core <= pressured_budget) {
+                    regime = pressured;
                 }
             }
+            call.regime = regime;
             break;
         }
     }
-    return in;
+    return call;
 }
 
-const LanesPlan& solve_lanes(const PlanInputs& inputs) {
+const LanesPlan& solve_lanes(const PlanCall& call) {
+    using Key = std::pair<PlanInputs, LanesRegime>;
     static std::mutex mutex;
-    static std::map<PlanInputs, LanesPlan> memo;
+    static std::map<Key, LanesPlan> memo;
+    Key key{call.inputs, std::get<LanesRegime>(call.regime)};
     const std::lock_guard<std::mutex> lock(mutex);
-    auto it = memo.find(inputs);
+    auto it = memo.find(key);
     if (it == memo.end()) {
-        it = memo.emplace(inputs, compute_lanes(inputs)).first;
+        LanesPlan plan = compute_lanes(key.first, key.second);
+        it = memo.emplace(std::move(key), std::move(plan)).first;
     }
     return it->second;
 }
 
-const NchwPlan& solve_nchw(const PlanInputs& inputs) {
+const NchwPlan& solve_nchw(const PlanCall& call) {
+    using Key = std::pair<PlanInputs, NchwRegime>;
     static std::mutex mutex;
-    static std::map<PlanInputs, NchwPlan> memo;
+    static std::map<Key, NchwPlan> memo;
+    const NchwLayout& layout = nchw_layout(call.inputs);
+    Key key{call.inputs, std::get<NchwRegime>(call.regime)};
     const std::lock_guard<std::mutex> lock(mutex);
-    auto it = memo.find(inputs);
+    auto it = memo.find(key);
     if (it == memo.end()) {
-        it = memo.emplace(inputs, compute_nchw(inputs)).first;
+        NchwPlan plan = compute_nchw(layout, key.first, key.second);
+        it = memo.emplace(std::move(key), std::move(plan)).first;
     }
     return it->second;
 }
 
-const EnginePlan& solve_engine(const PlanInputs& inputs) {
-    const EnginePlan& plan = select_engine(inputs);
-    if (plan.l1_bytes_per_core > inputs.l1_budget_bytes) {
-        throw std::invalid_argument(fmt::format(
-            "gen_group_norm: this shape needs more L1 per core than the op may use ({} B against a budget of {} B: no "
-            "channel chunking holds, and streamed_two_pass holds only for groups inside a tile column, whole tile "
-            "rows and a core per sample and tile column)",
-            plan.l1_bytes_per_core,
-            inputs.l1_budget_bytes));
+const EnginePlan& solve_engine(const PlanCall& call) {
+    using Key = std::pair<PlanInputs, EngineChoice>;
+    static std::mutex mutex;
+    static std::map<Key, EnginePlan> memo;
+    Key key{call.inputs, std::get<EngineRegime>(call.regime).choice};
+    const std::lock_guard<std::mutex> lock(mutex);
+    auto it = memo.find(key);
+    if (it == memo.end()) {
+        EngineDraft draft = build_choice(key.first, key.second);
+        finalize_engine(draft.plan);
+        it = memo.emplace(std::move(key), std::move(draft.plan)).first;
     }
-    return plan;
+    return it->second;
 }
 
-std::vector<uint32_t> plan_hash_fields(const PlanInputs& inputs) {
-    switch (inputs.path) {
+std::vector<uint32_t> plan_hash_fields(const PlanCall& call) {
+    switch (call.inputs.path) {
         case ProgramPath::LANES: {
-            const auto& p = solve_lanes(inputs);
-            return {0u, p.streamed ? 1u : 0u, p.x_pages, p.l1_bytes_per_core};
+            const auto& regime = std::get<LanesRegime>(call.regime);
+            return {0u, regime.streamed ? 1u : 0u, regime.x_pages, regime.l1_bytes_per_core};
         }
         case ProgramPath::NCHW: {
-            const auto& p = solve_nchw(inputs);
-            return {1u, p.resident ? 1u : 0u, p.prefix_tiles, p.l1_bytes_per_core};
+            const auto& regime = std::get<NchwRegime>(call.regime);
+            return {1u, regime.resident ? 1u : 0u, regime.prefix_tiles, regime.l1_bytes_per_core};
         }
         case ProgramPath::ENGINE: {
-            const auto& p = solve_engine(inputs);
+            const auto& regime = std::get<EngineRegime>(call.regime);
             return {
                 2u,
-                p.two_pass ? 1u : 0u,
-                p.row_slots ? 1u : 0u,
-                p.col_chunks,
-                p.cores_per_sample,
-                p.block_rows_tiles,
-                p.block_width_tiles,
-                p.sub_block_tiles,
-                p.slots_nominal,
-                p.stream_cols,
-                p.l1_bytes_per_core,
-                static_cast<uint32_t>(p.cores.size())};
+                regime.choice.col_chunks,
+                regime.choice.banked ? 1u : 0u,
+                regime.choice.two_pass_rows,
+                regime.l1_bytes_per_core};
         }
     }
     return {};

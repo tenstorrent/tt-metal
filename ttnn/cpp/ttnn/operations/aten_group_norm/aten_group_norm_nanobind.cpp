@@ -89,7 +89,13 @@ int64_t int_argument(nb::handle value, const char* name) {
     if (!is_int(value)) {
         throw std::invalid_argument(fmt::format("aten_group_norm: {} must be an int, got {}", name, repr_of(value)));
     }
-    return nb::cast<int64_t>(value);
+    // An int beyond int64 matches no shape, group count or sign check the Python makes: it refuses it with a
+    // ValueError.
+    int64_t result = 0;
+    if (!nb::try_cast<int64_t>(value, result)) {
+        throw std::invalid_argument(fmt::format("aten_group_norm: {}={} is out of range", name, repr_of(value)));
+    }
+    return result;
 }
 
 // weight / bias: None, or a ttnn.Tensor (whether it is allocated on x's device is the C++ entry's check).
