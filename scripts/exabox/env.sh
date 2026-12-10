@@ -31,4 +31,8 @@ export EVAL_RUNS_DIR="${EVAL_RUNS_DIR:-$XRUN_DATA/evalruns}"   # pass as: run_ev
 # interpreter there, and /home is local to each machine, so a reserved node without that path cannot run the venv.
 export UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-$XRUN_DATA/uv/python}"
 export UV_PYTHON_BIN_DIR="${UV_PYTHON_BIN_DIR:-$XRUN_DATA/uv/bin}"  # else `uv python install` trips on ~/.local/bin
+# An eval run clones its branch from GitHub, which the login node can reach at tens of KB/s: borrow the objects of the
+# repository this checkout belongs to (it holds the pushed branch), so only refs and what it lacks are downloaded.
+# EVAL_CLONE_REFERENCE= (empty) clones from the network alone.
+export EVAL_CLONE_REFERENCE="${EVAL_CLONE_REFERENCE-$(git -C "$XRUN_REPO" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)}"
 mkdir -p "$XRUN_LOGS" "$(dirname "$EVAL_SQLITE_PATH")" "$EVAL_RUNS_DIR" 2>/dev/null || true

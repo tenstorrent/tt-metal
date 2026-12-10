@@ -24,6 +24,7 @@ Slurm client installed never routes its builds and tests anywhere.
 |---|---|---|
 | `XRUN_DATA` | `/data/$USER` | per-user dir on the shared filesystem: `logs/`, `tmp/`, `.ccache/`, `evaldb/`, `evalruns/`, `buildhome/` |
 | `XRUN_REPO` | the checkout these scripts live in (always; `XRUN_REPO_OVERRIDE=<path>` picks another) | repo to build and run in; must be on the shared filesystem. An inherited value is ignored, so an eval clone builds and tests itself |
+| `EVAL_CLONE_REFERENCE` | the git directory of the repository this checkout belongs to | a run's clone borrows its objects (`git clone --reference`, one branch + `origin/main`; submodules too), so a slow GitHub link only carries refs; empty = network only |
 | `NODE_JOB` | found by `on-node` | the reservation job to run steps in |
 | `XRUN_RESERVATION_NAME` | unset | find the reservation by job name instead (when you hold several jobs); also used when `NODE_JOB` has ended (without it, an ended `NODE_JOB` is an error) |
 | `XRUN_RESERVATION_WAIT` | 900 | seconds `on-node` waits for a queued follow-on job named `XRUN_RESERVATION_NAME` to start |
