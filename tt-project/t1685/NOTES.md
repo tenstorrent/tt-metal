@@ -56,3 +56,41 @@ Found since the design above:
   S(0) a1183, S(10) a311, S(6) a315, S(2) a1216, S(7) a1321, S(7) a1472, S(7) a1508; the rest as task 1496.
 Next step: write t1496_prof.hpp copy, patch1685.py, setup1685.sh, run1685.sh, chain1685.sh, blx04-submit.sh;
 CPU fit proof; lint; launch J1 (warm-ups: marked, unmarked, pack) detached; hand off `waiting`.
+
+## State at 23:40 EST 12-09: chain t1685w launched (0 of 2 jobs submitted yet)
+- Scripts committed a120b4a08ef8 (fasth3-opt): t1496_prof.hpp (marks only when SDPA_MIN_BLOCKED_PACK_TILES >= 4096),
+  patch1685.py, setup1685.py (tree copy reads T1685_PACK_TILES; real site models/tt_dit/models/transformers/minimax_h3/
+  attention_minimax_h3.py, all sites patched), cc1685.py, run1685.sh, chain1685.sh, blx04-submit.sh.
+- Data folder /home/smarton/fasth3/data/t1685 (ledger #8824, expires 3 d): root, src, tree-a918af9bf47e, jit_prof (empty), out, cc.
+- CPU fit proof (limit 70,688 B): value 4098 program 66,216 B room 4,472 B (marks in all 5 kernels); 2: 61,544 B;
+  64: 61,520 B; 8: 61,592 B. No mark dropped, no text mismatch. `run1685.sh check` rc 0.
+- Chain: `ttp detach t1685w ... chain1685.sh t1685w warm` (pid 164479, 23:37 EST). Job 1 = phwu phwm phwp (stop after
+  forward 1; unmarked first, it pays the whole cold compile), job 2 = ph2m ph2u ph2p (6 forwards each; ph2q = pack 8 if
+  job 1's pack-64 block started and failed). Chain stops if job 1's m or u block fails.
+- 23:38 EST: first submit refused by the lint: "a broker update is pending there and installs only while no job runs
+  or waits: FastH3 submits wait 180 s more, then one goes through". The chain retries every 60 s. No workaround.
+- Markers: /home/smarton/fasth3/data/t1685/out/<label>/block.<job>.rc (0 = passed), .started. Chain log
+  tt-project/t1685/t1685w.log, job ids t1685w.ran, end code t1685w.done.
+
+## Next run (exact steps)
+1. `tail -20 tt-project/t1685/t1685w.log; cat tt-project/t1685/t1685w.ran tt-project/t1685/t1685w.done`.
+2. Proof per arm: T1496A..D rows only in ph2m's zone CSV; rows 73,728 in the clip record (text plan mos-n243-f6-t-s44
+   with T1474_LADDER=fit512; not computed beforehand).
+3. Write reduce1685.py from tt-project/t1496/reduce1496.py (subagent): slot names of the Design section above,
+   unmarked op from ph2u's ops CSV, marks overhead = op(ph2m) - op(ph2u), idle by core group (46 cores with 4 units
+   against 64 with 5 a chip), pack arm op beside ph2u. Median over forwards 2-6.
+4. Measured column in section 1 of /home/smarton/fasth3/private/flash-cuts/ATTN-CUTS-1683.txt (job id, blx04, date);
+   `ttp note "ROWS ..."`; decision for M4 (slot 7), X3 (slots 10 + 2 against 6), K1 (slots 1 + 3): ms a forward,
+   x 6 = s a clip, build size, over or under 50 ms. ab-check with fasth3-reconcile bucket (max pass against 137.3 ms
+   of tasks 1643/1652; rescale against 25 ms of task 1511). gap line (14.06 s against 8.0 s), reconcile line.
+5. Coordinator update item 1 (follow-up 18074), not done yet: FLASH-BEYOND.txt rows near lines 171 and 305 (the
+   pack-thread fold ended by RULE-1673.md; the unpack variant is untimed) + one line on the unpack variant from
+   `git show ttp/t1673-flash-exact-row-max-without-a-pass-of-it:...` and the measured max-pass bucket; same line in
+   the hand-off as a proposal.
+6. `ttp obligation receipt o569`, `tp-commit --check`, result.json with cells marks-73728, unmarked-arm,
+   pack-block-arm, decision, `message` (the deliverable), no_push, the ledger line of entry 7072 (in this file above).
+- If job 1's marked block failed or hung (the sync marks inside reduce_c_row_group, lines 311 and 315): drop those
+  two edits, put the lead-in mark after line 1199 `configure_single_tile_pack(cur.max);`, rerun patch1685.py and
+  cc1685.py, and use the one job left as `ph2m ph2u` (marked pays an SDPA-only cold compile).
+- If blx04 has not taken job 1 by about 00:40 EST 12-10: stop the chain by its pid, use f201 through
+  tt-project/t1597/submit1597.sh (160 W limit; say the box differs from task 1501's).
