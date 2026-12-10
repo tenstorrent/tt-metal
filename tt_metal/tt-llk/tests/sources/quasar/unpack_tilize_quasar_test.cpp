@@ -112,7 +112,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // Quasar fused tilize emits one SrcA dvalid per tile: FULL_CT_DIM per row, in
         // `_llk_unpack_tilize_` runs of BLOCK_CT_DIM, and BLOCK_RT_DIM rows per outer loop. With
         // is_fp32_dest_acc_en it also pulses SrcB because FP32 datacopy uses ELWADD.
-        const std::uint32_t src_handshake_iters = LOOP_FACTOR * BLOCK_RT_DIM * FULL_CT_DIM;
+        constexpr std::uint32_t src_handshake_iters = LOOP_FACTOR * BLOCK_RT_DIM * FULL_CT_DIM;
 
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
