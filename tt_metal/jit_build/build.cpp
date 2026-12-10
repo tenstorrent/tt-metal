@@ -601,15 +601,16 @@ void JitBuildEnv::init(
         TT_FATAL(!cxx_headers.empty(), "SFPI qsr64-lp64 C++ headers are missing from {}", sysroot.string());
         const fs::path libgcc = sfpi_compiler_root / "lib/gcc/riscv-tt-elf" / cxx_headers.filename() / "qsr64-lp64";
 
-        std::string clang_common =
-            "--target=riscv64-unknown-elf -mabi=lp64 -std=c++20 -flto "
-            "-ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math "
-            "-fno-exceptions -fno-rtti -fno-use-cxa-atexit ";
+        std::string clang_common = "--target=riscv64-unknown-elf -mabi=lp64 -flto ";
         if (rtoptions.get_riscv_debug_info_enabled()) {
             clang_common += "-g ";
         }
         this->quasar_dm_clang_cflags_ =
             clang_common +
+            "-std=c++20 -ffast-math -fno-finite-math-only -fsigned-zeros -fno-associative-math "
+            "-fno-exceptions -fno-rtti -fno-use-cxa-atexit "
+            // Quasar's XIP loader cannot rebase an absolute jump table in a kernel's data segment.
+            "-fno-jump-tables " +
             fmt::format(
                 "--sysroot={} -nostdinc++ -isystem {} -isystem {} -isystem {} "
                 "-ffreestanding -fno-extern-tls-init -fno-unwind-tables -fno-asynchronous-unwind-tables "
