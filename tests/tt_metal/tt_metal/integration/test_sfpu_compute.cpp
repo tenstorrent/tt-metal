@@ -8,8 +8,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <tt-metalium/mesh/legacy/device.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <algorithm>
 #include <cmath>
 #include <functional>
@@ -23,13 +21,12 @@
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include "command_queue_fixture.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "hostdevcommon/kernel_structs.h"
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt_stl/span.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
 #include "tt_metal/test_utils/comparison.hpp"
@@ -135,7 +132,27 @@ struct SfpuConfig {
     bool approx_mode = true;
 };
 
-// Build SFPU defines for eltwise_sfpu.cpp.
+// Wormhole/Blackhole pick the processor/noc through config_1xx; Quasar ignores it and runs the DFBs with explicit
+// sync (the kernels do their own reserve/push/wait/pop).
+DataMovementHardwareConfig make_dm_config(tt::ARCH arch, DataMovementProcessor processor, NOC noc) {
+    if (arch == tt::ARCH::QUASAR) {
+        return DataMovementHardwareConfig{
+            .config_2xx =
+                DataMovementHardwareConfig::DataMovement2XXConfig{
+                    .disable_dfb_implicit_sync_for_all = true,
+                },
+        };
+    }
+    return DataMovementHardwareConfig{
+        .config_1xx =
+            DataMovementHardwareConfig::DataMovement1XXConfig{
+                .processor = processor,
+                .noc = noc,
+            },
+    };
+}
+
+// Build SFPU defines for eltwise_sfpu_2_0.cpp.
 std::map<std::string, std::string> build_sfpu_defines(const SfpuConfig& test_config) {
     std::map<std::string, std::string> sfpu_defines = sfpu_util::sfpu_op_to_op_name.at(test_config.sfpu_op);
     sfpu_defines["SFPU_OP_EXP_INCLUDE"] = "1";
@@ -150,7 +167,7 @@ std::map<std::string, std::string> build_sfpu_defines(const SfpuConfig& test_con
     return sfpu_defines;
 }
 
-/// @brief Does Dram --> Reader --> CB --> Sfpu Compute --> CB --> Writer --> Dram.
+/// @brief Does Dram --> Reader --> DFB --> Sfpu Compute --> DFB --> Writer --> Dram.
 bool run_sfpu_all_same_buffer(distributed::MeshCommandQueue& cq, const SfpuConfig& test_config) {
     auto* mesh_device = cq.device();
     const size_t byte_size = test_config.num_tiles * test_config.tile_byte_size;
@@ -183,66 +200,103 @@ bool run_sfpu_all_same_buffer(distributed::MeshCommandQueue& cq, const SfpuConfi
     });
     std::vector<uint32_t> packed_golden = pack_vector<uint32_t, bfloat16>(golden);
 
-    tt_metal::Program program = tt_metal::CreateProgram(*cq.device());
     distributed::MeshWorkload mesh_workload;
 
     const std::map<std::string, std::string> sfpu_defines = build_sfpu_defines(test_config);
-    const vector<uint32_t> compute_kernel_args = {
-        static_cast<uint32_t>(test_config.num_tiles),
-        1u,
-    };
-
-    // Single-tile streaming CBs: one page per reserve/push, matching reader_unary/writer_unary.
-    for (const CoreRange& core_range : test_config.cores.ranges()) {
-        tt_metal::CircularBufferConfig l1_input_cb_config =
-            tt_metal::CircularBufferConfig(tile_byte_size, {{tt::CBIndex::c_0, test_config.l1_input_data_format}})
-                .set_page_size(tt::CBIndex::c_0, tile_byte_size);
-        tt_metal::CreateCircularBuffer(program, core_range, l1_input_cb_config);
-
-        tt_metal::CircularBufferConfig l1_output_cb_config =
-            tt_metal::CircularBufferConfig(tile_byte_size, {{tt::CBIndex::c_16, test_config.l1_output_data_format}})
-                .set_page_size(tt::CBIndex::c_16, tile_byte_size);
-        tt_metal::CreateCircularBuffer(program, core_range, l1_output_cb_config);
+    KernelSpec::CompilerOptions::Defines compute_defines;
+    for (const auto& [name, value] : sfpu_defines) {
+        compute_defines.emplace(name, value);
     }
 
-    auto reader_kernel = tt_metal::CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_unary.cpp",
-        test_config.cores,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_1, .noc = tt_metal::NOC::RISCV_1_default});
+    const tt::ARCH arch = mesh_device->arch();
+    const DFBSpecName IN_DFB{"in_dfb"};
+    const DFBSpecName OUT_DFB{"out_dfb"};
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
 
-    auto writer_kernel = tt_metal::CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary.cpp",
-        test_config.cores,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default});
-
-    tt_metal::CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/compute/eltwise_sfpu.cpp",
-        test_config.cores,
-        tt_metal::ComputeConfig{
-            .math_approx_mode = test_config.approx_mode, .compile_args = compute_kernel_args, .defines = sfpu_defines});
-
-    const vector<uint32_t> reader_rt_args = {
-        input_dev_buffer->address(),
-        0u,
-        static_cast<uint32_t>(test_config.num_tiles),
+    // Single-tile streaming DFBs: one entry per reserve/push, matching reader_unary_2_0/writer_unary_2_0.
+    DataflowBufferSpec in_dfb_spec{
+        .unique_id = IN_DFB,
+        .entry_size = static_cast<uint32_t>(tile_byte_size),
+        .num_entries = 1,
+        .data_format_metadata = test_config.l1_input_data_format,
     };
-    const vector<uint32_t> writer_rt_args = {
-        output_dev_buffer->address(),
-        0u,
-        static_cast<uint32_t>(test_config.num_tiles),
+    DataflowBufferSpec out_dfb_spec{
+        .unique_id = OUT_DFB,
+        .entry_size = static_cast<uint32_t>(tile_byte_size),
+        .num_entries = 1,
+        .data_format_metadata = test_config.l1_output_data_format,
     };
 
+    KernelSpec reader_spec{
+        .unique_id = READER,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_unary_2_0.cpp",
+        .num_threads = 1,
+        .dfb_bindings = {ProducerOf(IN_DFB, "out")},
+        .runtime_arg_schema = {.runtime_arg_names = {"src_addr", "bank_id", "num_tiles"}},
+        .hw_config = make_dm_config(arch, DataMovementProcessor::RISCV_1, NOC::RISCV_1_default),
+    };
+
+    KernelSpec writer_spec{
+        .unique_id = WRITER,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary_2_0.cpp",
+        .num_threads = 1,
+        .dfb_bindings = {ConsumerOf(OUT_DFB, "in")},
+        .runtime_arg_schema = {.runtime_arg_names = {"dst_addr", "bank_id", "num_tiles"}},
+        .hw_config = make_dm_config(arch, DataMovementProcessor::RISCV_0, NOC::RISCV_0_default),
+    };
+
+    KernelSpec compute_spec{
+        .unique_id = COMPUTE,
+        .source = "tests/tt_metal/tt_metal/test_kernels/compute/eltwise_sfpu_2_0.cpp",
+        .num_threads = 1,
+        .compiler_options = {.defines = compute_defines},
+        .dfb_bindings = {ConsumerOf(IN_DFB, "in"), ProducerOf(OUT_DFB, "out")},
+        .compile_time_args =
+            {{"per_core_block_cnt", static_cast<uint32_t>(test_config.num_tiles)}, {"per_core_block_size", 1u}},
+        .hw_config =
+            ComputeHardwareConfig{
+                .sfpu_precision_mode = test_config.approx_mode ? Precision::Approximate : Precision::Precise,
+            },
+    };
+
+    WorkUnitSpec wu{
+        .name = "main",
+        .kernels = {READER, WRITER, COMPUTE},
+        .target_nodes = test_config.cores,
+    };
+
+    ProgramSpec spec{
+        .name = "sfpu_compute",
+        .kernels = {reader_spec, writer_spec, compute_spec},
+        .dataflow_buffers = {in_dfb_spec, out_dfb_spec},
+        .work_units = {wu},
+    };
+    Program program(*mesh_device, spec);
+
+    // Every core reads the same input buffer and writes the same output buffer.
+    ProgramRunArgs::KernelRunArgs reader_run_args{.kernel = READER};
+    ProgramRunArgs::KernelRunArgs writer_run_args{.kernel = WRITER};
     for (const CoreRange& core_range : test_config.cores.ranges()) {
         for (const CoreCoord& core_coord : core_range) {
-            SetRuntimeArgs(program, reader_kernel, core_coord, reader_rt_args);
-            SetRuntimeArgs(program, writer_kernel, core_coord, writer_rt_args);
+            AddRuntimeArgsForNode(
+                reader_run_args.runtime_arg_values,
+                core_coord,
+                {{"src_addr", static_cast<uint32_t>(input_dev_buffer->address())},
+                 {"bank_id", 0u},
+                 {"num_tiles", static_cast<uint32_t>(test_config.num_tiles)}});
+            AddRuntimeArgsForNode(
+                writer_run_args.runtime_arg_values,
+                core_coord,
+                {{"dst_addr", static_cast<uint32_t>(output_dev_buffer->address())},
+                 {"bank_id", 0u},
+                 {"num_tiles", static_cast<uint32_t>(test_config.num_tiles)}});
         }
     }
+    ProgramRunArgs params;
+    params.kernel_run_args = {reader_run_args, writer_run_args, ProgramRunArgs::KernelRunArgs{.kernel = COMPUTE}};
+    program.set_program_run_args(params);
 
     mesh_workload.add_program(device_range, std::move(program));
 
