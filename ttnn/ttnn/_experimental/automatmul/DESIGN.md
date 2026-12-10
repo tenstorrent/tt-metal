@@ -7190,6 +7190,44 @@ Each gap gives the suspected mechanism and the probe that would settle it.
     effect; at the door's own rate row conflicts do cost (up to 3x for far sequential streams). For the il read they are
     not the level mechanism. NTQ-2's head-of-line lockstep at the column-9 turn is not subsumed by row locality; it stays
     a candidate together with the links' sub-payload delivery under many flows (NTQ-2: binding links at 90-95 %).
+  **Round 5 (2026-12-10): request size, the build-up from one door to the il read; NOT priced.** Exabox 269155
+  (a09u20 chip 3 = a09u08 c0's harvest, chip 1 = a09u14's; resets at start, end and in the exit trap rc 0; AICLK 1.345
+  GHz from the probe's clock cases). 268844 / 269010 / 269137 (a09u08) ran no device work: both chips' opens waited on
+  KMD locks held by containers outside this job (`mistral4-stopfix`, up 9-10 h, and `tcheda-cmo-268838`, whose job
+  268838 was cancelled; plus the host's tt_telemetry_server), each health failure reset at once, rc 0.
+  `mk_ibw5b.py` (il_probe RT 19 bmask: a reader issues only its tiles of the masked banks), `analysis/r5.py`, `b5.py`,
+  `holcol.py`.
+  - **One door (bank 2, 16 readers at 15 in flight):** 1088 B packed 46.8-47.0 B/clk at request VC 0 / 1 / 2 / 3; at a
+    2 KB pitch 46.6, + 64 B 46.8; 2048 B 47.4; 576 B 32.0-32.2 (a per-request floor of ~18 cycles below ~1 KB). At 1088 B
+    a door is byte-bound at ~47 B/clk whatever the alignment or VC: request size is not the level. 47.0 B/clk x 1.345 GHz
+    = 63.2 GB/s against IL_DOOR_GBPS 60.2 (DRM 263451, 44.6 at 1.349): that probe's own pattern, not VC or alignment
+    (the il reader set on one bank here gives 44.2-46.0, below).
+  - **The build-up** (free replays of the il reader sets restricted to banks; delivered B/clk per active bank over the
+    replay / the per-door bound min(47.1, max-min link share at 60.44); chip 3, chip 1 within 2 %):
+
+    | reader set | 1 bank (0 / 4) | 2 banks, one column | 4 banks = one column | both columns |
+    |---|---|---|---|---|
+    | il_q27 pcn 2 ibw 5 (65) | 46.0 / 45.9 (0.976) | 44.5 / 43.6 | 40.7 / 41.1 (0.87) | 36.2-37.0 (0.92-0.94 of 39.3) |
+    | il_q27 pcn 5 ibw 4 (26) | 44.2 (0.94) | 44.2 / 40.1 | 42.4 / 40.1 | 35.3-35.5 (0.90-0.91 of 38.9-39.3) |
+    | il_head pcn 20 ibw 8 (97) | 41.5-42.0 (0.88-0.89) | 42.4 / 40.9 | 42.4 / 41.6 | 36.2-36.8 (0.92-0.94 of 38.3-40.2) |
+    | tra pcn 2 ibw 16 (32) | 40.1-41.2 | 38.5-40.2 | 38.9-41.4 | 32.1 / 38.6 |
+
+    (tra's 14-17 k-cycle reads carry their ~1.3 k start in these rates.)
+  - **Step 1, doors added inside one column:** a column's doors share one request FIFO down the column (§2.30). With
+    each door accepting IL_DOOR_RD = 8 reads (NTP 266622) at 47.1 B/clk and the merged readers' bank order random, the
+    FIFO's head-of-line wait gives 47.1 / 44.5 / 42.1 B/clk per door at 1 / 2 / 4 doors (`holcol.py`); measured 46.0 /
+    44.5 / 40.7 (il_q27 pcn 2) and 44.2 / 44.2 / 42.4 (pcn 5). Device-derived and within 1-4 %, but not the level: with
+    both columns the response links bind first (fluid 38.3-39.3 < 42.1), and it changes only layouts whose link bound
+    exceeds 42.1 (tra on a09u14's harvest, 43.96). Not landed alone.
+  - **Step 2, the second column:** delivery falls to 0.90-0.94 of the link-sharing bound, on all three reader sets.
+    What changes there: the row-11 links then carry both columns' doors and their readers' flows (8 doors, 26-97
+    readers) where the round-3 two-door probe reached the full payload (60.2-60.9 B/clk). The loss grows with the number
+    of merging flows, as NTQ-2's counters (links 90-95 % busy) and its west-group head-of-line suggest; not derived here.
+  - **Single-door shortfall of the il sets** (0.88-0.94 for il_head and il_q27 pcn 5, 0.976 for pcn 2): row locality
+    (il_head's bank-0 pages of 8 K rows span ~2 MB, the sweep's 8-16 far streams) and closed-loop issue (26 readers);
+    small next to step 2.
+  - So the 35-37 B/clk level is: door 47.1 -> (column FIFO head-of-line) ~42 -> (link sharing) 38-40 -> (merging
+    flows on the links, not derived) 35-37. Nothing priced this round.
 - **IBW-2: the launch order by column (§2.33); measured, not landed.** The kernel starts follow the physical column
   (row 3: x 10 0, 11 123, 7 158, 6 170, 13 234, 12 247, 5 310, 15 354, 14 364, 4 459, 3 465, 2 631, 1 639 cycles; rows
   4-7 +70 to +99; five dies within +-10; x 16 never measured); its source on the dispatch side is unknown. Giving each
