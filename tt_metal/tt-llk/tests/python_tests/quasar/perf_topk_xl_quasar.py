@@ -15,7 +15,8 @@ timed by at least one case:
               isolates the sort network from the merge/rebuild tree. move_segment=True is the only
               case that runs move_segment_result.
 
-presorted=False throughout: a presorted chunk skips the local sort, which is the bulk of the work.
+fused_e2e and classic pin presorted=False: a presorted chunk skips the local sort, which is the bulk of the
+work. local_sort runs both, so the pair isolates the sort network against the stamp and split around it.
 """
 
 import pytest
@@ -25,6 +26,9 @@ from helpers.llk_params import (
     TopKSortDirection,
 )
 from helpers.param_config import parametrize
+from quasar.test_topk_xl_quasar import (
+    K_VALUES,
+)
 from quasar.test_topk_xl_quasar import test_topk_xl_classic as run_topk_xl_classic
 from quasar.test_topk_xl_quasar import test_topk_xl_fused_e2e as run_topk_xl_fused_e2e
 from quasar.test_topk_xl_quasar import (
@@ -39,7 +43,7 @@ _PERF_AXES = dict(
 
 # All three K values: the sort network's depth and the number of Dest tiles both scale with K, so
 # they are separate instruction streams, not a repeat of one.
-PERF_K = [512, 1024, 2048]
+PERF_K = K_VALUES
 
 
 @pytest.mark.perf

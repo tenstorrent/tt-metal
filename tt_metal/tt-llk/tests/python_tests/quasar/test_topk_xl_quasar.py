@@ -30,6 +30,7 @@ from helpers.llk_params import (
 from helpers.param_config import parametrize
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
+from helpers.target_config import TestTargetConfig
 from helpers.test_variant_parameters import (
     DEST_SYNC,
     LOOP_FACTOR,
@@ -46,9 +47,15 @@ BF16_NEG_INF_HI16 = 0xFF80  # high 16 bits of bf16 -inf, padding
 FP32_NEG_INF_WORD = 0xFF800000
 INVALID_INDEX = 0xFFFFFFFF  # mark_neginf_indices marker
 SEGMENT_CHUNKS = 32
+COLUMN_ROWS = 64  # elements in one 64-row Dest column of a sequence
+K_VALUES = [512, 1024, 2048]
 # presorted=True feeds each chunk already sorted and skips the local sort, so the other phases run on a backend that
 # cannot execute the local sort (ttsim lacks SFPCONFIG instr_mod1 bit 3, the per-column swap inversion it uses).
 PRESORTED = [False, True]
+_TTSIM_LANE_FLIP_REASON = (
+    "Quasar ttsim does not implement tensix_sfpconfig instr_mod1=8 (per-column swap inversion), which the full local "
+    "sort uses; presorted variants cover the other phases there"
+)
 # Quasar has no UInt32 format: the result leaves Dest as Int32 and is reinterpreted as uint32 here.
 FORMATS = InputOutputFormat(DataFormat.Float16_b, DataFormat.Int32)
 VALUE_FORMAT = DataFormat.Float16_b
@@ -138,7 +145,6 @@ def _make_row(search_len: int, seed: int, mode: str) -> torch.Tensor:
     planted:K    K distinct high values over a constant filler (any search_len).
     all_equal:   every key identical.
     zeros_win:   +0 lanes in chunk 0 win over an all-negative row (denormal-shaped fused words).
-    negzeros_win: the same with -0.0 (sign-only fused words, the key encoding's edge).
     subnormal:   positive bf16 subnormals among the winners, negatives below them (R11).
     """
     gen = torch.Generator().manual_seed(seed)
@@ -163,7 +169,7 @@ def _make_row(search_len: int, seed: int, mode: str) -> torch.Tensor:
         return row
     if mode == "all_equal":
         return torch.full((search_len,), 3.0, dtype=torch.float32)
-    if mode in ("zeros_win", "negzeros_win"):
+    if mode == "zeros_win":
         # Position 0 is excluded: its coordinate is 0, so its word would be indistinguishable from a flushed one.
         assert search_len % 2 == 0, f"{mode} expects num_chunks=2 with a full tail"
         chunk_len = search_len // 2
@@ -171,7 +177,7 @@ def _make_row(search_len: int, seed: int, mode: str) -> torch.Tensor:
             0xBF80 + torch.randperm(search_len, generator=gen)
         )
         zero_pos = 1 + torch.randperm(chunk_len - 1, generator=gen)[: chunk_len // 2]
-        vals[zero_pos] = -0.0 if mode == "negzeros_win" else 0.0
+        vals[zero_pos] = 0.0
         return vals
     if mode == "subnormal":
         # Top half: 127 distinct positive subnormals plus distinct normals >= 1.0; bottom half: negatives. The top-K
@@ -275,6 +281,12 @@ def _variant_kwargs(
     loop_factor=1,
 ):
     """Stimulus and TestConfig kwargs for one variant. Returns (kwargs, rows)."""
+    if (
+        not presorted
+        and sort_mode in (TopKXLSortMode.Dispatch, TopKXLSortMode.Generic)
+        and TestTargetConfig().runs_on_ttsim()
+    ):
+        pytest.skip(_TTSIM_LANE_FLIP_REASON)
     tail_elements = K if tail_elements is None else tail_elements
     tiles_per_seq = _tiles_per_sequence(K)
     fused_region_only = (
@@ -579,7 +591,7 @@ def _check_mark_neginf(words, K, rows, tail_elements):
 # ---------------------------------------------------------------------------------------------------------------------
 @pytest.mark.quasar
 @parametrize(
-    K=[512, 1024, 2048],
+    K=K_VALUES,
     num_chunks=[1, 2, 4],
     partial_tail=[False, True],
     presorted=PRESORTED,
@@ -614,9 +626,7 @@ def test_topk_xl_classic(
 # distinct indices and the value multiset are checked; subnormal: bf16 subnormal winners through the unfused fp32
 # compare (R11).
 @pytest.mark.quasar
-@parametrize(
-    K=[512, 1024, 2048], mode=["signed", "random", "subnormal"], presorted=PRESORTED
-)
+@parametrize(K=K_VALUES, mode=["signed", "random", "subnormal"], presorted=PRESORTED)
 def test_topk_xl_input_modes(K, mode, presorted):
     _run_test_topk(
         K,
@@ -629,7 +639,7 @@ def test_topk_xl_input_modes(K, mode, presorted):
 
 
 @pytest.mark.quasar
-@parametrize(K=[512, 1024, 2048], presorted=PRESORTED)
+@parametrize(K=K_VALUES, presorted=PRESORTED)
 def test_topk_xl_all_equal(K, presorted):
     """Every key identical: every compare-exchange resolves on the index bits."""
     words, rows = _run(K, mode="all_equal", presorted=presorted)
@@ -642,10 +652,10 @@ def test_topk_xl_all_equal(K, presorted):
 
 @pytest.mark.quasar
 @parametrize(
-    K=[512, 1024, 2048],
+    K=K_VALUES,
     core_id=[0, 31],
-    # 11 puts the group id over the core_id field; 16 is the largest shift the kernel accepts (LLK_ASSERT).
-    group_shift=lambda core_id: [16, 11] if core_id == 0 else [16],
+    # 11 puts the group id over the core_id field; 20 places it above bit 16 (the shift may be 0..31).
+    group_shift=lambda core_id: [16, 11, 20] if core_id == 0 else [16],
 )
 def test_topk_xl_separate_indices(K, core_id, group_shift):
     words, rows = _run(
@@ -667,7 +677,7 @@ def test_topk_xl_separate_indices(K, core_id, group_shift):
 
 
 @pytest.mark.quasar
-@parametrize(K=[512, 1024, 2048], lsb_row_major=[False, True])
+@parametrize(K=K_VALUES, lsb_row_major=[False, True])
 def test_topk_xl_remove_msb(K, lsb_row_major):
     core_id = 31 if lsb_row_major else 0
     words, rows = _run(
@@ -682,7 +692,7 @@ def test_topk_xl_remove_msb(K, lsb_row_major):
 
 # 0x1F800 is nonzero in both halves and a multiple of every K; each init flavour composes it differently.
 @pytest.mark.quasar
-@parametrize(K=[512, 1024, 2048], chunk_base_mode=list(TopKXLChunkBaseMode))
+@parametrize(K=K_VALUES, chunk_base_mode=list(TopKXLChunkBaseMode))
 def test_topk_xl_chunk_base(K, chunk_base_mode):
     chunk_base = 0x1F800
     _run_test_topk(
@@ -704,7 +714,7 @@ def _positional_rank(values, descending):
 
 
 @pytest.mark.quasar
-@parametrize(K=[512, 1024, 2048], fused=[False, True], presorted=PRESORTED)
+@parametrize(K=K_VALUES, fused=[False, True], presorted=PRESORTED)
 def test_topk_xl_rebuild_ascending(K, fused, presorted):
     """
     rebuild(ascending=true) against the descending run: the same top-K, each lane holding the same rank counted from
@@ -736,7 +746,7 @@ def test_topk_xl_rebuild_ascending(K, fused, presorted):
 
 
 def _check_zero_winners(words, K, rows, decode_index):
-    """zeros_win / negzeros_win: every (signed) zero lane comes back with its own coordinate."""
+    """zeros_win: every zero lane comes back with its own coordinate."""
     hw_iw, hw_val = _extract_hw_topk(words, K, 1)[0]
     assert hw_iw.numel() == K, f"expected {K} lanes, got {hw_iw.numel()}"
     row = rows[0]
@@ -754,17 +764,16 @@ def _check_zero_winners(words, K, rows, decode_index):
     )
 
 
-# +0 / -0 winners make the fused word's value half 0x0000 / 0x8000: denormal-shaped and sign-only keys, which the key
-# encoding and the transposes must carry bit-exactly (R1 keys_denormal_word / keys_neg_zero, R2).
+# +0 winners make the fused word's value half 0x0000: denormal-shaped keys, which the key encoding and the transposes
+# must carry bit-exactly (R1 keys_denormal_word, R2). There is no -0.0 counterpart: the 32-bit-Dest A2D datacopy is an
+# ELWADD, which turns -0.0 into +0.0 before the stamp, so a -0.0 stimulus would run this same Dest content.
 @pytest.mark.quasar
-@parametrize(
-    K=[512, 1024, 2048], mode=["zeros_win", "negzeros_win"], presorted=PRESORTED
-)
-def test_topk_xl_zero_fused_word(K, mode, presorted):
+@parametrize(K=K_VALUES, presorted=PRESORTED)
+def test_topk_xl_zero_fused_word(K, presorted):
     words, rows = _run(
         K,
         num_chunks=2,
-        mode=mode,
+        mode="zeros_win",
         presorted=presorted,
         fused_reduce=True,
         group_id=GROUP_ID,
@@ -776,7 +785,7 @@ def test_topk_xl_zero_fused_word(K, mode, presorted):
 
 
 @pytest.mark.quasar
-@parametrize(K=[512, 1024, 2048], num_chunks=[2, 4], presorted=PRESORTED)
+@parametrize(K=K_VALUES, num_chunks=[2, 4], presorted=PRESORTED)
 def test_topk_xl_fused_reduce(K, num_chunks, presorted):
     """Fused merge/rebuild (operand one sequence away), then the generic split."""
     words, rows = _run(
@@ -793,7 +802,7 @@ def test_topk_xl_fused_reduce(K, num_chunks, presorted):
 
 
 @pytest.mark.quasar
-@parametrize(K=[512, 1024, 2048], num_chunks=[2, 4, 32], presorted=PRESORTED)
+@parametrize(K=K_VALUES, num_chunks=[2, 4, 32], presorted=PRESORTED)
 def test_topk_xl_fused_e2e(
     K,
     num_chunks,
@@ -819,7 +828,7 @@ def test_topk_xl_fused_e2e(
 
 
 @pytest.mark.quasar
-@parametrize(K=[512, 1024, 2048], seg_base_chunks=[32, 96, 160])
+@parametrize(K=K_VALUES, seg_base_chunks=[32, 96, 160])
 def test_topk_xl_fused_e2e_segment_base(K, seg_base_chunks):
     """A runtime seg_base (a multiple of 32 * K) is OR'd into every decoded index."""
     seg_base = seg_base_chunks * K
@@ -834,7 +843,7 @@ def test_topk_xl_fused_e2e_segment_base(K, seg_base_chunks):
 
 
 @pytest.mark.quasar
-@parametrize(K=[512, 1024, 2048], with_seg_base=[False, True], presorted=PRESORTED)
+@parametrize(K=K_VALUES, with_seg_base=[False, True], presorted=PRESORTED)
 def test_topk_xl_fused_e2e_partial_tail(K, with_seg_base, presorted):
     """-inf padded tail lanes (negative keys) sort last and never win, with and without a segment base."""
     seg_base = (32 * K) if with_seg_base else 0
@@ -850,10 +859,11 @@ def test_topk_xl_fused_e2e_partial_tail(K, with_seg_base, presorted):
 
 
 @pytest.mark.quasar
-@parametrize(K=[512, 2048], mode=["zeros_win", "negzeros_win"])
-def test_topk_xl_fused_e2e_zero_word(K, mode):
+@parametrize(K=[512, 2048])
+def test_topk_xl_fused_e2e_zero_word(K):
     """Zero-valued winners through the runtime stamp and the global split."""
-    _run_test_topk(K, num_chunks=2, mode=mode, fused_e2e=True, presorted=True)
+    (K,) = K
+    _run_test_topk(K, num_chunks=2, mode="zeros_win", fused_e2e=True, presorted=True)
 
 
 @pytest.mark.quasar
@@ -877,11 +887,10 @@ def test_topk_xl_fused_e2e_two_rows():
 
 
 @pytest.mark.quasar
-@parametrize(K=[512, 2048])
-def test_topk_xl_fused_e2e_single_chunk(K):
-    """The global split straight after a descending local sort, no merge in between."""
-    (K,) = K
-    _run_test_topk(K, num_chunks=1, fused_e2e=True, presorted=True)
+@parametrize(K=[512, 2048], presorted=PRESORTED)
+def test_topk_xl_fused_e2e_single_chunk(K, presorted):
+    """The global split straight after a descending local sort (or a presorted chunk), no merge in between."""
+    _run_test_topk(K, num_chunks=1, fused_e2e=True, presorted=presorted)
 
 
 # More than 32 chunks: two fused segments, the second built at Dest tile 2 * tps (K = 2048: tiles 4-7), split with
@@ -911,7 +920,7 @@ def test_topk_xl_local_sort_generic(K):
 
 
 @pytest.mark.quasar
-@parametrize(K=[512, 1024, 2048], fused=[False, True])
+@parametrize(K=K_VALUES, fused=[False, True])
 def test_topk_xl_reinit_after_copy(K, fused):
     """Merge stages entered through the post-copy reinit entry points instead of a full init."""
     if not fused:
@@ -968,7 +977,7 @@ def _sorted_sequence(K, **kwargs):
 
 @pytest.mark.quasar
 @parametrize(
-    K=[512, 1024, 2048],
+    K=K_VALUES,
     sort_direction=list(TopKSortDirection),
     move_segment=lambda K: [False, True] if K == 2048 else [False],
     presorted=PRESORTED,
@@ -1031,11 +1040,11 @@ def test_topk_xl_local_sort_early_exit(K, sort_direction):
 
     members = {}
     for offset in range(K):
-        members.setdefault(_sort_position(offset, K) // 64, set()).add(offset)
+        members.setdefault(_sort_position(offset, K) // COLUMN_ROWS, set()).add(offset)
 
     ascending = sort_direction == TopKSortDirection.Ascending
     for column, expected in sorted(members.items()):
-        entries = sequence[64 * column : 64 * (column + 1)]
+        entries = sequence[COLUMN_ROWS * column : COLUMN_ROWS * (column + 1)]
         values = [hi16 for hi16, _ in entries]
         column_ascending = ascending != (K == 2048 and column % 2 == 1)
         assert values == sorted(
@@ -1069,7 +1078,7 @@ def test_topk_xl_rebuild_columns(num_chunks, sort_direction):
     columns = {}
     for offset in range(K):
         position = _sort_position(offset, K)
-        columns.setdefault(position // 64, []).append((position, offset))
+        columns.setdefault(position // COLUMN_ROWS, []).append((position, offset))
 
     ascending = sort_direction == TopKSortDirection.Ascending
     for column, members in sorted(columns.items()):
@@ -1082,12 +1091,13 @@ def test_topk_xl_rebuild_columns(num_chunks, sort_direction):
             row_hi16[c * K + offset] for _, offset in members for c in range(num_chunks)
         ]
         assert (
-            sorted(values, reverse=True) == sorted(candidates, reverse=True)[:64]
+            sorted(values, reverse=True)
+            == sorted(candidates, reverse=True)[:COLUMN_ROWS]
         ), f"column {column} does not hold the top 64 of its members"
         for w in sequence:
             offset = _index_to_chunk_offset(w & 0xFFFF, K)
             assert (
-                _sort_position(offset, K) // 64 == column
+                _sort_position(offset, K) // COLUMN_ROWS == column
             ), f"column {column} holds offset {offset} from another column"
             assert hi16(w) in {
                 row_hi16[c * K + offset] for c in range(num_chunks)
@@ -1096,7 +1106,7 @@ def test_topk_xl_rebuild_columns(num_chunks, sort_direction):
 
 # row_major stamps each element's chunk offset instead of the tile coordinate; core_id keeps bits [15:11].
 @pytest.mark.quasar
-@parametrize(K=[512, 1024, 2048], core_id=[0, 31])
+@parametrize(K=K_VALUES, core_id=[0, 31])
 def test_topk_xl_add_lsb_indices_row_major(K, core_id):
     words, rows = _run(
         K,
