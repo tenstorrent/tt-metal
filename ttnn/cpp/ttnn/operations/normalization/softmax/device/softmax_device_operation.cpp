@@ -560,8 +560,8 @@ Tensor softmax(
 
     const auto rank = input_tensor.logical_shape().size();
     const auto dim_calculated = dim < 0 ? rank + dim : dim;
-    // Above rank 4, an FP32 softmax over W folds the leading dims into 4D for the W kernel below, which computes FP32
-    // on the SFPU. Other dtypes keep the general W kernel and its results.
+    // Above rank 4, an FP32 softmax over W folds the leading dims into 4D, where the attention-optimized factory computes
+    // FP32 on the SFPU, and reshapes back. Other dtypes keep the general W kernel and its results.
     const bool fold_fp32_w = input_tensor.dtype() == DataType::FLOAT32 && dim_calculated == rank - 1;
     if (rank > 4 && !fold_fp32_w) {
         // General-purpose softmax
@@ -616,7 +616,7 @@ Tensor softmax(
             /*fast_and_approximate_mode=*/fast_and_approximate_mode);
     }
     // General-purpose softmax
-    return ttnn::prim::softmax(
+    auto output_tensor = ttnn::prim::softmax(
         SoftmaxOperationType::Softmax,
         /*input_tensor=*/input_tensor_4D,
         /*dim=*/dim_adjusted,
@@ -631,6 +631,7 @@ Tensor softmax(
         /*numeric_stable=*/numeric_stable,
         /*has_explicit_compute_kernel_config=*/compute_kernel_config.has_value(),
         /*fast_and_approximate_mode=*/fast_and_approximate_mode);
+    return rank > 4 ? output_tensor.reshape(input_tensor.logical_shape()) : output_tensor;
 }
 
 Tensor scale_mask_softmax(
@@ -903,7 +904,7 @@ Tensor softmax(
             is_scale_causal_mask_hw_dims_softmax,
             numeric_stable,
             has_explicit_compute_kernel_config,
-            fast_and_approximate_mode},
+            fast_and_approximate_mode && input_tensor.dtype() == DataType::FLOAT32},
         SoftmaxInputs{input_tensor, mask});
 }
 }  // namespace ttnn::prim

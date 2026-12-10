@@ -1041,6 +1041,25 @@ def test_softmax_fp32_fast_and_approximate_mode_program_cache(device):
     assert not torch.equal(outs[0], outs[1])
 
 
+def test_softmax_bf16_fast_and_approximate_mode_shares_program(device):
+    tx = ttnn.from_torch(torch.randn(1, 1, 64, 1024), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    ttnn.softmax(tx, dim=-1)
+    entries = device.num_program_cache_entries()
+    ttnn.softmax(tx, dim=-1, fast_and_approximate_mode=True)
+    assert device.num_program_cache_entries() == entries
+
+
+# The FP32 W softmax folds rank 5 into 4D on the device; the caller still gets the input's shape.
+def test_attention_softmax_fp32_rank5_keeps_shape(device):
+    _skip_fp32_sfpu_on_quasar(device)
+    torch.manual_seed(0)
+    x = torch.randn(2, 3, 4, 64, 96)
+    tx = ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    out = ttnn.transformer.attention_softmax(tx, head_size=None, attention_mask=None)
+    assert tuple(out.shape) == tuple(x.shape)
+    assert (ttnn.to_torch(out).double() - torch.softmax(x.double(), dim=-1)).abs().max().item() < 1e-6
+
+
 @pytest.mark.parametrize(
     "Wt",
     [
