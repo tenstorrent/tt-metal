@@ -319,6 +319,8 @@ public:
     // Compiles and finalizes the workload; in fast dispatch, also throws if its kernel-config block does not fit the
     // KERNEL_CONFIG window.
     void compile(MeshDevice* mesh_device);
+    // In place of compile(), for a workload that will not be launched: ProgramImpl::queue_builds for each program.
+    void queue_builds(MeshDevice* mesh_device);
     // Whether the finalized workload's kernel-config block, kernel binaries included, fits the KERNEL_CONFIG window.
     bool fits_kernel_config_window() const { return fits_kernel_config_window_; }
     // Throws with the size breakdown of the kernel-config block, for a finalized workload whose block does not fit the

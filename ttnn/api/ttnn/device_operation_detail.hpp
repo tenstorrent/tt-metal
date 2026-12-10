@@ -30,6 +30,7 @@ struct CmdListBindings;
 namespace tt::tt_metal {
 class MeshTensor;
 class Program;
+struct ProgramSpec;
 class TensorTopology;
 }  // namespace tt::tt_metal
 
@@ -39,6 +40,22 @@ class MeshWorkload;
 }  // namespace tt::tt_metal::distributed
 
 namespace ttnn::device_operation::detail {
+
+/**
+ * Whether the spec adapters queue the builds of an operation's kernels in place of creating its mesh workload: a dry
+ * run is on (tt-metalium/experimental/dry_run.hpp) and the device is a mock. Defined out of line so that the ttnn
+ * headers do not include Metal's internal dry-run header.
+ */
+bool dry_run_active(const tt::tt_metal::distributed::MeshDevice& mesh_device);
+
+/**
+ * Queues the builds of the kernels that `spec` lowers to on `range` of `mesh_device`, in place of creating the
+ * workload, while dry_run_active(mesh_device).
+ */
+void queue_spec_kernel_builds(
+    tt::tt_metal::distributed::MeshDevice& mesh_device,
+    const tt::tt_metal::distributed::MeshCoordinateRange& range,
+    const tt::tt_metal::ProgramSpec& spec);
 
 /**
  * Non-template implementation of output placement and shape computation.
