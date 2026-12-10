@@ -211,3 +211,48 @@ def test_vae_decoder_matmul_fidelity(monkeypatch, fidelity, projections, sdpa):
     assert fidelities() == ([HIFI4, HIFI4, None, None], HIFI4)
     block.set_matmul_fidelity(None)
     assert fidelities() == ([None] * 4, HIFI2)
+
+
+def _ring_config_kwargs(monkeypatch, attention):
+    """The kwargs of a fresh ring joint SDPA config for 256 local tokens (None: the config was a cached one)."""
+    made = []
+    monkeypatch.setattr(ttnn, "SDPAProgramConfig", lambda **kwargs: made.append(kwargs) or SimpleNamespace(**kwargs))
+    config = attention._sdpa_program_config(256, ring=True)
+    return config, (made[0] if made else None)
+
+
+def test_a_forward_can_run_the_ring_sdpa_matmuls_at_another_fidelity(monkeypatch):
+    """`set_sdpa_matmul_fidelity` gives a program config of its own per fidelity; None goes back to the built one."""
+    monkeypatch.delenv(SDPA_FLAG, raising=False)
+    attention = _attention(monkeypatch, grid=BLACKHOLE, sizes=DIT)
+    built, kwargs = _ring_config_kwargs(monkeypatch, attention)
+    assert kwargs["matmul_math_fidelity"] is None
+    attention.set_sdpa_matmul_fidelity(LOFI)
+    lofi, kwargs = _ring_config_kwargs(monkeypatch, attention)
+    assert kwargs["matmul_math_fidelity"] == LOFI and lofi is not built
+    assert _ring_config_kwargs(monkeypatch, attention) == (lofi, None)
+    attention.set_sdpa_matmul_fidelity(None)
+    assert _ring_config_kwargs(monkeypatch, attention) == (built, None)
+
+
+@pytest.mark.parametrize(
+    ("request_", "expected"),
+    [
+        ({}, 5),
+        ({"steps": 2, "warming": True}, 0),  # warmup's first forward stands in: both programs exist before a clip
+        ({"pixels": (672, 1536)}, None),  # as many pixels, another canvas
+        ({"pixels": None}, None),  # a low-res stage
+        ({"rung": 76800}, None),
+        ({"rung": 109568}, None),
+        ({"steps": 8}, None),
+        ({"steps": 4}, None),
+        ({"rungs": ()}, None),  # another task or mesh, or the off value
+    ],
+)
+def test_flash_runs_the_last_forward_of_the_measured_text_cell_at_lofi(request_, expected):
+    """The last forward (step 5) of a 6-forward text request at rung 73728 on the 1344x768 canvas runs at LoFi, and
+    warmup of that rung makes both programs. Every other request keeps each forward as built."""
+    from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3_flash as flash
+
+    cell = {"rungs": flash.FLASH_LOFI_LAST_RUNGS["t2va", 4, 8], "rung": 73728, "pixels": (768, 1344), "steps": 6}
+    assert flash.lofi_step(**{**cell, "warming": False, **request_}) == expected

@@ -56,6 +56,14 @@ FLASH_BALANCED_CANVAS = (768, 1344)
 # rung on it as well, so its first request finds those programs made.
 FLASH_TABLE_CANVAS = (672, 1536)
 TABLE_FLOOR_FLAG = "MINIMAX_H3_AGMM_TABLE_FLOOR"
+# The text rungs, by the same key, whose last forward runs its ring joint SDPA multiplies at LoFi, on the canvas below
+# (pixels, height by width) and with FLASH_DEFAULT_FORWARDS forwards: 10 s text clips at 1344x768 held every picture
+# line that way on three seeds. LoFi on the first forward, and on the attention x V multiply of every forward, gave
+# another scene, so no other forward is here.
+FLASH_LOFI_LAST_RUNGS = {("t2va", 4, 8): (73728,)}
+FLASH_LOFI_LAST_CANVAS = (768, 1344)
+# "0": every forward of those requests as built. TABLE_FLOOR_FLAG=0 does that as well: it empties each table here.
+SDPA_LOFI_FORWARDS_FLAG = "MINIMAX_H3_SDPA_LOFI_FORWARDS"
 
 FLASH_SUBFOLDERS = {"t2va": "fl2va_bf16", "ref2va": "ref2va_bf16"}
 
@@ -230,6 +238,20 @@ def _own_rungs(pipeline: MiniMaxH3Pipeline, table: dict) -> tuple[int, ...]:
     return table.get((pipeline.task, pipeline.tp_factor, pipeline.sp_factor), ())
 
 
+def lofi_step(
+    rungs: tuple[int, ...], rung: int, pixels: tuple[int, int] | None, steps: int, warming: bool
+) -> int | None:
+    """The step (0-based) of a request whose forward runs its ring joint SDPA multiplies at LoFi, None for none: the
+    last one of a request `FLASH_LOFI_LAST_RUNGS` was measured on (`rungs`: the pipeline's own of that table). A
+    low-res stage says no pixels and has none. Warmup runs the rung with two forwards, whatever the served count: its
+    first stands in, so both programs are made there."""
+    if rung not in rungs or pixels != FLASH_LOFI_LAST_CANVAS:
+        return None
+    if warming:
+        return 0
+    return steps - 1 if steps == FLASH_DEFAULT_FORWARDS else None
+
+
 class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     def __init__(self, *, flash_path: str | os.PathLike | None = None, **kwargs) -> None:
         if os.environ.get(_TRANSFORMER_FILE_ENV, "").strip():
@@ -362,6 +384,17 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         if num_inference_steps is None:
             num_inference_steps = FLASH_DEFAULT_FORWARDS + 1
         return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
+
+    def _before_denoise(self, rung: int, canvas: tuple[int, int] | None, steps: int) -> None:
+        super()._before_denoise(rung, canvas, steps)
+        off = os.environ.get(SDPA_LOFI_FORWARDS_FLAG) == "0"
+        rungs = () if off else _own_rungs(self, FLASH_LOFI_LAST_RUNGS)
+        self._lofi_step = lofi_step(rungs, rung, canvas and self._pixels(canvas), steps, self._warming)
+
+    def _before_step(self, transformer, step: int) -> None:
+        super()._before_step(transformer, step)
+        # Every forward sets it, so a request after a LoFi forward is back at the built value.
+        transformer.set_sdpa_matmul_fidelity(ttnn.MathFidelity.LoFi if step == self._lofi_step else None)
 
     def _read_config(self, subfolder: str) -> dict:
         if subfolder != self.transformer_subfolder:
