@@ -154,7 +154,7 @@ PP_CACHE_TP_AXIS=""
 EVIDENCE_DIR="${PREFILL_SUMMARIES}/pcc/${RUN_NAME}"
 MTP_PCC_THRESHOLD=""
 DFLASH_PCC_THRESHOLD=""
-# A leg's per-layer KV NRMSE and gain bars (runners/kv_error_bars.py); empty: the KV caches are gated on PCC alone.
+# A leg's per-layer KV PCC and NRMSE bars (runners/kv_error_bars.py); empty: the KV caches are gated on one PCC floor.
 KV_ERROR_BARS=""
 TABLE_WAIT_DEFAULT=3600
 VARIANT_MAX_SEQ_LEN=""
@@ -357,7 +357,7 @@ case "${MODEL}" in
     # rank 1: it is not bit-exact with cuts 35 and 36, tt_metal_tracker-5nmd.3.7.)
     PCC_THRESHOLD=0.97
     # PCC cannot see a scale error, and one floor for all 72 layers is set by the deepest: each layer's halves are also
-    # held to their own NRMSE and gain, measured on clean runs of this leg.
+    # held to their own PCC and NRMSE, measured on clean runs of this leg (gain is reported, not gated).
     KV_ERROR_BARS="${TT_METAL_HOME}/models/demos/common/prefill/runners/ci/kv_error_bars/mistral_large_4_sc1_4x4.json"
     # Three whole 2560-token chunks of the golden's 8192 rows: the request and the PCC compare window.
     REQUEST_LEN=7680
