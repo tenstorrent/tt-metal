@@ -73,6 +73,18 @@ DEVICE_CONFIGS = {
         "tp_axis": 1,
         "cluster_axis": 1,
     },
+    # The same TP ring of 8 on axis 1 on the 1D line fabric (Ming-Image: Linear topology, 2 links).
+    "bh_4x8_sp0_tp1_line": {
+        "mesh_shape": (4, 8),
+        "fabric_config": "FABRIC_1D",
+        "fabric_router_config_payload": None,
+        "topology": "Linear",
+        "num_links": 2,
+        "num_workers_per_link": 6,
+        "sp_axis": 0,
+        "tp_axis": 1,
+        "cluster_axis": 1,
+    },
     # WH Galaxy 4x8, 4-device cluster along axis 0 (rows). Matches wh4x8links4_*
     # configs in tests/.../test_all_gather_minimal_matmul_async.py.
     "wh_4x8_ring": {
@@ -138,6 +150,12 @@ def resolve_config(name):
 # Example shapes from Wan2.2 configs in matmul.py — one per use case.
 # Add model-specific shapes via register_matmul_configs() and extend this list as needed.
 SHAPES = [
+    # Ming-Image DiT main block at 2048x2048, BH 4x8 TP8 on axis 1 / SP4 (bh_4x8_sp0_tp1_line), K global:
+    # M = 16768 / 4 unified tokens per device; qkv (chunks=3), ff1 (fused SwiGLU), o and ff2 plain.
+    (4192, 3840, 1536, 12, 9, True, "qkv_exact"),
+    (4192, 3840, 2560, 12, 9, True, "ff1_swiglu"),
+    (4192, 4096, 480, 12, 9, True, "plain"),
+    (4192, 10240, 480, 12, 9, True, "plain"),
     # plain: basic matmul, no fused activation or addcmul (Wan2.2 720p DiT, 11x10 grid)
     (9472, 3456, 5120, 11, 10, False, "plain"),
     # ff2: RowParallelLinear — same kernel path as plain (Wan2.2 480p DiT, 11x10 grid)
@@ -518,6 +536,10 @@ USE_CASE_CONFIGS = {
     "qkv": {
         "chunks": 3,
         "math_approx_mode": True,
+    },
+    # qkv with exact math (Ming-Image runs math_approx_mode=False)
+    "qkv_exact": {
+        "chunks": 3,
     },
     "to_out": {
         "scalar": 1.0,
@@ -963,7 +985,8 @@ def _build_op_runner(cfg, mesh_device, M, K, N, dtype, is_agmm, uc_cfg, core_gri
     """
     compute_config = ttnn.init_device_compute_kernel_config(
         mesh_device.arch(),
-        math_fidelity=ttnn.MathFidelity.HiFi2,
+        # MM_SWEEP_FIDELITY=HiFi4 sweeps a model that runs its linears at HiFi4 (e.g. Ming-Image).
+        math_fidelity=getattr(ttnn.MathFidelity, os.environ.get("MM_SWEEP_FIDELITY", "HiFi2")),
         math_approx_mode=uc_cfg.get("math_approx_mode", False),
         fp32_dest_acc_en=True,
         packer_l1_acc=True,

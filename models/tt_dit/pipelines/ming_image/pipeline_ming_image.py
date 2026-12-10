@@ -38,6 +38,7 @@ from ...encoders.ming_image.mllm import MingMllm
 from ...models.transformers.ming_image.transformer_ming_image import (
     MingImageTransformer,
     MingPrecision,
+    dit_topology,
     load_ming_dit_state_dict,
 )
 from ...models.vae.vae_ming_image import MingVaeDecoderAdapter
@@ -52,6 +53,64 @@ CHAT_TEMPLATE = (
     "<role>SYSTEM</role>你是一个友好的AI助手。\n\ndetailed thinking off<|role_end|>"
     "<role>HUMAN</role>{prompt}<|role_end|><role>ASSISTANT</role>"
 )
+
+
+def _live_buffers(device: ttnn.MeshDevice) -> set[tuple[int, int, str]]:
+    """(address, size per bank, buffer type) of every allocated device buffer outside the trace region."""
+    out = set()
+    for b in ttnn._ttnn.reports.get_buffers(device):
+        kind = str(b.buffer_type)
+        if "TRACE" not in kind.upper():
+            out.add((b.address, b.max_size_per_bank, kind))
+    return out
+
+
+class GuardedTracer:
+    """A Tracer whose replay never writes a buffer someone else owns.
+
+    A ttnn trace replays its captured intermediates at the addresses they had during capture, which were freed when
+    capture ended; a buffer allocated after the capture and still alive at replay (e.g. the weights of a DiT rebuilt
+    in the same process) can sit there and be overwritten. Replay writes only (a) the tracer's own inputs, outputs and
+    the weights, all alive at the end of the capture, and (b) memory that was free then. So before each replay the
+    live buffers are compared with those at the end of the capture: any other buffer still alive (apart from this
+    call's own inputs, which are copied into the trace's inputs first) may overlap (b), and the trace is released and
+    captured again with that buffer in place. The scan (``ttnn._ttnn.reports.get_buffers``) takes ~50 ms on the 4x8
+    mesh.
+    """
+
+    def __init__(self, function, *, device: ttnn.MeshDevice) -> None:
+        self._function = function
+        self._device = device
+        self._tracer: Tracer | None = None
+        self._owned: set[tuple[int, int, str]] = set()
+        self.captures = 0
+        self.check_s = 0.0  # time of the last check
+
+    def __call__(self, *args, **kwargs):
+        mine = {a.buffer_address() for a in args if isinstance(a, ttnn.Tensor) and a.device() is not None}
+        if self._tracer is not None:
+            t = time.time()
+            foreign = {b for b in _live_buffers(self._device) - self._owned if b[0] not in mine}
+            self.check_s = time.time() - t
+            if foreign:
+                logger.info(
+                    f"encode trace: {len(foreign)} buffers allocated since capture are alive (e.g. "
+                    f"{sorted(foreign)[:4]}; this call's inputs at {sorted(mine)}); recapturing"
+                )
+                self.release()
+        if self._tracer is None:
+            self._tracer = Tracer(self._function, device=self._device, clone_prep_inputs=False)
+            out = self._tracer(*args, **kwargs)
+            self._owned = _live_buffers(self._device)
+            self.captures += 1
+            return out
+        return self._tracer(*args, **kwargs)
+
+    def release(self) -> None:
+        if self._tracer is not None:
+            self._tracer.release_trace()
+            self._tracer = None
+            self._owned = set()
 
 
 class FlowMatchEulerSchedule:
@@ -82,17 +141,24 @@ class MingImageTimings:
     load_s: dict[str, float] = field(default_factory=dict)
     encode_s: float = 0.0
     caption_s: float = 0.0
-    step_s: list[float] = field(default_factory=list)
+    step_s: list[float] = field(default_factory=list)  # per forward; dispatch times only if steps_synced is False
+    steps_synced: bool = True
     loop_s: float = 0.0  # the whole sampling loop: steps plus latent upload / download
     decode_s: float = 0.0  # VAE decode (upload, decoder, download) and postprocessing to PIL
     vae_s: float = 0.0  # the VAE decode part of decode_s
     total_s: float = 0.0
 
+    def step_median(self) -> float:
+        """Median time per forward; the loop's mean when the steps were not synced one by one."""
+        if not self.step_s:
+            return 0.0
+        return float(np.median(self.step_s)) if self.steps_synced else self.loop_s / len(self.step_s)
+
     def summary(self) -> str:
-        steps = sum(self.step_s)
+        steps = sum(self.step_s) if self.steps_synced else self.loop_s
         return (
             f"encode {self.encode_s:.2f}s, caption {self.caption_s:.2f}s, "
-            f"{len(self.step_s)} steps {steps:.2f}s ({steps / max(len(self.step_s), 1):.3f}s/step), "
+            f"{len(self.step_s)} forwards {steps:.2f}s ({steps / max(len(self.step_s), 1):.3f}s/forward), "
             f"decode {self.decode_s:.2f}s (vae {self.vae_s:.2f}s), total {self.total_s:.2f}s"
         )
 
@@ -141,7 +207,9 @@ class MingImagePipeline:
         self.load_timings["connector"] = time.time() - t
 
         t = time.time()
-        self.dit_ccl = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=ttnn.Topology.Linear)
+        # The DiT's collectives run as rings when the mesh was opened with the 1D ring fabric (stage 4: the TP
+        # all-gather-matmuls, the ring SDPA's K/V gather and the norms' stats gather all get faster), else Linear.
+        self.dit_ccl = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=dit_topology())
         parallel = DiTParallelConfig(
             cfg_parallel=ParallelFactor(factor=1, mesh_axis=0),
             tensor_parallel=ParallelFactor(factor=shape[tp_axis], mesh_axis=tp_axis),
@@ -163,13 +231,19 @@ class MingImagePipeline:
         logger.info("loaded: " + ", ".join(f"{k} {v:.1f}s" for k, v in self.load_timings.items()))
 
         self._tracers: dict[tuple, Tracer] = {}
+        # Sync the device after every step (per-step times in `last_timings.step_s`); off, the steps are queued
+        # back to back (step_s then holds dispatch times; `loop_s` is the measured time), ~2 ms per step faster.
+        self.sync_steps = False
         self.last_timings: MingImageTimings | None = None
         self.last_latents: torch.Tensor | None = None
 
         # The prompt encode (MLLM prefill + connector, ~2000 small ops) replays a trace per sequence bucket; it
-        # needs a trace region on the mesh (device_params trace_region_size). MING_TRACE_ENCODE=0 runs it untraced.
-        self.trace_encode = os.environ.get("MING_TRACE_ENCODE", "1") == "1"
-        self._encode_tracers: dict[tuple[int, int], Tracer] = {}
+        # needs a trace region on the mesh (device_params trace_region_size). Off by default: a replay writes the
+        # capture's freed intermediates, so it is guarded (GuardedTracer), and the guard's buffer scan (~50 ms) plus
+        # the recapture it forces whenever a buffer allocated since stays alive (one does across generations) cost
+        # more than the ~50 ms the trace saves. MING_TRACE_ENCODE=1 turns it on.
+        self.trace_encode = os.environ.get("MING_TRACE_ENCODE", "0") == "1"
+        self._encode_tracers: dict[tuple[int, int], GuardedTracer] = {}
 
     # ------------------------------------------------------------------------------------------------------------
     # host helpers
@@ -241,7 +315,7 @@ class MingImagePipeline:
         if traced:
             key = (args[0].shape[2], rows)
             if key not in self._encode_tracers:
-                self._encode_tracers[key] = Tracer(self._encode_device, device=self.mesh_device, clone_prep_inputs=False)
+                self._encode_tracers[key] = GuardedTracer(self._encode_device, device=self.mesh_device)
             fn = self._encode_tracers[key]
         cond, dv = fn(*args, directvlm_rows=rows)
         # read back before the next call (a trace reuses its output tensors)
@@ -310,9 +384,12 @@ class MingImagePipeline:
                 out = dit.velocity(*args, **kwargs)
             # latents + dt * (-v) == latents + (-dt) * v exactly (fp32, round to nearest)
             args[0] = ttnn.add(args[0], ttnn.multiply(ttnn.typecast(out, ttnn.float32), -dt))
-            ttnn.synchronize_device(mesh)
+            if self.sync_steps:  # per-step times; else step_s holds dispatch times and the loop syncs once
+                ttnn.synchronize_device(mesh)
             timings.step_s.append(time.time() - t)
-            logger.info(f"step {i + 1}/{n} t={float(ts):.2f}: {timings.step_s[-1]:.3f}s")
+            timings.steps_synced = self.sync_steps
+            logger.info(f"step {i + 1}/{n} t={float(ts):.2f}: {timings.step_s[-1]:.3f}s"
+                        + ("" if self.sync_steps else " (dispatch)"))
         lat = tensor_utils.to_torch(args[0]).float()
         return dit.unpatchify(lat, h, w)
 
@@ -329,11 +406,14 @@ class MingImagePipeline:
         guidance_scale: float = 1.0,
         seed: int = 0,
         loop: str = "device",
-        traced: bool = True,
+        traced: bool | None = None,
         caption_bucket: int | None = CAPTION_BUCKET,
     ) -> Image.Image:
         """`loop="device"` (default): latents on device, dt = 0 steps skipped, DiT step traced if `traced` (needs
-        `trace_region_size` in the device params, e.g. 150 MB). `loop="host"`: the stage 2 loop (host latents and
+        `trace_region_size` in the device params, e.g. 150 MB). Default untraced (MING_TRACE_STEP=1 turns it on): a
+        trace replays its intermediates at addresses freed after capture, so any device buffer allocated after the
+        capture and alive at a replay is overwritten (corrupt images in stage 4 job 269188); the trace saves ~3 ms
+        per step. `loop="host"`: the stage 2 loop (host latents and
         Euler step, every step run), kept as the reference for the device loop. `caption_bucket`: caption rows on
         device rounded up to this many (`MingImageTransformer.prepare_geometry`), so prompts of different lengths
         in a bucket share compiled programs and the captured trace; None rounds to 32 as the reference.
@@ -341,6 +421,8 @@ class MingImagePipeline:
         if guidance_scale > 1.0:
             msg = "classifier-free guidance (guidance_scale > 1) is not implemented; the checkpoint's setting is 1.0"
             raise NotImplementedError(msg)
+        if traced is None:
+            traced = os.environ.get("MING_TRACE_STEP", "0") == "1"
         timings = MingImageTimings(load_s=dict(self.load_timings))
         sync = lambda: ttnn.synchronize_device(self.mesh_device)  # noqa: E731
         t_all = time.time()

@@ -38,7 +38,7 @@ from loguru import logger
 
 import ttnn
 from models.tt_dit.pipelines.ming_image.pipeline_ming_image import MingImagePipeline
-from models.tt_dit.utils.test import line_params_req_exact_devices
+from models.tt_dit.utils.test import line_params_req_exact_devices, ring_params_req_exact_devices
 
 MING_WEIGHTS = Path(os.environ.get("MING_WEIGHTS", "Ming-Image-0.2-Design"))
 MING_OUT = Path(os.environ.get("MING_OUT", "ming_image_out"))
@@ -58,14 +58,19 @@ STEPS = 12
 SEED = 0
 
 MESH = [pytest.param((4, 8), id="4x8sp4tp8")]
+# The 1D ring fabric (the DiT's CCLs then run as rings); MING_FABRIC=line for the line fabric.
 # trace region: the traced prompt encode (MLLM + connector) and the traced DiT step share it
-DEVICE_PARAMS = [{**line_params_req_exact_devices, "l1_small_size": 32768, "trace_region_size": 400_000_000}]
+FABRIC = line_params_req_exact_devices if os.environ.get("MING_FABRIC", "ring") == "line" else ring_params_req_exact_devices
+DEVICE_PARAMS = [{**FABRIC, "l1_small_size": 32768, "trace_region_size": 400_000_000}]
 
-# Sampling-loop variants (MingImagePipeline.__call__ options); BUCKET is the pipeline's default.
+# Sampling-loop variants (MingImagePipeline.__call__ options); BUCKET is the pipeline's default. The DiT step trace
+# is off unless MING_TRACE_STEP=1 (a replay overwrites buffers allocated after its capture: see the pipeline), so
+# by default TRACED runs untraced and the traced comparisons are plain repeat-determinism checks.
+_STEP_TRACED = os.environ.get("MING_TRACE_STEP", "0") == "1"
 HOST = dict(loop="host", traced=False, caption_bucket=None)  # the stage 2 loop: the reference
 DEVICE = dict(loop="device", traced=False, caption_bucket=None)
-TRACED = dict(loop="device", traced=True, caption_bucket=None)
-BUCKET = dict(loop="device", traced=True, caption_bucket=128)
+TRACED = dict(loop="device", traced=_STEP_TRACED, caption_bucket=None)
+BUCKET = dict(loop="device", traced=_STEP_TRACED, caption_bucket=128)
 BUCKET_UNTRACED = dict(loop="device", traced=False, caption_bucket=128)
 
 # Generous regression bars (seconds, warm, 4x8 at 160 W); a bar catches a pathology, not a tuned number.
@@ -153,12 +158,14 @@ def test_ming_image_performance(mesh_device: ttnn.MeshDevice) -> None:
 
     # Sampling-loop variants, each warm (run once before): the stage 2 host loop (the reference for the others),
     # the device-resident loop, and the traced device loop. Each variant's final latents are compared with the
-    # host loop's (LATENTS lines); `image` is the default (best) variant.
-    variants = {"host": HOST, "device": DEVICE, "traced": TRACED, "bucket": BUCKET}
-    default = os.environ.get("MING_PERF_VARIANT", "bucket")
+    # host loop's (LATENTS lines). These sync the device after every step (per-step times); `default` is the
+    # pipeline's default configuration (BUCKET, steps not synced one by one), reported as `PERF|image...`.
+    variants = {"host": HOST, "device": DEVICE, "traced": TRACED, "bucket": BUCKET, "default": BUCKET}
+    default = os.environ.get("MING_PERF_VARIANT", "default")
     latents_of, image = {}, None
     for name, opts in variants.items():
-        if name != "host":
+        pipe.sync_steps = name != "default"
+        if name not in ("host", "default"):
             pipe(PROMPT, **kwargs, **opts)  # warm-up (compiles; captures the trace)
         t = time.time()
         img = pipe(PROMPT, **kwargs, **opts)
@@ -169,10 +176,10 @@ def test_ming_image_performance(mesh_device: ttnn.MeshDevice) -> None:
         _perf(f"image{suffix}", wall)
         _perf(f"image_encode{suffix}", tm.encode_s)
         _perf(f"image_caption{suffix}", tm.caption_s)
-        _perf(f"image_steps{suffix}", sum(tm.step_s))
+        _perf(f"image_steps{suffix}", sum(tm.step_s) if tm.steps_synced else tm.loop_s)
         _perf(f"image_loop{suffix}", tm.loop_s)
         _perf(f"image_forwards{suffix}", len(tm.step_s))
-        _perf(f"image_step_median{suffix}", float(np.median(tm.step_s)))
+        _perf(f"image_step_median{suffix}", tm.step_median())
         _perf(f"image_decode{suffix}", tm.decode_s)
         _perf(f"image_vae{suffix}", tm.vae_s)
         img.save(MING_OUT / f"perf_p0_{name}.png")
@@ -180,9 +187,10 @@ def test_ming_image_performance(mesh_device: ttnn.MeshDevice) -> None:
         if name == default:
             image, image_s = img, wall
     _compare("host_first_vs_host", first_latents, latents_of["host"])
-    for name in ("device", "traced", "bucket"):
+    for name in ("device", "traced", "bucket", "default"):
         _compare(f"{name}_vs_host", latents_of["host"], latents_of[name])
     _compare("traced_vs_device", latents_of["device"], latents_of["traced"])
+    pipe.sync_steps = True  # per-step times below
 
     # A new prompt length (the second prompt, never run before): its first image, which compiles (and captures)
     # for the new caption shapes. Bucketed first: the bucket's programs and trace already exist from the first

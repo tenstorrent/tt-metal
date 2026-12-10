@@ -41,18 +41,29 @@ import torch
 
 import ttnn
 
-from ....layers.linear import ColParallelLinear, Linear
+from ....layers.linear import ColParallelLinear, Linear, RowParallelLinear
 from ....layers.module import Module, ModuleList
 from ....layers.normalization import DistributedRMSNorm, LayerNorm, RMSNorm
 from ....parallel.config import DiTParallelConfig
 from ....parallel.manager import CCLManager
 from ....utils import tensor as tensor_utils
+from ....utils.matmul import agmm_worker_grid
 from ....utils.mochi import get_rot_transformation_mat
 from ....utils.padding import PaddingConfig, pad_weight_tensor
 from ....utils.substate import pop_substate, rename_substate
 from .ops import key_padding_bias_torch, unified_padded_length
 
 ADALN_EMBED_DIM = 256
+
+
+def flag_on(name: str) -> bool:
+    return os.environ.get(name, "1") == "1"
+
+
+def dit_topology() -> ttnn.Topology:
+    """The DiT CCL topology for the fabric the mesh was opened with: Ring on the 1D ring fabric, else Linear."""
+    ring = ttnn.get_fabric_config() in (ttnn.FabricConfig.FABRIC_1D_RING,)
+    return ttnn.Topology.Ring if ring else ttnn.Topology.Linear
 SEQ_MULTI_OF = 32  # the reference pads the caption to a multiple of 32
 
 
@@ -181,7 +192,15 @@ class MingImageTransformerBlock(Module):
         self.ffn_norm2 = block_norm()
 
         self.ff1 = ColParallelLinear(dim, ffn_dim, bias=False, activation_fn="swiglu", dtype=wdt, **tp)
-        self.ff2 = ColParallelLinear(ffn_dim, dim, bias=False, dtype=wdt, **tp)
+        # MING_FF2_ROW (default on): ff2 row-parallel (local 1280-wide K, reduce-scatter of the [N, 3840] partial
+        # sums) instead of all-gathering the 10240-wide intermediate; on the Ring topology the matmul and the
+        # reduce-scatter are one fused op (MING_FF2_FUSED). "0": column-parallel as in stage 2.
+        self.ff2_row = os.environ.get("MING_FF2_ROW", "1")
+        if self.ff2_row != "0" and self.tp_factor > 1:
+            self.ff2 = RowParallelLinear(ffn_dim, dim, bias=False, dtype=wdt, **tp)
+        else:
+            self.ff2_row = "0"
+            self.ff2 = ColParallelLinear(ffn_dim, dim, bias=False, dtype=wdt, **tp)
 
         self.adaln_modulation = (
             ColParallelLinear(min(dim, ADALN_EMBED_DIM), 4 * dim, bias=True, **tp) if modulation else None
@@ -340,7 +359,24 @@ class MingImageTransformerBlock(Module):
 
         h = self._norm_in(self.ffn_norm1, x, scale_mlp)
         h = self._tp_linear(self.ff1, h)
-        h = self._tp_linear(self.ff2, h)
+        if self.ff2_row != "0" and self.ccl_manager.topology == ttnn.Topology.Ring and flag_on("MING_FF2_FUSED"):
+            # fused matmul + strided reduce-scatter (Ring only); the op needs its addcmul epilogue, which here is the
+            # identity 0 + 1 * h (the post-norm follows, so the gated residual cannot fold in)
+            key = tuple(h.shape)[:-1]
+            if getattr(self, "_mmrs_identity_key", None) != key:
+                rows = h.shape[-2]
+                width = self.dim // self.tp_factor
+                self._mmrs_zero = tensor_utils.from_torch(torch.zeros(1, 1, rows, width), device=self.mesh_device)
+                self._mmrs_one = tensor_utils.from_torch(torch.ones(1, 1, 1, width), device=self.mesh_device)
+                self._mmrs_identity_key = key
+            h = self.ff2.forward_fused_addcmul(
+                h, self._mmrs_zero, self._mmrs_one, compute_kernel_config=self.matmul_compute_kernel_config
+            )
+        elif self.ff2_row != "0":
+            dtype = ttnn.float32 if self.ff2_row == "fp32" else None
+            h = self.ff2(h, compute_kernel_config=self.matmul_compute_kernel_config, dtype=dtype)
+        else:
+            h = self._tp_linear(self.ff2, h)
         return self._post_norm_residual(self.ffn_norm2, x, gate_mlp, h)
 
     def _bf16(self, x: ttnn.Tensor) -> ttnn.Tensor:
@@ -426,10 +462,33 @@ class MingImageTransformerBlock(Module):
         out = ttnn.transformer.concatenate_heads(out)
         return self._tp_linear(self.o, out)
 
+    def _agmm_config(self, linear: ColParallelLinear) -> dict:
+        """MING_AGMM_CFG="qkv=m,k,n,sh,sw;ff1=..." (experiment): a frozen AGMM blocking per linear on the default
+        transposed worker grid, else {} (the shape tables / rules)."""
+        spec = os.environ.get("MING_AGMM_CFG", "")
+        name = {id(self.qkv): "qkv", id(self.o): "o", id(self.ff1): "ff1", id(self.ff2): "ff2"}.get(id(linear))
+        for item in spec.split(";"):
+            key, _, vals = item.partition("=")
+            if key.strip() == name and vals:
+                m, k, n, sh, sw = (int(v) for v in vals.replace("|", ",").split(","))
+                full = self.mesh_device.compute_with_storage_grid_size()
+                grid = agmm_worker_grid(full, True, self.ccl_manager.num_links)
+                cfg = ttnn.MinimalMatmulConfig(
+                    M_block_size=m, K_block_size=k, N_block_size=n, subblock_h=sh, subblock_w=sw,
+                    compute_with_storage_grid_size=grid,
+                )  # fmt: skip
+                return dict(matmul_config=cfg, num_workers_per_link=math.ceil(grid.x / self.ccl_manager.num_links))
+        return {}
+
     def _tp_linear(self, linear: ColParallelLinear, x: ttnn.Tensor):
         """Column-parallel linear of the TP-sharded x: all-gather then matmul, or the fused all-gather-matmul."""
         if self.use_agmm and self.tp_factor > 1:
-            return linear(x, compute_kernel_config=self.matmul_compute_kernel_config, parallel_config=self.parallel_config)
+            return linear(
+                x,
+                compute_kernel_config=self.matmul_compute_kernel_config,
+                parallel_config=self.parallel_config,
+                **self._agmm_config(linear),
+            )
         return linear(self._gather_tp(x), compute_kernel_config=self.matmul_compute_kernel_config)
 
 
