@@ -680,13 +680,10 @@ def _resolve_quasar_typecast_variant(
     else:
         pack_src = output_format
 
-    # An fp16 / bf16 operand never unpacks straight to a 32-bit Dest in a real kernel
+    # A bf16 operand never unpacks straight to a 32-bit Dest in a real kernel
     # (operand_fits_unpack_to_dest): copy_tile stages it through SrcA plus a datacopy, which widens
     # it to fp32. Stage it the same way, so the SFPU reads the fp32 Dest it reads in tt-metal.
-    if (
-        input_format in (DataFormat.Float16, DataFormat.Float16_b)
-        and dest_acc == DestAccumulation.Yes
-    ):
+    if input_format == DataFormat.Float16_b and dest_acc == DestAccumulation.Yes:
         fpu_source = _quasar_fpu_source_format(input_format)
         if not is_valid_quasar_fpu_path(
             input_format, fpu_source, DataFormat.Float32, dest_acc

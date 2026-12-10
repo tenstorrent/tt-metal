@@ -64,12 +64,12 @@ inline void init_typecast() {
 // ints load as sign-magnitude int32, and unsigned sources zero-extend so the sign-mag view stays
 // non-negative). Native Int32 is two's complement in Dest (unpack-to-dest copies the L1 bits), so
 // it is cast to sign-magnitude on the way in.
-// An fp16 source in a 32-bit Dest came through SrcA (operand_fits_unpack_to_dest is false for it), so Dest holds
-// it as a full fp32: load it as fp32, mirroring the store. The fp16 load modes read wrong values from a 32-bit
-// Dest past its first tile.
+// A bf16 source in a 32-bit Dest came through SrcA (operand_fits_unpack_to_dest is false for it), so Dest holds
+// it as a full fp32: load it as fp32, mirroring the store. The bf16 load mode reads wrong values from a 32-bit
+// Dest past its first tile. Float16 is not handled: it is being deprecated.
 template <typename VTYPE, DataFormat FMT, bool EN_32BIT_DEST>
 inline VTYPE _typecast_load_() {
-    if constexpr (EN_32BIT_DEST && (FMT == DataFormat::Float16 || FMT == DataFormat::Float16_b)) {
+    if constexpr (EN_32BIT_DEST && FMT == DataFormat::Float16_b) {
         return sfpi::as<VTYPE>(sfpi::vFloat(sfpi::dst_reg[0].mode<sfpi::DataLayout::F32>()));
     } else if constexpr (
         FMT == DataFormat::Float16 || FMT == DataFormat::Float16_b || FMT == DataFormat::Float32 ||
@@ -103,11 +103,11 @@ inline VTYPE _typecast_load_() {
 // as two's complement, the native Int32 Dest/L1 encoding.
 // In a 32-bit Dest an 8-bit result is stored as a whole word, sign-magnitude for Int8, because the
 // packer reads it as Int32 and narrows it to the L1 format.
-// A 32-bit Dest holds fp32 for the packer, so an fp16 result (already rounded to fp16) is stored as
-// fp32 there: the fp16 store modes write wrong values into a 32-bit Dest past its first tile.
+// A 32-bit Dest holds fp32 for the packer, so a bf16 result (already rounded to bf16) is stored as
+// fp32 there: the bf16 store mode writes wrong values into a 32-bit Dest past its first tile.
 template <DataFormat FMT, bool EN_32BIT_DEST, typename TYPE>
 inline void _typecast_store_(TYPE value) {
-    if constexpr (EN_32BIT_DEST && (FMT == DataFormat::Float16 || FMT == DataFormat::Float16_b)) {
+    if constexpr (EN_32BIT_DEST && FMT == DataFormat::Float16_b) {
         sfpi::dst_reg[0].mode<sfpi::DataLayout::F32>(ADDR_MOD_6) = sfpi::as<sfpi::vFloat>(value);
     } else if constexpr (
         FMT == DataFormat::Float16 || FMT == DataFormat::Float16_b || FMT == DataFormat::Float32 ||
@@ -247,8 +247,8 @@ inline void _calculate_typecast_arith_sfp_rows_() {
  *
  * @tparam SRC_FMT: Source data format (the format currently in Dest).
  * @tparam DST_FMT: Destination data format to convert each element to.
- * @tparam EN_32BIT_DEST: Set when Dest is in 32-bit mode. An fp16 / bf16 source is then loaded as fp32, and an
- *         fp16 / bf16 result is stored as fp32 and an 8-bit result as a whole 32-bit word.
+ * @tparam EN_32BIT_DEST: Set when Dest is in 32-bit mode. A bf16 source is then loaded as fp32, and a bf16
+ *         result is stored as fp32 and an 8-bit result as a whole 32-bit word.
  * @tparam ITERATIONS: Number of SFPU passes (each covers SFP_ROWS rows) needed to span the tile.
  * @note Call @ref init_typecast first to program the ADDR_MOD_6 every path stores through,
  *       including the dedicated UInt16 → Float32 kernel.
