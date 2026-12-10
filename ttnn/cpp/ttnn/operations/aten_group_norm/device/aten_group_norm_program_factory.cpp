@@ -41,18 +41,6 @@ std::string group_norm_kernel_path(const char* name) { return std::string(kKerne
 // Python floats are doubles packed to fp32 bits once (struct.pack("<f")).
 uint32_t fp32_bits_of(double value) { return std::bit_cast<uint32_t>(static_cast<float>(value)); }
 
-// The engine's _stat_bits: fp32 bits, or bfloat16 bits rounded to nearest.
-uint32_t stat_bits_of(double value, DataType stat_dtype) {
-    const uint32_t bits = fp32_bits_of(value);
-    if (stat_dtype == DataType::FLOAT32) {
-        return bits;
-    }
-    constexpr uint32_t kRoundHalf = 0x8000;
-    constexpr uint32_t kHalfShift = 16;
-    constexpr uint32_t kHalfMask = 0xFFFF;
-    return ((bits + kRoundHalf) >> kHalfShift) & kHalfMask;
-}
-
 uint32_t element_bytes_of(DataType dtype) { return datum_size(datatype_to_dataformat_converter(dtype)); }
 
 Buffer* buffer_or_null(const std::optional<Tensor>& t) { return t.has_value() ? t->buffer() : nullptr; }
@@ -73,11 +61,19 @@ void push_plan_cbs(ProgramDescriptor& desc, const std::vector<detail::CbEntry>& 
     }
 }
 
-void check_highest_cb(uint32_t last) {
+// The highest id the plan allocates exists on this architecture (the engine names roles up to
+// cb::PIVOT_STATS_FP32 but allocates only those its plan takes, as the Python did).
+void check_highest_cb(const std::vector<detail::CbEntry>& inventory) {
+    uint32_t highest = 0;
+    for (const detail::CbEntry& entry : inventory) {
+        for (const uint32_t index : entry.indices) {
+            highest = std::max(highest, index);
+        }
+    }
     TT_FATAL(
-        last < hal::get_num_dataflow_buffers(),
+        highest < hal::get_num_dataflow_buffers(),
         "aten_group_norm: circular-buffer id {} exceeds the {} circular buffers of this architecture",
-        last,
+        highest,
         hal::get_num_dataflow_buffers());
 }
 
@@ -116,7 +112,7 @@ ProgramDescriptor lanes_descriptor(
     std::vector<std::optional<Tensor>>& outputs,
     const detail::LanesPlan& plan) {
     namespace L = gn::lanes;
-    check_highest_cb(L::cb::LAST);
+    check_highest_cb(plan.cbs);
     const Tensor& x = tensor_args.input;
     const Tensor& out = *outputs.at(output_index::OUT);
     const std::optional<Tensor>& mean = outputs.at(output_index::MEAN);
@@ -253,7 +249,7 @@ ProgramDescriptor nchw_descriptor(
     std::vector<std::optional<Tensor>>& outputs,
     const detail::NchwPlan& plan) {
     namespace N = gn::nchw;
-    check_highest_cb(N::cb::LAST);
+    check_highest_cb(plan.cbs);
     const Tensor& x = tensor_args.input;
     const Tensor& out = *outputs.at(output_index::OUT);
     const std::optional<Tensor>& mean = outputs.at(output_index::MEAN);
@@ -365,7 +361,9 @@ ProgramDescriptor nchw_descriptor(
              buffer_or_null(tensor_args.weight),
              buffer_or_null(tensor_args.bias),
              buffer_or_null(mean),
-             buffer_or_null(rstd)});
+             buffer_or_null(rstd),
+             static_cast<uint32_t>(stats_core.x),
+             static_cast<uint32_t>(stats_core.y)});
         TT_FATAL(
             reader.common_runtime_args.size() == N::reader_common::COUNT,
             "aten_group_norm: NCHW reader common args out of sync with aten_group_norm_args.hpp");
@@ -395,8 +393,6 @@ ProgramDescriptor nchw_descriptor(
             r[N::reader_rt::RANK] = c.rank;
             r[N::reader_rt::ROOT_X] = static_cast<uint32_t>(root.x);
             r[N::reader_rt::ROOT_Y] = static_cast<uint32_t>(root.y);
-            r[N::reader_rt::STATS_X] = static_cast<uint32_t>(stats_core.x);
-            r[N::reader_rt::STATS_Y] = static_cast<uint32_t>(stats_core.y);
             r[N::reader_rt::NUM_REMOTE] = static_cast<uint32_t>(c.remote.size());
             for (const CoreCoord& remote : c.remote) {
                 const CoreCoord noc_core = device->worker_core_from_logical_core(remote);
@@ -451,7 +447,7 @@ ProgramDescriptor engine_descriptor(
     const detail::EnginePlan& plan) {
     namespace E = gn::engine;
     namespace cb = gn::engine::cb;
-    check_highest_cb(cb::LAST);
+    check_highest_cb(plan.cbs);
     const Tensor& input = tensor_args.input;
     const Tensor& output = *outputs.at(output_index::OUT);
     const std::optional<Tensor>& mean = outputs.at(output_index::MEAN);
@@ -460,6 +456,10 @@ ProgramDescriptor engine_descriptor(
     const bool has_bias = tensor_args.bias.has_value();
     TT_FATAL(!plan.cores.empty(), "aten_group_norm: the engine plan has no core");
     TT_FATAL(mean.has_value() == plan.write_stats, "aten_group_norm: mean / rstd presence differs from the plan");
+    TT_FATAL(
+        input.buffer()->page_size() == tt::tt_metal::tile_size(input.dtype()) &&
+            output.buffer()->page_size() == tt::tt_metal::tile_size(output.dtype()),
+        "aten_group_norm: the engine's x and out pages must be one tile of their dtype");
     auto* device = input.device();
     const CoreRangeSet& participating = plan.participating;
     const bool centre_in_dest = input.dtype() == DataType::FLOAT32;
@@ -522,11 +522,12 @@ ProgramDescriptor engine_descriptor(
         {"gather_cols", wb},
         {"affine_stage_tiles", 0u},
         {"spread_peers", plan.spread_peers},
-        {"spread_in_tiles_per_run", tt::div_up(plan.spread_peers, E::TILE_ROWS)},
+        {"spread_in_tiles_per_run", plan.spread_in_tiles_per_run},
         {"sem_spread", E::sem::SPREAD},
-        {"solve_tiles", plan.solve_tiles},
-        {"solve_rows_per_tile", plan.solve_rows_per_tile},
-        {"row_select_tiles", plan.row_select_tiles},
+        // One row tile per channel column: the packed solve takes bfloat16 statistics only (kEngineStatDtype).
+        {"solve_tiles", wb},
+        {"solve_rows_per_tile", 1u},
+        {"row_select_tiles", 0u},
         {"block_width_tiles", wb},
         {"num_stats", E::NUM_STATS},
         {"handoff_tiles", plan.handoff_tiles},
@@ -545,7 +546,7 @@ ProgramDescriptor engine_descriptor(
         {"slots_nominal", plan.slots_nominal},
         {"two_pass", plan.two_pass ? 1u : 0u},
         {"sub_block_tiles", plan.sub_block_tiles},
-        {"solo_group", plan.solo_group ? 1u : 0u},
+        {"solo_group", 0u},  // the solo combine takes bfloat16 statistics only
         {"gather_tiles_per_col", plan.gather_tiles_per_col},
         {"group_lanes", plan.group_lanes},
         {"group_tiles", plan.group_tiles},
@@ -560,10 +561,11 @@ ProgramDescriptor engine_descriptor(
         {"in_elem_bytes", element_bytes_of(input.dtype())},
         {"pivot_scale_bits", fp32_bits_of(pivot_scale)},
         {"stats_scale_bits", fp32_bits_of(stats_scale)},
-        {"stat_elem_bytes", element_bytes_of(plan.stat_dtype)},
+        {"stat_elem_bytes", element_bytes_of(detail::kEngineStatDtype)},
         {"affine_elem_bytes", element_bytes_of(plan.affine_dtype)},
-        {"pivot_spread_bits", stat_bits_of(pivot_scale, plan.stat_dtype)},
-        {"stats_spread_bits", stat_bits_of(stats_matrix_scale, plan.stat_dtype)},
+        // _stat_bits of float32 statistics (kEngineStatDtype): the fp32 bits.
+        {"pivot_spread_bits", fp32_bits_of(pivot_scale)},
+        {"stats_spread_bits", fp32_bits_of(stats_matrix_scale)},
         {"exact_stats", plan.exact_stats ? 1u : 0u},
         {"exact_spread", plan.exact_spread ? 1u : 0u},
         {"exact_normalize", plan.exact_normalize ? 1u : 0u},

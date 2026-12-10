@@ -23,6 +23,7 @@
 #include <tt-metalium/device.hpp>
 #include <tt-metalium/math.hpp>
 #include <tt-metalium/tensor/tensor_types.hpp>
+#include <tt-metalium/tt_backend_api_types.hpp>
 
 namespace ttnn::operations::aten_group_norm::detail {
 
@@ -35,10 +36,6 @@ namespace engine_args = ::aten_group_norm::engine;
 using tt::tt_metal::DataType;
 
 constexpr uint32_t kTile = tt::constants::TILE_WIDTH;
-
-uint32_t tile_bytes_of(DataType dtype) { return tt::tt_metal::tile_size(dtype); }
-
-uint32_t ceil_div(uint32_t a, uint32_t b) { return tt::div_up(a, b); }
 
 CoreRangeSet merged_core_set(const std::vector<CoreCoord>& cores) {
     std::vector<CoreRange> ranges;
@@ -55,10 +52,6 @@ uint32_t inventory_bytes(const std::vector<CbEntry>& inventory) {
         total += entry.pages * entry.page_bytes;
     }
     return total;
-}
-
-CbEntry cb_entry(uint32_t pages, uint32_t page_bytes, DataType dtype, std::vector<uint32_t> indices) {
-    return CbEntry{.pages = pages, .page_bytes = page_bytes, .dtype = dtype, .indices = std::move(indices)};
 }
 
 // =====================================================================================================================
@@ -91,12 +84,12 @@ LanesPlan compute_lanes(const PlanInputs& in) {
         p.channels = s[1];
         p.group_elems = s[1] / groups;
     }
-    p.row_tiles = ceil_div(p.rows, kTile);
-    p.col_tiles = ceil_div(p.cols, kTile);
+    p.row_tiles = tt::div_up(p.rows, kTile);
+    p.col_tiles = tt::div_up(p.cols, kTile);
     p.group_channels = p.channels / groups;
     if (p.mode == lanes_args::mode::ROWS) {
         p.block_rows = std::min(p.row_tiles, std::lcm(p.group_channels, kTile) / kTile);
-        p.units_per_mat = ceil_div(p.row_tiles, p.block_rows);
+        p.units_per_mat = tt::div_up(p.row_tiles, p.block_rows);
     } else if (p.mode == lanes_args::mode::COLS) {
         p.block_rows = p.row_tiles;
         p.units_per_mat = 1;
@@ -123,48 +116,84 @@ LanesPlan compute_lanes(const PlanInputs& in) {
     }
     p.all_cores = merged_core_set(coords);
 
-    const uint32_t tile_bytes = tile_bytes_of(in.dtype);
-    const uint32_t fp32_tile = tile_bytes_of(DataType::FLOAT32);
-    p.unit_groups =
-        p.mode != lanes_args::mode::ROWS ? groups : std::min(groups, ceil_div(kTile * p.block_rows, p.group_channels));
-    p.wb_rows = (in.has_weight || in.has_bias) ? ceil_div(p.channels, kFaceRowElems) : 0;
+    const uint32_t tile_bytes = tt::tt_metal::tile_size(in.dtype);
+    const uint32_t fp32_tile = tt::tt_metal::tile_size(DataType::FLOAT32);
+    p.unit_groups = p.mode != lanes_args::mode::ROWS
+                        ? groups
+                        : std::min(groups, tt::div_up(kTile * p.block_rows, p.group_channels));
+    p.wb_rows = (in.has_weight || in.has_bias) ? tt::div_up(p.channels, kFaceRowElems) : 0;
     const uint32_t stage_bytes =
-        (2 * kNocRowReadBytes * p.wb_rows) + (2 * 8 * p.unit_groups) + (kSlotBytes * p.unit_groups);
+        (2 * kNocRowReadBytes * p.wb_rows) + (2 * kFloat64Bytes * p.unit_groups) + (kSlotBytes * p.unit_groups);
     const uint32_t n_records = p.n_samples * groups;
-    p.stat_tiles = ceil_div(p.n_samples, kTile) * ceil_div(groups, kTile);
-    p.group_tiles = ceil_div(groups, kTile);
+    p.stat_tiles = tt::div_up(p.n_samples, kTile) * tt::div_up(groups, kTile);
+    p.group_tiles = tt::div_up(groups, kTile);
     constexpr uint32_t windows = kLanesTableDepthWindows;
 
     auto inventory = [&](uint32_t x_pages, bool streamed) {
         const uint32_t stage = stage_bytes + (streamed ? kNocRowReadBytes * p.unit_groups : 0);
         std::vector<CbEntry> inv{
-            cb_entry(x_pages, tile_bytes, in.dtype, {lanes_args::cb::X}),
-            cb_entry(kLanesOutputDepthBatches * kLanesStoreBatchTiles, tile_bytes, in.dtype, {lanes_args::cb::OUT}),
-            cb_entry(windows, fp32_tile, DataType::FLOAT32, {lanes_args::cb::PIVOTS}),
-            cb_entry(
-                1,
-                tt::round_up(std::max(stage, kNocRowReadBytes), kNocRowReadBytes),
-                DataType::FLOAT32,
-                {lanes_args::cb::STAGE}),
+            CbEntry{.pages = x_pages, .page_bytes = tile_bytes, .dtype = in.dtype, .indices = {lanes_args::cb::X}},
+            CbEntry{
+                .pages = kLanesOutputDepthBatches * kLanesStoreBatchTiles,
+                .page_bytes = tile_bytes,
+                .dtype = in.dtype,
+                .indices = {lanes_args::cb::OUT}},
+            CbEntry{
+                .pages = windows,
+                .page_bytes = fp32_tile,
+                .dtype = DataType::FLOAT32,
+                .indices = {lanes_args::cb::PIVOTS}},
+            CbEntry{
+                .pages = 1,
+                .page_bytes = tt::round_up(std::max(stage, kNocRowReadBytes), kNocRowReadBytes),
+                .dtype = DataType::FLOAT32,
+                .indices = {lanes_args::cb::STAGE}},
         };
         if (p.mode == lanes_args::mode::GRID) {
-            inv.push_back(cb_entry(2 * windows, fp32_tile, DataType::FLOAT32, {lanes_args::cb::COEFS}));
-            inv.push_back(cb_entry(2 * groups, fp32_tile, DataType::FLOAT32, {lanes_args::cb::GSTATS}));
+            inv.push_back(CbEntry{
+                .pages = 2 * windows,
+                .page_bytes = fp32_tile,
+                .dtype = DataType::FLOAT32,
+                .indices = {lanes_args::cb::COEFS}});
+            inv.push_back(CbEntry{
+                .pages = 2 * groups,
+                .page_bytes = fp32_tile,
+                .dtype = DataType::FLOAT32,
+                .indices = {lanes_args::cb::GSTATS}});
             if (in.write_stats) {
-                inv.push_back(cb_entry(2 * windows, fp32_tile, DataType::FLOAT32, {lanes_args::cb::GSTATS_OUT}));
-                inv.push_back(cb_entry(2 * p.group_tiles, tile_bytes, in.dtype, {lanes_args::cb::STATS_TILES}));
+                inv.push_back(CbEntry{
+                    .pages = 2 * windows,
+                    .page_bytes = fp32_tile,
+                    .dtype = DataType::FLOAT32,
+                    .indices = {lanes_args::cb::GSTATS_OUT}});
+                inv.push_back(CbEntry{
+                    .pages = 2 * p.group_tiles,
+                    .page_bytes = tile_bytes,
+                    .dtype = in.dtype,
+                    .indices = {lanes_args::cb::STATS_TILES}});
             }
         } else {
-            inv.push_back(cb_entry(2 * windows, fp32_tile, DataType::FLOAT32, {lanes_args::cb::PARTIALS}));
-            inv.push_back(
-                cb_entry(kLanesCoefsPerWindow * windows, fp32_tile, DataType::FLOAT32, {lanes_args::cb::COEFS}));
+            inv.push_back(CbEntry{
+                .pages = 2 * windows,
+                .page_bytes = fp32_tile,
+                .dtype = DataType::FLOAT32,
+                .indices = {lanes_args::cb::PARTIALS}});
+            inv.push_back(CbEntry{
+                .pages = kLanesCoefsPerWindow * windows,
+                .page_bytes = fp32_tile,
+                .dtype = DataType::FLOAT32,
+                .indices = {lanes_args::cb::COEFS}});
             if (in.write_stats) {
-                inv.push_back(cb_entry(
-                    1,
-                    tt::round_up(kSlotBytes * n_records, kNocRowReadBytes),
-                    DataType::FLOAT32,
-                    {lanes_args::cb::STATS_INBOX}));
-                inv.push_back(cb_entry(2 * p.stat_tiles, tile_bytes, in.dtype, {lanes_args::cb::STATS_TILES}));
+                inv.push_back(CbEntry{
+                    .pages = 1,
+                    .page_bytes = tt::round_up(kSlotBytes * n_records, kNocRowReadBytes),
+                    .dtype = DataType::FLOAT32,
+                    .indices = {lanes_args::cb::STATS_INBOX}});
+                inv.push_back(CbEntry{
+                    .pages = 2 * p.stat_tiles,
+                    .page_bytes = tile_bytes,
+                    .dtype = in.dtype,
+                    .indices = {lanes_args::cb::STATS_TILES}});
             }
         }
         return inv;
@@ -232,8 +261,8 @@ NchwPlan compute_nchw(const PlanInputs& in) {
     for (size_t i = 2; i + 2 < s.size(); ++i) {
         depth *= s[i];
     }
-    p.h_tiles = ceil_div(h, kTile);
-    p.w_tiles = ceil_div(w, kTile);
+    p.h_tiles = tt::div_up(h, kTile);
+    p.w_tiles = tt::div_up(w, kTile);
     p.plane_tiles = depth * p.h_tiles * p.w_tiles;
     p.group_channels = p.channels / p.num_groups;
     p.group_tiles = p.group_channels * p.plane_tiles;
@@ -335,51 +364,86 @@ NchwPlan compute_nchw(const PlanInputs& in) {
     }
     for (auto& set : p.noc_sets) {
         std::vector<CoreCoord> set_cores;
+        set_cores.reserve(set.core_indices.size());
         for (const uint32_t i : set.core_indices) {
             set_cores.push_back(p.cores[i].core);
         }
         set.ranges = merged_core_set(set_cores);
     }
 
-    const uint32_t tile_bytes = tile_bytes_of(in.dtype);
-    const uint32_t fp32_tile = tile_bytes_of(DataType::FLOAT32);
+    const uint32_t tile_bytes = tt::tt_metal::tile_size(in.dtype);
+    const uint32_t fp32_tile = tt::tt_metal::tile_size(DataType::FLOAT32);
     const uint32_t n_groups_total = p.n_samples * p.num_groups;
-    p.stat_tiles = ceil_div(p.n_samples, kTile) * ceil_div(p.num_groups, kTile);
+    p.stat_tiles = tt::div_up(p.n_samples, kTile) * tt::div_up(p.num_groups, kTile);
     p.max_group_segments = max_k;
 
     auto inventory = [&](bool resident, uint32_t prefix_tiles) {
         const uint32_t partial_segments = resident ? 2 : max_k;
         std::vector<CbEntry> inv{
-            cb_entry(std::max<uint32_t>(1, prefix_tiles), tile_bytes, in.dtype, {nchw_args::cb::X}),
-            cb_entry(kNchwOutputDepthBatches * kNchwStoreBatchTiles, tile_bytes, in.dtype, {nchw_args::cb::OUT}),
-            cb_entry(2 * partial_segments, fp32_tile, DataType::FLOAT32, {nchw_args::cb::PARTIALS}),
-            cb_entry(1, tt::round_up(4 * max_k, kNocRowReadBytes), DataType::FLOAT32, {nchw_args::cb::PIVOTS}),
-            cb_entry(
-                1,
-                tt::round_up(4 * kNchwCoefWords * max_j, kNocRowReadBytes),
-                DataType::FLOAT32,
-                {nchw_args::cb::COEFS}),
-            cb_entry(1, kNocRowReadBytes * (max_k + (2 * max_wb)), DataType::FLOAT32, {nchw_args::cb::STAGE}),
-            cb_entry(
-                1, tt::round_up(4 * kSegWords * max_k, kNocRowReadBytes), DataType::FLOAT32, {nchw_args::cb::SEGS}),
-            cb_entry(
-                1,
-                tt::round_up(kSlotBytes * std::max<uint32_t>(1, max_remote), kNocRowReadBytes),
-                DataType::FLOAT32,
-                {nchw_args::cb::GATHER}),
-            cb_entry(1, kNocRowReadBytes, DataType::FLOAT32, {nchw_args::cb::RESULT}),
+            CbEntry{
+                .pages = std::max<uint32_t>(1, prefix_tiles),
+                .page_bytes = tile_bytes,
+                .dtype = in.dtype,
+                .indices = {nchw_args::cb::X}},
+            CbEntry{
+                .pages = kNchwOutputDepthBatches * kNchwStoreBatchTiles,
+                .page_bytes = tile_bytes,
+                .dtype = in.dtype,
+                .indices = {nchw_args::cb::OUT}},
+            CbEntry{
+                .pages = 2 * partial_segments,
+                .page_bytes = fp32_tile,
+                .dtype = DataType::FLOAT32,
+                .indices = {nchw_args::cb::PARTIALS}},
+            CbEntry{
+                .pages = 1,
+                .page_bytes = tt::round_up(kWordBytes * max_k, kNocRowReadBytes),
+                .dtype = DataType::FLOAT32,
+                .indices = {nchw_args::cb::PIVOTS}},
+            CbEntry{
+                .pages = 1,
+                .page_bytes = tt::round_up(kWordBytes * kNchwCoefWords * max_j, kNocRowReadBytes),
+                .dtype = DataType::FLOAT32,
+                .indices = {nchw_args::cb::COEFS}},
+            CbEntry{
+                .pages = 1,
+                .page_bytes = kNocRowReadBytes * (max_k + (2 * max_wb)),
+                .dtype = DataType::FLOAT32,
+                .indices = {nchw_args::cb::STAGE}},
+            CbEntry{
+                .pages = 1,
+                .page_bytes = tt::round_up(kWordBytes * kSegWords * max_k, kNocRowReadBytes),
+                .dtype = DataType::FLOAT32,
+                .indices = {nchw_args::cb::SEGS}},
+            CbEntry{
+                .pages = 1,
+                .page_bytes = tt::round_up(kSlotBytes * std::max<uint32_t>(1, max_remote), kNocRowReadBytes),
+                .dtype = DataType::FLOAT32,
+                .indices = {nchw_args::cb::GATHER}},
+            CbEntry{
+                .pages = 1,
+                .page_bytes = kNocRowReadBytes,
+                .dtype = DataType::FLOAT32,
+                .indices = {nchw_args::cb::RESULT}},
         };
         if (!resident) {
-            inv.push_back(
-                cb_entry(kNchwStreamRingBatches * kNchwLoadBatchTiles, tile_bytes, in.dtype, {nchw_args::cb::X_RING}));
+            inv.push_back(CbEntry{
+                .pages = kNchwStreamRingBatches * kNchwLoadBatchTiles,
+                .page_bytes = tile_bytes,
+                .dtype = in.dtype,
+                .indices = {nchw_args::cb::X_RING}});
         }
         if (in.write_stats) {
-            inv.push_back(cb_entry(
-                1,
-                tt::round_up(kSlotBytes * n_groups_total, kNocRowReadBytes),
-                DataType::FLOAT32,
-                {nchw_args::cb::STATS_INBOX}));
-            inv.push_back(cb_entry(2 * p.stat_tiles, tile_bytes, in.dtype, {nchw_args::cb::STATS_TILES}));
+            inv.push_back(CbEntry{
+                .pages = 1,
+                .page_bytes = tt::round_up(kSlotBytes * n_groups_total, kNocRowReadBytes),
+                .dtype = DataType::FLOAT32,
+                .indices = {nchw_args::cb::STATS_INBOX}});
+            inv.push_back(CbEntry{
+                .pages = 2 * p.stat_tiles,
+                .page_bytes = tile_bytes,
+                .dtype = in.dtype,
+                .indices = {nchw_args::cb::STATS_TILES}});
         }
         return inv;
     };
@@ -509,6 +573,7 @@ std::optional<BankedSplit> banked_work_split(
         total += static_cast<uint64_t>(r.count) * r.rows;
     }
     std::vector<uint32_t> shares;
+    shares.reserve(runs.size());
     for (const auto& r : runs) {
         shares.push_back(
             static_cast<uint32_t>(std::max<uint64_t>(1, (static_cast<uint64_t>(grid_y) * r.count * r.rows) / total)));
@@ -623,7 +688,7 @@ std::optional<TwoPassSplit> two_pass_work_split(
             uint32_t gather_row = 0;
             for (uint32_t index = 0; index < cps; ++index) {
                 const uint32_t rows = base + (index < rem ? 1 : 0);
-                const uint32_t slots = ceil_div(rows, sub_rows);
+                const uint32_t slots = tt::div_up(rows, sub_rows);
                 EngineCore c;
                 c.core = core_at(sample, col, index);
                 c.root = core_at(sample, col, 0);
@@ -664,8 +729,8 @@ std::pair<uint32_t, uint32_t> assign_stats_roles(
         }
         const uint32_t lo_ch = c.block_col_start * kTile;
         const uint32_t hi_ch = lo_ch + (block_width_tiles * kTile);
-        c.stats_g_lo = std::min(num_groups, ceil_div(lo_ch, cpg));
-        c.stats_g_hi = std::min(num_groups, ceil_div(hi_ch, cpg));
+        c.stats_g_lo = std::min(num_groups, tt::div_up(lo_ch, cpg));
+        c.stats_g_hi = std::min(num_groups, tt::div_up(hi_ch, cpg));
         c.stats_sample = c.first_tile_row / sample_rows_tiles;
         c.stats_rank = 0;
         c.stats_owner = c.core;
@@ -727,8 +792,8 @@ EngineDraft build_engine(
     const uint32_t num_cores = grid_x * grid_y;
     const std::vector<uint32_t>* columns = in.banked_columns.empty() ? nullptr : &in.banked_columns;
 
-    const uint32_t sample_rows_tiles = ceil_div(hw, kTile);
-    const uint32_t tensor_cols_tiles = ceil_div(channels, kTile);
+    const uint32_t sample_rows_tiles = tt::div_up(hw, kTile);
+    const uint32_t tensor_cols_tiles = tt::div_up(channels, kTile);
     uint32_t block_width_tiles = tensor_cols_tiles;
     const uint32_t channels_per_group = channels / num_groups;
     const uint32_t group_lanes = std::min(channels_per_group, kTile);
@@ -821,6 +886,8 @@ EngineDraft build_engine(
     const uint32_t spread_peers = spread_exchange ? group_period_tiles / block_width_tiles : 0;
     const uint32_t spread_tiles =
         group_straddling ? std::min(group_period_tiles, block_width_tiles) : engine_args::SPREAD_MATRICES;
+    // cb_spread_in tiles per run: one row per chunk root of the group period (spread_exchange_tiles_of).
+    const uint32_t spread_in_tiles_per_run = tt::div_up(spread_peers, tt::constants::TILE_HEIGHT);
     if (spread_exchange) {
         std::map<std::pair<uint32_t, uint32_t>, std::vector<size_t>> periods;
         for (size_t i = 0; i < cores.size(); ++i) {
@@ -854,19 +921,24 @@ EngineDraft build_engine(
     for (const auto& c : cores) {
         TT_FATAL(c.masks_tail == 0 || c.block_rows_tiles == block_rows_tiles, "aten_group_norm: tail core block");
     }
-    const uint32_t gather_tiles_per_col = ceil_div(gather_rows, kTile);
+    const uint32_t gather_tiles_per_col = tt::div_up(gather_rows, kTile);
+    TT_FATAL(
+        spread_exchange || block_width_tiles % group_period_tiles == 0,
+        "aten_group_norm: a block of {} tile columns is not whole group periods of {}",
+        block_width_tiles,
+        group_period_tiles);
     const uint32_t load_batch_tiles =
         std::min(nominal_block_tiles, row_slots ? kEngineBankedLoadBatchTiles : kEngineLoadBatchTilesMax);
     const uint32_t store_batch_tiles = std::min(nominal_block_tiles, kEngineStoreBatchTilesMax);
     const bool is_fp32 = in.dtype == DataType::FLOAT32;
     bool streamed = !is_fp32 && (row_slots || sample_rows_tiles * block_width_tiles >= kEngineStreamMinSampleTiles);
     uint32_t stream_cols =
-        streamed ? std::min(slots_nominal, ceil_div(kEngineStreamChunkTiles, block_rows_tiles)) : slots_nominal;
+        streamed ? std::min(slots_nominal, tt::div_up(kEngineStreamChunkTiles, block_rows_tiles)) : slots_nominal;
     if (two_pass) {
         streamed = false;
         stream_cols = 1;
     }
-    const uint32_t stream_chunks = ceil_div(slots_nominal, stream_cols);
+    const uint32_t stream_chunks = tt::div_up(slots_nominal, stream_cols);
     const uint32_t load_ahead_chunks =
         (streamed && stream_chunks > kEngineLoadAheadChunks) ? kEngineLoadAheadChunks : 0;
     const uint32_t handoff_slots = two_pass ? stream_cols : slots_nominal;
@@ -882,23 +954,27 @@ EngineDraft build_engine(
                                              ? std::min(nominal_block_tiles, *output_depth_batches * store_batch_tiles)
                                              : nominal_block_tiles;
 
-    const DataType affine_dtype = in.dtype;         // weight / bias have x's dtype (validated)
-    const DataType stat_dtype = DataType::FLOAT32;  // fp32 DEST
+    const DataType affine_dtype = in.dtype;  // weight / bias have x's dtype (validated)
+    const DataType stat_dtype = kEngineStatDtype;
     const uint32_t handoff_tiles = engine_args::NUM_STATS * std::max(block_width_tiles, handoff_slots);
     const bool exact_pivot = is_fp32 && !spread_exchange && pivot_rows_tiles * block_width_tiles <= handoff_tiles;
-    const bool pivot_grid = in.dtype == DataType::BFLOAT16 && !spread_exchange &&
-                            channels_per_group >= kEnginePivotGridMinGroupChannels &&
-                            ((!group_straddling && channels_per_group % kTile == 0) ||
-                             ceil_div(block_width_tiles * kTile, channels_per_group) <= kEnginePivotGridMaxBlockGroups);
+    const bool pivot_grid =
+        in.dtype == DataType::BFLOAT16 && !spread_exchange && channels_per_group >= kEnginePivotGridMinGroupChannels &&
+        ((!group_straddling && channels_per_group % kTile == 0) ||
+         tt::div_up(block_width_tiles * kTile, channels_per_group) <= kEnginePivotGridMaxBlockGroups);
     const bool exact_eligible = in.dtype == DataType::BFLOAT16;
     const bool exact_stats = exact_eligible;
     const bool exact_normalize = exact_eligible;
     const bool exact_spread = exact_stats && !spread_exchange;
     const bool zero_pivot = exact_stats && !pivot_grid;
     const bool pivot_regime_dynamic = exact_pivot;
+    TT_FATAL(
+        !pivot_regime_dynamic || handoff_tiles > block_width_tiles,
+        "aten_group_norm: the pivot payload has no page for the regime word");
     uint32_t stats_windows = 0;
     uint32_t stats_landing_blocks = 0;
-    const uint32_t stats_row_bytes = kTile * (is_fp32 ? 4 : 2);
+    // One row of a mean / rstd tile: 32 elements of x's dtype (the outputs have x's dtype).
+    const uint32_t stats_row_bytes = kTile * tt::datum_size(tt::tt_metal::datatype_to_dataformat_converter(in.dtype));
     if (in.write_stats) {
         std::tie(stats_windows, stats_landing_blocks) =
             assign_stats_roles(cores, sample_rows_tiles, channels, num_groups, block_width_tiles);
@@ -911,8 +987,8 @@ EngineDraft build_engine(
     namespace cb = engine_args::cb;
     const uint32_t gather_tiles = engine_args::NUM_STATS * gather_tiles_per_col * block_width_tiles;
     const uint32_t affine_tiles = engine_args::NUM_STATS * block_width_tiles;
-    const uint32_t in_tile = tile_bytes_of(in.dtype);
-    const uint32_t stat_tile = tile_bytes_of(stat_dtype);
+    const uint32_t in_tile = tt::tt_metal::tile_size(in.dtype);
+    const uint32_t stat_tile = tt::tt_metal::tile_size(stat_dtype);
     const uint32_t bcast_payloads = two_pass ? 2 : 1;
     std::vector<CbEntry> inv;
     {
@@ -920,17 +996,36 @@ EngineDraft build_engine(
         if (exact_pivot) {
             pivot_src_ids.push_back(cb::PIVOT_SRC_EXACT);
         }
-        inv.push_back(cb_entry(nominal_block_tiles, in_tile, in.dtype, {cb::INPUT_TILES, cb::CENTRED_TILES}));
-        inv.push_back(cb_entry(output_window_tiles, in_tile, in.dtype, {cb::OUTPUT_TILES}));
-        inv.push_back(cb_entry(pivot_rows_tiles * block_width_tiles, in_tile, in.dtype, std::move(pivot_src_ids)));
-        inv.push_back(cb_entry(affine_tiles, tile_bytes_of(affine_dtype), affine_dtype, {cb::AFFINE_ROWS}));
-        inv.push_back(cb_entry(1, tile_bytes_of(DataType::BFLOAT16), DataType::BFLOAT16, {cb::SCALER}));
-        inv.push_back(cb_entry(spread_tiles, stat_tile, stat_dtype, {cb::GROUP_SPREAD}));
+        inv.push_back(CbEntry{
+            .pages = nominal_block_tiles,
+            .page_bytes = in_tile,
+            .dtype = in.dtype,
+            .indices = {cb::INPUT_TILES, cb::CENTRED_TILES}});
+        inv.push_back(CbEntry{
+            .pages = output_window_tiles, .page_bytes = in_tile, .dtype = in.dtype, .indices = {cb::OUTPUT_TILES}});
+        inv.push_back(CbEntry{
+            .pages = pivot_rows_tiles * block_width_tiles,
+            .page_bytes = in_tile,
+            .dtype = in.dtype,
+            .indices = std::move(pivot_src_ids)});
+        inv.push_back(CbEntry{
+            .pages = affine_tiles,
+            .page_bytes = tt::tt_metal::tile_size(affine_dtype),
+            .dtype = affine_dtype,
+            .indices = {cb::AFFINE_ROWS}});
+        inv.push_back(CbEntry{
+            .pages = 1,
+            .page_bytes = tt::tt_metal::tile_size(DataType::BFLOAT16),
+            .dtype = DataType::BFLOAT16,
+            .indices = {cb::SCALER}});
+        inv.push_back(CbEntry{
+            .pages = spread_tiles, .page_bytes = stat_tile, .dtype = stat_dtype, .indices = {cb::GROUP_SPREAD}});
         std::vector<uint32_t> handoff_ids{cb::HANDOFF_OUT};
         if (exact_pivot || pivot_grid) {
             handoff_ids.push_back(cb::PIVOT_REP);
         }
-        inv.push_back(cb_entry(handoff_tiles, stat_tile, stat_dtype, std::move(handoff_ids)));
+        inv.push_back(CbEntry{
+            .pages = handoff_tiles, .page_bytes = stat_tile, .dtype = stat_dtype, .indices = std::move(handoff_ids)});
         std::vector<uint32_t> bcast_ids{cb::BCAST_IN};
         if (exact_pivot) {
             bcast_ids.push_back(cb::PIVOT_FULL);
@@ -941,8 +1036,13 @@ EngineDraft build_engine(
         if (in.write_stats) {
             bcast_ids.push_back(cb::PIVOT_STATS_FP32);
         }
-        inv.push_back(cb_entry(bcast_payloads * handoff_tiles, stat_tile, stat_dtype, std::move(bcast_ids)));
-        inv.push_back(cb_entry(gather_tiles, stat_tile, stat_dtype, {cb::GATHER}));
+        inv.push_back(CbEntry{
+            .pages = bcast_payloads * handoff_tiles,
+            .page_bytes = stat_tile,
+            .dtype = stat_dtype,
+            .indices = std::move(bcast_ids)});
+        inv.push_back(
+            CbEntry{.pages = gather_tiles, .page_bytes = stat_tile, .dtype = stat_dtype, .indices = {cb::GATHER}});
         std::vector<uint32_t> work_a_ids{cb::WORK_A};
         if (exact_stats) {
             work_a_ids.push_back(cb::WORK_A_FP32);
@@ -950,7 +1050,8 @@ EngineDraft build_engine(
         if (in.write_stats && !stats_on_work_b) {
             work_a_ids.push_back(cb::STATS_ROWS);
         }
-        inv.push_back(cb_entry(handoff_tiles, stat_tile, stat_dtype, std::move(work_a_ids)));
+        inv.push_back(CbEntry{
+            .pages = handoff_tiles, .page_bytes = stat_tile, .dtype = stat_dtype, .indices = std::move(work_a_ids)});
         std::vector<uint32_t> work_b_ids{cb::WORK_B};
         if (exact_stats) {
             work_b_ids.push_back(cb::WORK_B_FP32);
@@ -958,33 +1059,39 @@ EngineDraft build_engine(
         if (in.write_stats && stats_on_work_b) {
             work_b_ids.push_back(cb::STATS_ROWS);
         }
-        inv.push_back(cb_entry(handoff_tiles, stat_tile, stat_dtype, std::move(work_b_ids)));
+        inv.push_back(CbEntry{
+            .pages = handoff_tiles, .page_bytes = stat_tile, .dtype = stat_dtype, .indices = std::move(work_b_ids)});
         if (in.write_stats) {
-            inv.push_back(cb_entry(
-                1, std::max(stats_stage_bytes, engine_args::STATS_STAGE_MIN_BYTES), in.dtype, {cb::STATS_STAGE}));
+            inv.push_back(CbEntry{
+                .pages = 1,
+                .page_bytes = std::max(stats_stage_bytes, engine_args::STATS_STAGE_MIN_BYTES),
+                .dtype = in.dtype,
+                .indices = {cb::STATS_STAGE}});
         }
         if (tail_valid_rows != 0) {
-            inv.push_back(cb_entry(1, in_tile, in.dtype, {cb::TAIL_MASK}));
+            inv.push_back(CbEntry{.pages = 1, .page_bytes = in_tile, .dtype = in.dtype, .indices = {cb::TAIL_MASK}});
         }
         if (load_ahead_chunks != 0) {
-            inv.push_back(
-                cb_entry(stream_chunks, engine_args::LOAD_CREDIT_PAGE_BYTES, DataType::BFLOAT16, {cb::LOAD_CREDIT}));
+            inv.push_back(CbEntry{
+                .pages = stream_chunks,
+                .page_bytes = engine_args::LOAD_CREDIT_PAGE_BYTES,
+                .dtype = DataType::BFLOAT16,
+                .indices = {cb::LOAD_CREDIT}});
         }
         if (spread_peers != 0) {
             constexpr uint32_t spread_round_runs = 1 + engine_args::NUM_STATS;
-            inv.push_back(cb_entry(spread_round_runs, stat_tile, stat_dtype, {cb::SPREAD_OUT}));
-            inv.push_back(cb_entry(
-                spread_round_runs * ceil_div(spread_peers, engine_args::TILE_ROWS),
-                stat_tile,
-                stat_dtype,
-                {cb::SPREAD_IN}));
+            inv.push_back(CbEntry{
+                .pages = spread_round_runs, .page_bytes = stat_tile, .dtype = stat_dtype, .indices = {cb::SPREAD_OUT}});
+            inv.push_back(CbEntry{
+                .pages = spread_round_runs * spread_in_tiles_per_run,
+                .page_bytes = stat_tile,
+                .dtype = stat_dtype,
+                .indices = {cb::SPREAD_IN}});
         }
     }
 
     p.two_pass = two_pass;
     p.row_slots = row_slots;
-    p.solve_packed = false;
-    p.solo_group = false;
     p.exact_pivot = exact_pivot;
     p.pivot_regime_dynamic = pivot_regime_dynamic;
     p.pivot_grid = pivot_grid;
@@ -1025,6 +1132,7 @@ EngineDraft build_engine(
     p.spread_channels = spread_channels;
     p.spread_tiles = spread_tiles;
     p.spread_peers = spread_peers;
+    p.spread_in_tiles_per_run = spread_in_tiles_per_run;
     p.num_samples = n_samples;
     p.num_groups = num_groups;
     p.stats_windows = stats_windows;
@@ -1032,10 +1140,6 @@ EngineDraft build_engine(
     p.stats_row_bytes = stats_row_bytes;
     p.handoff_tiles = handoff_tiles;
     p.gather_tiles = gather_tiles;
-    p.solve_tiles = block_width_tiles;
-    p.solve_rows_per_tile = 1;
-    p.row_select_tiles = 0;
-    p.stat_dtype = stat_dtype;
     p.affine_dtype = affine_dtype;
     p.l1_bytes_per_core = inventory_bytes(inv);
     p.cores = std::move(cores);
@@ -1071,7 +1175,7 @@ std::optional<EngineDraft> two_pass_plan(const PlanInputs& in, const EngineDraft
     if (p.tail_valid_rows != 0 || p.group_straddling || p.group_tiles != 1) {
         return std::nullopt;
     }
-    const int64_t row_bytes = static_cast<int64_t>(kEngineTwoPassRingChunks) * tile_bytes_of(in.dtype);
+    const int64_t row_bytes = static_cast<int64_t>(kEngineTwoPassRingChunks) * tt::tt_metal::tile_size(in.dtype);
     int64_t rows = std::max<int64_t>(1, static_cast<int64_t>(in.l1_budget_bytes) / row_bytes);
     std::optional<EngineDraft> best;
     while (rows >= 1) {
@@ -1240,6 +1344,7 @@ void finalize_engine(EnginePlan& p) {
         std::set<size_t> sender_indices;
         for (const auto& g : groups) {
             std::vector<XY> members;
+            members.reserve(g.members.size());
             for (const auto& m : g.members) {
                 members.push_back(m.second);
             }
@@ -1371,7 +1476,7 @@ PlanInputs plan_inputs(const AtenGroupNormParams& attrs, const AtenGroupNormInpu
             break;
         }
         case ProgramPath::ENGINE: {
-            in.banked_columns = banked_columns_of(device, in.grid_x, ceil_div(in.shape[3], kTile));
+            in.banked_columns = banked_columns_of(device, in.grid_x, tt::div_up(in.shape[3], kTile));
             in.l1_budget_bytes = kEngineL1BudgetBytes;
             const EnginePlan& first = solve_engine(in);  // _check_regime
             const uint32_t free_bytes = l1_free_bytes(device);

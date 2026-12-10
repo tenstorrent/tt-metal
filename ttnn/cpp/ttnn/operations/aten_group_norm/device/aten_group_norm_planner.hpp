@@ -8,7 +8,9 @@
 #include <optional>
 #include <vector>
 
+#include <tt-metalium/constants.hpp>
 #include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/tt_backend_api_types.hpp>
 
 #include "ttnn/tensor/tensor.hpp"
 #include "aten_group_norm_device_operation_types.hpp"
@@ -24,31 +26,50 @@
 // budget is a plan input and the program key holds the solved plan's structure (plan_hash_fields).
 namespace ttnn::operations::aten_group_norm::detail {
 
-// ---- knobs the Python only ever uses at one value (units in the name) ----
-constexpr uint32_t kEngineL1BudgetBytes = 1048576;  // engine / lanes L1_BUDGET_BYTES
-constexpr uint32_t kL1BudgetQuantumBytes = 16384;   // engine L1_BUDGET_QUANTUM
-constexpr uint32_t kL1FreeMarginBytes = 4096;       // engine L1_FREE_MARGIN_BYTES
-constexpr uint32_t kNocRowReadBytes = 64;           // NOC_ROW_READ_BYTES (lanes, nchw)
-constexpr uint32_t kSlotBytes = 16;                 // SLOT_BYTES (lanes, nchw)
-constexpr uint32_t kSegWords = 4;                   // SEG_WORDS
-constexpr uint32_t kFaceRowElems = 16;
-// lanes
+// ---- tile geometry (hardware facts) ----
+constexpr uint32_t kFaceRowElems = tt::constants::FACE_WIDTH;  // elements of one face row
+// Bytes of one float32 word (the statistics, pivots and coefficients the reader keeps) and of one float64 (the
+// lanes reader's group sums).
+constexpr uint32_t kWordBytes = tt::datum_size(tt::DataFormat::Float32);
+constexpr uint32_t kFloat64Bytes = static_cast<uint32_t>(sizeof(double));
+// Bytes of one float32 face row: the run every small read (a face row of x, weight or bias) takes, NoC-aligned.
+constexpr uint32_t kNocRowReadBytes = kFaceRowElems * kWordBytes;
+// One statistics record: kSegWords float32 words [pivot, e, rstd, mean], one NoC L1 write of 16 bytes.
+constexpr uint32_t kSegWords = 4;
+constexpr uint32_t kSlotBytes = kSegWords * kWordBytes;
+
+// ---- scheduling choices the Python only ever uses at one value (units in the name; reasons from its knobs) ----
+// Per-core L1 a model is expected to leave to the op's CBs (engine / lanes L1_BUDGET_BYTES).
+constexpr uint32_t kEngineL1BudgetBytes = 1048576;
+// A plan chosen against the free L1 is chosen per quantum of it (one program per 16 KiB, not per byte), with a
+// margin below the lowest L1 allocation (engine L1_BUDGET_QUANTUM, L1_FREE_MARGIN_BYTES).
+constexpr uint32_t kL1BudgetQuantumBytes = 16384;
+constexpr uint32_t kL1FreeMarginBytes = 4096;
+// lanes: reads per reader barrier and writes per writer barrier; cb_out holds this many store batches (the writes
+// of one batch overlap the next batch's compute); the pivot / coefficient / partial tables hold this many windows
+// (the reader fills one while compute uses one); a streamed unit's ring holds this many load batches.
 constexpr uint32_t kLanesLoadBatchTiles = 8;
 constexpr uint32_t kLanesStoreBatchTiles = 8;
 constexpr uint32_t kLanesOutputDepthBatches = 2;
 constexpr uint32_t kLanesTableDepthWindows = 2;
 constexpr uint32_t kLanesStreamRingBatches = 8;
-constexpr uint32_t kLanesCoefsPerWindow = 3;
-// nchw
+constexpr uint32_t kLanesCoefsPerWindow = 3;  // the normalize tables of a window: mean, rstd * weight, bias
+// nchw: as lanes; a core takes at least kNchwMinTilesPerCore tiles (the combine is a fixed cost, so a smaller
+// shape uses fewer cores); the top kNchwWriteNoc1TopRows grid rows write on NoC1 (measured fastest, _core_nocs).
 constexpr uint32_t kNchwLoadBatchTiles = 8;
 constexpr uint32_t kNchwStoreBatchTiles = 8;
 constexpr uint32_t kNchwOutputDepthBatches = 2;
 constexpr uint32_t kNchwStreamRingBatches = 8;
 constexpr uint32_t kNchwMinTilesPerCore = 4;
-constexpr uint32_t kNchwPivotElems = 16;
+constexpr uint32_t kNchwPivotElems = kFaceRowElems;  // a group's pivot: the mean of its first face row
 constexpr uint32_t kNchwWriteNoc1TopRows = 2;
-constexpr uint32_t kNchwCoefWords = 2;
-// engine (aten_group_norm_engine.py)
+constexpr uint32_t kNchwCoefWords = 2;  // words per channel entry of the [w, b] table
+// engine (aten_group_norm_engine.py, its knobs): the pivot is the mean of the sample's first tile row; a core of a
+// sample group owns at least one tile row; reads per reader barrier (row split / banked split: the readers of one
+// bank flood its request path with more), writes per writer hand-over, cb_output_tiles depth in store batches; a
+// streamed block hands over chunks of at least kEngineStreamChunkTiles tiles, only for samples of at least
+// kEngineStreamMinSampleTiles tiles, and loads at most kEngineLoadAheadChunks chunks ahead of compute (all measured);
+// the two-pass input ring holds two sub-blocks (the next loads while this one is worked on).
 constexpr uint32_t kEnginePivotRowsTiles = 1;
 constexpr uint32_t kEngineMinBlockRowsTiles = 1;
 constexpr uint32_t kEngineLoadBatchTilesMax = 8;
@@ -59,6 +80,10 @@ constexpr uint32_t kEngineStreamMinSampleTiles = 2048;
 constexpr uint32_t kEngineLoadAheadChunks = 2;
 constexpr uint32_t kEngineBankedLoadBatchTiles = 2;
 constexpr uint32_t kEngineTwoPassRingChunks = 2;
+// The exact pivot is taken where a group's samples lie within 2^-kEnginePivotTightBits of its first element; the
+// grid pivot looks at kEnginePivotGridSamples elements per group, applies to groups of at least
+// kEnginePivotGridMinGroupChannels channels and blocks of at most kEnginePivotGridMaxBlockGroups narrow groups,
+// and rounds to the step of the group's data times 2^(margin bits) (PIVOT_GRID_* of the engine).
 constexpr uint32_t kEnginePivotTightBits = 6;
 constexpr uint32_t kEnginePivotGridSamples = 4;
 constexpr uint32_t kEnginePivotGridMinGroupChannels = 4;
@@ -66,7 +91,10 @@ constexpr uint32_t kEnginePivotGridMaxBlockGroups = 32;
 constexpr uint32_t kEnginePivotGridTightBits = 2;
 constexpr uint32_t kEnginePivotGridMarginBits = 4;
 constexpr uint32_t kEnginePivotGridTightMarginBits = 0;
-constexpr uint32_t kEnginePivotGridLooseZeroBits = 255;
+constexpr uint32_t kEnginePivotGridLooseZeroBits = 255;  // exact statistics: a loose group centres by zero
+// The engine's statistics pages: float32, the format of the op's fp32 DEST (compute_kernel_config() is fixed). The
+// packed solve and the solo combine need bfloat16 statistics, so neither is reachable.
+constexpr tt::tt_metal::DataType kEngineStatDtype = tt::tt_metal::DataType::FLOAT32;
 
 // x's spec as the planners read it (integers only): the memo key of every solve.
 struct PlanInputs {
@@ -160,7 +188,7 @@ struct EngineVariant {  // root (is_root = 1) first, then worker; absent when it
 };
 struct EnginePlan {
     // Every named compile-time arg of create_program_descriptor's shared_named list that comes from the plan.
-    bool two_pass = false, row_slots = false, solve_packed = false, solo_group = false;
+    bool two_pass = false, row_slots = false;
     bool exact_pivot = false, pivot_regime_dynamic = false, pivot_grid = false, exact_stats = false;
     bool exact_spread = false, exact_normalize = false, zero_pivot = false, group_straddling = false;
     bool write_stats = false, stats_on_work_b = false;
@@ -172,10 +200,10 @@ struct EnginePlan {
     uint32_t output_window_tiles = 0, mcast_send_tiles = 0, group_lanes = 0, group_tiles = 0;
     uint32_t channels_per_group = 0, positions = 0, tail_valid_rows = 0, pivot_positions = 0, pivot_tail_rows = 0;
     uint32_t group_period_tiles = 0, spread_channels = 0, spread_tiles = 0, spread_peers = 0;
+    uint32_t spread_in_tiles_per_run = 0;
     uint32_t num_samples = 0, num_groups = 0;
     uint32_t stats_windows = 0, stats_landing_blocks = 0, stats_row_bytes = 0;
-    uint32_t handoff_tiles = 0, gather_tiles = 0, solve_tiles = 0, solve_rows_per_tile = 0, row_select_tiles = 0;
-    tt::tt_metal::DataType stat_dtype = tt::tt_metal::DataType::FLOAT32;
+    uint32_t handoff_tiles = 0, gather_tiles = 0;
     tt::tt_metal::DataType affine_dtype = tt::tt_metal::DataType::BFLOAT16;
     uint32_t l1_bytes_per_core = 0;
     std::vector<EngineCore> cores;
