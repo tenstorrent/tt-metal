@@ -261,9 +261,7 @@ def _expand_axes(
             if axis in shape_axes:
                 continue
             value_id = "x".join(map(str, value)) if isinstance(value, tuple) else value
-            # The original datacopy/SFPU cases used unpack_to_dest: true.
-            if axis.path[-1] != "unpack_to_dest" or value is not True:
-                suffix.append(f"{axis.label}_{value_id}")
+            suffix.append(f"{axis.label}_{value_id}")
         case_name = "__".join([test_name, *suffix])
         yield case_name, config_dict
 
