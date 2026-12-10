@@ -67,6 +67,21 @@ inline WelfordStats<std::uint16_t> unpad_welford_stats(const WelfordStats<std::u
 }
 
 /**
+ * @brief Rounds a merge's float statistics to bfloat16. With a mesh scale
+ *        above 1, the image padding is first left out (see
+ *        unpad_welford_stats).
+ */
+inline WelfordStats<std::uint16_t> finish_merged_stats(const WelfordStats<float>& merged, float mesh_scale) {
+    if (mesh_scale > 1.0f) {
+        return unpad_welford_stats(merged, mesh_scale);
+    }
+    return {
+        .mean = fp32_to_bf16_truncate(merged.mean),
+        .variance = fp32_to_bf16_truncate(merged.variance),
+        .count = merged.count};
+}
+
+/**
  * @brief Zeroes the rows at and below valid_rows of a 32x32 tile in L1, in the
  *        16x16 face layout.
  * @tparam elem_bytes 2 for bfloat16, 4 for float32.
@@ -238,11 +253,8 @@ inline WelfordStats<float> combine_welford_stats_fp32(
 template <std::uint32_t STRIDE, typename T>
 inline WelfordStats<std::uint16_t> combine_welford_stats(
     T means, T vars, std::uint32_t array_size, std::uint32_t count_per_value) {
-    const WelfordStats<float> result = combine_welford_stats_fp32<STRIDE>(means, vars, array_size, count_per_value);
-    return {
-        .mean = fp32_to_bf16_truncate(result.mean),
-        .variance = fp32_to_bf16_truncate(result.variance),
-        .count = result.count};
+    return finish_merged_stats(
+        combine_welford_stats_fp32<STRIDE>(means, vars, array_size, count_per_value), /*mesh_scale=*/1.0f);
 }
 
 /**
