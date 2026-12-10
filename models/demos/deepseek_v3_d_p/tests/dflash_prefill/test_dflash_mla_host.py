@@ -87,6 +87,51 @@ def test_mla_num_target_layers_is_fail_closed():
     assert DFlashDrafterConfig.from_hf_config(c).num_target_layers is None
 
 
+def test_mla_target_layer_ids_is_fail_closed(expect_error):
+    """Missing or empty target_layer_ids must raise rather than silently substituting K3's preset taps."""
+    c = _hf_dflash2(dflash_config={"block_size": 5})
+    with expect_error(ValueError, "target_layer_ids"):
+        DFlashDrafterConfig.from_hf_config(c)
+    c_empty = _hf_dflash2(dflash_config={"target_layer_ids": []})
+    with expect_error(ValueError, "target_layer_ids"):
+        DFlashDrafterConfig.from_hf_config(c_empty)
+
+
+def test_dflash_tp_shard_kv_follows_verifier_mla_and_indexer():
+    """With config.tp_shard_kv=None on a DSA model (K3.1), _dflash_tp_shard_kv must resolve True to match
+    MLA.set_tp_shard_kv(None) instead of falling back to bool(None) == False."""
+    from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import kimi_k3_1_hf_config
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+
+    rt = TtPrefillRuntime.__new__(TtPrefillRuntime)
+    rt.config = SimpleNamespace(tp_shard_kv=None, mesh_shape=(4, 4), tp_axis=1)
+    rt.hf_config = kimi_k3_1_hf_config()
+    rt.model = SimpleNamespace(layers=[])
+    assert rt._dflash_tp_shard_kv() is True
+
+    # A built MLA layer's resolved tp_shard_kv takes precedence.
+    rt.model = SimpleNamespace(
+        layers=[SimpleNamespace(attention=SimpleNamespace(mla=SimpleNamespace(tp_shard_kv=False)))]
+    )
+    assert rt._dflash_tp_shard_kv() is False
+
+    # Non-DSA model with tp_shard_kv=None stays replicated.
+    rt.model = SimpleNamespace(layers=[])
+    rt.hf_config = SimpleNamespace()
+    assert rt._dflash_tp_shard_kv() is False
+
+
+def test_resolve_mla_kv_lora_rank_reads_checkpoint_config(tmp_path, monkeypatch):
+    import json
+
+    from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_kv_validation import _resolve_mla_kv_lora_rank
+
+    assert _resolve_mla_kv_lora_rank(608, kv_lora_rank=512) == 512
+    (tmp_path / "config.json").write_text(json.dumps({"kv_lora_rank": 384, "qk_rope_head_dim": 96}))
+    monkeypatch.setenv("DFLASH_HF_MODEL", str(tmp_path))
+    assert _resolve_mla_kv_lora_rank(480) == 384
+
+
 def test_gqa_config_unchanged():
     c = SimpleNamespace(
         architectures=["DFlashDraftModel"],

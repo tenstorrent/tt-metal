@@ -662,6 +662,7 @@ def _build_and_serialize_merged_kv_chunk_table(
             num_users=num_users,
             config_id=table.config_id_of(DFLASH_LATENT_CONFIG_NAME),
             stage_layout=dflash_latent["stage_layout"],
+            chunk_size_global=chunk_size_global,
             tp_axis=tp_axis if kv_dedup else None,
         )
 

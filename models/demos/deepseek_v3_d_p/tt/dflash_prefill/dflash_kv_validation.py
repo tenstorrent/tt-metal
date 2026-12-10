@@ -503,8 +503,37 @@ def dflash_latent_cache_pcc_check(
     return min_pcc
 
 
+def _resolve_mla_kv_lora_rank(latent_dim: int, kv_lora_rank: int | None = None) -> int:
+    """Resolve c_kv width for an MLA latent row: explicit arg, else $DFLASH_HF_MODEL/config.json, else latent - 64."""
+    if kv_lora_rank is not None:
+        return int(kv_lora_rank)
+    ckpt = os.environ.get("DFLASH_HF_MODEL", "").strip()
+    if ckpt:
+        cfg_path = Path(ckpt) / "config.json"
+        if cfg_path.is_file():
+            import json
+
+            try:
+                raw = json.loads(cfg_path.read_text())
+                if isinstance(raw, dict):
+                    if isinstance(raw.get("kv_lora_rank"), int):
+                        return raw["kv_lora_rank"]
+                    if isinstance(raw.get("qk_rope_head_dim"), int):
+                        return latent_dim - raw["qk_rope_head_dim"]
+            except (OSError, ValueError):
+                pass
+    return latent_dim - 64
+
+
 def dflash_latent_table_pcc_check(
-    table, slot_id: int, real_len: int, *, read_config_slice, threshold: float, golden_dir: str = None
+    table,
+    slot_id: int,
+    real_len: int,
+    *,
+    read_config_slice,
+    threshold: float,
+    golden_dir: str = None,
+    kv_lora_rank: int | None = None,
 ) -> float | None:
     """Table-readback counterpart of :func:`dflash_latent_cache_pcc_check`: read the latent cache back THROUGH
     the published ``dflash_latent`` config (the migration path) and PCC it. Never raises; None when unchecked."""
@@ -513,6 +542,13 @@ def dflash_latent_table_pcc_check(
     golden_dir = golden_dir or os.environ.get(GOLDEN_KV_ENV, "").strip()
     if not golden_dir:
         logger.info(f"[dflash-pcc] table carries the drafter latent cache but {GOLDEN_KV_ENV} is unset; not checked.")
+        return None
+    latent_path = Path(golden_dir) / LATENT_GOLDEN_FILE
+    if not latent_path.is_file():
+        logger.info(
+            f"[dflash-pcc] table carries the drafter latent cache but {latent_path} does not exist "
+            f"(e.g. GQA golden dir); drafter latent not checked."
+        )
         return None
     config_id = table.config_id_of(DFLASH_LATENT_CONFIG_NAME)
     cfg = table.config(config_id)
@@ -528,10 +564,9 @@ def dflash_latent_table_pcc_check(
     actual = torch.stack(
         [read_config_slice(config_id, layer, slot_id, read_len, latent_dim)[:cmp_len] for layer in layer_rows]
     ).float()
-    # kv_lora_rank is not in the table; 512 for every MLA drafter served here (the k_pe half is the last 64).
-    kv_lora_rank = latent_dim - 64
+    c_kv_rank = _resolve_mla_kv_lora_rank(latent_dim, kv_lora_rank)
     failures: list = []
-    worst = _pcc_latent(f"drafter-latent (slot {slot_id})", golden, actual, kv_lora_rank, threshold, failures)
+    worst = _pcc_latent(f"drafter-latent (slot {slot_id})", golden, actual, c_kv_rank, threshold, failures)
     min_pcc = min(worst.values())
     if failures:
         logger.error(

@@ -84,10 +84,9 @@ def _tap_chunk(mesh_device, drafter, cfg, taps, lo, chunk_global):
         ttnn.deallocate(h_tt)
 
 
-def _check(expected, actual, tag):
-    r = expected.shape[-1] - 64
+def _check(expected, actual, tag, *, kv_lora_rank: int):
     for i in range(expected.shape[0]):
-        for part, cols in (("c_kv", slice(0, r)), ("k_pe", slice(r, None))):
+        for part, cols in (("c_kv", slice(0, kv_lora_rank)), ("k_pe", slice(kv_lora_rank, None))):
             e, a = expected[i, :, cols], actual[i, :, cols]
             ok, pcc = comp_pcc(e, a, PCC_THRESHOLD)
             scale = (a.norm() / e.norm()).item()
@@ -166,7 +165,7 @@ def test_dflash_mla_latent_pcc(
     if lo:
         # A resumed slot must leave the prefix it did not rewrite untouched (here: still zero).
         assert actual[:, :lo].abs().max() == 0, "resume wrote below its kv_actual_global"
-    _check(expected[:, lo:], actual[:, lo:], f"slot{slot_idx}")
+    _check(expected[:, lo:], actual[:, lo:], f"slot{slot_idx}", kv_lora_rank=cfg.kv_lora_rank)
 
 
 def _k31_dflash2_checkpoint() -> Path | None:
@@ -256,7 +255,7 @@ def test_dflash_mla_k31_real_weights_4x4_pcc(mesh_device, device_params, num_lin
     )
     if start_pos:
         assert actual[:, :start_pos].abs().max() == 0, "resume wrote below start_pos"
-    _check(expected, actual[:, start_pos:], f"k31-real-4x4-off{start_pos}")
+    _check(expected, actual[:, start_pos:], f"k31-real-4x4-off{start_pos}", kv_lora_rank=cfg.kv_lora_rank)
 
 
 @pytest.mark.timeout(0)

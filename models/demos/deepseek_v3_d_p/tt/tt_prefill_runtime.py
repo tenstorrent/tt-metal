@@ -680,9 +680,23 @@ class TtPrefillRuntime:
             )
 
     def _dflash_tp_shard_kv(self) -> bool:
-        """Whether the MLA drafter's latent cache is TP-deduped: the same switch as the verifier's KVPE
-        (``config.tp_shard_kv``; None means dense-not-deduped, see TtPrefillRuntimeConfig)."""
-        return bool(self.config.tp_shard_kv) and self.config.mesh_shape[self.config.tp_axis] > 1
+        """Whether the MLA drafter's latent cache is TP-deduped: follows the verifier MLA's resolved setting.
+
+        On a DSA model (K3.1), ``MLA.set_tp_shard_kv(None)`` dedups whenever ``tp_factor > 1`` even if
+        ``config.tp_shard_kv`` is left ``None``. Read the resolved flag off the built verifier MLA when present
+        (so a model built with ``None`` agrees with the drafter), falling back to ``resolve_has_indexer`` on
+        ranks without MLA layers."""
+        for layer in getattr(self.model, "layers", ()) or ():
+            attn = getattr(layer, "attention", None)
+            mla = getattr(attn, "mla", attn)
+            if mla is not None and hasattr(mla, "tp_shard_kv"):
+                return bool(mla.tp_shard_kv)
+        tp_multi = self.config.mesh_shape[self.config.tp_axis] > 1
+        if self.config.tp_shard_kv is None:
+            from models.demos.deepseek_v3_d_p.tt.mla.indexer import resolve_has_indexer
+
+            return bool(self.hf_config is not None and resolve_has_indexer(self.hf_config)) and tp_multi
+        return bool(self.config.tp_shard_kv) and tp_multi
 
     def _dflash_caches(self) -> tuple:
         """The drafter's caller-owned caches, positionally, as its ``forward`` takes them: ``(latent,)`` for an

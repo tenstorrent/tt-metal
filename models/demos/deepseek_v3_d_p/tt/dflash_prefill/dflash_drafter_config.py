@@ -160,20 +160,45 @@ class DFlashDrafterConfig:
 
     @classmethod
     def _from_hf_config_mla(cls, c) -> "DFlashDrafterConfig":
-        """MLA drafter (K3 DFlash2 / Inferact DSpark). NOT yet checked against a real ``config.json``: keys
-        are read where TorchSpec's configs put them, and the K3 DFlash2 preset fills anything absent EXCEPT
-        ``num_target_layers``, which stays fail-closed (None) so the runtime's verifier cross-check rejects
-        a checkpoint that does not declare its target."""
+        """MLA drafter (K3 / K3.1 DFlash2, Inferact DSpark). Verified against the released
+        ``RadixArk/Kimi-K3.1-Dflash2-Preview/config.json``: taps, block and mask token sit under
+        ``dflash_config``, MLA widths and ``num_target_layers`` at the top level, and YaRN under
+        ``rope_scaling`` / ``rope_parameters``.
+
+        ``num_target_layers`` and ``target_layer_ids`` are fail-closed (missing ``target_layer_ids`` raises
+        ``ValueError`` rather than silently substituting K3's 5 taps). Any other key absent from the checkpoint
+        falls back to the K3 DFlash2 preset and is logged."""
+        from loguru import logger
+
         rs = dict(getattr(c, "rope_scaling", None) or getattr(c, "rope_parameters", None) or {})
         dfc = dict(getattr(c, "dflash_config", None) or {})
         d = kimi_k3_dflash2_mla_config()
+        fallback_fields: list[str] = []
 
         def get(name, default):
             v = getattr(c, name, None)
-            return default if v is None else v
+            if v is None:
+                fallback_fields.append(name)
+                return default
+            return v
+
+        def get_rs(name, default):
+            if name not in rs or rs[name] is None:
+                fallback_fields.append(f"rope.{name}")
+                return default
+            return rs[name]
 
         taps = dfc.get("target_layer_ids", getattr(c, "target_layer_ids", None))
-        return cls(
+        if not taps:
+            raise ValueError(
+                "MLA drafter config.json must declare non-empty `target_layer_ids` (under `dflash_config` or "
+                "at top level); refusing to fall back to the K3 preset taps"
+            )
+        rope_theta = rs.get("rope_theta") or getattr(c, "rope_theta", None)
+        if rope_theta is None:
+            fallback_fields.append("rope_theta")
+            rope_theta = d.rope_theta
+        cfg = cls(
             attention_mode="mla",
             hidden_size=int(get("hidden_size", d.hidden_size)),
             head_dim=int(get("v_head_dim", d.head_dim)),
@@ -185,17 +210,23 @@ class DFlashDrafterConfig:
             rms_norm_eps=float(get("rms_norm_eps", d.rms_norm_eps)),
             block_size=int(dfc.get("block_size", get("block_size", d.block_size))),
             mask_token_id=int(dfc.get("mask_token_id", get("mask_token_id", d.mask_token_id))),
-            target_layer_ids=tuple(taps) if taps is not None else d.target_layer_ids,
-            rope_theta=float(rs.get("rope_theta") or getattr(c, "rope_theta", None) or d.rope_theta),
-            rope_factor=float(rs.get("factor", d.rope_factor)),
-            rope_beta_fast=float(rs.get("beta_fast", d.rope_beta_fast)),
-            rope_beta_slow=float(rs.get("beta_slow", d.rope_beta_slow)),
-            rope_orig_max_pos=int(rs.get("original_max_position_embeddings", d.rope_orig_max_pos)),
-            rope_mscale=float(rs.get("mscale", d.rope_mscale)),
-            rope_mscale_all_dim=float(rs.get("mscale_all_dim", d.rope_mscale_all_dim)),
+            target_layer_ids=tuple(int(t) for t in taps),
+            rope_theta=float(rope_theta),
+            rope_factor=float(get_rs("factor", d.rope_factor)),
+            rope_beta_fast=float(get_rs("beta_fast", d.rope_beta_fast)),
+            rope_beta_slow=float(get_rs("beta_slow", d.rope_beta_slow)),
+            rope_orig_max_pos=int(get_rs("original_max_position_embeddings", d.rope_orig_max_pos)),
+            rope_mscale=float(get_rs("mscale", d.rope_mscale)),
+            rope_mscale_all_dim=float(get_rs("mscale_all_dim", d.rope_mscale_all_dim)),
             kv_lora_rank=int(get("kv_lora_rank", d.kv_lora_rank)),
             qk_rope_head_dim=int(get("qk_rope_head_dim", d.qk_rope_head_dim)),
         )
+        if fallback_fields:
+            logger.warning(
+                f"MLA drafter config fell back to K3 DFlash2 preset defaults for missing fields: "
+                f"{', '.join(fallback_fields)}"
+            )
+        return cfg
 
     @classmethod
     def from_pretrained(cls, path: str) -> "DFlashDrafterConfig":
