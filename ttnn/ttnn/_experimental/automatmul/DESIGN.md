@@ -7389,6 +7389,61 @@ Each gap gives the suspected mechanism and the probe that would settle it.
     cost. The screen (first m blocks, then the last period) is within 1 % at 32-64 of 160 blocks (pcn 45 ibw 1: 8
     blocks +17 %, 16 +6 %, 32 +1.3 %, 64 -0.1 %). C++ 0.35-0.4 s an il_head candidate full, ~0.15 s screened; with
     780-800 il_head candidates in the band (321 layouts) a cold shape is ~120-300 s, over the 5 s fallback: reported.
+  - **The merge rule: R (accepted), W refuted by the row probe** (exabox 270148, qb2-120-p03t06 d1-d3; resets and the
+    container removal rc 0; `results/out_270148`, `analysis/pr10_an.py` against `results/pred10/`, written before the
+    job). Row 3's west readers into door 5 (their own row), x 1 -> x 6: measured 95 94 94 89 82 72 k cycles (d1), 94 94
+    92 90 84 64 (d2); R predicts 89 89 89 87 75 60 (the nearest reader fastest), W the reverse (77 .. 92); 11 readers
+    into door 4 or 5: R orders them, W reverses the west side. Mean |error| over d1's cases R 0.083, W 0.099; the
+    pool and iSLIP options equal R there. The device's merge is R's (round robin per output: the documented crossbar
+    rule), only less steep. The probe's absolute times (one bank a reader, 139 KB apart: 4-13 % fast on one door,
+    ~16 % on all banks) are GDDR row locality (`results/pr10/`, passed to CMO's door term).
+  - **B&B in the standalone (`analysis/ilbb.cpp`, option (c)):** `_simulate_il`'s coupled loop (C++ port) around the
+    request read, simulate's output tail and estimate's period / dispatch floor; prices bit-identical to the Python
+    reference (`bbcheck.py`, il_q27 a09u14 pcn 3 ibw 4 57.468 / 57.561, pcn 3 ibw 5 57.761 / 57.362, pcn 4 ibw 4 60.119
+    / 60.664, pcn 5 ibw 4 58.721 / 58.423 us at 1.35 / 1.349 GHz). Abandon test (a hard bound on C_last from now:
+    every door's unaccepted reads x its channel time per read after max(now, its channel's next free); every response
+    link's unsent response packets x FL after max(now, its next free); then one block of compute; every group's known
+    compute + its remaining blocks x the block time + the reload): no read leaves a channel faster or crosses a link
+    faster, and no block computes faster, so T >= post(bound) for every state. **The F_MAX bound is not valid:** T is
+    not monotone in the clock (il_q27 pcn 3 ibw 5: 57.761 us at 1.35 GHz, 57.362 at 1.349: gating), so the B&B runs
+    at the solved clock (one run, bounded in its own run). il_q27 on chip 0's harvest: 518 candidates, 516 abandoned
+    (12 % of the requests issued), 2.06 s on 1 thread, 0.35 s on 8, 0.26 s on 14 (unpruned 3.1 s on 14 threads); the
+    argmin (pcn 3 ibw 5, 57.362) equals the unpruned run's.
+  - **il_head under B&B (rule R, the solved clock; `ORDER=bound`: best-first by each candidate's whole-run capacity
+    bound, which skips every candidate whose bound reaches the best without simulating it).** The link bound (unsent
+    response packets x FL on the busiest response link) brings the whole-run bound to 0.93-0.97 of T (door-only: 0.83
+    on chip 0's pick); without it 67 % of the requests are simulated instead of 19 %. Picks and cold times (s at 1 / 8
+    / 14 threads; the planner has no thread pool: std::thread workers, an atomic best):
+    | harvest | pick (T us) | 1 | 8 | 14 | simulated |
+    |---|---|---|---|---|---|
+    | Galaxy chip 0 (a09u14 c0) | pcn 81 ibw 1 1x3 tt (807.6) | 124 | 26 | 10-20 | 609 / 802 |
+    | Galaxy chip 1 (column 10 off) | pcn 97 ibw 1 1x1 tt (819.9) | 56 | 12 | 4-10 | 375 / 802 |
+    | QB2 p01t06 d1 | pcn 115 ibw 1 1x1 tt (827.0) | 7.5 | 1.8 | 1.2-1.8 | 88 / 785 |
+    | QB2 p01t06 d0 | pcn 89 ibw 1 1x1 tt (823.5) | 69 | 15 | 7-12 | 391 / 785 |
+    | QB2 p03t06 d0 | pcn 115 ibw 1 1x1 tt (828.0) | - | - | 1.1 | 90 / 785 |
+    | QB2 p03t06 d1 | pcn 33 ibw 1 1x3 amm (816.9) | 143 | 20 | 15-29 | 761 / 785 |
+    | QB2 p03t06 d2 | pcn 33 ibw 1 1x3 amm (815.7) | 126 | 19 | 14 | 749 / 785 |
+    | QB2 p03t06 d3 | pcn 97 ibw 1 1x1 amm (815.2) | 123 | 26 | 14-20 | 740 / 785 |
+    The cost is the count of near-tied candidates (whole-run bound below the best: 88-90 on p01t06 d1 / p03t06 d0,
+    609-761 on chip 0 and p03t06 d1-d3), each simulated to ~25-30 % of its requests before its bound passes the best;
+    14-thread times vary by up to 2x with the order the threads reach the best. The argmin equals the unpruned run's on
+    chip 0 and chip 1. il_q27 on chip 0: 2.1 / 0.35 / 0.26 s. Over the 5 s target except QB2 p01t06 d1 and p03t06 d0:
+    the planning-time trade-off is with the user.
+  - **Persisted plans (not built):** extending AMM_CACHE_DIR (today the clock contours, clock.cpp cache_dir()) to il
+    plans needs a key of the op shape (Mt, Kt, Nt, dtype, fidelity, I/O, w_tb, the strip segments, the call epilogue),
+    the die's harvest (enabled Tensix columns, i.e. the il_readers layout and the geometry) and the clock contour's key
+    (TDP and the die's contour id), plus the model version (a hash of the cost constants and the il code), so a contour
+    or model change invalidates; the plan record: the chosen 1D config and its T; written atomically per key, read
+    before choose().
+  - **A row-change cost at the door (sensitivity for CMO's job 270197, not priced):** +5 / +8 cycles a read that
+    changes the door's 2 KB row: QB2 pcn 122 ibw 2 1030 -> 1079 / 1071 us on p03t06 d1 (measured 1059-1070), 933 ->
+    995 / 1132 on p01t06 d1 (1022); il_head Galaxy free replays -3.8..+2.2 % -> -1.3..+3.6 % / +4..+11 %; il_q27 all
+    banks -3 / -4 % -> -1 % / +5..9 %; but tra -1 % -> +15 / +34 %, one door -2 % -> +19 / +32 %, the pr10 probe 0.066
+    -> 0.149 / 0.245 mean |error|: a flat cost per row change is refuted; the picks move within ibw 1 (chip 0 pcn 85,
+    chip 1 pcn 93, p01t06 d1 pcn 150, p03t06 d1 pcn 97 at +5).
+  - **Device checks queued:** 270211 (Galaxy chips 0 / 1: pcn 81 ibw 1 1x3, pcn 97 ibw 1 1x1, pcn 45 ibw 1, tt, ABBA),
+    270279 (QB2 p03t06 dies 0-3: each die's pick, pcn 45 ibw 1, pcn 20 ibw 8, tt, ABBA; d0's pick is p01t06 d1's pcn
+    115 ibw 1, which p03t06 d0's harvest (columns 1-7, 11-13, 15, 16; p01t06 d1: 1-7, 10-14) also picks).
 - **IBW-2: the launch order by column (§2.33); measured, not landed.** The kernel starts follow the physical column
   (row 3: x 10 0, 11 123, 7 158, 6 170, 13 234, 12 247, 5 310, 15 354, 14 364, 4 459, 3 465, 2 631, 1 639 cycles; rows
   4-7 +70 to +99; five dies within +-10; x 16 never measured); its source on the dispatch side is unknown. Giving each
