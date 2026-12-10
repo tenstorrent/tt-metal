@@ -33,6 +33,7 @@
 #include <new>
 
 #include "api/dataflow/dataflow_api.h"
+#include "hostdev/saturn_packet_header.hpp"
 #include "tt_metal/fabric/hw/inc/saturn/router_core.hpp"
 #include "tt_metal/fabric/hw/inc/saturn/soft_dma_interface.hpp"
 

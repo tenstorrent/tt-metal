@@ -16,6 +16,7 @@
 #include <cstdint>
 
 #include "hostdev/fabric_edm_packet_header.hpp"
+#include "hostdev/saturn_packet_header.hpp"
 #include "router_types.hpp"
 #include "address_patcher.hpp"
 
