@@ -4,6 +4,7 @@
 #pragma once
 
 #include <optional>
+#include <tuple>
 #include <vector>
 
 #include "ttnn/tensor/tensor.hpp"
@@ -11,7 +12,7 @@
 
 namespace ttnn {
 
-// ATen native_batch_norm: returns {out, save_mean, save_invstd}; in training the running stats are updated in place.
+// ATen native_batch_norm: returns (out, save_mean, save_invstd); in training the running stats are updated in place.
 //
 //   x                          bfloat16 / float32, TILE, interleaved, rank >= 2 (dim 1 = channels)
 //   weight, bias               optional (C,) TILE tensors
@@ -20,7 +21,7 @@ namespace ttnn {
 //   output_tensors             preallocated outputs in return order (empty or 3 entries, each may be nullopt)
 //
 // Malformed calls throw std::invalid_argument (ValueError); a non-TILE x throws UnsupportedAxisValue.
-std::vector<Tensor> aten_batch_norm(
+std::tuple<Tensor, Tensor, Tensor> aten_batch_norm(
     const Tensor& x,
     const std::optional<Tensor>& weight,
     const std::optional<Tensor>& bias,

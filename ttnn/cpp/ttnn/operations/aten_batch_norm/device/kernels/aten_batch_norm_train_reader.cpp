@@ -107,10 +107,10 @@ void kernel_main() {
 
     // ---- runtime args ----
     const uint32_t x_addr = get_common_arg_val<uint32_t>(common::X_ADDR);
-    [[maybe_unused]] const uint32_t weight_addr = get_arg_val<uint32_t>(rt::WEIGHT_ADDR);
-    [[maybe_unused]] const uint32_t bias_addr = get_arg_val<uint32_t>(rt::BIAS_ADDR);
-    [[maybe_unused]] const uint32_t rmean_addr = get_arg_val<uint32_t>(rt::RMEAN_ADDR);
-    [[maybe_unused]] const uint32_t rvar_addr = get_arg_val<uint32_t>(rt::RVAR_ADDR);
+    [[maybe_unused]] const uint32_t weight_addr = get_common_arg_val<uint32_t>(common::WEIGHT_ADDR);
+    [[maybe_unused]] const uint32_t bias_addr = get_common_arg_val<uint32_t>(common::BIAS_ADDR);
+    [[maybe_unused]] const uint32_t rmean_addr = get_common_arg_val<uint32_t>(common::RMEAN_ADDR);
+    [[maybe_unused]] const uint32_t rvar_addr = get_common_arg_val<uint32_t>(common::RVAR_ADDR);
     const uint32_t c_lo = get_arg_val<uint32_t>(rt::C_LO);
     const uint32_t c_count = get_arg_val<uint32_t>(rt::C_COUNT);
     const bool wait_for_predecessor = get_arg_val<uint32_t>(rt::WAIT_FOR_PREDECESSOR) != 0;  // staggered start

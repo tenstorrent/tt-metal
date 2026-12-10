@@ -5,10 +5,12 @@
 
 #include <array>
 #include <bit>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <tt-metalium/constants.hpp>
@@ -35,8 +37,8 @@ constexpr uint32_t kXDepth = planner::kXCbDepthBlocks;
 constexpr uint32_t kOutDepth = planner::kOutCbDepthBlocks;
 // Training channels outer keeps two parameter windows (the next one staged while compute reads the current one).
 constexpr uint32_t kOuterParamWindows = 2;
-// cb_save_tiles: one save_mean and one save_invstd tile (the kernels' bn::SAVE_SCRATCH_PAGES).
-constexpr uint32_t kSaveScratchPages = 2;
+// Page counts and record sizes shared with the kernels.
+namespace sz = ::aten_batch_norm::sizes;
 
 std::string bn_kernel_path(const char* name) { return std::string(kKernelDir) + name; }
 
@@ -61,6 +63,24 @@ void bn_check_cb_ids() {
 }
 
 Buffer* bn_param_buffer(const std::optional<Tensor>& t) { return t.has_value() ? t->buffer() : nullptr; }
+
+// Buffers in slot order as an argument list (a nullptr, an absent parameter, is written as 0 with no binding).
+template <size_t N>
+KernelDescriptor::RTArgList bn_buffer_args(const std::array<Buffer*, N>& buffers) {
+    KernelDescriptor::RTArgList list;
+    list.reserve(N);
+    for (Buffer* buffer : buffers) {
+        list.push_back(buffer);
+    }
+    return list;
+}
+
+// A hit writes a slot only when its value changed.
+void refresh_slot(RuntimeArgsData& args, uint32_t slot, uint32_t value) {
+    if (args[slot] != value) {
+        args[slot] = value;
+    }
+}
 
 // The parameter's accessor tensor: absent parameters bind x's accessor as a placeholder (never read).
 const Buffer& bn_accessor_buffer(const std::optional<Tensor>& t, const Tensor& x) {
@@ -158,7 +178,7 @@ ProgramDescriptor AtenBatchNormEvalProgramFactory::create_descriptor(
     desc.cbs.push_back(bn_cb(cb::PARAM_ROWS, num_params * st.table_tiles, st.page_bytes, st.dtype, cores));
     desc.cbs.push_back(bn_cb(cb::SAVE_MEAN_VALUES, st.table_tiles, fp32_page_bytes, DataType::FLOAT32, cores));
     desc.cbs.push_back(bn_cb(cb::SAVE_INVSTD_VALUES, st.table_tiles, fp32_page_bytes, DataType::FLOAT32, cores));
-    desc.cbs.push_back(bn_cb(cb::SAVE_TILES, kSaveScratchPages, save_page_bytes, DataType::FLOAT32, cores));
+    desc.cbs.push_back(bn_cb(cb::SAVE_TILES, sz::SAVE_SCRATCH_PAGES, save_page_bytes, DataType::FLOAT32, cores));
     if (!geo.rowcol()) {
         desc.cbs.push_back(bn_cb(cb::CHANNEL_SCALE, st.table_tiles, fp32_page_bytes, DataType::FLOAT32, cores));
         desc.cbs.push_back(bn_cb(cb::CHANNEL_SHIFT, st.table_tiles, fp32_page_bytes, DataType::FLOAT32, cores));
@@ -166,7 +186,7 @@ ProgramDescriptor AtenBatchNormEvalProgramFactory::create_descriptor(
         desc.cbs.push_back(bn_cb(cb::OPERAND_SCALE, st.table_tiles, fp32_page_bytes, DataType::FLOAT32, cores));
         desc.cbs.push_back(bn_cb(cb::OPERAND_SHIFT, st.table_tiles, fp32_page_bytes, DataType::FLOAT32, cores));
     }
-    desc.cbs.push_back(bn_cb(cb::SAVE_ROWS, 2 * st.table_tiles, st.page_bytes, st.dtype, cores));
+    desc.cbs.push_back(bn_cb(cb::SAVE_ROWS, sz::SAVE_ROWS_PARAMS * st.table_tiles, st.page_bytes, st.dtype, cores));
     if (plan.rowcol_mcast) {
         desc.cbs.push_back(bn_cb(cb::PARAM_LANDING, num_params * geo.C, 2 * st.slot_bytes, st.dtype, cores));
     }
@@ -210,7 +230,15 @@ ProgramDescriptor AtenBatchNormEvalProgramFactory::create_descriptor(
             TensorAccessorArgs(bn_accessor_buffer(*p, x)).append_to(ct);
         }
     }
-    reader.emplace_common_runtime_args({x.buffer()});
+    {
+        std::array<Buffer*, eval_reader_common::COUNT> common{};
+        common[eval_reader_common::X_ADDR] = x.buffer();
+        common[eval_reader_common::WEIGHT_ADDR] = bn_param_buffer(t.weight);
+        common[eval_reader_common::BIAS_ADDR] = bn_param_buffer(t.bias);
+        common[eval_reader_common::RMEAN_ADDR] = bn_param_buffer(t.running_mean);
+        common[eval_reader_common::RVAR_ADDR] = bn_param_buffer(t.running_var);
+        reader.emplace_common_runtime_args(bn_buffer_args(common));
+    }
     reader.config = ReaderConfigDescriptor{};
 
     // ---- compute ----
@@ -280,7 +308,13 @@ ProgramDescriptor AtenBatchNormEvalProgramFactory::create_descriptor(
         TensorAccessorArgs(*save_mean.buffer()).append_to(ct);
         TensorAccessorArgs(*save_invstd.buffer()).append_to(ct);
     }
-    writer.emplace_common_runtime_args({out.buffer(), save_mean.buffer(), save_invstd.buffer()});
+    {
+        std::array<Buffer*, eval_writer_common::COUNT> common{};
+        common[eval_writer_common::OUT_ADDR] = out.buffer();
+        common[eval_writer_common::SAVE_MEAN_ADDR] = save_mean.buffer();
+        common[eval_writer_common::SAVE_INVSTD_ADDR] = save_invstd.buffer();
+        writer.emplace_common_runtime_args(bn_buffer_args(common));
+    }
     writer.config = WriterConfigDescriptor{};
 
     // ---- per-core args ----
@@ -289,16 +323,12 @@ ProgramDescriptor AtenBatchNormEvalProgramFactory::create_descriptor(
     writer.runtime_args.reserve(plan.num_cores);
     for (uint32_t k = 0; k < plan.num_cores; ++k) {
         const CoreCoord& core = plan.cores[k];
-        std::vector<std::variant<uint32_t, Buffer*>> r(eval_reader_rt::COUNT, 0u);
-        r[eval_reader_rt::WEIGHT_ADDR] = bn_param_buffer(t.weight);
-        r[eval_reader_rt::BIAS_ADDR] = bn_param_buffer(t.bias);
-        r[eval_reader_rt::RMEAN_ADDR] = bn_param_buffer(t.running_mean);
-        r[eval_reader_rt::RVAR_ADDR] = bn_param_buffer(t.running_var);
+        std::vector<uint32_t> r(eval_reader_rt::COUNT);
         r[eval_reader_rt::TILE_START] = plan.tile_start[k];
         r[eval_reader_rt::CORE_TILES] = plan.core_tiles[k];
         r[eval_reader_rt::SAVE_LO] = plan.save_lo[k];
         r[eval_reader_rt::SAVE_COUNT] = plan.save_count[k];
-        reader.emplace_runtime_args(core, r);
+        reader.runtime_args.emplace_back(core, std::move(r));
 
         std::vector<uint32_t> c(eval_compute_rt::COUNT);
         c[eval_compute_rt::TILE_START] = plan.tile_start[k];
@@ -341,36 +371,25 @@ void AtenBatchNormEvalProgramFactory::override_runtime_arguments(
     const AtenBatchNormInputs& t,
     std::vector<Tensor>& outputs,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    // The key pins the work split and every per-core count; a hit writes the tensor addresses and eps.
-    auto addr = [](const std::optional<Tensor>& p) {
+    // The key pins the work split and every per-core arg; a hit rewrites what it leaves out, all common args (the
+    // tensor addresses, eps), each only when it changed.
+    auto address = [](const Tensor& tensor) { return static_cast<uint32_t>(tensor.buffer()->address()); };
+    auto param_address = [](const std::optional<Tensor>& p) {
         return p.has_value() ? static_cast<uint32_t>(p->buffer()->address()) : 0u;
     };
-    GetCommonRuntimeArgs(program, kernel_index::READER)[eval_reader_common::X_ADDR] =
-        static_cast<uint32_t>(t.x.buffer()->address());
+    auto& reader = GetCommonRuntimeArgs(program, kernel_index::READER);
+    refresh_slot(reader, eval_reader_common::X_ADDR, address(t.x));
+    refresh_slot(reader, eval_reader_common::WEIGHT_ADDR, param_address(t.weight));
+    refresh_slot(reader, eval_reader_common::BIAS_ADDR, param_address(t.bias));
+    refresh_slot(reader, eval_reader_common::RMEAN_ADDR, param_address(t.running_mean));
+    refresh_slot(reader, eval_reader_common::RVAR_ADDR, param_address(t.running_var));
     auto& writer = GetCommonRuntimeArgs(program, kernel_index::WRITER);
-    writer[eval_writer_common::OUT_ADDR] = static_cast<uint32_t>(outputs[output_index::OUT].buffer()->address());
-    writer[eval_writer_common::SAVE_MEAN_ADDR] =
-        static_cast<uint32_t>(outputs[output_index::SAVE_MEAN].buffer()->address());
-    writer[eval_writer_common::SAVE_INVSTD_ADDR] =
-        static_cast<uint32_t>(outputs[output_index::SAVE_INVSTD].buffer()->address());
+    refresh_slot(writer, eval_writer_common::OUT_ADDR, address(outputs[output_index::OUT]));
+    refresh_slot(writer, eval_writer_common::SAVE_MEAN_ADDR, address(outputs[output_index::SAVE_MEAN]));
+    refresh_slot(writer, eval_writer_common::SAVE_INVSTD_ADDR, address(outputs[output_index::SAVE_INVSTD]));
     // eps is left out of the key: re-applied here.
-    GetCommonRuntimeArgs(program, kernel_index::COMPUTE)[eval_compute_common::EPS_BITS] = bn_eps_bits(attrs);
-
-    const uint32_t w = addr(t.weight);
-    const uint32_t b = addr(t.bias);
-    const uint32_t rm = addr(t.running_mean);
-    const uint32_t rv = addr(t.running_var);
-    auto& grid = GetRuntimeArgs(program, kernel_index::READER);
-    for (auto& column : grid) {
-        for (auto& args : column) {
-            if (args.size() > 0) {
-                args[eval_reader_rt::WEIGHT_ADDR] = w;
-                args[eval_reader_rt::BIAS_ADDR] = b;
-                args[eval_reader_rt::RMEAN_ADDR] = rm;
-                args[eval_reader_rt::RVAR_ADDR] = rv;
-            }
-        }
-    }
+    auto& compute = GetCommonRuntimeArgs(program, kernel_index::COMPUTE);
+    refresh_slot(compute, eval_compute_common::EPS_BITS, bn_eps_bits(attrs));
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -405,10 +424,10 @@ ProgramDescriptor AtenBatchNormTrainProgramFactory::create_descriptor(
     ProgramDescriptor desc;
     desc.cbs.push_back(bn_cb(cb::X_TILES, plan.x_pages, x_page_bytes, x.dtype(), cores));
     desc.cbs.push_back(bn_cb(cb::OUT_TILES, plan.out_pages, out_page_bytes, out.dtype(), cores));
-    desc.cbs.push_back(bn_cb(cb::SAVE_TILES, kSaveScratchPages, save_page_bytes, DataType::FLOAT32, cores));
+    desc.cbs.push_back(bn_cb(cb::SAVE_TILES, sz::SAVE_SCRATCH_PAGES, save_page_bytes, DataType::FLOAT32, cores));
     desc.cbs.push_back(bn_cb(cb::GATHER_VALUES, plan.num_gather_values, fp32_page_bytes, DataType::FLOAT32, cores));
     desc.cbs.push_back(
-        bn_cb(cb::STAT_GATHER, plan.max_owned_groups, planner::kGroupRecordBytes, DataType::FLOAT32, cores));
+        bn_cb(cb::STAT_GATHER, plan.max_owned_groups, sz::GROUP_RECORD_BYTES, DataType::FLOAT32, cores));
     desc.cbs.push_back(bn_cb(cb::STAT_ROWS, 1, planner::kStatRowsBytes, DataType::FLOAT32, cores));
     if (num_params > 0) {
         const uint32_t windows = geo.rowcol() ? 1 : kOuterParamWindows;
@@ -416,11 +435,14 @@ ProgramDescriptor AtenBatchNormTrainProgramFactory::create_descriptor(
             bn_cb(cb::PARAM_ROWS, windows * num_params * st.table_tiles, st.page_bytes, st.dtype, cores));
     }
     if (!geo.rowcol()) {
-        desc.cbs.push_back(bn_cb(cb::MOMENTS_RAW, 2, fp32_page_bytes, DataType::FLOAT32, cores));
-        desc.cbs.push_back(bn_cb(cb::MOMENTS, 2, fp32_page_bytes, DataType::FLOAT32, cores));
-        desc.cbs.push_back(bn_cb(cb::CHANNEL_SCALARS, 2, fp32_page_bytes, DataType::FLOAT32, cores));
+        desc.cbs.push_back(
+            bn_cb(cb::MOMENTS_RAW, sz::STAT_PARTIAL_PAGES, fp32_page_bytes, DataType::FLOAT32, cores));
+        desc.cbs.push_back(bn_cb(cb::MOMENTS, sz::STAT_PARTIAL_PAGES, fp32_page_bytes, DataType::FLOAT32, cores));
+        desc.cbs.push_back(
+            bn_cb(cb::CHANNEL_SCALARS, sz::STAT_PARTIAL_PAGES, fp32_page_bytes, DataType::FLOAT32, cores));
     } else {
-        desc.cbs.push_back(bn_cb(cb::STAT_PARTIALS, 2, fp32_page_bytes, DataType::FLOAT32, cores));
+        desc.cbs.push_back(
+            bn_cb(cb::STAT_PARTIALS, sz::STAT_PARTIAL_PAGES, fp32_page_bytes, DataType::FLOAT32, cores));
         desc.cbs.push_back(bn_cb(cb::SAMPLE_SHIFT, 1, x_page_bytes, x.dtype(), cores));
         desc.cbs.push_back(bn_cb(cb::OPERAND_SCALE, 1, fp32_page_bytes, DataType::FLOAT32, cores));
         desc.cbs.push_back(bn_cb(cb::OPERAND_SHIFT, 1, fp32_page_bytes, DataType::FLOAT32, cores));
@@ -428,7 +450,8 @@ ProgramDescriptor AtenBatchNormTrainProgramFactory::create_descriptor(
     if (plan.split_mode) {
         desc.cbs.push_back(bn_cb(cb::MOMENTS_INBOX, 1, plan.moments_inbox_bytes, DataType::FLOAT32, cores));
         desc.cbs.push_back(bn_cb(cb::SCALARS_INBOX, 1, plan.scalars_inbox_bytes, DataType::FLOAT32, cores));
-        desc.cbs.push_back(bn_cb(cb::MOMENTS_SUM, 2, fp32_page_bytes, DataType::FLOAT32, cores));
+        desc.cbs.push_back(
+            bn_cb(cb::MOMENTS_SUM, sz::STAT_PARTIAL_PAGES, fp32_page_bytes, DataType::FLOAT32, cores));
         desc.cbs.push_back(bn_cb(cb::PART_SCALARS, 1, fp32_page_bytes, DataType::FLOAT32, cores));
         desc.cbs.push_back(bn_cb(cb::SAMPLES, plan.max_parts, x_page_bytes, x.dtype(), cores));
     }
@@ -490,7 +513,15 @@ ProgramDescriptor AtenBatchNormTrainProgramFactory::create_descriptor(
             TensorAccessorArgs(bn_accessor_buffer(*p, x)).append_to(ct);
         }
     }
-    reader.emplace_common_runtime_args({x.buffer()});
+    {
+        std::array<Buffer*, train_reader_common::COUNT> common{};
+        common[train_reader_common::X_ADDR] = x.buffer();
+        common[train_reader_common::WEIGHT_ADDR] = bn_param_buffer(t.weight);
+        common[train_reader_common::BIAS_ADDR] = bn_param_buffer(t.bias);
+        common[train_reader_common::RMEAN_ADDR] = bn_param_buffer(t.running_mean);
+        common[train_reader_common::RVAR_ADDR] = bn_param_buffer(t.running_var);
+        reader.emplace_common_runtime_args(bn_buffer_args(common));
+    }
     reader.config = ReaderConfigDescriptor{};
 
     // ---- compute ----
@@ -616,32 +647,24 @@ ProgramDescriptor AtenBatchNormTrainProgramFactory::create_descriptor(
         TensorAccessorArgs(bn_accessor_buffer(t.running_mean, x)).append_to(ct);
         TensorAccessorArgs(bn_accessor_buffer(t.running_var, x)).append_to(ct);
     }
-    writer.emplace_common_runtime_args(
-        {out.buffer(),
-         save_mean.buffer(),
-         save_invstd.buffer(),
-         bn_param_buffer(t.running_mean),
-         bn_param_buffer(t.running_var)});
+    {
+        std::array<Buffer*, train_writer_common::COUNT> common{};
+        common[train_writer_common::OUT_ADDR] = out.buffer();
+        common[train_writer_common::SAVE_MEAN_ADDR] = save_mean.buffer();
+        common[train_writer_common::SAVE_INVSTD_ADDR] = save_invstd.buffer();
+        common[train_writer_common::RMEAN_ADDR] = bn_param_buffer(t.running_mean);
+        common[train_writer_common::RVAR_ADDR] = bn_param_buffer(t.running_var);
+        writer.emplace_common_runtime_args(bn_buffer_args(common));
+    }
     writer.config = WriterConfigDescriptor{};
 
-    // ---- per-core args (the planner's address-free lists) ----
-    Buffer* const weight_buf = bn_param_buffer(t.weight);
-    Buffer* const bias_buf = bn_param_buffer(t.bias);
-    Buffer* const rmean_buf = bn_param_buffer(t.running_mean);
-    Buffer* const rvar_buf = bn_param_buffer(t.running_var);
-    TT_FATAL(train_reader_rt::C_LO == 4, "aten_batch_norm: train reader address slots out of sync");
+    // ---- per-core args (the planner's lists; no address: those are common args) ----
     reader.runtime_args.reserve(plan.num_cores);
     compute.runtime_args.reserve(plan.num_cores);
     writer.runtime_args.reserve(plan.num_cores);
     for (uint32_t k = 0; k < plan.num_cores; ++k) {
         const CoreCoord& core = plan.cores[k];
-        KernelDescriptor::RTArgList r;
-        r.push_back(weight_buf);
-        r.push_back(bias_buf);
-        r.push_back(rmean_buf);
-        r.push_back(rvar_buf);
-        r.append(plan.reader_core[k]);
-        reader.emplace_runtime_args(core, r);
+        reader.runtime_args.emplace_back(core, plan.reader_core[k]);
         compute.runtime_args.emplace_back(core, plan.compute_core[k]);
         writer.runtime_args.emplace_back(core, plan.writer_core[k]);
     }
@@ -659,40 +682,30 @@ void AtenBatchNormTrainProgramFactory::override_runtime_arguments(
     const AtenBatchNormInputs& t,
     std::vector<Tensor>& outputs,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    // The key pins the work split, n_count and unbias; a hit writes the tensor addresses, eps and momentum.
-    auto addr = [](const std::optional<Tensor>& p) {
+    // The key pins the work split, n_count and unbias; a hit rewrites what it leaves out, all common args (the tensor
+    // addresses, eps, momentum), each only when it changed.
+    auto address = [](const Tensor& tensor) { return static_cast<uint32_t>(tensor.buffer()->address()); };
+    auto param_address = [](const std::optional<Tensor>& p) {
         return p.has_value() ? static_cast<uint32_t>(p->buffer()->address()) : 0u;
     };
-    GetCommonRuntimeArgs(program, kernel_index::READER)[train_reader_common::X_ADDR] =
-        static_cast<uint32_t>(t.x.buffer()->address());
-    const uint32_t rm = addr(t.running_mean);
-    const uint32_t rv = addr(t.running_var);
+    const uint32_t rm = param_address(t.running_mean);
+    const uint32_t rv = param_address(t.running_var);
+    auto& reader = GetCommonRuntimeArgs(program, kernel_index::READER);
+    refresh_slot(reader, train_reader_common::X_ADDR, address(t.x));
+    refresh_slot(reader, train_reader_common::WEIGHT_ADDR, param_address(t.weight));
+    refresh_slot(reader, train_reader_common::BIAS_ADDR, param_address(t.bias));
+    refresh_slot(reader, train_reader_common::RMEAN_ADDR, rm);
+    refresh_slot(reader, train_reader_common::RVAR_ADDR, rv);
     auto& writer = GetCommonRuntimeArgs(program, kernel_index::WRITER);
-    writer[train_writer_common::OUT_ADDR] = static_cast<uint32_t>(outputs[output_index::OUT].buffer()->address());
-    writer[train_writer_common::SAVE_MEAN_ADDR] =
-        static_cast<uint32_t>(outputs[output_index::SAVE_MEAN].buffer()->address());
-    writer[train_writer_common::SAVE_INVSTD_ADDR] =
-        static_cast<uint32_t>(outputs[output_index::SAVE_INVSTD].buffer()->address());
-    writer[train_writer_common::RMEAN_ADDR] = rm;
-    writer[train_writer_common::RVAR_ADDR] = rv;
+    refresh_slot(writer, train_writer_common::OUT_ADDR, address(outputs[output_index::OUT]));
+    refresh_slot(writer, train_writer_common::SAVE_MEAN_ADDR, address(outputs[output_index::SAVE_MEAN]));
+    refresh_slot(writer, train_writer_common::SAVE_INVSTD_ADDR, address(outputs[output_index::SAVE_INVSTD]));
+    refresh_slot(writer, train_writer_common::RMEAN_ADDR, rm);
+    refresh_slot(writer, train_writer_common::RVAR_ADDR, rv);
     // eps and momentum are left out of the key: re-applied here.
     auto& compute = GetCommonRuntimeArgs(program, kernel_index::COMPUTE);
-    compute[train_compute_common::EPS_BITS] = bn_eps_bits(attrs);
-    compute[train_compute_common::MOMENTUM_BITS] = bn_momentum_bits(attrs);
-
-    const uint32_t w = addr(t.weight);
-    const uint32_t b = addr(t.bias);
-    auto& grid = GetRuntimeArgs(program, kernel_index::READER);
-    for (auto& column : grid) {
-        for (auto& args : column) {
-            if (args.size() > 0) {
-                args[train_reader_rt::WEIGHT_ADDR] = w;
-                args[train_reader_rt::BIAS_ADDR] = b;
-                args[train_reader_rt::RMEAN_ADDR] = rm;
-                args[train_reader_rt::RVAR_ADDR] = rv;
-            }
-        }
-    }
+    refresh_slot(compute, train_compute_common::EPS_BITS, bn_eps_bits(attrs));
+    refresh_slot(compute, train_compute_common::MOMENTUM_BITS, bn_momentum_bits(attrs));
 }
 
 }  // namespace ttnn::operations::aten_batch_norm

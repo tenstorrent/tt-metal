@@ -9,11 +9,14 @@
 #include <vector>
 
 #include <tt-metalium/constants.hpp>
+#include <tt-metalium/core_coord.hpp>
 #include <tt-metalium/device.hpp>
 #include <tt-metalium/hal.hpp>
 #include <tt-metalium/math.hpp>
 #include <tt-metalium/tensor/tensor_types.hpp>
 #include <tt-metalium/work_split.hpp>
+
+#include "kernels/aten_batch_norm_args.hpp"
 
 namespace ttnn::operations::aten_batch_norm::planner {
 
@@ -22,6 +25,12 @@ namespace {
 using tt::constants::FACE_WIDTH;
 using tt::constants::TILE_HEIGHT;
 using tt::constants::TILE_WIDTH;
+
+// Page counts and record sizes shared with the kernels; the per-core argument slots of the training kernels.
+namespace sz = ::aten_batch_norm::sizes;
+namespace reader_rt = ::aten_batch_norm::train_reader_rt;
+namespace compute_rt = ::aten_batch_norm::train_compute_rt;
+namespace writer_rt = ::aten_batch_norm::train_writer_rt;
 
 constexpr uint32_t kXCbDepth = kXCbDepthBlocks;
 constexpr uint32_t kOutCbDepth = kOutCbDepthBlocks;
@@ -58,20 +67,20 @@ struct BnChannelSplit {
         TT_FATAL(c_lo[k] <= c && c < c_lo[k] + c_count[k], "aten_batch_norm: channel {} has no owner", c);
         return k;
     }
-    uint32_t owned_first(uint32_t k) const { return tt::div_up(c_lo[k], kGroupChannels); }
+    uint32_t owned_first(uint32_t k) const { return tt::div_up(c_lo[k], sz::GROUP_CHANNELS); }
     uint32_t owned_count(uint32_t k) const {
-        const int64_t last = bn_floor_div(static_cast<int64_t>(c_lo[k]) + c_count[k] - 1, kGroupChannels);
+        const int64_t last = bn_floor_div(static_cast<int64_t>(c_lo[k]) + c_count[k] - 1, sz::GROUP_CHANNELS);
         return static_cast<uint32_t>(std::max<int64_t>(0, last - owned_first(k) + 1));
     }
     uint32_t expected_records(uint32_t k) const {
         const uint32_t first = owned_first(k);
         uint32_t sum = 0;
         for (uint32_t g = first; g < first + owned_count(k); ++g) {
-            sum += std::min(kGroupChannels, C - (kGroupChannels * g));
+            sum += std::min(sz::GROUP_CHANNELS, C - (sz::GROUP_CHANNELS * g));
         }
         return sum;
     }
-    uint32_t group_page(uint32_t g) const { return g - owned_first(owner(kGroupChannels * g)); }
+    uint32_t group_page(uint32_t g) const { return g - owned_first(owner(sz::GROUP_CHANNELS * g)); }
 };
 
 BnChannelSplit bn_train_split(uint32_t C, uint32_t num_cores) {
@@ -88,16 +97,7 @@ struct BnPart {
 };
 
 uint32_t bn_inbox_bytes(uint32_t records) {
-    return tt::div_up(std::max(1u, records) * kSplitRecordBytes, kInboxAlignBytes) * kInboxAlignBytes;
-}
-
-std::vector<CoreCoord> bn_row_major_cores(uint32_t num_cores, const CoreCoord& grid) {
-    std::vector<CoreCoord> cores;
-    cores.reserve(num_cores);
-    for (uint32_t k = 0; k < num_cores; ++k) {
-        cores.emplace_back(k % grid.x, k / grid.x);
-    }
-    return cores;
+    return tt::div_up(std::max(1u, records) * sz::SPLIT_RECORD_BYTES, kInboxAlignBytes) * kInboxAlignBytes;
 }
 
 uint32_t bn_grid_cores(const CoreCoord& grid) { return static_cast<uint32_t>(grid.x * grid.y); }
@@ -113,49 +113,49 @@ uint32_t largest_divisor_at_most(uint32_t n, uint32_t cap) {
     return 1;
 }
 
-Geometry derive_geometry(const ttnn::Shape& s) {
-    const uint32_t rank = s.rank();
+Geometry derive_geometry(const ttnn::Shape& x_logical_shape) {
+    const uint32_t rank = x_logical_shape.rank();
     TT_FATAL(rank >= 2, "aten_batch_norm: x must have rank >= 2");
-    const uint32_t channels = s[1];
+    const uint32_t channels = x_logical_shape[1];
     const uint32_t param_tiles = tt::div_up(channels, TILE_WIDTH);
     Geometry g;
     g.channels = channels;
     g.param_tiles = param_tiles;
     if (rank == 2) {
-        const uint32_t n_tiles = tt::div_up(s[0], TILE_HEIGHT);
+        const uint32_t n_tiles = tt::div_up(x_logical_shape[0], TILE_HEIGHT);
         g.N = 1;
         g.C = param_tiles;
         g.plane_tiles = n_tiles;
         g.total_tiles = n_tiles * param_tiles;
         g.ht_tiles = 1;
         g.wt_tiles = n_tiles;
-        g.h_valid_last = s[0] - (TILE_HEIGHT * (n_tiles - 1));
+        g.h_valid_last = x_logical_shape[0] - (TILE_HEIGHT * (n_tiles - 1));
         g.w_valid_last = channels - (TILE_WIDTH * (param_tiles - 1));
         g.layout = XLayout::LAST;
         return g;
     }
     if (rank == 3) {
-        const uint32_t l_tiles = tt::div_up(s[2], TILE_WIDTH);
-        g.N = s[0];
+        const uint32_t l_tiles = tt::div_up(x_logical_shape[2], TILE_WIDTH);
+        g.N = x_logical_shape[0];
         g.C = param_tiles;
         g.plane_tiles = l_tiles;
-        g.total_tiles = s[0] * param_tiles * l_tiles;
+        g.total_tiles = x_logical_shape[0] * param_tiles * l_tiles;
         g.ht_tiles = 1;
         g.wt_tiles = l_tiles;
         g.h_valid_last = channels - (TILE_HEIGHT * (param_tiles - 1));
-        g.w_valid_last = s[2] - (TILE_WIDTH * (l_tiles - 1));
+        g.w_valid_last = x_logical_shape[2] - (TILE_WIDTH * (l_tiles - 1));
         g.layout = XLayout::SECOND_LAST;
         return g;
     }
-    const uint32_t H = s[-2];
-    const uint32_t W = s[-1];
+    const uint32_t H = x_logical_shape[-2];
+    const uint32_t W = x_logical_shape[-1];
     uint32_t D = 1;
     for (int32_t i = 2; i < static_cast<int32_t>(rank) - 2; ++i) {
-        D *= s[i];
+        D *= x_logical_shape[i];
     }
     g.ht_tiles = tt::div_up(H, TILE_HEIGHT);
     g.wt_tiles = tt::div_up(W, TILE_WIDTH);
-    g.N = s[0];
+    g.N = x_logical_shape[0];
     g.C = channels;
     g.plane_tiles = D * g.ht_tiles * g.wt_tiles;
     g.total_tiles = g.N * g.C * g.plane_tiles;
@@ -199,7 +199,8 @@ EvalPlan plan_eval(const PlanInputs& in) {
     const uint32_t min_tiles = geo.rowcol() ? kRowcolMinTilesPerCore : kMinTilesPerCore;
     p.num_cores = std::max(1u, std::min(grid_cores, tt::div_up(geo.total_tiles, min_tiles)));
     p.core_tiles = bn_even_split(geo.total_tiles, p.num_cores);
-    p.cores = bn_row_major_cores(p.num_cores, in.grid);
+    p.cores = tt::tt_metal::grid_to_cores(
+        p.num_cores, static_cast<uint32_t>(in.grid.x), static_cast<uint32_t>(in.grid.y), /*row_wise=*/true);
     p.core_ranges = tt::tt_metal::num_cores_to_corerangeset(p.num_cores, in.grid, true);
 
     p.pslots = assign_param_slots(in.present);
@@ -331,7 +332,8 @@ TrainPlan plan_train(const PlanInputs& in, tt::tt_metal::IDevice* device) {
     } else {
         p.block_tiles = largest_divisor_at_most(p.channel_tiles, kBlockTilesMax);
     }
-    p.cores = bn_row_major_cores(p.num_cores, in.grid);
+    p.cores = tt::tt_metal::grid_to_cores(
+        p.num_cores, static_cast<uint32_t>(in.grid.x), static_cast<uint32_t>(in.grid.y), /*row_wise=*/true);
     p.core_ranges = tt::tt_metal::num_cores_to_corerangeset(p.num_cores, in.grid, true);
     std::vector<CoreCoord> noc_cores;
     noc_cores.reserve(p.num_cores);
@@ -363,8 +365,7 @@ TrainPlan plan_train(const PlanInputs& in, tt::tt_metal::IDevice* device) {
             p.max_parts = std::max(p.max_parts, static_cast<uint32_t>(core_parts.size()));
         }
     }
-    // TRAIN_READ_DEPTH = 1.
-    p.read_depth = std::max(1u, std::min({1u, p.x_pages / p.block_tiles, kTrainReadDepthMax}));
+    p.read_depth = 1;  // TRAIN_READ_DEPTH = 1: one x block in flight
     if (p.split_mode) {
         uint32_t max_root_slots = 0;
         for (uint32_t k = 0; k < p.num_cores; ++k) {
@@ -382,6 +383,7 @@ TrainPlan plan_train(const PlanInputs& in, tt::tt_metal::IDevice* device) {
         const uint32_t c_count = split.c_count[k];
         // TRAIN_READ_GROUPS = 1: no staggered start, the successor is the core itself.
         const CoreCoord& successor = noc_cores[k];
+        // split: NUM_PARTS, then (c, i_lo, i_count) per slice (the reader's and the compute's PARTS tail)
         std::vector<uint32_t> part_args;
         if (p.split_mode) {
             part_args.push_back(static_cast<uint32_t>(parts[k].size()));
@@ -390,23 +392,31 @@ TrainPlan plan_train(const PlanInputs& in, tt::tt_metal::IDevice* device) {
             }
         }
         auto& reader = p.reader_core[k];
-        reader = {c_lo, c_count, 0u, 0u, static_cast<uint32_t>(successor.x), static_cast<uint32_t>(successor.y)};
+        reader.assign(reader_rt::FIXED_COUNT, 0u);
+        reader[reader_rt::C_LO] = c_lo;
+        reader[reader_rt::C_COUNT] = c_count;
+        reader[reader_rt::WAIT_FOR_PREDECESSOR] = 0u;
+        reader[reader_rt::SIGNAL_SUCCESSOR] = 0u;
+        reader[reader_rt::SUCCESSOR_X] = static_cast<uint32_t>(successor.x);
+        reader[reader_rt::SUCCESSOR_Y] = static_cast<uint32_t>(successor.y);
         reader.insert(reader.end(), part_args.begin(), part_args.end());
         auto& compute = p.compute_core[k];
-        compute = {c_lo, c_count};
+        compute.assign(compute_rt::FIXED_COUNT, 0u);
+        compute[compute_rt::C_LO] = c_lo;
+        compute[compute_rt::C_COUNT] = c_count;
         compute.insert(compute.end(), part_args.begin(), part_args.end());
 
         auto& writer = p.writer_core[k];
-        writer = {
-            c_lo,
-            c_count,
-            geo.rowcol() ? 0u : split.owned_first(k),
-            geo.rowcol() ? 0u : split.owned_count(k),
-            geo.rowcol() ? 0u : split.expected_records(k),
-            c_lo / kGroupChannels};
+        writer.assign(writer_rt::TOUCHED, 0u);
+        writer[writer_rt::C_LO] = c_lo;
+        writer[writer_rt::C_COUNT] = c_count;
+        writer[writer_rt::OWNED_FIRST_GROUP] = geo.rowcol() ? 0u : split.owned_first(k);
+        writer[writer_rt::OWNED_GROUPS] = geo.rowcol() ? 0u : split.owned_count(k);
+        writer[writer_rt::EXPECTED_RECORDS] = geo.rowcol() ? 0u : split.expected_records(k);
+        writer[writer_rt::TOUCHED_FIRST_GROUP] = c_lo / sz::GROUP_CHANNELS;
         if (!geo.rowcol() && c_count > 0) {
-            for (uint32_t g = c_lo / kGroupChannels; g <= (c_lo + c_count - 1) / kGroupChannels; ++g) {
-                const CoreCoord& wc = noc_cores[split.owner(kGroupChannels * g)];
+            for (uint32_t g = c_lo / sz::GROUP_CHANNELS; g <= (c_lo + c_count - 1) / sz::GROUP_CHANNELS; ++g) {
+                const CoreCoord& wc = noc_cores[split.owner(sz::GROUP_CHANNELS * g)];
                 writer.insert(
                     writer.end(), {static_cast<uint32_t>(wc.x), static_cast<uint32_t>(wc.y), split.group_page(g)});
             }

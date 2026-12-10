@@ -3,11 +3,17 @@
 
 #include "aten_batch_norm.hpp"
 
+#include <optional>
+#include <stdexcept>
+#include <tuple>
+#include <utility>
+#include <vector>
+
 #include "device/aten_batch_norm_device_operation.hpp"
 
 namespace ttnn {
 
-std::vector<Tensor> aten_batch_norm(
+std::tuple<Tensor, Tensor, Tensor> aten_batch_norm(
     const Tensor& x,
     const std::optional<Tensor>& weight,
     const std::optional<Tensor>& bias,
@@ -18,7 +24,8 @@ std::vector<Tensor> aten_batch_norm(
     double eps,
     const std::optional<MemoryConfig>& memory_config,
     const std::vector<std::optional<Tensor>>& output_tensors) {
-    using operations::aten_batch_norm::output_index::COUNT;
+    namespace output_index = operations::aten_batch_norm::output_index;
+    using output_index::COUNT;
     if (!output_tensors.empty() && output_tensors.size() != COUNT) {
         throw std::invalid_argument(
             "aten_batch_norm: output_tensors must hold 3 entries (out, save_mean, save_invstd)");
@@ -41,7 +48,11 @@ std::vector<Tensor> aten_batch_norm(
     };
     // The framework allocates the outputs before it validates: refuse here first, with the Python's exceptions.
     operations::aten_batch_norm::check_support(params, inputs, memory_config.has_value());
-    return ttnn::prim::aten_batch_norm(params, inputs);
+    std::vector<Tensor> results = ttnn::prim::aten_batch_norm(params, inputs);
+    return {
+        std::move(results[output_index::OUT]),
+        std::move(results[output_index::SAVE_MEAN]),
+        std::move(results[output_index::SAVE_INVSTD])};
 }
 
 }  // namespace ttnn
