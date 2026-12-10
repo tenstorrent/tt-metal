@@ -431,6 +431,67 @@ def test_later_rebind_does_not_erase_a_loader_a_deferred_call_could_use():
     )
 
 
+def test_restored_loader_after_a_fallback_stays_visible_to_a_deferred_call():
+    assert (
+        statements(
+            """
+        from importlib import import_module
+
+        load = import_module
+        load = other
+
+        def fetch():
+            return load("models")
+
+        load = import_module
+        fetch()
+        load = other
+
+        def later():
+            return load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module
+
+        load = import_module
+        load = other
+        load = import_module
+        load = other
+
+        def fetch():
+            return load("models")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+    assert (
+        statements(
+            """
+        def outer():
+            from importlib import import_module
+
+            load = import_module
+            load = other
+
+            def fetch():
+                return load("models")
+
+            load = import_module
+            load = other
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+
+
 def test_conditional_override_keeps_a_reachable_loader():
     assert (
         statements(
@@ -640,6 +701,73 @@ def test_empty_for_keeps_a_loader_the_body_would_rebind():
     )
 
 
+def test_break_keeps_the_loader_from_before_a_later_rebind():
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        for item in items:
+            if stop:
+                break
+            load = fallback
+        else:
+            load = fallback
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        for item in items:
+            load = fallback
+            break
+        else:
+            load = fallback
+        load("models")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        for item in items:
+            for inner in items:
+                break
+            load = fallback
+        else:
+            load = fallback
+        load("models")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        for item in items:
+            while ready:
+                pass
+            else:
+                break
+        else:
+            load = fallback
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+
+
 def test_try_success_keeps_a_loader_the_handler_replaces():
     assert (
         statements(
@@ -695,6 +823,82 @@ def test_try_success_keeps_a_loader_the_handler_replaces():
             _TTNN,
         )
         == []
+    )
+
+
+def test_finally_sees_the_loader_when_an_earlier_statement_raises():
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        try:
+            risky()
+            load = fallback
+        finally:
+            load("models")
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        try:
+            risky()
+        finally:
+            load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        try:
+            risky()
+            load = fallback
+        finally:
+            load = other
+            load("models")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        try:
+            risky()
+            load = fallback
+        finally:
+            alias = load
+        alias("models")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        try:
+            risky()
+            load = fallback
+        finally:
+            def fetch():
+                return load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
     )
 
 
