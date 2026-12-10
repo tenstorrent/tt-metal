@@ -20,7 +20,7 @@ import ttnn
 import ttml
 import ttml.distributed_checkpointing as dcp
 from ttml.common.utils import build_causal_mask
-from ttml.models.hf import HfTensor, HfTensors
+from ttml.models.hf_layout import HfTensor, HfTensors
 from ttml.models.peft import (
     LoraLayer,
     adapter_config,
@@ -43,8 +43,8 @@ RANK = 4
 def _qkv_layer(adapted=(True, True, True), shared=False) -> LoraLayer:
     held = HfTensors(
         (HfTensor("m.q_proj.weight", (8, 6)), HfTensor("m.k_proj.weight", (4, 6)), HfTensor("m.v_proj.weight", (4, 6))),
-        transform=lambda q, k, v: [q[::-1], k[::-1], v],  # a row map on q and k, as RoPE's
-        inverse=lambda q, k, v: [q[::-1], k[::-1], v],
+        from_hf=lambda q, k, v: [q[::-1], k[::-1], v],  # a row map on q and k, as RoPE's
+        to_hf=lambda q, k, v: [q[::-1], k[::-1], v],
     )
     return LoraLayer("x/lora_A", "x/lora_B", held, adapted, shared, RANK, 2.0)
 

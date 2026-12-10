@@ -15,13 +15,13 @@ adapts one such weight:
   a copy of. Reading such an adapter back needs the copies to be equal.
 
 ``B``'s rows are mapped as the weight's are, since ``M @ W_hf + s * B @ A == M @ (W_hf + s * M^-1 @ B @ A)``: the
-layout's ``inverse`` takes ``B`` to PEFT's and its ``transform`` back. So a layout that maps more than rows (GPT-2's
+layout's ``to_hf`` takes ``B`` to PEFT's and its ``from_hf`` back. So a layout that maps more than rows (GPT-2's
 transposed Conv1D weights) can't hold an adapter.
 
 The adapter is written from canonical arrays (``ttml.distributed_checkpointing.canonical_parameters``) and read back
 through ``assign_canonical``, so a TP model writes the adapter a single-device one does. ``export_peft_from_checkpoint``
 writes it from a dcp checkpoint on the host, with no device. Both check that ``B``'s row order, as the fused layer
-declares it to dcp, is the one the HF layout cuts it by (``ttml.models.hf.check_fused_layout``).
+declares it to dcp, is the one the HF layout cuts it by (``ttml.models.hf_layout.check_fused_layout``).
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 import numpy as np
 
-from .hf import HfTensors, check_fused_layout
+from .hf_layout import HfTensors, check_fused_layout
 
 PEFT_PREFIX = "base_model.model."
 ADAPTER_CONFIG_NAME = "adapter_config.json"
@@ -77,7 +77,7 @@ def _adapted_weight(prefix: str, layout: Mapping[str, HfTensors]) -> tuple[str, 
     if key is None:
         raise ValueError(f"{prefix}: LoRA adapts a weight the model's HF layout does not map")
     held = layout[key]
-    if held.is_row_vector or any(t.transposed for t in held.tensors) or held.transform and not held.inverse:
+    if held.is_row_vector or any(t.transposed for t in held.tensors) or held.from_hf and not held.to_hf:
         raise ValueError(f"{key}: holds its HF tensors as more than row blocks, so it can't hold a PEFT adapter")
     return key, held
 
@@ -125,8 +125,8 @@ def lora_to_peft(a: np.ndarray, b: np.ndarray, layer: LoraLayer) -> dict[str, np
     if a.shape[0] != slots * rank:
         raise ValueError(f"{layer.a}: {a.shape[0]} rows for {slots} adapter(s) of rank {rank}")
     b_blocks = np.split(b, np.cumsum(rows)[:-1])
-    if layer.held.inverse is not None:
-        b_blocks = layer.held.inverse(*b_blocks)
+    if layer.held.to_hf is not None:
+        b_blocks = layer.held.to_hf(*b_blocks)
     out, slot = {}, 0
     for tensor, b_block, has_adapter in zip(tensors, b_blocks, layer.adapted):
         if not has_adapter:
@@ -167,8 +167,8 @@ def peft_to_lora(tensors: Mapping[str, np.ndarray], layer: LoraLayer) -> tuple[n
         a = a_blocks[0]
     else:
         a = np.concatenate(a_blocks, axis=0)
-    if layer.held.transform is not None:
-        b_blocks = layer.held.transform(*b_blocks)
+    if layer.held.from_hf is not None:
+        b_blocks = layer.held.from_hf(*b_blocks)
     return a, np.concatenate(b_blocks, axis=0)
 
 
