@@ -19,10 +19,11 @@
 //
 // Output row r of a block (the dims before -2) is row r - offset_i of input i,
 // where offset_i is the sum of the earlier inputs' logical rows; rows past the
-// last input's are padding and written as zeros. A run of rows that comes from
-// one source tile is copied from a scratch copy of that tile, face row by face
-// row. In a 32x32 tile, row k is the k % 16-th row of faces 2 * (k / 16) and 2
-// * (k / 16) + 1, each 16 elements.
+// last input's are padding and written as zeros. Each output tile is filled
+// in runs: a run is the consecutive rows of the output tile that come from one
+// source tile, and it is copied from a scratch copy of that tile, face row by
+// face row. In a 32x32 tile, row i is the i % 16-th row of faces 2 * (i / 16)
+// and 2 * (i / 16) + 1, each 16 elements.
 //
 // The runtime args are start_tile, num_tiles (this core's range of output
 // tiles), out_tile_rows (output tile rows per block). The varargs are
@@ -96,16 +97,16 @@ void kernel_main() {
 
         dfb_out.reserve_back(1);
         const uint32_t out_addr = dfb_out.get_write_ptr();
-        uint32_t k = 0;
-        while (k < tile_height) {
-            const uint32_t row = tile_row * tile_height + k;
-            if (row >= out_rows) {
+        uint32_t out_row_in_tile = 0;  // the next row of the output tile to fill
+        while (out_row_in_tile < tile_height) {
+            const uint32_t out_row = tile_row * tile_height + out_row_in_tile;
+            if (out_row >= out_rows) {
                 // The rows past the last input's rows are padding and get
                 // zeros.
-                for (; k < tile_height; ++k) {
+                for (; out_row_in_tile < tile_height; ++out_row_in_tile) {
                     for (uint32_t half = 0; half < 2; ++half) {
                         volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-                            out_addr + row_offset(k) + half * face_bytes);
+                            out_addr + row_offset(out_row_in_tile) + half * face_bytes);
                         for (uint32_t w = 0; w < face_row_words; ++w) {
                             dst[w] = 0;
                         }
@@ -114,41 +115,41 @@ void kernel_main() {
                 break;
             }
             uint32_t tensor_idx = 0;
-            uint32_t src_row = row;
+            uint32_t src_row = out_row;
             while (src_row >= get_vararg(tensor_idx)) {
                 src_row -= get_vararg(tensor_idx);
                 ++tensor_idx;
             }
-            const uint32_t src_in_tile = src_row % tile_height;
-            uint32_t run = tile_height - k;
-            if (tile_height - src_in_tile < run) {
-                run = tile_height - src_in_tile;
+            const uint32_t src_row_in_tile = src_row % tile_height;
+            uint32_t run_rows = tile_height - out_row_in_tile;
+            if (tile_height - src_row_in_tile < run_rows) {
+                run_rows = tile_height - src_row_in_tile;
             }
-            if (get_vararg(tensor_idx) - src_row < run) {
-                run = get_vararg(tensor_idx) - src_row;
+            if (get_vararg(tensor_idx) - src_row < run_rows) {
+                run_rows = get_vararg(tensor_idx) - src_row;
             }
             const uint32_t page =
                 (block * get_vararg(in_tile_rows_offset + tensor_idx) + src_row / tile_height) * width_tiles + tile_col;
-            if (k == 0 && src_in_tile == 0 && run == tile_height) {
+            if (out_row_in_tile == 0 && src_row_in_tile == 0 && run_rows == tile_height) {
                 // A whole source tile in place is read straight into the
                 // output slot.
                 read_tile(tensor_idx, page, out_addr);
-                k = tile_height;
+                out_row_in_tile = tile_height;
                 continue;
             }
             const uint32_t src_addr = source_tile(tensor_idx, page);
-            for (uint32_t j = 0; j < run; ++j) {
+            for (uint32_t j = 0; j < run_rows; ++j) {
                 for (uint32_t half = 0; half < 2; ++half) {
                     volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-                        out_addr + row_offset(k + j) + half * face_bytes);
+                        out_addr + row_offset(out_row_in_tile + j) + half * face_bytes);
                     volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-                        src_addr + row_offset(src_in_tile + j) + half * face_bytes);
+                        src_addr + row_offset(src_row_in_tile + j) + half * face_bytes);
                     for (uint32_t w = 0; w < face_row_words; ++w) {
                         dst[w] = src[w];
                     }
                 }
             }
-            k += run;
+            out_row_in_tile += run_rows;
         }
         dfb_out.push_back(1);
     }
