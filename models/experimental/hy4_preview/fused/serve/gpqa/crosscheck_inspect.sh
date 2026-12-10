@@ -21,19 +21,22 @@ EVALENV=${EVALENV:-$HY4_HOST_ROOT/mm/evalenv}
 [ -e "$X" ] && { echo "$X exists" >&2; exit 2; }
 ss -ltn | grep -q ":$PORT " && { echo "port $PORT is in use" >&2; exit 2; }
 mkdir -p "$X/bodies" "$X/home" "$X/hf"
-"$HERE/../serve_decode.sh" scripted "$PORT" --dump-bodies "$X/bodies" --model-arg max_positions=8192 > "$X/server.log" 2>&1 &
+SERVE_ARGS=(--dump-bodies "$X/bodies" --model-arg max_positions=8192)
+[ -n "${MODEL:-}" ] && SERVE_ARGS+=(--served-name "$MODEL")
+"$HERE/../serve_decode.sh" scripted "$PORT" "${SERVE_ARGS[@]}" > "$X/server.log" 2>&1 &
 SERVER=$!
 trap 'kill -INT $SERVER 2>/dev/null || true' EXIT
 for _ in $(seq 60); do curl -sf "localhost:$PORT/health" > /dev/null && break; sleep 0.5; done
 URL=http://127.0.0.1:$PORT/v1
+MODEL=${MODEL:-$(curl -sf "$URL/models" | "$EVALENV/bin/python" -c 'import json, sys; print(json.load(sys.stdin)["data"][0]["id"])')}
 
-HF_HOME=$X/hf "$HERE/run_gpqa.sh" --base-url "$URL" --data "$DATA" --out "$X/ours" --model tencent/Hy4-preview > "$X/ours.log" 2>&1
+HF_HOME=$X/hf "$HERE/run_gpqa.sh" --base-url "$URL" --data "$DATA" --out "$X/ours" > "$X/ours.log" 2>&1
 mkdir "$X/bodies_ours" && mv "$X"/bodies/*.json "$X/bodies_ours/"
 
 (cd "$HERE" && env -i PATH=/usr/bin:/bin HOME="$X/home" TT_BASE_URL="$URL" TT_API_KEY=none HF_HOME="$X/hf" \
     HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 DO_NOT_TRACK=1 \
     HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 NO_PROXY=127.0.0.1,localhost \
-    "$EVALENV/bin/inspect" eval inspect_local_task.py@gpqa_local -T path="$DATA" --model openai-api/tt/tencent/Hy4-preview \
+    "$EVALENV/bin/inspect" eval inspect_local_task.py@gpqa_local -T path="$DATA" --model "openai-api/tt/$MODEL" \
     --max-connections 8 --log-dir "$X/inspect_logs" --log-format json --display plain > "$X/inspect.log" 2>&1)
 mkdir "$X/bodies_inspect" && mv "$X"/bodies/*.json "$X/bodies_inspect/"
 

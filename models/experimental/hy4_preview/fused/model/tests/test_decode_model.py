@@ -316,11 +316,45 @@ def control_logits(golden=None):
     return out
 
 
-def compare_step(model, g, j, got, rows, table, control=None):
-    """The golden's step j: device logits and tokens of ``rows`` against the golden's (and the host control's)."""
-    logits = model.read_logits()
+NEAR_TIE_MARGIN = hf_harness.GATE1_MARGIN  # 0.5 logit: cached generation vs full pass near tie
+
+
+def golden_near_tie(entry: dict) -> bool:
+    """Whether ``entry`` is on a step where the golden's own cached generation (``want``) and full pass
+    (``full_want``) pick different tokens with ``full_logits[full_want] - full_logits[want] < NEAR_TIE_MARGIN``
+    (matching ``hf_harness.decode_gate``)."""
+    return bool(entry.get("golden_near_tie"))
+
+
+def token_matches_golden(entry: dict) -> bool:
+    """Whether the device's token equals the golden's cached argmax, or on a golden cached-vs-full near tie
+    (``golden_near_tie``) equals the golden's full-pass argmax."""
+    if entry["token"] == entry["want"]:
+        return True
+    return golden_near_tie(entry) and entry["token"] == entry.get("full_want")
+
+
+def token_matches_control(entry: dict) -> bool:
+    """Whether the device's token equals the host control's, or both land on the two tokens of a golden
+    cached-vs-full near tie (``golden_near_tie``: the tie gap of ``hf_harness.decode_gate``, so only a true near
+    tie of the golden itself is excused; the log names such steps apart)."""
+    ctl = entry.get("ctl_token")
+    if ctl is None:
+        return False
+    if entry["token"] == ctl:
+        return True
+    return golden_near_tie(entry) and {entry["token"], ctl} <= {entry["want"], entry.get("full_want")}
+
+
+def compare_step_logits(logits, g, j, got, rows, table, control=None):
+    """Compare one golden step's ``logits`` and greedy ``got`` tokens for ``rows`` against the golden (and optional
+    host control), appending one entry per row to ``table``."""
     gl, want = g["logits"][j].float(), int(g["cached_logits_argmax"][j])
-    top2 = gl.topk(2).values
+    top2 = gl.topk(2)
+    full_want = int(top2.indices[0])
+    margin = float(top2.values[0] - top2.values[1])
+    tie_gap = float(gl[full_want] - gl[want])
+    near_tie = full_want != want and tie_gap < NEAR_TIE_MARGIN
     for r in rows:
         assert bool(torch.isfinite(logits[r]).all()), f"golden step {j} row {r}: the logits are not finite"
         assert (
@@ -334,25 +368,49 @@ def compare_step(model, g, j, got, rows, table, control=None):
                 "pcc": pcc(gl, logits[r]),
                 "token": got[r],
                 "want": want,
-                "margin": float(top2[0] - top2[1]),
+                "full_want": full_want,
+                "margin": margin,
+                "tie_gap": tie_gap,
                 "dev_margin": float(dev2[0] - dev2[1]),
                 "rank": int((gl > gl[got[r]]).sum()),
+                "golden_near_tie": near_tie,
                 "ctl_token": None if control is None else int(control[j].argmax()),
                 "ctl_pcc": None if control is None else pcc(control[j], logits[r]),
             }
         )
 
 
+def compare_step(model, g, j, got, rows, table, control=None):
+    """The golden's step j: device logits and tokens of ``rows`` against the golden's (and the host control's)."""
+    compare_step_logits(model.read_logits(), g, j, got, rows, table, control)
+
+
 def summarise(table, label):
     rows = sorted({t["row"] for t in table})
     steps = sorted({t["step"] for t in table})
-    wrong = [t for t in table if t["token"] != t["want"]]
+    near_ties = [t for t in table if t["token"] != t["want"] and token_matches_golden(t)]
+    wrong = [t for t in table if not token_matches_golden(t)]
+    golden_ties = sorted(
+        {(t["step"], t["want"], t["full_want"], round(t["tie_gap"], 3)) for t in table if golden_near_tie(t)}
+    )
     per_step = [min(t["pcc"] for t in table if t["step"] == j) for j in steps]
     logger.info(
-        f"HY4_MF {label} GOLDEN STEPS: {len(steps)} steps x {len(rows)} rows: greedy token = the golden's on {len(table) - len(wrong)} of "
-        f"{len(table)}; logits pcc against the golden's: min {min(t['pcc'] for t in table):.6f}, mean "
+        f"HY4_MF {label} GOLDEN STEPS: {len(steps)} steps x {len(rows)} rows: greedy token = the golden's on "
+        f"{len(table) - len(wrong) - len(near_ties)} of {len(table)}"
+        + (f" (+ {len(near_ties)} golden cached-vs-full near ties)" if near_ties else "")
+        + f"; logits pcc against the golden's: min {min(t['pcc'] for t in table):.6f}, mean "
         f"{sum(t['pcc'] for t in table) / len(table):.6f}; per step (min over rows) {[round(v, 4) for v in per_step]}"
     )
+    if golden_ties:
+        near_tie_rows = [
+            (t["step"], t["row"], t["want"], t["token"], round(t["tie_gap"], 3), round(t["dev_margin"], 3), t["rank"])
+            for t in near_ties
+        ][:40]
+        logger.info(
+            f"HY4_MF {label} GOLDEN STEPS cached-vs-full near ties (< {NEAR_TIE_MARGIN} logit; step, cached, full, "
+            f"full-cached gap): {golden_ties}; device matched full-pass token on {len(near_ties)} entries "
+            f"(step, row, cached, device, tie_gap, dev_margin, rank): {near_tie_rows}"
+        )
     logger.info(
         f"HY4_MF {label} GOLDEN STEPS differing (step, row, golden's token, device's, the golden's top-1 margin in logits, the "
         f"device's own margin, the device's token's rank in the golden's logits): "
@@ -360,10 +418,14 @@ def summarise(table, label):
     )
     if table[0]["ctl_token"] is not None:
         by_formats = [t for t in wrong if t["ctl_token"] != t["want"]]
+        ctl_exact = sum(t["token"] == t["ctl_token"] for t in table)
+        ctl_tie = sum(t["token"] != t["ctl_token"] and token_matches_control(t) for t in table)
         logger.info(
             f"HY4_MF {label} GOLDEN STEPS against the HOST CONTROL ({CONTROL_VARIANT}: the reference on its own nearest-packed rows "
             f"with the device's expert formats, {CONTROL}): the device's token = the control's on "
-            f"{sum(t['token'] == t['ctl_token'] for t in table)} of {len(table)}; the control's = the golden's on "
+            f"{ctl_exact} of {len(table)}"
+            + (f" (+ {ctl_tie} on a golden near tie)" if ctl_tie else "")
+            + f"; the control's = the golden's on "
             f"{sum(t['ctl_token'] == t['want'] for t in table) // len(rows)} of {len(steps)} steps; device logits against the control's pcc min "
             f"{min(t['ctl_pcc'] for t in table):.6f} mean {sum(t['ctl_pcc'] for t in table) / len(table):.6f}; of the {len(wrong)} tokens that "
             f"differ from the golden's, the control loses the golden's token too on {len(by_formats)} (a format loss); NOT explained by the "
@@ -393,7 +455,9 @@ def steps_rows_same(table) -> list:
 
 
 def numbers(table) -> dict:
-    """The figures ``summarise`` logs, by the names HY4_DM_GATE takes (ctl_*: None without a control)."""
+    """The figures ``summarise`` logs, by the names HY4_DM_GATE takes (ctl_*: None without a control).
+    ``ctl_tokens`` counts exact ``token == ctl_token`` matches plus entries where both land on the two tokens of a
+    golden cached-vs-full near tie (``token_matches_control``)."""
     control = table[0]["ctl_token"] is not None
     same = steps_rows_same(table)
     return {
@@ -401,7 +465,7 @@ def numbers(table) -> dict:
         "gold_mean": sum(t["pcc"] for t in table) / len(table),
         "ctl_min": min(t["ctl_pcc"] for t in table) if control else None,
         "ctl_mean": sum(t["ctl_pcc"] for t in table) / len(table) if control else None,
-        "ctl_tokens": sum(t["token"] == t["ctl_token"] for t in table) if control else None,
+        "ctl_tokens": sum(token_matches_control(t) for t in table) if control else None,
         "rows_same": sum(same),
     }
 

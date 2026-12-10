@@ -42,6 +42,8 @@ The model-build switches are the same 35, and the scheduler's settings are the s
 | `serve_r30.sh` | starts the server: the model-build switches, the engine arguments, the scheduler's settings |
 | `r30.env` | the 35 model-build switches of the form, r29's (a 36th, `HY4_MLP2_PRE_TABLE`, is set by `serve_r30.sh`) |
 | `run_r30.sh` | one run: the store cleared, the settings read back from `/stats` (set through `/admin` only where they differ), then the client |
+| `serve_hy4.sh`, `run_hy4.sh` | the `tencent/Hy4` companions (DFly2 or plain; `run_hy4.sh` keeps the server's `block_max` and logs `draft_stats.py`) |
+| `draft_stats.py` | speculative-decoding / walk summary line and result table across preview MTP, official DFly2, and plain run directories |
 | `agentx_client.sh` | the client command with every argument written out (no helper of another kit) |
 | `prepare_mtp_shared.py` | writes the draft (MTP) layer's expert files in the shared order (needed) |
 | `pre_table.pt`, `pre_table.py` | the pre-fetch guesses of the MLP half and how the file was made (optional) |
@@ -240,8 +242,12 @@ without it, start with `EXTRA_ENV="HY4_MLP2_PRE=0"`.
 ### The client
 AIPerf at the pin tt-inference-server uses for its agentic traces runs, in an environment of its own
 (`AIPERF_PYTHON`). The arguments are those of tt-inference-server's AgentX configuration ("ci" shape: 900 s, 8
-users), `--max-context-length 1048576` included: the kit's own value, which this form serves. The tokenizer
-`tencent/Hy4-preview` and the public trace dataset are read through the caller's Hugging Face variables.
+users), `--max-context-length 1048576` included: the kit's own value, which this form serves. `agentx_client.sh`
+discovers `MODEL` from `/v1/models` and defaults `TOKENIZER` to `MODEL` (set `TOKENIZER` explicitly if `MODEL` is a
+served alias); the tokenizer (`models--<org>--<name>` for the served model — `tencent/Hy4` and `tencent/Hy4-preview`
+have different tokenizers) and the public trace dataset are read through the caller's Hugging Face variables (for the
+older `../run_agentx.sh` and `../run_agentx_client.sh` scripts, `$RUNS/hf_hub` must hold `models--<org>--<name>` for
+`TOKENIZER`).
 
 ## Running
     export HY4_HOST_ROOT=<work area>

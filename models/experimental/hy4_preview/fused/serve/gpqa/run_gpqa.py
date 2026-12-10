@@ -116,7 +116,12 @@ def team_task():
     """The team's record_to_mcq_sample when its file is on this host, with the file's path; else (None, None)."""
     import importlib.util
 
-    for path in TEAM_TASK_FILES:
+    candidates = []
+    if os.environ.get("GPQA_TEAM_TASK_DIR"):
+        candidates.append(str(Path(os.environ["GPQA_TEAM_TASK_DIR"]) / "gpqa_shuffled.py"))
+    candidates.extend(TEAM_TASK_FILES)
+
+    for path in candidates:
         if os.path.exists(path):
             try:
                 spec = importlib.util.spec_from_file_location("team_gpqa_shuffled", path)
@@ -279,6 +284,17 @@ def summarize(records: dict, n_questions: int, epochs: int, config: dict, pass_m
     return summary
 
 
+def discover_model(client, base: str) -> str:
+    """First model id reported by GET <base>/models."""
+    r = client.get(base + "/models", timeout=30)
+    if r.status_code != 200:
+        sys.exit(f"GET {base}/models failed: HTTP {r.status_code}: {r.text[:300]}")
+    data = (r.json() or {}).get("data") or []
+    if not data or not data[0].get("id"):
+        sys.exit(f"GET {base}/models returned no model id: {r.text[:300]}")
+    return str(data[0]["id"])
+
+
 def run(args) -> int:
     template, system, extract = openbench_objects()
     rows, source = load_records(args.data)
@@ -302,9 +318,7 @@ def run(args) -> int:
     client = httpx.Client(
         limits=httpx.Limits(max_connections=args.concurrency + 2), headers={"Authorization": f"Bearer {args.api_key}"}
     )
-    model = args.model
-    if not model:
-        model = client.get(base + "/models", timeout=30).json()["data"][0]["id"]
+    model = args.model or discover_model(client, base)
     config = {
         "protocol": "gpqa_diamond_openrouter (openbench MCQ prompt + scorer, per-question shuffle)", "dataset": source,
         "dataset_fingerprint": fingerprint(rows), "questions": len(rows), "model": model, "system_message": system,
@@ -316,7 +330,11 @@ def run(args) -> int:
     config_path = out / "config.json"
     if config_path.exists():
         old = json.loads(config_path.read_text())
-        changed = {k: (old.get(k), v) for k, v in config.items() if old.get(k) != v and k != "questions"}
+        changed = {
+            k: (old.get(k), v)
+            for k, v in config.items()
+            if old.get(k) != v and k not in ("questions", "samples_checked_against")
+        }
         if changed:
             sys.exit(f"{out} holds a run with another protocol; refusing to mix them: {changed}")
     config_path.write_text(json.dumps(config, indent=1))
