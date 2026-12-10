@@ -210,6 +210,31 @@ def test_slice(device):
     logger.debug(f"Sliced Tensor Shape: {output.shape}")  # Shape([1, 1, 32, 32])
 
 
+def test_interleaved_to_sharded(device):
+    # Create an interleaved tensor
+    input_tensor = ttnn.rand((1, 1, 128, 64), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+
+    # Height-shard it in L1 over 4 cores, 32 rows per core
+    shard_spec = ttnn.ShardSpec(
+        ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 0))}),
+        [32, 64],
+        ttnn.ShardOrientation.ROW_MAJOR,
+    )
+    sharded_memory_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+    sharded_tensor = ttnn.interleaved_to_sharded(input_tensor, sharded_memory_config)
+    logger.debug(f"Shard Shape: {sharded_tensor.memory_config().shard_spec.shape}")  # [32, 64]
+
+    # The same sharding, from a 4x1 core grid, the shard shape, the sharding scheme and the shard orientation
+    sharded_tensor = ttnn.interleaved_to_sharded(
+        input_tensor,
+        ttnn.CoreCoord(4, 1),
+        [32, 64],
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.ShardOrientation.ROW_MAJOR,
+    )
+    logger.debug(f"Sharded Tensor Shape: {sharded_tensor.shape}")  # Shape([1, 1, 128, 64])
+
+
 def test_tilize(device):
     # Create a tensor to tilize
     input_tensor = ttnn.rand((1, 1, 64, 32), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
@@ -272,6 +297,18 @@ def test_fill_rm(device):
     # Fill the tensor
     output = ttnn.fill_rm(N, C, H, W, hOnes, wOnes, xt, val_hi, val_lo)
     logger.debug(f"Filled Tensor Shape: {output.shape}")  # Shape([2, 3, 64, 96])
+
+
+def test_move(device):
+    # Create a tensor in L1
+    input_tensor = ttnn.rand(
+        (1, 1, 64, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.L1_MEMORY_CONFIG
+    )
+
+    # Move it to DRAM; the move deallocates the input tensor
+    moved_tensor = ttnn.move(input_tensor, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    logger.debug(f"Input Tensor Allocated: {input_tensor.is_allocated()}")  # False
+    logger.debug(f"Moved Tensor Shape: {moved_tensor.shape}")  # Shape([1, 1, 64, 32])
 
 
 def test_fill_ones_rm(device):
@@ -343,6 +380,30 @@ def test_untilize_with_unpadding(device):
     # Untilize the tensor and keep its first 32 columns; output_tensor_end holds inclusive end indices
     untilized_tensor = ttnn.untilize_with_unpadding(tilized_tensor, output_tensor_end=(0, 0, 63, 31))
     logger.debug(f"Untilized Tensor with Unpadding Shape: {untilized_tensor.shape}")  # Shape([1, 1, 64, 32])
+
+
+def test_sharded_to_interleaved_partial(device):
+    # Create a tensor of 128 rows to write into, read as 2 slices of 64 rows
+    cache_tensor = ttnn.zeros((1, 1, 128, 64), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+
+    # Create a 64-row slice, height-sharded in L1 over 2 cores, 32 rows per core
+    shard_spec = ttnn.ShardSpec(
+        ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))}),
+        [32, 64],
+        ttnn.ShardOrientation.ROW_MAJOR,
+    )
+    sharded_memory_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+    sharded_slice = ttnn.from_torch(
+        torch.rand((1, 1, 64, 64)),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=sharded_memory_config,
+    )
+
+    # Write it into slice 1 of 2, rows 64 to 127 of cache_tensor; rows 0 to 63 keep their zeros
+    output_tensor = ttnn.sharded_to_interleaved_partial(sharded_slice, cache_tensor, 2, 1)
+    logger.debug(f"Output Tensor Shape: {output_tensor.shape}")  # Shape([1, 1, 128, 64])
 
 
 def test_sharded_to_interleaved(device):
