@@ -3611,6 +3611,16 @@ tt::tt_fabric::fabric_connection_info_t ControlPlane::get_host_rdma_connection_i
         "The fabric was built without host_rdma channels: set TT_METAL_ENABLE_FABRIC_HOST_RDMA=1 before fabric init");
     const auto& layout = builder_context.get_router_channel_layout(fabric_node_id, eth_chan);
     TT_FATAL(!layout.senders[0].empty(), "Router {} eth chan {} has no VC0 senders", fabric_node_id, eth_chan);
+    // Measurement only (fabric_domains_perf exp 13; must never ship): TT_FDP_HOST_RDMA_ON_WORKER_CHANNEL=1 binds the
+    // service to the router's worker channel instead, to tell the channel's limits from the producer's.
+    const char* on_worker = std::getenv("TT_FDP_HOST_RDMA_ON_WORKER_CHANNEL");
+    if (on_worker != nullptr && on_worker[0] == '1') {
+        auto worker = get_router_connection_info(fabric_node_id, eth_chan, get_worker_connected_sender_channel());
+        worker.edm_direction = static_cast<uint8_t>(this->get_eth_chan_direction(fabric_node_id, eth_chan));
+        log_warning(
+            tt::LogFabric, "exp 13: host_rdma on {} eth chan {} bound to the worker channel", fabric_node_id, eth_chan);
+        return worker;
+    }
     const auto sender_channel = static_cast<uint32_t>(layout.senders[0].size() - 1);
     TT_FATAL(
         sender_channel != get_worker_connected_sender_channel(),

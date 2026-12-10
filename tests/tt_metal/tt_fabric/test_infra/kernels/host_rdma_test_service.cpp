@@ -18,6 +18,7 @@
 //   only (update_credits_and_slots). No payload moves. The host_rdma channel's own ceiling; valid only when every
 //   request is one packet to the same place (the scheduled benchmark flows).
 // TEST_SERVICE_DELAY (cycles, default 0): a busy wait per packet started, to check whether a run is service bound.
+// TEST_SERVICE_FLUSH (default 1, the library's): 0 sends the completion increment without the receiver's write flush.
 // At exit the counters go to the header's pad words: mode, packets, router-slot waits, their cycles, cycles from the
 // first packet started to the last retired, route writes, starved cycles, window-full passes; pad[8] = 1 last (the
 // host waits for it).
@@ -43,6 +44,10 @@ namespace abi = tt::tt_fabric::host_rdma::service_abi;
 #endif
 #ifndef TEST_SERVICE_DELAY
 #define TEST_SERVICE_DELAY 0
+#endif
+// 1 (the library's): the receiver flushes a packet's write before its completion increment.
+#ifndef TEST_SERVICE_FLUSH
+#define TEST_SERVICE_FLUSH 1
 #endif
 
 namespace {
@@ -258,7 +263,7 @@ FORCE_INLINE void form_header(uint32_t index, const ChannelState& s, uint32_t pa
                 dst,
                 get_noc_addr(s.req.completion.x, s.req.completion.y, s.req.completion.addr),
                 s.req.completion_inc,
-                /*flush=*/true},
+                /*flush=*/TEST_SERVICE_FLUSH != 0},
             payload);
     } else {
         hdr->to_noc_unicast_write(tt::tt_fabric::NocUnicastCommandHeader{dst}, payload);

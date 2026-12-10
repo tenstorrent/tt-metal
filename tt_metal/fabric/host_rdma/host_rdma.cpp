@@ -552,6 +552,9 @@ std::map<std::string, std::string> service_kernel_extra_defines() {
     if (const char* delay = std::getenv("TT_FDP_TEST_SERVICE_DELAY"); delay != nullptr && delay[0] != '\0') {
         defines["TEST_SERVICE_DELAY"] = std::to_string(std::stoul(delay));
     }
+    if (const char* flush = std::getenv("TT_FDP_TEST_SERVICE_FLUSH"); flush != nullptr && flush[0] == '0') {
+        defines["TEST_SERVICE_FLUSH"] = "0";
+    }
     return defines;
 }
 
