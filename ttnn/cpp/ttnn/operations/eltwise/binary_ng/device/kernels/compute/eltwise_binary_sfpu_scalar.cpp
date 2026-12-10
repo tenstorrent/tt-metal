@@ -26,6 +26,8 @@
 #include "api/compute/binary_comp.h"
 #include "api/compute/isclose.h"
 #include "api/compute/situ_glu.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 #include "eltwise_utils_common.hpp"
 #include "eltwise_utils_sfpu.hpp"
 
@@ -36,11 +38,11 @@ FORCE_INLINE void process_sfpu_scalar_tiles(
     uint32_t cb_post_lhs_id,
     uint32_t cb_post_rhs_id,
     uint32_t cb_out_id ISCLOSE_RT_ARG_PARAMS) {
-    CircularBuffer cb_post_lhs(cb_post_lhs_id);
-    CircularBuffer cb_post_rhs(cb_post_rhs_id);
-    CircularBuffer cb_out(cb_out_id);
+    DataflowBuffer cb_post_lhs(cb_post_lhs_id);
+    DataflowBuffer cb_post_rhs(cb_post_rhs_id);
+    DataflowBuffer cb_out(cb_out_id);
 
-    PREPROCESS(LHS, CircularBuffer(cb_pre_lhs_id), cb_post_lhs, cb_out, n);
+    PREPROCESS(LHS, DataflowBuffer(cb_pre_lhs_id), cb_post_lhs, cb_out, n);
     cb_post_lhs.wait_front(n);
 
     cb_out.reserve_back(n);
@@ -51,14 +53,14 @@ FORCE_INLINE void process_sfpu_scalar_tiles(
 
     tile_regs_acquire();
     // Startup and preprocessing preserve the LHS-format SrcA invariant.
-    copy_init(cb_post_lhs.get_cb_id());
+    copy_init(cb_post_lhs.get_id());
     for (uint32_t i = 0; i < n; ++i) {
-        copy_tile(cb_post_lhs.get_cb_id(), i, i * 2);
+        copy_tile(cb_post_lhs.get_id(), i, i * 2);
     }
-    reconfig_data_format_srca(cb_post_lhs.get_cb_id(), cb_post_rhs.get_cb_id());
-    copy_init(cb_post_rhs.get_cb_id());
+    reconfig_data_format_srca(cb_post_lhs.get_id(), cb_post_rhs.get_id());
+    copy_init(cb_post_rhs.get_id());
     for (uint32_t i = 0; i < n; ++i) {
-        copy_tile(cb_post_rhs.get_cb_id(), 0, i * 2 + 1);  // Always use scalar at index 0
+        copy_tile(cb_post_rhs.get_id(), 0, i * 2 + 1);  // Always use scalar at index 0
 #if HAS_ACTIVATIONS(POST)
         BINARY_SFPU_INIT;
 #endif
@@ -73,12 +75,12 @@ FORCE_INLINE void process_sfpu_scalar_tiles(
 #endif
         PROCESS_POST_ACTIVATIONS(i * 2);
     }
-    reconfig_data_format_srca(cb_post_rhs.get_cb_id(), cb_post_lhs.get_cb_id());
+    reconfig_data_format_srca(cb_post_rhs.get_id(), cb_post_lhs.get_id());
     tile_regs_commit();
 
     tile_regs_wait();
     for (uint32_t i = 0; i < n; ++i) {
-        pack_tile(i * 2, cb_out.get_cb_id());
+        pack_tile(i * 2, cb_out.get_id());
     }
     tile_regs_release();
 
@@ -87,24 +89,33 @@ FORCE_INLINE void process_sfpu_scalar_tiles(
 }
 
 void kernel_main() {
-    uint32_t num_tiles = get_arg_val<uint32_t>(0);
+    uint32_t num_tiles = get_arg(args::num_tiles);
 #ifdef ISCLOSE_OP
-    const uint32_t rtol_bits = get_arg_val<uint32_t>(ISCLOSE_RTOL_RT_ARG_IDX);
-    const uint32_t atol_bits = get_arg_val<uint32_t>(ISCLOSE_ATOL_RT_ARG_IDX);
+    const uint32_t rtol_bits = get_arg(args::rtol);
+    const uint32_t atol_bits = get_arg(args::atol);
 #endif
 
-    constexpr uint32_t num_tiles_per_cycle = get_compile_time_arg_val(0);
+    constexpr uint32_t num_tiles_per_cycle = get_arg(args::num_tiles_per_cycle);
 
-    constexpr auto cb_pre_lhs_id = tt::CBIndex::c_0;
-    constexpr auto cb_pre_rhs_id = tt::CBIndex::c_1;
-    constexpr auto cb_out_id = tt::CBIndex::c_2;
+    constexpr auto cb_pre_lhs_id = dfb::in_a;
+    constexpr auto cb_pre_rhs_id = dfb::in_b;
+    constexpr auto cb_out_id = dfb::out;
 
-    constexpr auto cb_post_lhs_id = HAS_ACTIVATIONS(LHS) ? tt::CBIndex::c_3 : cb_pre_lhs_id;
+#if HAS_ACTIVATIONS(LHS)
+    constexpr auto cb_post_lhs_id = dfb::lhs;
+#else
+    constexpr auto cb_post_lhs_id = cb_pre_lhs_id;
+#endif
     static_assert(
-        cb_post_lhs_id == BINARY_PHYSICAL_LHS_FORMAT_CB,
+        static_cast<uint32_t>(cb_post_lhs_id) == static_cast<uint32_t>(BINARY_PHYSICAL_LHS_FORMAT_CB),
         "binary_ng: SFPU SrcA startup operand disagrees with the preprocessing restore reference");
 
-    CircularBuffer cb_post_rhs(HAS_ACTIVATIONS(RHS) ? tt::CBIndex::c_4 : cb_pre_rhs_id);
+#if HAS_ACTIVATIONS(RHS)
+    constexpr auto cb_post_rhs_id = dfb::rhs;
+#else
+    constexpr auto cb_post_rhs_id = cb_pre_rhs_id;
+#endif
+    DataflowBuffer cb_post_rhs(cb_post_rhs_id);
 
     compute_kernel_hw_startup(cb_post_lhs_id, cb_out_id);
     copy_init(cb_post_lhs_id);
@@ -116,23 +127,23 @@ void kernel_main() {
     BINARY_SFPU_INIT
 #endif
 
-    PREPROCESS(RHS, CircularBuffer(cb_pre_rhs_id), cb_post_rhs, CircularBuffer(cb_out_id), 1);
+    PREPROCESS(RHS, DataflowBuffer(cb_pre_rhs_id), cb_post_rhs, DataflowBuffer(cb_out_id), 1);
     cb_post_rhs.wait_front(1);
 
     // Process full chunks
     uint32_t full_chunks = num_tiles / num_tiles_per_cycle;
     for (uint32_t chunk = 0; chunk < full_chunks; ++chunk) {
         process_sfpu_scalar_tiles(
-            num_tiles_per_cycle, cb_pre_lhs_id, cb_post_lhs_id, cb_post_rhs.get_cb_id(), cb_out_id ISCLOSE_RT_ARG_FWD);
+            num_tiles_per_cycle, cb_pre_lhs_id, cb_post_lhs_id, cb_post_rhs.get_id(), cb_out_id ISCLOSE_RT_ARG_FWD);
     }
 
     // Process remainder
     uint32_t remainder = num_tiles % num_tiles_per_cycle;
     if (remainder > 0) {
         process_sfpu_scalar_tiles(
-            remainder, cb_pre_lhs_id, cb_post_lhs_id, cb_post_rhs.get_cb_id(), cb_out_id ISCLOSE_RT_ARG_FWD);
+            remainder, cb_pre_lhs_id, cb_post_lhs_id, cb_post_rhs.get_id(), cb_out_id ISCLOSE_RT_ARG_FWD);
     }
 
-    // Pop the scalar tile from RHS CB
+    // Pop the scalar tile from the RHS DFB
     cb_post_rhs.pop_front(1);
 }

@@ -10,23 +10,25 @@
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/special.hpp"    // Where
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/generators/fill.hpp"  // FillBitcast / FillInt
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/core/optional.hpp"    // Optional
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
 namespace ckl = compute_kernel_lib;
 
-constexpr bool kIsInt = get_compile_time_arg_val(1) == 1;
+constexpr bool kIsInt = get_arg(args::fill_with_value_int) == 1;
 constexpr bool kIsFloat = !kIsInt;
 
 constexpr DataFormat kWhereDF = DataFormat::WHERE_DATA_FORMAT;
 
 void kernel_main() {
-    uint32_t num_tiles = get_arg_val<uint32_t>(0);
-    const uint32_t scalar_value = get_arg_val<uint32_t>(3);
+    uint32_t num_tiles = get_arg(args::num_tiles);
+    const uint32_t scalar_value = get_arg(args::scalar);
 
-    constexpr uint32_t num_tiles_per_cycle = get_compile_time_arg_val(0);
+    constexpr uint32_t num_tiles_per_cycle = get_arg(args::num_tiles_per_cycle);
 
-    constexpr auto dfb_cond_id = tt::CBIndex::c_0;
-    constexpr auto dfb_tensor_id = tt::CBIndex::c_1;
-    constexpr auto dfb_out_id = tt::CBIndex::c_2;
+    constexpr auto dfb_cond_id = dfb::in_a;
+    constexpr auto dfb_tensor_id = dfb::in_b;
+    constexpr auto dfb_out_id = dfb::out;
     DataflowBuffer dfb_cond(dfb_cond_id);
     DataflowBuffer dfb_tensor(dfb_tensor_id);
     DataflowBuffer dfb_out(dfb_out_id);

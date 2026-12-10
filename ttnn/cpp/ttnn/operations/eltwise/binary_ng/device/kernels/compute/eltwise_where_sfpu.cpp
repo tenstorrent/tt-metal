@@ -10,21 +10,22 @@
 #include "eltwise_utils_common.hpp"
 #include "eltwise_utils_sfpu.hpp"
 #include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
-template <typename In0DFB, typename In1DFB, typename OutDFB>
 ALWI void process_tile(
-    In0DFB& dfb_in0,
-    In1DFB& dfb_in1,
-    OutDFB& dfb_out,
-    tt::CBIndex cb_in0_id,
-    tt::CBIndex cb_in1_id,
-    tt::CBIndex cb_out_id,
+    uint32_t cb_in0_id,
+    uint32_t cb_in1_id,
+    uint32_t cb_out_id,
     const uint32_t scalar_value,
     const float* scalar_val,
     uint32_t freq,
     uint32_t tile_start,
     uint32_t num_tiles_per_cycle) {
     using namespace ckernel;
+
+    DataflowBuffer dfb_in0(cb_in0_id);
+    DataflowBuffer dfb_in1(cb_in1_id);
+    DataflowBuffer dfb_out(cb_out_id);
 
 #if BCAST_INPUT  // BCAST_INPUT == 1 : input B ( true or false tensor) is broadcasted
     auto& dfb_bcast = dfb_in1;
@@ -90,25 +91,21 @@ ALWI void process_tile(
 }
 
 void kernel_main() {
-    uint32_t num_tiles = get_arg_val<uint32_t>(0);
-    uint32_t tile_freq = get_arg_val<uint32_t>(1);
-    uint32_t tile_start = get_arg_val<uint32_t>(2);
-    const uint32_t scalar_value = get_arg_val<uint32_t>(3);
+    uint32_t num_tiles = get_arg(args::num_tiles);
+    uint32_t tile_freq = get_arg(args::tile_freq);
+    uint32_t tile_start = get_arg(args::tile_start);
+    const uint32_t scalar_value = get_arg(args::scalar);
     const float* scalar_value_ptr = reinterpret_cast<const float*>(&scalar_value);
 
-    constexpr uint32_t num_tiles_per_cycle = get_compile_time_arg_val(0);
+    constexpr uint32_t num_tiles_per_cycle = get_arg(args::num_tiles_per_cycle);
 
     if (num_tiles == 0) {
         return;
     }
 
-    constexpr auto cb_in0_id = tt::CBIndex::c_0;
-    constexpr auto cb_in1_id = tt::CBIndex::c_1;
-    constexpr auto cb_out_id = tt::CBIndex::c_2;
-
-    DataflowBuffer dfb_in0(cb_in0_id);
-    DataflowBuffer dfb_in1(cb_in1_id);
-    DataflowBuffer dfb_out(cb_out_id);
+    constexpr auto cb_in0_id = dfb::in_a;
+    constexpr auto cb_in1_id = dfb::in_b;
+    constexpr auto cb_out_id = dfb::out;
 
     compute_kernel_hw_startup(cb_in0_id, cb_out_id);
     copy_init(cb_in0_id);
@@ -119,9 +116,6 @@ void kernel_main() {
 
     for (uint32_t i = 0; i < complete_iterations; ++i, tile_start = 0) {
         process_tile(
-            dfb_in0,
-            dfb_in1,
-            dfb_out,
             cb_in0_id,
             cb_in1_id,
             cb_out_id,
@@ -134,9 +128,6 @@ void kernel_main() {
 
     if (remaining_iterations > 0) {
         process_tile(
-            dfb_in0,
-            dfb_in1,
-            dfb_out,
             cb_in0_id,
             cb_in1_id,
             cb_out_id,
