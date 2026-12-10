@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # stage1689.sh <commit>
-# FastH3 task 1689, blx04 side, run by chain1689.sh (from stage1679.sh; no device is touched): the tree of <commit>
+# FastH3 task 1689, blx04 side, run by chain1689.sh (from stage1682.sh; no device is touched): the tree of <commit>
 # (an ltx-rt commit, by git archive from the project root's objects), the inputs and the two scripts go to yyz2-d30u08,
 # into names of this task's own (tree1689-<commit>, in/t1689, out/t1689, bin/job1689.sh).
 # Everything here is niced; the box only receives files (rsync) and runs short checks.
@@ -12,7 +12,7 @@ D=/home/smarton/fasth3/data/t1689; S=$D/stage; IN=$S/in/t1689
 A=/home/smarton/models/lightx2v-h3-turbo/minimax_h3_hyperflow_8step_v1.0.safetensors
 # the served HyperFlow file: models/tt_dit/docs/served_source_config_20261110.json (and the box's in/SHA256SUMS.adapters)
 SERVED=9297f4505bfdef59c3014d11274411809c19b0abfe26161cab2b425a696df447
-REF=/home/smarton/fasth3/data/t1667/in/ref.mp4      # task 1667's reference; the clips' reference
+REF=/home/smarton/fasth3/data/t1667/in/ref.mp4      # task 1667's reference; the clip's three references are cut from it
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=15)
 RS=(nice -n 19 rsync -a --partial --timeout=120 --rsync-path="nice -n 19 ionice -c3 rsync" -e "ssh -o BatchMode=yes -o ConnectTimeout=15")
 say() { echo "$(TZ=America/Toronto date +%H:%M:%S) $*"; }
@@ -39,7 +39,7 @@ PROMPT=/home/smarton/fasth3/tt-metal/tt-project/t1667/prompt.txt
 [ -s $PROMPT ] || die "no prompt: $PROMPT"
 
 # --- the reference: 1920x1080, 24 fps, with sound, 14 s or more (headers only, ffprobe)
-[ -s $REF ] || die "no reference $REF: make it with mkref1689.sh <source clip with sound>"
+[ -s $REF ] || die "no reference $REF: make it with tt-project/t1667/mkref1667.sh <source clip with sound>"
 V=$(nice -n 19 ffprobe -v error -select_streams v:0 -show_entries stream=width,height,r_frame_rate -of csv=p=0 $REF | head -n 1)
 AU=$(nice -n 19 ffprobe -v error -select_streams a -show_entries stream=codec_name -of csv=p=0 $REF | head -n 1)
 DUR=$(nice -n 19 ffprobe -v error -show_entries format=duration -of csv=p=0 $REF | head -n 1)
@@ -69,8 +69,8 @@ echo ${C:0:12} > $IN/TREE
 (cd $IN && nice -n 19 sha256sum ref.mp4 prompt.txt drive1689.py TREE > SHA256SUMS.in) || die "sums of the inputs"
 
 # --- the box: base tree and build there, room for the weight leaf the first job may have to write (63 G)
-on "test -e $T/$BASE/COMMIT && test -e $T/DONE-build-$K && test -s $T/models/lightx2v-h3-turbo/${A##*/} && test -s $T/out/t1667/new/frames.raw && mkdir -p $T/in/t1689 $T/out/t1689 $T/bin $T/tmp" ||
-  die "on the box: no $BASE, no build $K, no adapter file or no clip of task 1667"
+on "test -e $T/$BASE/COMMIT && test -e $T/DONE-build-$K && test -s $T/models/lightx2v-h3-turbo/${A##*/} && mkdir -p $T/in/t1689 $T/out/t1689 $T/bin $T/tmp" ||
+  die "on the box: no $BASE, no build $K or no adapter file"
 ROOM=$(on "df -Pk $T | awk 'NR == 2 { print int(\$4 / 1048576) }'; ls -d $T/cache/dit/minimax-h3/transformer_ref_resident_adaln_fsdp*hyperflow_8step* 2> /dev/null | head -n 2")
 FREE=$(echo "$ROOM" | head -n 1); LEAF=$(echo "$ROOM" | sed -n 2p)
 case $FREE in ''|*[!0-9]*) die "no free-space figure from the box: $ROOM" ;; esac

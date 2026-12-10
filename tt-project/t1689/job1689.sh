@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # job1689.sh run <tag> <budget 150..570> <arm> [skip] [clips] [est] [clip need s] | stop <tag> | holders
-# FastH3 task 1689, box side (yyz2-d30u08): ONE arm in one preemptable job, from job1679.sh. Every arm binds the
-# ladder's tables without a forward, then runs the tree's warm-up stages after the walk (but those on the skip list:
-# vae,audio,prompt,traces or all), then the clips of its list (b1,b2,b3). Arms A, A2, A3: the warm-up stages, 18 rungs.
-# B1, B2: clips on 18 rungs. C: the serving ladder of 69 rungs, C68: the same without 212,992. `-` is an empty option.
+# FastH3 task 1689, box side (yyz2-d30u08): ONE arm in one preemptable job, from job1682.sh. Both arms bind the
+# ladder's tables without a forward. Arm TOP: the serving ladder of 69 rungs, every warm stage skipped, then the one
+# clip `top` on rung 326,656 (an Out of Memory there is the result, nothing is tried again). Arm WARM: the tree's 18
+# rungs, then the prompt warm, the audio decoder warm and the trace capture (vae skipped), no clip. The options: a skip
+# list (vae,audio,prompt,traces or all), the clip list, est (audio=<s>) and the seconds a clip needs; `-` is empty.
 #   run      one pytest process, one arm (drive1689.py). Exits: 0 the arm is done, 7 stopped on time
 #            (send it again), 75 busy (nothing opened), 3 something is missing (nothing opened), 6 failed, 2 usage.
 #            76 Quad's tray-test soak had not handed the box over in 300 s of the hold (nothing opened).
@@ -54,7 +55,7 @@ fi
 case $JOB in ''|*[!A-Za-z0-9_-]*) echo "job tag: letters, digits, _ and - only"; exit 2 ;; esac
 case $BUDGET in ''|*[!0-9]*) echo "budget in seconds"; exit 2 ;; esac
 [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ] || { echo "budget 150..570 s, never more"; exit 2; }
-case $ARM in A|A2|A3|B1|B2|C|C68) ;; *) echo "arm: A, A2, A3, B1, B2, C or C68"; exit 2 ;; esac
+case $ARM in TOP|WARM) ;; *) echo "arm: TOP or WARM"; exit 2 ;; esac
 for v in "$SKIP" "$CLIPS" "$EST" "$CNEED"; do case $v in *[!A-Za-z0-9,=._-]*) echo "bad option: $v"; exit 2 ;; esac; done
 [ "$SKIP" != - ] || SKIP=; [ "$CLIPS" != - ] || CLIPS=; [ "$EST" != - ] || EST=; [ "$CNEED" != - ] || CNEED=0
 
@@ -146,7 +147,7 @@ env -i PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$T/home TMPDIR=$T/tmp/
   HF_HUB_OFFLINE=1 TT_METAL_CACHE=$T/cache/jit TT_DIT_CACHE_DIR=$T/cache/dit \
   MINIMAX_H3_MODEL_PATH=$T/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 MINIMAX_H3_DRAM_PROBE=1 $FS \
   MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 TT_DIT_WARM_BUILD_ONLY=1 \
-  T1689_SKIP=$SKIP T1689_CLIPS=$CLIPS T1689_EST=$EST T1689_CLIP_NEED=$CNEED T1689_T1667=$O/t1667/new \
+  T1689_SKIP=$SKIP T1689_CLIPS=$CLIPS T1689_EST=$EST T1689_CLIP_NEED=$CNEED \
   T1689_ROOT=$ROOT T1689_ARM=$ARM T1689_SHA=$(cat $W/COMMIT) T1689_DEADLINE=$DL T1689_STOP_FILE=$STOPF \
   T1689_EX=$IN T1689_ADAPTERS=$T/models/lightx2v-h3-turbo/ T1689_BUILD=1 T1689_NEED=300 T1689_BROKER_JOB=$JOB \
   nice -n 5 $T/venv/bin/python -u -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider --timeout=$((left + 20)) \

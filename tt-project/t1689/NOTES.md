@@ -33,3 +33,15 @@ Nothing staged on yyz2-d30u08 yet, no ledger entry yet.
 2. Run pack/confirm.py through fasth3-cpu, record its line here.
 3. Ledger entry, `ttp detach --step none --idle-ok ... t1689-chain -- bash tt-project/t1689/chain1689.sh 54bc1bd94258...`.
 4. Hand off waiting with `bash tt-project/t1689/probe1689.sh <n>`.
+
+## State at 00:45 EST 12-10
+- Scripts adapted (arms TOP then WARM, MAXJOBS=2), reviewed by a second reader and exercised on CPU with a stub (12 scenarios).
+- CPU proof (pack/confirm.py A X through fasth3-cpu, lines in pack/confirm-A-X.txt): the request 123+174+242 with sound is
+  accepted by the caps (over []) and packs to 283646 -> rung 326656; 243 frames on the longest reference is refused
+  (cond_video 152208 > 149632).
+- Box check 00:30 EST: lane READY, base tree, build a29b7b89691c, venv, models, cache/jit and cache/dit are there;
+  the lock was held (ttproject task and FastH3 task 1678's chain), host load 9.3.
+- Next: ledger entry, launch chain t1689-chain, hand off waiting on `bash tt-project/t1689/probe1689.sh 0`.
+- On wake: read /home/smarton/fasth3/data/t1689/out/{TOP,WARM}/ (arm.json, rungs.jsonl, setup.jsonl, prompt.jsonl,
+  log-lines.txt) and /home/smarton/fasth3/data/t1689/chain/*.log; report; reply to sulphur note 5a62a5ea3786809c;
+  obligation o569 progress; undo the ledger entry and close it.

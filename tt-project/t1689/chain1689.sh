@@ -1,14 +1,15 @@
 #!/bin/bash
-# Task 1689's chain: the helpers of chain1679.sh; the jobs and their options come from plan1689.py (at most 6 device jobs).
-# chain1689.sh <commit>: FastH3 task 1689. Stages the ltx-rt tip on yyz2-d30u08 and runs at most 3 device jobs there,
-# each under `ttp lock yyz2-d30u08`, each at most 570 s: arm tables (every rung's tables bound, free DRAM after each,
-# then the tree's walk from the top with all tables resident), then arm up (the rungs left, from the bottom), then,
-# with a job left, arm walk (the tree's own walk). The small result files come home after each job.
+# Task 1689's chain: the helpers of chain1682.sh; the jobs and their options come from plan1689.py (at most 2 device jobs).
+# chain1689.sh <commit>: FastH3 task 1689. Stages the ltx-rt commit on yyz2-d30u08 and runs at most 2 device jobs there,
+# each under `ttp lock yyz2-d30u08`, each at most 570 s: arm TOP (69 tables bound, every warm stage skipped, then one
+# clip on the top rung 326,656), then, whatever TOP's rc, arm WARM (18 tables, then the prompt warm, the audio decoder
+# warm and the trace capture). The small result files come home after each job; when the first job ends a `FIRST:`
+# progress line is written. A job that was started is never sent again (its state line stays, whatever its rc).
 # Last line: CHAIN1689 DONE: ... or CHAIN1689 FAILED: <step>. Launched with `ttp detach`; a relaunch adopts the state file.
 set -uo pipefail
 P=/home/smarton/fasth3/tt-metal/tt-project; H=$P/t1689; TTP=$P/harness/bin/ttp; G=/home/smarton/fasth3/tt-metal
 BOX=yyz2-d30u08; LOCK=yyz2-d30u08; T=/mnt/raid/smarton/fasth3-d30u08
-D=/home/smarton/fasth3/data/t1689; ST=$D/chain/state; DONE=$D/chain/done; MAXJOBS=6
+D=/home/smarton/fasth3/data/t1689; ST=$D/chain/state; DONE=$D/chain/done; MAXJOBS=2
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
 RS=(nice -n 19 rsync -a --partial --timeout=120 --max-size=20m --rsync-path="nice -n 19 ionice -c3 rsync" -e "$SSH")
 say() { echo "$(TZ=America/Toronto date '+%H:%M:%S EST') $*"; }
@@ -88,7 +89,8 @@ rs() {  # rs <what> <rsync args>
 fetch() {  # fetch <arm>: the small result files and the job logs' marked lines
   local a=$1
   mkdir -p $D/out/$a
-  rs $a --include=arm.json --include=done --include=stopped --include=setup.jsonl --include=rungs.jsonl --exclude='*' \
+  rs $a --include=arm.json --include=done --include=stopped --include=setup.jsonl --include=rungs.jsonl \
+    --include=prompt.jsonl --exclude='*' \
     $BOX:$T/out/t1689/$a/ $D/out/$a/ || return 1
   $SSH $BOX "nice -n 19 grep -ahE 'T1689 |job1689 |Out of Memory|DRAM' $T/jobs/1689-$a-*/run.log | cut -c1-400 | tail -n 400" \
     > $D/out/$a/log-lines.txt 2>> $D/chain/fetch.log || say "fetch $a: the log lines did not come"
@@ -96,7 +98,7 @@ fetch() {  # fetch <arm>: the small result files and the job logs' marked lines
 }
 step_done() { grep -q "^$1 rc=0\$" $ST; }
 tail_log() { [ -n "${1:-}" ] && tail -n 20 $1 2> /dev/null | cut -c1-300; }
-started() { grep -cE '^(A|A2|A3|B1|B2|C|C68)-[0-9]+ rc=' $ST; }
+started() { grep -cE '^(TOP|WARM)-[0-9]+ rc=' $ST; }
 failed_rung() {  # prints the done file's `failed` field when a rung failed, else nothing
   python3 - "$1" << 'PY'
 import json, sys
@@ -126,7 +128,7 @@ while :; do
   read -r a skip clips est cneed <<< "$(python3 $H/plan1689.py $D/out $ST)"
   case "$a" in
     DONE) SAID=1; echo "CHAIN1689 DONE: after $n jobs: $skip $clips $est $cneed"; exit 0 ;;
-    A|A2|A3|B1|B2|C|C68) ;;
+    TOP|WARM) ;;
     *) fail "plan1689.py named no job: '$a'" ;;
   esac
   if [ "$n" -ge $MAXJOBS ]; then SAID=1; echo "CHAIN1689 DONE: $n jobs used; not run: $a"; exit 0; fi
@@ -139,12 +141,17 @@ while :; do
     say "job $tag: Quad's soak had not handed the box over; nothing was opened"; sleep 120
   done
   case $rc in
-    75|76|90|91) say "job $tag was not started (rc $rc); its last lines:"; tail_log $LASTLOG; fail "job $tag not started, rc $rc" ;;
+    2|3|75|76|90|91) say "job $tag was not started (rc $rc); its last lines:"; tail_log $LASTLOG; fail "job $tag not started, rc $rc" ;;
   esac
   echo "$tag rc=$rc" >> $ST
   fetch $a || say "fetch $a: the small files did not come"
   say "job $tag rc=$rc; done: $(head -c 400 $D/out/$a/done 2> /dev/null | tr '\n' ' '); stopped: $(head -c 200 $D/out/$a/stopped 2> /dev/null | tr '\n' ' ')"
   $TTP progress report result --key job-$tag "rc=$rc $(head -c 200 $D/out/$a/done 2> /dev/null | tr '\n' ' ')" > /dev/null 2>&1 || true
+  if [ "$n" = 0 ]; then  # the first job (arm TOP) has ended: the FIRST line, from its done file (else from its stopped file)
+    first=$(head -c 300 $D/out/$a/done 2> /dev/null | tr '\n' ' ')
+    [ -n "$first" ] || first="no done file; stopped: $(head -c 240 $D/out/$a/stopped 2> /dev/null | tr '\n' ' ')"
+    $TTP progress report result --key first "FIRST: job $tag rc=$rc $first" > /dev/null 2>&1 || true
+  fi
   case $rc in
     0|7|255) PREV=$rc ;;
     6) say "job $tag failed (rc 6); its last lines:"; tail_log $LASTLOG
