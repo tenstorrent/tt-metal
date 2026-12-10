@@ -615,6 +615,10 @@ SDPAOperation::program_factory_t SDPAOperation::select_program_factory(
     return SDPAProgramFactory{};
 }
 
+// TODO(#45821): with a custom compute_program_hash, every call, with or without
+// runtime_shapes, skips the framework's exact canonical-key check, so a 64-bit
+// hash collision gives a wrong cache hit instead of a miss. A framework hook
+// that keeps the canonical encoding would restore the check.
 ttsl::hash::hash_t SDPAOperation::compute_program_hash(const SDPAParams& attrs, const SDPAInputs& tensors) {
     const auto factory = select_program_factory(attrs, tensors);
     if (attrs.runtime_seq_len) {
