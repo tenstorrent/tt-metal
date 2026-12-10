@@ -94,3 +94,27 @@ CPU fit proof; lint; launch J1 (warm-ups: marked, unmarked, pack) detached; hand
   cc1685.py, and use the one job left as `ph2m ph2u` (marked pays an SDPA-only cold compile).
 - If blx04 has not taken job 1 by about 00:40 EST 12-10: stop the chain by its pid, use f201 through
   tt-project/t1597/submit1597.sh (160 W limit; say the box differs from task 1501's).
+
+## Run 6503 state at 00:11 EST 12-10 (after the 3rd compaction)
+
+Done:
+- Jobs 494 (warm-ups) and 496 (arms ph2m marked, ph2u unmarked, ph2p pack define 64) ended exit 0 on blx04,
+  23:40-23:57 EST 12-09. Both device jobs of the spec are used: no further device job.
+- `reduce1685.py` written. `extract` ended (EXTRACT DONE, rc 0): pickles in /home/smarton/fasth3/data/t1685/red/
+  (ph2m.pkl, ph2u.pkl, ph2p.pkl). Mark rows only in ph2m (ph2u and ph2p: slot rows 0).
+- First reads, hook clock, forwards 2-6: ph2m 2,119-2,125 ms a forward, ph2u 2,025-2,027, ph2p 2,151-2,167.
+- Coordinator item 2 done (ledger entry 7072 edited, expires 2 d).
+- Coordinator item 1, part 1 done: FLASH-BEYOND.txt rows at lines 171 and 305 now say the pack-thread fold is
+  closed by RULE-1673.md and the unpack variant is untimed, never built.
+
+Next (exact):
+1. `python_env/bin/python tt-project/t1685/reduce1685.py tables /home/smarton/fasth3/data/t1685/out 496`
+   (never run yet: expect small bugs, e.g. the key names of J["marks"] in fwd_bounds). Output:
+   tt-project/t1685/reduce1685.496.txt and .json.
+2. Measured column into section 1 of /home/smarton/fasth3/private/flash-cuts/ATTN-CUTS-1683.txt, rows M3, M4, X3,
+   K1 and the ranking; `ttp note "ROWS ..."`.
+3. Decision: M4 = slot 7, X3 = slots 10 + 2, K1 = slots 1 + 3, M3 = op(ph2p) - op(ph2u); 50 ms a forward line.
+4. Coordinator item 1, part 2: one line in FLASH-BEYOND.txt after the route D block on the unpack variant, from the
+   served compute_streaming.hpp of branch ttp/t1673-flash-exact-row-max-without-a-pass-of-it (not the quasar copy)
+   and the measured max-pass bucket.
+5. ab-check with fasth3-reconcile, gap line, reconcile line, obligation o569 receipt, tp-commit, result.json.
