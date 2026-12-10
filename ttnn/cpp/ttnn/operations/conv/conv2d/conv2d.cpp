@@ -689,10 +689,8 @@ public:
 
     std::string name() const override { return "Conv2D"; }
 
-    bool enable_fixed_slices() override {
-        fixed_slices = true;
-        return true;
-    }
+    bool supports_fixed_slices() const override { return true; }
+    void enable_fixed_slices() override { fixed_slices = true; }
 
     std::vector<ttnn::Tensor> run_L1_op(
         const ttnn::Tensor& sliced_input_tensor,

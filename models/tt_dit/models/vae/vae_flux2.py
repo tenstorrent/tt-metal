@@ -40,6 +40,14 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
 
+def _mid_block_tokens(image_size: tuple[int, int], *, num_levels: int, ctx: VaeContext) -> int:
+    """Return the tokens per device of a mid block's attention for an image of
+    size (height, width), whose mid block runs num_levels - 1 halvings away."""
+    scale = 2 ** (num_levels - 1)
+    h, w = image_size
+    return math.ceil(h / scale / ctx.h_factor) * math.ceil(w / scale / ctx.w_factor)
+
+
 # https://github.com/black-forest-labs/flux2/blob/6bb103559da75b67d75bf77cebba0027ba412ebc/src/flux2/autoencoder.py#L271
 class Flux2VaeDecoder(Module):
     _PATCH_SIZE = 2
@@ -158,9 +166,7 @@ class Flux2VaeDecoder(Module):
     def attention_tokens(self, image_size: tuple[int, int]) -> int:
         """Return the tokens per device of the mid block's attention for an
         image of size (height, width)."""
-        scale = 2 ** (len(self._conv_levels()) - 1)
-        h, w = image_size
-        return math.ceil(h / scale / self._ctx.h_factor) * math.ceil(w / scale / self._ctx.w_factor)
+        return _mid_block_tokens(image_size, num_levels=len(self._conv_levels()), ctx=self._ctx)
 
     def warm_sdpa(self, image_sizes: Iterable[tuple[int, int]]) -> None:
         """Build the mid block's attention programs that images of the given
@@ -208,8 +214,8 @@ class Flux2VaeDecoder(Module):
         1 MB at 1024x1024; the transfers cost a few ms instead.
 
         Where H or W does not split over its devices, the latents are extended
-        with zeros to the next multiple; pass `padding_masks` and
-        `padded_to_real_ratio` to `forward`, and crop the decoded image back."""
+        with zeros to the next multiple; pass what `padding` returns to
+        `forward`, and crop the decoded image back."""
         p = self._PATCH_SIZE
         assert height % p == 0 and width % p == 0, f"{height}x{width} is not whole patches"
         if self._bn_host is None:
@@ -234,17 +240,21 @@ class Flux2VaeDecoder(Module):
             mesh_axes=(None, self._ctx.h_mesh_axis, self._ctx.w_mesh_axis, None),
         )
 
-    def padding_masks(self, *, height: int, width: int) -> tuple[ttnn.Tensor, ...] | None:
-        """Return the masks of the real pixels at each resolution, from the
-        latent's to the image's, for latents of size `height` x `width` that
-        `preprocess_and_unpatchify` extends to split over the devices. Each mask
-        is [1, 1, H * W, 1] per device, with the local (H, W), and holds one
-        where the pixel is in the image and zero in the padding (see
-        `zero_padding`). Return None where nothing is extended."""
+    def padding(self, *, height: int, width: int) -> tuple[tuple[ttnn.Tensor, ...] | None, float]:
+        """Return the padding of latents of size `height` x `width` that
+        `preprocess_and_unpatchify` extends to split over the devices, as the
+        `masks` and `padded_to_real_ratio` arguments of `forward`.
+
+        The masks hold the real pixels at each resolution, from the latent's to
+        the image's. Each is [1, 1, H * W, 1] per device, with the local (H, W),
+        and holds one where the pixel is in the image and zero in the padding
+        (see `zero_padding`). The ratio is the extended pixel count over the
+        real one, the same at every resolution. Where nothing is extended, the
+        masks are None and the ratio 1."""
         h_factor, w_factor = self._ctx.h_factor, self._ctx.w_factor
         padded_h, padded_w = -(-height // h_factor) * h_factor, -(-width // w_factor) * w_factor
         if (padded_h, padded_w) == (height, width):
-            return None
+            return None, 1.0
         masks = []
         for level in range(len(self.up_blocks)):
             scale = 2**level
@@ -265,15 +275,7 @@ class Flux2VaeDecoder(Module):
                 on_host=True,
             )
             masks.append(ttnn.to_device(host, self._ctx.device))
-        return tuple(masks)
-
-    def padded_to_real_ratio(self, *, height: int, width: int) -> float:
-        """Return the pixel count of latents of size `height` x `width` as
-        `preprocess_and_unpatchify` extends them, over the real one. It is the
-        same at every resolution, and 1 where nothing is extended."""
-        h_factor, w_factor = self._ctx.h_factor, self._ctx.w_factor
-        padded_h, padded_w = -(-height // h_factor) * h_factor, -(-width // w_factor) * w_factor
-        return (padded_h * padded_w) / (height * width)
+        return tuple(masks), (padded_h * padded_w) / (height * width)
 
     @traced_function(device=lambda self: self._ctx.device, clone_prep_inputs=False)
     def forward(
@@ -292,20 +294,20 @@ class Flux2VaeDecoder(Module):
         # exchanges halos.
         z = self.post_quant_conv.forward(z)
 
-        # `masks` (see padding_masks) holds one per resolution, for the padding
-        # past the image's edge, and `padded_to_real_ratio` (see that method)
-        # lets the group norms leave the padding out.
-        def padding(level: int) -> ImagePadding | None:
+        # `masks` (see self.padding) holds one per resolution, for the padding past
+        # the image's edge, and `padded_to_real_ratio` lets the group norms
+        # leave the padding out.
+        def level_padding(level: int) -> ImagePadding | None:
             return ImagePadding(masks[level], padded_to_real_ratio) if masks is not None else None
 
-        z = self.conv_in.forward(zero_padding(z, padding(0)), hw)
-        z = self.mid_block.forward(z, hw, padding(0))
+        z = self.conv_in.forward(zero_padding(z, level_padding(0)), hw)
+        z = self.mid_block.forward(z, hw, level_padding(0))
 
         for level, block in enumerate(self.up_blocks):
-            z = block.forward(z, hw, padding(level))
+            z = block.forward(z, hw, level_padding(level))
             hw = block.output_hw(hw)
 
-        last = padding(len(self.up_blocks) - 1)
+        last = level_padding(len(self.up_blocks) - 1)
         z = _norm_forward(self.conv_norm_out, zero_padding(z, last), last)
         z = zero_padding(z, last)
 
@@ -434,11 +436,8 @@ class Flux2VaeEncoder(Module):
     def warm_sdpa(self, image_sizes: Iterable[tuple[int, int]]) -> None:
         """Build the mid block's attention programs that images of the given
         sizes (height, width) reach; see VaeAttention.warm_sdpa."""
-        scale = 2 ** (len(self._conv_levels()) - 1)
-        tokens = max(
-            math.ceil(h / scale / self._ctx.h_factor) * math.ceil(w / scale / self._ctx.w_factor)
-            for h, w in image_sizes
-        )
+        num_levels = len(self._conv_levels())
+        tokens = max(_mid_block_tokens(size, num_levels=num_levels, ctx=self._ctx) for size in image_sizes)
         for attention in self.mid_block.attentions:
             attention.warm_sdpa(tokens)
 

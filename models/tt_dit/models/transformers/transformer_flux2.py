@@ -39,6 +39,14 @@ _TIME_MOD_SOURCES = (
 _TIME_MOD_CHUNKS = sum(count for _, count, _ in _TIME_MOD_SOURCES)
 
 
+def puts_prompt_first(*, shard_prompt: bool, sp_factor: int) -> bool:
+    """Return whether the single blocks put the prompt in front of the spatial
+    tokens. With the prompt split over SP they do, so that padding at the end
+    of the last device's spatial shard ends the whole sequence, where the
+    attention masks it. A replicated prompt stays behind them."""
+    return shard_prompt and sp_factor > 1
+
+
 # adapted from https://github.com/huggingface/diffusers/blob/v0.31.0/src/diffusers/models/transformers/transformer_flux.py
 class Flux2SingleTransformerBlock(Module):
     def __init__(
@@ -247,12 +255,9 @@ class Flux2Transformer(Module):
         inner_dim = num_attention_heads * attention_head_dim
         tp_axis = parallel_config.tensor_parallel.mesh_axis
         self._row_capacity = row_capacity
-        # With the prompt split over SP, the single blocks put it in front of
-        # the spatial tokens, so that padding at the end of the last device's
-        # spatial shard ends the whole sequence, where the attention masks it. A
-        # replicated prompt stays behind them.
-        self.prompt_first = shard_prompt and parallel_config.sequence_parallel.factor > 1
-        self._mesh_device = device
+        self.prompt_first = puts_prompt_first(
+            shard_prompt=shard_prompt, sp_factor=parallel_config.sequence_parallel.factor
+        )
 
         self.time_guidance_embed = CombinedTimestepGuidanceTextProjEmbeddings(
             embedding_dim=inner_dim,
@@ -429,7 +434,7 @@ class Flux2Transformer(Module):
         """
         if total_sequence_length is None and self._row_capacity is not None:
             total_sequence_length = total_sequence_length_tensor(
-                spatial_sequence_length + prompt_sequence_length, self._mesh_device
+                spatial_sequence_length + prompt_sequence_length, self.device
             )
         time_embed = self.time_guidance_embed(timestep=timestep, guidance=guidance)
         ttnn.silu(time_embed, output_tensor=time_embed)
@@ -491,8 +496,7 @@ class Flux2Transformer(Module):
             # if i % 6 == 0:
             #     ttnn.ReadDeviceProfiler(spatial.device())
 
-        # spatial rows only
-        spatial = spatial_prompt_concat if compute_prompt_output else spatial_prompt_concat
+        spatial = spatial_prompt_concat
 
         spatial = ttnn.squeeze(
             self.norm_out(ttnn.unsqueeze(spatial, 0), dynamic_weight=norm_out_scale, dynamic_bias=norm_out_shift), 0

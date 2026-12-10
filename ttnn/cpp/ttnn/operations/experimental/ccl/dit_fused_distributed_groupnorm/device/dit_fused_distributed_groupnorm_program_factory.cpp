@@ -21,6 +21,7 @@
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/utils/math.hpp>
 
+#include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/cb_utils.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
@@ -96,10 +97,13 @@ void write_size_runtime_args(
         num_virtual_rows);
     const uint32_t base_rows = Ht / num_virtual_rows;
     const uint32_t num_tall_cores = Ht % num_virtual_rows;
-    const auto rows_of = [&](uint32_t slot) { return base_rows + (slot < num_tall_cores ? 1u : 0u); };
+    const auto rows_of = [&](uint32_t slot) {
+        const auto [start, end] = ttnn::runtime_length::balanced_range(slot, Ht, num_virtual_rows);
+        return end - start;
+    };
     const auto start_page_of = [&](const CoreCoord& v) {
-        const uint32_t slot = static_cast<uint32_t>(v.y);
-        const uint32_t first_row = (slot * base_rows) + std::min(slot, num_tall_cores);
+        const uint32_t first_row =
+            ttnn::runtime_length::balanced_start(static_cast<uint32_t>(v.y), Ht, num_virtual_rows);
         return (first_row * Wt) + (shared.per_core_Nt * static_cast<uint32_t>(v.x));
     };
 
@@ -1078,8 +1082,8 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     for (size_t i = 0; i < core_coords.size(); ++i) {
         const CoreCoord core = core_coords[i];
         const CoreCoord virtual_core = virtual_core_coords[i];
-        constexpr uint32_t out_tile_start_id = 0;  // size-dependent:
-                                                   // write_size_runtime_args
+        // Size-dependent: write_size_runtime_args sets it.
+        constexpr uint32_t out_tile_start_id = 0;
 
         if (virtual_core.x > curr_virtual_core_x) {
             curr_virtual_core_x++;

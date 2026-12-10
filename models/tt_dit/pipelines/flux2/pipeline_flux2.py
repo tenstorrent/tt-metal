@@ -22,7 +22,7 @@ import ttnn
 from models.tt_dit.pipelines.events import PipelineEventCallback, SectionEnd, SectionStart, event_section, null_callback
 
 from ...blocks.attention_opt import total_sequence_length_tensor
-from ...models.transformers.transformer_flux2 import Flux2Transformer
+from ...models.transformers.transformer_flux2 import Flux2Transformer, puts_prompt_first
 from ...models.vae.vae import flat_to_row_major
 from ...models.vae.vae_flux2 import Flux2VaeDecoder, Flux2VaeEncoder
 from ...parallel.config import DiTGParallelConfigNoCFG, EncoderParallelConfig, Flux2VaeParallelConfig, ParallelFactor
@@ -772,8 +772,7 @@ class Flux2Pipeline(PipelineAPIMixin):
             tt_latents = self._vae_decoder.preprocess_and_unpatchify(
                 latents, height=latents_height, width=latents_width
             )
-            masks = self._vae_decoder.padding_masks(height=latents_height, width=latents_width)
-            ratio = self._vae_decoder.padded_to_real_ratio(height=latents_height, width=latents_width)
+            masks, ratio = self._vae_decoder.padding(height=latents_height, width=latents_width)
 
             if self._keeps_size_state(traced, width=width, height=height):
                 tracer = self._vae_decoder_tracers.get((width, height))
@@ -866,7 +865,9 @@ class Flux2Pipeline(PipelineAPIMixin):
     def _prompt_first(self) -> bool:
         """Return the transformer's `prompt_first`, which is known before the
         transformer is built."""
-        return self._shard_prompt and self._parallel_config.sequence_parallel.factor > 1
+        return puts_prompt_first(
+            shard_prompt=self._shard_prompt, sp_factor=self._parallel_config.sequence_parallel.factor
+        )
 
     def _token_rows(self, tokens: int) -> int:
         """Return the number of rows of the transformer's token sequence for
@@ -912,12 +913,8 @@ class Flux2Pipeline(PipelineAPIMixin):
         pixels = torch.from_numpy(np.asarray(image)).float()[None] / 127.5 - 1.0
         h_axis = self._vae_parallel.h_parallel.mesh_axis if self._vae_parallel.h_parallel is not None else None
         w_axis = self._vae_parallel.w_parallel.mesh_axis if self._vae_parallel.w_parallel is not None else None
-        # This is a workaround. It is converted to bfloat16 in torch, so
-        # from_torch converts nothing on the device. With float32 it would
-        # tilize, typecast and untilize there, and those programs take their
-        # per-core block count at compile time, so they would compile at every
-        # new reference size. Converting in ttnn on the host instead is slower
-        # (about 45 ms against 20 ms at 1024²).
+        # bfloat16 in torch, so from_torch does no device tilize/typecast, which compiles per size;
+        # converting in ttnn on the host is slower (about 45 ms against 20 ms at 1024²).
         tt_pixels = from_torch(
             pixels.to(torch.bfloat16),
             device=self._mesh_device,

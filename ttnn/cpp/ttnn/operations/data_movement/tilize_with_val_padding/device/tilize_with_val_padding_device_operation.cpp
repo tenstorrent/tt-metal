@@ -117,7 +117,11 @@ ttsl::hash::hash_t TilizeWithValPaddingDeviceOperation::compute_program_hash(
                 input_tensor,
                 compute_output_specs(operation_attributes, input_tensor).padded_shape());
         }
-        return ttsl::hash::hash_objects_with_default_seed(operation_attributes, input_tensor, block_fit);
+        // The flag stays out of the full hash: where it has no effect, the
+        // program is the same either way.
+        auto without_flag = operation_attributes;
+        without_flag.runtime_shapes = false;
+        return ttsl::hash::hash_objects_with_default_seed(without_flag, input_tensor, block_fit);
     };
     // The flag is checked first, so that a call without it does not pay for
     // selecting the factory a second time.

@@ -238,6 +238,21 @@ def test_typecast_row_major_one_program_over_row_counts(device):
     assert device.cache_entries_counter.total == 1
 
 
+def test_typecast_row_major_one_program_over_wide_rows_and_outer_dims(device):
+    # A row wider than one chunk (1024 elements) ends in a partial chunk, and
+    # the outer dims change at the same rank; one program serves them all.
+    device.cache_entries_counter.reset()
+    kept = []
+    for shape in [(1, 1, 300, 1100), (2, 3, 200, 1100), (3, 1, 250, 1100)]:
+        torch_input = torch.randint(0, 256, shape).to(torch.bfloat16)
+        x = ttnn.from_torch(torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+        with device.cache_entries_counter.measure():
+            y = ttnn.typecast(x, ttnn.uint8, runtime_shapes=True)
+        assert torch.equal(ttnn.to_torch(y).to(torch.int32), torch_input.to(torch.int32)), shape
+        kept += [x, y]
+    assert device.cache_entries_counter.total == 1
+
+
 def test_typecast_row_major_few_rows_get_their_own_programs(device):
     # Up to one row per core the core set follows the row count, and another
     # rank gets its own program.

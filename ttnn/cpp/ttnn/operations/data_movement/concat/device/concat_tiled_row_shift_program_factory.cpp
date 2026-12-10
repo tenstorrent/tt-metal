@@ -39,18 +39,6 @@ std::vector<tt::tt_metal::TensorParamName> row_shift_input_names(uint32_t num_in
     return names;
 }
 
-std::vector<CoreCoord> full_grid_cores(const MeshTensor& output) {
-    const CoreCoord grid = output.device().compute_with_storage_grid_size();
-    std::vector<CoreCoord> cores;
-    cores.reserve(grid.x * grid.y);
-    for (uint32_t y = 0; y < grid.y; ++y) {
-        for (uint32_t x = 0; x < grid.x; ++x) {
-            cores.emplace_back(x, y);
-        }
-    }
-    return cores;
-}
-
 // Returns everything in a cache entry that follows the row counts. That is each
 // core's range of output tiles, the output's tile rows per block, each input's
 // logical rows and tile rows, and the tensor bindings.
@@ -74,9 +62,12 @@ tt::tt_metal::ProgramRunArgs row_shift_run_args(
         row_varargs.push_back(input.get().padded_shape()[-2] / TILE_HEIGHT);
     }
 
-    // Every core of the grid, with an empty range where there are fewer tiles
-    // than cores, so that the core set does not follow the tile count.
-    const auto cores = full_grid_cores(output);
+    // Splits the output tiles evenly over the grid: each core gets base tiles,
+    // and the first extra cores one more. The program runs on every core of the
+    // grid whatever the tile count, since its core set is compiled in, so with
+    // fewer tiles than cores the last cores get none.
+    const CoreCoord grid = output.device().compute_with_storage_grid_size();
+    const auto cores = grid_to_cores(grid.x * grid.y, grid.x, grid.y, /*row_wise=*/true);
     const uint32_t base = num_output_tiles / cores.size();
     const uint32_t extra = num_output_tiles % cores.size();
     KernelRunArgs reader_run_args{.kernel = READER};
@@ -274,8 +265,7 @@ ttnn::device_operation::ProgramArtifacts ConcatTiledRowShiftProgramFactory::crea
     kernels.push_back(std::move(reader_spec));
     kernels.push_back(std::move(writer_spec));
 
-    // The program serves every row count, so its tensors may differ from these
-    // in shape; interleaved tiles keep their accessors at any shape.
+    // Interleaved tiles keep their accessors at any shape.
     TensorSpecRelaxations relaxations;
     relaxations.dynamic_tensor_shape = true;
     Group<TensorParameter> tensor_parameters;

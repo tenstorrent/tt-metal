@@ -132,7 +132,7 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreInterleavedProgramFact
     // port). Its binding names (dfb::src / dfb::out) and named args (per_core_block_cnt,
     // per_core_block_tile_cnt) are the shared interface this factory must match; reused as-is.
     constexpr const char* UNTILIZE_METAL2_KERNEL =
-        "ttnn/cpp/ttnn/operations/data_movement/untilize/device/kernels/compute/untilize_metal2.cpp";
+        "ttnn/cpp/ttnn/operations/data_movement/untilize/device/kernels/compute/untilize_variable_num_blocks_metal2.cpp";
 
     const auto& input = input_tensor;
     auto& output = output_tensor;
@@ -321,9 +321,8 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreInterleavedProgramFact
         const std::uint32_t num_input_tiles_in_row =
             input.padded_shape()[-1] / input.tensor_spec().tile().get_tile_shape()[1];
 
-        // One compute kernel for both core groups. The block count per core is
-        // a runtime arg, so the groups differ only in their runtime args and
-        // the binary does not depend on the height.
+        // The block count per core is a runtime arg, so the binary does not
+        // depend on the height.
         spec.kernels.push_back(metal2::KernelSpec{
             .unique_id = COMPUTE,
             .source = std::filesystem::path{UNTILIZE_METAL2_KERNEL},

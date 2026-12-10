@@ -16,6 +16,7 @@ from ..utils.matmul import (
     get_fused_mmrs_config,
     get_matmul_config,
     get_matmul_core_grid,
+    has_row_independent_matmul_config,
 )
 from ..utils.tensor import prepare_for_fused_swiglu
 from .module import Module, Parameter
@@ -908,7 +909,8 @@ def _linear(
 ) -> ttnn.Tensor:
     """With `row_independent_matmul_config` the row count follows the input
     size, so take the shape's one config for every row count (see
-    `get_matmul_config`) and skip the 1D kernel, whose program depends on it."""
+    `get_matmul_config`) and skip the 1D kernel, whose program depends on it. A
+    shape the table has no config for keeps the 1D kernel."""
     core_grid = get_matmul_core_grid(mesh_device)
     *_, rows, in_features = x.padded_shape
     *_, out_features = weight.padded_shape
@@ -920,7 +922,10 @@ def _linear(
         and not fuse_swiglu
         and default_block_size is None
         and matmul_config is None
-        and not row_independent_matmul_config
+        and not (
+            row_independent_matmul_config
+            and has_row_independent_matmul_config(in_features, out_features, core_grid, tuple(mesh_device.shape))
+        )
     ):
         return ttnn.linear(
             x,
