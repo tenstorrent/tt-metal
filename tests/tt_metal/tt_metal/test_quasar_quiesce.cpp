@@ -364,7 +364,7 @@ TEST_F(QuasarDeviceQuiesceFixture, IdleWorkersQuiesceParkAllSubordinatesAndReini
     // Run a warmup op so DM and TRISC harts have executed at least one launch and triggered sync-register init.
     {
         auto wl = make_simple_write_workload(worker0, scratch_addr, 0x11223344U, "warmup");
-        distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(), wl, /*blocking=*/true);
+        distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(0), wl, /*blocking=*/true);
         std::vector<uint32_t> readback(1, 0);
         slow_dispatch::ReadFromL1(this->device(), worker0, scratch_addr, sizeof(uint32_t), readback);
         ASSERT_EQ(readback[0], 0x11223344U);
@@ -408,7 +408,7 @@ TEST_F(QuasarDeviceQuiesceFixture, IdleWorkersQuiesceParkAllSubordinatesAndReini
     EXPECT_EQ(read_worker_quiesce_slot(worker0).view().status(), 0x51551001U);
 
     auto wl2 = make_simple_write_workload(worker0, scratch_addr, 0x55667788U, "post_reinit");
-    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(), wl2, /*blocking=*/true);
+    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(0), wl2, /*blocking=*/true);
     std::vector<uint32_t> post_reinit_readback(1, 0);
     slow_dispatch::ReadFromL1(this->device(), worker0, scratch_addr, sizeof(uint32_t), post_reinit_readback);
     EXPECT_EQ(post_reinit_readback[0], 0x55667788U);
@@ -425,7 +425,7 @@ TEST_F(QuasarDeviceQuiesceFixture, SlowDispatchMidKernelQuiesceFinishesOpAndDrai
 
     // Launch non-blocking so host can write QUIESCE_CTRL_NEXT_OP while the kernel is mid-execution.
     auto wl = make_gate_workload(src_worker, dst_worker, "tagged_noc_quiesce");
-    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(), wl, /*blocking=*/false);
+    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(0), wl, /*blocking=*/false);
 
     // 1. Wait until the kernel has entered kernel_main() and published KERNEL_STARTED_MAGIC.
     ASSERT_TRUE(wait_for_gate_kernel_started(src_worker)) << "Worker kernel did not signal KERNEL_STARTED_MAGIC";
@@ -442,7 +442,7 @@ TEST_F(QuasarDeviceQuiesceFixture, SlowDispatchMidKernelQuiesceFinishesOpAndDrai
     open_gate(src_worker);
 
     // 4. Finish() waits on RUN_MSG_DONE; afterwards DM0 loops back to GW, drains all TRIDs, parks, and sets QUIESCED.
-    distributed::Finish(this->device().mesh_command_queue());
+    distributed::Finish(this->device().mesh_command_queue(0));
     wait_for_worker_quiesced(src_worker);
 
     // 5. Verify all 7 tagged NOC writes (TRIDs 1..7) landed intact on dst_worker.
@@ -472,7 +472,7 @@ TEST_F(QuasarDeviceQuiesceFixture, FastDispatchMidStreamQuiesceRunsPrefixAndDrop
     std::vector<uint32_t> pre_gate_sink(16, 0U);
     std::vector<std::vector<uint32_t>> host_sinks(kQueuedOps, std::vector<uint32_t>(16, 0U));
 
-    auto& cq = this->device().mesh_command_queue();
+    auto& cq = this->device().mesh_command_queue(0);
     auto gate_wl = make_gate_workload(gate_worker, peer_worker, "fd_stream_gate");
     std::vector<distributed::MeshWorkload> op_wls;
     op_wls.reserve(kTotalOps);
@@ -545,7 +545,7 @@ TEST_F(QuasarDeviceQuiesceFixture, FastDispatchMidTraceQuiesceRunsPrefixAndDrops
     constexpr uint32_t kTotalOps = kTraceOps + 1U;  // plus one op enqueued after the quiesce request
     constexpr uint32_t kFirstValue = 0x10000001U;
 
-    auto& cq = this->device().mesh_command_queue();
+    auto& cq = this->device().mesh_command_queue(0);
     auto gate_wl = make_gate_workload(gate_worker, peer_worker, "trace_gate");
     std::vector<distributed::MeshWorkload> op_wls;
     op_wls.reserve(kTraceOps);
@@ -685,7 +685,7 @@ TEST_F(QuasarDeviceQuiesceFixture, HostApiQuiescesMidKernelClosesAndReopensClean
     reset_gate(src_worker, dst_worker);
 
     auto wl = make_gate_workload(src_worker, dst_worker, "host_api_tagged_noc_quiesce");
-    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(), wl, /*blocking=*/false);
+    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(0), wl, /*blocking=*/false);
     ASSERT_TRUE(wait_for_gate_kernel_started(src_worker)) << "Worker kernel did not signal KERNEL_STARTED_MAGIC";
 
     // Release the spin gate without advancing simulator cycles or calling Finish() so the kernel is still
@@ -719,7 +719,7 @@ TEST_F(QuasarDeviceQuiesceFixture, HostApiQuiescesMidKernelClosesAndReopensClean
     std::vector<uint32_t> zero_word{0U};
     slow_dispatch::WriteToL1(this->device(), src_worker, reopen_addr, zero_word);
     auto wl2 = make_simple_write_workload(src_worker, reopen_addr, 0xCAFEBEEFU, "post_reopen_workload");
-    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(), wl2, /*blocking=*/true);
+    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(0), wl2, /*blocking=*/true);
 
     std::vector<uint32_t> reopen_out{0U};
     slow_dispatch::ReadFromL1(this->device(), src_worker, reopen_addr, sizeof(uint32_t), reopen_out);
@@ -738,7 +738,7 @@ TEST_F(QuasarDeviceQuiesceFixture, HostApiTimesOutOnStuckKernelAndFailsSafely) {
     reset_gate(src_worker, dst_worker);
 
     auto wl = make_gate_workload(src_worker, dst_worker, "stuck_kernel_timeout_quiesce");
-    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(), wl, /*blocking=*/false);
+    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(0), wl, /*blocking=*/false);
     ASSERT_TRUE(wait_for_gate_kernel_started(src_worker)) << "Worker kernel did not signal KERNEL_STARTED_MAGIC";
 
     // Intentionally DO NOT open the gate — src_worker spins indefinitely inside kernel_main(), simulating a
@@ -810,7 +810,7 @@ TEST_F(QuasarDeviceQuiesceFixture, HostApiRejectsLiveSubmeshAndQuiescesAfterRele
     std::vector<uint32_t> zero_word{0U};
     slow_dispatch::WriteToL1(this->device(), worker, addr, zero_word);
     auto wl = make_simple_write_workload(worker, addr, 0x50B3E541U, "after_submesh_reject");
-    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(), wl, /*blocking=*/true);
+    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(0), wl, /*blocking=*/true);
     std::vector<uint32_t> out{0U};
     slow_dispatch::ReadFromL1(this->device(), worker, addr, sizeof(uint32_t), out);
     EXPECT_EQ(out[0], 0x50B3E541U);
