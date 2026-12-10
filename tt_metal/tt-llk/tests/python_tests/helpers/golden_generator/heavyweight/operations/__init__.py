@@ -14,17 +14,10 @@ The pipeline classes are exported too, for a caller subclassing one or passing
 
 from .arch import (
     BLACKHOLE,
-    OP_SPECS,
     QUASAR,
     WORMHOLE,
     Arch,
     ArchProfile,
-    DataCopySpec,
-    EltwiseBinaryReuseDestSpec,
-    EltwiseBinarySpec,
-    MatmulSpec,
-    Op,
-    OpSpec,
     get_golden,
     profile_for,
 )
@@ -34,6 +27,15 @@ from .pipelines.datacopy import DataCopyGolden
 from .pipelines.eltwise import EltwiseBinaryGolden
 from .pipelines.matmul import MatmulGolden, MatmulLayout
 from .pipelines.reuse_dest import EltwiseBinaryReuseDestGolden, ReuseDestLayout
+from .specs import (
+    OP_SPECS,
+    DataCopySpec,
+    EltwiseBinaryReuseDestSpec,
+    EltwiseBinarySpec,
+    MatmulSpec,
+    Op,
+    OpSpec,
+)
 
 __all__ = [
     "BLACKHOLE",
