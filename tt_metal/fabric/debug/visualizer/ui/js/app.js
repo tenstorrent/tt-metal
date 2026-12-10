@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
+// @ts-check
 
 // Wires the page together: lists captures from the server or a picked folder, loads the chosen one, and switches
 // between the load page and the capture's panels.
@@ -13,22 +14,52 @@ import { createHardwareView } from "./hardware_view.js";
 import { createRouterView } from "./router_view.js";
 import { renderSummary } from "./summary_view.js";
 
+/**
+ * @typedef {import("./model_types.js").CaptureListing} CaptureListing
+ * @typedef {import("./model_types.js").CaptureModel} CaptureModel
+ * @typedef {import("./model_types.js").CaptureSource} CaptureSource
+ * @typedef {import("./model_types.js").PickedFile} PickedFile
+ * @typedef {import("./model_types.js").RunListing} RunListing
+ * @typedef {import("./model_types.js").ShownPacketPath} ShownPacketPath
+ */
+
 const PAGE_TITLE = "Fabric Debug Visualizer";
 
+/**
+ * @param {string} id
+ * @returns {HTMLElement}
+ */
+function requireElement(id) {
+    const found = document.getElementById(id);
+    if (!found) throw new Error(`Missing required element #${id}`);
+    return found;
+}
+
 const page = {
-    loadView: document.getElementById("load-view"),
-    captureView: document.getElementById("capture-view"),
-    openOtherButton: document.getElementById("open-other"),
-    captureList: document.getElementById("capture-list"),
-    loadStatus: document.getElementById("load-status"),
-    dropZone: document.getElementById("drop-zone"),
-    folderInput: document.getElementById("folder-input"),
-    summary: document.getElementById("summary"),
-    hardwarePanel: document.getElementById("hardware-panel"),
-    chipPanel: document.getElementById("chip-panel"),
-    routerPanel: document.getElementById("router-panel"),
+    loadView: requireElement("load-view"),
+    captureView: requireElement("capture-view"),
+    openOtherButton: requireElement("open-other"),
+    captureList: requireElement("capture-list"),
+    loadStatus: requireElement("load-status"),
+    dropZone: requireElement("drop-zone"),
+    folderInput: /** @type {HTMLInputElement} */ (requireElement("folder-input")),
+    summary: requireElement("summary"),
+    hardwarePanel: requireElement("hardware-panel"),
+    chipPanel: requireElement("chip-panel"),
+    routerPanel: requireElement("router-panel"),
 };
 
+/**
+ * @type {{
+ *   loading: boolean;
+ *   model: CaptureModel | null;
+ *   hardwareView: ReturnType<typeof createHardwareView> | null;
+ *   chipView: ReturnType<typeof createChipView> | null;
+ *   routerView: ReturnType<typeof createRouterView> | null;
+ *   selectedChipPath: string | null;
+ *   selectedRouterPath: string | null;
+ * }}
+ */
 const state = {
     loading: false,
     // The capture on show, its views, and what's selected in them.
@@ -40,6 +71,7 @@ const state = {
     selectedRouterPath: null,
 };
 
+/** @param {HTMLElement} panel */
 function scrollToPanel(panel) {
     const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     panel.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "start" });
@@ -47,29 +79,35 @@ function scrollToPanel(panel) {
 
 // Selects a chip in the hardware and chip views, and closes the router view. A click in the hardware view scrolls down
 // to the chip view, which opens below it.
+/**
+ * @param {string | null} chipPath
+ * @param {{ scrollToChipView?: boolean }} [options]
+ */
 function selectChip(chipPath, { scrollToChipView = false } = {}) {
     state.selectedChipPath = chipPath;
     state.selectedRouterPath = null;
-    state.hardwareView.showSelectedChip(chipPath);
-    state.chipView.showChip(chipPath);
-    state.routerView.showRouter(null);
+    state.hardwareView?.showSelectedChip(chipPath);
+    state.chipView?.showChip(chipPath);
+    state.routerView?.showRouter(null);
     if (chipPath && scrollToChipView) scrollToPanel(page.chipPanel);
 }
 
 // Selects a router, and its chip when that's another chip, in every view, and scrolls to the router view below the
 // chip view. Null closes the router view and keeps the chip.
+/** @param {string | null} routerPath */
 function selectRouter(routerPath) {
-    const router = routerPath ? state.model.routersByPath.get(routerPath) : null;
+    const router = routerPath ? state.model?.routersByPath.get(routerPath) ?? null : null;
     if (router && router.chip.path !== state.selectedChipPath) selectChip(router.chip.path);
     state.selectedRouterPath = router ? routerPath : null;
-    state.chipView.showSelectedRouter(state.selectedRouterPath);
-    state.routerView.showRouter(state.selectedRouterPath);
+    state.chipView?.showSelectedRouter(state.selectedRouterPath);
+    state.routerView?.showRouter(state.selectedRouterPath);
     if (router) scrollToPanel(page.routerPanel);
 }
 
 // Draws a slot's packet path on the hardware view and scrolls up to it; the view's banner scrolls back down.
+/** @param {ShownPacketPath} shown */
 function showPacketPath(shown) {
-    state.hardwareView.showPath({ ...shown, onBack: () => scrollToPanel(page.routerPanel) });
+    state.hardwareView?.showPath({ ...shown, onBack: () => scrollToPanel(page.routerPanel) });
     scrollToPanel(page.hardwarePanel);
 }
 
@@ -80,6 +118,7 @@ function showLoadView() {
     document.title = PAGE_TITLE;
 }
 
+/** @param {CaptureModel} model */
 function showCaptureView(model) {
     state.model = model;
     state.selectedChipPath = null;
@@ -104,6 +143,11 @@ function showCaptureView(model) {
     window.scrollTo(0, 0);
 }
 
+/**
+ * @param {CaptureSource} source
+ * @param {CaptureListing} capture
+ * @param {RunListing} run
+ */
 async function openRun(source, capture, run) {
     if (state.loading) return;
     state.loading = true;
@@ -128,6 +172,10 @@ async function openRun(source, capture, run) {
 }
 
 // Lists the source's captures and opens the only one straight away when there's exactly one run to open.
+/**
+ * @param {CaptureSource} source
+ * @param {string} heading
+ */
 async function showSource(source, heading) {
     clearLoadStatus(page.loadStatus);
     let listing;
@@ -135,7 +183,8 @@ async function showSource(source, heading) {
         listing = await source.listCaptures();
     } catch (error) {
         page.captureList.replaceChildren();
-        renderLoadError(page.loadStatus, `Couldn't list the captures: ${error.message}`);
+        const message = error instanceof Error ? error.message : String(error);
+        renderLoadError(page.loadStatus, `Couldn't list the captures: ${message}`);
         return;
     }
     renderCaptureList(page.captureList, listing, heading, (capture, run) => openRun(source, capture, run));
@@ -143,6 +192,10 @@ async function showSource(source, heading) {
     if (runs.length === 1) await openRun(source, runs[0].capture, runs[0].run);
 }
 
+/**
+ * @param {string} folderName
+ * @param {PickedFile[]} pickedFiles
+ */
 function openPickedFolder(folderName, pickedFiles) {
     if (state.loading) return;
     showLoadView();
@@ -152,8 +205,10 @@ function openPickedFolder(folderName, pickedFiles) {
 page.openOtherButton.addEventListener("click", showLoadView);
 
 page.folderInput.addEventListener("change", () => {
-    const pickedFiles = collectPickedFiles(page.folderInput.files);
-    const firstPath = page.folderInput.files[0]?.webkitRelativePath ?? "";
+    const files = page.folderInput.files;
+    if (!files) return;
+    const pickedFiles = collectPickedFiles(files);
+    const firstPath = files[0]?.webkitRelativePath ?? "";
     page.folderInput.value = "";
     openPickedFolder(firstPath.split("/")[0] || "the folder", pickedFiles);
 });
@@ -176,6 +231,7 @@ page.dropZone.addEventListener("dragleave", () => page.dropZone.classList.remove
 page.dropZone.addEventListener("drop", async (event) => {
     event.preventDefault();
     page.dropZone.classList.remove("dragging");
+    if (!event.dataTransfer) return;
     const { folderName, pickedFiles } = await collectDroppedFiles(event.dataTransfer);
     openPickedFolder(folderName, pickedFiles);
 });

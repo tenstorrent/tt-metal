@@ -1,0 +1,20 @@
+{
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "strict": true,
+    "noImplicitAny": true,
+    "strictNullChecks": true,
+    "target": "es2022",
+    "module": "es2022",
+    "moduleResolution": "bundler",
+    "lib": ["es2022", "dom", "dom.iterable"]
+  },
+  "include": [
+    "js/**/*.js",
+    "js/**/*.d.ts",
+    "../../../../../tests/tt_metal/tt_fabric/fabric_visualizer/ui/**/*.mjs",
+    "../../../../../tests/tt_metal/tt_fabric/fabric_visualizer/ui/**/*.d.ts"
+  ]
+}
