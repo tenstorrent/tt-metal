@@ -68,6 +68,7 @@ constexpr uint32_t family = get_arg(args::family);
 constexpr uint32_t kFamilyUnicast = 0;
 constexpr uint32_t kFamilyMulticast = 1;
 constexpr uint32_t kFamilyAddrgen = 3;
+constexpr uint32_t kFamilyAddrgenLarge = 4;
 constexpr uint32_t kNumFixedArgs = 10;
 constexpr uint16_t kMesh = 0;
 
@@ -514,6 +515,27 @@ void run_addrgen(SaturnWorkerSender* s, Header* h, const SlotCommands& c, uint8_
         s, h, c.src(11), gen(11), 0, sem(11), 12 * inc);
 }
 
+// 40 KiB pages, page p at dst_base + p * kLargePage from src_base + p * kLargePage; semaphore after the 6 pages.
+//   0 unicast write set_state + with_state (pieces)      1 unicast fused set_state + with_state (pieces, then fused)
+//   2, 3 unicast scatter set_state + with_state (two writes past 64 KiB, in pieces)
+//   4 unicast write, non-stateful (the a2a layer splits) 5 multicast write set_state + with_state on R1 (pieces)
+void run_addrgen_large(
+    SaturnWorkerSender* s, Header* h, const SlotCommands& c, uint8_t dev, const MeshMcastRange& range) {
+    constexpr uint32_t kLargePage = 40 * 1024;
+    const SlotPageGen gen{c.x, c.y, c.dst_base, kLargePage};
+    const uint64_t sem = ::get_noc_addr(c.x, c.y, c.dst_base + 6 * kLargePage);
+    auto src = [&](uint32_t p) { return c.src_base + p * kLargePage; };
+    m2d::fabric_unicast_noc_unicast_write_set_state(h, dev, kMesh, gen, 0);
+    m2d::fabric_unicast_noc_unicast_write_with_state(s, h, dev, kMesh, src(0), gen, 0);
+    m2d::fabric_unicast_noc_fused_unicast_with_atomic_inc_set_state(h, dev, kMesh, gen, 1, sem, 1);
+    m2d::fabric_unicast_noc_fused_unicast_with_atomic_inc_with_state(s, h, dev, kMesh, src(1), gen, 1, sem, 1);
+    m2d::fabric_unicast_noc_scatter_write_set_state(h, dev, kMesh, gen, 2, 3);
+    m2d::fabric_unicast_noc_scatter_write_with_state(s, h, dev, kMesh, src(2), gen, 2, 3);
+    m2d::fabric_unicast_noc_unicast_write(s, h, dev, kMesh, src(4), gen, 4);
+    m2d::fabric_multicast_noc_unicast_write_set_state(h, 0, kMesh, range, gen, 5);
+    m2d::fabric_multicast_noc_unicast_write_with_state(s, h, 0, kMesh, range, src(5), gen, 5);
+}
+
 void kernel_main() {
     uint32_t i = 0;
     const SlotCommands cmds{get_vararg(i++), get_vararg(i++), get_vararg(i++), get_vararg(i++)};
@@ -560,8 +582,10 @@ void kernel_main() {
         if constexpr (mcast && op != kOpInlineWrite && op != kOpScatter) {
             calls.source_inject(cm, route_id, 7, r2);
         }
-    } else {
+    } else if constexpr (family == kFamilyAddrgen) {
         run_addrgen(&sender, header, cmds, uni_dev, r1);
+    } else {
+        run_addrgen_large(&sender, header, cmds, uni_dev, r1);
     }
 
     signal_done(done_l1);
