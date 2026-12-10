@@ -57,25 +57,27 @@ See the bottom section "State" (updated at each hand-off).
 
 ## State
 
-2026-12-10 03:24 EST. Step 1 done on head d9649bb06011 (58 CPU tests pass, slop clean, build key a29b7b89691c).
+2026-12-10 03:34 EST. Step 1 done on head d9649bb06011 (58 CPU tests pass, slop clean, build key a29b7b89691c).
 Ponytail review: pass on d9649bb06011 ($TTP_RUN_DIR/ponytail.json of run 6525; 3 wording notes, all fixed).
-Twin: a first launch (twin1694, 03:14 EST, on be74e8c87b7c) was stopped by me at 03:16 EST while it waited for the
-lane lock, before anything was staged or sent, so the review could run first. Relaunched once on d9649bb06011 as the
-detached job twin1694b of run 6525:
-  ttp detach --step none --idle-ok "..." twin1694b -- <worktree>/tt-project/t1694/twin1694.sh run
-It waits up to 20 min for `ttp lock yyz2-c21u08`, then up to 75 min for yyz2-d30u08, stages t1686/tree-d9649bb06011,
-runs stock then lofi-last (570 s together), fetches the records and writes the verdict.
-- Its files: /home/smarton/fasth3/data/t1694/ (state, <tag>.log, out/fl1694-*/results.jsonl, VERDICT).
-- A relaunch adopts a job named in /home/smarton/fasth3/data/t1694/state: it never sends a second one.
-- retry_when: ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/6525/twin1694b.rc
+Step 2 done: the one device job ran on yyz2-c21u08 (tag k1694-032320, lock got 03:27 EST, lane ledger entry #8861,
+stock arm 03:27:29 EST, lofi-last arm 03:30:06 EST, driver ended 03:32 EST): `TWIN-END sent k1694-032320 yyz2-c21u08
+rc=0 verdict=MATCH`. /home/smarton/fasth3/data/t1694/VERDICT: all six clips equal task 1686's records in latent,
+frames and audio (key unset: stock; key 6: a-last), build a29b7b89691c, overlay commit d9649bb06011.
+No second device job may be sent.
+`ttp checks --target origin/ltx-rt`: 4 checks passed on 89940ad7012f (runs/6525/checks.log).
 
-Next step on wake: read the last line of runs/6525/twin1694b.log (`TWIN-END ...`) and data/t1694/VERDICT.
-- `TWIN-END sent <tag> <box> rc=0 verdict=MATCH`: check the lane ledger entry (`ttp machines change list <box>`),
-  check origin/ltx-rt is still 54bc1bd94258 (else see below), then steps 3 and 4 above. `ttp checks --target
-  origin/ltx-rt` ran detached beside the twin (checks1694 of run 6525).
-- MISMATCH: no push; hand off blocked with both hashes of each differing clip (VERDICT lists them).
-- INCOMPLETE / not-sent / no-lock: read data/t1694/<tag>.log (last 20 lines, first error line). An arm that started
-  may not be sent again (one device job); not-sent or no-lock may be relaunched under a new detach name.
+Warm-up finding (code read, not measured): Flash warm-up (`_run_forced`, pipeline_minimax_h3.py:3661) runs ONE
+forward per rung with Sol-Attn off (2 schedule points), two with Sol. So `lofi_steps`' docstring ("Warmup runs the
+rung with two forwards ... so both programs are made there") and the test comment at test_minimax_h3_mm_fidelity.py:246
+are wrong with Sol off: with the key set at warm-up on 1344x768 only the LoFi program and trace are made, and the first
+served request compiles the as-built one; warmed on another canvas or with the key unset it is the LoFi program the
+first request with the key compiles. They stay in this landing (the device proof is on this head); the default-on
+follow-up fixes the wording and makes warm-up produce both programs. The sulphur note says the corrected remark
+(tt-project/t1694/sulphur-note.txt, @SHA@ = the landed commit).
+
+Next step: land. `git switch -c ttp/t1694-flash-lofi-per-forward-key-on-ltx-rt-wit-land origin/ltx-rt` (must still be
+54bc1bd94258, else see below), `git cherry-pick d9649bb06011`, `ttp push --detach`. Then step 4 above (landed note,
+sulphur note, LTX-RT-SERVE.txt line 1, FLASH-BEYOND.txt row 15 / line 432, t1686/TABLE.txt LANDING block and line 45),
+`ttp obligation receipt o569`, `tp-commit --check`, result.json.
 - origin/ltx-rt moved: if the new commits touch none of the files the twin's forward path loads, say so and land by
   cherry-pick; else the twin's proof is not on the landing head: hand off with that question.
-Obligation o569: progress recorded at 03:15 EST; `ttp obligation receipt o569 "<evidence>"` once landed and checked.
