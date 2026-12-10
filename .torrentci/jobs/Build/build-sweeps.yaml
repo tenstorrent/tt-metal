@@ -22,7 +22,7 @@ jobs:
         resources:
           requests:
             cpu: '16'
-            memory: 24Gi
+            memory: 12Gi
             ephemeral-storage: 100Gi
           limits:
             memory: 32Gi
@@ -74,7 +74,7 @@ jobs:
         resources:
           requests:
             cpu: '16'
-            memory: 24Gi
+            memory: 11Gi
             ephemeral-storage: 100Gi
           limits:
             memory: 32Gi
@@ -126,7 +126,7 @@ jobs:
         resources:
           requests:
             cpu: '16'
-            memory: 24Gi
+            memory: 19Gi
             ephemeral-storage: 100Gi
           limits:
             memory: 32Gi
@@ -178,7 +178,7 @@ jobs:
         resources:
           requests:
             cpu: '16'
-            memory: 24Gi
+            memory: 7Gi
             ephemeral-storage: 100Gi
           limits:
             memory: 32Gi
@@ -231,7 +231,7 @@ jobs:
         resources:
           requests:
             cpu: '16'
-            memory: 24Gi
+            memory: 18Gi
             ephemeral-storage: 100Gi
           limits:
             memory: 32Gi

@@ -17,10 +17,10 @@ jobs:
           # Sized for 16 parallel jobs with a cold ccache.
           requests:
             cpu: '16'
-            memory: 20Gi
+            memory: 29Gi
             ephemeral-storage: 100Gi
           limits:
-            memory: 24Gi
+            memory: 32Gi
             ephemeral-storage: 150Gi
     env:
       CMAKE_BUILD_PARALLEL_LEVEL: '16'
