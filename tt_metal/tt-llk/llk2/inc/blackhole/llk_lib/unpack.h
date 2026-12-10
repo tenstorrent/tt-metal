@@ -943,6 +943,7 @@ inline __attribute__((always_inline)) void unpack_replay_streamed_tiles(const Ti
 template <unpack_params P, class Tiles>
 inline __attribute__((always_inline)) void unpack_play_streamed_tiles(const Tiles& tiles_per_run)
 {
+    static_assert(!P.src_a.src_b_bank_per_tile || !P.src_b.active, "a SrcB bank per tile needs unpacker 1 idle");
     if constexpr (unpack_counter_step_walk(P))
     {
         // One UNPACR per streamed operand and tile, the same in both contexts; SrcA's first, as the replay bodies.
@@ -955,6 +956,10 @@ inline __attribute__((always_inline)) void unpack_play_streamed_tiles(const Tile
             if constexpr (unpack_streams_b(P))
             {
                 unpack_tile_and_step<unpacker1, P.src_b>();
+            }
+            if constexpr (P.src_a.src_b_bank_per_tile)
+            {
+                unpack_give_src_b_bank();
             }
         }
     }
