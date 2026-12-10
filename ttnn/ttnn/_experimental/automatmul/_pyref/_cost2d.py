@@ -874,11 +874,24 @@ def strip_segments(Nt_full):
     return tuple(segs)
 
 
+@lru_cache(maxsize=4096)
+def segments_2d(Nt_full, perm=0):
+    """CMO-3 (DESIGN.md 2.32): the weight's strips as the 2D in1 readers see them. An in-place DRAM-interleaved (or
+    DRAM-sharded) weight read with the output column permutation (cfg out_perm = Wb, the kernel's AMM_OUT_PERM_WB) has
+    ONE strip of Wb columns per bank, bank b holding columns [b Wb, (b + 1) Wb) of the permuted order (page k Nt + n
+    is in bank n % 8 when Nt % 8 == 0: n = b + 8 j sits at b Wb + j); prepared strips are strip_segments' 32 strips,
+    4 rounds over the 8 banks. A 2D program over a column range (an N chunk, nt0) of an in-place weight reads only
+    the banks of that range."""
+    if perm:
+        return tuple((b * perm, perm, b) for b in range(8))
+    return strip_segments(Nt_full)
+
+
 @lru_cache(maxsize=65536)
-def _in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb):
+def _in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, perm=0):
     """(bytes on the busiest column link, requests of the busiest column, total bytes, busiest bank occupancy us)."""
     occ = [0.0] * 8
-    segs = strip_segments(Nt_full)
+    segs = segments_2d(Nt_full, perm)
     nreq_max, tot, link = 0, 0, 0
     for x in range(nbx):
         n0, n1 = nt0 + x * pcn, nt0 + min(Nt, (x + 1) * pcn)
@@ -901,13 +914,13 @@ EP_ROW = (9, 0, 7, 3, 9, 1, 6, 4)
 
 
 @lru_cache(maxsize=65536)
-def resp_overlap(pcn, nbx, nby, nt0, Nt, Nt_full, ibw, w_tb):
+def resp_overlap(pcn, nbx, nby, nt0, Nt, Nt_full, ibw, w_tb, perm=0):
     """PF4 (N16-1): what a row-0 in1 sender's own next-block strip responses put on the NoC0 column links its block
     multicast runs (down its column from row 0 to row nby - 1). A response turns south into the reader's column at its
     bank's endpoint row r (x-first routing) and runs down to row 0 through the torus wrap, so it shares the multicast's
     links r -> nby - 1 when 1 <= r <= nby - 2 (banks 5 / 3 / 7 / 6 at rows 1 / 3 / 4 / 6 for 8 rows; banks 1 at row 0,
     2 at 7, 0 / 4 at 9 never). -> (bytes per block, bytes of one request per such bank summed) of the worst column."""
-    segs = strip_segments(Nt_full)
+    segs = segments_2d(Nt_full, perm)
     worst = (0, 0)
     for x in range(nbx):
         n0, n1 = nt0 + x * pcn, nt0 + min(Nt, (x + 1) * pcn)
@@ -975,11 +988,11 @@ def in1_place_terms(cfg, Nt, nby, ibw, w_tb, f):
     return rd, C["L_RD_IN1"], None, mc, 0
 
 
-def in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, req_us=None, tr=False):
+def in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, req_us=None, tr=False, perm=0):
     """us to stream one K-block of strip rows to the slowest column sender (after the first response): the max of its
     link (64 B/clk), its request issue (C_REQ_IN1 per request, or req_us: in1_req_us), the row-0 aggregate cap and the
     busiest DRAM bank."""
-    link, nreq_max, tot, occ = _in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb)
+    link, nreq_max, tot, occ = _in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, perm)
     req = req_us if req_us is not None else C["C_REQ_IN1"] / (f * 1e3)
     agg = C["AGG_IN1_BCLK"] * f if C["AGG_IN1_BCLK"] else C["AGG_IN1_GBPS"]  # GB/s; 0: no aggregate cap
     per = link / (C["RD1_GBPS"] * 1e3) if C["RD1_GBPS"] else 0.0  # the busiest column's reader at its own cap
@@ -1154,12 +1167,13 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype=None, rho=1.0, act_cyc=0.0
         tb_ = (pcm * pcn * ibw * cfg_pair_cycles(dtype, cfg, fid, w_tb, ibw) + c_blk(sh * sw, nb)) / fk
         in0_gbps = min(agg, n0s * nby * B0 / (tb_ * 1e3))
     req1 = in1_req_us(f, in0_gbps, atb)
-    rd1 = in1_block_us(pcn, nbx, cfg.get("nt0", 0), Nt, cfg.get("Nt_full") or Nt, ibw, w_tb, f, req1, tr)
+    perm = int(cfg.get("out_perm", 0) or 0)  # CMO-3: an in-place weight's one strip per bank
+    rd1 = in1_block_us(pcn, nbx, cfg.get("nt0", 0), Nt, cfg.get("Nt_full") or Nt, ibw, w_tb, f, req1, tr, perm)
     # PF4 (N16-1): one reader's own floor for a block (its column link, its request issue); the aggregate share rd1
     # binds only while the other readers keep the doors busy, which they do through this reader's issue gap
-    lk1, nrq1_ = _in1_shape(pcn, nbx, cfg.get("nt0", 0), Nt, cfg.get("Nt_full") or Nt, ibw, w_tb)[:2]
+    lk1, nrq1_ = _in1_shape(pcn, nbx, cfg.get("nt0", 0), Nt, cfg.get("Nt_full") or Nt, ibw, w_tb, perm)[:2]
     rd1_own = max(lk1 / (C["LINK_B_CLK"] * f * 1e3), nrq1_ * req1)
-    nreq1 = _in1_shape(pcn, nbx, cfg.get("nt0", 0), Nt, cfg.get("Nt_full") or Nt, ibw, w_tb)[1]
+    nreq1 = _in1_shape(pcn, nbx, cfg.get("nt0", 0), Nt, cfg.get("Nt_full") or Nt, ibw, w_tb, perm)[1]
     q1 = min(1.0, C["Q_RD"] / max(1, nreq1))
     paced1 = bool(C["IN1_PACED"])
     L1 = C["L_RD_IN1"]
@@ -1192,7 +1206,7 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype=None, rho=1.0, act_cyc=0.0
             # PF4 (N16-1): the worst column's next-block responses on its multicast links (resp_overlap): their link
             # time ovL, and at most one response packet per entering router per 16 KB multicast packet (ovP: per-packet
             # round robin at the router where the response turns into the column)
-            ovb, ovr = resp_overlap(pcn, nbx, nby, cfg.get("nt0", 0), Nt, cfg.get("Nt_full") or Nt, ibw, w_tb)
+            ovb, ovr = resp_overlap(pcn, nbx, nby, cfg.get("nt0", 0), Nt, cfg.get("Nt_full") or Nt, ibw, w_tb, perm)
             ovL = ovb / C["LINK_B_CLK"] / fk
             ovP = npk1 * ovr / C["LINK_B_CLK"] / fk
             resp1 = ovL
@@ -1213,10 +1227,10 @@ def simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype=None, rho=1.0, act_cyc=0.0
         sc = 1.0 / fs
         n0s_ = n0 // fs
         BV = (rd0, iss0, list(mc0v), rd1, iss1, mc1, t_blk)
-        nreq1s = _in1_shape(pcn, nbx, cfg.get("nt0", 0), Nt, cfg.get("Nt_full") or Nt, ibw // fs, w_tb)[1]
+        nreq1s = _in1_shape(pcn, nbx, cfg.get("nt0", 0), Nt, cfg.get("Nt_full") or Nt, ibw // fs, w_tb, perm)[1]
         SV = (rd0 * sc, (C["C_ISS0_BLK"] + n0s_ * C["C_ISS0_PG"]) / fk,
               [mcast_us(B0 // fs, nbx - 1, h, f, x2s) for h in h0],
-              in1_block_us(pcn, nbx, cfg.get("nt0", 0), Nt, cfg.get("Nt_full") or Nt, ibw // fs, w_tb, f, req1),
+              in1_block_us(pcn, nbx, cfg.get("nt0", 0), Nt, cfg.get("Nt_full") or Nt, ibw // fs, w_tb, f, req1, False, perm),
               (C["C_ISS1_BLK"] + nreq1s * C["C_ISS1_REQ"]) / fk,
               mcast_col_us(B1 // fs, nby - 1, f) if C["MC_COL"] else mcast_us(B1 // fs, nby - 1, nby - 1, f),
               (pcm * pcn * (ibw // fs) * cyc + c_blk(sh * sw, nb) + (C["C_NOCW"] if cores > 1 else 0.0)) / fk)
@@ -1734,14 +1748,14 @@ def lower_bound(Mt, Kt, Nt, fid, cfg, io, w_tb, dtype=None, clocked=True, with_c
         s0 = max(s0, nbt * mc0)
         if din and C["IN0_CONC"]:  # every sender's pages pass the column cap: in simulate the readers share it (duty <= 1)
             s0 = max(s0, L0 + nby * nbt * B0 / (agg * 1e3))
-        rd1 = in1_block_us(*seg, f, in1_req_us(f), tr)  # W11: the in0 channel wait only adds
+        rd1 = in1_block_us(*seg, f, in1_req_us(f), tr, int(cfg.get("out_perm", 0) or 0))  # W11: the in0 channel wait only adds
         mc1 = (mcast_us(B1, nby - 1, C["H_WRONG"], f) if tr else
                mcast_col_us(B1, nby - 1, f) if C["MC_COL"] else mcast_us(B1, nby - 1, nby - 1, f))  # as simulate()
         L1b = C["L_RD_IN1"]
         pl = in1_place_terms(cfg, Nt, nby, ibw, w_tb, f)
         if pl is not None:
             rd1, L1b, _, mc1, _ = pl
-            rd1 = min(rd1, in1_block_us(*seg, f, in1_req_us(f)))
+            rd1 = min(rd1, in1_block_us(*seg, f, in1_req_us(f), False, int(cfg.get("out_perm", 0) or 0)))
         s1 = L1b + nbt * rd1 if nslot1 > 2 else nbt * (L1b + rd1 + mc1)
         s1 = max(s1, nbt * mc1)
         first = 0.0

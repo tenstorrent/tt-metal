@@ -6077,8 +6077,10 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     797 us for compute 448 / 465 / 501 / 520 / 542 us, and pricing CMO-1's overrun (pack 126 not 111) moves it by 0.6 us;
     so the pick lands on a dip of the read price. Measured, the new picks read slower than the old (24 / 28 readers
     with twice the columns each against 50 / 29). (b) ff1_8b M 512 fp32 L1 inplace: priced 248 us against 333-360
-    measured for both picks (35-45 % low); the new pick's two M chunks re-read the 58 MB weight tile by tile, which the
-    prep strips (one read per chunk too) do not pay as much (new prep 309-319). (c) gdn chip 1: compute priced 1963 vs
+    measured for both picks (35-45 % low). (Corrected in round 3: the new pick's two chunks split N, not M: the weight is
+    read once, the fp32 activation twice; the in-place weight is not read tile by tile but as one strip of Wb = 56
+    columns per bank (out_perm), so each chunk's half of N sits in 4 of the 8 banks, where prepared strips spread every
+    chunk over all 8: new prep 309-319.) (c) gdn chip 1: compute priced 1963 vs
     2052 cycles a block (probe 1958 / 2008), the measured gap (+6.5 us at the 0.800 GHz clamp) is in the 2D data
     movement of the 11 x 8 vs 12 x 8 grids (priced +0.5 us). CMO-1 (pack-bound overrun) and CMO-2 (short blocks) are not
     the cause: (c)'s new pick and (b)'s new pick are math-bound, il_head's are 13 / 27 / 35 subblocks a block, and
@@ -7038,8 +7040,14 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 - **CMO-3: the moved picks that fail the bar (§2.32 round 2), NOT fixed.** QB2 p03t06 (269487): ff1_8b M 512 fp32 L1
   in-place weight on d0-d3 (+4.7-7.9 % vs old and tt) and il_head_m32 d1-d3 (+5.5-5.7 % vs old); Galaxy a09u14 chip 1
   (268895): il_head_m32 (+4.5 % vs old, +0.9 % vs tt) and gdn_inproj M 512 DRAM strips (+5.0 % vs old). The mechanisms
-  are outside the compute term: the il read's coupled price is non-monotonic in its compute (il_head), the in-place 2D
-  read with M chunks is 35-45 % under-priced (ff1 fp32 L1), the 2D 11 x 8 vs 12 x 8 data movement (gdn). Not run: the
+  are outside the compute term: the il read's coupled price is non-monotonic in its compute (il_head; IBW's), the
+  in-place 2D read under N chunks is under-priced (ff1 fp32 L1: the chunks split N, so the weight is read once and the
+  activation twice; the price read every weight through prepare_weight's 32-strip bank map, where an in-place out_perm
+  weight has one strip per bank, so a chunk's weight sits in 4 of the 8 banks), the 2D 11 x 8 vs 12 x 8 data movement
+  (gdn). Round 3 (in progress): the bank map is priced in both (`_cost2d.segments_2d` / C++ `segments_2d`, the 2D in1
+  shape, response overlap and lower bound read Cfg out_perm); alone it raises the in-place chunk's price 1-7 % against a
+  measured ~13 %, and the old pick measures 333.6 us against 293.5 priced on both weights: the zone probe (QB2, queued
+  behind IBW) decides the rest. Not run: the
   70-cell NAT pick diff on p03t06's dies (the host's tt-smi cannot run, so the harvest was not recorded, and the sandbox
   was down; the on-device check covered the candidates instead); p01t06 and p04t04 (held all day).
 - **CMO-5: a cancelled job's container outlived it (268838, 2026-12-10).** The EXIT trap reset the Galaxy (~45 s) before

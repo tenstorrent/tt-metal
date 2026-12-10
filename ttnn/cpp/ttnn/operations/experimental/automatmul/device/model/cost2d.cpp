@@ -348,6 +348,20 @@ std::vector<std::array<int64_t, 3>> strip_segments(int64_t Nt_full) {
     return segs;
 }
 
+// CMO-3 (DESIGN.md 2.32, _cost2d.segments_2d): the weight's strips as the 2D in1 readers see them: an in-place
+// DRAM-interleaved / DRAM-sharded weight read with the output column permutation (Cfg::out_perm = Wb) has one strip of
+// Wb columns per bank (bank b: permuted columns [b Wb, (b + 1) Wb)); prepared strips are strip_segments' 32
+std::vector<std::array<int64_t, 3>> segments_2d(int64_t Nt_full, uint32_t perm) {
+    if (perm) {
+        std::vector<std::array<int64_t, 3>> segs;
+        for (int64_t b = 0; b < 8; ++b) {
+            segs.push_back({b * int64_t(perm), int64_t(perm), b});
+        }
+        return segs;
+    }
+    return strip_segments(Nt_full);
+}
+
 // PF4 (N16-1): what a row-0 in1 sender's own next-block strip responses put on the NoC0 column links its block
 // multicast runs: a response turning south at its bank's endpoint row r shares the links r -> nby - 1 when
 // 1 <= r <= nby - 2. -> (bytes per block, bytes of one request per such bank summed) of the worst column
@@ -363,9 +377,9 @@ std::vector<std::array<int64_t, 3>> il_segments(int64_t Nt_full) {
 }
 
 std::pair<int64_t, int64_t> resp_overlap(int64_t pcn, int64_t nbx, int64_t nby, int64_t nt0, int64_t Nt, int64_t Nt_full,
-                                         int64_t ibw, int64_t w_tb, bool il = false) {
+                                         int64_t ibw, int64_t w_tb, bool il = false, uint32_t perm = 0) {
     static constexpr std::array<int64_t, 8> EP_ROW{9, 0, 7, 3, 9, 1, 6, 4};
-    const auto segs = il ? il_segments(Nt_full) : strip_segments(Nt_full);
+    const auto segs = il ? il_segments(Nt_full) : segments_2d(Nt_full, perm);
     std::pair<int64_t, int64_t> worst{0, 0};
     for (int64_t x = 0; x < nbx; ++x) {
         const int64_t n0 = nt0 + x * pcn, n1 = nt0 + std::min(Nt, (x + 1) * pcn);
@@ -448,7 +462,7 @@ In1Shape in1_shape_il(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t
 
 In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
                    bool il = false, bool trb = false, int64_t Kt = 0, uint32_t l1b = 0, double f = 1.0,
-                   uint32_t shr = 0, uint32_t shc = 0) {
+                   uint32_t shr = 0, uint32_t shc = 0, uint32_t perm = 0) {
     if (il && l1b) {
         return in1_shape_l1(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, trb, Kt, l1b, f, shr, shc);
     }
@@ -456,7 +470,7 @@ In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt
         return in1_shape_il(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, trb, Kt);
     }
     std::array<double, 8> occ{};
-    const auto segs = strip_segments(Nt_full);
+    const auto segs = segments_2d(Nt_full, perm);  // CMO-3
     int64_t nreq_max = 0, tot = 0, link = 0;
     for (int64_t x = 0; x < nbx; ++x) {
         const int64_t n0 = nt0 + x * pcn, n1 = nt0 + std::min(Nt, (x + 1) * pcn);
@@ -479,8 +493,8 @@ In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt
 
 double in1_block_us(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
                     double f, double req_us, bool tr, bool il = false, bool trb = false, int64_t Kt = 0,
-                    uint32_t l1b = 0, uint32_t shr = 0, uint32_t shc = 0) {
-    const auto s = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, il, trb, Kt, l1b, f, shr, shc);
+                    uint32_t l1b = 0, uint32_t shr = 0, uint32_t shc = 0, uint32_t perm = 0) {
+    const auto s = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, il, trb, Kt, l1b, f, shr, shc, perm);
     double agg, per;
     if (!tr) {  // IN1_R0AGG
         agg = r0_bclk(nbx) * f;
@@ -638,8 +652,10 @@ std::pair<double, Terms> simulate(
     }
     const double req1 = in1_req_us(f, in0_gbps, atb);
     const double rd1 =
-        in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, req1, tr, cfg.il, cfg.trb, Kt, cfg.l1b, cfg.l1shr, cfg.l1shc);
-    const auto shp = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, cfg.il, cfg.trb, Kt, cfg.l1b, f, cfg.l1shr, cfg.l1shc);
+        in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, req1, tr, cfg.il, cfg.trb, Kt, cfg.l1b, cfg.l1shr, cfg.l1shc,
+                     cfg.out_perm);
+    const auto shp = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, cfg.il, cfg.trb, Kt, cfg.l1b, f, cfg.l1shr, cfg.l1shc,
+                               cfg.out_perm);
     // PF4 (N16-1): one reader's own floor for a block (its column link, its request issue)
     const double rd1_own = std::max(double(shp.link) / (C::LINK_B_CLK * f * 1e3), double(shp.nreq_max) * req1);
     const int64_t nreq1 = shp.nreq_max;
@@ -662,7 +678,7 @@ std::pair<double, Terms> simulate(
             mc1 += npk1 * C::MC_COL_RX / fk;
         }
         if (nslot1 > 2) {  // PF4: the worst column's next-block responses on its multicast links
-            const auto [ovb, ovr] = resp_overlap(pcn, nbx, nby, nt0, Nt, Nt_full, ibw, w_tb, cfg.il);
+            const auto [ovb, ovr] = resp_overlap(pcn, nbx, nby, nt0, Nt, Nt_full, ibw, w_tb, cfg.il, cfg.out_perm);
             const double ovL = double(ovb) / C::LINK_B_CLK / fk;
             ovP = npk1 * double(ovr) / C::LINK_B_CLK / fk;
             resp1 = ovL;
@@ -1115,7 +1131,7 @@ std::pair<double, double> lower_bound(
         }
         const double rd1 =
             in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, in1_req_us(f, 0.0, atb), tr, cfg.il, cfg.trb, Kt, cfg.l1b,
-                         cfg.l1shr, cfg.l1shc);
+                         cfg.l1shr, cfg.l1shc, cfg.out_perm);
         const double mc1 = tr ? mcast_us(B1, nby - 1, C::H_WRONG, f) : mcast_col_us(B1, nby - 1, f);
         const double L1b = C::L_RD_IN1;
         double s1 = nslot1 > 2 ? L1b + double(nbt) * rd1 : double(nbt) * (L1b + rd1 + mc1);
