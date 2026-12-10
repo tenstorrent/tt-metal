@@ -117,20 +117,26 @@ def unrotate_cache_layer(cache_slot: torch.Tensor, positions: torch.Tensor, tota
     return nat[:total_len]
 
 
-def cache_half_pccs(golden: torch.Tensor, dev: torch.Tensor, split: int, pe_interleave: bool) -> tuple[float, float]:
-    """PCC the two halves of a [N, head_dim] cache block vs golden, returning (pcc_first, pcc_second). The
-    first `split` columns compare directly; the rest compare directly unless `pe_interleave`, where the
-    golden's HF half-split RoPE is re-based to the device Meta interleave. This is the single home for the
-    cache-compare convention: KVPE = [nope | pe] (split=kv_lora, pe_interleave=True); indexer-K =
-    [rope | nope] (split=index_head_dim//2, pe_interleave=False -- GLM indexer RoPE is natively interleaved)."""
-    from tt_py_test_utils_common.utils_for_testing import comp_pcc
-
-    _, pcc_first = comp_pcc(golden[:, :split], dev[:, :split])
+def cache_halves(
+    golden: torch.Tensor, dev: torch.Tensor, split: int, pe_interleave: bool
+) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
+    """The two (golden, device) halves of a [N, head_dim] cache block, in the device's basis. The first `split`
+    columns compare directly; the rest compare directly unless `pe_interleave`, where the golden's HF half-split
+    RoPE is re-based to the device Meta interleave. This is the single home for the cache-compare convention:
+    KVPE = [nope | pe] (split=kv_lora, pe_interleave=True); indexer-K = [rope | nope] (split=index_head_dim//2,
+    pe_interleave=False -- GLM indexer RoPE is natively interleaved)."""
     ref_second = golden[:, split:]
     if pe_interleave:
         ref_second = interleave_pe(ref_second)
-    _, pcc_second = comp_pcc(ref_second, dev[:, split:])
-    return pcc_first, pcc_second
+    return (golden[:, :split], dev[:, :split]), (ref_second, dev[:, split:])
+
+
+def cache_half_pccs(golden: torch.Tensor, dev: torch.Tensor, split: int, pe_interleave: bool) -> tuple[float, float]:
+    """PCC of the two `cache_halves` of a [N, head_dim] cache block vs golden: (pcc_first, pcc_second)."""
+    from tt_py_test_utils_common.utils_for_testing import comp_pcc
+
+    first, second = cache_halves(golden, dev, split, pe_interleave)
+    return comp_pcc(*first)[1], comp_pcc(*second)[1]
 
 
 def print_buffers(device, name, buffer_type):
