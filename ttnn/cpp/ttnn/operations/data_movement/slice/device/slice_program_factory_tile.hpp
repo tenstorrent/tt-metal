@@ -34,6 +34,9 @@ struct SliceTileProgramFactory {
     struct shared_variables_t {
         // Keep the named scalar assignments, not pointers into enqueue/trace runtime storage.
         tt::tt_metal::ProgramRunArgs run_args;
+        // The cores the program was built for. A row-free hit recomputes the
+        // work split and checks that it lands on the same cores.
+        CoreRangeSet all_cores;
     };
     using cached_program_t = ttnn::device_operation::CachedProgram<shared_variables_t>;
 
