@@ -3773,10 +3773,10 @@ def test_untilize_docstring_supported_inputs(shape, dtype, layout, buffer_type, 
     assert_exact(ttnn.to_torch(input_tensor), ttnn.to_torch(output), signed_zeros=dtype != ttnn.bfloat16)
 
 
-def _untilize_metal2_builds() -> set[Path]:
-    """The untilize_metal2 binaries in the JIT cache, one directory per build."""
+def _untilize_compute_builds() -> set[Path]:
+    """The untilize_variable_num_blocks_metal2 binaries in the JIT cache, one directory per build."""
     base = Path(os.environ.get("TT_METAL_CACHE", Path.home() / ".cache"))
-    return set(base.glob("tt-metal-cache*/**/kernels/untilize_metal2/*"))
+    return set(base.glob("tt-metal-cache*/**/kernels/untilize_variable_num_blocks_metal2/*"))
 
 
 def _cliff_tile_rows(cores: int, per_core: int) -> int:
@@ -3792,12 +3792,14 @@ def _cliff_tile_rows(cores: int, per_core: int) -> int:
 def test_untilize_with_unpadding_heights_share_compute_binary(device):
     # The interleaved factory gives its full and cliff cores one compute kernel
     # with the block count as a runtime arg, so two heights with different
-    # block counts per core, each with a cliff core, build one untilize_metal2
-    # binary. The JIT cache keeps binaries on disk, so the test looks for a
-    # width it hasn't built yet: the first height's new binary is then in this
-    # process's build directory, and the second height must add none there.
-    # Nothing in the cache is removed. The build directory is per commit, so
-    # the widths run out only after 32 runs of one build.
+    # block counts per core, each with a cliff core, build one
+    # untilize_variable_num_blocks_metal2 binary. The JIT cache keeps binaries
+    # on disk, so the test looks for a width it hasn't built yet: the first
+    # height's new binary is then in this process's build directory, and the
+    # second height must add none there. The widths stop at 32 tiles, since a
+    # wider input can take the block factory, which uses another kernel.
+    # Nothing in the cache is removed, and the cache is shared across commits,
+    # so once it holds all 24 widths the test skips.
     grid = device.compute_with_storage_grid_size()
     cores = grid.x * grid.y
 
@@ -3807,17 +3809,17 @@ def test_untilize_with_unpadding_heights_share_compute_binary(device):
         y = ttnn.untilize_with_unpadding(x, output_tensor_end=(0, 0, 32 * tile_rows - 1, width - 1))
         assert torch.equal(ttnn.to_torch(y), torch_input), (tile_rows, width)
 
-    for width_tiles in range(9, 41):
-        before = _untilize_metal2_builds()
+    for width_tiles in range(9, 33):
+        before = _untilize_compute_builds()
         untilize(_cliff_tile_rows(cores, 3), 32 * width_tiles)
-        new = _untilize_metal2_builds() - before
+        new = _untilize_compute_builds() - before
         if new:
             break
     else:
         pytest.skip("every candidate width is already in the JIT cache")
     build_dir = next(iter(new)).parent
     assert len({b for b in new if b.parent == build_dir}) == 1, new
-    before = _untilize_metal2_builds()
+    before = _untilize_compute_builds()
     untilize(_cliff_tile_rows(cores, 5), 32 * width_tiles)
-    added = {b for b in _untilize_metal2_builds() - before if b.parent == build_dir}
+    added = {b for b in _untilize_compute_builds() - before if b.parent == build_dir}
     assert not added, added
