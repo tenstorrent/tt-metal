@@ -51,6 +51,7 @@ constexpr uint32_t kFamilyUnicast = 0;
 constexpr uint32_t kFamilyMulticast = 1;
 constexpr uint32_t kFamilySparse = 2;
 constexpr uint32_t kFamilyAddrgen = 3;
+constexpr uint32_t kFamilyAddrgenLarge = 4;
 
 constexpr uint8_t kEast = 0;
 constexpr uint8_t kWest = 1;
@@ -201,6 +202,7 @@ struct ApiRunConfig {
     std::vector<std::pair<uint32_t, uint32_t>> connections;
     bool fabric_2d = false;
     std::map<std::string, std::string> defines;
+    uint32_t region_bytes = kRegionBytes;  // source bytes on the sender, destination bytes on every module's worker 1
 };
 
 class ApiRun {
@@ -224,13 +226,13 @@ public:
             build_.worker_txn_counters_addr,
             std::vector<uint32_t>(build_.worker_txn_counters_bytes / 4, 0));
         write_words(dev_, sender, done_addr_, std::vector<uint32_t>(64, 0));
-        std::vector<uint32_t> src(kRegionBytes / 4);
+        std::vector<uint32_t> src(c.region_bytes / 4);
         for (uint32_t i = 0; i < src.size(); i++) {
             src[i] = pattern_word(i);
         }
         write_words(dev_, sender, src_addr_, src);
         for (uint32_t m = 0; m < num_modules_; m++) {
-            write_words(dev_, worker(m, 1).logical, dst_addr_, std::vector<uint32_t>(kRegionBytes / 4, 0));
+            write_words(dev_, worker(m, 1).logical, dst_addr_, std::vector<uint32_t>(c.region_bytes / 4, 0));
         }
 
         // Destinations: worker 1 of each module, named by this module's worker 1 (module-relative cores).
@@ -299,7 +301,7 @@ public:
         for (uint32_t m = 0; m < num_modules_; m++) {
             EXPECT_EQ(read_saturn_router_status(dev_, build_, m), RouterStatus::Ok) << "module " << m;
             EXPECT_EQ(read_saturn_mock_fault(dev_, build_, m), 0u) << "module " << m;
-            regions_.push_back(read_words(dev_, worker(m, 1).logical, dst_addr_, kRegionBytes));
+            regions_.push_back(read_words(dev_, worker(m, 1).logical, dst_addr_, c.region_bytes));
         }
         // Every source read the calls armed was completed.
         const auto counters =
@@ -669,6 +671,47 @@ INSTANTIATE_TEST_SUITE_P(Mesh, SaturnMeshApiSim, ::testing::ValuesIn(mesh_params
     return std::string(axis_name(p.axis)) + (p.torus ? "Torus" : "Mesh") + family +
            (p.family == kFamilyAddrgen ? "" : op_name(p.op));
 });
+
+// Pages larger than one stateful request (32 KiB): the addrgen _with_state calls split them into pieces, the two-page
+// scatter falls back to two writes past 64 KiB, the non-stateful write leaves the split to the a2a layer. Page p (40
+// KiB) lands at dst + p * kLargePage from src + p * kLargePage (see the mesh kernel's run_addrgen_large).
+TEST_F(SaturnApiSim, MeshAddrgenLargePages) {
+    constexpr uint32_t kLargePage = 40 * 1024;
+    constexpr uint32_t kPages = 6;
+    const MeshCase mc = mesh_case(MockModuleAxis::Column, false, kOpWrite);
+    ApiRunConfig c;
+    c.axis = MockModuleAxis::Column;
+    c.topology = mc.topology;
+    c.self = mc.self;
+    c.kernel = kMeshKernel;
+    c.compile_args = {{"op", kOpWrite}, {"family", kFamilyAddrgenLarge}};
+    c.route_args = {mc.uni_dev, mc.wrong_dev, mc.r1.packed(), mc.r2.packed(), mc.r3.packed()};
+    c.connections = {{kEast, mc.cm_dev[0]}, {kWest, mc.cm_dev[1]}};
+    c.fabric_2d = true;
+    c.defines = {{"FABRIC_2D", "1"}};
+    c.region_bytes = kPages * kLargePage + kSlotBytes;  // pages, then the fused write's semaphore
+    ApiRun run(devices_[0], c);
+    const std::vector<uint32_t> r1 = rect_nodes(mc.topology, mc.self, mc.r1);
+    for (uint32_t m = 0; m < mc.topology.num_nodes; m++) {
+        const auto& got = run.regions()[m];
+        const bool uni = m == mc.uni_dev;
+        const bool mcast = std::find(r1.begin(), r1.end(), m) != r1.end();
+        for (uint32_t p = 0; p < kPages; p++) {
+            // Pages 0..4 go to the unicast chip, page 5 to the multicast rectangle.
+            const bool hit = p < 5 ? uni : mcast;
+            for (uint32_t w = 0; w < kLargePage / 4; w++) {
+                const uint32_t idx = p * kLargePage / 4 + w;
+                const uint32_t want = hit ? pattern_word(idx) : 0u;
+                if (got[idx] != want) {
+                    ADD_FAILURE() << "module " << m << " page " << p << " word " << w << ": got 0x" << std::hex
+                                  << got[idx] << " want 0x" << want << std::dec;
+                    break;
+                }
+            }
+        }
+        EXPECT_EQ(got[kPages * kLargePage / 4], uni ? 1u : 0u) << "fused write semaphore, module " << m;
+    }
+}
 
 // ============================================================================
 // Interop: the same destinations named as 1D hops, 2D chip ids, a 2D rectangle and an a2a peer list
