@@ -7,7 +7,7 @@ import pytest
 from conftest import skip_for_blackhole, skip_for_quasar, skip_for_wormhole
 from helpers.constraints import distinct_dest_accumulation_modes
 from helpers.data_format_inference import unpacks_to_dest
-from helpers.format_config import DataFormat
+from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.llk_params import (
     ApproximationMode,
     DestAccumulation,
@@ -20,6 +20,7 @@ from helpers.llk_params import (
 from helpers.param_config import input_output_formats, parametrize
 from helpers.perf.core import ALL_PERF_RUN_TYPES
 from helpers.sfpu_domains import sfpu_unary_ops
+from quasar.test_eltwise_unary_sfpu_quasar import MAIN_MATHOPS as QUASAR_MAIN_MATHOPS
 from test_eltwise_unary_sfpu import eltwise_unary_sfpu
 
 _OPS_WITHOUT_DEST_ACC = {
@@ -82,6 +83,15 @@ _OPS_FUSED_ONLY = {MathOperation.TopKDefuse}
 
 def _get_dest_acc_modes(mathop, formats):
     if mathop in _OPS_FUSED_ONLY:
+        return [DestAccumulation.Yes]
+    if formats.input_format == DataFormat.Float32 and mathop in _QUASAR_MAIN_OPS:
+        # dest_acc picks the Float32 input's route (unpack to a 32-bit Dest, or through the
+        # source registers), so it matters even for _OPS_WITHOUT_DEST_ACC. Quasar measures
+        # these ops at Yes; the full-matrix ops keep their No rows as well.
+        if mathop in _FULL_FORMAT_MATRIX_OPS:
+            return distinct_dest_accumulation_modes(
+                formats, [DestAccumulation.Yes, DestAccumulation.No]
+            )
         return [DestAccumulation.Yes]
     if mathop in _OPS_WITHOUT_DEST_ACC:
         return [DestAccumulation.No]
@@ -173,9 +183,20 @@ _EXTRA_FULL_FORMAT_OPS = frozenset(
 )
 
 
+# Quasar's main unary family runs every op with a Float32 input on a 32-bit Dest, so these ops
+# also carry the two Float32-input pairs, at dest_acc=Yes (see _get_dest_acc_modes).
+_QUASAR_MAIN_OPS = frozenset(QUASAR_MAIN_MATHOPS)
+_FP32_INPUT_FORMAT_PAIRS = [
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
+]
+
+
 def _get_formats(mathop):
     if mathop in _FULL_FORMAT_MATRIX_OPS or mathop in _EXTRA_FULL_FORMAT_OPS:
         return _FULL_FORMAT_PAIRS
+    if mathop in _QUASAR_MAIN_OPS:
+        return _REPRESENTATIVE_FORMAT_PAIRS + _FP32_INPUT_FORMAT_PAIRS
     return _REPRESENTATIVE_FORMAT_PAIRS
 
 
