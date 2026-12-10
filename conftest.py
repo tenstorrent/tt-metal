@@ -12,6 +12,7 @@ from datetime import datetime
 from functools import partial
 from operator import contains, eq, getitem
 from pathlib import Path
+from urllib.parse import urlparse
 
 import numpy as np
 import pytest
@@ -137,6 +138,14 @@ class CIv2ModelDownloadUtils_:
             model_path = model_path + "/"
 
         endpoint = f"{endpoint_prefix}/{model_path}"
+
+        ci_data_dir = os.environ.get("TT_CI_DATA_DIR")
+        if ci_data_dir:
+            ci_data_path = Path(ci_data_dir) / urlparse(endpoint).path.lstrip("/")
+            if ci_data_path.is_dir():
+                logger.info(f"Reading {model_path} from CI data directory {ci_data_path}, not from {endpoint}")
+                return ci_data_path
+            logger.info(f"{ci_data_path} not found, downloading from {endpoint}")
 
         try:
             # TODO: How do we add a timeout here without relying on native timeout command?
