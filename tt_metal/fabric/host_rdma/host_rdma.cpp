@@ -570,6 +570,9 @@ std::map<std::string, std::string> service_kernel_extra_defines() {
     if (const char* prof = std::getenv("TT_FDP_TEST_SERVICE_PROFILE"); prof != nullptr && prof[0] == '1') {
         defines["TEST_SERVICE_PROFILE"] = "1";
     }
+    if (const char* opt = std::getenv("TT_FDP_TEST_SERVICE_OPT"); opt != nullptr && opt[0] != '\0') {
+        defines["TEST_SERVICE_OPT"] = std::to_string(std::stoul(opt));
+    }
     if (const char* flush = std::getenv("TT_FDP_TEST_SERVICE_FLUSH"); flush != nullptr && flush[0] != '\0') {
         defines["TEST_SERVICE_FLUSH"] = std::string(1, flush[0]);
     }

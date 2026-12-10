@@ -45,6 +45,16 @@ namespace abi = tt::tt_fabric::host_rdma::service_abi;
 #ifndef TEST_SERVICE_DELAY
 #define TEST_SERVICE_DELAY 0
 #endif
+// TEST_SERVICE_OPT (bit mask, default 0; exp 13):
+// - 1 deferred write check: no spin after a router write until the NoC takes it; retire checks that only for the
+//   write it is about to poll, and only if it is the newest (every older one was taken: the next issue on the same
+//   command buffer waited for it).
+// - 2 deferred read check: the same for reads; send checks it only before polling the newest read.
+// - 4 lean header: the request's NoC addresses converted once per request; per packet only the command type, the
+//   NoC address and the size (the fields to_noc_unicast_write / to_noc_fused_unicast_write_atomic_inc write).
+#ifndef TEST_SERVICE_OPT
+#define TEST_SERVICE_OPT 0
+#endif
 // TEST_SERVICE_PROFILE (default 0): per-step cycle counters over busy passes (a packet in flight at the pass's start,
 // or one started), in place of the usual counters at exit: packets, busy, retire, send, start, and inside start the
 // header (form), the read issue and the request load + router-slot check. Measurement only; the timer reads cost
@@ -67,6 +77,9 @@ constexpr uint32_t MODE = TEST_SERVICE_MODE;
 static_assert(MODE == MODE_DATA || MODE == MODE_L1 || MODE == MODE_REPLAY);
 constexpr uint32_t DELAY_CYCLES = TEST_SERVICE_DELAY;
 constexpr bool PROFILE = TEST_SERVICE_PROFILE != 0;
+constexpr bool DEFER_WRITE_CHECK = (TEST_SERVICE_OPT & 1) != 0;
+constexpr bool DEFER_READ_CHECK = (TEST_SERVICE_OPT & 2) != 0;
+constexpr bool LEAN_HEADER = (TEST_SERVICE_OPT & 4) != 0;
 
 constexpr uint32_t HEADER_BYTES = sizeof(PACKET_HEADER_TYPE);
 static_assert(HEADER_BYTES % abi::NOC_ALIGNMENT == 0);
@@ -109,6 +122,10 @@ struct ChannelState {
     bool waiting;
     abi::Request req;
     RouteKey key;
+    // Lean header: the request's destination and completion as the receiving router addresses them, and its flush.
+    uint64_t dst_noc_base;
+    uint64_t completion_noc;
+    bool flush;
 };
 
 struct Packet {
@@ -200,6 +217,21 @@ FORCE_INLINE void wait_until_noc_took_request(uint32_t cmd_buf) {
     asm volatile("fence" ::: "memory");
 }
 
+// Deferred checks: the newest router write and the newest read, which the NoC may not have taken yet.
+bool newest_write_untaken = false;
+uint32_t newest_write_index = 0;
+uint32_t newest_write_cmd_buf = 0;
+bool newest_read_untaken = false;
+uint32_t newest_read_index = 0;
+
+// Whether the NoC has taken the last request issued on `cmd_buf` (a transaction ID poll is valid after that).
+FORCE_INLINE bool noc_took_request(uint32_t cmd_buf) {
+    asm volatile("fence" ::: "memory");
+    const bool taken = noc_cmd_buf_ready(noc_index, cmd_buf);
+    asm volatile("fence" ::: "memory");
+    return taken;
+}
+
 FORCE_INLINE void busy_wait(uint32_t cycles) {
     const uint32_t start = get_timestamp_32b();
     while (get_timestamp_32b() - start < cycles) {
@@ -276,6 +308,18 @@ FORCE_INLINE void set_route(volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr, const ab
 }
 
 // The header of the packet in staging slot `index`: the route only when it differs from the slot's last one.
+// A NoC address as the receiving router uses it (what the header's to_noc_* setters store).
+FORCE_INLINE uint64_t edm_noc_addr(uint32_t x, uint32_t y, uint32_t addr) {
+    const auto components = get_noc_address_components(get_noc_addr(x, y, addr));
+    return safe_get_noc_addr(
+        components.first.x, components.first.y, components.second, tt::tt_fabric::edm_to_local_chip_noc);
+}
+
+FORCE_INLINE bool flush_for(const abi::Request& r) {
+    return TEST_SERVICE_FLUSH == 2 ||
+           (TEST_SERVICE_FLUSH == 1 && (r.completion.x != r.dst.x || r.completion.y != r.dst.y));
+}
+
 FORCE_INLINE void form_header(uint32_t index, const ChannelState& s, uint32_t payload, bool last) {
     auto* hdr = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(staging_of(index));
     if (!slot_route_valid[index] || !(slot_route[index] == s.key)) {
@@ -284,6 +328,21 @@ FORCE_INLINE void form_header(uint32_t index, const ChannelState& s, uint32_t pa
         slot_route_valid[index] = true;
         route_writes++;
     }
+    if constexpr (LEAN_HEADER) {
+        const uint64_t dst = s.dst_noc_base + s.bytes_packetized;
+        if (last && s.req.completion_inc != 0) {
+            hdr->noc_send_type = tt::tt_fabric::NOC_FUSED_UNICAST_ATOMIC_INC;
+            hdr->command_fields.unicast_seminc_fused.noc_address = dst;
+            hdr->command_fields.unicast_seminc_fused.semaphore_noc_address = s.completion_noc;
+            hdr->command_fields.unicast_seminc_fused.val = s.req.completion_inc;
+            hdr->command_fields.unicast_seminc_fused.flush = s.flush;
+        } else {
+            hdr->noc_send_type = tt::tt_fabric::NOC_UNICAST_WRITE;
+            hdr->command_fields.unicast_write.noc_address = dst;
+        }
+        hdr->payload_size_bytes = payload;
+        return;
+    }
     const uint64_t dst = get_noc_addr(s.req.dst.x, s.req.dst.y, s.req.dst.addr + s.bytes_packetized);
     if (last && s.req.completion_inc != 0) {
         hdr->to_noc_fused_unicast_write_atomic_inc(
@@ -291,8 +350,7 @@ FORCE_INLINE void form_header(uint32_t index, const ChannelState& s, uint32_t pa
                 dst,
                 get_noc_addr(s.req.completion.x, s.req.completion.y, s.req.completion.addr),
                 s.req.completion_inc,
-                TEST_SERVICE_FLUSH == 2 || (TEST_SERVICE_FLUSH == 1 &&
-                                            (s.req.completion.x != s.req.dst.x || s.req.completion.y != s.req.dst.y))},
+                flush_for(s.req)},
             payload);
     } else {
         hdr->to_noc_unicast_write(tt::tt_fabric::NocUnicastCommandHeader{dst}, payload);
@@ -308,7 +366,18 @@ FORCE_INLINE void publish_consumed() {
 
 void retire_acked_packets() {
     bool any = false;
-    while (writes_issued != 0 && ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, trid_of(head))) {
+    while (writes_issued != 0) {
+        if constexpr (DEFER_WRITE_CHECK) {
+            if (newest_write_untaken && head == newest_write_index) {
+                if (!noc_took_request(newest_write_cmd_buf)) {
+                    break;
+                }
+                newest_write_untaken = false;
+            }
+        }
+        if (!ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, trid_of(head))) {
+            break;
+        }
         const Packet& p = window[head];
         if (p.last_of_request) {
             state(p.channel).consumed++;
@@ -328,6 +397,14 @@ void send_packets_whose_reads_landed() {
     while (writes_issued != in_flight) {
         const uint32_t index = tt::tt_fabric::wrap_increment_n<abi::WINDOW>(head, writes_issued);
         if constexpr (MODE == MODE_DATA) {
+            if constexpr (DEFER_READ_CHECK) {
+                if (newest_read_untaken && index == newest_read_index) {
+                    if (!noc_took_request(read_cmd_buf)) {
+                        return;
+                    }
+                    newest_read_untaken = false;
+                }
+            }
             if (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, trid_of(index))) {
                 return;
             }
@@ -337,7 +414,13 @@ void send_packets_whose_reads_landed() {
         use_stateful_cmd_bufs(p.channel);
         s.conn.send_current_slot_stateful_non_blocking_from_address_with_trid(
             staging_of(index), p.header_and_payload_bytes, trid_of(index), noc_index);
-        wait_until_noc_took_request(s.conn.get_stateful_send_data_noc_cmd_buf());
+        if constexpr (DEFER_WRITE_CHECK) {
+            newest_write_untaken = true;
+            newest_write_index = index;
+            newest_write_cmd_buf = s.conn.get_stateful_send_data_noc_cmd_buf();
+        } else {
+            wait_until_noc_took_request(s.conn.get_stateful_send_data_noc_cmd_buf());
+        }
         s.packets_reading--;
         writes_issued++;
     }
@@ -357,6 +440,13 @@ FORCE_INLINE bool load_next_request(uint32_t c, ChannelState& s) {
     }
     s.req = load_request(channels[c].queue[s.loaded & (abi::QUEUE_DEPTH - 1)]);
     s.key = key_of(s.req);
+    if constexpr (LEAN_HEADER) {
+        s.dst_noc_base = edm_noc_addr(s.req.dst.x, s.req.dst.y, s.req.dst.addr);
+        if (s.req.completion_inc != 0) {
+            s.completion_noc = edm_noc_addr(s.req.completion.x, s.req.completion.y, s.req.completion.addr);
+            s.flush = flush_for(s.req);
+        }
+    }
     s.loaded++;
     s.bytes_packetized = 0;
     s.packetizing = true;
@@ -428,7 +518,12 @@ void start_packets_of(uint32_t c) {
                 get_noc_addr(s.req.src.x, s.req.src.y, s.req.src.addr + s.bytes_packetized),
                 staging_of(index) + HEADER_BYTES,
                 payload);
-            wait_until_noc_took_request(read_cmd_buf);
+            if constexpr (DEFER_READ_CHECK) {
+                newest_read_untaken = true;
+                newest_read_index = index;
+            } else {
+                wait_until_noc_took_request(read_cmd_buf);
+            }
         }
         pass_read += prof_now() - t_read;
 
