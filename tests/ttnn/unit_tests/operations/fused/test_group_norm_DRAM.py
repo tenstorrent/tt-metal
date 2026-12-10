@@ -1021,6 +1021,57 @@ def test_group_norm_DRAM_mean_rstd(device, N, C, H, W, num_groups, dtype, output
 
 @pytest.mark.parametrize("device_params", DEVICE_PARAMS_L1_SMALL_SIZE, indirect=True)
 @pytest.mark.parametrize(
+    "N, C, H, W, num_groups", [case[:5] for case in GROUP_NORM_MEAN_RSTD_CASES if case[5] == ("mean", "rstd")]
+)
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32], ids=["bf16", "fp32"])
+def test_group_norm_DRAM_mean_rstd_output(device, N, C, H, W, num_groups, dtype):
+    # Requesting mean/rstd adds a stat copy between groups in the compute kernel. The normalized output must be
+    # bit-identical to a run without them, and match torch at the interleaved tile-reduction tolerances.
+    torch.manual_seed(0)
+    x = torch.randn(N, C, H, W)  # not rounded to bf16, so the fp32 case gets fp32 inputs
+    expected = torch.nn.functional.group_norm(x, num_groups, eps=1e-5).permute(0, 2, 3, 1).reshape(N, 1, H * W, C)
+    grid = ttnn.determine_expected_group_norm_dram_grid_size(
+        device=device, num_channels=C, num_groups=num_groups, input_nhw=N * H * W, num_batches=N
+    )
+    compute_kernel_config = ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=False,
+    )
+
+    def run(**stats):
+        tt_input = ttnn.from_torch(
+            x.permute(0, 2, 3, 1).reshape(N, 1, H * W, C), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device
+        )
+        output = ttnn.group_norm(
+            tt_input,
+            num_groups=num_groups,
+            epsilon=1e-5,
+            core_grid=grid,
+            compute_kernel_config=compute_kernel_config,
+            inplace=False,
+            **stats,
+        )
+        return ttnn.to_torch(output).float()
+
+    stats = {
+        name: ttnn.from_torch(torch.zeros(1, 1, N, num_groups), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+        for name in ("mean", "rstd")
+    }
+    with_stats = run(**stats)
+    assert torch.equal(with_stats, run())  # the stat copy must not change the output
+
+    # Same bounds as test_group_norm_interleaved_all_config uses for the tile-reduction path.
+    rtol, atol, frobenius_threshold = (0.01, 0.10, 0.03) if dtype == ttnn.bfloat16 else (0.008, 0.03, 0.01)
+    assert_numeric_metrics(
+        expected, with_stats, pcc_threshold=0.999, rtol=rtol, atol=atol, frobenius_threshold=frobenius_threshold
+    )
+
+
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS_L1_SMALL_SIZE, indirect=True)
+@pytest.mark.parametrize(
     "use_welford, mean_dtype, message",
     [(True, ttnn.bfloat16, "use_welford=False"), (False, ttnn.float32, "in the input dtype")],
     ids=["welford", "dtype_mismatch"],

@@ -71,7 +71,7 @@ void write_stat_element(
             element_bytes,
             {.offset_bytes = offset_bytes},
             {.page_id = page_id, .offset_bytes = offset_bytes});
-        noc.async_write_barrier();
+        noc.async_writes_flushed();
     }
     dfb.pop_front(1);
 }
@@ -516,4 +516,7 @@ void kernel_main() {
         }
         index_b_offset += num_tiles_per_batch;
     }
+#if defined(MEAN_OUT) || defined(RSTD_OUT)
+    noc.async_write_barrier();
+#endif
 }

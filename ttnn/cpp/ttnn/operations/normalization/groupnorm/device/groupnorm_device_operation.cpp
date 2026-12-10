@@ -248,6 +248,11 @@ void GroupNormDeviceOperation::validate_on_program_cache_miss(
             t.layout(),
             t.memory_config().memory_layout());
     }
+    if (tensor_args.mean.has_value() && tensor_args.rstd.has_value()) {
+        TT_FATAL(
+            tensor_args.mean->buffer() != tensor_args.rstd->buffer(),
+            "group_norm mean and rstd must be different tensors");
+    }
 
     if (a.is_sharded()) {
         const auto& shard_spec = a.shard_spec().value();

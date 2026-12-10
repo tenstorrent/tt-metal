@@ -352,6 +352,7 @@ Tensor group_norm(
 
     // For 0V tensors
     if (input_tensor.logical_volume() == 0) [[unlikely]] {
+        TT_FATAL(!mean.has_value() && !rstd.has_value(), "group_norm mean/rstd are not supported for an empty input");
         return ttnn::clone(input_tensor, /*dtype=*/std::nullopt, memory_config, /*compute_kernel_config=*/std::nullopt);
     }
 

@@ -17,6 +17,8 @@
 #include <variant>
 #include <vector>
 
+#include <tt_stl/fmt.hpp>
+
 #include "ttnn/device.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
@@ -51,6 +53,10 @@ std::variant<ttnn::Tensor, std::vector<ttnn::Tensor>> group_norm_nanobind_wrappe
     if (return_mean_rstd) {
         // Checked here because the op's own checks run after these allocations.
         TT_FATAL(input_tensor.logical_shape().rank() == 4, "group_norm: input tensor must have rank 4");
+        TT_FATAL(
+            input_tensor.storage_type() == StorageType::DEVICE,
+            "Invalid input tensor storage type: Input tensor must be on device. (storage type={})",
+            input_tensor.storage_type());
         TT_FATAL(num_groups > 0, "num_groups must be greater than 0, got {}", num_groups);
         // Like moreh_group_norm: input dtype and memory config. DRAM for sharded input, which the op rejects.
         const tt::tt_metal::TensorSpec spec(
@@ -195,6 +201,7 @@ void bind_normalization_group_norm_operation(nb::module_& mod) {
               - When generating inputs (e.g. weight, bias) for height sharded tensors, the number of cores in a column should be 1 rather than core.y.
               - Width-sharding is not supported
               - :attr:`mean` and :attr:`rstd` are supported only for interleaved inputs with ``use_welford=False``.
+              - With float32 input, :attr:`mean` and :attr:`rstd` have TF32 precision (10-bit mantissa), the precision the op normalizes with.
         )doc";
 
     ttnn::bind_function<"group_norm">(
