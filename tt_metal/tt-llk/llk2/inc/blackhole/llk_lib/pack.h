@@ -588,6 +588,10 @@ constexpr bool pack_sum_switches_l1_acc(const pack_params& params)
 //     pack_params, so a new field does not compile until it is keyed or named as ignored.
 // A hit keeps configure's packer-idle STALLWAIT (execute relies on it: the WRCFGs of the Dest offset and the L1
 // address must not overtake an earlier pack's PACRs) and its address counter reset, and skips the rest.
+// The tile count is configure's only through the MOP (pack_program_mop: the run's outer loop count, pack_run_tiles).
+// So a P that differs from the programmed one only in its tile count (pack_config_key_but_tiles: a 4-tile round and
+// a single tail tile of one tensor) takes the hit path plus pack_program_mop<P>, step 8 of configure, in configure's
+// place in the order (behind the wait, before the counter reset).
 
 /// Whether a pack with P leaves the packer as pack_configure<P> programmed it (see above).
 constexpr bool pack_config_reusable(const pack_params& params)
@@ -617,6 +621,48 @@ constexpr std::uint64_t pack_config_key(const pack_params& params)
                     static_cast<std::uint64_t>(sum_tiles) << 3 | static_cast<std::uint64_t>(runtime_tiles) << 4,
                 6);
 }
+
+/// A pack_config_key without its tile count (byte 2): the key of everything configure programs but the MOP.
+constexpr std::uint64_t pack_key_but_tiles(std::uint64_t key)
+{
+    return key & ~(0xffull << 16);
+}
+
+/// pack_config_key without the tile count.
+constexpr std::uint64_t pack_config_key_but_tiles(const pack_params& params)
+{
+    return pack_key_but_tiles(pack_config_key(params));
+}
+namespace pack_key_check
+{
+inline constexpr pack_params base {.in_format = DataFormat::Int8, .out_format = DataFormat::Int8, .face_r_dim = 16, .num_faces = 4, .tiles = 4, .tile_words = 64};
+/// base with one member changed through the callable.
+template <class Change>
+constexpr pack_params changed(Change change)
+{
+    pack_params p = base;
+    change(p);
+    return p;
+}
+/// Whether the change moves the key of everything but the MOP (the tile-count-only path must not take it).
+template <class Change>
+constexpr bool but_tiles_changes(Change change)
+{
+    return pack_config_key_but_tiles(changed(change)) != pack_config_key_but_tiles(base);
+}
+static_assert(!but_tiles_changes([](pack_params& p) { p.tiles = 1; }) && pack_config_key(changed([](pack_params& p) { p.tiles = 1; })) != pack_config_key(base),
+              "pack_config_key_but_tiles: the tile count is masked, and only it");
+static_assert(but_tiles_changes([](pack_params& p) { p.in_format = DataFormat::UInt8; }), "pack_config_key_but_tiles: in_format (Int8 / UInt8)");
+static_assert(but_tiles_changes([](pack_params& p) { p.out_format = DataFormat::UInt8; }), "pack_config_key_but_tiles: out_format (Int8 / UInt8)");
+static_assert(but_tiles_changes([](pack_params& p) { p.dest_fp32 = true; }), "pack_config_key_but_tiles: dest_fp32");
+static_assert(but_tiles_changes([](pack_params& p) { p.face_r_dim = 1; }), "pack_config_key_but_tiles: face_r_dim");
+static_assert(but_tiles_changes([](pack_params& p) { p.num_faces = 2; }), "pack_config_key_but_tiles: num_faces");
+static_assert(but_tiles_changes([](pack_params& p) { p.relu = true; }), "pack_config_key_but_tiles: relu");
+static_assert(but_tiles_changes([](pack_params& p) { p.l1_acc = Toggle::On; }), "pack_config_key_but_tiles: l1_acc");
+static_assert(but_tiles_changes([](pack_params& p) { p.untilize = true; }), "pack_config_key_but_tiles: untilize");
+static_assert(but_tiles_changes([](pack_params& p) { p.sum_tiles = true; }), "pack_config_key_but_tiles: sum_tiles");
+static_assert(but_tiles_changes([](pack_params& p) { p.runtime_tiles = true; }), "pack_config_key_but_tiles: runtime_tiles");
+} // namespace pack_key_check
 
 /// Whether every field of P fits its byte of pack_config_key (the formats and l1_acc are one-byte types).
 constexpr bool pack_config_key_fits(const pack_params& params)
@@ -649,6 +695,15 @@ inline __attribute__((always_inline)) void pack_configure_once()
             // configure's one wait for the packer (see pack_configure), then its counter reset.
             hal::sync::wait::stall<StallTarget::Config | StallTarget::Tdma, StallCondition::PackerIdle>();
             pack_configure_counters();
+            return;
+        }
+        if (pack_programmed_for != pack_unknown_configuration && pack_config_key_but_tiles(P) == pack_key_but_tiles(pack_programmed_for))
+        {
+            // Another tile count only: configure's wait, its MOP (step 8) and its counter reset.
+            hal::sync::wait::stall<StallTarget::Config | StallTarget::Tdma, StallCondition::PackerIdle>();
+            pack_program_mop<P>();
+            pack_configure_counters();
+            pack_programmed_for = key;
             return;
         }
         pack_configure<P>();

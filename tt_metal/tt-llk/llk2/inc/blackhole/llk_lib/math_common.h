@@ -48,14 +48,15 @@
 // params, and its execute changes none of them. So a matmul right behind a matmul with the same configuration finds
 // the math thread exactly as its configure would leave it, and the drain only stalls the FPU between two MVMUL
 // streams. The math thread keeps, per kernel launch, which configuration it holds (math_programmed_for: the address of
-// a tag object per configuration, llk_lib/matmul.h), and matmul_configure_once skips the configure on a match. What
-// makes the record true:
+// a tag object per configuration, llk_lib/matmul.h and eltwise_binary.h), and matmul_configure_once and
+// eltwise_binary_configure_once skip the configure on a match. What makes the record true:
 //   - It lives in the math thread's .bss: null (nothing known) at every kernel launch (do_crt1 zeroes .bss), so the
 //     first matmul of every launch configures, whatever an earlier kernel left.
 //   - Every other writer forgets it (math_forget_configuration): configure_math_formats and set_addr_mod below, which
 //     every FPU op's and SFPU function's configure calls before anything else it writes, and every replay record on
-//     this thread outside matmul.h. New math-thread code that writes Dest mode, ALU formats, an address modifier or a
-//     replay slot without going through these must call math_forget_configuration() itself.
+//     this thread outside the configures of matmul.h and eltwise_binary.h. New math-thread code that writes Dest mode,
+//     ALU formats, an address modifier or a replay slot without going through these must call
+//     math_forget_configuration() itself.
 //   - The registers are this thread's (address modifiers, replay slots) or shared config that the other threads do not
 //     write in these fields (pack writes Dstacc, unpack SrcAUnsigned / SrcBUnsigned, each byte-masked).
 //
@@ -96,8 +97,8 @@ inline constexpr std::uint32_t eltwise_replay_start = 8;  ///< [8, 16): an eltwi
 inline constexpr std::uint32_t reduce_replay_start  = 0;  ///< [0, 4 x phases): a reduce tile's pools, at most 16
 
 /// Math thread, this kernel launch: the configuration the FPU's state (Dest mode, ALU formats, address modifiers 0..7,
-/// replay slots) is programmed for, as the address of its tag object (matmul_configured_tag, llk_lib/matmul.h), or null
-/// when unknown. In .bss: unknown at every launch (see the top of this file).
+/// replay slots) is programmed for, as the address of its tag object (matmul_configured_tag, llk_lib/matmul.h;
+/// eltwise_binary_configured_tag, llk_lib/eltwise_binary.h), or null when unknown. In .bss: unknown at every launch (see the top of this file).
 inline const void* math_programmed_for = nullptr;
 
 /// For math-thread code that writes Dest mode, an ALU format, an address modifier or a replay slot: the next matmul

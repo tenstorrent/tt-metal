@@ -930,11 +930,15 @@ inline __attribute__((always_inline)) void unpack_configure()
 //     Tile_x_dim, strides, SrcASet, the unpack Src signedness, Unp_LF8_4b_exp, ALU rounding, AddDestAddrCntr, the
 //     context offset), their address counters, the unpack GPRs and replay slots. The other threads do not write those
 //     fields (pack writes its own THCON fields, math its ALU format fields, each byte-masked).
-//   - The key is P itself, all of it: the record holds the address of the tag object unpack_configured_tag<P>, and
-//     two P share a tag only if they are the same template argument, i.e. equal in every member of both streams and
-//     the walk, each at its full width. Nothing is projected out, so no field can be left out of the key (P has fields
-//     only execute reads, the address steps per run and per step and the walk's counts: a P that differs only there
-//     configures again, which is merely a missed skip).
+//   - The key is P's unpack_configuration: both streams whole but for the address steps per run and per step, the
+//     walk's held operand, and the one thing configure takes from the walk's counts, whether the walk steps by address
+//     counter (unpack_counter_step_walk: its tiles per run against the counters' range). Those are every field
+//     configure reads, each at its full width; the steps per run and per step and the loop counts are execute's (an
+//     op on a 4-tile round and one on a single tail tile share a configuration). The record holds the address of the
+//     tag object unpack_configured_tag<C>, and two P share a tag only if their configurations are the same template
+//     argument, i.e. equal in every member. unpack_configuration_of names every member of unpack_params, unpack_stream
+//     and UnpackWalk in structured bindings, so a new field does not compile until it is keyed or named as ignored;
+//     the static_asserts below it check that each keyed field changes the key and each ignored one does not.
 //   - P is reusable (unpack_config_reusable) only when execute leaves configure's state as it found it: not with a Dest
 //     stream, whose execute points the Src write base of both contexts at its Dest row (unpack_dest_write_begin).
 //     Those configure on every call and leave the record null.
@@ -952,8 +956,161 @@ constexpr bool unpack_config_reusable(const unpack_params& params)
 /// object (unpack_configured_tag), or null when unknown. In .bss: unknown at every launch.
 inline const void* unpack_programmed_for = nullptr;
 
-/// The tag of unpack configuration P. A variable (not const), so no two tags share storage.
-template <unpack_params P>
+/// The part of unpack_params that unpack_configure reads (see above).
+struct unpack_configuration
+{
+    unpack_stream src_a;    ///< P.src_a with per_run and per_step 0 (execute's)
+    unpack_stream src_b;    ///< P.src_b with per_run and per_step 0 (execute's)
+    Where held;             ///< P.walk.held
+    bool counter_step_walk; ///< unpack_counter_step_walk(P): the only use configure makes of the walk's counts
+};
+
+/// A stream as configure sees it: every member named (see above), the address steps execute alone reads set to 0.
+constexpr unpack_stream unpack_stream_configuration(const unpack_stream& s)
+{
+    const auto& [active, l1_format, reg_format, face_r_dim, num_faces, tile_words, layout, broadcast, transpose, per_tile, per_run, per_step, to_dest,
+                 bank_only, first_row_only, src_banks_per_dest_tile, row_pitch_words, src_b_bank_per_tile] = s;
+    static_cast<void>(per_run);  // execute's: unpack_step's run base address
+    static_cast<void>(per_step); // execute's: unpack_step's step base address
+    return {
+        .active                  = active,
+        .l1_format               = l1_format,
+        .reg_format              = reg_format,
+        .face_r_dim              = face_r_dim,
+        .num_faces               = num_faces,
+        .tile_words              = tile_words,
+        .layout                  = layout,
+        .broadcast               = broadcast,
+        .transpose               = transpose,
+        .per_tile                = per_tile,
+        .per_run                 = 0,
+        .per_step                = 0,
+        .to_dest                 = to_dest,
+        .bank_only               = bank_only,
+        .first_row_only          = first_row_only,
+        .src_banks_per_dest_tile = src_banks_per_dest_tile,
+        .row_pitch_words         = row_pitch_words,
+        .src_b_bank_per_tile     = src_b_bank_per_tile,
+    };
+}
+
+/// P's configuration. Every member of unpack_params and UnpackWalk is named here (see above).
+constexpr unpack_configuration unpack_configuration_of(const unpack_params& params)
+{
+    const auto& [src_a, src_b, walk]                                         = params;
+    const auto& [steps, runs, tiles_per_run, held, steps_of, runs_of, tiles_of] = walk;
+    static_cast<void>(steps);         // execute's loop count
+    static_cast<void>(runs);          // execute's loop count
+    static_cast<void>(tiles_per_run); // execute's loop count; configure reads it only through unpack_counter_step_walk
+    static_cast<void>(steps_of);      // the Plan's: which Work count feeds execute
+    static_cast<void>(runs_of);
+    static_cast<void>(tiles_of);
+    return {
+        .src_a             = unpack_stream_configuration(src_a),
+        .src_b             = unpack_stream_configuration(src_b),
+        .held              = held,
+        .counter_step_walk = unpack_counter_step_walk(params),
+    };
+}
+
+/// Whether two streams are the same (every member).
+constexpr bool unpack_same_stream(const unpack_stream& a, const unpack_stream& b)
+{
+    return a.active == b.active && a.l1_format == b.l1_format && a.reg_format == b.reg_format && a.face_r_dim == b.face_r_dim &&
+           a.num_faces == b.num_faces && a.tile_words == b.tile_words && a.layout == b.layout && a.broadcast == b.broadcast &&
+           a.transpose == b.transpose && a.per_tile == b.per_tile && a.per_run == b.per_run && a.per_step == b.per_step &&
+           a.to_dest == b.to_dest && a.bank_only == b.bank_only && a.first_row_only == b.first_row_only &&
+           a.src_banks_per_dest_tile == b.src_banks_per_dest_tile && a.row_pitch_words == b.row_pitch_words &&
+           a.src_b_bank_per_tile == b.src_b_bank_per_tile;
+}
+
+/// Whether two configurations are the same (every member).
+constexpr bool unpack_same_configuration(const unpack_configuration& a, const unpack_configuration& b)
+{
+    return unpack_same_stream(a.src_a, b.src_a) && unpack_same_stream(a.src_b, b.src_b) && a.held == b.held &&
+           a.counter_step_walk == b.counter_step_walk;
+}
+
+namespace unpack_key_check
+{
+// An Int8 32x32 stream (64 L1 words a tile, no exponent section) that steps one tile at a time: a counter-stepped walk.
+inline constexpr unpack_stream stream {
+    .active                  = true,
+    .l1_format               = DataFormat::Int8,
+    .reg_format              = DataFormat::Int8,
+    .face_r_dim              = 16,
+    .num_faces               = 4,
+    .tile_words              = 64,
+    .layout                  = Layout::Tilized,
+    .broadcast               = Broadcast::None,
+    .transpose               = false,
+    .per_tile                = 64,
+    .per_run                 = 256,
+    .per_step                = 1024,
+    .to_dest                 = false,
+    .bank_only               = false,
+    .first_row_only          = false,
+    .src_banks_per_dest_tile = false,
+    .row_pitch_words         = 0,
+    .src_b_bank_per_tile     = false,
+};
+inline constexpr unpack_params base {.src_a = stream, .src_b = stream, .walk = {.steps = 1, .runs = 2, .tiles_per_run = 4, .held = Where::None}};
+static_assert(unpack_counter_step_walk(base), "unpack key check: the base walk steps by counter");
+/// base with one member changed through the callable.
+template <class Change>
+constexpr unpack_params changed(Change change)
+{
+    unpack_params p = base;
+    change(p);
+    return p;
+}
+constexpr bool key_changes(const unpack_params& p)
+{
+    return !unpack_same_configuration(unpack_configuration_of(base), unpack_configuration_of(p));
+}
+/// Every keyed field of the stream S of P (&unpack_params::src_a or ::src_b) changes the key, the two steps do not.
+template <unpack_stream unpack_params::* S>
+constexpr bool stream_keyed()
+{
+    return key_changes(changed([](unpack_params& p) { (p.*S).active = false; })) &&
+           key_changes(changed([](unpack_params& p) { (p.*S).l1_format = DataFormat::UInt8; })) && // Int8 / UInt8: one low nibble
+           key_changes(changed([](unpack_params& p) { (p.*S).reg_format = DataFormat::UInt8; })) &&
+           key_changes(changed([](unpack_params& p) { (p.*S).face_r_dim = 1; })) &&
+           key_changes(changed([](unpack_params& p) { (p.*S).num_faces = 2; })) &&
+           key_changes(changed([](unpack_params& p) { (p.*S).tile_words = 65; })) &&
+           key_changes(changed([](unpack_params& p) { (p.*S).layout = Layout::RowMajor; })) &&
+           key_changes(changed([](unpack_params& p) { (p.*S).broadcast = Broadcast::Row; })) &&
+           key_changes(changed([](unpack_params& p) { (p.*S).transpose = true; })) &&
+           key_changes(changed([](unpack_params& p) { (p.*S).per_tile = 0; })) &&
+           key_changes(changed([](unpack_params& p) { (p.*S).to_dest = true; })) &&
+           key_changes(changed([](unpack_params& p) { (p.*S).bank_only = true; })) &&
+           key_changes(changed([](unpack_params& p) { (p.*S).first_row_only = true; })) &&
+           key_changes(changed([](unpack_params& p) { (p.*S).src_banks_per_dest_tile = true; })) &&
+           key_changes(changed([](unpack_params& p) { (p.*S).row_pitch_words = 4; })) &&
+           key_changes(changed([](unpack_params& p) { (p.*S).src_b_bank_per_tile = true; })) &&
+           !key_changes(changed([](unpack_params& p) { (p.*S).per_run = 7; })) && //
+           !key_changes(changed([](unpack_params& p) { (p.*S).per_step = 9; }));
+}
+static_assert(stream_keyed<&unpack_params::src_a>(), "unpack key: a field of src_a (each keyed field changes the key; per_run / per_step do not)");
+static_assert(stream_keyed<&unpack_params::src_b>(), "unpack key: a field of src_b (each keyed field changes the key; per_run / per_step do not)");
+static_assert(
+    !unpack_same_configuration(
+        unpack_configuration_of(changed([](unpack_params& p) { p.src_a.l1_format = DataFormat::Lf8; })),
+        unpack_configuration_of(changed([](unpack_params& p) { p.src_a.l1_format = DataFormat::Fp8_e4m3; }))),
+    "unpack key: Lf8 / Fp8_e4m3");
+static_assert(key_changes(changed([](unpack_params& p) { p.walk.held = Where::SrcB; })), "unpack key: walk.held");
+static_assert(
+    key_changes(changed([](unpack_params& p) { p.walk.tiles_per_run = unpack_counter_step_max_tiles + 1; })),
+    "unpack key: a walk too long to step by counter");
+// The walk's counts within the counter range do not.
+static_assert(!key_changes(changed([](unpack_params& p) { p.walk.tiles_per_run = 1; })), "unpack key: tiles_per_run is execute's");
+static_assert(!key_changes(changed([](unpack_params& p) { p.walk.runs = 1; })), "unpack key: runs is execute's");
+static_assert(!key_changes(changed([](unpack_params& p) { p.walk.steps = 3; })), "unpack key: steps is execute's");
+static_assert(!key_changes(changed([](unpack_params& p) { p.walk.tiles_of = WorkCount::Tiles; })), "unpack key: tiles_of is the Plan's");
+} // namespace unpack_key_check
+
+/// The tag of unpack configuration C. A variable (not const), so no two tags share storage.
+template <unpack_configuration C>
 inline char unpack_configured_tag = 0;
 
 /// For unpack-thread code that writes a register unpack_configure writes: the next unpack configures again.
@@ -969,7 +1126,7 @@ inline __attribute__((always_inline)) void unpack_configure_once()
 {
     if constexpr (unpack_config_reusable(P))
     {
-        const void* const tag = &unpack_configured_tag<P>;
+        const void* const tag = &unpack_configured_tag<unpack_configuration_of(P)>;
         if (unpack_programmed_for == tag)
         {
             unpack_configure_counters<P>();
