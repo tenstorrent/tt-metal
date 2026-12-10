@@ -23,15 +23,15 @@ __attribute__((always_inline)) inline void _llk_math_eltwise_unary_sfpu_params_(
 
     if (vector_mode == VectorMode::RC)
     {
-        llk::sfpu::walk_faces<llk::sfpu::detail::vector_mode_shape<VectorMode::RC>>(dst_index, face);
+        llk::sfpu::walk_faces<llk::sfpu::detail::legacy_shape<VectorMode::RC>()>(dst_index, face);
     }
     else if (vector_mode == VectorMode::R)
     {
-        llk::sfpu::walk_faces<llk::sfpu::detail::vector_mode_shape<VectorMode::R>>(dst_index, face);
+        llk::sfpu::walk_faces<llk::sfpu::detail::legacy_shape<VectorMode::R>()>(dst_index, face);
     }
     else if (vector_mode == VectorMode::C)
     {
-        llk::sfpu::walk_faces<llk::sfpu::detail::vector_mode_shape<VectorMode::C>>(dst_index, face);
+        llk::sfpu::walk_faces<llk::sfpu::detail::legacy_shape<VectorMode::C>()>(dst_index, face);
     }
     else
     {

@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 
 #include "ckernel_sfpu.h"
@@ -23,25 +24,51 @@
 namespace llk::sfpu::detail
 {
 
-/// Dest region a legacy VectorMode walks: RC the whole tile, R faces 0 and 1, C faces 0 and 2.
-template <VectorMode Mode>
-inline constexpr ckernel::TensorShape vector_mode_shape = []
+/**
+ * @brief The Dest region a legacy SFPU call walks.
+ *
+ * @tparam Mode: Faces to walk: RC all four, R faces 0 and 1, C faces 0 and 2, any other mode face 0
+ * @tparam Iterations: Vectors per face, 1 to 8. Every 2 are a band of DEST_VECTOR_ROWS rows of all columns; an odd count
+ *         ends on the even columns of its last band, so it walks a one-column face.
+ */
+template <VectorMode Mode, int Iterations = 8>
+constexpr ckernel::TensorShape legacy_shape()
 {
-    static_assert(Mode == VectorMode::RC || Mode == VectorMode::R || Mode == VectorMode::C, "only RC, R and C select a Dest region");
+    static_assert(Iterations >= 1 && Iterations <= 8, "a face is 1 to 8 iterations");
 
-    if constexpr (Mode == VectorMode::RC)
+    constexpr int face_r_dim      = DEST_VECTOR_ROWS * ((Iterations + 1) / 2);
+    constexpr int face_c_dim      = Iterations % 2 == 0 ? ckernel::MAX_FACE_C_DIM : 1;
+    constexpr int num_faces_r_dim = Mode == VectorMode::RC || Mode == VectorMode::C ? ckernel::MAX_NUM_FACES_R_DIM : 1;
+    constexpr int num_faces_c_dim = Mode == VectorMode::RC || Mode == VectorMode::R ? ckernel::MAX_NUM_FACES_C_DIM : 1;
+
+    return ckernel::make_tensor_shape(face_r_dim, face_c_dim, num_faces_r_dim, num_faces_c_dim);
+}
+
+/**
+ * @brief Call @p functor with @ref legacy_shape for a runtime @p vector_mode, as a std::integral_constant.
+ *
+ * @p functor reads the shape as `decltype(shape)::value`.
+ */
+template <int Iterations = 8, typename Functor>
+__attribute__((always_inline)) inline void with_legacy_shape(const VectorMode vector_mode, Functor&& functor)
+{
+    if (vector_mode == VectorMode::RC)
     {
-        return ckernel::DEFAULT_TENSOR_SHAPE;
+        functor(std::integral_constant<ckernel::TensorShape, legacy_shape<VectorMode::RC, Iterations>()> {});
     }
-    else if constexpr (Mode == VectorMode::R)
+    else if (vector_mode == VectorMode::R)
     {
-        return ckernel::make_tensor_shape(ckernel::MAX_FACE_R_DIM, ckernel::MAX_FACE_C_DIM, 1, ckernel::MAX_NUM_FACES_C_DIM);
+        functor(std::integral_constant<ckernel::TensorShape, legacy_shape<VectorMode::R, Iterations>()> {});
+    }
+    else if (vector_mode == VectorMode::C)
+    {
+        functor(std::integral_constant<ckernel::TensorShape, legacy_shape<VectorMode::C, Iterations>()> {});
     }
     else
     {
-        return ckernel::make_tensor_shape(ckernel::MAX_FACE_R_DIM, ckernel::MAX_FACE_C_DIM, ckernel::MAX_NUM_FACES_R_DIM, 1);
+        functor(std::integral_constant<ckernel::TensorShape, legacy_shape<VectorMode::None, Iterations>()> {});
     }
-}();
+}
 
 } // namespace llk::sfpu::detail
 

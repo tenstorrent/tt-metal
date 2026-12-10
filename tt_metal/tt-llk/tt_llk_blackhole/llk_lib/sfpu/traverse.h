@@ -162,7 +162,7 @@ constexpr std::size_t vector_count(const TensorShape& Shape)
  * @param output_index: Dest tile the walk starts on
  * @param functor: Processes one face
  */
-template <const TensorShape& Shape, std::size_t UnrollFaces = 0, typename FaceFunctor>
+template <TensorShape Shape, std::size_t UnrollFaces = 0, typename FaceFunctor>
 __attribute__((always_inline)) inline void walk_faces(const std::uint32_t output_index, FaceFunctor&& functor)
 {
     static_assert(Shape.num_faces_r_dim >= 1 && Shape.num_faces_r_dim <= MAX_NUM_FACES_R_DIM, "the face walk supports 1 or 2 rows of faces");
