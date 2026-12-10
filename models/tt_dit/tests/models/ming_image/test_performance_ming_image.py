@@ -6,7 +6,13 @@
 one Blackhole Galaxy (4x8: SP 4 on axis 0, TP 8 on axis 1). Run at the 160 W limit (TT_METAL_TDP_LIMIT_WATTS=160).
 
 test_ming_image_performance:
-- loads the pipeline, generates the prompt once (compile) and again (warm, measured end to end);
+- loads the pipeline, generates the prompt once (compile, stage 2 host loop) and then once warm per sampling-loop
+  variant (host loop, device loop, traced device loop, traced with caption buckets; `PERF|image...` is the default
+  variant MING_PERF_VARIANT, the others carry a `_<variant>` suffix), and compares every variant's final latents with
+  the host loop's (`LATENTS|...` lines: bit-exact, max abs, PCC, relative RMSE);
+- generates a second prompt (a new prompt length) for the first time, bucketed and not (`PERF|newlen_...`), and
+  checks the traced runs against untraced ones after several captures; checks the device Euler step and bf16 cast
+  against torch (`ARITH|...`);
 - times every module alone, warm, with device synchronisation: MLLM prefill, connector, caption prep, one DiT
   forward (device-resident inputs), VAE decode;
 - prints `PERF|<name>|<seconds>` lines and checks them against generous bars (EXPECTED, slack 1.25) so a regression
@@ -43,12 +49,23 @@ PROMPT = (
     'A minimalist e-commerce hero image of a matte white ceramic coffee mug on a pale oak table, soft morning light '
     'from the left, the headline "Slow Mornings" in clean sans-serif type above the mug.'
 )
+PROMPT_2 = (
+    "A modern mobile app login screen for a travel company, teal and coral palette, a mountain illustration at the "
+    'top, email and password fields, and a rounded "Sign in" button.'
+)
 WIDTH = HEIGHT = 2048
 STEPS = 12
 SEED = 0
 
 MESH = [pytest.param((4, 8), id="4x8sp4tp8")]
-DEVICE_PARAMS = [{**line_params_req_exact_devices, "l1_small_size": 32768}]
+DEVICE_PARAMS = [{**line_params_req_exact_devices, "l1_small_size": 32768, "trace_region_size": 150_000_000}]
+
+# Sampling-loop variants (MingImagePipeline.__call__ options); BUCKET is the pipeline's default.
+HOST = dict(loop="host", traced=False, caption_bucket=None)  # the stage 2 loop: the reference
+DEVICE = dict(loop="device", traced=False, caption_bucket=None)
+TRACED = dict(loop="device", traced=True, caption_bucket=None)
+BUCKET = dict(loop="device", traced=True, caption_bucket=128)
+BUCKET_UNTRACED = dict(loop="device", traced=False, caption_bucket=128)
 
 # Generous regression bars (seconds, warm, 4x8 at 160 W); a bar catches a pathology, not a tuned number.
 SLACK = 1.25
@@ -57,6 +74,44 @@ EXPECTED = {"image": 20.0, "dit_forward": 0.45, "mllm": 7.0, "vae_decode": 0.5}
 
 def _perf(name: str, seconds: float) -> None:
     logger.info(f"PERF|{name}|{seconds:.4f}")
+
+
+def _compare(name: str, ref: torch.Tensor, out: torch.Tensor) -> None:
+    """LATENTS|<name>|bitexact=..|max_abs=..|pcc=..|rrmse=.. (final latents of two runs, same prompt and seed)."""
+    a, b = ref.flatten().double(), out.flatten().double()
+    a0, b0 = a - a.mean(), b - b.mean()
+    pcc = (a0 @ b0 / (a0.norm() * b0.norm())).item()
+    rrmse = ((a - b).pow(2).mean().sqrt() / a.std()).item()
+    logger.info(
+        f"LATENTS|{name}|bitexact={torch.equal(ref, out)}|max_abs={(a - b).abs().max().item():.3e}|"
+        f"pcc={pcc:.7f}|rrmse={rrmse * 100:.4f}%"
+    )
+
+
+def _check_euler_arithmetic(pipe: MingImagePipeline, mesh_device: ttnn.MeshDevice) -> None:
+    """The device loop's arithmetic vs torch on the same inputs: the fp32 -> bf16 cast of the latents and the fp32
+    Euler step latents + dt * -v (v bf16)."""
+    from models.tt_dit.utils import tensor as tensor_utils
+
+    g = torch.Generator().manual_seed(1)
+    lat = torch.randn(1, 16384, 64, generator=g) * 1.7
+    v = (torch.randn(1, 16384, 64, generator=g) * 2.0).to(torch.bfloat16)
+    _, sigmas = pipe.schedule.sigmas(STEPS)
+    for i in (0, 5, STEPS - 2):
+        dt = sigmas[i + 1] - sigmas[i]
+        ref = lat + dt * -(v.float())
+        d_lat = tensor_utils.from_torch(lat, device=mesh_device, dtype=ttnn.float32)
+        d_v = tensor_utils.from_torch(v, device=mesh_device)
+        out = ttnn.add(d_lat, ttnn.multiply(ttnn.typecast(d_v, ttnn.float32), -float(dt)))
+        got = tensor_utils.to_torch(out).float()
+        logger.info(
+            f"ARITH|euler_step{i}|bitexact={torch.equal(ref, got)}|mismatches={(ref != got).sum().item()}|"
+            f"max_abs={(ref - got).abs().max().item():.3e}"
+        )
+    cast = tensor_utils.to_torch(ttnn.typecast(tensor_utils.from_torch(lat, device=mesh_device, dtype=ttnn.float32),
+                                               ttnn.bfloat16))
+    ref = lat.to(torch.bfloat16)
+    logger.info(f"ARITH|cast_fp32_bf16|bitexact={torch.equal(ref, cast)}|mismatches={(ref != cast).sum().item()}")
 
 
 def _timed(fn, sync, repeats: int = REPEATS) -> tuple[float, object]:
@@ -85,20 +140,70 @@ def test_ming_image_performance(mesh_device: ttnn.MeshDevice) -> None:
 
     kwargs = dict(width=WIDTH, height=HEIGHT, num_inference_steps=STEPS, guidance_scale=1.0, seed=SEED)
     t = time.time()
-    pipe(PROMPT, **kwargs)
+    pipe(PROMPT, **kwargs, **HOST)
     _perf("image_first", time.time() - t)
+    first_latents = pipe.last_latents
 
-    t = time.time()
-    image = pipe(PROMPT, **kwargs)
-    _perf("image", time.time() - t)
-    tm = pipe.last_timings
-    _perf("image_encode", tm.encode_s)
-    _perf("image_caption", tm.caption_s)
-    _perf("image_steps", sum(tm.step_s))
-    _perf("image_step_median", float(np.median(tm.step_s)))
-    _perf("image_decode", tm.decode_s)
-    image.save(MING_OUT / "perf_p0.png")
-    torch.save(pipe.last_latents, MING_OUT / "perf_p0_latents.pt")
+    # Sampling-loop variants, each warm (run once before): the stage 2 host loop (the reference for the others),
+    # the device-resident loop, and the traced device loop. Each variant's final latents are compared with the
+    # host loop's (LATENTS lines); `image` is the default (best) variant.
+    variants = {"host": HOST, "device": DEVICE, "traced": TRACED, "bucket": BUCKET}
+    default = os.environ.get("MING_PERF_VARIANT", "bucket")
+    latents_of, image = {}, None
+    for name, opts in variants.items():
+        if name != "host":
+            pipe(PROMPT, **kwargs, **opts)  # warm-up (compiles; captures the trace)
+        t = time.time()
+        img = pipe(PROMPT, **kwargs, **opts)
+        wall = time.time() - t
+        tm = pipe.last_timings
+        latents_of[name] = pipe.last_latents
+        suffix = "" if name == default else f"_{name}"
+        _perf(f"image{suffix}", wall)
+        _perf(f"image_encode{suffix}", tm.encode_s)
+        _perf(f"image_caption{suffix}", tm.caption_s)
+        _perf(f"image_steps{suffix}", sum(tm.step_s))
+        _perf(f"image_loop{suffix}", tm.loop_s)
+        _perf(f"image_forwards{suffix}", len(tm.step_s))
+        _perf(f"image_step_median{suffix}", float(np.median(tm.step_s)))
+        _perf(f"image_decode{suffix}", tm.decode_s)
+        _perf(f"image_vae{suffix}", tm.vae_s)
+        img.save(MING_OUT / f"perf_p0_{name}.png")
+        torch.save(pipe.last_latents, MING_OUT / f"perf_p0_{name}_latents.pt")
+        if name == default:
+            image, image_s = img, wall
+    _compare("host_first_vs_host", first_latents, latents_of["host"])
+    for name in ("device", "traced", "bucket"):
+        _compare(f"{name}_vs_host", latents_of["host"], latents_of[name])
+    _compare("traced_vs_device", latents_of["device"], latents_of["traced"])
+
+    # A new prompt length (the second prompt, never run before): its first image, which compiles (and captures)
+    # for the new caption shapes. Bucketed first: the bucket's programs and trace already exist from the first
+    # prompt (same bucket), so only the MLLM sees a new length.
+    def first_image(name, **opts):
+        t = time.time()
+        pipe(PROMPT_2, **kwargs, **opts)
+        tm = pipe.last_timings
+        _perf(f"newlen_{name}_image", time.time() - t)
+        _perf(f"newlen_{name}_encode", tm.encode_s)
+        _perf(f"newlen_{name}_caption", tm.caption_s)
+        _perf(f"newlen_{name}_steps", sum(tm.step_s))
+        _perf(f"newlen_{name}_step1", tm.step_s[0])
+        return pipe.last_latents
+
+    lat2_bucket_traced = first_image("bucket", **BUCKET)
+    pipe(PROMPT_2, **kwargs, **BUCKET_UNTRACED)
+    _compare("p1_bucket_traced_vs_bucket_device", pipe.last_latents, lat2_bucket_traced)
+    lat2_device = first_image("nobucket_device", **DEVICE)  # MLLM warm for this length by now
+    _compare("p1_bucket_vs_nobucket_device", lat2_device, lat2_bucket_traced)
+    pipe(PROMPT_2, **kwargs, **TRACED)
+    _compare("p1_traced_vs_device", lat2_device, pipe.last_latents)
+    # Trace safety across captures: the first prompt again on the traces captured before the second prompt's.
+    pipe(PROMPT, **kwargs, **TRACED)
+    _compare("p0_traced_after_p1_vs_device", latents_of["device"], pipe.last_latents)
+    pipe(PROMPT, **kwargs, **BUCKET)
+    _compare("p0_bucket_after_p1_vs_bucket", latents_of["bucket"], pipe.last_latents)
+    _check_euler_arithmetic(pipe, mesh_device)
 
     # ---- modules alone, warm ----
     dit = pipe.dit
@@ -142,8 +247,15 @@ def test_ming_image_performance(mesh_device: ttnn.MeshDevice) -> None:
 
     if PROFILE:
         _profile_windows(pipe, mesh_device, ids, q, cap_feats, cap_feats_2, geometry, caption, x, t_freq, latents)
+    else:
+        # VAE decode traced (decode_device's Tracer; after this the decoder only runs traced) vs untraced
+        ref_img = pipe.vae.decode(latents)
+        pipe.vae.decode(latents, traced=True)  # capture
+        vae_tr_s, img_tr = _timed(lambda: pipe.vae.decode(latents, traced=True), sync)
+        _perf("vae_decode_traced", vae_tr_s)
+        _compare("vae_traced_vs_untraced", ref_img, img_tr)
 
-    failed = [f"{k}: {v:.3f}" for k, v in {"image": tm.total_s, "dit_forward": fwd_s, "mllm": mllm_s, "vae_decode": vae_s}.items()
+    failed = [f"{k}: {v:.3f}" for k, v in {"image": image_s, "dit_forward": fwd_s, "mllm": mllm_s, "vae_decode": vae_s}.items()
               if v > EXPECTED[k] * SLACK]
     assert not failed, f"slower than the bars x{SLACK}: {failed}"
 

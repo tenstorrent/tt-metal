@@ -506,18 +506,34 @@ class MingImageTransformer(Module):
     def _seq_sharded(self, t: torch.Tensor) -> ttnn.Tensor:
         return tensor_utils.from_torch(t, device=self.mesh_device, mesh_axes=[None, None, self.sp_axis, None])
 
-    def prepare_geometry(self, *, latent_h: int, latent_w: int, text_len: int) -> dict:
-        """Per-resolution / caption-length device constants: RoPE tables, caption bias, lengths."""
+    def prepare_geometry(self, *, latent_h: int, latent_w: int, text_len: int, caption_bucket: int | None = None) -> dict:
+        """Per-resolution / caption-length device constants: RoPE tables, caption bias, lengths.
+
+        `caption_bucket` (a multiple of 32): the caption rows on device are the caption length rounded up to it
+        instead of to 32 (`caption_rows`), and the main layers' logical length is a device tensor (`logical_n`), so
+        every caption length in a bucket has the same shapes: one compiled program set and one captured trace. The
+        extra rows are padding the model never sees: they are masked keys (context-refiner bias, ring SDPA logical
+        length), their query rows are dropped, and the RoPE positions stay the reference's (caption padded to 32,
+        image tokens at caption_padded + 1)."""
         p = self.patch_size
         gh, gw = latent_h // p, latent_w // p
         image_len = gh * gw
         caption_len, caption_padded = self.caption_lengths(text_len)
+        caption_rows = caption_padded
+        if caption_bucket is not None:
+            assert caption_bucket % SEQ_MULTI_OF == 0, caption_bucket
+            caption_rows = -(-caption_len // caption_bucket) * caption_bucket
         assert image_len % (ttnn.TILE_SIZE * self.sp_factor) == 0, image_len
-        unified_padded = unified_padded_length(image_len + caption_len, self.sp_factor)
+        unified_padded = unified_padded_length(image_len + (caption_len if caption_bucket is None else caption_rows),
+                                               self.sp_factor)
         img_ids, cap_ids = self.position_ids(caption_padded, gh, gw)
+        if caption_rows > caption_padded:  # padding rows: positions continue (masked, any value works)
+            extra = torch.zeros(caption_rows - caption_padded, 3, dtype=torch.int64)
+            extra[:, 0] = torch.arange(caption_padded + 1, caption_rows + 1)
+            cap_ids = torch.cat([cap_ids, extra])
         img_cos, img_sin = self.rope(img_ids)
         cap_cos, cap_sin = self.rope(cap_ids)
-        pad = unified_padded - image_len - caption_padded
+        pad = unified_padded - image_len - caption_rows
         uni_cos = torch.nn.functional.pad(torch.cat([img_cos, cap_cos]), (0, 0, 0, max(pad, 0)))[:unified_padded]
         uni_sin = torch.nn.functional.pad(torch.cat([img_sin, cap_sin]), (0, 0, 0, max(pad, 0)))[:unified_padded]
         rep = dict(device=self.mesh_device)
@@ -525,12 +541,18 @@ class MingImageTransformer(Module):
             image_len=image_len,
             caption_len=caption_len,
             caption_padded=caption_padded,
+            caption_rows=caption_rows,
             unified_padded=unified_padded,
             grid=(gh, gw),
             image_rope=tuple(self._seq_sharded(t[None, None]) for t in (img_cos, img_sin)),
             caption_rope=tuple(tensor_utils.from_torch(t[None, None], **rep) for t in (cap_cos, cap_sin)),
             unified_rope=tuple(self._seq_sharded(t[None, None]) for t in (uni_cos, uni_sin)),
-            caption_bias=tensor_utils.from_torch(key_padding_bias_torch(caption_len, caption_padded), **rep),
+            caption_bias=tensor_utils.from_torch(key_padding_bias_torch(caption_len, caption_rows), **rep),
+            logical_n=(
+                tensor_utils.logical_length_tensor(image_len + caption_len, device=self.mesh_device)
+                if caption_bucket is not None
+                else None
+            ),
         )
 
     # ------------------------------------------------------------------------------------------------------
@@ -553,7 +575,7 @@ class MingImageTransformer(Module):
         c = tensor_utils.to_torch(c, mesh_axes=[None, None, self.tp_axis])  # [1, 256, dim]
         cap = torch.cat([c.float(), cap_feats_2.float()], dim=1)
         assert cap.shape[1] == geometry["caption_len"], (cap.shape, geometry["caption_len"])
-        cap = torch.nn.functional.pad(cap, (0, 0, 0, geometry["caption_padded"] - cap.shape[1]))
+        cap = torch.nn.functional.pad(cap, (0, 0, 0, geometry["caption_rows"] - cap.shape[1]))
         return tensor_utils.from_torch(cap, device=self.mesh_device, mesh_axes=[None, None, self.tp_axis])
 
     def prepare_caption(self, cap_feats: torch.Tensor, cap_feats_2: torch.Tensor, geometry: dict) -> MingCaption:
@@ -562,9 +584,9 @@ class MingImageTransformer(Module):
         cap = self._residual_dtype(self.embed_caption(cap_feats, cap_feats_2, geometry))
         cap = self.run_context_refiner(cap, geometry)
         rows = geometry["unified_padded"] - geometry["image_len"]
-        if rows > geometry["caption_padded"]:
-            cap = ttnn.pad(cap, [(0, 0), (0, rows - geometry["caption_padded"]), (0, 0)], 0.0)
-        elif rows < geometry["caption_padded"]:
+        if rows > geometry["caption_rows"]:
+            cap = ttnn.pad(cap, [(0, 0), (0, rows - geometry["caption_rows"]), (0, 0)], 0.0)
+        elif rows < geometry["caption_rows"]:
             cap = ttnn.slice(cap, [0, 0, 0], [1, rows, cap.shape[-1]])
         return MingCaption(unified_rows=cap, caption_len=geometry["caption_len"])
 
@@ -602,7 +624,9 @@ class MingImageTransformer(Module):
 
     def run_layers(self, u, adaln, geometry, caption: MingCaption, start: int = 0, end: int | None = None):
         cos, sin = geometry["unified_rope"]
-        logical_n = geometry["image_len"] + caption.caption_len
+        logical_n = geometry.get("logical_n")  # device tensor with caption buckets
+        if logical_n is None:
+            logical_n = geometry["image_len"] + caption.caption_len
         for blk in self.layers[start:end]:
             u = blk(u, cos=cos, sin=sin, adaln_input=adaln, logical_n=logical_n)
         return u
@@ -621,6 +645,37 @@ class MingImageTransformer(Module):
         u = self.unify(x, caption)
         u = self.run_layers(u, adaln, geometry, caption)
         return self.epilogue(u, adaln)
+
+    def velocity(
+        self,
+        latents: ttnn.Tensor,
+        t_freq: ttnn.Tensor,
+        caption_rows: ttnn.Tensor,
+        image_cos: ttnn.Tensor,
+        image_sin: ttnn.Tensor,
+        unified_cos: ttnn.Tensor,
+        unified_sin: ttnn.Tensor,
+        logical_n: ttnn.Tensor | int,
+        *,
+        image_len: int,
+    ) -> ttnn.Tensor:
+        """One denoising forward on device-resident latents (traceable: tensors and ints only).
+
+        latents [1, image_len, 64] fp32 patchified, replicated -> model output rows [1, image_len, 64] bf16,
+        replicated (before the pipeline's negation). The latents are cast to bf16 for the transformer as in the
+        reference; the caller keeps them in fp32 for the Euler step. `logical_n`: the main layers' valid length
+        image_len + caption_len, an int or (caption buckets) the geometry's device tensor."""
+        x = ttnn.mesh_partition(latents, dim=1, cluster_axis=self.sp_axis) if self.sp_factor > 1 else latents
+        x = ttnn.typecast(x, ttnn.bfloat16)
+        geometry = dict(image_len=image_len, image_rope=(image_cos, image_sin), unified_rope=(unified_cos, unified_sin))
+        if isinstance(logical_n, int):
+            caption = MingCaption(unified_rows=caption_rows, caption_len=logical_n - image_len)
+        else:
+            caption, geometry["logical_n"] = MingCaption(unified_rows=caption_rows, caption_len=-1), logical_n
+        out = self.forward(x, t_freq, caption, geometry)
+        out = self.ccl_manager.all_gather(out, dim=1, mesh_axis=self.sp_axis, use_hyperparams=False)
+        out = ttnn.reshape(out, [1, out.shape[-2], out.shape[-1]])
+        return ttnn.slice(out, [0, 0, 0], [1, image_len, out.shape[-1]])
 
     # ------------------------------------------------------------------------------------------------------
     # host convenience

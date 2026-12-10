@@ -52,7 +52,7 @@ CLIP_MARGIN = 3.0
 CLIP_FLOORS = [37.63, 35.77]  # reference 40.63 / 38.77 (job 268513), minus CLIP_MARGIN
 
 MESH = [pytest.param((4, 8), id="4x8sp4tp8")]
-DEVICE_PARAMS = [{**line_params_req_exact_devices, "l1_small_size": 32768}]
+DEVICE_PARAMS = [{**line_params_req_exact_devices, "l1_small_size": 32768, "trace_region_size": 150_000_000}]
 
 
 def _metrics(ref: torch.Tensor, out: torch.Tensor) -> tuple[float, float]:
