@@ -57,6 +57,7 @@
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/vocabulary/shape2d.hpp>
 #include <tt-metalium/experimental/pinned_memory.hpp>
+#include <tt-metalium/experimental/shard_data_transfer.hpp>
 #include <tt-metalium/memory/utils/memory_pin.hpp>
 #include <tt-metalium/memory/buffer/host_buffer.hpp>
 #include "tests/tt_metal/tt_metal/common/host_transfer_stats_scope.hpp"
@@ -1313,8 +1314,8 @@ TEST_F(MeshBufferTestSuite, EnqueueWriteShardsWithHostPageStride) {
                 ShardDataTransfer{coord}.host_data(zeros.data()).region(BufferRegion(0, num_pages * page_size));
             auto write = ShardDataTransfer{coord}
                              .host_data(rows.data() + page_words)
-                             .region(BufferRegion(first_page * page_size, written_pages * page_size))
-                             .host_page_stride(2 * page_size);
+                             .region(BufferRegion(first_page * page_size, written_pages * page_size));
+            experimental::ShardDataTransferSetHostPageStride(write, 2 * page_size);
             cq.enqueue_write_shards(mesh_buffer, {clear}, /*blocking=*/false);
             cq.enqueue_write_shards(mesh_buffer, {write}, /*blocking=*/false);
 

@@ -14,6 +14,7 @@
 
 #include <internal/graph_function_abort.hpp>
 #include <tt-metalium/execution/mesh_command_queue.hpp>
+#include <tt-metalium/experimental/shard_data_transfer.hpp>
 #include <tt-metalium/memory/buffer/shard_data_transfer.hpp>
 
 namespace ttnn::experimental::region_write {
@@ -67,10 +68,10 @@ void write_tensor_regions(
         if (size == 0) {
             continue;
         }
-        transfers.push_back(ShardDataTransfer{w.coord}
-                                .host_data(const_cast<std::byte*>(w.data.data()))
-                                .region(tt::tt_metal::BufferRegion(w.byte_offset, size))
-                                .host_page_stride(w.src_page_stride));
+        auto& transfer = transfers.emplace_back(w.coord);
+        transfer.host_data(const_cast<std::byte*>(w.data.data()))
+            .region(tt::tt_metal::BufferRegion(w.byte_offset, size));
+        tt::tt_metal::experimental::ShardDataTransferSetHostPageStride(transfer, w.src_page_stride);
     }
     // Non-owning: the tensor keeps the buffer alive for the call.
     std::shared_ptr<MeshBuffer> buffer(std::shared_ptr<MeshBuffer>{}, &mesh_buffer);
