@@ -84,3 +84,48 @@ profile hooks, made by patch1675.py), job1675.sh (from t1672/abjob1672.sh plus t
 chain1675.sh, split1675.py (t1637/split1637.py plus a clip filter on the step marks).
 Next step: write these, killscan, commit, stage to T/t1675 on the box, ledger entry, `ttp detach` the chain,
 hand off waiting.
+
+## Launched 2026-12-09 19:11 EST (run 6434) — the wake reads from here
+
+Done: rule d72a8d2a4441; scripts 8ac3f322aa7e (job1675.sh, chain1675.sh, prof1675.py, patch1675.py,
+drive_ours1675.py, drive_his1675.py); staged on yyz2-d30u08 in /mnt/raid/smarton/fasth3-d30u08/t1675
+(in/, tree-his and main-his as own copies of 1672's trees, dit-his as a links-only copy, DONE-stage1675),
+bin/job1675.sh; hook checked without a device in both trees ("prof hook ok"); ledger entry 8786.
+
+Chain: `ttp detach --step none --idle-ok ... --resumable chain1675 -- bash tt-project/t1675/chain1675.sh`
+- pid 4161823, log tt-project/state/runs/6434/chain1675.log, rc file tt-project/state/runs/6434/chain1675.rc
+- wake check: `tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/6434/chain1675.rc`
+- at launch the lock yyz2-d30u08 was held by task 1677 (chain1677b), 2 waiting; my j1 waits its turn.
+- order: t1675-j1 (arm p, ours cold profile), t1675-j3 (arms o, p, d: ours unprofiled, profiled warm,
+  DYNAMIC_LENGTH=1 if 120 s are left), t1675-j2 (arm q, his cold profile). j1 or j3 ending other than
+  0 or 7 ends the chain (exit 0) so the wake reads why. No job is re-run once its arms.txt has a line.
+
+Where the results land (project host):
+- /home/smarton/fasth3/data/t1675/chain/{results.txt,done-<tag>,job-<tag>.try<n>.log}
+- /home/smarton/fasth3/data/t1675/lane-yyz2-d30u08/jobs/<tag>/{arms.txt,flash-<arm>.log,prof-ended.txt,result}
+- /home/smarton/fasth3/data/t1675/lane-yyz2-d30u08/out/ss1675<arm><n>/{prof.<tag>.c<clip>.json,ops.<tag>.csv,<label>-*.json,run.log}
+What a result means:
+- arm p done = rc 0, passed, non-empty ops CSV, a log line 'ended with Stop'. j3's p clip 2 (steady, warm
+  JIT) is the table's source for ours; its overhead bucket = profiled forward minus arm o's forward of j3.
+  j1 is the cold profile: reported apart, enters the table only if j3's p has no steady clip.
+- arm q (j2) is a cold first run of his tree under the profiler: if its second clip ran, that is his
+  column (unprofiled reference 2041.5 ms from task 1672's quiet row, marked 'from another job');
+  else 'first clip of its process' or 'not measured' with the reason, his lead = 16.6 ms a forward
+  (quiet, task 1672 job 4) with the loaded range 0.082-0.181 s a clip beside it.
+- arm d: seconds a clip beside arm o of the same job, load1 at start and end from arms.txt; no picture read.
+- a failed job: quote its last 20 log lines and first error line before naming a cause.
+
+Exact next step (wake run, new run dir):
+1. read chain1675.log, results.txt, each arms.txt and prof-ended.txt (small reads).
+2. cp tt-project/t1637/split1637.py tt-project/t1675/split1675.py; at :150 keep only the DenoiseStep marks
+   with m.get("clip") == J.get("clip"); run it per tree:
+   split1675.py <prof.json> <ops.csv> --unprofiled-json <arm o clip json> --out <prefix>
+   map its rows onto the 12 groups of RULE-1675.md.
+3. `ttp note "FIRST: <group row>"`; fasth3-reconcile bucket per group against the A/Bs (digest: task 1637
+   table, 1643 max pass 137.3 ms, 1652 softmax 20-27 ms, 1491 LoFi 345 ms, 1620, 1498, 1634, 1669, 1633).
+4. write /home/smarton/fasth3/private/flash-cuts/FORWARD-GROUPS-1675.txt: table (ours, his, share, earlier
+   A/B, sum against the unprofiled forward), follow-up 17939's three candidates sized (his matmul pins,
+   eager dynamic-length against traced, AdaLN row gather and selector upload), the three largest open cuts
+   ranked, the largest safe one, the gap to 8.0 s from 14.122 s, what is not known, sources, model card.
+5. result.json: message (answer first), cells groups-ours, groups-author, cuts3, author-diff, ONE follow-up
+   'Proposal: ...', no_push; `ttp obligation receipt o569`; tp-commit; ledger 8786 stays until the files are read.
