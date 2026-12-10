@@ -533,6 +533,15 @@ inline __attribute__((always_inline)) void pack_configure_counters()
         AddrCounter {.channel0 = {.x = 0, .y = 0, .z = 0, .w = 0}, .channel1 = {.x = face_cols - 1, .y = 0, .z = 0, .w = 0}}.for_clients<Client::Packers>()>();
 }
 
+/// Configure, the high half of the GPR execute writes the Dest row through (pack_set_dest_row_gpr): 0, so that execute
+/// writes only the low half. Only execute writes that GPR on the pack thread, and only its low half, so it stays 0
+/// for every execute behind this configure, a hit's included (the record, pack_programmed_for, is only true behind a
+/// configure in this launch).
+inline __attribute__((always_inline)) void pack_configure_dest_row_high()
+{
+    hal::scalar::set_high<0>(hal::gpr<platform::gpr_map::pack::scratch0>());
+}
+
 /// Programs the packer for P, completely. Waits for earlier packs to finish first. The body is the order of what is
 /// issued.
 template <pack_params P>
@@ -560,6 +569,7 @@ inline __attribute__((always_inline)) void pack_configure()
     pack_program_mop<P>();                    // 8. the MOP of one run; MopCfg is written by RISC-V stores behind a
                                               //    wait for the MOP expander (hal::mop::program)
     pack_configure_counters();                // 9. the address counters
+    pack_configure_dest_row_high();           // 10. the high half of execute's Dest row GPR
 }
 
 // ---- configure out of line (llk_lib/outline.h) ------------------------------------------------------------------------
@@ -610,6 +620,7 @@ LLK2_OUTLINE void pack_configure_outlined(const std::uint32_t run_tiles)
     pack_configure_addr_mods<Q>();            // 7.
     pack_program_mop_for<Q>(run_tiles);       // 8.
     pack_configure_counters();                // 9.
+    pack_configure_dest_row_high();           // 10. the high half of execute's Dest row GPR
 }
 
 /// The cache's other-tile-count path out of line: configure's wait, its MOP (step 8) and its counter reset.
@@ -619,6 +630,7 @@ LLK2_OUTLINE void pack_configure_tile_count_outlined(const std::uint32_t run_til
     hal::sync::wait::stall<StallTarget::Config | StallTarget::Tdma, StallCondition::PackerIdle>();
     pack_program_mop_for<Q>(run_tiles);
     pack_configure_counters();
+    pack_configure_dest_row_high();
 }
 
 /// pack_configure<P>, out of line (shared by every tile count of P's configuration).
@@ -864,9 +876,17 @@ inline __attribute__((always_inline)) void pack_set_runtime_l1_acc(bool l1_acc)
 /// for it, see the file comment). The wait is for the GPR.
 /// The register is written whole from a GPR (Offset in the low bits, ZOffset 0): a byte-wise RMWCIB would read it
 /// back first, which ttsim does not support for this register.
+/// The Dest row into the GPR the Dest offset is written from: the low half only. configure wrote the high half 0
+/// (pack_configure_dest_row_high), and dest_row < 2^16 (pack_execute's LLK_ASSERT: the Offset field is narrower).
+inline __attribute__((always_inline)) void pack_set_dest_row_gpr(std::uint32_t dest_row)
+{
+    static_assert(cfg::DestTargetRegCfgPack::Offset.width <= 16, "the Dest row fits the GPR's low half");
+    hal::scalar::set_low(hal::gpr<platform::gpr_map::pack::scratch0>(), dest_row);
+}
+
 inline __attribute__((always_inline)) void pack_set_dest_row(std::uint32_t dest_row)
 {
-    hal::scalar::set(hal::gpr<platform::gpr_map::pack::scratch0>(), dest_row);
+    pack_set_dest_row_gpr(dest_row);
     hal::sync::wait::stall<StallTarget::Config, StallCondition::ScalarIdle>();
     cfg::write<cfg::Access::TensixCfgUnit, cfg::DestTargetRegCfgPack::Offset, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Wait>(
         hal::gpr<platform::gpr_map::pack::scratch0>());
@@ -882,7 +902,7 @@ inline __attribute__((always_inline)) void pack_execute_block(std::uint32_t dest
     // one WRCFG of the whole word (program_packer_destination; a byte-wise RMWCIB needs four run-time words for the
     // address, and reads the Dest offset register back, which ttsim does not support). Offset is the low field of
     // its word and ZOffset stays 0; L1_Dest_addr is a whole word.
-    hal::scalar::set(hal::gpr<platform::gpr_map::pack::scratch0>(), dest_row);
+    pack_set_dest_row_gpr(dest_row);
     LLK_ASSERT(platform::l1::is_valid_word_address(first_tile + (wrapper::value(tiles) - 1) * P.tile_words), "the packed block ends outside L1");
     hal::scalar::set(hal::gpr<platform::gpr_map::pack::output_address>(), pack_l1_dest_addr(first_tile));
 

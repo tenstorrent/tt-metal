@@ -11,6 +11,7 @@ before in one field, so a configuration reused when it must not be shows up as o
   l1_acc   off, off then on, off again: slot 0 is twice slot 1, and slot 1 is y (a stale On would add)
   repeat   the same Plan four times: a hit skips configure, the address counter reset included, so every slot must
            be byte-identical to the first (block form: Float16_b, Float32; per-tile form: Bfp8_b)
+  gpr      as repeat, after the pack thread set the high half of execute's Dest row GPR (configure must clear it)
 ROUNDS rounds alternate the Dest ring's sections; every pack after the kernel's first follows another pack.
 """
 
@@ -29,7 +30,7 @@ from llk2_paths import cpp_source, include_dirs
 ROUNDS = 4
 SLOTS = 4
 TILES = 2  # the Dest tensor and every slot: one tile row of two tiles
-SEQUENCES = {"formats": 0, "relu": 1, "l1_acc": 2, "repeat": 3}
+SEQUENCES = {"formats": 0, "relu": 1, "l1_acc": 2, "repeat": 3, "gpr": 4}
 
 
 @dataclass
@@ -54,6 +55,8 @@ CASES = [
     ("repeat", DataFormat.Float16_b),
     ("repeat", DataFormat.Float32),
     ("repeat", DataFormat.Bfp8_b),
+    ("gpr", DataFormat.Float16_b),
+    ("gpr", DataFormat.Bfp8_b),
 ]
 
 
@@ -107,7 +110,7 @@ def test_llk2_pack_cache(case):
         assert not torch.equal(first, other), "UInt8 and Int8 packs of negatives must not be the same bytes"
         return
 
-    if seq == "repeat":
+    if seq in ("repeat", "gpr"):
         first = slots[0][0]
         bad = [(r, s) for r in range(ROUNDS) for s in range(SLOTS) if not torch.equal(slots[r][s], first)]
         assert not bad, f"slots that differ from the round's first pack of the same Plan (round, slot): {bad}"

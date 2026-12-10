@@ -18,6 +18,10 @@
 //      does not reset the packers' address counters (llk_lib/pack.h, "The address counters on a hit"), so a
 //      counter an execute left moved shows as a slot that differs from the first. PACK_OUT Float16_b / Float32 packs
 //      in the block form, Bfp8_b in the per-tile form.
+//   4  dest row GPR: the pack thread first sets the GPR execute writes the Dest row through to 0xffff0000 and forgets
+//      the packer's configuration (what other pack-thread code that writes it must do), then the same Plan four
+//      times. execute writes only the GPR's low half; configure (the miss) writes the high half 0
+//      (llk_lib/pack.h, pack_configure_dest_row_high), so every slot is still x.
 
 #include <cstdint>
 
@@ -70,8 +74,13 @@ inline __attribute__((always_inline)) void packs(const Y& y, const Slot& slot)
         llk::pack<relu>(y, out(2));
         llk::pack<relu>(y, out(3));
     }
-    else if constexpr (Seq == 3)
+    else if constexpr (Seq == 3 || Seq == 4)
     {
+        if constexpr (Seq == 4 && llk::runs_on<llk::Thread::Pack>)
+        {
+            hal::scalar::set<0xffff0000u>(hal::gpr<llk::platform::gpr_map::pack::scratch0>());
+            llk::llk_lib::pack_forget_configuration();
+        }
         for (std::uint32_t s = 0; s < SLOTS; s++)
         {
             llk::pack(y, out(s));
