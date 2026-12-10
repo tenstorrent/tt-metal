@@ -223,15 +223,13 @@ FORCE_INLINE void calculate_and_prepare_reduce_scaler(
     //    REDUCE_SCALAR applies scaler twice in LLK (row then col), so use 1/sqrt(N)
     //    REDUCE_ROW/REDUCE_COL apply scaler once, so use 1/N
     //
-    //    NOTE: sqrtf() with a runtime argument will link in the software sqrt
-    //    implementation. If device memory is tight (~2KB limit), consider
-    //    precomputing the scaler on the host instead.
     // -------------------------------------------------------------------------
     float scaler_f;
     if constexpr (pool_type == PoolType::AVG) {
         if constexpr (reduce_dim == ReduceDim::REDUCE_SCALAR) {
             static_assert(reduce_factor > 0, "reduce_factor must be greater than 0");
-            scaler_f = 1.0f / sqrtf(static_cast<float>(reduce_factor));
+            // Fold the constant even when the kernel compiler disables implicit builtins.
+            scaler_f = 1.0f / __builtin_sqrtf(static_cast<float>(reduce_factor));
         } else {
             scaler_f = 1.0f / static_cast<float>(reduce_factor);
         }
