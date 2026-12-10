@@ -4,9 +4,11 @@
 
 from __future__ import annotations
 
+import os
 import re
 import signal
 import sys
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -15,48 +17,32 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from sanity_common import (  # noqa: E402
     DEADLINE_END,
     DEADLINE_HANG,
-    MAPPING,
-    MPI_BINDING,
+    THREE_RANK_BINDING,
     MGD,
     ROOT,
-    TTRUN,
     _both_ranks_were_in_the_collective,
     clean,
     closed,
     conflict_mapping,
     ended,
     fault_delivered,
-    legacy_cmd,
+    ttrun_cmd,
     nonzero,
-    probe_fixture,
     rank_checkpoints,
     rank_saw,
     rc_contains,
     reached,
-    run_case,
+    run_case as observe_case,
     stopped_at_ttrun,
     stopped_by,
     tore_down,
 )
 
 PROBE_BIN = ROOT / "build/test/tt_metal/distributed/teardown_rank_probe"
-_probe = probe_fixture(PROBE_BIN)
-
-
-def mesh_cmd(mpi_extra="", *, mapping=MAPPING, ttrun_extra=()):
-    return legacy_cmd(mpi_extra, mapping=mapping, ttrun_extra=ttrun_extra, rank_program=[str(PROBE_BIN), "--mesh"])
-
-
-def three_rank_cmd(*options):
-    return [
-        TTRUN,
-        *options,
-        "--rank-binding",
-        str(MPI_BINDING),
-        "--mpi-args",
-        "--allow-run-as-root --oversubscribe --mca mpi_ft_enable 1",
-        str(PROBE_BIN),
-    ]
+pytestmark = pytest.mark.skipif(not os.access(PROBE_BIN, os.X_OK), reason="teardown_rank_probe is not built")
+context_cmd = partial(ttrun_cmd, rank_program=[str(PROBE_BIN)])
+mesh_cmd = partial(ttrun_cmd, rank_program=[str(PROBE_BIN), "--mesh"])
+run_case = partial(observe_case, cmd=context_cmd())
 
 
 UNCAUGHT = "uncaught C++ exception: injected failure at after_open"
@@ -85,7 +71,7 @@ def test_sigterm_in_a_wait(coll, victim, waiting_rank):
         f"cpp_sigterm_{coll}",
         {"PROBE_COLL": coll, "PROBE_VICTIM": str(victim), "PROBE_SLOW_S": "8"},
         DEADLINE_END,
-        cmd=[*legacy_cmd(), "--operation-timeout", "5"],
+        cmd=[*context_cmd(), "--operation-timeout", "5"],
         rank_signal=(waiting_rank, signal.SIGTERM, 1.5),
         signal_on_marker="coll_ready",
     )
@@ -104,7 +90,9 @@ def test_sigterm_outside_any_wait():
         "cpp_sigterm_idle",
         {"PROBE_SCENARIO": "hang", "PROBE_PHASE": "after_open"},
         DEADLINE_END,
-        cmd=three_rank_cmd("--stop-grace", "4", "--job-timeout", "6"),
+        cmd=context_cmd(
+            binding=THREE_RANK_BINDING, mapping=None, ttrun_extra=("--stop-grace", "4", "--job-timeout", "6")
+        ),
     )
     ended(r)
     tore_down(r, ranks=(0, 1, 2))
@@ -116,7 +104,7 @@ def test_sigterm_outside_any_wait():
 
 @pytest.mark.parametrize(
     "sig,command",
-    [(signal.SIGINT, legacy_cmd), (signal.SIGTERM, legacy_cmd), (signal.SIGTERM, mesh_cmd)],
+    [(signal.SIGINT, context_cmd), (signal.SIGTERM, context_cmd), (signal.SIGTERM, mesh_cmd)],
     ids=["ctrl_c", "sigterm", "sigterm_with_mesh"],
 )
 def test_stop_at_ttrun(sig, command):
@@ -165,10 +153,10 @@ def test_sigterm_to_one_rank():
 @pytest.mark.parametrize(
     "scenario, reason, code, command",
     [
-        ("throw", UNCAUGHT, 1, legacy_cmd),
+        ("throw", UNCAUGHT, 1, context_cmd),
         ("throw", UNCAUGHT, 1, mesh_cmd),
-        ("exit1", "exited with code 1", 1, legacy_cmd),
-        ("abort_n", "abort(2)", 2, legacy_cmd),
+        ("exit1", "exited with code 1", 1, context_cmd),
+        ("abort_n", "abort(2)", 2, context_cmd),
     ],
     ids=["uncaught_exception", "uncaught_exception_with_mesh", "exit_1", "abort_2"],
 )
@@ -201,10 +189,10 @@ def test_exit_without_hooks():
 @pytest.mark.parametrize(
     "scenario, signum, command",
     [
-        ("sigkill", 9, legacy_cmd),
-        ("segv", 11, legacy_cmd),
-        ("abort", 6, legacy_cmd),
-        ("sigint", 2, legacy_cmd),
+        ("sigkill", 9, context_cmd),
+        ("segv", 11, context_cmd),
+        ("abort", 6, context_cmd),
+        ("sigint", 2, context_cmd),
         ("sigkill", 9, mesh_cmd),
         ("segv", 11, mesh_cmd),
         ("abort", 6, mesh_cmd),
@@ -225,7 +213,7 @@ def test_death_stops_the_job(scenario, signum, command):
     clean(r)
 
 
-@pytest.mark.parametrize("command", [legacy_cmd, mesh_cmd], ids=["context", "mesh"])
+@pytest.mark.parametrize("command", [context_cmd, mesh_cmd], ids=["context", "mesh"])
 def test_throw_while_peer_in_split(command):
     """Rank 1 throws while rank 0 is inside a communicator split (no non-blocking form in MPI; it runs on a helper
     thread and is polled): rank 0 leaves it on the SIGTERM and tears down; 1 naming rank 1."""
@@ -253,7 +241,7 @@ def test_peer_dead_ulfm_leaves_as_stopped():
         "cpp_peer_dead_ulfm",
         {"PROBE_COLL": "barrier_dead_peer"},
         DEADLINE_HANG,
-        cmd=legacy_cmd("--with-ft ulfm", ttrun_extra=("--stop-grace", "6")),
+        cmd=context_cmd("--with-ft ulfm", ttrun_extra=("--stop-grace", "6")),
     )
     ended(r)
     assert re.search(r"\[rank 1\] .*killed by signal 9.*stopping the job \(exit 137\)", r.log), r.log[-3000:]
@@ -271,7 +259,7 @@ def test_peer_dead_with_its_wrapper_is_named_by_the_survivor():
         "cpp_peer_dead_with_wrapper",
         {"PROBE_COLL": "barrier_dead_peer", "PROBE_SCENARIO": "sigkill_with_wrapper"},
         DEADLINE_HANG,
-        cmd=legacy_cmd("--with-ft ulfm", ttrun_extra=("--stop-grace", "6")),
+        cmd=context_cmd("--with-ft ulfm", ttrun_extra=("--stop-grace", "6")),
     )
     ended(r)
     assert "world rank(s) 1 gone and no stop reached this rank within 2 s" in r.log, r.log[-3000:]
@@ -292,7 +280,7 @@ def test_peer_exit_notify_is_an_exception():
             "PROBE_ON_ERROR": "continue",
         },
         DEADLINE_END,
-        cmd=legacy_cmd(ttrun_extra=("--on-peer-exit", "notify")),
+        cmd=context_cmd(ttrun_extra=("--on-peer-exit", "notify")),
     )
     ended(r)
     assert "the job goes on" in r.log, r.log[-3000:]
@@ -308,7 +296,7 @@ def test_peer_exit_notify_without_handler_starts_teardown():
         "cpp_notify_without_handler",
         {"PROBE_SCENARIO": "exit1", "PROBE_COLL": "barrier_without_notify_handler"},
         DEADLINE_END,
-        cmd=legacy_cmd(ttrun_extra=("--on-peer-exit", "notify")),
+        cmd=context_cmd(ttrun_extra=("--on-peer-exit", "notify")),
     )
     ended(r)
     tore_down(r, ranks=(0,))
@@ -327,7 +315,11 @@ def test_peer_exit_notify_survivors_recover():
             "PROBE_ON_ERROR": "continue",
         },
         DEADLINE_END,
-        cmd=[*three_rank_cmd("--on-peer-exit", "notify"), "--operation-timeout", "5"],
+        cmd=[
+            *context_cmd(binding=THREE_RANK_BINDING, mapping=None, ttrun_extra=("--on-peer-exit", "notify")),
+            "--operation-timeout",
+            "5",
+        ],
     )
     ended(r)
     assert "the job goes on" in r.log, r.log[-3000:]
@@ -347,7 +339,7 @@ def test_sigterm_during_finalize_and_outside_mpi():
         "cpp_exit0_peer_sleeps",
         {"PROBE_SCENARIO": "exit0", "PROBE_PHASE": "after_open", "PROBE_COLL": "sleep"},
         DEADLINE_END,
-        cmd=legacy_cmd(ttrun_extra=("--stop-grace", "4")),
+        cmd=context_cmd(ttrun_extra=("--stop-grace", "4")),
         launcher_signal=signal.SIGTERM,
         launcher_ready=(0, "coll_ready"),
         signal_after=1.5,
@@ -378,7 +370,7 @@ def test_operation_timeout_fails_the_rank(coll, what, waiting_rank):
         f"cpp_timeout_{coll}",
         {"PROBE_COLL": coll, "PROBE_SLOW_S": "8"},
         DEADLINE_END,
-        cmd=[*legacy_cmd(), "--operation-timeout", "4"],
+        cmd=[*context_cmd(), "--operation-timeout", "4"],
     )
     ended(r)
     reason = f"{what} did not complete within 4 s"
@@ -403,7 +395,7 @@ def test_context_wait_exits_cleanly(gtest, env):
         case,
         env,
         DEADLINE_END,
-        cmd=legacy_cmd(rank_program=[str(binary), "--gtest_color=no", f"--gtest_filter={case}"]),
+        cmd=ttrun_cmd(rank_program=[str(binary), "--gtest_color=no", f"--gtest_filter={case}"]),
     )
     ended(r)
     assert r.exit == 0 and "stopping the job" not in r.log, str(r)
@@ -419,7 +411,7 @@ def test_launch_timeout_ends_stalled_mpi_init():
         "cpp_init_timeout",
         {"PROBE_START_DELAY_S": "20"},
         DEADLINE_END,
-        cmd=legacy_cmd(ttrun_extra=("--stop-grace", "5", "--launch-timeout", "6")),
+        cmd=context_cmd(ttrun_extra=("--stop-grace", "5", "--launch-timeout", "6")),
     )
     ended(r)
     assert "[rank 1] up" in r.log, r.log[-3000:]
@@ -434,20 +426,10 @@ def test_application_checkpoint():
     """Both launch phases report MPI initialization. The workload also reports an application milestone."""
     from ttnn.distributed.ttrun import CheckpointState, ReportCode
 
-    cmd = [
-        TTRUN,
-        "--mesh-graph-descriptor",
-        str(MGD),
-        "--mock-cluster-rank-binding",
-        str(MAPPING),
-        "--force-rediscovery",
-        "--mpi-args",
-        "--allow-run-as-root --oversubscribe --mca mpi_ft_enable 1",
-        str(PROBE_BIN),
-    ]
+    cmd = context_cmd(mesh_graph=MGD)
     r = run_case("cpp_application_checkpoint", {"PROBE_COLL": "checkpoint"}, DEADLINE_END, cmd=cmd)
     ended(r)
-    assert r.exit == 0, str(r)
+    assert r.exit == 0, r.log
     generation, separator, workload = r.log.partition("[tt-run] job end:")
     assert separator, r.log
     for phase in (generation, workload):
@@ -473,7 +455,7 @@ def test_early_exit0_peer_times_out():
         "cpp_exit0_early",
         {"PROBE_SCENARIO": "exit0", "PROBE_PHASE": "after_open"},
         DEADLINE_END,
-        cmd=[*legacy_cmd(), "--operation-timeout", "4"],
+        cmd=[*context_cmd(), "--operation-timeout", "4"],
     )
     ended(r)
     stopped_by(r, 0, "barrier did not complete within", 1)
@@ -546,7 +528,7 @@ def test_job_timeout():
         "send_no_recv+job_timeout20",
         {"PROBE_COLL": "send_no_recv"},
         DEADLINE_END + 60,
-        cmd=legacy_cmd(ttrun_extra=("--job-timeout", "20")),
+        cmd=context_cmd(ttrun_extra=("--job-timeout", "20")),
     )
     ended(r)
     assert r.exit == 241, str(r)
@@ -560,7 +542,10 @@ def test_job_timeout():
 def test_prte_timeout():
     """PRRTE's own deadline forces a stop. Both ranks enter teardown and tt-run preserves exit 241."""
     r = run_case(
-        "send_no_recv+prte_timeout20", {"PROBE_COLL": "send_no_recv"}, DEADLINE_END + 20, cmd=legacy_cmd("--timeout 20")
+        "send_no_recv+prte_timeout20",
+        {"PROBE_COLL": "send_no_recv"},
+        DEADLINE_END + 20,
+        cmd=context_cmd("--timeout 20"),
     )
     ended(r)
     assert r.exit == 241, str(r)
@@ -695,7 +680,7 @@ def test_abort_core_dump():
         "abort_with_core",
         {"PROBE_SCENARIO": "abort"},
         DEADLINE_END,
-        cmd=legacy_cmd(rank_program=program),
+        cmd=ttrun_cmd(rank_program=program),
     )
     ended(r)
     stopped_by(r, 1, "killed by signal 6", 134)
