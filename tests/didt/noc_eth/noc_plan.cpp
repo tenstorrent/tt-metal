@@ -21,6 +21,7 @@
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt_stl/assert.hpp>
 
@@ -29,8 +30,6 @@
 
 namespace tt::tt_metal::noc_eth {
 namespace {
-
-uint64_t align(uint64_t x) { return (x + ALIGN - 1) / ALIGN * ALIGN; }
 
 std::string_view strip(std::string_view s) {
     const auto space = [](char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; };
@@ -279,11 +278,11 @@ CoreLayout core_layout(
     uint64_t base, uint64_t max_dests, uint64_t slice_size, uint64_t num_slots, uint64_t slot_bytes, uint32_t nocs) {
     slot_bytes = slot_bytes != 0 ? slot_bytes : slice_size;
     CoreLayout l;
-    const uint64_t progress = align(base);
+    const uint64_t progress = tt::align(base, ALIGN);
     l.results = progress + nocs * ALIGN;
-    const uint64_t src = align(l.results + 2 * max_dests * RECORD_BYTES);
+    const uint64_t src = tt::align(l.results + 2 * max_dests * RECORD_BYTES, ALIGN);
     const uint64_t readback = src + nocs * slice_size;
-    l.dest = align(readback + nocs * slot_bytes);
+    l.dest = tt::align(readback + nocs * slot_bytes, ALIGN);
     l.end = l.dest + num_slots * slot_bytes;
     for (uint32_t noc = 0; noc < 2; noc++) {
         const uint64_t k = nocs > 1 ? noc : 0;
@@ -583,7 +582,7 @@ Plan make_plan(distributed::MeshDevice& mesh, const Settings& settings) {
     // Tensix L1 and DRAM come from the allocator, as the Python test's tensors: a uint32 row-major [rows, 16] tensor,
     // height-sharded over the whole worker grid, and one interleaved in DRAM, both alive for the whole test
     const uint64_t tensix_bytes = core_layout(0, plan.max_dests, slice, plan.num_slots, plan.slot_bytes, nocs).end;
-    const auto shard_rows = static_cast<uint32_t>(align(tensix_bytes) / ALIGN);
+    const auto shard_rows = static_cast<uint32_t>(tt::align(tensix_bytes, ALIGN) / ALIGN);
     const auto num_cores = static_cast<uint32_t>(grid.x * grid.y);
     const CoreRangeSet grid_set(CoreRange(CoreCoord(0, 0), CoreCoord(grid.x - 1, grid.y - 1)));
     const distributed::DeviceLocalBufferConfig l1_config{
