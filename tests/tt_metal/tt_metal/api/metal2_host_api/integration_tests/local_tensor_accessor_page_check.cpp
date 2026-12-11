@@ -20,6 +20,7 @@
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 
 #include "tt_metal/impl/context/metal_context.hpp"
 #include "tt_metal/impl/debug/watcher_server.hpp"
@@ -32,6 +33,7 @@ namespace {
 using test_helpers::BindTensorParameterToKernel;
 using test_helpers::MakeMinimalGen1ComputeKernel;
 using test_helpers::MakeMinimalGen1DMKernel;
+using test_helpers::MakeMinimalTensorParameter;
 using test_helpers::MakeMinimalWorkUnit;
 using test_helpers::MakeShardedTensorParameter;
 using test_helpers::ProgramSpecHWTest;
@@ -227,6 +229,15 @@ std::string RunAndReadWatcherException(distributed::MeshDevice& mesh_device, dis
     return watcher.exception_message();
 }
 
+// Test helper (not a public API): an L1 interleaved bfloat16 TensorParameter of `num_tiles` tiles in one tile row.
+TensorParameter MakeL1InterleavedTileTensorParameter(std::string name, uint32_t num_tiles) {
+    TensorParameter parameter = MakeMinimalTensorParameter(std::move(name), BufferType::L1);
+    parameter.spec = TensorSpec(
+        Shape{32, 32 * num_tiles},
+        TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), parameter.spec.memory_config()));
+    return parameter;
+}
+
 TEST_F(LtaPageCheckHWTest, ElementAccessToAPaddingPageAsserts) {
     // operator[] on a page of a partial shard that holds no tensor data trips a device assert.
     std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
@@ -307,6 +318,32 @@ TEST_F(LtaPageCheckHWTest, LlkOperandOnDataTilesDoesNotAssert) {
     MeshTensor c_tensor = MeshTensor::allocate_on_device(*mesh_device, c.spec);
     distributed::MeshWorkload workload = MakeTwoNodeWorkload(*mesh_device, MakeTileCopyingComputeKernel(), {a, c});
     SetRunArgs(workload, "compute", "tile", 0, {{"a", &a_tensor}, {"c", &c_tensor}});
+
+    EXPECT_EQ(RunAndReadWatcherException(*mesh_device, workload), "");
+}
+
+TEST_F(LtaPageCheckHWTest, ElementAccessToAPaddingSlotOfAnInterleavedTensorAsserts) {
+    // operator[] on an interleaved bank's slot that holds no tensor data trips a device assert.
+    std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
+    // One more tile than banks: only bank 0 holds a page in local slot 1, so at least one of the nodes reads padding.
+    const TensorParameter t =
+        MakeL1InterleavedTileTensorParameter("t", mesh_device->allocator()->get_num_banks(BufferType::L1) + 1);
+    MeshTensor tensor = MeshTensor::allocate_on_device(*mesh_device, t.spec);
+    distributed::MeshWorkload workload = MakeTwoNodeWorkload(*mesh_device, MakeElementReadingDMKernel(), {t});
+    SetRunArgs(workload, "dm", "element", 1 * kElementsPerPage, {{"t", &tensor}});
+
+    EXPECT_FALSE(RunAndReadWatcherException(*mesh_device, workload).empty());
+}
+
+TEST_F(LtaPageCheckHWTest, ElementAccessToDataSlotsOfAnInterleavedTensorDoesNotAssert) {
+    // operator[] on an interleaved bank's first slot, which holds data on every bank, passes the page check.
+    std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
+    // One more tile than banks: local slot 0 holds a page on every bank.
+    const TensorParameter t =
+        MakeL1InterleavedTileTensorParameter("t", mesh_device->allocator()->get_num_banks(BufferType::L1) + 1);
+    MeshTensor tensor = MeshTensor::allocate_on_device(*mesh_device, t.spec);
+    distributed::MeshWorkload workload = MakeTwoNodeWorkload(*mesh_device, MakeElementReadingDMKernel(), {t});
+    SetRunArgs(workload, "dm", "element", 0, {{"t", &tensor}});
 
     EXPECT_EQ(RunAndReadWatcherException(*mesh_device, workload), "");
 }

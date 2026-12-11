@@ -2,8 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// In LLK debug mode, each L1 tensor binding of a kernel gets one runtime arg word per node that holds the node's
-// bank index for the bound tensor (mock Wormhole).
+// In LLK debug mode, each L1 tensor binding of a kernel gets one runtime arg word per node for the device page check:
+// the node's bank index for a sharded tensor, and the number of the node's local pages that hold data for an
+// interleaved tensor (mock Wormhole).
 
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
@@ -53,6 +54,20 @@ ProgramSpec MakeTwoNodeSpecBinding(LLKDebugMode mode, const std::vector<TensorPa
     };
 }
 
+// Test helper (not a public API): an L1 interleaved bfloat16 TensorParameter of `num_tiles` tiles in one tile row.
+TensorParameter MakeL1InterleavedTileTensorParameter(std::string name, uint32_t num_tiles) {
+    TensorParameter parameter = MakeMinimalTensorParameter(std::move(name), BufferType::L1);
+    parameter.spec = TensorSpec(
+        Shape{32, 32 * num_tiles},
+        TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), parameter.spec.memory_config()));
+    return parameter;
+}
+
+// Test helper (not a public API): the allocator's L1 bank of `node`.
+uint32_t L1BankOf(const Allocator& allocator, const NodeCoord& node) {
+    return allocator.get_bank_ids_from_logical_core(BufferType::L1, node).at(0);
+}
+
 // Test helper (not a public API): binds `tensor` to TensorParameter "t" of `program` and sets the run args.
 void SetRunArgsBindingT(Program& program, const MeshTensor& tensor) {
     program.set_program_run_args(ProgramRunArgs{.tensor_args = {{TensorParamName{"t"}, TensorArgument{tensor}}}});
@@ -98,19 +113,18 @@ TEST_F(ProgramRunArgsTestGen1, CPU_BankIndexWordIsTheShardBankOfEachNode) {
     EXPECT_THAT(ReadBankIndexWords(program), ::testing::ElementsAre(0u, 1u));
 }
 
-TEST_F(ProgramRunArgsTestGen1, CPU_BankIndexWordIsTheL1BankOfEachNodeForAnInterleavedTensor) {
-    // For an L1 interleaved tensor, a node's bank index is the allocator's L1 bank of the node.
-    const TensorParameter t = MakeMinimalTensorParameter("t", BufferType::L1);
+TEST_F(ProgramRunArgsTestGen1, CPU_PageCheckWordIsTheValidPageCountOfEachNodeForAnInterleavedTensor) {
+    // For an L1 interleaved tensor, a node's word is the number of its local pages that hold data.
+    const Allocator& allocator = *mesh_device_->allocator();
+    // One more tile than banks: bank 0 holds 2 tiles, and every other bank holds 1.
+    const TensorParameter t = MakeL1InterleavedTileTensorParameter("t", allocator.get_num_banks(BufferType::L1) + 1);
     Program program(*mesh_device_, MakeTwoNodeSpecBinding(LLKDebugMode::ENABLE, {t}));
     MeshTensor tensor = MeshTensor::allocate_on_device(*mesh_device_, t.spec);
     SetRunArgsBindingT(program, tensor);
 
-    const Allocator& allocator = *mesh_device_->allocator();
     EXPECT_THAT(
         ReadBankIndexWords(program),
-        ::testing::ElementsAre(
-            allocator.get_bank_ids_from_logical_core(BufferType::L1, kNode0).at(0),
-            allocator.get_bank_ids_from_logical_core(BufferType::L1, kNode1).at(0)));
+        ::testing::ElementsAre(L1BankOf(allocator, kNode0) == 0 ? 2u : 1u, L1BankOf(allocator, kNode1) == 0 ? 2u : 1u));
 }
 
 }  // namespace
