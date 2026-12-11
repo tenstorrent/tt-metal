@@ -118,6 +118,8 @@ FORCE_INLINE void reload_from_dfb_to_dst(
     // the same SRAM with UnpackToDestFp32 set, and the reload copies through that alias while the FPU
     // consumer keeps the original view. The alias has its own read pointer, so align it with the
     // partials buffer's current read position before copying.
+    // Undo the MxFp4 2x src format matmul_init latched on Quasar (no-op otherwise).
+    mm_uninit(in0_dfb_id, in1_dfb_id);
     // Reconfigure input
     reconfig_data_format_srca(in1_dfb_id, mm_partials_reload_dfb_id);
     copy_init(mm_partials_reload_dfb_id);
@@ -396,6 +398,7 @@ void kernel_main() {
                     const bool last_out = block == (num_blocks_inner_dim - 1);
 
                     if constexpr (in0_transpose_tile) {
+                        mm_uninit(in0_dfb_id, in1_dfb_id);
                         reconfig_data_format_srca(in1_dfb_id, in0_transpose_dfb_id);
                         transpose_init(in0_transpose_dfb_id);
                         PACK((pack_reconfig_data_format(in0_dfb_id)));
@@ -630,6 +633,8 @@ void kernel_main() {
                 if (bias_per_group || (b == 0 && bh == 0) || num_blocks_w_dim > 1) {
                     bias_dfb.wait_front(bias_ntiles);
                 }
+                // Undo the MxFp4 2x src format matmul_init latched on Quasar before bias add (no-op otherwise).
+                mm_uninit(in0_dfb_id, in1_dfb_id);
 #ifdef FUSE_BIAS_SFPU
                 // FP32 bias on FP32 partials: an FPU add reads both through SrcA/SrcB as TF32, which drops the
                 // bias's low 13 mantissa bits, a per-column error that does not average out. Both buffers
@@ -786,6 +791,7 @@ void kernel_main() {
                     PACK((llk_pack_relu_config(ReluConfig::none())));
 #endif  // PACK_RELU
 #ifndef FUSE_BIAS
+                    mm_uninit(in0_dfb_id, in1_dfb_id);
                     reconfig_data_format_srca(in1_dfb_id, mm_partials_dfb_id);
 #if defined FP32_DEST_ACC_EN or defined PACKER_L1_ACC
                     PACK((pack_reconfig_data_format(out_dfb_id)));

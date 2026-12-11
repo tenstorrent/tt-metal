@@ -3296,22 +3296,24 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
     // unnecessary overhead for reconfigs are added
     bool packer_l1_acc_en = packer_l1_acc && num_blocks > 1;
 
-    // if fp32 enabled then we pack fp32 in l1, if not, then we pack fp16 in l1
-    tt::DataFormat interm0_data_format = packer_l1_acc_en
-                                             ? (fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b)
-                                             : (fp32_dest_acc_en ? tt::DataFormat::Float32 : output_data_format);
+    // if fp32 enabled then we pack fp32 in l1, if not, then we pack fp16 in l1;
+    // MX output formats also keep Float16_b partials so cross-block reload never re-quantizes to MX.
+    tt::DataFormat interm0_data_format =
+        fp32_dest_acc_en ? tt::DataFormat::Float32
+                         : ((packer_l1_acc_en || tt::tt_metal::is_mx(out_tensor.dtype()))
+                                ? tt::DataFormat::Float16_b
+                                : output_data_format);
 
     uint32_t in0_single_tile_size = in0_tile.get_tile_size(in0_data_format);
     uint32_t in1_single_tile_size = in1_tile.get_tile_size(in1_data_format);
     uint32_t bias_single_tile_size = bias_tile.get_tile_size(bias_data_format);
 
-    // Tiles whose size is not a multiple of the DRAM alignment (e.g. bfp8 32x16 = 544B on
-    // Blackhole's 64B alignment) are padded to it in DRAM. The interleaved reader copies tiles at
-    // the padded stride, so the in0/in1/bias CBs must hold pages at the aligned stride and the
-    // reader/unpacker walk tiles at the same stride. No-op when already aligned (all bf16 tiles,
-    // 32-wide bfp8, Wormhole). Replaces the staging-CB workaround. Sharded buffers are backed by the
-    // tensor buffer and keep their natural entry size.
-    const uint32_t dram_alignment = tt::tt_metal::experimental::get_device_properties(device).dram_alignment();
+    // Interleaved tiles are laid out in L1 at their tile size rounded up to the NOC DRAM read alignment
+    // (64 B on Blackhole, 32 B on Wormhole, 1 B on Quasar so MX tiles keep their hardware stride).
+    const uint32_t dram_alignment =
+        device.arch() == tt::ARCH::QUASAR
+            ? 1u
+            : tt::tt_metal::experimental::get_device_properties(device).dram_alignment();
     uint32_t in0_aligned_tile_size =
         in0_is_sharded ? in0_single_tile_size : tt::align(in0_single_tile_size, dram_alignment);
     uint32_t in1_aligned_tile_size =
@@ -5397,22 +5399,24 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
     // format without it, which rounds partial sums through a block-float output (e.g. two K blocks).
     bool packer_l1_acc_en = packer_l1_acc && num_blocks > 1;
 
-    // if fp32 enabled then we pack fp32 in l1, if not, then we pack fp16 in l1
-    tt::DataFormat interm0_data_format = packer_l1_acc_en
-                                             ? (fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b)
-                                             : (fp32_dest_acc_en ? tt::DataFormat::Float32 : output_data_format);
+    // if fp32 enabled then we pack fp32 in l1, if not, then we pack fp16 in l1;
+    // MX output formats also keep Float16_b partials so cross-block reload never re-quantizes to MX.
+    tt::DataFormat interm0_data_format =
+        fp32_dest_acc_en ? tt::DataFormat::Float32
+                         : ((packer_l1_acc_en || tt::tt_metal::is_mx(out_tensor.dtype()))
+                                ? tt::DataFormat::Float16_b
+                                : output_data_format);
 
     uint32_t in0_single_tile_size = in0_tile.get_tile_size(in0_data_format);
     uint32_t in1_single_tile_size = in1_tile.get_tile_size(in1_data_format);
     uint32_t bias_single_tile_size = bias_tile.get_tile_size(bias_data_format);
 
-    // Tiles whose size is not a multiple of the DRAM alignment (e.g. bfp8 32x16 = 544B on
-    // Blackhole's 64B alignment) are padded to it in DRAM. The interleaved reader copies tiles at
-    // the padded stride, so the in0/in1/bias CBs must hold pages at the aligned stride and the
-    // reader/unpacker walk tiles at the same stride. No-op when already aligned (all bf16 tiles,
-    // 32-wide bfp8, Wormhole). Replaces the staging-CB workaround. Sharded buffers are backed by the
-    // tensor buffer and keep their natural entry size.
-    const uint32_t dram_alignment = tt::tt_metal::experimental::get_device_properties(device).dram_alignment();
+    // Interleaved tiles are laid out in L1 at their tile size rounded up to the NOC DRAM read alignment
+    // (64 B on Blackhole, 32 B on Wormhole, 1 B on Quasar so MX tiles keep their hardware stride).
+    const uint32_t dram_alignment =
+        device.arch() == tt::ARCH::QUASAR
+            ? 1u
+            : tt::tt_metal::experimental::get_device_properties(device).dram_alignment();
     uint32_t in0_aligned_tile_size =
         in0_is_sharded ? in0_single_tile_size : tt::align(in0_single_tile_size, dram_alignment);
     uint32_t in1_aligned_tile_size = tt::align(in1_single_tile_size, dram_alignment);

@@ -255,13 +255,11 @@ void kernel_main() {
 #endif                                                                          // IN1_DRAM_HEIGHT_SHARDED
 
     constexpr uint32_t in1_single_tile_size_bytes = get_tile_size(dfb::in1);
-    // Tiles whose size is not a multiple of the DRAM alignment are padded to it in DRAM, and the
-    // interleaved in1 buffer entries are sized to match (see the program factory). On the plain interleaved
-    // path the NOC reads the unpadded tile of data into each padded slot and tiles are laid out /
-    // multicast at the padded stride. No-op when already aligned. The sharded / DRAM-sharded paths
-    // keep their natural (unpadded) stride.
+    // Interleaved tiles are laid out in L1 at their tile size rounded up to NOC_DRAM_READ_ALIGNMENT_BYTES
+    // (64 B on Blackhole, 32 B on Wormhole, 1 B on Quasar so MX tiles keep their hardware stride).
     constexpr uint32_t in1_aligned_tile_size_bytes =
-        (in1_single_tile_size_bytes + (DRAM_ALIGNMENT - 1)) & ~(DRAM_ALIGNMENT - 1);
+        ((in1_single_tile_size_bytes + NOC_DRAM_READ_ALIGNMENT_BYTES - 1) / NOC_DRAM_READ_ALIGNMENT_BYTES) *
+        NOC_DRAM_READ_ALIGNMENT_BYTES;
 #if !defined(IN1_SHARDED) && !defined(IN1_DRAM_WIDTH_SHARDED) && !defined(IN1_DRAM_HEIGHT_SHARDED) && \
     !defined(ENABLE_GLOBAL_CB)
     constexpr uint32_t in1_block_size_bytes = in1_block_num_tiles * in1_aligned_tile_size_bytes;

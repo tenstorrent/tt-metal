@@ -268,3 +268,101 @@ def test_mxfp4_native_nd_shard_cache_skips_relayout(ttnn_mesh_device, monkeypatc
     )
     got = ttnn.to_torch(tt_out).reshape(M, N)
     _check_mx_output(got, expected, "mxfp4_native_cache [32x2880]x[2880x384]", pcc_threshold=_PCC_THRESHOLD)
+
+
+@pytest.mark.skipif(not is_quasar(), reason="MXFP4 sparse_matmul test requires Quasar")
+@G.with_default_mesh()
+@pytest.mark.parametrize(
+    "K, N, is_input_a_sparse",
+    [
+        pytest.param(2880, 384, False, id="tp8_gate_up"),
+        pytest.param(384, 2880, True, id="tp8_down"),
+    ],
+)
+@pytest.mark.parametrize("use_prefetch", [False, True], ids=["direct", "prefetch"])
+def test_mxfp4_sparse_matmul_experts(
+    ttnn_mesh_device, monkeypatch, prefetch_cleanup, K, N, is_input_a_sparse, use_prefetch
+):
+    """Verify Quasar sparse_matmul with grouped MXFP4 expert weights (direct and over prefetcher pipes)."""
+    _require_quasar_mx(ttnn_mesh_device)
+    if use_prefetch:
+        if not ttnn.experimental.is_tensor_prefetcher_supported(ttnn_mesh_device):
+            pytest.skip("tensor prefetcher is not available on this device")
+        nodes = prefetch.num_prefetch_nodes(ttnn_mesh_device)
+        grid = get_compute_grid_size(ttnn_mesh_device)
+        if grid.x * grid.y < nodes:
+            pytest.skip(f"prefetch needs {nodes} compute nodes; grid is {grid.x}x{grid.y}")
+
+    monkeypatch.setenv("PREFETCH_WITH_SPARSE_MATMUL", "1" if use_prefetch else "0")
+    E, M = 4, 32
+    active = (0, 2)
+    torch.manual_seed(13)
+    pt_a = torch.randn(1, E if is_input_a_sparse else 1, M, K) * 0.5
+    pt_b = torch.randn(1, E, K, N) * 0.02
+    qa = _mx_round_trip(pt_a, ttnn.mxfp4)
+    qb = _mx_round_trip(pt_b, ttnn.mxfp4)
+
+    mask = torch.zeros(1, 1, 1, E)
+    mask[..., list(active)] = 1.0
+    tt_sparsity = ttnn.from_torch(
+        mask,
+        device=ttnn_mesh_device,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    tt_a = _to_device(ttnn_mesh_device, pt_a, ttnn.mxfp4)
+    weight_mem_cfg = (
+        prefetch.weight_memory_config_for_load(ttnn_mesh_device, (1, E, K, N), ttnn.mxfp4, grouped=True)
+        if use_prefetch
+        else ttnn.DRAM_MEMORY_CONFIG
+    )
+    tt_b = ttnn.from_torch(
+        pt_b.to(torch.float32),
+        device=ttnn_mesh_device,
+        dtype=ttnn.mxfp4,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=weight_mem_cfg,
+    )
+
+    grid = get_compute_grid_size(ttnn_mesh_device)
+    nodes = prefetch.num_prefetch_nodes(ttnn_mesh_device) if use_prefetch else min(2, int(grid.x))
+    per_core_n = (N // 32) // nodes
+    program_config = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=ttnn.CoreCoord(nodes, 1),
+        in0_block_w=2,
+        out_subblock_h=1,
+        out_subblock_w=1,
+        out_block_h=1,
+        out_block_w=per_core_n,
+        per_core_M=1,
+        per_core_N=per_core_n,
+        fuse_batch=False,
+        fused_activation=None,
+        mcast_in0=True,
+    )
+    tt_out = prefetch.sparse_matmul(
+        tt_a,
+        tt_b,
+        sparsity=tt_sparsity,
+        nnz=None,
+        is_input_a_sparse=is_input_a_sparse,
+        program_config=program_config,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        dtype=ttnn.bfloat16,
+        compute_kernel_config=_lofi_compute_config(ttnn_mesh_device),
+    )
+
+    got = ttnn.to_torch(tt_out).float().reshape(E, M, N)
+    for e in range(E):
+        if e in active:
+            a_slice = qa[0, e] if is_input_a_sparse else qa[0, 0]
+            expected = _mx_round_trip(a_slice @ qb[0, e], ttnn.bfloat16)
+            _check_mx_output(
+                got[e],
+                expected,
+                f"sparse_mxfp4_{'prefetch' if use_prefetch else 'direct'} e={e} [{M}x{K}]x[{K}x{N}]",
+                pcc_threshold=_PCC_THRESHOLD,
+            )
+        else:
+            assert torch.count_nonzero(got[e]) == 0, f"masked expert {e} was not zero"

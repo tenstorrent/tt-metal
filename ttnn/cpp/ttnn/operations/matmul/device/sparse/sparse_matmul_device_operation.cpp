@@ -266,6 +266,19 @@ void SparseMatmulDeviceOperation::validate_on_program_cache_miss(
     if (operation_attributes.output_dtype.has_value()) {
         ttnn::operations::matmul::validate_matmul_output_dtype(operation_attributes.output_dtype.value());
     }
+    if (tt::tt_metal::is_mx(input_tensor_a.dtype()) || tt::tt_metal::is_mx(input_tensor_b.dtype())) {
+        TT_FATAL(
+            (input_tensor_a.dtype() == tt::tt_metal::DataType::MXFP4) ==
+                (input_tensor_b.dtype() == tt::tt_metal::DataType::MXFP4),
+            "sparse_matmul: MXFP4 requires both operands in MXFP4 (the 2x-packed src format pairs FP4 with FP4), "
+            "got in0 {} and in1 {}",
+            input_tensor_a.dtype(),
+            input_tensor_b.dtype());
+        TT_FATAL(
+            input_tensor_a.logical_shape()[-1] % input_tensor_a.tensor_spec().tile().get_width() == 0,
+            "sparse_matmul: MX operands require K to be a tile multiple, got K = {}",
+            input_tensor_a.logical_shape()[-1]);
+    }
     TT_FATAL(
         sparsity.layout() == ttnn::Layout::ROW_MAJOR,
         "Sparsity tensor must be ROW_MAJOR layout, got {}",
