@@ -265,21 +265,11 @@ inline void cfg_rmw(std::uint32_t cfg_addr32, std::uint32_t cfg_shamt, std::uint
 // to guarantee correct ordering. This should eliminate most cases where
 // we used to need a tensix_sync() or a sync_regfile_write().
 //
-// The EN_SUBDIVIDED_CFG_FOR_UNPACR is more subtle. If it is turned off,
-// then the global CFG registers are treated as one big entity, and ANY
-// access from Tensix instructions will be synchronized with ANY access
-// from this TRISC. If it is on, then we distinguish between accesses
-// target CFG regs for unpacker 0, CFG regs for unpacker 1, and all the
-// others (meaning that no synchronization will happen between, for
-// example, a TRISC access to an unpacker 1 register and an UNPACR
-// instruction that targets unpacker 0).
-//
-constexpr std::uint32_t TRACK_GLOBAL_CFG             = 1 << 0;
-constexpr std::uint32_t EN_SUBDIVIDED_CFG_FOR_UNPACR = 1 << 1;
-constexpr std::uint32_t TRACK_GPR                    = 1 << 2;
-constexpr std::uint32_t TRACK_TDMA                   = 1 << 3;
-constexpr std::uint32_t TRACK_TENSIX_INSTRUCTIONS    = 1 << 4;
-constexpr std::uint32_t TRACK_ALL                    = 0x1F;
+// TENSIX_TRISC_SYNC uses only these three bits; TRACK_GLOBAL_CFG also covers the THCON registers.
+constexpr std::uint32_t TRACK_GLOBAL_CFG          = 1 << 0;
+constexpr std::uint32_t TRACK_GPR                 = 1 << 2;
+constexpr std::uint32_t TRACK_TENSIX_INSTRUCTIONS = 1 << 4;
+constexpr std::uint32_t TRACK_ALL                 = 0x1F;
 
 // TTSync tracking is on at HW reset. Firmware sets TRACK_ALL on each TRISC at boot (trisc.cc, and trisc.cpp in the LLK tests)
 template <std::uint32_t bitmask>
