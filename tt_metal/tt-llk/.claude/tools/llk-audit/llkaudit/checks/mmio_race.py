@@ -38,7 +38,7 @@ class MmioRace(Check):
         "covers the consumer. On Quasar, writes are marked "
         "AUTOTTSYNC_ORDERED (TTSync HW-orders the write->consume direction); this "
         "does NOT cover an MMIO *read* that depends on a multi-cycle instruction "
-        "result (needs wait_*_idle), nor the EN_SUBDIVIDED cross-unpacker corner. "
+        "result (needs wait_*_idle). "
         "It also does NOT account for the TTSync RQ EXCEPTIONS: MOP_CFG / "
         "REPLAY(load=1) / RESOURCEDECL / post-load-replay instructions are not "
         "RQ-tracked (Confluence 1340276980), so a CFG/GPR write CONSUMED by one is "
