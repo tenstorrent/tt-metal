@@ -2057,3 +2057,21 @@ and C / D carry the MEM critical path. The newest frame (B), A and the single-ch
 | **+ fast GELU on past-frame chips** | **72.4** (min 72.2) | **47.8** | 24.6 | **51.0** | 0.99916 (0.99920) | 0.99949 |
 
 The PCC cost (-0.00007) is about the spread between runs of earlier changes (0.99913-0.99923).
+
+### 2026-12-11: LoFi matmuls on the past-frame chips (full policy 72.4 -> 70.3 ms, throughput 48.6)
+
+Same reasoning as the GELU: C and D only feed K/V of past frames, and they set the MEM pace. Their 2-frame matmuls
+now run at LoFi (fp32 DST) instead of the tower's HiFi2 (`MemLayout.stop_at_drop` chips; `PI07_MEM_LOFI_PAST=0`
+restores HiFi2). Alone, [2048, K] x [K, N] bf16 x bf8 on 12 x 10, traced (PCC vs fp32 torch, random data):
+
+| | HiFi4 | HiFi2 (was) | **LoFi** | LoFi, bf16 DST |
+|---|---|---|---|---|
+| QKV 1152 -> 4608 | 175 us | 96 us, 0.99979 | **59 us, 0.99970** | 56 |
+| fc1 1152 -> 4608 | 174 | 96, 0.99980 | **59, 0.99971** | 56 |
+| fc2 4608 -> 1152 | 178 | 101, 0.99996 | **85, 0.99987** | 81 |
+| O 1536 -> 1152 | 61 | 36, 0.99995 | **24, 0.99985** | 23 |
+
+| Full policy, 16 chips | e2e | row 0 | denoise | throughput | Actions PCC (new noise) | d = 0, β = 0 |
+|---|---|---|---|---|---|---|
+| fast GELU on past-frame chips | 72.4 ms | 47.8 | 24.6 | 51.0 | 0.99916 (0.99920) | 0.99949 |
+| **+ LoFi matmuls on past-frame chips** | **70.3** (min 70.1) | **45.7** | 24.5 | **48.6** | **0.99921 (0.99928)** | 0.99955 |

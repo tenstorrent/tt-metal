@@ -55,6 +55,11 @@ _GELU_PAST = (
 )
 
 
+_LOFI = ttnn.WormholeComputeKernelConfig(
+    math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=True, fp32_dest_acc_en=True, packer_l1_acc=True
+)
+
+
 def _chunks_env(name, default):
     """PI07_MEM_SDPA_PLAIN / _TEMPORAL = "frames:q,k;frames:q,k" ("" = the tower's / old defaults)"""
     v = os.environ.get(name)
@@ -121,6 +126,10 @@ class TtMemVision:
         self.tower, self.cfg, self.K, self.device, self.lay = tower, cfg, num_frames, device, layout
         self._mc_own = {}  # _mcs for chunk sizes off the tower's grid
         self.gelu = (_GELU_PAST if layout.stop_at_drop else None) or sg._SIGLIP_GELU_ACT  # the 2-frame fc1's
+        # past-frame chips: the matmuls at LoFi (2-frame QKV / fc1 96 -> 59 us, fc2 101 -> 85, O 36 -> 24);
+        # PI07_MEM_LOFI_PAST=0 keeps the tower's fidelity
+        mm_past = layout.stop_at_drop and os.environ.get("PI07_MEM_LOFI_PAST", "1") == "1"
+        self._ck = (lambda d: _LOFI) if mm_past else (lambda d: d)  # noqa: E731  the 2-frame matmuls' compute config
         self.L = layout.L  # local frames per chip
         self.B = batch  # frames per tower batch: the SigLIP block's buffers clash with L1 at batch 3
         self._chunks0 = [(a, min(a + batch, self.L)) for a in range(0, self.L, batch)]  # local frame ranges
@@ -287,7 +296,7 @@ class TtMemVision:
             bias=m.fc1_bias,
             dtype=sg._SIGLIP_ACT_DTYPE,
             memory_config=mi,
-            compute_kernel_config=m.compute_kernel_config,
+            compute_kernel_config=self._ck(m.compute_kernel_config),
             program_config=self._pc(b, self.W // 32, n, act=self.gelu),
         )
         y = ttnn.linear(
@@ -296,7 +305,7 @@ class TtMemVision:
             bias=m.fc2_bias,
             dtype=sg._SIGLIP_ACT_DTYPE,
             memory_config=mh,
-            compute_kernel_config=m.compute_kernel_config,
+            compute_kernel_config=self._ck(m.compute_kernel_config),
             program_config=self._pc(b, n, self.W // 32),
         )
         ttnn.deallocate(x)
@@ -315,7 +324,7 @@ class TtMemVision:
             bias=at.bqkv,
             dtype=sg._SIGLIP_ACT_DTYPE,
             memory_config=ttnn.L1_MEMORY_CONFIG,
-            compute_kernel_config=at.compute_kernel_config_hifi4,
+            compute_kernel_config=self._ck(at.compute_kernel_config_hifi4),
             program_config=self._pc(b, self.W // 32, at._qkv_n_tiles),
         )
         ttnn.deallocate(h)
@@ -362,7 +371,7 @@ class TtMemVision:
             bias=self.bqkv[i],
             dtype=sg._SIGLIP_ACT_DTYPE,
             memory_config=ttnn.L1_MEMORY_CONFIG,
-            compute_kernel_config=at.compute_kernel_config_hifi4,
+            compute_kernel_config=self._ck(at.compute_kernel_config_hifi4),
             program_config=pc,
         )
         hk = None
@@ -422,7 +431,7 @@ class TtMemVision:
             bias=at.bo,
             dtype=sg._SIGLIP_ACT_DTYPE,
             memory_config=mh,
-            compute_kernel_config=at.compute_kernel_config_hifi4,
+            compute_kernel_config=self._ck(at.compute_kernel_config_hifi4),
             program_config=pc,
         )
 
