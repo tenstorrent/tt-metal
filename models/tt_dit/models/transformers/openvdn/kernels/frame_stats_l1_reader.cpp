@@ -39,9 +39,9 @@ constexpr uint32_t cb_in[2] = {26, 27};
 constexpr uint32_t ACC_TILES = 26;
 constexpr uint32_t LAYOUT = 3;  // first layout common arg
 
-inline uint64_t core_addr(uint32_t i, uint32_t addr) {
+inline uint64_t core_addr(uint32_t i, uint32_t addr, uint8_t noc = noc_index) {
     const uint32_t xy = get_common_arg_val<uint32_t>(LAYOUT + 5 + i);
-    return get_noc_addr(xy & 0xFFFF, xy >> 16, addr);
+    return get_noc_addr(xy & 0xFFFF, xy >> 16, addr, noc);
 }
 }  // namespace
 
@@ -70,6 +70,12 @@ void kernel_main() {
     // DEPTH > 0: up to DEPTH rows' feature reads in flight (one transaction id each), the segment's beta read once at
     // its start, instead of BATCH rows per barrier.
     constexpr uint32_t DEPTH = get_compile_time_arg_val(beta_args.next_compile_time_args_offset() + 1);
+    // With DEPTH: ROTATE, each core takes its segment's rows from a core-dependent start (wrapping), so cores at the
+    // same point of their work read different feature cores; V_NOC1, the v tiles over the other NoC.
+    constexpr uint32_t ORDER = get_compile_time_arg_val(beta_args.next_compile_time_args_offset() + 2);
+    constexpr bool ROTATE = (ORDER & 1) != 0;
+    constexpr bool V_NOC1 = (ORDER & 2) != 0;
+    constexpr uint8_t v_noc = V_NOC1 ? 1 - noc_index : noc_index;
 
     Noc noc;
     DataflowBuffer k_buf(cb_k);
@@ -123,7 +129,10 @@ void kernel_main() {
             for (uint32_t c = 0; c < HEAD_TILES; ++c) {
                 const uint32_t core = k_units + (h * HEAD_TILES + c) * P + jc;
                 noc_async_read(
-                    core_addr(core, feat_addr + (f * nj + s - first) * TILE_BYTES), v_l1 + c * tile_bytes, TILE_BYTES);
+                    core_addr(core, feat_addr + (f * nj + s - first) * TILE_BYTES, v_noc),
+                    v_l1 + c * tile_bytes,
+                    TILE_BYTES,
+                    v_noc);
             }
         };
         // beta^T tile of row s from its two faces at `src` (row 0 of faces 0 and 1; the broadcast reads only row 0).
@@ -162,16 +171,23 @@ void kernel_main() {
             };
             const uint32_t row_bytes = HEAD_TILES * tile_bytes;
             bool beta_ready = !(real_head && (SKIP & 2) == 0);
-            uint32_t issued = s_first;
-            for (uint32_t s = s_first; s < s_end; ++s) {
-                while (issued < s_end && issued - s < DEPTH) {
-                    const uint32_t ahead = issued - s;
+            const uint32_t len = s_end - s_first;
+            const uint32_t rot = ROTATE ? (get_absolute_logical_x() * 7 + get_absolute_logical_y() * 3) % len : 0;
+            const auto row_at = [&](uint32_t j) { return s_first + (j + rot) % len; };
+            uint32_t issued = 0;
+            for (uint32_t j = 0; j < len; ++j) {
+                const uint32_t s = row_at(j);
+                while (issued < len && issued - j < DEPTH) {
+                    const uint32_t ahead = issued - j;
                     k_buf.reserve_back((ahead + 1) * HEAD_TILES);
                     v_buf.reserve_back((ahead + 1) * HEAD_TILES);
                     if constexpr ((SKIP & 1) == 0) {
                         noc_async_read_set_trid(issued % DEPTH);
+                        if constexpr (V_NOC1) {
+                            noc_async_read_set_trid(issued % DEPTH, v_noc);
+                        }
                         read_row(
-                            issued,
+                            row_at(issued),
                             slot(cb_k, k_buf.get_write_ptr(), ahead * row_bytes),
                             slot(cb_v, v_buf.get_write_ptr(), ahead * row_bytes));
                     }
@@ -184,13 +200,19 @@ void kernel_main() {
                 }
                 build_bt(s, faces + 2 * (s - s_first) * FACE_ELEMS);
                 if constexpr ((SKIP & 1) == 0) {
-                    noc_async_read_barrier_with_trid(s % DEPTH);
+                    noc_async_read_barrier_with_trid(j % DEPTH);
+                    if constexpr (V_NOC1) {
+                        noc_async_read_barrier_with_trid(j % DEPTH, v_noc);
+                    }
                 }
                 k_buf.push_back(HEAD_TILES);
                 v_buf.push_back(HEAD_TILES);
                 bt_buf.push_back(1);
             }
             noc_async_read_set_trid(0);
+            if constexpr (V_NOC1) {
+                noc_async_read_set_trid(0, v_noc);
+            }
         }
         for (uint32_t s0 = s_first; s0 < s_end && DEPTH == 0; s0 += BATCH) {
             const uint32_t n = s_end - s0 < BATCH ? s_end - s0 : BATCH;

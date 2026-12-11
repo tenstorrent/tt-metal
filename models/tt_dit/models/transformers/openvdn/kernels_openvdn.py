@@ -376,6 +376,7 @@ def frame_statistics(
         _stats_sfpu_split(),
         _stats_skip(),
         _stats_l1_depth(),
+        _stats_l1_order(),
     )
     if cache_key not in _frame_stats_programs:
         _frame_stats_programs[cache_key] = (
@@ -423,6 +424,12 @@ def _stats_l1_depth() -> int:
     """`OPENVDN_STATS_L1_DEPTH` (default 0): rows of feature reads the L1 reader keeps in flight (0: BATCH rows per
     barrier, beta read per row)."""
     return int(os.environ.get("OPENVDN_STATS_L1_DEPTH", "0"))
+
+
+def _stats_l1_order() -> int:
+    """`OPENVDN_STATS_L1_ORDER` bits (with a read depth): 1 each core starts its rows at a core-dependent row, 2 the v
+    tiles over the other NoC."""
+    return int(os.environ.get("OPENVDN_STATS_L1_ORDER", "0"))
 
 
 def _stats_skip() -> int:
@@ -546,7 +553,7 @@ def _frame_stats_program(
             kernel_source=f"{KERNEL_DIR}/{'frame_stats_l1_reader.cpp' if l1 else 'frame_stats_reader.cpp'}",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=_accessor_args(beta) + [(_stats_skip() >> 2) & 3, _stats_l1_depth()] if l1 else place + _accessor_args(key, value, beta),
+            compile_time_args=_accessor_args(beta) + [(_stats_skip() >> 2) & 3, _stats_l1_depth(), _stats_l1_order()] if l1 else place + _accessor_args(key, value, beta),
             runtime_args=reader_rt,
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=read_noc),
         ),
