@@ -50,19 +50,25 @@ class GeneralSettings:
     syseng: str
 
 
+INVALIDHOSTNAME = "INVALID$!#%"
+
+
 @dataclass
 class HostSettings:
     user: str
     private_key: str
     workdir: str
     syseng: str
-    hostname: str = "INVALID$!#%"
+    hostname: str = INVALIDHOSTNAME
+    host: str = INVALIDHOSTNAME
     port: int = 22
     host_config: HostConfig = HostConfig()
     p150: bool = False
 
     def prepare_config(self, hostname: str):
-        self.hostname = hostname
+        self.host = hostname
+        if self.hostname == INVALIDHOSTNAME:
+            self.hostname = hostname
         keys = (
             "user",
             "port",
@@ -161,7 +167,7 @@ def write_all(fd: int, data: Buffer):
 
 
 def handle_output(h: HostSettings, host_output: HostOutput, wfd: Optional[int] = None):
-    host = h.hostname
+    host = h.host
     for line in host_output.stdout:
         assert isinstance(line, str)
         print(f"[{host:<15}] {line}")
@@ -173,6 +179,14 @@ def handle_output(h: HostSettings, host_output: HostOutput, wfd: Optional[int] =
     print(f"{host:<15} exit code: {host_output.exit_code}")
 
 
+def prepare_paths(host: HostSettings) -> str:
+    env = {
+        "SYSENG_DIR": host.syseng,
+        "METAL_DIR": host.workdir,
+    }
+    return envtostr(env)
+
+
 def run_single(host: HostSettings, argv: str, env: dict[str, str | int], wfd: Optional[int] = None) -> tuple[int]:
     hostnames = [host.hostname]
     hostconfigs = [host.host_config]
@@ -180,6 +194,9 @@ def run_single(host: HostSettings, argv: str, env: dict[str, str | int], wfd: Op
     args = [(shlex.quote(host.workdir),)]
 
     client = ParallelSSHClient(hosts=hostnames, host_config=hostconfigs, compress=True)
+
+    env["SYSENG_DIR"] = host.syseng
+    env["METAL_DIR"] = host.workdir
 
     e = envtostr(env)
     outputs = client.run_command(f"cd %s && {e} {argv}", host_args=args)
@@ -203,15 +220,15 @@ def run_many(
     hostnames = [h.hostname for h in hosts]
     hostconfigs = [h.host_config for h in hosts]
 
-    args = [(shlex.quote(h.workdir if not syseng else h.syseng),) for h in hosts]
+    args = [(shlex.quote(h.workdir if not syseng else h.syseng), prepare_paths(h)) for h in hosts]
 
     client = ParallelSSHClient(hosts=hostnames, host_config=hostconfigs, compress=True)
 
     if sync:
         now = int(time())  # TODO
-        env["RUN_AT"] = now + 10
+        env["RUN_AT"] = now + 15
     e = envtostr(env)
-    outputs = client.run_command(f"cd %s && {e} {argv}", host_args=args)
+    outputs = client.run_command(f"cd %s && {e} %s {argv}", host_args=args)
     # outputs = client.run_command("cd %s && for i in $(seq 10); do echo $i; sleep .4; done # sh run2.sh %d", host_args=args)
 
     fds: Sequence[Optional[int]] = [None for h in hosts]
@@ -271,7 +288,7 @@ def test_pair(
     precompile=True,
     wfds: Optional[tuple[int, int]] = None,
 ) -> bool:
-    endpoint_pairs = getlinks(db, *(h.hostname for h in hosts))  # TODO
+    endpoint_pairs = getlinks(db, *(h.host for h in hosts))  # TODO
     if len(endpoint_pairs) == 0:
         return False  # TODO
 
@@ -602,10 +619,7 @@ def get_snapshot(hosts: list[HostSettings], outputpath: str):
 
     host = hosts[0]
 
-    env: dict[str, str | int] = {
-        "SYSENG_DIR": host.syseng,
-        "METAL_DIR": host.workdir,
-    }
+    env: dict[str, str | int] = {}
 
     cmds = [
         'cd "$SYSENG_DIR/src/t6ifc/t6py"',
@@ -656,7 +670,7 @@ def main() -> int:
     hs = []
     for h in hostnames:
         for hc in hosts:
-            if h == hc.hostname:
+            if h == hc.host:
                 hs.append(hc)
                 break
     if opts.g:
