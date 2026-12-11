@@ -347,3 +347,18 @@ Implement the example as a standard ``ttnn`` pytest:
         output_tensor = ttnn.example(tensor)
 
 This ensures that all example code snippets are executed and validated in the TT-NN CI pipeline.
+
+Testing Metal 2.0 Program-Cache Hits
+************************************
+
+For operations using Metal 2.0 ``ProgramSpec`` / ``ProgramRunArgs``, TT-NN always runs full Metal 2.0 validation on
+program-cache misses (``Program`` / ``MeshWorkload`` construction and ``Program::set_program_run_args``). On
+program-cache hits (``Program::update_tensor_args`` and ``Program::update_program_run_args``), re-validation is gated
+by ``ttnn.CONFIG.validate_program_args``, which defaults to ``True`` in ``Debug`` builds and in CI, and ``False`` in
+``Release`` and ``RelWithDebInfo`` builds.
+
+When testing cache-hit paths locally on ``Release`` or ``RelWithDebInfo`` builds, enable cache-hit re-validation via
+``TTNN_CONFIG_OVERRIDES='{"validate_program_args": true}'`` or ``with ttnn.manage_config("validate_program_args", True):``.
+If an operation calls ``Program::update_tensor_args`` or ``Program::update_program_run_args`` directly instead of
+going through the TT-NN adapter, pass ``ttnn::device_operation::program_args_validation_mode()`` as the
+``ValidationMode`` argument so it respects ``validate_program_args``.

@@ -9,6 +9,7 @@
 #include <tuple>
 #include <vector>
 #include "ttnn/distributed/types.hpp"
+#include "ttnn/mesh_device_operation_adapter.hpp"
 #include <tt-metalium/mesh/sub_device.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include "ttnn/operations/data_movement/slice/device/slice_device_operation.hpp"
@@ -155,11 +156,9 @@ void MeshPartitionDeviceOperation::MeshPartition::override_runtime_arguments(
     // updates both tensor accessor bindings and any borrowed sharded DFBs through this API.
     const tt::tt_metal::Table<tt::tt_metal::TensorParamName, tt::tt_metal::TensorArgument> bindings{
         {INPUT, tensor_args.input_tensor.mesh_tensor()}, {OUTPUT, tensor_return_value.mesh_tensor()}};
-    // All coordinate programs declare the same tensor specs. Validate fresh buffers once per call.
-    tt::tt_metal::ValidationMode validation = tt::tt_metal::ValidationMode::FULL;
+    const tt::tt_metal::ValidationMode validation = ttnn::device_operation::program_args_validation_mode();
     for (auto& [range, program] : cached_workload.workload.get_programs()) {
         program.update_tensor_args(bindings, validation);
-        validation = tt::tt_metal::ValidationMode::SKIP;
     }
 }
 

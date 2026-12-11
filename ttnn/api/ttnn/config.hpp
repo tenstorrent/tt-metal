@@ -26,9 +26,14 @@ struct Config {
         std::filesystem::path tmp_dir = "/tmp/ttnn";
         bool enable_model_cache = false;
         bool enable_fast_runtime_mode = true;
-        // Re-validate Metal 2.0 program args on the cache-hit fast path (Update{Tensor,ProgramRun}Args).
-        // The cache-miss build path always validates. Off by default; CI turns it on.
+        // Re-validate Metal 2.0 program args on the cache-hit fast path (Program::update_tensor_args /
+        // Program::update_program_run_args). The cache-miss build path always validates.
+        // On by default in Debug builds and in CI; off by default in Release / RelWithDebInfo builds.
+#ifndef NDEBUG
+        bool validate_program_args = true;
+#else
         bool validate_program_args = false;
+#endif
         bool throw_exception_on_fallback = false;
         bool enable_logging = false;
         bool enable_graph_report = false;
