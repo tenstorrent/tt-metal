@@ -17,6 +17,7 @@ from helpers.llk_params import (
 )
 from helpers.param_config import (
     BlocksCalculationAlgorithm,
+    generate_perf_input_dimensions,
     get_num_blocks_and_num_tiles_in_block,
     input_output_formats,
     parametrize,
@@ -53,6 +54,7 @@ from helpers.tile_constants import (
     get_tile_params,
     is_mx_unsupported_tile_dims,
 )
+from helpers.tile_shape import construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 
 UNARY_BROADCAST_INPUT_TILES = 16
@@ -71,9 +73,24 @@ def unary_broadcast_tile_dimensions(formats, unpack_to_dest, broadcast_type):
     ]
 
 
-def unary_broadcast_input_dimensions(tile_dimensions):
+def perf_unary_broadcast_input_dimensions(dest_acc, dest_sync, tile_dimensions):
+    """The tall Dest-full matrix, as in Blackhole's perf_bcast.py, so both measure the same tile count."""
+    return generate_perf_input_dimensions(
+        dest_acc, dest_sync, construct_tile_shape(tuple(tile_dimensions))
+    )[:1]
+
+
+def unary_broadcast_input_dimensions(dest_acc, dest_sync, tile_dimensions):
+    """A 16-tile matrix that spans several Dest blocks, plus the perf geometry, so the shared
+    kernel is golden-checked at the shape perf_unary_broadcast_quasar.py measures."""
     tile_rows, tile_cols = tile_dimensions
-    return [[UNARY_BROADCAST_INPUT_TILES * tile_rows, tile_cols]]
+    dimensions = [[UNARY_BROADCAST_INPUT_TILES * tile_rows, tile_cols]]
+    for perf_dimensions in perf_unary_broadcast_input_dimensions(
+        dest_acc, dest_sync, tile_dimensions
+    ):
+        if perf_dimensions not in dimensions:
+            dimensions.append(perf_dimensions)
+    return dimensions
 
 
 _FLOAT32_WIDE_RANGE = 10_000.0
