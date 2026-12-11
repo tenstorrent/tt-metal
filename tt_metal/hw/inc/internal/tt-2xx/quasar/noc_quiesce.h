@@ -11,12 +11,8 @@
 #include "internal/tt-2xx/quasar/noc_nonblocking_api.h"
 #include "internal/tt-2xx/quasar/overlay/rocc_instructions.hpp"
 
-constexpr uint32_t NOC_QUIESCE_USER_TRID_MAX = 7U;
 constexpr uint32_t NOC_QUIESCE_HW_TRID_MAX = 31U;
 
-#ifdef USER_TXN_ID_MAX
-static_assert(NOC_QUIESCE_USER_TRID_MAX == USER_TXN_ID_MAX);
-#endif
 #ifdef HW_TXN_ID_MAX
 static_assert(NOC_QUIESCE_HW_TRID_MAX == HW_TXN_ID_MAX);
 #endif

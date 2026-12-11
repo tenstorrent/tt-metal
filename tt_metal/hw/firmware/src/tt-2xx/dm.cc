@@ -702,7 +702,6 @@ extern "C" uint32_t _start1() {
         }
         WAYPOINT("D1");
         DEVICE_PRINT_KERNEL_FINISHED();
-        noc_drain_trid_range(0U, NOC_QUIESCE_USER_TRID_MAX);
 
         *((volatile uint8_t*)&(subordinate_sync->dm1) + hartid - 1) = RUN_SYNC_MSG_DONE;
     }

@@ -53,7 +53,8 @@ void kernel_main() {
         noc_async_write_one_packet_with_trid(local_slot, dst_noc_addr, L1_ALIGNMENT, trid);
     }
 
-    // Deliberately omit a kernel-side NOC barrier here: firmware's subordinate user-TRID drain
-    // (noc_drain_trid_range(0, 7)) and DM0's quiesce_and_park_worker_tile() must drain TRIDs 1..7.
+    // Deliberately omit a kernel-side NOC barrier here: DM0's quiesce_and_park_worker_tile()
+    // broadcasts RUN_SYNC_MSG_PARK so each subordinate DM runs noc_quiesce_hart_barrier() and
+    // drains TRIDs 1..7 before QUIESCE_STATUS_QUIESCED is published.
     noc_async_write_set_trid(0U);
 }
