@@ -120,11 +120,6 @@ ENV_BLOCKLIST = frozenset(
     }
 )
 
-# --- MPI ---------------------------------------------------------------------------------------------------------------
-# fixed: ULFM's heartbeat detector under --on-peer-exit notify: a wait on a dead peer fails within about a second.
-ULFM_DETECTOR_MCA_ARGS = ("--mca", "mpi_ft_detector", "true", "--mca", "mpi_ft_detector_period", "0.2")
-ULFM_DETECTOR_MCA_ARGS += ("--mca", "mpi_ft_detector_timeout", "1")
-
 # --- what tt-run prints and reads ------------------------------------------------------------------------------------
 PRETTY_PRINT_THRESHOLD = 10  # Minimum args to trigger multi-line formatting
 
@@ -165,8 +160,6 @@ PHASE1_CACHE_ID_HEX_LEN = 16
 
 GENERATE_RANK_BINDINGS_EXECUTABLE = "generate_rank_bindings"
 
-ON_PEER_EXIT = "stop"  # tt-run --on-peer-exit, passed to every rank's tt-run-rank
-
 
 def rank_wrapper_prefix(wrapper: Optional[str]) -> List[str]:
     """``tt-run-rank <options> --`` for a rank's command, or [] without the wrapper. Its stop grace is below tt-run's, so a
@@ -174,8 +167,7 @@ def rank_wrapper_prefix(wrapper: Optional[str]) -> List[str]:
     if wrapper is None:
         return []
     grace = stop_grace_s()
-    notify = ["--on-peer-exit", "notify"] if ON_PEER_EXIT == "notify" else []
-    return [wrapper, "--stop-grace", f"{max(grace - 2.0, grace / 2):g}", *notify, "--"]
+    return [wrapper, "--stop-grace", f"{max(grace - 2.0, grace / 2):g}", "--"]
 
 
 def _hangup_outside_a_job(signum, frame) -> None:
@@ -2215,8 +2207,7 @@ def normalize_rankfile_mpi_args(
 
 
 def peer_failure_mca_args(mpi_args: Optional[List[str]], rank_wrapper: Optional[str]) -> List[str]:
-    """--mca mpi_ft_enable 1 when ranks run in the wrapper (unless set): a peer's lost socket is then an
-    error the survivor sees, not an abort before the stop reaches it."""
+    """Enable ULFM for wrapped ob1 ranks so a survivor can use MPI after a peer dies."""
     args = mpi_args or []
     if (
         rank_wrapper is None
@@ -2226,18 +2217,11 @@ def peer_failure_mca_args(mpi_args: Optional[List[str]], rank_wrapper: Optional[
             for i, a in enumerate(args)
         )
     ):
-        if ON_PEER_EXIT == "notify":
-            log_once(
-                logger.warning,
-                f"{TT_RUN_PREFIX} --on-peer-exit notify needs tt-run-rank and the ob1 pml: without them a failed rank "
-                "ends the whole job",
-            )
         return []
-    out = [] if has_mca_param(args, "mpi_ft_enable") else ["--mca", "mpi_ft_enable", "1"]
-    if ON_PEER_EXIT == "notify" and not has_mca_param(args, "mpi_ft_detector"):
-        # A failed rank's exit is held by its wrapper, so MPI learns of the death only from ULFM's heartbeat.
-        out += [*ULFM_DETECTOR_MCA_ARGS]
-    return out
+
+    # A short heartbeat can mistake a paused or busy rank for a dead one. Leave
+    # detector settings to Open MPI and the workload's explicit MPI arguments.
+    return [] if has_mca_param(args, "mpi_ft_enable") else ["--mca", "mpi_ft_enable", "1"]
 
 
 def build_mpi_command(
@@ -3381,13 +3365,6 @@ def run_flow(flow: Callable[[], None], transport: Transport) -> None:
     help="Seconds from launch for all ranks to start their programs. On expiry tt-run stops the job and exits 242. "
     "0 disables the startup deadline.",
 )
-@click.option(
-    "--on-peer-exit",
-    type=click.Choice(["stop", "notify"]),
-    default="stop",
-    help="What the other ranks get when a rank fails. stop (default): SIGTERM, the job stops. notify: SIGUSR1 and a "
-    "line on TT_RUN_RANK_EVENTS_FD naming the rank; the job goes on (and MPI's heartbeat detector is turned on).",
-)
 # TODO(https://github.com/tenstorrent/tt-metal/pull/64546): a per-collective timeout in the rank side, so a barrier a
 # peer never joins fails on its own instead of hanging until --job-timeout or a person.
 @click.option(
@@ -3431,7 +3408,6 @@ def main(
     stop_grace: float,
     job_timeout: Optional[float],
     launch_timeout: float,
-    on_peer_exit: str,
 ) -> None:
     """tt-run - MPI process launcher for TT-Metal and TTNN distributed applications
 
@@ -3465,8 +3441,6 @@ def main(
     # only while a launcher runs, so a new-mode run is not ended between Phase 1 and Phase 2. A handler, not SIG_IGN,
     # so the processes tt-run starts do not inherit an ignored SIGHUP.
     signal.signal(signal.SIGHUP, _hangup_outside_a_job)
-    global ON_PEER_EXIT
-    ON_PEER_EXIT = on_peer_exit
     if not math.isfinite(launch_timeout):
         raise click.BadParameter("must be a finite number of seconds", param_hint="--launch-timeout")
     if not math.isfinite(stop_grace):
@@ -3474,7 +3448,7 @@ def main(
     if job_timeout is not None and not math.isfinite(job_timeout):
         raise click.BadParameter("must be a finite number of seconds", param_hint="--job-timeout")
 
-    chosen = TcpTransport() if bare else Transport.resolve(transport, roce_home, mpi_args, on_peer_exit=on_peer_exit)
+    chosen = TcpTransport() if bare else Transport.resolve(transport, roce_home, mpi_args)
 
     if rank_binding is not None and rank_bindings_mapping is not None:
         raise click.ClickException("Specify at most one of --rank-binding and --rank-bindings-mapping (not both).")

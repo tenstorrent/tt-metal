@@ -1508,6 +1508,52 @@ class TestJobOwnership:
     """tt-run owns the job (teardown plan P5, P6, P7, P19): the wall clock on the mpirun line when asked for, signals
     forwarded to the launcher, leftovers ended and reported."""
 
+    @pytest.mark.parametrize("crash, expected", [(False, 0), (True, 137)], ids=["clean_exit", "sigkill"])
+    def test_wrapper_reaps_orphaned_worker(self, wrapper, tmp_path, crash, expected):
+        import subprocess
+
+        pid_file = tmp_path / "worker.pid"
+        term_file = tmp_path / "received-term"
+        worker = """
+import os, signal, sys, time
+from pathlib import Path
+
+def finish(*_):
+    Path(sys.argv[2]).touch()
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN if sys.argv[3] == "crash" else finish)
+Path(sys.argv[1]).write_text(str(os.getpid()))
+time.sleep(20)
+"""
+        workload = """
+import os, signal, subprocess, sys, time
+from pathlib import Path
+
+subprocess.Popen([sys.executable, "-c", *sys.argv[1:]], start_new_session=True)
+while not Path(sys.argv[2]).exists():
+    time.sleep(0.02)
+if sys.argv[4] == "crash":
+    os.kill(os.getpid(), signal.SIGKILL)
+"""
+        result = subprocess.run(
+            [
+                wrapper,
+                "--",
+                sys.executable,
+                "-c",
+                workload,
+                worker,
+                str(pid_file),
+                str(term_file),
+                "crash" if crash else "exit",
+            ],
+            timeout=12,
+        )
+        assert result.returncode == expected
+        assert not Path(f"/proc/{int(pid_file.read_text())}").exists()
+        assert term_file.exists() == (not crash)
+
     def test_ttrun_adds_no_timeout_or_signal_forwarding_of_its_own(self, sample_rank_binding_yaml, tmp_path):
         from ttnn.distributed.ttrun import (
             build_generate_rank_bindings_mpi_cmd,
@@ -2011,6 +2057,17 @@ class TestJobOwnership:
         text, rc = self._logged_rc(lambda: run_launcher(["timeout", "20", "bash", "-c", script], cwd=Path.cwd()))
         assert rc == 137, f"the launcher blocked on a stderr nobody drained (124) or the code was lost: {rc}"
         assert "origin=rank 1 on h1" in text, text[-2000:]
+
+    def test_run_launcher_preserves_failed_rank_when_survivor_requests_stop(self):
+        from ttnn.distributed.ttrun import run_launcher
+
+        script = (
+            "echo '[rank 1] exited with code 3 (on host, pid 10); the job goes on (exit 3)' >&2; "
+            """echo '[tt-run-rank] report {"code":503,"rank":2,"host":"host"}' >&2; exit 143"""
+        )
+        text, rc = self._logged_rc(lambda: run_launcher(["bash", "-c", script], cwd=Path.cwd()))
+        assert rc == 3 and "origin=rank 1 on host" in text
+        assert "the other ranks were sent SIGTERM" in text
 
     @pytest.mark.parametrize("sig", ["SIGUSR1", "SIGUSR2", "SIGALRM", "SIGQUIT", "SIGWINCH", "SIGCONT", "SIGTSTP"])
     def test_run_launcher_passes_other_signals_on_to_the_ranks(self, sig, tmp_path, monkeypatch):
@@ -2639,17 +2696,16 @@ class TestJobOwnership:
         assert "did not exit within its stop grace of 1 s: forced (SIGKILL)" in err and "tt-smi -r" in err, err
         assert p.returncode == 137, err
 
-    def test_the_wrapper_gets_a_grace_below_tt_runs_and_the_notify_mode(self, monkeypatch):
+    def test_rank_wrapper_grace_and_peer_failure_detection(self, monkeypatch):
         from ttnn.distributed import ttrun as m
 
         monkeypatch.setenv("TT_RUN_STOP_GRACE_S", "5")
-        monkeypatch.setattr(m, "ON_PEER_EXIT", "notify")
-        assert m.rank_wrapper_prefix("w") == ["w", "--stop-grace", "3", "--on-peer-exit", "notify", "--"]
+        assert m.rank_wrapper_prefix("w") == ["w", "--stop-grace", "3", "--"]
         assert m.rank_wrapper_prefix(None) == []
-        args = m.peer_failure_mca_args([], "w")
-        assert m.has_mca_param(args, "mpi_ft_enable") and m.has_mca_param(args, "mpi_ft_detector"), args
-        monkeypatch.setattr(m, "ON_PEER_EXIT", "stop")
-        assert not m.has_mca_param(m.peer_failure_mca_args([], "w"), "mpi_ft_detector")
+        assert m.peer_failure_mca_args([], "w") == ["--mca", "mpi_ft_enable", "1"]
+        assert m.peer_failure_mca_args(["--mca", "mpi_ft_enable", "0"], "w") == []
+        assert m.peer_failure_mca_args([], None) == []
+        assert m.peer_failure_mca_args(["--mca", "pml", "ucx"], "w") == []
 
     def test_phase1_ranks_run_in_the_wrapper_like_phase2(self, tmp_path, monkeypatch):
         from ttnn.distributed import ttrun as m
@@ -3320,12 +3376,13 @@ class TestRoceTransport:
         assert t == m.TcpTransport()
         assert "WHOLE job runs over TCP" in warned and why in warned, warned
 
-    def test_roce_puts_the_ucx_pml_on_the_line_and_ucx_tls_in_each_rank(self, monkeypatch):
+    @pytest.mark.parametrize("choice", ["auto", "roce"])
+    def test_roce_puts_the_ucx_pml_on_the_line_and_ucx_tls_in_each_rank(self, monkeypatch, choice):
         from ttnn.distributed import ttrun as m
 
         a, b = self._rdma(m)
         with a, b:
-            t = m.Transport.resolve("auto")
+            t = m.Transport.resolve(choice)
         assert t == m.RoceTransport()
         monkeypatch.setattr(transports, "active", t)
         assert m.default_multihost_mpi_args("eth0", []) == ["--mca", "pml", "ucx"]  # no BTL, no TCP interface
@@ -3397,15 +3454,6 @@ class TestRoceTransport:
         assert detect() == "mlx5_0:1 (Ethernet)"
         (sys_ / "mlx5_0" / "ports" / "1" / "state").write_text("1: DOWN\n")
         assert detect() is None
-
-    def test_notify_mode_keeps_the_job_on_tcp(self):
-        from ttnn.distributed import ttrun as m
-
-        a, b = self._rdma(m)
-        with a, b:
-            assert m.Transport.resolve("auto", on_peer_exit="notify") == m.TcpTransport()
-            t, warned = self._warned(lambda: m.Transport.resolve("roce", on_peer_exit="notify"))
-        assert t == m.TcpTransport() and "on-peer-exit notify" in warned, warned
 
     @pytest.mark.parametrize("choice", ["auto", "roce"])
     @pytest.mark.parametrize("mca", [["--mca", "pml", "ucx"], ["--mca", "btl", "self,tcp"]], ids=["pml", "btl"])

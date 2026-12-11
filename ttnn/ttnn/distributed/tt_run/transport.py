@@ -50,12 +50,10 @@ class Transport:
         choice: str,
         roce_home: Optional[Path] = None,
         mpi_args: Optional[List[str]] = None,
-        *,
-        on_peer_exit: str = "stop",
     ) -> "Transport":
         """--transport auto|roce|tcp: RoCE when it can run, else TCP, never an error. auto checks this host's RDMA port
         and says at INFO when it takes TCP; an explicit roce leaves the hosts to their ranks' checks (run_flow) and
-        warns when the job cannot run it (ULFM, notify, no UCX PML)."""
+        warns when the job cannot run it (ULFM or no UCX PML)."""
         if choice == "tcp":
             logger.info(f"{TT_RUN_PREFIX} MPI transport: tcp (--transport tcp)")
             return TcpTransport()
@@ -66,7 +64,7 @@ class Transport:
             )
             return TcpTransport()
         roce = RoceTransport(roce_home)
-        problems = roce.problems(mpi_args, this_host=choice == "auto", on_peer_exit=on_peer_exit)
+        problems = roce.problems(mpi_args, this_host=choice == "auto")
         if problems and choice == "roce":
             RoceTransport.warn_fallback("; ".join(problems))
             return TcpTransport()
@@ -224,9 +222,7 @@ class RoceTransport(Transport):
                 value = mpi_args[i + 2]
         return value is not None and value.strip().lower() not in ("0", "false", "no", "off")
 
-    def problems(
-        self, mpi_args: Optional[List[str]] = None, this_host: bool = True, *, on_peer_exit: str = "stop"
-    ) -> List[str]:
+    def problems(self, mpi_args: Optional[List[str]] = None, this_host: bool = True) -> List[str]:
         """Why the job cannot run it (none when it can). this_host: also this host's RDMA port and the launcher's UCX
         PML; an explicit --transport roce leaves both to every rank's own check (the ranks' Open MPI is what counts:
         on SC4 the launcher runs its own)."""
@@ -235,8 +231,6 @@ class RoceTransport(Transport):
             problems.append("no ACTIVE RDMA port with a verbs device (/dev/infiniband) on this host")
         if self.ulfm_requested(mpi_args or []):
             problems.append("ULFM (--with-ft or mpi_ft_enable) does not run over the UCX PML")
-        if on_peer_exit == "notify":
-            problems.append("--on-peer-exit notify needs ULFM's failure detector, which does not run over the UCX PML")
         if this_host and not problems:  # explicit roce: the ranks check their own Open MPI (E103)
             launcher = self.launcher() or prrte.default_mpi_launcher()
             if not self.has_ucx_pml(launcher):

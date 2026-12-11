@@ -250,11 +250,12 @@ line, so an `OMPI_MCA_pml` or `OMPI_MCA_btl` in the environment cannot change it
 
 `auto` takes RoCE when this host has an ACTIVE RDMA port with its verbs device (`/dev/infiniband`) and the launcher's
 Open MPI has the UCX PML; `roce` leaves both to every rank, which checks the Open MPI it loads (on SC4 the launcher's
-differs). Both need no ULFM or `--on-peer-exit notify`, else the job runs over TCP with a WARNING. Each rank's tt-run-rank checks its own host before its program runs and compares every rank's result
+differs). The wrapper can notify workloads about peer exits over PMIx on either transport. Each rank's tt-run-rank
+checks its own host before its program runs and compares every rank's result
 (`README_tt_run_rank.md`); a host without RDMA or UCX reports code 1xx (RoCE), no program starts, and tt-run, reading the
 reports from its guard, warns naming the host and runs the whole job again over TCP, since RoCE and TCP ranks cannot
-share a job. Under RoCE tt-run does not add `--mca mpi_ft_enable 1` (ULFM crashes the UCX
-PML), and `--mpi-args "--with-ft ulfm"` keeps `auto` on TCP. The UCX PML comes from the installed Open MPI when it was
+share a job. Communicator recovery requires ob1. An explicit ULFM request selects TCP, and tt-run omits
+`--mca mpi_ft_enable 1` for RoCE because ULFM crashes the UCX PML. The UCX PML comes from the installed Open MPI when it was
 built with UCX (`dockerfile/scripts/install-openmpi.sh`), or from a separate install: `--roce-home <dir>` (or
 `TT_RUN_ROCE_HOME`), a directory holding `ompi-ucx/` and `ucx/`, whose `mpirun` launches the job and whose libraries
 come first for every rank. `--bare` adds none of this.
@@ -278,10 +279,15 @@ Run `tt-run --help` for the full list.
 
 ## Without tt-run
 
-Every rank tt-run starts runs in `tt-run-rank`, which makes a failed rank stop the job gracefully. A plain mpirun gets
-the same with `mpirun --mca mpi_ft_enable 1 ... tt-run-rank -- <cmd>`; Ctrl-C at mpirun stays prterun's kill. See
+tt-run starts each rank under `tt-run-rank`. When a rank fails, a surviving workload with a SIGUSR1 handler
+receives the peer's exit details. A wrapper that cannot notify its workload requests job-wide STOP. A workload
+can also request STOP during recovery. Ctrl-C or SIGTERM at tt-run always starts graceful shutdown.
+
+A plain mpirun can launch the same wrapper with `mpirun --mca mpi_ft_enable 1 ... tt-run-rank -- <cmd>`.
+Ctrl-C at mpirun uses PRRTE's shutdown behavior. For the peer-event protocol and ULFM parameters see
 [tools/scaleout/README_tt_run_rank.md](../../../tools/scaleout/README_tt_run_rank.md).
 
 ## Launcher Selection and Exit Codes
 
-tt-run looks for `mpirun-ulfm` on `PATH` to find the ULFM-capable Open MPI installation that tt-metal links against, but it launches with that installation's plain `mpirun` (the sibling of the resolved `mpirun-ulfm`). Older Docker images shipped `mpirun-ulfm` as a wrapper that injects `--with-ft ulfm`; under that mode a rank killed by a signal is treated as recoverable and `mpirun` can exit 0 even though ranks crashed. Bypassing the wrapper makes any rank that exits non-zero or dies from a signal abort the whole job, so tt-run exits non-zero. Programs that recover from rank failures themselves can opt in with `--mpi-args "--with-ft ulfm"`.
+tt-run looks for `mpirun-ulfm` on `PATH` to find the ULFM-capable Open MPI installation that tt-metal links against, but it launches with that installation's plain `mpirun` (the sibling of the resolved `mpirun-ulfm`). Some installations provide `mpirun-ulfm` as a script that injects `--with-ft ulfm`. With wrapped ob1 ranks,
+tt-run passes `--mca mpi_ft_enable 1` unless already specified. Detector tuning remains an explicit MPI argument. The wrapper reports the original failing workload's exit code even if survivors recover.
