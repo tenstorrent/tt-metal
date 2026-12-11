@@ -32,19 +32,23 @@ inline void assert_and_hang(uint32_t line_num, debug_assert_type_t assert_type) 
     debug_assert_msg_t tt_l1_ptr* v = GET_MAILBOX_ADDRESS_DEV(watcher.assert_status);
 #if defined(ARCH_QUASAR)
     // TODO: Remove this check once mailbox is accessed via cached memory (see dm.cc UNCACHED_MEM_MAILBOX_BASE)
-    uintptr_t addr = reinterpret_cast<uintptr_t>(v);
-    if (addr >= MEM_L1_UNCACHED_BASE) {
-        addr -= MEM_L1_UNCACHED_BASE;
+    // The record's address in L1 without the uncached alias, which the NoC cannot take.
+    uintptr_t l1_addr = reinterpret_cast<uintptr_t>(v);
+    if (l1_addr >= MEM_L1_UNCACHED_BASE) {
+        l1_addr -= MEM_L1_UNCACHED_BASE;
     }
 #if defined(COMPILE_FOR_DM) && !defined(NOC_API_V1)
-    v = reinterpret_cast<debug_assert_msg_t*>(addr + MEM_L1_UNCACHED_BASE);
-    const bool claimed = watcher_assert_claim_at_l1(static_cast<uint32_t>(addr + offsetof(debug_assert_msg_t, claim)));
+    // Written through the uncached alias, so the record reaches L1 without a flush.
+    v = reinterpret_cast<debug_assert_msg_t*>(l1_addr + MEM_L1_UNCACHED_BASE);
+    const bool claimed =
+        watcher_assert_claim_at_l1(static_cast<uint32_t>(l1_addr + offsetof(debug_assert_msg_t, claim)));
     if (claimed) {
-        v->claim = 0xDEADBEEF;
+        // The CAS wrote 1; the host checks for DEBUG_ASSERT_CLAIMED.
+        v->claim = DEBUG_ASSERT_CLAIMED;
     }
 #else
-    v = reinterpret_cast<debug_assert_msg_t*>(addr);
-    const bool claimed = __atomic_exchange_n(&v->claim, 0xDEADBEEF, __ATOMIC_ACQ_REL) == 0;
+    v = reinterpret_cast<debug_assert_msg_t*>(l1_addr);
+    const bool claimed = __atomic_exchange_n(&v->claim, DEBUG_ASSERT_CLAIMED, __ATOMIC_ACQ_REL) == 0;
 #endif
     if (claimed)
 #else

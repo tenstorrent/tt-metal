@@ -37,6 +37,8 @@ void kernel_main() {
     uint32_t both = 0, none = 0;
     for (uint32_t i = 1; i <= iterations; i++) {
         s[claim_idx] = 0;
+        // Reading the word back makes the store land before the TRISC's claim or the NoC CAS reads it.
+        (void)s[claim_idx];
         asm volatile("fence" ::: "memory");
         s[go_idx] = i;
         spin((i & 1) ? (i >> 1) % 32 : 0);
@@ -57,7 +59,7 @@ void kernel_main() {
             invalidate_l1_cache();
         }
         spin((i & 1) ? 0 : (i >> 1) % 32);
-        s[trisc_won_idx] = __atomic_exchange_n(&s[claim_idx], 0xDEADBEEF, __ATOMIC_ACQ_REL) == 0;
+        s[trisc_won_idx] = __atomic_exchange_n(&s[claim_idx], DEBUG_ASSERT_CLAIMED, __ATOMIC_ACQ_REL) == 0;
         asm volatile("fence" ::: "memory");
         s[done_idx] = i;
     }
