@@ -33,7 +33,7 @@ std::size_t completion_group_size(const ReceiverChannel& channel) {
     return 4;
 }
 
-Assignment assign_transaction_ids(const std::vector<ReceiverChannel>& channels) {
+Assignment assign_transaction_ids(const std::vector<ReceiverChannel>& channels, std::size_t max_trids) {
     Assignment result;
     std::size_t total = 0;
     for (const ReceiverChannel& in : channels) {
@@ -45,7 +45,7 @@ Assignment assign_transaction_ids(const std::vector<ReceiverChannel>& channels) 
         result.channels.push_back(c);
     }
     // Rule 3: shrink the largest count until they fit (20 -> 16, 16 -> 8).
-    while (total > noc_transaction_ids) {
+    while (total > max_trids) {
         ChannelIds* largest = nullptr;
         for (ChannelIds& c : result.channels) {
             if (c.num_ids > 1 && (largest == nullptr || c.num_ids > largest->num_ids)) {
@@ -56,7 +56,7 @@ Assignment assign_transaction_ids(const std::vector<ReceiverChannel>& channels) 
             result.error = fmt::format(
                 "{} receiver channels need more than {} transaction IDs at one each",
                 channels.size(),
-                noc_transaction_ids);
+                max_trids);
             return result;
         }
         const std::size_t next = trid_detail::is_power_of_2(largest->num_ids)

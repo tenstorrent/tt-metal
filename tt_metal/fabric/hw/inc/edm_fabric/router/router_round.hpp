@@ -100,16 +100,20 @@ FORCE_INLINE void with_other_erisc_parked(F&& f) {
 // Non-master: park while the master switches. After the ack, wait for the register to leave COMPLETE_ACK, not for
 // NORMAL_EXECUTION: the master may already have moved on to its next RETRAIN_INTENT (a PAUSE right after a switch),
 // which the next round's check then acknowledges.
+FORCE_INLINE void complete_context_switch_park() {
+    set_context_switch_state(ContextSwitchState::INTENT_ACK);
+    wait_for_context_switch_state(ContextSwitchState::RETRAIN_COMPLETE);
+    set_context_switch_state(ContextSwitchState::COMPLETE_ACK);
+    while (context_switch_state() == static_cast<uint32_t>(ContextSwitchState::COMPLETE_ACK)) {
+        if (!keep_running()) {
+            return;
+        }
+    }
+}
+
 FORCE_INLINE void follow_context_switch() {
     if (context_switch_state() == static_cast<uint32_t>(ContextSwitchState::RETRAIN_INTENT)) {
-        set_context_switch_state(ContextSwitchState::INTENT_ACK);
-        wait_for_context_switch_state(ContextSwitchState::RETRAIN_COMPLETE);
-        set_context_switch_state(ContextSwitchState::COMPLETE_ACK);
-        while (context_switch_state() == static_cast<uint32_t>(ContextSwitchState::COMPLETE_ACK)) {
-            if (!keep_running()) {
-                return;
-            }
-        }
+        complete_context_switch_park();
     }
 }
 
@@ -134,10 +138,9 @@ struct RoundCounters {
     uint32_t idle_rounds = 0;
 };
 
-// The heartbeat, the streaming profiler's clock sync, then the context switch: the master hands the core to the base
-// firmware every SWITCH_INTERVAL rounds, or under IDLE_CONTEXT_SWITCHING after that many without a send attempt; the
-// other ERISC follows. Returns whether the base firmware ran here (it may have used the command buffers).
-__attribute__((noinline)) bool end_round(RoundCounters& counters, bool send_attempted) {
+// Per-round heartbeat and streaming-profiler clock sync, shared by end_round() and receiver's drain-before-park round
+// epilogue.
+FORCE_INLINE void tick_round_bookkeeping(RoundCounters& counters) {
     if ((++counters.heartbeat & (HEARTBEAT_INTERVAL - 1)) == 0) {
         *reinterpret_cast<volatile uint32_t*>(heartbeat_addr) = HEARTBEAT_SIGNATURE | counters.heartbeat;
     }
@@ -147,6 +150,13 @@ __attribute__((noinline)) bool end_round(RoundCounters& counters, bool send_atte
     // on a TX queue of its own; it serves a round of stamped frames when one is due, checked every few rounds.
     link_sync::RouterHook::step(counters.heartbeat);
 #endif
+}
+
+// The heartbeat, the streaming profiler's clock sync, then the context switch: the master hands the core to the base
+// firmware every SWITCH_INTERVAL rounds, or under IDLE_CONTEXT_SWITCHING after that many without a send attempt; the
+// other ERISC follows. Returns whether the base firmware ran here (it may have used the command buffers).
+__attribute__((noinline)) bool end_round(RoundCounters& counters, bool send_attempted) {
+    tick_round_bookkeeping(counters);
     if constexpr (is_context_switch_master) {
         if (IDLE_CONTEXT_SWITCHING && send_attempted) {
             counters.idle_rounds = 0;

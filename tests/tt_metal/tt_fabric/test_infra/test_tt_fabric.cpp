@@ -9,6 +9,7 @@
 #include <map>
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <fstream>
 #include <random>
 #include <filesystem>
@@ -207,7 +208,11 @@ int main(int argc, char** argv) {
 
         const auto& topology = test_config.fabric_setup.topology;
         const auto& fabric_tensix_config = test_config.fabric_setup.fabric_tensix_config.value();
-        if (test_config.performance_test_mode != PerformanceTestMode::NONE || perf_bd::router_telemetry()) {
+        // TT_FABRIC_NO_BW_TELEMETRY=1 keeps the router's bandwidth telemetry off in benchmark and latency modes, so
+        // the measured router matches a production build (telemetry-derived golden checks are skipped).
+        const bool no_bw_telemetry = std::getenv("TT_FABRIC_NO_BW_TELEMETRY") != nullptr;
+        if ((test_config.performance_test_mode != PerformanceTestMode::NONE && !no_bw_telemetry) ||
+            perf_bd::router_telemetry()) {
             tt::tt_metal::MetalContext::instance().rtoptions().set_enable_fabric_bw_telemetry(true);
         }
 

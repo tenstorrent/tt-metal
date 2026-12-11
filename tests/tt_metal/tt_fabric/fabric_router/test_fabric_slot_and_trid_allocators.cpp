@@ -308,5 +308,34 @@ TEST(FabricTridAllocatorTest, MoreChannelsThanIdsIsAnError) {
     EXPECT_TRUE(trids::assign_transaction_ids(channels).error.has_value());
 }
 
+TEST(FabricTridAllocatorTest, ReducedBudgetReservesTopTridForAtomics) {
+    constexpr std::size_t budget = trids::noc_transaction_ids - 1;  // 15 IDs (0..14), TRID 15 reserved
+    // 16-slot FLA ring shrinks 16 -> 8 IDs (0..7)
+    {
+        const std::vector<trids::ReceiverChannel> ring = {{.slots = 16, .credit_each_slot = true}};
+        const trids::Assignment ids = trids::assign_transaction_ids(ring, budget);
+        expect_ids_hold(ring, ids);
+        EXPECT_EQ(ids.channels[0].start, 0u);
+        EXPECT_EQ(ids.channels[0].num_ids, 8u);
+        EXPECT_LE(ids.used_ids, budget);
+    }
+    // 3-VC torus (16 FLA + 16 + 8): 16+4+4=24 -> 8+4+4=16 -> 4+4+4=12 <= 15
+    {
+        const std::vector<trids::ReceiverChannel> torus = {
+            {.slots = 16, .credit_each_slot = true}, {.slots = 16}, {.slots = 8}};
+        const trids::Assignment ids = trids::assign_transaction_ids(torus, budget);
+        expect_ids_hold(torus, ids);
+        EXPECT_EQ(ids.channels[0].num_ids, 4u);
+        EXPECT_EQ(ids.channels[1].num_ids, 4u);
+        EXPECT_EQ(ids.channels[2].num_ids, 4u);
+        EXPECT_EQ(ids.used_ids, 12u);
+    }
+    // 16 channels exceed a 15-TRID budget
+    {
+        const std::vector<trids::ReceiverChannel> too_many(budget + 1, {.slots = 2});
+        EXPECT_TRUE(trids::assign_transaction_ids(too_many, budget).error.has_value());
+    }
+}
+
 }  // namespace
 }  // namespace tt::tt_fabric

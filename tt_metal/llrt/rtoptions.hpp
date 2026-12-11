@@ -425,6 +425,9 @@ class RunTimeOptions {
     bool fabric_inter_domain = false;
     std::set<uint32_t> fabric_inter_domain_down_planes;
 
+    // Non-blocking flushed atomic increments mode on Blackhole fabric routers (0=off, 1=Tier 1, 2=Tier 2A)
+    uint32_t fabric_nonblocking_atomic_flush_mode = 0;
+
     // Enable fabric telemetry
     bool enable_fabric_telemetry = false;
     FabricTelemetrySettings fabric_telemetry_settings;
@@ -1092,6 +1095,9 @@ public:
     void set_fabric_inter_domain_down_planes(std::set<uint32_t> planes) {
         fabric_inter_domain_down_planes = std::move(planes);
     }
+
+    uint32_t get_fabric_nonblocking_atomic_flush_mode() const { return fabric_nonblocking_atomic_flush_mode; }
+    void set_fabric_nonblocking_atomic_flush_mode(uint32_t mode) { fabric_nonblocking_atomic_flush_mode = mode; }
 
     // Reliability mode override accessor
     std::optional<tt::tt_fabric::FabricReliabilityMode> get_reliability_mode() const { return reliability_mode; }

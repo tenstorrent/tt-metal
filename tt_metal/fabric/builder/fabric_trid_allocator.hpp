@@ -50,6 +50,7 @@ struct Assignment {
 // Slots per completion group (rule 1).
 std::size_t completion_group_size(const ReceiverChannel& channel);
 
-Assignment assign_transaction_ids(const std::vector<ReceiverChannel>& channels);
+Assignment assign_transaction_ids(
+    const std::vector<ReceiverChannel>& channels, std::size_t max_trids = noc_transaction_ids);
 
 }  // namespace tt::tt_fabric::trid_allocator

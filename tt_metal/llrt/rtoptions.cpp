@@ -119,6 +119,7 @@ enum class EnvVarID {
     TT_METAL_FABRIC_GRAPH_BUILDER,                      // Build fabric routers from the fabric graph
     TT_METAL_FABRIC_INTER_DOMAIN,                       // Inter-domain routers on unused links leaving the domain
     TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES,           // Test: treat these perimeter planes' links as down
+    TT_METAL_FABRIC_NONBLOCKING_ATOMIC_FLUSH,           // Enable non-blocking flushed atomic increments on Blackhole (0/1/2)
     TT_METAL_FORCE_REINIT,                              // Force context reinitialization
     TT_METAL_DISABLE_FABRIC_TWO_ERISC,                  // Disable fabric 2-ERISC mode
     TT_METAL_LOG_KERNELS_COMPILE_COMMANDS,              // Log kernel compilation commands
@@ -1003,6 +1004,24 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
                     value);
                 this->fabric_inter_domain_down_planes.insert(index);
             }
+            break;
+        }
+
+        // TT_METAL_FABRIC_NONBLOCKING_ATOMIC_FLUSH
+        // Enable per-TRID non-blocking flushed atomic increments on Blackhole fabric routers.
+        // 0: off (blocking flush, default)
+        // 1: Tier 1 (per-VC isolation)
+        // 2: Tier 2A (Tier 1 + within-VC pass-through forward bypass)
+        // Usage: export TT_METAL_FABRIC_NONBLOCKING_ATOMIC_FLUSH=1
+        case EnvVarID::TT_METAL_FABRIC_NONBLOCKING_ATOMIC_FLUSH: {
+            uint32_t mode = 0;
+            const std::string_view sv(value);
+            const auto [end, error] = std::from_chars(sv.data(), sv.data() + sv.size(), mode);
+            TT_FATAL(
+                error == std::errc{} && end == sv.data() + sv.size() && mode <= 2,
+                "TT_METAL_FABRIC_NONBLOCKING_ATOMIC_FLUSH: expected 0, 1, or 2 (got '{}')",
+                value);
+            this->fabric_nonblocking_atomic_flush_mode = mode;
             break;
         }
 

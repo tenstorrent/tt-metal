@@ -29,7 +29,7 @@ struct SenderState {
 struct ReceiverState {
     receiver::ReceiverChannelStates states;
     receiver::Credits credits{0};
-    bool credit_frame_due = false;  // the credit counts changed since the last frame
+    receiver::PassFlags flags{};
 };
 
 FORCE_INLINE void sender_pass(SenderState& s, bool& send_yielded) {
@@ -39,7 +39,7 @@ FORCE_INLINE void sender_pass(SenderState& s, bool& send_yielded) {
 template <typename LoopCopy>
 FORCE_INLINE void receiver_pass(
     ReceiverState& r, LoopCopy& loop_copy, DownstreamConnections& downstreams, const ChipCoordinates& my_chip) {
-    receiver::pass(loop_copy, r.credit_frame_due, r.states, r.credits, downstreams, my_chip);
+    receiver::pass(loop_copy, r.flags, r.states, r.credits, downstreams, my_chip);
 }
 
 __attribute__((noinline)) void run(DownstreamConnections& downstreams) {
@@ -53,6 +53,7 @@ __attribute__((noinline)) void run(DownstreamConnections& downstreams) {
     // The receiver's loop-local progress: a copy carried through the loop.
     auto rx_loop_copy = r.states.loop_local_progress();
     local_write_init();
+    local_atomics_init();
 
     sender::SenderRound round;
     while (!terminating()) {
@@ -68,6 +69,9 @@ __attribute__((noinline)) void run(DownstreamConnections& downstreams) {
             }
             sender::after_round<true>(
                 round, s.states.loop_local_progress(), s.states, [] { return receiver::vc0_register_empty(); });
+        }
+        if constexpr (enable_nonblocking_atomic_flush) {
+            r.flags = receiver::drain_pending_atomics(r.flags);
         }
     }
 }

@@ -1551,6 +1551,17 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
     named_args["ACTUAL_VC1_SENDER_CHANNELS"] = static_cast<uint32_t>(actual_sender_channels_vc1);
     named_args["ACTUAL_VC2_SENDER_CHANNELS"] = static_cast<uint32_t>(actual_sender_channels_vc2);
 
+    // --- Non-blocking flushed atomics (Blackhole only; 0 = blocking default) ---
+    const uint32_t nonblocking_atomic_flush_mode =
+        config.arch == tt::ARCH::BLACKHOLE
+            ? fabric_context.get_rtoptions().get_fabric_nonblocking_atomic_flush_mode()
+            : 0u;
+    TT_FATAL(
+        nonblocking_atomic_flush_mode <= 1,
+        "TT_METAL_FABRIC_NONBLOCKING_ATOMIC_FLUSH={} is not supported (expected 0 or 1)",
+        nonblocking_atomic_flush_mode);
+    named_args["NONBLOCKING_ATOMIC_FLUSH_MODE"] = nonblocking_atomic_flush_mode;
+
     // --- Remote channel info (always emitted; 0 when inactive) ---
     named_args["SKIP_SRC_CH_ID_UPDATE"] = skip_src_ch_id_update ? 1 : 0;
     named_args["REMOTE_WORKER_SENDER_CHANNEL"] = remote_worker_sender_channel;
@@ -1836,7 +1847,14 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
             "receiver transaction IDs: {} receiver channels by VC, {} on the router",
             receivers.size(),
             num_receiver_channels);
-        const trids::Assignment ids = trids::assign_transaction_ids(receivers);
+        // Reserve TRID 15 exclusively for write_at_cmd_buf (atomics) on multi-VC routers so cross-VC atomics cannot
+        // contaminate VC0's TRID 0. Single-VC routers keep all 16 IDs so 16/32-slot FLA rings do not halve 16 -> 8;
+        // single-VC routers using < 16 IDs (e.g. 2D Mesh: 4 IDs) still leave TRID 15 free for the atomics buffer.
+        const std::size_t rx_trid_budget =
+            (nonblocking_atomic_flush_mode != 0 && num_receiver_channels > 1)
+                ? (trids::noc_transaction_ids - 1)
+                : trids::noc_transaction_ids;
+        const trids::Assignment ids = trids::assign_transaction_ids(receivers, rx_trid_budget);
         TT_FATAL(
             !ids.error.has_value(),
             "receiver transaction IDs at fabric node {}, Ethernet channel {}: {}",

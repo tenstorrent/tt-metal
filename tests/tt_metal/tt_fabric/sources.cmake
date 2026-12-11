@@ -50,6 +50,7 @@ set(UNIT_TESTS_FABRIC_SRC
     fabric_data_movement/test_host_rdma.cpp
     fabric_data_movement/test_fabric_traffic_generator_kernel.cpp
     fabric_data_movement/test_global_semaphore_fabric.cpp
+    fabric_data_movement/test_nonblocking_atomic_flush.cpp
     fabric_data_movement/test_metal2_fabric_connection.cpp
     fabric_data_movement/test_fabric_connection_rt_args.cpp
     fabric_router/test_physical_descriptor_builder.cpp

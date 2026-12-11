@@ -243,6 +243,71 @@ struct ReceiverChannelState {
     SlotSourcesOf<VC> sources{};
 };
 
+// Loop-carried per-pass state (one scalar, kept in a single register).
+// - When non-blocking flushed atomics are disabled: `bool` (credit frame due — identical to stock router).
+// - When enabled: `uint32_t` packing credit-frame-due (bit 0), per-channel pending atomics (bits 1..4 for VCs 0..2 and
+//   kReceiveRelayKey), and a bit-31 summary flag (set iff any bit in 1..4 is set, so `any_pending` is one `bltz`).
+using PassFlags = std::conditional_t<enable_nonblocking_atomic_flush, uint32_t, bool>;
+
+namespace pass_flags {
+constexpr uint32_t credit_due_bit = 1u;
+constexpr uint32_t any_pending_bit = 0x80000000u;
+constexpr uint32_t all_pending_bits = ((1u << (MAX_NUM_VCS + 1)) - 1u) << 1;  // bits 1..4
+
+template <size_t KEY>
+constexpr uint32_t pending_bit = 2u << KEY;
+
+FORCE_INLINE bool any_set(bool f) { return f; }
+FORCE_INLINE bool any_set(uint32_t f) { return f != 0; }
+
+FORCE_INLINE bool credit_due(bool f) { return f; }
+FORCE_INLINE bool credit_due(uint32_t f) { return (f & credit_due_bit) != 0; }
+
+FORCE_INLINE bool any_pending(bool) { return false; }
+FORCE_INLINE bool any_pending(uint32_t f) { return static_cast<int32_t>(f) < 0; }
+
+template <size_t KEY>
+FORCE_INLINE bool has_pending_bit(uint32_t f) {
+    return (f & pending_bit<KEY>) != 0;
+}
+
+template <size_t KEY>
+FORCE_INLINE bool channel_pending(bool) {
+    return false;
+}
+template <size_t KEY>
+FORCE_INLINE bool channel_pending(uint32_t f) {
+    if constexpr (runs_vc(1) || runs_vc(2) || runs_receive_relay) {
+        return has_pending_bit<KEY>(f);
+    } else {
+        return any_pending(f);
+    }
+}
+
+FORCE_INLINE void mark_credit_due(bool& f, bool due) { f |= due; }
+FORCE_INLINE void mark_credit_due(uint32_t& f, bool due) { f |= static_cast<uint32_t>(due); }
+
+FORCE_INLINE void clear_credit_due(bool& f) { f = false; }
+FORCE_INLINE void clear_credit_due(uint32_t& f) { f &= ~credit_due_bit; }
+
+template <size_t KEY>
+FORCE_INLINE void mark_pending(bool&) {}
+template <size_t KEY>
+FORCE_INLINE void mark_pending(uint32_t& f) {
+    f |= pending_bit<KEY> | any_pending_bit;
+}
+
+FORCE_INLINE uint32_t pending_keys(uint32_t f) { return (f & all_pending_bits) >> 1; }
+
+FORCE_INLINE void clear_pending_key(uint32_t& f, size_t key) { f &= ~(2u << key); }
+
+FORCE_INLINE void sync_any_pending_summary(uint32_t& f) {
+    if ((f & all_pending_bits) == 0) {
+        f &= ~any_pending_bit;
+    }
+}
+}  // namespace pass_flags
+
 // An owner's receive relay (scenario 4): a credit loop with the aux router on this chip, over the NoC. It carries on
 // across inter-domain connects and disconnects (the domain's links connect and disconnect together, and the aux
 // router's side of the loop carries on too), so its state lives here, not in the receiver loop's ReceiverChannelStates,
@@ -463,6 +528,7 @@ FORCE_INLINE bool handle(
     ReceiverChannelProgress& progress,
     SlotSourcesOf<VC>& sources,
     Connections& downstreams,
+    PassFlags& flags,
     uint32_t header_word,
     uint32_t route_word) {
     if constexpr (VC == 2 && is_inter_domain_rx_relay) {
@@ -524,18 +590,21 @@ FORCE_INLINE bool handle(
             if (route.delivers()) {
                 if constexpr (ReceiverChannel<VC>::delivers_through_relay) {
                     downstreams.relay.forward(progress.next_slot_addr, size, trid);
-                } else {
-                    deliver<ReceiverChannel<VC>::rx>(header, packet.payload_size_bytes, packet.noc_send_type, trid);
+                } else if (deliver<ReceiverChannel<VC>::rx, VC>(
+                               header, packet.payload_size_bytes, packet.noc_send_type, trid)) {
+                    pass_flags::mark_pending<VC>(flags);
                 }
             }
         }
     } else {
         note_received<VC>(packet.payload_size_bytes + sizeof(PACKET_HEADER_TYPE));
-        deliver<ReceiverChannel<VC>::rx>(
-            header,
-            packet.payload_size_bytes,
-            packet.noc_send_type,
-            ReceiverChannel<VC>::CompletionTrids::of_slot(progress.next_index));
+        if (deliver<ReceiverChannel<VC>::rx, VC>(
+                header,
+                packet.payload_size_bytes,
+                packet.noc_send_type,
+                ReceiverChannel<VC>::CompletionTrids::of_slot(progress.next_index))) {
+            pass_flags::mark_pending<VC>(flags);
+        }
     }
     retire<VC>(progress, sources, source_channel(packet.src_ch_id));
     return true;
@@ -548,6 +617,7 @@ FORCE_INLINE bool receive(
     ReceiverChannelProgress& progress,
     SlotSourcesOf<VC>& sources,
     Connections& downstreams,
+    PassFlags& flags,
     uint32_t arrived,
     const ChipCoordinates& my_chip) {
     router_invalidate_l1_cache<ENABLE_RISC_CPU_DATA_CACHE>();
@@ -568,7 +638,7 @@ FORCE_INLINE bool receive(
     if constexpr (ReceiverChannel<VC>::forwards && !(VC == 2 && is_inter_domain_rx_relay)) {
         route_word = ReceiverChannel<VC>::Routing::read(header, my_chip);
     }
-    return handle<VC>(progress, sources, downstreams, header_word, route_word);
+    return handle<VC>(progress, sources, downstreams, flags, header_word, route_word);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -730,19 +800,19 @@ FORCE_INLINE bool credit_completions(
 // ---------------------------------------------------------------------------------------------------------------------
 
 // VC's step: ack what arrived (first-level acks), at most one packet, then completions. `arrived_raw`: the channel's
-// register from the pass's reads. Sets `credit_frame_due` when the counts changed.
+// register from the pass's reads. Marks credit-due in `flags` when counts changed.
 template <size_t VC, typename Connections, typename CreditSender>
 FORCE_INLINE void step(
     ReceiverChannelProgress& progress,
     SlotSourcesOf<VC>& sources,
     Connections& downstreams,
     CreditSender& credits,
-    bool& credit_frame_due,
+    PassFlags& flags,
     uint32_t arrived_raw,
     const ChipCoordinates& my_chip) {
     const uint32_t arrived = arrived_raw & stream_count_mask;
     if constexpr (ReceiverChannel<VC>::first_level_ack) {
-        credit_frame_due |= accumulate_first_level_acks<VC>(progress, credits, arrived);
+        pass_flags::mark_credit_due(flags, accumulate_first_level_acks<VC>(progress, credits, arrived));
     }
     NamedProfiler<
         CodeProfilingTimerType::RECEIVER_CHANNEL_FORWARD,
@@ -751,9 +821,13 @@ FORCE_INLINE void step(
         timer;
     timer.set_should_dump(progress.packets_ready != 0);
     timer.open();
-    const bool handled_packet = receive<VC>(progress, sources, downstreams, arrived, my_chip);
+    const bool handled_packet =
+        !pass_flags::channel_pending<VC>(flags) && receive<VC>(progress, sources, downstreams, flags, arrived, my_chip);
     timer.close();
-    credit_frame_due |= credit_completions<VC>(progress, sources, handled_packet, credits);
+    const bool credited = credit_completions<VC>(progress, sources, handled_packet, credits);
+    if constexpr (VC != kReceiveRelayKey) {
+        pass_flags::mark_credit_due(flags, credited);
+    }
 }
 
 // VC's packets-received register, raw, for the pass's grouped reads; 0 where its channel does not run.
@@ -817,13 +891,81 @@ struct ReceiverChannelStates : Each<receiver_channel_keys, ReceiverChannelState>
     }
 };
 
+// Out-of-line helpers for non-blocking flushed atomics (instantiated only when enable_nonblocking_atomic_flush).
+// `flags` is passed by value (never by reference) so GCC keeps it in its loop-carried register, and `pending_atomics`
+// lives in .bss so ReceiverChannelStates is never address-taken.
+template <typename Flags, bool ENABLED = enable_nonblocking_atomic_flush>
+__attribute__((noinline, optimize("Os"))) Flags settle_pending_atomics(Flags flags) {
+    uint32_t f = static_cast<uint32_t>(flags);
+    constexpr bool multi_channel = runs_vc(1) || runs_vc(2) || runs_receive_relay;
+    // On single-VC routers with global write-ACK tracking, 1 global counter read is exact and sufficient (no other VC
+    // can delay it). On multi-VC routers, skip the extra global read and poll up to 4 per-channel TRIDs directly in
+    // one overlapped NIU read group (~1 MMIO read latency).
+    if constexpr (!multi_channel && can_use_global_write_ack_fast_path) {
+        if (ncrisc_noc_nonposted_writes_flushed(LOCAL_DELIVERY_NOC)) {
+            constexpr size_t key = ReceiverChannelStates::loop_local_vc;
+            auto& a = pending_atomics_table<ENABLED>().slots[key];
+            a.state = 0;
+            issue_local_atomic_inc(a.noc_addr, a.value);
+            pass_flags::clear_pending_key(f, key);
+        }
+    } else {
+        uint32_t pending = pass_flags::pending_keys(f);
+        while (pending != 0) {
+            const size_t key = lowest_bit(pending);
+            pending = without_lowest_bit(pending);
+            auto& a = pending_atomics_table<ENABLED>().slots[key];
+            uint32_t st = a.state;
+            if ((st & PENDING_NEEDS_CMD_BUF_SYNC) != 0) {
+                // Counters.md:43: observe and consume NOC_CMD_CTRL == 0 before trusting NIU_MST_REQS_OUTSTANDING_ID.
+                if (!noc_cmd_buf_ready(LOCAL_DELIVERY_NOC, CommandBuffers::local_writes)) {
+                    continue;
+                }
+                st &= ~PENDING_NEEDS_CMD_BUF_SYNC;
+            }
+            st = poll_up_to_4_trids(st);
+            a.state = st;
+            if (st == 0) {
+                issue_local_atomic_inc(a.noc_addr, a.value);
+                pass_flags::clear_pending_key(f, key);
+            }
+        }
+    }
+    pass_flags::sync_any_pending_summary(f);
+    return static_cast<Flags>(f);
+}
+
+template <typename Flags>
+__attribute__((noinline, optimize("Os"))) Flags drain_pending_atomics(Flags flags) {
+    while (pass_flags::any_pending(flags)) {
+        flags = settle_pending_atomics(flags);
+    }
+    return flags;
+}
+
+template <typename Flags>
+__attribute__((noinline)) Flags end_round_receiver(RoundCounters& counters, Flags flags) {
+    tick_round_bookkeeping(counters);
+    if constexpr (is_context_switch_master) {
+        if (!IDLE_CONTEXT_SWITCHING && counters.idle_rounds++ > SWITCH_INTERVAL) {
+            counters.idle_rounds = 0;
+            flags = drain_pending_atomics(flags);
+            with_other_erisc_parked([] { run_routing_without_noc_sync(); });
+        }
+    } else if (context_switch_state() == static_cast<uint32_t>(ContextSwitchState::RETRAIN_INTENT)) {
+        flags = drain_pending_atomics(flags);
+        complete_context_switch_park();
+    }
+    return flags;
+}
+
 template <size_t VC, typename LoopCopy, typename Connections>
 FORCE_INLINE void step_channel(
     LoopCopy& loop_copy,
     ReceiverChannelStates& states,
     Connections& downstreams,
     Credits& credits,
-    bool& credit_frame_due,
+    PassFlags& flags,
     uint32_t arrived_raw,
     const ChipCoordinates& my_chip) {
     if constexpr (runs_vc(VC)) {
@@ -832,7 +974,7 @@ FORCE_INLINE void step_channel(
             states.template get<VC>().sources,
             downstreams,
             credits,
-            credit_frame_due,
+            flags,
             arrived_raw,
             my_chip);
     }
@@ -844,36 +986,43 @@ static_assert(MAX_NUM_VCS == 3, "pass() steps the receiver channels of VCs 0, 1 
 template <typename LoopCopy, typename Connections>
 FORCE_INLINE void pass(
     LoopCopy& loop_copy,
-    bool& credit_frame_due,
+    PassFlags& flags,
     ReceiverChannelStates& states,
     Credits& credits,
     Connections& downstreams,
-    const ChipCoordinates& my_chip) {
+    const ChipCoordinates& my_chip,
+    bool poll_pending_atomics = true) {
     const std::array<uint32_t, MAX_NUM_VCS> arrived = {
         read_packets_received<0>(), read_packets_received<1>(), read_packets_received<2>()};
     uint32_t txq_status = 0;
     if constexpr (any_first_level_ack_channel) {
         txq_status = read_txq_status(receiver_txq_id);
     }
-    step_channel<0>(loop_copy, states, downstreams, credits, credit_frame_due, arrived[0], my_chip);
-    step_channel<1>(loop_copy, states, downstreams, credits, credit_frame_due, arrived[1], my_chip);
-    step_channel<2>(loop_copy, states, downstreams, credits, credit_frame_due, arrived[2], my_chip);
+    step_channel<0>(loop_copy, states, downstreams, credits, flags, arrived[0], my_chip);
+    step_channel<1>(loop_copy, states, downstreams, credits, flags, arrived[1], my_chip);
+    step_channel<2>(loop_copy, states, downstreams, credits, flags, arrived[2], my_chip);
     if constexpr (runs_receive_relay) {
         // scenario 4: the aux router's arrivals, landed and forwarded as VC2's; credited to the aux over the NoC
         ReceiveRelayCredits relay_credits;
-        bool no_frame = false;  // nothing of the receive relay goes in the credit frame
         auto& relay = receive_relay_state_of<LoopCopy>().channel;
         step<kReceiveRelayKey>(
             relay.progress,
             relay.sources,
             downstreams,
             relay_credits,
-            no_frame,
+            flags,
             read_stream_raw<ReceiverChannel<kReceiveRelayKey>::packets_received_stream>(),
             my_chip);
     }
-    if (credit_frame_due) {
-        credit_frame_due = !send_credit_frame(credits, txq_status);
+    if (pass_flags::any_set(flags)) {
+        if (pass_flags::credit_due(flags) && send_credit_frame(credits, txq_status)) {
+            pass_flags::clear_credit_due(flags);
+        }
+        if constexpr (enable_nonblocking_atomic_flush) {
+            if (pass_flags::any_pending(flags) && poll_pending_atomics) {
+                flags = settle_pending_atomics(flags);
+            }
+        }
     }
 }
 
@@ -991,8 +1140,9 @@ __attribute__((noinline)) void run(DownstreamConnections& downstreams) {
     ReceiverChannelStates states;
     auto loop_copy = states.loop_local_progress();  // the loop-local VC's progress (ReceiverChannelStates)
     local_write_init();
+    local_atomics_init();
     Credits credits(0);
-    bool credit_frame_due = false;  // the credit counts changed since the last frame
+    PassFlags flags{};
 
     RoundCounters round;
     while (next_round()) {
@@ -1000,13 +1150,24 @@ __attribute__((noinline)) void run(DownstreamConnections& downstreams) {
             telemetry::round_start</*SENDER=*/false>();
         }
         for (size_t n = 0; n < iterations_between_ctx_switch_and_teardown_checks; n++) {
-            pass(loop_copy, credit_frame_due, states, credits, downstreams, my_chip);
+            // Poll pending atomics every 2nd pass on multi-VC routers (halves MMIO overhead on active VCs during
+            // another VC's DRAM flush with zero non-flushing hot-loop cost).
+            constexpr bool rate_limit_poll =
+                enable_nonblocking_atomic_flush && (runs_vc(1) || runs_vc(2) || runs_receive_relay);
+            pass(loop_copy, flags, states, credits, downstreams, my_chip, !rate_limit_poll || (n & 1u) == 0);
         }
-        end_round(round, true);
+        if constexpr (!enable_nonblocking_atomic_flush) {
+            end_round(round, true);
+        } else {
+            flags = end_round_receiver(round, flags);
+        }
         if constexpr (telemetry::any_option) {
             telemetry::round_end</*SENDER=*/false, /*RECEIVER=*/true>(
                 [] { return false; }, [] { return vc0_register_empty(); });
         }
+    }
+    if constexpr (enable_nonblocking_atomic_flush) {
+        flags = drain_pending_atomics(flags);
     }
 }
 

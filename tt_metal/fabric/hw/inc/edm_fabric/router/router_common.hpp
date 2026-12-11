@@ -52,6 +52,10 @@ constexpr bool is_wormhole_arch =
     false;
 #endif
 
+// Non-blocking per-TRID flushed atomic increments (Blackhole only; 0 = blocking default, 1 = Tier 1, 2 = Tier 2A).
+constexpr uint32_t nonblocking_atomic_flush_mode = NAMED_CT_ARG_OR("NONBLOCKING_ATOMIC_FLUSH_MODE", 0);
+constexpr bool enable_nonblocking_atomic_flush = is_blackhole_arch && nonblocking_atomic_flush_mode != 0;
+
 constexpr bool is_2d = is_2d_fabric != 0;
 
 // VC1 (multi-mesh fabrics): VC1 sender channels, a VC1 receiver channel, and VC1's downstream connections in the
