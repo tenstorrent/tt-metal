@@ -38,6 +38,7 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/transpose_dest.h"
+#include "api/debug/kernel_profiler.hpp"
 
 namespace {
 
@@ -69,16 +70,19 @@ ALWI void prep_mul_init() {
 
 // in0 tiles (row tile s, column tile i0 + r) times K (row tile s, column tile j) into DST d + r, r < rt, summed
 // over the chunk's n row tiles. Both buffers hold the chunk row tile by row tile, NT tiles each.
+// ROW_MOP: each row tile's rt products run as one math MOP (bit-identical to one MOP per tile).
+constexpr bool ROW_MOP = get_compile_time_arg_val(1) != 0;
+
 template <MathFidelity fidelity>
 ALWI void mm_rows(uint32_t in0, uint32_t i0, uint32_t j, uint32_t d, uint32_t rt, uint32_t n) {
     UNPACK((llk_unpack_AB_matmul_init(in0, cb_k, 0, 1, rt, 1)));
-    MATH((llk_math_matmul_init<fidelity, MM_THROTTLE>(in0, cb_k, 0, 1, rt)));
+    MATH((llk_math_matmul_init<fidelity, MM_THROTTLE, ROW_MOP>(in0, cb_k, 0, 1, rt)));
     UNPACK(({
         for (uint32_t s = 0; s < n; ++s) {
             llk_unpack_AB_matmul(in0, cb_k, s * NT + i0, s * NT + j, 1, rt, 1);
         }
     }));
-    MATH((llk_math_matmul<fidelity, MM_THROTTLE>(d, 1, rt, n)));
+    MATH((llk_math_matmul<fidelity, MM_THROTTLE, ROW_MOP>(d, 1, rt, n)));
 }
 
 // Both split terms of A's column block j for rows i0 .. i0 + rt - 1.
@@ -104,9 +108,13 @@ ALWI void pack_out(uint32_t dst) {
 // Prep of one row tile (index s in the chunk): hi, (V beta) and lo, NT tiles each, all transposed.
 ALWI void prep_row(uint32_t s) {
     const uint32_t ks = s * NT;
-    cb_wait_front(cb_k, ks + NT);
-    cb_wait_front(cb_v, NT);
-    cb_wait_front(cb_bt, 1);
+    {
+        DeviceZoneScopedN("STATS-WAIT");
+        cb_wait_front(cb_k, ks + NT);
+        cb_wait_front(cb_v, NT);
+        cb_wait_front(cb_bt, 1);
+    }
+    DeviceZoneScopedN("STATS-PREP");
     prep_mul_init();
 
     tile_regs_acquire();
@@ -158,6 +166,7 @@ ALWI void prep_row(uint32_t s) {
 
 // The chunk's contribution to the 26 accumulators (overwriting them for the first chunk).
 ALWI void accumulate_chunk(uint32_t n, bool first) {
+    DeviceZoneScopedN("STATS-MM");
     cb_wait_front(cb_lo, n * NT);
     cb_wait_front(cb_vb, n * NT);
     pack_reconfig_data_format(cb_acc);
@@ -213,6 +222,7 @@ ALWI void accumulate_chunk(uint32_t n, bool first) {
 
 // A (symmetrised, row-major tiles) then B to the writer.
 ALWI void emit_unit() {
+    DeviceZoneScopedN("STATS-EMIT");
     cb_wait_front(cb_acc, ACC_TILES);
     pack_reconfig_data_format(cb_out);
     for (uint32_t i = 0; i < NT; ++i) {

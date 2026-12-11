@@ -417,6 +417,22 @@ class OpenVDNLinearBranch(Module):
             return kernels.frame_statistics(key, value, beta)
         return ops.frame_statistics(key, value, beta, config=self.config)
 
+    def statistics_from_rows(
+        self, key: ttnn.Tensor, value: ttnn.Tensor, beta_rows: ttnn.Tensor, row0: int, frame_stride: int
+    ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """`statistics` for this device's heads of the head split, beta given as token rows `[1, 1, R, H]` (all
+        heads; frame f from row `row0 + f frame_stride`, multiples of 32): the kernel reads its heads' columns in
+        place, without the `heads_column` re-layout and head partition."""
+        frames, per_frame = key.shape[0], key.shape[2]
+        if kernels.enabled("stats"):
+            split = (self.frame_split[0], key.shape[1])
+            return kernels.frame_statistics(
+                key, value, beta_rows, beta_rows=(row0, frame_stride), head_split=split
+            )
+        local = self._head_split()[0]
+        beta = rows_slice(beta_rows, row0, row0 + frames * frame_stride)
+        return self.statistics(key, value, local(heads_column(beta, frames, per_frame)))
+
     def factor_apply(
         self, alpha: ttnn.Tensor | None, a: ttnn.Tensor, b: ttnn.Tensor, *, max_eig: float
     ) -> tuple[ttnn.Tensor | None, ttnn.Tensor]:
@@ -464,8 +480,12 @@ class OpenVDNLinearBranch(Module):
         else:
             key = self.features(local_channels(text_k_raw), "k", 1, None)
             value = self.features(local_channels(text_v_raw), "v", 1, None)
-        beta = self.beta(text_x, 1) if text_beta is None else heads_column(text_beta, 1)
-        a, b = self.statistics(key, value, local(beta))
+        if head_split and text_beta is not None:
+            stride = -(-length // ttnn.TILE_SIZE) * ttnn.TILE_SIZE
+            a, b = self.statistics_from_rows(key, value, text_beta, 0, stride)
+        else:
+            beta = self.beta(text_x, 1) if text_beta is None else heads_column(text_beta, 1)
+            a, b = self.statistics(key, value, local(beta))
         _, injection = self.factor_apply(None, a, b, max_eig=1.0 + length)
         return ttnn.multiply(injection, self.TEXT_STATE_SCALE)
 
@@ -728,7 +748,6 @@ class OpenVDNLinearBranch(Module):
         and q . state is computed on whole frame slots, so the readout lands in the aligned rows without a re-layout.
         """
         mark = lambda name: ops.mark(self.mesh_device, f"linear branch: {name}")  # noqa: E731
-        local, _, _ = self._head_split()
         factor = self.frame_split[1]
         local_heads = -(-self.num_local_heads // factor)
         per_frame = frame_size[0] * frame_size[1]
@@ -759,8 +778,7 @@ class OpenVDNLinearBranch(Module):
         value = self.fused_features(v_heads, "v", frames, frame_size, **place)
         mark("q, k, v features (conv)")
 
-        beta = rows_slice(rows.beta, first * frame_stride, (first + frames) * frame_stride)
-        a, b = self.statistics(key, value, local(heads_column(beta, frames, per_frame)))
+        a, b = self.statistics_from_rows(key, value, rows.beta, first * frame_stride, frame_stride)
         mean = rows.frame_mean
         if skip_ends:
             mean = rows_slice(mean, 1, num_frames - 1)

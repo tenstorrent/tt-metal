@@ -31,6 +31,15 @@ from models.tt_dit.utils import tensor
 FP32_PCC, FP32_RMSE = 0.99999, 0.005
 HEAD_DIM = 128
 
+# OPENVDN_STATS_PROFILE=<prefix>: run under the streaming profiler, ops and zone CSVs at <prefix>_ops.csv and
+# <prefix>_zones.csv (set here, before the device opens, so the job's build does not see it).
+if os.environ.get("OPENVDN_STATS_PROFILE"):
+    _prefix = os.environ["OPENVDN_STATS_PROFILE"]
+    os.environ["TT_METAL_STREAMING_PROFILER"] = "1"
+    os.environ["TT_METAL_STREAMING_PROFILER_OPS_CSV"] = f"{_prefix}_ops.csv"
+    os.environ["TT_METAL_STREAMING_PROFILER_ZONE_CSV"] = f"{_prefix}_zones.csv"
+    # The paths are read once per process and every test's device close rewrites them: profile one test per run.
+
 
 def _metrics(out: torch.Tensor, expected: torch.Tensor) -> tuple[float, float]:
     a, b = expected.detach().flatten().double(), out.detach().flatten().double()
@@ -111,9 +120,15 @@ def test_frame_stats_kernel(mesh_device, frames, heads, tokens, kind):
         logger.info(f"frame_stats reference_fp32_{name}[{tag}]: PCC {pcc:.8f}, RMSE/std {rmse:.2e}")
 
     # Time per launch, back to back (device-bound when the queue stays full), kernel vs composite.
+    a2, b2 = kernels.frame_statistics(k_tt, v_tt, beta_tt, row_mop=True)
+    assert bool((ttnn.to_torch(a2).double() == a_out).all()) and bool((ttnn.to_torch(b2).double() == b_out).all()), (
+        "row MOP differs"
+    )
+    # Timed in this order (the profiler's op list follows it): kernel, composite, kernel with the row MOP.
     for name, fn in (
         ("kernel", lambda: kernels.frame_statistics(k_tt, v_tt, beta_tt)),
         ("composite", lambda: ops.frame_statistics(k_tt, v_tt, beta_tt, config=config)),
+        ("kernel_row_mop", lambda: kernels.frame_statistics(k_tt, v_tt, beta_tt, row_mop=True)),
     ):
         reps = 20
         ttnn.synchronize_device(mesh_device)
@@ -123,3 +138,40 @@ def test_frame_stats_kernel(mesh_device, frames, heads, tokens, kind):
         ttnn.synchronize_device(mesh_device)
         ms = (time.perf_counter() - start) * 1e3 / reps
         logger.info(f"frame_stats {name} [{tag}]: {ms:.3f} ms per launch ({reps} back to back)")
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+@pytest.mark.parametrize(("frames", "head0"), [(35, 12), (8, 13)], ids=["prod_rows", "pad_head"])
+def test_frame_stats_kernel_rows(mesh_device, frames, head0):
+    """beta read in place from the branch's token rows `[1, 1, R, 14]` (frame f at row 512 + 1024 f, this device's
+    heads from column head0); a head past the 14th gives zero statistics, as the padded composite does."""
+    gen = torch.Generator().manual_seed(11)
+    heads, tokens, slot, row0, all_heads = 2, 1008, 1024, 512, 14
+    key, value, _ = _inputs(frames, heads, tokens, "correlated", gen)
+    rows = torch.sigmoid(torch.randn(row0 + frames * slot + 256, all_heads, generator=gen)).bfloat16()
+    beta = torch.zeros(frames, heads, tokens, dtype=torch.bfloat16)
+    for h in range(heads):
+        if head0 + h < all_heads:
+            for f in range(frames):
+                beta[f, h] = rows[row0 + f * slot : row0 + f * slot + tokens, head0 + h]
+    a_ref, b_ref = _expected(key, value, beta)
+
+    k_tt = tensor.from_torch(key, device=mesh_device, dtype=ttnn.bfloat16)
+    v_tt = tensor.from_torch(value, device=mesh_device, dtype=ttnn.bfloat16)
+    rows_tt = tensor.from_torch(rows.reshape(1, 1, *rows.shape), device=mesh_device, dtype=ttnn.bfloat16)
+    a, b = kernels.frame_statistics(k_tt, v_tt, rows_tt, beta_rows=(row0, slot), head0=head0)
+    a_out, b_out = ttnn.to_torch(a).double(), ttnn.to_torch(b).double()
+    tag = f"rows F{frames} head0 {head0}"
+    if head0 + 1 >= all_heads:
+        assert bool((a_out[:, 1] == 0).all()) and bool((b_out[:, 1] == 0).all()), "padded head not zero"
+        a_out, b_out, a_ref, b_ref = a_out[:, :1], b_out[:, :1], a_ref[:, :1], b_ref[:, :1]
+    _check(f"frame_stats_kernel_rows_A[{tag}]", a_out, a_ref, shape=tag)
+    _check(f"frame_stats_kernel_rows_B[{tag}]", b_out, b_ref, shape=tag)
+
+    reps = 20
+    ttnn.synchronize_device(mesh_device)
+    start = time.perf_counter()
+    for _ in range(reps):
+        kernels.frame_statistics(k_tt, v_tt, rows_tt, beta_rows=(row0, slot), head0=head0)
+    ttnn.synchronize_device(mesh_device)
+    logger.info(f"frame_stats kernel_rows [{tag}]: {(time.perf_counter() - start) * 1e3 / reps:.3f} ms per launch")

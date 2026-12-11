@@ -214,35 +214,90 @@ STATS_CHUNK = 8  # row tiles per chunk: the reader keeps two chunks of key ahead
 
 
 def frame_statistics(
-    key: ttnn.Tensor, value: ttnn.Tensor, beta: ttnn.Tensor, *, chunk: int = STATS_CHUNK
+    key: ttnn.Tensor,
+    value: ttnn.Tensor,
+    beta: ttnn.Tensor,
+    *,
+    beta_rows: tuple[int, int] | None = None,
+    head0: int = 0,
+    head_split: tuple[int, int] | None = None,
+    chunk: int = STATS_CHUNK,
+    row_mop: bool = False,
 ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
     """`ops.frame_statistics` fused: per (frame, head) `A = sym(K^T diag(beta) K)` and `B = (V beta)^T K`, fp32.
 
-    key, value: `[F, H, S, 128]` bf16 tiled; beta: `[F, H, S, 1]` bf16 tiled (rows past S are ignored, so padded
-    tokens add nothing). Returns `[F, H, 128, 128]` fp32 twice. One (frame, head) unit per core."""
+    key, value: `[F, H, S, 128]` bf16 tiled. beta, bf16 tiled, either `[F, H, S, 1]` (`ops.frame_statistics`' layout)
+    or, with `beta_rows = (row0, frame_stride)`, the token rows `[1, 1, R, heads]` as the branch's `RowInputs` hold
+    them: frame f's S tokens at rows `row0 + f frame_stride ..` (multiples of 32), head h of key at column
+    `head0 + h`; columns past the last head give zero statistics (padded heads). `head_split = (axis, h)`: on a mesh,
+    the devices at position p along `axis` take columns from `p h` (one program per position, as `_head_split`'s
+    `local` partitions heads). Rows past S are ignored. Returns `[F, H, 128, 128]` fp32 twice. One (frame, head) unit
+    per core."""
     device = key.device()
     frames, heads, rows, d = key.shape
     assert d == 128 and list(value.shape) == list(key.shape), f"frame_statistics: key {key.shape}, value {value.shape}"
-    assert list(beta.shape) == [frames, heads, rows, 1], f"frame_statistics: beta {beta.shape}"
     assert key.dtype == value.dtype == beta.dtype == ttnn.bfloat16
     rt = math.ceil(rows / TILE)
+    # Buffers hold two chunks; each unit must fill them in whole chunks so its tiles never wrap.
+    chunk = max(c for c in range(1, min(chunk, rt) + 1) if rt % c == 0)
+    batch = max(b for b in (1, 2, 4) if chunk % b == 0)  # the reader's row tiles per barrier
+    if beta_rows is None:
+        assert head_split is None and head0 == 0
+        assert list(beta.shape) == [frames, heads, rows, 1], f"frame_statistics: beta {beta.shape}"
+        # [F, H, S, 1] as F H frames of one column: (row_tile0, stride_tiles, width, units_per_frame, heads)
+        beta_layout = (0, rt, 1, 1, 1)
+    else:
+        row0, stride = beta_rows
+        assert row0 % TILE == 0 and stride % TILE == 0 and stride >= rows and list(beta.shape)[:2] == [1, 1]
+        assert row0 + (frames - 1) * stride + rows <= beta.shape[-2], f"frame_statistics: beta {beta.shape} too short"
+        beta_layout = (row0 // TILE, stride // TILE, math.ceil(beta.shape[-1] / TILE), heads, beta.shape[-1])
     a, b = _empty(device, [frames, heads, 128, 128]), _empty(device, [frames, heads, 128, 128])
 
     work = _split_work(device, frames * heads)
     _, cores = _cores(device, len(work))
-    reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    for core, first, n in work:
-        reader_rt[core.x][core.y] = [
-            key.buffer_address(),
-            value.buffer_address(),
-            beta.buffer_address(),
-            first,
-            n,
-            rows,
-            rt,
-        ]
-        writer_rt[core.x][core.y] = [a.buffer_address(), b.buffer_address(), first, n]
-        compute_rt[core.x][core.y] = [n, rt]
+
+    def program(first_head: int) -> ttnn.ProgramDescriptor:
+        reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        row_tile0, stride_tiles, width, units_per_frame, beta_heads = beta_layout
+        for core, first, n in work:
+            reader_rt[core.x][core.y] = [
+                key.buffer_address(),
+                value.buffer_address(),
+                beta.buffer_address(),
+                first,
+                n,
+                rows,
+                rt,
+                row_tile0,
+                stride_tiles,
+                width,
+                units_per_frame,
+                first_head,
+                beta_heads,
+                batch,
+            ]
+            writer_rt[core.x][core.y] = [a.buffer_address(), b.buffer_address(), first, n]
+            compute_rt[core.x][core.y] = [n, rt]
+        return _frame_stats_program(key, value, beta, a, b, cores, reader_rt, writer_rt, compute_rt, chunk, row_mop)
+
+    io = [key, value, beta, a, b]
+    if head_split is None:
+        ttnn.generic_op(io, program(head0))
+        return a, b
+    axis, per_position = head_split
+    shape = list(device.shape)
+    mesh = ttnn.MeshProgramDescriptor()
+    for p in range(shape[axis]):
+        lo, hi = [0, 0], [shape[0] - 1, shape[1] - 1]
+        lo[axis] = hi[axis] = p
+        where = ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(*lo), ttnn.MeshCoordinate(*hi))
+        mesh[where] = program(head0 + p * per_position)
+    ttnn.generic_op(io, mesh)
+    return a, b
+
+
+def _frame_stats_program(key, value, beta, a, b, cores, reader_rt, writer_rt, compute_rt, chunk, row_mop):
+    """The frame-statistics program for the given runtime args (see `frame_statistics`)."""
 
     f32, bf16 = ttnn.float32, ttnn.bfloat16
     cbs = [
@@ -250,7 +305,7 @@ def frame_statistics(
         _cb(1, bf16, 2 * chunk * 4, cores),  # value
         _cb(2, bf16, 2 * chunk, cores),  # beta^T row tiles
         _cb(3, bf16, 1, cores),  # zeros
-        _cb(4, bf16, 1, cores),  # reader scratch (beta faces)
+        _cb(4, bf16, 2, cores),  # reader scratch (beta faces of 4 row tiles)
         _cb(8, bf16, chunk * 4, cores),  # (beta key)^T hi
         _cb(9, bf16, chunk * 4, cores),  # (beta key)^T lo
         _cb(10, bf16, chunk * 4, cores),  # (value beta)^T
@@ -278,13 +333,12 @@ def frame_statistics(
             kernel_source=f"{KERNEL_DIR}/frame_stats_compute.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=[chunk],
+            compile_time_args=[chunk, int(row_mop)],
             runtime_args=compute_rt,
             config=_compute_config([24]),
         ),
     ]
-    ttnn.generic_op([key, value, beta, a, b], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
-    return a, b
+    return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
 
 
 # ---------------------------------------------------------------------------------------------- frame scan
