@@ -174,11 +174,15 @@ void pread_fully(int fd, std::byte* dst, uint64_t size, uint64_t offset, std::st
     }
 }
 
+uint64_t staging_capacity(uint64_t size) {
+    return (size + k_staging_alignment - 1) / k_staging_alignment * k_staging_alignment;
+}
+
 void ensure_capacity(StagingSlot& slot, uint64_t size) {
     if (slot.capacity >= size) {
         return;
     }
-    const uint64_t capacity = (size + k_staging_alignment - 1) / k_staging_alignment * k_staging_alignment;
+    const uint64_t capacity = staging_capacity(size);
     void* raw = std::aligned_alloc(k_staging_alignment, capacity);
     TT_FATAL(raw != nullptr, "Failed to allocate {} bytes of tensor staging memory", capacity);
     slot.memory = std::shared_ptr<std::byte>(static_cast<std::byte*>(raw), std::free);
@@ -225,17 +229,30 @@ std::optional<Tensor> load_tensor_file_staged(
     const uint64_t data_size = file_size - data_offset;
     const auto extents = shard_extents(fb_tensor, data_size);
     uint64_t staged_bytes = 0;
+    uint64_t needed_capacity = 0;
     for (const auto& extent : extents) {
         staged_bytes += extent.size;
+        needed_capacity += staging_capacity(extent.size);
     }
-    if (staged_bytes <= k_min_staged_bytes || staged_bytes > k_max_staged_bytes) {
+    if (staged_bytes <= k_min_staged_bytes || needed_capacity > k_max_staged_bytes) {
         return std::nullopt;
     }
 
     auto& staging = staging_for(*device);
     std::lock_guard lock(staging.mutex);
-    if (staging.slots.size() < extents.size()) {
-        staging.slots.resize(extents.size());
+    // Slots beyond this load's shards, and buffers larger than its shards need, would otherwise stay allocated and
+    // could add up past k_max_staged_bytes. Larger buffers are kept while they fit, so same-sized loads keep their pins.
+    staging.slots.resize(extents.size());
+    uint64_t retained_capacity = 0;
+    for (size_t i = 0; i < extents.size(); i++) {
+        retained_capacity += std::max(staging.slots[i].capacity, staging_capacity(extents[i].size));
+    }
+    if (retained_capacity > k_max_staged_bytes) {
+        for (size_t i = 0; i < extents.size(); i++) {
+            if (staging.slots[i].capacity > staging_capacity(extents[i].size)) {
+                staging.slots[i] = StagingSlot{};
+            }
+        }
     }
 
     auto& readers = reader_pool();
