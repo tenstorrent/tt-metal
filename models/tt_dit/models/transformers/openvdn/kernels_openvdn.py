@@ -474,6 +474,7 @@ def readout_fused(
     row0: int,
     frame_stride: int,
     lofi_lo: bool = False,
+    skip: int = 0,
 ) -> ttnn.Tensor:
     """The readout from the raw q rows, one launch: per (frame, head) and 32-row block, the q features
     `bf16(l2_normalize(silu(q)))`, then `RMSNorm(q^ @ state^T) * w`, written token-major into `out` like `readout`.
@@ -481,7 +482,8 @@ def readout_fused(
     q_rows: `[1, 1, R, h 128]` bf16 tiled, frame f's `frame_stride` rows from `row0 + f frame_stride` (whole slots,
     read in place). state: `[F, h, 128, 128]` fp32 tiled (split into bf16 hi / lo and transposed in the kernel).
     weight_rows: `[1, 1, 32, 128]` fp32 tiled, every row the norm weight. out: `[1, 1, R, h 128]` fp32.
-    lofi_lo: the q^ x state-lo products at one fidelity phase (they are 2^-8 of the hi ones)."""
+    lofi_lo: the q^ x state-lo products at one fidelity phase (they are 2^-8 of the hi ones).
+    skip: timing probes only, wrong results (bit mask: SiLU 1, norms 2, matmuls 4, state split SFPU 8)."""
     device = q_rows.device()
     frames, heads = state.shape[0], state.shape[1]
     assert list(state.shape)[2:] == [128, 128] and state.dtype == ttnn.float32
@@ -543,7 +545,7 @@ def readout_fused(
             kernel_source=f"{KERNEL_DIR}/readout_fused_compute.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core_set,
-            compile_time_args=[int(lofi_lo)],
+            compile_time_args=[int(lofi_lo), skip],
             runtime_args=compute_rt,
             config=config,
         ),

@@ -17,7 +17,7 @@
 // DST full-sync, fp32: 8 tiles. Slots 0..3 the unit's 4 column tiles; slot 4 the w face (see the reader) in
 // phase B; slots 4..7 the lo parts in the split.
 //
-// Compile-time args: LOFI_LO (the lo matmuls at one fidelity phase).
+// Compile-time args: LOFI_LO (the lo matmuls at one fidelity phase), SKIP (timing probes, see kernel_main).
 // Runtime args: number of units, first unit, RT.
 
 #include <cstdint>
@@ -162,6 +162,7 @@ FORCE_INLINE void pack_tiles(uint32_t first_dst, uint32_t n, uint32_t cb) {
 
 FORCE_INLINE void sqrt_consts() { MATH((ckernel::sfpu::sqrt_init<false>())); }
 
+template <bool SKIP_SFPU>
 FORCE_INLINE void split_state() {
     for (uint32_t t0 = 0; t0 < STATE_TILES; t0 += STATE_PUSH) {
         cb_wait_front(cb_s, STATE_PUSH);
@@ -171,7 +172,9 @@ FORCE_INLINE void split_state() {
             copy_to(cb_s, t, t);
         }
         MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-        MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_split_bf16, 0, VectorMode::RC_custom)));
+        if constexpr (!SKIP_SFPU) {
+            MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_split_bf16, 0, VectorMode::RC_custom)));
+        }
         tile_regs_commit();
         cb_pop_front(cb_s, STATE_PUSH);
         tile_regs_wait();
@@ -187,13 +190,15 @@ void kernel_main() {
     const uint32_t first = get_arg_val<uint32_t>(1);
     const uint32_t rt_count = get_arg_val<uint32_t>(2);
     constexpr bool LOFI_LO = get_compile_time_arg_val(0) != 0;
+    // Timing probes only (wrong results): skip the SiLU (1), both norms (2), the matmuls (4), the split's SFPU (8).
+    constexpr uint32_t SKIP = get_compile_time_arg_val(1);
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_qn, cb_hi, cb_out);
     cb_wait_front(cb_w, 1);
 
     for (uint32_t u = first; u < first + count; ++u) {
         if (u == first || u % rt_count == 0) {
-            split_state();
+            split_state<(SKIP & 8) != 0>();
             cb_wait_front(cb_hi, STATE_TILES);
             cb_wait_front(cb_lo, STATE_TILES);
         }
@@ -205,12 +210,16 @@ void kernel_main() {
         for (uint32_t c = 0; c < HEAD_TILES; ++c) {
             copy_to(cb_q, c, c);
         }
-        silu_tile_init();
-        for (uint32_t c = 0; c < HEAD_TILES; ++c) {
-            silu_tile(c);
+        if constexpr (!(SKIP & 1)) {
+            silu_tile_init();
+            for (uint32_t c = 0; c < HEAD_TILES; ++c) {
+                silu_tile(c);
+            }
         }
         sqrt_consts();
-        MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_row_norm<false>, 0, VectorMode::RC_custom)));
+        if constexpr (!(SKIP & 2)) {
+            MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_row_norm<false>, 0, VectorMode::RC_custom)));
+        }
         tile_regs_commit();
         cb_pop_front(cb_q, HEAD_TILES);
         tile_regs_wait();
@@ -224,7 +233,7 @@ void kernel_main() {
         copy_to(cb_w, 0, 4);
         reconfig_data_format<SrcOrder::Reverse>(cb_qn, cb_hi);
         matmul_init(cb_qn, cb_hi, 1);
-        for (uint32_t c = 0; c < HEAD_TILES; ++c) {
+        for (uint32_t c = 0; c < HEAD_TILES && !(SKIP & 4); ++c) {
             for (uint32_t k = 0; k < HEAD_TILES; ++k) {
                 matmul_tiles(cb_qn, cb_hi, k, c * HEAD_TILES + k, c);
             }
@@ -233,7 +242,7 @@ void kernel_main() {
             // The lo products are 2^-8 of the hi ones: one fidelity phase keeps them to ~2^-13 of x.
             MATH((llk_math_matmul_init<MathFidelity::LoFi, MM_THROTTLE>(cb_qn, cb_lo, 1)));
         }
-        for (uint32_t c = 0; c < HEAD_TILES; ++c) {
+        for (uint32_t c = 0; c < HEAD_TILES && !(SKIP & 4); ++c) {
             for (uint32_t k = 0; k < HEAD_TILES; ++k) {
                 if constexpr (LOFI_LO) {
                     UNPACK((llk_unpack_AB_matmul(cb_qn, cb_lo, k, c * HEAD_TILES + k)));
@@ -244,7 +253,9 @@ void kernel_main() {
             }
         }
         MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-        MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_row_norm<true>, 0, VectorMode::RC_custom)));
+        if constexpr (!(SKIP & 2)) {
+            MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_row_norm<true>, 0, VectorMode::RC_custom)));
+        }
         tile_regs_commit();
         cb_pop_front(cb_qn, HEAD_TILES);
         tile_regs_wait();

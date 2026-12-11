@@ -135,3 +135,13 @@ def test_readout_fused_kernel(mesh_device):
         _log_compare(f"readout_fused (lofi_lo={lofi_lo}) vs base path", out, base_out)
         assert bool((out[:row0] == 0).all()) and bool((out[row0 + f * slot :] == 0).all()), "rows outside the frames"
         _check(f"readout_fused_kernel[lofi_lo={lofi_lo}]", out, expected, pcc=FP32_PCC, rmse=FP32_RMSE)
+
+    # Timing probes (results not checked): the time each part adds, by leaving it out.
+    for skip, what in ((1, "SiLU"), (2, "norms"), (4, "matmuls"), (8, "split SFPU"), (15, "all math")):
+        probe_ms = _traced_ms(
+            mesh_device,
+            lambda: kernels.readout_fused(
+                q_tt, state_tt, w_tt, out_tt, row0=row0, frame_stride=slot, lofi_lo=True, skip=skip
+            ),
+        )
+        logger.info(f"readout fused probe, without {what}: {probe_ms * 1e3:.1f} us traced per launch")
