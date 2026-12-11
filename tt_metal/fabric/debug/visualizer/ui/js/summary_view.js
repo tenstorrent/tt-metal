@@ -4,8 +4,8 @@
 
 // The summary strip above the panels: what was captured, on what, how much of it was read, and what decode concluded.
 
+import { VERDICT_ORDER } from "./capture_model.js";
 import { element, formatCount, formatDuration, formatUtcTime } from "./format.js";
-import { VERDICT_ORDER } from "./hardware_view.js";
 
 /**
  * @typedef {import("./decoded_types.js").FindingSeverity} FindingSeverity

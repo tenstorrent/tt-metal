@@ -7,10 +7,9 @@
 //   listCaptures()                         { root, search_stopped_early, captures: [{ capture_id, folder, runs }] },
 //                                          each run { run_id, folder, ranks }, the shape serve.py's /api/captures has
 //   readDecodedText(rankFile, onProgress)  the rank's decoded file as text; onProgress(bytesRead) while it reads
-//   readBinBytes(rankFile, offset, size)   an ArrayBuffer holding those bytes of the rank's .bin
 //
-// A rank file is { rank, world_size, decoded, bin }. `decoded` and `bin` each have a name and size_bytes, and either a
-// URL (served) or a File (picked); `bin` is null when there is no .bin beside the decoded file.
+// A rank file is { rank, world_size, decoded }. `decoded` has a name and size_bytes, and either a URL (served) or a
+// File (picked).
 
 /**
  * @typedef {import("./model_types.js").CaptureSource} CaptureSource
@@ -21,7 +20,6 @@
  */
 
 const DECODED_FILE_PATTERN = /^fabric_decoded_rank_(\d+)_of_(\d+)\.json$/;
-const CAPTURE_FILE_PATTERN = /^fabric_(?:decoded_rank_\d+_of_\d+\.json|capture_rank_\d+_of_\d+\.bin)$/;
 
 /** @returns {CaptureSource} */
 export function createServedSource() {
@@ -59,19 +57,6 @@ export function createServedSource() {
             }
             return new Blob(chunks).text();
         },
-
-        async readBinBytes(rankFile, offset, size) {
-            if (!rankFile.bin || !("url" in rankFile.bin)) {
-                throw new Error(`no served .bin for rank ${rankFile.rank}`);
-            }
-            const response = await fetch(rankFile.bin.url, {
-                headers: { Range: `bytes=${offset}-${offset + size - 1}` },
-            });
-            if (response.status !== 206) {
-                throw new Error(`couldn't read ${size} bytes at ${offset} of ${rankFile.bin.name}: ${response.status}`);
-            }
-            return response.arrayBuffer();
-        },
     };
 }
 
@@ -96,25 +81,18 @@ export function createFolderSource(folderName, pickedFiles) {
             onProgress?.(rankFile.decoded.size_bytes);
             return text;
         },
-
-        async readBinBytes(rankFile, offset, size) {
-            if (!rankFile.bin || !("file" in rankFile.bin)) {
-                throw new Error(`no picked .bin for rank ${rankFile.rank}`);
-            }
-            return rankFile.bin.file.slice(offset, offset + size).arrayBuffer();
-        },
     };
 }
 
-// Keeps the files a capture is made of, from an <input webkitdirectory> file list.
+// Keeps the decoded files from an <input webkitdirectory> file list.
 /** @param {FileList | Iterable<File>} fileList @returns {PickedFile[]} */
 export function collectPickedFiles(fileList) {
     return [...fileList]
-        .filter((file) => CAPTURE_FILE_PATTERN.test(file.name) && !isInHiddenFolder(file.webkitRelativePath))
+        .filter((file) => DECODED_FILE_PATTERN.test(file.name) && !isInHiddenFolder(file.webkitRelativePath))
         .map((file) => ({ path: file.webkitRelativePath || file.name, file }));
 }
 
-// Walks the folders dropped on the page and keeps the files a capture is made of. Reads the drop's entries before its
+// Walks the folders dropped on the page and keeps decoded files. Reads the drop's entries before its
 // first await: the browser empties the DataTransfer once the drop handler returns.
 /**
  * @param {DataTransfer} dataTransfer
@@ -139,7 +117,7 @@ export async function collectDroppedFiles(dataTransfer) {
 async function collectEntryFiles(entry, pickedFiles) {
     if (entry.name.startsWith(".")) return;
     if (entry.isFile) {
-        if (!CAPTURE_FILE_PATTERN.test(entry.name)) return;
+        if (!DECODED_FILE_PATTERN.test(entry.name)) return;
         const fileEntry = /** @type {FileSystemFileEntry} */ (entry);
         const file = await new Promise((resolve, reject) => fileEntry.file(resolve, reject));
         pickedFiles.push({ path: entry.fullPath.replace(/^\//, ""), file });
@@ -171,7 +149,6 @@ function isInHiddenFolder(relativePath) {
  * @returns {SourceListing}
  */
 function listPickedCaptures(folderName, pickedFiles) {
-    const filesByPath = new Map(pickedFiles.map(({ path, file }) => [path, file]));
     /** @type {Map<string, { capture_id: string; folder: string; runs: Map<string | null, RunListing> }>} */
     const captures = new Map();
     for (const { path, file } of pickedFiles) {
@@ -198,13 +175,10 @@ function listPickedCaptures(folderName, pickedFiles) {
         }
 
         const [, rankNumber, worldSize] = match;
-        const binName = `fabric_capture_rank_${rankNumber}_of_${worldSize}.bin`;
-        const binFile = filesByPath.get([...captureFolderParts, binName].join("/"));
         run.ranks.push({
             rank: Number(rankNumber),
             world_size: Number(worldSize),
             decoded: { name: file.name, size_bytes: file.size, file },
-            bin: binFile ? { name: binName, size_bytes: binFile.size, file: binFile } : null,
         });
     }
 

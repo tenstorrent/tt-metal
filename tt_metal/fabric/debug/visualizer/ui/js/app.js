@@ -49,9 +49,13 @@ const page = {
     routerPanel: requireElement("router-panel"),
 };
 
+const servedSource = createServedSource();
+
 /**
  * @type {{
  *   loading: boolean;
+ *   source: CaptureSource;
+ *   sourceHeading: string;
  *   model: CaptureModel | null;
  *   hardwareView: ReturnType<typeof createHardwareView> | null;
  *   chipView: ReturnType<typeof createChipView> | null;
@@ -62,6 +66,8 @@ const page = {
  */
 const state = {
     loading: false,
+    source: servedSource,
+    sourceHeading: "Captures the server found",
     // The capture on show, its views, and what's selected in them.
     model: null,
     hardwareView: null,
@@ -171,12 +177,15 @@ async function openRun(source, capture, run) {
     }
 }
 
-// Lists the source's captures and opens the only one straight away when there's exactly one run to open.
+// Lists the source's captures, optionally opening the only one straight away when there's exactly one run to open.
 /**
  * @param {CaptureSource} source
  * @param {string} heading
+ * @param {{ autoOpenSingle?: boolean }} [options]
  */
-async function showSource(source, heading) {
+async function showSource(source, heading, { autoOpenSingle = true } = {}) {
+    state.source = source;
+    state.sourceHeading = heading;
     clearLoadStatus(page.loadStatus);
     let listing;
     try {
@@ -188,8 +197,10 @@ async function showSource(source, heading) {
         return;
     }
     renderCaptureList(page.captureList, listing, heading, (capture, run) => openRun(source, capture, run));
-    const runs = listing.captures.flatMap((capture) => capture.runs.map((run) => ({ capture, run })));
-    if (runs.length === 1) await openRun(source, runs[0].capture, runs[0].run);
+    if (autoOpenSingle) {
+        const runs = listing.captures.flatMap((capture) => capture.runs.map((run) => ({ capture, run })));
+        if (runs.length === 1) await openRun(source, runs[0].capture, runs[0].run);
+    }
 }
 
 /**
@@ -202,7 +213,10 @@ function openPickedFolder(folderName, pickedFiles) {
     showSource(createFolderSource(folderName, pickedFiles), "Captures in the folder you opened");
 }
 
-page.openOtherButton.addEventListener("click", showLoadView);
+page.openOtherButton.addEventListener("click", () => {
+    showLoadView();
+    showSource(state.source, state.sourceHeading, { autoOpenSingle: false });
+});
 
 page.folderInput.addEventListener("change", () => {
     const files = page.folderInput.files;
@@ -236,4 +250,4 @@ page.dropZone.addEventListener("drop", async (event) => {
     openPickedFolder(folderName, pickedFiles);
 });
 
-showSource(createServedSource(), "Captures the server found");
+showSource(servedSource, "Captures the server found");

@@ -6,9 +6,8 @@
 // die, arrows show where each router's receiver forwards on the selected plane (intra_chip_downstream_edges), solid
 // when the router's live_downstreams includes that direction (always in 1D, where live_downstreams is null). Below it, a table of every router.
 
-import { DIRECTION_NAMES, liveDirectionsOnVc } from "./capture_model.js";
+import { DIRECTION_NAMES, DIRECTION_WORDS, VERDICT_DESCRIPTIONS, VERDICT_ORDER, liveDirectionsOnVc } from "./capture_model.js";
 import { element, escapeXml, formatCount } from "./format.js";
-import { VERDICT_DESCRIPTIONS, VERDICT_ORDER } from "./hardware_view.js";
 
 /**
  * @typedef {import("./decoded_types.js").CoreCoordinates} CoreCoordinates
@@ -59,9 +58,6 @@ const ROUTER_GAP = 4;
 const STUB_LENGTH = 30;
 const PEER_LABEL_DEPTH = 40;
 const VIEW_BOX = "84 44 652 632";
-// live_downstreams and analysis.directions name directions in lower case.
-/** @type {Record<DirectionCode, Exclude<EthChanDirections, "count">>} */
-const DIRECTION_WORDS = { N: "north", E: "east", S: "south", W: "west", Z: "z" };
 
 // Builds the view in `panel`. onSelectChip(chipPath) is called to show another chip (the dropdown, a peer label or
 // Close, which passes null); onSelectRouter(routerPath | null) when a click or key selects a router.

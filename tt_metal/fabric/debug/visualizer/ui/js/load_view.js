@@ -54,16 +54,12 @@ function describeRunOption(capture, run, onOpen) {
         if (!foundRankNumbers.has(rankNumber)) missingRankNumbers.push(rankNumber);
     }
     const decodedBytes = run.ranks.reduce((total, rankFile) => total + rankFile.decoded.size_bytes, 0);
-    const ranksWithoutBin = run.ranks.filter((rankFile) => !rankFile.bin).map((rankFile) => rankFile.rank);
 
     const facts = [
         run.run_id ? `run ${run.run_id}` : "no run folder",
         `${run.ranks.length} of ${formatCount(worldSize, "rank")}` +
             (missingRankNumbers.length ? `, missing ${missingRankNumbers.join(", ")}` : ""),
         `${formatBytes(decodedBytes)} decoded`,
-        ranksWithoutBin.length === 0
-            ? "every .bin found"
-            : `no .bin for rank ${ranksWithoutBin.join(", ")}`,
     ];
     const button = element("button", { type: "button", className: "capture-option" },
         element("span", { className: "capture-time" }, formatUtcTime(parseCompactUtcTime(capture.capture_id))),

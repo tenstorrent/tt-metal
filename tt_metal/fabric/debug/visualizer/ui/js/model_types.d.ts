@@ -8,6 +8,7 @@ import type {
     ChannelStatus,
     ChipRoutingAnalysis,
     ChipRoutingTable,
+    CodeProfilingTimersAnalysis,
     CoreCoordinates,
     CreditCounterArray,
     DecodedFile,
@@ -20,6 +21,7 @@ import type {
     FabricConfig,
     FieldCategory,
     FindingRecord,
+    HandshakeAnalysis,
     HeaderSlot,
     L1,
     MeshTorus,
@@ -27,6 +29,7 @@ import type {
     RouterActivityVerdict,
     RouterReadStatus,
     StreamReg,
+    TelemetryAnalysis,
     Topology,
     UncreditedAtPeer,
     VcDirections,
@@ -86,7 +89,6 @@ export interface RankFileListing {
     rank: number;
     world_size: number;
     decoded: FileEntry;
-    bin: FileEntry | null;
 }
 
 export interface RunListing {
@@ -116,7 +118,6 @@ export interface CaptureSource {
     kind: "served" | "folder";
     listCaptures(): Promise<SourceListing>;
     readDecodedText(rankFile: RankFileListing, onProgress?: (bytesRead: number) => void): Promise<string>;
-    readBinBytes(rankFile: RankFileListing, offset: number, size: number): Promise<ArrayBuffer>;
 }
 
 export interface LoadProgress {
@@ -126,17 +127,11 @@ export interface LoadProgress {
     totalBytes: number;
 }
 
-export interface BinStatus {
-    readable: boolean;
-    reason: string | null;
-}
-
 export interface LoadedRank {
     number: number;
     rankFile: RankFileListing;
     decoded: DecodedFile;
-    captureId: string | null;
-    bin: BinStatus;
+    captureId: string;
 }
 
 export interface LoadedCapture {
@@ -153,7 +148,6 @@ export interface DescribedDecodedFile {
     mpiRank: number | null;
     worldSize: number | null;
     captureId: string | null;
-    bin: { file: string; sizeBytes: number } | null;
 }
 
 // ---------- Joined capture model ----------
@@ -161,11 +155,12 @@ export interface DescribedDecodedFile {
 export type DirectionCode = "N" | "E" | "S" | "W" | "Z";
 export type CreditCounterOwner = "own_sender_channel" | "peer_sender_channel";
 export type LinkCheck = "both_ends" | "ends_disagree" | "peer_not_loaded";
+export type RegionAnalysis = HandshakeAnalysis | CodeProfilingTimersAnalysis | TelemetryAnalysis;
 
 export interface L1RegionModel {
     def: L1;
     decoded: DecodedRegion | null;
-    analysis: Record<string, unknown> | null;
+    analysis: RegionAnalysis | null;
 }
 
 export interface StreamRegRegionModel {
@@ -287,6 +282,7 @@ export interface RouterModel {
     verdict: RouterActivity;
     directions: VcDirections[] | null;
     routingTableCopy: number | null;
+    routerState: RouterStateView | null;
     creditCounters: CreditCounterModel[];
     senders: SenderChannelModel[];
     receivers: ReceiverChannelModel[];

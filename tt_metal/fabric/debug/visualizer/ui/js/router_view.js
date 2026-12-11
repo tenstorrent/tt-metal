@@ -7,9 +7,8 @@
 // yet, the credit counters the channel's credits come through, and the connection. The capture gives counts, not
 // which slots hold a packet, so every slot is drawn the same and the counts are shown beside them.
 
-import { DIRECTION_NAMES, liveDirectionsOnVc } from "./capture_model.js";
+import { DIRECTION_NAMES, DIRECTION_WORDS, VERDICT_DESCRIPTIONS, liveDirectionsOnVc } from "./capture_model.js";
 import { element, formatCount, formatDuration, formatHex } from "./format.js";
-import { VERDICT_DESCRIPTIONS } from "./hardware_view.js";
 import { renderFieldTable, renderFieldsByCategory, renderPlainValue } from "./field_view.js";
 import { renderHeaderSummary, renderSlotHeader } from "./packet_view.js";
 import { renderRoutingTable } from "./routing_table_view.js";
@@ -56,9 +55,6 @@ const PAIRED_ARRAYS = {
     receiver_ack: "to_sender_ack",
     receiver_completion: "to_sender_completion",
 };
-
-/** @type {Record<DirectionCode, EthChanDirections>} */
-const DIRECTION_WORDS = { N: "north", E: "east", S: "south", W: "west", Z: "z" };
 
 /**
  * @typedef {{ onSelectRouter: (routerPath: string | null) => void, onShowPath: (shown: ShownPacketPath) => void }} RouterViewCallbacks

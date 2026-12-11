@@ -655,11 +655,9 @@ function makeLoadedCapture(rankEntries, missingRankNumbers = [], warnings = []) 
                 rank: number,
                 world_size: worldSize,
                 decoded: { name: `fabric_decoded_rank_${number}_of_${worldSize}.json`, size_bytes: 100, url: "" },
-                bin: { name: `fabric_capture_rank_${number}_of_${worldSize}.bin`, size_bytes: 4096, url: "" },
             },
             decoded,
             captureId: decoded.header.capture.capture_id,
-            bin: { readable: true, reason: null },
         })),
         missingRankNumbers,
         warnings,
@@ -667,14 +665,13 @@ function makeLoadedCapture(rankEntries, missingRankNumbers = [], warnings = []) 
 }
 
 test("describeDecodedFile extracts DecodedFile header metadata and handles malformed input", () => {
-    const file = makeDecodedFile({ mpiRank: 1, worldSize: 4, captureId: "20261210T020000Z", binSize: 8192 });
+    const file = makeDecodedFile({ mpiRank: 1, worldSize: 4, captureId: "20261210T020000Z" });
     assert.deepEqual(describeDecodedFile(file), {
         fileKind: "fabric_decoded",
         decodedVersion: 1,
         mpiRank: 1,
         worldSize: 4,
         captureId: "20261210T020000Z",
-        bin: { file: "fabric_capture_rank_2_of_4.bin", sizeBytes: 8192 },
     });
 
     assert.deepEqual(describeDecodedFile(null), {
@@ -683,7 +680,6 @@ test("describeDecodedFile extracts DecodedFile header metadata and handles malfo
         mpiRank: null,
         worldSize: null,
         captureId: null,
-        bin: null,
     });
     assert.equal(describeDecodedFile({ header: { file_kind: "other" } }).fileKind, "other");
 });
@@ -777,7 +773,8 @@ test("buildCaptureModel joins multi-rank DecodedFiles, channels, edges, credits,
     const profilingField = routerE0.fields.erisc0.code_profiling;
     assert.ok(profilingField && profilingField.kind === "l1");
     assert.deepEqual(profilingField.region.analysis, { enabled: [true, false] });
-    assert.equal(readFirstL1Struct(routerE0.l1Areas.routing_table.decoded, "router_state_view")?.state, "running");
+    assert.equal(routerE0.routerState?.state, "running");
+    assert.equal(routerE0.routerState?.command, "run");
 
     // liveDirectionsOnVc handles known VCs, unknown VCs, and 1D (null).
     assert.deepEqual(liveDirectionsOnVc(routerE0, "vc0"), ["east"]);
@@ -864,7 +861,7 @@ test("buildCaptureModel flags unloaded peer ranks and disagreeing link ends", ()
     assert.equal(mismatchModel.linkByRouterPath.get("M0/C1/W0")?.check, "peer_not_loaded");
 });
 
-test("loadCapture validates headers, reports missing ranks / bin mismatches as warnings, and rejects bad files", async () => {
+test("loadCapture validates headers, reports missing ranks as warnings, and rejects bad files", async () => {
     /** @type {CaptureListing} */
     const captureListing = { capture_id: "20261210T010000Z", folder: "captures", runs: [] };
 
@@ -877,12 +874,11 @@ test("loadCapture validates headers, reports missing ranks / bin mismatches as w
             kind: "served",
             async listCaptures() { throw new Error("unused"); },
             async readDecodedText(rankFile) { return textByName[rankFile.decoded.name]; },
-            async readBinBytes() { throw new Error("unused"); },
         };
     }
 
-    // Missing rank 2 + bin size mismatch on rank 1 -> succeeds with two warnings.
-    const validRank1 = makeDecodedFile({ mpiRank: 0, worldSize: 2, binSize: 4096 });
+    // Missing rank 2 -> succeeds with one warning.
+    const validRank1 = makeDecodedFile({ mpiRank: 0, worldSize: 2 });
     /** @type {RunListing} */
     const partialRun = {
         run_id: "r1",
@@ -891,7 +887,6 @@ test("loadCapture validates headers, reports missing ranks / bin mismatches as w
             rank: 1,
             world_size: 2,
             decoded: { name: "fabric_decoded_rank_1_of_2.json", size_bytes: 100, url: "" },
-            bin: { name: "fabric_capture_rank_1_of_2.bin", size_bytes: 2048, url: "" },
         }],
     };
     const loaded = await loadCapture(
@@ -900,8 +895,7 @@ test("loadCapture validates headers, reports missing ranks / bin mismatches as w
         partialRun,
     );
     assert.deepEqual(loaded.missingRankNumbers, [2]);
-    assert.equal(loaded.ranks[0].bin.readable, false);
-    assert.equal(loaded.warnings.length, 2);
+    assert.equal(loaded.warnings.length, 1);
 
     // Wrong decoded_version -> CaptureLoadError.
     const wrongVersion = makeDecodedFile({ mpiRank: 0, worldSize: 1 });
@@ -914,12 +908,22 @@ test("loadCapture validates headers, reports missing ranks / bin mismatches as w
             rank: 1,
             world_size: 1,
             decoded: { name: "fabric_decoded_rank_1_of_1.json", size_bytes: 100, url: "" },
-            bin: { name: "fabric_capture_rank_1_of_1.bin", size_bytes: 4096, url: "" },
         }],
     };
     await assert.rejects(
         () => loadCapture(
             makeSource({ "fabric_decoded_rank_1_of_1.json": JSON.stringify(wrongVersion) }),
+            captureListing,
+            singleRun,
+        ),
+        CaptureLoadError,
+    );
+
+    // Missing capture_id -> CaptureLoadError.
+    const missingCaptureId = makeDecodedFile({ mpiRank: 0, worldSize: 1, captureId: "" });
+    await assert.rejects(
+        () => loadCapture(
+            makeSource({ "fabric_decoded_rank_1_of_1.json": JSON.stringify(missingCaptureId) }),
             captureListing,
             singleRun,
         ),
@@ -938,13 +942,11 @@ test("loadCapture validates headers, reports missing ranks / bin mismatches as w
                 rank: 1,
                 world_size: 2,
                 decoded: { name: "fabric_decoded_rank_1_of_2.json", size_bytes: 100, url: "" },
-                bin: { name: "fabric_capture_rank_1_of_2.bin", size_bytes: 4096, url: "" },
             },
             {
                 rank: 2,
                 world_size: 2,
                 decoded: { name: "fabric_decoded_rank_2_of_2.json", size_bytes: 100, url: "" },
-                bin: { name: "fabric_capture_rank_2_of_2.bin", size_bytes: 4096, url: "" },
             },
         ],
     };
