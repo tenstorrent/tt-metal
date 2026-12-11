@@ -77,6 +77,26 @@ def unpack_tilize_float_dest_acc(formats):
     return [DestAccumulation.No, DestAccumulation.Yes]
 
 
+# Float32 mantissa bits the unpacker drops when it writes Float32 to SrcA as Tf32 (23 -> 10).
+_TF32_DROPPED_MANTISSA_BITS = 13
+
+
+def _truncate_to_tf32(tensor):
+    """Float32 values as the unpacker leaves them in SrcA: the low 13 mantissa bits cleared."""
+    bits = tensor.to(torch.float32).view(torch.int32)
+    return (bits & -(1 << _TF32_DROPPED_MANTISSA_BITS)).view(torch.float32)
+
+
+def _is_tf32_src_path(formats, dest_acc, unpack_to_dest):
+    """Float32 -> Float32 through SrcA at a 32-bit Dest: Tf32 precision kept end to end."""
+    return (
+        formats.input_format == DataFormat.Float32
+        and formats.output_format == DataFormat.Float32
+        and dest_acc == DestAccumulation.Yes
+        and not unpack_to_dest
+    )
+
+
 def _get_block_config(formats, dest_acc, unpack_to_dest, tile_count):
     configured_dest_acc = dest_acc if dest_acc is not None else DestAccumulation.No
     configured_dest_acc = effective_dest_acc(
@@ -308,7 +328,20 @@ def unpack_tilize(
 
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 
-    if validate_lossless:
+    if _is_tf32_src_path(formats, dest_acc, unpack_to_dest):
+        # The shared Float32 tolerance (rtol 0.05) also passes a bf16 result, so check the
+        # Tf32 truncation bit for bit: SrcA keeps 10 mantissa bits and the datacopy into a
+        # 32-bit Dest and the Float32 pack are exact.
+        tf32_golden = _truncate_to_tf32(golden_tensor)
+        res_float32 = res_tensor.to(torch.float32)
+        mismatches = (res_float32 != tf32_golden).sum().item()
+        assert mismatches == 0, (
+            f"Float32 tilize through SrcA does not match the Tf32-truncated golden: "
+            f"{mismatches} elements differ.\n"
+            f"Expected (Tf32 golden): {tf32_golden[:10]}\n"
+            f"Got (result): {res_float32[:10]}"
+        )
+    elif validate_lossless:
         # Lossless validation
         diff = golden_tensor - res_tensor
         abs_diff = diff.abs()
