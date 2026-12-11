@@ -273,6 +273,30 @@ def test_peer_dead_with_its_wrapper_is_named_by_the_survivor():
     clean(r)
 
 
+@pytest.mark.parametrize("budget", [None, "0.15"])
+def test_poll_after_losing_rank_and_wrapper(budget):
+    """A single test() never waits for the wrapper. A later wait() keeps its own short deadline."""
+    cmd = context_cmd("--with-ft ulfm", ttrun_extra=("--stop-grace", "6"))
+    if budget:
+        cmd = [*cmd, "--operation-timeout", budget]
+    r = run_case(
+        "cpp_poll_lost_wrapper",
+        {"PROBE_COLL": "poll_lost_peer", "PROBE_SCENARIO": "sigkill_with_wrapper"},
+        DEADLINE_END,
+        cmd=cmd,
+    )
+    ended(r)
+    assert "test() blocked waiting for the wrapper report" not in r.log
+    if budget:
+        rank_saw(r, 0, "polled_before_deadline")
+        rc_contains(r, 0, "wait did not complete within 0.15 s")
+        duration = re.search(r"coll_wait_after_poll_rc=.*? dt=([0-9.]+)", r.log)
+        assert duration and float(duration[1]) < 1.0, r.log[-3000:]
+    else:
+        rc_contains(r, 0, "MPI_Test failed: world rank(s) 1 gone")
+    clean(r)
+
+
 def test_peer_exit_notify_is_an_exception():
     """tt-run --on-peer-exit notify: rank 1 exits 1 while rank 0 waits in a receive from it, and the job goes on.
     Rank 0's wait throws PeerExitError (the SIGUSR1 receiver); the probe catches it (PROBE_ON_ERROR=continue),
@@ -310,14 +334,15 @@ def test_peer_exit_notify_without_handler_starts_teardown():
     clean(r)
 
 
-def test_peer_exit_notify_survivors_recover():
+@pytest.mark.parametrize("operation", ["recover", "recover_receive"])
+def test_peer_exit_notify_survivors_recover(operation):
     """Two survivors catch rank 1's exit and complete a delayed barrier on the recovered communicator."""
     r = run_case(
-        "cpp_peer_exit_recover",
+        f"cpp_peer_exit_{operation}",
         {
             "PROBE_SCENARIO": "exit1",
             "PROBE_PHASE": "after_open",
-            "PROBE_COLL": "recover",
+            "PROBE_COLL": operation,
             "PROBE_ON_ERROR": "continue",
         },
         DEADLINE_END,
@@ -326,7 +351,10 @@ def test_peer_exit_notify_survivors_recover():
     ended(r)
     assert "the job goes on" in r.log, r.log[-3000:]
     for original, recovered in [(0, 0), (2, 1)]:
-        rc_contains(r, original, "PeerExitError")
+        if operation == "recover":
+            rc_contains(r, original, "PeerExitError")
+        else:
+            rank_saw(r, original, "receive_buffer_released")
         rank_saw(r, original, "peer_still_failed_before_shrink")
         rank_saw(r, original, f"recover_size=2 rank={recovered}")
         rank_saw(r, original, "coll_barrier_after_shrink_rc=SUCCESS")

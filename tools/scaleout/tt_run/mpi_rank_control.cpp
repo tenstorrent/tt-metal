@@ -110,7 +110,9 @@ bool rank_control::fail(int code, const std::string& reason) {
     return true;
 }
 
-bool job_stop::is_terminating() noexcept { return failed.load() || stop_signal_seen(); }
+bool job_stop::has_local_failure() noexcept { return failed.load(); }
+
+bool job_stop::is_terminating() noexcept { return has_local_failure() || stop_signal_seen(); }
 
 job_stop::RankFailure job_stop::teardown_outcome() {
     auto& state = failure_state();
