@@ -356,8 +356,7 @@ const MoEHeadSetup& setup_moe_head(
         program_config.fidelity = dtypes.shared_fidelity;
         program_config.w_dtype = dtypes.shared_weights;
         program_config.route_scale = dims.router.route_scale;
-        program_config.sqrt_softplus = dims.router.score_func == RouterScoreFunc::SqrtSoftplus;
-        program_config.softmax = dims.router.score_func == RouterScoreFunc::Softmax;
+        program_config.score_func = dims.router.score_func;
         program_config.handoff_bytes = block_config.handoff_bytes();
         program_config.l1_free = free_l1;
         program_config.cb_floor = floor;

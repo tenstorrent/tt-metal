@@ -106,74 +106,9 @@ class GLM53Adapter(MLAPrefillAdapter):
         }
 
     def allocate_kv_cache(self, *, mesh_device, hf_config, params) -> MlaKvCaches:
-        """GLM is sparse (DSA), so it owns TWO device caches, returned as a KvCaches tuple (the runner
-        hands the whole tuple to every runtime call; the runtime pulls index 0 as the primary KV cache
-        and index 1 as the secondary index cache):
-
-          * index 0 — the MLA KVPE cache sparse_sdpa reads natively: scaled FP8 by default, or bf16
-            ROW_MAJOR on request; never the dense bf8/TILE cache. All layers.
-          * index 1 — the lightning-indexer's per-user block-cyclic KEY cache (bfp8 TILE, ``index_head_dim``
-            wide). GLM-5.3 cross-layer reuse: only ``full`` layers own an indexer and write this cache
-            (``shared`` layers reuse a prior full layer's top-k and never write), so it is sized to the
-            FULL-layer count, not all layers — each full layer writes its compacted rank slot (see
-            ``TtIndexer``). Like the KVPE cache it holds THIS pipeline stage only, so its slots are
-            numbered from this stage's first full layer and the migration table needs no extra stride.
-            ``full_indexer_rank`` degenerates to the layer count without an ``indexer_types`` map
-            (every layer is full).
-
-        The engine owns both, exactly like the dense KVPE cache."""
-        import ttnn
-        from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank
-        from models.demos.deepseek_v3_d_p.tt.mtp_prefill.utils import enable_mtp_indexer_slot
-        from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache, init_mla_kv_cache
-
-        # KV dedup: seq_len/(sp*tp) rows per device instead of seq_len/sp. Both caches must use the same
-        # tp_axis as the write op and the migration table.
-        kv_tp_axis = params.tp_axis
-        mtp_levels = params.mtp_levels if params.is_last_rank else 0
-        if params.mtp_levels:
-            enable_mtp_indexer_slot(hf_config)
-
-        seq_len, bank_aligned = self.kv_cache_slot_rows(hf_config, params)
-        kvpe_cache = init_mla_kv_cache(
-            cache_format=self.resolve_sparse_kv_cache_format(params.sparse_kv_cache_format),
-            hf_config=hf_config,
-            mesh_device=mesh_device,
-            seq_len=seq_len,
-            mesh_shape=list(params.mesh_shape),
-            sp_axis=params.sp_axis,
-            num_kvpe_cache_layers=params.num_layers + mtp_levels,
-            num_users=self.kv_cache_slots(params),
-            tp_axis=kv_tp_axis,
-            bank_aligned=bank_aligned,
-        )
-        first_full = full_indexer_rank(hf_config, params.first_layer_idx)
-        num_index_layers = (
-            full_indexer_rank(hf_config, params.first_layer_idx + params.num_layers + mtp_levels) - first_full
-        )
-        # A stage of only shared layers (GLM-5.4's loop pass-2 stage) runs no indexer and owns no index cache.
-        index_cache = (
-            None
-            if num_index_layers == 0
-            else init_kvpe_cache(
-                kvpe_cache_head_dim=hf_config.index_head_dim,
-                mesh_device=mesh_device,
-                seq_len=seq_len,
-                mesh_shape=list(params.mesh_shape),
-                sp_axis=params.sp_axis,
-                num_kvpe_cache_layers=num_index_layers,
-                num_users=self.kv_cache_slots(params),
-                dtype=ttnn.bfloat8_b,
-                tp_axis=kv_tp_axis,
-                bank_aligned=bank_aligned,
-            )
-        )
-        return MlaKvCaches(kvpe=kvpe_cache, index=index_cache)
-
-    def kv_cache_slot_rows(self, hf_config, params) -> tuple[int, bool]:
-        """(positions per cache slot, whether each slot must start on DRAM bank 0): ``max_seq_len`` slots, aligned
-        for the paged KV migration that reads them."""
-        return params.max_seq_len, True
+        """The DSA caches (MLAPrefillAdapter.allocate_dsa_kv_caches): the scaled-FP8 (or bf16) KVPE cache and the
+        indexer-key cache sized to the stage's full-indexer layers (GLM-5.3 cross-layer reuse)."""
+        return self.allocate_dsa_kv_caches(mesh_device=mesh_device, hf_config=hf_config, params=params)
 
     @property
     def default_sparse_kv_cache_format(self):

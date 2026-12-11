@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// The router cores' compute kernel: the logits' TP partials summed, the scores (sigmoid, or sqrt(softplus)) + bias, the
-// top-K on the SFPU, then the routing rows (router_common.hpp routing_rows; also the dispatch prep's route words,
-// router_common.hpp route_words).
+// The router cores' compute kernel: the logits' TP partials summed, the scores (sigmoid, sqrt(softplus), or the
+// softmax's exp) + bias, the top-K on the SFPU, then the routing rows (router_common.hpp routing_rows; also the
+// dispatch prep's route words, router_common.hpp route_words).
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/row_block.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/router_common.hpp"
 
@@ -20,7 +20,8 @@
 #include "api/compute/copy_dest_values.h"
 #include "api/compute/eltwise_unary/fill.h"
 #include "api/compute/eltwise_binary_sfpu.h"
-// (ROUTER_SQRTSOFTPLUS stays a define: it selects the SFPU headers included, and goes with the LLK's INP_FLOAT32)
+// (ROUTER_SQRTSOFTPLUS and ROUTER_SOFTMAX stay defines: they select the SFPU headers included; the first goes with
+// the LLK's INP_FLOAT32)
 #ifdef ROUTER_SQRTSOFTPLUS
 #include "api/compute/eltwise_unary/softplus.h"
 #include "api/compute/eltwise_unary/sqrt.h"
@@ -261,16 +262,17 @@ void process_row_block(const RouterComputeArgs& args) {
                     add_binary_tile_init();
                     add_binary_tile(0, 2, 0);
                 }
-                {  // the owner: scores = sigmoid(logits) (ROUTER_SQRTSOFTPLUS: sqrt(softplus), ROUTER_SOFTMAX: exp), biased = scores + bias
-                   // (bias^T: per row)
+                {  // the owner: scores = sigmoid(logits) (ROUTER_SQRTSOFTPLUS: sqrt(softplus); ROUTER_SOFTMAX: exp),
+                   // biased = scores + bias (bias^T: per row)
 #ifdef ROUTER_SQRTSOFTPLUS
                     softplus_tile_init();  // (INP_FLOAT32: the fp32 polynomial, as stock ttnn.softplus on fp32)
                     softplus_tile(0, kSoftplusBetaBits, kSoftplusBetaReciprocalBits, kSoftplusThresholdBits);
                     sqrt_tile_init();
                     sqrt_tile(0);
 #elif defined(ROUTER_SOFTMAX)
-                    // (exp(logits): the top-k weights, score / their sum, are the softmax over the top-k; the
-                    // selection is the logits' top-k)
+                   // (the softmax's numerator: the rows' weights, score / the picks' sum, are the softmax
+                    // renormalized over the picks, and the top-K the logits'. The fp32-accurate exp of an fp32 DEST,
+                    // unshifted: its range is RouterScoreFunc::Softmax's, moe_block_config.hpp)
                     exp_tile_init();
                     exp_tile(0);
 #else

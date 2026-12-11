@@ -36,7 +36,7 @@ def _hash_tensor(h, name: str, t: torch.Tensor) -> None:
     h.update(t.detach().contiguous().view(torch.uint8).numpy().tobytes())
 
 
-def _ref_cache_key(config, weights, hidden_2d) -> str:
+def _ref_cache_key(config, weights, hidden_2d, layer_idx=0) -> str:
     """Content hash of everything that changes the reference output: weights, INPUT, and the config
     fields that alter the math.
 
@@ -66,6 +66,16 @@ def _ref_cache_key(config, weights, hidden_2d) -> str:
         "rope_scaling",
     ):
         h.update(f"{field}={getattr(config, field, None)!r}".encode())
+    # A per-layer schedule changes the math by layer (Mistral Large 4's NoPE layers). Hashed only when the config
+    # has one, so every other model's keys stay as they were.
+    uses_rope = getattr(config, "no_rope_layers", None)
+    if uses_rope is not None:
+        h.update(f"layer_uses_rope={bool(uses_rope[layer_idx])!r}".encode())
+    # Mistral Large 4's SSMax and LeRoPE (its alpha is on the config, not in `weights`). Hashed only when set, as above.
+    if getattr(config, "ssmax_scaling", False):
+        h.update(b"ssmax_scaling")
+    if getattr(config, "lerope", False):
+        _hash_tensor(h, "lerope_alpha", torch.as_tensor(config.lerope_alpha).to(torch.float32))
     _hash_tensor(h, "hidden", hidden_2d)
     for name in sorted(weights):
         _hash_tensor(h, name, weights[name])
@@ -111,9 +121,11 @@ def partition_iters(iters_isl, num_users):
     return groups
 
 
-def cpu_mla_reference(config, weights, hidden_2d):
+def cpu_mla_reference(config, weights, hidden_2d, layer_idx=0):
     """torch MLA forward over [S, H] hidden. Returns (output [S, H], kvpe [S, kvpe]) bf16 -- kvpe is
     the reference KV cache (Meta-style rope), for comparing the device cache directly. Host-attn logs.
+    `layer_idx` selects the layer in a config with per-layer schedules (a NoPE layer's kvpe is the
+    kv_lora_rank latent alone).
 
     Disk-cached on a content hash of (weights, seq_len, math-affecting config fields) -- see
     _ref_cache_key. A cache miss behaves exactly as before, so this is transparent to the
@@ -123,7 +135,7 @@ def cpu_mla_reference(config, weights, hidden_2d):
     """
     seq_len = hidden_2d.shape[0]
     cache_dir = Path(os.environ.get(_REF_CACHE_ENV, _REF_CACHE_DEFAULT))
-    cache_path = cache_dir / f"chunked_ref_seq{seq_len}_{_ref_cache_key(config, weights, hidden_2d)}.pt"
+    cache_path = cache_dir / f"chunked_ref_seq{seq_len}_{_ref_cache_key(config, weights, hidden_2d, layer_idx)}.pt"
     if cache_path.exists():
         try:
             blob = torch.load(cache_path)
@@ -136,7 +148,7 @@ def cpu_mla_reference(config, weights, hidden_2d):
         create_mla_reference(
             config=config,
             state_dict={"model.layers.0.self_attn." + k: v for k, v in weights.items()},
-            layer_idx=0,
+            layer_idx=layer_idx,
             module_path="model.layers.0.self_attn",
         )
         .eval()
@@ -154,7 +166,7 @@ def cpu_mla_reference(config, weights, hidden_2d):
             hidden_states=hidden_2d.unsqueeze(0), position_ids=pos, past_key_value=ref_cache, use_cache=True
         )
     logger.warning(f"===== HOST ATTENTION END: torch reference done in {time.perf_counter() - t0:.1f}s =====")
-    kvpe = hf_cache_layer_kv(ref_cache, 0)[0][0, 0]  # [S, kvpe], latent k_nope + roped k_pe (Meta basis)
+    kvpe = hf_cache_layer_kv(ref_cache, layer_idx)[0][0, 0]  # [S, kvpe], latent k_nope + roped k_pe (Meta basis)
     out_bf16, kvpe_bf16 = out[0].to(torch.bfloat16), kvpe.to(torch.bfloat16)
 
     if os.environ.get("CI") == "true" or os.environ.get("TT_GH_CI_INFRA"):

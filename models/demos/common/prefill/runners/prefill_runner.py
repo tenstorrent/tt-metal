@@ -316,8 +316,6 @@ if MTP_LEVELS:
 USE_TRACE = os.environ.get("PREFILL_USE_TRACE", "0") == "1"
 # Hybrid page pool v2: the engine finds each rank's D2D receiver from the exported pipeline descriptor.
 HYBRID_PAGE_POOL_V2 = os.environ.get("PREFILL_HYBRID_PAGE_POOL_V2", "0") == "1"
-# GLM KVPE cache: scaled FP8 unless PREFILL_SCALED_FP8_KV_CACHE=0 (bf16). Dense-MLA models get None.
-SCALED_FP8_KV_CACHE = os.environ.get("PREFILL_SCALED_FP8_KV_CACHE", "1") == "1"
 # PREFILL_D2D_TIMING=1: every pipeline rank logs one D2D_TIMING line per chunk (run_request_loop) with the host clock's
 # view of three device points: its previous chunk's work done (post), this chunk's receive done (recv), and its
 # boundary links free again (free); see _D2DStageClock for what each costs. The CI summary (ci/summarize_ci_run.py)
@@ -326,9 +324,12 @@ D2D_TIMING = os.environ.get("PREFILL_D2D_TIMING", "0") == "1"
 
 
 def _sparse_kv_cache_format():
+    """A sparse-MLA model's KVPE cache format: scaled FP8 unless PREFILL_SCALED_FP8_KV_CACHE=0 (bf16 row-major; for
+    Mistral Large 4 the fallback, exported as stored: test_kv_chunk_table.py). Dense-MLA models get None."""
     if ADAPTER.default_sparse_kv_cache_format is None:
         return None
-    return MlaKvCacheFormat.SCALED_FP8 if SCALED_FP8_KV_CACHE else MlaKvCacheFormat.BF16_RM
+    scaled_fp8 = os.environ.get("PREFILL_SCALED_FP8_KV_CACHE", "1") == "1"
+    return MlaKvCacheFormat.SCALED_FP8 if scaled_fp8 else MlaKvCacheFormat.BF16_RM
 
 
 _TRACE_REGION_SIZE = int(os.environ.get("PREFILL_TRACE_REGION_SIZE", 256 * 1024 * 1024)) if USE_TRACE else 0

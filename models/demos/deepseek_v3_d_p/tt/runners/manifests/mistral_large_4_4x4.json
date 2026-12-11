@@ -1,0 +1,14 @@
+{
+  "env": {
+    "PREFILL_MODEL": "mistral_large_4",
+    "PREFILL_SCALED_FP8_KV_CACHE": "1",
+    "PREFILL_MAX_SEQ_LEN": "1064960",
+    "PREFILL_NUM_USERS": "1",
+    "PREFILL_SP": "4",
+    "PREFILL_TP": "4",
+    "PREFILL_CHUNK_SIZE": "2560",
+    "PREFILL_USE_TRACE": "1",
+    "PREFILL_TP_SHARD_KV": "1",
+    "PREFILL_PP_LAYER_COUNTS": "35,37"
+  }
+}

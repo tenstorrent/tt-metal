@@ -111,6 +111,15 @@ def _load_golden_kv_post(trace_dir, layer_idx: int, total_len: int, start: int =
     return _load_rows(root / f"layer_{layer_idx}.safetensors", root / f"layer_{layer_idx}", key, start, total_len)
 
 
+def golden_kvpe_layer(model_config, layer_idx: int) -> int:
+    """The golden layer a device KVPE slot of ``layer_idx`` is scored against: the layer itself, or for a KV-sharing
+    consumer (Mistral Large 4's 39, 43, ..., 71) its source. A consumer writes its source's record into its own slot
+    (tt/mla/kv_sharing.py) and a trace writes no stream for it. ``model_config`` is the adapter's model-constants
+    class; one without a ``kv_source_layers`` schedule maps every layer to itself."""
+    schedule = getattr(model_config, "kv_source_layers", None)
+    return layer_idx if schedule is None else schedule()[layer_idx]
+
+
 def kvpe_golden_present(trace_dir, layer_idx: int) -> bool:
     """True when ``trace_dir`` carries a KVPE golden for this layer.
 

@@ -31,6 +31,7 @@ from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeM
 from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import (
     DEFAULT_ROUTED_EXPERT_WEIGHTS_DTYPE,
     ROUTED_EXPERT_ACTIVATION_BY_NAME,
+    TtRoutedExpert,
 )
 from models.demos.deepseek_v3_d_p.tt.moe.tt_shared_expert import ACTIVATION_SILU
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_enabled
@@ -94,6 +95,7 @@ class TtPrefillBlock(LightweightModule):
         model_cfg: type | None = None,
         routed_expert_weights_dtype: ttnn.DataType = DEFAULT_ROUTED_EXPERT_WEIGHTS_DTYPE,
         kv_only: bool = False,
+        hf_config=None,
     ) -> bool:
         """Check if block cache is complete (norms + MLA + FFN/MoE; attn_norm + MLA KV branch when ``kv_only``).
 
@@ -105,19 +107,57 @@ class TtPrefillBlock(LightweightModule):
         as_tensor stamps it into the tensorbin filename, so the completeness check must pin the
         same value it will later request -- otherwise a stale cache at another dtype reports
         complete and the empty placeholder is loaded as the weights.
+
+        ``hf_config`` (the runtime passes it) is the source of every MLA fact, derived as the converter derives
+        them: output gate, direct Q, ssmax, kv_a_proj's dtype, no KV branch for a layer that attends to
+        another layer's KV (``ttMLA.owns_kv``), and the indexer tensorbins of a sparse layer whose indexer queries come
+        from the hidden state (``TtIndexer.queries_from_hidden``) and that owns an indexer (``full``, not a ``shared``
+        layer that reuses another's top-k). Without it only the output gate comes from ``model_cfg``: the q_lora
+        layout with a KV branch and no SSMax is assumed, and neither KV ownership nor the indexer is checked, as before. (The indexer check is limited to direct-Q
+        indexers: the q-latent models' start-up check is left as it was, since DeepSeek-V3.2 has no real cache to prove
+        a stricter check on.)
+
+        A model whose MoE is the MoE block alone (``MOE_BLOCK_ONLY``) needs only its routed experts in the cache:
+        the block reads the router and the shared expert from the checkpoint.
         """
         prefix = f"layer_{layer_idx}"
+        if hf_config is not None:
+            from models.demos.deepseek_v3_d_p.tt.mla.indexer import (
+                TtIndexer,
+                indexer_layer_is_reused,
+                resolve_has_indexer,
+            )
+            from models.demos.deepseek_v3_d_p.tt.mla.rope import has_ssmax
+
+            has_output_gate = bool(getattr(hf_config, "mla_use_output_gate", False))
+            direct_q = hf_config.q_lora_rank is None
+            ssmax = has_ssmax(hf_config)
+            owns_kv = ttMLA.owns_kv(hf_config, layer_idx)
+            kv_a_proj_dtype = ttMLA.kv_a_proj_dtype(hf_config)
+            has_indexer = (
+                TtIndexer.queries_from_hidden(hf_config)
+                and resolve_has_indexer(hf_config)
+                and not indexer_layer_is_reused(hf_config, layer_idx)
+            )
+        else:
+            # #54836: a cache missing the MLA output gate reported complete, and `ttnn.as_tensor` then loaded a
+            # `torch.empty` placeholder as the weights. Only Kimi-K3 sets USE_OUTPUT_GATE.
+            has_output_gate = bool(getattr(model_cfg, "USE_OUTPUT_GATE", False))
+            # Without the config, the q_lora layout with a KV branch and no SSMax (the runtime always passes it).
+            direct_q, ssmax, owns_kv, has_indexer, kv_a_proj_dtype = False, False, True, False, ttnn.bfloat8_b
 
         if not TtDistributedRmsNorm.check_cache_complete(cache_path, f"{prefix}.attn_norm"):
             return False
         if not ttMLA.check_cache_complete(
             cache_path,
             f"{prefix}.mla",
-            # #54836: a cache missing the MLA output gate reported complete, and `ttnn.as_tensor` then
-            # loaded a `torch.empty` placeholder as the weights. Reading the flag off `model_cfg` keeps
-            # every non-gated model's existing cache valid, since only Kimi-K3 sets USE_OUTPUT_GATE.
-            has_output_gate=bool(getattr(model_cfg, "USE_OUTPUT_GATE", False)),
+            has_output_gate=has_output_gate,
             kv_only=kv_only,
+            direct_q=direct_q,
+            ssmax=ssmax,
+            owns_kv=owns_kv,
+            kv_a_proj_dtype=kv_a_proj_dtype,
+            has_indexer=has_indexer and not kv_only,
         ):
             return False
         if kv_only:  # a kv_only block loads no FFN norm and no FFN/MoE
@@ -127,6 +167,11 @@ class TtPrefillBlock(LightweightModule):
 
         if is_dense:
             if not TtFfn.check_cache_complete(cache_path, f"{prefix}.ffn"):
+                return False
+        elif getattr(model_cfg, "MOE_BLOCK_ONLY", False):
+            if not TtRoutedExpert.check_cache_complete(
+                cache_path, f"{prefix}.routed_expert", experts_per_chip, routed_expert_weights_dtype
+            ):
                 return False
         else:
             if not TtMoe.check_cache_complete(
@@ -680,6 +725,7 @@ class TtPrefillBlock(LightweightModule):
         force_kv_only: bool = False,
         next_step=SAME_CHUNK_NEXT_LAYER,
         attention: Optional[Callable] = None,
+        kv_record: Optional[ttnn.Tensor] = None,
     ):
         """
         Args:
@@ -727,6 +773,8 @@ class TtPrefillBlock(LightweightModule):
                 this layer (GLM-5.4's loop pass 2).
             force_kv_only: run this one call KV-only on top of the construction-time flag -- MLA
                 fills the cache and returns, no FFN/MoE, no block output. For MTP's last level.
+            kv_record: the chunk's KV record of the layer this one attends to (ttMLA.forward), exactly when
+                this layer owns no KV. A KV source leaves its own in self.mla (ttMLA.take_kv_record).
 
         Returns:
             (output_tensor, kv_cache) where kv_cache is a host tensor or None, or
@@ -762,6 +810,7 @@ class TtPrefillBlock(LightweightModule):
             kv_only=kv_only,
             next_step=next_step,
             attention=attention,
+            kv_record=kv_record,
         )
 
         if kv_only:
@@ -1024,6 +1073,7 @@ class TtPrefillBlock(LightweightModule):
         next_step=SAME_CHUNK_NEXT_LAYER,
         new_indices: Optional[bool] = None,
         attention: Optional[Callable] = None,
+        kv_record: Optional[ttnn.Tensor] = None,
     ):
         """attn_norm -> MLA (KV write) -> pad-zero / ack -> residual. next_step / new_indices / attention: the
         sparse-KV dispatch's pre-send target and plan freshness, and the attention core override (ttMLA.forward).
@@ -1048,6 +1098,7 @@ class TtPrefillBlock(LightweightModule):
             next_step=next_step,
             new_indices=new_indices,
             attention=attention,
+            kv_record=kv_record,
         )
         kv_intermediates = None
         mla_indices = None  # GLM-5.3 reuse: this layer's top-k indices (full layer) for downstream shared layers

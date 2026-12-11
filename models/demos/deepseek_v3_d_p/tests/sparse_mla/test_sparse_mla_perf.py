@@ -14,7 +14,8 @@ Boxes and gate cases: perf_cases.py.
 
 test_sparse_mla_perf: the CI gate. Warm and long with the production scaled-FP8 KVPE cache (SPxTP-sharded), for
 GATE_CASES, each at its model's fabric packet size: K3.1 (last DSA layer's slot of 24), GLM-5.3 (last full indexer
-layer) and a GLM-5.3 shared layer (no indexer; reuses that layer's top-k). On LoudBox the cache is filled with
+layer), a GLM-5.3 shared layer (no indexer; reuses that layer's top-k) and, on the Galaxy 4x4 tray half only, Mistral
+Large 4's full-indexer RoPE layer 16 at its own layout (SP on axis 0, its L1_SMALL; synthetic weights). On LoudBox the cache is filled with
 distinct seeded synthetic chunks before timing so that the indexer scores the historical prefix. Untraced: fastest of
 10 after 10 warm-up (tests/measure). Traced: one timed replay of the captured trace. Each (case, box, scenario, mode)
 is gated two-sided against PERF_TARGETS_MS ± MARGIN[mode] (a case without targets only reports). Traced and untraced
@@ -53,6 +54,7 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     SCENARIO_CACHE_TOKENS,
     WARM_CACHE_TOKENS,
     build_sparse_perf_case,
+    case_sp_axis,
     detect_box,
     gate_params,
     real_data_for,
@@ -86,6 +88,10 @@ _TARGETS_MS = {
         "kimi_k3_1": (2.01, 1.80, 3.82, 3.54),
         "glm_5_3": (2.49, 2.16, 3.97, 3.56),
         "glm_5_3-no_indexer": (1.93, 1.47, 1.72, 1.49),
+        # Mistral Large 4's full-indexer RoPE layer 16 at its own layout (SP axis 0): mean of 3 runs on one tray half of
+        # a 130 W Galaxy, 2026-12-11, synthetic weights. Run-to-run within ±0.5% (warm untraced
+        # 2.325-2.347, traced 2.023-2.029; long untraced 8.425-8.469, traced 8.060-8.080), inside MARGIN.
+        "mistral_large_4": (2.34, 2.03, 8.44, 8.07),
     },
     "Galaxy 4x4 subtorus": {
         "kimi_k3_1": (2.42, 2.24, 4.05, 3.85),
@@ -210,7 +216,7 @@ def test_sparse_mla_perf(request, mesh_device, device_params, variant, case_name
         chunk=chunk,
         topology=per_axis_topology(device_params["fabric_config"]),
         shared_layer=shared_layer,
-        sp_axis=BOX.sp_axis,
+        sp_axis=case_sp_axis(case_name),
         fill_synthetic_prefix=box == "LoudBox",
     )
     _measure_and_gate(
@@ -223,7 +229,7 @@ def test_sparse_mla_perf(request, mesh_device, device_params, variant, case_name
         label=label,
         scenario=scenario,
         cache=cache,
-        weights="random",
+        weights="synthetic" if variant.name == "mistral_large_4" else "random",
     )
 
 
@@ -256,7 +262,7 @@ def _measure_and_gate(
             {
                 "box": box,
                 "mesh": f"{BOX.mesh[0]}x{BOX.mesh[1]}",
-                "sp_axis": BOX.sp_axis,
+                "sp_axis": case_sp_axis(case_name),
                 "scenario": scenario,
                 "mode": mode,
                 "chunk_tokens": chunk,

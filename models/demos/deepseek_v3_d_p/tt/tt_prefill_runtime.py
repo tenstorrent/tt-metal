@@ -332,6 +332,8 @@ class TtPrefillRuntime:
                 # reports complete and the placeholder is loaded as the weights.
                 routed_expert_weights_dtype=self.config.routed_expert_weights_dtype,
                 mtp_levels=self.config.mtp_levels,
+                # What follows from the config's per-layer schedules (KV and indexer ownership).
+                hf_config=self.hf_config,
             ):
                 logger.info(f"TTNN weight cache complete at {self.config.weight_cache_path}; loading from disk")
             elif not state_dict:
@@ -1286,6 +1288,54 @@ class TtPrefillRuntime:
         """Drop a staged record that no prefill_chunk will consume (a sentinel), so the next chunk restages."""
         self._metadata_staged = False
 
+    def _stage_chunk(
+        self,
+        input_tensor: ttnn.Tensor,
+        metadata_msg: ttnn.Tensor,
+        mtp_tokens: Optional[ttnn.Tensor],
+        mtp_id_segments: tuple,
+        indexer_indices: Optional[ttnn.Tensor],
+        actual_start: Optional[int],
+    ) -> None:
+        """Every copy a traced one-chunk prefill_chunk runs before its replay: the chunk offset's pre-built query-scale
+        buffer, the inputs (_stage_trace_inputs) and the received top-k. _prepare_trace runs the same with chunk 0's
+        placeholders, so a staging op added here is warmed before the capture (a program compiled after the capture
+        can land on trace memory)."""
+        if self._trace_metadata.llama4_scale is not None:
+            # actual_start selects a pre-built buffer, since a capture cannot build one. Copy and
+            # replay are both on cq 0, so it is ordered ahead of every layer's read.
+            #
+            # Raises rather than asserts: `python -O` strips asserts, and stripping this one
+            # silently re-enables the wrong-temperature path the PCC gate cannot see.
+            if actual_start is None:
+                raise RuntimeError(
+                    "use_trace: the llama4 query scale needs this chunk's actual_start on host to "
+                    "pick its pre-built buffer. The traced path reads the SCALARS on-device, but "
+                    "the caller still passes the offset (prefill_runner does); a None here means a "
+                    "caller that does not, and replaying with a stale buffer would silently apply "
+                    "the previous chunk's temperature"
+                )
+            src = self._llama4_scale_by_offset.get(actual_start)
+            if src is None:
+                raise RuntimeError(
+                    f"no pre-built llama4 query-scale buffer for actual_start={actual_start}. "
+                    f"Offsets are pre-built at compile() for k * {self.config.chunk_size} up to "
+                    f"max_seq_len={self.config.max_seq_len}; this offset is off that grid or past "
+                    f"the end. Raising rather than falling back to a host refresh on purpose: the "
+                    f"fallback is what regresses long context 3x (see "
+                    f"_prepare_llama4_scale_offsets)."
+                )
+            ttnn.copy(src, self._trace_metadata.llama4_scale)
+        self._stage_trace_inputs(input_tensor, metadata_msg, mtp_tokens, mtp_id_segments)
+        if indexer_indices is not None:
+            if self._extras_are_caller_filled:
+                assert (
+                    indexer_indices is self._trace_indices_in
+                ), "claimed indexer top-k must be the persistent buffer the drain writes"
+            else:
+                ttnn.copy(indexer_indices, self._trace_indices_in)
+                ttnn.deallocate(indexer_indices)
+
     def _stage_trace_inputs(
         self,
         input_tensor: ttnn.Tensor,
@@ -1995,8 +2045,14 @@ class TtPrefillRuntime:
             else:
                 warm_mtp_id_segments = self._mtp_zero_ids()
         warm_metadata_msg = self._meta_words_dev(words)
-        self._stage_trace_inputs(
-            self.make_chunk_input([0] * chunk), warm_metadata_msg, warm_mtp_tokens, warm_mtp_id_segments
+        # Chunk 0's: the warm forward then reads offset 0's real query-scale terms.
+        self._stage_chunk(
+            self.make_chunk_input([0] * chunk),
+            warm_metadata_msg,
+            warm_mtp_tokens,
+            warm_mtp_id_segments,
+            self.make_placeholder_indices() if self.receives_indexer_indices else None,
+            actual_start=0,
         )
         ttnn.deallocate(warm_metadata_msg)
         self._warm_dispatching(kv_caches)
@@ -2327,40 +2383,7 @@ class TtPrefillRuntime:
                 mtp_variant = None
             # The scalars are consumed on-device from metadata_msg; the host ints are not read for
             # the softmax bound.
-            if self._trace_metadata.llama4_scale is not None:
-                # actual_start selects a pre-built buffer, since a capture cannot build one. Copy and
-                # replay are both on cq 0, so it is ordered ahead of every layer's read.
-                #
-                # Raises rather than asserts: `python -O` strips asserts, and stripping this one
-                # silently re-enables the wrong-temperature path the PCC gate cannot see.
-                if actual_start is None:
-                    raise RuntimeError(
-                        "use_trace: the llama4 query scale needs this chunk's actual_start on host to "
-                        "pick its pre-built buffer. The traced path reads the SCALARS on-device, but "
-                        "the caller still passes the offset (prefill_runner does); a None here means a "
-                        "caller that does not, and replaying with a stale buffer would silently apply "
-                        "the previous chunk's temperature"
-                    )
-                src = self._llama4_scale_by_offset.get(actual_start)
-                if src is None:
-                    raise RuntimeError(
-                        f"no pre-built llama4 query-scale buffer for actual_start={actual_start}. "
-                        f"Offsets are pre-built at compile() for k * {self.config.chunk_size} up to "
-                        f"max_seq_len={self.config.max_seq_len}; this offset is off that grid or past "
-                        f"the end. Raising rather than falling back to a host refresh on purpose: the "
-                        f"fallback is what regresses long context 3x (see "
-                        f"_prepare_llama4_scale_offsets)."
-                    )
-                ttnn.copy(src, self._trace_metadata.llama4_scale)
-            self._stage_trace_inputs(input_tensor, metadata_msg, mtp_tokens, mtp_id_segments)
-            if indexer_indices is not None:
-                if self._extras_are_caller_filled:
-                    assert (
-                        indexer_indices is self._trace_indices_in
-                    ), "claimed indexer top-k must be the persistent buffer the drain writes"
-                else:
-                    ttnn.copy(indexer_indices, self._trace_indices_in)
-                    ttnn.deallocate(indexer_indices)
+            self._stage_chunk(input_tensor, metadata_msg, mtp_tokens, mtp_id_segments, indexer_indices, actual_start)
             dispatching = self._dispatch_captures is not None and self._dispatches_at(actual_start)
             (self._dispatch_captures[0] if dispatching else self._controller).replay(variant=mtp_variant)
 
