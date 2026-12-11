@@ -406,6 +406,6 @@ class MTPDeviceEmbedSource:
             self._next_level += 1
             if k == self.provided_levels:
                 self.union.clear_rows(self.generation.keep_mask)
-            # (borrowed when SP gathers it: not deallocated)
+            # (borrowed with SP)
             self.union.add_patch(self.generation.selects[k], self.generation.embed_fn(prev_normed))
         return self.union.window(k + 1)

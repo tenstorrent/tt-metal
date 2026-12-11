@@ -603,7 +603,7 @@ class TT_CCL:
             )
         return self.mla_high_bw_all_gather_buffers[key]
 
-    def high_bw_all_gather_borrowed(self, t, *, name, dim, cluster_axis, num_links):
+    def high_bw_all_gather_borrowed(self, t, *, name, dim, cluster_axis):
         """``t`` gathered along ``dim`` over ``cluster_axis``, in mesh order.
 
         high_bw_all_gather into a persistent DRAM buffer (one per ``name`` and shape) with MLA's shared counters, so
@@ -619,7 +619,6 @@ class TT_CCL:
             dim=dim,
             output_tensor=output,
             cluster_axis=cluster_axis,
-            num_links=num_links,
             ready_semaphore=ready_semaphore,
             data_valid_semaphore=data_valid_semaphore,
         )

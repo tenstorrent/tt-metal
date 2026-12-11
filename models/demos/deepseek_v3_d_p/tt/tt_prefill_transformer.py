@@ -403,17 +403,6 @@ class TtPrefillTransformer(LightweightModule):
 
         self.mtp_predictor = mtp_predictor
         self.num_mtp_levels = num_mtp_levels
-        if mtp_predictor is not None and self.sp_factor > 1:
-            # The MTP gathers' shared counters: the MLA layers make them when tp > 1 (the TP gathers need it); here for
-            # tp == 1, so they are never made mid-forward or inside a trace capture.
-            get_tt_ccl(mesh_device).get_mla_high_bw_gather_semaphores()
-        if mtp_predictor is not None and self.lm_head is not None and lm_head_is_column_parallel and self.tp_factor > 1:
-            # MTP generation gathers the vocab shards with high_bw_all_gather, which takes no tile padding on the
-            # gathered dim.
-            assert config.vocab_size % (self.tp_factor * ttnn.TILE_SIZE) == 0, (
-                f"column-parallel LM head: vocab {config.vocab_size} is not a multiple of tp {self.tp_factor} x "
-                f"{ttnn.TILE_SIZE}"
-            )
         # The MoE layers' implementation (tt/moe_impl.py; one for the whole model, the MTP layer's included): the MoE
         # block takes a packed forward's padding as a MoEBlockPacking, TtMoe as a PackedPadding (forward_packed;
         # TtPrefillRuntime's traced path).
@@ -1065,8 +1054,7 @@ class TtPrefillTransformer(LightweightModule):
         SP-broadcast so every chip can read it. ``last_row`` is the chip-major flat row carrying the
         chunk's last real position, which is ``actual_isl - 1`` only when the chunk starts on a chunk boundary.
 
-        With SP the result is borrowed (:meth:`TT_CCL.high_bw_all_gather_borrowed`): it holds until the next SP
-        gather, and the caller does not deallocate it. Without SP it is owned.
+        Borrowed with SP (:meth:`TT_CCL.high_bw_all_gather_borrowed`); owned without.
         """
         return self._mtp_embed_greedy(h_normed, last_row)
 
@@ -1074,7 +1062,9 @@ class TtPrefillTransformer(LightweightModule):
         assert self.lm_head is not None, "MTP generation needs the LM head (last rank, build_tail)"
         logits, _ = self.lm_head(h_normed, last_row)
         if self.lm_head.is_column_parallel and self.tp_factor > 1:
-            full = self._mtp_all_gather_tp(logits, name="mtp_logits_tp", dim=-1)  # (borrowed)
+            full = get_tt_ccl(logits.device()).high_bw_all_gather_borrowed(  # (borrowed)
+                logits, name="mtp_logits_tp", dim=-1, cluster_axis=self.tp_axis
+            )
             ttnn.deallocate(logits)
             rm_logits = ttnn.to_layout(full, ttnn.ROW_MAJOR_LAYOUT)
         else:
@@ -1106,12 +1096,13 @@ class TtPrefillTransformer(LightweightModule):
         row = ttnn.slice(rm_logits, [0, 0, 0, 0], [s[0], s[1], 1, s[3]])
         ttnn.deallocate(rm_logits)
         if self.lm_head.is_column_parallel and self.tp_factor > 1:
-            # A row-major gather cannot run on W (an output page would mix ranks): fold the shard into rows of one
-            # rank each, gather on H, unfold.
+            # HBAG can't gather row-major on W: fold the shard into rows, gather on H, unfold.
             shard = s[3]
             cols = _row_fold_width(shard)
             folded = ttnn.reshape(row, [s[0], s[1], shard // cols, cols])
-            full = self._mtp_all_gather_tp(folded, name="mtp_logit_row_tp", dim=-2)  # (borrowed)
+            full = get_tt_ccl(folded.device()).high_bw_all_gather_borrowed(  # (borrowed)
+                folded, name="mtp_logits_tp", dim=-2, cluster_axis=self.tp_axis
+            )
             ttnn.deallocate(folded)
             ids = ttnn.argmax(ttnn.reshape(full, [s[0], s[1], 1, shard * self.tp_factor]), dim=-1, keepdim=False)
         else:
@@ -1131,13 +1122,7 @@ class TtPrefillTransformer(LightweightModule):
         """``[1, 1, 32, H/tp]`` per chip -> ``[1, 1, 32*sp, H/tp]`` on every chip, in SP order (borrowed:
         :meth:`TT_CCL.high_bw_all_gather_borrowed`)."""
         return get_tt_ccl(rows.device()).high_bw_all_gather_borrowed(
-            rows, name="mtp_rows_sp", dim=2, cluster_axis=self.sp_axis, num_links=self.num_links
-        )
-
-    def _mtp_all_gather_tp(self, t: ttnn.Tensor, *, name: str, dim: int) -> ttnn.Tensor:
-        """The column-parallel LM head's vocab shards gathered over TP (borrowed, as :meth:`_mtp_all_gather_sp`)."""
-        return get_tt_ccl(t.device()).high_bw_all_gather_borrowed(
-            t, name=name, dim=dim, cluster_axis=self.tp_axis, num_links=self.lm_head.num_links
+            rows, name="mtp_rows_sp", dim=2, cluster_axis=self.sp_axis
         )
 
     def _mtp_build_generation(

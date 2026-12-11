@@ -970,9 +970,9 @@ def test_mtp_multiturn_pcc(
     sp_rank = build_sp_rank_tensor(mesh_device, sp, mesh_shape, sp_axis)
     n_mtp = num_mtp_tokens(num_levels)
 
-    def all_gather_sp(rows):  # (the same gather as TtPrefillTransformer._mtp_all_gather_sp)
+    def all_gather_sp(rows):
         return get_tt_ccl(mesh_device).high_bw_all_gather_borrowed(
-            rows, name="mtp_rows_sp", dim=2, cluster_axis=sp_axis, num_links=num_links
+            rows, name="mtp_rows_sp", dim=2, cluster_axis=sp_axis
         )
 
     dev_chunks, done = [], 0

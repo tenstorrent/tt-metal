@@ -93,12 +93,10 @@ def test_mtp_generate_embedding_one_row_matches_tile(mesh_device, device_params,
         tp_axis=TP_AXIS,
         sp_factor=sp,
         sp_axis=SP_AXIS,
-        num_links=2,
         embed=embed,
     )
     model.mtp_embed_ids = lambda ids: TtPrefillTransformer.mtp_embed_ids(model, ids)
     model._mtp_all_gather_sp = lambda rows: TtPrefillTransformer._mtp_all_gather_sp(model, rows)
-    model._mtp_all_gather_tp = lambda t, **kw: TtPrefillTransformer._mtp_all_gather_tp(model, t, **kw)
 
     # [sp, 1, W, H] -> each chip holds its own W rows, TP-sharded on H.
     h = _sharded(torch.randn(sp, 1, WINDOW, HIDDEN), mesh_device, (SP_AXIS, -1))
@@ -127,7 +125,7 @@ def test_mtp_generate_embedding_one_row_matches_tile(mesh_device, device_params,
         ttnn.synchronize_device(mesh_device)
         t0 = time.perf_counter()
         for _ in range(5):
-            fn()  # (both return the SP gather's borrowed buffer)
+            fn()  # (borrowed)
             ttnn.synchronize_device(mesh_device)
         timings[name] = (time.perf_counter() - t0) / 5 * 1e3
     logger.info(f"generate embedding: old {timings['old']:.3f} ms, new {timings['new']:.3f} ms (host wall, synced)")

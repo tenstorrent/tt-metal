@@ -363,7 +363,7 @@ class MTPTraceEmbedSource:
         if self.embed_fn is not None:
             if k == 0:
                 self.union.clear_rows(self.geometry.keep)
-            # (borrowed when SP gathers it: not deallocated)
+            # (borrowed with SP)
             self.union.add_patch(self.geometry.selects[k], self.embed_fn(prev_normed))
         if not self.blend:
             return self.union.window(k + 1)
