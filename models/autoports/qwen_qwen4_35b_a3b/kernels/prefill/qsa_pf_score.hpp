@@ -15,7 +15,7 @@
 #include <cstdint>
 
 namespace qpf {
-constexpr uint32_t CB_Q = 0, CB_KC = 1, CB_SC = 2, CB_SCR = 3;
+constexpr uint32_t CB_Q = 0, CB_KC = 1, CB_SC = 2, CB_SCR = 3, CB_BM = 4;
 constexpr uint32_t TOPK_G = 512;
 
 struct ScoreArgs {
@@ -60,13 +60,33 @@ inline uint32_t row_tiles(const ScoreArgs& a, uint32_t k) {
     return (cg + 31) / 32;
 }
 
-// qsa_pf_score2_*: work units of (tile-row k, group tiles j0 .. j1 - 1), at most JU tiles each, numbered over this
-// chip's tile-rows in order; core me takes the units u = me (mod NC). K tiles move in batches of KB tiles (4 bf16
-// pages each; CB_KC holds 2 batches); the last batch of a unit is padded: its unread pages are not used).
+// qsa_pf_score2_*: work units of (tile-rows k, k + nchip, .. (QPF_R of them, those < ntr), group tiles j0 .. j1 - 1 of
+// the longest), at most JU tiles each, numbered over this chip's tile-rows in order; core me takes the units u = me
+// (mod NC). The unit's K tiles are read once for its nr rows (QSA_PF_SCORE2_R). K tiles move in batches of KB tiles
+// (4 bf16 pages each; CB_KC holds 2 batches); the last batch of a unit is padded: its unread pages are not used).
+// Tiles past a row's own row_tiles are computed but not written (the same region as QPF_R 1).
+#ifndef QPF_R
+#define QPF_R 1
+#endif
 constexpr uint32_t JU = 64, KB = 4;
-#define QPF_FOR_UNITS(a, k, j0, j1)                                            \
-    for (uint32_t k = (a).chip, _u = 0; k < (a).ntr; k += (a).nchip)           \
-        for (uint32_t _nj = row_tiles(a, k), j0 = 0; j0 < _nj; j0 += JU, _u++) \
-            if (_u % (a).NC == (a).me)                                         \
+inline uint32_t unit_rows(const ScoreArgs& a, uint32_t k) {
+    uint32_t n = 0;
+    for (uint32_t r = 0; r < QPF_R && k + r * a.nchip < a.ntr; r++) {
+        n++;
+    }
+    return n;
+}
+inline uint32_t unit_tiles(const ScoreArgs& a, uint32_t k, uint32_t nr) {
+    uint32_t m = 0;
+    for (uint32_t r = 0; r < nr; r++) {
+        const uint32_t t = row_tiles(a, k + r * a.nchip);
+        m = t > m ? t : m;
+    }
+    return m;
+}
+#define QPF_FOR_UNITS(a, k, nr, j0, j1)                                                                   \
+    for (uint32_t k = (a).chip, _u = 0; k < (a).ntr; k += (a).nchip * QPF_R)                              \
+        for (uint32_t nr = unit_rows(a, k), _nj = unit_tiles(a, k, nr), j0 = 0; j0 < _nj; j0 += JU, _u++) \
+            if (_u % (a).NC == (a).me)                                                                    \
                 for (uint32_t j1 = (j0 + JU < _nj ? j0 + JU : _nj), _once = 1; _once; _once = 0)
 }  // namespace qpf

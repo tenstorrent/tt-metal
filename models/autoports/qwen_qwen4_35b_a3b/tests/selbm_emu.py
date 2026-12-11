@@ -131,4 +131,46 @@ for name, gen in pats.items():
         stats.setdefault(name, []).append(st if st != "used" else int((nk(keys) >= 0).sum()) and "used")
 for k, v in stats.items():
     print(k, v)
+
+
+# QSA_PF_SELBM_HINT: any threshold t > 0 that >= 512 keys reach (and <= 16384 do) gives the same selection
+def from_list(k, t):
+    sg = np.nonzero(k >= t)[0]
+    if not (TOPK <= len(sg) <= 16384):
+        return None
+    sk = k[sg]
+    h = np.bincount((sk >> 16).astype(np.int64), minlength=65536)
+    need = TOPK
+    b1 = int((sk >> 16).max())
+    while h[b1] < need:
+        need -= h[b1]
+        b1 -= 1
+    m = (sk >> 16) == b1
+    h8 = np.bincount(((sk[m] >> 8) & 0xFF).astype(np.int64), minlength=256)
+    d1, need = top_bin(h8, 256, need)
+    m2 = (sk >> 8) == ((b1 << 8) | d1)
+    h8b = np.bincount((sk[m2] & 0xFF).astype(np.int64), minlength=256)
+    d2, need = top_bin(h8b, 256, need)
+    tau = (b1 << 16) | (d1 << 8) | d2
+    gcut = sg[sk == tau][need - 1]
+    bits = np.zeros(len(k), bool)
+    s_ = (sk > tau) | ((sk == tau) & (sg <= gcut))
+    bits[sg[s_]] = True
+    return tau, gcut, bits
+
+
+nh = 0
+for name, gen in pats.items():
+    for cg in (513, 16384, 65536):
+        keys = gen(cg).astype(np.uint32)
+        k = nk(keys)
+        t0, g0, b0 = long_(keys)
+        for t in (
+            set(int(v) for v in np.quantile(k[k > 0], [0.5, 0.9, 0.97, 0.99, 0.995]) if v > 0) if (k > 0).any() else []
+        ):
+            r = from_list(k, t)
+            if r is not None:
+                nh += 1
+                assert (t0, g0) == (r[0], r[1]) and np.array_equal(b0, r[2]), (name, cg, t)
+print(f"hint thresholds checked: {nh}")
 print("ALL EQUAL")

@@ -19,6 +19,7 @@ import torch
 
 import ttnn
 from models.autoports.qwen_qwen4_35b_a3b.tt import pf_desc
+from models.autoports.qwen_qwen4_35b_a3b.tt import prefill_gr as _gr
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import MODEL_DIR
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import inline_source as _inline_source  # noqa: E402
 
@@ -26,6 +27,22 @@ inline_source = functools.lru_cache(maxsize=None)(_inline_source)  # once per pr
 
 KDIR = os.path.join(MODEL_DIR, "kernels", "prefill")  # sources inlined: snapshot-safe
 H = 2048
+# experts reader: each item's GU / D bank reads start at bank (slot % 8) instead of 0 (PFXP_ROT): all cores no longer
+# hit bank 0 first. Same L1 destinations and one barrier per matrix: bitwise
+# Default on after dprof8 (experts kernel 796 -> 763 us at 150 tokens) and results/xrot (bitwise at 150 / 1K / 4K)
+XP_ROT = os.environ.get("QWEN4_PF_XP_ROT", "1") == "1"
+# QWEN4_PF_XP_NOCFLIP=1 (test): the weight reader on NOC 1 and the writer on NOC 0 (default: reader NOC 0, writer NOC 1;
+# dprof12: the reader's time falls with the core row, ~580 us at y 2 vs ~45 us at y 11, the same map in every layer)
+XP_NOCFLIP = os.environ.get("QWEN4_PF_XP_NOCFLIP", "0") == "1"
+# QWEN4_PF_XP_REVROW (default on; results/revrow1: bitwise, 150 tok 0.115 -> 0.111 s, 1K 0.183 -> 0.169 s, experts 766 -> 621 us; 0 reverts): core i reads item-table row ncx - 1 - i (items_dram). The schedule gives the extra items to the
+# lowest rows (ties -> lowest index): with the reader on NOC 0 those are the first core rows, the slowest readers (dprof12)
+XP_REVROW = os.environ.get("QWEN4_PF_XP_REVROW", "1") == "1"
+# QWEN4_PF_XP_DYN=1 (items_dram): no fixed per-core lists: each reader takes the next item of the call from an atomic
+# counter (semaphore 0 on the first core) and hands it to its compute and writer, so fast cores take more items
+XP_DYN = os.environ.get("QWEN4_PF_XP_DYN", "0") == "1"
+# QWEN4_PF_XP_NOCMIX=rows|check (test): half the cores (the first half of the rows / a checkerboard) read weights on NOC 1
+# and write on NOC 0, the rest the default way: each DRAM bank's responses leave on both NOCs' links
+XP_NOCMIX = os.environ.get("QWEN4_PF_XP_NOCMIX", "")
 MAX_ITEMS = 96  # work items per core per call (runtime args 5 + 3 x 96 words)
 WDT = {"bf8": (ttnn.bfloat8_b, 1088), "bf16": (ttnn.bfloat16, 2048)}
 FIDS = {"lofi": ttnn.MathFidelity.LoFi, "hifi2": ttnn.MathFidelity.HiFi2, "hifi3": ttnn.MathFidelity.HiFi3,
@@ -143,8 +160,11 @@ class PfExperts:
                 y.buffer_address(),
                 dst.buffer_address() if dst is not None else 0,
             ]
-            rt = ttnn.RuntimeArgs()
-            if self.items_dram:
+            rt, ca, cdefs = ttnn.RuntimeArgs(), [], []
+            if self.items_dram and _gr.CARGS:  # common args; each core reads its item-table row (its core index)
+                ca = base + [items.buffer_address()]
+                cdefs = [("PF_CARGS", "1"), ("PF_GX", str(int(self.mesh.compute_with_storage_grid_size().x)))]
+            elif self.items_dram:
                 for i, c in enumerate(self.cores):
                     rt[c.x][c.y] = base + [items.buffer_address(), i]
             else:
@@ -164,7 +184,11 @@ class PfExperts:
             assert not rm or dst is not None
             cbs = [cb(0, ttnn.bfloat16, 2048, 64), cb(1, self.wfmt, self.wtb, 512), cb(3, ttnn.bfloat16, 2048, MB * 4),
                    cb(4, self.wfmt, self.wtb, 256), cb(6, ttnn.uint32, 256, 1)]  # fmt: skip
-            if self.items_dram:
+            dyn = XP_DYN and self.items_dram
+            if dyn:  # item hand-over pages (valid, slot, rt0, mb) + the reader's row headers / round counts / row
+                cbs += [cb(2, ttnn.uint32, 64, 2), cb(8, ttnn.uint32, 64, 2),
+                        cb(11, ttnn.uint32, len(self.cores) * 64 + MAX_ITEMS * 4 + self.IW * 4, 1)]  # fmt: skip
+            elif self.items_dram:
                 cbs += [cb(2, ttnn.uint32, self.IW * 4, 1), cb(8, ttnn.uint32, self.IW * 4, 1)]
             if xrm:  # row-major x chunks (32 rows x 16 tiles) + the reader's token-index scratch
                 cbs += [cb(9, ttnn.bfloat16, 2048, 32), cb(10, ttnn.uint32, 128, 1)]
@@ -183,24 +207,54 @@ class PfExperts:
                 + ([("PFXP_WACT", "1")] if (self.split and xrm and self.wact) else [])
                 + ([("PFXP_ITEMS_DRAM", "1"), ("PFXP_IW", str(self.IW))] if self.items_dram else [])
                 + ([("PFXP_GU_STREAM", "1")] if self.gu_stream else [])
+                + ([("PFXP_REVROW", str(len(self.cores)))] if XP_REVROW and self.items_dram and not dyn else [])
+                + (
+                    [
+                        ("PFXP_DYN", "1"),
+                        ("PFXP_NCX", str(len(self.cores))),
+                        ("PFXP_MAXIT", str(MAX_ITEMS)),
+                        ("PFXP_DYN_X", str(self.cores[0].x)),
+                        ("PFXP_DYN_Y", str(self.cores[0].y)),
+                    ]
+                    if dyn
+                    else []
+                )
+                + ([("PFXP_ROT", "1")] if XP_ROT else [])
+                + cdefs
             )
-            kd = lambda src, cfg, extra=(): ttnn.KernelDescriptor(  # noqa: E731
+            kd = lambda src, cfg, extra=(), crs=self.crs: ttnn.KernelDescriptor(  # noqa: E731
                 kernel_source=inline_source(os.path.join(KDIR, src)), source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=defs + list(extra), config=cfg)  # fmt: skip
+                core_ranges=crs, compile_time_args=[], runtime_args=rt, common_runtime_args=ca, defines=defs + list(extra),
+                config=cfg)  # fmt: skip
             dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)
+
             cc = ttnn.ComputeConfigDescriptor(math_fidelity=FIDS[self.fid], math_approx_mode=False, fp32_dest_acc_en=True,
                                               dst_full_sync_en=True)  # fmt: skip
+            def dm_mix():  # two core sets, NOCs swapped on set B (common args only: per-core args are per kernel)
+                assert _gr.CARGS, "XP_NOCMIX needs common runtime args"
+                gy = 1 + max(c.y for c in self.cores)
+                inb = (lambda c: c.y < gy // 2) if XP_NOCMIX == "rows" else (lambda c: (c.x + c.y) % 2 == 1)
+                sets = [[c for c in self.cores if not inb(c)], [c for c in self.cores if inb(c)]]
+                out = []
+                for i, cs in enumerate(sets):
+                    crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cs])
+                    r_noc, w_noc = (ttnn.NOC.NOC_0, ttnn.NOC.NOC_1) if i == 0 else (ttnn.NOC.NOC_1, ttnn.NOC.NOC_0)
+                    out += [kd("pf_xp_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_0, r_noc), [("PFXP_READER", "1")], crs),
+                            kd("pf_xp_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_1, w_noc), (), crs)]  # fmt: skip
+                return out
+
             if rm:
                 modes = [ttnn.UnpackToDestMode.Default] * 64
                 modes[7] = ttnn.UnpackToDestMode.UnpackToDestFp32
                 cc.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
             prog = ttnn.ProgramDescriptor(
-                kernels=[
-                    kd("pf_xp_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default), [("PFXP_READER", "1")]),
-                    kd("pf_xp_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default)),
-                    kd("pf_xp_compute.cpp", cc),
-                ],
-                semaphores=[],
+                kernels=(dm_mix() if XP_NOCMIX else [
+                    kd("pf_xp_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_0,
+                                          ttnn.NOC.NOC_1 if XP_NOCFLIP else ttnn.NOC.RISCV_0_default), [("PFXP_READER", "1")]),
+                    kd("pf_xp_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_1,
+                                          ttnn.NOC.NOC_0 if XP_NOCFLIP else ttnn.NOC.RISCV_1_default)),
+                ]) + [kd("pf_xp_compute.cpp", cc)],
+                semaphores=[ttnn.SemaphoreDescriptor(id=0, core_ranges=self.crs, initial_value=0)] if dyn else [],
                 cbs=cbs,
             )  # fmt: skip
             return prog
@@ -209,6 +263,11 @@ class PfExperts:
             (
                 "pfxp",
                 id(self),
+                XP_NOCFLIP,
+                XP_REVROW,
+                XP_DYN,
+                XP_NOCMIX,
+                _gr.CARGS,
                 npad,
                 xg.buffer_address(),
                 wt.buffer_address(),
@@ -218,6 +277,7 @@ class PfExperts:
                 bool(rm),
                 bool(xrm),
                 os.environ.get("PFXP_PROBE", ""),
+                XP_ROT,
             ),
             build,
         )
@@ -245,20 +305,21 @@ class PfCombine:
 
         def build():
             nu = (Sp // 32) * (64 // self.CG)
-            nc = len(self.cores)
+            cores, crs = _gr._sel(self, nu)
+            nc = len(cores)
             rt = ttnn.RuntimeArgs()
             base = [ys.buffer_address(), wt.buffer_address(), ysh.buffer_address(), out.buffer_address(), Sp // 32]
-            for i, c in enumerate(self.cores):
+            for i, c in enumerate(cores):
                 u0, u1 = i * nu // nc, (i + 1) * nu // nc
                 rt[c.x][c.y] = base + [u0, u1 - u0]
 
             def cb(idx, n):
-                return ttnn.CBDescriptor(total_size=n * 4096, core_ranges=self.crs, format_descriptors=[
+                return ttnn.CBDescriptor(total_size=n * 4096, core_ranges=crs, format_descriptors=[
                     ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.float32, page_size=4096)])  # fmt: skip
 
             kd = lambda src, cfg, defs=(): ttnn.KernelDescriptor(  # noqa: E731
                 kernel_source=inline_source(os.path.join(KDIR, src)), source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=list(defs) + [("PFC_CG", str(self.CG))], config=cfg)  # fmt: skip
+                core_ranges=crs, compile_time_args=[], runtime_args=rt, defines=list(defs) + [("PFC_CG", str(self.CG))], config=cfg)  # fmt: skip
             dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)
             cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
                                               fp32_dest_acc_en=True)  # fmt: skip
@@ -279,6 +340,7 @@ class PfCombine:
         prog = pf_desc.get(
             (
                 "pfcomb",
+                _gr.UPC,
                 id(self),
                 Sp,
                 ys.buffer_address(),
@@ -322,31 +384,40 @@ class PfCombineRM:
         self.cores = [ttnn.CoreCoord(x, y) for y in range(int(g.y)) for x in range(int(g.x))]
         self.crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(int(g.x) - 1, int(g.y) - 1))])
 
-    def run(self, ys, ysh, out=None, gate=False):
-        """gate: ysh is the shared expert's gate [Sp, 32] fp32 (column 0) and ys has the shared expert's 9th slab"""
+    def run(self, ys, ysh, out=None, gate=False, S=None):
+        """gate: ysh is the shared expert's gate [Sp, 32] fp32 (column 0) and ys has the shared expert's 9th slab.
+        S (with PfPlan skip_pad): only the row tiles < ceil(S / 32) are combined; the later output tiles are written
+        as zeros (their slab rows were not computed)"""
         Sp = ysh.shape[-2]
+        nrt = Sp // 32 if S is None else (S + 31) // 32
         if out is None:
             out = ttnn.empty([1, 1, Sp, H], ttnn.float32, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
 
         def build():
-            nu = (Sp // 32) * (64 // self.CG)
-            nc = len(self.cores)
-            rt = ttnn.RuntimeArgs()
+            nu = nrt * (64 // self.CG)
+            nz = (Sp // 32 - nrt) * 64  # zero tiles (rows >= 32 nrt)
+            cores, crs = _gr._sel(self, max(nu, 1))
+            nc = len(cores)
             base = [ys.buffer_address(), ysh.buffer_address(), out.buffer_address(), Sp // 32]
-            for i, c in enumerate(self.cores):
-                u0, u1 = i * nu // nc, (i + 1) * nu // nc
-                rt[c.x][c.y] = base + [u0, u1 - u0]
+            if _gr.CARGS:  # zero tiles: (first, count) of all cores; each core takes its share like the units
+                rt, ca, cdefs = _gr.wargs(self, cores, base, nu, [nrt * 64, nz])
+            else:
+                rt, ca, cdefs = ttnn.RuntimeArgs(), [], []
+                for i, c in enumerate(cores):
+                    u0, u1 = i * nu // nc, (i + 1) * nu // nc
+                    z0, z1 = i * nz // nc, (i + 1) * nz // nc
+                    rt[c.x][c.y] = base + [u0, u1 - u0, nrt * 64 + z0, z1 - z0]
 
             def cb(idx, fmt, page, n):
-                return ttnn.CBDescriptor(total_size=n * page, core_ranges=self.crs, format_descriptors=[
+                return ttnn.CBDescriptor(total_size=n * page, core_ranges=crs, format_descriptors=[
                     ttnn.CBFormatDescriptor(buffer_index=idx, data_format=fmt, page_size=page)])  # fmt: skip
 
-            defs = [("PFC_CG", str(self.CG))] + ([("PFC_SHG", "1")] if gate else [])
+            defs = [("PFC_CG", str(self.CG))] + ([("PFC_SHG", "1")] if gate else []) + cdefs
             K = 9 if gate else 8
             kd = lambda src, cfg, extra=(): ttnn.KernelDescriptor(  # noqa: E731
                 kernel_source=inline_source(os.path.join(KDIR, src)),
-                source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE, core_ranges=self.crs, compile_time_args=[],
-                runtime_args=rt, defines=defs + list(extra), config=cfg)  # fmt: skip
+                source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE, core_ranges=crs, compile_time_args=[],
+                runtime_args=rt, common_runtime_args=ca, defines=defs + list(extra), config=cfg)  # fmt: skip
             dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)
             cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
                                               fp32_dest_acc_en=True, dst_full_sync_en=True)  # fmt: skip
@@ -362,12 +433,23 @@ class PfCombineRM:
                 ],
                 semaphores=[],
                 cbs=[cb(0, ttnn.bfloat16, 2048, 2 * CG), cb(1, ttnn.bfloat16, 2048, K * CG), cb(2, ttnn.float32, 4096, 2),
-                     cb(3, ttnn.float32, 4096, 2)],
+                     cb(3, ttnn.float32, 4096, 2), cb(4, ttnn.float32, 4096, 1)],
             )  # fmt: skip
             return prog
 
         prog = pf_desc.get(
-            ("pfcombr", id(self), Sp, bool(gate), ys.buffer_address(), ysh.buffer_address(), out.buffer_address()),
+            (
+                "pfcombr",
+                _gr.UPC,
+                _gr.CARGS,
+                id(self),
+                Sp,
+                nrt,
+                bool(gate),
+                ys.buffer_address(),
+                ysh.buffer_address(),
+                out.buffer_address(),
+            ),
             build,
         )
         ttnn.generic_op([ys, ysh, out], prog)
@@ -386,15 +468,17 @@ def rm_table(dst, wf_sorted, idx=None):
     return t
 
 
-def xp_tables(ids, wts, S, Sp, shared=False):
+def xp_tables(ids, wts, S, Sp, shared=False, skip_pad=False):
     """scatter_tables + rm_table(dst, wsr, idx) in one vectorized pass (host ~0.4 ms at 8K tokens vs ~2 ms; same plan
     and table bytes): routes of S real tokens (padded tokens [S, Sp) get experts 0..7 with weight 0) -> (plan [(e,
     row0, rows_padded, n)], int32 table [npad / 32, 96] = destination rows | routing weight bits | token per sorted
     row). shared: the shared expert as slot 256 over all Sp tokens after the routed rows (weight 1, 9th slab rows
-    8 Sp + t; the spare rows move to 9 Sp ..: slabs [9 Sp + 32, 2048])"""
+    8 Sp + t; the spare rows move to 9 Sp ..: slabs [9 Sp + 32, 2048]). skip_pad (PFPLAN_SKIPPAD): only the tokens
+    < S32 = 32 ceil(S / 32) (routed padding and shared rows); the slab layout stays Sp-based"""
     NE, K = 256, 8
-    idf = torch.cat([ids.long(), torch.arange(K).repeat(Sp - S, 1)]) if Sp > S else ids.long()
-    wf = torch.cat([wts.float(), torch.zeros(Sp - S, K)]) if Sp > S else wts.float()
+    Se = (S + 31) // 32 * 32 if skip_pad else Sp  # tokens planned
+    idf = torch.cat([ids.long(), torch.arange(K).repeat(Se - S, 1)]) if Se > S else ids.long()
+    wf = torch.cat([wts.float(), torch.zeros(Se - S, K)]) if Se > S else wts.float()
     e = idf.reshape(-1)
     order = torch.sort(e.to(torch.int16), stable=True).indices  # pairs t K + k by expert, token order kept
     counts = torch.bincount(e, minlength=NE)
@@ -404,7 +488,7 @@ def xp_tables(ids, wts, S, Sp, shared=False):
     es = e[order]
     rows = row0[es] + torch.arange(order.numel()) - first[es]
     nr = int(padded.sum())
-    npad = nr + (Sp if shared else 0)
+    npad = nr + (Se if shared else 0)
     tab = torch.zeros(npad, 3, dtype=torch.int32)
     tab[:, 0] = (K + shared) * Sp + (torch.arange(npad) % 32)  # padded sorted rows -> the spare tile row
     tok = order // K
@@ -414,12 +498,23 @@ def xp_tables(ids, wts, S, Sp, shared=False):
     cl, rl, pl = counts.tolist(), row0.tolist(), padded.tolist()
     plan = [(ex, rl[ex], pl[ex], cl[ex]) for ex in range(NE) if cl[ex]]
     if shared:
-        t = torch.arange(Sp)
+        t = torch.arange(Se)
         tab[nr:, 0] = (K * Sp + t).to(torch.int32)
-        tab[nr:, 1] = torch.ones(Sp).view(torch.int32)
+        tab[nr:, 1] = torch.ones(Se).view(torch.int32)
         tab[nr:, 2] = t.to(torch.int32)
-        plan.append((NE, nr, Sp, Sp))
+        plan.append((NE, nr, Se, Se))
     return plan, tab.reshape(npad // 32, 32, 3).permute(0, 2, 1).reshape(npad // 32, 96).contiguous()
+
+
+# QWEN4_PF_PLAN_FAST4 (default on; 0 reverts): the plan kernel's item schedule (core 0) with a heap and one pass
+# (PFPLAN_FAST4), same bytes as the reference scan (tests/test_prefill_plan.py)
+PLAN_FAST4 = os.environ.get("QWEN4_PF_PLAN_FAST4", "1") == "1"
+# QWEN4_PF_PLAN_ZDMA (with FAST4; default on, results/zdma1: same bytes, Sp 160 0.197 -> 0.127 ms per call; 0 reverts): core 0 zeroes its item rows by NOC reads of the hardware zero region, not a store loop
+PLAN_ZDMA = os.environ.get("QWEN4_PF_PLAN_ZDMA", "1") == "1"
+# QWEN4_PF_PLAN_NV: the plan kernel's private counters / lists as plain (non-volatile) L1 pointers
+PLAN_NV = os.environ.get("QWEN4_PF_PLAN_NV", "0") == "1"
+# QWEN4_PF_PLAN_LOC (default on; results/ploc1: same bytes, per call Sp 160 0.127 -> 0.104 ms, 1K 0.280 -> 0.226, 8K 1.569 -> 1.254; 0 reverts): the plan kernel's histogram in RISC local memory, the item sort by counting (same bytes)
+PLAN_LOC = os.environ.get("QWEN4_PF_PLAN_LOC", "1") == "1"
 
 
 class PfPlan:
@@ -443,39 +538,54 @@ class PfPlan:
         """table pages to allocate: every expert adds at most one partial tile-row"""
         return Sp * 8 // 32 + 256 + (Sp // 32 if shared else 0)
 
-    def scratch(self, Sp, idb):
+    def scratch(self, Sp, idb, wtile=False):
         al = lambda a: (a + 63) // 64 * 64  # noqa: E731
         own = -(-256 // self.NC)
         ni = self.rows_max(Sp)  # items: at least one row tile each
         ncx = len(self.xpk.cores)
         a = al(16 * 2 * 256 * idb) + 256 * 8 + al(own * 4) + own * Sp * 4
-        a = al(a) + 8 * Sp * 4
+        a = al(a) + (Sp * 64 if wtile else 8 * Sp * 4)  # weights: TILE faces 0 / 2 per 32 tokens, or [8][Sp]
         a = al(a) + 8 * 96 * 4
-        a = al(a) + 4 * (4 * ni + ncx + ni)
-        return al(a) + self.xpk.IW * 4 + 64
+        a = al(a) + 4 * (4 * ni + ncx + ni + ncx)
+        return al(a) + ncx * self.xpk.IW * 4 + 64  # item rows (FAST4: all cores' rows; reference: one row)
 
-    def run(self, ids, w, tab, items, S, Sp, shared=True):
+    def run(self, ids, w, tab, items, S, Sp, shared=True, skip_pad=False):
+        """w: fp32 ROW_MAJOR [8, Sp] (0 past S), or (PFPLAN_WTILE) the TILE [Sp, 8] device softmax (rows >= S
+        zeroed in the kernel)"""
         assert Sp % 32 == 0 and Sp <= 8192, Sp  # pair indices / item counts sized for <= 8192 tokens per pass
+        wtile = w.layout == ttnn.TILE_LAYOUT
+        assert not wtile or (w.dtype == ttnn.float32 and w.shape[-2] == Sp), (w.dtype, w.shape)
         id16 = ids.dtype == ttnn.uint16
         assert id16 or ids.dtype == ttnn.uint32, ids.dtype
 
         def build():
             ncx = len(self.xpk.cores)
-            rt = ttnn.RuntimeArgs()
-            for i, c in enumerate(self.cores):
-                rt[c.x][c.y] = [ids.buffer_address(), w.buffer_address(), tab.buffer_address(), items.buffer_address(),
-                                S, Sp, i, self.NC, ncx]  # fmt: skip
-            sz = self.scratch(Sp, 2 if id16 else 4)
+            rt, ca, cdefs = ttnn.RuntimeArgs(), [], []
+            args = [ids.buffer_address(), w.buffer_address(), tab.buffer_address(), items.buffer_address(), S, Sp]
+            if _gr.CARGS:  # common args; core c = its index (the plan cores are the first NC in the grid order)
+                ca = args + [0, self.NC, ncx]
+                cdefs = [("PF_CARGS", "1"), ("PF_GX", str(int(self.mesh.compute_with_storage_grid_size().x)))]
+            else:
+                for i, c in enumerate(self.cores):
+                    rt[c.x][c.y] = args + [i, self.NC, ncx]
+            sz = self.scratch(Sp, 2 if id16 else 4, wtile)
             cbs = [ttnn.CBDescriptor(total_size=sz, core_ranges=self.crs, format_descriptors=[
                 ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=sz)])]  # fmt: skip
             defs = [("PFPLAN_MB", str(self.xpk.mb)), ("PFPLAN_IW", str(self.xpk.IW))]
             defs += ([("PFPLAN_SHARED", "1")] if shared else []) + ([("PFPLAN_ID16", "1")] if id16 else [])
+            defs += [("PFPLAN_FAST4", "1")] if PLAN_FAST4 else []
+            defs += [("PFPLAN_ZDMA", "1")] if PLAN_FAST4 and PLAN_ZDMA else []
+            defs += [("PFPLAN_NV", "1")] if PLAN_NV else []
+            defs += [("PFPLAN_LOC", "1")] if PLAN_LOC else []
+            defs += [("PFPLAN_SKIPPAD", "1")] if skip_pad else []
+            defs += [("PFPLAN_WTILE", "1")] if wtile else []
+            defs += cdefs
             prog = ttnn.ProgramDescriptor(
                 kernels=[
                     ttnn.KernelDescriptor(
                         kernel_source=inline_source(os.path.join(KDIR, "pf_plan_dm.cpp")),
                         source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE, core_ranges=self.crs,
-                        compile_time_args=[], runtime_args=rt, defines=defs,
+                        compile_time_args=[], runtime_args=rt, common_runtime_args=ca, defines=defs,
                         config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0,
                                                                  noc=ttnn.NOC.RISCV_0_default))
                 ],
@@ -488,6 +598,13 @@ class PfPlan:
             (
                 "pfplan",
                 id(self),
+                PLAN_FAST4,
+                PLAN_ZDMA,
+                PLAN_NV,
+                PLAN_LOC,
+                _gr.CARGS,
+                bool(skip_pad),
+                wtile,
                 S,
                 Sp,
                 bool(shared),

@@ -72,7 +72,7 @@ class GdnChunkFp32:
             ttnn.deallocate(t)
         return out
 
-    def run(self, q, k, v, g, beta, S0, consts):
+    def run(self, q, k, v, g, beta, S0, consts, nvalid=None):
         """q, k [1, Sp, 512] / v [1, Sp, 1024] bf16 flat (raw conv outputs), g / beta [1, Sp, 8] fp32, S0 [1, 8, 128,
         128] fp32 -> (o [8, Sp, 128] fp32 TILE head-major, S [1, 8, 128, 128] fp32)"""
         Sp = q.shape[-2]
@@ -87,12 +87,16 @@ class GdnChunkFp32:
         o = ttnn.empty([BH, NC * C, V], ttnn.float32, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
         fs = ttnn.empty([BH, K, V], ttnn.float32, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
         ins = [vbeta, nkd, qdecay, intra, kdec, dl, tinv, s0]
-        self._scan(ins, o, fs, NC)
+        ncv = NC if nvalid is None else max(1, min(NC, -(-int(nvalid) // C)))
+        self._scan(ins, o, fs, NC, ncv)
         for t in (vbeta, nkd, qdecay, intra, kdec, dl, tinv):
             ttnn.deallocate(t)
         return o, ttnn.reshape(fs, (1, BH, K, V))
 
-    def _scan(self, ins, o, fs, NC):
+    def _scan(self, ins, o, fs, NC, ncv=None):
+        """ncv < NC (Opts.gdn_trunc): only chunks 0 .. ncv - 1 are scanned (the later ones hold padding rows only,
+        g = 0 and beta = 0: exact identity steps on the state); their output rows are written as zeros"""
+        trunc = ncv is not None and ncv < NC
         Ct, Kt, Vt, Vtf = 1, K // 32, self.Vtl, self.Vt
         cc, ck, cv, kv, kc = Ct * Ct, Ct * Kt, Ct * Vt, Kt * Vt, Kt * Ct
         f32 = ttnn.float32
@@ -114,14 +118,15 @@ class GdnChunkFp32:
         addrs = [t.buffer_address() for t in ins]
         rrt, wrt, crt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for h, vb, c in self.cores:
-            rrt[c.x][c.y] = [h, vb, NC] + addrs
-            wrt[c.x][c.y] = [h, vb, NC, o.buffer_address(), fs.buffer_address()]
-            crt[c.x][c.y] = [NC]
+            rrt[c.x][c.y] = [h, vb, NC] + addrs + ([ncv] if trunc else [])
+            wrt[c.x][c.y] = [h, vb, NC, o.buffer_address(), fs.buffer_address()] + ([ncv] if trunc else [])
+            crt[c.x][c.y] = [NC] + ([ncv] if trunc else [])
 
         def kd(src, cfg, cta, rta):
             return ttnn.KernelDescriptor(kernel_source=inline_source(os.path.join(KDIR, src)),
                                          source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                                         core_ranges=self.crs, compile_time_args=cta, runtime_args=rta, config=cfg)  # fmt: skip
+                                         core_ranges=self.crs, compile_time_args=cta, runtime_args=rta, config=cfg,
+                                         defines=[("GDN_NCV", "1")] if trunc else [])  # fmt: skip
 
         cc_ = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True,
                                            math_approx_mode=False, dst_full_sync_en=False)  # fmt: skip

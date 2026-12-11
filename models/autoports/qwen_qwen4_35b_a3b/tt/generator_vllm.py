@@ -274,6 +274,7 @@ class Qwen4TTForCausalLM:
         )
         mode = getattr(cc, "mamba_cache_mode", None) or "none"
         mamba_len = getattr(cc, "mamba_block_size", None) or vllm_config.model_config.max_model_len
+        ckb = int(os.environ.get("QWEN4_PF_CKPT_BLOCKS", "0")) if mode == "align" else 0
         gdn = MambaSpec(
             shapes=shapes,
             dtypes=dtypes,
@@ -281,6 +282,15 @@ class Qwen4TTForCausalLM:
             mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
             mamba_cache_mode=mode,
             num_speculative_blocks=0,
+            # QWEN4_PF_CKPT_BLOCKS=1 (align mode): one prefill checkpoint block per request. vLLM then schedules an
+            # agent call's new tokens in one step past the last cacheable block boundary, and the generator writes
+            # the state at that boundary into the reserved block (generator.prefill: checkpoint_positions). With 0,
+            # vLLM ends the chunk at that boundary and the tail is a second prefill step (agentic soak agt1:
+            # 2-3 steps per call at ~270 ms fixed each)
+            num_prefill_checkpoint_blocks=ckb,
+            # vLLM requires an alignment with checkpoint blocks: checkpoint offsets from the query start are multiples
+            # of it. The attention block keeps the cut on a prefix-cache boundary (and a GDN 32-token chunk boundary)
+            prefill_checkpoint_alignment=block if ckb else None,
             # none: one state block per request for its whole life (a multiple of the attention block);
             # align: state blocks have the attention block size.  0 prefill checkpoint blocks: vLLM ends a chunk at the
             # last cacheable position instead (>>> REAL MODEL may set num_prefill_checkpoint_blocks=1 and write them).
@@ -455,7 +465,15 @@ class Qwen4TTForCausalLM:
         if sampling_params is not None and any(inter) and final_mask is None:
             raise ValueError("device sampling requested for an intermediate prefill chunk")
         pt = torch.as_tensor(page_table)
+        pf = getattr(self.model, "pf", None)  # device runs of this step: Prefill.run's per-chunk (rows, s) record
+        ch = pf.timing.setdefault("chunks", []) if pf is not None and hasattr(pf, "timing") else None
+        n0 = len(ch) if ch is not None else 0
         outs = self.model.prefill(tokens, starts, ends, pt, slots, mamba_state, sampling_params, inter)
+        runs = (
+            [[int(r), int(pf.padded(int(r))), round(float(s) * 1e3, 2)] for r, s in ch[n0:]] if ch is not None else None
+        )
+        if ch is not None and len(ch) > 4096:
+            del ch[: len(ch) - 1024]
         self.stats["prefill"] += 1
         if sampling_params is not None:
             # an intermediate row (state in the model, prefill_sampling_mask False) samples nothing: its token is
@@ -468,8 +486,16 @@ class Qwen4TTForCausalLM:
                 n, 1, V
             )
             self.stats["host_sampled"] += 1
-        self._log_step(kind="prefill", rows=n, starts=starts, ends=ends, intermediate=inter,
-                       device_sampling=sampling_params is not None, ms=(time.time() - t0) * 1e3)  # fmt: skip
+        self._log_step(
+            kind="prefill",
+            rows=n,
+            starts=starts,
+            ends=ends,
+            intermediate=inter,
+            device_sampling=sampling_params is not None,
+            ms=(time.time() - t0) * 1e3,
+            runs=runs,
+        )  # fmt: skip  # runs: [[rows, padded rows, ms], ...] one per device run
         return (out, torch.zeros(n, dtype=torch.int64)) if self.request_specific_rope else out
 
     # ---- decode -----------------------------------------------------------------------------------------------------

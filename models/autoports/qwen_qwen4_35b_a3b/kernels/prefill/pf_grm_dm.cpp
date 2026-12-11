@@ -5,6 +5,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/prefill/pf_grm.hpp"
+#include "models/autoports/qwen_qwen4_35b_a3b/kernels/prefill/pf_cargs.hpp"
 
 using namespace pfgm;
 
@@ -15,11 +16,11 @@ FORCE_INLINE uint64_t page(uint32_t addr, uint32_t p, uint32_t tb) {
 }  // namespace
 
 void kernel_main() {
-    const uint32_t d = get_arg_val<uint32_t>(0);
-    const uint32_t h = get_arg_val<uint32_t>(1);
-    const uint32_t c = get_arg_val<uint32_t>(2);
-    const uint32_t u0 = get_arg_val<uint32_t>(3);
-    const uint32_t nu = get_arg_val<uint32_t>(4);
+    const uint32_t d = pfca::arg(0);
+    const uint32_t h = pfca::arg(1);
+    const uint32_t c = pfca::arg(2);
+    const uint32_t u0 = pfca::u0(3);
+    const uint32_t nu = pfca::n(3);
     for (uint32_t i = u0; i < u0 + nu; i++) {
 #if defined(PFGM_READER)
         cb_reserve_back(CB_D, ND);

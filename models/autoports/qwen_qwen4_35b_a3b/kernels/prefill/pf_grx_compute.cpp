@@ -13,11 +13,12 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/prefill/pf_grx.hpp"
+#include "models/autoports/qwen_qwen4_35b_a3b/kernels/prefill/pf_cargs.hpp"
 
 using namespace pfgx;
 
 void kernel_main() {
-    const uint32_t nu = get_arg_val<uint32_t>(7);
+    const uint32_t nu = pfca::n(6);
     compute_kernel_hw_startup(CB_U, CB_O);
     for (uint32_t w = 0; w < nu; w++) {
         cb_wait_front(CB_U, 4);

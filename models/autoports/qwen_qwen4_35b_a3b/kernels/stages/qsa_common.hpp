@@ -181,6 +181,10 @@ struct Plan {
     uint32_t B, NC, TR, CH, P, cp, qp, qt, any_sparse;  // attention: cp chunks per partial, qp partials per core
     uint32_t Bh;   // 1 + the last active slot (slots are often mostly empty: helpers follow the active span, not B)
     uint32_t err;  // the batch's tile rows exceed MAXTR per score core: rows capped, every output row NaN (fail loud)
+    // indexer split by sequence over the 4 chips (QSA_SPLIT; tt/mk/qsa_stage.py): this chip scores the contiguous
+    // quarter [trb(i), trb(i) + ntr) of user i's ntr_g = ceil(cg / 32) compressed-key tile rows; the owner merges the
+    // top-k over the chips (br_coordinate). chip / split are set before make() (Ctx::load_plan)
+    uint32_t chip, split_en, split;  // split: split_en (build) and this step needs it (QSA_SPLIT_MIN_CG, make())
     uint32_t hlp;  // helpers per user: 2 (Bh <= NC / 8): core NC - 1 - u runs user u's prologue part 2a (q, k row),
                    // core NC - 1 - Bh - u part 2b (v row, gates); 1 (Bh <= NC / 4): core NC - 1 - u both; 0: the
                    // owner does. Helpers score nothing (the score cores are [0, NC - hlp Bh)) and never are an owner
@@ -193,12 +197,26 @@ struct Plan {
         TR = CH = 0;
         any_sparse = 0;
         Bh = 0;
+        split = 0;
+#if defined(QSA_SPLIT)
+        if (split_en) {  // the step splits iff some user has >= QSA_SPLIT_MIN_CG compressed groups (same on every chip)
+            for (uint32_t i = 0; i < B; ++i) {
+                const int32_t ps = pos[i];
+                if (ps >= 0 && (static_cast<uint32_t>(ps) + 1) / GROUP >= QSA_SPLIT_MIN_CG) {
+                    split = 1;
+                }
+            }
+        }
+#endif
         for (uint32_t i = 0; i < B; ++i) {
             UserPlan& p = u[i];
             const int32_t ps = pos[i];
             p.n = ps >= 0 ? static_cast<uint32_t>(ps) + 1 : 0;
             p.cg = p.n / GROUP;
             p.ntr = p.cg > TOPK_G ? (p.cg + 31) / 32 : 0;
+            if (split && p.ntr) {  // this chip's quarter (>= 4 rows each: cg > 512 -> ntr_g >= 17)
+                p.ntr = (chip + 1) * p.ntr / 4 - chip * p.ntr / 4;
+            }
 #if defined(QSA_DBG_QUARTER)  // timing ablation: score / top-k over the first quarter of the tile rows (the per-chip
                               // key work of an indexer split by sequence over 4 chips, without its exchange)
             if (p.ntr > 4 * (TOPK_G / 32 + 1)) {
@@ -265,7 +283,10 @@ struct Plan {
     // OFF: measured round 1 -2.4 / -9.5 µs (4K / 32K) but the owner's two dependent pulls added ~6.5 µs to round 2
     // (net +5 / -1); kept for a one-shot pull (coarse + all fine bins in one read per reducer)
     uint32_t red() const { return (QSA_RED_ON && Bh == 1 && NC >= (QSA_RED_MODE == 3 ? 2 * NRED : 24)) ? NRED : 0; }
-    bool w4() const { return QSA_W4 && Bh == 1 && qp == 1; }
+    bool w4() const { return QSA_W4 && !split && Bh == 1 && qp == 1; }
+    // split: global tile-row index of user i's first local tile row, and whether this chip holds its last tile row
+    uint32_t trb(uint32_t i) const { return split ? chip * ((u[i].cg + 31) / 32) / 4 : 0; }
+    bool last_tr(uint32_t i) const { return !split || chip == 3; }
     uint32_t p2_user(uint32_t c, uint32_t& mask) const {
         uint32_t v = B;
         mask = 3;

@@ -315,6 +315,37 @@ def gaps(args, mesh, st, ds, B):
 
             print(f"  qsa layer {L} phases (B {B}):", flush=True)
             QS.phase_report(st.qsa_stage.read(t, "ts")[0], B)
+    # per-stage timeline inside the last layer program of each kind (with L1 pools on, a kind's programs share one probe
+    # array: the marks are the last one's): stage end (max over cores, data-movement RISCs) from the program's first
+    # kernel start, and the time since the previous stage end (the stage's share of the serial chain)
+    lay = [L for L in ds.handles if L in ds.handles]
+    for L in sorted({max((x for x in lay if (x in st.qsa) == q), default=None) for q in (False, True)} - {None}):
+        h = ds.handles[L]
+        mk = h.prog.marks() if hasattr(h, "prog") else None
+        slot = getattr(h, "mark_slot", None)
+        if not mk or not slot:
+            print(f"  layer{L} stages: no marks", flush=True)
+            continue
+        best, t0s = {}, []
+        for c, m in mk.items():
+            starts = [int(v[w]) for v in m.values() for w in (96, 97) if int(v[w]) > 0]
+            if not starts:
+                continue
+            t0 = min(starts)
+            for st_ in h.b.stages:
+                k = slot.get(st_.index)
+                if k is None:
+                    continue
+                ends = [int(v[o + k]) for v in m.values() for o in (0, 32) if int(v[o + k]) > 0
+                        and ((int(v[o + k]) - t0) % (1 << 32)) < 1350 * 5000]  # fmt: skip
+                if ends:
+                    best[st_.name] = max(best.get(st_.name, 0.0), ((max(ends) - t0) % (1 << 32)) / 1350.0)
+        prev, parts = 0.0, []
+        for n, t in sorted(best.items(), key=lambda kv: kv[1]):
+            parts.append(f"{n} {t:.1f} (+{t - prev:.1f})")
+            prev = t
+        print(f"  layer{L} {'qsa' if L in st.qsa else 'gdn'} stages (end us, max over chips; +since previous end): "
+              + ", ".join(parts), flush=True)  # fmt: skip
     for kind, h in (("ple", getattr(ds, "ple_handle", None)), ("head", ds.head)):  # per-stage ends in the trace
         if h is None or h.prog.marks() is None:
             continue

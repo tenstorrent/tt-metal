@@ -24,6 +24,8 @@ from .builder import DEFAULT_RPB, Call, Stage
 from .fabric_ar import TB, WORD, l1_shards
 
 MK_SYNC_WORDS = 64  # far_mk.hpp
+I32_BIAS = 0x4B000000  # far_mk.hpp sum4_i32: dtype "i32" word = value + I32_BIAS (value < 2^23)
+I32_RES = (4 * I32_BIAS) & 0xFFFFFFFF  # result word = I32_RES + sum
 from .matvec import Matvec, OutL1
 
 DEFAULT_LANES = ((10, 8), (10, 9))  # outside the reader rectangles, at the end of the free-core order
@@ -124,8 +126,11 @@ class FabricAllReduceStage(Stage):
 
     def __init__(self, name, out: ArOut, *, lanes=DEFAULT_LANES, sched="auto", nbuf: int | None = None,
                  pkt_tiles: int = 2, grp: int = 4, producers=None, dtype: str = "bf16", ntiles: int = 64,
-                 rows: int | None = None):  # fmt: skip
+                 rows: int | None = None, skippable: bool = False):  # fmt: skip
         self.name, self.out = name, out
+        # skippable (core producers, the program's leading all-reduces only; the QSA split's exchanges): every launch
+        # one producer adds 1 (run) / 2 (skip all of them) to the lanes' "far_xskip" semaphore (far_mk.hpp C::SKIP)
+        self.skippable = skippable
         self.lanes = [tuple(l) for l in lanes]
         self.L = len(self.lanes)
         assert self.L in (1, 2)
@@ -138,6 +143,13 @@ class FabricAllReduceStage(Stage):
         self.producers = [tuple(c) for c in producers] if producers is not None else None
         # dtype "fp32" (core producers only): an fp32 all-reduce (fp32 sum, no rounding) of ntiles column tiles of
         # `rows` packed rows each (its own CBs, nbuf 1 for every all-reduce of the program); ntiles / rows: Geometry
+        # dtype "i32" (core producers only): as "fp32" (same CBs / geometry / packets) but the lane sums the 4 words as
+        # uint32 (mod 2^32, exact, order-free): producers send v + I32_BIAS (a normal fp32 bit pattern, so no unpack /
+        # pack path can flush it), the result is sum + 4 I32_BIAS (mod 2^32) = 0x2C000000 + sum (normal for sum < 2^23).
+        # A gather: one chip sends BIAS + v in its own words, the others BIAS + 0.
+        self.i32 = dtype == "i32"
+        if self.i32:
+            dtype = "fp32"
         self.dtype, self.ntiles, self.rows = dtype, ntiles, rows
         if dtype == "fp32" and producers is None:
             raise ValueError("the fp32 all-reduce takes core producers")
@@ -179,6 +191,9 @@ class FabricAllReduceStage(Stage):
             if b.cb_reqs[key]["pages"] != n:
                 raise ValueError("all-reduce stages of one program need the same batch / schedule")
         self.own_sem = b.sem("far_own", lanes)
+        self.skip_sem = b.sem("far_xskip", lanes) if self.skippable else 0
+        if self.skippable and self.producers is None:
+            raise ValueError(f"{self.name}: skippable needs core producers")
         self.fab_sems = [[b.sem(("far_fab", d, k), lanes) for k in range(2)] for d in range(2)]
         self.addr_sem = b.sem("far_addr", b.rect_cores)
         o = self.out
@@ -217,14 +232,20 @@ class FabricAllReduceStage(Stage):
             raise ValueError("every all-reduce of a program needs the same schedule")
         # landing slots follow the lanes' iteration count over every all-reduce: one NBUF per program when an fp32
         # all-reduce (own CBs, NBUF 1) is in it
-        if self.nbuf > 1 and any(x.dtype == "fp32" for x in st):
+        if self.nbuf > 1 and (any(x.dtype == "fp32" for x in st) or os.environ.get("QMK_FAR_FORCE_NBUF1") == "1"):
             if self.nbuf_req:
                 raise ValueError(f"{self.name}: nbuf {self.nbuf_req} next to an fp32 all-reduce")
             self.nbuf = 1
             for q in range(4):
                 b.cb_reqs[("far_land", q)]["pages"] = self.geom.qp
         k, K = st.index(self), len(st)
+        if self.skippable and not all(x.skippable for x in st[:k]):
+            raise ValueError(f"{self.name}: skippable all-reduces must be the program's leading ones")
         self.first, self.last, self.defer = k == 0, k == K - 1, k + self.nbuf >= K
+        # CB_OWN address publish: every core-producer all-reduce (its producers' own ADDR_SEM), and the FIRST FarMatvec
+        # one (the readers' far_addr, one CB_OWN for all of them; not necessarily the program's first all-reduce: e.g. the
+        # QSA split's i32 exchanges run before out_proj's)
+        self.pub = self.producers is not None or self is next(x for x in st if x.producers is None)
         self.own_target = self.src.out.targets[self.lanes[0]]
 
     def tensors(self):
@@ -272,8 +293,9 @@ class FabricAllReduceStage(Stage):
                       OWN_SEM=self.own_sem, OWN_TARGET=self.own_target, FIRST=int(self.first), LAST=int(self.last),
                       DEFER=int(self.defer), CSEM=self.csem, NRECT=len(prects),
                       ADDR_SEM=self.addr_sem if self.producers is None else self.addr_sem_p,
-                      PUB=int(self.first or self.producers is not None), PB=gm.pb,
-                      RESB=gm.resb if gm.f32 else gm.qp * TB, F32=int(gm.f32),
+                      PUB=int(self.pub), PB=gm.pb, SKIP=int(self.skippable), XSKIP_SEM=self.skip_sem,
+                      NPROD=len(self.producers) if self.producers is not None else 0,
+                      RESB=gm.resb if gm.f32 else gm.qp * TB, F32=2 if self.i32 else int(gm.f32),
                       HW_A=self.cb_own, HW_B=self.cb_l[0], HW_OUT=self.cb_red, SLICE_T=self.out.slice_t,
                       SLICE_IDX=int(os.environ.get("QMK_AR_SLICE_IDX", "1") == "1"))  # fmt: skip
         if self.sched == 1 and self.topology(b) != "torus":

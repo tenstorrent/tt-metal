@@ -36,7 +36,7 @@
 
 namespace pfxp {
 constexpr uint32_t CB_X = 0, CB_W = 1, CB_IT = 2, CB_ACT = 3, CB_DW = 4, CB_OUT = 5, CB_DST = 6, CB_WT = 7, CB_ITW = 8,
-                   CB_XRM = 9, CB_TOK = 10;
+                   CB_XRM = 9, CB_TOK = 10, CB_DYN = 11;
 constexpr uint32_t KT = 64, XC = 16;                           // K tiles, x chunk (tiles)
 constexpr uint32_t NT = 64;                                    // output column tiles
 constexpr uint32_t X_TB = 2048, Y_TB = 4096, W_TB = PFXP_WTB;  // weight tile bytes: bf8 1088, bf16 2048

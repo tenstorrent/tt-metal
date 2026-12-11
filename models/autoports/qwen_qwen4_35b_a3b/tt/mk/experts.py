@@ -237,9 +237,10 @@ class Experts(Stage):
         # experts dealt to the reader groups by id (xp_io IDDEAL): a row's sums do not depend on the other rows' experts
         # (batch invariance; iddeal: B 8 / 16 row 0 with 15 different neighbours bitwise equal over 108 steps, L0 / L3 /
         # L27). B 1: by union position (the union is the row's own experts: invariant anyway, and evenly dealt).
-        # QMK_XP_IDDEAL=0 / 1 forces it
+        # QMK_XP_IDDEAL=0 / 1 forces it. QMK_XP_IDDEAL=2: row-rank dealing (row r's k-th smallest expert -> group
+        # k % RPB): batch invariant like 1, and one row's experts evenly dealt (bitwise the B 1 default at one row)
         idd = os.environ.get("QMK_XP_IDDEAL")
-        idd = int(idd == "1") if idd is not None else int(b.batch > 1)
+        idd = {"1": 1, "2": 2}.get(idd, 0) if idd is not None else int(b.batch > 1)
         io = dict(BATCH=b.batch, TOPK=TOPK, RPB=rd.rpb, L1=self.l1, L2=self.l2, DH=self.dh, DA=self.da, PTR=b.ptr,
                   IDDEAL=idd,
                   M=self.M, KS=self.ks, NP=self.np, NS=self.ns,

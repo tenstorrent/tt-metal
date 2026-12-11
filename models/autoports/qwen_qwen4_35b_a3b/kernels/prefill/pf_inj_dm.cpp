@@ -5,6 +5,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/prefill/pf_inj.hpp"
+#include "models/autoports/qwen_qwen4_35b_a3b/kernels/prefill/pf_cargs.hpp"
 
 using namespace pfin;
 
@@ -15,14 +16,14 @@ FORCE_INLINE uint64_t page(uint32_t addr, uint32_t p) {
 }  // namespace
 
 void kernel_main() {
-    const uint32_t y = get_arg_val<uint32_t>(0);
-    const uint32_t c = get_arg_val<uint32_t>(1);
+    const uint32_t y = pfca::arg(0);
+    const uint32_t c = pfca::arg(1);
     uint32_t r[4];
     for (uint32_t b = 0; b < 4; b++) {
-        r[b] = get_arg_val<uint32_t>(2 + b);
+        r[b] = pfca::arg(2 + b);
     }
-    const uint32_t u0 = get_arg_val<uint32_t>(6);
-    const uint32_t nu = get_arg_val<uint32_t>(7);
+    const uint32_t u0 = pfca::u0(6);
+    const uint32_t nu = pfca::n(6);
     for (uint32_t u = u0; u < u0 + nu; u++) {
         const uint32_t i = u / (NT / CG), n0 = (u % (NT / CG)) * CG;
 #if defined(PFI_READER)

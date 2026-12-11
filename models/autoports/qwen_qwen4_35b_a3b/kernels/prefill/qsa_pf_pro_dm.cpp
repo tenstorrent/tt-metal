@@ -17,8 +17,15 @@ FORCE_INLINE uint64_t pg(uint32_t addr, uint32_t page, uint32_t p) {
 void kernel_main() {
     Args a;
     QPRO_ARGS(a)
+    // -DQPRO_ITEMS: work items (tile-row R, unit u), item i = R * NUNIT + u over the cores (every unit is independent:
+    // same math per unit); otherwise one item = a whole tile-row (all units in order)
+#if defined(QPRO_ITEMS)
+    const uint32_t ni = a.ntr * NUNIT;
+#else
+    const uint32_t ni = a.ntr;
+#endif
 #if defined(QPRO_READER)
-    if (a.me < a.ntr) {
+    if (a.me < ni) {
         cb_reserve_back(CB_W, 20);
         const uint32_t w = get_write_ptr(CB_W);
         for (uint32_t t = 0; t < 20; t++) {
@@ -27,14 +34,19 @@ void kernel_main() {
         noc_async_read_barrier();
         cb_push_back(CB_W, 20);
     }
-    for (uint32_t R = a.me; R < a.ntr; R += a.NC) {
+    for (uint32_t i = a.me; i < ni; i += a.NC) {
+#if defined(QPRO_ITEMS)
+        const uint32_t R = i / NUNIT, u0 = i % NUNIT, u1 = u0 + 1;
+#else
+        const uint32_t R = i, u0 = 0, u1 = NUNIT;
+#endif
         cb_reserve_back(CB_R, 2);
         const uint32_t r = get_write_ptr(CB_R);
         noc_async_read(pg(a.rope_addr, 4096, 2 * R), r, 4096);
         noc_async_read(pg(a.rope_addr, 4096, 2 * R + 1), r + 4096, 4096);
         noc_async_read_barrier();
         cb_push_back(CB_R, 2);
-        for (uint32_t u = 0; u < NUNIT; u++) {
+        for (uint32_t u = u0; u < u1; u++) {
             const uint32_t nt = unit_nt(u), c0 = unit_col(u);
             cb_reserve_back(CB_X, nt);
             const uint32_t x = get_write_ptr(CB_X);
@@ -46,8 +58,13 @@ void kernel_main() {
         }
     }
 #else
-    for (uint32_t R = a.me; R < a.ntr; R += a.NC) {
-        for (uint32_t u = 0; u < NUNIT; u++) {
+    for (uint32_t i = a.me; i < ni; i += a.NC) {
+#if defined(QPRO_ITEMS)
+        const uint32_t R = i / NUNIT, u0 = i % NUNIT, u1 = u0 + 1;
+#else
+        const uint32_t R = i, u0 = 0, u1 = NUNIT;
+#endif
+        for (uint32_t u = u0; u < u1; u++) {
             const uint32_t nt = unit_nt(u);
             if (unit_bf16(u)) {
                 cb_wait_front(CB_O16, nt);

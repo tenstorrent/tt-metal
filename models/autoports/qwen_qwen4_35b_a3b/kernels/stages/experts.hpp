@@ -133,6 +133,32 @@ FORCE_INLINE void xp_io() {
         const uint32_t e = ids[i] & 255;
         bits[e >> 5] |= 1u << (e & 31);
     }
+    // IDDEAL 2 (row-rank dealing): row r's k-th smallest expert id goes to group k % RPB. A row's experts are summed
+    // in groups and an order fixed by its own ids (batch invariant, as IDDEAL 1), and one row's 8 experts are evenly
+    // dealt (= union-position dealing at one row: bitwise the B 1 default). An expert two rows rank differently is
+    // streamed by both groups. rk[i]: rank of ids[i] in its row; gm[e]: the groups that need expert e (bit g).
+    uint8_t rk[C::IDDEAL == 2 ? C::BATCH * C::TOPK : 1];
+    uint8_t gm[C::IDDEAL == 2 ? 256 : 1];
+    if constexpr (C::IDDEAL == 2) {
+        for (uint32_t w = 0; w < 8; ++w) {
+            uint32_t v = bits[w];
+            while (v) {
+                gm[(w << 5) | __builtin_ctz(v)] = 0;
+                v &= v - 1;
+            }
+        }
+        for (uint32_t r = 0; r < C::BATCH; ++r) {
+            for (uint32_t k = 0; k < C::TOPK; ++k) {
+                const uint32_t e = ids[r * C::TOPK + k] & 255;
+                uint32_t q = 0;
+                for (uint32_t j = 0; j < C::TOPK; ++j) {
+                    q += (ids[r * C::TOPK + j] & 255) < e;
+                }
+                rk[r * C::TOPK + k] = q;
+                gm[e] |= 1u << (q % C::RPB);
+            }
+        }
+    }
     // 2. this group's experts: union positions p with p % RPB == grp (ascending id), and the groups with experts
     cb_reserve_back(C::CB_WL, 1);
     volatile tt_l1_ptr uint32_t* wl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(C::CB_WL));
@@ -145,7 +171,13 @@ FORCE_INLINE void xp_io() {
             const uint32_t e = (w << 5) | b;
             // IDDEAL: expert e goes to group e % RPB (a fixed group per expert: a row's experts are summed in the same
             // groups and order whatever the other rows selected -> batch invariant); else union position n % RPB
-            if ((C::IDDEAL ? e % C::RPB : n % C::RPB) == grp) {
+            bool mine;
+            if constexpr (C::IDDEAL == 2) {
+                mine = (gm[e] >> grp) & 1;
+            } else {
+                mine = (C::IDDEAL ? e % C::RPB : n % C::RPB) == grp;
+            }
+            if (mine) {
                 wl[1 + m] = table[e];
                 wl[1 + 256 + m] = e;  // the ids (routing weights below)
                 ++m;
@@ -267,7 +299,9 @@ FORCE_INLINE void xp_io() {
                     uint32_t v = 0;
                     if (r < C::BATCH) {
                         for (uint32_t k = 0; k < C::TOPK; ++k) {
-                            if ((ids[r * C::TOPK + k] & 255) == e) {
+                            // IDDEAL 2: only the rows whose rank of e falls on this group (else exact zeros)
+                            if ((ids[r * C::TOPK + k] & 255) == e &&
+                                (C::IDDEAL != 2 || rk[r * C::TOPK + k] % C::RPB == grp)) {
                                 v = wts[r * C::TOPK + k];
                             }
                         }

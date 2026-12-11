@@ -67,6 +67,15 @@ NOUT = 4  # decode output ring (async: step N's tokens survive step N + 1's subm
 # QWEN4_DECODE_ASYNC_READ=1 (default; 0 = the blocking read): decode() queues a non-blocking read of its output right behind the step (read_tokens waits
 # on its event), so the read of step N does not queue behind step N + 1 (served 1 user: the host gap)
 ASYNC_READ = os.environ.get("QWEN4_DECODE_ASYNC_READ", "1") == "1"
+# QWEN4_QSA_STEP_GUARD=1 (default): before every decode replay, the exact host copy of QSA's batch-sum check
+# (qsa_stage.qsa_step_fits = qsa_common.hpp Plan::make) on the rows' positions. Over the limit the device would cap the
+# rows and return NaN for the whole step (silent garbage); instead raise QsaCapacityError. The start check bounds the
+# tokens in flight by min(pool, B x max_len), which rows sharing prefix blocks exceed (each row counts its own tile rows)
+STEP_GUARD = os.environ.get("QWEN4_QSA_STEP_GUARD", "1") == "1"
+
+
+class QsaCapacityError(RuntimeError):
+    """A decode step whose active rows' summed QSA tile rows exceed what the stack's QSA cores admit (NaN outputs)."""
 
 
 def _l1_allocated(mesh) -> int:
@@ -716,6 +725,7 @@ class Qwen4Generator:
     def capture(self):
         """run every decode program once (all rows inactive) and capture the step as one trace, per decode bucket
         (the largest last: it stays resident)"""
+        self._finish_deferred()
         t0 = time.time()
         if os.environ.get("QWEN4_WARM_PREFILL", "1") == "1":
             self._warm_prefill()
@@ -809,6 +819,10 @@ class Qwen4Generator:
                                                   [0.0] * 32, [1] * 32, [1.0] * 32))  # fmt: skip
 
     def release(self):
+        try:
+            self._finish_deferred()
+        except Exception as ex:  # noqa: BLE001
+            logger.warning(f"release: deferred restore failed: {ex}")
         if getattr(self, "dram_peak", None) is not None:
             self._dram_peak_log("release")
             self.dram_peak.stop()
@@ -820,6 +834,7 @@ class Qwen4Generator:
     def zero_blocks(self, block_ids):
         """vLLM blocks newly given to attention: zero their kv / kc regions in every QSA layer (a block that held GDN
         state bytes must not read as NaN / Inf), and forget any PLE state kept under them"""
+        self._finish_deferred()
         ids = sorted({int(b) for b in block_ids if int(b) > 0})
         if not ids:
             return
@@ -847,6 +862,7 @@ class Qwen4Generator:
 
     def _gdn_xfer(self, layers, slot: int, block: int, to_block: bool):
         """GDN state of `layers` between DeviceState slot rows and vLLM block `block` (aliased in the kv tensors)"""
+        self._finish_deferred()  # QWEN4_DEFER_RESTORE: touches the decode stack / its L1
         t0 = time.time()
         key = ("x", tuple(layers), to_block)
         if key not in self.copier.tables:
@@ -881,6 +897,7 @@ class Qwen4Generator:
     def prefill(self, tokens, starts, ends, page_table, slots, mamba_state, sampling, intermediate):
         """rows i: tokens[i, starts[i]:ends[i]] at absolute positions into slot slots[i]. Returns per row the last-token
         logits [V] (host sampling, or None for intermediate chunks) or the sampled token (device sampling)."""
+        self._finish_deferred()
         PF = self.PF
         groups = self._groups(mamba_state) if mamba_state is not None else []
         ckpt_pos = getattr(mamba_state, "checkpoint_positions", None) if mamba_state is not None else None
@@ -915,36 +932,27 @@ class Qwen4Generator:
             self.timing["park_s"] = self.timing.get("park_s", 0.0) + self.ds.park_l1()
         if prof is not None:
             prof.mark("park")
+        # QWEN4_DEFER_RESTORE=1: the restore / PLE ring admits / leak check run at the start of the next model call
+        # (decode, prefill, zero_blocks, capture, release) instead of before this call returns: the first token goes
+        # out ~9 ms earlier; the work itself is unchanged (same order, same programs)
+        defer = park and os.environ.get("QWEN4_DEFER_RESTORE", "0") == "1"
+        ok = False
         try:
             self._prefill_rows(tokens, starts, ends, page_table, slots, groups, ckpt_pos, sampling, intermediate,
                                out, admits)  # fmt: skip
+            ok = True
         finally:
-            if park:
-                t0 = time.time()
-                if up is not None:  # the larger bucket's stack instead of the parked one
-                    self.ds = self.stacks[up]
-                    self.ple = self.ds.ple_handle.ple
-                try:
-                    self.ds.restore_l1()
-                except RuntimeError:
-                    try:  # what holds the L1 (e.g. a cached CCL program's global semaphores in L1, not L1_SMALL)
-                        print("[generator] L1 after prefill:", ttnn.get_memory_view(self.mesh, ttnn.BufferType.L1))
-                    except Exception as ex:  # noqa: BLE001
-                        print("[generator] get_memory_view failed:", ex)
-                    raise
-                self.timing["restore_s"] = self.timing.get("restore_s", 0.0) + time.time() - t0
-                if up is not None:
-                    self._switch_end(up_carry, True, t0)
-                    self._down_n = 0
+            if park and not (ok and defer):
+                self._restore_after(up, up_carry)
+        if ok and defer:
+            self._deferred = (up, up_carry, admits)
+            if prof is not None:
+                prof.mark("deferred")
+        else:
+            if prof is not None:
+                prof.mark("restore")
+            self._admit_check(admits, prof)
         if prof is not None:
-            prof.mark("restore")
-        for a in admits:  # the PLE ring rows live in the decode stack's L1: after the restore
-            self._admit(*a)
-        if prof is not None:
-            prof.mark("admit_ring")
-        self._after_prefill()
-        if prof is not None:
-            prof.mark("after_prefill_check")
             prof.done(
                 rows=len(starts),
                 lens=[int(e) - int(s0) for s0, e in zip(starts, ends)],
@@ -952,6 +960,47 @@ class Qwen4Generator:
             )
             prof.t = None
         return out
+
+    def _restore_after(self, up, up_carry):
+        """the parked decode stack back after a prefill (or the bucket's other stack, up)"""
+        t0 = time.time()
+        if up is not None:  # the larger bucket's stack instead of the parked one
+            self.ds = self.stacks[up]
+            self.ple = self.ds.ple_handle.ple
+        try:
+            self.ds.restore_l1()
+        except RuntimeError:
+            try:  # what holds the L1 (e.g. a cached CCL program's global semaphores in L1, not L1_SMALL)
+                print("[generator] L1 after prefill:", ttnn.get_memory_view(self.mesh, ttnn.BufferType.L1))
+            except Exception as ex:  # noqa: BLE001
+                print("[generator] get_memory_view failed:", ex)
+            raise
+        self.timing["restore_s"] = self.timing.get("restore_s", 0.0) + time.time() - t0
+        if up is not None:
+            self._switch_end(up_carry, True, t0)
+            self._down_n = 0
+
+    def _admit_check(self, admits, prof=None):
+        for a in admits:  # the PLE ring rows live in the decode stack's L1: after the restore
+            self._admit(*a)
+        if prof is not None:
+            prof.mark("admit_ring")
+        self._after_prefill()
+        if prof is not None:
+            prof.mark("after_prefill_check")
+
+    def _finish_deferred(self):
+        """QWEN4_DEFER_RESTORE: the previous prefill's restore / admits / check, before anything else uses the stack"""
+        d = getattr(self, "_deferred", None)
+        if d is None:
+            return
+        self._deferred = None
+        t0 = time.time()
+        up, up_carry, admits = d
+        self._restore_after(up, up_carry)
+        self._admit_check(admits)
+        self.timing["deferred_n"] = self.timing.get("deferred_n", 0) + 1
+        self.timing["deferred_s"] = self.timing.get("deferred_s", 0.0) + time.time() - t0
 
     def _after_prefill(self):
         """(1) leak / compile check, per call: L1 allocated must equal the post-warm-up level exactly; no prefill may
@@ -1040,6 +1089,24 @@ class Qwen4Generator:
             cuts.append(e)
             lg = None
             final = not intermediate[i]
+            # QWEN4_PF_CKPT_ONE=1 (lever 2, opt-in, not bitwise vs the split): the checkpoint state at p comes from a
+            # snapshot inside one device run (Prefill.snap_at) instead of a second run of the chunk's tail
+            if len(cuts) == 3 and os.environ.get("QWEN4_PF_CKPT_ONE", "0") == "1":
+                self.pf.snap_at, self.pf.snap_carry = p - s0, None
+                carry, lg = self.pf.run(ids[s0:e], carry=carry, slot=slot, chunk=self.prefill_chunk, logits=final)
+                mk("pf_run_tail")
+                sc, self.pf.snap_carry = self.pf.snap_carry, None
+                if sc is None:
+                    raise RuntimeError(f"prefill row {i}: no checkpoint snapshot at {p} in [{s0}, {e})")
+                self.write_gdn_state(slot, sc)
+                for layers, grp in groups:
+                    cb = int(grp.checkpoint_blocks[i, 0])
+                    if cb:
+                        self._gdn_xfer(layers, slot, cb, to_block=True)
+                        if PLE_LAYER in layers:
+                            self._keep_ple(cb, sc)
+                sc.release()
+                cuts = []
             for a, b in zip(cuts[:-1], cuts[1:]):
                 carry, lg = self.pf.run(ids[a:b], carry=carry, slot=slot, chunk=self.prefill_chunk,
                                         logits=final and b == e)  # fmt: skip
@@ -1107,44 +1174,148 @@ class Qwen4Generator:
         QWEN4_GDN_XFER_FAST=0: the reference; QWEN4_GDN_XFER_CHECK=1: both, slot rows compared bitwise"""
         if os.environ.get("QWEN4_GDN_XFER_FAST", "1") != "1":
             return self.pf.write_gdn_state(self.state, slot, carry)
-        from models.autoports.qwen_qwen4_35b_a3b.tt.prefill import NCHIP, up_shard
-
         Ls = list(carry.gdn)
-        for L in Ls:
-            ttnn.copy(carry.gdn[L]["S"], ttnn.narrow(self.state.gdn[L][1], 0, slot, 1))
-        host = self._read_chips_many([carry.gdn[L]["hist"] for L in Ls])  # [nL, NCHIP, 3 * 2048]
-        conv = host.reshape(len(Ls) * NCHIP, 3, 2048).transpose(1, 2)  # [nL * NCHIP, 2048, 3]
-        recs = conv_to_records_fast(conv).reshape(len(Ls), NCHIP * 8, -1)
-        for i, L in enumerate(Ls):
-            ttnn.copy(up_shard(self.mesh, recs[i], ttnn.float32, ttnn.ROW_MAJOR_LAYOUT),
-                      ttnn.narrow(self.state.gdn[L][0], 0, 8 * slot, 8))  # fmt: skip
+        # QWEN4_GDN_XFER_DEV (default on since results/gxd1: XFER_CHECK equal on every hand-off, served write_gdn_state
+        # 5.5 -> 0.8 ms; 0 reverts to the read-back + host gather + upload)
+        if not (os.environ.get("QWEN4_GDN_XFER_DEV", "1") == "1" and self._gdn_rec_dev(slot, carry, Ls)):
+            for L in Ls:
+                ttnn.copy(carry.gdn[L]["S"], ttnn.narrow(self.state.gdn[L][1], 0, slot, 1))
+            self._gdn_rec_host(slot, carry, Ls)
         if os.environ.get("QWEN4_GDN_XFER_CHECK", "0") == "1":
+            rd_s = lambda: torch.stack(
+                [
+                    torch.stack(
+                        [
+                            ttnn.to_torch(d).float()
+                            for d in ttnn.get_device_tensors(  # noqa: E731
+                                ttnn.narrow(self.state.gdn[L][1], 0, slot, 1)
+                            )
+                        ]
+                    )
+                    for L in Ls
+                ]
+            )
             new = self._read_chips_many([ttnn.narrow(self.state.gdn[L][0], 0, 8 * slot, 8) for L in Ls])
+            new_s = rd_s()
             self.pf.write_gdn_state(self.state, slot, carry)
             ref = self._read_chips_many([ttnn.narrow(self.state.gdn[L][0], 0, 8 * slot, 8) for L in Ls])
             if not torch.equal(new, ref):
                 raise RuntimeError(f"GDN_XFER_CHECK write: records differ from the reference "
                                    f"({int((new != ref).sum())} words)")  # fmt: skip
+            ref_s = rd_s()
+            if not torch.equal(new_s, ref_s):
+                raise RuntimeError(f"GDN_XFER_CHECK write: S differs from the reference "
+                                   f"({int((new_s != ref_s).sum())} words)")  # fmt: skip
             self.timing["xfer_checks"] = self.timing.get("xfer_checks", 0) + 1
+
+    def _gdn_rec_host(self, slot, carry, Ls):
+        from models.autoports.qwen_qwen4_35b_a3b.tt.prefill import NCHIP, up_shard
+
+        host = self._read_chips_many([carry.gdn[L]["hist"] for L in Ls])  # [nL, NCHIP, 3 * 2048]
+        conv = host.reshape(len(Ls) * NCHIP, 3, 2048).transpose(1, 2)  # [nL * NCHIP, 2048, 3]
+        recs = conv_to_records_fast(conv).reshape(len(Ls), NCHIP * 8, -1)
+        if os.environ.get("QWEN4_GDN_XFER_ONEUP", "1") == "1":  # one upload of every layer's records (chip-major)
+            nL, W = len(Ls), recs.shape[-1]
+            big = up_shard(self.mesh, recs.reshape(nL, NCHIP, 8, W).transpose(0, 1).reshape(NCHIP * nL * 8, W),
+                           ttnn.float32, ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
+            for i, L in enumerate(Ls):
+                ttnn.copy(ttnn.narrow(big, 0, 8 * i, 8), ttnn.narrow(self.state.gdn[L][0], 0, 8 * slot, 8))
+            ttnn.deallocate(big)
+        else:
+            for i, L in enumerate(Ls):
+                ttnn.copy(up_shard(self.mesh, recs[i], ttnn.float32, ttnn.ROW_MAJOR_LAYOUT),
+                          ttnn.narrow(self.state.gdn[L][0], 0, 8 * slot, 8))  # fmt: skip
+
+    def _gdn_rec_dev(self, slot, carry, Ls):
+        """QWEN4_GDN_XFER_DEV: every layer's conv records built on the device from its hist (kernels/gen/gdn_rec.cpp, one
+        core per layer, the conv_to_records map as a uint16 table): no read-back, no upload. False when a hist is not
+        the expected bf16 [1, 3, 2048] ROW_MAJOR DRAM-interleaved tensor (the caller takes the host path)"""
+        from models.autoports.qwen_qwen4_35b_a3b.tt import pf_desc
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import MODEL_DIR, inline_source
+
+        hs = [carry.gdn[L]["hist"] for L in Ls]
+        for h in hs:
+            if (h.dtype != ttnn.bfloat16 or h.layout != ttnn.ROW_MAJOR_LAYOUT or list(h.shape) != [1, 3, 2048]
+                    or h.memory_config().buffer_type != ttnn.BufferType.DRAM or h.is_sharded()):  # fmt: skip
+                return False
+        dev_s = os.environ.get("QWEN4_GDN_XFER_DEV_S", "1") == "1"  # the S copies in the same program
+        if dev_s:
+            for L in Ls:
+                a_, b_ = carry.gdn[L]["S"], self.state.gdn[L][1]
+                for t_ in (a_, b_):
+                    if (t_.dtype != ttnn.float32 or t_.layout != ttnn.TILE_LAYOUT or t_.is_sharded()
+                            or t_.memory_config().buffer_type != ttnn.BufferType.DRAM):  # fmt: skip
+                        dev_s = False
+                if list(a_.shape) != [1] + list(b_.shape)[1:] or list(a_.shape)[-2:] != [128, 128]:
+                    dev_s = False
+        g = self.mesh.compute_with_storage_grid_size()
+        cores = [ttnn.CoreCoord(x, y) for y in range(int(g.y)) for x in range(int(g.x))][: len(Ls)]
+        if len(cores) < len(Ls):
+            return False
+        if getattr(self, "_rec_tab", None) is None:
+            pos, src, n = _rec_map()
+            t = torch.full((n,), 0xFFFF, dtype=torch.int64)
+            t[pos] = (src % 3) * 2048 + src // 3  # conv flat channel * 3 + step -> hist step * 2048 + channel
+            w = (t[0::2] | (t[1::2] << 16)).to(torch.int64)
+            w = torch.where(w >= 2**31, w - 2**32, w).to(torch.int32).reshape(1, -1)
+            self._rec_tab = ttnn.from_torch(w, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh,
+                                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))  # fmt: skip
+        tab = self._rec_tab
+        recs = [self.state.gdn[L][0] for L in Ls]
+        if dev_s:
+            ss = [(int(carry.gdn[L]["S"].buffer_address()), int(self.state.gdn[L][1].buffer_address())) for L in Ls]
+            ns = int(math.prod(carry.gdn[Ls[0]]["S"].shape)) // 1024 if Ls else 0
+        else:
+            ss, ns = [(0, 0)] * len(Ls), 0
+        args = [(int(h.buffer_address()), int(r.buffer_address())) + s_ for h, r, s_ in zip(hs, recs, ss)]
+        key = ("gdn_rec", id(self), int(tab.buffer_address()), slot, ns, tuple(args))
+
+        def build():
+            rt = ttnn.RuntimeArgs()
+            for c, (ha, ra, sa, sd) in zip(cores, args):
+                rt[c.x][c.y] = [ha, ra, int(tab.buffer_address()), slot, sa, sd, ns]
+            crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+            kd = ttnn.KernelDescriptor(
+                kernel_source=inline_source(os.path.join(MODEL_DIR, "kernels", "gen", "gdn_rec.cpp")),
+                source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE, core_ranges=crs, compile_time_args=[],
+                runtime_args=rt, common_runtime_args=[], defines=[],
+                config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0,
+                                                         noc=ttnn.NOC.RISCV_0_default))  # fmt: skip
+            sz = 3 * 4096 + 8 * 1152 * 2 + 8 * 1152 * 4
+            cbs = [ttnn.CBDescriptor(total_size=sz, core_ranges=crs, format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=sz)])]  # fmt: skip
+            return ttnn.ProgramDescriptor(kernels=[kd], semaphores=[], cbs=cbs)
+
+        io = hs + [tab] + ([carry.gdn[L]["S"] for L in Ls] + [self.state.gdn[L][1] for L in Ls] if dev_s else []) + recs
+        ttnn.generic_op(io, pf_desc.get(key, build))
+        if not dev_s:
+            for L in Ls:
+                ttnn.copy(carry.gdn[L]["S"], ttnn.narrow(self.state.gdn[L][1], 0, slot, 1))
+        return True
 
     def import_gdn_state(self, slot, carry):
         """= Prefill.import_gdn_state (the reference), batched: S cloned on device as there; the slot's conv records of
         every layer read in one go, conv by an index gather (records_to_conv_fast, duplicate check kept), one hist upload
         per layer"""
+        self._finish_deferred()  # QWEN4_DEFER_RESTORE: touches the decode stack / its L1
         if os.environ.get("QWEN4_GDN_XFER_FAST", "1") != "1":
             return self.pf.import_gdn_state(self.state, slot, carry)
         from models.autoports.qwen_qwen4_35b_a3b.tt.prefill import DRAM, NCHIP, up_shard
 
         Ls = [L for L in self.state.gdn if L in self.pf.layers]
-        host = self._read_chips_many([ttnn.narrow(self.state.gdn[L][0], 0, 8 * slot, 8) for L in Ls])
-        conv = records_to_conv_fast(host.reshape(len(Ls) * NCHIP, -1))  # [nL * NCHIP, 2048, 3]
-        hist = conv.transpose(1, 2).reshape(len(Ls), NCHIP, 3, 2048)
+        if os.environ.get("QWEN4_GDN_IMP_DEV", "0") == "1" and self._gdn_imp_dev(slot, carry, Ls):
+            Ls = []  # done on the device (kernels/gen/gdn_imp.cpp); the check below still runs
+        host = self._read_chips_many([ttnn.narrow(self.state.gdn[L][0], 0, 8 * slot, 8) for L in Ls]) if Ls else None
+        conv = records_to_conv_fast(host.reshape(len(Ls) * NCHIP, -1)) if Ls else None  # [nL * NCHIP, 2048, 3]
+        hist = conv.transpose(1, 2).reshape(len(Ls), NCHIP, 3, 2048) if Ls else None
         for i, L in enumerate(Ls):
             S = ttnn.clone(ttnn.narrow(self.state.gdn[L][1], 0, slot, 1), memory_config=DRAM)
             carry.gdn[L] = dict(S=S, hist=up_shard(self.mesh, hist[i], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT))
         if os.environ.get("QWEN4_GDN_XFER_CHECK", "0") == "1":
             from models.autoports.qwen_qwen4_35b_a3b.tt.prefill import Carry
 
+            Ls = [L for L in self.state.gdn if L in self.pf.layers]
             ref = Carry()
             self.pf.import_gdn_state(self.state, slot, ref)
             a = self._read_chips_many([carry.gdn[L]["hist"] for L in Ls])
@@ -1156,9 +1327,72 @@ class Qwen4Generator:
                 raise RuntimeError("GDN_XFER_CHECK import: hist / S differ from the reference")
             self.timing["xfer_checks"] = self.timing.get("xfer_checks", 0) + 1
 
+    def _gdn_imp_dev(self, slot, carry, Ls):
+        """QWEN4_GDN_IMP_DEV: import_gdn_state on the device (kernels/gen/gdn_imp.cpp, one core per layer): S copied out
+        of the slot, conv hist gathered from the slot's records (inverse of _rec_map, bf16 nearest even). False when the
+        state tensors are not the expected DRAM-interleaved layouts (the caller takes the host path)"""
+        from models.autoports.qwen_qwen4_35b_a3b.tt import pf_desc
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import MODEL_DIR, inline_source
+        from models.autoports.qwen_qwen4_35b_a3b.tt.prefill import DRAM
+
+        g = self.mesh.compute_with_storage_grid_size()
+        cores = [ttnn.CoreCoord(x, y) for y in range(int(g.y)) for x in range(int(g.x))][: len(Ls)]
+        if len(cores) < len(Ls) or not Ls:
+            return False
+        for L in Ls:
+            r_, s_ = self.state.gdn[L]
+            if (r_.dtype != ttnn.float32 or r_.layout != ttnn.ROW_MAJOR_LAYOUT or list(r_.shape)[-1] != 1152
+                    or s_.dtype != ttnn.float32 or s_.layout != ttnn.TILE_LAYOUT or list(s_.shape)[-2:] != [128, 128]
+                    or r_.is_sharded() or s_.is_sharded() or r_.memory_config().buffer_type != ttnn.BufferType.DRAM
+                    or s_.memory_config().buffer_type != ttnn.BufferType.DRAM):  # fmt: skip
+                return False
+        if getattr(self, "_imp_tab", None) is None:
+            pos, src, n = _rec_map()
+            t = torch.full((3 * 2048,), -1, dtype=torch.int64)
+            t[
+                (src % 3) * 2048 + src // 3
+            ] = pos  # hist step * 2048 + channel <- a record word holding conv[channel, step]
+            assert int(t.min()) >= 0 and int(t.max()) < 2**16
+            w = (t[0::2] | (t[1::2] << 16)).to(torch.int64)
+            w = torch.where(w >= 2**31, w - 2**32, w).to(torch.int32).reshape(1, -1)
+            self._imp_tab = ttnn.from_torch(w, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh,
+                                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))  # fmt: skip
+        tab = self._imp_tab
+        ns = int(math.prod(list(self.state.gdn[Ls[0]][1].shape)[1:])) // 1024
+        Ss = [ttnn.empty([1] + list(self.state.gdn[L][1].shape)[1:], ttnn.float32, ttnn.TILE_LAYOUT, self.mesh, DRAM)
+              for L in Ls]  # fmt: skip
+        hs = [ttnn.empty([1, 3, 2048], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, DRAM) for _ in Ls]
+        args = [(int(self.state.gdn[L][0].buffer_address()), int(h.buffer_address()), int(self.state.gdn[L][1].buffer_address()),
+                 int(S.buffer_address())) for L, h, S in zip(Ls, hs, Ss)]  # fmt: skip
+        key = ("gdn_imp", id(self), int(tab.buffer_address()), slot, ns, tuple(args))
+
+        def build():
+            rt = ttnn.RuntimeArgs()
+            for c, (ra, ha, sa, sd) in zip(cores, args):
+                rt[c.x][c.y] = [ra, ha, int(tab.buffer_address()), slot, sa, sd, ns]
+            crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+            kd = ttnn.KernelDescriptor(
+                kernel_source=inline_source(os.path.join(MODEL_DIR, "kernels", "gen", "gdn_imp.cpp")),
+                source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE, core_ranges=crs, compile_time_args=[],
+                runtime_args=rt, common_runtime_args=[], defines=[],
+                config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0,
+                                                         noc=ttnn.NOC.RISCV_0_default))  # fmt: skip
+            sz = max(16 * 4096, 8 * 4608 + 2 * 3 * 2048 * 2)
+            cbs = [ttnn.CBDescriptor(total_size=sz, core_ranges=crs, format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=sz)])]  # fmt: skip
+            return ttnn.ProgramDescriptor(kernels=[kd], semaphores=[], cbs=cbs)
+
+        io = [self.state.gdn[L][0] for L in Ls] + [tab] + [self.state.gdn[L][1] for L in Ls] + Ss + hs
+        ttnn.generic_op(io, pf_desc.get(key, build))
+        for L, S, h in zip(Ls, Ss, hs):
+            carry.gdn[L] = dict(S=S, hist=h)
+        return True
+
     def _remap_tails_dev(self, remap):
         """slot i's QSA tail row <- old slot remap[i]'s, every QSA layer, by device page copies (row = page, 2048 B):
         tail -> scratch (all 32 rows), scratch -> tail (rows remapped); one table page each, programs warmed"""
+        self._finish_deferred()  # QWEN4_DEFER_RESTORE: touches the decode stack / its L1
         if getattr(self, "_tail_id", None) is None:  # identity table, kept (allocated at the warm-up, before capture)
             self._tail_id = self.copier.table(None, torch.tensor([[r, 0, r, 0] for r in range(32)]))
         tid = self._tail_id
@@ -1173,6 +1407,7 @@ class Qwen4Generator:
         """zero the QSA tail rows of `slots` in every QSA layer: a device page copy from the zero source (tail
         [32, 512] fp32 row-major DRAM: page = one slot row, 2048 B); one table page for up to 64 slots, so one
         program (warmed in _warm_prefill). (A host read-modify-write here corrupted the batch: gen_tailfix mix.)"""
+        self._finish_deferred()  # QWEN4_DEFER_RESTORE: touches the decode stack / its L1
         t0 = time.time()
         tbl = self.copier.table(None, torch.tensor([[0, 0, int(s_), 0] for s_ in slots]))
         for L in QSA_LAYERS:
@@ -1195,6 +1430,7 @@ class Qwen4Generator:
 
     # ------------------------------------------------------------------------------------------------ PLE ring RMW
     def _ring_read(self):
+        self._finish_deferred()  # QWEN4_DEFER_RESTORE: touches the decode stack / its L1
         from models.autoports.qwen_qwen4_35b_a3b.tt.mk import ple_stage as PS
 
         pl = self.ple
@@ -1210,6 +1446,7 @@ class Qwen4Generator:
         return dev, PS.read_step(pl)
 
     def _ring_write(self, dev):
+        self._finish_deferred()  # QWEN4_DEFER_RESTORE: touches the decode stack / its L1
         pl = self.ple
         lay = pl.stream.lay
         nb = self.ds.B
@@ -1223,6 +1460,7 @@ class Qwen4Generator:
     def _ring_rmw(self, users: dict | None = None, remap=None):
         """users {slot: conv_state [8192, 9] (hist k = time pos - 9 + k)}: device slot (c + k) % 9 of the user = hist k
         at counter c. remap: rows permuted first (slot i takes old slot j)"""
+        self._finish_deferred()  # QWEN4_DEFER_RESTORE: touches the decode stack / its L1
         dev, c = self._ring_read()
         if remap is not None:
             dev = dev[:, torch.as_tensor([int(x) for x in remap])]
@@ -1368,6 +1606,7 @@ class Qwen4Generator:
         """make stack bk resident: the PLE ring rows (logical ring: device rows of the old stack + host rows) and its
         step counter move to the new stack; the new stack's input stream is the device rows' current tokens (with
         reload_inputs the reload writes it again from the host tokens)"""
+        self._finish_deferred()  # QWEN4_DEFER_RESTORE: touches the decode stack / its L1
         t0 = time.time()
         carry = self._switch_begin()
         t1 = time.time()
@@ -1415,6 +1654,7 @@ class Qwen4Generator:
 
     def decode(self, tokens, start_pos, page_table, sampling, *, reload_inputs, reload_page_table,reload_sampling_params, reset_sampling_state, slot_remap=None):  # fmt: skip
         """one traced step for rows 0..B-1 (B = the bucket = self.B); returns the output-buffer index"""
+        self._finish_deferred()
         from models.autoports.qwen_qwen4_35b_a3b.tt.mk import head_stage as HS
 
         st = self.state
@@ -1468,6 +1708,8 @@ class Qwen4Generator:
             pass
         if self.reduced:
             st.set_positions(self.pos)
+        if STEP_GUARD:
+            self._qsa_guard(nb)
         # positions: the stack's first program (PosSync) copies the rows' S_POS (advanced by the head, -1 = idle)
         # into the QSA / GDN position tensor: no host write per step
         self.ds.replay(blocking=False)
@@ -1485,6 +1727,30 @@ class Qwen4Generator:
             self.pos[i] += 1
         self.timing["decode_steps"] += 1
         return dict(k=k, nb=nb, active=active, rd=rd, logits=None if sampling is not None else self._logits(nb))
+
+    def _qsa_guard(self, nb):
+        """raise QsaCapacityError when this step's active rows exceed the current stack's QSA batch-sum limit"""
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk.qsa_stage import qsa_max_tile_rows, qsa_step_fits, qsa_tile_rows
+
+        ds = self.ds
+        if self.pos is None or ds is None:
+            return
+        nc = getattr(ds, "_qsa_nc", None)
+        if nc is None:
+            qnc = [len(h.qsa.cores) for L, h in ds.handles.items() if L in QSA_LAYERS and hasattr(h, "qsa")]
+            nc = ds._qsa_nc = min(qnc) if qnc else 0
+        if not nc:
+            return
+        pos = [int(p) for p in self.pos[: ds.B]]
+        if qsa_step_fits(pos, ds.B, nc):
+            return
+        tr = sum(qsa_tile_rows(p + 1) for p in pos if p >= 0)
+        rows = {i: p for i, p in enumerate(pos) if p >= 0}
+        raise QsaCapacityError(
+            f"QSA batch-sum limit: decode rows {rows} (bucket B={ds.B}, {nc} QSA cores) need {tr} compressed-key tile "
+            f"rows, more than the stack admits (<= {qsa_max_tile_rows(ds.B, nc)} at full occupancy); the device would "
+            f"return NaN for the whole step. Rows sharing prefix blocks count them once each (the pool counts them once)"
+        )
 
     def _logits(self, nb):
         from models.autoports.qwen_qwen4_35b_a3b.tt.mk import head_stage as HS

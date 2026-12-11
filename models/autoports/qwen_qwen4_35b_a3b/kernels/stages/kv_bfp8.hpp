@@ -54,6 +54,46 @@ inline __attribute__((unused)) uint32_t bfp8_dec(uint32_t m, uint32_t E) {
     }
     return ((m & 0x80) << 8) | ((uint32_t)ef << 7) | ((q << (7 - L)) & 0x7F);
 }
+// bfp8_dec by table: per mantissa byte the sign and the normalized magnitude (leading-bit position L in the exponent
+// field, the shifted fraction); the block's exponent adds (E - 6) << 7. Bitwise equal to bfp8_dec for every byte at
+// 7 <= E <= 249 (checked exhaustively on the CPU); other E use bfp8_dec (bfp8_dec16w falls back per block)
+struct Bfp8DecTab {
+    uint16_t v[256];
+    constexpr Bfp8DecTab() : v() {
+        for (uint32_t m = 0; m < 256; m++) {
+            const uint32_t q = m & 0x7F;
+            uint32_t L = 0;
+            while (q != 0 && (q >> (L + 1)) != 0) {
+                L++;
+            }
+            v[m] = q == 0 ? 0 : (uint16_t)(((m & 0x80) << 8) | (L << 7) | ((q << (7 - L)) & 0x7F));
+        }
+    }
+};
+inline constexpr Bfp8DecTab BFP8_DEC_TAB{};
+// 16 mantissa bytes (4 words, word-aligned) under exponent E -> 8 words of bf16 pairs (natural order), as
+// out[c / 2] = bfp8_dec(m[c], E) | bfp8_dec(m[c + 1], E) << 16
+inline __attribute__((unused)) void bfp8_dec16w(const uint32_t* mw, uint32_t E, volatile uint32_t* out) {
+    if (E >= 7 && E <= 249) {
+        const uint32_t eb = (E - 6) << 7;
+        for (uint32_t w = 0; w < 4; w++) {
+            const uint32_t x = mw[w];
+            uint32_t d[4];
+            for (uint32_t k = 0; k < 4; k++) {
+                const uint32_t m = (x >> (8 * k)) & 0xFF;
+                d[k] = (m & 0x7F) ? BFP8_DEC_TAB.v[m] + eb : 0;
+            }
+            out[2 * w] = d[0] | (d[1] << 16);
+            out[2 * w + 1] = d[2] | (d[3] << 16);
+        }
+        return;
+    }
+    for (uint32_t w = 0; w < 4; w++) {
+        const uint32_t x = mw[w];
+        out[2 * w] = bfp8_dec(x & 0xFF, E) | (bfp8_dec((x >> 8) & 0xFF, E) << 16);
+        out[2 * w + 1] = bfp8_dec((x >> 16) & 0xFF, E) | (bfp8_dec(x >> 24, E) << 16);
+    }
+}
 // as bfp8_enc16, the 16 mantissa bytes as 4 words (word-aligned m): inputs loaded once, word stores only
 inline __attribute__((unused)) uint32_t bfp8_enc16w(const volatile uint32_t* w, volatile uint32_t* m) {
     uint32_t a[8], E = 0;

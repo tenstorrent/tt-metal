@@ -38,6 +38,14 @@ namespace qmk::far {
 // =====================================================================================================================
 constexpr uint32_t CRED = 11;  // BRISC: iterations credited to the peers so far (persistent)
 constexpr uint32_t SENT = 12;  // BRISC -> NCRISC: = g once every packet of iteration g has left this core
+// C::SKIP all-reduces (the QSA split's exchanges, tt/mk/qxg.py; always the program's leading all-reduces): one
+// producer adds 1 (run) or 2 (skip) to the lanes' program semaphore XSKIP_SEM every launch. Skip: none of them moves
+// data or advances a generation counter (every chip skips the same: the decision is a function of the positions);
+// the BRISC adds the producers' NPROD to OWN_SEM per skipped all-reduce (later all-reduces' cumulative targets), the
+// NCRISC of the first one bumps its launch counter XLC and tags XSK = XLC << 1 | skip; each TRISC thread bumps its own
+// counter XT0 + thread the same way (one per launch of a program with C::SKIP all-reduces: lockstep with XLC) and
+// waits for its tag (never a previous launch's, whatever other all-reduces ran in between)
+constexpr uint32_t XSK = 13, XLC = 14, XT0 = 15;  // XT0..XT0 + 2: unpack / math / pack
 constexpr uint32_t AR2 = 24;   // AR2 + q (24..27): RS round-2 signalling packets landed from source q
 constexpr uint32_t ARX = 28;   // ARX + q (28..31): RS round-1 2-hop packets landed from source q (CB_X<q>)
 // receiver bookkeeping: word w + CONSUMED (w = an arrival counter) = the increments of w already consumed. Arrival
@@ -155,6 +163,28 @@ FORCE_INLINE void far_send_impl() {
         if (owed) {
             send_credit(owed);
             *word(sync, CRED) = *word(sync, GEN_B);
+        }
+    }
+    if constexpr (C::SKIP) {
+        volatile tt_l1_ptr uint32_t* xs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(C::XSKIP_SEM));
+        while (*xs == 0) {
+            invalidate_l1_cache();
+        }
+        if (*xs == 2) {
+            noc_semaphore_inc(get_noc_addr(get_semaphore(C::OWN_SEM)), C::NPROD);
+            noc_async_atomic_barrier();
+            if constexpr (C::LAST) {  // (a launch whose all-reduces are all skipped still closes what FIRST opened)
+                for (uint32_t d = 0; d < 2; d++) {
+                    if (rng[d]) {
+                        while (mk_conn(d).get_num_free_write_slots() != mk_conn(d).num_buffers_per_channel) {
+                        }
+                        mk_conn(d).close();
+                    }
+                }
+                noc_async_full_barrier();
+            }
+            qmk::mark(C::MARK);
+            return;
         }
     }
     // one stream of QP pages from src to (peer) dst, over the targets tg[0..n): fused write + inc of cnt every GRP
@@ -303,7 +333,7 @@ FORCE_INLINE void far_recv_impl() {
             }
         }
     }
-    if constexpr (C::PUB) {  // FIRST, or core producers (their own ADDR_SEM: published by each of their all-reduces)
+    if constexpr (C::PUB) {  // the first FarMatvec all-reduce, or core producers (their own ADDR_SEM: each of theirs)
         // publish CB_OWN's address to the producers (their ADDR_SEM, a program semaphore: set once per launch)
         *word(sync, SETVAL) = cb_base(C::CB_OWN);
         for (uint32_t r = 0; r < C::NRECT; r++) {
@@ -311,6 +341,25 @@ FORCE_INLINE void far_recv_impl() {
                 sync + SETVAL * WORD,
                 mc(rects + 5 * r, get_semaphore(C::ADDR_SEM)),
                 get_arg_val<uint32_t>(rects + 5 * r + 4));
+        }
+    }
+    if constexpr (C::SKIP) {
+        volatile tt_l1_ptr uint32_t* xs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(C::XSKIP_SEM));
+        while (*xs == 0) {
+            invalidate_l1_cache();
+        }
+        const uint32_t skip = *xs == 2 ? 1 : 0;
+        if constexpr (C::FIRST) {
+            const uint32_t lc = *word(sync, XLC) + 1;
+            *word(sync, XLC) = lc;
+            *word(sync, XSK) = (lc << 1) | skip;
+        }
+        if (skip) {
+            if constexpr (C::PUB) {
+                noc_async_write_barrier();  // the ADDR_SEM multicast read its source word
+            }
+            qmk::mark(C::MARK);
+            return;
         }
     }
     qmk::sem_wait_ge(C::OWN_SEM, C::OWN_TARGET);
@@ -457,6 +506,22 @@ inline void sum4_f32(const uint32_t, const uint32_t, const uint32_t) {
         sfpi::dst_reg++;
     }
 }
+// the integer mode (C::F32 == 2, far_stage dtype "i32"): slot 0 <- s0 + s1 + s2 + s3 as uint32 (mod 2^32; exact, so
+// every chip gets the same bits whatever the order). The words are bias-encoded normal fp32 patterns (far_stage
+// I32_BIAS), so the unpack-to-DST / pack paths move them untouched; only the SFPU registers hold the raw sums.
+template <int ITERATIONS>
+inline void sum4_i32(const uint32_t, const uint32_t, const uint32_t) {
+    constexpr uint32_t T = 32;
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vUInt a = sfpi::as<sfpi::vUInt>(sfpi::vFloat(sfpi::dst_reg[0]));
+        a = a + sfpi::as<sfpi::vUInt>(sfpi::vFloat(sfpi::dst_reg[T]));
+        a = a + sfpi::as<sfpi::vUInt>(sfpi::vFloat(sfpi::dst_reg[2 * T]));
+        a = a + sfpi::as<sfpi::vUInt>(sfpi::vFloat(sfpi::dst_reg[3 * T]));
+        sfpi::dst_reg[0] = sfpi::as<sfpi::vFloat>(a);
+        sfpi::dst_reg++;
+    }
+}
 // slot 0 <- bf16_rne((s0 + s1) + (s2 + s3)) as fabric_ar.hpp's sum4_rne, with the RNE constants (1, 0x7fff, the
 // mask) loaded once into local registers rather than per row. (Not the programmable constant registers: other stages'
 // SFPU inits in the same fused program own those.)
@@ -480,6 +545,7 @@ inline void sum4_rne_p(const uint32_t, const uint32_t, const uint32_t) {
 }  // namespace sfpu
 #endif
 // C: SCHED, QP, PT, NBUF, CB_OWN, CB_L0..3, CB_RED, FIRST, F32, RT. runtime args at RT: sync, p
+inline uint32_t g_xsk_expect;  // (C::SKIP, per TRISC thread) this launch's XSK tag
 template <class C>
 FORCE_INLINE void far_reduce_impl() {
     const uint32_t sync = get_arg_val<uint32_t>(C::RT + 0);
@@ -494,6 +560,25 @@ FORCE_INLINE void far_reduce_impl() {
                     cb_pop_front(MkCbs<C>::cb(q, p), skew * C::QP);
                 }
             }
+        }
+    }
+    if constexpr (C::SKIP) {
+        if constexpr (C::FIRST) {
+            uint32_t wi = XT0;
+            UNPACK((wi = XT0));
+            MATH((wi = XT0 + 1));
+            PACK((wi = XT0 + 2));
+            volatile tt_l1_ptr uint32_t* xt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sync + wi * WORD);
+            g_xsk_expect = *xt + 1;
+            *xt = g_xsk_expect;
+        }
+        volatile tt_l1_ptr uint32_t* xsk = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sync + XSK * WORD);
+        while ((*xsk >> 1) != g_xsk_expect) {
+            asm volatile("fence" ::: "memory");
+        }
+        if (*xsk & 1) {
+            qmk::mark(C::MARK);
+            return;
         }
     }
     const uint32_t own0 = C::SCHED == 0 ? 0 : p * C::QP;
@@ -515,7 +600,9 @@ FORCE_INLINE void far_reduce_impl() {
                 }
             }
         }
-        if constexpr (C::F32) {
+        if constexpr (C::F32 == 2) {
+            MATH((_llk_math_eltwise_binary_sfpu_params_(sfpu::sum4_i32<8>, 0, 1, 0, VectorMode::RC)));
+        } else if constexpr (C::F32) {
             MATH((_llk_math_eltwise_binary_sfpu_params_(sfpu::sum4_f32<8>, 0, 1, 0, VectorMode::RC)));
         } else {
             MATH((_llk_math_eltwise_binary_sfpu_params_(sfpu::sum4_rne_p<8>, 0, 1, 0, VectorMode::RC)));

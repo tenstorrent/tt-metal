@@ -30,6 +30,24 @@ import torch
 import ttnn
 from models.autoports.qwen_qwen4_35b_a3b.tt import prefill_weights as PW
 
+PLE_T = os.environ.get("QWEN4_PLE_T", "0") == "1"  # host-time marks inside ple() (diagnostic)
+PLE_TS: dict = {}
+
+
+def _plet(name, t0=[0.0]):
+    if PLE_T:
+        t = time.perf_counter()
+        if name != "start":
+            PLE_TS.setdefault(name, []).append((t - t0[0]) * 1e3)
+        t0[0] = t
+
+
+if PLE_T:
+    import atexit
+
+    atexit.register(lambda: print("PLE_T", {k: (len(v), round(sum(v) / len(v), 3), [round(x, 3) for x in v[-6:]])
+                                            for k, v in PLE_TS.items()}, flush=True))  # fmt: skip
+
 H = 2048
 NCHIP = 4
 EPS = 1e-6
@@ -135,6 +153,9 @@ class Opts:
         self.route_dev = True
         self.gr_norm_w = False  # GR head: rms_norm with the fp32 (1 + hcw) weight (else rms_norm then multiply)
         self.gr_head = True  # GR head as one kernel (kernels/prefill/pf_grh: 4 norms x scale -> n fp32 + n16 concat)
+        # GR w_down matmul as a 2D mcast program with in0_block_w = gr_kw (0 = ttnn auto, in0_block_w 1). Not bitwise
+        # (fp32 accumulation regrouped, max |d| ~1e-5); 172 -> 40 us per call at Sl 128 (results/grmm). Needs C's gate
+        self.gr_kw = 0
         self.gr_mid = (
             True  # GR middle as one kernel (kernels/prefill/pf_grm: d -> h16 = silu(d / 4), c = 2 sigmoid(d / 4))
         )
@@ -154,6 +175,18 @@ class Opts:
         # experts kernel: GU pushed per K chunk, D per bank, so the math overlaps the weight reads (PFXP_GU_STREAM,
         # bitwise equal); opt-in until gated
         self.xp_gus = False
+        # MoE: tokens past the last real row tile (>= 32 ceil(S / 32)) get no expert or shared-expert rows (PfPlan
+        # PFPLAN_SKIPPAD / xp_tables skip_pad) and a zero combine output (their rows are bucket padding). Real rows
+        # computed as before. Default on after skp (last-token logits bitwise equal at 129 / 150 / 1000 / 3000 tokens,
+        # plan bytes = host; 3000 tokens 0.445 -> 0.425 s); padded rows never reach the caches or the GDN carry
+        self.moe_skip_pad = True
+        # GDN: a fresh carry's zero initial state (S, conv history) as one shared read-only pair of tensors instead of
+        # two uploads per layer (not with persist, which copies into them). Default on after upl (bitwise at 150 / 1000
+        # / 9000 tokens)
+        self.gdn_zero_shared = True
+        # gather tables (tile_rows / hist_rows) and the GDN row mask uploaded once per content (LRU) instead of once
+        # per layer: the same bytes, so bitwise by construction; 0 = one upload per call (A/B)
+        self.upload_cache = True
         # MoE: the device top-8 is read back non-blocking (cpu(blocking=False) + record_event) and the all-gather of x,
         # the shared gate and the row-major x are queued before the host waits for it, so the device runs them while
         # the host routes and builds the expert tables (same numbers; opt-in until timed)
@@ -166,12 +199,46 @@ class Opts:
         self.moe_dev_plan = True
         # moe_dev_plan gates (0 = off): only chunks of <= moe_dev_plan_max_sp rows; moe_dev_plan_first: only chunks at
         # position 0 (a fresh prompt's first chunk, not a cached-prefix suffix)
+        # route_dev_softmax (opt-in, NOT bitwise: device softmax of the top-8 logits vs torch's): with moe_dev_plan the
+        # weights [8, Sp] are built on device, so the host never waits for the top-8 (one sync per layer less; bound
+        # QWEN4_PF_BOUND_NOROUTE: 150 tok 0.228 -> 0.202 s, 1K 0.265 -> 0.234 s, 4K unchanged)
+        self.route_dev_softmax = False
         self.moe_dev_plan_max_sp = 0
         self.moe_dev_plan_first = False
         # inject folded into the next GR head (kernels/prefill/pf_grh -DPFGH_INJ: r_b <- y c_b + r_b, then the norms on
         # it, one program): the inject before a GR is deferred into that GR (same fp32 op order; needs gr_head and
         # inject_kernel; record runs and the PLE layer / last layer flush it with the inject kernel). Default on
         self.gr_inj = True  # p5_rel512_grinj: TTFT 150 tokens -15 ms, served_check ALL PASS (gr_inj=0 reverts)
+        # PLE conv history across chips on device (all_gather of each chip's last tile row + a per-chip gather), the
+        # carry rows read back at the chunk's end: no host sync in the PLE layer (same values: bitwise at 150 / 300 / 1K /
+        # 9K tokens, results/pleh; PLE layer host 11 -> 7 ms, TTFT 150 tok -3 ms). QWEN4_PF_OPTS=ple_dev_hist=0 reverts
+        self.ple_dev_hist = True
+        # PLE branch math on all 4 branches at once ([1, 4, Sl, H] tensors: 3 rms_norms on 16 tile rows instead of 12 on
+        # 4, one gate chain instead of 4; same per-element / per-row math). Default on after results/pleb1-2: last-token
+        # logits and the carried state bitwise at 150 / 1K / 4K; PLE branch block ~720 -> ~450 us device at 150 tok
+        self.ple_batch = True
+        # reduce_scatter knobs (rscatter): "k:v/k:v" ints for num_links / num_workers_per_link / chunks_per_sync /
+        # num_buffers_per_channel; "" = the op's defaults. Sweep only (bitwise to be checked per setting)
+        self.rs_args = ""
+        # GDN scan over the valid chunks only (tt/gdn_chunk.py GDN_NCV; padding chunks are exact identity steps, their
+        # output rows written as zeros). Default on: logits + carried state bitwise at 150 / 1K / 4K (results/gtr2)
+        self.gdn_trunc = True
+        # served default (device plan, host route weights): the host reads back only the top-8 values (for the softmax),
+        # not the ids (the plan kernel uses the all-gathered device ids). Same weights / ids: bitwise
+        self.route_noids = True
+        # served route path: the top-8 values read in one composed call and the host weights copied into a persistent
+        # per-bucket device buffer (instead of 8 reads and a fresh upload per layer). Same bytes
+        self.route_fastio = False  # bitwise logits+state 150/1K/4K (gtr2)
+        # MoE router top-8 by kernels/prefill/pf_topk.cpp (rows over up to Sl cores) instead of ttnn.topk (one core per
+        # row tile): the same values / ids (columns 0..7). Default on after results/topk: last-token logits bitwise at
+        # 150 / 1000 / 9000 tokens, TTFT 150 tok 0.137 -> 0.134 s, 1K -2 ms (QWEN4_PF_OPTS=topk_kernel=0 reverts)
+        self.topk_kernel = True
+        # route_dev_softmax: the plan kernel reads the all-gathered TILE [Sp, 8] weights (zero past S in the kernel)
+        # instead of transpose + token mask + to_layout (a ~53 us one-core op per layer at 150 tokens). Default on after
+        # results/pwt: bitwise at 40 / 150 / 1000 / 9000 tokens, 150 tok -1.5 ms (QWEN4_PF_OPTS=plan_wtile=0 reverts)
+        self.plan_wtile = True
+        # logits_last reads back only the last token's logits row (PfRowX bit copy) instead of the fp32 tile row
+        self.head_rowx = True
         self.topology = ttnn.Topology.Linear
         for k, v in kw.items():
             assert hasattr(self, k), k
@@ -239,23 +306,43 @@ def route_dev(logits, S, top_k=TOPK):
     return ih, torch.softmax(vh, dim=-1)
 
 
-def route_dev_start(mesh, logits, top_k=TOPK):
+def route_dev_start(mesh, logits, top_k=TOPK, read=True, topk=None, read_ids=True):
     """route_dev, first half: the device top-k and a non-blocking read of it; returns a handle for route_dev_finish
-    (the read completes in queue order: work enqueued after this call runs on device while the host waits)"""
-    v, i = ttnn.topk(logits, top_k, dim=-1, largest=True, sorted=True, stable=True)
-    vh, ih = v.cpu(blocking=False), i.cpu(blocking=False)
+    (the read completes in queue order: work enqueued after this call runs on device while the host waits).
+    read=False: no host read (the device softmax path never uses it). topk: a PfTopK (Opts.topk_kernel)"""
+    if topk is not None:
+        assert top_k == topk.K
+        v, i = topk.run(logits)
+    else:
+        v, i = ttnn.topk(logits, top_k, dim=-1, largest=True, sorted=True, stable=True)
+    if not read:
+        return v, i, None, None, None
+    vh = v.cpu(blocking=False)
+    ih = i.cpu(blocking=False) if read_ids else None  # read_ids=False: the device plan uses the gathered device ids
     return v, i, vh, ih, ttnn.record_event(mesh, 0)
 
 
-def route_dev_finish(h, S, top_k=TOPK):
+def route_dev_finish(h, S, top_k=TOPK, mesh=None):
     """route_dev, second half: wait for the read of route_dev_start, then the same host ids / weights as route_dev"""
     v, i, vh, ih, ev = h
+    _plet("start")
     ttnn.event_synchronize(ev)
-    vv = torch.cat([ttnn.to_torch(x).float().reshape(-1, x.shape[-1]) for x in ttnn.get_device_tensors(vh)])[:S]
-    ii = torch.cat([ttnn.to_torch(x).reshape(-1, x.shape[-1])[:, :top_k].long() for x in ttnn.get_device_tensors(ih)])
+    _plet("rt_wait")
+    if mesh is not None:  # Opts.route_fastio: one composed read (same rows in chip order)
+        vv = ttnn.to_torch(vh, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=2)).float()
+        vv = vv.reshape(-1, vv.shape[-1])[:S]
+    else:
+        vv = torch.cat([ttnn.to_torch(x).float().reshape(-1, x.shape[-1]) for x in ttnn.get_device_tensors(vh)])[:S]
+    ii = None
+    if ih is not None:
+        ii = torch.cat([ttnn.to_torch(x).reshape(-1, x.shape[-1])[:, :top_k].long()
+                        for x in ttnn.get_device_tensors(ih)])[:S]  # fmt: skip
+    _plet("rt_read")
     ttnn.deallocate(v)
     ttnn.deallocate(i)
-    return ii[:S], torch.softmax(vv[:, :top_k], dim=-1)
+    w_ = torch.softmax(vv[:, :top_k], dim=-1)
+    _plet("rt_softmax")
+    return ii, w_
 
 
 QSA_BLOCK_TOK = 128  # tokens per QSA block-table entry (tt/qsa_prefill.BLOCK_TOK)
@@ -339,6 +426,14 @@ class TorchQsa:
 
 # ----------------------------------------------------------------------------------------------------- the model
 class Prefill:
+    # lever 2 (prefill checkpoint in one device chunk): snap_at = token offset m into the next run()'s ids (a multiple of
+    # 32, inside one internal chunk) -> after run(), snap_carry = the GDN (S, conv hist) + PLE carry after m tokens,
+    # as a split run [0, m) would leave it (not bitwise: one scan with nvalid m, other paddings). None: no snapshot
+    snap_at = None
+    snap_carry = None
+    _snapm = None
+    _snapc = None
+
     def __init__(self, mesh, layers=range(NLAYERS), root=PW.ROOT, qsa=None, opts: Opts | None = None,head=True, ple_table=None, ple_dev=None, xp_banks=None, dense_src=None, buckets=None):  # fmt: skip
         """qsa: QsaPrefill-like callable (L, x, slot=, pos0=, S=) or None -> TorchQsa. ple_table: host NgramTable
         (reference) or None (loaded on first use). ple_dev: device n-gram table (served: the decode stage's
@@ -450,6 +545,24 @@ class Prefill:
                           for j in range(4)],
                 )  # fmt: skip
 
+    def _gr_pc(self, Sl, w):
+        """2D mcast config for the GR w_down matmul [Sl, K] x [K, N] (None = ttnn auto)"""
+        kw = self.o.gr_kw
+        if not kw:
+            return None
+        m, nt, kt = Sl // 32, w.shape[-1] // 32, w.shape[-2] // 32
+        g = self.mesh.compute_with_storage_grid_size()
+        if nt > g.x or kt % kw:
+            return None
+        pm = -(-m // g.y)
+        while m % pm:
+            pm += 1
+        while kw > 1 and pm * kw > 64:  # in0 CB (2 x pm x kw bf16 tiles) within L1
+            kw //= 2
+        return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+            compute_with_storage_grid_size=(nt, m // pm), in0_block_w=kw, out_subblock_h=1, out_subblock_w=1,
+            per_core_M=pm, per_core_N=1, transpose_mcast=False, fused_activation=None)  # fmt: skip
+
     # ---- GatedResidual on local rows
     def gr(self, r, key, wdi, wu, inject=True, rec=None, inj=None):
         """inj: a deferred inject (y, c) applied to r in the head first (Opts.gr_inj; r updated in place)"""
@@ -474,7 +587,8 @@ class Prefill:
             ns.append(ttnn.multiply(n, self.sd[key][b], memory_config=DRAM))
         if not self.o.gr_head:
             n16 = ttnn.concat([ttnn.typecast(n, ttnn.bfloat16) for n in ns], dim=3, memory_config=DRAM)
-        d = ttnn.matmul(n16, wdi, dtype=ttnn.float32, compute_kernel_config=f, memory_config=DRAM)
+        d = ttnn.matmul(n16, wdi, dtype=ttnn.float32, compute_kernel_config=f, memory_config=DRAM,
+                        program_config=self._gr_pc(Sl, wdi))  # fmt: skip
         self.mark("gr.w_down")
         ttnn.deallocate(n16)
         if self.o.gr_mid:
@@ -537,9 +651,27 @@ class Prefill:
     def gather(self, x):
         return ttnn.all_gather(x, 2, cluster_axis=1, topology=self.o.topology, memory_config=DRAM)
 
+    def _pin_mm(self, Sp, N, ibw):
+        """the 256-row bucket: ttnn's auto matmul config there groups K differently from the 512 bucket's; pin the
+        512 bucket's K grouping (2D mcast, in0_block_w ibw, tests/test_mm_rows.py) so the valid rows are bitwise the
+        same at either padding. Other buckets: None (auto config, unchanged)"""
+        if Sp != 256:
+            return None
+        g = self.mesh.compute_with_storage_grid_size()
+        Mt, Nt = Sp // 32, -(-N // 32)
+        pcn, pcm = -(-Nt // g.x), -(-Mt // g.y)
+        sbw = max(d for d in (1, 2, 3, 4) if pcn % d == 0)
+        return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+            compute_with_storage_grid_size=ttnn.CoreCoord(g.x, g.y), in0_block_w=ibw, out_subblock_h=1,
+            out_subblock_w=sbw, out_block_h=pcm, out_block_w=pcn, per_core_M=pcm, per_core_N=pcn,
+            transpose_mcast=False, fused_activation=None)  # fmt: skip
+
     def rscatter(self, y):
+        kw = {}
+        if self.o.rs_args:
+            kw = {k: int(v) for k, v in (e.split(":") for e in self.o.rs_args.split("/") if e)}
         return ttnn.reduce_scatter(
-            y, 2, cluster_axis=1, topology=self.o.topology, memory_config=DRAM, use_l1_small_for_semaphores=True
+            y, 2, cluster_axis=1, topology=self.o.topology, memory_config=DRAM, use_l1_small_for_semaphores=True, **kw
         )  # fmt: skip  (persistent semaphores out of the parked L1 range)
 
     # ---- GDN (heads 8c..8c+7), x replicated [1, 1, Sp, 2048] bf16
@@ -549,11 +681,21 @@ class Prefill:
         w, sd = self.w[L], self.sd[(L, "gdn")]
         Sp = x.shape[-2]
         cs = carry.gdn.get(L)
-        if cs is None:
+        if cs is None and self.o.gdn_zero_shared and not persist:  # read-only zero state, one copy for all layers
+            if getattr(self, "_gdn_zero", None) is None:
+                self._gdn_zero = dict(S=up_rep(self.mesh, torch.zeros(1, 8, 128, 128), ttnn.float32),
+                                      hist=up_rep(self.mesh, torch.zeros(1, 3, H), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT))  # fmt: skip
+            cs = self._gdn_zero
+        elif cs is None:
             cs = dict(S=up_rep(self.mesh, torch.zeros(1, 8, 128, 128), ttnn.float32),
                       hist=up_rep(self.mesh, torch.zeros(1, 3, H), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT))  # fmt: skip
         proj = ttnn.matmul(
-            x, w["gdn_in"], dtype=ttnn.bfloat16, compute_kernel_config=cfg[self.o.dense_fid], memory_config=DRAM
+            x,
+            w["gdn_in"],
+            dtype=ttnn.bfloat16,
+            compute_kernel_config=cfg[self.o.dense_fid],
+            memory_config=DRAM,
+            program_config=self._pin_mm(Sp, 3104, 1),
         )  # fmt: skip  [1,1,Sp,3104]
         self.mark("gdn.in_proj")  # op-level profile sub-stages (prof only; the stage mark charges the rest)
         p3 = ttnn.reshape(proj, (1, Sp, 3104))
@@ -584,9 +726,7 @@ class Prefill:
         g = ttnn.multiply(sd["nega"], ttnn.softplus(ttnn.add(a, sd["dt"]), beta=1.0, threshold=20.0),
                           memory_config=DRAM)  # fmt: skip
         if S < Sp:
-            mk = torch.zeros(1, 1, Sp, 1)
-            mk[..., :S, :] = 1.0
-            mk = up_rep(self.mesh, mk, ttnn.float32)
+            mk = self._col_mask(S, Sp)
             beta = ttnn.multiply(beta, mk)
             g = ttnn.multiply(g, mk)
         beta = ttnn.reshape(beta, (1, Sp, 8))
@@ -600,10 +740,10 @@ class Prefill:
         gdn_rule = (
             (
                 lambda *t, **kw: (
-                    self.gdnc.run_fused
+                    self.gdnc.run_fused(*t[:5], cs["S"], self.consts)
                     if self.o.gdn_fused and t[0].shape[-2] >= self.o.gdn_fused_min
-                    else self.gdnc.run
-                )(*t[:5], cs["S"], self.consts)
+                    else self.gdnc.run(*t[:5], cs["S"], self.consts, nvalid=S if self.o.gdn_trunc else None)
+                )
             )
             if self.o.gdn_fp32_state
             else ttnn.transformer.chunk_gated_delta_rule
@@ -637,6 +777,8 @@ class Prefill:
             cat = lambda t, n: torch.cat([u.float().reshape(-1, n) for u in chips(t)], 1)[:S]  # noqa: E731
             rec["z"], rec["g"], rec["beta"] = cat(z, 1024), cat(g, 8), cat(beta, 8)
             rec["qkv_conv"] = torch.cat([cat(q, 512), cat(k, 512), cat(v, 1024)], 1)
+        if self._snapm and not persist:
+            self._gdn_snap(L, proj, q, k, v, g, beta, cs, Sp)
         for t in (proj, q, k, v, a, b, ab, gated, n, qkv_rm):
             ttnn.deallocate(t)
         if persist:
@@ -651,7 +793,62 @@ class Prefill:
         carry.gdn[L] = dict(S=fs, hist=hist)
         return y
 
+    def _gdn_snap(self, L, proj, q, k, v, g, beta, cs, Sp):
+        """lever 2: the GDN state after the chunk's first m = self._snapm rows (a scan over chunks 0 .. m/32 - 1 of the
+        same inputs) and the conv history rows m-3 .. m-1, into self._snapc.gdn[L]"""
+        m = self._snapm
+        if not hasattr(self, "gdnc"):
+            from models.autoports.qwen_qwen4_35b_a3b.tt.gdn_chunk import GdnChunkFp32
+
+            self.gdnc = GdnChunkFp32(self.mesh)
+        o2, fs2 = self.gdnc.run(q, k, v, g, beta, cs["S"], self.consts, nvalid=m)
+        ttnn.deallocate(o2)
+        tr0 = (m - 3) // 32
+        rm = ttnn.to_layout(self.tile_rows(proj, [tr0, tr0 + 1 if tr0 + 1 < Sp // 32 else tr0], 2048, ttnn.bfloat16,
+                                           ntile=H // 32), ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
+        hm = self.hist_rows(rm, cs["hist"], [m - 3 + i - tr0 * 32 for i in range(3)])
+        ttnn.deallocate(rm)
+        self._snapc.gdn[L] = dict(S=fs2, hist=hm)
+
+    def _drop_chunk_caches(self):
+        """free the S-keyed upload caches (gather tables, row / token masks) at a chunk's end: they serve the layers of
+        one chunk; kept across calls they would grow device memory for every new prompt length (the served
+        generator's per-call leak check, tt/generator.py _after_prefill)"""
+        for nm in ("_tabc", "_colm", "_tokm"):
+            c = self.__dict__.get(nm)
+            while c:
+                ttnn.deallocate(c.popitem()[1])
+
+    def _col_mask(self, S, Sp):
+        """[1, 1, Sp, 1] fp32 TILE: 1 for rows < S, 0 after; one upload per (S, Sp) (LRU of 8), shared by the GDN
+        layers of a chunk (was one upload per layer)"""
+        from collections import OrderedDict
+
+        c = self.__dict__.setdefault("_colm", OrderedDict())
+        if not self.o.upload_cache:
+            while c:
+                ttnn.deallocate(c.popitem()[1])
+        t = c.get((S, Sp))
+        if t is None:
+            m = torch.zeros(1, 1, Sp, 1)
+            m[..., :S, :] = 1.0
+            t = c[(S, Sp)] = up_rep(self.mesh, m, ttnn.float32)
+            if len(c) > 8:
+                ttnn.deallocate(c.popitem(last=False)[1])
+        else:
+            c.move_to_end((S, Sp))
+        return t
+
     # ---- MoE: x local [1,1,Sl,2048] fp32
+    def _tok_mask(self, S, Sp):
+        """[1, 1, 1, Sp] fp32 TILE: 1 for tokens < S, 0 after (cached per (S, Sp))"""
+        c = self.__dict__.setdefault("_tokm", {})
+        if (S, Sp) not in c:
+            m = torch.zeros(1, 1, 1, Sp)
+            m[..., :S] = 1.0
+            c[(S, Sp)] = up_rep(self.mesh, m, ttnn.float32, ttnn.TILE_LAYOUT)
+        return c[(S, Sp)]
+
     def moe(self, L, x, S, rec=None):
         cfg = _cfg()
         w = self.w[L]
@@ -670,7 +867,17 @@ class Prefill:
         ovl = (o.moe_overlap or dplan) and o.route_dev and rec is None and not self.prof
         ids_g = None
         if ovl:  # read the top-8 back while the device runs the gather / shared gate / row-major x below
-            rh = route_dev_start(self.mesh, logits)
+            dsm_only = (dplan and o.route_dev_softmax and os.environ.get("QWEN4_PF_DSM_CHECK", "0") != "1"
+                        and os.environ.get("QWEN4_PF_BOUND_NOROUTE", "0") != "1")  # fmt: skip
+            tk = None
+            if o.topk_kernel and logits.shape[-2] <= 512:  # rows per core grow past ~4: ttnn.topk is faster at >= 1K
+                if not hasattr(self, "_topk"):
+                    from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gr import PfTopK
+
+                    self._topk = PfTopK(self.mesh)
+                tk = self._topk
+            rh = route_dev_start(self.mesh, logits, read=not dsm_only, topk=tk,
+                                 read_ids=not (dplan and o.route_noids))  # fmt: skip
             if dplan:  # every chip gets all tokens' ids for the device plan
                 ids_g = ttnn.all_gather(rh[1], 2, cluster_axis=1, topology=o.topology, memory_config=DRAM)
         elif self.o.route_dev:
@@ -696,18 +903,72 @@ class Prefill:
         xrm0 = None
         if ovl and Sp <= mc and self.o.xp == "kernel":  # the one sub-pass's row-major x, also before the wait
             xrm0 = ttnn.to_layout(ttnn.reshape(xa, (Sp, H)), ttnn.ROW_MAJOR_LAYOUT)
-        if ovl:
-            ids, wts = route_dev_finish(rh, S)
+        dsm = None
+        if ovl and dplan and o.route_dev_softmax:  # weights on device: no host wait for the top-8
+            v_ = rh[0]
+            if not hasattr(self, "_ck_sm"):  # exact exp, fp32 dest (the default config differs from torch by ~1e-3)
+                self._ck_sm = ttnn.init_device_compute_kernel_config(
+                    self.mesh.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+                    fp32_dest_acc_en=True, packer_l1_acc=False)  # fmt: skip
+            x8 = ttnn.slice(v_, (0, 0, 0, 0), (1, 1, v_.shape[-2], TOPK))
+            if os.environ.get("QWEN4_PF_DSM_MODE", "ops") == "softmax":
+                sm = ttnn.softmax(x8, dim=-1, numeric_stable=True, compute_kernel_config=self._ck_sm)
+            else:  # fp32 elementwise: values sorted descending, so column 0 is the max
+                x0 = ttnn.slice(x8, (0, 0, 0, 0), (1, 1, x8.shape[-2], 1))
+                e = ttnn.exp(ttnn.subtract(x8, x0), fast_and_approximate_mode=False)
+                sm = ttnn.divide(e, ttnn.sum(e, dim=-1, keepdim=True, compute_kernel_config=self._ck_sm))
+            if os.environ.get("QWEN4_PF_DSM_CHECK", "0") == "1":
+                print(f"QWEN4_PF_DSM dtypes v {v_.dtype} sm {sm.dtype}", flush=True)
+            sm = ttnn.all_gather(sm, 2, cluster_axis=1, topology=o.topology, memory_config=DRAM)  # [1, 1, Sp, 8]
+            if o.plan_wtile and os.environ.get("QWEN4_PF_DSM_CHECK", "0") != "1":
+                dsm = sm  # the plan kernel reads the TILE weights, rows >= S as 0 (PFPLAN_WTILE)
+            else:
+                sm = ttnn.transpose(sm, 2, 3)  # [1, 1, 8, Sp]
+                if S < Sp:
+                    sm = ttnn.multiply(sm, self._tok_mask(S, Sp))
+                dsm = ttnn.to_layout(sm, ttnn.ROW_MAJOR_LAYOUT)
+            ids, wts = None, None
+            if os.environ.get("QWEN4_PF_DSM_CHECK", "0") == "1":  # debug: device weights vs the host softmax
+                ids_h, wts_h = route_dev_finish(rh, S)
+                wf_h = torch.zeros(TOPK, Sp)
+                wf_h[:, :S] = wts_h.t()
+                wd = ttnn.to_torch(ttnn.get_device_tensors(dsm)[0]).float().reshape(TOPK, Sp)
+                d = (wd - wf_h).abs()
+                print(f"QWEN4_PF_DSM_CHECK L{L} S {S}: max |dw| {float(d.max()):.3e} (ulp-scale ~6e-8), "
+                      f"rows equal {float((d.max(0).values == 0).float().mean()):.3f}", flush=True)  # fmt: skip
+            ttnn.deallocate(logits)
+        elif ovl and dplan and os.environ.get("QWEN4_PF_BOUND_NOROUTE", "0") == "1":
+            # TIMING BOUND ONLY (wrong outputs): no host wait for the top-8; uniform weights 1/8 (what a device-side
+            # softmax of the top-8 values would save: the per-layer host <-> device serialization)
+            ids, wts = None, torch.full((S, TOPK), 1.0 / TOPK)
+            ttnn.deallocate(logits)
+        elif ovl:
+            ids, wts = route_dev_finish(rh, S, mesh=self.mesh if o.route_fastio else None)
             ttnn.deallocate(logits)
         # routed experts in token sub-passes of <= moe_chunk tokens (bounds the gathered rows: 8 per token); each
         # returns shared + routed for its tokens
         dev = None
-        if ids_g is not None:  # device plan: the host weights as fp32 [8, Sp] (0 past S)
+        if ids_g is not None and dsm is not None:
+            dev = (ids_g, dsm)
+        elif ids_g is not None:  # device plan: the host weights as fp32 [8, Sp] (0 past S)
             wf = torch.zeros(TOPK, Sp)
             wf[:, :S] = wts.t()
-            dev = (ids_g, up_rep(self.mesh, wf, ttnn.float32, ttnn.ROW_MAJOR_LAYOUT))
+            if o.route_fastio:  # a persistent per-bucket buffer (first made in the warm-up), host copy into it
+                wb = self._wbuf.get(Sp) if hasattr(self, "_wbuf") else None
+                if wb is None:
+                    self._wbuf = getattr(self, "_wbuf", {})
+                    wb = self._wbuf[Sp] = up_rep(self.mesh, wf, ttnn.float32, ttnn.ROW_MAJOR_LAYOUT)
+                else:
+                    hw = ttnn.from_torch(wf, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                         mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))  # fmt: skip
+                    ttnn.copy_host_to_device_tensor(hw, wb)
+                dev = (ids_g, wb, True)
+            else:
+                dev = (ids_g, up_rep(self.mesh, wf, ttnn.float32, ttnn.ROW_MAJOR_LAYOUT))
+            _plet("rt_upload")
         if Sp <= mc:
             y = self._routed(w, xa, ids, wts, S, Sp, f, y, xrm=xrm0, dev=dev)
+            _plet("rt_routed")
         else:
             parts = []
             for t0 in range(0, Sp, mc):
@@ -759,15 +1020,15 @@ class Prefill:
 
                 sh = self.o.xp_shared  # ysh is then the shared gate; the shared expert is slot 256 (9th slab)
                 if dev is not None:  # tables + item lists on device (PfPlan), from the gathered ids + host weights
-                    ids_g, w_t = dev
+                    ids_g, w_t = dev[0], dev[1]
                     tab_t = ttnn.empty([self.xpp.rows_max(Sp, sh), 96], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh,
                                        DRAM)  # fmt: skip
-                    self.xpp.run(ids_g, w_t, tab_t, self.xp_items, S, Sp, shared=sh)
-                    for t in (ids_g, w_t):
+                    self.xpp.run(ids_g, w_t, tab_t, self.xp_items, S, Sp, shared=sh, skip_pad=self.o.moe_skip_pad)
+                    for t in (ids_g,) if len(dev) > 2 else (ids_g, w_t):  # (dev[2]: w_t is a kept buffer)
                         ttnn.deallocate(t)
                     plan = None
                 else:
-                    plan, tab = xp_tables(ids, wts, S, Sp, shared=sh)
+                    plan, tab = xp_tables(ids, wts, S, Sp, shared=sh, skip_pad=self.o.moe_skip_pad)
                     tab_t = up_rep(self.mesh, tab, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
                 slabs = ttnn.empty([1, 1, (9 if sh else 8) * Sp + 32, H], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT,
                                    self.mesh, DRAM)  # fmt: skip
@@ -781,7 +1042,7 @@ class Prefill:
                     pl = None
                 self.xpk.run(xrm, pl, y=slabs, wt=w["xp_bank"], dst=tab_t, rm=True, xrm=True, items=self.xp_items)
                 self.mark("moe.experts")
-                out = self.combr.run(slabs, ysh, gate=sh)
+                out = self.combr.run(slabs, ysh, gate=sh, S=S if self.o.moe_skip_pad else None)
                 self.mark("moe.combine")
                 for t in (xrm, tab_t, slabs, ysh):
                     ttnn.deallocate(t)
@@ -863,15 +1124,105 @@ class Prefill:
         return Y
 
     # ---- PLE (layer 1), on local rows; ids of this chunk (host), r branch tensors
+    def _ple_consts(self):
+        """the PLE layer's small device constants (norm scales 1 + w, conv taps): uploaded once with
+        Opts.upload_cache (the same values as the per-call uploads)"""
+        pc = getattr(self, "_pc", None) if self.o.upload_cache else None
+        if pc is not None:
+            return pc
+        sm = self.w[PLE_LAYER]["small"]
+        nk = sm["ple.norm_key.weight"].float().reshape(4, 1, 1, 1, H)
+        nq = sm["ple.norm_query.weight"].float().reshape(4, 1, 1, 1, H)
+        ncv = sm["ple.norm_conv.weight"].float().reshape(4, 1, 1, 1, H)
+        cw = sm["ple.conv1d.weight"].float().reshape(4 * H, 4)
+        up = lambda t: up_rep(self.mesh, t, ttnn.float32)  # noqa: E731
+        pc = {"nk": [up(1.0 + nk[b]) for b in range(4)], "nq": [up(1.0 + nq[b]) for b in range(4)],
+              "ncv": [up(1.0 + ncv[b]) for b in range(4)],
+              "cw": [up(cw[:, j].reshape(1, 1, 1, 4 * H)) for j in range(4)]}  # fmt: skip
+        if self.o.upload_cache:
+            self._pc = pc
+        return pc
+
+    def _ple_branches4(self, key, val, r, cfg, want_gates):
+        """Opts.ple_batch: the 4 branches' key / query norms, gate and value norm as [1, 4, Sl, H] tensors (branch b =
+        dim 1 index b; the per-branch scales as [1, 4, 1, H]) -> (gv per branch [1, 1, Sl, H], gvn [1, 1, Sl, 4 H],
+        gates [1, 1, Sl, 1] per branch or [])"""
+        Sl = r[0].shape[-2]
+        c4 = getattr(self, "_pc4", None)
+        if c4 is None:
+            sm = self.w[PLE_LAYER]["small"]
+            up = lambda n: up_rep(self.mesh, 1.0 + sm[n].float().reshape(1, 4, 1, H), ttnn.float32)  # noqa: E731
+            c4 = self._pc4 = {"nk": up("ple.norm_key.weight"), "nq": up("ple.norm_query.weight"),
+                              "ncv": up("ple.norm_conv.weight")}  # fmt: skip
+        ks = [ttnn.slice(key, [0, 0, 0, H * b], [1, 1, Sl, H * (b + 1)]) for b in range(4)]
+        K4 = ttnn.concat(ks, dim=1)
+        R4 = ttnn.concat(list(r), dim=1)
+        for t in ks:
+            ttnn.deallocate(t)
+        hf = cfg["hifi4"]
+        kb = ttnn.multiply(ttnn.rms_norm(K4, epsilon=EPS, compute_kernel_config=hf), c4["nk"])
+        qb = ttnn.multiply(ttnn.rms_norm(R4, epsilon=EPS, compute_kernel_config=hf), c4["nq"])
+        gt = ttnn.multiply(ttnn.sum(ttnn.multiply(kb, qb), dim=-1, keepdim=True), 1.0 / math.sqrt(H))
+        gs = ttnn.multiply(ttnn.sqrt(ttnn.clamp(ttnn.abs(gt), min=1e-6)), ttnn.sign(gt))  # [1, 4, Sl, 1]
+        V4 = ttnn.repeat(val, ttnn.Shape([1, 4, 1, 1]))
+        gv = ttnn.multiply(V4, ttnn.sigmoid(gs), memory_config=DRAM)
+        gn = ttnn.multiply(ttnn.rms_norm(gv, epsilon=EPS, compute_kernel_config=hf), c4["ncv"])
+        for t in (K4, R4, kb, qb, gt, V4):
+            ttnn.deallocate(t)
+        gvs = [ttnn.slice(gv, [0, b, 0, 0], [1, b + 1, Sl, H]) for b in range(4)]
+        gns = [ttnn.slice(gn, [0, b, 0, 0], [1, b + 1, Sl, H]) for b in range(4)]
+        gvn = ttnn.concat(gns, dim=3)
+        for t in gns + [gn, gv]:
+            ttnn.deallocate(t)
+        gates = [ttnn.slice(gs, [0, b, 0, 0], [1, b + 1, Sl, 1]) for b in range(4)] if want_gates else []
+        return gvs, gvn, gates
+
+    def _ple_h0(self, conv):
+        """chip 0's conv history as a [1, 1, 32, 8192] fp32 tile row (rows 23..31 = conv.t(); zeros: cached)"""
+        if conv is None and self.o.upload_cache and getattr(self, "_ple_h0z", None) is not None:
+            return self._ple_h0z
+        t = torch.zeros(32, 4 * H)
+        if conv is not None:
+            t[23:] = conv.t()
+        h = up_rep(self.mesh, t.reshape(1, 1, 32, 4 * H), ttnn.float32)
+        if conv is None and self.o.upload_cache:
+            self._ple_h0z = h
+        return h
+
+    def _ple_prev(self, lastg, h0):
+        """chip c's predecessor tile row: tile row c - 1 of lastg ([1, 1, 128, 8192], all chips' last tile rows),
+        chip 0: h0. One gather program, per-chip tables (same shape, sharded)"""
+        from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gather import word
+
+        nt = 4 * H // 32
+        tab = getattr(self, "_ple_ptab", None)
+        if tab is None:
+            k = np.arange(nt)
+            ent = []
+            for c in range(NCHIP):
+                src = word(1, k) if c == 0 else word(0, (c - 1) * nt + k)
+                e = np.stack([src, word(2, k)], 1).reshape(-1)
+                e = np.concatenate([e, np.zeros((-len(e)) % 16, np.int64)])
+                ent.append(torch.from_numpy(e.astype(np.uint32).view(np.int32)).reshape(1, -1, 16))
+            tab = up_shard(self.mesh, torch.cat(ent), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+            self._ple_ptab = tab
+        out = ttnn.empty([1, 1, 32, 4 * H], ttnn.float32, ttnn.TILE_LAYOUT, self.mesh, DRAM)
+        self._gather().run(tab, nt, 4096, [(lastg, 0, 1), (h0, 0, 1), (out, 0, 1)])
+        if not (self.o.upload_cache and h0 is getattr(self, "_ple_h0z", None)):
+            ttnn.deallocate(h0)
+        return out
+
     def ple(self, r, ids, S, carry: Carry, rec=None):
         M = self._M()
         cfg = _cfg()
         sm = self.w[PLE_LAYER]["small"]
         Sl = r[0].shape[-2]
         Sp = Sl * NCHIP
+        _plet("start")
         ctx = carry.ple_ctx if carry.ple_ctx is not None else torch.full((2,), self.cfg.eos, dtype=torch.long)
         rows = M.ngram_ids(self.cfg, ids, ctx, sm)  # [S, 16]
         carry.ple_ctx = torch.cat([ctx, ids.long()])[-2:].clone()
+        _plet("rows")
         if self.ple_dev is not None and getattr(self.ple_dev, "bfp8", False):
             # bfp8 table: the rows' codes and exponent pages gathered on device (raw bits, row-major), decoded on the
             # host (tools/ple_bfp8.py, the decode kernel's arithmetic), then uploaded as the host-table path does
@@ -889,61 +1240,86 @@ class Prefill:
             emb = torch.zeros(Sp, H)
             emb[:S] = self.ple_table.lookup(rows).flatten(-2)
             e16 = up_shard(self.mesh, emb.reshape(NCHIP, 1, Sl, H), ttnn.bfloat16)
+        _plet("emb")
         f = cfg[self.o.dense_fid]
         key = ttnn.matmul(e16, self.w[PLE_LAYER]["ple_key"], dtype=ttnn.float32, compute_kernel_config=f)
         val = ttnn.matmul(e16, self.w[PLE_LAYER]["ple_val"], dtype=ttnn.float32, compute_kernel_config=f)
-        nk = sm["ple.norm_key.weight"].float().reshape(4, 1, 1, 1, H)
-        nq = sm["ple.norm_query.weight"].float().reshape(4, 1, 1, 1, H)
-        ncv = sm["ple.norm_conv.weight"].float().reshape(4, 1, 1, 1, H)
+        pc = self._ple_consts()
         gvs, gvns = [], []
         gates = []
-        for b in range(4):
+        for b in range(4 if not self.o.ple_batch else 0):
             kb = ttnn.rms_norm(ttnn.slice(key, [0, 0, 0, H * b], [1, 1, Sl, H * (b + 1)]), epsilon=EPS,
                                compute_kernel_config=cfg["hifi4"])  # fmt: skip
-            kb = ttnn.multiply(kb, up_rep(self.mesh, 1.0 + nk[b], ttnn.float32))
+            kb = ttnn.multiply(kb, pc["nk"][b])
             qb = ttnn.multiply(ttnn.rms_norm(r[b], epsilon=EPS, compute_kernel_config=cfg["hifi4"]),
-                               up_rep(self.mesh, 1.0 + nq[b], ttnn.float32))  # fmt: skip
+                               pc["nq"][b])  # fmt: skip
             gt = ttnn.multiply(ttnn.sum(ttnn.multiply(kb, qb), dim=-1, keepdim=True), 1.0 / math.sqrt(H))
             # signed sqrt: sign(g) * sqrt(max(|g|, 1e-6))
             gs = ttnn.multiply(ttnn.sqrt(ttnn.clamp(ttnn.abs(gt), min=1e-6)), ttnn.sign(gt))
             gates.append(gs)
             gv = ttnn.multiply(val, ttnn.sigmoid(gs), memory_config=DRAM)
             gvn = ttnn.multiply(ttnn.rms_norm(gv, epsilon=EPS, compute_kernel_config=cfg["hifi4"]),
-                                up_rep(self.mesh, 1.0 + ncv[b], ttnn.float32))  # fmt: skip
+                                pc["ncv"][b])  # fmt: skip
             gvs.append(gv)
             gvns.append(gvn)
-        gvn = ttnn.concat(gvns, dim=3)  # [1,1,Sl,8192] fp32
-        # dilated causal conv (k 4, dilation 3) over time: needs the 9 rows before each chip's block (host v0)
-        # only 9-row windows come to the host: each chip's last 9 rows (the next chip's predecessors) and the rows
-        # S-9 .. S-1 (the carry for the next chunk)
+        _plet("branches")
+        if self.o.ple_batch:
+            gvs, gvn, gates = self._ple_branches4(key, val, r, cfg, rec is not None)
+        else:
+            gvn = ttnn.concat(gvns, dim=3)  # [1,1,Sl,8192] fp32
+        # dilated causal conv (k 4, dilation 3) over time: needs the 9 rows before each chip's block
         hist0 = carry.ple_conv.t() if carry.ple_conv is not None else torch.zeros(9, 4 * H)
-        tails = chips(ttnn.slice(gvn, [0, 0, Sl - 9, 0], [1, 1, Sl, 4 * H]))
-        hists = [hist0] + [tails[c - 1].float().reshape(9, 4 * H) for c in range(1, NCHIP)]
-        g0 = max(0, S - 9)
-        win = []
-        for c in range(g0 // Sl, (S - 1) // Sl + 1):
-            a, b = max(g0, c * Sl) - c * Sl, min(S, (c + 1) * Sl) - c * Sl
-            if b - a == 9 and b == Sl:
-                win.append(tails[c].float().reshape(9, 4 * H))
-            elif SLICE_ROWS:
-                t_ = ttnn.slice(gvn, [0, 0, a, 0], [1, 1, b, 4 * H])
-                win.append(ttnn.to_torch(ttnn.get_device_tensors(t_)[c]).float().reshape(b - a, 4 * H))
-                ttnn.deallocate(t_)
-            else:  # rows a..b-1 of chip c: its 1-2 tile rows by a table gather (no per-offset slice program)
-                t0r = a // 32
-                trs = [t0r, t0r + 1 if t0r + 1 < Sl // 32 else t0r]
-                t_ = self.tile_rows(gvn, trs, 4096, ttnn.float32, ntile=4 * H // 32)
-                rows = ttnn.to_torch(ttnn.get_device_tensors(t_)[c]).float().reshape(64, 4 * H)
-                win.append(rows[a - 32 * t0r : b - 32 * t0r])
-                ttnn.deallocate(t_)
-        carry.ple_conv = torch.cat([hist0] + win)[-9:].t().contiguous().clone()
-        hist_t = up_shard(self.mesh, torch.stack(hists).reshape(NCHIP, 1, 9, 4 * H), ttnn.float32)
-        X = ttnn.to_layout(ttnn.concat([hist_t, gvn], dim=2), ttnn.ROW_MAJOR_LAYOUT)  # [1,1,9+Sl,8192]
-        cw = sm["ple.conv1d.weight"].float().reshape(4 * H, 4)
+        lastg = tails = None
+        if self.o.ple_dev_hist:
+            # on device: every chip's last tile row all-gathered; chip c > 0 takes chip c - 1's (its rows 23..31 are
+            # that chip's last 9 rows), chip 0 the carry's 9 rows as rows 23..31 of a tile row; X = [that row; gvn]
+            last = self.tile_rows(gvn, [Sl // 32 - 1], 4096, ttnn.float32, ntile=4 * H // 32)
+            lastg = ttnn.all_gather(last, 2, cluster_axis=1, topology=self.o.topology, memory_config=DRAM)
+            ttnn.deallocate(last)
+            prev = self._ple_prev(lastg, self._ple_h0(carry.ple_conv))
+            X = ttnn.to_layout(ttnn.concat([prev, gvn], dim=2), ttnn.ROW_MAJOR_LAYOUT)  # [1,1,32+Sl,8192]
+            ttnn.deallocate(prev)
+            off = 23
+        else:
+            # host v0: only 9-row windows come to the host: each chip's last 9 rows (the next chip's predecessors)
+            tails = chips(ttnn.slice(gvn, [0, 0, Sl - 9, 0], [1, 1, Sl, 4 * H]))
+            hists = [hist0] + [tails[c - 1].float().reshape(9, 4 * H) for c in range(1, NCHIP)]
+            hist_t = up_shard(self.mesh, torch.stack(hists).reshape(NCHIP, 1, 9, 4 * H), ttnn.float32)
+            X = ttnn.to_layout(ttnn.concat([hist_t, gvn], dim=2), ttnn.ROW_MAJOR_LAYOUT)  # [1,1,9+Sl,8192]
+            off = 0
+        # the carry for the next chunk (rows S-9 .. S-1): ple_dev_hist enqueues the device copies here and reads them
+        # back at the chunk's end (Prefill.run), else now
+        _plet("hist")
+        reads = self._ple_reads(gvn, S, Sl, tails, lastg)
+        sm_ = self._snapm  # lever 2 snapshot: the PLE carry at row sm_ of this chunk too
+        sreads = self._ple_reads(gvn, sm_, Sl, tails, lastg) if sm_ else None
+        if sm_:
+            self._snapc.ple_ctx = torch.cat([ctx, ids.long()[:sm_]])[-2:].clone()
+
+        def fin(hist0=hist0, reads=reads, carry=carry, lastg=lastg, sreads=sreads, sc=self._snapc):
+            for rd, cr in ([(sreads, sc)] if sreads is not None else []) + [(reads, carry)]:
+                win = []
+                for t, c, r0, r1 in rd:
+                    x = t if c is None else ttnn.to_torch(ttnn.get_device_tensors(t)[c])
+                    win.append(x.float().reshape(-1, 4 * H)[r0:r1])
+                cr.ple_conv = torch.cat([hist0] + win)[-9:].t().contiguous().clone()
+            for rd in [reads] + ([sreads] if sreads is not None else []):
+                for t, c, _, _ in rd:
+                    if c is not None and t is not lastg:
+                        ttnn.deallocate(t)
+            if lastg is not None:
+                ttnn.deallocate(lastg)
+
+        if self.o.ple_dev_hist:
+            self._ple_fin = fin
+        else:
+            fin()
+        _plet("reads")
         conv = None
         for j in range(4):
-            sj = ttnn.to_layout(ttnn.slice(X, [0, 0, 3 * j, 0], [1, 1, 3 * j + Sl, 4 * H]), ttnn.TILE_LAYOUT)
-            tj = ttnn.multiply(sj, up_rep(self.mesh, cw[:, j].reshape(1, 1, 1, 4 * H), ttnn.float32))
+            sj = ttnn.to_layout(ttnn.slice(X, [0, 0, off + 3 * j, 0], [1, 1, off + 3 * j + Sl, 4 * H]),
+                                ttnn.TILE_LAYOUT)  # fmt: skip
+            tj = ttnn.multiply(sj, pc["cw"][j])
             conv = tj if conv is None else ttnn.add(conv, tj)
         sc = ttnn.silu(conv)
         out = []
@@ -951,11 +1327,32 @@ class Prefill:
             ob = ttnn.add(gvs[b], ttnn.slice(sc, [0, 0, 0, H * b], [1, 1, Sl, H * (b + 1)]))
             out.append(ttnn.add(r[b], ob, memory_config=DRAM))
             ttnn.deallocate(r[b])
+        _plet("conv_out")
         if rec is not None:
             rec["ngram_rows"], rec["emb"] = rows, (emb[:S] if emb is not None else rows_of(e16, S))
             rec["gate"] = torch.cat([rows_of(g_, S)[:, :1] for g_ in gates], 1)
             rec["value"] = rows_of(val, S)
         return out
+
+    def _ple_reads(self, gvn, E, Sl, tails, lastg):
+        """device / host windows holding gvn rows E-9 .. E-1 (the PLE conv carry after E rows of the chunk)"""
+        g0 = max(0, E - 9)
+        reads = []  # (host tensor | device tensor, chip | None, row0, row1)
+        for c in range(g0 // Sl, (E - 1) // Sl + 1):
+            a, b = max(g0, c * Sl) - c * Sl, min(E, (c + 1) * Sl) - c * Sl
+            if b - a == 9 and b == Sl and tails is not None:
+                reads.append((tails[c], None, 0, 9))
+            elif b - a == 9 and b == Sl:
+                reads.append((lastg, 0, 32 * c + 23, 32 * c + 32))
+            elif SLICE_ROWS:
+                reads.append((ttnn.slice(gvn, [0, 0, a, 0], [1, 1, b, 4 * H]), c, 0, b - a))
+            else:  # rows a..b-1 of chip c: its 1-2 tile rows by a table gather (no per-offset slice program)
+                t0r = a // 32
+                trs = [t0r, t0r + 1 if t0r + 1 < Sl // 32 else t0r]
+                reads.append((self.tile_rows(gvn, trs, 4096, ttnn.float32, ntile=4 * H // 32), c, a - 32 * t0r,
+                              b - 32 * t0r))  # fmt: skip
+
+        return reads
 
     def ple_rows_bfp8(self, rows, S, Sp):
         """n-gram rows [S, 16] -> [S, 16 * 128] fp32 (bf16 values) from the device's bfp8 table. The gathers run
@@ -1180,17 +1577,37 @@ class Prefill:
         """[1, 1, R, W] TILE (interleaved, W / 32 tiles per tile row) -> the first ntile tiles of its tile rows trs
         [1, 1, 32 len(trs), 32 ntile] via pf_gather (the rows are table data, not op attributes: one program for
         every offset; a ttnn.slice compiles per offset)"""
-        from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gather import upload_table, word
+        from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gather import word
 
         wt = t.padded_shape[-1] // 32
         k = np.arange(ntile)
         src = np.concatenate([word(0, tr * wt + k) for tr in trs])
         dst = np.concatenate([word(1, i * ntile + k) for i in range(len(trs))])
-        tab = upload_table(self.mesh, src, dst)
+        tab = self._table(src, dst)
         out = ttnn.empty([1, 1, 32 * len(trs), 32 * ntile], dtype, ttnn.TILE_LAYOUT, self.mesh, DRAM)
         self._gather().run(tab, len(src), page, [(t, 0, 1), (out, 0, 1)])
-        ttnn.deallocate(tab)
         return out
+
+    def _table(self, src, dst):
+        """the device gather table of (src, dst) words, uploaded once (LRU of 64): the same tables repeat in every
+        layer of a chunk (the row offsets depend on S only), so one upload per chunk instead of one per layer"""
+        from collections import OrderedDict
+
+        from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gather import upload_table
+
+        c = self.__dict__.setdefault("_tabc", OrderedDict())
+        if not self.o.upload_cache:
+            while c:
+                ttnn.deallocate(c.popitem()[1])
+        key = (np.asarray(src, np.int64).tobytes(), np.asarray(dst, np.int64).tobytes())
+        t = c.get(key)
+        if t is None:
+            t = c[key] = upload_table(self.mesh, src, dst)
+            if len(c) > 64:
+                ttnn.deallocate(c.popitem(last=False)[1])
+        else:
+            c.move_to_end(key)
+        return t
 
     def tile_row(self, t, tr, page, dtype):
         return self.tile_rows(t, [tr], page, dtype)
@@ -1198,13 +1615,12 @@ class Prefill:
     def hist_rows(self, rows_rm, old, idx):
         """conv history [1, 3, H] bf16 RM: row i = rows_rm row idx[i] ([1, 1, 64, H] RM), or old row 3 + idx[i] when
         idx[i] < 0 (fewer than 3 new rows)"""
-        from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gather import upload_table, word
+        from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gather import word
 
         src = np.array([word(0, j) if j >= 0 else word(1, 3 + j) for j in idx], dtype=np.int64)
-        tab = upload_table(self.mesh, src, word(2, np.arange(3)))
+        tab = self._table(src, word(2, np.arange(3)))
         out = ttnn.empty([1, 3, H], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, DRAM)
         self._gather().run(tab, 3, H * 2, [(rows_rm, 0, 1), (old, 0, 1), (out, 0, 1)])
-        ttnn.deallocate(tab)
         return out
 
     def logits_last(self, r, S):
@@ -1230,7 +1646,24 @@ class Prefill:
         else:
             lg = ttnn.matmul(xr, self.head["lm_head"], dtype=ttnn.float32, compute_kernel_config=cfg[self.o.dense_fid],
                              memory_config=DRAM)  # fmt: skip
-        out = torch.cat([t.float().reshape(32, -1)[row % 32] for t in chips(lg)])
+        tq = os.environ.get("QWEN4_PF_TENQ", "0") == "1"
+        if tq:  # timing: device head vs the host readback
+            th0 = time.time()
+            ttnn.synchronize_device(self.mesh)
+            th1 = time.time()
+        if self.o.head_rowx:  # only the needed row leaves the device (bit copy; 248 KB per chip, not 7.9 MB)
+            if getattr(self, "_rowx", None) is None:
+                from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_gr import PfRowX
+
+                self._rowx = PfRowX(self.mesh)
+            lr = self._rowx.run(lg, row % 32)
+            out = torch.cat([t.float().reshape(-1) for t in chips(lr)])
+            ttnn.deallocate(lr)
+        else:
+            out = torch.cat([t.float().reshape(32, -1)[row % 32] for t in chips(lg)])
+        if tq:
+            print(f"[prefill] logits head: enqueue -> device done {th1 - th0:.4f} s, readback {time.time() - th1:.4f} s "
+                  f"({tuple(lg.shape)} {lg.dtype} {lg.layout} per chip)", flush=True)  # fmt: skip
         for t in rt + [x, xa, xr, lg]:
             ttnn.deallocate(t)
         return out
@@ -1255,6 +1688,27 @@ class Prefill:
             ids = torch.randint(0, 1000, (b - 1,), generator=g)
             carry, _ = self.run(ids, chunk=self.buckets[-1], slot=slot)
             carry.release()
+        if os.environ.get("QWEN4_PF_CKPT_ONE", "0") == "1":
+            # lever 2's programs (hv6 l4: 7 new programs on the first served turn): per bucket the snapshot inside
+            # a chunk (truncated GDN scan, conv-history rows; shapes depend on the bucket only, the cut m is a runtime
+            # arg), and once the snapshot at an internal chunk boundary (state clones; same shapes for every bucket)
+            for b in bks:
+                if b - 1 > 32:
+                    self.snap_at = 32
+                    carry, _ = self.run(
+                        torch.randint(0, 1000, (b - 1,), generator=g), chunk=self.buckets[-1], slot=slot
+                    )
+                    carry.release()
+                    if self.snap_carry is not None:
+                        self.snap_carry.release()
+                    self.snap_at, self.snap_carry = None, None
+            c0 = self.buckets[0]
+            self.snap_at = c0
+            carry, _ = self.run(torch.randint(0, 1000, (c0 + 5,), generator=g), chunk=c0, slot=slot)
+            carry.release()
+            if self.snap_carry is not None:
+                self.snap_carry.release()
+            self.snap_at, self.snap_carry = None, None
         if os.environ.get("QWEN4_PF_WARM_CONT", "0") != "1":  # old: one continuation chunk (smallest bucket)
             carry, _ = self.run(torch.randint(0, 1000, (self.buckets[0] + 3,), generator=g), chunk=self.buckets[0],
                                 slot=slot)  # fmt: skip
@@ -1266,6 +1720,32 @@ class Prefill:
             carry.release()
 
     # ---- a prompt (chunk loop)
+    def _stall(self, ms):
+        """QWEN4_PF_STALL_MS (timing only): a spin program on every core of every chip, so the host enqueues the
+        next ops while the device waits; device time of those ops = done - issue - stall. The stall is calibrated
+        alone once (self._stall_s)."""
+        if getattr(self, "_stall_prog", None) is None:
+            g = self.mesh.compute_with_storage_grid_size()
+            crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(int(g.x) - 1, int(g.y) - 1))])
+            cyc = int(ms * 1.0e-3 * 1.35e9)
+            src = ('#include <cstdint>\n#include "api/dataflow/dataflow_api.h"\n'
+                   "void kernel_main() { uint32_t n = get_compile_time_arg_val(0); "
+                   "for (uint32_t i = 0; i < 16; i++) riscv_wait(n / 16); }\n")  # fmt: skip
+            kd = ttnn.KernelDescriptor(kernel_source=src, source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                                       core_ranges=crs, compile_time_args=[cyc], runtime_args=ttnn.RuntimeArgs(),
+                                       defines=[], config=ttnn.DataMovementConfigDescriptor(
+                                           processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default))  # fmt: skip
+            self._stall_prog = ttnn.ProgramDescriptor(kernels=[kd], semaphores=[], cbs=[])
+            self._stall_io = [up_rep(self.mesh, torch.zeros(1, 1, 32, 32), ttnn.bfloat16) for _ in range(2)]
+            ttnn.generic_op(self._stall_io, self._stall_prog)  # compile
+            ttnn.synchronize_device(self.mesh)
+            t = time.time()
+            for _ in range(3):
+                ttnn.generic_op(self._stall_io, self._stall_prog)
+            ttnn.synchronize_device(self.mesh)
+            self._stall_s = (time.time() - t) / 3
+        ttnn.generic_op(self._stall_io, self._stall_prog)
+
     def run(self, ids, *, carry: Carry | None = None, chunk=8192, slot=0, rec=None, stream=None, logits=True):
         """ids [N] (tokens at positions carry.pos ..). stream: optional host stream_in [N, 8192] (tests: skip the
         embedding). Returns (carry, last-token logits [248320] or None)."""
@@ -1280,14 +1760,63 @@ class Prefill:
             Sp = self.padded(S)
             cid = ids[p : p + S]
             t0 = time.time()
+            if self.snap_at is not None and self.snap_at == p and p > 0:  # the cut is an internal chunk boundary
+                sc = Carry()
+                sc.pos, sc.ple_ctx = carry.pos, (carry.ple_ctx.clone() if carry.ple_ctx is not None else None)
+                sc.ple_conv = carry.ple_conv.clone() if carry.ple_conv is not None else None
+                sc.gdn = {L: dict(S=ttnn.clone(cs["S"], memory_config=DRAM), hist=ttnn.clone(cs["hist"], memory_config=DRAM))
+                          for L, cs in carry.gdn.items()}  # fmt: skip
+                self.snap_carry = sc
+            if self.snap_at is not None and p < self.snap_at < p + S and (self.snap_at - p) % 32 == 0:
+                self._snapm, self._snapc = self.snap_at - p, Carry()
+                self._snapc.pos = carry.pos + self._snapm
             r = self.stream_in(stream[p : p + S], Sp) if stream is not None else self.embed(cid, Sp)
             self._pend = None
+            stall_ms = float(os.environ.get("QWEN4_PF_STALL_MS", "0"))
+            ts = None
+            tenq2 = os.environ.get("QWEN4_PF_TENQ", "0") == "2"  # host enqueue time per layer (no sync)
+            th = []
             for L in self.layers:
+                tl = time.time()
                 r = self.layer(L, r, cid, S, carry.pos, carry, slot=slot, rec=rec)
+                if tenq2:
+                    th.append((L, time.time() - tl))
+                if stall_ms > 0 and L == PLE_LAYER:  # timing only: device busy time of the later layers
+                    ts = time.time()
+                    self._stall(stall_ms)
             r = self.flush_inject(r)
+            if tenq2:
+                q = [d for L, d in th if L in QSA_LAYERS and L != PLE_LAYER]
+                g = [d for L, d in th if L not in QSA_LAYERS and L != PLE_LAYER]
+                pl = [d for L, d in th if L == PLE_LAYER]
+                print(f"[prefill] S {S}: host enqueue per layer (ms): qsa {len(q)} x {1e3 * sum(q) / max(1, len(q)):.2f}, "
+                      f"gdn {len(g)} x {1e3 * sum(g) / max(1, len(g)):.2f}, ple layer {1e3 * sum(pl):.2f}, first "
+                      f"{1e3 * th[0][1]:.2f}, all {1e3 * sum(d for _, d in th):.1f}", flush=True)  # fmt: skip
+            if os.environ.get("QWEN4_PF_TENQ", "0") == "1":  # host enqueue done vs device done (layers only)
+                te = time.time()
+                ttnn.synchronize_device(self.mesh)
+                td = time.time()
+                print(f"[prefill] S {S}: layers enqueued at {te - t0:.4f} s, device done at {td - t0:.4f} s",
+                      flush=True)  # fmt: skip
+                if ts is not None:
+                    print(f"[prefill] S {S}: stall {self._stall_s:.4f} s issued at {ts - t0:.4f} s; layers after PLE: "
+                          f"host enqueue {te - ts:.4f} s, device {td - ts - self._stall_s:.4f} s", flush=True)  # fmt: skip
             if logits and self.head is not None and p + S == N:
+                if os.environ.get("QWEN4_PF_TENQ", "0") == "1":
+                    tl0 = time.time()
+                    ttnn.synchronize_device(self.mesh)
+                    print(f"[prefill] before head: sync {time.time() - tl0:.4f} s", flush=True)
+                    tl0 = time.time()
                 lg = self.logits_last(r, S)
+                if os.environ.get("QWEN4_PF_TENQ", "0") == "1":
+                    print(f"[prefill] logits_last total {time.time() - tl0:.4f} s", flush=True)
             ttnn.synchronize_device(self.mesh)
+            fin, self._ple_fin = getattr(self, "_ple_fin", None), None
+            if fin is not None:  # Opts.ple_dev_hist: the PLE conv carry rows
+                fin()
+            if self._snapm:
+                self.snap_carry, self._snapm, self._snapc = self._snapc, None, None
+            self._drop_chunk_caches()
             self.timing.setdefault("chunks", []).append((S, time.time() - t0))
             if os.environ.get("QWEN4_PF_PROGRESS"):  # long runs: a line per chunk (job hang watchdogs)
                 print(f"[prefill] chunk at {carry.pos} rows {S}: {time.time() - t0:.3f} s", flush=True)
@@ -1298,6 +1827,7 @@ class Prefill:
             carry.pos += S
             p += S
         carry.last_logits = lg
+        self.snap_at = None
         return carry, lg
 
     # ---- decode state export (golden cache_after_prefill format, host) / device write

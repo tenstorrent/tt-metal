@@ -6,6 +6,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/prefill/pf_combr.hpp"
+#include "models/autoports/qwen_qwen4_35b_a3b/kernels/prefill/pf_cargs.hpp"
 
 using namespace pfcr;
 
@@ -16,12 +17,12 @@ FORCE_INLINE uint64_t page(uint32_t addr, uint32_t pb, uint32_t p) {
 }  // namespace
 
 void kernel_main() {
-    const uint32_t ys = get_arg_val<uint32_t>(0);
-    const uint32_t ysh = get_arg_val<uint32_t>(1);
-    const uint32_t out = get_arg_val<uint32_t>(2);
-    const uint32_t spt = get_arg_val<uint32_t>(3);
-    const uint32_t u0 = get_arg_val<uint32_t>(4);
-    const uint32_t nu = get_arg_val<uint32_t>(5);
+    const uint32_t ys = pfca::arg(0);
+    const uint32_t ysh = pfca::arg(1);
+    const uint32_t out = pfca::arg(2);
+    const uint32_t spt = pfca::arg(3);
+    const uint32_t u0 = pfca::u0(4);
+    const uint32_t nu = pfca::n(4);
     for (uint32_t u = u0; u < u0 + nu; u++) {
         const uint32_t i = u / (NT / CG), n0 = (u % (NT / CG)) * CG;
 #if defined(PFC_READER)
@@ -58,6 +59,25 @@ void kernel_main() {
 #endif
     }
 #if !defined(PFC_READER)
+    // output tiles z0 .. z0 + nz - 1 (row tiles past the planned tokens) as zeros, from one zeroed page of CB 4
+#if defined(PF_CARGS)
+    const uint32_t zc = pfca::arg(5), zt = pfca::arg(7), zi = pfca::core_index();
+    const uint32_t z0 = pfca::arg(6) + (zi < zc ? zi * zt / zc : zt);
+    const uint32_t nz = zi < zc ? (zi + 1) * zt / zc - zi * zt / zc : 0;
+#else
+    const uint32_t z0 = get_arg_val<uint32_t>(6);
+    const uint32_t nz = get_arg_val<uint32_t>(7);
+#endif
+    if (nz) {
+        const uint32_t zp = get_write_ptr(4);
+        volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(zp);
+        for (uint32_t w = 0; w < TB / 4; w++) {
+            z[w] = 0;
+        }
+        for (uint32_t q = z0; q < z0 + nz; q++) {
+            noc_async_write(zp, page(out, TB, q), TB);
+        }
+    }
     noc_async_write_barrier();
 #endif
 }

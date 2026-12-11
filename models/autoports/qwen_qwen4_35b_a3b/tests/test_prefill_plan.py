@@ -26,18 +26,18 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.prefill import DRAM, up_rep  # noqa:
 from models.autoports.qwen_qwen4_35b_a3b.tt.prefill_xp import PfExperts, PfPlan, xp_tables  # noqa: E402
 
 
-def host_plan(xpk, ids, wts, S, Sp, sh):
-    plan, tab = xp_tables(ids[:S], wts, S, Sp, shared=sh)
+def host_plan(xpk, ids, wts, S, Sp, sh, skip_pad=False):
+    plan, tab = xp_tables(ids[:S], wts, S, Sp, shared=sh, skip_pad=skip_pad)
     return tab, xpk.item_table(xpk.items(plan))
 
 
-def dev_plan(mesh, xpp, ids_t, wts, S, Sp, sh):
+def dev_plan(mesh, xpp, ids_t, wts, S, Sp, sh, skip_pad=False):
     wf = torch.zeros(8, Sp)
     wf[:, :S] = wts.t()
     w_t = up_rep(mesh, wf, ttnn.float32, ttnn.ROW_MAJOR_LAYOUT)
     tab_t = ttnn.empty([xpp.rows_max(Sp, sh), 96], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, DRAM)
     items = xpp.xpk.items_buffer()
-    xpp.run(ids_t, w_t, tab_t, items, S, Sp, shared=sh)
+    xpp.run(ids_t, w_t, tab_t, items, S, Sp, shared=sh, skip_pad=skip_pad)
     ttnn.synchronize_device(mesh)
     tabs = [ttnn.to_torch(t).reshape(-1, 96).to(torch.int32) for t in ttnn.get_device_tensors(tab_t)]
     its = [ttnn.to_torch(t).reshape(len(xpp.xpk.cores), -1).to(torch.int32) for t in ttnn.get_device_tensors(items)]
@@ -69,21 +69,24 @@ def main():
         xpk = PfExperts(mesh, None, mb=12, items_dram=True)
         xpp = PfPlan(mesh, xpk)
         cases = [(8192, 8192, True, 1.0), (8000, 8192, True, 3.0), (1000, 1024, True, 1.0), (1024, 1024, False, 0.3),
-                 (200, 256, True, 6.0), (2048, 2048, True, 10.0)]  # fmt: skip
+                 (200, 256, True, 6.0), (2048, 2048, True, 10.0), (150, 160, True, 1.0), (150, 256, True, 1.0),
+                 (31, 32, True, 1.0)]  # fmt: skip
         for i, (S, Sp, sh, skew) in enumerate(cases):
             g = torch.Generator().manual_seed(i)
             pop = torch.rand(256, generator=g) ** skew
             ids = torch.stack([torch.multinomial(pop, 8, replacement=False, generator=g) for _ in range(Sp)])
             ids[S:] = torch.randint(0, 256, (Sp - S, 8), generator=g)
             wts = torch.softmax(torch.randn(S, 8, generator=g), -1)
-            tab, itab = host_plan(xpk, ids, wts, S, Sp, sh)
-            for dt in (ttnn.uint32, ttnn.uint16):
-                ids_t = up_rep(mesh, ids.reshape(1, 1, Sp, 8).to(torch.int32), dt, ttnn.TILE_LAYOUT)
-                tabs, its = dev_plan(mesh, xpp, ids_t, wts, S, Sp, sh)
-                ok &= compare(f"upload S {S} Sp {Sp} shared {sh} skew {skew} {dt}", tab, itab, tabs, its)
-                ttnn.deallocate(ids_t)
+            for sk in (False, True):
+                tab, itab = host_plan(xpk, ids, wts, S, Sp, sh, sk)
+                for dt in (ttnn.uint32, ttnn.uint16):
+                    ids_t = up_rep(mesh, ids.reshape(1, 1, Sp, 8).to(torch.int32), dt, ttnn.TILE_LAYOUT)
+                    tabs, its = dev_plan(mesh, xpp, ids_t, wts, S, Sp, sh, sk)
+                    ok &= compare(f"upload S {S} Sp {Sp} shared {sh} skew {skew} {dt} skip_pad {sk}", tab, itab, tabs,
+                                  its)  # fmt: skip
+                    ttnn.deallocate(ids_t)
         # end to end: ttnn.topk on token-split logits, all-gathered (Prefill.moe's path)
-        for S, Sp in ((8192, 8192), (1000, 1024)):
+        for S, Sp in ((8192, 8192), (1000, 1024), (150, 160)):
             g = torch.Generator().manual_seed(100 + S)
             lg = torch.randn(Sp, 256, generator=g) * 2
             lg_t = ttnn.to_device(ttnn.from_torch(lg.reshape(4, 1, Sp // 4, 256), dtype=ttnn.float32,

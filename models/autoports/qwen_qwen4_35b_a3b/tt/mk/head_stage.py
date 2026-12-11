@@ -303,7 +303,7 @@ def add_head(b, stream, mixer: GrWeights, lm_head: torch.Tensor, producer, cores
     # LM head: chip c's vocab slice; output tile n -> top-k core n % NT, slot n // NT (+ its ready flag)
     nt_v = VCHIP // TILE
     hd.nslots = -(-nt_v // hd.nt)
-    assert hd.nslots <= 64, f"top-k: {hd.nt} cores -> {hd.nslots} slots per core (<= 64)"
+    assert hd.nslots <= 128, f"top-k: {hd.nt} cores -> {hd.nslots} slots per core (<= 128, head.hpp scan)"
     b.role("hd", hd.cores)
     # the host reads the logits every step in host-sampling mode: out of the L1 arena below TR 32 (layer.arena_exempt;
     # a no-op without the arena); at TR 32 it stays in (the B 32 fit), host reads there go through the slow path

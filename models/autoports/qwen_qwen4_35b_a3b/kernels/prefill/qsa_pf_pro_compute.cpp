@@ -47,12 +47,22 @@ void kernel_main() {
     Args a;
     QPRO_ARGS(a)
     compute_kernel_hw_startup(CB_X, CB_W, CB_T);
-    if (a.me < a.ntr) {
+#if defined(QPRO_ITEMS)  // (tile-row, unit) items, see qsa_pf_pro_dm.cpp
+    const uint32_t ni = a.ntr * NUNIT;
+#else
+    const uint32_t ni = a.ntr;
+#endif
+    if (a.me < ni) {
         cb_wait_front(CB_W, 20);
     }
-    for (uint32_t R = a.me; R < a.ntr; R += a.NC) {
+    for (uint32_t i = a.me; i < ni; i += a.NC) {
+#if defined(QPRO_ITEMS)
+        const uint32_t u0 = i % NUNIT, u1 = u0 + 1;
+#else
+        const uint32_t u0 = 0, u1 = NUNIT;
+#endif
         cb_wait_front(CB_R, 2);
-        for (uint32_t u = 0; u < NUNIT; u++) {
+        for (uint32_t u = u0; u < u1; u++) {
             const uint32_t nt = unit_nt(u), w0 = unit_w(u);
             const uint32_t out = unit_bf16(u) ? CB_O16 : CB_O32;
             cb_wait_front(CB_X, nt);

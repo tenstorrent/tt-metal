@@ -190,6 +190,8 @@ def layer_cfg_runner(ttnn, mesh, st, t, w, args, B, num_blocks, max_blocks, max_
     gen = torch.Generator().manual_seed(77 + B)
     nd = st.ndev
     w_in = [torch.randn(2048, R.XW, generator=gen) / 2048**0.5 for _ in range(nd)]
+    for c in range(1, nd):  # the indexer columns (q | k) are replicated, as in the model (the QSA split relies on it)
+        w_in[c][:, 2560:] = w_in[0][:, 2560:]
     w_out = [torch.randn(1024, 2048, generator=gen) / 1024**0.5 for _ in range(nd)]
     x0 = torch.zeros(B, 2048)
     xt = x_tensor(mesh, x0, tr)

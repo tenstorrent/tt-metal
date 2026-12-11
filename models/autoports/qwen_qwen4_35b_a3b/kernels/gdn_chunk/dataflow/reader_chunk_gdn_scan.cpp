@@ -613,7 +613,12 @@ void kernel_main() {
     WAYPOINT("DONE");
 
 #else
-    for (uint32_t c = 0; c < NC; c++) {
+#if defined(GDN_NCV)  // only the chunks holding valid rows (the rest are exact identity steps: g = 0, beta = 0)
+    const uint32_t NCL = get_arg_val<uint32_t>(11);
+#else
+    const uint32_t NCL = NC;
+#endif
+    for (uint32_t c = 0; c < NCL; c++) {
         const uint32_t hc = h * NC + c;
         read_vslice(vb_acc, cb_vbeta, hc * Ct * Vt_full, Ct);  // v_beta [C, V] slice
         read_into(nkd_acc, cb_nkd, hc * ck, ck);               // V-independent: full read

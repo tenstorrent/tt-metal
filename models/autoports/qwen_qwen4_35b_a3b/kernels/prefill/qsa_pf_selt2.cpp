@@ -75,6 +75,10 @@ void kernel_main() {
     // semaphores each) stay bounded (tt/qsa_prefill.py QSA_PF_BITS_PAD)
     const uint32_t bwp = get_arg_val<uint32_t>(18);
     const uint32_t rpc = get_arg_val<uint32_t>(19);
+#if defined(QSA_PF_SCBM)
+    const uint32_t bm_addr = get_arg_val<uint32_t>(20);  // [nrows, bm_page / 4] u32 block maxima (QSA_PF_SCBM)
+    const uint32_t bm_page = get_arg_val<uint32_t>(21);
+#endif
 
     const uint32_t bw = gmax / 32;  // selection bit words per row
 #if defined(QSA_PF_LONG)
@@ -357,80 +361,11 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* bm = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(neg_a + 2048);
     volatile tt_l1_ptr uint32_t* sg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(neg_a + 2048 + BMX * 4);
     volatile tt_l1_ptr uint32_t* sk = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(neg_a + 2048 + BMX * 4 + CCB * 4);
-    auto select_row_bm = [&](uint32_t i, uint32_t cg, uint32_t u, uint32_t& tau, uint32_t& gcut) -> bool {
-        const uint32_t nbk = (cg + 31) / 32;
-        if (nbk < TOPK || nbk > BMX) {
-            return false;
-        }
-        // plain (non-volatile) unrolled loads: the chunk is complete after stream's read barrier (the compiler
-        // barrier keeps the loads after it). max over nk(key) == the signed max from 0 (negative keys are < 0)
-        stream(i, cg, [&](uint32_t g0, uint32_t n, volatile tt_l1_ptr uint32_t* kk) {
-            asm volatile("" ::: "memory");
-            const int32_t* k = reinterpret_cast<const int32_t*>(const_cast<const uint32_t*>(kk));
-            uint32_t x0 = 0;
-            for (; x0 + 32 <= n; x0 += 32) {
-                const int32_t* p = k + x0;
-                int32_t m0 = 0, m1 = 0, m2 = 0, m3 = 0;
-#pragma GCC unroll 8
-                for (uint32_t x = 0; x < 32; x += 4) {
-                    const int32_t a0 = p[x], a1 = p[x + 1], a2 = p[x + 2], a3 = p[x + 3];
-                    m0 = a0 > m0 ? a0 : m0;
-                    m1 = a1 > m1 ? a1 : m1;
-                    m2 = a2 > m2 ? a2 : m2;
-                    m3 = a3 > m3 ? a3 : m3;
-                }
-                m0 = m1 > m0 ? m1 : m0;
-                m2 = m3 > m2 ? m3 : m2;
-                bm[(g0 + x0) / 32] = static_cast<uint32_t>(m2 > m0 ? m2 : m0);
-            }
-            if (x0 < n) {
-                int32_t m = 0;
-                for (uint32_t x = x0; x < n; x++) {
-                    m = k[x] > m ? k[x] : m;
-                }
-                bm[(g0 + x0) / 32] = static_cast<uint32_t>(m);
-            }
-        });
-        uint32_t bmin = 0xFFFF, bmax = 0;
-        for (uint32_t b = 0; b < nbk; b++) {
-            const uint32_t d = bm[b] >> 16;
-            h32[d]++;
-            bmin = d < bmin ? d : bmin;
-            bmax = d > bmax ? d : bmax;
-        }
-        uint32_t cum = 0, bt = bmax;
-        while (true) {
-            cum += h32[bt];
-            if (cum >= TOPK) {
-                break;
-            }
-            bt--;
-        }
-        for (uint32_t b = bmin; b <= bmax; b++) {
-            h32[b] = 0;
-        }
-        // second digit of the threshold among bin bt's block maxima (>= 512 maxima stay >= t)
-        for (uint32_t b = 0; b < 256; b++) {
-            h8[b] = 0;
-        }
-        uint32_t above = 0;
-        for (uint32_t b = 0; b < nbk; b++) {
-            const uint32_t d = bm[b] >> 16;
-            if (d == bt) {
-                h8[(bm[b] >> 8) & 0xFF]++;
-            } else if (d > bt) {
-                above++;
-            }
-        }
-        uint32_t needb = TOPK - above;
-        const uint32_t db = top_bin(h8, 256, needb);
-        const uint32_t t = (bt << 16) | (db << 8);
-        if (t == 0) {  // every key qualifies (negative keys count as 0): the full path
-            return false;
-        }
-        // keys >= t (t > 0, so a signed compare drops the negative keys, as nk would map them to 0 < t)
+    uint32_t t_hint = 0;  // QSA_PF_SELBM_HINT: this RISC's last block-maximum threshold
+    // the keys >= ts of row i (ts > 0: a signed compare drops the negative keys, as nk maps them to 0 < ts) ->
+    // (sg, sk) in group order, at most CCB kept; returns the count (may exceed CCB)
+    auto collect = [&](uint32_t i, uint32_t cg, int32_t ts) -> uint32_t {
         uint32_t ns = 0;
-        const int32_t ts = static_cast<int32_t>(t);
         stream(i, cg, [&](uint32_t g0, uint32_t n, volatile tt_l1_ptr uint32_t* kk) {
             asm volatile("" ::: "memory");
             const int32_t* k = reinterpret_cast<const int32_t*>(const_cast<const uint32_t*>(kk));
@@ -460,11 +395,103 @@ void kernel_main() {
                 }
             }
         });
-        if (ns > CCB) {
-            return false;
+        return ns;
+    };
+    auto select_row_bm = [&](uint32_t i, uint32_t cg, uint32_t u, uint32_t& tau, uint32_t& gcut) -> bool {
+        uint32_t ns = 0;
+        bool have = false;
+#if defined(QSA_PF_SELBM_HINT)
+        // the previous row's threshold: when >= 512 keys reach it, the 512th largest is >= it and every key at or
+        // above that is kept: one pass instead of two
+        if (t_hint != 0) {
+            ns = collect(i, cg, static_cast<int32_t>(t_hint));
+            have = ns >= TOPK && ns <= CCB;
         }
-        bmin = 0xFFFF;
-        bmax = 0;
+#endif
+        if (!have) {
+            const uint32_t nbk = (cg + 31) / 32;
+            if (nbk < TOPK || nbk > BMX) {
+                return false;
+            }
+#if defined(QSA_PF_SCBM)
+            // the score kernel's block maxima (qsa_pf_score2_dm.cpp QPF_SCBM: the same max, groups < cg)
+            noc_async_read(pg(bm_addr, bm_page, i, 0), reinterpret_cast<uint32_t>(bm), (nbk * 4 + 63) / 64 * 64);
+            noc_async_read_barrier();
+#else
+            // plain (non-volatile) unrolled loads: the chunk is complete after stream's read barrier (the compiler
+            // barrier keeps the loads after it). max over nk(key) == the signed max from 0 (negative keys are < 0)
+            stream(i, cg, [&](uint32_t g0, uint32_t n, volatile tt_l1_ptr uint32_t* kk) {
+                asm volatile("" ::: "memory");
+                const int32_t* k = reinterpret_cast<const int32_t*>(const_cast<const uint32_t*>(kk));
+                uint32_t x0 = 0;
+                for (; x0 + 32 <= n; x0 += 32) {
+                    const int32_t* p = k + x0;
+                    int32_t m0 = 0, m1 = 0, m2 = 0, m3 = 0;
+#pragma GCC unroll 8
+                    for (uint32_t x = 0; x < 32; x += 4) {
+                        const int32_t a0 = p[x], a1 = p[x + 1], a2 = p[x + 2], a3 = p[x + 3];
+                        m0 = a0 > m0 ? a0 : m0;
+                        m1 = a1 > m1 ? a1 : m1;
+                        m2 = a2 > m2 ? a2 : m2;
+                        m3 = a3 > m3 ? a3 : m3;
+                    }
+                    m0 = m1 > m0 ? m1 : m0;
+                    m2 = m3 > m2 ? m3 : m2;
+                    bm[(g0 + x0) / 32] = static_cast<uint32_t>(m2 > m0 ? m2 : m0);
+                }
+                if (x0 < n) {
+                    int32_t m = 0;
+                    for (uint32_t x = x0; x < n; x++) {
+                        m = k[x] > m ? k[x] : m;
+                    }
+                    bm[(g0 + x0) / 32] = static_cast<uint32_t>(m);
+                }
+            });
+#endif
+            uint32_t bmin = 0xFFFF, bmax = 0;
+            for (uint32_t b = 0; b < nbk; b++) {
+                const uint32_t d = bm[b] >> 16;
+                h32[d]++;
+                bmin = d < bmin ? d : bmin;
+                bmax = d > bmax ? d : bmax;
+            }
+            uint32_t cum = 0, bt = bmax;
+            while (true) {
+                cum += h32[bt];
+                if (cum >= TOPK) {
+                    break;
+                }
+                bt--;
+            }
+            for (uint32_t b = bmin; b <= bmax; b++) {
+                h32[b] = 0;
+            }
+            // second digit of the threshold among bin bt's block maxima (>= 512 maxima stay >= t)
+            for (uint32_t b = 0; b < 256; b++) {
+                h8[b] = 0;
+            }
+            uint32_t above = 0;
+            for (uint32_t b = 0; b < nbk; b++) {
+                const uint32_t d = bm[b] >> 16;
+                if (d == bt) {
+                    h8[(bm[b] >> 8) & 0xFF]++;
+                } else if (d > bt) {
+                    above++;
+                }
+            }
+            uint32_t needb = TOPK - above;
+            const uint32_t db = top_bin(h8, 256, needb);
+            const uint32_t t = (bt << 16) | (db << 8);
+            if (t == 0) {  // every key qualifies (negative keys count as 0): the full path
+                return false;
+            }
+            ns = collect(i, cg, static_cast<int32_t>(t));
+            if (ns > CCB) {
+                return false;
+            }
+            t_hint = t;
+        }
+        uint32_t bmin = 0xFFFF, bmax = 0;
         for (uint32_t c = 0; c < ns; c++) {
             const uint32_t d = sk[c] >> 16;
             h32[d]++;
@@ -534,7 +561,13 @@ void kernel_main() {
         // tile-rows: per-tile-row units left most RISCs idle), interleaved over the RISCs (causal cost grows with i)
         const uint32_t nloc = (ntr / nchip) * 32;
         uint32_t slot = 0;
+#if defined(QSA_PF_SELBM_HINT)  // contiguous rows per RISC: the previous row's threshold is a close hint
+        const uint32_t per = (nloc + nr - 1) / nr;
+        const uint32_t ue = (rid + 1) * per < nloc ? (rid + 1) * per : nloc;
+        for (uint32_t u = rid * per; u < ue; u++) {
+#else
         for (uint32_t u = rid; u < nloc; u += nr) {
+#endif
             if (slot == 32) {
                 noc_async_write_barrier();  // bit / dbg rows of the previous 32 units are out
                 slot = 0;

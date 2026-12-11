@@ -333,12 +333,15 @@ FORCE_INLINE uint32_t scan(Heap* h, uint32_t rank, uint32_t lbuf, uint32_t flags
     for (uint32_t j = 0; j < NU; ++j) {
         h[j].n = 0;
     }
-    uint64_t pend = nslots >= 64 ? ~0ull : ((1ull << nslots) - 1);
+    // pending slots: one bit per slot, 2 words (nslots <= 128: rpb 4 leaves 27 top-k cores -> 72 slots)
+    uint64_t pend[2] = {
+        nslots >= 64 ? ~0ull : ((1ull << nslots) - 1),
+        nslots <= 64 ? 0ull : (nslots >= 128 ? ~0ull : ((1ull << (nslots - 64)) - 1))};
     uint32_t c_scan = 0;
-    while (pend) {
+    while (pend[0] | pend[1]) {
         fence();
         for (uint32_t s = 0; s < nslots; ++s) {
-            if (!((pend >> s) & 1)) {
+            if (!((pend[s >> 6] >> (s & 63)) & 1)) {
                 continue;
             }
             if (*reinterpret_cast<volatile uint32_t*>(flags + s * 16) == 0) {
@@ -348,7 +351,7 @@ FORCE_INLINE uint32_t scan(Heap* h, uint32_t rank, uint32_t lbuf, uint32_t flags
             if (!t_first) {
                 t_first = t0;
             }
-            pend &= ~(1ull << s);
+            pend[s >> 6] &= ~(1ull << (s & 63));
             const uint32_t base = (s * C::NT + rank) * 32;
             for (uint32_t j = 0; j < NU; ++j) {
                 const uint32_t u = C::NR * j + R;

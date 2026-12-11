@@ -377,6 +377,9 @@ class DecodeStack:
         # lanes' buffers, rings / state kept across steps. QWEN4_PARK_SAVE_ALL=1: save every tensor (test switch)
         pooled = {id(t) for t in self._pool_tensors()}
         save_all = os.environ.get("QWEN4_PARK_SAVE_ALL") == "1"
+        park_dev = (
+            os.environ.get("QWEN4_PARK_DEV", "1") == "1"
+        )  # default on: results/pdev1 (e2e tokens equal, served guard ok)
         recs = []
         for t in ts:
             mc = t.memory_config()
@@ -388,12 +391,15 @@ class DecodeStack:
             persist = id(t) in keep_ids or sb <= 4096 or id(t) not in pooled or save_all
             if os.environ.get("QMK_PARK_OLD"):  # test only: the pre-556291403ab rule (r / mm and <= 4 KB), to show
                 persist = id(t) in keep_ids or sb <= 4096  # the park test catches a lost persistent tensor
-            host = ttnn.from_device(t) if save and persist else None
+            # QWEN4_PARK_DEV=1: persistent contents parked in a DRAM copy on the device (no host round trip; restore
+            # copies them back into the re-placed L1 tensor)
+            dcopy = _l1_image(self.mesh, t, park=True) if save and persist and park_dev else None
+            host = ttnn.from_device(t) if save and persist and dcopy is None else None
             if save and persist and sb > 4096 and os.environ.get("QMK_PARK_LIST"):
                 print(f"[park] saved {list(t.shape)} {t.dtype} shard {list(shard) if shard else None}"
                       f"{' (pooled)' if id(t) in pooled else ''}", flush=True)  # fmt: skip
             recs.append(dict(old=t, addr=int(t.buffer_address()), spec=(t.shape, t.dtype, t.layout, mc, t.tile),
-                             host=host, tspec=t.spec))  # fmt: skip
+                             host=host, dev=dcopy, tspec=t.spec))  # fmt: skip
         ttnn.synchronize_device(self.mesh)
         for r in recs:
             ttnn.deallocate(r["old"], force=True)
@@ -423,6 +429,10 @@ class DecodeStack:
         prof = os.environ.get("QWEN4_RESTORE_PROF", "0") == "1"
         zcache = os.environ.get("QWEN4_RESTORE_ZERO_CACHE", "0") == "1"
         nozero = os.environ.get("QWEN4_RESTORE_NOZERO", "0") == "1"
+        # QWEN4_RESTORE_DEVZERO=1: scratch of a plain dtype (zeros are all-zero bytes) is allocated at its address and
+        # zeroed on the device (l1_image dir 2) instead of a host zeros tensor uploaded (same contents)
+        devzero = os.environ.get("QWEN4_RESTORE_DEVZERO", "1") == "1"  # default on (results/gxd1; 0 reverts)
+        zdt = (ttnn.float32, ttnn.bfloat16, ttnn.uint32, ttnn.int32, ttnn.uint16)
         pt = dict(
             zeros=0.0,
             place=0.0,
@@ -431,7 +441,7 @@ class DecodeStack:
             fillers=0,
             n=len(recs),
             zero_hits=0,
-            scratch_n=sum(1 for r in recs if r["host"] is None),
+            scratch_n=sum(1 for r in recs if r["host"] is None and r.get("dev") is None),
         )
         if prof:  # bytes per chip of scratch (zeros) vs persistent (saved contents) uploads
 
@@ -443,18 +453,24 @@ class DecodeStack:
                 except Exception:  # noqa: BLE001
                     return 0
 
-            pt["scratch_kb"] = sum(_nb(r) for r in recs if r["host"] is None) // 1024
+            pt["scratch_kb"] = sum(_nb(r) for r in recs if r["host"] is None and r.get("dev") is None) // 1024
             # the decode L1 floor: a prefill that kept the stack resident would need every static CB below it
             pt["lowest_addr"] = min(r["addr"] for r in recs) if recs else 0
-            pt["lowest_persist_addr"] = min((r["addr"] for r in recs if r["host"] is not None), default=0)
-            pt["persist_kb"] = sum(_nb(r) for r in recs if r["host"] is not None) // 1024
+            pt["lowest_persist_addr"] = min(
+                (r["addr"] for r in recs if (r["host"] is not None or r.get("dev") is not None)), default=0
+            )
+            pt["persist_kb"] = sum(_nb(r) for r in recs if (r["host"] is not None or r.get("dev") is not None)) // 1024
         for r in sorted(recs, key=lambda r: -r["addr"]):
             shape, dt, lay, mc, tile = r["spec"]
             t1 = _t.time()
             # QWEN4_RESTORE_NOZERO=1: scratch (pooled, written before it is read each step) is only allocated at its
             # address (same TensorSpec), not uploaded: its contents are whatever the L1 holds, as after any step
-            alloc_only = r["host"] is None and nozero
-            if alloc_only:
+            dcopy = r.get("dev")
+            alloc_only = r["host"] is None and dcopy is None and nozero
+            dz = (r["host"] is None and dcopy is None and not nozero and devzero and dt in zdt
+                  and mc.shard_spec is not None and mc.buffer_type == ttnn.BufferType.L1)  # fmt: skip
+            alloc_only = alloc_only or dz
+            if alloc_only or dcopy is not None:
                 pass
             elif r["host"] is None:  # scratch: zeros with the same tile / dtype
                 # QWEN4_RESTORE_ZERO_CACHE=1: the same host zeros across park / restore cycles (same contents uploaded)
@@ -478,7 +494,7 @@ class DecodeStack:
             t2 = _t.time()
             pt["zeros"] += t2 - t1
             for _ in range(int(os.environ.get("QWEN4_RESTORE_TRIES", 256))):
-                if alloc_only:
+                if alloc_only or dcopy is not None:  # (a parked image is copied in once the address is right)
                     t = ttnn.allocate_tensor_on_device(r["tspec"], self.mesh)
                 else:
                     t = ttnn.to_device(r["host"], self.mesh, memory_config=mc)
@@ -506,6 +522,12 @@ class DecodeStack:
                     f"{[hex(x) for x in r['tried'][:6]]} .. {[hex(x) for x in r['tried'][-3:]]})"
                 )
             new[id(r["old"])] = t
+            if dcopy is not None:
+                _l1_image(self.mesh, t, park=False)
+                r["dev"] = None
+            elif dz:
+                _l1_image(self.mesh, t, park="zero")
+                pt["devzero"] = pt.get("devzero", 0) + 1
             self._diag_new = new
             pt["place"] += _t.time() - t2
         pt["fillers"] = len(fillers)
@@ -624,24 +646,32 @@ class DecodeStack:
         assert getattr(self, "_parked", None) is None
         rmap = getattr(self, "_ref_map", None)
         ok = rmap is not None and len(rmap) == len(recs)
+        # places are (list or dict, key): an attribute place is its object's __dict__ (vars) and the name, so the
+        # checks and swaps are plain subscripts (the attribute form cost ~7.7 ms per restore, srv_short3)
         if ok:
             for r, (locs, other) in zip(recs, rmap):
-                if sys.getrefcount(r["old"]) - len(locs) != other or not all(
-                    _ref_get(c, k) is r["old"] for c, k in locs
-                ):
+                if sys.getrefcount(r["old"]) - len(locs) != other:
                     ok = False
+                    break
+                o = r["old"]
+                for c, k in locs:
+                    if c[k] is not o:
+                        ok = False
+                        break
+                del o
+                if not ok:
                     break
         if ok:
             for r, (locs, _) in zip(recs, rmap):
                 t = new[id(r["old"])]
                 for c, k in locs:
-                    _ref_set(c, k, t)
+                    c[k] = t
             return 0
         before = [sys.getrefcount(r["old"]) for r in recs]
         found = _swap_refs(self, new, record=True)
         by = {}
         for c, k, oid in found:
-            by.setdefault(oid, []).append((c, k))
+            by.setdefault(oid, []).append((vars(c), str(k)) if isinstance(k, _Attr) else (c, k))
         self._ref_map = [(by.get(id(r["old"]), []), rc - len(by.get(id(r["old"]), []))) for r, rc in zip(recs, before)]
         return 1
 
@@ -669,18 +699,65 @@ class DecodeStack:
             self.tid = None
 
 
-_ZERO_HOST = {}  # QWEN4_RESTORE_ZERO_CACHE: host zero tensors of parked scratch, by (shape, dtype, layout, tile)
+_IMG = {}  # QWEN4_PARK_DEV: (mesh, L1 address, shard bytes, grid) -> (DRAM image tensor, {dir: program descriptor})
 
 
-def _ref_get(c, k):
-    return getattr(c, k) if isinstance(k, _Attr) else c[k]
-
-
-def _ref_set(c, k, v):
-    if isinstance(k, _Attr):
-        setattr(c, k, v)
+def _l1_image(mesh, t, park):  # park: True (L1 -> image), False (image -> L1), "zero" (zero the shards)
+    """QWEN4_PARK_DEV: copy an L1-sharded tensor's raw shard bytes to (park) / from (restore) a persistent DRAM image on
+    the device (kernels/gen/l1_image.cpp, no CBs). Returns True when done, None for a tensor it does not handle
+    (not sharded): the caller falls back to the host copy"""
+    mc = t.memory_config()
+    if mc.shard_spec is None or mc.buffer_type != ttnn.BufferType.L1:
+        return None
+    sh, sw = (int(v) for v in mc.shard_spec.shape)
+    if t.layout == ttnn.TILE_LAYOUT:
+        th, tw = (int(v) for v in t.tile.tile_shape)
+        pages = (sh // th) * (sw // tw)
     else:
-        c[k] = v
+        pages = sh
+    nb = pages * int(t.spec.compute_page_size_bytes())
+    pg = -(-nb // 64) * 64
+    grid = mc.shard_spec.grid
+    g = mesh.compute_with_storage_grid_size()
+    gx, gy = int(g.x), int(g.y)
+    addr = int(t.buffer_address())
+    if park == "zero":
+        key = (id(mesh), addr, nb, str(grid), "zero")
+        prog = _IMG.get(key)
+        if prog is None:
+            from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import MODEL_DIR, inline_source
+
+            kd = ttnn.KernelDescriptor(
+                kernel_source=inline_source(os.path.join(MODEL_DIR, "kernels", "gen", "l1_image.cpp")),
+                source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE, core_ranges=grid, compile_time_args=[],
+                runtime_args=ttnn.RuntimeArgs(), common_runtime_args=[addr, 0, nb, pg, 2, gx], defines=[],
+                config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0,
+                                                         noc=ttnn.NOC.RISCV_0_default))  # fmt: skip
+            prog = _IMG[key] = ttnn.ProgramDescriptor(kernels=[kd], semaphores=[], cbs=[])
+        ttnn.generic_op([t, t], prog)
+        return True
+    key = (id(mesh), addr, nb, str(grid))
+    ent = _IMG.get(key)
+    if ent is None:
+        img = ttnn.empty([gx * gy, pg // 4], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
+        ent = _IMG[key] = (img, {})
+    img, progs = ent
+    d = 0 if park else 1
+    if d not in progs:
+        from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import MODEL_DIR, inline_source
+
+        kd = ttnn.KernelDescriptor(
+            kernel_source=inline_source(os.path.join(MODEL_DIR, "kernels", "gen", "l1_image.cpp")),
+            source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE, core_ranges=grid, compile_time_args=[],
+            runtime_args=ttnn.RuntimeArgs(), common_runtime_args=[addr, int(img.buffer_address()), nb, pg, d, gx],
+            defines=[], config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0,
+                                                                 noc=ttnn.NOC.RISCV_0_default))  # fmt: skip
+        progs[d] = ttnn.ProgramDescriptor(kernels=[kd], semaphores=[], cbs=[])
+    ttnn.generic_op([t, img] if park else [img, t], progs[d])
+    return True
+
+
+_ZERO_HOST = {}  # QWEN4_RESTORE_ZERO_CACHE: host zero tensors of parked scratch, by (shape, dtype, layout, tile)
 
 
 class _Attr(str):

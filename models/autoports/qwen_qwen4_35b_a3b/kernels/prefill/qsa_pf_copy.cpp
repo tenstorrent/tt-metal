@@ -9,6 +9,7 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include "models/autoports/qwen_qwen4_35b_a3b/kernels/prefill/pf_cargs.hpp"
 
 namespace {
 constexpr uint32_t NBUF = 8;
@@ -20,16 +21,26 @@ FORCE_INLINE uint64_t pg(uint32_t addr, uint32_t page, uint32_t p, uint32_t off)
 }  // namespace
 
 void kernel_main() {
-    const uint32_t src_addr = get_arg_val<uint32_t>(0);
-    const uint32_t src_page = get_arg_val<uint32_t>(1);
-    const uint32_t dst_addr = get_arg_val<uint32_t>(2);
-    const uint32_t dst_page = get_arg_val<uint32_t>(3);
-    const uint32_t unit = get_arg_val<uint32_t>(4);
-    const uint32_t tbl_addr = get_arg_val<uint32_t>(5);
+    const uint32_t src_addr = pfca::arg(0);
+    const uint32_t src_page = pfca::arg(1);
+    const uint32_t dst_addr = pfca::arg(2);
+    const uint32_t dst_page = pfca::arg(3);
+    const uint32_t unit = pfca::arg(4);
+    const uint32_t tbl_addr = pfca::arg(5);
+#if defined(PF_CARGS)  // (n, per) at 6, 7: RISC r = 2 core + QPF_RISC copies entries [r per, (r + 1) per) of n
+    const uint32_t r_ = 2 * pfca::core_index() + QPF_RISC, n_ = pfca::arg(6), per_ = pfca::arg(7);
+    const uint32_t e0 = r_ * per_ < n_ ? r_ * per_ : n_;
+    const uint32_t e1 = (r_ + 1) * per_ < n_ ? (r_ + 1) * per_ : n_;
+#else
     const uint32_t e0 = get_arg_val<uint32_t>(6);
     const uint32_t e1 = get_arg_val<uint32_t>(7);
+#endif
     // L1 scratch: CB 0, this RISC's half at byte offset arg 8: 1 KiB table page + NBUF * UNIT_MAX data
+#if defined(PF_CARGS)
+    const uint32_t scr = get_write_ptr(0) + QPF_RISC * pfca::arg(8);
+#else
     const uint32_t scr = get_write_ptr(0) + get_arg_val<uint32_t>(8);
+#endif
     if (e0 >= e1) {
         return;
     }

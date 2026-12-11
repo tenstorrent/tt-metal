@@ -15,6 +15,7 @@ Run: SNAPSHOT=1 tools/devjob.sh gen_e2e 3600 python -m models.autoports.qwen_qwe
 
 import argparse
 import json
+import os
 import time
 from dataclasses import dataclass
 
@@ -295,6 +296,42 @@ def main():
             if not torch.equal(lgh2, lgh):
                 fails.append("second hit differs (start block modified?)")
             print(f"[gen_e2e] second hit identical: {torch.equal(lgh2, lgh)}")
+        if "ckpt" in cases and P > 2 * GC.VB:
+            # prefill checkpoint (vLLM align mode with one checkpoint block): the whole prompt in one call with the
+            # state after 2048 tokens written to a checkpoint block; a hit from that block == cold. Both generator
+            # paths: the split (two device runs) and QWEN4_PF_CKPT_ONE (one run + snapshot)
+            slot = 3 if B > 3 else min(1, B - 1)
+            hits = {}
+            for mode in ("split", "one"):
+                os.environ["QWEN4_PF_CKPT_ONE"] = "1" if mode == "one" else "0"
+                rc = Req(ids, alloc, B)
+                win, cb = alloc.take(3), alloc.take(3)
+                ms = mstate(B, {0: ([0, 0, 0], win, None)})
+                for g in range(3):
+                    ms.groups[g].checkpoint_blocks = torch.zeros(B, 1, dtype=torch.int32)
+                    ms.groups[g].checkpoint_blocks[0, 0] = cb[g]
+                ms.checkpoint_positions = torch.zeros(B, 1, dtype=torch.int64)
+                ms.checkpoint_positions[0, 0] = 2 * GC.VB
+                ms.intermediate_prefill_mask = torch.tensor([False])
+                t0 = time.time()
+                lgc = gen.prefill(torch.tensor(ids[:P]).reshape(1, -1), [0], [P], rc.pt, [slot], ms, None, [False])[0]
+                tc = time.time() - t0
+                rh = Req(ids, alloc, B)
+                rh.pt[0, :2] = rc.pt[0, :2]
+                rh.state = list(cb)
+                lgh = prefill(gen, B, rh, slot, 2 * GC.VB, P, final=True)
+                hits[mode] = lgh
+                pc_, ph_ = pcc(lgc, lg0), pcc(lgh, lg0)
+                ok = int(lgc.argmax()) == first and int(lgh.argmax()) == first and pc_ > 0.999 and ph_ > 0.999
+                print(f"[gen_e2e] ckpt {mode}: prefill with checkpoint {tc:.2f} s, logits pcc vs cold {pc_:.6f}; hit "
+                      f"from the checkpoint block pcc {ph_:.6f}, top-1 {int(lgh.argmax())} vs {first}: "
+                      f"{'PASS' if ok else 'FAIL'}")  # fmt: skip
+                if not ok:
+                    fails.append(f"ckpt {mode}: checkpoint hit != cold")
+            os.environ["QWEN4_PF_CKPT_ONE"] = "0"
+            d = (hits["split"].float() - hits["one"].float()).abs().max().item()
+            print(f"[gen_e2e] ckpt split vs one hit logits: pcc {pcc(hits['split'], hits['one']):.6f}, max |d| {d:.4g}, "
+                  f"bitwise {torch.equal(hits['split'], hits['one'])}")  # fmt: skip
         if "seeds" in cases:
             sp = SP([1.0] * B, [20] * B, [0.95] * B, [1234] * B)
             outs = []

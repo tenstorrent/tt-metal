@@ -5,6 +5,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/prefill/pf_grx.hpp"
+#include "models/autoports/qwen_qwen4_35b_a3b/kernels/prefill/pf_cargs.hpp"
 
 using namespace pfgx;
 
@@ -15,14 +16,14 @@ FORCE_INLINE uint64_t page(uint32_t addr, uint32_t p) {
 }  // namespace
 
 void kernel_main() {
-    const uint32_t u = get_arg_val<uint32_t>(0);
-    const uint32_t x = get_arg_val<uint32_t>(5);
-    const uint32_t u0 = get_arg_val<uint32_t>(6);
-    const uint32_t nu = get_arg_val<uint32_t>(7);
+    const uint32_t u = pfca::arg(0);
+    const uint32_t x = pfca::arg(5);
+    const uint32_t u0 = pfca::u0(6);
+    const uint32_t nu = pfca::n(6);
 #if defined(PFG_READER)
     uint32_t na[4];
     for (uint32_t b = 0; b < 4; b++) {
-        na[b] = get_arg_val<uint32_t>(1 + b);
+        na[b] = pfca::arg(1 + b);
     }
 #endif
     for (uint32_t w = u0; w < u0 + nu; w++) {

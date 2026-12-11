@@ -4,14 +4,16 @@
 // bt[t / 128] * 32 + (t % 128) / 4 of 4 KiB, offset (t % 4) * 1 KiB; k 256 bf16 | v 256 bf16) -> a ROW_MAJOR
 // [1, 1, Tp, 512] bf16 tensor of rows [v | k] (1 KiB pages; ttnn.transformer.sparse_sdpa reads V as the leading 256
 // columns of the K row). Rows t >= T are not written (the indices never name them). Runtime args: kv_addr, bt_addr
-// (DRAM u32, 256 block ids per 1 KiB page), dst addr, T, g0, g1 (this RISC's 32-row groups), scratch offset in CB 0
+// (DRAM u32, 256 block ids per 1 KiB page), dst addr, T, g0, g1 (this RISC's 32-row groups), scratch offset in CB 0,
+// dst row bytes W (1024, or 1088 with QSA_PF_SPARSE_SHIFT: + 32 columns [1, 0, .., 0], the score shift's key column)
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
 
 #if defined(KV_BFP8)
 // K1 (tbperf) QWEN4_KV_FMT=bfp8: the cache holds bfp8_b group pages (tt/kvfmt.py; group id g = the bf16 page id, at
-// page g / 2 of 4608 B, byte (g % 2) * 2304): read into a raw area after the double buffer, decoded to the same rows
+// page g / 2 of 4608 B, byte (g % 2) * 2304): read into a raw area after the double buffer and the 64 B tail, decoded
+// to the same rows
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/stages/kv_bfp8.hpp"
 #endif
 
@@ -30,8 +32,17 @@ void kernel_main() {
     const uint32_t g1 = get_arg_val<uint32_t>(5);
     // L1: 1 KiB block-id page + 2 x 32 rows x 1 KiB (double buffer)
     const uint32_t scr = get_write_ptr(0) + get_arg_val<uint32_t>(6);
+    const uint32_t W = get_arg_val<uint32_t>(7);
     if (g0 >= g1) {
         return;
+    }
+    const uint32_t tail = scr + 1024 + 2 * 32 * 1024;  // 64 B: bf16 1.0, 31 zeros
+    if (W > 1024) {
+        volatile tt_l1_ptr uint32_t* tp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tail);
+        tp[0] = 0x00003F80u;
+        for (uint32_t i = 1; i < 16; i++) {
+            tp[i] = 0;
+        }
     }
     volatile tt_l1_ptr uint32_t* btp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr);
     const uint32_t in0 = scr + 1024;
@@ -55,7 +66,7 @@ void kernel_main() {
         // the buffer's previous writes (two groups ago) must be out before it is refilled
         noc_async_writes_flushed();
 #if defined(KV_BFP8)
-        const uint32_t raw_a = in0 + 2 * 32 * 1024;  // 8 x 2304 B (KVRM_SCR_BFP8)
+        const uint32_t raw_a = tail + 64;  // 8 x 2304 B (KVRM_SCR_BFP8)
         for (uint32_t j = 0; j < np; j++) {
             const uint32_t gid = p0 + j;
             noc_async_read(pg(kv_addr, 4608, gid >> 1, (gid & 1) * 2304), raw_a + j * 2304, 2304);
@@ -70,10 +81,10 @@ void kernel_main() {
                 const uint32_t rr = r % 4;
                 for (uint32_t b = 0; b < 32; b++) {
                     const uint32_t E = gp[b * 4 + rr];
-                    volatile tt_l1_ptr uint8_t* m = gp + 128 + b * 64 + rr * 16;
-                    for (uint32_t c = 0; c < 16; c += 2) {
-                        in[r * 256 + b * 8 + c / 2] = bfp8_dec(m[c], E) | (bfp8_dec(m[c + 1], E) << 16);
-                    }
+                    // word loads, table decode (bitwise = bfp8_dec; the reads follow invalidate_l1_cache)
+                    const uint32_t* mw =
+                        reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(gp) + 128 + b * 64 + rr * 16);
+                    bfp8_dec16w(mw, E, in + r * 256 + b * 8);
                 }
             }
         }
@@ -85,8 +96,11 @@ void kernel_main() {
 #endif
         for (uint32_t r = 0; r < nv; r++) {
             const uint32_t row = in_a + r * 1024;
-            noc_async_write(row + 512, pg(d_addr, 1024, t0 + r, 0), 512);  // v
-            noc_async_write(row, pg(d_addr, 1024, t0 + r, 512), 512);      // k
+            noc_async_write(row + 512, pg(d_addr, W, t0 + r, 0), 512);  // v
+            noc_async_write(row, pg(d_addr, W, t0 + r, 512), 512);      // k
+            if (W > 1024) {
+                noc_async_write(tail, pg(d_addr, W, t0 + r, 1024), 64);
+            }
         }
         buf ^= 1;
     }

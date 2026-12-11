@@ -202,15 +202,18 @@ class DeviceState:
                     n = kv.shape[0]
                     if fill_to is not None and fill_to > n:
                         g = torch.Generator().manual_seed(1000 * L + c)
+                        # the indexer is replicated (every chip the same compressed keys / tail, as in the model;
+                        # the QSA split's merged selection relies on it): one generator per layer for those
+                        gi = torch.Generator().manual_seed(1000 * L + 999)
 
-                        def ext(x, rows):
-                            r = torch.randn(rows - x.shape[0], x.shape[1], generator=g) * x.std(0) + x.mean(0)
+                        def ext(x, rows, gen):
+                            r = torch.randn(rows - x.shape[0], x.shape[1], generator=gen) * x.std(0) + x.mean(0)
                             return torch.cat([x, r]).to(torch.bfloat16).float()
 
                         n = fill_to
-                        kv, kc = ext(kv, n), ext(kc, n // R.GROUP)
+                        kv, kc = ext(kv, n, g), ext(kc, n // R.GROUP, gi)
                         tail = torch.zeros(R.GROUP, R.IXD)
-                        tail[: n % R.GROUP] = torch.randn(n % R.GROUP, R.IXD, generator=g) * tr.float().std()
+                        tail[: n % R.GROUP] = torch.randn(n % R.GROUP, R.IXD, generator=gi) * tr.float().std()
                     for u in slots:
                         if info[u]["dir"] == d:
                             ucs[u] = R.UserCache(kv, kc, tail, n)

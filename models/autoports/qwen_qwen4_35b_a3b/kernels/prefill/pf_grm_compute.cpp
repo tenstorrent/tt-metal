@@ -13,6 +13,7 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/prefill/pf_grm.hpp"
+#include "models/autoports/qwen_qwen4_35b_a3b/kernels/prefill/pf_cargs.hpp"
 
 using namespace pfgm;
 
@@ -20,7 +21,7 @@ constexpr uint32_t F_QUARTER = 0x3E800000u;  // 0.25f
 constexpr uint32_t F_TWO = 0x40000000u;      // 2.0f
 
 void kernel_main() {
-    const uint32_t nu = get_arg_val<uint32_t>(4);
+    const uint32_t nu = pfca::n(3);
     compute_kernel_hw_startup(CB_D, CB_H);
     for (uint32_t u = 0; u < nu; u++) {
         cb_wait_front(CB_D, ND);

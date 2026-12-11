@@ -94,6 +94,9 @@ struct DmArgs {
     uint32_t osrc;               // NoC of the core receiving out tiles [o_tr, 32] bf16 (32 tiles at out_addr, L1)
     uint32_t o_tr, o_sem;        // ... then semaphore o_sem on that core += 1 from every owner core u < B
     uint32_t ts_addr;            // debug: per-core phase timestamps of the last loop -> DRAM [NC, 64] u32 (0 = off)
+    // QSA_SPLIT (indexer split over the chips): this chip, the exchange result landing (owner, L1), the 5 exchanges'
+    // cumulative result-semaphore targets (qxg; runtime args after the packed core list)
+    uint32_t chip, split, xres, xtgt[5];
     uint32_t mc[2];  // the NC cores are exactly these 1-2 NoC rectangles (x0 | y0 << 8 | x1 << 16 | y1 << 24; 0 =
                      // none): multicast; mc[0] == 0: unicast
 };
@@ -131,6 +134,18 @@ FORCE_INLINE DmArgs read_args(uint32_t a0) {
     a.mc[0] = get_arg_val<uint32_t>(a0 + 23);
     a.mc[1] = get_arg_val<uint32_t>(a0 + 24);
     a.xy_arg0 = a0 + 25;
+#if defined(QSA_SPLIT)
+    const uint32_t sp = a.xy_arg0 + (a.NC + 2) / 3;
+    a.chip = get_arg_val<uint32_t>(sp);
+    a.xres = get_arg_val<uint32_t>(sp + 1);
+    for (uint32_t k = 0; k < 5; ++k) {
+        a.xtgt[k] = get_arg_val<uint32_t>(sp + 2 + k);
+    }
+    a.split = 1;
+#else
+    a.chip = 0;
+    a.split = 0;
+#endif
     return a;
 }
 
@@ -284,6 +299,8 @@ struct Ctx {
         noc_async_read_barrier();
         invalidate_l1_cache();
         pl = reinterpret_cast<Plan*>(scr + plan_off);
+        pl->chip = a.chip;
+        pl->split_en = a.split;
         pl->make(reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr + slot), a.B, a.NC);
     }
     // page-table entry bt[u][blk] (DRAM read of its 64-B aligned word block into slot)
@@ -503,8 +520,9 @@ __attribute__((noinline)) void br_prefetch(Ctx& x) {
     while (t < hi) {
         const uint32_t u = p.user_of_tr(t);
         const UserPlan& up = p.u[u];
-        const uint32_t t0 = t - up.tr0;
-        const uint32_t t1 = (hi < up.tr0 + up.ntr ? hi : up.tr0 + up.ntr) - up.tr0;
+        const uint32_t tb = p.trb(u);  // (split: the chip's first global tile row of this user)
+        const uint32_t t0 = t - up.tr0 + tb;
+        const uint32_t t1 = (hi < up.tr0 + up.ntr ? hi : up.tr0 + up.ntr) - up.tr0 + tb;
         const uint32_t b0 = (t0 * 4) & ~63u, b1 = (t1 * 4 + 63) & ~63u;
         rd(x.bt.get_noc_addr(u, b0), x.scr + SCR_BTT, b1 - b0);
         noc_async_read_barrier();
@@ -522,7 +540,7 @@ __attribute__((noinline)) void br_prefetch(Ctx& x) {
     for (t = lo; t < hi && n < room; ++t, ++n) {
         const uint32_t u = p.user_of_tr(t);
         const UserPlan& up = p.u[u];
-        if ((up.n - 1) % 4 == 3 && t == up.tr0 + up.ntr - 1) {
+        if ((up.n - 1) % 4 == 3 && t == up.tr0 + up.ntr - 1 && p.last_tr(u)) {
             break;
         }
     }
@@ -684,6 +702,71 @@ __attribute__((noinline)) void own_wait(Ctx& x, uint32_t v) {
 #define OWN_WAIT(v) sem_wait_ge(SEM_OWN, v)
 #endif
 
+#if defined(QSA_SPLIT)
+// ---- indexer split over the chips: the owner's exchanges (qxg.hpp; lanes = the program's fabric all-reduce lanes,
+// integer sums). Exchange k of a step: 0..2 the round histograms, 3 the tie counts, 4 the selection. Every owner core
+// (u < B) runs all 5 every step (dummies when it has nothing to merge): the lanes wait for every producer.
+struct XgC {
+    static constexpr uint32_t X_S = QSA_X_S, X_QT = QSA_X_QT, X_V = QSA_X_V, X_SEG = QSA_X_SEG;
+    static constexpr uint32_t X_ADDR_SEM = QSA_X_ADDR_SEM, X_OWN_SEM = QSA_X_OWN_SEM, X_LANES = QSA_X_LANES;
+    static constexpr uint32_t X_LX0 = QSA_X_LX0, X_LY0 = QSA_X_LY0, X_LX1 = QSA_X_LX1, X_LY1 = QSA_X_LY1;
+    static constexpr uint32_t X_SKIP_SEM = QSA_X_SKIP_SEM;
+};
+// words [0, 32 nt) at L1 src (bias-encoded) -> exchange k; returns once its result (every chip's sum) is at x.a.xres
+__attribute__((noinline)) void xg_run(const Ctx& x, uint32_t u, uint32_t src, uint32_t nt, uint32_t k) {
+    qxg::put_row<XgC>(src, u, nt);
+    sem_wait_ge(QSA_X_CSEM, x.a.xtgt[k]);
+    invalidate_l1_cache();
+}
+FORCE_INLINE uint32_t xg_get(const Ctx& x, uint32_t u, uint32_t w) { return qxg::get<XgC>(x.a.xres, u, w); }
+// round r's histogram words own[hf, hf + n) (fine then coarse, contiguous) -> the sum over the chips, decoded back
+// into own[] for the words the radix pick reads: the ncw coarse words, then the fine block it picks (pick_split)
+__attribute__((noinline)) void xg_hist(const Ctx& x, uint32_t u, uint32_t hf, uint32_t n, uint32_t r) {
+    volatile tt_l1_ptr uint32_t* own = w32(x.kvb + KV_OWN);
+    for (uint32_t i = 0; i < n; ++i) {
+        own[hf + i] += qxg::BIAS;
+    }
+    xg_run(x, u, x.kvb + KV_OWN + 4 * hf, n / 32, r);
+}
+// radix_pick over the decoded global histogram (res words: fine [0, nf), coarse [nf, nf + ncoarse)); decodes the words
+// it reads into own[] (fine at hf, coarse at hcw) so the caller's own[hf + b] checks see the global counts
+__attribute__((noinline)) uint32_t
+pick_split(const Ctx& x, uint32_t u, uint32_t hf, uint32_t hcw, uint32_t ncoarse, uint32_t& krem) {
+    volatile tt_l1_ptr uint32_t* own = w32(x.kvb + KV_OWN);
+    const uint32_t nf = 32 * ncoarse;
+    for (uint32_t i = 0; i < ncoarse; ++i) {
+        own[hcw + i] = xg_get(x, u, nf + i);
+    }
+    uint32_t cum = 0, cb = ncoarse - 1;
+    for (;; --cb) {
+        const uint32_t v = own[hcw + cb];
+        if (cum + v >= krem || cb == 0) {
+            break;
+        }
+        cum += v;
+    }
+    for (uint32_t i = 32 * cb; i < 32 * cb + 32; ++i) {
+        own[hf + i] = xg_get(x, u, i);
+    }
+    uint32_t f = cb * 32 + 31;
+    for (;; --f) {
+        const uint32_t v = own[hf + f];
+        if (cum + v >= krem || f == cb * 32) {
+            break;
+        }
+        cum += v;
+    }
+    krem -= cum;
+    return f;
+}
+// an exchange with nothing to merge (keeps the lanes' count): one tile of whatever SCR_SEL holds
+__attribute__((noinline)) void xg_dummy(const Ctx& x, uint32_t u, uint32_t k0, uint32_t k1) {
+    for (uint32_t k = k0; k < k1; ++k) {
+        xg_run(x, u, x.scr + SCR_SEL, 1, k);
+    }
+}
+#endif
+
 __attribute__((noinline)) void br_coordinate(Ctx& x, uint32_t u) {
     const Plan& p = *x.pl;
     uint32_t first, nc;
@@ -740,18 +823,63 @@ __attribute__((noinline)) void br_coordinate(Ctx& x, uint32_t u) {
             }
         }
 #endif
+#if defined(QSA_SPLIT)
+        uint32_t b;
+        if (p.split) {
+            xg_hist(x, u, hf, r == 2 ? 2112 : 1056, r);
+            b = pick_split(x, u, hf, hcw, r == 2 ? 64 : 32, krem);
+        } else {
+            b = radix_pick(own + hf, own + hcw, r == 2 ? 64 : 32, krem);
+        }
+#else
         const uint32_t b = radix_pick(own + hf, own + hcw, r == 2 ? 64 : 32, krem);
+#endif
         const uint32_t fin = (r == 2 || own[hf + b] == krem) ? 1 : 0;
         bcast(r, b, krem, fin);
         cnt += nc;
         OWN_WAIT(cnt);
         if (fin) {
+#if defined(QSA_SPLIT)
+            if (p.split) {
+                xg_dummy(x, u, r + 1, 3);  // the rounds this step skips (every chip skips the same: global counts)
+            }
+#endif
             break;
         }
     }
     // tie round: krem keys equal to the threshold are taken, lowest group first (= contributor order)
     ts_mark(11);
     uint32_t off = 0, rem = krem;
+#if defined(QSA_SPLIT)
+    // the chips' (above, equal) counts -> this chip's tie quota and list offset: ties are taken lowest group first =
+    // chip order (contiguous key ranges), then contributor order inside the chip
+    uint32_t off0 = 0, nme = 0;
+    if (p.split) {
+        uint32_t ngt_l = 0, neq_l = 0;
+        for (uint32_t k = 0; k < nc; ++k) {
+            ngt_l += own[HREP + 4 * k];
+            neq_l += own[HREP + 4 * k + 1];
+        }
+        volatile tt_l1_ptr uint32_t* st = w32(x.scr + SCR_SEL);
+        for (uint32_t i = 0; i < 32; ++i) {
+            st[i] = qxg::BIAS + (i == 2 * x.a.chip ? ngt_l : (i == 2 * x.a.chip + 1 ? neq_l : 0));
+        }
+        xg_run(x, u, x.scr + SCR_SEL, 1, 3);
+        uint32_t left = krem;
+        for (uint32_t c = 0; c < 4; ++c) {
+            const uint32_t ngt_c = xg_get(x, u, 2 * c), neq_c = xg_get(x, u, 2 * c + 1);
+            const uint32_t qt_c = neq_c < left ? neq_c : left;
+            left -= qt_c;
+            if (c < x.a.chip) {
+                off0 += ngt_c + qt_c;
+            } else if (c == x.a.chip) {
+                rem = qt_c;
+                nme = ngt_c + qt_c;
+            }
+        }
+        off = off0;
+    }
+#endif
     for (uint32_t k = 0; k < nc; ++k) {
         const uint32_t ngt = own[HREP + 4 * k], neq = own[HREP + 4 * k + 1];
         const uint32_t qt = neq < rem ? neq : rem;
@@ -766,6 +894,18 @@ __attribute__((noinline)) void br_coordinate(Ctx& x, uint32_t u) {
     }
     noc_async_write_barrier();
     OWN_WAIT(cnt + nc);
+#if defined(QSA_SPLIT)
+    if (p.split) {  // the chips' parts of the selection list [off0, off0 + nme) -> the whole list on every chip
+        volatile tt_l1_ptr uint32_t* sl = w32(x.scr + SCR_SEL);
+        for (uint32_t i = 0; i < TOPK_G; ++i) {
+            sl[i] = qxg::BIAS + ((i >= off0 && i < off0 + nme) ? sl[i] : 0);
+        }
+        xg_run(x, u, x.scr + SCR_SEL, TOPK_G / 32, 4);
+        for (uint32_t i = 0; i < TOPK_G; ++i) {
+            sl[i] = xg_get(x, u, i);
+        }
+    }
+#endif
     ts_mark(12);
 #if defined(QSA_DEBUG_SEL)
     if (x.a.sel_addr != 0) {
@@ -1074,6 +1214,11 @@ FORCE_INLINE void qsa_brisc(const DmArgs& args) {
         ts_mark(0);
         x.load_plan(SCR_POS_BR, SCR_PLAN_BR);
         const Plan& p = *x.pl;
+#if defined(QSA_SPLIT)
+        if (x.a.me == 0) {  // the lanes: this step's exchanges run (1) or are skipped (2) (far_mk.hpp C::SKIP)
+            qxg::signal<XgC>(p.split ? 1 : 2);
+        }
+#endif
         const bool own = x.a.me < p.B && p.u[x.a.me].active();
         uint32_t m2;
         const bool p2 = p.p2_user(x.a.me, m2) < p.B;  // this core runs (parts m2 of) a user's prologue part 2
@@ -1115,6 +1260,11 @@ FORCE_INLINE void qsa_brisc(const DmArgs& args) {
             if (own && p.u[x.a.me].sparse()) {
                 br_coordinate(x, x.a.me);
             }
+#if defined(QSA_SPLIT)
+            else if (p.split && x.a.me < p.B) {
+                xg_dummy(x, x.a.me, 0, 5);
+            }
+#endif
 #if QSA_VGEARLY
             if (vg_late && x.vg_u != 0xFFFFFFFF) {  // (not read during the rounds)
                 in2_vg(x, x.vg_u);
@@ -1527,7 +1677,7 @@ QSA_HOT void nc_score(Ctx& x) {
             ocb_wait_front(CB_SC, 1);
             invalidate_l1_cache();
             volatile tt_l1_ptr uint32_t* row = w32(get_read_ptr(CB_SC));
-            const uint32_t g0 = (s.t0 + i) * 32;
+            const uint32_t g0 = (s.t0 + p.trb(u) + i) * 32;  // (split: global group index)
             const uint32_t nv = up.cg - g0 < 32 ? up.cg - g0 : 32;
             for (uint32_t j = 0; j < nv; ++j) {
                 const uint32_t k = row[(j < 16) ? j : (256 + j - 16)];

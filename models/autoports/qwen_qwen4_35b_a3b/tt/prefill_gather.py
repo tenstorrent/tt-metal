@@ -16,7 +16,8 @@ import numpy as np
 import torch
 
 import ttnn
-from models.autoports.qwen_qwen4_35b_a3b.tt import pf_desc  # noqa: E402
+from models.autoports.qwen_qwen4_35b_a3b.tt import pf_desc
+from models.autoports.qwen_qwen4_35b_a3b.tt import prefill_gr as _gr  # noqa: E402
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import MODEL_DIR
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import inline_source as _inline_source  # noqa: E402
 
@@ -55,17 +56,21 @@ class Gather:
                 targs += [t.buffer_address(), kind, shp]
             targs += [0, 0, 1] * (4 - len(tensors))
             nc = len(self.cores)
-            rt = ttnn.RuntimeArgs()
-            for i, c in enumerate(self.cores):
-                e0, e1 = (i * n_entries // nc) // 8 * 8, (
-                    (i + 1) * n_entries // nc
-                ) // 8 * 8 if i + 1 < nc else n_entries
-                rt[c.x][c.y] = [table.buffer_address(), e0, e1 - e0, page_bytes] + targs
+            rt, ca, cdefs = ttnn.RuntimeArgs(), [], []
+            if _gr.CARGS:  # common args, each core computes its entry range (kernels/prefill/pf_cargs.hpp)
+                ca = [table.buffer_address(), n_entries, nc, page_bytes] + targs
+                cdefs = [("PF_CARGS", "1"), ("PF_GX", str(int(self.mesh.compute_with_storage_grid_size().x)))]
+            else:
+                for i, c in enumerate(self.cores):
+                    e0, e1 = (i * n_entries // nc) // 8 * 8, (
+                        (i + 1) * n_entries // nc
+                    ) // 8 * 8 if i + 1 < nc else n_entries
+                    rt[c.x][c.y] = [table.buffer_address(), e0, e1 - e0, page_bytes] + targs
             cbs = [ttnn.CBDescriptor(total_size=BATCH * page_bytes + 512, core_ranges=self.crs, format_descriptors=[
                 ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=BATCH * page_bytes + 512)])]  # fmt: skip
             kd = ttnn.KernelDescriptor(
                 kernel_source=inline_source(os.path.join(KDIR, "pf_gather.cpp")), source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                core_ranges=self.crs, compile_time_args=[], runtime_args=rt, defines=[],
+                core_ranges=self.crs, compile_time_args=[], runtime_args=rt, common_runtime_args=ca, defines=cdefs,
                 config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0,
                                                          noc=ttnn.NOC.RISCV_0_default))  # fmt: skip
             prog = ttnn.ProgramDescriptor(kernels=[kd], semaphores=[], cbs=cbs)
@@ -75,6 +80,7 @@ class Gather:
             (
                 "gather",
                 id(self),
+                _gr.CARGS,
                 table.buffer_address(),
                 n_entries,
                 page_bytes,

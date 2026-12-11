@@ -36,6 +36,7 @@ ap.add_argument("--add-hi", type=int, default=3000)
 ap.add_argument("--src", default="/home/ubuntu/bringup/tt-metal")
 ap.add_argument("--out", default="wsb_soak.jsonl")
 ap.add_argument("--seed", type=int, default=0)
+ap.add_argument("--stream", action="store_true", help="stream and record client TTFT (ttft, s) per request")
 a = ap.parse_args()
 
 tokp = sorted(
@@ -79,13 +80,31 @@ def session(s):
             n_out = rng.randint(a.out_lo, a.out_hi)
             body = dict(model=a.model, prompt=conv, max_tokens=n_out, temperature=1.0, top_p=0.95, top_k=20,
                         ignore_eos=True, return_token_ids=True)  # fmt: skip
-            t0 = time.time()
+            t0, ttft = time.time(), None
             try:
-                r = httpx.post(f"{a.url}/completions", json=body, timeout=httpx.Timeout(900, connect=60))
-                r.raise_for_status()
-                j = r.json()
-                text = j["choices"][0]["text"]
-                u = j.get("usage") or {}
+                if a.stream:
+                    body.update(stream=True, stream_options=dict(include_usage=True))
+                    parts, u = [], {}
+                    with httpx.stream("POST", f"{a.url}/completions", json=body,
+                                      timeout=httpx.Timeout(900, connect=60)) as r:  # fmt: skip
+                        r.raise_for_status()
+                        for line in r.iter_lines():
+                            if not line.startswith("data: ") or line == "data: [DONE]":
+                                continue
+                            j = json.loads(line[6:])
+                            if j.get("usage"):
+                                u = j["usage"]
+                            for c in j.get("choices") or []:
+                                if ttft is None:
+                                    ttft = time.time() - t0
+                                parts.append(c.get("text") or "")
+                    text = "".join(parts)
+                else:
+                    r = httpx.post(f"{a.url}/completions", json=body, timeout=httpx.Timeout(900, connect=60))
+                    r.raise_for_status()
+                    j = r.json()
+                    text = j["choices"][0]["text"]
+                    u = j.get("usage") or {}
                 ok = True
             except Exception as e:  # noqa: BLE001
                 ok, text, u = False, "", {}
@@ -100,6 +119,8 @@ def session(s):
                 stats["cached"] += cached
                 n = stats["req"]
             row = dict(t=t0, s=s, ok=ok, ctx=len(conv), out=u.get("completion_tokens"), cached=cached, dt=round(dt, 2))
+            if ttft is not None:
+                row["ttft"] = round(ttft, 3)
             fo.write(json.dumps(row) + "\n")
             fo.flush()
             print(f"[soak] #{n} s{s} ctx {len(conv)} cached {cached} out {u.get('completion_tokens')} {dt:.1f} s "

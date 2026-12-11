@@ -19,6 +19,17 @@
 using namespace pfxp;
 
 void kernel_main() {
+#if defined(PFXP_DYN)  // items handed over one by one by the reader: (valid, slot, rt0, mb) pages
+    compute_kernel_hw_startup<SrcOrder::Reverse>(CB_X, CB_W, CB_ACT);
+    for (;;) {
+        cb_wait_front(CB_IT, 1);
+        const uint32_t valid = read_tile_value(CB_IT, 0, 0);
+        const uint32_t mb = read_tile_value(CB_IT, 0, 3);
+        cb_pop_front(CB_IT, 1);
+        if (!valid) {
+            break;
+        }
+#else
 #if defined(PFXP_ITEMS_DRAM)
     cb_wait_front(CB_IT, 1);
     const uint32_t n_items = read_tile_value(CB_IT, 0, 0);
@@ -31,6 +42,7 @@ void kernel_main() {
         const uint32_t mb = read_tile_value(CB_IT, 0, 1 + 3 * it + 2);
 #else
         const uint32_t mb = get_arg_val<uint32_t>(ARG_ITEMS + 3 * it + 2);
+#endif
 #endif
         // GU + swiglu (PFXP_GU_STREAM: the reader pushes GU per K chunk and D per bank; the first row tile waits for
         // each as it needs it, the later rows find them all in L1; same math order, so bitwise equal)
@@ -195,7 +207,7 @@ void kernel_main() {
         cb_pop_front(CB_DW, 4 * NT);
         cb_pop_front(CB_ACT, MB * 4);
     }
-#if defined(PFXP_ITEMS_DRAM)
+#if defined(PFXP_ITEMS_DRAM) && !defined(PFXP_DYN)
     cb_pop_front(CB_IT, 1);
 #endif
 }

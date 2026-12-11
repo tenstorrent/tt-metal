@@ -63,7 +63,11 @@ void kernel_main() {
     constexpr uint32_t Ct = get_compile_time_arg_val(0);
     constexpr uint32_t Kt = get_compile_time_arg_val(1);
     constexpr uint32_t Vt = get_compile_time_arg_val(2);
+#if defined(GDN_NCV)
+    const uint32_t NC = get_arg_val<uint32_t>(1);  // the valid chunks only (reader / writer: GDN_NCV)
+#else
     const uint32_t NC = get_arg_val<uint32_t>(0);
+#endif
 
     compute_kernel_hw_startup(cb_nkd, cb_vbeta, cb_out);
 

@@ -40,6 +40,68 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* in = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(in_a);
     volatile tt_l1_ptr uint32_t* out = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_a);
     uint32_t bpage = 0xFFFFFFFFu;
+#if defined(QKV_PARTS) && defined(KV_BFP8)
+#error "QKV_PARTS reads bf16 pages; QWEN4_KV_FMT=bfp8 takes the whole-group path"
+#endif
+#if defined(QKV_PARTS)
+    // -DQKV_PARTS=P: work items (group g, part q) = g * P + q (g0 / g1 are item bounds): part q makes output tiles
+    // q * 16 / P .. (K 0..7, V 8..15) from bytes q * 1024 / P .. of each row (same bytes as the whole-group path)
+    constexpr uint32_t P = QKV_PARTS, SEG = 32 / P, TL = 16 / P, RB = 1024 / P;
+    for (uint32_t it = g0; it < g1; it++) {
+        const uint32_t g = it / P, q = it % P;
+        const uint32_t t0 = g * 32;
+        const uint32_t nv = t0 >= T ? 0 : (T - t0 < 32 ? T - t0 : 32);
+        if (nv == 0) {  // all-zero tiles straight from the hardware zero region
+            for (uint32_t tl = 0; tl < TL; tl++) {
+                const uint32_t tc = q * TL + tl;
+                const uint64_t d = tc < 8 ? pg(k_addr, 2048, g * 8 + tc, 0) : pg(v_addr, 2048, g * 8 + tc - 8, 0);
+                for (uint32_t o = 0; o < 2048; o += MEM_ZEROS_SIZE) {
+                    noc_async_write(MEM_ZEROS_BASE, d + o, MEM_ZEROS_SIZE);
+                }
+            }
+            continue;
+        }
+        const uint32_t blk = t0 / 128;
+        if (blk / 256 != bpage) {
+            bpage = blk / 256;
+            noc_async_read(pg(bt_addr, 1024, bpage, 0), scr, 1024);
+            noc_async_read_barrier();
+        }
+        const uint32_t p0 = btp[blk % 256] * 32 + (t0 % 128) / 4;
+        for (uint32_t r = 0; r < nv; r++) {
+            noc_async_read(pg(kv_addr, 4096, p0 + r / 4, (r % 4) * 1024 + q * RB), in_a + r * RB, RB);
+        }
+        noc_async_read_barrier();
+        for (uint32_t w = nv * (RB / 4); w < 32 * (RB / 4); w++) {
+            in[w] = 0;
+        }
+        for (uint32_t r = 0; r < 32; r++) {
+            const uint32_t fr = (r / 16) * 2;
+            const uint32_t ro = (r % 16) * 8;
+            for (uint32_t sp = 0; sp < SEG; sp++) {
+                const uint32_t s = q * SEG + sp;
+                volatile tt_l1_ptr uint32_t* src = in + r * (RB / 4) + sp * 8;
+                volatile tt_l1_ptr uint32_t* dst = out + (s / 2 - q * TL) * 512 + (fr + s % 2) * 128 + ro;
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+                dst[3] = src[3];
+                dst[4] = src[4];
+                dst[5] = src[5];
+                dst[6] = src[6];
+                dst[7] = src[7];
+            }
+        }
+        for (uint32_t tl = 0; tl < TL; tl++) {
+            const uint32_t tc = q * TL + tl;
+            const uint64_t d = tc < 8 ? pg(k_addr, 2048, g * 8 + tc, 0) : pg(v_addr, 2048, g * 8 + tc - 8, 0);
+            noc_async_write(out_a + tl * 2048, d, 2048);
+        }
+        noc_async_write_barrier();
+    }
+    noc_async_write_barrier();
+    return;
+#endif
     for (uint32_t g = g0; g < g1; g++) {
         const uint32_t t0 = g * 32;
         const uint32_t nv = t0 >= T ? 0 : (T - t0 < 32 ? T - t0 : 32);  // valid rows of this group
@@ -65,10 +127,10 @@ void kernel_main() {
                 const uint32_t rr = r % 4;
                 for (uint32_t b = 0; b < 32; b++) {
                     const uint32_t E = gp[b * 4 + rr];
-                    volatile tt_l1_ptr uint8_t* m = gp + 128 + b * 64 + rr * 16;
-                    for (uint32_t c = 0; c < 16; c += 2) {
-                        in[r * 256 + b * 8 + c / 2] = bfp8_dec(m[c], E) | (bfp8_dec(m[c + 1], E) << 16);
-                    }
+                    // word loads, table decode (bitwise = bfp8_dec; the reads follow invalidate_l1_cache)
+                    const uint32_t* mw =
+                        reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(gp) + 128 + b * 64 + rr * 16);
+                    bfp8_dec16w(mw, E, in + r * 256 + b * 8);
                 }
             }
 #else

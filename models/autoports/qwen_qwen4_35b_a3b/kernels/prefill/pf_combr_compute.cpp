@@ -15,11 +15,12 @@
 #include "api/compute/tilize.h"
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/compat/pin_compute.hpp"
 #include "models/autoports/qwen_qwen4_35b_a3b/kernels/prefill/pf_combr.hpp"
+#include "models/autoports/qwen_qwen4_35b_a3b/kernels/prefill/pf_cargs.hpp"
 
 using namespace pfcr;
 
 void kernel_main() {
-    const uint32_t nu = get_arg_val<uint32_t>(5);
+    const uint32_t nu = pfca::n(4);
     compute_kernel_hw_startup(CB_RM, CB_T);
     for (uint32_t u = 0; u < nu; u++) {
         // the previous unit left srcA configured for CB_SH (fp32, unpack to dest); tilize_init does not reconfigure

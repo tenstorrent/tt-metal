@@ -29,7 +29,8 @@ from .builder import KDIR
 CACHE = os.path.join(os.path.expanduser("~"), ".cache", "qmk_moe")
 
 SHARED_INSERT = """    if constexpr (C::SHARED) {  // MoE: the shared expert, id 256, last in the union, routing weight sg per row
-        if ((C::IDDEAL ? 256 % C::RPB : n % C::RPB) == grp) {
+        // IDDEAL 2: group TOPK % RPB (rank TOPK of every row: one row's 9 experts evenly dealt, = n % RPB at one row)
+        if ((C::IDDEAL == 2 ? C::TOPK % C::RPB : C::IDDEAL ? 256 % C::RPB : n % C::RPB) == grp) {
             wl[1 + m] = sh_addr;
             wl[1 + 256 + m] = 256;
             ++m;

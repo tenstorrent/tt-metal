@@ -9,19 +9,27 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include "models/autoports/qwen_qwen4_35b_a3b/kernels/prefill/pf_cargs.hpp"
 
 constexpr uint32_t BATCH = 16;
 
 void kernel_main() {
-    const uint32_t tab = get_arg_val<uint32_t>(0);
+    const uint32_t tab = pfca::arg(0);
+#if defined(PF_CARGS)  // (n entries, nc) at 1, 2: the host split (multiples of 8, the last core takes the rest)
+    const uint32_t gi_ = pfca::core_index(), gn_ = pfca::arg(1), gc_ = pfca::arg(2);
+    const uint32_t e0 = gi_ < gc_ ? (gi_ * gn_ / gc_) / 8 * 8 : gn_;
+    const uint32_t e1_ = gi_ + 1 < gc_ ? ((gi_ + 1) * gn_ / gc_) / 8 * 8 : gn_;
+    const uint32_t ne = e1_ - e0;
+#else
     const uint32_t e0 = get_arg_val<uint32_t>(1);
     const uint32_t ne = get_arg_val<uint32_t>(2);
-    const uint32_t pb = get_arg_val<uint32_t>(3);
+#endif
+    const uint32_t pb = pfca::arg(3);
     uint32_t addr[4], kind[4], shp[4];
     for (uint32_t t = 0; t < 4; t++) {
-        addr[t] = get_arg_val<uint32_t>(4 + 3 * t);
-        kind[t] = get_arg_val<uint32_t>(5 + 3 * t);
-        shp[t] = get_arg_val<uint32_t>(6 + 3 * t);
+        addr[t] = pfca::arg(4 + 3 * t);
+        kind[t] = pfca::arg(5 + 3 * t);
+        shp[t] = pfca::arg(6 + 3 * t);
     }
     const uint32_t scr = get_write_ptr(0);
     const uint32_t tl1 = scr + BATCH * pb;

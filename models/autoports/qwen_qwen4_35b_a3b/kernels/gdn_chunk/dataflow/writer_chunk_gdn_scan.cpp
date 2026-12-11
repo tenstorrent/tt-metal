@@ -45,8 +45,13 @@ void kernel_main() {
     Noc noc;
     CircularBuffer cbout(cb_out);
 
+#if defined(GDN_NCV)
+    const uint32_t NCL = get_arg_val<uint32_t>(5);
+#else
+    const uint32_t NCL = NC;
+#endif
     // o [BH, NC, C, V]: scatter this V-block back — row stride Vt_full, column offset vb*Vt.
-    for (uint32_t c = 0; c < NC; c++) {
+    for (uint32_t c = 0; c < NCL; c++) {
         {
             DeviceZoneScopedN("ow_wait_cb");
             cbout.wait_front(cv);
@@ -64,6 +69,21 @@ void kernel_main() {
         cbout.pop_front(cv);
     }
 
+#if defined(GDN_NCV)
+    // the chunks past the valid rows: zeros (finite, deterministic) from the hardware zero region
+    for (uint32_t c = NCL; c < NC; c++) {
+        const uint32_t row_base = (h * NC + c) * Ct * Vt_full;
+        for (uint32_t r = 0; r < Ct; r++) {
+            for (uint32_t vt = 0; vt < Vt; vt++) {
+                const uint64_t d = o_acc.get_noc_addr(row_base + r * Vt_full + vb * Vt + vt);
+                for (uint32_t off = 0; off < tb_o; off += MEM_ZEROS_SIZE) {
+                    noc_async_write(MEM_ZEROS_BASE, d + off, MEM_ZEROS_SIZE);
+                }
+            }
+        }
+    }
+    noc_async_write_barrier();
+#endif
     // final_state [BH, K, V]: same V-block slicing (row stride Vt_full over K rows).
     // the compute updates the state in place in cb_S (8) and pushes one tile into cb_final when it is final: the
     // state is read from cb_S's base (this RISC never moved cb_S's read pointer)
