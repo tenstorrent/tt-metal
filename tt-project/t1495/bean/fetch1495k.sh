@@ -21,8 +21,7 @@ one() {  # id, files...: one rsync for these files of the box's out folder, trie
 }
 SMALL=(p1-keyframe0-latent.npy p2-keyframe0-latent.npy ref0-latent.npy p1-sigmas.npy p2-sigmas.npy start-picture.png
   fwd.sha256 fwd.logged spent node p1-latent-audio.npy p2-latent-audio.npy p1-noise-audio.npy p2-noise-audio.npy
-  p1-x-in-0-audio.npy p1-x0-0-audio.npy p2-x-in-0-audio.npy p2-up-video.npy.none)
-unset 'SMALL[-1]'
+  p1-x-in-0-audio.npy p1-x0-0-audio.npy p2-x-in-0-audio.npy)
 ( one k1 "${SMALL[@]}"; one k1b p1-latent-video.npy; one k1c p2-up-video.npy ) &
 ( one k2 p2-latent-video.npy ) &
 wait
