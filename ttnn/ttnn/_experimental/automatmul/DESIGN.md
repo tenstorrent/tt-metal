@@ -6589,6 +6589,132 @@ balanced sequence, a prefetch every few blocks: lam is the mix's, not the always
   is the orbit length of this margin map, q = 1 + ceil(margin after the catch-up / (t_blk - n tp)), with the stall and
   the restored margin from the catch-up iteration's equations: not yet derived. These cases (the dt_dn / dt_up fp32
   m1024 shapes, pcm 2 pcn 6 ibw 8) carry the estimate-level misses (top-10 rms up to 1.7 %).
+- Superseded (2.37): the estimate is no longer a schedule of the simulation; mechanism 4 is a kernel behaviour, and
+  the kernel fix (IN0_PFWAIT) removes it. The AMM_2D_SCHED code stays an offline check.
+
+### 2.37 The 2D price as closed formulas; the in0 prefetch waits for its slot (P6, 2026-12-11)
+
+User direction (2026-12-11): pricing a candidate by stepping through its blocks (simulate, or the step 5 max-plus
+schedule of §2.36) is not acceptable. Each candidate gets a short calculation from first principles, and it is judged
+against device measurements, not against the simulator. Branch `tcheda/automatmul-pf` (from psf 4f41f496377).
+
+**The in0 prefetch (task 1): today's kernel skips it.** `mm2d_in0_sender.cpp` (psf, lines 130-141): with IN0_NSLOT > 2,
+right after it issues block k's reads, the sender checks `cb_pages_reservable_at_back(cb_in0, 2 * block_tiles)` once.
+If its own slot for block k + 1 is not free at that moment, it skips the prefetch. The next iteration then does
+`cb_reserve_back` and reads block k + 1 after block k's multicast and flag, so that read and the multicast run one after
+the other. The code comment gives the reason it does not wait: waiting would hold block k's multicast, which the whole
+row waits for. That is exactly what simulate models (`own_nxt <= t`). When the sender is slightly faster than compute,
+it drifts ahead until the check fails by a few cycles, which gives §2.36's 1,1,1,0 orbit. The prediction is that the
+orbit is real.
+
+Fix: debug hook `IN0_PFWAIT=1` (define `IN0_PFWAIT`). It is **off by default**: the define is absent and the program is
+today's, bit for bit.
+- The one-instant check stays.
+- If the check fails, the sender keeps polling its own slot inside two waits: block k's read barrier (the
+  `noc_async_read_barrier_with_trid` loop, written out with `ncrisc_noc_read_with_transaction_id_flushed`) and the
+  receivers' `sem_s` wait. It issues the prefetch on the first poll that finds the slot free.
+- Both waits come before block k's linked multicast opens, so there is no read inside an open link. Everything stays on
+  the same RISC and the same NoC, with no new blocking wait.
+- If the slot frees only during the multicast, the next iteration reads the block as today.
+
+Why it closes the orbit: in the locked state the own slot frees at C_end(k - 2), while the sender still waits for block
+k's reads. That holds because c0 + L0 + issue > t_blk - n tp (0.08 us in the case below). So the prefetch goes out as
+soon as compute frees the slot, and the own-slot loop becomes a plain cycle.
+
+Simulate with this rule (offline lab patch `fixsim.py`) gives these results:
+- The case of §2.36 (Mt 16, Kt 128, Nt 64, pcm 2, pcn 6, ibw 8, fp32 in0) at 0.8 GHz: 83.84 -> 80.10 us, identical to
+  the closed form below (80.10).
+- At QB2 clocks: dt_dn fp32 -2.2 %, dt_up fp32 -3.8 %.
+- bf16 in0 and ibw 4 do not move.
+
+The device A/B is written but not run, because the TTOP sandbox was down:
+- Location: `fp_model/pf/` (`pf_cases.json` holds the pre-registered predictions; `pf_ab.py`, `pf_ab.sh`, `pf_an.py`).
+- Cases: dt_dn and dt_up fp32 at M 1024, as two Mt 16 chunks with pcm 2, pcn 6, ibw 8, sub (1, 2), amm, read-ahead.
+  Controls: dn with bf16 in0, and dn fp32 with ibw 4.
+- Pass criteria: bad cases B/A - 1 in [-5 %, -1 %], with B faster in every interleaved pair. Controls |B/A - 1| < 0.5 %.
+- Hang guard: timeout -s KILL 600 per case and `tt-smi -r all` at once, never reading a hung die. Two kills stop the job.
+
+The closed form below assumes this fixed prefetch.
+
+**The closed form (task 2): `simple_span`, `simple_at`, `estimate`.** The 2D program is a set of loops that each run
+once per K block. Each loop's cycle mean is an explicit sum of per-block terms (the `blk_consts` quantities: t_blk; the
+in0 page time tp, issue `ipg`, latency L0, multicast d; the in1 block read rd1, its own floor rd1_own, issue iss1,
+multicast window w1, PF4's m). The steady period is lam = max over the loops:
+- compute: t_blk (+ the reload once per output block);
+- in0, with prefetch: the stream n tp; the RISC, issue_next + d + loop; the issue paced by the request queue,
+  (n - min(npre, Q)) tp + d + loop + c0 + L0; block k's barrier to k + 2's read, (d + loop + c0 + L0 + n tp) / 2; the
+  split rest after the flag, d + pkt + c0 + L0 + nrest tp;
+- in0, no prefetch: read then multicast, max(issue, c0 + L0 + n tp) + d + loop;
+- in1, read-ahead: the stream rd1; the RISC, iss1 + m + w1; the pacing, m + w1 + L1 + rd1_own - q1 rd1; the two-block
+  path, (m + w1 + L1 + rd1_own) / 2. No read-ahead: max(iss1, L1 + rd1) + m + w1;
+- the slot loops, (t_blk + chain) / nslot: own in0 slot, its read + multicast (the sender's own compute does not wait
+  for its flag); receivers' slots, sem + d + fl0; in1 slot, L1 + rd1(_own) + m + w1 + fl1;
+- with nob > 1, the writer of an output block before the next one's last K block.
+
+The terms that depend on lam are PF4's m(lam) and the RX_S cross terms rx x min(1, window / lam). Both are
+non-increasing in lam, so lam = Lam(lam) has exactly one root, found by regula falsi (Illinois) on [Lam(inf),
+Lam(Lam(inf))], usually in 2-5 evaluations of about 50 flops. The in0 multicast's slowdown by the next block's pages
+landing during it (MC_RESP_PG) is read once from where the issue returns: pend = the pages landing after t_end + res.
+
+Times, as max-plus over independent chains:
+- Each chain delivers its first block: the fill max(A0, B0) for compute; A0 or B0 for the senders' own loops, each
+  from its first-block equations.
+- A slot loop (nslot s, mean mu) gates block k on block k - s. The first s blocks run at compute's pace, so the last
+  block ends at fill + (j0 + 1) t_blk + (n - 1 - j0) mu, with j0 = (n - 1) mod s.
+- Each chain then delivers one block per its own period, and its last block after its last interval. The last
+  iteration issues no next block: in0's last interval is max(d + loop, c0 + L0 + n tp - iss_pre, the rest's path) +
+  (d_last - d); if stream-bound it is n tp. in1's last interval is max(w1 + loop, L1 + rd1_own - iss1 - m); if
+  stream-bound it is rd1 - m.
+- C_last = the latest of: each chain's F + (n - 2) lam_c + max(last_c, t_blk) + t_blk + reload, and the slot loops'
+  bounds.
+- The writer's tail over the last block's subblocks is in closed form (the maxima of lines in j, at j = 0 or nsub - 1).
+- out_door is as before.
+- rho (IN0_CONC) is the rows' read duty, busy0 / (last_start - d - fl0). It is iterated to 0.01 like the estimate's rho
+  loop, a few closed-form rounds.
+- The clock is `clk::solve_clock` on T(f), as before (5e-4).
+
+The f-independent part of blk_consts is built once per configuration (`blk_pre`: shapes, cycle counts, In1Pre, resp
+overlap, writer and door cycles). `blk_at(pre, f, rho)` is a handful of divisions, with the same operations in the same
+order, so simulate under `2D_SIM=1` is bit-identical to psf on all 310 non-il runs. No matrices and no stepping. The
+simulation remains in the tree behind debug hook `2D_SIM=1` (A/B only, an offline tool).
+
+**Judged on device data** (the same configuration priced both ways: the planner's pick, or the probe's forced spec;
+tools in `fp_model/pf/tools`: `meas_ev.py`, `probe_ev.py`, the harness `pev.cpp`, `ev.sh`):
+
+| set | n | simulate mean / rms log(model/meas) | closed form mean / rms |
+|---|---|---|---|
+| hrv_glx 263925 (nat + cmpA, 83 non-il + 3 il runs), 2D picks | 86 | +0.0111 / 0.0486 | +0.0110 / 0.0489 |
+| isr7 probes (z1 e1 t1 x1 a1 b1 w1 v2 glx; q2 q4 q3 qb2), forced specs | 203 | -0.0722 / 0.1028 | -0.0722 / 0.1027 |
+| of them Galaxy / QB2 | 125 / 78 | -0.0896 / 0.1103, -0.0442 / 0.0894 | -0.0895 / 0.1101, -0.0443 / 0.0894 |
+| pairwise order, distinct configs of one shape, measured apart by >= 0.3 % | 36 pairs | 30 agree | 30 agree |
+
+The two models agree to within 0.2 % on 83 of the 86 hrv runs. The other three runs are short programs (4-8 K blocks):
+ws_p512 x2 and tra_m128_k4096, where the closed form is 0.3-0.6 % faster than simulate. That costs +0.0003 hrv rms.
+Missing term: a startup transient that simulate has and the closed form does not. Simulate stalls a block early:
+tra_m128's in1 read-ahead delivers its block 2 0.18 us after compute needs it, and ws_p512's own-slot cycle runs
+through the row's B gate. The closed form runs each chain at its steady period from its first block. The large
+misses are shared by both models, so they are not from this change:
+- ws_p512, -11 to -15 %: the in0 reads from the width-sharded input's two shard cores; `in0_shard_cap`'s port rate is
+  too fast.
+- l70_ff1_p2k, +18 %, and w32_m1024, +10 %: compute-bound picks priced slow.
+- The Galaxy probes, about -9 % on average.
+
+**Picks and time** (the release suite on the Mac against stub headers, cold plan):
+- Non-il: 3 picks moved of 310: q27_gateup_p4k prep, a tie at the same price; and ws_p512 on QB2 ×2, which is not
+  measured on device. Prices moved on 163 runs by at most 0.43 %.
+- The 22 il runs: 1 pick moved (tra_m128_k4096 inplace on QB2, not measured), prices on 5 more by at most 0.57 %.
+- Every other Galaxy pick is unchanged, so it still beats tt as measured (hrv_glx 263925 is Galaxy only). The one
+  Galaxy move, q27_gateup_p4k prep, is priced 1306 us against tt's measured best of 1876 us. The QB2 moves are not
+  measured.
+- One thread, non-il median / p90 / max: 14.8 / 79 / 246 ms (psf) -> 10.3 / 30 / 135 ms (9.9 / 31 / 133 in a second run).
+- Per 2D estimate: 46 us (simulate with its rho loop and clock solve) -> about 7 us.
+- What remains is the branch and bound's bounds: the 2D lower_bound (now about 0.7 us a call, 1.4M calls over the
+  suite), grid_lb and out_write_loads' memo lookups, about 40 % of the suite. The 1D door_kresp is about 10 %.
+- In1Pre is now memoised per thread in the lower bound. It was rebuilt on every call; the values are identical
+  (310/310 bit-identical).
+
+Next: the bounds from a per-grid prep, as blk_pre does for the estimate. The device A/B of IN0_PFWAIT is still to run;
+if the kernel fix is not taken, the closed form must model the skip orbit.
 
 ## 3. Rejected or removed: do not retry
 

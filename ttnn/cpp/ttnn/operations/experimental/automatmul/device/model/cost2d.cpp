@@ -69,7 +69,10 @@ double MC_PKT_CYC() { return double(noc::flits(16384)) + noc::PKT_GAP; }
 constexpr double MC_PKT_DEST = noc::ACK;
 constexpr double PKT_CYC = noc::SMALL_PKT;
 constexpr double LINK_B_CLK = noc::LINK_B;
-double C_ISS0_PG() { return noc::c_iss("in0_amm"); }
+double C_ISS0_PG() {
+    static const double v = noc::c_iss("in0_amm");  // (a constant table entry: read once)
+    return v;
+}
 }  // namespace C
 
 constexpr bool JUMP = true;
@@ -623,6 +626,36 @@ struct In1Pre {
     }
 };
 
+// P6: In1Pre per thread on its arguments and the CMO hook (a configuration's bound re-derived it on every call; the
+// strip shape and the door requests depend on neither the clock nor the K block's sender): the same object, so the
+// same values
+const In1Pre& in1_pre_memo(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
+                           bool il, bool trb, int64_t Kt, uint32_t l1b, uint32_t shr, uint32_t shc, uint32_t perm) {
+    using Key = std::array<int64_t, 15>;
+    struct H {
+        size_t operator()(const Key& k) const {
+            uint64_t h = 1469598103934665603ull;
+            for (int64_t v : k) {
+                h = (h ^ uint64_t(v)) * 1099511628211ull;
+            }
+            return size_t(h ^ (h >> 29));
+        }
+    };
+    thread_local std::unordered_map<Key, std::unique_ptr<In1Pre>, H> memo;
+    const Key k{pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, int64_t(il) | (int64_t(trb) << 1) | (int64_t(cmo_enabled()) << 2),
+                Kt, l1b, shr, shc, perm, 0, 0};
+    auto& e = memo[k];
+    if (!e) {
+        if (memo.size() > 65536) {
+            memo.clear();
+            return *memo.emplace(k, std::make_unique<In1Pre>(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, il, trb, Kt, l1b,
+                                                             shr, shc, perm)).first->second;
+        }
+        e = std::make_unique<In1Pre>(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, il, trb, Kt, l1b, shr, shc, perm);
+    }
+    return *e;
+}
+
 double in1_req_us(double f, double in0_gbps, double atb) {  // IN1_CH_SHARE
     const double u0 = std::min(1.0, in0_gbps / (8 * C::CH_PG_GBPS));
     return C::C_REQ1_ALONE / (f * 1e3) + u0 * atb / (C::CH_PG_GBPS * 1e3) / 2;  // half an activation page queued
@@ -722,9 +755,25 @@ struct Blk {
     double mc0, fl0, h0, cyc, t_blk, rl_cyc, reload, tiles, osc, w, out_door, iss0pg, res, p_;
 };
 
-Blk blk_consts(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const std::string& fid, const Cfg& cfg, const Io& io,
-               double f, const std::string& dtype_in, double rho) {
-    Blk b;
+// P6: blk_consts split into its AICLK-independent part (BlkPre: the shapes, the cycle counts, the in1 strip shape and
+// door requests; built once per configuration) and its evaluation at (f, rho) (blk_at: a few divisions). The same
+// operations in the same order as before: the same values.
+struct BlkPre {
+    Blk b;  // the f- and rho-independent fields
+    Io io;
+    double bal = 0, cap = 0, B0 = 0, mc0c = 0, mccol0 = 0, fl0c = 0, mc1c = 0, mccol1 = 0, fl1c = 0, npk1 = 0;
+    double tb_c = 0, blk_cyc = 0, wc = 0, odc = 0, resc = 0, pgc = 0;
+    int64_t ovb = 0, ovr = 0;
+    bool resp = false;
+    std::optional<In1Pre> in1;
+    In1Shape shp{};
+};
+
+BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const std::string& fid, const Cfg& cfg,
+               const Io& io, const std::string& dtype_in) {
+    BlkPre p;
+    Blk& b = p.b;
+    p.io = io;
     const int64_t Mt = Mt_, Kt = Kt_, Nt = Nt_;
     b.Mt = Mt;
     b.Kt = Kt;
@@ -764,8 +813,6 @@ Blk blk_consts(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     b.dout = dout;
     const std::string dtype = dtype_in.empty() ? tb_name(w_tb) : dtype_in;
     b.dtype = dtype;
-    const double fk = f * 1e3;
-    b.fk = fk;
     const bool tr = cfg.tr;
     b.tr = tr;
     const int64_t nt0 = cfg.nt0, Nt_full = cfg.Nt_full ? cfg.Nt_full : Nt;
@@ -774,124 +821,145 @@ Blk blk_consts(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     b.n0 = n0;
     const double atb = cfg.atbv();  // activation bytes per page (NAT: the input's dtype)
     b.atb = atb;
-    const double B0 = double(n0) * atb;
-    int64_t n0s = 1;
-    double agg = 0, r0, L0;
+    p.B0 = double(n0) * atb;
     if (din) {
-        const double bal = in0_bank_balance(Mt, Kt, ibw, nb);
-        agg = std::min(in0_cap_bclk(nby, tr) * f, 8 * C::CH_PG_GBPS) * bal;
-        const double conc = 1.0 + double(n0s * nby - 1) * std::min(1.0, rho);
-        r0 = std::min(C::LINK_B_CLK * f, agg / conc);
-        L0 = C::L_PAGE_DRAM;
+        p.bal = in0_bank_balance(Mt, Kt, ibw, nb);
+        p.cap = in0_cap_bclk(nby, tr);
+        b.L0 = C::L_PAGE_DRAM;
     } else {
-        r0 = atb * f / C::C_PG_L1;  // one request per page: issue-bound, the page's bytes per C_PG_L1 cycles
-        r0 = in0_shard_cap(r0, io, pcm, ibw, nby, f);
-        L0 = C::L_PAGE_L1;
+        b.L0 = C::L_PAGE_L1;
     }
-    b.L0 = L0;
-    const double tpg0 = atb / (r0 * 1e3);
-    double tpg_first = tpg0;
-    b.tpg0 = tpg0;
-    b.tpg_ = tpg0;
-    if (din) {  // IN0_FIRST_ALL
-        tpg_first = atb / (std::min(C::LINK_B_CLK * f, agg / double(n0s * nby)) * 1e3);
-    }
-    b.tpg_first = tpg_first;
-    const double B1 = double(ibw * pcn * w_tb);
     double x2s = 0.0;  // (MC_2S_OV: replaced by rx_s)
     const double rx_s = (nby > 1 && nbx > 1) ? C::MC_RX_S : 0.0;
-    const double he = std::max(double(nbx - 1), C::H_EAST);
-    (void)he;
-    std::vector<double> h0{C::H_WRONG};
+    double h0 = C::H_WRONG;
     if (tr) {
-        n0s = 1;
-        h0 = {double(std::max<int64_t>(1, nbx - 1))};
+        h0 = double(std::max<int64_t>(1, nbx - 1));
     }
-    b.n0s = n0s;
-    b.h0 = h0[0];
-    std::vector<double> mc0v, fl0v;
-    for (double h : h0) {
-        mc0v.push_back(mcast_us(B0, nbx - 1, h, f, x2s));
-        fl0v.push_back(nbx > 1 ? flag_us(tr ? h0[0] : C::H_WRONG, f) : 0.0);
-    }
+    b.n0s = 1;
+    b.h0 = h0;
+    p.mc0c = mcast_us(p.B0, nbx - 1, h0, 1e-3, x2s);  // (cycles: at f = 1e-3, f * 1e3 = 1)
+    p.fl0c = nbx > 1 ? flag_us(tr ? h0 : C::H_WRONG, 1e-3) : 0.0;
     b.rx_s0 = tr ? 0.0 : rx_s;
     b.rx_s1 = tr ? rx_s : 0.0;
-    if (tr && nby > 1 && nbx > 1) {  // MC_COL_X
-        for (auto& m : mc0v) {
-            m = m + B0 / 16384 * C::MC_COL_RX / fk;
-        }
-    }
-    b.mc0 = mc0v[0];
-    b.fl0 = fl0v[0];
+    p.mccol0 = (tr && nby > 1 && nbx > 1) ? p.B0 / 16384 * C::MC_COL_RX : -1.0;  // MC_COL_X
     // ---- in1
-    double in0_gbps = 0.0;
-    if (din) {
-        const double tb_ = (double(pcm * pcn * ibw) * cfg_pair_cycles(dtype, cfg, fid, w_tb, ibw) + c_blk(sh * sw, nb)) / fk;
-        in0_gbps = std::min(agg, double(n0s * nby) * B0 / (tb_ * 1e3));
+    const double B1 = double(ibw * pcn * w_tb);
+    p.tb_c = double(pcm * pcn * ibw) * cfg_pair_cycles(dtype, cfg, fid, w_tb, ibw) + c_blk(sh * sw, nb);
+    p.in1.emplace(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, cfg.il, cfg.trb, Kt, cfg.l1b, cfg.l1shr, cfg.l1shc, cfg.out_perm);
+    if (!p.in1->generic) {
+        p.shp = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, cfg.il, cfg.trb, Kt, cfg.l1b, 1.0, cfg.l1shr, cfg.l1shc,
+                          cfg.out_perm);
     }
-    const double req1 = in1_req_us(f, in0_gbps, atb);
-    b.rd1 = in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, req1, tr, cfg.il, cfg.trb, Kt, cfg.l1b, cfg.l1shr,
-                         cfg.l1shc, cfg.out_perm);
-    const auto shp = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, cfg.il, cfg.trb, Kt, cfg.l1b, f, cfg.l1shr, cfg.l1shc,
-                               cfg.out_perm);
-    // PF4 (N16-1): one reader's own floor for a block (its column link, its request issue)
-    b.rd1_own = std::max(double(shp.link) / (C::LINK_B_CLK * f * 1e3), double(shp.nreq_max) * req1);
-    const int64_t nreq1 = shp.nreq_max;
-    b.q1 = std::min(1.0, C::Q_RD / double(std::max<int64_t>(1, nreq1)));
     b.L1 = C::L_RD_IN1;
-    b.iss1 = (C::C_ISS1_BLK + double(nreq1) * C::C_ISS1_REQ) / fk;
-    double mc1, fl1;
     if (tr) {
-        mc1 = mcast_us(B1, nby - 1, C::H_WRONG, f);
-        fl1 = nby > 1 ? flag_us(C::H_WRONG, f) : 0.0;
+        p.mc1c = mcast_us(B1, nby - 1, C::H_WRONG, 1e-3);
+        p.fl1c = nby > 1 ? flag_us(C::H_WRONG, 1e-3) : 0.0;
     } else {  // MC_COL
-        mc1 = mcast_col_us(B1, nby - 1, f);
-        fl1 = 0.0;
+        p.mc1c = mcast_col_us(B1, nby - 1, 1e-3);
+        p.fl1c = 0.0;
     }
-    b.sem = C::PKT_CYC / fk;
-    const double npk1 = B1 / 16384;
-    double resp1 = 0.0, ovP = 0.0;
+    p.npk1 = B1 / 16384;
+    p.mccol1 = -1.0;
     if (nby > 1 && !tr) {  // MC_COL_X
         if (nbx > 1) {
-            mc1 += npk1 * C::MC_COL_RX / fk;
+            p.mccol1 = p.npk1 * C::MC_COL_RX;
         }
         if (nslot1 > 2) {  // PF4: the worst column's next-block responses on its multicast links
             const auto [ovb, ovr] = resp_overlap(pcn, nbx, nby, nt0, Nt, Nt_full, ibw, w_tb, cfg.il, cfg.out_perm);
-            const double ovL = double(ovb) / C::LINK_B_CLK / fk;
-            ovP = npk1 * double(ovr) / C::LINK_B_CLK / fk;
-            resp1 = ovL;
+            p.ovb = ovb;
+            p.ovr = ovr;
+            p.resp = true;
         }
     }
-    b.mc1 = mc1;
-    b.fl1 = fl1;
-    b.resp1 = resp1;
-    b.ovP = ovP;
     // ---- compute
     const double cyc = cfg_pair_cycles(dtype, cfg, fid, w_tb, ibw);
     b.cyc = cyc;
-    const double blk_cyc = double(pcm * pcn * ibw) * cyc + c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0) +
-                           (cfg.tra ? tra_pass_cycles(double(pcm * ibw)) : 0.0);  // NAT-4: transpose_a
-    b.t_blk = blk_cyc / fk;
+    p.blk_cyc = double(pcm * pcn * ibw) * cyc + c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0) +
+                (cfg.tra ? tra_pass_cycles(double(pcm * ibw)) : 0.0);  // NAT-4: transpose_a
     b.nsub = n_subblocks(cfg);
     b.rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn, cfg.dst16) : 0.0;
-    b.reload = b.rl_cyc / fk;
     b.nbt = nob * nb;
     b.tiles = double(sh * sw);
     b.osc = cfg.osc();
-    b.w = writer_subblock_cycles(dout ? "dram" : "l1", b.tiles * b.osc, cores, nbx, nby, tr) / fk;
-    // ISR-7: a DRAM output on its routes (cfg out_px): the writer's own issue (+ the ack round trip of tt-metal's
-    // barrier per subblock), the doors / links paced (out_door) from the first packed subblock
-    b.out_door = 0.0;
+    p.wc = writer_subblock_cycles(dout ? "dram" : "l1", b.tiles * b.osc, cores, nbx, nby, tr);
+    p.odc = -1.0;
     if (dout && nob == 1 && C::out_links() && !cfg.out_px.empty()) {
-        b.w = (C::C_WPG * b.tiles * b.osc + (cfg.out_perm ? 0.0 : C::RTT_W_DRAM_CYC)) / fk;
-        b.out_door = out_write_cycles(uint32_t(Mt), uint32_t(Nt), uint32_t(pcm), uint32_t(pcn), tr, cfg.nt0,
-                                      cfg.Nt_full ? cfg.Nt_full : uint32_t(Nt), cfg.out_perm, cfg.out_px) *
-                     b.osc / fk;
+        p.wc = C::C_WPG * b.tiles * b.osc + (cfg.out_perm ? 0.0 : C::RTT_W_DRAM_CYC);
+        p.odc = out_write_cycles(uint32_t(Mt), uint32_t(Nt), uint32_t(pcm), uint32_t(pcn), tr, cfg.nt0,
+                                 cfg.Nt_full ? cfg.Nt_full : uint32_t(Nt), cfg.out_perm, cfg.out_px) *
+                b.osc;
     }
     b.iss0pg = C::C_ISS0_PG();
-    b.res = nbx > 1 ? std::min(b.mc0, (C::MC_PR_CYC() + C::MC_PR_HOP * b.h0) / fk) : 0.0;
-    b.p_ = double(noc::flits(atb)) / fk;  // MC_RESP_PG: the page's flits on the row links
+    p.resc = C::MC_PR_CYC() + C::MC_PR_HOP * b.h0;
+    p.pgc = double(noc::flits(atb));
+    return p;
+}
+
+Blk blk_at(const BlkPre& p, double f, double rho) {
+    Blk b = p.b;
+    const double fk = f * 1e3;
+    b.fk = fk;
+    const int64_t nby = b.nby, n0s = b.n0s;
+    const double atb = b.atb, B0 = p.B0;
+    double agg = 0, r0;
+    if (b.din) {
+        agg = std::min(p.cap * f, 8 * C::CH_PG_GBPS) * p.bal;
+        const double conc = 1.0 + double(n0s * nby - 1) * std::min(1.0, rho);
+        r0 = std::min(C::LINK_B_CLK * f, agg / conc);
+    } else {
+        r0 = atb * f / C::C_PG_L1;  // one request per page: issue-bound, the page's bytes per C_PG_L1 cycles
+        r0 = in0_shard_cap(r0, p.io, b.pcm, b.ibw, nby, f);
+    }
+    const double tpg0 = atb / (r0 * 1e3);
+    b.tpg0 = tpg0;
+    b.tpg_ = tpg0;
+    b.tpg_first = b.din ? atb / (std::min(C::LINK_B_CLK * f, agg / double(n0s * nby)) * 1e3) : tpg0;  // IN0_FIRST_ALL
+    b.mc0 = p.mc0c / fk;
+    b.fl0 = p.fl0c / fk;
+    if (p.mccol0 >= 0) {
+        b.mc0 = b.mc0 + p.mccol0 / fk;
+    }
+    // ---- in1
+    double in0_gbps = 0.0;
+    if (b.din) {
+        const double tb_ = p.tb_c / fk;
+        in0_gbps = std::min(agg, double(n0s * nby) * B0 / (tb_ * 1e3));
+    }
+    const double req1 = in1_req_us(f, in0_gbps, atb);
+    const In1Pre& q = *p.in1;
+    b.rd1 = q.eval(f, req1, b.tr);
+    const In1Shape shp = q.generic ? in1_shape(q.pcn, q.nbx, q.nt0, q.Nt, q.Nt_full, q.ibw, q.w_tb, q.il, q.trb, q.Kt,
+                                               q.l1b, f, q.shr, q.shc, q.perm)
+                                   : p.shp;
+    b.rd1_own = std::max(double(shp.link) / (C::LINK_B_CLK * f * 1e3), double(shp.nreq_max) * req1);
+    const int64_t nreq1 = shp.nreq_max;
+    b.q1 = std::min(1.0, C::Q_RD / double(std::max<int64_t>(1, nreq1)));
+    b.iss1 = (C::C_ISS1_BLK + double(nreq1) * C::C_ISS1_REQ) / fk;
+    b.sem = C::PKT_CYC / fk;
+    double mc1 = p.mc1c / fk;
+    if (p.mccol1 >= 0) {
+        mc1 += p.mccol1 / fk;
+    }
+    b.mc1 = mc1;
+    b.fl1 = p.fl1c / fk;
+    b.resp1 = 0.0;
+    b.ovP = 0.0;
+    if (p.resp) {
+        b.resp1 = double(p.ovb) / C::LINK_B_CLK / fk;
+        b.ovP = p.npk1 * double(p.ovr) / C::LINK_B_CLK / fk;
+    }
+    b.t_blk = p.blk_cyc / fk;
+    b.reload = b.rl_cyc / fk;
+    b.w = p.wc / fk;
+    b.out_door = p.odc >= 0 ? p.odc / fk : 0.0;
+    b.res = b.nbx > 1 ? std::min(b.mc0, p.resc / fk) : 0.0;
+    b.p_ = p.pgc / fk;
     return b;
+}
+
+Blk blk_consts(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const std::string& fid, const Cfg& cfg, const Io& io,
+               double f, const std::string& dtype_in, double rho) {
+    return blk_at(blk_pre(Mt_, Kt_, Nt_, w_tb, fid, cfg, io, dtype_in), f, rho);
 }
 
 #if AMM_2D_SCHED  // PSF step 5 in progress: the closed form, built by the check harness only
@@ -2183,9 +2251,349 @@ std::pair<double, Terms> sched(
 }  // namespace
 #endif  // AMM_2D_SCHED
 
+namespace {
+// P6 (DESIGN.md 2.37): the 2D block pipeline's price as a handful of closed formulas, no stepping. The program is a
+// set of loops that run once per K block: the in0 sender (its reads, its multicast), the in1 sender (its reads, its
+// multicast), compute, and the CB slots that tie each sender to compute. Each loop's cycle mean is an explicit sum of
+// the per-block terms (blk_consts); the steady period lam is the largest. The few terms that depend on the period
+// itself (PF4's next-block responses m, the RX_S cross terms) are non-increasing in it, so lam = Lam(lam) has one root
+// (regula falsi on a scalar). The in0 prefetch is the fixed kernel's (IN0_PFWAIT): the next block's reads go out as
+// soon as the sender's own slot frees, so the own-slot loop is a plain cycle (no skip orbit).
+// T = each chain's first block + its middle blocks at its period + its last interval (max-plus over the chains), the
+// last block's compute and the writer's tail.
+struct SimpleOut {
+    double span, lam, fill, rho, busy0, c_last, exp0, exp1;  // exp0 / exp1: compute's waits on the in0 / in1 chains
+    int bind;  // the binding loop (0: compute)
+};
+SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
+    const double fk = b.fk;
+    const double n = double(b.n0), tp = b.tpg_, tpf = b.tpg_first, L0 = b.L0;
+    const double c0 = b.din ? C::C_ISS0_BLK / fk : 0.0;
+    const double ciss = C::C_ISS0_BLK / fk, ipg = b.iss0pg / fk;
+    const double loop0 = C::C_LOOP0 / fk, pkt = C::PKT_CYC / fk;
+    const bool pf = b.nslot0 > 2 && b.nbt > 1;  // the in0 prefetch (always, with the fixed kernel)
+    const double npre = (pf && b.din && 0 < C::IN0_PFCAP && C::IN0_PFCAP < n && n > C::IN0_PFMIN) ? double(C::IN0_PFCAP)
+                                                                                                      : n;
+    const double nrest = pf ? n - npre : 0.0;
+    const double Q = C::Q_RD;
+    // the in0 multicast slowed by n_p pages landing on the row links during it (MC_RESP_PG)
+    auto mc_pend = [&](double pend) {
+        double d = b.mc0;
+        if (pend > 0) {
+            double dd = d - b.res;
+            dd = pend * b.tpg0 <= dd + b.p_ * pend ? dd + b.p_ * pend : dd / (1.0 - std::min(0.9, b.p_ / b.tpg0));
+            d = b.res + dd;
+        }
+        return d;
+    };
+    // with the prefetch the multicast starts when the issue of the next block's reads returns (all issued, or only Q
+    // left to land); the next block's pages landing after it (past its first packet, res) share the row links
+    const double done1 = std::max(c0 + L0 + npre * tp, c0 + npre * ipg + L0);  // from the issue's start
+    const double t_end1 = std::max(ciss + npre * ipg, done1 - std::min(npre, Q) * tp);
+    const double d_pf = pf ? mc_pend(std::max(0.0, std::min(npre, (done1 - t_end1 - b.res) / b.tpg0))) : b.mc0;
+    const bool ra = b.nslot1 > 2 && b.nbt > 1;
+    const double tb = b.t_blk, nslot0 = double(b.nslot0), nslot1 = double(b.nslot1);
+    const double lp1 = b.tr ? loop0 : 0.0;
+    // the loops' cycle means at a trial period lam (each a sum of per-block terms; a slot loop's over its nslot
+    // blocks). last: the last block's interval, whose sender iterations issue no next block (no prefetch, no early in1
+    // read, so neither their issue nor the terms they bring)
+    int bind = 0;  // the binding loop (0: compute; else the up() id)
+    std::array<double, 5> cls{};  // the last Lam's maxima per chain
+    double x_dz = 0, x_w1 = 0, x_m = 0;  // the last Lam's in0 multicast, in1 window and PF4 term
+    auto Lam = [&](double lam, bool last) {
+        const bool pf_ = pf && !last, ra_ = ra && !last;
+        const double dpf = pf_ ? d_pf : b.mc0;
+        // PF4: the next block's in1 responses on the column's multicast links, spread over the period
+        double m = 0.0;
+        if (b.resp1 && ra_) {
+            m = std::min({lam > 1.25 * b.resp1 ? b.resp1 * b.mc1 / (lam - b.resp1) : b.resp1, b.resp1, b.ovP});
+        }
+        // RX_S: each multicast slowed by the other one in flight on the same routers, its window over the period
+        const double d0a = dpf + (b.rx_s0 ? b.rx_s0 * std::min(1.0, b.mc1 / lam) * b.mc0 : 0.0);
+        const double w1 = b.mc1 + (b.rx_s1 ? b.rx_s1 * std::min(1.0, d0a / lam) * b.mc1 : 0.0);
+        const double dz = dpf + (b.rx_s0 ? b.rx_s0 * std::min(1.0, w1 / lam) * b.mc0 : 0.0);
+        const double D1 = m + w1;
+        x_dz = dz;
+        x_w1 = w1;
+        x_m = m;
+        double L = tb;
+        int at = 0;
+        cls = {last ? 0.0 : tb, 0.0, 0.0, 0.0, 0.0};
+        // each loop by its chain: 0 compute (and the writer between output blocks), 1 the in0 sender's own, 2 the in1
+        // sender's own, 3 / 4 the in0 / in1 slot loops (through compute, nslot0 / nslot1 blocks long)
+        auto up = [&](double v, int id) {
+            const int c = (id == 6 || id == 9) ? 3 : (id == 14 || id == 16 || id == 17) ? 4
+                          : (id >= 1 && id <= 7) ? 1 : (id >= 10 && id <= 15) ? 2 : 0;
+            cls[c] = std::max(cls[c], v);
+            if (v > L) {
+                L = v;
+                at = id;
+            }
+        };
+        // ---- in0 sender
+        up(n * tp, 1);  // the read stream (the rows' DRAM share or the shard's port)
+        if (pf_) {
+            const double iss_all = (ciss + npre * ipg) + (nrest > 0 ? ciss + nrest * ipg : 0.0);
+            up(iss_all + dz + loop0, 2);                                 // the RISC: issue the next block, multicast
+            up((n - std::min(npre, Q)) * tp + dz + loop0 + c0 + L0, 3);  // the issue paced by the request queue
+            up(0.5 * (dz + loop0 + c0 + L0 + n * tp), 4);                // block k's barrier to block k + 2's read
+            if (nrest > 0) {  // the rest of the next block goes out after the flag: one read latency per block
+                up(dz + pkt + c0 + L0 + nrest * tp, 5);
+            }
+        } else if (pf) {  // the last block: its multicast only
+            up(dz + loop0, 2);
+        } else {  // no prefetch: read, then multicast
+            up(std::max((ciss + n * ipg), c0 + L0 + n * tp) + dz + loop0, 7);
+        }
+        // own slot (pf: IN0_PFWAIT, the next block's read as soon as compute frees it), multicast, the sender's own
+        // compute (it pushes the block when its flag leaves: no flag latency)
+        up((tb + std::max(c0 + L0 + n * tp, ciss + n * ipg) + dz) / nslot0, 6);
+        up((tb + b.sem + dz + b.fl0) / nslot0, 9);  // the receivers' slots
+        // ---- in1 sender
+        if (ra) {
+            up(b.rd1, 10);
+            if (ra_) {
+                up(b.iss1 + D1 + lp1, 11);
+                up(D1 + lp1 + b.L1 + b.rd1_own - b.q1 * b.rd1, 12);
+                up(0.5 * (D1 + lp1 + b.L1 + b.rd1_own), 13);
+            } else {
+                up(D1 + lp1, 11);
+            }
+            up((tb + b.L1 + b.rd1_own + D1 + b.fl1) / nslot1, 14);
+        } else {
+            up(std::max(b.iss1, b.L1 + b.rd1) + D1 + lp1, 15);
+            up((tb + b.L1 + b.rd1 + D1 + b.fl1) / nslot1, 16);
+        }
+        up((tb + b.sem + D1 + b.fl1) / nslot1, 17);
+        // ---- compute with the reload once per output block; the writer of an output block before the next one's
+        // last K block (nob > 1)
+        if (b.nbt > 1 && !last) {
+            up(tb + b.reload * double(b.nob - 1) / double(b.nbt - 1), 18);
+        }
+        if (b.nob > 1) {
+            const double per_sub = (tb + b.reload) / double(b.nsub);
+            up((per_sub + double(b.nsub) * b.w - tb) / double(b.nb), 19);
+        }
+        bind = at;
+        return L;
+    };
+    // lam = Lam(lam): Lam is non-increasing in lam, so g(lam) = Lam(lam) - lam falls strictly and has one root, in
+    // [Lam(inf), Lam(Lam(inf))]; regula falsi (Illinois) on that bracket
+    auto root = [&](bool last) {
+        double lo = Lam(1e30, last);
+        double hi = Lam(lo, last);
+        if (!(hi > lo * (1 + 1e-12))) {
+            return lo;
+        }
+        double glo = hi - lo, ghi = Lam(hi, last) - hi;  // glo > 0 >= ghi
+        int side = 0;
+        for (int i = 0; i < 40 && hi - lo > 1e-9 * hi; ++i) {
+            const double x = (lo * ghi - hi * glo) / (ghi - glo);
+            const double gx = Lam(x, last) - x;
+            if (gx > 0) {
+                lo = x;
+                glo = gx;
+                if (side == -1) {
+                    ghi *= 0.5;
+                }
+                side = -1;
+            } else {
+                hi = x;
+                ghi = gx;
+                if (gx == 0) {
+                    break;
+                }
+                if (side == 1) {
+                    glo *= 0.5;
+                }
+                side = 1;
+            }
+        }
+        return hi;
+    };
+    double lam = tb;
+    std::array<double, 5> cl{tb, 0.0, 0.0, 0.0, 0.0}, cl_last{tb, 0.0, 0.0, 0.0, 0.0};
+    if (b.nbt > 1) {
+        lam = root(false);
+        Lam(lam, true);
+        cl_last = cls;
+        Lam(lam, false);
+        cl = cls;
+        // the senders' last intervals: their last iteration issues no next block. in0 (prefetch): block n - 1's
+        // multicast starts after block n - 2's multicast and loop, or when its reads (issued at iteration n - 2's
+        // start, iss_pre before block n - 2's multicast; the rest after that multicast's flag) have landed; a
+        // stream-bound sender lands them back to back. Its multicast has no next block's pages to share the links.
+        const double dz = x_dz, w1 = x_w1, m = x_m;
+        if (pf) {
+            const double d_last = b.mc0 + (dz - d_pf);  // (the RX_S term as in the middle)
+            double mg;
+            if (n * tp >= cl[1] * (1.0 - 1e-12)) {
+                mg = n * tp;
+            } else {
+                const double land = nrest > 0 ? std::max(c0 + L0 + npre * tp - t_end1, dz + pkt + c0 + L0) + nrest * tp
+                                              : c0 + L0 + n * tp - t_end1;
+                mg = std::max(dz + loop0 + (nrest > 0 ? ciss + nrest * ipg : 0.0), land);
+            }
+            cl_last[1] = mg + d_last - dz;
+        } else {
+            cl_last[1] = cl[1];
+        }
+        // in1 (early read): block n - 1's read was issued at iteration n - 2's start; no PF4 term on its multicast
+        if (ra) {
+            cl_last[2] = b.rd1 >= cl[2] * (1.0 - 1e-12) ? b.rd1 - m : std::max(w1 + lp1, b.L1 + b.rd1_own - b.iss1 - m);
+        } else {
+            cl_last[2] = cl[2];
+        }
+    }
+    // ---- fill: block 0's critical path to compute (both senders from t = 0, nothing gated by a slot)
+    double A0;
+    {
+        const double done0 = std::max(c0 + L0 + n * tpf, c0 + n * ipg + L0);
+        double t = std::max(ciss + n * ipg, done0 - std::min(n, Q) * tpf);
+        double pend = 0.0;
+        if (pf) {
+            const double d1 = std::max(std::max(t + c0 + L0, done0) + npre * tp, t + c0 + npre * ipg + L0);
+            t = std::max(t + ciss + npre * ipg, d1 - std::min(npre, Q) * tp);
+            t = std::max(t, done0);
+            pend = std::max(0.0, std::min(npre, (d1 - t - b.res) / b.tpg0));
+        } else {
+            t = std::max(t, done0);
+        }
+        A0 = t + mc_pend(pend) + b.fl0;
+    }
+    double B0;
+    {
+        const double s1 = b.L1 + b.rd1;
+        double t = b.iss1;
+        if (ra) {
+            const double s2 = std::max(s1 + b.rd1, t + b.L1 + b.rd1_own);
+            t = std::max(t + b.iss1, s2 - b.q1 * b.rd1);
+        }
+        t = std::max(t, s1);
+        double m = 0.0;
+        if (b.resp1 && ra) {
+            const double T_ = b.iss1 + b.mc1 + loop0;
+            m = std::min({T_ > 1.25 * b.resp1 ? b.resp1 * b.mc1 / (T_ - b.resp1) : b.resp1, b.resp1, b.ovP});
+        }
+        B0 = t + m + b.mc1 + b.fl1;
+    }
+    const double fill = std::max(A0, B0);
+    const double nbt = double(b.nbt);
+    // compute ends: each chain delivers its first block (the fill for compute and the slot loops, A0 / B0 for the
+    // senders' own loops), then one block per its own period, the last one after its last interval (no next block
+    // issued); compute takes each block after the one before it (max-plus: the latest chain sets the end)
+    double c_last = fill + tb + b.reload;
+    if (nbt > 1) {
+        // (block n - 2's supply plus compute, or the last block's supply: whichever is later)
+        c_last = std::max({fill + (nbt - 2.0) * cl[0] + std::max(cl_last[0], tb),
+                           A0 + (nbt - 2.0) * cl[1] + std::max(cl_last[1], tb),
+                           B0 + (nbt - 2.0) * cl[2] + std::max(cl_last[2], tb)}) +
+                 tb + b.reload;
+        // a slot loop gates block k on block k - nslot: the first nslot blocks run at compute's pace, then the loop's
+        // cycle repeats every nslot blocks, so the last block is j0 = (n - 1) mod nslot blocks past the fill's first
+        // compute plus (n - 1 - j0) loop means
+        for (const auto& [mu, s] : {std::pair{cl[3], b.nslot0}, std::pair{cl[4], b.nslot1}}) {
+            const double j0 = double((b.nbt - 1) % std::max<int64_t>(1, s));
+            c_last = std::max(c_last, fill + (j0 + 1.0) * tb + (nbt - 1.0 - j0) * std::max(mu, tb) + b.reload);
+        }
+    }
+    // ---- the writer's tail over the last block's subblocks (closed form: maxima of lines in j, at j = 0 or nsub - 1)
+    const double last_start = c_last - tb - b.reload;
+    const double ns = double(b.nsub), per_sub = (tb + b.reload) / ns;
+    const double pa = b.tiles * act_cyc / fk + (cfg.bias ? bias_sub_cycles(b.tiles) / fk : 0.0);
+    auto avail = [&](double j) { return last_start + std::max((j + 1) * per_sub + pa, per_sub + (j + 1) * pa); };
+    double wr = last_start + ns * b.w;
+    wr = std::max(wr, avail(0) + ns * b.w);
+    wr = std::max(wr, avail(ns - 1) + b.w);
+    double span = std::max({wr, c_last, avail(ns - 1)});
+    if (b.out_door > 0.0) {
+        span = std::max(span, last_start + per_sub + b.tiles * act_cyc / fk + b.out_door);
+    }
+    // the in0 read duty (IN0_CONC): the rows' stream busy time over the stream's span
+    const double busy0 = n * std::max(tpf, ipg) + (nbt - 1.0) * n * std::max(tp, ipg);
+    const double rho = std::min(1.0, busy0 / std::max(1e-9, last_start - b.mc0 - b.fl0));
+    // compute's waits (reported): the middle blocks' period above t_blk, on the slower sender chain
+    const double wait = nbt > 1 ? (nbt - 2.0) * std::max(0.0, std::max(cl[1], cl[2]) - tb) : 0.0;  // (sender chains)
+    return {span, lam, fill, rho, busy0, c_last, cl[1] >= cl[2] ? wait : 0.0, cl[1] >= cl[2] ? 0.0 : wait, bind};
+}
+}  // namespace
+namespace {
+// P6: the price of one configuration at AICLK f: the closed form at the in0 read duty rho it implies (IN0_CONC:
+// rho = the duty the price gives, a few rounds of the closed form)
+std::pair<double, Terms> simple_at(const BlkPre& pre, uint32_t w_tb, const std::string& fid, const Cfg& cfg, double f,
+                                   double act_cyc) {
+    double rho = 1.0;
+    Blk b = blk_at(pre, f, rho);
+    SimpleOut o = simple_span(b, cfg, act_cyc);
+    if (b.din && b.nby > 1) {
+        for (int i = 0; i < 8 && std::abs(o.rho - rho) >= 0.01; ++i) {
+            rho = o.rho;
+            b = blk_at(pre, f, rho);
+            o = simple_span(b, cfg, act_cyc);
+        }
+    }
+    double busy = double(b.nob) * kernel_busy(b.dtype, fid, b.sh, b.sw, b.pcm, b.pcn, b.Kt, b.nb, b.cyc, b.rl_cyc, b.cores);
+    const double A_bytes = double(b.nobw * b.Mt * b.Kt) * b.atb, W_bytes = double(b.nobm * b.Kt * b.Nt * w_tb);
+    const double O_bytes = double(b.Mt * b.Nt * 2048) * b.osc;
+    const double dram_bytes = W_bytes + (b.din ? A_bytes : 0.0) + (b.dout ? O_bytes : 0.0);
+    const double noc_bytes = (b.nbx > 1 ? A_bytes : 0.0) + (b.nby > 1 ? W_bytes : 0.0) + (b.din ? 0.0 : A_bytes) +
+                             (b.dout ? 0.0 : O_bytes);
+    busy += C::DRAM_CYC_PER_B * dram_bytes + C::NOC_CYC_PER_B * noc_bytes;
+    Terms tm;
+    tm.f = f;
+    tm.cores = uint32_t(b.cores);
+    tm.nb = uint32_t(b.nb);
+    tm.nslot0 = uint32_t(b.nslot0);
+    tm.nslot1 = uint32_t(b.nslot1);
+    tm.rho = rho;
+    tm.fill = o.fill;
+    tm.period = o.lam;
+    tm.compute = double(b.nbt) * b.t_blk;
+    tm.nob = uint32_t(b.nob);
+    tm.exp_in0 = o.exp0;
+    tm.exp_in1 = o.exp1;
+    tm.out_tail = o.span - o.c_last;
+    tm.busy = busy;
+    return {o.span, tm};
+}
+}  // namespace
+
+namespace {
+// P6 debug hook 2D_SIM=1: the 2D estimate by the block simulation (simulate, its rho loop and solve_clock) instead of
+// the closed form (A / B only; read once per debug::set generation, per thread)
+bool sim_price() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = false;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("2D_SIM", "") == "1";
+        gen = g;
+    }
+    return on;
+}
+}  // namespace
+
 std::pair<double, Terms> estimate(
     uint32_t Mt, uint32_t Kt, uint32_t Nt, const std::string& dtype, const std::string& fid, const Cfg& cfg, Io io,
     uint32_t w_tb, double f_lo, double act_cyc, std::optional<double> f_at) {
+    if (!sim_price()) {  // P6 (DESIGN.md 2.37): the closed form
+        const auto [n_cfg, n_kg] = dispatch_rects_2d(Mt, Nt, cfg);
+        const double bin = dispatch::dispatch_cyc(n_cfg, n_kg, true);
+        const BlkPre pre = blk_pre(Mt, Kt, Nt, w_tb, fid, cfg, io, dtype);
+        auto run = [&](double f) {
+            auto [span, tm] = simple_at(pre, w_tb, fid, cfg, f, act_cyc);
+            return std::make_pair(std::max(period(span, tm.cores), bin / (f * 1e3)), tm);
+        };
+        if (f_at) {
+            auto r = run(*f_at);
+            r.second.disp = dispatch_terms_2d(Mt, Nt, cfg, *f_at);
+            return r;
+        }
+        // the AICLK fixed point f = clock(busy / T(f)) (busy does not depend on f), as the simulation's estimate
+        auto act = [&](double T, const Terms& tm, double) { return clk::clock(dtype, fid, tm.busy / (T * 1e3), cfg.dst16); };
+        auto r = clk::solve_clock<Terms>(run, act, C::F_MAX, 5e-4, 10, f_lo);
+        r.state.disp = dispatch_terms_2d(Mt, Nt, cfg, r.f);
+        return {r.T, r.state};
+    }
     const bool din = io.din;
     const int64_t nby = cdiv(Mt, int64_t(cfg.pcm) * std::max<uint32_t>(1, cfg.nob));
     double bal = 0;
@@ -2312,8 +2720,8 @@ std::pair<double, double> lower_bound_impl(
         out_cyc = double(nbt - 1) * blk_cyc + std::max(double(nsub) * w_cyc, (blk_cyc + rl_cyc) / double(nsub) + door);
     }
     const double iss0pg = C::C_ISS0_PG();
-    const In1Pre in1p(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, cfg.il, cfg.trb, Kt, cfg.l1b, cfg.l1shr, cfg.l1shc,
-                      cfg.out_perm);
+    const In1Pre& in1p = in1_pre_memo(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, cfg.il, cfg.trb, Kt, cfg.l1b, cfg.l1shr,
+                                      cfg.l1shc, cfg.out_perm);
     auto span_at = [&](double f) {
         const double fk = f * 1e3;
         double r0, agg = 0;
