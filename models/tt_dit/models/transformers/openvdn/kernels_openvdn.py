@@ -477,6 +477,7 @@ def readout_fused(
     skip: int = 0,
     q_batch: int = 1,
     w_batch: int = 1,
+    fast_silu: bool = False,
 ) -> ttnn.Tensor:
     """The readout from the raw q rows, one launch: per (frame, head) and 32-row block, the q features
     `bf16(l2_normalize(silu(q)))`, then `RMSNorm(q^ @ state^T) * w`, written token-major into `out` like `readout`.
@@ -486,7 +487,8 @@ def readout_fused(
     weight_rows: `[1, 1, 32, 128]` fp32 tiled, every row the norm weight. out: `[1, 1, R, h 128]` fp32.
     lofi_lo: the q^ x state-lo products at one fidelity phase (they are 2^-8 of the hi ones).
     skip: timing probes only, wrong results (bit mask: SiLU 1, norms 2, matmuls 4, state split SFPU 8).
-    q_batch, w_batch: units per read barrier and per write flush."""
+    q_batch, w_batch: units per read barrier and per write flush.
+    fast_silu: the stock fp32 SiLU math without its non-finite guards (the exp's argument clamped instead)."""
     device = q_rows.device()
     frames, heads = state.shape[0], state.shape[1]
     assert list(state.shape)[2:] == [128, 128] and state.dtype == ttnn.float32
@@ -548,7 +550,7 @@ def readout_fused(
             kernel_source=f"{KERNEL_DIR}/readout_fused_compute.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core_set,
-            compile_time_args=[int(lofi_lo), skip],
+            compile_time_args=[int(lofi_lo), skip, int(fast_silu)],
             runtime_args=compute_rt,
             config=config,
         ),
