@@ -11,7 +11,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string_view>
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <ttnn/operations/core/to_layout/to_layout_op.hpp>
 #include <ttnn/operations/data_movement/concat/concat.hpp>
 #include <ttnn/operations/data_movement/pad/pad.hpp>
