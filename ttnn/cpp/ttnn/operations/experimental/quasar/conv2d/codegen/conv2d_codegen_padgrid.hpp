@@ -6,18 +6,16 @@
 
 // Split PADGRID of the codegen conv2d: where a PadPlan's clusters and
 // its output's shards go on the grid (padgrid_slots, padgrid_cores, band_placement, holders_of,
-// padgrid_output_memory_config), the head-first wave and regime COL decisions, and the compaction's piece table
+// padgrid_output_memory_config), the head-first wave decision, and the compaction's piece table
 // (row_pieces). The program itself is Conv2dCodegenPadgridProgramFactory (conv2d_codegen_program_factory.hpp).
 
 #include <cstdint>
-#include <map>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/specification/compute_modes.hpp>
 
 #include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_placement.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_plan.hpp"
@@ -63,28 +61,5 @@ CoreValues head_wave_args(const Plan& plan, const CoreValues& values, bool has_b
 
 // Whether the plan's weight wave is the head-first one on the device (its N groups placed as padgrid_slots).
 bool padgrid_head_wave(const Plan& plan, tt::tt_metal::distributed::MeshDevice& device);
-
-// What regime COL reads of the call beside the plan: the compute configuration's fidelity and 32-bit accumulation,
-// whether there is a bias and whether the input is row-major.
-struct ColCall {
-    tt::tt_metal::MathFidelity fidelity = tt::tt_metal::MathFidelity::HiFi4;
-    bool fp32_dest_acc_en = false;
-    bool has_bias = false;
-    bool row_major = false;
-};
-
-// Whether the plan's clusters run regime COL (col_regime), given the head-first wave decision.
-bool col_regime(const Plan& plan, bool head, const ColCall& call);
-
-// The COL wave's two words a cluster (col_root, col_me), or nullopt where an N group is not a whole rectangle of two
-// clusters or more, or a coordinate does not fit its bits.
-struct ColWave {
-    std::map<CoreCoord, std::uint32_t> root, me;
-};
-std::optional<ColWave> col_wave_args(
-    const Plan& plan, tt::tt_metal::distributed::MeshDevice& device, const std::vector<CoreCoord>& cores);
-
-// Whether the program of a PadPlan call runs regime COL on the device: col_regime and a wave it can run.
-bool padgrid_col(const Plan& plan, tt::tt_metal::distributed::MeshDevice& device, const ColCall& call);
 
 }  // namespace ttnn::operations::experimental::quasar::conv2d_codegen

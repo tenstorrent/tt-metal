@@ -175,7 +175,6 @@ void bind_conv2d_route(nb::module_& mod) {
                         result["stair"] = plan.stair;
                         const auto regimes = cg::pad_regimes_of_call(call, plan);
                         result["head_wave"] = regimes.head_wave;
-                        result["col"] = regimes.col;
                     }
                     if (plan.kind == cg::PlanKind::Planes) {
                         const bool head = plan.planes_head();
@@ -260,7 +259,7 @@ void bind_conv2d_route(nb::module_& mod) {
                   has no plan.
                 - plan_refusal (str): why no plan fits; empty if one does. Only for a call on Quasar and in scope.
                 - the fields of that plan that decide its program, which depend on the design (for a "PadPlan" also
-                  its STAIR, head-first wave and COL choices).
+                  its STAIR and head-first wave choices).
         )doc");
 }
 
