@@ -436,7 +436,8 @@ def _stats_l1_order() -> int:
 
 def _stats_skip() -> int:
     """`OPENVDN_STATS_SKIP` (timing probes only, wrong results): 1 no matmuls, 2 no prep arithmetic, 4 the L1 reader
-    reads no features (pushes its buffers as they are), 8 no beta, 16 the writer writes no outputs."""
+    reads no features (pushes its buffers as they are), 8 no beta, 16 the writer writes no outputs, 32 no prep packs,
+    64 no emit work, 128 no partial-sum adds."""
     return int(os.environ.get("OPENVDN_STATS_SKIP", "0"))
 
 
@@ -573,7 +574,7 @@ def _frame_stats_program(
             kernel_source=f"{KERNEL_DIR}/frame_stats_compute.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=[chunk, int(row_mop), place[0], unit_chunks, int(_stats_sfpu_split()), _stats_skip() & 3],
+            compile_time_args=[chunk, int(row_mop), place[0], unit_chunks, int(_stats_sfpu_split()), _stats_skip() & 0xE3],
             runtime_args=compute_rt,
             config=_compute_config([24, 26, 27]),
         ),

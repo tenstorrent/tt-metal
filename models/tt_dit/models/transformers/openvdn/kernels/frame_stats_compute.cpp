@@ -95,8 +95,16 @@ constexpr uint32_t ACC_TILES = A_TILES + NT * NT;
 constexpr uint32_t a_index(uint32_t i, uint32_t j) { return j * (j + 1) / 2 + i; }
 constexpr uint32_t b_index(uint32_t i, uint32_t j) { return A_TILES + NT * j + i; }
 
-// Timing probes only (wrong results): 1 no matmuls, 2 no prep arithmetic (the prep packs whatever DST holds).
+// Timing probes only (wrong results): 1 no matmuls, 2 no prep arithmetic (the prep packs whatever DST holds), 32 no
+// prep packs, 64 no emit work (the out tiles pushed as they are), 128 no partial-sum adds.
 constexpr uint32_t SKIP = get_compile_time_arg_val(5);
+
+// Timing probe 32: the prep pushes its buffers without packing.
+ALWI void prep_pack(uint32_t d, uint32_t cb) {
+    if constexpr ((SKIP & 32) == 0) {
+        pack_tile(d, cb);
+    }
+}
 
 // SrcA = transpose(tile), SrcB = row 0 of beta^T broadcast; exact product (HiFi4).
 ALWI void prep_mul(uint32_t a, uint32_t b, uint32_t ta, uint32_t tb, uint32_t d) {
@@ -212,7 +220,7 @@ ALWI void prep_row(uint32_t s) {
     tile_regs_wait();
     cb_reserve_back(cb_hi, NT);
     for (uint32_t c = 0; c < NT; ++c) {
-        pack_tile(c, cb_hi);
+        prep_pack(c, cb_hi);
     }
     cb_push_back(cb_hi, NT);
     tile_regs_release();
@@ -225,7 +233,7 @@ ALWI void prep_row(uint32_t s) {
     tile_regs_wait();
     cb_reserve_back(cb_vb, NT);
     for (uint32_t c = 0; c < NT; ++c) {
-        pack_tile(c, cb_vb);
+        prep_pack(c, cb_vb);
     }
     cb_push_back(cb_vb, NT);
     tile_regs_release();
@@ -244,7 +252,7 @@ ALWI void prep_row(uint32_t s) {
     tile_regs_wait();
     cb_reserve_back(cb_lo, NT);
     for (uint32_t c = 0; c < NT; ++c) {
-        pack_tile(c, cb_lo);
+        prep_pack(c, cb_lo);
     }
     cb_push_back(cb_lo, NT);
     tile_regs_release();
@@ -312,6 +320,14 @@ ALWI void accumulate_chunk(uint32_t n, bool first, uint32_t acc) {
 ALWI void emit_unit() {
     DeviceZoneScopedN("STATS-EMIT");
     cb_wait_front(cb_acc, ACC_TILES);
+    if constexpr ((SKIP & 64) != 0) {
+        for (uint32_t t = 0; t < 2 * NT * NT; ++t) {
+            cb_reserve_back(cb_out, 1);
+            cb_push_back(cb_out, 1);
+        }
+        cb_pop_front(cb_acc, ACC_TILES);
+        return;
+    }
     pack_reconfig_data_format(cb_out);
     for (uint32_t i = 0; i < NT; ++i) {
         for (uint32_t j = 0; j < NT; ++j) {
@@ -359,6 +375,10 @@ ALWI void emit_unit() {
 ALWI void add_partials(uint32_t in) {
     DeviceZoneScopedN("STATS-REDUCE");
     cb_wait_front(in, ACC_TILES);
+    if constexpr ((SKIP & 128) != 0) {
+        cb_pop_front(in, ACC_TILES);
+        return;
+    }
     pack_reconfig_data_format(cb_acc);
     pack_reconfig_l1_acc(1);
     for (uint32_t t = 0; t < ACC_TILES; ++t) {
