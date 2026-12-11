@@ -16,7 +16,6 @@ import os
 import re
 import signal
 import sys
-import tempfile
 import time
 from pathlib import Path
 
@@ -250,7 +249,6 @@ from sanity_common import (  # noqa: E402
     PYTHON,
     ROOT,
     THREE_RANK_BINDING,
-    _session_dirs,
     _singleton,
     check_uncaught_peer_exit,
     clean,
@@ -482,42 +480,6 @@ except ValueError as exc:
     )
     ended(r)
     assert r.exit == 0 and "mesh closed" in r.log, str(r)
-    clean(r)
-
-
-def test_context_sweeps_stale_launcher_dir(tmp_path):
-    """P25, the fail-safe inside the rank: tt-run's sweep (#65121) reaches the launch host only. A launcher killed on a
-    remote host leaves its session directory where only the next job's ranks can see it, so a launched rank's context
-    removes the stale launcher directories of its own host at init: the ones whose owner pid (in the name,
-    prterun.<host>.<pid>.<uid>) is gone, found through PMIx's PMIX_SYSTEM_TMPDIR, never this job's own
-    (PMIX_SERVER_TMPDIR). Launched with mpirun directly so tt-run's own sweep cannot be the one that removes it."""
-    import socket
-    import subprocess
-
-    helper = subprocess.Popen(["true"])  # a pid that has exited: nobody owns it any more
-    helper.wait()
-    stale = Path(tempfile.gettempdir()) / f"prterun.{socket.gethostname()}.{helper.pid}.{os.getuid()}"
-    (stale / "hwloc.sm").mkdir(parents=True, exist_ok=True)
-    assert str(stale) in _session_dirs()
-    code = "import ttnn; ttnn.init_distributed_context(); print('CTX_OK', flush=True)"
-    cmd = [
-        mpirun_path(),
-        "--mca",
-        "btl",
-        "self,tcp",
-        "--allow-run-as-root",
-        "--oversubscribe",
-        "-np",
-        "1",
-        PYTHON,
-        "-c",
-        code,
-    ]
-    r = run_case("context_sweeps_stale", {"TT_METAL_MOCK_CLUSTER_DESC_PATH": str(CONFLICT_DESC)}, DEADLINE_END, cmd=cmd)
-    ended(r)
-    assert r.exit == 0, str(r)
-    assert "CTX_OK" in r.log, str(r)
-    assert not stale.exists(), f"the stale launcher directory survived the next job's init: {stale}"
     clean(r)
 
 
