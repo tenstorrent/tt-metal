@@ -1730,6 +1730,20 @@ double blk_fixed_cycles(const std::string& dtype, int64_t Mt, int64_t pcn, int64
 
 }  // namespace
 
+namespace {
+// P8 debug hook 1D_SIM=1: the 1D strip estimate by the block loop instead of the closed form (A / B only; read once per
+// debug::set generation, per thread)
+bool sim_1d() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = false;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("1D_SIM", "") == "1";
+        gen = g;
+    }
+    return on;
+}
+}  // namespace
+
 // ------------------------------------------------------------------------------------------------------- simulate
 std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_tb, const std::string& fid,
                                   const Cfg& cfg, Io io, double f, const std::string& dtype_in, const Segs& segs,
@@ -1899,7 +1913,241 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         const double e = r0_ + r_land + busy;
         return e > done ? e : done;
     };
-    for (int64_t k = 0; k < nb && !ilq; ++k) {
+    // P8 (DESIGN.md 2.39): the strip program's price as closed formulas, no block stepping. Its loops run once per K
+    // block: the in0 sender (read, multicast, flag), every core's strip read, compute, and the CB slots that tie the
+    // senders to compute. Each loop's cycle mean is an explicit sum of the per-block terms above; the steady period lam
+    // is the largest. Two terms depend on lam, both non-increasing in it (so lam = Lam(lam) has one root): the in0
+    // read's door wait (it waits behind a strip request when its last page lands inside a block's strip window: the
+    // windows' duty over the period) and, for a contended L1 weight, the in0 landing and multicast slowed during the
+    // in1 windows (the same duty). The sender's NIU takes the block's pages and the receivers' credit atomics (r_land +
+    // a_cred per block). The in0 prefetch is the fixed kernel's (as 2D, 2.37: the next block's reads go out as soon as
+    // the sender's own slot frees). T = each chain's first block (block 0's equations) + its middle blocks at its period
+    // + its last interval (max-plus over the chains), the last block's compute and the writer's tail.
+    const bool closed = !ilq && !sim_1d();
+    double C_last_c = 0.0;
+    if (closed) {
+        const bool pf = nslot0 > 2 && nb > 1, ra = nslot1 > 2 && nb > 1;
+        const double W1 = std::max({L1 + rd1c, rd1ch, iss1});  // a core's strip block, back to back
+        const double Wwin = std::max(L1 + rd1c, rd1ch);          // the block's strip window on the doors
+        const double ns0 = double(nslot0), ns1 = double(nslot1);
+        // the in0 read and multicast at a trial period
+        auto rd0_at = [&](double lam) {
+            double r = rd0;
+            if (l1_cont) {
+                const double d = std::min(1.0, W1 / lam);
+                r = rd0 / (1.0 - d + d * rd0_slow);
+            }
+            if (din && w_in0 != 0.0) {
+                r += w_in0 * std::min(1.0, Wwin / lam);
+            }
+            return r;
+        };
+        // the sender's NIU per block: the block's pages and the receivers' credit atomics. Back to back (the read
+        // stream) every block's credits land during some read: r_land + a_cred. One read after the sender's
+        // multicast: the credits for this block arrive fl0 + cred after the previous multicast ends (the receivers
+        // see the flag, return their credits), the read lands from L0 on: only their overlap delays it
+        const double busy1 = std::min(a_cred, std::max(0.0, fl0 + cred - std::max(fl0 + cred - a_cred, L0)));
+        auto mc_at = [&](double lam) {
+            if (!l1_cont) {
+                return mc0 * (pf ? C::MC_RESP_SLOW : 1.0);
+            }
+            const double d = std::min(1.0, W1 / lam);
+            return mc_fix + (mc0 - mc_fix) / (1.0 - d + d * mc_slow);
+        };
+        // the loops' cycle means at lam, by chain: 0 compute, 1 the in0 sender's own, 2 the strip read's own, 3 the
+        // slot loops (through compute)
+        std::array<double, 4> cl{};
+        std::vector<std::pair<double, double>> slots;  // (mean, blocks per cycle) of the slot loops
+        auto Lam = [&](double lam) {
+            const double r0 = rd0_at(lam), mz = mc_at(lam);
+            const double Rs = std::max(r0, r_land + a_cred), R0 = std::max(r0, r_land + busy1);
+            cl = {t_blk, 0.0, 0.0, 0.0};
+            slots.clear();
+            // ---- in0 sender
+            cl[1] = std::max(Rs, cred + mz + fl0);  // the read stream (the NIU); the receivers' credits after the flag
+            if (pf) {
+                cl[1] = std::max({cl[1], iss0 + mz, L0 + R0 - q_frac * rd0 + mz, 0.5 * (L0 + R0 + mz)});
+            } else {
+                cl[1] = std::max(cl[1], std::max(iss0, L0 + R0) + mz);
+            }
+            // the receivers' slots (their credits, the multicast, the flag); the sender's own slot (its read and
+            // multicast; with IN0_OWNSLOT its own compute does not wait for the flag)
+            slots.emplace_back((t_blk + cred + mz + fl0) / ns0, ns0);
+            slots.emplace_back((t_blk + L0 + R0 + mz + (own ? 0.0 : fl0)) / ns0, ns0);
+            // ---- strip read: the stream, its slot (read-ahead: the next block's issue before the push)
+            cl[2] = W1;
+            if (ra) {
+                slots.emplace_back((t_blk + W1 + iss1) / ns1, ns1);
+                slots.emplace_back((t_blk + iss1) / (ns1 - 1.0), ns1 - 1.0);
+            } else {
+                slots.emplace_back((t_blk + W1) / ns1, ns1);
+            }
+            double L = std::max({cl[0], cl[1], cl[2]});
+            for (const auto& [mu, n_] : slots) {
+                cl[3] = std::max(cl[3], mu);
+                L = std::max(L, mu);
+            }
+            return L;
+        };
+        double lam = t_blk;
+        if (nb > 1) {
+            const bool fixed = !(l1_cont || (din && w_in0 != 0.0));
+            double lo = Lam(1e30);
+            if (!fixed) {
+                double hi = Lam(lo);
+                if (hi > lo * (1 + 1e-12)) {
+                    double glo = hi - lo, ghi = Lam(hi) - hi;  // glo > 0 >= ghi
+                    int side = 0;
+                    for (int i = 0; i < 40 && hi - lo > 1e-9 * hi; ++i) {
+                        const double x = (lo * ghi - hi * glo) / (ghi - glo);
+                        const double gx = Lam(x) - x;
+                        if (gx > 0) {
+                            lo = x;
+                            glo = gx;
+                            if (side == -1) {
+                                ghi *= 0.5;
+                            }
+                            side = -1;
+                        } else {
+                            hi = x;
+                            ghi = gx;
+                            if (gx == 0) {
+                                break;
+                            }
+                            if (side == 1) {
+                                glo *= 0.5;
+                            }
+                            side = 1;
+                        }
+                    }
+                    lo = hi;
+                }
+            }
+            lam = lo;
+            Lam(lam);
+        }
+        const double r0 = rd0_at(lam), mz = mc_at(lam);
+        const double Rs = std::max(r0, r_land + a_cred), R0 = std::max(r0, r_land + busy1);
+        // ---- block 0 (fill): both senders from t = 0, nothing gated by a slot; its own windows
+        in1_upto(0);
+        win.emplace_back(0.0, Wwin);
+        crw.emplace_back(cred - a_cred, cred);
+        {
+            double t = 0.0;
+            const double done0 = in0_read(t, 0.0);
+            t = std::max(t + iss0, done0 - q_frac * rd0);
+            double slow = 1.0;
+            if (pf) {  // the prefetch of block 1
+                const double done1 = in0_read(t, done0);
+                t = std::max(t + iss0, done1 - q_frac * rd0);
+                slow = C::MC_RESP_SLOW;
+            }
+            t = std::max({t, done0, cred});
+            t = l1_cont ? land_end(t + mc_fix, mc0 - mc_fix, mc_slow, w1) : t + mc0 * slow;
+            A0 = t + fl0;
+        }
+        const double r1_0 = W1;
+        B0_ = (ra ? r1_0 + iss1 : r1_0);
+        const double fill = std::max(A0, B0_);
+        if (nb == 1) {
+            C_last_c = fill + t_blk + reload;
+        } else {
+            const double nbd = double(nb);
+            // the in0 chain's last interval: its last iteration issues no read (prefetched) and no prefetch
+            double last1 = cl[1];
+            if (pf) {
+                const bool stream = Rs >= cl[1] * (1.0 - 1e-12);
+                last1 = mz + std::max({0.0, fl0 + cred, stream ? Rs - mz : L0 + R0 - cl[1]});
+            }
+            // the strip chain: block j delivered at r1_0 + j W1, plus the next block's issue (read-ahead), plus the
+            // read-ahead steal while the reader is door-bound (j >= 1: it reads block j right after block j - 1, not
+            // after its slot frees). It is door-bound until its slot gates it: block j's read waits for C_end[j - ns1]
+            // once that is later than r1_{j-1}. Each chain's C_end[i] >= S_c(i) + t_blk is a line in i, so the first
+            // gated block j* is where the first of these lines crosses the reader's line r1_0 + (j - 1) W1
+            const int64_t ns1i = int64_t(nslot1);
+            int64_t jstar = nb;  // the first gated block (nb: door-bound through the last)
+            auto cross = [&](double a, double b) {  // the first j >= ns1 with a + b j < 0 (nb: none before nb)
+                const double j0 = double(ns1i);
+                if (a + b * j0 < 0.0) {
+                    return ns1i;
+                }
+                if (b >= 0.0) {
+                    return nb;
+                }
+                const double jj = std::floor(-a / b) + 1.0;
+                return jj >= nbd ? nb : std::max(ns1i, int64_t(jj));
+            };
+            if (steal != 0.0 && nb > ns1i) {
+                // the reader against its own deliveries (with the steal), against the in0 chain's and compute's
+                jstar = std::min(jstar, cross((ns1 - 1.0) * W1 - steal - (ra ? iss1 : 0.0) - t_blk, 0.0));
+                jstar = std::min(jstar, cross(r1_0 - W1 - A0 + ns1 * cl[1] - t_blk, W1 - cl[1]));
+                jstar = std::min(jstar, cross(r1_0 - W1 - fill + (ns1 - 1.0) * t_blk, W1 - t_blk));
+            }
+            auto S1 = [&](int64_t j) {
+                return r1_0 + double(j) * W1 + (j >= 1 && j < jstar ? steal : 0.0) + (ra && j < nb - 1 ? iss1 : 0.0);
+            };
+            auto S0 = [&](int64_t j) { return j < nb - 1 ? A0 + double(j) * cl[1] : A0 + (nbd - 2.0) * cl[1] + last1; };
+            // from compute's end of block j to the last block's end: d = nb - 1 - j steps, each compute (t_blk) or a
+            // slot loop's cycle (s blocks in s mu)
+            auto P = [&](int64_t d) {
+                double v = double(d) * t_blk;
+                for (const auto& [mu, sb] : slots) {
+                    const int64_t si = std::max<int64_t>(1, int64_t(sb));
+                    if (mu > t_blk) {
+                        v = std::max(v, double(d / si) * double(si) * mu + double(d % si) * t_blk);
+                    }
+                }
+                return v;
+            };
+            // C_end[nb - 1] = the latest path: a chain delivers block j, compute takes it, then compute steps or slot
+            // loops to the last block. S_c is linear in j between its breaks (0, 1, j*, nb - 1) and P a staircase of
+            // step <= 3, so the latest path starts within 3 blocks of a break
+            // a sender chain re-entered through a slot: compute's end of block j frees the slot of block j + s, the
+            // sender delivers that block a gap later and runs at its own period to the last block (the in0 chain after
+            // its own slot or the receivers', the strip chain after its slot)
+            auto via = [&](int64_t j, double cs, double ce) {  // cs / ce: the sender's own compute end / compute end
+                double v = NEG;
+                const double fin = nbd - 1.0;
+                auto in0_to_end = [&](double y, int64_t i) {
+                    return i >= nb - 1 ? y : y + double(nb - 2 - i) * cl[1] + last1;
+                };
+                // in0: own slot (its read, multicast and flag), the receivers' slots (credits, multicast, flag)
+                if (j + nslot0 <= nb - 1) {
+                    const int64_t i = j + int64_t(nslot0);
+                    v = std::max(v, in0_to_end((own ? cs : ce) + L0 + R0 + mz + fl0, i));
+                    v = std::max(v, in0_to_end(ce + cred + mz + fl0, i));
+                }
+                // the strip read after its slot (its read; with read-ahead the next block's issue)
+                if (j + ns1i <= nb - 1) {
+                    const int64_t i = j + ns1i;
+                    v = std::max(v, ce + W1 + (fin - double(i)) * W1);
+                }
+                return v;
+            };
+            double c_end = fill + t_blk + P(nb - 1);
+            c_end = std::max(c_end, via(0, fill + t_blk, fill + t_blk) + t_blk);
+            for (const int64_t bk : {int64_t(0), int64_t(1), jstar, nb - 1}) {
+                for (int64_t j = std::max<int64_t>(0, bk - 3); j <= std::min<int64_t>(nb - 1, bk + 3); ++j) {
+                    const double sup = std::max(S0(j), S1(j));
+                    c_end = std::max(c_end, sup + t_blk + P(nb - 1 - j));
+                    const double ce = sup + t_blk, cs = std::max(S0(j) - fl0, S1(j)) + t_blk;
+                    c_end = std::max(c_end, via(j, cs, ce) + t_blk);
+                }
+            }
+            const double start_last = c_end - t_blk;
+            const double c_last = c_end + reload;
+            const bool door_bound = jstar > 1;
+            C_last_c = c_last;
+            const double wait = (nbd - 2.0) * std::max(0.0, std::max(cl[1], cl[2]) - t_blk);
+            if (cl[1] >= cl[2]) {
+                exp0 = wait;
+            } else {
+                exp1 = wait;
+            }
+        }
+        r1 = 0.0;
+    }
+    for (int64_t k = 0; k < nb && !ilq && !closed; ++k) {
         in1_upto(k);
         const double slot_free = k >= nslot0 ? C_end[k - nslot0] : NEG;
         const double ready = std::max(A_prev, slot_free) + cred;
@@ -1967,7 +2215,22 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     }
 
     // ---- output
-    const double span = span_of(C_end.back(), r1);
+    // P8: the writer's tail over the last block's subblocks in closed form (avail_j and wr_j are maxima of lines in j:
+    // largest at j = 0 or nsub - 1)
+    auto span_closed = [&](double C_last) {
+        const double last_start = C_last - t_blk - reload;
+        const double ns = double(nsub), per_sub = (t_blk + reload) / ns;
+        auto avail = [&](double j) { return last_start + std::max((j + 1.0) * per_sub + p_act, per_sub + (j + 1.0) * p_act); };
+        const double a0 = avail(0.0), an = avail(ns - 1.0);
+        double wr = std::max({last_start + ns * w, a0 + ns * w, an + w});
+        if (door_cyc != 0.0) {
+            wr = std::max(wr, a0 + door_cyc / fk);
+        }
+        wr = std::max(wr, an + (rtt + C::C_WPG * double(sh) * double(sw) * osc) / fk);
+        return std::max({wr, C_last, an});
+    };
+    const double span = closed ? span_closed(C_last_c) : span_of(C_end.back(), r1);
+    const double c_last_v = closed ? C_last_c : C_end.back();
 
     // ---- TDP activity: compute busy cycles + DRAM bytes + NoC-only bytes
     double busy;
@@ -1997,7 +2260,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     tm.exp_in0 = exp0;
     tm.exp_in1 = exp1;
     tm.out_w = w;
-    tm.out_tail = span - C_end.back();
+    tm.out_tail = span - c_last_v;
     tm.cyc = cyc;
     tm.busy = busy;
     return {span, tm};

@@ -6892,6 +6892,7 @@ headers (the Mac's load moves them by about 5 %).
 |---|---|---|---|---|---|
 | base (P7 64103ee6b0c) | 5.6 / 79 / 148 (9 of 22) | 7.2 / 13.5 / 157 (28 of 122) | 5.5 / 16.1 / 120 (41 of 166) | 6.7 / 16.5 / 157 (78) | - |
 | a1 door_kresp per layout, portfair_finish dense | 5.8 / 68 / 116 (7) | 7.4 / 13.5 / 109 (27) | 5.4 / 16.0 / 74 (41) | 6.4 / 15.8 / 116 (75) | bit-identical, 310 + 22 runs |
+| a2 1D strip closed form | 5.8 / 63 / 113 (7) | 7.4 / 13.5 / 107 (29) | 5.3 / 15.7 / 75 (41) | 6.6 / 15.7 / 113 (77) | 1 of 310 non-il picks moves (qb2 tra_m32, +0.15 %); il bit-identical |
 
 **Step a1, door_kresp: what it depends on, and its clock-free part once per layout (exact).** door_kresp(layout, f)
 was memoised per (layout, kresp_clock(f)): a p128-p512 prefill shape calls it for 5-9 layouts at 2-6 clock grid points
@@ -6917,6 +6918,49 @@ each (glx q27_down_p256 prep: 42 calls, 1.3 ms each, 55 of its 130 ms). Its depe
   sort per flow per round). It drops out of the profile (14 ms -> under 1 ms on glx q27_down_p256 prep).
 Checks: picks and prices bit-identical on all 310 non-il and all 22 il runs (`cmp.py`: 0 differing). Device data
 unchanged by construction.
+
+**Step a2, the 1D strip estimate as closed formulas (2.38's step 3).** `cost1d::simulate`'s block loop (non-il path)
+is replaced by the 2D form of 2.37; the setup (every per-block term: in0 read and multicast, the strip block from
+in1_block_us with door_kresp, strip_hol_cyc, readahead_steal, in0_door_wait, the credits) is unchanged, and the
+loop stays behind debug hook `1D_SIM=1` (offline A/B). The il path (simulate_il, il_req) is untouched.
+- **Loops** (cycle means, per K block): compute t_blk; the in0 sender's read stream (its NIU takes the block's pages and
+  the receivers' credit atomics: max(rd0, r_land + a_cred)); the receivers' credits after the flag, cred + mc0 + fl0;
+  no prefetch: max(iss0, L0 + R0) + mc0; prefetch (nslot0 = 3, the fixed kernel's, as 2D): iss0 + mc0, the issue paced
+  by the request queue L0 + R0 - q rd0 + mc0, block k's read to block k + 2's multicast (L0 + R0 + mc0) / 2; the
+  strip read W1 = max(L1 + rd1c, rd1ch, iss1); the slot loops (receivers' (t_blk + cred + mc0 + fl0) / nslot0, the
+  sender's own (t_blk + L0 + R0 + mc0) / nslot0, the strip slot (t_blk + W1 (+ iss1)) / nslot1 and with read-ahead
+  (t_blk + iss1) / (nslot1 - 1)). R0, one read after the sender's multicast: max(rd0, r_land + busy) with busy the
+  overlap of this block's credits (they arrive fl0 + cred after the previous multicast) with its landing (from L0).
+- **Terms that depend on the period**, both non-increasing in it (lam = Lam(lam) has one root, regula falsi as 2D):
+  the in0 read's door wait w_in0 times the strip windows' duty min(1, Wwin / lam) (the last in0 page waits behind a
+  strip request when it lands inside a strip window), and for a contended L1 weight the in0 landing and multicast
+  slowed by the in1 windows' duty d: work / (1 - d + d slow).
+- **Times**: block 0 by its own equations (the fill, A0 / B0). Each chain delivers block j on a line: in0 A0 + j
+  cl1 (its last interval without the issue of a next block), the strip read r1_0 + j W1 (+ the next block's issue with
+  read-ahead) + the read-ahead steal while the reader is door-bound: from block 1 until its slot first gates it, the
+  first block j* where one of the other chains' lines (C_end[i] >= S_c(i) + t_blk) crosses the reader's line (closed
+  form per line). C_last is the latest path: a chain delivers block j, compute takes it, then compute steps (t_blk) or
+  slot-loop cycles (s blocks in s mu) to the last block; or a chain delivers block j, compute frees a slot, a sender
+  re-enters its own chain s blocks later (the in0 chain after its own or the receivers' slot, the strip chain after
+  its slot) and runs at its period to the last block. The lines are linear between their breaks (0, 1, j*, nb - 1)
+  and the steps have period <= 3, so j within 3 of a break covers the latest path. The writer's tail in closed form
+  (as 2D: maxima of lines in the subblock index).
+- **Check against the simulation** (every non-il 1D estimate of the suite re-priced at its solved clock both ways,
+  4237 estimates): closed / simulate - 1 mean -0.0013, rms 0.0081, 4008 within 0.5 %, min -0.105, max +0.022. The
+  negative tail is the in0 prefetch's skip orbit (2.36 mechanism 4, 2.37): the 1D amm sender is the same kernel
+  (mm2d_in0_sender), whose one-instant own-slot check fails when the sender is slightly faster than compute; with the
+  simulation patched to the fixed kernel's wait (IN0_PFWAIT, lab patch) the closed form is within rms 0.0020, min
+  -0.020, max +0.022 of it. So the closed form prices the fixed kernel, as 2D's does; if the kernel fix is not
+  taken, both must model the skip orbit (not done). The +2 % are the contended L1 weights (duty in place of the
+  simulated window overlap; 34 estimates).
+- **Judged on the device** (hrv_glx 263925, Galaxy, the runs whose pick is 1D, n 10; each pick's configuration equals
+  the measured plan's): simulation mean log(model / measured) -0.0030, rms 0.0798; closed form -0.0030, rms 0.0798
+  (every run within 1e-4). None of the measured 1D runs is in the prefetch's mixed regime. 2D (n 83) and BANDS (n 61)
+  unchanged (+0.0123 / 0.0491, -0.0197 / 0.0332).
+- **Picks**: 1 of 310 non-il moves: qb2 tra_m32 prep, 1D ibw 8 near -> ibw 16 rows (+0.15 %; not measured on QB2; the
+  measured Galaxy tra_m32 pick is unchanged); 5 prices move by at most 0.77 %. The 22 il runs: bit-identical.
+- **Time**: the block loop was not where the 1D planner spends (about 1.5 % of the slow runs' time; door_kresp and
+  the bounds are), so planning time does not move (table row a2, within the Mac's noise).
 
 ## 3. Rejected or removed: do not retry
 
