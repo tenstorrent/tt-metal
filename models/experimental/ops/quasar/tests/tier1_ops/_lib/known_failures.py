@@ -386,7 +386,6 @@ XFAIL: dict[str, dict[str, str]] = {
     },
     "ttnn.to_memory_config": {
         "10_1x2x64_u16_hs-l1_45c98f": "DFB 's2i_input' format UInt16 unsupported on Quasar",
-        "11_1x1x33x64_bf16_hs-l1_ce8a5b": "Gen2 forbids self-looped DM DFB 'in_shard' (kernel 'reader')",
     },
     "ttnn.topk": {
         "03_1x1x32x64_f32_i-dram_239699": "Quasar topk supports BFLOAT16 input only (#63025)",
@@ -429,10 +428,42 @@ XFAIL: dict[str, dict[str, str]] = {
         "00_19x19_bf16_i-dram_f1998a": _DMK,
     },
     "ttnn.untilize": {
+        "07_1x1x32x32_u32_i-dram_a39f4f": "DFB 'in' format UInt32 unsupported on Quasar",
         "02_1x1x64x32_u32_i-dram_90b15f": "DFB 'in' format UInt32 unsupported on Quasar",
     },
     "ttnn.untilize_with_unpadding": {
         "00_1x1x64x4_u16_i-l1_51d3de": "DFB 'in' format UInt16 unsupported on Quasar",
+    },
+    "ttnn.to_layout": {
+        "05_1x1x64x32_u32_i-dram_926c3d": "DFB 'in' format UInt32 unsupported on Quasar",
+        "11_1x1x16x1_u32_i-dram_04fe9a": "DFB 'in' format UInt32 unsupported on Quasar",
+        "15_1x1x64x32_u32_i-dram_90ccb1": "DFB 'in' format UInt32 unsupported on Quasar",
+        "19_1x1056_u32_i-dram_423eb6": "DFB 'in' format UInt32 unsupported on Quasar",
+        "21_1x1x1x32_u32_i-dram_531603": "DFB 'in' format UInt32 unsupported on Quasar",
+    },
+    "ttnn.typecast": {
+        "08_1x1x32x8_f32_i-dram_725720": "Quasar typecast rejects UINT32/UINT16 output (typecast_device_op.cpp:129)",
+        "09_1x1x1x32_f32_i-dram_b320b9": "Quasar typecast rejects UINT32/UINT16 output (typecast_device_op.cpp:129)",
+        "15_1x1x32x8_u16_i-dram_f55890": "DFB 'in' format UInt16 unsupported on Quasar",
+        "16_2x32x32_u16_hs-l1_2f9dcd": "DFB 'in' format UInt16 unsupported on Quasar",
+        "17_1x1x32x32_u16_i-dram_f5f047": "DFB 'in' format UInt16 unsupported on Quasar",
+        "18_2x16x16_u16_hs-l1_1eb72d": "DFB 'out' format UInt16 unsupported on Quasar",
+        "19_1x1x32x32_u16_i-dram_f38565": "Quasar typecast rejects UINT32/UINT16 output (typecast_device_op.cpp:129)",
+        "20_1x1x1x32_u32_i-dram_dfbab1": "DFB 'in' format UInt32 unsupported on Quasar",
+        "21_1x1x1x32_u32_i-dram_f75976": "DFB 'in' format UInt32 unsupported on Quasar",
+        "22_1x1x32x32_u32_i-dram_d42289": "DFB 'in' format UInt32 unsupported on Quasar",
+        "24_1x1x1x32_f32_i-dram_644a5c": "Quasar typecast rejects UINT32/UINT16 output (typecast_device_op.cpp:129)",
+        "26_1x1x1x32_u32_i-dram_be16a4": "DFB 'in' format UInt32 unsupported on Quasar",
+        "29_1x1x1x32_f32_i-dram_7ea3e7": "Quasar typecast rejects UINT32/UINT16 output (typecast_device_op.cpp:129)",
+        "31_1x1x32x32_u16_i-dram_a67fa9": "DFB 'in' format UInt16 unsupported on Quasar",
+        "32_1x1x32x32_u16_i-dram_ee37cf": "Quasar typecast rejects UINT32/UINT16 output (typecast_device_op.cpp:129)",
+        "33_1x1x1x32_u32_i-dram_dec2b2": "DFB 'in' format UInt32 unsupported on Quasar",
+        "34_1x1x32x32_u32_i-dram_119156": "DFB 'in' format UInt32 unsupported on Quasar",
+    },
+    "ttnn.where": {
+        "00_1x1x32x1_f32_i-dram_f33f03": "binary_ng gate rejects WHERE_TTS with a float32 subtile column broadcast (COL_A)",
+        "01_32x32_bf16_i-dram_21322c": "binary_ng gate rejects WHERE_TTS with a bf16 subtile column broadcast (COL_B)",
+        "06_1x1x16x1_u32_i-dram_a363aa": "DFB 'in' format UInt32 unsupported on Quasar",
     },
 }
 

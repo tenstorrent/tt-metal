@@ -921,7 +921,17 @@ def _shrink_to_layout(rec, op):
         if isinstance(mo, dict) and _sh(mo) and len(c["args"]) > 3:
             c["args"][3] = dict(_mk_mem(mo, shp, _arg(rec, 1), t["dtype"]), k="mem")
 
-    return _shrink_single_tensor(rec, op, fix)
+    cands = _shrink_single_tensor(rec, op, fix)
+    if _arg(rec, 1, "layout") != "TILE":
+        return cands
+
+    # A sharded input keeps its shard spec through to_layout(TILE); tensor_layout.cpp:88 then requires the
+    # physical shard to be tile sized, so drop candidates whose shard is not a multiple of 32x32.
+    def tile_ok(c):
+        sh = ((_arg(c, 0, "input_tensor") or {}).get("mem") or {}).get("shard")
+        return not sh or all(int(x) % T == 0 for x in sh["shape"])
+
+    return [c for c in cands if tile_ok(c)]
 
 
 def _shrink_twvp(rec, op):

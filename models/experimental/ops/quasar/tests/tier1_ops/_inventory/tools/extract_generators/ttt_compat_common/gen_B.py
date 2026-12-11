@@ -2225,14 +2225,16 @@ def emit_sampling(C, d, phase, topk=True, penalties=True, logprobs=True, argmax=
             ("ttnn.typecast", 1024),
             ("ttnn.min", 1031),
         ]:
+            # typecast here casts the gathered uint32 indices to int32 (dtype positional, as gpt_oss traces it).
+            is_cast = op == "ttnn.typecast"
             rec(
                 C,
                 op,
                 f"{SM}:{ln}",
                 phase,
-                [v],
+                [T([1, 1, 32, K], U32), {"k": "dtype", "v": "INT32"}] if is_cast else [v],
                 {},
-                [v],
+                [T([1, 1, 32, K], I32)] if is_cast else [v],
                 conf="inferred",
                 notes="_adjust_values_for_tiebreak elementwise chain on top-k values (args approximate)",
                 count=cnt,

@@ -2,8 +2,8 @@
 
 - extracted records: 19400 from 16 cluster files
 - EXCLUDED shapeless call-site-scan records (need tracing): {'tt_dit': 1906, 'tt_dit approx encoder (superseded by tt_dit_encoders)': 11}
-- distinct ops: 222; merged cases: 1126 (single-device 962, multi-device 164)
-- case status: ready 1002, unresolved-but-op-covered 124, needs hand-authored shapes 0
+- distinct ops: 222; merged cases: 1125 (single-device 961, multi-device 164)
+- case status: ready 1001, unresolved-but-op-covered 124, needs hand-authored shapes 0
 - ops with no kernel-key family yet (exact-signature dedupe only): 0
 - key errors: 0
 - cases where the merge safety net replaced leftover block-float with BFLOAT16: 11
@@ -228,7 +228,7 @@
 | `ttnn.transpose` | data_movement | 11 | 6 |  | 2 | 6 |  |  |  | 2 |  |  | 2 |  |  | 2 | 4 |  |
 | `ttnn.tril` | eltwise | 1 |  |  |  |  |  |  |  |  |  |  | 1 | 1 |  |  |  |  |
 | `ttnn.triu` | eltwise | 1 |  |  |  |  |  |  |  |  |  |  | 1 | 1 |  |  |  |  |
-| `ttnn.typecast` | eltwise | 37 | 9 |  | 5 | 9 |  | 6 | 3 | 3 |  | 3 | 7 | 3 | 1 | 21 | 1 | 4 |
+| `ttnn.typecast` | eltwise | 36 | 9 |  | 5 | 9 |  | 6 | 3 | 3 |  | 3 | 7 | 3 | 1 | 20 | 1 | 4 |
 | `ttnn.unsqueeze` | data_movement | 3 | 2 |  |  | 2 |  |  | 1 |  |  | 1 | 2 | 2 | 1 |  | 1 |  |
 | `ttnn.unsqueeze_to_4D` | data_movement | 2 | 2 | 2 |  | 2 |  | 1 | 1 |  |  |  | 1 |  |  | 1 |  |  |
 | `ttnn.untilize` | data_movement | 9 | 5 | 1 | 1 | 2 |  | 2 |  | 1 |  |  |  |  |  | 6 |  |  |

@@ -76,13 +76,13 @@ CASES = [
         "args": [
             {
                 "k": "t",
-                "shape": [1, 1, 8, 32],
+                "shape": [1, 8, 8, 128],
                 "dtype": "BFLOAT16",
                 "layout": "ROW_MAJOR",
                 "mem": {
                     "layout": "HEIGHT_SHARDED",
                     "buffer": "L1",
-                    "shard": {"grid": [[0, 0, 1, 0]], "shape": [4, 32], "orientation": "ROW_MAJOR"},
+                    "shard": {"grid": [[0, 0, 1, 0]], "shape": [32, 128], "orientation": "ROW_MAJOR"},
                 },
             },
             {"k": "layout", "v": "TILE"},
@@ -90,7 +90,7 @@ CASES = [
         "kwargs": {},
         "outs": [],
         "notes": "x4 | shrink: shapes reduced, key-preserving (outs dropped; recompute)",
-        "id": "01_1x1x8x32_bf16_hs-l1_719cd3",
+        "id": "01_1x8x8x128_bf16_hs-l1_719cd3",
         "kernel_key": ["ttnn.to_layout", "pad>tilize", "HS"],
         "covers": {
             "models": ["qwen3-32b-galaxy"],
