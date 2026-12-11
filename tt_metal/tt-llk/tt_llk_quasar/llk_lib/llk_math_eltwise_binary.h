@@ -93,12 +93,13 @@ inline void eltwise_di_binary_func(
 
 /// Whether the execute of the HiFi Elwmul that the last @ref _llk_math_eltwise_binary_init_ on this Neo set up issues the non-accumulating phase 0 itself
 /// (plain and dest-reuse phase-major schedule, acc_to_dest false). Init decides it from the source formats, the tile shape and acc_to_dest, and execute only
-/// reads it, so a format or acc_to_dest argument that changes after init cannot send execute down a schedule init did not program. Per Neo like @ref alu_cfg
-/// (thread_local in the metal build, defined in tt_metal/hw/firmware/src/tt-2xx/trisc.cc).
+/// reads it, so a format or acc_to_dest argument that changes after init cannot send execute down a schedule init did not program. Per Neo (thread_local in
+/// the metal build, so each of the four Neos has its own copy), defined here instead of in the firmware, which stays free of op state. It is zero-initialised
+/// kernel thread bss (do_thread_crt1 clears it at kernel start), so a kernel without a HiFi plain or dest-reuse multiply does not carry it.
 #ifdef ENV_LLK_INFRA
 static bool eltwise_binary_issue_phase0 = false;
 #else
-extern thread_local bool eltwise_binary_issue_phase0;
+inline thread_local bool eltwise_binary_issue_phase0 = false;
 #endif
 
 /// The path a phase-major schedule is built for.
