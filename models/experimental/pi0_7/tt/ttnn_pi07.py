@@ -60,7 +60,11 @@ def _ccl_kwargs(kind=None):
     """kind: "rs" / "ag" / "kv" picks the per-op worker count (PI07_RS_WORKERS / PI07_AG_WORKERS / PI07_KV_WORKERS);
     L1 output via PI07_CCL_L1. The sequence-parallel K/V gather defaults to 2 workers per link (130 -> 85 us) and
     chunks_per_sync=4 (PI07_KV_CHUNKS; 77 -> 63 us per bf8 [1,4,160,256] gather on 1x8)."""
-    kw = {"num_links": int(os.environ.get("PI07_CCL_LINKS", "2")), "topology": ttnn.Topology.Linear}
+    # ring CCLs when the fabric wraps the 8-chip rows (open_decode_16_mesh(fabric_config=FABRIC_2D_TORUS_Y)): the
+    # K/V all-gather on row 0 164 -> 95 us (the line's end links carry 7 of the 8 shards, a ring's at most 4)
+    torus = ttnn.get_fabric_config() in (ttnn.FabricConfig.FABRIC_2D_TORUS_Y, ttnn.FabricConfig.FABRIC_2D_TORUS_XY)
+    topo = ttnn.Topology.Ring if torus else ttnn.Topology.Linear
+    kw = {"num_links": int(os.environ.get("PI07_CCL_LINKS", "2")), "topology": topo}
     env = {"rs": "PI07_RS_WORKERS", "ag": "PI07_AG_WORKERS", "kv": "PI07_KV_WORKERS"}.get(kind, "")
     workers = os.environ.get(env, "2" if kind == "kv" else "")
     if workers:

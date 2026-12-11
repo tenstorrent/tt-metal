@@ -100,6 +100,7 @@ def open_decode_16_mesh(
     trace_region_size: Optional[int] = None,
     enable_fabric: bool = True,
     num_command_queues: int = 1,
+    fabric_config=None,
 ):
     """Open a 16-chip layout on the BH Galaxy for TP=8 prefill + 8-stage
     streamed denoise. Default: open ONLY the 16 devices used (rows 0-1) as a
@@ -170,9 +171,13 @@ def open_decode_16_mesh(
         # The set_fabric_config IndexError (eth-core/topology wedge) can persist
         # across a quick reset, especially when re-opening between back-to-back
         # processes. Use more attempts and a longer, escalating settle.
+        # fabric_config (or PI0_DECODE16_FABRIC): FABRIC_2D by default. The Galaxy's 8-chip rows are physical rings;
+        # FABRIC_2D_TORUS_Y makes each row of this (2, 8) mesh a logical ring, so row 0 can run ring CCLs
+        if fabric_config is None:
+            fabric_config = getattr(ttnn.FabricConfig, os.environ.get("PI0_DECODE16_FABRIC", "FABRIC_2D"))
         for _attempt in range(6):
             try:
-                ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_2D)
+                ttnn.set_fabric_config(fabric_config)
                 parent = ttnn.open_mesh_device(**open_kwargs)
                 break
             except Exception as e:

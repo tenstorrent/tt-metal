@@ -1782,3 +1782,27 @@ probably the hop sends (160 KB) waiting for 4-packet batches; to look at.
 
 Row 0 now: MEM encoder ~44 ms (matmuls 19.5, SDPA ~9.5, transfers 5, fc1's fused GELU-tanh ~4 of the matmul
 time), prefix 25.5 ms.
+
+### 2026-12-11: the Galaxy rows are rings: ring K/V all-gather on row 0 (full policy 95.5 -> 94.9 ms)
+
+The prefix spends ~740 µs per layer; the K/V all-gather is the largest piece (161 µs, 4.4 ms per inference). On a
+line of 8 chips the links next to the end chips carry 7 of the 8 shards; a ring needs at most 4.
+- **Topology:** UMD's cluster descriptor shows a full 2D torus (every chip has 4 neighbours, 4 Ethernet channels
+  each), and row 0's 8 chips close into a ring (UMD ids 0-1-2-3-11-10-9-8-0).
+- **Fabric:** with `FABRIC_2D` (what `open_decode_16_mesh` used) the fabric sees no wrap. `FABRIC_2D_TORUS_X` wraps
+  the 2-long dimension of the (2, 8) mesh (logical degrees still {2: 4, 3: 12}; a ring gather then hung);
+  `FABRIC_2D_TORUS_Y` gives {3: 16}: each row a ring. `open_decode_16_mesh(fabric_config=)` (or
+  `PI0_DECODE16_FABRIC`) picks it; TtPi07's CCLs run as rings whenever the fabric is a torus.
+- **Measured on row 0** (traced, bf8 [1, 8, 256, 256] per chip, 2 links): line 149 µs (`FABRIC_2D`) / 164
+  (`TORUS_Y`), **ring 95 µs**. But the in-row sockets lose bandwidth under the torus fabric: 3.3 MB chip 0 -> 1
+  276 -> 338 µs (the MEM K/V transfers). Larger fabric packets (`FabricRouterConfig.max_packet_payload_size_bytes`
+  8704 / 15232 instead of 4352) are slower for both (socket 305 / 576 µs, gather 155 / 243).
+- **Row 0:** prefix 25.5 -> 23.9 ms, MEM encoder 44.3 -> 45.4 ms.
+
+| Full policy, 16 chips | e2e | row 0 | denoise | throughput | Actions PCC (new noise) |
+|---|---|---|---|---|---|
+| line CCLs (`FABRIC_2D`) | 95.5 ms | 71.1 | 24.4 | 73.0 | 0.99916 (0.99921) |
+| **ring CCLs (`FABRIC_2D_TORUS_Y`)** | **94.9** | **70.5** | 24.4 | **72.4** | 0.99916 (0.99921) |
+
+`full_variant/test_pcc_pi07_full16.py` now opens the mesh with `FABRIC_2D_TORUS_Y` (`PI07_FABRIC=FABRIC_2D` for the
+line). The pi0.5 mesh helper's default is unchanged.

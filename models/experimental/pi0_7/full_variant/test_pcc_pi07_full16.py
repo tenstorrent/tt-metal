@@ -6,7 +6,8 @@ a cond and an uncond expert pass per step).
 
     pytest -s -p no:timeout --noconftest models/experimental/pi0_7/full_variant/test_pcc_pi07_full16.py
 
-PI07_RTC=0 / PI07_CFG=0 switch RTC / CFG off (to measure what they cost); PI07_SUBGOALS (default 3).
+PI07_RTC=0 / PI07_CFG=0 switch RTC / CFG off (to measure what they cost); PI07_SUBGOALS (default 3); PI07_FABRIC
+(default FABRIC_2D_TORUS_Y: ring CCLs on row 0; FABRIC_2D = line).
 """
 import os
 import statistics
@@ -97,7 +98,9 @@ def test_pi07_full16():
         wants["plain"] = want(noise)  # RTC d = 0, beta = 0
 
     res = {}
-    with open_decode_16_mesh(l1_small_size=24576, trace_region_size=400_000_000) as h:
+    # the rows as rings: row 0's CCLs run as rings (the in-row sockets lose ~20% bandwidth; net -0.6 ms)
+    fab = getattr(ttnn.FabricConfig, os.environ.get("PI07_FABRIC", "FABRIC_2D_TORUS_Y"))
+    with open_decode_16_mesh(l1_small_size=24576, trace_region_size=400_000_000, fabric_config=fab) as h:
         t0 = time.time()
         pipe = Pi07Pipeline16(
             h, cfg, weights, num_subgoals=NSG, history=HIST, num_states=KH, text_len=TEXT, cfg_rows=CFG_ROWS, rtc=RTC
