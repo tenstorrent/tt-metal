@@ -25,7 +25,7 @@ from .chain import Chain, Dest, In, Out, Reg, Registers, Slot, StageRecord, Step
 from .golden import FoldLayout, Golden, OpConfig, PackEffects
 from .pipelines.datacopy import DataCopyGolden
 from .pipelines.eltwise import EltwiseBinaryGolden
-from .pipelines.matmul import MatmulGolden, MatmulLayout
+from .pipelines.matmul import REGISTER_FORMAT_FAMILY, MatmulGolden, MatmulLayout
 from .pipelines.reuse_dest import EltwiseBinaryReuseDestGolden, ReuseDestLayout
 from .specs import (
     OP_SPECS,
@@ -60,6 +60,7 @@ __all__ = [
     "In",
     "MatmulGolden",
     "MatmulLayout",
+    "REGISTER_FORMAT_FAMILY",
     "OpConfig",
     "Out",
     "PackEffects",
