@@ -181,20 +181,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     _llk_math_eltwise_unary_datacopy_(i);
                 }
 
-                const DataFormat math_format     = static_cast<DataFormat>(formats.math);
-                const DataFormat dest_src_format = ckernel::math::dest_src_format<is_fp32_dest_acc_en>(math_format);
-                const DataFormat src_a_format    = REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCA ? dest_src_format : math_format;
-                const DataFormat src_b_format    = REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCB ? dest_src_format : math_format;
 #ifdef MATH_INIT_FORMAT
-                // Format change without a re-init: init gets the source formats of another format than the data (and the execute below) has.
-                const DataFormat init_dest_src_format = ckernel::math::dest_src_format<is_fp32_dest_acc_en>(MATH_INIT_FORMAT);
-                const DataFormat init_a_format        = REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCA ? init_dest_src_format : MATH_INIT_FORMAT;
-                const DataFormat init_b_format        = REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCB ? init_dest_src_format : MATH_INIT_FORMAT;
+                // Format change without a re-init: init gets the source formats of another format than the data has, and the execute below follows init.
+                const DataFormat init_math_format = MATH_INIT_FORMAT;
 #else
-                const DataFormat init_a_format = src_a_format;
-                const DataFormat init_b_format = src_b_format;
+                const DataFormat init_math_format = static_cast<DataFormat>(formats.math);
 #endif
-                _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE>(init_a_format, init_b_format, tensor_shape);
+                const DataFormat dest_src_format = ckernel::math::dest_src_format<is_fp32_dest_acc_en>(init_math_format);
+                const DataFormat src_a_format    = REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCA ? dest_src_format : init_math_format;
+                const DataFormat src_b_format    = REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCB ? dest_src_format : init_math_format;
+                _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE>(src_a_format, src_b_format, tensor_shape);
                 for (int block = 0; block < num_blocks; block++)
                 {
                     for (int n = 0; n < num_tiles_accum; n++)
