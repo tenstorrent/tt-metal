@@ -1806,3 +1806,44 @@ line of 8 chips the links next to the end chips carry 7 of the 8 shards; a ring 
 
 `full_variant/test_pcc_pi07_full16.py` now opens the mesh with `FABRIC_2D_TORUS_Y` (`PI07_FABRIC=FABRIC_2D` for the
 line). The pi0.5 mesh helper's default is unchanged.
+
+### 2026-12-11: a cheaper GELU-tanh for the fused matmul epilogue (full policy 94.9 -> 93.1 ms)
+
+The MEM encoder's fc1 (`[b*1024, 1152] x [1152, 4608]`, GELU-tanh fused) spends more on the activation than on the
+matmul: traced on one chip at 2048 rows, 108 µs without activation, 243 µs with it (the matmul helper runs the SFPU
+from the pack thread after each subblock, unoverlapped). With the SFPU loop stubbed to load/store it is 116 µs, so
+it is the SFPU arithmetic, ~4 ms per inference over 28 fc1 calls.
+- **Instruction count is not the whole cost.** The stock `calculate_gelu_tanh` (0.5 x (1 + tanh) through
+  `_sfpu_tanh_fp32_accurate_`) is 55 SFPU instructions per row. A first sigmoid form at 46 instructions measured the
+  same 243 µs: at ~56 cycles per row both are bound by issue plus stalls, and a serial Horner / Newton chain stalls
+  on nearly every dependent MAD. Each fp32 constant that is not bf16-exact also costs two SFPLOADIs.
+- **`calculate_gelu_tanh_sigmoid`** (BH `ckernel_sfpu_gelu.h`): x sigmoid(2u) with v = x (1 + K x^2) (sign(v) =
+  sign(x)); t = min(|v|, 50) C1 log2 e; 2^t = 2^n 2^g, n = round(t), with a degree-5 fit of 2^g whose c4, c5 are
+  bf16-exact and c1..c3 sit in the programmable constant registers; R = 1 / (2^t + 1) by `approx_recip` and two Newton
+  steps (one leaves 3e-5); sigmoid = 1 - R or R by sign, so the tail does not cancel. 35 instructions, and two rows
+  per pass, each statement over both rows (the compiler keeps two separate calls in source order). Max relative error
+  1.4e-6 vs 7e-5 for the stock path (mean 5.6e-8 vs 3.5e-7). fc1: 243 -> **196 µs**.
+- **Only in the matmul epilogue.** `test_gelu_fw_variants.py` pins the eltwise `ttnn.gelu(variant=Tanh)` bit-for-bit
+  to torch's fp32 0.5 x (1 + tanh) rounded to bf16, cancellation included (tail tolerance 5e-7 against a bf16 ulp of
+  1.5e-5 near 5e-3), and wants gelu(-inf) to be 0 or non-finite. The sigmoid form rounds to the exact value there
+  and fails it. So `calculate_gelu_tanh` is unchanged, the new function has its own name and
+  `gelu_tanh_sigmoid_tile_init_pack` / `_pack` (Blackhole only: the reciprocal estimate), and the matmul's fused
+  `GELU_TANH` activation uses it (`bmm_fused_activation.hpp`). All 15 GELU variant tests and the 21 `test_linear`
+  gelu tests pass. Two rows per pass is fp32-dest only: in the bf16 eltwise form the body no longer fits the replay
+  buffer and was slower (151 vs 107 µs).
+
+| Full policy, 16 chips | e2e | row 0 | denoise | throughput | Actions PCC (new noise) | d = 0, β = 0 |
+|---|---|---|---|---|---|---|
+| ring CCLs | 94.9 ms | 70.5 | 24.4 | 72.4 | 0.99916 (0.99921) | 0.99952 |
+| **+ sigmoid-form fused GELU** | **93.1** | **68.7** | 24.4 | **70.6** | **0.99919 (0.99929)** | **0.99955** |
+
+4-camera regression: 49.1 -> 48.5 ms (row 0 31.0, denoise 17.5), PCC 0.99952 -> 0.99956 (new noise 0.99965).
+
+Tried on the way and not kept (2026-12-11):
+- HiFi2 for the vision SDPA: -1 ms, but the MEM encoder output PCC (vs torch) drops 0.94486 -> 0.93569.
+- Approximate (LUT) GELU in fc1: -4.7 ms, actions PCC 0.99916 -> 0.99903. The sigmoid form gets ~40% of that for free.
+- fc1 without the fused activation plus a separate `ttnn.gelu`: 313 µs vs 247 fused.
+- The prefix MLP's x prefetch (`pmlp_pf`) at 256 rows per chip: the landing CB at the bottom of L1 is overwritten by
+  the o-matmul and residual-norm programs that run in between (K/V garbage); a dummy CB to reserve the range clashes
+  with L1 by 37 KB. Prefetch stays at <= 160 rows.
+- Fabric payloads of 8704 / 15232 B (above).

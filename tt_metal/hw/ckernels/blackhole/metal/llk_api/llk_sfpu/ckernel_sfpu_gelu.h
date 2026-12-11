@@ -386,6 +386,93 @@ inline void gelu_tanh_init() {
 }
 
 // =============================================================================
+// GELU tanh approximation, sigmoid form (used by the matmul's fused GELU_TANH epilogue)
+// =============================================================================
+// Same function as calculate_gelu_tanh, closer to the exact value in the negative tail (no 1 + tanh cancellation),
+// and about 1.5x cheaper on the SFPU. calculate_gelu_tanh stays as it is: the eltwise op is pinned bit-for-bit to
+// torch's fp32 0.5 x (1 + tanh) (tests/ttnn/unit_tests/operations/eltwise/test_gelu_fw_variants.py), including its
+// cancellation in the tail; this form differs there by up to one bf16 ulp. Below x = -9.6 the t clamp
+// leaves ~x 2^-115 where gelu is ~0 (|x| < 1e6: error < 1e-28); -inf gives -inf.
+//
+// x sigmoid(2u) = 0.5 x (1 + tanh(u)), u = sqrt(2/pi) (x + K x^3). With v = x (1 + K x^2) (so 2u = C1 v, sign(v) =
+// sign(x)), t = min(|v|, 50) C1 log2(e), E = e^{|2u|} = 2^t and R = 1 / (E + 1): sigmoid = 1 - R for x >= 0 (R <= 0.5)
+// and R for x < 0, so neither tail cancels. 2^t = 2^n 2^g, n = round(t), |g| <= 1/2, with a degree-5 fit of 2^g
+// (6.7e-7 relative; c4, c5 bf16-exact, c1..c3 in the programmable constant registers set by gelu_tanh_sigmoid_init);
+// R from approx_recip and two Newton steps. 35 SFPU instructions per row (calculate_gelu_tanh: 55), max relative error
+// 1.6e-6 (calculate_gelu_tanh: 7e-5, in the tail).
+//
+// Computes N independent rows step by step (each statement over all rows), so for N = 2 the serial Horner / Newton
+// chains interleave and hide MAD latency; the compiler keeps separate calls in source order.
+template <int N>
+sfpi_inline void _gelu_tanh_sigmoid_rows_(sfpi::vFloat (&x)[N]) {
+    constexpr float K = 0.044715f;
+    constexpr float C1_LOG2E = 2.0f * 0.7978845608028654f * 1.4426950408889634f;
+    sfpi::vFloat t[N], g[N], r[N];
+    sfpi::vInt n[N];
+#define GELU_TANH_SIG_ROWS(stmt) \
+    _Pragma("GCC unroll 2") for (int k = 0; k < N; k++) { stmt; }
+    GELU_TANH_SIG_ROWS(t[k] = x[k] * x[k]);
+    GELU_TANH_SIG_ROWS(t[k] = t[k] * K + 1.0f);
+    GELU_TANH_SIG_ROWS(t[k] = x[k] * t[k]);
+    GELU_TANH_SIG_ROWS(t[k] = sfpi::setsgn(t[k], 0));
+    GELU_TANH_SIG_ROWS(t[k] = sfpi::min(t[k], 50.0f));
+    GELU_TANH_SIG_ROWS(t[k] = t[k] * C1_LOG2E);
+    GELU_TANH_SIG_ROWS(sfpi::vMag m = sfpi::convert<sfpi::vUInt8>(t[k], sfpi::RoundMode::Nearest); n[k] = m;
+                       g[k] = t[k] - sfpi::convert<sfpi::vFloat>(m, sfpi::RoundMode::Nearest));
+    GELU_TANH_SIG_ROWS(r[k] = g[k] * 0.00131988525390625f + 0.0096435546875f);
+    GELU_TANH_SIG_ROWS(r[k] = r[k] * g[k] + sfpi::vConstFloatPrgm2);
+    GELU_TANH_SIG_ROWS(r[k] = r[k] * g[k] + sfpi::vConstFloatPrgm1);
+    GELU_TANH_SIG_ROWS(r[k] = r[k] * g[k] + sfpi::vConstFloatPrgm0);
+    GELU_TANH_SIG_ROWS(r[k] = r[k] * g[k] + 1.0f);
+    GELU_TANH_SIG_ROWS(n[k] = n[k] + 127);
+    GELU_TANH_SIG_ROWS(r[k] = r[k] * sfpi::setexp(sfpi::vFloat(0.0f), n[k]) + 1.0f);  // E + 1
+    GELU_TANH_SIG_ROWS(t[k] = sfpi::approx_recip(r[k]));
+    GELU_TANH_SIG_ROWS(g[k] = -r[k] * t[k] + 1.0f);
+    GELU_TANH_SIG_ROWS(t[k] = t[k] * g[k] + t[k]);
+    GELU_TANH_SIG_ROWS(g[k] = -r[k] * t[k] + 1.0f);
+    GELU_TANH_SIG_ROWS(t[k] = t[k] * g[k] + t[k]);  // R
+    GELU_TANH_SIG_ROWS(g[k] = 1.0f - t[k]);
+    GELU_TANH_SIG_ROWS(v_if(x[k] < 0.0f) { g[k] = t[k]; } v_endif);
+    GELU_TANH_SIG_ROWS(x[k] = x[k] * g[k]);
+#undef GELU_TANH_SIG_ROWS
+}
+
+template <bool is_fp32_dest_acc_en, int ITERATIONS = 8>
+inline void calculate_gelu_tanh_sigmoid() {
+    if constexpr (is_fp32_dest_acc_en && ITERATIONS % 2 == 0) {
+        // Two rows per pass (fused matmul epilogue: 135 -> 89 us on a [2048, 4608] fc1). Not for bf16 dest: the
+        // longer body with the fp16b rounding no longer fits the replay buffer and is slower than one row per pass.
+#pragma GCC unroll 4
+        for (int d = 0; d < ITERATIONS; d += 2) {
+            sfpi::vFloat x[2] = {sfpi::dst_reg[0], sfpi::dst_reg[1]};
+            _gelu_tanh_sigmoid_rows_<2>(x);
+            sfpi::dst_reg[0] = x[0];
+            sfpi::dst_reg[1] = x[1];
+            sfpi::dst_reg += 2;
+        }
+    } else {
+#pragma GCC unroll 8
+        for (int d = 0; d < ITERATIONS; d++) {
+            sfpi::vFloat x[1] = {sfpi::dst_reg[0]};
+            _gelu_tanh_sigmoid_rows_<1>(x);
+            if constexpr (!is_fp32_dest_acc_en) {
+                x[0] = sfpi::convert<sfpi::vFloat16b>(x[0], sfpi::RoundMode::Nearest);
+            }
+            sfpi::dst_reg[0] = x[0];
+            sfpi::dst_reg++;
+        }
+    }
+}
+
+template <bool is_fp32_dest_acc_en>
+inline void gelu_tanh_sigmoid_init() {
+    // c1..c3 of the 2^g fit in _gelu_tanh_sigmoid_rows_
+    sfpi::vConstFloatPrgm0 = 0.6931473612785339f;
+    sfpi::vConstFloatPrgm1 = 0.24022726714611053f;
+    sfpi::vConstFloatPrgm2 = 0.05550578236579895f;
+}
+
+// =============================================================================
 // GELU Derivative - Polynomial Approximation
 // =============================================================================
 // GELU'(x) = Φ(x) + x*φ(x) where Φ is CDF, φ is PDF of standard normal

@@ -96,6 +96,22 @@ ALWI void gelu_tanh_tile_pack(uint32_t idst) {
     PACK(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_gelu_tanh, (DST_ACCUM_MODE), idst, VectorMode::RC));
 }
 
+#ifdef ARCH_BLACKHOLE
+/**
+ * Pack-thread GELU-tanh in the sigmoid form (calculate_gelu_tanh_sigmoid): the same function as gelu_tanh_tile_pack,
+ * about 1.5x cheaper on the SFPU and closer to the exact value in the negative tail; not bit-identical to it there.
+ * Used by the matmul's fused GELU_TANH activation. Blackhole only (hardware reciprocal estimate).
+ */
+ALWI void gelu_tanh_sigmoid_tile_init_pack() {
+    PACK(SFPU_UNARY_INIT_FN(gelu_tanh, sfpu::gelu_tanh_sigmoid_init, (DST_ACCUM_MODE)));
+}
+
+ALWI void gelu_tanh_sigmoid_tile_pack(uint32_t idst) {
+    PACK(SFPU_UNARY_CALL(
+        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_gelu_tanh_sigmoid, (DST_ACCUM_MODE), idst, VectorMode::RC));
+}
+#endif
+
 /**
  * Please refer to documentation for any_init.
  */

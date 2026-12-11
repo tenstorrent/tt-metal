@@ -67,15 +67,15 @@ in bf8, default on), `PI07_FUSED_SPDOWN` (sequence-parallel prefix: down matmul 
 `tt/fused_sp_down.py`, default on), `PI07_FUSED_NORM_IN` (expert: a stage's sharded copy of its input + first pre norm
 in one kernel, default on). The SigLIP tower's knobs (`PI0_SIGLIP_*`) are set by the model.
 
-## Results (traced, BH Galaxy, 2026-12-10; 1 chip / 1×8 columns from 2026-12-09)
+## Results (traced, BH Galaxy, 2026-12-11; 1 chip / 1×8 columns from 2026-12-09)
 
 4 cameras at 448 px + 63 text tokens + state = 1,088 prefix tokens; 50×32 actions, 5 denoise steps.
 PCC is against `reference/torch_pi07.py` with the same weights (real Gemma3-4B, seeded random expert and heads).
 
 | | 1 chip | 1×8 mesh | 16-chip socket pipeline |
 |---|---|---|---|
-| Full forward | 180.3 ms | 64.5 ms | 49.3 ms |
-| Actions PCC vs reference | 0.99952 | 0.99949 | 0.99952 (new noise 0.99962) |
+| Full forward | 180.3 ms | 64.5 ms | 48.5 ms |
+| Actions PCC vs reference | 0.99952 | 0.99949 | 0.99956 (new noise 0.99965) |
 
 The 16-chip column was 46.8 ms / 0.99923 until 2026-12-10: its vision tower had silently run π0.5's SigLIP settings
 (bf8 activations, approximate GELU; see post_mortem.md). With π0.7's settings it matches the 1-chip PCC.
@@ -84,14 +84,16 @@ Full variant on 16 chips (`test_pcc_pi07_pipeline16.py`, traced):
 
 | Configuration | Knobs | Prefix tokens | e2e | Row 0 | Denoise | Throughput | Actions PCC (new noise) |
 |---|---|---|---|---|---|---|---|
-| 4 cameras | — | 1,088 | 49.3 ms | 32.0 | 17.3 | 32.4 | 0.99952 (0.99962) |
+| 4 cameras | — | 1,088 | 48.5 ms | 31.0 | 17.5 | 31.4 | 0.99956 (0.99965) |
 | + 3 subgoal images | `PI07_SUBGOALS=3` | 1,856 | 62.2 ms | 42.5 | 19.7 | 42.9 | 0.99952 (0.99960) |
 | 4 cameras × 6 MEM history frames | `PI07_HISTORY=6` | 1,088 | 88.8 ms | 71.5 | 17.3 | 73.4 | 0.99949 (0.99958) |
 | × 6 history frames + 3 subgoals | `PI07_HISTORY=6 PI07_SUBGOALS=3` | 1,856 | 101.7 ms | 82.0 | 19.7 | 83.9 | 0.99952 (0.99960) |
 | + 6 history state tokens + RTC (d = 5) | `full_variant/test_pcc_pi07_full16.py`, `PI07_CFG=0` | 1,856 | 101.9 ms | 82.0 | 19.9 | 83.9 | 0.99956 (0.99961) |
-| **+ CFG on the metadata (β = 1.7): the paper's full policy** | `full_variant/test_pcc_pi07_full16.py` | 1,856 | **106.2 ms** | 82.0 | 24.1 | 83.9 | **0.99917 (0.99924)** |
+| **+ CFG on the metadata (β = 1.7): the paper's full policy** | `full_variant/test_pcc_pi07_full16.py` | 1,856 | **93.1 ms** | 68.7 | 24.4 | 70.6 | **0.99919 (0.99929)** |
 
-The last two rows compare against `full_variant/torch_pi07_full.py` (`sample_actions_full`: per-token RTC time, CFG
+The first and last rows are from 2026-12-11 (after the row-0 work in post_mortem.md: 256-row MLP kernels, batched
+socket reads, SDPA chunks, ring CCLs, sigmoid-form fused GELU; the full policy was 106.2 ms before it); the middle
+rows are from 2026-12-10. The last two rows compare against `full_variant/torch_pi07_full.py` (`sample_actions_full`: per-token RTC time, CFG
 on two separate prompts). Prompt there: the paper's example (38 tokens) in a 64-row text region of 42 text tokens + 6
 states + 16 uncond tail rows. Changing the delay or β reuses the same traces (PCC 0.99926 after d 5 -> 3, β 1.7 -> 1.3).
 
