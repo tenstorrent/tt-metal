@@ -78,7 +78,8 @@ struct SaturnRouterBuildResult {
     std::vector<tt::tt_metal::KernelRunArgs> run_args;
 };
 
-// Compiler defines a worker kernel that includes fabric_pull.hpp needs to publish to the Saturn router.
+// Compiler defines a worker kernel needs to publish to the Saturn router: SATURN_FABRIC_WORKER (fabric_pull.hpp sends
+// to the Saturn router) and FABRIC_ALL_TO_ALL (Saturn's only fabric topology; a2a/api.h requires it).
 std::map<std::string, std::string> saturn_worker_defines();
 
 // Maximum modules the mock supports on the chip for the axis (8 columns or 4 rows on the TT-sim grid).

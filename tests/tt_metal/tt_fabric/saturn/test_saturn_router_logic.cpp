@@ -151,6 +151,17 @@ TEST(RouterTypes, CreditCounterAddressesAre16ByteStrided) {
     EXPECT_EQ(offsetof(saturn::SaturnWorkerConnectionL1, free_slots) % 16, 0u);
 }
 
+// The worker connection record (one per sender DM at MEM_T6_NEO_WORKER_CONN_BASE): the router's free-slot atomic target
+// and the a2a API's header staging slot (a NoC source) are both 16 B aligned.
+TEST(RouterTypes, WorkerConnectionRecordLayout) {
+    EXPECT_EQ(sizeof(saturn::SaturnWorkerConnectionL1), 128u);
+    EXPECT_EQ(offsetof(saturn::SaturnWorkerConnectionL1, free_slots), 16u);
+    EXPECT_EQ(offsetof(saturn::SaturnWorkerConnectionL1, published), 28u);
+    EXPECT_EQ(offsetof(saturn::SaturnWorkerConnectionL1, local_node), 32u);
+    EXPECT_EQ(offsetof(saturn::SaturnWorkerConnectionL1, header_staging), 64u);
+    EXPECT_GE(sizeof(saturn::SaturnWorkerConnectionL1::header_staging), sizeof(SaturnPacketHeader));
+}
+
 TEST(RouterTypes, Constants) {
     EXPECT_EQ(saturn::kNumDmaQueues, 8u);
     EXPECT_EQ(saturn::kDmaQueueDepth, 8u);
@@ -1323,6 +1334,28 @@ TEST(RouterCore, MulticastCreditsPerDestination) {
     for (const auto& d : f.credits.decrements) {
         EXPECT_EQ(d, std::make_pair(uint8_t{0}, uint8_t{9}));
     }
+}
+
+// The Saturn a2a API (a2a/tt-2xx/quasar_saturn/api_impl.h) splits a write into requests of at most 32 KiB, all under
+// one transaction id, and presets that counter to requests x remote destinations before publishing. The router must
+// owe exactly that many decrements: one per request per destination, however many chunks each request takes.
+TEST(RouterCore, A2aSplitWriteOwesOneCreditPerRequestPerDestination) {
+    RouterFixture<> f;
+    constexpr uint8_t kTxn = 0;
+    constexpr uint32_t kRemote = 0b0110;
+    ASSERT_EQ(saturn::remote_node_mask(kRemote | (1u << kLocal), kLocal), kRemote);
+    f.write(0, kRemote, 0x8000, kTxn, 32768);  // 40 KiB a2a write: 32 KiB, then 8 KiB
+    f.write(0, kRemote, 0x10000, kTxn, 8192);
+    for (uint32_t i = 0; i < 64 && !f.core.idle(); i++) {
+        EXPECT_TRUE(f.core.step());
+        f.backend.complete_all();
+    }
+    EXPECT_TRUE(f.core.idle());
+    EXPECT_EQ(f.credits.decrements.size(), 2u * 2u);
+    for (const auto& d : f.credits.decrements) {
+        EXPECT_EQ(d, std::make_pair(uint8_t{0}, kTxn));
+    }
+    EXPECT_EQ(f.status.fails, 0u);
 }
 
 TEST(RouterCore, FullQueueDoesNotBlockOtherDestinations) {

@@ -135,7 +135,9 @@ AddressTable make_mock_address_table(uint32_t num_modules) {
 
 ClusterOfNoc mock_cluster_of_noc(MockModuleAxis) { return single_cluster; }
 
-std::map<std::string, std::string> saturn_worker_defines() { return {{"SATURN_FABRIC_WORKER", "1"}}; }
+std::map<std::string, std::string> saturn_worker_defines() {
+    return {{"SATURN_FABRIC_WORKER", "1"}, {"FABRIC_ALL_TO_ALL", "1"}};
+}
 
 SaturnRouterBuildResult build_saturn_router(
     tt::tt_metal::IDevice* device, MockModuleAxis axis, uint32_t num_modules, bool common_queue_enabled) {
