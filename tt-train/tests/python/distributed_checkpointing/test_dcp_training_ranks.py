@@ -28,7 +28,7 @@ import torch
 import ttnn
 
 # ranks_in_lockstep is an autouse fixture: importing it applies it to this module's tests.
-from dcp_harness import rank_world, ranks_in_lockstep, ranks_in_step
+from dcp_harness import rank_world, ranks_in_lockstep
 from dcp_oracle import Loader, generator_states, perturb_generators
 from dcp_shards import assert_same_shards, assert_some_differ, model_shards
 from tp_block import fresh_tp
@@ -57,11 +57,6 @@ def three_ranks():
         meshes = [int(v) for v in ttnn.distributed_context_allgather_int(mesh_id())]
         assert meshes == [0, 1, 1], f"the descriptor placed the ranks on meshes {meshes}"
         yield rank, root
-
-
-@pytest.fixture(autouse=True)
-def _ranks_in_step(request, three_ranks):
-    ranks_in_step(request.node.nodeid)
 
 
 def _seeded_pair_model(rank: int):

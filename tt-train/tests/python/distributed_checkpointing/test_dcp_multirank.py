@@ -30,7 +30,7 @@ import ttnn
 from dcp_oracle import Loader, advance_generators, host_draws
 
 # ranks_in_lockstep is an autouse fixture: importing it applies it to this module's tests.
-from dcp_harness import ranks_in_lockstep, ranks_in_step, two_rank_world
+from dcp_harness import ranks_in_lockstep, two_rank_world
 from dcp_shards import assert_same_shards, model_shards, optimizer_shards
 from tp_block import TPBlock, fresh_tp, train_step
 
@@ -54,11 +54,6 @@ def two_ranks():
         ]
         assert local == [(0, 2 * rank), (0, 2 * rank + 1)], f"rank {rank} holds {local}"
         yield rank, local, root
-
-
-@pytest.fixture(autouse=True)
-def _ranks_in_step(request, two_ranks):
-    ranks_in_step(request.node.nodeid)
 
 
 def test_ranks_write_their_coordinates(two_ranks):

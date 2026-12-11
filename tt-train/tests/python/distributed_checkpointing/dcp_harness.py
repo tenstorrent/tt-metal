@@ -100,12 +100,15 @@ def run_checked(
 
 
 @pytest.fixture(autouse=True)
-def ranks_in_lockstep():
-    """Ranks that share a mesh must make the same device allocations and frees in the same order. A test can leave
-    device tensors to the cyclic garbage collector, whose runs differ between the ranks (an exception's traceback
-    holds the frames that raised it), so every test ends with a collection on each rank before the next one starts.
-    This barrier is also the only one a test ends with: a rank that fails an assertion skips the rest of its test, and
-    a barrier of the test's own would leave it one collective behind the other rank."""
+def ranks_in_lockstep(request):
+    """Every test of a tt-run module that imports this fixture starts with a step check (``ranks_in_step``), once the
+    module's world fixture has made the world: every test requests it, and pytest sets it up first, being
+    module-scoped. Ranks that share a mesh must make the same device allocations and frees in the same order. A test
+    can leave device tensors to the cyclic garbage collector, whose runs differ between the ranks (an exception's
+    traceback holds the frames that raised it), so every test ends with a collection on each rank before the next one
+    starts. This barrier is also the only one a test ends with: a rank that fails an assertion skips the rest of its
+    test, and a barrier of the test's own would leave it one collective behind the other rank."""
+    ranks_in_step(request.node.nodeid)
     yield
     gc.collect()
     ttnn.distributed_context_barrier()

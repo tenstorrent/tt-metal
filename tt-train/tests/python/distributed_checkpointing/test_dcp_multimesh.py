@@ -25,7 +25,9 @@ import re
 
 import pytest
 import ttnn
-from dcp_harness import ranks_in_step, two_rank_world
+
+# ranks_in_lockstep is an autouse fixture: importing it applies it to this module's tests.
+from dcp_harness import ranks_in_lockstep, two_rank_world
 from dcp_shards import assert_same_shards, model_shards, optimizer_shards
 from tp_block import TPBlock, make_adamw, train_step
 
@@ -67,11 +69,6 @@ def two_meshes():
         local = local_coords()
         assert local == [(0, 0), (0, 1)], f"rank {rank} holds {local}"
         yield rank, local, root
-
-
-@pytest.fixture(autouse=True)
-def _ranks_in_step(request, two_meshes):
-    ranks_in_step(request.node.nodeid)
 
 
 def test_each_mesh_saves_its_own_stage_and_the_shared_layer_once(two_meshes, expect_error):
@@ -137,7 +134,6 @@ def test_each_mesh_saves_its_own_stage_and_the_shared_layer_once(two_meshes, exp
         dcp.MissingKeyError, r"planning the load failed on rank\(s\) \[1\] of 2: rank 1: MissingKeyError: .*extra"
     ):
         dcp.load(path, model=model3)
-    ttnn.distributed_context_barrier()
 
 
 def test_strict_refuses_entries_no_rank_holds_on_every_rank(two_meshes, expect_error):
@@ -151,4 +147,3 @@ def test_strict_refuses_entries_no_rank_holds_on_every_rank(two_meshes, expect_e
         dcp.load(path, model=model)
     lenient = dcp.load(path, model=model, strict=False)
     assert lenient.unexpected and all("/stage1/" in key for key in lenient.unexpected), lenient.unexpected
-    ttnn.distributed_context_barrier()
