@@ -71,7 +71,6 @@ ZoneCsvConsumer::Row ZoneCsvConsumer::row_for(const api::Core& core) {
 }
 
 void ZoneCsvConsumer::operator()(const Batch& batch) {
-    dropped_ += batch.dropped_bytes();
     for (const api::Zone& z : batch.records<api::Zone>()) {
         if (!header_written_) {
             zone_cycles_ += z.end_device_cycles() - z.start_device_cycles();
@@ -145,14 +144,8 @@ void ZoneCsvConsumer::write_csv() {
             r.logical_y);
     }
     std::fflush(f);
-    log_info(
-        tt::LogMetal,
-        "[streaming profiler] zone CSV: wrote {} rows to {} ({} dropped bytes)",
-        rows_.size(),
-        path_,
-        dropped_);
+    log_info(tt::LogMetal, "[streaming profiler] zone CSV: wrote {} rows to {}", rows_.size(), path_);
     rows_.clear();
-    dropped_ = 0;
 }
 
 }  // namespace tt::tt_metal::streaming_profiler

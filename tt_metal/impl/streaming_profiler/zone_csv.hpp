@@ -49,7 +49,6 @@ private:
     std::vector<Row> rows_;
     uint64_t zone_cycles_ = 0;
     int64_t zone_ns_ = 0;
-    uint64_t dropped_ = 0;
 };
 
 }  // namespace tt::tt_metal::streaming_profiler

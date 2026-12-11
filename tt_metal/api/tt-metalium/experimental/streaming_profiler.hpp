@@ -4,7 +4,8 @@
 
 #pragma once
 
-#include <atomic>
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <concepts>
 #include <cstdint>
@@ -15,12 +16,15 @@
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <variant>
+#include <vector>
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/vocabulary/device_types.hpp>
-#include <tt_stl/strong_type.hpp>
+#include <tt/insight/tools/profiler/host/records.hpp>
 
 // The streaming profiler's host API. A callback registered here receives the profiler records that device kernels emit.
+// A record is valid until the callback returns. Copy it to keep it.
 //
 // This API is experimental and may change or be removed without notice.
 //
@@ -66,81 +70,118 @@ inline constexpr std::string_view STALL_ZONE_NAME = "PROFILER-STALL";
 
 // Implementation detail.
 namespace detail {
-inline constexpr uint32_t EVENT_DESCRIPTOR_ID_BITS = 27;
-inline constexpr uint32_t EVENT_DESCRIPTOR_LOCAL_BITS = 14;
-inline constexpr uint32_t EVENT_DESCRIPTOR_TU_COUNT = 1u << (EVENT_DESCRIPTOR_ID_BITS - EVENT_DESCRIPTOR_LOCAL_BITS);
+template <template <typename...> typename T>
+using Insight =
+    T<tt::insight::profiler::Zone,
+      tt::insight::Stall,
+      tt::insight::profiler::Event,
+      tt::insight::profiler::TimestampedData>;
+using InsightBatch = Insight<tt::insight::RecordBatch>;
+using InsightRecord = Insight<std::variant>;
+template <typename R>
+inline constexpr uintptr_t kind_of = std::same_as<R, tt::insight::Stall>                       ? 1
+                                     : std::same_as<R, tt::insight::profiler::Event>           ? 2
+                                     : std::same_as<R, tt::insight::profiler::TimestampedData> ? 3
+                                                                                               : 0;
 
-struct DescriptorTu {
-    std::span<const ObservabilityEventDescriptor* const> descriptors;
-};
-struct DescriptorRegistry {
-    static std::atomic<const DescriptorTu*> tus[EVENT_DESCRIPTOR_TU_COUNT];
-};
-inline constexpr ObservabilityEventDescriptor UNNAMED_DESCRIPTOR{};
+extern std::array<const std::array<Core, 64 * 64>*, 64> chip_cores;
 
-inline const ObservabilityEventDescriptor& descriptor_of(uint32_t descriptor_id) {
-    const DescriptorTu* tu =
-        DescriptorRegistry::tus[descriptor_id >> EVENT_DESCRIPTOR_LOCAL_BITS].load(std::memory_order_acquire);
-    const uint32_t local = descriptor_id & ((1u << EVENT_DESCRIPTOR_LOCAL_BITS) - 1u);
-    const ObservabilityEventDescriptor* s =
-        tu != nullptr && local < tu->descriptors.size() ? tu->descriptors[local] : nullptr;
-    return s != nullptr ? *s : UNNAMED_DESCRIPTOR;
+// tt-insight's first seven processor types are Metal's processors in this order.
+inline Processor processor_of(tt::insight::Processor::Type type) {
+    constexpr std::array processors{
+        Processor::BRISC,
+        Processor::NCRISC,
+        Processor::TRISC0,
+        Processor::TRISC1,
+        Processor::TRISC2,
+        Processor::ERISC0,
+        Processor::ERISC1};
+    return processors[static_cast<size_t>(type)];
 }
 
-struct BatchData;
-using CallbackId = ttsl::StrongType<uint32_t, struct CallbackIdTag>;
-Callback register_callback(std::string name, uint32_t types, std::function<void(const BatchData&)> callback);
-using RecordSpans = std::tuple<std::span<const Zone>, std::span<const TimestampedData>, std::span<const Event>>;
-template <typename T>
-inline constexpr uint32_t record_bit = []<std::size_t... I>(std::index_sequence<I...>) {
-    return ((std::same_as<std::tuple_element_t<I, RecordSpans>, std::span<const T>> ? 1u << I : 0u) | ...);
-}(std::make_index_sequence<std::tuple_size_v<RecordSpans>>());
+inline Core core_of(const tt::insight::Processor& publisher) {
+    const auto* cores = publisher.device_id < chip_cores.size() ? chip_cores[publisher.device_id] : nullptr;
+    Core core = cores != nullptr ? (*cores)[(publisher.tile.y * 64) + publisher.tile.x]
+                                 : Core{.chip_id = static_cast<ChipId>(publisher.device_id)};
+    core.processor = processor_of(publisher.type);
+    return core;
+}
+
+// The function is pure and not inlined so that the compiler can drop a lookup whose result is unused.
+template <typename R>
+[[gnu::pure, gnu::noinline]] const tt::insight::SourceLocation* location_of(const R& record) noexcept {
+    return &record.source_location();
+}
+inline const tt::insight::SourceLocation* location_of(const tt::insight::Stall&) noexcept {
+    static constexpr tt::insight::SourceLocation kNone{};
+    return &kNone;
+}
 }  // namespace detail
 
 /** @brief Base class of every record, holding its observability event's descriptor id, core and program runtime ID. */
 class Record {
+protected:
+    // record_ is the address of tt-insight's record with its kind in the two low bits and kOwned in the third.
+    static constexpr uintptr_t kKind = 3, kOwned = 4;
+    uintptr_t record_ = 0;
+    template <size_t K>
+    const std::variant_alternative_t<K, detail::InsightRecord>& as() const {
+        return *reinterpret_cast<const std::variant_alternative_t<K, detail::InsightRecord>*>(record_ & ~uintptr_t{7});
+    }
+    template <typename F>
+    [[gnu::always_inline]] decltype(auto) visit(F&& f) const {
+        if ((record_ & 2) == 0) {
+            return (record_ & 1) == 0 ? f(as<0>()) : f(as<1>());
+        }
+        return (record_ & 1) == 0 ? f(as<2>()) : f(as<3>());
+    }
+
 public:
     /** @brief The descriptor of the observability event this record came from. */
-    const ObservabilityEventDescriptor& descriptor() const { return detail::descriptor_of(descriptor_id_); }
+    [[gnu::always_inline]] ObservabilityEventDescriptor descriptor() const {
+        return visit([](const auto& r) __attribute__((always_inline)) {
+            const tt::insight::SourceLocation* location = detail::location_of(r);
+            return ObservabilityEventDescriptor{name(r), {location->file, location->line}};
+        });
+    }
     /** @brief The core that emitted the record. */
-    Core core() const {
-        return Core{
-            .logical = CoreCoord(logical_x_, logical_y_),
-            .physical = CoreCoord(physical_x_, physical_y_),
-            .chip_id = chip_id_,
-            .processor = processor_};
+    [[gnu::always_inline]] Core core() const {
+        return visit([](const auto& r) __attribute__((always_inline)) { return detail::core_of(r.publisher()); });
     }
     /** @brief Host runtime ID of the program. */
-    uint32_t runtime_id() const { return runtime_id_; }
+    uint32_t runtime_id() const {
+        return visit([](const auto& r) { return r.context_id(); });
+    }
 
-protected:
-    static std::chrono::steady_clock::time_point tsc_to_steady(int64_t tsc) {
-        const TscToSteadyLine& line = tsc_to_steady_line_;
-        if (tsc < line.from || tsc > line.to) {
-            return refill_tsc_to_steady_line(tsc);
+    Record(const Record& other) :
+        record_(other.visit([&](const auto& r) {
+            return reinterpret_cast<uintptr_t>(new std::remove_cvref_t<decltype(r)>(r)) | (other.record_ & kKind) |
+                   kOwned;
+        })) {}
+    Record(Record&& other) noexcept : record_(std::exchange(other.record_, other.record_ & ~kOwned)) {}
+    Record& operator=(Record other) noexcept {
+        std::swap(record_, other.record_);
+        return *this;
+    }
+    ~Record() {
+        if ((record_ & kOwned) != 0) {
+            visit([](const auto& r) { delete &r; });
         }
     }
 
-    uint64_t device_cycles_ = 0;
-    uint32_t descriptor_id_ = 0;
-    uint32_t runtime_id_ = 0;
-    uint8_t logical_x_ = 0, logical_y_ = 0, physical_x_ = 0, physical_y_ = 0;
-    uint16_t chip_id_ = 0;
-    Processor processor_ = Processor::BRISC;
-    int64_t tsc_ = 0;
-
-private:
-    struct TscToSteadyLine {
-        int64_t from = 0, to = -1;
-        int64_t origin = 0, base_ns = 0;
-        double value = 0.0, slope = 0.0;
-        std::chrono::steady_clock::time_point at(int64_t tsc) const {
-            return std::chrono::steady_clock::time_point(std::chrono::nanoseconds(
-                base_ns + static_cast<int64_t>(std::nearbyint(value + slope * static_cast<double>(tsc - origin)))));
-        }
-    };
-    static std::chrono::steady_clock::time_point refill_tsc_to_steady_line(int64_t tsc);
-    static constinit thread_local TscToSteadyLine tsc_to_steady_line_;
+protected:
+    Record() = default;
+    template <typename R>
+        requires(!std::derived_from<R, Record>)
+    explicit Record(const R& record) : record_(reinterpret_cast<uintptr_t>(&record) | detail::kind_of<R>) {
+        static_assert(
+            alignof(R) >= 8 && std::same_as<R, std::variant_alternative_t<detail::kind_of<R>, detail::InsightRecord>>);
+    }
+    static std::string_view name(const tt::insight::Stall&) { return STALL_ZONE_NAME; }
+    static std::string_view name(const auto& record) { return record.metadata().name; }
+    const tt::insight::Timestamp& published_at() const {
+        return visit([](const auto& r) -> const tt::insight::Timestamp& { return r.published_at(); });
+    }
 };
 
 /**
@@ -151,64 +192,77 @@ private:
  */
 class Zone : public Record {
 public:
+    /** @brief Constructs an empty record. Assign a record to it before you read it. */
+    Zone() = default;
+    explicit Zone(const tt::insight::profiler::Zone& zone) : Record(zone) {}
+    explicit Zone(const tt::insight::Stall& stall) : Record(stall) {}
     /** @brief When the zone opened, on steady_clock. */
-    std::chrono::steady_clock::time_point start_time() const { return tsc_to_steady(tsc_); }
+    std::chrono::steady_clock::time_point start_time() const { return interval().start.time(); }
     /** @brief When the zone closed, on steady_clock. */
-    std::chrono::steady_clock::time_point end_time() const { return tsc_to_steady(end_tsc_); }
+    std::chrono::steady_clock::time_point end_time() const { return interval().end.time(); }
     /** @brief When the zone opened, in host reference cycles (the x86 time-stamp counter). */
-    int64_t start_host_cycles() const { return tsc_; }
+    int64_t start_host_cycles() const { return static_cast<int64_t>(interval().start.host_tsc()); }
     /** @brief When the zone closed, in host reference cycles (the x86 time-stamp counter). */
-    int64_t end_host_cycles() const { return end_tsc_; }
+    int64_t end_host_cycles() const { return static_cast<int64_t>(interval().end.host_tsc()); }
     /** @brief When the zone opened, in the core's own clock cycles. */
-    uint64_t start_device_cycles() const { return device_cycles_; }
+    uint64_t start_device_cycles() const { return interval().start.device_cycles(); }
     /** @brief When the zone closed, in the core's own clock cycles. */
-    uint64_t end_device_cycles() const { return device_cycles_ + duration_cycles_; }
+    uint64_t end_device_cycles() const { return interval().end.device_cycles(); }
     /** @brief Length of the zone. */
-    std::chrono::nanoseconds duration() const { return end_time() - start_time(); }
+    std::chrono::nanoseconds duration() const { return interval().duration(); }
     /** @brief The device's average clock frequency over the zone. */
     double frequency_ghz() const {
-        return static_cast<double>(duration_cycles_) / static_cast<double>(duration().count());
+        return static_cast<double>(end_device_cycles() - start_device_cycles()) /
+               static_cast<double>(duration().count());
     }
 
 private:
-    uint64_t duration_cycles_ = 0;
-    int64_t end_tsc_ = 0;
+    const tt::insight::Interval& interval() const {
+        return (record_ & kKind) == 0 ? as<0>().payload() : as<1>().payload();
+    }
 };
 
 /** @brief Base class of records that mark one instant. */
 class PointRecord : public Record {
 public:
     /** @brief When the event was recorded, on steady_clock. */
-    std::chrono::steady_clock::time_point time() const { return tsc_to_steady(tsc_); }
+    std::chrono::steady_clock::time_point time() const { return published_at().time(); }
     /** @brief When the event was recorded, in host reference cycles (the x86 time-stamp counter). */
-    int64_t host_cycles() const { return tsc_; }
+    int64_t host_cycles() const { return static_cast<int64_t>(published_at().host_tsc()); }
     /** @brief When the event was recorded, in the core's own clock cycles. */
-    uint64_t device_cycles() const { return device_cycles_; }
+    uint64_t device_cycles() const { return published_at().device_cycles(); }
+
+protected:
+    PointRecord() = default;
+    using Record::Record;
 };
 
 /** @brief One DeviceTimestampedData event and the values it recorded. */
 class TimestampedData : public PointRecord {
 public:
     TimestampedData() = default;
-    TimestampedData(const TimestampedData& other);
-    TimestampedData(TimestampedData&& other) noexcept;
-    TimestampedData& operator=(TimestampedData other) noexcept;
-    ~TimestampedData();
-
+    explicit TimestampedData(const tt::insight::profiler::TimestampedData& data) : PointRecord(data) {
+        for (const tt::insight::profiler::Number& number : data.payload()) {
+            values_.push_back(std::visit([](auto value) { return static_cast<uint64_t>(value); }, number));
+        }
+    }
     /** @brief The event's values. */
-    std::span<const uint64_t> payload() const { return {values_, value_count_}; }
+    std::span<const uint64_t> payload() const { return values_; }
 
 private:
-    uint64_t value_count_ = 0;
-    const uint64_t* values_ = nullptr;
+    std::vector<uint64_t> values_;
 };
 
 /** @brief One DeviceRecordEvent. */
-class Event : public PointRecord {};
+class Event : public PointRecord {
+public:
+    Event() = default;
+    explicit Event(const tt::insight::profiler::Event& event) : PointRecord(event) {}
+};
 
 /** @brief A type a Batch can hold: Zone, TimestampedData or Event. */
 template <typename T>
-concept RecordType = detail::record_bit<T> != 0;
+concept RecordType = std::same_as<T, Zone> || std::same_as<T, TimestampedData> || std::same_as<T, Event>;
 
 template <RecordType... Ts>
     requires(sizeof...(Ts) > 0)
@@ -238,24 +292,10 @@ concept BatchCallable = requires { typename detail::CallbackBatch<F>; } && std::
 /**
  * @brief A registered callback, which stays registered until this object is destroyed, reset or assigned over.
  *
- * If the callback is running, unregistering waits for it to return.
+ * Unregistering delivers the records that are still buffered and waits for the running call to return. Close the
+ * devices and unregister a callback before you read its results.
  */
-class [[nodiscard]] Callback {
-public:
-    Callback() = default;
-    Callback(Callback&& other) noexcept;
-    Callback& operator=(Callback&& other) noexcept;
-    ~Callback();
-
-    /** @brief Unregisters the callback. */
-    void reset() noexcept;
-
-private:
-    friend Callback detail::register_callback(
-        std::string name, uint32_t types, std::function<void(const detail::BatchData&)> callback);
-    explicit Callback(detail::CallbackId id) : id_(id) {}
-    detail::CallbackId id_;
-};
+using Callback = tt::insight::CallbackRegistration;
 
 /**
  * @brief Registers a callback to be invoked when streaming profiler records arrive from a device.
@@ -271,12 +311,13 @@ private:
  */
 template <BatchCallable F>
 Callback RegisterCallback(F callback, std::string name = {}) {
-    return detail::register_callback(
-        std::move(name),
-        detail::CallbackBatch<F>::kTypes,
-        [callback = std::move(callback)](const detail::BatchData& data) mutable {
-            callback(detail::CallbackBatch<F>(data));
-        });
+    return tt::insight::register_callback(
+        [callback = std::move(callback),
+         batch = detail::CallbackBatch<F>()](const detail::InsightBatch& records) mutable {
+            batch.assign(records);
+            callback(std::as_const(batch));
+        },
+        std::move(name));
 }
 
 /**
@@ -293,7 +334,7 @@ public:
     template <typename T>
         requires(std::same_as<T, Ts> || ...)
     std::span<const T> records() const {
-        return std::get<std::span<const T>>(data_.records);
+        return {std::get<std::vector<T>>(records_).data(), std::get<T*>(ends_)};
     }
     /**
      * @brief Bytes of device output lost since the callback last ran.
@@ -301,17 +342,47 @@ public:
      * Nonzero if the callback could not keep up with incoming data. Raising TT_METAL_STREAMING_PROFILER_FIFO_MB lets a
      * callback fall further behind before it loses data.
      */
-    uint64_t dropped_bytes() const { return data_.dropped_bytes; }
+    uint64_t dropped_bytes() const { return batch_->lost_byte_count(); }
     /** @brief How many times the cores in this batch waited for the profiler to drain their records. */
-    uint64_t stall_count() const { return data_.stall_count; }
+    uint64_t stall_count() const { return stall_count_; }
 
 private:
     template <BatchCallable F>
     friend Callback RegisterCallback(F callback, std::string name);
-    static constexpr uint32_t kTypes = (detail::record_bit<Ts> | ...);
-    explicit Batch(const detail::BatchData& data) : data_(data) {}
+    Batch() = default;
 
-    detail::BatchData data_;
+    template <typename T, typename... Rs>
+    static size_t room(const tt::insight::RecordBatch<Rs...>& batch) {
+        return ((std::is_constructible_v<T, const Rs&> ? batch.template records<Rs>().size() : 0) + ...);
+    }
+
+    void assign(const detail::InsightBatch& batch) {
+        batch_ = &batch;
+        stall_count_ = batch.records<tt::insight::Stall>().size();
+        const auto first = [&]<typename T>(std::vector<T>& items) {
+            items.resize(std::max(items.size(), room<T>(batch)));
+            return items.data();
+        };
+        std::tuple<Ts*...> next{first(std::get<std::vector<Ts>>(records_))...};
+        batch.visit([&next]<typename R>(const R& record) {
+            (
+                [&] {
+                    if constexpr (std::same_as<Ts, TimestampedData> && std::is_constructible_v<Ts, const R&>) {
+                        *std::get<Ts*>(next)++ = Ts(record);
+                    } else if constexpr (std::is_constructible_v<Ts, const R&>) {
+                        // The old element owns nothing, so it is overwritten without being destroyed.
+                        std::construct_at(std::get<Ts*>(next)++, record);
+                    }
+                }(),
+                ...);
+        });
+        ends_ = next;
+    }
+
+    const detail::InsightBatch* batch_ = nullptr;
+    uint64_t stall_count_ = 0;
+    std::tuple<std::vector<Ts>...> records_;
+    std::tuple<Ts*...> ends_;
 };
 
 /** @brief Returns true if the streaming profiler is currently running on at least one device. */
