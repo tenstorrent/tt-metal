@@ -213,13 +213,15 @@ ttnn::device_operation::ProgramArtifacts IndexedFillProgramFactory::create_progr
     const uint32_t shard_ppb = geo.shard_ppb;
     const uint32_t total_batches_per_core = geo.total_batches_per_core;
 
+    using ttnn::operations::data_movement::indexed_fill::ROW_MAJOR_DFB_SLOT_ALIGNMENT;
+
     uint32_t page_size = 0;
     if (is_tile) {
         page_size = tt::tile_size(dfb_data_format);
     } else {
-        page_size = input_a.padded_shape()[-1] * input_a.element_size();
+        page_size = ttnn::operations::data_movement::indexed_fill::row_major_row_bytes(input_a.tensor_spec());
     }
-    const uint32_t rounded_page_size = is_tile ? page_size : tt::round_up(page_size, 32u);
+    const uint32_t rounded_page_size = is_tile ? page_size : tt::round_up(page_size, ROW_MAJOR_DFB_SLOT_ALIGNMENT);
 
     uint32_t shard_page_size = 0;
     if (is_shard_local) {
@@ -248,9 +250,10 @@ ttnn::device_operation::ProgramArtifacts IndexedFillProgramFactory::create_progr
     // Use shard geometry for the shard_local path, full aligned pages for the generic path.
     const uint32_t kernel_page_size =
         is_shard_local ? shard_page_size : (is_native ? page_size : generic_aligned_page_size);
-    const uint32_t kernel_rounded_page_size = is_shard_local ? tt::round_up(shard_page_size, 32u)
-                                              : is_native    ? rounded_page_size
-                                                             : generic_aligned_page_size;
+    const uint32_t kernel_rounded_page_size = is_shard_local
+                                                  ? tt::round_up(shard_page_size, ROW_MAJOR_DFB_SLOT_ALIGNMENT)
+                                              : is_native ? rounded_page_size
+                                                          : generic_aligned_page_size;
     const uint32_t batch_size_in_pages = is_shard_local ? shard_ppb : inner_count;
     const uint32_t total_pages_in_shard = total_batches_per_core * shard_ppb;
     const uint32_t batch_page_size = tt::round_up(static_cast<uint32_t>(b * sizeof(uint32_t)), 32u);
@@ -327,7 +330,10 @@ ttnn::device_operation::ProgramArtifacts IndexedFillProgramFactory::create_progr
                 TensorBinding{.tensor_parameter_name = IF_INPUT_A, .accessor_name = "input_a"},
                 TensorBinding{.tensor_parameter_name = IF_INPUT_B, .accessor_name = "input_b"},
             },
-        .compile_time_args = {{"page_size", kernel_page_size}, {"mode", kernel_mode}},
+        .compile_time_args =
+            {{"page_size", kernel_page_size},
+             {"shard_page_stride", tt::round_up(kernel_page_size, ROW_MAJOR_DFB_SLOT_ALIGNMENT)},
+             {"mode", kernel_mode}},
         .runtime_arg_schema =
             {.runtime_arg_names =
                  {// Read in every path:

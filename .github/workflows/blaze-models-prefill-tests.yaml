@@ -9,7 +9,7 @@ on:
       # selection, so ids must stay snake_case (hyphenated ids like enable-lto are
       # ignored) and must be valid matrix tokens. Nothing ticked runs everything,
       # which is what the nightly schedule does.
-      # workflow_dispatch allows at most 25 inputs; 18 are used.
+      # workflow_dispatch allows at most 25 inputs; 19 are used.
       kimi_k3:
         type: boolean
         default: false
@@ -42,6 +42,10 @@ on:
         type: boolean
         default: false
         description: "GLM > glm_components_suite"
+      glm54_sc1:
+        type: boolean
+        default: false
+        description: "GLM-5.4 > glm54_sc1 (single-galaxy SC1 perf leg)"
       minimax_m3:
         type: boolean
         default: false
@@ -262,6 +266,10 @@ jobs:
             title: "(Kimi-K3.1) packed disaggregated prefill SC4 [RING,RING] perf"
             sc4_only: true
             ref: sc4_rr
+          # sc4 alone: GLM-5.4 runs only its four-stage production placement.
+          - model: glm54
+            title: "(GLM-5.4-744B) disaggregated prefill SC4 perf"
+            sc4_only: true
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
         timeout-minutes: 20

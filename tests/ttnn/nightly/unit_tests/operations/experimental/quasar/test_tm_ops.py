@@ -692,6 +692,19 @@ def test_quasar_pad_rm_sharded_width_only_bfloat16_value(device, pad_value):
     assert torch.equal(tt_output, expected)
 
 
+@_SKIP_BLOCK_FLOAT_ON_QUASAR
+@pytest.mark.parametrize("dtype", [ttnn.bfloat8_b, ttnn.bfloat4_b])
+@pytest.mark.parametrize("shape, padding", [([2, 8], [0, 8]), ([30, 60], [3, 40])])
+def test_quasar_pad_tile_block_float_nonzero_fill(dtype, shape, padding, device):
+    # A width that is not a multiple of 16 shares the last block-float block with the pad value; the pad must keep it.
+    torch_input_tensor = torch.ones(shape, dtype=torch.bfloat16)
+    tt_input = ttnn.from_torch(torch_input_tensor, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    output = ttnn.experimental.quasar.pad(tt_input, [(0, p) for p in padding], 5.0)
+    expected = torch.nn.functional.pad(torch_input_tensor, [0, padding[1], 0, padding[0]], value=5.0)
+    assert output.dtype == dtype
+    assert torch.equal(ttnn.to_torch(output), expected)
+
+
 def test_quasar_pad_tile_rank1(device):
     torch_input_tensor = torch.rand(40, dtype=torch.bfloat16)
     tt_input = ttnn.from_torch(torch_input_tensor, layout=ttnn.TILE_LAYOUT, device=device)
@@ -1020,7 +1033,7 @@ def test_quasar_untilize_with_unpadding_l1_output_reserved_in_budget(device, inp
     in_tile_bytes = bf16_tile_bytes if input_dtype == ttnn.bfloat16 else bf8_tile_bytes
     info = ttnn._ttnn.reports.get_device_info(device)
     num_banks = info.l1_num_banks
-    l1_alignment, dram_alignment = ttnn.get_l1_alignment(), ttnn.get_dram_alignment()
+    l1_alignment, dram_alignment = ttnn.get_l1_alignment(device), ttnn.get_dram_alignment(device)
 
     def align(value, alignment):
         return -(-value // alignment) * alignment
@@ -1841,3 +1854,28 @@ def test_quasar_transpose_rm_subaligned_output_wider_than_tensor_raises(device, 
     tt_in = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, device=device)
     with expect_error(RuntimeError, "exceeds the tensor width"):
         ttnn.experimental.quasar.transpose(tt_in, 0, 3, memory_config=_width_shard_config(device, 1, 3072, 4))
+
+
+# The copy's host op rejects a new shape whose volume overflows.
+def test_quasar_reshape_rejects_overflowing_volume(device, expect_error):
+    x = ttnn.from_torch(torch.randn(1, 1, 32, 32, dtype=torch.bfloat16), layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    with expect_error(RuntimeError, "Invalid arguments to reshape: the volume of the new shape overflows"):
+        ttnn.experimental.quasar.reshape(x, [-1, 65536, 65536, 65536, 65536])
+
+
+# Data-moving reshapes through the Quasar copy's RM and tiled factories (interleaved DRAM).
+@pytest.mark.parametrize(
+    "layout, input_shape, output_shape",
+    [
+        (ttnn.ROW_MAJOR_LAYOUT, (1, 2, 32, 64), (1, 2, 64, 32)),
+        (ttnn.ROW_MAJOR_LAYOUT, (2, 3, 10, 24), (1, 6, 24, 10)),
+        (ttnn.TILE_LAYOUT, (1, 2, 64, 96), (1, 2, 96, 64)),
+        (ttnn.TILE_LAYOUT, (1, 1, 64, 64), (1, 2, 32, 64)),
+    ],
+    ids=["rm_last_dim", "rm_unaligned", "tile_last_dim", "tile_split_rows"],
+)
+def test_quasar_reshape_interleaved(device, layout, input_shape, output_shape):
+    torch_input = torch.randn(input_shape, dtype=torch.bfloat16)
+    tt_input = ttnn.from_torch(torch_input, layout=layout, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    tt_output = ttnn.experimental.quasar.reshape(tt_input, output_shape)
+    assert torch.equal(ttnn.to_torch(tt_output), torch_input.reshape(output_shape))
