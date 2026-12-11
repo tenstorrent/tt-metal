@@ -47,6 +47,7 @@ from helpers.test_variant_parameters import (
     DEST_SYNC,
     LOOP_FACTOR,
     MATH_FIDELITY,
+    MATH_INIT_FORMAT,
     MATH_OP,
     NUM_BLOCKS,
     NUM_FACES,
@@ -190,6 +191,7 @@ def test_eltwise_binary_reuse_dest_quasar(
     is_perf=False,
     perf_report=None,
     dest_acc=DestAccumulation.No,
+    math_init_format=None,
 ):
 
     tile_rows, tile_cols = tile_dimensions
@@ -312,7 +314,8 @@ def test_eltwise_binary_reuse_dest_quasar(
             MATH_OP(mathop=mathop),
             REUSE_DEST_TYPE(reuse_dest_type),
             DEST_SYNC(dest_sync),
-        ],
+        ]
+        + ([MATH_INIT_FORMAT(math_init_format)] if math_init_format else []),
         "runtimes": [
             generate_input_dim(
                 input_dimensions,
@@ -500,4 +503,47 @@ def test_eltwise_binary_reuse_dest_wide_dest_quasar(
         [PerfRunType.L1_TO_L1],
         1,
         dest_acc=dest_acc,
+    )
+
+
+# Quasar has no math format reconfig, so a kernel can change its operand format after init and run the execute
+# without a re-init. Float16_b data on a 16-bit Dest reaches the source register narrow, which is one phase; init was
+# given Float16, which is the full HiFi schedule. Every phase after the first adds zero on data with no low mantissa
+# bits, so the multiply must follow the schedule init chose and give the plain product.
+@pytest.mark.quasar
+@parametrize(
+    formats=[InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)],
+    mathop=[MathOperation.Elwmul],
+    math_fidelity=[MathFidelity.HiFi2, MathFidelity.HiFi3, MathFidelity.HiFi4],
+    reuse_dest_type=[
+        EltwiseBinaryReuseDestType.DEST_TO_SRCA,
+        EltwiseBinaryReuseDestType.DEST_TO_SRCB,
+    ],
+    dest_sync=[DestSync.Half],
+    tile_dimensions=runtime(lambda: [BASELINE_TILE_DIMENSIONS]),
+    input_dimensions=runtime(reuse_dest_input_dimensions),
+    output_dimensions=runtime(valid_output_dimensions),
+)
+def test_eltwise_binary_reuse_dest_init_format_change_quasar(
+    formats,
+    mathop,
+    reuse_dest_type,
+    math_fidelity,
+    dest_sync,
+    tile_dimensions,
+    input_dimensions,
+    output_dimensions,
+):
+    test_eltwise_binary_reuse_dest_quasar(
+        formats,
+        mathop,
+        reuse_dest_type,
+        math_fidelity,
+        dest_sync,
+        tile_dimensions,
+        input_dimensions,
+        output_dimensions,
+        [PerfRunType.L1_TO_L1],
+        1,
+        math_init_format=DataFormat.Float16,
     )

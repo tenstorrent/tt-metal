@@ -121,8 +121,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
         DataFormat math_format = static_cast<DataFormat>(formats.math);
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
+#ifdef MATH_INIT_FORMAT
+        // Format change without a re-init: init gets another source format than the data (and the execute below) has.
+        const DataFormat init_format = MATH_INIT_FORMAT;
+#else
+        const DataFormat init_format = math_format;
+#endif
         _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE, ENABLE_DIRECT_INDEXING>(
-            static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math), tensor_shape, ACC_TO_DEST);
+            init_format, init_format, tensor_shape, ACC_TO_DEST);
 
         PROFILER_SYNC();
     }
