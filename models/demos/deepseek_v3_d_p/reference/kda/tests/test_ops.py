@@ -14,7 +14,7 @@ from models.demos.deepseek_v3_d_p.reference.kda.ops import (
     kda_recurrent_reference,
     sigmoid_gated_rms_norm_reference,
 )
-from tests.ttnn.unit_tests.operations.experimental.kda.kda_test_utils import assert_accurate, assert_equal
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 
 
 def test_causal_convolution_split_equivalence() -> None:
@@ -45,9 +45,11 @@ def test_gate_formulas() -> None:
     raw = torch.tensor([[[[-2.0, 0.5], [1.0, 3.0]]]])
     a_log = torch.log(torch.tensor([[[[2.0], [4.0]]]]))
     bias = torch.tensor([0.1, -0.2, 0.3, -0.4])
-    assert_equal(-a_log.exp() * F.softplus(raw + bias.reshape(1, 1, 2, 2)), kda_gate_reference(raw, a_log, bias))
+    assert_equal(
+        -a_log.exp() * F.softplus(raw + bias.reshape(1, 1, 2, 2)), kda_gate_reference(raw, a_log, bias), name="gate"
+    )
     bounded = kda_gate_reference(raw, a_log, bias, lower_bound=-5.0)
-    assert_equal(-5.0 * torch.sigmoid(a_log.exp() * (raw + bias.reshape(1, 1, 2, 2))), bounded)
+    assert_equal(-5.0 * torch.sigmoid(a_log.exp() * (raw + bias.reshape(1, 1, 2, 2))), bounded, name="bounded gate")
     assert bool(((-5.0 <= bounded) & (bounded <= 0.0)).all())
 
 
@@ -73,8 +75,8 @@ def test_vector_decay_reduces_to_scalar_recurrence() -> None:
         state += torch.einsum("bhk,bhv->bhkv", k_norm[:, token], beta[:, token].unsqueeze(-1) * residual)
         scalar_outputs.append(torch.einsum("bhk,bhkv->bhv", q_norm[:, token], state))
     scalar_output = torch.stack(scalar_outputs, dim=1)
-    assert_accurate(scalar_output, vector_output, pcc_threshold=0.999999, nrmse_threshold=1e-06)
-    assert_accurate(state, vector_state, pcc_threshold=0.999999, nrmse_threshold=1e-06)
+    assert_accurate(scalar_output, vector_output, name="output", pcc_threshold=0.999999, nrmse_threshold=1e-06)
+    assert_accurate(state, vector_state, name="state", pcc_threshold=0.999999, nrmse_threshold=1e-06)
 
 
 def test_float64_recurrence_resolves_decay_below_float32_spacing() -> None:
@@ -125,4 +127,4 @@ def test_output_norm_uses_sigmoid_gate() -> None:
     weight = torch.tensor([0.5, 1.0, 1.5])
     expected = inputs * torch.rsqrt(inputs.square().mean(dim=-1, keepdim=True) + 1e-5)
     expected = expected * weight * torch.sigmoid(gate)
-    assert_equal(expected, sigmoid_gated_rms_norm_reference(inputs, gate, weight, eps=1e-5))
+    assert_equal(expected, sigmoid_gated_rms_norm_reference(inputs, gate, weight, eps=1e-5), name="output")

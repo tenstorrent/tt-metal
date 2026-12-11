@@ -8,13 +8,16 @@
 #include <functional>
 #include <random>
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/mesh_workload.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include "tt_metal/test_utils/deprecated/tensor.hpp"
-#include <tt-metalium/tilize_utils.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 
 using std::vector;
@@ -183,9 +186,7 @@ static bool test_sdpa_reduce_c(
 
     tt_metal::distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
 
-    tt_metal::Program program = tt_metal::CreateProgram(*mesh_device);
-
-    CoreCoord core = {0, 0};
+    const NodeCoord node{0, 0};
 
     auto cb_df = tt::DataFormat::Float16_b;
     // Genuine 16x32 tile (num_faces=2) => tile height 16; full 32x32 (num_faces=4) => height 32.
@@ -196,92 +197,92 @@ static bool test_sdpa_reduce_c(
     uint32_t qk_im_num_tiles = q_chunk_size * k_chunk_size;
     uint32_t stats_num_tiles = q_chunk_size;
 
-    auto qk_im_shard_spec = tt::tt_metal::ShardSpecBuffer(
-        CoreRangeSet(std::set<CoreRange>({CoreRange(core, core)})),
-        {q_chunk_size * tile_height, k_chunk_size * tt::constants::TILE_WIDTH},
-        tt::tt_metal::ShardOrientation::ROW_MAJOR,
-        {tile_height, tt::constants::TILE_WIDTH},
-        {q_chunk_size, k_chunk_size});
-    auto stats_shard_spec = tt::tt_metal::ShardSpecBuffer(
-        CoreRangeSet(std::set<CoreRange>({CoreRange(core, core)})),
-        {stats_num_tiles * tile_height, tt::constants::TILE_WIDTH},
-        tt::tt_metal::ShardOrientation::ROW_MAJOR,
-        {tile_height, tt::constants::TILE_WIDTH},
-        {stats_num_tiles, 1});
-    auto one_tile_shard_spec = tt::tt_metal::ShardSpecBuffer(
-        CoreRangeSet(std::set<CoreRange>({CoreRange(core, core)})),
-        {tile_height, tt::constants::TILE_WIDTH},
-        tt::tt_metal::ShardOrientation::ROW_MAJOR,
-        {tile_height, tt::constants::TILE_WIDTH},
-        {1, 1});
-
-    auto make_sharded_l1_buffer = [&](uint32_t size, const ShardSpecBuffer& shard_spec) {
-        return tt_metal::distributed::MeshBuffer::create(
-            tt_metal::distributed::ReplicatedBufferConfig{.size = size},
-            {
-                .page_size = cb_tile_size,
-                .buffer_type = tt::tt_metal::BufferType::L1,
-                .sharding_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::HEIGHT_SHARDED),
-            },
-            mesh_device.get());
+    // Each buffer of the kernel is a height-sharded L1 tensor with a single shard on the kernel's core, of
+    // tiles_h x tiles_w tiles of tile_height x TILE_WIDTH bfloat16.
+    auto make_sharded_l1_tensor = [&](uint32_t tiles_h, uint32_t tiles_w) {
+        const Shape shape{tiles_h * tile_height, tiles_w * tt::constants::TILE_WIDTH};
+        MemoryConfig memory_config{
+            TensorMemoryLayout::HEIGHT_SHARDED,
+            BufferType::L1,
+            ShardSpec{
+                CoreRangeSet(std::set<CoreRange>({CoreRange(CoreCoord(0, 0), CoreCoord(0, 0))})),
+                {shape[0], shape[1]},
+                ShardOrientation::ROW_MAJOR}};
+        TensorSpec spec(
+            shape,
+            TensorLayout(
+                DataType::BFLOAT16,
+                PageConfig(Layout::TILE, tt::tt_metal::Tile({tile_height, tt::constants::TILE_WIDTH})),
+                memory_config));
+        return MeshTensor::allocate_on_device(*mesh_device, spec);
     };
 
-    auto qk_im_buffer = make_sharded_l1_buffer(qk_im_num_tiles * cb_tile_size, qk_im_shard_spec);
-    auto prev_max_buffer = make_sharded_l1_buffer(stats_num_tiles * cb_tile_size, stats_shard_spec);
-    auto out_max_buffer = make_sharded_l1_buffer(stats_num_tiles * cb_tile_size, stats_shard_spec);
-    auto identity_scale_buffer = make_sharded_l1_buffer(cb_tile_size, one_tile_shard_spec);
+    MeshTensor qk_im_tensor_l1 = make_sharded_l1_tensor(q_chunk_size, k_chunk_size);
+    MeshTensor prev_max_tensor_l1 = make_sharded_l1_tensor(stats_num_tiles, 1);
+    MeshTensor out_max_tensor_l1 = make_sharded_l1_tensor(stats_num_tiles, 1);
+    MeshTensor identity_scale_tensor_l1 = make_sharded_l1_tensor(1, 1);
+    const distributed::MeshBuffer* qk_im_buffer = &qk_im_tensor_l1.mesh_buffer();
+    const distributed::MeshBuffer* prev_max_buffer = &prev_max_tensor_l1.mesh_buffer();
+    const distributed::MeshBuffer* out_max_buffer = &out_max_tensor_l1.mesh_buffer();
+    const distributed::MeshBuffer* identity_scale_buffer = &identity_scale_tensor_l1.mesh_buffer();
 
-    // Create CBs and point them to sharded buffers
-    auto cb_qk_im_id = tt::CBIndex::c_0;
-    auto cb_qk_im_config = tt::tt_metal::CircularBufferConfig(qk_im_num_tiles * cb_tile_size, {{cb_qk_im_id, cb_df}})
-                               .set_page_size(cb_qk_im_id, cb_tile_size)
-                               .set_globally_allocated_address(*qk_im_buffer->get_reference_buffer());
-    tt_metal::CreateCircularBuffer(program, core, cb_qk_im_config);
+    // Metal 2.0 program: one compute kernel with four DataflowBuffers, each of which it both produces and consumes
+    // (a self-loop) and each of which borrows the memory of one of the L1 tensors, so the kernel works on the tiles
+    // the host preloaded there (as the Gen 1 circular buffers on globally allocated addresses did).
+    const KernelSpecName COMPUTE{"compute"};
+    struct BorrowedBuffer {
+        std::string name;
+        uint32_t num_tiles;
+        const MeshTensor* tensor;
+    };
+    const std::vector<BorrowedBuffer> borrowed_buffers = {
+        {"qk_im", qk_im_num_tiles, &qk_im_tensor_l1},
+        {"prev_max", stats_num_tiles, &prev_max_tensor_l1},
+        {"out_max", stats_num_tiles, &out_max_tensor_l1},
+        {"scale", 1, &identity_scale_tensor_l1},
+    };
 
-    auto cb_prev_max_id = tt::CBIndex::c_1;
-    auto cb_prev_max_config =
-        tt::tt_metal::CircularBufferConfig(stats_num_tiles * cb_tile_size, {{cb_prev_max_id, cb_df}})
-            .set_page_size(cb_prev_max_id, cb_tile_size)
-            .set_globally_allocated_address(*prev_max_buffer->get_reference_buffer());
-    tt_metal::CreateCircularBuffer(program, core, cb_prev_max_config);
+    KernelSpec compute_spec{
+        .unique_id = COMPUTE,
+        .source = kernel_path,
+        .num_threads = 1,
+        .compiler_options = {.defines = {{"EXP_APPROX_MODE", "0"}, {"REDUCE_GRANULARITY", "1"}}},
+        .compile_time_args =
+            {{"Sq_chunk_t", q_chunk_size},
+             {"Sk_chunk_t", k_chunk_size},
+             {"do_eltwise", static_cast<uint32_t>(do_eltwise_max ? 1 : 0)},
+             {"num_faces", num_faces}},
+        .hw_config =
+            ComputeHardwareConfig{
+                .fpu_math_fidelity = MathFidelity::HiFi2,
+                .sfpu_precision_mode = Precision::Precise,
+                .enable_32_bit_dest = fp32_dest_acc_en,
+            },
+    };
+    ProgramSpec spec{.name = "sdpa_reduce_c"};
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {ProgramRunArgs::KernelRunArgs{.kernel = COMPUTE}};
+    for (const auto& buffer : borrowed_buffers) {
+        const DFBSpecName dfb_name{buffer.name};
+        const TensorParamName tensor_name{buffer.name + "_tensor"};
+        spec.dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = dfb_name,
+            .entry_size = static_cast<uint32_t>(cb_tile_size),
+            .num_entries = buffer.num_tiles,
+            .data_format_metadata = cb_df,
+            .borrowed_from = tensor_name,
+        });
+        spec.tensor_parameters.push_back(
+            TensorParameter{.unique_id = tensor_name, .spec = buffer.tensor->tensor_spec()});
+        compute_spec.dfb_bindings.push_back(ProducerOf(dfb_name, buffer.name));
+        compute_spec.dfb_bindings.push_back(ConsumerOf(dfb_name, buffer.name));
+        run_args.tensor_args.insert({tensor_name, TensorArgument{*buffer.tensor}});
+    }
+    spec.kernels = {compute_spec};
+    spec.work_units = {WorkUnitSpec{.name = "main", .kernels = {COMPUTE}, .target_nodes = node}};
 
-    auto cb_out_max_id = tt::CBIndex::c_2;
-    auto cb_out_max_config =
-        tt::tt_metal::CircularBufferConfig(stats_num_tiles * cb_tile_size, {{cb_out_max_id, cb_df}})
-            .set_page_size(cb_out_max_id, cb_tile_size)
-            .set_globally_allocated_address(*out_max_buffer->get_reference_buffer());
-    tt_metal::CreateCircularBuffer(program, core, cb_out_max_config);
-
-    auto cb_identity_scale_id = tt::CBIndex::c_3;
-    auto cb_identity_scale_config =
-        tt::tt_metal::CircularBufferConfig(1 * cb_tile_size, {{cb_identity_scale_id, cb_df}})
-            .set_page_size(cb_identity_scale_id, cb_tile_size)
-            .set_globally_allocated_address(*identity_scale_buffer->get_reference_buffer());
-    tt_metal::CreateCircularBuffer(program, core, cb_identity_scale_config);
-
-    std::vector<uint32_t> compute_kernel_args = {
-        cb_qk_im_id,
-        cb_prev_max_id,
-        cb_out_max_id,
-        cb_identity_scale_id,
-        q_chunk_size,
-        k_chunk_size,
-        static_cast<uint32_t>(do_eltwise_max ? 1 : 0),
-        num_faces};
-    std::map<std::string, std::string> compute_defines;
-    compute_defines["EXP_APPROX_MODE"] = "0";
-    compute_defines["REDUCE_GRANULARITY"] = "1";
-
-    tt_metal::CreateKernel(
-        program,
-        kernel_path,
-        core,
-        tt_metal::ComputeConfig{
-            .math_fidelity = MathFidelity::HiFi2,
-            .fp32_dest_acc_en = fp32_dest_acc_en,
-            .math_approx_mode = false,
-            .compile_args = compute_kernel_args,
-            .defines = compute_defines});
+    tt_metal::Program program = Program(*mesh_device, spec);
+    program.set_program_run_args(run_args);
 
     // Prepare inputs. For a genuine 16x32 tiny tile the operand rows are q_chunk_size*16 and the tile
     // layout is F0(16x16)|F1(16x16) (tilize_16x32); the full 32x32 path keeps tilize_nfaces.
@@ -338,8 +339,18 @@ static bool test_sdpa_reduce_c(
     return pass;
 }
 
-// NIGHTLY_ prefix ensures this test only runs in nightly CI pipelines
+// The NIGHTLY_ prefix keeps this test out of the regular pipelines, which filter out *NIGHTLY_*
+// (tests/scripts/run_cpp_unit_tests.sh).
 TEST_F(UnitMeshCQSingleCardSharedFixture, NIGHTLY_SdpaReduceC) {
+    // Ported to Metal 2.0, but it cannot be built for Quasar yet: the reduce_c kernel includes the TT-NN SDPA kernel
+    // library (sdpa/device/kernels/compute/compute_common.hpp), which needs
+    // experimental/llk_sfpu/ckernel_sfpu_sdpa.h, and that LLK exists only for Wormhole and Blackhole
+    // (tt_metal/hw/ckernels/{wormhole_b0,blackhole}); the kernel build fails on Quasar with "No such file".
+    // The two reduce_block_max_row kernels would additionally need pack_init() when the pack destination changes.
+    if (this->devices_[0]->arch() == tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "Skipped on Quasar: the SDPA reduce kernels need experimental/llk_sfpu/ckernel_sfpu_sdpa.h, "
+                        "an LLK that exists only for Wormhole and Blackhole, so they cannot be built for Quasar.";
+    }
     bool pass = true;
 
     /**

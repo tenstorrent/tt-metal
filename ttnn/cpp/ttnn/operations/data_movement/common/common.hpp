@@ -2,6 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <concepts>
+#include <functional>
+#include <optional>
+#include <type_traits>
 #include <utility>
 
 #include "ttnn/operations/data_movement/squeeze/squeeze.hpp"
@@ -37,6 +41,32 @@ inline bool requires_unpack_to_dest(tt::DataFormat fmt) {
 inline bool requires_unpack_to_dest(tt::tt_metal::DataType dtype) {
     return dtype == tt::tt_metal::DataType::FLOAT32 || dtype == tt::tt_metal::DataType::INT32 ||
            dtype == tt::tt_metal::DataType::UINT32;
+}
+
+// Datacopy ops (clone/copy/sharding/tilize) convert dtype via the unpack/pack format conversion,
+// which reinterprets integer<->float bits instead of converting the value. Only pairs listed here
+// preserve values; others must go through ttnn.typecast's SFPU kernel.
+inline bool is_datacopy_safe_dtype_conversion(tt::tt_metal::DataType src, tt::tt_metal::DataType dst) {
+    using tt::tt_metal::DataType;
+    if (src == dst) {
+        return true;
+    }
+    // Float formats convert between each other through the packer (precision only, no value drift).
+    if (tt::tt_metal::is_floating_point(src) && tt::tt_metal::is_floating_point(dst)) {
+        return true;
+    }
+    // Same-bit-width integer aliases: packer keeps the bit pattern and the value is preserved.
+    const bool int32_uint32 =
+        (src == DataType::INT32 && dst == DataType::UINT32) || (src == DataType::UINT32 && dst == DataType::INT32);
+    const bool uint8_wide_int = src == DataType::UINT8 && (dst == DataType::INT32 || dst == DataType::UINT32);
+    return int32_uint32 || uint8_wide_int;
+}
+
+// SrcA turns a BFLOAT16 NaN into inf and -0.0 into +0.0 (#67719); as UInt16 the same bits pass through unchanged.
+// Only for compute kernels that move data without arithmetic (tilize, transpose, untilize): never use it where the
+// FPU/SFPU does math on the values. Quasar has no UInt16 unpack, so it keeps Float16_b.
+inline tt::DataFormat bit_exact_compute_format(tt::DataFormat fmt, tt::ARCH arch) {
+    return fmt == tt::DataFormat::Float16_b && arch != tt::ARCH::QUASAR ? tt::DataFormat::UInt16 : fmt;
 }
 
 // Deprecated: use requires_unpack_to_dest(fmt) directly. Kept until all callers migrate.
@@ -234,6 +264,30 @@ BlockPlan make_block_plan(
 // sweep, #56622), so Quasar keeps every tilize block at or under this width.
 constexpr uint32_t QUASAR_MAX_TILIZE_BLOCK_TILES = 128;
 
+// The part of make_block_plan's split that free L1 (and `max_block_tiles`) decides. When the
+// unconstrained block is over that limit, the split falls back to the smaller `sizes` (nullopt if
+// none fits); everything else in the plan follows from the shapes and the grid. Two calls with
+// equal attributes and tensor specs build the same plan exactly when this is equal, so a
+// compute_program_hash can key on it per dispatch without building the plan. Pass the same
+// `max_block_tiles` as to make_block_plan. The output is given by its padded shape, since a hash has
+// no output tensor.
+struct BlockL1Fit {
+    bool limited = false;
+    std::optional<ttnn::NcoresWHsb> sizes;
+};
+
+BlockL1Fit block_l1_fit(
+    BlockDirection direction,
+    BlockCoreOrder core_order,
+    const Tensor& input_tensor,
+    const ttnn::Shape& output_padded_shape,
+    uint32_t input_single_tile_size,
+    uint32_t output_single_tile_size,
+    uint32_t tile_height,
+    uint32_t tile_width,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
+    std::optional<uint32_t> max_block_tiles = std::nullopt);
+
 // The buffer set whose block width this core was assigned. Asserts the core belongs to exactly one
 // set: an unmatched core silently defaulting to `full_set` would bind the wrong-width buffers, and
 // a downstream size check only catches that when the widths happen to differ numerically.
@@ -295,8 +349,10 @@ uint32_t get_pending_l1_output_reservation(
 // for `input_dtype`: block floats cannot exist in ROW_MAJOR, so a BFLOAT8_B input is written out as
 // BFLOAT16. The device operations' compute_output_specs and the composites' L1 accounting (output
 // tile size, pending L1 output reservation) must all agree on this, so they all go through here.
+// MX tiles (Quasar) are expanded to Float16_b by the unpacker and cannot exist in ROW_MAJOR either, so they
+// also come out as BFLOAT16.
 constexpr DataType untilize_output_dtype(DataType input_dtype) {
-    return input_dtype == DataType::BFLOAT8_B ? DataType::BFLOAT16 : input_dtype;
+    return (input_dtype == DataType::BFLOAT8_B || tt::tt_metal::is_mx(input_dtype)) ? DataType::BFLOAT16 : input_dtype;
 }
 
 ttnn::Tensor pad_to_tile_vol(
@@ -307,6 +363,10 @@ uint32_t wrap_index(int index, int size);
 uint16_t float_to_uint16(float f);
 
 uint32_t pack_two_uint16_into_uint32(std::pair<uint16_t, uint16_t> two_uint16s);
+
+// Packs `value` as `dtype` into a 32-bit word; 16-bit types fill both halves, UINT8 fills all four bytes,
+// UINT8 and 32-bit integers truncate, integer types saturate.
+uint32_t pack_scalar_into_uint32(DataType dtype, float value);
 
 template <typename OpOutputType, typename... OpInputTypes>
 struct MassagedOperationParams {
@@ -480,8 +540,119 @@ uint32_t per_shard_page_size_bytes(const ttnn::Tensor& tensor, uint32_t row_byte
 // Always false for HEIGHT sharding. TensorSpec requires a HEIGHT-sharded tensor's shard width to equal
 // the tensor width, so for RM one page is a whole tensor row, which `noc_async_*_sharded` moves in a
 // single transfer of the size the caller asks for, using the page size only as the distance between pages.
-bool has_subaligned_shard_row(const tt::tt_metal::MemoryConfig& memory_config, uint32_t element_size);
+bool has_subaligned_shard_row(
+    const tt::tt_metal::distributed::MeshDevice& device,
+    const tt::tt_metal::MemoryConfig& memory_config,
+    uint32_t element_size);
+
+// has_subaligned_shard_row on `tensor`'s device. False for a host or deallocated tensor, which has no device to
+// read the alignment from: it never reaches a device program, and the operation's validation rejects it.
+bool has_subaligned_shard_row(
+    const ttnn::Tensor& tensor, const tt::tt_metal::MemoryConfig& memory_config, uint32_t element_size);
+
+// True for a ROW_MAJOR tensor whose rows each span several pages (BLOCK or WIDTH sharding, or an ND shard
+// narrower than the row) when one page, a shard row, is not a multiple of the buffer alignment. That is
+// has_subaligned_shard_row for the tensor's actual spec: it also covers ND shard specs, and it is false for a
+// shard as wide as the row, which `noc_async_*_sharded` move in one transfer.
+bool has_subaligned_split_row(
+    const tt::tt_metal::distributed::MeshDevice& device, const tt::tt_metal::TensorSpec& spec);
+
+// True for a ROW_MAJOR tensor whose squeezed page grid no longer says how many pages a row has, so
+// `noc_async_*_sharded` place every row after the first at the wrong pages. Either the rows span several pages
+// and the buffer folds the shard's outer dims into them (e.g. a BLOCK/WIDTH shard one row high on two or more
+// shard columns), or a shard as wide as the row leaves the row count as the grid's innermost dim (an ND shard
+// whose height doesn't divide the tensor's).
+bool has_folded_split_row(const tt::tt_metal::TensorSpec& spec);
+
+// True when `noc_async_*_sharded` can't move this tensor's rows correctly: has_subaligned_split_row or
+// has_folded_split_row.
+bool needs_interleaved_row_staging(
+    const tt::tt_metal::distributed::MeshDevice& device, const tt::tt_metal::TensorSpec& spec);
+
+namespace detail {
+
+// False when no ROW_MAJOR tensor with this config has rows that span several pages. An ND shard spec can be
+// HEIGHT sharding for one shape and split the rows of the output an operation reindexes it to, so it counts.
+bool may_split_rows(const tt::tt_metal::MemoryConfig& memory_config);
+
+using ShardRowLaunch = std::function<Tensor(const Tensor&, const std::optional<tt::tt_metal::MemoryConfig>&)>;
+
+Tensor launch_through_interleaved(
+    const Tensor& input,
+    const tt::tt_metal::TensorSpec& output_spec,
+    const std::optional<Tensor>& preallocated_output,
+    const ShardRowLaunch& launch,
+    bool stage_input,
+    bool stage_output);
+
+}  // namespace detail
+
+// compute_output_spec() returns the spec the operation gives its output.
+template <typename F>
+concept OutputSpecFn = std::invocable<F&> && std::convertible_to<std::invoke_result_t<F&>, tt::tt_metal::TensorSpec>;
+
+// launch(input, explicit_output_config) launches the operation and returns its output.
+template <typename F>
+concept ShardRowLaunchFn =
+    std::invocable<F&, const Tensor&, const std::optional<tt::tt_metal::MemoryConfig>&> &&
+    std::convertible_to<
+        std::invoke_result_t<F&, const Tensor&, const std::optional<tt::tt_metal::MemoryConfig>&>,
+        Tensor>;
+
+// Launches a device operation whose kernels move ROW_MAJOR rows with `noc_async_{read,write}_sharded` so that
+// it never gets a tensor whose rows those helpers can't move (needs_interleaved_row_staging). They move a full
+// aligned page per shard row, so for a sub-aligned split row they drop or misplace part of every row (#58402
+// item 17), and on a folded page grid they misplace every row after the first (#67023). Such an input is copied
+// to interleaved memory of its buffer type first. Such an output is written to interleaved memory of its buffer
+// type, then copied into the memory config the operation would have given it, or into `preallocated_output`.
+// - `output_memory_config`: the output config the operation was given. Only used to skip the check cheaply.
+// - `compute_output_spec()`: the spec the operation gives its output for `input` when there is no
+//   `preallocated_output`.
+// - `launch(input, std::nullopt)` launches the operation as requested. `launch(input, config)` launches it with
+//   `config` as its explicit output config and without the preallocated output.
+template <OutputSpecFn ComputeOutputSpec, ShardRowLaunchFn Launch>
+Tensor launch_with_aligned_shard_rows(
+    const Tensor& input,
+    const tt::tt_metal::MemoryConfig& output_memory_config,
+    const std::optional<Tensor>& preallocated_output,
+    ComputeOutputSpec&& compute_output_spec,
+    Launch&& launch) {
+    // A host or deallocated input has no device to read the alignment from. Launch it as requested, so the
+    // operation's own validation rejects it.
+    const auto* device = input.device();
+    if (device != nullptr && input.layout() == tt::tt_metal::Layout::ROW_MAJOR &&
+        (detail::may_split_rows(input.memory_config()) || detail::may_split_rows(output_memory_config) ||
+         (preallocated_output.has_value() && detail::may_split_rows(preallocated_output->memory_config())))) {
+        // Some operations' compute_output_specs ignore a preallocated output, which is what they write to.
+        const tt::tt_metal::TensorSpec output_spec =
+            preallocated_output.has_value() ? preallocated_output->tensor_spec() : compute_output_spec();
+        const bool stage_input = needs_interleaved_row_staging(*device, input.tensor_spec());
+        const bool stage_output = needs_interleaved_row_staging(*device, output_spec);
+        if (stage_input || stage_output) {
+            return detail::launch_through_interleaved(
+                input, output_spec, preallocated_output, launch, stage_input, stage_output);
+        }
+    }
+    // Skipping the output-spec check when neither config may split rows relies on no operation deriving a WIDTH,
+    // BLOCK or ND output from a HEIGHT or interleaved config. None of the wrapped operations does: they keep the
+    // given config's layout and reindex into ND only from an ND config. Fold passes its input's config here as a
+    // stand-in for the output config it synthesizes, which keeps the input's layout. The output is checked in every
+    // build, so an operation that breaks this fails instead of returning wrong values.
+    Tensor output = launch(input, std::nullopt);
+    TT_FATAL(
+        input.layout() != tt::tt_metal::Layout::ROW_MAJOR ||
+            !needs_interleaved_row_staging(*output.device(), output.tensor_spec()),
+        "An operation launched without staging produced a row-major output with sub-aligned or folded split rows");
+    return output;
+}
 
 bool codegen_supported_on_arch(const ttnn::Tensor& input);
+
+// Rejects an empty sub_core_grids before any host work: the work splits divide by its core count.
+void validate_sub_core_grids_not_empty(const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids);
+
+// Rejects a TILE tensor whose tile is not 32x32: the kernels behind op_name address 32x32 tiles only.
+void validate_default_tile(
+    const ttnn::Tensor& tensor, std::string_view op_name, std::string_view tensor_label = "the input");
 
 }  // namespace ttnn::operations::data_movement

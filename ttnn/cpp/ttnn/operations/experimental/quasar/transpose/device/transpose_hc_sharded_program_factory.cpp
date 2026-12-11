@@ -4,12 +4,12 @@
 #include "transpose_hc_sharded_program_factory.hpp"
 
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-logger/tt-logger.hpp>
 
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include <algorithm>
 #include <filesystem>
@@ -20,7 +20,6 @@
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
-using namespace tt::tt_metal::experimental;
 
 namespace ttnn::prim::qsr {
 
@@ -315,28 +314,26 @@ ttnn::device_operation::ProgramArtifacts TransposeHCShardedProgramFactory::creat
     const std::vector<CoreCoord> shard_cores = corerange_to_cores(all_cores, num_cores, row_major_orientation);
     TT_FATAL(shard_cores.size() == num_cores, "Shard grid core count does not match the number of shards");
 
-    // ------------------------------------------------------------------------
-    // Borrowed-memory DFBs aliasing the input/output tensor shard buffers (legacy CBDescriptor::buffer
+    // Special case: borrowed-memory DFBs aliasing the input/output tensor shard buffers (legacy CBDescriptor::buffer
     // = input/output_tensor.buffer()). Both shards are shard_height sticks of stick_size_bytes.
-    // ------------------------------------------------------------------------
     std::vector<DataflowBufferSpec> dfbs;
-    dfbs.push_back(DataflowBufferSpec{
-        .unique_id = CB_IN,
-        .entry_size = stick_size_bytes,
-        .num_entries = shard_height,
-        .data_format_metadata = src0_cb_data_format,
-        .borrowed_from = INPUT_TENSOR,
-    });
-    dfbs.push_back(DataflowBufferSpec{
-        .unique_id = CB_OUT,
-        .entry_size = stick_size_bytes,
-        .num_entries = shard_height,
-        .data_format_metadata = dst_cb_data_format,
-        .borrowed_from = OUTPUT_TENSOR,
-    });
+    if (is_special_case) {
+        dfbs.push_back(DataflowBufferSpec{
+            .unique_id = CB_IN,
+            .entry_size = stick_size_bytes,
+            .num_entries = shard_height,
+            .data_format_metadata = src0_cb_data_format,
+            .borrowed_from = INPUT_TENSOR,
+        });
+        dfbs.push_back(DataflowBufferSpec{
+            .unique_id = CB_OUT,
+            .entry_size = stick_size_bytes,
+            .num_entries = shard_height,
+            .data_format_metadata = dst_cb_data_format,
+            .borrowed_from = OUTPUT_TENSOR,
+        });
+    }
 
-    // Each tensor parameter is used only as a DFB borrowed_from backing store (read/written by L1
-    // address; no kernel-side TensorAccessor), which the framework counts as a legitimate use.
     TensorParameter input_param{.unique_id = INPUT_TENSOR, .spec = input_tensor.tensor_spec()};
     TensorParameter output_param{.unique_id = OUTPUT_TENSOR, .spec = output_tensor.tensor_spec()};
 
@@ -453,17 +450,15 @@ ttnn::device_operation::ProgramArtifacts TransposeHCShardedProgramFactory::creat
         wu_kernels = {READER_KERNEL, WRITER_KERNEL};
         run_args.kernel_run_args = {std::move(reader_run), std::move(writer_run)};
     } else {
-        // Generic path: a single reader gathers every output stick via NoC. It is the sole toucher of
-        // both borrowed shards, so it self-loops (producer + consumer) each DFB. The per-shard
+        // Generic path: a single reader gathers every output stick via NoC. As the only kernel it would self-loop a
+        // DFB on each shard, which Gen2 rejects, so it reaches both shards through tensor bindings. The per-shard
         // physical x/y NoC coordinates are uniform-length varargs (2 * num_cores).
         KernelSpec reader_spec{
             .unique_id = READER_KERNEL,
             .source = std::filesystem::path{READER_PATH},
-            .dfb_bindings =
-                {ProducerOf(CB_IN, "cb_in"),
-                 ConsumerOf(CB_IN, "cb_in"),
-                 ProducerOf(CB_OUT, "cb_out"),
-                 ConsumerOf(CB_OUT, "cb_out")},
+            .tensor_bindings =
+                {TensorBinding{.tensor_parameter_name = INPUT_TENSOR, .accessor_name = "input"},
+                 TensorBinding{.tensor_parameter_name = OUTPUT_TENSOR, .accessor_name = "output"}},
             .compile_time_args =
                 {{"N", N}, {"H", H}, {"C", C}, {"W_size_bytes", stick_size_bytes}, {"num_cores", num_cores}},
             .runtime_arg_schema =

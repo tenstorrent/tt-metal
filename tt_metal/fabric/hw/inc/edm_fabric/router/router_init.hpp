@@ -19,6 +19,7 @@
 #include "tt_metal/fabric/hw/inc/edm_fabric/router_data_cache.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/telemetry/fabric_code_profiling.hpp"
 #include "tt_metal/fabric/hw/inc/tt_fabric_utils.h"
+#include "hostdevcommon/fabric_router_runtime_args.h"
 
 #include "router_common.hpp"
 #include "router_downstream.hpp"
@@ -43,6 +44,10 @@ enum class Phase : uint32_t {
     TEARDOWN_START = 7,
     TRANSACTIONS_DONE = 8,
     TEARDOWN_DONE = 9,
+    DRAINED = 10,
+    PEER_CONNECTED = 11,
+    SERVICE_DONE = 12,
+    MARKERS_EXCHANGED = 13,
 };
 
 // Both ERISCs of a router pass every phase together: the teardown master writes the phase, the other answers. No
@@ -187,6 +192,7 @@ __attribute__((noinline)) void init_telemetry_block() {
     telemetry->static_info.direction = static_cast<uint8_t>(my_direction);
     telemetry->static_info.version = FABRIC_TELEMETRY_VERSION;
     telemetry->static_info.fabric_config = 0;
+    telemetry->static_info.channel_in_use = 1;  // routers are built only on the control plane's fabric channels
     telemetry->static_info.neighbor_mesh_id = 0xFFFF;  // set at the handshake
     telemetry->static_info.neighbor_device_id = 0xFF;
     telemetry->static_info.supported_stats = static_cast<DynamicStatistics>(
@@ -221,33 +227,39 @@ FORCE_INLINE void init_router() {
 // Runtime args
 // ---------------------------------------------------------------------------------------------------------------------
 
-// The router's runtime args (erisc_datamover_builder.cpp get_runtime_args): sender-channel connection semaphores and
-// producer-cursor blocks, then per VC the downstream connections (see DownstreamArgs; VC1's only on VC1 routers), then
-// the downstream teardown semaphores (VC0's connections, then VC1's), then the UDM relay block.
-template <size_t N>
-struct VcDownstreamArgs {
-    uint32_t mask;
-    std::array<uint32_t, N> first_slot_addrs;
-    uint32_t noc_x;
-    uint32_t noc_y;
-    std::array<uint32_t, N> registration;
-    std::array<uint32_t, N> location_info;
-};
+// A relaying inter-domain router's relay connection (router_inter_domain_relay.hpp).
+using InterDomainRelayArgs = tt::tt_fabric::RouterInterDomainRelay;
+// An aux router's or its owner's receive relay (scenario 4; router_receiver.hpp).
+using InterDomainReceiveRelayArgs = tt::tt_fabric::RouterInterDomainReceiveRelay;
 
-struct RuntimeArgs {
-    std::array<size_t, MAX_NUM_SENDER_CHANNELS> connection_semaphores;
-    std::array<size_t, MAX_NUM_SENDER_CHANNELS> producer_cursors;
-    VcDownstreamArgs<NUM_DOWNSTREAM_SENDERS_VC0> vc0_args;
-    VcDownstreamArgs<NUM_DOWNSTREAM_SENDERS_VC1> vc1_args;
-    std::array<size_t, MAX_NUM_SENDER_CHANNELS> teardown_sems;
-    [[no_unique_address]] std::conditional_t<udm_mode, RelayArgs, NoRelayArgs> relay;
-
+// The router's runtime args, in the order walk_router_runtime_args (hostdevcommon/fabric_router_runtime_args.h) gives:
+// sender-channel connection semaphores and producer-cursor blocks, then per VC the downstream connections (see
+// DownstreamArgs; VC1's only on VC1 routers, VC2's only where it forwards), then the downstream teardown semaphores
+// (VC0's connections, then VC1's, then VC2's), then the UDM relay block, then (a relaying or splitting inter-domain
+// router's) the inter-domain relay block, then (an aux router's or its owner's) the receive relay block.
+struct RuntimeArgs : tt::tt_fabric::RouterRuntimeArgStorage<
+                         MAX_NUM_SENDER_CHANNELS,
+                         NUM_DOWNSTREAM_SENDERS_VC0,
+                         NUM_DOWNSTREAM_SENDERS_VC1,
+                         NUM_DOWNSTREAM_SENDERS_VC2,
+                         udm_mode> {
     DownstreamArgs vc0() const { return of(vc0_args, 0); }
     DownstreamArgs vc1() const { return of(vc1_args, NUM_DOWNSTREAM_SENDERS_VC0); }
+    DownstreamArgs vc2() const { return of(vc2_args, NUM_DOWNSTREAM_SENDERS_VC0 + NUM_DOWNSTREAM_SENDERS_VC1); }
+    template <size_t VC>
+    DownstreamArgs of_vc() const {
+        if constexpr (VC == 0) {
+            return vc0();
+        } else if constexpr (VC == 1) {
+            return vc1();
+        } else {
+            return vc2();
+        }
+    }
 
 private:
     template <size_t N>
-    DownstreamArgs of(const VcDownstreamArgs<N>& a, size_t first_teardown_sem) const {
+    DownstreamArgs of(const tt::tt_fabric::RouterDownstreamBlock<N>& a, size_t first_teardown_sem) const {
         return {
             a.mask & ((1u << max_downstreams) - 1),
             a.first_slot_addrs.data(),
@@ -259,56 +271,26 @@ private:
     }
 };
 
-template <size_t N>
-FORCE_INLINE void read_vc_downstream_args(VcDownstreamArgs<N>& a, size_t& i) {
-    a.mask = get_arg_val<uint32_t>(i++);
-    for (auto& v : a.first_slot_addrs) {
-        v = get_arg_val<uint32_t>(i++);
-    }
-    a.noc_x = get_arg_val<uint32_t>(i++);
-    a.noc_y = get_arg_val<uint32_t>(i++);
-    for (auto& v : a.registration) {
-        v = get_arg_val<uint32_t>(i++);
-    }
-    for (auto& v : a.location_info) {
-        v = get_arg_val<uint32_t>(i++);
-    }
-    i += N;  // buffer-index semaphores (unused by router-to-router connections)
-}
+// The walk's visitor on the router: each word read from the runtime-arg area in turn. The router's shape sizes both the
+// walk and RuntimeArgs' arrays, so every index is in range.
+struct RuntimeArgReader {
+    size_t next = 0;
 
-// UDM: the relay block (RelayArgs); there is none on other routers (R is then NoRelayArgs).
-template <typename R>
-FORCE_INLINE void read_relay_args(R& r, size_t& i) {
-    if constexpr (udm_mode) {
-        r.present = get_arg_val<uint32_t>(i++);
-        if (r.present) {
-            r.first_slot_addr = get_arg_val<uint32_t>(i++);
-            r.noc_x = get_arg_val<uint32_t>(i++);
-            r.noc_y = get_arg_val<uint32_t>(i++);
-            r.registration = get_arg_val<uint32_t>(i++);
-            r.location_info = get_arg_val<uint32_t>(i++);
-            r.free_slots_stream = get_arg_val<uint32_t>(i++);
-            r.teardown_word = get_arg_val<uint32_t>(i++);
+    template <typename Array>
+    FORCE_INLINE void array(tt::tt_fabric::RouterRuntimeArgLabel, Array& values, uint32_t count) {
+        for (uint32_t k = 0; k < count; k++) {
+            values[k] = get_arg_val<uint32_t>(next++);
         }
     }
-}
+    template <typename T>
+    FORCE_INLINE void word(tt::tt_fabric::RouterRuntimeArgLabel, T& value) {
+        value = get_arg_val<uint32_t>(next++);
+    }
+};
 
 __attribute__((noinline)) void read_runtime_args(RuntimeArgs& a) {
-    size_t i = 0;
-    for (auto& v : a.connection_semaphores) {
-        v = get_arg_val<uint32_t>(i++);
-    }
-    for (auto& v : a.producer_cursors) {
-        v = get_arg_val<uint32_t>(i++);
-    }
-    read_vc_downstream_args(a.vc0_args, i);
-    if constexpr (has_vc1) {
-        read_vc_downstream_args(a.vc1_args, i);
-    }
-    for (auto& v : a.teardown_sems) {
-        v = get_arg_val<uint32_t>(i++);
-    }
-    read_relay_args(a.relay, i);
+    RuntimeArgReader reader;
+    tt::tt_fabric::walk_router_runtime_args(reader, a, router_shape);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -322,26 +304,28 @@ __attribute__((noinline, optimize("Os"))) void run_handshakes() {
     if constexpr (enable_ethernet_handshake) {
         const auto& routing_table = l1_routing_table();
         auto* termination = termination_signal();
-        if constexpr (is_handshake_sender) {
-            erisc::datamover::handshake::fabric_sender_side_handshake<ENABLE_RISC_CPU_DATA_CACHE>(
-                handshake_addr,
-                routing_table.my_mesh_id,
-                routing_table.my_device_id,
-                termination,
-                DEFAULT_HANDSHAKE_CONTEXT_SWITCH_TIMEOUT);
-        } else {
-            erisc::datamover::handshake::fabric_receiver_side_handshake<ENABLE_RISC_CPU_DATA_CACHE>(
-                handshake_addr,
-                routing_table.my_mesh_id,
-                routing_table.my_device_id,
-                termination,
-                DEFAULT_HANDSHAKE_CONTEXT_SWITCH_TIMEOUT);
+        if constexpr (!is_inter_domain_router) {
+            if constexpr (is_handshake_sender) {
+                erisc::datamover::handshake::fabric_sender_side_handshake<ENABLE_RISC_CPU_DATA_CACHE>(
+                    handshake_addr,
+                    routing_table.my_mesh_id,
+                    routing_table.my_device_id,
+                    termination,
+                    DEFAULT_HANDSHAKE_CONTEXT_SWITCH_TIMEOUT);
+            } else {
+                erisc::datamover::handshake::fabric_receiver_side_handshake<ENABLE_RISC_CPU_DATA_CACHE>(
+                    handshake_addr,
+                    routing_table.my_mesh_id,
+                    routing_table.my_device_id,
+                    termination,
+                    DEFAULT_HANDSHAKE_CONTEXT_SWITCH_TIMEOUT);
+            }
+            auto* info =
+                reinterpret_cast<volatile tt_l1_ptr erisc::datamover::handshake::handshake_info_t*>(handshake_addr);
+            auto* telemetry = telemetry_block();
+            telemetry->static_info.neighbor_mesh_id = info->neighbor_mesh_id;
+            telemetry->static_info.neighbor_device_id = info->neighbor_device_id;
         }
-        auto* info =
-            reinterpret_cast<volatile tt_l1_ptr erisc::datamover::handshake::handshake_info_t*>(handshake_addr);
-        auto* telemetry = telemetry_block();
-        telemetry->static_info.neighbor_mesh_id = info->neighbor_mesh_id;
-        telemetry->static_info.neighbor_device_id = info->neighbor_device_id;
         *edm_status() = tt::tt_fabric::EDMStatus::REMOTE_HANDSHAKE_COMPLETE;
 
         if constexpr (wait_for_host_signal) {

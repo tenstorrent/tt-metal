@@ -55,6 +55,15 @@ def _compute_config(mesh):
     )
 
 
+def _mcast_1d_config(**kwargs):
+    # Quasar's matmul copy has its own config class. It is bound in C++ but not re-exported to
+    # ttnn.experimental.quasar (only ops are, so ttnn.experimental.quasar.linear exists but
+    # ttnn.experimental.quasar.MatmulMultiCoreReuseMultiCast1DProgramConfig doesn't), so we get it
+    # from ttnn._ttnn like other Quasar tests do.
+    module = ttnn._ttnn.operations.experimental.quasar if U.is_quasar() else ttnn
+    return module.MatmulMultiCoreReuseMultiCast1DProgramConfig(**kwargs)
+
+
 def _inputs(mesh, m):
     x = U.torch_rand((1, 1, m, K), dtype=torch.float32)
     w = U.torch_rand((K, N), std=K**-0.5)
@@ -75,7 +84,7 @@ def test_linear_oft_program_config(ttnn_mesh_device, reset_seeds, shape):
     x, tt_w, tt_b, ref = _inputs(mesh, m)
     tt_x = U.to_tt_mem(x, mesh, ("hs", (U.TILE, K)), dtype=ttnn.float32)
 
-    program_config = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+    program_config = _mcast_1d_config(
         compute_with_storage_grid_size=(U.MODEL_GRID_X, U.MODEL_GRID_Y),
         in0_block_w=8,
         out_subblock_h=1,
@@ -160,7 +169,7 @@ def test_linear_oft2_program_config(ttnn_mesh_device, reset_seeds, shape):
     x, tt_w, tt_b, ref = _inputs2(mesh, m)
     tt_x = U.to_tt_mem(x, mesh, ("hs", (per_core_m * U.TILE, K)))
 
-    program_config = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+    program_config = _mcast_1d_config(
         compute_with_storage_grid_size=(U.MODEL_GRID_X, U.MODEL_GRID_Y),
         in0_block_w=8,
         out_subblock_h=1,

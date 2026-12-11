@@ -14,6 +14,7 @@ from helpers.golden_generators import (
 )
 from helpers.llk_params import (
     BroadcastType,
+    EltwiseBinaryReuseDestType,
     MathFidelity,
     MathOperation,
     PerfRunType,
@@ -37,7 +38,6 @@ from helpers.test_variant_parameters import (
     ACC_TO_DEST,
     BROADCAST_TYPE,
     DEST_SYNC,
-    INPUT_TILE_CNT,
     LOOP_FACTOR,
     MATH_FIDELITY,
     MATH_OP,
@@ -47,6 +47,7 @@ from helpers.test_variant_parameters import (
     NUM_FACES_R_DIM,
     NUM_TILES_IN_BLOCK,
     OUTPUT_TILE_CNT,
+    REUSE_DEST_TYPE,
     TEST_FACE_DIMS,
     TILE_COUNT,
     generate_input_dim,
@@ -66,9 +67,16 @@ _BINARY_BROADCAST_EXPLICIT_FORMATS = [
     InputOutputFormat(DataFormat.Int8, DataFormat.Int32),
     InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
 ]
+# Mixed 16-bit/32-bit pairs that WH/BH sweeps; the Quasar packer writes a 32-bit
+# output from a 32-bit Dest.
+_BINARY_BROADCAST_MIXED_FORMATS = [
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
+]
 BINARY_BROADCAST_FORMATS = (
     input_output_formats(_BINARY_BROADCAST_BASE_FORMATS)
     + _BINARY_BROADCAST_EXPLICIT_FORMATS
+    + _BINARY_BROADCAST_MIXED_FORMATS
     + quasar_mx_smoke(DataFormat.MxFp4, DataFormat.Float16_b)
 )
 BINARY_BROADCAST_PERF_FORMATS = (
@@ -77,6 +85,7 @@ BINARY_BROADCAST_PERF_FORMATS = (
         same=True,
     )
     + _BINARY_BROADCAST_EXPLICIT_FORMATS
+    + _BINARY_BROADCAST_MIXED_FORMATS
     + quasar_mx_smoke(DataFormat.MxFp4, DataFormat.Float16_b)
 )
 
@@ -119,25 +128,25 @@ def binary_broadcast_acc_to_dest_modes(input_dimensions, tile_dimensions):
     return valid_acc_to_dest(input_dimensions, tile_dimensions)
 
 
-def binary_broadcast_math_fidelities(format, math_op):
+def binary_broadcast_math_fidelities(format, mathop):
     # Int8 is an exact integer op. Float16_b is full precision at LoFi.
     if format.input_format in (DataFormat.Int8, DataFormat.Float16_b):
         return [MathFidelity.LoFi]
-    return get_valid_math_fidelities(format, math_op)
+    return get_valid_math_fidelities(format, mathop)
 
 
 @pytest.mark.quasar
 @parametrize(
     formats=BINARY_BROADCAST_FORMATS,
     dest_acc=lambda formats: get_valid_dest_accumulation_modes(formats),
-    math_op=[
+    mathop=[
         MathOperation.Elwadd,
         MathOperation.Elwsub,
         MathOperation.Elwmul,
     ],
     broadcast_type=BROADCAST_TYPES,
-    math_fidelity=lambda formats, math_op: binary_broadcast_math_fidelities(
-        formats, math_op
+    math_fidelity=lambda formats, mathop: binary_broadcast_math_fidelities(
+        formats, mathop
     ),
     dest_sync=lambda: quasar_dest_sync_modes(is_perf=False),
     unpack_to_dest=[False],
@@ -158,7 +167,7 @@ def binary_broadcast_math_fidelities(format, math_op):
 def test_eltwise_binary_broadcast_quasar(
     formats,
     dest_acc,
-    math_op,
+    mathop,
     broadcast_type,
     math_fidelity,
     dest_sync,
@@ -221,7 +230,7 @@ def test_eltwise_binary_broadcast_quasar(
         else formats.input_format
     )
     golden_tensor = generate_golden(
-        math_op,
+        mathop,
         src_A,
         bcast_src_B_tensor,
         formats.output_format,
@@ -242,10 +251,12 @@ def test_eltwise_binary_broadcast_quasar(
         "formats": formats,
         "templates": [
             MATH_FIDELITY(math_fidelity),
-            MATH_OP(mathop=math_op),
+            MATH_OP(mathop=mathop),
             BROADCAST_TYPE(broadcast_type),
             DEST_SYNC(dest_sync),
             ACC_TO_DEST(acc_to_dest),
+            # Broadcast never reuses Dest; recorded so the perf CSV matches the WH/BH column.
+            REUSE_DEST_TYPE(EltwiseBinaryReuseDestType.NONE),
         ],
         "runtimes": [
             generate_input_dim(
@@ -254,11 +265,13 @@ def test_eltwise_binary_broadcast_quasar(
                 tile_dimensions=tile_dimensions,
             ),
             TILE_COUNT(tile_cnt_A),
-            INPUT_TILE_CNT(tile_cnt_A),
             OUTPUT_TILE_CNT(tile_cnt_res),
             NUM_BLOCKS(num_blocks),
+            # The unsuffixed value is output-based, as on WH/BH; the kernel reads the
+            # input_/output_ pair.
             NUM_TILES_IN_BLOCK(
-                input_tiles_in_block,
+                output_tiles_in_block,
+                input_num_tiles_in_block=input_tiles_in_block,
                 output_num_tiles_in_block=output_tiles_in_block,
             ),
             NUM_FACES(num_faces),
