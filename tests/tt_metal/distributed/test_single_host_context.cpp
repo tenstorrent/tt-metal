@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <stdexcept>
+#include <string_view>
 
 #include <gtest/gtest.h>
 
@@ -97,6 +98,17 @@ TEST(SingleHostContextTest, AllToAllCopiesAndRejectsMismatchedSizes) {
         distributed_context.all_to_all({input.data(), input.size()}, {short_output.data(), short_output.size()}),
         std::runtime_error);
 }
+
+// A string tag is a string: a literal 0, which would convert to a null std::string_view, does not compile. (Templates,
+// so that the calls are checked as requirements rather than compiled.)
+template <typename Context>
+concept TakesStringTag =
+    requires(const Context& context, ttsl::Span<int> ranks) { context.create_sub_context(ranks, "tag"); };
+template <typename Context>
+concept TakesLiteralZeroTag =
+    requires(const Context& context, ttsl::Span<int> ranks) { context.create_sub_context(ranks, 0); };
+static_assert(TakesStringTag<DistributedContext>);
+static_assert(!TakesLiteralZeroTag<DistributedContext>);
 
 TEST(SingleHostContextTest, CommunicatorManagementStaysSingleRank) {
     const SingleHostContext single_host_context;

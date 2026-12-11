@@ -261,7 +261,9 @@ public:
     // waits for the receiver and the receiver for the creation. It costs more (milliseconds rather than microseconds:
     // the MPI library goes through the process launcher), so it suits contexts made rarely. Every listed rank passes
     // the same tag. Needs MPI_Comm_create_from_group (MPI 4, or Open MPI 5) and throws without it.
-    [[nodiscard]] virtual ContextPtr create_sub_context(ttsl::Span<int> ranks, std::string_view tag) const = 0;
+    [[nodiscard]] virtual ContextPtr create_sub_context(ttsl::Span<int> ranks, std::string_view string_tag) const = 0;
+    // A literal 0 would otherwise convert to a null string tag.
+    ContextPtr create_sub_context(ttsl::Span<int> ranks, int) const = delete;
     // The longest string tag create_sub_context takes, on every context.
     static constexpr std::size_t kMaxSubContextTagLength = 255;
     // Whether create_sub_context(ranks, tag) can make a context of several ranks here: under MPI, it needs

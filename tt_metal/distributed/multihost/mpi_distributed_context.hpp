@@ -113,7 +113,7 @@ public:
     [[nodiscard]] ContextPtr duplicate() const override;
     [[nodiscard]] ContextPtr split(Color color, Key key) const override;
     [[nodiscard]] ContextPtr create_sub_context(ttsl::Span<int> ranks) const override;
-    [[nodiscard]] ContextPtr create_sub_context(ttsl::Span<int> ranks, std::string_view tag) const override;
+    [[nodiscard]] ContextPtr create_sub_context(ttsl::Span<int> ranks, std::string_view string_tag) const override;
     [[nodiscard]] bool supports_tagged_sub_context() const override;
     void abort(int error_code) const override;
     void revoke_and_shrink() override;

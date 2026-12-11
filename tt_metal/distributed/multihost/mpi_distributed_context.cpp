@@ -680,8 +680,8 @@ ContextPtr MPIContext::create_sub_context(ttsl::Span<int> ranks) const {
     return make_sub_context(ranks, std::nullopt);
 }
 
-ContextPtr MPIContext::create_sub_context(ttsl::Span<int> ranks, std::string_view tag) const {
-    check_sub_context_tag(tag);
+ContextPtr MPIContext::create_sub_context(ttsl::Span<int> ranks, std::string_view string_tag) const {
+    check_sub_context_tag(string_tag);
     check_sub_context_ranks(ranks, *size(), *rank());
     if (ranks.size() == 1) {
         // This rank alone: no message to collide with, and MPI_Comm_create_group needs no launcher, where a process
@@ -697,7 +697,7 @@ ContextPtr MPIContext::create_sub_context(ttsl::Span<int> ranks, std::string_vie
     // The caller's tag, '#' and 16 hex digits, and the NUL.
     static_assert(kMaxSubContextTagLength + 18 <= MPI_MAX_STRINGTAG_LEN);
 #endif
-    return make_sub_context(ranks, tag);
+    return make_sub_context(ranks, string_tag);
 }
 
 bool MPIContext::supports_tagged_sub_context() const {

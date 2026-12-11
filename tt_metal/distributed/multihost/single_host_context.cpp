@@ -168,9 +168,9 @@ ContextPtr SingleHostContext::create_sub_context(ttsl::Span<int> ranks) const {
     return std::make_shared<SingleHostContext>();
 }
 
-ContextPtr SingleHostContext::create_sub_context(ttsl::Span<int> ranks, std::string_view tag) const {
+ContextPtr SingleHostContext::create_sub_context(ttsl::Span<int> ranks, std::string_view string_tag) const {
     // One rank exchanges no messages, so nothing can collide with the creation; the tag is checked as under MPI.
-    check_sub_context_tag(tag);
+    check_sub_context_tag(string_tag);
     return create_sub_context(ranks);
 }
 
