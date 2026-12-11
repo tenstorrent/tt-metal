@@ -28,6 +28,7 @@ constexpr uint8_t k_num_dram_endpoint_nocs = 2;
 constexpr uint8_t kMriscPortsPerWord = 8;
 constexpr uint32_t kMriscPortNibbleMask = 0xF;
 constexpr uint32_t kMriscPortHarvested = 0xF;
+}  // namespace
 
 uint32_t mrisc_port_for_channel(uint32_t mrisc_noc2axi_ports, size_t channel) {
     if (channel >= kMriscPortsPerWord) {
@@ -36,6 +37,7 @@ uint32_t mrisc_port_for_channel(uint32_t mrisc_noc2axi_ports, size_t channel) {
     return (mrisc_noc2axi_ports >> (4 * channel)) & kMriscPortNibbleMask;
 }
 
+namespace {
 // True if physical DRAM `channel` is harvested per `dram_harvesting_mask`. Single home for the
 // bit-masking convention used across the DRAM-view helpers below.
 bool is_dram_channel_harvested(uint32_t dram_harvesting_mask, size_t channel) {

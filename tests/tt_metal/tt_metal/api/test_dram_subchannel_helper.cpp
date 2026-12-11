@@ -229,7 +229,7 @@ TEST_F(DramSubchannelHelperFixture, MriscTelemetrySelectsMatchingEndpointAssignm
             }
 
             // MRISC shares the NOC0 worker endpoint (SYS-1419). Assumes noc2axi port N is MPFE port N + 1.
-            const uint32_t mrisc_noc2axi_port = (assignment.telemetry >> (4 * channel)) & 0xFu;
+            const uint32_t mrisc_noc2axi_port = mrisc_port_for_channel(assignment.telemetry, channel);
             EXPECT_EQ(selected.get_gddr_mpfe_port(CoreCoord(channel, 0)), mrisc_noc2axi_port + 1)
                 << "channel " << channel << " MPFE port of the NOC0 worker endpoint";
         }

@@ -34,6 +34,9 @@ std::string get_soc_description_file(
 // (CMFW older than 19.12) or there is no device to ask.
 std::optional<uint32_t> read_mrisc_noc2axi_ports(tt::umd::TTDevice* tt_device);
 
+// The noc2axi port MRISC runs on for GDDR `channel`, decoded from a GDDR_MRISC_NOC2AXI_PORT word.
+uint32_t mrisc_port_for_channel(uint32_t mrisc_noc2axi_ports, size_t channel);
+
 // The GDDR controller MPFE port (1..3, for the P1..P3 registers) that Blackhole DRAM subchannel `subchannel` of
 // `physical_channel` (device-descriptor numbering, as in dram_view_channels) enters through.
 uint32_t blackhole_gddr_mpfe_port(size_t physical_channel, size_t subchannel);
