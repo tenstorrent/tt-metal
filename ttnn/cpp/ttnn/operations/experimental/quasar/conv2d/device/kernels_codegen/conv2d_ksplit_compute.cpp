@@ -17,9 +17,10 @@
 // place into the cluster's output shard (cb_out_tiles borrowed, BLOCKED by the same 2 x N_blk tiles: row-pair q's
 // block is block q, NEO q mod C).
 //
-// RAW LLK as NEO_CHANNELS's kernel (the op's mb2:: helpers, copied: the op's compute kernel defines kernel_main): no
-// API unpacks the matmul's in0 by UNPACR_TILIZE from a row-major ring at an arbitrary row, nor releases one source
-// register a product (the helpers' matmul_tiles fetches both operands for every product, which is slower).
+// The product and the adds run on the experimental compute API matmul_tilize_in0.h, as NEO_CHANNELS's kernel: the
+// unpacker tilizes the matmul's in0 straight from the shard (or the identity) at any row, and each product releases
+// only the source register the next one reloads (the helpers' matmul_tiles fetches both operands for every product,
+// which is slower).
 
 #include <cstdint>
 
@@ -33,63 +34,18 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/kernel_thread_globals.h"
 #include "experimental/kernel_args.h"
+#include "api/compute/experimental/matmul_tilize_in0.h"
+#include "api/compute/experimental/pack_relu_drained.h"
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
-#include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"  // the unpacker's tilize LLK (_llk_unpack_tilize_set_src_offset_)
 
 constexpr uint32_t ACT_NONE = 0, ACT_RELU = 1;
 
-ALWI void out_relu(bool on) {
-    PACK((_llk_stall_cfg_on_<p_stall::PACK>()));
-    pack_relu_config(on ? ReluConfig::zero() : ReluConfig::none());
-}
+// One row of 32 datums in L1 is two face rows: the unit of the tilize row pitch (32x32 tiles).
+constexpr uint32_t FACE_ROWS_A_TILE_ROW = 2;
 
-#ifdef TRISC_UNPACK
-// NEO_CHANNELS's fused_tilize_unpack_init: in0 (rows_cb, row-major, entry_tiles tiles a row) -> SrcB by UNPACR_TILIZE,
-// in1 (w_cb, tiles) -> SrcA.
-template <uint32_t entry_tiles>
-ALWI void fused_tilize_unpack_init(uint32_t rows_cb, uint32_t w_cb, uint32_t ct_dim) {
-    const uint32_t rows_id = get_operand_id(rows_cb);
-    const uint32_t w_id = get_operand_id(w_cb);
-    const ckernel::TensorShape rows_shape = get_operand_tensor_shape(rows_id);
-    llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP1>(rows_id);
-    constexpr uint8_t bfd_b = ckernel::trisc::BFD_ID_UNP1;
-    llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP0>(w_id);
-    constexpr uint8_t bfd_a = ckernel::trisc::BFD_ID_UNP0;
-    cfg_rmw(THCON_UNPACKER0_REG0_TRANSPOSE_RMW, 0);
-    cfg_rmw(THCON_UNPACKER1_REG0_TRANSPOSE_RMW, 0);
-    TTI_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_unpacr::UNP_B, 0);
-    TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_unpacr::UNP_B, 0);
-    ckernel::unpack::unpack_tilize_cfg_u unpk_cfg = {};
-    unpk_cfg.f.src_z_stride = rows_shape.num_faces_c_dim;
-    unpk_cfg.f.dst_z_stride = 1;
-    unpk_cfg.f.stride_val_source = 0;
-    unpk_cfg.f.stride_offset_0 = entry_tiles * rows_shape.num_faces_c_dim;  // one stick of the band
-    cfg[THCON_UNPACKER1_REG1_UNPACK_TILIZE_SRC_Z_STRIDE_ADDR32] = unpk_cfg.val[0];
-    cfg[THCON_UNPACKER1_REG2_UNPACK_STRIDE_OFFSET_0_ADDR32] = unpk_cfg.val[2];
-    ckernel::ckernel_template temp(1, ct_dim, TT_OP_UNPACR0_TILE_INC(0, 1, bfd_a, 1 /*SetDatValid*/));
-    temp.set_start_op(TT_OP_UNPACR_TILIZE(0, 1 /*Cntr_Reset*/, 0, 0, p_unpacr::UNP_B, bfd_b, 1 /*SetDatValid*/));
-    temp.program_bank0_sw_cntl(instrn_buffer);
-}
-#endif
-
-// --- the op's mb2:: helpers of the one-entry fused unit (conv2d_compute.cpp, CONV2D_MB2_ONE), copied as NEO_CHANNELS's
-// ---
-#if defined(TRISC_MATH)
-namespace mb2 {
-inline void math_init(std::uint32_t in0, std::uint32_t in1) {
-    const DataFormat src_b = static_cast<DataFormat>(get_operand_dst_format(get_operand_id(in0)));
-    const DataFormat src_a = static_cast<DataFormat>(get_operand_dst_format(get_operand_id(in1)));
-    const auto fidelity = math_fidelity_schedule<MATH_FIDELITY>(src_a, src_b);
-    const auto geometry = _llk_math_matmul_execution_geometry_(1, 1, DEFAULT_TENSOR_SHAPE, DEFAULT_TENSOR_SHAPE);
-    ckernel_template mop(
-        1,
-        fidelity.phase_count,
-        TT_OP_REPLAY(geometry.replay_start_idx, geometry.replay_len, 0, 0, 0, 0),
-        TT_OP_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0));
-    mop.set_last_outer_loop_instr(TT_OP_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_5, 0));
-    mop.program_bank0_sw_cntl(instrn_buffer);
-}
-
+// --- the op's one-entry fused unit's walks (conv2d_compute.cpp, CONV2D_MB2_ONE), copied as NEO_CHANNELS's: the
+// 2 x n_b products of a K tile as a snake; accumulator (i, d) at DEST tile i * n_b + d. Walk A takes the window (SrcB)
+// fresh after an even product and the weight (SrcA) after an odd one, walk B the other way round. ---
 template <uint32_t n_b, bool walk_a>
 ALWI void math_walk() {
     constexpr uint32_t P = 2 * n_b;
@@ -97,144 +53,62 @@ ALWI void math_walk() {
     for (uint32_t j = 0; j < P; ++j) {
         const uint32_t i = walk_a ? ((j + 1) >> 1) & 1 : (j >> 1) & 1;
         const uint32_t d = walk_a ? j >> 1 : ((j + 1) >> 1) % n_b;
-        _set_dst_write_addr_by_rows_(i * n_b + d);
-        ckernel_template::run_bank0_sw_cntl(instrn_buffer);
-        if (j + 1 == P) {
-            TTI_SETRWC(p_setrwc::CLR_AB, 0, 0, p_setrwc::SET_ABD_F);
-        } else if (((j & 1) == 0) == walk_a) {
-            TTI_SETRWC(p_setrwc::CLR_B, 0, 0, p_setrwc::SET_ABD_F);
-        } else {
-            TTI_SETRWC(p_setrwc::CLR_A, 0, 0, p_setrwc::SET_ABD_F);
-        }
+        const MatmulRelease release = j + 1 == P                   ? MatmulRelease::Both
+                                      : (((j & 1) == 0) == walk_a) ? MatmulRelease::In0
+                                                                   : MatmulRelease::In1;
+        mm_tilize_in0_math(i * n_b + d, release);
     }
-}
-
-// Walk B's channel index wraps, so it takes every product once only for an even n_b: an odd n_b takes walk A at every
-// K tile (walk A's channel index does not wrap).
-template <uint32_t n_b>
-ALWI void math_k(uint32_t walk) {
-    if (n_b % 2 == 1 || walk == 0) {
-        math_walk<n_b, true>();
-    } else {
-        math_walk<n_b, false>();
-    }
-}
-}  // namespace mb2
-
-namespace ks {
-// The owner's adds: n_parts x blk identity products, D[a] += I x P_s[a]; SrcB (the identity) stays, SrcA is released
-// after every product and both after the last.
-template <uint32_t blk>
-ALWI void math_adds(uint32_t n_parts) {
-    for (uint32_t s = 0; s < n_parts; ++s) {
-#pragma GCC unroll 8
-        for (uint32_t a = 0; a < blk; ++a) {
-            _set_dst_write_addr_by_rows_(a);
-            ckernel_template::run_bank0_sw_cntl(instrn_buffer);
-            if (s + 1 == n_parts && a + 1 == blk) {
-                TTI_SETRWC(p_setrwc::CLR_AB, 0, 0, p_setrwc::SET_ABD_F);
-            } else {
-                TTI_SETRWC(p_setrwc::CLR_A, 0, 0, p_setrwc::SET_ABD_F);
-            }
-        }
-    }
-}
-}  // namespace ks
-#endif
-
-#if defined(TRISC_UNPACK)
-namespace mb2 {
-ALWI void load_window(const ckernel::TensorShape& shape, uint32_t l1_idx, uint8_t bfd_b) {
-    _llk_unpack_tilize_set_src_offset_<p_unpacr::UNP_B>(shape, l1_idx);
-    TT_UNPACR_TILIZE(0, 1 /*Cntr_Reset*/, 0, 0, p_unpacr::UNP_B, bfd_b, 1 /*SetDatValid*/);
-}
-
-ALWI void load_weight(uint32_t tile, uint8_t bfd_a) {
-    TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, 0);
-    TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, tile);
-    TT_UNPACR0_TILE_INC(0, 0, bfd_a, 1 /*SetDatValid*/);
 }
 
 template <uint32_t n_b, bool walk_a>
-ALWI void unpack_walk(
-    const ckernel::TensorShape& shape,
-    uint32_t win0,
-    uint32_t win1,
-    uint32_t w0,
-    uint32_t s_wt,
-    uint8_t bfd_b,
-    uint8_t bfd_a) {
+ALWI void unpack_walk(uint32_t win0, uint32_t win1, uint32_t w0, uint32_t s_wt) {
     constexpr uint32_t P = 2 * n_b;
-    load_weight(w0, bfd_a);
-    load_window(shape, win0, bfd_b);
+    mm_tilize_in0_unpack_in1(dfb::cb_weight, w0);
+    mm_tilize_in0_unpack_in0(dfb::cb_band, win0);
 #pragma GCC unroll 8
     for (uint32_t j = 1; j < P; ++j) {
         const uint32_t i = walk_a ? ((j + 1) >> 1) & 1 : (j >> 1) & 1;
         const uint32_t d = walk_a ? j >> 1 : ((j + 1) >> 1) % n_b;
         if (((j & 1) == 1) == walk_a) {
-            load_window(shape, i ? win1 : win0, bfd_b);
+            mm_tilize_in0_unpack_in0(dfb::cb_band, i ? win1 : win0);
         } else {
-            load_weight(w0 + d * s_wt, bfd_a);
+            mm_tilize_in0_unpack_in1(dfb::cb_weight, w0 + d * s_wt);
         }
     }
 }
 
+// One K tile: walk A (walk = 0) or walk B. Walk B's channel index wraps, so an odd n_b takes walk A at every K tile.
+// Each thread runs its own half (the other compiles to nothing) and counts the walks itself, in step.
 template <uint32_t n_b>
-ALWI void unpack_k(
-    uint32_t walk,
-    const ckernel::TensorShape& shape,
-    uint32_t win0,
-    uint32_t win1,
-    uint32_t w0,
-    uint32_t s_wt,
-    uint8_t bfd_b,
-    uint8_t bfd_a) {
+ALWI void product_k(uint32_t walk, uint32_t win0, uint32_t win1, uint32_t w0, uint32_t s_wt) {
     if (n_b % 2 == 1 || walk == 0) {
-        unpack_walk<n_b, true>(shape, win0, win1, w0, s_wt, bfd_b, bfd_a);
+        unpack_walk<n_b, true>(win0, win1, w0, s_wt);
+        math_walk<n_b, true>();
     } else {
-        unpack_walk<n_b, false>(shape, win0, win1, w0, s_wt, bfd_b, bfd_a);
+        unpack_walk<n_b, false>(win0, win1, w0, s_wt);
+        math_walk<n_b, false>();
     }
 }
-}  // namespace mb2
 
-namespace ks {
-// The owner's adds, unpack side: the identity once into SrcB, then each partial tile into SrcA.
+// The owner's adds: n_parts x blk identity products, D[a] += I x P_s[a]. The identity goes into SrcB once and stays;
+// each partial tile goes into SrcA, released after every product, both after the last. p0: the first partial's tile
+// in cb_recv (scaled by its stride s_rt), part_stride: the tiles from one K group's partials to the next.
 template <uint32_t blk>
-ALWI void unpack_adds(
-    const ckernel::TensorShape& shape,
-    uint32_t ident_idx,
-    uint8_t bfd_b,
-    uint32_t p0,
-    uint32_t part_stride,
-    uint32_t n_parts,
-    uint32_t s_rt,
-    uint8_t bfd_a) {
-    mb2::load_window(shape, ident_idx, bfd_b);
+ALWI void identity_adds(uint32_t p0, uint32_t part_stride, uint32_t n_parts, uint32_t s_rt) {
+    mm_tilize_in0_unpack_in0(dfb::cb_ident, mm_tilize_in0_front_row(dfb::cb_ident));
     for (uint32_t s = 0; s < n_parts; ++s) {
 #pragma GCC unroll 8
         for (uint32_t a = 0; a < blk; ++a) {
-            mb2::load_weight(p0 + (s * part_stride + a) * s_rt, bfd_a);
+            mm_tilize_in0_unpack_in1(dfb::cb_recv, p0 + (s * part_stride + a) * s_rt);
+        }
+    }
+    for (uint32_t s = 0; s < n_parts; ++s) {
+#pragma GCC unroll 8
+        for (uint32_t a = 0; a < blk; ++a) {
+            mm_tilize_in0_math(a, s + 1 == n_parts && a + 1 == blk ? MatmulRelease::Both : MatmulRelease::In1);
         }
     }
 }
-}  // namespace ks
-#endif
-
-// The ring's current read position in L1 rows one tile wide (the fused unpack's index unit).
-#if defined(TRISC_UNPACK)
-ALWI uint32_t rows_front(uint32_t cb, const ckernel::TensorShape& shape) {
-    const uint32_t id = get_operand_id(cb);
-    const LocalDFBInterface& r = get_local_dfb_interface(id);
-    const uint32_t face_row_16B = SCALE_DATUM_SIZE(unpack_src_format[id], ckernel::trisc::FACE_C_DIM) >> 4;
-    const uint32_t per_entry = r.entry_size / (face_row_16B * shape.num_faces_c_dim);
-    return r.tc_slots[r.tc_idx].rd_entry_idx * per_entry;
-}
-
-ALWI uint32_t tiles_front(uint32_t cb) {
-    const LocalDFBInterface& r = get_local_dfb_interface(get_operand_id(cb));
-    return r.tc_slots[r.tc_idx].rd_entry_idx;
-}
-#endif
 
 void kernel_main() {
     constexpr uint32_t C = get_arg(args::compute_threads);
@@ -258,7 +132,7 @@ void kernel_main() {
     const uint32_t k_own = get_arg(args::ks_k);  // this cluster's K group, and its own N block
     const uint32_t S = get_arg(args::wmc_shares);
     const uint32_t neo = get_my_thread_id();
-    [[maybe_unused]] uint32_t walk = 0;
+    uint32_t walk = 0;  // the next K tile's walk: A and B in turn
 
     DataflowBuffer band(dfb::cb_band);
     DataflowBuffer weight(dfb::cb_weight);
@@ -270,7 +144,7 @@ void kernel_main() {
     DataflowBuffer bias(dfb::cb_bias);
 #endif
     const uint32_t s_wt = weight.get_consumer_stride_tiles();
-    [[maybe_unused]] const uint32_t s_rt = recv.get_consumer_stride_tiles();
+    const uint32_t s_rt = recv.get_consumer_stride_tiles();
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(dfb::cb_band, dfb::cb_weight, dfb::cb_send);
 
@@ -287,7 +161,8 @@ void kernel_main() {
             pack_reconfig_data_format(dfb::cb_out_tiles);
             pack_init(dfb::cb_out_tiles);
             if constexpr (activation == ACT_RELU) {
-                out_relu(true);  // the packer's ReLU on the output only (the partials are packed before it)
+                // The packer's ReLU on the output only: switched on once the partials packed before it have left.
+                pack_relu_config_drained(ReluConfig::zero());
             }
         }
         for (uint32_t u = 0; u < U; ++u) {
@@ -310,18 +185,12 @@ void kernel_main() {
             }
 #endif
             reconfig_data_format<SrcOrder::Reverse>(dfb::cb_band, dfb::cb_weight);
-            UNPACK((fused_tilize_unpack_init<K_s>(dfb::cb_band, dfb::cb_weight, N_blk)));
-            MATH((llk_math_matmul_init<MATH_FIDELITY>(dfb::cb_band, dfb::cb_weight, 1, 1)));
-            MATH((mb2::math_init(dfb::cb_band, dfb::cb_weight)));
-#if defined(TRISC_UNPACK)
-            const ckernel::TensorShape pass_shape = get_operand_tensor_shape(get_operand_id(dfb::cb_band));
-            constexpr uint8_t pass_bfd_b = ckernel::trisc::BFD_ID_UNP1;
-            constexpr uint8_t pass_bfd_a = ckernel::trisc::BFD_ID_UNP0;
-            const uint32_t front = rows_front(dfb::cb_band, pass_shape);
-            const uint32_t pass_win0 = front + (q * M_b) * 32 * K_s;
-            const uint32_t pass_win1 = front + (q * M_b + 1) * 32 * K_s;
-            const uint32_t pass_w0 = tiles_front(dfb::cb_weight) + (j * K_s * N_blk) * s_wt;
-#endif
+            mm_tilize_in0_init(dfb::cb_band, dfb::cb_weight, K_s * FACE_ROWS_A_TILE_ROW);  // pitch: one stick
+            // The unit's two tile-rows in the shard (in L1 rows one tile wide: K_s a stick) and the pass's block of
+            // the weight, taken once a pass.
+            const uint32_t win0 = mm_tilize_in0_front_row(dfb::cb_band) + (q * M_b) * 32 * K_s;
+            const uint32_t win1 = win0 + 32 * K_s;
+            const uint32_t w0 = mm_tilize_in0_in1_front(dfb::cb_weight) + (j * K_s * N_blk) * s_wt;
             // The other K groups' partials of this row-pair (blocks (s, q), s = 0 .. G_k - 2, of cb_recv) added onto
             // the accumulators at the end of the own pass. (Not before the products that wait for the wave's last
             // share: the partials land after that share, so adding them first would hold the products back.)
@@ -329,24 +198,9 @@ void kernel_main() {
             auto adds = [&]() __attribute__((always_inline)) {
                 recv.wait_front(((G_k - 2) * Q + q + 1) * blk);
                 ident.wait_front(1);
-#if defined(TRISC_UNPACK)
-                fused_tilize_unpack_init<1>(dfb::cb_ident, dfb::cb_recv, N_blk);
-                const ckernel::TensorShape id_shape = get_operand_tensor_shape(get_operand_id(dfb::cb_ident));
-                constexpr uint8_t id_bfd_b = ckernel::trisc::BFD_ID_UNP1;
-                constexpr uint8_t rv_bfd_a = ckernel::trisc::BFD_ID_UNP0;
-                ks::unpack_adds<blk>(
-                    id_shape,
-                    rows_front(dfb::cb_ident, id_shape),
-                    id_bfd_b,
-                    tiles_front(dfb::cb_recv) + q * blk * s_rt,
-                    Q * blk,
-                    G_k - 1,
-                    s_rt,
-                    rv_bfd_a);
-#endif
-#if defined(TRISC_MATH)
-                ks::math_adds<blk>(G_k - 1);
-#endif
+                // The unpackers re-aimed at the identity (in0, a row pitch of one tile) and the partials (in1).
+                mm_tilize_in0_init(dfb::cb_ident, dfb::cb_recv, FACE_ROWS_A_TILE_ROW);
+                identity_adds<blk>(mm_tilize_in0_in1_front(dfb::cb_recv) + q * blk * s_rt, Q * blk, G_k - 1, s_rt);
                 added = true;
             };
             for (uint32_t kk = 0; kk < K_s; ++kk) {
@@ -360,22 +214,8 @@ void kernel_main() {
                         weight.wait_front(landed);
                     }
                 }
-#if defined(TRISC_UNPACK)
-                mb2::unpack_k<N_blk>(
-                    walk,
-                    pass_shape,
-                    pass_win0 + kk,
-                    pass_win1 + kk,
-                    pass_w0 + kk * N_blk * s_wt,
-                    s_wt,
-                    pass_bfd_b,
-                    pass_bfd_a);
+                product_k<N_blk>(walk, win0 + kk, win1 + kk, w0 + kk * N_blk * s_wt, s_wt);
                 walk ^= 1;
-#endif
-#if defined(TRISC_MATH)
-                mb2::math_k<N_blk>(walk);
-                walk ^= 1;
-#endif
             }
             if (!added) {
                 adds();
