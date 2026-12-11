@@ -134,8 +134,8 @@ public:
 
     std::vector<std::string> includes(const Params& params) const override {
         std::vector<std::string> includes;
-        // Upper bound: 9 common includes, at most 2 from the core type switch, plus the firmware dir.
-        includes.reserve(12);
+        // Upper bound: 9 common includes, at most 2 from the core type switch, the firmware dir and 2 llk2 dirs.
+        includes.reserve(14);
 
         // Common includes for all core types
         includes.push_back("tt_metal/hw/ckernels/blackhole/metal/common");
@@ -169,6 +169,13 @@ public:
                     "Unsupported programmable core type {} to query includes", enchantum::to_string(params.core_type));
         }
         includes.push_back("tt_metal/hw/firmware/src/tt-1xx");
+        if (params.core_type == HalProgrammableCoreType::TENSIX &&
+            params.processor_class == HalProcessorClassType::COMPUTE) {
+            // LLK 2.0: arch-independent headers, then the Blackhole directory. Last, so they never shadow
+            // an existing header; only kernels that include llk2 headers reach them.
+            includes.push_back("tt_metal/tt-llk/llk2/inc/common");
+            includes.push_back("tt_metal/tt-llk/llk2/inc/blackhole");
+        }
         return includes;
     }
 
