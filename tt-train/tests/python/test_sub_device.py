@@ -1,0 +1,84 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""The sub-device split from Python. The tests split off the last two Tensix columns as sub-device 1; sub-device 0 has
+the rest."""
+
+from __future__ import annotations
+
+import contextlib
+
+import numpy as np
+import pytest
+
+import ttnn
+import ttml
+
+pytestmark = pytest.mark.requires_device
+
+LAST_COLUMNS = 2
+
+
+@pytest.fixture(scope="module")
+def device(fresh_device_mesh):
+    with fresh_device_mesh((1, 1), what="a single device"):
+        yield ttml.autograd.AutoContext.get_instance().get_device()
+
+
+@contextlib.contextmanager
+def _split(device):
+    ctx = ttml.autograd.AutoContext.get_instance()
+    ctx.load_sub_devices(ttml.core.split_last_columns(device, LAST_COLUMNS))
+    try:
+        yield
+    finally:
+        ctx.unload_sub_devices()
+
+
+def test_placement_follows_the_scope(device):
+    assert ttml.core.sub_core_grids(device) is None
+    assert ttml.core.sub_device_id(device) is None
+    grid = device.compute_with_storage_grid_size()
+    first_columns, last_columns = ttml.core.split_last_columns(device, LAST_COLUMNS)
+    with _split(device):
+        assert ttml.core.sub_core_grids(device) == first_columns
+        assert ttml.core.compute_grid(device) == ttnn.CoreCoord(grid.x - LAST_COLUMNS, grid.y)
+        with ttml.core.sub_device(1):
+            assert ttml.core.sub_core_grids(device) == last_columns
+            assert ttml.core.sub_device_id(device) == ttnn.SubDeviceId(1)
+        assert ttml.core.sub_core_grids(device) == first_columns
+    assert ttml.core.sub_core_grids(device) is None
+
+
+def test_a_scope_object_opens_once(device, expect_error):
+    with _split(device):
+        scope = ttml.core.sub_device(1)
+        with scope:
+            with expect_error(RuntimeError, "already open"):
+                with scope:
+                    pass
+            assert ttml.core.sub_device_id(device) == ttnn.SubDeviceId(1)
+        assert ttml.core.sub_device_id(device) == ttnn.SubDeviceId(0)
+
+
+def test_a_scope_needs_a_split_and_holds_it(device, expect_error):
+    with expect_error(RuntimeError, "needs a loaded split"):
+        with ttml.core.sub_device(1):
+            pass
+    with _split(device):
+        with ttml.core.sub_device(1):
+            with expect_error(RuntimeError, "scopes that are still open"):
+                ttml.autograd.AutoContext.get_instance().unload_sub_devices()
+
+
+def test_ttnn_ops_from_python_need_the_placement(device, expect_error):
+    # With more tiles than sub-device 0 has cores, a typecast given no cores spreads over the whole grid.
+    x = ttml.autograd.Tensor.from_numpy(
+        np.ones((1, 1, 1024, 1024), dtype=np.float32), ttnn.Layout.TILE, ttnn.DataType.BFLOAT16
+    ).get_value()
+    with _split(device):
+        with expect_error(RuntimeError, "outside sub-device 0"):
+            ttnn.typecast(x, ttnn.DataType.FLOAT32)
+        y = ttnn.typecast(x, ttnn.DataType.FLOAT32, sub_core_grids=ttml.core.sub_core_grids(device))
+    assert y.dtype == ttnn.DataType.FLOAT32
