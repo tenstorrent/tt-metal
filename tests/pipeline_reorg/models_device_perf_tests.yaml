@@ -12,7 +12,7 @@
     export HF_MODEL=meta-llama/Llama-3.1-8B-Instruct
     export TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/meta-llama/Llama-3.1-8B-Instruct
     for arm in base null; do
-      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort|sdpa|cq_|dispatch"; fi
+      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort|sdpa|cq_|dispatch|gdn|deltanet|conv1d"; fi
       for m in decode prefill; do
         k=$([ $m = prefill ] && echo "prefill-llama3_8b-2-131072-2-2-1-1-False" || echo "decode-llama3_8b-2-131072-2-10-1-1-False")
         tt-smi -r > /dev/null 2>&1 || true
@@ -38,7 +38,7 @@
     export TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/meta-llama/Llama-3.1-8B-Instruct
     out=$PWD/generated/test_reports/null_llama3_8b
     for arm in base null; do
-      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort|sdpa|cq_|dispatch"; fi
+      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort|sdpa|cq_|dispatch|gdn|deltanet|conv1d"; fi
       for m in prefill decode; do
         k=$([ $m = prefill ] && echo "prefill-llama3_8b-2-131072-2-2-1-1-False" || echo "decode-llama3_8b-2-131072-2-10-1-1-False")
         mkdir -p $out/$arm/$m; tt-smi -r > /dev/null 2>&1 || true
@@ -64,7 +64,7 @@
     export TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/meta-llama/Llama-3.3-70B-Instruct
     out=$PWD/generated/test_reports/null_llama3_70b
     for arm in base null; do
-      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort|sdpa|cq_|dispatch"; fi
+      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort|sdpa|cq_|dispatch|gdn|deltanet|conv1d"; fi
       for m in prefill decode; do
         k=$([ $m = prefill ] && echo "prefill-llama3_70b-2-131072-2-2-1-1-False" || echo "decode-llama3_70b-2-131072-2-10-1-1-False")
         mkdir -p $out/$arm/$m; tt-smi -r > /dev/null 2>&1 || true
@@ -90,7 +90,7 @@
     export TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/Qwen/Qwen3-32B
     out=$PWD/generated/test_reports/null_qwen3_32b
     for arm in base null; do
-      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort|sdpa|cq_|dispatch"; fi
+      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort|sdpa|cq_|dispatch|gdn|deltanet|conv1d"; fi
       for m in prefill decode; do
         k=$([ $m = prefill ] && echo "prefill-qwen3_32b-2-32768-2-2-1-1-False" || echo "decode-qwen3_32b-2-32768-2-10-1-1-False")
         mkdir -p $out/$arm/$m; tt-smi -r > /dev/null 2>&1 || true
@@ -118,7 +118,7 @@
     export QWEN_BATCHED_DECODE_ROPE=1 QWEN_COMPACT_DECODE_ATTENTION=1
     out=$PWD/generated/test_reports/null_qwen38_isl128
     for arm in base null; do
-      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort|sdpa|cq_|dispatch"; fi
+      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort|sdpa|cq_|dispatch|gdn|deltanet|conv1d"; fi
       mkdir -p $out/$arm; tt-smi -r > /dev/null 2>&1 || true
       TT_METAL_CACHE=/tmp/cache_$arm timeout -k 30 1500 python -m tracy -r -p -v -o $out/$arm/profiler models/demos/qwen38_27b_qb2/demo/text_demo.py --profile --length 128 --generate 4 --output $out/$arm/demo.json > $out/$arm/run.log 2>&1 || true
       find $out/$arm/profiler -name "ops_perf_results_*.csv" -exec cp {} $out/$arm/ \; || true
@@ -142,8 +142,8 @@
     export QWEN_DECODE_BUCKETS=1 QWEN_COMPACT_DECODE_RESIDUAL=1 QWEN_COMPACT_DECODE_MLP=1
     export QWEN_BATCHED_DECODE_ROPE=1 QWEN_COMPACT_DECODE_ATTENTION=1
     out=$PWD/generated/test_reports/null_qwen38_isl8192
-    for arm in base null; do
-      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort|sdpa|cq_|dispatch"; fi
+    for arm in null; do  # base came from run 48874623429 (same code)
+      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort|sdpa|cq_|dispatch|gdn|deltanet|conv1d"; fi
       mkdir -p $out/$arm; tt-smi -r > /dev/null 2>&1 || true
       TT_METAL_CACHE=/tmp/cache_$arm timeout -k 30 1500 python -m tracy -r -p -v -o $out/$arm/profiler models/demos/qwen38_27b_qb2/demo/text_demo.py --profile --length 8192 --generate 4 --output $out/$arm/demo.json > $out/$arm/run.log 2>&1 || true
       find $out/$arm/profiler -name "ops_perf_results_*.csv" -exec cp {} $out/$arm/ \; || true
