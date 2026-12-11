@@ -76,7 +76,7 @@ def open_mesh(mesh_shape: tuple[int, int], device_params: dict[str, Any]) -> Ite
     """Open `mesh_shape` with `device_params` the way the `mesh_device` pytest fixture does, and close it.
 
     Fabric setup is delegated to the repo-root conftest helpers so the two paths cannot drift. Run the
-    tool from the repo root (`python -m models.tt_dit.model_perf`) so `conftest` is importable.
+    tool from the repo root (`python -m models.tt_dit.tools.model_perf`) so `conftest` is importable.
     """
     import ttnn
     from conftest import reset_fabric, set_fabric  # repo-root conftest.py

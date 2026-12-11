@@ -13,8 +13,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from models.tt_dit import model_perf
-from models.tt_dit.perf import bounds, harness, metrics, runners
+from models.tt_dit.perf import bounds, harness, metrics
+from models.tt_dit.perf import runner as runners
 from models.tt_dit.perf.output import Output
 from models.tt_dit.perf.spec import (
     SPECS_ROOT,
@@ -24,6 +24,7 @@ from models.tt_dit.perf.spec import (
     load_machines,
     load_perf_spec,
 )
+from models.tt_dit.tools import model_perf
 
 CPU = {"name": "cpu", "arch": "cpu", "system": "host", "mesh_shape": None, "topology": None}
 
@@ -419,3 +420,19 @@ def test_finish_scoring_fails_on_bound(tmp_path, fake_scorer, monkeypatch):
     assert harness.run(spec, mesh_device=object(), output_dir=tmp_path).verdict == "pending"
     finished = harness.finish_scoring(tmp_path)
     assert finished.verdict == "fail" and finished.exit_code == 1
+
+
+def test_video_roundtrip_in_process(tmp_path):
+    pytest.importorskip("av")
+    from models.tt_dit.perf import video
+
+    # Smooth colour gradients that move: per-pixel noise would lose its colour to 4:2:0 chroma subsampling.
+    y, x = np.mgrid[0:32, 0:48]
+    clip = np.stack(
+        [np.stack([(x * 5 + t * 4) % 256, (y * 7) % 256, ((x + y) * 3 + t * 8) % 256], -1) for t in range(6)]
+    ).astype(np.uint8)
+    path = tmp_path / "clip.mp4"
+    video.write_video(clip, path, fps=16, crf=0, preset="ultrafast")
+    decoded = video.read_video(path)
+    assert decoded.shape == clip.shape and decoded.dtype == np.uint8
+    assert metrics.psnr_uint8(clip, decoded) > 25  # yuv420p chroma subsampling bounds the round trip

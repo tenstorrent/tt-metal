@@ -4,10 +4,10 @@
 
 """Run one perf spec, optionally against a reference, and report pass, fail or error.
 
-    python -m models.tt_dit.model_perf --test_config <test_config.json>
-    python -m models.tt_dit.model_perf --test_config <test_config.json> \\
+    python -m models.tt_dit.tools.model_perf --test_config <test_config.json>
+    python -m models.tt_dit.tools.model_perf --test_config <test_config.json> \\
         --reference_config <reference_config.json> --reference_perf_spec <reference_perf_spec.json>
-    python -m models.tt_dit.model_perf --score_run <output_dir>
+    python -m models.tt_dit.tools.model_perf --score_run <output_dir>
 
 Run from the repo root. The mesh opened is the test config's `machine_spec.mesh_shape`. Every run
 writes `<output_dir>/result.json` with each metric's value, bounds and status.

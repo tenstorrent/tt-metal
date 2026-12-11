@@ -29,6 +29,7 @@ import numpy as np
 
 from .output import Output
 from .spec import ReferenceFreeModelPerfSpec
+from .video import write_video
 
 # The VBench dimensions the scorer implements (vbench_tt.scorer.VBENCH_METRICS); `quality.vbench.*`
 # with no bounded dimension means all of them.
@@ -190,15 +191,13 @@ def scored_metric_name(dimension: str) -> str:
 
 def export_clips(output: Output, workdir: Path) -> list[Path]:
     """The clips as the MP4 files the scorer reads, `<workdir>/scored_<index>.mp4`."""
-    from models.tt_dit.utils.video import export_to_video
-
     if output.kind != "video":
         raise MetricError(f"VBench and CLIP metrics need video output, not {output.kind}")
     workdir.mkdir(parents=True, exist_ok=True)
     paths = []
     for index, clip in enumerate(output.clips):
         path = workdir / f"scored_{index}.mp4"
-        export_to_video(np.asarray(clip), str(path), fps=output.fps)
+        write_video(clip, path, output.fps)  # encoded as the Wan2.2 tests encode their VBench clips
         paths.append(path)
     return paths
 

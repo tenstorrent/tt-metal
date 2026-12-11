@@ -11,8 +11,9 @@ The design is the "Perf specs: tt-dit perf and accuracy harness" doc. The pieces
 - `metrics`: reference-free metrics on one output, comparison metrics on two.
 - `cache`: the reference output cache.
 - `machine`: detecting the machine and checking it against a `machine_spec`.
-- `runners`: per-model code that builds and runs a pipeline or component.
-- `harness`: `run()`, which ties them together. `models/tt_dit/model_perf.py` is its command line.
+- `runner`: the `Runner` interface and the registry from (model, component) to a runner.
+- `runners`: per-model runners, one module per model (`runners/wan2_2.py`).
+- `harness`: `run()`, which ties them together. `models/tt_dit/tools/model_perf.py` is its command line.
 
 Nothing here imports ttnn at module import time, so specs can be loaded and checked on any host.
 """

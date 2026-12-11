@@ -30,8 +30,8 @@ from typing import Any
 import numpy as np
 
 from ..output import Output
+from ..runner import Runner, register
 from ..spec import SpecError, resolve_path, resolve_text
-from . import Runner, register
 
 CHECKPOINTS = {
     "t2v": "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
