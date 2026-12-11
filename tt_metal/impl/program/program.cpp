@@ -343,6 +343,7 @@ KernelCompileDescriptor build_kernel_descriptor(
             device->build_id(), core_type, proc_class, kernel->get_kernel_processor_type(i));
         desc.request.targets.push_back(bs.export_target_recipe(kernel.get()));
         desc.expected_elf_paths.push_back(bs.get_target_out_path(kernel->get_full_kernel_name()));
+        desc.expected_elf_is_xip.push_back(bs.is_xip());
     }
 
     // Preprocess-and-ship (TT_METAL_JIT_PREPROCESS=1): run each source through the preprocessor (-E)

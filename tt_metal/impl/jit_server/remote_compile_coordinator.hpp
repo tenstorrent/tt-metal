@@ -28,6 +28,9 @@ struct KernelCompileDescriptor {
     jit_server::CompileRequest request;
     // Local file paths where the resulting ELF blobs should be written.
     std::vector<std::string> expected_elf_paths;
+    // Parallel to expected_elf_paths: true when the target uses CONTIGUOUS_XIP loading and
+    // needs <path>.xip.elf materialized alongside the ELF.
+    std::vector<bool> expected_elf_is_xip;
 };
 
 // Orchestrates remote JIT compilation for a batch of kernels.
@@ -80,6 +83,8 @@ private:
         std::size_t kernel_hash = 0;
         std::string kernel_name;
         std::vector<std::string> expected_elf_paths;
+        // Parallel to expected_elf_paths: true when <path>.xip.elf must be written next to the ELF.
+        std::vector<bool> expected_elf_is_xip;
         std::shared_ptr<std::promise<void>> dedup_promise;
     };
     std::vector<std::unique_ptr<jit_server::JitCompileRpcSession>> sessions_;

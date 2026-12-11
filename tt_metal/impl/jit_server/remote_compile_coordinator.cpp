@@ -76,6 +76,7 @@ void RemoteCompileCoordinator::submit(
             .kernel_hash = kernel_hash,
             .kernel_name = std::move(descriptor.request.kernel_name),
             .expected_elf_paths = std::move(descriptor.expected_elf_paths),
+            .expected_elf_is_xip = std::move(descriptor.expected_elf_is_xip),
             .dedup_promise = std::move(new_promise),
         });
     } catch (...) {
@@ -128,6 +129,9 @@ void RemoteCompileCoordinator::finish() {
 
                 for (std::size_t j = 0; j < pend.expected_elf_paths.size(); ++j) {
                     write_elf_blob(pend.expected_elf_paths[j], resp.elf_blobs[j]);
+                    if (j < pend.expected_elf_is_xip.size() && pend.expected_elf_is_xip[j]) {
+                        JitBuildState::write_xip_elf(pend.expected_elf_paths[j]);
+                    }
                 }
 
                 pend.dedup_promise->set_value();

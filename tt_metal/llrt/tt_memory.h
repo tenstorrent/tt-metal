@@ -52,7 +52,7 @@ public:
     // + segment packing as the (path, loading) constructor. This lets a loader open the ELF once and reuse
     // it both for the device image and for host-side metadata harvesting (see ll_api::parse_binary_metadata),
     // instead of re-opening the same file. May transform `elf` in place (XIP), so harvest any pristine-ELF
-    // metadata BEFORE calling this. `path` is used only for the optional XIP disassembly dump / diagnostics.
+    // metadata BEFORE calling this. `path` is used only for diagnostics.
     static memory from_elf(ElfFile& elf, const std::string& path, Loading loading);
 
     // These can be large objects, so ban copying ...
