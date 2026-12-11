@@ -293,27 +293,46 @@ class _DataFiles:
         self.fds.clear()
 
 
-def _partly_restored_advice(shared_mesh: bool, restored: bool = True) -> str:
-    """What a load that stopped after placing tensors tells its caller to do. Ranks that share a mesh must make the
-    same device allocations in the same order, and ranks that stopped at different tensors no longer have, so on such
-    a mesh the job has to restart; elsewhere the model can be loaded again. A rank of a shared mesh that failed while
-    placing its first tensor has replaced nothing (``restored`` false), so it gives the restart advice alone."""
+def _partly_restored_advice(
+    shared_mesh: bool,
+    restored: bool = True,
+    *,
+    subject: str = "the model and optimizer are",
+    state: str = "restored",
+    action: str = "load",
+    pronoun: str = "them",
+    verb: str = "loading",
+) -> str:
+    """What a load (or ``assign_canonical``) that stopped after placing tensors tells its caller to do. Ranks that
+    share a mesh must make the same device allocations in the same order, and ranks that stopped at different tensors
+    no longer have, so on such a mesh the job has to restart; elsewhere the model can be loaded again. A rank of a
+    shared mesh that failed while placing its first tensor has replaced nothing (``restored`` false), so it gives the
+    restart advice alone."""
     allocations = (
-        "the ranks sharing this mesh may now hold different device allocations: end the job and restart it instead "
-        "of loading again"
+        f"the ranks sharing this mesh may now hold different device allocations: end the job and restart it instead "
+        f"of {verb} again"
     )
     if shared_mesh:
-        return f"the model and optimizer are partly restored, and {allocations}" if restored else allocations
-    return "the model and optimizer are partly restored: load again or discard them"
+        return f"{subject} partly {state}, and {allocations}" if restored else allocations
+    return f"{subject} partly {state}: {action} again or discard {pronoun}"
 
 
-def _shares_mesh(local: set[tuple[int, ...]]) -> bool:
+def _shares_mesh(local: set[tuple[int, ...]], device=None) -> bool:
     """Whether other ranks hold devices of this process's mesh."""
-    return len(local) < prod(list(mesh_device().shape))
+    return len(local) < prod(list((mesh_device() if device is None else device).shape))
 
 
 def _raise_partly_restored(
-    err: Exception, at: str, placed: list[str], total: int, shared_mesh: bool = False, placing: bool = False
+    err: Exception,
+    at: str,
+    placed: list[str],
+    total: int,
+    shared_mesh: bool = False,
+    placing: bool = False,
+    *,
+    op: str = "the load",
+    items: str = "tensors were placed",
+    advice_kwargs: dict[str, str] | None = None,
 ) -> None:
     """Re-raise ``err``, as a ``CheckpointError`` that says the live state is partly restored once a tensor was
     placed, and what to do about it (``_partly_restored_advice``). On a mesh other ranks share, a failure while
@@ -326,9 +345,10 @@ def _raise_partly_restored(
     if not placed and not (placing and shared_mesh):
         raise err
     first = f" (the first: {placed[0]})" if placed else ""
+    advice = _partly_restored_advice(shared_mesh, restored=bool(placed), **(advice_kwargs or {}))
     raise CheckpointError(
-        f"the load failed at {at} after {len(placed)} of {total} tensors were placed{first}; "
-        f"{_partly_restored_advice(shared_mesh, restored=bool(placed))}. The error: {type(err).__name__}: {err}"
+        f"{op} failed at {at} after {len(placed)} of {total} {items}{first}; "
+        f"{advice}. The error: {type(err).__name__}: {err}"
     ) from err
 
 
@@ -419,9 +439,10 @@ def load(
 ) -> LoadResult:
     """Restore ``model`` and ``optimizer`` in place from the checkpoint directory ``ckpt_dir``.
 
-    With ``trainable_only``, only the model's parameters that require a gradient are restored, as ``save`` wrote them
-    with ``trainable_only``; the others keep their values. A checkpoint saved that way and loaded without it is missing
-    the frozen parameters, which ``strict`` refuses.
+    With ``trainable_only``, only the model's parameters that require a gradient, their optimizer state, and every
+    buffer are restored, as ``save`` wrote them with ``trainable_only``; the frozen parameters and their moments keep
+    their values. A checkpoint saved that way and loaded without it is missing the frozen parameters, which ``strict``
+    refuses.
 
     Works on any mesh shape and parallelism: each destination shard reads only the bytes it needs. With ``strict``
     (default), a live tensor without an entry, or an entry of a requested role (model, and optimizer state when
@@ -542,17 +563,23 @@ def load(
     live, local = group.phase("collecting the live tensors", collect)
     by_key = {lt.key: lt for lt in live}
     roles = {"param", "buffer"} | ({"optimizer_state"} if optimizer is not None else set())
-    saved_trainable_only = bool(index.trainable_only or header.get("trainable_only", False))
+    saved_trainable_only = bool(index.trainable_only)
 
     def plan_locally() -> LoadPlan:
         plan = create_load_plan(index, [lt.info for lt in live], roles=roles, local_coords=local)
         if strict and plan.missing:
-            hint = (
-                " (this checkpoint was saved with trainable_only=True; pass trainable_only=True to load only "
-                "trainable parameters, or strict=False)"
-                if saved_trainable_only and not trainable_only
-                else ""
-            )
+            hint = ""
+            if saved_trainable_only:
+                if not trainable_only:
+                    hint = (
+                        " (this checkpoint was saved with trainable_only=True; pass trainable_only=True to load only "
+                        "trainable parameters, or strict=False)"
+                    )
+                else:
+                    hint = (
+                        " (this checkpoint was saved with trainable_only=True; freeze the parameters it leaves out "
+                        "before loading, or pass strict=False)"
+                    )
             raise MissingKeyError(
                 f"{len(plan.missing)} live tensor(s) have no entry in the checkpoint: {plan.missing[:5]}{hint}"
             )

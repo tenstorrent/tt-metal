@@ -12,8 +12,8 @@ padded weight is cut at its logical row count.
 import ml_dtypes
 import numpy as np
 import pytest
-import ttnn
-from tp_block import device_slices, make_adamw, train_step
+from dcp_oracle import per_shard_fused
+from tp_block import device_slices, gathered_fsdp_stack, make_adamw, train_step
 
 import ttml
 import ttml.distributed_checkpointing as dcp
@@ -40,16 +40,6 @@ class _Fused(AbstractModuleBase):
         return self.head(self.inp(x))
 
 
-class _Stack(AbstractModuleBase):
-    def __init__(self, dim: int) -> None:
-        super().__init__()
-        self.a = LinearLayer(dim, dim)
-        self.b = LinearLayer(dim, dim)
-
-    def forward(self, x):
-        return self.b(self.a(x))
-
-
 def _shards(param) -> list[np.ndarray]:
     return device_slices(param.get_value(ttml.autograd.PreferredPrecision.NATIVE))
 
@@ -62,14 +52,9 @@ def test_a_fused_weight_comes_back_in_segment_order(tp_mesh):
     model = _Fused()
     name = next(n for n in model.parameters() if n.endswith("qkv/weight"))
     shards = _shards(model.parameters()[name])
-    pieces = []
-    for g, size in enumerate(SEGMENTS):
-        start = sum(SEGMENTS[:g]) // 2
-        pieces.extend(shard[:, :, start : start + size // 2, :] for shard in shards)
-    expected = np.concatenate(pieces, axis=2)
     ((got_name, got),) = dcp.canonical_parameters(model, names=[name])
     assert got_name == name
-    np.testing.assert_array_equal(_as_float(got), expected)
+    np.testing.assert_array_equal(per_shard_fused(_as_float(got), SEGMENTS, 2, dim=2), np.concatenate(shards, axis=2))
 
 
 def test_padding_rows_are_cut_and_a_replicated_weight_is_one_copy(tp_mesh, expect_error):
@@ -120,11 +105,13 @@ def test_the_host_read_of_a_checkpoint_matches_the_live_model(tp_mesh, tmp_path)
 def test_trainable_only_saves_and_loads_only_what_is_trained(tp_mesh, tmp_path, expect_error):
     model = _Fused()
     params = model.parameters()
+    # Build the optimizer before freezing so AdamW allocates moments for the frozen parameters too, exercising
+    # only_trainable's param_ref filter.
+    optimizer = make_adamw(params)
     frozen = [n for n in params if "qkv" in n or "head" in n]
     for name in frozen:
         params[name].set_requires_grad(False)
     trained = [n for n in params if n not in frozen]
-    optimizer = make_adamw(params)
     train_step(model, optimizer, DIM)
 
     ckpt = str(tmp_path / "trained")
@@ -132,9 +119,14 @@ def test_trainable_only_saves_and_loads_only_what_is_trained(tp_mesh, tmp_path, 
     keys = set(dcp.read_index(ckpt).entries)
     assert {k for k in keys if k.startswith("model/")} == {f"model/{n}" for n in trained}
     assert not any(frozen_name in key for key in keys for frozen_name in frozen)
+    assert dcp.read_index(ckpt).trainable_only is True
+
+    # Save a full checkpoint before mutating the frozen head so loading it with trainable_only=True, strict=False
+    # genuinely tests that frozen parameters are left untouched.
+    full_ckpt = str(tmp_path / "full")
+    dcp.save(full_ckpt, model=model, optimizer=optimizer)
 
     saved = {n: _as_float(a) for n, a in dcp.canonical_parameters(model, names=trained)}
-    # Mutate a frozen parameter after saving to verify trainable_only load leaves it untouched.
     head = next(n for n in frozen if n.endswith("head/weight"))
     mutated_head = np.ones((1, 1, LOGICAL_ROWS, DIM), dtype=np.float32) * 3.0
     dcp.assign_canonical(model, {head: mutated_head})
@@ -142,14 +134,23 @@ def test_trainable_only_saves_and_loads_only_what_is_trained(tp_mesh, tmp_path, 
     train_step(model, optimizer, DIM)  # moves the trained parameters away from the checkpoint
     after_step = {n: _as_float(a) for n, a in dcp.canonical_parameters(model, names=trained)}
     assert any(not np.array_equal(after_step[n], saved[n]) for n in trained), "step must move trained weights"
-    assert dcp.read_index(ckpt).trainable_only is True
-    with expect_error(dcp.MissingKeyError, "trainable_only=True"):  # without the flag, the frozen ones
+
+    # Strict load mismatch hints:
+    with expect_error(dcp.MissingKeyError, "trainable_only=True"):  # without the flag, the frozen ones are missing
         dcp.load(ckpt, model=model, optimizer=optimizer)
-    # A full checkpoint loaded strictly with trainable_only=True explains the flag mismatch.
-    full_ckpt = str(tmp_path / "full")
-    dcp.save(full_ckpt, model=model, optimizer=optimizer)
-    with expect_error(dcp.UnexpectedKeyError, "trainable_only"):
+    with expect_error(dcp.UnexpectedKeyError, "full checkpoint saved with trainable_only=False"):
         dcp.load(full_ckpt, model=model, optimizer=optimizer, trainable_only=True)
+    # Loading a trainable_only checkpoint with trainable_only=True before freezing the base:
+    params[head].set_requires_grad(True)
+    with expect_error(dcp.MissingKeyError, "freeze the parameters it leaves out"):
+        dcp.load(ckpt, model=model, optimizer=optimizer, trainable_only=True)
+    params[head].set_requires_grad(False)
+    # Loading a trainable_only checkpoint when a saved entry is now frozen in the live model:
+    params[trained[0]].set_requires_grad(False)
+    with expect_error(dcp.UnexpectedKeyError, "some checkpoint entries are frozen in the live model"):
+        dcp.load(ckpt, model=model, optimizer=optimizer, trainable_only=True)
+    params[trained[0]].set_requires_grad(True)
+
     dcp.load(ckpt, model=model, optimizer=optimizer, trainable_only=True)
     for name, array in dcp.canonical_parameters(model, names=trained):
         np.testing.assert_array_equal(_as_float(array), saved[name], err_msg=name)
@@ -159,6 +160,14 @@ def test_trainable_only_saves_and_loads_only_what_is_trained(tp_mesh, tmp_path, 
     train_step(model, optimizer, DIM)
     for name, array in dcp.canonical_parameters(model, names=trained):
         np.testing.assert_array_equal(_as_float(array), after_step[name], err_msg=name)
+
+    # Loading the full checkpoint (which holds the pre-mutation head) with trainable_only=True, strict=False restores
+    # only the trained parameters and leaves the mutated frozen head untouched.
+    dcp.load(full_ckpt, model=model, optimizer=optimizer, trainable_only=True, strict=False)
+    for name, array in dcp.canonical_parameters(model, names=trained):
+        np.testing.assert_array_equal(_as_float(array), saved[name], err_msg=name)
+    for name, array in dcp.canonical_parameters(model, names=frozen):
+        np.testing.assert_array_equal(_as_float(array), frozen_after_mutation[name], err_msg=name)
 
     # Freezing every parameter refuses trainable_only save and load on the merged plan.
     for name in trained:
@@ -183,11 +192,10 @@ def test_assign_canonical_writes_each_device_its_piece(tp_mesh, expect_error):
     for name, got in dcp.canonical_parameters(model, names=list(arrays)):
         np.testing.assert_array_equal(_as_float(got), arrays[name], err_msg=name)
 
-    # Each device holds its own piece, built here by slicing: shard d of the fused weight is [Q_d; K_d; V_d] ...
-    starts = np.cumsum((0, *SEGMENTS))
-    for d, shard in enumerate(_shards(params[qkv])):
-        pieces = [arrays[qkv][:, :, s + d * n // 2 : s + (d + 1) * n // 2] for s, n in zip(starts, SEGMENTS)]
-        np.testing.assert_array_equal(shard, np.concatenate(pieces, axis=2))
+    # Each device holds its own piece, built here by slicing (per_shard_fused): shard d is [Q_d; K_d; V_d] ...
+    np.testing.assert_array_equal(
+        np.concatenate(_shards(params[qkv]), axis=2), per_shard_fused(arrays[qkv], SEGMENTS, 2, dim=2)
+    )
     # ... the padded weight's padding rows are zeros, and the replicated weight is whole on both devices.
     head_rows = np.concatenate(_shards(params[head]), axis=2)
     np.testing.assert_array_equal(head_rows[:, :, :LOGICAL_ROWS], arrays[head])
@@ -255,16 +263,7 @@ def test_canonical_apis_refuse_undeclared_tp_fused_weight(tp_mesh, tmp_path, exp
 def test_canonical_refuses_and_assign_reshards_gathered_fsdp_module(fsdp_mesh, expect_error):
     """canonical_parameters refuses a still-gathered FSDP module without mutating it (the caller must reshard() on
     every rank first), while assign_canonical reshards gathered FSDP modules and frees _cached_shards early."""
-    model = _Stack(DIM)
-    ttml.fsdp.fully_shard(model, reshard_after_forward=False)
-    opt = make_adamw(model.parameters())
-    train_step(model, opt, DIM)
-    x = ttml.autograd.Tensor.from_numpy(
-        np.zeros((1, 1, DIM, DIM), dtype=np.float32), ttnn.Layout.TILE, ttnn.DataType.BFLOAT16
-    )
-    model(x)  # leaves the module UNSHARDED with _cached_shards populated
-    ttml.autograd.AutoContext.get_instance().reset_graph()
-    assert model._fsdp_state.sharded_state == _ShardedState.UNSHARDED, "precondition"
+    model, _, x = gathered_fsdp_stack(DIM)
 
     with expect_error(dcp.CheckpointError, "reshard"):
         list(dcp.canonical_parameters(model))

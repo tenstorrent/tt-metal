@@ -23,7 +23,7 @@ from dcp_oracle import FakeCheckpoint, Loader, arange, assert_shards_equal, expe
 
 import ttml.distributed_checkpointing as dcp
 from ttml.distributed_checkpointing._boxes import Box
-from ttml.distributed_checkpointing import _coordinator, _load, _save, _state_dict
+from ttml.distributed_checkpointing import _canonical, _coordinator, _load, _save, _state_dict
 from ttml.distributed_checkpointing._coordinator import (
     Election,
     Group,
@@ -68,6 +68,10 @@ def _info(key, placements, mesh_shape, local_shape, role="param"):
 
 def _record(rank, local_coords, mesh_id=0, shape=(1, 4)):
     return RankRecord(rank, rank, mesh_id, list(shape), ["dp", "tp"], [tuple(c) for c in local_coords])
+
+
+def _own_mesh_record(rank, world_rank):
+    return RankRecord(rank, world_rank, rank, [1, 1], ["r", "c"], [(0, 0)]).to_json()
 
 
 R, S = Placement.replicate(), Placement.shard
@@ -1009,25 +1013,14 @@ def test_save_and_load_refuse_ranks_that_disagree_on_trainable_only(tmp_path, mo
     _, errors = _run_ranks(4, lambda group, fake: load_body(group, fake, trainable_only=group.rank == 0))
     assert set(errors) == {0, 1, 2, 3}, errors
     for rank, err in errors.items():
-        assert type(err) is CheckpointError and "trainable_only" in str(err), (rank, str(err))
+        assert type(err) is CheckpointError and "disagree on trainable_only" in str(err), (rank, str(err))
     assert shards == {}, "no rank read or placed anything"
 
     this = threading.local()
     monkeypatch.setattr(_save, "current_group", lambda: this.group)
     monkeypatch.setattr(_save, "reshard_fsdp_modules", lambda model: [])
     monkeypatch.setattr(_save, "collect_model", lambda model: [])
-    monkeypatch.setattr(
-        _save,
-        "rank_record",
-        lambda rank, world_rank: {
-            "rank": rank,
-            "world_rank": world_rank,
-            "mesh_id": rank,
-            "shape": [1, 1],
-            "axis_names": ["r", "c"],
-            "local_coords": [[0, 0]],
-        },
-    )
+    monkeypatch.setattr(_save, "rank_record", _own_mesh_record)
     target = str(tmp_path / "step_0000003")
 
     def save_body(group, fake):
@@ -1037,7 +1030,7 @@ def test_save_and_load_refuse_ranks_that_disagree_on_trainable_only(tmp_path, mo
     _, errors = _run_ranks(4, save_body)
     assert set(errors) == {0, 1, 2, 3}, errors
     for rank, err in errors.items():
-        assert type(err) is CheckpointError and "trainable_only" in str(err), (rank, str(err))
+        assert type(err) is CheckpointError and "disagree on trainable_only" in str(err), (rank, str(err))
     assert not os.path.exists(target)
 
 
@@ -1051,18 +1044,7 @@ def test_trainable_only_succeeds_when_one_rank_has_only_frozen_params(tmp_path, 
     this = threading.local()
     monkeypatch.setattr(_save, "current_group", lambda: this.group)
     monkeypatch.setattr(_save, "reshard_fsdp_modules", lambda model: [])
-    monkeypatch.setattr(
-        _save,
-        "rank_record",
-        lambda rank, world_rank: {
-            "rank": rank,
-            "world_rank": world_rank,
-            "mesh_id": rank,
-            "shape": [1, 1],
-            "axis_names": ["r", "c"],
-            "local_coords": [[0, 0]],
-        },
-    )
+    monkeypatch.setattr(_save, "rank_record", _own_mesh_record)
 
     def _live_for_rank(rank: int):
         if rank == 0:
@@ -1084,6 +1066,10 @@ def test_trainable_only_succeeds_when_one_rank_has_only_frozen_params(tmp_path, 
     monkeypatch.setattr(_save, "collect_model", lambda model: _live_for_rank(this.group.rank))
 
     def fake_write_plan(staging, plan, by_key, threads, max_inflight, stats):
+        if plan.files:
+            assert [(i.key, i.data_offset, i.nbytes) for f in plan.files for i in f.items] == [
+                ("w_train", 0, src.nbytes)
+            ]
         crcs = {}
         for f in plan.files:
             full = os.path.join(staging, f.path)
@@ -1130,22 +1116,32 @@ def test_trainable_only_succeeds_when_one_rank_has_only_frozen_params(tmp_path, 
 
 
 def test_assign_canonical_refuses_ranks_that_disagree_on_arrays(monkeypatch):
-    """Ranks passing different (name, shape, dtype) arrays to ``assign_canonical`` fail together before any write."""
-    from ttml.distributed_checkpointing import _canonical
-
+    """Ranks passing different (name, shape, dtype, value) arrays to ``assign_canonical`` fail together before any
+    write."""
     this = threading.local()
     resharded = []
     monkeypatch.setattr(_canonical, "current_group", lambda: this.group)
     monkeypatch.setattr(_canonical, "reshard_fsdp_modules", lambda model: (resharded.append(this.group.rank), [])[1])
 
-    def body(group, fake):
+    def shape_mismatch(group, fake):
         this.group = group
         arr = (
             np.zeros((1, 1, 8, 16), dtype=np.float32) if group.rank == 0 else np.zeros((1, 1, 8, 32), dtype=np.float32)
         )
         _canonical.assign_canonical(object(), {"w": arr})
 
-    _, errors = _run_ranks(2, body)
+    _, errors = _run_ranks(2, shape_mismatch)
+    assert set(errors) == {0, 1}, errors
+    for rank, err in errors.items():
+        assert type(err) is CheckpointError and "the arrays to assign" in str(err), (rank, str(err))
+    assert resharded == [], "no rank resharded or placed anything"
+
+    def value_mismatch(group, fake):
+        this.group = group
+        arr = np.zeros((1, 1, 8, 16), dtype=np.float32) if group.rank == 0 else np.ones((1, 1, 8, 16), dtype=np.float32)
+        _canonical.assign_canonical(object(), {"w": arr})
+
+    _, errors = _run_ranks(2, value_mismatch)
     assert set(errors) == {0, 1}, errors
     for rank, err in errors.items():
         assert type(err) is CheckpointError and "the arrays to assign" in str(err), (rank, str(err))
@@ -1155,14 +1151,12 @@ def test_assign_canonical_refuses_ranks_that_disagree_on_arrays(monkeypatch):
 def test_assign_canonical_judges_unknown_names_over_union_of_ranks(monkeypatch):
     """On a multi-mesh or pipeline world where ranks hold different parameters, ``assign_canonical`` judges unknown
     names over the union of ranks and each rank places only the parameters it holds."""
-    from ttml.distributed_checkpointing import _canonical
-
     shape = (1, 1, 8, 16)
     single = world([R, R], (1, 1))
     a0 = arange(shape)
     a1 = arange(shape) + 1
     this = threading.local()
-    placed: dict[int, list[str]] = {0: [], 1: []}
+    placed: dict[int, dict[str, dict]] = {0: {}, 1: {}}
 
     monkeypatch.setattr(_canonical, "current_group", lambda: this.group)
     monkeypatch.setattr(_canonical, "reshard_fsdp_modules", lambda model: [])
@@ -1172,7 +1166,7 @@ def test_assign_canonical_judges_unknown_names_over_union_of_ranks(monkeypatch):
     monkeypatch.setattr(
         _canonical,
         "_place",
-        lambda lt, shards, device, local: placed[this.group.rank].append(lt.key),
+        lambda lt, shards, device, local: placed[this.group.rank].__setitem__(lt.key, dict(shards)),
     )
 
     def _live_for_rank(rank: int):
@@ -1187,7 +1181,9 @@ def test_assign_canonical_judges_unknown_names_over_union_of_ranks(monkeypatch):
 
     _, errors = _run_ranks(2, ok_body)
     assert errors == {}, errors
-    assert placed == {0: ["model/stage0/w"], 1: ["model/stage1/w"]}
+    assert {r: list(v) for r, v in placed.items()} == {0: ["model/stage0/w"], 1: ["model/stage1/w"]}
+    assert_shards_equal(placed[0]["model/stage0/w"], expected_shards(a0, single))
+    assert_shards_equal(placed[1]["model/stage1/w"], expected_shards(a1, single))
 
     placed[0].clear()
     placed[1].clear()
@@ -1200,19 +1196,18 @@ def test_assign_canonical_judges_unknown_names_over_union_of_ranks(monkeypatch):
     assert set(errors) == {0, 1}, errors
     for rank, err in errors.items():
         assert type(err) is UnexpectedKeyError and "nope" in str(err), (rank, str(err))
-    assert placed == {0: [], 1: []}, "no rank placed anything when an unknown name was present"
+    assert placed == {0: {}, 1: {}}, "no rank placed anything when an unknown name was present"
 
 
 def test_assign_canonical_multi_rank_partial_update_reports_shared_mesh_restart(monkeypatch):
     """When one rank of a shared mesh fails mid-placement in ``assign_canonical``, every rank's error reports the
     partial update and advises restarting the job, including notes from ranks that already updated parameters."""
-    from ttml.distributed_checkpointing import _canonical
-
     shape = (1, 1, 8, 16)
     shared = world([R, S(2)], (1, 2))
     a0 = arange(shape)
     a1 = arange(shape) + 1
     this = threading.local()
+    placed_shards: dict[int, dict[str, dict]] = {0: {}, 1: {}}
 
     monkeypatch.setattr(_canonical, "current_group", lambda: this.group)
     monkeypatch.setattr(_canonical, "reshard_fsdp_modules", lambda model: [])
@@ -1231,6 +1226,7 @@ def test_assign_canonical_multi_rank_partial_update_reports_shared_mesh_restart(
     def fail_rank1_on_w1(lt, shards, device, local):
         if this.group.rank == 1 and lt.key == "model/w1":
             raise RuntimeError("simulated device fault")
+        placed_shards[this.group.rank][lt.key] = dict(shards)
 
     monkeypatch.setattr(_canonical, "_place", fail_rank1_on_w1)
 
@@ -1246,3 +1242,10 @@ def test_assign_canonical_multi_rank_partial_update_reports_shared_mesh_restart(
         assert "the model is partly updated" in msg, (rank, msg)
         assert "end the job and restart it" in msg, (rank, msg)
         assert "rank 0 had updated 2 of 2 parameters" in msg, (rank, msg)
+    # Each rank placed only the shard belonging to its own mesh coordinate.
+    all_w0 = expected_shards(a0, shared)
+    all_w1 = expected_shards(a1, shared)
+    assert_shards_equal(placed_shards[0]["model/w0"], {(0,): all_w0[(0,)]})
+    assert_shards_equal(placed_shards[0]["model/w1"], {(0,): all_w1[(0,)]})
+    assert_shards_equal(placed_shards[1]["model/w0"], {(1,): all_w0[(1,)]})
+    assert "model/w1" not in placed_shards[1]

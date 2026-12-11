@@ -754,7 +754,6 @@ def merge_results(
         "format": FORMAT,
         "version": VERSION,
         "checkpoint_id": checkpoint_id,
-        "trainable_only": bool(trainable_only),
         "user": dict(rank0.header),
         "train_state": train_state,
     }
