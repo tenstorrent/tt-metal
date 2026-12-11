@@ -113,7 +113,6 @@ def test_pack_untilize(
         )
     multi_block_row = block_ct_dim < full_ct_dim
 
-    # #1063 was reported at [96, 288] and guarded at [64, 512]: both are multi-block rows.
     if TestConfig.WITH_COVERAGE and multi_block_row:
         pytest.skip(
             "Skipping multi-block rows in coverage mode, check issue: #1063 on TT-LLK repo"
@@ -169,9 +168,8 @@ def test_pack_untilize(
             "Wormhole pack_untilize does not support this format combination on rows split into blocks of more than 4 tiles."
         )
 
-    # Blackhole rounds the row slice a block writes up to 64 B with zeros. A slice of an
-    # odd number of 1 B Fp8_e4m3 tiles ends 32 B short, so the row's last block zeroes
-    # the first tile of the next row, which an earlier block already wrote.
+    # TODO: Checkout issue #59140. Blackhole pads each block row slice to 64 B, so an
+    # odd block of Fp8_e4m3 tiles zeroes the first tile of the next row.
     block_row_bytes = block_ct_dim * TILE_DIMENSIONS[1] * formats.output_format.size
     if multi_block_row and block_row_bytes % 64 != 0:
         pytest.skip(
