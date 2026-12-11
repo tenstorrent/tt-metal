@@ -15,7 +15,8 @@
 //
 // Stimuli buffers are addressed through the generated buffer_A/B/Res operands (StimuliConfig.STIMULI_L1_ADDRESS_PERF
 // is the first one), the same way as in the functional tests. The perf-counter region below must stay disjoint
-// from them; the Python sweeps skip shapes that do not fit (matmul_fits_l1). The perf-counter macros are only
+// from them. Only the matmul sweeps check that (matmul_fits_l1); the other sweeps are small enough that their
+// largest result buffer ends below it, so a wider sweep needs its own check. The perf-counter macros are only
 // defined when perf counters are compiled (the counter machinery in counters.h is gated by the same flag).
 
 // Perf-counter shared config + per-zone data. Must stay below the profiler boundary at
