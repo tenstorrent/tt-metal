@@ -281,7 +281,7 @@ def _device_params() -> dict:
             MESH_SHAPE,
             _device_params(),
             marks=pytest.mark.requires_mesh_topology(mesh_shape=MESH_SHAPE, topology="mesh-4x4"),
-            id="torus-x-4x4-sp0",
+            id="torus-x-4x4",
         )
     ],
     indirect=True,

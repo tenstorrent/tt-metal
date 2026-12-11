@@ -1578,7 +1578,7 @@ _ML4_STAGE_4X4 = pytest.mark.parametrize(
             (4, 4),
             torus_x_device_params(fabric_payload_size=_ML4_FABRIC_PAYLOAD, **_CHUNKED_DEVICE_PARAMS),
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp0",
+            id="torus-x-4x4",
         ),
     ],
     indirect=True,

@@ -281,6 +281,7 @@ NOT_REFERENCE_SOURCES = (
     f"{_DSP}/tt/kda/weights.py",
     f"{_DSP}/tt/mla/__init__.py",
     f"{_DSP}/tt/mla/compressor.py",
+    f"{_DSP}/tt/mla/kv_sharing.py",
     f"{_DSP}/tt/mla/mla.py",
     f"{_DSP}/tt/mla/mla_config.py",
     f"{_DSP}/tt/mla/rope.py",

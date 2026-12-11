@@ -464,11 +464,13 @@ ML4_SC1_4X4_130W = {
 # MoE block per op, traced device time, us (slowest chip, median of 5 replays) at 2560 tokens on a 4x4 tray half:
 # test_moe_block_models.BLOCK_US (moe_head, sparse_dispatch_2d, routed_experts_combine, moe_tail).
 MOE_BLOCK_US = {
-    "mistral_large_4": (287.1, 146.7, 1287.4, 62.0),  # "mistral_large_4-4x4-sp0-2560", synthetic weights
-    "glm_5_3": (317.3, 182.6, 998.2, 73.1),  # "glm53-4x4-sp1-2560" (no SP-axis-0 row at 2560)
+    "mistral_large_4": (287.1, 146.7, 1287.4, 62.0),  # "mistral_large_4-4x4-2560", synthetic weights
+    "glm_5_3": (317.3, 182.6, 998.2, 73.1),  # "glm53-4x4-2560" (measured with SP on axis 1, kept by #68747)
 }
-# GLM-5.3 sparse MLA attention half, traced host time ms, 4x4 tray half ("Galaxy 4x4", SP on axis 1; estimates scaled
-# from one Galaxy): test_sparse_mla_perf._TARGETS_MS -> (warm @ 51,200 cached, long @ 512,000 cached).
+# GLM-5.3 sparse MLA attention half, traced host time ms, 4x4 tray half ("Galaxy 4x4"): test_sparse_mla_perf._TARGETS_MS
+# -> (warm @ 51,200 cached, long @ 512,000 cached). The long full point stays the gathering target (5.99, before
+# #69249 re-centred the table's to 3.56 for full layers dispatching their KV past a cutoff): the GLM-5.3 calibration
+# periods (fit_glm53) were measured gathering, and ML4 gathers.
 GLM53_MLA_4X4_MS = {"full": (2.16, 5.99), "shared": (1.47, 1.49)}
 # ML4's own sparse MLA attention half, the same measure on its stage (SP on axis 0, scaled-FP8 KV, the model's fabric
 # payload and L1_SMALL, synthetic weights): the full-indexer RoPE layer 16, test_sparse_mla_perf._TARGETS_MS

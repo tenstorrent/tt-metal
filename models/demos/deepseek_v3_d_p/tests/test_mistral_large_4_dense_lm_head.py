@@ -56,7 +56,7 @@ _ML4_STAGE_4X4 = pytest.mark.parametrize(
                 fabric_payload_size=_ML4_FABRIC_PAYLOAD, l1_small_size=MistralLarge4Config.L1_SMALL_SIZE
             ),
             marks=pytest.mark.requires_mesh_topology(mesh_shape=MESH_SHAPE, topology="mesh-4x4"),
-            id="torus-x-4x4-sp0",
+            id="torus-x-4x4",
         ),
     ],
     indirect=True,
