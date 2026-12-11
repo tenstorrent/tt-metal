@@ -101,9 +101,9 @@ HYB_LLK_SHIM inline void hyb_select_packer_dest_registers() {
 
 #include "llk_pack_common.h"
 
-template <DstSync Dst, bool is_fp32_dest_acc_en>
+template <DstSync Dst, bool is_fp32_dest_acc_en, bool clear_dest = true, bool select_first = false>
 HYB_LLK_SHIM inline void hyb_llk_pack_dest_section_done_() {
-    _llk_pack_dest_section_done_<Dst, is_fp32_dest_acc_en>();
+    _llk_pack_dest_section_done_<Dst, is_fp32_dest_acc_en, clear_dest, select_first>();
 }
 
 #define _llk_pack_dest_section_done_ hyb_llk_pack_dest_section_done_

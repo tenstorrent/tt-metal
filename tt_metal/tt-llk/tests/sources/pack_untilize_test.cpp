@@ -322,7 +322,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         // Wormhole PACK_ISOLATE also releases every section to drain the packers.
                         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_PACK_SECTION_RELEASE)
                         {
+#ifdef ARCH_BLACKHOLE
+                            _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en, true, true>();
+#else
                             _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+#endif
                         }
                     }
                 }
