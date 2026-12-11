@@ -35,6 +35,7 @@ from helpers.param_config import (
     quasar_mx_smoke,
     runtime,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
@@ -350,7 +351,11 @@ def _eltwise_binary_reuse_dest(
             REUSE_DEST_TYPE(reuse_dest_type),
             DEST_SYNC(dest_sync),
         ]
-        + ([MATH_INIT_FORMAT(math_init_format)] if math_init_format else []),
+        + (
+            [compile_only(MATH_INIT_FORMAT(math_init_format))]
+            if math_init_format
+            else []
+        ),
         "runtimes": [
             generate_input_dim(
                 input_dimensions,

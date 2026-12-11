@@ -40,6 +40,7 @@ from helpers.param_config import (
     runtime,
     unique_quasar_sfpu_formats,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import (
@@ -1523,7 +1524,11 @@ def _run_quant(
             TYPECAST_FORMATS(),
             BROADCAST_TYPE(BroadcastType.None_),
         ]
-        + ([ELTWISE_BCAST_HIFI_INIT(bcast_hifi_init)] if bcast_hifi_init else []),
+        + (
+            [compile_only(ELTWISE_BCAST_HIFI_INIT(bcast_hifi_init))]
+            if bcast_hifi_init
+            else []
+        ),
         "runtimes": [
             TILE_COUNT(tile_cnt),
             NUM_FACES(num_faces),

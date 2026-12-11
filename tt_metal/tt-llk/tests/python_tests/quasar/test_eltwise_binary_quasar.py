@@ -30,6 +30,7 @@ from helpers.param_config import (
     runtime,
     select_perf_tile_sizes,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
@@ -377,7 +378,11 @@ def _eltwise_binary(
             BROADCAST_TYPE(BroadcastType.None_),
             REUSE_DEST_TYPE(EltwiseBinaryReuseDestType.NONE),
         ]
-        + ([MATH_INIT_FORMAT(math_init_format)] if math_init_format else []),
+        + (
+            [compile_only(MATH_INIT_FORMAT(math_init_format))]
+            if math_init_format
+            else []
+        ),
         "runtimes": [
             generate_input_dim(
                 input_dimensions, input_dimensions, tile_dimensions=tile_dimensions
