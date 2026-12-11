@@ -21,6 +21,13 @@ The judge answers four questions about a perf-claim PR, in this order:
 Every number in the output follows [the report standard](references/report-standard.md).
 Every verdict is one of the [verdict classes](references/verdicts.md).
 
+## Scope
+
+The judge handles only changes that affect perf. It is not a general PR reviewer. Bug fixes, new features, tests
+and any other change with no measured perf effect are listed once ("not perf: N lines") and left out of the judged
+stack; they go to their own PRs or are dropped. A commit counts as perf when its CI effect is outside the noise
+floor and a cycle-exact trace explains it.
+
 ## Rules
 
 - Measure on the **target base** (current main), never on the PR's old base. If the PR is stale,
