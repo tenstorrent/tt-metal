@@ -84,7 +84,7 @@ std::shared_ptr<distributed::MeshBuffer> create_output_dram_buffer(distributed::
 
 void verify_default_page_size(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device, const distributed::MeshBuffer& input_buffer) {
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
 
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
@@ -140,7 +140,7 @@ void verify_runtime_page_size(
     const distributed::MeshBuffer& input_buffer,
     uint32_t sentinel_page_size,
     uint32_t crta_offset = 0) {
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
 
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
@@ -218,7 +218,7 @@ void verify_explicit_page_size(
     std::shared_ptr<distributed::MeshBuffer> input_buffer) {
     constexpr uint32_t slot_size = 256;
     static_assert(slot_size >= RM_PAGE_SIZE);
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
 
     std::vector<uint16_t> input(RM_NUM_ROWS * RM_NUM_COLS);
     for (uint32_t i = 0; i < input.size(); i++) {
