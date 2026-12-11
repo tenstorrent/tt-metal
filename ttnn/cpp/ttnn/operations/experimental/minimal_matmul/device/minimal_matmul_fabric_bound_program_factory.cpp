@@ -193,7 +193,9 @@ void minimal_matmul_fabric_bound_factory_helper_common(
     const std::optional<const Tensor>& fused_ternary_input_a,
     const std::optional<const Tensor>& fused_ternary_input_b,
     std::optional<ttnn::experimental::ccl::StridedReduceScatterFusedOpSignaler> srs_fused_op_signaler,
-    bool fuse_swiglu) {
+    bool fuse_swiglu,
+    bool gather_in1,
+    bool transpose_b) {
     namespace layout = fabric_bound_layout;
     using tt::tt_metal::ComputeConfigDescriptor;
     using tt::tt_metal::DataMovementConfigDescriptor;
@@ -256,7 +258,8 @@ void minimal_matmul_fabric_bound_factory_helper_common(
     // Fold activation (LHS) upper dimensions into rows: M_total = prod(upper dims) * M
     uint32_t K = in0_tensor_shape[-1];
     uint32_t M = input_tensor.physical_volume() / K;
-    uint32_t N = in1_tensor_shape[-1];
+    // With gather_in1 weight_tensor is the caller's in0, [M, K]: its rows are this program's N.
+    uint32_t N = gather_in1 ? weight_tensor.physical_volume() / K : in1_tensor_shape[-1];
 
     uint32_t M_tiles = M / tt::constants::TILE_HEIGHT;
     uint32_t K_tiles = K / tt::constants::TILE_WIDTH;
@@ -435,6 +438,13 @@ void minimal_matmul_fabric_bound_factory_helper_common(
     const uint32_t split_noc1_pct = 50;
     // Works with bias
     bool split_output_write = !use_fused_ternary && !fuse_swiglu && M_blocks_per_core == 1 && M_block_tiles > 1;
+    // A core with one M block and several N blocks stalls in the split output write.
+    TT_FATAL(
+        !gather_in1 || !split_output_write || N_blocks_per_core == 1,
+        "minimal_matmul gather_in1 with one M block per core requires N_block_size ({}) to cover the core's {} N "
+        "tiles",
+        N_block_tiles,
+        N_tiles_per_core);
     // Interleaved two-NoC output write: replace the contiguous [0, split_rows) / [split_rows
     const bool interleaved_output_write = true;
 
@@ -527,6 +537,13 @@ void minimal_matmul_fabric_bound_factory_helper_common(
 
     if (fuse_swiglu) {
         defines["FUSE_SWIGLU"] = "1";
+    }
+
+    if (gather_in1) {
+        defines["GATHER_IN1"] = "1";
+        if (transpose_b) {
+            defines["TRANSPOSE_B"] = "1";
+        }
     }
 
     if (use_fused_ternary) {

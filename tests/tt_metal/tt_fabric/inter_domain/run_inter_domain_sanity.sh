@@ -16,6 +16,8 @@
 #     TT_METAL_FABRIC_TELEMETRY="chips=all;eth=all;erisc=all;stats=BANDWIDTH".
 #     One domain on fewer planes: tests/tt_metal/tt_fabric/inter_domain/p300_3_link_mesh_graph_descriptor.textproto as
 #     its MGD, or TT_INTER_DOMAIN_ROUTING_PLANES_<domain 0 or 1>=<planes>.
+#   VC1 pass-through is selected by the fabric builder when an MGD's meshes are more than one inter-mesh hop apart
+#     (the quad descriptors). Export TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH to force it on a shorter graph.
 set -u
 usage="usage: $0 [--hosts <host,...>] <devices A> <devices B> [MGD A] [MGD B]"
 HOSTS=""

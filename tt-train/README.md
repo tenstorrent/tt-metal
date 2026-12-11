@@ -3,6 +3,9 @@
 ## Overview
 This repository contains a high-performance training framework developed in C++ designed to efficiently leverage the computational capabilities of Tenstorrent hardware. The framework is optimized to accelerate model training tasks, providing a seamless interface for training deep learning models on Tenstorrent's advanced hardware architecture.
 
+## Supported hardware
+tt-train supports Blackhole only: P100, P150 and P300 cards, LoudBox, QuietBox and Galaxy. Wormhole is not supported. tt-train's CI runs on Blackhole only, and some of its kernels, such as the fused SwiGLU backward, build only for Blackhole.
+
 # Prerequisites
 
 tt-train is built as part of tt-metal. Before building, ensure you have:

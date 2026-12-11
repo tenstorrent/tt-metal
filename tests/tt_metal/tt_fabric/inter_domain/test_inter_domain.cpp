@@ -253,6 +253,29 @@ ChannelTelemetryMap packets_sent(const distributed::MeshDevice& mesh, const Loca
     return sent;
 }
 
+// The meshes whose cables `mesh` can send on: itself and its neighbours, or with VC1 pass-through every mesh of its
+// inter-mesh component.
+std::set<uint32_t> meshes_reached(const MeshGraph& mesh_graph, uint32_t mesh, bool pass_through) {
+    const auto& inter_mesh = mesh_graph.get_inter_mesh_connectivity();
+    std::set<uint32_t> reach{mesh};
+    std::vector<uint32_t> pending{mesh};
+    while (!pending.empty()) {
+        const uint32_t from = pending.back();
+        pending.pop_back();
+        if (from >= inter_mesh.size()) {
+            continue;
+        }
+        for (const auto& chip : inter_mesh[from]) {
+            for (const auto& [neighbour, _] : chip) {
+                if (reach.insert(*neighbour).second && pass_through) {
+                    pending.push_back(*neighbour);
+                }
+            }
+        }
+    }
+    return reach;
+}
+
 LinkPacketMap measure_vc2_link_packets(
     const ControlPlane& control_plane,
     const InterDomainMesh& dm,
@@ -412,10 +435,14 @@ public:
 
 // Each domain is one MPI sub-context (one process per mesh, or per host of a mesh, of its MGD); ranks exchange host
 // metadata over the world communicator.
-//   - Sanity, AllPairs: every chip of each domain sends to every chip of the other, over a cable by the pair among
-//     those its mesh reaches (its own mesh's and its neighbours'): from the exit chip straight onto it, from its mesh
-//     VC0 to the exit chip, from a neighbour VC0 then VC1 across the boundary; landing on the peer's chip, then VC2
-//     across its domain. A sending chip and cable at a time (Sanity), or all together (AllPairs).
+//   - Sanity, AllPairs: every chip of each domain sends to every chip of the other, over a cable this mesh can reach.
+//     Without VC1 pass-through that is its own mesh and its neighbours. With pass-through (a domain whose meshes are
+//     more than one hop apart) it is every mesh in this mesh's inter-mesh component. The packet rides VC0 in the
+//     source mesh, VC1 through later meshes of the source domain to the cable, and VC2 across the destination domain.
+//     A chip that is itself this mesh's exit toward a farther cable injects on VC0 onto that inter-mesh link: the
+//     unicast map is local-deliver, and the next mesh's landing rebuilds it. An interior chip's packet reaches that
+//     same exit with a local-deliver map, and the edge router's exit_action turns it onto the same VC0 link.
+//     A sending chip and cable at a time (Sanity), or all together (AllPairs).
 //   - Routes: from each exit chip to every chip of the other domain, all together, then the packets each router sent
 //     checked against VC2's routes over the domain's mesh.
 //   - RelayingPlanes: the routing plane mismatch scenarios (run_relaying_planes).
@@ -1415,15 +1442,13 @@ private:
         }
     }
 
-    // The cables this mesh reaches: its own and its neighbours' (VC1 crosses one mesh boundary, as intermesh traffic).
+    // Cables this mesh can send on. VC1 crosses one mesh boundary unless pass-through is on, in which case it keeps
+    // crossing until the cable. Pass-through is the builder's choice for a domain more than one hop wide.
     std::vector<const Cable*> reachable_cables() const {
-        const auto& mesh_graph = MetalContext::instance().get_control_plane().get_mesh_graph();
-        std::set<uint32_t> reach{my_mesh_};
-        for (const auto& chip : mesh_graph.get_inter_mesh_connectivity()[my_mesh_]) {
-            for (const auto& [neighbour, _] : chip) {
-                reach.insert(*neighbour);
-            }
-        }
+        const auto& control_plane = MetalContext::instance().get_control_plane();
+        const bool pass_through =
+            control_plane.get_fabric_context().get_builder_context().requires_intermesh_vc_mesh_pass_through();
+        const auto reach = meshes_reached(control_plane.get_mesh_graph(), my_mesh_, pass_through);
         std::vector<const Cable*> out;
         for (const auto& [_, cable] : cables_) {
             if (reach.contains(cable.exit.mesh)) {
@@ -1432,7 +1457,11 @@ private:
         }
         if (out.empty()) {
             log_warning(
-                tt::LogTest, "domain {} mesh {}: no cable within one mesh boundary, sends nothing", domain_, my_mesh_);
+                tt::LogTest,
+                "domain {} mesh {}: no cable {}, sends nothing",
+                domain_,
+                my_mesh_,
+                pass_through ? "in this mesh's inter-mesh component" : "within one mesh boundary");
         }
         return out;
     }

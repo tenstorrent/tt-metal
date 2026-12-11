@@ -75,16 +75,6 @@ constexpr const char* kKernelPath = "tt_metal/impl/buffers/kernels/tensor_prefet
 
 inline uint32_t align_up(uint32_t a, uint32_t align) { return (a + align - 1) & ~(align - 1); }
 
-uint32_t get_mpfe_port(const metal_SocDescriptor& soc_desc, const CoreCoord& sender_logical_core) {
-    const CoreCoord sender_physical = soc_desc.get_physical_dram_core_from_logical(sender_logical_core);
-    const tt::umd::CoreCoord sender_subchannel = soc_desc.translate_coord_to(
-        tt::umd::CoreCoord(sender_physical.x, sender_physical.y, tt::CoreType::DRAM, tt::CoordSystem::TRANSLATED),
-        tt::CoordSystem::LOGICAL);
-    // MPFE P0 is tied off. Blackhole DRAM tiles D0..D2 (logical subchannels 0..2)
-    // enter through the register-map ports P1..P3.
-    return sender_subchannel.y + 1;
-}
-
 // Look up a Tensor Prefetcher benchmark environment variable by suffix.
 const char* benchmark_mpfe_env(std::string_view suffix, std::string& name) {
     name = std::string(kBenchmarkMpfeEnvPrefix) + std::string(suffix);
@@ -887,17 +877,18 @@ void TensorPrefetcherManager::build_and_launch_programs(
             uint32_t ordinary_mpfe_weight = 0;
             bool dynamic_mpfe_weighting = false;
             if (mpfe_policy.has_value()) {
-                const uint32_t free_sender_port = get_mpfe_port(soc_desc, sender_logical_cores_[bank_sender_base]);
-                const uint32_t noc1_sender_port = get_mpfe_port(soc_desc, sender_logical_cores_[bank_sender_base + 1]);
+                const uint32_t free_sender_port = soc_desc.get_gddr_mpfe_port(sender_logical_cores_[bank_sender_base]);
+                const uint32_t noc1_sender_port =
+                    soc_desc.get_gddr_mpfe_port(sender_logical_cores_[bank_sender_base + 1]);
                 own_mpfe_port = controls_ordinary_mpfe ? free_sender_port : noc1_sender_port;
                 own_active_mpfe_weight =
                     controls_ordinary_mpfe ? mpfe_policy->active.free_sender : mpfe_policy->active.noc1_sender;
                 ordinary_mpfe_weight = mpfe_policy->active.ordinary;
                 dynamic_mpfe_weighting = mpfe_policy->dynamic;
                 // Logical DRAM y=0 is the harvest-stable NOC0 worker-endpoint role, not raw
-                // hardware subchannel 0. get_mpfe_port resolves that role through this device's
-                // physical subchannel and maps hardware subchannels 0..2 to MPFE P1..P3.
-                ordinary_mpfe_port = get_mpfe_port(soc_desc, CoreCoord{bank_id, 0});
+                // hardware subchannel 0. get_gddr_mpfe_port resolves that role through this device's
+                // physical subchannel and then to that subchannel's MPFE port.
+                ordinary_mpfe_port = soc_desc.get_gddr_mpfe_port(CoreCoord{bank_id, 0});
             }
 
             std::vector<uint32_t> compile_args = {

@@ -16,6 +16,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <ranges>
 #include <set>
 #include <span>
 #include <string>
@@ -345,6 +346,21 @@ MeshPlacement build_placement(
         return h;
     };
     auto role_weight = [](uint32_t role) -> int64_t { return role == 0 ? 2 : 1; };
+    // When set, the shared program's port roles take this block of an edge row and its worker roles stay off that
+    // row: a core on the wrong side costs kOffRow, more than a chip's summed role hops.
+    struct PortBlock {
+        uint32_t row, first_column, last_column;
+    };
+    std::optional<PortBlock> port_block;
+    constexpr int64_t kOffRow = 100'000;
+    auto row_penalty = [&](uint32_t role, size_t j) -> int64_t {
+        if (!port_block) {
+            return 0;
+        }
+        const bool in_row = cores[j].y == port_block->row;
+        const bool in_block = in_row && cores[j].x >= port_block->first_column && cores[j].x <= port_block->last_column;
+        return (role == 0 ? !in_block : in_row) ? kOffRow : 0;
+    };
     auto set_role = [&](ChipPlacement& ch, uint32_t role, const RoleRef& r, const CoreCoord& c) {
         (role == 0 ? ch.tx[r.d][r.l] : ch.w[r.d][r.l][r.k]) = c;
     };
@@ -364,7 +380,7 @@ MeshPlacement build_placement(
         std::vector<std::vector<int64_t>> a(roles.size(), std::vector<int64_t>(on.size()));
         for (size_t r = 0; r < roles.size(); ++r) {
             for (size_t j = 0; j < on.size(); ++j) {
-                a[r][j] = role_weight(role) * hop[roles[r].d * L + roles[r].l][on[j]];
+                a[r][j] = role_weight(role) * hop[roles[r].d * L + roles[r].l][on[j]] + row_penalty(role, on[j]);
             }
         }
         int64_t total = 0;
@@ -388,7 +404,7 @@ MeshPlacement build_placement(
                     roles.emplace_back(role, r);
                     auto& row = costs.emplace_back(hops[r.d * L + r.l]);
                     for (size_t j = 0; j < row.size(); ++j) {
-                        row[j] *= role_weight(role);
+                        row[j] = row[j] * role_weight(role) + row_penalty(role, j);
                         // every worker role but one off the barrier costs kForbidden, a TX role on it too
                         if (barrier && (role == 0) == (j == *barrier)) {
                             row[j] += kForbidden;
@@ -432,6 +448,61 @@ MeshPlacement build_placement(
     hops.reserve(chips.size());
     for (size_t chip_index = 0; chip_index < chips.size(); ++chip_index) {
         hops.push_back(decode_hop_table(records[chip_index], chips[chip_index], L, cores.size()));
+    }
+    // The shared program launches right after the KV cache write (a short program), which cannot hide the writing of
+    // its kernel binaries: the dispatcher writes them once per kernel-group core range, and the device idles for them.
+    // So on a rectangular grid, when an edge row fits them, its port roles take a block of adjacent cores on that row
+    // (of every block on either edge, the one with the lowest summed port assignment cost) and its worker roles the
+    // rows past it. That keeps the workers, the largest binaries, in one range when they fill those rows, and the ports
+    // in one. Per-chip programs (the pre-send, beside attention, whose time grows with the context, and the fallback
+    // when the chips' role counts differ) keep the unconstrained hop optimum, and so does the shared program when this
+    // cannot apply (a perf choice only).
+    if (request_shared && cores.size() == p.core_grid.bounding_box().size()) {
+        const auto role_counts = [&](uint32_t role) {
+            return std::ranges::minmax(
+                chips | std::views::transform([&](const ChipPlacement& ch) { return chip_roles(ch, role).size(); }));
+        };
+        // (equal counts on every chip, else the chips share no placement)
+        const auto [ports, ports_max] = role_counts(0);
+        const auto [workers, workers_max] = role_counts(1);
+        int64_t widest = 0;
+        for (const auto& chip_hops : hops) {
+            for (const auto& row : chip_hops) {
+                for (const int64_t h : row) {
+                    widest = std::max(widest, h);
+                }
+            }
+        }
+        const CoreRange box = p.core_grid.bounding_box();
+        const size_t width = box.end_coord.x - box.start_coord.x + 1;
+        // the penalty must outweigh a chip's summed role hops
+        const bool applies = ports > 0 && ports == ports_max && workers == workers_max && ports <= width &&
+                             workers <= cores.size() - width &&
+                             static_cast<int64_t>(ports + workers) * role_weight(0) * widest < kOffRow;
+        if (applies) {
+            std::optional<PortBlock> best;  // searched with no row penalty: port_block stays unset until the end
+            int64_t best_cost = 0;
+            for (const size_t y : {box.start_coord.y, box.end_coord.y}) {
+                for (size_t x = box.start_coord.x; x + ports <= box.end_coord.x + 1; ++x) {
+                    std::vector<uint32_t> on;
+                    for (uint32_t j = 0; j < cores.size(); ++j) {
+                        if (cores[j].y == y && cores[j].x >= x && cores[j].x < x + ports) {
+                            on.push_back(j);
+                        }
+                    }
+                    int64_t cost = 0;
+                    for (size_t c = 0; c < chips.size(); ++c) {
+                        cost += assign_type(nullptr, chips[c], hops[c], 0, on);
+                    }
+                    if (!best || cost < best_cost) {
+                        best_cost = cost;
+                        best = PortBlock{
+                            static_cast<uint32_t>(y), static_cast<uint32_t>(x), static_cast<uint32_t>(x + ports - 1)};
+                    }
+                }
+            }
+            port_block = best;
+        }
     }
     // one program for the mesh: a role label per core (TX, worker or none), the same on every chip; each chip assigns
     // its roles of a type to that type's cores (min-cost). The labels start from the first chip's own
@@ -563,6 +634,8 @@ MeshPlacement build_placement(
     };
     std::optional<size_t> chosen_barrier;
     if (!placement.shared) {
+        // per-chip programs keep the unconstrained hop optimum
+        port_block.reset();
         place_chips(std::nullopt);
         std::set<size_t> common = chip_workers(chips.front()), candidates;
         for (const auto& chip : chips) {

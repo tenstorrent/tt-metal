@@ -1007,9 +1007,6 @@ void ComputeMeshRouterBuilder::create_kernel(tt::tt_metal::Program& program, con
     // Configure for host signal wait
     erisc_builder_->set_wait_for_host_signal(true);
 
-    // Get runtime args (same for all RISC cores)
-    const std::vector<uint32_t> rt_args = erisc_builder_->get_runtime_args();
-
     const auto num_enabled_risc_cores = get_configured_risc_count();
 
     for (uint32_t risc_id = 0; risc_id < num_enabled_risc_cores; risc_id++) {
@@ -1045,7 +1042,7 @@ void ComputeMeshRouterBuilder::create_kernel(tt::tt_metal::Program& program, con
                 .named_compile_args = named_ct_args,
                 .opt_level = opt_level});
 
-        tt::tt_metal::SetRuntimeArgs(program, kernel, eth_logical_core, rt_args);
+        tt::tt_metal::SetRuntimeArgs(program, kernel, eth_logical_core, erisc_builder_->get_runtime_args(risc_id));
     }
 
     log_debug(
