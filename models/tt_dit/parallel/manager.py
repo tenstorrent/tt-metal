@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from contextlib import contextmanager
+from enum import Enum
 
 import torch
 
@@ -11,11 +12,15 @@ import ttnn
 from ..utils.tensor import local_device_to_torch
 
 
+class CCLOp(Enum):
+    REDUCE_SCATTER = "reduce_scatter"
+
+
 class CCLManager:
     """
     Manages parallelization of DiT model.
 
-        - stores mesh device, num links, topology (`reduce_scatter_topology` sets the reduce-scatters' own)
+        - stores mesh device, num links, and the topology of each mesh axis (`get_topology`)
         - caches ping pong buffers and semaphores
         - sets up one SubDevice spanning all compute cores
     """
@@ -24,13 +29,16 @@ class CCLManager:
         self,
         mesh_device,
         num_links=1,
-        topology=None,
-        reduce_scatter_topology=None,
+        topology=ttnn.Topology.Ring,
     ):
         self.mesh_device = mesh_device
         self.num_links = num_links
         self.topology = topology
-        self.reduce_scatter_topology = reduce_scatter_topology or topology
+        # Each mesh axis runs `topology` if it can, else Linear: the same answer the CCL ops reach themselves.
+        probe = ttnn.allocate_tensor_on_device(ttnn.Shape((32, 32)), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh_device)
+        self._topologies = [ttnn.get_usable_topology(probe, topology, axis) for axis in range(mesh_device.shape.dims())]
+        ttnn.deallocate(probe)
+        self._op_topologies = {}
 
         # Cache for ping pong buffers: key = (shape_tuple, dim, mesh_axis), value = [buffer1, buffer2]
         self._ping_pong_buffer_cache = {}
@@ -182,7 +190,7 @@ class CCLManager:
             # an intermediate that is neither the tiled spec nor the contiguous staging buffer.
             # TODO: Switch over to using reduce_scatter_minimal_async_create_intermediate_buffer.
             intermediate_buffer_shape = list(shape)
-            if self.reduce_scatter_topology == ttnn.Topology.Linear:
+            if self.get_topology(mesh_axis, CCLOp.REDUCE_SCATTER) == ttnn.Topology.Linear:
                 intermediate_buffer_shape[0] *= 2
             for _ in range(2):
                 # Device-native, uninitialized allocation: these scratch ping-pong
@@ -890,6 +898,15 @@ class CCLManager:
             use_persistent_buffer=True,
         )
 
+    def set_topology(self, op, topology):
+        """Run `op` with `topology` on every axis, e.g. set_topology(CCLOp.REDUCE_SCATTER, ttnn.Topology.Linear)."""
+        if topology != ttnn.Topology.Linear:
+            raise ValueError(f"{op} can only be forced to Linear: every axis already runs Ring where it can")
+        self._op_topologies[op] = topology
+
+    def get_topology(self, mesh_axis, op=None):
+        return self._op_topologies.get(op, self._topologies[mesh_axis])
+
     def all_gather(
         self,
         tensor: ttnn.Tensor,
@@ -933,7 +950,7 @@ class CCLManager:
             dim=dim,
             multi_device_global_semaphore=self.get_ag_ping_pong_semaphore(mesh_axis),
             num_links=self.num_links,
-            topology=self.topology,
+            topology=self.get_topology(mesh_axis),
             cluster_axis=mesh_axis,
             **params,
         )
@@ -980,7 +997,7 @@ class CCLManager:
             multi_device_global_semaphore=self.get_rs_ping_pong_semaphore(mesh_axis),
             num_links=self.num_links,
             memory_config=ttnn.MemoryConfig(buffer_type=ttnn.BufferType.DRAM),
-            topology=self.reduce_scatter_topology,
+            topology=self.get_topology(mesh_axis, CCLOp.REDUCE_SCATTER),
             cluster_axis=mesh_axis,
             **self.get_rs_hyperparams(tensor.shape),
         )
