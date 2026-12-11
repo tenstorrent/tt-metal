@@ -320,6 +320,7 @@ constexpr uint32_t kModeInlineFusedScatter = 2;
 constexpr uint32_t kModeTxnLog = 3;
 constexpr uint32_t kModeOrdering = 4;
 constexpr uint32_t kModeErrorGate = 5;
+constexpr uint32_t kModeEveryApi = 6;
 constexpr uint32_t kBytes = 4096;
 constexpr uint32_t kChunkPitch = 2048;
 constexpr uint32_t kScatterSizes[4] = {1024, 512, 1536, kBytes - 3072};
@@ -428,6 +429,46 @@ TEST_P(SaturnRouterSim, WritesThenAtomicInc) {
     const uint32_t sem_addr = r.dst_addr + kWrites * kBytes;
     EXPECT_EQ(sem_addr % 16, 0u);
     EXPECT_EQ(read_words(r.dev, r.dst, sem_addr, 16), (std::vector<uint32_t>{kWrites, 0, 0, 0}));
+}
+
+// One mechanism behind every API surface: on one DM, Fabric (FabricDataflowBuffer) writes interleaved with a2a, linear
+// and mesh writes, then one atomic increment through each, all to module 1. Every write lands; the Fabric transactions
+// (in flight across the other calls) and the sender's own transaction all complete, so every counter of the sender's
+// bank is back at 0; the semaphore counts 4.
+TEST_P(SaturnRouterSim, EveryApiSurfaceOnOneDm) {
+    constexpr uint32_t kWrites = 2;
+    SenderConfig c;
+    c.num_writes = kWrites;
+    c.mode = kModeEveryApi;
+    SimRun run(devices_[0], GetParam(), c.num_modules, /*common_queue_enabled=*/false);
+    const SaturnWorkerConnection& src = run.worker(0, 0);
+    const SaturnWorkerConnection& dst = run.worker(1, 0);
+    const uint32_t dst_addr = run.build().worker_user_base + 2 * kBytes;
+    const uint32_t sem_addr = dst_addr + 4 * kWrites * kBytes;
+    ASSERT_EQ(sem_addr % 16, 0u);
+    c.aux0 = local_words(run.dev()) + 8192;  // clear of the done word
+    std::vector<uint32_t> api_source(kBytes / sizeof(uint32_t));
+    for (uint32_t w = 0; w < api_source.size(); w++) {
+        api_source[w] = 0xA0000000u | w;
+    }
+    write_words(run.dev(), src.logical, c.aux0, api_source);
+    clear_words(run.dev(), dst.logical, dst_addr, 4 * kWrites * kBytes + 16);
+    add_test_sender(run, c, dst_addr);
+    run.run({sender_done(run)});
+    run.expect_healthy();
+
+    const auto pattern = pattern_words(0, kWrites, kBytes);
+    EXPECT_EQ(read_words(run.dev(), dst.logical, dst_addr, kWrites * kBytes), pattern) << "Fabric writes";
+    for (uint32_t s = kWrites; s < 4 * kWrites; s++) {
+        EXPECT_EQ(read_words(run.dev(), dst.logical, dst_addr + s * kBytes, kBytes), api_source)
+            << "a2a / linear / mesh write in slot " << s;
+    }
+    EXPECT_EQ(read_words(run.dev(), dst.logical, sem_addr, 16), (std::vector<uint32_t>{4, 0, 0, 0})) << "semaphore";
+    const auto counters =
+        read_words(run.dev(), src.logical, run.build().worker_txn_counters_addr, run.build().worker_txn_counters_bytes);
+    for (uint32_t i = 0; i < counters.size(); i++) {
+        EXPECT_EQ(counters[i], 0u) << "sender transaction counter word " << i;
+    }
 }
 
 // One inline write, one fused write+atomic (entry 0), one 4-chunk scatter (entry 1) to module 1.
