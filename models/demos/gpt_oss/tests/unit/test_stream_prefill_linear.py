@@ -289,10 +289,10 @@ def test_unpack_stream_weight(kind):
     assert torch.equal(sp.unpack_stream_weight(layout, sp.StreamSpec(k, n, BANKS, order)), w)
 
 
-def test_padding_before_real_slot_rejected():
+def test_padding_before_real_slot_rejected(expect_error):
     order = list(range(16))
     order[0], order[15] = order[15], order[0]  # bank 0 slot 0 holds padding column 15 (N = 15 tiles, C = 2)
-    with pytest.raises(AssertionError):
+    with expect_error(AssertionError, ""):
         sp.StreamSpec(32, 15 * TILE, BANKS, order)
 
 

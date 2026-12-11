@@ -4,7 +4,7 @@
 """GPTQ rounding of gpt-oss-20b's dense weights (attention q / k / v / o, router, LM head) onto the bfloat8_b grid.
 
 This builds GPT_OSS_DENSE_ROUNDED_DECODE (dense/dense_gptq_device.pt), the dense weights the gpt-oss-20b release
-settings read (models/demos/gpt_oss/__init__.py) for prefill and decode alike (utils/lazy_state_dict.py).
+settings read (models/demos/gpt_oss/settings.py) for prefill and decode alike (utils/lazy_state_dict.py).
 
 The grid. The device holds these weights as [in, out] in normal bfloat8_b tiles: blocks of 16 consecutive output
 columns of one input row share an exponent, each value a sign and a 7-bit magnitude in steps of 2^(e - 6), e the
@@ -27,7 +27,7 @@ that is the order the blocks see on device; the file holds them in Meta order, a
   # then
   export GPT_OSS_DENSE_ROUNDED_DECODE=$PWD/dense_gptq_device.pt
 
-The published file (hf://jerrywangTT/gpt-oss-20b-qb2-kgptq dense/) was calibrated on the same kind of text as the
+The published file (hf://Tenstorrent/gpt-oss-20b-qb2-gptq dense/) was calibrated on the same kind of text as the
 experts (gpt-oss-20b's AIME 2025 reasoning traces; see that repo's README). Run from the tt-metal root (q / k use
 models.tt_transformers' Meta-order conversion). Only weights are rounded; biases stay the checkpoint's.
 """

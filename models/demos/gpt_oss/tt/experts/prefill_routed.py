@@ -25,15 +25,17 @@ a neighbour along it, which a 1xN mesh does not have.
 
 Numerics policy: LoFi, bf16 dest accumulation, bf8 activations, bf4 weights except the layers in
 ROUTED_PREFILL_BF8_LAYERS (layers 0 and 1), which hold bf8 weights. unified_routed_expert_moe hardcodes
-LoFi and bf16 dest (kFp32DestAccEn = false in unified_routed_expert_ffn_program_factory.cpp) and ignores
-compute_kernel_config, so this module does not pass one.
+LoFi and bf16 dest (FP32_DEST_ACC_EN = False in routed_ffn/plan.py, the port of the ttnn op's
+unified_routed_expert_ffn_program_factory.cpp kFp32DestAccEn) and rejects any other compute_kernel_config, so this
+module does not pass one.
 
 Only one sequence per call (batch 1, leading dims all 1); anything else runs the dense prefill path.
 
 TP mode (the batch-1 fused decode model, MLP.indexed_decode with the GPTQ split decode streams): the routed experts
 hold no weights of their own. Every device runs all experts on its TP quarter of the intermediate dimension (768
 padded columns at TP 4), reading the rounded (GPTQ, tile-transposed bfloat4_b) part of the decode experts' gate|up
-and down streams through a host-built page table (stream_pages.py; unified_routed_expert_moe weight_pages). Every
+and down streams through a host-built page table (stream_pages.py; unified_routed_expert_moe weight_pages, run by the
+model's own generic_op port of the op, routed_ffn/op.py, whose kernels live in routed_ffn/kernels). Every
 device computes every (token, expert) pair; its outputs are partial sums over its intermediate quarter, and the same
 closing reduction (all-reduce / reduce-scatter / per-user reduce) sums them. The down bias is non-zero on device 0
 only, so the sum adds it once. Placement (prefill_routed_placement.py) does not apply. The bf16 biases are the values
@@ -60,9 +62,12 @@ import ttnn
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import ExpertMapping, get_ep_mesh_mapper
 from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import TtRoutedExpert, routed_expert_weight_memory_config
 from models.demos.gpt_oss.config import Mode
+from models.demos.gpt_oss.settings import flag, setting
 
 from ..batched_prefill import batched_reduce_links, per_user_reduce, ring_reduce_scatter
+from .combine import post_combine_reduce as combine_reduce
 from .prefill_routed_placement import ROUTED_EXPERT_PLACEMENT, ROUTED_EXPERT_PLACEMENT_DEVICES
+from .routed_ffn import unified_routed_expert_moe as routed_ffn_moe
 from .tp_route import TpRoute
 
 ROUTED_PREFILL_ENV = "GPT_OSS_ROUTED_PREFILL"
@@ -168,7 +173,7 @@ def routed_prefill_bf8_layers():
 
 
 def prefill_gptq_enabled():
-    return os.getenv(PREFILL_GPTQ_ENV, "0") == "1"
+    return flag(PREFILL_GPTQ_ENV)
 
 
 def _weights_tile(transposed):
@@ -193,21 +198,21 @@ def decode_stream_kinds(layer_idx):
     with GPT_OSS_DECODE_SPLIT_RANKS set carry the rounded part, round-only for split_r0 with
     GPT_OSS_DECODE_SPLIT_ROUND_ONLY, else full [BFP4][BFP2][rounded BFP4] segments."""
     from ..fused_decode.config import (
-        DECODE_SPLIT_RANKS,
-        DECODE_SPLIT_ROUND_ONLY,
         decode_experts_split,
         decode_split_dtype,
+        decode_split_ranks_list,
+        decode_split_round_only,
     )
     from .stream_pages import STREAM_FULL, STREAM_ROUND_ONLY
 
-    if layer_idx is None or DECODE_SPLIT_RANKS is None:
+    if layer_idx is None or decode_split_ranks_list() is None:
         return None
     if decode_experts_split(str(int(layer_idx))) != frozenset(("gate_up", "down")):
         return None
     kinds = []
     for stream in ("gate_up", "down"):
         dtype = decode_split_dtype(int(layer_idx), stream)
-        kinds.append(STREAM_ROUND_ONLY if DECODE_SPLIT_ROUND_ONLY and dtype == "split_r0" else STREAM_FULL)
+        kinds.append(STREAM_ROUND_ONLY if decode_split_round_only() and dtype == "split_r0" else STREAM_FULL)
     return tuple(kinds)
 
 
@@ -227,10 +232,14 @@ def routed_tp_stream_supported(layer_idx, decode_weights):
 
 def routed_tp_dense_supported(dense_weights):
     """Whether the routed prefill experts read the batched dense decode MoE weights (dense TP mode): they exist
-    (experts/weights.py DenseDecodeExpertWeights), every expert is whole tiles, and the weight dtype is one the
-    page-table weights take (bfloat4_b / bfloat8_b)."""
+    (experts/weights.py DenseDecodeExpertWeights), the prefill reads the GPTQ experts (GPT_OSS_PREFILL_GPTQ: the dense
+    decode weights then hold the GPTQ rounding, weights.py dense_gptq_dir), every expert is whole tiles, and the weight
+    dtype is one the page-table weights take (bfloat4_b / bfloat8_b). Without GPTQ the dense decode weights are the
+    device's bf4 rounding of the checkpoint on every layer, layers 0 and 1 included (ROUTED_PREFILL_BF8_LAYERS keeps
+    those on bf8), so prefill keeps its own experts (EP mode)."""
     return (
         dense_weights is not None
+        and prefill_gptq_enabled()
         and dense_weights.intermediate_padded % ttnn.TILE_SIZE == 0
         and dense_weights.gate.dtype in (ttnn.bfloat4_b, ttnn.bfloat8_b)
     )
@@ -504,7 +513,7 @@ class RoutedPrefillExperts:
         # resolved (downloaded) only when the weights are loaded, so a complete cache needs no Hub access.
         gptq_spec = ""
         if self.weights_tile_transposed and not self.tp_mode:
-            gptq_spec = os.environ.get("GPT_OSS_DECODE_SPLIT_ROUND_DIR", "").strip()
+            gptq_spec = setting("GPT_OSS_DECODE_SPLIT_ROUND_DIR").strip()
             assert (
                 gptq_spec and layer_idx is not None
             ), f"{PREFILL_GPTQ_ENV}=1 needs GPT_OSS_DECODE_SPLIT_ROUND_DIR (the GPTQ experts) and the layer index"
@@ -696,7 +705,7 @@ class RoutedPrefillExperts:
                 # GPTQ weights (checkpoint channel order, HF layout); the biases stay the checkpoint's.
                 from ..weight_source import resolve
 
-                rw = torch.load(f"{resolve(gptq_spec)}/layer_{int(layer_idx)}.pt")
+                rw = torch.load(f"{resolve(gptq_spec)}/layer_{int(layer_idx)}.pt", weights_only=True)
                 weights_source = dict(state_dict, gate_up_proj=rw["gate_up_proj"], down_proj=rw["down_proj"])
                 del rw
             torch_weights, _ = prepare_routed_expert_weights(
@@ -1175,6 +1184,12 @@ class RoutedPrefillExperts:
         # alignment pads of E_local regions sum to a multiple of 32 below 32*E_local); one spare tile follows.
         spare = k * C + ttnn.TILE_SIZE * (self.experts_per_chip - 1)
         rows = spare + ttnn.TILE_SIZE
+        if self._tp_route is not None:
+            # TP mode: tp_route.py builds the pair rows and the row -> token table itself; the device tensors below are
+            # EP mode's only (about 18 MB per layer at C = 32768, never read here)
+            consts = {"rows": rows, "spare": spare}
+            self._consts[C] = consts
+            return consts
         # Scatter order is slot-major (pair r = slot * C + token), so the token of pair r is r mod C.
         pair_token = torch.arange(k * C, dtype=torch.int32).remainder(C).reshape(1, k * C)
         split = C >= ROUTED_SCATTER_SPLIT_MIN_C
@@ -1395,7 +1410,12 @@ class RoutedPrefillExperts:
         # Fresh ROW_MAJOR bf16 buffer out (output_row_major): the op untilizes its down-matmul output itself, so the
         # combine reads rows with no untilize of the whole buffer. Rows outside the expert regions stay uninitialized
         # except the spare row (zero_output_row), the row every non-local pair points at.
-        out_rm = ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
+        # TP mode (page-table weights): the model's own generic_op port of the op (routed_ffn/op.py, the same kernels);
+        # EP mode (per-expert weight tensors): the ttnn op.
+        expert_op = (
+            routed_ffn_moe if self._table_kwargs else ttnn.experimental.deepseek_prefill.unified_routed_expert_moe
+        )
+        out_rm = expert_op(
             x_rm,
             region_offsets,
             counts,
@@ -1421,7 +1441,8 @@ class RoutedPrefillExperts:
         # Combine, one token block (ROUTED_COMBINE_BLOCK) at a time: post_combine_reduce reads slot j of token t straight
         # from out_rm row pos[t, j] (no [Cs, k, H] gather copy), weights it and skips the non-local slots (dispatch
         # table -1; the spare row they point at is never read). The reduced [Cs, H] block stays in L1, so only its bf8
-        # cast is written to DRAM.
+        # cast is written to DRAM. The op is the model's own generic_op port (combine/op.py, the same kernels), which
+        # batches a token's expert rows in c_0 two tokens deep (ttnn main streams row-indexed reads one row at a time).
         Cs = block_tokens or self._combine_block(C)
         # A bf16 output (tensor-parallel experts) is the combine's own dtype: write the block straight to DRAM and use it
         # as the output, instead of an L1 block that no longer fits plus a bf16 -> bf16 "cast" (a full copy).
@@ -1436,7 +1457,7 @@ class RoutedPrefillExperts:
                 # Zero-copy row views where the block starts on DRAM bank 0 (every block start at the default size).
                 block = [_row_view(pos_tm, 0, s, e - s), _row_view(w_rm, 0, s, e - s), _row_view(idx_rm, 1, s, e - s)]
             (pos_s, _), (w_s, _), (idx_s, _) = block
-            part = ttnn.experimental.deepseek_prefill.post_combine_reduce(
+            part = combine_reduce(
                 out_rm,
                 w_s,
                 idx_s,
@@ -1458,7 +1479,9 @@ class RoutedPrefillExperts:
                 # Cast straight into this block's rows of the preallocated output (a narrow view): no concat.
                 ttnn.typecast(part, self.out_dtype, output_tensor=ttnn.narrow(out, 2, out_start + s, e - s))
             else:
-                pieces.append(part if same_dtype else ttnn.typecast(part, self.out_dtype, memory_config=ttnn.DRAM_MEMORY_CONFIG))
+                pieces.append(
+                    part if same_dtype else ttnn.typecast(part, self.out_dtype, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                )
             if not (out is None and same_dtype):
                 ttnn.deallocate(part)
         ttnn.deallocate(out_rm)
@@ -1480,7 +1503,11 @@ class RoutedPrefillExperts:
         reduced = []
         for start in range(0, seq_len, C):
             n = min(C, seq_len - start)
-            chunk = [_row_view(x, 2, start, n), _row_view(topk_indices, 0, start, n), _row_view(topk_weights, 0, start, n)]
+            chunk = [
+                _row_view(x, 2, start, n),
+                _row_view(topk_indices, 0, start, n),
+                _row_view(topk_weights, 0, start, n),
+            ]
             reduced += self._chunk(
                 *(t for t, _ in chunk),
                 block_tokens=users * user_len,

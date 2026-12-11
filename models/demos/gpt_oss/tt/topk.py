@@ -16,7 +16,7 @@ import torch
 import ttnn
 from models.demos.gpt_oss.utils.general_utils import get_cache_file_name
 
-from .fused_decode.config import DECODE_ROUTER_FAST_TOPK, ROUTER_DECODE_WEIGHT_DTYPE
+from .fused_decode.config import ROUTER_DECODE_WEIGHT_DTYPE, decode_router_fast_topk
 from .fused_decode.stream import NBIAS, as_stream_tensor, linear_stream_rows, stream_linear_layout
 from .stream_prefill_linear import StreamPrefillLinear, StreamSpec, unpack_stream_weight
 from .weight_source import dense_rounded_tag
@@ -451,7 +451,7 @@ class TopKRouter:
             out_page_bytes=64,
             heads=(self.top_k, self.num_experts),
         )
-        if DECODE_ROUTER_FAST_TOPK:  # one-pass top-4 in the writer (fused_decode/config.py)
+        if decode_router_fast_topk():  # one-pass top-4 in the writer (fused_decode/config.py)
             return router(
                 hidden_states,
                 self.weight_stream,

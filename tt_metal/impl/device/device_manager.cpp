@@ -16,6 +16,7 @@
 #include "impl/debug/dprint_server.hpp"
 #include "fabric/fabric_host_utils.hpp"
 #include "impl/context/metal_context.hpp"
+#include "impl/profiler/host_capture.hpp"
 #include "impl/context/context_descriptor.hpp"
 #include "firmware/command_queue_initializer.hpp"
 #include "firmware/profiler_initializer.hpp"
@@ -24,13 +25,13 @@
 #include "impl/streaming_profiler/sync/link_sync.hpp"
 #include "impl/streaming_profiler/sync/tile_sync.hpp"
 
-#include <experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <experimental/fabric/fabric_types.hpp>
 #include <experimental/fabric/fabric.hpp>
 
 #include "dispatch/dispatch_settings.hpp"
 #include "dispatch/topology.hpp"
-#include "dispatch/system_memory_manager.hpp"
+#include "dispatch/host_cq.hpp"
 
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include "device_impl.hpp"
@@ -491,6 +492,11 @@ void DeviceManager::initialize_fabric_and_dispatch_fw() {
     initializers_[DispatchKernelInitializer::key]->configure();
     initializers_[FabricFirmwareInitializer::key]->configure();
 
+    // The fabric routers change the ethernet keepalive traffic, so rates of the running system are measured now.
+    for (auto* device : active_devices) {
+        host_capture::after_firmware_start(ctx_, *device);
+    }
+
     log_trace(tt::LogMetal, "Fabric and Dispatch Firmware initialized");
 }
 
@@ -621,7 +627,7 @@ std::unordered_map<ChipId, std::vector<uint32_t>> DeviceManager::get_all_command
             const auto num_hw_cqs = device->num_hw_cqs();
             vec.resize(num_hw_cqs);
             for (size_t cq_id = 0; cq_id < num_hw_cqs; cq_id++) {
-                const auto event_id = device->sysmem_manager().get_last_issued_event(static_cast<uint8_t>(cq_id));
+                const auto event_id = host_cq(*device, static_cast<uint8_t>(cq_id)).last_issued_event();
                 vec[cq_id] = event_id;
             }
         }
@@ -692,6 +698,12 @@ bool DeviceManager::close_devices(const std::vector<Device*>& devices, bool /*sk
         }
         devices_to_close.push_back(mmio_device_id);
         mmio_devices_to_close.insert(mmio_device_id);
+    }
+
+    // The command queues are drained by now, and the fabric still runs, so the last snapshot of a run sees neither
+    // undelivered traffic nor the teardown of the routers.
+    for (const auto& dev_id : devices_to_close) {
+        host_capture::end_run(ctx_, *this->get_active_device(dev_id));
     }
 
     // Teardown in reverse initialization order.  Dispatch/Fabric/Profiler are

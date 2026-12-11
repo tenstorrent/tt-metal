@@ -12,9 +12,11 @@
 #include <cstdint>
 #include <utility>
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/global_semaphore.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 #include "tt_metal/fabric/hw/inc/linear/api.h"
 #include "cpp/ttnn/operations/ccl/kernel_common/worker_routing_utils.hpp"
 
@@ -25,20 +27,17 @@ using namespace tt::tt_fabric::linear::experimental;
 // COMPILE TIME ARGS
 ///////////////////////////////////////////////////
 
-constexpr uint32_t cb0_id = get_compile_time_arg_val(0);
-constexpr uint32_t page_size = get_compile_time_arg_val(1);
-constexpr uint32_t max_packet_size = get_compile_time_arg_val(3);
-constexpr uint32_t num_rows_per_packet = get_compile_time_arg_val(4);
-constexpr uint32_t num_packets_per_row = get_compile_time_arg_val(5);
-constexpr uint32_t num_targets_forward_direction = get_compile_time_arg_val(6);
-constexpr uint32_t num_targets_backward_direction = get_compile_time_arg_val(7);
-constexpr uint32_t is_sender = get_compile_time_arg_val(8);
-constexpr uint32_t start_distance_in_hops_forward = get_compile_time_arg_val(9);
-constexpr uint32_t range_hops_forward = get_compile_time_arg_val(10);
-constexpr uint32_t start_distance_in_hops_backward = get_compile_time_arg_val(11);
-constexpr uint32_t range_hops_backward = get_compile_time_arg_val(12);
-
-inline constexpr uint32_t tensor_args_start_idx = 13;
+constexpr uint32_t page_size = get_arg(args::page_size);
+constexpr uint32_t max_packet_size = get_arg(args::max_packet_size);
+constexpr uint32_t num_rows_per_packet = get_arg(args::num_rows_per_packet);
+constexpr uint32_t num_packets_per_row = get_arg(args::num_packets_per_row);
+constexpr uint32_t num_targets_forward_direction = get_arg(args::num_targets_forward_direction);
+constexpr uint32_t num_targets_backward_direction = get_arg(args::num_targets_backward_direction);
+constexpr uint32_t is_sender = get_arg(args::is_sender);
+constexpr uint32_t start_distance_in_hops_forward = get_arg(args::start_distance_in_hops_forward);
+constexpr uint32_t range_hops_forward = get_arg(args::range_hops_forward);
+constexpr uint32_t start_distance_in_hops_backward = get_arg(args::start_distance_in_hops_backward);
+constexpr uint32_t range_hops_backward = get_arg(args::range_hops_backward);
 
 /*
  * CCL Send will present various operating modes. Although there is only a single send kernel, it may (compile time)
@@ -49,34 +48,30 @@ void kernel_main() {
     // ARGS
     ///////////////////////////////////////////////////
 
-    size_t arg_idx = 0;
     // Load the input tensor spec
-    address_t tensor_address0 = get_arg_val<address_t>(arg_idx++);
-    const address_t out_ready_sem_bank_addr = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t row_id_start = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t row_id_end = get_arg_val<uint32_t>(arg_idx++);
-    bool wait_output_semaphore = get_arg_val<uint32_t>(arg_idx++);
-    bool reset_global_semaphore = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t out_ready_sem_noc0_x = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t out_ready_sem_noc0_y = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t out_ready_sem_wait_value = get_arg_val<uint32_t>(arg_idx++);
-    size_t barrier_sem = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t barrier_sem_noc0_x = get_arg_val<uint32_t>(arg_idx++);
-    const uint8_t barrier_sem_noc0_y = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t num_connections = get_arg_val<uint32_t>(arg_idx++);
-    size_t arg_for_fab = arg_idx;
+    const address_t out_ready_sem_bank_addr = GlobalSemaphore(global_sem::out_ready).address();
+    uint32_t row_id_start = get_arg(args::row_id_start);
+    uint32_t row_id_end = get_arg(args::row_id_end);
+    bool wait_output_semaphore = get_arg(args::wait_output_semaphore);
+    bool reset_global_semaphore = get_arg(args::reset_global_semaphore);
+    const uint8_t out_ready_sem_noc0_x = get_arg(args::out_ready_sem_noc0_x);
+    const uint8_t out_ready_sem_noc0_y = get_arg(args::out_ready_sem_noc0_y);
+    uint32_t out_ready_sem_wait_value = get_arg(args::out_ready_sem_wait_value);
+    size_t barrier_sem = GlobalSemaphore(global_sem::barrier).address();
+    const uint8_t barrier_sem_noc0_x = get_arg(args::barrier_sem_noc0_x);
+    const uint8_t barrier_sem_noc0_y = get_arg(args::barrier_sem_noc0_y);
+    const uint32_t num_connections = get_arg(args::num_connections);
 
     auto unicast_route_id = PacketHeaderPool::allocate_header_n(num_connections);
     auto scatter_route_id = PacketHeaderPool::allocate_header_n(num_connections);
     auto sem_route_id = PacketHeaderPool::allocate_header_n(num_connections);
     tt::tt_fabric::RoutingPlaneConnectionManager fabric_connection;
     // Interleaved and sharded tensors both go through the TensorAccessor.
-    constexpr auto tensor0_args = TensorAccessorArgs<tensor_args_start_idx>();
-    auto tensor0_addrgen = TensorAccessor(tensor0_args, tensor_address0);
-    open_connections(fabric_connection, num_connections, arg_for_fab);
+    auto tensor0_addrgen = TensorAccessor(tensor::dst);
+    open_connections(fabric_connection, fabric::routes);
 
     Noc noc;
-    CircularBuffer cb0(cb0_id);
+    DataflowBuffer dfb0(dfb::in0);
     uint8_t starts[] = {
         static_cast<uint8_t>(start_distance_in_hops_forward), static_cast<uint8_t>(start_distance_in_hops_backward)};
     uint8_t ranges[] = {static_cast<uint8_t>(range_hops_forward), static_cast<uint8_t>(range_hops_backward)};
@@ -121,8 +116,8 @@ void kernel_main() {
     if (is_sender) {
         uint32_t row_id = row_id_start;
         while (row_id < row_id_end) {
-            size_t l1_read_addr = cb0.get_read_ptr();
-            cb0.wait_front(num_rows_per_packet);
+            size_t l1_read_addr = dfb0.get_read_ptr();
+            dfb0.wait_front(num_rows_per_packet);
 
             if constexpr (num_rows_per_packet == 1) {
                 uint32_t offset = 0;
@@ -188,7 +183,7 @@ void kernel_main() {
                     ASSERT(false);
                 }
             }
-            cb0.pop_front(num_rows_per_packet);
+            dfb0.pop_front(num_rows_per_packet);
         }
 
         // 2. mcast output ready semaphore

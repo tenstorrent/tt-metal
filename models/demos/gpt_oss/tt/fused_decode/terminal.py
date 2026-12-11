@@ -31,8 +31,8 @@ import ttnn
 from models.common.sampling.generator import SamplingGenerator
 from models.common.sampling.tt_sampling import TTSampling
 
-from .boundary import KERNEL_DIR
 from ..weight_source import dense_rounded_tag
+from .boundary import KERNEL_DIR
 from .config import (
     DECODE_GREEDY_SAMPLER,
     DECODE_TERMINAL_EXCHANGE,

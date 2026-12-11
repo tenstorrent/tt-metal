@@ -21,7 +21,8 @@ One round of the runner (draft, verify, context: one trace) answers one step of 
    is the plain decode.
 3. propose_draft_tokens resynchronises the round inputs with the runner's commit when they differ (the device
    accepted more than the runner committed: the first step, a stop), refreshes the verify page table, replays one
-   round and returns its 7 drafts.
+   round and returns its 7 drafts: only those whose KV positions vLLM has allocated, none (and no round) when the
+   anchor's block is not allocated yet; the next step then runs the round from its own token.
 4. The next decode step is a [B, 8] verify of exactly those drafts (spec_mode "argmax_ids"): it is answered from the
    retained argmaxes without another forward pass. The runner's greedy accept walk then reproduces the device's.
 
@@ -33,9 +34,9 @@ import os
 from dataclasses import dataclass
 
 import torch
-import ttnn
 from loguru import logger
 
+import ttnn
 from models.ttt_compat.tt.generator_vllm import GptOssForCausalLM
 
 K = 7  # drafts per round: the drafter's block (8) minus the last committed token
@@ -48,6 +49,19 @@ def _fabric_router_config():
     cfg = ttnn.FabricRouterConfig()
     cfg.max_packet_payload_size_bytes = FABRIC_PAYLOAD
     return cfg
+
+
+def allocated_drafts(page_table_row, kv_block_size, position):
+    """How many of the K drafts of a round anchored at `position` have a KV slot in `page_table_row` (vLLM's blocks of
+    `kv_block_size` positions; entry 0 is the null block, an unallocated entry): the count of positions position + 1
+    .. position + K before the first unallocated one; -1 when the anchor's own position has none."""
+    n = -1
+    for p in range(position, position + K + 1):
+        b = p // kv_block_size
+        if b >= page_table_row.numel() or int(page_table_row[b]) == 0:
+            break
+        n += 1
+    return n
 
 
 @dataclass
@@ -143,6 +157,7 @@ class GptOssDFlashForCausalLM(GptOssForCausalLM):
         args = self.model_args[0]
         kv = kv_cache[0] if isinstance(kv_cache[0][0], list) else kv_cache
         block_size = int(kv[0][0].shape[2])
+        self._kv_block_size = block_size  # vLLM's KV block (page table entries), not the drafter's block
         self._dflash_pt_width = -(-int(args.max_seq_len) // block_size)
         # a placeholder page table (block 0 is vLLM's null block); each request's row is copied in before its rounds
         page_table = torch.zeros(1, self._dflash_pt_width, dtype=torch.int32)
@@ -330,12 +345,11 @@ class GptOssDFlashForCausalLM(GptOssForCausalLM):
             row[:n] = self._page_table[:n].int()
         return row
 
-    def _blocks_allocated(self, position):
-        """Whether every KV block of a round at `position` (rows position .. position + K) is in the page table: block
-        0 is vLLM's null block, so an unallocated entry would send the round's K / V rows there."""
-        row = self._pt_row()
-        bs = int(self._dflash.draft.block_size)
-        return all(int(row[b]) != 0 for b in range(position // bs, (position + K) // bs + 1) if b < row.numel())
+    def _allocated_drafts(self, position):
+        """How many of a round's drafts at `position` have a KV slot in the page table: the round writes the K / V rows
+        of the anchor (position) and its K drafts (position + 1 ..). Block 0 is vLLM's null block (an unallocated
+        entry), so a row there would be lost. -1: the anchor itself has no slot."""
+        return allocated_drafts(self._pt_row(), self._kv_block_size, position)
 
     def _refresh_verify_page_table(self):
         if self._page_table is None:
@@ -365,15 +379,13 @@ class GptOssDFlashForCausalLM(GptOssForCausalLM):
         self._session = self._pending = self._retained = None
 
     def _enqueue(self, anchor, position, resync):
-        """Queue one round from (anchor, position) and a non-blocking read of its result."""
+        """Queue one round from (anchor, position) and a non-blocking read of its result. The caller checks the anchor's
+        KV slot (_allocated_drafts >= 0) and offers only the drafts that have one: the round's K / V rows past the
+        page table's allocated blocks go to the null block, and are rewritten by a later round before any step
+        reads them."""
         r = self._dflash
-        if not self._blocks_allocated(int(position)):
-            bs = int(r.draft.block_size)
-            row = self._pt_row()
-            logger.warning(
-                f"gpt-oss DFlash: round at {position} reaches unallocated KV blocks "
-                f"{[b for b in range(position // bs, (position + K) // bs + 1) if int(row[b]) == 0]}"
-            )
+        if self._allocated_drafts(int(position)) < 0:
+            raise RuntimeError(f"gpt-oss DFlash: a round at {position}, whose anchor has no KV block")
         if resync:
             r.draft.set_draft_inputs(int(anchor), int(position))
             r.verify.set_positions(int(position))
@@ -411,7 +423,7 @@ class GptOssDFlashForCausalLM(GptOssForCausalLM):
         if (
             self._ahead is None
             and position + K < int(self.model_args[0].max_seq_len)
-            and self._blocks_allocated(position)
+            and self._allocated_drafts(position) == K
         ):
             self._ahead = self._enqueue(anchor, position, resync=False)
 
@@ -488,42 +500,61 @@ class GptOssDFlashForCausalLM(GptOssForCausalLM):
         anchor = self._row(tokens, rows, row)[0]
         position = self._row(start_pos, rows, row)[0]
         self._note_page_table(kwargs, row)
-        ret = self._retained
-        if self._session is not None and ret is not None and not ret.consumed:
-            if ret.anchor_token == anchor and ret.anchor_position == position:
-                # the scheduler sent no drafts for this proposal: its first argmax is still the answer
-                ret.consumed = True
-                token = ret.posterior[0]
-            else:
-                self._end_session("retained proposal does not match the step")
-                return self._plain(args, kwargs, page_tables_per_layer)
-        elif self._pending is not None and row == 0:
-            # bootstrap: the round's block starts at this step's token (the prefill's output)
-            self._session, self._pending = self._pending, None
-            self._retained = self._replay(anchor, position, resync=True)
-            self._retained.consumed = True
-            token = self._retained.posterior[0]
-        else:
-            self._end_session("no session for this row")
+        token = self._step_token(anchor, position, row)
+        if token is None:
             return self._plain(args, kwargs, page_tables_per_layer)
         self._prepare_sampling_state(kwargs, start_pos, rows)
         out = torch.zeros(rows, dtype=torch.int32)
         out[row] = int(token)
         return out
 
+    def _step_token(self, anchor, position, row):
+        """The target's next token after (anchor, position) for a step that verifies no drafts, from the retained round
+        or a new one; None (end the session or keep it, and serve the step with the plain decode) when there is none."""
+        ret = self._retained
+        if self._session is not None and ret is not None and not ret.consumed:
+            if ret.anchor_token == anchor and ret.anchor_position == position:
+                # the scheduler sent no drafts for this proposal: its first argmax is still the answer
+                ret.consumed = True
+                return ret.posterior[0]
+            self._end_session("retained proposal does not match the step")
+            return None
+        if self._pending is not None and row == 0:
+            # bootstrap: the round's block starts at this step's token (the prefill's output)
+            self._session, self._pending = self._pending, None
+        elif self._session is None:
+            self._end_session("no session for this row")
+            return None
+        # (bootstrap, or the last proposal offered no drafts): one round from this step's token
+        if position + K >= int(self.model_args[0].max_seq_len) or self._allocated_drafts(position) < 0:
+            self._retained = None  # the next proposal resyncs the round inputs
+            return None
+        self._retained = self._replay(anchor, position, resync=True)
+        self._retained.consumed = True
+        return self._retained.posterior[0]
+
     def _verify_step(self, kwargs, tokens, start_pos, rows, live, num_valid):
         from vllm_tt_plugin.spec_decode import PLACEHOLDER_TOKEN_ID, VerifyOutput
 
         width = K + 1
         valid = num_valid.reshape(-1).tolist() if num_valid is not None else [0] * rows
-        drafted = [r for r in live if r < len(valid) and int(valid[r]) > 0]
-        if len(drafted) != 1 or len(live) != 1:
-            raise RuntimeError(f"gpt-oss DFlash: verify with live rows {live}, drafted rows {drafted} (one expected)")
-        row = drafted[0]
-        n = int(valid[row])
-        ret = self._retained
+        if len(live) != 1:
+            raise RuntimeError(f"gpt-oss DFlash: verify with live rows {live} (one expected)")
+        row = live[0]
+        n = int(valid[row]) if row < len(valid) else 0
         block = self._row(tokens, rows, row)
         pos = self._row(start_pos, rows, row)[0]
+        self._note_page_table(kwargs, row)
+        if n == 0:
+            # a verify without drafts (it resolves the previous step's multi-token commit): one token, column 0
+            token = self._step_token(block[0], pos, row)
+            if token is None:
+                raise RuntimeError(f"gpt-oss DFlash: no round can answer the undrafted verify at {pos}")
+            ids = torch.full((rows, width), PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
+            ids[row, 0] = int(token)
+            self._prepare_sampling_state(kwargs, start_pos, rows)
+            return VerifyOutput(spec_mode="argmax_ids", argmax_ids=ids, hidden=None)
+        ret = self._retained
         if (
             ret is None
             or ret.consumed
@@ -536,7 +567,6 @@ class GptOssDFlashForCausalLM(GptOssForCausalLM):
                 f"(block {block[: 1 + n]} at {pos}, retained {None if ret is None else (ret.anchor_token, ret.anchor_position, ret.drafts)})"
             )
         ret.consumed = True
-        self._note_page_table(kwargs, row)
         ids = torch.full((rows, width), PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
         ids[row, :width] = torch.tensor(ret.posterior[:width], dtype=torch.int32)
         self._prepare_sampling_state(kwargs, start_pos, rows)
@@ -552,7 +582,7 @@ class GptOssDFlashForCausalLM(GptOssForCausalLM):
         live = self._live_rows(positions, rows)
         out = torch.zeros((rows, k), dtype=torch.int32)
         valid = torch.zeros(rows, dtype=torch.int32)
-        if self._session is None or len(live) != 1 or self._retained is None or not self._retained.consumed:
+        if self._session is None or len(live) != 1 or (self._retained is not None and not self._retained.consumed):
             if self._session is not None and len(live) != 1:
                 self._end_session("several live rows at proposal")
             self._steps["declined"] += 1
@@ -568,16 +598,24 @@ class GptOssDFlashForCausalLM(GptOssForCausalLM):
         if position + K >= int(self.model_args[0].max_seq_len):
             self._end_session("the next round would pass max_seq_len")
             return DraftOutput(draft_token_ids=out, num_valid=valid)
+        offer = min(k, self._allocated_drafts(position))
+        if offer <= 0:
+            # vLLM has not allocated the KV block of the anchor (or of the first draft) yet: no round; the next step
+            # runs one from its own token (_step_token)
+            self._drop_ahead()
+            self._retained = None
+            self._steps["declined"] += 1
+            return DraftOutput(draft_token_ids=out, num_valid=valid)
         ahead, self._ahead = self._ahead, None
         if ahead is not None and ahead[:2] == (anchor, position):
             self._retained = self._collect(ahead)  # queued during the previous step
         else:
             if ahead is not None:
                 self._ahead = ahead  # dropped by _replay: it ran, so its acceptance moved the inputs a round further
-            resync = ahead is not None or self._retained.device_next() != (anchor, position)
+            resync = ahead is not None or self._retained is None or self._retained.device_next() != (anchor, position)
             self._retained = self._replay(anchor, position, resync=resync)
         self._queue_next()
-        drafts = self._retained.drafts[:k]
+        drafts = self._retained.drafts[:offer]
         out[row, : len(drafts)] = torch.tensor(drafts, dtype=torch.int32)
         valid[row] = len(drafts)
         self._steps["proposed"] += 1

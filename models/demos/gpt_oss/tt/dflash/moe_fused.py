@@ -154,9 +154,11 @@ class MoEFused:
         down and sends the down partial to the moe site. Sets pending.residual_out / pending.x. transposed: the expert
         weights are transposed BFP4 tiles (the GPTQ-rounded decode streams, GPT_OSS_DECODE_SPLIT_NATIVE). split: the
         exact top-1 expert layers (GPT_OSS_DECODE_SPLIT_RANKS): gate_up_ws is the split stream, down_ws its balanced
-        split copy; the router marks the union experts that are some row's top-1 (MOE_EXACT_TOP1), which read their
-        exact MXFP4 parts, the others the GPTQ-rounded part; SPLIT_PRED_P experts are prefetched (the exact parts of the
-        predictions the router flags as some row's top-1, the rounded part of the others)."""
+        split copy; as one-user decode, each row reads its top-1 expert's exact MXFP4 parts and its other experts'
+        GPTQ-rounded part: the router (MOE_EXACT_TOP1, kernels/router_topk.hpp union_ids_exact) gives an expert that
+        is one row's top-1 and another row's rank 2..4 an exact and a rounded union entry, each weighted for its own
+        rows; SPLIT_PRED_P experts are prefetched (the exact parts of the predictions the router flags as some row's
+        top-1, the rounded part of the others)."""
         # the router releases gate|up / down on the union, the softmax weights follow (semaphore EARLY_WSEM;
         # kernels/stream_linear_writer.cpp MOE_EARLY_UNION)
         MOE_ = MOE + [("MOE_WSEM", str(EARLY_WSEM))]

@@ -15,8 +15,6 @@ the row-tile partial sum the boundary all-reduces. Every union expert's weights 
 
 import torch
 
-import os
-
 import ttnn
 
 from .stream import NBIAS, TILE, TILE_BYTES, TINY_BYTES, _BankStreamOp, _f32_bits, _page_bytes, columns_per_bank
@@ -139,9 +137,11 @@ class ExpertGateUpUnion(_BankStreamOp):
     ):
         """(program, io) for the fused program (dflash/moe_fused.py). pred_p > 0 (MOE_PRED): a CB (index 6) for the
         prefetched columns of pred_p experts. split: w_stream is an exact MXFP4 split stream with a rounded part
-        (GPT_OSS_DECODE_SPLIT_RANKS, fused_decode/mxfp4_split.py): the experts the router marks as some row's top-1
-        (MOE_EXACT_TOP1) read their exact parts, the others the rounded part (UNION_SPLIT; with pred_p, the predictions'
-        exact parts are prefetched, CBs 6 and 8)."""
+        (GPT_OSS_DECODE_SPLIT_RANKS, fused_decode/mxfp4_split.py): the union entries the router marks exact
+        (MOE_EXACT_TOP1: per row its top-1 expert, as one-user decode; an expert that is one row's top-1 and another
+        row's rank 2..4 has an exact and a rounded entry, kernels/router_topk.hpp union_ids_exact) read their exact
+        parts, the others the rounded part (UNION_SPLIT; with pred_p, the predictions' exact parts are prefetched, CBs 6
+        and 8)."""
         from . import mxfp4_split as ms
 
         M = self.rows

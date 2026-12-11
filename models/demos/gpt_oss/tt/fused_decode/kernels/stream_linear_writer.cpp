@@ -496,19 +496,20 @@ void kernel_main() {
                     noc_semaphore_wait_min(split, 1);
                     invalidate_l1_cache();
                     uint32_t slot[32];
+#ifdef MOE_EXACT_TOP1
+                    // exact top-1 expert layers (GPT_OSS_DECODE_SPLIT_RANKS): per row, as one-user decode, the top-1
+                    // expert (ids[r * topk]) exact and the others GPTQ-rounded (router_topk::union_ids_exact: an
+                    // expert that is one row's top-1 and another row's rank 2..4 gets an exact and a rounded entry).
+                    // Word 31 of the union buffer = the exact entries; the gate|up / down cores read their exact
+                    // MXFP4 split parts, the others the GPTQ-rounded part.
+                    uint32_t slot_r[32];
+                    uint32_t xmask = 0;
+                    const uint32_t u = router_topk::union_ids_exact<q_cols, rows>(
+                        ids, reinterpret_cast<volatile tt_l1_ptr uint32_t*>(exp_chunks), slot, slot_r, xmask);
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(exp_chunks)[31] = xmask;
+#else
                     const uint32_t u = router_topk::union_ids<q_cols, rows>(
                         ids, reinterpret_cast<volatile tt_l1_ptr uint32_t*>(exp_chunks), slot);
-#ifdef MOE_EXACT_TOP1
-                    // exact top-1 expert layers (GPT_OSS_DECODE_SPLIT_RANKS): word 31 of the union buffer = the union
-                    // slots that are some row's top-1 expert (ids[r * topk] is row r's best); the gate|up / down
-                    // cores read those experts' exact MXFP4 split parts, the others the GPTQ-rounded part
-                    {
-                        uint32_t xmask = 0;
-                        for (uint32_t r = 0; r < rows; ++r) {
-                            xmask |= 1u << slot[ids[r * q_cols]];
-                        }
-                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(exp_chunks)[31] = xmask;
-                    }
 #endif
                     noc_async_write(exp_chunks, s_out.get_noc_addr(0), 128);
                     volatile tt_l1_ptr uint32_t* ctr =
@@ -527,8 +528,13 @@ void kernel_main() {
                     router_topk::rows_softmax<q_cols>(0, rows / 2, keys, wq);
                     noc_semaphore_wait_min(split, 2);
                     invalidate_l1_cache();
+#ifdef MOE_EXACT_TOP1
+                    router_topk::union_weights_exact<q_cols, rows>(
+                        u, slot, slot_r, ids, wq, reinterpret_cast<volatile tt_l1_ptr uint32_t*>(exp_chunks + 128));
+#else
                     router_topk::union_weights<q_cols, rows>(
                         u, slot, ids, wq, reinterpret_cast<volatile tt_l1_ptr uint32_t*>(exp_chunks + 128));
+#endif
                     noc_async_write(exp_chunks + 128, s_k.get_noc_addr(0), 64 * rows);
                     noc_async_write_barrier();
                     for (uint32_t i = 0; i < n_rel; ++i) {
@@ -787,10 +793,12 @@ void kernel_main() {
             {
                 volatile tt_l1_ptr uint32_t* top_ids =
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(exp_chunks + 128 + 64 * rows + 128);
+                const uint32_t xm = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(exp_chunks)[31];
                 for (uint32_t r = 0; r < rows; ++r) {
                     const uint32_t id = top_ids[r * q_cols];
                     for (uint32_t i = 0; i < u; ++i) {
-                        cnt[i] += uni[1 + i] == id ? 64 : 0;
+                        // (on the expert's exact entry: router_topk::union_ids_exact may also give it a rounded one)
+                        cnt[i] += uni[1 + i] == id && ((xm >> i) & 1) ? 64 : 0;
                     }
                 }
             }

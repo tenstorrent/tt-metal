@@ -11,7 +11,6 @@ import types
 import pytest
 
 from models.demos.gpt_oss.tt.experts import weights
-from models.demos.gpt_oss.tt.fused_decode import config as fd_config
 
 
 @pytest.mark.parametrize(
@@ -20,9 +19,8 @@ from models.demos.gpt_oss.tt.fused_decode import config as fd_config
     ids=["no-cache", "root-holds-layers"],
 )
 def test_split_layer_from_caller(monkeypatch, tensor_cache_path):
-    monkeypatch.setattr(fd_config, "DECODE_EXPERTS_SPLIT_SPEC", "1")
-    monkeypatch.setattr(fd_config, "DECODE_EXPERTS_SPLIT", True)
-    monkeypatch.setattr(fd_config, "DECODE_SPLIT_RANKS", [0, 1])  # per layer: needs the layer index
+    monkeypatch.setenv("GPT_OSS_DECODE_EXPERTS_SPLIT", "1")
+    monkeypatch.setenv("GPT_OSS_DECODE_SPLIT_RANKS", "0,1")  # per layer: needs the layer index
     seen = {}
 
     def fake_split(*args):

@@ -92,7 +92,13 @@ void kernel_main() {
     }
     volatile tt_l1_ptr uint16_t* ones = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(x_l1 + kx * tiny_bytes);
     for (uint32_t i = 0; i < 32 * rows; ++i) {
+#if defined(UNION_SPLIT) || defined(W_TRANSPOSED)
+        // the split / transposed streams' two bias terms at K = 0 and 16 (mxfp4_split.py bias_tiles_t): column 0 of
+        // both faces of every row, as stream_gate_up_writer.cpp
+        ones[i] = i % 16 == 0 ? 0x3F80 : 0;
+#else
         ones[i] = (i < 16 * rows && i % 16 < nbias) ? 0x3F80 : 0;  // BF16 1.0
+#endif
     }
 #ifndef MOE_NO_ROUTER
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), 1);

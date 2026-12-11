@@ -12,21 +12,19 @@ jobs:
           from-job: llk-ci-image
           image: llk-ci
         resources:
+          # The shard runs 40 forked xdist workers; one worker per CPU; 40Gi was OOM-killed.
           requests:
-            cpu: '32'
-            memory: 40Gi
+            cpu: '40'
+            memory: 80Gi
             ephemeral-storage: 20Gi
           limits:
-            memory: 40Gi
+            memory: 80Gi
             ephemeral-storage: 30Gi
     env:
-      - name: CHIP_ARCH
-        value: quasar
+      CHIP_ARCH: quasar
       # ttsim runs with slow (synchronous) dispatch and without SFPLOADMACRO kernels.
-      - name: TT_METAL_SLOW_DISPATCH_MODE
-        value: '1'
-      - name: TT_METAL_DISABLE_SFPLOADMACRO
-        value: '1'
+      TT_METAL_SLOW_DISPATCH_MODE: '1'
+      TT_METAL_DISABLE_SFPLOADMACRO: '1'
     steps:
       - id: setup
         kind: shell
@@ -52,21 +50,19 @@ jobs:
           from-job: llk-ci-image
           image: llk-ci
         resources:
+          # The shard runs 40 forked xdist workers; one worker per CPU; 40Gi was OOM-killed.
           requests:
-            cpu: '32'
-            memory: 40Gi
+            cpu: '40'
+            memory: 80Gi
             ephemeral-storage: 20Gi
           limits:
-            memory: 40Gi
+            memory: 80Gi
             ephemeral-storage: 30Gi
     env:
-      - name: CHIP_ARCH
-        value: quasar
+      CHIP_ARCH: quasar
       # ttsim runs with slow (synchronous) dispatch and without SFPLOADMACRO kernels.
-      - name: TT_METAL_SLOW_DISPATCH_MODE
-        value: '1'
-      - name: TT_METAL_DISABLE_SFPLOADMACRO
-        value: '1'
+      TT_METAL_SLOW_DISPATCH_MODE: '1'
+      TT_METAL_DISABLE_SFPLOADMACRO: '1'
     steps:
       - id: setup
         kind: shell
