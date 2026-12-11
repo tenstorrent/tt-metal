@@ -10,22 +10,26 @@ over TP into the hidden slice of the sharded residual stream, fused with ``down`
 The shared expert runs on its own sub-device beside the MoE dispatch, as DeepSeek prefill's TtMoe runs its shared
 expert, so every op is confined to that sub-device: ``up`` takes a 2D config sized to its grid, ReLU and the square
 run on its cores, and the fused ``down`` and reduce-scatter on its grid, Linear because a ring reduce-scatter beside
-dispatch deadlocks the fabric routers (DeepSeek TtMoe). The ``up`` config is ttnn's all-DRAM auto config for the grid
-it runs on. Its K block depends only on the grid's column count, and the sub-device keeps every column, so each
-output tile of ``up`` sums its K products in the order the full grid does.
+dispatch deadlocks the fabric routers (DeepSeek TtMoe). The ``up`` config is ttnn's all-DRAM 2D layout for the grid
+it runs on with a fixed K block of ``K_BLOCK_TILES``: ttnn's auto choice, ``k_tiles / columns``, is not an integer on
+a 12-column grid and falls back to one tile, which multicasts every K tile separately. A fixed block also keeps each
+output tile of ``up`` summing its K products in the same order on the sub-device and on the full grid.
 """
+
+import math
 
 import ttnn
 from models.demos.gpt_oss_d_p.utils.general_utils import get_cache_file_name
 
 # Half-sync DST holds 4 fp32 tiles.
 FP32_DST_TILES = 4
+K_BLOCK_TILES = 16
 
 
 def _program_config(
     grid: ttnn.CoreCoord, m_tiles: int, k_tiles: int, n_tiles: int
 ) -> ttnn.MatmulMultiCoreReuseMultiCastProgramConfig:
-    """ttnn's all-DRAM 2D auto config on ``grid``: M over rows, N over columns, K block ``k_tiles / columns`` or 1,
+    """ttnn's all-DRAM 2D layout on ``grid``: M over rows, N over columns, K block ``gcd(k_tiles, K_BLOCK_TILES)``,
     and the largest subblock the fp32 DST holds, squarest first."""
     per_core_m = -(-m_tiles // grid.y)
     per_core_n = -(-n_tiles // grid.x)
@@ -40,7 +44,7 @@ def _program_config(
     )
     return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
         compute_with_storage_grid_size=grid,
-        in0_block_w=k_tiles // grid.x if k_tiles % grid.x == 0 else 1,
+        in0_block_w=math.gcd(k_tiles, K_BLOCK_TILES),
         out_subblock_h=subblock_h,
         out_subblock_w=subblock_w,
         per_core_M=per_core_m,
