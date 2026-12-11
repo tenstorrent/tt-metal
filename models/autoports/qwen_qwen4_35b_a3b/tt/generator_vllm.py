@@ -59,6 +59,16 @@ _MAX_CONTEXT = 1048576
 _VISION = os.environ.get("QWEN4_VISION", "0") == "1"
 _TP = 4  # QB2 mesh (1, 4)
 
+# QWEN4_FAST_HOST_SAMPLER=1 (opt-in): candidate-only top-k / top-p host sampler (tt/fast_host_sampler.py) for
+# host-sampled decode steps (penalties / min_p / json_schema / logprobs rows). Same mask and distribution, ~36 -> 0.4 ms
+try:
+    from models.autoports.qwen_qwen4_35b_a3b.tt import fast_host_sampler as _FHS
+
+    if _FHS.maybe_install():
+        logger.info("Qwen4: fast host sampler installed (QWEN4_FAST_HOST_SAMPLER=1)")
+except ImportError:  # no plugin (host-only unit tests)
+    pass
+
 
 # decode batch buckets on by default when served, up to max_num_seqs 16 (auto: 1, 2, 4, 8, 16 below max_num_seqs; one
 # bucket above QWEN4_BUCKET_AUTO_MAX 16): one or a few users run the small stacks' trace. Known limit, ruled acceptable
