@@ -62,8 +62,21 @@ def test_pinned_off_is_host_independent(fake_host, monkeypatch):
 
 def test_default_formats_when_tool_present(fake_host):
     assert fake_host(True, "a") != list(SOURCES)
+    assert kernel_generator.format_state().startswith("on:")
     assert fake_host(False, "b") == list(SOURCES)
-    assert kernel_generator.format_state() == "none"
+    assert kernel_generator.format_state() == "off"
+
+
+def test_no_formatter_and_pinned_off_are_one_state(fake_host, monkeypatch):
+    # A host without clang-format and LLK_FUSER_FORMAT=0 produce the same sources, so they share one state.
+    fake_host(False, "a")
+    assert kernel_generator.format_state() == "off"
+    monkeypatch.setenv("LLK_FUSER_FORMAT", "0")
+    assert kernel_generator.format_state() == "off"
+    fake_host(True, "b")
+    assert kernel_generator.format_state() == "off"
+    monkeypatch.delenv("LLK_FUSER_FORMAT")
+    assert kernel_generator.format_state().startswith("on:")
 
 
 def test_formatter_version_is_in_the_cache_key(tmp_path, monkeypatch):
@@ -202,7 +215,11 @@ def test_variant_id_follows_the_format_state(tmp_path, monkeypatch):
     # One artifacts dir, one case, LLK_FUSER_FORMAT flipped: the second run must not reuse the first's variant.
     pinned = _variant_id(monkeypatch, tmp_path, "0")
     assert pinned == _variant_id(monkeypatch, tmp_path, "0")
-    assert pinned != _variant_id(monkeypatch, tmp_path, None)
+    # No clang-format on PATH formats nothing, the same sources as the pin: one variant.
+    assert pinned == _variant_id(monkeypatch, tmp_path, None)
+    tool_dir = _fake_formatter(tmp_path, "host", "0")
+    monkeypatch.setenv("PATH", f"{tool_dir}:/usr/bin:/bin")
+    assert pinned != _variant_id_on_path(monkeypatch)
 
 
 def _fake_formatter(tmp_path, name, version):

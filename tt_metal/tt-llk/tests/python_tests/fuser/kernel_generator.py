@@ -25,15 +25,16 @@ def _clang_format_version(binary: str) -> str:
 
 def format_state() -> str:
     # Generated sources must not depend on the host's tools: LLK_FUSER_FORMAT=0 pins them unformatted.
-    if os.environ.get("LLK_FUSER_FORMAT") == "0":
-        return "off"
+    # A host without clang-format also leaves them unformatted, so both are the one state "off".
     binary = shutil.which("clang-format")
-    return f"on:{_clang_format_version(binary)}" if binary else "none"
+    if os.environ.get("LLK_FUSER_FORMAT") == "0" or not binary:
+        return "off"
+    return f"on:{_clang_format_version(binary)}"
 
 
 def format_cpp(source: str, source_dir: Path, cache_dir: Path) -> str:
     state = format_state()
-    if state in ("off", "none"):
+    if state == "off":
         return source
     return _format_cpp(source, source_dir, cache_dir, state)
 
