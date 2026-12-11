@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Hardware-free tests of the matmul L1 fit check and the LOOP_FACTOR template/runtime dual."""
+"""Hardware-free tests of the matmul L1 fit check and the template-only LOOP_FACTOR."""
 
 from helpers.format_config import DataFormat
 from helpers.matmul_sweep import matmul_fits_l1
