@@ -28,6 +28,9 @@ TILE = ttnn.TILE_SIZE
 FP32_TILE_BYTES = TILE * TILE * 4
 BF16_TILE_BYTES = TILE * TILE * 2
 MAX_CBS = 64  # the unpack-to-dest vector covers Blackhole's buffer count
+# Passed as an extra compile-time arg to the kernels that include kernels/vdn_sfpu.h: the on-disk JIT cache keys on
+# the kernel file, not its includes, so bump this with every vdn_sfpu.h change.
+VDN_SFPU_TAG = 9
 
 
 def enabled(name: str) -> bool:
@@ -757,11 +760,13 @@ def state_gather(
     *,
     first: int,
     text_state: ttnn.Tensor | None = None,
-) -> ttnn.Tensor:
+    split: bool = False,
+) -> ttnn.Tensor | tuple[ttnn.Tensor, ttnn.Tensor]:
     """`ops.gather_linear_state` (bridge "alpha") fused: per query frame t and head, the prefix state just before t's
     window and the suffix state just after it (or the text state / zeros outside), each scaled along the key
     channels by its bridge `exp(sum of la over the bridge frames)`. prefix, suffix: `[F, h, 128, 128]` fp32;
-    la_parts from `frame_alpha` (mean row u + first is frame u). Returns `[F, h, 128, 128]` fp32."""
+    la_parts from `frame_alpha` (mean row u + first is frame u). Returns `[F, h, 128, 128]` fp32, or with `split`
+    its bf16 hi and lo parts (hi = bf16(x), lo = bf16(x - hi)) as `readout_fused` takes them."""
     device = prefix.device()
     frames, heads = prefix.shape[0], prefix.shape[1]
     units = frames * heads
@@ -769,9 +774,13 @@ def state_gather(
     assert units <= grid.x * grid.y and list(suffix.shape) == list(prefix.shape)
     sel = _bridge_selectors(device, bounds, frames, first)
     text = text_state if text_state is not None else prefix
-    state = _empty(device, [frames, heads, 128, 128])
+    if split:
+        state = ttnn.empty([frames, heads, 128, 128], ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
+        state_lo = ttnn.empty([frames, heads, 128, 128], ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
+    else:
+        state = state_lo = _empty(device, [frames, heads, 128, 128])
 
-    key = (id(device), tuple(prefix.shape), tuple(bounds), first, text_state is not None)
+    key = (id(device), tuple(prefix.shape), tuple(bounds), first, text_state is not None, split)
     if key not in _gather_programs:
         idx = ops.gather_indices(bounds, frames)
         outside = 1 if text_state is not None else 2
@@ -790,8 +799,10 @@ def state_gather(
             _cb(1, bf16, 24, core_set),  # la parts
             _cb(2, f32, 4, core_set),  # state tiles, before and after
             _cb(3, f32, 8, core_set),  # bridges
-            _cb(16, f32, 4, core_set),  # out
+            _cb(16, bf16 if split else f32, 4, core_set),  # out (hi with split)
         ]
+        if split:
+            cbs.append(_cb(17, bf16, 4, core_set))  # lo
         kernels = [
             ttnn.KernelDescriptor(
                 kernel_source=f"{KERNEL_DIR}/state_gather_reader.cpp",
@@ -805,7 +816,7 @@ def state_gather(
                 kernel_source=f"{KERNEL_DIR}/state_gather_writer.cpp",
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=core_set,
-                compile_time_args=_accessor_args(state),
+                compile_time_args=[int(split)] + _accessor_args(state, state_lo),
                 runtime_args=writer_rt,
                 config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1),
             ),
@@ -813,7 +824,7 @@ def state_gather(
                 kernel_source=f"{KERNEL_DIR}/state_gather_compute.cpp",
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=core_set,
-                compile_time_args=[],
+                compile_time_args=[int(split)],
                 runtime_args=compute_rt,
                 config=_compute_config([2, 3]),
             ),
@@ -823,10 +834,12 @@ def state_gather(
         _gather_programs[key] = (device, prog)
     prog = _gather_programs[key][1]
     prog.kernels[0].common_runtime_args = [t.buffer_address() for t in (sel, la_parts, prefix, suffix, text)]
-    prog.kernels[1].common_runtime_args = [state.buffer_address()]
+    prog.kernels[1].common_runtime_args = [state.buffer_address(), state_lo.buffer_address()]
     io = [sel, la_parts, prefix, suffix] + ([text_state] if text_state is not None else []) + [state]
+    if split:
+        io.append(state_lo)
     ttnn.generic_op(io, prog)
-    return state
+    return (state, state_lo) if split else state
 
 
 # ---------------------------------------------------------------------------------------------- frame scan
@@ -1473,6 +1486,7 @@ def readout_fused(
     gate_mode: int = 3,
     pack_round: bool = False,
     gate_rows: tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor] | None = None,
+    fast: bool = True,
 ) -> ttnn.Tensor:
     """The readout from the raw q rows, one launch: per (frame, head) and 32-row block, the q features
     `bf16(l2_normalize(silu(q)))`, then `RMSNorm(q^ @ state^T) * w`, written token-major into `out` like `readout`.
@@ -1492,10 +1506,14 @@ def readout_fused(
     gate_mode: 2 the gate to fp32 through L1 before it meets the readout in DST, 3 copied straight (bf16).
     pack_round: the packer rounds the gated product to bf16 instead of typecast_tile (differs on exact ties).
     gate_rows: `(gate_down rows [1, 1, R, 128], gate_up weight [128, h 128], bias [1, h 128])` bf16, instead of
-    `gate`: the kernel computes `sigmoid(gate_up(gate_down))` for these heads itself, as the TTNN chain does."""
+    `gate`: the kernel computes `sigmoid(gate_up(gate_down))` for these heads itself, as the TTNN chain does.
+    fast: SiLU, sigmoid and the gate multiply from vdn_sfpu.h (errors below 1/100 bf16 ulp before the bf16
+    roundings, test_sfpu_exhaustive) instead of the library's."""
     device = q_rows.device()
+    pre_split = isinstance(state, (tuple, list))
+    state, state_lo = state if pre_split else (state, state)
     frames, heads = state.shape[0], state.shape[1]
-    assert list(state.shape)[2:] == [128, 128] and state.dtype == ttnn.float32
+    assert list(state.shape)[2:] == [128, 128] and state.dtype == (ttnn.bfloat16 if pre_split else ttnn.float32)
     assert q_rows.dtype == ttnn.bfloat16 and q_rows.shape[-1] == heads * 128
     if gate_rows is not None:
         assert gate is None
@@ -1531,6 +1549,7 @@ def readout_fused(
             frames,
             0 if gate_rows is None else gate_rows[1].buffer_address(),
             0 if gate_rows is None else gate_rows[2].buffer_address(),
+            state_lo.buffer_address(),
         ]
         writer_rt[core.x][core.y] = [
             out.buffer_address(),
@@ -1578,15 +1597,19 @@ def readout_fused(
         writer_config = ttnn.DataMovementConfigDescriptor(
             processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1
         )
+    # Profiler zones only for OPENVDN_READOUT_PROFILE=1 (in-loop zones slow the kernel in the block).
+    zone_defines = [("VDN_ZONES", "1")] if os.environ.get("OPENVDN_READOUT_PROFILE") == "1" else []
     kernels = [
         ttnn.KernelDescriptor(
             kernel_source=f"{KERNEL_DIR}/readout_fused_reader.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core_set,
-            compile_time_args=[q_batch, int(gate is not None), int(head_major != 0), int(gate_rows is not None)]
+            compile_time_args=[q_batch, int(gate is not None), int(head_major != 0), int(gate_rows is not None), int(pre_split)]
             + _accessor_args(q_rows, state, weight_rows, q_rows if gate is None else gate)
-            + _accessor_args(*((q_rows, q_rows) if gate_rows is None else gate_rows[1:])),
+            + _accessor_args(*((q_rows, q_rows) if gate_rows is None else gate_rows[1:]))
+            + _accessor_args(state_lo),
             runtime_args=reader_rt,
+            defines=zone_defines,
             config=reader_config,
         ),
         ttnn.KernelDescriptor(
@@ -1595,6 +1618,7 @@ def readout_fused(
             core_ranges=core_set,
             compile_time_args=[w_batch, int(head_major != 0)] + _accessor_args(out),
             runtime_args=writer_rt,
+            defines=zone_defines,
             config=writer_config,
         ),
         ttnn.KernelDescriptor(
@@ -1605,12 +1629,16 @@ def readout_fused(
                 int(lofi_lo),
                 skip | (16 if pack_round else 0),
                 0 if gate is None else 4 if gate_rows is not None else 1 if gate_pass else gate_mode,
+                int(pre_split),
+                int(fast),
+                VDN_SFPU_TAG,
             ],
             runtime_args=compute_rt,
+            defines=zone_defines,
             config=config,
         ),
     ]
-    io = [q_rows, state, weight_rows] + ([] if gate is None else [gate]) + list((gate_rows or ())[1:]) + [out]
+    io = [q_rows, state] + ([state_lo] if pre_split else []) + [weight_rows] + ([] if gate is None else [gate]) + list((gate_rows or ())[1:]) + [out]
     ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
     return out
 
@@ -1761,4 +1789,50 @@ def conv_temporal_features(
         ),
     ]
     ttnn.generic_op([y, w, ones, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+    return out
+
+
+def sfpu_probe(a: ttnn.Tensor, b: ttnn.Tensor | None, mode: int) -> ttnn.Tensor:
+    """Test hook for the SFPU routines of vdn_sfpu.h (sfpu_probe_compute.cpp), one core: per fp32 tile of `a` (and
+    `b`), mode 0 library SiLU, 1 vdn SiLU, 2 library sigmoid (bf16 arithmetic), 3 vdn sigmoid (bf16), 4 vdn bf16(a b),
+    5 library mul_binary_tile + typecast_tile, 6 vdn sigmoid unrounded. Returns fp32 tiles like `a`."""
+    device = a.device()
+    tiles = math.prod(list(a.shape)) // (TILE * TILE)
+    b = a if b is None else b
+    out = _empty(device, list(a.shape))
+    _, core_set = _cores(device, 1)
+    reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    reader_rt[0][0] = [a.buffer_address(), b.buffer_address(), tiles]
+    writer_rt[0][0] = [out.buffer_address(), tiles]
+    compute_rt[0][0] = [tiles]
+    binary = int(mode in (4, 5, 7, 10))
+    f32 = ttnn.float32
+    cbs = [_cb(0, f32, 2, core_set), _cb(1, f32, 2, core_set), _cb(16, f32, 2, core_set)]
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=f"{KERNEL_DIR}/sfpu_probe_dm.cpp",
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=core_set,
+            compile_time_args=[1, binary] + _accessor_args(a, b),
+            runtime_args=reader_rt,
+            config=ttnn.ReaderConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=f"{KERNEL_DIR}/sfpu_probe_dm.cpp",
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=core_set,
+            compile_time_args=[0, binary] + _accessor_args(out, out),  # one file: both branches compile
+            runtime_args=writer_rt,
+            config=ttnn.WriterConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=f"{KERNEL_DIR}/sfpu_probe_compute.cpp",
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=core_set,
+            compile_time_args=[mode, VDN_SFPU_TAG],
+            runtime_args=compute_rt,
+            config=_compute_config([0, 1]),
+        ),
+    ]
+    ttnn.generic_op([a, b, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
     return out

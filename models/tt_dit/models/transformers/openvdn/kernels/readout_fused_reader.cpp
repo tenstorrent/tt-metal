@@ -27,9 +27,18 @@
 #include "api/tensor/noc_traits.h"
 #include "api/debug/kernel_profiler.hpp"
 
+// Profiler zones only when built with VDN_ZONES (OPENVDN_READOUT_PROFILE=1): in-loop zones slow the kernel in the block.
+#ifdef VDN_ZONES
+#define VDN_ZONE(name) DeviceZoneScopedN(name)
+#else
+#define VDN_ZONE(name)
+#endif
+
 namespace {
 constexpr uint32_t cb_q = 0;
 constexpr uint32_t cb_s = 1;
+constexpr uint32_t cb_hi = 3;
+constexpr uint32_t cb_lo = 4;
 constexpr uint32_t cb_w = 2;
 constexpr uint32_t cb_wrows = 6;
 constexpr uint32_t cb_g = 7;
@@ -58,18 +67,22 @@ void kernel_main() {
     // once, gate_up's weight `[128, h 128]` and bias `[1, h 128]` for this device's heads (bf16).
     const uint32_t wg_addr = get_arg_val<uint32_t>(11);
     const uint32_t bg_addr = get_arg_val<uint32_t>(12);
+    // PRE_SPLIT: the state comes as bf16 hi (s_addr) and lo (lo_addr) parts, read straight into cb_hi / cb_lo.
+    const uint32_t lo_addr = get_arg_val<uint32_t>(13);
 
     constexpr uint32_t Q_BATCH = get_compile_time_arg_val(0);
     constexpr bool GATE = get_compile_time_arg_val(1) != 0;
     // HEAD_MAJOR: unit u = (head F + f) RT + rt instead of (f h + head) RT + rt.
     constexpr bool HEAD_MAJOR = get_compile_time_arg_val(2) != 0;
     constexpr bool GATE_ROWS = get_compile_time_arg_val(3) != 0;
-    constexpr auto q_args = TensorAccessorArgs<4>();
+    constexpr bool PRE_SPLIT = get_compile_time_arg_val(4) != 0;
+    constexpr auto q_args = TensorAccessorArgs<5>();
     constexpr auto s_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto w_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
     constexpr auto g_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
     constexpr auto wg_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
     constexpr auto bg_args = TensorAccessorArgs<wg_args.next_compile_time_args_offset()>();
+    constexpr auto lo_args = TensorAccessorArgs<bg_args.next_compile_time_args_offset()>();
 
     Noc noc;
     DataflowBuffer q_buf(cb_q);
@@ -106,10 +119,10 @@ void kernel_main() {
     // The w face, first: the compute needs it only after its first split and q features. cb_wrows is scratch
     // (reserved, never pushed).
     {
-    DeviceZoneScopedN("RD-W");
+    VDN_ZONE("RD-W");
     wrows_buf.reserve_back(HEAD_TILES);
     for (uint32_t c = 0; c < HEAD_TILES; ++c) {
-        noc.async_read(w, wrows_buf, s_bytes, {.page_id = c}, {.offset_bytes = c * s_bytes});
+        noc.async_read(w, wrows_buf, w_buf.get_entry_size(), {.page_id = c}, {.offset_bytes = c * w_buf.get_entry_size()});
     }
     noc.async_read_barrier();
     {
@@ -117,7 +130,7 @@ void kernel_main() {
         auto* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wrows_buf.get_write_ptr());
         w_buf.reserve_back(1);
         auto* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(w_buf.get_write_ptr());
-        const uint32_t tile_words = s_bytes / 4;
+        const uint32_t tile_words = w_buf.get_entry_size() / 4;
         for (uint32_t i = 0; i < tile_words; ++i) {
             dst[i] = 0;
         }
@@ -144,26 +157,42 @@ void kernel_main() {
         const uint32_t n = (first + count - u0) < Q_BATCH ? (first + count - u0) : Q_BATCH;
         for (uint32_t u = u0; u < u0 + n; ++u) {
             if (u == first || u % rt_count == 0) {
-                DeviceZoneScopedN("RD-S");
+                VDN_ZONE("RD-S");
                 const uint32_t g = u / rt_count;
                 const uint32_t group = HEAD_MAJOR ? (g % frames) * heads + g / frames : g;
-                s_buf.reserve_back(STATE_TILES);
-                for (uint32_t t = 0; t < STATE_TILES; ++t) {
-                    noc.async_read(
-                        s, s_buf, s_bytes, {.page_id = group * STATE_TILES + t}, {.offset_bytes = t * s_bytes});
+                if constexpr (PRE_SPLIT) {
+                    DataflowBuffer hi_buf(cb_hi);
+                    DataflowBuffer lo_buf(cb_lo);
+                    const auto lo = TensorAccessor(lo_args, lo_addr);
+                    const uint32_t b = hi_buf.get_entry_size();
+                    hi_buf.reserve_back(STATE_TILES);
+                    lo_buf.reserve_back(STATE_TILES);
+                    for (uint32_t t = 0; t < STATE_TILES; ++t) {
+                        noc.async_read(s, hi_buf, b, {.page_id = group * STATE_TILES + t}, {.offset_bytes = t * b});
+                        noc.async_read(lo, lo_buf, b, {.page_id = group * STATE_TILES + t}, {.offset_bytes = t * b});
+                    }
+                    noc.async_read_barrier();
+                    hi_buf.push_back(STATE_TILES);
+                    lo_buf.push_back(STATE_TILES);
+                } else {
+                    s_buf.reserve_back(STATE_TILES);
+                    for (uint32_t t = 0; t < STATE_TILES; ++t) {
+                        noc.async_read(
+                            s, s_buf, s_bytes, {.page_id = group * STATE_TILES + t}, {.offset_bytes = t * s_bytes});
+                    }
+                    noc.async_read_barrier();
+                    s_buf.push_back(STATE_TILES);
                 }
-                noc.async_read_barrier();
-                s_buf.push_back(STATE_TILES);
             }
         }
         {
-            DeviceZoneScopedN("RD-QWAIT");
+            VDN_ZONE("RD-QWAIT");
             q_buf.reserve_back(n * HEAD_TILES);
             if constexpr (GATE) {
                 g_buf.reserve_back(n * HEAD_TILES);
             }
         }
-        DeviceZoneScopedN("RD-Q");
+        VDN_ZONE("RD-Q");
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t u = u0 + i;
             const uint32_t g = u / rt_count;
