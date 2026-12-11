@@ -13,7 +13,10 @@ from typing import Dict
 from filelock import FileLock
 from helpers.chip_architecture import ChipArchitecture
 
+from .arch_common import sfpu_common
+from .base_sfpu import Sfpu
 from .fuser_config import FuserConfig
+from .sfpu_node import SfpuNode
 
 FUSED_TESTS_DIR = Path("sources/fused_tests")
 
@@ -74,12 +77,16 @@ def _unpack_kernel(config: FuserConfig) -> str:
 
 
 def _math_kernel(config: FuserConfig) -> str:
+    sfpu_on_trisc3 = config.global_config.sfpu_on_trisc3
     headers = {
         header
         for op in config.pipeline
         for unit in op.get_math_units()
+        if not (sfpu_on_trisc3 and isinstance(unit, Sfpu))
         for header in unit.get_headers()
     }
+    if sfpu_on_trisc3:
+        headers.add("llk_math_common.h")
     if config.global_config.skip_math_init:
         headers.discard("sfpu_operations_quasar.h")
     calls = ""
@@ -95,6 +102,7 @@ def _pack_kernel(config: FuserConfig) -> str:
         header
         for op in config.pipeline
         for node in op.pack_nodes
+        if not (config.global_config.sfpu_on_trisc3 and isinstance(node, SfpuNode))
         for header in node.get_headers()
     }
     if config.global_config.skip_math_init:
@@ -110,16 +118,18 @@ def _pack_kernel(config: FuserConfig) -> str:
 def _sfpu_kernel(config: FuserConfig) -> str:
     if config.global_config.architecture != ChipArchitecture.QUASAR:
         return ""
-    return (
-        f"\n"
-        f"#ifdef LLK_TRISC_ISOLATE_SFPU\n"
-        f"\n"
-        f"void run_kernel([[maybe_unused]] const volatile struct RuntimeParams& params)\n"
-        f"{{\n"
-        f"}}\n"
-        f"\n"
-        f"#endif\n"
+    headers = {"llk_sfpu_common.h"}
+    for op in config.pipeline:
+        for _, node in op._get_sfpu_nodes():
+            headers.update(node.get_headers())
+    if config.global_config.skip_sfpu:
+        headers.discard("sfpu_operations_quasar.h")
+    calls = sfpu_common.hw_configure_sfpu(config.global_config)
+    calls += "".join(
+        op.sfpu(config.global_config, blocks)
+        for op, blocks in zip(config.pipeline, config.pipeline_plans)
     )
+    return render_kernel("ISOLATE_SFPU", headers, calls)
 
 
 def generate_kernels(config: FuserConfig) -> Dict[str, str]:

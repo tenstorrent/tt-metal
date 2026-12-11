@@ -481,12 +481,10 @@ in [#65436](https://github.com/tenstorrent/tt-metal/issues/65436).
 
 ### Declare layouts for the C++ models
 
-Layout declarations are Python attributes, so the parameters of C++-bound models (the C++ `DistributedLlama`) carry none
-and are saved with an identity layout. Resuming on the same mesh is correct, but with TP these models do not reshard
-onto another TP size: `load` refuses their fused `kv_linear` weights at another TP size (`LayoutError`), and their
-vocab, rounded up inside the model's configuration, makes a load on another device count fail with `ShapeMismatchError`.
-Save and load warn that a checkpoint of such a model restores correctly only onto the same TP size. The Python models,
-used by the SFT and GRPO trainers, are unaffected. Tracked in
+Layout declarations are Python attributes, so the parameters of C++-bound models carry none and are saved with an
+identity layout. Save and load warn that a checkpoint of such a model restores correctly only onto the same TP size.
+No C++ model in tt-train is tensor-parallel (the C++ models are the MLP and linear regression), and the Python models,
+used by `train.py` and the SFT and GRPO trainers, are unaffected. Tracked in
 [#65584](https://github.com/tenstorrent/tt-metal/issues/65584).
 
 ### MoE expert parallelism across EP sizes

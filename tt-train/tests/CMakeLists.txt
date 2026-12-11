@@ -13,12 +13,10 @@ set(SOURCES
     core/program_utils_test.cpp
     core/two_command_queues_test.cpp
     model/linear_regression_ddp_test.cpp
-    model/nano_gpt_test.cpp
     model/model_names_test.cpp
     model/gpt2s_test.cpp
     model/linear_regression_full_test.cpp
     model/weight_tying_test.cpp
-    model/base_transformer_test.cpp
     ttnn_fixed/concat_op_test.cpp
     ttnn_fixed/distributed/distributed_ttnn_ops_test.cpp
     ttnn_fixed/trivial_ttnn_ops_test.cpp
@@ -51,7 +49,6 @@ set(SOURCES
     ops/matmul_op_test.cpp
     ops/grad_skipping_test.cpp
     optimizers/no_op_test.cpp
-    modules/distributed/linear_test.cpp
     serialization/model_serializer_test.cpp
     serialization/flatbuffer_serializer_test.cpp
     serialization/tensor_serializer_test.cpp

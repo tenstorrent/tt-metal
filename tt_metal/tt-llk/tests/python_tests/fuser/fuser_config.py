@@ -13,7 +13,12 @@ import pandas as pd
 import pytest
 from filelock import FileLock
 from helpers.chip_architecture import ChipArchitecture
-from helpers.llk_params import PERF_RUN_TYPES_QUASAR, DestAccumulation, PerfRunType
+from helpers.llk_params import (
+    PERF_RUN_TYPES_QUASAR,
+    PERF_RUN_TYPES_QUASAR_4_TRISC,
+    DestAccumulation,
+    PerfRunType,
+)
 from helpers.logger import logger
 from helpers.perf.core import PerfReport
 from helpers.perf.schema import LOOP_FACTOR_COLUMN, MARKER, TEST_NAME_COLUMN
@@ -50,6 +55,7 @@ class GlobalConfig:
         return self.perf_run_type in (
             PerfRunType.PACK_ISOLATE,
             PerfRunType.MATH_ISOLATE,
+            PerfRunType.SFPU_ISOLATE,
         )
 
     @property
@@ -61,11 +67,22 @@ class GlobalConfig:
         return self.uses_unpack_to_dest_sync and not self.skip_sync
 
     @property
+    def sfpu_on_trisc3(self) -> bool:
+        return self.architecture == ChipArchitecture.QUASAR
+
+    @property
     def skip_math_init(self) -> bool:
         return self.perf_run_type in (
             PerfRunType.UNPACK_ISOLATE,
             PerfRunType.PACK_ISOLATE,
+            PerfRunType.SFPU_ISOLATE,
         )
+
+    @property
+    def skip_sfpu(self) -> bool:
+        if self.sfpu_on_trisc3:
+            return self.skip_sync and self.perf_run_type != PerfRunType.SFPU_ISOLATE
+        return self.skip_math_init
 
     @property
     def skip_sync(self) -> bool:
@@ -73,6 +90,7 @@ class GlobalConfig:
             PerfRunType.MATH_ISOLATE,
             PerfRunType.UNPACK_ISOLATE,
             PerfRunType.PACK_ISOLATE,
+            PerfRunType.SFPU_ISOLATE,
         )
 
 
@@ -217,7 +235,12 @@ class FuserConfig(TestConfig):
         case_key = sha256(test_name.encode()).hexdigest()
         parts_dir = self.PERF_DATA_DIR / "fuser" / session_id / case_key
         parts_dir.mkdir(parents=True, exist_ok=True)
-        parts = [parts_dir / f"{mode.name}.csv" for mode in PERF_RUN_TYPES_QUASAR[0]]
+        run_types = (
+            PERF_RUN_TYPES_QUASAR_4_TRISC
+            if self.global_config.sfpu_on_trisc3
+            else PERF_RUN_TYPES_QUASAR
+        )
+        parts = [parts_dir / f"{mode.name}.csv" for mode in run_types[0]]
         report_lock = FileLock(parts_dir / "report.lock")
 
         with report_lock:

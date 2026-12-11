@@ -41,7 +41,7 @@ TEST_F(UnitMeshCQEventFixture, TestEventsDataMovementWrittenToCompletionQueueInO
     uint32_t expected_event_id = 0;
     uint32_t last_read_address = 0;
     auto mesh_device = this->devices_[0];
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto* device = mesh_device->impl().get_devices()[0];
 
     for (const DataMovementMode data_movement_mode : {DataMovementMode::READ, DataMovementMode::WRITE}) {
@@ -92,7 +92,7 @@ TEST_F(UnitMeshCQEventFixture, TestEventsDataMovementWrittenToCompletionQueueInO
 // max_events (e.g. a DRAM-backed CQ); a 1 GB hugepage CQ takes millions of events to wrap, so it does not wrap there.
 TEST_F(UnitMeshCQEventFixture, TestEventsEnqueueRecordEventIssueQueueWrap) {
     auto mesh_device = this->devices_[0];
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     const HostCq& device_cq = host_cq(*mesh_device->impl().get_devices()[0], static_cast<uint8_t>(cq.id()));
     const uint32_t issue_queue_size = device_cq.issue_queue_size();
     constexpr size_t max_events = 100000;
@@ -141,7 +141,7 @@ TEST_F(UnitMeshCQEventFixture, TestEventsEnqueueRecordEventIssueQueueWrap) {
 // Test where Host synchronously waits for event to be completed.
 TEST_F(UnitMeshCQEventFixture, TestEventsEnqueueRecordEventAndSynchronize) {
     auto mesh_device = this->devices_[0];
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     const size_t num_events = 100;
     const size_t num_events_between_sync = 10;
 
@@ -172,7 +172,7 @@ TEST_F(UnitMeshCQEventFixture, TestEventsEnqueueRecordEventAndSynchronize) {
 // Device sync. Single CQ here, less interesting than 2CQ but still useful. Ensure no hangs.
 TEST_F(UnitMeshCQEventFixture, TestEventsQueueWaitForEventBasic) {
     auto mesh_device = this->devices_[0];
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     const size_t num_events = 50;
     const size_t num_events_between_sync = 5;
 
@@ -204,7 +204,7 @@ TEST_F(UnitMeshCQEventFixture, TestEventsQueueWaitForEventBasic) {
 // Device sync. Single CQ here, less interesting than 2CQ but still useful. Ensure no hangs.
 TEST_F(UnitMeshCQEventFixture, TestEventsEventsQueryBasic) {
     auto mesh_device = this->devices_[0];
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     const size_t num_events = 50;
     const size_t num_events_between_query = 5;
     bool event_status;
@@ -252,7 +252,7 @@ TEST_F(UnitMeshCQEventFixture, TestEventsEventsQueryBasic) {
 // Mix of WritesBuffers, RecordEvent, WaitForEvent, EventSynchronize with some checking.
 TEST_F(UnitMeshCQEventFixture, TestEventsMixedWriteBufferRecordWaitSynchronize) {
     auto mesh_device = this->devices_[0];
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto* device = mesh_device->impl().get_devices()[0];
     const size_t num_buffers = 2;
     const uint32_t page_size = 2048;
