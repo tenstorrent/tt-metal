@@ -6,17 +6,21 @@
     out=$PWD/generated/test_reports/llk_null_smoke
     mkdir -p $out
     TT_METAL_CACHE=/tmp/cache_base python llk_null_smoke.py 2>&1 | tee $out/base.txt | grep SMOKE || true
-    TT_METAL_CACHE=/tmp/cache_null TT_LLK_NULL=. python llk_null_smoke.py > $out/null.txt 2>&1 || true
+    TT_METAL_CACHE=/tmp/cache_null TT_LLK_NULL=. TT_LLK_NULL_SKIP="sdpa|cq_|dispatch" python llk_null_smoke.py > $out/null.txt 2>&1 || true
     grep -E "SMOKE|error|TT_LLK_NULL" $out/null.txt | head -100
     export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=10000
     export HF_MODEL=meta-llama/Llama-3.1-8B-Instruct
     export TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/meta-llama/Llama-3.1-8B-Instruct
     for arm in base null; do
-      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|sampling|embedding|sort"; fi
-      TT_METAL_CACHE=/tmp/cache8b_$arm timeout -k 30 900 pytest --timeout 800 models/ttt_compat/tests/test_device_perf.py -k "decode-llama3_8b-2-131072-2-10-1-1-False" > $out/llama8b_$arm.txt 2>&1 || true
-      mkdir -p $out/$arm; cp generated/profiler/ttt-device-perf-decode/reports/*/ops_perf_results_*.csv $out/$arm/ || true
-      rm -rf generated/profiler/ttt-device-perf-decode
-      tail -5 $out/llama8b_$arm.txt
+      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort|sdpa|cq_|dispatch"; fi
+      for m in decode prefill; do
+        k=$([ $m = prefill ] && echo "prefill-llama3_8b-2-131072-2-2-1-1-False" || echo "decode-llama3_8b-2-131072-2-10-1-1-False")
+        tt-smi -r > /dev/null 2>&1 || true
+        TT_METAL_CACHE=/tmp/cache8b_$arm timeout -k 30 900 pytest --timeout 800 models/ttt_compat/tests/test_device_perf.py -k "$k" > $out/llama8b_${arm}_$m.txt 2>&1 || true
+        mkdir -p $out/$arm/$m; cp generated/profiler/ttt-device-perf-$m/reports/*/ops_perf_results_*.csv $out/$arm/$m/ || true
+        rm -rf generated/profiler/ttt-device-perf-$m
+        echo "== $arm $m"; grep -E "passed|failed|Timeout|TT_THROW" $out/llama8b_${arm}_$m.txt | tail -3
+      done
     done
     ls -R $out
   model: llk-null-smoke
@@ -34,10 +38,10 @@
     export TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/meta-llama/Llama-3.1-8B-Instruct
     out=$PWD/generated/test_reports/null_llama3_8b
     for arm in base null; do
-      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort"; fi
+      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort|sdpa|cq_|dispatch"; fi
       for m in prefill decode; do
         k=$([ $m = prefill ] && echo "prefill-llama3_8b-2-131072-2-2-1-1-False" || echo "decode-llama3_8b-2-131072-2-10-1-1-False")
-        mkdir -p $out/$arm/$m
+        mkdir -p $out/$arm/$m; tt-smi -r > /dev/null 2>&1 || true
         TT_METAL_CACHE=/tmp/cache_$arm timeout -k 30 1200 pytest --timeout 1100 models/ttt_compat/tests/test_device_perf.py -k "$k" > $out/$arm/$m/run.log 2>&1 || true
         cp generated/profiler/ttt-device-perf-$m/reports/*/ops_perf_results_*.csv $out/$arm/$m/ || true
         rm -rf generated/profiler/ttt-device-perf-$m
@@ -60,10 +64,10 @@
     export TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/meta-llama/Llama-3.3-70B-Instruct
     out=$PWD/generated/test_reports/null_llama3_70b
     for arm in base null; do
-      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort"; fi
+      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort|sdpa|cq_|dispatch"; fi
       for m in prefill decode; do
         k=$([ $m = prefill ] && echo "prefill-llama3_70b-2-131072-2-2-1-1-False" || echo "decode-llama3_70b-2-131072-2-10-1-1-False")
-        mkdir -p $out/$arm/$m
+        mkdir -p $out/$arm/$m; tt-smi -r > /dev/null 2>&1 || true
         TT_METAL_CACHE=/tmp/cache_$arm timeout -k 30 1200 pytest --timeout 1100 models/ttt_compat/tests/test_device_perf.py -k "$k" > $out/$arm/$m/run.log 2>&1 || true
         cp generated/profiler/ttt-device-perf-$m/reports/*/ops_perf_results_*.csv $out/$arm/$m/ || true
         rm -rf generated/profiler/ttt-device-perf-$m
@@ -86,10 +90,10 @@
     export TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/Qwen/Qwen3-32B
     out=$PWD/generated/test_reports/null_qwen3_32b
     for arm in base null; do
-      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort"; fi
+      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort|sdpa|cq_|dispatch"; fi
       for m in prefill decode; do
         k=$([ $m = prefill ] && echo "prefill-qwen3_32b-2-32768-2-2-1-1-False" || echo "decode-qwen3_32b-2-32768-2-10-1-1-False")
-        mkdir -p $out/$arm/$m
+        mkdir -p $out/$arm/$m; tt-smi -r > /dev/null 2>&1 || true
         TT_METAL_CACHE=/tmp/cache_$arm timeout -k 30 1200 pytest --timeout 1100 models/ttt_compat/tests/test_device_perf.py -k "$k" > $out/$arm/$m/run.log 2>&1 || true
         cp generated/profiler/ttt-device-perf-$m/reports/*/ops_perf_results_*.csv $out/$arm/$m/ || true
         rm -rf generated/profiler/ttt-device-perf-$m
@@ -114,8 +118,8 @@
     export QWEN_BATCHED_DECODE_ROPE=1 QWEN_COMPACT_DECODE_ATTENTION=1
     out=$PWD/generated/test_reports/null_qwen38_isl128
     for arm in base null; do
-      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort"; fi
-      mkdir -p $out/$arm
+      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort|sdpa|cq_|dispatch"; fi
+      mkdir -p $out/$arm; tt-smi -r > /dev/null 2>&1 || true
       TT_METAL_CACHE=/tmp/cache_$arm timeout -k 30 1500 python -m tracy -r -p -v -o $out/$arm/profiler models/demos/qwen38_27b_qb2/demo/text_demo.py --profile --length 128 --generate 4 --output $out/$arm/demo.json > $out/$arm/run.log 2>&1 || true
       find $out/$arm/profiler -name "ops_perf_results_*.csv" -exec cp {} $out/$arm/ \; || true
       rm -rf $out/$arm/profiler
@@ -139,8 +143,8 @@
     export QWEN_BATCHED_DECODE_ROPE=1 QWEN_COMPACT_DECODE_ATTENTION=1
     out=$PWD/generated/test_reports/null_qwen38_isl8192
     for arm in base null; do
-      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort"; fi
-      mkdir -p $out/$arm
+      if [ $arm = null ]; then export TT_LLK_NULL=. TT_LLK_NULL_SKIP="argmax|topk|top_k|sampl|embedding|sort|sdpa|cq_|dispatch"; fi
+      mkdir -p $out/$arm; tt-smi -r > /dev/null 2>&1 || true
       TT_METAL_CACHE=/tmp/cache_$arm timeout -k 30 1500 python -m tracy -r -p -v -o $out/$arm/profiler models/demos/qwen38_27b_qb2/demo/text_demo.py --profile --length 8192 --generate 4 --output $out/$arm/demo.json > $out/$arm/run.log 2>&1 || true
       find $out/$arm/profiler -name "ops_perf_results_*.csv" -exec cp {} $out/$arm/ \; || true
       rm -rf $out/$arm/profiler
