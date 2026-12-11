@@ -60,10 +60,10 @@ SEQ_LEN = NUM_TEXT + NUM_AUDIO + NUM_VIDEO
 MESH = pytest.mark.parametrize(("mesh_device", "device_params"), [MESH_4X8_RING], indirect=True)
 
 
-def _rope(mesh_device, packing: Packing):
+def _rope(mesh_device, packing: Packing, num_text: int = NUM_TEXT):
     from diffusers.models.transformers.transformer_minimax_h3 import MiniMaxH3RotaryPosEmbed
 
-    position_ids, token_tags, timestep_indices = packed_layout(NUM_TEXT, NUM_AUDIO, NUM_VIDEO, grid_hw=GRID)
+    position_ids, token_tags, timestep_indices = packed_layout(num_text, NUM_AUDIO, NUM_VIDEO, grid_hw=GRID)
     cos, sin = MiniMaxH3RotaryPosEmbed(rope_freq_dim=ROPE_FREQ_DIM, rope_theta=ROPE_THETA)(position_ids)
     tt_cos, tt_sin = packing.upload_rope(prepare_rope_tables(cos, sin, HEAD_DIM), mesh_device)
     return (cos, sin), (tt_cos, tt_sin), token_tags, timestep_indices
@@ -83,38 +83,46 @@ def test_hybrid_attention_mesh(mesh_device: ttnn.MeshDevice) -> None:
     model = ref_h.HybridAttention(orig, HIDDEN, radius=RADIUS, chunk=CHUNK)
     randomize_hybrid(model, gen)
     model = round_params(model).eval()
-    ref_layout, tt_layout = layouts(num_text=NUM_TEXT, num_audio=NUM_AUDIO, num_frames=NUM_FRAMES, grid=GRID)
-    model.layout = ref_layout
-
-    packing = Packing(mesh_device, tt_layout)
-    rope, (tt_cos, tt_sin), _, _ = _rope(mesh_device, packing)
-    x = bf16(torch.randn(1, SEQ_LEN, HIDDEN, generator=gen))
-    with torch.no_grad():
-        expected = model(x, rope)[0]
 
     ccl_manager, parallel_config = parallel(mesh_device)
-    tt_model = OpenVDNHybridAttention(
-        radius=RADIUS,
-        chunk=CHUNK,
-        hidden_size=HIDDEN,
-        num_heads=HEADS,
-        head_dim=HEAD_DIM,
-        rotary_dim=rope[0].shape[-1],
-        qk_norm_eps=REAL_BLOCK_CONFIG["qk_norm_eps"],
-        mesh_device=mesh_device,
-        ccl_manager=ccl_manager,
-        parallel_config=parallel_config,
-        use_persistent_ccl_buffers=False,
-    )
-    tt_model.load_torch_state_dict(model.state_dict())
-    tt_model.layout = tt_layout
-    out = tt_model(packing.upload_hidden(x[0], mesh_device), rope_cos=tt_cos, rope_sin=tt_sin)
-    out = packing.download_hidden(out)
+    tt_model = None
 
-    vs, ve = ref_layout.video_start, ref_layout.video_end
-    check("hybrid_attention", out, expected, pcc=BF16_PCC, rmse=BF16_RMSE)
-    check("hybrid_attention_video_rows", out[vs:ve], expected[vs:ve], pcc=BF16_PCC, rmse=BF16_RMSE)
-    check("hybrid_attention_global_rows", out[:vs], expected[:vs], pcc=BF16_PCC, rmse=GLOBAL_ROWS_RMSE)
+    # The same module on a second layout without prompt rows (no text state), after dropping the first one's state,
+    # as the pipeline does between requests of different lengths.
+    for num_text in (NUM_TEXT, 0):
+        ref_layout, tt_layout = layouts(num_text=num_text, num_audio=NUM_AUDIO, num_frames=NUM_FRAMES, grid=GRID)
+        model.layout = ref_layout
+        packing = Packing(mesh_device, tt_layout)
+        rope, (tt_cos, tt_sin), _, _ = _rope(mesh_device, packing, num_text)
+        if tt_model is None:
+            tt_model = OpenVDNHybridAttention(
+                radius=RADIUS,
+                chunk=CHUNK,
+                hidden_size=HIDDEN,
+                num_heads=HEADS,
+                head_dim=HEAD_DIM,
+                rotary_dim=rope[0].shape[-1],
+                qk_norm_eps=REAL_BLOCK_CONFIG["qk_norm_eps"],
+                mesh_device=mesh_device,
+                ccl_manager=ccl_manager,
+                parallel_config=parallel_config,
+                use_persistent_ccl_buffers=False,
+            )
+            tt_model.load_torch_state_dict(model.state_dict())
+        x =bf16(torch.randn(1, ref_layout.seq_len, HIDDEN, generator=gen))
+        with torch.no_grad():
+            expected = model(x, rope)[0]
+
+        tt_model.release_layout_state(keep=tt_layout)
+        tt_model.layout = tt_layout
+        out = tt_model(packing.upload_hidden(x[0], mesh_device), rope_cos=tt_cos, rope_sin=tt_sin)
+        out = packing.download_hidden(out)
+
+        vs, ve = ref_layout.video_start, ref_layout.video_end
+        name = f"hybrid_attention[text{num_text}]"
+        check(name, out, expected, pcc=BF16_PCC, rmse=BF16_RMSE)
+        check(f"{name}_video_rows", out[vs:ve], expected[vs:ve], pcc=BF16_PCC, rmse=BF16_RMSE)
+        check(f"{name}_global_rows", out[:vs], expected[:vs], pcc=BF16_PCC, rmse=GLOBAL_ROWS_RMSE)
 
 
 @MESH

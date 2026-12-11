@@ -23,8 +23,8 @@ from models.tt_dit.utils import tensor
 FP32_PCC, FP32_RMSE = 0.99999, 0.005
 BF16_PCC, BF16_RMSE = 0.9999, 0.01
 # LOWERED, for the softmax-only (global) rows of the hybrid attention: each text/audio query attends densely over the
-# whole sequence with bf16 q/k/v (1.3 % RMSE/std measured, 1.27 % with every H3 projection at HiFi4), so the floor is
-# the bf16 dense softmax. The stock H3 attention, dense for every row, is at 3.2 % on the same inputs.
+# whole sequence with bf16 q/k/v; the floor is that bf16 dense softmax (HiFi4 H3 projections do not move it), and the
+# stock H3 attention, dense for every row, is further from the reference on the same inputs.
 GLOBAL_ROWS_RMSE = 0.02
 
 CHUNK, RADIUS = 5, 1  # the released checkpoints: c1 window, anchor frames dense both ways

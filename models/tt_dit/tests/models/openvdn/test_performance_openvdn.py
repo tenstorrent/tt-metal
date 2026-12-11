@@ -7,7 +7,8 @@
 - `test_openvdn_block_performance`: one VDN block at the production shape of the t2va 1344x768, 5 s request (37
   latent frames of 24 x 42, 39 prompt and 414 audio rows: packed length 37749), random weights in the released
   checkpoint's shapes. The warm block time is the mean of ITERS forwards, each followed by a device sync; a denoise
-  step is 50 of these blocks. Under Tracy one more forward runs between the `start` / `stop` signposts.
+  step is 50 of these blocks. Under Tracy one more forward runs between the `start` / `stop` signposts. Opt-in:
+  set OPENVDN_RUN_FULL_SIZE=1.
 - `test_openvdn_t2va_performance`: the pipeline times after warm-up, via `BenchmarkProfiler`, as
   `test_performance_minimax_h3.py` does for H3; the output is held to the end-to-end test's gates (frame and audio
   sanity, mean CLIP >= 30). Needs the checkpoint (env as in `test_pipeline_openvdn.py`).
@@ -113,10 +114,12 @@ BLOCK_GRID = (24, 42)
 BLOCK_VIDEO = BLOCK_FRAMES * BLOCK_GRID[0] * BLOCK_GRID[1]
 BLOCK_SEQ_LEN = BLOCK_TEXT + BLOCK_AUDIO + BLOCK_VIDEO
 ITERS = 3
+FULL_SIZE_ENV = "OPENVDN_RUN_FULL_SIZE"
 
 STAGES = ("encoder", "denoising", "vae", "audio", "run")
 
 
+@pytest.mark.skipif(os.environ.get(FULL_SIZE_ENV) != "1", reason=f"full-size benchmark: set {FULL_SIZE_ENV}=1 to run")
 @pytest.mark.timeout(1800)
 @MESHES
 def test_openvdn_block_performance(mesh_device: ttnn.MeshDevice, traced: bool) -> None:
