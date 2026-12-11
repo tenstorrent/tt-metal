@@ -13,7 +13,10 @@ keys share a per-frame direction, which gives `I + A` the large condition number
 
 Set OPENVDN_CHECKS=<file> to append one JSON line per check.
 
-Run (one chip): pytest models/tt_dit/tests/models/openvdn/test_ops_openvdn.py -s --tb=short
+Run (one chip): OMP_WAIT_POLICY=PASSIVE KMP_BLOCKTIME=0 pytest models/tt_dit/tests/models/openvdn/test_ops_openvdn.py
+-s --tb=short. Without the two variables the process's OpenMP threads busy-wait on every core for its whole life (they
+must be set before Python starts: the runtime is up by the time this module loads); on a 64-core host the CPU
+references then crawl and the session reaches the CPU-time limit (SIGXCPU).
 """
 
 from __future__ import annotations
@@ -22,12 +25,6 @@ import json
 import math
 import os
 import time
-
-# Host OpenMP threads wait passively between parallel regions. With busy waiting, a pool of them spins on every core
-# for the life of the process: the host references crawl, and a long session reaches the CPU-time limit (SIGXCPU).
-# Set before the first parallel region (the runtime reads them once).
-os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
-os.environ.setdefault("KMP_BLOCKTIME", "0")
 
 import pytest
 import torch
