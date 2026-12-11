@@ -16,11 +16,7 @@
 #include <exception>
 #include <functional>
 #include <memory>
-#include <cerrno>
 #include <csignal>
-#include <filesystem>
-#include <sys/types.h>
-#include <sys/wait.h>
 #include <unistd.h>
 #include <limits>
 #include <numeric>
@@ -182,45 +178,6 @@ bool was_mpi_finalized() noexcept {
 
 static int g_world_size = 0;
 static bool g_launched = false;  // started by a launcher (PRRTE/PMIx), so the rank leads its own process group
-
-// Teardown plan P25: the launcher's session directory (prterun.<host>.<pid>.<uid>) is PRRTE's. prterun removes it on
-// its exit path and tt-run sweeps the launch host's stale ones (#65121); a launcher killed on a REMOTE host leaves its
-// directory where only the next job's ranks can see it. So every launched rank's context sweeps the stale launcher
-// directories of its own host too. PMIx tells the rank where they live: PMIX_SYSTEM_TMPDIR is the temp root the
-// launcher used, PMIX_SERVER_TMPDIR is this job's own directory (live, kept). The owner pid is in the name, and a
-// directory whose owner is gone is stale. Reads only, after MPI_Init (no environment write, see P29 above).
-static void sweep_stale_launcher_dirs() {
-    const char* root = std::getenv("PMIX_SYSTEM_TMPDIR");
-    const char* own = std::getenv("PMIX_SERVER_TMPDIR");
-    if (root == nullptr) {
-        return;
-    }
-    const std::string suffix = "." + std::to_string(::getuid());
-    std::error_code ec;
-    for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
-        const std::string name = entry.path().filename().string();
-        if (!entry.is_directory(ec) || !name.starts_with("prterun.") || name.size() <= suffix.size() ||
-            !name.ends_with(suffix)) {
-            continue;
-        }
-        if (own != nullptr && std::string(own).starts_with(entry.path().string())) {
-            continue;  // this job's own launcher
-        }
-        const std::string stem = name.substr(0, name.size() - suffix.size());
-        const auto dot = stem.rfind('.');
-        if (dot == std::string::npos) {
-            continue;
-        }
-        char* end = nullptr;
-        const long pid = std::strtol(stem.c_str() + dot + 1, &end, 10);
-        if (pid <= 0 || end == nullptr || *end != '\0') {
-            continue;
-        }
-        if (::kill(static_cast<pid_t>(pid), 0) == -1 && errno == ESRCH) {  // the launcher is gone: stale
-            std::filesystem::remove_all(entry.path(), ec);
-        }
-    }
-}
 
 // The pause between two polls of a pending request: a few yields for the first kSpinS of a wait, so a collective that
 // completes promptly costs about what a blocking call costs, then a short sleep growing to kMaxPauseUs. The spin is
@@ -601,14 +558,6 @@ inline void init_env(int& argc, char**& argv) {
         provided_thread_level = provided;
 
         g_launched = launched;
-        if (launched) {
-            // P25: one rank per host is enough; the local rank is PMIx/Open MPI's, 0 when absent.
-            const char* local_rank = std::getenv("OMPI_COMM_WORLD_LOCAL_RANK");
-            if (local_rank == nullptr || std::string(local_rank) == "0") {
-                sweep_stale_launcher_dirs();
-            }
-        }
-
         ::on_exit(handle_mpi_process_exit, nullptr);
         std::set_terminate(handle_mpi_terminate);
 
