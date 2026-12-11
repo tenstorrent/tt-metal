@@ -352,6 +352,12 @@ uint32_t HostRdmaService::channel_out_by(const internal::InterDomainPort& exit) 
     if (const auto it = out_by.find({exit.node, exit.eth_chan}); it != out_by.end()) {
         return it->second;
     }
+    const uint32_t entry = host_channel_on(router_out_by(exit));
+    client_->add_exit_channel(exit, entry);
+    return entry;
+}
+
+chan_id_t HostRdmaService::router_out_by(const internal::InterDomainPort& exit) const {
     TT_FATAL(
         exit.has_router && exit.link_trained,
         "host_rdma: inter-domain port {} chan {} has no router (link trained: {})",
@@ -373,9 +379,7 @@ uint32_t HostRdmaService::channel_out_by(const internal::InterDomainPort& exit) 
             exit.plane);
         eth_chan = eth_chans[exit.plane];
     }
-    const uint32_t entry = host_channel_on(eth_chan);
-    client_->add_exit_channel(exit, entry);
-    return entry;
+    return eth_chan;
 }
 
 uint32_t HostRdmaService::channel_on(chan_id_t eth_chan) {
@@ -454,16 +458,30 @@ void HostRdmaService::drain() {
 }
 
 DevicePostingChannel HostRdmaService::hand_channel_to_device(const WriteRequest& example) {
-    TT_FATAL(
-        !client_->info().channels_toward.contains(example.dst),
-        "host_rdma: the channel toward {} on chip {} already carries host requests",
-        example.dst,
-        chip_);
-    TT_FATAL(example.dst != node_, "A host_rdma write goes to another chip (the destination is the source, {})", node_);
-    const auto eth_chans = context_.get_control_plane().get_forwarding_eth_chans_to_chip(node_, example.dst);
-    TT_FATAL(!eth_chans.empty(), "No router on {} forwards toward {}", node_, example.dst);
     // Opened on the service but never registered with the client, so no host request can use it.
-    const uint32_t entry = channel_on(eth_chans.front());
+    uint32_t entry = 0;
+    if (example.exit.has_value()) {
+        // Into another domain: the exit's channel, as write() picks it (exp 14; the destination may then share the
+        // source's id, being numbered by the other domain).
+        TT_FATAL(
+            !client_->info().channels_out_by.contains({example.exit->node, example.exit->eth_chan}),
+            "host_rdma: the channel out by {} chan {} on chip {} already carries host requests",
+            example.exit->node,
+            example.exit->eth_chan,
+            chip_);
+        entry = channel_on(router_out_by(*example.exit));
+    } else {
+        TT_FATAL(
+            !client_->info().channels_toward.contains(example.dst),
+            "host_rdma: the channel toward {} on chip {} already carries host requests",
+            example.dst,
+            chip_);
+        TT_FATAL(
+            example.dst != node_, "A host_rdma write goes to another chip (the destination is the source, {})", node_);
+        const auto eth_chans = context_.get_control_plane().get_forwarding_eth_chans_to_chip(node_, example.dst);
+        TT_FATAL(!eth_chans.empty(), "No router on {} forwards toward {}", node_, example.dst);
+        entry = channel_on(eth_chans.front());
+    }
     Channel& ch = channels_[entry];
     TT_FATAL(
         !ch.device_posts && read_word(channel_addr(entry) + offsetof(sabi::Channel, produced)) == 0,

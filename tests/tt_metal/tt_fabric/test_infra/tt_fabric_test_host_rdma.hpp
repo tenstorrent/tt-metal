@@ -106,6 +106,8 @@ public:
     // exp 14: called once every Out flow's requests are posted and every In flow has completed; returns once the peer
     // domain is there too (so every Out flow has landed).
     void set_peer_barrier(std::function<void()> barrier) { peer_barrier_ = std::move(barrier); }
+    // exp 14: opens the start gate of every Out flow's Tensix poster (call once both domains have launched).
+    void release_posters();
     bool has_flows() const { return !flows_.empty(); }
 
     // Starts the host_rdma service on every chip a flow sends from, each on a one-chip submesh of `mesh_device`. Call
@@ -134,7 +136,7 @@ private:
     };
 
     void stop_services();
-    void drive_scheduled();
+    bool drive_scheduled();
     static host_rdma::WriteRequest example_request(const HostRdmaFlow& flow);
 
     std::vector<HostRdmaFlow> flows_;

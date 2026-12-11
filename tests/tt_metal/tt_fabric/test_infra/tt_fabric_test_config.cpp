@@ -3173,7 +3173,13 @@ void TestConfigBuilder::split_senders_by_direction_for_benchmark(ParsedTestConfi
     new_senders.reserve(test.senders.size());
 
     for (const auto& sender : test.senders) {
-        if (sender.patterns.size() <= 1) {
+        // exp 14: a pattern into another domain has no direction between this domain's chips (the destination's
+        // coordinates are the peer's); such a sender is a host_rdma one, which feeds no router worker channel.
+        const bool crosses_domains = std::any_of(sender.patterns.begin(), sender.patterns.end(), [&](const auto& p) {
+            return p.destination.has_value() &&
+                   p.destination->domain.value_or(sender.domain.value_or(0)) != sender.domain.value_or(0);
+        });
+        if (sender.patterns.size() <= 1 || crosses_domains) {
             new_senders.push_back(sender);
             continue;
         }

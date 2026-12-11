@@ -136,6 +136,8 @@ void HostRdmaDriver::start_services(tt_metal::distributed::MeshDevice& mesh_devi
         std::vector<uint32_t> request(POSTER_REQUEST_WORDS);
         std::memcpy(request.data(), &posting.request, sizeof(posting.request));
         args.insert(args.end(), request.begin(), request.end());
+        // exp 14: an Out flow's poster holds until release_posters(), once both domains have launched.
+        args.push_back(flow.role == XdRole::Out ? 0u : 1u);
         TT_FATAL(args.size() == POSTER_ARG_WORDS, "Poster args: {} words, expected {}", args.size(), POSTER_ARG_WORDS);
         cluster.write_core(
             args.data(),
@@ -171,8 +173,13 @@ host_rdma::WriteRequest HostRdmaDriver::example_request(const HostRdmaFlow& flow
 
 // exp 09: scheduled flows. The host posts its own flows on their schedule, following the beacon; Tensix posters post
 // theirs. Returns once every request of every flow has completed.
-void HostRdmaDriver::drive_scheduled() {
+bool HostRdmaDriver::drive_scheduled() {
     const tt::Cluster& cluster = tt_metal::MetalContext::instance().get_cluster();
+    // exp 14: Out flows are posted here (host poster) or by their Tensix poster, and land in the peer domain; In flows
+    // only have their receiver here. Completion across domains is the peer barrier, as in drive().
+    const bool cross_domain =
+        std::any_of(flows_.begin(), flows_.end(), [](const HostRdmaFlow& f) { return f.role != XdRole::Local; });
+    TT_FATAL(!cross_domain || peer_barrier_, "host_rdma: flows across domains need the peer barrier");
     struct HostPosts {
         std::vector<uint32_t> lap_due;
         std::vector<uint32_t> lap_seen;
@@ -190,7 +197,8 @@ void HostRdmaDriver::drive_scheduled() {
     // laps have started, so with a beacon nothing is posted before the model's first lap.
     std::map<ChipId, double> aiclk_mhz;
     for (const HostRdmaFlow& flow : flows_) {
-        if (flow.schedule->poster == RdmaPoster::Host && flow.beacon_addr == 0 && !aiclk_mhz.contains(flow.src_chip)) {
+        if (flow.role != XdRole::In && flow.schedule->poster == RdmaPoster::Host && flow.beacon_addr == 0 &&
+            !aiclk_mhz.contains(flow.src_chip)) {
             aiclk_mhz[flow.src_chip] = cluster.get_device_aiclk(flow.src_chip);
             TT_FATAL(aiclk_mhz[flow.src_chip] > 0, "host_rdma: chip {} reports no AICLK", flow.src_chip);
         }
@@ -211,7 +219,8 @@ void HostRdmaDriver::drive_scheduled() {
         uint32_t laps_sum = 0;
         for (size_t i = 0; i < flows_.size(); i++) {
             const HostRdmaFlow& flow = flows_[i];
-            if (flow.schedule->poster != RdmaPoster::Host || posts[i].next_lap >= flow.schedule->laps) {
+            if (flow.role == XdRole::In || flow.schedule->poster != RdmaPoster::Host ||
+                posts[i].next_lap >= flow.schedule->laps) {
                 continue;
             }
             posting = true;
@@ -252,12 +261,15 @@ void HostRdmaDriver::drive_scheduled() {
     for (bool waiting = true; waiting;) {
         waiting = false;
         for (HostRdmaFlow& flow : flows_) {
+            if (flow.role == XdRole::Out) {
+                continue;  // its receiver is in the peer domain: the peer barrier below
+            }
             const uint32_t completed =
                 read_word(cluster, flow.dst_chip, flow.receiver_core, flow.counter_addr) / flow.counter_increment;
             if (completed != flow.completed) {
                 flow.completed = completed;
                 last_progress = std::chrono::steady_clock::now();
-                if (flow.schedule->poster == RdmaPoster::Host) {
+                if (flow.role == XdRole::Local && flow.schedule->poster == RdmaPoster::Host) {
                     write_word(cluster, flow.src_chip, flow.stimulus_core, flow.rdptr_addr, completed);
                 }
             }
@@ -286,9 +298,21 @@ void HostRdmaDriver::drive_scheduled() {
         }
     }
 
+    if (cross_domain) {
+        log_info(tt::LogTest, "host_rdma: scheduled flows posted here and incoming flows landed; peer barrier");
+        peer_barrier_();
+        for (HostRdmaFlow& flow : flows_) {
+            if (flow.role == XdRole::Out) {
+                flow.completed = flow.num_requests;
+                if (flow.schedule->poster == RdmaPoster::Host) {
+                    write_word(cluster, flow.src_chip, flow.stimulus_core, flow.rdptr_addr, flow.num_requests);
+                }
+            }
+        }
+    }
     for (size_t i = 0; i < flows_.size(); i++) {
         const HostRdmaFlow& flow = flows_[i];
-        if (flow.schedule->poster != RdmaPoster::Host) {
+        if (flow.role == XdRole::In || flow.schedule->poster != RdmaPoster::Host) {
             continue;
         }
         const auto join = [](const auto& v) {
@@ -314,6 +338,21 @@ void HostRdmaDriver::drive_scheduled() {
         entry.service->drain();
     }
     stop_services();
+    return cross_domain;
+}
+
+void HostRdmaDriver::release_posters() {
+    const tt::Cluster& cluster = tt_metal::MetalContext::instance().get_cluster();
+    for (const HostRdmaFlow& flow : flows_) {
+        if (flow.role == XdRole::Out && flow.schedule.has_value() && flow.schedule->poster == RdmaPoster::Tensix) {
+            write_word(
+                cluster,
+                flow.src_chip,
+                flow.stimulus_core,
+                flow.poster_args_addr + POSTER_START_GATE_INDEX * sizeof(uint32_t),
+                1);
+        }
+    }
 }
 
 uint32_t HostRdmaDriver::create_in_program_service(
@@ -357,11 +396,7 @@ bool HostRdmaDriver::drive() {
         TT_FATAL(
             std::all_of(flows_.begin(), flows_.end(), scheduled),
             "host_rdma: a test's flows are either all scheduled (benchmark) or all paced on the receiver's checks");
-        TT_FATAL(
-            std::all_of(flows_.begin(), flows_.end(), [](const HostRdmaFlow& f) { return f.role == XdRole::Local; }),
-            "host_rdma: scheduled flows across domains are not built yet (exp 14 milestone 3)");
-        drive_scheduled();
-        return false;
+        return drive_scheduled();
     }
     const bool cross_domain =
         std::any_of(flows_.begin(), flows_.end(), [](const HostRdmaFlow& f) { return f.role != XdRole::Local; });

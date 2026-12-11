@@ -170,9 +170,14 @@ public:
     void start_host_traffic_services();
     // exp 09: services on a Tensix core run in the test's own program; set them up before the programs are built.
     void prepare_in_program_host_rdma_services();
-    // exp 14: in a two-domain run every process passes the peer barrier once per test, in the driver when it has flows
-    // across domains, else here.
+    // exp 14: in a two-domain run every process passes two peer barriers per test: a start barrier here (both domains
+    // have launched, so every receiver runs before an Out flow's poster is released) and an end barrier, in the driver
+    // when it has flows across domains, else here.
     void drive_host_traffic() {
+        if (inter_domain_) {
+            inter_domain_->barrier();
+            host_rdma_driver_.release_posters();
+        }
         const bool passed_barrier = host_rdma_driver_.drive();
         if (inter_domain_ && !passed_barrier) {
             inter_domain_->barrier();

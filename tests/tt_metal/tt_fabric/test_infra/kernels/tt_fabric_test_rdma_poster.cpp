@@ -117,6 +117,14 @@ void kernel_main() {
         noc_async_write_barrier();
         noc_inline_dw_write(produced_noc, produced);
     };
+    // exp 14: a flow into another domain waits until the host has seen both domains launched (start gate), so the
+    // receiver in the other domain is running before the first burst.
+    {
+        const auto* gate = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(local_args_address) + POSTER_START_GATE_INDEX;
+        while (*gate == 0) {
+            invalidate_l1_cache();
+        }
+    }
     // Lap grid origin: lap 0's start (with a beacon, when it first shows lap 0 started; the read adds well under 1 us).
     uint32_t grid_origin = get_timestamp_32b();
     for (uint32_t lap = 0; lap < laps; lap++) {

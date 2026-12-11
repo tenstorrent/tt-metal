@@ -121,6 +121,8 @@ private:
     uint32_t host_channel_on(chan_id_t eth_chan);
     // On the exit chip, the link's own router; elsewhere the router toward the exit chip on the link's plane.
     uint32_t channel_out_by(const internal::InterDomainPort& exit);
+    // The router a write out by `exit` leaves this chip by (see channel_out_by).
+    chan_id_t router_out_by(const internal::InterDomainPort& exit) const;
     uint32_t channel_addr(uint32_t entry) const;
     uint32_t read_word(uint32_t addr) const;
     void publish_word(uint32_t addr, uint32_t value);

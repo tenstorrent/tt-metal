@@ -223,7 +223,8 @@ void InterDomainSession::connect(tt::tt_metal::distributed::MeshDevice& mesh, co
     for (const auto& c : chosen) {
         log_info(
             tt::LogTest,
-            "inter-domain: domain {} connects cable d0 chip {} plane {}: {} chan {} -> domain {} asic {} chan {}",
+            "inter-domain: domain {} connects cable d0 chip {} plane {}: {} chan {} -> domain {} asic {} chan {} (peer "
+            "VC2 receiver: {} slots at 0x{:x}, max packet {} B, credit slot {}, flows/domain {})",
             domain_,
             c.d0_chip,
             c.d0_plane,
@@ -231,7 +232,12 @@ void InterDomainSession::connect(tt::tt_metal::distributed::MeshDevice& mesh, co
             c.mine.chan,
             peer_domain_,
             c.peer.asic,
-            c.peer.chan);
+            c.peer.chan,
+            c.peer.md.vc2_receiver_channel_slots,
+            c.peer.md.vc2_receiver_channel_addr,
+            c.peer.md.max_packet_size_bytes,
+            c.peer.md.assigned_domain_credit_slot,
+            c.peer.md.flows_per_domain);
         tt::tt_fabric::internal::connect_inter_domain(c.port, domain_, c.peer.md);
     }
     barrier();
