@@ -92,6 +92,8 @@ inline tt::tt_metal::KernelDescriptor::Defines gdn_prep_defines(GdnTinv tinv, bo
     if (tinv == GdnTinv::SFPU_FP32) {
         defines.emplace_back("GDN_TINV_SFPU", "1");
     }
+    // chunk_gdn_prep sits near the kernel config buffer limit: main's code size (llk_kernel_flags.h).
+    defines.emplace_back("LLK_SIZE_MODE", "1");
     return defines;
 }
 
