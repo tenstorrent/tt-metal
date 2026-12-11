@@ -20,7 +20,9 @@ set -uo pipefail
 # --------------------------------------------------------------------------------------------------------------
 hosts=""
 group=""
-docker_args=()
+image=""
+interface=""
+build_dir=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --hosts|--group|--image|--mpi-interface|--image-build-dir)
@@ -28,18 +30,99 @@ while [ $# -gt 0 ]; do
       case $1 in
         --hosts) hosts=$2 ;;
         --group) group=$2 ;;
-        *) docker_args+=("$1" "$2") ;;
+        --image) image=$2 ;;
+        --mpi-interface) interface=$2 ;;
+        --image-build-dir) build_dir=$2 ;;
       esac
       shift 2 ;;
-    -h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
+    -h|--help) sed -n '2,/^set /{ /^#/p; }' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
     *) echo "unknown argument: $1 (try --help)"; exit 2;;
   esac
 done
 
+# Per-rank mpi-docker cases exercise a launcher outside the rank PID namespaces.
+# For the SC4 teardown suite on two Docker SSH hosts, use the ordinary --hosts path below.
 if [[ $group == teardown-sanity-docker ]]; then
-  exec bash "$(dirname "${BASH_SOURCE[0]}")/run_teardown_docker_tests.sh" --hosts "${hosts:-localhost}" "${docker_args[@]}"
+    set -e
+    build_dir=${build_dir:-./build}
+    case "${hosts:-localhost}" in
+        localhost|127.0.0.1|"$(hostname)"|"$(hostname -f)") ;;
+        *) echo "The Docker tests use one local host. Omit --hosts or use localhost." >&2; exit 2 ;;
+    esac
+    # mpi-docker interpolates these arguments into the remote shell command.
+    [[ $image =~ ^[a-zA-Z0-9][a-zA-Z0-9@:/_.-]*$ && $interface =~ ^[a-zA-Z0-9][a-zA-Z0-9_.:-]*$ &&
+       $build_dir =~ ^[a-zA-Z0-9_./-]+$ && $build_dir != -* ]] || {
+        echo "Use --image IMAGE --mpi-interface IFACE [--image-build-dir DIR]." >&2; exit 2;
+    }
+
+    root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
+    work=$(mktemp -d)
+    label="tt.mpi-teardown=${work##*/}"
+    # Every container belongs to this invocation. Reap only this label on failure or interruption.
+    cleanup() {
+        local ids
+        ids=$(docker ps -aq --filter "label=$label") || return 1
+        if [[ -n $ids ]]; then docker rm -f $ids >/dev/null; fi
+        rm -rf -- "$work"
+    }
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    wrapper="$build_dir/tools/scaleout/tt-run-rank"
+    probe="$build_dir/test/tt_metal/distributed/teardown_mpi_probe"
+    mpi_docker=("$root/tools/scaleout/exabox/mpi-docker" --image "$image" --empty-entrypoint
+                --mpi-interface "$interface" --docker-arg "--label=$label")
+
+    run_case() {
+        local name=$1 ranks=$2 expected=$3 rc=0
+        shift 3
+        echo "Running $name with $ranks containers"
+        timeout -k 5 90 "${mpi_docker[@]}" --host "localhost:$ranks" --oversubscribe --bind-to none \
+            --mca mpi_ft_enable 1 --mca pml ob1 --mca btl self,tcp -np "$ranks" \
+            /usr/bin/env "$@" >"$work/log" 2>&1 || rc=$?
+        cat "$work/log"
+        [[ $rc -eq $expected ]] || { echo "$name exited $rc, expected $expected" >&2; return 1; }
+        if grep -Eq 'forced \(SIGKILL\)|cannot connect to the PMIx server' "$work/log"; then
+            echo "$name failed to shut down through PMIx" >&2; return 1
+        fi
+    }
+
+    expect() {
+        grep -Eq "$1" "$work/log" || { echo "Missing test result: $1" >&2; return 1; }
+    }
+
+    rank_mark() { expect "\\[probe r=$1 pid=[0-9]+ t=[0-9.]+\\] $2"; }
+
+    run_case docker_tcp 2 0 PROBE_SCENARIO=clean "$wrapper" -- "$probe"
+    for rank in 0 1; do
+        rank_mark "$rank" "barrier_rc=MPI_SUCCESS"
+        rank_mark "$rank" 'pid_namespace=pid:\[[0-9]+\]'
+    done
+    namespaces=$(grep -Eo 'pid_namespace=pid:\[[0-9]+\]' "$work/log" | sort -u | wc -l)
+    (( namespaces == 2 )) || { echo "The ranks shared a PID namespace" >&2; exit 1; }
+
+    run_case docker_peer_notification 2 3 PROBE_SCENARIO=job PROBE_ENDING=exit3 \
+        PROBE_SURVIVOR_ACTION=handle_peer_exit "$wrapper" -- "$probe"
+    rank_mark 0 "event: exit 1 3 0 "
+    rank_mark 0 "work_done"
+    if grep -q '"code":503,' "$work/log"; then echo "Unexpected job-wide STOP" >&2; exit 1; fi
+
+    run_case docker_unhandled_notification 2 3 PROBE_SCENARIO=job PROBE_ENDING=exit3 "$wrapper" -- "$probe"
+    expect '"code":503,.*"rank":0[,}]'
+    rank_mark 0 "caught signal 15; exiting gracefully"
+
+    # Docker removes each --rm container asynchronously, even after mpirun has returned.
+    for ((i=0; i<50; ++i)); do
+        ids=$(docker ps -aq --filter "label=$label")
+        [[ -n $ids ]] || break
+        sleep 0.1
+    done
+    [[ -z $ids ]] || { echo "Containers left after MPI exited: $ids" >&2; exit 1; }
+    echo "Single-host MPI Docker teardown tests passed."
+    exit 0
 fi
-[[ -z $group && ${#docker_args[@]} -eq 0 ]] || { echo "Unsupported group or options (try --help)" >&2; exit 2; }
+[[ -z $group && -z $image && -z $interface && -z $build_dir ]] || { echo "Unsupported group or options (try --help)" >&2; exit 2; }
 
 host_names() { tr ',' ' ' <<<"$hosts"; }  # "h1,h2" -> "h1 h2"
 num_hosts=$(host_names | wc -w)
@@ -130,7 +213,7 @@ ttrun_cmd+=(--stop-grace 30)
 # One rank per host. tt-run starts one app context per rank, so -np or --map-by node in --mpi-args would multiply
 # the ranks or pile them on the first host; a rankfile places rank r on host r. It sits under the working directory
 # with a plain relative name, which is how tt-run hands it to PRRTE (--map-by rankfile:file=<path>; a ../ path is
-# rejected). -x forwards the fault settings to the ranks on the remote hosts.
+# rejected). Pass the fault settings with each workload so remote ranks receive them in every MPI app context.
 binding="$(mktemp --suffix=.yaml)"
 { echo "rank_bindings:"
   for r in $(seq 0 $((num_hosts - 1))); do printf '  - rank: %d\n    mesh_id: 0\n' "$r"; done
@@ -160,8 +243,8 @@ ttrun_job() {
   local run=("${bound[@]}")
   [ -n "${exec_ttrun:-}" ] && run=(exec "${run[@]}")
   "${run[@]}" "${ttrun_cmd[@]}" "${ttrun_opts[@]}" --rank-binding "$binding" \
-    --mpi-args "--rankfile $rankfile --oversubscribe --bind-to none --tag-output -x PROBE_SCENARIO -x PROBE_VICTIM -x PROBE_NP $*" \
-    "$probe"
+    --mpi-args "--rankfile $rankfile --oversubscribe --bind-to none --tag-output $*" \
+    /usr/bin/env "PROBE_SCENARIO=$PROBE_SCENARIO" "PROBE_VICTIM=$victim_rank" "PROBE_NP=$num_hosts" "$probe"
 }
 
 # --------------------------------------------------------------------------------------------------------------
@@ -263,18 +346,18 @@ echo "=== hosts: $hosts  (one rank per host, victim = rank $victim_rank on $last
 # --------------------------------------------------------------------------------------------------------------
 
 echo "--- 1. a clean job across hosts: it should just finish, exit 0, nothing left (baseline)"
-PROBE_SCENARIO=clean PROBE_VICTIM="$victim_rank" PROBE_NP="$num_hosts" ttrun_job
+PROBE_SCENARIO=clean ttrun_job
 expect clean "multihost_clean" $?
 
 echo "--- 2. a rank dies on the remote host (P20): its tt-run-rank wrapper stops the job, tt-run returns the rank's"
 echo "       137, nothing left on any host"
-PROBE_SCENARIO=victim_sigkill PROBE_VICTIM="$victim_rank" PROBE_NP="$num_hosts" ttrun_job
+PROBE_SCENARIO=victim_sigkill ttrun_job
 expect torn_down "multihost_remote_rank_death" $? 137
 
 echo "--- 3. a rank hangs on the remote host (P22): at the --timeout tt-run stops the job (SIGTERM to every rank),"
 echo "       241, nothing left"
 ttrun_opts=(--job-timeout 30)
-PROBE_SCENARIO=victim_hang PROBE_VICTIM="$victim_rank" PROBE_NP="$num_hosts" ttrun_job
+PROBE_SCENARIO=victim_hang ttrun_job
 rc=$?
 ttrun_opts=()
 expect torn_down "multihost_remote_hang_timeout" $rc 241
@@ -289,7 +372,7 @@ echo "       with 124, and expect rejects that as the failure."
   done
   kill_this_jobs_prted "$last_host" ) &
 inject_pid=$!
-PROBE_SCENARIO=victim_hang PROBE_VICTIM="$victim_rank" PROBE_NP="$num_hosts" ttrun_job
+PROBE_SCENARIO=victim_hang ttrun_job
 rc=$?
 # The injector's own exit status decides whether the fault happened: a job that failed for another reason, with no
 # daemon killed, must not pass as a daemon-death teardown.
@@ -307,7 +390,7 @@ echo "       all $num_hosts ranks (so a remote rank got it too) and nothing left
 sig_log="$(mktemp)"
 bound=()
 # exec in the background subshell, so $! is tt-run's own pid (a backgrounded function would be a subshell's)
-( export PROBE_SCENARIO=all_hang PROBE_VICTIM="$victim_rank" PROBE_NP="$num_hosts"; exec_ttrun=1 ttrun_job ) >"$sig_log" 2>&1 &
+( export PROBE_SCENARIO=all_hang; exec_ttrun=1 ttrun_job ) >"$sig_log" 2>&1 &
 ttrun_pid=$!
 # every rank has installed its SIGTERM handler first: all_hang prints its first heartbeat right after (the processes
 # alone exist before that, and a SIGTERM then kills a rank on the default action)
@@ -344,7 +427,7 @@ p1_log="$(mktemp)"
 if [ ! -x "$tt_run_rank" ] || [ ! -x "$tt_run_guard" ]; then
   echo "::error::  FAIL  multihost_phase1_interrupt  (tt-run-rank and tt-run-guard are required)"; failures=$((failures + 1))
 else
-  grb="$(mktemp)"; printf '#!/bin/sh\nexec %s\n' "$probe" >"$grb"
+  grb="$(mktemp)"; printf '#!/bin/sh\nexec env PROBE_SCENARIO=all_hang PROBE_VICTIM=%d PROBE_NP=%d "%s"\n' "$victim_rank" "$num_hosts" "$probe" >"$grb"
   # tt-run looks generate_rank_bindings up on the launch host (CI's runner is not one of the hosts), the ranks on theirs
   mkdir -p "$tree/build/tools/scaleout" && ln -sfn "$repo/tt_metal" "$tree/tt_metal" && ln -sfn "$repo/tests" "$tree/tests" \
     && cp -f "$grb" "$tree/build/tools/scaleout/generate_rank_bindings" && chmod +x "$tree/build/tools/scaleout/generate_rank_bindings" \
@@ -357,10 +440,10 @@ else
       || { echo "::error::could not stage the Phase 1 tree on $host"; exit 1; }
   done
   rm -f "$grb"
-  ( cd "$tree" && export TT_METAL_HOME="$tree" PROBE_SCENARIO=all_hang PROBE_VICTIM="$victim_rank" PROBE_NP="$num_hosts"
+  ( cd "$tree" && export TT_METAL_HOME="$tree"
     exec "${ttrun_cmd[@]}" --mesh-graph-descriptor "$repo/tt_metal/fabric/mesh_graph_descriptors/dual_galaxy_mesh_graph_descriptor.textproto" \
       --hosts "$hosts" --force-rediscovery \
-      --mpi-args "--oversubscribe --bind-to none --tag-output -x PROBE_SCENARIO -x PROBE_VICTIM -x PROBE_NP" /bin/true ) >"$p1_log" 2>&1 &
+      --mpi-args "--oversubscribe --bind-to none --tag-output" /bin/true ) >"$p1_log" 2>&1 &
   p1_pid=$!
   for _ in $(seq 1 90); do
     [ "$(grep "all_hang heartbeat" "$p1_log" 2>/dev/null | grep -o "probe r=[0-9]*" | sort -u | wc -l)" -ge "$num_hosts" ] && break
