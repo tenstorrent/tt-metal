@@ -50,6 +50,10 @@ rm -f "$OUT/triage.log"  # an earlier run's would read as this run's hang
 BIN=$TT_METAL_HOME/build/test/tt_metal/tt_fabric/fabric_unit_tests
 TIMEOUT=${TIMEOUT:-600}
 TEST=${TEST:-Sanity}
+# AllAtOnce reads each router's packet count, which routers keep only when built with bandwidth telemetry
+if [[ -z ${TT_METAL_FABRIC_TELEMETRY:-} && ( $TEST == *AllAtOnce* || $TEST == *'*'* ) ]]; then
+    export TT_METAL_FABRIC_TELEMETRY="chips=all;eth=all;erisc=all;stats=BANDWIDTH"
+fi
 
 export TT_METAL_FABRIC_GRAPH_BUILDER=1
 export TT_METAL_FABRIC_INTER_DOMAIN=${INTER_DOMAIN:-1}

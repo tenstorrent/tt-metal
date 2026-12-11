@@ -21,7 +21,6 @@
 #include <ranges>
 #include <set>
 #include <string>
-#include <string_view>
 #include <thread>
 #include <tuple>
 #include <type_traits>
@@ -458,8 +457,6 @@ protected:
     bool active_ = false;
     bool saved_graph_builder_ = false;
     bool saved_inter_domain_ = false;
-    bool saved_telemetry_ = false;
-    tt::llrt::FabricTelemetrySettings saved_telemetry_settings_;
 
     LocalChipMap chips_;
     CableMap cables_;
@@ -495,15 +492,9 @@ protected:
         auto& rto = MetalContext::instance().rtoptions();
         saved_graph_builder_ = rto.get_fabric_graph_builder();
         saved_inter_domain_ = rto.get_fabric_inter_domain();
-        saved_telemetry_ = rto.get_enable_fabric_telemetry();
-        saved_telemetry_settings_ = rto.get_fabric_telemetry_settings();
         active_ = true;
         rto.set_fabric_graph_builder(true);
         rto.set_fabric_inter_domain(true);
-        const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-        if (info != nullptr && std::string_view(info->name()) == "AllAtOnce") {
-            rto.set_enable_all_telemetry();
-        }
 
         // TT_INTER_DOMAIN_FABRIC: FABRIC_2D by default, or a torus
         const char* fabric_env = std::getenv("TT_INTER_DOMAIN_FABRIC");
@@ -535,8 +526,6 @@ protected:
         auto& rto = MetalContext::instance().rtoptions();
         rto.set_fabric_graph_builder(saved_graph_builder_);
         rto.set_fabric_inter_domain(saved_inter_domain_);
-        rto.set_enable_fabric_telemetry(saved_telemetry_);
-        rto.set_fabric_telemetry_settings(saved_telemetry_settings_);
         active_ = false;
     }
 
@@ -545,7 +534,14 @@ protected:
         ASSERT_NO_FATAL_FAILURE(exchange_domain_ports());
         ASSERT_NO_FATAL_FAILURE(exchange_metadata_host_rx());
         if (mode == Mode::Routes) {
-            ASSERT_TRUE(MetalContext::instance().rtoptions().get_enable_fabric_telemetry());
+            // the routers count packets only when built with telemetry on, which TT_METAL_FABRIC_TELEMETRY sets
+            const auto& rto = MetalContext::instance().rtoptions();
+            ASSERT_TRUE(
+                rto.get_enable_fabric_telemetry() && rto.get_fabric_telemetry_settings().enabled &&
+                rto.get_fabric_telemetry_settings().stats_mask != 0)
+                << "AllAtOnce reads router bandwidth telemetry: set TT_METAL_FABRIC_TELEMETRY, e.g. "
+                   "\"chips=all;eth=all;erisc=all;stats=BANDWIDTH\" (run_inter_domain_sanity.sh does when TEST "
+                   "can select AllAtOnce)";
         }
 
         const CableFlowSnapshot idle = snapshot_idle_cables();

@@ -72,7 +72,7 @@ knobs below is set.
 | `TT_INTER_DOMAIN_AS_FOUND` | unset | `RelayingPlanes` with `1`: the topology's own mismatches, no knob. |
 | `TT_INTER_DOMAIN_EXPECT_Z_AUX` | unset | `RelayingPlanes` with `1`: a Z aux link must relay a stream. |
 | `TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH` | unset | Set (any value): VC1 pass-through on any graph. |
-| `TT_METAL_FABRIC_TELEMETRY` | unset | `RelayingPlanes` probes need `chips=all;eth=all;erisc=all;stats=BANDWIDTH`; the full set overflows the router binary. |
+| `TT_METAL_FABRIC_TELEMETRY` | `chips=all;eth=all;erisc=all;stats=BANDWIDTH` when `TEST` can select `AllAtOnce`, else unset | `AllAtOnce` and the `RelayingPlanes` probes read router bandwidth telemetry; the full set overflows the router binary. |
 
 Without `TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH`, the fabric builder selects VC1 pass-through only when an MGD's
 meshes are more than one inter-mesh hop apart (the quad descriptors). With pass-through, `Sanity` and `AllPairs` send

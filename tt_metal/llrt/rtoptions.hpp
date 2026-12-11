@@ -1049,9 +1049,6 @@ public:
         fabric_telemetry_settings.enabled = true;
     }
     const FabricTelemetrySettings& get_fabric_telemetry_settings() const { return fabric_telemetry_settings; }
-    void set_fabric_telemetry_settings(const FabricTelemetrySettings& settings) {
-        fabric_telemetry_settings = settings;
-    }
 
     // If true, enables code profiling for receiver channel forward operations
     bool get_enable_fabric_code_profiling_rx_ch_fwd() const { return fabric_profiling_settings.enable_rx_ch_fwd; }
