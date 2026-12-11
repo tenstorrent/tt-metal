@@ -28,7 +28,9 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[3]
 CONFIG = ROOT / ".github/cachew-checkout.json"
-HELPER_URL = "https://raw.githubusercontent.com/tenstorrent/tt-github-actions/{sha}/.github/actions/cachew-checkout/migrate.py"
+HELPER_URL = (
+    "https://raw.githubusercontent.com/tenstorrent/tt-github-actions/{sha}/.github/actions/cachew-checkout/migrate.py"
+)
 
 
 def main():
