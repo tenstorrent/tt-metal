@@ -6,6 +6,7 @@
 #include <cstdint>
 #include "llk_unpack_matmul.h"
 #include "llk_unpack_common_api.h"
+#include "llk_matmul_operand_api.h"
 #include "api/dataflow/dataflow_buffer.h"
 
 /*************************************************************************
@@ -53,12 +54,10 @@ __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
         ckernel::validate_matmul_tensor_shapes_(src_b_shape, src_a_shape),
         "unsupported SrcB/input0 and SrcA/input1 TensorShape pair for matmul");
 
-    // MxFp4 operands feeding matmul are ALWAYS unpacked as the 2x-packed src-register format
-    // (MxFp4_2x_B) on base Quasar. 2x dataformats are currently unsupported with transpose.
+    // Base Quasar unpacks an MxFp4 operand as the 2x-packed src-register format (MxFp4_2x_B), and 2x dataformats
+    // are currently unsupported with transpose.
     LLK_ASSERT(
-        !TRANSPOSE_EN || !ckernel::trisc::HAS_MXFP4_2X_SRC_FORMAT ||
-            static_cast<DataFormat>(get_operand_src_format(operandB_id)) != DataFormat::MxFp4,
-        "matmul SrcA transpose is not supported for 2x-format inputs");
+        !TRANSPOSE_EN || !matmul_operand_is_2x(operandB_id), "matmul SrcA transpose is not supported for 2x-format inputs");
 
     llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP1>(operandA_id);
     constexpr std::uint8_t bfd_a = ckernel::trisc::BFD_ID_UNP1;
@@ -67,20 +66,17 @@ __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
 
     _llk_unpack_matmul_init_<TRANSPOSE_EN>(bfd_a, bfd_b, ct_dim, rt_dim, kt_dim, src_b_shape, src_a_shape);
 
-    // MxFp4 operands feeding matmul are ALWAYS unpacked as the 2x-packed src-register format
-    // (MxFp4_2x_B) on base Quasar. The generated unpack_dst_format[] table keeps the op-agnostic MX
-    // default (Float16_b, needed by non-matmul MxFp4 ops), so override only the unpacker gasket
-    // OUT_DATA_FORMAT here. Safe: this runs at init with the unpacker idle (before the first
-    // UNPACR), OUT_DATA_FORMAT is a shadow register, and the buffer descriptor (keyed on the MxFp4
+    // On base Quasar an MxFp4 operand feeding matmul is unpacked as the 2x-packed src-register format (MxFp4_2x_B).
+    // The generated unpack_dst_format[] table keeps the op-agnostic MX default (Float16_b, needed by non-matmul MxFp4
+    // ops), so override only the unpacker gasket OUT_DATA_FORMAT here. Safe: this runs at init with the unpacker idle
+    // (before the first UNPACR), OUT_DATA_FORMAT is a shadow register, and the buffer descriptor (keyed on the MxFp4
     // L1 format + tile geometry) is unchanged. EN_32BIT_DEST does not affect the MxFp4->MxFp4_2x_B reconfig validity,
-    // so pass false. The 4-row variant has no MxFp4_2x formats and keeps the table format.
-    if (ckernel::trisc::HAS_MXFP4_2X_SRC_FORMAT &&
-        static_cast<DataFormat>(get_operand_src_format(operandB_id)) == DataFormat::MxFp4) {
+    // so pass false. The 4-row variant has no MxFp4_2x formats and keeps the table format (matmul_operand_is_2x).
+    if (matmul_operand_is_2x(operandB_id)) {
         _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_A, false>(
             get_operand_src_format(operandB_id), static_cast<std::uint32_t>(DataFormat::MxFp4_2x_B));
     }
-    if (ckernel::trisc::HAS_MXFP4_2X_SRC_FORMAT &&
-        static_cast<DataFormat>(get_operand_src_format(operandA_id)) == DataFormat::MxFp4) {
+    if (matmul_operand_is_2x(operandA_id)) {
         _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_B, false>(
             get_operand_src_format(operandA_id), static_cast<std::uint32_t>(DataFormat::MxFp4_2x_B));
     }
@@ -103,20 +99,15 @@ __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
  * Same UNP mapping as init: In0(operandA)->SrcB->UNP_B, In1(operandB)->SrcA->UNP_A.
  */
 inline void llk_unpack_AB_matmul_uninit(const std::uint32_t operandA, const std::uint32_t operandB) {
-    if constexpr (ckernel::trisc::HAS_MXFP4_2X_SRC_FORMAT) {
-        const std::uint32_t operandA_id = get_operand_id(operandA);
-        const std::uint32_t operandB_id = get_operand_id(operandB);
-        if (static_cast<DataFormat>(get_operand_src_format(operandB_id)) == DataFormat::MxFp4) {
-            _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_A, false>(
-                get_operand_src_format(operandB_id), unpack_dst_format[operandB_id]);
-        }
-        if (static_cast<DataFormat>(get_operand_src_format(operandA_id)) == DataFormat::MxFp4) {
-            _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_B, false>(
-                get_operand_src_format(operandA_id), unpack_dst_format[operandA_id]);
-        }
-    } else {
-        (void)operandA;
-        (void)operandB;
+    const std::uint32_t operandA_id = get_operand_id(operandA);
+    const std::uint32_t operandB_id = get_operand_id(operandB);
+    if (matmul_operand_is_2x(operandB_id)) {
+        _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_A, false>(
+            get_operand_src_format(operandB_id), unpack_dst_format[operandB_id]);
+    }
+    if (matmul_operand_is_2x(operandA_id)) {
+        _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_B, false>(
+            get_operand_src_format(operandA_id), unpack_dst_format[operandA_id]);
     }
 }
 
