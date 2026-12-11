@@ -31,9 +31,10 @@ struct TensorRegionWrite {
 
 // Copies each write's pages, as they are, into one device's part of an interleaved mesh tensor, at byte_offset. Offset
 // and size must be whole pages (one row of a ROW_MAJOR tensor); an empty write, or a write to another host's device,
-// is skipped. The data is copied into the command queue before this returns, so the host buffers can be released
-// right after. It never waits for queued device work, unless one device's writes do not fit in its command queue's
-// free space: then it waits until the device frees enough of it.
+// is skipped. The host buffers can be released when this returns. Fast dispatch copies the data into the command queue
+// and never waits for queued device work, unless one device's writes do not fit in its command queue's free space:
+// then it waits until the device frees enough of it. Slow dispatch waits for the device to go idle and writes the data
+// directly.
 void write_tensor_regions(
     ttnn::Tensor& device_tensor,
     const std::vector<TensorRegionWrite>& writes,
