@@ -14,22 +14,23 @@ import torch
 import ttnn
 
 
-def _inputs(device, row_counts, width, batch, dtype):
+def _inputs(device, row_counts, width, batch, dtype, memory_configs=None):
     torch_dtype = torch.float32 if dtype == ttnn.float32 else torch.bfloat16
     torch.manual_seed(sum(row_counts) + width)
     torch_inputs = [torch.randn(*batch, rows, width, dtype=torch.float32).to(torch_dtype) for rows in row_counts]
+    memory_configs = memory_configs or [ttnn.DRAM_MEMORY_CONFIG] * len(row_counts)
     inputs = [
-        ttnn.from_torch(t, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        for t in torch_inputs
+        ttnn.from_torch(t, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config)
+        for t, memory_config in zip(torch_inputs, memory_configs)
     ]
     return torch_inputs, inputs
 
 
-def _run(device, row_counts, width, batch, dtype, runtime_shapes=True, row_shift=None):
+def _run(device, row_counts, width, batch, dtype, runtime_shapes=True, row_shift=None, memory_configs=None):
     # With row_shift set, the program cache shows which path ran for rows that
     # aren't whole tiles: the row-shift factory is one program, the untilize,
     # row-major concat and retilize path several.
-    torch_inputs, inputs = _inputs(device, row_counts, width, batch, dtype)
+    torch_inputs, inputs = _inputs(device, row_counts, width, batch, dtype, memory_configs)
     if row_shift is not None:
         device.enable_program_cache()
         device.clear_program_cache()
@@ -133,3 +134,23 @@ def test_concat_row_shift_extra_width_padding(device, row_counts):
     # untilizes, concatenates and retilizes.
     assert device.num_program_cache_entries() > 1, "the extra-width inputs took the row-shift program"
     assert torch.equal(ttnn.to_torch(output), torch.cat(torch_inputs, dim=-2)), f"rows {row_counts}"
+
+
+@pytest.mark.parametrize("batch", [[], [2, 1, 3]], ids=["rank2", "rank5"])
+def test_concat_row_shift_rank(device, batch):
+    _run(device, [45, 19], 64, batch, ttnn.bfloat16, row_shift=True)
+
+
+@pytest.mark.parametrize(
+    "memory_configs",
+    [[ttnn.L1_MEMORY_CONFIG] * 2, [ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG]],
+    ids=["l1", "dram_l1"],
+)
+def test_concat_row_shift_l1_inputs(device, memory_configs):
+    _run(device, [45, 19], 64, [1], ttnn.bfloat16, row_shift=True, memory_configs=memory_configs)
+
+
+def test_concat_row_shift_17_inputs_fall_back(device):
+    # The row-shift program takes at most 16 inputs; 17 take the per-shape path
+    # and stay exact.
+    _run(device, [3 + i for i in range(17)], 64, [1], ttnn.bfloat16, row_shift=False)
