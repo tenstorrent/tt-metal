@@ -28,7 +28,7 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/reg_api.h"
 #include "api/compute/tile_move_copy.h"
-#include "ttml/metal/ops/grouped_dynamic_conv/device/grouped_dynamic_conv_layout.hpp"
+#include "tt-train/sources/ttml/metal/ops/grouped_dynamic_conv/device/grouped_dynamic_conv_layout.hpp"
 
 constexpr uint32_t cb_const = tt::CBIndex::c_0;
 constexpr uint32_t cb_input = tt::CBIndex::c_1;
