@@ -5,7 +5,7 @@ import pytest
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.constraints import get_valid_dest_accumulation_modes
 from helpers.data_format_inference import infer_data_formats, unpacks_to_dest
-from helpers.format_config import DataFormat
+from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
     TILE_DIMENSIONS,
     UntilizeGolden,
@@ -216,3 +216,23 @@ def test_pack_untilize(
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format
     ), "Assert against golden failed"
+
+
+# Each case fails on main (#59140): an Fp8_e4m3 output in odd blocks of a wider row.
+@pytest.mark.parametrize(
+    "in_fmt, dest_acc, input_dimensions",
+    [
+        (DataFormat.Float16_b, DestAccumulation.No, [64, 192]),
+        (DataFormat.Float16_b, DestAccumulation.Yes, [32, 288]),
+        (DataFormat.Fp8_e4m3, DestAccumulation.Yes, [32, 288]),
+    ],
+)
+def test_pack_untilize_odd_block(in_fmt, dest_acc, input_dimensions):
+    test_pack_untilize(
+        InputOutputFormat(in_fmt, DataFormat.Fp8_e4m3),
+        dest_acc,
+        input_dimensions,
+        DestSync.Half,
+        0,
+        block_ct_dim=3,
+    )

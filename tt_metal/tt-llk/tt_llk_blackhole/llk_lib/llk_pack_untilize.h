@@ -39,6 +39,7 @@ inline void _llk_pack_untilize_configure_addrmod_()
     // explicit INCADCXY end_op into the PACR itself.
     addr_mod_pack_t {
         .y_src = {.incr = 1, .clr = 0},
+        .z_dst = {.incr = 0, .clr = 1},
     }
         .set(ADDR_MOD_1);
 }
@@ -62,7 +63,7 @@ dense is used with num_faces == 2 and even block_ct_dim, where two 16x32 (or sma
  * @note @ref _llk_pack_untilize_configure_addrmod_ must have programmed the ADDR_MOD slots.
  */
 template <std::uint32_t block_ct_dim, bool narrow_row = false, bool dense = false>
-inline void _llk_pack_untilize_mop_config_(const std::uint32_t face_r_dim = FACE_R_DIM, const std::uint32_t num_faces = 4)
+inline void _llk_pack_untilize_mop_config_(const std::uint32_t face_r_dim = FACE_R_DIM, const std::uint32_t num_faces = 4, const bool first_tile_stream = false)
 {
     static_assert(!dense || (block_ct_dim % 2 == 0), "block_ct_dim must be even when dense");
     static_assert(!dense || (!narrow_row), "narrow_row must be false when dense");
@@ -95,7 +96,7 @@ inline void _llk_pack_untilize_mop_config_(const std::uint32_t face_r_dim = FACE
     */
     ckernel::ckernel_template tmp(
         MOP_OUTER_LOOP,
-        MOP_INNER_LOOP,
+        first_tile_stream ? MOP_INNER_LOOP - 1 : MOP_INNER_LOOP,
         TT_OP_INCADCZW(p_setadc::PAC, 0, 0, 1, 0), // w cnt points to the next tile
         TT_OP_PACR(
             p_pacr::CFG_CTXT_0,
@@ -120,13 +121,15 @@ inline void _llk_pack_untilize_mop_config_(const std::uint32_t face_r_dim = FACE
     ADDRCRZW with increment 0 resets W to the stored W_Cr value at the start of each outer loop
     iteration (row), without needing tile_dst_offset baked into this MOP template.
     */
-    tmp.set_start_op(TT_OP_ADDRCRZW(p_setadc::PAC, 0, 0, 0, 0, 0b0010 /*CH0_W*/)); // W = W_Cr (restore W to start of block)
-
     const std::uint32_t replay_buf_len = 2;
+    tmp.set_start_op(
+        first_tile_stream ? TT_OP_REPLAY(ckernel::packer::replay_buf_offset + replay_buf_len, 3, 0, 0)
+                          : TT_OP_ADDRCRZW(p_setadc::PAC, 0, 0, 0, 0, 0b0010 /*CH0_W*/)); // W = W_Cr (restore W to start of block)
+
     load_replay_buf(
         ckernel::packer::replay_buf_offset,
-        replay_buf_len,
-        []
+        first_tile_stream ? replay_buf_len + 3 : replay_buf_len,
+        [=]
         {
             // THCON_SEC0_REG1_L1_Dest_addr_ADDR32 += SCRATCH_SEC[CurrentThread].val
             // Scratch slot loaded in _llk_pack_untilize_init_ holds the per-row L1 stride.
@@ -134,6 +137,26 @@ inline void _llk_pack_untilize_mop_config_(const std::uint32_t face_r_dim = FACE
             // Mirrors llk_unpack_tilize.h:285 precedent.
             TTI_CFGSHIFTMASK(1, 0b011, 32 - 1, 0, 0b11, THCON_SEC0_REG1_L1_Dest_addr_ADDR32);
             TTI_NOP;
+            // An 8-bit stream reaches L1 in 64-byte units: the first tile of an odd block is its own stream, so its pad lands on the
+            // next tile, which the rest of the row (ADDR_MOD_3 moves it one tile row on in L1) then writes.
+            if (first_tile_stream)
+            {
+                TTI_ADDRCRZW(p_setadc::PAC, 0, 0, 0, 0, 0b0010);
+                TTI_INCADCZW(p_setadc::PAC, 0, 0, 1, 0);
+                TT_PACR(
+                    p_pacr::CFG_CTXT_0,
+                    p_pacr::NO_ROW_PAD_ZERO,
+                    p_pacr::DST_ACCESS_STRIDED_MODE,
+                    ADDR_MOD_3,
+                    p_pacr::ADDR_CNT_CTXT_0,
+                    0,
+                    PACK_INTF_SEL,
+                    0,
+                    0,
+                    p_pacr::NO_CTXT_CTRL,
+                    0,
+                    1);
+            }
         });
 
     // After the inner loop finishes, update L1 address. The "advance Dst face-row" is folded
@@ -206,9 +229,23 @@ inline void _llk_pack_untilize_init_(
         static_assert(row_num_datums < TILE_C_DIM, "row_num_datums must be set to less than TILE_C_DIM for narrow_row packing");
     }
 
+    LLK_ASSERT(
+        block_ct_dim > 1 || block_ct_dim == full_ct_dim || narrow_row || static_cast<DataFormat>(pack_dst_format) != DataFormat::Fp8_e4m3,
+        "an Fp8_e4m3 output needs blocks of two or more tiles when a row has several blocks");
+    const bool first_tile_stream =
+        (block_ct_dim % 2 == 1) && (block_ct_dim > 1) && (block_ct_dim < full_ct_dim) && !narrow_row && (num_faces > 1) && IS_8BIT_FORMAT(pack_dst_format);
+
     _llk_pack_untilize_configure_addrmod_();
 
-    _llk_pack_untilize_mop_config_<block_ct_dim, narrow_row, dense>(face_r_dim, num_faces);
+    _llk_pack_untilize_mop_config_<block_ct_dim, narrow_row, dense>(face_r_dim, num_faces, first_tile_stream);
+    if (first_tile_stream)
+    {
+        addr_mod_pack_t {
+            .z_dst = {.incr = 1, .clr = 0},
+        }
+            .set(ADDR_MOD_3);
+        cfg_reg_rmw_tensix<PCK0_ADDR_CTRL_ZW_REG_1_Zstride_RMW>(TILE_C_DIM);
+    }
 
     // Set CH0 Zstride = 2x16x16 faces, .z_src = {.incr = 1} jumps 2 faces
     std::uint32_t x_stride       = datum_size_in_bytes(pack_src_format);
