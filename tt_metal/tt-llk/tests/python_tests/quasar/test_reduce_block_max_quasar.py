@@ -4,6 +4,7 @@
 # Standalone tt-llk test for the experimental Quasar block reduce_max_row kernel. A block of
 # `block_ct_dim` operand tiles (laid out along the width dimension) is row-max reduced into a single
 # result tile. Drives the runtime-block_ct_dim LLK lib path (block_ct_dim == TILE_COUNT).
+# Named after the WH/BH runtime family (test_reduce_block_max_runtime) so the comparer pairs them.
 
 import pytest
 import torch
@@ -53,7 +54,7 @@ TILE_DIMENSIONS = [(32, 32), (16, 32), (8, 32), (4, 32)]
     dest_sync=[DestSync.Half, DestSync.Full],
     dest_acc=lambda formats: [dest_acc_for(formats.output_format)],
 )
-def test_reduce_block_max_row_quasar(
+def test_reduce_block_max_runtime_quasar(
     formats,
     block_ct_dim,
     tile_dimensions,
@@ -153,14 +154,14 @@ def test_reduce_block_max_row_quasar(
     num_rows=runtime(list(DEST_DEPTH_BLOCK_COUNTS)),
     dest_sync=[DestSync.Half, DestSync.Full],
 )
-def test_reduce_block_max_row_dest_depth_quasar(
+def test_reduce_block_max_runtime_dest_depth_quasar(
     formats,
     block_ct_dim,
     num_rows,
     dest_sync,
 ):
     """4 and 8 rows, one Dest section each."""
-    test_reduce_block_max_row_quasar(
+    test_reduce_block_max_runtime_quasar(
         formats,
         block_ct_dim,
         (32, 32),
