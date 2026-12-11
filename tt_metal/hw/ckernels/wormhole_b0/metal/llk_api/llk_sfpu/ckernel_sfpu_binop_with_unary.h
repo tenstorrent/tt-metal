@@ -123,4 +123,58 @@ void calculate_sub_uint32(std::uint32_t scalar) {
     calculate_sub_int32<APPROXIMATION_MODE, ITERATIONS>(scalar);
 }
 
+sfpi_inline sfpi::vFloat u23_to_fp32(sfpi::vUInt x) {
+    return sfpi::convert<sfpi::vFloat>(sfpi::as<sfpi::vMag>(x), sfpi::RoundMode::Nearest);
+}
+
+constexpr std::uint32_t MUL_INT32_CHUNK_BITS = 11;
+constexpr std::uint32_t MUL_INT32_CHUNK_MASK = (1u << MUL_INT32_CHUNK_BITS) - 1;
+
+template <bool APPROXIMATION_MODE>
+inline void mul_int32_unary_init() {
+    sfpi::vConstIntPrgm0 = MUL_INT32_CHUNK_MASK;
+    sfpi::vConstFloatPrgm2 = 8388608.0f;  // 2**23
+}
+
+// dst * scalar modulo 2^32. The low 32 bits of a product are the same for signed and unsigned operands, so this
+// serves both int32 and uint32. Requires mul_int32_unary_init.
+//
+// As in mul_int32, both operands are split into 11-bit chunks, x = (x2 << 22) | (x1 << 11) | x0, which fp32 holds
+// exactly, and
+//   x * s = (top << 22) + (mid << 11) + low  (mod 2^32)
+//   top = x0*s2 + x1*s1 + x2*s0,  mid = x0*s1 + x1*s0,  low = x0*s0
+// Each partial sum is below 2^23, so adding 2^23 and taking the mantissa recovers it exactly.
+template <bool APPROXIMATION_MODE, int ITERATIONS>
+void calculate_mul_int32(std::uint32_t scalar) {
+    const sfpi::vFloat s0 = u23_to_fp32(scalar & MUL_INT32_CHUNK_MASK);
+    const sfpi::vFloat s1 = u23_to_fp32((scalar >> MUL_INT32_CHUNK_BITS) & MUL_INT32_CHUNK_MASK);
+    const sfpi::vFloat s2 = u23_to_fp32(scalar >> (2 * MUL_INT32_CHUNK_BITS));
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vUInt x = sfpi::dst_reg[0].mode<sfpi::DataLayout::U32>();
+        sfpi::vFloat x2 = u23_to_fp32(x >> (2 * MUL_INT32_CHUNK_BITS));
+        sfpi::vFloat x1 = u23_to_fp32((x >> MUL_INT32_CHUNK_BITS) & sfpi::vConstIntPrgm0);
+        sfpi::vFloat x0 = u23_to_fp32(x & sfpi::vConstIntPrgm0);
+
+        sfpi::vFloat top = x0 * s2 + sfpi::vConstFloatPrgm2;
+        top = x1 * s1 + top;
+        top = x2 * s0 + top;
+        sfpi::vFloat mid = x0 * s1 + sfpi::vConstFloatPrgm2;
+        mid = x1 * s0 + mid;
+        sfpi::vFloat low = x0 * s0 + sfpi::vConstFloatPrgm2;
+
+        // The shifts push the sign and exponent bits of mid and top past bit 31, so only low needs exman.
+        sfpi::vUInt result = sfpi::exman(low);
+        result += sfpi::as<sfpi::vUInt>(mid) << MUL_INT32_CHUNK_BITS;
+        result += sfpi::as<sfpi::vUInt>(top) << (2 * MUL_INT32_CHUNK_BITS);
+        sfpi::dst_reg[0].mode<sfpi::DataLayout::U32>() = result;
+        sfpi::dst_reg++;
+    }
+}
+
+template <bool APPROXIMATION_MODE, int ITERATIONS>
+void calculate_mul_uint32(std::uint32_t scalar) {
+    calculate_mul_int32<APPROXIMATION_MODE, ITERATIONS>(scalar);
+}
+
 }  // namespace ckernel::sfpu
