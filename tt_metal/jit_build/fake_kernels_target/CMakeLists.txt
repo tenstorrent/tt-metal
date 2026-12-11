@@ -14,7 +14,8 @@ else()
 endif()
 if(EXISTS "${_SFPI_DIR}/compiler/bin/riscv-tt-elf-g++")
     execute_process(
-        COMMAND "${_SFPI_DIR}/compiler/bin/riscv-tt-elf-g++" -dumpfullversion
+        COMMAND
+            "${_SFPI_DIR}/compiler/bin/riscv-tt-elf-g++" -dumpfullversion
         OUTPUT_VARIABLE _SFPI_GCC_VERSION
         OUTPUT_STRIP_TRAILING_WHITESPACE
     )
@@ -207,11 +208,7 @@ set(_KERNEL_COMMON_DEFINES
 add_library(jit_kernels_index OBJECT EXCLUDE_FROM_ALL ${COMPUTE_KERNEL_FILES})
 _tt_apply_riscv_clangd_flags(jit_kernels_index "${_KERNEL_MULTILIB}")
 target_include_directories(jit_kernels_index PRIVATE ${_KERNEL_COMMON_INCLUDES})
-target_compile_options(
-    jit_kernels_index
-    PRIVATE
-        "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/fake_jit_prelude.h"
-)
+target_compile_options(jit_kernels_index PRIVATE "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/fake_jit_prelude.h")
 target_compile_definitions(
     jit_kernels_index
     PRIVATE
@@ -266,16 +263,35 @@ function(_tt_add_llk_index_target target multilib)
         return()
     endif()
     # Treat headers as CXX so CMake exports per-header entries in compile_commands.json.
-    set_source_files_properties(${ARG_FILES} PROPERTIES LANGUAGE CXX)
+    set_source_files_properties(
+        ${ARG_FILES}
+        PROPERTIES
+            LANGUAGE
+                CXX
+    )
     add_library(${target} OBJECT EXCLUDE_FROM_ALL ${ARG_FILES})
     _tt_apply_riscv_clangd_flags(${target} "${multilib}")
-    target_include_directories(${target} PRIVATE ${_LLK_COMMON_INCLUDES} ${ARG_INCLUDES})
-    target_compile_definitions(${target} PRIVATE ${_LLK_COMMON_DEFINES} ${ARG_DEFINES})
+    target_include_directories(
+        ${target}
+        PRIVATE
+            ${_LLK_COMMON_INCLUDES}
+            ${ARG_INCLUDES}
+    )
+    target_compile_definitions(
+        ${target}
+        PRIVATE
+            ${_LLK_COMMON_DEFINES}
+            ${ARG_DEFINES}
+    )
 endfunction()
 
 file(GLOB_RECURSE _LLK_WH_FILES "${_LLK_ROOT}/tt_llk_wormhole_b0/*.h")
 file(GLOB_RECURSE _LLK_COMMON_FILES "${_LLK_ROOT}/common/*.h")
-file(GLOB_RECURSE _LLK_TEST_FILES "${_LLK_ROOT}/tests/*.h" "${_LLK_ROOT}/tests/sources/*.cpp")
+file(
+    GLOB_RECURSE _LLK_TEST_FILES
+    "${_LLK_ROOT}/tests/*.h"
+    "${_LLK_ROOT}/tests/sources/*.cpp"
+)
 set(_LLK_WH_TEST_FILES "")
 set(_LLK_BH_TEST_FILES "")
 set(_LLK_QSR_TEST_FILES "")

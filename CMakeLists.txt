@@ -172,8 +172,10 @@ else()
 endif()
 add_custom_target(
     clangd_setup
-    COMMAND ${CMAKE_COMMAND} -E create_symlink "${_clangd_cdb_target}" "${PROJECT_SOURCE_DIR}/compile_commands.json"
-    DEPENDS all_generated_files
+    COMMAND
+        ${CMAKE_COMMAND} -E create_symlink "${_clangd_cdb_target}" "${PROJECT_SOURCE_DIR}/compile_commands.json"
+    DEPENDS
+        all_generated_files
     COMMENT "Symlinking compile_commands.json -> ${_clangd_cdb_target}"
 )
 
