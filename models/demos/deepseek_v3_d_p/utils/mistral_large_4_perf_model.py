@@ -52,11 +52,13 @@ central value: ``ACCEPTANCE_TOLERANCE``. Below ~100K the GLM-5.3 depth over-attr
 to full layers, so the measured ML4 period at @100k falls below the band (169.0 ms against an optimistic edge of
 182.6), still within the tolerance.
 
-Hosts: every measured number here is at TDP limit 130 W (the "14 kW" power class), on two Blackhole Galaxies. The
+Hosts: every measured number here is at TDP limit 130 W (the "14 kW" power class), on Blackhole Galaxies. The
 GLM-5.3 anchor is from bh-glx-120-b06u02 (2026-12-09); the ML4 anchor and its probe tables are from bh-glx-120-b08u08
-(2026-12-10). The anchor moved host with the cut: a same-request ML4 cut-36 run on b08u08 read every per-stage probe
-within 0.6% of the b06u02 cut-36 run the model was first calibrated on, so the host change is not expected to move the
-calibration beyond that; GLM-5.3 was not rerun on b08u08. The model does not transfer to the 75 W ("8 kW") class
+(2026-12-10); ML4's MoE block (``MOE_BLOCK_US``, test_moe_block_models.BLOCK_US) is from bh-glx-120-b09u08
+(2026-12-11), where its routed_experts_combine reads ~8% above an earlier host's (a host offset, GLM-5.3's combine moved
+alike); ``excess_ms`` absorbs that offset. The anchor moved host with the cut: a same-request ML4 cut-36 run on b08u08
+read every per-stage probe within 0.6% of the b06u02 cut-36 run the model was first calibrated on, so the host change is
+not expected to move the calibration beyond that; GLM-5.3 was not rerun on b08u08. The model does not transfer to the 75 W ("8 kW") class
 without a curve measured there.
 
 Operation models (``OpBound``: one op on one chip for one 2560-token chunk, one layer) are theoretical lower bounds
@@ -464,7 +466,7 @@ ML4_SC1_4X4_130W = {
 # MoE block per op, traced device time, us (slowest chip, median of 5 replays) at 2560 tokens on a 4x4 tray half:
 # test_moe_block_models.BLOCK_US (moe_head, sparse_dispatch_2d, routed_experts_combine, moe_tail).
 MOE_BLOCK_US = {
-    "mistral_large_4": (287.1, 146.7, 1287.4, 62.0),  # "mistral_large_4-4x4-2560", synthetic weights
+    "mistral_large_4": (291.1, 143.8, 1399.8, 60.6),  # "mistral_large_4-4x4-2560", synthetic weights, b09u08
     "glm_5_3": (317.3, 182.6, 998.2, 73.1),  # "glm53-4x4-2560" (measured with SP on axis 1, kept by #68747)
 }
 # GLM-5.3 sparse MLA attention half, traced host time ms, 4x4 tray half ("Galaxy 4x4"): test_sparse_mla_perf._TARGETS_MS
