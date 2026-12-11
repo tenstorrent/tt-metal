@@ -460,6 +460,12 @@ void directed_ideal_test(
     uint32_t multicast_scheme_type,
     bool use_semaphore,
     uint32_t pages_override_factor) {
+    // A single-core multicast loopback is a known hardware limitation (see ../matmul/README.md).
+    if (is_multicast && sub_grid_size.x * sub_grid_size.y < 2) {
+        GTEST_SKIP() << "Multicast needs at least 2 cores in the subordinate grid, got " << sub_grid_size.x << "x"
+                     << sub_grid_size.y;
+    }
+
     // Physical Constraints
     auto [bytes_per_page, max_bytes_reservable, max_pages_reservable] =
         unit_tests::dm::compute_physical_constraints(mesh_device);
