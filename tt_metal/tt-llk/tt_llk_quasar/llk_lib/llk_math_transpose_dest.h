@@ -38,9 +38,11 @@ inline void _llk_math_transpose_dest_addrmod_()
         .set(ADDR_MOD_2);
 }
 
+// The row bases and addr mods become instruction immediates, so these helpers must be inlined: a
+// non-inlined copy (GCC can make one when a kernel uses several transpose modes) fails to build.
 // low_final_addr_mod applies only to the final lo16 MOV in 32-bit mode.
 template <bool EN_32BIT_DEST>
-inline void _llk_math_transpose_dest_emit_face_read_(
+inline __attribute__((always_inline)) void _llk_math_transpose_dest_emit_face_read_(
     const std::uint32_t srcb_row_base, const std::uint32_t dest_row_base, const std::uint8_t low_final_addr_mod = ADDR_MOD_1)
 {
 #pragma GCC unroll 4
@@ -68,7 +70,7 @@ inline void _llk_math_transpose_dest_emit_face_read_(
 
 // final_addr_mod applies only after both planes have been written in 32-bit mode.
 template <bool EN_32BIT_DEST>
-inline void _llk_math_transpose_dest_emit_face_write_(
+inline __attribute__((always_inline)) void _llk_math_transpose_dest_emit_face_write_(
     const std::uint32_t srcb_row_base, const std::uint32_t dest_row_base, const std::uint8_t final_addr_mod = ADDR_MOD_1)
 {
 #pragma GCC unroll 4
