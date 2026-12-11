@@ -37,6 +37,12 @@ inline constexpr uint32_t queue_capacity = 8;
 inline constexpr uint32_t max_batch_copies = 64;
 // NoCs of a chip; each bank has one seat on each.
 inline constexpr uint32_t num_nocs = 2;
+// GDDR6 MC MPFE ports per DRAM bank: [0] NoC0 seat, [1] NoC1 seat, [2] ordinary (worker_endpoint[0]).
+inline constexpr uint32_t num_mpfe_ports = 3;
+// Highest GDDR6 MC MPFE round-robin weight a client may request; 0 is the hardware default.
+inline constexpr uint32_t max_mpfe_weight = 7;
+// Per-port GDDR6 MC MPFE round-robin weight: [0] NoC0 seat, [1] NoC1 seat, [2] ordinary (worker_endpoint[0]).
+using MpfeWeights = std::array<uint32_t, num_mpfe_ports>;
 
 // Host memory on `chip` the service can copy to or from, zeroed. Sets `device_addr` to its IOVA, which Client::host()
 // takes for its first byte. Throws when the chip has no sysmem manager or the IOVA lies at or above 1 << 58, which the
@@ -134,7 +140,11 @@ public:
     // first publish. Costs no PCIe read and stays readable when the chip hangs.
     uint32_t heartbeat() const;
 
-    // The seat's state, L1 heartbeat and slot words, and the control page's done_count, for error messages.
+    // The kernel's MPFE status words from L1 over PCIe (abi::MPFE_STATUS_*, [0] NoC0, [1] NoC1, [2] ordinary).
+    // Only the bank's NoC1 (free) seat accesses MC registers; NoC0 seat always reports {0, 0, 0}.
+    std::array<uint32_t, num_mpfe_ports> mpfe_status() const;
+
+    // The seat's state, L1 heartbeat, MPFE status and slot words, and the control page's done_count, for error messages.
     std::string describe_state() const;
 
 private:
@@ -157,13 +167,15 @@ public:
     // its gate stays taken, all max_clients_per_seat slots stay attached, a hung kernel serves other clients, or the
     // kernel does not ack the attach in time (the message carries the seat's state, heartbeat and slot words). The ELFs
     // are built with tt-metal, not by the JIT, so TT_METAL_DISABLE_PRECOMPILED_FW=1 does not rebuild them; the first
-    // Client in a process logs a warning when it is set. Every seat issues through `issue_path`. `cluster` must outlive
-    // the Client.
+    // Client in a process logs a warning when it is set. Every seat issues through `issue_path` and requests
+    // `mpfe_weights[noc]` on its own GDDR6 MC MPFE port (0..max_mpfe_weight; effective weight across concurrent
+    // clients on a seat is the max). `cluster` must outlive the Client.
     Client(
         tt::umd::Cluster& cluster,
         ChipId chip,
         std::vector<uint32_t> banks,
-        IssuePath issue_path = IssuePath::Window);
+        IssuePath issue_path = IssuePath::Window,
+        MpfeWeights mpfe_weights = {});
     ~Client();
 
     Client(const Client&) = delete;

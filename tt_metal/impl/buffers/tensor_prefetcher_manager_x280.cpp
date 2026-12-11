@@ -111,6 +111,7 @@ public:
 
         const dabi::NocEndpoint ctrl{lim_ctrl_addr, l2cpu_noc_xy};
         core_.write_l1(dabi::L1CommandBlockLayout::control_page_addr(slot_), &ctrl, sizeof(ctrl));
+        core_.write_l1_u32(dabi::L1CommandBlockLayout::mpfe_weights_addr(slot_), 0u);
         core_.write_l1_u32(dabi::L1CommandBlockLayout::doorbell_addr(slot_), 0u);
         tt_driver_atomics::sfence();
         const uint32_t req = dabi::slot_word(dabi::SLOT_ATTACH, gen_);
@@ -197,7 +198,7 @@ bool TensorPrefetcherManager::on_x280_service() const {
            !on_dispatch_engine();
 }
 
-void TensorPrefetcherManager::start_on_x280_service() {
+void TensorPrefetcherManager::start_on_x280_service(const std::optional<MpfePolicy>& mpfe_policy) {
     TT_FATAL(
         devices_.size() == 1,
         "TT_METAL_TP_X280_SERVICE=1 currently supports a 1-device Blackhole mesh, got {} devices",
@@ -300,7 +301,16 @@ void TensorPrefetcherManager::start_on_x280_service() {
             expected_virt.y);
     }
 
-    state->drisc_client = std::make_unique<drisc::Client>(*umd_cluster, chip, all_banks, drisc::IssuePath::Shared);
+    drisc::MpfeWeights mpfe_weights{};
+    if (mpfe_policy.has_value()) {
+        mpfe_weights = {
+            mpfe_policy->active.noc1_sender,
+            mpfe_policy->active.free_sender,
+            mpfe_policy->active.ordinary,
+        };
+    }
+    state->drisc_client =
+        std::make_unique<drisc::Client>(*umd_cluster, chip, all_banks, drisc::IssuePath::Shared, mpfe_weights);
 
     // Resolve L2CPU translated coords for NoC0 and NoC1 so DRISC seats write ControlPages into X280 LIM.
     const auto l2_noc0 = state->runtime->virtual_core_from_tile(state->tile_id, NOC::NOC_0);
@@ -621,7 +631,7 @@ bool TensorPrefetcherManager::on_x280_service() const {
     const char* env = std::getenv("TT_METAL_TP_X280_SERVICE");
     return env != nullptr && env[0] == '1' && env[1] == '\0' && !on_dispatch_engine();
 }
-void TensorPrefetcherManager::start_on_x280_service() {
+void TensorPrefetcherManager::start_on_x280_service(const std::optional<MpfePolicy>& mpfe_policy) {
     TT_THROW("TT_METAL_TP_X280_SERVICE=1 requires a build with -DTT_METAL_BUILD_X280=ON");
 }
 void TensorPrefetcherManager::worker_loop_x280_service() {}
