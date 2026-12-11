@@ -11,6 +11,7 @@
 // The argument is clamped to [-86, 86] for the exponent only (n + 127 in [2, 252]).
 #pragma once
 
+#include "ckernel_ops.h"
 #include "sfpi.h"
 
 namespace ckernel::sfpu::vdn {
@@ -19,6 +20,13 @@ constexpr int TILE_VECS = 32;
 constexpr float NEG_LOG2E = -1.4426950408889634f;
 constexpr float ROUND = 12583039.0f;  // 1.5 * 2^23 + 127
 constexpr float P1 = 0.693123996257782f, P2 = 0.240241140127182f, P3 = 0.055908203125f, P4 = 0.00958251953125f;
+
+// bf16(y) for a y computed just before: two SFPNOPs first, so the rounding reads the finished value.
+sfpi_inline sfpi::vFloat round_bf16(const sfpi::vFloat y) {
+    TTI_SFPNOP;
+    TTI_SFPNOP;
+    return sfpi::convert<sfpi::vFloat16b>(y, sfpi::RoundMode::Nearest);
+}
 
 // Prgm0..2 as the routines below read them (other inits overwrite these registers: call before each use).
 inline void exp2_init() {
@@ -57,7 +65,9 @@ inline void silu_fast_tiles() {
         const sfpi::vFloat d = one_plus_exp_neg(x0);
         const sfpi::vFloat r = sfpi::approx_recip(d);
         const sfpi::vFloat e = 1.0f - d * r;
-        const sfpi::vFloat x1 = sfpi::dst_reg[0];  // x reloaded, as a1's: fewer live LRegs
+        // x reloaded, as a1's: fewer live LRegs; clamped below so x < -86 gives a value under 4e-36 (exact: below
+        // 1e-35 there), not x times 1 / (1 + e^86).
+        const sfpi::vFloat x1 = sfpi::clamp(sfpi::vFloat(sfpi::dst_reg[0]), -86.0f, 3.0e38f);
         const sfpi::vFloat u = x1 * r;
         sfpi::dst_reg[0] = u * e + u;
         sfpi::dst_reg++;
@@ -72,7 +82,7 @@ inline void sigmoid_fast_tiles() {
         const sfpi::vFloat x = sfpi::dst_reg[0];
         const sfpi::vFloat y = recip_d(one_plus_exp_neg(x));
         if constexpr (ROUND) {
-            sfpi::dst_reg[0] = sfpi::convert<sfpi::vFloat16b>(y, sfpi::RoundMode::Nearest);
+            sfpi::dst_reg[0] = round_bf16(y);
         } else {
             sfpi::dst_reg[0] = y;
         }
@@ -90,7 +100,7 @@ inline void mul_round_tiles() {
             const sfpi::vFloat a = sfpi::dst_reg[t * TILE_VECS];
             const sfpi::vFloat g = sfpi::dst_reg[(G0 + t) * TILE_VECS];
             const sfpi::vFloat x = a * g;
-            sfpi::dst_reg[t * TILE_VECS] = sfpi::convert<sfpi::vFloat16b>(x, sfpi::RoundMode::Nearest);
+            sfpi::dst_reg[t * TILE_VECS] = round_bf16(x);
         }
         sfpi::dst_reg++;
     }
