@@ -85,6 +85,14 @@ inline void eltwise_di_binary_func(
 // Set by init when each destination-reuse face must issue a non-accumulating phase 0 before its MOP run.
 static bool eltwise_binary_reuse_phase0 = false;
 
+/// ELWADD/ELWSUB with DEST_TO_SRCA need no Dest->SrcA move: the unpacker zeroes SrcA, so the op accumulates SrcB straight into Dest.
+template <EltwiseBinaryType ELTWISE_BINARY_TYPE, EltwiseBinaryReuseDestType reuse_dest>
+constexpr bool eltwise_binary_reuse_dest_move_free()
+{
+    return reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA &&
+           (ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWADD || ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWSUB);
+}
+
 //----------------------
 /**
  * @brief HiFi ELWMUL face with destination reuse in phase-major order: both row groups get phase 0, then both get phase 1, and so on,
@@ -140,6 +148,23 @@ template <
     ckernel::MathFidelity MATH_FIDELITY_TYPE = ckernel::MathFidelity::HiFi4>
 inline void _llk_math_eltwise_binary_mop_config_(const MathFidelitySchedule fidelity, const ckernel::TensorShape& tensor_shape, bool acc_to_dest = false)
 {
+    if constexpr (eltwise_binary_reuse_dest_move_free<ELTWISE_BINARY_TYPE, reuse_dest>())
+    {
+        if (!acc_to_dest)
+        {
+            // One MOP run per tile: faces x row groups of ELW accumulating into Dest, CLR_AB closes each face.
+            const std::uint32_t rows_per_group = padded_face_rows(tensor_shape) >> rows_log2(ELTWISE_MATH_ROWS);
+            LLK_ASSERT(rows_per_group > 0, "Eltwise binary must consume at least one group of rows");
+            const std::uint32_t acc_op     = eltwise_binary_func<ELTWISE_BINARY_TYPE, p_elwise::CLR_NONE, p_elwise::SRCB_NO_BCAST, ADDR_MOD_0>(1);
+            const std::uint32_t acc_op_clr = eltwise_binary_func<ELTWISE_BINARY_TYPE, p_setrwc::CLR_AB, p_elwise::SRCB_NO_BCAST, ADDR_MOD_1>(1);
+            ckernel_template temp(tensor_shape.total_num_faces(), rows_per_group, acc_op);
+            temp.set_last_inner_loop_instr(acc_op_clr);
+            temp.set_last_outer_loop_instr(acc_op_clr);
+            temp.program_bank0_sw_cntl(instrn_buffer);
+            return;
+        }
+    }
+
     const std::uint32_t rows_per_mop_run = (reuse_dest != EltwiseBinaryReuseDestType::NONE) ? padded_face_rows(tensor_shape) : padded_tile_rows(tensor_shape);
     const bool high_fidelity             = fidelity.phase_count > 1;
     // HiFi phases accumulate partial products, including with dest reuse; overwrite mode handles the first phase separately.
@@ -391,12 +416,24 @@ inline void _llk_math_eltwise_binary_init_(
  * @param tile_idx: Tile index into the destination register. If dest reg in 16-bit mode -> values = [0 - 8] in double buffering mode, values = [0 - 16] in
  * full mode. If dest reg in 32-bit mode -> values = [0 - 4] in double buffering mode, values = [0 - 8] in full mode
  * @param tensor_shape: Contains all the information of the tensor shape: num faces, face row/col dim, etc
+ * @param acc_to_dest: Must equal the acc_to_dest passed to @ref _llk_math_eltwise_binary_init_; only read for ELWADD/ELWSUB with DEST_TO_SRCA
  * @note Call @ref _llk_math_eltwise_binary_init_ with matching template args before this function.
  */
 template <EltwiseBinaryType ELTWISE_BINARY_TYPE, EltwiseBinaryReuseDestType reuse_dest = EltwiseBinaryReuseDestType::NONE>
-inline void _llk_math_eltwise_binary_(const std::uint32_t tile_idx, const ckernel::TensorShape& tensor_shape)
+inline void _llk_math_eltwise_binary_(const std::uint32_t tile_idx, const ckernel::TensorShape& tensor_shape, const bool acc_to_dest = false)
 {
     _set_dst_write_addr_by_rows_(tile_idx);
+
+    if constexpr (eltwise_binary_reuse_dest_move_free<ELTWISE_BINARY_TYPE, reuse_dest>())
+    {
+        if (!acc_to_dest)
+        {
+            // Whole-tile MOP programmed by init: no Dest->SrcA move, no drain
+            ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
+            _reset_counters_<p_setrwc::SET_ABD_F>();
+            return;
+        }
+    }
 
     if constexpr (reuse_dest != EltwiseBinaryReuseDestType::NONE)
     {

@@ -283,8 +283,11 @@ inline void _llk_unpack_unary_operand_reuse_dest_mop_config_(const std::uint32_t
     constexpr std::uint32_t DUMMY_UNP = (reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA) ? p_unpacr::UNP_A : p_unpacr::UNP_B;
 
     // Dummy dvalid NOP for the source register filled by MOVD2A/B
+    // DEST_TO_SRCA also zeroes SrcA so ELWADD/ELWSUB can accumulate SrcB into Dest without a move; ELWMUL's MOVD2A overwrites it.
     const std::uint32_t nop_op =
-        TT_OP_UNPACR_NOP(DUMMY_UNP, 0 /*Set_Dvalid*/, 0 /*Stall_Cntrl*/, 0 /*Bank_Clr_Ctrl*/, 0 /*Src_ClrVal_Ctrl*/, p_unpacr::UNP_SET_DVALID);
+        (reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA)
+            ? nop_insn_for_unused_unpacker_engine<CB_UNP>()
+            : TT_OP_UNPACR_NOP(DUMMY_UNP, 0 /*Set_Dvalid*/, 0 /*Stall_Cntrl*/, 0 /*Bank_Clr_Ctrl*/, 0 /*Src_ClrVal_Ctrl*/, p_unpacr::UNP_SET_DVALID);
 
     // Unpack one face from CB with auto-increment of src face index.
     // Dst_Face_Idx_Inc=0: always write to face 0 position (FPU reads from 0 after CLR_AB).
