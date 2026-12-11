@@ -184,6 +184,101 @@ ALWI void sfpu_mul_bcast_col(uint32_t dst_data_idx, uint32_t dst_col_vec_idx, Ve
 
 // clang-format off
 /**
+ * Replicate column 0 of `dst_col_vec_idx` across all 32 columns of every row
+ * in place (optionally negating when `NEGATE == true`):
+ *
+ *     NEGATE == false: DST[dst_col_vec_idx][r][c] =  DST[dst_col_vec_idx][r][0]
+ *     NEGATE == true:  DST[dst_col_vec_idx][r][c] = -DST[dst_col_vec_idx][r][0]
+ *
+ * for r, c in [0..31].
+ *
+ * The register must contain FP32 data (compile with `fp32_dest_acc_en = true`).
+ * Values in columns 1..31 are ignored (bit-masked out before broadcast so
+ * Inf/NaN in non-zero columns cannot corrupt the result).
+ *
+ * The DST register buffer must be in acquired state via *acquire_dst* call.
+ * Does not rely on the persistent column-broadcast mask in LREG6 or replay
+ * slots from `sfpu_bcast_col_init()` (standard SFPU config only).
+ * Not supported on Quasar: a kernel that calls it fails to build.
+ *
+ * Return value: None
+ *
+ * | Argument        | Description                                                | Type     | Valid Range                                           | Required |
+ * |-----------------|------------------------------------------------------------|----------|-------------------------------------------------------|----------|
+ * | dst_col_vec_idx | The index of the column-vector tile in DST (in-place fill) | uint32_t | Must be less than the size of the DST register buffer | True     |
+ */
+// clang-format on
+template <bool NEGATE = false, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+ALWI void sfpu_bcast_col_fill(uint32_t dst_col_vec_idx) {
+    MATH((SFPU_BINARY_CALL(
+        DST_SYNC_MODE,
+        is_fp32_dest_acc_en,
+        _calculate_sfpu_bcast_col_fill_,
+        (NEGATE),
+        dst_col_vec_idx,
+        dst_col_vec_idx,
+        dst_col_vec_idx,
+        VectorMode::None)));
+}
+
+// clang-format off
+/**
+ * Apply an elementwise binop between a contiguous block of `num_tiles` data
+ * tiles in `DST[0..num_tiles)` and a pre-broadcast column tile placed in
+ * `DST[num_tiles]`, updating each data tile in place:
+ *
+ *     add: DST[t][r][c] += DST[num_tiles][r][c]
+ *     mul: DST[t][r][c] *= DST[num_tiles][r][c]
+ *
+ * for t in [0..num_tiles) and r, c in [0..31].
+ *
+ * All operands must contain FP32 data (compile with `fp32_dest_acc_en = true`).
+ * `DST[num_tiles]` must already have column 0 replicated across all 32 columns
+ * (for example via `sfpu_bcast_col_fill`). Unlike `sfpu_*_bcast_col`, no
+ * `sfpu_bcast_col_init()` is required: these ops use compile-time immediate
+ * DEST addresses, preserve LREG12..14 (programmable constants such as
+ * `exp_tile_init()`), and keep compiler replay within the SFPU half `[0, 8)`.
+ *
+ * The DST register buffer must be in acquired state via *acquire_dst* call.
+ * `num_tiles` must be in [1, 3] (enforced by `LLK_ASSERT`; DEST must hold at
+ * least `num_tiles + 1` tiles). Not supported on Quasar: a kernel that calls
+ * these fails to build.
+ *
+ * Return value: None
+ *
+ * | Argument  | Description                                                                   | Type     | Valid Range | Required |
+ * |-----------|-------------------------------------------------------------------------------|----------|-------------|----------|
+ * | num_tiles | Number of data tiles in DST[0..num_tiles); pre-broadcast col tile is DST[num_tiles] | uint32_t | 1..3        | True     |
+ */
+// clang-format on
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+ALWI void sfpu_add_prebcast_col_block(uint32_t num_tiles) {
+    MATH((SFPU_BINARY_CALL(
+        DST_SYNC_MODE,
+        is_fp32_dest_acc_en,
+        _calculate_sfpu_prebcast_col_block_,
+        (ckernel::BinaryOp::ADD),
+        0,
+        num_tiles,
+        0,
+        VectorMode::None)));
+}
+
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+ALWI void sfpu_mul_prebcast_col_block(uint32_t num_tiles) {
+    MATH((SFPU_BINARY_CALL(
+        DST_SYNC_MODE,
+        is_fp32_dest_acc_en,
+        _calculate_sfpu_prebcast_col_block_,
+        (ckernel::BinaryOp::MUL),
+        0,
+        num_tiles,
+        0,
+        VectorMode::None)));
+}
+
+// clang-format off
+/**
  * One 4-row band of the column broadcast: rows `4 * data_band .. +3` of
  * `dst_data_idx` (all 32 columns) get the binop with column 0 rows
  * `4 * bcast_band .. +3` of `dst_col_vec_idx`, in place:

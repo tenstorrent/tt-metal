@@ -13,16 +13,20 @@
 
 // Compile-time parameters (set from host via defines):
 //   FORM_VAL      : 0 = the whole tile, 1 = rows 0..15 (VectorMode::R), 2 = one 4-row band (sfpu_*_bcast_col_band),
-//                   3 = the parked scalar (sfpu_bcast_scalar_load / sfpu_mul_bcast_scalar)
+//                   3 = the parked scalar (sfpu_bcast_scalar_load / sfpu_mul_bcast_scalar),
+//                   4 = pre-broadcast column fill + multi-tile block (sfpu_bcast_col_fill / sfpu_*_prebcast_col_block)
 //   BCAST_DIM_VAL : 0 = COL,  1 = ROW              -> ckernel::BroadcastType   (forms 0 and 1)
-//   BINOP_VAL     : 0 = ADD,  1 = SUB,  2 = MUL    -> ckernel::EltwiseBinaryType (forms 0..2)
+//   BINOP_VAL     : 0 = ADD,  1 = SUB,  2 = MUL    -> ckernel::EltwiseBinaryType (forms 0..2, 4)
 //   DATA_BAND_VAL, BCAST_BAND_VAL : the bands of form 2
 //   SCALAR_ITER_VAL (1..8), SCALAR_MODE_VAL (0 = RC, 1 = R, 2 = C), DST_DATA_VAL, DST_SCALAR_VAL, DST_COLDATA_VAL
 //   and SCALAR_VARIANT_VAL : form 3. Variants: 0 the scalar form alone; 1 also the column form on a second copy of
 //   the data (output tile 1); 2 the column-broadcast op runs between the load and the scalar multiply (output tile 1
 //   is the column form); 3 exp_tile_init runs after the load, then the init and the load repeat; 4 the load and the
 //   multiply sit in two different acquire groups (the parked value must survive tile_regs_release / acquire).
-//   NUM_OUT_TILES_VAL : 1 or 2 output tiles.
+//   PREBCAST_NUM_TILES_VAL (0..3), PREBCAST_NEGATE_VAL (0 or 1) : form 4. When 0, tests sfpu_bcast_col_fill alone
+//   on DST[DST_SCALAR_VAL]; when 1..3, fills DST[N] and runs sfpu_{add,mul}_prebcast_col_block(N) on DST[0..N).
+//   NUM_IN_TILES_VAL  : input tile count per CB (default 1).
+//   NUM_OUT_TILES_VAL : output tile count (default 1).
 //
 // DST layout: forms 0..2: dst[0] = data tile (in place, the output), dst[1] = the broadcast tile. Form 3:
 // dst[DST_DATA_VAL] = data (in place, output tile 0), dst[DST_SCALAR_VAL] = the scalar tile (element [0, 0]),
@@ -61,14 +65,26 @@
 #ifndef SCALAR_VARIANT_VAL
 #define SCALAR_VARIANT_VAL 0
 #endif
+#ifndef NUM_IN_TILES_VAL
+#define NUM_IN_TILES_VAL 1
+#endif
 #ifndef NUM_OUT_TILES_VAL
 #define NUM_OUT_TILES_VAL 1
+#endif
+#ifndef PREBCAST_NUM_TILES_VAL
+#define PREBCAST_NUM_TILES_VAL 0
+#endif
+#ifndef PREBCAST_NEGATE_VAL
+#define PREBCAST_NEGATE_VAL 0
 #endif
 
 namespace {
 
 constexpr uint32_t kForm = FORM_VAL;
+constexpr uint32_t kNumInTiles = NUM_IN_TILES_VAL;
 constexpr uint32_t kNumOutTiles = NUM_OUT_TILES_VAL;
+constexpr uint32_t kPrebcastNumTiles = PREBCAST_NUM_TILES_VAL;
+constexpr bool kPrebcastNegate = (PREBCAST_NEGATE_VAL != 0);
 
 constexpr uint32_t kDstData = (kForm == 3) ? DST_DATA_VAL : 0;
 constexpr uint32_t kDstBcast = (kForm == 3) ? DST_SCALAR_VAL : 1;
@@ -90,8 +106,6 @@ constexpr uint32_t kScalarVariant = SCALAR_VARIANT_VAL;
 }  // namespace
 
 void kernel_main() {
-    constexpr int NUM_IN_TILES = 1;
-
     constexpr auto input_a_cb_id = tt::CBIndex::c_0;
     constexpr auto input_b_cb_id = tt::CBIndex::c_1;
     constexpr auto out_cb_id = tt::CBIndex::c_16;
@@ -104,13 +118,52 @@ void kernel_main() {
     copy_init(input_a_cb_id);
     if constexpr (kForm == 3) {
         sfpu_bcast_scalar_init();
+    } else if constexpr (kForm == 4) {
+        // sfpu_bcast_row_init() sets standard SFPU config only (no LREG_MASK / replay buffer),
+        // verifying that sfpu_bcast_col_fill and sfpu_*_prebcast_col_block do not depend on them.
+        sfpu_bcast_row_init();
     } else {
         sfpu_bcast_init<kBcastDim>();
     }
 
-    input_a_cb.wait_front(NUM_IN_TILES);
-    input_b_cb.wait_front(NUM_IN_TILES);
+    input_a_cb.wait_front(kNumInTiles);
+    input_b_cb.wait_front(kNumInTiles);
     out_cb.reserve_back(kNumOutTiles);
+
+    if constexpr (kForm == 4) {
+        tile_regs_acquire();
+        copy_init(input_a_cb_id);
+        if constexpr (kPrebcastNumTiles == 0) {
+            constexpr uint32_t kFillDst = DST_SCALAR_VAL;
+            copy_tile(input_b_cb_id, 0, kFillDst);
+            sfpu_bcast_col_fill<kPrebcastNegate>(kFillDst);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(kFillDst, out_cb_id, 0);
+            tile_regs_release();
+        } else {
+            for (uint32_t t = 0; t < kPrebcastNumTiles; ++t) {
+                copy_tile(input_a_cb_id, t, t);
+            }
+            copy_tile(input_b_cb_id, 0, kPrebcastNumTiles);
+            sfpu_bcast_col_fill<kPrebcastNegate>(kPrebcastNumTiles);
+            if constexpr (kBcastOp == ckernel::EltwiseBinaryType::ELWADD) {
+                sfpu_add_prebcast_col_block(kPrebcastNumTiles);
+            } else {
+                sfpu_mul_prebcast_col_block(kPrebcastNumTiles);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t t = 0; t < kPrebcastNumTiles; ++t) {
+                pack_tile(t, out_cb_id, t);
+            }
+            tile_regs_release();
+        }
+        input_a_cb.pop_front(kNumInTiles);
+        input_b_cb.pop_front(kNumInTiles);
+        out_cb.push_back(kNumOutTiles);
+        return;
+    }
 
     if constexpr (kForm == 3 && kScalarVariant == 4) {
         // The parked value against an acquire boundary: the load runs in its own acquire group, which is committed
@@ -133,8 +186,8 @@ void kernel_main() {
         pack_tile(kDstData, out_cb_id, 0);
         tile_regs_release();
 
-        input_a_cb.pop_front(NUM_IN_TILES);
-        input_b_cb.pop_front(NUM_IN_TILES);
+        input_a_cb.pop_front(kNumInTiles);
+        input_b_cb.pop_front(kNumInTiles);
         out_cb.push_back(kNumOutTiles);
         return;
     }
@@ -191,7 +244,7 @@ void kernel_main() {
 
     tile_regs_release();
 
-    input_a_cb.pop_front(NUM_IN_TILES);
-    input_b_cb.pop_front(NUM_IN_TILES);
+    input_a_cb.pop_front(kNumInTiles);
+    input_b_cb.pop_front(kNumInTiles);
     out_cb.push_back(kNumOutTiles);
 }

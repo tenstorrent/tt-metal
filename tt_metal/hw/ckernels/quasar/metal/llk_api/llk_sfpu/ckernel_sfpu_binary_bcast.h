@@ -348,5 +348,21 @@ inline void _calculate_sfpu_binary_bcast_col_band_(
     sfpu_bcast_col_partial_is_not_supported_on_quasar();
 }
 
+template <bool NEGATE = false>
+inline void _calculate_sfpu_bcast_col_fill_(
+    [[maybe_unused]] const std::uint32_t dst_index_col,
+    [[maybe_unused]] const std::uint32_t unused_in1,
+    [[maybe_unused]] const std::uint32_t unused_out) {
+    sfpu_bcast_col_partial_is_not_supported_on_quasar();
+}
+
+template <BinaryOp BINOP>
+inline void _calculate_sfpu_prebcast_col_block_(
+    [[maybe_unused]] const std::uint32_t unused_in0,
+    [[maybe_unused]] const std::uint32_t num_tiles,
+    [[maybe_unused]] const std::uint32_t unused_out) {
+    sfpu_bcast_col_partial_is_not_supported_on_quasar();
+}
+
 }  // namespace sfpu
 }  // namespace ckernel

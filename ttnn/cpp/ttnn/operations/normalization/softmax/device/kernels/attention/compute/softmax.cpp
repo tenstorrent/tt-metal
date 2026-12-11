@@ -9,6 +9,15 @@
 #include "api/compute/bcast.h"
 #include "api/compute/softmax.h"
 #include "api/compute/reduce.h"
+#ifdef EXACT_FP32_SOFTMAX
+#include "api/compute/binary_max_min.h"
+#include "api/compute/eltwise_unary/exp.h"
+#include "api/compute/pack.h"
+#include "api/compute/sfpu_binary_bcast.h"
+#ifdef MASK_PADDED_DATA
+#include "api/compute/eltwise_binary_sfpu.h"
+#endif
+#endif
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp"
@@ -26,6 +35,179 @@ namespace ckl = compute_kernel_lib;
 // The buffer for the att mask is currently sized as (1t,Wt) so we only reuse it for one HtWt-sized batch of x
 // then read another Wt tiles of mask for the next batch
 
+#ifdef EXACT_FP32_SOFTMAX
+// Returns the number of tiles in the next block starting at `tile_idx` within `total_tiles`.
+ALWI std::uint32_t clamped_block_tiles(std::uint32_t tile_idx, std::uint32_t total_tiles, std::uint32_t max_block) {
+    const std::uint32_t remaining_tiles = total_tiles - tile_idx;
+    if (remaining_tiles < max_block) {
+        return remaining_tiles;
+    }
+    return max_block;
+}
+
+// Full-row exact IEEE-754 FP32 SFPU softmax:
+//   1. Row MAX (UnpackToDest + SFPLOADMACRO binary_max_tile + sfpu_reduce<MAX>) + pre-broadcast -max to all 32 cols.
+//   2. Fused exp(x + (-max)) using compile-time-immediate pre-broadcast add + exp_tile<false>, packing exps to
+//      dfb_exps while hardware FP32 packer_l1_acc accumulates the cross-tile sum directly into dfb_recipsumexps[0]
+//      (eliminates the separate Wt-tile L1 readback and SFPU sum-fold pass).
+//   3. Single-tile intra-tile row sum + precise FP32 reciprocal + pre-broadcast 1/sum to all 32 cols.
+//   4. exps * (1/sum) using compile-time-immediate pre-broadcast mul -> dfb_out0.
+template <
+    const auto& dfb_in,
+    const auto& dfb_max,
+    const auto& dfb_exps,
+    const auto& dfb_recipsumexps,
+    const auto& dfb_out0,
+    typename DFBIn,
+    typename DFBMax,
+    typename DFBExps,
+    typename DFBRecip,
+    typename DFBOut>
+void calc_exact_fp32_softmax_row(
+    DFBIn& dfb_in_obj,
+    DFBMax& dfb_max_obj,
+    DFBExps& dfb_exps_obj,
+    DFBRecip& dfb_recipsumexps_obj,
+    DFBOut& dfb_out0_obj,
+    std::uint32_t Wt,
+    std::uint32_t ndst,
+    bool init_formats = true) {
+    // Stage 1: row MAX + pre-broadcast negated max (-max) across all 32 columns of dfb_max[0].
+    dfb_in_obj.wait_front(static_cast<uint16_t>(Wt));
+    if (init_formats) {
+        reconfig_data_format_srca(dfb_in);
+        pack_reconfig_data_format(dfb_max);
+        pack_reconfig_l1_acc(0);
+        copy_init(dfb_in);
+    }
+    tile_regs_acquire();
+    copy_tile(dfb_in, 0, 0);
+    if (Wt > 1) {
+        binary_max_tile_init();
+        for (std::uint32_t tile_idx = 1; tile_idx < Wt; ++tile_idx) {
+            copy_tile(dfb_in, tile_idx, 1);
+            binary_max_tile(0, 1, 0);
+        }
+    }
+    constexpr std::uint32_t kReduceDstIdx = 0;
+    constexpr std::uint32_t kReduceRowTiles = 1;
+    constexpr std::uint32_t kReduceColTiles = 1;
+    sfpu_reduce_init<PoolType::MAX, DataFormat::Float32>();
+    sfpu_reduce<PoolType::MAX, DataFormat::Float32, ReduceDim::REDUCE_ROW>(
+        kReduceDstIdx, kReduceRowTiles, kReduceColTiles);
+    sfpu_bcast_col_init();
+    sfpu_bcast_col_fill<true>(0);
+    dfb_max_obj.reserve_back(1);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(0, dfb_max);
+    tile_regs_release();
+    dfb_max_obj.push_back(1);
+
+    // Stage 2: exp(x + (-max)) -> dfb_exps, simultaneously accumulating cross-tile sum into
+    // dfb_recipsumexps[0] via hardware FP32 packer L1 accumulation.
+    // sfpu_add_prebcast_col_block only uses LREG0..5 so exp_tile_init<false>() persists for the whole row.
+    dfb_max_obj.wait_front(1);
+    dfb_recipsumexps_obj.reserve_back(1);
+    if (init_formats) {
+        pack_reconfig_data_format(dfb_exps);
+    }
+    exp_tile_init<false>();
+    for (std::uint32_t tile_idx = 0; tile_idx < Wt; tile_idx += ndst) {
+        const std::uint32_t block_tiles = clamped_block_tiles(tile_idx, Wt, ndst);
+        // ndst <= 3, so placing the pre-broadcast column tile at slot `block_tiles` fits within 4 FP32 DEST regs.
+        const std::uint32_t col_bcast_dst_idx = block_tiles;
+        dfb_exps_obj.reserve_back(static_cast<uint16_t>(block_tiles));
+        tile_regs_acquire();
+        for (std::uint32_t tile_in_block = 0; tile_in_block < block_tiles; ++tile_in_block) {
+            copy_tile(dfb_in, tile_idx + tile_in_block, tile_in_block);
+        }
+        copy_tile(dfb_max, 0, col_bcast_dst_idx);
+        sfpu_add_prebcast_col_block(block_tiles);
+        constexpr std::uint32_t kFullTileSfpuIterations = 32;
+        for (std::uint32_t tile_in_block = 0; tile_in_block < block_tiles; ++tile_in_block) {
+#ifdef ARCH_BLACKHOLE
+            exp_tile<false, false, InputClamping::ClampToNegative, kFullTileSfpuIterations>(
+                tile_in_block, VectorMode::RC_custom);
+#else
+            exp_tile<false>(tile_in_block);
+#endif
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (std::uint32_t tile_in_block = 0; tile_in_block < block_tiles; ++tile_in_block) {
+            pack_tile(tile_in_block, dfb_exps);
+        }
+        if (tile_idx == 0) {
+            pack_tile<true>(0, dfb_recipsumexps, 0);
+            if (block_tiles > 1) {
+                pack_reconfig_l1_acc(1);
+                for (std::uint32_t tile_in_block = 1; tile_in_block < block_tiles; ++tile_in_block) {
+                    pack_tile<true>(tile_in_block, dfb_recipsumexps, 0);
+                }
+                pack_reconfig_l1_acc(0);
+            }
+        } else {
+            pack_reconfig_l1_acc(1);
+            for (std::uint32_t tile_in_block = 0; tile_in_block < block_tiles; ++tile_in_block) {
+                pack_tile<true>(tile_in_block, dfb_recipsumexps, 0);
+            }
+            pack_reconfig_l1_acc(0);
+        }
+        tile_regs_release();
+        dfb_exps_obj.push_back(static_cast<uint16_t>(block_tiles));
+    }
+    dfb_recipsumexps_obj.push_back(1);
+    dfb_in_obj.pop_front(static_cast<uint16_t>(Wt));
+    dfb_max_obj.pop_front(1);
+    dfb_exps_obj.wait_front(static_cast<uint16_t>(Wt));
+
+    // Stage 3: single-tile intra-tile row sum + precise FP32 reciprocal + pre-broadcast 1/sum to all 32 cols.
+    dfb_recipsumexps_obj.wait_front(1);
+    tile_regs_acquire();
+    copy_tile(dfb_recipsumexps, 0, 0);
+    dfb_recipsumexps_obj.pop_front(1);
+    sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
+    sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(
+        kReduceDstIdx, kReduceRowTiles, kReduceColTiles);
+    recip_tile_init<ReciprocalDestAcc::FP32, ReciprocalApproxMode::Precise>();
+    recip_tile<ReciprocalDestAcc::FP32, ReciprocalApproxMode::Precise>(0);
+    sfpu_bcast_col_init();
+    sfpu_bcast_col_fill<false>(0);
+    tile_regs_commit();
+    tile_regs_wait();
+    dfb_recipsumexps_obj.reserve_back(1);
+    pack_tile(0, dfb_recipsumexps);
+    tile_regs_release();
+    dfb_recipsumexps_obj.push_back(1);
+
+    // Stage 4: tile *= 1/(sum(exp(x))) at full IEEE-754 FP32 via pre-broadcast col-block mul.
+    dfb_recipsumexps_obj.wait_front(1);
+    if (init_formats) {
+        pack_reconfig_data_format(dfb_out0);
+    }
+    for (std::uint32_t tile_idx = 0; tile_idx < Wt; tile_idx += ndst) {
+        const std::uint32_t block_tiles = clamped_block_tiles(tile_idx, Wt, ndst);
+        const std::uint32_t col_bcast_dst_idx = block_tiles;
+        dfb_out0_obj.reserve_back(static_cast<uint16_t>(block_tiles));
+        tile_regs_acquire();
+        for (std::uint32_t tile_in_block = 0; tile_in_block < block_tiles; ++tile_in_block) {
+            copy_tile(dfb_exps, tile_idx + tile_in_block, tile_in_block);
+        }
+        copy_tile(dfb_recipsumexps, 0, col_bcast_dst_idx);
+        sfpu_mul_prebcast_col_block(block_tiles);
+        tile_regs_commit();
+        tile_regs_wait();
+        for (std::uint32_t tile_in_block = 0; tile_in_block < block_tiles; ++tile_in_block) {
+            pack_tile(tile_in_block, dfb_out0);
+        }
+        tile_regs_release();
+        dfb_out0_obj.push_back(static_cast<uint16_t>(block_tiles));
+    }
+    dfb_exps_obj.pop_front(static_cast<uint16_t>(Wt));
+    dfb_recipsumexps_obj.pop_front(1);
+}
+#else
 template <
     const auto& dfb_in,
     const auto& dfb_max_scaler,
@@ -85,6 +267,7 @@ void calc_numeric_stable(
             ckl::DataFormatReconfig::Disabled)>{dfb_out_obj});
     dfb_out_obj.wait_front(static_cast<uint16_t>(Wt));
 }
+#endif
 
 // CB consumers cannot wrap mid-fifo: pops in one cycle must land exactly on fifo_limit.
 // After a partial row (Wt not a multiple of the CB capacity), rd/wr sit at that offset.
@@ -129,15 +312,12 @@ void kernel_main() {
     // The pad-mask data (W > W_unpadded) is host-known; it is carried as the MASK_PADDED_DATA compile-time
     // define (not a runtime arg), which lets the c_5 pad-mask DFB and the c_10 intermediate be bound only
     // on the paths that use them.
-    constexpr std::uint32_t in0_t = get_arg(args::in0_t);          // in0 DFB tile capacity
-    const std::uint32_t out0_t = ndst * 2;                         // matches factory out0_t = block_size * 2
+    constexpr std::uint32_t in0_pad = get_arg(args::in0_pad);
+    constexpr std::uint32_t out0_pad = get_arg(args::out0_pad);
     const std::uint32_t exps_t = ((Wt + ndst - 1) / ndst) * ndst;  // dfb_exps/dfb_x capacity, rounded to ndst
     // Every CB capacity is a multiple of ndst, so when ndst divides Wt the blocks tile each fifo
     // exactly: a row already ends on the base and no pad is needed. Zero guards keep the modulo safe.
     const bool pad_to_fifo_base = Wt > 0 && ndst > 0 && (Wt % ndst) != 0;
-    // Tiles needed after Wt to finish each CB's cycle, named for the capacity they align.
-    const std::uint32_t in0_pad = pad_to_fifo_base ? ((in0_t - (Wt % in0_t)) % in0_t) : 0;
-    const std::uint32_t out0_pad = pad_to_fifo_base ? ((out0_t - (Wt % out0_t)) % out0_t) : 0;
     const std::uint32_t exps_pad = pad_to_fifo_base ? (exps_t - Wt) : 0;
     const std::uint32_t attn_pad = exps_pad;  // in4_t is also round_up(Wt, ndst); reader pushes the pad
     const std::uint32_t scale_mask_pad = pad_to_fifo_base ? (exps_pad + ndst) : 0;  // im3_t = exps_t + ndst
@@ -150,9 +330,9 @@ void kernel_main() {
     static constexpr auto dfb_max_scaler = dfb::max_scaler;
     constexpr auto dfb_sum_scaler = dfb::sum_scaler;
     static constexpr auto dfb_exps = dfb::exps;
-    constexpr auto dfb_recipsumexps = dfb::recip_sum_exps;
+    static constexpr auto dfb_recipsumexps = dfb::recip_sum_exps;
     static constexpr auto dfb_in0 = dfb::in0;
-    constexpr auto dfb_out0 = dfb::out0;
+    static constexpr auto dfb_out0 = dfb::out0;
 #ifdef FUSED_SCALE_MASK
     constexpr auto dfb_fused_scale = dfb::fused_scale;
 #endif
@@ -330,6 +510,54 @@ void kernel_main() {
 #endif
 #ifdef MASK_PADDED_DATA
         {
+#ifdef EXACT_FP32_SOFTMAX
+            pack_reconfig_data_format(dfb_x);
+            if (Wt > 1) {
+                reconfig_data_format_srca(dfb_in0);
+                copy_init(dfb_in0);
+                const std::uint32_t unpadded_tiles = Wt - 1;
+                for (std::uint32_t tile_idx = 0; tile_idx < unpadded_tiles; tile_idx += ndst) {
+                    const std::uint32_t block_tiles = clamped_block_tiles(tile_idx, unpadded_tiles, ndst);
+                    dfb_in0_obj.wait_front(static_cast<uint16_t>(block_tiles));
+                    dfb_x_obj.reserve_back(static_cast<uint16_t>(block_tiles));
+                    tile_regs_acquire();
+                    for (std::uint32_t tile_in_block = 0; tile_in_block < block_tiles; ++tile_in_block) {
+                        copy_tile(dfb_in0, tile_in_block, tile_in_block);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    for (std::uint32_t tile_in_block = 0; tile_in_block < block_tiles; ++tile_in_block) {
+                        pack_tile(tile_in_block, dfb_x);
+                    }
+                    tile_regs_release();
+                    dfb_in0_obj.pop_front(static_cast<uint16_t>(block_tiles));
+                    dfb_x_obj.push_back(static_cast<uint16_t>(block_tiles));
+                }
+            }
+
+            // last tile of the row gets the -inf padding mask via exact FP32 SFPU add
+            dfb_in0_obj.wait_front(1);
+            dfb_mask_padded_obj.wait_front(1);
+            dfb_x_obj.reserve_back(1);
+            tile_regs_acquire();
+            reconfig_data_format_srca(dfb_in0);
+            copy_init(dfb_in0);
+            copy_tile(dfb_in0, 0, 0);
+            reconfig_data_format_srca(dfb_in0, dfb_mask_padded);
+            copy_init(dfb_mask_padded);
+            copy_tile(dfb_mask_padded, 0, 1);
+            add_binary_tile_init();
+            add_binary_tile(0, 1, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, dfb_x);
+            tile_regs_release();
+            dfb_in0_obj.pop_front(1);
+            dfb_x_obj.push_back(1);
+
+            calc_exact_fp32_softmax_row<dfb_x, dfb_max, dfb_exps, dfb_recipsumexps, dfb_out0>(
+                dfb_x_obj, dfb_max_obj, dfb_exps_obj, dfb_recipsumexps_obj, dfb_out0_obj, Wt, ndst);
+#else
             if (Wt > 1) {
                 ckl::eltwise_chain(
                     ckl::IterationShape::tiles(Wt - 1).block_size(ndst),
@@ -367,12 +595,23 @@ void kernel_main() {
             calc_numeric_stable<dfb_x, dfb_max_scaler, dfb_max, dfb_exps>(
                 dfb_x_obj, dfb_max_scaler_obj, dfb_max_obj, dfb_exps_obj, Wt, ndst);
 #endif
+#endif  // EXACT_FP32_SOFTMAX
         }
 #else  // !MASK_PADDED_DATA
         {
 // add numeric_stable
 // fuse exp with sub tiles
-#ifdef NUMERIC_STABLE
+#ifdef EXACT_FP32_SOFTMAX
+            calc_exact_fp32_softmax_row<dfb_in0, dfb_max, dfb_exps, dfb_recipsumexps, dfb_out0>(
+                dfb_in0_obj,
+                dfb_max_obj,
+                dfb_exps_obj,
+                dfb_recipsumexps_obj,
+                dfb_out0_obj,
+                Wt,
+                ndst,
+                /*init_formats=*/ncht == 0);
+#elif defined(NUMERIC_STABLE)
             calc_numeric_stable<dfb_in0, dfb_max_scaler, dfb_max, dfb_exps>(
                 dfb_in0_obj, dfb_max_scaler_obj, dfb_max_obj, dfb_exps_obj, Wt, ndst);
 #else
@@ -391,7 +630,9 @@ void kernel_main() {
 #endif  // MASK_PADDED_DATA
 #endif  // FUSED_SCALE_MASK
 
-        // SUM reduce with reciprocal post-processing (1/sum)
+        // SUM reduce with reciprocal post-processing (1/sum) and final normalization.
+        // Handled inside calc_exact_fp32_softmax_row() on the EXACT_FP32_SOFTMAX path.
+#ifndef EXACT_FP32_SOFTMAX
 #ifdef ARCH_QUASAR
         pack_init(dfb_recipsumexps);  // Quasar: retarget the packer to the reduce output (see calc_numeric_stable)
 #endif
@@ -428,6 +669,7 @@ void kernel_main() {
             ckl::input(dfb_recipsumexps, ckl::BroadcastDim::Col, ckl::WaitPolicy::Upfront, ckl::PopPolicy::AtEnd),
             ckl::output(dfb_out0, ckl::ReservePolicy::PerBlockSize, ckl::PushPolicy::PerBlockSize)>(
             ckl::IterationShape::tiles(Wt).block_size(ndst), dfb_exps_obj, dfb_recipsumexps_obj, dfb_out0_obj);
+#endif  // EXACT_FP32_SOFTMAX
 
         // Realign CBs before the next row when Wt does not fill them exactly.
         drain_dfb_pad(dfb_in0_obj, in0_pad);
