@@ -5,6 +5,8 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #include "autograd/auto_context.hpp"
 #include "autograd/tensor.hpp"
 #include "core/random.hpp"
@@ -614,6 +616,10 @@ TEST_F(RoPETest, RejectsRowsPastTheTables) {
     EXPECT_THAT(
         [&] { ops::rope(rows(32U), params, 1U); },
         ThrowsMessage<std::runtime_error>(HasSubstr("RoPE input needs 32 positions starting at 1")));
+    // An offset near the uint32 limit must not wrap the bounds check.
+    EXPECT_THAT(
+        [&] { ops::rope(rows(32U), params, std::numeric_limits<uint32_t>::max()); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("RoPE input needs 32 positions starting at 4294967295")));
 }
 
 }  // namespace ttml::modules::tests

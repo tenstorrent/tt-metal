@@ -161,7 +161,7 @@ autograd::TensorPtr rope(
 
     // The rotary kernel writes zeros for rows past the end of the tables, forward and backward, instead of failing.
     TT_FATAL(
-        token_position + seq_len <= params.sequence_length,
+        static_cast<uint64_t>(token_position) + seq_len <= params.sequence_length,
         "RoPE input needs {} positions starting at {}, but rope_params has tables for {} positions. Build rope_params "
         "for the longest sequence.",
         seq_len,
