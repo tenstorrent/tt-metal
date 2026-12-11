@@ -206,6 +206,16 @@ skip_1x4_on_galaxy = pytest.mark.skipif(
 )
 
 
+# The fused decode and the routed prefill (a single-row Blackhole mesh of 2 or more devices; QuietBox 2 in CI) and their
+# ops: the model takes none of them on a single-device system (fused_decode/config.py fused_decode_layout_supported,
+# experts/prefill_routed.py routed_prefill_mesh_supported). Their tests skip there (the P150 unit-test job, which they
+# would push past its timeout) and run in the QuietBox 2 job.
+skip_on_single_device = pytest.mark.skipif(
+    ttnn.get_num_devices() < 2,
+    reason="the model's fused decode / routed prefill paths need 2+ devices; the QuietBox 2 unit tests run these",
+)
+
+
 def parametrize_batch_seq(configs=None, ids=None):
     """Universal batch/seq parametrization"""
     configs = configs or [(1, 1), (1, 32)]

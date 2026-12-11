@@ -31,6 +31,23 @@ import torch
 _TT = Path(__file__).resolve().parents[2] / "tt"
 
 
+def _single_device_system():
+    """A system with ttnn and one device (P150): the model never runs the prefill on the fused decode streams there (a
+    QuietBox 2 path, fused_decode/config.py), so these checks skip and run in the QuietBox 2 unit tests (as
+    test_factory.skip_on_single_device; that module needs ttnn, which these checks do not)."""
+    try:
+        import ttnn
+    except ImportError:
+        return False
+    return ttnn.get_num_devices() < 2
+
+
+pytestmark = pytest.mark.skipif(
+    _single_device_system(),
+    reason="the model's fused decode / routed prefill paths need 2+ devices; the QuietBox 2 unit tests run these",
+)
+
+
 def _load(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)

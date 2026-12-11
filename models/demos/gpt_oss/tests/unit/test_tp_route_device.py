@@ -16,9 +16,14 @@ import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.gpt_oss.tt.experts.tp_route import TpRoute
 
+from ..test_factory import skip_on_single_device
+
 E, K, TILE = 32, 4, 32
 
-pytestmark = pytest.mark.skipif(not is_blackhole(), reason="the TP routing kernel runs on Blackhole")
+pytestmark = [
+    pytest.mark.skipif(not is_blackhole(), reason="the TP routing kernel runs on Blackhole"),
+    skip_on_single_device,
+]
 
 
 def reference(ids, spare):

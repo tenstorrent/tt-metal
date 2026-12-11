@@ -949,9 +949,7 @@
       tier: 2
     # Blackhole
     bh_p150:
-      # 436 s on 2026-12-07 (run 47819391442) before the one-copy prefill tests (stream_prefill_linear, routed padded
-      # rows, tp_route: +~2.5 min); with them the suite passed 10 min (run 47819398513).
-      timeout: 15
+      timeout: 10
       tier: 2
     bh_quietbox_2:
       # The suite takes ~10 min here (586 s on 2026-11-24): 10 left no margin.
