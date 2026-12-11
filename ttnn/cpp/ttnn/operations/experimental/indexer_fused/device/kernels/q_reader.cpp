@@ -73,11 +73,14 @@ void kernel_main() {
                 cb_push_back(cb, n);
             };
             if (b == 0) {
-                receive_const(cb_rot, 16, num_k_blocks);
+                receive_const(cb_rot, indexer_fused::kRopeTiles, num_k_blocks);
                 receive_const(cb_trans, 1, num_k_blocks + 1);
             }
             for (uint32_t c = 0; c < ncs; ++c) {
-                receive_const(cb_rope_cs, 4 * rope_rows, indexer_fused::qr_cs_round(b, c, num_k_blocks, ncs, rope));
+                receive_const(
+                    cb_rope_cs,
+                    indexer_fused::kRopeCsTiles * rope_rows,
+                    indexer_fused::qr_cs_round(b, c, num_k_blocks, ncs, rope));
             }
         }
     }

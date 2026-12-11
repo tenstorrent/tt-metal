@@ -90,19 +90,19 @@ Plan build_geometry(const PlanInputs& in) {
     p.G = in.sp_axis == 0 ? in.mesh_cols : in.mesh_rows;
     p.ring = in.ring && p.G >= 3;
     p.L = in.num_links;
-    p.S_t = in.S / 32;
+    p.S_t = in.S / tt::constants::TILE_HEIGHT;
     p.Rb = p.S_t / p.G;
-    p.Kt_a = in.Hs / 32;
-    p.Kt_q = in.Q / 32;
-    p.Nq_t = 4 * in.H;
-    p.Hw = in.H / 32;
-    p.E = 4 + p.Hw;
+    p.Kt_a = in.Hs / tt::constants::TILE_WIDTH;
+    p.Kt_q = in.Q / tt::constants::TILE_WIDTH;
+    p.Nq_t = kTileRowTiles * in.H;
+    p.Hw = in.H / tt::constants::TILE_WIDTH;
+    p.E = kTileRowTiles + p.Hw;
     p.gx = in.grid_x;
     p.gy = in.grid_y;
 
     constexpr uint32_t qx = kQGridX;
     TT_FATAL(qx < p.gx && kQGridYMax + 1 <= p.gy, "Q rectangle does not fit the grid");
-    const uint32_t unit = in.rope ? 4 : 1;
+    const uint32_t unit = in.rope ? kTileRowTiles : 1;  // RoPE: a Q core holds whole heads
     uint32_t num_q = 0;
     for (uint32_t n = qx; n <= qx * kQGridYMax; n += qx) {
         if (p.Nq_t % n == 0 && (p.Nq_t / n) % unit == 0) {
@@ -200,7 +200,7 @@ Plan build_geometry(const PlanInputs& in) {
     p.ports_crs = merged(p.ports);
     TT_FATAL(p.L > 0, "indexer_fused: num_links must be positive");
     p.mailbox_slots = tt::div_up(p.num_cells, p.L);
-    p.slot_tiles = std::max<uint32_t>(4, p.Hw);
+    p.slot_tiles = std::max<uint32_t>(kTileRowTiles, p.Hw);  // a k entry or a w entry
     return p;
 }
 
@@ -260,7 +260,7 @@ std::vector<CbSpec> q_cbs(const Plan& p, uint32_t kb_q, uint32_t rope_rows, uint
         push_rope_cbs(
             cbs,
             {cb::Q_ROPE_CS, cb::Q_ROT, cb::Q_TRANS, cb::Q_ROT_EXT, cb::Q_ROPE_IN},
-            out_depth * kTileRowTiles * out_rows,
+            out_depth * kRopeCsTiles * out_rows,
             out_rows * p.C / kTileRowTiles * kRopeK);
     }
     return cbs;
@@ -291,10 +291,7 @@ std::vector<CbSpec> a_cbs(const Plan& p, uint32_t depth_wp, uint32_t row_blocks)
         // cb_k_norm is pushed once per row block (indexed reads must not wrap)
         cbs.push_back({cb::K_NORM, f32, Rp * kTileRowTiles, 0});
         push_rope_cbs(
-            cbs,
-            {cb::A_ROPE_CS, cb::A_ROT, cb::A_TRANS, cb::A_ROT_EXT, cb::A_ROPE_IN},
-            kTileRowTiles * Rp,
-            kRopeK * Rp);
+            cbs, {cb::A_ROPE_CS, cb::A_ROT, cb::A_TRANS, cb::A_ROT_EXT, cb::A_ROPE_IN}, kRopeCsTiles * Rp, kRopeK * Rp);
     }
     return cbs;
 }
@@ -317,12 +314,12 @@ std::vector<CbSpec> exchange_cbs(const Plan& p, uint32_t row_blocks) {
 }
 
 std::vector<CbSpec> port_cbs(const Plan& p, uint32_t row_blocks) {
-    // port_reader's tables: per served cell a 32 B Cell and 2 * Rp 16 B Entries.
+    // port_reader's tables (port_tables_bytes): a PortCell and its block's PortEntries per served cell.
     const uint32_t Rp = ::indexer_fused::rows_per_block(p.R, row_blocks);
     return {
         {cb::PORT_STAGE, kExchangeDtype, kDepthPort * p.slot_tiles, 0},
         {cb::PORT_DESC, DataType::UINT32, kDepthPort, kDescBytes},
-        {cb::PORT_META, DataType::UINT32, 1, kMetaStride + (p.mailbox_slots * 32 * (1 + Rp))},
+        {cb::PORT_META, DataType::UINT32, 1, kMetaStride + ::indexer_fused::port_tables_bytes(p.mailbox_slots, Rp)},
     };
 }
 

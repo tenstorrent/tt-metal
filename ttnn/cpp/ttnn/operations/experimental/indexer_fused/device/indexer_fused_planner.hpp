@@ -20,6 +20,7 @@
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/specification/compute_modes.hpp>
 
+#include "kernels/indexer_fused_args.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
 
@@ -30,7 +31,17 @@ class MeshDevice;
 namespace ttnn::operations::experimental::indexer_fused::planner {
 
 // ---- Fixed blocking constants ----
-constexpr uint32_t kHeadDim = 128;  // D
+// Shared with the kernels (kernels/indexer_fused_args.hpp).
+using ::indexer_fused::kHeadDim;  // D
+using ::indexer_fused::kMetaStride;
+using ::indexer_fused::kRopeCsTiles;
+using ::indexer_fused::kRopeDim;
+using ::indexer_fused::kRopeExtTiles;
+using ::indexer_fused::kRopeK;
+using ::indexer_fused::kRopeTiles;
+using ::indexer_fused::kTileDim;
+using ::indexer_fused::kTileRowTiles;
+static_assert(kTileDim == tt::constants::TILE_HEIGHT && kTileDim == tt::constants::TILE_WIDTH);
 constexpr uint32_t kQGridX = 8;     // Q rectangle width, at logical (0, 1)
 constexpr uint32_t kQGridYMax = 8;
 constexpr uint32_t kMaxMatmulCores = 110;  // Blackhole matmul di/dt cap: Q cores + A cells
@@ -44,11 +55,6 @@ constexpr uint32_t kDepthPort = 8;
 constexpr uint32_t kWqbNoc1Bank = 4;  // half of this bank's Q cores read wq_b on NOC1 (bank-strided columns only)
 constexpr uint32_t kRopeRowsMax = 2;
 constexpr uint32_t kDepthRope = 2;
-constexpr uint32_t kRopeK = 6;
-constexpr uint32_t kTileRowTiles = kHeadDim / tt::constants::TILE_WIDTH;  // tiles of one 128-wide row
-constexpr uint32_t kRopeTiles = kTileRowTiles * kTileRowTiles;            // rotation: 4 x 4 tiles
-constexpr uint32_t kRopeExtTiles = kRopeK * kTileRowTiles;                // [T@Rot rows 0..1 ; Rot]: ROPE_K x 4 tiles
-constexpr uint32_t kMetaStride = 64;
 constexpr uint32_t kDescBytes = 32;
 constexpr uint32_t kL1Reserve = 64 * 1024;
 constexpr uint32_t kQSubblockDestLimit =

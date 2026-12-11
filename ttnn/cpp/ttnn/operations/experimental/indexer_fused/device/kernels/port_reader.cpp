@@ -24,13 +24,9 @@ struct Desc {
     uint32_t x, y, landing, sem, bytes, pad[3];
 };
 
-// Per-block tables live in cb_port_meta (L1), not on the RISC stack.
-struct Cell {
-    uint32_t x, y, count, served, base, idx, pad[2];  // count / served: this block's; base: served before it
-};
-struct Entry {
-    uint32_t src_off, bytes, landing, sem;
-};
+// Per-block tables live in cb_port_meta (L1), not on the RISC stack; the host sizes them (port_tables_bytes).
+using Cell = PortCell;
+using Entry = PortEntry;
 
 void kernel_main() {
     namespace ct = port_reader_ct;
@@ -58,7 +54,7 @@ void kernel_main() {
     constexpr uint32_t mbox_go_sem = get_compile_time_arg_val(ct::MBOX_GO_SEM);
     constexpr auto pos_args = TensorAccessorArgs<ct::COUNT>();
     constexpr uint32_t Rp = rows_per_block(R, row_blocks);
-    constexpr uint32_t max_entries = 2 * Rp;
+    constexpr uint32_t max_entries = max_block_entries(Rp);
 
     const uint32_t kv_addr = get_common_arg_val<uint32_t>(ca::KV_ADDR);
     const uint32_t p = get_common_arg_val<uint32_t>(ca::P);

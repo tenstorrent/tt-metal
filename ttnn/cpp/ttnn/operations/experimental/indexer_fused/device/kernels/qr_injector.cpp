@@ -84,7 +84,7 @@ void kernel_main() {
         }
         const uint32_t kv = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch)[0];
         // Rows p * Rb .. of this chip sit at table tile-rows u0 ..
-        u0 = indexer_fused::update_rows(kv, S, sp, s) / 32 + p * Rb;
+        u0 = (indexer_fused::update_rows(kv, S, sp, s) / indexer_fused::kTileDim) + (p * Rb);
     }
     // Class round c: K-block c % num_k_blocks of row block c / num_k_blocks.
     auto qr_blocks = indexer_fused::round_class(
@@ -115,8 +115,14 @@ void kernel_main() {
         const auto cos_t = TensorAccessor(cos_args, cos_addr, rope_tile_bytes);
         const auto sin_t = TensorAccessor(sin_args, sin_addr, rope_tile_bytes);
         auto rot_round = indexer_fused::round_class(
-            indexer_fused::Consecutive{num_k_blocks}, 1, cb_rot, 1, 16, rope_tile_bytes, [&](uint32_t, uint32_t dst) {
-                for (uint32_t t = 0; t < 16; ++t) {
+            indexer_fused::Consecutive{num_k_blocks},
+            1,
+            cb_rot,
+            1,
+            indexer_fused::kRopeTiles,
+            rope_tile_bytes,
+            [&](uint32_t, uint32_t dst) {
+                for (uint32_t t = 0; t < indexer_fused::kRopeTiles; ++t) {
                     noc_async_read_tile(t, rot, dst + t * rope_tile_bytes);
                 }
             });
@@ -129,7 +135,7 @@ void kernel_main() {
             rope_tile_bytes,
             [&](uint32_t, uint32_t dst) { noc_async_read_tile(0, trans, dst); });
         // Chunk c: cos rows then sin rows of rows c * rope_rows .. (chunks run on across the row blocks).
-        constexpr uint32_t chunk_tiles = 4 * rope_rows;
+        constexpr uint32_t chunk_tiles = indexer_fused::kRopeCsTiles * rope_rows;
         auto cs_chunks = indexer_fused::round_class(
             [](uint32_t c) {
                 constexpr uint32_t per = ncs > 0 ? ncs : 1;  // this branch compiles under nope too
@@ -141,10 +147,11 @@ void kernel_main() {
             chunk_tiles,
             rope_tile_bytes,
             [&](uint32_t c, uint32_t dst) {
-                const uint32_t page0 = 2 * (u0 + c * rope_rows);
-                for (uint32_t t = 0; t < 2 * rope_rows; ++t) {
+                constexpr uint32_t rot_tiles = indexer_fused::kRopeRotTiles * rope_rows;  // of cos, and of sin
+                const uint32_t page0 = indexer_fused::kRopeRotTiles * (u0 + c * rope_rows);
+                for (uint32_t t = 0; t < rot_tiles; ++t) {
                     noc_async_read_tile(page0 + t, cos_t, dst + t * rope_tile_bytes);
-                    noc_async_read_tile(page0 + t, sin_t, dst + (2 * rope_rows + t) * rope_tile_bytes);
+                    noc_async_read_tile(page0 + t, sin_t, dst + (rot_tiles + t) * rope_tile_bytes);
                 }
             });
         qr_blocks.prefetch(mc);

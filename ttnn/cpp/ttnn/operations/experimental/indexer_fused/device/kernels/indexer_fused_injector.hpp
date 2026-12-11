@@ -93,7 +93,7 @@ FORCE_INLINE RoundClass<RoundOf, Read> round_class(
     cb_reserve_back(cb, depth * slot_tiles);
     const uint32_t trid0 = next_read_trid;
     next_read_trid += depth;
-    ASSERT(next_read_trid <= 16);
+    ASSERT(next_read_trid <= NOC_MAX_TRANSACTION_ID + 1);  // transaction ids 1 .. NOC_MAX_TRANSACTION_ID
     return RoundClass<RoundOf, Read>{
         round_of, count, get_write_ptr(cb), depth, slot_tiles * tile_bytes, read, 0, 0, 0, trid0};
 }

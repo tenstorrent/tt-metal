@@ -120,7 +120,7 @@ void kernel_main() {
                 cb_pop_front(cb_q_interm, out_tiles);
             }
         } else {
-            constexpr uint32_t heads = C / 4;
+            constexpr uint32_t heads = C / indexer_fused::kTileRowTiles;
             DataflowBuffer in0(cb_qr_block), in1(cb_wqb_block), x(cb_q_interm), out(cb_q_out);
             DataflowBuffer cs(cb_rope_cs), rot(cb_rot), trans(cb_trans), ext(cb_rot_ext), rin(cb_rope_in);
             cb_reserve_back(cb_q_interm, Rbp * C);
@@ -149,14 +149,15 @@ void kernel_main() {
             }
             cb_wait_front(cb_q_interm, Rbp * C);
             for (uint32_t r = 0; r < Rbp; r += rope_rows) {
-                cb_wait_front(cb_rope_cs, 4 * rope_rows);
+                // A chunk of cb_rope_cs: the rope_rows rows' cos, then their sin.
+                cb_wait_front(cb_rope_cs, indexer_fused::kRopeCsTiles * rope_rows);
                 indexer_fused::rope_rotate_block<cb_q_interm, cb_rope_cs, cb_rope_in, cb_rot_ext, cb_q_out>(
-                    x, cs, rin, ext, out, rope_rows, heads, r * C, C, 0, 2 * rope_rows);
-                cb_pop_front(cb_rope_cs, 4 * rope_rows);
+                    x, cs, rin, ext, out, rope_rows, heads, r * C, C, 0, indexer_fused::kRopeRotTiles * rope_rows);
+                cb_pop_front(cb_rope_cs, indexer_fused::kRopeCsTiles * rope_rows);
             }
             cb_pop_front(cb_q_interm, Rbp * C);
             if (b + 1 == row_blocks) {
-                cb_pop_front(cb_rot_ext, 24);
+                cb_pop_front(cb_rot_ext, indexer_fused::kRopeExtTiles);
             }
         }
     }

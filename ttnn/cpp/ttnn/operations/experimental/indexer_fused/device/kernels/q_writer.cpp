@@ -43,7 +43,10 @@ void kernel_main() {
             const uint32_t in_sb = t % sb_tiles;
             const uint32_t i = r0 + (sb / in1_num_subblocks) * sb_h + in_sb / sb_w;
             const uint32_t n = n0 + ((sb % in1_num_subblocks) * sb_w + in_sb % sb_w) * col_stride;
-            noc_async_write_tile(((n / 4) * Rb + i) * 4 + n % 4, q, src + t * q_tile_bytes);
+            // q is (1, H, rows, 128): q tile column n is tile n % kTileRowTiles of head n / kTileRowTiles.
+            constexpr uint32_t head_tiles = indexer_fused::kTileRowTiles;
+            const uint32_t head = n / head_tiles;
+            noc_async_write_tile((((head * Rb) + i) * head_tiles) + (n % head_tiles), q, src + t * q_tile_bytes);
         }
         noc_async_writes_flushed();
         cb_pop_front(cb_q_out, out_tiles);

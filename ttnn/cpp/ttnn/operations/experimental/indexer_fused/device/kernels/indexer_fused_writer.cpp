@@ -61,7 +61,8 @@ void kernel_main() {
     constexpr uint32_t CG = sp * S;
     constexpr uint32_t w = S / G;
     constexpr uint32_t Rp = rows_per_block(R, row_blocks);
-    constexpr uint32_t MAX_ENTRIES = 2 * Rp;
+    constexpr uint32_t MAX_ENTRIES = max_block_entries(Rp);
+    constexpr uint32_t row_entry_tiles = kTileRowTiles + Hw;  // a row's k + w entry tiles (the planner's E)
 
     const uint32_t cache_addr = get_common_arg_val<uint32_t>(ca::CACHE_ADDR);
     const uint32_t weights_addr = get_common_arg_val<uint32_t>(ca::WEIGHTS_ADDR);
@@ -139,7 +140,7 @@ void kernel_main() {
     bool mailbox_open = serving == 0;
     const auto cache = TensorAccessor(cache_args, cache_addr, cache_tile_bytes);
     const auto weights = TensorAccessor(weights_args, weights_addr, weights_tile_bytes);
-    const uint32_t write_end = (valid + 31) / 32 * 32;
+    const uint32_t write_end = round_up(valid, kTileDim);
     const uint32_t batch = slot * num_layers + layer_idx;
     // Position tensors are the caller's contract (the host checks only ints): a slot or a row outside the cache skips
     // its write. The rows are still consumed, so the exchange and the CBs run as usual.
@@ -169,7 +170,7 @@ void kernel_main() {
         // the next cache row. Never blocks on one while another could proceed.
         uint32_t posted = 0, cached = 0;
         uint32_t land_pending = 0;
-        for (uint32_t c = 0; c < 4; ++c) {
+        for (uint32_t c = 0; c < kSyncArriveSlots; ++c) {  // landing class c = (part, dir), as the arrival counters
             land_pending |= exp.n[c >> 1][c & 1] > 0 ? 1u << c : 0;
         }
         while (posted < n_entries || land_pending != 0 || cached < n_fin) {
@@ -186,7 +187,7 @@ void kernel_main() {
             }
             if (land_pending != 0) {
                 invalidate_l1_cache();
-                for (uint32_t c = 0; c < 4; ++c) {
+                for (uint32_t c = 0; c < kSyncArriveSlots; ++c) {
                     const uint32_t part = c >> 1, dir = c & 1, n = exp.n[part][dir];
                     if (!(land_pending & (1u << c)) ||
                         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(arrive_addr[part][dir]) < n) {
@@ -194,26 +195,28 @@ void kernel_main() {
                     }
                     noc_semaphore_inc(get_noc_addr(arrive_addr[part][dir]), 0u - n);
                     const uint32_t cb = cb_land_first + c;
-                    const uint32_t tiles = Rp * (part == PART_K ? 4 : Hw);
+                    const uint32_t tiles = Rp * (part == PART_K ? kTileRowTiles : Hw);
                     cb_reserve_back(cb, tiles);
                     cb_push_back(cb, tiles);
                     land_pending &= ~(1u << c);
                 }
             }
-            if (cached < n_fin && cb_pages_available_at_front(cb_k_cache, 4)) {
+            if (cached < n_fin && cb_pages_available_at_front(cb_k_cache, kTileRowTiles)) {
                 const uint32_t pos = row_position(kv, S, sp, s, fin_rows[cached]);
                 const uint32_t local_row = (pos / CG) * w + pos % w;
-                if (slot_in_cache && pos >= kv && pos < write_end && local_row / 32 < T_local_tiles) {
-                    const uint32_t page = (batch * T_local_tiles + local_row / 32) * 4;
+                const uint32_t tile_row = local_row / kTileDim;
+                if (slot_in_cache && pos >= kv && pos < write_end && tile_row < T_local_tiles) {
+                    // A cache row is one tile-row of kTileRowTiles tiles.
+                    const uint32_t page = ((batch * T_local_tiles) + tile_row) * kTileRowTiles;
                     const uint32_t src = get_read_ptr(cb_k_cache);
-                    for (uint32_t j = 0; j < 4; ++j) {
+                    for (uint32_t j = 0; j < kTileRowTiles; ++j) {
                         noc_async_write_tile(page + j, cache, src + j * cache_tile_bytes);
                     }
                     if constexpr (row_blocks > 1) {
                         noc_async_writes_flushed();
                     }
                 }
-                cb_pop_front(cb_k_cache, 4);
+                cb_pop_front(cb_k_cache, kTileRowTiles);
                 ++cached;
             }
         }
@@ -238,12 +241,12 @@ void kernel_main() {
             // The ports have pulled this block's entries: release cb_kw_send (padded to its end by the compute).
             noc_semaphore_wait_min(
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(pulled_sem)), posted_total);
-            cb_wait_front(cb_kw_send, Rp * (4 + Hw));
-            cb_pop_front(cb_kw_send, Rp * (4 + Hw));
+            cb_wait_front(cb_kw_send, Rp * row_entry_tiles);
+            cb_pop_front(cb_kw_send, Rp * row_entry_tiles);
             // The compute has consumed this block's landings once their pages are free again.
-            for (uint32_t c = 0; c < 4; ++c) {
+            for (uint32_t c = 0; c < kSyncArriveSlots; ++c) {
                 if (exp.n[c >> 1][c & 1] > 0) {
-                    cb_reserve_back(cb_land_first + c, Rp * ((c >> 1) == PART_K ? 4 : Hw));
+                    cb_reserve_back(cb_land_first + c, Rp * ((c >> 1) == PART_K ? kTileRowTiles : Hw));
                 }
             }
             for (uint32_t port = 0; port < 2 * L; ++port) {

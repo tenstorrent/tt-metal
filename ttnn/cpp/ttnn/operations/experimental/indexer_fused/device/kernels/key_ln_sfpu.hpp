@@ -14,11 +14,21 @@
 
 #include <cstdint>
 
+#include "indexer_fused_args.hpp"
+
 #ifdef TRISC_MATH
 #include "sfpi.h"
 #include "ckernel_ops.h"
 
 namespace ckernel::sfpu {
+
+// A row's 4 tiles as SFPU vectors: per 4-row group, kKeyLnVecsPerTile vectors per tile (2 faces x even / odd
+// columns); a face holds kKeyLnRowGroups 4-row groups; a tile is two face halves (rows 0..15, 16..31).
+static_assert(::indexer_fused::kTileRowTiles == 4, "key_ln_off addresses a 4-tile row");
+constexpr int kKeyLnVecsPerTile = 4;
+constexpr int kKeyLnRowVecs = ::indexer_fused::kTileRowTiles * kKeyLnVecsPerTile;
+constexpr int kKeyLnRowGroups = 4;
+constexpr int kKeyLnFaceHalves = 2;
 
 sfpi_inline sfpi::vFloat key_ln_hsum(sfpi::vFloat v) {
     sfpi::vFloat t = sfpi::subvec_shflror1(v);
@@ -66,7 +76,7 @@ inline void key_ln_macro_init() {
 
 template <int K = 0>
 sfpi_inline void key_ln_apply_macro() {
-    if constexpr (K < 16) {
+    if constexpr (K < kKeyLnRowVecs) {
         TTI_SFPLOADMACRO((0 << 2) | (KEY_LN_VD & 3), 0, ADDR_MOD_7, (2 * key_ln_off(K)) | (KEY_LN_VD >> 2));
         key_ln_apply_macro<K + 1>();
     } else {
@@ -79,23 +89,23 @@ sfpi_inline void key_ln_apply_macro() {
 template <std::uint32_t EPS_BITS>
 inline void calculate_key_ln() {
     constexpr float eps = __builtin_bit_cast(float, EPS_BITS);
-    constexpr float inv_n = 1.0f / 128.0f;
+    constexpr float inv_n = 1.0f / static_cast<float>(::indexer_fused::kHeadDim);
     key_ln_macro_init();
 #pragma GCC unroll 0
-    for (int h = 0; h < 2; ++h) {
+    for (int h = 0; h < kKeyLnFaceHalves; ++h) {
 #pragma GCC unroll 0
-        for (int q = 0; q < 4; ++q) {
+        for (int q = 0; q < kKeyLnRowGroups; ++q) {
             sfpi::vFloat s0 = sfpi::dst_reg[key_ln_off(0)];
             sfpi::vFloat s1 = sfpi::dst_reg[key_ln_off(1)];
 #pragma GCC unroll 16
-            for (int k = 2; k < 16; k += 2) {
+            for (int k = 2; k < kKeyLnRowVecs; k += 2) {
                 s0 += sfpi::dst_reg[key_ln_off(k)];
                 s1 += sfpi::dst_reg[key_ln_off(k + 1)];
             }
             sfpi::vFloat m = key_ln_hsum(s0 + s1) * inv_n;
             sfpi::vFloat q0 = 0.0f, q1 = 0.0f;
 #pragma GCC unroll 16
-            for (int k = 0; k < 16; k += 2) {
+            for (int k = 0; k < kKeyLnRowVecs; k += 2) {
                 sfpi::vFloat c0 = sfpi::dst_reg[key_ln_off(k)] - m;
                 sfpi::vFloat c1 = sfpi::dst_reg[key_ln_off(k + 1)] - m;
                 q0 = c0 * c0 + q0;

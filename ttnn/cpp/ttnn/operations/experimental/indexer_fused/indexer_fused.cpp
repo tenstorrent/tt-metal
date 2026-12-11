@@ -161,8 +161,7 @@ void check_cache_rows(const planner::Plan& plan, uint32_t kv, uint32_t valid, co
     }
     const uint32_t chunk = plan.sp * plan.in.S;
     const uint32_t w = plan.in.S / plan.G;
-    const uint32_t end = std::min(
-        (valid + tt::constants::TILE_HEIGHT - 1) / tt::constants::TILE_HEIGHT * tt::constants::TILE_HEIGHT, kv + chunk);
+    const uint32_t end = std::min(::indexer_fused::round_up(valid, tt::constants::TILE_HEIGHT), kv + chunk);
     if (end <= kv) {
         return;
     }
@@ -330,7 +329,7 @@ Resolved resolve(
     }
     const uint32_t S = hs[2];
     const uint32_t Hs = hs[3];
-    if (S % (32 * G) != 0 || Hs % 32 != 0) {
+    if (S % (tt::constants::TILE_HEIGHT * G) != 0 || Hs % tt::constants::TILE_WIDTH != 0) {
         value_error(fmt::format(
             "indexer_fused: S={} must split into whole tiles over G={}, Hs={} must be tile-aligned", S, G, Hs));
     }
@@ -340,19 +339,19 @@ Resolved resolve(
     }
     const uint32_t Q = wqb_shape[-2];
     const uint32_t HD = wqb_shape[-1];
-    if (Q % 32 != 0 || HD % (32 * planner::kHeadDim) != 0) {
+    if (Q % tt::constants::TILE_WIDTH != 0 || HD % (tt::constants::TILE_WIDTH * planner::kHeadDim) != 0) {
         value_error(
             fmt::format("indexer_fused: wq_b must be (Q, H*128) with H % 32 == 0, got {}", shape_list(wqb_shape)));
     }
     const uint32_t H = HD / planner::kHeadDim;
     // The head-weight projection computes a row's H / 32 tiles as one fp32 DEST subblock.
     refuse_unless(
-        H / 32 <= planner::kQSubblockDestLimit,
+        H / tt::constants::TILE_WIDTH <= planner::kQSubblockDestLimit,
         "H (head weights)",
         H,
         "H <= 128: a row's H / 32 head-weight tiles in one fp32 DEST subblock");
     constexpr uint32_t D = planner::kHeadDim;
-    const uint32_t Rb = S / (32 * G);
+    const uint32_t Rb = S / (tt::constants::TILE_HEIGHT * G);
     if (row_blocks.has_value() && (*row_blocks < 1 || Rb % static_cast<uint32_t>(*row_blocks) != 0)) {
         value_error(fmt::format(
             "indexer_fused: row_blocks={} must divide the {} tile rows of a TP rank (S / (32 * G))", *row_blocks, Rb));
@@ -378,9 +377,10 @@ Resolved resolve(
         r.cos = rope_tensors->at("cos_matrix");
         r.sin = rope_tensors->at("sin_matrix");
         r.trans = rope_tensors->at("trans_matrix");
-        expect.push_back({"cos_matrix", &*r.cos, {64}});
-        expect.push_back({"sin_matrix", &*r.sin, {64}});
-        expect.push_back({"trans_matrix", &*r.trans, {32, 32}});
+        // cos / sin: (..., kRopeDim), the rotated channels of a row; trans_matrix: the channel-pair swap T, one tile.
+        expect.push_back({"cos_matrix", &*r.cos, {planner::kRopeDim}});
+        expect.push_back({"sin_matrix", &*r.sin, {planner::kRopeDim}});
+        expect.push_back({"trans_matrix", &*r.trans, {tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH}});
         expect.push_back({"rotation", &*rotation, {D, D}});
         for (size_t i = 3; i < expect.size(); ++i) {
             const Tensor& t = *expect[i].tensor;
@@ -411,7 +411,7 @@ Resolved resolve(
     const auto& cs = index_kv_cache.logical_shape();
     const bool cache_bad_before_div = index_kv_cache.dtype() != DataType::BFLOAT8_B ||
                                       index_kv_cache.layout() != Layout::TILE || cs.rank() != 4 || cs[1] != 1 ||
-                                      cs[3] != D || cs[2] % 32 != 0;
+                                      cs[3] != D || cs[2] % tt::constants::TILE_HEIGHT != 0;
     if (num_layers <= 0) {
         value_error(fmt::format("indexer_fused: num_layers must be positive, got {}", num_layers));
     }

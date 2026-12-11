@@ -51,6 +51,38 @@ constexpr uint32_t RELAY_ACC = 38;
 constexpr uint32_t MAX_ID = RELAY_ACC;
 }  // namespace cb
 
+// ---- Geometry shared by the host and the kernels ----
+// The op is laid out for a 128-wide head (the host refuses others): a k row and a q head are kTileRowTiles tiles.
+// Kernels whose layout depends on that exact width (the fp32 row held in DEST[0..3], key_ln_sfpu's addressing)
+// static_assert it.
+constexpr uint32_t kTileDim = 32;  // tile height and width (the host checks it against tt::constants)
+constexpr uint32_t kHeadDim = 128;
+constexpr uint32_t kTileRowTiles = kHeadDim / kTileDim;         // tiles of one 128-wide row
+constexpr uint32_t kRopeTiles = kTileRowTiles * kTileRowTiles;  // the 128 x 128 rotation: 4 x 4 tiles
+// RoPE (interleaved) rotates a row's first kRopeDim channels (tiles x0, x1); the rest (x2, x3) pass through. cos and
+// sin are kRopeDim wide: a row's cos + sin is kRopeCsTiles tiles. One row of the rope matmul's in0 is [x0*s, x1*s,
+// x0*c, x1*c, x2, x3] (kRopeK tiles: the sin, cos and pass-through slots), against cb_rot_ext = [T @ Rot rows 0..1 ;
+// Rot] (kRopeK x kTileRowTiles tiles).
+constexpr uint32_t kRopeDim = 64;
+constexpr uint32_t kRopeRotTiles = kRopeDim / kTileDim;  // x0, x1
+constexpr uint32_t kRopeCsTiles = 2 * kRopeRotTiles;     // cos, then sin, of one row
+constexpr uint32_t kRopeSinSlot = 0;
+constexpr uint32_t kRopeCosSlot = kRopeRotTiles;
+constexpr uint32_t kRopePassSlot = 2 * kRopeRotTiles;
+constexpr uint32_t kRopeK = kRopePassSlot + (kTileRowTiles - kRopeRotTiles);
+constexpr uint32_t kRopeExtTiles = kRopeK * kTileRowTiles;
+static_assert(kRopeK == 6 && kRopeExtTiles == 24);
+// Stride of the position words in cb_meta / cb_meta_writer, and the head of cb_port_meta.
+constexpr uint32_t kMetaStride = 64;
+
+// One round-up for both sides of this header (api/alignment.h is device-only, tt-metalium/utils/math.hpp host-only).
+constexpr uint32_t round_up(uint32_t x, uint32_t m) {  // allow-redefined-helper: shared host + device header
+    return (x + m - 1) / m * m;
+}
+
+// Entries of one row block in an A cell's send order: a k entry and a w entry per row.
+constexpr uint32_t max_block_entries(uint32_t Rp) { return 2 * Rp; }
+
 // cb::SYNC, in 16 B slots at the same L1 address on every A cell and port of every chip (an exchange CB): the A cells'
 // arrival counters [(k, fwd), (k, bwd), (w, fwd), (w, bwd)], then the ports' mailbox (a slot per served cell). Each
 // owner zeroes its slots at the start of the call, before it lets anything increment them.
@@ -58,9 +90,24 @@ constexpr uint32_t kSyncSlotBytes = 16;
 constexpr uint32_t kSyncArriveSlots = 4;
 
 // The A writer's per-block tables, in cb_meta_writer past its three position words (L1, not the RISC stack): each
-// entry's direction and end tile in send order (2 * Rp entries each), then the block's fin-k rows (Rp); uint32 each,
-// padded to 64 B.
-constexpr uint32_t writer_tables_bytes(uint32_t Rp) { return ((5 * Rp * 4) + 63) / 64 * 64; }
+// entry's direction and end tile in send order (max_block_entries each), then the block's fin-k rows (Rp); uint32 each,
+// padded to kMetaStride.
+constexpr uint32_t writer_tables_bytes(uint32_t Rp) {
+    return round_up(((2 * max_block_entries(Rp)) + Rp) * static_cast<uint32_t>(sizeof(uint32_t)), kMetaStride);
+}
+
+// The port reader's per-block tables, in cb_port_meta past its kMetaStride head (L1, not the RISC stack): a Cell per
+// served cell, then max_block_entries Entries per served cell.
+struct PortCell {
+    uint32_t x, y, count, served, base, idx, pad[2];  // count / served: this block's; base: served before it
+};
+struct PortEntry {
+    uint32_t src_off, bytes, landing, sem;
+};
+static_assert(sizeof(PortCell) == 32 && sizeof(PortEntry) == 16);
+constexpr uint32_t port_tables_bytes(uint32_t cells, uint32_t Rp) {
+    return cells * static_cast<uint32_t>(sizeof(PortCell) + (max_block_entries(Rp) * sizeof(PortEntry)));
+}
 
 // Kernel order in each program: QR_INJ, the Q readers (one per Q NoC group), Q_COMPUTE, the Q writers (one per
 // group), then KW_INJ, A_READER, A_COMPUTE, A_WRITER, PORT_READER, PORT_SENDER. n = number of Q NoC groups (1 or 2).
