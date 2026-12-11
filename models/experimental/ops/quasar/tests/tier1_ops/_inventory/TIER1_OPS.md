@@ -2,7 +2,7 @@
 
 - extracted records: 19398 from 16 cluster files
 - EXCLUDED shapeless call-site-scan records (need tracing): {'tt_dit': 1906, 'tt_dit approx encoder (superseded by tt_dit_encoders)': 11}
-- distinct ops: 222; merged cases: 1128 (single-device 969, multi-device 159)
+- distinct ops: 222; merged cases: 1128 (single-device 967, multi-device 161)
 - case status: ready 1004, unresolved-but-op-covered 124, needs hand-authored shapes 0
 - ops with no kernel-key family yet (exact-signature dedupe only): 0
 - key errors: 0

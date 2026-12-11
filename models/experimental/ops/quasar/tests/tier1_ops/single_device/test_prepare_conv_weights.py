@@ -62,11 +62,12 @@ CASES = [
                 "kind": "Conv2dSliceConfig",
                 "fields": {"num_slices": 1, "slice_type": "Conv2dDRAMSliceWidth"},
             },
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
         "notes": (
-            "once per (b,h,w,num_slices) per Conv2d instance; first forward | shrink: key HOS"
-            "T_ONLY; shapes unchanged"
+            "once per (b,h,w,num_slices) per Conv2d instance; first forward | device=mesh_dev"
+            "ice restored (dropped by extraction) | shrink: key HOST_ONLY; shapes unchanged"
         ),
         "id": "00_512x32x3x3_bf16_i-host_e0bac5",
         "kernel_key": ["HOST_ONLY", "prepare_conv_weights"],

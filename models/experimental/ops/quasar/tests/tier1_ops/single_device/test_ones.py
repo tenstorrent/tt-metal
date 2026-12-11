@@ -29,9 +29,13 @@ CASES = [
         "mesh": {"shape": [1, 1], "model_mesh": [2, 2]},
         "multi_device": False,
         "args": [{"k": "lit", "v": [2, 32]}],
-        "kwargs": {"dtype": {"k": "dtype", "v": "BFLOAT16"}, "layout": {"k": "layout", "v": "TILE"}},
+        "kwargs": {
+            "dtype": {"k": "dtype", "v": "BFLOAT16"},
+            "layout": {"k": "layout", "v": "TILE"},
+            "device": {"k": "lit", "v": "mesh_device"},
+        },
         "outs": [],
-        "notes": " | shrink: shrunk",
+        "notes": " | device=mesh_device restored (dropped by extraction) | shrink: shrunk",
         "id": "00_ca1fe2",
         "kernel_key": ["HOST_ONLY:full_impl(host build + upload)", "BFLOAT16", "TILE", "I:DRAM"],
         "covers": {

@@ -38,9 +38,13 @@ CASES = [
                 "mem": {"layout": "INTERLEAVED", "buffer": "HOST", "shard": None},
             },
             "C_in_block": {"k": "lit", "v": 32},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
-        "notes": ("from_torch on host (no device) then prepared on device | shrink: shrunk (key pre" "served)"),
+        "notes": (
+            "from_torch on host (no device) then prepared on device | device=mesh_device rest"
+            "ored (dropped by extraction) | shrink: shrunk (key preserved)"
+        ),
         "id": "00_32x64x3x3x3_bf16_i-host_184bc7",
         "kernel_key": [
             "DEVICE_CHAIN:prepare_conv3d_weights",

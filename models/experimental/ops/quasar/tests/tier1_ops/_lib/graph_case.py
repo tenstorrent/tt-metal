@@ -1232,6 +1232,14 @@ def _const(value, dtype=torch.int32):
     return lambda spec, case: torch.full(spec["shape"], value, dtype=dtype)
 
 
+def _qkv_full_capacity(spec, case):
+    """with_carry's exclusive global valid end at full capacity: local rows x SP ranks (a nonempty interval)."""
+    rows = case["args"][0]["shape"][1]
+    axis = int(_lit(case, "sequence_parallel_axis") or 0)
+    ranks = case["mesh"]["shape"][axis] if case.get("multi_device") else 1
+    return torch.full(spec["shape"], rows * ranks, dtype=torch.int32)
+
+
 def _binary_mask(spec, case):
     return torch.randint(0, 2, spec["shape"]).to(torch.bfloat16)
 
@@ -1309,6 +1317,8 @@ INDEX_VALUES = {
     ("ttnn.experimental.deepseek_prefill.update_padded_kv_cache", "slot_idx"): _const(0),
     ("ttnn.experimental.deepseek_prefill.update_padded_kv_cache", "kv_actual_global"): _const(1),
     ("ttnn.experimental.kda.qkv_causal_conv1d_silu", "actual_start"): _const(0),
+    ("ttnn.experimental.kda.qkv_causal_conv1d_silu_with_carry", "actual_start"): _const(0),
+    ("ttnn.experimental.kda.qkv_causal_conv1d_silu_with_carry", "actual_end"): _qkv_full_capacity,
 }
 
 # Float inputs that must avoid a domain edge for a meaningful golden (log/sqrt/rsqrt/reciprocal of
@@ -3108,6 +3118,35 @@ def _last_row_offset(ctx, args, kwargs):
     return ttnn.CoreCoord(0, gy - 1)
 
 
+def _qkv_exchange_buffer(ctx, args, kwargs):
+    """qkv_causal_conv1d_silu_with_carry's persistent fabric landing buffer (glm53 ttkda/kda.py:_HistoryExchange):
+    [1, 15 (qkv_conv::exchange_rows), Q+K+V] bf16 ROW_MAJOR DRAM, zeros."""
+    channels = sum(int(w) for w in args[6:9])
+    buf = ttnn.zeros(
+        (1, 15, channels),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=ctx.mesh_device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    ctx.keepalive.append(buf)
+    return buf
+
+
+def _qkv_exchange_semaphores(ctx, args, kwargs):
+    """Its 4 global semaphores (qkv_causal_conv1d_silu.cpp:134-150) on the exchange core, in L1_SMALL when the
+    mesh has one (as _HistoryExchange.allocate does: a fabric mux may overwrite raw L1 below it)."""
+    mod = ttnn._ttnn.operations.experimental
+    if quasar_copies_enabled():
+        mod = mod.quasar
+    core = mod.kda.qkv_causal_conv1d_silu_exchange_core(ctx.mesh_device.compute_with_storage_grid_size())
+    cores = ttnn.CoreRangeSet({ttnn.CoreRange(core, core)})
+    buffer_type = ttnn.BufferType.L1_SMALL if U.L1_SMALL_SIZE > 0 else ttnn.BufferType.L1
+    sems = [ttnn.create_global_semaphore(ctx.mesh_device, cores, 0, buffer_type) for _ in range(4)]
+    ctx.keepalive.extend(sems)
+    return sems
+
+
 _AG2 = {"multi_device_global_semaphore": _sems(2)}
 _RS3 = {"multi_device_global_semaphore": _sems(3)}
 
@@ -3130,6 +3169,10 @@ REQUIRED_ARGS = {
     "ttnn.experimental.neighbor_pad_halo": (
         {"h_neighbor_semaphore": _sem1, "barrier_semaphore": _sem1, "w_neighbor_semaphore": _sem1},
         2,
+    ),
+    "ttnn.experimental.kda.qkv_causal_conv1d_silu_with_carry": (
+        {"exchange_buffer": _qkv_exchange_buffer, "exchange_semaphores": _qkv_exchange_semaphores},
+        9,
     ),
 }
 

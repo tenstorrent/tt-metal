@@ -35,9 +35,12 @@ CASES = [
             "layout": {"k": "layout", "v": "ROW_MAJOR"},
             "dtype": {"k": "dtype", "v": "BFLOAT16"},
             "memory_config": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None, "k": "mem"},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
-        "notes": "device=mesh_device kwarg omitted | shrink: shrunk",
+        "notes": (
+            "device=mesh_device kwarg omitted | device=mesh_device restored (dropped by extra" "ction) | shrink: shrunk"
+        ),
         "id": "00_7e8363",
         "kernel_key": ["FullInterleavedProgramFactory", "BFLOAT16", "ROW_MAJOR", "I:DRAM"],
         "covers": {

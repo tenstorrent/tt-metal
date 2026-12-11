@@ -1603,7 +1603,32 @@ def _dgn_stats_shrink(rec):
     g = _lit(_get(rec, "num_groups"), None)
     if not _is_t(a) or g is None or _has_expr(a):
         return rec
-    _dgn_resize(rec, TILE, *_dgn_pick(a["shape"][-1], int(g)))
+    nc, ng = _dgn_pick(a["shape"][-1], int(g))
+    _dgn_resize(rec, TILE, nc, ng)
+    if rec.get("multi_device"):
+        # The buffer exists only for a cluster axis of > 1 device (cpp:78-82 returns None at width 1): keep 2 ranks.
+        axis = int(_lit(_get(rec, "cluster_axis"), 1))
+        mesh = [1, 1]
+        mesh[axis] = 2
+        rec.setdefault("mesh", {})["shape"] = mesh
+        if isinstance(rec.get("ccl"), dict):
+            rec["ccl"]["ring_size"] = 2
+        # make_stats_tensor_spec (cpp:120-128): one fp32 ROW_MAJOR page per rank of num_masters 64 B-aligned
+        # sub-sticks; num_masters = compute_num_virtual_cols(grid_x, G, C) on the 8x4 tt-sim grid.
+        # (groupnorm_grid_utils.cpp:146-152).
+        nvc = next((v for v in range(min(QUASAR_GRID[0], ng), 0, -1) if ng % v == 0 and (nc // v) % TILE == 0), 0)
+        if nvc:
+            stick_bytes = -(-(ng // nvc) * 4 // 64) * 64
+            rec["outs"] = [
+                {
+                    "k": "t",
+                    "shape": [1, 1, 2, nvc * stick_bytes // 4],
+                    "dtype": "FLOAT32",
+                    "layout": "ROW_MAJOR",
+                    "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
+                }
+            ]
+        _note(rec, f"mesh -> {mesh} (2 ranks on cluster_axis {axis})")
     return rec
 
 
@@ -2182,8 +2207,14 @@ def _examples():
     ex["dit_gn_stats_buffer"] = {
         "op": "ttnn.experimental.dit_fused_distributed_groupnorm_create_stats_buffer",
         "mesh": {"shape": [2, 2], "skus": ["bh_quietbox_2"]},
-        "multi_device": False,
-        "args": [_t([1, 1, 8192, 256]), {"k": "lit", "v": 16}, {"k": "lit", "v": 1}],
+        "multi_device": True,
+        "ccl": {"cluster_axis": 1, "topology": "Linear", "num_links": 1, "dim": None, "ring_size": 2},
+        "args": [
+            _t([1, 1, 8192, 256]),
+            {"k": "lit", "v": 16},
+            {"k": "lit", "v": 1},
+            {"k": "lit", "v": "mesh_device"},
+        ],
         "kwargs": {},
         "outs": [{"k": "lit", "v": "stats buffer"}],
     }
@@ -2259,7 +2290,10 @@ if __name__ == "__main__":
     assert _get(shrink(ex["dit_gn_vae_ring2_c512"]), "input_tensor")["shape"][-1] == 32
     assert keys["dit_gn_vae_ring2"] != keys["dit_gn_vae_ring2_c512"]
     assert keys["dit_gn_stats_buffer"][0] == "HOST_ONLY"
-    assert _get(shrink(ex["dit_gn_stats_buffer"]), "input_tensor")["shape"][-1] == 32
+    sb = shrink(ex["dit_gn_stats_buffer"])
+    assert _get(sb, "input_tensor")["shape"][-1] == 32
+    assert sb["mesh"]["shape"] == [1, 2] and sb["ccl"]["ring_size"] == 2, sb["mesh"]
+    assert sb["outs"][0]["shape"] == [1, 1, 2, 16], sb["outs"]  # C 32, G 1: 1 master, one 64 B stick
     fr = shrink(ex["galaxy_fused_rms_attn"])
     assert fr["mesh"]["shape"] == [1, 4] and fr["ccl"]["ring_size"] == 4 and fr["ccl"]["wraps"], fr["mesh"]
     assert _cores(fr) == 4 and _get(fr, "input_tensor")["dtype"] == "BFLOAT16"

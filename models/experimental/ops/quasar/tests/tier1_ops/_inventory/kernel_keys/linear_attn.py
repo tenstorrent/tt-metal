@@ -469,7 +469,12 @@ def _shrink_sigmoid_gated_rms_norm(rec, out):
     bh, T, V = _shape(x)
     B = max(1, bh // max(H, 1))
     x["shape"] = [1, TILE, V]
+    # gate_column_offset is only the reader CT gate_offset_tiles (an address offset, factory.cpp:119, reader :51):
+    # keep a non-zero offset non-zero, one tile wide.
     off = int(_val(out, "gate_column_offset", 0))
+    if off:
+        off = TILE
+        _set(out, "gate_column_offset", _lit(off))
     g["shape"] = [1, TILE, off + V]
     _set(out, "num_heads", _lit(1))
     _note(out, "shrink: B*H %d->1 (B %d, H %d), T %d->32 (1 row tile, 1 core)" % (bh, B, H, T))
@@ -569,6 +574,8 @@ def _shrink_qkv_conv(rec, out):
         m = [1, 1]
         m[sp_axis] = sp_new
         out.setdefault("mesh", {})["shape"] = m
+        if isinstance(out.get("ccl"), dict):
+            out["ccl"]["ring_size"] = sp_new
         msg.append("mesh -> %s (SP axis %d keeps sp>1)" % (m, sp_axis))
     else:
         out.setdefault("mesh", {})["shape"] = [1, 1]
@@ -1602,6 +1609,12 @@ if __name__ == "__main__":
     check(qkv_recs, collapse=[(0, 1, 2)], distinct=[(0, 3), (0, 4), (4, 5), (4, 6)])
     s = shrink(qkv_recs[4])
     assert _mesh(s) == [2, 1] and _shape(_t(s, "input")) == [1, 32, 96], (s["mesh"], s["notes"])
+    # merge.py puts the SP axis on mesh dim 1 (mesh [8,4] axis 0 -> [4,8] axis 1): the shrunk mesh follows it
+    qn = qkv(256, 8336, 2048, 2048, 2048, op=QW, mesh=(4, 8), end=True)
+    qn["kwargs"]["sequence_parallel_axis"] = _lit(1)
+    s = shrink(qn)
+    assert kernel_key(qn) == kernel_key(qkv_recs[4])[:4] + (("actual_end", True),) + kernel_key(qkv_recs[4])[5:]
+    assert _mesh(s) == [1, 2] and kernel_key(s) == kernel_key(qn), (s["mesh"], s["notes"])
 
     # ---------------- KDA chain (glm53) ----------------
     K_ = "ttnn.experimental.kda."
@@ -1716,6 +1729,15 @@ if __name__ == "__main__":
     )
     s = shrink(kda_recs[8])
     assert "1 -> " not in s["notes"] and _shape(_t(s, "initial_state")) == [1, 128, 64], s["notes"]
+    # glm53 ttKDA epilogue: gate = the fused projection, read from gate_column_offset (address-only CT arg)
+    sg = R(
+        K_ + "sigmoid_gated_rms_norm",
+        [T_([16, 32, 128]), T_([1, 32, 8336]), T_([128]), _lit(16)],
+        {"gate_column_offset": _lit(6272), "output_dtype": {"k": "dtype", "v": BF}},
+    )
+    s = shrink(sg)
+    assert kernel_key(s) == kernel_key(kda_recs[2]), (kernel_key(s), kernel_key(kda_recs[2]))
+    assert _val(s, "gate_column_offset") == 32 and _shape(_t(s, "gate")) == [1, 32, 160], s["notes"]
 
     # ---------------- unresolved + ring delegation ----------------
     u = R(

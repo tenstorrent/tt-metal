@@ -83,9 +83,13 @@ CASES = [
             "fill_value": {"k": "lit", "v": 0.5},
             "layout": {"k": "layout", "v": "TILE"},
             "dtype": {"k": "dtype", "v": "FLOAT32"},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
-        "notes": ("timestep per step (fill_value=t, a python float timestep; 0.5 representative) | " "shrink: shrunk"),
+        "notes": (
+            "timestep per step (fill_value=t, a python float timestep; 0.5 representative) | "
+            "device=mesh_device restored (dropped by extraction) | shrink: shrunk"
+        ),
         "id": "02_01bb3e",
         "kernel_key": ["HOST_ONLY:full_impl(host build + upload)", "FLOAT32", "TILE", "I:DRAM"],
         "covers": {

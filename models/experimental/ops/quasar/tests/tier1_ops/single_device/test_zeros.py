@@ -29,9 +29,16 @@ CASES = [
         "mesh": {"shape": [1, 1], "model_mesh": [4, 8]},
         "multi_device": False,
         "args": [{"k": "lit", "v": [1, 1, 32, 32]}],
-        "kwargs": {"dtype": {"k": "dtype", "v": "BFLOAT16"}, "layout": {"k": "layout", "v": "ROW_MAJOR"}},
+        "kwargs": {
+            "dtype": {"k": "dtype", "v": "BFLOAT16"},
+            "layout": {"k": "layout", "v": "ROW_MAJOR"},
+            "device": {"k": "lit", "v": "mesh_device"},
+        },
         "outs": [],
-        "notes": "source table (allocated once per size) | shrink: shrunk",
+        "notes": (
+            "source table (allocated once per size) | device=mesh_device restored (dropped by"
+            " extraction) | shrink: shrunk"
+        ),
         "id": "00_c396d1",
         "kernel_key": ["HOST_ONLY:full_impl(host build + upload)", "BFLOAT16", "ROW_MAJOR", "I:DRAM"],
         "covers": {
@@ -81,9 +88,13 @@ CASES = [
             "dtype": {"k": "dtype", "v": "BFLOAT16"},
             "layout": {"k": "layout", "v": "TILE"},
             "memory_config": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None, "k": "mem"},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
-        "notes": ("persistent high_bw gather buffer, allocated once per (key, shape, dtype) | shrin" "k: shrunk"),
+        "notes": (
+            "persistent high_bw gather buffer, allocated once per (key, shape, dtype) | devic"
+            "e=mesh_device restored (dropped by extraction) | shrink: shrunk"
+        ),
         "id": "02_ca1fe2",
         "kernel_key": ["HOST_ONLY:full_impl(host build + upload)", "BFLOAT16", "TILE", "I:DRAM"],
         "covers": {
@@ -130,9 +141,13 @@ CASES = [
             "dtype": {"k": "dtype", "v": "BFLOAT16"},
             "layout": {"k": "layout", "v": "TILE"},
             "memory_config": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None, "k": "mem"},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
-        "notes": ("persistent high_bw gather buffer, allocated once per (key, shape, dtype) | shrin" "k: shrunk"),
+        "notes": (
+            "persistent high_bw gather buffer, allocated once per (key, shape, dtype) | devic"
+            "e=mesh_device restored (dropped by extraction) | shrink: shrunk"
+        ),
         "id": "04_fc033b",
         "kernel_key": [
             "UnaryDeviceOperation::ProgramFactory",

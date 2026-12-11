@@ -55,9 +55,12 @@ CASES = [
             "input_memory_config": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None, "k": "mem"},
             "input_layout": {"k": "layout", "v": "TILE"},
             "input_dtype": {"k": "dtype", "v": "BFLOAT16"},
+            "device": {"k": "lit", "v": "mesh_device"},
         },
         "outs": [],
-        "notes": " | shrink: key HOST_ONLY; shapes unchanged",
+        "notes": (
+            " | device=mesh_device restored (dropped by extraction) | shrink: key HOST_ONLY; " "shapes unchanged"
+        ),
         "id": "00_1x1x1x512_bf16_i-host_7875fb",
         "kernel_key": ["HOST_ONLY", "prepare_conv_bias"],
         "covers": {

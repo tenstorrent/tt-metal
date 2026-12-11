@@ -122,6 +122,45 @@ def normalize_grids(v):
             normalize_grids(x)
 
 
+# Ops that take a device and run nothing on it without one (creation ops build a host tensor; the
+# prepare_* ops dereference it in to_device). Every tier-1 call site passes the mesh, but several
+# extractions dropped it, so restore it as the runtime's "mesh_device" placeholder.
+DEVICE_KWARG_OPS = {
+    "ttnn.arange",
+    "ttnn.full",
+    "ttnn.zeros",
+    "ttnn.ones",
+    "ttnn.moreh_full",
+    "ttnn.prepare_conv_weights",
+    "ttnn.prepare_conv_bias",
+    "ttnn.experimental.prepare_conv3d_weights",
+}
+
+
+def _is_device_placeholder(v):
+    if not isinstance(v, dict):
+        return False
+    if v.get("k") == "device":
+        return True
+    val = v.get("v")
+    return (
+        v.get("k") == "lit"
+        and isinstance(val, str)
+        and (val in ("device", "mesh_device", "<mesh_device>") or val.startswith("MeshDevice["))
+    )
+
+
+def restore_device_kwarg(r):
+    if r["op"] not in DEVICE_KWARG_OPS:
+        return r
+    kw = r.get("kwargs") if isinstance(r.get("kwargs"), dict) else {}
+    if "device" in kw or any(_is_device_placeholder(v) for v in list(r.get("args") or []) + list(kw.values())):
+        return r
+    r["kwargs"] = dict(kw, device={"k": "lit", "v": "mesh_device"})
+    r["notes"] = (r.get("notes") or "") + " | device=mesh_device restored (dropped by extraction)"
+    return r
+
+
 def normalize_mesh_orientation(r):
     """User decision: mirrored meshes count as one. Put the op's axis on mesh dim 1:
     a collective on cluster_axis 0 of an [a, b] mesh is recorded as cluster_axis 1 of [b, a];
@@ -140,6 +179,11 @@ def normalize_mesh_orientation(r):
             for v in (r.get(key) or {}).values() if isinstance(r.get(key), dict) else (r.get(key) or []):
                 if isinstance(v, dict) and v.get("k") == "lit" and v is (r.get("kwargs") or {}).get("cluster_axis"):
                     v["v"] = 1 if v.get("v") == 0 else v.get("v")
+        if axis == 0:
+            # the op's other mesh-axis kwargs follow the swap (qkv_causal_conv1d_silu_with_carry's SP axis)
+            sp = (r.get("kwargs") or {}).get("sequence_parallel_axis")
+            if isinstance(sp, dict) and sp.get("k") == "lit" and sp.get("v") in (0, 1):
+                sp["v"] = 1 - sp["v"]
         r["notes"] = (r.get("notes") or "") + f" | mesh normalized from {shape} (axis {axis})"
     return r
 
@@ -290,6 +334,7 @@ def main():
             normalize_grids(r)
             normalize_mesh_orientation(r)
             r["op"] = ALIASES.get(r["op"], r["op"])
+            restore_device_kwarg(r)
             r["cluster"] = cl
             records.append(r)
         for s in d.get("skipped", []):
