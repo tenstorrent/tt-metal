@@ -23,6 +23,7 @@ template <std::uint32_t ROW_OFFSET>
 ALWI void csa_index_remap(std::uint32_t idst) {
     // RC_custom advances over the 32 destination rows that make up one tile.
     // The tile holds Int32, so Dest must be 32-bit (DST_ACCUM_MODE / fp32_dest_acc_en).
+    MATH(static_assert(DST_ACCUM_MODE, "csa_index_remap requires 32-bit Dest (fp32_dest_acc_en)"));
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, _csa_index_remap_, (32, ROW_OFFSET), idst, VectorMode::RC_custom));
 }

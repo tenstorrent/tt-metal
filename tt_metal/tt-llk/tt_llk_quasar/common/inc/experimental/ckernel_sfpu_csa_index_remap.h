@@ -22,8 +22,8 @@ constexpr int CSA_OUTPUT_ROW_SHIFT     = 3;
 /**
  * @brief Remap CSA distributed Int32 indices in place to window-relative [bank | row-in-bank] indices.
  *
- * The Blackhole SFPI kernel unchanged. Inputs and results are non-negative and below 2**31, so whether `>>` is
- * arithmetic or logical does not matter.
+ * The Blackhole SFPI kernel, with the sfpi names qualified. Inputs and results are non-negative and below 2**31, so
+ * whether `>>` is arithmetic or logical does not matter.
  *
  * @tparam ITERATIONS: Number of SFPU iterations; 32 walks one whole tile in a single RC_custom call.
  * @tparam ROW_OFFSET: Window offset added to the compressed position.
@@ -33,18 +33,17 @@ constexpr int CSA_OUTPUT_ROW_SHIFT     = 3;
 template <int ITERATIONS, std::uint32_t ROW_OFFSET>
 inline void _csa_index_remap_()
 {
-    using namespace sfpi;
     for (int d = 0; d < ITERATIONS; ++d)
     {
         // Input: [device:3 | bank:3 | bank-local row:14].
         // Convert the distributed 256-row chunks into a global compressed
         // position, add the window offset, then encode [bank | row-in-bank].
-        vInt packed = dst_reg[0];
-        vInt cpos   = (packed & CSA_LOCAL_ROW_LOW_MASK) | ((packed >> CSA_BANK_DEVICE_SHIFT) & CSA_BANK_DEVICE_MASK) |
-                    ((packed & CSA_LOCAL_ROW_HIGH_MASK) << CSA_LOCAL_ROW_HIGH_SHIFT);
-        vInt row   = cpos + static_cast<int>(ROW_OFFSET);
-        dst_reg[0] = ((row & CSA_OUTPUT_BANK_MASK) << CSA_OUTPUT_BANK_SHIFT) | (row >> CSA_OUTPUT_ROW_SHIFT);
-        dst_reg++;
+        sfpi::vInt packed = sfpi::dst_reg[0];
+        sfpi::vInt cpos   = (packed & CSA_LOCAL_ROW_LOW_MASK) | ((packed >> CSA_BANK_DEVICE_SHIFT) & CSA_BANK_DEVICE_MASK) |
+                          ((packed & CSA_LOCAL_ROW_HIGH_MASK) << CSA_LOCAL_ROW_HIGH_SHIFT);
+        sfpi::vInt row   = cpos + static_cast<int>(ROW_OFFSET);
+        sfpi::dst_reg[0] = ((row & CSA_OUTPUT_BANK_MASK) << CSA_OUTPUT_BANK_SHIFT) | (row >> CSA_OUTPUT_ROW_SHIFT);
+        sfpi::dst_reg++;
     }
 }
 
