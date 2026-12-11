@@ -74,6 +74,14 @@ bool dram_interleaved(const Tensor& t) {
     return mc.buffer_type() == BufferType::DRAM && mc.memory_layout() == TensorMemoryLayout::INTERLEAVED;
 }
 
+// hidden_states may also sit in L1 (e.g. a norm's L1 output): the A reader reads it through a TensorAccessor, which
+// takes either bank kind, and the L1 budget starts below the lowest occupied L1 address, so an L1 input is counted.
+bool dram_or_l1_interleaved(const Tensor& t) {
+    const auto& mc = t.memory_config();
+    return (mc.buffer_type() == BufferType::DRAM || mc.buffer_type() == BufferType::L1) &&
+           mc.memory_layout() == TensorMemoryLayout::INTERLEAVED;
+}
+
 void require_on_mesh(const Tensor& t, const tt::tt_metal::distributed::MeshDevice* mesh, std::string_view name) {
     if (t.device() != mesh) {
         value_error(fmt::format("indexer_fused: {} must be on the mesh of hidden_states", name));
@@ -429,9 +437,11 @@ Resolved resolve(
             "indexer_fused: index_kv_cache must be (U*L, 1, T_local, 128) bfloat8_b TILE in DRAM, got {}",
             shape_list(cs)));
     }
+    if (!dram_or_l1_interleaved(hidden_states)) {
+        value_error("indexer_fused: hidden_states must be interleaved, in DRAM or L1");
+    }
     for (const auto& [name, t] :
-         {std::pair<const char*, const Tensor*>{"hidden_states", &hidden_states},
-          std::pair<const char*, const Tensor*>{"qr", &qr},
+         {std::pair<const char*, const Tensor*>{"qr", &qr},
           std::pair<const char*, const Tensor*>{"wk", &wk},
           std::pair<const char*, const Tensor*>{"wq_b", &wq_b},
           std::pair<const char*, const Tensor*>{"weights_proj", &weights_proj}}) {

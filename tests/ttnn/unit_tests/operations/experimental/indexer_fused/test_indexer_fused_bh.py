@@ -843,6 +843,24 @@ def test_scalar_positions(inputs, variant, sp_axis, mesh_device):
         _assert_equal(a, _snapshot(by_int, output), f"chunk {chunk}, ints vs tensors")
 
 
+@pytest.mark.post_commit
+@pytest.mark.parametrize("inputs,variant,sp_axis", SCALAR_CELLS)
+def test_hidden_states_in_l1(inputs, variant, sp_axis, mesh_device):
+    """hidden_states L1 interleaved, as GLM-5.3's chunked attn_norm leaves it: the op reads it in place (no copy to
+    DRAM first) and every chunk of the schedule matches the reference. Not compared bit for bit with a DRAM call: the
+    L1 input takes L1 from the op's budget, so the blocking (and with it the accumulation order) may differ."""
+    case = _scalar_case(mesh_device, inputs, variant, sp_axis)
+    case.tt_hidden = ttnn.to_memory_config(case.tt_hidden, ttnn.L1_MEMORY_CONFIG)
+    assert case.tt_hidden.memory_config().buffer_type == ttnn.BufferType.L1
+    for chunk in range(len(case.schedule)):
+        case.load_chunk(chunk)
+        before = case.read_cache()
+        output = case.call()
+        case.check(output, chunk, before)
+        for t in output:
+            ttnn.deallocate(t)
+
+
 @pytest.mark.parametrize("inputs,variant,sp_axis", SCALAR_CELLS[:1])
 def test_scalar_positions_program_cache(inputs, variant, sp_axis, mesh_device):
     """Every chunk of the schedule, positions as ints: one program for all of them (the values are out of the key), and

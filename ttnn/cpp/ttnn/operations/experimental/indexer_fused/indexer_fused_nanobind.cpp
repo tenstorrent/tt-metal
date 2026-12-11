@@ -132,7 +132,7 @@ void bind_indexer_fused_operation(nb::module_& mod) {
         query head at their positions, then @ rotation, before the bf8 cast.
 
         Args:
-            hidden_states (ttnn.Tensor): (1, 1, S, Hs) bfloat16 TILE, DRAM interleaved.
+            hidden_states (ttnn.Tensor): (1, 1, S, Hs) bfloat16 TILE, interleaved in DRAM or L1.
             qr (ttnn.Tensor): (1, 1, S / G, Q) bfloat16 TILE, DRAM interleaved.
             wk (ttnn.Tensor): (Hs, 128) TILE, DRAM interleaved, same dtype as wq_b.
             k_norm_weight (ttnn.Tensor): (128,) bfloat16 TILE, DRAM interleaved.
