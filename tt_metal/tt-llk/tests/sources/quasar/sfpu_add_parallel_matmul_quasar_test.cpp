@@ -176,6 +176,44 @@ void run_kernel(RUNTIME_PARAMETERS params)
 using namespace ckernel;
 using namespace ckernel::sfpu;
 
+#ifdef SRCS_FORCED_AHEAD_NOPS
+// The add op with SRCS_FORCED_AHEAD_NOPS SFPNOPs before each load phase, so the production SfpuSrcsOpBase<Op, 2>::run is
+// the code under test: it issues the in0 unpack of slice g+2 first, and that SrcS write meets the bank slice g still
+// holds while the SFPU thread waits in the NOPs. A wrong result means the write did not hold. Layouts without a split
+// release (calculate()) run unchanged.
+template <typename AddOp>
+struct ForcedAheadAddOp : SfpuSrcsOpBase<ForcedAheadAddOp<AddOp>, 2>
+{
+    using Layout                           = typename AddOp::Layout;
+    static constexpr bool hw_clears_valids = AddOp::hw_clears_valids;
+    static constexpr bool split_release    = AddOp::split_release;
+
+    static void init_op()
+    {
+        AddOp::init_op();
+    }
+
+    static void load()
+    {
+        for (int n = 0; n < SRCS_FORCED_AHEAD_NOPS; n++)
+        {
+            TTI_SFPNOP(0, 0, 0);
+        }
+        AddOp::load();
+    }
+
+    static void op_store()
+    {
+        AddOp::op_store();
+    }
+
+    static void calculate()
+    {
+        AddOp::calculate();
+    }
+};
+#endif
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -225,7 +263,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
                     {
+#ifdef SRCS_FORCED_AHEAD_NOPS
+                        ForcedAheadAddOp<decltype(op)>::run(num_tiles);
+#else
                         decltype(op)::run(num_tiles);
+#endif
                     }
                 });
         }

@@ -787,6 +787,17 @@ class SFPU_IMPL(TemplateParameter):
 
 
 @dataclass
+class SRCS_FORCED_AHEAD_NOPS(TemplateParameter):
+    """Emit a #define: SFPNOPs the SrcS SFPU thread issues before each load phase, so the unpack of the
+    slice ahead reaches its SrcS write while the read bank is still held."""
+
+    nops: int
+
+    def convert_to_cpp(self) -> str:
+        return f"#define SRCS_FORCED_AHEAD_NOPS {self.nops}"
+
+
+@dataclass
 class SFPU_TYPED_BF16_STORE(TemplateParameter):
     typed_bf16_store: bool = False
 
