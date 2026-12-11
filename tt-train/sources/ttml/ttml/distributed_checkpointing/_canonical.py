@@ -45,7 +45,14 @@ from ._errors import (
 )
 from ._index import Entry, Index, open_data_file, read_index
 from ._layouts import Identity
-from ._load import _partly_restored_advice, _place, _raise_partly_restored, _shares_mesh, check_chunk_crc
+from ._load import (
+    _PartialFailureWording,
+    _partly_restored_advice,
+    _place,
+    _raise_partly_restored,
+    _shares_mesh,
+    check_chunk_crc,
+)
 from ._planner import _checked_groups, check_chunk_coverage
 from ._safetensors import pread_all
 from ._state_dict import (
@@ -68,13 +75,13 @@ from ._topology import Chunk, chunk_boxes
 
 _ASSIGN_DTYPES = frozenset({"BF16", "F32"})
 _VALID_ROLES = frozenset({"param", "buffer", "optimizer_state"})
-_ASSIGN_ADVICE = {
-    "subject": "the model is",
-    "state": "updated",
-    "action": "assign",
-    "pronoun": "it",
-    "verb": "assigning",
-}
+_ASSIGN_WORDING = _PartialFailureWording(
+    op="assign_canonical",
+    placed_items="parameters were updated",
+    partly="the model is partly updated",
+    retry="assign again or discard it",
+    verb="assigning",
+)
 
 
 class _DefaultRole:
@@ -117,7 +124,8 @@ def _select(
         return [(key, [key[len(prefix) :]]) for key, _ in items], []
     name_to_key: dict[str, str] = {}
     for key, live_keys in items:
-        name_to_key[key[len(prefix) :]] = key
+        if key.startswith(prefix):
+            name_to_key[key[len(prefix) :]] = key
         for alias in live_keys:
             if alias.startswith(prefix):
                 name_to_key.setdefault(alias[len(prefix) :], key)
@@ -286,7 +294,7 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
             # Bytes through a uint8 view: ml_dtypes' bfloat16 has no buffer protocol.
             crc = (
                 zlib.crc32(np.ascontiguousarray(arr).reshape(-1).view(np.uint8))
-                if group.size > 1 and arr.dtype != object
+                if group.size > 1 and not arr.dtype.hasobject
                 else 0
             )
             signature.append((name, arr.shape, str(arr.dtype), crc))
@@ -360,7 +368,7 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
             return None
         return (
             f"rank {group.rank} had updated {len(placed)} of {total} parameters, so "
-            f"{_partly_restored_advice(_shares_mesh(local, mesh_device()), **_ASSIGN_ADVICE)}"
+            f"{_partly_restored_advice(_shares_mesh(local, mesh_device()), wording=_ASSIGN_WORDING)}"
         )
 
     def place() -> None:
@@ -382,7 +390,9 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
                 shards: dict[tuple[int, ...], np.ndarray] = {}
                 for chunk in chunk_boxes(info.label, info.local_shape):
                     if chunk.mesh_coord in local and chunk.group not in shards:
-                        shards[chunk.group] = np.ascontiguousarray(global_array[chunk.box.slices()]).view(carrier)
+                        shards[chunk.group] = np.require(
+                            global_array[chunk.box.slices()], requirements=["C", "A"]
+                        ).view(carrier)
                 placing = True
                 _place(lt, shards, device, local)
                 placed.append(name)
@@ -395,9 +405,7 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
                     total,
                     shared_mesh,
                     placing,
-                    op="assign_canonical",
-                    items="parameters were updated",
-                    advice_kwargs=_ASSIGN_ADVICE,
+                    wording=_ASSIGN_WORDING,
                 )
 
     group.phase("placing the parameters", place, note=placed_note)
@@ -451,7 +459,11 @@ def iter_canonical(
     keys = [
         key
         for key in sorted(index.entries)
-        if key.startswith(prefix) and (effective_role is None or index.entries[key].role == effective_role)
+        if (effective_role is None or index.entries[key].role == effective_role)
+        and (
+            key.startswith(prefix)
+            or (wanted is not None and any(alias.startswith(prefix) for alias in index.entries[key].live_keys))
+        )
     ]
     selected, missing = _select([(key, index.entries[key].live_keys) for key in keys], prefix, wanted)
     if missing:

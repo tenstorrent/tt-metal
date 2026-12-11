@@ -118,7 +118,7 @@ def test_iter_canonical_opens_each_data_file_once(tmp_path, monkeypatch):
     monkeypatch.setattr(canonical_module, "open_data_file", counting)
     out = dict(dcp.iter_canonical(path))
     assert len(out) == 4
-    assert len(opened) == len(set(opened))  # each data file opened once across all four entries
+    assert len(opened) == 2 and len(opened) == len(set(opened))  # each data file opened once across all four entries
 
 
 def test_a_damaged_chunk_fails_its_checksum(tmp_path, expect_error):
@@ -154,6 +154,27 @@ def test_missing_or_truncated_data_file_raises_checkpoint_error(tmp_path, expect
     index_path.write_text(json.dumps(index_json))
     with expect_error(IncompleteCheckpointError, "negative data_offset"):
         list(dcp.iter_canonical(path))
+    # A positive data_offset reaching past EOF while file size matches the index fails in _read_chunks.
+    index_json = json.loads(saved_index)
+    index_json["state"]["model/w"]["chunks"]["data_offset"][0] = 10**9
+    index_path.write_text(json.dumps(index_json))
+    with expect_error(IncompleteCheckpointError, "reaches past end of file"):
+        list(dcp.iter_canonical(path))
+    # Mismatched chunk nbytes is refused by read_index.
+    index_json = json.loads(saved_index)
+    index_json["state"]["model/w"]["chunks"]["nbytes"] = [16]
+    index_path.write_text(json.dumps(index_json))
+    with expect_error(CheckpointError, r"records 16 bytes, expected"):
+        list(dcp.iter_canonical(path))
+    # Legacy index without trainable_only defaults to False; non-bool trainable_only is refused.
+    index_json = json.loads(saved_index)
+    index_json.pop("trainable_only", None)
+    index_path.write_text(json.dumps(index_json))
+    assert dcp.read_index(path).trainable_only is False
+    index_json["trainable_only"] = "true"
+    index_path.write_text(json.dumps(index_json))
+    with expect_error(IncompleteCheckpointError, "trainable_only"):
+        dcp.read_index(path)
     index_path.write_text(saved_index)
 
     data_file = sorted((tmp_path / "data").rglob("*.safetensors"))[0]
@@ -434,6 +455,11 @@ def test_canonical_apis_resolve_tied_weight_aliases(tmp_path, expect_error, monk
     assert [n for n, _ in both_ckpt] == ["embedding/weight", "head/weight"]
     assert chunk_reads == ["model/embedding/weight"]
 
+    # Requesting a tied alias under a sub-prefix that differs from the primary key's prefix also resolves it.
+    ((sub_name, sub_got),) = dcp.iter_canonical(path, prefix="model/head/", names=["weight"])
+    assert sub_name == "weight"
+    np.testing.assert_array_equal(sub_got, arr)
+
 
 def test_assign_canonical_reports_partial_update_on_midway_failure(expect_error, monkeypatch):
     """A failure after ``assign_canonical`` has updated at least one parameter reports that the model is partly
@@ -485,3 +511,36 @@ def test_assign_canonical_reports_partial_update_on_midway_failure(expect_error,
     )
     with expect_error(CheckpointError, r"placing the parameters failed: RuntimeError: failed immediately"):
         dcp.assign_canonical(object(), {"a": arr, "b": arr})
+
+
+def test_assign_canonical_aligns_unaligned_buffers_and_refuses_unsupported_param_dtype(expect_error, monkeypatch):
+    """Unaligned C-contiguous buffers are aligned before placement, and unsupported live parameter dtypes raise
+    ``DtypeMismatchError``."""
+    single = world([R(), R()], (1, 1))
+    f32_live = [
+        LiveTensor("model/w", SimpleNamespace(), info("model/w", single, (1, 1, 4, 4), Identity(), dtype="F32"))
+    ]
+    seen = []
+    monkeypatch.setattr(canonical_module, "reshard_fsdp_modules", lambda model: [])
+    monkeypatch.setattr(canonical_module, "collect_model", lambda model: f32_live)
+    monkeypatch.setattr(canonical_module, "local_coords", lambda: [(0, 0)])
+    monkeypatch.setattr(canonical_module, "mesh_device", lambda: SimpleNamespace(shape=(1, 1)))
+    monkeypatch.setattr(canonical_module, "check_label_unchanged", lambda lt, when: None)
+    monkeypatch.setattr(canonical_module, "_place", lambda lt, shards, device, local: seen.append(shards))
+
+    # Build a C-contiguous float32 array starting at byte offset 1 (unaligned for float32).
+    raw = bytearray(1 + 16 * 4)
+    unaligned = np.frombuffer(raw, dtype=np.float32, count=16, offset=1).reshape(1, 1, 4, 4)
+    unaligned[...] = arange((1, 1, 4, 4))
+    assert unaligned.flags.c_contiguous and not unaligned.flags.aligned
+    dcp.assign_canonical(object(), {"w": unaligned})
+    shard = seen[0][()]
+    assert shard.flags.c_contiguous and shard.flags.aligned
+    np.testing.assert_array_equal(shard, unaligned)
+
+    i32_live = [
+        LiveTensor("model/w", SimpleNamespace(), info("model/w", single, (1, 1, 4, 4), Identity(), dtype="I32"))
+    ]
+    monkeypatch.setattr(canonical_module, "collect_model", lambda model: i32_live)
+    with expect_error(dcp.DtypeMismatchError, "assign_canonical supports BF16, F32"):
+        dcp.assign_canonical(object(), {"w": np.zeros((1, 1, 4, 4), dtype=np.int32)})
