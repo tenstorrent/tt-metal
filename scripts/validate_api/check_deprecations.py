@@ -44,7 +44,7 @@ import tree_sitter_python
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
 from tree_sitter import Language as TreeSitterLanguage
-from tree_sitter import Node, Parser
+from tree_sitter import Node, Parser, Query, QueryCursor
 
 
 class _StrEnum(str, Enum):
@@ -1620,6 +1620,11 @@ def _parse_access(text: str) -> Access | None:
             return None
 
 
+def _iter_matches(query: Query, node: Node) -> list[tuple[int, dict[str, list[Node]]]]:
+    """Run a precompiled tree-sitter ``query`` over ``node`` and return pattern matches."""
+    return QueryCursor(query).matches(node)
+
+
 def _descendants(node: Node, stop: Callable[[Node], bool] | None = None) -> Iterator[Node]:
     """Yield named descendants in document order and skip children of nodes matching ``stop``."""
     stack = list(reversed(node.named_children))
@@ -1868,6 +1873,57 @@ _PRAGMA = re.compile(
 _PRAGMA_OPERATOR = re.compile(rb'_Pragma\s*\(\s*"(?:GCC|clang) diagnostic ignored \\"-Wdeprecated[^"\\]*\\""\s*\)')
 _CPP_HELPERS = {"warn_deprecated", "ttnn::warn_deprecated", "::ttnn::warn_deprecated"}
 _LOG_CALLS = {"log_warning", "tt::log_warning", "log_info", "tt::log_info", "log_debug", "TT_LOG_WARNING"}
+
+_CPP_SIGNAL_QUERY = Query(
+    CPP_LANGUAGE,
+    """
+    (call_expression
+      function: (_) @fn
+      arguments: (argument_list) @args
+      (#match? @fn "(warn_deprecated|PyErr_Warn(Ex|Format|Explicit)|log_(warning|info|debug)|TT_LOG_WARNING)$")) @call
+
+    ([(raw_string_literal) (string_literal)] @doc
+      (#match? @doc "deprecated::"))
+    """,
+)
+_CPP_HELPER_CALL_QUERY = Query(
+    CPP_LANGUAGE,
+    """
+    (call_expression
+      function: (_) @fn
+      (#match? @fn "warn_deprecated$"))
+    """,
+)
+_CPP_BINDING_QUERY = Query(
+    CPP_LANGUAGE,
+    """
+    (template_function
+      name: (identifier) @tmpl_name
+      (#any-of? @tmpl_name "bind_function" "class_" "enum_")) @tmpl_fn
+
+    (call_expression
+      function: (field_expression
+        argument: (_) @owner
+        field: (field_identifier) @member)
+      (#any-of? @member "def" "def_static" "def_prop_ro" "def_prop_rw" "def_rw" "def_ro" "value")) @member_call
+    """,
+)
+_CPP_INIT_CALL_QUERY = Query(
+    CPP_LANGUAGE,
+    """
+    (init_declarator
+      declarator: (_) @decl
+      value: (call_expression) @val)
+    """,
+)
+_CPP_INIT_STRING_QUERY = Query(
+    CPP_LANGUAGE,
+    """
+    (init_declarator
+      declarator: (_) @decl
+      value: [(string_literal) (raw_string_literal) (concatenated_string)] @val)
+    """,
+)
 
 
 class CppExtractor(_Base):
@@ -2564,13 +2620,19 @@ class CppExtractor(_Base):
 
     def _collect_calls(self, root: Node) -> None:
         """Scan C++ function bodies for deprecation helper, warning, log, and docstring signals."""
-        for call in _descendants(root):
-            if call.type != "call_expression":
+        for pattern_index, captures in _iter_matches(_CPP_SIGNAL_QUERY, root):
+            if pattern_index == 1:
+                literal = captures["doc"][0]
+                container = _ancestor(literal, ("function_definition",))
+                for signal in self.note_signals(literal.start_byte, literal.end_byte):
+                    self.signals.append(signal)
+                    if container is not None:
+                        self._doc_notes[(container.start_byte, container.end_byte)].append(signal)
                 continue
-            function = call.child_by_field_name("function")
-            callee = _squash(_text(function))
-            arguments = call.child_by_field_name("arguments")
-            args = [arg for arg in (arguments.named_children if arguments is not None else []) if arg.type != "comment"]
+            call = captures["call"][0]
+            callee = _squash(_text(captures["fn"][0]))
+            arguments = captures["args"][0]
+            args = [arg for arg in arguments.named_children if arg.type != "comment"]
             container = _ancestor(call, ("function_definition", "lambda_expression"))
             body = container.child_by_field_name("body") if container is not None else None
             signal: DeprecationSignal | None = None
@@ -2605,13 +2667,6 @@ class CppExtractor(_Base):
             self.signals.append(signal)
             if container is not None:
                 self._containers[(container.start_byte, container.end_byte)].append(signal)
-        for literal in _descendants(root):
-            if literal.type in ("raw_string_literal", "string_literal") and b"deprecated::" in (literal.text or b""):
-                container = _ancestor(literal, ("function_definition",))
-                for signal in self.note_signals(literal.start_byte, literal.end_byte):
-                    self.signals.append(signal)
-                    if container is not None:
-                        self._doc_notes[(container.start_byte, container.end_byte)].append(signal)
 
     def _leading(self, call: Node, body: Node | None) -> bool:
         """Return True if no earlier non-helper statement runs before ``call`` in ``body``."""
@@ -2628,8 +2683,8 @@ class CppExtractor(_Base):
             if statement.type == "comment":
                 continue
             if not any(
-                node.type == "call_expression" and _squash(_text(node.child_by_field_name("function"))) in _CPP_HELPERS
-                for node in _descendants(statement)
+                _squash(_text(captures["fn"][0])) in _CPP_HELPERS
+                for _, captures in _iter_matches(_CPP_HELPER_CALL_QUERY, statement)
             ):
                 return False
         return True
@@ -2647,20 +2702,20 @@ class CppExtractor(_Base):
     def _collect_bindings(self, root: Node) -> None:
         """Extract nanobind function, class, enum, and member registrations under ``root``."""
         seen_classes: set[tuple[int, int]] = set()
-        for call in _descendants(root):
-            if call.type != "call_expression":
-                continue
-            function = call.child_by_field_name("function")
-            if function is None:
-                continue
-            template_function = function
-            while (
-                template_function.type == "qualified_identifier"
-                and template_function.child_by_field_name("name") is not None
-            ):
-                template_function = template_function.child_by_field_name("name")
-            if template_function.type == "template_function":
-                match _text(template_function.child_by_field_name("name")):
+        for pattern_index, captures in _iter_matches(_CPP_BINDING_QUERY, root):
+            if pattern_index == 0:
+                template_function = captures["tmpl_fn"][0]
+                cur = template_function
+                while (
+                    cur.parent is not None
+                    and cur.parent.type == "qualified_identifier"
+                    and cur.parent.child_by_field_name("name") == cur
+                ):
+                    cur = cur.parent
+                call = cur.parent
+                if call is None or call.type != "call_expression" or call.child_by_field_name("function") != cur:
+                    continue
+                match _text(captures["tmpl_name"][0]):
                     case "bind_function":
                         self._bind_function(call, template_function)
                     case ("class_" | "enum_") as base if (call.start_byte, call.end_byte) not in seen_classes:
@@ -2670,10 +2725,8 @@ class CppExtractor(_Base):
                             args = call.child_by_field_name("arguments").named_children
                             kind = DeclKind.ENUM if base == "enum_" else DeclKind.CLASS
                             self._binding_decl(qname, kind, args[1], call, None, None, ())
-            elif function.type == "field_expression":
-                member = _text(function.child_by_field_name("field"))
-                if member in ("def", "def_static", "def_prop_ro", "def_prop_rw", "def_rw", "def_ro", "value"):
-                    self._binding_member(call, member, function.child_by_field_name("argument"))
+            else:
+                self._binding_member(captures["member_call"][0], _text(captures["member"][0]), captures["owner"][0])
 
     def _bind_function(self, call: Node, template_function: Node) -> None:
         """Record one or more function overloads registered through ``ttnn::bind_function``."""
@@ -2796,16 +2849,14 @@ class CppExtractor(_Base):
                     cpp_name = re.search(r"<\s*([\w:]+)", param_type)
                     if cpp_name:
                         variables[_text(name)] = QName(name=cpp_name.group(1).split("::")[-1], scope=_BINDING_SCOPE)
-            for node in _descendants(function):
-                if node.type == "init_declarator":
-                    value = node.child_by_field_name("value")
-                    name = node.child_by_field_name("declarator")
-                    if value is not None and value.type == "call_expression" and name is not None:
-                        qname = self._class_binding(value)
-                        if qname is not None:
-                            variables[_text(name)] = qname
-                        elif "def_submodule" in _text(value.child_by_field_name("function")):
-                            variables[_text(name)] = _BindingOwner.MODULE
+            for _, captures in _iter_matches(_CPP_INIT_CALL_QUERY, function):
+                value = captures["val"][0]
+                name = captures["decl"][0]
+                qname = self._class_binding(value)
+                if qname is not None:
+                    variables[_text(name)] = qname
+                elif "def_submodule" in _text(value.child_by_field_name("function")):
+                    variables[_text(name)] = _BindingOwner.MODULE
             self._binding_vars[key] = variables
         return self._binding_vars[key].get(_text(identifier))
 
@@ -2822,17 +2873,10 @@ class CppExtractor(_Base):
 
     def _local_string(self, function: Node, name: str) -> Node | None:
         """Find the string literal initializer for local variable ``name`` in ``function``."""
-        for node in _descendants(function):
-            if node.type == "init_declarator":
-                value = node.child_by_field_name("value")
-                declared = self._parameter_name(node.child_by_field_name("declarator"))
-                if (
-                    value is not None
-                    and value.type in ("string_literal", "raw_string_literal", "concatenated_string")
-                    and declared is not None
-                    and _text(declared) == name
-                ):
-                    return value
+        for _, captures in _iter_matches(_CPP_INIT_STRING_QUERY, function):
+            declared = self._parameter_name(captures["decl"][0])
+            if declared is not None and _text(declared) == name:
+                return captures["val"][0]
         return None
 
     def _binding_decl(
@@ -2923,6 +2967,24 @@ def replace_param(param: Parameter, **changes: str) -> Parameter:
 
 
 _BINDING_SCOPE = QName(name="_ttnn", scope=QName(name="ttnn"))
+
+_PY_SIGNAL_QUERY = Query(
+    PYTHON_LANGUAGE,
+    """
+    (call
+      function: (_) @fn
+      arguments: (argument_list) @args
+      (#match? @fn "(warn_deprecated|warn|warning)$")) @call
+    """,
+)
+_PY_HELPER_CALL_QUERY = Query(
+    PYTHON_LANGUAGE,
+    """
+    (call
+      function: (_) @fn
+      (#match? @fn "warn_deprecated$"))
+    """,
+)
 
 
 @dataclass(frozen=True)
@@ -3246,12 +3308,11 @@ class PythonExtractor(_Base):
         """Scan TTNN Python calls for helper, warning, and log deprecation signals."""
         if not self.path.startswith("ttnn/"):
             return
-        for call in _descendants(root):
-            if call.type != "call":
-                continue
-            callee = _squash(_text(call.child_by_field_name("function")))
+        for _, captures in _iter_matches(_PY_SIGNAL_QUERY, root):
+            call = captures["call"][0]
+            callee = _squash(_text(captures["fn"][0]))
             leaf = callee.rsplit(".", 1)[-1]
-            arguments = call.child_by_field_name("arguments")
+            arguments = captures["args"][0]
             positional = [a for a in arguments.named_children if a.type not in ("keyword_argument", "comment")]
             keywords = {
                 _text(a.child_by_field_name("name")): a.child_by_field_name("value")
@@ -3331,10 +3392,7 @@ class PythonExtractor(_Base):
         for statement in statements:
             if statement == top:
                 return True
-            if not any(
-                n.type == "call" and _text(n.child_by_field_name("function")).endswith("warn_deprecated")
-                for n in _descendants(statement)
-            ):
+            if not _iter_matches(_PY_HELPER_CALL_QUERY, statement):
                 return False
         return True
 
