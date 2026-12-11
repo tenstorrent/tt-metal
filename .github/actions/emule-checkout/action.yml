@@ -46,6 +46,14 @@ runs:
       run: |
         if command -v tailscale >/dev/null 2>&1 && tailscale status >/dev/null 2>&1; then on=true; else on=false; fi
         echo "was_on=$on" >> "$GITHUB_OUTPUT"
+    # Self-hosted runners send all HTTP(S) through a restricted egress proxy, which
+    # refuses the Vault host (403). The Vault is reached over the tailnet instead.
+    - name: Reach the Vault without the egress proxy
+      shell: bash
+      run: |
+        host=vault-ospo.eng-svc.aws.tenstorrent.com
+        echo "NO_PROXY=${NO_PROXY:+$NO_PROXY,}$host" >> "$GITHUB_ENV"
+        echo "no_proxy=${no_proxy:+$no_proxy,}$host" >> "$GITHUB_ENV"
     # Lives at most 15 minutes; revoked right after the checkout.
     - name: Get the tt-emule-blaze read token from the OSPO Vault
       id: vault
