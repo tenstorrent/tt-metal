@@ -141,6 +141,21 @@ def tensor_meta() -> bool:
     return v == "1"
 
 
+def fused_q_heads() -> bool:
+    """M4_FUSED_Q_HEADS=1 (default): Q heads-major via nlp_create_qkv_heads (one op) instead of reshape + permute."""
+    v = os.getenv("M4_FUSED_Q_HEADS", "1")
+    assert v in ("0", "1"), f"M4_FUSED_Q_HEADS={v!r}: expected 0 or 1"
+    return v == "1"
+
+
+def idx_headmax() -> str:
+    """M4_IDX_HEADMAX=loop (default): the index score's max over the 16 heads as per-head matmuls + a running
+    ttnn.maximum (no transposes); reduce: one matmul over all heads + ttnn.max(dim=1)."""
+    v = os.getenv("M4_IDX_HEADMAX", "loop")
+    assert v in ("loop", "reduce"), f"M4_IDX_HEADMAX={v!r}: expected loop or reduce"
+    return v
+
+
 _CONSTS: dict = {}  # (id(mesh), name, size) -> replicated device constant, shared by every layer
 _INPUTS: dict = {}  # (id(mesh), name) -> persistent per-chunk input (tensor_meta path), rewritten in place
 
@@ -375,8 +390,16 @@ class M4ChunkedAttention(M4PrefillAttention):
             q = ttnn.multiply(ttnn.rms_norm(q, epsilon=self.eps), self.idx_q_gain)
             q = self._rope_lead(q, tab["icos"], tab["isin"])
         with zone("idx_score"):
-            scores = ttnn.matmul(ttnn.reshape(q, (1, 1, c.idx_heads * cl, c.idx_dim)), kp, transpose_b=True)
-            scores = ttnn.max(ttnn.reshape(scores, (1, c.idx_heads, cl, g)), dim=1, keepdim=True)  # [1,1,cl,G]
+            if idx_headmax() == "loop":  # max over heads as a running elementwise max of per-head scores [1,1,cl,G]
+                # (ttnn.max over dim 1 is transpose + reduce + transpose: ~50 ms per layer at 128K, C5120)
+                scores = None
+                for h in range(c.idx_heads):
+                    qh = ttnn.slice(q, [0, h, 0, 0], [1, h + 1, cl, c.idx_dim])
+                    sh = ttnn.matmul(qh, kp, transpose_b=True)
+                    scores = sh if scores is None else ttnn.maximum(scores, sh)
+            else:
+                scores = ttnn.matmul(ttnn.reshape(q, (1, 1, c.idx_heads * cl, c.idx_dim)), kp, transpose_b=True)
+                scores = ttnn.max(ttnn.reshape(scores, (1, c.idx_heads, cl, g)), dim=1, keepdim=True)  # [1,1,cl,G]
             scores = ttnn.multiply(scores, c.idx_dim**-0.5)
         with zone("idx_blockpool"):
             rm = ttnn.to_layout(scores, ttnn.ROW_MAJOR_LAYOUT)
@@ -416,10 +439,17 @@ class M4ChunkedAttention(M4PrefillAttention):
         with zone("q_kv_proj"):
             xn = ttnn.rms_norm(x, epsilon=self.eps)
             qa = ttnn.linear(xn, self.wq, dtype=ttnn.bfloat16)
-            qa = ttnn.permute(ttnn.reshape(qa, (1, cl, c.n_heads, c.head_dim)), (0, 2, 1, 3))  # [1,128,cl,256]
+            kv = ttnn.linear(xn, self.wkv, dtype=ttnn.bfloat16)  # [1,1,cl,256]
+            if fused_q_heads():  # one head-split op (the tied K/V output, from kv, is unused): ~0.3 vs ~4.7 ms
+                qa = ttnn.experimental.nlp_create_qkv_heads(
+                    qa, kv, num_heads=c.n_heads, num_kv_heads=1, transpose_k_heads=False, kv_tied=True
+                )[
+                    0
+                ]  # [1,128,cl,256], bit-exact with the reshape + permute
+            else:
+                qa = ttnn.permute(ttnn.reshape(qa, (1, cl, c.n_heads, c.head_dim)), (0, 2, 1, 3))  # [1,128,cl,256]
             qa = ttnn.rms_norm(qa, weight=self.q_gain, epsilon=self.eps)
             qa = self._rope(qa, tab["cos"], tab["sin"], self.rot, c.rotary_dim)
-            kv = ttnn.linear(xn, self.wkv, dtype=ttnn.bfloat16)  # [1,1,cl,256]
             kv = ttnn.rms_norm(kv, weight=self.kv_gain, epsilon=self.eps)
             kv = ttnn.to_layout(self._rope(kv, tab["cos"], tab["sin"], self.rot, c.rotary_dim), ttnn.ROW_MAJOR_LAYOUT)
             if caches.latent.dtype != ttnn.bfloat16:
