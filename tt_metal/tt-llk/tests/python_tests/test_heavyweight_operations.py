@@ -924,9 +924,9 @@ def test_mxfp4_2x_a_runs_a_float16_dest_where_plain_mxfp4_runs_float16_b():
 def test_mxfp4_2x_refuses_what_the_2x_path_cannot_run():
     hint = DataFormat.MxFp4_2x_A
     with pytest.raises(  # allow-pytest.raises: host-only test
-        ValueError, match="MxFp4_2x_A and MxFp4_2x_B"
+        ValueError, match="models the register formats"
     ):  # allow-pytest.raises: host-only test
-        MatmulGolden(arch=QUASAR, register_format_hint=DataFormat.Int8_2x)
+        MatmulGolden(arch=QUASAR, register_format_hint=DataFormat.UInt8_2x)
     with pytest.raises(  # allow-pytest.raises: host-only test
         ValueError, match="LoFi only"
     ):  # allow-pytest.raises: host-only test
@@ -961,6 +961,38 @@ def test_mxfp4_2x_refuses_what_the_2x_path_cannot_run():
         ValueError, match="32x32 tiles only"
     ):  # allow-pytest.raises: host-only test
         golden.run(tiny_images, DataFormat.MxFp4, DataFormat.Float16, layout=tiny)
+
+
+def test_an_int8_2x_matmul_is_the_exact_integer_matmul():
+    """Int8_2x lands Int8 in both registers and sums exactly into Int32, so
+    the single 32-wide K pass gives the plain Int8 result."""
+    torch.manual_seed(0)
+    rt, ct, kt = 2, 3, 2
+    layout = MatmulLayout(rt_dim=rt, ct_dim=ct, kt_dim=kt)
+    a = torch.randint(-127, 128, (rt * 32, kt * 32)).float()
+    b = torch.randint(-127, 128, (kt * 32, ct * 32)).float()
+    stimuli = [_tilize_grid(a), _tilize_grid(b)]
+    plain = MatmulGolden(MathFidelity.LoFi, arch=QUASAR)
+    hinted = get_golden(
+        MatmulSpec(MathFidelity.LoFi, register_format_hint=DataFormat.Int8_2x),
+        QUASAR,
+    )
+    outs = []
+    for golden in (plain, hinted):
+        images = golden.pack_stimuli(stimuli, DataFormat.Int8, layout=layout)
+        out = golden.run(
+            images, DataFormat.Int8, DataFormat.Int32, layout=layout, dest_acc=True
+        )
+        assert golden.last_dest_format == DataFormat.Int32
+        outs.append(out)
+    assert hinted.k_face_dim == 32
+    assert torch.equal(outs[0], outs[1])
+    got = _untilize_grid(outs[1].flatten(), rt * 32, ct * 32)
+    assert torch.equal(got, a @ b)
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="Int8 inputs only"
+    ):  # allow-pytest.raises: host-only test
+        hinted.run(stimuli, DataFormat.Float16_b, DataFormat.Float16_b, layout=layout)
 
 
 def test_a_transposed_srcA_matmul_transposes_each_b_tile_in_place():

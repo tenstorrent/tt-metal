@@ -66,7 +66,7 @@ class MatmulSpec:
     math_fidelity: MathFidelity
     #: The kernel's ``UNPACK_TRANS_FACES``: every B tile transposed in SrcA.
     transpose_srcA: Transpose = Transpose.No
-    #: ``MxFp4_2x_A`` or ``MxFp4_2x_B``, the harness's ``register_format_hint``.
+    #: The harness's ``register_format_hint``, one of ``REGISTER_FORMATS``.
     register_format_hint: Optional[DataFormat] = None
     OP: ClassVar[Op] = Op.Matmul
 

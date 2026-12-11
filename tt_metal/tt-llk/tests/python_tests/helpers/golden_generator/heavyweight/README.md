@@ -133,7 +133,7 @@ argument fails where it is written:
 |---|---|
 | `DataCopySpec()` | none |
 | `EltwiseBinarySpec` | `operation`, `math_fidelity` |
-| `MatmulSpec` | `math_fidelity`, `transpose_srcA` (defaults to `Transpose.No`), `register_format_hint` (`MxFp4_2x_A`, `MxFp4_2x_B` or `None`) |
+| `MatmulSpec` | `math_fidelity`, `transpose_srcA` (defaults to `Transpose.No`), `register_format_hint` (one of `REGISTER_FORMATS`, or `None`) |
 | `EltwiseBinaryReuseDestSpec` | `operation`, `math_fidelity`, `reuse_dest_type` |
 
 `arch` is `QUASAR`, `WORMHOLE` or `BLACKHOLE`. The first three run on all
