@@ -303,6 +303,31 @@ def _prep_cores(total, cap=1 << 30, grid=TARGET_GRID, exclude_one=False):
     return max(1, min(total, n, cap))
 
 
+def _sp_axis(rec):
+    return int(_val(rec, "sequence_parallel_axis", 0) or 0)
+
+
+def _sp_extent(rec):
+    m = _mesh(rec)
+    a = _sp_axis(rec)
+    return m[a] if a < len(m) else 1
+
+
+def _shrink_sp_mesh(rec, out, ranks=None):
+    """Chronology ops (prepare / summarize / recurrent / affine scan / chain) bind sp_rank and sp_size from the mesh extent
+    on sequence_parallel_axis as reader compile-time args (kda_factory_utils.hpp chronology_workload): a multi-device
+    record keeps 2 ranks on that axis, every other mesh dim -> 1. Single-device records keep their mesh (gen_tests
+    runs them on [1, 1]). Returns the new SP extent."""
+    if ranks is None:
+        ranks = 2 if rec.get("multi_device") and _sp_extent(rec) > 1 else None
+    if ranks is None:
+        return _sp_extent(out)
+    m = [1, 1]
+    m[min(_sp_axis(out), 1)] = ranks
+    out.setdefault("mesh", {})["shape"] = m
+    return ranks
+
+
 # --------------------------------------------------------------------------------------------
 # KDA ops
 # --------------------------------------------------------------------------------------------
@@ -332,16 +357,28 @@ def _shrink_affine_exclusive_scan(rec, out):
     if tail:
         tail["shape"][0] = 1
     _set(out, "local_rows", _lit(TILE))
-    _note(out, "shrink: BH %d->1, groups_per_head %d->1, local_rows->32 (1 core)" % (bh_old, g))
+    sp = _shrink_sp_mesh(rec, out)
+    _note(
+        out,
+        "shrink: BH %d->1, groups_per_head %d->1, local_rows->32 (1 core)%s"
+        % (bh_old, g, "; mesh -> %s (SP %d)" % (_mesh(out), sp) if rec.get("multi_device") else ""),
+    )
 
 
 def _key_chain_affine_transforms(rec):
     # chain_affine_transforms_program_factory.cpp:42-45 mcast_shared = value_blocks > 1 (CT :111; if constexpr in
     # reader_writer_chain_affine_transforms.cpp). value_blocks from the DEVICE grid -> @8x4.
+    # transforms [P, B*H, K, K+V]: validate requires P == the mesh extent on sequence_parallel_axis (:67-70); the
+    # reader walks sp_size ranks from first_rank (reader_writer_chain_affine_transforms.cpp:107-117).
     st = _t(rec, "initial_state")
     bh, v = _shape(st)[0], _shape(st)[2]
     vb = _value_blocks(TARGET_GRID, bh, v // TILE)
-    return ("ChainAffineTransformsProgramFactory", ("mcast_shared@8x4", None if vb is None else vb > 1))
+    p = (_shape(_t(rec, "transforms")) or [1])[0]
+    return (
+        "ChainAffineTransformsProgramFactory",
+        ("mcast_shared@8x4", None if vb is None else vb > 1),
+        ("sp>1", p > 1),
+    )
 
 
 def _shrink_chain_affine_transforms(rec, out):
@@ -350,17 +387,27 @@ def _shrink_chain_affine_transforms(rec, out):
         return
     k0 = _key_chain_affine_transforms(rec)
     bh, K, V = _shape(st)
+    p_old = _shape(tr)[0]
+    # one transform per SP rank: P -> 2 ranks on the SP axis (mesh follows, every other dim -> 1), or 1
+    p_new = 2 if p_old > 1 else 1
     for v_new in (V,) if V < 2 * TILE else (2 * TILE, TILE, V):
         c = copy.deepcopy(out)
         ct, cs = _t(c, "transforms"), _t(c, "initial_state")
         cs["shape"] = [1, K, v_new]
+        ct["shape"][0] = p_new
         ct["shape"][1] = 1
         ct["shape"][3] = K + v_new
         if _key_chain_affine_transforms(c) == k0:
             out.clear()
             out.update(c)
+            if p_new > 1:
+                _shrink_sp_mesh(rec, out, ranks=p_new)
             vb = _value_blocks(TARGET_GRID, 1, v_new // TILE)
-            _note(out, "shrink: BH %d->1, V %d->%d (%d core(s) on 8x4)" % (bh, V, v_new, vb))
+            _note(
+                out,
+                "shrink: BH %d->1, V %d->%d (%d core(s) on 8x4), P %d->%d (mesh %s)"
+                % (bh, V, v_new, vb, p_old, p_new, _mesh(out)),
+            )
             return
 
 
@@ -399,6 +446,8 @@ def _shrink_recurrent_chunk_scan(rec, out):
     bh, nc, _, V = _shape(vb)
     g = int(_val(out, "groups_per_head", 1))
     names = ["v_beta", "kd", "q_decay", "intra", "k_dec_t", "final_decay", "t_inv"]
+    # the summary requires K == V (validate "K must equal V"): K follows V there
+    summary = _recurrent_mode(rec) == "summary"
     for v_new in [2 * TILE, TILE, V] if V > 2 * TILE else [V]:
         c = copy.deepcopy(out)
         for n in names:
@@ -407,6 +456,11 @@ def _shrink_recurrent_chunk_scan(rec, out):
                 t["shape"][0] = g
                 t["shape"][1] = 1
         _t(c, "v_beta")["shape"][3] = v_new
+        if summary:
+            for n, d in (("kd", 3), ("q_decay", 3), ("k_dec_t", 2), ("final_decay", 2)):
+                t = _t(c, n)
+                if t and len(t["shape"]) == 4:
+                    t["shape"][d] = v_new
         for n in ("group_entry_states", "tail_entry_states"):
             t = _t(c, n)
             if t and len(t["shape"]) == 3:
@@ -416,10 +470,20 @@ def _shrink_recurrent_chunk_scan(rec, out):
             out.clear()
             out.update(c)
             cores = g * _value_blocks(TARGET_GRID, g, v_new // TILE)
+            sp = _shrink_sp_mesh(rec, out)
             _note(
                 out,
-                "shrink: BH %d->%d (=groups_per_head), chunks %d->1, V %d->%d (%d core(s) on 8x4)"
-                % (bh, g, nc, V, v_new, cores),
+                "shrink: BH %d->%d (=groups_per_head), chunks %d->1, %s %d->%d (%d core(s) on 8x4)%s"
+                % (
+                    bh,
+                    g,
+                    nc,
+                    "K=V" if summary else "V",
+                    V,
+                    v_new,
+                    cores,
+                    "; mesh -> %s (SP %d)" % (_mesh(out), sp) if rec.get("multi_device") else "",
+                ),
             )
             return
 
@@ -449,9 +513,19 @@ def _shrink_prepare_chunk_recurrence(rec, out):
     if b:
         b["shape"][1] = TILE
         off = int(_val(out, "beta_logits_column_offset", 0))
-        b["shape"][2] = max(1, b["shape"][2] - (H - 1)) if off == 0 else b["shape"][2]
+        if off == 0:
+            b["shape"][2] = max(1, b["shape"][2] - (H - 1))
+        else:
+            # beta_offset_tiles is an address-only reader CT arg (factory.cpp:210): keep it non-zero, one tile
+            _set(out, "beta_logits_column_offset", _lit(TILE))
+            b["shape"][2] = 2 * TILE
     _set(out, "num_heads", _lit(1))
-    _note(out, "shrink: heads %d->1, T %d->32 (1 work item, 1 core)" % (H, T))
+    sp = _shrink_sp_mesh(rec, out)
+    _note(
+        out,
+        "shrink: heads %d->1, T %d->32 (1 work item, 1 core)%s"
+        % (H, T, "; mesh -> %s (SP %d)" % (_mesh(out), sp) if rec.get("multi_device") else ""),
+    )
 
 
 def _key_sigmoid_gated_rms_norm(rec):
@@ -615,8 +689,8 @@ def _shrink_gdn_decode_step(rec, out):
             if t and len(t["shape"]) >= 2 and t["shape"][-2] == B:
                 t["shape"][-2] = 1
         p = _t(out, "state_page_idx")
-        if p and p["shape"] and p["shape"][0] == B:
-            p["shape"][0] = 1
+        if p and len(p["shape"]) == 2 and p["shape"][1] == B:  # [2*Nv, >= B] (validate :147)
+            p["shape"][1] = 1
     nv = _val(out, "num_value_heads")
     _note(out, "shrink: users %d->1; heads kept (qkv width couples Nk/Nv) -> %s cores = num_value_heads" % (B, nv))
 
@@ -659,7 +733,10 @@ def _shrink_fused_recurrent(rec, out):
             t["shape"] = [1, 1, 1]
     s = _t(out, "initial_state")
     if s:
-        s["shape"][0] = 1  # [B*HV] or [B*T*HV] ring -> 1
+        if len(s["shape"]) == 4:
+            s["shape"][:2] = [1, 1]  # [Bs, HV, K, V] -> one head
+        else:
+            s["shape"][0] = 1  # ring [T*B*HV, K, V] -> 1
     bi = _t(out, "initial_state_block_idx")
     if bi:
         bi["shape"] = [1]
@@ -1344,8 +1421,16 @@ def shrink(record) -> dict:
     except (KeyError, IndexError, TypeError, ValueError, ZeroDivisionError) as e:
         out = copy.deepcopy(key_from)
         _note(out, "shrink failed (%s); shapes unchanged" % e.__class__.__name__)
-    if not any(x in op for x in ("indexer_score", "qkv_causal_conv1d_silu")) and _mesh(out) != [1, 1]:
-        # per-device programs: the SP axis only feeds runtime chronology / causal args (kda/factory/chronology_binding.hpp)
+    keeps_mesh = record.get("multi_device") or _base(op).endswith("chain_affine_transforms")
+    if (
+        not any(x in op for x in ("indexer_score", "qkv_causal_conv1d_silu"))
+        and not keeps_mesh
+        and _mesh(out) != [1, 1]
+    ):
+        # single-device record: per-device programs, run on one chip. (The KDA chronology ops bind sp_rank / sp_size
+        # from the mesh as reader compile-time args, kda_factory_utils.hpp chronology_workload; records whose model
+        # path has SP > 1 are multi-device and keep 2 SP ranks, see _shrink_sp_mesh. chain_affine_transforms always
+        # keeps its P ranks: validate needs transforms.shape[0] == the SP extent.)
         _note(out, "mesh %s -> [1, 1] (single-device op; per-device shapes kept)" % _mesh(out))
         out.setdefault("mesh", {})["shape"] = [1, 1]
     if out.get("outs"):
@@ -1696,7 +1781,7 @@ if __name__ == "__main__":
         T_([bh, nc, 32, 128], F32),
         T_([bh, nc, 32, 32], F32),
         T_([bh, nc, 128, 32], F32),
-        T_([bh, nc, 32, 128], F32),
+        T_([bh, nc, 128, 1], F32),
         T_([bh, nc, 32, 32], F32),
     ]
     kda_recs += [
@@ -1729,6 +1814,25 @@ if __name__ == "__main__":
     )
     s = shrink(kda_recs[8])
     assert "1 -> " not in s["notes"] and _shape(_t(s, "initial_state")) == [1, 128, 64], s["notes"]
+    assert _shape(_t(s, "transforms"))[0] == 2 and _mesh(s) == [2, 1], (s["mesh"], s["notes"])
+    # glm53 SP chain after merge.py's mesh normalization ([8,4] SP axis 0 -> [4,8] SP axis 1), multi-device
+    ch = R(
+        K_ + "chain_affine_transforms",
+        [T_([8, 16, 128, 256], BF), T_([16, 128, 128], F32)],
+        {"actual_start": rs, "local_rows": _lit(32), "sequence_parallel_axis": _lit(1)},
+        (4, 8),
+    )
+    ch["multi_device"] = True
+    s = shrink(ch)
+    assert _mesh(s) == [1, 2] and _shape(_t(s, "transforms")) == [2, 1, 128, 192], (s["mesh"], s["notes"])
+    # multi-device chronology ops keep 2 ranks on the SP axis; the summary keeps K == V
+    sm = R(
+        K_ + "summarize_chunk_recurrence", rc_t(16, 1), {"actual_start": rs, "sequence_parallel_axis": _lit(1)}, (4, 8)
+    )
+    sm["multi_device"] = True
+    s = shrink(sm)
+    assert _mesh(s) == [1, 2] and kernel_key(s) == kernel_key(sm), (s["mesh"], s["notes"])
+    assert _shape(_t(s, "kd"))[3] == _shape(_t(s, "v_beta"))[3] == _shape(_t(s, "final_decay"))[2], s["notes"]
     # glm53 ttKDA epilogue: gate = the fused projection, read from gate_column_offset (address-only CT arg)
     sg = R(
         K_ + "sigmoid_gated_rms_norm",
@@ -1757,10 +1861,10 @@ if __name__ == "__main__":
     assert kernel_key(ring)[0] == "RingIndexerScoreDsaMeshWorkloadFactory", kernel_key(ring)
 
     # ---------------- the real extracted records ----------------
-    here = os.path.dirname(os.path.abspath(__file__))
+    data = os.path.expanduser(os.environ.get("TIER1_OPS_DATA", "~/tier1_ops_json/_inventory"))
     n = bad = 0
     seen = {}
-    for f in sorted(glob.glob(os.path.join(here, "..", "extract", "*.json"))):
+    for f in sorted(glob.glob(os.path.join(data, "extract", "*.json"))):
         for r in json.load(open(f))["records"]:
             if r["op"] not in OPS:
                 continue

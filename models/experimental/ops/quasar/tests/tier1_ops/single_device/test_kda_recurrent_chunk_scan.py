@@ -67,7 +67,7 @@ CASES = [
             },
             {
                 "k": "t",
-                "shape": [1, 1, 32, 128],
+                "shape": [1, 1, 128, 1],
                 "dtype": "FLOAT32",
                 "layout": "TILE",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
@@ -87,7 +87,34 @@ CASES = [
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             },
         ],
-        "kwargs": {"groups_per_head": {"k": "lit", "v": 1}},
+        "kwargs": {
+            "actual_start": {
+                "k": "t",
+                "shape": [1],
+                "dtype": "UINT32",
+                "layout": "ROW_MAJOR",
+                "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
+            },
+            "tail_entry_states": {
+                "k": "t",
+                "shape": [1, 128, 64],
+                "dtype": "FLOAT32",
+                "layout": "TILE",
+                "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
+            },
+            "groups_per_head": {"k": "lit", "v": 1},
+            "memory_config": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None, "k": "mem"},
+            "compute_kernel_config": {
+                "k": "cfg",
+                "kind": "compute_kernel_config(init_device_compute_kernel_config)",
+                "fields": {
+                    "math_fidelity": "HiFi4",
+                    "fp32_dest_acc_en": True,
+                    "packer_l1_acc": False,
+                    "math_approx_mode": False,
+                },
+            },
+        },
         "outs": [],
         "notes": (
             "hand-authored: the model's own per-chip geometry, already small: 2 heads x 2 chu"
@@ -97,9 +124,15 @@ CASES = [
             "mup, replayed per prefill chunk; state0 read from slot (fp32 [2,128,128]) || buc"
             "ket C=8192 (C_l=256 rows/chip, mode sp); GLM53_PREFILL_BUCKETS=2048,8192 from ga"
             "laxy_defaults; compiled+captured at warmup, replayed per prefill chunk; state0 r"
-            "ead from slot (fp32 [2,128,128]) | shrink: BH 2->1 (=groups_per_head), chunks 2-"
-            ">1, V 128->64 (2 core(s) on 8x4) | mesh [8, 4] -> [1, 1] (single-device op; per-"
-            "device shapes kept)"
+            "ead from slot (fp32 [2,128,128]) || audit: + required kw-only actual_start (kda."
+            "zero_u32) and tail_entry_states (state0), memory_config DRAM, compute_kernel_con"
+            "fig kda.ckc_fp32 (HiFi4, fp32 dest acc) per prefill_tp.py:4591; final_decay [BH,"
+            "NC,K,1] (was [..,32,128], rejected by validate check_shape). Single-device is th"
+            "is path: autoports runs every chip as its own whole chunk (actual_start 0, no ac"
+            "tual_end, prefill_tp.py:1796), so the derived chronology is the same on every ra"
+            "nk whatever the mesh extent | shrink: BH 2->1 (=groups_per_head), chunks 2->1, V"
+            " 128->64 (2 core(s) on 8x4) | mesh [8, 4] -> [1, 1] (single-device op; per-devic"
+            "e shapes kept)"
         ),
         "id": "00_1x1x32x64_f32_i-dram_d1a134",
         "kernel_key": [

@@ -69,13 +69,15 @@ CASES = [
             "scale": {"k": "lit", "v": 0.08838834764831845},
             "initial_state": {"k": "lit", "v": None},
             "output_per_token_state": {"k": "lit", "v": False},
+            "output_final_state": {"k": "lit", "v": True},
             "program_config": {"k": "cfg", "kind": "FusedRecurrentGdnProgramConfig", "fields": {"num_slices": 1}},
         },
         "outs": [],
         "notes": (
             "fp32 DRAM replicated inputs (H=DK=DV per test constants); state ring shape per d"
-            "ocstring [T*BH,K,V] | shrink: B 1->1, T 1->1, H 32->1, HV 32->1 (per_token=False"
-            ") + program_config num_slices=1 -> 1 core | outs cleared (shapes changed)"
+            "ocstring [T*BH,K,V] | audit: output_final_state True (ttnn_delta_rule_ops.py:635"
+            ") | shrink: B 1->1, T 1->1, H 32->1, HV 32->1 (per_token=False) + program_config"
+            " num_slices=1 -> 1 core | outs cleared (shapes changed)"
         ),
         "id": "00_1x1x1x128_f32_i-dram_18c7b5",
         "kernel_key": [
@@ -141,19 +143,24 @@ CASES = [
             "scale": {"k": "lit", "v": 0.08838834764831845},
             "initial_state": {
                 "k": "t",
-                "shape": [1, 128, 128],
+                "shape": [1, 1, 128, 128],
                 "dtype": "FLOAT32",
                 "layout": "TILE",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             },
             "output_per_token_state": {"k": "lit", "v": False},
+            "output_final_state": {"k": "lit", "v": True},
             "program_config": {"k": "cfg", "kind": "FusedRecurrentGdnProgramConfig", "fields": {"num_slices": 1}},
         },
         "outs": [],
         "notes": (
             "fp32 DRAM replicated inputs (H=DK=DV per test constants); state ring shape per d"
-            "ocstring [T*BH,K,V] | shrink: B 1->1, T 1->1, H 32->1, HV 32->1 (per_token=False"
-            ") + program_config num_slices=1 -> 1 core | outs cleared (shapes changed)"
+            "ocstring [T*BH,K,V] | audit: initial_state [32, 128, 128] -> [B,HV,K,V] [1, 32, "
+            "128, 128] (non-ring validate: rank 4 [Bs>=B,HV,K,V], fused_recurrent_gated_delta"
+            "_rule_device_operation.cpp:186-194; [T*BH,K,V] is the ring-mode shape); output_f"
+            "inal_state True (ttnn_delta_rule_ops.py:635) | shrink: B 1->1, T 1->1, H 32->1, "
+            "HV 32->1 (per_token=False) + program_config num_slices=1 -> 1 core | outs cleare"
+            "d (shapes changed)"
         ),
         "id": "01_1x1x1x128_f32_i-dram_dc1614",
         "kernel_key": [
@@ -219,19 +226,24 @@ CASES = [
             "scale": {"k": "lit", "v": 0.08838834764831845},
             "initial_state": {
                 "k": "t",
-                "shape": [1, 128, 128],
+                "shape": [1, 1, 128, 128],
                 "dtype": "FLOAT32",
                 "layout": "TILE",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             },
             "output_per_token_state": {"k": "lit", "v": True},
+            "output_final_state": {"k": "lit", "v": True},
             "program_config": {"k": "cfg", "kind": "FusedRecurrentGdnProgramConfig", "fields": {"num_slices": 1}},
         },
         "outs": [],
         "notes": (
             "fp32 DRAM replicated inputs (H=DK=DV per test constants); state ring shape per d"
-            "ocstring [T*BH,K,V] | shrink: B 1->1, T 4->1, H 32->1, HV 32->1 (per_token=True)"
-            " + program_config num_slices=1 -> 1 core | outs cleared (shapes changed)"
+            "ocstring [T*BH,K,V] | audit: initial_state [128, 128, 128] -> [B,HV,K,V] [1, 32,"
+            " 128, 128] (non-ring validate: rank 4 [Bs>=B,HV,K,V], fused_recurrent_gated_delt"
+            "a_rule_device_operation.cpp:186-194; [T*BH,K,V] is the ring-mode shape); output_"
+            "final_state True (ttnn_delta_rule_ops.py:635) | shrink: B 1->1, T 4->1, H 32->1,"
+            " HV 32->1 (per_token=True) + program_config num_slices=1 -> 1 core | outs cleare"
+            "d (shapes changed)"
         ),
         "id": "02_1x1x1x128_f32_i-dram_145884",
         "kernel_key": [
@@ -310,15 +322,16 @@ CASES = [
                 "layout": "ROW_MAJOR",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             },
+            "output_final_state": {"k": "lit", "v": True},
             "program_config": {"k": "cfg", "kind": "FusedRecurrentGdnProgramConfig", "fields": {"num_slices": 1}},
         },
         "outs": [],
         "notes": (
             "forward_verify_recurrent ring mode; K (draft len) assumed 3 (test_spec_batched B"
-            "=8 K=3; single-user K default unverified) | shrink: B 1->1, T 4->1, H 12->1, HV "
-            "12->1 (per_token=True) + program_config num_slices=1 -> 1 core | mesh [1, 4] -> "
-            "[1, 1] (single-device op; per-device shapes kept) | outs cleared (shapes changed"
-            ")"
+            "=8 K=3; single-user K default unverified) | audit: output_final_state True (ttnn"
+            "_delta_rule_ops.py:635) | shrink: B 1->1, T 4->1, H 12->1, HV 12->1 (per_token=T"
+            "rue) + program_config num_slices=1 -> 1 core | mesh [1, 4] -> [1, 1] (single-dev"
+            "ice op; per-device shapes kept) | outs cleared (shapes changed)"
         ),
         "id": "03_1x1x1x128_f32_i-dram_722603",
         "kernel_key": [

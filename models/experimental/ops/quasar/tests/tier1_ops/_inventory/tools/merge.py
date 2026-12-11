@@ -161,29 +161,45 @@ def restore_device_kwarg(r):
     return r
 
 
+# mesh-axis kwargs of multi-device ops without a ccl block (KDA chronology ops, indexer_score_msa block-cyclic)
+_SP_AXIS_KWARGS = ("sequence_parallel_axis", "block_cyclic_sp_axis")
+
+
 def normalize_mesh_orientation(r):
     """User decision: mirrored meshes count as one. Put the op's axis on mesh dim 1:
     a collective on cluster_axis 0 of an [a, b] mesh is recorded as cluster_axis 1 of [b, a];
-    an axis-less op on an [N, 1] column mesh becomes [1, N]."""
+    an axis-less op on an [N, 1] column mesh becomes [1, N]. A multi-device op without a ccl block whose mesh axis is
+    its sequence_parallel_axis / block_cyclic_sp_axis follows that axis the same way."""
     mesh = r.get("mesh") or {}
     shape = mesh.get("shape")
     if not (isinstance(shape, list) and len(shape) == 2 and all(isinstance(x, int) for x in shape)):
         return r
     ccl = r.get("ccl") if isinstance(r.get("ccl"), dict) else None
     axis = ccl.get("cluster_axis") if ccl else None
+    if axis is None and r.get("multi_device"):
+        for name in _SP_AXIS_KWARGS:
+            sp = (r.get("kwargs") or {}).get(name)
+            if isinstance(sp, dict) and sp.get("k") == "lit" and sp.get("v") in (0, 1):
+                axis = sp["v"]
+                break
     if axis == 0 or (axis is None and shape[1] == 1 and shape[0] > 1):
         mesh["shape"] = [shape[1], shape[0]]
-        if axis == 0:
+        if axis == 0 and ccl:
             ccl["cluster_axis"] = 1
         for key in ("args", "kwargs"):
             for v in (r.get(key) or {}).values() if isinstance(r.get(key), dict) else (r.get(key) or []):
                 if isinstance(v, dict) and v.get("k") == "lit" and v is (r.get("kwargs") or {}).get("cluster_axis"):
                     v["v"] = 1 if v.get("v") == 0 else v.get("v")
         if axis == 0:
-            # the op's other mesh-axis kwargs follow the swap (qkv_causal_conv1d_silu_with_carry's SP axis)
-            sp = (r.get("kwargs") or {}).get("sequence_parallel_axis")
-            if isinstance(sp, dict) and sp.get("k") == "lit" and sp.get("v") in (0, 1):
-                sp["v"] = 1 - sp["v"]
+            # the op's other mesh-axis kwargs follow the swap (the KDA ops' SP axis, the MSA indexer's block-cyclic
+            # SP axis and its seq_shard_axes list)
+            for name in _SP_AXIS_KWARGS:
+                sp = (r.get("kwargs") or {}).get(name)
+                if isinstance(sp, dict) and sp.get("k") == "lit" and sp.get("v") in (0, 1):
+                    sp["v"] = 1 - sp["v"]
+            axes = (r.get("kwargs") or {}).get("seq_shard_axes")
+            if isinstance(axes, dict) and axes.get("k") == "lit" and isinstance(axes.get("v"), list):
+                axes["v"] = [1 - a if a in (0, 1) else a for a in axes["v"]]
         r["notes"] = (r.get("notes") or "") + f" | mesh normalized from {shape} (axis {axis})"
     return r
 

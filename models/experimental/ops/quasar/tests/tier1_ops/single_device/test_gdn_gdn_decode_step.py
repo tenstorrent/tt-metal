@@ -76,9 +76,9 @@ CASES = [
             "output_dtype": {"k": "dtype", "v": "BFLOAT16"},
             "conv_hist": {
                 "k": "t",
-                "shape": [2, 3, 512],
+                "shape": [8, 1, 32, 32],
                 "dtype": "BFLOAT16",
-                "layout": "ROW_MAJOR",
+                "layout": "TILE",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             },
             "conv_taps": {
@@ -93,8 +93,8 @@ CASES = [
             "fp32_state": {"k": "lit", "v": True},
             "state_page_idx": {
                 "k": "t",
-                "shape": [1],
-                "dtype": "INT32",
+                "shape": [4, 1],
+                "dtype": "UINT32",
                 "layout": "ROW_MAJOR",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             },
@@ -107,9 +107,13 @@ CASES = [
             "128,128] fp32, conv history 2 pages x 3 x conv_dim 512, packed taps [2,4,32,32],"
             " fast_mode + fp32_state + paged (state_page_idx [1]) as tp.py:2117; no state_poo"
             "l2 || original: vLLM block-state GDN decode (_forward_decode_blocks); state layo"
-            "ut unresolved | shrink: users 1->1; heads kept (qkv width couples Nk/Nv) -> 2 co"
-            "res = num_value_heads | mesh [1, 4] -> [1, 1] (single-device op; per-device shap"
-            "es kept)"
+            "ut unresolved || audit: paged conv_hist is the TILE bf16 page pool (validate che"
+            "ck_tiled conv_hist, gdn_decode_step_device_operation.cpp:98; >= 4 pages :105): ["
+            "8,1,32,32] = 4 history pages x Nv=2 (was ROW_MAJOR [2,3,512]); state_page_idx [2"
+            "*Nv, >=B] = [4,1] UINT32 (validate :147; rows 0..Nv-1 state pages, Nv..2Nv-1 his"
+            "tory pages, gdn_step_dataflow_helpers.hpp:85; was [1] INT32) | shrink: users 1->"
+            "1; heads kept (qkv width couples Nk/Nv) -> 2 cores = num_value_heads | mesh [1, "
+            "4] -> [1, 1] (single-device op; per-device shapes kept)"
         ),
         "id": "00_1x1x772_bf16_i-l1_adb5b3",
         "kernel_key": [

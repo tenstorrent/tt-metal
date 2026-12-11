@@ -53,7 +53,7 @@ CASES = [
             {
                 "k": "t",
                 "shape": [1, 32, 128],
-                "dtype": "FLOAT32",
+                "dtype": "BFLOAT16",
                 "layout": "TILE",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             },
@@ -84,8 +84,11 @@ CASES = [
         "notes": (
             "bucket C=2048 (C_l=64 rows/chip, mode sp); GLM53_PREFILL_BUCKETS=2048,8192 from "
             "galaxy_defaults; compiled+captured at warmup, replayed per prefill chunk; CHUNK="
-            "32 -> 64 chunks | shrink: heads 2->1, T 2048->32 (1 work item, 1 core) | mesh [8"
-            ", 4] -> [1, 1] (single-device op; per-device shapes kept)"
+            "32 -> 64 chunks | audit: g BFLOAT16 (prefill_tp.py:4522 g = typecast(g32, BF16);"
+            " validate check_dtype(g, BFLOAT16)); single-device is this path: autoports runs "
+            "each chip as its own chunk (actual_start absent, no SP chronology) | shrink: hea"
+            "ds 2->1, T 2048->32 (1 work item, 1 core) | mesh [8, 4] -> [1, 1] (single-device"
+            " op; per-device shapes kept)"
         ),
         "id": "00_1x32x128_bf16_i-dram_072e42",
         "kernel_key": ["PrepareChunkRecurrenceProgramFactory", ["actual_start", False], ["actual_end", False]],

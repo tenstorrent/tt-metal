@@ -1240,6 +1240,34 @@ def _qkv_full_capacity(spec, case):
     return torch.full(spec["shape"], rows * ranks, dtype=torch.int32)
 
 
+def _kda_full_capacity(spec, case):
+    """The KDA chronology ops' exclusive global valid end at full capacity: local rows x SP ranks (every rank's rows
+    valid; ttkda passes a replicated end). Local rows: prepare's sequence length, the scans' chunks x groups x 32, the
+    affine scan's local_rows."""
+    op = case["op"]
+    if op.endswith("prepare_chunk_recurrence"):
+        rows = case["args"][0]["shape"][1]
+    elif op.endswith("affine_exclusive_scan"):
+        rows = int(_lit(case, "local_rows"))
+    else:  # recurrent_chunk_scan / summarize_chunk_recurrence: v_beta [B*H*G, chunks, 32, V]
+        rows = case["args"][0]["shape"][1] * 32 * int(_lit(case, "groups_per_head") or 1)
+    axis = int(_lit(case, "sequence_parallel_axis") or 0)
+    ranks = case["mesh"]["shape"][axis] if case.get("multi_device") else 1
+    return torch.full(spec["shape"], rows * ranks, dtype=torch.int32)
+
+
+def _gdn_state_pages(spec, case):
+    """gdn_decode_step state_page_idx [2*Nv, >= B]: row h < Nv = value head h's first state page (Dk*Dv/1024 tiles per
+    head), row Nv + h = its first conv_hist page (4 tiles per head); distinct per head so the heads do not alias
+    (gdn_step_dataflow_helpers.hpp read_state_page_idx)."""
+    nv = spec["shape"][0] // 2
+    args = case["args"]
+    kv = (int(args[7]["v"]) // 32) * (int(args[8]["v"]) // 32) if len(args) > 8 else 16
+    rows = [h * kv for h in range(nv)] + [h * 4 for h in range(nv)]
+    col = torch.tensor(rows, dtype=torch.int32).reshape(-1, 1)
+    return col.expand(*spec["shape"]).contiguous()
+
+
 def _binary_mask(spec, case):
     return torch.randint(0, 2, spec["shape"]).to(torch.bfloat16)
 
@@ -1319,6 +1347,11 @@ INDEX_VALUES = {
     ("ttnn.experimental.kda.qkv_causal_conv1d_silu", "actual_start"): _const(0),
     ("ttnn.experimental.kda.qkv_causal_conv1d_silu_with_carry", "actual_start"): _const(0),
     ("ttnn.experimental.kda.qkv_causal_conv1d_silu_with_carry", "actual_end"): _qkv_full_capacity,
+    ("ttnn.experimental.kda.prepare_chunk_recurrence", "actual_end"): _kda_full_capacity,
+    ("ttnn.experimental.kda.summarize_chunk_recurrence", "actual_end"): _kda_full_capacity,
+    ("ttnn.experimental.kda.recurrent_chunk_scan", "actual_end"): _kda_full_capacity,
+    ("ttnn.experimental.kda.affine_exclusive_scan", "actual_end"): _kda_full_capacity,
+    ("ttnn.experimental.gdn.gdn_decode_step", "state_page_idx"): _gdn_state_pages,
 }
 
 # Float inputs that must avoid a domain edge for a meaningful golden (log/sqrt/rsqrt/reciprocal of
