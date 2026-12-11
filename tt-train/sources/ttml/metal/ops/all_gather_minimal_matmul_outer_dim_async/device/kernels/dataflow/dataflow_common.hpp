@@ -60,7 +60,9 @@ template <
     uint32_t N_block_tiles,
     uint32_t piece_tiles,
     uint32_t ring_size,
-    uint32_t hops_before>
+    uint32_t hops_before,
+    uint32_t stripe_tiles,
+    uint32_t batch>
 struct BlockTiles {
     static constexpr uint32_t full_height = M_block_tiles;
     static constexpr uint32_t full_width = N_block_tiles;
@@ -72,12 +74,12 @@ struct BlockTiles {
     bool rows_real = false;  // false: every row of the block is padding
     bool cols_real = false;
 
-    void set_gathered(
-        uint32_t block,
-        const uint32_t* stripe_order,
-        uint32_t stripe_tiles,
-        uint32_t chain_offset,
-        uint32_t chain_width) {
+    // A row's place in the output.
+    static constexpr uint32_t tensor_row(uint32_t row) {
+        return gathered_row<stripe_tiles, batch, ring_size>(row);
+    }
+
+    void set_gathered(uint32_t block, const uint32_t* stripe_order, uint32_t chain_offset, uint32_t chain_width) {
         if constexpr (gather_in0) {
             rows_real = stripe_block_tiles<M_block_tiles, piece_tiles, ring_size, hops_before>(
                 block, stripe_order, stripe_tiles, chain_offset, chain_width, rows, height);
@@ -262,7 +264,7 @@ inline void write_block_tiles(
         if (i < block.height && block.rows[i] != kPaddingIndex) {
             const uint32_t row_ptr =
                 granular ? cb_out.get_read_ptr() : cb_out.get_read_ptr() + (i * Block::full_width * tile_bytes);
-            const uint32_t row_page = block.rows[i] * N_tiles;
+            const uint32_t row_page = Block::tensor_row(block.rows[i]) * N_tiles;
             for (uint32_t j = 0; j < block.width; j++) {
                 if (block.cols[j] != kPaddingIndex) {
                     noc.async_write(
