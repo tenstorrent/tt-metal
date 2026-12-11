@@ -34,6 +34,7 @@ _HEADER = "ttnn/ must not import models or tests, and models/ must not import te
 _MODULE = "module"
 _LOADER = "loader"
 _DUNDER = "dunder"
+_BUILTINS = "builtins"
 _BOTH = "both"
 _PYTHON_CELL_MAGICS = frozenset({"%%capture", "%%prun", "%%time", "%%timeit"})
 _TIMEIT_WITH_ARG = frozenset("npr")
@@ -45,6 +46,13 @@ _SUBPROCESS_PYTHON_CELLS = frozenset({"%%python", "%%python3"})
 _TIMEIT_MARKER = "_tt_layering_timeit"
 _MAGIC_TOKEN = re.compile(r"^%{1,2}[A-Za-z_]")
 _SHELL_ASSIGN = re.compile(r"^(\s*)((?:[A-Za-z_]\w*)(?:\s*,\s*[A-Za-z_]\w*)*)\s*=(?!=)\s*!!?(?!=).*$")
+_MAGIC_ASSIGN = re.compile(
+    r"^(\s*)((?:[A-Za-z_]\w*)(?:\s*,\s*[A-Za-z_]\w*)*)\s*=(?!=)\s*(%{1,2}[A-Za-z_]\w*)(?:[ \t]+(.*))?$"
+)
+_VALUE_MAGICS = frozenset({"%time", "%%time"})
+_SCAN_MAGICS = frozenset({"%time", "%%time", "%timeit", "%%timeit", "%prun", "%%prun"})
+_STRING_PREFIXES = frozenset({"", "r", "u", "b", "f", "fr", "rf", "br", "rb"})
+_LOOP_PASS_LIMIT = 128
 _HELP_LINE = re.compile(
     r"^(?P<indent>[ \t]*)(?:\?\??(?!\d)[\w*]+(?:\.(?!\d)[\w*]+)*|(?!\d)[\w*]+(?:\.(?!\d)[\w*]+)*\?\??)[ \t]*$"
 )
@@ -125,19 +133,21 @@ def _kind_tags(kind):
         return kind
     if kind == _BOTH:
         return frozenset({_MODULE, _LOADER})
-    if kind in (_MODULE, _LOADER, _DUNDER):
+    if kind in (_MODULE, _LOADER, _DUNDER, _BUILTINS):
         return frozenset({kind})
     return frozenset()
 
 
 def _canonical_kind(tags):
-    tags = frozenset(tag for tag in tags if tag in (_MODULE, _LOADER, _DUNDER))
+    tags = frozenset(tag for tag in tags if tag in (_MODULE, _LOADER, _DUNDER, _BUILTINS))
     if tags == frozenset({_MODULE}):
         return _MODULE
     if tags == frozenset({_LOADER}):
         return _LOADER
     if tags == frozenset({_DUNDER}):
         return _DUNDER
+    if tags == frozenset({_BUILTINS}):
+        return _BUILTINS
     if tags == frozenset({_MODULE, _LOADER}):
         return _BOTH
     if not tags:
@@ -155,6 +165,10 @@ def _is_loader(kind):
 
 def _is_dunder(kind):
     return _DUNDER in _kind_tags(kind)
+
+
+def _is_builtins(kind):
+    return _BUILTINS in _kind_tags(kind)
 
 
 def _frame_value(frames, scope, name):
@@ -239,16 +253,24 @@ def _merge_kinds(kinds):
     return _canonical_kind(tags)
 
 
+def _qualified_loader(scope, node, frames):
+    # importlib.import_module and builtins.__import__ are the same two loaders as the bare names.
+    if not isinstance(node, ast.Attribute) or not isinstance(node.value, ast.Name):
+        return None
+    owner = _lookup(scope, node.value.id, frames)
+    if node.attr == "import_module" and _is_module(owner):
+        return _LOADER, f"{node.value.id}.import_module"
+    if node.attr == "__import__" and _is_builtins(owner):
+        return _DUNDER, f"{node.value.id}.__import__"
+    return None
+
+
 def _expr_kind(scope, node, frames):
     if isinstance(node, ast.Name):
         return _lookup(scope, node.id, frames) or ""
-    if (
-        isinstance(node, ast.Attribute)
-        and node.attr == "import_module"
-        and isinstance(node.value, ast.Name)
-        and _is_module(_lookup(scope, node.value.id, frames))
-    ):
-        return _LOADER
+    qualified = _qualified_loader(scope, node, frames)
+    if qualified is not None:
+        return qualified[0]
     return ""
 
 
@@ -339,15 +361,11 @@ def _resolved_dynamic_modules(scope, node, file_package, frames):
     func = node.func
     if isinstance(func, ast.Name):
         tags = _kind_tags(_lookup(scope, func.id, frames))
-    elif (
-        isinstance(func, ast.Attribute)
-        and func.attr == "import_module"
-        and isinstance(func.value, ast.Name)
-        and _is_module(_lookup(scope, func.value.id, frames))
-    ):
-        tags = frozenset({_LOADER})
     else:
-        return []
+        qualified = _qualified_loader(scope, func, frames)
+        if qualified is None:
+            return []
+        tags = _kind_tags(qualified[0])
     found = []
     if _LOADER in tags:
         resolved = _loader_module_name(node)
@@ -366,13 +384,9 @@ def _dynamic_label(scope, func, frames):
         if _is_loader(kind) or _is_dunder(kind):
             return func.id
         return None
-    if (
-        isinstance(func, ast.Attribute)
-        and func.attr == "import_module"
-        and isinstance(func.value, ast.Name)
-        and _is_module(_lookup(scope, func.value.id, frames))
-    ):
-        return f"{func.value.id}.import_module"
+    qualified = _qualified_loader(scope, func, frames)
+    if qualified is not None:
+        return qualified[1]
     return None
 
 
@@ -392,16 +406,22 @@ class _ImportCollector(ast.NodeVisitor):
         self._break_states = None
         # States before each handler statement. None means this statement is outside a handler.
         self._handler_checkpoints = None
+        # Continue snapshots for the loop being visited. None means this statement is outside a loop.
+        self._continue_states = None
+        # Statements that may raise into the try currently being visited.
+        self._exception_points = None
         self._record_seen = True
         # While set, finally is checked again with uncaught bindings and does not record a second history.
         self._widen_deferred = False
+        # A later pass of a loop. Hits already recorded on an earlier pass are not reported again.
+        self._replay = False
 
     def _add(self, lineno, package, statement):
         if self.cell is None:
             item = (lineno, package, statement)
         else:
             item = ((self.cell, lineno), package, statement)
-        if self._widen_deferred and item in self._known_hits:
+        if item in self._known_hits and (self._widen_deferred or self._replay):
             return
         self._known_hits.add(item)
         self.found.append(item)
@@ -624,6 +644,11 @@ class _ImportCollector(ast.NodeVisitor):
     def _finish(self):
         self._flush(self.scope)
 
+    def visit(self, node):
+        if isinstance(node, ast.stmt) and self._exception_points is not None:
+            self._exception_points.append(self._snapshot_state())
+        super().visit(node)
+
     def visit_FunctionDef(self, node):
         for decorator in node.decorator_list:
             self.visit(decorator)
@@ -656,10 +681,20 @@ class _ImportCollector(ast.NodeVisitor):
             if package in self.forbidden:
                 self._add(node.lineno, package, _import_statement(alias))
             if alias.asname:
-                self._bind(alias.asname, _MODULE if alias.name == "importlib" else "")
+                kind = ""
+                if alias.name == "importlib":
+                    kind = _MODULE
+                elif alias.name == "builtins":
+                    kind = _BUILTINS
+                self._bind(alias.asname, kind)
             else:
                 bound = alias.name.split(".", 1)[0]
-                self._bind(bound, _MODULE if bound == "importlib" else "")
+                kind = ""
+                if bound == "importlib":
+                    kind = _MODULE
+                elif bound == "builtins":
+                    kind = _BUILTINS
+                self._bind(bound, kind)
 
     def visit_ImportFrom(self, node):
         # level 0 only: a relative import names a sibling, not the top-level package.
@@ -678,28 +713,123 @@ class _ImportCollector(ast.NodeVisitor):
                 kind = _DUNDER
             self._bind(bound, kind)
 
-    def visit_If(self, node):
-        self.visit(node.test)
+    def _merge_saved(self, scope, states):
+        states = [state for state in states if state is not None]
+        if not states:
+            return self._snapshot_state()
+        self._collapse(scope, states)
+        return self._snapshot_state()
+
+    def _condition_states(self, node):
+        # True and false outcomes can bind different names when a later operand is skipped.
+        if isinstance(node, ast.BoolOp):
+            return self._boolop_states(node)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            true_state, false_state = self._condition_states(node.operand)
+            return false_state, true_state
+        self.visit(node)
+        state = self._snapshot_state()
+        return state, state
+
+    def _boolop_states(self, node):
         scope = self.scope
-        incoming = self._snapshot_state()
+        if isinstance(node.op, ast.And):
+            false_states = []
+            for value in node.values:
+                true_state, false_state = self._condition_states(value)
+                false_states.append(false_state)
+                self._restore_state(true_state)
+            return self._snapshot_state(), self._merge_saved(scope, false_states)
+        true_states = []
+        for value in node.values:
+            true_state, false_state = self._condition_states(value)
+            true_states.append(true_state)
+            self._restore_state(false_state)
+        false_state = self._snapshot_state()
+        return self._merge_saved(scope, true_states), false_state
+
+    def _bind_match_pattern(self, pattern, kind):
+        if isinstance(pattern, ast.MatchAs):
+            if pattern.name:
+                self._bind(pattern.name, kind or "")
+            if pattern.pattern is not None:
+                self._bind_match_pattern(pattern.pattern, kind)
+            return
+        if isinstance(pattern, ast.MatchOr):
+            saved = self._snapshot_state()
+            exits = []
+            for part in pattern.patterns:
+                self._restore_state(saved)
+                self._bind_match_pattern(part, kind)
+                exits.append(self._snapshot_state())
+            if exits:
+                self._collapse(self.scope, exits)
+            return
+        if isinstance(pattern, (ast.MatchSequence, ast.MatchClass)):
+            parts = pattern.patterns
+            if isinstance(pattern, ast.MatchClass):
+                parts = [*pattern.patterns, *pattern.kwd_patterns]
+            for part in parts:
+                self._bind_match_pattern(part, "")
+            return
+        if isinstance(pattern, ast.MatchMapping):
+            for part in pattern.patterns:
+                self._bind_match_pattern(part, "")
+            if pattern.rest:
+                self._bind(pattern.rest, "")
+            return
+        if isinstance(pattern, ast.MatchStar) and pattern.name:
+            self._bind(pattern.name, "")
+
+    def visit_If(self, node):
+        scope = self.scope
+        true_state, false_state = self._condition_states(node.test)
+        self._restore_state(true_state)
         for statement in node.body:
             self.visit(statement)
         body = self._snapshot_state()
-        self._restore_state(incoming)
+        self._restore_state(false_state)
         for statement in node.orelse:
             self.visit(statement)
         orelse = self._snapshot_state()
-        self._merge_branches(scope, incoming, body, orelse)
+        self._merge_branches(scope, true_state, body, orelse)
+
+    def visit_IfExp(self, node):
+        scope = self.scope
+        true_state, false_state = self._condition_states(node.test)
+        self._restore_state(true_state)
+        self.visit(node.body)
+        body = self._snapshot_state()
+        self._restore_state(false_state)
+        self.visit(node.orelse)
+        orelse = self._snapshot_state()
+        self._merge_branches(scope, true_state, body, orelse)
+
+    def visit_Assert(self, node):
+        true_state, _false_state = self._condition_states(node.test)
+        self._restore_state(true_state)
+        if node.msg is not None:
+            self.visit(node.msg)
+
+    def visit_BoolOp(self, node):
+        true_state, false_state = self._boolop_states(node)
+        self._merge_saved(self.scope, [true_state, false_state])
 
     def visit_Match(self, node):
         self.visit(node.subject)
+        subject_kind = _expr_kind(self.scope, node.subject, self._frames) or ""
         scope = self.scope
         incoming = self._snapshot_state()
         exits = []
         covered = False
         for case in node.cases:
             self._restore_state(incoming)
-            self.visit(case)
+            # A capture replaces the name before the guard and the arm run.
+            self._bind_match_pattern(case.pattern, subject_kind)
+            if case.guard is not None:
+                self.visit(case.guard)
+            for statement in case.body:
+                self.visit(statement)
             exits.append(self._snapshot_state())
             # A later case is unreachable once one case always matches.
             if case.guard is None and _irrefutable_pattern(case.pattern):
@@ -742,24 +872,35 @@ class _ImportCollector(ast.NodeVisitor):
         for name in _target_names(node.target):
             self._bind(name, "")
 
-    def _collect_breaks(self, statements):
-        saved = self._break_states
+    def _collect_loop_exits(self, statements):
+        saved_breaks = self._break_states
+        saved_continues = self._continue_states
         self._break_states = []
+        self._continue_states = []
         try:
             for statement in statements:
                 self.visit(statement)
-            return list(self._break_states)
+            return list(self._break_states), list(self._continue_states)
         finally:
-            self._break_states = saved
+            self._break_states = saved_breaks
+            self._continue_states = saved_continues
 
     def visit_Break(self, node):
         if self._break_states is not None:
             self._break_states.append(self._snapshot_state())
 
-    def _finish_loop(self, scope, incoming, breaks, orelse):
+    def visit_Continue(self, node):
+        if self._continue_states is not None:
+            self._continue_states.append(self._snapshot_state())
+
+    def _finish_loop(self, scope, incoming, breaks, continues, orelse):
         ran = self._snapshot_state()
         # Zero iterations leave the incoming bindings unchanged, so a later call can still use the loader.
         self._merge_branches(scope, incoming, ran, incoming)
+        continues = [state for state in continues if state is not None]
+        if continues:
+            # A continue can skip a later reset and still reach the loop exit.
+            self._collapse(scope, [self._snapshot_state(), *continues])
         if orelse and not breaks:
             for statement in orelse:
                 self.visit(statement)
@@ -771,25 +912,71 @@ class _ImportCollector(ast.NodeVisitor):
             # A break keeps the bindings from that point and skips the else clause.
             self._collapse(scope, [self._snapshot_state(), *breaks])
 
+    def _stabilize_loop(self, scope, entry, step):
+        saved_widen = self._widen_deferred
+        saved_replay = self._replay
+        breaks = []
+        continues = []
+        fallthrough = entry
+        try:
+            for _pass in range(_LOOP_PASS_LIMIT):
+                self._restore_state(entry)
+                result = step()
+                breaks, continues, fallthrough = result
+                new_entry = self._merge_saved(scope, [entry, fallthrough, *continues])
+                if self._same_state(new_entry, entry):
+                    break
+                entry = new_entry
+                # The next pass may see a loader bound on a previous iteration.
+                self._widen_deferred = True
+                self._replay = True
+        finally:
+            self._widen_deferred = saved_widen
+            self._replay = saved_replay
+        self._restore_state(fallthrough)
+        return breaks, continues
+
     def visit_For(self, node):
         self.visit(node.iter)
         scope = self.scope
         incoming = self._snapshot_state()
-        for name in _target_names(node.target):
-            self._bind(name, "")
-        self.visit(node.target)
-        breaks = self._collect_breaks(node.body)
-        self._finish_loop(scope, incoming, breaks, node.orelse)
+        targets = _target_names(node.target)
+
+        def step():
+            for name in targets:
+                self._bind(name, "")
+            self.visit(node.target)
+            breaks, continues = self._collect_loop_exits(node.body)
+            return breaks, continues, self._snapshot_state()
+
+        breaks, continues = self._stabilize_loop(scope, incoming, step)
+        self._finish_loop(scope, incoming, breaks, continues, node.orelse)
 
     visit_AsyncFor = visit_For
 
     def visit_While(self, node):
-        self.visit(node.test)
         scope = self.scope
         incoming = self._snapshot_state()
         # A break in the body exits this loop. A break in else exits the enclosing loop.
-        breaks = self._collect_breaks(node.body)
-        self._finish_loop(scope, incoming, breaks, node.orelse)
+        exits = {"false": incoming}
+
+        def step():
+            true_state, false_state = self._condition_states(node.test)
+            if exits["false"] is incoming:
+                exits["false"] = false_state
+            exits["last_false"] = false_state
+            self._restore_state(true_state)
+            breaks, continues = self._collect_loop_exits(node.body)
+            return breaks, continues, self._snapshot_state()
+
+        breaks, continues = self._stabilize_loop(scope, incoming, step)
+        self._finish_loop(
+            scope,
+            exits["false"],
+            breaks,
+            [*continues, exits.get("last_false")],
+            node.orelse,
+        )
 
     def visit_With(self, node):
         for item in node.items:
@@ -809,95 +996,116 @@ class _ImportCollector(ast.NodeVisitor):
             base = self._snapshot_state()
             self._merge_branches(scope, base, base, other)
 
-    def _replay_finally_on_breaks(self, finalbody, start, end):
-        # A break runs each enclosing finally before the loop merges that state.
-        if self._break_states is None or start is None or end is None or not finalbody:
+    def _replay_finally_on_states(self, finalbody, states, start, end):
+        # A break or continue runs each enclosing finally before the loop merges that state.
+        if states is None or start is None or end is None or not finalbody:
             return
-        pending = self._break_states[start:end]
+        pending = states[start:end]
         if not pending:
             return
         saved_state = self._snapshot_state()
         saved_breaks = self._break_states
+        saved_continues = self._continue_states
         saved_record = self._record_seen
         saved_widen = self._widen_deferred
+        saved_replay = self._replay
         updated = []
         self._record_seen = False
         self._widen_deferred = True
+        self._replay = True
         try:
             for state in pending:
                 self._restore_state(state)
                 self._break_states = None
+                self._continue_states = None
                 for statement in finalbody:
                     self.visit(statement)
                 updated.append(self._snapshot_state())
         finally:
             self._record_seen = saved_record
             self._widen_deferred = saved_widen
+            self._replay = saved_replay
             self._break_states = saved_breaks
+            self._continue_states = saved_continues
             self._restore_state(saved_state)
         if len(updated) == len(pending):
-            saved_breaks[start:end] = updated
+            states[start:end] = updated
+
+    def _replay_finally_on_jumps(self, finalbody, break_start, break_end, continue_start, continue_end):
+        self._replay_finally_on_states(finalbody, self._break_states, break_start, break_end)
+        self._replay_finally_on_states(finalbody, self._continue_states, continue_start, continue_end)
 
     def visit_Try(self, node):
         scope = self.scope
         break_start = len(self._break_states) if self._break_states is not None else None
+        continue_start = len(self._continue_states) if self._continue_states is not None else None
+        saved_points = self._exception_points
         checkpoints = []
-        for statement in node.body:
-            checkpoints.append(self._snapshot_state())
-            self.visit(statement)
         else_checkpoints = []
-        for statement in node.orelse:
-            else_checkpoints.append(self._snapshot_state())
-            self.visit(statement)
-        success = self._snapshot_state()
-        handler_states = []
-        handler_checkpoints = []
-        if node.handlers and checkpoints:
-            # A handler runs only when some statement raises, before that statement binds.
-            self._collapse(scope, checkpoints)
-            entry = self._snapshot_state()
-            saved_checkpoints = self._handler_checkpoints
-            self._handler_checkpoints = handler_checkpoints
-            try:
-                for handler in node.handlers:
-                    self._restore_state(entry)
-                    self.visit(handler)
-                    handler_states.append(self._snapshot_state())
-            finally:
-                self._handler_checkpoints = saved_checkpoints
-        self._collapse(scope, [success, *handler_states])
-        break_end = len(self._break_states) if self._break_states is not None else None
-        if not node.finalbody:
-            return
-        # An uncaught raise still runs finally, then propagates past the try.
-        exceptional = [*checkpoints, *else_checkpoints, *handler_checkpoints]
-        if not exceptional:
-            for statement in node.finalbody:
-                self.visit(statement)
-            self._replay_finally_on_breaks(node.finalbody, break_start, break_end)
-            return
-        continuing = self._snapshot_state()
-        for statement in node.finalbody:
-            self.visit(statement)
-        after_continuing = self._snapshot_state()
-        saved_record = self._record_seen
-        saved_widen = self._widen_deferred
-        self._record_seen = False
-        self._widen_deferred = True
+        self._exception_points = checkpoints
         try:
-            self._restore_state(continuing)
-            self._collapse(scope, exceptional)
-            exceptional_state = self._snapshot_state()
-            self._merge_branches(scope, continuing, continuing, exceptional_state)
-            # Skip the second visit when uncaught bindings match the ones already checked.
-            if not self._same_state(self._snapshot_state(), continuing):
+            for statement in node.body:
+                self.visit(statement)
+            self._exception_points = else_checkpoints
+            for statement in node.orelse:
+                self.visit(statement)
+            success = self._snapshot_state()
+            # Handlers and finally are not statements of this body, and not of an enclosing body.
+            self._exception_points = None
+            handler_states = []
+            handler_checkpoints = []
+            if node.handlers and checkpoints:
+                # A handler can see a binding made before a raise in a nested statement.
+                self._collapse(scope, checkpoints)
+                entry = self._snapshot_state()
+                saved_checkpoints = self._handler_checkpoints
+                self._handler_checkpoints = handler_checkpoints
+                try:
+                    for handler in node.handlers:
+                        self._restore_state(entry)
+                        self.visit(handler)
+                        handler_states.append(self._snapshot_state())
+                finally:
+                    self._handler_checkpoints = saved_checkpoints
+            self._collapse(scope, [success, *handler_states])
+            break_end = len(self._break_states) if self._break_states is not None else None
+            continue_end = len(self._continue_states) if self._continue_states is not None else None
+            if not node.finalbody:
+                return
+            # An uncaught raise still runs finally, then propagates past the try.
+            exceptional = [*checkpoints, *else_checkpoints, *handler_checkpoints]
+            if not exceptional:
                 for statement in node.finalbody:
                     self.visit(statement)
+                self._replay_finally_on_jumps(node.finalbody, break_start, break_end, continue_start, continue_end)
+                return
+            continuing = self._snapshot_state()
+            for statement in node.finalbody:
+                self.visit(statement)
+            after_continuing = self._snapshot_state()
+            saved_record = self._record_seen
+            saved_widen = self._widen_deferred
+            saved_replay = self._replay
+            self._record_seen = False
+            self._widen_deferred = True
+            self._replay = True
+            try:
+                self._restore_state(continuing)
+                self._collapse(scope, exceptional)
+                exceptional_state = self._snapshot_state()
+                self._merge_branches(scope, continuing, continuing, exceptional_state)
+                # Skip the second visit when uncaught bindings match the ones already checked.
+                if not self._same_state(self._snapshot_state(), continuing):
+                    for statement in node.finalbody:
+                        self.visit(statement)
+            finally:
+                self._record_seen = saved_record
+                self._widen_deferred = saved_widen
+                self._replay = saved_replay
+                self._restore_state(after_continuing)
+            self._replay_finally_on_jumps(node.finalbody, break_start, break_end, continue_start, continue_end)
         finally:
-            self._record_seen = saved_record
-            self._widen_deferred = saved_widen
-            self._restore_state(after_continuing)
-        self._replay_finally_on_breaks(node.finalbody, break_start, break_end)
+            self._exception_points = saved_points
 
     visit_TryStar = visit_Try
 
@@ -939,7 +1147,8 @@ class _ImportCollector(ast.NodeVisitor):
             if index:
                 self.visit(generator.iter)
             for condition in generator.ifs:
-                self.visit(condition)
+                true_state, _false_state = self._condition_states(condition)
+                self._restore_state(true_state)
         if isinstance(node, ast.DictComp):
             self.visit(node.key)
             self.visit(node.value)
@@ -1308,6 +1517,143 @@ def _python_or_pass(indent, statement, ending):
     return f"{indent}{statement.strip()}{ending}"
 
 
+def _is_expression(source):
+    try:
+        ast.parse(source, mode="eval")
+    except SyntaxError:
+        return False
+    return True
+
+
+def _magic_payload(token, rest):
+    if token in ("%timeit", "%%timeit"):
+        return _strip_timeit_options(rest)
+    if token in ("%prun", "%%prun"):
+        return _strip_prun_options(rest)
+    return rest.strip()
+
+
+def _magic_assignment(line):
+    # directory = %pwd is an assignment, not a line magic. %time returns the payload's value.
+    newline = "\n" if line.endswith("\n") else ""
+    body = line[:-1] if newline else line
+    match = _MAGIC_ASSIGN.match(body)
+    if not match:
+        return None
+    indent, targets, token, rest = match.group(1), match.group(2), match.group(3), match.group(4) or ""
+    if token not in _SCAN_MAGICS:
+        return f"{indent}{targets} = None{newline}"
+    payload = _magic_payload(token, rest)
+    if payload is None or not payload.strip():
+        return f"{indent}{targets} = None{newline}"
+    payload = payload.strip()
+    if token in _VALUE_MAGICS and _is_expression(payload):
+        return f"{indent}{targets} = {payload}{newline}"
+    if token in _VALUE_MAGICS:
+        return f"{indent}{payload}; {targets} = None{newline}"
+    return f"{indent}{targets} = {_TIMEIT_MARKER}({payload!r}){newline}"
+
+
+class _LineState:
+    # Notebook commands are rewritten only where a Python statement can start.
+
+    def __init__(self):
+        self.quote = None
+        self.triple = False
+        self.depth = 0
+        self.continued = False
+
+    def at_statement_start(self):
+        return self.quote is None and self.depth == 0 and not self.continued
+
+    def feed(self, line):
+        body = line[:-1] if line.endswith("\n") else line
+        self.continued = False
+        index = 0
+        length = len(body)
+        while index < length:
+            if self.quote is not None:
+                index = self._feed_string(body, index)
+                continue
+            char = body[index]
+            if char == "#":
+                break
+            if char == "\\":
+                if index + 1 >= length:
+                    self.continued = True
+                    break
+                index += 2
+                continue
+            if char in "([{":
+                self.depth += 1
+                index += 1
+                continue
+            if char in ")]}":
+                if self.depth:
+                    self.depth -= 1
+                index += 1
+                continue
+            started = self._string_at(body, index)
+            if started is not None:
+                quote_at, quote, triple = started
+                self.quote = quote
+                self.triple = triple
+                index = quote_at + (3 if triple else 1)
+                continue
+            index += 1
+
+    def _feed_string(self, body, index):
+        char = body[index]
+        if char == "\\" and index + 1 < len(body):
+            return index + 2
+        if self.triple and body.startswith(self.quote * 3, index):
+            self.quote = None
+            self.triple = False
+            return index + 3
+        if not self.triple and char == self.quote:
+            self.quote = None
+            return index + 1
+        return index + 1
+
+    def _string_at(self, body, index):
+        if index > 0 and (body[index - 1].isalnum() or body[index - 1] == "_"):
+            return None
+        cursor = index
+        while cursor < len(body) and body[cursor] in "rRuUbBfF":
+            cursor += 1
+            if cursor - index > 2:
+                return None
+        prefix = body[index:cursor].lower()
+        if prefix not in _STRING_PREFIXES:
+            return None
+        if cursor >= len(body) or body[cursor] not in "\"'":
+            return None
+        quote = body[cursor]
+        return cursor, quote, body.startswith(quote * 3, cursor)
+
+
+def _rewrite_statement(line):
+    assignment = _shell_assignment(line)
+    if assignment is not None:
+        return assignment
+    magic_assignment = _magic_assignment(line)
+    if magic_assignment is not None:
+        return magic_assignment
+    stripped = line.lstrip()
+    token = _magic_token(line)
+    if _is_shell_statement(stripped):
+        indent = line[: len(line) - len(stripped)]
+        return f"{indent}pass{_blank_line(line)}"
+    if _is_magic_token(token) and token.startswith("%%"):
+        return _blank_line(line)
+    if _is_magic_token(token):
+        indent, magic, rest, ending = _split_magic_line(line)
+        if magic == "%timeit":
+            return _timeit_marker_line(indent, _strip_timeit_options(rest), ending)
+        return _python_or_pass(indent, _line_magic_statement(magic, rest), ending)
+    return _help_pass_line(line)
+
+
 def _normalize_cell(source):
     # A non-Python cell magic or shell escape is not code. A dropped line magic becomes pass so the block stays valid.
     lines = source.splitlines(keepends=True)
@@ -1326,33 +1672,17 @@ def _normalize_cell(source):
             else:
                 lines[index] = _blank_line(line)
         break
+    state = _LineState()
     normalized = []
     for line in lines:
-        assignment = _shell_assignment(line)
-        if assignment is not None:
-            normalized.append(assignment)
-            continue
-        stripped = line.lstrip()
-        token = _magic_token(line)
-        if _is_shell_statement(stripped):
-            indent = line[: len(line) - len(stripped)]
-            normalized.append(f"{indent}pass{_blank_line(line)}")
-            continue
-        if _is_magic_token(token) and token.startswith("%%"):
-            normalized.append(_blank_line(line))
-            continue
-        if _is_magic_token(token):
-            indent, magic, rest, ending = _split_magic_line(line)
-            if magic == "%timeit":
-                normalized.append(_timeit_marker_line(indent, _strip_timeit_options(rest), ending))
+        if state.at_statement_start():
+            rewritten = _rewrite_statement(line)
+            if rewritten is not None:
+                normalized.append(rewritten)
+                state.feed(rewritten)
                 continue
-            normalized.append(_python_or_pass(indent, _line_magic_statement(magic, rest), ending))
-            continue
-        help_line = _help_pass_line(line)
-        if help_line is not None:
-            normalized.append(help_line)
-            continue
         normalized.append(line)
+        state.feed(line)
     return "".join(normalized)
 
 
@@ -1488,13 +1818,22 @@ def scan(argv):
         rel = _rel(path)
         forbidden = _FORBIDDEN[_tree_name(rel)]
         try:
-            text = path.read_text(encoding="utf-8")
+            raw = path.read_bytes()
         except FileNotFoundError:
             continue
-        except (OSError, UnicodeError) as exc:
+        except OSError as exc:
             errors.append(f"{rel}: failed to read ({exc})")
             continue
-        hits, parse_errors = _hits_for_source(rel, path.suffix, text, forbidden)
+        if path.suffix == ".ipynb":
+            try:
+                source = raw.decode("utf-8")
+            except UnicodeError as exc:
+                errors.append(f"{rel}: failed to read ({exc})")
+                continue
+        else:
+            # ast.parse reads the encoding cookie and a UTF-8 BOM from the raw bytes.
+            source = raw
+        hits, parse_errors = _hits_for_source(rel, path.suffix, source, forbidden)
         errors.extend(parse_errors)
         for key, grouped_hits in group_hits(rel, hits).items():
             grouped[key].extend(grouped_hits)
