@@ -65,7 +65,7 @@ ADAPTER_TARGET = "models.demos.glm53_flash.tt.generator_vllm_stack:GLM53StackFor
 MM_ADAPTER_TARGET = "models.demos.glm53_flash.tt.generator_vllm_stack:GLM53StackForConditionalGeneration"
 MM_ENV = "GLM53_STACK_MM"  # "1": the stack's embedding table carries the image rows (mk_head.mm_extra_rows)
 MM_ENCODER_ENV = "GLM53_STACK_MM_ENCODER"  # the multimodal class's image encoder: device (default) | hf_cpu | none
-MM_CACHE_ENV = "GLM53_STACK_MM_CACHE_MB"  # the image feature cache's bound: MB of feature rows (default 256)
+MM_CACHE_ENV = "GLM53_STACK_MM_CACHE_MB"  # the image / video feature cache's bound: MB of feature rows (default 1024)
 MM_ALIAS_CAP = 4096  # vLLM item identifiers remembered as aliases of a content key
 LATENT_DIM = 512  # kv_lora_rank: the latent page row, the only "KV" vLLM accounts for (generator_vllm.LATENT_DIM)
 # GLM53_STACK_BUILD_B (default: max_num_seqs): the device build's width -- the StackBackend, the generator's slots, the
@@ -315,7 +315,7 @@ def spec_multi_gate(live, bases, speculable: dict, no_spec, room: bool, *, parti
     v1 (``partial`` False: batch 2's fixed G): the live generator slots are exactly the G group bases. ``partial`` (the
     backend's Glm53Generator.spec_partial_groups(): an inactive group's verify rows skipped on device, a joining group
     seeded alone): any non-empty subset of the bases. Either way every speculating slot is speculable (greedy, or
-    sampled under spec_ids_are_sampled) and allowed (not in ``no_spec``: a prefix-attached / image request), and every
+    sampled under spec_ids_are_sampled) and allowed (not in ``no_spec``: a prefix-attached (without MTP snapshots) / failed image request), and every
     user's next step fits (``room``: GLM53_SPEC_MAX_CTX); a live slot off the bases declines the step for everyone (one
     launch serves every live row). ``idle`` (partial only, GLM53_SPEC_THROUGH_PREFILL): live slots that do not decode
     (a request mid-prefill) -- they stay out of the speculation, each on a base (its group inactive), and the others
@@ -432,9 +432,10 @@ def fused_sample_block(recs: list, r, B: int, W: int, pad: int) -> tuple:
 # then "GLM53 stack prefill phases: ..." -- each prefill call's pieces (F28): the scheduler's hit confirmation (in the
 # outside), the attach plan (prefix keys + entry pick), the host-tier restore, the page-table rows, the MTP-fill arm,
 # the TP chunk = [attach copy (the snapshot's DSA pools into the slot), inputs, MTP-fill inputs, launch, snapshot copy,
-# device wait + reads], the snapshot commit, the MTP seed; every prefill call that attaches a snapshot (a warm turn)
-# also logs its own "GLM53 stack warm prefill: ..." line. GLM53_STACK_SPEC_TIMING=2: the same, and the attach copy is
-# synchronized (its device time, not only its enqueue; one extra device sync per attached row).
+# device wait + reads], the snapshot commit, the MTP seed (and, split out of the plan and of the rest, the host-tier
+# spills and the adapter's speculation leave / slot admission / speculation admit); every prefill call that attaches a
+# snapshot (a warm turn) also logs its own "GLM53 stack warm prefill: ..." line. GLM53_STACK_SPEC_TIMING=2: the same,
+# and the attach copy is synchronized (its device time, not only its enqueue; one extra device sync per attached row).
 SPEC_TIMING = os.environ.get("GLM53_STACK_SPEC_TIMING", "0") in ("1", "2")
 SPEC_TIMING_SYNC = os.environ.get("GLM53_STACK_SPEC_TIMING", "0") == "2"
 # GLM53_STACK_SPEC_TIMING_EVERY (default 256): decode calls per "GLM53 stack spec timing" window (a short window splits a
@@ -461,11 +462,17 @@ class _SpecTiming:
         "copy_out",
         "commit",
         "seed",
+        "spill",
+        "spill_r",
+        "spec_stop",
+        "admit",
+        "spec_admit",
     )
 
     def __init__(self):
         self.last_exit = None
         self.depth, self.stage, self.call, self.confirm_since = 0, "pre", None, 0.0
+        self.restoring = False  # (a host-tier restore runs: its own reserve's spills are part of it)
         self.reset()
 
     def reset(self):
@@ -491,12 +498,14 @@ class _SpecTiming:
         dev = ph.get("chunk", 0.0) - sum(ph.get(k, 0.0) for k in inner)
         other = total - sum(ph.get(k, 0.0) for k in ("plan", "page_rows", "mtp_arm", "chunk", "commit", "seed"))
         return (
-            f"attach plan {1e3 * (ph.get('plan', 0.0) - ph.get('restore', 0.0)) / n:.1f} (host-tier restore "
-            f"{ms('restore'):.1f}) + page rows {ms('page_rows'):.1f} + MTP arm {ms('mtp_arm'):.1f} + chunk "
+            f"attach plan {1e3 * (ph.get('plan', 0.0) - ph.get('restore', 0.0) - ph.get('spill', 0.0)) / n:.1f} "
+            f"(host-tier restore {ms('restore'):.1f}, of it spills {ms('spill_r'):.1f}) + spills {ms('spill'):.1f} + page "
+            f"rows {ms('page_rows'):.1f} + MTP arm {ms('mtp_arm'):.1f} + chunk "
             f"{ms('chunk'):.1f} [attach copy {ms('copy_in'):.1f} ({'device, synced' if SPEC_TIMING_SYNC else 'enqueue'}), "
             f"inputs {ms('inputs'):.1f}, MTP fill inputs {ms('mtp_write'):.1f}, launch {ms('launch'):.1f}, snapshot copy "
             f"{ms('copy_out'):.1f}, device wait + reads {1e3 * dev / n:.1f}] + commit {ms('commit'):.1f} + seed "
-            f"{ms('seed'):.1f} + other {1e3 * other / n:.1f} ms"
+            f"{ms('seed'):.1f} + other {1e3 * other / n:.1f} ms [spec stop {ms('spec_stop'):.1f}, admit "
+            f"{ms('admit'):.1f}, spec admit {ms('spec_admit'):.1f}]"
         )
 
     def gap(self, now, prefill=False):
@@ -626,8 +635,39 @@ def _install_spec_timing(cls):
             setattr(obj, name, w)
 
         wrap(getattr(self, "prefix", None), "plan", "plan")
-        wrap(getattr(self, "prefix", None), "_restore", "restore")
         wrap(getattr(self, "prefix", None), "commit", "commit")
+        pfx = getattr(self, "prefix", None)
+        rst = getattr(pfx, "_restore", None)
+        if callable(rst):  # (inside the attach plan; a spill its own reserve triggers counts as the restore's)
+
+            def restore_t(*a, **k):
+                if t.depth <= 0:
+                    return rst(*a, **k)
+                t0, t.restoring = pc(), True
+                try:
+                    return rst(*a, **k)
+                finally:
+                    t.restoring = False
+                    t.add("restore", pc() - t0)
+
+            pfx._restore = restore_t
+        st = getattr(pfx, "store", None)
+        sf = getattr(st, "spill_fn", None)
+        if callable(sf):  # (the store calls the hook it was given: StackPrefixCache._host_tier's self._spill)
+
+            def spill_t(*a, **k):
+                if t.depth <= 0:
+                    return sf(*a, **k)
+                t0 = pc()
+                try:
+                    return sf(*a, **k)
+                finally:
+                    t.add("spill_r" if t.restoring else "spill", pc() - t0)
+
+            st.spill_fn = spill_t
+        wrap(self, "_spec_stop", "spec_stop")
+        wrap(self, "_admit", "admit")
+        wrap(self, "_spec_admit", "spec_admit")
         wrap(getattr(self, "gen", None), "_write_page_rows", "page_rows")
         wrap(be, "arm_mtp_prefill", "mtp_arm")
         wrap(be, "_prefill_chunk_tp", "chunk", stage="pre")
@@ -953,6 +993,12 @@ def trim_page_rows(table) -> torch.Tensor:
     return t
 
 
+def _full_blocks(row, start: int, end: int) -> list:
+    """the physical blocks of a page-table ``row`` that lie wholly inside [start, end): the ones vLLM registers in its
+    prefix cache as computed once a chunk reaches ``end``"""
+    return [int(b) for b in row[-(-int(start) // BLOCK_SIZE) : int(end) // BLOCK_SIZE].tolist() if int(b) >= 0]
+
+
 def row_params(sampling_params, r: int) -> SamplingParams:
     """Row ``r`` of the plugin's per-row lists (``TTSamplingParams``, model_input.py:69-84; on device-sampling calls
     the fields are lists, a None seed = vLLM gave none) -> the generator's ``SamplingParams``: temperature 0 or top_k 1
@@ -1061,9 +1107,14 @@ class StackPrefixCache:
     ``GLM53_PREFIX_SPILL_MIN`` tokens (default 16,384; dominated entries are never spilled); ``confirm`` also answers
     with a host entry whose pages are resident, and ``plan`` imports it into a free device entry (``import_snapshot``)
     before the attach -- an idle conversation then resumes at its last snapshot instead of re-prefilling from 0.
-    Image requests (GLM53StackForConditionalGeneration) take no part: the key hashes token ids, which carry no pixels
-    (every image row is the same ``<|image|>`` id), so ``confirm`` refuses a prompt with mm items and ``plan`` neither
-    attaches nor snapshots the rows its caller names in ``skip`` (rows holding vision tokens).
+    Image requests (GLM53StackForConditionalGeneration): the token-id key carries no pixels (every image row is the same
+    ``<|image|>`` id), so an image request's key at n is also salted with each image item that starts below n
+    (``prefix_cache.mm_key``: vLLM's item identifier -- the content hash, or the client's uuid, that vLLM's own block
+    hashes carry -- and the placeholder range) -- ``confirm`` looks up an image prompt under those keys, ``plan``
+    attaches and snapshots the rows its caller names in ``mm`` under them; ``resume_point`` finds a new image request's
+    longest snapshot below an off-grid start (after its first chunk waited whole). A prefix that ends before the first image keeps its token-id key (text
+    and image requests share it). ``plan`` neither attaches nor snapshots the rows its caller names in ``skip`` (image
+    requests whose items cannot be keyed, failed image requests).
     Exact split (GLM53_STACK_PREFIX_EXACT): a prompt's last chunk is split at its last 128 boundary P when P gains
     ``exact_min`` tokens over the chunk's start -- the last snapshot the request holds: the scheduler never cuts that
     chunk on the grid, so a grid boundary inside it has no snapshot (GLM53_STACK_PREFIX_EXACT_UNCUT=0: the pre-F44
@@ -1089,9 +1140,14 @@ class StackPrefixCache:
             BOUNDARY,
             HOST_BYTES_ENV,
             PrefixStore,
+            mm_hashes,
+            mm_key,
+            mm_key_items,
             signature,
         )
 
+        # (the keys of image requests: the token-id key salted with the image items below its position)
+        self.mm_key, self.mm_hashes, self.mm_key_items = mm_key, mm_hashes, mm_key_items
         entries = int(getattr(gen.backend, "snapshot_entries", 0) or 0)
         if entries <= 0:
             raise ValueError("GLM53_STACK_PREFIX=1 needs the device snapshot pool (GLM53_PREFIX_DEVICE_ENTRIES > 0)")
@@ -1126,7 +1182,8 @@ class StackPrefixCache:
                       "confirmed_host", "spills", "restores", "restore_failed", "exact_uncut_splits",
                       "keep_prev_kept", "keep_prev_released", "keep_prev_hits", "confirm_memo_hits",
                       "confirm_memo_misses", "spills_async", "spills_async_sync", "exports_landed", "export_failed",
-                      "export_waits", "export_jumps", "spills_refused_inflight", "exports_discarded")  # fmt: skip
+                      "export_waits", "export_jumps", "spills_refused_inflight", "exports_discarded",
+                      "confirmed_mm", "mm_attaches", "mm_snapshots")  # fmt: skip
         }
         self.stats.update(spill_s=0.0, restore_s=0.0, export_wait_s=0.0)
         self.base: dict = {}  # generator slot -> the key of the entry its request attached (dominated past it)
@@ -1134,6 +1191,7 @@ class StackPrefixCache:
         # confirmations memoized per prompt list: id -> (key scheme, a copy of the list, block hashes)
         self.chains: dict = {}
         self._memo: OrderedDict = OrderedDict()
+        self._mm_memo: OrderedDict = OrderedDict()  # (id(block hashes), items) -> (those hashes, their mm_hashes)
         self._memo_lock = threading.Lock()
         self.memo_cap = max(8, int(max_batch))
         self.async_export = False  # GLM53_PREFIX_ASYNC_EXPORT (wired by _host_tier)
@@ -1359,17 +1417,19 @@ class StackPrefixCache:
     @contextlib.contextmanager
     def holding(self, rows: dict):
         """an outer prefill call (worker thread) holds the entry of every row it admits at a hit -- ``rows``: plugin
-        slot -> (start, the row's ids from position 0), the NEW requests at start > 0 -- from before its first
-        reservation (an exact-split call, a host restore, any row's chunk-end snapshot) until it returns, so no row of
-        the call evicts another's hit. Nothing else holds a hit between its confirmation and this call: confirm is pure,
-        and every eviction is a prefill call's. Each hold's key and running key serve ``plan`` (the prefix is hashed
-        once). An entry that is gone by now is not held: ``plan`` prefills its request from 0."""
+        slot -> (start, the row's ids from position 0, its image items: ``mm_key_items``, () for text, None when they
+        cannot be keyed), the NEW requests at start > 0 -- from before its first reservation (an exact-split call, a
+        host restore, any row's chunk-end snapshot) until it returns, so no row of the call evicts another's hit.
+        Nothing else holds a hit between its confirmation and this call: confirm is pure, and every eviction is a
+        prefill call's. Each hold's key (``mm_key`` for an image request) and running key serve ``plan`` (the prefix is
+        hashed once). An entry that is gone by now is not held: ``plan`` prefills its request from 0."""
         held = {}
         with self.lock:
-            for pslot, (s0, ids) in rows.items():
-                if s0 <= 0 or s0 % self.store.boundary:
+            for pslot, (s0, ids, items) in rows.items():
+                if s0 <= 0 or s0 % self.store.boundary or items is None:
                     continue
                 key, chain = self.store.chain_key(None, ids, s0)
+                key = self.mm_key(key, items, s0) if items else key
                 held[int(pslot)] = (int(s0), key, chain, self.store.entries.get(key))
             for _s0, _key, _chain, e in held.values():  # (after every key: a refused one leaves no reader behind)
                 if e is not None:
@@ -1389,10 +1449,19 @@ class StackPrefixCache:
         """the cached tokens the device serves for vLLM's proposed hit of ``num_computed_tokens`` (0: none). Pure
         (vllm-tt-plugin MODEL_CAPABILITIES.md ``confirms_prefix_cache_hits``): it reads the store and holds nothing,
         so a request confirmed and then deferred or aborted owes no release; the prefill call that admits it holds
-        its entry (``holding``)"""
-        if int(num_computed_tokens) <= 0 or mm_items:
+        its entry (``holding``). ``mm_items``: the request's ``(identifier, offset, length, modality)`` per item; an
+        image or video prompt is looked up under its ``mm_key`` keys (vLLM's identifier hashes the item with its
+        modality), and an item of another modality or one that cannot be keyed confirms nothing."""
+        if int(num_computed_tokens) <= 0:
             return 0
+        items = ()
+        if mm_items:
+            items = self.mm_key_items(mm_items)
+            if items is None or any(len(m) > 3 and m[3] not in ("image", "video") for m in mm_items):
+                return 0
         n_ids, hs = self._prompt_keys(prompt_token_ids)
+        if items:
+            hs = self._mm_prompt_keys(hs, items)
         obm = self.gen.dsa_shard_map(self.kv)
         with self.lock:
             cap = int(num_computed_tokens)
@@ -1409,10 +1478,28 @@ class StackPrefixCache:
                     self.stats["confirmed"] += 1
                     self.stats["confirmed_tokens"] += pos
                     self.stats["confirmed_host"] += int(e.tier == "host")
+                    self.stats["confirmed_mm"] += int(bool(items))
                     return pos
                 self.stats["not_resident"] += 1
                 cap = pos - 1  # a shorter registered prefix may still be resident
         return 0
+
+    def resume_point(self, ids, start: int, items: tuple) -> int:
+        """the longest registered snapshot at or below ``start`` (and below ``resume_max``) of the prompt ``ids`` with
+        its image ``items`` (``mm_key`` keys), 0 for none: where a NEW image request that arrives at an off-grid
+        start resumes (its first chunk after a hit waited whole, so vLLM counts tokens past the hit computed). Pure;
+        ``plan`` checks the entry's tier and pages when it attaches."""
+        b = self.store.boundary
+        n = min(int(start), int(len(ids))) // b * b
+        rmax = self.resume_max
+        n = n if rmax is None else min(n, rmax)
+        if n <= 0:
+            return 0
+        hs = self.store.hashes(self._ids(torch.as_tensor(ids[:n]).reshape(-1)))  # (hashed outside the lock)
+        hs = self.mm_hashes(hs, items, b) if items else hs
+        with self.lock:
+            pos, e = self.store.longest_in(hs, n)
+        return int(pos) if e is not None else 0
 
     def _prompt_keys(self, prompt_token_ids) -> tuple:
         """(length, block hashes) of a prompt the scheduler confirms: the store key of every complete boundary block
@@ -1437,33 +1524,59 @@ class StackPrefixCache:
             self._memo[mk] = (scheme, list(raw), hs)
             self._memo.move_to_end(mk)
             while len(self._memo) > self.memo_cap:
-                self._memo.popitem(last=False)
+                _, old = self._memo.popitem(last=False)
+                for k in [k for k, v in self._mm_memo.items() if v[0] is old[2]]:
+                    del self._mm_memo[k]  # (its salted lists: no hashes outlive their _memo entry)
             self.stats["confirm_memo_misses"] += 1
         return len(raw), hs
+
+    def _mm_prompt_keys(self, hs: list, items: tuple) -> list:
+        """an image prompt's lookup keys: its block hashes ``hs`` (_prompt_keys) salted with its items (``mm_hashes``),
+        memoized like them (a waiting request is confirmed again at every step it retries; the entry keeps ``hs``, so
+        its id names the same list while it is cached)"""
+        mk = (id(hs), items)
+        with self._memo_lock:
+            m = self._mm_memo.get(mk)
+            if m is not None and m[0] is hs:
+                self._mm_memo.move_to_end(mk)
+                return m[1]
+        out = self.mm_hashes(hs, items, self.store.boundary)
+        with self._memo_lock:
+            self._mm_memo[mk] = (hs, out)
+            self._mm_memo.move_to_end(mk)
+            while len(self._mm_memo) > self.memo_cap:
+                self._mm_memo.popitem(last=False)
+        return out
 
     def _ids(self, row: torch.Tensor):
         """a token row for a store key: the tensor itself under GLM53_PREFIX_FAST_HASH (its int32 bytes are hashed),
         else its list (the decimal-text scheme)"""
         return row if self.store.fast else row.tolist()
 
-    def _key(self, tokens: torch.Tensor, i: int, g: int, n: int) -> str:
+    def _key(self, tokens: torch.Tensor, i: int, g: int, n: int, items: tuple = ()) -> str:
         """(self.lock held) row i's store key of its first n tokens through generator slot g's running key: only the
-        tokens past the slot's last key are hashed (PrefixStore.chain_key: exactly store.key(tokens[i], n))"""
+        tokens past the slot's last key are hashed (PrefixStore.chain_key: exactly store.key(tokens[i], n)), salted
+        with the row's image ``items`` below n (``mm_key``; the running key stays the token-id chain)"""
         key, self.chains[int(g)] = self.store.chain_key(self.chains.get(int(g)), tokens[i], n)
-        return key
+        return self.mm_key(key, items, n) if items else key
 
     # ---- one prefill call (worker thread)
     def plan(self, tokens: torch.Tensor, rows: torch.Tensor, gslots: list, starts: list, ends: list, skip=(),
-             pslots=None, cuts=None):  # fmt: skip
+             pslots=None, cuts=None, mm=None, unwritten=None, noshot=()):  # fmt: skip
         """-> (the rows' starts: 0 for a hit that cannot attach; the generator keywords ``prefix_attach`` /
         ``snapshot_after`` / ``snapshot_cut``). A row at start > 0 in a generator slot that holds no live request is a
         NEW request vLLM admitted with its first ``start`` tokens cached (a continuation's slot is live). ``tokens`` =
-        every row's history from position 0, ``rows`` = the trimmed page-table rows. Rows in ``skip`` (image requests)
-        neither attach (one admitted at start > 0 is prefilled from 0; the multimodal plan already re-runs those) nor
+        every row's history from position 0, ``rows`` = the trimmed page-table rows. ``mm``: {row: its image items}
+        (``mm_key_items``) -- such a row attaches and snapshots under ``mm_key`` keys. Rows in ``skip`` (image requests
+        whose items cannot be keyed, failed ones) neither attach (one admitted at start > 0 is prefilled from 0) nor
         snapshot. ``pslots``: the rows' plugin slots, under which the call's holds are found (``holding``). ``cuts``
         (GLM53_STACK_PREFIX_CUT: exact_splits' {row: P}): those rows snapshot at P inside their chunk (``snapshot_cut``
-        = (entry, P)) instead of at its end; the entry is reserved, keyed and registered exactly as an end at P."""
+        = (entry, P)) instead of at its end; the entry is reserved, keyed and registered exactly as an end at P.
+        ``unwritten``: physical blocks vLLM counts computed whose KV is not written yet (an image request's held tail):
+        a hit whose blocks include one is prefilled from 0. ``noshot``: rows that may attach (under their ``mm`` keys)
+        but never snapshot (a failed image request at a hit: its chunk runs as text)."""
         starts = [int(v) for v in starts]
+        mm = mm or {}
         attach, snap = {}, {}
         obm = self.gen.dsa_shard_map(self.kv)
         live = set(self.gen.live_slots(self.kv))
@@ -1476,20 +1589,25 @@ class StackPrefixCache:
             for i, (g, s0) in enumerate(zip(gslots, starts)):
                 if s0 <= 0 or g in live:
                     continue
-                if i in skip:  # an image request: never confirmed (confirm refuses mm items)
+                if i in skip:  # an image row the caller keeps out: no item keys, or its image input failed
                     starts[i] = 0
                     self.stats["fallbacks"] += 1
                     logger.warning(
-                        f"GLM53 stack prefix: generator slot {g}'s hit at {s0}: an image request, prefilled from 0"
+                        f"GLM53 stack prefix: generator slot {g}'s hit at {s0}: an image request without item keys or "
+                        "with failed image input, not attached"
                     )
                     continue
                 held = self._held.get(int(pslots[i])) if pslots is not None else None
                 if held is not None and held[0] == s0:  # (holding: the key and running key at s0, hashed once)
                     key, self.chains[int(g)] = held[1], held[2]
                 else:
-                    key = self._key(tokens, i, g, s0) if s0 % self.store.boundary == 0 else None
+                    key = self._key(tokens, i, g, s0, mm.get(i, ())) if s0 % self.store.boundary == 0 else None
                 e = self.store.entries.get(key) if key is not None else None
                 blocks = rows[i, : -(-s0 // BLOCK_SIZE)].tolist()
+                pending = bool(unwritten) and not unwritten.isdisjoint(blocks)  # vLLM shares a block not written yet
+                if pending:
+                    e = None
+                    self.stats["unwritten_refused"] = self.stats.get("unwritten_refused", 0) + 1
                 host = e is not None and e.tier == "host"
                 if host and e.n_tokens == s0 and resident_blocks(obm, blocks):
                     self._restore(key, e)  # (held by this call: the host tier keeps it meanwhile)
@@ -1499,6 +1617,10 @@ class StackPrefixCache:
                     if e.n_tokens > self.head:  # a conversation's own snapshot: dominated once this request passes it
                         self.base[g] = key
                     self.stats["attaches"] += 1
+                    if mm.get(i):
+                        self.stats["mm_attaches"] += 1
+                        self._once("mm_attach", f"GLM53 stack prefix: an image request attaches a snapshot at {s0} "
+                                   "(image-keyed, first use)")  # fmt: skip
                     if e.kept_prev:  # GLM53_STACK_PREFIX_KEEP_PREV: a superseded snapshot serves this turn
                         self.stats["keep_prev_hits"] += 1
                         self._once(
@@ -1520,7 +1642,9 @@ class StackPrefixCache:
                     starts[i] = 0
                     self.stats["fallbacks"] += 1
                     why = (
-                        "no snapshot at that position"
+                        "it shares a block whose KV is not written yet (an image request's held tail)"
+                        if pending
+                        else "no snapshot at that position"
                         if e is None
                         else "its host-tier snapshot could not be restored"
                         if e.tier == "host"
@@ -1540,10 +1664,10 @@ class StackPrefixCache:
                 if rmax is not None and end > rmax:  # F27: never resumable (confirm caps hits at rmax): no pool entry
                     self.stats["snapshots_unresumable"] = self.stats.get("snapshots_unresumable", 0) + 1
                     continue
-                if i in skip:  # an image request's state depends on pixels its token-id key does not carry
-                    self.stats["mm_excluded"] += 1
+                if i in skip or i in noshot:  # an image row without item keys or with failed image input: no key
+                    self.stats["mm_excluded"] += 1  # names its state
                     continue
-                key = self._key(tokens, i, gslots[i], end)
+                key = self._key(tokens, i, gslots[i], end, mm.get(i, ()))
                 if key in self.store.entries or key in planned:
                     self.stats["snapshots_skipped"] += 1
                     continue
@@ -1552,6 +1676,7 @@ class StackPrefixCache:
                     self.stats["snapshots_skipped"] += 1
                     continue
                 planned.add(key)
+                self.stats["mm_snapshots"] += int(bool(mm.get(i)))
                 if i in cut_at:
                     cut[i] = (int(ent), end)
                     self.stats["exact_cuts"] = self.stats.get("exact_cuts", 0) + 1
@@ -1586,7 +1711,7 @@ class StackPrefixCache:
         never cuts this chunk on the grid and plan() snapshots chunk ends only, so a grid boundary inside it has no
         snapshot (a last chunk after earlier ones starts on the grid: s0 is that grid snapshot). exact_uncut False
         (GLM53_STACK_PREFIX_EXACT_UNCUT=0): the pre-F44 gain over max(the grid boundary, s0). Rows in ``skip``
-        (image requests) are never split."""
+        (the image rows that cannot take the in-pass cut) are never split."""
         if not self.exact:
             return {}
         b, g, out = self.store.boundary, self.grid, {}
@@ -1612,6 +1737,21 @@ class StackPrefixCache:
         if out:
             self.stats["exact_splits"] += len(out)
         return out
+
+    def cancel(self, extra: dict, i: int) -> None:
+        """drop row i's snapshot from the current call's ``plan`` (its generator keywords ``extra``): the row will
+        not compute the state its key names (its image input failed after the plan)"""
+        ent = extra.get("snapshot_after", {}).pop(i, None)
+        cut = extra.get("snapshot_cut", {}).pop(i, None)
+        ent = cut[0] if cut is not None else ent
+        for k in ("snapshot_after", "snapshot_cut"):
+            if k in extra and not extra[k]:
+                del extra[k]
+        if ent is None:
+            return
+        with self.lock:
+            self._pending = [p for p in self._pending if p[3] != int(ent)]
+            self.store.unreserve(int(ent))
 
     def commit(self) -> None:
         """the prefill call returned: its snapshots exist on the device"""
@@ -1670,7 +1810,8 @@ class GLM53StackForCausalLM:
 
     model_capabilities = {
         # MODEL_CAPABILITIES.md:56-59 scheduling flags: a prompt split across engine steps resumes through the
-        # generator's continuation chunks (64-aligned, 128 with the TP prefill's SDPA: ``continuation_align``)
+        # generator's continuation chunks (64-aligned; 128 with the TP prefill: its SDPA q tile and, with sparse_dsa, the
+        # pooled-key page: ``continuation_align``)
         "supports_chunked_prefill": True,
         # GLM53_STACK_PREFIX=1: vLLM's prefix cache, its hits confirmed against the device snapshots (StackPrefixCache)
         "supports_prefix_caching": PREFIX_CACHE,
@@ -1702,7 +1843,8 @@ class GLM53StackForCausalLM:
         # (decode_forward(defer_device_sampling=True) + sample_deferred_decode; SPEC_DECODE_CONTRACT.md 4j)
         "supports_spec_device_mask": SPEC_DEVICE_MASK,
         # MODEL_CAPABILITIES.md: prefill_forward takes next_token_ids (an intermediate chunk's next prompt token) -- the
-        # MTP fill of the chunk's last row (mtp_fill_ids)
+        # MTP fill of the chunk's last row (mtp_fill_ids); the multimodal class declares it always (_mm_plan: an image
+        # prompt's intermediate chunks are known and held on the grid)
         "prefill_next_token_ids": SPEC,
     }
 
@@ -1925,6 +2067,14 @@ class GLM53StackForCausalLM:
         self._alias = list(range(self.max_batch))  # a fresh cache: every generator slot is free
         self._chain = []
         self._pf_open = set()
+        # physical blocks vLLM counts computed (and registers in its prefix cache) whose KV no call wrote yet: an image
+        # request's held tail or waited chunk (_mm_plan). No new request attaches over them (StackPrefixCache.plan);
+        # a block leaves the set when a call computes over it.
+        self._unwritten: set = set()
+        # the generator slots of requests whose failed image chunk was dropped (_prefill_forward), until they run again
+        # or are released: a new request keeps the slot _admit gave it (reserved: no other admission takes it, and the
+        # decode gathers move it with its plugin slot); _mask_dead_rows makes their decode rows idle
+        self._dead_g: set = set()
         self.prefix = None
         if PREFIX_CACHE:  # live requests may share the fully computed pages of a cached prefix (read-only)
             self.prefix = StackPrefixCache(self.gen, self.kv_cache, self.max_batch)
@@ -1990,21 +2140,110 @@ class GLM53StackForCausalLM:
             raise RuntimeError("prefill_forward while a deferred decode is pending: sample_deferred_decode it first")
         hold = contextlib.nullcontext()
         if self.prefix is not None and start_pos is not None and not kwargs.get("_exact_inner", False):
-            hold = self.prefix.holding(self._hit_rows(tokens, start_pos, empty_slots, kv_cache))
+            hold = self.prefix.holding(self._hit_rows(tokens, start_pos, empty_slots, kv_cache, kwargs))
         with hold:
             return self._prefill_forward(tokens, page_table, kv_cache, enable_trace, prompt_lens, start_pos, empty_slots,
                                          sampling_params, **kwargs)  # fmt: skip
 
-    def _hit_rows(self, tokens, start_pos, empty_slots, kv_cache) -> dict:
+    @staticmethod
+    def _image_rows(tokens: torch.Tensor, ends: list, kwargs: dict) -> set:
+        """the rows of a prefill call that belong to an image request: image (or video frame) tokens in the history
+        through the chunk end, or image / video items from the plugin (an image prompt's text-only leading chunks)"""
+        from models.demos.glm53_flash.tt.mm_inputs import IMAGE_TOKEN_ID
+
+        out = set()
+        for i in range(int(tokens.shape[0])):
+            if bool((tokens[i, : int(ends[i])] == IMAGE_TOKEN_ID).any()):
+                out.add(i)
+                continue
+            for key in ("pixel_values", "pixel_values_videos"):
+                v = kwargs.get(key)
+                r = v[i] if isinstance(v, (list, tuple)) and i < len(v) else None
+                if r is not None and not (isinstance(r, (list, tuple)) and all(x is None for x in r)):
+                    out.add(i)
+                    break
+        return out
+
+    def _mask_dead_rows(self, start_pos, slot_remap):
+        """the decode positions with the rows of requests whose chunk never ran made idle (-1): none on the text
+        class (the multimodal class drops failed image chunks)"""
+        return start_pos
+
+    @staticmethod
+    def _mm_keys(kwargs: dict, i: int):
+        """row i's multimodal items as the prefix keys carry them (``prefix_cache.mm_key_items`` over the plugin's
+        ``mm_identifiers`` / ``mm_placeholder_offsets`` / ``mm_placeholder_lengths``, which survive vLLM's payload
+        stripping): () for a row without items, None when an item cannot be keyed"""
+        from models.autoports.zai_org_glm_5_3_flash.tt.prefix_cache import mm_key_items
+
+        def row(k):
+            v = kwargs.get(k)
+            r = v[i] if isinstance(v, (list, tuple)) and i < len(v) else None
+            return [] if r is None else list(r) if isinstance(r, (list, tuple)) else [r]
+
+        offs, lens, ids = row("mm_placeholder_offsets"), row("mm_placeholder_lengths"), row("mm_identifiers")
+        n = max(len(offs), len(lens), len(ids))
+        if n == 0:
+            return ()
+        if not len(offs) == len(lens) == len(ids) == n:
+            return None
+        return mm_key_items(list(zip(ids, offs, lens)))
+
+    def _prefill_idle(self, plan: dict, tokens, page_table, kv_cache, enable_trace, prompt_lens, starts, slots,
+                      next_ids, cuts=None, kwargs=None):  # fmt: skip
+        """_mm_plan's idle rows (an image request's whole intermediate chunk held: nothing on the grid past the slot's
+        length) stay out of the call: the other rows run as a call of their own with their part of the plan and of the
+        prefix cache's cuts (GLM53_STACK_PREFIX_CUT); the idle rows' heads are zeros (an intermediate chunk's head is
+        discarded: such a call is host-sampled)"""
+        B = int(tokens.shape[0])
+        keep = [i for i in range(B) if i not in plan["idle"]]
+        out = None
+        if keep:
+            m = {i: k for k, i in enumerate(keep)}
+            part = dict(starts=[plan["starts"][i] for i in keep], ends=[plan["ends"][i] for i in keep],
+                        held={m[i]: t for i, t in plan["held"].items() if i in m},
+                        hold_ends={m[i]: e for i, e in plan["hold_ends"].items() if i in m},
+                        rows={m[i]: r for i, r in plan["rows"].items() if i in m},
+                        failed={m[i] for i in plan["failed"] if i in m},
+                        vision={m[i] for i in plan["vision"] if i in m}, idle=set(),
+                        keys={m[i]: k for i, k in plan["keys"].items() if i in m},
+                        fkeys={m[i]: k for i, k in plan["fkeys"].items() if i in m})  # fmt: skip
+            out = self._prefill_forward(
+                tokens[keep],
+                torch.as_tensor(page_table)[keep],
+                kv_cache,
+                enable_trace,
+                [prompt_lens[i] for i in keep],
+                [starts[i] for i in keep],
+                [slots[i] for i in keep],
+                None,
+                _mm_plan_given=part,
+                _cuts_given={m[i]: c for i, c in (cuts or {}).items() if i in m},
+                **({} if next_ids is None else {"next_token_ids": [next_ids[i] for i in keep]}),
+                # (the kept rows' image lists: a hit that cannot attach is staged again from them, _mm_restage)
+                **{
+                    k: [v[i] for i in keep]
+                    for k, v in (kwargs or {}).items()
+                    if isinstance(v, (list, tuple)) and len(v) == B
+                },
+            )
+        if out is None:
+            return torch.zeros(B, 1, int(self.vocab_size))
+        full = torch.zeros(B, 1, int(out.shape[-1]), dtype=out.dtype, device=out.device)
+        full[keep] = out
+        return full
+
+    def _hit_rows(self, tokens, start_pos, empty_slots, kv_cache, kwargs=None) -> dict:
         """a prefill call's NEW requests admitted at start > 0 (``_admit``'s rule: a plugin slot whose generator slot
-        holds no live request; a continuation's is live) -> {plugin slot: (start, the row's ids from position 0)}"""
+        holds no live request; a continuation's is live) -> {plugin slot: (start, the row's ids from position 0, its
+        image items as the keys carry them: ``_mm_keys``)}"""
         tokens = torch.as_tensor(tokens)
         tokens = tokens[None] if tokens.dim() == 1 else tokens
         starts = [int(v) for v in torch.as_tensor(start_pos).reshape(-1).tolist()]
         slots = list(range(len(starts))) if empty_slots is None else [int(s) for s in empty_slots]
         live = set(self.gen.live_slots(self._kv(kv_cache)))
         return {
-            s: (st, tokens[i])
+            s: (st, tokens[i], self._mm_keys(kwargs or {}, i))
             for i, (s, st) in enumerate(zip(slots, starts))
             if st > 0 and i < tokens.shape[0] and 0 <= s < len(self._alias) and self._alias[s] not in live
         }
@@ -2061,9 +2300,21 @@ class GLM53StackForCausalLM:
         # [start, P) with the snapshot at P, an inner call of this method), then continue the rows below at P;
         # GLM53_STACK_PREFIX_CUT: no split -- the chunk runs whole and its pass writes the snapshot at P (plan's cuts)
         inner = bool(kwargs.pop("_exact_inner", False))
-        cuts = {}
-        if self.prefix is not None and self.prefix.exact and not mm and not inner:
-            split = self.prefix.exact_splits(starts, ends) if page_table is not None else {}
+        given = kwargs.pop("_mm_plan_given", None)  # (_prefill_idle's call for the rows that run: the plan is made)
+        cuts = kwargs.pop("_cuts_given", None) or {}  # (and the outer call's prefix-cache cuts for those rows)
+        if self.prefix is not None and self.prefix.exact and not inner and given is None:
+            # (the multimodal class: every call carries the image kwargs -- a text batch arrives with pixel_values=[None]
+            # * B -- so only image requests' rows can skip the split. An image row takes it only as a cut (the snapshot
+            # inside the pass that stages its images; the split's inner head-less call carries no image input), only on
+            # its final chunk (_mm_plan holds an intermediate one on the grid) and only with item keys)
+            skip = ()
+            if mm:
+                skip = {
+                    i
+                    for i in self._image_rows(tokens, ends, kwargs)
+                    if not self.prefix.cut or next_ids is None or next_ids[i] >= 0 or not self._mm_keys(kwargs, i)
+                }
+            split = self.prefix.exact_splits(starts, ends, skip=skip) if page_table is not None else {}
             if split and self.prefix.cut:
                 cuts = split
             elif split:
@@ -2074,10 +2325,34 @@ class GLM53StackForCausalLM:
                                      sampling_params=None, _exact_inner=True)  # fmt: skip
                 for i in rws:
                     starts[i] = split[i]
-        # GLM53StackForConditionalGeneration (``_mm_plan``): the rows' image feature rows, an off-grid continuation
-        # re-run from position 0, the rows of failed image requests; the text class never gets here with one
-        plan = self._mm_plan(tokens, starts, ends, slots, kwargs) if mm else None
+        # GLM53StackForConditionalGeneration (``_mm_plan``): the rows' image feature rows, an image request's chunk ends
+        # kept on the grid (an intermediate chunk's off-grid tail held for its next chunk, which resumes at the slot's
+        # length), an off-grid continuation otherwise re-run from position 0, the rows of failed image requests; the
+        # text class never gets here with one
+        plan = (
+            given
+            if given is not None
+            else (
+                self._mm_plan(tokens, starts, ends, slots, kwargs, next_ids, host=sampling_params is None)
+                if mm
+                else None
+            )
+        )
+        if plan is not None and (plan["hold_ends"] or plan["idle"]) and page_table is not None:
+            pt = trim_page_rows(page_table)  # (the blocks of the held tails and of the waiting rows: not written now)
+            for i, e in plan["hold_ends"].items():
+                self._unwritten.update(_full_blocks(pt[i], plan["ends"][i], e))
+            for i in plan["idle"]:
+                self._unwritten.update(_full_blocks(pt[i], plan["starts"][i], ends[i]))
+        if plan is not None and plan["idle"]:
+            return self._prefill_idle(plan, tokens, page_table, kv_cache, enable_trace, ends, starts, slots, next_ids,
+                                      cuts, kwargs)  # fmt: skip
         gen_starts = starts if plan is None else plan["starts"]
+        if plan is not None and plan["held"]:  # (the held rows' chunk ends and MTP-fill next tokens)
+            ends = list(plan["ends"])
+            next_ids = list(next_ids)
+            for i, t in plan["held"].items():
+                next_ids[i] = t
         lens = [e - s for s, e in zip(gen_starts, ends)]
         chunk = torch.zeros(B, max(lens), dtype=torch.int64)
         for i in range(B):
@@ -2099,24 +2374,72 @@ class GLM53StackForCausalLM:
                 )
         if self.spec:  # Stage 17: another slot's prefill would overwrite the step's candidate KDA rows -> leave first
             self._spec_stop(kv)
+        live0 = set(self.gen.live_slots(kv)) if plan is not None else set()  # (before _admit: who is new)
         gslots = self._admit(kv, slots, starts)  # (a re-run continuation keeps its slot: admitted at its own start)
+        if plan is not None:  # _mm_plan's held chunks: the end vLLM gave each, under the generator slot _admit chose
+            for i, e in plan["hold_ends"].items():
+                self._held[gslots[i]] = int(e)
         extra = {"mm_rows": plan["rows"]} if plan is not None and plan["rows"] else {}
         if self.prefix is not None:  # GLM53_STACK_PREFIX: attach confirmed hits, snapshot the on-grid chunk ends
-            skip = plan["vision"] if plan is not None else ()  # image requests neither attach nor snapshot
+            # (image requests with item keys attach and snapshot under mm_key keys; the other vision rows do neither)
+            keys = plan["keys"] if plan is not None else {}
+            # (a failed image request admitted at a hit still attaches its snapshot when it can -- its chunk then runs
+            # as text in its own blocks, the slot consistent for a decode vLLM may still run -- and never snapshots)
+            fhit = {} if plan is None else {
+                i: k for i, k in plan["fkeys"].items() if int(starts[i]) > 0 and gslots[i] not in live0
+            }  # fmt: skip
+            skip = {i for i in plan["vision"] if i not in keys and i not in fhit} if plan is not None else ()
+            planned = list(gen_starts)
             gen_starts, pfx = self.prefix.plan(tokens, rows, gslots, gen_starts, ends, skip=skip, pslots=slots,
+                                               mm={**keys, **fhit}, unwritten=self._unwritten, noshot=set(fhit),
                                                **({"cuts": cuts} if cuts else {}))  # fmt: skip
             extra.update(pfx)
+            for i in [i for i in keys if gen_starts[i] != planned[i]]:  # an image hit that could not attach: from 0
+                self._mm_restage(plan, extra, i, tokens, gen_starts[i], ends[i], kwargs,
+                                 None if next_ids is None else next_ids[i])  # fmt: skip
             lens = [e - s for s, e in zip(gen_starts, ends)]
             chunk = torch.zeros(B, max(lens), dtype=torch.int64)
             for i in range(B):
                 chunk[i, : lens[i]] = tokens[i, gen_starts[i] : ends[i]].to(torch.int64)
+        # a failed image request runs as text: from its attached hit or its own position (its own blocks), or from 0
+        # when no image lies below vLLM's start (the same KV again). Otherwise -- a run from 0 as text would write
+        # placeholder KV over image positions of its prefix, whose blocks vLLM may share -- it does not run: its head
+        # is the stop token (the request ends at its final chunk), the chunk vLLM counts computed stays unwritten (no
+        # attach reads it, _unwritten), and a decode vLLM still runs for it sees an idle row (_mask_dead_rows)
+        drop = set()
+        if plan is not None and self.prefix is not None and plan["failed"]:
+            from models.demos.glm53_flash.tt.mm_inputs import IMAGE_TOKEN_ID
+
+            drop = {
+                i
+                for i in plan["failed"]
+                if gslots[i] in self._dead_g  # (its slot is behind vLLM's position: it can never run again)
+                or (gen_starts[i] == 0 < int(starts[i]) and bool((tokens[i, : int(starts[i])] == IMAGE_TOKEN_ID).any()))
+            }
+        for i in sorted(drop):
+            self._dead_g.add(gslots[i])
+            self.prefix.cancel(extra, i)
+            self._held.pop(gslots[i], None)
+            self._unwritten.update(_full_blocks(rows[i], starts[i], plan["hold_ends"].get(i, ends[i])))
+            logger.warning(f"GLM53 stack MM: plugin slot {slots[i]}: the failed image request's chunk [{starts[i]}, "
+                           f"{ends[i]}) does not run")  # fmt: skip
+        if self.spec:  # (before the dropped rows' compaction below: _spec_admit reads the call's own row indices)
+            self._spec_admit(gslots, gen_starts, extra.get("prefix_attach", {}), plan["failed"] if plan else ())
+        keep = [i for i in range(B) if i not in drop]
+        if drop:
+            m = {i: k for k, i in enumerate(keep)}
+            for key in ("prefix_attach", "snapshot_after", "snapshot_cut", "mm_rows"):
+                if key in extra:
+                    extra[key] = {m[i]: v for i, v in extra[key].items() if i in m}
+                    if not extra[key]:
+                        del extra[key]
         # Stage 17: a chunk of generator slot 0 (the slot that can speculate) also fills the MTP layer's cache (the
         # TP prefill's in-trace fill, StackBackend.arm_mtp_prefill) from its history; a chunk's last row takes the next
         # chunk's first token (mtp_fill_ids: the plugin's next_token_ids, else the call's own history past the end), the
         # prompt's last one is the seed's (below). A prefix attach / snapshot of this call happens inside it, after the
-        # _spec_stop above; a request that attached or holds image rows never speculates (_spec_admit) and is not armed
-        if self.spec:
-            self._spec_admit(gslots, gen_starts, extra.get("prefix_attach", {}), plan["vision"] if plan else ())
+        # _spec_stop above; a request that attached (without MTP snapshots) or whose image input failed never speculates
+        # (_spec_admit) and is not armed. An image request is armed: the generator points its MTP fill's image positions
+        # at the staged feature rows (Glm53Generator._mm_stage, StackBackend.mtp_armed_ids)
         armed = False
 
         def fill_ids(i):
@@ -2134,17 +2457,20 @@ class GLM53StackForCausalLM:
             i0 = gslots.index(0)
             armed = bool(self.gen.backend.arm_mtp_prefill(0, fill_ids(i0)))
         try:
-            out = self.gen.prefill_forward(
-                chunk,
-                page_table=rows,
-                kv_cache=kv,
-                prompt_lens=lens,
-                empty_slots=gslots,
-                start_pos=gen_starts,
-                sampling_params=params,
-                **({"head_rows": [False] * B} if inner else {}),
-                **extra,
-            )
+            out = None
+            if keep:
+                kp = keep if drop else slice(None)
+                out = self.gen.prefill_forward(
+                    chunk[kp],
+                    page_table=rows[kp],
+                    kv_cache=kv,
+                    prompt_lens=[lens[i] for i in keep],
+                    empty_slots=[gslots[i] for i in keep],
+                    start_pos=[gen_starts[i] for i in keep],
+                    sampling_params=None if params is None else [params[i] for i in keep],
+                    **({"head_rows": [False] * len(keep)} if inner else {}),
+                    **extra,
+                )
         except Exception:
             if self.prefix is not None:
                 self.prefix.abort()
@@ -2154,8 +2480,29 @@ class GLM53StackForCausalLM:
                 self.gen.backend.disarm_mtp_prefill()
         if self.prefix is not None:
             self.prefix.commit()
+        for i in keep if self._dead_g else ():  # (a request that ran again is no longer dead)
+            self._dead_g.discard(gslots[i])
+        if self.prefix is not None and plan is not None:  # the blocks this call wrote: every row's [start, end) -- a
+            for i in keep:  # failed image request's text KV under vLLM's image hashes stays out of every attach
+                b = _full_blocks(rows[i], gen_starts[i], ends[i])
+                (self._unwritten.update if i in plan["failed"] else self._unwritten.difference_update)(b)
+        elif self._unwritten:
+            for i in keep:
+                self._unwritten.difference_update(_full_blocks(rows[i], gen_starts[i], ends[i]))
+        if drop:  # (the dropped rows' heads: zeros here, the stop token below)
+            dev = None if out is None else out.device
+            if params is not None:
+                full = torch.zeros(B, 1, dtype=torch.int32, device=dev)
+                if out is not None:
+                    full[keep] = out.reshape(len(keep), 1).to(torch.int32)
+            else:
+                full = torch.zeros(B, 1, int(out.shape[-1]) if out is not None else int(self.vocab_size), device=dev)
+                if out is not None:
+                    full[keep] = out.reshape(len(keep), 1, -1).float()
+            out = full
         if self.spec:
-            for i, g in enumerate(gslots):
+            for i in keep:
+                g = gslots[i]
                 self._greedy[g] = params is not None and params[i].is_greedy
                 # (GLM53_SPEC_THROUGH_PREFILL: a device-sampled call holds final chunks only -- an intermediate row makes
                 # the plugin sample the whole call on the host; any other row may be mid-prefill until a decode carries
@@ -2163,8 +2510,10 @@ class GLM53StackForCausalLM:
                 (self._pf_open.discard if params is not None else self._pf_open.add)(int(g))
             if params is not None:
                 self._spec_seed(kv)
-        if plan is not None and plan["failed"]:
-            return self._mm_failed_rows(out, plan["failed"], [gslots[i] for i in plan["failed"]], params is not None)
+        if plan is not None and plan["failed"]:  # (a dropped NEW row was never admitted: its slot is not marked)
+            return self._mm_failed_rows(out, plan["failed"],
+                                        [gslots[i] for i in plan["failed"] if i not in drop or gslots[i] in live0],
+                                        params is not None)  # fmt: skip
         if params is not None:
             return out.reshape(B, 1).to(torch.int32), None
         return out.reshape(B, 1, -1).float()
@@ -2202,6 +2551,7 @@ class GLM53StackForCausalLM:
         (model_runner.py:4239-4245)."""
         if "reset_batch" in kwargs:
             raise TypeError("legacy reset_batch keyword: this adapter declares decode_input_update_contract = 1")
+        start_pos = self._mask_dead_rows(start_pos, slot_remap)
         if self._device_grammar_failed:  # DEVICE_GRAMMAR_CONTRACT.md 2b.5: a failed deferred step poisons the adapter
             raise RuntimeError("a deferred decode failed earlier on this adapter: no further decode or prefill")
         if kwargs.pop("defer_device_sampling", False):
@@ -2386,7 +2736,8 @@ class GLM53StackForCausalLM:
     # speculation and answers column 0 with an ordinary decode (a one-column argmax: one token per row committed).
     # With the prefix cache / image input (both opt-in): every prefill leaves the speculation before its prefix attach /
     # snapshot (the generator refuses a prefill while slot 0 speculates), and a request that attached a prefix-cache
-    # entry or holds image rows never speculates (_spec_admit: its MTP cache would lack rows) -- its steps decline.
+    # entry (without MTP snapshots) or whose image input failed never speculates (_spec_admit: its MTP cache would lack
+    # rows) -- its steps decline. An image request speculates: its MTP fill embeds the staged feature rows.
     def _spec_stop(self, kv) -> None:
         """leave the speculation (plain decode inputs restored from the device's committed state), if any"""
         if getattr(self.gen._binding(kv), "spec", None) is not None:
@@ -2457,19 +2808,20 @@ class GLM53StackForCausalLM:
         idle = [s for s in range(b.max_batch) if b.slots[s].active and not b.slots[s].finished and s not in act]
         return {"idle": idle} if idle else {}
 
-    def _spec_admit(self, gslots, starts, attach, vision) -> None:
+    def _spec_admit(self, gslots, starts, attach, failed) -> None:
         """the speculation verdict of the requests one prefill call admits or continues: a request whose MTP cache
         would lack rows never speculates (its steps decline: plain decode) --
           a prefix-cache attach (GLM53_STACK_PREFIX: ``prefix_attach``) -- its [0, start) came from a snapshot entry
             and vLLM's shared blocks; the MTP cache (private to generator slot 0) never saw those positions for it;
-          an image request (``vision``: image tokens in its history, a failed one included) -- the MTP-cache fill
-            embeds token ids, so its image positions would carry the placeholder's embedding, not the feature rows;
-        a fresh text request (generator start 0) clears its slot's verdict, a continuation keeps it."""
+          a failed image request (``failed``: _mm_plan's rows whose image input failed) -- its chunks ran as text and
+            its head returns the stop token (_mm_failed_rows): it never decodes;
+        a fresh request (generator start 0) clears its slot's verdict, a continuation keeps it. An image request
+        speculates: the generator points its MTP fill's image positions at the staged feature rows (_mm_stage)."""
         # GLM53_SPEC_SNAPSHOT_MTP (StackBackend.snapshot_has_mtp, F20): the snapshots carry the MTP layer's state, so an
         # attach is a fresh start for the MTP history too (every warm turn of an agentic loop attaches)
         mtp_snap = bool(getattr(self.gen.backend, "snapshot_has_mtp", lambda: False)())
         for i, g in enumerate(gslots):
-            if i in vision or (i in attach and not mtp_snap):
+            if i in failed or (i in attach and not mtp_snap):
                 self._no_spec.add(int(g))
             elif int(starts[i]) == 0 or i in attach:
                 self._no_spec.discard(int(g))
@@ -2895,9 +3247,11 @@ class GLM53StackForCausalLM:
         if any(not 0 <= s < self.max_num_seqs for s in slots):
             raise ValueError(f"empty_slots {slots} outside [0, {self.max_num_seqs})")
         live = set(self.gen.live_slots(kv))
-        alias, taken = list(self._alias), set(live)
+        alias, taken = list(self._alias), set(live) | self._dead_g
         for s, start in zip(slots, starts):
             g = alias[s]
+            if g in self._dead_g:  # a request whose failed chunk was dropped: its reserved slot (_prefill_forward)
+                continue
             # a continuation: its request already holds this generator slot (its first chunk made it live); with the
             # prefix cache a start > 0 in a slot without a live request is a NEW request vLLM admitted with its first
             # `start` tokens cached (StackPrefixCache.plan attaches it), admitted like a first chunk below
@@ -3197,7 +3551,8 @@ class GLM53StackForCausalLM:
         """vllm-tt-plugin's hit confirmation (``confirms_prefix_cache_hits``; scheduler.py ``_confirmed_computed_blocks``,
         called on vLLM's scheduler thread before the hit is committed): the cached tokens the device serves for vLLM's
         proposed hit of ``num_computed_tokens`` -- the longest snapshot position at or below it whose pages are still
-        resident (``StackPrefixCache.confirm``) -- or 0 (no prefix cache, a multimodal prompt, nothing resident)."""
+        resident (``StackPrefixCache.confirm``) -- or 0 (no prefix cache, an item that is not an image or cannot be keyed, nothing resident).
+        """
         if self.prefix is None:
             return 0
         return self.prefix.confirm(prompt_token_ids, mm_items, num_computed_tokens)
@@ -3231,7 +3586,8 @@ class HostVisionEncoder:
     """The image encoder of ``GLM53StackForConditionalGeneration`` until the stack carries its own tower: HF's
     ``Glm5NextVisionModel`` in fp32 on the host CPU with the checkpoint's ``model.visual.*`` weights (the construction
     of ``reference/hf_multimodal_reference.build_hf_vision``: the features the HF greedy reference consumed) -> per
-    image item ``[n_tokens, 4096]`` rows rounded to bf16 (``Glm5NextModel.forward`` casts them). Built on first use
+    image or video item ``[n_tokens, 4096]`` rows rounded to bf16 (a video's grid flattened to one ``(1, h, w)``
+    window per temporal group, as HF ``get_video_features``) (``Glm5NextModel.forward`` casts them). Built on first use
     (``build()`` at model construction); ~2 s of CPU per 448 x 448 image, the weights ~2.3 GB of host memory."""
 
     def __init__(self, snapshot: Path, dtype: torch.dtype = torch.float32):
@@ -3249,14 +3605,17 @@ class HostVisionEncoder:
 
     @torch.no_grad()
     def __call__(self, items: list) -> list[torch.Tensor]:
+        from models.demos.glm53_flash.tt.mm_inputs import flatten_grid
+
         self.build()
         out = []
         for it in items:
-            if it.kind != "image":
-                raise NotImplementedError(f"the stack adapter encodes images only (item kind {it.kind!r})")
-            f = self.model(it.pixel_values.to(self.dtype), grid_thw=it.grid_thw).pooler_output
+            f = self.model(it.pixel_values.to(self.dtype), grid_thw=flatten_grid(it.grid_thw)).pooler_output
             out.append(f.float().to(torch.bfloat16))
         return out
+
+
+TOWER_TRACE_MIB_PER_BUCKET = 10  # a tower trace's command buffer per chip (7.4 MiB per bucket measured on the 8x4)
 
 
 class DeviceVisionEncoder:
@@ -3266,13 +3625,27 @@ class DeviceVisionEncoder:
     per-core matmul CBs, default 512; GLM53_STACK_MM_TOWER_SDPA "q,k", default "32,1024"). Construction registers
     ``attach`` as a pre-capture hook of the backend (``StackBackend.pre_capture_hooks``): the tower is built and every
     patch bucket's programs (1024 .. GLM53_STACK_MM_TOWER_PATCHES, default 4096, in steps of 1024) are compiled and run
-    once right before the first trace capture, after every other allocation, so no tower buffer or program sits in a
-    trace's transients and the text programs and buffers are the text build's. A call (after the captures) settles the
-    device, then runs the tower with a host sync before every op launch (GLM53_STACK_MM_TOWER_FENCE=1: a trace replay can
-    leave the dispatcher's expected worker count short of the device's, so eager programs right after replays could
-    otherwise overlap; ``TPPrefill.quiesce``) and with program-cache misses forbidden (GLM53_STACK_MM_TOWER_SEAL=1: a
+    once right before the first trace capture, after every other allocation, so neither the tower's weights nor its
+    programs sit in a trace's transients and the text programs and buffers are the text build's. A call (after the
+    captures) settles the device, then runs the tower with a host sync before every op launch
+    (GLM53_STACK_MM_TOWER_FENCE=1: a trace replay can leave the dispatcher's expected worker count short of the
+    device's, so eager programs right after replays could otherwise overlap; ``TPPrefill.quiesce``) and with program-cache misses forbidden (GLM53_STACK_MM_TOWER_SEAL=1: a
     tower program first built after the captures would put its binaries under live traces -- the call fails naming the
-    op instead) -> per item ``[n_tokens, 4096]`` bf16 rows (chip 0's; HF's cast)."""
+    op instead) -> per item ``[n_tokens, 4096]`` bf16 rows (chip 0's; HF's cast).
+    GLM53_STACK_MM_TOWER_TRACE=1 (default): the tower runs as trace replays instead (``multimodal.TowerTraces``: one
+    per patch bucket, one image window per chip, the same features; no host sync between ops). The hook also compiles
+    their programs; ``capture`` (the adapter calls it after the warm-up's captures) captures them after the backend's
+    captures, so their transients lie in memory no buffer held then uses. The traces' own inputs and outputs are
+    allocated then too and may lie in a text trace's transients: a call writes every input right before its replay
+    and reads the output right after it (``TowerTraces.run``). What keeps a replay from writing over a live buffer is
+    the stack's rule that nothing allocated after the captures outlives a call. ``_mem`` only checks it coarsely: a
+    call replays while the mesh's DRAM / L1 hold no more bytes per bank and no smaller largest free block than right
+    after the tower capture, otherwise (or before the capture) it runs eager as above; a buffer freed since and
+    another of the same or smaller size allocated outside the largest free block pass this check. The counts of
+    replayed and eager calls are in the adapter's encoder log lines and mm_stats; ``release_traces`` frees the traces
+    (teardown). The four buckets took 72 MiB of DRAM and 29 MiB of trace region per chip on the 1M profile (the
+    capture's log line), after the text build's plan: a capture without that trace room is skipped, and one that
+    fails is released; the tower then runs eager."""
 
     def __init__(self, backend, snapshot: Path, env=os.environ):
         self.backend, self.mesh, self.snapshot = backend, backend.mesh, Path(snapshot)
@@ -3282,8 +3655,34 @@ class DeviceVisionEncoder:
                              split_swiglu=True)  # fmt: skip
         self.fence = env.get("GLM53_STACK_MM_TOWER_FENCE", "1") == "1"
         self.seal = env.get("GLM53_STACK_MM_TOWER_SEAL", "1") == "1"
+        self.trace = env.get("GLM53_STACK_MM_TOWER_TRACE", "1") == "1"
         self.runtime, self.warm_s, self.calls, self.encode_s, self.fenced = None, None, 0, 0.0, 0
+        self.mem0 = None  # _mem() right after the tower captures
+        self.replay_calls, self.eager_calls, self.unsafe_calls, self._unsafe_seen = 0, 0, 0, None
+        self.last_ms = None  # the last call's (settle, guard, tower, sync, gc) ms
+        self.last_run_ms = None  # its last replay's TowerTraces.last_ms (None: an eager call)
         backend.pre_capture_hooks.append(self.attach)
+
+    def _mem(self) -> tuple:
+        """(DRAM, L1) x (bytes allocated per bank, largest free block per bank)"""
+        import ttnn
+
+        views = [ttnn.get_memory_view(self.mesh, bt) for bt in (ttnn.BufferType.DRAM, ttnn.BufferType.L1)]
+        return tuple(int(v.total_bytes_allocated_per_bank) for v in views) + tuple(
+            int(v.largest_contiguous_bytes_free_per_bank) for v in views
+        )
+
+    def _mem_safe(self, now: tuple) -> bool:
+        """no more bytes allocated and no smaller largest free block than right after the tower capture"""
+        return all(a <= b for a, b in zip(now[:2], self.mem0[:2])) and all(
+            a >= b for a, b in zip(now[2:], self.mem0[2:])
+        )
+
+    def release_traces(self) -> None:
+        """free the tower traces and their inputs / outputs (teardown; the tower runs eager afterwards)"""
+        if self.runtime is not None and self.runtime.traces is not None:
+            self.runtime.traces.release()
+        self.mem0 = None
 
     def _l1(self) -> dict:
         import ttnn
@@ -3308,6 +3707,7 @@ class DeviceVisionEncoder:
         built = time.perf_counter() - t0
         l1 = self._l1()
         self.warm_s = self.runtime.warmup()
+        prep = self.runtime.prepare_traces() if self.trace else None
         if int(getattr(self.backend, "mm_extra_rows", 0) or 0) > 0:  # the image warm-up's staging half: M1's host write
             self.backend.stage_mm_rows(
                 torch.zeros(1, 4096, dtype=torch.bfloat16)
@@ -3320,7 +3720,55 @@ class DeviceVisionEncoder:
             f"GLM53 stack vision: tower built in {built:.1f} s, every patch bucket up to {self.max_patches} warmed in "
             f"{self.warm_s:.1f} s before the first capture ({self.tower_kw}); L1 {l1}; matmul plans "
             f"{len(plans)}, largest {max([p_['l1_bytes'] for p_ in plans.values()] or [0])} B per core; "
-            f"{self.programs} programs cached"
+            f"{self.programs} programs cached; "
+            + (
+                f"trace programs compiled in {prep:.1f} s"
+                if prep is not None
+                else "eager only (GLM53_STACK_MM_TOWER_TRACE=0)"
+            )
+        )
+
+    def capture(self) -> None:
+        """After the backend's trace captures (the adapter's warm-up): capture the tower's replays (``TowerTraces``),
+        again when anything was allocated since the last capture. A capture that fails (no trace or DRAM room) is
+        released and the encoder stays eager."""
+        tr = self.runtime.traces if self.runtime is not None else None
+        if not self.trace or tr is None or (tr.captured and self._mem() == self.mem0):
+            return
+        import ttnn
+        from models.autoports.zai_org_glm_5_3_flash.tt.prefill_tp import trace_view
+        from models.demos.glm53_flash.tt.multimodal import TowerCaptureLeftOpen
+
+        before = trace_view(self.mesh)
+        if "TRACE" in before:  # (region mode: GLM53_TRACE_REGION; the dynamic mode puts trace buffers in DRAM)
+            alloc, largest, banks = before["TRACE"]
+            need = TOWER_TRACE_MIB_PER_BUCKET * len(tr.rows) * 2**20
+            if largest * banks < need:
+                logger.error(f"GLM53 stack vision: the trace region has {largest * banks / 2**20:.0f} MiB free per chip "
+                             f"in one block, the tower traces need ~{need / 2**20:.0f} MiB: the tower runs eager")  # fmt: skip
+                return
+        try:
+            with self._sealed():
+                dt = self.runtime.capture_traces()
+        except TowerCaptureLeftOpen:
+            raise  # (the command queue may still be capturing: no eager fallback)
+        except Exception as e:  # noqa: BLE001  (the encoder stays eager; the server serves)
+            try:
+                tr.release()
+            except Exception as e2:  # noqa: BLE001
+                logger.error(f"GLM53 stack vision: releasing the failed tower traces: {type(e2).__name__}: {e2}")
+            self.mem0 = None
+            logger.error(
+                f"GLM53 stack vision: tower trace capture failed ({type(e).__name__}: {e}); the tower runs eager"
+            )
+            return
+        ttnn.synchronize_device(self.mesh)
+        self.mem0 = self._mem()
+        after = trace_view(self.mesh)
+        grow = {k: round((after[k][0] - before.get(k, after[k])[0]) * after[k][2] / 2**20, 1) for k in after}
+        logger.info(
+            f"GLM53 stack vision: tower traces at {tr.rows} rows ({tr.n_dev} windows per replay) captured in {dt:.2f} s "
+            f"after the backend's captures; MiB per chip {grow}; DRAM / L1 per bank {self.mem0}"
         )
 
     @contextlib.contextmanager
@@ -3375,23 +3823,45 @@ class DeviceVisionEncoder:
     def __call__(self, items: list) -> list[torch.Tensor]:
         if self.runtime is None:
             raise RuntimeError("the device vision tower is built by the backend's pre-capture hook (warm-up capture)")
-        for it in items:
-            if it.kind != "image":
-                raise NotImplementedError(f"the stack adapter encodes images only (item kind {it.kind!r})")
         import ttnn
 
         t0 = time.perf_counter()
         ttnn.synchronize_device(self.mesh)  # an in-flight step (a head-less prefill, an async decode) settles first
-        before = int(self.mesh.num_program_cache_entries())
-        with self._fenced(), self._sealed():
-            feats = self.runtime.encode(items)
+        t1 = time.perf_counter()
+        before = None if self.seal else int(self.mesh.num_program_cache_entries())  # (sealed: a build raises instead)
+        traced = self.mem0 is not None and self.runtime.traces is not None and self.runtime.traces.captured
+        if traced:
+            now = self._mem()
+            if not self._mem_safe(now):
+                traced = False
+                self.unsafe_calls += 1
+                if now != self._unsafe_seen:  # (once per memory state)
+                    self._unsafe_seen = now
+                    logger.warning(
+                        f"GLM53 stack vision: the mesh's memory differs from the tower capture's (DRAM / L1: bytes per "
+                        f"bank, largest free block {now} vs {self.mem0}): eager tower calls ({self.unsafe_calls} so far)"
+                    )
+        t2 = time.perf_counter()
+        with contextlib.nullcontext() if traced else self._fenced(), self._sealed():
+            feats = self.runtime.encode(items, traced=traced)
+        t3 = time.perf_counter()
+        if traced:
+            self.replay_calls += 1
+        else:
+            self.eager_calls += 1
+        self.last_run_ms = self.runtime.traces.last_ms if traced else None
         ttnn.synchronize_device(self.mesh)
-        after = int(self.mesh.num_program_cache_entries())
-        if after != before:  # (only reachable with GLM53_STACK_MM_TOWER_SEAL=0)
-            logger.error(f"GLM53 stack vision: {after - before} tower program(s) built after the captures")
-        gc.collect()
+        if before is not None:
+            after = int(self.mesh.num_program_cache_entries())
+            if after != before:
+                logger.error(f"GLM53 stack vision: {after - before} tower program(s) built after the captures")
+        t4 = time.perf_counter()
+        if not traced:
+            gc.collect()  # (the eager tower's device temporaries; a replay leaves none)
+        t5 = time.perf_counter()
+        self.last_ms = tuple(round(1e3 * d, 1) for d in (t1 - t0, t2 - t1, t3 - t2, t4 - t3, t5 - t4))
         self.calls += 1
-        self.encode_s += time.perf_counter() - t0
+        self.encode_s += t5 - t0
         return [torch.as_tensor(f).float().to(torch.bfloat16) for f in feats]
 
 
@@ -3416,7 +3886,7 @@ GLM5NEXT_PROCESSOR_MODULES = ("vllm.models.glm5next.common.multimodal", "vllm.mo
 
 
 def mm_content_key(item) -> str:
-    """An image item's feature-cache key: blake2b-128 over its kind, its processed pixels (dtype, shape, raw bytes) and
+    """An image or video item's feature-cache key: blake2b-128 over its kind, its processed pixels (dtype, shape, raw bytes) and
     its grid -- equal for identical images under the same processing, whatever identifier vLLM gave the item (a
     per-request uuid without vLLM's processor cache)."""
     pv = item.pixel_values.detach().cpu().contiguous()
@@ -3470,14 +3940,21 @@ def declare_multimodal_class(api=None):
     ``SupportsMultiModal`` vLLM puts no processor in front of it and sends it no pixel lists). Selected with
     ``TT_MODEL_CLASS_OVERRIDES="Glm5NextForConditionalGeneration=<MM_ADAPTER_TARGET>"``.
 
-    Per prefill row with image items (the plugin's per-row ``pixel_values`` / ``image_grid_thw`` lists + placeholder
+    Per prefill row with image / video items (the plugin's per-row ``pixel_values`` / ``image_grid_thw`` and
+    ``pixel_values_videos`` / ``video_grid_thw`` lists + placeholder
     ranges + identifiers, ``tt/mm_inputs.py``; ``_mm_plan``): the items' prompt rows (``feature_rows`` on the row's
     prefix), the items whose rows meet this chunk encoded once each (``mm_encoder``: ``DeviceVisionEncoder``; the
     features cached by vLLM's identifier across the request's chunks and identical images), the chunk's rows handed to
     the generator as ``mm_rows`` -> the stack's extra embedding rows (``Glm53Generator._mm_stage``, GLM53_STACK_MM=1, set
-    by this class's construction). An off-grid continuation (the plugin leaves an image prompt's chunk ends where vLLM
-    put them) re-runs the request from position 0 in its slot; a request whose image input fails (an encoder error, a
-    video: images only) ends on a stop token while the engine and the other rows go on.
+    by this class's construction). The plugin leaves an image prompt's chunk ends where vLLM put them: an intermediate
+    chunk (the plugin's ``next_token_ids``) runs to the backend's chunk grid and holds its off-grid tail for the
+    request's next chunk, which resumes at the slot's length; any other off-grid continuation re-runs the request from
+    position 0 in its slot (``_mm_plan``). A video is one item of frame groups (one tower window per 2-frame group).
+    vLLM may cut an item across chunks (``supports_chunked_multimodal_input``): each chunk stages the item's rows
+    inside it, the features from the feature cache after the first. A request whose image input fails (an encoder
+    error, inconsistent items) ends on a stop token while the engine and the other rows go on. With the prefix cache
+    (GLM53_STACK_PREFIX), image and video requests attach and snapshot under keys salted with their items
+    (``StackPrefixCache``, ``_mm_keys``): the next turn of such a conversation resumes at its last snapshot.
 
     ``api``: ``_vllm_multimodal_api()`` (the class gains ``SupportsMultiModal`` and the processor registration, which
     is what makes ``vllm serve`` accept ``image_url`` content) or None (the same flags on a plain subclass)."""
@@ -3492,26 +3969,45 @@ def declare_multimodal_class(api=None):
         supports_mm_device_do_normalize = False
         requires_raw_input_tokens = False
         mm_encoder = None  # the image encoder (initialize_vllm_model: make_mm_encoder)
+        # (the plugin's next_token_ids mark an intermediate chunk: _mm_plan holds an image prompt's on the grid; vLLM may
+        # cut an item across chunks -- a video longer than one step -- since each chunk stages the item's rows inside
+        # it, the rest from the feature cache: supports_chunked_multimodal_input)
+        model_capabilities = {
+            **GLM53StackForCausalLM.model_capabilities,
+            "prefill_next_token_ids": True,
+            "supports_chunked_multimodal_input": True,
+        }
 
         def __init__(self, *a, **kw):
             super().__init__(*a, **kw)
             # image features by content (``mm_content_key``: the processed pixels + grid): one encoder call per
             # distinct image for every chunk of its request and every request showing it; vLLM's item identifier is
             # an alias of the key (a request's later chunks skip the hash); least recently used out past
-            # GLM53_STACK_MM_CACHE_MB of feature rows (default 256 MB: ~32 images of 972 rows), the newest kept
+            # GLM53_STACK_MM_CACHE_MB of feature rows (default 1024 MB: 4 videos of the processor's 30,000-row limit, or
+            # ~130 images of 972 rows; 8 KiB per row), the newest kept
             self._feat_cache: collections.OrderedDict = collections.OrderedDict()  # content key -> [n, 4096] bf16
             self._feat_alias: collections.OrderedDict = collections.OrderedDict()  # identifier -> content key
             self._feat_bytes = 0
-            mb = float(os.environ.get(MM_CACHE_ENV, "256"))
+            mb = float(os.environ.get(MM_CACHE_ENV, "1024"))
             if mb < 0:
-                raise ValueError(f"{MM_CACHE_ENV}={mb}: the image feature cache bound must be >= 0 MB")
+                raise ValueError(f"{MM_CACHE_ENV}={mb}: the feature cache bound must be >= 0 MB")
             self._feat_bytes_cap = int(mb * 2**20)
             self._mm_failed: set = set()  # generator slots of image requests that failed (their chunks run as text)
+            # generator slot -> the end vLLM gave its held chunk (the next chunk's start): _mm_plan resumes there only
+            self._held: dict = {}
+            # the current call's NEW image requests at an off-grid start (their first chunk after a hit waited whole):
+            # plugin slot -> (that start, the start their longest snapshot gives) (_hit_rows: held by the call;
+            # _mm_plan resumes there)
+            self._resume_at: dict = {}
+            # the current _mm_plan's batched encode (_mm_prefetch): content key -> features not yet asked for, and
+            # identifier -> content key of the call's items (cleared when _mm_plan returns)
+            self._batch: dict = {}
+            self._call_keys: dict = {}
             self.mm_stats = dict(items_encoded=0, cache_hits=0, content_hits=0, evicted=0, rows_staged=0, restarts=0,
-                                 failed=0, encode_s=0.0)  # fmt: skip
+                                 held=0, idle=0, resumes=0, failed=0, encode_s=0.0)  # fmt: skip
 
         def allocate_kv_cache(self, shape, dtype, num_layers: int):
-            self._mm_failed = set()
+            self._mm_failed, self._held, self._resume_at = set(), {}, {}
             return super().allocate_kv_cache(shape, dtype, num_layers)
 
         def release_request(self, slot: int) -> None:
@@ -3519,6 +4015,8 @@ def declare_multimodal_class(api=None):
             super().release_request(slot)  # (raises before any change while a step is held)
             if g is not None:
                 self._mm_failed.discard(g)
+                self._held.pop(g, None)
+                self._dead_g.discard(g)
 
         @classmethod
         def initialize_vllm_model(cls, hf_config, mesh_device, max_batch_size: int, max_seq_len: int, *a, **kw):
@@ -3538,102 +4036,383 @@ def declare_multimodal_class(api=None):
             )
             return model
 
-        def _mm_plan(self, tokens: torch.Tensor, starts: list, ends: list, slots: list, kwargs: dict) -> dict:
+        def warmup_model_prefill(self, kv_cache=None, enable_trace: bool = True, *a, **kw):
+            """+ the extra rows' check (``_mm_check_rows``) and the image encoder's trace capture after the backend's
+            (``DeviceVisionEncoder.capture``)"""
+            out = super().warmup_model_prefill(kv_cache, enable_trace, *a, **kw)
+            self._mm_check_rows()
+            self._mm_capture(enable_trace)
+            return out
+
+        def warmup_model_decode(self, kv_cache=None, enable_trace: bool = True, *a, **kw):
+            """+ the extra rows' check (``_mm_check_rows``) and the image encoder's trace capture after the backend's
+            (``DeviceVisionEncoder.capture``)"""
+            out = super().warmup_model_decode(kv_cache, enable_trace, *a, **kw)
+            self._mm_check_rows()
+            self._mm_capture(enable_trace)
+            return out
+
+        def release_persistent_capture(self) -> None:
+            """+ the image encoder's tower traces (before the text ones, which are released even when that fails)"""
+            try:
+                if isinstance(self.mm_encoder, DeviceVisionEncoder):
+                    self.mm_encoder.release_traces()
+            finally:
+                super().release_persistent_capture()
+
+        def _mm_check_rows(self) -> None:
+            """after the warm-up's preparation, before any request: one extra embedding row per prefill chunk token at
+            least (GLM53_STACK_MM_ROWS; the default build has exactly that). The chunk is final only here: the backend's
+            prefill_chunk_tokens is PREFILL_CHUNK until the preparation attaches the TP prefill's buckets (8,192 on the 1M
+            profile). With fewer rows, a chunk of image or video rows would fail its stage inside an engine step."""
+            rows = int(getattr(self.gen.backend, "mm_extra_rows", 0) or 0)
+            chunk = int(getattr(self.gen.backend, "prefill_chunk_tokens", 0) or 0)
+            if rows < chunk:
+                raise RuntimeError(
+                    f"{type(self).__name__}: {rows} extra embedding rows < the {chunk}-token prefill chunk "
+                    "(GLM53_STACK_MM_ROWS: at least one row per chunk token)"
+                )
+
+        def _mm_capture(self, enable_trace: bool) -> None:
+            if enable_trace and isinstance(self.mm_encoder, DeviceVisionEncoder):
+                self.mm_encoder.capture()
+
+        def _mask_dead_rows(self, start_pos, slot_remap):
+            """the decode rows of requests whose failed image chunk was dropped (``_dead_g``) -> -1, idle rows: vLLM
+            still decodes such a request when it ignores the stop token (ignore_eos, min_tokens), but its slot never ran
+            that chunk (a new request's is not even live). Its tokens are garbage for a request that failed; every other
+            row decodes, and any other inconsistent row still raises in the generator. Pure: the row's generator slot
+            comes from the gathered alias (``_permuted``), so a deferred step's second pass gives the same rows."""
+            if not self._dead_g or start_pos is None or self.kv_cache is None:
+                return start_pos
+            alias = self._permuted(slot_remap)
+            pos = torch.as_tensor(start_pos)
+            flat = pos.reshape(-1)
+            b = self.gen._binding(self.kv_cache)
+            dead = []
+            for i in range(min(int(flat.numel()), self.max_num_seqs)):
+                p, g = int(flat[i]), alias[i]
+                if p >= 0 and g in self._dead_g and (not b.slots[g].active or p != int(b.slots[g].seq_len)):
+                    dead.append(i)
+            if not dead:
+                return start_pos
+            self.mm_stats["dead_rows"] = self.mm_stats.get("dead_rows", 0) + len(dead)
+            logger.warning(f"GLM53 stack MM: decode rows {dead}: failed image requests whose chunk did not run, idle "
+                           "(their tokens are not the model's)")  # fmt: skip
+            out = flat.clone()
+            out[dead] = -1
+            return out.reshape(pos.shape)
+
+        def _hit_rows(self, tokens, start_pos, empty_slots, kv_cache, kwargs=None) -> dict:
+            """+ a NEW image request at an off-grid start (its first chunk after a hit waited whole: _mm_plan) is
+            reported at its longest snapshot below that start (``StackPrefixCache.resume_point``), so the call holds
+            that entry until it attaches; ``_mm_plan`` resumes the row there (``_resume_at``)"""
+            rows = super()._hit_rows(tokens, start_pos, empty_slots, kv_cache, kwargs)
+            align = int(getattr(self.gen.backend, "continuation_align", 1) or 1)
+            self._resume_at = {}
+            for p, (st, ids, items) in list(rows.items()):
+                if st % align and items:
+                    at = self.prefix.resume_point(ids, st, items)
+                    if at > 0:
+                        self._resume_at[p] = (st, at)
+                        rows[p] = (at, ids, items)
+            return rows
+
+        def _mm_plan(self, tokens: torch.Tensor, starts: list, ends: list, slots: list, kwargs: dict,
+                     next_ids=None, host: bool = True) -> dict:  # fmt: skip
             """The multimodal side of one prefill call (``tokens [B, T]`` = every row's history from 0, row i's chunk
-            [starts[i], ends[i])): {"starts": the generator's chunk starts, "rows": {row: (positions [m] absolute,
-            rows [m, 4096] bf16)}, "failed": rows whose request failed, "vision": rows holding vision tokens (+ the
-            failed ones): the prefix cache neither attaches nor snapshots them}.
-            - An off-grid continuation (start not a multiple of the backend's continuation_align, 128 with the TP
-              prefill: the plugin leaves an image prompt's chunk ends where vLLM put them -- before an image item, at
-              the budget) cannot resume the slot's state: the row re-runs [0, end) from position 0 in its own slot (the
-              history is in ``tokens``; the earlier images come from the feature cache), wherever the cut lies, an
-              image item included.
-            - GLM53_STACK_PREFIX: a NEW image request admitted at start > 0 (a prefix hit; never confirmed, as
-              ``confirm`` refuses mm items) re-runs [0, end) from 0 too, so every image row before the start is staged.
+            [starts[i], ends[i])): {"starts" / "ends": the generator's chunk starts / ends, "held": {row: the next
+            token} of the rows whose end was moved, "idle": rows that run nothing this call (_prefill_idle), "rows":
+            {row: (positions [m] absolute, rows [m, 4096] bf16)}, "failed": rows whose request failed, "vision": the
+            image requests' rows (``_image_rows``, + the failed ones), "keys": {row: its image items as the prefix keys
+            carry them (``_mm_keys``)} of the vision rows that can be keyed and did not fail -- the prefix cache
+            attaches and snapshots those under ``mm_key`` keys and neither attaches nor snapshots the other vision
+            rows}. The plugin leaves an image prompt's chunk ends where vLLM put them (at the token budget: 8,256 on the
+            1M profile, also inside an item: supports_chunked_multimodal_input), and the slot's state resumes only at a
+            multiple of the backend's
+            continuation_align (128 with the TP prefill: its SDPA q tile and, with sparse_dsa, the pooled-key page):
+            - An image request's intermediate chunk (``next_ids[i]`` >= 0: the plugin's prefill_next_token_ids, which
+              this class declares) runs to its last position on the backend's chunk grid (prefill_chunk_tokens, the TP
+              prefill's largest bucket: 8,192 on the 1M profile, as the plugin's alignment gives a text prompt) when
+              that lies past its start, else to its last continuation_align position, never past the backend's
+              prefill_resume_max: the tail is held (vLLM counts it computed; nothing reads it before this request's next
+              chunk) and runs at the head of the next chunk, which resumes at the slot's length (``_held``: only a
+              chunk starting at the held one's end resumes). A host-sampled call's chunk with no such position past its
+              start (a short chunk after a resume, or a new request's first chunk after its hit) is held whole: the row
+              is idle this call. A new request's next chunk then starts off the grid: it resumes at its longest
+              snapshot below that start (``_hit_rows`` -> ``StackPrefixCache.resume_point``: found by its tokens and
+              image items, whatever plugin slot it is in), where the prefix cache attaches it.
+            - Another off-grid continuation cannot resume the slot's state: the row re-runs [0, end) from position 0 in
+              its own slot (the history is in ``tokens``; the earlier images come from the feature cache), wherever the
+              cut lies, an image item included -- e.g. a short first chunk below the grid (a few tokens again).
+            - GLM53_STACK_PREFIX: a NEW image request admitted at start > 0 (a hit ``confirm`` found under its
+              ``mm_key`` keys) keeps its start: the prefix cache attaches the snapshot, and only the image rows from the
+              start on are staged (vLLM strips the pixels of an item inside the cached prefix). A hit that cannot attach
+              runs from 0 and is staged again from 0 (``_mm_restage``). One without item keys re-runs [0, end) from 0.
             - Image rows: every image item whose prompt rows (``feature_rows`` on the row's prefix) meet the chunk is
-              encoded once per item (``_mm_features``: cached) and its rows inside the chunk staged (M1).
-            - A row whose image input fails (an encoder error, a video, no encoder, no extra rows, inconsistent items)
+              encoded once per item (``_mm_features``: cached) and its rows inside the chunk staged (M1), plus the row
+              at the chunk's end when it is an image row (the MTP fill's last row reads it: Glm53Generator._mm_stage).
+            - A row whose image input fails (an encoder error, no encoder, no extra rows, inconsistent items)
               fails ITS request, not the engine: the chunk runs as text (its slot stays consistent) and the head
               returns a stop token (``_mm_failed_rows``); its later chunks do the same until the request is released."""
-            from models.demos.glm53_flash.tt.mm_inputs import (
-                IMAGE_TOKEN_ID,
-                feature_rows,
-                items_in_range,
-                mm_items,
-                mm_present,
-            )
+            from models.demos.glm53_flash.tt.mm_inputs import feature_rows, items_in_range, mm_items
 
             align = int(getattr(self.gen.backend, "continuation_align", 1) or 1)
-            present = mm_present(kwargs)  # (a text batch on this class arrives with pixel_values=[None] * B)
-            live = set(self.gen.live_slots(self.kv_cache)) if self.prefix is not None else None
-            gen_starts, out, failed, vision = list(starts), {}, set(), set()
+            grid = int(getattr(self.gen.backend, "prefill_chunk_tokens", 0) or 0)  # (the largest prefill bucket)
+            rfn = getattr(self.gen.backend, "prefill_resume_max", None)
+            rmax = rfn() if callable(rfn) else None  # (F27: the last start a prefill chunk can take)
+            rcap = int(rmax) // align * align if isinstance(rmax, int) else None
+            alive = set(self.gen.live_slots(self.kv_cache))
+            live = alive if self.prefix is not None else None
+            b = self.gen._binding(self.kv_cache)
+            vision = self._image_rows(tokens, ends, kwargs)  # (a text batch arrives with pixel_values=[None] * B)
+            keys = {i: self._mm_keys(kwargs, i) or None for i in vision}  # (an image row without items: no keys)
+            gen_starts, gen_ends, held, idle, hold_ends = list(starts), list(ends), {}, set(), {}
+            out, failed, todo = {}, set(), []  # todo: (row, start, end, next token) of the image rows to stage
             for i in range(int(tokens.shape[0])):
                 s, e = starts[i], ends[i]
-                if bool((tokens[i, :e] == IMAGE_TOKEN_ID).any()):  # (video frames use the same id)
-                    vision.add(i)
-                if s > 0 and s % align:
+                g = self._alias[slots[i]]
+                was = self._held.pop(g, None) if g in alive else None
+                hit = self._resume_at.get(slots[i]) if g not in alive and keys.get(i) is not None else None
+                if s > 0 and was == s:
+                    gen_starts[i] = int(b.slots[g].seq_len)  # the held tail runs first
+                    self.mm_stats["resumes"] += 1
+                elif s > 0 and hit is not None and hit[0] == s:  # a new request off the grid (its first chunk waited)
+                    gen_starts[i] = int(hit[1])  # from its longest snapshot (the prefix cache attaches there)
+                    self.mm_stats["resumes"] += 1
+                elif s > 0 and s % align:
                     gen_starts[i] = 0
                     self.mm_stats["restarts"] += 1
                     logger.info(
                         f"GLM53 stack MM: plugin slot {slots[i]}: chunk [{s}, {e}) starts off the {align}-token grid: "
                         "re-run from 0"
                     )
-                elif s > 0 and i in vision and live is not None and self._alias[slots[i]] not in live:
+                elif s > 0 and i in vision and live is not None and g not in live and keys[i] is None:
                     gen_starts[i] = 0
                     self.mm_stats["restarts"] += 1
                     logger.info(
-                        f"GLM53 stack MM: plugin slot {slots[i]}: a new image request admitted with [0, {s}) cached: "
-                        "prefilled from 0 (image requests take no prefix hit)"
+                        f"GLM53 stack MM: plugin slot {slots[i]}: a new image request admitted with [0, {s}) cached "
+                        "and no item keys: prefilled from 0"
                     )
-                if s > 0 and self._alias[slots[i]] in self._mm_failed:
+                if i in vision and next_ids is not None and int(next_ids[i]) >= 0:  # an intermediate chunk
+                    cut = e - e % grid if grid > align and e - e % grid > gen_starts[i] else e - e % align
+                    cut = cut if rcap is None else min(cut, rcap)
+                    if gen_starts[i] < cut < e:
+                        gen_ends[i], held[i], e = cut, int(tokens[i, cut]), cut  # the tail [cut, end) runs next
+                        hold_ends[i] = ends[i]  # (recorded after _admit: a new request's generator slot)
+                        self.mm_stats["held"] += 1
+                    elif cut < e and gen_starts[i] > 0 and host:  # nothing on the grid past the start: wait whole
+                        idle.add(i)
+                        if g in alive:  # a continuation: _admit keeps its generator slot (a new request at a hit,
+                            self._held[g] = ends[i]  # not admitted yet, is found again by resume_point)
+                        self.mm_stats["idle"] += 1
+                        continue
+                if s > 0 and g in self._mm_failed:
                     failed.add(i)
                     continue
-                if not present:
+                if i not in vision:
                     continue
-                try:
-                    rows_i = self._mm_row(tokens, i, gen_starts[i], e, kwargs, (feature_rows, items_in_range, mm_items))
-                except Exception as exc:  # noqa: BLE001  (this request fails; the engine and the other rows go on)
-                    failed.add(i)
-                    self.mm_stats["failed"] += 1
-                    logger.error(
-                        f"GLM53 stack MM: plugin slot {slots[i]}, chunk [{s}, {e}): image input failed "
-                        f"({type(exc).__name__}: {exc}); the request ends with a stop token"
-                    )
-                    continue
-                if rows_i is not None:
-                    out[i] = rows_i
-                    self.mm_stats["rows_staged"] += int(rows_i[0].numel())
-            return dict(starts=gen_starts, rows=out, failed=failed, vision=vision | failed)
+                todo.append((i, gen_starts[i], e, held.get(i, None if next_ids is None else int(next_ids[i]))))
+            fns = (feature_rows, items_in_range, mm_items)
+            try:
+                self._mm_prefetch(tokens, todo, kwargs, fns)
+                for i, s_i, e, nxt in todo:
+                    try:
+                        rows_i = self._mm_row(tokens, i, s_i, e, kwargs, fns, nxt=nxt)
+                    except Exception as exc:  # noqa: BLE001  (this request fails; the engine and the other rows go on)
+                        failed.add(i)
+                        self.mm_stats["failed"] += 1
+                        logger.error(
+                            f"GLM53 stack MM: plugin slot {slots[i]}, chunk [{starts[i]}, {e}): image input failed "
+                            f"({type(exc).__name__}: {exc}); the request ends with a stop token"
+                        )
+                        continue
+                    if rows_i is not None:
+                        out[i] = rows_i
+                        self.mm_stats["rows_staged"] += int(rows_i[0].numel())
+            finally:
+                self._batch, self._call_keys = {}, {}
+            return dict(starts=gen_starts, ends=gen_ends, held=held, hold_ends=hold_ends, idle=idle, rows=out,
+                        failed=failed, vision=vision | failed,
+                        keys={i: k for i, k in keys.items() if k is not None and i not in failed},
+                        fkeys={i: k for i, k in keys.items() if k is not None and i in failed})  # fmt: skip
 
-        def _mm_row(self, tokens, i: int, start: int, end: int, kwargs: dict, fns) -> tuple | None:
-            """row i's (positions, rows) inside [start, end), or None (no image row there)"""
+        def _mm_restage(self, plan: dict, extra: dict, i: int, tokens, start: int, end: int, kwargs: dict,
+                        nxt=None) -> None:  # fmt: skip
+            """row i's image rows again from ``start``: a new image request's hit could not attach (the prefix cache
+            runs it from 0), so the image rows before the hit are staged too -- an item inside the cached prefix (no
+            pixels) from the feature cache. A row that cannot be staged fails its request (the chunk runs as text): its
+            reserved snapshot is dropped, as its state will not be the one its key names."""
+            from models.demos.glm53_flash.tt.mm_inputs import IMAGE_TOKEN_ID, feature_rows, items_in_range, mm_items
+
+            rows = extra.setdefault("mm_rows", {})
+            rows.pop(i, None)
+            self.mm_stats["restarts"] += 1
+            try:
+                r = self._mm_row(tokens, i, start, end, kwargs, (feature_rows, items_in_range, mm_items), nxt=nxt)
+                if r is None and bool((tokens[i, int(start) : int(end)] == IMAGE_TOKEN_ID).any()):
+                    raise ValueError(f"no image input for the image rows of [{start}, {end})")
+            except Exception as exc:  # noqa: BLE001  (this request fails; the engine and the other rows go on)
+                plan["failed"].add(i)
+                plan["keys"].pop(i, None)
+                self.prefix.cancel(extra, i)
+                self.mm_stats["failed"] += 1
+                logger.error(
+                    f"GLM53 stack MM: row {i}: a hit that could not attach runs from {start}, and its image input "
+                    f"failed ({type(exc).__name__}: {exc}); the request ends with a stop token"
+                )
+                return
+            if r is not None:
+                rows[i] = r
+            if not rows:
+                extra.pop("mm_rows")
+
+        def _mm_row(self, tokens, i: int, start: int, end: int, kwargs: dict, fns, nxt=None) -> tuple | None:
+            """row i's (positions, rows) inside [start, end], or None (no image row there): the row at ``end`` (the
+            next chunk's first position: in the history, or ``nxt``, the plugin's next token) for the MTP fill's last
+            row. An item that arrived without pixels (inside the request's cached prefix: ``mm_stripped``) and that
+            this range still needs -- the request's hit could not attach -- takes its rows from the feature cache
+            (vLLM's identifier) or fails the request."""
             feature_rows, items_in_range, mm_items = fns
+            from models.demos.glm53_flash.tt.mm_inputs import IMAGE_TOKEN_ID, mm_stripped
+
             items = mm_items(kwargs, i)
-            if not items:
+            pos, vals = [], []
+            for off, length, ident in mm_stripped(kwargs, i):
+                if off >= int(end) + 1 or off + length <= int(start):
+                    key = self._feat_alias.get(str(ident)) if ident else None
+                    if key in self._feat_cache:  # (not needed now; a restart of this request would need it)
+                        self._feat_alias.move_to_end(str(ident))
+                        self._feat_cache.move_to_end(key)
+                    continue
+                r = torch.nonzero(tokens[i, off : off + length] == IMAGE_TOKEN_ID).reshape(-1) + off
+                key = self._feat_alias.get(str(ident)) if ident else None
+                feats = self._feat_cache.get(key) if key is not None else None
+                if feats is not None:
+                    self._feat_alias.move_to_end(str(ident))
+                    self._feat_cache.move_to_end(key)
+                if feats is None or int(feats.shape[0]) != int(r.numel()):
+                    raise ValueError(
+                        f"the item at [{off}, {off + length}) arrived without pixels (inside the cached prefix) "
+                        f"and its features are not cached: the chunk [{start}, {end}) cannot stage it"
+                    )
+                sel = (r >= int(start)) & (r <= int(end))
+                pos.append(r[sel])
+                vals.append(feats[sel])
+                self.mm_stats["cache_hits"] += 1
+            if not items and not pos:
                 return None
-            kinds = sorted({it.kind for it in items} - {"image"})
-            if kinds:
-                raise NotImplementedError(f"{kinds} items: the stack adapter serves images only")
             if int(getattr(self.gen.backend, "mm_extra_rows", 0) or 0) <= 0:
                 raise NotImplementedError(f"image input needs the stack's extra embedding rows ({MM_ENV}=1)")
-            rows = feature_rows(tokens[i, :end], items)
-            need = items_in_range(rows, start, end)
-            if not need:
+            hist = self._mm_hist(tokens, i, end, nxt)
+            hi = int(hist.numel())
+            rows = feature_rows(hist, items) if items else []
+            need = items_in_range(rows, start, hi)
+            if not need and not pos:
                 return None
-            if self.mm_encoder is None:
+            if need and self.mm_encoder is None:
                 raise NotImplementedError(f"an image prompt without an image encoder ({MM_ENCODER_ENV}=none)")
-            ids = list((kwargs.get("mm_identifiers") or [None] * (i + 1))[i] or [])
-            pos, vals = [], []
             for k in need:
-                feats = self._mm_features(items[k], ids[k] if k < len(ids) else None)
+                feats = self._mm_features(items[k], items[k].identifier)
                 r = rows[k]
                 f = feats[: int(r.numel())]  # an item the prefix cuts: its rows so far
-                sel = (r >= start) & (r < end)
+                sel = (r >= start) & (r < hi)
                 pos.append(r[sel])
                 vals.append(f[sel])
             p_, v_ = torch.cat(pos).to(torch.int64), torch.cat(vals).to(torch.bfloat16)
             order = torch.argsort(p_)
             return p_[order], v_[order]
+
+        def _mm_hist(self, tokens, i: int, end: int, nxt):
+            """row i's history up to the row at ``end``: the plugin's next token ``nxt`` when it gives one (-1: a final
+            chunk, no row at ``end``), else the call's own tokens. Past a row's chunk end the call's tokens are the
+            plugin's token table (the next prompt token, or stale data after a final chunk) or padding, so the plugin's
+            next token decides"""
+            if nxt is None:
+                return tokens[i, : int(end) + 1]
+            hist = tokens[i, : int(end)]
+            if int(nxt) >= 0:
+                hist = torch.cat([hist, torch.tensor([int(nxt)], dtype=hist.dtype, device=hist.device)])
+            return hist
+
+        def _mm_prefetch(self, tokens, todo: list, kwargs: dict, fns) -> None:
+            """The image items that ``_mm_row`` would encode for this call's rows (``todo``), in ONE encoder call (the
+            traced device tower runs one image per chip in a replay). The features wait in ``_batch`` (by content key)
+            until each row's own pass asks ``_mm_features`` for them, which caches them as a single call would: the
+            feature cache's order, evictions, aliases and counts stay the per-row pass's. Distinct items not in the
+            cache only; ``_call_keys`` keeps each identifier's content key for the call (one hash per item). A row whose
+            items cannot be listed, or a batch the encoder refuses, is left to the row's own pass, which encodes alone
+            and fails only its own request. ``_mm_plan`` clears both maps when it returns."""
+            feature_rows, items_in_range, mm_items = fns
+            self._batch, self._call_keys = {}, {}
+            if self.mm_encoder is None:
+                return
+            cand = []  # (item, alias) not found by its identifier
+            for i, start, end, nxt in todo:
+                try:
+                    items = mm_items(kwargs, i)
+                    if not items:
+                        continue
+                    hist = self._mm_hist(tokens, i, end, nxt)
+                    need = items_in_range(feature_rows(hist, items), start, int(hist.numel()))
+                except Exception:  # noqa: BLE001  (the row's own pass reports it)
+                    continue
+                for k in need:
+                    it = items[k]
+                    alias = str(it.identifier) if it.identifier else None
+                    hit = self._feat_cache.get(self._feat_alias.get(alias)) if alias is not None else None
+                    if hit is None or int(hit.shape[0]) != it.n_tokens:
+                        cand.append((it, alias))
+            if len(cand) < 2:  # one item: the row's own pass makes the same single call (and the only hash)
+                return
+            batch, keys, mixed = [], [], set()
+            for it, alias in cand:
+                key = mm_content_key(it)
+                if alias is not None:
+                    if self._call_keys.setdefault(alias, key) != key:
+                        mixed.add(alias)  # (one identifier, two contents: each row hashes its own item)
+                if key not in self._feat_cache and key not in keys:
+                    batch.append(it)
+                    keys.append(key)
+            for alias in mixed:
+                self._call_keys.pop(alias)
+            if len(batch) < 2:
+                return
+            t0 = time.perf_counter()
+            try:
+                feats = self.mm_encoder(batch)
+                if len(feats) != len(batch):
+                    raise ValueError(f"{len(feats)} feature tensors for {len(batch)} items")
+                out = {}
+                for it, key, f in zip(batch, keys, feats):
+                    f = torch.as_tensor(f).to(torch.bfloat16)
+                    if f.dim() == 2 and int(f.shape[0]) == it.n_tokens:  # (else the row's pass encodes it again)
+                        out[key] = f
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"GLM53 stack MM: one encoder call for {len(batch)} image items failed "
+                               f"({type(exc).__name__}: {exc}); each row encodes its own")  # fmt: skip
+                return
+            dt = time.perf_counter() - t0
+            self._batch = out
+            self.mm_stats["encode_s"] += dt
+            self.mm_stats["batched_calls"] = self.mm_stats.get("batched_calls", 0) + 1
+            logger.info(
+                f"GLM53 stack MM: {len(batch)} image items (grids {[it.grid_thw.reshape(-1).tolist() for it in batch]}) "
+                f"encoded in ONE call, {dt * 1e3:.0f} ms ({self._enc_desc()})"
+            )
+
+        def _enc_desc(self) -> str:
+            """the encoder for the log lines; a device encoder's replay / eager call counts also go to mm_stats"""
+            enc = self.mm_encoder
+            if isinstance(enc, DeviceVisionEncoder):
+                self.mm_stats["encoder_replay_calls"], self.mm_stats["encoder_eager_calls"] = (
+                    enc.replay_calls,
+                    enc.eager_calls,
+                )
+                run = f"; last replay host / upload / replay / read ms {enc.last_run_ms}" if enc.last_run_ms else ""
+                return (f"DeviceVisionEncoder, {enc.replay_calls} replay / {enc.eager_calls} eager calls; settle / guard / "
+                        f"tower / sync / gc ms {enc.last_ms}{run}")  # fmt: skip
+            return type(enc).__name__
 
         def _mm_features(self, item, identifier) -> torch.Tensor:
             """one image item's [n_tokens, 4096] bf16 rows: from the feature cache, else ONE encoder call. The cache
@@ -3647,7 +4426,7 @@ def declare_multimodal_class(api=None):
                 self._feat_cache.move_to_end(key)
                 self.mm_stats["cache_hits"] += 1
                 return hit
-            key = mm_content_key(item)
+            key = (self._call_keys.get(alias) if alias is not None else None) or mm_content_key(item)
             if alias is not None:
                 self._feat_alias[alias] = key
                 self._feat_alias.move_to_end(alias)
@@ -3660,22 +4439,27 @@ def declare_multimodal_class(api=None):
                 self.mm_stats["cache_hits"] += 1
                 self.mm_stats["content_hits"] += 1
                 logger.info(
-                    f"GLM53 stack MM: image item grid {grid} -> {item.n_tokens} rows from the feature cache (the pixels "
+                    f"GLM53 stack MM: {item.kind} item grid {grid} -> {item.n_tokens} rows from the feature cache (the pixels "
                     f"of an earlier item, {key[:12]})"
                 )
                 return hit
-            t0 = time.perf_counter()
-            (feats,) = self.mm_encoder([item])
-            dt = time.perf_counter() - t0
-            feats = torch.as_tensor(feats).to(torch.bfloat16)
-            if feats.dim() != 2 or int(feats.shape[0]) != item.n_tokens:
-                raise ValueError(f"{tuple(feats.shape)} features for an item of {item.n_tokens} tokens")
+            feats = self._batch.pop(key, None)
+            if feats is not None:  # encoded by this call's batch (_mm_prefetch: its time is counted there)
+                logger.info(f"GLM53 stack MM: {item.kind} item grid {grid} -> {item.n_tokens} rows from this call's batched "
+                            f"encoder call ({key[:12]})")  # fmt: skip
+            else:
+                t0 = time.perf_counter()
+                (feats,) = self.mm_encoder([item])
+                dt = time.perf_counter() - t0
+                feats = torch.as_tensor(feats).to(torch.bfloat16)
+                if feats.dim() != 2 or int(feats.shape[0]) != item.n_tokens:
+                    raise ValueError(f"{tuple(feats.shape)} features for an item of {item.n_tokens} tokens")
+                self.mm_stats["encode_s"] += dt
+                logger.info(
+                    f"GLM53 stack MM: {item.kind} item grid {grid} -> {item.n_tokens} rows encoded in {dt * 1e3:.0f} ms "
+                    f"({self._enc_desc()}, {key[:12]})"
+                )
             self.mm_stats["items_encoded"] += 1
-            self.mm_stats["encode_s"] += dt
-            logger.info(
-                f"GLM53 stack MM: image item grid {grid} -> {item.n_tokens} rows encoded in {dt * 1e3:.0f} ms "
-                f"({type(self.mm_encoder).__name__}, {key[:12]})"
-            )
             self._feat_put(key, feats)
             return feats
 
@@ -3711,11 +4495,13 @@ def declare_multimodal_class(api=None):
 
         @classmethod
         def get_placeholder_str(cls, modality: str, i: int) -> str | None:
-            """The chat template's image marker (upstream ``Glm4vForConditionalGeneration``): the processor expands
-            ``<|image|>`` to the image tokens"""
+            """The chat template's image / video marker (upstream ``Glm4vForConditionalGeneration``): the processor
+            expands ``<|image|>`` to the image tokens, ``<|video|>`` to the frame groups with their timestamps"""
             if modality.startswith("image"):
                 return "<|begin_of_image|><|image|><|end_of_image|>"
-            raise ValueError("Only image modality is supported")
+            if modality.startswith("video"):
+                return "<|begin_of_video|><|video|><|end_of_video|>"
+            raise ValueError("Only image or video modality is supported")
 
         # vLLM nn.Module multimodal protocol shims (the TT runner hands the raw items to prefill_forward instead)
         def embed_multimodal(self, **kwargs):  # pragma: no cover - protocol shim

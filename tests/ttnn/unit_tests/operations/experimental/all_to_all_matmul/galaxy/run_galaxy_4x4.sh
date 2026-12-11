@@ -30,7 +30,7 @@ case "$HALF" in top) RANK=0 ;; bottom) RANK=1 ;; *) echo "--half must be top or 
 
 HERE=tests/ttnn/unit_tests/operations/experimental/all_to_all_matmul/galaxy
 TOPO=models/demos/common/prefill/runners/topology_configuration
-BINDING="$TOPO/pipeline_prefill_request_intragalaxy_2rank_4x4_sp1.$(hostname).yaml"
+BINDING="$TOPO/pipeline_prefill_request_intragalaxy_2rank_4x4.$(hostname).yaml"
 [[ -f "$BINDING" ]] || python3 models/demos/deepseek_v3_d_p/utils/gen_pipeline_binding.py --layout 4x4
 HALF_CHIPS=$(sed -nE "s/.*\{rank: $RANK, .*TT_VISIBLE_DEVICES: \"([0-9,]+)\".*/\1/p" "$BINDING")
 [[ -n "$HALF_CHIPS" ]] || { echo "no TT_VISIBLE_DEVICES for rank $RANK in $BINDING; regenerate it" >&2; exit 1; }

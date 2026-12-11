@@ -561,7 +561,7 @@ def _count_moe_picks(monkeypatch):
         block = self._block(int(x.shape[-2]) * sp, forward_chunks if forward_chunks is not None else len(chunks))
         assert block.splits == 1, f"layer {self.layer_idx}: the MoE block ran as {block.splits} splits"
         epc = self.dims.num_experts // chips
-        # Device i holds the block's chip order[i] (transposed on the 4x4 stage, SP on axis 1), experts
+        # Device i holds the block's chip order[i] (the identity with SP on axis 0), experts
         # [order[i] * epc, (order[i] + 1) * epc).
         order = to_mesh_order(list(range(chips)), self.mesh.shape, self.options.sp_axis)
         total = 0

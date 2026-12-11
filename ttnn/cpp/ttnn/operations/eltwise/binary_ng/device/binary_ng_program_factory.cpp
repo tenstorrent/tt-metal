@@ -480,13 +480,23 @@ ComputeActivations get_compute_activations(
     DataType c_dtype) {
     const auto op_type = operation_attributes.binary_op_type;
     const bool int8_sub = CMAKE_UNIQUE_NAMESPACE::is_int8_sub(op_type, a_dtype);
+    const bool is_integer_division =
+        (op_type == BinaryOpType::DIV && a_dtype == DataType::INT32 && b_dtype == DataType::INT32);
+    // The post activations read DST as the binary LLK leaves it: int8 sub works in an int32 lane, and int32
+    // division writes fp32.
+    std::optional<DataType> post_dtype = operation_attributes.input_dtype;
+    if (int8_sub) {
+        post_dtype = DataType::INT32;
+    } else if (is_integer_division) {
+        post_dtype = DataType::FLOAT32;
+    }
     ComputeActivations activations{
         .lhs = operation_attributes.lhs_activations,
         .rhs = operation_attributes.rhs_activations,
         .post = operation_attributes.post_activations,
         // TODO: For mixed dtypes we need to set this value to the appropriate dtype depending on which LLK is meant
         // to be used.
-        .post_dtype = int8_sub ? std::optional<DataType>{DataType::INT32} : operation_attributes.input_dtype,
+        .post_dtype = post_dtype,
     };
     auto& lhs_activations = activations.lhs;
     auto& rhs_activations = activations.rhs;
@@ -561,9 +571,6 @@ ComputeActivations get_compute_activations(
         }
         post_activations.emplace_back(unary::UnaryOpType::BITWISE_AND, std::uint32_t{0xFF});
     }
-
-    bool is_integer_division =
-        (op_type == BinaryOpType::DIV && a_dtype == DataType::INT32 && b_dtype == DataType::INT32);
 
     // A caller's post activations may already cast (e.g. TYPECAST(FLOAT32, UINT8)): cast from the dtype the
     // chain leaves, and not at all when that is already the output dtype.

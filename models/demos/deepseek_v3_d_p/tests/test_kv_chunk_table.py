@@ -99,11 +99,11 @@ def test_kimi_k3_kda_config_names_match_decode(tmp_path, monkeypatch):
 _K31_MLA_ROWS = [2, 6]
 _K31_KDA_ROWS = [0, 1, 3, 4, 5]
 # The stage layouts K3.1 runs: one 8x4 stage per galaxy (SP on axis 0, 5120-token chunks, TP-replicated table) and
-# the manifest's 4x4 stage (SP on the axis-1 ring, 2560-token chunks, KV TP-deduped over all 16 chips, as the
+# the manifest's 4x4 stage (SP on the axis-0 line, 2560-token chunks, KV TP-deduped over all 16 chips, as the
 # runner allocates it).
 _K31_LAYOUTS = [
     pytest.param(SimpleNamespace(mesh=(8, 4), sp_axis=0, chunk=5120, tp_deduped=False), id="8x4-sp0"),
-    pytest.param(SimpleNamespace(mesh=(4, 4), sp_axis=1, chunk=2560, tp_deduped=True), id="4x4-sp1"),
+    pytest.param(SimpleNamespace(mesh=(4, 4), sp_axis=0, chunk=2560, tp_deduped=True), id="4x4"),
 ]
 
 
@@ -245,8 +245,7 @@ def test_kimi_k31_index_and_kda_share_one_table(tmp_path, monkeypatch, layout):
 def _assert_token_runs_on_their_sp_tp_chips(table, layout):
     """Each 32-token run of kvpe and index sits on the chips of its SP index s, the run's 1/sp of the chunk, at
     mesh coordinate s on the SP axis: all tp chips of that SP row when TP-replicated, and when TP-deduped only TP
-    index t, the run's 1/(sp*tp) of the chunk. On the 4x4 stage (SP on axis 1) that is chip (t, s); a builder
-    that read mesh rows as SP rows would put it on (s, t)."""
+    index t, the run's 1/(sp*tp) of the chunk: chip (s, t) with SP on mesh axis 0."""
     sp_axis = layout.sp_axis
     sp, tp = layout.mesh[sp_axis], layout.mesh[1 - sp_axis]
     run = 32
@@ -291,7 +290,7 @@ def test_full_mesh_gather_of_a_striped_cache_is_refused_with_sp_on_axis_1(expect
 
 @pytest.mark.parametrize(
     "mesh_shape,sp_axis,stored_heads",
-    [pytest.param((8, 4), 0, 3, id="8x4-sp0"), pytest.param((4, 4), 1, 6, id="4x4-sp1")],
+    [pytest.param((8, 4), 0, 3, id="8x4-sp0"), pytest.param((4, 4), 0, 6, id="4x4")],
 )
 def test_kimi_k3_kda_slab_must_match_the_geometry(
     tmp_path, monkeypatch, expect_error, mesh_shape, sp_axis, stored_heads

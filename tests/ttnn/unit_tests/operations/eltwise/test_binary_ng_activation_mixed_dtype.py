@@ -146,3 +146,154 @@ def test_activation_intermediate_changes_format(device, dtype, both, a_shape, b_
         )
     ).float()
     torch.testing.assert_close(actual, torch.logaddexp(reference_a, reference_b), rtol=0.03, atol=0.03)
+
+
+# MUL_UNARY_SFPU as a fused activation on INT32 and UINT32 data (#67959). On integer data the activation runs
+# mul_unary_tile_int32 / mul_unary_tile_uint32, so the product wraps mod 2^32 like the tensor-tensor multiply. Each
+# case runs at several scalars on one device: only the first may compile a program, and every result must be exact.
+# UnaryWithParam stores its scalar as a float, so the scalars are integers float32 holds exactly.
+_MASK32 = 2**32 - 1
+_INT_MUL_SCALARS = {
+    ttnn.int32: [-7, 65537, -(2**31)],
+    ttnn.uint32: [3, 2**31, 2**32 - 256],
+}
+_INT_TORCH_DTYPE = {ttnn.int32: torch.int32, ttnn.uint32: torch.uint32}
+_INT_EDGES = {
+    ttnn.int32: [0, 1, -1, 2**11, 2**22, 2**23, 2**31 - 1, -(2**31), -(2**31) + 1, 46341, -46341],
+    ttnn.uint32: [0, 1, 2**11, 2**22, 2**23, 2**31 - 1, 2**31, 2**32 - 1, 65536, 65535],
+}
+_INT_DTYPES = [pytest.param(ttnn.int32, id="int32"), pytest.param(ttnn.uint32, id="uint32")]
+
+
+def _mul32(x, y):
+    """x * y mod 2^32 for int64 tensors holding 32-bit words, split so no partial product leaves int64."""
+    x = x & _MASK32
+    y = torch.as_tensor(y, dtype=torch.int64) & _MASK32
+    low = x * (y & 0xFFFF)
+    high = ((x * (y >> 16)) & 0xFFFF) << 16
+    return (low + high) & _MASK32
+
+
+_INT_BINARY_OPS = {
+    "add": (ttnn.add, lambda x, y: x + y),
+    "multiply": (ttnn.multiply, _mul32),
+}
+
+
+def _int_input(shape, dtype, seed):
+    """Full-range values as int64 words, with the kernels' chunk boundaries and the dtype limits first."""
+    generator = torch.Generator().manual_seed(seed)
+    low, high = (-(2**31), 2**31) if dtype == ttnn.int32 else (0, 2**32)
+    values = torch.randint(low, high, shape, dtype=torch.int64, generator=generator)
+    edges = torch.tensor(_INT_EDGES[dtype], dtype=torch.int64)
+    values.view(-1)[: edges.numel()] = edges
+    return values
+
+
+def _int_to_device(device, values, dtype):
+    return ttnn.from_torch(values.to(_INT_TORCH_DTYPE[dtype]), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+
+
+def _int_words(tensor, dtype):
+    return ttnn.to_torch(tensor, dtype=_INT_TORCH_DTYPE[dtype]).to(torch.int64) & _MASK32
+
+
+def _assert_words_equal(expected, actual, msg):
+    expected = expected & _MASK32
+    assert expected.shape == actual.shape, f"{msg}: shape {actual.shape}, expected {expected.shape}"
+    mismatches = (expected != actual).nonzero()
+    if mismatches.numel():
+        first = tuple(mismatches[0].tolist())
+        raise AssertionError(
+            f"{msg}: {mismatches.shape[0]} mismatches, first at {list(first)}: "
+            f"expected {expected[first].item():#010x}, got {actual[first].item():#010x}"
+        )
+
+
+def _check_int_scalars_reuse_program(device, scalars, run, golden):
+    """run(m) and golden(m) for each scalar m: exact results, and one program for all of them."""
+    device.enable_program_cache()
+    device.clear_program_cache()
+    entries_after_first = None
+    for i, m in enumerate(scalars):
+        _assert_words_equal(golden(m), run(m), f"scalar {m}")
+        entries = device.num_program_cache_entries()
+        if i == 0:
+            entries_after_first = entries
+        else:
+            assert entries == entries_after_first, f"scalar {m} compiled a new program ({entries} entries)"
+
+
+@pytest.mark.parametrize("dtype", _INT_DTYPES)
+@pytest.mark.parametrize("op_name", _INT_BINARY_OPS.keys())
+@pytest.mark.parametrize(
+    "side,b_shape",
+    [
+        pytest.param("lhs", (1, 1, 64, 128), id="lhs-same-shape"),
+        pytest.param("rhs", (1, 1, 1, 128), id="rhs-row-broadcast"),
+        pytest.param("rhs", None, id="rhs-scalar"),
+        pytest.param("post", None, id="post-scalar"),
+    ],
+)
+def test_fused_mul_int(device, dtype, op_name, side, b_shape):
+    ttnn_op, op = _INT_BINARY_OPS[op_name]
+    a = _int_input((1, 1, 64, 128), dtype, seed=0)
+    if b_shape is None:
+        b = 123456789 if dtype == ttnn.int32 else 3000000000
+        b_tt = b
+    else:
+        b = _int_input(b_shape, dtype, seed=1)
+        b_tt = _int_to_device(device, b, dtype)
+    a_tt = _int_to_device(device, a, dtype)
+    kwarg = {"lhs": "input_tensor_a_activations", "rhs": "input_tensor_b_activations", "post": "activations"}[side]
+
+    def run(m):
+        activations = [ttnn.UnaryWithParam(ttnn.UnaryOpType.MUL_UNARY_SFPU, float(m))]
+        return _int_words(ttnn_op(a_tt, b_tt, **{kwarg: activations}), dtype)
+
+    def golden(m):
+        b_words = torch.as_tensor(b, dtype=torch.int64)
+        if side == "lhs":
+            return op(_mul32(a, m), b_words)
+        if side == "rhs":
+            return op(a, _mul32(b_words, m))
+        return _mul32(op(a, b_words), m)
+
+    _check_int_scalars_reuse_program(device, _INT_MUL_SCALARS[dtype], run, golden)
+
+
+@pytest.mark.parametrize("dtype", _INT_DTYPES)
+def test_fused_mul_int_every_side(device, dtype):
+    """Integer multiplies on all three sides, with an ADD_UNARY_SFPU before the lhs one: four runtime scalars,
+    each of which must reach its own activation on every cache hit."""
+    ttnn_op, op = _INT_BINARY_OPS["multiply"]
+    a = _int_input((1, 2, 64, 128), dtype, seed=2)
+    b = _int_input((1, 1, 1, 128), dtype, seed=3)
+    a_tt, b_tt = _int_to_device(device, a, dtype), _int_to_device(device, b, dtype)
+    offset = -12345 if dtype == ttnn.int32 else 12345
+    lhs_scalars = _INT_MUL_SCALARS[dtype]
+    rhs_scalars = lhs_scalars[1:] + lhs_scalars[:1]
+    post_scalars = lhs_scalars[2:] + lhs_scalars[:2]
+
+    def P(op_type, value):
+        return ttnn.UnaryWithParam(op_type, float(value))
+
+    def run(scalars):
+        lhs_m, rhs_m, post_m = scalars
+        out = ttnn_op(
+            a_tt,
+            b_tt,
+            input_tensor_a_activations=[
+                P(ttnn.UnaryOpType.ADD_UNARY_SFPU, offset),
+                P(ttnn.UnaryOpType.MUL_UNARY_SFPU, lhs_m),
+            ],
+            input_tensor_b_activations=[P(ttnn.UnaryOpType.MUL_UNARY_SFPU, rhs_m)],
+            activations=[P(ttnn.UnaryOpType.MUL_UNARY_SFPU, post_m)],
+        )
+        return _int_words(out, dtype)
+
+    def golden(scalars):
+        lhs_m, rhs_m, post_m = scalars
+        return _mul32(op(_mul32(a + offset, lhs_m), _mul32(b, rhs_m)), post_m)
+
+    _check_int_scalars_reuse_program(device, list(zip(lhs_scalars, rhs_scalars, post_scalars)), run, golden)

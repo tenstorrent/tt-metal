@@ -25,11 +25,11 @@ jobs:
         resources:
           requests:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 50Gi
           limits:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 60Gi
     artifacts:
       restore:
@@ -37,29 +37,18 @@ jobs:
           name: ttm-any-ubuntu-22.04-Release-clang-20-libstdcpp
           path: ttm_any.tar.zst
     env:
-      - name: ARCH_NAME
-        value: wormhole_b0
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: TT_METAL_RUNTIME_ROOT
-        value: /workspace
-      - name: TT_METAL_HOME
-        value: /workspace
-      - name: PYTHONPATH
-        value: /workspace
-      - name: LD_LIBRARY_PATH
-        value: /workspace/build/lib
+      ARCH_NAME: wormhole_b0
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      TT_METAL_RUNTIME_ROOT: /workspace
+      TT_METAL_HOME: /workspace
+      PYTHONPATH: /workspace
+      LD_LIBRARY_PATH: /workspace/build/lib
       # LLK asserts turn a misused LLK call into a test failure instead of a silent wrong result.
-      - name: TT_METAL_LLK_ASSERTS
-        value: '1'
-      - name: GTEST_OUTPUT
-        value: xml:/workspace/generated/test_reports/
-      - name: GTEST_TOTAL_SHARDS
-        value: '4'
-      - name: GTEST_SHARD_INDEX
-        value: '0'
+      TT_METAL_LLK_ASSERTS: '1'
+      GTEST_OUTPUT: xml:/workspace/generated/test_reports/
+      GTEST_TOTAL_SHARDS: '4'
+      GTEST_SHARD_INDEX: '0'
     steps:
       - id: extract
         kind: shell
@@ -97,11 +86,11 @@ jobs:
         resources:
           requests:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 50Gi
           limits:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 60Gi
     artifacts:
       restore:
@@ -109,29 +98,18 @@ jobs:
           name: ttm-any-ubuntu-22.04-Release-clang-20-libstdcpp
           path: ttm_any.tar.zst
     env:
-      - name: ARCH_NAME
-        value: wormhole_b0
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: TT_METAL_RUNTIME_ROOT
-        value: /workspace
-      - name: TT_METAL_HOME
-        value: /workspace
-      - name: PYTHONPATH
-        value: /workspace
-      - name: LD_LIBRARY_PATH
-        value: /workspace/build/lib
+      ARCH_NAME: wormhole_b0
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      TT_METAL_RUNTIME_ROOT: /workspace
+      TT_METAL_HOME: /workspace
+      PYTHONPATH: /workspace
+      LD_LIBRARY_PATH: /workspace/build/lib
       # LLK asserts turn a misused LLK call into a test failure instead of a silent wrong result.
-      - name: TT_METAL_LLK_ASSERTS
-        value: '1'
-      - name: GTEST_OUTPUT
-        value: xml:/workspace/generated/test_reports/
-      - name: GTEST_TOTAL_SHARDS
-        value: '4'
-      - name: GTEST_SHARD_INDEX
-        value: '1'
+      TT_METAL_LLK_ASSERTS: '1'
+      GTEST_OUTPUT: xml:/workspace/generated/test_reports/
+      GTEST_TOTAL_SHARDS: '4'
+      GTEST_SHARD_INDEX: '1'
     steps:
       - id: extract
         kind: shell
@@ -169,11 +147,11 @@ jobs:
         resources:
           requests:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 50Gi
           limits:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 60Gi
     artifacts:
       restore:
@@ -181,29 +159,18 @@ jobs:
           name: ttm-any-ubuntu-22.04-Release-clang-20-libstdcpp
           path: ttm_any.tar.zst
     env:
-      - name: ARCH_NAME
-        value: wormhole_b0
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: TT_METAL_RUNTIME_ROOT
-        value: /workspace
-      - name: TT_METAL_HOME
-        value: /workspace
-      - name: PYTHONPATH
-        value: /workspace
-      - name: LD_LIBRARY_PATH
-        value: /workspace/build/lib
+      ARCH_NAME: wormhole_b0
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      TT_METAL_RUNTIME_ROOT: /workspace
+      TT_METAL_HOME: /workspace
+      PYTHONPATH: /workspace
+      LD_LIBRARY_PATH: /workspace/build/lib
       # LLK asserts turn a misused LLK call into a test failure instead of a silent wrong result.
-      - name: TT_METAL_LLK_ASSERTS
-        value: '1'
-      - name: GTEST_OUTPUT
-        value: xml:/workspace/generated/test_reports/
-      - name: GTEST_TOTAL_SHARDS
-        value: '4'
-      - name: GTEST_SHARD_INDEX
-        value: '2'
+      TT_METAL_LLK_ASSERTS: '1'
+      GTEST_OUTPUT: xml:/workspace/generated/test_reports/
+      GTEST_TOTAL_SHARDS: '4'
+      GTEST_SHARD_INDEX: '2'
     steps:
       - id: extract
         kind: shell
@@ -241,11 +208,11 @@ jobs:
         resources:
           requests:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 50Gi
           limits:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 60Gi
     artifacts:
       restore:
@@ -253,29 +220,18 @@ jobs:
           name: ttm-any-ubuntu-22.04-Release-clang-20-libstdcpp
           path: ttm_any.tar.zst
     env:
-      - name: ARCH_NAME
-        value: wormhole_b0
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: TT_METAL_RUNTIME_ROOT
-        value: /workspace
-      - name: TT_METAL_HOME
-        value: /workspace
-      - name: PYTHONPATH
-        value: /workspace
-      - name: LD_LIBRARY_PATH
-        value: /workspace/build/lib
+      ARCH_NAME: wormhole_b0
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      TT_METAL_RUNTIME_ROOT: /workspace
+      TT_METAL_HOME: /workspace
+      PYTHONPATH: /workspace
+      LD_LIBRARY_PATH: /workspace/build/lib
       # LLK asserts turn a misused LLK call into a test failure instead of a silent wrong result.
-      - name: TT_METAL_LLK_ASSERTS
-        value: '1'
-      - name: GTEST_OUTPUT
-        value: xml:/workspace/generated/test_reports/
-      - name: GTEST_TOTAL_SHARDS
-        value: '4'
-      - name: GTEST_SHARD_INDEX
-        value: '3'
+      TT_METAL_LLK_ASSERTS: '1'
+      GTEST_OUTPUT: xml:/workspace/generated/test_reports/
+      GTEST_TOTAL_SHARDS: '4'
+      GTEST_SHARD_INDEX: '3'
     steps:
       - id: extract
         kind: shell
@@ -313,11 +269,11 @@ jobs:
         resources:
           requests:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 50Gi
           limits:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 60Gi
     artifacts:
       restore:
@@ -325,29 +281,18 @@ jobs:
           name: ttm-any-ubuntu-22.04-Release-clang-20-libstdcpp
           path: ttm_any.tar.zst
     env:
-      - name: ARCH_NAME
-        value: blackhole
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: TT_METAL_RUNTIME_ROOT
-        value: /workspace
-      - name: TT_METAL_HOME
-        value: /workspace
-      - name: PYTHONPATH
-        value: /workspace
-      - name: LD_LIBRARY_PATH
-        value: /workspace/build/lib
+      ARCH_NAME: blackhole
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      TT_METAL_RUNTIME_ROOT: /workspace
+      TT_METAL_HOME: /workspace
+      PYTHONPATH: /workspace
+      LD_LIBRARY_PATH: /workspace/build/lib
       # LLK asserts turn a misused LLK call into a test failure instead of a silent wrong result.
-      - name: TT_METAL_LLK_ASSERTS
-        value: '1'
-      - name: GTEST_OUTPUT
-        value: xml:/workspace/generated/test_reports/
-      - name: GTEST_TOTAL_SHARDS
-        value: '2'
-      - name: GTEST_SHARD_INDEX
-        value: '0'
+      TT_METAL_LLK_ASSERTS: '1'
+      GTEST_OUTPUT: xml:/workspace/generated/test_reports/
+      GTEST_TOTAL_SHARDS: '2'
+      GTEST_SHARD_INDEX: '0'
     steps:
       - id: extract
         kind: shell
@@ -385,11 +330,11 @@ jobs:
         resources:
           requests:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 50Gi
           limits:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 60Gi
     artifacts:
       restore:
@@ -397,29 +342,18 @@ jobs:
           name: ttm-any-ubuntu-22.04-Release-clang-20-libstdcpp
           path: ttm_any.tar.zst
     env:
-      - name: ARCH_NAME
-        value: blackhole
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: TT_METAL_RUNTIME_ROOT
-        value: /workspace
-      - name: TT_METAL_HOME
-        value: /workspace
-      - name: PYTHONPATH
-        value: /workspace
-      - name: LD_LIBRARY_PATH
-        value: /workspace/build/lib
+      ARCH_NAME: blackhole
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      TT_METAL_RUNTIME_ROOT: /workspace
+      TT_METAL_HOME: /workspace
+      PYTHONPATH: /workspace
+      LD_LIBRARY_PATH: /workspace/build/lib
       # LLK asserts turn a misused LLK call into a test failure instead of a silent wrong result.
-      - name: TT_METAL_LLK_ASSERTS
-        value: '1'
-      - name: GTEST_OUTPUT
-        value: xml:/workspace/generated/test_reports/
-      - name: GTEST_TOTAL_SHARDS
-        value: '2'
-      - name: GTEST_SHARD_INDEX
-        value: '1'
+      TT_METAL_LLK_ASSERTS: '1'
+      GTEST_OUTPUT: xml:/workspace/generated/test_reports/
+      GTEST_TOTAL_SHARDS: '2'
+      GTEST_SHARD_INDEX: '1'
     steps:
       - id: extract
         kind: shell
@@ -457,11 +391,11 @@ jobs:
         resources:
           requests:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 50Gi
           limits:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 60Gi
     artifacts:
       restore:
@@ -469,25 +403,16 @@ jobs:
           name: ttm-any-ubuntu-22.04-Release-clang-20-libstdcpp
           path: ttm_any.tar.zst
     env:
-      - name: ARCH_NAME
-        value: wormhole_b0
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: TT_METAL_RUNTIME_ROOT
-        value: /workspace
-      - name: TT_METAL_HOME
-        value: /workspace
-      - name: PYTHONPATH
-        value: /workspace
-      - name: LD_LIBRARY_PATH
-        value: /workspace/build/lib
+      ARCH_NAME: wormhole_b0
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      TT_METAL_RUNTIME_ROOT: /workspace
+      TT_METAL_HOME: /workspace
+      PYTHONPATH: /workspace
+      LD_LIBRARY_PATH: /workspace/build/lib
       # LLK asserts turn a misused LLK call into a test failure instead of a silent wrong result.
-      - name: TT_METAL_LLK_ASSERTS
-        value: '1'
-      - name: GTEST_OUTPUT
-        value: xml:/workspace/generated/test_reports/
+      TT_METAL_LLK_ASSERTS: '1'
+      GTEST_OUTPUT: xml:/workspace/generated/test_reports/
     steps:
       - id: extract
         kind: shell
@@ -525,11 +450,11 @@ jobs:
         resources:
           requests:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 50Gi
           limits:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 60Gi
     artifacts:
       restore:
@@ -537,25 +462,16 @@ jobs:
           name: ttm-any-ubuntu-22.04-Release-clang-20-libstdcpp
           path: ttm_any.tar.zst
     env:
-      - name: ARCH_NAME
-        value: blackhole
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: TT_METAL_RUNTIME_ROOT
-        value: /workspace
-      - name: TT_METAL_HOME
-        value: /workspace
-      - name: PYTHONPATH
-        value: /workspace
-      - name: LD_LIBRARY_PATH
-        value: /workspace/build/lib
+      ARCH_NAME: blackhole
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      TT_METAL_RUNTIME_ROOT: /workspace
+      TT_METAL_HOME: /workspace
+      PYTHONPATH: /workspace
+      LD_LIBRARY_PATH: /workspace/build/lib
       # LLK asserts turn a misused LLK call into a test failure instead of a silent wrong result.
-      - name: TT_METAL_LLK_ASSERTS
-        value: '1'
-      - name: GTEST_OUTPUT
-        value: xml:/workspace/generated/test_reports/
+      TT_METAL_LLK_ASSERTS: '1'
+      GTEST_OUTPUT: xml:/workspace/generated/test_reports/
     steps:
       - id: extract
         kind: shell

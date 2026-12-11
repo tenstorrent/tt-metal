@@ -50,7 +50,8 @@ whole row (``planner.pair_workload_for_core``), so each chip reads half the row'
   ``w_partner = 1 - w_self = sigmoid(lse_partner - lse_self)``, ``O = w_self * O_self + w_partner * O_partner``
   (``merge_torch`` is the same in fp32), ``lse = max + ln(e^(lse_self - max) + e^(lse_partner - max))``.
 
-``pair_split=False`` is the single-program op above, unchanged (no extra define or argument reaches the kernels).
+``pair_split=False`` without ``k_tiles`` is the single-program op above, unchanged (no extra define or argument
+reaches the kernels).
 ``unsupported_reason(..., pair_split=True)`` refuses a device that is not a mesh, a single-device mesh and an odd
 number of mesh columns.
 
@@ -62,6 +63,14 @@ same per-part outputs (``out`` normalised over the part's keys, its m / l, the s
 with fewer chunks than parts leaves some parts empty). The merge over the G parts is ``O = sum_c w_c O_c`` with
 ``w_c = exp(lse_c - logsumexp_j lse_j)`` (``merge_torch`` folded over the parts). ``unsupported_reason`` refuses a
 mesh whose axis ``a`` does not hold a multiple of G devices.
+
+K from V (``k_tiles``, any mode; ``GEMMA4_SDPA_K_FROM_V``): for K and V tied to one projection with K = V * s on
+every head-dim tile outside ``k_tiles`` (Gemma 4's global layers: s = w_k, ``k_tiles`` the tiles proportional RoPE
+rotates), the reader takes only the ``k_tiles`` tiles of each key row from the K cache and the others from the V tiles
+it already holds in L1 (``kernels/k_from_v.hpp``), and the caller passes q * s (s = 1 on ``k_tiles``), so the scores
+are q . K. Paged, non-multicast K only, K and V caches of one dtype and shape. O and the statistics are the plain
+op's on (q, K) up to the rounding of V * s and q * s (bit for bit when both are exact: s a power of two, and on a
+bfloat8_b cache constant over each 16-element exponent group).
 
 Contract (``unsupported_reason`` refuses the rest with the reason; the caller keeps the stock op):
 ``q [1, B, Hq <= 32, D]`` bf16 TILE interleaved (DRAM or L1; a height-sharded q must be moved to DRAM first, as
@@ -268,6 +277,7 @@ class SdpaDecodeLse:
         half=None,
         split_parts=2,
         split_axis=1,
+        k_tiles=None,
     ):
         """None when the call is in contract (shapes, formats, layouts, the plan and its L1 fit; under ``pair_split``
         or ``half_block`` without an explicit ``half`` a mesh with an even number of columns -- under the group split a
@@ -294,6 +304,17 @@ class SdpaDecodeLse:
         B, Hq, D = qs[1], qs[2], qs[3]
         if D not in HEAD_DIMS:
             return f"head_dim {D} not in {HEAD_DIMS}"
+        if k_tiles is not None:
+            kt, n = list(k_tiles), D // P.TILE
+            if (
+                not kt
+                or not all(isinstance(t, int) for t in kt)
+                or len(set(kt)) != len(kt)
+                or min(kt) < 0
+                or max(kt) >= n
+                or len(kt) == n
+            ):
+                return f"k_tiles must name some but not all of the {n} head-dim tiles (ints), got {kt}"
         for name, t in (("k", k_cache), ("v", v_cache)):
             if t.layout != ttnn.TILE_LAYOUT or t.dtype not in KV_DTYPES or t.is_sharded():
                 return f"{name} cache must be a bf16 or bfloat8_b TILE interleaved tensor"
@@ -385,6 +406,7 @@ class SdpaDecodeLse:
         half=None,
         split_parts=2,
         split_axis=1,
+        k_tiles=None,
     ):
         """Paged causal decode attention + row statistics. Returns ``(out [1, B, Hq, D] bf16 TILE, stats
         [1, B, PNH, 64] bf16 TILE)``; see the module docstring for the stats layout and the LSE convention.
@@ -394,8 +416,11 @@ class SdpaDecodeLse:
         the empty-half sentinel (O = 0, m = -30000, l = 1) instead of being skipped. Exclusive with pair_split.
         ``split_parts`` / ``split_axis`` (with ``pair_split``): the group split -- the device at index ``i`` along mesh
         axis ``split_axis`` attends part ``i % split_parts`` of every row's keys (module docstring); 2 / 1 is the
-        pair."""
+        pair. ``k_tiles`` (K from V, ``kernels/k_from_v.hpp``): only these head-dim tiles of K are read from the K
+        cache, the others are taken from V -- for K and V tied to one projection, K = V * s on those dims, with the
+        caller having folded ``s`` into ``q``. None reads all of K."""
         assert not (pair_split and owned), "sdpa_decode_lse: owned and pair_split are exclusive"
+        k_tiles = None if k_tiles is None else tuple(k_tiles)  # checked and turned into the mask: iterated twice
         # half_block (pair-sharded global KV, the half-block layout): each device of a pair holds the block_size-token
         # half ``h`` (its column's parity, or ``half`` on every device -- a single-chip test) of every logical
         # block in the slot the page table names; the kernels derive the effective cur_pos from the global one and
@@ -422,6 +447,7 @@ class SdpaDecodeLse:
             split_axis=split_axis,
             half_block=bool(half_block),
             half=half,
+            k_tiles=k_tiles,
         )
         reason = cls.unsupported_reason(q, k_cache, v_cache, cur_pos, page_table, memory_config=memory_config, **check)
         assert reason is None, f"sdpa_decode_lse: {reason}"
@@ -477,9 +503,11 @@ class SdpaDecodeLse:
                 pair_ct = [int(half)]
             else:
                 pair_ct = list(plan.pair_ct(half)) if plan.pair_split else []
-            # [] without pair_split: the reader / writer descriptors stay exactly the stock ones (no defines)
+            # [] without pair_split: the reader / writer descriptors stay exactly the stock ones (no defines), but for
+            # k_tiles' reader define below
             dm_defines = {"defines": list(plan.dataflow_defines)} if plan.pair_split else {}
-            # owned mode: only the writer differs (the -1 row sentinel); the reader stays the stock descriptor
+            # owned mode: only the writer differs (the -1 row sentinel); the reader stays the stock descriptor (but
+            # for k_tiles)
             writer_defines = {"defines": [("SDPA_LSE_OWNED", "1")]} if owned else dm_defines
             compute_defines = list(plan.defines)
             if half_block:
@@ -487,6 +515,10 @@ class SdpaDecodeLse:
                 dm_defines = {"defines": [hb]}
                 writer_defines = {"defines": [hb, ("SDPA_LSE_OWNED", "1")]}
                 compute_defines = compute_defines + [hb]
+            reader_defines = dm_defines
+            if k_tiles is not None:
+                k_mask = sum(1 << t for t in k_tiles)
+                reader_defines = {"defines": list(dm_defines.get("defines", [])) + [("SDPA_LSE_K_FROM_V", str(k_mask))]}
             reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
             for (x, y), (r, w, c) in per_core.items():
                 reader_rt[x][y] = [int(v) for v in r]
@@ -517,7 +549,7 @@ class SdpaDecodeLse:
                     compile_time_args=reader_ct + pair_ct,
                     runtime_args=reader_rt,
                     config=ttnn.ReaderConfigDescriptor(),
-                    **dm_defines,
+                    **reader_defines,
                 ),
                 ttnn.KernelDescriptor(
                     kernel_source=str(KERNEL_DIR / "writer_decode_lse.cpp"),

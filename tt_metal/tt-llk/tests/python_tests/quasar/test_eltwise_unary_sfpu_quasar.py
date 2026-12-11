@@ -160,6 +160,52 @@ def _erf_fp32_table(mathop, formats):
     return mathop == MathOperation.Erf and formats.input_format == DataFormat.Float32
 
 
+def _inp_float32(mathop, formats):
+    # Digamma's fp32 table and its x > 102 series also sit behind INP_FLOAT32.
+    return _erf_fp32_table(mathop, formats) or (
+        mathop == MathOperation.Digamma and formats.input_format == DataFormat.Float32
+    )
+
+
+# Digamma inputs either side of the fp32 table's 51.005 segment split, in its [51.005, 102]
+# tail, past the x > 102 switch to the log series, and +inf (all but 1e5 exact in Float16_b).
+# +NaN only in Float32: the Float16_b golden turns NaN into +inf.
+DIGAMMA_SPECIAL_VALUES = (
+    51.0,
+    51.25,
+    60.0,
+    75.5,
+    90.0,
+    101.5,
+    102.5,
+    200.0,
+    1000.0,
+    1.0e5,
+    math.inf,
+)
+
+
+def _digamma_special_values(torch_format) -> tuple:
+    return DIGAMMA_SPECIAL_VALUES + (
+        (math.nan,) if torch_format == torch.float32 else ()
+    )
+
+
+# The kernel's x > 102 switch from the rational to the log series.
+DIGAMMA_SERIES_SWITCH = 102.0
+
+# Relative bound on those inputs by output format and side of x = 102: two Float16_b steps; for
+# Float32 the rational tail holds 2**-19 and the 3rd-order log polynomial 2**-11.
+DIGAMMA_RTOL = {
+    DataFormat.Float16_b: (2.0**-6, 2.0**-6),
+    DataFormat.Float32: (2.0**-19, 2.0**-11),
+}
+
+# Largest Float16_b ULP error of digamma against the golden over the whole tile (measured 1 with one
+# or two Newton steps on the bf16 table's reciprocal, 2 with none).
+DIGAMMA_MAX_ULP = {DataFormat.Float16_b: 1}
+
+
 def _erf_erfc_atol(mathop, approx_mode, formats):
     if (
         _erf_fp32_table(mathop, formats)
@@ -683,9 +729,10 @@ def prepare_inputs_for_operation(
         MathOperation.Erf,
         MathOperation.Erfc,
         MathOperation.Tanhshrink,
+        MathOperation.Digamma,
     ):
         # for_op spans softplus' t < -5 tail and linear threshold, softsign's [-5, 5],
-        # erf / erfc's [-3, 3] and tanhshrink's [-5, 5].
+        # erf / erfc's [-3, 3], tanhshrink's [-5, 5] and digamma's [0.1, 50].
         spec = for_op(mathop, input_format).spec_A
         min_val = spec.low
         max_val = spec.high
@@ -695,6 +742,13 @@ def prepare_inputs_for_operation(
             src_A = _plant_erf_special_values(src_A, mathop)
         if mathop == MathOperation.Tanhshrink:
             src_A = _plant_tanhshrink_special_values(src_A)
+        if mathop == MathOperation.Digamma:
+            values = _digamma_special_values(src_A.dtype)
+            flat = src_A.flatten().clone()
+            flat[: len(values)] = torch.tensor(values, dtype=torch.float32).to(
+                flat.dtype
+            )
+            src_A = flat.view(src_A.shape)
     elif mathop in ROUNDING_OPS:
         # [-10, 10] spans both signs so floor/ceil differ from trunc. Overlay op_edge_points()
         # so ties and integer knees are exact; a uniform draw does not hit them.
@@ -1782,6 +1836,7 @@ OP_CONFIGS = [
     OpConfig(MathOperation.I0, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
     OpConfig(MathOperation.Erf, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
     OpConfig(MathOperation.Erfc, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
+    OpConfig(MathOperation.Digamma, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
     *[OpConfig(op, TENSOR_DIMS, DEST_SYNC_MODES) for op in UNARY_MAX_MIN_OPS],
     # Column-wise cumulative sum: a whole-tile op (VectorMode::RC_custom, one call per
     # tile) whose running total lives in LREG4-7 between calls. Every tile is swept with
@@ -2216,7 +2271,7 @@ def run_eltwise_unary_sfpu_quasar(
                 if power_iterative_exponent is not None
                 else []
             ),
-            *([INP_FLOAT32()] if _erf_fp32_table(mathop, formats) else []),
+            *([INP_FLOAT32()] if _inp_float32(mathop, formats) else []),
             *(int32_case.templates if int32_case is not None else []),
             *(
                 [SFPU_TEST_ITERATIONS(sfpu_iterations)]
@@ -2397,6 +2452,32 @@ def run_eltwise_unary_sfpu_quasar(
             assert not bool(
                 bad.any()
             ), f"Erfc inputs {x[bad].tolist()}: got {got[bad].tolist()}, want {want[bad].tolist()}"
+
+    if mathop == MathOperation.Digamma:
+        values = _digamma_special_values(src_A.dtype)
+        n = len(values)
+        x = torch.tensor(values, dtype=torch.float64)
+        got = res_tensor.flatten()[:n].to(torch.float64)
+        want = golden_tensor.flatten()[:n].to(torch.float64)
+        lo, hi = DIGAMMA_RTOL[formats.output_format]
+        rtol = torch.where(x > DIGAMMA_SERIES_SWITCH, hi, lo)
+        ok = (
+            (got == want)
+            | (got.isnan() & want.isnan())
+            | (want.isfinite() & ((got - want).abs() <= rtol * want.abs()))
+        )
+        assert bool(
+            ok.all()
+        ), f"Digamma inputs {x[~ok].tolist()}: got {got[~ok].tolist()}, want {want[~ok].tolist()}"
+        if formats.output_format in DIGAMMA_MAX_ULP:
+            dtype = ulp_dtype(formats.output_format)
+            worst = int(
+                ulp_distance(golden_tensor.to(dtype), res_tensor.to(dtype)).max()
+            )
+            budget = DIGAMMA_MAX_ULP[formats.output_format]
+            assert (
+                worst <= budget
+            ), f"digamma is {worst} ULP from the golden (budget {budget})"
 
     if mathop == MathOperation.Mish:
         values = _mish_large_negatives(src_A.dtype)

@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/fmt.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include "erisc_datamover_builder.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_interface.hpp"
@@ -199,7 +199,7 @@ void validate_router_resources(
         local.push_back(
             {"inter-domain control",
              config.inter_domain_ctrl_address,
-             config.inter_domain_ctrl_address + sizeof(InterDomainRouterControl)});
+             config.inter_domain_ctrl_address + config.inter_domain_ctrl_size});
     }
     local.push_back(
         {"sender bookkeeping", config.sender_channels_bookkeeping_start, config.sender_channels_bookkeeping_end});
@@ -421,7 +421,10 @@ FabricEriscDatamoverConfig::FabricEriscDatamoverConfig(const FabricContext& fabr
             is_fabric_two_erisc_enabled(fabric_context),
             "inter-domain fabric needs two-ERISC routers (Blackhole, 2-ERISC mode on)");
         this->inter_domain_ctrl_address = next_l1_addr;
-        next_l1_addr += tt::align(sizeof(tt::tt_fabric::InterDomainRouterControl), eth_word_l1_alignment);
+        this->inter_domain_ctrl_size =
+            hal.get_fabric_telemetry_factory(tt::tt_metal::HalProgrammableCoreType::ACTIVE_ETH)
+                .size_of<fabric_telemetry::InterDomainRouterControl>();
+        next_l1_addr += tt::align(this->inter_domain_ctrl_size, eth_word_l1_alignment);
     }
 
     // issue: https://github.com/tenstorrent/tt-metal/issues/29073. TODO: Re-enable after hang is resolved.
@@ -938,11 +941,14 @@ FabricEriscDatamoverBuilder::FabricEriscDatamoverBuilder(
             }
 
             if (services_receivers) {
+                // an inter-domain router's peer sends only into its VC2 receiver: its VC0 receiver stays idle
+                const bool inter_domain_router = graph_inputs != nullptr && graph_inputs->inter_domain;
                 size_t receiver_offset = 0;
                 for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
                     size_t num_channels = receiver_counts[vc];
                     for (size_t i = 0; i < num_channels; ++i) {
-                        this->is_receiver_channel_serviced_[risc_id][receiver_offset + i] = true;
+                        this->is_receiver_channel_serviced_[risc_id][receiver_offset + i] =
+                            !(inter_domain_router && vc == 0);
                     }
                     receiver_offset += num_channels;
                 }
@@ -1118,19 +1124,7 @@ MasterRouterCandidate FabricEriscDatamoverBuilder::describe_master_router_candid
     };
 }
 
-/*
- * Channel allocations CT args schema (ChannelAllocations format):
- * 1) Alignment tag (0xabcd1234)
- * 2) num_entries: total channel data entries (sender + receiver)
- * 3) Per-entry data: [base_addr, num_slots] × num_entries
- * 4) Sender channel-to-entry index mapping (NUM_SENDER_CHANNELS entries)
- * 5) Receiver channel-to-entry index mapping (NUM_RECEIVER_CHANNELS entries)
- *
- * Then remote channel allocations block (same format, receiver-only), then downstream sender data.
- */
-
-FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_compile_time_args(
-    uint32_t risc_id) const {
+std::unordered_map<std::string, uint32_t> FabricEriscDatamoverBuilder::get_compile_time_args(uint32_t risc_id) const {
     TT_ASSERT(inter_domain_ || this->local_fabric_node_id != this->peer_fabric_node_id);
     // The router's shape, which the kernel reads back from these args (read_router_shape) and walks its runtime args by
     const RouterShape router_shape = this->get_router_shape();
@@ -1480,6 +1474,53 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
     if (inter_domain_) {
         named_args["INTER_DOMAIN_ROUTER"] = 1;
         named_args["INTER_DOMAIN_CTRL_ADDR"] = static_cast<uint32_t>(config.inter_domain_ctrl_address);
+    }
+    if (inter_domain_relay_) {
+        named_args[inter_domain_relay_->split ? "INTER_DOMAIN_SPLIT" : "INTER_DOMAIN_RELAY"] = 1;
+        named_args["INTER_DOMAIN_RELAY_NUM_SLOTS"] = inter_domain_relay_->num_slots;
+        named_args["INTER_DOMAIN_RELAY_SENDER_POSITION"] =
+            stream_assignment.sender_flat_base(0) + inter_domain_relay_->vc_relative_channel;
+        // the kernel keeps its copy of the target's free slots in VC0's first downstream register, which this router
+        // never forwards on (a perimeter router has no VC0 receiver)
+        TT_FATAL(
+            receiver_channel_to_downstream_adapter->get_downstream_edm_mask_for_vc(0) == 0,
+            "inter-domain router {} chan {} relays but forwards on VC0",
+            local_fabric_node_id,
+            my_eth_channel);
+    }
+    if (inter_domain_scatter_) {
+        TT_FATAL(
+            !inter_domain_relay_,
+            "inter-domain router {} chan {} both relays (or splits) and scatters",
+            local_fabric_node_id,
+            my_eth_channel);
+        // the scatter bank mirrors the router's own VC2 downstreams on the partner plane
+        TT_FATAL(
+            receiver_channel_to_downstream_adapter->get_downstream_edm_mask_for_vc(0) ==
+                receiver_channel_to_downstream_adapter->get_downstream_edm_mask_for_vc(2),
+            "inter-domain router {} chan {} scatters into directions it does not land in on its own plane",
+            local_fabric_node_id,
+            my_eth_channel);
+        named_args["INTER_DOMAIN_SCATTER"] = 1;
+    }
+    if (inter_domain_receive_relay_) {
+        // an aux router: its VC2 receiver relays into the owner's receive relay (scenario 4)
+        TT_FATAL(
+            !inter_domain_scatter_ && !(inter_domain_relay_ && !inter_domain_relay_->split),
+            "inter-domain aux router {} chan {} also relays or scatters",
+            local_fabric_node_id,
+            my_eth_channel);
+        named_args["INTER_DOMAIN_RX_RELAY"] = 1;
+        named_args["INTER_DOMAIN_RX_RELAY_NUM_SLOTS"] = inter_domain_receive_relay_->num_slots;
+    }
+    if (inter_domain_receive_relayed_) {
+        // an owner: its idle VC0 receiver channel takes the aux router's VC2 arrivals (scenario 4)
+        TT_FATAL(
+            !inter_domain_scatter_ && !(inter_domain_relay_ && !inter_domain_relay_->split),
+            "inter-domain router {} chan {} takes a receive relay and also relays or scatters",
+            local_fabric_node_id,
+            my_eth_channel);
+        named_args["INTER_DOMAIN_RX_RELAYED"] = 1;
     }
     named_args["CHANNEL_BUFFER_SIZE"] = static_cast<uint32_t>(this->channel_buffer_size);
     named_args["FABRIC_TENSIX_EXTENSION_MUX_MODE"] = this->has_tensix_extension;
@@ -1851,26 +1892,21 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
     named_args["SENDER_CREDIT_AMORTIZATION_FREQUENCY"] = sender_amort_freq;
     named_args["RECEIVER_CREDIT_AMORTIZATION_FREQUENCY"] = receiver_amort_freq;
 
-    // ===== Build positional args (channel allocations + downstream data) =====
-    std::vector<uint32_t> ct_args;
-
-    // Emit local channel allocations
+    // Channel allocations: this router's channels, then the link peer's receivers its senders write into
     auto* static_alloc_ptr = dynamic_cast<FabricStaticSizedChannelsAllocator*>(config.channel_allocator.get());
     TT_FATAL(static_alloc_ptr != nullptr, "Channel allocator must be a FabricStaticSizedChannelsAllocator");
-    static_alloc_ptr->emit_channel_allocations_ct_args(ct_args, num_sender_channels, num_receiver_channels);
+    const std::array<size_t, builder_config::MAX_NUM_VCS> kernel_sender_channels_per_vc = {
+        actual_sender_channels_vc0, actual_sender_channels_vc1, actual_sender_channels_vc2};
+    static_alloc_ptr->emit_channel_allocations_ct_args(
+        named_args, kernel_sender_channels_per_vc, num_sender_channels, num_receiver_channels);
+    emit_peer_receiver_allocations_ct_args(named_args, peer_layout, *static_alloc_ptr, num_receiver_channels);
 
-    // Emit remote channel allocations
-    ct_args.push_back(0xabaddad6);
-    emit_peer_receiver_allocations_ct_args(ct_args, peer_layout, *static_alloc_ptr, num_receiver_channels);
-
-    // Downstream sender data
-    ct_args.push_back(0xabaddad7);
-    receiver_channel_to_downstream_adapter->emit_ct_args(ct_args, config.num_fwd_paths);
-    ct_args.push_back(0xabaddad9);
+    // Downstream sender channel slot counts
+    receiver_channel_to_downstream_adapter->emit_ct_args(named_args);
 
     validate_router_config(config.arch, named_args);
     validate_router_resources(named_args, peer_layout, config, local_fabric_node_id, my_eth_channel);
-    return {std::move(ct_args), std::move(named_args)};
+    return named_args;
 }
 
 FabricRouterDiagnosticBufferMap FabricEriscDatamoverConfig::get_telemetry_and_metadata_buffer_map() const {
@@ -1914,6 +1950,9 @@ RouterShape FabricEriscDatamoverBuilder::get_router_shape() const {
         .has_vc1 = this->get_actual_sender_channel_count(1) > 0,
         .vc2_forwards = vc2_forwards,
         .udm_mode = this->udm_mode,
+        .inter_domain_relay = inter_domain_relay_.has_value(),
+        .inter_domain_receive_relay =
+            inter_domain_receive_relay_.has_value() || inter_domain_receive_relayed_.has_value(),
     };
 }
 
@@ -1938,6 +1977,32 @@ RouterRuntimeArgValues FabricEriscDatamoverBuilder::get_runtime_arg_values() con
         adapter.fill_downstream_block(2, values.vc2_args);
     }
     adapter.fill_relay_block(values.relay);
+    // An inter-domain router relaying (its link down) or splitting: its relay target (router_inter_domain_relay.hpp).
+    // Its connection's teardown word is the UDM relay's buffer-index word, which a non-UDM router does not use.
+    if (inter_domain_relay_) {
+        TT_FATAL(!udm_mode, "inter-domain relay under UDM");
+        values.inter_domain_relay = {
+            .first_slot_addr = inter_domain_relay_->first_slot_addr,
+            .noc_x = inter_domain_relay_->noc_x,
+            .noc_y = inter_domain_relay_->noc_y,
+            .registration = inter_domain_relay_->registration_addr,
+            .location_info = inter_domain_relay_->location_info_addr,
+            .teardown_word = static_cast<uint32_t>(config.tensix_relay_connection_buffer_index_id)};
+    }
+    // Scenario 4: on an aux router, where the owner's receive relay is; on an owner, the aux router it credits.
+    if (inter_domain_receive_relay_) {
+        TT_FATAL(!udm_mode, "inter-domain receive relay under UDM");
+        values.inter_domain_receive_relay = {
+            .noc_x = inter_domain_receive_relay_->noc_x,
+            .noc_y = inter_domain_receive_relay_->noc_y,
+            .first_slot_addr = inter_domain_receive_relay_->first_slot_addr};
+    } else if (inter_domain_receive_relayed_) {
+        TT_FATAL(!udm_mode, "inter-domain receive relay under UDM");
+        values.inter_domain_receive_relay = {
+            .noc_x = inter_domain_receive_relayed_->aux_noc_x,
+            .noc_y = inter_domain_receive_relayed_->aux_noc_y,
+            .first_slot_addr = 0};
+    }
     return values;
 }
 
@@ -2124,6 +2189,56 @@ SenderWorkerAdapterSpec FabricEriscDatamoverBuilder::build_connection_to_fabric_
     return build_connection_to_fabric_channel(0, channel_id, channel_id);  // Default to VC0
 }
 
+void FabricEriscDatamoverBuilder::setup_inter_domain_relay(
+    FabricEriscDatamoverBuilder& target, uint32_t absolute_channel_id, uint32_t vc_relative_channel_id) {
+    TT_FATAL(
+        inter_domain_, "fabric router {} chan {} relays but is not inter-domain", local_fabric_node_id, my_eth_channel);
+    TT_FATAL(
+        !inter_domain_relay_.has_value(),
+        "inter-domain router {} chan {} relays into two routers",
+        local_fabric_node_id,
+        my_eth_channel);
+    // marks the target channel as having a static producer (it waits for this router to connect)
+    const auto spec = target.build_connection_to_fabric_channel(0, absolute_channel_id, vc_relative_channel_id);
+    inter_domain_relay_ = InterDomainRelay{
+        .noc_x = static_cast<uint32_t>(target.get_noc_x()),
+        .noc_y = static_cast<uint32_t>(target.get_noc_y()),
+        .first_slot_addr = static_cast<uint32_t>(spec.edm_buffer_base_addr),
+        .num_slots = static_cast<uint32_t>(spec.num_buffers_per_channel),
+        .registration_addr = static_cast<uint32_t>(spec.edm_connection_handshake_addr),
+        .location_info_addr = static_cast<uint32_t>(spec.edm_worker_location_info_addr),
+        .vc_relative_channel = vc_relative_channel_id};
+}
+
+void FabricEriscDatamoverBuilder::setup_inter_domain_receive_relay(FabricEriscDatamoverBuilder& owner) {
+    TT_FATAL(
+        inter_domain_ && owner.inter_domain_,
+        "fabric router {} chan {}: a receive relay runs between inter-domain routers",
+        local_fabric_node_id,
+        my_eth_channel);
+    TT_FATAL(
+        !inter_domain_receive_relay_.has_value() && !owner.inter_domain_receive_relayed_.has_value(),
+        "inter-domain router {} chan {}: one receive relay per aux router and per owner",
+        local_fabric_node_id,
+        my_eth_channel);
+    auto* const owner_allocator =
+        dynamic_cast<tt::tt_fabric::FabricStaticSizedChannelsAllocator*>(owner.config.channel_allocator.get());
+    TT_FATAL(owner_allocator != nullptr, "a receive relay needs the static channel allocator");
+    // the owner's VC0 receiver channel (channel 0)
+    inter_domain_receive_relay_ = InterDomainReceiveRelay{
+        .noc_x = static_cast<uint32_t>(owner.get_noc_x()),
+        .noc_y = static_cast<uint32_t>(owner.get_noc_y()),
+        .first_slot_addr = static_cast<uint32_t>(owner_allocator->get_receiver_channel_base_address(0, 0)),
+        .num_slots = static_cast<uint32_t>(owner_allocator->get_receiver_channel_number_of_slots(0, 0))};
+    TT_FATAL(
+        inter_domain_receive_relay_->num_slots > 0,
+        "inter-domain router {} chan {}: the owner's VC0 receiver channel has no slots for a receive relay",
+        local_fabric_node_id,
+        my_eth_channel);
+    owner.inter_domain_receive_relayed_ = InterDomainReceiveRelayed{
+        .aux_noc_x = static_cast<uint32_t>(get_noc_x()), .aux_noc_y = static_cast<uint32_t>(get_noc_y())};
+}
+
 void FabricEriscDatamoverBuilder::setup_downstream_vc_connection(
     FabricDatamoverBuilderBase* downstream_builder,
     uint32_t upstream_vc_idx,
@@ -2201,9 +2316,11 @@ tt::tt_metal::KernelBuildOptLevel FabricEriscDatamoverBuilder::get_kernel_opt_le
     }
     // Os (optimize for size) where the router would not fit in code space at O3, with VC1 and VC2 both active; O3
     // (optimize for performance) otherwise.
+    // An inter-domain router that scatters (a second VC2 forward path, its scatter bank) is Os too.
     const bool vc1_active = this->config.num_used_receiver_channels_per_vc[1] > 0;
     const bool vc2_active = this->config.num_used_receiver_channels_per_vc[2] > 0;
-    return vc1_active && vc2_active ? tt::tt_metal::KernelBuildOptLevel::Os : tt::tt_metal::KernelBuildOptLevel::O3;
+    return (vc1_active && vc2_active) || inter_domain_scatter_ ? tt::tt_metal::KernelBuildOptLevel::Os
+                                                               : tt::tt_metal::KernelBuildOptLevel::O3;
 }
 
 void FabricEriscDatamoverBuilder::teardown_from_host(
