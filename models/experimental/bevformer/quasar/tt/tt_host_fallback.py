@@ -18,11 +18,17 @@ Each host run is logged as it happens, and at exit the log lists every op that r
 its call sites and why: the ops Quasar still lacks for this model.
 
 The host result goes back to the device in the dtype and layout the device op produces, in the memory
-config the call asks for, else the input's, else interleaved DRAM when the input's shards do not fit it.
+config the call asks for, else the input's, else interleaved DRAM when that L1 config has no room for it.
+
+``BEVFORMER_RECORD_OPS=<dir>`` writes each distinct call to ``<dir>/index.json`` as Python source: the
+op, its arguments, and for each input tensor its spec and the values it had before the op ran. From it
+``tests/ops/generate_op_tests.py`` writes a test file per op.
 """
 
 import atexit
 import collections
+import contextlib
+import json
 import math
 import os
 import sys
@@ -36,6 +42,7 @@ import ttnn
 
 HOST_OPS = frozenset(filter(None, os.environ.get("BEVFORMER_HOST_OPS", "").split(",")))
 FALLBACK = os.environ.get("BEVFORMER_HOST_FALLBACK", "0") == "1"
+RECORD_DIR = os.environ.get("BEVFORMER_RECORD_OPS")
 
 _TORCH_DTYPES = {
     ttnn.bfloat16: torch.bfloat16,
@@ -112,10 +119,11 @@ def _from_torch(result, spec):
             result, dtype=spec.dtype, layout=spec.layout, device=spec.device, memory_config=spec.memory_config
         )
     except RuntimeError:
-        if spec.memory_config is None or not spec.memory_config.is_sharded():
+        if spec.memory_config is None or spec.memory_config.buffer_type != ttnn.BufferType.L1:
             raise
         # The input's shards, which the call's output takes by default, need not fit a result of
-        # another shape.
+        # another shape; and L1 need not hold a copy of the input beside it where the device op
+        # gives a view of its input, as reshape does.
         return ttnn.from_torch(
             result, dtype=spec.dtype, layout=spec.layout, device=spec.device, memory_config=ttnn.DRAM_MEMORY_CONFIG
         )
@@ -166,10 +174,15 @@ class _Op:
     def _device_or_reason(self, *args, **kwargs):
         """The device op's result, or _HOST and why the op runs on the host; and the op's input in
         torch when the device op frees it (_freed_input), else None."""
+        if _forced == "host":
+            return _HOST, "forced", None
+        entry = _save_call(self.name, args, kwargs) if _forced is None and RECORD_DIR else None
+        if _forced == "device":
+            return self.device(*args, **kwargs), None, None
         if self.name in HOST_OPS:
             _matched.add(self.name)
             return _HOST, "BEVFORMER_HOST_OPS", None
-        if any("@" in entry for entry in HOST_OPS) and f"{self.name}@{_call_site()}" in HOST_OPS:
+        if any("@" in host_op for host_op in HOST_OPS) and f"{self.name}@{_call_site()}" in HOST_OPS:
             _matched.add(f"{self.name}@{_call_site()}")
             return _HOST, "BEVFORMER_HOST_OPS", None
         freed = _freed_input(kwargs)
@@ -178,11 +191,16 @@ class _Op:
         try:
             return self.device(*args, **kwargs), None, saved
         except RuntimeError as error:
+            if entry is not None:
+                entry["device_error"] = _reason(error)
+                _write_index()
             if not FALLBACK:
                 raise
             return _HOST, _reason(error), saved
 
     def _record(self, reason):
+        if _forced:
+            return
         site = _call_site()
         if _host_runs[(self.name, site, reason)] == 0:
             logger.warning(f"[QSR] {self.name} at {site} on the host: {reason}")
@@ -224,6 +242,152 @@ def _report():
 
 
 atexit.register(_report)
+
+# "host" or "device": the side every op runs on, with no fallback, while a test checks one op.
+_forced = None
+
+
+@contextlib.contextmanager
+def forced(where):
+    global _forced
+    _forced = where
+    try:
+        yield
+    finally:
+        _forced = None
+
+
+# Dedup key of a saved call -> its entry in RECORD_DIR/index.json.
+_saved_calls = {}
+_save_failed = set()
+
+
+def _source_float(value):
+    return repr(value) if math.isfinite(value) else f"float({str(value)!r})"
+
+
+def _tensor_source(tensor, stats):
+    """A ``T(...)`` (tests/ops/op_check.py) that makes a tensor of ``tensor``'s spec, with values like
+    its own: its few distinct values, else integers in its range (unique if its are), else floats of its
+    mean, spread and range."""
+    memory_config = (
+        f"ttnn.MemoryConfig.from_json({tensor.memory_config().to_json()!r})" if _on_device(tensor) else "None"
+    )
+    source = (
+        f"T({tuple(tensor.shape)}, {_source(tensor.dtype, False)}, {_source(tensor.layout, False)}, {memory_config}"
+    )
+    if not stats:
+        return source + ")"
+    values = _to_torch(tensor).flatten()
+    if values.numel() == 0:
+        return source + ")"
+    floating = values.is_floating_point()
+    values = values.double() if floating else values.long()
+    finite = values[torch.isfinite(values)] if floating else values
+    special = values[~torch.isfinite(values)] if floating else values[:0]
+    # torch.unique counts each nan apart; one nan stands for all.
+    specials = torch.unique(special[~special.isnan()]).tolist() + ([math.nan] if special.isnan().any() else [])
+    distinct = torch.unique(finite).tolist() + specials
+    if len(distinct) <= 8:
+        choices = ", ".join(_source_float(v) if floating else str(v) for v in distinct)
+        return source + f", choices=[{choices}])"
+    low, high = finite.min().item(), finite.max().item()
+    if not floating:
+        return source + f", low={low}, high={high}, unique={len(distinct) == values.numel()})"
+    std = finite.std().item() if finite.numel() > 1 else 0.0
+    source += f", low={_source_float(low)}, high={_source_float(high)}"
+    rounded = [_source_float(float(f"{v:.4g}")) for v in (finite.mean().item(), std)]
+    source += f", mean={rounded[0]}, std={rounded[1]}"
+    if specials:
+        # Non-finite values (a -inf mask among many finite values) at the share the model had.
+        source += f", specials=[{', '.join(map(_source_float, specials))}], special_share={special.numel() / values.numel():.4g}"
+    return source + ")"
+
+
+def _type_source(cls):
+    public = getattr(ttnn, cls.__name__, None)
+    return f"ttnn.{cls.__name__}" if public is cls else f"{cls.__module__}.{cls.__qualname__}"
+
+
+def _source(value, stats):
+    """Python source that makes ``value`` again, a tensor as a T(...); with ``stats``, a tensor's
+    values are described too (_tensor_source)."""
+    if isinstance(value, ttnn.Tensor):
+        return _tensor_source(value, stats)
+    if isinstance(value, ttnn.MeshDevice):
+        return "DEVICE"
+    if isinstance(value, list):
+        return "[" + ", ".join(_source(item, stats) for item in value) + "]"
+    if isinstance(value, tuple):
+        return "(" + "".join(_source(item, stats) + ", " for item in value) + ")"
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{key!r}: {_source(item, stats)}" for key, item in value.items()) + "}"
+    if isinstance(value, float):
+        return _source_float(value)
+    if value is None or isinstance(value, (bool, int, str)):
+        return repr(value)
+    if isinstance(value, ttnn.Shape):
+        return f"ttnn.Shape({list(value)})"
+    if isinstance(value, ttnn.UnaryWithParam):
+        return f"ttnn.UnaryWithParam({', '.join(_source(item, stats) for item in (value.op_type, *value.params))})"
+    if isinstance(value, ttnn.CoreGrid):
+        return f"ttnn.CoreGrid(x={value.x}, y={value.y})"
+    cls = type(value)
+    if hasattr(value, "to_json"):
+        return f"{_type_source(cls)}.from_json({value.to_json()!r})"
+    if hasattr(value, "name") and hasattr(cls, "__members__"):  # enums
+        return f"{_type_source(cls)}.{value.name}"
+    # Config structs (Conv2dConfig, compute kernel configs): the fields that differ from the default.
+    try:
+        default = cls()
+    except TypeError:
+        default = None
+    fields = []
+    for name in dir(value):
+        field = getattr(value, name)
+        if name.startswith("_") or callable(field):
+            continue
+        if default is not None and _source(getattr(default, name), False) == _source(field, False):
+            continue
+        fields.append(f"{name}={_source(field, stats)}")
+    return f"{_type_source(cls)}({', '.join(fields)})"
+
+
+def _save_call(name, args, kwargs):
+    """Adds the call to RECORD_DIR/index.json unless a call with the same op and specs is in it, and
+    returns its entry. index.json is rewritten with each new call, so a run that hangs leaves the
+    calls before the hang."""
+    try:
+        key = name + _source((args, kwargs), False)
+        entry = _saved_calls.get(key)
+        if entry is None:
+            os.makedirs(RECORD_DIR, exist_ok=True)
+            entry = {"op": name, "args": _source(args, True), "kwargs": _source(kwargs, True), "sites": {}}
+            entry["device_error"] = None
+            _saved_calls[key] = entry
+            _write_index()
+        site = _call_site()
+        entry["sites"][site] = entry["sites"].get(site, 0) + 1
+        return entry
+    except Exception as error:  # A call the recorder cannot describe must not stop the model.
+        if name not in _save_failed:
+            _save_failed.add(name)
+            logger.warning(f"[QSR] {name} at {_call_site()} not recorded: {type(error).__name__}: {error}")
+        return None
+
+
+def _write_index():
+    if not _saved_calls:
+        return
+    with open(os.path.join(RECORD_DIR, "index.json"), "w") as stream:
+        json.dump(list(_saved_calls.values()), stream, indent=1)
+
+
+@atexit.register
+def _write_index_at_exit():
+    if _saved_calls:
+        _write_index()
+        logger.info(f"[QSR] {len(_saved_calls)} distinct op calls recorded in {RECORD_DIR}/index.json")
 
 
 class _Namespace:

@@ -1,0 +1,1934 @@
+{
+"models/experimental/bevformer/quasar/tests/ops/test_abs.py::test_abs[tt_nms_free_coder_193-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_decoder_187-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_decoder_66-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_fpn_207-device_params0]": [
+"xfail",
+"ttnn.experimental.quasar binary op ADD is not supported for a DataType::BFLOAT16 Layout::ROW_MAJOR, b DataType::BFLOAT16 Layout::ROW_MAJOR, broadcast NONE"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_fpn_207_2-device_params0]": [
+"xfail",
+"ttnn.experimental.quasar binary op ADD is not supported for a DataType::BFLOAT16 Layout::ROW_MAJOR, b DataType::BFLOAT16 Layout::ROW_MAJOR, broadcast NONE"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_head_104-device_params0]": [
+"xfail",
+"ttnn.experimental.quasar binary op ADD is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast ROW_B"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_ms_deformable_attention_412-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_nms_free_coder_193-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_nms_free_coder_207-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_nms_free_coder_219-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_nms_free_coder_232-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_nms_free_coder_98-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_nms_free_coder_98_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_perception_transformer_179-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_perception_transformer_179_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_perception_transformer_179_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_perception_transformer_179_4-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_perception_transformer_201-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_point_sampling_3d_2d_221-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_point_sampling_3d_2d_226-device_params0]": [
+"xfail",
+"ttnn.experimental.quasar binary op ADD is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast ROW_B"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_resnet_919-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_resnet_919_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_resnet_919_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_resnet_919_4-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_spatial_cross_attention_327-device_params0]": [
+"xfail",
+"ttnn.experimental.quasar binary op ADD is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast SCALAR_B"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_spatial_cross_attention_338-device_params0]": [
+"xfail",
+"ttnn.experimental.quasar binary op ADD is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast COL_B"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_spatial_cross_attention_356-device_params0]": [
+"xfail",
+"ttnn.experimental.quasar binary op ADD is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast COL_B"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_spatial_cross_attention_361-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_spatial_cross_attention_641-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_temporal_self_attention_233-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_add.py::test_add[tt_temporal_self_attention_44-device_params0]": [
+"xfail",
+"ttnn.experimental.quasar binary op ADD is not supported for a DataType::FLOAT32 Layout::ROW_MAJOR, b DataType::FLOAT32 Layout::ROW_MAJOR, broadcast NONE"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_atan2.py::test_atan2[tt_nms_free_coder_308-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_clamp.py::test_clamp[tt_spatial_cross_attention_329-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_clamp.py::test_clamp[tt_spatial_cross_attention_370-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_concat.py::test_concat[tt_decoder_70-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_concat.py::test_concat[tt_fpn_165-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_concat.py::test_concat[tt_fpn_165_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_concat.py::test_concat[tt_fpn_165_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_concat.py::test_concat[tt_fpn_165_4-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_concat.py::test_concat[tt_nms_free_coder_345-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_concat.py::test_concat[tt_perception_transformer_181-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_concat.py::test_concat[tt_perception_transformer_211-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_concat.py::test_concat[tt_resnet_1147-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_concat.py::test_concat[tt_resnet_1147_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_concat.py::test_concat[tt_resnet_1147_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_concat.py::test_concat[tt_temporal_self_attention_209-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_concat.py::test_concat[tt_temporal_self_attention_234-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_concat.py::test_concat[tt_temporal_self_attention_45-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_concatenate_heads.py::test_concatenate_heads[tt_decoder_80-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_conv2d.py::test_conv2d[tt_common_645-device_params0]": [
+"skipped",
+"Skipped: conv2d is in BEVFORMER_HOST_OPS"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_conv2d.py::test_conv2d[tt_common_645_2-device_params0]": [
+"skipped",
+"Skipped: conv2d is in BEVFORMER_HOST_OPS"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_conv2d.py::test_conv2d[tt_common_645_3-device_params0]": [
+"skipped",
+"Skipped: conv2d is in BEVFORMER_HOST_OPS"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_conv2d.py::test_conv2d[tt_common_645_4-device_params0]": [
+"skipped",
+"Skipped: conv2d is in BEVFORMER_HOST_OPS"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_conv2d.py::test_conv2d[tt_common_645_5-device_params0]": [
+"skipped",
+"Skipped: conv2d is in BEVFORMER_HOST_OPS"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_conv2d.py::test_conv2d[tt_common_645_6-device_params0]": [
+"skipped",
+"Skipped: conv2d is in BEVFORMER_HOST_OPS"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_conv2d.py::test_conv2d[tt_common_645_7-device_params0]": [
+"skipped",
+"Skipped: conv2d is in BEVFORMER_HOST_OPS"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_conv2d.py::test_conv2d[tt_common_645_8-device_params0]": [
+"skipped",
+"Skipped: conv2d is in BEVFORMER_HOST_OPS"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_conv2d.py::test_conv2d[tt_common_645_9-device_params0]": [
+"skipped",
+"Skipped: conv2d is in BEVFORMER_HOST_OPS"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_cumsum.py::test_cumsum[tt_spatial_cross_attention_319-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_cumsum.py::test_cumsum[tt_spatial_cross_attention_355-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_div.py::test_div[tt_nms_free_coder_292-device_params0]": [
+"xfail",
+"ttnn.experimental.quasar binary op DIV_FLOOR is not supported for a DataType::INT32 Layout::ROW_MAJOR, b a scalar, broadcast NONE"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_div.py::test_div[tt_point_sampling_3d_2d_233-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_div.py::test_div[tt_point_sampling_3d_2d_233_2-device_params0]": [
+"xfail",
+"ttnn.experimental.quasar binary op DIV is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast ROW_B"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_divide.py::test_divide[tt_spatial_cross_attention_645-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_embedding.py::test_embedding[tt_nms_free_coder_86-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_embedding.py::test_embedding[tt_nms_free_coder_86_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_embedding.py::test_embedding[tt_perception_transformer_187-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_embedding.py::test_embedding[tt_spatial_cross_attention_344-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_embedding.py::test_embedding[tt_spatial_cross_attention_562-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_embedding.py::test_embedding[tt_spatial_cross_attention_626-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_eq.py::test_eq[tt_nms_free_coder_232-device_params0]": [
+"xfail",
+"ttnn.experimental.quasar binary op EQ is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast ROW_A_COL_B"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_eq.py::test_eq[tt_spatial_cross_attention_359-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_eq.py::test_eq[tt_spatial_cross_attention_359_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_exp.py::test_exp[tt_nms_free_coder_307-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_fill.py::test_fill[tt_ms_deformable_attention_127-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_fill.py::test_fill[tt_ms_deformable_attention_127_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_fill_implicit_tile_padding.py::test_fill_implicit_tile_padding[tt_ms_deformable_attention_84-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_fill_implicit_tile_padding.py::test_fill_implicit_tile_padding[tt_ms_deformable_attention_84_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_fused_msda_from_offsets.py::test_fused_msda_from_offsets[tt_ms_deformable_attention_251-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_fused_msda_from_offsets.py::test_fused_msda_from_offsets[tt_ms_deformable_attention_251_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_fused_msda_from_offsets.py::test_fused_msda_from_offsets[tt_ms_deformable_attention_251_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_fused_msda_from_offsets.py::test_fused_msda_from_offsets[tt_ms_deformable_attention_251_4-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_ge.py::test_ge[tt_nms_free_coder_209-device_params0]": [
+"xfail",
+"ttnn.experimental.quasar binary op GE is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast SCALAR_B"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_ge.py::test_ge[tt_nms_free_coder_217-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_ge.py::test_ge[tt_nms_free_coder_319-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_ge.py::test_ge[tt_nms_free_coder_319_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_gt.py::test_gt[tt_nms_free_coder_232-device_params0]": [
+"xfail",
+"ttnn.experimental.quasar binary op GT is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast ROW_A_COL_B"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_gt.py::test_gt[tt_point_sampling_3d_2d_231-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_gt.py::test_gt[tt_point_sampling_3d_2d_236-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_gt.py::test_gt[tt_point_sampling_3d_2d_241-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_gt.py::test_gt[tt_spatial_cross_attention_236-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_layer_norm.py::test_layer_norm[tt_common_47-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_layer_norm.py::test_layer_norm[tt_common_47_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_layer_norm.py::test_layer_norm[tt_common_47_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_layer_norm.py::test_layer_norm[tt_common_47_4-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_le.py::test_le[tt_nms_free_coder_320-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_le.py::test_le[tt_nms_free_coder_320_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_144-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_144_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_144_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_144_4-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_144_5-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_144_6-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_222-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_222_10-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_222_11-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_222_12-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_222_13-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_222_14-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_222_15-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_222_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_222_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_222_4-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_222_5-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_222_6-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_222_7-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_222_8-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_222_9-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_608-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_608_10-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_608_11-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_608_12-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_608_13-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_608_14-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_608_15-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_608_16-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_608_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_608_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_608_4-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_608_5-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_608_6-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_608_7-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_608_8-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_608_9-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_617-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_linear.py::test_linear[tt_common_617_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_logical_and.py::test_logical_and[tt_nms_free_coder_318-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_logical_and.py::test_logical_and[tt_point_sampling_3d_2d_234-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_logical_and.py::test_logical_and[tt_spatial_cross_attention_359-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_logit.py::test_logit[tt_decoder_173-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_lt.py::test_lt[tt_point_sampling_3d_2d_236-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_matmul.py::test_matmul[tt_nms_free_coder_91-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_matmul.py::test_matmul[tt_point_sampling_3d_2d_240-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_max.py::test_max[tt_spatial_cross_attention_243-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_max_pool2d.py::test_max_pool2d[tt_resnet_1170-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_maximum.py::test_maximum[tt_point_sampling_3d_2d_233-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_modulated_deform_conv2d.py::test_modulated_deform_conv2d[tt_modulated_deform_conv_82-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_modulated_deform_conv2d.py::test_modulated_deform_conv2d[tt_modulated_deform_conv_82_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_multiply.py::test_multiply[tt_head_104-device_params0]": [
+"xfail",
+"ttnn.experimental.quasar binary op MUL is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast ROW_B"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_multiply.py::test_multiply[tt_nms_free_coder_193-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_multiply.py::test_multiply[tt_nms_free_coder_206-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_multiply.py::test_multiply[tt_nms_free_coder_206_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_multiply.py::test_multiply[tt_nms_free_coder_206_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_multiply.py::test_multiply[tt_nms_free_coder_206_4-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_multiply.py::test_multiply[tt_nms_free_coder_206_5-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_multiply.py::test_multiply[tt_nms_free_coder_207-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_multiply.py::test_multiply[tt_nms_free_coder_219-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_multiply.py::test_multiply[tt_nms_free_coder_232-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_multiply.py::test_multiply[tt_nms_free_coder_344-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_multiply.py::test_multiply[tt_perception_transformer_188-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_multiply.py::test_multiply[tt_point_sampling_3d_2d_223-device_params0]": [
+"xfail",
+"ttnn.experimental.quasar binary op MUL is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast ROW_B"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_pad.py::test_pad[tt_head_105-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_pad.py::test_pad[tt_nms_free_coder_201-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_pad.py::test_pad[tt_nms_free_coder_230-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_pad.py::test_pad[tt_nms_free_coder_71-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_pad.py::test_pad[tt_nms_free_coder_71_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_pad.py::test_pad[tt_resnet_1165-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_relu.py::test_relu[tt_head_73-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_remainder.py::test_remainder[tt_nms_free_coder_290-device_params0]": [
+"xfail",
+"Expected integer scalar divisor (uint32 or int32)"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_common_582-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_common_582_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_common_582_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_common_588-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_common_588_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_common_588_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_common_603-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_common_603_10-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_common_603_11-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_common_603_12-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_common_603_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_common_603_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_common_603_4-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_common_603_5-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_common_603_6-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_common_603_7-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_common_603_8-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_common_603_9-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_fpn_186-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_fpn_186_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_fpn_193-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_fpn_193_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_ms_deformable_attention_530-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_ms_deformable_attention_532-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_ms_deformable_attention_540-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_ms_deformable_attention_82-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_ms_deformable_attention_82_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_ms_deformable_attention_86-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_ms_deformable_attention_86_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_ms_deformable_attention_99-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_ms_deformable_attention_99_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_nms_free_coder_101-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_nms_free_coder_101_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_nms_free_coder_202-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_nms_free_coder_217-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_nms_free_coder_274-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_nms_free_coder_283-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_nms_free_coder_286-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_nms_free_coder_295-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_nms_free_coder_295_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_nms_free_coder_323-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_nms_free_coder_72-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_nms_free_coder_72_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_perception_transformer_175-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_perception_transformer_175_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_perception_transformer_175_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_perception_transformer_175_4-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_perception_transformer_180-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_perception_transformer_180_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_perception_transformer_180_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_perception_transformer_180_4-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_perception_transformer_186-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_perception_transformer_188-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_perception_transformer_205-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_perception_transformer_212-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_point_sampling_3d_2d_254-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_point_sampling_3d_2d_254_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_point_sampling_3d_2d_256-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_point_sampling_3d_2d_256_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_resnet_1188-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_resnet_137-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_resnet_137_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_resnet_140-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_spatial_cross_attention_241-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_spatial_cross_attention_334-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_spatial_cross_attention_343-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_spatial_cross_attention_363-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_spatial_cross_attention_367-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_spatial_cross_attention_368-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_spatial_cross_attention_371-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_spatial_cross_attention_48-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_spatial_cross_attention_48_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_spatial_cross_attention_561-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_spatial_cross_attention_577-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_spatial_cross_attention_611-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_spatial_cross_attention_620-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_temporal_self_attention_213-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_temporal_self_attention_251-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_reshape.py::test_reshape[tt_temporal_self_attention_270-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_scaled_dot_product_attention.py::test_scaled_dot_product_attention[tt_decoder_76-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_scatter.py::test_scatter[tt_nms_free_coder_240-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_scatter.py::test_scatter[tt_nms_free_coder_240_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_scatter.py::test_scatter[tt_spatial_cross_attention_322-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_sigmoid.py::test_sigmoid[tt_decoder_188-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_sigmoid.py::test_sigmoid[tt_nms_free_coder_289-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_slice.py::test_slice[tt_common_581-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_slice.py::test_slice[tt_common_581_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_slice.py::test_slice[tt_common_581_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_slice.py::test_slice[tt_fpn_157-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_slice.py::test_slice[tt_fpn_157_10-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_slice.py::test_slice[tt_fpn_157_11-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_slice.py::test_slice[tt_fpn_157_12-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_slice.py::test_slice[tt_fpn_157_13-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_slice.py::test_slice[tt_fpn_157_14-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_slice.py::test_slice[tt_fpn_157_15-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_slice.py::test_slice[tt_fpn_157_16-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_slice.py::test_slice[tt_fpn_157_17-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_slice.py::test_slice[tt_fpn_157_18-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_slice.py::test_slice[tt_fpn_157_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_slice.py::test_slice[tt_fpn_157_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_slice.py::test_slice[tt_fpn_157_4-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_slice.py::test_slice[tt_fpn_157_5-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_slice.py::test_slice[tt_fpn_157_6-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_slice.py::test_slice[tt_fpn_157_7-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_slice.py::test_slice[tt_fpn_157_8-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_slice.py::test_slice[tt_fpn_157_9-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_slice_write.py::test_slice_write[tt_spatial_cross_attention_613-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_softmax.py::test_softmax[tt_ms_deformable_attention_531-device_params0]": [
+"xfail",
+"KernelSpec 'reader' specifies 4 DM threads, but the target architecture does not support multi-threaded kernels"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_softmax.py::test_softmax[tt_ms_deformable_attention_85-device_params0]": [
+"xfail",
+"Quasar softmax: the last dimension (4) must be a multiple of 32 with no padded columns (padded 32)"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_softmax.py::test_softmax[tt_ms_deformable_attention_85_2-device_params0]": [
+"xfail",
+"Quasar softmax: the last dimension (4) must be a multiple of 32 with no padded columns (padded 32)"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_split_query_key_value_and_split_heads.py::test_split_query_key_value_and_split_heads[tt_decoder_69-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_subtract.py::test_subtract[tt_nms_free_coder_194-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_subtract.py::test_subtract[tt_nms_free_coder_279-device_params0]": [
+"xfail",
+"ttnn.experimental.quasar binary op SUB is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast SCALAR_B"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_subtract.py::test_subtract[tt_nms_free_coder_344-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_subtract.py::test_subtract[tt_nms_free_coder_85-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_subtract.py::test_subtract[tt_nms_free_coder_85_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_subtract.py::test_subtract[tt_spatial_cross_attention_319-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_subtract.py::test_subtract[tt_spatial_cross_attention_355-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_subtract.py::test_subtract[tt_spatial_cross_attention_356-device_params0]": [
+"xfail",
+"ttnn.experimental.quasar binary op SUB is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast ROW_B"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_sum.py::test_sum[tt_nms_free_coder_208-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_sum.py::test_sum[tt_nms_free_coder_218-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_sum.py::test_sum[tt_nms_free_coder_233-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_sum.py::test_sum[tt_spatial_cross_attention_236-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_sum.py::test_sum[tt_spatial_cross_attention_242-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_sum.py::test_sum[tt_spatial_cross_attention_243-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_sum.py::test_sum[tt_spatial_cross_attention_370-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_common_453-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_common_453_10-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_common_453_11-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_common_453_12-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_common_453_13-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_common_453_14-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_common_453_15-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_common_453_16-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_common_453_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_common_453_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_common_453_4-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_common_453_5-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_common_453_6-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_common_453_7-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_common_453_8-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_common_453_9-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_common_454-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_common_454_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_common_454_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_common_454_4-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_common_454_5-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_common_454_6-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_common_60-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_common_60_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_common_60_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_common_60_4-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_common_60_5-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_common_60_6-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_modulated_deform_conv_60-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_modulated_deform_conv_60_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_perception_transformer_156-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_perception_transformer_156_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_perception_transformer_156_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_perception_transformer_156_4-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_device.py::test_to_device[tt_perception_transformer_156_5-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_common_579-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_common_579_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_common_579_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_common_604-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_common_604_10-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_common_604_11-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_common_604_12-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_common_604_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_common_604_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_common_604_4-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_common_604_5-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_common_604_6-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_common_604_7-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_common_604_8-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_common_604_9-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_decoder_180-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_fpn_182-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_fpn_182_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_fpn_206-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_fpn_206_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_fpn_212-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_fpn_212_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_ms_deformable_attention_199-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_ms_deformable_attention_199_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_ms_deformable_attention_199_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_ms_deformable_attention_200-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_ms_deformable_attention_200_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_ms_deformable_attention_200_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_ms_deformable_attention_200_4-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_ms_deformable_attention_443-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_ms_deformable_attention_443_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_ms_deformable_attention_452-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_ms_deformable_attention_452_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_ms_deformable_attention_475-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_ms_deformable_attention_533-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_ms_deformable_attention_541-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_ms_deformable_attention_567-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_ms_deformable_attention_567_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_nms_free_coder_241-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_nms_free_coder_76-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_nms_free_coder_76_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_nms_free_coder_86-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_nms_free_coder_86_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_nms_free_coder_87-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_perception_transformer_176-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_perception_transformer_176_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_perception_transformer_176_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_perception_transformer_176_4-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_perception_transformer_179-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_perception_transformer_179_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_perception_transformer_179_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_perception_transformer_179_4-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_perception_transformer_186-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_point_sampling_3d_2d_255-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_point_sampling_3d_2d_255_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_resnet_1161-device_params0]": [
+"xfail",
+"Statically allocated dataflow buffers on core range [0-0 - 0-0] grow to 190166976 B which is beyond max L1 size of 1572864 B"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_resnet_122-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_resnet_130-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_resnet_130_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_resnet_899-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_resnet_899_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_resnet_899_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_resnet_907-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_resnet_907_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_spatial_cross_attention_235-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_spatial_cross_attention_321-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_spatial_cross_attention_323-device_params0]": [
+"xfail",
+"Statically allocated dataflow buffers on core range [0-0 - 0-0] grow to 2676672 B which is beyond max L1 size of 1572864 B"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_spatial_cross_attention_335-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_spatial_cross_attention_368-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_spatial_cross_attention_47-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_spatial_cross_attention_47_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_spatial_cross_attention_558-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_temporal_self_attention_248-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_temporal_self_attention_252-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_layout.py::test_to_layout[tt_temporal_self_attention_290-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_bevformer_47-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_bevformer_47_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_bevformer_47_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_bevformer_47_4-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_bevformer_47_5-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_common_572-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_common_572_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_common_572_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_common_572_4-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_common_572_5-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_common_572_6-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_common_572_7-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_common_605-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_common_605_10-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_common_605_11-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_common_605_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_common_605_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_common_605_4-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_common_605_5-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_common_605_6-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_common_605_7-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_common_605_8-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_common_605_9-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_decoder_171-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_decoder_171_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_fpn_203-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_fpn_203_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_fpn_210-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_fpn_22-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_fpn_22_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_nms_free_coder_273-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_resnet_1160-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_resnet_131-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[tt_resnet_131_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_topk.py::test_topk[tt_nms_free_coder_190-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_transpose.py::test_transpose[tt_nms_free_coder_231-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_transpose.py::test_transpose[tt_nms_free_coder_234-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_transpose.py::test_transpose[tt_resnet_1163-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_transpose.py::test_transpose[tt_spatial_cross_attention_240-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_typecast.py::test_typecast[tt_nms_free_coder_190-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_typecast.py::test_typecast[tt_nms_free_coder_191-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_typecast.py::test_typecast[tt_nms_free_coder_234-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_typecast.py::test_typecast[tt_nms_free_coder_282-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_typecast.py::test_typecast[tt_nms_free_coder_292-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_typecast.py::test_typecast[tt_nms_free_coder_293-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_typecast.py::test_typecast[tt_nms_free_coder_83-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_typecast.py::test_typecast[tt_nms_free_coder_83_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_typecast.py::test_typecast[tt_nms_free_coder_85-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_typecast.py::test_typecast[tt_nms_free_coder_85_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_typecast.py::test_typecast[tt_nms_free_coder_89-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_typecast.py::test_typecast[tt_point_sampling_3d_2d_240-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_typecast.py::test_typecast[tt_spatial_cross_attention_240-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_typecast.py::test_typecast[tt_spatial_cross_attention_321-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_typecast.py::test_typecast[tt_spatial_cross_attention_323-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_typecast.py::test_typecast[tt_spatial_cross_attention_367-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_typecast.py::test_typecast[tt_spatial_cross_attention_47-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_typecast.py::test_typecast[tt_spatial_cross_attention_47_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_unsqueeze.py::test_unsqueeze[tt_common_66-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_unsqueeze.py::test_unsqueeze[tt_common_66_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_unsqueeze.py::test_unsqueeze[tt_common_66_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_unsqueeze.py::test_unsqueeze[tt_decoder_181-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_unsqueeze.py::test_unsqueeze[tt_perception_transformer_211-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_untilize_and_split_heads.py::test_untilize_and_split_heads[tt_ms_deformable_attention_240-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_untilize_and_split_heads.py::test_untilize_and_split_heads[tt_ms_deformable_attention_240_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_untilize_and_split_heads.py::test_untilize_and_split_heads[tt_temporal_self_attention_218-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_upsample.py::test_upsample[tt_fpn_189-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_upsample.py::test_upsample[tt_fpn_189_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_where.py::test_where[tt_head_106-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_where.py::test_where[tt_nms_free_coder_307-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_where.py::test_where[tt_spatial_cross_attention_320-device_params0]": [
+"xfail",
+"ttnn.experimental.quasar binary op WHERE_TTS is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast NONE"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_where.py::test_where[tt_spatial_cross_attention_360-device_params0]": [
+"xfail",
+"ttnn.experimental.quasar binary op WHERE_TTS is not supported for a DataType::FLOAT32 Layout::TILE, b DataType::FLOAT32 Layout::TILE, broadcast NONE"
+],
+"models/experimental/bevformer/quasar/tests/ops/test_zeros.py::test_zeros[tt_common_565-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_zeros.py::test_zeros[tt_common_565_2-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_zeros.py::test_zeros[tt_common_565_3-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_zeros.py::test_zeros[tt_common_565_4-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_zeros.py::test_zeros[tt_common_565_5-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_zeros.py::test_zeros[tt_common_565_6-device_params0]": [
+"passed",
+""
+],
+"models/experimental/bevformer/quasar/tests/ops/test_zeros.py::test_zeros[tt_common_565_7-device_params0]": [
+"passed",
+""
+]
+}

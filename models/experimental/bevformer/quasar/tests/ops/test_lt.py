@@ -1,0 +1,47 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""Every distinct ``lt`` call of BEVFormer (base, 1 layer, 2 cores), alone: the device op against the host op
+of tt_host_fallback, from inputs with the model's specs and value ranges. A case with a device error
+raised it on the device in the recorded run, a Quasar gap: the same error is an xfail, any other a
+failure. Written by generate_op_tests.py; regenerate, do not edit.
+
+    pytest models/experimental/bevformer/quasar/tests/ops/test_lt.py
+"""
+
+import pytest
+
+import ttnn
+from models.experimental.bevformer.quasar.tests.ops.op_check import T, check_call
+from models.experimental.bevformer.quasar.tt.tt_host_fallback import HOST_OPS
+
+CALLS = [
+    # tt_point_sampling_3d_2d.py:236 x2
+    pytest.param(
+        (
+            T(
+                (1, 6, 1250, 256),
+                ttnn.DataType.FLOAT32,
+                ttnn.Layout.TILE,
+                ttnn.DRAM_MEMORY_CONFIG,
+                low=-6721555.0,
+                high=4977509.5,
+                mean=-618600.0,
+                std=1407000.0,
+            ),
+            1.0,
+        ),
+        {},
+        None,
+        id="tt_point_sampling_3d_2d_236",
+    ),
+]
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 32 * 1024}], indirect=True)
+@pytest.mark.parametrize("args, kwargs, device_error", CALLS)
+def test_lt(device, args, kwargs, device_error):
+    if "lt" in HOST_OPS:
+        pytest.skip("lt is in BEVFORMER_HOST_OPS")
+    check_call("lt", device, args, kwargs, device_error)
