@@ -201,6 +201,8 @@ FORCE_INLINE void split_state() {
 // through SrcA, as minimal_matmul's add_bias_block), packed bf16; then ttnn.sigmoid on the bf16 values (its
 // 16-bit-DST arithmetic: sigmoid_tile with is_fp32_dest_acc_en false), packed bf16.
 FORCE_INLINE void gate_chain(uint32_t head) {
+    {
+    DeviceZoneScopedN("G-MM");
     cb_wait_front(cb_d, HEAD_TILES);
     tile_regs_acquire();
     reconfig_data_format<SrcOrder::Reverse>(cb_d, cb_wg);
@@ -215,6 +217,8 @@ FORCE_INLINE void gate_chain(uint32_t head) {
     tile_regs_wait();
     pack_tiles(0, HEAD_TILES, cb_up);
     tile_regs_release();
+    }
+    DeviceZoneScopedN("G-BIAS-SIG");
 
     cb_wait_front(cb_up, HEAD_TILES);
     tile_regs_acquire();
@@ -228,6 +232,7 @@ FORCE_INLINE void gate_chain(uint32_t head) {
     tile_regs_wait();
     pack_tiles(0, HEAD_TILES, cb_upb);
     tile_regs_release();
+    DeviceZoneScopedN("G-SIG");
 
     cb_wait_front(cb_upb, HEAD_TILES);
     tile_regs_acquire();
