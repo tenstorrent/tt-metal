@@ -88,8 +88,6 @@ SFPI_GXX_RE = re.compile(r"riscv(32)?-tt-elf-g\+\+$")
 
 # Flags dropped verbatim (SFPI-GCC-only or irrelevant/harmful for parsing).
 DROP_EXACT = {
-    "--param=min-pagesize=0",
-    "-fno-tree-loop-distribute-patterns",
     "-MMD",
     "-MD",
     "-MP",
@@ -98,10 +96,13 @@ DROP_EXACT = {
 }
 # Flags dropped by prefix.
 DROP_PREFIX = (
-    "-ftt-",
-    "-fno-tt-",  # SFPI-GCC extensions (-ftt-nttp, -ftt-constinit, ...)
-    "-mtt-",
-    "-mno-tt-",  # SFPI-GCC cpu-specific options
+    "-ftt-",  # SFPI-GCC extensions (-ftt-nttp, -ftt-constinit, ...)
+    "-fno-tt-",
+    "-mtt-",  # SFPI-GCC cpu-specific options
+    "-mno-tt-",
+    "-ftree-", # all tree-related options
+    "-fno-tree-",
+    "--param=", # compilation parameters
     "-fdump-",  # GCC dump flags (TT_METAL_JIT_ANALYTICS / build-map modes)
     # Every LTO spelling, matched by prefix so the build's choice can change without
     # breaking lint again. clang's -flto= accepts only thin|full, so GCC's job-count
