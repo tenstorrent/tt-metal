@@ -215,7 +215,18 @@ def _function_layout_command(command, source, name, variant_dir):
     assert shift in text
     out = variant_dir / f"sections.{name}.ld"
     out.write_text(text.replace(shift, shift + placed))
-    (variant_dir / f"sections.{name}.order").write_text("\n".join(sections) + "\n")
+    order = "\n".join(sections) + "\n"
+    (variant_dir / f"sections.{name}.order").write_text(order)
+    # A copy next to the perf data, so the uploaded artifact shows what was shuffled.
+    keep = (
+        Path.cwd()
+        / "perf_data"
+        / "runs"
+        / os.environ.get("PERF_RUN_TAG", "untagged")
+        / "layout_orders"
+    )
+    keep.mkdir(parents=True, exist_ok=True)
+    (keep / f"{variant_dir.parent.name[:12]}.{name}.order").write_text(order)
     return [f"-T{out}" if t == script else t for t in command]
 
 
