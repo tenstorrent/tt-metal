@@ -36,6 +36,17 @@ _TEMPORAL_CHUNKS = {2: (128, 352), 1: (64, 352)}
 GRID10 = os.environ.get("PI07_MEM_GRID10", "1") == "1"
 
 
+# the 2-frame layer norms with bf16 DST (HiFi4) instead of fp32: 29.6 -> 21.2 us, PCC 0.99999 vs torch on its own,
+# MEM and actions PCC both slightly up; PI07_MEM_LN_FP32=1 restores fp32
+_LN2_CFG = (
+    ttnn.WormholeComputeKernelConfig(
+        math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=False, packer_l1_acc=True
+    )
+    if os.environ.get("PI07_MEM_LN_FP32", "0") == "0"
+    else sg._SIGLIP_LN_CFG
+)
+
+
 def _chunks_env(name, default):
     """PI07_MEM_SDPA_PLAIN / _TEMPORAL = "frames:q,k;frames:q,k" ("" = the tower's / old defaults)"""
     v = os.environ.get(name)
@@ -253,7 +264,7 @@ class TtMemVision:
             epsilon=blk.config.layer_norm_eps,
             program_config=pc,
             memory_config=self._mcs(b)[0],
-            compute_kernel_config=sg._SIGLIP_LN_CFG,
+            compute_kernel_config=_LN2_CFG,
         )
 
     def _mlp(self, blk, h, b):

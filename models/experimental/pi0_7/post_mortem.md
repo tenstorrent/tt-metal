@@ -2008,3 +2008,25 @@ Also: the temporal layer's `typecast` to bf8 before the sends was a plain DRAM c
 with the default SigLIP activations); skipped when the dtypes match. Measured and not kept: bfp4 K / V for the
 exchange and the merge (82.1 ms: slower, the typecast and merge cost more than the bytes save).
 `test_tt_mem_vision.py` unchanged (0.94182, 65.3 ms).
+
+### 2026-12-11: MEM 2-frame layer norms with bf16 DST (full policy 74.5 -> 73.9 ms, throughput 52.1)
+
+The 2-frame chunks' sharded layer norms ([2048, 1152] on 12 x 10) took ~30 us each, 2 per layer, on C / D's critical
+path. Variants alone (one chip, traced, vs torch):
+
+| [2048, 1152], 12 x 10 | us | PCC |
+|---|---|---|
+| HiFi4, fp32 DST (was) | 29.6 | 0.999985 |
+| HiFi2, fp32 DST | 27.9 | 0.999997 |
+| **HiFi4, bf16 DST** | **21.2** | 0.999990 |
+| LoFi, bf16 DST | 18.7 | 0.999823 |
+| `legacy_reduction` / `legacy_rsqrt` | 30.5 | same; `use_welford` needs a recip table input |
+
+HiFi4 with bf16 DST is now the 2-frame default (`PI07_MEM_LN_FP32=1` restores fp32). `test_tt_mem_vision.py`: end to
+end 0.94182 -> 0.95383 vs the MEM reference, 65.3 -> 63.5 ms for one camera. The 1-frame chunks keep the tower's
+layer norm (fp32 DST).
+
+| Full policy, 16 chips | e2e | row 0 | denoise | throughput | Actions PCC (new noise) | d = 0, β = 0 |
+|---|---|---|---|---|---|---|
+| h to B | 74.5 ms | 49.9 | 24.6 | 52.9 | 0.99921 (0.99928) | 0.99956 |
+| **+ bf16-DST layer norms (2 frames)** | **73.9** (min 73.7) | **49.3** | 24.6 | **52.1** | **0.99923 (0.99932)** | 0.99957 |
