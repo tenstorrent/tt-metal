@@ -26,17 +26,17 @@ HK, HV, D = 16, 32, 128  # Qwen3.5-9B's GDN key / value heads and head dim
 # --- config -------------------------------------------------------------------------------------------------------
 
 
-def test_config_serving_and_validation():
+def test_config_serving_and_validation(expect_error):
     c = DEFAULT_CONFIG.with_serving(num_users=1, max_seq_len=8192)
     assert (c.num_users, c.max_seq_len, c.chunk_size, c.blocks_per_slot) == (1, 8192, 4096, 128)
     assert DEFAULT_CONFIG.with_serving() == DEFAULT_CONFIG
-    with pytest.raises(ValueError, match="one slot"):
+    with expect_error(ValueError, "one slot"):
         DEFAULT_CONFIG.with_serving(num_users=4)
-    with pytest.raises(ValueError):
+    with expect_error(ValueError, "chunk_size 8192 > max_seq_len 4096"):
         PupPrefillConfig(chunk_size=8192, max_seq_len=4096)
-    with pytest.raises(ValueError):
+    with expect_error(ValueError, "buckets / prefix_align"):
         PupPrefillConfig(buckets=(100,))
-    with pytest.raises(ValueError):
+    with expect_error(ValueError, "prefix_max: whole blocks"):
         PupPrefillConfig(prefix_max=8192)
 
 
@@ -85,14 +85,14 @@ def test_system_turn_boundary():
     assert P(ids, end=None) == 0
 
 
-def test_gdn_masks():
+def test_gdn_masks(expect_error):
     from models.demos.blackhole.qwen36.tt.column_prefill import gdn_masks_torch
 
     bg, sel = gdn_masks_torch(128, 100)
     assert tuple(bg.shape) == (1, 128, 1) and bg.sum() == 100 and bg[0, 99, 0] == 1 and bg[0, 100, 0] == 0
     assert tuple(sel.shape) == (1, 3, 128)
     assert [int(sel[0, j].argmax()) for j in range(3)] == [97, 98, 99] and sel.sum() == 3
-    with pytest.raises(AssertionError):
+    with expect_error(AssertionError, r"\(3, 2, 128\)"):
         gdn_masks_torch(128, 2)  # the resumed row needs K - 1 real rows
 
 
@@ -288,10 +288,10 @@ def test_no_slot_record_config():
     assert "slot_params" not in {f.name for f in kv_table.PupKvCaches.__dataclass_fields__.values()}
 
 
-def test_table_refuses_what_decode_does_not_publish():
+def test_table_refuses_what_decode_does_not_publish(expect_error):
     fnids = [[_fid(c) for c in range(4)]]
     five = [[dict(first_layer=0, count=8, base_addr=1, num_banks=8, host_tag=0x1B, fnids=fnids)]] * 5
-    with pytest.raises(AssertionError, match="one layout per kind"):
+    with expect_error(AssertionError, "one layout per kind"):
         kv_table.build_table(
             stage_layouts=five,
             num_users=1,
@@ -369,10 +369,10 @@ def test_adapter_registered_with_its_mesh_needs():
 # --- MTP level 1: the MTP layer as model layer 32 ------------------------------------------------------------------
 
 
-def test_config_mtp_levels():
+def test_config_mtp_levels(expect_error):
     assert DEFAULT_CONFIG.mtp_levels == 0
     assert DEFAULT_CONFIG.with_serving(mtp_levels="1").mtp_levels == 1
-    with pytest.raises(ValueError, match="level 1 at most"):
+    with expect_error(ValueError, "level 1 at most"):
         DEFAULT_CONFIG.with_serving(mtp_levels=2)
 
 
@@ -408,16 +408,16 @@ def _params(**kw):
     return PrefillRunParams(**{**base, **kw})
 
 
-def test_adapter_takes_the_mtp_level_from_the_runner():
+def test_adapter_takes_the_mtp_level_from_the_runner(expect_error):
     from models.demos.blackhole.qwen36.tt.runners.adapter import Qwen35PupPrefillAdapter
 
     a = Qwen35PupPrefillAdapter()
     assert a._serving_config(_params()).mtp_levels == 0
     assert a._serving_config(_params(mtp_levels=1)).mtp_levels == 1
     assert a._serving_config(_params(mtp_levels=1, mtp_decode_levels=1)).mtp_levels == 1
-    with pytest.raises(ValueError, match="DECODE_LEVELS"):
+    with expect_error(ValueError, "DECODE_LEVELS"):
         a._serving_config(_params(mtp_levels=1, mtp_decode_levels=3))
-    with pytest.raises(ValueError, match="level 1 at most"):
+    with expect_error(ValueError, "level 1 at most"):
         a._serving_config(_params(mtp_levels=2))
 
 
@@ -454,7 +454,7 @@ def test_table_with_the_mtp_row():
     assert sum(1 for k in t.entries if k[0] == 0 and k[1] == 32) == 2 * 8  # every chunk of both slots
 
 
-def test_mtp_token_row():
+def test_mtp_token_row(expect_error):
     """Row i of [P, P + n) takes prompt[P + i + 1]; the row at the cut takes the lookahead; padded rows 0."""
     from models.demos.blackhole.qwen36.tt.runners.runtime import mtp_token_row
 
@@ -463,7 +463,7 @@ def test_mtp_token_row():
     assert row.tolist() == [[105, 106, 107, 108, 109, 7, 0, 0]]
     row = mtp_token_row(ids, None, 0, 4, 4)  # the snapshot [0, 4): every token is in the prompt
     assert row.tolist() == [[101, 102, 103, 104]]
-    with pytest.raises(ValueError, match="lookahead"):
+    with expect_error(ValueError, "lookahead"):
         mtp_token_row(ids, None, 4, 6, 8)
 
 
@@ -478,7 +478,7 @@ def test_lookahead_token_from_the_mtp_tail():
     assert lookahead_token(torch.full((1, 32), -1, dtype=torch.int32)) is None  # PAD as int32
 
 
-def test_load_mtp_weights(tmp_path):
+def test_load_mtp_weights(tmp_path, expect_error):
     safetensors = pytest.importorskip("safetensors.torch")
     from models.demos.blackhole.qwen36.tt.runners.adapter import load_mtp_weights
 
@@ -487,10 +487,10 @@ def test_load_mtp_weights(tmp_path):
         {"mtp.fc.weight": torch.zeros(4, 8), "mtp.layers.0.self_attn.k_proj.weight": torch.zeros(2, 4)}, str(f)
     )
     assert set(load_mtp_weights(str(f))) == {"mtp.fc.weight", "mtp.layers.0.self_attn.k_proj.weight"}
-    with pytest.raises(ValueError, match="PREFILL_MTP_WEIGHTS"):
+    with expect_error(ValueError, "PREFILL_MTP_WEIGHTS"):
         load_mtp_weights("")
     safetensors.save_file({"mtp.norm.weight": torch.zeros(4)}, str(f))
-    with pytest.raises(ValueError, match="no MTP layer"):
+    with expect_error(ValueError, "no MTP layer"):
         load_mtp_weights(str(f))
 
 
@@ -601,18 +601,18 @@ def test_media_refs_of_a_chunk():
         (_ref(0, 0, 64, b"a" * 32), "not a run of image tokens"),
     ],
 )
-def test_media_refused(ref, why):
+def test_media_refused(ref, why, expect_error):
     ids = [7] * 10 + [IMG] * 64 + [7] * 26
-    with pytest.raises(pm.MediaSpanError, match=why):
+    with expect_error(pm.MediaSpanError, why):
         pm.check_refs([ref], 0, 100, ids, IMG)
 
 
-def test_media_wrong_size_or_missing():
+def test_media_wrong_size_or_missing(expect_error):
     _, v = _value(64, (1, 16, 16))
     reader = pm.DictEmbeddingReader({b"a" * 32: v})
-    with pytest.raises(pm.MediaSpanError, match="stored 64 rows for a span of 32"):
+    with expect_error(pm.MediaSpanError, "stored 64 rows for a span of 32"):
         pm.fetch_values(reader, [_ref(0, 10, 42, b"a" * 32)])
-    with pytest.raises(pm.MediaSpanError, match="Missing"):  # the store's per-request error, not a crash
+    with expect_error(pm.MediaSpanError, "Missing"):  # the store's per-request error, not a crash
         pm.fetch_values(reader, [_ref(0, 10, 74, b"c" * 32)])
 
 

@@ -29,7 +29,6 @@ def main():
     a = ap.parse_args()
 
     import ttnn
-
     from models.demos.blackhole.qwen36.tt.vision.model import DropInVisionTransformer
     from models.demos.blackhole.qwen36.tt.vision.vision_model_config import VisionModelArgs
     from models.demos.blackhole.qwen36.vision import media as qm
@@ -44,7 +43,10 @@ def main():
 
     visual = qm.load_visual(ckpt)
     hf_blocks = []
-    hooks = [b.register_forward_hook(lambda m, i, o: hf_blocks.append(o[0] if isinstance(o, tuple) else o)) for b in visual.blocks]
+    hooks = [
+        b.register_forward_hook(lambda m, i, o: hf_blocks.append(o[0] if isinstance(o, tuple) else o))
+        for b in visual.blocks
+    ]
     with torch.no_grad():
         o = visual(pix, grid_thw=grid)
     hf_out = o.pooler_output if hasattr(o, "pooler_output") else o[0]
@@ -74,7 +76,9 @@ def main():
     print(f"BLOCKS tt={len(tt_blocks)} hf={len(hf_blocks)} patches={n} grid={grid.tolist()}")
     for i, (t, h) in enumerate(zip(tt_blocks, hf_blocks)):
         t = t.reshape(-1, t.shape[-1])[:n, : h.shape[-1]]
-        print(f"LAYER {i:2d} pcc={_pcc(t, h.reshape(n, -1)):.5f} hf_absmax={h.abs().max():.1f} tt_absmax={t.abs().max():.1f}")
+        print(
+            f"LAYER {i:2d} pcc={_pcc(t, h.reshape(n, -1)):.5f} hf_absmax={h.abs().max():.1f} tt_absmax={t.abs().max():.1f}"
+        )
     print(f"MERGER pcc={_pcc(rows.float(), hf_out.float()):.5f}")
 
 

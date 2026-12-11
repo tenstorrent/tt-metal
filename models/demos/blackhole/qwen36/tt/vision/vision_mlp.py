@@ -136,7 +136,11 @@ class MLP(LightweightModule):
             activation="gelu",
             compute_kernel_config=self.args.compute_kernel_config_lofi
             if self.four_bit_mlp
-            else (self.args.compute_kernel_config_hifi4 if self.args.high_precision else self.args.compute_kernel_config_hifi2_fp16),
+            else (
+                self.args.compute_kernel_config_hifi4
+                if self.args.high_precision
+                else self.args.compute_kernel_config_hifi2_fp16
+            ),
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
@@ -147,7 +151,11 @@ class MLP(LightweightModule):
             self.linear_fc2_weight,
             compute_kernel_config=self.args.compute_kernel_config_lofi
             if self.four_bit_mlp
-            else (self.args.compute_kernel_config_hifi4 if self.args.high_precision else self.args.compute_kernel_config_hifi2_fp16),
+            else (
+                self.args.compute_kernel_config_hifi4
+                if self.args.high_precision
+                else self.args.compute_kernel_config_hifi2_fp16
+            ),
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         ttnn.deallocate(w1_out)

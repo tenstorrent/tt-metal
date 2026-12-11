@@ -37,8 +37,13 @@ def test_the_descriptor_carries_the_runners_settings():
         "model": {"id": "moonshotai/Kimi-K2.7-Code"},
         "capacity": {"max_slots": 16, "kv_depth": 131072},
         "kv": {"num_layers": 61, "layer_begin": 0, "layer_end": 61, "page_tokens": 32},
-        "prefill": {"chunk_size": 5120, "sp_factor": 8, "max_chunks_per_batch": 2, "num_mtp_tokens": 1,
-                    "media_mtp": False},
+        "prefill": {
+            "chunk_size": 5120,
+            "sp_factor": 8,
+            "max_chunks_per_batch": 2,
+            "num_mtp_tokens": 1,
+            "media_mtp": False,
+        },
         "io": {"service_id": "kimi27_prefill", "ack_shm_name": "/tt_prefill_layer_completions_kimi27_prefill"},
     }
 

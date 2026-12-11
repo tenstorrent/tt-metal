@@ -101,7 +101,9 @@ def test_prepare_matches_hf_autoprocessor(module, sizes):
     assert got.shape == ref["pixel_values"].shape and torch.equal(got, ref["pixel_values"])
     assert _pad_runs(ref["input_ids"][0].tolist()) == [module.expansion(it)[0][1] for it in items]
     assert all(module.expansion(it) == [(IMAGE_PAD, it.n_tokens)] for it in items)
-    assert np.array_equal(media.unpatchify_pixel_values(ref["pixel_values"]), np.concatenate([it.patches for it in items]))
+    assert np.array_equal(
+        media.unpatchify_pixel_values(ref["pixel_values"]), np.concatenate([it.patches for it in items])
+    )
 
 
 @pytest.mark.parametrize("n_images, grid", [(1, (1, 64, 64)), (2, (1, 44, 44)), (3, (1, 32, 32)), (10, (1, 32, 32))])
@@ -112,26 +114,26 @@ def test_count_cap_gives_the_served_grids(module, n_images, grid):
     assert item.patches.shape == (grid[1] * grid[2], 768) and item.patches.dtype == np.uint8
 
 
-def test_count_salt_follows_the_cap_bucket(module):
+def test_count_salt_follows_the_cap_bucket(module, expect_error):
     salts = {n: module.count_salt(n) for n in range(1, 11)}
     assert len({salts[1], salts[2], salts[3]}) == 3
     assert all(salts[n] == salts[3] for n in range(3, 11))
-    with pytest.raises(ValueError, match="1 to 10"):
+    with expect_error(ValueError, "1 to 10"):
         module.count_salt(11)
-    with pytest.raises(ValueError, match="1 to 10"):
+    with expect_error(ValueError, "1 to 10"):
         module.prepare("image", _photo(64, 64, 0), n_images=0)
 
 
-def test_prepare_rejects(module):
-    with pytest.raises(ValueError, match="does not accept"):
+def test_prepare_rejects(module, expect_error):
+    with expect_error(ValueError, "does not accept"):
         module.prepare("video", _photo(64, 64, 0), n_images=1)
-    with pytest.raises(ValueError, match="uint8 RGB"):
+    with expect_error(ValueError, "uint8 RGB"):
         module.prepare("image", np.zeros((64, 64), np.uint8), n_images=1)
-    with pytest.raises(ValueError, match="aspect ratio"):
+    with expect_error(ValueError, "aspect ratio"):
         module.prepare("image", np.zeros((4, 1000, 3), np.uint8), n_images=1)
 
 
-def test_stub_encode_writes_the_prefill_format(module):
+def test_stub_encode_writes_the_prefill_format(module, expect_error):
     """encode's value parses with vision/format.py (what the prefill runner reads): grid, cap bucket, rows."""
     item = module.prepare("image", _photo(704, 704, 3), n_images=2)
     slot = bytearray(module.stored_nbytes(item))
@@ -143,7 +145,7 @@ def test_stub_encode_writes_the_prefill_format(module):
     header, rows = media_format.parse(memoryview(slot))
     assert header.grid_thw == (1, 44, 44) and header.n_refs == 2 and header.n_tokens == 484 == item.n_tokens
     assert rows.shape == (484, 4096) and rows.any()
-    with pytest.raises(RuntimeError, match="before load"):
+    with expect_error(RuntimeError, "before load"):
         module.encode([item], [memoryview(bytearray(module.stored_nbytes(item)))])
 
 

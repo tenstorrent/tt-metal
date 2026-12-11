@@ -42,7 +42,6 @@ def main():
     a = ap.parse_args()
 
     import ttnn
-
     from models.demos.blackhole.qwen36.vision import format as media_format
     from models.demos.blackhole.qwen36.vision import media as qm
 
@@ -82,7 +81,8 @@ def main():
             patches = np.split(qm.unpatchify_pixel_values(gold["pix"]), np.cumsum(sizes)[:-1])
             assert torch.equal(torch.cat([qm.pixel_values(p) for p in patches]), gold["pix"].float())
             gitems = [
-                qm.Qwen35Image(p, int(h), int(w), qm.cap_bucket(n)) for p, (_, h, w) in zip(patches, gold["grid"].tolist())
+                qm.Qwen35Image(p, int(h), int(w), qm.cap_bucket(n))
+                for p, (_, h, w) in zip(patches, gold["grid"].tolist())
             ]
             rows, pcc_gold = encode_vs_hf(gitems)
             torch.save({"grid": gold["grid"], "rows": rows}, os.path.join(a.out, f"{name}_vision.pt"))

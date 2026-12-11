@@ -29,8 +29,8 @@ from loguru import logger
 
 import ttnn
 from models.common.utility_functions import comp_pcc
-from models.demos.blackhole.qwen36.tt import column_prefill as cp
 from models.demos.blackhole.qwen36.tests.test_factory import parametrize_mesh_tp
+from models.demos.blackhole.qwen36.tt import column_prefill as cp
 
 BLOCK = 64
 PREFIX_ALIGN = 128

@@ -212,7 +212,9 @@ class DropInVisionTransformer(torch.nn.Module):
     def spatial_merge_size(self):
         return self.model_args.hf_config.vision_config.spatial_merge_size
 
-    def forward(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor, host_trim: bool = False, to_host: bool = False):
+    def forward(
+        self, pixel_values: torch.Tensor, grid_thw: torch.Tensor, host_trim: bool = False, to_host: bool = False
+    ):
         """
         Forward pass mimicking the Qwen3_5_VisionTransformerPretrainedModel interface.
 
