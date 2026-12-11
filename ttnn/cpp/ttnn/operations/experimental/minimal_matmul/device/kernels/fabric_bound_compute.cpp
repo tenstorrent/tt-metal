@@ -21,6 +21,17 @@
 #define IN0_SUB_CHUNKS 1
 #endif
 
+#ifdef GATHER_IN1
+#include "api/compute/experimental/matmul_custom.h"
+// The gathered tiles (in0_cb) are the right-hand operand of the tile multiply, which needs them as [K, N] tiles. With
+// TRANSPOSE_B the shard is [N, K / n] and the unpacker transposes them; otherwise they are [K, N] tiles already.
+#ifdef TRANSPOSE_B
+constexpr bool transpose_gathered = true;
+#else
+constexpr bool transpose_gathered = false;
+#endif
+#endif
+
 // Named apart from the ckernel copy_block() compute API, whose signature this would otherwise be ambiguous with
 void copy_block_to_cb(uint32_t in_cb, uint32_t out_cb, uint32_t M_block_tiles, uint32_t N_block_tiles) {
     CircularBuffer cb_out(out_cb);
@@ -441,6 +452,21 @@ void matmul_blocks(
             uint32_t in1_index = in1_index_offset;
 
             for (uint32_t inner_dim = 0; inner_dim < K_block_tiles; inner_dim++) {
+#ifdef GATHER_IN1
+                // in1_cb (the caller's in0) is the left operand and in0_cb (the gathered tiles, the caller's in1) the
+                // right one, one K step per call. kernel_main sets the right operand's column stride and keeps
+                // subblock_h >= subblock_w or subblock_h == 1.
+                matmul_block(
+                    in1_cb,
+                    in0_cb,
+                    in1_index,
+                    in0_index,
+                    dst_index,
+                    transpose_gathered /*transpose*/,
+                    subblock_h /*ct_dim*/,
+                    subblock_w /*rt_dim*/,
+                    1 /*kt_dim*/);
+#else
                 matmul_block(
                     in0_cb,
                     in1_cb,
@@ -451,11 +477,21 @@ void matmul_blocks(
                     subblock_w,
                     subblock_h,
                     K_block_tiles);
+#endif
                 in0_index++;
                 in1_index += full_N_block_tiles;
             }
             tile_regs_commit();
             tile_regs_wait();
+#ifdef GATHER_IN1
+            // DST holds subblock_w rows of subblock_h tiles.
+            for (uint32_t w = 0; w < subblock_w; w++) {
+                for (uint32_t h = 0; h < real_h; h++) {
+                    uint32_t out_tile_id = (M_start + h + m_out_tile_offset) * full_N_block_tiles + N_start + w;
+                    pack_tile<true>(w * subblock_h + h, out_cb, out_tile_id);
+                }
+            }
+#else
             uint32_t write_dst_index = 0;
             for (uint32_t h = 0; h < real_h; h++) {
                 uint32_t h_tile_id = M_start + h + m_out_tile_offset;
@@ -466,6 +502,7 @@ void matmul_blocks(
                     write_dst_index++;
                 }
             }
+#endif
             tile_regs_release();
 
             in1_index_offset += subblock_w;
@@ -522,6 +559,10 @@ void kernel_main() {
     CircularBuffer cb_in2(in2_cb);
 
     // compute_kernel_hw_startup must be the first compute API call (before SFPU/op inits).
+#ifdef GATHER_IN1
+    compute_kernel_hw_startup<SrcOrder::Reverse>(in1_cb, in0_cb, intermediate_cb);
+    matmul_init(in1_cb, in0_cb, transpose_gathered /*transpose*/);
+#else
     compute_kernel_hw_startup<SrcOrder::Reverse>(in0_cb, in1_cb, intermediate_cb);
 
 #ifdef SFPU_OP_INIT_ACTIVATION
@@ -529,6 +570,7 @@ void kernel_main() {
 #endif
 
     matmul_init(in0_cb, in1_cb);
+#endif
 
     constexpr uint32_t in0_block_num_tiles = M_block_tiles * K_block_tiles;
     constexpr uint32_t in1_block_num_tiles = K_block_tiles * N_block_tiles;
@@ -554,6 +596,23 @@ void kernel_main() {
             current_N_block_tiles = n_tile_end - n_tile;
             current_subblock_w = std::min(current_N_block_tiles, subblock_w);
 
+#ifdef GATHER_IN1
+            // The multiply takes subblock_h >= subblock_w or subblock_h == 1 (see the column stride). An output block
+            // of a short last M block that is neither goes one tile row at a time.
+            current_subblock_h = std::min(current_M_block_tiles, subblock_h);
+            if (current_subblock_h < current_subblock_w) {
+                current_subblock_h = 1;
+            }
+            matmul_block_init(
+                in1_cb,
+                in0_cb,
+                transpose_gathered /*transpose*/,
+                current_subblock_h /*ct_dim*/,
+                current_subblock_w /*rt_dim*/,
+                1 /*kt_dim*/);
+            reconfig_data_format(in0_cb, in1_cb);
+            matmul_set_in1_column_stride(in0_cb, K_block_tiles);
+#else
             matmul_block_init(
                 in0_cb,
                 in1_cb,
@@ -562,6 +621,7 @@ void kernel_main() {
                 current_subblock_h /*rt_dim*/,
                 K_block_tiles /*kt_dim*/);
             reconfig_data_format(in1_cb, in0_cb);
+#endif
             pack_reconfig_data_format(intermediate_cb);
             // Accumulation buffer
             cb_intermediate.reserve_back(out_block_num_tiles);
@@ -636,6 +696,9 @@ void kernel_main() {
 
             cb_intermediate.push_back(out_block_num_tiles);
             PACK((llk_pack_reconfig_l1_acc(0)));
+#ifdef GATHER_IN1
+            matmul_set_in1_column_stride(in0_cb, 1);
+#endif
 
 #ifdef FUSE_SWIGLU
             // SwiGLU collapses the interleaved gate/up block to half its N width.

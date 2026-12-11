@@ -90,15 +90,19 @@ def plan_media_splice(
     chunk_of = torch.arange(len(chunks)).repeat_interleave(chunk_local).expand(sp, -1)
     flat_pos = positions.flatten()
 
+    ref_rows = [rows_of(ref) for ref in refs]
     flats, ref_id, row_in_ref = [], [], []
     for j, ref in enumerate(refs):
+        if len(ref_rows[j]) != ref.num_tokens:
+            raise ValueError(f"{ref}: rows_of returned {len(ref_rows[j])} rows")
         c = chunks[ref.chunk_index]
         lo, hi = max(ref.start_pos, c.actual_start), min(ref.end_pos, c.actual_end)
         sel = ((chunk_of == ref.chunk_index) & (positions >= lo) & (positions < hi)).flatten().nonzero().flatten()
         flats.append(sel)
         ref_id.append(torch.full_like(sel, j))
         row_in_ref.append(flat_pos[sel] - ref.start_pos)
-    flats, ref_id, row_in_ref = torch.cat(flats), torch.cat(ref_id), torch.cat(row_in_ref)
+    cat = lambda ts: torch.cat(ts) if ts else torch.zeros(0, dtype=torch.long)
+    flats, ref_id, row_in_ref = cat(flats), cat(ref_id), cat(row_in_ref)
 
     # Slot 0 of every row stays zero. Each SP row's slots are 1..count in order, so consecutive media rows fill
     # consecutive slots and a run is one copy rather than a strided scatter.
@@ -132,5 +136,5 @@ def plan_media_splice(
     runs = []
     for a, b in zip(starts, starts[1:] + [flats.numel()]):
         first = int(row_in_ref[a])
-        runs.append(Run(int(sp_row[a]), int(slot[a]), rows_of(refs[int(ref_id[a])])[first : first + b - a]))
+        runs.append(Run(int(sp_row[a]), int(slot[a]), ref_rows[int(ref_id[a])][first : first + b - a]))
     return SplicePlan(height, lookup, is_img, runs)

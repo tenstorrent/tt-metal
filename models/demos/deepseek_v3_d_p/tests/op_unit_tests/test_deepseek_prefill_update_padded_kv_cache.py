@@ -450,20 +450,20 @@ def test_update_padded_kv_cache_full_mesh_rejects_axis_topology(mesh_device, exp
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="torus-xy-8x4",
         ),
-        # One 4x4 prefill stage (a Galaxy tray half): the cache's sequence is split over mesh axis 1.
+        # One 4x4 prefill stage (a Galaxy tray half): the cache's sequence is split over mesh axis 0.
         pytest.param(
             (4, 4),
             torus_x_device_params(),
-            1,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp1",
+            id="torus-x-4x4",
         ),
         pytest.param(
             (4, 4),
             torus_xy_device_params(),
-            1,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-xy-4x4-sp1",
+            id="torus-xy-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -616,21 +616,21 @@ def test_update_padded_kv_cache_single_iteration_prefill(
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="torus-xy-8x4",
         ),
-        # One 4x4 prefill stage (a Galaxy tray half), SP on mesh axis 1: chip (t, s) holds stripe s*tp + t,
-        # which the cache's row-major topology label does not describe.
+        # One 4x4 prefill stage (a Galaxy tray half), SP on mesh axis 0: chip (s, t) holds stripe s*tp + t,
+        # the cache's row-major order.
         pytest.param(
             (4, 4),
             torus_x_device_params(),
-            1,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp1",
+            id="torus-x-4x4",
         ),
         pytest.param(
             (4, 4),
             torus_xy_device_params(),
-            1,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-xy-4x4-sp1",
+            id="torus-xy-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -640,7 +640,7 @@ def test_update_padded_kv_cache_tp_deduped_round_trip(mesh_device, device_params
     """KV dedup round trip: write consecutive chunks of known tokens into a TP-deduped cache with
     update_padded_kv_cache(tp_axis=...), read it back through striped_cache_to_host, undo the block-cyclic
     layout, and require every written row at its natural position, bit-exact. Writer and host reader then
-    agree on the stripe order for SP on either mesh axis; test_mla_chunked_prefill's tp_sharded rows check
+    agree on the stripe order; test_mla_chunked_prefill's tp_sharded rows check
     ring_mla's split-KV reads against the same writer."""
     tp_axis = 1 - sp_axis
     sp, tp = mesh_device.shape[sp_axis], mesh_device.shape[tp_axis]
@@ -744,9 +744,9 @@ def _rotated_chip_positions(kv_actual, sp, chunk_local):
         pytest.param(
             (8, 4), 0, marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"), id="8x4"
         ),
-        # One 4x4 prefill stage (a Galaxy tray half): the cache's sequence is split over mesh axis 1.
+        # One 4x4 prefill stage (a Galaxy tray half): the cache's sequence is split over mesh axis 0.
         pytest.param(
-            (4, 4), 1, marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"), id="4x4-sp1"
+            (4, 4), 0, marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"), id="4x4"
         ),
     ],
     indirect=["mesh_device"],

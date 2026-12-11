@@ -12,7 +12,9 @@
 
 #include "ttnn/operations/ccl/shared_with_host/ccl_runtime_args.hpp"
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
+#include "api/tensor/tensor_accessor.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "cpp/ttnn/operations/ccl/common/kernels/minimal_ccl_common.hpp"
@@ -29,6 +31,7 @@ constexpr uint32_t chunk_tiles = get_compile_time_arg_val(6);
 constexpr uint32_t in_pages_per_packet = get_compile_time_arg_val(7);
 constexpr uint32_t out_pages_per_packet = get_compile_time_arg_val(8);
 constexpr uint32_t reduction_cb_id = get_compile_time_arg_val(9);
+constexpr auto out_args = TensorAccessorArgs<10>();
 
 FORCE_INLINE void send_chunk_packet(
     tt::tt_fabric::WorkerToFabricEdmSender& connection,
@@ -59,8 +62,8 @@ void kernel_main() {
     const uint32_t bwd_range = get_arg_val<uint32_t>(arg_idx++);
     const size_t rs_arg_base = arg_idx;  // per chunk: (noc x << 16 | y), (direction << 8 | hops)
     arg_idx += 2 * num_rs_chunks;
-    const size_t ag_arg_base = arg_idx;  // per chunk: (noc x << 16 | y)
-    arg_idx += num_ag_chunks;
+    const size_t ag_arg_base = arg_idx;  // per chunk: (noc x << 16 | y), output shard id
+    arg_idx += 2 * num_ag_chunks;
 
     // Only start the open here; open_finish (a barrier) runs after the header setup below.
     auto fabric_connection =
@@ -69,8 +72,12 @@ void kernel_main() {
 
     const uint32_t sem_addr = get_common_arg_val<uint32_t>(ttnn::ccl::AllReduceSemaphoreCommonArgs::semaphore);
     const uint32_t out_addr = get_common_arg_val<uint32_t>(1);
+
+    Noc noc;
+    CircularBuffer cb_reduction(reduction_cb_id);
+    const auto out_tensor = TensorAccessor(out_args, out_addr);
     // Our slot in every owner's reduction buffer (same address on every core and device).
-    const uint32_t slot_addr = get_write_ptr(reduction_cb_id) + my_chip_id * chunk_tiles * in_page_size;
+    const uint32_t slot_addr = cb_reduction.get_write_ptr() + my_chip_id * chunk_tiles * in_page_size;
 
     CircularBuffer cb_packet_header(reserved_packet_header_cb_id);
     CircularBuffer cb_rs(cb_rs_id);
@@ -114,7 +121,7 @@ void kernel_main() {
                 n * in_page_size,
                 t + n >= chunk_tiles);
             // The header (and payload) must have left L1 before the header is rewritten.
-            noc_async_writes_flushed();
+            noc.async_writes_flushed();
         }
         cb_rs.pop_front(chunk_tiles);
     }
@@ -132,13 +139,15 @@ void kernel_main() {
         cb_ag.wait_front(num_ag_chunks * chunk_tiles);
         uint32_t l1_read_addr = cb_ag.get_read_ptr();
         for (uint32_t j = 0; j < num_ag_chunks; j++) {
-            const uint32_t xy = get_arg_val<uint32_t>(ag_arg_base + j);
+            const uint32_t xy = get_arg_val<uint32_t>(ag_arg_base + 2 * j);
+            const uint32_t out_shard_id = get_arg_val<uint32_t>(ag_arg_base + 2 * j + 1);
             const uint8_t noc_x = xy >> 16;
             const uint8_t noc_y = xy & 0xFFFF;
             const uint64_t sem_noc_addr = safe_get_noc_addr(noc_x, noc_y, sem_addr, 0);
             for (uint32_t t = 0; t < chunk_tiles; t += out_pages_per_packet) {
                 const uint32_t n = std::min(out_pages_per_packet, chunk_tiles - t);
-                const uint64_t dest_noc_addr = safe_get_noc_addr(noc_x, noc_y, out_addr + t * out_page_size, 0);
+                // The packet header needs the destination as a NoC 0 address. Ask the accessor for NoC 0.
+                const uint64_t dest_noc_addr = out_tensor.get_shard_noc_addr(out_shard_id, t * out_page_size, 0);
                 const bool last = t + n >= chunk_tiles;
                 if (fwd_range > 0) {
                     send_chunk_packet(
@@ -160,7 +169,7 @@ void kernel_main() {
                         n * out_page_size,
                         last);
                 }
-                noc_async_writes_flushed();
+                noc.async_writes_flushed();
             }
             l1_read_addr += chunk_tiles * out_page_size;
         }
@@ -173,5 +182,5 @@ void kernel_main() {
     if (fabric_connection.is_logically_connected()) {
         fabric_connection.close_finish();
     }
-    noc_async_write_barrier();
+    noc.async_write_barrier();
 }

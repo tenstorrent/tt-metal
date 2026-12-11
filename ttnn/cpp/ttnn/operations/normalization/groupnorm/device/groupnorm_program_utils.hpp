@@ -59,6 +59,12 @@ bool groupnorm_needs_fp32_reconfig(std::initializer_list<tt::DataFormat> reconfi
 // the two-pass GroupNorm path.
 bool groupnorm_use_sfpu_local_combine(bool use_welford, tt::ARCH arch, bool fp32_dest_acc_en, uint32_t tile_width);
 
+// Welford row_stats_normalize CB (c_1); the replay-plan footprint must use the same condition.
+inline bool groupnorm_uses_row_stats_cb(
+    bool use_welford, bool fp32_sfpu_normalizer, uint32_t channels_per_group, uint32_t tile_width) {
+    return use_welford && !fp32_sfpu_normalizer && channels_per_group < tile_width;
+}
+
 // Geometry shared by the interleaved program factories and their replay selector. Keeping these
 // values together ensures the program hash prices the same per-core workload that the descriptor
 // eventually constructs.
@@ -122,9 +128,10 @@ struct GroupNormInterleavedCbFootprint {
     std::uint64_t partial_stats = 0;
     std::uint64_t global_stats = 0;
     std::uint64_t normalisation_stats = 0;
+    std::uint64_t row_stats = 0;
     constexpr std::uint64_t total_with_input(std::uint64_t input) const {
         return input + output + input_staging + untilize_output + epsilon + gamma + beta + input_mask + repack + x +
-               xmm + xmm3 + partial_stats + global_stats + normalisation_stats;
+               xmm + xmm3 + partial_stats + global_stats + normalisation_stats + row_stats;
     }
 };
 

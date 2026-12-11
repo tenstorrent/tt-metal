@@ -55,6 +55,7 @@ def test_positions_match_the_chunk_layout(sp, chunk_local):
 @pytest.mark.parametrize(
     "chunks,refs",
     [
+        pytest.param([PrefillChunk(0, 0, C)], [], id="no_images"),
         pytest.param([PrefillChunk(0, 0, C)], [ref(0, 10, 40, 1)], id="inside_one_chunk"),
         pytest.param([PrefillChunk(0, 0, C)], [ref(0, 3, 20, 1), ref(0, 40, 30, 2), ref(0, 100, 12, 3)], id="several"),
         pytest.param([PrefillChunk(0, 0, C)], [ref(0, 100, 300, 1)], id="image_head"),
@@ -129,3 +130,17 @@ def test_warm_plan_reaches_the_tallest_table(n_chunks, by_position):
     for height, refs in plan:
         assert plan_media_splice(refs, chunks, zeros, SP, LOCAL, by_position).height == height
     assert plan[-1][0] == table_height(n_chunks * C // SP + 1)
+
+
+@pytest.mark.parametrize("n", [15, 17])
+def test_a_value_of_the_wrong_length_is_refused(n, expect_error):
+    rows = u16(torch.zeros(n, HIDDEN, dtype=torch.bfloat16))
+    with expect_error(ValueError, f"rows_of returned {n} rows"):
+        plan_media_splice([ref(0, 10, 16, 1)], [PrefillChunk(0, 0, C)], lambda r: rows, SP, LOCAL)
+
+
+@pytest.mark.parametrize("by_position", [False, True], ids=["2d", "1d"])
+def test_no_refs_plans_no_image_rows(by_position):
+    plan = plan_media_splice([], [PrefillChunk(0, 0, C)], None, SP, LOCAL, by_position)
+    assert plan.height == table_height(1) and plan.runs == []
+    assert not plan.lookup.any() and not plan.is_img.any()
