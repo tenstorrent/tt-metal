@@ -7,6 +7,8 @@
 
 #include <cstdint>
 
+#include "indexer_fused_args.hpp"
+
 namespace indexer_fused {
 
 enum Part : uint32_t { PART_K = 0, PART_W = 1 };
@@ -134,7 +136,7 @@ inline uint32_t for_each_send(const Geometry& g, uint32_t r0, uint32_t rows, uin
         const uint32_t part = cls & 1;
         const uint32_t kind = (cls >> 1) & 1 ? RELAY : START;
         const uint32_t dir = cls >> 2;
-        const uint32_t ntiles = part == PART_K ? 4 : Hw;
+        const uint32_t ntiles = part == PART_K ? kTileRowTiles : Hw;
         for (uint32_t i = 0; i < rows; ++i) {
             const Role r = role_of(g, part, r0 + i);
             if (r.kind != kind || (kind == RELAY && r.dir != dir)) {
@@ -171,7 +173,7 @@ inline Expected expected_arrivals(const Geometry& g, uint32_t r0, uint32_t rows)
 // k rotation of SP chip s: the boundary chip (kv / S) % sp starts mid-slab, kv % S rows in.
 inline uint32_t rotation_tiles(uint32_t kv, uint32_t S, uint32_t sp, uint32_t s) {
     const uint32_t boundary = (kv / S) % sp;
-    return s == boundary ? (kv % S) / 32 : 0;
+    return s == boundary ? (kv % S) / kTileDim : 0;
 }
 
 // First local row of SP chip s after the KV-pad-aware rotation.
@@ -217,7 +219,7 @@ constexpr uint32_t qr_cs_round(uint32_t b, uint32_t c, uint32_t nkb, uint32_t nc
 
 // Global position of the first row of tile-row m on SP chip s.
 inline uint32_t row_position(uint32_t kv, uint32_t S, uint32_t sp, uint32_t s, uint32_t m) {
-    const uint32_t lr = update_rows(kv, S, sp, s) + 32 * m;
+    const uint32_t lr = update_rows(kv, S, sp, s) + (kTileDim * m);
     return (lr / S) * (sp * S) + s * S + lr % S;
 }
 

@@ -41,6 +41,7 @@
 #include "indexer_fused_roles.hpp"
 #include "indexer_fused_rope.hpp"
 #include "key_ln_sfpu.hpp"
+#include "indexer_fused_dest_reuse_bcast.hpp"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/tile_move_copy.h"
 
@@ -48,13 +49,16 @@ namespace ckl = indexer_fused_ckl;
 using namespace indexer_fused;
 
 namespace ct = indexer_fused::a_compute_ct;
+// The fp32 k row is held in DEST[0..kTileRowTiles) for the FIN sum and the key LayerNorm (one DEST window).
+static_assert(kTileRowTiles == 4, "key_ln_sfpu and the k FIN row's DEST window are laid out for a 4-tile row");
 constexpr uint32_t cb_hidden_band = get_compile_time_arg_val(ct::CB_HIDDEN_BAND);
 constexpr uint32_t cb_wk_block = get_compile_time_arg_val(ct::CB_WK_BLOCK);
 constexpr uint32_t cb_wp_block = get_compile_time_arg_val(ct::CB_WP_BLOCK);
 constexpr uint32_t cb_meta = get_compile_time_arg_val(ct::CB_META);
 constexpr uint32_t cb_gamma = get_compile_time_arg_val(ct::CB_GAMMA);
 constexpr uint32_t cb_beta = get_compile_time_arg_val(ct::CB_BETA);
-constexpr uint32_t cb_reduce_scaler = get_compile_time_arg_val(ct::CB_REDUCE_SCALER);
+constexpr uint32_t cb_ident =
+    get_compile_time_arg_val(ct::CB_IDENT);  // I @ arrival: the in-DEST k sum (reader fills it)
 constexpr uint32_t cb_land_k_fwd = get_compile_time_arg_val(ct::CB_LAND_K_FWD);
 constexpr uint32_t cb_land_k_bwd = cb_land_k_fwd + 1;
 constexpr uint32_t cb_land_w_fwd = cb_land_k_fwd + 2;
@@ -62,7 +66,7 @@ constexpr uint32_t cb_land_w_bwd = cb_land_k_fwd + 3;
 constexpr uint32_t cb_k_partial = get_compile_time_arg_val(ct::CB_K_PARTIAL);
 constexpr uint32_t cb_w_partial = get_compile_time_arg_val(ct::CB_W_PARTIAL);
 constexpr uint32_t cb_kw_send = get_compile_time_arg_val(ct::CB_KW_SEND);
-constexpr uint32_t cb_ln_stat = get_compile_time_arg_val(ct::CB_LN_STAT);
+constexpr uint32_t cb_fp32_srca_fmt = get_compile_time_arg_val(ct::CB_FP32_SRCA_FMT);
 constexpr uint32_t cb_k_cache = get_compile_time_arg_val(ct::CB_K_CACHE);
 constexpr uint32_t cb_weights_out = get_compile_time_arg_val(ct::CB_WEIGHTS_OUT);
 constexpr uint32_t R = get_compile_time_arg_val(ct::R);
@@ -85,9 +89,6 @@ constexpr uint32_t cb_relay_acc = get_compile_time_arg_val(ct::CB_RELAY_ACC);
 constexpr uint32_t row_blocks = get_compile_time_arg_val(ct::ROW_BLOCKS);
 constexpr uint32_t num_k_blocks = Kt_a / kb_a;
 constexpr uint32_t Rp = rows_per_block(R, row_blocks);
-// The identity tile (I @ arrival) for the in-DEST k sum; the reader fills it.
-constexpr uint32_t cb_ident = cb_reduce_scaler;
-
 using ckl::Dst;
 using ckl::InputTileMapping;
 using ckl::PopPolicy;
@@ -198,55 +199,37 @@ ALWI void acc_entry(DataflowBuffer& land, DataflowBuffer& out, uint32_t base, ui
             ckl::L1Accumulation::AddToExisting)>{out, ckl::StridedTileRange{out_base, n}});
 }
 
-// DEST[0..3] += I @ land[i * 4 .. i * 4 + 3]: a bf16 arrival added into the fp32 row held in DEST by the FPU (the
+// DEST[0..kTileRowTiles) += I @ row i of land: a bf16 arrival added into the fp32 row held in DEST by the FPU (the
 // matmul accumulates in fp32; the arrival sits in SrcA, the identity in SrcB, so HiFi2 covers it exactly).
 template <uint32_t cb_land>
 ALWI void acc_arrival_dest(uint32_t i) {
     reconfig_data_format(cb_land, cb_ident);
     matmul_init(cb_ident, cb_land);
-    for (uint32_t j = 0; j < 4; ++j) {
-        matmul_tiles(cb_ident, cb_land, 0, i * 4 + j, j);
+    for (uint32_t j = 0; j < kTileRowTiles; ++j) {
+        matmul_tiles(cb_ident, cb_land, 0, i * kTileRowTiles + j, j);
     }
-}
-
-// FPU op on a DEST tile (moved to SrcA) with a row-broadcast CB operand in SrcB.
-template <EltwiseBinaryType op>
-ALWI void reuse_bcast_row_init(uint32_t cb) {
-    UNPACK((llk_unpack_A_init<BroadcastType::ROW, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(false, false, cb)));
-    MATH((llk_math_eltwise_binary_init<op, BroadcastType::ROW, MATH_FIDELITY, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
-        cb, cb, 0)));
-}
-
-template <EltwiseBinaryType op>
-ALWI void reuse_bcast_row_tile(uint32_t cb, uint32_t itile, uint32_t idst) {
-    UNPACK((llk_unpack_A<BroadcastType::ROW, true, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb, itile)));
-    MATH((llk_math_eltwise_binary<
-          op,
-          BroadcastType::ROW,
-          DST_ACCUM_MODE,
-          (op == EltwiseBinaryType::ELWMUL) ? MATH_FIDELITY : MathFidelity::LoFi,
-          EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb, cb, idst, true)));
 }
 
 // Key LayerNorm of the fp32 row in DEST[0..3], in place: SFPU mean / rstd / normalize (key_ln_sfpu.hpp), then
 // * gamma and + beta on the FPU with the DEST tile as SrcA and the row-broadcast affine tile as SrcB.
-// Raw LLK, one DEST window: the helpers (ckl::reduce x2, sub, square, mul x2, add) would take seven CB round trips of
-// R x 4 fp32 tiles, since no helper keeps a row in DEST across a row reduce and DestReuseBinary has no broadcast CB
-// operand. FIN + LayerNorm on one core is about 1.4x faster this way.
+// One DEST window (key_ln_sfpu.hpp and indexer_fused_dest_reuse_bcast.hpp wrap the LLK calls): the helpers
+// (ckl::reduce x2, sub, square, mul x2, add) would take seven CB round trips of R x 4 fp32 tiles, since no helper
+// keeps a row in DEST across a row reduce and DestReuseBinary has no broadcast CB operand. FIN + LayerNorm on one core
+// is about 1.4x faster this way.
 ALWI void key_ln_dest() {
-    MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-    MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::calculate_key_ln<eps_bits>, 0, VectorMode::RC_custom)));
+    key_ln_tile_init();
+    key_ln_tile<eps_bits>();
     // SrcA takes its format from a plain fp32 CB: the unpack-to-dest partial's format moves DEST to SrcA at bf16
     // precision.
-    reconfig_data_format(cb_ln_stat, cb_gamma);
-    reuse_bcast_row_init<EltwiseBinaryType::ELWMUL>(cb_gamma);
-    for (uint32_t j = 0; j < 4; ++j) {
-        reuse_bcast_row_tile<EltwiseBinaryType::ELWMUL>(cb_gamma, j, j);
+    reconfig_data_format(cb_fp32_srca_fmt, cb_gamma);
+    dest_reuse_bcast_row_init<EltwiseBinaryType::ELWMUL>(cb_gamma);
+    for (uint32_t j = 0; j < kTileRowTiles; ++j) {
+        dest_reuse_bcast_row_tile<EltwiseBinaryType::ELWMUL>(cb_gamma, j, j);
     }
     reconfig_data_format_srcb(cb_gamma, cb_beta);
-    reuse_bcast_row_init<EltwiseBinaryType::ELWADD>(cb_beta);
-    for (uint32_t j = 0; j < 4; ++j) {
-        reuse_bcast_row_tile<EltwiseBinaryType::ELWADD>(cb_beta, j, j);
+    dest_reuse_bcast_row_init<EltwiseBinaryType::ELWADD>(cb_beta);
+    for (uint32_t j = 0; j < kTileRowTiles; ++j) {
+        dest_reuse_bcast_row_tile<EltwiseBinaryType::ELWADD>(cb_beta, j, j);
     }
 }
 
@@ -262,13 +245,6 @@ ALWI void kw_partial(Buf& band, Buf& w, Buf& out, uint32_t cols, uint32_t out_cb
         ckl::matmul_config::InitMode::Short,
         ckl::InputPolicy::WaitAndPopPerKBlock,
         ckl::InputPolicy::WaitAndPopPerKBlock,
-        ckl::NoPostCompute,
-        ckl::NoPreKBlock,
-        ckl::NoPostKBlock,
-        0,
-        ckl::NoKBlockInnerDimFn,
-        ckl::NoIn0Source,
-        ckl::NoIn1BaseOffset,
         true>(band, w, out, out, ckl::MatmulBlockShape::of(Rp, 1, 1, cols, kb_a, num_k_blocks));
     // The Interm + packer_l1_acc path leaves the packer accumulating into L1 (indexer_fused_matmul_block.hpp) and the
     // helper has no reset; every later pack of this kernel must overwrite.
@@ -306,7 +282,7 @@ void kernel_main() {
         bool landed[2][2] = {{false, false}, {false, false}};
         auto front_landing = [&](uint32_t part, uint32_t dir) {
             if (!landed[part][dir]) {
-                cb_wait_front(cb_land_k_fwd + 2 * part + dir, Rp * (part == PART_K ? 4 : Hw));
+                cb_wait_front(cb_land_k_fwd + 2 * part + dir, Rp * (part == PART_K ? kTileRowTiles : Hw));
                 landed[part][dir] = true;
             }
         };
@@ -322,11 +298,11 @@ void kernel_main() {
         // ---- k partial, k STARTs ----
         {
             DeviceZoneScopedN("a_kmm");
-            kw_partial(band, wk, kpart, 4, cb_k_partial);
+            kw_partial(band, wk, kpart, kTileRowTiles, cb_k_partial);
         }
         for (uint32_t i = 0; i < rows_b; ++i) {
             if (role_of(geo, PART_K, rb0 + i).kind == START) {
-                copy_entry<cb_k_partial, cb_kw_send>(kpart, send, i * 4, 4);
+                copy_entry<cb_k_partial, cb_kw_send>(kpart, send, i * kTileRowTiles, kTileRowTiles);
             }
         }
         {
@@ -337,17 +313,17 @@ void kernel_main() {
                     if (r.kind != RELAY || r.dir != dir) {
                         continue;
                     }
-                    cb_reserve_back(cb_relay_acc, 4);
-                    seed_entry<cb_k_partial, cb_relay_acc>(kpart, racc, i * 4, 0, 4);
+                    cb_reserve_back(cb_relay_acc, kTileRowTiles);
+                    seed_entry<cb_k_partial, cb_relay_acc>(kpart, racc, i * kTileRowTiles, 0, kTileRowTiles);
                     front_landing(PART_K, dir);
                     if (dir == FWD) {
-                        acc_entry<cb_land_k_fwd, cb_relay_acc>(lkf, racc, i * 4, 0, 4);
+                        acc_entry<cb_land_k_fwd, cb_relay_acc>(lkf, racc, i * kTileRowTiles, 0, kTileRowTiles);
                     } else {
-                        acc_entry<cb_land_k_bwd, cb_relay_acc>(lkb, racc, i * 4, 0, 4);
+                        acc_entry<cb_land_k_bwd, cb_relay_acc>(lkb, racc, i * kTileRowTiles, 0, kTileRowTiles);
                     }
-                    cb_push_back(cb_relay_acc, 4);
+                    cb_push_back(cb_relay_acc, kTileRowTiles);
                     ckl::eltwise_chain(
-                        ckl::IterationShape::tiles(4),
+                        ckl::IterationShape::tiles(kTileRowTiles),
                         ckl::CopyTile<
                             ckl::input(cb_relay_acc, WaitPolicy::Upfront, PopPolicy::AtEnd, InputTileMapping::Block),
                             Dst::D0>{racc},
@@ -378,8 +354,8 @@ void kernel_main() {
                 constexpr uint32_t cb_ln_out = rope ? cb_k_norm : cb_k_cache;
                 if (!consts_fronted) {
                     cb_wait_front(cb_ident, 1);
-                    cb_wait_front(cb_gamma, 4);
-                    cb_wait_front(cb_beta, 4);
+                    cb_wait_front(cb_gamma, kTileRowTiles);
+                    cb_wait_front(cb_beta, kTileRowTiles);
                 }
                 for (uint32_t i = 0; i < rows_b; ++i) {
                     const uint32_t m = rb0 + i;
@@ -394,8 +370,8 @@ void kernel_main() {
                     // with fewer hops first.
                     reconfig_data_format_srca(cb_k_partial);
                     copy_init(cb_k_partial);
-                    for (uint32_t j = 0; j < 4; ++j) {
-                        copy_tile(cb_k_partial, i * 4 + j, j);
+                    for (uint32_t j = 0; j < kTileRowTiles; ++j) {
+                        copy_tile(cb_k_partial, i * kTileRowTiles + j, j);
                     }
                     for (uint32_t pass = 0; pass < 2; ++pass) {
                         const bool use_fwd = pass == 0 ? fwd_near : !fwd_near && r.expect_fwd;
@@ -413,14 +389,14 @@ void kernel_main() {
                         key_ln_dest();
                     }
                     tile_regs_commit();
-                    cb_reserve_back(cb_ln_out, 4);
+                    cb_reserve_back(cb_ln_out, kTileRowTiles);
                     tile_regs_wait();
                     pack_reconfig_data_format(cb_ln_out);
-                    for (uint32_t j = 0; j < 4; ++j) {
+                    for (uint32_t j = 0; j < kTileRowTiles; ++j) {
                         pack_tile(j, cb_ln_out);
                     }
                     tile_regs_release();
-                    cb_push_back(cb_ln_out, 4);
+                    cb_push_back(cb_ln_out, kTileRowTiles);
                 }
                 if constexpr (rope) {
                     DataflowBuffer knorm(cb_k_norm), cs(cb_rope_cs), rot(cb_rot), trans(cb_trans), ext(cb_rot_ext);
@@ -428,12 +404,13 @@ void kernel_main() {
                     if (!consts_fronted) {
                         build_rot_ext<cb_trans, cb_rot, cb_rot_ext>(trans, rot, ext);
                     }
-                    cb_wait_front(cb_k_norm, n_fin * 4);
-                    cb_wait_front(cb_rope_cs, n_fin * 4);
+                    cb_wait_front(cb_k_norm, n_fin * kTileRowTiles);
+                    cb_wait_front(cb_rope_cs, n_fin * kRopeCsTiles);
+                    // cb_rope_cs holds the rows' cos, then their sin.
                     rope_rotate_block<cb_k_norm, cb_rope_cs, cb_rope_in, cb_rot_ext, cb_k_cache>(
-                        knorm, cs, rin, ext, kcache, n_fin, 1, 0, 4, 0, 2 * n_fin);
-                    cb_pop_front(cb_k_norm, n_fin * 4);
-                    cb_pop_front(cb_rope_cs, n_fin * 4);
+                        knorm, cs, rin, ext, kcache, n_fin, 1, 0, kTileRowTiles, 0, kRopeRotTiles * n_fin);
+                    cb_pop_front(cb_k_norm, n_fin * kTileRowTiles);
+                    cb_pop_front(cb_rope_cs, n_fin * kRopeCsTiles);
                     if (b + 1 < row_blocks && n_fin < Rp) {
                         // rope_rotate_block addresses these by index: pad each to its end, so the next block's rows
                         // start at the bases again (the reader pads cb_rope_cs).
@@ -443,10 +420,10 @@ void kernel_main() {
                             cb_wait_front(cb, tiles);
                             cb_pop_front(cb, tiles);
                         };
-                        pad_own(cb_k_norm, (Rp - n_fin) * 4);
-                        pad_own(cb_rope_in, (Rp - n_fin) * rope_detail::ROPE_K);
-                        cb_wait_front(cb_rope_cs, (Rp - n_fin) * 4);
-                        cb_pop_front(cb_rope_cs, (Rp - n_fin) * 4);
+                        pad_own(cb_k_norm, (Rp - n_fin) * kTileRowTiles);
+                        pad_own(cb_rope_in, (Rp - n_fin) * kRopeK);
+                        cb_wait_front(cb_rope_cs, (Rp - n_fin) * kRopeCsTiles);
+                        cb_pop_front(cb_rope_cs, (Rp - n_fin) * kRopeCsTiles);
                     }
                 }
                 consts_fronted = true;
@@ -483,12 +460,12 @@ void kernel_main() {
                     r, wpart, lwf, lwb, wout, i * Hw, Hw);
             }
         }
-        cb_pop_front(cb_k_partial, Rp * 4);
+        cb_pop_front(cb_k_partial, Rp * kTileRowTiles);
         cb_pop_front(cb_w_partial, Rp * Hw);
         for (uint32_t part = 0; part < 2; ++part) {
             for (uint32_t dir = 0; dir < 2; ++dir) {
                 if (landed[part][dir]) {
-                    cb_pop_front(cb_land_k_fwd + 2 * part + dir, Rp * (part == PART_K ? 4 : Hw));
+                    cb_pop_front(cb_land_k_fwd + 2 * part + dir, Rp * (part == PART_K ? kTileRowTiles : Hw));
                 }
             }
         }
@@ -496,7 +473,7 @@ void kernel_main() {
             // Pad cb_kw_send to its end: the next block's entries start at its base again.
             const uint32_t used =
                 for_each_send(geo, rb0, rows_b, Hw, [](uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {});
-            const uint32_t pad = Rp * (4 + Hw) - used;
+            const uint32_t pad = Rp * (kTileRowTiles + Hw) - used;  // Rp x the planner's E
             if (pad > 0) {
                 cb_reserve_back(cb_kw_send, pad);
                 cb_push_back(cb_kw_send, pad);
@@ -504,11 +481,11 @@ void kernel_main() {
         }
     }
     if (consts_fronted) {
-        cb_pop_front(cb_gamma, 4);
-        cb_pop_front(cb_beta, 4);
+        cb_pop_front(cb_gamma, kTileRowTiles);
+        cb_pop_front(cb_beta, kTileRowTiles);
         cb_pop_front(cb_ident, 1);
         if constexpr (rope) {
-            cb_pop_front(cb_rot_ext, 24);
+            cb_pop_front(cb_rot_ext, kRopeExtTiles);
         }
     }
 }

@@ -34,13 +34,6 @@ using tt::tt_metal::TensorMemoryLayout;
 
 constexpr const char* kRopeKeys[] = {"cos_matrix", "sin_matrix", "trans_matrix"};
 
-struct Resolved {
-    IndexerFusedParams params;
-    std::shared_ptr<const planner::Plan> plan;
-    tt::tt_metal::distributed::MeshDevice* mesh = nullptr;
-    std::optional<Tensor> cos, sin, trans;
-};
-
 [[noreturn]] void value_error(const std::string& message) { throw std::invalid_argument(message); }
 
 // The value is formatted only when the call is refused: a supported call builds no string.
@@ -52,14 +45,20 @@ void refuse_unless(bool supported, std::string_view axis, const Value& value, st
     }
 }
 
-// list(t.shape)[-len(expected):] == expected
-bool tail_equals(const ttnn::Shape& shape, const std::vector<uint32_t>& expected) {
-    if (shape.rank() < expected.size()) {
+// shape == (1, ..., 1, <free_dims any>, *tail): the trailing dims match, the free_dims dims before them may hold
+// anything (the cos / sin rows), every dim before those is 1. A stacked tensor (e.g. a per-layer wk) does not pass.
+bool shape_is(const ttnn::Shape& shape, const std::vector<uint32_t>& tail, size_t free_dims = 0) {
+    if (shape.rank() < tail.size() + free_dims) {
         return false;
     }
-    const size_t off = shape.rank() - expected.size();
-    for (size_t i = 0; i < expected.size(); ++i) {
-        if (shape[off + i] != expected[i]) {
+    const size_t off = shape.rank() - tail.size();
+    for (size_t i = 0; i < tail.size(); ++i) {
+        if (shape[off + i] != tail[i]) {
+            return false;
+        }
+    }
+    for (size_t i = 0; i + free_dims < off; ++i) {
+        if (shape[i] != 1) {
             return false;
         }
     }
@@ -104,6 +103,14 @@ struct Positions {
     std::optional<Tensor> slot, kv, valid;
     bool scalar = false;
     uint32_t slot_value = 0, kv_value = 0, valid_value = 0;
+};
+
+struct Resolved {
+    IndexerFusedParams params;
+    std::shared_ptr<const planner::Plan> plan;
+    tt::tt_metal::distributed::MeshDevice* mesh = nullptr;
+    std::optional<Tensor> cos, sin, trans;
+    Positions positions;
 };
 
 Positions resolve_positions(
@@ -161,8 +168,7 @@ void check_cache_rows(const planner::Plan& plan, uint32_t kv, uint32_t valid, co
     }
     const uint32_t chunk = plan.sp * plan.in.S;
     const uint32_t w = plan.in.S / plan.G;
-    const uint32_t end = std::min(
-        (valid + tt::constants::TILE_HEIGHT - 1) / tt::constants::TILE_HEIGHT * tt::constants::TILE_HEIGHT, kv + chunk);
+    const uint32_t end = std::min(::indexer_fused::round_up(valid, tt::constants::TILE_HEIGHT), kv + chunk);
     if (end <= kv) {
         return;
     }
@@ -206,43 +212,36 @@ void check_ready_semaphore(
 }
 
 // Static CBs must end below the lowest occupied L1 address, so the budget runs from the allocator base up to it. The
-// blocking is solved once per (mesh, call shape) and kept while it fits that budget; it is re-solved when L1 has grown.
+// blocking is solved per (mesh, call shape) and kept with the free L1 it was solved against: it is re-solved when it no
+// longer fits, and when free L1 has grown past that (a blocking solved while L1 was crowded, with more row blocks or
+// smaller blocks, would otherwise stay in use after L1 frees up).
 planner::Blocking blocking_for(
     tt::tt_metal::distributed::MeshDevice& mesh,
     const planner::PlanInputs& in,
     uint32_t mesh_id,
     std::optional<uint32_t> row_blocks) {
-    static ttsl::Indestructible<planner::LruCache<planner::Blocking>> cache(planner::kCacheCapacity);
+    struct Solved {
+        planner::Blocking blocking;
+        uint64_t free_l1;  // what it was solved against
+    };
+    static ttsl::Indestructible<planner::LruCache<Solved>> cache(planner::kCacheCapacity);
     static std::mutex lock;
-    const std::vector<uint32_t> key{
-        mesh_id,
-        in.mesh_rows,
-        in.mesh_cols,
-        in.S,
-        in.Hs,
-        in.Q,
-        in.H,
-        in.sp_axis,
-        static_cast<uint32_t>(in.ring),
-        in.num_links,
-        static_cast<uint32_t>(in.dtypes.act),
-        static_cast<uint32_t>(in.dtypes.qr),
-        static_cast<uint32_t>(in.dtypes.weight),
-        static_cast<uint32_t>(in.dtypes.wp),
-        static_cast<uint32_t>(in.dtypes.affine),
-        static_cast<uint32_t>(in.rope),
-        row_blocks.value_or(0)};
+    // The plan inputs (one list, planner::inputs_key) plus the mesh and the requested row blocks.
+    std::vector<uint32_t> key = planner::inputs_key(in);
+    key.push_back(mesh_id);
+    key.push_back(row_blocks.value_or(0));
     const uint64_t l1_base = mesh.allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
     const uint64_t l1_end = l1_base + mesh.allocator()->get_bank_size(BufferType::L1);
     const uint64_t l1_top = std::min<uint64_t>(mesh.lowest_occupied_compute_l1_address().value_or(l1_end), l1_end);
     const uint64_t free_l1 = l1_top > l1_base ? l1_top - l1_base : 0;
     const std::lock_guard guard(lock);
     auto& map = cache.get();
-    if (const planner::Blocking* hit = map.find(key); hit != nullptr && planner::blocking_fits(in, *hit, free_l1)) {
-        return *hit;
+    if (const Solved* hit = map.find(key);
+        hit != nullptr && free_l1 <= hit->free_l1 && planner::blocking_fits(in, hit->blocking, free_l1)) {
+        return hit->blocking;
     }
     const planner::Blocking b = planner::solve_blocking(in, free_l1, row_blocks);
-    map.insert(key, b);
+    map.insert(key, Solved{b, free_l1});
     return b;
 }
 
@@ -255,6 +254,9 @@ Resolved resolve(
     const Tensor& wq_b,
     const Tensor& weights_proj,
     const Tensor& index_kv_cache,
+    const IndexerFusedPosition& slot_idx,
+    const IndexerFusedPosition& kv_actual_global,
+    const IndexerFusedPosition& valid_global,
     int32_t layer_idx,
     int32_t num_layers,
     int32_t sp_axis,
@@ -281,6 +283,7 @@ Resolved resolve(
     }
     auto* mesh = hidden_states.device();
     refuse_unless(mesh->arch() == tt::ARCH::BLACKHOLE, "arch", mesh->arch(), "[BLACKHOLE]");
+    Positions positions = resolve_positions(mesh, slot_idx, kv_actual_global, valid_global);
     const auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
         ttnn::get_compute_kernel_config_args(
             mesh->arch(),
@@ -295,11 +298,6 @@ Resolved resolve(
         value_error(
             fmt::format("indexer_fused: the TP group (mesh axis {}) needs at least 2 devices, got {}", tp_axis, G));
     }
-    const planner::TpFabric tp_fabric = planner::discover_tp_fabric(*mesh, static_cast<uint32_t>(sp_axis));
-    const bool ring = tp_fabric.ring;
-    const uint32_t l_disc = tp_fabric.links;
-    const int64_t links = num_links.has_value() ? *num_links : std::min<int64_t>(l_disc, 2);
-
     refuse_unless(hidden_states.dtype() == DataType::BFLOAT16, "dtype", hidden_states.dtype(), "[BFLOAT16]");
     refuse_unless(
         wq_b.dtype() == DataType::BFLOAT8_B || wq_b.dtype() == DataType::BFLOAT16,
@@ -307,7 +305,6 @@ Resolved resolve(
         wq_b.dtype(),
         "[BFLOAT8_B, BFLOAT16]");
     refuse_unless(hidden_states.layout() == Layout::TILE, "layout", hidden_states.layout(), "[TILE]");
-    refuse_unless(links == 1 || links == 2, "num_links", links, "[1, 2]");
     refuse_unless(fp32_dest_acc_en, "fp32_dest_acc_en", fp32_dest_acc_en, "[True]");
     refuse_unless(
         math_fidelity == tt::tt_metal::MathFidelity::HiFi2 || math_fidelity == tt::tt_metal::MathFidelity::HiFi3 ||
@@ -321,38 +318,45 @@ Resolved resolve(
         k_norm_weight.dtype() == DataType::BFLOAT16, "k_norm_weight dtype", k_norm_weight.dtype(), "[BFLOAT16]");
     refuse_unless(k_norm_bias.dtype() == DataType::BFLOAT16, "k_norm_bias dtype", k_norm_bias.dtype(), "[BFLOAT16]");
 
-    if (links > l_disc) {
-        value_error(fmt::format("indexer_fused: num_links={} but only {} usable link(s) per hop", links, l_disc));
-    }
     const auto& hs = hidden_states.logical_shape();
     if (hs.rank() != 4 || hs[0] != 1 || hs[1] != 1) {
         value_error(fmt::format("indexer_fused: hidden_states must be (1, 1, S, Hs), got {}", shape_list(hs)));
     }
     const uint32_t S = hs[2];
     const uint32_t Hs = hs[3];
-    if (S % (32 * G) != 0 || Hs % 32 != 0) {
+    if (S % (tt::constants::TILE_HEIGHT * G) != 0 || Hs % tt::constants::TILE_WIDTH != 0) {
         value_error(fmt::format(
             "indexer_fused: S={} must split into whole tiles over G={}, Hs={} must be tile-aligned", S, G, Hs));
     }
     const auto& wqb_shape = wq_b.logical_shape();
-    if (wqb_shape.rank() < 2) {
-        value_error(fmt::format("indexer_fused: wq_b must have rank >= 2, got {}", shape_list(wqb_shape)));
+    if (wqb_shape.rank() < 2 || !shape_is(wqb_shape, {wqb_shape[-2], wqb_shape[-1]})) {
+        value_error(
+            fmt::format("indexer_fused: wq_b must be (Q, H*128) with leading dims 1, got {}", shape_list(wqb_shape)));
     }
     const uint32_t Q = wqb_shape[-2];
     const uint32_t HD = wqb_shape[-1];
-    if (Q % 32 != 0 || HD % (32 * planner::kHeadDim) != 0) {
+    if (Q % tt::constants::TILE_WIDTH != 0 || HD % (tt::constants::TILE_WIDTH * planner::kHeadDim) != 0) {
         value_error(
             fmt::format("indexer_fused: wq_b must be (Q, H*128) with H % 32 == 0, got {}", shape_list(wqb_shape)));
     }
     const uint32_t H = HD / planner::kHeadDim;
     // The head-weight projection computes a row's H / 32 tiles as one fp32 DEST subblock.
     refuse_unless(
-        H / 32 <= planner::kQSubblockDestLimit,
+        H / tt::constants::TILE_WIDTH <= planner::kQSubblockDestLimit,
         "H (head weights)",
         H,
         "H <= 128: a row's H / 32 head-weight tiles in one fp32 DEST subblock");
+    if (!rope) {
+        // The Q split depends on H only (planner::q_split): refused here, before the fabric and L1 work.
+        const uint32_t C = planner::q_split(H, rope).C;
+        refuse_unless(
+            planner::largest_divisor_le(C, planner::kQSubblockDestLimit) == C,
+            "H (NoPE)",
+            H,
+            "a q row of C <= 4 tiles per Q core, e.g. H <= 64");
+    }
     constexpr uint32_t D = planner::kHeadDim;
-    const uint32_t Rb = S / (32 * G);
+    const uint32_t Rb = S / (tt::constants::TILE_HEIGHT * G);
     if (row_blocks.has_value() && (*row_blocks < 1 || Rb % static_cast<uint32_t>(*row_blocks) != 0)) {
         value_error(fmt::format(
             "indexer_fused: row_blocks={} must divide the {} tile rows of a TP rank (S / (32 * G))", *row_blocks, Rb));
@@ -361,7 +365,8 @@ Resolved resolve(
     struct Expect {
         const char* name;
         const Tensor* tensor;
-        std::vector<uint32_t> shape;
+        std::vector<uint32_t> shape;  // the trailing dims; every leading dim must be 1 (shape_is)
+        size_t free_dims = 0;         // dims just before shape that may hold anything
     };
     std::vector<Expect> expect{
         {"qr", &qr, {1, 1, S / G, Q}},
@@ -378,9 +383,10 @@ Resolved resolve(
         r.cos = rope_tensors->at("cos_matrix");
         r.sin = rope_tensors->at("sin_matrix");
         r.trans = rope_tensors->at("trans_matrix");
-        expect.push_back({"cos_matrix", &*r.cos, {64}});
-        expect.push_back({"sin_matrix", &*r.sin, {64}});
-        expect.push_back({"trans_matrix", &*r.trans, {32, 32}});
+        // cos / sin: (..., kRopeDim), the rotated channels of a row; trans_matrix: the channel-pair swap T, one tile.
+        expect.push_back({"cos_matrix", &*r.cos, {planner::kRopeDim}, 1});
+        expect.push_back({"sin_matrix", &*r.sin, {planner::kRopeDim}, 1});
+        expect.push_back({"trans_matrix", &*r.trans, {tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH}});
         expect.push_back({"rotation", &*rotation, {D, D}});
         for (size_t i = 3; i < expect.size(); ++i) {
             const Tensor& t = *expect[i].tensor;
@@ -390,10 +396,11 @@ Resolved resolve(
         }
     }
     for (const auto& e : expect) {
-        if (!tail_equals(e.tensor->logical_shape(), e.shape)) {
+        if (!shape_is(e.tensor->logical_shape(), e.shape, e.free_dims)) {
             value_error(fmt::format(
-                "indexer_fused: {} must be [{}], got {}",
+                "indexer_fused: {} must be [{}{}] with leading dims 1, got {}",
                 e.name,
+                e.free_dims > 0 ? "rows, " : "",
                 fmt::join(e.shape, ", "),
                 shape_list(e.tensor->logical_shape())));
         }
@@ -404,14 +411,15 @@ Resolved resolve(
     for (const auto& [name, t] :
          {std::pair<const char*, const Tensor*>{"k_norm_weight", &k_norm_weight},
           std::pair<const char*, const Tensor*>{"k_norm_bias", &k_norm_bias}}) {
-        if (t->layout() != Layout::TILE || t->logical_shape()[-1] != D || !dram_interleaved(*t)) {
-            value_error(fmt::format("indexer_fused: {} must be ({},) TILE, DRAM interleaved", name, D));
+        if (t->layout() != Layout::TILE || !shape_is(t->logical_shape(), {D}) || !dram_interleaved(*t)) {
+            value_error(
+                fmt::format("indexer_fused: {} must be ({},) (leading dims 1) TILE, DRAM interleaved", name, D));
         }
     }
     const auto& cs = index_kv_cache.logical_shape();
     const bool cache_bad_before_div = index_kv_cache.dtype() != DataType::BFLOAT8_B ||
                                       index_kv_cache.layout() != Layout::TILE || cs.rank() != 4 || cs[1] != 1 ||
-                                      cs[3] != D || cs[2] % 32 != 0;
+                                      cs[3] != D || cs[2] % tt::constants::TILE_HEIGHT != 0;
     if (num_layers <= 0) {
         value_error(fmt::format("indexer_fused: num_layers must be positive, got {}", num_layers));
     }
@@ -469,7 +477,18 @@ Resolved resolve(
         }
     }
 
+    // Everything above checks shapes, dtypes, support and the position form without touching the fabric or L1, so an
+    // unsupported call is refused as such; the fabric discovery and the L1 solve (blocking_for) come last.
+    const planner::TpFabric tp_fabric = planner::discover_tp_fabric(*mesh, static_cast<uint32_t>(sp_axis));
+    const bool ring = tp_fabric.ring;
+    const uint32_t l_disc = tp_fabric.links;
+    const int64_t links = num_links.has_value() ? *num_links : std::min<int64_t>(l_disc, 2);
+    refuse_unless(links == 1 || links == 2, "num_links", links, "[1, 2]");
+    if (links > l_disc) {
+        value_error(fmt::format("indexer_fused: num_links={} but only {} usable link(s) per hop", links, l_disc));
+    }
     r.mesh = mesh;
+    r.positions = std::move(positions);
     r.params = IndexerFusedParams{
         .layer_idx = static_cast<uint32_t>(layer_idx),
         .num_layers = static_cast<uint32_t>(num_layers),
@@ -498,13 +517,6 @@ Resolved resolve(
     r.plan = planner::plan_for(inputs, blocking);
     check_ready_semaphore(ready_semaphore, mesh, r.plan->ports_crs);
     r.params.ready_addr = static_cast<uint32_t>(ready_semaphore.address());
-    if (!rope) {
-        refuse_unless(
-            planner::largest_divisor_le(r.plan->C, planner::kQSubblockDestLimit) == r.plan->C,
-            "H (NoPE)",
-            H,
-            "a q row of C <= 4 tiles per Q core, e.g. H <= 64");
-    }
     return r;
 }
 
@@ -543,6 +555,9 @@ std::tuple<Tensor, Tensor> indexer_fused(
         wq_b,
         weights_proj,
         index_kv_cache,
+        slot_idx,
+        kv_actual_global,
+        valid_global,
         layer_idx,
         num_layers,
         sp_axis,
@@ -564,7 +579,7 @@ std::tuple<Tensor, Tensor> indexer_fused(
         q_output = (*output_tensors)[0];
         weights_output = (*output_tensors)[1];
     }
-    const Positions positions = resolve_positions(r.mesh, slot_idx, kv_actual_global, valid_global);
+    const Positions& positions = r.positions;
     // Host-int positions are checked here; position tensors are read on device, like the chain's metadata.
     if (positions.scalar) {
         const uint32_t users = index_kv_cache.logical_shape()[0] / static_cast<uint32_t>(num_layers);

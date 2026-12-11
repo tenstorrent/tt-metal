@@ -83,9 +83,9 @@ void kernel_main() {
         row_blocks * num_k_blocks,
         cb_wk_block,
         depth_wk,
-        kb_a * 4,
+        kb_a * indexer_fused::kTileRowTiles,
         wk_tile_bytes,
-        weight_read(wk, kb_a * 4, wk_tile_bytes));
+        weight_read(wk, kb_a * indexer_fused::kTileRowTiles, wk_tile_bytes));
     auto wp_blocks = indexer_fused::round_class(
         indexer_fused::KwRounds<num_k_blocks, rope, num_k_blocks>{},
         row_blocks * num_k_blocks,
@@ -108,10 +108,10 @@ void kernel_main() {
             1,
             cb_rot,
             1,
-            16,
+            indexer_fused::kRopeTiles,
             rope_tile_bytes,
             [&](uint32_t, uint32_t dst) {
-                for (uint32_t t = 0; t < 16; ++t) {
+                for (uint32_t t = 0; t < indexer_fused::kRopeTiles; ++t) {
                     noc_async_read_tile(t, rot, dst + t * rope_tile_bytes);
                 }
             });

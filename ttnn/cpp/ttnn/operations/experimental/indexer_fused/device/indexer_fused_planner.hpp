@@ -20,6 +20,7 @@
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/specification/compute_modes.hpp>
 
+#include "kernels/indexer_fused_args.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
 
@@ -30,7 +31,17 @@ class MeshDevice;
 namespace ttnn::operations::experimental::indexer_fused::planner {
 
 // ---- Fixed blocking constants ----
-constexpr uint32_t kHeadDim = 128;  // D
+// Shared with the kernels (kernels/indexer_fused_args.hpp).
+using ::indexer_fused::kHeadDim;  // D
+using ::indexer_fused::kMetaStride;
+using ::indexer_fused::kRopeCsTiles;
+using ::indexer_fused::kRopeDim;
+using ::indexer_fused::kRopeExtTiles;
+using ::indexer_fused::kRopeK;
+using ::indexer_fused::kRopeTiles;
+using ::indexer_fused::kTileDim;
+using ::indexer_fused::kTileRowTiles;
+static_assert(kTileDim == tt::constants::TILE_HEIGHT && kTileDim == tt::constants::TILE_WIDTH);
 constexpr uint32_t kQGridX = 8;     // Q rectangle width, at logical (0, 1)
 constexpr uint32_t kQGridYMax = 8;
 constexpr uint32_t kMaxMatmulCores = 110;  // Blackhole matmul di/dt cap: Q cores + A cells
@@ -44,11 +55,6 @@ constexpr uint32_t kDepthPort = 8;
 constexpr uint32_t kWqbNoc1Bank = 4;  // half of this bank's Q cores read wq_b on NOC1 (bank-strided columns only)
 constexpr uint32_t kRopeRowsMax = 2;
 constexpr uint32_t kDepthRope = 2;
-constexpr uint32_t kRopeK = 6;
-constexpr uint32_t kTileRowTiles = kHeadDim / tt::constants::TILE_WIDTH;  // tiles of one 128-wide row
-constexpr uint32_t kRopeTiles = kTileRowTiles * kTileRowTiles;            // rotation: 4 x 4 tiles
-constexpr uint32_t kRopeExtTiles = kRopeK * kTileRowTiles;                // [T@Rot rows 0..1 ; Rot]: ROPE_K x 4 tiles
-constexpr uint32_t kMetaStride = 64;
 constexpr uint32_t kDescBytes = 32;
 constexpr uint32_t kL1Reserve = 64 * 1024;
 constexpr uint32_t kQSubblockDestLimit =
@@ -140,6 +146,25 @@ struct CbSpec {
     uint32_t pages;
     uint32_t page_size;
 };
+
+// How the q heads split over the Q cores: num_q cores (whole rows of kQGridX), each holding C q tiles of a row (under
+// RoPE whole heads). Depends on H and the mode only, so the entry checks it before the fabric and L1 work. Throws
+// std::invalid_argument when H has no split.
+struct QSplit {
+    uint32_t num_q;
+    uint32_t C;
+};
+QSplit q_split(uint32_t H, bool rope);
+
+// Every field of a PlanInputs, as a cache key.
+std::vector<uint32_t> inputs_key(const PlanInputs& in);
+
+// Bytes of one tile of dt.
+uint32_t dtype_tile_bytes(tt::tt_metal::DataType dt);
+
+// A CbSpec's page size: its page_size, else one tile of its dtype. The L1 budget and the program factory both size
+// CBs with it.
+uint32_t cb_page_size(const CbSpec& c);
 
 // Every Q-group CB at (kb_q, rope_rows, row_blocks); rope_rows is read under rope_hadamard only.
 std::vector<CbSpec> q_cbs(const Plan& plan, uint32_t kb_q, uint32_t rope_rows, uint32_t row_blocks);

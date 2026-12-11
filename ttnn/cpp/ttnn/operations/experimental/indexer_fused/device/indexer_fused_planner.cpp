@@ -28,11 +28,9 @@ namespace ttnn::operations::experimental::indexer_fused::planner {
 using namespace tt::tt_metal;
 namespace cb = ::indexer_fused::cb;
 
-namespace {
+uint32_t dtype_tile_bytes(DataType dt) { return tt::tile_size(datatype_to_dataformat_converter(dt)); }
 
-int64_t dtype_tile_bytes(DataType dt) {
-    return static_cast<int64_t>(tt::tile_size(datatype_to_dataformat_converter(dt)));
-}
+uint32_t cb_page_size(const CbSpec& c) { return c.page_size != 0 ? c.page_size : dtype_tile_bytes(c.dtype); }
 
 std::vector<uint32_t> inputs_key(const PlanInputs& in) {
     return {
@@ -56,6 +54,24 @@ std::vector<uint32_t> inputs_key(const PlanInputs& in) {
         static_cast<uint32_t>(in.rope)};
 }
 
+QSplit q_split(uint32_t H, bool rope) {
+    const uint32_t Nq_t = kTileRowTiles * H;
+    const uint32_t unit = rope ? kTileRowTiles : 1;  // RoPE: a Q core holds whole heads
+    uint32_t num_q = 0;
+    for (uint32_t n = kQGridX; n <= kQGridX * kQGridYMax; n += kQGridX) {
+        if (Nq_t % n == 0 && (Nq_t / n) % unit == 0) {
+            num_q = n;
+        }
+    }
+    if (num_q == 0) {
+        throw std::invalid_argument(
+            fmt::format("indexer_fused: H={} gives {} q columns, which do not split over whole Q rows", H, Nq_t));
+    }
+    return {num_q, Nq_t / num_q};
+}
+
+namespace {
+
 // (rows per chunk, chunks in flight) of cb_q_out and the cos / sin stream (q_out_chunks).
 std::pair<uint32_t, uint32_t> q_out_chunks(uint32_t Rb, uint32_t rows) {
     return {rows, std::min(kDepthRope, Rb / rows)};
@@ -77,7 +93,7 @@ void push_rope_cbs(
 int64_t cb_bytes(const std::vector<CbSpec>& cbs) {
     int64_t bytes = 0;
     for (const auto& c : cbs) {
-        bytes += int64_t{c.pages} * (c.page_size != 0 ? c.page_size : dtype_tile_bytes(c.dtype));
+        bytes += int64_t{c.pages} * cb_page_size(c);
     }
     return bytes;
 }
@@ -90,32 +106,23 @@ Plan build_geometry(const PlanInputs& in) {
     p.G = in.sp_axis == 0 ? in.mesh_cols : in.mesh_rows;
     p.ring = in.ring && p.G >= 3;
     p.L = in.num_links;
-    p.S_t = in.S / 32;
+    p.S_t = in.S / tt::constants::TILE_HEIGHT;
     p.Rb = p.S_t / p.G;
-    p.Kt_a = in.Hs / 32;
-    p.Kt_q = in.Q / 32;
-    p.Nq_t = 4 * in.H;
-    p.Hw = in.H / 32;
-    p.E = 4 + p.Hw;
+    p.Kt_a = in.Hs / tt::constants::TILE_WIDTH;
+    p.Kt_q = in.Q / tt::constants::TILE_WIDTH;
+    p.Nq_t = kTileRowTiles * in.H;
+    p.Hw = in.H / tt::constants::TILE_WIDTH;
+    p.E = kTileRowTiles + p.Hw;
     p.gx = in.grid_x;
     p.gy = in.grid_y;
 
     constexpr uint32_t qx = kQGridX;
     TT_FATAL(qx < p.gx && kQGridYMax + 1 <= p.gy, "Q rectangle does not fit the grid");
-    const uint32_t unit = in.rope ? 4 : 1;
-    uint32_t num_q = 0;
-    for (uint32_t n = qx; n <= qx * kQGridYMax; n += qx) {
-        if (p.Nq_t % n == 0 && (p.Nq_t / n) % unit == 0) {
-            num_q = n;
-        }
-    }
-    if (num_q == 0) {
-        throw std::invalid_argument(
-            fmt::format("indexer_fused: H={} gives {} q columns, which do not split over whole Q rows", in.H, p.Nq_t));
-    }
+    const QSplit split = q_split(in.H, in.rope);
+    const uint32_t num_q = split.num_q;
     p.num_q = num_q;
     const uint32_t qy = num_q / qx;
-    p.C = p.Nq_t / num_q;
+    p.C = split.C;
     for (uint32_t y = 0; y < qy; ++y) {
         for (uint32_t x = 0; x < qx; ++x) {
             p.q_cores.emplace_back(x, 1 + y);
@@ -200,7 +207,7 @@ Plan build_geometry(const PlanInputs& in) {
     p.ports_crs = merged(p.ports);
     TT_FATAL(p.L > 0, "indexer_fused: num_links must be positive");
     p.mailbox_slots = tt::div_up(p.num_cells, p.L);
-    p.slot_tiles = std::max<uint32_t>(4, p.Hw);
+    p.slot_tiles = std::max<uint32_t>(kTileRowTiles, p.Hw);  // a k entry or a w entry
     return p;
 }
 
@@ -260,7 +267,7 @@ std::vector<CbSpec> q_cbs(const Plan& p, uint32_t kb_q, uint32_t rope_rows, uint
         push_rope_cbs(
             cbs,
             {cb::Q_ROPE_CS, cb::Q_ROT, cb::Q_TRANS, cb::Q_ROT_EXT, cb::Q_ROPE_IN},
-            out_depth * kTileRowTiles * out_rows,
+            out_depth * kRopeCsTiles * out_rows,
             out_rows * p.C / kTileRowTiles * kRopeK);
     }
     return cbs;
@@ -277,11 +284,13 @@ std::vector<CbSpec> a_cbs(const Plan& p, uint32_t depth_wp, uint32_t row_blocks)
         {cb::META, DataType::UINT32, 1, kMetaStride},
         {cb::GAMMA, p.in.dtypes.affine, kTileRowTiles, 0},
         {cb::BETA, p.in.dtypes.affine, kTileRowTiles, 0},
-        {cb::REDUCE_SCALER, DataType::BFLOAT16, 1, 0},
+        {cb::IDENT, DataType::BFLOAT16, 1, 0},
         {cb::K_PARTIAL, f32, Rp * kTileRowTiles, 0},
         {cb::W_PARTIAL, f32, Rp * Hw, 0},
-        // never pushed: the fp32 (not unpack-to-dest) SrcA format of the key LayerNorm's dest-reuse affine
-        {cb::LN_STAT, f32, 1, 0},
+        // Never pushed: the plain fp32 format the key LayerNorm's DEST -> SrcA moves are configured from (* gamma,
+        // + beta). K_PARTIAL / W_PARTIAL / RELAY_ACC unpack to DEST (UnpackToDestFp32): configured from one of them,
+        // the move would run at bf16 precision.
+        {cb::FP32_SRCA_FMT, f32, 1, 0},
         {cb::K_CACHE, DataType::BFLOAT8_B, Rp * kTileRowTiles, 0},
         {cb::WEIGHTS_OUT, DataType::BFLOAT16, Rp * Hw, 0},
         {cb::META_WRITER, DataType::UINT32, 1, (3 * kMetaStride) + ::indexer_fused::writer_tables_bytes(Rp)},
@@ -291,10 +300,7 @@ std::vector<CbSpec> a_cbs(const Plan& p, uint32_t depth_wp, uint32_t row_blocks)
         // cb_k_norm is pushed once per row block (indexed reads must not wrap)
         cbs.push_back({cb::K_NORM, f32, Rp * kTileRowTiles, 0});
         push_rope_cbs(
-            cbs,
-            {cb::A_ROPE_CS, cb::A_ROT, cb::A_TRANS, cb::A_ROT_EXT, cb::A_ROPE_IN},
-            kTileRowTiles * Rp,
-            kRopeK * Rp);
+            cbs, {cb::A_ROPE_CS, cb::A_ROT, cb::A_TRANS, cb::A_ROT_EXT, cb::A_ROPE_IN}, kRopeCsTiles * Rp, kRopeK * Rp);
     }
     return cbs;
 }
@@ -317,12 +323,12 @@ std::vector<CbSpec> exchange_cbs(const Plan& p, uint32_t row_blocks) {
 }
 
 std::vector<CbSpec> port_cbs(const Plan& p, uint32_t row_blocks) {
-    // port_reader's tables: per served cell a 32 B Cell and 2 * Rp 16 B Entries.
+    // port_reader's tables (port_tables_bytes): a PortCell and its block's PortEntries per served cell.
     const uint32_t Rp = ::indexer_fused::rows_per_block(p.R, row_blocks);
     return {
         {cb::PORT_STAGE, kExchangeDtype, kDepthPort * p.slot_tiles, 0},
         {cb::PORT_DESC, DataType::UINT32, kDepthPort, kDescBytes},
-        {cb::PORT_META, DataType::UINT32, 1, kMetaStride + (p.mailbox_slots * 32 * (1 + Rp))},
+        {cb::PORT_META, DataType::UINT32, 1, kMetaStride + ::indexer_fused::port_tables_bytes(p.mailbox_slots, Rp)},
     };
 }
 

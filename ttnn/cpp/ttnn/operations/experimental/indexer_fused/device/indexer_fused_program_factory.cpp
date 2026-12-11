@@ -52,16 +52,17 @@ using pl::kTileRowTiles;
 
 std::string indexer_fused_kernel(const char* name) { return std::string(kIndexerFusedKernelDir) + name; }
 
-uint32_t dtype_tile_bytes(DataType dt) { return tt::tile_size(datatype_to_dataformat_converter(dt)); }
+using pl::dtype_tile_bytes;
 
-CBDescriptor local_cb(uint32_t id, DataType dt, uint32_t pages, const CoreRangeSet& cores, uint32_t page_size = 0) {
-    const uint32_t page = page_size != 0 ? page_size : dtype_tile_bytes(dt);
+// A planner CbSpec on these cores, at the size the L1 budget counted (pl::cb_page_size).
+CBDescriptor local_cb(const pl::CbSpec& c, const CoreRangeSet& cores) {
+    const uint32_t page = pl::cb_page_size(c);
     return CBDescriptor{
-        .total_size = pages * page,
+        .total_size = c.pages * page,
         .core_ranges = cores,
         .format_descriptors = {CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(id),
-            .data_format = datatype_to_dataformat_converter(dt),
+            .buffer_index = static_cast<uint8_t>(c.id),
+            .data_format = datatype_to_dataformat_converter(c.dtype),
             .page_size = page}},
     };
 }
@@ -206,16 +207,16 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
     // sit at its own addresses on the cells.
     const CoreRangeSet exchange_crs = a_group.merge(plan.ports_crs);
     for (const auto& c : pl::exchange_cbs(plan, row_blocks)) {
-        desc.cbs.push_back(local_cb(c.id, c.dtype, c.pages, exchange_crs, c.page_size));
+        desc.cbs.push_back(local_cb(c, exchange_crs));
     }
     for (const auto& c : pl::q_cbs(plan, kb_q, rope_rows, row_blocks)) {
-        desc.cbs.push_back(local_cb(c.id, c.dtype, c.pages, q_group, c.page_size));
+        desc.cbs.push_back(local_cb(c, q_group));
     }
     for (const auto& c : pl::a_cbs(plan, depth_wp, row_blocks)) {
-        desc.cbs.push_back(local_cb(c.id, c.dtype, c.pages, a_group, c.page_size));
+        desc.cbs.push_back(local_cb(c, a_group));
     }
     for (const auto& c : pl::port_cbs(plan, row_blocks)) {
-        desc.cbs.push_back(local_cb(c.id, c.dtype, c.pages, plan.ports_crs, c.page_size));
+        desc.cbs.push_back(local_cb(c, plan.ports_crs));
     }
 
     // Virtual coordinates of the ports (index port_index(d, l)) and of the A cells.
@@ -440,7 +441,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::CB_META] = ifa::cb::META;
         c[ct::CB_GAMMA] = ifa::cb::GAMMA;
         c[ct::CB_BETA] = ifa::cb::BETA;
-        c[ct::CB_REDUCE_SCALER] = ifa::cb::REDUCE_SCALER;
+        c[ct::CB_IDENT] = ifa::cb::IDENT;
         c[ct::R] = R;
         c[ct::KT_A] = plan.Kt_a;
         c[ct::KB_A] = plan.kb_a;
@@ -491,12 +492,12 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::CB_META] = ifa::cb::META;
         c[ct::CB_GAMMA] = ifa::cb::GAMMA;
         c[ct::CB_BETA] = ifa::cb::BETA;
-        c[ct::CB_REDUCE_SCALER] = ifa::cb::REDUCE_SCALER;
+        c[ct::CB_IDENT] = ifa::cb::IDENT;
         c[ct::CB_LAND_K_FWD] = ifa::cb::LAND_K_FWD;
         c[ct::CB_K_PARTIAL] = ifa::cb::K_PARTIAL;
         c[ct::CB_W_PARTIAL] = ifa::cb::W_PARTIAL;
         c[ct::CB_KW_SEND] = ifa::cb::KW_SEND;
-        c[ct::CB_LN_STAT] = ifa::cb::LN_STAT;
+        c[ct::CB_FP32_SRCA_FMT] = ifa::cb::FP32_SRCA_FMT;
         c[ct::CB_K_CACHE] = ifa::cb::K_CACHE;
         c[ct::CB_WEIGHTS_OUT] = ifa::cb::WEIGHTS_OUT;
         c[ct::R] = R;
@@ -760,15 +761,14 @@ void IndexerFusedProgramFactory::override_runtime_arguments(
     Program& program,
     const IndexerFusedParams& attrs,
     const IndexerFusedInputs& tensors,
-    IndexerFusedOutputs& outputs) {
+    IndexerFusedOutputs& outputs,
+    uint32_t q_noc_groups) {
     // The key pins every compile-time arg, the per-core args (work split, ports, fabric connections), (p, s) and
     // the ready_semaphore's address. A hit writes every tensor address, layer_idx,
     // num_layers and the positions (their tensors' addresses, or in scalar mode their values: a value left unwritten
     // here would write the next call's rows at the last call's positions). Every slot below holds what the miss or the
     // last hit wrote, so a call whose values all equal them writes nothing.
-    const auto plan_held = plan_of(attrs, tensors);
-    const pl::Plan& plan = *plan_held;
-    const auto n = static_cast<uint32_t>(plan.q_noc_groups.size());
+    const uint32_t n = q_noc_groups;
     auto addr_of = [](const Tensor& x) { return static_cast<uint32_t>(x.buffer()->address()); };
     auto opt_addr_of = [](const std::optional<Tensor>& x) {
         return x.has_value() ? static_cast<uint32_t>(x->buffer()->address()) : 0u;
@@ -854,6 +854,7 @@ IndexerFusedMeshWorkloadFactory::cached_mesh_workload_t IndexerFusedMeshWorkload
     tt::tt_metal::distributed::MeshWorkload workload;
     std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared;
     auto& mesh = *tensors.hidden_states.device();
+    const shared_variables_t vars{.q_noc_groups = static_cast<uint32_t>(plan_of(attrs, tensors)->q_noc_groups.size())};
     // Every chip runs the same kernels on the same cores; an inactive port's sender args are shorter ({ACTIVE = 0}).
     ttnn::ProgramMergeOptions options;
     options.pad_runtime_args = true;
@@ -877,14 +878,14 @@ IndexerFusedMeshWorkloadFactory::cached_mesh_workload_t IndexerFusedMeshWorkload
         if (merged.has_value()) {
             workload.add_program(range, Program{mesh, merged->descriptor});
             ttnn::apply_per_device_runtime_args(workload, range, merged->per_device_runtime_args);
-            shared.emplace(range, shared_variables_t{});
+            shared.emplace(range, vars);
             continue;
         }
         size_t i = 0;
         for (const auto& coord : range) {
             const ttnn::MeshCoordinateRange one(coord);
             workload.add_program(one, Program{mesh, descriptors[i++]});
-            shared.emplace(one, shared_variables_t{});
+            shared.emplace(one, vars);
         }
     }
     return cached_mesh_workload_t{std::move(workload), std::move(shared)};
@@ -896,7 +897,8 @@ void IndexerFusedMeshWorkloadFactory::override_runtime_arguments(
     const IndexerFusedInputs& tensors,
     IndexerFusedOutputs& outputs) {
     for (auto& [range, program] : cached.workload.get_programs()) {
-        IndexerFusedProgramFactory::override_runtime_arguments(program, attrs, tensors, outputs);
+        IndexerFusedProgramFactory::override_runtime_arguments(
+            program, attrs, tensors, outputs, cached.shared_variables.at(range).q_noc_groups);
     }
 }
 

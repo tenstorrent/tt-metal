@@ -34,7 +34,9 @@ using IndexerFusedPosition = std::variant<Tensor, uint32_t>;
 //
 // ready_semaphore: the op's one counter kept across calls (the TP neighbours' ready handshake): a GlobalSemaphore of
 // the mesh, initial value 0, in L1 or L1_SMALL, on cores covering the worker grid's row 0, dedicated to this op. Every
-// call returns it to zero. Everything else the op uses is its own program's, set up at the start of every call.
+// call returns it to zero. One semaphore serves one (sp_axis, num_links): which row-0 core is which port, and which
+// neighbour it pairs with, depends on both, so calls that change either need their own semaphore (or a device sync
+// between them). Everything else the op uses is its own program's, set up at the start of every call.
 // slot_idx / kv_actual_global / valid_global: all tensors or all host ints (IndexerFusedPosition); a mix is refused.
 // output_tensors: preallocated [q, weights], either may be None.
 // The TP collectives follow the open fabric: a ring where it wraps tp_axis with its closing link wired (a group of 3 or

@@ -347,11 +347,6 @@ def cache_writes(keys, *, sp_axis, mesh_shape, kv_actual, valid_global):
 
 # --- Tensor helpers --------------------------------------------------------
 
-_TORCH_DTYPE = {
-    ttnn.bfloat16: torch.bfloat16,
-    ttnn.bfloat8_b: torch.bfloat16,
-}
-
 
 def _global_of(stacked):
     rows = stacked.shape[0]
