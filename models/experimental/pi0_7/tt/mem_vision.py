@@ -44,20 +44,54 @@ _PLAIN_CHUNKS = _chunks_env("PI07_MEM_SDPA_PLAIN", _PLAIN_CHUNKS)
 _TEMPORAL_CHUNKS = _chunks_env("PI07_MEM_SDPA_TEMPORAL", _TEMPORAL_CHUNKS)
 
 
-class TtMemVision:
-    """K-frame window, oldest first. One chip: every frame local (pairs=None). Frame split over chip pairs
-    (pairs = [(sender socket, receiver socket)] per pair, device 2c / 2c+1 of a 1 x 2n mesh): each chip runs K/2
-    frames as window positions K/2..K-1 (even chip: frames 0..K/2-1, odd chip: frames K/2..K-1, by its time
-    embedding); at the temporal layers the even chip sends its K/V to the odd one, which merges them as positions
-    0..K/2-1. The even chip's own received slots are zeros and masked off, so every chip runs the same program."""
+class MemLayout:
+    """How the chips of one mesh take part in a camera's K-frame window (positions 0..K-1, oldest first).
+    L: local frames per chip; firsts[d]: window position of device d's first local frame (its time embedding);
+    recv: frames per received K/V slot; the merge sees [received frames..., local frames] in window order;
+    kv_pos[d]: window position of each of those entries on device d (None: masked off, e.g. zero slots on a chip
+    that receives nothing); plan: what every temporal layer moves, in queue order (sends block until the receiving
+    chip runs its recv, so the order across chips must not form a cycle):
+        ("send", sender socket)              every local chunk's K, then V
+        ("recv", receiver socket, [slot..])  one (K, V) per listed slot (the sender's chunks)
+    stop_at_drop: these chips' frames are done after the drop layer (the newest frame lives on another chip)."""
 
-    def __init__(self, tower, cfg, num_frames, device, batch=2, pairs=None, kv_bf8=None):
+    def __init__(self, L, firsts, recv=(), kv_pos=None, plan=(), stop_at_drop=False):
+        self.L, self.firsts, self.recv, self.plan, self.stop_at_drop = (
+            L,
+            list(firsts),
+            list(recv),
+            list(plan),
+            stop_at_drop,
+        )
+        self.kv_pos = kv_pos if kv_pos is not None else [list(range(f, f + L)) for f in self.firsts]
+        assert all(len(k) == sum(self.recv) + L for k in self.kv_pos)
+
+    @staticmethod
+    def pairs(K, pairs, batch):
+        """devices 2c / 2c+1 of a 1 x 2n mesh split the window in halves; the even chip sends its K/V to the odd one.
+        The even chip's own receive slots stay zero and masked off, so every chip runs the same program."""
+        L = K // 2
+        nch = len(range(0, L, batch))
+        chunks = [min(a + batch, L) - a for a in range(0, L, batch)]
+        firsts = [0 if d % 2 == 0 else L for d in range(2 * len(pairs))]
+        kv_pos = [[None] * L + list(range(L)) if d % 2 == 0 else list(range(K)) for d in range(2 * len(pairs))]
+        plan = [("send", s) for s, _ in pairs] + [("recv", r, list(range(nch))) for _, r in pairs]
+        return MemLayout(L, firsts, chunks, kv_pos, plan)
+
+
+class TtMemVision:
+    """K-frame window, oldest first, on the pi0.5 SigLIP tower's block-sharded path. One chip: every frame local
+    (layout=None, pairs=None). Otherwise each chip of the mesh runs layout.L frames and the temporal layers exchange
+    K/V over sockets (MemLayout; pairs = [(sender socket, receiver socket)] is the chip-pair split)."""
+
+    def __init__(self, tower, cfg, num_frames, device, batch=2, pairs=None, kv_bf8=None, layout=None):
         from models.experimental.pi0_7.full_variant.torch_pi07_full import temporal_embedding
 
-        self.tower, self.cfg, self.K, self.device, self.pairs = tower, cfg, num_frames, device, pairs
         K = num_frames
-        self.L = K // 2 if pairs else K  # local frames per chip
-        self.T0 = K - self.L
+        if layout is None:
+            layout = MemLayout.pairs(K, pairs, batch) if pairs else MemLayout(K, [0])
+        self.tower, self.cfg, self.K, self.device, self.lay = tower, cfg, num_frames, device, layout
+        self.L = layout.L  # local frames per chip
         self.B = batch  # frames per tower batch: the SigLIP block's buffers clash with L1 at batch 3
         self._chunks0 = [(a, min(a + batch, self.L)) for a in range(0, self.L, batch)]  # local frame ranges
         self.chunks = list(self._chunks0)
@@ -70,11 +104,11 @@ class TtMemVision:
         P = (cfg.image_size // cfg.patch_size) ** 2
         self.P, self.W = P, W
         self.ndev = device.get_num_devices() if hasattr(device, "get_num_devices") else 1
-        assert not pairs or self.ndev == 2 * len(pairs)
+        assert len(layout.firsts) == self.ndev and len(layout.kv_pos) == self.ndev
         rep = lambda t, dt=ttnn.bfloat16: ttnn.from_torch(  # noqa: E731
             t, dt, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
         )
-        # per device, stacked on dim 0 (pair mode) or one copy (one chip)
+        # per device, stacked on dim 0 (mesh) or one copy (one chip)
         self.per_dev = lambda ts: (  # noqa: E731
             ttnn.from_torch(
                 torch.cat(ts),
@@ -93,8 +127,7 @@ class TtMemVision:
         def e_rows(f0, a, b):  # frames f0 + a .. f0 + b - 1
             return e[f0 + a : f0 + b, None, None, :].expand(b - a, 1, P, W).reshape(1, 1, (b - a) * P, W)
 
-        firsts = [0 if d % 2 == 0 else self.L for d in range(self.ndev)] if pairs else [0]
-        self.E = [self.per_dev([e_rows(f, a, b) for f in firsts]) for a, b in self.chunks]
+        self.E = [self.per_dev([e_rows(f, a, b) for f in layout.firsts]) for a, b in self.chunks]
         # marker + pad keys / values, shared by every frame and head
         kx = torch.zeros(1, self.H, 32, self.dp)
         vx = torch.zeros(1, self.H, 32, self.dp)
@@ -112,12 +145,13 @@ class TtMemVision:
             bias = ttnn.to_torch(bq).float().contiguous()
             bias.view(*bias.shape[:-1], 3, self.H, self.dp)[..., 0, :, CONST_DIM] = 1.0
             self.bqkv[i] = rep(bias, at_i.bqkv.dtype)
-        # pair mode: the earlier half's K/V arrive here (zeros, and masked off, on the even chips)
-        # the K/V the merge reads (and the pairs send): bf8 halves the chip-to-chip bytes (2 fabric links: 17 GB/s)
-        self.kv_dt = ttnn.bfloat8_b if (bool(pairs) if kv_bf8 is None else kv_bf8) else ttnn.bfloat16
-        if pairs:
-            zs = [torch.zeros(b - a, self.H, P, self.dp) for a, b in self.chunks]
-            self.kr, self.vr = [rep(z, self.kv_dt) for z in zs], [rep(z, self.kv_dt) for z in zs]
+        # the K/V the merge reads (and the sockets carry): bf8 halves the chip-to-chip bytes
+        self.kv_dt = (
+            ttnn.bfloat8_b if (bool(layout.recv or layout.plan) if kv_bf8 is None else kv_bf8) else ttnn.bfloat16
+        )
+        # received K/V slots (zeros, and masked off, where a chip receives nothing)
+        zs = [torch.zeros(n, self.H, P, self.dp) for n in layout.recv]
+        self.kr, self.vr = [rep(z, self.kv_dt) for z in zs], [rep(z, self.kv_dt) for z in zs]
         self.valid = None
         self.set_frame_valid(torch.ones(K, dtype=torch.bool))
 
@@ -125,11 +159,7 @@ class TtMemVision:
         """frame_valid [K] bool (frame K-1 must be valid): tile j of the validity tensor is all 1.0 or 0.0."""
         fv = [1.0 if bool(x) else 0.0 for x in frame_valid]
         tiles = lambda v: torch.tensor(v)[:, None, None].expand(-1, 32, 32).permute(1, 0, 2).reshape(1, 1, 32, -1)
-        if self.pairs:  # window positions: even chip [nothing | its frames], odd chip [even's frames | its frames]
-            L = self.L
-            per = [tiles([0.0] * L + fv[:L]) if d % 2 == 0 else tiles(fv) for d in range(self.ndev)]
-        else:
-            per = [tiles(fv)]
+        per = [tiles([0.0 if p is None else fv[p] for p in pos]) for pos in self.lay.kv_pos]
         if self.valid is None:
             self.valid = self.per_dev(per)
         else:  # in place, so a captured trace sees the new mask
@@ -241,25 +271,23 @@ class TtMemVision:
             vm = [ttnn.typecast(v, self.kv_dt, memory_config=ttnn.DRAM_MEMORY_CONFIG) for v in vs]
         else:
             km, vm = ks, vs
-        # even chip -> odd chip: its frames' K/V. A send blocks until the odd chip's recv runs, so the recvs come
-        # before the local SDPA: posted after it, the even chip waited out the odd chip's SDPA at the first temporal
-        # layer and stayed that far behind until the gather at the end of the encoder
-        # (0.9 ms of row 0)
-        if self.pairs:
-            for snd, _ in self.pairs:
+        # the K/V exchange (MemLayout.plan) before the local SDPA: a send blocks until the receiving chip runs its recv;
+        # with the recvs after the SDPA the even chips of the chip-pair split waited out the odd chips' SDPA at the first
+        # temporal layer and stayed that far behind until the gather at the end of the encoder (0.9 ms of row 0)
+        for op in self.lay.plan:
+            if op[0] == "send":
                 for c in range(len(self.chunks)):
-                    ttnn.experimental.send_direct_async(km[c], snd)
-                    ttnn.experimental.send_direct_async(vm[c], snd)
-            for _, rcv in self.pairs:
-                for c in range(len(self.chunks)):
-                    ttnn.experimental.recv_direct_async(self.kr[c], rcv)
-                    ttnn.experimental.recv_direct_async(self.vr[c], rcv)
+                    ttnn.experimental.send_direct_async(km[c], op[1])
+                    ttnn.experimental.send_direct_async(vm[c], op[1])
+            else:
+                for j in op[2]:
+                    ttnn.experimental.recv_direct_async(self.kr[j], op[1])
+                    ttnn.experimental.recv_direct_async(self.vr[j], op[1])
         for c in range(len(self.chunks)):
             os_.append(self._sdpa(blk, qs[c], ks[c], vs[c]))
         frames = lambda xs: [(x, b) for x, (a, e) in zip(xs, self.chunks) for b in range(e - a)]  # noqa: E731
-        kv = [(k, v, b) for (k, b), (v, _) in zip(frames(km), frames(vm))]
-        if self.pairs:
-            kv = [(k, v, b) for (k, b), (v, _) in zip(frames(self.kr), frames(self.vr))] + kv
+        kv = [(k, v, b) for k, v, n in zip(self.kr, self.vr, self.lay.recv) for b in range(n)]
+        kv += [(k, v, b) for (k, b), (v, _) in zip(frames(km), frames(vm))]
         qo = [(q, o, b) for (q, b), (o, _) in zip(frames(qs), frames(os_))]
         mem_merge(kv, qo, self.valid, scale=self.scale, mu=self.mu, marker_dim=MARKER_DIM)
         for t in qs + ks + vs + (km + vm if km is not ks else []):
@@ -275,7 +303,8 @@ class TtMemVision:
     # ------------------------------------------------------------------ forward
     def forward(self, px, upto=None):
         """px: [L, P, 608] host-unfolded patches of the local frames on device (TtPi07._pixels).
-        -> [1, P, W] features of the newest local frame (frame K-1 on one chip / on the odd chip of a pair).
+        -> [1, P, W] features of the newest local frame (frame K-1 on one chip / on the odd chip of a pair); None
+        with layout.stop_at_drop.
         upto=i: return the hidden states after layer i as a list of per-chunk tensors (tests)."""
         tw = self.tower
         zs = []
@@ -289,6 +318,10 @@ class TtMemVision:
                 zs = [self._block(blk, z, b - a) for z, (a, b) in zip(zs, self.chunks)]
             if i == upto:
                 return zs
+            if i == self.drop and self.lay.stop_at_drop:  # the newest frame is another chip's
+                for z in zs:
+                    ttnn.deallocate(z)
+                return None
             if i == self.drop and self.L > 1:  # MEM-DROP: keep the newest local frame only
                 last = ttnn.sharded_to_interleaved(zs[-1], memory_config=ttnn.L1_MEMORY_CONFIG)
                 n = int(last.shape[-2])

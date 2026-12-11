@@ -18,9 +18,10 @@ import ttnn
 _K = Path(__file__).resolve().parent / "kernels"
 
 
-def shard_upgate(w, device, ncol=2, dtype=ttnn.bfloat8_b):
+def shard_upgate(w, device, ncol=2, dtype=ttnn.bfloat8_b, home=False):
     """w [K, 2F] torch ([up | gate] columns) -> width-sharded L1 tensor: core i holds up columns i*ncol .. and the
-    matching gate columns as one [K, 2 * ncol * 32] shard (first n = F / (32 * ncol) cores, row-major)."""
+    matching gate columns as one [K, 2 * ncol * 32] shard (first n = F / (32 * ncol) cores, row-major).
+    home=True: (the same tensor DRAM interleaved, the L1 memory config): ttnn.to_memory_config makes the L1 one."""
     K, F2 = w.shape[-2], w.shape[-1]
     F = F2 // 2
     n = F // (32 * ncol)
@@ -32,6 +33,8 @@ def shard_upgate(w, device, ncol=2, dtype=ttnn.bfloat8_b):
         ttnn.BufferType.L1,
         ttnn.ShardSpec(ttnn.num_cores_to_corerangeset(n, g, True), [K, 2 * ncol * 32], ttnn.ShardOrientation.ROW_MAJOR),
     )
+    if home:
+        return ttnn.from_torch(ws, dtype, layout=ttnn.TILE_LAYOUT, device=device), mc
     return ttnn.from_torch(ws, dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=mc)
 
 

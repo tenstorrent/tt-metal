@@ -1906,3 +1906,38 @@ outliers ~220); the actions PCC went up with the same change (0.99916 -> 0.99919
   (~370 KB per core) and the prefix K/V (~175 KB) in L1. Without them (`l1_mlp=False, l1_kv=False`) it runs: 23.4 ms
   traced for 2 frames (vs ~37.5 ms for 3 frames on row 0). But in DRAM they cost the denoise +10.6 ms (up|gate) and
   +4.5 ms (K/V). Next: allocate them inside the denoise trace instead (see the next entry).
+
+### 2026-12-11: MEM frames over 4 chips per camera, 2 of them denoise chips (full policy 88.0 -> 77.5 ms)
+
+`PI07_MEM_R1=1` (default with history): camera c's 6 frames go to row-0 chip 2c (position 0), denoise chip 2c (1, 2),
+denoise chip 2c+1 (3, 4) and row-0 chip 2c+1 (5, the newest, whose tokens feed the prefix), at most 2 frames per chip
+instead of 3 (`MemLayout` in `tt/mem_vision.py`, `Pi07Pipeline16._init_mem_r1`). At each temporal layer every chip
+sends its K/V to the chips with later frames (A -> C, D, B; C -> D, B; D -> B), in an order with no cycle. The denoise
+chips stop at the drop layer. They copy the expert's up|gate shards (DRAM home) and the prefix K/V into L1 at the
+start of each denoise pass and free them at the end, so the MEM frames have the L1 in between (the previous entry).
+The denoise chips run 3 traces: MEM frames, K/V receive, denoise pass.
+
+| Full policy, 16 chips | e2e | row 0 | denoise | throughput | Actions PCC (new noise) | d = 0, β = 0 |
+|---|---|---|---|---|---|---|
+| MEM on a row-0 chip pair | 88.0 ms | 63.6 | 24.4 | 65.5 | 0.99919 (0.99929) | 0.99955 |
+| **MEM over 4 chips (2 per row)** | **77.5** | **52.9** | 24.5 | 66.4 | 0.99912 (0.99924) | 0.99949 |
+| **+ stream(): CPU input prep while the devices run** | 77.5 | 52.9 | 24.5 | **56.6** | 0.99912 (0.99924) | 0.99949 |
+
+What it took:
+- **Eager build deadlock.** `run_eager` enqueued row 0's whole prefix before row 1's MEM. Row 0 blocks at its first
+  MEM send until row 1's recv runs, and the host blocked enqueuing row 0's prefix behind it (py-spy: in
+  `_gather_kv_merged`, RSS growing to 176 GB). Enqueue row 1's MEM first.
+- **L1 clash in step 0 on the 5-layer chips, by 3.8 KB.** The new MEM socket FIFOs (4,352 B on every core of the
+  receiving chip: 1 on chip C, 2 on chip D) pushed the L1 tensors below a static CB region. `ttnn.dump_device_memory_state`
+  showed three 16 KB FIFOs from the K/V, hop and wrap sockets. A direct-write socket uses its FIFO only for the
+  handshake and a packet is min(4,352, FIFO), so 16 KB bought nothing: `_FIFO` 16384 -> 4352 frees 36 KB per core
+  on every denoise chip (4-camera numbers unchanged). `send_direct_async` requires L1 FIFOs (no L1_SMALL / DRAM).
+- **Throughput.** With row 1 also running MEM frames (29 ms, paced by row 0's exchange) plus the denoise (25 ms) per
+  period, the CPU input prep (patch unfold for row 0 and the 8 denoise chips' frames, ~16 ms) sat on row 1's critical
+  path: it ran before row 1's next traces were enqueued. `stream()` now builds the next inference's host tensors
+  while waiting for the actions (`_prefix_host` / `_prefix_write`, `_r1_host` / `_r1_write`): 64.4 -> 54.5 ms in the
+  quick run, 56.6 ms in the test (20 inputs).
+- Building the 8 extra SigLIP towers takes ~5 s and ~0.5 GB of host memory each.
+
+Regressions: 4-camera test unchanged (48.5 ms, 31.4 ms, PCC 0.99956); `test_tt_mem_vision.py` unchanged (0.94057,
+70.0 ms). `PI07_MEM_R1=0` restores the row-0 chip-pair split.

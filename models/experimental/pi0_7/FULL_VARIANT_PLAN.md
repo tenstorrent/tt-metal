@@ -2,9 +2,11 @@
 
 Status 2026-12-11: torch reference and CPU tests are done (`full_variant/torch_pi07_full.py`,
 `full_variant/test_torch_pi07_full.py`, 11 tests passing). On TT (16 chips, traced) the whole policy runs: 4 cameras ×
-6 MEM history frames + 3 subgoal images + 6 history state tokens + training-time RTC + metadata CFG in **88.0 ms**
-(65.5 ms per inference in throughput mode), actions PCC 0.99919 vs `sample_actions_full`
-(`full_variant/test_pcc_pi07_full16.py`; post_mortem.md, 2026-12-11: 106.2 ms at first light).
+6 MEM history frames + 3 subgoal images + 6 history state tokens + training-time RTC + metadata CFG in **77.5 ms**
+(56.6 ms per inference in throughput mode), actions PCC 0.99912 vs `sample_actions_full`
+(`full_variant/test_pcc_pi07_full16.py`; post_mortem.md, 2026-12-11: 106.2 ms at first light, 88.0 ms with the MEM
+frames on a row-0 chip pair). Each camera's MEM frames now run on 4 chips of the 16 (2 per row), the denoise chips
+included: option C's vision split without its extra 16 chips (see Mappings).
 Not yet: real π0.7 weights, the runtime loop, variable presence without rebuilds. This document gives the token and
 FLOP budget, and a mapping proposal for the Galaxy.
 
@@ -128,7 +130,9 @@ Units:
 | C′. C with a 16-way SP prefix | 32 | vision overlaps; prefix over two rows | ≈ 65–70 ms | ≈ 25 ms |
 
 For comparison: H100 127 ms (MEM + subgoals; the paper doesn't say whether CFG is included). Option A already
-beats it on latency on paper. B / C turn the vision cost into pipeline depth instead of latency.
+beats it on latency on paper. Measured (2026-12-11): A with the MEM frames on 4 chips per camera (the 2 row-0 chips
+plus 2 denoise chips, which encode before each denoise pass) = 77.5 ms with CFG, 56.6 ms per inference in throughput
+mode; row 0 52.9 ms, of which the MEM vision is ~29 ms. B / C turn the vision cost into pipeline depth instead of latency.
 
 Row adjacency for B: vision row, prefix row and denoise row must be consecutive Galaxy rows, as the FABRIC_1D
 socket lesson requires. Today's prefix row 0 / denoise row 1 would become e.g. vision 0 / prefix 1 / denoise 2.

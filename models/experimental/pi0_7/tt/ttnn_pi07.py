@@ -83,6 +83,54 @@ def _ccl_kwargs(kind=None):
     return kw
 
 
+def siglip_tower(cfg, w, device):
+    """The pi0.5 SigLIP tower on device, with pi0.7's accuracy settings (see post_mortem.md, vision entry)."""
+    os.environ.setdefault("PI0_SIGLIP_GELU_APPROX", "0")
+    os.environ.setdefault("PI0_SIGLIP_GELU", "tanh")  # SigLIP's trained activation; 1 ms faster than exact
+    os.environ.setdefault("PI0_SIGLIP_ACT_DTYPE", "bf16")
+    os.environ.setdefault("PI0_SIGLIP_LN_FP32", "1")
+    os.environ.setdefault("PI0_SDPA_HIFI", "4")
+    os.environ.setdefault("PI0_SIGLIP_QKV_IL", "1")  # QKV -> L1 interleaved, O-proj reads concat heads as is
+    from models.experimental.pi0_5.common.configs import SigLIPConfig
+    from models.experimental.pi0_5.tt import ttnn_siglip as sg
+    from models.experimental.pi0_5.tt.ttnn_siglip import SigLIPVisionTowerTTNN
+
+    # ttnn_siglip reads these knobs once, at import, and the 16-chip mesh setup imports it before this runs: apply
+    # them again so the settings above hold however the module was first imported
+    e = os.environ.get
+    sg._SIGLIP_ACT_DTYPE = ttnn.bfloat16 if e("PI0_SIGLIP_ACT_DTYPE", "bf8") == "bf16" else ttnn.bfloat8_b
+    sg._SIGLIP_W_DTYPE = ttnn.bfloat16 if e("PI0_SIGLIP_W_DTYPE", "bf8") == "bf16" else ttnn.bfloat8_b
+    sg._SIGLIP_GELU_APPROX = e("PI0_SIGLIP_GELU_APPROX", "1") != "0"
+    sg._SIGLIP_GELU_ACT = (
+        ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU_TANH)
+        if e("PI0_SIGLIP_GELU") == "tanh"
+        else (ttnn.UnaryOpType.GELU, sg._SIGLIP_GELU_APPROX)
+    )
+    sg._SIGLIP_FIDELITY = ttnn.MathFidelity.HiFi4 if e("PI0_SIGLIP_HIFI4") == "1" else ttnn.MathFidelity.HiFi2
+    sg._SIGLIP_LN_CFG = (
+        ttnn.WormholeComputeKernelConfig(
+            math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True
+        )
+        if e("PI0_SIGLIP_LN_FP32") == "1"
+        else sg._RMS_NORM_COMPUTE_CONFIG
+    )
+    sg._SIGLIP_QKV_IL = e("PI0_SIGLIP_QKV_IL") == "1"
+    from models.experimental.pi0_7.common.vision import interp_pos
+
+    vw = {"vision_model." + k[len("vision.") :]: v for k, v in w.items() if k.startswith("vision.")}
+    key = "vision_model.embeddings.position_embedding.weight"
+    vw[key] = interp_pos(vw[key], cfg.image_size)
+    scfg = SigLIPConfig(
+        hidden_size=cfg.vision_width,
+        intermediate_size=4304,
+        num_hidden_layers=27,
+        num_attention_heads=16,
+        image_size=cfg.image_size,
+        patch_size=cfg.patch_size,
+    )
+    return SigLIPVisionTowerTTNN(scfg, vw, device)
+
+
 class TtPi07:
     def __init__(
         self,
@@ -100,6 +148,8 @@ class TtPi07:
         num_states=1,
         cfg_rows=0,
         rtc=False,
+        mem_quad=False,
+        l1_per_pass=False,
     ):
         """prefix=False builds no vision/backbone weights; expert_layers (default all, [] for none) picks the expert
         layers this instance owns, so a pipeline stage can hold a slice of the expert (see tt/pipeline_16.py).
@@ -148,6 +198,11 @@ class TtPi07:
         self.sp_rows = -(-self.prefix_len // (32 * self.tp)) * 32 if self.sp else self.prefix_len  # rows per chip
         self.sp_l1 = os.environ.get("PI07_SP_L1", "1") == "1"
         self.w_dtype = w_dtype
+        # mem_quad: the MEM layout comes from outside (set_mem_layout): each camera's frames over chips of both rows
+        self.mem_quad, self.mem_sel = mem_quad, None
+        # l1_per_pass: the expert's up|gate shards live in DRAM and are copied into L1 for each denoise pass
+        # (load_l1_weights / free_l1_weights), so the chip's L1 is free in between (MEM frames on the denoise chips)
+        self.l1_per_pass = l1_per_pass
         self.expert_l1_mlp = expert_l1_mlp
         # Expert residual stream width-sharded over an 8x5 grid (PI07_EX_SHARD, default on): 1216 = 38 tiles has no
         # rectangular grid, so the stream is zero-padded to 1280 = 40 tiles (one tile per core). Padded weight
@@ -346,7 +401,12 @@ class TtPi07:
             L["qkv_sd"] = fused_mm64.shard_cols(wq, self.device, dtype=self.w_dtype)
         if ada:  # expert: one [up | gate] matmul feeding geglu (= up * gelu(gate)), fused into one kernel if in L1
             ug = pin(torch.cat([w[p + "mlp.up_proj.weight"], w[p + "mlp.gate_proj.weight"]], 0))
-            if self.fused_ugg:
+            if self.fused_ugg and self.l1_per_pass:
+                L["upgate_home"], L["upgate_mc"] = shard_upgate(
+                    ug.T.contiguous(), self.device, dtype=self.w_dtype, home=True
+                )
+                L["upgate_sh"] = None  # load_l1_weights
+            elif self.fused_ugg:
                 L["upgate_sh"] = shard_upgate(ug.T.contiguous(), self.device, dtype=self.w_dtype)
             else:
                 L["upgate"] = self._lin(ug, mem=ttnn.L1_MEMORY_CONFIG if self.expert_l1_mlp else None)
@@ -358,52 +418,8 @@ class TtPi07:
         return L
 
     def _init_vision(self, w):
-        # pi0.7 accuracy settings for the pi0.5 SigLIP tower (see post_mortem.md, vision entry)
-        os.environ.setdefault("PI0_SIGLIP_GELU_APPROX", "0")
-        os.environ.setdefault("PI0_SIGLIP_GELU", "tanh")  # SigLIP's trained activation; 1 ms faster than exact
-        os.environ.setdefault("PI0_SIGLIP_ACT_DTYPE", "bf16")
-        os.environ.setdefault("PI0_SIGLIP_LN_FP32", "1")
-        os.environ.setdefault("PI0_SDPA_HIFI", "4")
-        os.environ.setdefault("PI0_SIGLIP_QKV_IL", "1")  # QKV -> L1 interleaved, O-proj reads concat heads as is
-        from models.experimental.pi0_5.common.configs import SigLIPConfig
-        from models.experimental.pi0_5.tt import ttnn_siglip as sg
-        from models.experimental.pi0_5.tt.ttnn_siglip import SigLIPVisionTowerTTNN
-
-        # ttnn_siglip reads these knobs once, at import, and the 16-chip mesh setup imports it before this runs: apply
-        # them again so the settings above hold however the module was first imported
-        e = os.environ.get
-        sg._SIGLIP_ACT_DTYPE = ttnn.bfloat16 if e("PI0_SIGLIP_ACT_DTYPE", "bf8") == "bf16" else ttnn.bfloat8_b
-        sg._SIGLIP_W_DTYPE = ttnn.bfloat16 if e("PI0_SIGLIP_W_DTYPE", "bf8") == "bf16" else ttnn.bfloat8_b
-        sg._SIGLIP_GELU_APPROX = e("PI0_SIGLIP_GELU_APPROX", "1") != "0"
-        sg._SIGLIP_GELU_ACT = (
-            ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU_TANH)
-            if e("PI0_SIGLIP_GELU") == "tanh"
-            else (ttnn.UnaryOpType.GELU, sg._SIGLIP_GELU_APPROX)
-        )
-        sg._SIGLIP_FIDELITY = ttnn.MathFidelity.HiFi4 if e("PI0_SIGLIP_HIFI4") == "1" else ttnn.MathFidelity.HiFi2
-        sg._SIGLIP_LN_CFG = (
-            ttnn.WormholeComputeKernelConfig(
-                math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=True
-            )
-            if e("PI0_SIGLIP_LN_FP32") == "1"
-            else sg._RMS_NORM_COMPUTE_CONFIG
-        )
-        sg._SIGLIP_QKV_IL = e("PI0_SIGLIP_QKV_IL") == "1"
-        from models.experimental.pi0_7.common.vision import interp_pos
-
         cfg = self.cfg
-        vw = {"vision_model." + k[len("vision.") :]: v for k, v in w.items() if k.startswith("vision.")}
-        key = "vision_model.embeddings.position_embedding.weight"
-        vw[key] = interp_pos(vw[key], cfg.image_size)
-        scfg = SigLIPConfig(
-            hidden_size=cfg.vision_width,
-            intermediate_size=4304,
-            num_hidden_layers=27,
-            num_attention_heads=16,
-            image_size=cfg.image_size,
-            patch_size=cfg.patch_size,
-        )
-        self.tower = SigLIPVisionTowerTTNN(scfg, vw, self.device)
+        self.tower = siglip_tower(cfg, w, self.device)
         if self.history > 1:
             self._init_mem()
         # 2x2 average pool of the 32x32 patch grid as one block-diagonal matmul over all cameras
@@ -426,7 +442,7 @@ class TtPi07:
         from models.experimental.pi0_7.tt.mem_vision import TtMemVision
 
         m, pairs = self.device, []
-        for c in range(self.num_cams):  # chip 2c (older half of camera c's frames) -> chip 2c + 1, 2 fabric links
+        for c in range(self.num_cams if not self.mem_quad else 0):  # chip 2c (older half) -> chip 2c + 1, 2 links
             conns = [
                 ttnn.SocketConnection(
                     ttnn.MeshCoreCoord(ttnn.MeshCoordinate(0, 2 * c), ttnn.CoreCoord(k, 9)),
@@ -440,8 +456,8 @@ class TtPi07:
             # circular buffers into L1 tensors
             mem = ttnn.SocketMemoryConfig(ttnn.BufferType.L1, int(os.environ.get("PI07_MEM_FIFO", "4352")))
             pairs.append(ttnn.create_socket_pair(m, m, ttnn.SocketConfig(conns, mem)))
-        fcfg = Pi07FullConfig(image_size=self.cfg.image_size, patch_size=self.cfg.patch_size)
-        self.mem = TtMemVision(self.tower, fcfg, self.history, m, pairs=pairs)
+        self.mem_cfg = Pi07FullConfig(image_size=self.cfg.image_size, patch_size=self.cfg.patch_size)
+        self.mem = None if self.mem_quad else TtMemVision(self.tower, self.mem_cfg, self.history, m, pairs=pairs)
         if self.num_subgoals:  # the cached subgoal tokens the prefix reads (encode_subgoals writes them)
             n = self.num_subgoals * self.cfg.tokens_per_image
             self.sg_img = ttnn.from_torch(
@@ -667,7 +683,7 @@ class TtPi07:
             out.update(self._sp_inputs(h))
         if self.history > 1:
             nc = self.num_cams * self.history
-            out["pixels"] = self._pixels(h["pixels"][:nc])
+            out["pixels"] = self._pixels(self.mem_frames(h["pixels"][:nc]))
             if self.num_subgoals:
                 out["sg_pixels"] = self._pixels(h["pixels"][nc:], pad=True)
         else:
@@ -676,6 +692,30 @@ class TtPi07:
             h["tokens"].to(torch.int32), ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev
         )
         return out
+
+    def set_mem_layout(self, layout, sel):
+        """mem_quad: this mesh's part of the MEM layout (mem_vision.MemLayout); sel: indices into the cameras' frames
+        (camera-major, K per camera) of the frames this mesh's chips encode, in device order."""
+        from models.experimental.pi0_7.tt.mem_vision import TtMemVision
+
+        self.mem = TtMemVision(self.tower, self.mem_cfg, self.history, self.device, layout=layout)
+        self.mem_sel = list(sel)
+
+    def mem_frames(self, px):
+        """the cameras' history frames ([num_cams * K, ...], camera-major) -> the ones this mesh encodes"""
+        return px if self.mem_sel is None else px[self.mem_sel]
+
+    def load_l1_weights(self):
+        """l1_per_pass: the expert's up|gate shards into L1 (one DRAM read, ~45 MB on a 5-layer chip)"""
+        for L in self.ex:
+            if "upgate_home" in L:
+                L["upgate_sh"] = ttnn.to_memory_config(L["upgate_home"], L["upgate_mc"])
+
+    def free_l1_weights(self):
+        for L in self.ex:
+            if L.get("upgate_home") is not None and L["upgate_sh"] is not None:
+                ttnn.deallocate(L["upgate_sh"])
+                L["upgate_sh"] = None
 
     def _pixels(self, px, host=False, pad=None):
         """Images -> patches unfolded on the host ([N, 1024, 608]); the tower then skips its device permutes.

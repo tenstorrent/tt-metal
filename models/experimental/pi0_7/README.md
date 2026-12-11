@@ -89,18 +89,22 @@ Full variant on 16 chips (`test_pcc_pi07_pipeline16.py`, traced):
 | 4 cameras × 6 MEM history frames | `PI07_HISTORY=6` | 1,088 | 88.8 ms | 71.5 | 17.3 | 73.4 | 0.99949 (0.99958) |
 | × 6 history frames + 3 subgoals | `PI07_HISTORY=6 PI07_SUBGOALS=3` | 1,856 | 101.7 ms | 82.0 | 19.7 | 83.9 | 0.99952 (0.99960) |
 | + 6 history state tokens + RTC (d = 5) | `full_variant/test_pcc_pi07_full16.py`, `PI07_CFG=0` | 1,856 | 101.9 ms | 82.0 | 19.9 | 83.9 | 0.99956 (0.99961) |
-| **+ CFG on the metadata (β = 1.7): the paper's full policy** | `full_variant/test_pcc_pi07_full16.py` | 1,856 | **88.0 ms** | 63.6 | 24.4 | 65.5 | **0.99919 (0.99929)** |
+| **+ CFG on the metadata (β = 1.7): the paper's full policy** | `full_variant/test_pcc_pi07_full16.py` | 1,856 | **77.5 ms** | 52.9 | 24.5 | 56.6 | **0.99912 (0.99924)** |
 
 The first and last rows are from 2026-12-11 (after the row-0 work in post_mortem.md: 256-row MLP kernels, batched
-socket reads, SDPA chunks, ring CCLs, sigmoid-form fused GELU; the full policy was 106.2 ms before it); the middle
-rows are from 2026-12-10. The last two rows compare against `full_variant/torch_pi07_full.py` (`sample_actions_full`: per-token RTC time, CFG
+socket reads, SDPA chunks, ring CCLs, sigmoid-form fused GELU, then the MEM frames over 4 chips per camera; the full
+policy was 106.2 ms before that work, 88.0 ms / 65.5 ms throughput before the 4-chip MEM split); the middle rows are
+from 2026-12-10, before both (the history rows now also use the 4-chip MEM split). The last two rows compare against `full_variant/torch_pi07_full.py` (`sample_actions_full`: per-token RTC time, CFG
 on two separate prompts). Prompt there: the paper's example (38 tokens) in a 64-row text region of 42 text tokens + 6
 states + 16 uncond tail rows. Changing the delay or β reuses the same traces (PCC 0.99926 after d 5 -> 3, β 1.7 -> 1.3).
 
 Paper (π0.7, one H100): 38 ms minimal, 127 ms with history and subgoals. With history, each camera's 6 frames are split
-over a chip pair of row 0 (`tt/mem_vision.py`: temporal attention as stock SDPA + one merge kernel, `tt/mem_merge.py`;
-the older half's K/V go to the newer half over 2 fabric links at the 6 temporal layers), and the subgoal views are
-encoded apart and cached (`TtPi07.encode_subgoals`, run when they change; π0.7 refreshes them every ~4 s).
+over 4 chips, two on row 0 and two on row 1 (`tt/mem_vision.py`, `MemLayout`; `Pi07Pipeline16._init_mem_r1`):
+positions 0 / 1-2 / 3-4 / 5 on row-0 chip 2c / denoise chip 2c / denoise chip 2c+1 / row-0 chip 2c+1, temporal
+attention as stock SDPA + one merge kernel (`tt/mem_merge.py`), each chip's K/V going to the chips with later frames
+over 2 fabric links at the temporal layers; the denoise chips stop at the drop layer (only the newest frame goes on)
+and copy their expert up|gate weights and prefix K/V into L1 per denoise pass, so the MEM frames have the L1 before
+(`PI07_MEM_R1=0`: the row-0 chip-pair split, 88.0 ms). The subgoal views are encoded apart and cached (`TtPi07.encode_subgoals`, run when they change; π0.7 refreshes them every ~4 s).
 
 On a mesh the language-model prefix is **sequence parallel**: every chip holds the full Gemma3-4B weights and 160 of
 the prompt rows, and the only per-layer collective is the K/V all-gather the expert needs anyway (62.1 -> 29.2 ms vs
