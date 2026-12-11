@@ -3,15 +3,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Experimental Start / Queue / Stop lifecycle API for the queueable Tensor
-// prefetcher (DRISC). A long-running DRISC kernel on every DRAM sender core
-// reads requests off a per-core H2D socket; each request names a set of
+// prefetcher. Long-running device kernels serve requests that each name a set of
 // DRAM-sender PrefetcherPipes and a per-tensor work list. The host can keep
 // queueing new requests after Start returns; each pipe's ring state (write
-// cursors, credit counters) is preserved in its config page in DRISC L1, so
+// cursors, credit counters) is preserved on the device between requests, so
 // successive requests can target different pipe sets and switch back and forth.
 //
-// State (Program(s), sockets, host worker thread, held tensor refs) lives on
-// MeshDeviceImpl. Only one prefetcher may be active per mesh device at a time.
+// State (device kernels, request transport, host worker thread, held tensor refs)
+// lives on MeshDeviceImpl. Only one prefetcher may be active per mesh device at a time.
 
 #pragma once
 
@@ -25,6 +24,7 @@
 
 namespace tt::tt_metal {
 
+class CommandListBuilder;
 class MeshTensor;
 
 namespace distributed {
@@ -66,7 +66,8 @@ struct TensorPrefetcherConfig {
 };
 
 // Returns true if the Tensor prefetcher is supported on `mesh_device`. Both must hold:
-//   - programmable DRAM cores are available (Blackhole with firmware >= 19.12.0.0), and
+//   - the device can run DRAM-sender endpoints: Blackhole with firmware >= 19.12.0.0, or
+//     Quasar running fast dispatch with one command queue, and
 //   - the streaming profiler is off. TT_METAL_STREAMING_PROFILER=1 parks a resident relay
 //     on the same free DRAM subchannel a bank's first prefetch sender uses, with both of
 //     that DRISC's NIUs in stream mode, so the two cannot coexist.
@@ -82,16 +83,26 @@ bool IsTensorPrefetcherSupported(const distributed::MeshDevice& mesh_device);
 // device is what lets a traced request follow a mask the device rewrites between replays.
 //
 // `mask` must be a ROW_MAJOR, BFLOAT16 or UINT16 tensor of exactly G elements in one page (every dim
-// but the last is 1), G <= 256, on the same mesh as the weight, in DRAM (interleaved) or in L1 on a
-// single core. It must be written before the prefetcher reaches the request and must not change until
-// the consumer that reads it has run; otherwise the prefetcher and the consumer disagree on which
+// but the last is 1), G <= 256, on the same mesh as the weight, in DRAM (interleaved) or in L1
+// (interleaved, or sharded onto a single core). It must be written before the prefetcher reaches the request and must
+// not change until the consumer that reads it has run; otherwise the prefetcher and the consumer disagree on which
 // groups arrive and the delivery target deadlocks. Order the prefetcher after the write with
 // WaitForCqOnTensorPrefetcher when the host enqueues it, or with QueueTensorPrefetcherWaitForSignal
 // and a signaling op after the write when the write is device work captured into a trace. Neither
 // wait can be recorded into a CommandList, so a mask written by an op inside the same list is not
 // ordered on replay: write it, and fence it, before EnqueueCommandList.
+//
+// With mode IndexList, `mask` instead names the groups to stream: k UINT16 group ids, streamed in list
+// order (not sorted; duplicates stream the group again), 1 <= k <= 256 -- e.g. the expert ids ttnn.topk
+// returns, so the consumer's output slot i holds group ids[i]. It is a single row (every dim but the last
+// is 1), ROW_MAJOR, or TILE with k no wider than a tile face and a tile that does not transpose within its
+// faces. An id out of range streams group 0 rather than reading past the weight. Placement and ordering
+// are as above.
+enum class TensorPrefetcherGroupSelectorMode : uint8_t { NonzeroMask, IndexList };
+
 struct TensorPrefetcherGroupSelector {
     std::reference_wrapper<const MeshTensor> mask;
+    TensorPrefetcherGroupSelectorMode mode = TensorPrefetcherGroupSelectorMode::NonzeroMask;
 };
 
 // One prefetch work item: a weight tensor plus the number of K-blocks to split
@@ -136,10 +147,10 @@ struct TensorPrefetcherInput {
     std::optional<TensorPrefetcherGroupSelector> group_selector = std::nullopt;
 };
 
-// Build per-device Programs (two DRISC kernels per DRAM bank), allocate
-// the per-(device, sender) H2D sockets, and spawn the host worker thread that
-// drains the request queue. Returns immediately. No prefetch work is scheduled
-// yet — kernels park on socket_wait_for_pages.
+// Start the prefetcher's device kernels where they are not already running (on
+// Blackhole, two per DRAM bank), open the per-device request transport, and spawn
+// the host worker thread that drains the request queue. Returns immediately. No
+// prefetch work is scheduled yet; the kernels wait for requests.
 //
 // Each queued pipe set selects which of the provisioned senders receive its PREFETCH
 // requests. Single-sender pipe sets leave the second sender for each bank idle;
@@ -151,8 +162,7 @@ struct TensorPrefetcherInput {
 //
 // Preconditions (TT_FATAL):
 //   - No other prefetcher is currently active on this mesh device.
-//   - DRAM programmable cores are available on this mesh (Blackhole with firmware
-//     >= 19.12.0.0).
+//   - IsTensorPrefetcherSupported(mesh_device).
 void StartTensorPrefetcher(distributed::MeshDevice& mesh_device, const TensorPrefetcherConfig& config);
 
 // Queue one prefetch request. Non-blocking.
@@ -179,9 +189,9 @@ void StartTensorPrefetcher(distributed::MeshDevice& mesh_device, const TensorPre
 //     request is captured into the trace instead of being sent, and is (re)sent on
 //     every replay of that trace (ReplayTrace / ttnn.execute_trace). Otherwise — a
 //     non-capturing queue, or null (the default) — the request is sent immediately,
-//     whatever any command queue is doing. Pass `&mesh_device.mesh_command_queue()`
-//     to opt into capture on the calling thread's current queue. To record a request
-//     into a CommandList, use CommandListBuilder::add_tensor_prefetcher_request.
+//     whatever any command queue is doing. Pass `&mesh_device.mesh_command_queue(cq_id)`
+//     to opt into capture on that queue. To record a request
+//     into a CommandList, use AddTensorPrefetcherRequest.
 //
 // Further preconditions, all TT_FATAL with the offending values:
 //   - every pipe has a DRAM sender, comes from the same factory call, and shares one ring size;
@@ -206,6 +216,23 @@ void QueueTensorPrefetcherRequest(
     ttsl::optional_reference<const distributed::MeshCoordinateRangeSet> device_subset,
     const std::vector<TensorPrefetcherInput>& input_tensors,
     distributed::MeshCommandQueue* trace_capture_cq = nullptr);
+
+// Record one prefetch request into `builder` without sending it. Takes the same arguments and has the same
+// preconditions as QueueTensorPrefetcherRequest, and serializes the request now. Every EnqueueCommandList of a
+// built list re-queues the recorded requests, in the order they were recorded, before it enqueues the list's
+// workloads.
+//
+// A list replays only these requests. WaitForCqOnTensorPrefetcher cannot be recorded: it takes effect when
+// called, so data the requests read, including a group selector's mask, must be written and fenced before the
+// replay.
+//
+// Built lists can be replayed only while the prefetcher that was active here is still running. Keep the
+// tensors and pipes alive until it stops.
+void AddTensorPrefetcherRequest(
+    CommandListBuilder& builder,
+    const std::vector<std::reference_wrapper<const PrefetcherPipe>>& prefetcher_pipes,
+    ttsl::optional_reference<const distributed::MeshCoordinateRangeSet> device_subset,
+    const std::vector<TensorPrefetcherInput>& input_tensors);
 
 // Fence the prefetcher against command queue `cq`: every prefetch request queued
 // after this call waits until all work previously enqueued on `cq` has completed

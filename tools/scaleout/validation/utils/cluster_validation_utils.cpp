@@ -23,11 +23,11 @@
 #include "tools/scaleout/validation/utils/ethernet_link_api.hpp"
 #include "tt_metal/impl/context/metal_context.hpp"
 #include "tt_metal/impl/kernels/kernel.hpp"
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <enchantum/enchantum.hpp>
 #include <cabling_generator/cabling_generator.hpp>
 #include <google/protobuf/text_format.h>
@@ -456,7 +456,7 @@ WorkloadResult execute_workloads(
     for (auto& [device_id, mesh_workload] : mesh_workloads) {
         futures.push_back(std::async(std::launch::async, [device_id, &mesh_workload, &devices]() {
             tt::tt_metal::distributed::EnqueueMeshWorkload(
-                devices.at(device_id)->mesh_command_queue(), mesh_workload, true);
+                devices.at(device_id)->mesh_command_queue(0), mesh_workload, true);
         }));
     }
 

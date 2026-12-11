@@ -3,7 +3,7 @@
 name: Test cachew checkout
 
 on:
-  # Manual runs only. The action's own tests run in tenstorrent/.github.
+  # Manual runs only. The action's own tests run in tenstorrent/tt-github-actions.
   workflow_dispatch:
     inputs:
       live-smoke:
@@ -25,7 +25,7 @@ permissions:
 
 jobs:
   # The action, its migration helper and their tests live in
-  # tenstorrent/.github (actions/cachew-checkout). This repository checks its
+  # tenstorrent/tt-github-actions (.github/actions/cachew-checkout). This repository checks its
   # own consumers against the pin in .github/cachew-checkout.json.
   consumers:
     runs-on: ubuntu-latest
@@ -35,22 +35,22 @@ jobs:
         with:
           sparse-checkout: .github
           persist-credentials: false
-      # cachew_checkout.py runs tenstorrent/.github's migrate.py at the pinned
+      # cachew_checkout.py runs tenstorrent/tt-github-actions' migrate.py at the pinned
       # commit, so this also proves the pin is a pushed commit there.
       - name: Verify all checkout consumers use cachew
         run: python3 .github/scripts/utils/cachew_checkout.py --check
       - name: Verify every consumer pins action_sha
         run: python3 .github/scripts/utils/cachew_checkout.py --verify-pins
-      - name: Warn while the pin is not on tenstorrent/.github main
+      - name: Warn while the pin is not on tenstorrent/tt-github-actions main
         # Before an action change merges, the pin is on a pull request branch.
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha=$(jq -r .action_sha .github/cachew-checkout.json)
-          status=$(gh api "repos/tenstorrent/.github/compare/main...$sha" --jq .status)
+          status=$(gh api "repos/tenstorrent/tt-github-actions/compare/main...$sha" --jq .status)
           case "$status" in
             behind|identical) ;;
-            *) echo "::warning::cachew pin $sha is not on tenstorrent/.github main ($status); re-pin once it merges" ;;
+            *) echo "::warning::cachew pin $sha is not on tenstorrent/tt-github-actions main ($status); re-pin once it merges" ;;
           esac
 
   live-smoke:
@@ -60,7 +60,7 @@ jobs:
     steps:
       - name: Checkout through cachew with upstream fallback
         id: checkout
-        uses: tenstorrent/.github/actions/cachew-checkout@aeb7c855462b93f4dd7955ffe671c7266e6d647d # cachew checkout
+        uses: tenstorrent/tt-github-actions/.github/actions/cachew-checkout@d2dc127756453321f8b20c4587a500999b6b0c24 # cachew checkout
         with:
           cachew-url: ${{ inputs.cachew-url }}
           ref: ${{ github.sha }}

@@ -7,13 +7,14 @@
 
 #include <optional>
 #include <vector>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/hal.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
@@ -24,6 +25,13 @@ namespace ttnn::operations::experimental::quasar {
 namespace {
 
 constexpr uint32_t MAX_READ_SIZE = 4096;
+
+// Per-stick CB page/stride: must cover the reader's `unpadded + misalignment` byte read or it spills
+// into the next ring page (#57382). May be smaller than the old `round_up(unpadded, 2*align)` and that
+// is fine. Single source of truth for the host stride and the CB page so the two cannot drift apart.
+inline uint32_t aligned_stick_stride(uint32_t unpadded_row_size_bytes, uint32_t misalignment, uint32_t alignment) {
+    return tt::round_up(unpadded_row_size_bytes + misalignment, alignment);
+}
 
 // Per-core runtime args computed by the host. The fixed reader fields shared by all cores
 // (src_addr, reader_page_size, unpadded_row_size_bytes, stick_size_offset, misalignment) are
@@ -88,28 +96,18 @@ SliceRmRuntimeArgs get_slice_runtime_args_rm(
         accumulated_total_per_dim[i] = num_total_dim * accumulated_total_per_dim[i - 1];
     }
 
-    auto src_buffer_alignment = input_tensor.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM
-                                    ? ::hal::get_dram_alignment()
-                                    : ::hal::get_l1_alignment();
-    auto dst_buffer_alignment = output_tensor.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM
-                                    ? ::hal::get_dram_alignment()
-                                    : ::hal::get_l1_alignment();
+    auto src_buffer_alignment = input_tensor.mesh_buffer().alignment();
+    auto dst_buffer_alignment = output_tensor.mesh_buffer().alignment();
     auto alignment = std::max(src_buffer_alignment, dst_buffer_alignment);
     uint32_t begins_bytes = output_tensor_start[-1] * input_tensor.element_size();
     uint32_t misalignment = begins_bytes % src_buffer_alignment;
-    uint32_t unpadded_row_size_bytes_offset = tt::round_up(unpadded_row_size_bytes, alignment);
+    uint32_t unpadded_row_size_bytes_offset = aligned_stick_stride(unpadded_row_size_bytes, misalignment, alignment);
 
-    // shard_W * elem_size for B/W-sharded (splits row across shards); full row otherwise.
-    // Fallback is padded for the reader tensor, unpadded for the writer tensor.
-    const auto per_shard_page_size_bytes = [&](const Tensor& t, uint32_t row_bytes) -> uint32_t {
-        const auto& mc = t.memory_config();
-        if (mc.is_sharded() && (mc.memory_layout() == TensorMemoryLayout::BLOCK_SHARDED ||
-                                mc.memory_layout() == TensorMemoryLayout::WIDTH_SHARDED)) {
-            const auto& spec = mc.shard_spec().value();
-            return spec.shape[1] * t.element_size();
-        }
-        return row_bytes;
-    };
+    // A sharded RM page is one shard row, which an ND shard narrower than the tensor makes shorter than a
+    // tensor row. HEIGHT and ND sharded tensors take the buffer's aligned page size; BLOCK and WIDTH sharded
+    // tensors take the unaligned shard_W * element_size. Interleaved falls back to the row: padded for the
+    // reader tensor, unpadded for the writer tensor.
+    using ttnn::operations::data_movement::per_shard_page_size_bytes;
     const uint32_t reader_page_size = per_shard_page_size_bytes(input_tensor, padded_row_size_bytes);
 
     SliceRmRuntimeArgs ret;
@@ -182,24 +180,17 @@ std::tuple<uint32_t, uint32_t, uint32_t> compute_cb_size(
     const Shape& output_tensor_start,
     const uint32_t num_sticks_per_core_group_1,
     const uint32_t num_sticks_per_core_group_2) {
-    auto src_buffer_alignment = input.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM
-                                    ? ::hal::get_dram_alignment()
-                                    : ::hal::get_l1_alignment();
-    auto dst_buffer_alignment = output.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM
-                                    ? ::hal::get_dram_alignment()
-                                    : ::hal::get_l1_alignment();
+    auto src_buffer_alignment = input.mesh_buffer().alignment();
+    auto dst_buffer_alignment = output.mesh_buffer().alignment();
     const auto single_alignment = std::max(src_buffer_alignment, dst_buffer_alignment);
-    auto alignment = single_alignment;
 
     uint32_t begins_bytes = output_tensor_start[-1] * input.element_size();
     uint32_t misalignment = begins_bytes % src_buffer_alignment;
 
-    if (misalignment != 0) {
-        alignment *= 2;
-    }
     const uint32_t unpadded_row_size_bytes = output.padded_shape()[-1] * input.element_size();
-    const uint32_t cb_page_size = tt::round_up(unpadded_row_size_bytes, alignment);
-    const uint32_t stick_stride_for_merge = tt::round_up(unpadded_row_size_bytes, single_alignment);
+    const uint32_t cb_page_size = aligned_stick_stride(unpadded_row_size_bytes, misalignment, single_alignment);
+    // Must match the host's per-stick stride so `num_read_per_barrier` agrees and the ring is sized right.
+    const uint32_t stick_stride_for_merge = cb_page_size;
     const uint32_t num_input_pages = num_sticks_per_core_group_1 > num_sticks_per_core_group_2
                                          ? num_sticks_per_core_group_1
                                          : num_sticks_per_core_group_2;

@@ -14,9 +14,12 @@ What it covers today is the two properties whose failures are silent:
   runs a binary built from different flags, and nothing reports it.
 * **Parameter ownership.** Configs must not mutate a caller's lists or a shared
   default, or one variant silently changes what later variants compile.
+* **Command assembly.** Compile commands must reach the child as argv. A shell
+  splits a build root containing a space, and the compiler then names a
+  fragment of it as a missing input — which reads as a broken checkout.
 
-Neither failure mode raises anything on its own, so there is nothing to notice
-unless something asserts on it directly.
+None of these raise anything on their own, so there is nothing to notice unless
+something asserts on them directly.
 
 Host-only: no toolchain, no device. Every test restores the process-wide
 ``TestConfig`` state it touches, because that state is shared with every other
@@ -25,8 +28,26 @@ test in the same xdist worker.
 
 from __future__ import annotations
 
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
 import pytest
-from helpers.test_config import TestConfig
+from helpers import variant_collapse_check
+from helpers.llk_params import DestSync, PackerReluType, PerfRunType
+from helpers.perf.core import PerfConfig, PerfReport
+from helpers.test_config import BuildMode, CoverageBuild, TestConfig
+from helpers.test_variant_parameters import (
+    COMPRESSED_META,
+    DEST_SYNC,
+    LOOP_FACTOR,
+    QUASAR_VARIANT,
+    RELU_TYPE,
+    SFPLOADMACRO,
+    TILE_COUNT,
+)
+from helpers.utils import run_shell_command
 
 SEARCH_DIR_STATE = (
     "EXTRA_INCLUDE_PREPEND",
@@ -78,6 +99,194 @@ def variant_id() -> str:
     return configuration.variant_id
 
 
+def test_compressed_metadata_words_change_the_variant_id():
+    def compressed_variant_id(packed_meta):
+        configuration = TestConfig(
+            DRIVER,
+            templates=[COMPRESSED_META("mixed", packed_meta)],
+            skip_build_header=True,
+        )
+        configuration.generate_variant_hash()
+        return configuration.variant_id
+
+    assert compressed_variant_id(bytes.fromhex("0100000002000000")) != (
+        compressed_variant_id(bytes.fromhex("0300000004000000"))
+    )
+
+
+def test_runtime_parameter_order_changes_the_variant_id():
+    """build.h compiles the RuntimeParams layout in, and the host packs values in that order.
+
+    Same runtimes in another order is another ELF: sharing one makes the kernel read each
+    field from its neighbour's slot (test_hadamard read TILE_CNT=8 as LOOP_FACTOR).
+    """
+
+    def runtime_variant_id(runtimes):
+        configuration = TestConfig(DRIVER, runtimes=runtimes, skip_build_header=True)
+        configuration.generate_variant_hash()
+        return configuration.variant_id
+
+    assert runtime_variant_id([LOOP_FACTOR(1), TILE_COUNT(8)]) != runtime_variant_id(
+        [TILE_COUNT(8), LOOP_FACTOR(1)]
+    )
+    assert runtime_variant_id([TILE_COUNT(8), LOOP_FACTOR(1)]) == runtime_variant_id(
+        [TILE_COUNT(1), LOOP_FACTOR(4)]
+    ), "runtime values alone must keep sharing one ELF"
+
+
+def template_variant_id(templates) -> str:
+    configuration = TestConfig(DRIVER, templates=templates, skip_build_header=True)
+    configuration.generate_variant_hash()
+    return configuration.variant_id
+
+
+def test_report_only_templates_do_not_change_the_variant_id():
+    """RELU_TYPE only labels the perf report, and tests sweep it as a runtime() axis.
+
+    The producer compiles one id per compile group, so ids that differ only in it must share
+    that id's ELF.
+    """
+    ids = {
+        template_variant_id([DEST_SYNC(DestSync.Half), RELU_TYPE(relu_type)])
+        for relu_type in PackerReluType
+    }
+    assert len(ids) == 1
+    assert ids == {template_variant_id([DEST_SYNC(DestSync.Half)])}
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        pytest.param(
+            DEST_SYNC(DestSync.Half), DEST_SYNC(DestSync.Full), id="code-emitting"
+        ),
+        pytest.param(
+            QUASAR_VARIANT("quasar"), QUASAR_VARIANT("quasar_b0"), id="quasar-variant"
+        ),
+        pytest.param(SFPLOADMACRO("On"), SFPLOADMACRO("Off"), id="sfploadmacro"),
+    ],
+)
+def test_build_input_templates_change_the_variant_id(first, second):
+    """Templates that emit no code but mirror a build input still key the ELF."""
+    assert template_variant_id([first]) != template_variant_id([second])
+
+
+def test_report_only_templates_stay_out_of_the_speed_of_light_hash(speed_of_light):
+    """Speed-of-light folds runtimes into templates; the filter must accept both kinds."""
+    assert template_variant_id(
+        [RELU_TYPE(PackerReluType.NoRelu), LOOP_FACTOR(1)]
+    ) == template_variant_id([RELU_TYPE(PackerReluType.ZeroRelu), LOOP_FACTOR(1)])
+
+
+@pytest.fixture
+def hash_only():
+    saved = TestConfig.HASH_ONLY, list(TestConfig.HASHED_VARIANT_IDS)
+    TestConfig.HASH_ONLY = True
+    TestConfig.HASHED_VARIANT_IDS.clear()
+    try:
+        yield
+    finally:
+        TestConfig.HASH_ONLY = saved[0]
+        TestConfig.HASHED_VARIANT_IDS[:] = saved[1]
+
+
+def test_hash_only_records_the_id_and_builds_nothing(hash_only):
+    """--check-variant-collapse hashes each id and must stop before compiling it."""
+    configuration = TestConfig(DRIVER, skip_build_header=True)
+    with pytest.raises(  # allow-pytest.raises: no expect_error in LLK suite
+        pytest.skip.Exception, match=TestConfig.SKIP_JUST_FOR_HASH_MARKER
+    ):
+        configuration.prepare()
+    assert TestConfig.HASHED_VARIANT_IDS == [configuration.variant_id]
+    configuration.build_elfs()
+    assert not (
+        TestConfig.ARTEFACTS_DIR / configuration.test_name / configuration.variant_id
+    ).exists()
+
+
+@pytest.fixture
+def hash_only_producer(hash_only, monkeypatch):
+    monkeypatch.delenv("LLK_PERF_RUN_TYPES", raising=False)
+    saved = TestConfig.BUILD_MODE
+    TestConfig.BUILD_MODE = BuildMode.PRODUCE
+    try:
+        yield
+    finally:
+        TestConfig.BUILD_MODE = saved
+
+
+def test_hash_only_hashes_every_perf_run_config(hash_only_producer):
+    """A perf test builds one config per run type in a loop; the check must see each one."""
+    configuration = PerfConfig(
+        DRIVER,
+        run_types=[PerfRunType.L1_TO_L1, PerfRunType.PACK_ISOLATE],
+        skip_build_header=True,
+    )
+    with pytest.raises(  # allow-pytest.raises: no expect_error in LLK suite
+        pytest.skip.Exception, match=TestConfig.SKIP_JUST_FOR_COMPILE_MARKER
+    ):
+        configuration._run_at_position(PerfReport(), 1, first=True, last=True)
+    assert len(set(TestConfig.HASHED_VARIANT_IDS)) == 2
+
+
+@pytest.fixture
+def consumer_with_runtime_axes():
+    saved = TestConfig.BUILD_MODE, TestConfig.CURRENT_RUNTIME_AXES
+    TestConfig.BUILD_MODE = BuildMode.CONSUME
+    TestConfig.CURRENT_RUNTIME_AXES = ("relu_type", "tile_dimensions")
+    try:
+        yield
+    finally:
+        TestConfig.BUILD_MODE, TestConfig.CURRENT_RUNTIME_AXES = saved
+
+
+def test_a_missing_variant_names_the_runtime_axes(consumer_with_runtime_axes):
+    hint = TestConfig._collapsed_variant_hint()
+    assert "relu_type, tile_dimensions" in hint
+    assert "--check-variant-collapse" in hint
+
+
+def test_a_missing_variant_without_runtime_axes_has_no_hint(consumer_with_runtime_axes):
+    TestConfig.CURRENT_RUNTIME_AXES = ()
+    assert TestConfig._collapsed_variant_hint() == ""
+
+
+def test_a_compile_group_with_one_variant_id_does_not_split():
+    records = [
+        ["test_a (key)", "test_a[relu:0]", ["aaa"]],
+        ["test_a (key)", "test_a[relu:1]", ["aaa"]],
+        ["test_a (other)", "test_a[relu:0-other]", ["bbb"]],
+    ]
+    assert variant_collapse_check.split_groups(records) == {}
+
+
+def test_a_compile_group_with_two_variant_ids_is_reported():
+    records = [
+        ["test_a (key)", "test_a[relu:0]", ["aaa"]],
+        ["test_a (key)", "test_a[relu:1]", ["bbb"]],
+        ["test_a (key)", "test_a[relu:2]", ["bbb"]],
+        ["test_b (key)", "test_b[x:0]", ["ccc"]],
+    ]
+    split = variant_collapse_check.split_groups(records)
+    assert split == {
+        "test_a (key)": {
+            ("aaa",): ["test_a[relu:0]"],
+            ("bbb",): ["test_a[relu:1]", "test_a[relu:2]"],
+        }
+    }
+    report = variant_collapse_check.format_report(split)
+    assert "1 compile group(s)" in report
+    assert "test_a[relu:1]" in report and "2 id(s)" in report
+
+
+def test_an_id_that_hashed_nothing_does_not_split_its_group():
+    records = [
+        ["test_a (key)", "test_a[relu:0]", ["aaa"]],
+        ["test_a (key)", "test_a[relu:1]", []],
+    ]
+    assert variant_collapse_check.split_groups(records) == {}
+
+
 # Stand-ins for the in-tree ``-I`` flags ``setup_compilation_options`` installs.
 IN_TREE_INCLUDES = ["-I/in/tree/first", "-I/in/tree/second"]
 
@@ -99,6 +308,23 @@ def clear_search_dirs(in_tree: bool = False) -> None:
 # --------------------------------------------------------------------------- #
 # The variant hash must cover every compilation input, roles included.
 # --------------------------------------------------------------------------- #
+
+
+def test_llk_assert_setting_changes_the_variant_id(isolated_search_dirs, monkeypatch):
+    """Asserts-on and asserts-off ELFs must never share a CONSUME directory."""
+    clear_search_dirs()
+
+    monkeypatch.delenv("TT_LLK_DISABLE_ASSERTS", raising=False)
+    asserts_on_default = variant_id()
+
+    monkeypatch.setenv("TT_LLK_DISABLE_ASSERTS", "1")
+    asserts_off = variant_id()
+
+    monkeypatch.setenv("TT_LLK_DISABLE_ASSERTS", "0")
+    asserts_on_explicit = variant_id()
+
+    assert asserts_off != asserts_on_default
+    assert asserts_on_explicit == asserts_on_default
 
 
 @_IN_TREE_REGIMES
@@ -306,3 +532,408 @@ def test_a_shared_device_keeps_one_core_per_worker(monkeypatch, worker_location)
 
     assert worker_location == [7, 7]
     assert TestConfig.TENSIX_LOCATION == "core-7"
+
+
+# --------------------------------------------------------------------------- #
+# Commands reach the compiler as argv, never as a shell string.
+#
+# The build root is whatever ``$RUNNER_TEMP``/``$TMPDIR`` holds, so it can carry
+# a space. A command assembled as one string lets a shell split that path, and
+# the compiler then reports a missing input file for a fragment of it — which
+# reads as a broken checkout, not as a quoting bug.
+# --------------------------------------------------------------------------- #
+
+SPACED_ROOT = "a build root"
+
+
+@pytest.fixture
+def shared_build(monkeypatch, tmp_path):
+    """Drive ``build_shared_artefacts`` with a spaced build root, capturing argv.
+
+    ``run_shell_command`` is replaced, so no compiler runs and this stays
+    host-only. The directories are real because the build touches a marker in
+    them, and the class-level "already built" flag is restored on the way out.
+    """
+    obj_dir = tmp_path / SPACED_ROOT / "shared" / "obj"
+    elf_dir = tmp_path / SPACED_ROOT / "shared" / "elf"
+    obj_dir.mkdir(parents=True)
+    elf_dir.mkdir(parents=True)
+
+    commands = []
+    monkeypatch.setattr(
+        "helpers.test_config.run_shell_command",
+        lambda command, *args, **kwargs: commands.append(command),
+    )
+    monkeypatch.setattr(TestConfig, "SHARED_OBJ_DIR", obj_dir)
+    monkeypatch.setattr(TestConfig, "SHARED_ELF_DIR", elf_dir)
+    monkeypatch.setattr(TestConfig, "WITH_COVERAGE", True)
+    monkeypatch.setattr(TestConfig, "SHARED_ARTEFACTS_AVAILABLE", False)
+
+    TestConfig(DRIVER, skip_build_header=True).build_shared_artefacts()
+    return commands, obj_dir, elf_dir
+
+
+def output_of(command) -> str:
+    """The ``-o`` value as the child would receive it: one element, or a fragment."""
+    assert not isinstance(command, str), f"a shell string, not an argv: {command}"
+    return command[command.index("-o") + 1]
+
+
+def test_a_spaced_build_root_stays_one_argv_element(shared_build):
+    """Every output path the shared build writes is a single argument.
+
+    Equality against the whole path is the assertion that matters: a shell split
+    yields ``a`` plus ``build root/...`` as separate elements, so an argv that
+    merely *contains* the directory name is not enough.
+    """
+    commands, obj_dir, elf_dir = shared_build
+    outputs = {output_of(argv) for argv in commands}
+
+    assert outputs == {str(obj_dir / "coverage.o"), str(elf_dir / "brisc.elf")}
+    for argv in commands:
+        assert SPACED_ROOT not in argv, f"the build root was split into {argv}"
+
+
+def test_linker_scripts_stay_glued_to_their_flag(shared_build):
+    """``-T<path>`` is one token; splitting it makes the path a link input."""
+    commands, _, elf_dir = shared_build
+    link = next(argv for argv in commands if output_of(argv).endswith("brisc.elf"))
+
+    scripts = [token for token in link if token.startswith("-T")]
+    assert scripts, f"no linker script in {link}"
+    assert all(len(token) > len("-T") for token in scripts)
+
+
+def test_run_shell_command_rejects_a_string_before_running_it(monkeypatch):
+    """A string must not reach subprocess at all, rather than run under a shell."""
+
+    def unreachable(*args, **kwargs):
+        raise AssertionError("subprocess.run reached with a string command")
+
+    monkeypatch.setattr("helpers.utils.subprocess.run", unreachable)
+
+    with pytest.raises(  # allow-pytest.raises: no expect_error fixture in LLK suite
+        TypeError, match="argv sequence"
+    ):
+        run_shell_command(f"echo {SPACED_ROOT}")
+
+
+def test_the_variant_directory_carries_no_shell_metacharacters():
+    """Why ``lcov --directory <variant>`` never sees a bracket.
+
+    Variant dirs are ``<artefact key>/<variant id>``: the id is a sha256 digest,
+    and a driver path that is not already a plain token is sanitized and
+    disambiguated by a digest. Parametrised test ids never reach the path.
+    """
+    key = TestConfig._safe_artefact_key(
+        "/drivers/eltwise[formats:Float32-dest:Yes].cpp"
+    )
+
+    assert re.fullmatch(r"sources/[A-Za-z0-9._+-]+", key), key
+
+
+# --------------------------------------------------------------------------- #
+# A TRISC reused from another variant must be the TRISC that variant builds.
+# --------------------------------------------------------------------------- #
+
+SFPI_GXX = Path(__file__).resolve().parents[2] / "sfpi/compiler/bin/riscv-tt-elf-g++"
+
+
+@pytest.fixture
+def build_trisc(tmp_path, monkeypatch):
+    compiler = [str(SFPI_GXX), "-mcpu=tt-wh-tensix"]
+    if not SFPI_GXX.exists():
+        compiler = [shutil.which("c++") or pytest.skip("no C++ compiler")]
+    monkeypatch.setattr(
+        TestConfig, "ARTEFACTS_DIR", tmp_path / "artefacts", raising=False
+    )
+    monkeypatch.setattr(TestConfig, "TESTS_WORKING_DIR", tmp_path, raising=False)
+
+    def build(variant, build_h, prelude="", use="0", files=(), flags=(), coverage=None):
+        (tmp_path / "prelude.h").write_text(prelude)
+        (tmp_path / "unit.cpp").write_text(
+            '#include "prelude.h"\n#include "build.h"\n'
+            f'extern "C" int use() {{ return {use}; }}\n'
+        )
+        variant_dir = tmp_path / "artefacts" / "test" / variant
+        (variant_dir / "elf").mkdir(parents=True, exist_ok=True)
+        (variant_dir / "build.h").write_text(build_h)
+        for name, text in files:
+            (variant_dir / name).write_text(text)
+        elf = variant_dir / "elf" / "trisc.o"
+        command = [*compiler, "-O2", "-g0", f"-I{tmp_path}", f"-I{variant_dir}", *flags]
+        command += ["-c", "-x", "c++", "-", "-o", str(elf)]
+        config = TestConfig.__new__(TestConfig)
+        config.test_name, config.variant_id = "test", variant
+        config.coverage_build = coverage or CoverageBuild.No
+        if coverage:
+            config._compile_kernel_part("trisc", command, '#include "unit.cpp"\n')
+        else:
+            config._compile_kernel_part_once(command, '#include "unit.cpp"\n')
+        subprocess.run(
+            command[:-1] + [str(tmp_path / "fresh.o")],
+            cwd=tmp_path,
+            input='#include "unit.cpp"\n',
+            text=True,
+            check=True,
+        )
+        return elf.read_bytes(), (tmp_path / "fresh.o").read_bytes()
+
+    return build
+
+
+@pytest.mark.parametrize(
+    "prelude, build_h, use",
+    [
+        pytest.param("", "constexpr int A = 1, B = {v};", "B", id="second-declarator"),
+        pytest.param(
+            "", "constexpr int A = 1; constexpr int B = {v};", "B", id="two-per-line"
+        ),
+        pytest.param(
+            "", "constexpr int A = 1; // A\nconstexpr int B = {v};", "B", id="comment"
+        ),
+        pytest.param(
+            "", "constexpr struct S {{ int v; }} s{{{v}}};", "s.v", id="struct"
+        ),
+        pytest.param(
+            "",
+            "constexpr int f() noexcept {{ return 1; }}\nconstexpr int B = {v};",
+            "B",
+            id="function",
+        ),
+        pytest.param(
+            "#define M B",
+            "constexpr int B = {v};\nconstexpr int A = M;",
+            "A",
+            id="macro-value",
+        ),
+        pytest.param("#define M B", "constexpr int M = {v};", "B", id="macro-name"),
+        pytest.param(
+            "#define CAT(a, b) a##b",
+            "constexpr int AB = {v};\nconstexpr int C = CAT(A, B);",
+            "C",
+            id="token-paste",
+        ),
+        pytest.param(
+            "#define M(x) x, B = x",
+            "constexpr int A = M({v});",
+            "B",
+            id="macro-declares",
+        ),
+        pytest.param(
+            "",
+            "constexpr int A = 1; // A\n  #define M {v}\nconstexpr int B = 0;",
+            "M",
+            id="indented-directive",
+        ),
+        pytest.param(
+            "", "constexpr int A = {v};\nconstexpr int B = A + 1;", "B", id="closure"
+        ),
+        pytest.param(
+            "",
+            lambda v: (
+                "#define M 1\nconstexpr int A = M;\n#undef M\n#define M 2\n"
+                if v == 1
+                else "#define M 1\n#undef M\n#define M 2\nconstexpr int A = M;\n"
+            ),
+            "A",
+            id="directive-order",
+        ),
+        pytest.param(
+            "",
+            lambda v: "constexpr int B = (1 +\n" + "\n" * v + "2);\n"
+            "constexpr int A = __LINE__;",
+            "A",
+            id="line",
+        ),
+        pytest.param(
+            "",
+            lambda v: "constexpr int B = (1 +\n" + "\n" * v + "2);\n"
+            "constexpr int A = __builtin_LINE();",
+            "A",
+            id="builtin-line",
+        ),
+        pytest.param(
+            "",
+            lambda v: (
+                "#define M 1\nconstexpr int A = M\n#undef M\n#define M 2\n+ 0;\n"
+                if v == 1
+                else "#define M 1\n#undef M\n#define M 2\nconstexpr int A = M\n+ 0;\n"
+            ),
+            "A",
+            id="directive-in-statement",
+        ),
+        pytest.param(
+            "#define STR(...) #__VA_ARGS__",
+            "constexpr const char* T = STR(\nconstexpr int Q = 0;\n"
+            "constexpr int B = {v};\n);",
+            "[] { int s = 0; for (auto p = T; *p; ++p) s += *p; return s; }()",
+            id="multi-line-macro-call",
+        ),
+        pytest.param(
+            "constexpr int here(int line = __builtin_LINE()) { return line; }",
+            lambda v: "constexpr int B = (1 +\n" + "\n" * v + "2);\n"
+            "constexpr int A = here();",
+            "A",
+            id="line-through-a-default-argument",
+        ),
+        pytest.param(
+            "constexpr int here(int line = __builtin_LINE()) { return line; }",
+            lambda v: "constexpr int B = 1 +" + (" \\\n", "  ")[v - 1] + "2;\n"
+            "constexpr int A = here();",
+            "A",
+            id="line-through-a-default-argument-after-continuation",
+        ),
+        pytest.param(
+            "#define STR(...) #__VA_ARGS__\n#define CALL STR(",
+            "constexpr const char* T = CALL\nconstexpr int Q = 0;\n"
+            "constexpr int B = {v};\n);",
+            "[] { int s = 0; for (auto p = T; *p; ++p) s += *p; return s; }()",
+            id="macro-opens-a-call",
+        ),
+        pytest.param(
+            "",
+            lambda v: "constexpr int B = 1 +" + (" \\\n", "  ")[v - 1] + "2;\n"
+            "constexpr int A = __LINE__;",
+            "A",
+            id="line-after-continuation",
+        ),
+        pytest.param(
+            "",
+            lambda v: "constexpr int B = 1 +" + (" \\\n", "  ")[v - 1] + "2;\n"
+            "constexpr int A = __builtin_LINE();",
+            "A",
+            id="builtin-line-after-continuation",
+        ),
+        pytest.param(
+            "#define STR(...) #__VA_ARGS__",
+            "constexpr const char* T = STR(\nconstexpr char P = ')';\n"
+            "constexpr int B = {v};\n);",
+            "[] { int s = 0; for (auto p = T; *p; ++p) s += *p; return s; }()",
+            id="bracket-in-char-literal",
+        ),
+        pytest.param(
+            "#define STR(...) #__VA_ARGS__",
+            "constexpr const char* T = STR( /* ) */\nconstexpr int Q = 0;\n"
+            "constexpr int B = {v};\n);",
+            "[] { int s = 0; for (auto p = T; *p; ++p) s += *p; return s; }()",
+            id="bracket-in-comment",
+        ),
+        pytest.param(
+            "",
+            'constexpr const char* T = R"x( )\nconstexpr int Q = 0;\n'
+            'constexpr int B = {v};\n)x";',
+            "[] { int s = 0; for (auto p = T; *p; ++p) s += *p; return s; }()",
+            id="raw-string-unbalanced",
+        ),
+        pytest.param(
+            "",
+            lambda v: f"constexpr int B = {'__COUNTER__' if v == 2 else 0};\n"
+            "constexpr int A = __COUNTER__;",
+            "A",
+            id="counter",
+        ),
+        pytest.param(
+            "",
+            'constexpr const char* A = R"(\n;\nconstexpr int B = {v};\n)";',
+            "[] { int s = 0; for (auto p = A; *p; ++p) s += *p; return s; }()",
+            id="raw-string",
+        ),
+    ],
+)
+def test_a_reused_trisc_is_the_trisc_its_variant_builds(
+    build_trisc, prelude, build_h, use
+):
+    variant = build_h if callable(build_h) else lambda v: build_h.format(v=v)
+    first, _ = build_trisc("first", variant(1), prelude, use)
+    second, fresh = build_trisc("second", variant(2), prelude, use)
+    assert second == fresh != first
+
+
+def test_a_command_line_macro_is_followed(build_trisc):
+    build_h = "constexpr int B = {v};\nconstexpr int A = M;"
+    first, _ = build_trisc("first", build_h.format(v=1), "", "A", flags=["-DM=B"])
+    second, fresh = build_trisc("second", build_h.format(v=2), "", "A", flags=["-DM=B"])
+    assert second == fresh != first
+
+
+@pytest.mark.parametrize("where", ["variant-dir", "command"])
+def test_files_the_compile_reads_are_keyed_by_content(build_trisc, tmp_path, where):
+    prelude = '#if __has_include("extra.h")\n#include "extra.h"\n#endif\n'
+    forced = tmp_path / "forced.h"
+    outputs = []
+    for variant, value in (("first", 1), ("second", 2)):
+        forced.write_text(f"#define X {value}\n")
+        files = [("extra.h", f"#define X {value}\n")] if where == "variant-dir" else []
+        flags = ["-include", str(forced)] if where == "command" else []
+        outputs.append(build_trisc(variant, "", prelude, "X", files, flags))
+    (first, _), (second, fresh) = outputs
+    assert second == fresh != first
+
+
+def test_the_driver_is_keyed_by_content(build_trisc):
+    first, _ = build_trisc("first", "", "", "1")
+    second, fresh = build_trisc("second", "", "", "2")
+    assert second == fresh != first
+
+
+def test_check_mode_fails_on_a_wrong_reused_trisc(build_trisc, tmp_path, monkeypatch):
+    objcopy = SFPI_GXX.with_name("riscv-tt-elf-objcopy")
+    if not SFPI_GXX.exists():
+        objcopy = shutil.which("objcopy") or pytest.skip("no objcopy")
+    monkeypatch.setattr(TestConfig, "OBJCOPY", str(objcopy), raising=False)
+    monkeypatch.setenv("LLK_TRISC_REUSE", "check")
+    build_trisc("first", "constexpr int A = 1;", "", "A")
+    build_trisc("second", "constexpr int A = 1;", "", "A")
+    (cached,) = (tmp_path / "artefacts" / "trisc").glob("*.elf")
+    cached.write_bytes(build_trisc("third", "constexpr int A = 2;", "", "A")[0])
+    with pytest.raises(  # allow-pytest.raises: no expect_error fixture in LLK suite
+        RuntimeError, match="LLK_TRISC_REUSE=check"
+    ):
+        build_trisc("fourth", "constexpr int A = 1;", "", "A")
+
+
+def test_a_constant_no_trisc_uses_reuses_the_trisc(build_trisc, tmp_path):
+    for variant, value in (("first", 1), ("second", 2)):
+        build_trisc(
+            variant, f"constexpr int A = {value}; // A\nconstexpr int B = 3;", "", "B"
+        )
+    assert len(list((tmp_path / "artefacts" / "trisc").glob("*.elf"))) == 1
+
+
+@pytest.mark.parametrize(
+    "mode, options, reuse, coverage, reused",
+    [
+        (BuildMode.PRODUCE, "", "1", CoverageBuild.No, True),
+        (BuildMode.DEFAULT, "", "1", CoverageBuild.No, True),
+        (BuildMode.CONSUME, "", "1", CoverageBuild.No, False),
+        # disable address error as -save-temps macro expansion makes it trigger
+        (
+            BuildMode.PRODUCE,
+            "-save-temps=obj  -Wno-error=address",
+            "1",
+            CoverageBuild.No,
+            False,
+        ),
+        (BuildMode.PRODUCE, "", "0", CoverageBuild.No, False),
+        (BuildMode.PRODUCE, "", "1", CoverageBuild.Yes, False),
+    ],
+)
+def test_reuse_runs_only_where_it_is_on(
+    build_trisc, tmp_path, monkeypatch, mode, options, reuse, coverage, reused
+):
+    monkeypatch.delenv("LLK_OBJ_CACHE", raising=False)
+    monkeypatch.setattr(TestConfig, "BUILD_MODE", mode)
+    monkeypatch.setattr(TestConfig, "OPTIONS_ALL", options)
+    monkeypatch.setenv("LLK_TRISC_REUSE", reuse)
+    build_trisc("first", "constexpr int A = 1;", "", "A", coverage=coverage)
+    assert any((tmp_path / "artefacts" / "trisc").glob("*.elf")) == reused
+
+
+def test_an_unknown_reuse_value_fails(build_trisc, monkeypatch):
+    monkeypatch.delenv("LLK_OBJ_CACHE", raising=False)
+    monkeypatch.setenv("LLK_TRISC_REUSE", "Check")
+    with pytest.raises(  # allow-pytest.raises: no expect_error fixture in LLK suite
+        ValueError, match="LLK_TRISC_REUSE"
+    ):
+        build_trisc("first", "constexpr int A = 1;", "", "A", coverage=CoverageBuild.No)

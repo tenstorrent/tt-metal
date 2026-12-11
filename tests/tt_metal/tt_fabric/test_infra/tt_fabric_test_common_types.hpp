@@ -15,16 +15,19 @@
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/experimental/fabric/routing_table_generator.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include "tt_metal/fabric/routing_table_generator.hpp"
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 #include "tt_metal/hw/inc/hostdev/fabric_edm_packet_header.hpp"
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 namespace tt::tt_fabric::fabric_tests {
 
 static constexpr uint8_t default_worker_vc_id = 0;
 static constexpr uint8_t vc2_worker_vc_id = 2;
+
+// Who issues a sender's traffic: a sender kernel on the device, or the host through the host_rdma service.
+enum class TrafficSource : uint8_t { Device, HostRdma };
 
 // Performance test mode - replaces separate latency_test_mode and benchmark_mode booleans
 enum class PerformanceTestMode {
@@ -129,6 +132,7 @@ struct ParsedTrafficPatternConfig {
     std::optional<uint32_t> atomic_inc_val;
     std::optional<uint32_t> mcast_start_hops;
     std::optional<uint8_t> vc_id;  // VC selection: 0=VC0 (default), 2=VC2. Forwarded to generated senders.
+    std::optional<TrafficSource> source;  // Default Device. Forwarded to the sender.
 };
 
 struct ParsedSenderConfig {
@@ -138,6 +142,7 @@ struct ParsedSenderConfig {
     std::vector<ParsedTrafficPatternConfig> patterns;
     std::optional<uint32_t> link_id;  // Link ID for multi-link tests
     std::optional<uint8_t> vc_id;     // VC selection: 0=VC0 (default), 2=VC2
+    std::optional<TrafficSource> source;  // Default Device
 };
 
 // Resolved structures (after resolution) - use FabricNodeId
@@ -165,6 +170,7 @@ struct TrafficPatternConfig {
     std::optional<uint32_t> atomic_inc_val;
     std::optional<uint32_t> mcast_start_hops;
     std::optional<uint8_t> vc_id;  // VC selection: 0=VC0 (default), 2=VC2
+    std::optional<TrafficSource> source;  // Default Device. Read from the sender, not from here.
 
     // Credit info
     std::optional<SenderCreditInfo> sender_credit_info;  // For sender
@@ -187,7 +193,11 @@ struct SenderConfig {
     std::vector<TrafficPatternConfig> patterns;
     uint32_t link_id = 0;          // Link ID for multi-link tests
     std::optional<uint8_t> vc_id;  // VC selection: 0=VC0 (default), 2=VC2
+    std::optional<TrafficSource> source;  // Default Device
+    // Number of sender cores this sender's flows were split across, 1 if not split (split_senders_to_fit_core_limits).
+    uint32_t split_into = 1;
     bool use_vc2() const { return vc_id.value_or(0) == 2; }
+    bool is_host_rdma() const { return source.value_or(TrafficSource::Device) == TrafficSource::HostRdma; }
 };
 
 // Sync configuration for a single device
@@ -245,7 +255,8 @@ struct TestFabricSetup {
     //   false → capture explicitly disabled for this test (overrides trimming env vars)
     //   nullopt (key absent) → obey TT_METAL_ENABLE_CHANNEL_TRIMMING_CAPTURE / TT_METAL_FABRIC_TRIMMING_PROFILE
     std::optional<bool> enable_channel_trimming;
-    bool use_vc2 = false;                     // When true, use private VC2 connection API instead of public API
+    bool use_vc2 = false;    // When true, use private VC2 connection API instead of public API
+    bool host_rdma = false;  // When true, build the routers with the host_rdma sender channel
     // When true (set when the yaml omits topology), hand FabricConfig::MGD_DEFAULT to SetFabricConfig so the control
     // plane resolves this rank's config from its mesh's dim_types. topology/torus_config above are still the resolved
     // concrete values the test's own traffic logic needs (filled in by apply_mgd_default_fabric_setup).
@@ -286,6 +297,30 @@ struct ParsedTestConfig {
     bool from_sequential_pattern = false;   // True if this test was expanded from a sequential high-level pattern
     ChannelTrimmingMode channel_trimming_mode = ChannelTrimmingMode::NONE;
 };
+
+// Whether any sender of `test` will send through the host_rdma service, by the precedence the builder resolves a
+// sender's source with: the sender's own, else its first pattern's (a pattern without one takes the test defaults').
+// Senders generated from high-level patterns take the defaults'.
+inline bool has_host_rdma_traffic(const ParsedTestConfig& test) {
+    const std::optional<TrafficSource> default_source =
+        test.defaults.has_value() ? test.defaults->source : std::nullopt;
+    if (test.senders.empty()) {
+        return default_source == TrafficSource::HostRdma;
+    }
+    for (const auto& sender : test.senders) {
+        std::optional<TrafficSource> source = sender.source;
+        for (const auto& pattern : sender.patterns) {
+            if (source.has_value()) {
+                break;
+            }
+            source = pattern.source.has_value() ? pattern.source : default_source;
+        }
+        if (source.value_or(default_source.value_or(TrafficSource::Device)) == TrafficSource::HostRdma) {
+            return true;
+        }
+    }
+    return false;
+}
 
 struct TestConfig {
     std::string name;               // Original base name for golden lookup
@@ -335,8 +370,6 @@ constexpr uint32_t DEFAULT_MAX_SENDER_CONFIGS_PER_CORE = 1;
 constexpr uint32_t DEFAULT_MAX_RECEIVER_CONFIGS_PER_CORE = 2;
 constexpr uint32_t DEFAULT_SENDER_INITIAL_POOL_SIZE = 1;
 constexpr uint32_t DEFAULT_SENDER_POOL_REFILL_SIZE = 1;
-constexpr uint32_t DEFAULT_PAYLOAD_CHUNK_SIZE_BYTES = 0x80000;  // 512KB
-constexpr uint32_t DEFAULT_RECEIVER_L1_SIZE = 0x100000;
 }  // namespace detail
 
 enum class CoreType {
@@ -385,7 +418,11 @@ struct CoreAllocationConfig {
 struct AllocatorPolicies {
     CoreAllocationConfig sender_config;
     CoreAllocationConfig receiver_config;
-    uint32_t default_payload_chunk_size;
+    // Bytes of each receive config's ring. Unless the yaml sets it, the test context sizes the rings to fill the
+    // receiver core's L1 (TestContext::size_receiver_rings_to_fill_l1).
+    uint32_t default_payload_chunk_size = 0;
+    // The yaml set default_payload_chunk_size, so receive rings keep that size instead of filling the receiver's L1.
+    bool payload_chunk_size_from_yaml = false;
 
     AllocatorPolicies(
         std::optional<CoreAllocationConfig> sender_config = std::nullopt,
@@ -405,11 +442,7 @@ struct AllocatorPolicies {
 
         if (default_payload_chunk_size.has_value()) {
             this->default_payload_chunk_size = default_payload_chunk_size.value();
-        } else {
-            // derive a reasonable default based on the number of configs served per receiver core
-            auto payload_chunk_size = detail::DEFAULT_RECEIVER_L1_SIZE / this->receiver_config.max_configs_per_core;
-            // since L1 alignment is not available here, align to 64 bytes as a safe minimum
-            this->default_payload_chunk_size = tt::align(payload_chunk_size, 64);
+            this->payload_chunk_size_from_yaml = true;
         }
     }
 };

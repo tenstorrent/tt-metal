@@ -8,7 +8,7 @@ There are four main configuration types:
 - **Training Config**: Training hyperparameters and optimization settings
 - **Device Config**: Device mesh and distributed training setup; *this is expected to be in the same file as the training config*
 - **Model Config**: Model type and architecture configuration
-- **MultiHost Config**: Multi-process execution and pipeline parallelism settings
+- **MultiHost Config**: Multi-process execution settings
 
 ## Training Configuration (`training_config`)
 
@@ -19,23 +19,20 @@ Training hyperparameters and optimization settings.
 |-----------|------|---------|-------------|
 | `project_name` | str | "tt_train_nano_gpt" | Project name for tracking |
 | `seed` | int | 5489 | Random seed for reproducibility |
-| `model_save_interval` | int | 500 | Save model every N steps |
-| `batch_size` | int | 4 | Batch size for training |
+| `model_save_interval` | int | 0 | Save model every N steps; 0 disables periodic saves |
+| `batch_size` | int | 64 | Batch size for training |
 | `num_epochs` | int | 0 | Epoch cap; 0 = uncapped. One epoch is one pass over the corpus tokens: `ceil(num_epochs * corpus_tokens / (batch_size * gradient_accumulation_steps * seq_len))` optimizer steps. A run stops at whichever of `num_epochs`/`max_steps` comes first |
 | `max_steps` | int | 5000 | Step cap; 0 = uncapped. At least one of `max_steps`/`num_epochs` must be set |
 | `gradient_accumulation_steps` | int | 1 | Number of steps to accumulate gradients |
 | `model_config` | str | "" | Path to model configuration file |
-| `data_path` | str | "DATA_FOLDER/shakespeare.txt" | Path to training data |
+| `data_path` | str | "" | Path to training data; when empty, `train.py` looks for `data/shakespeare.txt` |
 | `scheduler_type` | str | "identity" | Learning rate scheduler ("identity", "warmup_linear") |
-| `tokenizer_type` | str | "char" | Tokenizer type ("char" or "bpe") |
+| `tokenizer_type` | str | — | Does not select the tokenizer in `train.py`, which picks it from `data_path`: plain text uses the character tokenizer, YAML is pre-tokenized. `train.py` still validates it through `ttml.common.config.TrainingConfig`, so it must be "char" or "bpe" (default "bpe"); any other value raises `ValueError` |
 
 An epoch is one pass over the corpus's *tokens* — `corpus_tokens / (global_batch * seq_len)` steps.
 
-Most configs run under both `examples/train/train.py` and the C++ `examples/nano_gpt` runner.
-
 ### LR Schedule Parameters
-Apply to `scheduler_type: warmup_linear`, and to `train.py` only — the C++ `nano_gpt` runner hardcodes
-the equivalent of the defaults below and ignores overrides.
+Apply to `scheduler_type: warmup_linear`, and to `train.py` only.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
@@ -58,8 +55,9 @@ Optimizer is configured inline under `training_config.optimizer`. See [Optimizer
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `precision.master_dtype` | str | unset | Dtype trainable parameters (the master weights) are stored in: `"bfloat16"` or `"float32"`. `"float32"` gives fp32 master weights with fused `AdamW`; forward and backward still run in bf16. Not PyTorch FSDP2's `param_dtype`, which is the compute dtype. See [fp32 master weights](../docs/MIXED_PRECISION.md#fp32-master-weights). Unset keeps the model's dtype (bf16) |
+| `precision.reduce_dtype` | str | unset | Dtype gradients are summed in: `"float32"` sums them in fp32 across devices (the DDP sync writes a bf16 gradient's mean in bf16, FSDP keeps its mean shard in fp32) and over micro-batches, where a module parameter's gradient becomes fp32; `"bfloat16"` and unset keep the bf16 sums. See [Gradient reduction in fp32](../docs/MIXED_PRECISION.md#gradient-reduction-in-fp32) and [fp32 gradient accumulation](../docs/MIXED_PRECISION.md#fp32-gradient-accumulation) |
 
-Any other key under `precision`, or a `precision` that isn't a map, stops the run with an error.
+Any other key under `precision`, or a `precision` that isn't a map, stops the run with an error. The config parser checks the block before the model is built (`ttml.common.config.TrainingConfig`, which exposes it as `.precision`). It is applied once per run: by `create_optimizer` given the whole config (`train.py`), by `SFTTrainer` given it as `precision=` and by `GRPOTrainer` from `GRPOConfig.precision` (which `get_grpo_config` reads from this block).
 
 ### Example
 ```yaml
@@ -81,7 +79,7 @@ training_config:
     stochastic_rounding: false
   use_clip_grad_norm: false
   clip_grad_norm_max_norm: 1.0
-  model_config: "configs/model_configs/tinyllama.yaml"
+  model_config: "configs/model_configs/tinyllama_bpe.yaml"
   data_path: "data/my_dataset.txt"
   scheduler_type: "warmup_linear"
   tokenizer_type: "bpe"
@@ -102,11 +100,17 @@ Device mesh and distributed training configuration.
 |-----------|------|---------|-------------|
 | `enable_ddp` | bool | false | Enable Distributed Data Parallelism |
 | `enable_tp` | bool | false | Enable Tensor Parallelism |
+| `enable_sp` | bool | false | Megatron sequence parallelism on top of TP: the residual stream is sharded along the sequence across the TP axis. Requires `enable_tp`; Llama only; read by `train.py` only |
+| `enable_cp` | bool | false | Enable Context Parallelism (`examples/train/train.py`, llama only) |
+| `cp_sharding` | string | contiguous | CP sequence split: `contiguous` or `zigzag` (balances causal ring attention; needs `enable_cp`) |
+| `cp_reuse_forward_kv` | bool | false | Ring attention backward reuses the forward's K/V (costs 2 * (cp - 2) K-sized tensors per device; needs `enable_cp`) |
 
 ### Constraints
-- DDP and TP can be combined on a 2D mesh (e.g. `mesh_shape: [4, 8]` with `enable_ddp: true` and `enable_tp: true`)
+- DDP and TP can be combined on a 2D mesh (e.g. `mesh_shape: [4, 8]` with `enable_ddp: true` and `enable_tp: true`).
 - For DDP: batch_size must be divisible by number of DDP devices
-- For TP: vocab_size is automatically rounded up to be divisible by (num_devices * 32)
+- For TP: the Llama pads vocab_size up to a multiple of (TP devices * 32) and masks the padded logits
+- For SP: the sequence length must be divisible by (TP devices * 32)
+- For CP: runs alone or with TP (not DDP, FSDP or SP) on an even CP axis of at least 2 devices; training runs at `max_sequence_length`, which must be divisible by cp (`contiguous`) or by 64 * cp (`zigzag`)
 
 ### Device Mesh Shapes
 - Single-device (N150, P150): [1, 1]
@@ -179,7 +183,7 @@ transformer_config:
 
 ## MultiHost Configuration (`multihost_config`)
 
-Multi-process execution and pipeline parallelism settings.
+Multi-process execution settings.
 
 ### Core MultiHost Parameters
 | Parameter | Type | Default | Description |
@@ -187,19 +191,6 @@ Multi-process execution and pipeline parallelism settings.
 | `enabled` | bool | false | Enable multihost execution |
 | `num_workers` | int | 0 | Number of worker processes |
 | `socket_type` | str | "mpi" | Communication backend ("mpi" or "fabric") |
-
-### Pipeline Parallel Configuration (`pipeline_parallel_config`)
-Optional configuration for pipeline parallelism:
-
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `num_blocks` | int | Total number of pipeline blocks |
-| `blocks_per_rank` | dict | Mapping of rank ID to number of blocks |
-
-### Training Mode Effects
-- **Three-tier training**: When `enabled=true` and no pipeline_parallel_config
-- **Pipeline parallel**: When `enabled=true` and pipeline_parallel_config is provided
-- **Standard training**: When `enabled=false`
 
 ### Constraints
 - Gradient clipping is not supported with multihost training
@@ -212,27 +203,12 @@ multihost_config:
   enabled: true
   num_workers: 4
   socket_type: "fabric"
-  pipeline_parallel_config:
-    num_blocks: 24
-    blocks_per_rank:
-      0: 6
-      1: 6
-      2: 6
-      3: 6
 ```
 
 ## Command Line Options
 
-The main executable accepts these command line arguments:
-
-| Option | Short | Description | Default |
-|--------|-------|-------------|---------|
-| `--config` | `-c` | Training config file path | `$TT_METAL_HOME/tt-train/configs/training_configs/training_shakespeare_nanogpt.yaml` |
-| `--multihost` | | Multihost config file path | "" (optional) |
-| `--name` | `-n` | Run name | "" |
-| `--add_time_to_name` | `-t` | Add timestamp to run name | true |
-| `--save_and_exit` | `-s` | Save model and exit (msgpack path) | "" |
-| `--safetensors` | | Load model from safetensors path | "" |
+`train.py` takes the training config with `--config` (`-c`); run
+`python tt-train/sources/examples/train/train.py --help` for the other options.
 
 ## File Organization
 
@@ -240,7 +216,6 @@ The main executable accepts these command line arguments:
 tt-train/configs/
 ├── training_configs/          # Training configuration files
 ├── model_configs/            # Model architecture configurations
-├── multihost_configs/        # MultiHost execution configurations (if separated)
 └── README.md                 # This file
 ```
 
@@ -264,7 +239,7 @@ The optimizer is configured inline under `training_config.optimizer`.
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `type` | str | — | Optimizer type (e.g. `"AdamW"`, `"MorehAdamW"`) |
-| `lr` | float | 3e-4 | Learning rate |
+| `lr` | float | 1e-3 | Learning rate |
 | `beta1` | float | 0.9 | Exponential decay rate for first moment |
 | `beta2` | float | 0.999 | Exponential decay rate for second moment |
 | `epsilon` | float | 1e-8 | Numerical stability constant |
@@ -321,15 +296,14 @@ every weight matrix also uses, so select their norms by module name instead (`in
 `post_attention_layernorm`, `q_norm`, `k_norm`, ...). DeepSeek's `sparse_ep` MoE stores its routed experts as leaf
 tensors of the `ffn` module (`w_gate_0`, `w_up_0`, `w_down_0`, ... one per expert) rather than under an `experts`
 module, so list those leaf names to group them. A YAML group whose `modules` match no parameter is an error,
-unless the optimizer config sets `allow_empty_param_groups: true` — which `nano_gpt` and the Python
-`ttml.common.utils.create_optimizer` do automatically under pipeline parallelism, where each stage only holds its own
-params (e.g. `tok_emb` only on the first stage).
+unless the optimizer config sets `allow_empty_param_groups: true`, for a model whose ranks each hold only part of its
+params.
 
 Example configs in `training_configs/`:
 
 | Config | Shows |
 |--------|-------|
-| `training_shakespeare_nanogpt_char_param_groups.yaml` | AdamW (`nano_gpt`): no decay on norms/biases, separate LRs for the embeddings and the LM head, `beta2` for attention |
+| `training_shakespeare_nanogpt_char_param_groups.yaml` | AdamW (`train.py`): no decay on norms/biases, separate LRs for the embeddings and the LM head, `beta2` for attention |
 | `training_shakespeare_nanollama3_char_muon_param_groups.yaml` | `MuonWithAdamW` (Python `train.py`): groups in both the `muon:` and `adamw:` sections |
 
 ### Example
@@ -349,20 +323,8 @@ training_config:
 
 ## Configuration Loading
 
-Configurations are loaded using YAML::LoadFile in the main application:
-
-```cpp
-// Load configurations from files
-TrainingConfig training_config = parse_config(YAML::LoadFile(training_config_name));
-DeviceConfig device_config = parse_device_config(YAML::LoadFile(training_config_name));
-ModelConfig model_config = parse_model_config(YAML::LoadFile(training_config.model_config));
-
-// Optional multihost config
-MultihostConfig multihost_config;
-if (!multihost_config_name.empty()) {
-    multihost_config = parse_multihost_config(YAML::LoadFile(multihost_config_name));
-}
-```
+`train.py` reads the YAML with `ttml.common.config.load_config` and parses it with `TrainingConfig` and
+`DeviceConfig` from the same module.
 
 ## Complete Example Configuration
 
@@ -386,7 +348,7 @@ training_config:
     stochastic_rounding: false
   use_clip_grad_norm: false
   clip_grad_norm_max_norm: 1.0
-  model_config: "configs/model_configs/tinyllama.yaml"
+  model_config: "configs/model_configs/tinyllama_char.yaml"
   data_path: "data/shakespeare.txt"
   scheduler_type: "warmup_linear"
   tokenizer_type: "char"
@@ -407,7 +369,7 @@ multihost_config:
 
 - Environment variable `TT_METAL_HOME` must be set
 - For BPE tokenization, data should be pre-tokenized (space-separated tokens)
-- Vocabulary size is automatically adjusted to be divisible by 32 (or 32 * num_devices for TP)
+- Vocabulary size is automatically adjusted to be divisible by 32 (or 32 * TP devices for TP)
 - Model parameters are automatically loaded if both safetensors_path and model_path exist
 - Training state (optimizer, scheduler) is saved/loaded separately from model weights
 

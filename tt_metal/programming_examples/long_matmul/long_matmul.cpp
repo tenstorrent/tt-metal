@@ -19,14 +19,15 @@
 
 #include <fmt/core.h>
 #include <fmt/format.h>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/tilize_utils.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/observability/profiler/device_profiler.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 
 using namespace tt::constants;
 using namespace tt;
@@ -395,7 +396,7 @@ int main(int argc, char* argv[]) {
     try {
         constexpr int device_id = 0;
         auto mesh_device = distributed::MeshDevice::create_unit_mesh(device_id);
-        auto& cq = mesh_device->mesh_command_queue();
+        auto& cq = mesh_device->mesh_command_queue(0);
 
         auto max_core_grid = mesh_device->compute_with_storage_grid_size();
         const uint32_t max_x = max_core_grid.x;

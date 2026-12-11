@@ -7,9 +7,10 @@
 #include <string>
 #include <vector>
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/observability/profiler/device_profiler.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 
 using namespace tt;
 using namespace tt::tt_metal;
@@ -58,10 +59,10 @@ void RunFillUpAllBuffers(
     if (fast_dispatch) {
         for (int i = 0; i < enqueue_times; i++) {
             // Enqueue the same mesh workload multiple times to generate profiler events
-            distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload, false);
+            distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload, false);
         }
     } else {
-        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload, false);
+        distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload, false);
     }
 }
 

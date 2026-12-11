@@ -56,8 +56,9 @@ The fork's custom ops are not in main:
 - same-width reshard
 - flip variant
 
-`test_equivalents.py` runs the closest stock op for each at the recovered shapes, i.e. the
-op `models/experimental/vadv2` uses for the same step:
+`test_equivalents.py` runs the closest stock op for each at the recovered shapes. Most are the
+ops `models/experimental/vad` uses for the same step; it masks keys instead of compacting them,
+so it calls neither `ttnn.nonzero` nor `ttnn.scatter_add`:
 
 | Fork op | Stock op tested |
 |---|---|
@@ -112,7 +113,6 @@ These mirror `tests/yolo_ops/`:
   - `test_max_pool2d*` with TILE output: the tiled-output pool path is broken on Quasar
     (pre-existing; see `tests/ttnn/nightly/unit_tests/operations/experimental/quasar/test_pool2d.py`,
     `tiled_out_*`). `test_max_pool2d_small[rm-out]` keeps ROW_MAJOR pool coverage.
-  - `test_nonzero`: no Quasar port of `ttnn.nonzero` yet.
 
 Known low-confidence areas:
 

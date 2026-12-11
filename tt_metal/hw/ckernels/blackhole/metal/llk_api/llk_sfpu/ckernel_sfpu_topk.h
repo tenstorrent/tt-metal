@@ -12,7 +12,6 @@
 #include "ckernel_instr_params.h"
 #include "ckernel_ops.h"
 #include "sfpu/ckernel_sfpu_load_config.h"
-#include "lltt.h"
 #include "sfpi.h"
 
 // Replay windows for the phase >= 4 step loop's load16/store16
@@ -209,7 +208,7 @@ inline void _topk_fuse_tile_() {
         TTI_INCRWC(0, 2, 0, 0);  // next 32-lane vector (Matrix-unit issue, free vs the SFPU port)
     });
     for (int i = 1; i < 64; i++) {
-        lltt::replay(0, 9);
+        TTI_REPLAY(0, 9, 0, 0);
     }
 
     set_dst_write_addr(0);
@@ -245,7 +244,7 @@ inline void _topk_defuse_tile_(const int num_tiles) {
     });
     const int n = 32 * num_tiles;
     for (int i = 1; i < n; i++) {
-        lltt::replay(0, 10);
+        TTI_REPLAY(0, 10, 0, 0);
     }
 
     set_dst_write_addr(0);
@@ -546,6 +545,31 @@ inline void bitonic_topk_store16(std::uint32_t dist0, std::uint32_t dist1) {
     }
 }
 
+// Phase-0 load/store windows. Replay slot 0 holds bitonic_topk_load16(4, 8) and slot 8 the
+// matching alt-addr-mod bitonic_topk_store16; fused packed keys halve the footprint, so slots
+// 4-7 / 12-15 simply go unused there. Two sites record them -- the stock phase-0 pass and the
+// fused 32-datum window -- and every TTI_REPLAY(0, ...) / TTI_REPLAY(8, ...) in this file
+// (local sort phases 0-2, the phase-5 tail, rebuild) replays exactly these bodies, so the two
+// records must not drift: record through these helpers, never by hand.
+// EXEC = Exec issues the body while recording it; NoExec records without issuing.
+// Blackhole records only through load_replay_buf, which brackets the window with instruction
+// gathering disabled.
+template <ExecBool EXEC, bool is_fp32_dest_acc_en, bool FUSED, bool RANK_STAMPED>
+inline void topk_record_ld16_window() {
+    constexpr int ldst_count = FUSED ? 4 : 8;
+    load_replay_buf<EXEC>(0 /*start*/, ldst_count, [] {
+        bitonic_topk_load16<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(4 /*dist0*/, 8 /*dist1*/);
+    });
+}
+
+template <ExecBool EXEC, bool is_fp32_dest_acc_en, bool FUSED, bool RANK_STAMPED>
+inline void topk_record_st16_window() {
+    constexpr int ldst_count = FUSED ? 4 : 8;
+    load_replay_buf<EXEC>(8 /*start*/, ldst_count, [] {
+        bitonic_topk_store16<is_fp32_dest_acc_en, true /*alt_addr_mod*/, FUSED, RANK_STAMPED>(4 /*dist0*/, 8 /*dist1*/);
+    });
+}
+
 // Stable compare-exchange for one register pair. Values are the primary key; on exact value
 // ties the paired index registers (LREG4+n tracks LREGn) are compare-exchanged so ties resolve
 // by index. VD ^= VC leaves 0 only in tied lanes, providing the tie predicate; the second XOR
@@ -627,9 +651,9 @@ inline void bitonic_topk_ph3_st4_to_1(bool dir, bool& init_replay, int replay_st
             });
             init_replay = false;
         } else {
-            lltt::replay(replay_start, replay_count);
+            TTI_REPLAY(replay_start, replay_count, 0, 0);
         }
-        lltt::replay(replay_start, replay_count);
+        TTI_REPLAY(replay_start, replay_count, 0, 0);
     }
 
     if (dir == static_cast<bool>(SortDir::ArgMin)) {
@@ -806,6 +830,204 @@ inline void _topk_canonicalize_negzero_value_tiles_() {
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
 }
 
+// ---- Fused-key local sort: phases 0..4 in a 32-datum register window ----
+// Fused keys carry their index inside the packed word, so the index bank L4-L7 is free. One
+// window holds two consecutive 16-datum groups (group d in L0-L3, group d+1 in L4-L7, 32 DEST
+// rows apart). SFPTRANSP transposes L0-3 and L4-7 independently (one instruction serves both
+// halves), phases 0..3 sort each half in place, and phase 4's step 5 (distance 16) is
+// SWAP(L0,L4)..SWAP(L3,L7), so phases 0..4 run on one load32/store32 instead of five
+// store/load round trips, the ph4 step-5 pass and the steps-4..1 reload. The comparators are
+// the stock ones (same register pairs, same modes, same order within a half; the halves are
+// disjoint, so interleaving them does not change any result), ph0's trailing SFPTRANSP cancels
+// ph1's leading one (involution, all lanes enabled), and ArgMin is expressed by operand order
+// instead of the SFPSWAP reversal in SFPU_CONTROL_REG: with index tracking off both leave
+// VD = max / VC = min on every bit pattern (ties included), so the output is bit-identical.
+// Requires index tracking off (ENABLE_DEST_INDEX = 0, set by _init_topk_fused_): with it on,
+// SWAP(L0..L3) would also permute L4-L7, which hold group d+1 here.
+
+TT_ALWAYS_INLINE void topk_fused_load32() {
+    constexpr InstrModLoadStore M = InstrModLoadStore::INT32;
+    TTI_SFPLOAD(p_sfpu::LREG0, M, ADDR_MOD_7, 0);
+    TTI_SFPLOAD(p_sfpu::LREG1, M, ADDR_MOD_7, 4);
+    TTI_SFPLOAD(p_sfpu::LREG2, M, ADDR_MOD_7, 8);
+    TTI_SFPLOAD(p_sfpu::LREG3, M, ADDR_MOD_7, 12);
+    TTI_SFPLOAD(p_sfpu::LREG4, M, ADDR_MOD_7, 32);
+    TTI_SFPLOAD(p_sfpu::LREG5, M, ADDR_MOD_7, 36);
+    TTI_SFPLOAD(p_sfpu::LREG6, M, ADDR_MOD_7, 40);
+    TTI_SFPLOAD(p_sfpu::LREG7, M, ADDR_MOD_7, 44);
+}
+
+// The two ADDR_MOD_6 stores (dest incr 32, as the stock alt-store) move the RWC past both groups.
+TT_ALWAYS_INLINE void topk_fused_store32() {
+    constexpr InstrModLoadStore M = InstrModLoadStore::INT32;
+    TTI_SFPSTORE(p_sfpu::LREG0, M, ADDR_MOD_7, 0);
+    TTI_SFPSTORE(p_sfpu::LREG1, M, ADDR_MOD_7, 4);
+    TTI_SFPSTORE(p_sfpu::LREG2, M, ADDR_MOD_7, 8);
+    TTI_SFPSTORE(p_sfpu::LREG3, M, ADDR_MOD_6, 12);
+    TTI_SFPSTORE(p_sfpu::LREG4, M, ADDR_MOD_7, 0);
+    TTI_SFPSTORE(p_sfpu::LREG5, M, ADDR_MOD_7, 4);
+    TTI_SFPSTORE(p_sfpu::LREG6, M, ADDR_MOD_7, 8);
+    TTI_SFPSTORE(p_sfpu::LREG7, M, ADDR_MOD_6, 12);
+}
+
+// Phases 0..2 (direction-free) on both halves.
+TT_ALWAYS_INLINE void topk_fused_ph0_to_2_pair() {
+    // Phase 0, step 1 (its trailing SFPTRANSP cancels phase 1's leading one).
+    TTI_SFPTRANSP(0, 0, 0, 0);
+    TTI_SFPSWAP(0, p_sfpu::LREG0, p_sfpu::LREG1, p_sfpswap::ALL_ROWS_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG3, p_sfpu::LREG2, p_sfpswap::ALL_ROWS_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG4, p_sfpu::LREG5, p_sfpswap::ALL_ROWS_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG7, p_sfpu::LREG6, p_sfpswap::ALL_ROWS_MAX);
+
+    // Phase 1, steps 2 and 1.
+    TTI_SFPSWAP(0, p_sfpu::LREG0, p_sfpu::LREG2, p_sfpswap::ROWS_02_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG1, p_sfpu::LREG3, p_sfpswap::ROWS_02_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG4, p_sfpu::LREG6, p_sfpswap::ROWS_02_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG5, p_sfpu::LREG7, p_sfpswap::ROWS_02_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG0, p_sfpu::LREG1, p_sfpswap::ROWS_02_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG2, p_sfpu::LREG3, p_sfpswap::ROWS_02_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG4, p_sfpu::LREG5, p_sfpswap::ROWS_02_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG6, p_sfpu::LREG7, p_sfpswap::ROWS_02_MAX);
+    TTI_SFPTRANSP(0, 0, 0, 0);
+
+    // Phase 2, step 3. The stock SWAP(L2,L3,MAX) + SWAP(L2,L3,UNCONDITIONALLY) pair is one SWAP
+    // with the operands reversed (bit-identical: the compare is a total order on bit patterns).
+    TTI_SFPSWAP(0, p_sfpu::LREG0, p_sfpu::LREG1, p_sfpswap::ALL_ROWS_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG3, p_sfpu::LREG2, p_sfpswap::ALL_ROWS_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG4, p_sfpu::LREG5, p_sfpswap::ALL_ROWS_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG7, p_sfpu::LREG6, p_sfpswap::ALL_ROWS_MAX);
+    TTI_SFPTRANSP(0, 0, 0, 0);
+
+    // Phase 2, steps 2 and 1.
+    TTI_SFPSWAP(0, p_sfpu::LREG0, p_sfpu::LREG2, p_sfpswap::ROWS_01_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG1, p_sfpu::LREG3, p_sfpswap::ROWS_01_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG4, p_sfpu::LREG6, p_sfpswap::ROWS_01_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG5, p_sfpu::LREG7, p_sfpswap::ROWS_01_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG0, p_sfpu::LREG1, p_sfpswap::ROWS_01_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG2, p_sfpu::LREG3, p_sfpswap::ROWS_01_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG4, p_sfpu::LREG5, p_sfpswap::ROWS_01_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG6, p_sfpu::LREG7, p_sfpswap::ROWS_01_MAX);
+    TTI_SFPTRANSP(0, 0, 0, 0);
+}
+
+// Half of the stock ph3 body (two steps of a sorted-16 run) on bank B (0 or 4); ARGMIN by
+// operand order (VD = max / VC = min in both forms).
+template <std::uint32_t B, bool ARGMIN>
+TT_ALWAYS_INLINE void topk_fused_two_steps_half() {
+    constexpr std::uint32_t R0 = p_sfpu::LREG0 + B;
+    constexpr std::uint32_t R1 = p_sfpu::LREG1 + B;
+    constexpr std::uint32_t R2 = p_sfpu::LREG2 + B;
+    constexpr std::uint32_t R3 = p_sfpu::LREG3 + B;
+    if constexpr (ARGMIN) {
+        TTI_SFPSWAP(0, R2, R0, p_sfpswap::ALL_ROWS_MAX);
+        TTI_SFPSWAP(0, R3, R1, p_sfpswap::ALL_ROWS_MAX);
+        TTI_SFPSWAP(0, R1, R0, p_sfpswap::ALL_ROWS_MAX);
+        TTI_SFPSWAP(0, R3, R2, p_sfpswap::ALL_ROWS_MAX);
+    } else {
+        TTI_SFPSWAP(0, R0, R2, p_sfpswap::ALL_ROWS_MAX);
+        TTI_SFPSWAP(0, R1, R3, p_sfpswap::ALL_ROWS_MAX);
+        TTI_SFPSWAP(0, R0, R1, p_sfpswap::ALL_ROWS_MAX);
+        TTI_SFPSWAP(0, R2, R3, p_sfpswap::ALL_ROWS_MAX);
+    }
+}
+
+// Steps 4..1 on both halves, A in ARGMIN_A, B in ARGMIN_B (the stock 5-slot ph3 window twice).
+template <bool ARGMIN_A, bool ARGMIN_B>
+TT_ALWAYS_INLINE void topk_fused_st4_to_1_pair() {
+    topk_fused_two_steps_half<0, ARGMIN_A>();
+    topk_fused_two_steps_half<4, ARGMIN_B>();
+    TTI_SFPTRANSP(0, 0, 0, 0);
+    topk_fused_two_steps_half<0, ARGMIN_A>();
+    topk_fused_two_steps_half<4, ARGMIN_B>();
+    TTI_SFPTRANSP(0, 0, 0, 0);
+}
+
+// Phase 4: step 5 (distance 16, group d against group d+1 lane-wise) then steps 4..1.
+template <bool ARGMIN>
+TT_ALWAYS_INLINE void topk_fused_ph4_pair() {
+    if constexpr (ARGMIN) {
+        TTI_SFPSWAP(0, p_sfpu::LREG4, p_sfpu::LREG0, p_sfpswap::ALL_ROWS_MAX);
+        TTI_SFPSWAP(0, p_sfpu::LREG5, p_sfpu::LREG1, p_sfpswap::ALL_ROWS_MAX);
+        TTI_SFPSWAP(0, p_sfpu::LREG6, p_sfpu::LREG2, p_sfpswap::ALL_ROWS_MAX);
+        TTI_SFPSWAP(0, p_sfpu::LREG7, p_sfpu::LREG3, p_sfpswap::ALL_ROWS_MAX);
+    } else {
+        TTI_SFPSWAP(0, p_sfpu::LREG0, p_sfpu::LREG4, p_sfpswap::ALL_ROWS_MAX);
+        TTI_SFPSWAP(0, p_sfpu::LREG1, p_sfpu::LREG5, p_sfpswap::ALL_ROWS_MAX);
+        TTI_SFPSWAP(0, p_sfpu::LREG2, p_sfpu::LREG6, p_sfpswap::ALL_ROWS_MAX);
+        TTI_SFPSWAP(0, p_sfpu::LREG3, p_sfpu::LREG7, p_sfpswap::ALL_ROWS_MAX);
+    }
+    topk_fused_st4_to_1_pair<ARGMIN, ARGMIN>();
+}
+
+// One 32-datum window (groups d, d+1 at the RWC): phases 0..4. Phase 3 sorts group d in idir
+// and group d+1 in !idir (the bitonic pair), phase 4 merges them in pair_argmin (idir for the
+// first pair of a 64-run, !idir for the second). Not inlined: the loop-invariant direction
+// branches would otherwise be unswitched into per-direction copies of the caller's loops.
+[[gnu::noinline]] inline void topk_fused_ph0_to_4_pair(bool argmin, bool pair_argmin) {
+    topk_fused_load32();
+    topk_fused_ph0_to_2_pair();
+    if (argmin) {
+        topk_fused_st4_to_1_pair<true, false>();
+    } else {
+        topk_fused_st4_to_1_pair<false, true>();
+    }
+    if (pair_argmin) {
+        topk_fused_ph4_pair<true>();
+    } else {
+        topk_fused_ph4_pair<false>();
+    }
+    topk_fused_store32();
+}
+
+// Phase 5, step 6 (distance 32) on groups at O and O + 64 (group d against d+2); same operand
+// order as phase 4's step 5. RWC stays put.
+template <std::uint32_t O, bool ARGMIN>
+TT_ALWAYS_INLINE void topk_fused_ph5_st6_half() {
+    constexpr InstrModLoadStore M = InstrModLoadStore::INT32;
+    TTI_SFPLOAD(p_sfpu::LREG0, M, ADDR_MOD_7, O + 0);
+    TTI_SFPLOAD(p_sfpu::LREG1, M, ADDR_MOD_7, O + 4);
+    TTI_SFPLOAD(p_sfpu::LREG2, M, ADDR_MOD_7, O + 8);
+    TTI_SFPLOAD(p_sfpu::LREG3, M, ADDR_MOD_7, O + 12);
+    TTI_SFPLOAD(p_sfpu::LREG4, M, ADDR_MOD_7, O + 64);
+    TTI_SFPLOAD(p_sfpu::LREG5, M, ADDR_MOD_7, O + 68);
+    TTI_SFPLOAD(p_sfpu::LREG6, M, ADDR_MOD_7, O + 72);
+    TTI_SFPLOAD(p_sfpu::LREG7, M, ADDR_MOD_7, O + 76);
+    if constexpr (ARGMIN) {
+        TTI_SFPSWAP(0, p_sfpu::LREG4, p_sfpu::LREG0, p_sfpswap::ALL_ROWS_MAX);
+        TTI_SFPSWAP(0, p_sfpu::LREG5, p_sfpu::LREG1, p_sfpswap::ALL_ROWS_MAX);
+        TTI_SFPSWAP(0, p_sfpu::LREG6, p_sfpu::LREG2, p_sfpswap::ALL_ROWS_MAX);
+        TTI_SFPSWAP(0, p_sfpu::LREG7, p_sfpu::LREG3, p_sfpswap::ALL_ROWS_MAX);
+    } else {
+        TTI_SFPSWAP(0, p_sfpu::LREG0, p_sfpu::LREG4, p_sfpswap::ALL_ROWS_MAX);
+        TTI_SFPSWAP(0, p_sfpu::LREG1, p_sfpu::LREG5, p_sfpswap::ALL_ROWS_MAX);
+        TTI_SFPSWAP(0, p_sfpu::LREG2, p_sfpu::LREG6, p_sfpswap::ALL_ROWS_MAX);
+        TTI_SFPSWAP(0, p_sfpu::LREG3, p_sfpu::LREG7, p_sfpswap::ALL_ROWS_MAX);
+    }
+    TTI_SFPSTORE(p_sfpu::LREG0, M, ADDR_MOD_7, O + 0);
+    TTI_SFPSTORE(p_sfpu::LREG1, M, ADDR_MOD_7, O + 4);
+    TTI_SFPSTORE(p_sfpu::LREG2, M, ADDR_MOD_7, O + 8);
+    TTI_SFPSTORE(p_sfpu::LREG3, M, ADDR_MOD_7, O + 12);
+    TTI_SFPSTORE(p_sfpu::LREG4, M, ADDR_MOD_7, O + 64);
+    TTI_SFPSTORE(p_sfpu::LREG5, M, ADDR_MOD_7, O + 68);
+    TTI_SFPSTORE(p_sfpu::LREG6, M, ADDR_MOD_7, O + 72);
+    TTI_SFPSTORE(p_sfpu::LREG7, M, ADDR_MOD_7, O + 76);
+}
+
+// Phase 5 of one column at the RWC (one 64-run, every compare in ARGMIN): step 6 on groups
+// 0/2 and 1/3, then steps 5..1 per 32-datum window, i.e. the phase-4 body in one direction.
+// Leaves the RWC 128 rows on (two store32).
+template <bool ARGMIN>
+[[gnu::noinline]] void topk_fused_ph5_col() {
+    topk_fused_ph5_st6_half<0, ARGMIN>();
+    topk_fused_ph5_st6_half<32, ARGMIN>();
+#pragma GCC unroll 0
+    for (int w = 0; w < 2; w++) {
+        topk_fused_load32();
+        topk_fused_ph4_pair<ARGMIN>();
+        topk_fused_store32();
+    }
+}
+
 // Mode-combination rules shared by the three network entry points (local sort, merge, rebuild).
 template <bool is_fp32_dest_acc_en, bool STABLE_SORT, bool FUSED, bool RANK_STAMPED, TopkTieOrder TIE_ORDER>
 inline void topk_validate_mode_combo() {
@@ -831,6 +1053,8 @@ template <
     TopkTieOrder TIE_ORDER = TopkTieOrder::Unset>
 inline void _bitonic_topk_phases_steps(
     const int idir, const int i_end_phase, const int i_start_phase, const int i_end_step, const int i_start_step) {
+    // The alternate stores advance dest through ADDR_MOD_6 by 32 rows.
+    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 32}}.set(ADDR_MOD_6);
     // NOTE (stable sort): TIE_ORDER is the GLOBAL sort order, not this call's idir. Callers may run
     // this network with a flipped idir to build bitonic sequences; the tie polarity must not follow it.
     // If more than 1 phase is requested, do all the steps from all phases
@@ -851,6 +1075,67 @@ inline void _bitonic_topk_phases_steps(
         TOPK_SFPENCC_ALL_LANES_ON();
     }
 
+    // Fused keys: phases 0..4 run in the 32-datum register window (topk_fused_ph0_to_4_pair), then
+    // phase 5 (if requested) per column (topk_fused_ph5_col); other end phases take the stock path.
+    if constexpr (FUSED) {
+        if (i_start_phase == 0 && (i_end_phase == 4 || i_end_phase == 5)) {
+            // Index tracking (SFPU_CONTROL_REG bit 2) must be 0 for the window: it keeps group
+            // d+1 live in L4-L7, and with tracking on every SWAP(L0..L3) would also permute them.
+            // _init_topk_fused_ clears the bit, but a kernel that ran a tracked-mode init
+            // (_init_topk / _init_topk_rank_stamped_) after it would leak the bit back in with no
+            // SFPU re-init in between, so re-assert it on entry -- the same defensive
+            // re-programming the fuse/defuse/stamp/merge entries already do for LREG12. Three
+            // instructions once per call, not per window. 0x000 is also the fused resting value
+            // of the swap-reversal bit, which bitonic_topk_ph3_st4_to_1 restores.
+            TTI_SFPCONFIG(0x000 /*Imm*/, 0xF /*Index*/, 1 /*Mod1*/);
+            TTI_SFPNOP;
+            TTI_SFPNOP;
+            const bool argmin = (static_cast<bool>(idir) == static_cast<bool>(SortDir::ArgMin));
+            std::uint32_t win_addr_offset = 0;
+            for (int face = 0; face < 2; face++) {
+                for (int col = 0; col < 2; col++) {
+                    TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+                    topk_fused_ph0_to_4_pair(argmin, argmin);
+                    topk_fused_ph0_to_4_pair(argmin, !argmin);
+                    win_addr_offset += 2;
+                    set_dst_write_addr(win_addr_offset);
+                }
+                win_addr_offset = 16;
+                set_dst_write_addr(win_addr_offset);
+            }
+            // The window uses no replay slots, but the load/store windows must still exist for
+            // the passes that follow: a split-phase call that resumes at phase 5 replays them in
+            // its steps-4..1 tail and records nothing itself.
+            if (topk_replay_init >= 0) {
+                topk_record_ld16_window<NoExec, is_fp32_dest_acc_en, FUSED, RANK_STAMPED>();
+                topk_record_st16_window<NoExec, is_fp32_dest_acc_en, FUSED, RANK_STAMPED>();
+            }
+            topk_replay_init = -1;
+            if (i_end_phase == 5) {
+                // Phase 5 sorts each column as one 64-run in idir, in registers too.
+                win_addr_offset = 0;
+                set_dst_write_addr(win_addr_offset);
+                for (int face = 0; face < 2; face++) {
+                    for (int col = 0; col < 2; col++) {
+                        TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+                        if (argmin) {
+                            topk_fused_ph5_col<true>();
+                        } else {
+                            topk_fused_ph5_col<false>();
+                        }
+                        win_addr_offset += 2;
+                        set_dst_write_addr(win_addr_offset);
+                    }
+                    win_addr_offset = 16;
+                    set_dst_write_addr(win_addr_offset);
+                }
+            }
+            // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op, as the stock exit does.
+            addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
+            return;
+        }
+    }
+
     // init the replay buffer for local sort if uninitialized
     bool init_load = (topk_replay_init >= 0) ? true : false;
     bool init_store = (topk_replay_init >= 0) ? true : false;
@@ -869,12 +1154,10 @@ inline void _bitonic_topk_phases_steps(
                         for (int d = 0; d < 4; d++) {
                             // Groups of 16 datums being sorted at the same time
                             if (init_load) {
-                                load_replay_buf<Exec>(0, ldst_count, [] {
-                                    bitonic_topk_load16<is_fp32_dest_acc_en, FUSED, RANK_STAMPED>(4, 8);
-                                });
+                                topk_record_ld16_window<Exec, is_fp32_dest_acc_en, FUSED, RANK_STAMPED>();
                                 init_load = false;
                             } else {
-                                lltt::replay(0, ldst_count);
+                                TTI_REPLAY(0, ldst_count, 0, 0);
                             }
                             if constexpr (STABLE_SORT) {
                                 // Stable sequence exceeds the replay window; issue inline.
@@ -887,16 +1170,14 @@ inline void _bitonic_topk_phases_steps(
                                         16, replay_count, [] { bitonic_topk_ph0_st1_to_1<STABLE_SORT, TIE_ORDER>(); });
                                     init_phase = false;
                                 } else {
-                                    lltt::replay(16, replay_count);
+                                    TTI_REPLAY(16, replay_count, 0, 0);
                                 }
                             }
                             if (init_store) {
-                                load_replay_buf<Exec>(8, ldst_count, [] {
-                                    bitonic_topk_store16<is_fp32_dest_acc_en, true, FUSED, RANK_STAMPED>(4, 8);
-                                });
+                                topk_record_st16_window<Exec, is_fp32_dest_acc_en, FUSED, RANK_STAMPED>();
                                 init_store = false;
                             } else {
-                                lltt::replay(8, ldst_count);
+                                TTI_REPLAY(8, ldst_count, 0, 0);
                             }
                         }
                         break;
@@ -904,7 +1185,7 @@ inline void _bitonic_topk_phases_steps(
                     case 1: {
                         // Groups of 16 datums being sorted at the same time
                         for (int d = 0; d < 4; d++) {
-                            lltt::replay(0, ldst_count);
+                            TTI_REPLAY(0, ldst_count, 0, 0);
                             if constexpr (STABLE_SORT) {
                                 // Stable sequence exceeds the replay window; issue inline.
                                 bitonic_topk_ph1_st2_to_1<STABLE_SORT, TIE_ORDER>();
@@ -916,16 +1197,16 @@ inline void _bitonic_topk_phases_steps(
                                         16, replay_count, [] { bitonic_topk_ph1_st2_to_1<STABLE_SORT, TIE_ORDER>(); });
                                     init_phase = false;
                                 } else {
-                                    lltt::replay(16, replay_count);
+                                    TTI_REPLAY(16, replay_count, 0, 0);
                                 }
                             }
-                            lltt::replay(8, ldst_count);
+                            TTI_REPLAY(8, ldst_count, 0, 0);
                         }
                         break;
                     }
                     case 2: {
                         for (int d = 0; d < 4; d++) {
-                            lltt::replay(0, ldst_count);
+                            TTI_REPLAY(0, ldst_count, 0, 0);
                             if constexpr (STABLE_SORT) {
                                 // Stable sequence exceeds the replay window; issue inline.
                                 bitonic_topk_ph2_st3_to_1<STABLE_SORT, TIE_ORDER>();
@@ -937,18 +1218,18 @@ inline void _bitonic_topk_phases_steps(
                                         16, replay_count, [] { bitonic_topk_ph2_st3_to_1<STABLE_SORT, TIE_ORDER>(); });
                                     init_phase = false;
                                 } else {
-                                    lltt::replay(16, replay_count);
+                                    TTI_REPLAY(16, replay_count, 0, 0);
                                 }
                             }
-                            lltt::replay(8, ldst_count);
+                            TTI_REPLAY(8, ldst_count, 0, 0);
                         }
                         break;
                     }
                     case 3:
                         for (int d = 0; d < 4; d++) {
-                            lltt::replay(0, ldst_count);
+                            TTI_REPLAY(0, ldst_count, 0, 0);
                             bitonic_topk_ph3_st4_to_1<STABLE_SORT, FUSED, TIE_ORDER>(dir, init_phase, 16);
-                            lltt::replay(8, ldst_count);
+                            TTI_REPLAY(8, ldst_count, 0, 0);
                             dir = !dir;
                         }
                         break;
@@ -984,7 +1265,7 @@ inline void _bitonic_topk_phases_steps(
                                                     4, 2 * dist);
                                             });
                                     } else {
-                                        lltt::replay(TOPK_STEP_LOAD_REPLAY_START, step_io_replay_count);
+                                        TTI_REPLAY(TOPK_STEP_LOAD_REPLAY_START, step_io_replay_count, 0, 0);
                                     }
                                     bitonic_topk_step_N<STABLE_SORT, TIE_ORDER>(dir);
                                     if (init_step_replay) {
@@ -995,7 +1276,7 @@ inline void _bitonic_topk_phases_steps(
                                             });
                                         init_step_replay = false;
                                     } else {
-                                        lltt::replay(TOPK_STEP_STORE_REPLAY_START, step_io_replay_count);
+                                        TTI_REPLAY(TOPK_STEP_STORE_REPLAY_START, step_io_replay_count, 0, 0);
                                     }
                                     std::uint32_t dst_inc = 8;
                                     dst_offset += dst_inc;
@@ -1019,9 +1300,9 @@ inline void _bitonic_topk_phases_steps(
                         TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
                         datums_compared = 0;
                         while (datums_compared < total_datums_to_compare) {
-                            lltt::replay(0, ldst_count);
+                            TTI_REPLAY(0, ldst_count, 0, 0);
                             bitonic_topk_ph3_st4_to_1<STABLE_SORT, FUSED, TIE_ORDER>(dir, init_phase, 16);
-                            lltt::replay(8, ldst_count);
+                            TTI_REPLAY(8, ldst_count, 0, 0);
                             datums_compared += 16;
                             dir = (datums_compared == sorted_seq_length) ? !dir : dir;
                         }
@@ -1034,6 +1315,9 @@ inline void _bitonic_topk_phases_steps(
         set_dst_write_addr(dst_addr_offset);
     }
     topk_replay_init = -1;
+
+    // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
+    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
 }
 
 template <
@@ -1190,6 +1474,8 @@ template <
     TopkTieOrder TIE_ORDER = TopkTieOrder::Unset>
 inline void _bitonic_topk_rebuild(
     const bool idir, const int m_iter, const int k, const int logk, const int skip_second) {
+    // The alternate stores advance dest through ADDR_MOD_6 by 32 rows.
+    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 32}}.set(ADDR_MOD_6);
     // NOTE (stable sort): tie-break polarity comes from TIE_ORDER, NOT from idir. The multi-core topk deliberately
     // rebuilds with an alternating per-core idir so adjacent cores emit opposite-sorted sequences;
     // deriving the tie polarity from idir here would make those flipped cores emit ties in
@@ -1256,7 +1542,7 @@ inline void _bitonic_topk_rebuild(
                                     });
                                     init_rebuild = false;
                                 } else {
-                                    lltt::replay(0, rebuild_win_ld8);
+                                    TTI_REPLAY(0, rebuild_win_ld8, 0, 0);
                                 }
                             }
                             datums_compared += 16;
@@ -1290,7 +1576,7 @@ inline void _bitonic_topk_rebuild(
                                     });
                                     init_rebuild = false;
                                 } else {
-                                    lltt::replay(0, rebuild_win_ph1);
+                                    TTI_REPLAY(0, rebuild_win_ph1, 0, 0);
                                 }
                             }
                             datums_compared += 16;
@@ -1321,7 +1607,7 @@ inline void _bitonic_topk_rebuild(
                                 });
                                 init_rebuild = false;
                             } else {
-                                lltt::replay(0, rebuild_win_ph2);
+                                TTI_REPLAY(0, rebuild_win_ph2, 0, 0);
                             }
                         }
                         datums_compared += 16;
@@ -1352,9 +1638,9 @@ inline void _bitonic_topk_rebuild(
                                     TTI_INCRWC(0, 8, 0, 0);
                                 });
                             } else {
-                                lltt::replay(0, ldst_count);
+                                TTI_REPLAY(0, ldst_count, 0, 0);
                                 bitonic_topk_ph3_st4_to_1<STABLE_SORT, FUSED, TIE_ORDER>(dir, init_rebuild, 8);
-                                lltt::replay(13, rebuild_win_st12);
+                                TTI_REPLAY(13, rebuild_win_st12, 0, 0);
                             }
                         }
                         datums_compared += 16;
@@ -1416,9 +1702,9 @@ inline void _bitonic_topk_rebuild(
                                 bitonic_topk_store16<is_fp32_dest_acc_en, true, FUSED, RANK_STAMPED>(4, 8);
                             });
                         } else {
-                            lltt::replay(0, ldst_count);
+                            TTI_REPLAY(0, ldst_count, 0, 0);
                             bitonic_topk_ph3_st4_to_1<STABLE_SORT, FUSED, TIE_ORDER>(dir, init_rebuild, 8);
-                            lltt::replay(17, ldst_count);
+                            TTI_REPLAY(17, ldst_count, 0, 0);
                         }
                         datums_compared += 16;
                         dir = (datums_compared == sorted_seq_length) ? !dir : dir;
@@ -1432,6 +1718,9 @@ inline void _bitonic_topk_rebuild(
         set_dst_write_addr(dst_addr_offset);
     }
     topk_replay_init = m_iter + 1;
+
+    // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
+    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
 }
 
 inline void _init_topk() {
@@ -1560,7 +1849,6 @@ template <bool APPROXIMATION_MODE, bool FUSED = false, bool RANK_STAMPED = false
 inline void topk_init() {
     static_assert(!(FUSED && RANK_STAMPED), "fused and rank-stamped modes are mutually exclusive");
     static_assert(RANK_STAMPED || TAG_BITS == 16, "TAG_BITS applies to the rank-stamped mode only");
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 32}}.set(ADDR_MOD_6);
     math::reset_counters(p_setrwc::SET_ABD_F);
     if constexpr (FUSED) {
         _init_topk_fused_();

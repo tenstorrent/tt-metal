@@ -4,11 +4,12 @@
 
 #include "common/device_fixture.hpp"
 
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include "impl/context/metal_context.hpp"
 #include "llrt/tt_cluster.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
@@ -27,9 +28,6 @@ using namespace tt::tt_metal;
 // or a wrong destination count cannot pass.
 // Needs two worker nodes in a row (the 2x3 simulator/emulator grids).
 TEST_F(QuasarMeshDeviceSingleCardFixture, DmWorkerMulticast) {
-    if (std::getenv("TT_METAL_SIMULATOR") == nullptr) {
-        GTEST_SKIP() << "This test can only be run using a simulator. Set TT_METAL_SIMULATOR environment variable.";
-    }
     const auto grid = this->device().compute_with_storage_grid_size();
     if (grid.x < 2) {
         GTEST_SKIP() << "needs >= 2 worker nodes in a row for a multicast rectangle (got " << grid.x << "x" << grid.y
@@ -62,7 +60,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, DmWorkerMulticast) {
     }
     MetalContext::instance().get_cluster().l1_barrier(this->device().get_device_ids()[0]);
 
-    distributed::MeshCommandQueue& cq = this->device().mesh_command_queue();
+    distributed::MeshCommandQueue& cq = this->device().mesh_command_queue(0);
     distributed::MeshWorkload workload;
     distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(this->device().shape());
 
@@ -93,7 +91,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, DmWorkerMulticast) {
             .target_nodes = sender_node,
         }},
     };
-    Program program = tt_metal::experimental::MakeProgramFromSpec(this->device(), spec);
+    Program program(this->device(), spec);
 
     ProgramRunArgs params;
     params.kernel_run_args.push_back(ProgramRunArgs::KernelRunArgs{
@@ -108,7 +106,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, DmWorkerMulticast) {
              {"self_y", static_cast<uint32_t>(sender_noc.y)},
              {"peer_x", static_cast<uint32_t>(peer_noc.x)},
              {"peer_y", static_cast<uint32_t>(peer_noc.y)}})});
-    tt_metal::experimental::SetProgramRunArgs(program, params);
+    program.set_program_run_args(params);
 
     workload.add_program(device_range, std::move(program));
     distributed::EnqueueMeshWorkload(cq, workload, true);

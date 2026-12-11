@@ -8,10 +8,11 @@
 #include "tt_metal/test_utils/print_helpers.hpp"
 #include "dm_common.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/observability/profiler/device_profiler.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <algorithm>
 
 namespace tt::tt_metal {
@@ -168,7 +169,7 @@ static void execute_program(distributed::MeshDevice& mesh_device, Program progra
     auto target_devices = distributed::MeshCoordinateRange(distributed::MeshCoordinate(coord_data));
     mesh_workload.add_program(target_devices, std::move(program));
 
-    auto& cq = mesh_device.mesh_command_queue();
+    auto& cq = mesh_device.mesh_command_queue(0);
     distributed::EnqueueMeshWorkload(cq, mesh_workload, false);
     Finish(cq);
 }
@@ -627,7 +628,7 @@ static bool run_dram_accessor(
 
     uint32_t num_pages = num_dram_banks;
 
-    auto& cq = mesh_device.mesh_command_queue();
+    auto& cq = mesh_device.mesh_command_queue(0);
     auto dram_buffer = distributed::MeshBuffer::create(
         distributed::ReplicatedBufferConfig{.size = (size_t)num_pages * bytes_per_txn},
         {.page_size = (uint32_t)bytes_per_txn, .buffer_type = BufferType::DRAM},

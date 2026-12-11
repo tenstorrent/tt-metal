@@ -23,40 +23,25 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/init/cpu_initializers.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/init/tensor_initializers.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/models/common/transformer_common.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/models/distributed/gpt2.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/models/distributed/llama.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/models/distributed/pipeline_parallel_llama.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/models/gpt2.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/models/linear_regression.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/models/llama.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/models/mlp.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/modules/distributed/gpt_block.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/modules/distributed/grouped_query_attention.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/modules/distributed/linear.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/modules/distributed/llama_block.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/modules/distributed/multi_head_attention.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/dropout_module.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/embedding_module.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/modules/gpt_block.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/modules/grouped_query_attention.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/layer_norm_module.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/linear_module.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/modules/llama_block.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/module_base.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/modules/multi_head_attention.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/multi_layer_perceptron.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/modules/positional_embeddings.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/rms_norm_module.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/modules/rotary_embedding.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/modules/single_head_attention.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/binary_ops.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/ops/chunk_gated_delta_rule_composite.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/conv3d_op.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/comm_ops.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/losses.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/losses.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/pipeline_parallel_comm_ops.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/ring_attention_sdpa.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/ring_attention_sdpa.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/ring_attention_utils.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/ring_attention_utils.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/dropout_op.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/embedding_op.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/layernorm_op.cpp
@@ -93,7 +78,6 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/optimizers/muon_composite.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/optimizers/muon_composite.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/optimizers/optimizer_base.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/optimizers/remote_optimizer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/optimizers/sgd_composite.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/optimizers/adamw.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/optimizers/no_op.cpp
@@ -148,6 +132,11 @@ set(METAL_OPS_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/subtract_at_target/subtract_at_target.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/subtract_at_target/device/subtract_at_target_device_operation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/subtract_at_target/device/subtract_at_target_program_factory.cpp
+    # All-gather weight + minimal matmul (FSDP)
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/all_gather_minimal_matmul_outer_dim_async/all_gather_minimal_matmul_outer_dim_async.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/all_gather_minimal_matmul_outer_dim_async/device/all_gather_minimal_matmul_outer_dim_async_device_operation.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/all_gather_minimal_matmul_outer_dim_async/device/all_gather_minimal_matmul_outer_dim_async_program_factory.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/all_gather_minimal_matmul_outer_dim_async/device/stripe_layout.cpp
     # K-Split Gram Matmul (multicast)
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/k_split_gram_matmul/k_split_gram_matmul.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/k_split_gram_matmul/device/k_split_gram_matmul_device_operation.cpp
@@ -168,10 +157,6 @@ set(METAL_OPS_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/profiler_no_op/profiler_no_op.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/profiler_no_op/device/profiler_no_op_device_operation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/profiler_no_op/device/profiler_no_op_program_factory.cpp
-    # SiLU Backward
-    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/silu_bw/silu_bw.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/silu_bw/device/silu_bw_device_operation.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/silu_bw/device/silu_bw_program_factory.cpp
     # MoE Group
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/moe_group/moe_group.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/moe_group/device/moe_group_device_operation.cpp
@@ -538,6 +523,25 @@ install(
 )
 
 target_include_directories(_ttml PUBLIC ${PROJECT_SOURCE_DIR})
+
+# Device kernels are JIT-compiled from paths relative to the tt-metalium root, so an installed
+# ttml needs the kernel sources and the headers they include under that root. They ship in
+# ttml-validation only because ttml_tests is the sole packaged consumer (the ttml component is
+# excluded from CPACK_COMPONENTS_ALL); a ttml runtime package must ship them itself.
+# TODO: move them to a runtime component (https://github.com/tenstorrent/tt-metal/issues/63795).
+install(
+    DIRECTORY
+        ${CMAKE_CURRENT_SOURCE_DIR}/metal/
+    DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/tt-metalium/tt-train/sources/ttml/metal
+    COMPONENT ttml-validation
+    FILES_MATCHING
+    PATTERN
+    "*.h"
+    PATTERN
+    "*.hpp"
+    REGEX
+    "/kernels/.*\\.cpp$"
+)
 
 # CPack configuration for creating ttml deb package
 set(CPACK_GENERATOR "DEB")

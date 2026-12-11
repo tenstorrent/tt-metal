@@ -10,7 +10,7 @@
 #include <optional>
 
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/sub_device_types.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
 #include "ttnn/global_semaphore.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
@@ -81,6 +81,11 @@ struct HighBwAllGatherParams {
     // `gathered_slab_global` is the block-cyclic slab width in gathered-dim elements (chunk_local * sp).
     // It is structural -- identical for every chunk and every layer -- so it is hashed.
     uint32_t gathered_slab_global = 0;
+
+    // Metadata path only: with gathered_active_below > 0 the op copies nothing for a chunk starting at or past it
+    // (every kernel exits before its fence). Each chip decides from its own copy of the chunk start, so the prefix
+    // tensor must hold the same value on every chip (replicated metadata). Structural and hashed.
+    uint32_t gathered_active_below = 0;
 };
 
 struct HighBwAllGatherInputs {

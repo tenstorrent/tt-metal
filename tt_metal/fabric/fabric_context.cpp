@@ -2,14 +2,17 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 #include <map>
 #include <optional>
 #include <ostream>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
+#include "tt_metal/fabric/topology_mapper.hpp"
 #include <tt_stl/assert.hpp>
 #include <enchantum/enchantum.hpp>
 #include <tt_stl/reflection.hpp>
@@ -72,6 +75,10 @@ uint32_t FabricContext::get_max_2d_action_map_bytes_from_topology(const ControlP
         // Must match the GLOBAL shape embedded in routing_l1_info_t, since that is what worker
         // kernels widen against and routers use for their named compile-time shape.
         const auto shape = control_plane.get_physical_mesh_shape(mesh_id, MeshScope::GLOBAL);
+        max_bytes = std::max(max_bytes, static_cast<uint32_t>(shape[0]) + static_cast<uint32_t>(shape[1]));
+    }
+    if (inter_domain_mesh_) {
+        const auto shape = inter_domain_mesh_->shape();
         max_bytes = std::max(max_bytes, static_cast<uint32_t>(shape[0]) + static_cast<uint32_t>(shape[1]));
     }
     return max_bytes;
@@ -212,6 +219,29 @@ FabricContext::FabricContext(
     // Step 4: Compute and validate routing mode (depends on: topology_)
     this->compute_routing_mode();
 
+    if (rtoptions_.get_fabric_inter_domain() && this->is_2D_routing_enabled_) {
+        const auto& mesh_graph = control_plane.get_mesh_graph();
+        const auto& psd = control_plane.get_physical_system_descriptor();
+        std::vector<DomainLink> physical;
+        for (MeshId mesh : mesh_graph.get_mesh_ids()) {
+            for (ChipId chip = 0; chip < mesh_graph.get_mesh_shape(mesh).mesh_size(); ++chip) {
+                const FabricNodeId a(mesh, chip);
+                const auto asic = control_plane.get_asic_id_from_fabric_node_id(a);
+                for (const auto& [peer_asic, link] : psd.get_eth_links(asic)) {
+                    const auto id = psd.find_physical_node_id(peer_asic);
+                    const auto b =
+                        id ? control_plane.get_topology_mapper().find_fabric_node_id_from_physical_node_id(*id)
+                           : std::nullopt;
+                    if (b && a < *b) {
+                        physical.push_back(
+                            DomainLink{.a = a, .a_chan = link.src_chan, .b = *b, .b_chan = link.dst_chan});
+                    }
+                }
+            }
+        }
+        this->inter_domain_mesh_ = make_inter_domain_mesh(mesh_graph, physical);
+    }
+
     // Step 5: Compute packet specifications (depends on: routing flags)
     this->compute_packet_specifications(control_plane, hal, cluster.arch());
 
@@ -247,16 +277,18 @@ bool FabricContext::is_switch_mesh(MeshId mesh_id) const {
 // ============ Builder Context Access ============
 
 FabricBuilderContext& FabricContext::get_builder_context() {
-    if (!builder_context_) {
-        builder_context_ = std::make_unique<FabricBuilderContext>(*this);
-    }
+    // Builder context is lazily initialized on first access. Wrap in std::call_once to prevent race conditions when
+    // this function is called by multiple threads.
+    std::call_once(
+        builder_context_init_flag_, [this]() { builder_context_ = std::make_unique<FabricBuilderContext>(*this); });
     return *builder_context_;
 }
 
 const FabricBuilderContext& FabricContext::get_builder_context() const {
-    if (!builder_context_) {
-        builder_context_ = std::make_unique<FabricBuilderContext>(*this);
-    }
+    // Builder context is lazily initialized on first access. Wrap in std::call_once to prevent race conditions when
+    // this function is called by multiple threads.
+    std::call_once(
+        builder_context_init_flag_, [this]() { builder_context_ = std::make_unique<FabricBuilderContext>(*this); });
     return *builder_context_;
 }
 
@@ -275,6 +307,10 @@ bool FabricContext::need_deadlock_avoidance_support(
         return true;
     }
     if (topology_ == Topology::Torus) {
+        // Express meshes returned above, so a Z port here is an inter-mesh link or inter-domain cable: on no ring.
+        if (direction == eth_chan_directions::Z) {
+            return false;
+        }
         const auto fabric_type = get_fabric_type(fabric_config_, is_ubb_galaxy_);
         // if we are not torused along a dimension, we dont need deadlock avoidance for that direction
         const bool is_north_south =

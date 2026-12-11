@@ -10,26 +10,9 @@
 #include <string>
 #include <tt-umd/types/arch.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <tt-metalium/system_mesh.hpp>
+#include <tt-metalium/discovery/system_mesh.hpp>
 
 namespace tt::tt_metal {
-
-// Describes the fabric topology and routing configuration for the devices in the environment.
-// These parameters determine how devices are interconnected and how data is routed between them.
-struct FabricConfigDescriptor {
-    tt_fabric::FabricConfig fabric_config = tt_fabric::FabricConfig::DISABLED;
-    tt_fabric::FabricReliabilityMode reliability_mode =
-        tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE;
-    std::optional<uint8_t> num_routing_planes = std::nullopt;
-    tt_fabric::FabricTensixConfig fabric_tensix_config = tt_fabric::FabricTensixConfig::DISABLED;
-    tt_fabric::FabricUDMMode fabric_udm_mode = tt_fabric::FabricUDMMode::DISABLED;
-    tt_fabric::FabricManagerMode fabric_manager = tt_fabric::FabricManagerMode::DEFAULT;
-    tt_fabric::FabricRouterConfig router_config = {};
-    // This process's binding into the mesh graph descriptor. Defaults to mesh 0 with the host rank left to the
-    // topology mapper; TT_MESH_ID / TT_MESH_HOST_RANK, when set, override these.
-    tt_fabric::MeshId mesh_id = tt_fabric::MeshId{0};
-    tt_fabric::MeshHostRankId host_rank = tt_fabric::MESH_HOST_RANK_UNSET;
-};
 
 // Configuration for a MetalEnv. The default targets the physical cluster.
 //
@@ -45,6 +28,7 @@ struct MetalEnvDescriptor {
 };
 
 class MetalEnvImpl;
+enum class BufferType;
 
 // Hardware properties of the devices in a MetalEnv, e.g. architecture, memory sizes and alignments.
 //
@@ -56,26 +40,40 @@ class MetalEnvImpl;
 // answered by all of them.
 class MetalDeviceProperties {
 public:
+    // Architecture
+
     /// @return Architecture of the devices.
     tt::ARCH arch() const;
 
     /// @return Human-readable name of the architecture of the devices.
     std::string arch_name() const;
 
+    // Node local mem
+
     /// @return Size in bytes of each Tensix core's node local mem.
     uint32_t node_local_mem_size() const;
 
-    /// @return Required address alignment in bytes for DRAM allocations.
-    uint32_t dram_alignment() const;
+    /// @return Maximum usable node local mem size in bytes when the ring-buffer size is 0.
+    uint32_t max_worker_node_local_mem_unreserved_size() const;
 
     /// @return Required address alignment in bytes for node local mem allocations.
     uint32_t node_local_mem_alignment() const;
 
+    // DRAM
+
+    /// @return Required address alignment in bytes for DRAM allocations.
+    uint32_t dram_alignment() const;
+
+    // By buffer type: maps each type to the memory above
+
+    /// @return Required address alignment in bytes for allocations of the given buffer type: the DRAM alignment for
+    /// DRAM and TRACE, the node local mem alignment for L1 and L1_SMALL. Throws for other buffer types.
+    uint32_t alignment(BufferType buffer_type) const;
+
+    // Kernel limits and constants
+
     /// @return Maximum number of dataflow buffers per core.
     uint32_t num_dataflow_buffers() const;
-
-    /// @return Maximum usable node local mem size in bytes when the ring-buffer size is 0.
-    uint32_t max_worker_node_local_mem_unreserved_size() const;
 
     /// @return Representable SFPU epsilon value.
     float sfpu_eps() const;
@@ -124,11 +122,11 @@ public:
     // materialized by get_system_mesh() or a MeshDevice factory call bound to this environment; afterwards it throws.
     // Never calling it leaves fabric disabled. num_routing_planes must be greater than 0 when set; leaving it unset
     // uses every available plane.
-    void configure_fabric(const FabricConfigDescriptor& fabric);
+    void configure_fabric(const FabricSettings& fabric);
 
     /// @return The fabric configuration requested via configure_fabric. Disabled by default. This is the requested
     /// configuration: the runtime may still enable fabric for dispatch on remote devices without changing it.
-    const FabricConfigDescriptor& get_fabric_config_descriptor() const;
+    const FabricSettings& get_fabric_settings() const;
 
     /// @return Total number of PCIe devices in this environment.
     uint32_t get_num_pcie_devices() const;

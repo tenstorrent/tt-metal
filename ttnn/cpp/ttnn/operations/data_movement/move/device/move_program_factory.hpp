@@ -5,26 +5,16 @@
 #pragma once
 
 #include "move_device_operation_types.hpp"
-#include <optional>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include "ttnn/distributed/types.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 
 namespace ttnn::prim {
 
 // Program factory for MULTI_CORE and MULTI_CORE_OVERLAP strategies
 struct MoveProgramFactory {
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const MoveOperationAttributes& operation_attributes,
         const MoveTensorArgs& tensor_args,
         Tensor& tensor_return_value);
-
-    static void override_runtime_arguments(
-        tt::tt_metal::Program& program,
-        const MoveOperationAttributes& operation_attributes,
-        const MoveTensorArgs& tensor_args,
-        Tensor& tensor_return_value,
-        const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
 };
 
 }  // namespace ttnn::prim

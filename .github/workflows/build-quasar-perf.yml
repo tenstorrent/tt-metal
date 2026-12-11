@@ -39,7 +39,7 @@ jobs:
     name: "Quasar perf compile"
     steps:
       - name: Checkout code
-        uses: tenstorrent/.github/actions/cachew-checkout@aeb7c855462b93f4dd7955ffe671c7266e6d647d # cachew checkout
+        uses: tenstorrent/tt-github-actions/.github/actions/cachew-checkout@d2dc127756453321f8b20c4587a500999b6b0c24 # cachew checkout
         timeout-minutes: 20
 
       - name: Install SFPI

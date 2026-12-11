@@ -106,7 +106,7 @@ jobs:
           cat "$out"/* 2>/dev/null
 
       - name: Checkout repository
-        uses: tenstorrent/.github/actions/cachew-checkout@aeb7c855462b93f4dd7955ffe671c7266e6d647d # cachew checkout
+        uses: tenstorrent/tt-github-actions/.github/actions/cachew-checkout@d2dc127756453321f8b20c4587a500999b6b0c24 # cachew checkout
         with:
           # build_metal.sh cannot configure without these.
           submodules: recursive
@@ -142,8 +142,10 @@ jobs:
         # The secrets context belongs to this job: Actions in a validation run,
         # Agents in a Copilot session. It does not identify the runtime's env.
         # Referenced at step level: job-level env resolves empty for agent runs.
+        # The access key ID is not secret, so it is an org variable, as in the
+        # other workflows that use Garage.
         env:
-          GARAGE_S3_ACCESS_KEY: ${{ secrets.GARAGE_S3_ACCESS_KEY }}
+          GARAGE_S3_ACCESS_KEY: ${{ vars.GARAGE_S3_ACCESS_KEY_ID }}
           GARAGE_S3_SECRET_KEY: ${{ secrets.GARAGE_S3_SECRET_KEY }}
         run: |
           # Both halves are required: copilot-build.sh enables the remote cache

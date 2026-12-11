@@ -3,14 +3,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "typecast_program_factory.hpp"
+#include "typecast_kernel_format.hpp"
 
 #include <string>
 
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
@@ -36,10 +37,11 @@ constexpr const char* kComputeSource =
 // an UnpackToDest entry for the input DFB. Metal 2.0 additionally *requires* an explicit entry for a
 // consumed Float32 DFB when enable_32_bit_dest is set, where legacy silently defaulted — so supply
 // the legacy default (UnpackToSrc, which lowers to UnpackToDestMode::Default) in that case.
+// On Quasar an Int32 input must also unpack to Dest: SrcA cannot carry a 32-bit integer.
 ComputeHardwareConfig::ComputeUnpackModes make_unpack_modes(
-    const TypecastParams& args, const DFBSpecName& in_dfb, tt::DataFormat input_data_format) {
+    tt::ARCH arch, const TypecastParams& args, const DFBSpecName& in_dfb, tt::DataFormat input_data_format) {
     ComputeHardwareConfig::ComputeUnpackModes unpack_modes;
-    if (args.preserve_fp32_precision) {
+    if (args.preserve_fp32_precision || (arch == tt::ARCH::QUASAR && input_data_format == tt::DataFormat::Int32)) {
         unpack_modes.emplace(in_dfb, tt::tt_metal::UnpackMode::UnpackToDest);
     } else if (args.fp32_dest_acc_en && input_data_format == tt::DataFormat::Float32) {
         unpack_modes.emplace(in_dfb, tt::tt_metal::UnpackMode::UnpackToSrc);
@@ -191,10 +193,14 @@ ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_
             .compile_time_args =
                 {{"per_core_block_cnt", per_core_block_cnt},
                  {"per_core_block_dim", entries_per_page},
-                 {"in_data_format", static_cast<uint32_t>(datatype_to_dataformat_converter(input.dtype()))},
-                 {"out_data_format", static_cast<uint32_t>(datatype_to_dataformat_converter(output.dtype()))}},
-            .hw_config =
-                make_compute_config(device->arch(), args, make_unpack_modes(args, IN_DFB, cb_data_format_input)),
+                 {"in_data_format",
+                  typecast_kernel_data_format(
+                      datatype_to_dataformat_converter(input.dtype()), input.device()->arch() == tt::ARCH::QUASAR)},
+                 {"out_data_format",
+                  typecast_kernel_data_format(
+                      datatype_to_dataformat_converter(output.dtype()), input.device()->arch() == tt::ARCH::QUASAR)}},
+            .hw_config = make_compute_config(
+                device->arch(), args, make_unpack_modes(device->arch(), args, IN_DFB, cb_data_format_input)),
         };
     };
 
@@ -352,9 +358,14 @@ ttnn::device_operation::ProgramArtifacts TypecastSubgridProgramFactory::create_p
         .compile_time_args =
             {{"per_core_block_cnt", static_cast<uint32_t>(ntiles_per_core)},
              {"per_core_block_dim", 1u},
-             {"in_data_format", static_cast<uint32_t>(datatype_to_dataformat_converter(input.dtype()))},
-             {"out_data_format", static_cast<uint32_t>(datatype_to_dataformat_converter(output.dtype()))}},
-        .hw_config = make_compute_config(device->arch(), args, make_unpack_modes(args, IN_DFB, cb_data_format)),
+             {"in_data_format",
+              typecast_kernel_data_format(
+                  datatype_to_dataformat_converter(input.dtype()), input.device()->arch() == tt::ARCH::QUASAR)},
+             {"out_data_format",
+              typecast_kernel_data_format(
+                  datatype_to_dataformat_converter(output.dtype()), input.device()->arch() == tt::ARCH::QUASAR)}},
+        .hw_config =
+            make_compute_config(device->arch(), args, make_unpack_modes(device->arch(), args, IN_DFB, cb_data_format)),
     };
 
     KernelRunArgs reader_run_args{.kernel = READER};

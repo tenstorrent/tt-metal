@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Run tenstorrent/.github's cachew-checkout migration helper on this repository.
+"""Run tenstorrent/tt-github-actions' cachew-checkout migration helper on this repository.
 
-The helper (actions/cachew-checkout/migrate.py) is fetched from the commit
+The helper (.github/actions/cachew-checkout/migrate.py) is fetched from the commit
 this repository pins in .github/cachew-checkout.json, so it always matches the
 action the workflows run. Arguments are passed through:
 
@@ -28,7 +28,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[3]
 CONFIG = ROOT / ".github/cachew-checkout.json"
-HELPER_URL = "https://raw.githubusercontent.com/tenstorrent/.github/{sha}/actions/cachew-checkout/migrate.py"
+HELPER_URL = "https://raw.githubusercontent.com/tenstorrent/tt-github-actions/{sha}/.github/actions/cachew-checkout/migrate.py"
 
 
 def main():
@@ -45,8 +45,8 @@ def main():
     except urllib.error.URLError as error:
         print(f"Could not download the migration helper from {url}: {error}", file=sys.stderr)
         print(
-            "Check action_sha in .github/cachew-checkout.json (it must be a pushed commit of tenstorrent/.github"
-            " that has actions/cachew-checkout/migrate.py), or set CACHEW_MIGRATE_PY to a local copy.",
+            "Check action_sha in .github/cachew-checkout.json (it must be a pushed commit of tenstorrent/tt-github-actions"
+            " that has .github/actions/cachew-checkout/migrate.py), or set CACHEW_MIGRATE_PY to a local copy.",
             file=sys.stderr,
         )
         return 2
