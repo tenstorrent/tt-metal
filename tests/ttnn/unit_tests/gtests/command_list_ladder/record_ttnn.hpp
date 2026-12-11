@@ -101,7 +101,7 @@ enum class Mask {
 // T5a: ttnn::scale_mask_softmax with a mask uploaded from the host inside the record scope. Unlisted and Freed are
 // controls: the list reads a tensor the manifest does not bring back, which a replay after ScrubRestore must show.
 Recording record_T5a(tt::tt_metal::distributed::MeshDevice& device, Mask mask_fate = Mask::Listed);
-// T5b: single-core row-major ttnn::pad, whose factory allocates an L1 tensor holding the pad value. Only the list
+// T5b: single-node row-major ttnn::pad, whose factory allocates an L1 tensor holding the pad value. Only the list
 // keeps that tensor alive, and the manifest cannot list it.
 Recording record_T5b(tt::tt_metal::distributed::MeshDevice& device);
 

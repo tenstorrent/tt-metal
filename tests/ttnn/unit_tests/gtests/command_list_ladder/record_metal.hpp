@@ -18,7 +18,7 @@
 
 namespace command_list_ladder {
 
-// M1: one program of a reader, an abs compute kernel and a writer, on one core, over DRAM interleaved bfloat16 tiles.
+// M1: one program of a reader, an abs compute kernel and a writer, on one node, over DRAM interleaved bfloat16 tiles.
 // Slots "input" and "output", both patchable. Three cases.
 Recording record_M1(tt::tt_metal::distributed::MeshDevice& device);
 

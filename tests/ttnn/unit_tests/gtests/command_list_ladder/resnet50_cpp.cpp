@@ -601,7 +601,7 @@ struct Net {
 
         x = max_pool(x);
 
-        // is_wormhole_b0(): reshard onto 8x7 cores and tilize.
+        // is_wormhole_b0(): reshard onto 8x7 nodes and tilize.
         x = Ops::to_memory_config(x, stage1_input_memory_config(x.logical_shape()));
         x = Ops::tilize(x);
         return x;
@@ -974,7 +974,7 @@ Tensor random_host_image(uint32_t seed) {
 }
 
 // resnet50_test_infra.py: setup_l1_sharded_input (stable) and setup_input (quasar). Batch 16 is height sharded in L1
-// over 48 cores, 224 rows a core: the stable model takes the 6x8 rectangle, the quasar one the first 48 cores row-wise.
+// over 48 nodes, 224 rows a node: the stable model takes the 6x8 rectangle, the quasar one the first 48 nodes row-wise.
 Tensor upload_image(OpSet ops, MeshDevice& device, const Tensor& host_image) {
     require_n150(device);
     constexpr uint32_t kCores = 6 * 8;
@@ -1003,7 +1003,7 @@ Tensor random_stage1_input(OpSet ops, MeshDevice& device, uint32_t seed) {
 Tensor random_head_input(OpSet ops, MeshDevice& device, uint32_t seed) {
     constexpr uint32_t kRows = kBatchSize * 7 * 7;
     constexpr uint32_t kChannels = 2048;
-    // 7 rows of cores hold the 800 tiled rows in shards of 128.
+    // 7 rows of nodes hold the 800 tiled rows in shards of 128.
     const MemoryConfig memory_config = l1_sharded(
         TensorMemoryLayout::BLOCK_SHARDED, rect_grid(8, 7), {round_up(div_up(round_up(kRows, kTile), 7), kTile), 256});
     return with_net(ops, device, [&](auto net) {
@@ -1013,7 +1013,7 @@ Tensor random_head_input(OpSet ops, MeshDevice& device, uint32_t seed) {
 
 Tensor random_fc_input(OpSet ops, MeshDevice& device, uint32_t seed) {
     constexpr uint32_t kFeatures = 2048;
-    // width_sharded_over() of the pooled features on 8x4 cores: one tile row of 64 channels a core.
+    // width_sharded_over() of the pooled features on 8x4 nodes: one tile row of 64 channels a node.
     const MemoryConfig memory_config =
         l1_sharded(TensorMemoryLayout::WIDTH_SHARDED, rect_grid(8, 4), {round_up(kBatchSize, kTile), kFeatures / 32});
     return with_net(ops, device, [&](auto net) {

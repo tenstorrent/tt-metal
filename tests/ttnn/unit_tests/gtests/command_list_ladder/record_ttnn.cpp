@@ -294,12 +294,12 @@ Recording record_T6_untilize_default_route(distributed::MeshDevice& device) {
 Recording record_T6_sharding(distributed::MeshDevice& device) {
     // Sixteen tiles: eight rows of two.
     const ttnn::Tensor input = allocate(device, bfloat16_spec(Shape{1, 1, 256, 64}, Layout::TILE));
-    // Four cores in a row, four tiles each.
+    // Four nodes in a row, four tiles each.
     const MemoryConfig height_sharded{
         TensorMemoryLayout::HEIGHT_SHARDED,
         BufferType::L1,
         ShardSpec{CoreRangeSet(CoreRange(CoreCoord{0, 0}, CoreCoord{3, 0})), {64, 64}, ShardOrientation::ROW_MAJOR}};
-    // Two by two cores, four tiles each.
+    // Two by two nodes, four tiles each.
     const MemoryConfig block_sharded{
         TensorMemoryLayout::BLOCK_SHARDED,
         BufferType::L1,

@@ -32,7 +32,7 @@ TEST_P(CommandListLadder, M1_ReaderAbsWriter) {
     replay_M1(session);
 }
 
-TEST_P(CommandListLadder, M2_MultiCorePerNodeArgs) {
+TEST_P(CommandListLadder, M2_MultiNodePerNodeArgs) {
     ReplaySession session = cross_seam(record_M2(*mesh_device_), GetParam(), allocation_log());
     replay_M2(session);
 }

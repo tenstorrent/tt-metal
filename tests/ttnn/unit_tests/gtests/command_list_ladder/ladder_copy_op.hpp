@@ -22,7 +22,7 @@
 
 namespace command_list_ladder {
 
-// Copies `source` into `destination` a page at a time on one core. Both must be device tensors with the same page size
+// Copies `source` into `destination` a page at a time on one node. Both must be device tensors with the same page size
 // and number of pages; layout, data type, DRAM or L1, and interleaved or sharded do not matter, and need not be the
 // same at both ends. The kernels address pages through a TensorAccessor, so page i of one is page i of the other.
 //
