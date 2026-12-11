@@ -3287,23 +3287,6 @@ const std::vector<SubDeviceId>& detail::ProgramImpl::determine_sub_device_ids(co
     return sub_device_ids->second;
 }
 
-void detail::ProgramImpl::allocate_kernel_bin_buf_on_device(IDevice* device) {
-    // Allocate the DRAM kernel binary buffer for this program on the specified device, if not previously allocated.
-    // We allocate program binaries top down to minimize fragmentation with other buffers in DRAM, which are typically
-    // allocated bottom up
-    std::size_t binary_data_size_bytes = this->program_transfer_info.binary_data.size() * sizeof(uint32_t);
-    if (!this->kernels_buffer_.contains(device->id()) and binary_data_size_bytes) {
-        std::shared_ptr<Buffer> kernel_bin_buf = BufferImpl::create(
-            device,
-            binary_data_size_bytes,
-            HostMemDeviceCommand::PROGRAM_PAGE_SIZE,
-            BufferType::DRAM,
-            std::nullopt,
-            false);
-        this->kernels_buffer_[device->id()] = kernel_bin_buf;
-    }
-}
-
 void ProgramImpl::generate_dispatch_commands(distributed::MeshDevice* mesh_device, bool use_prefetcher_cache) {
     uint64_t command_hash = *mesh_device->get_active_sub_device_manager_id();
 
@@ -3784,15 +3767,16 @@ const ProgramTransferInfo& detail::ProgramImpl::get_program_transfer_info() cons
     return program_transfer_info;
 }
 
-std::shared_ptr<Buffer> ProgramImpl::get_kernels_buffer(IDevice* device) const noexcept {
-    if (auto it = kernels_buffer_.find(device->id()); it != kernels_buffer_.end()) {
+std::shared_ptr<Buffer> ProgramImpl::get_kernels_buffer(const distributed::MeshDevice& mesh_device) const noexcept {
+    if (auto it = kernels_buffer_.find(mesh_device.id()); it != kernels_buffer_.end()) {
         return it->second;
     }
     return nullptr;
 }
 
-void detail::ProgramImpl::set_kernels_bin_buffer(const std::shared_ptr<Buffer>& buffer) {
-    kernels_buffer_.insert({buffer->device()->id(), buffer});
+void detail::ProgramImpl::set_kernels_bin_buffer(
+    const distributed::MeshDevice& mesh_device, const std::shared_ptr<Buffer>& buffer) {
+    kernels_buffer_.insert({mesh_device.id(), buffer});
 }
 
 std::unordered_map<uint64_t, ProgramCommandSequence>&
