@@ -843,7 +843,7 @@
 - name: Kimi-K3.1 media splice unit tests (1-card)
   cmd: |
     # models/demos/deepseek_v3_d_p/tt/kimi_k3/media_splice.py
-    # models/demos/deepseek_v3_d_p/tt/kimi_k3/media_stub_reader.py
+    # models/demos/common/prefill/media/stub_reader.py
     # models/demos/deepseek_v3_d_p/tt/kimi_k3/transformer.py
     # models/demos/deepseek_v3_d_p/tt/kimi_k3/runtime.py
     # models/demos/deepseek_v3_d_p/tt/runners/adapters/kimi_k3.py
@@ -854,6 +854,7 @@
     # models/demos/deepseek_v3_d_p/tests/kimi_k3/media_helpers.py
     # models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice_4x4.py
     # models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice_traced.py
+    # models/demos/common/prefill/media/fetch.py
     # models/demos/common/prefill/media/plan.py
     # models/demos/common/prefill/media/splice.py
     # models/demos/common/prefill/media/stub_keys.py
@@ -870,6 +871,35 @@
   team: models
   budget_type: unit
 
+# Kimi-K3.1 traced prefill with images at the production shape (four chunks per forward), synthetic weights and stub
+# embeddings: traced forwards against the eager forward of the same chunks, bit-exact KV, index cache and KDA carries.
+# The paths below are named so that verify-changed-tests reruns this leg when they change.
+- name: Kimi-K3.1 traced media splice unit tests (BH Galaxy 8x4)
+  cmd: |
+    # models/demos/deepseek_v3_d_p/tt/kimi_k3/media_splice.py
+    # models/demos/deepseek_v3_d_p/tt/kimi_k3/runtime.py
+    # models/demos/deepseek_v3_d_p/tt/kimi_k3/transformer.py
+    # models/demos/common/prefill/media/stub_reader.py
+    # models/demos/deepseek_v3_d_p/tt/tt_prefill_runtime.py
+    # models/demos/common/prefill/media/fetch.py
+    # models/demos/common/prefill/media/plan.py
+    # models/demos/common/prefill/media/splice.py
+    # models/demos/common/prefill/media/stub_keys.py
+    # models/experimental/kimi_k3_moonvit_v2/service/format.py
+    # With the watcher, KDA's prepare_chunk_recurrence kernel is 3.7 KB over the kernel config buffer.
+    unset TT_METAL_WATCHER TT_METAL_WATCHER_NOINLINE
+    export TT_MESH_GRAPH_DESC_PATH=$TT_METAL_HOME/tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_mesh_graph_descriptor.textproto
+    pytest models/demos/deepseek_v3_d_p/tests/kimi_k3/test_k31_prefill_packed.py -k "fabric2d-8x4 and traced_media"
+  model: kimi-k3.1
+  model_family: Kimi
+  skus:
+    bh_galaxy:
+      timeout: 10
+      tier: 1
+  owner_id: U0A5V5Q9SRF # Lukasz Galas
+  team: models
+  budget_type: unit
+
 # MiniMax-M3 unit tests — random-weight module PCC only (no HF_MODEL / M3_CKPT).
 # test_msa_layer_vs_ref is real-weights and opt-in locally; excluded from CI so Tier-1
 # does not silently skip. Synthetic MSA prefill coverage: test_msa_prefill_vs_ref.
@@ -879,6 +909,7 @@
     # Host-only tests have no mesh id; run them here: chunk layout, model variants / config checks, checkpoint
     # dequant, router precision, compute configs and the shared-expert 2D blocking. The media splice and vision tests
     # run in the next entries, so that each step has its own time limit.
+    # models/demos/common/prefill/media/stub_reader.py
     pytest --timeout 300 models/demos/minimax_m3/tests/unit/ -k "(1x1 and not msa_layer and not test_vision_ and not media_splice_vs_ref) or rotated_chunk_layout or packed_forward_layout or test_model_variants or test_checkpoint_dequant or test_router_precision or test_precision_configs or test_shared_overlap_config or adapter_packed_forward"
   model: minimax-m3
   skus:
@@ -891,6 +922,8 @@
 
 - name: MiniMax-M3 media splice unit tests (1-card)
   cmd: |
+    # models/demos/common/prefill/media/fetch.py
+    # models/demos/common/prefill/media/stub_reader.py
     pytest --timeout 180 models/demos/minimax_m3/tests/unit/test_media_splice_vs_ref.py -k "not (2x4 or 8x4)"
   model: minimax-m3
   skus:
@@ -904,6 +937,7 @@
 - name: MiniMax-M3 vision unit tests (1-card)
   cmd: |
     # Every vision test: the host-only ones, and the device ones at the CI grids of tests/unit/vision_helpers.py.
+    # models/demos/common/prefill/media/stub_reader.py
     pytest --timeout 300 models/demos/minimax_m3/tests/unit/ -k "test_vision_"
   model: minimax-m3
   skus:
