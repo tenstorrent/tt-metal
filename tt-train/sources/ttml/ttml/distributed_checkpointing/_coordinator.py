@@ -404,7 +404,9 @@ def partial_meshes(holdings) -> dict[int, tuple[int, int]]:
 
 
 def current_group(ranks: Sequence[int] | None = None) -> Group:
-    """This process's group for a save or load: the listed ``ranks`` of the current context, or every rank of it. A
+    """This process's group for a save or load: the listed ``ranks`` of the current context, or every rank of it. Not a
+    getter: a group of several ranks makes its communicator on the process's first call for it (``_transport``), a
+    collective of its members, so only the group's ranks call this, all at the same point, as save and load do. A
     group of one runs on a ``LoopbackTransport`` under the process's MPI world rank as ``this_world_rank`` reports it
     (nonzero in a one-rank sub context of a split launch, or with ``ranks=[r]``), which names its data files. A
     ``ranks`` that is not a valid list is refused before any message is sent, as a ``CheckpointError`` naming the
