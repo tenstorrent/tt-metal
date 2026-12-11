@@ -145,23 +145,13 @@ Slurm allocation. Deadlines: `TT_SANITY_DEADLINE` (a row that must end) and
 their Python modules, within `TT_SANITY_STARTUP_S` (600 s by default). `TT_SANITY_MPI_PREFIX=/opt/openmpi-<version>` reruns the MPI
 rows, install group E included, against another install.
 
-### SC4 teardown on a single TM Fabric CPU runner
+### TM Fabric Docker smoke tests
 
-TM Fabric runs the SC4 teardown driver on two containers attached to a private Docker bridge. Each container has its own hostname, IP address, PID namespace, SSH server, and `/tmp`. From the first container, CI uses the same command and assertions as the physical SC4 lane:
+`tests/scripts/multihost/run_mpi_docker_ci.sh IMAGE [BUILD_ARCHIVE]` runs the checks that need container isolation. CI supplies the development image and this run’s build archive. For a local run, supply a prepared image with the launcher tools and probes under `/opt/tt/build`. Both invocations require a Linux host with Docker Engine.
 
-```bash
-tests/scripts/multihost/run_teardown_multihost_tests.sh --hosts node-a,node-b
-```
+| Case | Container placement | Required outcome |
+|---|---|---|
+| Handled peer exit | Each rank has a separate PID namespace from the host PMIx daemon. | Rank 0 receives rank 1’s exit record and finishes its work. The launcher preserves code 3 without a job-wide STOP, and both containers exit. |
+| Remote daemon death | One rank per SSH host on a private Docker bridge. | The fault injector kills the remote rank’s own PRRTE daemon. The job ends nonzero before the outer deadline, and neither host has a surviving rank. |
 
-The six launcher cases cover healthy completion, remote rank death, a hung rank reaching the job deadline, loss of the remote PRRTE daemon, and Ctrl-C in each of the two launch phases. The driver checks the surviving processes on each host. Both containers share the runner’s Linux kernel and physical NIC. The physical SC4 lane covers the inter-machine network and hardware.
-
-### Per-rank MPI containers
-
-Run the Docker group on a Linux host with Docker Engine and `mpirun-ulfm`. Use an image built for the tested commit with a compatible Open MPI/PMIx installation and native test binaries. Select an active host interface for TCP. The normal SC4 and local groups can still run independently.
-
-```bash
-tests/scripts/multihost/run_teardown_multihost_tests.sh --group teardown-sanity-docker \
-    --image "$TEST_IMAGE" --mpi-interface eth0 --image-build-dir /opt/tt/build
-```
-
-`--image-build-dir` defaults to `./build` relative to the image's working directory. The image needs `tools/scaleout/tt-run-rank` and `test/tt_metal/distributed/teardown_mpi_probe` under that directory. The script calls the repository's `mpi-docker` with one container per rank on the same host, host networking and TCP. It verifies separate PID namespaces, a healthy barrier, peer-exit delivery, and job-wide STOP when a survivor lacks a notification handler. Each run labels its containers and checks they have exited.
+The physical SC4 suite runs all six launcher scenarios with `run_teardown_multihost_tests.sh --hosts host1,host2`. The regular CPU suite covers healthy launch, timeouts, signals and missing notification handlers.

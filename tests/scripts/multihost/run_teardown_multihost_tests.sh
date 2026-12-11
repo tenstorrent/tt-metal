@@ -7,7 +7,7 @@
 # asserts the teardown shape: the right exit code AND no rank left alive on any host.
 #
 # Run it yourself:
-#   ./run_teardown_multihost_tests.sh --hosts host1,host2[,host3,...]
+#   ./run_teardown_multihost_tests.sh --hosts host1,host2[,host3,...] [--group teardown-sanity-daemon]
 #   ./run_teardown_multihost_tests.sh --group teardown-sanity-docker --image IMAGE --mpi-interface IFACE [--image-build-dir DIR]
 # Needs: at least two hosts, passwordless ssh between them (or TEARDOWN_REMOTE=srun inside a Slurm allocation that
 # holds them, where the compute nodes have no ssh keys), tt-run (TEARDOWN_TTRUN, else tt-run on PATH, else the
@@ -94,23 +94,17 @@ if [[ $group == teardown-sanity-docker ]]; then
 
     rank_mark() { expect "\\[probe r=$1 pid=[0-9]+ t=[0-9.]+\\] $2"; }
 
-    run_case docker_tcp 2 0 PROBE_SCENARIO=clean "$wrapper" -- "$probe"
-    for rank in 0 1; do
-        rank_mark "$rank" "barrier_rc=MPI_SUCCESS"
-        rank_mark "$rank" 'pid_namespace=pid:\[[0-9]+\]'
-    done
-    namespaces=$(grep -Eo 'pid_namespace=pid:\[[0-9]+\]' "$work/log" | sort -u | wc -l)
-    (( namespaces == 2 )) || { echo "The ranks shared a PID namespace" >&2; exit 1; }
-
     run_case docker_peer_notification 2 3 PROBE_SCENARIO=job PROBE_ENDING=exit3 \
         PROBE_SURVIVOR_ACTION=handle_peer_exit "$wrapper" -- "$probe"
     rank_mark 0 "event: exit 1 3 0 "
     rank_mark 0 "work_done"
     if grep -q '"code":503,' "$work/log"; then echo "Unexpected job-wide STOP" >&2; exit 1; fi
 
-    run_case docker_unhandled_notification 2 3 PROBE_SCENARIO=job PROBE_ENDING=exit3 "$wrapper" -- "$probe"
-    expect '"code":503,.*"rank":0[,}]'
-    rank_mark 0 "caught signal 15; exiting gracefully"
+    for rank in 0 1; do
+        rank_mark "$rank" 'pid_namespace=pid:\[[0-9]+\]'
+    done
+    namespaces=$(grep -Eo 'pid_namespace=pid:\[[0-9]+\]' "$work/log" | sort -u | wc -l)
+    (( namespaces == 2 )) || { echo "The ranks shared a PID namespace" >&2; exit 1; }
 
     # Docker removes each --rm container asynchronously, even after mpirun has returned.
     for ((i=0; i<50; ++i)); do
@@ -122,7 +116,7 @@ if [[ $group == teardown-sanity-docker ]]; then
     echo "Single-host MPI Docker teardown tests passed."
     exit 0
 fi
-[[ -z $group && -z $image && -z $interface && -z $build_dir ]] || { echo "Unsupported group or options (try --help)" >&2; exit 2; }
+[[ ( -z $group || $group == teardown-sanity-daemon ) && -z $image && -z $interface && -z $build_dir ]] || { echo "Unsupported group or options (try --help)" >&2; exit 2; }
 
 host_names() { tr ',' ' ' <<<"$hosts"; }  # "h1,h2" -> "h1 h2"
 num_hosts=$(host_names | wc -w)
@@ -345,6 +339,34 @@ echo "=== hosts: $hosts  (one rank per host, victim = rank $victim_rank on $last
 # the cases, every one launched through tt-run
 # --------------------------------------------------------------------------------------------------------------
 
+test_remote_daemon_death() {
+  echo "--- 4. the daemon on the remote host is killed (P19): the rank there must not outlive it. We wait for this"
+  echo "       job's rank to come up on the remote host and kill ONLY this job's prted there; the rank's tt-run-rank"
+  echo "       wrapper sees its daemon die and stops its rank, the job ends non-zero and nothing is left on any host."
+  echo "       There is no --timeout on purpose: if the teardown does not happen, the outer 'timeout 120' ends the job"
+  echo "       with 124, and expect rejects that as the failure."
+  ( for _ in $(seq 1 30); do
+      remote_sh "$last_host" "pgrep -f '$probe_pat' >/dev/null 2>&1" && break; sleep 1
+    done
+    kill_this_jobs_prted "$last_host" ) &
+  inject_pid=$!
+  PROBE_SCENARIO=victim_hang ttrun_job
+  rc=$?
+  # The injector's own exit status decides whether the fault happened: a job that failed for another reason, with no
+  # daemon killed, must not pass as a daemon-death teardown.
+  if wait "$inject_pid"; then
+    expect torn_down "multihost_remote_daemon_death" $rc
+  else
+    echo "::error::  FAIL  multihost_remote_daemon_death  (the daemon-death fault was not injected on $last_host; the job's exit $rc says nothing)"
+    failures=$((failures + 1)); kill_stragglers
+  fi
+}
+
+if [[ $group == teardown-sanity-daemon ]]; then
+  test_remote_daemon_death
+  exit "$failures"
+fi
+
 echo "--- 1. a clean job across hosts: it should just finish, exit 0, nothing left (baseline)"
 PROBE_SCENARIO=clean ttrun_job
 expect clean "multihost_clean" $?
@@ -362,26 +384,7 @@ rc=$?
 ttrun_opts=()
 expect torn_down "multihost_remote_hang_timeout" $rc 241
 
-echo "--- 4. the daemon on the remote host is killed (P19): the rank there must not outlive it. We wait for this"
-echo "       job's rank to come up on the remote host and kill ONLY this job's prted there; the rank's tt-run-rank"
-echo "       wrapper sees its daemon die and stops its rank, the job ends non-zero and nothing is left on any host."
-echo "       There is no --timeout on purpose: if the teardown does not happen, the outer 'timeout 120' ends the job"
-echo "       with 124, and expect rejects that as the failure."
-( for _ in $(seq 1 30); do
-    remote_sh "$last_host" "pgrep -f '$probe_pat' >/dev/null 2>&1" && break; sleep 1
-  done
-  kill_this_jobs_prted "$last_host" ) &
-inject_pid=$!
-PROBE_SCENARIO=victim_hang ttrun_job
-rc=$?
-# The injector's own exit status decides whether the fault happened: a job that failed for another reason, with no
-# daemon killed, must not pass as a daemon-death teardown.
-if wait "$inject_pid"; then
-  expect torn_down "multihost_remote_daemon_death" $rc
-else
-  echo "::error::  FAIL  multihost_remote_daemon_death  (the daemon-death fault was not injected on $last_host; the job's exit $rc says nothing)"
-  failures=$((failures + 1)); kill_stragglers
-fi
+test_remote_daemon_death
 
 echo "--- 5. an interrupt at tt-run is forwarded to EVERY rank (P7), remote hosts included, as a catchable signal the"
 echo "       rank handles — NOT a direct kill. On SIGINT tt-run sends SIGTERM to every rank through PRRTE job control;"

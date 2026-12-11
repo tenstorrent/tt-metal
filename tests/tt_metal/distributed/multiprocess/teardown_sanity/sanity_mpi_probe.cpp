@@ -218,7 +218,7 @@ int main(int argc, char** argv) {
         (int)getpgrp(),
         (int)getsid(0),
         host);
-    if (!std::strcmp(scenario, "clean")) {
+    if (!std::strcmp(scenario, "job")) {
         char ns[64] = {};
         if (::readlink("/proc/self/ns/pid", ns, sizeof(ns) - 1) > 0) {
             mark("pid_namespace=%s", ns);
