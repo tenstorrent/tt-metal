@@ -60,10 +60,10 @@ TEST(ManifestValidators, FlagsAPeerItCannotResolve) {
 const FabricNodeId k_c0{MeshId{0}, 0};
 
 TEST(ManifestValidators, FlagsARouterProducerThatIsNotASibling) {
-    const std::string producer = k_e0 + "/channels/senders/vc0/ch0/producer/router";
+    const std::string producer = k_e0 + "/vcs/vc0/senders/ch0/producer/router";
     const auto produced_by = [](const RouterRef& router) {
         auto facts = make_facts_with_every_part();
-        get_e0(facts).channels.senders.at(0).at(0).producer = SiblingRouter{.router = router};
+        get_e0(facts).vcs.at(0).senders.at(0).producer = SiblingRouter{.router = router};
         return facts;
     };
 
@@ -87,10 +87,10 @@ TEST(ManifestValidators, FlagsARouterProducerThatIsNotASibling) {
 }
 
 TEST(ManifestValidators, FlagsAnEdgeLandingItCannotResolve) {
-    const std::string landing = k_e0 + "/intra_chip_downstream_edges/vc0/edge1/downstream_channel";
+    const std::string landing = k_e0 + "/vcs/vc0/intra_chip_downstream_edges/edge1/downstream_channel";
     const auto landing_on = [](const SenderChannelRef& channel) {
         auto facts = make_facts_with_every_part();
-        get_e0(facts).intra_chip_downstream_edges.at(0).at(0).downstream_channel = channel;
+        get_e0(facts).vcs.at(0).intra_chip_downstream_edges.at(0).downstream_channel = channel;
         return facts;
     };
     const RouterRef z0{.node = k_c0, .key = {.direction = eth_chan_directions::Z}};
@@ -137,8 +137,8 @@ TEST(ManifestValidators, FlagsAPhysicalEriscWithNoResetMask) {
 
 TEST(ManifestValidators, FlagsAChannelServicedByAnEriscTheRouterDoesNotHave) {
     auto facts = make_facts();
-    get_e0(facts).channels.receivers.at(0).at(0).serviced_by_eriscs = {1};
-    expect_violation(facts, k_e0 + "/channels/receivers/vc0/ch0/serviced_by_eriscs", "names ERISC 1");
+    get_e0(facts).vcs.at(0).receivers.at(0).serviced_by_eriscs = {1};
+    expect_violation(facts, k_e0 + "/vcs/vc0/receivers/ch0/serviced_by_eriscs", "names ERISC 1");
 }
 
 // ============ Lists line up ============
@@ -149,50 +149,26 @@ TEST(ManifestValidators, FlagsAPerEriscListThatIsNotOnePerErisc) {
     get_e0(fields).fields.emplace_back();
     expect_violation(fields, k_e0 + "/fields", "has 2 entries, one per ERISC, but the router has 1 ERISCs");
 
+    auto vc_fields = make_facts();
+    get_e0(vc_fields).vcs.at(0).fields.clear();
+    expect_violation(vc_fields, k_e0 + "/vcs/vc0/fields", "has 0 entries, one per ERISC");
+
     auto sender_fields = make_facts();
-    get_e0(sender_fields).channels.senders.at(0).at(0).fields.clear();
-    expect_violation(sender_fields, k_e0 + "/channels/senders/vc0/ch0/fields", "has 0 entries, one per ERISC");
+    get_e0(sender_fields).vcs.at(0).senders.at(0).fields.clear();
+    expect_violation(sender_fields, k_e0 + "/vcs/vc0/senders/ch0/fields", "has 0 entries, one per ERISC");
 
     auto forwards_on = make_facts();
-    get_e0(forwards_on).channels.receivers.at(0).at(0).forwards_on_vc.clear();
-    expect_violation(forwards_on, k_e0 + "/channels/receivers/vc0/ch0/forwards_on_vc", "has 0 entries, one per ERISC");
+    get_e0(forwards_on).vcs.at(0).receivers.at(0).forwards_on_vc.clear();
+    expect_violation(forwards_on, k_e0 + "/vcs/vc0/receivers/ch0/forwards_on_vc", "has 0 entries, one per ERISC");
 
     auto peer_slots = make_facts();
-    get_e0(peer_slots).channels.receivers.at(0).at(0).peer_receiver_slots.clear();
-    expect_violation(
-        peer_slots, k_e0 + "/channels/receivers/vc0/ch0/peer_receiver_slots", "has 0 entries, one per ERISC");
+    get_e0(peer_slots).vcs.at(0).receivers.at(0).peer_receiver_slots.clear();
+    expect_violation(peer_slots, k_e0 + "/vcs/vc0/receivers/ch0/peer_receiver_slots", "has 0 entries, one per ERISC");
 
     auto edge_fields = make_facts_with_every_part();
-    get_e0(edge_fields).intra_chip_downstream_edges.at(0).at(0).fields.clear();
+    get_e0(edge_fields).vcs.at(0).intra_chip_downstream_edges.at(0).fields.clear();
     expect_violation(
-        edge_fields, k_e0 + "/intra_chip_downstream_edges/vc0/edge1/fields", "has 0 entries, one per ERISC");
-}
-
-// Every per-VC list under a router has one entry per VC: as many as its sender channels' list.
-TEST(ManifestValidators, FlagsAPerVcListThatIsNotOnePerVc) {
-    auto receivers = make_facts();
-    get_e0(receivers).channels.receivers.emplace_back();
-    expect_violation(receivers, k_e0 + "/channels/receivers", "has 2 VCs, but the router has 1");
-
-    auto edges = make_facts();
-    get_e0(edges).intra_chip_downstream_edges.clear();
-    expect_violation(edges, k_e0 + "/intra_chip_downstream_edges", "has 0 VCs, but the router has 1");
-}
-
-TEST(ManifestValidators, FlagsAVcWithSendersButNoCreditTransport) {
-    auto facts = make_facts_with_every_part();
-    facts.meshes.at(0).credit_transport->pop_back();
-    expect_violation(facts, "/meshes/M0/credit_transport", "no entry for vc1");
-}
-
-TEST(ManifestValidators, FlagsCreditTransportVcsOutOfOrderOrPastTheLast) {
-    auto order = make_facts_with_every_part();
-    std::ranges::reverse(*order.meshes.at(0).credit_transport);
-    expect_violation(order, "/meshes/M0/credit_transport/vc0", "is out of order: VCs rise");
-
-    auto range = make_facts_with_every_part();
-    range.meshes.at(0).credit_transport->at(1).vc = builder_config::MAX_NUM_VCS;
-    expect_violation(range, "/meshes/M0/credit_transport/vc3", "is not a VC: VCs are below 3");
+        edge_fields, k_e0 + "/vcs/vc0/intra_chip_downstream_edges/edge1/fields", "has 0 entries, one per ERISC");
 }
 
 // ============ Type names are registered ============
@@ -218,30 +194,29 @@ TEST(ManifestValidators, FlagsAnInactiveMultiSampledRegionOrRegister) {
 // A 2D router's live downstreams hold real directions on each VC, in enum order, each once.
 TEST(ManifestValidators, FlagsLiveDownstreamsThatAreNotDirectionsInOrder) {
     auto facts = make_facts_with_every_part();
-    get_e0(facts).live_downstreams->get(DownstreamArrayVc::VC1) = {
+    get_e0(facts).vcs.at(1).live_downstreams = std::vector<eth_chan_directions>{
         eth_chan_directions::NORTH, eth_chan_directions::EAST, eth_chan_directions::COUNT};
-    expect_violation(facts, k_e0 + "/live_downstreams/vc1/1", "is out of order: directions rise in enum order");
-    expect_violation(facts, k_e0 + "/live_downstreams/vc1/2", "is count, which is not a direction");
+    expect_violation(facts, k_e0 + "/vcs/vc1/live_downstreams/1", "is out of order: directions rise in enum order");
+    expect_violation(facts, k_e0 + "/vcs/vc1/live_downstreams/2", "is count, which is not a direction");
 }
 
 TEST(ManifestValidators, FlagsAReceiverWhoseEriscsForwardOnDifferentVcs) {
     auto facts = make_facts_with_every_part();
     // E0's VC0 receiver, run by both ERISCs: the second is fed no forwarding VC, though the first forwards on VC0.
-    ReceiverChannel& receiver = get_e0(facts).channels.receivers.at(0).at(0);
+    ReceiverChannel& receiver = get_e0(facts).vcs.at(0).receivers.at(0);
     receiver.serviced_by_eriscs = {0, 1};
     receiver.fields.at(1).intermesh_ingress = receiver.fields.at(0).intermesh_ingress;
-    expect_violation(
-        facts, k_e0 + "/channels/receivers/vc0/ch0/forwards_on_vc/erisc1", "is null, but erisc0's is 0");
+    expect_violation(facts, k_e0 + "/vcs/vc0/receivers/ch0/forwards_on_vc/erisc1", "is null, but erisc0's is 0");
 }
 
 TEST(ManifestValidators, FlagsAReceiverWhoseEriscsDisagreeOnIntermeshIngress) {
     auto facts = make_facts_with_every_part();
-    ReceiverChannel& receiver = get_e0(facts).channels.receivers.at(0).at(0);
+    ReceiverChannel& receiver = get_e0(facts).vcs.at(0).receivers.at(0);
     receiver.serviced_by_eriscs = {0, 1};
     receiver.forwards_on_vc.at(1) = receiver.forwards_on_vc.at(0);
     receiver.fields.at(1).intermesh_ingress = true;
     expect_violation(
-        facts, k_e0 + "/channels/receivers/vc0/ch0/fields/erisc1/intermesh_ingress", "is true, but erisc0's is false");
+        facts, k_e0 + "/vcs/vc0/receivers/ch0/fields/erisc1/intermesh_ingress", "is true, but erisc0's is false");
 }
 
 TEST(ManifestValidators, FlagsTwoRoutersOnAPlaneFacingTheSameWay) {
@@ -250,12 +225,6 @@ TEST(ManifestValidators, FlagsTwoRoutersOnAPlaneFacingTheSameWay) {
     get_router(facts, "M0/C0/Z0").fields.at(0).my_direction = eth_chan_directions::EAST;
     expect_violation(
         facts, "/meshes/M0/chips/C0/local/routers/Z0/fields/erisc0/my_direction", "is east, as M0/C0/E0's is");
-}
-
-TEST(ManifestValidators, FlagsAnExpressAxisWithoutExpressRouting) {
-    auto facts = make_facts_with_every_part();
-    facts.meshes.at(1).express_axis.reset();
-    expect_violation(facts, "/meshes/M1/express_axis", "null exactly when express_routing is false");
 }
 
 TEST(ManifestValidators, FlagsDuplicateIdsAndKeys) {
@@ -272,9 +241,9 @@ TEST(ManifestValidators, FlagsDuplicateIdsAndKeys) {
     expect_violation(dup_router, k_e0, "duplicates router E0");
 
     auto dup_edge = make_facts_with_every_part();
-    auto& edges = get_e0(dup_edge).intra_chip_downstream_edges.at(0);
+    auto& edges = get_e0(dup_edge).vcs.at(0).intra_chip_downstream_edges;
     edges.push_back(edges.at(0));
-    expect_violation(dup_edge, k_e0 + "/intra_chip_downstream_edges/vc0/edge1", "duplicates edge 1");
+    expect_violation(dup_edge, k_e0 + "/vcs/vc0/intra_chip_downstream_edges/edge1", "duplicates edge 1");
 }
 
 // ============ Host clears ============

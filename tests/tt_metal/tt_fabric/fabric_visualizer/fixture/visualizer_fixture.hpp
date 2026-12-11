@@ -69,9 +69,7 @@ inline void PrintTo(const FixtureCheck& check, std::ostream* os) { *os << check.
 // Reads this rank's manifest from the newest run folder, the one the suite's fabric init just wrote, into `manifest`,
 // and indexes its routers. Fails the running test when there's no such manifest or it doesn't read.
 void load_fixture_manifest(
-    FabricConfig fabric_config,
-    std::filesystem::file_time_type suite_start,
-    std::optional<FixtureManifest>& manifest);
+    FabricConfig fabric_config, std::filesystem::file_time_type suite_start, std::optional<FixtureManifest>& manifest);
 
 // Brings up fabric with manifest generation on, then reads this rank's manifest once for the suite, and runs one check
 // per test.

@@ -25,19 +25,19 @@ struct DescribeRouterIndexedArg {
     FieldsOwner owner;
 };
 
-// A router-owned argument indexed by VC is fed once per VC (RouterFieldIndices::vcs).
 constexpr auto k_describe_router_indexed_args = std::to_array<DescribeRouterIndexedArg>({
     {CompileTimeArg{"IS_SENDER_CHANNEL_{}_SERVICED", ArgIndex::COMPACT}, FieldsOwner::SENDER_CHANNEL},
     {CompileTimeArg{"SENDER_CH_{}_IS_WORKER_CHANNEL", ArgIndex::COMPACT}, FieldsOwner::SENDER_CHANNEL},
     {CompileTimeArg{"IS_RECEIVER_CHANNEL_{}_SERVICED", ArgIndex::COMPACT}, FieldsOwner::RECEIVER_CHANNEL},
-    {CompileTimeArg{"DISABLE_RX_CH{}_FORWARDING", ArgIndex::VC}, FieldsOwner::ROUTER},
-    {CompileTimeArg{"VC{}_FABRIC_POSITION_START", ArgIndex::VC}, FieldsOwner::ROUTER},
+    {CompileTimeArg{"VC{}_FABRIC_POSITION_START", ArgIndex::VC}, FieldsOwner::VC},
 });
 
 // The router's own parts of `owner`'s kind.
 const std::vector<FieldIndex>& get_own_indices(const RouterFieldIndices& indices, FieldsOwner owner) {
+    static const std::vector<FieldIndex> k_no_indices;
     switch (owner) {
-        case FieldsOwner::ROUTER: return indices.vcs;
+        case FieldsOwner::ROUTER: return k_no_indices;
+        case FieldsOwner::VC: return indices.vcs;
         case FieldsOwner::SENDER_CHANNEL: return indices.senders;
         case FieldsOwner::RECEIVER_CHANNEL: return indices.receivers;
         case FieldsOwner::DOWNSTREAM_EDGE: return indices.edges;
@@ -88,7 +88,13 @@ template <typename Visit>
 void for_each_indexed_arg(Visit&& visit) {
     for_each_source_table([&]<typename Fields>(std::type_identity<Fields>) {
         for (const MemberSource& source : SourceTable<Fields>::sources) {
-            std::visit([&](const auto& arg) { visit(arg, SourceTable<Fields>::owner); }, source.source);
+            std::visit(
+                [&](const auto& arg) {
+                    if (arg.index != ArgIndex::NONE) {
+                        visit(arg, SourceTable<Fields>::owner);
+                    }
+                },
+                source.source);
         }
     });
     for (const DescribeRouterIndexedArg& indexed : k_describe_router_indexed_args) {
@@ -133,8 +139,7 @@ void claim_padding_arg(RouterArgs& args, const Arg& arg, FieldsOwner owner, cons
 }  // namespace
 
 void claim_router_padding(RouterArgs& args, const RouterFieldIndices& indices) {
-    // One argument can be read for parts of more than one kind, such as DISABLE_RX_CH{}_FORWARDING, which the receiver
-    // table reads per receiver's VC and describe_router per router VC. A name any of them owns isn't padding.
+    // Collect every own name across all indexed args first so a name owned by any part is never claimed as padding.
     std::set<std::string> own_names;
     for_each_indexed_arg([&](const auto& arg, FieldsOwner owner) { add_own_names(arg, owner, indices, own_names); });
     for_each_indexed_arg([&](const auto& arg, FieldsOwner owner) { claim_padding_arg(args, arg, owner, own_names); });

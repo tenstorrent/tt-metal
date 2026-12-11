@@ -21,8 +21,6 @@
 #include <tt_stl/assert.hpp>
 #include <tt-umd/arch/architecture_implementation.hpp>
 
-#include "impl/context/metal_context.hpp"
-#include "impl/context/metal_env_accessor.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
 #include "tt_metal/fabric/packet_header_types.hpp"
@@ -40,17 +38,6 @@ using tt::tt_metal::FWMailboxMsg;
 using tt::tt_metal::HalL1MemAddrType;
 using tt::tt_metal::HalProgrammableCoreType;
 
-// The most routing planes fabric opens per link, or nullopt when it opens all the available ones.
-std::optional<uint8_t> get_num_routing_planes() {
-    const uint8_t num_routing_planes = tt_metal::MetalEnvAccessor(tt_metal::MetalContext::instance().get_env())
-                                           .impl()
-                                           .get_num_fabric_active_routing_planes();
-    if (num_routing_planes == std::numeric_limits<uint8_t>::max()) {
-        return std::nullopt;
-    }
-    return num_routing_planes;
-}
-
 uint32_t get_hal_l1_address(const tt::tt_metal::Hal& hal, HalL1MemAddrType area_id) {
     return static_cast<uint32_t>(hal.get_dev_addr(HalProgrammableCoreType::ACTIVE_ETH, area_id));
 }
@@ -60,8 +47,8 @@ uint32_t get_hal_l1_size(const tt::tt_metal::Hal& hal, HalL1MemAddrType area_id)
 }
 
 // The whole L1 of the Ethernet core a router runs on: the HAL's BASE area on an active Ethernet core.
-EthCoreL1 describe_eth_core_l1(const tt::tt_metal::Hal& hal) {
-    return EthCoreL1{
+L1Range describe_eth_core_l1(const tt::tt_metal::Hal& hal) {
+    return L1Range{
         .address = get_hal_l1_address(hal, HalL1MemAddrType::BASE),
         .size_bytes = get_hal_l1_size(hal, HalL1MemAddrType::BASE),
     };
@@ -176,24 +163,14 @@ std::string describe_packet_header(const FabricContext& fabric_context) {
 }
 
 // What fabric init zeroes in every router's L1 before launch.
-std::vector<HostClear> describe_host_clears(const FabricBuilderContext& builder_context) {
+std::vector<L1Range> describe_host_clears(const FabricBuilderContext& builder_context) {
     const auto size_bytes = static_cast<uint32_t>(
         builder_context.get_fabric_router_config().router_buffer_clear_size_words * sizeof(uint32_t));
-    std::vector<HostClear> clears;
+    std::vector<L1Range> clears;
     for (const size_t address : builder_context.get_fabric_router_addresses_to_clear()) {
         clears.push_back({.address = static_cast<uint32_t>(address), .size_bytes = size_bytes});
     }
     return clears;
-}
-
-IntermeshVc describe_intermesh_vc(const FabricBuilderContext& builder_context) {
-    const auto& config = builder_context.get_intermesh_vc_config();
-    return {
-        .mode = config.mode,
-        .requires_vc1 = config.requires_vc1,
-        .requires_vc2 = config.requires_vc2,
-        .intermesh_vc_disabled = config.intermesh_vc_disabled,
-    };
 }
 
 }  // namespace
@@ -236,31 +213,27 @@ RunInfo describe_run(const FabricManifestContext& manifest_context, const std::s
 FabricInfo describe_fabric(const FabricManifestContext& manifest_context) {
     const auto& control_plane = manifest_context.control_plane;
     const auto& fabric_context = manifest_context.fabric_context;
-    const bool is_2d_routing = fabric_context.is_2D_routing_enabled();
+    const auto& builder_context = manifest_context.builder_context;
+    tt::tt_metal::FabricSettings config = control_plane.get_fabric_settings();
+    if (config.num_routing_planes == std::numeric_limits<uint8_t>::max()) {
+        config.num_routing_planes = std::nullopt;
+    }
+    const Routing routing =
+        fabric_context.is_2D_routing_enabled()
+            ? Routing{Routing2D{.route_buffer_size = fabric_context.get_2d_pkt_hdr_route_buffer_size()}}
+            : Routing{Routing1D{.extension_words = fabric_context.get_1d_pkt_hdr_extension_words()}};
     return FabricInfo{
-        .config =
-            FabricSettings{
-                .fabric_config = control_plane.get_fabric_config(),
-                .reliability_mode = control_plane.get_fabric_reliability_mode(),
-                .num_routing_planes = get_num_routing_planes(),
-                .tensix_config = control_plane.get_fabric_tensix_config(),
-                .udm_mode = control_plane.get_fabric_udm_mode(),
-                .fabric_manager = control_plane.get_fabric_manager_mode(),
-                .router_config = control_plane.get_fabric_router_config(),
-            },
+        .config = config,
         .topology = fabric_context.get_fabric_topology(),
-        .is_2d_routing = is_2d_routing,
+        .routing = routing,
         .packet_header = describe_packet_header(fabric_context),
         .packet_header_size_bytes = fabric_context.get_fabric_packet_header_size_bytes(),
         .max_payload_size_bytes = fabric_context.get_fabric_max_payload_size_bytes(),
         .channel_buffer_size_bytes = fabric_context.get_fabric_channel_buffer_size_bytes(),
-        .routing_2d_route_buffer_size =
-            is_2d_routing ? std::optional(fabric_context.get_2d_pkt_hdr_route_buffer_size()) : std::nullopt,
-        .routing_1d_extension_words =
-            is_2d_routing ? std::nullopt : std::optional(fabric_context.get_1d_pkt_hdr_extension_words()),
-        .multi_txq = manifest_context.builder_context.get_fabric_router_config().multi_txq_enabled(),
-        .host_clears = describe_host_clears(manifest_context.builder_context),
-        .intermesh_vc = describe_intermesh_vc(manifest_context.builder_context),
+        .multi_txq = builder_context.get_fabric_router_config().multi_txq_enabled(),
+        .host_clears = describe_host_clears(builder_context),
+        .intermesh_vc = builder_context.get_intermesh_vc_config(),
+        .credit_transport = builder_context.get_credit_transport_plan(),
     };
 }
 

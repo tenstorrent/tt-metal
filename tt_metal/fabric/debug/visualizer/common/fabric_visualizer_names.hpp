@@ -70,10 +70,10 @@ std::string kind_name() {
         const auto cur = static_cast<unsigned char>(type[i]);
         if (std::isupper(cur) && i > 0) {
             const auto prev = static_cast<unsigned char>(type[i - 1]);
-            const bool prev_upper = std::isupper(prev) != 0;
+            const bool prev_upper_or_digit = std::isupper(prev) != 0 || std::isdigit(prev) != 0;
             const bool next_lower =
                 (i + 1 < type.size()) && (std::islower(static_cast<unsigned char>(type[i + 1])) != 0);
-            if (!prev_upper || next_lower) {
+            if (!prev_upper_or_digit || next_lower) {
                 name += '_';
             }
         }

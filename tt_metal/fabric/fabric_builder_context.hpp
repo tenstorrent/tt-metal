@@ -65,8 +65,6 @@ struct IntermeshVCConfig {
     // landing chip. Deadlock-free only for traffic that cannot form a buffer cycle across meshes.
     bool intermesh_vc_disabled = false;
 
-    IntermeshVCConfig() = default;
-
     static IntermeshVCConfig disabled() { return IntermeshVCConfig(); }
 
     static IntermeshVCConfig edge_only() {
@@ -160,6 +158,7 @@ public:
     // the kernel resolves a downstream router's register through its own table, and that lookup is
     // only correct if the maps agree.
     const StreamAssignment& get_stream_assignment(MeshId mesh_id) const;
+    CreditTransportPlan get_credit_transport_plan() const;
 
     // ============ Tensix Config ============
     // Call after routing tables are configured. No-op unless fabric tensix is enabled.

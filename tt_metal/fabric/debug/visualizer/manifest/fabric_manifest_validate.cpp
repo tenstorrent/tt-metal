@@ -89,13 +89,6 @@ void check_erisc_list_size(size_t count, size_t num_eriscs, std::string path, Vi
     }
 }
 
-void check_vc_list_size(size_t count, size_t num_vcs, std::string path, Violations& violations) {
-    if (count != num_vcs) {
-        violations.add(
-            std::move(path), "has {} VCs, but the router has {} (as many as channels/senders)", count, num_vcs);
-    }
-}
-
 // Every ERISC a channel names is one of the router's.
 void check_serviced_by_eriscs(
     const std::vector<uint32_t>& serviced_by_eriscs,
@@ -118,23 +111,22 @@ void check_optional_l1(const std::optional<Region>& region, const std::string& p
     }
 }
 
-// A 2D router's live downstreams: each VC's holds real directions, in enum order, each once.
-void check_live_downstreams(const Router& router, const std::string& path, Violations& violations) {
-    if (!router.live_downstreams.has_value()) {
+// A 2D router VC's live downstreams: real directions, in enum order, each once.
+void check_vc_live_downstreams(
+    const std::optional<std::vector<eth_chan_directions>>& live_downstreams,
+    const std::string& vc_path,
+    Violations& violations) {
+    if (!live_downstreams.has_value()) {
         return;
     }
-    const std::string live_path = path + "/live_downstreams";
-    for (const DownstreamArrayVc vc : enchantum::values<DownstreamArrayVc>) {
-        const auto& directions = router.live_downstreams->get(vc);
-        for (size_t index = 0; index < directions.size(); ++index) {
-            const std::string direction_path =
-                fmt::format("{}/{}/{}", live_path, visualizer::lower_enum_name(vc), index);
-            if (directions[index] >= eth_chan_directions::COUNT) {
-                violations.add(
-                    direction_path, "is {}, which is not a direction", visualizer::lower_enum_name(directions[index]));
-            } else if (index > 0 && directions[index] <= directions[index - 1]) {
-                violations.add(direction_path, "is out of order: directions rise in enum order, each once");
-            }
+    const auto& directions = *live_downstreams;
+    for (size_t index = 0; index < directions.size(); ++index) {
+        const std::string direction_path = fmt::format("{}/live_downstreams/{}", vc_path, index);
+        if (directions[index] >= eth_chan_directions::COUNT) {
+            violations.add(
+                direction_path, "is {}, which is not a direction", visualizer::lower_enum_name(directions[index]));
+        } else if (index > 0 && directions[index] <= directions[index - 1]) {
+            violations.add(direction_path, "is out of order: directions rise in enum order, each once");
         }
     }
 }
@@ -205,16 +197,12 @@ void check_router(const ManifestFacts& facts, FabricNodeId node, const Router& r
     const RouterRef ref{.node = node, .key = router.key};
     const std::string path = router_node_pointer(ref);
     const size_t num_eriscs = router.eriscs.size();
-    const size_t num_vcs = router.channels.senders.size();
     // A sibling is another router on the same chip and routing plane.
     const auto is_sibling = [&](const RouterRef& other) {
         return other.node == node && other.key.routing_plane == router.key.routing_plane && other != ref;
     };
 
     check_erisc_list_size(router.fields.size(), num_eriscs, path + "/fields", violations);
-    check_vc_list_size(router.channels.receivers.size(), num_vcs, path + "/channels/receivers", violations);
-    check_vc_list_size(
-        router.intra_chip_downstream_edges.size(), num_vcs, path + "/intra_chip_downstream_edges", violations);
 
     // A peer on a chip this manifest has ids for is one of that chip's routers.
     if (router.link.peer.has_value()) {
@@ -243,8 +231,8 @@ void check_router(const ManifestFacts& facts, FabricNodeId node, const Router& r
     // A sender channel's credits are its compact index's element of each to_sender array, so those arrays have an
     // element for every sender channel the router has.
     size_t num_sender_channels = 0;
-    for (const auto& senders : router.channels.senders) {
-        num_sender_channels += senders.size();
+    for (const RouterVc& router_vc : router.vcs) {
+        num_sender_channels += router_vc.senders.size();
     }
     for (const CreditCounterArray array : enchantum::values<CreditCounterArray>) {
         const content::L1& counters = router.credit_counters.get(array);
@@ -263,10 +251,17 @@ void check_router(const ManifestFacts& facts, FabricNodeId node, const Router& r
 
     check_optional_l1(router.leftover_l1, path + "/leftover_l1", violations);
 
-    for (size_t vc = 0; vc < router.channels.senders.size(); ++vc) {
-        for (size_t channel = 0; channel < router.channels.senders[vc].size(); ++channel) {
-            const SenderChannel& sender = router.channels.senders[vc][channel];
-            const std::string sender_path = fmt::format("{}/channels/senders/vc{}/ch{}", path, vc, channel);
+    for (size_t vc = 0; vc < router.vcs.size(); ++vc) {
+        const RouterVc& router_vc = router.vcs[vc];
+        const std::string vc_path = fmt::format("{}/vcs/{}", path, vc_key(vc));
+
+        check_erisc_list_size(router_vc.fields.size(), num_eriscs, vc_path + "/fields", violations);
+        check_typed_fields(router_vc.fields, vc_path + "/fields", violations);
+        check_vc_live_downstreams(router_vc.live_downstreams, vc_path, violations);
+
+        for (size_t channel = 0; channel < router_vc.senders.size(); ++channel) {
+            const SenderChannel& sender = router_vc.senders[channel];
+            const std::string sender_path = fmt::format("{}/senders/{}", vc_path, channel_key(channel));
             check_erisc_list_size(sender.fields.size(), num_eriscs, sender_path + "/fields", violations);
             check_serviced_by_eriscs(sender.serviced_by_eriscs, num_eriscs, sender_path, violations);
             // A sibling router producer is a sibling this chip has.
@@ -288,12 +283,10 @@ void check_router(const ManifestFacts& facts, FabricNodeId node, const Router& r
             check_optional_l1(sender.ring_buffer, sender_path + "/ring_buffer", violations);
             check_typed_fields(sender.fields, sender_path + "/fields", violations);
         }
-    }
 
-    for (size_t vc = 0; vc < router.channels.receivers.size(); ++vc) {
-        for (size_t channel = 0; channel < router.channels.receivers[vc].size(); ++channel) {
-            const ReceiverChannel& receiver = router.channels.receivers[vc][channel];
-            const std::string receiver_path = fmt::format("{}/channels/receivers/vc{}/ch{}", path, vc, channel);
+        for (size_t channel = 0; channel < router_vc.receivers.size(); ++channel) {
+            const ReceiverChannel& receiver = router_vc.receivers[channel];
+            const std::string receiver_path = fmt::format("{}/receivers/{}", vc_path, channel_key(channel));
             check_erisc_list_size(
                 receiver.forwards_on_vc.size(), num_eriscs, receiver_path + "/forwards_on_vc", violations);
             check_erisc_list_size(
@@ -304,17 +297,13 @@ void check_router(const ManifestFacts& facts, FabricNodeId node, const Router& r
             check_optional_l1(receiver.ring_buffer, receiver_path + "/ring_buffer", violations);
             check_typed_fields(receiver.fields, receiver_path + "/fields", violations);
         }
-    }
 
-    check_live_downstreams(router, path, violations);
-
-    // Each downstream edge has a unique number on its VC and lands on a sender channel, on the edge's VC, of a sibling
-    // this chip has.
-    for (size_t vc = 0; vc < router.intra_chip_downstream_edges.size(); ++vc) {
+        // Each downstream edge has a unique number on its VC and lands on a sender channel, on the edge's VC, of a
+        // sibling this chip has.
         std::set<uint32_t> seen_edges;
-        for (const DownstreamEdge& edge : router.intra_chip_downstream_edges[vc]) {
+        for (const DownstreamEdge& edge : router_vc.intra_chip_downstream_edges) {
             const std::string edge_path =
-                fmt::format("{}/intra_chip_downstream_edges/vc{}/{}", path, vc, edge_key(edge.number));
+                fmt::format("{}/intra_chip_downstream_edges/{}", vc_path, edge_key(edge.number));
             if (!seen_edges.insert(edge.number).second) {
                 violations.add(edge_path, "duplicates edge {}", edge.number);
             }
@@ -332,9 +321,7 @@ void check_router(const ManifestFacts& facts, FabricNodeId node, const Router& r
                     landing_path, "is {}, on another VC than the edge's, vc{}", sender_channel_path(landing), vc);
             } else if (target == nullptr) {
                 violations.add(landing_path, "is {}, a router this chip doesn't have", sender_channel_path(landing));
-            } else if (
-                landing.vc >= target->channels.senders.size() ||
-                landing.channel >= target->channels.senders[landing.vc].size()) {
+            } else if (landing.vc >= target->vcs.size() || landing.channel >= target->vcs[landing.vc].senders.size()) {
                 violations.add(
                     landing_path, "is {}, a sender channel its router doesn't have", sender_channel_path(landing));
             }
@@ -364,49 +351,10 @@ void check_local_sync(const ManifestFacts& facts, FabricNodeId node, const Local
     }
 }
 
-// The mesh's credit transport has its VCs in rising order, each below MAX_NUM_VCS, and an entry for every VC a router
-// of the mesh has senders on.
-void check_credit_transport(const Mesh& mesh, Violations& violations) {
-    if (!mesh.credit_transport.has_value()) {
-        return;
-    }
-    const auto& transport = *mesh.credit_transport;
-    const std::string path = fmt::format("/meshes/{}/credit_transport", mesh_key(mesh.mesh_id));
-    for (size_t index = 0; index < transport.size(); ++index) {
-        const uint32_t vc = transport[index].vc;
-        const std::string entry_path = fmt::format("{}/{}", path, vc_key(vc));
-        if (vc >= builder_config::MAX_NUM_VCS) {
-            violations.add(entry_path, "is not a VC: VCs are below {}", builder_config::MAX_NUM_VCS);
-        } else if (index > 0 && vc <= transport[index - 1].vc) {
-            violations.add(entry_path, "is out of order: VCs rise");
-        }
-    }
-
-    std::set<uint32_t> vcs_with_senders;
-    for (const Chip& chip : mesh.chips) {
-        if (!chip.local.has_value()) {
-            continue;
-        }
-        for (const Router& router : chip.local->routers) {
-            for (uint32_t vc = 0; vc < router.channels.senders.size(); ++vc) {
-                if (!router.channels.senders[vc].empty()) {
-                    vcs_with_senders.insert(vc);
-                }
-            }
-        }
-    }
-    for (const uint32_t vc : vcs_with_senders) {
-        const auto has_vc = [vc](const VcCreditTransport& entry) { return entry.vc == vc; };
-        if (std::ranges::none_of(transport, has_vc)) {
-            violations.add(path, "has no entry for vc{}, which a router of the mesh has senders on", vc);
-        }
-    }
-}
-
 // Every range fabric init clears starts a region every router describes.
 void check_host_clears(const ManifestFacts& facts, Violations& violations) {
     for (size_t index = 0; index < facts.fabric.host_clears.size(); ++index) {
-        const HostClear& clear = facts.fabric.host_clears[index];
+        const L1Range& clear = facts.fabric.host_clears[index];
         for (const Mesh& mesh : facts.meshes) {
             for (const Chip& chip : mesh.chips) {
                 if (!chip.local.has_value()) {
@@ -454,12 +402,6 @@ std::vector<ManifestViolation> validate_manifest(const ManifestFacts& facts) {
         if (!seen_meshes.insert(mesh.mesh_id).second) {
             violations.add(fmt::format("/meshes/{}", mesh_key(mesh.mesh_id)), "duplicates mesh {}", *mesh.mesh_id);
         }
-        if (mesh.express_routing != mesh.express_axis.has_value()) {
-            violations.add(
-                fmt::format("/meshes/{}/express_axis", mesh_key(mesh.mesh_id)),
-                "must be null exactly when express_routing is false");
-        }
-        check_credit_transport(mesh, violations);
         std::set<LogicalChipId> seen_chips;
         for (const Chip& chip : mesh.chips) {
             const FabricNodeId node = get_fabric_node_id(mesh, chip);

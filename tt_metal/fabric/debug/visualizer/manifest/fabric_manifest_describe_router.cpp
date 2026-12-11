@@ -8,6 +8,7 @@
 #include <enchantum/enchantum.hpp>
 #include <reflect>
 #include <hostdevcommon/fabric_common.h>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/overloaded.hpp>
 #include "tt_metal/fabric/control_plane.hpp"
@@ -266,16 +267,16 @@ void check_kernel_sender_counts(RouterArgs& args, const RouterVcShape& vc_shape)
     }
 }
 
-// Return the RouterStructure: the kernel's ERISC count and whether it has a tensix extension.
-manifest::RouterStructure describe_shape(const RouterDescribeContext& router_ctx) {
+// Cross-checks the kernel's active ERISC and per-VC sender counts against the builder's state.
+void check_router_kernel_counts(const RouterDescribeContext& router_ctx) {
     RouterArgs& args = router_ctx.args;
-    const FabricEriscDatamoverBuilder& erisc_builder = router_ctx.router.get_erisc_builder();
     check_kernel_sender_counts(args, router_ctx.router.get_vc_shape());
-    return {
-        .num_active_eriscs = args.read_router_arg("NUM_ACTIVE_ERISCS"),
-        .channel_trimming_overrides_applied = erisc_builder.get_channel_trimming_overrides().has_value(),
-        .has_tensix_extension = args.read_router_arg("FABRIC_TENSIX_EXTENSION_MUX_MODE") != 0,
-    };
+    const uint32_t num_active_eriscs = args.read_router_arg("NUM_ACTIVE_ERISCS");
+    TT_FATAL(
+        num_active_eriscs == args.num_eriscs(),
+        "Fabric manifest: the kernel is given NUM_ACTIVE_ERISCS={}, but {} ERISC kernels were created",
+        num_active_eriscs,
+        args.num_eriscs());
 }
 
 // An array of T filling `size` bytes at `address`.
@@ -335,9 +336,9 @@ std::optional<manifest::RingBuffer> describe_ring_buffer(
     // The header type is the run's, known only at run time, so the model holds it as a RingBuffer.
     return visit_packet_header_type(
         packet_header_config, [&]<typename Header>(std::type_identity<Header>) -> manifest::RingBuffer {
-        return manifest::register_ring_buffer<Header>(
-            static_cast<uint32_t>(address), static_cast<uint32_t>(num_slots), static_cast<uint32_t>(slot_size));
-    });
+            return manifest::register_ring_buffer<Header>(
+                static_cast<uint32_t>(address), static_cast<uint32_t>(num_slots), static_cast<uint32_t>(slot_size));
+        });
 }
 
 // The unused L1 between the router's channel buffers and max_l1_loading_size.
@@ -484,12 +485,21 @@ std::optional<uint32_t> read_source(
                     return std::nullopt;
                 }
                 const std::string name = manifest::format_arg_name(arg, index);
-                if (!arg.emitted_when.has_value()) {
-                    return args.read_erisc_arg(erisc, name);
-                }
-                const manifest::ArgGate gate{
-                    .name = *arg.emitted_when, .on = args.read_erisc_arg(erisc, *arg.emitted_when) != 0};
-                return args.read_gated_erisc_arg(erisc, name, gate);
+                return std::visit(
+                    ttsl::overloaded{
+                        [&](manifest::AlwaysEmitted) -> std::optional<uint32_t> {
+                            return args.read_erisc_arg(erisc, name);
+                        },
+                        [&](manifest::EmittedWhen gated) -> std::optional<uint32_t> {
+                            const manifest::ArgGate gate{
+                                .name = gated.gate, .on = args.read_erisc_arg(erisc, gated.gate) != 0};
+                            return args.read_gated_erisc_arg(erisc, name, gate);
+                        },
+                        [&](manifest::OptionalArg) -> std::optional<uint32_t> {
+                            return args.read_optional_erisc_arg(erisc, name);
+                        },
+                    },
+                    arg.emission);
             },
             [&](const manifest::RuntimeArg& arg) -> std::optional<uint32_t> {
                 return args.read_runtime_arg(erisc, manifest::format_arg_name(arg, index));
@@ -624,7 +634,7 @@ std::vector<Fields> describe_sourced_fields(const RouterDescribeContext& router_
 // What collecting a router's channels reads.
 struct ChannelContext {
     const RouterDescribeContext& router_ctx;
-    const manifest::RouterStructure& shape;
+    const bool has_tensix_extension;
     // The builder's VCs and the channels on each, which the router's channels are listed from.
     const RouterVcShape& vc_shape;
     const bool is_2d_fabric;
@@ -641,16 +651,10 @@ struct ChannelContext {
     const std::vector<bool> vc2_crosses_over_to_vc1_by_erisc;
 };
 
-// A channel's packet slots in the router's L1: the first slot's address and the number of slots.
-struct ChannelSlots {
-    uint32_t base_address = 0;
-    uint32_t num_slots = 0;
-};
-
 // The slots of the channel whose allocation entry `entry_arg` names (SENDER_CH_<c>_ALLOC_ENTRY or
 // RECEIVER_CH_<c>_ALLOC_ENTRY), read as the kernel's ChannelAllocations reads them
 // (fabric_static_channels_ct_args.hpp): the channel's entry, then that entry's LOCAL_ALLOC_ENTRY_<i>_BASE and _SLOTS.
-ChannelSlots read_channel_slots(RouterArgs& args, const std::string& entry_arg) {
+RouterChannelLayout::Channel read_channel_slots(RouterArgs& args, const std::string& entry_arg) {
     const uint32_t entry = args.read_router_arg(entry_arg);
     return {
         .base_address = args.read_router_arg(fmt::format("LOCAL_ALLOC_ENTRY_{}_BASE", entry)),
@@ -661,8 +665,8 @@ ChannelSlots read_channel_slots(RouterArgs& args, const std::string& entry_arg) 
 // Per ERISC, the slots of the peer's receiver channel `receiver` (a compact index), read as the kernel's
 // RemoteReceiverChannel reads them (router_sender.hpp): REMOTE_RECEIVER_CH_<c>_ALLOC_ENTRY, then that entry's
 // REMOTE_ALLOC_ENTRY_<i>_BASE and _SLOTS.
-std::vector<manifest::PeerReceiverSlots> describe_peer_receiver_slots(RouterArgs& args, uint32_t receiver) {
-    std::vector<manifest::PeerReceiverSlots> slots_by_erisc;
+std::vector<RouterChannelLayout::Channel> describe_peer_receiver_slots(RouterArgs& args, uint32_t receiver) {
+    std::vector<RouterChannelLayout::Channel> slots_by_erisc;
     slots_by_erisc.reserve(args.num_eriscs());
     for (uint32_t erisc = 0; erisc < args.num_eriscs(); ++erisc) {
         const uint32_t entry = args.read_erisc_arg(erisc, fmt::format("REMOTE_RECEIVER_CH_{}_ALLOC_ENTRY", receiver));
@@ -743,7 +747,7 @@ std::optional<manifest::SenderChannelProducer> describe_local_producer(
     if (!is_worker_channel) {
         return std::nullopt;
     }
-    if (ctx.shape.has_tensix_extension && index.vc == 0) {
+    if (ctx.has_tensix_extension && index.vc == 0) {
         return manifest::TensixMux{};
     }
     return manifest::Worker{};
@@ -765,7 +769,8 @@ manifest::SenderChannel describe_sender_channel(const ChannelContext& ctx, const
         router_ctx.router.get_erisc_builder().is_sender_channel_carried_by_mux(c),
         ctx.trimming.has_value() && !ctx.trimming->is_sender_channel_used(c));
     sender.producer = describe_local_producer(ctx, index);
-    const ChannelSlots slots = read_channel_slots(router_ctx.args, fmt::format("SENDER_CH_{}_ALLOC_ENTRY", c));
+    const RouterChannelLayout::Channel slots =
+        read_channel_slots(router_ctx.args, fmt::format("SENDER_CH_{}_ALLOC_ENTRY", c));
     sender.ring_buffer = describe_ring_buffer(
         router_ctx.manifest_context.fabric_context.get_packet_header_config(),
         slots.base_address,
@@ -815,7 +820,8 @@ manifest::ReceiverChannel describe_receiver_channel(const ChannelContext& ctx, c
         /*carried_by_mux=*/false,
         ctx.trimming.has_value() && !ctx.trimming->is_receiver_channel_data_forwarded(c));
     receiver.forwards_on_vc = describe_forwards_on_vc(ctx, index.vc, receiver.serviced_by_eriscs);
-    const ChannelSlots slots = read_channel_slots(router_ctx.args, fmt::format("RECEIVER_CH_{}_ALLOC_ENTRY", c));
+    const RouterChannelLayout::Channel slots =
+        read_channel_slots(router_ctx.args, fmt::format("RECEIVER_CH_{}_ALLOC_ENTRY", c));
     receiver.ring_buffer = describe_ring_buffer(
         router_ctx.manifest_context.fabric_context.get_packet_header_config(),
         slots.base_address,
@@ -838,7 +844,7 @@ std::vector<std::vector<bool>> read_vc_flags_by_erisc(
     return flags_by_erisc;
 }
 
-ChannelContext make_channel_context(const RouterDescribeContext& router_ctx, const manifest::RouterStructure& shape) {
+ChannelContext make_channel_context(const RouterDescribeContext& router_ctx) {
     RouterArgs& args = router_ctx.args;
     std::vector<bool> vc2_crosses_over_to_vc1_by_erisc(args.num_eriscs());
     for (uint32_t erisc = 0; erisc < args.num_eriscs(); ++erisc) {
@@ -852,7 +858,7 @@ ChannelContext make_channel_context(const RouterDescribeContext& router_ctx, con
     const auto& builder = router_ctx.router.get_erisc_builder();
     return {
         .router_ctx = router_ctx,
-        .shape = shape,
+        .has_tensix_extension = args.read_router_arg("FABRIC_TENSIX_EXTENSION_MUX_MODE") != 0,
         .vc_shape = vc_shape,
         .is_2d_fabric = router_ctx.args.read_router_arg("IS_2D_FABRIC") != 0,
         .trimming = builder.get_channel_trimming_overrides(),
@@ -906,21 +912,6 @@ manifest::RouterFieldIndices list_vc_and_channel_indices(const ChannelContext& c
     return indices;
 }
 
-// Each of the router's sender and receiver channels, one per FieldIndex in `indices`.
-manifest::RouterChannels describe_channels(const ChannelContext& ctx, const manifest::RouterFieldIndices& indices) {
-    manifest::RouterChannels channels;
-    const uint32_t num_vcs = ctx.vc_shape.num_vcs;
-    channels.senders.resize(num_vcs);
-    channels.receivers.resize(num_vcs);
-    for (const FieldIndex& index : indices.senders) {
-        channels.senders[index.vc].push_back(describe_sender_channel(ctx, index));
-    }
-    for (const FieldIndex& index : indices.receivers) {
-        channels.receivers[index.vc].push_back(describe_receiver_channel(ctx, index));
-    }
-    return channels;
-}
-
 // The router's edges on `vc`, ordered by edge. Adds each edge's FieldIndex to `edge_indices`.
 std::vector<manifest::DownstreamEdge> describe_downstream_edges(
     const ChannelContext& ctx, uint32_t vc, std::vector<FieldIndex>& edge_indices) {
@@ -971,48 +962,57 @@ std::vector<manifest::DownstreamEdge> describe_downstream_edges(
     return edges;
 }
 
-// Each of the router's VCs' edges. A VC past the router's has none. Adds each edge's FieldIndex to `edge_indices`.
-std::vector<std::vector<manifest::DownstreamEdge>> describe_router_edges(
-    const ChannelContext& ctx, std::vector<FieldIndex>& edge_indices) {
-    std::vector<std::vector<manifest::DownstreamEdge>> edges;
-    const uint32_t num_vcs = ctx.vc_shape.num_vcs;
-    edges.reserve(num_vcs);
-    for (uint32_t vc = 0; vc < num_vcs; ++vc) {
-        edges.push_back(describe_downstream_edges(ctx, vc, edge_indices));
-    }
-    for (uint32_t vc = num_vcs; vc < builder_config::MAX_NUM_VCS; ++vc) {
-        TT_FATAL(
-            describe_downstream_edges(ctx, vc, edge_indices).empty(),
-            "Fabric manifest: the router has {} VCs, but downstream edges on VC{}",
-            num_vcs,
-            vc);
-    }
-    return edges;
-}
-
-// The router's live downstreams on VC0 and VC1, as the kernel's live_downstreams<VC>() computes them:
-// Routing2DCodec::live_downstreams, from the same args, as the directions whose action bit it sets. Null in 1D.
-std::optional<manifest::LiveDownstreams> describe_live_downstreams(const ChannelContext& ctx) {
-    if (!ctx.is_2d_fabric) {
+// The router's live downstreams on `vc`, as the kernel's live_downstreams<VC>() computes them:
+// Routing2DCodec::live_downstreams, from the same args, as the directions whose action bit it sets. Null in 1D or on a
+// VC without a downstream array (non-forwarding VC2).
+std::optional<std::vector<eth_chan_directions>> describe_vc_live_downstreams(
+    const ChannelContext& ctx, uint32_t vc, const std::vector<manifest::RouterVcFields>& vc_fields) {
+    const bool any_has_downstream_size = std::ranges::any_of(
+        vc_fields, [](const manifest::RouterVcFields& fields) { return fields.downstream_edm_size.has_value(); });
+    if (!ctx.is_2d_fabric || !any_has_downstream_size) {
         return std::nullopt;
     }
     RouterArgs& args = ctx.router_ctx.args;
     const auto facing = static_cast<eth_chan_directions>(args.read_router_arg("MY_DIRECTION"));
-    manifest::LiveDownstreams live_downstreams;
-    for (uint32_t vc = 0; vc < manifest::k_num_vcs_with_downstream_array; ++vc) {
-        const uint32_t mask = Routing2DCodec::live_downstreams(
-            facing,
-            args.read_router_arg(fmt::format("VC{}_DOWNSTREAM_EDM_SIZE", vc)),
-            args.read_router_arg("IS_INTERMESH_ROUTER") != 0,
-            args.read_router_arg("IS_INTRAMESH_ROUTER_ON_EDGE") != 0);
-        for (uint32_t index = 0; index < static_cast<uint32_t>(eth_chan_directions::COUNT); ++index) {
-            const auto direction = static_cast<eth_chan_directions>(index);
-            if ((mask & Routing2DCodec::action_bit(direction)) != 0) {
-                live_downstreams.entries[vc].push_back(direction);
-            }
+    const uint32_t mask = Routing2DCodec::live_downstreams(
+        facing,
+        args.read_router_arg(fmt::format("VC{}_DOWNSTREAM_EDM_SIZE", vc)),
+        args.read_router_arg("IS_INTERMESH_ROUTER") != 0,
+        args.read_router_arg("IS_INTRAMESH_ROUTER_ON_EDGE") != 0);
+    std::vector<eth_chan_directions> directions;
+    for (uint32_t index = 0; index < static_cast<uint32_t>(eth_chan_directions::COUNT); ++index) {
+        const auto direction = static_cast<eth_chan_directions>(index);
+        if ((mask & Routing2DCodec::action_bit(direction)) != 0) {
+            directions.push_back(direction);
         }
     }
-    return live_downstreams;
+    return directions;
+}
+
+// Each of the router's VCs: its sender and receiver channels, its downstream edges (adding each edge's FieldIndex to
+// `indices.edges`), its per-ERISC VC fields, and its 2D live downstreams. A VC past the router's has no edges.
+std::vector<manifest::RouterVc> describe_vcs(const ChannelContext& ctx, manifest::RouterFieldIndices& indices) {
+    const uint32_t num_vcs = ctx.vc_shape.num_vcs;
+    std::vector<manifest::RouterVc> vcs(num_vcs);
+    for (const FieldIndex& index : indices.senders) {
+        vcs[index.vc].senders.push_back(describe_sender_channel(ctx, index));
+    }
+    for (const FieldIndex& index : indices.receivers) {
+        vcs[index.vc].receivers.push_back(describe_receiver_channel(ctx, index));
+    }
+    for (uint32_t vc = 0; vc < num_vcs; ++vc) {
+        vcs[vc].intra_chip_downstream_edges = describe_downstream_edges(ctx, vc, indices.edges);
+        vcs[vc].fields = describe_sourced_fields<manifest::RouterVcFields>(ctx.router_ctx, indices.vcs[vc]);
+        vcs[vc].live_downstreams = describe_vc_live_downstreams(ctx, vc, vcs[vc].fields);
+    }
+    for (uint32_t vc = num_vcs; vc < builder_config::MAX_NUM_VCS; ++vc) {
+        TT_FATAL(
+            describe_downstream_edges(ctx, vc, indices.edges).empty(),
+            "Fabric manifest: the router has {} VCs, but downstream edges on VC{}",
+            num_vcs,
+            vc);
+    }
+    return vcs;
 }
 
 }  // namespace
@@ -1037,13 +1037,12 @@ manifest::Router describe_router(
         .manifest_context = manifest_context,
         .args = args,
     };
-    auto shape = describe_shape(router_ctx);
-    const auto ctx = make_channel_context(router_ctx, shape);
+    check_router_kernel_counts(router_ctx);
+    const auto ctx = make_channel_context(router_ctx);
     // Each part's FieldIndex is made once: its arguments are read at it, and the padding is the builder's feeds at any
     // other.
     manifest::RouterFieldIndices indices = list_vc_and_channel_indices(ctx);
-    auto channels = describe_channels(ctx, indices);
-    auto edges = describe_router_edges(ctx, indices.edges);
+    auto vcs = describe_vcs(ctx, indices);
     claim_unused_sender_allocations(args, indices.senders);
     manifest::claim_router_padding(args, indices);
 
@@ -1063,11 +1062,9 @@ manifest::Router describe_router(
         .key = describe_router_key(router_ctx),
         .placement = describe_router_placement(router_ctx),
         .link = describe_link(router_ctx),
-        .shape = shape,
+        .channel_trimming_overrides_applied = router.get_erisc_builder().get_channel_trimming_overrides().has_value(),
         .credit_counters = describe_credit_counters(router_ctx),
-        .channels = std::move(channels),
-        .intra_chip_downstream_edges = std::move(edges),
-        .live_downstreams = describe_live_downstreams(ctx),
+        .vcs = std::move(vcs),
         .fields = std::move(fields_by_erisc),
         .eriscs = std::move(eriscs),
         .leftover_l1 = describe_leftover_l1(router_ctx),

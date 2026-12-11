@@ -50,6 +50,11 @@ TEST(ManifestReader, WritesAndChecksFieldCategories) {
     }
     EXPECT_EQ(categorized_members, block_members);
 
+    const json& vc_categories = manifest.at("field_categories").at("vc");
+    EXPECT_EQ(vc_categories.at("first_level_ack"), "flow_control");
+    EXPECT_EQ(vc_categories.at("opens_downstream_connections"), "lifecycle");
+    EXPECT_EQ(vc_categories.at("downstream_edm_size"), "kernel_params");
+
     json recategorized = manifest;
     recategorized.at("field_categories").at("router").at("edm_status") = "diagnostics";
     expect_parse_fails_with(recategorized, "Fabric manifest: /field_categories is ");

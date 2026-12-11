@@ -80,21 +80,27 @@ TEST(ManifestPadding, ChannelArgsPastTheRouterArePadding) {
         "IS_RECEIVER_CHANNEL_1_SERVICED",
         "TO_RECEIVER_2_PKTS_SENT_ID",
         "VC1_DOWNSTREAM_SENDER_NUM_BUFFERS",
+        "OPEN_DOWNSTREAM_VC1_CONNECTIONS",
+        "VC1_DOWNSTREAM_EDM_SIZE",
     };
     std::vector<std::string> fed = {
         "SENDER_CH_0_IS_INJECTION",
         "SENDER_CH_1_IS_INJECTION",
         "RX_CH_0_NUM_TRIDS",
-        "VC0_DOWNSTREAM_SENDER_NUM_BUFFERS"};
+        "VC0_DOWNSTREAM_SENDER_NUM_BUFFERS",
+        "OPEN_DOWNSTREAM_VC0_CONNECTIONS",
+        "VC0_DOWNSTREAM_EDM_SIZE"};
     fed.insert(fed.end(), past_the_router.begin(), past_the_router.end());
     const auto inputs = make_inputs(fed);
     RouterArgs args(inputs);
 
-    // Only read sender ch 0+1 and receiver ch 0
+    // Only read sender ch 0+1, receiver ch 0, and VC0
     args.read_router_arg("SENDER_CH_0_IS_INJECTION");
     args.read_router_arg("SENDER_CH_1_IS_INJECTION");
     args.read_router_arg("RX_CH_0_NUM_TRIDS");
     args.read_router_arg("VC0_DOWNSTREAM_SENDER_NUM_BUFFERS");
+    args.read_router_arg("OPEN_DOWNSTREAM_VC0_CONNECTIONS");
+    args.read_router_arg("VC0_DOWNSTREAM_EDM_SIZE");
 
     // Claim padding for the extra sender and receiver channels
     claim_router_padding(args, make_two_sender_indices());
@@ -151,12 +157,15 @@ TEST(ManifestPadding, ClaimsNothingAtTheRoutersOwnIndices) {
     const std::vector<std::string> own = {
         "DISABLE_RX_CH0_FORWARDING",
         "DISABLE_RX_CH1_FORWARDING",
+        "VC0_DOWNSTREAM_EDM_SIZE",
+        "VC1_DOWNSTREAM_EDM_SIZE",
         "VC0_FREE_SLOTS_FROM_DOWNSTREAM_EDGE_1_STREAM_ID",
         "VC1_FREE_SLOTS_FROM_DOWNSTREAM_EDGE_2_STREAM_ID",
         "SENDER_CHANNEL_3_FREE_SLOTS_STREAM_ID",
     };
     const std::vector<std::string> padding = {
         "DISABLE_RX_CH2_FORWARDING",
+        "VC2_DOWNSTREAM_EDM_SIZE",
         "VC0_FREE_SLOTS_FROM_DOWNSTREAM_EDGE_2_STREAM_ID",
         "VC1_FREE_SLOTS_FROM_DOWNSTREAM_EDGE_1_STREAM_ID",
         "VC2_FREE_SLOTS_FROM_DOWNSTREAM_EDGE_1_STREAM_ID",

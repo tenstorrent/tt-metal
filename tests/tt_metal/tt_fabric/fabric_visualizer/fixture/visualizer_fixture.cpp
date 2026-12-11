@@ -51,9 +51,7 @@ std::optional<chan_id_t> channel_for_key(FabricNodeId node, const manifest::Rout
 }
 
 void load_fixture_manifest(
-    FabricConfig fabric_config,
-    std::filesystem::file_time_type suite_start,
-    std::optional<FixtureManifest>& manifest) {
+    FabricConfig fabric_config, std::filesystem::file_time_type suite_start, std::optional<FixtureManifest>& manifest) {
     FixtureManifest loaded;
     loaded.fabric_config = fabric_config;
     loaded.suite_start = suite_start;

@@ -20,10 +20,10 @@ constexpr std::string_view k_meshes_key = visualizer::get_member_name<&ManifestF
 constexpr std::string_view k_chips_key = visualizer::get_member_name<&Mesh::chips>();
 constexpr std::string_view k_local_key = visualizer::get_member_name<&Chip::local>();
 constexpr std::string_view k_routers_key = visualizer::get_member_name<&LocalChip::routers>();
-constexpr std::string_view k_channels_key = visualizer::get_member_name<&Router::channels>();
-constexpr std::string_view k_senders_key = visualizer::get_member_name<&RouterChannels::senders>();
-constexpr std::string_view k_receivers_key = visualizer::get_member_name<&RouterChannels::receivers>();
-constexpr std::string_view k_edges_key = visualizer::get_member_name<&Router::intra_chip_downstream_edges>();
+constexpr std::string_view k_vcs_key = visualizer::get_member_name<&Router::vcs>();
+constexpr std::string_view k_senders_key = visualizer::get_member_name<&RouterVc::senders>();
+constexpr std::string_view k_receivers_key = visualizer::get_member_name<&RouterVc::receivers>();
+constexpr std::string_view k_edges_key = visualizer::get_member_name<&RouterVc::intra_chip_downstream_edges>();
 
 // `path`'s parts, between its slashes.
 std::vector<std::string_view> split_path(std::string_view path) {
@@ -68,49 +68,58 @@ std::string sender_channel_path(const SenderChannelRef& channel) {
 SenderChannelRef parse_sender_channel_path(std::string_view path) {
     const auto parts = split_path(path);
     TT_FATAL(
-        parts.size() == 7 && parts[3] == k_channels_key && parts[4] == k_senders_key,
-        "Fabric manifest: {} is not a sender channel path, such as M0/C7/E0/channels/senders/vc0/ch1",
+        parts.size() == 7 && parts[3] == k_vcs_key && parts[5] == k_senders_key,
+        "Fabric manifest: {} is not a sender channel path, such as M0/C7/E0/vcs/vc0/senders/ch1",
         path);
     return {
         .router = parse_router_keys(parts[0], parts[1], parts[2]),
-        .vc = parse_key_number(parts[5], "vc"),
+        .vc = parse_key_number(parts[4], "vc"),
         .channel = parse_key_number(parts[6], "ch"),
     };
 }
 
+std::string format_vc_region_path(uint32_t vc) { return fmt::format("{}/{}", k_vcs_key, vc_key(vc)); }
+
+std::optional<uint32_t> find_region_path_vc(std::string_view path) {
+    const auto parts = split_path(path);
+    if (parts.size() < 2 || parts[0] != k_vcs_key) {
+        return std::nullopt;
+    }
+    return find_key_number(parts[1], "vc");
+}
+
 std::string format_channel_region_path(const RegionPathChannel& channel) {
     return fmt::format(
-        "{}/{}/{}/{}",
-        k_channels_key,
+        "{}/{}/{}",
+        format_vc_region_path(channel.vc),
         channel.is_receiver ? k_receivers_key : k_senders_key,
-        vc_key(channel.vc),
         channel_key(channel.channel));
 }
 
 std::optional<RegionPathChannel> find_region_path_channel(std::string_view path) {
     const auto parts = split_path(path);
-    if (parts.size() < 4 || parts[0] != k_channels_key || (parts[1] != k_senders_key && parts[1] != k_receivers_key)) {
+    if (parts.size() < 4 || parts[0] != k_vcs_key || (parts[2] != k_senders_key && parts[2] != k_receivers_key)) {
         return std::nullopt;
     }
-    const std::optional<uint32_t> vc = find_key_number(parts[2], "vc");
+    const std::optional<uint32_t> vc = find_key_number(parts[1], "vc");
     const std::optional<uint32_t> channel = find_key_number(parts[3], "ch");
     if (!vc.has_value() || !channel.has_value()) {
         return std::nullopt;
     }
-    return RegionPathChannel{.is_receiver = parts[1] == k_receivers_key, .vc = *vc, .channel = *channel};
+    return RegionPathChannel{.is_receiver = parts[2] == k_receivers_key, .vc = *vc, .channel = *channel};
 }
 
 std::string format_edge_region_path(const RegionPathEdge& edge) {
-    return fmt::format("{}/{}/{}", k_edges_key, vc_key(edge.vc), edge_key(edge.number));
+    return fmt::format("{}/{}/{}", format_vc_region_path(edge.vc), k_edges_key, edge_key(edge.number));
 }
 
 std::optional<RegionPathEdge> find_region_path_edge(std::string_view path) {
     const auto parts = split_path(path);
-    if (parts.size() < 3 || parts[0] != k_edges_key) {
+    if (parts.size() < 4 || parts[0] != k_vcs_key || parts[2] != k_edges_key) {
         return std::nullopt;
     }
     const std::optional<uint32_t> vc = find_key_number(parts[1], "vc");
-    const std::optional<uint32_t> number = find_key_number(parts[2], "edge");
+    const std::optional<uint32_t> number = find_key_number(parts[3], "edge");
     if (!vc.has_value() || !number.has_value()) {
         return std::nullopt;
     }

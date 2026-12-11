@@ -23,12 +23,11 @@ std::vector<FixtureCheck> every_fixture_check() { return manifest_fixture_checks
 }  // namespace
 
 // A fixture that runs every check, one test each, named by the check.
-#define VISUALIZER_FIXTURE(Name, ...)                                                                 \
-    using Name = VisualizerFixture<__VA_ARGS__>;                                                      \
-    TEST_P(Name, Checks) { GetParam().run(*manifest_); }                                              \
-    INSTANTIATE_TEST_SUITE_P(, Name, testing::ValuesIn(every_fixture_check()), [](const auto& info) { \
-        return info.param.name;                                                                       \
-    })
+#define VISUALIZER_FIXTURE(Name, ...)                    \
+    using Name = VisualizerFixture<__VA_ARGS__>;         \
+    TEST_P(Name, Checks) { GetParam().run(*manifest_); } \
+    INSTANTIATE_TEST_SUITE_P(                            \
+        , Name, testing::ValuesIn(every_fixture_check()), [](const auto& info) { return info.param.name; })
 
 VISUALIZER_FIXTURE(Visualizer1DFixture, FabricConfig::FABRIC_1D);
 VISUALIZER_FIXTURE(Visualizer2DFixture, FabricConfig::FABRIC_2D);

@@ -14,7 +14,7 @@ namespace tt::tt_fabric::manifest {
 // The FieldIndex of every part of the router that indexed arguments are fed for. describe_router makes them once,
 // reads each part's arguments at its FieldIndex, and passes them to claim_router_padding.
 struct RouterFieldIndices {
-    // One per VC the router has, with only `vc` set: the parts a router-wide per-VC argument is read for.
+    // One per VC the router has, with only `vc` set: the parts a per-VC argument (FieldsOwner::VC) is read for.
     std::vector<FieldIndex> vcs;
     std::vector<FieldIndex> senders;
     std::vector<FieldIndex> receivers;

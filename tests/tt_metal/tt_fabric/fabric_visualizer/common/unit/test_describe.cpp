@@ -103,6 +103,12 @@ struct HoldsTwins {
     second::Twin second;
 };
 
+struct Layout {
+    struct Channel {
+        uint32_t base = 0;
+    };
+};
+
 }  // namespace tt::tt_fabric::visualizer::describe_test
 
 namespace tt::tt_fabric::visualizer {
@@ -111,6 +117,11 @@ template <>
 struct Serializer<describe_test::Version> {
     using Wire = std::string;
     static Wire to_wire(const describe_test::Version& version) { return std::to_string(version.major); }
+};
+
+template <>
+struct TsName<describe_test::Layout::Channel> {
+    static constexpr std::string_view value = "LayoutChannel";
 };
 
 namespace describe_test {
@@ -230,6 +241,20 @@ TEST(EmitTs, TwoTypesWithOneNameFail) {
         error = exception.what();
     }
     EXPECT_NE(error.find("two types are both named Twin"), std::string::npos) << error;
+}
+
+TEST(EmitTs, TsNameOverridesNestedAndTemplateArgumentNames) {
+    EXPECT_EQ(
+        emit_ts<Holder<Layout::Channel>>("Root"),
+        "export interface HolderOfLayoutChannel {\n"
+        "    held: LayoutChannel;\n"
+        "}\n"
+        "\n"
+        "export interface LayoutChannel {\n"
+        "    base: number;\n"
+        "}\n"
+        "\n"
+        "export type Root = HolderOfLayoutChannel;\n");
 }
 
 TEST(EmitTs, RootThatIsntAStructIsAType) {

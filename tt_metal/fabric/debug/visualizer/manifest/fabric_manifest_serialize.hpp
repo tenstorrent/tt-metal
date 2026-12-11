@@ -17,8 +17,8 @@
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_paths.hpp"
 
-// Wire-type Serializers for manifest types that aren't plain structs/primitives: typed regions, ring buffers,
-// hex-formatted u64s, MeshId, and path-formatted references.
+// Wire-type Serializers and TsName overrides for manifest types that aren't plain structs/primitives: typed regions,
+// ring buffers, AsicID, MeshId, MeshHostRankId, path-formatted references, and nested channel slot layouts.
 namespace tt::tt_fabric::manifest::detail {
 
 // A typed field's region or register (L1At<T>, StreamReg<T>), written as its Content base. Reading rejects any type
@@ -52,6 +52,28 @@ struct Serializer<MeshId> {
     static MeshId from_wire(uint32_t value) { return MeshId{value}; }
 };
 
+template <>
+struct Serializer<MeshHostRankId> {
+    using Wire = std::optional<uint32_t>;
+
+    static Wire to_wire(MeshHostRankId host_rank) {
+        if (host_rank == MESH_HOST_RANK_UNSET) {
+            return std::nullopt;
+        }
+        return *host_rank;
+    }
+
+    static MeshHostRankId from_wire(const Wire& value) {
+        if (!value.has_value()) {
+            return MESH_HOST_RANK_UNSET;
+        }
+        if (*value == *MESH_HOST_RANK_UNSET) {
+            throw std::invalid_argument(fmt::format("is {}, which is the unset sentinel (write null instead)", *value));
+        }
+        return MeshHostRankId{*value};
+    }
+};
+
 template <typename T>
 struct Serializer<manifest::L1At<T>>
     : manifest::detail::TypedContentSerializer<manifest::L1At<T>, manifest::content::L1, T> {};
@@ -77,18 +99,23 @@ struct Serializer<manifest::RingBuffer> {
 };
 
 template <>
-struct Serializer<manifest::HexU64> {
+struct Serializer<tt::tt_metal::AsicID> {
     using Wire = std::string;
 
-    static Wire to_wire(const manifest::HexU64& number) { return manifest::make_asic_id_text(number.value); }
+    static Wire to_wire(tt::tt_metal::AsicID asic_id) { return manifest::make_asic_id_text(*asic_id); }
 
-    static manifest::HexU64 from_wire(const Wire& text) {
+    static tt::tt_metal::AsicID from_wire(const Wire& text) {
         const std::optional<uint64_t> number = manifest::parse_asic_id_text(text);
         if (!number.has_value()) {
             throw std::invalid_argument(fmt::format("is \"{}\", not 0x and 16 hex digits", text));
         }
-        return manifest::HexU64{*number};
+        return tt::tt_metal::AsicID{*number};
     }
+};
+
+template <>
+struct TsName<RouterChannelLayout::Channel> {
+    static constexpr std::string_view value = "RouterChannelSlots";
 };
 
 template <>
@@ -117,7 +144,7 @@ struct Serializer<manifest::SenderChannelRef> {
             return manifest::parse_sender_channel_path(path);
         } catch (const std::exception&) {
             throw std::invalid_argument(fmt::format(
-                "is \"{}\", which is not a sender channel path, such as M0/C7/E0/channels/senders/vc0/ch1", path));
+                "is \"{}\", which is not a sender channel path, such as M0/C7/E0/vcs/vc0/senders/ch1", path));
         }
     }
 };
