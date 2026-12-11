@@ -54,10 +54,11 @@ to full layers, so the measured ML4 periods at @100k and @252k fall below the ba
 optimistic edges of 168.5 and 194.4), still within the tolerance.
 
 Hosts: every measured number here is at TDP limit 130 W (the "14 kW" power class), on two Blackhole Galaxies. The
-GLM-5.3 anchor is from bh-glx-120-b06u02 (2026-12-09); the ML4 anchor and its probe tables are from bh-glx-120-b08u08
-(2026-12-10). The anchor moved host with the cut: a same-request ML4 cut-36 run on b08u08 read every per-stage probe
-within 0.6% of the b06u02 cut-36 run the model was first calibrated on, so the host change is not expected to move the
-calibration beyond that; GLM-5.3 was not rerun on b08u08. The model does not transfer to the 75 W ("8 kW") class
+GLM-5.3 anchor is from bh-glx-120-b06u02 (2026-12-09); the ML4 anchor and its probe tables are from bh-glx-120-b09u08
+(2026-12-11, full layers overlapped). The ML4 anchor moved host twice: a same-request serial ML4 run on b09u08 read
+every probe within 1.4% of the serial b08u08 anchor before it (2026-12-10), and a cut-36 run on b08u08 within 0.6% per
+stage of the b06u02 cut-36 run the model was first calibrated on, so the host changes are not expected to move the
+calibration beyond that; GLM-5.3 was not rerun on b08u08 or b09u08. The model does not transfer to the 75 W ("8 kW") class
 without a curve measured there.
 
 Operation models (``OpBound``: one op on one chip for one 2560-token chunk, one layer) are theoretical lower bounds
@@ -77,8 +78,8 @@ are counted in ``OpBound.sfpu``, not timed. D2D relay rates are the measured int
 (knowledge note "D2D relay time follows relay cables and page size not link count", 4 cables): bf16 tiles 52 GB/s, 8 KB
 top-k pages 84 GB/s, 704 B KV rows 21 GB/s; a boundary transfer is serial with compute on both stages (note "A
 stage-boundary D2D transfer is serial with compute on both stages"). Measured at cut 35 (``ML4_SC1_4X4_130W``), the
-inbound activation plus hand-off adds ~2.2 ms to layer 35 against the 0.60 ms modelled (at cut 36, with layer 35's KV
-record, the same ~2.2 ms against 0.95 modelled); the residual and excess carry the difference.
+inbound activation plus hand-off adds ~1.9 ms (1.8-1.9) to layer 35 against the 0.60 ms modelled (at cut 36, with
+layer 35's KV record, ~2.2 ms against 0.95 modelled, serial, b08u08); the residual and excess carry the difference.
 
 Not modelled: MTP (none for ML4 prefill); routing imbalance beyond the conservative scenario's routed-expert factor;
 the slower stage-1 tray half at short context (+0.2-0.6 ms a layer at @2k: the stage-1 layer kinds against stage 0's in
