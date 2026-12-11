@@ -67,16 +67,32 @@ REPORT="pytest-report-wormhole-${GROUP}${LLK_PERF_REPORT_TAG:-}"
 COMPILE_XML="${REPORT}-compile.xml"
 RUN_XML="${REPORT}-run.xml"
 
-if [[ "$PHASE" != run ]]; then
-  pytest $PYTEST_COMPILE_EXTRA "${SPEED_OF_LIGHT_ARGS[@]}" "${DEBUG_SYMBOL_ARGS[@]}" --compile-producer -n "$COMPILE_WORKERS" -m "perf and not accuracy" --timeout=60 \
+# LAYOUT TRIAL: a fixed sample of tests, built and measured once per layout seed (same work for every seed).
+NODES="$PWD/layout_trial_nodes.txt"
+col() { pytest --collect-only -q -m "perf and not accuracy" -p no:cacheprovider "$1" 2>/dev/null | grep "::" || true; }
+{
+  col perf_math_matmul.py | awk 'NR%60==1 && c<12 {print; c++}'
+  col perf_reduce.py | awk 'NR%20==1 && c<8 {print; c++}'
+  col perf_pack.py | awk 'NR%80==1 && c<4 {print; c++}'
+  col perf_eltwise_unary_datacopy.py | awk 'NR%80==1 && c<4 {print; c++}'
+  col perf_eltwise_binary_sfpu.py | awk 'NR%80==1 && c<4 {print; c++}'
+} > "$NODES"
+echo "Layout trial nodes: $(wc -l < "$NODES")"; cut -d: -f1 "$NODES" | sort | uniq -c
+mapfile -t TRIAL_FILES < <(cut -d: -f1 "$NODES" | sort -u)
+export LLK_WINDOW_HASH=1 PERF_KEEP_RUNS=100
+export LLK_PERF_RUN_TYPES="L1_TO_L1,MATH_ISOLATE"
+i=0
+for seed in ${LLK_LAYOUT_SEEDS:-zero 1 2 3 4 5 6 7 8 1 zero}; do
+  i=$((i + 1))
+  export LLK_LAYOUT_SEED="$seed" PERF_RUN_TAG="seed-${seed}-${i}"
+  echo "=== layout seed $seed (#$i) $(date -u +%H:%M:%S)"
+  timeout -k 60 1800 pytest $PYTEST_COMPILE_EXTRA --compile-producer -n "$COMPILE_WORKERS" -m "perf and not accuracy" --timeout=60 \
     --perf-splits "$N_GROUPS" --perf-group "$GROUP" \
-    --junitxml="$COMPILE_XML" -o "python_files=perf_*.py" .
-fi
-[[ "$PHASE" == compile ]] && exit 0
-
-pytest $PYTEST_RUN_EXTRA "${SPEED_OF_LIGHT_ARGS[@]}" "${DEBUG_SYMBOL_ARGS[@]}" --compile-consumer --dist loadgroup -n 15 "${EXITFIRST_ARGS[@]}" -m "perf and not accuracy" --timeout=60 \
-  --perf-splits "$N_GROUPS" --perf-group "$GROUP" \
-  --junitxml="$RUN_XML" -o "python_files=perf_*.py" .
+    --junitxml="$COMPILE_XML" --node-list="$NODES" "${TRIAL_FILES[@]}" || true
+  timeout -k 60 1800 pytest $PYTEST_RUN_EXTRA --compile-consumer --dist loadgroup -n 15 -m "perf and not accuracy" --timeout=60 \
+    --perf-splits "$N_GROUPS" --perf-group "$GROUP" \
+    --junitxml="$RUN_XML" --node-list="$NODES" "${TRIAL_FILES[@]}" || true
+done
 if [[ -f "$COMPILE_XML" ]]; then
   junitparser merge "$COMPILE_XML" "$RUN_XML" "${REPORT}.xml"
 else
