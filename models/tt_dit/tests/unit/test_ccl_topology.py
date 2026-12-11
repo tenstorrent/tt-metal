@@ -97,6 +97,14 @@ def test_get_topology_matches_the_ops(mesh_device: ttnn.MeshDevice, submesh_shap
         assert_quality(expected[..., 32 * k : 32 * (k + 1)], ttnn.to_torch(chip).float(), pcc=0.999)
 
 
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
+@pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
+def test_default_topology_is_the_fabric_one(mesh_device: ttnn.MeshDevice) -> None:
+    """With no topology the manager takes the fabric's: FABRIC_1D runs Linear, even on the ring-wired 8-chip axis."""
+    manager = CCLManager(mesh_device)
+    assert [manager.get_topology(axis) for axis in (0, 1)] == [Linear, Linear]
+
+
 @pytest.mark.parametrize("mesh_device", [(1, 1), (1, 8)], indirect=True)
 def test_manager_without_fabric(mesh_device: ttnn.MeshDevice) -> None:
     """With fabric off the init probe still answers, from the static mesh graph, as the ops would."""
