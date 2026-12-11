@@ -6143,6 +6143,48 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     the model moves our clock 0.5 % fp32 -> bf16 where the device moved 0.86-0.96 -> 0.93) and add the bf16-Dst
     subblocks up to the 8-tile half-sync (1 x 5 .. 1 x 8, 2 x 4) to grid_subs with pair-cycle entries; 1 x 6 measured
     no faster than 1 x 3 here (both on the step), so it is not urgent for this cell.
+- **Round 17 (DBK): the deep-block penalty of the 1D il program is ILNOC1's block order, not a DRAM term.**
+  - **Data.** 273615 (QB2 p03t06 d0, zones only, AMM_CKC=1; per-request I1_ISS / I1_LAND in block 1 of RISCV_0's il
+    read): il_q27 m128 2 / 16 60.66 us (priced 55.59), 2 / 4 67.47 (73.76). 273119 (Galaxy a09u20 d1, clk 1.346 GHz):
+    il_head 18 / ibw 4 / 8 / 16 with ILNOC1 812.3 / 909.2 / 968.4 us, without 852.7 / 862.5 / 880.5, tt 876.7; priced
+    702.0 / 696.4 / 695.2 (with), 811.5 / 805.9 / 804.7 (without). With ILNOC1 the depth costs 19 %, without it 3 %.
+  - **Mechanism (C8).** Round 12's in0r_il.cpp runs per block: in0 slot, credit, wait for RISCV_0's address, cross reads,
+    wait for the in0 data, push, read barrier, count. Two serial edges follow. (a) RISCV_0 pushes in1 block k only after
+    the count, which follows block k's in0 data, and issues block k + 1 after the push: in1 issue(k + 1) >= in0
+    delivery(k). Measured 0.14-0.5 us after in0 multicast(k) ends on every block at both depths. (b) The credit for block
+    k + 1 follows the barrier of this core's cross reads of block k; the multicast of k + 1 waits for every receiver's
+    credit, so for the slowest core's cross reads. The readers' service is unfair under deep queues (block 1, q16:
+    per-request latency p10 1,460 / p90 8,400 cycles by request 19-27; I1_BAR max - median up to 8.6 us vs ~0.4 us at
+    ibw 4), so (b) turns one core's lag into a stall of the whole row: the q16 sender's I0_RECV is 0.03 us on most blocks,
+    3.2 / 3.2 / 1.0 us on blocks 4 / 7 / 9 (7.4 us of 60.7). The other candidates of the table: C1 (CB slots) closed;
+    C2 (the in0 chain) is the binding period at ibw 4 (1.594 us per block = in0 page issue 0.67 + multicast 0.76 + 0.15)
+    and is priced per block within ~5 %; C3 / C5 (unfair service) set the lag but not the aggregate rate (pooled landing
+    330 B / cycle in a q16 block); C6 (GDDR page policy) open; C7 (open): the clock solve gives q27 m128 1210 / 1295 MHz
+    (ibw 16 / 4) where kernel cycles over the sustained time suggest >= 1350 (no clock stamp in 273615; the dbk jobs
+    carry one).
+  - **Change (kernel).** in0r_il.cpp `AMM_IL_ORDER` (the factory's `il_order(nslot0)`): 1 (default with >= 2 in0
+    slots): cross reads, in0 data and push, then the next block's slot and credit, then the read barrier and the
+    count; the credit no longer waits for the cross reads (edge (b) off the credit path). No deadlock: the slot of block
+    k + 1 frees when compute pops block k + 1 - nslot0 <= k - 1, which needs in1 block k - 1 only, pushed once the count
+    reached k in iteration k - 1; with one in0 slot (it would need block k, whose in1 push waits for this count) the
+    order stays 0. Kernel rules: this RISC alone uses NoC1 on the core (RISCV_0 NoC0) and a receiver opens no linked
+    multicast, so no read sits inside one; the credit for k + 1 still follows the data of k (the sender resets its
+    semaphore before it multicasts k). 2 (debug hook 1D_ILPOLL=1, an A / B arm only): one polling loop posts the count
+    when the cross reads land and the credit when the in0 data has landed and the slot is free, so edge (a) goes too.
+    1D_ILCRED=0: order 0 (round 12), A / B only.
+  - **Price.** Edge (a) is deterministic under orders 0 / 1 and is priced in IL0's closed form (debug hook 1D_ILA=0:
+    without): with T1 = one reader block (IL_ISS0 + IL_ISS ibw ncmax + IL_RT, ILCF2's per-block chain term), in1 block
+    j is delivered at S1(j) = S0(j - 1) + T1 (block 0 at T1), a slot loop of nslot0 + 1 blocks per (T1 + t_blk + cred
+    + mc + fl0) (in0 delivery(k), in1 k + 1, its compute, the in0 slot of k + 1 + nslot0, that block's credits,
+    multicast and flag), and the in0 chain's re-entry through a slot ends one T1 after in0 block nb - 2. Only where a
+    reader reads a cross bank on NoC1 (IlLoad::xr) and the order is not 2. The straggler lag of (b) is not priced: order
+    1 takes it off the critical path. Offline: 0 of 332 picks or prices change (T1 is below the in0 chain's period on
+    every release cell: q27 m128 2 / 16 T1 1.5 us vs 4.7 us; il_head's read bound 676 us vs its in0 chain 83 us).
+  - **Device check.** One job per platform, il0 (b37a6b5d4c8) vs dbk, AMM_CKC=1, ABBA, one process per arm, a clock
+    stamp (wall-clock delta) on every arm. Galaxy: il_head 18 / 4 / 8 / 16 with ILNOC1, the new planner's pick, tt.
+    QB2: q27 m128 2 / 4 and 2 / 16 with zones, il0's in-place il release cells; w32 ibw 8 / 16 and notra ibw 8 / 16
+    with per-request stamps in the 2D strips read. Landing rule: il_head on the Galaxy <= tt, and no il release cell
+    slower than il0 beyond noise on either platform.
 
 - **Proposed (not landed, see the measured picks below).** A 1D program's TDP activity counts its compute cycles at the power per cycle of its FPU duty, as 2D's
   `kernel_busy` does: busy = n x per_core x duty_k(d), per_core = Mt pcn Kt x pair cycles + nb x (c_blk + C_NOCW) +

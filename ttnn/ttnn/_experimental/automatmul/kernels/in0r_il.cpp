@@ -11,6 +11,19 @@
 // Per block: the in0 slot and the credit (as the receiver), then this block's cross-door tiles into the in1 block whose
 // address RISCV_0 posts (sem AMM_IL_SEM + 1) with its count (sem AMM_IL_SEM), then the in0 data, then the read barrier
 // and this RISC's count (sem AMM_IL_SEM + 2), which RISCV_0 waits for before it pushes the in1 block.
+// DBK (DESIGN.md 2.33 round 17), AMM_IL_ORDER (the factory sets it; 0 needs no in0 slot beyond the current block):
+// 0: the order above (round 12). The credit for block k + 1 then waits for this core's cross reads of block k, and the
+//    sender's multicast of k + 1, which waits for every receiver's credit, waits for the slowest core's cross reads.
+// 1 (default with >= 2 in0 slots): per block the cross reads, the in0 data and its push, then the next block's slot and
+//    credit, then the read barrier and this RISC's count. The credit no longer waits for the cross reads. No deadlock:
+//    the slot of block k + 1 frees when compute pops block k + 1 - nslot0 <= k - 1, which needs in1 block k - 1 only
+//    (pushed once this RISC's count reached k, in iteration k - 1).
+// 2 (debug hook 1D_ILPOLL=1, A / B only): the same, but the count is posted as soon as the cross reads land and the
+//    credit as soon as the in0 data has landed and the slot is free, whichever comes first (one polling loop), so
+//    RISCV_0's push of block k (and its issue of k + 1) no longer waits for the in0 data of block k either.
+#ifndef AMM_IL_ORDER
+#define AMM_IL_ORDER 0
+#endif
 // With AMM_OUT_R1 the output writes (amm_out_r1.h) follow the loop as in0r_wr.cpp's: every read of this RISC has
 // landed (barrier per block) before the first write.
 // Compile-time args: tt_mm2d_in0_receiver's 8, then the in1 accessor's, then in1 row stride (tiles), block height,
@@ -62,27 +75,32 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* il_done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(AMM_IL_SEM + 2));
 
     uint32_t blk_tile0 = tile0;
-    for (uint32_t block = 0; block < num_blocks_inner_dim; ++block) {
-        // in0, as the receiver: the slot, then the credit to the sender
-        dfb_in0.reserve_back(in0_block_num_tiles);
+    auto issue_cross = [&](uint32_t block) {
+        // this block's cross-door tiles, once RISCV_0 has reserved the block and posted its address
+        while (*il_go < block + 1) {
+            invalidate_l1_cache();
+        }
+        const uint32_t l1_base = *il_baddr;
+        uint32_t row = blk_tile0;
+        for (uint32_t h = 0; h < in1_block_h; ++h) {
+            // the first column of this row whose tile sits in xbank, then every nbanks-th
+            const uint32_t w0 = (xbank + nbanks - row % nbanks) % nbanks;
+            for (uint32_t w = w0; w < active_w; w += nbanks) {
+                noc_async_read(s1.get_noc_addr(row + w), l1_base + (h * in1_block_w + w) * in1_aligned, in1_tile_bytes);
+            }
+            row += in1_stride_h;
+        }
+    };
+    auto credit = [&]() {  // in0, as the receiver: the slot (reserved), then the credit to the sender
         receiver_sem.set(INVALID);
         sender_sem.up(noc, in0_mcast_sender_noc_x, in0_mcast_sender_noc_y, 1);
+    };
+#if AMM_IL_ORDER == 0
+    for (uint32_t block = 0; block < num_blocks_inner_dim; ++block) {
+        dfb_in0.reserve_back(in0_block_num_tiles);
+        credit();
         if (xbank < nbanks) {
-            // this block's cross-door tiles, once RISCV_0 has reserved the block and posted its address
-            while (*il_go < block + 1) {
-                invalidate_l1_cache();
-            }
-            const uint32_t l1_base = *il_baddr;
-            uint32_t row = blk_tile0;
-            for (uint32_t h = 0; h < in1_block_h; ++h) {
-                // the first column of this row whose tile sits in xbank, then every nbanks-th
-                const uint32_t w0 = (xbank + nbanks - row % nbanks) % nbanks;
-                for (uint32_t w = w0; w < active_w; w += nbanks) {
-                    noc_async_read(s1.get_noc_addr(row + w), l1_base + (h * in1_block_w + w) * in1_aligned,
-                                   in1_tile_bytes);
-                }
-                row += in1_stride_h;
-            }
+            issue_cross(block);
         }
         receiver_sem.wait(VALID);
         dfb_in0.push_back(in0_block_num_tiles);
@@ -92,6 +110,49 @@ void kernel_main() {
         }
         blk_tile0 += in1_next_block;
     }
+#else
+    dfb_in0.reserve_back(in0_block_num_tiles);
+    credit();
+    for (uint32_t block = 0; block < num_blocks_inner_dim; ++block) {
+        const bool next = block + 1 < num_blocks_inner_dim;
+        if (xbank < nbanks) {
+            issue_cross(block);
+        }
+#if AMM_IL_ORDER == 1
+        receiver_sem.wait(VALID);
+        dfb_in0.push_back(in0_block_num_tiles);
+        if (next) {
+            dfb_in0.reserve_back(in0_block_num_tiles);
+            credit();
+        }
+        if (xbank < nbanks) {
+            noc_async_read_barrier();
+            *il_done = block + 1;
+        }
+#else
+        volatile tt_l1_ptr uint32_t* rsem =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(get_compile_time_arg_val(5)));
+        bool x_done = xbank >= nbanks, got = false, cred = !next;
+        while (!(x_done && got && cred)) {
+            invalidate_l1_cache();
+            if (!x_done && ncrisc_noc_reads_flushed(noc_index)) {
+                *il_done = block + 1;
+                x_done = true;
+            }
+            if (!got && *rsem == VALID) {
+                dfb_in0.push_back(in0_block_num_tiles);
+                got = true;
+            }
+            if (got && !cred && dfb_in0.pages_reservable_at_back(in0_block_num_tiles)) {
+                dfb_in0.reserve_back(in0_block_num_tiles);
+                credit();
+                cred = true;
+            }
+        }
+#endif
+        blk_tile0 += in1_next_block;
+    }
+#endif
     noc.async_atomic_barrier();
 #ifdef AMM_OUT_R1
     amm_out_r1(2);

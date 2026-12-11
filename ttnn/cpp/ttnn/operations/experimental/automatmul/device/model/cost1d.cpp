@@ -1116,6 +1116,19 @@ bool il0_enabled() { return debug::get_or("1D_IL0", "") != "0"; }
 // ILNOC1 (round 12; default on since INT4): the program reads the shared-row door pair's cross banks on NoC1
 // (mode1d_program.cpp, the same hook; 1D_ILNOC1=0: off in the price and the program alike)
 bool il_noc1_enabled() { return debug::get_or("1D_ILNOC1", "1") != "0"; }
+// DBK (DESIGN.md 2.33 round 17): in0r_il.cpp's block order (mode1d_program's il_order: the same choice). 0: round 12's
+// (the next credit after the cross reads' barrier), 1: the next credit before it (default; needs a second in0 slot),
+// 2: one polling loop (debug hook 1D_ILPOLL=1)
+int il_order(int64_t nslot0) {
+    if (nslot0 < 2 || debug::get_or("1D_ILCRED", "1") == "0") {
+        return 0;
+    }
+    return debug::get_or("1D_ILPOLL", "") == "1" ? 2 : 1;
+}
+// DBK: with orders 0 / 1 RISCV_0 pushes in1 block k (and then issues block k + 1) only after the NoC1 RISC's count,
+// which follows block k's in0 data: in1 block k + 1 is delivered >= in0 block k's delivery + one reader block (issue +
+// round trip). Priced in IL0's chains (debug hook 1D_ILA=0: not priced, A / B only)
+bool il_a_enabled() { return debug::get_or("1D_ILA", "") != "0"; }
 // the NoC1 endpoint of each channel (blackhole_140_arch.yaml dram_views, worker_endpoint[1], the views EP_NOC0 follows)
 constexpr std::array<XY, 8> EP_NOC1_IL{{{0, 1}, {0, 10}, {0, 4}, {0, 7}, {9, 1}, {9, 10}, {9, 4}, {9, 7}}};
 
@@ -1127,6 +1140,7 @@ struct IlLoad {
     std::array<double, 8> bank{};
     double link = 0.0;
     int64_t ncmax = 0;
+    bool xr = false;  // some reader reads a cross-door bank on NoC1 (in0r_il.cpp runs)
 };
 
 const IlLoad& il_load(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int64_t Kt, bool noc1) {
@@ -1169,6 +1183,7 @@ const IlLoad& il_load(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, int
             L.bank[size_t(b)] += c;
             const bool n1 = pr && int64_t(i) != R.snd &&
                             ((b == pr->second && x0 < 9) || (b == pr->first && x0 > 9));
+            L.xr = L.xr || n1;
             if (!n1) {
                 int x = noc::EP_NOC0[size_t(b)].first, y = noc::EP_NOC0[size_t(b)].second;
                 while (x != x0) {
@@ -1936,6 +1951,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     // NTP (DESIGN.md 2.30): the in-place interleaved weight's read by row groups and the request-merge rule
     const bool ilq = il_applies(cfg);
     std::optional<IlOut> ilo;
+    double il_T1 = -1.0;  // DBK (a): one reader block (us) when in1 block k + 1 follows in0 block k's delivery; < 0: no
     if (ilq && t_ilr) {  // IBW round 11: T from the last block's compute end (the last landing at 0: a lower bound)
         IlReqCtx* q = t_ilr;
         q->T_of = [&, q](double C_last) {
@@ -1955,6 +1971,9 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         const double nbmax = *std::max_element(ld.bank.begin(), ld.bank.end());
         const double Rb = std::max({ld.link * FLc, nbmax * door_cyc, nbmax * (door_lat + FLc) / double(noc::DOOR_RD)});
         const double chain = double(nb) * (IL_ISS0 + IL_ISS * double(ibw * ld.ncmax) + IL_RT);
+        if (ld.xr && il_order(nslot0) != 2 && il_a_enabled()) {
+            il_T1 = (IL_ISS0 + IL_ISS * double(ibw * ld.ncmax) + IL_RT) / fk;
+        }
         const double read_end = std::max(IL_ISS0 + IL_ISS + IL_RT + Rb, chain);
         IlOut o;
         o.C_last = std::max(read_end + (t_blk + reload) * fk, double(nb) * t_blk * fk + reload * fk) / fk;
@@ -2039,6 +2058,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     double C_last_c = 0.0;
     if (closed || il_in0) {
         const bool pf = nslot0 > 2 && nb > 1, ra = !ilq && nslot1 > 2 && nb > 1;
+        const bool ila = il_in0 && il_T1 >= 0.0;  // DBK (a)
         const double W1 = ilq ? 0.0 : std::max({L1 + rd1c, rd1ch, iss1});  // a core's strip block, back to back
         const double Wwin = ilq ? 0.0 : std::max(L1 + rd1c, rd1ch);        // the block's strip window on the doors
         const double ns0 = double(nslot0), ns1 = double(nslot1);
@@ -2093,6 +2113,11 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
                 slots.emplace_back((t_blk + iss1) / (ns1 - 1.0), ns1 - 1.0);
             } else {
                 slots.emplace_back((t_blk + W1) / ns1, ns1);
+            }
+            if (ila) {
+                // DBK (a): in0 block k delivered, in1 block k + 1 one reader block later, its compute, the in0 slot of
+                // block k + 1 + nslot0 freed, that block's credits, multicast and flag: nslot0 + 1 blocks per cycle
+                slots.emplace_back((il_T1 + t_blk + cred + mz + fl0) / (ns0 + 1.0), ns0 + 1.0);
             }
             double L = std::max({cl[0], cl[1], cl[2]});
             for (const auto& [mu, n_] : slots) {
@@ -2160,6 +2185,9 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         }
         const double r1_0 = W1;
         B0_ = (ra ? r1_0 + iss1 : r1_0);
+        if (ila) {
+            B0_ = std::max(B0_, il_T1);  // DBK (a): block 0's in1 from t = 0
+        }
         const double fill = std::max(A0, B0_);
         if (nb == 1) {
             C_last_c = fill + t_blk + reload;
@@ -2195,10 +2223,13 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
                 jstar = std::min(jstar, cross(r1_0 - W1 - A0 + ns1 * cl[1] - t_blk, W1 - cl[1]));
                 jstar = std::min(jstar, cross(r1_0 - W1 - fill + (ns1 - 1.0) * t_blk, W1 - t_blk));
             }
+            auto S0 = [&](int64_t j) { return j < nb - 1 ? A0 + double(j) * cl[1] : A0 + (nbd - 2.0) * cl[1] + last1; };
             auto S1 = [&](int64_t j) {
+                if (ila) {  // DBK (a): block 0 from t = 0, block j one reader block after in0 block j - 1
+                    return j == 0 ? il_T1 : S0(j - 1) + il_T1;
+                }
                 return r1_0 + double(j) * W1 + (j >= 1 && j < jstar ? steal : 0.0) + (ra && j < nb - 1 ? iss1 : 0.0);
             };
-            auto S0 = [&](int64_t j) { return j < nb - 1 ? A0 + double(j) * cl[1] : A0 + (nbd - 2.0) * cl[1] + last1; };
             // from compute's end of block j to the last block's end: d = nb - 1 - j steps, each compute (t_blk) or a
             // slot loop's cycle (s blocks in s mu)
             auto P = [&](int64_t d) {
@@ -2228,6 +2259,9 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
                     const int64_t i = j + int64_t(nslot0);
                     v = std::max(v, in0_to_end((own ? cs : ce) + L0 + R0 + mz + fl0, i));
                     v = std::max(v, in0_to_end(ce + cred + mz + fl0, i));
+                    if (ila && i <= nb - 2) {  // DBK (a): the last in1 block one reader block after in0 block nb - 2
+                        v = std::max(v, ce + cred + mz + fl0 + double(nb - 2 - i) * cl[1] + il_T1);
+                    }
                 }
                 // the strip read after its slot (its read; with read-ahead the next block's issue)
                 if (j + ns1i <= nb - 1) {

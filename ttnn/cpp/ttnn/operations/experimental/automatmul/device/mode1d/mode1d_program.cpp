@@ -25,6 +25,13 @@ using namespace tt::tt_metal;
 namespace {
 
 uint32_t cdiv(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
+// DBK (round 17): in0r_il.cpp's AMM_IL_ORDER (cost1d's il_order prices the same choice)
+uint32_t il_order(uint32_t nslot0) {
+    if (nslot0 < 2 || debug::get_or("1D_ILCRED", "1") == "0") {
+        return 0;
+    }
+    return debug::get_or("1D_ILPOLL", "") == "1" ? 2 : 1;
+}
 
 constexpr uint32_t SEM_IN0_S = 0, SEM_IN0_R = 1, SEM_IN1_S = 2, SEM_IN1_R = 3;
 constexpr std::array<int, 14> PHYS_TENSIX_COLS{1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16};
@@ -555,6 +562,9 @@ Mode1DProgram build_1d_program(
             k.compile_time_args.insert(k.compile_time_args.end(), {NF, ibw, pcn, ibw * NF, hw::NUM_BANKS});
             k.defines.emplace_back("AMM_IL_SEM", std::to_string(IL_SEM));
             k.defines.emplace_back("AMM_IL_ARG", std::to_string(il_arg_r));
+            // DBK (DESIGN.md 2.33 round 17): the next block's in0 credit before the cross reads' barrier (1, needs a
+            // second in0 slot); debug hooks 1D_ILCRED=0: the round 12 order (0), 1D_ILPOLL=1: one polling loop (2)
+            k.defines.emplace_back("AMM_IL_ORDER", std::to_string(il_order(nslot0)));
             if (wr_r1) {
                 k.defines.emplace_back("AMM_OUT_R1", "1");
             }
