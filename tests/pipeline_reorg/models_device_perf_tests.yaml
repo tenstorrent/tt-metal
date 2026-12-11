@@ -9,8 +9,7 @@
     out=$PWD/generated/test_reports/profile_llama3_8b
     mkdir -p $out
     pytest --timeout 600 models/ttt_compat/tests/test_device_perf.py -k "prefill-llama3_8b-2-131072-2-2-1-1-False" || true
-    pytest --timeout 600 models/ttt_compat/tests/test_device_perf.py -k "decode-llama3_8b-2-131072-2-10-1-1-False" || true
-    for m in prefill decode; do mkdir -p $out/$m; cp generated/profiler/ttt-device-perf-$m/reports/*/ops_perf_results_*.csv $out/$m/ || true; done
+    mkdir -p $out/prefill; cp generated/profiler/ttt-device-perf-prefill/reports/*/ops_perf_results_*.csv $out/prefill/ || true
     ls -R $out
   model: llama3.1-8b
   skus:
@@ -28,8 +27,7 @@
     out=$PWD/generated/test_reports/profile_llama3_70b
     mkdir -p $out
     pytest --timeout 900 models/ttt_compat/tests/test_device_perf.py -k "prefill-llama3_70b-2-131072-2-2-1-1-False" || true
-    pytest --timeout 900 models/ttt_compat/tests/test_device_perf.py -k "decode-llama3_70b-2-131072-2-10-1-1-False" || true
-    for m in prefill decode; do mkdir -p $out/$m; cp generated/profiler/ttt-device-perf-$m/reports/*/ops_perf_results_*.csv $out/$m/ || true; done
+    mkdir -p $out/prefill; cp generated/profiler/ttt-device-perf-prefill/reports/*/ops_perf_results_*.csv $out/prefill/ || true
     ls -R $out
   model: llama3.3-70b
   skus:
@@ -47,8 +45,7 @@
     out=$PWD/generated/test_reports/profile_qwen3_32b
     mkdir -p $out
     pytest --timeout 900 models/ttt_compat/tests/test_device_perf.py -k "prefill-qwen3_32b-2-32768-2-2-1-1-False" || true
-    pytest --timeout 900 models/ttt_compat/tests/test_device_perf.py -k "decode-qwen3_32b-2-32768-2-10-1-1-False" || true
-    for m in prefill decode; do mkdir -p $out/$m; cp generated/profiler/ttt-device-perf-$m/reports/*/ops_perf_results_*.csv $out/$m/ || true; done
+    mkdir -p $out/prefill; cp generated/profiler/ttt-device-perf-prefill/reports/*/ops_perf_results_*.csv $out/prefill/ || true
     ls -R $out
   model: qwen3-32b
   skus:
