@@ -634,6 +634,11 @@ experimental.rgb_to_yuv = rgb_to_yuv
 experimental.yuv_bt601_coefficients = yuv_bt601_coefficients
 experimental.yuv_bt709_coefficients = yuv_bt709_coefficients
 
+# Tensor prefetcher: how a queue_tensor_prefetcher_request selector picks a grouped weight's groups
+from ttnn._ttnn.operations.experimental import TensorPrefetcherSelectorMode
+
+experimental.TensorPrefetcherSelectorMode = TensorPrefetcherSelectorMode
+
 # Sparse KV dispatch: which of a requester's needed rows a dispatch sends
 from ttnn._ttnn.operations.experimental import SparseKvDispatchPart
 
@@ -677,9 +682,15 @@ from ttnn.operations.transformer import (
     ChunkGdnPhasedProgramConfig,
     ChunkGdnFusedProgramConfig,
     ChunkGdnWyInverse,
+    FusedRecurrentGdnProgramConfig,
+    FusedRecurrentGdnGeometry,
+    fused_recurrent_gated_delta_rule_geometry,
 )
 
 transformer.SparseKVFormat = SparseKVFormat
+transformer.FusedRecurrentGdnProgramConfig = FusedRecurrentGdnProgramConfig
+transformer.FusedRecurrentGdnGeometry = FusedRecurrentGdnGeometry
+transformer.fused_recurrent_gated_delta_rule_geometry = fused_recurrent_gated_delta_rule_geometry
 
 QkvCausalConv1dSiluProgramConfig = ttnn._ttnn.operations.experimental.kda.QkvCausalConv1dSiluProgramConfig
 

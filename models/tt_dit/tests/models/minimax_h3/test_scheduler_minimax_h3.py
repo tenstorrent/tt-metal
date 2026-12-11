@@ -13,8 +13,10 @@ import pytest
 import torch
 
 from ....pipelines.minimax_h3.packing import MINIMAX_H3_KEYFRAME_NOISE_AUG
-from ....pipelines.minimax_h3.pipeline_minimax_h3_fast import MiniMaxH3FastPipeline
+from ....pipelines.minimax_h3.pipeline_minimax_h3_fast import FASTH3_VSA_SPARSITY, MiniMaxH3FastPipeline
+from ....pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3HyperFlowPipeline, MiniMaxH3TurboPipeline
 from ....pipelines.minimax_h3.scheduler import MiniMaxH3Scheduler
+from ....pipelines.minimax_h3.weights_minimax_h3 import VSA_SPARSITY_ENV, resolve_vsa_config
 
 # shift -> (num sigmas, model evaluations, sha256[:16] of sigmas) at 50 grid points
 GOLDEN = {
@@ -139,3 +141,62 @@ def test_fasth3_grid_is_the_shifted_dmd_ladder():
     expected_audio = torch.tensor([2.997 / 2.998, 2.247 / 2.498, 0.75, 0.5, 0.0])
     torch.testing.assert_close(audio.sigmas, expected_audio, rtol=0, atol=1e-6)
     assert audio.num_inference_steps == 4
+
+
+@pytest.mark.parametrize("keyframe", ["image", "last_image"])
+def test_fasth3_refuses_a_keyframe(keyframe, expect_error):
+    """The student was distilled for text-to-video+audio only."""
+    stub = SimpleNamespace(_warming=False)
+    with expect_error(ValueError, "text-to-video\\+audio only"):
+        MiniMaxH3FastPipeline.__call__(stub, "prompt", **{keyframe: object()})
+
+
+def test_hyperflow_refuses_an_adapter_without_its_header(expect_error):
+    """Checked before the weights load, so a plain Turbo file fails at once rather than after warmup."""
+    stub = SimpleNamespace(hyperflow=None, lora_path="turbo.safetensors")
+    with expect_error(ValueError, "turbo.safetensors is not a HyperFlow adapter"):
+        MiniMaxH3HyperFlowPipeline._check_adapter(stub)
+
+
+def test_fasth3_refuses_a_hyperflow_adapter(expect_error):
+    stub = SimpleNamespace(hyperflow=object(), lora_path="hyperflow.safetensors")
+    with expect_error(ValueError, "hyperflow.safetensors is a HyperFlow adapter"):
+        MiniMaxH3FastPipeline._check_adapter(stub)
+
+
+@pytest.mark.parametrize("hyperflow", [None, object()], ids=["turbo", "hyperflow"])
+def test_turbo_takes_either_adapter(hyperflow):
+    MiniMaxH3TurboPipeline._check_adapter(SimpleNamespace(hyperflow=hyperflow, lora_path="adapter.safetensors"))
+
+
+@pytest.mark.parametrize(
+    ("pipeline", "task", "shifts"),
+    [
+        (MiniMaxH3TurboPipeline, "t2va", (6.0, 3.0)),
+        (MiniMaxH3TurboPipeline, "ref2va", (12.0, 3.0)),
+        (MiniMaxH3HyperFlowPipeline, "t2va", (12.0, 3.0)),
+        (MiniMaxH3HyperFlowPipeline, "ref2va", (12.0, 3.0)),
+        (MiniMaxH3FastPipeline, "t2va", (12.0, 3.0)),
+    ],
+)
+def test_adapter_default_shifts(pipeline, task, shifts):
+    """The published lightx2v 768p adapters run at video shift 6 for t2va/fl2va; the others at the checkpoint's."""
+    assert pipeline._default_shifts(task) == shifts
+
+
+@pytest.mark.parametrize(("env", "sparsity"), [(None, 0.85), ("0.5", 0.5), ("0", None)])
+def test_vsa_config_takes_the_trained_sparsity_unless_overridden(monkeypatch, env, sparsity):
+    if env is None:
+        monkeypatch.delenv(VSA_SPARSITY_ENV, raising=False)
+    else:
+        monkeypatch.setenv(VSA_SPARSITY_ENV, env)
+    vsa_config = resolve_vsa_config(0.85)
+    assert (vsa_config and vsa_config.sparsity) == sparsity
+
+
+def test_fasth3_defaults_to_its_trained_sparsity(monkeypatch):
+    monkeypatch.delenv(VSA_SPARSITY_ENV, raising=False)
+    received = {}
+    monkeypatch.setattr(MiniMaxH3TurboPipeline, "__init__", lambda self, **kwargs: received.update(kwargs))
+    MiniMaxH3FastPipeline(lora_path="fasth3.safetensors")
+    assert received["vsa_config"].sparsity == FASTH3_VSA_SPARSITY

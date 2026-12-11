@@ -1290,12 +1290,8 @@ void generate_all_descriptors(const JitBuildEnv& env, const JitBuildOptions& opt
     auto fmts = compute_data_formats(options, env.get_arch(), max_dfbs);
 
     out << "#pragma once\n\n"
-           "#if defined(UCK_CHLKC_MATH)\n"
-           "#include \"llk_defs.h\"\n";
-    emit_math_scalar_descriptors(out, desc);
-    out << "#endif\n\n";
-
-    out << "#if defined(UCK_CHLKC_PACK)\n"
+           "#if defined(UCK_CHLKC_MATH) || defined(UCK_CHLKC_PACK) || defined(UCK_CHLKC_UNPACK) || "
+           "defined(UCK_CHLKC_ISOLATE_SFPU)\n"
            "#include \"llk_defs.h\"\n";
     emit_math_scalar_descriptors(out, desc);
     out << "#endif\n\n";

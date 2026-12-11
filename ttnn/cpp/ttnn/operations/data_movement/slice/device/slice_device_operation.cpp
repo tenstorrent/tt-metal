@@ -17,7 +17,7 @@
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 
 using namespace tt::tt_metal;
 
@@ -208,6 +208,7 @@ void SliceDeviceOperation::validate_on_program_cache_miss(
     if (tensor_args.input.layout() == Layout::ROW_MAJOR && output_spec.logical_shape().volume() != 0) {
         const bool rank1_unstrided = tensor_args.input.padded_shape().rank() == 1 && !has_step;
         const uint32_t element_size = tensor_args.input.element_size();
+        const auto props = tt::tt_metal::experimental::get_device_properties(*tensor_args.input.device());
         const auto check_rank1_nd_shard_aligned = [&](const tt::tt_metal::MemoryConfig& mc,
                                                       const ttnn::Shape& padded_shape,
                                                       const char* which,
@@ -216,8 +217,7 @@ void SliceDeviceOperation::validate_on_program_cache_miss(
             if (!nd.has_value() || nd->shard_shape.rank() != 1) {
                 return;
             }
-            const uint32_t alignment = mc.buffer_type() == tt::tt_metal::BufferType::DRAM ? ::hal::get_dram_alignment()
-                                                                                          : ::hal::get_l1_alignment();
+            const uint32_t alignment = props.alignment(mc.buffer_type());
             const uint32_t shard_bytes = nd->shard_shape[0] * element_size;
             if (shard_bytes % alignment == 0) {
                 return;
@@ -329,7 +329,7 @@ SliceDeviceOperation::spec_return_value_t SliceDeviceOperation::compute_output_s
     ttnn::Shape output_tensor_shape(std::move(out_shape));
 
     // Synthesize shard spec for sharded-no-spec output: scale from input spec when layouts match,
-    // else fall back to generate_transpose_shard_spec for a fresh full-grid spec.
+    // else fall back to generate_transpose_shard_spec for a freshly synthesized spec.
     auto output_mem_config = args.output_mem_config;
     // Only an output config that was defaulted from the input may be rescaled; an explicitly supplied
     // config is honored verbatim even if it happens to equal the input's.
@@ -362,6 +362,7 @@ SliceDeviceOperation::spec_return_value_t SliceDeviceOperation::compute_output_s
         std::optional<tt::tt_metal::ShardSpec> derived;
         if (input_tensor.is_sharded() && input_tensor.memory_config().shard_spec().has_value() &&
             input_tensor.memory_config().memory_layout() == output_mem_config.memory_layout() &&
+            input_tensor.memory_config().buffer_type() == output_mem_config.buffer_type() &&
             input_tensor.logical_shape().rank() == output_tensor_shape.rank()) {
             auto adjusted = ttnn::operations::data_movement::transpose::adjust_shard_spec_to_shape(
                 *input_tensor.memory_config().shard_spec(), input_tensor.logical_shape(), output_tensor_shape);
@@ -378,7 +379,7 @@ SliceDeviceOperation::spec_return_value_t SliceDeviceOperation::compute_output_s
         }
         if (!derived.has_value()) {
             derived = ttnn::operations::data_movement::transpose::generate_transpose_shard_spec(
-                input_tensor, output_tensor_shape, output_mem_config.memory_layout());
+                input_tensor, output_tensor_shape, output_mem_config.memory_layout(), output_mem_config.buffer_type());
         }
         output_mem_config =
             tt::tt_metal::MemoryConfig(output_mem_config.memory_layout(), output_mem_config.buffer_type(), derived);
@@ -435,7 +436,9 @@ SliceDeviceOperation::program_factory_t SliceDeviceOperation::select_program_fac
         // Misaligned W-begin needs SliceRmProgramFactory's tt_memmove fixup (issue #50714).
         const uint32_t begins_bytes_last =
             args.slice_start.rank() > 0 ? args.slice_start[-1] * input.element_size() : 0u;
-        const bool w_begin_aligned = (begins_bytes_last % ::hal::get_l1_alignment()) == 0;
+        const uint32_t l1_alignment =
+            tt::tt_metal::experimental::get_device_properties(*input.device()).node_local_mem_alignment();
+        const bool w_begin_aligned = (begins_bytes_last % l1_alignment) == 0;
         const bool height_sharded_in_out_no_step =
             input.is_sharded() &&
             input.memory_config().memory_layout() == tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED &&
@@ -521,6 +524,18 @@ ttsl::hash::hash_t SliceDeviceOperation::compute_program_hash(
         output_spec.layout(),
         output_spec.data_type(),
         output_spec.memory_config());
+
+    // On Quasar the tile program can batch or not depending on the L1 that is free when it is built, so two
+    // calls with the same specs can need different programs. The tile count is taken from the tensor the
+    // program will write, as the factory takes it.
+    const auto& destination_padded_shape = tensor_args.preallocated_output.has_value()
+                                               ? tensor_args.preallocated_output->padded_shape()
+                                               : output_spec.padded_shape();
+    const bool tile_program_batches =
+        std::holds_alternative<SliceTileProgramFactory>(factory) &&
+        SliceTileProgramFactory::batches_tiles(
+            operation_attributes, input, destination_padded_shape.volume() / tt::constants::TILE_HW);
+    hash = ttsl::hash::hash_objects(hash, tile_program_batches);
 
     // compute_output_specs derives the spec above from operation_attributes.output_mem_config, but
     // create_output_tensors hands the program the caller's tensor verbatim when one is supplied, and

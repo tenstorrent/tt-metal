@@ -354,7 +354,7 @@ def check_undeclared_fusion(live: LiveTensor, entry: Entry) -> None:
     (the same TP size, both undeclared), scrambled otherwise. So for a weight whose name suggests a fused projection,
     the TP split left undescribed must be the same at save (recorded in the index) and at load. A declared side and a
     TP split of one leave nothing undescribed; FSDP's split never counts, since it splits rows already in canonical
-    order. Python layers declare ``fused_segments``; C++-bound modules cannot yet."""
+    order. Python layers declare ``fused_segments``."""
     if not live.fused_name:
         return
     before = _undescribed_split(entry.transform, entry.tp_split)
@@ -363,9 +363,8 @@ def check_undeclared_fusion(live: LiveTensor, entry: Entry) -> None:
         raise LayoutError(
             f"{live.key}: its name suggests a fused projection whose per-shard segment order is not declared on both "
             f"sides: the checkpoint leaves a TP split of {list(before)} per dim undescribed and the live model "
-            f"{list(after)}, so its segments would be scrambled. Declare fused_segments where the layer is built "
-            f"(C++-bound modules cannot yet: #65584), or load at the TP size and with the declarations it was saved "
-            f"with"
+            f"{list(after)}, so its segments would be scrambled. Declare fused_segments where the layer is built, "
+            f"or load at the TP size and with the declarations it was saved with"
         )
 
 

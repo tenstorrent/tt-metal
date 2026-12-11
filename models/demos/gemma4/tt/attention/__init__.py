@@ -552,11 +552,14 @@ class Gemma4Attention:
         """
         tails = getattr(self, "_sliding_tails_by_key", None) or {}
         pool_map = getattr(self, "_tail_pool_map", None)
+        tail_ends = getattr(self, "_sliding_tail_ends", None) or {}
         if req_key is not _UNSET and not all_keys and not clear_persistent:
+            tail_ends.pop(req_key, None)  # an evicted owner's next chunk can reuse this key
             self._dealloc_tail(tails.pop(req_key, None))
             if pool_map is not None:
                 pool_map.pop(req_key, None)  # pool buffers persist (boot-owned)
             return
+        tail_ends.clear()
         persistent = getattr(self.config, "sliding_prefill_tail_persistent", None)
         if clear_persistent:
             seen: set[int] = set()

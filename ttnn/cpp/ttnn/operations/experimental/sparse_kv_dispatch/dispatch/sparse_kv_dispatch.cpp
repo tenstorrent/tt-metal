@@ -14,7 +14,7 @@ Tensor sparse_kv_dispatch(
     const Tensor& input_tensor,
     const Tensor& output_tensor,
     const Tensor& table,
-    const Tensor& rank_table,
+    const std::optional<Tensor>& rank_table,
     const Tensor& inbox,
     uint32_t stripe_chunk,
     uint32_t max_rows,
@@ -34,7 +34,10 @@ Tensor sparse_kv_dispatch(
     uint32_t replay,
     const std::optional<Tensor>& replay_buffer,
     uint32_t replay_generation,
-    bool single_program) {
+    bool single_program,
+    const std::optional<Tensor>& chunk_start_tensor,
+    uint32_t active_from,
+    bool natural_landing) {
     return ttnn::prim::sparse_kv_dispatch(
         input_tensor,
         output_tensor,
@@ -59,19 +62,20 @@ Tensor sparse_kv_dispatch(
         replay,
         replay_buffer,
         replay_generation,
-        single_program);
+        single_program,
+        chunk_start_tensor,
+        active_from,
+        natural_landing);
 }
 
 bool is_sparse_kv_dispatch_supported(
     MeshDevice* mesh_device, uint32_t stripe_chunk, uint32_t max_rows, uint32_t num_links) {
-    // placement reads every chip's cores: all local (no multi-host mesh; checked first, the grid queries below need a
-    // local chip)
-    const auto shape = mesh_device->shape();
-    for (const auto& c : tt::tt_metal::distributed::MeshCoordinateRange(shape)) {
-        if (!mesh_device->is_local(c)) {
-            return false;
-        }
+    // A mesh shared by several hosts is supported: each host reads its own chips' cores for the placement, and the
+    // ranks exchange them (build_placement). The checks below use the mesh's grid and the fabric's routes only.
+    if (mesh_device->get_devices().empty()) {  // (a rank that drives no chip of the mesh launches nothing)
+        return false;
     }
+    const auto shape = mesh_device->shape();
     if (num_links < 1 || num_links > 2 || shape.mesh_size() > kPlanTableMaxDevices ||
         !stripe_chunk_ok(stripe_chunk, max_rows) || !plan_word_ranks_fit(shape.mesh_size(), stripe_chunk, max_rows) ||
         !plan_fits(mesh_device, max_rows)) {

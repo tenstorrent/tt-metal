@@ -15,8 +15,6 @@ import json
 import os
 import random
 import re
-import socket
-import subprocess
 import time
 from pathlib import Path
 
@@ -25,12 +23,14 @@ import torch
 from loguru import logger
 
 import ttnn
+from tt_py_test_utils_common.chip_identity import ident_str, log_chip_identities
 
 _spec = importlib.util.spec_from_file_location(
     "dram_sweep_stress", Path(__file__).with_name("test_dram_sweep_stress.py")
 )
 sweep = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(sweep)
+gddr = sweep.gddr
 
 CTRLS = 8
 HDR_WORDS = 96
@@ -340,92 +340,6 @@ def ca_shape_targets(gb, col):
         if i < 9:
             rows.append((f"pin{i}{i + 1}_pair", (3 << r)))
     return [(name, addr_of(r, gb, col)) for name, r in rows]
-
-
-# PCI bus high nibble -> UBB tray slot, as in UMD's ClusterDescriptor::get_tray_id.
-UBB_TRAY_BUS_IDS = {"ubb_wormhole": (0xC0, 0x80, 0x00, 0x40), "ubb_blackhole": (0x00, 0x40, 0xC0, 0x80)}
-UBB_TRAY_BUS_IDS["ubb_blackhole_cf"] = UBB_TRAY_BUS_IDS["ubb_blackhole"]
-
-
-def parse_fru(text):
-    """{FRU name: {field: value}} from `ipmitool fru print` output."""
-    frus, cur = {}, None
-    for line in text.splitlines():
-        key, sep, val = line.partition(":")
-        if not sep:
-            continue
-        key, val = key.strip(), val.strip()
-        if key == "FRU Device Description":
-            cur = frus.setdefault(val.split(" (")[0], {})
-        elif cur is not None:
-            cur[key] = val
-    return frus
-
-
-def read_fru():
-    """(`ipmitool fru print` text, source). The UBB FRUs need root, so TT_FRU_FILE may name a saved copy."""
-    path = os.environ.get("TT_FRU_FILE")
-    if path and os.path.exists(path):
-        return Path(path).read_text(), path
-    try:
-        r = subprocess.run(["sudo", "-n", "ipmitool", "fru", "print"], capture_output=True, text=True, timeout=90)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return "", f"none ({type(e).__name__})"
-    # ipmitool exits non-zero when any one FRU is unreadable, so judge by the output.
-    if "FRU Device Description" in r.stdout:
-        return r.stdout, "sudo ipmitool fru print"
-    return "", f"none ({(r.stderr.strip().splitlines() or ['no output'])[-1]})"
-
-
-def chip_identities(chips):
-    """({device id: physical ASIC}, host line). Never raises. Device ids renumber across boots; ASIC ID + tray
-    serial name the die for syseng."""
-    import yaml
-
-    host = socket.gethostname()
-    try:
-        # BaseLoader keeps every value a string; YAML 1.1 would read a BDF like 0000:01:00.0 as a number.
-        desc = yaml.load(Path(ttnn.cluster.serialize_cluster_descriptor()).read_text(), Loader=yaml.BaseLoader)
-        text, source = read_fru()
-        frus = parse_fru(text)
-        board_type = {}
-        for board in desc.get("boards") or []:
-            fields = {k: v for entry in board for k, v in entry.items()}
-            for c in fields.get("chips") or []:
-                board_type[str(c)] = str(fields.get("board_type", "")).lower()
-        ids = {}
-        for c in chips:
-            k = str(c)
-            uid = (desc.get("chip_unique_ids") or {}).get(k)
-            bus = (desc.get("chip_to_bus_id") or {}).get(k)
-            bus = int(bus, 16) if bus is not None else None
-            trays = UBB_TRAY_BUS_IDS.get(board_type.get(k), UBB_TRAY_BUS_IDS["ubb_blackhole"])
-            ubb = trays.index(bus & 0xF0) + 1 if bus is not None and (bus & 0xF0) in trays else None
-            pos = (desc.get("asic_locations") or {}).get(k)
-            ids[c] = {
-                "ubb": ubb,
-                "asic_pos": int(pos) if pos is not None else (bus & 0x0F if bus is not None else None),
-                "tray_serial": frus.get(f"UBB{ubb - 1}_FRU", {}).get("Board Serial") if ubb else None,
-                "bdf": (desc.get("chip_pci_bdfs") or {}).get(k),
-                "asic_id": f"{int(uid, 0):016X}" if uid is not None else None,
-            }
-        builtin = frus.get("Builtin FRU Device", {})
-        chassis = builtin.get("Chassis Serial") or builtin.get("Product Serial")
-        host_line = f"{host} chassis {chassis or 'unknown'} (FRU from {source})"
-    except Exception as e:
-        logger.warning(f"ASIC identity unavailable, chips reported by device id only: {type(e).__name__}: {e}")
-        return {c: {} for c in chips}, host
-    return ids, host_line
-
-
-def ident_str(ident):
-    """One line for logs, e.g. UBB4 ASIC8 tray T38S7TBA... 0000:c6:00.0 ASIC ID 09D1..."""
-    if not ident:
-        return "asic unknown"
-    parts = [f"UBB{ident['ubb']} ASIC{ident['asic_pos']}" if ident.get("ubb") else None]
-    parts += [f"tray {ident['tray_serial']}" if ident.get("tray_serial") else None, ident.get("bdf")]
-    parts += [f"ASIC ID {ident['asic_id']}" if ident.get("asic_id") else None]
-    return " ".join(p for p in parts if p) or "asic unknown"
 
 
 class ActRun:
@@ -935,10 +849,8 @@ def run_act(chips, cfg):
     logger.info(f"chips {chips}, config {cfg}")
     devices = ttnn.CreateDevices(chips)
     try:
-        idents, host_line = chip_identities(chips)
-        logger.info(f"asic map: host {host_line}")
-        for c in chips:
-            logger.info(f"asic map: chip {c} = {ident_str(idents[c])}")
+        idents, host_line = log_chip_identities(chips)
+        margins = {"open": gddr.snapshot(chips, "open")}
         runs = [ActRun(c, devices[c], cfg) for c in chips]
         for r in runs:
             r.ident = idents[r.chip]
@@ -947,6 +859,8 @@ def run_act(chips, cfg):
             drv.self_test()
         try:
             run_patterns(drv, cfg)
+            # Not after an exception: a hung chip could stall the read, and the report below must still be written.
+            margins["end"] = gddr.snapshot(chips, "end", margins["open"])
         finally:
             out = os.environ.get("DIAG_RESULT_JSON") or (
                 OUT_DIR / f"act_{os.environ.get('SLURM_JOB_ID', 'local')}_{int(time.time())}.json"
@@ -959,6 +873,7 @@ def run_act(chips, cfg):
                         "host": host_line,
                         "asics": idents,
                         "results": drv.results,
+                        "gddr_margins": margins,
                     },
                     indent=1,
                     default=str,

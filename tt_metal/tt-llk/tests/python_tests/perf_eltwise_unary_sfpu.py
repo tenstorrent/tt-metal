@@ -202,7 +202,9 @@ def _get_approx_modes(mathop):
     fused_sort=lambda mathop: _get_fused_sort_modes(mathop),
     dest_sync=[DestSync.Half],
     input_dimensions=[
-        [128, 64],  # tile_cnt: 8
+        # tile_cnt: 8 (WH/BH) and 4 (a 32-bit Dest holds 4 tiles per section, as on Quasar)
+        [128, 64],
+        [64, 64],
     ],  # Specifying different input sizes to cover different tile counts
 )
 def test_perf_eltwise_unary_sfpu(
@@ -259,7 +261,7 @@ def test_perf_eltwise_unary_sfpu(
 
 # Extra slices for formats the main sweep does not cover. They must use
 # ALL_PERF_RUN_TYPES so this module's single CSV has one column schema.
-_EXTRA_SLICE_DIMS = [[128, 64]]  # tile_cnt: 8
+_EXTRA_SLICE_DIMS = [[128, 64], [64, 64]]  # tile_cnt: 8 and 4, as the main sweep
 
 # AddInt32/SubInt32 are perf-only until the int32-unary functional sweep is
 # unblocked (tt-llk #495); integer add/sub is covered via the binary path.
@@ -284,17 +286,24 @@ _UINT_COMP_OPS = [
 
 
 def _extra_slice_run(
-    perf_report, formats, mathop, dest_acc, unpack_to_dest, input_dimensions
+    perf_report,
+    formats,
+    mathop,
+    dest_acc,
+    unpack_to_dest,
+    input_dimensions,
+    approx_mode=ApproximationMode.No,
+    clamp_negative=False,
 ):
     eltwise_unary_sfpu(
         formats=formats,
         dest_acc=dest_acc,
-        approx_mode=ApproximationMode.No,
+        approx_mode=approx_mode,
         mathop=mathop,
         fast_mode=FastMode.No,
         input_dimensions=input_dimensions,
         dest_sync=DestSync.Half,
-        clamp_negative=False,
+        clamp_negative=clamp_negative,
         unpack_to_dest=unpack_to_dest,
         is_perf=True,
         perf_report=perf_report,
@@ -404,4 +413,38 @@ def test_perf_eltwise_unary_sfpu_erfinv_fp32(
     unpack_to_dest = unpacks_to_dest(formats.input_format, dest_acc)
     _extra_slice_run(
         perf_report, formats, mathop, dest_acc, unpack_to_dest, input_dimensions
+    )
+
+
+# clamp_negative changes the Exp and ExpWithBase kernels in both approximation modes:
+# approx_mode=Yes takes the clamped fast path, and on Wormhole approx_mode=No with a
+# 16-bit Dest passes CLAMP_NEGATIVE to the accurate bf16 exponential (two more
+# instructions per row). The main sweep builds them with clamp_negative=False; this
+# slice measures them with the clamp, as production calls exp_tile.
+@pytest.mark.perf
+@skip_for_quasar
+@parametrize(
+    formats=input_output_formats([DataFormat.Float16_b]),
+    mathop=[MathOperation.Exp, MathOperation.ExpWithBase],
+    approx_mode=[ApproximationMode.Yes, ApproximationMode.No],
+    # The accurate rows need a 16-bit Dest to take the clamped bf16 path.
+    dest_acc=lambda approx_mode: (
+        [DestAccumulation.No, DestAccumulation.Yes]
+        if approx_mode == ApproximationMode.Yes
+        else [DestAccumulation.No]
+    ),
+    input_dimensions=_EXTRA_SLICE_DIMS,
+)
+def test_perf_eltwise_unary_sfpu_exp_clamp_negative(
+    perf_report, formats, mathop, approx_mode, dest_acc, input_dimensions
+):
+    _extra_slice_run(
+        perf_report,
+        formats,
+        mathop,
+        dest_acc,
+        False,
+        input_dimensions,
+        approx_mode=approx_mode,
+        clamp_negative=True,
     )

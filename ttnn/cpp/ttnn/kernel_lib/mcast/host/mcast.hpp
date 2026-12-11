@@ -145,12 +145,14 @@ public:
     Mcast& operator=(Mcast&&) noexcept;
 
     // ProgramDescriptor adapter: allocates descriptor semaphores and appends positional
-    // arguments plus named offsets to each target KernelDescriptor.
+    // arguments plus named offsets to each target KernelDescriptor. `observers` are kernels that only read the
+    // channel's flag (McastArgs::observe_signal()): they get its semaphores but no pipe roles, so any NoC.
     void attach(
         tt::tt_metal::ProgramDescriptor& descriptor,
         std::string_view prefix,
         std::span<const std::reference_wrapper<tt::tt_metal::KernelDescriptor>> kernels,
-        uint32_t first_semaphore_id) const;
+        uint32_t first_semaphore_id,
+        std::span<const std::reference_wrapper<tt::tt_metal::KernelDescriptor>> observers = {}) const;
     // Valid only after a successful ProgramDescriptor attachment.
     uint32_t next_semaphore_id() const;
 

@@ -7,11 +7,10 @@
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include "ttnn/operations/data_movement/sharded/sharded_common.hpp"
-#include <tt-metalium/discovery/hal.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/utils/math.hpp>
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 using namespace tt;
 using namespace tt::constants;
@@ -19,43 +18,22 @@ using namespace tt::tt_metal;
 
 namespace ttnn::prim {
 
-namespace {
-
-// Anonymous-namespace helper unique to sharded_to_interleaved_partial to avoid unity-build collisions.
-void push_s2i_partial_cb_pair(
-    ProgramDescriptor& desc,
-    uint32_t cb_index,
-    tt::DataFormat data_format,
-    uint32_t total_size,
-    uint32_t page_size,
-    const CoreRangeSet& core_ranges,
-    Buffer* bound_buffer) {
-    CBDescriptor cb;
-    cb.total_size = total_size;
-    cb.core_ranges = core_ranges;
-    cb.format_descriptors.push_back(CBFormatDescriptor{
-        .buffer_index = static_cast<uint8_t>(cb_index),
-        .data_format = data_format,
-        .page_size = page_size,
-    });
-    cb.buffer = bound_buffer;
-    desc.cbs.push_back(std::move(cb));
-}
-
-}  // namespace
-
-ProgramDescriptor ShardedToInterleavedPartialProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts ShardedToInterleavedPartialProgramFactory::create_program_artifacts(
     const ShardedToInterleavedPartialParams& operation_attributes,
     const ShardedToInterleavedPartialInputs& tensor_args,
     Tensor& output_tensor) {
     const auto& input = tensor_args.input_tensor;
     const auto& output = output_tensor;
+    // The output is the caller's cache tensor (written in place), so it is the same tensor as
+    // tensor_args.cache_tensor and gets a single tensor parameter.
+    const auto& input_mesh_tensor = input.mesh_tensor();
+    const auto& output_mesh_tensor = output_tensor.mesh_tensor();
     const uint32_t num_slices = operation_attributes.num_slices;
     const uint32_t slice_index = operation_attributes.slice_index;
     const bool is_l1_aligned = true;
 
-    tt::DataFormat input_cb_data_format = tt_metal::datatype_to_dataformat_converter(input.dtype());
-    tt::DataFormat output_cb_data_format = tt_metal::datatype_to_dataformat_converter(output.dtype());
+    tt::DataFormat input_data_format = tt_metal::datatype_to_dataformat_converter(input.dtype());
+    tt::DataFormat output_data_format = tt_metal::datatype_to_dataformat_converter(output.dtype());
 
     auto shard_spec = input.shard_spec().value();
     auto shard_strategy = input.memory_config().memory_layout();
@@ -73,8 +51,8 @@ ProgramDescriptor ShardedToInterleavedPartialProgramFactory::create_descriptor(
     uint32_t shard_w = 0;
     uint32_t num_units_per_shard = 0;
     if (is_tile) {
-        input_unit_size = tt::tile_size(input_cb_data_format);
-        output_unit_size = tt::tile_size(output_cb_data_format);
+        input_unit_size = tt::tile_size(input_data_format);
+        output_unit_size = tt::tile_size(output_data_format);
         tensor_h = (input.physical_volume() / input.padded_shape()[-1]) / TILE_HEIGHT;
         tensor_w = input.padded_shape()[-1] / TILE_WIDTH;
         shard_h = shard_spec.shape[0] / TILE_HEIGHT;
@@ -109,10 +87,8 @@ ProgramDescriptor ShardedToInterleavedPartialProgramFactory::create_descriptor(
     }
     const auto cores = corerange_to_cores(all_cores, std::nullopt, rm_orientation);
 
-    bool convert_df = input_cb_data_format != output_cb_data_format;
+    bool convert_df = input_data_format != output_data_format;
 
-    uint32_t src0_cb_index = CBIndex::c_0;
-    uint32_t out_cb_index = src0_cb_index;
     uint32_t num_input_units = num_units_per_shard;
     auto* src_buffer = input.buffer();
     auto* dst_buffer = output.buffer();
@@ -120,72 +96,144 @@ ProgramDescriptor ShardedToInterleavedPartialProgramFactory::create_descriptor(
     bool dst_is_dram = dst_buffer->buffer_type() == tt_metal::BufferType::DRAM;
     bool is_blackhole = (input.device()->arch() == tt::ARCH::BLACKHOLE);
 
-    ProgramDescriptor desc;
+    // ---- Resource names ----
+    const DFBSpecName IN_DFB{"in"};    // the resident input shard
+    const DFBSpecName OUT_DFB{"out"};  // converted tiles; exists only when converting formats
+    const TensorParamName INPUT{"input"};
+    const TensorParamName OUTPUT{"output"};
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
 
-    // Sharded input CB. Bind to src buffer for dynamic-CB rebinding on cache hits via cb.buffer.
-    push_s2i_partial_cb_pair(
-        desc,
-        src0_cb_index,
-        input_cb_data_format,
-        num_input_units * input_page_size,
-        input_page_size,
-        used_cores,
-        /*bound_buffer=*/src_buffer);
+    Group<DataflowBufferSpec> dataflow_buffers;
+
+    // Sharded input DFB, backed by the input shard's own L1 buffer (borrowed memory). The backing
+    // address re-resolves from the INPUT tensor argument on every enqueue, so a program-cache hit picks
+    // up a reallocated input shard.
+    dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = IN_DFB,
+        .entry_size = input_page_size,
+        .num_entries = num_input_units,
+        .data_format_metadata = input_data_format,
+        .borrowed_from = INPUT,
+    });
 
     if (convert_df) {
-        out_cb_index = CBIndex::c_16;
         uint32_t output_page_size = tt::align(output_unit_size, dst_buffer->alignment());
-        push_s2i_partial_cb_pair(
-            desc,
-            out_cb_index,
-            output_cb_data_format,
-            num_input_units * output_page_size,
-            output_page_size,
-            used_cores,
-            /*bound_buffer=*/nullptr);
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = OUT_DFB,
+            .entry_size = output_page_size,
+            .num_entries = num_input_units,
+            .data_format_metadata = output_data_format,
+        });
     }
 
-    // Reader kernel (sharded input streamed in via globally-allocated CB).
-    KernelDescriptor reader_desc;
-    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_desc.core_ranges = used_cores;
-    reader_desc.config = ReaderConfigDescriptor{};
-    reader_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/reader_unary_sharded.cpp";
-    reader_desc.compile_time_args = {src0_cb_index};
+    // Reader kernel (sharded input streamed in via the borrowed input DFB).
+    KernelSpec reader{
+        .unique_id = READER,
+        .source = "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/reader_unary_sharded_metal2.cpp",
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = IN_DFB,
+                    .accessor_name = "in",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"num_tiles_per_core"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    };
 
     // Writer kernel (writes interleaved output to DRAM).
-    KernelDescriptor writer_desc;
-    writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_desc.core_ranges = used_cores;
-    writer_desc.config = WriterConfigDescriptor{};
-    std::vector<uint32_t> writer_compile_time_args = {out_cb_index};
-    TensorAccessorArgs(*dst_buffer).append_to(writer_compile_time_args);
+    KernelSpec writer{
+        .unique_id = WRITER,
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    // With no format conversion the writer drains the DFB the reader fills.
+                    .dfb_spec_name = convert_df ? OUT_DFB : IN_DFB,
+                    .accessor_name = "out",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+            },
+        .tensor_bindings =
+            {
+                TensorBinding{
+                    .tensor_parameter_name = OUTPUT,
+                    .accessor_name = "dst",
+                },
+            },
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    };
     if (is_tile) {
-        writer_desc.kernel_source =
+        writer.source =
             "ttnn/cpp/ttnn/operations/data_movement/sharded/device/kernels/dataflow/"
-            "writer_unary_sharded_blocks_interleaved_start_id.cpp";
+            "writer_unary_sharded_blocks_interleaved_start_id_metal2.cpp";
+        writer.runtime_arg_schema.runtime_arg_names = {
+            "block_height_tiles",
+            "block_width_tiles",
+            "unpadded_block_height_tiles",
+            "unpadded_block_width_tiles",
+            "output_width_tiles",
+            "block_num_tiles",
+            "start_id_offset",
+            "start_id_base",
+        };
     } else {
-        writer_desc.kernel_source =
+        writer.source =
             "ttnn/cpp/ttnn/operations/data_movement/sharded/device/kernels/dataflow/"
-            "writer_unary_stick_layout_sharded_blocks_interleaved_start_id.cpp";
+            "writer_unary_stick_layout_sharded_blocks_interleaved_start_id_metal2.cpp";
+        writer.runtime_arg_schema.runtime_arg_names = {
+            "block_height",
+            "block_num_units",
+            "block_width_bytes",
+            "padded_block_width_bytes",
+            "input_width_offset_bytes",
+            "start_id",
+        };
     }
-    writer_desc.compile_time_args = std::move(writer_compile_time_args);
+
+    Group<KernelSpec> kernels;
+    kernels.push_back(std::move(reader));
+    kernels.push_back(std::move(writer));
+
+    Group<KernelSpecName> work_unit_kernels{READER, WRITER};
 
     // Optional compute kernel for data-format conversion.
-    KernelDescriptor compute_desc;
     if (convert_df) {
-        compute_desc.kernel_source = "ttnn/cpp/ttnn/kernel/compute/eltwise_copy.cpp";
-        compute_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-        compute_desc.core_ranges = used_cores;
-        compute_desc.config = ComputeConfigDescriptor{};
-        compute_desc.compile_time_args = {num_units_per_shard};
+        kernels.push_back(KernelSpec{
+            .unique_id = COMPUTE,
+            .source = "ttnn/cpp/ttnn/kernel/compute/eltwise_copy_metal2.cpp",
+            // The legacy compute kernel set no opt_level, which resolves to O3 for a compute kernel;
+            // Metal 2.0 defaults to O2, so O3 is stated here.
+            .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+            .dfb_bindings =
+                {
+                    DFBBinding{
+                        .dfb_spec_name = IN_DFB,
+                        .accessor_name = "in",
+                        .endpoint_type = DFBEndpointType::CONSUMER,
+                    },
+                    DFBBinding{
+                        .dfb_spec_name = OUT_DFB,
+                        .accessor_name = "out",
+                        .endpoint_type = DFBEndpointType::PRODUCER,
+                    },
+                },
+            .compile_time_args = {{"per_core_tile_cnt", num_units_per_shard}},
+            // The legacy ComputeConfigDescriptor{} set no field, and the ComputeHardwareConfig defaults
+            // match the legacy ones field for field, so a default config reproduces it.
+            .hw_config = ComputeHardwareConfig{},
+        });
+        work_unit_kernels.push_back(COMPUTE);
     }
 
     // Reader runtime args: identical on every used core.
+    KernelRunArgs reader_run_args{.kernel = READER};
     for (const auto& core_range : used_cores.ranges()) {
         for (const auto& core : core_range) {
-            reader_desc.emplace_runtime_args(core, {num_units_per_shard});
+            AddRuntimeArgsForNode(
+                reader_run_args.runtime_arg_values, core, {{"num_tiles_per_core", num_units_per_shard}});
         }
     }
 
@@ -196,10 +244,14 @@ ProgramDescriptor ShardedToInterleavedPartialProgramFactory::create_descriptor(
     uint32_t padded_shard_width = tt::align(output_unit_size, dst_buffer->alignment());
     if (is_blackhole or is_l1_aligned) {
         if (!dst_is_dram or is_l1_aligned) {
-            padded_shard_width = tt::align(output_unit_size, hal::get_l1_alignment());
+            padded_shard_width = tt::align(
+                output_unit_size,
+                tt::tt_metal::experimental::get_device_properties(*input.device()).node_local_mem_alignment());
         }
     }
 
+    // The destination-buffer base address is not a runtime arg: it arrives with the OUTPUT binding.
+    KernelRunArgs writer_run_args{.kernel = WRITER};
     for (uint32_t sh = 0; sh < height_shards; sh++) {
         for (uint32_t sw = 0; sw < width_shards; sw++) {
             // Height sharding has a single column and width sharding a single row, so one index is 0.
@@ -213,37 +265,64 @@ ProgramDescriptor ShardedToInterleavedPartialProgramFactory::create_descriptor(
             const uint32_t shard_height = std::min(shard_h, tensor_h - h0);
             const uint32_t shard_width = std::min(shard_w, tensor_w - w0);
 
-            // Arg 0 is the destination-buffer base address (binding via Buffer*).
-            KernelDescriptor::RTArgList writer_rt;
-            writer_rt.push_back(dst_buffer);
             if (is_tile) {
-                writer_rt.push_back(shard_h);
-                writer_rt.push_back(shard_w);
-                writer_rt.push_back(shard_height);
-                writer_rt.push_back(shard_width);
-                writer_rt.push_back(tensor_w);
-                writer_rt.push_back(num_units_per_shard);
-                writer_rt.push_back(h0 * tensor_w + w0);
-                writer_rt.push_back(starting_idx_h);
+                AddRuntimeArgsForNode(
+                    writer_run_args.runtime_arg_values,
+                    core,
+                    {
+                        {"block_height_tiles", shard_h},
+                        {"block_width_tiles", shard_w},
+                        {"unpadded_block_height_tiles", shard_height},
+                        {"unpadded_block_width_tiles", shard_width},
+                        {"output_width_tiles", tensor_w},
+                        {"block_num_tiles", num_units_per_shard},
+                        {"start_id_offset", h0 * tensor_w + w0},
+                        {"start_id_base", starting_idx_h},
+                    });
             } else {
-                writer_rt.push_back(tensor_w);
-                writer_rt.push_back(shard_height);
-                writer_rt.push_back(shard_width);
-                writer_rt.push_back(padded_shard_width);
-                writer_rt.push_back(w0);
-                writer_rt.push_back(h0);
+                // The row-major kernel reads no equivalent of the legacy tensor_w arg, so the named
+                // schema has no slot for it. It does read block_num_units: the rows the reader pushed
+                // (the whole shard), which it waits for and pops while writing only block_height rows.
+                AddRuntimeArgsForNode(
+                    writer_run_args.runtime_arg_values,
+                    core,
+                    {
+                        {"block_height", shard_height},
+                        {"block_num_units", num_units_per_shard},
+                        {"block_width_bytes", shard_width},
+                        {"padded_block_width_bytes", padded_shard_width},
+                        {"input_width_offset_bytes", w0},
+                        {"start_id", h0},
+                    });
             }
-            writer_desc.emplace_runtime_args(core, writer_rt);
         }
     }
 
-    desc.kernels.push_back(std::move(reader_desc));
-    desc.kernels.push_back(std::move(writer_desc));
-    if (convert_df) {
-        desc.kernels.push_back(std::move(compute_desc));
-    }
+    ProgramSpec spec{
+        .name = "sharded_to_interleaved_partial",
+        .kernels = std::move(kernels),
+        .dataflow_buffers = std::move(dataflow_buffers),
+        .tensor_parameters =
+            {
+                TensorParameter{.unique_id = INPUT, .spec = input_mesh_tensor.tensor_spec()},
+                TensorParameter{.unique_id = OUTPUT, .spec = output_mesh_tensor.tensor_spec()},
+            },
+        .work_units =
+            {
+                WorkUnitSpec{
+                    .name = "sharded_to_interleaved_partial",
+                    .kernels = std::move(work_unit_kernels),
+                    .target_nodes = used_cores,
+                },
+            },
+    };
 
-    return desc;
+    // The compute kernel has no runtime args, so it needs no KernelRunArgs entry.
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
+    run_args.tensor_args = {{INPUT, input_mesh_tensor}, {OUTPUT, output_mesh_tensor}};
+
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace ttnn::prim

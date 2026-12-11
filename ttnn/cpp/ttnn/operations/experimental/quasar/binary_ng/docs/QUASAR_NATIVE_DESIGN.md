@@ -460,7 +460,8 @@ struct NativeKnob   { const char* name; std::optional<uint32_t> env; };  // env 
 struct NativeTuning { bool enabled, implicit_sync;                       // implicit_sync: throws if set
                       NativeKnob reader_threads, compute_threads, writer_threads,
                                  entries_per_thread, dm_batch, tiles_per_cycle; };
-struct NativeMoves  { bool inputs, output, sfpu, dst_32bit; };          // what moves, and the kernel's DST
+struct NativeMoves  { bool inputs, output; uint32_t dst_slots_per_tile;  // what moves, the DST slots of one
+                      bool dst_32bit; };                                 // tile, and the DST width
 NativeConfig resolve_native_config(const NativeTuning&, NativeMoves);   // set knob, else the rule
 ```
 
@@ -470,8 +471,8 @@ NativeConfig resolve_native_config(const NativeTuning&, NativeMoves);   // set k
 | R, reader threads | C when an input moves, else 1 | a borrowed program runs 1 whatever is set |
 | W, writer threads | min(C, 6 - R) when the output moves, else 1 | R + W <= 6; 4,4,2 takes all 6 DM cores |
 | entries_per_thread | two batches, a multiple of each: 16, 8 or 4 | per-thread ring depth, see below |
-| dm_batch | the max batch size, the tiles a DST section holds: 8 on the FPU kernel, 4 on the SFPU kernel in a 16-bit DST, 2 in a 32-bit DST | tiles per barrier in the reader and the writer; the rings hold twice that per thread |
-| tiles_per_cycle | the max batch size where R <= C and W <= C: 8 on the FPU kernel, 4 on the SFPU kernel (2 in a 32-bit DST); else 1 | tiles per `tile_regs_acquire`; a 16-bit DST section holds 8 tiles, and the SFPU kernel takes two slots per tile (§3.6) |
+| dm_batch | the max batch size, the tiles a DST section holds: 8 on the FPU kernel, 4 on the SFPU kernel and 2 on its where branch in a 16-bit DST, 2 on the SFPU kernel in a 32-bit DST | tiles per barrier in the reader and the writer; the rings hold twice that per thread |
+| tiles_per_cycle | the max batch size where R <= C and W <= C: 8 on the FPU kernel, 4 on the SFPU kernel (2 in a 32-bit DST), 2 on its where branch; else 1 | tiles per `tile_regs_acquire`; a 16-bit DST section holds 8 tiles, the SFPU kernel takes two slots per tile, and its where branch three (§3.6) |
 
 R and W follow the effective C, so an override of C alone keeps R, W <= C and keeps the STRIDED ratio. A
 compute thread beside more reader or writer threads owns several tile counters of that ring, and a batch
@@ -841,7 +842,8 @@ gate admits the op, and any other op raises an error. This section covers neithe
 | Broadcast | every subtile and outer-dim broadcast | outer-dim broadcast in every dim through −6; ROW, COL, SCALAR, mixed and VALUE in bf16 and fp32 (in fp32 the reader expands ROW, COL and SCALAR) |
 | Operand b | a tensor or a scalar | a tensor, or a scalar in bf16 or fp32; for MAXIMUM and MINIMUM a tensor only, because the op sends their scalar to the unary clamp; with an MX operand or output, a tensor only |
 | Activations | on a, on b and on the result | the same, except none with an MX operand or output |
-| Where-ops, quantization | yes | no |
+| where with a scalar | yes | `where(c, s, t)` and `where(c, t, s)` (WHERE_TST, WHERE_TTS) with a bf16 condition, tensor value and output of one shape, each interleaved in L1 or DRAM, and no activation; no other where with a scalar |
+| Quantization | yes | no |
 | Placements | interleaved (L1, DRAM), 2D shards, and ND shards (moved, never borrowed) | interleaved (L1, DRAM) and 2D shards (L1, DRAM), in any mix; no ND shards (F18) |
 | Selection | always | on Quasar, unless `TTNN_QSR_NATIVE=0` |
 
@@ -894,7 +896,7 @@ contiguous range. The tile count per cluster is the same: the first (tiles mod 3
 | | Production | Native |
 |---|---|---|
 | Threads | one reader, one compute and one writer kernel | R reader threads, C compute threads (Neos) and W writer threads. The rule: C = 4; R = 4 where an input moves, else 1; W = min(4, 6 − R) where the output moves, else 1. The `TTNN_QSR_*` knobs override each value |
-| Tiles per compute batch | where all three operands are borrowed: the FPU kernel 8 in a 16-bit DST and 4 in a 32-bit DST, the SFPU kernel 2; else 1 | by the rule, beside every placement: the max batch size where R ≤ C and W ≤ C, the FPU kernel 8 and the SFPU kernel 4 in a 16-bit DST and 2 in a 32-bit DST (§3.6); else 1 |
+| Tiles per compute batch | where all three operands are borrowed: the FPU kernel 8 in a 16-bit DST and 4 in a 32-bit DST, the SFPU kernel 2; else 1 | by the rule, beside every placement: the max batch size where R ≤ C and W ≤ C, the FPU kernel 8 and the SFPU kernel 4 in a 16-bit DST and 2 in a 32-bit DST, the where branch 2 (§3.6); else 1 |
 | Output at those settings | exact | exact, at any batch (§4.3) |
 | An activation on a or b | one intermediate ring of one compute batch, which the compute kernel fills and empties | one intermediate ring of one compute batch per compute thread: each Neo fills and empties its own tile counter |
 
@@ -945,8 +947,9 @@ things: a 32-bit DST does not mean fp32 tensors, and an fp32 operand does not re
   also sets a 32-bit DST for its quantization ops.
 - **The DST mode sets the room.** A DST section is the half of the DST that one compute batch fills. It holds 8
   tiles in a 16-bit DST and 4 in a 32-bit DST. The FPU kernel takes one slot per tile. The SFPU kernel takes two
-  slots per tile: one for a and one for b. So the DST mode and the kernel bound the compute batch; the data
-  formats do not.
+  slots per tile: one for a and one for b. Its where branch takes three: the condition, the tensor value and the
+  filled scalar, so it runs at most 2 tiles in a 16-bit DST. So the DST mode and the kernel bound the compute
+  batch; the data formats do not.
 - **The data formats set the precision.** The unpacker converts each operand from its data format, and the
   packer converts the result to the output's. The FPU reads its operands from SrcA and SrcB. These hold 19-bit
   (TF32) datums in either DST mode. So a 32-bit DST keeps 32 bits of the FPU result, but not of its operands. The
@@ -1572,16 +1575,28 @@ place those become real numbers, so the switch must still work when we get there
 
 What that capability imposes — each of these is easy to lose by accident:
 
-1. **The Metal 2.0 factory is deprecated on Quasar.** It runs only what the native gate refuses, and the
-   `TTNN_QSR_NATIVE=0` reference arm. It gets no new work. Its removal waits for the emulator campaign, which captures
-   both arms (items 2 and 7). Until then,
-   `TTNN_QSR_NATIVE=0` routes the same input shapes to `ProgramFactoryMetalV2`, because `matches_metal_v2_slice` admits
-   everything the native gate admits, except DRAM shards and a subtile broadcast in fp32. With `TTNN_QSR_NATIVE=0`
-   those raise an error, since #62591 removed `ProgramFactory`.
-   - **What still reaches it in the suites**, with the native factory on: the 24 activation-format cases with fp32
-     inputs and a bf16 output, which pass on it, and the BFP8 and BFP4 cases (10), which fail on it too.
-   - **What else it admits, with no Quasar test behind it:** SFPU ops that native does not run, other mixed output
-     formats, and block-float dtypes in any other case. Their state on Quasar is unknown.
+1. **The Metal 2.0 factory is deprecated on Quasar, and fenced.** With the native factory on, it runs nothing on
+   Quasar: `matches_metal_v2_slice` returns false there unless `TTNN_QSR_NATIVE=0`, so a program that the native gate
+   refuses raises in `select_program_factory`. It stays as the `TTNN_QSR_NATIVE=0` reference arm and gets no new
+   work. Its removal waits for the emulator campaign, which captures both arms (items 2 and 7). With
+   `TTNN_QSR_NATIVE=0` it runs what `matches_metal_v2_slice` admits; DRAM shards and a subtile broadcast in fp32 then
+   raise an error, since #62591 removed `ProgramFactory`.
+   - **Before the fence**, the native gate took every class that the Metal 2.0 factory ran correctly on Quasar: the
+     OpConfig chain ops, pow, remainder with a scalar b, an fp32 output from bf16 inputs and a bf16 output from fp32
+     inputs, and the MX classes (activations, fp32 at either end, another MX format out, a scalar with an MX output).
+     A census of 500 cases measured the classes before and after.
+   - **What raises now, and reached it before:** the classes that it computed wrong or could not build on Quasar
+     (`QUASAR_PARITY_GAPS.md`, "The Metal 2.0 factory on Quasar").
+   - **The tests check outputs, not routes.** With the fence, the default path has one factory: an op that returns
+     ran native, and an op that the native gate refuses raises. So the route checks of the default path are gone:
+     `_binary_ng_since`, `assert_native` and `assert_not_native` (`binary_ng_mx_test_utils.py`) with their calls in the
+     MX tests; `_bound_since` and its route assertions in the parity tests; `test_native_factory_is_engaged` and the
+     route assertions of the uneven-tile tests; the routing checks of the `_ARM_SRC` and `_SHARD_ARM_SRC` child
+     scripts. The refusal tests stay, because they prove that the gate refuses: they check the "not supported" error.
+   - **When the Metal 2.0 factory is deleted, these test parts go with it.** `test_fallback_factory_is_engaged` checks
+     that `TTNN_QSR_NATIVE=0` selects the Metal 2.0 factory, from the kernel sources that `bound_kernel_sources`
+     (`binary_ng_quasar_test_utils.py`) reads. Both go with the factory, and so does the `TTNN_QSR_NATIVE` switch,
+     which then has nothing to switch.
 2. **Both arms selectable in one build.** The switch is a host-side env var plus an arch check; nothing
    about it is craq-sim-specific, and nothing may become so.
 3. **Nothing platform-specific in the harness.** `debug/bench_binary_ng_shapes.py` and

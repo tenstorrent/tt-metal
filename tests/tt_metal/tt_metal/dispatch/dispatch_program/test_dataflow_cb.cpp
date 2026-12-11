@@ -57,7 +57,7 @@ TEST_F(UnitMeshAnyDispatchFixture, DataflowCb) {
     const uint32_t num_tiles = tiles_to_transfer_per_cb * total_cbs;
     const uint32_t dram_buffer_size = single_tile_size * num_tiles;
 
-    auto& cq = this->device().mesh_command_queue();
+    auto& cq = this->device().mesh_command_queue(0);
     distributed::DeviceLocalBufferConfig dram_config{.page_size = dram_buffer_size, .buffer_type = BufferType::DRAM};
     distributed::ReplicatedBufferConfig global_config{.size = dram_buffer_size};
 
@@ -137,7 +137,7 @@ TEST_F(UnitMeshAnyDispatchFixture, DataflowDfb) {
                                     : max_dfbs_;
     const uint32_t dram_buffer_size = single_tile_size * tiles_to_transfer_per_dfb * total_dfbs;
 
-    distributed::MeshCommandQueue& cq = this->device().mesh_command_queue();
+    distributed::MeshCommandQueue& cq = this->device().mesh_command_queue(0);
     const distributed::DeviceLocalBufferConfig dram_config{
         .page_size = dram_buffer_size, .buffer_type = BufferType::DRAM};
     const distributed::ReplicatedBufferConfig global_config{.size = dram_buffer_size};

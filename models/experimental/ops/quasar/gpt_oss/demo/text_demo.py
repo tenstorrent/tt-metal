@@ -29,6 +29,7 @@ from models.common.utility_functions import is_blackhole
 from models.experimental.ops.quasar.gpt_oss.tests.test_factory import TestFactory, parametrize_mesh_with_fabric
 
 # Import GPT-OSS components using our refactored patterns
+from models.experimental.ops.quasar.gpt_oss.tt import prefetch
 from models.experimental.ops.quasar.gpt_oss.tt.common import create_tt_model
 from models.experimental.ops.quasar.gpt_oss.utils.general_utils import throughput_experts_supported_on_arch
 from models.demos.utils.device_sku import get_current_device_sku_name
@@ -136,6 +137,12 @@ def prepare_gpt_oss_generator_args(
         # Use GPT-OSS create_tt_model directly!
         use_throughput = mesh_device.shape[0] > 1 and global_batch_size > 1 and throughput_experts_supported_on_arch()
         logger.info(f"Creating GPT-OSS model for submesh {submesh} with throughput experts: {use_throughput}")
+        logger.info(
+            "Prefetch: PREFETCH_WITH_SPARSE_MATMUL="
+            f"{os.environ.get('PREFETCH_WITH_SPARSE_MATMUL', '0')} "
+            "PREFETCH_WITH_EXPERIMENTAL_MATMUL="
+            f"{os.environ.get('PREFETCH_WITH_EXPERIMENTAL_MATMUL', '0')}"
+        )
         model_args_i, model_i, tt_kv_cache_i, state_dict = create_tt_model(
             submesh,
             num_layers=num_layers,
@@ -532,6 +539,15 @@ def test_gpt_oss_demo(
             logger.info("DEMO_NO_PROGRAM_CACHE: running without device trace capture, which needs the program cache")
             enable_decode_trace = False
             enable_prefill_trace = False
+
+    # The prefetch switches wait for their sparsity masks with a host synchronize and may read a weight back to
+    # the host, neither of which a trace region allows.
+    if (prefetch.sparse_matmul_prefetch_enabled() or prefetch.experimental_matmul_prefetch_enabled()) and (
+        enable_decode_trace or enable_prefill_trace
+    ):
+        logger.info("Prefetch switches are set: running without device trace capture, which they do not support")
+        enable_decode_trace = False
+        enable_prefill_trace = False
 
     mesh_shape = tuple(mesh_device.shape)
     test_id = request.node.callspec.id if hasattr(request.node, "callspec") else request.node.name

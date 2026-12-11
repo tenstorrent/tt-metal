@@ -5,8 +5,6 @@
 
 #pragma once
 
-#include <cstdint>
-
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_ops.h"
@@ -19,58 +17,51 @@
 namespace ckernel {
 namespace sfpu {
 
-// Two sigmoid implementations behind three names: TTI SFPNONLINEAR path (`calculate_sigmoid` /
-// `_calculate_sigmoid_` / `_calculate_sigmoid_regs_`, also what `_calculate_silu_` composes with)
-// and the SFPI body `_sfpu_sigmoid_` (used by `clamped_silu_glu` / ttnn swiglu_sfpu). Not bit-equivalent.
+// Two sigmoid implementations: the TTI SFPNONLINEAR sequence and the SFPI body `_sfpu_sigmoid_` (used by
+// `clamped_silu_glu` / ttnn swiglu_sfpu). Not bit-equivalent. The TTI sequence has two copies:
+// `_calculate_sigmoid_group_` (`calculate_sigmoid` / `_calculate_sigmoid_`, up to four row pairs interleaved) and
+// `_calculate_silu_group_` (ckernel_sfpu_silu.h, inlined into silu); keep their op sequences in sync.
 
-// Calculates SIGMOID for results already in registers, used as a helper function.
-// Input of sigmoid is expected to already be in src_reg, and the result will be stored in dest_reg.
-// work_reg is an intermediate register used for calculations.
-inline void _calculate_sigmoid_regs_(
-    const std::uint32_t src_reg, const std::uint32_t work_reg, const std::uint32_t dest_reg) {
-    // ALthough SFPMUL/SFPADD are 2 cycle instructions, we don't need a TTI_NOP
-    // because the hardware implicitly stalls if the next instruction depends on results
-    TTI_SFPMOV(src_reg, work_reg, 1);  // Copy src_reg to work_reg and invert sign bit (take negative of input)
-    TTI_SFPNONLINEAR(
-        work_reg,
-        dest_reg,
-        p_sfpnonlinear::EXP_MODE);  // Read value from work_reg, take exponential, load back into dest_reg
-    TTI_SFPADD(
-        p_sfpu::LCONST_1,
-        dest_reg,
-        p_sfpu::LCONST_1,
-        work_reg,
-        0);  // Add 1 to dest_reg, store in work_reg, takes 2 cycles
-    TTI_SFPNONLINEAR(
-        work_reg,
-        dest_reg,
-        p_sfpnonlinear::RECIP_MODE);  // Read value from work_reg, approximate recip, load back into dest_reg
-}
-
-// Calculates SIGMOID for number of rows of output SFPU ops (Quasar = 2 rows)
-inline void _calculate_sigmoid_sfp_rows_() {
-    TTI_SFPLOAD(
-        p_sfpu::LREG0,
-        p_sfpu::sfpmem::DEFAULT,
-        ADDR_MOD_7,
-        0,
-        0);  // load from dest into lreg[0], uses ADDR_MOD_7 (set to all zeroes)
-
-    _calculate_sigmoid_regs_(
-        p_sfpu::LREG0,
-        p_sfpu::LREG1,
-        p_sfpu::LREG0);  // calculate sigmoid using lreg[0] as src and dest, and lreg[1] as work register
-
-    TTI_SFPSTORE(p_sfpu::LREG0, 0, ADDR_MOD_7, 0, 0);  // store from lreg[0] into dest register
+// Stage-ordered group of N row-pairs, pair j on LREG(2j)/LREG(2j+1); same sigmoid ops as _calculate_silu_group_.
+template <int N>
+inline void _calculate_sigmoid_group_() {
+    static_assert(N >= 1 && N <= 4, "group size limited by LREG file (2 regs per pair)");
+#pragma GCC unroll 4
+    for (int j = 0; j < N; j++) {
+        TT_SFPLOAD(p_sfpu::LREG0 + 2 * j, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /*done*/, j * ckernel::math::SFP_ROWS);
+    }
+#pragma GCC unroll 4
+    for (int j = 0; j < N; j++) {
+        TT_SFPMOV(p_sfpu::LREG0 + 2 * j, p_sfpu::LREG1 + 2 * j, 1 /*instr_mod1*/);
+    }
+#pragma GCC unroll 4
+    for (int j = 0; j < N; j++) {
+        TT_SFPNONLINEAR(p_sfpu::LREG1 + 2 * j, p_sfpu::LREG0 + 2 * j, p_sfpnonlinear::EXP_MODE);
+    }
+#pragma GCC unroll 4
+    for (int j = 0; j < N; j++) {
+        TT_SFPADD(p_sfpu::LCONST_1, p_sfpu::LREG0 + 2 * j, p_sfpu::LCONST_1, p_sfpu::LREG1 + 2 * j, 0 /*instr_mod1*/);
+    }
+#pragma GCC unroll 4
+    for (int j = 0; j < N; j++) {
+        TT_SFPNONLINEAR(p_sfpu::LREG1 + 2 * j, p_sfpu::LREG0 + 2 * j, p_sfpnonlinear::RECIP_MODE);
+    }
+#pragma GCC unroll 4
+    for (int j = 0; j < N; j++) {
+        TT_SFPSTORE(p_sfpu::LREG0 + 2 * j, 0, ADDR_MOD_7, 0 /*done*/, j * ckernel::math::SFP_ROWS);
+    }
+    ckernel::math::_incr_counters_<0x0, 0x0, N * ckernel::math::SFP_ROWS, 0x0>();  // one advance per group
 }
 
 template <int ITERATIONS = SFPU_ITERATIONS>
 inline void _calculate_sigmoid_() {
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        _calculate_sigmoid_sfp_rows_();
-        ckernel::math::_incr_counters_<0x0, 0x0, ckernel::math::SFP_ROWS, 0x0>();  // does the dest_reg++ (increments by
-                                                                                   // 2 rows)
+    constexpr int GROUP = 4;
+#pragma GCC unroll 2
+    for (int d = 0; d < ITERATIONS / GROUP; d++) {
+        _calculate_sigmoid_group_<GROUP>();
+    }
+    if constexpr (ITERATIONS % GROUP != 0) {
+        _calculate_sigmoid_group_<ITERATIONS % GROUP>();
     }
 }
 

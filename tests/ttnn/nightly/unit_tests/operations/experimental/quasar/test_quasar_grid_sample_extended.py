@@ -4,6 +4,8 @@
 
 # Runs the cases of tests/ttnn/nightly/unit_tests/operations/pool/test_grid_sample.py against the quasar copy, ttnn.experimental.quasar.grid_sample.
 
+import os
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -12,6 +14,8 @@ from loguru import logger
 import ttnn
 from tests.ttnn.utils_for_testing import assert_with_pcc
 from ttnn.operations.pool import golden_grid_sample
+
+pytestmark = pytest.mark.use_module_device
 
 try:
     from tracy import signpost
@@ -359,6 +363,10 @@ def test_grid_sample_near_uniform_grid(device, input_shape, mode, align_corners,
     torch.manual_seed(0)
     if grid_shape != (1, 1, 1408, 2) and mode == "nearest":
         pytest.skip("Tensors too large for sharded output which nearest mode supports")
+    if grid_shape == (48, 3567, 8, 2) and ttnn.get_arch_name() == "quasar" and os.getenv("TT_METAL_SIMULATOR"):
+        # This shape puts about 42.8K points on each of ttsim's 32 cores. Hardware wraps its 16-bit tile counters,
+        # which the DFB code expects.
+        pytest.skip("ttsim aborts once a DFB tile counter passes 32768 posts on one core")
 
     batch_size, channels, height, width = input_shape
     _, grid_h, grid_w, _ = grid_shape

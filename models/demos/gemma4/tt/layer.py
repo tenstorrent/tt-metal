@@ -385,7 +385,9 @@ class Gemma4DecoderLayer:
             is_kv_shared: if True, this layer shares KV from source (skip K/V proj + cache update)
             seq_shard: GEMMA4_PREFILL_SEQ_PARALLEL (model._prefill_seq_parallel_applies): ``hidden_states`` and the
                 result are this chip's ``S / tp`` rows; the normed inputs are all-gathered over rows for attention
-                and the MLP, whose partial sums come back reduce-scattered over rows (ccl.py)
+                and the MLP, whose partial sums come back reduce-scattered over rows (ccl.py); a MoE layer gathers
+                its residual once for the MLP, the router and the experts, and the experts' partials come back
+                reduce-scattered too
             kv_write_table: GEMMA4_KV_PAIR_SHARD -- the per-chip write table a pair-sharded global layer's cache
                 writes go through (model.kv_write_table_for), None elsewhere
 
@@ -472,16 +474,26 @@ class Gemma4DecoderLayer:
 
         # 2. MLP + MoE block
         residual = hidden_states
+        # seq_shard on a MoE layer: the router and the experts read every row, so the residual is all-gathered once
+        # and the pre-norms run on the gathered rows
+        moe_rows = (
+            ccl_allgather(residual, self.shared_mlp.mesh_config, self.shared_mlp.ccl_manager, dim=2, consume=False)
+            if seq_shard and self.enable_moe_block
+            else None
+        )
         # GEMMA4_NORM_SHARDED_OUT=1 (dense decode rows): the normed rows land in the DRAM-sharded gate_up matmul's
         # L1 activation layout (the fused tail above does the same for its pre-FF norm)
         gate_up_act = self._sharded_act_layout(self.shared_mlp.gate_up_proj, hidden_states, is_decode)
         normed = (
             self.pre_feedforward_layernorm.forward(hidden_states, out_memory_config=gate_up_act)
             if gate_up_act is not None
-            else self.pre_feedforward_layernorm.forward(hidden_states, prefill=not is_decode)
+            else self.pre_feedforward_layernorm.forward(
+                hidden_states if moe_rows is None else moe_rows, prefill=not is_decode
+            )
         )
         if seq_shard:
-            normed = ccl_allgather(normed, self.shared_mlp.mesh_config, self.shared_mlp.ccl_manager, dim=2)
+            if moe_rows is None:
+                normed = ccl_allgather(normed, self.shared_mlp.mesh_config, self.shared_mlp.ccl_manager, dim=2)
             with deferred_tp_reduce():
                 mlp_output = self.shared_mlp(normed, prefill=True)
             normed.deallocate(True)
@@ -497,12 +509,18 @@ class Gemma4DecoderLayer:
 
             # Router input = pre-MLP residual, expert input = normed residual
             # All on device — no CPU round-trip
-            residual_for_router = residual
+            residual_for_router = residual if moe_rows is None else moe_rows
             expert_input = self.pre_feedforward_layernorm_2.forward(residual_for_router)
 
             # MoE: router(residual) → dense_routing → experts(normed_input, routing)
-            expert_output = self.moe(residual_for_router, expert_input)
+            with deferred_tp_reduce() if moe_rows is not None else contextlib.nullcontext():
+                expert_output = self.moe(residual_for_router, expert_input)
             expert_input.deallocate(True)
+            if moe_rows is not None:
+                moe_rows.deallocate(True)
+                expert_output = ccl_reduce_scatter_rows(
+                    expert_output, self.shared_mlp.mesh_config, self.shared_mlp.ccl_manager
+                )
 
             # post_feedforward_layernorm_2 on expert output
             expert_normed = self.post_feedforward_layernorm_2.forward(expert_output)

@@ -201,6 +201,10 @@ void send(const SenderArgs& args, CONN& conn) {
     constexpr uint32_t group = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kGroup);
     constexpr uint32_t manifest_batch = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kManifestBatch);
     constexpr uint32_t ROWS_PER_PKT = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRowsPerPacket);
+    // (split rows: row_pieces packets a row when the mesh's fabric payload is below a row)
+    constexpr uint32_t row_pieces = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRowPieces);
+    constexpr uint32_t piece_bytes = row_bytes / row_pieces;
+    static_assert(row_pieces == 1 || ROWS_PER_PKT == 1, "a row in pieces is one row a packet");
     constexpr auto out_args = TensorAccessorArgs<0>();
 
     const uint32_t ready_addr = args.ready_addr;
@@ -241,6 +245,7 @@ void send(const SenderArgs& args, CONN& conn) {
         invalidate_l1_cache();
         volatile tt_l1_ptr uint32_t* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_meta));
         const uint32_t rows_l1 = get_read_ptr(cb_rows);
+        uint32_t used = 0;  // (headers of this group's packets, a row in pieces)
         for (uint32_t i = 0; i < group; ++i) {
             const uint32_t w0 = meta[i * META_WORDS], m = meta[i * META_WORDS + 1];
             if (w0 & END) {
@@ -273,8 +278,23 @@ void send(const SenderArgs& args, CONN& conn) {
                     continue;
                 }
             }
-            linear::to_noc_unicast_write(row_bytes, hdr, lay::kSlot.get(w0), out);
-            fabric_mesh::fabric_unicast_noc_unicast_write_with_state(&conn, hdr, rows_l1 + i * row_bytes);
+            if constexpr (row_pieces > 1) {
+                // (a row in pieces: headers in turn, the group's flushed before one is refilled - group packets in
+                // flight, as one packet a row has)
+                for (uint32_t p = 0; p < row_pieces; ++p) {
+                    if (used == group) {
+                        noc_async_writes_flushed();
+                        used = 0;
+                    }
+                    hdr = hdrs[used++];
+                    linear::to_noc_unicast_write(piece_bytes, hdr, lay::kSlot.get(w0), out, p * piece_bytes);
+                    fabric_mesh::fabric_unicast_noc_unicast_write_with_state(
+                        &conn, hdr, rows_l1 + i * row_bytes + p * piece_bytes);
+                }
+            } else {
+                linear::to_noc_unicast_write(row_bytes, hdr, lay::kSlot.get(w0), out);
+                fabric_mesh::fabric_unicast_noc_unicast_write_with_state(&conn, hdr, rows_l1 + i * row_bytes);
+            }
             follow(stager, neighbour, w0, m);
         }
         noc_async_writes_flushed();
