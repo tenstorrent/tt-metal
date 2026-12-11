@@ -80,6 +80,9 @@ constexpr uint32_t CB_X_TILIZED = tt::CBIndex::c_20;
 constexpr uint32_t CB_X_ROW_IDX = tt::CBIndex::c_21;
 // output_row_major with zero_output_row: one output row of zeros (writer-only), the source of the zero-row write.
 constexpr uint32_t CB_ZERO_ROW = tt::CBIndex::c_22;
+// Split-K landing area and token, inside cb_partials_d.
+constexpr uint32_t CB_SK_LAND = tt::CBIndex::c_23;
+constexpr uint32_t CB_SK_TOKEN = tt::CBIndex::c_24;
 
 // Tile columns per DRAM ND shard of a weight tensor, or 0 when it is not ND-sharded (the
 // interleaved default). The kernels take this as a compile-time arg and coalesce a shard row into
@@ -607,6 +610,19 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     const uint32_t d_num_blocks = K_down_tiles_padded / in0_block_w_d;
     const uint32_t d_out_block_num_tiles = per_core_M * per_core_N_d;
 
+    // Split-K for small ungated experts; shape gates below.
+    constexpr uint32_t kIn1UpSlots = 2;
+    const uint32_t sk_num_blocks = gu_num_blocks / GRID_Y;
+    const bool split_k = !gated && partials_df == tt::DataFormat::Float32 && !op.fuse_bias &&
+                         gu_num_blocks % GRID_Y == 0 && sk_num_blocks % kIn1UpSlots == 0 &&
+                         GRID_Y * per_core_N_gu <= d_out_block_num_tiles;
+    TT_FATAL(
+        !split_k || per_core_M <= GRID_Y,
+        "unified_routed_expert_ffn: split-K needs per_core_M ({}) <= GRID_Y ({}): row m of an expert reduces on "
+        "the core of grid row m",
+        per_core_M,
+        GRID_Y);
+
     // -------------------------- compute grid ------------------------------
     const CoreRange core_range({0, 0}, {GRID_X - 1, GRID_Y - 1});
     const CoreRangeSet core_range_set{core_range};
@@ -746,6 +762,9 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     const uint32_t down_done_sem_id = kEnableSplitDown ? add_semaphore() : 0;
     const uint32_t up_go_sem_id = (up_mode == 2) ? add_semaphore() : 0;
     const uint32_t up_done_sem_id = (up_mode == 2) ? add_semaphore() : 0;
+    // Split-K: landing invites and arrivals, both monotonic.
+    const uint32_t sk_invite_sem_id = split_k ? add_semaphore() : 0;
+    const uint32_t sk_landed_sem_id = split_k ? add_semaphore() : 0;
 
     // -------------------------- circular buffers --------------------------
     // Double-buffered DRAM-streamed inputs.
@@ -787,7 +806,7 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     if (gated) {
         make_cb(CB_IN1_GATE, gate_df, /*tiles=*/gu_in1_block_num_tiles * 2, gate_tile_size);
     }
-    make_cb(CB_IN1_UP, up_df, /*tiles=*/gu_in1_block_num_tiles * 2, up_tile_size);
+    make_cb(CB_IN1_UP, up_df, /*tiles=*/gu_in1_block_num_tiles * kIn1UpSlots, up_tile_size);
     make_cb(CB_IN1_DOWN, down_df, /*tiles=*/d_in1_block_num_tiles * 2, down_tile_size);
     // Intermediate L1 buffers hold one full per-core block each.
     if (gated) {
@@ -815,6 +834,15 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
         partials_df,
         /*tiles=*/d_out_block_num_tiles,
         partials_tile_size);
+    if (split_k) {
+        for (const uint32_t cb : {CB_SK_LAND, CB_SK_TOKEN}) {
+            desc.cbs.back().format_descriptors.push_back(tt::tt_metal::CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(cb),
+                .data_format = partials_df,
+                .page_size = partials_tile_size,
+            });
+        }
+    }
     make_cb(
         CB_OUT,
         out_df,
@@ -871,7 +899,7 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     if (gated) {
         check_ring("cb_in1_gate", gu_in1_block_num_tiles * 2, gu_in1_block_num_tiles);
     }
-    check_ring("cb_in1_up", gu_in1_block_num_tiles * 2, gu_in1_block_num_tiles);
+    check_ring("cb_in1_up", gu_in1_block_num_tiles * kIn1UpSlots, gu_in1_block_num_tiles);
     check_ring("cb_in1_down", d_in1_block_num_tiles * 2, d_in1_block_num_tiles);
 
     // Scratch CBs for the device-side count lookup. The reader does a single
@@ -1057,7 +1085,13 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     reader_kernel_desc.core_ranges = core_range_set;
     reader_kernel_desc.compile_time_args = std::move(reader_ct_args);
     reader_kernel_desc.defines = std::move(reader_defines);
-    reader_kernel_desc.named_compile_time_args = {{"cb_x_tilized", CB_X_TILIZED}, {"buffer_rows", buffer_rows}};
+    reader_kernel_desc.named_compile_time_args = {
+        {"cb_x_tilized", CB_X_TILIZED},
+        {"buffer_rows", buffer_rows},
+        {"split_k", static_cast<uint32_t>(split_k)},
+        {"cb_partials_up", CB_PARTIALS_UP},
+        {"cb_sk_land", CB_SK_LAND},
+        {"cb_sk_token", CB_SK_TOKEN}};
     reader_kernel_desc.config = tt::tt_metal::ReaderConfigDescriptor{};
 
     // Writer compile-time args (must match writer's get_compile_time_arg_val order).
@@ -1135,7 +1169,8 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     writer_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
     writer_kernel_desc.core_ranges = core_range_set;
     writer_kernel_desc.compile_time_args = std::move(writer_ct_args);
-    writer_kernel_desc.named_compile_time_args = {{"buffer_rows", buffer_rows}};
+    writer_kernel_desc.named_compile_time_args = {
+        {"buffer_rows", buffer_rows}, {"split_k", static_cast<uint32_t>(split_k)}};
     if (!gated) {
         writer_kernel_desc.defines.emplace_back("UNGATED", "1");
     }
@@ -1220,6 +1255,9 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
         // (adaptive_chunk::clamp_count_tiles). Reader and writer take it as a
         // positional CT arg; compute has no free positional slot, so it is named.
         {"m_tiles_full", M_tiles_full},
+        {"split_k", static_cast<uint32_t>(split_k)},
+        {"cb_sk_land", CB_SK_LAND},
+        {"cb_sk_token", CB_SK_TOKEN},
     };
     if (fuse_bias) {
         compute_named_args.emplace_back("cb_gate_bias", CB_GATE_BIAS);
@@ -1272,6 +1310,9 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
         for (const uint32_t cb : {CB_PARTIALS_GU, CB_PARTIALS_UP, CB_PARTIALS_D}) {
             unpack_to_dest_mode[cb] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
         }
+    }
+    if (split_k) {
+        unpack_to_dest_mode[CB_SK_LAND] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
     }
 
     tt::tt_metal::KernelDescriptor compute_kernel_desc;
@@ -1435,6 +1476,16 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
             const auto noc = device->worker_core_from_logical_core(CoreCoord{gxi, gy});
             reader_args.push_back(static_cast<uint32_t>(noc.x));
             reader_args.push_back(static_cast<uint32_t>(noc.y));
+        }
+        // Split-K: its semaphores, then the N-column NoC table.
+        if (split_k) {
+            reader_args.push_back(sk_invite_sem_id);
+            reader_args.push_back(sk_landed_sem_id);
+            for (uint32_t gyi = 0; gyi < GRID_Y; ++gyi) {
+                const auto noc = device->worker_core_from_logical_core(CoreCoord{gx, gyi});
+                reader_args.push_back(static_cast<uint32_t>(noc.x));
+                reader_args.push_back(static_cast<uint32_t>(noc.y));
+            }
         }
         tt::tt_metal::KernelDescriptor::RTArgList reader_rt_args;
         reader_rt_args.append(reader_args);

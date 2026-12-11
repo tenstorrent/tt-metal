@@ -471,6 +471,17 @@ void kernel_main() {
     Semaphore<> mcast_done_sem(get_arg_val<uint32_t>(MCAST_SEM_RT + 1));
     uint32_t mc_seq = 0;
 
+    // Split-K: sems, then the N-column NoC table.
+    constexpr bool split_k = get_named_compile_time_arg_val("split_k") != 0;
+    constexpr uint32_t SK_RT = M_ROW_NOC_RT_OFFSET + 2 * GRID_X_NOC;
+    constexpr uint32_t SK_PEERS_RT = SK_RT + 2;
+    constexpr uint32_t sk_land_tiles = per_core_M_max * per_core_N_d;
+    CircularBuffer cb_partials_up_obj(get_named_compile_time_arg_val("cb_partials_up"));
+    CircularBuffer cb_sk_land_obj(get_named_compile_time_arg_val("cb_sk_land"));
+    CircularBuffer cb_sk_token_obj(get_named_compile_time_arg_val("cb_sk_token"));
+    uint32_t sk_invites = 0;
+    uint32_t sk_landed = 0;
+
     // ======================= per-local-expert loop =======================
     // Per expert we resolve its global id (idx_table[e]), token count
     // (counts[global_id]), region offset (start[global_id]) and per-expert
@@ -511,6 +522,7 @@ void kernel_main() {
         // per_core_M to the remainder, so per_core_M is per-chunk (see the chunk
         // loop) and adapts to each expert's own load with minimal phantom work.
         const uint32_t effective_chunks = adaptive_chunk::num_chunks(count_tiles, chunk_M_max);
+        const bool sk = split_k && adaptive_chunk::split_k(count_tiles, per_core_M_max);
 
         // x-read row offset: this expert's rows begin at start[global_id].
         // Convert the token row to a tile-page offset (row_tile * K_gate_tiles)
@@ -597,6 +609,11 @@ void kernel_main() {
         // are max_chunk; the tail is last, so its start is num_full*max_chunk too).
         const uint32_t per_core_M = adaptive_chunk::per_core_M_for_chunk(chunk, count_tiles, chunk_M_max);
         const uint32_t this_core_first_row = chunk * chunk_M_max + my_mt * per_core_M;
+        // Split-K: all rows, this grid row's K-blocks.
+        const uint32_t x_first_row = sk ? 0 : this_core_first_row;
+        const uint32_t x_rows_max = sk ? count_tiles : per_core_M;
+        const uint32_t up_blocks = sk ? num_blocks_gu / adaptive_chunk::kGridY : num_blocks_gu;
+        const uint32_t up_block0 = sk ? my_mt * up_blocks : 0;
 
         // x_indexed: this M-row's x-row ids for the chunk, read once and reused by every gate/up K-block. x_indexed
         // needs a ROW_MAJOR x (tilize_once), whose K-block owner rotates over the M-row's cores, so every core reads
@@ -605,10 +622,10 @@ void kernel_main() {
         // vector's length: a region offset + count past it is a caller bug, and the rows it would cover keep stale
         // ids (checked against x_rows below, and their output tiles fall outside the output).
         if constexpr (x_indexed) {
-            const uint32_t first_entry = x_start_stick + this_core_first_row * TILE_HEIGHT;
-            if (this_core_first_row < count_tiles && first_entry < x_row_index_len) {
-                const uint32_t remaining_tile_rows = count_tiles - this_core_first_row;
-                const uint32_t index_tile_rows = remaining_tile_rows < per_core_M ? remaining_tile_rows : per_core_M;
+            const uint32_t first_entry = x_start_stick + x_first_row * TILE_HEIGHT;
+            if (x_first_row < count_tiles && first_entry < x_row_index_len) {
+                const uint32_t remaining_tile_rows = count_tiles - x_first_row;
+                const uint32_t index_tile_rows = remaining_tile_rows < x_rows_max ? remaining_tile_rows : x_rows_max;
                 const uint32_t wanted_entries = index_tile_rows * TILE_HEIGHT;
                 const uint32_t left_entries = x_row_index_len - first_entry;
                 ASSERT(wanted_entries <= left_entries);
@@ -640,8 +657,8 @@ void kernel_main() {
         // are dropped downstream. A fully padding M-row multicasts no data, only the
         // valid sem, so receivers still advance.
         const uint32_t valid_tile_rows =
-            (this_core_first_row < count_tiles)
-                ? ((count_tiles - this_core_first_row < per_core_M) ? (count_tiles - this_core_first_row) : per_core_M)
+            (x_first_row < count_tiles)
+                ? ((count_tiles - x_first_row < x_rows_max) ? (count_tiles - x_first_row) : x_rows_max)
                 : 0;
         // tilize_once: read gate/up K-block b's bf16 sticks into this core's cb_x_rm for
         // its compute to tilize. Only rows < count_tiles are read, and within the last
@@ -656,11 +673,11 @@ void kernel_main() {
         // than the tilize it saved at small per_core_M.
         auto issue_x_rm_block = [&](uint32_t b) {
             constexpr uint32_t rm_kblock_bytes = in0_block_w_gu * TILE_HEIGHT * X_RM_ELEM_BYTES;
-            const uint32_t col_off_bytes = b * rm_kblock_bytes;
+            const uint32_t col_off_bytes = (up_block0 + b) * rm_kblock_bytes;
             cb_x_rm_obj.reserve_back(g_in0_block_tiles_max);
             uint32_t l1_x = cb_x_rm_obj.get_write_ptr();
             for (uint32_t m = 0; m < valid_tile_rows; ++m) {
-                const uint32_t row_base = (this_core_first_row + m) * TILE_HEIGHT;
+                const uint32_t row_base = (x_first_row + m) * TILE_HEIGHT;
                 const uint32_t real_r =
                     (row_base + TILE_HEIGHT <= count_value) ? TILE_HEIGHT : (count_value - row_base);
                 for (uint32_t r = 0; r < real_r; ++r) {
@@ -693,7 +710,7 @@ void kernel_main() {
         };
         const uint32_t x_period = adaptive_chunk::x_owner_period(GRID_X_NOC, my_mt);
         const auto x_owner_of = [&](uint32_t b) { return adaptive_chunk::x_owner_col(b, GRID_X_NOC, my_mt, x_period); };
-        const auto owns_x = [&](uint32_t b) { return b < num_blocks_gu && x_owner_of(b) == my_nt_gu; };
+        const auto owns_x = [&](uint32_t b) { return b < up_blocks && x_owner_of(b) == my_nt_gu; };
         constexpr uint32_t kAhead = adaptive_chunk::kXTilizeLookahead;
         if constexpr (tilize_once) {
             // Blocks below A have nothing to hide behind: their owners read them to
@@ -708,7 +725,21 @@ void kernel_main() {
             }
         }
 
-        for (uint32_t kb = 0; kb < num_blocks_gu; ++kb) {
+        // N-OOB hidden padding columns (col >= N_gate_tiles_full == down's K_down_tiles)
+        // are left UNWRITTEN: their gate output lands on a down K position the down
+        // matmul never reduces (see the compute's real_k_tiles bound), so the stale L1
+        // is dropped. Mirrors the down-weight K-OOB skip below.
+        const uint32_t gate_col0 = my_nt_gu * per_core_N_gu;
+        const uint32_t gate_col_end =
+            (gate_col0 + per_core_N_gu < N_gate_tiles_full) ? gate_col0 + per_core_N_gu : N_gate_tiles_full;
+        if constexpr (writer_mcasts_in1) {
+            // Writer may still multicast from cb_in1_up.
+            if (sk && is_in1_sender) {
+                mcast_done_sem.wait_min(mc_seq);
+            }
+        }
+
+        for (uint32_t kb = 0; kb < up_blocks; ++kb) {
             // tilize_once ownership of this K-block.
             const uint32_t x_owner_gx = x_owner_of(kb);
             const bool is_x_owner = tilize_once && (my_nt_gu == x_owner_gx);
@@ -753,7 +784,7 @@ void kernel_main() {
                     in0_ready_sem.up(noc, in0_sender_nx, in0_sender_ny, 1);
                 }
             }
-            if (!is_in1_sender) {
+            if (!sk && !is_in1_sender) {
                 in1_valid_sem.set(0);
                 in1_ready_sem.up(noc, in1_sender_nx, in1_sender_ny, 1);
             }
@@ -809,9 +840,9 @@ void kernel_main() {
                 // row, and the writer drops every row >= count_tiles (its
                 // `row < count_tiles` guard), so it never reaches the output.
                 for (uint32_t m = 0; m < valid_tile_rows; ++m) {
-                    const uint32_t row = this_core_first_row + m;
+                    const uint32_t row = x_first_row + m;
                     for (uint32_t k = 0; k < in0_block_w_gu; ++k) {
-                        const uint32_t col = kb * in0_block_w_gu + k;
+                        const uint32_t col = (up_block0 + kb) * in0_block_w_gu + k;
                         // x_start_tile_idx offsets into this expert's region
                         // of a shared buffer (0 when x is per-expert).
                         const uint32_t tile_idx = x_start_tile_idx + row * K_gate_tiles + col;
@@ -856,7 +887,24 @@ void kernel_main() {
                     noc, in0_mcast_nx_start, in0_mcast_ny_start, in0_mcast_nx_end, in0_mcast_ny_end, in0_num_receivers);
             }
 
-            if (is_in1_sender) {
+            if (sk) {
+                // Own K-slice; rows rotated per grid row.
+                const uint32_t l1_w_up = cb_in1_up_obj.get_write_ptr();
+                for (uint32_t i = 0; i < in0_block_w_gu; ++i) {
+                    const uint32_t k = (i + my_mt) % in0_block_w_gu;
+                    GuRuns::read(
+                        noc_read,
+                        up_acc,
+                        (up_block0 + kb) * in0_block_w_gu + k,
+                        N_gate_tiles_full,
+                        gate_col0,
+                        gate_col_end,
+                        l1_w_up + k * per_core_N_gu * up_tile_bytes,
+                        up_tile_bytes);
+                }
+                noc_read.async_read_barrier();
+                cb_in1_up_obj.push_back(g_in1_block_num_tiles);
+            } else if (is_in1_sender) {
                 if constexpr (writer_mcasts_in1) {
                     // The writer multicasts, so it owns the receivers' ready handshake. This
                     // RISC only needs its own slot back: cb_in1_* is double-buffered, so the
@@ -873,13 +921,6 @@ void kernel_main() {
                     in1_ready_sem.set(0);
                 }
 
-                // N-OOB hidden padding columns (col >= N_gate_tiles_full == down's K_down_tiles)
-                // are left UNWRITTEN: their gate output lands on a down K position the down
-                // matmul never reduces (see the compute's real_k_tiles bound), so the stale L1
-                // is dropped. Mirrors the down-weight K-OOB skip below.
-                const uint32_t gate_col0 = my_nt_gu * per_core_N_gu;
-                const uint32_t gate_col_end =
-                    (gate_col0 + per_core_N_gu < N_gate_tiles_full) ? gate_col0 + per_core_N_gu : N_gate_tiles_full;
 #ifndef UNGATED
                 // DRAM read gate region first.
                 uint32_t l1_w_gate = cb_in1_gate_obj.get_write_ptr();
@@ -1005,7 +1046,7 @@ void kernel_main() {
                 in0_valid_sem.wait(IN0_VALID);
                 x_stage_obj.push_back(g_in0_block_tiles_max);
             }
-            if (!is_in1_sender) {
+            if (!sk && !is_in1_sender) {
                 in1_valid_sem.wait(IN1_VALID);
 #ifndef UNGATED
                 cb_in1_gate_obj.push_back(g_in1_block_num_tiles);
@@ -1018,6 +1059,54 @@ void kernel_main() {
                 if (owns_x(kb + kAhead + 2)) {
                     issue_x_rm_block(kb + kAhead + 2);
                 }
+            }
+        }
+
+        // Row m's fp32 partials go to row m.
+        if (sk) {
+            Semaphore<> sk_invite_sem(get_arg_val<uint32_t>(SK_RT));
+            Semaphore<> sk_landed_sem(get_arg_val<uint32_t>(SK_RT + 1));
+            const uint32_t slice_bytes = per_core_N_gu * cb_partials_up_obj.get_tile_size();
+            // Partials final, previous down phase done.
+            cb_sk_token_obj.wait_front(1);
+            cb_sk_token_obj.pop_front(1);
+            const bool sk_worker = my_mt < count_tiles;
+            if (sk_worker) {
+                cb_sk_land_obj.reserve_back(sk_land_tiles);
+                for (uint32_t r = 0; r < adaptive_chunk::kGridY; ++r) {
+                    sk_invite_sem.up(
+                        noc,
+                        get_arg_val<uint32_t>(SK_PEERS_RT + 2 * r + 0),
+                        get_arg_val<uint32_t>(SK_PEERS_RT + 2 * r + 1),
+                        1);
+                }
+            }
+            sk_invites += count_tiles;
+            sk_invite_sem.wait_min(sk_invites);
+            const uint32_t dst = cb_sk_land_obj.get_write_ptr() + my_mt * slice_bytes;
+            for (uint32_t m = 0; m < count_tiles; ++m) {
+                noc.async_write(
+                    CoreLocalMem<uint32_t>(cb_partials_up_obj.get_write_ptr() + m * slice_bytes),
+                    UnicastEndpoint{},
+                    slice_bytes,
+                    {},
+                    {.noc_x = get_arg_val<uint32_t>(SK_PEERS_RT + 2 * m + 0),
+                     .noc_y = get_arg_val<uint32_t>(SK_PEERS_RT + 2 * m + 1),
+                     .addr = dst});
+            }
+            // Slices land before their arrival counts.
+            noc.async_write_barrier();
+            for (uint32_t m = 0; m < count_tiles; ++m) {
+                sk_landed_sem.up(
+                    noc,
+                    get_arg_val<uint32_t>(SK_PEERS_RT + 2 * m + 0),
+                    get_arg_val<uint32_t>(SK_PEERS_RT + 2 * m + 1),
+                    1);
+            }
+            if (sk_worker) {
+                sk_landed += adaptive_chunk::kGridY;
+                sk_landed_sem.wait_min(sk_landed);
+                cb_sk_land_obj.push_back(sk_land_tiles);
             }
         }
 

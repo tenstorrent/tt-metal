@@ -119,6 +119,8 @@
 #ifdef RELU_SQUARED
 // Computes relu(up)^2.
 #include "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/unified_routed_expert_ffn/device/kernels/compute/relu_squared_sfpu.h"
+// Split-K's fp32 column sum.
+#include "api/compute/eltwise_binary_sfpu.h"
 #endif
 
 // Plain SiLU (no variant define): evaluate silu(gate) * up as one binary SFPU op over the raw
@@ -470,7 +472,6 @@ template <
     uint32_t in1_num_subblocks,
     uint32_t in1_block_num_tiles,
     uint32_t in1_per_core_w,
-    uint32_t num_blocks,
     uint32_t out_subblock_h,
     uint32_t out_subblock_w,
     uint32_t out_subblock_num_tiles,
@@ -492,7 +493,8 @@ FORCE_INLINE void matmul_phase_fused_gu(
     uint32_t n_subblocks,
     uint32_t my_gx,
     uint32_t my_gy,
-    uint32_t grid_x) {
+    uint32_t grid_x,
+    uint32_t num_blocks) {
     // No real_k_tiles bound here, unlike the down phase: the host asserts
     // K_gate_tiles % in0_block_w == 0, so the gate/up K-loop covers the reduction
     // dim exactly and there is no padded K position to skip. This phase's padding
@@ -976,6 +978,67 @@ FORCE_INLINE void unary_activation_phase(
     }
     partials_cb.pop_front(EFF_OUT_MAX);
 }
+
+// Split-K phase 3: column fp32 sum, then relu^2.
+template <uint32_t out_block_num_tiles, uint32_t per_core_N, uint32_t num_slices, uint32_t land_tiles>
+FORCE_INLINE void split_k_activation_phase(
+    uint32_t prev_srcA_cb_id,
+    uint32_t partials_cb_id,
+    uint32_t token_cb_id,
+    uint32_t land_cb_id,
+    uint32_t activated_cb_id,
+    bool is_worker) {
+    // Two DEST tiles per column: sum, operand.
+    constexpr uint32_t kCols = (DST_ACCUM_MODE ? 4u : 8u) / 2;
+
+    CircularBuffer partials_cb(partials_cb_id);
+    CircularBuffer token_cb(token_cb_id);
+    CircularBuffer land_cb(land_cb_id);
+    CircularBuffer activated_cb(activated_cb_id);
+
+    // The reader sends partials once this lands.
+    token_cb.reserve_back(1);
+    token_cb.push_back(1);
+    partials_cb.wait_front(out_block_num_tiles);
+    partials_cb.pop_front(out_block_num_tiles);
+
+    uint32_t eff_out_tiles = 0;
+    if (is_worker) {
+        land_cb.wait_front(land_tiles);
+        pack_reconfig_data_format(activated_cb_id);
+        reconfig_data_format_srca(prev_srcA_cb_id, land_cb_id);
+        add_binary_tile_init();
+        copy_init(land_cb_id);
+        for (uint32_t n0 = 0; n0 < per_core_N; n0 += kCols) {
+            const uint32_t c = (per_core_N - n0 < kCols) ? per_core_N - n0 : kCols;
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < c; ++j) {
+                copy_tile(land_cb_id, n0 + j, 2 * j);
+                for (uint32_t s = 1; s < num_slices; ++s) {
+                    copy_tile(land_cb_id, s * per_core_N + n0 + j, 2 * j + 1);
+                    add_binary_tile(2 * j, 2 * j + 1, 2 * j);
+                }
+                relu_squared_tile(2 * j);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            activated_cb.reserve_back(c);
+            for (uint32_t j = 0; j < c; ++j) {
+                pack_tile(2 * j, activated_cb_id);
+            }
+            activated_cb.push_back(c);
+            tile_regs_release();
+        }
+        land_cb.pop_front(land_tiles);
+        eff_out_tiles = per_core_N;
+    }
+    // Pad to the constant block (pointer-only).
+    const uint32_t pad = out_block_num_tiles - eff_out_tiles;
+    if (pad > 0) {
+        activated_cb.reserve_back(pad);
+        activated_cb.push_back(pad);
+    }
+}
 #endif
 
 // eff_out_tiles = number of valid output tiles this core produces this chunk
@@ -1147,6 +1210,10 @@ void kernel_main() {
     constexpr uint32_t cb_x_rm = get_named_compile_time_arg_val("cb_x_rm");
     // bf8_b staging an owner core tilizes into; its reader multicasts it to the M-row.
     constexpr uint32_t cb_x_tilized = get_named_compile_time_arg_val("cb_x_tilized");
+    constexpr bool split_k = get_named_compile_time_arg_val("split_k") != 0;
+    constexpr uint32_t cb_sk_land = get_named_compile_time_arg_val("cb_sk_land");
+    constexpr uint32_t cb_sk_token = get_named_compile_time_arg_val("cb_sk_token");
+    constexpr uint32_t per_core_M_max = chunk_M_max / adaptive_chunk::kGridY;
 #ifdef FUSE_BIAS
     constexpr uint32_t cb_gate_bias = get_named_compile_time_arg_val("cb_gate_bias");
     constexpr uint32_t cb_up_bias = get_named_compile_time_arg_val("cb_up_bias");
@@ -1245,6 +1312,7 @@ void kernel_main() {
             adaptive_chunk::clamp_count_tiles(count_tiles_raw, chunk_M_max, num_chunks_max, m_tiles_full);
         ASSERT(count_tiles == count_tiles_raw);
         const uint32_t effective_chunks = adaptive_chunk::num_chunks(count_tiles, chunk_M_max);
+        const bool sk = split_k && adaptive_chunk::split_k(count_tiles, per_core_M_max);
 
         for (uint32_t chunk = 0; chunk < effective_chunks; ++chunk) {
             // Per-chunk per_core_M (per_core_M_max for full chunks, a smaller divisor
@@ -1255,6 +1323,9 @@ void kernel_main() {
             // per_core_N_gu since gu_out_subblock_h == 1).
             const uint32_t re_m_valid = adaptive_chunk::per_core_M_for_chunk(chunk, count_tiles, chunk_M_max);
             const uint32_t re_eff_out_gu = re_m_valid * g_in1_num_subblocks * gu_out_subblock_num_tiles;
+            // Split-K: all rows, this grid row's K-blocks.
+            const uint32_t up_m = sk ? count_tiles : re_m_valid;
+            const uint32_t up_blocks = sk ? g_num_blocks / adaptive_chunk::kGridY : g_num_blocks;
             //
             // matmul_block_init only re-programs addressing, not SrcA/SrcB formats. On
             // chunk >= 1 the unpacker is left on multiply_phase's operands, so reset it
@@ -1282,7 +1353,6 @@ void kernel_main() {
                 g_in1_num_subblocks,
                 g_in1_block_num_tiles,
                 g_in1_per_core_w,
-                g_num_blocks,
                 gu_out_subblock_h,
                 gu_out_subblock_w,
                 gu_out_subblock_num_tiles,
@@ -1297,11 +1367,12 @@ void kernel_main() {
                 cb_partials_up,
                 cb_gate_intermed,
                 cb_up_intermed,
-                /*m_subblocks=*/re_m_valid,
+                /*m_subblocks=*/up_m,
                 /*n_subblocks=*/gu_valid_n_subblocks,
                 my_gx,
                 my_gy,
-                grid_x);
+                grid_x,
+                up_blocks);
 
 #ifdef FUSED_BINARY_ACT
             // Phase 3: fused activation on the raw bf16 accumulators -> cb_activated.
@@ -1313,7 +1384,16 @@ void kernel_main() {
             (void)cb_up_intermed;
 #elif defined(UNGATED)
             // Phase 3: unary activation on the up accumulator.
-            unary_activation_phase<gu_out_block_num_tiles>(cb_in1_up, cb_partials_up, cb_activated, re_eff_out_gu);
+            if (sk) {
+                split_k_activation_phase<
+                    gu_out_block_num_tiles,
+                    g_in1_per_core_w,
+                    adaptive_chunk::kGridY,
+                    d_out_block_num_tiles>(
+                    cb_in1_up, cb_partials_up, cb_sk_token, cb_sk_land, cb_activated, my_gy < count_tiles);
+            } else {
+                unary_activation_phase<gu_out_block_num_tiles>(cb_in1_up, cb_partials_up, cb_activated, re_eff_out_gu);
+            }
 #else
             // Phase 3: elementwise multiply (cb_gate_intermed is silu(partials_gu)
             // in bf8; cb_partials_up is the up matmul accumulator in bf16). The

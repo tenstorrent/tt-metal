@@ -168,6 +168,11 @@ inline uint32_t count_in_band(uint32_t count_value, uint32_t min_tokens, uint32_
     return (count_value < min_tokens || count_value > max_tokens) ? 0u : count_value;
 }
 
+// Split-K expert: one chunk, all rows per core.
+inline bool split_k(uint32_t count_tiles, uint32_t per_core_M_max) {
+    return count_tiles >= 1 && count_tiles <= per_core_M_max;
+}
+
 // Number of chunks for `count_tiles`: full chunks of max_chunk + one tail chunk.
 inline uint32_t num_chunks(uint32_t count_tiles, uint32_t max_chunk) {
     if (count_tiles < 1) {

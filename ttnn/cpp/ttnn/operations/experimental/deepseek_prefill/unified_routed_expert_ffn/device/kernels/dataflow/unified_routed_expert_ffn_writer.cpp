@@ -149,6 +149,7 @@ void kernel_main() {
     constexpr uint32_t max_active_tokens = get_compile_time_arg_val(29);
     // Rows the expert regions may span.
     constexpr uint32_t buffer_rows = get_named_compile_time_arg_val("buffer_rows");
+    constexpr bool split_k = get_named_compile_time_arg_val("split_k") != 0;
     // Tile columns per DRAM ND shard of the weight tensors, 0 when they are DRAM-interleaved;
     // see the reader and weight_runs.hpp. Must match the reader's values — both RISCs read the
     // same tensors.
@@ -299,6 +300,8 @@ void kernel_main() {
         // and compute kernels run, so all three agree on the row mapping (a
         // mismatch would emit this expert's rows at the wrong token offsets).
         const uint32_t effective_chunks = adaptive_chunk::num_chunks(count_tiles, chunk_M_max);
+        // Split-K: every core reads its own up.
+        const bool sk = split_k && adaptive_chunk::split_k(count_tiles, per_core_M_max);
         const uint32_t row_offset_tiles = start_ptr[global_expert_id] / TILE_HEIGHT;
 
         for (uint32_t chunk = 0; chunk < effective_chunks; ++chunk) {
@@ -311,7 +314,7 @@ void kernel_main() {
                 // `up` slice on NoC 1 into it, then signal up_done so the reader
                 // mcasts on NoC 0. Only a NoC-1 DRAM read here (fabric-safe); the
                 // reader owns cb_in1_up reserve/push.
-                if (is_up_sender) {
+                if (is_up_sender && !sk) {
                     // The CB write pointer is PER-RISC and the reader owns push, so
                     // the writer's get_write_ptr never advances. Replicate the
                     // reader's cadence: cb_in1_up is double-buffered, one push per
