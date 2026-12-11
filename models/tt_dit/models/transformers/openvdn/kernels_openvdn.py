@@ -1147,6 +1147,7 @@ def readout_fused(
     head_major: int = 0,
     gate_mode: int = 3,
     pack_round: bool = False,
+    gate_rows: tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor] | None = None,
 ) -> ttnn.Tensor:
     """The readout from the raw q rows, one launch: per (frame, head) and 32-row block, the q features
     `bf16(l2_normalize(silu(q)))`, then `RMSNorm(q^ @ state^T) * w`, written token-major into `out` like `readout`.
@@ -1164,15 +1165,22 @@ def readout_fused(
     head_major: units in head-major order dealt to the cores sorted by column, ascending (1) or descending (2),
     so each head's units (and their DRAM banks) sit on one side of the grid; 0: frame-major, row-major cores.
     gate_mode: 2 the gate to fp32 through L1 before it meets the readout in DST, 3 copied straight (bf16).
-    pack_round: the packer rounds the gated product to bf16 instead of typecast_tile (differs on exact ties)."""
+    pack_round: the packer rounds the gated product to bf16 instead of typecast_tile (differs on exact ties).
+    gate_rows: `(gate_down rows [1, 1, R, 128], gate_up weight [128, h 128], bias [1, h 128])` bf16, instead of
+    `gate`: the kernel computes `sigmoid(gate_up(gate_down))` for these heads itself, as the TTNN chain does."""
     device = q_rows.device()
     frames, heads = state.shape[0], state.shape[1]
     assert list(state.shape)[2:] == [128, 128] and state.dtype == ttnn.float32
     assert q_rows.dtype == ttnn.bfloat16 and q_rows.shape[-1] == heads * 128
+    if gate_rows is not None:
+        assert gate is None
+        gate = gate_rows[0]
+        assert list(gate_rows[1].shape) == [128, heads * 128] and gate.shape[-1] == 128
     assert out.dtype == (ttnn.float32 if gate is None else ttnn.bfloat16)
     assert list(out.shape)[-2:] == list(q_rows.shape)[-2:]
     if gate is not None:
-        assert gate.dtype == ttnn.bfloat16 and list(gate.shape)[-2:] == list(q_rows.shape)[-2:]
+        assert gate.dtype == ttnn.bfloat16 and gate.shape[-2] == q_rows.shape[-2]
+        assert gate_rows is not None or gate.shape[-1] == q_rows.shape[-1]
     assert row0 % TILE == 0 and frame_stride % TILE == 0 and 1 <= q_batch <= frame_stride // TILE
     assert row0 + frames * frame_stride <= q_rows.shape[-2], "frames past the end of q"
     rt = frame_stride // TILE
@@ -1196,6 +1204,8 @@ def readout_fused(
             frame_stride // TILE,
             0 if gate is None else gate.buffer_address(),
             frames,
+            0 if gate_rows is None else gate_rows[1].buffer_address(),
+            0 if gate_rows is None else gate_rows[2].buffer_address(),
         ]
         writer_rt[core.x][core.y] = [
             out.buffer_address(),
@@ -1207,7 +1217,7 @@ def readout_fused(
             frame_stride // TILE,
             frames,
         ]
-        compute_rt[core.x][core.y] = [n, first, rt]
+        compute_rt[core.x][core.y] = [n, first, rt, heads, frames, int(head_major != 0)]
 
     f32, bf16 = ttnn.float32, ttnn.bfloat16
     cbs = [
@@ -1225,6 +1235,14 @@ def readout_fused(
         if gate_pass:
             cbs.append(_cb(8, f32, 4, core_set))  # the RMSNorm output before the gate
         cbs.append(_cb(9, f32, 4, core_set))  # the gate in fp32
+        if gate_rows is not None:
+            cbs += [
+                _cb(10, bf16, 8, core_set),  # gate_down rows
+                _cb(11, bf16, 32, core_set),  # gate_up weight, both heads
+                _cb(12, bf16, 8, core_set),  # gate_up bias tiles
+                _cb(13, f32, 4, core_set),  # gate_up product
+                _cb(14, bf16, 4, core_set),  # gate_up output
+            ]
     config = _compute_config([1, 2, 8, 9])  # 8, 9: fp32 readout and gate (gated)
     config.dst_full_sync_en = True
     reader_config, writer_config = ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor()
@@ -1240,8 +1258,9 @@ def readout_fused(
             kernel_source=f"{KERNEL_DIR}/readout_fused_reader.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core_set,
-            compile_time_args=[q_batch, int(gate is not None), int(head_major != 0)]
-            + _accessor_args(q_rows, state, weight_rows, q_rows if gate is None else gate),
+            compile_time_args=[q_batch, int(gate is not None), int(head_major != 0), int(gate_rows is not None)]
+            + _accessor_args(q_rows, state, weight_rows, q_rows if gate is None else gate)
+            + _accessor_args(*((q_rows, q_rows) if gate_rows is None else gate_rows[1:])),
             runtime_args=reader_rt,
             config=reader_config,
         ),
@@ -1257,12 +1276,16 @@ def readout_fused(
             kernel_source=f"{KERNEL_DIR}/readout_fused_compute.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core_set,
-            compile_time_args=[int(lofi_lo), skip | (16 if pack_round else 0), 0 if gate is None else (1 if gate_pass else gate_mode)],
+            compile_time_args=[
+                int(lofi_lo),
+                skip | (16 if pack_round else 0),
+                0 if gate is None else 4 if gate_rows is not None else 1 if gate_pass else gate_mode,
+            ],
             runtime_args=compute_rt,
             config=config,
         ),
     ]
-    io = [q_rows, state, weight_rows] + ([] if gate is None else [gate]) + [out]
+    io = [q_rows, state, weight_rows] + ([] if gate is None else [gate]) + list((gate_rows or ())[1:]) + [out]
     ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
     return out
 

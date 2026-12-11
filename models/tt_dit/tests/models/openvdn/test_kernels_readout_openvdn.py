@@ -257,6 +257,46 @@ def test_readout_fused_kernel(mesh_device):
         except AssertionError as e:
             failures.append(str(e))
 
+    # The gate computed in the kernel (gate_rows) against the TTNN chain's gate (head_gate: _linear + sigmoid) fed in.
+    from models.tt_dit.layers.linear import _linear
+
+    down_t = (0.5 * torch.randn(1, 1, total, HEAD_DIM, generator=gen)).bfloat16()
+    wg_t = (torch.randn(HEAD_DIM, h * HEAD_DIM, generator=gen) / HEAD_DIM**0.5).bfloat16()
+    bg_t = (0.5 + 0.5 * torch.randn(1, h * HEAD_DIM, generator=gen)).bfloat16()
+    down_tt = _to_device(down_t, mesh_device, ttnn.bfloat16)
+    wg_tt = _to_device(wg_t, mesh_device, ttnn.bfloat16)
+    bg_tt = _to_device(bg_t, mesh_device, ttnn.bfloat16)
+
+    def chain_gate():
+        up = _linear(down_tt, wg_tt, bias=bg_tt, mesh_device=mesh_device, compute_kernel_config=ops.compute_config(mesh_device), dtype=None)
+        return ttnn.sigmoid(up)
+
+    gate_chain_tt = chain_gate()
+    ref_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+    kernels.readout_fused(q_tt, state_tt, w_tt, ref_tt, row0=row0, frame_stride=slot, gate=gate_chain_tt)
+    in_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+
+    def fused_gate_rows():
+        return kernels.readout_fused(
+            q_tt, state_tt, w_tt, in_tt, row0=row0, frame_stride=slot, gate_rows=(down_tt, wg_tt, bg_tt)
+        )
+
+    fused_gate_rows()
+    ttnn.synchronize_device(mesh_device)
+    ref = ttnn.to_torch(ref_tt).reshape(total, -1)
+    got = ttnn.to_torch(in_tt).reshape(total, -1)
+    bad = int((got != ref).sum())
+    chain_ms = _traced_ms(mesh_device, lambda: kernels.readout_fused(q_tt, state_tt, w_tt, ref_tt, row0=row0, frame_stride=slot, gate=chain_gate()))
+    in_ms = _traced_ms(mesh_device, fused_gate_rows)
+    logger.info(
+        f"readout with the gate in the kernel: {in_ms * 1e3:.1f} us traced per launch, vs gate ops + kernel "
+        f"{chain_ms * 1e3:.1f} us; {bad} of {got.numel()} differ from the TTNN chain's gate"
+    )
+    if bad:
+        d = (got.float() - ref.float()).abs()
+        logger.info(f"gate in kernel: max |diff| {d.max().item():.3e}, mean |diff| {d.mean().item():.3e}")
+        failures.append(f"gate in kernel: {bad} elements differ from the TTNN chain's gate")
+
     # Small shape (the mesh test's: 3-tile frame slots, fewer units than cores): every gate mode against the
     # ungated kernel's fp32 readout times the gate, rounded once.
     fs, slots, row0s, totals = 24, 96, 128, 2560
