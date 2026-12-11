@@ -1665,7 +1665,7 @@ def sfpu_probe(a: ttnn.Tensor, b: ttnn.Tensor | None, mode: int) -> ttnn.Tensor:
             kernel_source=f"{KERNEL_DIR}/sfpu_probe_dm.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core_set,
-            compile_time_args=[0, binary] + _accessor_args(out),
+            compile_time_args=[0, binary] + _accessor_args(out, out),  # one file: both branches compile
             runtime_args=writer_rt,
             config=ttnn.WriterConfigDescriptor(),
         ),
