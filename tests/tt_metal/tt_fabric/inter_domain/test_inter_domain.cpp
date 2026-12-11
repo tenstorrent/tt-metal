@@ -168,6 +168,29 @@ std::map<std::pair<FabricNodeId, chan_id_t>, uint64_t> packets_sent(
     return sent;
 }
 
+// The meshes whose cables `mesh` can send on: itself and its neighbours, or with VC1 pass-through every mesh of its
+// inter-mesh component.
+std::set<uint32_t> meshes_reached(const MeshGraph& mesh_graph, uint32_t mesh, bool pass_through) {
+    const auto& inter_mesh = mesh_graph.get_inter_mesh_connectivity();
+    std::set<uint32_t> reach{mesh};
+    std::vector<uint32_t> pending{mesh};
+    while (!pending.empty()) {
+        const uint32_t from = pending.back();
+        pending.pop_back();
+        if (from >= inter_mesh.size()) {
+            continue;
+        }
+        for (const auto& chip : inter_mesh[from]) {
+            for (const auto& [neighbour, _] : chip) {
+                if (reach.insert(*neighbour).second && pass_through) {
+                    pending.push_back(*neighbour);
+                }
+            }
+        }
+    }
+    return reach;
+}
+
 // Each domain is one process per mesh, or per host of a mesh, of the MGD; processes meet through files in
 // TT_INTER_DOMAIN_DIR.
 //   - Sanity, AllPairs: every chip of each domain sends to every chip of the other, over a cable this mesh can reach.
@@ -387,31 +410,7 @@ void run(Mode mode) {
         // keeps crossing until the cable. Pass-through is the builder's choice for a domain more than one hop wide.
         const bool pass_through =
             control_plane.get_fabric_context().get_builder_context().requires_intermesh_vc_mesh_pass_through();
-        const auto& inter_mesh = mesh_graph.get_inter_mesh_connectivity();
-        std::set<uint32_t> reach{my_mesh};
-        if (pass_through) {
-            std::vector<uint32_t> pending{my_mesh};
-            while (!pending.empty()) {
-                const uint32_t mesh_id = pending.back();
-                pending.pop_back();
-                if (mesh_id >= inter_mesh.size()) {
-                    continue;
-                }
-                for (const auto& chip : inter_mesh[mesh_id]) {
-                    for (const auto& [neighbour, _] : chip) {
-                        if (reach.insert(*neighbour).second) {
-                            pending.push_back(*neighbour);
-                        }
-                    }
-                }
-            }
-        } else if (my_mesh < inter_mesh.size()) {
-            for (const auto& chip : inter_mesh[my_mesh]) {
-                for (const auto& [neighbour, _] : chip) {
-                    reach.insert(*neighbour);
-                }
-            }
-        }
+        const auto reach = meshes_reached(mesh_graph, my_mesh, pass_through);
         std::vector<const Cable*> by_index;
         for (const auto& [_, cable] : cables) {
             if (reach.contains(cable.exit.mesh)) {
