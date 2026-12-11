@@ -98,6 +98,7 @@ def test_mtp_generate_embedding_one_row_matches_tile(mesh_device, device_params,
     )
     model.mtp_embed_ids = lambda ids: TtPrefillTransformer.mtp_embed_ids(model, ids)
     model._mtp_all_gather_sp = lambda rows: TtPrefillTransformer._mtp_all_gather_sp(model, rows)
+    model._mtp_all_gather_tp = lambda t, **kw: TtPrefillTransformer._mtp_all_gather_tp(model, t, **kw)
 
     # [sp, 1, W, H] -> each chip holds its own W rows, TP-sharded on H.
     h = _sharded(torch.randn(sp, 1, WINDOW, HIDDEN), mesh_device, (SP_AXIS, -1))

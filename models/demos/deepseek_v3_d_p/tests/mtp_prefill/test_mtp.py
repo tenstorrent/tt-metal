@@ -971,7 +971,9 @@ def test_mtp_multiturn_pcc(
     n_mtp = num_mtp_tokens(num_levels)
 
     def all_gather_sp(rows):  # (the same gather as TtPrefillTransformer._mtp_all_gather_sp)
-        return get_tt_ccl(mesh_device).gather_rows_sp(rows, sp_axis=sp_axis, num_links=num_links)
+        return get_tt_ccl(mesh_device).high_bw_all_gather_borrowed(
+            rows, name="mtp_rows_sp", dim=2, cluster_axis=sp_axis, num_links=num_links
+        )
 
     dev_chunks, done = [], 0
     for i, (start, end) in enumerate(chunks):

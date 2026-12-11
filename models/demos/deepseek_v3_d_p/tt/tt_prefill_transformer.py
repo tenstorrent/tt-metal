@@ -1058,8 +1058,8 @@ class TtPrefillTransformer(LightweightModule):
         SP-broadcast so every chip can read it. ``last_row`` is the chip-major flat row carrying the
         chunk's last real position, which is ``actual_isl - 1`` only when the chunk starts on a chunk boundary.
 
-        With SP the result is borrowed (:meth:`TT_CCL.gather_rows_sp`): it holds until the next SP gather, and the
-        caller does not deallocate it. Without SP it is owned.
+        With SP the result is borrowed (:meth:`TT_CCL.high_bw_all_gather_borrowed`): it holds until the next SP
+        gather, and the caller does not deallocate it. Without SP it is owned.
         """
         return self._mtp_embed_greedy(h_normed, last_row)
 
@@ -1067,17 +1067,12 @@ class TtPrefillTransformer(LightweightModule):
         assert self.lm_head is not None, "MTP generation needs the LM head (last rank, build_tail)"
         logits, _ = self.lm_head(h_normed, last_row)
         if self.lm_head.is_column_parallel and self.tp_factor > 1:
-            full = ttnn.all_gather(
-                logits,
-                dim=-1,
-                cluster_axis=self.tp_axis,
-                num_links=self.lm_head.num_links,
-                topology=self.lm_head.topology,
-            )
+            full = self._mtp_all_gather_tp(logits, name="mtp_logits_tp", dim=-1)  # (borrowed)
             ttnn.deallocate(logits)
-            logits = full
-        rm_logits = ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT)
-        ttnn.deallocate(logits)
+            rm_logits = ttnn.to_layout(full, ttnn.ROW_MAJOR_LAYOUT)
+        else:
+            rm_logits = ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT)
+            ttnn.deallocate(logits)
         ids = ttnn.argmax(rm_logits, dim=-1, keepdim=False)
         ttnn.deallocate(rm_logits)
         emb = self.mtp_embed_ids(ids)
@@ -1108,17 +1103,12 @@ class TtPrefillTransformer(LightweightModule):
             shard = s[3]
             cols = _row_fold_width(shard)
             folded = ttnn.reshape(row, [s[0], s[1], shard // cols, cols])
-            full = ttnn.all_gather(
-                folded,
-                dim=-2,
-                cluster_axis=self.tp_axis,
-                num_links=self.lm_head.num_links,
-                topology=self.lm_head.topology,
-            )
+            full = self._mtp_all_gather_tp(folded, name="mtp_logit_row_tp", dim=-2)  # (borrowed)
             ttnn.deallocate(folded)
-            row = ttnn.reshape(full, [s[0], s[1], 1, shard * self.tp_factor])
-        ids = ttnn.argmax(row, dim=-1, keepdim=False)
-        ttnn.deallocate(row)
+            ids = ttnn.argmax(ttnn.reshape(full, [s[0], s[1], 1, shard * self.tp_factor]), dim=-1, keepdim=False)
+        else:
+            ids = ttnn.argmax(row, dim=-1, keepdim=False)
+            ttnn.deallocate(row)
         tile_ids = ttnn.repeat(ids, ttnn.Shape([1] * (len(ids.shape) - 1) + [ttnn.TILE_SIZE]))
         ttnn.deallocate(ids)
         emb = self.mtp_embed_ids(tile_ids)
@@ -1131,8 +1121,16 @@ class TtPrefillTransformer(LightweightModule):
 
     def _mtp_all_gather_sp(self, rows: ttnn.Tensor) -> ttnn.Tensor:
         """``[1, 1, 32, H/tp]`` per chip -> ``[1, 1, 32*sp, H/tp]`` on every chip, in SP order (borrowed:
-        :meth:`TT_CCL.gather_rows_sp`)."""
-        return get_tt_ccl(rows.device()).gather_rows_sp(rows, sp_axis=self.sp_axis, num_links=self.num_links)
+        :meth:`TT_CCL.high_bw_all_gather_borrowed`)."""
+        return get_tt_ccl(rows.device()).high_bw_all_gather_borrowed(
+            rows, name="mtp_rows_sp", dim=2, cluster_axis=self.sp_axis, num_links=self.num_links
+        )
+
+    def _mtp_all_gather_tp(self, t: ttnn.Tensor, *, name: str, dim: int) -> ttnn.Tensor:
+        """The column-parallel LM head's vocab shards gathered over TP (borrowed, as :meth:`_mtp_all_gather_sp`)."""
+        return get_tt_ccl(t.device()).high_bw_all_gather_borrowed(
+            t, name=name, dim=dim, cluster_axis=self.tp_axis, num_links=self.lm_head.num_links
+        )
 
     def _mtp_build_generation(
         self, union, actual_isl: int, actual_start: int, actual_end: int, *, provided_levels: int = 0

@@ -587,7 +587,7 @@ class TT_CCL:
         return self.mla_sparse_kv_gather_buffers[key]
 
     def get_mla_high_bw_all_gather_buffer(self, *, name, shape, dtype, layout):
-        """Return a cached high_bw_all_gather DRAM output (MLA's TP gathers, MTP's SP gather), made on first use.
+        """Return a cached high_bw_all_gather DRAM output (MLA's TP gathers, MTP's gathers), made on first use.
 
         Layers execute serially, so one buffer for each fixed activation shape can be shared across the
         model.  ``shape`` is the maximum (fixed) prefill chunk shape seen by the corresponding gather.
@@ -603,23 +603,23 @@ class TT_CCL:
             )
         return self.mla_high_bw_all_gather_buffers[key]
 
-    def gather_rows_sp(self, rows, *, sp_axis, num_links):
-        """MTP's ``[1, 1, 32, H/tp]`` rows a chip -> ``[1, 1, 32*sp, H/tp]`` on every chip, in SP order.
+    def high_bw_all_gather_borrowed(self, t, *, name, dim, cluster_axis, num_links):
+        """``t`` gathered along ``dim`` over ``cluster_axis`` (the MTP SP rows and LM-head TP logits).
 
-        high_bw_all_gather into a persistent DRAM buffer with MLA's shared counters, so a gather adds no L1_SMALL of
-        its own. The result is borrowed: it holds until the next call; callers consume it and do not deallocate it.
+        high_bw_all_gather into a persistent DRAM buffer (one per ``name`` and shape) with MLA's shared counters, so
+        a gather adds no L1_SMALL of its own. The result is borrowed: it holds until the next gather into the same
+        buffer; callers consume it and do not deallocate it (nor a view of it).
         """
-        s = list(rows.shape)
-        sp = self.mesh_device.shape[sp_axis]
-        output = self.get_mla_high_bw_all_gather_buffer(
-            name="mtp_rows_sp", shape=[s[0], s[1], s[2] * sp, s[3]], dtype=rows.dtype, layout=rows.layout
-        )
+        dim %= len(t.shape)
+        shape = list(t.shape)
+        shape[dim] *= self.mesh_device.shape[cluster_axis]
+        output = self.get_mla_high_bw_all_gather_buffer(name=name, shape=shape, dtype=t.dtype, layout=t.layout)
         ready_semaphore, data_valid_semaphore = self.get_mla_high_bw_gather_semaphores()
         return ttnn.experimental.high_bw_all_gather(
-            rows,
-            dim=2,
+            t,
+            dim=dim,
             output_tensor=output,
-            cluster_axis=sp_axis,
+            cluster_axis=cluster_axis,
             num_links=num_links,
             ready_semaphore=ready_semaphore,
             data_valid_semaphore=data_valid_semaphore,
