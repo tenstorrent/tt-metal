@@ -12,7 +12,7 @@
 #include <enchantum/enchantum.hpp>
 
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt_stl/assert.hpp>
 
 #include "fabric_graph_inputs.hpp"
