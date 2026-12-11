@@ -9,7 +9,7 @@ on:
       # selection, so ids must stay snake_case (hyphenated ids like enable-lto are
       # ignored) and must be valid matrix tokens. Nothing ticked runs everything,
       # which is what the nightly schedule does.
-      # workflow_dispatch allows at most 25 inputs; 19 are used.
+      # workflow_dispatch allows at most 25 inputs; 21 are used.
       kimi_k3:
         type: boolean
         default: false
@@ -18,6 +18,14 @@ on:
         type: boolean
         default: false
         description: "K3 > k3_mla_perf (every K3 perf leg)"
+      kimi_k3_moe:
+        type: boolean
+        default: false
+        description: "K3 > kimi_k3_moe (MoE accuracy 5k)"
+      k3_moe_perf:
+        type: boolean
+        default: false
+        description: "K3 > k3_moe_perf (MoE block perf 8x4 + 4x4 carve)"
       k3_accuracy_suite:
         type: boolean
         default: false
