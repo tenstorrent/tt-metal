@@ -521,13 +521,19 @@ TEST(MpiSubContext, CreateSubContextWithTagNumbersRanksInListOrder) {
 }
 
 TEST(MpiSubContext, CreateSubContextWithTagIsSupportedUnderMpirun) {
-    // The tagged tests skip where tagged sub-contexts are not supported; under mpirun (and tt-run, which launches with
-    // it), they must be, or those tests would skip unseen.
+    // The tagged tests skip where tagged sub-contexts are not supported. Under mpirun (and tt-run, which launches with
+    // it), they are supported exactly when the MPI library has MPI_Comm_create_from_group (the implementation's guard),
+    // so with it the tagged tests cannot skip unseen, and without it (Open MPI 4, whose mpirun sets the same variable)
+    // the support is reported absent.
     const auto& world = multihost::DistributedContext::get_current_world();
     if (std::getenv("OMPI_COMM_WORLD_SIZE") == nullptr) {
         GTEST_SKIP() << "not launched by mpirun";
     }
+#if MPI_VERSION >= 4 || (defined(OMPI_MAJOR_VERSION) && OMPI_MAJOR_VERSION >= 5)
     EXPECT_TRUE(world->supports_tagged_sub_context());
+#else
+    EXPECT_FALSE(world->supports_tagged_sub_context());
+#endif
 }
 
 TEST(MpiSubContext, CreateSubContextRefusesBadListsBeforeAnyMessage) {
