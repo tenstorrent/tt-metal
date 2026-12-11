@@ -162,6 +162,13 @@ CASES = [
     BlockCase("mistral_large_4", "8x4", 5120),
     BlockCase("minimax_m4", "8x4", 5120),
     BlockCase("mistral_large_4", "8x4", 5120, pad=(9024, 9024 + 3000)),
+    BlockCase("mistral_large_4", "8x4", 10240),
+    BlockCase("mistral_large_4", "xy4", 2560),
+    BlockCase("mistral_large_4", "xy4", 10240),
+    BlockCase("dsv41_flash", "8x4", 10240),
+    BlockCase("dsv41_flash", "xy4", 2560),
+    BlockCase("dsv41_flash", "xy4", 10240),
+    BlockCase("minimax_m4", "8x4", 10240),
 ]
 
 
