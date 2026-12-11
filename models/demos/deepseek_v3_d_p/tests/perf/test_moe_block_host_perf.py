@@ -69,6 +69,8 @@ CASES = [
     MoEPerfCase("kimi_k3_1", "xy4", 2560),
     *(MoEPerfCase("kimi_k3", "xy4", 2560 * f, forward_chunks=f) for f in (2, 4)),
     MoEPerfCase("glm53", "8x4", 5120),
+    MoEPerfCase("mistral_large_4", "8x4", 5120),
+    MoEPerfCase("minimax_m4", "8x4", 5120),
     *(MoEPerfCase("glm53", "xy4", 2560 * f, forward_chunks=f) for f in (1, 2, 4)),
 ]
 # Host ms of one MoE layer forward (untraced, traced) by case id, on a 14 kW CI Galaxy (bh_sc1_high_power): untraced the
@@ -91,6 +93,8 @@ TARGETS_MS = {
     "glm53-xy4-2560": (1.37, 1.30),
     "glm53-xy4-5120-packed-2560@0-2560@2560": (1.78, 1.68),
     "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (2.87, 2.77),
+    "mistral_large_4-8x4-5120": (1.44, 1.35),
+    "minimax_m4-8x4-5120": (2.45, 2.38),
 }
 
 
