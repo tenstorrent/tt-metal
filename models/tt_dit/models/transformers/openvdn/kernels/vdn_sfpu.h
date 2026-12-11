@@ -88,7 +88,7 @@ sfpi_inline sfpi::vFloat recip_d(const sfpi::vFloat d) {
 // the product, clamped below so x < -86 gives a value under 4e-36 (exact: below 1e-35 there).
 template <int TILES>
 inline void silu_fast_tiles() {
-#pragma GCC unroll 1
+#pragma GCC unroll 2
     for (int v = 0; v < TILES * TILE_VECS / 2; ++v) {
         sfpi::vFloat a = sfpi::dst_reg[0];
         sfpi::vFloat b = sfpi::dst_reg[1];
@@ -110,7 +110,7 @@ inline void silu_fast_tiles() {
 // sigmoid of DST tiles [0, TILES) in place, rounded to bf16 values (as ttnn.sigmoid's bf16 output) when ROUND.
 template <int TILES, bool ROUND = true>
 inline void sigmoid_fast_tiles() {
-#pragma GCC unroll 1
+#pragma GCC unroll 2
     for (int v = 0; v < TILES * TILE_VECS / 2; ++v) {
         sfpi::vFloat a = sfpi::dst_reg[0];
         sfpi::vFloat b = sfpi::dst_reg[1];
