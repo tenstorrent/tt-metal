@@ -365,10 +365,11 @@ def test_a_tensor_parallel_split_the_model_cannot_take_is_refused_before_a_devic
     "device,message",
     [
         ({"enable_fsdp": True}, "doesn't run device_config.enable_fsdp yet"),
+        ({"enable_cp": True}, "doesn't run device_config.enable_cp yet"),
         ({"enable_tp": True, "enable_sp": True}, "doesn't run device_config.enable_sp yet"),
         ({"mesh_shape": [2]}, r"device_config.mesh_shape must be two sizes, got \[2\]"),
     ],
-    ids=["fsdp", "sequence parallel", "mesh shape"],
+    ids=["fsdp", "context parallel", "sequence parallel", "mesh shape"],
 )
 def test_parallelism_ttml_training_does_not_run_is_refused_before_a_device_opens(hf_dir, device, message, expect_error):
     config = {**_config(hf_dir), "device_config": {"mesh_shape": [1, 2], **device}}
