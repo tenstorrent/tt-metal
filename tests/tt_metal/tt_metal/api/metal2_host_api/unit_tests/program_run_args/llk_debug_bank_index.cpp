@@ -73,20 +73,20 @@ void SetRunArgsBindingT(Program& program, const MeshTensor& tensor) {
     program.set_program_run_args(ProgramRunArgs{.tensor_args = {{TensorParamName{"t"}, TensorArgument{tensor}}}});
 }
 
-// Test helper (not a public API): the bank index word of the kernel's first tensor binding on each of kNode0
+// Test helper (not a public API): the page check word of the kernel's first tensor binding on each of kNode0
 // and kNode1, in that order.
-std::vector<uint32_t> ReadBankIndexWords(Program& program) {
+std::vector<uint32_t> ReadPageCheckWords(Program& program) {
     std::shared_ptr<Kernel> kernel = program.impl().get_kernel_by_spec_name("dm");
     const TensorBindingHandle& handle = kernel->tensor_binding_handles().at(0);
     std::vector<uint32_t> words;
     for (const NodeCoord& node : {kNode0, kNode1}) {
         words.push_back(
-            kernel->runtime_args_data(node).data()[handle.bank_index_rta_offset.value() / sizeof(uint32_t)]);
+            kernel->runtime_args_data(node).data()[handle.page_check_rta_offset.value() / sizeof(uint32_t)]);
     }
     return words;
 }
 
-TEST_F(ProgramRunArgsTestGen1, CPU_LlkDebugModeReservesOneBankIndexWordPerL1Binding) {
+TEST_F(ProgramRunArgsTestGen1, CPU_LlkDebugModeReservesOnePageCheckWordPerL1Binding) {
     // In LLK debug mode, an L1 binding takes one runtime arg word per node, and a DRAM binding takes none.
     const TensorParameter l1 = MakeShardedTensorParameter("t", Shape{2 * 32, 32}, {32, 32}, /*num_cores=*/2);
     const TensorParameter dram = MakeMinimalTensorParameter("d", BufferType::DRAM);
@@ -95,7 +95,7 @@ TEST_F(ProgramRunArgsTestGen1, CPU_LlkDebugModeReservesOneBankIndexWordPerL1Bind
     EXPECT_EQ(program.impl().get_kernel_by_spec_name("dm")->get_rta_layout().binding_section_words, 1u);
 }
 
-TEST_F(ProgramRunArgsTestGen1, CPU_NoBankIndexWordOutOfLlkDebugMode) {
+TEST_F(ProgramRunArgsTestGen1, CPU_NoPageCheckWordOutOfLlkDebugMode) {
     // Out of LLK debug mode, an L1 binding takes no runtime arg words.
     const TensorParameter l1 = MakeShardedTensorParameter("t", Shape{2 * 32, 32}, {32, 32}, /*num_cores=*/2);
     Program program(*mesh_device_, MakeTwoNodeSpecBinding(LLKDebugMode::DISABLE, {l1}));
@@ -103,14 +103,14 @@ TEST_F(ProgramRunArgsTestGen1, CPU_NoBankIndexWordOutOfLlkDebugMode) {
     EXPECT_EQ(program.impl().get_kernel_by_spec_name("dm")->get_rta_layout().binding_section_words, 0u);
 }
 
-TEST_F(ProgramRunArgsTestGen1, CPU_BankIndexWordIsTheShardBankOfEachNode) {
+TEST_F(ProgramRunArgsTestGen1, CPU_PageCheckWordIsTheShardBankOfEachNode) {
     // For a sharded tensor, a node's bank index is the node's position in the shard grid.
     const TensorParameter t = MakeShardedTensorParameter("t", Shape{2 * 32, 32}, {32, 32}, /*num_cores=*/2);
     Program program(*mesh_device_, MakeTwoNodeSpecBinding(LLKDebugMode::ENABLE, {t}));
     MeshTensor tensor = MeshTensor::allocate_on_device(*mesh_device_, t.spec);
     SetRunArgsBindingT(program, tensor);
 
-    EXPECT_THAT(ReadBankIndexWords(program), ::testing::ElementsAre(0u, 1u));
+    EXPECT_THAT(ReadPageCheckWords(program), ::testing::ElementsAre(0u, 1u));
 }
 
 TEST_F(ProgramRunArgsTestGen1, CPU_PageCheckWordIsTheValidPageCountOfEachNodeForAnInterleavedTensor) {
@@ -123,7 +123,7 @@ TEST_F(ProgramRunArgsTestGen1, CPU_PageCheckWordIsTheValidPageCountOfEachNodeFor
     SetRunArgsBindingT(program, tensor);
 
     EXPECT_THAT(
-        ReadBankIndexWords(program),
+        ReadPageCheckWords(program),
         ::testing::ElementsAre(L1BankOf(allocator, kNode0) == 0 ? 2u : 1u, L1BankOf(allocator, kNode1) == 0 ? 2u : 1u));
 }
 

@@ -954,18 +954,18 @@ void PatchPerNodeAddressRta(
 // device.
 constexpr uint32_t kNoBankIndex = 0xFFFFFFFFu;
 
-// Write each node's bank index for the tensor bound to `handle` into the RTA buffer of every node `kernel` runs on,
-// at the handle's bank_index_rta_offset. A node's bank index is its position in the shard grid for a sharded tensor,
-// and its L1 bank for an interleaved tensor.
-// Pre-condition: handle.bank_index_rta_offset is set, and the tensor is stored in L1.
-void PatchBankIndexRta(
+// Write each node's page check word for the tensor bound to `handle` into the RTA buffer of every node `kernel` runs
+// on, at the handle's page_check_rta_offset. The word is the node's bank index: its position in the shard grid for a
+// sharded tensor, and its L1 bank for an interleaved tensor.
+// Pre-condition: handle.page_check_rta_offset is set, and the tensor is stored in L1.
+void PatchPageCheckRta(
     Kernel& kernel, const TensorBindingHandle& handle, const MeshTensor& tensor, std::string_view kernel_name) {
     // The shard grid of the bound tensor's TensorSpec is the one whose bank coordinates the device has.
     const BufferShardingArgs sharding_args = tensor.tensor_spec().compute_buffer_sharding_args();
     const std::optional<BufferDistributionSpec>& bds = sharding_args.buffer_distribution_spec();
     const Allocator& allocator = *tensor.mesh_buffer().get_reference_buffer()->allocator();
     WritePerNodeBindingRtaWord(
-        kernel, handle, *handle.bank_index_rta_offset / sizeof(uint32_t), kernel_name, [&](const CoreCoord& node) {
+        kernel, handle, *handle.page_check_rta_offset / sizeof(uint32_t), kernel_name, [&](const CoreCoord& node) {
             if (!bds.has_value()) {
                 return allocator.get_bank_ids_from_logical_core(BufferType::L1, node).at(0);
             }
@@ -985,7 +985,7 @@ void PatchPerNodeBindingRtas(
     std::string_view kernel_name,
     bool require_all) {
     for (const auto& handle : kernel.tensor_binding_handles()) {
-        if (!handle.is_per_node && !handle.bank_index_rta_offset.has_value()) {
+        if (!handle.is_per_node && !handle.page_check_rta_offset.has_value()) {
             continue;
         }
         const MeshTensor* tensor = FindBoundTensor(handle, tensor_by_param, require_all);
@@ -995,8 +995,8 @@ void PatchPerNodeBindingRtas(
         if (handle.is_per_node) {
             PatchPerNodeAddressRta(kernel, handle, *tensor, kernel_name);
         }
-        if (handle.bank_index_rta_offset.has_value()) {
-            PatchBankIndexRta(kernel, handle, *tensor, kernel_name);
+        if (handle.page_check_rta_offset.has_value()) {
+            PatchPageCheckRta(kernel, handle, *tensor, kernel_name);
         }
     }
 }

@@ -175,9 +175,10 @@ struct TensorBindingHandle {
     // num_runtime_field_crta_words are unused).
     bool is_per_node = false;
     uint32_t addr_rta_offset = 0;  // byte offset of this binding's base-address slot within each node's RTA buffer
-    // Byte offset of the node's bank index for the bound tensor within each node's RTA buffer.
+    // Byte offset of the node's page check word for the bound tensor within each node's RTA buffer: the word the
+    // device page check reads (the node's bank index).
     // Set only for an L1 binding of a kernel compiled in LLK debug mode.
-    std::optional<uint32_t> bank_index_rta_offset;
+    std::optional<uint32_t> page_check_rta_offset;
 };
 
 // Metal 2.0: per-kernel resolved scratchpad binding.
@@ -411,7 +412,7 @@ public:
                                             uint32_t num_runtime_field_crta_words,
                                             const LLKMetadata&,
                                             std::optional<uint32_t> region_size_bytes,
-                                            std::optional<uint32_t> bank_index_rta_offset)>&) const override;
+                                            std::optional<uint32_t> page_check_rta_offset)>&) const override;
     const std::vector<TensorBindingHandle>& tensor_binding_handles() const { return tensor_binding_handles_; }
     void process_scratchpad_binding_handles(const std::function<void(
                                                 const std::string& accessor_name,

@@ -41,7 +41,7 @@ constexpr const char* kReportBankIndexSource = R"(
 #include "internal/risc_attribs.h"
 void kernel_main() {
     auto* report = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg(args::report_addr));
-    report[0] = tensor_accessor::detail::read_bank_index(tensor::t);
+    report[0] = tensor_accessor::detail::read_page_check_word(tensor::t);
 }
 )";
 

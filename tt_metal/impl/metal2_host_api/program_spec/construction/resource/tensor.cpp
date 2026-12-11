@@ -247,7 +247,7 @@ ResolvedTensorParameter ResolveTensorParameterStaticCTAs(
 //     A per-node binding instead takes one address slot in each node's RTA buffer, in a section
 //     immediately following the user-named RTAs, and no CRTA words.
 //     In LLK debug mode, an L1 binding also takes one slot in each node's RTA buffer, in the same section,
-//     for the node's bank index of the bound tensor.
+//     for the node's page check word of the bound tensor.
 //  4. Record the resulting CRTA buffer layout (the three section sizes) on the output, so
 //     the headergen and runtime can consult it directly instead of re-summing the bindings.
 //
@@ -292,7 +292,7 @@ TensorBindingsForKernel ResolveTensorBindingsForKernel(
             binding_section_words += binding_words;
         }
         if (llk_debug && resolved.is_l1) {
-            handle.bank_index_rta_offset = static_cast<uint32_t>(rta_word_index * sizeof(uint32_t));
+            handle.page_check_rta_offset = static_cast<uint32_t>(rta_word_index * sizeof(uint32_t));
             ++rta_word_index;
         }
 
