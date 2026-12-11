@@ -6716,6 +6716,56 @@ misses are shared by both models, so they are not from this change:
 Next: the bounds from a per-grid prep, as blk_pre does for the estimate. The device A/B of IN0_PFWAIT is still to run;
 if the kernel fix is not taken, the closed form must model the skip orbit.
 
+### 2.38 Planning in about 10 ms: the bounds, BANDS and the 1D strip as closed forms (P7, 2026-12-11)
+
+Goal (coordinator, from the user's direction of 2026-12-11): every non-il shape of the release suite planned in about
+10 ms at p90, cold, one thread; every candidate's price a short closed-form calculation, judged against device data
+(a replacement is no worse than today's model on the measured runs; matching the old simulator is not the bar). Branch
+`tcheda/automatmul-pf` (from P6 313e99a7f9f). Harness: `scratchpad/p7` of the P7 session (the P6 harness: `pharn.cpp`,
+`run.sh`, `cmp.py`, `pick_cmp.py`, `meas_cmp.py`; plus `modetab.py`, the timing table by the pick's mode, and
+`pharn thr=1`, each repetition on a fresh thread so that it is cold, for `sample`-based profiles). Times are the
+first plan in the process, 10 runs in parallel, one thread each, on the Mac against stub headers.
+
+| step | 1D median / p90 / max (>10 ms) | BANDS | 2D | all non-il | picks and prices |
+|---|---|---|---|---|---|
+| base (P6 313e99a7f9f) | 7.3 / 61 / 113 (9 of 22) | 8.0 / 14.8 / 145 (35 of 122) | 14.3 / 44 / 133 (106 of 166) | 9.8 / 36 / 145 (150) | - |
+| 1 the 2D bounds from per-grid terms | 5.8 / 56 / 109 (9) | 7.7 / 14.5 / 149 (35) | 5.3 / 17.2 / 118 (40) | 6.9 / 17.2 / 149 (84) | bit-identical, 332 runs |
+
+**Step 1, the 2D branch and bound's bounds (exact).** `lower_bound` priced each configuration from scratch: the pair
+cycles (string-keyed tables), the writer table (string-keyed), `out_write_cycles` (a memo lookup, its misses a walk of
+every output block's routes), the in0 bank balance (a memo, its misses a loop over every row and K column), the in1
+strip shape and door requests. 1.4M calls over the suite, about 40 % of its time. Now its terms are kept by what they
+depend on (`LbGrid`, one per expanded grid in the `ChunkState`):
+- per grid (pcm, pcn, cores; the chunk shape): the output door (`out_write_cycles` x oscale), the writer cycles per
+  subblock size, the busy cycles' byte terms;
+- per K block (`LbIbw`): nb, the bank balance, the B0 / B1 bytes, the In1Pre, and the clock-dependent stream terms
+  (in0 page rate and read time, both multicasts, the in1 block time) at F_MAX;
+- per subblock at a K block (`LbSub`): the pair cycles, block, compute and output cycles.
+A configuration's unclocked bound is then a few max / plus (`lb_span`), its clocked bound `fixed_clock` over the same
+span with the stream terms evaluated at each f (`lb_clocked`). The operations are the same, in the same order, so every
+bound is the same double; the public `lower_bound` builds a one-configuration LbGrid.
+Other exact changes (each verified bit-identical on the suite):
+- `out_write_cycles` / `out_write_pages` read only maxima over the links: a per-thread memo of the two maxima
+  (`out_write_sum`) without the sorted per-link list; the walk counts a block's rows and columns by residue class mod
+  8 (the columns once per block column) instead of tile by tile.
+- `in0_bank_balance`: the loads by residue classes ((r mod 8)(Kt mod 8) + k mod 8), 64 products per K block instead of
+  Mt x ibw increments.
+- In1Pre: shared (`in1_pre_shared`, a shared_ptr memo) by the bounds and `blk_pre` (it rebuilt one per estimate); the
+  door requests' flit floor precomputed and the door rate ch_bclk(f) x door_hol_frac(k) hoisted out of the request
+  loop (`door_read_cycles` term by term); `segments_2d` memoised per thread.
+- `duty_tab` and `pair_cycles`' 1x1 table: the last (dtype, fid) per thread; the writer tables by index (`w_row`);
+  `grid_subs` without sets; the grid bound's duty at the knots once per chunk shape.
+- A ChunkState entry's configuration leaves out_px empty (every configuration's is the chunk's; added back for the
+  estimate and the pick), and its entries are built in the stable (bound, place) order from a sorted key list.
+Checks: picks and prices bit-identical on all 310 non-il runs and all 22 il runs. Device data unchanged by construction
+(hrv_glx 263925 BANDS picks: mean log(model / measured) -0.0196, rms 0.0327 over 61 non-il runs; 2D picks +0.0123 /
+0.0491 over 83). What the 2D picks' planning still spends (instrumented, 2D-picked runs, 1.87 s): the bounds about a
+third (lb_cfg / lb_clocked / grid_lb / out_write_sum / expand), the estimates about a fifth (simple_span, blk_at, the
+clock solve), and the 1D planner that runs alongside (door_kresp 12 %). The 2D runs still above 10 ms are the large-M
+prefill shapes (l70_ff1_p2k 30-41 ms, l70_ff2_p4k, q27_gateup_p4k / down_p4k 16-25 ms: about 1000 grid expansions and
+2000 estimates each) and the p128-p512 shapes whose time is the 1D planner's (q27_down_p256 / o_p512 prep 68-121 ms:
+door_kresp and the 1D strip simulation, steps 3 and 4).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.

@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <deque>
 #include <cstdlib>
 #include <cmath>
 #include <array>
@@ -142,10 +143,21 @@ double pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::
     static const std::map<std::pair<std::string, std::string>, double> m1x1{
         {{"bf8", "LoFi"}, 10.69}, {{"bf4", "LoFi"}, 6.26},   {{"bf8", "HiFi2"}, 3.46},
         {{"bf16", "HiFi2"}, 3.32}, {{"bf16", "HiFi4"}, 3.14}, {{"bf8", "HiFi4"}, 3.27}};
-    auto it = m1x1.find({dtype, fid});
-    if (sh * sw == 1 && it != m1x1.end()) {
-        const double base = mm_pair_cycles(1, 4, fid, w_tb, kdepth) + c_blk(4, 0) / double(32 * kdepth);
-        return base + it->second - c_blk(1, 0) / double(32 * kdepth);
+    if (sh * sw == 1) {  // P7: the table looked up only for 1x1 subblocks, the last (dtype, fid) kept per thread
+        thread_local std::string last_dt, last_fid;
+        thread_local const double* last = nullptr;
+        thread_local bool have = false;
+        if (!have || last_dt != dtype || last_fid != fid) {
+            auto it = m1x1.find({dtype, fid});
+            last = it != m1x1.end() ? &it->second : nullptr;
+            last_dt = dtype;
+            last_fid = fid;
+            have = true;
+        }
+        if (last) {
+            const double base = mm_pair_cycles(1, 4, fid, w_tb, kdepth) + c_blk(4, 0) / double(32 * kdepth);
+            return base + *last - c_blk(1, 0) / double(32 * kdepth);
+        }
     }
     return mm_pair_cycles(sh, sw, fid, w_tb, kdepth);
 }
@@ -241,6 +253,27 @@ const std::map<std::pair<std::string, int>, WTab>& w_tab() {
     return t;
 }
 
+// P7: w_tab's rows by index (mem "dram" 0 / "l1" 1, subblock tiles 1 / 2 / 4, column "max" 0 / "n0" 1 / "n1" 2): the
+// same rows without a string-keyed lookup per call
+const WRow& w_row(const std::string& mem, int stv, const std::string& col) {
+    static const auto rows = [] {
+        std::array<std::array<std::array<const WRow*, 3>, 3>, 2> r{};
+        for (int m = 0; m < 2; ++m) {
+            for (int i = 0; i < 3; ++i) {
+                const auto& t = w_tab().at({m == 0 ? "dram" : "l1", 1 << i});
+                r[m][i] = {&t.max, &t.n0, &t.n1};
+            }
+        }
+        return r;
+    }();
+    const int m = mem == "dram" ? 0 : (mem == "l1" ? 1 : -1);
+    const int i = stv == 1 ? 0 : (stv == 2 ? 1 : (stv == 4 ? 2 : -1));
+    if (m < 0 || i < 0) {
+        return w_tab().at({mem, stv}).max;  // (throws, as the map lookup did)
+    }
+    return *rows[m][i][col == "max" ? 0 : (col == "n0" ? 1 : 2)];
+}
+
 double w_interp(const WRow& ys, double x) {
     if (x >= W_CORES.back()) {
         return ys.back() > 1.5 * ys[0] ? ys.back() * std::max(1.0, x / W_CORES.back()) : ys.back();
@@ -260,8 +293,7 @@ double w_cap(const std::string& mem, const std::string& col) {
     double best = 0;
     bool first = true;
     for (int stv : {1, 2, 4}) {
-        const auto& t = w_tab().at({mem, stv});
-        const WRow& ys = col == "max" ? t.max : (col == "n0" ? t.n0 : t.n1);
+        const WRow& ys = w_row(mem, stv, col);
         const double v = n * stv * 2048 / ys.back();
         if (first || v > best) {
             best = v;
@@ -274,9 +306,7 @@ double w_cap(const std::string& mem, const std::string& col) {
 double writer_cycles(const std::string& mem, double st, const std::string& col, int64_t writers) {
     auto at = [&](int stv) {
         const double x = col == "max" ? double(writers) : double(2 * writers);
-        const auto& t = w_tab().at({mem, stv});
-        const WRow& ys = col == "max" ? t.max : (col == "n0" ? t.n0 : t.n1);
-        return w_interp(ys, std::max(1.0, x));
+        return w_interp(w_row(mem, stv, col), std::max(1.0, x));
     };
     double y = 0;
     if (st == 1 || st == 2 || st == 4) {
@@ -367,15 +397,20 @@ std::vector<std::array<int64_t, 3>> strip_segments(int64_t Nt_full) {
 // CMO-3 (DESIGN.md 2.32, _cost2d.segments_2d): the weight's strips as the 2D in1 readers see them: an in-place
 // DRAM-interleaved / DRAM-sharded weight read with the output column permutation (Cfg::out_perm = Wb) has one strip of
 // Wb columns per bank (bank b: permuted columns [b Wb, (b + 1) Wb)); prepared strips are strip_segments' 32
-std::vector<std::array<int64_t, 3>> segments_2d(int64_t Nt_full, uint32_t perm) {
-    if (perm) {
-        std::vector<std::array<int64_t, 3>> segs;
-        for (int64_t b = 0; b < 8; ++b) {
-            segs.push_back({b * int64_t(perm), int64_t(perm), b});
+// (P7: memoised per thread on (Nt_full, perm); the same list)
+const std::vector<std::array<int64_t, 3>>& segments_2d(int64_t Nt_full, uint32_t perm) {
+    thread_local std::map<std::pair<int64_t, uint32_t>, std::vector<std::array<int64_t, 3>>> memo;
+    auto [it, fresh] = memo.try_emplace({perm ? 0 : Nt_full, perm});
+    if (fresh) {
+        if (perm) {
+            for (int64_t b = 0; b < 8; ++b) {
+                it->second.push_back({b * int64_t(perm), int64_t(perm), b});
+            }
+        } else {
+            it->second = strip_segments(Nt_full);
         }
-        return segs;
     }
-    return strip_segments(Nt_full);
+    return it->second;
 }
 
 // PF4 (N16-1): what a row-0 in1 sender's own next-block strip responses put on the NoC0 column links its block
@@ -395,7 +430,7 @@ std::vector<std::array<int64_t, 3>> il_segments(int64_t Nt_full) {
 std::pair<int64_t, int64_t> resp_overlap(int64_t pcn, int64_t nbx, int64_t nby, int64_t nt0, int64_t Nt, int64_t Nt_full,
                                          int64_t ibw, int64_t w_tb, bool il = false, uint32_t perm = 0) {
     static constexpr std::array<int64_t, 8> EP_ROW{9, 0, 7, 3, 9, 1, 6, 4};
-    const auto segs = il ? il_segments(Nt_full) : segments_2d(Nt_full, perm);
+    const auto segs = il ? il_segments(Nt_full) : segments_2d(Nt_full, perm);  // (a copy: il_segments is a value)
     std::pair<int64_t, int64_t> worst{0, 0};
     for (int64_t x = 0; x < nbx; ++x) {
         const int64_t n0 = nt0 + x * pcn, n1 = nt0 + std::min(Nt, (x + 1) * pcn);
@@ -486,7 +521,7 @@ In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt
         return in1_shape_il(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, trb, Kt);
     }
     std::array<double, 8> occ{};
-    const auto segs = segments_2d(Nt_full, perm);  // CMO-3
+    const auto& segs = segments_2d(Nt_full, perm);  // CMO-3
     int64_t nreq_max = 0, tot = 0, link = 0;
     for (int64_t x = 0; x < nbx; ++x) {
         const int64_t n0 = nt0 + x * pcn, n1 = nt0 + std::min(Nt, (x + 1) * pcn);
@@ -512,7 +547,7 @@ In1Shape in1_shape(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt
 double in1_door_us(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
                    double f, uint32_t perm) {
     std::array<std::vector<int64_t>, 8> reqs;
-    const auto segs = segments_2d(Nt_full, perm);
+    const auto& segs = segments_2d(Nt_full, perm);
     for (int64_t x = 0; x < nbx; ++x) {
         const int64_t n0 = nt0 + x * pcn, n1 = nt0 + std::min(Nt, (x + 1) * pcn);
         for (const auto& [c0, w, bank] : segs) {
@@ -568,6 +603,7 @@ struct In1Pre {
     In1Shape s{};
     bool door = false;
     std::array<std::vector<int64_t>, 8> reqs;
+    std::array<std::vector<double>, 8> req_fl;  // P7: door_read_cycles' flit floor of each request (f-independent)
     In1Pre(int64_t pcn_, int64_t nbx_, int64_t nt0_, int64_t Nt_, int64_t Nt_full_, int64_t ibw_, int64_t w_tb_,
            bool il_, bool trb_, int64_t Kt_, uint32_t l1b_, uint32_t shr_, uint32_t shc_, uint32_t perm_)
         : pcn(pcn_), nbx(nbx_), nt0(nt0_), Nt(Nt_), Nt_full(Nt_full_), ibw(ibw_), w_tb(w_tb_), Kt(Kt_), il(il_), trb(trb_),
@@ -579,13 +615,14 @@ struct In1Pre {
         s = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, il, trb, Kt, l1b, 1.0, shr, shc, perm);
         door = cmo_enabled() && !il;
         if (door) {  // (in1_door_us' request lists)
-            const auto segs = segments_2d(Nt_full, perm);
+            const auto& segs = segments_2d(Nt_full, perm);
             for (int64_t x = 0; x < nbx; ++x) {
                 const int64_t n0 = nt0 + x * pcn, n1 = nt0 + std::min(Nt, (x + 1) * pcn);
                 for (const auto& [c0, w, bank] : segs) {
                     const int64_t lo = std::max(n0, c0), hi = std::min(n1, c0 + w);
                     if (lo < hi) {
                         reqs[bank].push_back((hi - lo) * w_tb);
+                        req_fl[bank].push_back(double(noc::flits(double((hi - lo) * w_tb))) * noc::FLIT / noc::LINK_B);
                     }
                 }
             }
@@ -611,10 +648,14 @@ struct In1Pre {
                 for (int b = 4 * c; b < 4 * c + 4; ++b) {
                     k += reqs[b].empty() ? 0 : 1;
                 }
+                // P7: noc::door_read_cycles(sz, f, k) term by term, its rate and flit floor hoisted (the same values)
+                const double den = noc::ch_bclk(f) * noc::door_hol_frac(k);
                 for (int b = 4 * c; b < 4 * c + 4; ++b) {
                     double sm = 0.0;
-                    for (const int64_t sz : reqs[b]) {
-                        sm += noc::door_read_cycles(double(sz), f, k);
+                    const auto& rq = reqs[b];
+                    const auto& fl = req_fl[b];
+                    for (size_t i = 0; i < rq.size(); ++i) {
+                        sm += std::max({double(rq[i]) / den, noc::T_REQ_MIN, fl[i]});
                     }
                     t = std::max(t, double(ibw) * sm);
                 }
@@ -628,9 +669,10 @@ struct In1Pre {
 
 // P6: In1Pre per thread on its arguments and the CMO hook (a configuration's bound re-derived it on every call; the
 // strip shape and the door requests depend on neither the clock nor the K block's sender): the same object, so the
-// same values
-const In1Pre& in1_pre_memo(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full, int64_t ibw, int64_t w_tb,
-                           bool il, bool trb, int64_t Kt, uint32_t l1b, uint32_t shr, uint32_t shc, uint32_t perm) {
+// same values. P7: held by shared_ptr (a grid's bound terms keep theirs across a memo reset)
+std::shared_ptr<const In1Pre> in1_pre_shared(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full,
+                                             int64_t ibw, int64_t w_tb, bool il, bool trb, int64_t Kt, uint32_t l1b,
+                                             uint32_t shr, uint32_t shc, uint32_t perm) {
     using Key = std::array<int64_t, 15>;
     struct H {
         size_t operator()(const Key& k) const {
@@ -641,19 +683,20 @@ const In1Pre& in1_pre_memo(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, in
             return size_t(h ^ (h >> 29));
         }
     };
-    thread_local std::unordered_map<Key, std::unique_ptr<In1Pre>, H> memo;
+    thread_local std::unordered_map<Key, std::shared_ptr<const In1Pre>, H> memo;
     const Key k{pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, int64_t(il) | (int64_t(trb) << 1) | (int64_t(cmo_enabled()) << 2),
                 Kt, l1b, shr, shc, perm, 0, 0};
     auto& e = memo[k];
     if (!e) {
+        auto p = std::make_shared<const In1Pre>(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, il, trb, Kt, l1b, shr, shc, perm);
         if (memo.size() > 65536) {
             memo.clear();
-            return *memo.emplace(k, std::make_unique<In1Pre>(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, il, trb, Kt, l1b,
-                                                             shr, shc, perm)).first->second;
+            memo.emplace(k, p);
+            return p;
         }
-        e = std::make_unique<In1Pre>(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, il, trb, Kt, l1b, shr, shc, perm);
+        e = p;
     }
-    return *e;
+    return e;
 }
 
 double in1_req_us(double f, double in0_gbps, double atb) {  // IN1_CH_SHARE
@@ -685,12 +728,30 @@ double in0_bank_balance(int64_t Mt, int64_t Kt, int64_t ibw, int64_t nb) {
 namespace {
 double in0_bank_balance_calc(int64_t Mt, int64_t Kt, int64_t ibw, int64_t nb) {
     std::vector<double> bal;
+    // P7: page r Kt + k counted by residue classes ((r mod 8) (Kt mod 8) + k mod 8, mod 8): the same integer loads
+    auto res_count = [](int64_t a, int64_t b) {
+        std::array<int64_t, 8> c{};
+        const int64_t n = b > a ? b - a : 0;
+        for (int64_t j = 0; j < 8; ++j) {
+            c[size_t((a + j) % 8)] = n / 8 + (j < n % 8 ? 1 : 0);
+        }
+        return c;
+    };
+    std::array<int64_t, 8> rb{};  // rows by r Kt mod 8
+    {
+        const auto rc = res_count(0, Mt);
+        for (int64_t j = 0; j < 8; ++j) {
+            rb[size_t((j * (Kt % 8)) % 8)] += rc[size_t(j)];
+        }
+    }
     for (int64_t blk = 0; blk < std::min<int64_t>(nb, 8); ++blk) {
         std::array<int64_t, 8> load{};
-        for (int64_t r = 0; r < Mt; ++r) {
-            const int64_t base = r * Kt;
-            for (int64_t k = blk * ibw; k < (blk + 1) * ibw; ++k) {
-                load[(base + k) % 8] += 1;
+        const auto kc = res_count(blk * ibw, (blk + 1) * ibw);
+        for (int a = 0; a < 8; ++a) {
+            if (rb[size_t(a)]) {
+                for (int b = 0; b < 8; ++b) {
+                    load[size_t((a + b) % 8)] += rb[size_t(a)] * kc[size_t(b)];
+                }
             }
         }
         const int64_t s = std::accumulate(load.begin(), load.end(), int64_t(0));
@@ -765,7 +826,7 @@ struct BlkPre {
     double tb_c = 0, blk_cyc = 0, wc = 0, odc = 0, resc = 0, pgc = 0;
     int64_t ovb = 0, ovr = 0;
     bool resp = false;
-    std::optional<In1Pre> in1;
+    std::shared_ptr<const In1Pre> in1;  // P7: the per-thread In1Pre (in1_pre_shared), not a fresh one per configuration
     In1Shape shp{};
 };
 
@@ -845,10 +906,10 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     // ---- in1
     const double B1 = double(ibw * pcn * w_tb);
     p.tb_c = double(pcm * pcn * ibw) * cfg_pair_cycles(dtype, cfg, fid, w_tb, ibw) + c_blk(sh * sw, nb);
-    p.in1.emplace(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, cfg.il, cfg.trb, Kt, cfg.l1b, cfg.l1shr, cfg.l1shc, cfg.out_perm);
+    p.in1 = in1_pre_shared(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, cfg.il, cfg.trb, Kt, cfg.l1b, cfg.l1shr, cfg.l1shc,
+                           cfg.out_perm);
     if (!p.in1->generic) {
-        p.shp = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, cfg.il, cfg.trb, Kt, cfg.l1b, 1.0, cfg.l1shr, cfg.l1shc,
-                          cfg.out_perm);
+        p.shp = p.in1->s;  // (In1Pre's s is this in1_shape call at f = 1: the same value)
     }
     b.L1 = C::L_RD_IN1;
     if (tr) {
@@ -2672,100 +2733,207 @@ std::pair<double, double> lower_bound(
 }
 
 namespace {
-// PSF step 2: T0_known = this configuration's unclocked bound already computed (the chooser keeps it): the same value
-std::pair<double, double> lower_bound_impl(
-    uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, const std::string& fid, const Cfg& cfg, Io io, uint32_t w_tb,
-    const std::string& dtype_in, bool clocked, std::optional<double> T0_known) {
-    const int64_t Mt = Mt_, Kt = Kt_, Nt = Nt_;
-    const int64_t pcm = cfg.pcm, pcn = cfg.pcn, ibw = cfg.ibw, sh = cfg.sh, sw = cfg.sw;
-    const int64_t nobm = std::max<uint32_t>(1, cfg.nob), nobw = std::max<uint32_t>(1, cfg.nobw);
-    const int64_t nob = nobm * nobw;  // output blocks per core (M x N)
-    const int64_t nbx = cdiv(Nt, pcn * nobw), nby = cdiv(Mt, pcm * nobm);
-    const int64_t cores = nbx * nby;
-    const int64_t nb = Kt / ibw;
-    const int64_t nbt = nob * nb;
-    const std::string dtype = dtype_in.empty() ? tb_name(w_tb) : dtype_in;
-    const bool din = io.din, dout = io.dout;
-    const double cyc = cfg_pair_cycles(dtype, cfg, fid, w_tb, ibw);
-    const double blk_cyc = double(pcm * pcn * ibw) * cyc + c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0) +
-                           (cfg.tra ? tra_pass_cycles(double(pcm * ibw)) : 0.0);  // NAT-4: transpose_a
-    const double rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn, cfg.dst16) : 0.0;
-    const double comp_cyc = double(nob) * (double(nb) * blk_cyc + rl_cyc) +
-                            (cfg.bias ? double(n_subblocks(cfg)) * bias_sub_cycles(double(sh * sw)) : 0.0);  // NAT
-    const double atb = cfg.atbv();
-    const double B0 = double(pcm * ibw) * atb;
-    const double bal = din ? in0_bank_balance(Mt, Kt, ibw, nb) : 1.0;
-    const int64_t nt0 = cfg.nt0, Nt_full = cfg.Nt_full ? cfg.Nt_full : Nt;
+// P7 step 1 (DESIGN.md 2.38): lower_bound's terms by what they depend on. A grid (LbGrid: pcm, pcn, cores and the
+// chunk shape) fixes the output door, the in0 / in1 byte terms' shapes and the busy cycles' byte terms; a K block
+// (LbIbw) fixes nb, the bank balance, the in1 strip shape and door requests, and their clock-dependent rates (kept at
+// F_MAX); a subblock at a K block (LbSub) fixes the pair cycles, the block, compute and output cycles. A
+// configuration's bound is then a few max / plus over these (lb_span), with the same operations in the same order as
+// the per-configuration lower_bound before: the same values, bit for bit.
+struct LbFt {  // the clock-dependent stream terms of one K block at an AICLK f
+    double rd0, mc0, agg, rd1, mc1;
+};
+struct LbIbw {
+    int64_t ibw, nb, nbt;
+    double bal, B0, B1;
+    std::shared_ptr<const In1Pre> in1p;
+    LbFt fmax{};
+};
+struct LbSub {
+    int64_t sh, sw, rem, ibw;
+    double cyc, blk_cyc, rl_cyc, comp_cyc, out_cyc;
+};
+struct LbGrid {
+    int64_t Mt, Kt, Nt, pcm, pcn, nobm, nobw, nob, nbx, nby, cores, nt0, Nt_full;
+    Io io;
+    uint32_t w_tb;
+    std::string dtype;
+    const std::string* fid;
+    Cfg g;  // the grid's configuration fields (sh, sw, ibw, read-ahead, sender unused)
+    bool din, dout, tr, door_on = false;
+    double atb, L0, osc, iss0pg, door = 0.0, busy_b0 = 0.0, busy_b1 = 0.0;
+    std::vector<std::pair<int64_t, double>> wcyc;  // writer_subblock_cycles per subblock tiles
+    std::deque<LbIbw> ibws;  // (deques: the references lb_cfg hands out stay valid)
+    std::deque<LbSub> subs;
+    LbGrid(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, const std::string& fid_, const Cfg& cfg, const Io& io_,
+           uint32_t w_tb_, const std::string& dtype_in)
+        : Mt(Mt_), Kt(Kt_), Nt(Nt_), pcm(cfg.pcm), pcn(cfg.pcn), io(io_), w_tb(w_tb_), fid(&fid_), g(cfg) {
+        g.out_px.clear();
+        nobm = std::max<uint32_t>(1, cfg.nob);
+        nobw = std::max<uint32_t>(1, cfg.nobw);
+        nob = nobm * nobw;
+        nbx = cdiv(Nt, pcn * nobw);
+        nby = cdiv(Mt, pcm * nobm);
+        cores = nbx * nby;
+        nt0 = cfg.nt0;
+        Nt_full = cfg.Nt_full ? cfg.Nt_full : Nt;
+        dtype = dtype_in.empty() ? tb_name(w_tb) : dtype_in;
+        din = io.din;
+        dout = io.dout;
+        tr = cfg.tr;
+        atb = cfg.atbv();
+        L0 = din ? C::L_PAGE_DRAM : C::L_PAGE_L1;
+        osc = cfg.osc();
+        iss0pg = C::C_ISS0_PG();
+        if (dout && nob == 1 && C::out_links() && !cfg.out_px.empty()) {  // ISR-7 (as simulate)
+            door_on = true;
+            door = out_write_cycles(uint32_t(Mt), uint32_t(Nt), uint32_t(pcm), uint32_t(pcn), tr, cfg.nt0,
+                                    cfg.Nt_full ? cfg.Nt_full : uint32_t(Nt), cfg.out_perm, cfg.out_px) *
+                   osc;
+        }
+        const double A_b = double(nobw * Mt * Kt) * atb, W_b = double(nobm * Kt * Nt * w_tb),
+                     O_b = double(Mt * Nt * 2048) * osc;
+        busy_b0 = C::DRAM_CYC_PER_B * ((cfg.l1b ? 0.0 : W_b) + (din ? A_b : 0.0) + (dout ? O_b : 0.0));
+        busy_b1 = C::NOC_CYC_PER_B * ((nbx > 1 ? A_b : 0.0) + (nby > 1 ? W_b : 0.0) + (din ? 0.0 : A_b) +
+                                      (dout ? 0.0 : O_b) + (cfg.l1b ? W_b : 0.0));
+    }
+    LbFt ft(const LbIbw& q, double f) const {
+        LbFt o{};
+        double r0;
+        if (din) {
+            o.agg = std::min(in0_cap_bclk(nby, tr) * f, 8 * C::CH_PG_GBPS) * q.bal;
+            r0 = std::min({C::LINK_B_CLK * f, o.agg, atb * f / iss0pg});
+        } else {
+            r0 = in0_shard_cap(atb * f / C::C_PG_L1, io, pcm, q.ibw, nby, f);
+        }
+        o.rd0 = q.B0 / (r0 * 1e3);
+        o.mc0 = mcast_us(q.B0, nbx - 1, tr ? double(std::max<int64_t>(1, nbx - 1)) : C::H_WRONG, f);
+        o.rd1 = q.in1p->eval(f, in1_req_us(f, 0.0, atb), tr);
+        o.mc1 = tr ? mcast_us(q.B1, nby - 1, C::H_WRONG, f) : mcast_col_us(q.B1, nby - 1, f);
+        return o;
+    }
+    const LbIbw& at_ibw(int64_t ibw) {
+        for (const auto& q : ibws) {
+            if (q.ibw == ibw) {
+                return q;
+            }
+        }
+        LbIbw q;
+        q.ibw = ibw;
+        q.nb = Kt / ibw;
+        q.nbt = nob * q.nb;
+        q.bal = din ? in0_bank_balance(Mt, Kt, ibw, q.nb) : 1.0;
+        q.B0 = double(pcm * ibw) * atb;
+        q.B1 = double(ibw * pcn * w_tb);
+        q.in1p = in1_pre_shared(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, g.il, g.trb, Kt, g.l1b, g.l1shr, g.l1shc,
+                                g.out_perm);
+        q.fmax = ft(q, C::F_MAX);
+        ibws.push_back(std::move(q));
+        return ibws.back();
+    }
+    double w_cyc_of(int64_t st) {
+        for (const auto& [s, w] : wcyc) {
+            if (s == st) {
+                return w;
+            }
+        }
+        const double w = writer_subblock_cycles(dout ? "dram" : "l1", double(st) * osc, cores, nbx, nby, tr);
+        wcyc.emplace_back(st, w);
+        return w;
+    }
+    const LbSub& at_sub(const Cfg& cfg, const LbIbw& q) {
+        for (const auto& s : subs) {
+            if (s.ibw == q.ibw && s.sh == cfg.sh && s.sw == cfg.sw && s.rem == cfg.rem) {
+                return s;
+            }
+        }
+        const int64_t sh = cfg.sh, sw = cfg.sw, ibw = q.ibw, nb = q.nb;
+        Cfg c = g;
+        c.sh = cfg.sh;
+        c.sw = cfg.sw;
+        c.rem = cfg.rem;
+        LbSub s{sh, sw, int64_t(cfg.rem), ibw, 0, 0, 0, 0, 0};
+        s.cyc = cfg_pair_cycles(dtype, c, *fid, w_tb, ibw);
+        s.blk_cyc = double(pcm * pcn * ibw) * s.cyc + c_blk(sh * sw, nb) + (cores > 1 ? C::C_NOCW : 0.0) +
+                    (g.tra ? tra_pass_cycles(double(pcm * ibw)) : 0.0);  // NAT-4: transpose_a
+        s.rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn, g.dst16) : 0.0;
+        s.comp_cyc = double(nob) * (double(nb) * s.blk_cyc + s.rl_cyc) +
+                     (g.bias ? double(n_subblocks(c)) * bias_sub_cycles(double(sh * sw)) : 0.0);  // NAT
+        const int64_t nsub = n_subblocks(c);
+        double w_cyc = w_cyc_of(sh * sw);
+        s.out_cyc = double(q.nbt - 1) * s.blk_cyc + double(nsub) * w_cyc;
+        if (door_on) {  // ISR-7 (as simulate)
+            w_cyc = C::C_WPG * double(sh * sw) * osc + (g.out_perm ? 0.0 : C::RTT_W_DRAM_CYC);
+            s.out_cyc = double(q.nbt - 1) * s.blk_cyc + std::max(double(nsub) * w_cyc, (s.blk_cyc + s.rl_cyc) / double(nsub) + door);
+        }
+        subs.push_back(s);
+        return subs.back();
+    }
+};
+
+// one configuration of a grid: its slots and its K block's / subblock's terms
+struct LbCfg {
+    const LbIbw* q;
+    const LbSub* s;
+    int64_t nslot0, nslot1;
+};
+
+LbCfg lb_cfg(LbGrid& G, const Cfg& cfg) {
+    const LbIbw& q = G.at_ibw(cfg.ibw);
+    const LbSub& s = G.at_sub(cfg, q);
+    const int64_t pcm = G.pcm, pcn = G.pcn, ibw = q.ibw, nb = q.nb;
     const int64_t dbuf = nb > 1 ? 2 : 1;
     const int64_t nslot1 = cfg.read_ahead ? in1_slots(nb) : dbuf;
     int64_t nslot0 = cfg.in0_amm ? in1_slots(nb) : dbuf;
-    if (nslot0 > dbuf && double(pcm * ibw * nslot0 * cfg.atbv() + pcn * ibw * nslot1 * w_tb) + double(pcm * pcn) * out_l1(cfg.ocbv()) +
+    if (nslot0 > dbuf && double(pcm * ibw * nslot0 * cfg.atbv() + pcn * ibw * nslot1 * G.w_tb) + double(pcm * pcn) * out_l1(cfg.ocbv()) +
                              double(pcm * (cdiv(pcn, cfg.sw) * cfg.sw - pcn) * cfg.ocbv()) +
                              (cfg.bias ? double(pcn * cfg.bias_tb + cfg.sh * cfg.sw * 4096) : 0.0) >
                              double(cfg.budget)) {  // + the output CB's padded slots (program_2d pcno_cb; VOC) + NAT bias CBs
         nslot0 = dbuf;
     }
-    const double B1 = double(ibw * pcn * w_tb);
-    const double L0 = din ? C::L_PAGE_DRAM : C::L_PAGE_L1;
-    const int64_t nsub = n_subblocks(cfg);
-    const double osc = cfg.osc();
-    const bool tr = cfg.tr;
-    double w_cyc = writer_subblock_cycles(dout ? "dram" : "l1", double(sh * sw) * osc, cores, nbx, nby, tr);
-    double out_cyc = double(nbt - 1) * blk_cyc + double(nsub) * w_cyc;
-    if (dout && nob == 1 && C::out_links() && !cfg.out_px.empty()) {  // ISR-7 (as simulate)
-        w_cyc = C::C_WPG * double(sh * sw) * osc + (cfg.out_perm ? 0.0 : C::RTT_W_DRAM_CYC);
-        const double door = out_write_cycles(uint32_t(Mt), uint32_t(Nt), uint32_t(pcm), uint32_t(pcn), tr, cfg.nt0,
-                                             cfg.Nt_full ? cfg.Nt_full : uint32_t(Nt), cfg.out_perm, cfg.out_px) *
-                            osc;
-        out_cyc = double(nbt - 1) * blk_cyc + std::max(double(nsub) * w_cyc, (blk_cyc + rl_cyc) / double(nsub) + door);
+    return {&q, &s, nslot0, nslot1};
+}
+
+double lb_span(const LbGrid& G, const LbCfg& c, const LbFt& t, double f) {
+    const double fk = f * 1e3;
+    const LbIbw& q = *c.q;
+    const LbSub& s = *c.s;
+    const double L0 = G.L0;
+    const double nbt = double(q.nbt);
+    double s0 = c.nslot0 > 2 ? L0 + nbt * t.rd0 : nbt * (L0 + t.rd0 + t.mc0);
+    s0 = std::max(s0, nbt * t.mc0);
+    if (G.din) {
+        s0 = std::max(s0, L0 + double(G.nby * q.nbt) * q.B0 / (t.agg * 1e3));
     }
-    const double iss0pg = C::C_ISS0_PG();
-    const In1Pre& in1p = in1_pre_memo(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, cfg.il, cfg.trb, Kt, cfg.l1b, cfg.l1shr,
-                                      cfg.l1shc, cfg.out_perm);
-    auto span_at = [&](double f) {
-        const double fk = f * 1e3;
-        double r0, agg = 0;
-        if (din) {
-            agg = std::min(in0_cap_bclk(nby, tr) * f, 8 * C::CH_PG_GBPS) * bal;
-            r0 = std::min({C::LINK_B_CLK * f, agg, atb * f / iss0pg});
-        } else {
-            r0 = in0_shard_cap(atb * f / C::C_PG_L1, io, pcm, ibw, nby, f);
-        }
-        const double rd0 = B0 / (r0 * 1e3);
-        const double mc0 = mcast_us(B0, nbx - 1, tr ? double(std::max<int64_t>(1, nbx - 1)) : C::H_WRONG, f);
-        double s0 = nslot0 > 2 ? L0 + double(nbt) * rd0 : double(nbt) * (L0 + rd0 + mc0);
-        s0 = std::max(s0, double(nbt) * mc0);
-        if (din) {
-            s0 = std::max(s0, L0 + double(nby * nbt) * B0 / (agg * 1e3));
-        }
-        const double rd1 = in1p.eval(f, in1_req_us(f, 0.0, atb), tr);
-        const double mc1 = tr ? mcast_us(B1, nby - 1, C::H_WRONG, f) : mcast_col_us(B1, nby - 1, f);
-        const double L1b = C::L_RD_IN1;
-        double s1 = nslot1 > 2 ? L1b + double(nbt) * rd1 : double(nbt) * (L1b + rd1 + mc1);
-        s1 = std::max(s1, double(nbt) * mc1);
-        double first = 0.0;
-        if (din) {
-            first = L0 + double(nby) * B0 / (agg * 1e3);
-        }
-        return std::max({first + comp_cyc / fk, out_cyc / fk, std::max(s0, s1) + blk_cyc / fk});
-    };
-    const double T0 = T0_known ? *T0_known : period(span_at(C::F_MAX), cores);
-    if (!clocked) {
-        return {T0, 0.0};
+    const double L1b = C::L_RD_IN1;
+    double s1 = c.nslot1 > 2 ? L1b + nbt * t.rd1 : nbt * (L1b + t.rd1 + t.mc1);
+    s1 = std::max(s1, nbt * t.mc1);
+    double first = 0.0;
+    if (G.din) {
+        first = L0 + double(G.nby) * q.B0 / (t.agg * 1e3);
     }
-    double busy = double(nob) * kernel_busy(dtype, fid, sh, sw, pcm, pcn, Kt, nb, cyc, rl_cyc, cores);
-    const double A_b = double(nobw * Mt * Kt) * atb, W_b = double(nobm * Kt * Nt * w_tb),
-                 O_b = double(Mt * Nt * 2048) * osc;
-    busy += C::DRAM_CYC_PER_B * ((cfg.l1b ? 0.0 : W_b) + (din ? A_b : 0.0) + (dout ? O_b : 0.0));
-    busy += C::NOC_CYC_PER_B * ((nbx > 1 ? A_b : 0.0) + (nby > 1 ? W_b : 0.0) + (din ? 0.0 : A_b) + (dout ? 0.0 : O_b) +
-                                (cfg.l1b ? W_b : 0.0));  // (NAT-4: an L1 weight's bytes cross the NoC only)
+    return std::max({first + s.comp_cyc / fk, s.out_cyc / fk, std::max(s0, s1) + s.blk_cyc / fk});
+}
+
+double lb_unclocked(const LbGrid& G, const LbCfg& c) {
+    return period(lb_span(G, c, c.q->fmax, C::F_MAX), uint32_t(G.cores));
+}
+
+std::pair<double, double> lb_clocked(const LbGrid& G, const LbCfg& c, const Cfg& cfg, double T0) {
+    const LbSub& s = *c.s;
+    const LbIbw& q = *c.q;
+    const auto span_at = [&](double f) { return lb_span(G, c, G.ft(q, f), f); };
+    double busy = double(G.nob) * kernel_busy(G.dtype, *G.fid, cfg.sh, cfg.sw, G.pcm, G.pcn, G.Kt, q.nb, s.cyc, s.rl_cyc,
+                                              G.cores);
+    busy += G.busy_b0;
+    busy += G.busy_b1;  // (NAT-4: an L1 weight's bytes cross the NoC only)
     // PSF step 4: the clock's fixed point in closed form (span_at is convex piecewise linear in 1 / f)
-    if (const auto& cv = clk::curve_cached(dtype, fid, cfg.dst16); cv.monotone) {
+    const uint32_t cores = uint32_t(G.cores);
+    if (const auto& cv = clk::curve_cached(G.dtype, *G.fid, cfg.dst16); cv.monotone) {
         const auto [f, T] = clk::fixed_clock(
             [&](double f) { return f == C::F_MAX ? T0 : period(span_at(f), cores); }, busy, cv);
         return {T, f};
     }
-    auto h = [&](double T) { return period(span_at(clk::clock(dtype, fid, busy / (T * 1e3), cfg.dst16)), cores); };
+    auto h = [&](double T) { return period(span_at(clk::clock(G.dtype, *G.fid, busy / (T * 1e3), cfg.dst16)), cores); };
     double hi = h(T0);
     double lo = T0;
     if (hi > T0) {
@@ -2778,7 +2946,20 @@ std::pair<double, double> lower_bound_impl(
             }
         }
     }
-    return {lo, clk::clock(dtype, fid, busy / (lo * 1e3), cfg.dst16)};
+    return {lo, clk::clock(G.dtype, *G.fid, busy / (lo * 1e3), cfg.dst16)};
+}
+
+// PSF step 2: T0_known = this configuration's unclocked bound already computed (the chooser keeps it): the same value
+std::pair<double, double> lower_bound_impl(
+    uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, const std::string& fid, const Cfg& cfg, Io io, uint32_t w_tb,
+    const std::string& dtype_in, bool clocked, std::optional<double> T0_known) {
+    LbGrid G(Mt_, Kt_, Nt_, fid, cfg, io, w_tb, dtype_in);
+    const LbCfg c = lb_cfg(G, cfg);
+    const double T0 = T0_known ? *T0_known : lb_unclocked(G, c);
+    if (!clocked) {
+        return {T0, 0.0};
+    }
+    return lb_clocked(G, c, cfg, T0);
 }
 }  // namespace
 
@@ -2810,6 +2991,15 @@ struct SubOpt {
     int64_t sh, sw;
     bool pad;
     int64_t rem;
+};
+struct SubList {  // P7: at most three subblocks, no allocation
+    std::array<SubOpt, 3> v{};
+    size_t n = 0;
+    void push_back(const SubOpt& o) { v[n++] = o; }
+    void reserve(size_t) {}
+    bool empty() const { return n == 0; }
+    const SubOpt* begin() const { return v.data(); }
+    const SubOpt* end() const { return v.data() + n; }
 };
 
 // AMM_2D_FORCE (CMO debug hook, C++ only, DESIGN.md 2.32): "pcm:pcn:ibw:sh:sw:gx:gy:in0:rem" keeps only the 2D
@@ -2890,56 +3080,42 @@ std::vector<Grid> grids_of(int64_t Mt, int64_t Nt, std::pair<uint32_t, uint32_t>
 
 // the grid's subblock choices in candidates()' order ((sh, sw0), the padded (sh, swp), then the remainder one);
 // empty when a pair epilogue's widths are odd
-std::vector<SubOpt> grid_subs(int64_t pcm, int64_t pcn, int64_t Nt, const std::string& fid, const CandKw& kw) {
+SubList grid_subs(int64_t pcm, int64_t pcn, int64_t Nt, const std::string& fid, const CandKw& kw) {
     const bool pair = kw.pair;
     auto ev = [&](int64_t d) { return !pair || d % 2 == 0; };
-    std::vector<SubOpt> all;
+    SubList all;
     const int64_t last = Nt - (cdiv(Nt, pcn) - 1) * pcn;  // the last block's columns
     if (pair && (pcn % 2 || last % 2)) {
         return all;
     }
-    int64_t sh = 1;
-    if (pcn == 1) {
-        for (auto d : divs(pcm)) {
-            if (d <= 4) {
-                sh = std::max(sh, d);
+    // P7: the largest divisor <= 4 (with ev) found directly, the at most three subblocks listed in the sets' order
+    // ((sh, sw0, false) < (sh, swp, true) as swp > sw0; then the remainder one): the same list
+    auto best_div = [&](int64_t x, bool need_ev) {
+        int64_t b = 0;
+        for (int64_t d = 1; d <= 4 && d <= x; ++d) {
+            if (x % d == 0 && (!need_ev || ev(d))) {
+                b = d;
             }
         }
+        return b;
+    };
+    int64_t sh = 1;
+    if (pcn == 1) {
+        sh = std::max<int64_t>(1, best_div(pcm, false));
     }
-    int64_t sw0 = 0, swp = 0;
-    for (auto d : divs(std::gcd(pcn, last))) {
-        if (d <= 4 && ev(d)) {
-            sw0 = std::max(sw0, d);
-        }
+    const int64_t sw0 = best_div(std::gcd(pcn, last), true), swp = best_div(pcn, true);
+    all.reserve(3);
+    all.push_back({sh, sw0, false, 0});
+    if (swp > sw0 && fid != "HiFi4" && !kw.trb) {  // NAT: matmul_block (transposed in1 tiles): no padded subblock
+        all.push_back({sh, swp, true, 0});
     }
-    for (auto d : divs(pcn)) {
-        if (d <= 4 && ev(d)) {
-            swp = std::max(swp, d);
-        }
-    }
-    std::set<std::tuple<int64_t, int64_t, bool>> subs{{sh, sw0, false}};
-    if (swp > sw0 && fid != "HiFi4") {
-        subs.insert({sh, swp, true});
-    }
-    if (kw.trb) {  // NAT: matmul_block (transposed in1 tiles): whole subblocks, no padded / remainder ones
-        for (auto it = subs.begin(); it != subs.end();) {
-            it = std::get<2>(*it) ? subs.erase(it) : std::next(it);
-        }
-    }
-    std::set<std::tuple<int64_t, int64_t, int64_t>> rem_subs;
     if (kw.rem && !kw.trb && sh == 1) {  // REM_SUB
         int64_t swr = !pair ? 4 : (pcn >= 4 ? 4 : 2);
         swr = std::min(swr, pcn);
         const int64_t r = pcn % swr;
         if (r && swr > std::max(sw0, fid != "HiFi4" ? swp : sw0) && ev(r)) {
-            rem_subs.insert({1, swr, r});
+            all.push_back({1, swr, false, r});
         }
-    }
-    for (const auto& [a, b, c] : subs) {
-        all.push_back({a, b, c, 0});
-    }
-    for (const auto& [a, b, r] : rem_subs) {
-        all.push_back({1, b, false, r});
     }
     return all;
 }
@@ -3105,7 +3281,7 @@ struct GridLB {
 
 GridLB grid_lb(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dt, const std::string& fid, const Io& io,
                uint32_t w_tb, const CandKw& kw, const Grid& G, int64_t Nt_full, int64_t nt0, uint32_t perm, bool dst16,
-               const std::vector<int64_t>& kdivs, const std::vector<double>& knots) {
+               const std::vector<int64_t>& kdivs, const std::vector<double>& knots, const std::vector<double>& knot_k) {
     GridLB b;
     const int64_t pcm = G.pcm, pcn = G.pcn;
     const int64_t nob = G.nob * G.nobw;
@@ -3176,9 +3352,10 @@ GridLB grid_lb(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dt, const 
     const double u_lo = double(pcm * pcn * Kt) * cyc + double(nb_lo) * (C::C_BLK_FB_1 + C::C_NOCW) + rl;
     const double cc = double(16 * phases(fid) * pcm * pcn * Kt);
     double g = u_lo * clk::duty_k(dt, fid, cc / u_lo);
-    for (double d : knots) {
+    for (size_t i = 0; i < knots.size(); ++i) {  // (P7: duty_k at the knots once per chunk shape: knot_k)
+        const double d = knots[i];
         if (d > 0 && cc / d > u_lo) {
-            g = std::min(g, (cc / d) * clk::duty_k(dt, fid, d));
+            g = std::min(g, (cc / d) * knot_k[i]);
         }
     }
     const int64_t nobm = G.nob, nobw = G.nobw;
@@ -3221,6 +3398,7 @@ struct ChunkState {
     std::vector<double> gbc;                 // the clocked grid bound (NaN: not computed yet)
     std::vector<std::vector<Ent>> ents;      // per grid, by (lb, j); empty until expanded
     std::vector<char> expanded;
+    std::vector<std::unique_ptr<LbGrid>> lbg;  // P7: per expanded grid, its bound terms
     double gb_min = std::numeric_limits<double>::infinity();
     std::optional<double> lb_min;
     ChunkState(int64_t Mt_, int64_t Kt_, int64_t Nt_, const std::string& dtype_, const std::string& fid_, Io io_,
@@ -3232,10 +3410,15 @@ struct ChunkState {
         const uint32_t perm = kw_.out_px.empty() ? 0 : kw_.out_perm;
         dt_eff = dtype.empty() ? tb_name(w_tb) : dtype;
         const auto knots = clk::duty_k_knots(dt_eff, fid);
+        std::vector<double> knot_k;
+        for (double d : knots) {
+            knot_k.push_back(d > 0 ? clk::duty_k(dt_eff, fid, d) : 0.0);
+        }
         std::vector<GridLB> lbs;
         lbs.reserve(grids.size());
         for (auto& G : grids) {
-            lbs.push_back(grid_lb(Mt, Kt, Nt, dt_eff, fid, io, w_tb, kw_, G, Nt_full, nt0, perm, kw_.dst16, kdivs, knots));
+            lbs.push_back(
+                grid_lb(Mt, Kt, Nt, dt_eff, fid, io, w_tb, kw_, G, Nt_full, nt0, perm, kw_.dst16, kdivs, knots, knot_k));
             G.gb = lbs.back().unclocked();
             gb_min = std::min(gb_min, G.gb);
         }
@@ -3251,6 +3434,7 @@ struct ChunkState {
         gbc.assign(grids.size(), std::numeric_limits<double>::quiet_NaN());
         ents.resize(grids.size());
         expanded.assign(grids.size(), 0);
+        lbg.resize(grids.size());
     }
     double clocked_bound(size_t g) {
         if (std::isnan(gbc[g])) {
@@ -3266,19 +3450,36 @@ struct ChunkState {
         std::vector<Cfg> cs;
         grid_cfgs(Mt, Kt, Nt, fid, w_tb, budget, *kw, grids[g], ff, kdivs, cs);
         auto& es = ents[g];
+        // P7: an entry's cfg leaves out_px empty (full_cfg adds it: every configuration's is kw->out_px), and the
+        // entries are built in the stable (lb, j) order from a sorted key list instead of sorting the entries
+        std::vector<std::pair<double, uint32_t>> keys;
+        keys.reserve(cs.size());
         for (uint32_t j = 0; j < cs.size(); ++j) {
             Cfg& c = cs[j];
             c.Nt_full = uint32_t(Nt_full);
             c.nt0 = uint32_t(nt0);
-            c.out_px = kw->out_px;
             c.out_perm = kw->out_px.empty() ? 0 : kw->out_perm;
             c.dst16 = kw->dst16;
-            const double lb = lower_bound_impl(uint32_t(Mt), uint32_t(Kt), uint32_t(Nt), fid, c, io, w_tb, dtype, false,
-                                               std::nullopt).first;
-            es.push_back(Ent{lb, grids[g].order, j, g, std::move(c)});
+            if (!lbg[g]) {
+                lbg[g] = std::make_unique<LbGrid>(uint32_t(Mt), uint32_t(Kt), uint32_t(Nt), fid, full_cfg(c), io, w_tb,
+                                                  dtype);
+            }
+            keys.emplace_back(lb_unclocked(*lbg[g], lb_cfg(*lbg[g], c)), j);
         }
-        std::stable_sort(es.begin(), es.end(), [](const Ent& a, const Ent& b) { return a.lb < b.lb; });
+        std::stable_sort(keys.begin(), keys.end(),
+                         [](const std::pair<double, uint32_t>& a, const std::pair<double, uint32_t>& b) {
+                             return a.first < b.first;
+                         });
+        es.reserve(keys.size());
+        for (const auto& [lb, j] : keys) {
+            es.push_back(Ent{lb, grids[g].order, j, g, std::move(cs[j])});
+        }
         return es;
+    }
+    Cfg full_cfg(const Cfg& c) const {
+        Cfg o = c;
+        o.out_px = kw->out_px;
+        return o;
     }
     // the least bound of all configurations (bounded_candidates' first); nullopt: none
     std::optional<double> min_lb() {
@@ -3395,21 +3596,21 @@ std::optional<Choice> choose_state(ChunkState& st, std::optional<double> bound, 
         }
         auto* em = const_cast<ChunkState::Ent*>(e);
         if (!em->lbc) {
-            em->lbc = lower_bound_impl(uint32_t(st.Mt), uint32_t(st.Kt), uint32_t(st.Nt), st.fid, c, st.io, st.w_tb,
-                                       st.dtype, true, e->lb);
+            LbGrid& G = *st.lbg[e->g];
+            em->lbc = lb_clocked(G, lb_cfg(G, c), c, e->lb);
         }
         const auto [lbc, f_lo] = *em->lbc;
         if (lbc >= thr) {
             continue;
         }
         if (!em->est || em->est_act != act_cyc) {
-            em->est = estimate(uint32_t(st.Mt), uint32_t(st.Kt), uint32_t(st.Nt), st.dtype, st.fid, c, st.io, st.w_tb,
-                               f_lo, act_cyc);
+            em->est = estimate(uint32_t(st.Mt), uint32_t(st.Kt), uint32_t(st.Nt), st.dtype, st.fid, st.full_cfg(c), st.io,
+                               st.w_tb, f_lo, act_cyc);
             em->est_act = act_cyc;
         }
         const auto& [t, tm] = *em->est;
         if (!best || t < best->t / tie || (t <= best->t * tie && pref(c, st.fid) > pref(best->cfg, st.fid))) {
-            best = Choice{t, c, tm};
+            best = Choice{t, st.full_cfg(c), tm};
             const double nthr = best->t * tie;
             if (nthr > thr) {
                 wk.raised(nthr);
@@ -3461,7 +3662,20 @@ uint32_t geometry_id(const std::vector<int>& phys_x) {
     return uint32_t(last);
 }
 using OwVal = std::pair<int64_t, std::vector<std::pair<int64_t, int64_t>>>;
+template <class V>
+int64_t out_write_walk(
+    uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
+    const std::vector<int>& phys_x, V&& link);
 OwVal out_write_loads_uncached(
+    uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
+    const std::vector<int>& phys_x);
+// P7: what out_write_cycles / out_write_pages read of the loads: maxima over the links (order-free, so the same values
+// without the sorted per-link list)
+struct OwSum {
+    int64_t door = 0, pages = 0;
+    double cyc = 0.0;
+};
+const OwSum& out_write_sum(
     uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
     const std::vector<int>& phys_x);
 }  // namespace
@@ -3488,9 +3702,10 @@ namespace {
 // residues mod 8 (page m Nt_out + c); a route is a run of x hops on the source row and a run of y hops on the door's
 // column (NoC0 +x then +y, NoC1 -y then -x, both on the torus), added to per-row / per-column cyclic difference arrays;
 // its last hop ends at the door (an eject page), the others are pass-through. Integer counts: the same loads exactly.
-OwVal out_write_loads_uncached(
+template <class V>
+int64_t out_write_walk(
     uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
-    const std::vector<int>& phys_x) {
+    const std::vector<int>& phys_x, V&& link) {
     constexpr int GX = noc::GX, GY = noc::GY;
     // [noc][dir 0 = x hop from (x, y), 1 = y hop from (x, y)]: per row y a difference array over x (x hops), per
     // column x one over y (y hops); eject counts per hop link
@@ -3514,16 +3729,42 @@ OwVal out_write_loads_uncached(
         }
     };
     const uint32_t nbx = uint32_t(cdiv(Nt, pcn)), nby = uint32_t(cdiv(Mt, pcm));
+    // P7: the rows' and columns' residues counted by residue class (page m Nt_out + c: (m mod 8) (Nt_out mod 8) mod 8;
+    // a column block's strips counted per strip run), the columns once per block column: the same integer counts
+    auto res_count = [](int64_t a, int64_t b) {  // how many of [a, b) lie in each residue class mod 8
+        std::array<int64_t, 8> c{};
+        const int64_t n = b > a ? b - a : 0;
+        for (int64_t j = 0; j < 8; ++j) {
+            c[size_t((a + j) % 8)] = n / 8 + (j < n % 8 ? 1 : 0);
+        }
+        return c;
+    };
+    std::vector<std::array<int64_t, 8>> colv(nbx);
+    for (uint32_t bx = 0; bx < nbx; ++bx) {
+        const int64_t lo = int64_t(nt0) + int64_t(bx) * pcn, hi = int64_t(nt0) + std::min<int64_t>(Nt, int64_t(bx + 1) * pcn);
+        auto& cols = colv[bx];
+        if (!perm) {
+            cols = res_count(lo, hi);
+        } else {
+            cols = {};
+            for (int64_t q = lo / perm; q * int64_t(perm) < hi; ++q) {
+                const int64_t a = std::max<int64_t>(lo, q * perm), b = std::min<int64_t>(hi, (q + 1) * int64_t(perm));
+                if (b > a) {
+                    cols[size_t(q % 8)] += b - a;
+                }
+            }
+        }
+    }
     for (uint32_t by = 0; by < nby; ++by) {
         std::array<int64_t, 8> rows{};
-        for (uint32_t m = by * pcm; m < std::min(Mt, (by + 1) * pcm); ++m) {
-            rows[(int64_t(m) * Nt_out) % 8] += 1;
+        {
+            const auto rc = res_count(int64_t(by) * pcm, std::min<int64_t>(Mt, int64_t(by + 1) * pcm));
+            for (int64_t j = 0; j < 8; ++j) {
+                rows[size_t((j * (int64_t(Nt_out) % 8)) % 8)] += rc[size_t(j)];
+            }
         }
         for (uint32_t bx = 0; bx < nbx; ++bx) {
-            std::array<int64_t, 8> cols{};
-            for (uint32_t n = nt0 + bx * pcn; n < nt0 + std::min(Nt, (bx + 1) * pcn); ++n) {
-                cols[(perm ? n / perm : n) % 8] += 1;
-            }
+            const auto& cols = colv[bx];
             std::array<int64_t, 8> hist{};
             for (int r = 0; r < 8; ++r) {
                 if (rows[r]) {
@@ -3567,16 +3808,11 @@ OwVal out_write_loads_uncached(
             }
         }
     }
-    OwVal v{0, {}};
+    int64_t dmax = 0;
     for (const int64_t n : door) {
-        v.first = std::max(v.first, n);
+        dmax = std::max(dmax, n);
     }
-    // per hop link (Link order: noc, from node, to node) its (eject, pass-through) pages
-    struct E {
-        int nc, ax, ay, bx, by;
-        int64_t e, p;
-    };
-    std::vector<E> es;
+    // per hop link its (eject, pass-through) pages
     for (int nc = 0; nc < 2; ++nc) {
         for (int y = 0; y < GY; ++y) {  // x hops from (x, y)
             int64_t run = 0;
@@ -3585,7 +3821,7 @@ OwVal out_write_loads_uncached(
                 if (run) {
                     const int64_t e = ejx[nc * 2][size_t(x * GY + y)];
                     const int nx = nc == 0 ? pm(x + 1, GX) : pm(x - 1, GX);
-                    es.push_back({nc, x, y, nx, y, e, run - e});
+                    link(nc, x, y, nx, y, e, run - e);
                 }
             }
         }
@@ -3596,11 +3832,28 @@ OwVal out_write_loads_uncached(
                 if (run) {
                     const int64_t e = ejx[nc * 2 + 1][size_t(x * GY + y)];
                     const int ny = nc == 0 ? pm(y + 1, GY) : pm(y - 1, GY);
-                    es.push_back({nc, x, y, x, ny, e, run - e});
+                    link(nc, x, y, x, ny, e, run - e);
                 }
             }
         }
     }
+    return dmax;
+}
+
+OwVal out_write_loads_uncached(
+    uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
+    const std::vector<int>& phys_x) {
+    struct E {
+        int nc, ax, ay, bx, by;
+        int64_t e, p;
+    };
+    std::vector<E> es;
+    OwVal v{0, {}};
+    v.first = out_write_walk(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x,
+                             [&](int nc, int ax, int ay, int bx, int by, int64_t e, int64_t p) {
+                                 es.push_back({nc, ax, ay, bx, by, e, p});
+                             });
+    // Link order: noc, from node, to node
     std::sort(es.begin(), es.end(), [](const E& a, const E& b) {
         return std::tie(a.nc, a.ax, a.ay, a.bx, a.by) < std::tie(b.nc, b.ax, b.ay, b.bx, b.by);
     });
@@ -3609,30 +3862,53 @@ OwVal out_write_loads_uncached(
     }
     return v;
 }
+
+const OwSum& out_write_sum(
+    uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
+    const std::vector<int>& phys_x) {
+    thread_local std::unordered_map<OwKey, OwSum, OwHash> cache;
+    const uint64_t g = geometry_id(phys_x);
+    const OwKey key{uint64_t(Mt) | uint64_t(Nt) << 16 | uint64_t(pcm) << 32 | uint64_t(pcn) << 48,
+                    uint64_t(nt0) | uint64_t(Nt_out) << 16 | uint64_t(perm) << 32 | (g << 1 | uint64_t(tr)) << 48};
+    if (auto it = cache.find(key); it != cache.end()) {
+        return it->second;
+    }
+    if ((Mt | Nt | pcm | pcn | nt0 | Nt_out | perm) >> 16 || g >= (1u << 15)) {
+        throw std::invalid_argument("out_write_loads: a tile count above 65535");
+    }
+    // a door-ended link's pass-through pages queue behind its eject pages' door time (_cost2d.out_write_cycles)
+    const double dc = C::WR_DOOR_CYC, fc = C::WR_FLIT_CYC;
+    OwSum v;
+    double mx = 0.0;
+    int64_t pg = 0;
+    bool any = false;
+    v.door = out_write_walk(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x,
+                            [&](int, int, int, int, int, int64_t e, int64_t p) {
+                                const double c = double(e) * dc + double(p) * fc;
+                                mx = any ? std::max(mx, c) : c;
+                                pg = any ? std::max(pg, e + p) : e + p;
+                                any = true;
+                            });
+    v.cyc = double(v.door) * dc;
+    v.pages = v.door;
+    if (any) {
+        v.cyc = std::max(v.cyc, mx);
+        v.pages = std::max(v.pages, pg);
+    }
+    return cache.emplace(key, v).first->second;
+}
 }  // namespace
 
 int64_t out_write_pages(
     uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
     const std::vector<int>& phys_x) {
-    const auto& [d, links] = out_write_loads(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x);
-    int64_t mx = d;
-    for (const auto& [e, p] : links) {
-        mx = std::max(mx, e + p);
-    }
-    return mx;
+    return out_write_sum(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x).pages;
 }
 
 double out_write_cycles(
     uint32_t Mt, uint32_t Nt, uint32_t pcm, uint32_t pcn, bool tr, uint32_t nt0, uint32_t Nt_out, uint32_t perm,
     const std::vector<int>& phys_x) {
-    const auto& [d, links] = out_write_loads(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x);
-    // a door-ended link's pass-through pages queue behind its eject pages' door time (_cost2d.out_write_cycles)
-    const double dc = C::WR_DOOR_CYC, fc = C::WR_FLIT_CYC;
-    double mx = double(d) * dc;
-    for (const auto& [e, p] : links) {
-        mx = std::max(mx, double(e) * dc + double(p) * fc);
-    }
-    return mx;
+    return out_write_sum(Mt, Nt, pcm, pcn, tr, nt0, Nt_out, perm, phys_x).cyc;  // (P7: the maxima, memoised)
 }
 
 std::vector<Cfg> candidates(

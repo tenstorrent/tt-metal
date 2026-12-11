@@ -238,6 +238,13 @@ const std::vector<Point>& duty_tab(const std::string& dtype, const std::string& 
          {{0.494, 0.585}, {0.570, 0.657}, {0.618, 0.69}, {0.755, 0.94}, {0.802, 0.947}, {0.865, 0.975}, {0.892, 1.0},
           {0.96, 1.04}}},
         {{"bf16", "HiFi4"}, {{0.768, 0.79}, {0.862, 0.945}, {0.894, 0.944}, {0.930, 0.965}, {0.944, 1.0}, {0.973, 1.0}}}};
+    // P7: the last (dtype, fid, il) per thread (a string-keyed map lookup per duty_k call before)
+    thread_local std::string last_dt, last_fid;
+    thread_local int last_il = -1;
+    thread_local const std::vector<Point>* last = nullptr;
+    if (last && last_il == int(il) && last_dt == dtype && last_fid == fid) {
+        return *last;
+    }
     const auto& tab = il ? tab_il : tab2;
     static const std::map<std::string, Key> by_fid{
         {"LoFi", {"bf8", "LoFi"}}, {"HiFi2", {"bf8", "HiFi2"}}, {"HiFi3", {"bf16", "HiFi4"}}, {"HiFi4", {"bf16", "HiFi4"}}};
@@ -246,6 +253,10 @@ const std::vector<Point>& duty_tab(const std::string& dtype, const std::string& 
         auto f = by_fid.find(fid);
         it = tab.find(f != by_fid.end() ? f->second : Key{"bf8", "HiFi2"});
     }
+    last_dt = dtype;
+    last_fid = fid;
+    last_il = int(il);
+    last = &it->second;
     return it->second;
 }
 }  // namespace
