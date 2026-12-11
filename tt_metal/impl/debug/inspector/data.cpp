@@ -86,10 +86,12 @@ Data::Data(MetalContext& context, std::optional<int> rank, uint64_t fw_hash) :
             TT_INSPECTOR_THROW(rtoptions, "Failed to start Inspector RPC server: {}", e.what());
         }
     }
+    on_session_created();
 }
 
 Data::~Data() {
     rpc_server_controller.stop();
+    on_session_destroyed(context_.get_context_id());
 }
 
 const llrt::RunTimeOptions& Data::rtoptions() const { return env_.get_rtoptions(); }

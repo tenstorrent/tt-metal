@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "impl/context/context_types.hpp"
 #include "impl/debug/inspector/logger.hpp"
 #include "impl/debug/inspector/rpc_server_controller.hpp"
 #include <tt-metalium/vocabulary/mesh_trace_id.hpp>
@@ -12,6 +13,7 @@
 #include <cstddef>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace tt::tt_metal {
@@ -85,8 +87,7 @@ private:
     std::mutex prefetcher_core_info_mutex;
     std::unordered_map<uint64_t, inspector::ProgramData> programs_data;
     std::unordered_map<int, uint64_t> kernel_id_to_program_id;
-    // The id of the mesh device each buffer was allocated on.
-    std::unordered_map<const distributed::MeshBuffer*, int> mesh_buffers_data;
+    std::unordered_set<const distributed::MeshBuffer*> mesh_buffers_data;
     bool mesh_buffer_logging_enabled{false};
     bool mesh_socket_logging_enabled{false};
     std::unordered_map<int, inspector::MeshDeviceData> mesh_devices_data;
@@ -113,5 +114,9 @@ private:
     const uint64_t fw_compile_hash;
     friend class tt::tt_metal::Inspector;
 };
+
+// Track active inspector sessions and prune per-buffer routing entries when a session ends.
+void on_session_created();
+void on_session_destroyed(ContextId context_id);
 
 }  // namespace tt::tt_metal::inspector

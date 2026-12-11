@@ -19,10 +19,13 @@
 #include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
 #include "distributed/mesh_socket_utils.hpp"
 #include "tt-metalium/workload/program.hpp"
+#include <atomic>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <tuple>
+#include <unordered_map>
 #include <tt-metalium/experimental/inspector.hpp>
 #include <internal/mesh_device.hpp>
 #include "impl/kernels/kernel.hpp"
@@ -30,6 +33,74 @@
 namespace tt::tt_metal {
 
 namespace {
+// Stopgap until MeshBuffer has an Impl that can hold its ContextId without exposing it in the public API header.
+// Records the ContextId of each live MeshBuffer allocated under an active inspector session, so teardown and move
+// hooks never need to dereference MeshBuffer::device().
+struct MeshBufferContextRegistry {
+    std::atomic<int> active_sessions{0};
+    std::mutex mutex;
+    std::unordered_map<const distributed::MeshBuffer*, ContextId> contexts;
+};
+
+// Intentionally never destroyed so sessions or buffers torn down during static destruction never lock a destroyed
+// mutex.
+MeshBufferContextRegistry& mesh_buffer_contexts() {
+    static auto* registry = new MeshBufferContextRegistry();
+    return *registry;
+}
+
+bool has_active_sessions() { return mesh_buffer_contexts().active_sessions.load(std::memory_order_acquire) > 0; }
+
+void register_mesh_buffer(const distributed::MeshBuffer* buffer, ContextId context_id) {
+    auto& registry = mesh_buffer_contexts();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    registry.contexts.insert_or_assign(buffer, context_id);
+}
+
+std::optional<ContextId> unregister_mesh_buffer(const distributed::MeshBuffer* buffer) {
+    if (!has_active_sessions()) {
+        return std::nullopt;
+    }
+    auto& registry = mesh_buffer_contexts();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    auto it = registry.contexts.find(buffer);
+    if (it == registry.contexts.end()) {
+        return std::nullopt;
+    }
+    const ContextId context_id = it->second;
+    registry.contexts.erase(it);
+    return context_id;
+}
+
+std::optional<ContextId> move_mesh_buffer_context(
+    const distributed::MeshBuffer* from, const distributed::MeshBuffer* to) noexcept {
+    if (!has_active_sessions()) {
+        return std::nullopt;
+    }
+    auto& registry = mesh_buffer_contexts();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    auto it = registry.contexts.find(from);
+    if (it == registry.contexts.end()) {
+        return std::nullopt;
+    }
+    const ContextId context_id = it->second;
+    registry.contexts.erase(to);
+    auto node = registry.contexts.extract(it);
+    node.key() = to;
+    registry.contexts.insert(std::move(node));
+    return context_id;
+}
+
+std::optional<ContextId> lookup_mesh_buffer_context(const distributed::MeshBuffer* buffer) {
+    if (!has_active_sessions()) {
+        return std::nullopt;
+    }
+    auto& registry = mesh_buffer_contexts();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    auto it = registry.contexts.find(buffer);
+    return it != registry.contexts.end() ? std::optional<ContextId>(it->second) : std::nullopt;
+}
+
 // The session of the context an object belongs to, or nullptr if the inspector is not active on that context.
 // Objects can outlive their context, e.g. cached programs after the mesh device owning it is closed. So the context is
 // looked up by id rather than through a pointer, and the events of such objects are dropped.
@@ -42,13 +113,9 @@ inspector::Data* get_inspector_data(const distributed::MeshDeviceImpl& mesh_devi
     return get_inspector_data(mesh_device.get_context_id());
 }
 
-inspector::Data* get_inspector_data(const distributed::MeshDevice* mesh_device) {
-    return mesh_device != nullptr ? get_inspector_data(mesh_device->impl()) : nullptr;
-}
-
-// nullptr once the buffer's mesh device is gone, where MeshBuffer::device() would throw.
-inspector::Data* get_inspector_data(const distributed::MeshBuffer& buffer) {
-    return buffer.is_allocated() ? get_inspector_data(buffer.device()) : nullptr;
+inspector::Data* get_inspector_data(const distributed::MeshBuffer* buffer) {
+    const auto context_id = lookup_mesh_buffer_context(buffer);
+    return context_id.has_value() ? get_inspector_data(*context_id) : nullptr;
 }
 
 // A program is compiled only on devices of its context.
@@ -56,6 +123,19 @@ inspector::Data* get_inspector_data(const detail::ProgramImpl& program) {
     return get_inspector_data(program.get_context_id());
 }
 }  // namespace
+
+namespace inspector {
+void on_session_created() { mesh_buffer_contexts().active_sessions.fetch_add(1, std::memory_order_acq_rel); }
+
+void on_session_destroyed(ContextId context_id) {
+    auto& registry = mesh_buffer_contexts();
+    {
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        std::erase_if(registry.contexts, [context_id](const auto& entry) { return entry.second == context_id; });
+    }
+    registry.active_sessions.fetch_sub(1, std::memory_order_acq_rel);
+}
+}  // namespace inspector
 
 std::unique_ptr<inspector::Data> Inspector::initialize(
     MetalContext& context, std::optional<int> rank, uint64_t fw_compile_hash) {
@@ -234,28 +314,13 @@ void Inspector::mesh_device_destroyed(const distributed::MeshDeviceImpl* mesh_de
         return;
     }
     try {
-        {
-            std::lock_guard<std::mutex> lock(data->mesh_devices_mutex);
-            // Not found if not recorded by this session, e.g. created before the context was re-initialized.
-            if (auto it = data->mesh_devices_data.find(mesh_device->id()); it != data->mesh_devices_data.end()) {
-                data->logger.log_mesh_device_destroyed(it->second);
-                data->mesh_devices_data.erase(it);
-            }
+        std::lock_guard<std::mutex> lock(data->mesh_devices_mutex);
+        auto it = data->mesh_devices_data.find(mesh_device->id());
+        if (it == data->mesh_devices_data.end()) {
+            return;  // Not recorded by this session, e.g. created before the context was re-initialized.
         }
-        // Buffers still allocated on the mesh device are deallocated with it: their own deallocation events, if any,
-        // come once the mesh device is gone and are dropped.
-        std::vector<const distributed::MeshBuffer*> mesh_buffers;
-        {
-            std::lock_guard<std::mutex> lock(data->mesh_buffers_mutex);
-            for (const auto& [mesh_buffer, mesh_id] : data->mesh_buffers_data) {
-                if (mesh_id == mesh_device->id()) {
-                    mesh_buffers.push_back(mesh_buffer);
-                }
-            }
-        }
-        for (const auto* mesh_buffer : mesh_buffers) {
-            remove_mesh_buffer(*data, mesh_buffer);
-        }
+        data->logger.log_mesh_device_destroyed(it->second);
+        data->mesh_devices_data.erase(it);
     } catch (const std::exception& e) {
         TT_INSPECTOR_LOG(data->rtoptions(), "Failed to log mesh device destroyed: {}", e.what());
     }
@@ -277,23 +342,32 @@ void Inspector::mesh_device_initialized(const distributed::MeshDeviceImpl* mesh_
 }
 
 void Inspector::mesh_buffer_allocated(const distributed::MeshBuffer* mesh_buffer) noexcept {
-    auto* data = get_inspector_data(*mesh_buffer);
+    if (!has_active_sessions() || !mesh_buffer->is_allocated()) {
+        return;
+    }
+    const ContextId context_id = mesh_buffer->device()->impl().get_context_id();
+    auto* data = get_inspector_data(context_id);
     if (!data) {
         return;
     }
     try {
+        register_mesh_buffer(mesh_buffer, context_id);
         if (data->mesh_buffer_logging_enabled) {
             data->logger.log_mesh_buffer_allocated(mesh_buffer);
         }
         std::lock_guard<std::mutex> lock(data->mesh_buffers_mutex);
-        data->mesh_buffers_data.emplace(mesh_buffer, mesh_buffer->device()->id());
+        data->mesh_buffers_data.insert(mesh_buffer);
     } catch (const std::exception& e) {
         TT_INSPECTOR_LOG(data->rtoptions(), "Failed to log mesh buffer allocated: {}", e.what());
     }
 }
 
 void Inspector::mesh_buffer_deallocated(const distributed::MeshBuffer* mesh_buffer) noexcept {
-    auto* data = get_inspector_data(*mesh_buffer);
+    const auto context_id = unregister_mesh_buffer(mesh_buffer);
+    if (!context_id.has_value()) {
+        return;
+    }
+    auto* data = get_inspector_data(*context_id);
     if (!data) {
         return;
     }
@@ -301,6 +375,28 @@ void Inspector::mesh_buffer_deallocated(const distributed::MeshBuffer* mesh_buff
         remove_mesh_buffer(*data, mesh_buffer);
     } catch (const std::exception& e) {
         TT_INSPECTOR_LOG(data->rtoptions(), "Failed to log mesh buffer deallocated: {}", e.what());
+    }
+}
+
+void Inspector::mesh_buffer_moved(const distributed::MeshBuffer* from, const distributed::MeshBuffer* to) noexcept {
+    const auto context_id = move_mesh_buffer_context(from, to);
+    if (!context_id.has_value()) {
+        return;
+    }
+    auto* data = get_inspector_data(*context_id);
+    if (!data) {
+        unregister_mesh_buffer(to);
+        return;
+    }
+    try {
+        remove_mesh_buffer(*data, from);
+        if (data->mesh_buffer_logging_enabled) {
+            data->logger.log_mesh_buffer_allocated(to);
+        }
+        std::lock_guard<std::mutex> lock(data->mesh_buffers_mutex);
+        data->mesh_buffers_data.insert(to);
+    } catch (const std::exception& e) {
+        TT_INSPECTOR_LOG(data->rtoptions(), "Failed to log mesh buffer moved: {}", e.what());
     }
 }
 
@@ -325,7 +421,7 @@ void Inspector::remove_mesh_buffer(inspector::Data& data, const distributed::Mes
 
 void Inspector::mesh_socket_created(const distributed::MeshSocket* socket) noexcept {
     auto config_buffer = socket->get_config_buffer();
-    auto* data = get_inspector_data(*config_buffer);
+    auto* data = get_inspector_data(config_buffer.get());
     if (!data) {
         return;
     }
@@ -411,7 +507,7 @@ void Inspector::host_socket_created(
     bool is_sender,
     uint32_t fifo_size,
     uint64_t data_buffer_address) noexcept {
-    auto* data = get_inspector_data(*config_buffer);
+    auto* data = get_inspector_data(config_buffer);
     if (!data) {
         return;
     }
@@ -452,7 +548,7 @@ void Inspector::host_socket_created(
 }
 
 void Inspector::global_semaphore_created(const distributed::MeshBuffer* buffer, const CoreRangeSet& cores) noexcept {
-    auto* data = get_inspector_data(*buffer);
+    auto* data = get_inspector_data(buffer);
     if (!data) {
         return;
     }
@@ -471,7 +567,7 @@ void Inspector::global_semaphore_created(const distributed::MeshBuffer* buffer, 
 }
 
 void Inspector::global_semaphore_reset(const distributed::MeshBuffer* buffer, uint32_t value) noexcept {
-    auto* data = get_inspector_data(*buffer);
+    auto* data = get_inspector_data(buffer);
     if (!data) {
         return;
     }
