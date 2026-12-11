@@ -23,11 +23,11 @@ def _bits(v):
 
 def mem_merge(kv, qo, valid, *, scale, mu, marker_dim):
     """kv: per window frame t (oldest first, K frames) a (k, v, b) triple: batch b of [B, H, P, dp] interleaved tile
-    tensors, all bf16 or all bf8. qo: (q, o, b) for the last len(qo) frames only (earlier frames only provide keys, e.g. received
+    tensors, all bf16 or all bf8; or (kv, None, b): batch b of a [B, 1, P, 2 * H * dp] kv linear output (K | V). qo: (q, o, b) for the last len(qo) frames only (earlier frames only provide keys, e.g. received
     from another chip). valid: [1, 1, 32, 32 * K] bf16, tile j all 1.0 (frame j valid) or 0.0.
     Writes the result into the o tensors."""
     K, T0 = len(kv), len(kv) - len(qo)
-    _, H, P, dp = (int(x) for x in kv[0][0].shape)
+    _, H, P, dp = (int(x) for x in qo[0][0].shape)
     assert 0 <= T0 and P % 32 == 0 and dp % 32 == 0 and marker_dim // 32 == dp // 32 - 1
     Rt, Dt = P // 32, dp // 32
     dev = kv[0][0].device()
@@ -36,7 +36,14 @@ def mem_merge(kv, qo, valid, *, scale, mu, marker_dim):
     nc = min(len(units), g.x * g.y)
     cores = [(i % g.x, i // g.x) for i in range(nc)]
     core_set = ttnn.num_cores_to_corerangeset(nc, g, True)
-    kv_args = [x for k, v, b in kv for x in (k.buffer_address(), v.buffer_address(), b)]
+
+    def kv_arg(k, v, b):  # v None: k is [B, 1, P, 2 * H * dp], every head's K then every head's V (a kv linear)
+        if v is None:
+            base = b * Rt * 2 * H * Dt
+            return k.buffer_address(), k.buffer_address(), base, base + H * Dt, Dt, 2 * H * Dt
+        return k.buffer_address(), v.buffer_address(), b * H * Rt * Dt, b * H * Rt * Dt, Rt * Dt, Dt
+
+    kv_args = [x for e in kv for x in kv_arg(*e)]
     qo_args = [x for q, o, b in qo for x in (q.buffer_address(), o.buffer_address(), b)]
     o_args = [x for _, o, b in qo for x in (o.buffer_address(), b)]
     rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
@@ -48,7 +55,10 @@ def mem_merge(kv, qo, valid, *, scale, mu, marker_dim):
         cp[x][y] = [len(mine)]
 
     kvdt = kv[0][0].dtype
-    assert all(t.dtype == kvdt for k, v, _ in kv for t in (k, v)) and kvdt in (ttnn.bfloat16, ttnn.bfloat8_b)
+    assert all(t.dtype == kvdt for k, v, _ in kv for t in (k, v) if t is not None) and kvdt in (
+        ttnn.bfloat16,
+        ttnn.bfloat8_b,
+    )
 
     def cb(idx, n, dtype=ttnn.bfloat16):
         page = {ttnn.bfloat16: 2048, ttnn.bfloat8_b: 1088, ttnn.float32: 4096}[dtype]
@@ -100,6 +110,8 @@ def mem_merge(kv, qo, valid, *, scale, mu, marker_dim):
         cbs=cbs,
         semaphores=[],
     )
-    ins = list({id(t): t for t in [x for k, v, _ in kv for x in (k, v)] + [q for q, _, _ in qo]}.values())
+    ins = list(
+        {id(t): t for t in [x for k, v, _ in kv for x in (k, v) if x is not None] + [q for q, _, _ in qo]}.values()
+    )
     outs = list({id(o): o for _, o, _ in qo}.values())
     ttnn.generic_op([*ins, valid, *outs], desc)

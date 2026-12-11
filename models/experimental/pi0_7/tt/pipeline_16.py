@@ -182,15 +182,16 @@ class Pi07Pipeline16:
         # sends need none of its receives, so C and D start with the C -> D transfer and each send to B goes when B is
         # free: C: CD, AC, CB; D: CD, DB, AD; B: AB (early), DB, CB; A: AB, AC, AD (per layer, C ~0.66 ms and D ~0.58
         # ms of transfers instead of C -> D waiting on A -> D and D -> B waiting on C -> B)
-        row0.plan[:] = [("send", S[c][k][0]) for k in ("AB", "AC", "AD") for c in range(n)]
-        row0.plan += [("recv", S[c][k][1], [j]) for k, j in (("AB", 0), ("DB", 2), ("CB", 1)) for c in range(n)]
+        # The sends to B carry h (send_h / recv_h, 2.7x fewer bytes than K / V); B computes K | V from it.
+        row0.plan[:] = [("send_h" if k == "AB" else "send", S[c][k][0]) for k in ("AB", "AC", "AD") for c in range(n)]
+        row0.plan += [("recv_h", S[c][k][1], [j]) for k, j in (("AB", 0), ("DB", 2), ("CB", 1)) for c in range(n)]
         for c, (lay_c, lay_d) in enumerate(lays):
-            lay_c.plan[:] = [("send", S[c]["CD"][0]), ("recv", S[c]["AC"][1], [0]), ("send", S[c]["CB"][0])]
-            lay_d.plan[:] = [("recv", S[c]["CD"][1], [1]), ("send", S[c]["DB"][0]), ("recv", S[c]["AD"][1], [0])]
+            lay_c.plan[:] = [("send", S[c]["CD"][0]), ("recv", S[c]["AC"][1], [0]), ("send_h", S[c]["CB"][0])]
+            lay_d.plan[:] = [("recv", S[c]["CD"][1], [1]), ("send_h", S[c]["DB"][0]), ("recv", S[c]["AD"][1], [0])]
             # the drop layer: only B attends there; C and D send it their K/V and stop
-            lay_c.plan_last, lay_d.plan_last = [("send", S[c]["CB"][0])], [("send", S[c]["DB"][0])]
-        row0.plan_last = [("send", S[c]["AB"][0]) for c in range(n)]
-        row0.plan_last += [("recv", S[c][k][1], [j]) for k, j in (("AB", 0), ("DB", 2), ("CB", 1)) for c in range(n)]
+            lay_c.plan_last, lay_d.plan_last = [("send_h", S[c]["CB"][0])], [("send_h", S[c]["DB"][0])]
+        row0.plan_last = [("send_h", S[c]["AB"][0]) for c in range(n)]
+        row0.plan_last += [("recv_h", S[c][k][1], [j]) for k, j in (("AB", 0), ("DB", 2), ("CB", 1)) for c in range(n)]
         self._mem_socks = S
         self.r1_px, self.r1_staging = None, None
 

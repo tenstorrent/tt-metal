@@ -1981,3 +1981,30 @@ over 10 core rows would still be 4 per core). One camera, 6 frames, one chip: 70
 | **+ 12 x 10 grid for 2-frame chunks** | **74.9** | **50.3** | 24.5 | **53.4** | 0.99913 (0.99928) | 0.99953 |
 
 `test_tt_mem_vision.py`: end to end 0.94182 vs the MEM reference (was 0.94057), per-layer PCC unchanged.
+
+### 2026-12-11: MEM sends to the newest-frame chip carry h, not K / V (full policy 74.9 -> 74.5 ms, throughput 52.9)
+
+B (the chip with the newest frame, 1 frame) receives every other position's K / V at each temporal layer, and the
+2-frame chips C and D paid for those sends on their own queues (a send blocks its chip until the transfer is done).
+The sends to B now carry each chunk's first layer norm output h instead (`("send_h", ...)` / `("recv_h", ...)` in
+`MemLayout.plan`): bf8 [n, 1, 1024, 1152] is 2.7x fewer bytes than bf8 K and V ([n, 16, 1024, 96] each, the head dim
+padded 72 -> 96), and one transfer instead of two. B (and A, which runs the same row-0 program) computes K | V from
+it with the K | V columns of the qkv weights, and `mem_merge` reads that flat [n, 1, P, 2 * H * dp] output directly
+(per-frame base and strides in the reader instead of a fixed heads layout). B has ~1.4 ms of slack per temporal
+period, so the extra matmuls cost nothing there. The C / D transfers stay K / V (C and D are the critical chips,
+recomputing K / V there would cost more than the bytes save).
+
+In the profile (2 KB FIFOs) C's temporal period went 5.3 -> 4.8 ms and row 0 56.3 -> 53.5 ms. With the real 4,352 B
+FIFOs the transfers were already ~3x faster, so the gain is smaller: row-1 MEM ends at ~24.7 ms, about where the
+no-exchange timing run ended. The MEM is now compute-bound on C / D (~750 us per 2-frame layer: SDPA 231, fc1 167,
+QKV 114, fc2 92).
+
+| Full policy, 16 chips | e2e | row 0 | denoise | throughput | Actions PCC (new noise) | d = 0, β = 0 |
+|---|---|---|---|---|---|---|
+| 12 x 10 grid for 2-frame chunks | 74.9 ms | 50.3 | 24.5 | 53.4 | 0.99913 (0.99928) | 0.99953 |
+| **+ h to B** | **74.5** (min 74.3) | **49.9** | 24.6 | **52.9** | **0.99921** (0.99928) | 0.99956 |
+
+Also: the temporal layer's `typecast` to bf8 before the sends was a plain DRAM copy (the qkv output is already bf8
+with the default SigLIP activations); skipped when the dtypes match. Measured and not kept: bfp4 K / V for the
+exchange and the merge (82.1 ms: slower, the typecast and merge cost more than the bytes save).
+`test_tt_mem_vision.py` unchanged (0.94182, 65.3 ms).

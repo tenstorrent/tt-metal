@@ -57,6 +57,8 @@ class MemLayout:
     chip runs its recv, so the order across chips must not form a cycle):
         ("send", sender socket)              every local chunk's K, then V
         ("recv", receiver socket, [slot..])  one (K, V) per listed slot (the sender's chunks)
+        ("send_h", ...) / ("recv_h", ...)    the same with each chunk's layer-norm output h (bf8, [n, 1, P, W]): 2.7x
+                                             fewer bytes than K and V; the receiver computes K | V from h itself
     stop_at_drop: these chips' frames are done after the drop layer (the newest frame lives on another chip); they
     then only send that layer's K/V (their outputs of it would never be read).
     plan_last: the drop layer's plan, if different (only the chip with the newest frame still needs K/V there)."""
@@ -160,6 +162,7 @@ class TtMemVision:
         # received K/V slots (zeros, and masked off, where a chip receives nothing)
         zs = [torch.zeros(n, self.H, P, self.dp) for n in layout.recv]
         self.kr, self.vr = [rep(z, self.kv_dt) for z in zs], [rep(z, self.kv_dt) for z in zs]
+        self._rep, self.hslots = rep, None  # h slots: set up at the first temporal layer (plans are set late)
         self.valid = None
         self.set_frame_valid(torch.ones(K, dtype=torch.bool))
 
@@ -328,7 +331,8 @@ class TtMemVision:
         ttnn.deallocate(y)
         return out
 
-    def _qkv(self, blk, z, b, i):
+    def _qkv(self, blk, z, b, i, keep_h=False):
+        """-> q, k, v [b, H, P, dp] in DRAM; with keep_h also the layer norm output h, bf8 [b, 1, P, W] in DRAM"""
         at = blk.attention
         h = self._ln(blk, z, blk.ln1_weight, blk.ln1_bias, b)
         pc = self._pc(b, self.W // 32, at._qkv_n_tiles)
@@ -341,13 +345,17 @@ class TtMemVision:
             compute_kernel_config=at.compute_kernel_config_hifi4,
             program_config=pc,
         )
+        hk = None
+        if keep_h:
+            hk = ttnn.sharded_to_interleaved(h, ttnn.DRAM_MEMORY_CONFIG, output_dtype=self.kv_dt)
+            hk = ttnn.reshape(hk, (b, 1, self.P, self.W))
         ttnn.deallocate(h)
         x = ttnn.reshape(x, (b, 1, self.P, int(x.shape[-1])))
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(
             x, num_heads=self.H, num_kv_heads=self.H, transpose_k_heads=False, memory_config=ttnn.DRAM_MEMORY_CONFIG
         )
         ttnn.deallocate(x)
-        return q, k, v
+        return q, k, v, hk
 
     def _sdpa(self, blk, q, k, v):
         at = blk.attention
@@ -398,16 +406,35 @@ class TtMemVision:
             program_config=pc,
         )
 
+    def _init_h(self):
+        """receive slots for the plans' recv_h ops, and the K | V columns of the temporal layers' qkv weights / bias"""
+        lay = self.lay
+        self.hslots = {j for op in lay.plan + (lay.plan_last or []) if op[0] == "recv_h" for j in op[2]}
+        self.hr = {j: self._rep(torch.zeros(lay.recv[j], 1, self.P, self.W), self.kv_dt) for j in self.hslots}
+        self.wkv, self.bkv = {}, {}
+        for i in self.temporal if self.hslots else ():
+            at = self.tower.blocks[i].attention
+            n = int(at.wqkv.shape[-1])
+            self.wkv[i] = ttnn.slice(at.wqkv, [0, n // 3], [int(at.wqkv.shape[0]), n])
+            b = self.bqkv[i]
+            self.bkv[i] = ttnn.slice(b, [0] * (len(b.shape) - 1) + [n // 3], list(b.shape))
+
     def _temporal_layer(self, blk, i, zs):
-        qs, ks, vs, os_ = [], [], [], []
+        if self.hslots is None:
+            self._init_h()
+        last = i == self.drop
+        plan = self.lay.plan_last if last and self.lay.plan_last is not None else self.lay.plan
+        keep_h = any(op[0] == "send_h" for op in plan)
+        qs, ks, vs, hs, os_ = [], [], [], [], []
         for c, (a, b) in enumerate(self.chunks):
             mh = self._mcs(b - a)[0]
             zs[c] = ttnn.add(zs[c], ttnn.to_memory_config(self.E[c], mh), memory_config=mh)  # MEM-EMB: in residual
-            q, k, v = self._qkv(blk, zs[c], b - a, i)
+            q, k, v, h = self._qkv(blk, zs[c], b - a, i, keep_h)
             qs.append(q)
             ks.append(k)
             vs.append(v)
-        if self.kv_dt != ttnn.bfloat16:
+            hs.append(h)
+        if ks[0].dtype != self.kv_dt:  # the qkv output is already bf8 with the default SigLIP activations
             km = [ttnn.typecast(k, self.kv_dt, memory_config=ttnn.DRAM_MEMORY_CONFIG) for k in ks]
             vm = [ttnn.typecast(v, self.kv_dt, memory_config=ttnn.DRAM_MEMORY_CONFIG) for v in vs]
         else:
@@ -415,29 +442,50 @@ class TtMemVision:
         # the K/V exchange (MemLayout.plan) before the local SDPA: a send blocks until the receiving chip runs its recv;
         # with the recvs after the SDPA the even chips of the chip-pair split waited out the odd chips' SDPA at the first
         # temporal layer and stayed that far behind until the gather at the end of the encoder (0.9 ms of row 0)
-        last = i == self.drop
-        plan = self.lay.plan_last if last and self.lay.plan_last is not None else self.lay.plan
         for op in plan:
             if op[0] == "send":
                 for c in range(len(self.chunks)):
                     ttnn.experimental.send_direct_async(km[c], op[1])
                     ttnn.experimental.send_direct_async(vm[c], op[1])
-            else:
+            elif op[0] == "send_h":
+                for h in hs:
+                    ttnn.experimental.send_direct_async(h, op[1])
+            elif op[0] == "recv":
                 for j in op[2]:
                     ttnn.experimental.recv_direct_async(self.kr[j], op[1])
                     ttnn.experimental.recv_direct_async(self.vr[j], op[1])
+            else:
+                for j in op[2]:
+                    ttnn.experimental.recv_direct_async(self.hr[j], op[1])
+        hs = [h for h in hs if h is not None]
         if last and self.lay.stop_at_drop:  # nothing reads these frames past the drop layer: their K/V are sent
-            for t in qs + ks + vs + (km + vm if km is not ks else []) + zs:
+            for t in qs + ks + vs + hs + (km + vm if km is not ks else []) + zs:
                 ttnn.deallocate(t)
             return []
+        at = blk.attention
+        kvf = {  # K | V of the frames received as h
+            j: ttnn.linear(
+                self.hr[j],
+                self.wkv[i],
+                bias=self.bkv[i],
+                dtype=self.kv_dt,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                compute_kernel_config=at.compute_kernel_config_hifi4,
+            )
+            for j in sorted(self.hslots)
+        }
         for c in range(len(self.chunks)):
             os_.append(self._sdpa(blk, qs[c], ks[c], vs[c]))
         frames = lambda xs: [(x, b) for x, (a, e) in zip(xs, self.chunks) for b in range(e - a)]  # noqa: E731
-        kv = [(k, v, b) for k, v, n in zip(self.kr, self.vr, self.lay.recv) for b in range(n)]
+        kv = [
+            (kvf[j], None, b) if j in kvf else (self.kr[j], self.vr[j], b)
+            for j, n in enumerate(self.lay.recv)
+            for b in range(n)
+        ]
         kv += [(k, v, b) for (k, b), (v, _) in zip(frames(km), frames(vm))]
         qo = [(q, o, b) for (q, b), (o, _) in zip(frames(qs), frames(os_))]
         mem_merge(kv, qo, self.valid, scale=self.scale, mu=self.mu, marker_dim=MARKER_DIM)
-        for t in qs + ks + vs + (km + vm if km is not ks else []):
+        for t in qs + ks + vs + hs + list(kvf.values()) + (km + vm if km is not ks else []):
             ttnn.deallocate(t)
         for c, (a, b) in enumerate(self.chunks):
             mh, _, _, mi = self._mcs(b - a)
