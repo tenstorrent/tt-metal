@@ -2,6 +2,9 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import inspect
+import warnings
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -742,3 +745,32 @@ def run_test_moreh_group_norm_backward_gamma_grad_group_index(N, C_num_groups, H
 @pytest.mark.parametrize("HW", [[32, 32], [23, 23]])
 def test_moreh_group_norm_backward_gamma_grad_group_index(N, C_num_groups, HW, device):
     run_test_moreh_group_norm_backward_gamma_grad_group_index(N, C_num_groups, HW, device)
+
+
+@pytest.mark.parametrize("affine_width", [32, 256], ids=["narrower", "wider"])
+@pytest.mark.parametrize("affine", ["gamma", "beta"])
+def test_moreh_group_norm_rejects_mismatched_gamma_beta(device, affine_width, affine, expect_error):
+    N, C, H, W, num_groups = 2, 128, 32, 32, 4
+    good = to_ttnn(torch.rand([1, 1, 1, C]), device=device)
+    bad = to_ttnn(torch.rand([1, 1, 1, affine_width]), device=device)
+    with expect_error(RuntimeError, f"{affine} shape"):
+        ttnn.operations.moreh.group_norm(
+            to_ttnn(torch.rand([N, C, H, W]), device=device),
+            num_groups,
+            1e-5,
+            bad if affine == "gamma" else good,
+            bad if affine == "beta" else good,
+            are_required_outputs=(True, False, False),
+        )
+
+
+@pytest.mark.parametrize("fast_runtime_mode", [True, False])
+def test_moreh_group_norm_deprecation_warning_points_at_caller(fast_runtime_mode, device):
+    tt_input = to_ttnn(torch.rand([1, 32, 32, 32]), device=device)
+    with ttnn.manage_config("enable_fast_runtime_mode", fast_runtime_mode):
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            call_line = inspect.currentframe().f_lineno + 1
+            ttnn.operations.moreh.group_norm(tt_input, 1, are_required_outputs=(True, False, False))
+    deprecations = [w for w in record if issubclass(w.category, FutureWarning) and "moreh_group_norm" in str(w.message)]
+    assert [(w.filename, w.lineno) for w in deprecations] == [(__file__, call_line)]

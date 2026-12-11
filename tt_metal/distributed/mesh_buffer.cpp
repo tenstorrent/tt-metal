@@ -3,24 +3,27 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <host_api.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include "impl/buffers/buffer_impl.hpp"
-#include <mesh_buffer.hpp>
-#include <mesh_coord.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt_stl/overloaded.hpp>
 #include <vector>
 
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/allocator_mode.hpp>
-#include "device.hpp"
+#include <tt-metalium/experimental/context/metal_env.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include "tt-metalium/mesh/legacy/device.hpp"
 #include "impl/allocator/allocator.hpp"
 #include "mesh_device_impl.hpp"
 #include "mesh_device_view_impl.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include "impl/debug/inspector/inspector.hpp"
 #include "impl/lightmetal/host_api_capture_helpers.hpp"
-#include <tt-metalium/distributed_context.hpp>
+#include <tt-metalium/mesh/multihost/distributed_context.hpp>
 
 #include <algorithm>
 #include <array>
@@ -212,6 +215,10 @@ std::mutex& lazy_device_buffer_mutex(const MeshBuffer* mesh_buffer) {
 
 }  // namespace
 
+std::weak_ptr<const void> MeshBuffer::devices_lifetime_of(MeshDevice& mesh_device) {
+    return mesh_device.impl().devices_lifetime();
+}
+
 uint32_t ShardedBufferConfig::compute_datum_size_bytes() const {
     return global_size / (global_buffer_shape.height() * global_buffer_shape.width());
 }
@@ -224,6 +231,22 @@ Shape2D ShardedBufferConfig::physical_shard_shape() const {
     const auto [shard_height, shard_width] = shard_shape;
     const auto [global_height, global_width] = global_buffer_shape;
     return Shape2D(shard_height == 0 ? global_height : shard_height, shard_width == 0 ? global_width : shard_width);
+}
+
+std::shared_ptr<MeshBuffer> MeshBuffer::create(
+    const ReplicatedBufferConfig& replicated_config,
+    const DeviceLocalBufferConfig& device_local_config,
+    MeshDevice* mesh_device,
+    std::optional<DeviceAddr> address) {
+    return create(MeshBufferConfig(replicated_config), device_local_config, mesh_device, address);
+}
+
+std::shared_ptr<MeshBuffer> MeshBuffer::create_view(
+    const MeshBuffer& source,
+    const DeviceLocalBufferConfig& device_local_config,
+    MeshDevice* mesh_device,
+    DeviceAddr address) {
+    return create(source.config_, device_local_config, mesh_device, address);
 }
 
 std::shared_ptr<MeshBuffer> MeshBuffer::create(
@@ -243,8 +266,8 @@ std::shared_ptr<MeshBuffer> MeshBuffer::create(
         mesh_buffer_config);
 
     if (mesh_device->get_device_ids().empty()) {
-        auto mesh_buffer =
-            std::shared_ptr<MeshBuffer>(new MeshBuffer(mesh_buffer_config, device_local_config, 0, 0, mesh_device));
+        auto mesh_buffer = std::shared_ptr<MeshBuffer>(
+            new MeshBuffer(mesh_buffer_config, device_local_config, 0, device_local_size, mesh_device));
         mesh_buffer->initialize_device_buffers();
         Inspector::mesh_buffer_allocated(mesh_buffer.get());
         return mesh_buffer;
@@ -385,6 +408,7 @@ MeshBuffer::MeshBuffer(MeshBuffer&& other) noexcept :
     config_((Inspector::mesh_buffer_deallocated(&other), other.config_)),
     device_local_config_(std::move(other.device_local_config_)),
     mesh_device_(std::move(other.mesh_device_)),
+    devices_lifetime_(std::move(other.devices_lifetime_)),
     address_(other.address_),
     device_local_size_(other.device_local_size_),
     buffers_(std::move(other.buffers_)),
@@ -405,6 +429,7 @@ MeshBuffer& MeshBuffer::operator=(MeshBuffer&& other) noexcept {
         config_ = other.config_;
         device_local_config_ = std::move(other.device_local_config_);
         mesh_device_ = std::move(other.mesh_device_);
+        devices_lifetime_ = std::move(other.devices_lifetime_);
         address_ = other.address_;
         device_local_size_ = other.device_local_size_;
         buffers_ = std::move(other.buffers_);
@@ -428,16 +453,25 @@ void MeshBuffer::deallocate() {
         Inspector::mesh_buffer_deallocated(this);
     }
 
-    // get_device_buffer() checks state_ under this lock, so it cannot build a device buffer at an address that is being
-    // freed. The old state frees the allocation when it is destroyed, after the lock is released. A MeshBuffer that is
-    // already deallocated, as in the destructor after deallocate(), has nothing to change.
-    auto set_deallocated_state = [this]() {
-        if (std::holds_alternative<DeallocatedState>(state_)) {
-            return;
-        }
+    // get_device_buffer() checks state_ and builds device buffers under this lock, so it cannot build a device buffer
+    // at an address that is being freed. The old state frees the allocation when it is destroyed, after the lock is
+    // released. A MeshBuffer that is already deallocated, as in the destructor after deallocate(), has no state to
+    // change. With mark_device_buffers, the per-device Buffers are also marked as deallocated under this lock, before
+    // the state changes, so get_device_buffer() cannot build one that misses the marking.
+    auto set_deallocated_state = [this](bool mark_device_buffers) {
         decltype(state_) old_state = DeallocatedState{};
         {
             std::lock_guard<std::mutex> lock(lazy_device_buffer_mutex(this));
+            if (mark_device_buffers) {
+                for (auto& device_buffer : buffers_.values()) {
+                    if (device_buffer.is_local() && device_buffer.value() != nullptr) {
+                        device_buffer.value()->impl().mark_as_deallocated();
+                    }
+                }
+            }
+            if (std::holds_alternative<DeallocatedState>(state_)) {
+                return;
+            }
             if (built_device_buffers_) {
                 for (size_t i = 0; i < buffers_.shape().mesh_size(); i++) {
                     built_device_buffers_[i].store(nullptr, std::memory_order_relaxed);
@@ -448,7 +482,15 @@ void MeshBuffer::deallocate() {
     };
 
     auto mesh_device = mesh_device_.lock();
-    if (mesh_device) {
+    // The devices can close before this MeshBuffer is freed: a closed MeshDevice can outlive its close when something
+    // still references it, such as a tensor that a Python reference cycle keeps alive, and another MeshDevice may since
+    // have reopened the same chips. Their memory may then belong to the new devices, so nothing may be freed on them.
+    // Whether the devices are open comes from devices_lifetime_, not MeshDevice::is_initialized(): that is also false
+    // for a MeshDevice that was never initialized but whose devices are open, such as the parent create_unit_meshes()
+    // builds, and while the MeshDevice is open it queries every device and throws if they disagree, which must not
+    // happen in a destructor.
+    const bool devices_released = devices_lifetime_.expired();
+    if (mesh_device && !devices_released) {
         // Check HYBRID mode via rtoptions rather than mesh_device->allocator_impl() because:
         // 1. allocator_impl() crashes on remote-only MeshDevices (sub_device_manager_tracker_ is null).
         // 2. During teardown, device state may be partially destroyed, causing segfaults.
@@ -479,16 +521,21 @@ void MeshBuffer::deallocate() {
             }
         }
 
-        set_deallocated_state();
+        set_deallocated_state(/*mark_device_buffers=*/false);
         return;
     }
 
-    // Special handling is required if MeshDevice is already deallocated
+    // Here the MeshDevice is gone or its devices are released. Either way, the allocator that held its lockstep
+    // allocation is gone, so the backing Buffer is only marked as deallocated.
     if (std::holds_alternative<OwnedBufferState>(state_)) {
         auto& owned_state = std::get<OwnedBufferState>(state_);
         owned_state.backing_buffer->impl().mark_as_deallocated();
     }
-    set_deallocated_state();
+    // If the devices are released, free nothing on them: mark every per-device Buffer as deallocated, so that its
+    // destructor leaves its device alone. That includes each device's own allocation of a per-core MeshBuffer and the
+    // Buffers an explicit deallocate() kept; a moved-from MeshBuffer has none. If only the MeshDevice is gone and the
+    // devices are open, the Buffers are left as they are, and their destructors free their allocations.
+    set_deallocated_state(/*mark_device_buffers=*/devices_released);
 }
 
 MeshDevice* MeshBuffer::device() const {
@@ -520,6 +567,18 @@ Buffer* MeshBuffer::get_device_buffer(const MeshCoordinate& device_coord) const 
         !std::holds_alternative<DeallocatedState>(state_) && mesh_device != nullptr,
         "MeshBuffer::get_device_buffer({}): the MeshBuffer is deallocated or its MeshDevice is gone",
         device_coord);
+    // Checked before the device's own is_initialized(): after the devices close, another MeshDevice may have reopened
+    // the chip, and the stale Device* would then report the new device as initialized.
+    TT_FATAL(
+        !devices_lifetime_.expired(),
+        "MeshBuffer::get_device_buffer({}): the MeshBuffer's devices are closed",
+        device_coord);
+    // Also when only its MeshDevice is closed, such as a submesh whose parent keeps the devices open: the close
+    // released the MeshBuffer's allocation, and a new MeshDevice may since have allocated the same address.
+    TT_FATAL(
+        !mesh_device->impl().is_closed(),
+        "MeshBuffer::get_device_buffer({}): the MeshBuffer's MeshDevice is closed",
+        device_coord);
     IDevice* device = mesh_device->impl().get_device(device_coord);
     TT_FATAL(
         device->is_initialized(), "MeshBuffer::get_device_buffer({}): device {} is closed", device_coord, device->id());
@@ -542,10 +601,26 @@ Buffer* MeshBuffer::get_device_buffer(const MeshCoordinate& device_coord) const 
     return device_buffer.get();
 }
 
-uint32_t MeshBuffer::alignment() const { return get_reference_buffer()->alignment(); }
-DeviceAddr MeshBuffer::aligned_page_size() const { return get_reference_buffer()->aligned_page_size(); }
-uint32_t MeshBuffer::num_dev_pages() const { return get_reference_buffer()->num_dev_pages(); }
-DeviceAddr MeshBuffer::aligned_size() const { return get_reference_buffer()->aligned_size(); }
+// These compute from the config and the device's properties rather than read a local buffer, so a MeshBuffer on a
+// MeshDevice with no local devices can answer too.
+uint32_t MeshBuffer::alignment() const {
+    return tt::tt_metal::experimental::get_device_properties(*device()).alignment(device_local_config_.buffer_type);
+}
+// num_pages() and aligned_page_size() read the configured DeviceAddr page size: page_size() returns uint32_t and would
+// truncate it.
+uint32_t MeshBuffer::num_pages() const {
+    return device_local_config_.page_size == 0 ? 0 : device_local_size_ / device_local_config_.page_size;
+}
+DeviceAddr MeshBuffer::aligned_page_size() const { return tt::align(device_local_config_.page_size, alignment()); }
+uint32_t MeshBuffer::num_dev_pages() const {
+    const auto& sharding_args = device_local_config_.sharding_args;
+    return tt::tt_metal::num_dev_pages(
+        num_pages(),
+        sharding_args.buffer_layout(),
+        sharding_args.shard_spec(),
+        sharding_args.buffer_distribution_spec());
+}
+DeviceAddr MeshBuffer::aligned_size() const { return num_dev_pages() * aligned_page_size(); }
 DeviceAddr MeshBuffer::aligned_size_per_bank() const { return get_reference_buffer()->aligned_size_per_bank(); }
 
 Buffer* MeshBuffer::get_reference_buffer() const {
@@ -577,6 +652,12 @@ MeshBufferLayout MeshBuffer::global_layout() const {
                                                                    : MeshBufferLayout::SHARDED;
 }
 
+const ReplicatedBufferConfig& MeshBuffer::replicated_config() const {
+    const auto* replicated_config = std::get_if<ReplicatedBufferConfig>(&config_);
+    TT_FATAL(replicated_config != nullptr, "Can only query the replicated config for a replicated MeshBuffer");
+    return *replicated_config;
+}
+
 const ShardedBufferConfig& MeshBuffer::global_shard_spec() const {
     TT_FATAL(
         (global_layout() == MeshBufferLayout::SHARDED),
@@ -605,24 +686,6 @@ std::pair<bool, bool> MeshBuffer::replicated_dims() const {
         this->global_layout() == MeshBufferLayout::SHARDED,
         "Can only query replicated dims for buffers sharded across the Mesh");
     return this->global_shard_spec().replicated_dims();
-}
-
-AnyBuffer::AnyBuffer(std::shared_ptr<Buffer> buffer) : buffer_(buffer.get()), holder_(std::move(buffer)) {}
-AnyBuffer::AnyBuffer(std::shared_ptr<MeshBuffer> buffer) :
-    buffer_(buffer->get_reference_buffer()), holder_(std::move(buffer)) {}
-
-Buffer* AnyBuffer::get_buffer() const { return buffer_; }
-
-bool AnyBuffer::is_mesh_buffer() const { return get_mesh_buffer() != nullptr; }
-
-std::shared_ptr<MeshBuffer> AnyBuffer::get_mesh_buffer() const {
-    if (const auto* mesh_buffer_ptr = std::get_if<std::shared_ptr<MeshBuffer>>(&holder_)) {
-        auto mesh_buffer = *mesh_buffer_ptr;
-        if (mesh_buffer->is_allocated()) {
-            return mesh_buffer;
-        }
-    }
-    return nullptr;
 }
 
 }  // namespace tt::tt_metal::distributed

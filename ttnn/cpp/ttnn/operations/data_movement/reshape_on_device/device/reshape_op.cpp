@@ -5,11 +5,14 @@
 #include "reshape_op.hpp"
 #include "reshape_on_device/device/reshape_device_operation_types.hpp"
 #include "ttnn/device_operation.hpp"
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/workload/specification/tensor_spec_relaxations.hpp>
 
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
+#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
@@ -46,9 +49,11 @@ void ReshapeDeviceOperation::validate_on_program_cache_miss(
         "Reshape does not currently support sharding. Use ttnn::reshape for reshaping sharded inputs");
 
     if (input_tensor_a.layout() == Layout::TILE) {
-        // ReshapeTileProgramFactory sizes its CBs and tile counts from the architectural 32x32
-        // constants, and the tile is absent from compute_program_hash, so a non-standard tile would
-        // both compile a mis-sized program and alias onto a cached 32x32 one.
+        // ReshapeTileProgramFactory sizes its DFBs and tile counts from the architectural 32x32 constants.
+        // A non-standard tile would compile a mis-sized program.
+        // Reject it here.
+        // The cache key already separates tile shapes.
+        // It hashes the input's page config, and a TILE page config carries its Tile.
         const auto tile = input_tensor_a.tensor_spec().tile();
         TT_FATAL(
             tile.get_height() == TILE_HEIGHT && tile.get_width() == TILE_WIDTH,
@@ -82,6 +87,23 @@ void ReshapeDeviceOperation::validate_on_program_cache_miss(
             input_tensor_a.padded_shape()[3] % ROW_MAJOR_WIDTH == 0 &&
                 operation_attributes.padded_output_shape[3] % ROW_MAJOR_WIDTH == 0,
             "Operand/target width must be a multiple of 8");
+        // The row-major reader packs each input row at a running offset in L1, and a DRAM read needs that offset
+        // aligned like its source: when the width changes, a DRAM input's rows must be a multiple of the DRAM
+        // alignment, or the rows land at the wrong offsets.
+        const uint32_t input_width = input_tensor_a.padded_shape()[3];
+        if (input_tensor_a.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM &&
+            input_width != operation_attributes.padded_output_shape[3]) {
+            const uint32_t row_bytes = input_width * input_tensor_a.element_size();
+            const uint32_t dram_alignment =
+                tt::tt_metal::experimental::get_device_properties(*input_tensor_a.device()).dram_alignment();
+            TT_FATAL(
+                row_bytes % dram_alignment == 0,
+                "A ROW_MAJOR input in DRAM whose width changes needs rows that are a multiple of the DRAM alignment "
+                "({} "
+                "B), but its rows are {} B. Move the input to L1 or use ttnn::reshape.",
+                dram_alignment,
+                row_bytes);
+        }
     } else {
         TT_THROW("Unsupported layout for reshape");
     }
@@ -92,7 +114,7 @@ ReshapeDeviceOperation::spec_return_value_t ReshapeDeviceOperation::compute_outp
     const auto& input_tensor = tensor_args.input_tensor;
     return tt::tt_metal::TensorSpec(
         operation_attributes.logical_output_shape,
-        TensorLayout::fromPaddedShape(
+        tt::tt_metal::experimental::tensor_layout_from_padded_shape(
             input_tensor.dtype(),
             input_tensor.tensor_spec().page_config(),
             operation_attributes.output_mem_config,
@@ -111,15 +133,17 @@ ttsl::hash::hash_t ReshapeDeviceOperation::compute_program_hash(
     const auto& input_tensor = tensor_args.input_tensor;
     auto program_factory = select_program_factory(operation_attributes, tensor_args);
 
+    // The input is keyed as Metal 2.0 matches it under match_padded_shape_only +
+    // relax_tensor_layout_alignment: its padded shape and the rest of its TensorLayout (dtype, page config,
+    // memory config) (#59915). Its logical shape and Alignment are left out: the factories work only from
+    // the padded shape.
     return operation::hash_operation<ReshapeDeviceOperation>(
         operation_attributes.logical_output_shape,
         operation_attributes.padded_output_shape,
         operation_attributes.output_mem_config,
         program_factory.index(),
-        input_tensor.dtype(),
-        input_tensor.memory_config(),
-        input_tensor.layout(),
-        input_tensor.padded_shape());
+        tt::tt_metal::hash_tensorspec_with_relaxation(
+            input_tensor.tensor_spec(), {.match_padded_shape_only = true, .relax_tensor_layout_alignment = true}));
 }
 
 ttnn::Tensor reshape_on_device(

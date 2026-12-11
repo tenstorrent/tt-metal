@@ -11,7 +11,182 @@
       ],
       "introduced_by_pr": 51559,
       "grace": "4w",
-      "owners": ["riverwuTT"]
+      "owners": [
+        "riverwuTT"
+      ]
+    },
+    {
+      "id": "ttnn-sigmoid-accurate",
+      "description": "ttnn.sigmoid_accurate (Python) and ttnn::sigmoid_accurate (C++) are deprecated in favor of ttnn.sigmoid / ttnn::sigmoid; callers that passed fast_and_approximate_mode=True use mode=ttnn.SigmoidMode.AccurateWithFastExp (SigmoidMode::ACCURATE_FAST_EXP). The Python binding warns with FutureWarning through the shared helper and forwards to the [[deprecated]] C++ function. #37186 first marked it deprecated with a docstring note only, so per the TTNN Python deprecation policy the grace period starts when #65989 merges. The cleanup PR deletes the C++ declaration and definition, the binding and its forwarding wrapper, and the golden-function registration in ttnn/ttnn/operations/unary.py.",
+      "files": [
+        "ttnn/cpp/ttnn/operations/eltwise/unary/unary.hpp",
+        "ttnn/cpp/ttnn/operations/eltwise/unary/unary.cpp",
+        "ttnn/cpp/ttnn/operations/eltwise/unary/unary_nanobind.cpp",
+        "ttnn/ttnn/operations/unary.py"
+      ],
+      "introduced_by_pr": 65989,
+      "deprecated_in": "0.84",
+      "grace": "4w",
+      "owners": [
+        "mateusznowakTT",
+        "aliaksei-sala"
+      ]
+    },
+    {
+      "id": "ttnn-graph-extract-resource-usage-per-core-interleaved-storage-cores",
+      "description": "The interleaved_storage_cores argument of ttnn.graph.extract_resource_usage_per_core is deprecated; callers use a call without interleaved_storage_cores (the argument has been ignored since tt-metal#43069). First deprecated in #43069 with a DeprecationWarning; tt-metal#65989 moved it to the shared helper (FutureWarning) without restarting the grace period. The cleanup PR deletes the argument from the binding and the compatibility test test_extract_resource_usage_per_core_deprecated_kwarg.",
+      "files": [
+        "ttnn/core/graph/graph_nanobind.cpp",
+        "tests/ttnn/unit_tests/base_functionality/test_graph_trace_utils.py"
+      ],
+      "introduced_by_pr": 43069,
+      "deprecated_in": "0.71",
+      "grace": "4w",
+      "owners": [
+        "bmalesevicTT",
+        "aliaksei-sala"
+      ]
+    },
+    {
+      "id": "metalium-header-layout-forwarders",
+      "description": "Public headers moved from tt_metal/api/tt-metalium/ into concept folders (discovery/, mesh/, memory/, workload/, execution/, observability/, vocabulary/, data_formats/, utils/, legacy/, ...). The old paths are forwarding headers that warn; delete them (and their sources.cmake entries) after 2027-03-05.",
+      "files": [
+        "tt_metal/api/tt-metalium/allocator.hpp",
+        "tt_metal/api/tt-metalium/base_types.hpp",
+        "tt_metal/api/tt-metalium/bfloat16.hpp",
+        "tt_metal/api/tt-metalium/bfloat2.hpp",
+        "tt_metal/api/tt-metalium/bfloat4.hpp",
+        "tt_metal/api/tt-metalium/bfloat8.hpp",
+        "tt_metal/api/tt-metalium/buffer.hpp",
+        "tt_metal/api/tt-metalium/buffer_distribution_spec.hpp",
+        "tt_metal/api/tt-metalium/buffer_page_mapping.hpp",
+        "tt_metal/api/tt-metalium/buffer_types.hpp",
+        "tt_metal/api/tt-metalium/circular_buffer.hpp",
+        "tt_metal/api/tt-metalium/circular_buffer_config.hpp",
+        "tt_metal/api/tt-metalium/circular_buffer_constants.h",
+        "tt_metal/api/tt-metalium/cluster.hpp",
+        "tt_metal/api/tt-metalium/constants.hpp",
+        "tt_metal/api/tt-metalium/core_coord.hpp",
+        "tt_metal/api/tt-metalium/device.hpp",
+        "tt_metal/api/tt-metalium/device_types.hpp",
+        "tt_metal/api/tt-metalium/dispatch_core_common.hpp",
+        "tt_metal/api/tt-metalium/distributed.hpp",
+        "tt_metal/api/tt-metalium/distributed_context.hpp",
+        "tt_metal/api/tt-metalium/distributed_host_buffer.hpp",
+        "tt_metal/api/tt-metalium/face_geometry.hpp",
+        "tt_metal/api/tt-metalium/float8.hpp",
+        "tt_metal/api/tt-metalium/global_circular_buffer.hpp",
+        "tt_metal/api/tt-metalium/global_semaphore.hpp",
+        "tt_metal/api/tt-metalium/graph_tracking.hpp",
+        "tt_metal/api/tt-metalium/hal.hpp",
+        "tt_metal/api/tt-metalium/hal_types.hpp",
+        "tt_metal/api/tt-metalium/host_api.hpp",
+        "tt_metal/api/tt-metalium/host_buffer.hpp",
+        "tt_metal/api/tt-metalium/int8.hpp",
+        "tt_metal/api/tt-metalium/kernel_types.hpp",
+        "tt_metal/api/tt-metalium/math.hpp",
+        "tt_metal/api/tt-metalium/maybe_remote.hpp",
+        "tt_metal/api/tt-metalium/memory_pin.hpp",
+        "tt_metal/api/tt-metalium/memory_reporter.hpp",
+        "tt_metal/api/tt-metalium/mesh_buffer.hpp",
+        "tt_metal/api/tt-metalium/mesh_command_queue.hpp",
+        "tt_metal/api/tt-metalium/mesh_config.hpp",
+        "tt_metal/api/tt-metalium/mesh_coord.hpp",
+        "tt_metal/api/tt-metalium/mesh_device.hpp",
+        "tt_metal/api/tt-metalium/mesh_device_view.hpp",
+        "tt_metal/api/tt-metalium/mesh_event.hpp",
+        "tt_metal/api/tt-metalium/mesh_trace_id.hpp",
+        "tt_metal/api/tt-metalium/mesh_workload.hpp",
+        "tt_metal/api/tt-metalium/mxfp4.hpp",
+        "tt_metal/api/tt-metalium/mxfp6.hpp",
+        "tt_metal/api/tt-metalium/mxfp8.hpp",
+        "tt_metal/api/tt-metalium/mxint.hpp",
+        "tt_metal/api/tt-metalium/profiler_optional_metadata.hpp",
+        "tt_metal/api/tt-metalium/profiler_types.hpp",
+        "tt_metal/api/tt-metalium/program.hpp",
+        "tt_metal/api/tt-metalium/program_cache.hpp",
+        "tt_metal/api/tt-metalium/program_descriptors.hpp",
+        "tt_metal/api/tt-metalium/runtime_args_data.hpp",
+        "tt_metal/api/tt-metalium/shape.hpp",
+        "tt_metal/api/tt-metalium/shape2d.hpp",
+        "tt_metal/api/tt-metalium/shape_base.hpp",
+        "tt_metal/api/tt-metalium/shard_data_transfer.hpp",
+        "tt_metal/api/tt-metalium/sub_device.hpp",
+        "tt_metal/api/tt-metalium/sub_device_types.hpp",
+        "tt_metal/api/tt-metalium/system_mesh.hpp",
+        "tt_metal/api/tt-metalium/tensor/host_tensor.hpp",
+        "tt_metal/api/tt-metalium/tensor/mesh_tensor.hpp",
+        "tt_metal/api/tt-metalium/tensor/spec/layout/alignment.hpp",
+        "tt_metal/api/tt-metalium/tensor/spec/layout/layout.hpp",
+        "tt_metal/api/tt-metalium/tensor/spec/layout/page_config.hpp",
+        "tt_metal/api/tt-metalium/tensor/spec/layout/tensor_layout.hpp",
+        "tt_metal/api/tt-metalium/tensor/spec/memory_config/memory_config.hpp",
+        "tt_metal/api/tt-metalium/tensor/spec/tensor_spec.hpp",
+        "tt_metal/api/tt-metalium/tensor/tensor_apis.hpp",
+        "tt_metal/api/tt-metalium/tensor/tensor_types.hpp",
+        "tt_metal/api/tt-metalium/tensor_accessor_args.hpp",
+        "tt_metal/api/tt-metalium/tile.hpp",
+        "tt_metal/api/tt-metalium/tilize_utils.hpp",
+        "tt_metal/api/tt-metalium/tt_backend_api_types.hpp",
+        "tt_metal/api/tt-metalium/tt_metal.hpp",
+        "tt_metal/api/tt-metalium/uint8.hpp",
+        "tt_metal/api/tt-metalium/work_split.hpp",
+        "tt_metal/api/tt-metalium/workload_descriptor.hpp"
+      ],
+      "introduced_by_pr": 67012,
+      "grace": "90d",
+      "owners": [
+        "@tenstorrent/metalium-api-owners"
+      ]
+    },
+    {
+      "id": "moreh-sum-mean",
+      "description": "ttnn.moreh_sum and ttnn.moreh_mean are deprecated in favor of ttnn.sum and ttnn.mean (tt-metal#58424). C++ callers get [[deprecated]]; Python callers get a FutureWarning on each call site. All in-repo callers are migrated; the ops remain only for external callers during the grace period. Note that with keepdim=False moreh_sum/moreh_mean keep reduced H/W dims as size 1, while ttnn.sum/ttnn.mean remove them. The cleanup PR deletes the moreh_sum and moreh_mean ops (sources, bindings, the ttnn.operations.moreh.sum/mean aliases and their tests); moreh_sum_backward and moreh_mean_backward are not part of this deprecation.",
+      "files": [
+        "ttnn/cpp/ttnn/operations/moreh/moreh_sum/moreh_sum.hpp",
+        "ttnn/cpp/ttnn/operations/moreh/moreh_mean/moreh_mean.hpp"
+      ],
+      "introduced_by_pr": 65253,
+      "grace": "4w",
+      "owners": [
+        "ign-msati"
+      ]
+    },
+    {
+      "id": "moreh-group-norm",
+      "description": "ttnn.moreh_group_norm is deprecated in favor of ttnn.group_norm (tt-metal#58424). C++ callers get [[deprecated]]; Python callers get a FutureWarning on each call site. There are no in-repo callers outside its own tests; the op remains only for external callers during the grace period. Note that ttnn.group_norm takes channels-last [N, 1, H*W, C] input and does not return mean or rstd. The cleanup PR deletes the moreh_group_norm op (sources, bindings, the ttnn.operations.moreh.group_norm alias and its tests); moreh_group_norm_backward is not part of this deprecation.",
+      "files": [
+        "ttnn/cpp/ttnn/operations/moreh/moreh_group_norm/moreh_group_norm.hpp"
+      ],
+      "introduced_by_pr": 67708,
+      "grace": "4w",
+      "owners": [
+        "ign-sudha"
+      ]
+    },
+    {
+      "id": "bfp-utils-alignment-queries",
+      "description": "ttnn._ttnn.bfp_utils.get_l1_alignment and ttnn._ttnn.bfp_utils.get_dram_alignment are deprecated in favor of ttnn.get_l1_alignment and ttnn.get_dram_alignment, which bind the same hal queries. In-repo callers in deepseek_v3_b1 are migrated. The cleanup PR deletes the two bindings in ttnn/cpp/ttnn-nanobind/bfp_utils.cpp.",
+      "files": [
+        "ttnn/cpp/ttnn-nanobind/bfp_utils.cpp"
+      ],
+      "introduced_by_pr": 68893,
+      "deprecated_in": "0.85",
+      "grace": "4w",
+      "owners": [
+        "vtsilytskyiTT"
+      ]
+    },
+    {
+      "id": "idevice-sysmem-manager",
+      "description": "IDevice::sysmem_manager() is deprecated (tt-metal#64081): SystemMemoryManager was removed, and host command queues (HostCq, CqBacking) are internal to tt_metal with no public replacement. The deprecated pure virtual stays so that out-of-tree IDevice subclasses and callers still compile; every in-repo override throws. The cleanup PR deletes the declaration from mesh/legacy/device.hpp and mesh/mesh_device.hpp, the SystemMemoryManager forward declarations, and the throwing overrides in device.cpp and mesh_device.cpp.",
+      "files": [
+        "tt_metal/api/tt-metalium/mesh/legacy/device.hpp",
+        "tt_metal/api/tt-metalium/mesh/mesh_device.hpp"
+      ],
+      "introduced_by_pr": 65577,
+      "grace": "4w",
+      "owners": ["ezaiakinTT"]
     }
   ]
 }

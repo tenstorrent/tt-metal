@@ -25,9 +25,10 @@ setup.py @tenstorrent/metalium-developers-infra @FConstantinos @aliaksei-sala
 .github/instructions/nanobind.instructions.md @tenstorrent/metalium-developers-ttnn-core @nsextonTT
 .github/instructions/python.instructions.md @tenstorrent/metalium-developers-infra
 .github/instructions/tt-stl.instructions.md @ayerofieiev-tt @akerteszTT @riverwuTT
-.github/instructions/tt-train.instructions.md @tenstorrent/tt-train @kevinwuTT @abustamanteTT
+.github/instructions/tt-train.instructions.md @tenstorrent/tt-train @kevinwuTT
 .github/instructions/ttnn-core.instructions.md @tenstorrent/metalium-developers-ttnn-core @aliaksei-sala
 .github/instructions/ttnn-ops.instructions.md @tenstorrent/metalium-developers-ops-leads
+.github/instructions/ttnn-python-deprecation.instructions.md @tenstorrent/metalium-developers-ttnn-core @aliaksei-sala
 .github/instructions/ttnn.instructions.md @tenstorrent/metalium-developers-ttnn-core
 .github/llk_sfpu_report/ @nstamatovicTT @fvranicTT
 .github/scripts/utils/cluster_recover.py @sott0n @changh95
@@ -55,11 +56,12 @@ tests/pipeline_reorg/galaxy_multi_user_isolation_tests.yaml @sott0n @changh95
 .github/workflows/syseng-didt-tests-impl.yaml @rtawfik01 @mbezuljTT @pavlepopovic @tenstorrent/metalium-developers-infra
 .github/workflows/t3000-profiler-tests-impl.yaml @mo-tenstorrent @akerteszTT @yusufbashiTT @tenstorrent/metalium-developers-infra
 .github/workflows/t3000-profiler-tests.yaml @mo-tenstorrent @akerteszTT @yusufbashiTT @tenstorrent/metalium-developers-infra
-.github/workflows/ttnn-model-trace-sweep-validation*.yaml @stevendae @cmaryanTT @sjameelTT @bbradelTT @ntarafdar
-.github/workflows/ttnn-run-model-trace.yaml @stevendae @cmaryanTT @sjameelTT @bbradelTT @ntarafdar
-.github/workflows/ttnn-run-sweeps*.yaml @stevendae @cmaryanTT @sjameelTT @bbradelTT @ntarafdar
+.github/workflows/ttnn-model-trace-sweep-validation*.yaml @stevendae @cmaryanTT @sjameelTT @tenstorrent/metalium-developers-mmfusedreduce @ntarafdar
+.github/workflows/ttnn-run-model-trace.yaml @stevendae @cmaryanTT @sjameelTT @tenstorrent/metalium-developers-mmfusedreduce @ntarafdar
+.github/workflows/ttnn-run-sweeps*.yaml @stevendae @cmaryanTT @sjameelTT @tenstorrent/metalium-developers-mmfusedreduce @ntarafdar
 .github/workflows/vllm-model-tests-impl.yaml @viktorpusTT @tchedaTT @ppetrovicTT @tenstorrent/metalium-developers-infra
 .github/workflows/vllm-model-tests.yaml @viktorpusTT @tchedaTT @ppetrovicTT @tenstorrent/metalium-developers-infra
+.torrentci/ @tenstorrent/metalium-developers-infra
 tests/pipeline_reorg/llk_sfpu_report_tests.yaml @nstamatovicTT @fvranicTT
 
 /infra/ @tenstorrent/metalium-developers-infra
@@ -121,6 +123,8 @@ tools/scaleout/src/generate_rank_bindings.cpp @tt-aho @tt-asaigal @aliuTT @Riddy
 tools/scaleout/sweep_rank_binding_solutions.py @Riddy21 @p1-0tr
 tools/scaleout/exabox/ @jpanasiukTT @aczajkowskiTT @ctr-fmamedov-crypto @gsarabandoTT @tt-mnijjar @mgajewskiTT @pbaraTT @vdu-TT @tt-rkim @jlakisTT @dpopovTT
 tools/scaleout/exabox/run_fabric_tests.sh @jpanasiukTT @aczajkowskiTT @ctr-fmamedov-crypto @gsarabandoTT @tt-mnijjar @mgajewskiTT @pbaraTT @vdu-TT @tt-rkim @jlakisTT @dpopovTT @nnyamagoudar-TT
+tools/scaleout/exabox/health_check_test_suite/diag/retest.py @jpanasiukTT @aczajkowskiTT @ctr-fmamedov-crypto @gsarabandoTT @tt-mnijjar @mgajewskiTT @pbaraTT @vdu-TT @tt-rkim @jlakisTT @dpopovTT @nmilicevicTT @avelickovTT @pavlepopovic @ianastasijevicTT @mbezuljTT
+tools/scaleout/exabox/tests/test_diag_retest.py @jpanasiukTT @aczajkowskiTT @ctr-fmamedov-crypto @gsarabandoTT @tt-mnijjar @mgajewskiTT @pbaraTT @vdu-TT @tt-rkim @jlakisTT @dpopovTT @nmilicevicTT @avelickovTT @pavlepopovic @ianastasijevicTT @mbezuljTT
 
 # Scaleout
 tests/scale_out/test_ccl_fabric_manager.py @tenstorrent/metalium-developers-metal-distributed
@@ -134,10 +138,16 @@ tt_metal/api/tt-metalium/experimental/blaze/ @esmalTT @cfjchu @azaytsev-epam @te
 tt_metal/api/tt-metalium/experimental/disaggregation/ @SeanNijjar @ubcheema # disaggregation experimental APIs
 tt_metal/api/tt-metalium/experimental/fabric @ubcheema @aliuTT @aagarwalTT @tt-aho @SeanNijjar @yugaoTT @Riddy21 @cfjchu @p1-0tr @nnyamagoudar-TT # fabric experimental APIs
 tt_metal/api/tt-metalium/experimental/noc_estimator/ @nstamatovicTT @atatuzunerTT
-tt_metal/api/tt-metalium/experimental/command_list.hpp @cfjchu @aliuTT @tt-asaigal @tenstorrent/metalium-runtime-performance
+tt_metal/api/tt-metalium/execution/command_list.hpp @cfjchu @aliuTT @tt-asaigal @tenstorrent/metalium-runtime-performance @tenstorrent/metalium-api-owners
 tt_metal/api/tt-metalium/experimental/dispatch_telemetry.hpp @tt-asaigal @tt-aho @tenstorrent/metalium-runtime-performance
+tt_metal/api/tt-metalium/experimental/jit_telemetry.hpp @nsextonTT @cfjchu @ruizhangTT @ckaravasilisTT
+tt_metal/api/tt-metalium/experimental/kernel_config_buffer.hpp @sohaibnadeemTT @cfjchu @tenstorrent/metalium-runtime-performance
+tt_metal/api/tt-metalium/experimental/mesh_device_ownership.hpp @cfjchu @aliuTT @tt-asaigal @tt-aho
 tt_metal/api/tt-metalium/experimental/udm/ @yugaoTT @SeanNijjar
 tt_metal/api/internal/disaggregation/ @SeanNijjar @ubcheema # disaggregation internal APIs (moved from experimental in #48638)
+tt_metal/api/internal/drisc_service/ @tenstorrent/metalium-runtime-performance
+tt_metal/api/internal/fabric/ @ubcheema @aliuTT @aagarwalTT @tt-aho @SeanNijjar @yugaoTT @Riddy21 @cfjchu @p1-0tr @nnyamagoudar-TT # fabric internal APIs
+tt_metal/api/internal/l1_ecc_halt.hpp @sidnadTT @tenstorrent/metalium-developers-triage
 tt_metal/common/ @abhullar-tt @tt-aho @tt-asaigal @cfjchu
 tt_metal/common/**/CMakeLists.txt @abhullar-tt @tt-aho @tt-asaigal @cfjchu @tenstorrent/metalium-developers-infra
 tt_metal/common/broadcast_ring.hpp @yusufbashiTT @mo-tenstorrent @abhullar-tt @tt-aho @tt-asaigal @cfjchu
@@ -168,15 +178,15 @@ tt_metal/hw/inc/internal/profiler/event_metadata.hpp @sohaibnadeemTT
 tt_metal/hw/inc/internal/profiler/fabric_event_profiler.hpp @sohaibnadeemTT
 tt_metal/hw/inc/internal/profiler/noc_event_profiler.hpp @sohaibnadeemTT
 tt_metal/hw/inc/hostdev/fabric_edm_packet_header.hpp @ubcheema @aliuTT @aagarwalTT @tt-aho @SeanNijjar @yugaoTT @Riddy21 @cfjchu @p1-0tr @nnyamagoudar-TT
-tt_metal/hw/inc/hostdev/fabric_direction_table_interface.h @ubcheema @aliuTT @aagarwalTT @tt-aho @SeanNijjar @yugaoTT @Riddy21 @cfjchu @p1-0tr @nnyamagoudar-TT
 tt_metal/hw/inc/hostdev/fabric_routing_path_interface.h @ubcheema @aliuTT @aagarwalTT @tt-aho @SeanNijjar @yugaoTT @Riddy21 @cfjchu @p1-0tr @nnyamagoudar-TT
 tt_metal/hw/inc/hostdev/realtime_profiler_msgs.h @mo-tenstorrent @yusufbashiTT @abhullar-tt @jbaumanTT @kstevensTT @nathan-TT @vvukomanovicTT @atatuzunerTT @ruizhangTT @arikTT
 tt_metal/hw/inc/hostdev/streaming_profiler_common.h @mo-tenstorrent @yusufbashiTT
+tt_metal/hw/inc/hostdev/drisc_service/ @tenstorrent/metalium-runtime-performance
 tt_metal/hw/inc/internal/ethernet/ @aliuTT @ubcheema
 tt_metal/hw/inc/internal/ethernet/eth_ptp.hpp @mo-tenstorrent @yusufbashiTT @aliuTT @ubcheema
 tt_metal/hw/inc/internal/tt-1xx/wormhole/eth_l1_address_map.h @aliuTT @ubcheema
-tt_metal/hw/inc/**/tensor/ @tenstorrent/metalium-developers-ttnn-core
-tt_metal/hw/inc/api/tensor/ @tenstorrent/metalium-developers-ttnn-core @abhullar-tt @akerteszTT @riverwuTT
+tt_metal/hw/inc/**/tensor/ @abhullar-tt @jbaumanTT @aliaksei-sala
+tt_metal/hw/inc/api/tensor/ @abhullar-tt @akerteszTT @riverwuTT @obacherikovTT
 tt_metal/hw/toolchain/ @jbaumanTT @nathan-TT
 tt_metal/hw/**/CMakeLists.txt @tenstorrent/metalium-developers-infra @jbaumanTT @nathan-TT
 tt_metal/hw/inc/api/compute/compute_kernel_api.h @davorchap @rtawfik01 @nvelickovicTT @amahmudTT @lpremovicTT @ncvetkovicTT @ndivnicTT @fvranicTT @ldjurovicTT
@@ -195,6 +205,7 @@ tt_metal/impl/dispatch/kernels/*realtime_profiler* @mo-tenstorrent @yusufbashiTT
 tt_metal/impl/dispatch/kernels/REALTIME_PROFILER.md @mo-tenstorrent @yusufbashiTT @tt-asaigal @tt-aho @tenstorrent/metalium-runtime-performance
 tt_metal/impl/dispatch/kernels/cq_dispatch_subordinate_compute.cpp @mo-tenstorrent @yusufbashiTT @tt-asaigal @tt-aho @tenstorrent/metalium-runtime-performance
 tt_metal/impl/dispatch/realtime_profiler_tracy_handler.* @mo-tenstorrent @yusufbashiTT @tt-asaigal @tt-aho @tenstorrent/metalium-runtime-performance
+tt_metal/impl/drisc_service/ @tenstorrent/metalium-runtime-performance
 tt_metal/impl/emulation/ @xanderchin @arminaleTT @vtangTT @sgholamiTT
 tt_metal/impl/event @tt-asaigal @tt-aho @tenstorrent/metalium-runtime-performance
 tt_metal/impl/experimental/blaze/ @esmalTT @cfjchu @azaytsev-epam @tenstorrent/metalium-runtime # blaze experimental impl
@@ -221,7 +232,7 @@ tt_metal/impl/program/ @abhullar-tt @tt-asaigal @tt-aho @tenstorrent/metalium-ru
 tt_metal/impl/sources.cmake @abhullar-tt @jbaumanTT @tt-asaigal @tt-aho @cfjchu @riverwuTT @akerteszTT
 tt_metal/impl/sram_arena/ @riverwuTT @akerteszTT
 tt_metal/impl/sub_device/ @abhullar-tt @tt-asaigal @tt-aho @tenstorrent/metalium-runtime-performance
-tt_metal/impl/tensor/ @akerteszTT @riverwuTT @aliaksei-sala
+tt_metal/impl/tensor/ @akerteszTT @riverwuTT @aliaksei-sala @obacherikovTT
 tt_metal/impl/threading/ @cfjchu @tt-asaigal @msudumbrekar-TT @ezaiakinTT
 tt_metal/impl/trace/ @abhullar-tt @tt-asaigal @tt-aho @tenstorrent/metalium-runtime-performance
 tt_metal/jit_build/ @abhullar-tt @nathan-TT @jbaumanTT @kstevensTT @ruizhangTT
@@ -229,8 +240,8 @@ tt_metal/jit_build/**/CMakeLists.txt @abhullar-tt @nathan-TT @jbaumanTT @ruizhan
 tt_metal/llrt/ @abhullar-tt @jbaumanTT @ruizhangTT @arikTT @tt-asaigal @tt-aho
 tt_metal/llrt/observability_event_meta.* @mo-tenstorrent @yusufbashiTT
 tt_metal/llrt/**/CMakeLists.txt @abhullar-tt @jbaumanTT @ruizhangTT @arikTT @tt-asaigal @tt-aho @tenstorrent/metalium-developers-infra
-tt_metal/llrt/rtoptions.cpp @tenstorrent/metalium-api-owners @jbaumanTT @abhullar-tt
-tt_metal/llrt/rtoptions.hpp @tenstorrent/metalium-api-owners
+tt_metal/llrt/rtoptions.cpp @msudumbrekar-TT @jbaumanTT @abhullar-tt
+tt_metal/llrt/rtoptions.hpp @msudumbrekar-TT @jbaumanTT @abhullar-tt
 tt_metal/logging/ @abhullar-tt @jbaumanTT
 tt_metal/logging/**/CMakeLists.txt @abhullar-tt @jbaumanTT @tenstorrent/metalium-developers-infra
 tt_metal/programming_examples/ @tt-asaigal @afuller-TT @ncvetkovicTT @lpremovicTT @rtawfik01 @nvelickovicTT @tenstorrent/metalium-api-owners
@@ -257,9 +268,9 @@ tt_metal/tools/profiler/tracy_debug_zones.hpp @mo-tenstorrent @akerteszTT @yusuf
 tt_metal/impl/streaming_profiler/ @mo-tenstorrent @yusufbashiTT
 
 # metal misc
-tt_metal/sfpi-info.sh @nathan-TT @tenstorrent/metalium-developers-infra @tenstorrent-github-bot
-tt_metal/sfpi-version @nathan-TT @tenstorrent/metalium-developers-infra @tenstorrent-github-bot
-tt_metal/ttsim-version @mcraigheadTT @tenstorrent-github-bot
+tt_metal/sfpi-info.sh @nathan-TT @kstevensTT @shengxiangjiTT @tenstorrent/metalium-developers-infra @tenstorrent-github-bot
+tt_metal/sfpi-version @nathan-TT @kstevensTT @shengxiangjiTT @tenstorrent/metalium-developers-infra @tenstorrent-github-bot
+tt_metal/ttsim-version @mcraigheadTT @fvranicTT @tenstorrent-github-bot
 tt_metal/**/profiler/**/CMakeLists.txt @mo-tenstorrent @akerteszTT @yusufbashiTT @tenstorrent/metalium-developers-infra
 tt_metal/**/requirements*.txt @tenstorrent/metalium-developers-infra
 
@@ -278,7 +289,7 @@ tt_metal/tt-llk/.claude/ @nstamatovicTT @njokovicTT
 tt_metal/tt-llk/.cursor/ @nstamatovicTT @njokovicTT
 tt_metal/tt-llk/.github/ @fvranicTT @nvelickovicTT
 tt_metal/tt-llk/common/ @amahmudTT @fvranicTT @lpremovicTT @ncvetkovicTT @ndivnicTT @nvelickovicTT @rtawfik01
-tt_metal/tt-llk/tests/ @amokanTT @fvranicTT @ldjurovicTT @ndivnicTT @nvelickovicTT @rtawfik01 @skotaracTT @skrsmanovicTT @sstanisicTT @vkrsmanovicTT @atatuzunerTT @mvlahovicTT
+tt_metal/tt-llk/tests/ @amokanTT @atatuzunerTT @fvranicTT @ldjurovicTT @markoradosavljevicTT @mvlahovicTT @ndivnicTT @nvelickovicTT @rtawfik01 @skotaracTT @skrsmanovicTT @sstanisicTT @vkrsmanovicTT
 tt_metal/tt-llk/tests/python_tests/fuser/ @fvranicTT @markoradosavljevicTT @ndivnicTT
 tt_metal/tt-llk/docs/performance_counters/ @mvlahovicTT @skrsmanovicTT @nvelickovicTT
 tt_metal/tt-llk/tools/include/perf_counters/ @mvlahovicTT @skrsmanovicTT @nvelickovicTT
@@ -294,14 +305,15 @@ tests/pipeline_reorg/llk_perf_tests.yaml @nstojicTT @ndivnicTT @sstanisicTT @mvl
 tt_metal/tt-llk/tt_llk_blackhole/ @amahmudTT @fvranicTT @ldjurovicTT @lpremovicTT @ncvetkovicTT @ndivnicTT @nvelickovicTT @rtawfik01
 tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/experimental/ @amahmudTT @fvranicTT @ldjurovicTT @lpremovicTT @ncvetkovicTT @ndivnicTT @nvelickovicTT @rtawfik01 @atatuzunerTT
 tt_metal/tt-llk/tt_llk_blackhole/llk_lib/ @amahmudTT @fvranicTT @ldjurovicTT @lpremovicTT @ncvetkovicTT @ndivnicTT @nvelickovicTT @rtawfik01 @atatuzunerTT
-tt_metal/tt-llk/tt_llk_quasar/ @amahmudTT @amokanTT @fvranicTT @ldjurovicTT @lpremovicTT @ncvetkovicTT @ndivnicTT @nvelickovicTT @rtawfik01 @skotaracTT
-tt_metal/tt-llk/tt_llk_quasar/common/inc/experimental/ @amahmudTT @amokanTT @atatuzunerTT @fvranicTT @ldjurovicTT @lpremovicTT @ncvetkovicTT @ndivnicTT @nvelickovicTT @rtawfik01 @skotaracTT
-tt_metal/tt-llk/tt_llk_quasar/llk_lib/experimental/ @amahmudTT @amokanTT @atatuzunerTT @fvranicTT @ldjurovicTT @lpremovicTT @ncvetkovicTT @ndivnicTT @nvelickovicTT @rtawfik01 @skotaracTT
+tt_metal/tt-llk/tt_llk_quasar/ @amahmudTT @amokanTT @fvranicTT @ldjurovicTT @lpremovicTT @markoradosavljevicTT @ncvetkovicTT @ndivnicTT @nvelickovicTT @rtawfik01 @skotaracTT
+tt_metal/tt-llk/tt_llk_quasar/common/inc/experimental/ @amahmudTT @amokanTT @atatuzunerTT @fvranicTT @ldjurovicTT @lpremovicTT @markoradosavljevicTT @ncvetkovicTT @ndivnicTT @nvelickovicTT @rtawfik01 @skotaracTT
+tt_metal/tt-llk/tt_llk_quasar/llk_lib/experimental/ @amahmudTT @amokanTT @atatuzunerTT @fvranicTT @ldjurovicTT @lpremovicTT @markoradosavljevicTT @ncvetkovicTT @ndivnicTT @nvelickovicTT @rtawfik01 @skotaracTT
 tt_metal/tt-llk/tt_llk_wormhole_b0/ @amahmudTT @fvranicTT @ldjurovicTT @lpremovicTT @ncvetkovicTT @ndivnicTT @nvelickovicTT @rtawfik01
 tt_metal/tt-llk/tt_llk_wormhole_b0/common/inc/sfpu/experimental/ @amahmudTT @fvranicTT @ldjurovicTT @lpremovicTT @ncvetkovicTT @ndivnicTT @nvelickovicTT @rtawfik01 @atatuzunerTT
 tt_metal/tt-llk/tt_llk_wormhole_b0/llk_lib/experimental/ @amahmudTT @fvranicTT @ldjurovicTT @lpremovicTT @ncvetkovicTT @ndivnicTT @nvelickovicTT @rtawfik01 @atatuzunerTT
 
 # metal tests
+tests/perf/ @anirudhsathiyaTT @tenstorrent/metalium-runtime-performance
 tests/tt_metal/distributed/ @tenstorrent/metalium-developers-metal-distributed @tenstorrent/metalium-runtime-performance
 tests/tt_metal/distributed/**/CMakeLists.txt @cfjchu @tt-asaigal @tenstorrent/metalium-runtime-performance @tenstorrent/metalium-developers-infra
 tests/tt_metal/distributed/benchmark_mesh_fan_out.cpp @tenstorrent/metalium-developers-metal-distributed @tenstorrent/metalium-runtime-performance @ezaiakinTT
@@ -320,7 +332,7 @@ tests/tt_metal/tt_metal/sources.cmake @abhullar-tt @aagarwalTT @jbaumanTT @tt-as
 tests/tt_metal/tt_metal/test_kernels/dataflow/command_list_l1_write.cpp @abhullar-tt @aagarwalTT @tt-asaigal @tt-aho @cfjchu @tenstorrent/metalium-runtime-performance
 tests/tt_metal/tt_metal/**/CMakeLists.txt @abhullar-tt @aagarwalTT @jbaumanTT @tt-asaigal @tt-aho @cfjchu @tenstorrent/metalium-developers-infra
 tests/tt_metal/tt_metal/api/metal2_host_api/ @tenstorrent/metalium-api-owners
-tests/tt_metal/tt_metal/api/tensor/ @akerteszTT @riverwuTT @aliaksei-sala
+tests/tt_metal/tt_metal/api/tensor/ @akerteszTT @riverwuTT @aliaksei-sala @obacherikovTT
 
 tests/tt_metal/multihost/ @tenstorrent/metalium-developers-metal-distributed
 tests/tt_metal/multihost/**/CMakeLists.txt @tenstorrent/metalium-developers-metal-distributed @tenstorrent/metalium-developers-infra
@@ -333,6 +345,7 @@ tests/tt_metal/tt_fabric/test_infra/ @ubcheema @aagarwalTT @SeanNijjar @nnyamago
 tests/tt_metal/tt_fabric/**/CMakeLists.txt @ubcheema @aliuTT @aagarwalTT @tt-aho @SeanNijjar @yugaoTT @Riddy21 @p1-0tr @nnyamagoudar-TT @tenstorrent/metalium-developers-infra
 tests/tt_metal/tt_metal/data_movement @rtawfik01 @vvukomanovicTT @atatuzunerTT
 tests/tt_metal/tt_metal/debug_tools/ @tenstorrent/metalium-developers-triage
+tests/tt_metal/tt_metal/drisc_service/ @tenstorrent/metalium-runtime-performance
 tests/tt_metal/tt_metal/llk/ @tenstorrent/low-level-team-wh-bh @tenstorrent/low-level-team-quasar
 tests/tt_metal/tt_metal/llk/**/CMakeLists.txt @tenstorrent/metalium-developers-infra
 tests/tt_metal/tt_metal/perf_microbenchmark/routing/ @ubcheema @aagarwalTT @SeanNijjar @nnyamagoudar-TT
@@ -342,10 +355,14 @@ tests/tt_metal/tt_metal/test_kernels/device_print @tenstorrent/metalium-develope
 tests/tt_metal/tt_metal/test_kernels/sfpi/ @nathan-TT @kstevensTT
 
 # misc tests
-tests/didt/ @rtawfik01 @ttmtrajkovic @ctr-nradojevicTT @mbezuljTT @pavlepopovic
+tests/didt/ @rtawfik01 @ttmtrajkovic @ctr-nradojevicTT @mbezuljTT @pavlepopovic @smohammadiTT @tcolacoTT @ianastasijevicTT @nmilicevicTT
+tt_py_test_utils_common/op_test_base.py @mbezuljTT @pavlepopovic @smohammadiTT @tcolacoTT @ianastasijevicTT @nmilicevicTT @ctr-nradojevicTT @tenstorrent/metalium-developers-infra
+tt_py_test_utils_common/bmc_fru.py @nmilicevicTT @avelickovTT @pavlepopovic @ianastasijevicTT @mbezuljTT
+tt_py_test_utils_common/chip_identity.py @nmilicevicTT @avelickovTT @pavlepopovic @ianastasijevicTT @mbezuljTT
 
 # Deployment tests
 tests/tt_metal/tt_metal/deployment/ @gsarabandoTT @tt-mnijjar @mgajewskiTT @ctr-nradojevicTT
+tests/dram/ @nmilicevicTT @avelickovTT @pavlepopovic @ianastasijevicTT @mbezuljTT @smohammadiTT @tcolacoTT @ctr-nradojevicTT
 
 # TTNN
 ttnn/ @tenstorrent/metalium-developers-ttnn-core
@@ -357,6 +374,7 @@ ttnn/ttnn/operations/ @tenstorrent/metalium-developers-ops-leads
 ttnn/ttnn/operations/activations.py @tenstorrent/metalium-developers-mmfusedreduce @tenstorrent/metalium-developers-convolutions
 ttnn/ttnn/operations/conv2d.py @tenstorrent/metalium-developers-convolutions
 ttnn/ttnn/operations/matmul.py @tenstorrent/metalium-developers-mmfusedreduce
+ttnn/ttnn/matmul_model/ @tenstorrent/metalium-developers-mmfusedreduce
 ttnn/ttnn/operations/moreh.py @razorback3 @dongjin-na @ayerofieiev-tt @tenstorrent/metalium-developers-mmfusedreduce
 ttnn/ttnn/operations/normalization.py @tenstorrent/metalium-developers-mmfusedreduce
 ttnn/ttnn/operations/pool.py @tenstorrent/metalium-developers-convolutions
@@ -365,7 +383,7 @@ ttnn/tutorials/ @tenstorrent/metalium-developers-ttnn-core @aczajkowskiTT
 ttnn/**/kernels/ @tenstorrent/metalium-developers-ops-leads # Removes the owners above from owning kernels unless specified afterwards
 ttnn/**/kernel/ @tenstorrent/metalium-developers-ops-leads # Same, for the singular kernel/ dir the pattern above misses
 ttnn/core/tensor/ @tenstorrent/metalium-developers-ttnn-core
-ttnn/**/CMakeLists.txt @tenstorrent/metalium-developers-ttnn-core @tenstorrent/metalium-developers-infra
+ttnn/**/CMakeLists.txt @tenstorrent/metalium-developers-infra
 
 ttnn/examples/**/kernels/ @tenstorrent/metalium-developers-mmfusedreduce
 
@@ -388,10 +406,9 @@ ttnn/cpp/ttnn/operations/conv/**/CMakeLists.txt @tenstorrent/metalium-developers
 ttnn/cpp/ttnn/operations/data_movement/ @tenstorrent/metalium-developers-ops-data-movement
 ttnn/cpp/ttnn/operations/data_movement/**/CMakeLists.txt @tenstorrent/metalium-developers-ops-data-movement @tenstorrent/metalium-developers-infra
 ttnn/cpp/ttnn/operations/data_movement/fold/ @tenstorrent/metalium-developers-convolutions
-ttnn/cpp/ttnn/operations/data_movement/gather/ @aczajkowskiTT @sjameelTT @bbradelTT @mgajewskiTT @nsorabaTT
-ttnn/cpp/ttnn/operations/data_movement/scatter/ @aczajkowskiTT @sjameelTT @bbradelTT @nsorabaTT
-ttnn/cpp/ttnn/operations/data_movement/sharded/reshard/**/nd_reshard* @tenstorrent/metalium-developers-ttnn-core
-ttnn/cpp/ttnn/operations/data_movement/sort/ @aczajkowskiTT @sjameelTT @bbradelTT @mgajewskiTT @nmauriceTT @nsorabaTT
+ttnn/cpp/ttnn/operations/data_movement/gather/ @aczajkowskiTT @sjameelTT @tenstorrent/metalium-developers-mmfusedreduce @mgajewskiTT @nsorabaTT
+ttnn/cpp/ttnn/operations/data_movement/scatter/ @aczajkowskiTT @sjameelTT @tenstorrent/metalium-developers-mmfusedreduce @nsorabaTT
+ttnn/cpp/ttnn/operations/data_movement/sort/ @aczajkowskiTT @sjameelTT @tenstorrent/metalium-developers-mmfusedreduce @mgajewskiTT @nmauriceTT @nsorabaTT
 ttnn/cpp/ttnn/operations/kernel_helper_functions/ @tenstorrent/metalium-developers-mmfusedreduce
 ttnn/cpp/ttnn/operations/kernel_helper_functions/**/CMakeLists.txt @tenstorrent/metalium-developers-mmfusedreduce @tenstorrent/metalium-developers-infra
 ttnn/cpp/ttnn/operations/matmul/ @tenstorrent/metalium-developers-mmfusedreduce
@@ -414,7 +431,7 @@ ttnn/cpp/ttnn/operations/sliding_window/**/CMakeLists.txt @tenstorrent/metalium-
 # it's the status-quo fallback owner for several ops here that have no
 # team-specific CODEOWNERS rule of their own — not a deliberate, active
 # owner, just what already resolves today.
-ttnn/CMakeLists.txt @mbezuljTT @ppetrovicTT @pavlepopovic @tenstorrent/metalium-developers-ttnn-core @tenstorrent/metalium-developers-infra
+ttnn/CMakeLists.txt @mbezuljTT @ppetrovicTT @pavlepopovic @tenstorrent/metalium-developers-infra
 ttnn/api/tools/profiler/ @mo-tenstorrent @akerteszTT @yusufbashiTT
 ttnn/cpp/ttnn/operations/eltwise/ @tenstorrent/metalium-developers-eltwise
 ttnn/cpp/ttnn/operations/eltwise/**/CMakeLists.txt @tenstorrent/metalium-developers-eltwise @tenstorrent/metalium-developers-infra
@@ -439,11 +456,15 @@ ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/ @tenstorrent/metalium-de
 ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/**/CMakeLists.txt @tenstorrent/metalium-developers-ds-prefill @tenstorrent/metalium-developers-infra
 ttnn/cpp/ttnn/operations/experimental/deepseek/ @tenstorrent/cse-developer-ttnn
 ttnn/cpp/ttnn/operations/experimental/deepseek/**/CMakeLists.txt @tenstorrent/cse-developer-ttnn @tenstorrent/metalium-developers-infra
+ttnn/cpp/ttnn/operations/experimental/diagnostics/ @nmilicevicTT @avelickovTT @pavlepopovic @ianastasijevicTT @mbezuljTT @smohammadiTT @tcolacoTT @ctr-nradojevicTT
 ttnn/cpp/ttnn/operations/experimental/experimental_nanobind.cpp @mbezuljTT @ppetrovicTT @pavlepopovic @tenstorrent/metalium-developers-ops-leads
-ttnn/cpp/ttnn/operations/experimental/fused_msda/ @ctr-mmicic @ctr-ikasic @ctr-mdukic
-ttnn/cpp/ttnn/operations/experimental/fused_msda/**/CMakeLists.txt @ctr-mmicic @ctr-ikasic @ctr-mdukic @tenstorrent/metalium-developers-infra
+ttnn/cpp/ttnn/operations/experimental/fused_msda/ @ctr-mmicicTT @ctr-ikasicTT @ctr-mdukicTT
+ttnn/cpp/ttnn/operations/experimental/fused_msda/**/CMakeLists.txt @ctr-mmicicTT @ctr-ikasicTT @ctr-mdukicTT @tenstorrent/metalium-developers-infra
+ttnn/cpp/ttnn/operations/experimental/gdn/ @tenstorrent/metalium-developers-gdn
+ttnn/cpp/ttnn/operations/experimental/gdn/**/CMakeLists.txt @tenstorrent/metalium-developers-gdn @tenstorrent/metalium-developers-infra
 ttnn/cpp/ttnn/operations/experimental/gemma4/ @svuckovicTT @amilovanovicTT @sdjordjevicTT @kmabeeTT
 ttnn/cpp/ttnn/operations/experimental/gemma4/**/CMakeLists.txt @svuckovicTT @amilovanovicTT @sdjordjevicTT @kmabeeTT @tenstorrent/metalium-developers-infra
+ttnn/cpp/ttnn/operations/experimental/all_to_all_matmul/ @tenstorrent/metalium-developers-ops-leads @tenstorrent/tt-ops-code-gen
 ttnn/cpp/ttnn/operations/experimental/high_bw_all_gather/ @tenstorrent/metalium-developers-sdpa
 ttnn/cpp/ttnn/operations/experimental/high_bw_all_gather/**/CMakeLists.txt @tenstorrent/metalium-developers-sdpa @tenstorrent/metalium-developers-infra
 ttnn/cpp/ttnn/operations/experimental/indexed_page_cache/ @tenstorrent/metallium-maintainers-llama-models
@@ -460,10 +481,10 @@ ttnn/cpp/ttnn/operations/experimental/matmul_decode/ @tenstorrent/cse-developer-
 ttnn/cpp/ttnn/operations/experimental/matmul_decode/**/CMakeLists.txt @tenstorrent/cse-developer-ttnn @tenstorrent/metalium-developers-infra
 ttnn/cpp/ttnn/operations/experimental/minimal_matmul/ @cglagovichTT @jonathansuTT
 ttnn/cpp/ttnn/operations/experimental/minimal_matmul/**/CMakeLists.txt @cglagovichTT @jonathansuTT @tenstorrent/metalium-developers-infra
-ttnn/cpp/ttnn/operations/experimental/modulated_deform_conv2d/ @ctr-mmicic @ctr-ikasic @ctr-mdukic
-ttnn/cpp/ttnn/operations/experimental/modulated_deform_conv2d/**/CMakeLists.txt @ctr-mmicic @ctr-ikasic @ctr-mdukic @tenstorrent/metalium-developers-infra
-ttnn/cpp/ttnn/operations/experimental/nomic_embed_text_v2_moe/ @avelickovTT @kgrujcic-tt @mbezuljTT
-ttnn/cpp/ttnn/operations/experimental/nomic_embed_text_v2_moe/**/CMakeLists.txt @avelickovTT @kgrujcic-tt @mbezuljTT @tenstorrent/metalium-developers-infra
+ttnn/cpp/ttnn/operations/experimental/modulated_deform_conv2d/ @ctr-mmicicTT @ctr-ikasicTT @ctr-mdukicTT
+ttnn/cpp/ttnn/operations/experimental/modulated_deform_conv2d/**/CMakeLists.txt @ctr-mmicicTT @ctr-ikasicTT @ctr-mdukicTT @tenstorrent/metalium-developers-infra
+ttnn/cpp/ttnn/operations/experimental/moe_block/ @tenstorrent/metalium-developers-ds-prefill
+ttnn/cpp/ttnn/operations/experimental/moe_block/**/CMakeLists.txt @tenstorrent/metalium-developers-ds-prefill @tenstorrent/metalium-developers-infra
 ttnn/cpp/ttnn/operations/experimental/padded_slice/ @tenstorrent/metalium-developers-convolutions @tenstorrent/metalium-developers-ops-data-movement
 ttnn/cpp/ttnn/operations/experimental/padded_slice/**/CMakeLists.txt @tenstorrent/metalium-developers-convolutions @tenstorrent/metalium-developers-ops-data-movement @tenstorrent/metalium-developers-infra
 ttnn/cpp/ttnn/operations/experimental/paged_cache/ @tenstorrent/metallium-maintainers-llama-models
@@ -476,8 +497,10 @@ ttnn/cpp/ttnn/operations/experimental/rgb_to_yuv/ @cglagovichTT @jonathansuTT
 ttnn/cpp/ttnn/operations/experimental/rgb_to_yuv/**/CMakeLists.txt @cglagovichTT @jonathansuTT @tenstorrent/metalium-developers-infra
 ttnn/cpp/ttnn/operations/experimental/slice_write/ @tenstorrent/metalium-developers-convolutions @tenstorrent/metalium-developers-ops-data-movement
 ttnn/cpp/ttnn/operations/experimental/slice_write/**/CMakeLists.txt @tenstorrent/metalium-developers-convolutions @tenstorrent/metalium-developers-ops-data-movement @tenstorrent/metalium-developers-infra
-ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/ @tenstorrent/metalium-developers-ds-prefill
-ttnn/cpp/ttnn/operations/experimental/sparse_kv_push/**/CMakeLists.txt @tenstorrent/metalium-developers-ds-prefill @tenstorrent/metalium-developers-infra
+ttnn/cpp/ttnn/operations/experimental/sparse_kv_dispatch/ @tenstorrent/metalium-developers-ds-prefill
+ttnn/cpp/ttnn/operations/experimental/sparse_kv_dispatch/**/CMakeLists.txt @tenstorrent/metalium-developers-ds-prefill @tenstorrent/metalium-developers-infra
+ttnn/cpp/ttnn/operations/experimental/tensor_prefetcher/ @tenstorrent/metalium-developers-ops-leads @tenstorrent/metalium-runtime-performance
+ttnn/cpp/ttnn/operations/experimental/tensor_prefetcher/**/CMakeLists.txt @tenstorrent/metalium-developers-ops-leads @tenstorrent/metalium-developers-infra @tenstorrent/metalium-runtime-performance
 ttnn/cpp/ttnn/operations/experimental/topk_large_indices/ @tenstorrent/metalium-developers-sdpa
 ttnn/cpp/ttnn/operations/experimental/transformer/dit_layernorm_post_all_gather/ @tenstorrent/metallium-maintainers-llama-models
 ttnn/cpp/ttnn/operations/experimental/transformer/dit_layernorm_pre_all_gather/ @tenstorrent/metallium-maintainers-llama-models
@@ -485,15 +508,16 @@ ttnn/cpp/ttnn/operations/experimental/transformer/nlp_concat_heads_decode/ @tens
 ttnn/cpp/ttnn/operations/experimental/transformer/nlp_create_qkv_heads_decode/ @tenstorrent/metallium-maintainers-llama-models
 ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding_llama/ @tenstorrent/metallium-maintainers-llama-models
 ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding_llama_fused_qk/ @tenstorrent/metallium-maintainers-llama-models
+ttnn/cpp/ttnn/operations/experimental/untilize_and_split_heads/ @ctr-mmicicTT @ctr-ikasicTT @ctr-mdukicTT
+ttnn/cpp/ttnn/operations/experimental/untilize_and_split_heads/**/CMakeLists.txt @ctr-mmicicTT @ctr-ikasicTT @ctr-mdukicTT @tenstorrent/metalium-developers-infra
 ttnn/cpp/ttnn/operations/normalization/ @tenstorrent/metalium-developers-mmfusedreduce
 ttnn/cpp/ttnn/operations/normalization/**/CMakeLists.txt @tenstorrent/metalium-developers-mmfusedreduce @tenstorrent/metalium-developers-infra
 ttnn/cpp/ttnn/operations/reduction/ @tenstorrent/metalium-developers-mmfusedreduce
-ttnn/cpp/ttnn/operations/reduction/accumulation/ @aczajkowskiTT @sjameelTT @bbradelTT @mgajewskiTT @nmauriceTT @nsorabaTT
 ttnn/cpp/ttnn/operations/reduction/**/CMakeLists.txt @tenstorrent/metalium-developers-mmfusedreduce @tenstorrent/metalium-developers-infra
-ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/ @tenstorrent/cse-developer-ttnn @iwroszTT
+ttnn/cpp/ttnn/operations/transformer/chunk_gated_delta_rule/ @tenstorrent/metalium-developers-gdn
 ttnn/cpp/ttnn/operations/transformer/sdpa/ @tenstorrent/metalium-developers-sdpa
 ttnn/cpp/ttnn/operations/transformer/sdpa_decode/ @tenstorrent/metalium-developers-sdpa
-ttnn/sources.cmake @mbezuljTT @ppetrovicTT @pavlepopovic @tenstorrent/metalium-developers-ttnn-core
+ttnn/sources.cmake @mbezuljTT @ppetrovicTT @pavlepopovic
 ttnn/ttnn/operations/binary* @tenstorrent/metalium-developers-eltwise
 ttnn/ttnn/operations/complex* @tenstorrent/metalium-developers-eltwise
 ttnn/ttnn/operations/ternary* @tenstorrent/metalium-developers-eltwise
@@ -517,7 +541,7 @@ tests/tt_eager/python_api_testing/unit_testing/misc/test_untilize_test.py @tenst
 tests/tt_eager/python_api_testing/unit_testing/misc/test_update_cache.py @tenstorrent/metallium-maintainers-llama-models
 
 
-tests/ttnn/ @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/ @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
 # op tests follow op ownership, mirroring ttnn/cpp/ttnn/operations/
 tests/nightly/blackhole/sdpa/ @tenstorrent/metalium-developers-sdpa
 tests/nightly/t3000/ccl/test_all_reduce.py @tenstorrent/metalium-developers-ops-data-movement
@@ -526,12 +550,12 @@ tests/nightly/t3000/ccl/test_ring_joint_attention.py @tenstorrent/metalium-devel
 tests/nightly/tg/ccl/test_all_reduce.py @tenstorrent/metalium-developers-ops-data-movement
 tests/nightly/tg/ @tenstorrent/metalium-developers-ops-data-movement
 tests/nightly/tg/ccl/test_ring_joint_attention.py @tenstorrent/metalium-developers-sdpa
-tests/sweep_framework/ @stevendae @bbradelTT @ntarafdar @pavlejosipovic
+tests/sweep_framework/ @stevendae @tenstorrent/metalium-developers-mmfusedreduce @ntarafdar @pavlejosipovic
 tests/sweep_framework/sweep_utils/adaptive_pool2d_common.py @tenstorrent/metalium-developers-convolutions
 tests/sweep_framework/sweep_utils/conv2d_common.py @tenstorrent/metalium-developers-convolutions
 tests/sweep_framework/sweep_utils/conv_transpose2d_common.py @tenstorrent/metalium-developers-convolutions
 tests/sweep_framework/sweep_utils/pool2d_common.py @tenstorrent/metalium-developers-convolutions
-tests/sweep_framework/sweeps @stevendae @cmaryanTT @ntarafdar @bbradelTT
+tests/sweep_framework/sweeps @stevendae @cmaryanTT @ntarafdar @tenstorrent/metalium-developers-mmfusedreduce
 tests/sweep_framework/sweeps/ccl/ @tenstorrent/metalium-developers-ops-data-movement
 tests/sweep_framework/sweeps/composite/ @tenstorrent/metalium-developers-eltwise
 tests/sweep_framework/sweeps/conv2d/  @tenstorrent/metalium-developers-convolutions
@@ -549,9 +573,9 @@ tests/sweep_framework/sweeps/pool2d/  @tenstorrent/metalium-developers-convoluti
 tests/sweep_framework/sweeps/reduction/  @tenstorrent/metalium-developers-mmfusedreduce
 tests/ttnn/**/operations/ @tenstorrent/metalium-developers-ops-leads
 tests/ttnn/python_api_testing/ @tenstorrent/metalium-developers-ops-leads
-tests/ttnn/**/*realtime_profiler* @tenstorrent/metalium-developers-ttnn-core @mo-tenstorrent @yusufbashiTT @razorback3 @dongjin-na @bbradelTT
-tests/ttnn/tracy/ @tenstorrent/metalium-developers-ttnn-core @mo-tenstorrent @yusufbashiTT @razorback3 @dongjin-na @bbradelTT
-tests/ttnn/**/CMakeLists.txt @tenstorrent/metalium-developers-ttnn-core @tenstorrent/metalium-developers-infra
+tests/ttnn/**/*realtime_profiler* @mo-tenstorrent @yusufbashiTT @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/tracy/ @mo-tenstorrent @yusufbashiTT @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/**/CMakeLists.txt @tenstorrent/metalium-developers-infra
 tests/ttnn/multidevice_perf_tests/ @tenstorrent/metalium-developers-ops-data-movement
 tests/ttnn/nightly/unit_tests/operations/data_movement/ @tenstorrent/metalium-developers-ops-data-movement
 tests/ttnn/stress_tests/test_ccl.py @tenstorrent/metalium-developers-ops-data-movement
@@ -574,12 +598,13 @@ tests/ttnn/**/operations/pool/ @tenstorrent/metalium-developers-convolutions
 /tests/ttnn/notebook_tests/ @tenstorrent/metalium-developers-external-experience
 tests/ttnn/nightly/unit_tests/operations/eltwise/ @tenstorrent/metalium-developers-eltwise
 tests/ttnn/nightly/unit_tests/operations/experimental/deepseek_prefill/ @tenstorrent/metalium-developers-ds-prefill
-tests/ttnn/**/operations/experimental/test_fused_msda*.py @ctr-mmicic @ctr-ikasic @ctr-mdukic
-tests/ttnn/**/operations/experimental/test_modulated_deform_conv2d*.py @ctr-mmicic @ctr-ikasic @ctr-mdukic
+tests/ttnn/**/operations/experimental/test_fused_msda*.py @ctr-mmicicTT @ctr-ikasicTT @ctr-mdukicTT
+tests/ttnn/**/operations/experimental/test_modulated_deform_conv2d*.py @ctr-mmicicTT @ctr-ikasicTT @ctr-mdukicTT
+tests/ttnn/**/operations/experimental/test_untilize_and_split_heads*.py @ctr-mmicicTT @ctr-ikasicTT @ctr-mdukicTT
 tests/ttnn/nightly/unit_tests/operations/experimental/quasar/ @tenstorrent/metalium-developers-mmfusedreduce
 tests/ttnn/nightly/unit_tests/operations/experimental/indexer_score/ @tenstorrent/metalium-developers-sdpa
-tests/ttnn/nightly/unit_tests/operations/experimental/kda/ @tenstorrent/metalium-developers-sdpa
-tests/ttnn/nightly/unit_tests/operations/experimental/nomic_embed_text_v2_moe/ @avelickovTT @kgrujcic-tt @mbezuljTT
+tests/ttnn/nightly/unit_tests/operations/experimental/gdn/ @tenstorrent/metalium-developers-gdn
+tests/ttnn/integration_tests/kda/ @tenstorrent/metalium-developers-sdpa
 tests/ttnn/nightly/unit_tests/operations/experimental/test_rgb_to_yuv.py @cglagovichTT @jonathansuTT
 tests/ttnn/nightly/unit_tests/operations/experimental/test_topk_large_indices.py @tenstorrent/metalium-developers-sdpa
 tests/ttnn/nightly/unit_tests/operations/fused/ @tenstorrent/metalium-developers-mmfusedreduce
@@ -590,18 +615,31 @@ tests/ttnn/nightly/unit_tests/operations/sdpa/ @tenstorrent/metalium-developers-
 tests/ttnn/nightly/unit_tests/operations/transformers/ @tenstorrent/metallium-maintainers-llama-models
 tests/ttnn/unit_tests/operations/experimental/gemma4/ @svuckovicTT @amilovanovicTT @sdjordjevicTT @kmabeeTT
 tests/ttnn/unit_tests/operations/experimental/indexed_page_cache/ @tenstorrent/metallium-maintainers-llama-models
-tests/ttnn/unit_tests/operations/experimental/kda/ @tenstorrent/metalium-developers-sdpa
+tests/ttnn/unit_tests/operations/experimental/moe_block/ @tenstorrent/metalium-developers-ds-prefill
+tests/ttnn/integration_tests/deepseek_moe/ @tenstorrent/metalium-developers-ds-prefill
+tt_py_test_utils_common/moe_block_op_checks.py @tenstorrent/metalium-developers-ds-prefill
 tests/ttnn/unit_tests/operations/experimental/test_attn_res_*.py @tenstorrent/metalium-developers-ds-prefill
-tests/ttnn/unit_tests/operations/experimental/test_sparse_kv_push.py @tenstorrent/metalium-developers-ds-prefill
+tests/ttnn/unit_tests/operations/experimental/all_to_all_matmul/ @tenstorrent/metalium-developers-ops-leads @tenstorrent/tt-ops-code-gen
+tests/ttnn/integration_tests/deepseek_v3_d_p/test_sparse_kv_dispatch.py @tenstorrent/metalium-developers-ds-prefill
+tests/ttnn/integration_tests/sampling/test_tiebreak_input_adjust.py @tenstorrent/metalium-developers-external-experience @tenstorrent/metalium-developers-mmfusedreduce
+tests/ttnn/integration_tests/deepseek_v3_b1/deepseek_pipeline_tests/ @tenstorrent/metalium-developers-ops-data-movement
+tests/ttnn/integration_tests/wan2_2/ @tenstorrent/metalium-developers-ops-data-movement
+tests/ttnn/integration_tests/prefill/ @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
+tests/ttnn/integration_tests/resnet50/ @tenstorrent/thirdparty-lights-on-software
+tests/ttnn/unit_tests/operations/experimental/fabric_topology.py @tenstorrent/metalium-developers-ds-prefill
+tests/ttnn/unit_tests/operations/experimental/device_determinism.py @tenstorrent/metalium-developers-ds-prefill
+tests/ttnn/unit_tests/operations/high_power.py @tenstorrent/metalium-developers-ds-prefill
+tests/ttnn/unit_tests/operations/llama_galaxy_fixtures.py @tenstorrent/metallium-maintainers-llama-models
 tests/ttnn/unit_tests/operations/experimental/test_high_bw_all_gather.py @tenstorrent/metalium-developers-sdpa
 tests/ttnn/unit_tests/operations/sdpa/ @tenstorrent/metalium-developers-sdpa
-tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py @tenstorrent/cse-developer-ttnn @iwroszTT
-tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_*.py @tenstorrent/cse-developer-ttnn @iwroszTT
-tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gdn_*.py @tenstorrent/cse-developer-ttnn @iwroszTT
-tests/ttnn/unit_tests/operations/transformers/gdn_decode_test_utils.py @tenstorrent/cse-developer-ttnn @iwroszTT
-tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py @tenstorrent/cse-developer-ttnn @iwroszTT
-tests/ttnn/nightly/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py @tenstorrent/cse-developer-ttnn @iwroszTT
-tests/ttnn/unit_tests/operations/transformers/fused_recurrent_gdn_goldens.json @tenstorrent/cse-developer-ttnn @iwroszTT
+tests/ttnn/unit_tests/operations/transformers/test_chunk_gated_delta_rule.py @tenstorrent/metalium-developers-gdn
+tests/ttnn/unit_tests/operations/transformers/test_chunk_gdn_*.py @tenstorrent/metalium-developers-gdn
+tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gdn_*.py @tenstorrent/metalium-developers-gdn
+tests/ttnn/unit_tests/operations/transformers/gdn_decode_test_utils.py @tenstorrent/metalium-developers-gdn
+tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py @tenstorrent/metalium-developers-gdn
+tests/ttnn/nightly/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py @tenstorrent/metalium-developers-gdn
+tests/ttnn/unit_tests/operations/transformers/fused_recurrent_gdn_goldens.json @tenstorrent/metalium-developers-gdn
+tests/ttnn/perf_tests/operations/transformers/test_fused_recurrent_gdn_*.py @tenstorrent/metalium-developers-gdn
 
 # OP docs examples
 tests/ttnn/docs_examples/test_backward_examples.py @tenstorrent/metalium-developers-eltwise
@@ -616,15 +654,161 @@ tests/ttnn/docs_examples/test_normalization_examples.py @tenstorrent/metalium-de
 tests/ttnn/docs_examples/test_pointwise_*_examples.py @tenstorrent/metalium-developers-eltwise
 tests/ttnn/docs_examples/test_pooling_examples.py @tenstorrent/metalium-developers-convolutions
 tests/ttnn/docs_examples/test_reduction_examples.py @tenstorrent/metalium-developers-mmfusedreduce
-tests/ttnn/docs_examples/test_tensor_creation_examples.py @tenstorrent/metalium-developers-ttnn-core
 
 # TTNN Distributed
 tests/ttnn/distributed/ @tenstorrent/metalium-developers-ttnn-core
 ttnn/ttnn/distributed/ @tenstorrent/metalium-developers-ttnn-core
 
+# ttnn-core keeps the TTNN framework and steps back from tests and bindings of code other teams build.
+# Code other teams build under ttnn/ that matters stays with ttnn-core until its developers take it over.
+# TTNN framework tests stay with ttnn-core and the other tests/ttnn/ owners.
+tests/ttnn/unit_tests/base_functionality/ @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_tests/tensor/ @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_tests/gtests/tensor/ @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_tests/gtests/test_generic_op*.cpp @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_tests/gtests/test_graph_*.cpp @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_tests/gtests/test_levelized_graph.cpp @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_tests/gtests/test_query_op_constraints_mock_device.cpp @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_tests/gtests/test_launch_operation.cpp @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_tests/gtests/test_async_runtime.cpp @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_tests/gtests/test_reflect.cpp @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_tests/gtests/test_to_and_from_json.cpp @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_tests/gtests/test_stale_program_hash.cpp @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_tests/gtests/test_program_cache_l1.cpp @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_tests/gtests/test_multi_cq_multi_dev.cpp @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_tests/gtests/test_multiprod_queue.cpp @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_tests/gtests/test_command_list_tensor_prefetcher.cpp @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_tests/gtests/test_command_list.cpp @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_tests/gtests/multiprocess/test_host_all_gather.cpp @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_tests/gtests/multiprocess/test_tensor_to_string.cpp @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_tests/gtests/multiprocess/main.cpp @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_tests/gtests/ttnn_test_fixtures.hpp @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_tests/gtests/common_test_utils.* @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_tests/gtests/tests_main.cpp @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/conftest.py @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/profiling/ @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/profiling/realtime_profiler_utils.py @mo-tenstorrent @yusufbashiTT @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_tests/test_trace_allocation_tracker_config.py @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/benchmark/**/*trace_allocation* @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/benchmark/cpp/benchmark_host_* @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/benchmark/cpp/host_tilizer_untilizer/ @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/benchmark/python/benchmark_*_torch.py @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/benchmark/python/benchmark_device_copies.py @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+# Op tests in the framework test folders: ttnn-core steps back, the other tests/ttnn/ owners stay.
+tests/ttnn/unit_tests/base_functionality/test_to_layout.py @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
+tests/ttnn/unit_tests/base_functionality/test_to_memory_config.py @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
+tests/ttnn/unit_tests/base_functionality/test_to_dtype.py @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
+tests/ttnn/unit_tests/base_functionality/test_copy*.py @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
+tests/ttnn/unit_tests/base_functionality/test_reshape*.py @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
+tests/ttnn/unit_tests/base_functionality/test_*tilize*.py @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
+tests/ttnn/unit_tests/base_functionality/test_roll.py @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
+tests/ttnn/unit_tests/base_functionality/test_*squeeze.py @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
+tests/ttnn/unit_tests/base_functionality/test_chunk.py @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
+tests/ttnn/unit_tests/base_functionality/test_expand.py @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
+tests/ttnn/unit_tests/base_functionality/test_narrow.py @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
+tests/ttnn/unit_tests/base_functionality/test_view.py @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
+tests/ttnn/unit_tests/base_functionality/test_concat_issue.py @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
+tests/ttnn/unit_tests/base_functionality/test_bh_20_cores_sharding.py @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
+tests/ttnn/unit_tests/base_functionality/test_zero_shard_shape.py @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
+# Op infrastructure, the shared pieces every op builds on: ttnn-core joins the op leads as an owner.
+ttnn/cpp/ttnn/operations/cb_utils.hpp @tenstorrent/metalium-developers-ops-leads @tenstorrent/metalium-developers-ttnn-core
+ttnn/cpp/ttnn/operations/compute_throttle_utils.cpp @tenstorrent/metalium-developers-ops-leads @tenstorrent/metalium-developers-ttnn-core
+ttnn/cpp/ttnn/operations/compute_throttle_utils.hpp @tenstorrent/metalium-developers-ops-leads @tenstorrent/metalium-developers-ttnn-core
+ttnn/cpp/ttnn/operations/functions.hpp @tenstorrent/metalium-developers-ops-leads @tenstorrent/metalium-developers-ttnn-core
+ttnn/cpp/ttnn/operations/math.hpp @tenstorrent/metalium-developers-ops-leads @tenstorrent/metalium-developers-ttnn-core
+ttnn/cpp/ttnn/operations/trace.cpp @tenstorrent/metalium-developers-ops-leads @tenstorrent/metalium-developers-ttnn-core
+ttnn/cpp/ttnn/operations/trace.hpp @tenstorrent/metalium-developers-ops-leads @tenstorrent/metalium-developers-ttnn-core
+ttnn/cpp/ttnn/operations/core/core.* @tenstorrent/metalium-developers-ops-leads @tenstorrent/metalium-developers-ttnn-core
+ttnn/cpp/ttnn/operations/core/compute_kernel/ @tenstorrent/metalium-developers-ops-leads @tenstorrent/metalium-developers-ttnn-core
+ttnn/cpp/ttnn/operations/core/data_movement_kernel/ @tenstorrent/metalium-developers-ops-leads @tenstorrent/metalium-developers-ttnn-core
+ttnn/cpp/ttnn/operations/core/program_cache_l1.hpp @tenstorrent/metalium-developers-ops-leads @tenstorrent/metalium-developers-ttnn-core
+ttnn/cpp/ttnn/operations/core/work_split/ @tenstorrent/metalium-developers-ops-leads @tenstorrent/metalium-developers-ttnn-core
+ttnn/cpp/ttnn/operations/generic/ @tenstorrent/metalium-developers-ops-leads @tenstorrent/metalium-developers-ttnn-core
+# Golden functions for ops: owned by the ops leads.
+ttnn/ttnn/experimental_loader/golden_functions.py @tenstorrent/metalium-developers-ops-leads
+# More framework tests and shared test helpers: ttnn-core stays, with the other tests/ttnn/ owners.
+tests/ttnn/unit_tests/gtests/test_codegen_gates_unallocated.cpp @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_tests/gtests/test_work_split_tilize.cpp @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_tests/gtests/sources.cmake @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_tests/gtests/smoke_test_utils.hpp @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/utils_for_testing.py @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/ttnn_utility_fuction.py @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_test_runner.py @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_tests/test_comparison_funcs.py @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_tests/test_comp_pcc_fix.py @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+tests/ttnn/unit_tests/test_parametrize_id_stability.py @tenstorrent/metalium-developers-ttnn-core @razorback3 @dongjin-na @bbradelTT
+# Op bindings outside the op folders.
+ttnn/cpp/ttnn-nanobind/operations/copy.* @nsextonTT @tenstorrent/metalium-developers-ops-leads @tenstorrent/metalium-developers-eltwise
+ttnn/cpp/ttnn-nanobind/activation.* @nsextonTT @tenstorrent/metalium-developers-eltwise
+# Bindings and tests for device and host streaming.
+ttnn/cpp/ttnn-nanobind/*_stream_service.* @nsextonTT @bzhangTT @yeongyunTT
+ttnn/cpp/ttnn-nanobind/d2d_stream_service.* @nsextonTT @SeanNijjar @sjameelTT
+ttnn/cpp/ttnn-nanobind/hd_socket.* @nsextonTT @tenstorrent/metalium-developers-metal-distributed
+ttnn/cpp/ttnn-nanobind/layer_ack_service.* @nsextonTT @bzhangTT @yeongyunTT
+ttnn/cpp/ttnn-nanobind/layer_completion.* @nsextonTT @SeanNijjar @ubcheema @bzhangTT @yeongyunTT
+tests/ttnn/unit_tests/gtests/tensor/kernels/ @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
+tests/ttnn/unit_tests/gtests/tensor/*stream_service* @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
+tests/ttnn/unit_tests/gtests/tensor/test_stream_pipeline.cpp @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
+tests/ttnn/unit_tests/base_functionality/*stream_service* @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
+tests/ttnn/unit_tests/base_functionality/test_d2d_pipeline_descriptor.py @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
+tests/ttnn/unit_tests/base_functionality/test_layer_* @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
+# The device-to-device stream and host service code itself: owned by the teams that build it.
+ttnn/core/tensor/*d2d_* @SeanNijjar @sjameelTT
+ttnn/core/tensor/flatbuffer/*d2d_* @SeanNijjar @sjameelTT
+ttnn/core/tensor/kernels/ @SeanNijjar @sjameelTT
+ttnn/core/tensor/stream_service_common.hpp @SeanNijjar @sjameelTT
+ttnn/api/ttnn/tensor/*d2d_* @SeanNijjar @sjameelTT
+ttnn/core/services/ @bzhangTT @yeongyunTT
+ttnn/api/ttnn/services/ @bzhangTT @yeongyunTT
+ttnn/ttnn/_experimental/layer_completion.py @bzhangTT @yeongyunTT
+# Bindings and tests for the prefetcher and global circular buffers.
+ttnn/cpp/ttnn-nanobind/global_circular_buffer.* @nsextonTT @jbaumanTT @abhullar-tt
+ttnn/cpp/ttnn-nanobind/prefetcher_pipe.* @nsextonTT @jbaumanTT @abhullar-tt
+tests/ttnn/unit_tests/base_functionality/*prefetcher* @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
+tests/ttnn/unit_tests/base_functionality/test_global_circular_buffer.py @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
+# The prefetcher and global circular buffer code itself: owned by the people who build it.
+ttnn/core/global_circular_buffer.cpp @jbaumanTT @abhullar-tt
+ttnn/api/ttnn/global_circular_buffer.hpp @jbaumanTT @abhullar-tt
+ttnn/core/prefetcher_pipe.cpp @jbaumanTT @abhullar-tt
+ttnn/api/ttnn/prefetcher_pipe.hpp @jbaumanTT @abhullar-tt
+ttnn/ttnn/_experimental/tensor_prefetcher_matmul.py @jbaumanTT @abhullar-tt
+# Bindings and tests for fabric, mesh sockets and disaggregation.
+ttnn/cpp/ttnn-nanobind/fabric.* @nsextonTT @ubcheema @aliuTT @aagarwalTT @tt-aho @SeanNijjar @yugaoTT @Riddy21 @cfjchu @p1-0tr @nnyamagoudar-TT
+ttnn/cpp/ttnn-nanobind/mesh_socket.* @nsextonTT @tenstorrent/metalium-developers-metal-distributed
+tests/ttnn/unit_tests/base_functionality/*fabric* @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
+ttnn/cpp/ttnn-nanobind/disaggregation.* @nsextonTT @SeanNijjar @ubcheema
+tests/ttnn/unit_tests/base_functionality/test_kv_chunk_table_strided_bindings.py @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
+# The socket code itself and its perf test: owned by the metal-distributed team.
+ttnn/core/distributed/*socket* @tenstorrent/metalium-developers-metal-distributed
+ttnn/api/ttnn/distributed/*socket* @tenstorrent/metalium-developers-metal-distributed
+tests/ttnn/distributed/test_socket_perf.py @tenstorrent/metalium-developers-metal-distributed
+# Bindings and tests for code other teams own.
+tests/ttnn/unit_tests/base_functionality/test_reload_host_support.py @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
+tests/ttnn/unit_tests/base_functionality/test_graph_report_device_tensors_unit.py @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
+ttnn/cpp/ttnn-nanobind/pipeline_module_nanobind.* @nsextonTT @aliuTT @nkodkaniTT
+ttnn/cpp/ttnn-nanobind/mcast_host.* @nsextonTT @tenstorrent/metalium-developers-kernel-lib @tenstorrent/metalium-developers-mmfusedreduce
+tests/ttnn/unit_tests/base_functionality/test_mcast_host_bindings.py @razorback3 @dongjin-na @tenstorrent/metalium-developers-kernel-lib @tenstorrent/metalium-developers-mmfusedreduce
+ttnn/cpp/ttnn-nanobind/profiler.* @nsextonTT @mo-tenstorrent @akerteszTT @yusufbashiTT
+# The TTNN profiler code itself, and its multi-host smoke test with that test's configs: owned by the profiler's owners.
+ttnn/cpp/tools/profiler/ @mo-tenstorrent @akerteszTT @yusufbashiTT
+ttnn/ttnn/profiler.py @mo-tenstorrent @akerteszTT @yusufbashiTT
+tests/ttnn/distributed/test_tracy_multi_host_smoke.py @mo-tenstorrent @akerteszTT @yusufbashiTT
+tests/ttnn/distributed/config/t3k_tracy_smoke_rank_bindings.yaml @mo-tenstorrent @akerteszTT @yusufbashiTT
+tests/ttnn/distributed/config/t3k_2x1x1_mesh_graph_descriptor.textproto @mo-tenstorrent @akerteszTT @yusufbashiTT
+# Outside ttnn-core's scope and rarely changed: no owner, so anyone with write access can approve.
+tests/ttnn/distributed/test_matmul_send_recv_pipeline.py
+tests/ttnn/distributed/test_distributed_layernorm_TG.py
+tests/ttnn/docs_examples/test_tensor_creation_examples.py
+ttnn/tt_lib/fused_ops/
+ttnn/tt_lib/fallback_ops/
+ttnn/ttnn/_experimental/fabric_mux.py
+ttnn/cpp/ttnn/experimental/disaggregation/
+ttnn/examples/lab_*/lab_*.cpp
+ttnn/ttnn/download_sfpi.py
+
 # TTNN Graph Report
-tests/ttnn/unit_tests/base_functionality/test_graph_report.py @tenstorrent/thirdparty-lights-on-software @tenstorrent/metalium-developers-ttnn-core
-ttnn/ttnn/graph_report.py @tenstorrent/thirdparty-lights-on-software @tenstorrent/metalium-developers-ttnn-core
+tests/ttnn/unit_tests/base_functionality/test_graph_report.py @tenstorrent/thirdparty-lights-on-software
+ttnn/ttnn/graph_report.py @tenstorrent/thirdparty-lights-on-software
 
 # models
 /**/functional_*/ @esmalTT @tenstorrent/metalium-models-maintainers
@@ -638,8 +822,8 @@ models/common/warmup/ @nostojicTT @sraizada-tt @djordje-tt @tchedaTT @tenstorren
 models/datasets/llm_dataset_utils.py @mtairum @uaydonat
 
 models/demos @tenstorrent/metalium-models-maintainers @cglagovichTT
-models/demos/audio/qwen3_asr @yasuhiroitoTT @sott0n @uaydonat
-models/demos/audio/qwen3_tts @acicovicTT
+models/demos/audio/qwen3_asr @sott0n @uaydonat
+models/demos/audio/qwen3_tts @acicovicTT @lserbedzijaTT @tenstorrent/metalium-models-maintainers
 models/demos/bge_large_en @arginugaTT @tenstorrent/cse-developer-ttnn @uaydonat
 models/demos/blackhole/qwen36 @atupe-tt @tenstorrent/cse-developer-ttnn
 models/demos/common/prefill @tenstorrent/metalium-developers-ds-prefill @philei-tt
@@ -679,8 +863,8 @@ models/demos/wormhole/sentence_bert @arginugaTT @tenstorrent/cse-developer-ttnn 
 models/experimental/ @tenstorrent/metalium-models-maintainers
 models/experimental/bevformer/ @mbezuljTT @njovanovicTT @ctr-ikasicTT @ctr-mdukicTT @ctr-mmicicTT @tenstorrent/metalium-models-maintainers
 models/experimental/exaone45_vl @changh95 @tenstorrent/metalium-models-maintainers
+models/experimental/kimi_k3_moonvit_v2/ @grechsteinerTT @sjameelTT @tenstorrent/metalium-models-maintainers
 models/experimental/llama32_1b_quasar @tenstorrent/metalium-developers-mmfusedreduce @tenstorrent/metalium-models-maintainers
-/models/experimental/nomic_embed_text_v2_moe/ @avelickovTT @kgrujcic-tt @mbezuljTT @tenstorrent/metalium-models-maintainers
 models/experimental/ops @tenstorrent/metalium-developers-ops-leads @tenstorrent/metalium-developers-mmfusedreduce @tenstorrent/metalium-models-maintainers
 models/experimental/panoptic_deeplab @mbezuljTT @ianastasijevicTT @pavlepopovic @ddjekicTT @tenstorrent/metalium-models-maintainers
 models/experimental/petr/ @tenstorrent/cse-developer-ttnn @dvartaniansTT @sdawle-TT @tenstorrent/metalium-models-maintainers
@@ -723,10 +907,10 @@ tt-train/** @tenstorrent/tt-train
 # Kernels, ops and tests: the team plus the people developing there day to day.
 tt-train/sources/ttml/metal/** @tenstorrent/tt-train @lgalasTT
 tt-train/sources/ttml/ops/** @tenstorrent/tt-train @lgalasTT
-tt-train/tests/** @tenstorrent/tt-train @lgalasTT @abustamanteTT
+tt-train/tests/** @tenstorrent/tt-train @lgalasTT
 # Last on purpose: CODEOWNERS is last-match-wins, so this must follow the directory rules
 # above for infra to keep co-ownership of every CMakeLists.txt.
-tt-train/**/CMakeLists.txt @tenstorrent/tt-train @lgalasTT @abustamanteTT @tenstorrent/metalium-developers-infra
+tt-train/**/CMakeLists.txt @tenstorrent/tt-train @lgalasTT @tenstorrent/metalium-developers-infra
 
 # .clang-tidy files - Metalium infra team owns all clang-tidy configuration files
 **/.clang-tidy @tenstorrent/metalium-developers-infra

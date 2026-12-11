@@ -181,6 +181,14 @@ ttnn::Tensor ring_indexer_score_dsa(
     // user_id * index_cache_num_layers + index_cache_layer_idx. Mutually exclusive with cache_batch_idx.
     const std::optional<ttnn::Tensor>& cache_batch_idx_tensor = std::nullopt,
     uint32_t index_cache_num_layers = 1,
-    uint32_t index_cache_layer_idx = 0);
+    uint32_t index_cache_layer_idx = 0,
+    // cluster_axis=None only: the mesh axis outermost in the K-ownership / causal rank order. 0 = row-major,
+    // 1 = column-major. Pass the SP axis when Q, K and the cache are SP-major.
+    uint32_t full_mesh_outer_axis = 0,
+    // Optional [B, 1, Sq, T/32] bf16 row-major DRAM tensor that also receives each score row's 32-key block maxima
+    // (for topk_large_indices' block_max_tensor).
+    const std::optional<ttnn::Tensor>& block_max_output = std::nullopt,
+    // block_max_output is written only for dispatches whose valid length (whole tiles) is at least this (0: always).
+    uint32_t block_max_from_length = 0);
 
 }  // namespace ttnn::experimental

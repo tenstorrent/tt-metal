@@ -5,6 +5,7 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/array.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
@@ -26,9 +27,11 @@
 #include "nb_export_enum.hpp"
 #include "nb_fwd.hpp"
 #include "ops/binary_ops.hpp"
+#include "ops/chunk_gated_delta_rule_composite.hpp"
 #include "ops/conv3d_op.hpp"
 #include "ops/distributed/comm_ops.hpp"
 #include "ops/distributed/losses.hpp"
+#include "ops/distributed/ring_attention_sdpa.hpp"
 #include "ops/dropout_op.hpp"
 #include "ops/embedding_op.hpp"
 #include "ops/layernorm_op.hpp"
@@ -61,6 +64,7 @@ void py_module_types(nb::module_& m) {
     ttml::nanobind::util::export_enum<ReduceType>(m);
 
     m.def_submodule("binary");
+    m.def_submodule("chunk_gated_delta_rule");
     m.def_submodule("conv");
     m.def_submodule("distributed");
     m.def_submodule("dropout");
@@ -73,6 +77,7 @@ void py_module_types(nb::module_& m) {
         auto py_rope = m.def_submodule("rope");
         nb::class_<ttml::ops::RopeScalingParams>(py_rope, "RopeScalingParams");
         nb::class_<ttml::ops::RotaryEmbeddingParams>(py_rope, "RotaryEmbeddingParams");
+        nb::class_<ttml::ops::RotaryEmbeddingPositions>(py_rope, "RotaryEmbeddingPositions");
     }
 
     m.def_submodule("matmul");
@@ -225,16 +230,29 @@ void py_module(nb::module_& m) {
             nb::arg("targets"),
             nb::arg("cluster_axis") = nb::none(),
             nb::arg("reduce") = ReduceType::MEAN);
+        py_distributed.def(
+            "ring_attention_sdpa",
+            [](const autograd::TensorPtr& query,
+               const autograd::TensorPtr& key,
+               const autograd::TensorPtr& value,
+               const std::optional<autograd::TensorPtr>& mask,
+               std::optional<bool> reuse_forward_kv) {
+                return ttml::ops::distributed::ring_attention_sdpa(
+                    query, key, value, mask, ttml::metal::AttentionMaskType::Causal, reuse_forward_kv);
+            },
+            nb::arg("query"),
+            nb::arg("key"),
+            nb::arg("value"),
+            nb::arg("mask") = nb::none(),
+            nb::arg("reuse_forward_kv") = nb::none(),
+            "Causal attention over (B, H, S_local, D) shards of the sequence on the CP axis, K/V going around the "
+            "ring. Without CP it is scaled_dot_product_attention(query, key, value, mask). Under CP the mask must be "
+            "None; the sharding comes from the parallelism context and reuse_forward_kv defaults to its setting.");
     }
 
     {
         auto py_dropout = static_cast<nb::module_>(m.attr("dropout"));
-        py_dropout.def(
-            "dropout",
-            &ttml::ops::dropout,
-            nb::arg("tensor"),
-            nb::arg("probability"),
-            nb::arg("use_per_device_seed") = false);
+        py_dropout.def("dropout", &ttml::ops::dropout, nb::arg("tensor"), nb::arg("probability"));
     }
 
     {
@@ -468,7 +486,24 @@ void py_module(nb::module_& m) {
 
     {
         auto py_rope = static_cast<nb::module_>(m.attr("rope"));
-        py_rope.def("rope", &ttml::ops::rope, nb::arg("input"), nb::arg("rope_params"), nb::arg("token_position") = 0);
+        py_rope.def(
+            "rope",
+            nb::overload_cast<const autograd::TensorPtr&, const ttml::ops::RotaryEmbeddingParams&, const uint32_t>(
+                &ttml::ops::rope),
+            nb::arg("input"),
+            nb::arg("rope_params"),
+            nb::arg("token_position") = 0);
+        py_rope.def(
+            "rope",
+            nb::overload_cast<
+                const autograd::TensorPtr&,
+                const ttml::ops::RotaryEmbeddingParams&,
+                const ttml::ops::RotaryEmbeddingPositions&>(&ttml::ops::rope),
+            nb::arg("input"),
+            nb::arg("rope_params"),
+            nb::arg("rope_positions"),
+            "RoPE with per-row positions. rope_positions: [B, S] UINT32 ROW_MAJOR. "
+            "Every id must be < rope_params.sequence_length; this is not checked on device.");
         py_rope.def(
             "mla_q_rope",
             &ttml::ops::mla_q_rope,
@@ -525,6 +560,13 @@ void py_module(nb::module_& m) {
             py_rotary_embedding_params.def_rw(
                 "rope_scaling_params", &ttml::ops::RotaryEmbeddingParams::rope_scaling_params);
         }
+        {
+            auto py_rope_positions =
+                static_cast<nb::class_<ttml::ops::RotaryEmbeddingPositions>>(py_rope.attr("RotaryEmbeddingPositions"));
+            py_rope_positions.def(nb::init<autograd::TensorPtr>(), nb::arg("ids"));
+            py_rope_positions.def("update", &ttml::ops::RotaryEmbeddingPositions::update, nb::arg("ids"));
+            py_rope_positions.def("get_ids", &ttml::ops::RotaryEmbeddingPositions::get_ids);
+        }
     }
 
     {
@@ -541,6 +583,53 @@ void py_module(nb::module_& m) {
             nb::arg("shape"));
     }
 
+    {
+        auto py_cgdr = static_cast<nb::module_>(m.attr("chunk_gated_delta_rule"));
+        py_cgdr.def(
+            "chunk_gated_delta_rule_fw_composite",
+            [](const ttnn::Tensor& q,
+               const ttnn::Tensor& k,
+               const ttnn::Tensor& v,
+               const ttnn::Tensor& g,
+               const ttnn::Tensor& beta,
+               uint32_t key_head_dim,
+               const std::optional<ttnn::Tensor>& initial_state,
+               uint32_t chunk_size,
+               std::optional<float> scale,
+               tt::tt_metal::DataType output_dtype,
+               bool return_intermediates) {
+                auto r = ttml::ops::chunk_gated_delta_rule_fw_composite(
+                    q,
+                    k,
+                    v,
+                    g,
+                    beta,
+                    key_head_dim,
+                    initial_state,
+                    chunk_size,
+                    scale,
+                    output_dtype,
+                    return_intermediates);
+                return std::make_tuple(r.output, r.final_state, r.h, r.v_new, r.a);
+            },
+            nb::arg("q"),
+            nb::arg("k"),
+            nb::arg("v"),
+            nb::arg("g"),
+            nb::arg("beta"),
+            nb::arg("key_head_dim"),
+            nb::arg("initial_state") = nb::none(),
+            nb::arg("chunk_size") = 64U,
+            nb::arg("scale") = nb::none(),
+            nb::arg("output_dtype") = tt::tt_metal::DataType::FLOAT32,
+            nb::arg("return_intermediates") = true,
+            "Chunked gated delta rule forward from existing ttnn ops, with the intermediates the backward needs.\n"
+            "q, k [B,1,T,HK*K] bf16 (L2-normalized along K); v [B,1,T,HV*V] bf16; g, beta [B,1,T,HV];\n"
+            "initial_state [B,HV,K,V] fp32 (optional).\n"
+            "Returns (o [B*HV,1,T,V], final_state [B,HV,K,V], h [B*HV,NC,K,V], v_new [B*HV,1,T,V],\n"
+            "A [B*HV,1,T,C]).  All fp32 except o, which is output_dtype (float32 or bfloat16).\n"
+            "With return_intermediates=False the h, v_new and A entries are None.");
+    }
     {
         auto py_rmsnorm = static_cast<nb::module_>(m.attr("rmsnorm"));
         py_rmsnorm.def("rmsnorm", &ttml::ops::rmsnorm, nb::arg("tensor"), nb::arg("gamma"), nb::arg("epsilon"));
@@ -642,8 +731,7 @@ void py_module(nb::module_& m) {
             nb::arg("w1"),
             nb::arg("w2"),
             nb::arg("w3"),
-            nb::arg("dropout_prob") = 0.0F,
-            nb::arg("use_per_device_seed") = true);
+            nb::arg("dropout_prob") = 0.0F);
     }
 
     {
@@ -667,7 +755,7 @@ void py_module(nb::module_& m) {
             nb::arg("variant") = GeluVariant::ACCURATE,
             "GELU activation. `variant` takes a ttnn.GeluVariant. Unlike ttnn, the FastLut variant is\n"
             "not supported.");
-        py_unary.def("silu", &ttml::ops::silu, nb::arg("tensor"), nb::arg("use_composite_bw") = false);
+        py_unary.def("silu", &ttml::ops::silu, nb::arg("tensor"));
         py_unary.def("exp", &ttml::ops::exp, nb::arg("tensor"));
         py_unary.def("clip", &ttml::ops::clip, nb::arg("tensor"), nb::arg("lo"), nb::arg("hi"));
         py_unary.def(
@@ -764,14 +852,24 @@ void py_module(nb::module_& m) {
             "a head-major input [B*H,1,T,V] and a head-merged gate [B,1,T,H*V], which the output takes.");
         py_metal.def(
             "rmsnorm_bw",
-            &ttml::metal::rmsnorm_bw,
+            [](const ttnn::Tensor& input,
+               const ttnn::Tensor& gamma,
+               const ttnn::Tensor& rms,
+               const ttnn::Tensor& dL_dout,
+               bool compute_dgamma,
+               const std::optional<ttnn::Tensor>& gate,
+               bool compute_da) {
+                return ttml::metal::rmsnorm_bw(
+                    input, gamma, rms, dL_dout, gate, {.input = compute_da, .gamma = compute_dgamma});
+            },
             nb::arg("input"),
             nb::arg("gamma"),
             nb::arg("rms"),
             nb::arg("dL_dout"),
             nb::arg("compute_dgamma") = true,
             nb::arg("gate") = nb::none(),
-            "Backward of rmsnorm_fw -> [dL/dinput, dL/dgamma [1,1,1,V] or None, dL/dgate or None].");
+            nb::arg("compute_da") = true,
+            "Backward of rmsnorm_fw -> [dL/dinput or None, dL/dgamma [1,1,1,V] or None, dL/dgate or None].");
     }
 }
 

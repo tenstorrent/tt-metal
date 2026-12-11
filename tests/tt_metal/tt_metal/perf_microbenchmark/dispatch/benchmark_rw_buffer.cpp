@@ -6,28 +6,29 @@
 #include <fmt/base.h>
 #include <fmt/format.h>
 #include <cstdint>
-#include <tt-metalium/bfloat16.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/distributed_host_buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/memory/buffer/distributed_host_buffer.hpp>
 #include <tt-metalium/experimental/pinned_memory.hpp>
-#include <tt-metalium/memory_pin.hpp>
-#include <tt-metalium/host_buffer.hpp>
+#include <tt-metalium/memory/utils/memory_pin.hpp>
+#include <tt-metalium/memory/buffer/host_buffer.hpp>
 #include "tt_metal/impl/dispatch/vector_aligned.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include <benchmark/benchmark.h>
 #include "context/metal_context.hpp"
-#include "mesh_coord.hpp"
+#include "tt-metalium/vocabulary/mesh_coord.hpp"
 #include <llrt/tt_cluster.hpp>
+#include "perf/perf_contract_benchmark.hpp"
 
 using namespace tt;
 using namespace tt::tt_metal;
@@ -96,7 +97,7 @@ static void BM_write(
         mesh_device.get());
 
     for ([[maybe_unused]] auto _ : state) {
-        EnqueueWriteMeshBuffer(mesh_device->mesh_command_queue(), device_buffer, host_buffer, true);
+        EnqueueWriteMeshBuffer(mesh_device->mesh_command_queue(0), device_buffer, host_buffer, true);
     }
 
     state.SetBytesProcessed(transfer_size * state.iterations());
@@ -158,7 +159,7 @@ static void BM_write_pinned_memory(benchmark::State& state, const std::shared_pt
 
     for ([[maybe_unused]] auto _ : state) {
         bool blocking = true;
-        mesh_device->mesh_command_queue().enqueue_write_shards(device_buffer, {write_transfer}, blocking);
+        mesh_device->mesh_command_queue(0).enqueue_write_shards(device_buffer, {write_transfer}, blocking);
     }
 
     state.SetBytesProcessed(transfer_size * state.iterations());
@@ -270,7 +271,7 @@ static void BM_write_sharded(benchmark::State& state, const std::shared_ptr<Mesh
                               .region(BufferRegion(0, static_cast<std::size_t>(actual_buf_size)));
 
     for ([[maybe_unused]] auto _ : state) {
-        mesh_device->mesh_command_queue().enqueue_write_shards(device_buffer, {write_transfer}, /*blocking=*/true);
+        mesh_device->mesh_command_queue(0).enqueue_write_shards(device_buffer, {write_transfer}, /*blocking=*/true);
     }
 
     state.SetBytesProcessed(actual_buf_size * state.iterations());
@@ -323,9 +324,9 @@ static void BM_write_pinned_memory_sharded(benchmark::State& state, const std::s
 
     bool used_pinned_memory = false;
     for ([[maybe_unused]] auto _ : state) {
-        mesh_device->mesh_command_queue().enqueue_write_shards(device_buffer, {write_transfer}, /*blocking=*/false);
+        mesh_device->mesh_command_queue(0).enqueue_write_shards(device_buffer, {write_transfer}, /*blocking=*/false);
         used_pinned_memory = pinned_mem->lock_may_block();
-        mesh_device->mesh_command_queue().finish();
+        mesh_device->mesh_command_queue(0).finish();
     }
 
     state.SetLabel(used_pinned_memory ? "PinnedMemory" : "NoPinnedMemory");
@@ -355,7 +356,7 @@ static void BM_read(benchmark::State& state, const std::shared_ptr<MeshDevice>& 
 
     for ([[maybe_unused]] auto _ : state) {
         // EnqueueReadMeshBuffer cannot read from a replicated buffer yet, have to use ReadShard
-        ReadShard(mesh_device->mesh_command_queue(), host_buffer, device_buffer, MeshCoordinate(0, 0), true);
+        ReadShard(mesh_device->mesh_command_queue(0), host_buffer, device_buffer, MeshCoordinate(0, 0), true);
     }
 
     state.SetBytesProcessed(transfer_size * state.iterations());
@@ -402,7 +403,7 @@ static void BM_read_pinned_memory(benchmark::State& state, const std::shared_ptr
     experimental::ShardDataTransferSetPinnedMemory(read_transfer, pinned_mem);
 
     for ([[maybe_unused]] auto _ : state) {
-        mesh_device->mesh_command_queue().enqueue_read_shards({read_transfer}, device_buffer, /*blocking=*/true);
+        mesh_device->mesh_command_queue(0).enqueue_read_shards({read_transfer}, device_buffer, /*blocking=*/true);
     }
 
     state.SetBytesProcessed(transfer_size * state.iterations());
@@ -488,6 +489,11 @@ int main(int argc, char** argv) {
         }
     }
 
+    // The devices stay open for the whole run, so AICLK read here is the clock every case runs at.
+    const auto& cluster = MetalContext::instance().get_cluster();
+    tt::perf::add_run_context("aiclk_mhz", std::to_string(cluster.get_device_aiclk(0)));
+    tt::perf::add_run_context("iommu", cluster.is_iommu_enabled() ? "on" : "off");
+    tt::perf::declare_metric("bytes_per_second", {"B/s", tt::perf::Better::Higher, tt::perf::Aggregate::Median});
     benchmark::RunSpecifiedBenchmarks();
     benchmark::Shutdown();
 
