@@ -62,7 +62,10 @@ int test_service_mode() {
     if (mode == "replay") {
         return 2;
     }
-    TT_THROW("TT_FDP_TEST_SERVICE must be data, l1 or replay, not '{}'", mode);
+    if (mode == "readonly") {
+        return 3;
+    }
+    TT_THROW("TT_FDP_TEST_SERVICE must be data, l1, replay or readonly, not '{}'", mode);
 }
 
 namespace sabi = tt::tt_fabric::host_rdma::service_abi;

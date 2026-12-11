@@ -26,7 +26,9 @@
 //
 // Modes (TEST_SERVICE_MODE): 0 DATA (payload read from its source; the production shape), 1 L1 (no per-packet read;
 // staging holds stale bytes), 2 REPLAY (the first request's header written to each router slot once, then credits
-// only: no payload moves; the host_rdma channel's own ceiling; valid for one-packet requests to one place).
+// only: no payload moves; the host_rdma channel's own ceiling; valid for one-packet requests to one place),
+// 3 READONLY (as DATA, but only each request's completion goes to the router, as a payload-free atomic increment:
+// the rate one core reads its sources at, with the loop around it).
 // Measurement switches: TEST_SERVICE_FLUSH (1 default: the library's rule; 0 never; 2 always, the library before the
 // fix), TEST_SERVICE_ROUTE_EACH_REQUEST (every request counts as a new route: a different destination per request on
 // an unchanged path), TEST_SERVICE_PMC_EV3/_EV4 (mcycle, minstret and two Blackhole event counters from packet
@@ -78,8 +80,11 @@ namespace {
 constexpr uint32_t MODE_DATA = 0;
 constexpr uint32_t MODE_L1 = 1;
 constexpr uint32_t MODE_REPLAY = 2;
+constexpr uint32_t MODE_READONLY = 3;
 constexpr uint32_t MODE = TEST_SERVICE_MODE;
-static_assert(MODE == MODE_DATA || MODE == MODE_L1 || MODE == MODE_REPLAY);
+static_assert(MODE == MODE_DATA || MODE == MODE_L1 || MODE == MODE_REPLAY || MODE == MODE_READONLY);
+constexpr bool READS = MODE == MODE_DATA || MODE == MODE_READONLY;
+
 constexpr bool ROUTE_EACH_REQUEST = TEST_SERVICE_ROUTE_EACH_REQUEST != 0;
 constexpr bool PMC = TEST_SERVICE_PMC_EV3 != 0 || TEST_SERVICE_PMC_EV4 != 0;
 constexpr uint32_t PMC_FIRST = 1000;
@@ -246,9 +251,9 @@ FORCE_INLINE StreamId unused_stream() { return StreamId{std::numeric_limits<uint
 
 // Whether the NoC has taken the last request issued on `cmd_buf` (a transaction ID poll is valid after that).
 // Blackhole's BabyRISCV can perform a later load before the stores that issued a NoC request.
-FORCE_INLINE bool noc_took_request(uint32_t cmd_buf) {
+FORCE_INLINE bool noc_took_request(uint32_t cmd_buf, uint8_t noc = noc_index) {
     asm volatile("fence" ::: "memory");
-    const bool taken = noc_cmd_buf_ready(noc_index, cmd_buf);
+    const bool taken = noc_cmd_buf_ready(noc, cmd_buf);
     asm volatile("fence" ::: "memory");
     return taken;
 }
@@ -433,9 +438,17 @@ struct SlotState {
 SlotState slot_state[abi::WINDOW];
 
 // The header of the packet at offset `off` of s's request in `slot`.
+constexpr uint32_t KIND_ATOMIC = 0x40000000u;  // READONLY: a payload-free completion increment
+
 FORCE_INLINE void form_header(SlotState& slot, const ChannelState& s, uint32_t off, uint32_t payload, bool last) {
     StepScope scope(S_HEADER);
     auto* hdr = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(slot.staging);
+    if constexpr (MODE == MODE_READONLY) {
+        if (!(last && s.req.completion_inc != 0)) {
+            slot.bytes = 0;  // not sent
+            return;
+        }
+    }
     if (slot.route_id != s.route_id) {
         auto* run = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot.staging + ROUTE_RUN_BEGIN);
         if (route_words_id == s.route_id) {
@@ -450,6 +463,18 @@ FORCE_INLINE void form_header(SlotState& slot, const ChannelState& s, uint32_t o
             }
         }
         slot.route_id = s.route_id;
+    }
+    if constexpr (MODE == MODE_READONLY) {
+        if (slot.kind != KIND_ATOMIC || slot.fused_req != s.req_seq) {
+            hdr->to_noc_unicast_atomic_inc(tt::tt_fabric::NocUnicastAtomicIncCommandHeader{
+                get_noc_addr(s.req.completion.x, s.req.completion.y, s.req.completion.addr),
+                s.req.completion_inc,
+                /*flush=*/false});
+            slot.kind = KIND_ATOMIC;
+            slot.fused_req = s.req_seq;
+        }
+        slot.bytes = HEADER_BYTES;
+        return;
     }
     const bool fused = last && s.req.completion_inc != 0;
     // Both command layouts start with the write's NoC address.
@@ -510,7 +535,7 @@ bool fill_group_from_next_channel(uint32_t g) {
         if (!s.packetizing && !load_next_request(c, s)) {
             continue;
         }
-        if constexpr (MODE == MODE_DATA) {
+        if constexpr (READS) {
             noc_async_read_set_trid(read_trid_of_group(g));
         }
         SlotState* slot = &slot_state[g * GROUP_SLOTS];
@@ -528,7 +553,7 @@ bool fill_group_from_next_channel(uint32_t g) {
                 const uint32_t payload = remaining < s.max_payload ? remaining : s.max_payload;
                 last = payload == remaining;
                 form_header(*slot, s, off, payload, last);
-                if constexpr (MODE == MODE_DATA) {
+                if constexpr (READS) {
                     StepScope read_scope(S_READ);
                     noc_async_read_one_packet(s.src_noc_base + off, slot->staging + HEADER_BYTES, payload);
                 }
@@ -555,7 +580,7 @@ bool fill_group_from_next_channel(uint32_t g) {
 }
 
 FORCE_INLINE bool group_reads_landed(uint32_t g) {
-    if constexpr (MODE != MODE_DATA) {
+    if constexpr (!READS) {
         return true;
     }
     if (newest_read_group == g && !noc_took_request(read_cmd_buf)) {
@@ -569,8 +594,14 @@ void send_group_packets(uint32_t g) {
     Group& grp = groups[g];
     ChannelState& s = state(grp.channel);
     use_stateful_cmd_bufs(grp.channel);
+    uint32_t writes = 0;
     for (uint32_t i = 0; i < grp.count; i++) {
         const SlotState& slot = slot_state[g * GROUP_SLOTS + i];
+        if constexpr (MODE == MODE_READONLY) {
+            if (slot.bytes == 0) {
+                continue;  // read only: not sent
+            }
+        }
         {
             StepScope slot_scope(S_SLOT);
             while (!take_router_slot(s)) {
@@ -579,10 +610,13 @@ void send_group_packets(uint32_t g) {
         StepScope write_scope(S_WRITE);
         s.conn.send_current_slot_stateful_non_blocking_from_address_with_trid(
             slot.staging, slot.bytes, write_trid_of_group(g), noc_index);
+        writes++;
     }
     grp.state = GROUP_WRITING;
-    newest_write_group = g;
-    newest_write_cmd_buf = s.conn.get_stateful_send_data_noc_cmd_buf();
+    if (writes != 0) {
+        newest_write_group = g;
+        newest_write_cmd_buf = s.conn.get_stateful_send_data_noc_cmd_buf();
+    }
 }
 
 FORCE_INLINE bool group_writes_done(uint32_t g) {
