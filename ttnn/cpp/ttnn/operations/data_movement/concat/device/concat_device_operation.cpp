@@ -254,6 +254,17 @@ void ConcatDeviceOperation::validate_on_program_cache_miss(
             "Move the inputs and output to L1 sharding, or unshard them first.",
             args.groups);
     }
+    // Only the two-input height-sharded factories implement groups; the others ignore it and return a plain concat.
+    if (args.groups > 1) {
+        const auto factory = select_program_factory(args, tensor_args);
+        TT_FATAL(
+            std::holds_alternative<ConcatS2SRMProgramFactory>(factory) ||
+                std::holds_alternative<ConcatS2STiledProgramFactory>(factory),
+            "Groups > 1 is only supported for a width concat of two height-sharded L1 tensors, with a height-sharded "
+            "L1 or interleaved output (groups={} and {} inputs were provided)",
+            args.groups,
+            input_tensors.size());
+    }
 }
 
 tt::tt_metal::TensorSpec ConcatDeviceOperation::compute_output_specs(
