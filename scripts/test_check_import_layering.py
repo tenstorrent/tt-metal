@@ -612,6 +612,41 @@ def test_builtin_dunder_import_stays_a_loader():
     )
 
 
+def test_qualified_builtins_import_is_rejected():
+    assert (
+        statements(
+            """
+        import builtins
+        builtins.__import__("tests")
+        """,
+            _TTNN,
+        )
+        == ["builtins.__import__('tests')"]
+    )
+    assert (
+        statements(
+            """
+        import builtins as blt
+        load = blt.__import__
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        import builtins
+        real_import = builtins.__import__
+        real_import(name)
+        """,
+            _TTNN,
+        )
+        == []
+    )
+
+
 def test_match_cases_keep_a_loader_from_any_arm():
     assert (
         statements(
@@ -653,6 +688,45 @@ def test_match_cases_keep_a_loader_from_any_arm():
             case _:
                 load = fallback
         load("tests")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+
+
+def test_match_capture_replaces_a_loader_before_the_arm():
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        match {"callback": str}:
+            case {"callback": load}:
+                load("tests")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        match load:
+            case callback:
+                callback("tests")
+        """,
+            _TTNN,
+        )
+        == ["callback('tests')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        match value:
+            case {"callback": load} if ready:
+                load("tests")
         """,
             _TTNN,
         )
@@ -1045,6 +1119,128 @@ def test_while_keeps_a_loader_when_the_body_may_not_run():
     )
 
 
+def test_short_circuit_keeps_a_loader_a_walrus_would_replace():
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        if enabled and (load := fallback):
+            pass
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        if enabled and (load := fallback):
+            load("models")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        if enabled or (load := fallback):
+            pass
+        load("tests")
+        """,
+            _TTNN,
+        )
+        == ["load('tests')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        result = enabled and (load := fallback)
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+
+
+def test_next_iteration_sees_a_loader_bound_in_the_loop():
+    assert (
+        statements(
+            """
+        load = other
+        while cond:
+            load("models")
+            from importlib import import_module as load
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        load = other
+        while load("tests"):
+            from importlib import import_module as load
+        """,
+            _TTNN,
+        )
+        == ["load('tests')"]
+    )
+    assert (
+        statements(
+            """
+        load = other
+        for item in items:
+            from importlib import import_module as load
+            if skip:
+                continue
+            load = fallback
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        for item in items:
+            if skip:
+                continue
+            load = fallback
+        else:
+            load = other
+        load("models")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+    assert (
+        statements(
+            """
+        load = other
+        for item in items:
+            try:
+                continue
+            finally:
+                from importlib import import_module as load
+            load = fallback
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+
+
 def test_try_success_keeps_a_loader_the_handler_replaces():
     assert (
         statements(
@@ -1100,6 +1296,23 @@ def test_try_success_keeps_a_loader_the_handler_replaces():
             _TTNN,
         )
         == []
+    )
+
+
+def test_handler_sees_a_loader_bound_before_a_nested_raise():
+    assert (
+        statements(
+            """
+        try:
+            if cond:
+                from importlib import import_module as load
+                raise Error()
+        except Exception:
+            load("tests")
+        """,
+            _TTNN,
+        )
+        == ["load('tests')"]
     )
 
 
@@ -1388,6 +1601,41 @@ def test_notebook_modulo_continuation_stays_python():
     assert [statement for _lineno, _package, statement in hits] == ["import models"]
 
 
+def test_magic_assignment_preserves_the_target_and_scans_python():
+    text = _notebook(
+        [
+            {"cell_type": "code", "source": "directory = %pwd\nimport models\n"},
+            {
+                "cell_type": "code",
+                "source": "from importlib import import_module as load\nload = %time fallback\nload('tests')\n",
+            },
+            {"cell_type": "code", "source": "alias = %time __import__\nalias('models')\n"},
+            {"cell_type": "code", "source": "saved = %time importlib.import_module\nsaved('tests.foo')\n"},
+            {"cell_type": "code", "source": "timing = %timeit -n 1 __import__('models')\n"},
+        ]
+    )
+    hits, errors = chk._notebook_hits("ttnn/example.ipynb", text, _TTNN)
+    assert errors == []
+    assert [statement for _lineno, _package, statement in hits] == [
+        "import models",
+        "alias('models')",
+        "saved('tests.foo')",
+        "__import__('models')",
+    ]
+
+
+def test_notebook_commands_stay_outside_strings_and_continuations():
+    text = _notebook(
+        [
+            {"cell_type": "code", "source": 'text = """\n!command"""\n%matplotlib inline\nimport models\n'},
+            {"cell_type": "code", "source": "value = 100 \\\n%divisor\n%matplotlib inline\nimport tests\n"},
+        ]
+    )
+    hits, errors = chk._notebook_hits("ttnn/example.ipynb", text, _TTNN)
+    assert errors == []
+    assert [statement for _lineno, _package, statement in hits] == ["import models", "import tests"]
+
+
 def test_notebook_shell_escape_is_not_an_import():
     text = _notebook(
         [
@@ -1467,6 +1715,22 @@ def test_tracer_tutorial_notebook_has_no_layering_violation():
     grouped, errors = chk.scan([str(path)])
     assert errors == []
     assert chk.messages_over_pin(grouped, chk.PINS) == []
+
+
+def test_source_encoding_cookie_and_bom_are_accepted(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    (repo / "ttnn").mkdir(parents=True)
+    encoded = repo / "ttnn" / "encoded.py"
+    encoded.write_bytes(b"# coding: latin-1\nimport models  # \xff\n")
+    bom = repo / "ttnn" / "bom.py"
+    bom.write_bytes(b"\xef\xbb\xbfimport tests\n")
+    monkeypatch.setattr(chk, "_REPO_ROOT", repo)
+    monkeypatch.setattr(chk, "_symlinks_for_targets", lambda targets: [])
+
+    grouped, errors = chk.scan([str(encoded), str(bom)])
+    assert errors == []
+    found = [statement for hits in grouped.values() for _lineno, statement in hits]
+    assert found == ["import models", "import tests"]
 
 
 def test_hook_scans_changed_files_and_symlinks():
