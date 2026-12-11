@@ -88,7 +88,10 @@ HYB_LLK_SHIM inline void hyb_llk_pop_tiles(
 #include "cpack_common.h"
 
 namespace ckernel::packer {
-HYB_LLK_SHIM inline void hyb_program_packer_destination(std::uint32_t addr) { program_packer_destination(addr); }
+template <bool keep_output_addr = true>
+HYB_LLK_SHIM inline void hyb_program_packer_destination(std::uint32_t addr) {
+    program_packer_destination<keep_output_addr>(addr);
+}
 
 template <DstSync Dst>
 HYB_LLK_SHIM inline void hyb_select_packer_dest_registers() {
