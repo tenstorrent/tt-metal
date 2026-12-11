@@ -663,6 +663,34 @@
   budget_type: demo
   sp_config: sc1
 
+- name: "(Kimi-K3.1) media on a 4x4 stage: bit-exact eager splice, traced vs torch, traced production shape, video refs over H2D"
+  # The 4x4 tests open a torus fabric and skip on a CI Galaxy without this profile, so each run must pass a test.
+  fabric_profile: torus_xy
+  cmd: |
+    timeout -k 1m 5m mpirun --bind-to none --pernode --tag-output bash -lc '
+      set -eo pipefail
+      export OMP_NUM_THREADS=$(nproc)
+      T=models/demos/deepseek_v3_d_p/tests
+      passed() {  # passed <command...>: the command passes at least one test
+        "$@" 2>&1 | tee /tmp/k31_media_4x4.out
+        grep -qE "[0-9]+ passed" /tmp/k31_media_4x4.out || { echo "::error::no test passed (skipped?): $*"; exit 1; }
+      }
+      passed $T/run_4x4_stage_tests.sh --half top -- $T/kimi_k3/test_media_splice_4x4.py $T/kimi_k3/test_media_splice_traced.py -k "4x4" -vvv --tb=short
+      passed $T/run_4x4_stage_tests.sh --half top -- $T/kimi_k3/test_media_refs_h2d.py -vvv --tb=short
+    '
+  test_type: k31_media_splice_4x4
+  test_tags: [kimi_k3, kimi_k3_1, media, k31_media_splice_4x4]
+  test_group: module
+  skus:
+    bh_sc1:
+      timeout: 5
+      tier: 2
+      release_ready: false
+  owner_id: U0C6T5R03FD # Bogdan Burlacu
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
 - name: "(Kimi-K3-2.8T) DSpark drafter accuracy 5k + 55k vs GPU trace, and K3 taps L25"
   # The DFlash drafter tests of the Kimi-K2.7 components suite, on RadixArk's Kimi-K3-DSpark checkpoint,
   # plus the golden check that feeds the drafter the GPU taps, and the K3 side of those taps.

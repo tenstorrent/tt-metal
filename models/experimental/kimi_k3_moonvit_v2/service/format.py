@@ -35,15 +35,22 @@ class Header:
         return cls(KINDS[kind])
 
 
+def stored_row_layout(hidden: int) -> tuple[int, int]:
+    """Bytes in the repeatable kind header and in one embedding row."""
+    return _HEADER.size, hidden * _BF16_BYTES
+
+
 def stored_nbytes(n_tokens: int, hidden: int) -> int:
-    return _HEADER.size + n_tokens * hidden * _BF16_BYTES
+    header, row = stored_row_layout(hidden)
+    return header + n_tokens * row
 
 
 def embeddings(buf: memoryview, hidden: int) -> np.ndarray:
     """[n_tokens, hidden] view of the rows after the header as bf16 bit patterns (uint16). Row i is the i-th media
     token's: an image's, or a video's, its chunks one after another. `buf` must be a byte memoryview (format "B"):
     `len` counts elements."""
-    rows = buf[_HEADER.size :]
-    if not len(rows) or len(rows) % (hidden * _BF16_BYTES):
+    header, row = stored_row_layout(hidden)
+    rows = buf[header:]
+    if not len(rows) or len(rows) % row:
         raise ValueError(f"stored value of {len(buf)} B is not a header and whole bf16 rows of width {hidden}")
     return np.frombuffer(rows, dtype=np.uint16).reshape(-1, hidden)

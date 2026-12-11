@@ -850,6 +850,7 @@
     # models/demos/deepseek_v3_d_p/tt/runners/adapters/kimi_k3_1.py
     # models/demos/deepseek_v3_d_p/tt/runners/manifests/kimi_k3_1_packed.json
     # models/demos/deepseek_v3_d_p/tt/runners/manifests/kimi_k3_1_media.json
+    # models/demos/deepseek_v3_d_p/tt/runners/manifests/kimi_k3_1_video.json
     # models/demos/deepseek_v3_d_p/reference/kimi_k3_config.py
     # models/demos/deepseek_v3_d_p/tests/kimi_k3/media_helpers.py
     # models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice_4x4.py

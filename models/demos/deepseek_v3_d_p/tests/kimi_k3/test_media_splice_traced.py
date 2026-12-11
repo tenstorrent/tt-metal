@@ -89,6 +89,15 @@ def _refs(chunks, images):
     return refs
 
 
+def _video_blocks(slot: int, length: int, chunk: int) -> list:
+    """A video's blocks as images: text tokens, then a block's pads, repeated over ``length`` positions. At 2560
+    positions a chunk they are MoonViT's smallest (7 timestamp tokens, 39 pads): 222 blocks over four chunks, 225
+    refs. Smaller chunks scale the block down (5 positions a block at 32 or 128 a chunk)."""
+    period = max(5, 46 * chunk // 2560)
+    text = max(2, 7 * period // 46)
+    return [(slot, lo + text, period - text, 100 + i) for i, lo in enumerate(range(0, length - period + 1, period))]
+
+
 def _forwards(chunk: int, chunk_local: int) -> list:
     """(chunks, images) per forward, at ``chunk`` positions per chunk (sp * chunk_local)."""
     C, l = chunk, chunk_local
@@ -109,6 +118,8 @@ def _forwards(chunk: int, chunk_local: int) -> list:
         ([P(3, k * C, (k + 1) * C) for k in range(N_CHUNKS)], [(3, 0, N_CHUNKS * C, 7)]),
         # Text again after full coverage.
         ([P(3, N_CHUNKS * C, (N_CHUNKS + 1) * C)], []),
+        # A video of the smallest blocks over a whole forward: many short runs, each after its timestamp's text.
+        ([P(4, k * C, (k + 1) * C) for k in range(N_CHUNKS)], _video_blocks(4, N_CHUNKS * C, C)),
     ]
 
 
@@ -277,6 +288,7 @@ def test_traced_splice_4x4_production_shape(mesh_device):
         ([P(1, k * C, (k + 1) * C) for k in range(N_CHUNKS)], [(1, 0, N_CHUNKS * C, 3)]),
         ([P(2, 0, C), P(3, 0, C)], []),
         ([P(0, 4 * C, 5 * C), P(1, 4 * C, 4 * C + 1024)], [(0, 4 * C + 64, 512, 4), (1, 4 * C + 32, 256, 5)]),
+        ([P(4, k * C, (k + 1) * C) for k in range(N_CHUNKS)], _video_blocks(4, N_CHUNKS * C, C)),
     ]
     g = torch.Generator().manual_seed(2)
     timings = []

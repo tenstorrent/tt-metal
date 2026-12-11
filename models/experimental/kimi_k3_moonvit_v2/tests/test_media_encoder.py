@@ -44,9 +44,10 @@ SHARD = "model-00001-of-00001.safetensors"
 IMAGES = [(56, 84), (130, 50), (56, 84)]
 # Videos, (frames, height, width) in pixels at 8 fps, so every frame is sampled, after the image VIDEO_IMAGE: 7 frames
 # on that image's 12 x 14 grid, so only the frame count changes (chunks of 4 and 3), then 6 on a grid of their own (4
-# and 2). Both are over the smallest frames a video may have (`MIN_CHUNK_TOKENS`).
+# and 2), then a third video with three independent blocks (4, 4 and 1). All are over the smallest frames a video may
+# have (`MIN_CHUNK_TOKENS`).
 VIDEO_IMAGE = (168, 196)
-VIDEOS = [(7, 168, 196), (6, 196, 224)]
+VIDEOS = [(7, 168, 196), (6, 196, 224), (9, 196, 224)]
 VIDEO_FPS = 8.0
 # Relative RMSE of a video chunk against the fp32 reference, or the bf16 reference's own if that is larger. On a few
 # small chunks of noise frames the fp32 reference is so sensitive that the bf16 reference is 27-40% off it (the device
@@ -158,15 +159,19 @@ def test_encode_video(mesh_device, sp_axis, num_links, weights, reference, tmp_p
         for seed, (num_frames, height, width) in enumerate(VIDEOS):
             frames = np.stack([random_array(height, width, seed=seed * 10 + f) for f in range(num_frames)])
             item = media.prepare("video", frames, fps=VIDEO_FPS)
-            _, _, rows = encode(media, item)
-            assert rows.shape == (item.n_tokens, media.hidden)
+            _, value, _ = encode(media, item)
+            header, row = media.stored_row_layout(item)
+            assert len(value) == header + item.n_tokens * row
             n = item.chunk_tokens
             for i, chunk in enumerate(item.chunks):
+                block = memoryview(value[:header] + value[header + i * n * row : header + (i + 1) * n * row])
+                assert media_format.Header.read(block).kind == "video"
+                rows = torch.from_numpy(media_format.embeddings(block, media.hidden).copy()).view(torch.bfloat16)
                 label = f"video {seed} chunk {i} ({chunk.shape[0]}x{height}x{width})"
                 frame_counts.append(chunk.shape[0])
-                assert_same_as_untraced(untraced_gather(media, chunk, n), rows[i * n : (i + 1) * n], label)
-                check_chunk_rows(media, reference, golden_model, chunk, rows[i * n : (i + 1) * n], label)
-        assert sorted(set(frame_counts)) == [2, 3, 4]
+                assert_same_as_untraced(untraced_gather(media, chunk, n), rows, label)
+                check_chunk_rows(media, reference, golden_model, chunk, rows, label)
+        assert sorted(set(frame_counts)) == [1, 2, 3, 4]
         _, after, _ = encode(media, image)
         assert after == before, "an image after videos gave a different value"
     finally:

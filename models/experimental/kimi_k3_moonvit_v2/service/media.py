@@ -248,11 +248,11 @@ class KimiK3Media:
         self.config = MoonViTConfig.from_hf_config(hf_config)
         self.hidden = self.config.text_hidden_size
         # <|media_pad|>: the frontend renders the chat with one <|media_pad|> per image or video as its media prompts,
-        # so each item arrives as this one token. expansion replaces it with the item's whole prompt. Only "image" is
-        # listed: a service takes the kinds it serves from this map, and a video's chunks can only be stored once the
-        # module also tells it their row layout.
+        # so each item arrives as this one token. expansion replaces it with the item's whole prompt. A service takes
+        # the kinds it serves from this map; "video" is listed because `stored_row_layout` tells it how to store a
+        # video's chunks.
         pad = hf_config["media_placeholder_token_id"]
-        self.placeholder_token_ids = {"image": pad}
+        self.placeholder_token_ids = dict.fromkeys(KINDS, pad)
         # Loaded here, not in load: the service also calls expansion in processes that never load the encoder.
         source = tokenizer_source(weights_path)
         self.tokenizer = load_tokenizer(source)
@@ -343,7 +343,7 @@ class KimiK3Media:
         return [*((t, 1) for t in ids[:at]), (pad, item.n_tokens), *((t, 1) for t in ids[at + 1 :])]
 
     def _video_expansion(self, timestamps, chunk_tokens: int, width: int, height: int) -> list[tuple[int, int]]:
-        pad = self.placeholder_token_ids["image"]
+        pad = self.placeholder_token_ids["video"]
 
         def tokens(text: str) -> list[tuple[int, int]]:
             ids = self.tokenizer.encode(text)
@@ -358,6 +358,14 @@ class KimiK3Media:
 
     def stored_nbytes(self, item: K3Item) -> int:
         return media_format.stored_nbytes(item.n_tokens, self.hidden)
+
+    def stored_row_layout(self, item: K3Item) -> tuple[int, int]:
+        """(header bytes, bytes per row) of encode's slot, available before load for images and videos.
+
+        For each contiguous pad run in expansion order the service can store the same kind header followed by
+        just that run's rows. Timestamps have no rows. Each resulting value is a whole block for one prefill ref.
+        """
+        return media_format.stored_row_layout(self.hidden)
 
     def load(self, mesh_device, weights_path: str, kind: str, options: dict) -> None:
         """Put the vision weights on `mesh_device`, run the model once for every frame count and capture its traces: the

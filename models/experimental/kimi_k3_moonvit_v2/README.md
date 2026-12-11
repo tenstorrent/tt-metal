@@ -56,6 +56,11 @@ from the checkpoint's `tiktoken.model` and `tokenizer_config.json` (`tiktoken`; 
 | `service/format.py` | The stored value: a 16-byte `Header` with the media kind, then `n_tokens` x 7168 bf16 rows |
 | `tests/` | Shared helpers (`common.py`, `conftest.py`), CPU tests, one device test file per part, the full-size tests, and `goldens.py` (their saved reference outputs) |
 
+`KimiK3Media.stored_row_layout(item)` returns `(header_bytes, row_bytes)` before `load`:
+`(16, 2 * hidden)` for either kind. An image is stored unchanged. For a video, the service can
+copy the same 16-byte video header and the next pad run's rows into each block's store value,
+in expansion order. Each prefill ref names a complete block; timestamps carry no rows.
+
 ## Torch and ttnn
 
 Each TT module's children use the reference's names, so it loads the reference's `state_dict()`
