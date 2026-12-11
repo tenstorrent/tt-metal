@@ -13,6 +13,7 @@ import pytest
 import ttnn
 from models.experimental.ops.quasar.gpt_oss.tt import prefetch
 from models.experimental.ops.quasar.gpt_oss.tt.experts import decode as experts_decode
+from models.experimental.ops.quasar.gpt_oss.utils import quasar_dtype
 
 _MIB = 1 << 20
 _SATURN_L1_BYTES = 3 * _MIB  # 3,145,728 B per Saturn compute node
@@ -249,3 +250,91 @@ def test_saturn_mxfp4_ring_fits_3mib_l1(monkeypatch):
     assert tp1_ring < prefetch._RING_BUDGET
     assert tp8_ring < prefetch._RING_BUDGET
     assert _SATURN_L1_BYTES - tp1_ring > 2.5 * _MIB
+
+
+# ---------------------------------------------------------------------------
+# Opt-in Quasar MX dtype resolution & native NdShardSpec cache contracts
+# ---------------------------------------------------------------------------
+
+
+def test_quasar_dtype_resolution_defaults_and_opt_in(monkeypatch, expect_error):
+    for var in ("QSR_BFP8_DTYPE", "QSR_BFP4_DTYPE", "QSR_NATIVE_MXFP4", "BF8_AS_MXFP8P", "BF8_AS_MXFP8R"):
+        monkeypatch.delenv(var, raising=False)
+
+    # Default: preserve existing Quasar BF16 behavior and cache directory suffix.
+    assert quasar_dtype.resolve_quasar_dtype(ttnn.bfloat8_b) == ttnn.bfloat16
+    assert quasar_dtype.resolve_quasar_dtype(ttnn.bfloat4_b) == ttnn.bfloat16
+    assert quasar_dtype.quasar_cache_suffix() == "_quasar_bf16"
+
+    # Opt-in native MXFP4 experts (bfloat4_b -> mxfp4) while keeping bfloat8_b -> bf16.
+    if hasattr(ttnn, "mxfp4"):
+        monkeypatch.setenv("QSR_NATIVE_MXFP4", "1")
+        assert quasar_dtype.resolve_quasar_dtype(ttnn.bfloat4_b) == ttnn.mxfp4
+        assert quasar_dtype.resolve_quasar_dtype(ttnn.bfloat8_b) == ttnn.bfloat16
+        assert quasar_dtype.quasar_cache_suffix() == "_quasar_bfp8_bf16_bfp4_mxfp4"
+        assert quasar_dtype.is_mx_dtype(ttnn.mxfp4)
+
+    # Opt-in MXFP8P (e4m3) + MXFP4 combined.
+    if hasattr(ttnn, "mxfp8_e4m3") and hasattr(ttnn, "mxfp4"):
+        monkeypatch.setenv("BF8_AS_MXFP8P", "1")
+        assert quasar_dtype.resolve_quasar_dtype(ttnn.bfloat8_b) == ttnn.mxfp8_e4m3
+        assert quasar_dtype.quasar_cache_suffix() == "_quasar_bfp8_mxfp8p_bfp4_mxfp4"
+
+    # Explicit QSR_BFP8_DTYPE overrides shorthand flags; invalid values raise ValueError.
+    if hasattr(ttnn, "mxfp8_e5m2"):
+        monkeypatch.setenv("QSR_BFP8_DTYPE", "mxfp8r")
+        assert quasar_dtype.resolve_quasar_dtype(ttnn.bfloat8_b) == ttnn.mxfp8_e5m2
+        assert quasar_dtype.quasar_cache_suffix() == "_quasar_bfp8_mxfp8r_bfp4_mxfp4"
+
+    monkeypatch.setenv("QSR_BFP4_DTYPE", "not_a_dtype")
+    with expect_error(ValueError, "not recognized"):
+        quasar_dtype.resolve_quasar_block_float_dtypes()
+
+
+def test_prefetch_cache_dir_suffix_and_native_load_memory_config(monkeypatch):
+    dev_1x1 = _fake_device(4, 2, dram_x=8)
+    dev_multi = SimpleNamespace(
+        compute_with_storage_grid_size=lambda: SimpleNamespace(x=4, y=2),
+        dram_grid_size=lambda: SimpleNamespace(x=8, y=1),
+        get_num_devices=lambda: 8,
+    )
+    monkeypatch.delenv("PREFETCH_WITH_SPARSE_MATMUL", raising=False)
+    monkeypatch.delenv("PREFETCH_WITH_EXPERIMENTAL_MATMUL", raising=False)
+    monkeypatch.delenv("GPT_OSS_PREFETCH_NODES", raising=False)
+    monkeypatch.delenv("GPT_OSS_PREFETCH_DRAM_BANKS", raising=False)
+
+    assert prefetch.cache_dir_suffix(dev_1x1) == ""
+    assert (
+        prefetch.weight_memory_config_for_load(dev_1x1, (1, 128, 2880, 384), ttnn.bfloat4_b, grouped=True)
+        == ttnn.DRAM_MEMORY_CONFIG
+    )
+
+    # Enable sparse + experimental prefetch on Saturn 3-node (uses 3 of 8 DRAM banks).
+    monkeypatch.setenv("PREFETCH_WITH_SPARSE_MATMUL", "1")
+    monkeypatch.setenv("PREFETCH_WITH_EXPERIMENTAL_MATMUL", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "3")
+    assert prefetch.cache_dir_suffix(dev_1x1) == "_prefetch_sd_n3_b3"
+    assert prefetch.cache_dir_suffix(dev_multi) == ""
+
+    # Widths divisible by 3*32=96 receive an NdShardSpec MemoryConfig; non-divisible widths stay on DRAM.
+    captured = {}
+
+    def _fake_weight_mem_cfg(device, shape, *, grouped, nodes=None):
+        captured["last"] = (shape, grouped, nodes)
+        return SimpleNamespace(nd_shard_spec=("nd", shape, grouped, nodes))
+
+    monkeypatch.setattr(prefetch, "_weight_memory_config", _fake_weight_mem_cfg)
+
+    mem_exp = prefetch.weight_memory_config_for_load(dev_1x1, (1, 128, 2880, 384), ttnn.bfloat4_b, grouped=True)
+    assert mem_exp.nd_shard_spec == ("nd", (1, 128, 2880, 384), True, 3)
+
+    # wqkv N=5120 is not divisible by 96 -> stays on DRAM_MEMORY_CONFIG.
+    assert (
+        prefetch.weight_memory_config_for_load(dev_1x1, (1, 1, 2880, 5120), ttnn.bfloat8_b, grouped=False)
+        == ttnn.DRAM_MEMORY_CONFIG
+    )
+    # Multi-device meshes always stay on DRAM_MEMORY_CONFIG.
+    assert (
+        prefetch.weight_memory_config_for_load(dev_multi, (1, 128, 2880, 384), ttnn.bfloat4_b, grouped=True)
+        == ttnn.DRAM_MEMORY_CONFIG
+    )

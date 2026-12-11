@@ -9,6 +9,7 @@ import torch
 
 import ttnn
 from models.experimental.ops.quasar.gpt_oss.config import MeshConfig, Mode
+from models.experimental.ops.quasar.gpt_oss.tt import prefetch
 from models.experimental.ops.quasar.gpt_oss.utils.general_utils import get_cache_file_name
 
 from .config import ExpertConfig
@@ -75,6 +76,19 @@ def load_expert_weights(
     col_mesh_mapper = mesh_config.column_parallel(mesh_device)
     row_mesh_mapper = mesh_config.row_parallel(mesh_device)
 
+    gate_up_mem_cfg = prefetch.weight_memory_config_for_load(
+        mesh_device,
+        (1, config.num_experts, config.hidden_size, intermediate_size_per_device),
+        weight_dtype,
+        grouped=True,
+    )
+    down_mem_cfg = prefetch.weight_memory_config_for_load(
+        mesh_device,
+        (1, config.num_experts, intermediate_size_per_device, config.hidden_size),
+        weight_dtype,
+        grouped=True,
+    )
+
     # Load gate projection
     gate_proj_tt = ttnn.as_tensor(
         gate_proj,
@@ -83,7 +97,7 @@ def load_expert_weights(
         dtype=weight_dtype,
         mesh_mapper=col_mesh_mapper,
         cache_file_name=get_cache_file_name(tensor_cache_path, "gate_proj"),
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        memory_config=gate_up_mem_cfg,
     )
 
     # Load up projection
@@ -94,7 +108,7 @@ def load_expert_weights(
         dtype=weight_dtype,
         mesh_mapper=col_mesh_mapper,
         cache_file_name=get_cache_file_name(tensor_cache_path, "up_proj"),
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        memory_config=gate_up_mem_cfg,
     )
     bias_dtype = ttnn.bfloat16
     # Load gate bias
@@ -139,7 +153,7 @@ def load_expert_weights(
         dtype=weight_dtype,
         mesh_mapper=row_mesh_mapper,
         cache_file_name=get_cache_file_name(tensor_cache_path, "down_proj"),
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        memory_config=down_mem_cfg,
     )
 
     down_proj_bias_tt = ttnn.as_tensor(
