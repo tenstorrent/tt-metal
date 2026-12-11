@@ -171,7 +171,8 @@ private:
     tt::tt_metal::distributed::MeshShape m_mesh_shape = tt::tt_metal::distributed::MeshShape(1, 1);
     std::unique_ptr<core::MeshDevice> m_device;
 
-    std::shared_ptr<tt::tt_metal::distributed::multihost::DistributedContext> m_distributed_context;
+    // Whether initialize_distributed_context ran: the context itself is DistributedContext's current world.
+    bool m_initialized_distributed_context = false;
     std::unique_ptr<core::TTProfiler> m_profiler;
 
     std::unique_ptr<core::distributed::CCLResources> m_ccl_resources;

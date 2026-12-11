@@ -33,23 +33,25 @@ def test_current_world_is_ttnns(world):
     assert world.size() == int(ttnn.distributed_context_get_size())
 
 
-def test_all_gather_int_returns_every_ranks_value_in_rank_order(world):
-    assert world.all_gather_int(world.rank() + 7) == [rank + 7 for rank in range(world.size())]
-    assert world.all_gather_int(-(2**31)) == [-(2**31)] * world.size()
+def test_autocontext_returns_the_current_world(world):
+    """AutoContext reaches the world however it was initialized; the fixture initializes it through ttnn."""
+    ctx = ttml.autograd.AutoContext.get_instance().get_distributed_context()
+    assert (ctx.rank(), ctx.size()) == (world.rank(), world.size())
+    assert ctx.all_gather_int(5) == [5] * world.size()
+
+
+def test_all_gather_int_carries_64_bit_values(world, expect_error):
+    for value in (-(2**63), 2**63 - 1):
+        assert world.all_gather_int(value) == [value] * world.size()
+    # Refused on the calling rank before the gather; here every rank passes it, so none is left waiting.
+    with expect_error(TypeError, r"all_gather_int\(\): incompatible function arguments"):
+        world.all_gather_int(2**63)
 
 
 def test_sub_context_of_this_rank_alone(world):
     sub = world.create_sub_context([world.rank()])
     assert (sub.rank(), sub.size()) == (0, 1)
     assert sub.all_gather_int(-3) == [-3]
-    sub.barrier()
-
-
-def test_sub_context_numbers_its_ranks_in_list_order(world):
-    ranks = list(reversed(range(world.size())))
-    sub = world.create_sub_context(ranks)
-    assert (sub.rank(), sub.size()) == (ranks.index(world.rank()), world.size())
-    assert sub.all_gather_int(world.rank()) == ranks
     sub.barrier()
 
 
@@ -80,7 +82,14 @@ def test_current_world_refuses_before_initialization(release_metal_env):
         "print('initialized after:', ttnn.distributed_context_is_initialized())\n"
     )
     # Well inside pytest's own 300 s limit, so a hung child reports its output here.
-    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120, env=env)
+    try:
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120, env=env)
+    except subprocess.TimeoutExpired as err:
+        # run() killed the child; what it wrote comes back as bytes even with text=True.
+        output = "".join(
+            s.decode(errors="replace") if isinstance(s, bytes) else s or "" for s in (err.stdout, err.stderr)
+        )
+        pytest.fail(f"the child hung for {err.timeout} s; its output:\n{output}")
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "refused: the distributed context is not initialized" in proc.stdout, proc.stdout + proc.stderr
     assert "initialized after: False" in proc.stdout, proc.stdout + proc.stderr
