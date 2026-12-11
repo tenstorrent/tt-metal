@@ -151,8 +151,7 @@ void expect_diagnostic_buffer(
 
 // The config the builder built a router from, as the router builder picks it (compute_mesh_router_builder.cpp): with
 // the tensix MUX extension, a router that gets a tensix builder (any not on a dispatch link) has its direction's
-// config, and every other router the shared one. Each config places the channel progress log after its own channel
-// buffers, so the log's address differs between configs.
+// config, and every other router the shared one.
 const FabricEriscDatamoverConfig& get_router_config(const RouterEntry& entry) {
     const FabricTensixConfig tensix_config = control_plane().get_fabric_tensix_config();
     const bool gets_tensix_builder = tensix_config != FabricTensixConfig::DISABLED && !entry.router->link.dispatch_link;
