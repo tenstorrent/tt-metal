@@ -3695,13 +3695,11 @@ std::optional<Choice> choose_state(ChunkState& st, std::optional<double> bound, 
             // chains and slot loops at the all-reading rate, the writer's tail), clocked: an estimate it puts at or
             // above thr is not priced (it could not be picked)
             if (em->lbs_act != act_cyc || em->lbs < thr) {
-                if (em->lbs_act != act_cyc || em->lbs < thr) {
-                    const Cfg fc = st.full_cfg(c);
-                    const BlkPre pre = blk_pre(uint32_t(st.Mt), uint32_t(st.Kt), uint32_t(st.Nt), st.w_tb, st.fid, fc,
-                                               st.io, st.dtype);
-                    em->lbs = simple_lb_clocked(pre, st.w_tb, st.dtype, st.fid, fc, act_cyc, thr);
-                    em->lbs_act = act_cyc;
-                }
+                const Cfg fc = st.full_cfg(c);
+                const BlkPre pre = blk_pre(uint32_t(st.Mt), uint32_t(st.Kt), uint32_t(st.Nt), st.w_tb, st.fid, fc, st.io,
+                                           st.dtype);
+                em->lbs = simple_lb_clocked(pre, st.w_tb, st.dtype, st.fid, fc, act_cyc, thr);
+                em->lbs_act = act_cyc;
             }
             if (em->lbs >= thr) {
                 continue;

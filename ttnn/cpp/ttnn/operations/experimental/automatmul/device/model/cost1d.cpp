@@ -2436,14 +2436,15 @@ double req_bound(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dtype, c
     return q.lb;
 }
 
-double lower_bound(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, const Cfg& cfg, Io io, int64_t w_tb,
-                   const std::string& dtype, const Segs& segs) {
+namespace {
+// P8: lower_bound's terms at AICLK f (F_MAX: lower_bound itself)
+double lb_at(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, const Cfg& cfg, Io io, int64_t w_tb,
+             const std::string& dtype, const Segs& segs, double f) {
     const int64_t pcn = cfg.pcn, ibw = cfg.ibw, sh = cfg.sh, sw = cfg.sw;
     const int64_t n = cdiv(Nt, pcn);
     const auto [gx, gy] = cfg.bbox ? *cfg.bbox : bbox(n);
     const int64_t nb = Kt / ibw;
     const bool din = io.din, dout = io.dout;
-    const double f = C::F_MAX;
     const double fk = f * 1e3;
     const double cyc = c2::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, cfg.dst16);  // CMO (DESIGN.md 2.32)
     const double blk = (double(Mt * pcn * ibw) * cyc +
@@ -2486,6 +2487,39 @@ double lower_bound(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, c
     const auto dt = dispatch_terms(cfg, Nt, w_tb, segs, f);
     const double d = dt ? dt->disp_bin : 0.0;  // FLR
     return d > per ? d : per;
+}
+
+// P8 (DESIGN.md 2.39): whether the estimate is certainly above thr: the bound at the clock the estimate's activity
+// would give at T = thr. lb_at falls with f and the clock rises with T, so h(T) = lb_at(clock(busy / T)) falls; the
+// estimate's T (its solve's T(f) >= lb_at(f) at an f with clock(busy / T) >= f) is at or above h's fixed point, which
+// is above thr when h(thr) > thr. busy: simulate's (neither the clock nor the schedule enters it)
+bool lb_above(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dtype, const std::string& fid, const Cfg& cfg,
+              Io io, int64_t w_tb, const Segs& segs, double thr) {
+    if (!(thr < INF)) {
+        return false;
+    }
+    const int64_t pcn = cfg.pcn, ibw = cfg.ibw, sh = cfg.sh, sw = cfg.sw;
+    const int64_t n = cdiv(Nt, pcn), nb = Kt / ibw;
+    const std::string dt = dtype.empty() ? c2::tb_name(w_tb) : dtype;
+    const double cyc = c2::eff_pair_cycles(dt, sh, sw, fid, w_tb, ibw, cfg.dst16);
+    const double cblk = blk_fixed_cycles(dt, Mt, pcn, sh, sw, fid, w_tb, ibw, nb, cfg.dst16);
+    const double rl_cyc = nb >= 2 ? c2::reload_cycles(Mt * pcn, cfg.dst16) : 0.0;
+    double busy = double(n) * (double(Mt * pcn * Kt) * cyc + double(nb) * (cblk + C::C_NOCW) + rl_cyc);
+    busy *= power_ratio(dt, fid, sh, sw);
+    const int64_t atb = cfg.atbv();
+    const int64_t A_b = Mt * Kt * atb, W_b = Kt * Nt * w_tb;
+    const double O_b = double(Mt * Nt * 2048) * cfg.osc();
+    const int64_t W_dram = cfg.l1b ? 0 : W_b, W_noc = cfg.l1b ? W_b : 0;
+    busy += C::DRAM_CYC_PER_B * (double(W_dram + (io.din ? A_b : 0)) + (io.dout ? O_b : 0.0));
+    busy += C::NOC_CYC_PER_B * (double(A_b + (io.din ? 0 : A_b) + W_noc) + (io.dout ? 0.0 : O_b));
+    const double f = clk::clock(dtype, fid, busy / (thr * 1e3), cfg.dst16);
+    return lb_at(Mt, Kt, Nt, fid, cfg, io, w_tb, dtype, segs, std::min(f, C::F_MAX)) > thr;
+}
+}  // namespace
+
+double lower_bound(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, const Cfg& cfg, Io io, int64_t w_tb,
+                   const std::string& dtype, const Segs& segs) {
+    return lb_at(Mt, Kt, Nt, fid, cfg, io, w_tb, dtype, segs, C::F_MAX);
 }
 
 std::tuple<bool, bool, int64_t, int64_t> pref(const Cfg& c, int64_t w_tb, const Segs* segs) {
@@ -2536,6 +2570,9 @@ std::optional<Choice> choose(int64_t Mt, int64_t Kt, int64_t Nt, const std::stri
         const auto& [lb, c] = cands[i];
         if (lb >= (best ? best->t * tie : lim)) {
             break;
+        }
+        if (lb_above(Mt, Kt, Nt, dtype, fid, c, io, w_tb, segs, best ? best->t * tie : lim)) {
+            continue;  // P8: priced above the threshold at any clock it can run at
         }
         const auto [t, tm] = estimate(Mt, Kt, Nt, dtype, fid, c, io, w_tb, segs, 0.0, act_cyc);
         if (!best || t < best->t / tie ||

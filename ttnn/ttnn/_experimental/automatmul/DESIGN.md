@@ -6895,6 +6895,7 @@ headers (the Mac's load moves them by about 5 %).
 | a2 1D strip closed form | 5.8 / 63 / 113 (7) | 7.4 / 13.5 / 107 (29) | 5.3 / 15.7 / 75 (41) | 6.6 / 15.7 / 113 (77) | 1 of 310 non-il picks moves (qb2 tra_m32, +0.15 %); il bit-identical |
 | b1 BANDS setup (write phase, rule R prep, plan caches, layout by pointer) | 5.9 / 37 / 74 (7) | 5.9 / 10.3 / 97 (14) | 5.6 / 15.1 / 66 (45) | 5.7 / 14.5 / 97 (66) | bit-identical, 310 + 22 runs |
 | c1 2D: the closed form's own clocked bound | 5.6 / 37 / 74 (7) | 6.3 / 11.2 / 89 (14) | 4.6 / 14.4 / 64 (32) | 5.5 / 14.2 / 89 (53) | bit-identical, 310 + 22 runs |
+| c2 1D: the bound at its clock | 5.7 / 32 / 42 (7) | 6.0 / 10.3 / 81 (14) | 4.7 / 14.1 / 54 (32) | 5.5 / 14.0 / 81 (53) | bit-identical, 310 + 22 runs |
 
 **Step a1, door_kresp: what it depends on, and its clock-free part once per layout (exact).** door_kresp(layout, f)
 was memoised per (layout, kresp_clock(f)): a p128-p512 prefill shape calls it for 5-9 layouts at 2-6 clock grid points
@@ -7018,6 +7019,18 @@ expansions (every configuration of a grid bounded when its bound reaches the fro
 remaining estimates, whose prices still exceed this bound where the period is set by a term the bound takes at its
 floor (the in0 multicast's slowdown by the next block's pages, PF4's m and the RX_S cross terms, the prefetch issue
 paced by the request queue, the rho the estimate converges to).
+
+**Step c2, the 1D chooser: the same skip by the bound at its clock (exact).** The 1D bound (`lower_bound`) is taken at
+F_MAX and without the doors' K_RESP slowdown, while the estimates run at the TDP clock (0.8-1.1 GHz on the 75 W
+Galaxy): most estimates of the p128-p512 shapes come out above the threshold. `lb_at` is lower_bound's terms at any
+AICLK (lower_bound = lb_at(F_MAX)); `lb_above` decides a skip with one evaluation: at T = thr the estimate's activity
+busy / thr gives a clock f_t (busy as simulate's: neither the clock nor the schedule enters it); h(T) = lb_at(clock(busy
+/ T)) falls with T, so h(thr) > thr puts h's fixed point, and so the estimate (its solve returns T(f) >= lb_at(f) at an
+f with clock(busy / T) >= f), above thr. The walk's order and its stop are unchanged; a configuration it would price
+is skipped when h(thr) > thr (strict). The 2D bound of c1 decides the same way (h(thr) > thr first).
+Checks: bit-identical on all 310 non-il and 22 il runs; a check build pricing every skipped configuration anyway
+(1827 skips over the 332 runs): none at or below its threshold (the closest 2.3 % above). glx q27_down_p256 prep
+(instrumented, one run) 130 -> 49 ms; 1D-picked runs' max 74 -> 42 ms.
 
 ## 3. Rejected or removed: do not retry
 
