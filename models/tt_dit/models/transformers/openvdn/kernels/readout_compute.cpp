@@ -33,6 +33,8 @@
 namespace {
 constexpr uint32_t HEAD_TILES = 4;
 constexpr uint32_t STATE_TILES = 16;
+// The linear branch's RMSNorm eps (`RMSNorm(dim, eps=1e-6)` in the model's reference).
+constexpr float RMS_NORM_EPS = 1e-6f;
 // bf16
 constexpr uint32_t cb_q = 0;
 constexpr uint32_t cb_hi = 1;
@@ -139,7 +141,7 @@ void kernel_main() {
         mul_binary_tile_init();
         mul_binary_tile(0, 1, 0);
         fill_tile_init();
-        fill_tile(1, 1e-6f);
+        fill_tile(1, RMS_NORM_EPS);
         add_binary_tile_init();
         add_binary_tile(0, 1, 0);
         sqrt_tile_init();

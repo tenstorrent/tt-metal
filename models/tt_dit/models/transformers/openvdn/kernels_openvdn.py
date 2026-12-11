@@ -301,7 +301,6 @@ def conv_spatial(
     assert weights.dtype == ttnn.float32 and list(weights.shape) == [taps, 1, TILE, channels]
     stride = S if frame_stride is None else frame_stride
     assert stride >= S and row0 + (frames - 1) * stride + S <= x.shape[-2], "frames past the end of x"
-    assert channels % 128 == 0 and x.dtype == ttnn.bfloat16 and list(weights.shape) == [taps, 1, TILE, channels]
     out = _empty(device, [frames, heads, S, 128])
 
     grid = device.compute_with_storage_grid_size()

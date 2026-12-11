@@ -232,7 +232,9 @@ class WindowSoftmax:
         mask[..., ~geo.valid] = float("-inf")
         self.global_mask = tensor.from_torch(mask, device=device, dtype=ttnn.bfloat16)
         # Each device's own shard goes into its slot of the gather buffer, at a tile offset read on device (word 0 of
-        # one 32-byte uint32 page, `copy_rows`' offset operand).
+        # one 32-byte uint32 page, `copy_rows`' offset operand). This relies on `sparse_ring_sdpa`'s returned K/V
+        # gather buffers keeping device d's shard at rows [d * shard, (d + 1) * shard), an internal layout of that
+        # op; the mesh tests check the result against the reference.
         slot = torch.zeros(sp_factor, 1, 1, 8, dtype=torch.int32)
         slot[:, 0, 0, 0] = torch.arange(sp_factor) * (self.shard // ttnn.TILE_SIZE)
         self.slot_tiles = tensor.from_torch(

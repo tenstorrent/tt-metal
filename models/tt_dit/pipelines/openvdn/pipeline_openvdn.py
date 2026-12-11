@@ -55,9 +55,6 @@ OPENVDN_SERVED_DURATIONS_S = (5,)
 #: Prompt lengths (tokens) warmup runs, one per 64-row class of the head globals; longer prompts compile on first use.
 OPENVDN_WARMUP_PROMPT_TOKENS = tuple(range(1, 514, 64))
 
-CHECKPOINT_DIR_ENV = "OPENVDN_CHECKPOINT_DIR"
-WEIGHTS_DIR_ENV = "OPENVDN_WEIGHTS_DIR"
-
 # Per-mesh-shape serving defaults over `MiniMaxH3Pipeline`'s own preset for the shape (axes, links, topology),
 # Blackhole only. Eager and unbucketed: the frame-aligned length is the bucket (`_select_bucket`). A traced denoise
 # (about 6 % faster per step, same output) is opt-in, with the persistent CCL buffers it needs.
@@ -158,21 +155,17 @@ class OpenVDNPipeline(MiniMaxH3Pipeline):
         cls,
         *,
         mesh_device: ttnn.MeshDevice,
-        checkpoint_dir: str | os.PathLike | None = None,
+        checkpoint_dir: str | os.PathLike,
         weights_dir: str | os.PathLike | None = None,
         **kwargs,
     ) -> OpenVDNPipeline:
         """`MiniMaxH3Pipeline.create_pipeline` with this mesh shape's OpenVDN preset (`resolve_openvdn_preset`).
 
         A kwarg that is None takes the preset's value, so a server can pass its optional settings through unchanged.
-        `checkpoint_dir` and `weights_dir` fall back to `OPENVDN_CHECKPOINT_DIR` and `OPENVDN_WEIGHTS_DIR`, then
-        `weights_dir` to the H3 pipeline's own lookup. A traced denoise also turns on the persistent CCL buffers and
+        `checkpoint_dir` is a VDN checkpoint (e.g. `stage-dmd-step-250`); `weights_dir`, the base H3 weights, falls
+        back to the H3 pipeline's own lookup. A traced denoise also turns on the persistent CCL buffers and
         needs `OPENVDN_TRACE_REGION_BYTES` reserved when the mesh is opened.
         """
-        checkpoint_dir = checkpoint_dir or os.environ.get(CHECKPOINT_DIR_ENV)
-        if not checkpoint_dir:
-            raise ValueError(f"OpenVDN needs a checkpoint: pass checkpoint_dir= or set {CHECKPOINT_DIR_ENV}")
-        weights_dir = weights_dir or os.environ.get(WEIGHTS_DIR_ENV)
         settings = resolve_openvdn_preset(tuple(mesh_device.shape))
         settings.update({key: value for key, value in kwargs.items() if value is not None})
         if settings["trace_denoise"] and kwargs.get("use_persistent_ccl_buffers") is None:
@@ -313,6 +306,8 @@ class OpenVDNPipeline(MiniMaxH3Pipeline):
             transformer.set_layout(None)
             self._aligned_rows = None
 
+    # The frame-aligned row order of the denoise in progress, None outside it. The H3 base class calls the three
+    # hooks below from inside `_denoise` with fixed signatures, so they read it here rather than as an argument.
     _aligned_rows: torch.Tensor | None = None
 
     def _assembly_indices(self, condition_spec, caps, l_len, a_len, v_len, rung, vsa_geometry=None):

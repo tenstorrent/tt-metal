@@ -87,7 +87,6 @@ def softplus(x: ttnn.Tensor) -> ttnn.Tensor:
 class OpenVDNLinearBranch(Module):
     TEXT_STATE_SCALE = 0.5
     KERNEL = 5
-    NORM_EPS = 1e-6
 
     def __init__(
         self,
@@ -195,7 +194,8 @@ class OpenVDNLinearBranch(Module):
 
     def _readout_rows(self, rows: int, width: int) -> ttnn.Tensor:
         """`[1, 1, rows, width]` fp32 zeros, made once and shared by every layer: the fused readout writes only its
-        frame rows, the same ones every call."""
+        frame rows, the same ones every call. The next layer's readout writes into the same buffer, so the result
+        must be consumed before then (`_heads_to_rows` copies it out at once)."""
         return ops.cached(
             self.mesh_device,
             ("readout_rows", rows, width),

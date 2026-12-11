@@ -37,6 +37,8 @@
 namespace {
 constexpr uint32_t HEAD_TILES = 4;
 constexpr uint32_t TAPS = 5;
+// The square of `F.normalize`'s eps = 1e-6 in the model's reference (see the header).
+constexpr float L2_EPS_SQUARED = 1e-12f;
 // fp32, unpacked to DST
 constexpr uint32_t cb_y = 0;
 constexpr uint32_t cb_w = 1;
@@ -162,7 +164,7 @@ void kernel_main() {
         matmul_tiles(cb_ss_hi, cb_ones, 0, 0, 0);
         matmul_tiles(cb_ss_lo, cb_ones, 0, 0, 0);
         fill_tile_init();
-        fill_tile(1, 1e-12f);
+        fill_tile(1, L2_EPS_SQUARED);
         add_binary_tile_init();
         add_binary_tile(0, 1, 0);
         sqrt_tile_init();
