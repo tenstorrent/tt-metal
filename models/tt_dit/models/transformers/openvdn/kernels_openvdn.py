@@ -1388,17 +1388,21 @@ def conv_kv_features(
 
 
 class ConvKVLayout(collections.namedtuple(
-    "ConvKVLayout", "cores noc k_units streams per_stream base extra max_rows tiles_per_frame k_streams v_first"
+    "ConvKVLayout",
+    "cores noc k_units streams per_stream base extra max_rows tiles_per_frame k_streams v_first k_per_stream k_base"
+    " k_extra k_max_rows",
 )):
     """conv_kv_features' work split: `cores` the conv cores in order, `noc` their NoC coordinates. Row layout
     (`k_streams` False): k cores first, one per (head, tile row) with the head's 4 groups (`k_units`), then the v
     (head, group) streams. Stream layout: the k (head, group) streams, then the v ones (from core `v_first`). A
-    stream has `per_stream` cores, the first `extra` with `base + 1` tile rows, the rest `base`. `tiles_per_frame`:
-    the most feature tiles a core makes per frame."""
+    v stream has `per_stream` cores, the first `extra` with `base + 1` tile rows, the rest `base`; a k stream
+    `k_per_stream`, `k_extra`, `k_base` (more cores than v: k does the L2 norm too). `tiles_per_frame`: the most
+    feature tiles a core makes per frame."""
 
     def reader_args(self, rt: int) -> list[int]:
         """The layout as `frame_stats_l1_reader.cpp` takes it (after the three addresses)."""
         head = [rt, self.k_units, self.per_stream, self.base, self.extra, self.v_first, int(self.k_streams)]
+        head += [self.k_per_stream, self.k_base, self.k_extra]
         return head + [c.x | (c.y << 16) for c in self.noc]
 
 
@@ -1422,21 +1426,26 @@ def _conv_kv_layout(device, heads: int, rt: int, streams_layout: bool | None = N
     k_units = 0 if streams_layout else heads * rt
     v_streams = heads * 4
     streams = 2 * v_streams if streams_layout else v_streams
-    # At most one core per tile row of a stream (small frames have few rows).
+    # At most one core per tile row of a stream (small frames have few rows). Stream layout: the cores the v streams
+    # leave go to the k streams.
     per_stream = min(rt, (n_cores - k_units) // streams)
     assert per_stream >= 1 and math.ceil(rt / per_stream) <= 5, f"{n_cores} cores are too few for {heads} heads"
+    k_per_stream = min(rt, (n_cores - v_streams * per_stream) // v_streams) if streams_layout else 0
     # Cores in snake order (rows alternately left to right and right to left), so a stream's consecutive cores, which
     # exchange halos, are next to each other on the NoC, also across grid rows.
-    n_used = k_units + streams * per_stream
+    n_used = k_units + v_streams * (per_stream + k_per_stream)
     cores = [ttnn.CoreCoord(x if y % 2 == 0 else grid.x - 1 - x, y) for y in range(grid.y) for x in range(grid.x)]
     cores = cores[:n_used]
     noc = [device.worker_core_from_logical_core(core) for core in cores]
     base, extra = divmod(rt, per_stream)
     max_rows = base + (1 if extra else 0)
+    k_base, k_extra = divmod(rt, k_per_stream) if k_per_stream else (0, 0)
+    k_max_rows = k_base + (1 if k_extra else 0)
     v_first = n_used - v_streams * per_stream
     return ConvKVLayout(
-        cores, noc, k_units, streams, per_stream, base, extra, max_rows, max(4, max_rows), streams_layout, v_first
-    )
+        cores, noc, k_units, streams, per_stream, base, extra, max_rows, max(4, max_rows), streams_layout, v_first,
+        k_per_stream, k_base, k_extra, k_max_rows,
+    )  # fmt: skip
 
 
 #: conv_kv_features programs by shape and options; the device is held so its id is not reused.
@@ -1462,21 +1471,21 @@ def _conv_kv_program(
     if n_used % grid.x:  # the last, partial grid row is filled right to left when it is odd
         core_set = ttnn.CoreRangeSet([ttnn.CoreRange(core, core) for core in cores])
     # (core index, head, first group, first row, rows) per core, by stream in core order.
-    def stream_work(first_core: int) -> list[tuple]:
+    def stream_work(first_core: int, per: int, base: int, extra: int) -> list[tuple]:
         work = []
         for s in range(heads * 4):
             first = 0
-            for j in range(per_stream):
+            for j in range(per):
                 n = base + (1 if j < extra else 0)
-                work.append((first_core + s * per_stream + j, s // 4, s % 4, first, n))
+                work.append((first_core + s * per + j, s // 4, s % 4, first, n))
                 first += n
         return work
 
     if layout.k_streams:
-        k_work = stream_work(0)
+        k_work = stream_work(0, layout.k_per_stream, layout.k_base, layout.k_extra)
     else:
         k_work = [(h * rt + c, h, 0, c, 1) for h in range(heads) for c in range(rt)]
-    v_work = stream_work(layout.v_first)
+    v_work = stream_work(layout.v_first, per_stream, base, extra)
     # conv_kv2_compute.cpp: SiLU, L2 and the packs on TRISC2, overlapped with the FPU. (conv_kv_compute.cpp, the first
     # version with them on the FPU's thread, uses 4 KB plane units and is no longer wired.)
     compute_source = "conv_kv2_compute.cpp"
@@ -1487,7 +1496,8 @@ def _conv_kv_program(
     # PU = maxr + 6 window rows), then the ring (7 frames x MAXR x NG tiles of 2 KB), sized for the larger of the two
     # kinds of core, the k stage (2 x 4 tiles), and one zero unit.
     plane_tiles = max(
-        3 * ng * 2 * variants * (maxr + 6) // 2 + 7 * maxr * ng for ng, maxr in ((4, 1), (1, max_rows))
+        3 * ng * 2 * variants * (maxr + 6) // 2 + 7 * maxr * ng
+        for ng, maxr in ((4, 1), (1, max_rows), (1, layout.k_max_rows))
     )
     zero_unit = 2 * (plane_tiles + 8)
     cb_units = zero_unit + 2
@@ -1504,7 +1514,7 @@ def _conv_kv_program(
             continue
         l2x = is_k and layout.k_streams  # k in streams: the L2 norm's other groups from the sibling cores
         ng = 4 if is_k and not l2x else 1
-        maxr = 1 if is_k and not l2x else max_rows
+        maxr = (layout.k_max_rows if l2x else 1) if is_k else max_rows
         pu = maxr + 6  # 1 KB units per half plane: its window rows
         share = 3 * ng * variants * pu + 7 * maxr * ng  # first tile after the planes and the ring (L2X share slots)
         core_list = [cores[i] for i, *_ in work]
@@ -1526,10 +1536,11 @@ def _conv_kv_program(
             reader_rt[core.x][core.y] = args
             writer = [h, g0, a, n]
             if l2x:  # the k cores of the other 3 groups of this head and row block
-                j_block = idx % per_stream
+                kp = layout.k_per_stream
+                j_block = idx % kp
                 for g in range(4):
                     if g != g0:
-                        sib = noc[(h * 4 + g) * per_stream + j_block]
+                        sib = noc[(h * 4 + g) * kp + j_block]
                         writer += [sib.x, sib.y, g]
             writer_rt[core.x][core.y] = writer
             compute_rt[core.x][core.y] = [a, n, g0]
@@ -1578,7 +1589,7 @@ def _conv_kv_program(
 
     cbs = [
         _cb(1, ttnn.bfloat16, cb_units // 2, core_set),
-        _cb(2, ttnn.bfloat16, 6, core_set),  # weight pages + v2's two 1 / norm tiles
+        _cb(2, ttnn.bfloat16, 4, core_set),  # weight pages
         sync_cb(3, 3),  # frame slots
         sync_cb(4, 7),  # ring frames (v1 uses 6)
         sync_cb(6, 2),  # stream k: the row's sibling tiles arrived

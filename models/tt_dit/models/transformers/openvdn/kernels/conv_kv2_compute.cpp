@@ -366,7 +366,7 @@ sfpi_inline sfpi::vFloat band_inverse() {
     v_endif;
     sfpi::vFloat y = sfpi::as<sfpi::vFloat>(sfpi::vInt(0x5f3759df) - sfpi::as<sfpi::vInt>(sfpi::as<sfpi::vUInt>(s) >> 1));
     const sfpi::vFloat half_s = 0.5f * s;
-    y = y * (1.5f - half_s * y * y);
+    // Two Newton steps from the bit-trick guess (3.4%): 4.4e-6 relative, far below the bf16 rounding of 1/norm.
     y = y * (1.5f - half_s * y * y);
     y = y * (1.5f - half_s * y * y);
     return y;

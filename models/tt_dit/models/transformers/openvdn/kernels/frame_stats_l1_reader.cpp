@@ -9,13 +9,13 @@
 // Where a feature tile is (conv_kv_features' work split): conv cores in a list (index i, NoC x, y). A stream
 // (head h, column tile c) has P cores first + (h 4 + c) P + j, core j the rows from first_j, n_j = base + (j < extra),
 // tile row s of frame f at tile f n_j + s - first_j; v streams start at core v_first, k streams (stream layout) at
-// 0. Row layout k: core h RT + s holds tile row s of head h, its 4 tiles of frame f at tile f 4 + c. Tile t is at the
-// buffer address + t 2048 on its core.
+// 0 with their own split (kP, k_base, k_extra). Row layout k: core h RT + s holds tile row s of head h, its 4 tiles
+// of frame f at tile f 4 + c. Tile t is at the buffer address + t 2048 on its core.
 //
 // Compile-time args: the tensor accessor args of beta, then SKIP (timing probes: 1 reads no features, 2 no beta),
 // DEPTH, ORDER.
 // Common runtime args: features buffer address (twice: k, v), beta address, then RT, k_units, P, base, extra,
-// v_first, k_streams, and the conv cores' NoC coordinates (x | y << 16), in list order.
+// v_first, k_streams, kP, k_base, k_extra, and the conv cores' NoC coordinates (x | y << 16), in list order.
 // Runtime args: as frame_stats_reader.cpp.
 
 #include <stdint.h>
@@ -42,7 +42,7 @@ constexpr uint32_t ACC_TILES = 26;
 constexpr uint32_t LAYOUT = 3;  // first layout common arg
 
 inline uint64_t core_addr(uint32_t i, uint32_t addr, uint8_t noc = noc_index) {
-    const uint32_t xy = get_common_arg_val<uint32_t>(LAYOUT + 7 + i);
+    const uint32_t xy = get_common_arg_val<uint32_t>(LAYOUT + 10 + i);
     return get_noc_addr(xy & 0xFFFF, xy >> 16, addr, noc);
 }
 }  // namespace
@@ -57,6 +57,9 @@ void kernel_main() {
     const uint32_t extra = get_common_arg_val<uint32_t>(LAYOUT + 4);
     const uint32_t v_first = get_common_arg_val<uint32_t>(LAYOUT + 5);
     const bool k_streams = get_common_arg_val<uint32_t>(LAYOUT + 6) != 0;
+    const uint32_t kP = get_common_arg_val<uint32_t>(LAYOUT + 7);  // k streams: cores, rows split
+    const uint32_t k_base = get_common_arg_val<uint32_t>(LAYOUT + 8);
+    const uint32_t k_extra = get_common_arg_val<uint32_t>(LAYOUT + 9);
     const uint32_t rows = get_arg_val<uint32_t>(0);
     const uint32_t rt = get_arg_val<uint32_t>(1);
     const uint32_t row_tile0 = get_arg_val<uint32_t>(2);
@@ -133,9 +136,13 @@ void kernel_main() {
             const uint32_t nj = base + (jc < extra ? 1 : 0);
             const uint32_t first = jc < extra ? jc * (base + 1) : big + (jc - extra) * base;
             if (k_streams) {
+                const uint32_t kbig = k_extra * (k_base + 1);
+                const uint32_t kj = s < kbig ? s / (k_base + 1) : k_extra + (s - kbig) / k_base;
+                const uint32_t knj = k_base + (kj < k_extra ? 1 : 0);
+                const uint32_t kfirst = kj < k_extra ? kj * (k_base + 1) : kbig + (kj - k_extra) * k_base;
                 for (uint32_t c = 0; c < HEAD_TILES; ++c) {
                     noc_async_read(
-                        core_addr((h * HEAD_TILES + c) * P + jc, feat_addr + (f * nj + s - first) * TILE_BYTES),
+                        core_addr((h * HEAD_TILES + c) * kP + kj, feat_addr + (f * knj + s - kfirst) * TILE_BYTES),
                         k_l1 + c * tile_bytes,
                         TILE_BYTES);
                 }

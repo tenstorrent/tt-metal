@@ -277,7 +277,9 @@ def test_conv_kv_kernel(mesh_device, version, mask, shape, monkeypatch):
     # The low-precision two-phase FPU (OPENVDN_LOW_PRECISION=conv_fid2), all / one kind of core.
     + [("2", d, "0", 35, kind) for kind in ("+fid2", "v+fid2", "k+fid2") for d in ("0", "388")]
     # The stream layout: all, k cores alone, compute only.
-    + [("2", d, "0", 35, kind) for kind in ("+streams", "k+streams") for d in ("0", "388")],
+    + [("2", d, "0", 35, kind) for kind in ("+streams", "k+streams") for d in ("0", "388")]
+    + [("2", d, "0", 35, "k+streams") for d in ("8", "9", "1", "8192")]
+    + [("2", "0", "0", 35, "v+streams")],
 )
 def test_conv_kv_timing(mesh_device, mask, debug, noc, frames, only, monkeypatch):
     """Device time of conv_kv_features in isolation: 10 calls in a trace, replayed 3 times (no host time). With
