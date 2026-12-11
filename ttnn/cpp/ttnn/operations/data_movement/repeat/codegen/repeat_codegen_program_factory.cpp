@@ -9,22 +9,25 @@
 #include <functional>
 #include <numeric>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include <tt_stl/assert.hpp>
 
 #include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-metalium/utils/math.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
@@ -49,8 +52,6 @@ constexpr const char* kReaderLastDimRmDoubling =
 
 // SEQ_REPEAT, see common/kernels/codegen/sequencers.h.
 constexpr uint32_t kSeqRepeat = 1;
-
-constexpr uint32_t kDirectCbDepth = 1;
 
 // Blackhole: a full grid writing into a small shard grid saturates the NoC links into it, so cap the workers.
 constexpr uint32_t kCoreCapMinRepeats = 4;
@@ -171,7 +172,7 @@ RepeatPageMap derive_page_map(const Tensor& input, uint32_t rep_dim, uint32_t nu
     return map;
 }
 
-ProgramDescriptor RepeatCodegenProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts RepeatCodegenProgramFactory::create_program_artifacts(
     const RepeatCodegenParams& operation_attributes,
     const RepeatCodegenInputs& tensor_args,
     Tensor& tensor_return_value) {
@@ -188,7 +189,25 @@ ProgramDescriptor RepeatCodegenProgramFactory::create_descriptor(
     const bool is_last_dim_rm = is_row_major && operation_attributes.rep_dim == kLastAxis;
     tt::DataFormat cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(input.dtype());
 
-    ProgramDescriptor desc;
+    const auto& input_mesh_tensor = input.mesh_tensor();
+    const auto& output_mesh_tensor = output.mesh_tensor();
+
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const DFBSpecName PAGES_DFB{"pages"};
+    const ScratchpadSpecName STAGING{"staging"};
+    const TensorParamName SRC{"src"};
+    const TensorParamName DST{"dst"};
+
+    ProgramSpec spec;
+    spec.name = "repeat_codegen";
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = SRC, .spec = input_mesh_tensor.tensor_spec()});
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = DST, .spec = output_mesh_tensor.tensor_spec()});
+
+    ProgramRunArgs run_args;
+    run_args.tensor_args = {{SRC, input_mesh_tensor}, {DST, output_mesh_tensor}};
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
 
     // Reads each source tile once and writes all its copies. BLOCK_SHARDED keeps the sequenced pair and its core cap.
     const auto out_layout = output.memory_config().memory_layout();
@@ -198,41 +217,51 @@ ProgramDescriptor RepeatCodegenProgramFactory::create_descriptor(
          out_layout == TensorMemoryLayout::HEIGHT_SHARDED);
     if (direct_outer_tile) {
         const uint32_t tile_bytes = tt::tile_size(cb_data_format);
+        // The kernel's accessors take their page size from the bindings.
+        TT_FATAL(
+            src_buffer->aligned_page_size() == tile_bytes && dst_buffer->aligned_page_size() == tile_bytes,
+            "RepeatCodegen: {}-byte tiles must fill the input and output pages ({} and {} B)",
+            tile_bytes,
+            src_buffer->aligned_page_size(),
+            dst_buffer->aligned_page_size());
         const uint32_t total_in_pages = page_map.total_out_pages / operation_attributes.num_repeats;
         const CoreSplit split =
             split_work(input, total_in_pages, tuned_core_cap(input, output, operation_attributes, page_map));
 
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = kDirectCbDepth * tile_bytes,
-            .core_ranges = split.all_cores,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = 0,
-                .data_format = cb_data_format,
-                .page_size = tile_bytes,
-            }}},
+        // The staging tile never leaves the kernel, so it is a scratchpad rather than a DFB.
+        spec.scratchpads.push_back(ScratchpadSpec{.unique_id = STAGING, .size_per_node = tile_bytes});
+        spec.kernels.push_back(KernelSpec{
+            .unique_id = READER,
+            .source = kOuterTileDirect,
+            .scratchpad_bindings = {ScratchpadBinding{.scratchpad_spec_name = STAGING, .accessor_name = "staging"}},
+            .tensor_bindings =
+                {
+                    TensorBinding{.tensor_parameter_name = SRC, .accessor_name = "src"},
+                    TensorBinding{.tensor_parameter_name = DST, .accessor_name = "dst"},
+                },
+            .compile_time_args =
+                {
+                    {"page_bytes", tile_bytes},
+                    {"lower_pages", page_map.lower_pages},
+                    {"rep_dim_pages", page_map.rep_dim_pages},
+                },
+            .runtime_arg_schema =
+                {.runtime_arg_names = {"start_page", "num_pages"}, .common_runtime_arg_names = {"repetitions"}},
+            .hw_config = ttnn::create_reader_datamovement_config(),
         });
+        spec.work_units.push_back(WorkUnitSpec{.name = "main", .kernels = {READER}, .target_nodes = split.all_cores});
 
-        std::vector<uint32_t> reader_ct_args = {0, tile_bytes, page_map.lower_pages, page_map.rep_dim_pages};
-        TensorAccessorArgs(*src_buffer).append_to(reader_ct_args);
-        TensorAccessorArgs(*dst_buffer).append_to(reader_ct_args);
-
-        KernelDescriptor reader_desc;
-        reader_desc.kernel_source = kOuterTileDirect;
-        reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-        reader_desc.core_ranges = split.all_cores;
-        reader_desc.compile_time_args = std::move(reader_ct_args);
-        reader_desc.config = ReaderConfigDescriptor{};
-
+        reader_run_args.common_runtime_arg_values = {{"repetitions", operation_attributes.num_repeats}};
         uint32_t start = 0;
         for (size_t i = 0; i < split.cores_in_order.size(); ++i) {
             const uint32_t n = split.work[i];
-            reader_desc.emplace_runtime_args(
-                split.cores_in_order[i], {src_buffer, dst_buffer, start, n, operation_attributes.num_repeats});
+            AddRuntimeArgsForNode(
+                reader_run_args.runtime_arg_values, split.cores_in_order[i], {{"start_page", start}, {"num_pages", n}});
             start += n;
         }
 
-        desc.kernels.push_back(std::move(reader_desc));
-        return desc;
+        run_args.kernel_run_args.push_back(std::move(reader_run_args));
+        return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
     }
 
     const CoreSplit split = split_work(
@@ -240,132 +269,128 @@ ProgramDescriptor RepeatCodegenProgramFactory::create_descriptor(
         page_map.total_out_pages,
         is_row_major ? std::nullopt : tuned_core_cap(input, output, operation_attributes, page_map));
 
+    const DFBBinding reader_pages{
+        .dfb_spec_name = PAGES_DFB, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER};
+    const DFBBinding writer_pages{
+        .dfb_spec_name = PAGES_DFB, .accessor_name = "in", .endpoint_type = DFBEndpointType::CONSUMER};
+    const TensorBinding reader_src{.tensor_parameter_name = SRC, .accessor_name = "src"};
+    const TensorBinding writer_dst{.tensor_parameter_name = DST, .accessor_name = "dst"};
+
+    uint32_t dfb_entry_size = 0;
+    uint32_t dfb_num_entries = 0;
+    uint32_t write_size = 0;
+    uint32_t write_batch = 0;
     if (!is_row_major) {
         const uint32_t page_size = static_cast<uint32_t>(dst_buffer->aligned_page_size());
+        dfb_entry_size = page_size;
+        dfb_num_entries = kRepeatCbDepth;
+        write_size = page_size;
+        write_batch = kRepeatBatch;
 
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = kRepeatCbDepth * page_size,
-            .core_ranges = split.all_cores,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = 0,
-                .data_format = cb_data_format,
-                .page_size = page_size,
-            }}},
+        spec.kernels.push_back(KernelSpec{
+            .unique_id = READER,
+            .source = kReaderSequenced,
+            .compiler_options = {.defines = {{"SEQ_ID", std::to_string(kSeqRepeat)}}},
+            .dfb_bindings = {reader_pages},
+            .tensor_bindings = {reader_src},
+            .compile_time_args = {{"batch", kRepeatBatch}},
+            .runtime_arg_schema =
+                {.runtime_arg_names = {"num_pages", "start_id"},
+                 .common_runtime_arg_names = {"num_repeats", "lower_pages", "rep_dim_pages"}},
+            .hw_config = ttnn::create_reader_datamovement_config(),
         });
-
-        std::vector<uint32_t> reader_ct_args;
-        TensorAccessorArgs(*src_buffer).append_to(reader_ct_args);
-
-        KernelDescriptor reader_desc;
-        reader_desc.kernel_source = kReaderSequenced;
-        reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-        reader_desc.core_ranges = split.all_cores;
-        reader_desc.compile_time_args = std::move(reader_ct_args);
-        reader_desc.named_compile_time_args = {
-            {"seq_id", kSeqRepeat},
-            {"cb_id", 0},
-            {"batch", kRepeatBatch},
-            // Required by the shared reader; 0 keeps the accessor's page size as the source pitch.
-            {"src_page_pitch", 0},
+        reader_run_args.common_runtime_arg_values = {
+            {"num_repeats", operation_attributes.num_repeats},
+            {"lower_pages", page_map.lower_pages},
+            {"rep_dim_pages", page_map.rep_dim_pages},
         };
-        reader_desc.config = ReaderConfigDescriptor{};
-
-        std::vector<uint32_t> writer_ct_args = {0, page_size, kRepeatBatch};
-        TensorAccessorArgs(*dst_buffer).append_to(writer_ct_args);
-
-        KernelDescriptor writer_desc;
-        writer_desc.kernel_source = kWriterInterleaved;
-        writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-        writer_desc.core_ranges = split.all_cores;
-        writer_desc.compile_time_args = std::move(writer_ct_args);
-        writer_desc.config = WriterConfigDescriptor{};
-
-        uint32_t start = 0;
-        for (size_t i = 0; i < split.cores_in_order.size(); ++i) {
-            const auto& core = split.cores_in_order[i];
-            const uint32_t n = split.work[i];
-            reader_desc.emplace_runtime_args(
-                core,
-                {src_buffer, n, start, operation_attributes.num_repeats, page_map.lower_pages, page_map.rep_dim_pages});
-            writer_desc.emplace_runtime_args(core, {dst_buffer, n, start});
-            start += n;
-        }
-
-        desc.kernels.push_back(std::move(reader_desc));
-        desc.kernels.push_back(std::move(writer_desc));
-        return desc;
-    }
-
-    const uint32_t in_aligned = static_cast<uint32_t>(src_buffer->aligned_page_size());
-    const uint32_t out_aligned = static_cast<uint32_t>(dst_buffer->aligned_page_size());
-    const uint32_t slot_size = rm_slot_bytes(in_aligned, out_aligned);
-    // The program-cache key sized the CB plan from the output spec.
-    TT_FATAL(
-        out_aligned == spec_aligned_page_bytes(input, output.tensor_spec()),
-        "RepeatCodegen: output aligned page {} does not match its spec",
-        out_aligned);
-    const auto cb_plan = rm_cb_plan_for_call(input, output.tensor_spec(), operation_attributes);
-    TT_FATAL(cb_plan.has_value(), "RepeatCodegen: a {}-byte row-major CB slot does not fit in free L1", slot_size);
-    const uint32_t cb_batch = cb_plan->batch;
-    const uint32_t cb_depth = cb_plan->depth;
-
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = cb_depth * slot_size,
-        .core_ranges = split.all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = 0,
-            .data_format = cb_data_format,
-            .page_size = slot_size,
-        }}},
-    });
-
-    KernelDescriptor reader_desc;
-    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_desc.core_ranges = split.all_cores;
-    reader_desc.config = ReaderConfigDescriptor{};
-    std::vector<uint32_t> reader_ct_args;
-    if (is_last_dim_rm) {
-        reader_ct_args = {
-            page_map.stick_size, in_aligned, slot_size, /*cb_id=*/0, operation_attributes.num_repeats, cb_batch};
-        TensorAccessorArgs(*src_buffer).append_to(reader_ct_args);
-        reader_desc.kernel_source = cb_plan->doubling ? kReaderLastDimRmDoubling : kReaderLastDimRm;
     } else {
-        reader_ct_args = {
-            in_aligned,
-            slot_size,
-            /*cb_id=*/0,
-            operation_attributes.num_repeats,
-            page_map.lower_pages,
-            page_map.rep_dim_pages,
-            cb_batch};
-        TensorAccessorArgs(*src_buffer).append_to(reader_ct_args);
-        reader_desc.kernel_source = kReaderHigherDimRm;
+        const uint32_t in_aligned = static_cast<uint32_t>(src_buffer->aligned_page_size());
+        const uint32_t out_aligned = static_cast<uint32_t>(dst_buffer->aligned_page_size());
+        const uint32_t slot_size = rm_slot_bytes(in_aligned, out_aligned);
+        // The program-cache key sized the DFB plan from the output spec.
+        TT_FATAL(
+            out_aligned == spec_aligned_page_bytes(input, output.tensor_spec()),
+            "RepeatCodegen: output aligned page {} does not match its spec",
+            out_aligned);
+        const auto cb_plan = rm_cb_plan_for_call(input, output.tensor_spec(), operation_attributes);
+        TT_FATAL(
+            cb_plan.has_value(), "RepeatCodegen: a {}-byte row-major DFB entry does not fit in free L1", slot_size);
+        const uint32_t cb_batch = cb_plan->batch;
+        dfb_entry_size = slot_size;
+        dfb_num_entries = cb_plan->depth;
+        // The writer takes its L1 stride from the DFB, so only the output's aligned page is passed.
+        write_size = out_aligned;
+        write_batch = cb_batch;
+
+        if (is_last_dim_rm) {
+            spec.kernels.push_back(KernelSpec{
+                .unique_id = READER,
+                .source = cb_plan->doubling ? kReaderLastDimRmDoubling : kReaderLastDimRm,
+                .dfb_bindings = {reader_pages},
+                .tensor_bindings = {reader_src},
+                .compile_time_args =
+                    {
+                        {"stick_size", page_map.stick_size},
+                        {"in_read_size", in_aligned},
+                        {"out_l1_stride", slot_size},
+                        {"num_repeats", operation_attributes.num_repeats},
+                        {"batch", cb_batch},
+                    },
+                .runtime_arg_schema = {.runtime_arg_names = {"num_pages", "start_id"}},
+                .hw_config = ttnn::create_reader_datamovement_config(),
+            });
+        } else {
+            spec.kernels.push_back(KernelSpec{
+                .unique_id = READER,
+                .source = kReaderHigherDimRm,
+                .dfb_bindings = {reader_pages},
+                .tensor_bindings = {reader_src},
+                .compile_time_args =
+                    {
+                        {"xfer_size", in_aligned},
+                        {"l1_stride", slot_size},
+                        {"num_repeats", operation_attributes.num_repeats},
+                        {"lower_pages", page_map.lower_pages},
+                        {"rep_dim_pages", page_map.rep_dim_pages},
+                        {"batch", cb_batch},
+                    },
+                .runtime_arg_schema = {.runtime_arg_names = {"num_pages", "start_id"}},
+                .hw_config = ttnn::create_reader_datamovement_config(),
+            });
+        }
     }
-    reader_desc.compile_time_args = std::move(reader_ct_args);
 
-    // The writer takes its L1 stride from the CB, so only the output's aligned page is passed.
-    std::vector<uint32_t> writer_ct_args = {0, out_aligned, cb_batch};
-    TensorAccessorArgs(*dst_buffer).append_to(writer_ct_args);
-
-    KernelDescriptor writer_desc;
-    writer_desc.kernel_source = kWriterInterleaved;
-    writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_desc.core_ranges = split.all_cores;
-    writer_desc.compile_time_args = std::move(writer_ct_args);
-    writer_desc.config = WriterConfigDescriptor{};
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = PAGES_DFB,
+        .entry_size = dfb_entry_size,
+        .num_entries = dfb_num_entries,
+        .data_format_metadata = cb_data_format,
+    });
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = WRITER,
+        .source = kWriterInterleaved,
+        .dfb_bindings = {writer_pages},
+        .tensor_bindings = {writer_dst},
+        .compile_time_args = {{"write_size", write_size}, {"batch", write_batch}},
+        .runtime_arg_schema = {.runtime_arg_names = {"num_pages", "start_id"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    });
+    spec.work_units.push_back(
+        WorkUnitSpec{.name = "main", .kernels = {READER, WRITER}, .target_nodes = split.all_cores});
 
     uint32_t start = 0;
     for (size_t i = 0; i < split.cores_in_order.size(); ++i) {
         const auto& core = split.cores_in_order[i];
         const uint32_t n = split.work[i];
-        reader_desc.emplace_runtime_args(core, {src_buffer, n, start});
-        writer_desc.emplace_runtime_args(core, {dst_buffer, n, start});
+        AddRuntimeArgsForNode(reader_run_args.runtime_arg_values, core, {{"num_pages", n}, {"start_id", start}});
+        AddRuntimeArgsForNode(writer_run_args.runtime_arg_values, core, {{"num_pages", n}, {"start_id", start}});
         start += n;
     }
 
-    desc.kernels.push_back(std::move(reader_desc));
-    desc.kernels.push_back(std::move(writer_desc));
-    return desc;
+    run_args.kernel_run_args.push_back(std::move(reader_run_args));
+    run_args.kernel_run_args.push_back(std::move(writer_run_args));
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace ttnn::prim

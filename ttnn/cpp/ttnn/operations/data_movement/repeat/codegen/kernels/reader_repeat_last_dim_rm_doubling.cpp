@@ -3,35 +3,29 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
-#include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    uint32_t src_addr = get_arg_val<uint32_t>(0);
-    uint32_t num_pages = get_arg_val<uint32_t>(1);
-    uint32_t start_page = get_arg_val<uint32_t>(2);
+    const uint32_t num_pages = get_arg(args::num_pages);
+    const uint32_t start_page = get_arg(args::start_id);
 
-    constexpr uint32_t stick_size = get_compile_time_arg_val(0);
-    constexpr uint32_t in_read_size = get_compile_time_arg_val(1);
-    constexpr uint32_t out_l1_stride = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_id = get_compile_time_arg_val(3);
-    constexpr uint32_t NUM_REPEATS = get_compile_time_arg_val(4);
-    constexpr uint32_t BATCH = get_compile_time_arg_val(5);
-    constexpr auto src_args = TensorAccessorArgs<6>();
+    constexpr uint32_t stick_size = get_arg(args::stick_size);
+    constexpr uint32_t in_read_size = get_arg(args::in_read_size);
+    constexpr uint32_t out_l1_stride = get_arg(args::out_l1_stride);
+    constexpr uint32_t NUM_REPEATS = get_arg(args::num_repeats);
+    constexpr uint32_t BATCH = get_arg(args::batch);
     constexpr uint32_t row_bytes = stick_size * NUM_REPEATS;
     constexpr uint32_t seed_bytes = 32;
     constexpr uint32_t fill_bytes = seed_bytes < row_bytes ? seed_bytes : row_bytes;
     static_assert(stick_size == 2 || stick_size == 4 || stick_size == 8);
     static_assert(row_bytes % 4 == 0);
 
-    const auto s = TensorAccessor(src_args, src_addr);
+    const auto s = TensorAccessor(tensor::src);
     Noc noc;
-    CircularBuffer cb_in(cb_id);
-    UnicastEndpoint self_ep;
-    const uint32_t my_noc_x = my_x[noc.get_noc_id()];
-    const uint32_t my_noc_y = my_y[noc.get_noc_id()];
+    DataflowBuffer cb_in(dfb::out);
 
     uint32_t src_page = start_page;
     uint32_t pages_left = num_pages;
@@ -69,18 +63,18 @@ void kernel_main() {
                 }
             }
         }
+#if defined(ARCH_QUASAR)
+        // The seed stores go through the uncached alias; order them before the NoC self-reads below.
+        __asm__ __volatile__("fence" ::: "memory");
+#else
         asm volatile("" ::: "memory");
+#endif
 
         for (uint32_t len = seed_bytes; len < row_bytes; len *= 2) {
             const uint32_t n = (2 * len <= row_bytes) ? len : (row_bytes - len);
             for (uint32_t t = 0; t < batch; t++) {
-                const uint32_t l1_addr = l1_base + t * out_l1_stride;
-                noc.async_read(
-                    self_ep,
-                    cb_in,
-                    n,
-                    {.noc_x = my_noc_x, .noc_y = my_noc_y, .addr = l1_addr},
-                    {.offset_bytes = t * out_l1_stride + len});
+                const CoreLocalMem<uint32_t> row(l1_base + t * out_l1_stride);
+                noc.async_read(row, cb_in, n, {.offset_bytes = 0}, {.offset_bytes = t * out_l1_stride + len});
             }
             noc.async_read_barrier();
         }
