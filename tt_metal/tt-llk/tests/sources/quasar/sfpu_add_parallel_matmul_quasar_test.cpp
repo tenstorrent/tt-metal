@@ -177,10 +177,12 @@ using namespace ckernel::sfpu;
 
 #ifdef SRCS_FORCED_AHEAD_NOPS
 // The add op with SRCS_FORCED_AHEAD_NOPS SFPNOPs before each load phase, so the production SfpuSrcsOpBase<Op, 2>::run is
-// the code under test: it issues the in0 unpack of slice g+2 first, and that SrcS write meets the bank slice g still
-// holds while the SFPU thread waits in the NOPs. A wrong result means the write did not hold. Layouts without a split
-// release (calculate()) run unchanged. With THREE_PAIRS the op runs the three-pair order whatever its own trait says.
-// The CRTP base is this exact specialization (THREE_PAIRS included), so run() reads the unpack_pair_ahead below.
+// the code under test: it issues the unpacks as the op's unpack_pair_ahead says (false: the in0 unpack of slice g+2
+// first, so its SrcS write meets the bank slice g still holds, and the in1 unpack after load(); true: the whole pair of
+// slice g+3 after load()) while the SFPU thread waits in the NOPs. A wrong result means the SrcS write did not hold.
+// Layouts without a split release (calculate()) run unchanged. With THREE_PAIRS the op runs the three-pair order
+// whatever its own trait says. The CRTP base is this exact specialization (THREE_PAIRS included), so run() reads the
+// unpack_pair_ahead below.
 template <typename AddOp, bool THREE_PAIRS = false>
 struct ForcedAheadAddOp : SfpuSrcsOpBase<ForcedAheadAddOp<AddOp, THREE_PAIRS>, 2>
 {

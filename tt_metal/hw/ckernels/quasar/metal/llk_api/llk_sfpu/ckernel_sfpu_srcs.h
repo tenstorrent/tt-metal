@@ -72,7 +72,7 @@ struct SrcsLayout {
  *        load() and op_store(); it may supply init_op() and hw_clears_valids.
  *
  * A split op (see SfpuSrcsOpCommon) must set hw_clears_valids and declare unpack_pair_ahead; run() calls load() and
- * op_store() per slice with the next unpacks issued around load(). The done-bit rule it relies on is stated once, at
+ * op_store() per slice with the next unpacks issued around load(). The bank-release rule it relies on is stated once, at
  * split_release in ckernel_sfpu_add.h.
  *
  * @tparam Op: The op type deriving from this base.
@@ -88,10 +88,11 @@ struct SfpuSrcsOpBase {
 /** @brief What every SrcS pipeline shares. */
 template <typename Op>
 struct SfpuSrcsOpCommon {
-    // True when the op's own instructions release the SrcS banks (SFPLOADMACRO, or the SFPLOAD/SFPSTORE done bits).
+    // True when the op's own instructions release the SrcS banks (SFPLOADMACRO, or the SFPLOAD done bit and the
+    // srcs_wr_done SFPNOP).
     static constexpr bool hw_clears_valids = false;
     // True when the op has load() / op_store() phases instead of calculate() and releases the SrcS read bank on its last
-    // load (done=1). run() then issues the unpack ahead of the loads. The done-bit rule is in ckernel_sfpu_add.h
+    // load (done=1). run() then issues the unpack ahead of the loads. The bank-release rule is in ckernel_sfpu_add.h
     // (split_release).
     //
     // A split_release op must also declare `static constexpr bool unpack_pair_ahead` (no default, so a missing member

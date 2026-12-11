@@ -160,7 +160,9 @@ inline void SfpuSrcsOpBase<Op, 2>::run(const std::uint32_t num_tiles) {
     }();
     constexpr std::uint32_t ahead = Op::split_release ? (early_pair ? 3 : 2) : 1;
     if constexpr (Op::split_release) {
-        static_assert(Op::hw_clears_valids, "split_release ops release both SrcS banks with the done bits");
+        static_assert(
+            Op::hw_clears_valids,
+            "split_release ops release the SrcS banks themselves (SFPLOAD done bit, SFPNOP after the stores)");
         static_assert(slices >= ahead, "the prologue unpacks the first `ahead` slices, at most 3");
     }
     const std::uint32_t total = num_tiles * slices;
