@@ -96,6 +96,12 @@ constexpr uint32_t a_index(uint32_t i, uint32_t j) { return j * (j + 1) / 2 + i;
 constexpr uint32_t b_index(uint32_t i, uint32_t j) { return A_TILES + NT * j + i; }
 
 // SrcA = transpose(tile), SrcB = row 0 of beta^T broadcast; exact product (HiFi4).
+ALWI void prep_mul(uint32_t a, uint32_t b, uint32_t ta, uint32_t tb, uint32_t d) {
+    if constexpr ((SKIP & 2) == 0) {
+        mul_tiles_bcast_rows(a, b, ta, tb, d);
+    }
+}
+
 ALWI void prep_mul_init() {
     UNPACK((llk_unpack_AB_init<BroadcastType::ROW>(cb_k, cb_bt, ckernel::Transpose::Both)));
     MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::ROW, MathFidelity::HiFi4>(
@@ -109,9 +115,14 @@ constexpr bool ROW_MOP = get_compile_time_arg_val(1) != 0;
 // SFPU_SPLIT: the hi / lo split of (beta K)^T in DST on the SFPU (hi rounded to nearest) instead of a second multiply
 // and a subtraction of the packed hi.
 constexpr bool SFPU_SPLIT = get_compile_time_arg_val(4) != 0;
+// Timing probes only (wrong results): 1 no matmuls, 2 no prep arithmetic (the prep packs whatever DST holds).
+constexpr uint32_t SKIP = get_compile_time_arg_val(5);
 
 template <MathFidelity fidelity>
 ALWI void mm_rows(uint32_t in0, uint32_t i0, uint32_t j, uint32_t d, uint32_t rt, uint32_t n) {
+    if constexpr ((SKIP & 1) != 0) {
+        return;
+    }
     UNPACK((llk_unpack_AB_matmul_init(in0, cb_k, 0, 1, rt, 1)));
     MATH((llk_math_matmul_init<fidelity, MM_THROTTLE, ROW_MOP>(in0, cb_k, 0, 1, rt)));
     UNPACK(({
@@ -155,10 +166,12 @@ ALWI void prep_row(uint32_t s) {
         for (uint32_t c0 = 0; c0 < NT; c0 += 2) {
             prep_mul_init();
             tile_regs_acquire();
-            mul_tiles_bcast_rows(cb_k, cb_bt, ks + c0, 0, 0);
-            mul_tiles_bcast_rows(cb_k, cb_bt, ks + c0 + 1, 0, 1);
-            MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-            MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::stats_split_pair, 0, VectorMode::RC_custom)));
+            prep_mul(cb_k, cb_bt, ks + c0, 0, 0);
+            prep_mul(cb_k, cb_bt, ks + c0 + 1, 0, 1);
+            if constexpr ((SKIP & 2) == 0) {
+                MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+                MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::stats_split_pair, 0, VectorMode::RC_custom)));
+            }
             tile_regs_commit();
             tile_regs_wait();
             cb_reserve_back(cb_hi, 2);
@@ -174,7 +187,7 @@ ALWI void prep_row(uint32_t s) {
         prep_mul_init();
         tile_regs_acquire();
         for (uint32_t c = 0; c < NT; ++c) {
-            mul_tiles_bcast_rows(cb_v, cb_bt, c, 0, c);
+            prep_mul(cb_v, cb_bt, c, 0, c);
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -192,7 +205,7 @@ ALWI void prep_row(uint32_t s) {
 
     tile_regs_acquire();
     for (uint32_t c = 0; c < NT; ++c) {
-        mul_tiles_bcast_rows(cb_k, cb_bt, ks + c, 0, c);
+        prep_mul(cb_k, cb_bt, ks + c, 0, c);
     }
     tile_regs_commit();
     tile_regs_wait();
@@ -205,7 +218,7 @@ ALWI void prep_row(uint32_t s) {
 
     tile_regs_acquire();
     for (uint32_t c = 0; c < NT; ++c) {
-        mul_tiles_bcast_rows(cb_v, cb_bt, c, 0, c);
+        prep_mul(cb_v, cb_bt, c, 0, c);
     }
     tile_regs_commit();
     tile_regs_wait();
@@ -219,11 +232,11 @@ ALWI void prep_row(uint32_t s) {
 
     tile_regs_acquire();
     for (uint32_t c = 0; c < NT; ++c) {
-        mul_tiles_bcast_rows(cb_k, cb_bt, ks + c, 0, c);
+        prep_mul(cb_k, cb_bt, ks + c, 0, c);
     }
     sub_init(cb_zero, cb_hi, true);
     cb_wait_front(cb_hi, ks + NT);
-    for (uint32_t c = 0; c < NT; ++c) {
+    for (uint32_t c = 0; c < NT && (SKIP & 2) == 0; ++c) {
         sub_tiles(cb_zero, cb_hi, 0, ks + c, c);
     }
     tile_regs_commit();

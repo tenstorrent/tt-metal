@@ -374,6 +374,7 @@ def frame_statistics(
         reader_noc0,
         spread,
         _stats_sfpu_split(),
+        _stats_skip(),
     )
     if cache_key not in _frame_stats_programs:
         _frame_stats_programs[cache_key] = (
@@ -415,6 +416,12 @@ def frame_statistics(
 def _stats_sfpu_split() -> bool:
     """`OPENVDN_STATS_SFPU_SPLIT=1`: the statistics' hi / lo split in DST on the SFPU (frame_stats_compute.cpp)."""
     return os.environ.get("OPENVDN_STATS_SFPU_SPLIT", "0") == "1"
+
+
+def _stats_skip() -> int:
+    """`OPENVDN_STATS_SKIP` (timing probes only, wrong results): 1 no matmuls, 2 no prep arithmetic, 4 the L1 reader
+    reads no features (pushes its buffers as they are)."""
+    return int(os.environ.get("OPENVDN_STATS_SKIP", "0"))
 
 
 #: frame-statistics mesh programs by shape and options; the device is held so its id is not reused.
@@ -531,7 +538,7 @@ def _frame_stats_program(
             kernel_source=f"{KERNEL_DIR}/{'frame_stats_l1_reader.cpp' if l1 else 'frame_stats_reader.cpp'}",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=_accessor_args(beta) if l1 else place + _accessor_args(key, value, beta),
+            compile_time_args=_accessor_args(beta) + [_stats_skip() >> 2] if l1 else place + _accessor_args(key, value, beta),
             runtime_args=reader_rt,
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=read_noc),
         ),
@@ -547,7 +554,7 @@ def _frame_stats_program(
             kernel_source=f"{KERNEL_DIR}/frame_stats_compute.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=[chunk, int(row_mop), place[0], unit_chunks, int(_stats_sfpu_split())],
+            compile_time_args=[chunk, int(row_mop), place[0], unit_chunks, int(_stats_sfpu_split()), _stats_skip() & 3],
             runtime_args=compute_rt,
             config=_compute_config([24, 26, 27]),
         ),

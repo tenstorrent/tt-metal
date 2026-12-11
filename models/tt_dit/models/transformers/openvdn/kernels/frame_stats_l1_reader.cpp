@@ -11,7 +11,7 @@
 // tile c) has P cores k_units + (h 4 + c) P + j, core j the rows from first_j, n_j = base + (j < extra), tile row s of
 // frame f at tile f n_j + s - first_j. Tile t is at the buffer address + t 2048 on its core.
 //
-// Compile-time args: the tensor accessor args of beta.
+// Compile-time args: the tensor accessor args of beta, then SKIP (a timing probe: 1 reads no features).
 // Common runtime args: features buffer address (twice: k, v), beta address, then RT, k_units, P, base, extra, and
 // the conv cores' NoC coordinates (x | y << 16), in list order.
 // Runtime args: as frame_stats_reader.cpp.
@@ -64,6 +64,8 @@ void kernel_main() {
     const uint32_t segments = get_arg_val<uint32_t>(9);
 
     constexpr auto beta_args = TensorAccessorArgs<0>();
+    // Timing probe only (wrong results): 1 reads no features, the buffers are pushed as they are.
+    constexpr uint32_t SKIP = get_compile_time_arg_val(beta_args.next_compile_time_args_offset());
 
     Noc noc;
     DataflowBuffer k_buf(cb_k);
@@ -116,6 +118,7 @@ void kernel_main() {
             for (uint32_t j = 0; j < n; ++j) {
                 const uint32_t s = s0 + j;
                 // k: one read of the row's 4 contiguous tiles.
+                if constexpr (SKIP == 0) {
                 noc_async_read(
                     core_addr(h * RT + s, feat_addr + f * HEAD_TILES * TILE_BYTES),
                     k_l1 + j * HEAD_TILES * tile_bytes,
@@ -131,6 +134,7 @@ void kernel_main() {
                         core_addr(core, feat_addr + (f * nj + s - first) * TILE_BYTES),
                         v_l1 + (j * HEAD_TILES + c) * tile_bytes,
                         TILE_BYTES);
+                }
                 }
                 if (real_head) {
                     const uint32_t page = (beta_row_tile + s) * width + head / 32;
