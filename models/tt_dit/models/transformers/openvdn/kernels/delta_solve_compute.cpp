@@ -16,13 +16,15 @@
 // split parts stay in L1 between iterations.
 //
 // Compile-time args: iterations, has_alpha, split_t, e_split, units, main cores, grid width (this core's matrices as in
-// delta_solve_reader.cpp).
+// delta_solve_reader.cpp), dst_split (see kernel_main).
 
 #include <cstdint>
 
 #include "api/compute/cb_api.h"
 #include "api/compute/common.h"
+#include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/fill.h"
 #include "api/compute/eltwise_unary/negative.h"
@@ -31,6 +33,37 @@
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
+
+#ifdef TRISC_MATH
+#include "llk_math_eltwise_unary_sfpu_macros.h"
+#include "sfpi.h"
+
+namespace ckernel::sfpu {
+
+constexpr int TILE_VECS = 32;  // SFPU vectors in a 32x32 fp32 tile
+
+// DST tiles 0, 1 (plus tiles 2, 3 when ADD_LO) -> x; hi = bf16(x) rounded to nearest in tiles 0, 1, lo = x - hi
+// (exact in fp32) in tiles 2, 3.
+template <bool ADD_LO>
+__attribute__((noinline)) void vdn_split_pair() {
+#pragma GCC unroll 1
+    for (int v = 0; v < TILE_VECS; ++v) {
+#pragma GCC unroll 2
+        for (int t = 0; t < 2; ++t) {
+            sfpi::vFloat x = sfpi::dst_reg[t * TILE_VECS];
+            if constexpr (ADD_LO) {
+                x = x + sfpi::dst_reg[(t + 2) * TILE_VECS];
+            }
+            const sfpi::vFloat hi = sfpi::convert<sfpi::vFloat16b>(x, sfpi::RoundMode::Nearest);
+            sfpi::dst_reg[t * TILE_VECS] = hi;
+            sfpi::dst_reg[(t + 2) * TILE_VECS] = x - hi;
+        }
+        sfpi::dst_reg++;
+    }
+}
+
+}  // namespace ckernel::sfpu
+#endif  // TRISC_MATH
 
 namespace {
 
@@ -114,6 +147,23 @@ FORCE_INLINE void make_lo(uint32_t f32, uint32_t hi, uint32_t lo, uint32_t base)
     }
 }
 
+// DST tiles 0, 1 (+ tiles 2, 3 with add_lo) split in place: hi in 0, 1, lo (fp32) in 2, 3.
+template <bool ADD_LO>
+FORCE_INLINE void split_pair_in_dst() {
+    MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+    MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_split_pair<ADD_LO>, 0, VectorMode::RC_custom)));
+}
+
+// DST[0, 1] += half h (columns 2 h, 2 h + 1) of row block i of (a b), the a_lo b_lo term dropped (ct = 2 blocks).
+FORCE_INLINE void split_matmul_half(uint32_t a_hi, uint32_t a_lo, uint32_t b_hi, uint32_t b_lo, uint32_t i, uint32_t h) {
+    const uint32_t terms[3][2] = {{a_hi, b_hi}, {a_hi, b_lo}, {a_lo, b_hi}};
+    for (const auto& term : terms) {
+        reconfig_data_format<SrcOrder::Reverse>(term[0], term[1]);
+        matmul_block_init(term[0], term[1], 0, 2, 1, NT);
+        matmul_block_k(term[0], term[1], i * NT, 2 * h, 0, 0, 2, 1, NT, NT, NT);
+    }
+}
+
 // Split an fp32 matrix streamed through `in` (plus the identity on the diagonal tiles when `add_identity`) into
 // hi/lo. Leaves TILES tiles in each of hi and lo.
 FORCE_INLINE void split_input(uint32_t in, bool add_identity, uint32_t hi, uint32_t lo, bool negate = false) {
@@ -158,6 +208,10 @@ void kernel_main() {
     const bool in_main = index < main_cores;
     const uint32_t num_matrices = in_main ? units / main_cores + (index < units % main_cores ? 1 : 0) : 1;
     const bool has_alpha = get_compile_time_arg_val(1) != 0 && in_main;
+    // dst_split: E and X are split into hi / lo in DST on the SFPU (half row blocks of 2 tiles, the lo parts in DST
+    // tiles 2, 3), and X is kept as hi (bf16) + lo (fp32, exact) instead of fp32 + the two parts; without it the
+    // split goes through L1 (pack fp32, unpack it and the packed hi again, subtract on the SFPU, pack lo).
+    constexpr bool dst_split = get_compile_time_arg_val(7) != 0;
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_m_hi, cb_x_hi[0], cb_x32[0]);
     cb_wait_front(cb_const, 3);
@@ -168,6 +222,19 @@ void kernel_main() {
 
         // X0 = c I (c is bf16-exact, so X0's lo part is zero).
         uint32_t cur = 0;
+        if constexpr (dst_split) {  // hi = c I, lo = 0
+            for (uint32_t t = 0; t < TILES; ++t) {
+                tile_regs_acquire();
+                copy_to(cb_const, (t / NT == t % NT) ? START : ZEROS, 0);
+                copy_to(cb_const, ZEROS, 1);
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_to(0, cb_x_hi[cur]);
+                pack_to(1, cb_x32[cur]);
+                pack_to(1, cb_x_lo[cur]);
+                tile_regs_release();
+            }
+        } else {
         for (uint32_t t = 0; t < TILES; ++t) {
             tile_regs_acquire();
             copy_to(cb_const, (t / NT == t % NT) ? START : ZEROS, 0);
@@ -180,9 +247,83 @@ void kernel_main() {
         cb_wait_front(cb_x32[cur], TILES);
         cb_wait_front(cb_x_hi[cur], TILES);
         make_lo(cb_x32[cur], cb_x_hi[cur], cb_x_lo[cur], 0);
+        }
+        cb_wait_front(cb_x32[cur], TILES);
+        cb_wait_front(cb_x_hi[cur], TILES);
         cb_wait_front(cb_x_lo[cur], TILES);
 
-        for (uint32_t it = 0; it < iterations; ++it) {
+        for (uint32_t it = 0; it < iterations && dst_split; ++it) {
+            const uint32_t xlo32 = cb_x32[cur], x_hi = cb_x_hi[cur], x_lo = cb_x_lo[cur];
+            const uint32_t nxlo32 = cb_x32[1 - cur], nx_hi = cb_x_hi[1 - cur], nx_lo = cb_x_lo[1 - cur];
+            // E = I - M X: DST starts at I's half row block, the matmuls add (-M) X, the SFPU splits it.
+            for (uint32_t i = 0; i < NT; ++i) {
+                for (uint32_t h = 0; h < 2; ++h) {
+                    tile_regs_acquire();
+                    for (uint32_t c = 0; c < 2; ++c) {
+                        copy_to(cb_const, i == 2 * h + c ? IDENTITY : ZEROS, c);
+                    }
+                    split_matmul_half(cb_m_hi, cb_m_lo, x_hi, x_lo, i, h);
+                    split_pair_in_dst<false>();
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    pack_to(0, cb_e_hi);
+                    pack_to(1, cb_e_hi);
+                    if constexpr (e_split) {
+                        pack_to(2, cb_e_lo);
+                        pack_to(3, cb_e_lo);
+                    }
+                    tile_regs_release();
+                }
+            }
+            cb_wait_front(cb_e_hi, TILES);
+            if constexpr (e_split) {
+                cb_wait_front(cb_e_lo, TILES);
+            }
+            // X_next = X + X E: DST starts at X's hi half row block, its fp32 lo in tiles 2, 3 (added by the split,
+            // exact: X = hi + lo).
+            for (uint32_t i = 0; i < NT; ++i) {
+                for (uint32_t h = 0; h < 2; ++h) {
+                    tile_regs_acquire();
+                    for (uint32_t c = 0; c < 2; ++c) {
+                        copy_to(x_hi, i * NT + 2 * h + c, c);
+                        copy_to(xlo32, i * NT + 2 * h + c, 2 + c);
+                    }
+                    if constexpr (e_split) {
+                        split_matmul_half(x_hi, x_lo, cb_e_hi, cb_e_lo, i, h);
+                    } else {
+                        const uint32_t terms[2] = {x_hi, x_lo};
+                        for (const auto a : terms) {
+                            reconfig_data_format<SrcOrder::Reverse>(a, cb_e_hi);
+                            matmul_block_init(a, cb_e_hi, 0, 2, 1, NT);
+                            matmul_block_k(a, cb_e_hi, i * NT, 2 * h, 0, 0, 2, 1, NT, NT, NT);
+                        }
+                    }
+                    split_pair_in_dst<true>();
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    pack_to(0, nx_hi);
+                    pack_to(1, nx_hi);
+                    pack_to(2, nxlo32);
+                    pack_to(3, nxlo32);
+                    pack_to(2, nx_lo);
+                    pack_to(3, nx_lo);
+                    tile_regs_release();
+                }
+            }
+            cb_pop_front(cb_e_hi, TILES);
+            if constexpr (e_split) {
+                cb_pop_front(cb_e_lo, TILES);
+            }
+            cb_pop_front(xlo32, TILES);
+            cb_pop_front(x_hi, TILES);
+            cb_pop_front(x_lo, TILES);
+            cb_wait_front(nxlo32, TILES);
+            cb_wait_front(nx_hi, TILES);
+            cb_wait_front(nx_lo, TILES);
+            cur = 1 - cur;
+        }
+
+        for (uint32_t it = 0; it < iterations && !dst_split; ++it) {
             const uint32_t x32 = cb_x32[cur], x_hi = cb_x_hi[cur], x_lo = cb_x_lo[cur];
             const uint32_t nx32 = cb_x32[1 - cur], nx_hi = cb_x_hi[1 - cur], nx_lo = cb_x_lo[1 - cur];
             // E = I - M X, split (fp32 staging in cb_tmp): DST starts at I's row block and the matmuls add (-M) X.
@@ -256,8 +397,19 @@ void kernel_main() {
             for (uint32_t i = 0; i < NT; ++i) {
                 for (uint32_t j = 0; j < NT; ++j) {
                     tile_regs_acquire();
-                    copy_to(x32, i * NT + j, 0);
-                    copy_to(x32, j * NT + i, 1);
+                    if constexpr (dst_split) {  // X = hi + lo (fp32), both tiles
+                        copy_to(x_hi, i * NT + j, 0);
+                        copy_to(x32, i * NT + j, 1);
+                        add_binary_tile_init();
+                        add_binary_tile(0, 1, 0);
+                        copy_to(x_hi, j * NT + i, 1);
+                        copy_to(x32, j * NT + i, 2);
+                        add_binary_tile_init();
+                        add_binary_tile(1, 2, 1);
+                    } else {
+                        copy_to(x32, i * NT + j, 0);
+                        copy_to(x32, j * NT + i, 1);
+                    }
                     transpose_dest_init<true>();
                     transpose_dest<true>(1);
                     add_binary_tile_init();

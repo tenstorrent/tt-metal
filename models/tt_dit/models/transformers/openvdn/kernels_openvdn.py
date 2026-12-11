@@ -124,6 +124,7 @@ def delta_solve(
     extra: tuple[ttnn.Tensor, ttnn.Tensor, float] | None = None,
     split_transition: bool = False,
     e_split: bool = True,
+    dst_split: bool | None = None,
 ) -> tuple:
     """`vdn_factor_apply(alpha, a, b)` fused: `inv = (I + a)^-1`, returns `(Diag(alpha) inv, b inv)`.
 
@@ -141,7 +142,12 @@ def delta_solve(
 
     `e_split=False`: the update `X E` takes E as bf16 only (the residual form corrects it). Measured (job 272398): no
     faster per launch, and at the worst conditioning the transition 1.546e-2 RMSE/std against 1.53e-2 split, so the
-    default keeps the split."""
+    default keeps the split.
+
+    `dst_split` (default on, `OPENVDN_SOLVE_DST_SPLIT=0` turns it off): E and X split into bf16 hi / lo in DST on the
+    SFPU, X kept as hi + an fp32 lo, instead of through L1."""
+    if dst_split is None:
+        dst_split = os.environ.get("OPENVDN_SOLVE_DST_SPLIT", "1") != "0"
     device = a.device()
     shape = list(a.shape)
     assert shape[-2:] == [128, 128] and list(b.shape) == shape, f"delta_solve: a {shape}, b {list(b.shape)}"
@@ -181,13 +187,13 @@ def delta_solve(
     # No per-core runtime args (in eager mode each core's args are host dispatch time on every device): core i of the
     # grid (row-major, as `_cores` lays them out) takes the main set's matrices `_split_work` deals it, or, past the
     # main cores, extra matrix `i - main_cores`. Buffer addresses go in as common args, set per call.
-    key = (id(device), tuple(shape), None if shape2 is None else tuple(shape2), has_alpha, split, e_split, iterations)
+    key = (id(device), tuple(shape), None if shape2 is None else tuple(shape2), has_alpha, split, e_split, iterations, dst_split)
     if key not in _solve_programs:
         _solve_programs[key] = (
             device,
             _delta_solve_program(
                 a, b, alpha, constants, transition, injection, transition_lo, units, main_cores, units2, iterations,
-                has_alpha, split, e_split,
+                has_alpha, split, e_split, dst_split,
             ),
         )
     prog = _solve_programs[key][1]
@@ -216,7 +222,7 @@ _solve_programs: dict[tuple, tuple[ttnn.MeshDevice, ttnn.ProgramDescriptor]] = {
 
 def _delta_solve_program(
     a, b, alpha, constants, transition, injection, transition_lo, units, main_cores, units2, iterations, has_alpha,
-    split, e_split,
+    split, e_split, dst_split,
 ) -> ttnn.ProgramDescriptor:
     device = a.device()
     grid = device.compute_with_storage_grid_size()
@@ -265,7 +271,7 @@ def _delta_solve_program(
             kernel_source=f"{KERNEL_DIR}/delta_solve_compute.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=[iterations, int(has_alpha), int(split), int(e_split)] + place,
+            compile_time_args=[iterations, int(has_alpha), int(split), int(e_split)] + place + [int(dst_split)],
             runtime_args=ttnn.RuntimeArgs(),
             config=_compute_config([0, 1, 2, 3, 6, 7, 20]),
         ),
