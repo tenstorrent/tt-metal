@@ -4,7 +4,7 @@
 
 #include "mpi_distributed_context.hpp"
 #include "dtype_size.hpp"
-#include "sub_context_ranks.hpp"
+#include "sub_context_checks.hpp"
 #include <mpi.h>
 #include <mpi-ext.h>
 
@@ -645,12 +645,9 @@ ContextPtr MPIContext::make_sub_context(ttsl::Span<int> ranks, const char* strin
 ContextPtr MPIContext::create_sub_context(ttsl::Span<int> ranks) const { return make_sub_context(ranks, nullptr); }
 
 ContextPtr MPIContext::create_sub_context(ttsl::Span<int> ranks, std::string_view tag) const {
+    check_sub_context_tag(tag);
 #if TT_HAS_MPI_COMM_CREATE_FROM_GROUP
-    TT_FATAL(
-        !tag.empty() && tag.size() < MPI_MAX_STRINGTAG_LEN,
-        "create_sub_context: the tag must be 1 to {} characters, got {}",
-        MPI_MAX_STRINGTAG_LEN - 1,
-        tag.size());
+    static_assert(kMaxSubContextTagLength < MPI_MAX_STRINGTAG_LEN);
     const std::string tag_string(tag);  // NUL-terminated for MPI
     return make_sub_context(ranks, tag_string.c_str());
 #else

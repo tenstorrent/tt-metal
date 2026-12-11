@@ -262,6 +262,8 @@ public:
     // the MPI library goes through the process launcher), so it suits contexts made rarely. Every listed rank passes
     // the same tag. Needs MPI_Comm_create_from_group (MPI 4, or Open MPI 5) and throws without it.
     [[nodiscard]] virtual ContextPtr create_sub_context(ttsl::Span<int> ranks, std::string_view tag) const = 0;
+    // The longest string tag create_sub_context takes, on every context.
+    static constexpr std::size_t kMaxSubContextTagLength = 255;
     virtual void translate_ranks_to_other_ctx(
         ttsl::Span<int> ranks, const ContextPtr& other_ctx, ttsl::Span<int> translated_ranks) const = 0;
     //--- Error handling -----------------------------------------------------

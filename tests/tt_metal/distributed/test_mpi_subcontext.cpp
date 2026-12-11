@@ -35,6 +35,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <tt_stl/span.hpp>
 
@@ -498,6 +499,18 @@ TEST(MpiSubContext, CreateSubContextRefusesBadListsBeforeAnyMessage) {
         if (size > 1) {
             EXPECT_THROW((void)make({without_me.data(), without_me.size()}), std::invalid_argument);
         }
+    }
+    world->barrier();
+}
+
+TEST(MpiSubContext, CreateSubContextRefusesBadTagsBeforeAnyMessage) {
+    // An empty tag, one with a NUL (MPI would read it up to the NUL, so "a\0b" and "a\0c" would be one tag) and one
+    // past the limit are refused on every context alike, each rank on its own.
+    const auto& world = multihost::DistributedContext::get_current_world();
+    std::array<int, 1> self = {*world->rank()};
+    const std::string too_long(multihost::DistributedContext::kMaxSubContextTagLength + 1, 'x');
+    for (const std::string_view tag : {std::string_view{}, std::string_view("a\0b", 3), std::string_view(too_long)}) {
+        EXPECT_THROW((void)world->create_sub_context({self.data(), self.size()}, tag), std::invalid_argument);
     }
     world->barrier();
 }

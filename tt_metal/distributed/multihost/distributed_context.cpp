@@ -15,11 +15,12 @@
 #include <typeinfo>
 #include <vector>
 
+#include <fmt/format.h>
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
 
 #include "single_host_context.hpp"
-#include "sub_context_ranks.hpp"
+#include "sub_context_checks.hpp"
 #if defined(OPEN_MPI)
 #include "mpi_distributed_context.hpp"
 #endif
@@ -160,6 +161,16 @@ void check_sub_context_ranks(ttsl::Span<int> ranks, int size, int self) {
         }
         listed << "]";
         throw std::invalid_argument("create_sub_context: the list " + listed.str() + " " + problem);
+    }
+}
+
+void check_sub_context_tag(std::string_view string_tag) {
+    if (string_tag.empty() || string_tag.size() > DistributedContext::kMaxSubContextTagLength ||
+        string_tag.find('\0') != std::string_view::npos) {
+        throw std::invalid_argument(fmt::format(
+            "create_sub_context: the string tag must be 1 to {} characters without a NUL, got {} characters",
+            DistributedContext::kMaxSubContextTagLength,
+            string_tag.size()));
     }
 }
 

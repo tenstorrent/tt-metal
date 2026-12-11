@@ -119,6 +119,9 @@ TEST(SingleHostContextTest, CommunicatorManagementStaysSingleRank) {
     ASSERT_NE(tagged, nullptr);
     EXPECT_EQ(*tagged->size(), 1);
     EXPECT_THROW((void)single_host_context.create_sub_context(two_ranks, "tt-metal.test.tag"), std::invalid_argument);
+    EXPECT_THROW((void)single_host_context.create_sub_context(self, std::string_view{}), std::invalid_argument);
+    EXPECT_THROW(
+        (void)single_host_context.create_sub_context(self, std::string_view("a\0b", 3)), std::invalid_argument);
 
     std::array<int, 1> translated = {-1};
     single_host_context.translate_ranks_to_other_ctx(self, duplicate, translated);
