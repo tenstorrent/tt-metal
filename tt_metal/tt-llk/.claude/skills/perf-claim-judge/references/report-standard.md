@@ -52,3 +52,18 @@ One row per claim. Use the PR's own words for the claim.
 
 - What did not run (for example ttnn tests, per-layer functional runs, other architectures).
 - What would change the verdict.
+
+# PR description
+
+Every perf PR the judge writes has this shape, and nothing else:
+
+- **Title:** `[LLK][BH]` or `[LLK][WH]`, the op, the measured gain, then what changed.
+  Example: `[LLK][BH] Pack untilize −44 %: PACR address modes and one L1 stream per face pair`.
+- **Perf:** the table first: every perf point of each test, geomean change with its 95 % CI for TILE_LOOP and
+  KERNEL, points faster and slower.
+- **How:** a few short bullets that say what the hardware now does less of. No long text.
+- **Sources:** the CI run links (before and after, two runs each), and one line per cycle-exact simulation with
+  the counts that explain the gain.
+- **Repro:** the commands that measure base and PR on a board.
+
+Do not add a commit list, a risk section, a stack section or a generated-by footer.

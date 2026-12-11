@@ -53,7 +53,7 @@ floor and a cycle-exact trace explains it.
 | J3 product impact | op time in ttnn, share of a model token | Tracy capture of a model that uses the op. A large kernel gain on a small share of the token is a small product gain; say so. |
 | J4 localize | gain per layer, per thread | Split into one-topic layers (start from the PR's own commits). Measure each layer, then `judge_compare.py base l1 l2 ... head`. ISOLATE run types give the thread. Simulators for the mechanism, see below. |
 | J5 minimize | Pareto table: lines kept vs gain kept | Drop layers that give no gain and are not needed by a kept layer. Measure the reduced stack as one arm; it must keep ≥ 90 % of the log gain and pass J1. |
-| J6 split + explain | the stack, one description per PR | One topic per PR. Each layer compiles, passes tests and has its own numbers on the target base. Description: what, why (mechanism), numbers, risk. |
+| J6 split + explain | the stack, one description per PR | One reviewer group per PR. Each PR compiles, passes tests and has its own numbers on the target base. Description in the [PR description](references/report-standard.md#pr-description) format. |
 | J7 report | report to the standard + verdict per claim | Publish it as a page for the user. |
 
 ## Simulators (J4)
