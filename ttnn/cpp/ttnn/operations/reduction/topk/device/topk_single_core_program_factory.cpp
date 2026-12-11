@@ -5,9 +5,9 @@
 #include "ttnn/operations/reduction/topk/device/topk_device_operation.hpp"
 #include "ttnn/operations/reduction/topk/device/topk_utils.hpp"
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/math.hpp>
-#include "tt-metalium/work_split.hpp"
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include "tt-metalium/utils/work_split.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 #include <string>
@@ -18,9 +18,7 @@ using namespace tt::tt_metal;
 namespace ttnn::prim {
 
 ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKSingleCoreProgramFactory::create_program_artifacts(
-    const TopkParams& operation_attributes,
-    const TopkInputs& tensor_args,
-    std::tuple<Tensor, Tensor>& tensor_return_value) {
+    const TopkParams& operation_attributes, const TopkInputs& tensor_args, tensor_return_value_t& tensor_return_value) {
     const auto& args = operation_attributes;
     auto& output_tensors = tensor_return_value;
     // Tensor references
@@ -295,6 +293,11 @@ ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKSingleCoreProg
         .runtime_arg_schema = {.runtime_arg_names = {"id", "work_per_core"}},
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
+    if (args.prefetcher_signal_addr.has_value()) {
+        // Validation leaves one core writing every output, so its writer raises the signal once.
+        writer.compiler_options.defines.emplace(
+            "TOPK_PREFETCHER_SIGNAL_ADDR", std::to_string(args.prefetcher_signal_addr.value()));
+    }
 
     // fp32 input: unpack the value-holding buffers straight to a 32-bit dest register so the sort's
     // default SFPLOAD mode resolves to FP32 and compares full-precision values. These are keyed by

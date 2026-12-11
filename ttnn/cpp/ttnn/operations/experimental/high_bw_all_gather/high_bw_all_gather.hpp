@@ -6,7 +6,7 @@
 
 #include <optional>
 
-#include <tt-metalium/sub_device_types.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
 #include "ttnn/global_semaphore.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
@@ -32,6 +32,7 @@ Tensor high_bw_all_gather(
     // gathered dim; the reader derives the extent from it. Mutually exclusive with gathered_dim_size.
     const std::optional<Tensor>& gathered_prefix_tensor = std::nullopt,
     uint32_t gathered_slab_global = 0,
+    uint32_t gathered_active_below = 0,
     const std::optional<GlobalSemaphore>& ready_semaphore = std::nullopt,
     const std::optional<GlobalSemaphore>& data_valid_semaphore = std::nullopt,
     // Full-mesh mode (cluster_axis == nullopt) only: the mesh axis that is OUTERMOST in the gathered

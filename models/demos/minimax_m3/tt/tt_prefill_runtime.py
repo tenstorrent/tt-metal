@@ -30,17 +30,25 @@ tests/galaxy_prefill_kv_pcc.py (cache readback + RoPE swizzle convention).
 """
 
 import time
+from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional
 
+import numpy as np
 import torch
 from loguru import logger
 
 import ttnn
+from models.common.multimedia_store.reader import FetchRequest, StoreUnavailable
 from models.common.utils import block_cyclic_reorder
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens
-from models.demos.common.prefill.prefill_chunk import PrefillChunk, validate_chunks
+from models.demos.common.prefill.media.plan import plan_media_splice
+from models.demos.common.prefill.media.splice import MediaSpliceBuffers
+from models.demos.common.prefill.media.stub_keys import stub_media_key
+from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk, validate_chunks
+from models.demos.minimax_m3.multimodal import format as media_format
+from models.demos.minimax_m3.tt.residual import activation_mapper
 from models.demos.minimax_m3.utils.general_utils import sparse_attention_freq
 
 
@@ -99,15 +107,42 @@ class TtPrefillRuntimeConfig:
         return self.mesh_shape[self.tp_axis]
 
 
+def _image_rows(key: bytes, buf, hidden: int) -> np.ndarray | ValueError:
+    try:
+        kind = media_format.Header.read(buf).kind
+        if kind != "image":
+            raise ValueError(f"media key {key.hex()} holds {kind!r}, not image rows")
+        return media_format.embeddings(buf, hidden)
+    except ValueError as e:
+        return e.with_traceback(None)  # kept past this call: drop the frames
+
+
+def _fetch_media(reader, hidden: int, keys: list[bytes], failures: Counter) -> dict[bytes, np.ndarray | Exception]:
+    """Each key's image rows, or the error that keeps it from being spliced, from one fetch_batch. An error that fails
+    the whole fetch is every key's, and counts once in failures["batch_failed"]."""
+    try:
+        got = reader.fetch_batch([FetchRequest(k) for k in keys])
+    except StoreUnavailable as e:
+        failures["batch_failed"] += 1
+        return dict.fromkeys(keys, StoreUnavailable(str(e)))  # kept past this call: a copy without frames
+    return {k: v if isinstance(v, Exception) else _image_rows(k, v, hidden) for k, v in zip(keys, got, strict=True)}
+
+
 class TtPrefillRuntime:
     """Single-rank prefill execution lifecycle: build model -> compile(kv_cache) ->
     prefill_chunk(chunk, kv_cache). Owns the SP=8 × TP=4 ``Model``; the KV cache is engine-owned and
     passed into every call."""
 
-    def __init__(self, mesh_device, hf_config, state_dict: dict, config: TtPrefillRuntimeConfig):
+    def __init__(
+        self, mesh_device, hf_config, state_dict: dict, config: TtPrefillRuntimeConfig, media_embedding_reader=None
+    ):
+        """media_embedding_reader: the first rank's EmbeddingReader (models/common/multimedia_store/reader.py), which media
+        embedding injection reads; None without multimodal input."""
         self.mesh_device = mesh_device
         self.hf_config = hf_config
         self.config = config
+        self.media_embedding_reader = media_embedding_reader
+        self._media_splice_buffers = None
 
         assert (
             config.max_seq_len % config.chunk_size == 0
@@ -129,6 +164,12 @@ class TtPrefillRuntime:
         self._on_layer_complete = None
         # Per-layer completion sink for pipelined prefill, registered via set_layer_completion_sink().
         self._layer_completion_sink = None
+        # Where a chunk whose media cannot be served is reported (chunk_failed); None raises instead.
+        self._chunk_failure_sink = None
+        # Chunks failed for their media, by the error's class: Missing, ValueError (a key or range the store rejects,
+        # or a value that is not image rows of the ref's size) and StoreUnavailable. Also batch_failed: fetches that
+        # failed as a whole, once each.
+        self.media_failures = Counter()
 
         # The Model builds `hf_config.num_hidden_layers` decoder layers, but the KV cache (and gather /
         # PCC) is sized to `config.num_layers`. Pin them equal so a partial-model run (PREFILL_NUM_LAYERS
@@ -253,8 +294,16 @@ class TtPrefillRuntime:
             self.model.release_sub_device_managers()
 
     def release_trace(self) -> None:
-        """The prefill runner's pre-close hook. M3 has no trace; this releases the sub-device managers."""
-        self.release_sub_device_managers()
+        """The prefill runner's pre-close hook. M3 has no trace; this releases the sub-device managers and closes the
+        media embedding reader. A failed close is logged, not raised."""
+        try:
+            self.release_sub_device_managers()
+        finally:
+            if self.media_embedding_reader is not None:
+                try:
+                    self.media_embedding_reader.close()
+                except Exception:
+                    logger.exception("[minimax_m3] closing the media embedding reader")
 
     def make_placeholder_activation(self) -> ttnn.Tensor:
         """Zero hidden-state activation matching the decoder-layer-boundary residual and the D2D receiver
@@ -264,10 +313,6 @@ class TtPrefillRuntime:
         stand-in for a non-first pipeline rank, which receives the real activation over the D2D socket at
         run time."""
         cfg = self.config
-        dims = [None, None]
-        dims[cfg.sp_axis] = 2  # seq across SP rows
-        if cfg.pipeline_activation_emb_tp_sharded:
-            dims[cfg.tp_axis] = 3  # emb across TP cols (else replicated on tp -> left None)
         zeros = torch.zeros(1, 1, cfg.forward_tokens_budget, self.hf_config.hidden_size, dtype=torch.bfloat16)
         return ttnn.from_torch(
             zeros,
@@ -275,7 +320,13 @@ class TtPrefillRuntime:
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, dims=tuple(dims), mesh_shape=cfg.mesh_shape),
+            mesh_mapper=activation_mapper(
+                self.mesh_device,
+                mesh_shape=cfg.mesh_shape,
+                sp_axis=cfg.sp_axis,
+                tp_axis=cfg.tp_axis,
+                emb_tp_sharded=cfg.pipeline_activation_emb_tp_sharded,
+            ),
         )
 
     def make_chunk_input(self, token_ids: list, actual_start: int = 0) -> ttnn.Tensor:
@@ -318,16 +369,96 @@ class TtPrefillRuntime:
             mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, mesh_shape=cfg.mesh_shape, dims=(cfg.sp_axis, None)),
         )
 
-    def _embed_tokens(self, tokens: ttnn.Tensor) -> ttnn.Tensor:
+    def _embed_tokens(self, tokens: ttnn.Tensor, media_fn=None) -> ttnn.Tensor:
         """Embed the SP-sharded tokens into the bf16 hidden state the layers consume, delegating to the
         model's TtParallelEmbedding. Returns [1, 1, s_local, emb_dim] full hidden TP-replicated, or
         [1, 1, s_local, emb_dim/tp] under M3_SHARDED_RESIDUAL — whichever the residual-stream contract
         is (tt/residual.py); bf16 (not bf8) preserves dynamic range. The sharding (2D vocab+hidden by
         default, or 1D hidden-only) and its CCL live in the module (tt/parallel_embedding.py)."""
-        x = self.model.embedding(tokens)
+        x = self.model.embedding(tokens, media_fn=media_fn)
         if len(x.shape) == 3:
             x = ttnn.unsqueeze_to_4D(x)
         return x
+
+    def _warm_media(self, chunk: int, n_chunks: int) -> None:
+        """Compile the splice. The media hook is a lookup into the table and a where, and the buffers' shapes depend
+        only on the forward's size, so one embedding call with one image row covers every forward. The row is zeros,
+        so the store need not be reachable at compile time."""
+        chunks = [PrefillChunk(k, 0, chunk) for k in range(n_chunks)]
+        ref = MediaRef(0, 0, 1, stub_media_key(1, 0))
+        zeros = np.zeros((1, self.hf_config.hidden_size), np.uint16)
+        inp = self.make_forward_input([[0] * chunk] * n_chunks, [0] * n_chunks)
+        try:
+            x = self._embed_tokens(inp, media_fn=lambda: self._media_splice(chunks, [ref], rows_of=lambda r: zeros))
+            ttnn.deallocate(x)
+        finally:
+            ttnn.deallocate(inp)
+
+    def _media_splice(self, chunks: list, media_refs: list, rows_of=None):
+        """The forward's image rows per SP row, refilled into buffers allocated on the first call. rows_of(ref) gives
+        a ref's rows; by default they are read from media_embedding_reader.
+
+        A chunk with an image that cannot be served fails its request alone: it is reported through
+        _chunk_failure_sink, its image positions keep their token embeddings, and the other chunks splice as usual.
+        This runs in the embedding, before the forward's first layer, which is when the consumer needs the report. It
+        is sent once refill has copied the other chunks' rows: a full ring can hold it past the store's lease on the
+        fetched values."""
+        if not media_refs:
+            return None
+        sink = self._chunk_failure_sink
+        failed = {}  # chunk index -> the first error among its refs
+        if rows_of is None:
+            keys = list(dict.fromkeys(ref.media_key for ref in media_refs))
+            got = _fetch_media(self.media_embedding_reader, self.hf_config.hidden_size, keys, self.media_failures)
+            for ref in media_refs:
+                rows = got[ref.media_key]
+                if isinstance(rows, Exception):
+                    failed.setdefault(ref.chunk_index, rows)
+                elif len(rows) != ref.num_tokens:
+                    failed.setdefault(ref.chunk_index, ValueError(f"{ref}: stored value has {len(rows)} tokens"))
+            if failed and sink is None:
+                raise next(iter(failed.values()))
+            rows_of = lambda ref: got[ref.media_key]
+
+        def report_failed():
+            for k, e in failed.items():
+                c = chunks[k]
+                self.media_failures[type(e).__name__] += 1
+                logger.error(
+                    f"prefill: failing slot {c.slot_id} chunk [{c.actual_start}, {c.actual_end}): {e!r}; "
+                    f"media failures so far: {dict(self.media_failures)}"
+                )
+                sink.chunk_failed(c.slot_id, c.actual_start, c.actual_end)
+
+        media_refs = [ref for ref in media_refs if ref.chunk_index not in failed]
+        if not media_refs:
+            report_failed()
+            return None
+        cfg = self.config
+        by_position = not self.model.embedding.shard_vocab_on_sp
+        plan = plan_media_splice(
+            media_refs,
+            chunks,
+            rows_of,
+            cfg.sp_factor,
+            cfg.chunk_size // cfg.sp_factor,
+            by_position,
+        )
+        buffers = self._media_splice_buffers
+        if buffers is None:
+            buffers = self._media_splice_buffers = MediaSpliceBuffers(
+                self.mesh_device,
+                sp=cfg.sp_factor,
+                hidden=self.hf_config.hidden_size,
+                s_total=plan.is_img.numel(),
+                mesh_shape=cfg.mesh_shape,
+                sp_axis=cfg.sp_axis,
+                tp_axis=cfg.tp_axis,
+                by_position=by_position,
+            )
+        buffers.refill(plan)
+        report_failed()
+        return buffers
 
     def compile(self, kv_cache) -> None:
         """Warm the program cache so no served forward pays a first-run JIT.
@@ -368,6 +499,8 @@ class TtPrefillRuntime:
         for chunks in plan:
             inp = self.make_forward_input([[0] * chunk] * n_chunks, [c.actual_start for c in chunks])
             self.prefill_forward(inp, kv_cache, chunks)
+        if cfg.is_first_rank and self.media_embedding_reader is not None:
+            self._warm_media(chunk, n_chunks)
         ttnn.synchronize_device(self.mesh_device)
         warmup_ms = (time.perf_counter() - t0) * 1000.0
         logger.info(f"[prefill timing] task_id=WARMUP variants={len(plan)} runtime.compile() = {warmup_ms:.2f} ms")
@@ -387,6 +520,7 @@ class TtPrefillRuntime:
         skip_lm_head: bool = True,
         get_last_token: int = -1,
         metadata_msg=None,
+        media_refs=(),
     ):
         """Prefill ONE chunk ``[actual_start, actual_end)`` into slot ``slot_id``: ``prefill_forward`` with a
         single chunk (forward_tokens_budget == chunk_size). See prefill_forward for the arguments."""
@@ -401,6 +535,7 @@ class TtPrefillRuntime:
             skip_lm_head=skip_lm_head,
             get_last_token=get_last_token,
             metadata_msg=metadata_msg,
+            media_refs=media_refs,
         )
 
     def prefill_forward(
@@ -415,6 +550,7 @@ class TtPrefillRuntime:
         skip_lm_head: bool = True,
         get_last_token: int = -1,
         metadata_msg=None,
+        media_refs=(),
     ):
         """Prefill ONE forward of ``forward_tokens_budget // chunk_size`` ``chunks`` (common/prefill/prefill_chunk.py) into the
         engine-owned ``kv_cache``. Norms, projections and the MoE run once on all rows; the attention core
@@ -448,6 +584,8 @@ class TtPrefillRuntime:
                 (set_layer_completion_sink).
             record_dev: the forward's metadata tensor, unused here.
             metadata_msg: the forward's raw socket metadata tensor, sent as the D2H ack record.
+            media_refs: first rank only, the forward's MediaRefs (common/prefill/prefill_chunk.py); their image
+                positions take the stored embeddings media_embedding_reader returns instead of the token embeddings.
         """
         assert d2h_service is None or (
             metadata_msg is not None and len(chunks) == 1
@@ -470,9 +608,13 @@ class TtPrefillRuntime:
         # First rank embeds the SP-sharded tokens. On a non-first rank the input is already the upstream
         # hidden state, fed straight in — the first decoder layer frees it, so don't deallocate it here.
         if cfg.is_first_rank:
-            x_embd = self._embed_tokens(input_tensor)
-            ttnn.deallocate(input_tensor)
+            media_fn = (lambda: self._media_splice(chunks, media_refs)) if media_refs else None
+            try:
+                x_embd = self._embed_tokens(input_tensor, media_fn=media_fn)
+            finally:
+                ttnn.deallocate(input_tensor)
         else:
+            assert not media_refs, "media is spliced on the first rank only"
             x_embd = input_tensor
 
         # Whole-cache indexed rope built once (self.rope_indexed); the indexed op picks each chunk's rows
@@ -527,7 +669,11 @@ class TtPrefillRuntime:
         """Register the completion sink for pipelined prefill, fired per layer for each non-empty chunk of the
         prefill_forward() call."""
         assert self.compiled, "Call compile() before set_layer_completion_sink()"
-        self._layer_completion_sink = sink
+        self._layer_completion_sink = self._chunk_failure_sink = sink
+
+    def set_chunk_failure_sink(self, sink) -> None:
+        """Register where chunk_failed goes when layer acks travel as D2H records rather than through a sink."""
+        self._chunk_failure_sink = sink
 
     def set_d2h_ack_service(self, service) -> None:
         """The runner calls this only for traced runtimes; this one takes the service per forward in prefill_forward."""

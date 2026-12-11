@@ -6,6 +6,7 @@
 
 #include <initializer_list>
 #include <tt_stl/move_only_function.hpp>
+#include <tt_stl/optional_reference.hpp>
 #include <tt_stl/span.hpp>
 #include <cstddef>
 #include <cstdint>
@@ -21,15 +22,15 @@
 #include <vector>
 
 #include <hostdevcommon/common_values.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/dispatch_core_common.hpp>
-#include <tt-metalium/hal_types.hpp>
-#include <tt-metalium/mesh_config.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/mesh_device_view.hpp>
-#include <tt-metalium/mesh_trace_id.hpp>
-#include <tt-metalium/sub_device_types.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/dispatch_core_config.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#include <tt-metalium/mesh/mesh_config.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/mesh/mesh_device_view.hpp>
+#include <tt-metalium/vocabulary/mesh_trace_id.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
 // UMD: re-exports tt::ARCH (used in MeshDevice::arch return type).
 #include <tt-umd/types/arch.hpp>
 // UMD: re-exports CoreType (used in MeshDevice::virtual_core_from_logical_core parameter).
@@ -57,6 +58,10 @@ class ThreadPool;
 struct TraceDescriptor;
 
 namespace distributed {
+
+namespace multihost {
+class DistributedContext;
+}  // namespace multihost
 
 class MeshCommandQueue;
 class MeshDeviceView;
@@ -164,6 +169,7 @@ public:
     const std::set<CoreCoord>& ethernet_cores() const override;
     uint32_t get_noc_unicast_encoding(uint8_t noc_index, const CoreCoord& core) const override;
     uint32_t get_noc_multicast_encoding(uint8_t noc_index, const CoreRange& cores) const override;
+    [[deprecated("SystemMemoryManager was removed; see IDevice::sysmem_manager().")]]
     SystemMemoryManager& sysmem_manager() override;
 
     // MeshTrace Internal APIs - these should be used to deprecate the single device backed trace APIs
@@ -240,6 +246,11 @@ public:
     std::vector<IDevice*> get_devices() const;
     tt_fabric::FabricNodeId get_fabric_node_id(const MeshCoordinate& coord) const;
 
+    // Sub-context over the ranks driving this mesh's devices, or nullopt when this rank drives all of them. Created on
+    // first use, collectively across the co-owners. The mesh owns the context: the reference is valid only while the
+    // mesh is alive, and ownership is not shared with the caller.
+    ttsl::optional_reference<const multihost::DistributedContext> coowner_context() const;
+
     DeviceIds get_device_ids() const;
 
     size_t num_devices() const;
@@ -310,9 +321,14 @@ public:
 
     // This method will get removed once in favour of the ones in IDevice* and TT-Mesh bringup
     // These are prefixed with "mesh_" to avoid conflicts with the IDevice* methods
-    // If cq_id is not provided, the queue selected through the deprecated PushCurrentCommandQueueIdForThread is
-    // returned (command queue 0 if none). Prefer passing cq_id explicitly: TTNN and Metal-internal code always do,
-    // and the implicit selection will be removed together with the deprecated Push/Pop/Get functions.
+    // Returns the mesh command queue with the given id.
+    MeshCommandQueue& mesh_command_queue(uint8_t cq_id) const;
+
+    // Returns the mesh command queue with the given id, or, if cq_id is not provided, the queue selected through the
+    // deprecated PushCurrentCommandQueueIdForThread (command queue 0 if none). Kept for API stability.
+    [[deprecated(
+        "Metal is moving away from implicit (thread-local) command queue selection. Pass the command queue id "
+        "explicitly as a uint8_t: mesh_command_queue(cq_id). This overload will be removed after 2026-12-31.")]]
     MeshCommandQueue& mesh_command_queue(std::optional<uint8_t> cq_id = std::nullopt) const;
 
     // Currently expose users to the dispatch thread pool through the MeshDevice

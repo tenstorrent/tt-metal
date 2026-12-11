@@ -9,15 +9,15 @@
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/operations/matmul/device/config/matmul_program_config.hpp"
 #include "ttnn/operations/matmul/device/utilities/matmul_utilities.hpp"
-#include "tt-metalium/hal_types.hpp"
+#include "tt-metalium/vocabulary/hal_types.hpp"
 #include "tt-metalium/experimental/global_circular_buffer.hpp"
 #include "tt-metalium/experimental/prefetcher_pipe.hpp"
 #include "ttnn/global_circular_buffer.hpp"
 #include "ttnn/prefetcher_pipe.hpp"
-#include "tt-metalium/work_split.hpp"
+#include "tt-metalium/utils/work_split.hpp"
 #include "tt_stl/reflection.hpp"
 #include "tt_stl/unreachable.hpp"
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 namespace ttnn::prim {
 
@@ -2758,15 +2758,9 @@ MatmulDeviceOperation::program_factory_t MatmulDeviceOperation::select_program_f
             } else if constexpr (std::is_same_v<T, operations::matmul::MatmulMultiCoreReuseMultiCastProgramConfig>) {
                 return MatmulMultiCoreReuseMcast2DProgramFactory{};
             } else if constexpr (std::is_same_v<T, operations::matmul::MatmulMultiCoreReuseMultiCast1DProgramConfig>) {
-                // PrefetcherPipe delivery is the Metal 2.0 factory's, for both mcast_in0 and gather_in0:
-                // its spec declares the pipes as parameters and lays in1 over them as a relay. Otherwise
-                // gather_in0 (whose Metal 2.0 body builds only the pipe transport) and any GCB-backed
-                // config (ProgramDescriptor cannot attach an experimental GlobalCircularBuffer) use the
-                // legacy MeshWorkload builder.
-                if (!operation_attributes.prefetcher_pipes.empty()) {
-                    return MatmulMultiCoreReuseMcast1DProgramFactory{};
-                }
-                if (c.gather_in0 || operation_attributes.global_cb.has_value()) {
+                // Only a GlobalCircularBuffer in1 (which a Metal 2.0 spec cannot attach) takes the legacy
+                // MeshWorkload builder; every other in1, PrefetcherPipes included, is the Metal 2.0 factory's.
+                if (operation_attributes.global_cb.has_value()) {
                     return MatmulMeshWorkloadMultiCoreReuseMcast1DProgramFactory{};
                 }
                 return MatmulMultiCoreReuseMcast1DProgramFactory{};
@@ -2798,6 +2792,10 @@ void MatmulDeviceOperation::validate_on_program_cache_miss(
     const auto& input_tensor_a = args.input_tensors.at(0);
     const auto& input_tensor_b = args.input_tensors.at(1);
     const auto& optional_input_tensors = args.optional_input_tensors;
+
+    if (attributes.output_dtype.has_value()) {
+        ttnn::operations::matmul::validate_matmul_output_dtype(attributes.output_dtype.value());
+    }
 
     auto a_shape =
         operations::matmul::utilities::get_matmul_tensor_logical_shape(input_tensor_a, attributes.transpose_a);

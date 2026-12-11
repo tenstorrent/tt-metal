@@ -9,22 +9,23 @@
 #include "ttnn/operations/experimental/tensor_prefetcher/tensor_prefetcher.hpp"
 
 #include <filesystem>
+#include <numeric>
 
 #include <tt_stl/assert.hpp>
 #include <tt_stl/reflection.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_distribution_spec.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 
@@ -196,39 +197,35 @@ ValidatorGeometry compute_validator_geometry(const ttnn::Tensor& source_tensor, 
     return geom;
 }
 
-// The groups of a grouped weight the pipe validator expects, as its kernel takes them: the weight's group
-// count (dim -3 of its shape, 1 for an ungrouped weight) and a bit per group that arrives.
-struct GroupSelection {
-    uint32_t num_groups = 1;
-    uint32_t mask = 1;
-};
-
-// `groups` lists the groups the prefetcher delivers, ascending; empty means every group.
-GroupSelection select_validated_groups(const ttnn::Tensor& source_tensor, const std::vector<uint32_t>& groups) {
+// The groups of a grouped weight (dim -3 of its shape counts them, 1 for an ungrouped weight) the pipe
+// validator expects, in delivery order, one entry per delivered group, as its kernel takes them. `groups`
+// lists them as the prefetcher delivers them: ascending for a mask selector, the selector's own order for an
+// index list, which may repeat a group. Empty means every group, ascending.
+std::vector<uint32_t> select_validated_groups(const ttnn::Tensor& source_tensor, const std::vector<uint32_t>& groups) {
     const auto& shape = source_tensor.padded_shape();
-    GroupSelection selection;
-    selection.num_groups = shape.rank() >= 3 ? shape[-3] : 1;
-    constexpr uint32_t kMaskBits = 32;
-    TT_FATAL(
-        selection.num_groups <= kMaskBits,
-        "Validator: the pipe validator follows at most {} groups in its group mask, but the weight has {}",
-        kMaskBits,
-        selection.num_groups);
+    const uint32_t num_groups = shape.rank() >= 3 ? shape[-3] : 1;
     if (groups.empty()) {
-        selection.mask = selection.num_groups == kMaskBits ? ~0u : (1u << selection.num_groups) - 1;
-        return selection;
+        std::vector<uint32_t> every_group(num_groups);
+        std::iota(every_group.begin(), every_group.end(), 0u);
+        return every_group;
     }
-    selection.mask = 0;
+    // A group selector names at most 256 groups (the Tensor prefetcher's selector scratch), so no request
+    // delivers a longer list; the validator would wait for blocks that never arrive.
+    constexpr size_t kMaxListedGroups = 256;
+    TT_FATAL(
+        groups.size() <= kMaxListedGroups,
+        "Validator: the pipe validator follows at most {} delivered groups, got {}",
+        kMaxListedGroups,
+        groups.size());
     for (size_t k = 0; k < groups.size(); ++k) {
         TT_FATAL(
-            groups[k] < selection.num_groups && (k == 0 || groups[k] > groups[k - 1]),
-            "Validator: groups must be ascending group indices below the weight's {} groups; entry {} is {}",
-            selection.num_groups,
+            groups[k] < num_groups,
+            "Validator: groups must be group indices below the weight's {} groups; entry {} is {}",
+            num_groups,
             k,
             groups[k]);
-        selection.mask |= 1u << groups[k];
     }
-    return selection;
+    return groups;
 }
 
 // Physical block the receiver at `ring_pos` expects at FIFO position 0 under streaming:
@@ -465,15 +462,14 @@ tt::tt_metal::distributed::MeshWorkload make_tensor_prefetcher_pipe_validator_wo
     receiver.tensor_bindings = {{.tensor_parameter_name = source_name, .accessor_name = "source_tensor"}};
     receiver.scratchpad_bindings = {{.scratchpad_spec_name = scratch_name, .accessor_name = "expected"}};
     receiver.advanced_options.prefetcher_pipe_bindings = {{.pipe_parameter_names = names, .accessor_name = "in"}};
-    const GroupSelection selection = select_validated_groups(source_tensor, groups);
+    const std::vector<uint32_t> listed_groups = select_validated_groups(source_tensor, groups);
     receiver.compile_time_args = {
         {"num_layers", num_layers},
         {"num_blocks", geom.num_blocks},
         {"print_stride", print_stride},
         {"streaming", streaming ? 1u : 0u},
-        {"num_groups", selection.num_groups},
-        {"group_mask", selection.mask},
         {"compare_word_stride", compare_word_stride}};
+    receiver.compile_time_array_args = {{"listed_groups", listed_groups}};
     receiver.runtime_arg_schema.runtime_arg_names = {
         "bank_id",
         "recv_idx_in_bank",

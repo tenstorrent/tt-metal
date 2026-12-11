@@ -5,9 +5,9 @@
 #pragma once
 
 #include <memory>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
-#include <tt-metalium/tensor/mesh_tensor.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <hostdevcommon/tensor_accessor/arg_config.hpp>
 #include <tt_stl/optional_reference.hpp>
 
@@ -48,7 +48,13 @@ public:
         ttsl::optional_reference<const MeshTensor> tensor,
         tensor_accessor::ArgsConfig args_config = tensor_accessor::ArgConfig::None);
 
+    [[deprecated(
+        "Construct TensorAccessorArgs from the tensor instead, with ArgConfig::RuntimePageSize to keep the page "
+        "size out of the kernel binary. This API will be removed after 2027-01-01.")]]
     static TensorAccessorArgs create_dram_interleaved();
+    [[deprecated(
+        "Construct TensorAccessorArgs from the tensor instead, with ArgConfig::RuntimePageSize to keep the page "
+        "size out of the kernel binary. This API will be removed after 2027-01-01.")]]
     static TensorAccessorArgs create_l1_interleaved();
 
     void append_to(std::vector<uint32_t>& compile_time_args) const;

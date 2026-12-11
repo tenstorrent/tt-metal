@@ -38,9 +38,14 @@ def test_perf_[op]_quasar(perf_report, <sweep args>, run_types, loop_factor, is_
   parametrizes on that list plus `_PERF_AXES`. That is the same contract: one
   generator, perf narrowing only inside it through the helpers below.
 - 4-TRISC kernels use `PERF_RUN_TYPES_QUASAR_4_TRISC`, which adds
-  `SFPU_ISOLATE`.
+  `SFPU_ISOLATE`. Their `L1_TO_L1` is the overlap of the FPU and SFPU
+  workloads, so the config also passes `OVERLAPPED_WORKLOAD()` and the CSV
+  carries `overlapped_workload`; do not compare those rows with a standalone
+  test's `L1_TO_L1`.
 - Perf runs `DestSync.Half` only. The comparer still reports the missing
   `DestSync.Full` as a perf subset; that one difference is expected.
+  Exception: `perf_matmul_quasar.py` also sweeps `DestSync.Full` for non-MX
+  formats so it pairs with WH/BH `perf_matmul`.
 - Do not put `approx_mode` on `_PERF_AXES` when a family already constrains
   it: a keyword after `**SWEEP` that the dict already holds raises
   `TypeError`. Copy the sweep and replace the key (see `perf-coverage`).
@@ -73,7 +78,10 @@ the tile shape. Do not match `PERF_INPUT_DIMENSIONS` element sizes such as
 `[256, 32]` against a non-32×32 tile; they assume 32×32 and drop the wide
 orientation. Do not copy the 50-way `generate_unary_input_dimensions` grid,
 and skip Dest index and SFPU `tile_indices`: those are register offsets, not
-distinct MOPs.
+distinct MOPs. Where Blackhole measures only the tall matrix (`[:1]`, as in
+`perf_bcast.py`), take `[:1]` on Quasar too so the two measure the same tile
+count, and add that matrix to the functional input set so it is
+golden-checked (`quasar/test_unary_broadcast_quasar.py`).
 
 **Matmul.** Dest-full tall and wide output grids (`mt,nt` =
 `(1, max_tiles)` and `(max_tiles, 1)`) × `kt={1, 4}` cover both `ct>=rt` and

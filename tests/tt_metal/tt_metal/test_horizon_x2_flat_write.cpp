@@ -11,11 +11,11 @@
 #include "common/device_fixture.hpp"
 #include "context/metal_context.hpp"
 
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-umd/tt_device/tt_device.hpp>
 
@@ -53,7 +53,7 @@ std::shared_ptr<distributed::MeshBuffer> flat_write_l1_buffer(distributed::MeshD
 void expect_flat_write_lands(
     distributed::MeshDevice& device, ChipId source, ChipId target, size_t access_point_index, bool posted) {
     auto& cluster = MetalContext::instance().get_cluster();
-    distributed::MeshCommandQueue& cq = device.mesh_command_queue();
+    distributed::MeshCommandQueue& cq = device.mesh_command_queue(0);
 
     auto src = flat_write_l1_buffer(device);
     auto guard = flat_write_l1_buffer(device);
