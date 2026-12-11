@@ -103,7 +103,10 @@ def test_the_descriptor_places_its_stages_and_each_binds(monkeypatch):
 
     indexer_types = MistralLarge4Config.indexer_types()
     assert [first for first, _ in split if indexer_types[first] == "shared"] == []
-    assert not any(kv_sharing.kv_record_crosses(ML4, first) for first, _ in split)
+    # Stage 1 holds the KV source (35) and every layer that attends to its KV.
+    consumers = [layer for layer in range(NUM_LAYERS) if not kv_sharing.owns_kv(ML4, layer)]
+    assert consumers and all(kv_sharing.kv_source(ML4, layer) == 35 for layer in consumers)
+    assert split[1][0] <= 35 and min(consumers) >= split[1][0]
 
 
 @pytest.mark.parametrize(

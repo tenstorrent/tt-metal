@@ -241,16 +241,10 @@ class TtPrefillTransformer(LightweightModule):
         self.indexer_types = getattr(config, "indexer_types", None)
         self.last_indexer_indices = None
         # KV sharing (kv_sharing.py): per local layer, whether it attends to another layer's KV. The source's KV record
-        # passes from layer to layer within this stack only (no stage boundary carries it), so each consumer's source
-        # must be in the stack; one chunk a forward.
+        # passes from layer to layer within this stack only (no stage boundary carries it); one chunk a forward.
         if forward_chunks > 1 and kv_sharing.kv_shared_source(config) is not None:
             raise ValueError(
                 f"forward_chunks={forward_chunks}: a model with KV sharing (kv_source_layers) runs one chunk a forward"
-            )
-        if kv_sharing.kv_record_crosses(config, first_layer_idx):
-            raise ValueError(
-                f"a stack starting at layer {first_layer_idx} holds a layer whose KV source lies before it; the KV "
-                "record does not cross stages, so a stage must hold the source with its consumers"
             )
         self._kv_consumer = [not kv_sharing.owns_kv(config, first_layer_idx + i) for i in range(num_layers)]
 

@@ -14,8 +14,7 @@ trace, PCC bars and checkpoint key layout, and every one of them would apply her
 ``check_binding`` accepts the 4x4 tray-half stage with SP on axis 0 only, and only the layers of one of the two stages
 of one Galaxy (``is_galaxy_stage``): [0, 35) or [35, 72), the manifest's ``PREFILL_PP_LAYER_COUNTS``. Layer 35, the KV
 source, sits on stage 1 with all its consumers, so only the activation crosses the cut; any other split is refused. It
-validates the stage's chunk and KV window (against the measured ``MAX_KV_TOKENS`` and ``MAX_CHUNK_SIZE``) and the
-KV-sharing schedule.
+validates the stage's chunk and KV window (against the measured ``MAX_KV_TOKENS`` and ``MAX_CHUNK_SIZE``).
 ``allocate_kv_cache`` is the shared DSA one (one KVPE slot per layer, KV-sharing consumers included).
 
 Select it with ``PREFILL_MODEL=mistral_large_4``.
@@ -115,9 +114,8 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
         """Reject a stage this model does not run: any mesh but the 4x4 tray-half stage with SP on axis 0 and TP on the
         ring (``STAGE_MESH_SHAPE``, ``STAGE_SP_AXIS``: the layout its weight cache is built for and measured on); any
         layers but one of the two stages of one Galaxy (``is_galaxy_stage``); a chunk or KV window the cache layout
-        cannot stripe; a KV-sharing schedule (``hf_config``'s, default the model's) prefill cannot run (one source
-        layer); and more KV tokens or larger chunks than were measured (``MAX_KV_TOKENS``, ``MAX_CHUNK_SIZE``)."""
-        from models.demos.deepseek_v3_d_p.tt.mla import kv_sharing
+        cannot stripe; and more KV tokens or larger chunks than were measured (``MAX_KV_TOKENS``, ``MAX_CHUNK_SIZE``).
+        """
         from models.demos.deepseek_v3_d_p.tt.moe_impl import BLOCK, moe_impl_of
 
         what = f"{self.name}: mesh {tuple(params.mesh_shape)} sp_axis={params.sp_axis} tp_axis={params.tp_axis}"
@@ -158,8 +156,6 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
             raise ValueError(
                 f"{what}: max_seq_len {params.max_seq_len} is not a multiple of chunk_size {params.chunk_size}"
             )
-
-        kv_sharing.check_kv_schedule(hf_config)
 
         # Measured on the 4x4 stages of the manifest's layout (1M window, one user, 2560-token chunks): larger KV or
         # chunks than that were not run.

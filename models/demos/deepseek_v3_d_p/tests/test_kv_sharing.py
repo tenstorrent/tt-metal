@@ -4,9 +4,8 @@
 
 """Host-only tests of the KV-sharing helpers (tt/mla/kv_sharing.py): which layers own KV and which layer shares it, for
 a hand-made schedule and for models without one; and the model's refusal of a packed forward under KV sharing. Mistral
-Large 4's schedule itself (layers 39, 43, ..., 71 attend to layer 35) is test_mistral_large_4_config.py's, as are the
-schedule refusals (check_binding); that no stage cut of the model's one layout separates a source from its consumers is
-test_mistral_large_4_layout.py's.
+Large 4's schedule itself (layers 39, 43, ..., 71 attend to layer 35) is test_mistral_large_4_config.py's; that the
+model's one layout keeps the source with its consumers is test_mistral_large_4_layout.py's.
 """
 
 import types
@@ -32,7 +31,6 @@ def test_models_without_a_schedule_share_nothing():
         assert kv_sharing.kv_shared_source(config) is None
         for layer in (0, 27, 36, 63):
             assert kv_sharing.owns_kv(config, layer) and kv_sharing.kv_source(config, layer) == layer
-            assert not kv_sharing.kv_record_crosses(config, layer)
 
 
 def test_a_kv_sharing_model_runs_one_chunk_a_forward(expect_error):

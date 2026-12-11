@@ -276,41 +276,6 @@ def test_binding_rejects_ttmoe(monkeypatch, expect_error):
         get_adapter("mistral_large_4").check_binding(_params())
 
 
-def _schedule(edit):
-    config = mistral_large_4_hf_config()
-    sources = list(config.kv_source_layers)
-    edit(sources)
-    config.kv_source_layers = sources
-    return config
-
-
-@pytest.mark.parametrize(
-    "edit, message",
-    [
-        pytest.param(
-            lambda s: s.__setitem__(39, 43), "layer 39 attends to layer 43's KV, which is not an earlier", id="later"
-        ),
-        pytest.param(lambda s: s.__setitem__(39, 39 + 33), "layer 39 attends to layer 72's KV", id="past-the-model"),
-        pytest.param(
-            lambda s: s.__setitem__(43, 39), "layer 39 owns none \\(it attends to layer 35's\\)", id="chained"
-        ),
-        pytest.param(
-            lambda s: s.__setitem__(39, 34), "layer 39 \\(NoPE\\) attends to layer 34's \\(RoPE\\)", id="rope-mismatch"
-        ),
-        pytest.param(lambda s: s.pop(), "kv_source_layers has 71 entries for 72 layers", id="length"),
-        pytest.param(
-            # Layer 41 (a RoPE layer, as is 40) attends to layer 40: a second source next to layer 35.
-            lambda s: s.__setitem__(41, 40),
-            "layers \\[35, 40\\] are each attended to; prefill runs one KV source",
-            id="two-sources",
-        ),
-    ],
-)
-def test_binding_rejects_a_kv_schedule_prefill_cannot_run(edit, message, expect_error):
-    with expect_error(ValueError, message):
-        get_adapter("mistral_large_4").check_binding(_params(), _schedule(edit))
-
-
 def test_build_runtime_checks_the_binding(expect_error):
     # build_runtime's start-up is test_mistral_large_4_startup.py's.
     adapter = get_adapter("mistral_large_4")
