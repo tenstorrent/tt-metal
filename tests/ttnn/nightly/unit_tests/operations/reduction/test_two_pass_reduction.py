@@ -9,7 +9,7 @@ import torch
 import ttnn
 
 from tests.ttnn.utils_for_testing import assert_numeric_metrics
-from tt_py_test_utils_common.utility_functions import is_blackhole, is_wormhole_b0
+from tt_py_test_utils_common.utility_functions import is_blackhole, is_wormhole_b0, skip_for_slow_dispatch
 from tests.ttnn.unit_tests.operations.reduce.test_reduction import enabled_program_cache
 from tests.ttnn.unit_tests.operations.reduce.reduction_graph_utils import assert_width_shard_placement
 
@@ -144,6 +144,45 @@ def test_fp32_width_shard_statistics(device, enabled_program_cache, shards):
                 torch.testing.assert_close(actual, reference, rtol=1e-4, atol=1e-7)
                 torch.testing.assert_close(actual, single, rtol=1e-3, atol=1e-6)
                 assert torch.count_nonzero(padded[..., 1:]) == 0
+
+
+@pytest.mark.skipif(not (is_blackhole() or is_wormhole_b0()), reason="Width sharding runs on Blackhole and Wormhole")
+def test_fp32_width_shard_weighted_delta(device):
+    # Each shard is constant. Some squared mean differences would flush to zero
+    # before applying the population weight, even though the weighted term is normal.
+    means = torch.tensor([-1.0, -1.5, -1.0, -1.5, 1.0, 1.5, 1.0, 1.5])
+    values = means.repeat_interleave(64).repeat(32, 1) * (2.0**-63)
+    data = ttnn.from_torch(values, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    for torch_op, tt_op in ((torch.var, ttnn.var), (torch.std, ttnn.std)):
+        assert_width_shard_placement(device, data, 8, tt_op)
+        ref = torch_op(values.double(), dim=-1, keepdim=True, correction=0)
+        actual = ttnn.to_torch(tt_op(data, dim=-1, keepdim=True, correction=False))
+        torch.testing.assert_close(actual.double(), ref, rtol=1e-5, atol=0)
+
+
+@pytest.mark.skipif(not (is_blackhole() or is_wormhole_b0()), reason="Width sharding runs on Blackhole and Wormhole")
+@skip_for_slow_dispatch()
+def test_fp32_width_shard_sub_device_fallback(device, enabled_program_cache):
+    grid = device.compute_with_storage_grid_size()
+
+    def partition(first_row, last_row):
+        cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, first_row), ttnn.CoreCoord(grid.x - 1, last_row))})
+        return ttnn.SubDevice([cores])
+
+    # A column of eight workers would straddle the boundary between these partitions.
+    manager = device.create_sub_device_manager([partition(0, 3), partition(4, grid.y - 1)], 3200)
+    device.load_sub_device_manager(manager)
+    try:
+        values = torch.randn(32, 8192, generator=torch.Generator().manual_seed(69121))
+        data = ttnn.from_torch(values, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+        for torch_op, tt_op in ((torch.var, ttnn.var), (torch.std, ttnn.std)):
+            assert_width_shard_placement(device, data, 1, tt_op)
+            ref = torch_op(values.double(), dim=-1, keepdim=True, correction=0)
+            actual = ttnn.to_torch(tt_op(data, dim=-1, keepdim=True, correction=False))
+            torch.testing.assert_close(actual.double(), ref, rtol=1e-4, atol=0)
+    finally:
+        device.clear_loaded_sub_device_manager()
+        device.remove_sub_device_manager(manager)
 
 
 @pytest.mark.skipif(not (is_blackhole() or is_wormhole_b0()), reason="Width sharding runs on Blackhole and Wormhole")
