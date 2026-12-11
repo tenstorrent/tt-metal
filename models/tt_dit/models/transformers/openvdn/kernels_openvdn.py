@@ -473,18 +473,20 @@ def readout_fused(
     *,
     row0: int,
     frame_stride: int,
+    lofi_lo: bool = False,
 ) -> ttnn.Tensor:
     """The readout from the raw q rows, one launch: per (frame, head) and 32-row block, the q features
     `bf16(l2_normalize(silu(q)))`, then `RMSNorm(q^ @ state^T) * w`, written token-major into `out` like `readout`.
 
     q_rows: `[1, 1, R, h 128]` bf16 tiled, frame f's `frame_stride` rows from `row0 + f frame_stride` (whole slots,
     read in place). state: `[F, h, 128, 128]` fp32 tiled (split into bf16 hi / lo and transposed in the kernel).
-    weight_rows: `[1, 1, 32, 128]` fp32 tiled, every row the norm weight. out: `[1, 1, R, h 128]` fp32."""
+    weight_rows: `[1, 1, 32, 128]` fp32 tiled, every row the norm weight. out: `[1, 1, R, h 128]` fp32.
+    lofi_lo: the q^ x state-lo products at one fidelity phase (they are 2^-8 of the hi ones)."""
     device = q_rows.device()
     frames, heads = state.shape[0], state.shape[1]
-    assert list(state.shape[2:]) == [128, 128] and state.dtype == ttnn.float32
+    assert list(state.shape)[2:] == [128, 128] and state.dtype == ttnn.float32
     assert q_rows.dtype == ttnn.bfloat16 and q_rows.shape[-1] == heads * 128
-    assert out.dtype == ttnn.float32 and list(out.shape[-2:]) == list(q_rows.shape[-2:])
+    assert out.dtype == ttnn.float32 and list(out.shape)[-2:] == list(q_rows.shape)[-2:]
     assert row0 % TILE == 0 and frame_stride % TILE == 0
     assert row0 + frames * frame_stride <= q_rows.shape[-2], "frames past the end of q"
     rt = frame_stride // TILE
@@ -541,7 +543,7 @@ def readout_fused(
             kernel_source=f"{KERNEL_DIR}/readout_fused_compute.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core_set,
-            compile_time_args=[],
+            compile_time_args=[int(lofi_lo)],
             runtime_args=compute_rt,
             config=config,
         ),

@@ -105,29 +105,33 @@ def test_readout_fused_kernel(mesh_device):
     out_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh_device)
     base_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh_device)
 
-    def fused():
-        return kernels.readout_fused(q_tt, state_tt, w_tt, out_tt, row0=row0, frame_stride=slot)
+    def fused(lofi_lo: bool):
+        return lambda: kernels.readout_fused(
+            q_tt, state_tt, w_tt, out_tt, row0=row0, frame_stride=slot, lofi_lo=lofi_lo
+        )
 
     def base():  # what forward_aligned ran before: three launches and the TTNN glue around the state
         query_tt = kernels.conv_temporal_features(q_tt, None, l2=True, rows=(f, slot, row0, slot))
         state_t = ops.split_bf16(ttnn.transpose(state_tt, -2, -1), 2)
         return kernels.readout(query_tt, state_t, w_tt, base_tt, row0=row0, frame_stride=slot)
 
-    fused()
-    ttnn.synchronize_device(mesh_device)
-    out = ttnn.to_torch(out_tt).double().reshape(total, -1)
     base()
     ttnn.synchronize_device(mesh_device)
     base_out = ttnn.to_torch(base_tt).double().reshape(total, -1)
-
-    fused_ms = _traced_ms(mesh_device, fused)
     base_ms = _traced_ms(mesh_device, base)
     grid = mesh_device.compute_with_storage_grid_size()
-    logger.info(
-        f"readout fused F{f} H{h} slot {slot}: {fused_ms * 1e3:.1f} us traced per launch, "
-        f"base (features + transpose/split + readout) {base_ms * 1e3:.1f} us, grid {grid.x}x{grid.y}"
-    )
-    _log_compare("readout_fused vs base path", out, base_out)
-    assert bool((out[:row0] == 0).all()) and bool((out[row0 + f * slot :] == 0).all()), "rows outside the frames"
-    _check("readout_fused_kernel", out, expected, pcc=FP32_PCC, rmse=FP32_RMSE)
+    logger.info(f"readout base path (features + transpose/split + readout): {base_ms * 1e3:.1f} us traced per launch")
     _check("readout_base_path", base_out, expected, pcc=FP32_PCC, rmse=FP32_RMSE)
+
+    for lofi_lo in (False, True):
+        fused(lofi_lo)()
+        ttnn.synchronize_device(mesh_device)
+        out = ttnn.to_torch(out_tt).double().reshape(total, -1)
+        fused_ms = _traced_ms(mesh_device, fused(lofi_lo))
+        logger.info(
+            f"readout fused (lofi_lo={lofi_lo}) F{f} H{h} slot {slot}: {fused_ms * 1e3:.1f} us traced per launch, "
+            f"grid {grid.x}x{grid.y}"
+        )
+        _log_compare(f"readout_fused (lofi_lo={lofi_lo}) vs base path", out, base_out)
+        assert bool((out[:row0] == 0).all()) and bool((out[row0 + f * slot :] == 0).all()), "rows outside the frames"
+        _check(f"readout_fused_kernel[lofi_lo={lofi_lo}]", out, expected, pcc=FP32_PCC, rmse=FP32_RMSE)

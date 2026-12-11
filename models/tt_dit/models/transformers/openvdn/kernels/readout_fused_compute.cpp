@@ -17,6 +17,7 @@
 // DST full-sync, fp32: 8 tiles. Slots 0..3 the unit's 4 column tiles; slot 4 the w face (see the reader) in
 // phase B; slots 4..7 the lo parts in the split.
 //
+// Compile-time args: LOFI_LO (the lo matmuls at one fidelity phase).
 // Runtime args: number of units, first unit, RT.
 
 #include <cstdint>
@@ -185,6 +186,7 @@ void kernel_main() {
     const uint32_t count = get_arg_val<uint32_t>(0);
     const uint32_t first = get_arg_val<uint32_t>(1);
     const uint32_t rt_count = get_arg_val<uint32_t>(2);
+    constexpr bool LOFI_LO = get_compile_time_arg_val(0) != 0;
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_qn, cb_hi, cb_out);
     cb_wait_front(cb_w, 1);
@@ -226,8 +228,19 @@ void kernel_main() {
             for (uint32_t k = 0; k < HEAD_TILES; ++k) {
                 matmul_tiles(cb_qn, cb_hi, k, c * HEAD_TILES + k, c);
             }
+        }
+        if constexpr (LOFI_LO) {
+            // The lo products are 2^-8 of the hi ones: one fidelity phase keeps them to ~2^-13 of x.
+            MATH((llk_math_matmul_init<MathFidelity::LoFi, MM_THROTTLE>(cb_qn, cb_lo, 1)));
+        }
+        for (uint32_t c = 0; c < HEAD_TILES; ++c) {
             for (uint32_t k = 0; k < HEAD_TILES; ++k) {
-                matmul_tiles(cb_qn, cb_lo, k, c * HEAD_TILES + k, c);
+                if constexpr (LOFI_LO) {
+                    UNPACK((llk_unpack_AB_matmul(cb_qn, cb_lo, k, c * HEAD_TILES + k)));
+                    MATH((llk_math_matmul<MathFidelity::LoFi, MM_THROTTLE>(c)));
+                } else {
+                    matmul_tiles(cb_qn, cb_lo, k, c * HEAD_TILES + k, c);
+                }
             }
         }
         MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
