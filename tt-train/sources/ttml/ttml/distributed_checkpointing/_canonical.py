@@ -73,7 +73,8 @@ from ._state_dict import (
 )
 from ._topology import Chunk, chunk_boxes
 
-_ASSIGN_DTYPES = frozenset({"BF16", "F32"})
+_FLOAT_DTYPES = frozenset({"BF16", "F32"})
+_FLOAT_INPUT_DTYPES = frozenset({np.dtype(ml_dtypes.bfloat16), np.dtype(np.float16), np.dtype(np.float32)})
 _VALID_ROLES = frozenset({"param", "buffer", "optimizer_state"})
 _ASSIGN_WORDING = _PartialFailureWording(
     op="assign_canonical",
@@ -220,12 +221,12 @@ def canonical_parameters(model, names: Iterable[str] | None = None) -> Iterator[
     """``(name, canonical array)`` for every parameter of the live ``model``, in ``model.parameters()`` order.
 
     ``name`` is the parameter's name as ``model.parameters()`` gives it; ``names`` keeps only those (any tied alias
-    recorded in ``live_keys`` is accepted and yielded under the requested name, reading the weight once). Each
-    parameter is read to the host as ``save`` reads it, one device of each replica group, so DP, FSDP and TP models
-    where this rank holds every parameter whole all work and a replicated weight is read once; then its declared layout
-    puts it in canonical order. One parameter is held on the host at a time. Buffers are not parameters and are
-    skipped. This is a pure read (any subset of ranks may call it); FSDP modules left gathered must be resharded on
-    every rank first."""
+    recorded in ``live_keys`` is accepted and yielded under the requested name, reading the weight once and copying
+    for each alias after the first so callers can edit yielded arrays independently). Each parameter is read to the
+    host as ``save`` reads it, one device of each replica group, so DP, FSDP and TP models where this rank holds every
+    parameter whole all work and a replicated weight is read once; then its declared layout puts it in canonical order.
+    One parameter is held on the host at a time. Buffers are not parameters and are skipped. This is a pure read (any
+    subset of ranks may call it); FSDP modules left gathered must be resharded on every rank first."""
     wanted = _validate_names(names)
     check_fsdp_resharded(model)
     params = [live for live in collect_model(model) if live.info.role == "param"]
@@ -240,8 +241,8 @@ def canonical_parameters(model, names: Iterable[str] | None = None) -> Iterator[
     planned = [(live, req_names, _local_chunks(live, local)) for live, req_names in selected]
     for live, req_names, chunks in planned:
         canonical = to_canonical(_read_live(live, chunks), live.info.transform, live.info.canonical_shape)
-        for name in req_names:
-            yield (name, canonical)
+        for index_in_req, name in enumerate(req_names):
+            yield (name, canonical if index_in_req == 0 else canonical.copy())
 
 
 def from_canonical(canonical: np.ndarray, transform, global_shape) -> np.ndarray:
@@ -270,13 +271,53 @@ def from_canonical(canonical: np.ndarray, transform, global_shape) -> np.ndarray
     return out
 
 
+def _convert_for_assign(name: str, arr: np.ndarray, target_dtype: str) -> np.ndarray:
+    """Validate and convert ``arr`` to the logical numpy dtype of ``target_dtype`` without silent overflow,
+    non-finite values, or lossy cross-kind / float64 downcasts."""
+    if target_dtype not in LOGICAL_DTYPES:
+        supported = ", ".join(sorted(LOGICAL_DTYPES))
+        raise DtypeMismatchError(f"{name}: assign_canonical supports {supported} parameters, not {target_dtype}")
+    target = np.dtype(LOGICAL_DTYPES[target_dtype])
+    native = arr.dtype.newbyteorder("=")
+    if target_dtype in _FLOAT_DTYPES:
+        if native not in _FLOAT_INPUT_DTYPES:
+            if np.issubdtype(native, np.floating):
+                raise DtypeMismatchError(
+                    f"{name}: refusing silent downcast from {arr.dtype} to {target_dtype}; cast the array explicitly "
+                    f"first"
+                )
+            raise DtypeMismatchError(f"{name}: cannot convert array of dtype {arr.dtype} to {target_dtype}")
+        with np.errstate(over="ignore", invalid="ignore"):
+            typed = arr.astype(target, copy=False)
+        if not np.all(np.isfinite(typed)):
+            if not np.all(np.isfinite(arr)):
+                raise CheckpointError(f"{name}: array contains non-finite values (NaN or Inf)")
+            raise DtypeMismatchError(
+                f"{name}: converting {arr.dtype} array to {target_dtype} overflows to non-finite values"
+            )
+        return typed
+    if not np.issubdtype(native, np.integer):
+        raise DtypeMismatchError(f"{name}: cannot convert array of dtype {arr.dtype} to {target_dtype}")
+    if native != target and arr.size > 0:
+        bounds = np.iinfo(target)
+        lo, hi = int(arr.min()), int(arr.max())
+        if lo < bounds.min or hi > bounds.max:
+            raise DtypeMismatchError(
+                f"{name}: values in [{lo}, {hi}] are out of range for {target_dtype} ([{bounds.min}, {bounds.max}])"
+            )
+    return arr.astype(target, copy=False)
+
+
 def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
     """Write canonical ``arrays`` (``{name: array}``, names as ``model.parameters()`` gives them, or any tied alias
     recorded in ``live_keys``) into the live ``model``: the inverse of ``canonical_parameters``. Each array is laid out
     for its parameter's parallelism (a fused weight's segments interleaved per TP shard, a padded vocab with zero
-    padding rows) and distributed as the parameter is, every device getting its own piece. Every array is checked
-    before any parameter is written, so each rank holds every array, whole, in host memory until the call returns;
-    to bound that for a full model, assign the parameters in batches (each call is a collective).
+    padding rows) and distributed as the parameter is, every device getting its own piece. Supports every checkpointable
+    parameter dtype (``NUMPY_CARRIERS``): floating parameters (``BF16``, ``F32``) accept ``bfloat16``, ``float16`` and
+    ``float32`` arrays and refuse ``float64`` downcasts, integer/bool arrays, non-finite inputs, and conversions that
+    overflow to non-finite values; integer parameters accept integer arrays whose values fit in the target range. Every
+    array is checked before any parameter is written, so each rank holds every array, whole, in host memory until the
+    call returns; to bound that for a full model, assign the parameters in batches (each call is a collective).
 
     Collective under ``tt-run``: every rank must call ``assign_canonical`` with the same ``(name, shape, dtype)``
     arrays and equal values in the same order; ranks agree on a hash of that list (including a CRC32 of each array's
@@ -324,8 +365,8 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
             seen_keys[lt.key] = name
             info = lt.info
             check_canonical_fusion(lt.key, info.transform, info.tp_split, fused_name=lt.fused_name)
-            if info.dtype not in _ASSIGN_DTYPES:
-                supported = ", ".join(sorted(_ASSIGN_DTYPES))
+            if info.dtype not in LOGICAL_DTYPES:
+                supported = ", ".join(sorted(LOGICAL_DTYPES))
                 raise DtypeMismatchError(f"{name}: assign_canonical supports {supported} parameters, not {info.dtype}")
             if (
                 arr.ndim > len(info.canonical_shape)
@@ -334,12 +375,9 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
                 raise ShapeMismatchError(
                     f"{name}: a {list(arr.shape)} array for a canonical {list(info.canonical_shape)}"
                 )
-            if arr.dtype != ml_dtypes.bfloat16 and not (
-                np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.integer) or arr.dtype == np.bool_
-            ):
-                raise DtypeMismatchError(f"{name}: cannot convert array of dtype {arr.dtype} to {info.dtype}")
+            typed = _convert_for_assign(name, arr, info.dtype)
             live[name] = lt
-            canonical[name] = arr.reshape(info.canonical_shape)
+            canonical[name] = typed.reshape(info.canonical_shape)
         matched = checked_payload(json.dumps(sorted(canonical)).encode(), "this rank's matched keys")
         return fsdp_states, live, canonical, matched
 
@@ -384,8 +422,7 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray]) -> None:
             info = lt.info
             placing = False
             try:
-                typed = array.astype(LOGICAL_DTYPES[info.dtype], copy=False)
-                global_array = from_canonical(typed, info.transform, info.global_shape)
+                global_array = from_canonical(array, info.transform, info.global_shape)
                 carrier = _carrier(info.key, info.dtype)
                 shards: dict[tuple[int, ...], np.ndarray] = {}
                 for chunk in chunk_boxes(info.label, info.local_shape):
@@ -443,9 +480,10 @@ def iter_canonical(
     ``"optimizer/"``), except when ``names`` is given, in which case named keys are looked up across every role.
     Passing ``role=None`` yields every role under ``prefix``; passing ``"param"``, ``"buffer"`` or
     ``"optimizer_state"`` filters to that role (including when ``names`` is given). ``names`` (keys without the prefix,
-    including tied aliases recorded in ``live_keys``) keeps only those; naming one the checkpoint lacks raises
-    ``MissingKeyError`` before anything is read. The index is read once; each entry's bytes are read only when it is
-    reached, and entries left out are never read. One array is held at a time."""
+    including tied aliases recorded in ``live_keys``, reading the entry once and copying for each alias after the first)
+    keeps only those; naming one the checkpoint lacks raises ``MissingKeyError`` before anything is read. The index is
+    read once; each entry's bytes are read only when it is reached, and entries left out are never read. One array is
+    held at a time."""
     if role is _DEFAULT_ROLE:
         # Named keys are looked up in every role; the default role only trims a full listing.
         default_role = "param" if prefix.startswith(MODEL_PREFIX) else None
@@ -481,8 +519,8 @@ def iter_canonical(
             canonical = to_canonical(
                 _read_chunks(ckpt_dir, index, entry, files), entry.transform, entry.canonical_shape
             )
-            for name in req_names:
-                yield (name, canonical)
+            for index_in_req, name in enumerate(req_names):
+                yield (name, canonical if index_in_req == 0 else canonical.copy())
     finally:
         for fd, _, _ in files.values():
             os.close(fd)

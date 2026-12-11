@@ -13,6 +13,7 @@ import dataclasses
 import json
 from types import SimpleNamespace
 
+import ml_dtypes
 import numpy as np
 from dcp_oracle import R, S, FakeCheckpoint, arange, device_global, info, per_shard_fused, world
 
@@ -416,6 +417,10 @@ def test_canonical_apis_resolve_tied_weight_aliases(tmp_path, expect_error, monk
     both = list(dcp.canonical_parameters(object(), names=["embedding/weight", "head/weight"]))
     assert [n for n, _ in both] == ["embedding/weight", "head/weight"]
     assert reads == ["model/embedding/weight"]  # read once even when both aliases are requested
+    # Aliases after the first receive an independent copy so in-place edits do not alias.
+    assert not np.shares_memory(both[0][1], both[1][1])
+    both[1][1][0, 0, 0, 0] = -999.0
+    np.testing.assert_array_equal(both[0][1], arr)
 
     placed = []
     monkeypatch.setattr(canonical_module, "_place", lambda lt, shards, device, local: placed.append(lt.key))
@@ -454,6 +459,9 @@ def test_canonical_apis_resolve_tied_weight_aliases(tmp_path, expect_error, monk
     both_ckpt = list(dcp.iter_canonical(path, names=["embedding/weight", "head/weight"]))
     assert [n for n, _ in both_ckpt] == ["embedding/weight", "head/weight"]
     assert chunk_reads == ["model/embedding/weight"]
+    assert not np.shares_memory(both_ckpt[0][1], both_ckpt[1][1])
+    both_ckpt[1][1][0, 0, 0, 0] = -999.0
+    np.testing.assert_array_equal(both_ckpt[0][1], arr)
 
     # Requesting a tied alias under a sub-prefix that differs from the primary key's prefix also resolves it.
     ((sub_name, sub_got),) = dcp.iter_canonical(path, prefix="model/head/", names=["weight"])
@@ -538,9 +546,126 @@ def test_assign_canonical_aligns_unaligned_buffers_and_refuses_unsupported_param
     assert shard.flags.c_contiguous and shard.flags.aligned
     np.testing.assert_array_equal(shard, unaligned)
 
-    i32_live = [
-        LiveTensor("model/w", SimpleNamespace(), info("model/w", single, (1, 1, 4, 4), Identity(), dtype="I32"))
+    # All NUMPY_CARRIERS integer dtypes are supported as full inverse of canonical_parameters; unknown dtypes fail.
+    for dtype_name, np_dtype, values in (
+        ("I32", np.int32, np.arange(-8, 8, dtype=np.int32).reshape(1, 1, 4, 4)),
+        ("U32", np.uint32, np.arange(16, dtype=np.uint32).reshape(1, 1, 4, 4)),
+        ("U16", np.uint16, np.arange(16, dtype=np.uint16).reshape(1, 1, 4, 4)),
+        ("U8", np.uint8, np.arange(16, dtype=np.uint8).reshape(1, 1, 4, 4)),
+        ("I8", np.int8, np.arange(-8, 8, dtype=np.int8).reshape(1, 1, 4, 4)),
+    ):
+        int_live = [
+            LiveTensor(
+                "model/w", SimpleNamespace(), info("model/w", single, (1, 1, 4, 4), Identity(), dtype=dtype_name)
+            )
+        ]
+        seen.clear()
+        monkeypatch.setattr(canonical_module, "collect_model", lambda model, live=int_live: live)
+        dcp.assign_canonical(object(), {"w": values})
+        assert seen[0][()].dtype == np.dtype(np_dtype)
+        np.testing.assert_array_equal(seen[0][()], values)
+
+    # In-range integer narrowing/widening succeeds cleanly.
+    u8_live = [LiveTensor("model/w", SimpleNamespace(), info("model/w", single, (1, 1, 4, 4), Identity(), dtype="U8"))]
+    seen.clear()
+    monkeypatch.setattr(canonical_module, "collect_model", lambda model: u8_live)
+    dcp.assign_canonical(object(), {"w": np.arange(16, dtype=np.int64).reshape(1, 1, 4, 4)})
+    assert seen[0][()].dtype == np.uint8
+    np.testing.assert_array_equal(seen[0][()], np.arange(16, dtype=np.uint8).reshape(1, 1, 4, 4))
+
+    bad_dtype_live = [
+        LiveTensor("model/w", SimpleNamespace(), info("model/w", single, (1, 1, 4, 4), Identity(), dtype="F16"))
     ]
-    monkeypatch.setattr(canonical_module, "collect_model", lambda model: i32_live)
-    with expect_error(dcp.DtypeMismatchError, "assign_canonical supports BF16, F32"):
-        dcp.assign_canonical(object(), {"w": np.zeros((1, 1, 4, 4), dtype=np.int32)})
+    monkeypatch.setattr(canonical_module, "collect_model", lambda model: bad_dtype_live)
+    with expect_error(dcp.DtypeMismatchError, "assign_canonical supports"):
+        dcp.assign_canonical(object(), {"w": np.zeros((1, 1, 4, 4), dtype=np.float16)})
+
+
+def test_assign_canonical_refuses_lossy_overflowing_and_non_finite_conversions(expect_error, monkeypatch):
+    """``assign_canonical`` refuses float64 downcasts, cross-kind casts, non-finite inputs, float->bf16 overflow,
+    and out-of-range integer casts before placing any parameter."""
+    single = world([R(), R()], (1, 1))
+    shape = (1, 1, 4, 4)
+    placed = []
+    monkeypatch.setattr(canonical_module, "reshard_fsdp_modules", lambda model: [])
+    monkeypatch.setattr(canonical_module, "local_coords", lambda: [(0, 0)])
+    monkeypatch.setattr(canonical_module, "mesh_device", lambda: SimpleNamespace(shape=(1, 1)))
+    monkeypatch.setattr(canonical_module, "check_label_unchanged", lambda lt, when: None)
+    monkeypatch.setattr(canonical_module, "_place", lambda lt, shards, device, local: placed.append(lt.key))
+
+    # Two parameters ("a" valid, "b" bad) ensure every refusal happens before any placement.
+    bf16_live = [
+        LiveTensor("model/a", SimpleNamespace(), info("model/a", single, shape, Identity(), dtype="BF16")),
+        LiveTensor("model/b", SimpleNamespace(), info("model/b", single, shape, Identity(), dtype="BF16")),
+    ]
+    valid_bf16 = np.ones(shape, dtype=ml_dtypes.bfloat16)
+    monkeypatch.setattr(canonical_module, "collect_model", lambda model: bf16_live)
+
+    # float16 and big-endian float32 convert cleanly to BF16.
+    dcp.assign_canonical(object(), {"a": np.ones(shape, dtype=np.float16), "b": np.ones(shape, dtype=">f4")})
+    assert placed == ["model/a", "model/b"]
+    placed.clear()
+
+    # float64 -> BF16 silent downcast is refused.
+    with expect_error(dcp.DtypeMismatchError, "refusing silent downcast"):
+        dcp.assign_canonical(object(), {"a": valid_bf16, "b": np.ones(shape, dtype=np.float64)})
+    assert placed == []
+
+    # Integer and bool arrays -> floating parameter are refused.
+    with expect_error(dcp.DtypeMismatchError, "cannot convert"):
+        dcp.assign_canonical(object(), {"a": valid_bf16, "b": np.ones(shape, dtype=np.int32)})
+    assert placed == []
+    with expect_error(dcp.DtypeMismatchError, "cannot convert"):
+        dcp.assign_canonical(object(), {"a": valid_bf16, "b": np.ones(shape, dtype=np.bool_)})
+    assert placed == []
+
+    # Finite float32 overflowing BF16 max (~3.39e38) to inf is refused.
+    overflow_f32 = np.full(shape, 3.4e38, dtype=np.float32)
+    assert np.all(np.isfinite(overflow_f32))
+    with expect_error(dcp.DtypeMismatchError, "overflows to non-finite"):
+        dcp.assign_canonical(object(), {"a": valid_bf16, "b": overflow_f32})
+    assert placed == []
+
+    # Non-finite inputs (NaN / Inf) are refused for both float32 and exact-dtype bfloat16 arrays.
+    for bad in (
+        np.full(shape, np.nan, dtype=np.float32),
+        np.full(shape, np.inf, dtype=ml_dtypes.bfloat16),
+    ):
+        with expect_error(CheckpointError, "non-finite"):
+            dcp.assign_canonical(object(), {"a": valid_bf16, "b": bad})
+        assert placed == []
+
+    # F32 target also refuses float64 downcast and integer arrays.
+    f32_live = [LiveTensor("model/w", SimpleNamespace(), info("model/w", single, shape, Identity(), dtype="F32"))]
+    monkeypatch.setattr(canonical_module, "collect_model", lambda model: f32_live)
+    with expect_error(dcp.DtypeMismatchError, "refusing silent downcast"):
+        dcp.assign_canonical(object(), {"w": np.ones(shape, dtype=np.float64)})
+    with expect_error(dcp.DtypeMismatchError, "cannot convert"):
+        dcp.assign_canonical(object(), {"w": np.ones(shape, dtype=np.int32)})
+    assert placed == []
+
+    # Integer targets refuse floats, bools, and out-of-range / sign-wrapping integers before any placement.
+    int_live = [
+        LiveTensor("model/a", SimpleNamespace(), info("model/a", single, shape, Identity(), dtype="U8")),
+        LiveTensor("model/b", SimpleNamespace(), info("model/b", single, shape, Identity(), dtype="U8")),
+    ]
+    valid_u8 = np.ones(shape, dtype=np.uint8)
+    monkeypatch.setattr(canonical_module, "collect_model", lambda model: int_live)
+    with expect_error(dcp.DtypeMismatchError, "cannot convert"):
+        dcp.assign_canonical(object(), {"a": valid_u8, "b": np.ones(shape, dtype=np.float32)})
+    assert placed == []
+    with expect_error(dcp.DtypeMismatchError, "cannot convert"):
+        dcp.assign_canonical(object(), {"a": valid_u8, "b": np.ones(shape, dtype=np.bool_)})
+    assert placed == []
+    with expect_error(dcp.DtypeMismatchError, "out of range"):
+        dcp.assign_canonical(object(), {"a": valid_u8, "b": np.full(shape, -1, dtype=np.int32)})
+    assert placed == []
+    with expect_error(dcp.DtypeMismatchError, "out of range"):
+        dcp.assign_canonical(object(), {"a": valid_u8, "b": np.full(shape, 256, dtype=np.int32)})
+    assert placed == []
+
+    i8_live = [LiveTensor("model/w", SimpleNamespace(), info("model/w", single, shape, Identity(), dtype="I8"))]
+    monkeypatch.setattr(canonical_module, "collect_model", lambda model: i8_live)
+    with expect_error(dcp.DtypeMismatchError, "out of range"):
+        dcp.assign_canonical(object(), {"w": np.full(shape, 200, dtype=np.uint8)})
+    assert placed == []
