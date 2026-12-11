@@ -22,6 +22,28 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 
+// Quasar's pack_tile writes to the DFB the last pack_init set up (pack_reconfig_data_format changes only the
+// format), so every raw pack below names its DFB first. WH/BH pack to the DFB given to pack_tile.
+ALWI void pack_select(std::uint32_t dfb_id) {
+#ifdef ARCH_QUASAR
+    pack_init(dfb_id);
+#endif
+}
+
+// Quasar needs a packer op between a reserve and its push, and an unpacker op between a wait and its pop, on
+// the same DFB (TEN-4746). These stand in for one where the kernel only moves a DFB's counters (the fp32 alias
+// DFBs mirror another DFB's counters, and some DFBs are only read through their alias).
+ALWI void counters_only_push(std::uint32_t dfb_id) {
+#ifdef ARCH_QUASAR
+    dummy_pack(dfb_id);
+#endif
+}
+ALWI void counters_only_pop(std::uint32_t dfb_id) {
+#ifdef ARCH_QUASAR
+    dummy_unpack(dfb_id);
+#endif
+}
+
 void kernel_main() {
 #ifdef FUSE_GAMMA
     constexpr bool do_gamma = true;
@@ -83,12 +105,10 @@ void kernel_main() {
 #ifdef FP32_SFPU_NORMALIZER
     constexpr bool fp32_sfpu_normalizer = true;
     constexpr std::uint32_t dfb_ex_global_fp32_id = dfb::ex_global_fp32;
-    constexpr std::uint32_t dfb_ex2pe_fp32_id = dfb::ex2pe_fp32;
 #else
     // Without the fp32 normalizer, the finalizer reads the statistics buffers themselves.
     constexpr bool fp32_sfpu_normalizer = false;
     constexpr std::uint32_t dfb_ex_global_fp32_id = dfb::ex_global;
-    constexpr std::uint32_t dfb_ex2pe_fp32_id = dfb::ex2pe;
 #endif
 
     // dst regs
@@ -101,6 +121,13 @@ void kernel_main() {
     // input cbs
     constexpr std::uint32_t dfb_in0_id = dfb::in0;
     constexpr std::uint32_t dfb_in_id = dfb::in;
+    // The tiled input: the tilized copy when the input is row-major, else the input shard itself. On Quasar an
+    // unpack init also selects the DFB that gets read, so inits must name this one, not the raw row-major in0.
+#ifdef TILIZE_IN
+    constexpr std::uint32_t dfb_tiled_in_id = dfb_in_id;
+#else
+    constexpr std::uint32_t dfb_tiled_in_id = dfb_in0_id;
+#endif
     constexpr std::uint32_t dfb_eps_id = dfb::eps;
 #ifdef FUSE_GAMMA
     constexpr std::uint32_t dfb_gamma_id = dfb::gamma;
@@ -142,10 +169,8 @@ void kernel_main() {
     DataflowBuffer dfb_ex2pe(dfb_ex2pe_id);
     DataflowBuffer dfb_ex_global(dfb_ex_global_id);
 #ifdef FP32_SFPU_NORMALIZER
-    DataflowBuffer dfb_ex2pe_fp32(dfb_ex2pe_fp32_id);
     DataflowBuffer dfb_ex_global_fp32(dfb_ex_global_fp32_id);
 #else
-    auto& dfb_ex2pe_fp32 = dfb_ex2pe;
     auto& dfb_ex_global_fp32 = dfb_ex_global;
 #endif
     DataflowBuffer dfb_ex_partial(dfb_ex_partial_id);
@@ -199,6 +224,7 @@ void kernel_main() {
 #ifdef WELFORD_FP32_ALIAS
     // Mirror the reader's in0 shard push onto the self-loop fp32 alias that tilize pops, then drain in0.
     dfb_in_rm.reserve_back(per_core_MN);
+    counters_only_push(dfb_in_rm_id);
     dfb_in_rm.push_back(per_core_MN);
 #endif
     compute_kernel_lib::tilize<
@@ -211,6 +237,7 @@ void kernel_main() {
         compute_kernel_lib::tilize_config::Fp32Mode::Lossless>(dfb_in_rm, dfb_in, per_core_M);
 #ifdef WELFORD_FP32_ALIAS
     dfb_in0.wait_front(per_core_MN);
+    counters_only_pop(dfb_in0_id);
     dfb_in0.pop_front(per_core_MN);
 #endif
 #endif  // READER_REPACK
@@ -220,6 +247,7 @@ void kernel_main() {
         // dfb_in's state. Must be done in compute: the producer of dfb_in is the
         // tilize call above (a compute op), not the reader; the reader never writes dfb_in.
         dfb_in_welford.reserve_back(per_core_MN);
+        counters_only_push(dfb_in_welford_id);
         dfb_in_welford.push_back(per_core_MN);
         dfb_in_welford.wait_front(per_core_MN);
     }
@@ -251,9 +279,19 @@ void kernel_main() {
             transpose_init(dfb_in0_welford_id);
 #endif
         } else {
-            transpose_init(dfb_in0_id);
+            transpose_init(dfb_tiled_in_id);
         }
         tile_regs_acquire();
+#ifdef ARCH_QUASAR
+        // The group seeding below is an SFPU-only write into this Dest section, which leaves the section
+        // without a data format on Quasar (ttsim: "sfpu_dest_mode: fmt=255"). Unpack the batch's first
+        // input tile into Dest first to give it one; the first-pass loop overwrites it.
+#ifdef TILIZE_IN
+        transpose_tile(dfb_in_welford_id, tile_id, input_dst);
+#else
+        transpose_tile(dfb_in0_welford_id, tile_id, input_dst);
+#endif
+#endif
         two_pass_stats_init_shifted();
         two_pass_stats_clear();
 
@@ -420,6 +458,7 @@ void kernel_main() {
 
         tile_regs_commit();
         tile_regs_wait();
+        pack_select(dfb_ex_partial_id);
         pack_block(mean_dst, dfb_ex_partial_id, 2);
         tile_regs_release();
         dfb_ex_partial.push_back(2);
@@ -429,12 +468,10 @@ void kernel_main() {
         dfb_ex_global.wait_front(2 * num_groups);
         if constexpr (fp32_sfpu_normalizer) {
             dfb_ex_global_fp32.reserve_back(2 * num_groups);
+            counters_only_push(dfb_ex_global_fp32_id);
             dfb_ex_global_fp32.push_back(2 * num_groups);
         }
         dfb_ex2pe.reserve_back(num_groups);
-        if constexpr (fp32_sfpu_normalizer) {
-            dfb_ex2pe_fp32.reserve_back(num_groups);
-        }
         // (Var + eps)
         // fp32: dfb_ex_global is fp32 (var), dfb_eps is bf16; the welford intake left SrcA on the fp32 input alias.
         if constexpr (enable_fp32_reconfig) {
@@ -442,6 +479,7 @@ void kernel_main() {
         }
         reconfig_data_format_srcb(dfb_eps_id);
         add_init(dfb_ex_global_id, dfb_eps_id);
+        pack_select(dfb_ex2pe_id);
         for (std::uint32_t g = 0; g < num_groups; ++g) {
             tile_regs_acquire();
             add_tiles(dfb_ex_global_id, dfb_eps_id, (g * stats_tiles_per_group) + 1, 0, dst0);
@@ -455,15 +493,11 @@ void kernel_main() {
             tile_regs_release();
         }
         dfb_ex2pe.push_back(num_groups);
-        if constexpr (fp32_sfpu_normalizer) {
-            dfb_ex2pe_fp32.push_back(num_groups);
-        }
         // End Variance Calc
 
         dfb_ex2pe.wait_front(num_groups);
         if constexpr (fp32_sfpu_normalizer) {
             dfb_ex_global_fp32.wait_front(2 * num_groups);
-            dfb_ex2pe_fp32.wait_front(num_groups);
         }
 
         // Start Final Val Calc
@@ -501,32 +535,43 @@ void kernel_main() {
                         constexpr std::uint32_t norm_mean_dst = 1;
                         constexpr std::uint32_t inv_std_dst = 2;
                         tile_regs_acquire();
+                        // These DFBs unpack straight to Dest; on Quasar each copy needs a loan of the Dest
+                        // section from MATH (no-ops elsewhere).
 #ifdef TILIZE_IN
                         reconfig_data_format_srca(dfb_in_welford_id);
                         copy_init(dfb_in_welford_id);
+                        tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
                         copy_tile(dfb_in_welford_id, tile_id, data_dst);
+                        tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
 #else
                         reconfig_data_format_srca(dfb_in0_welford_id);
                         copy_init(dfb_in0_welford_id);
+                        tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
                         copy_tile(dfb_in0_welford_id, tile_id, data_dst);
+                        tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
 #endif
                         reconfig_data_format_srca(dfb_in0_welford_id, dfb_ex_global_fp32_id);
                         copy_init(dfb_ex_global_fp32_id);
+                        tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
                         copy_tile(dfb_ex_global_fp32_id, g * stats_tiles_per_group, norm_mean_dst);
-                        reconfig_data_format_srca(dfb_ex_global_fp32_id, dfb_ex2pe_fp32_id);
-                        copy_init(dfb_ex2pe_fp32_id);
-                        copy_tile(dfb_ex2pe_fp32_id, g, inv_std_dst);
+                        tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+                        reconfig_data_format_srca(dfb_ex_global_fp32_id, dfb_ex2pe_id);
+                        copy_init(dfb_ex2pe_id);
+                        tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
+                        copy_tile(dfb_ex2pe_id, g, inv_std_dst);
+                        tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
                         sfpu_normalize_bcast_scalar(data_dst, norm_mean_dst, inv_std_dst);
                         tile_regs_commit();
                         tile_regs_wait();
+                        pack_select(dfb_xmm_id);
                         pack_tile(data_dst, dfb_xmm_id);
                         tile_regs_release();
                         dfb_xmm.push_back(1);
-                        reconfig_data_format_srca(dfb_ex2pe_fp32_id, dfb_in0_welford_id);
+                        reconfig_data_format_srca(dfb_ex2pe_id, dfb_in0_welford_id);
                         copy_init(dfb_in0_welford_id);
                     } else {
-                        reconfig_data_format(dfb_in0_id, dfb_ex_global_id);
-                        sub_bcast_scalar_init(dfb_in0_id, dfb_ex_global_id);
+                        reconfig_data_format(dfb_tiled_in_id, dfb_ex_global_id);
+                        sub_bcast_scalar_init(dfb_tiled_in_id, dfb_ex_global_id);
 
                         tile_regs_acquire();
 #ifdef TILIZE_IN
@@ -536,13 +581,14 @@ void kernel_main() {
 #endif
                         tile_regs_commit();
                         tile_regs_wait();
+                        pack_select(dfb_xmm_id);
                         pack_tile(dst0, dfb_xmm_id);
                         tile_regs_release();
                         dfb_xmm.push_back(1);
 
                         // // b. (x - u) * 1/[sqrt(Var + eps)]
                         dfb_xmm.wait_front(1);
-                        reconfig_data_format(dfb_in0_id, dfb_xmm_id, dfb_ex_global_id, dfb_ex2pe_id);
+                        reconfig_data_format(dfb_tiled_in_id, dfb_xmm_id, dfb_ex_global_id, dfb_ex2pe_id);
                         mul_bcast_scalar_init(dfb_xmm_id, dfb_ex2pe_id);
                         tile_regs_acquire();
                         mul_tiles_bcast_scalar(dfb_xmm_id, dfb_ex2pe_id, 0, g, dst0);
@@ -550,6 +596,7 @@ void kernel_main() {
                         dfb_xmm.pop_front(1);
                         dfb_xmm.reserve_back(1);
                         tile_regs_wait();
+                        pack_select(dfb_xmm_id);
                         pack_tile(dst0, dfb_xmm_id);
                         tile_regs_release();
                         dfb_xmm.push_back(1);
@@ -591,6 +638,7 @@ void kernel_main() {
                     // Then we pack the result into dfb_x_id
                     dfb_x.reserve_back(1);
                     tile_regs_wait();
+                    pack_select(dfb_x_id);
                     pack_tile(dst0, dfb_x_id);
                     tile_regs_release();
                     dfb_x.push_back(1);
@@ -644,6 +692,7 @@ void kernel_main() {
                     if constexpr (do_beta) {
                         dfb_x.reserve_back(1);
                         tile_regs_wait();
+                        pack_select(dfb_x_id);
                         pack_tile(dst0, dfb_x_id);
                         tile_regs_release();
                         dfb_x.push_back(1);
@@ -681,7 +730,10 @@ void kernel_main() {
 
                     dfb_x.wait_front(1);
                     tile_regs_acquire();
+                    // With the fp32 alias every unpack in this kernel goes to Dest, so the copy needs the loan too.
+                    tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
                     copy_tile(dfb_x_id, 0, dst0);
+                    tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
                     tile_regs_commit();
                     dfb_x.pop_front(1);
                 }
@@ -694,6 +746,7 @@ void kernel_main() {
 #endif
                 write_dfb.reserve_back(1);
                 tile_regs_wait();
+                pack_select(write_dfb_id);
 #ifndef UNTILIZE_OUT
                 // Switch from the intermediate format to output for this pack,
                 // then restore it. All-BF16 configurations need no reconfiguration.
@@ -716,7 +769,6 @@ void kernel_main() {
         dfb_ex2pe.pop_front(num_groups);
         if constexpr (fp32_sfpu_normalizer) {
             dfb_ex_global_fp32.pop_front(2 * num_groups);
-            dfb_ex2pe_fp32.pop_front(num_groups);
         }
     }
 
@@ -735,6 +787,10 @@ void kernel_main() {
     // The tilized input is produced once by the tilize above and then read by tile offset for the
     // whole kernel, so it is waited once rather than per batch. Pop it here, after the last read,
     // to balance the buffer.
+    if constexpr (welford_fp32_alias) {
+        // With the alias, every read of the tilized input goes through in_welford.
+        counters_only_pop(dfb_in_id);
+    }
     dfb_in.pop_front(per_core_MN);
     if constexpr (welford_fp32_alias) {
         // The alias mirrors dfb_in's reserve and push, so it takes the matching pop.
