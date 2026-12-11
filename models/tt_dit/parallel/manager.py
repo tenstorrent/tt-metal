@@ -32,7 +32,7 @@ class CCLManager:
         self.topology = topology
         self.reduce_scatter_topology = reduce_scatter_topology or topology
 
-        # Cache for ping pong buffers: key = (shape_tuple, dim, mesh_axis), value = [buffer1, buffer2]
+        # Cache for ping pong buffers: key = (shape_tuple, dim, mesh_axis, ...), value = [buffer1, buffer2]
         self._ping_pong_buffer_cache = {}
         self._ping_pong_buffer_indices = {}
 
@@ -153,19 +153,22 @@ class CCLManager:
     ):
         """
         Get or create ping pong buffers for reduce scatter operations.
-        Caches buffers based on shape, dim, and mesh_axis.
+        Caches buffers based on shape, dim, mesh_axis, and which buffers are returned.
 
         Args:
             shape: Tensor shape tuple
             dim: Dimension for the operation
             mesh_axis: Mesh axis for parallelization
+            return_output_buffer: Allocate the output buffer (else None in its place)
+            return_intermediate: Allocate the intermediate buffer (else None in its place)
 
         Returns:
-            Current ping pong buffer (alternates between two buffers)
+            Current ping pong buffer [intermediate, output] (alternates between two buffers)
         """
-        # Create cache key from the parameters
+        # Create cache key from the parameters. Each set of requested buffers gets its own pair,
+        # since a pair allocated without the intermediate cannot serve a plain reduce-scatter.
         dim = self.get_dim(dim, shape)
-        cache_key = (tuple(shape), dim, mesh_axis)
+        cache_key = (tuple(shape), dim, mesh_axis, return_output_buffer, return_intermediate)
 
         # Create buffers if not cached
         if cache_key not in self._ping_pong_buffer_cache:
