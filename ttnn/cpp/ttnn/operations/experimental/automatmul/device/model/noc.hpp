@@ -139,6 +139,12 @@ std::vector<double> maxmin(const Flows& flows, const Caps& cap = {});
 // water-fill cap over demands (in the caller's order) -> shares in that order
 std::vector<double> fill(double cap, const std::vector<double>& demands);
 std::vector<double> portfair(const Flows& flows, const Caps& cap = {}, int iters = 40);
+// PSF step 3 (DESIGN.md 2.36): max-min rates by progressive filling, exactly: every unfrozen flow's rate rises
+// together; a link that fills freezes its unfrozen flows, a flow also freezes at its demand. At most one step per
+// link. At a link that fills, every port is within its port-fair share of the rates it then carries (the ports'
+// totals sum to the capacity), so the port-fair rule freezes the same flows; portfair's damped iteration instead
+// settles on one point of a continuum of port-fair fixed points (DESIGN.md 2.36).
+std::vector<double> maxmin_fill(const Flows& flows, const Caps& cap = {});
 double level(double cap, const std::vector<double>& others_sorted);
 // paths / sizes in the caller's order -> (time the last flow lands, landing time per flow; -1 for flows of 0 bytes)
 std::pair<double, std::vector<double>> portfair_finish(

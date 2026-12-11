@@ -694,6 +694,12 @@ std::vector<LinkPorts> build_ports(const std::vector<int>& order, const std::vec
 
 }  // namespace
 
+// PSF step 3 (DESIGN.md 2.36): the same iteration without its per-flow allocations and sorts. A flow's own port
+// share does not depend on which of the port's flows asks (the asking flow's demand replaces its rate, and when that
+// demand is above every other port's total the port sorts last: its share is what the others leave), so it is computed
+// once per (link, port); within the port the others are taken in one sorted order, skipping the asking flow (last when
+// its demand is above every other rate). Where a demand is not above the others the general fill() runs: the same
+// operations in the same order, the same rates.
 std::vector<double> portfair(const Flows& flows, const Caps& cap, int iters) {
     if (flows.empty()) {
         return {};
@@ -711,15 +717,17 @@ std::vector<double> portfair(const Flows& flows, const Caps& cap, int iters) {
         dem[f] = flows[f].second;
         r[f] = std::min(dem[f], LINK_B);
     }
+    std::vector<double> offer(n), tot, t2, inner;
+    std::vector<size_t> ps_order, fo;
     for (int it = 0; it < iters; ++it) {
-        std::vector<double> offer = dem;
+        offer = dem;
         for (const auto& [ports, c] : lk) {
             if (ports.size() == 1 && ports[0].second.size() == 1) {
                 const int f = ports[0].second[0];
                 offer[f] = std::min(offer[f], c);
                 continue;
             }
-            std::vector<double> tot;
+            tot.clear();
             for (const auto& [q, fl] : ports) {
                 double s = 0;
                 for (int g : fl) {
@@ -727,39 +735,178 @@ std::vector<double> portfair(const Flows& flows, const Caps& cap, int iters) {
                 }
                 tot.push_back(s);
             }
+            // the ports in fill()'s order (stable by total)
+            ps_order.resize(tot.size());
+            std::iota(ps_order.begin(), ps_order.end(), 0);
+            std::stable_sort(ps_order.begin(), ps_order.end(), [&](size_t a, size_t b) { return tot[a] < tot[b]; });
             for (size_t p = 0; p < ports.size(); ++p) {
                 const auto& fl = ports[p].second;
-                for (int f : fl) {
-                    std::vector<double> t2 = tot;
-                    t2[p] = tot[p] - r[f] + dem[f];
-                    const double port_share = fill(c, t2)[p];
-                    std::vector<double> inner;
-                    size_t fi = 0;
-                    for (size_t gi = 0; gi < fl.size(); ++gi) {
-                        const int g = fl[gi];
-                        inner.push_back(g == f ? dem[f] : r[g]);
-                        if (g == f) {
-                            fi = gi;
-                        }
+                double tmax = -std::numeric_limits<double>::infinity();
+                for (size_t q = 0; q < tot.size(); ++q) {
+                    if (q != p) {
+                        tmax = std::max(tmax, tot[q]);
                     }
-                    const double within = fill(port_share, inner)[fi];
+                }
+                // the port share when the port sorts last: fill() over the others in order, the rest to it
+                double ps_last = 0.0;
+                {
+                    double left = c;
+                    const size_t m = tot.size();
+                    size_t i = 0;
+                    for (size_t q : ps_order) {
+                        if (q == p) {
+                            continue;
+                        }
+                        const double share = left / static_cast<double>(m - i);
+                        left -= std::min(tot[q], share);
+                        ++i;
+                    }
+                    ps_last = std::min(std::numeric_limits<double>::infinity(), left / static_cast<double>(m - i));
+                }
+                // the port's rates in fill()'s order (stable by rate)
+                fo.resize(fl.size());
+                std::iota(fo.begin(), fo.end(), 0);
+                std::stable_sort(fo.begin(), fo.end(), [&](size_t a, size_t b) { return r[fl[a]] < r[fl[b]]; });
+                double rmax1 = -std::numeric_limits<double>::infinity(), rmax2 = rmax1;  // the two largest rates
+                for (int g : fl) {
+                    const double v = r[g];
+                    if (v > rmax1) {
+                        rmax2 = rmax1;
+                        rmax1 = v;
+                    } else if (v > rmax2) {
+                        rmax2 = v;
+                    }
+                }
+                for (size_t fi = 0; fi < fl.size(); ++fi) {
+                    const int f = fl[fi];
+                    const double own = tot[p] - r[f] + dem[f];
+                    double port_share;
+                    if (own > tmax) {
+                        port_share = std::min(own, ps_last);
+                    } else {
+                        t2 = tot;
+                        t2[p] = own;
+                        port_share = fill(c, t2)[p];
+                    }
+                    const double rmax_other = r[f] == rmax1 ? rmax2 : rmax1;
+                    double within;
+                    if (dem[f] > rmax_other) {
+                        double left = port_share;
+                        const size_t m = fl.size();
+                        size_t i = 0;
+                        for (size_t k : fo) {
+                            if (k == fi) {
+                                continue;
+                            }
+                            const double share = left / static_cast<double>(m - i);
+                            left -= std::min(r[fl[k]], share);
+                            ++i;
+                        }
+                        within = std::min(dem[f], left / static_cast<double>(m - i));
+                    } else {
+                        inner.clear();
+                        for (int g : fl) {
+                            inner.push_back(g == f ? dem[f] : r[g]);
+                        }
+                        within = fill(port_share, inner)[fi];
+                    }
                     offer[f] = std::min(offer[f], within);
                 }
             }
         }
-        std::vector<double> nw(n);
         double mx = 0;
         for (size_t f = 0; f < n; ++f) {
-            nw[f] = 0.5 * r[f] + 0.5 * offer[f];
-            mx = std::max(mx, std::abs(nw[f] - r[f]));
+            const double nw = 0.5 * r[f] + 0.5 * offer[f];
+            mx = std::max(mx, std::abs(nw - r[f]));
+            r[f] = nw;
         }
-        const bool conv = mx < 1e-3;
-        r = nw;
-        if (conv) {
+        if (mx < 1e-3) {
             break;
         }
     }
     return r;
+}
+
+std::vector<double> maxmin_fill(const Flows& flows, const Caps& cap) {
+    const size_t n = flows.size();
+    // links in first-seen order, each with its flows and capacity
+    std::vector<std::vector<int>> users;
+    std::vector<double> c;
+    {
+        std::map<Link, size_t> at;
+        for (size_t f = 0; f < n; ++f) {
+            for (const auto& l : flows[f].first) {
+                auto [it, fresh] = at.emplace(l, users.size());
+                if (fresh) {
+                    users.emplace_back();
+                    c.push_back(cap.at(l));
+                }
+                if (users[it->second].empty() || users[it->second].back() != int(f)) {
+                    users[it->second].push_back(int(f));
+                }
+            }
+        }
+    }
+    const size_t nl = users.size();
+    std::vector<double> rate(n, 0.0), F(nl, 0.0);  // F: the link's frozen flows' rates
+    std::vector<int> k(nl);                         // the link's unfrozen flows
+    for (size_t l = 0; l < nl; ++l) {
+        k[l] = int(users[l].size());
+    }
+    std::vector<char> act(n, 1);
+    std::vector<std::vector<size_t>> on(n);  // flow -> its links
+    for (size_t l = 0; l < nl; ++l) {
+        for (int f : users[l]) {
+            on[size_t(f)].push_back(l);
+        }
+    }
+    size_t na = n;
+    std::vector<int> fr;
+    while (na > 0) {
+        double t = std::numeric_limits<double>::infinity();
+        for (size_t f = 0; f < n; ++f) {
+            if (act[f]) {
+                t = std::min(t, flows[f].second);
+            }
+        }
+        for (size_t l = 0; l < nl; ++l) {
+            if (k[l]) {
+                t = std::min(t, (c[l] - F[l]) / double(k[l]));
+            }
+        }
+        if (std::isinf(t)) {
+            break;
+        }
+        const double tol = 1e-12 * std::max(1.0, std::abs(t));
+        fr.clear();
+        for (size_t f = 0; f < n; ++f) {
+            if (act[f] && flows[f].second <= t + tol) {
+                fr.push_back(int(f));
+            }
+        }
+        for (size_t l = 0; l < nl; ++l) {
+            if (k[l] && (c[l] - F[l]) / double(k[l]) <= t + tol) {
+                for (int f : users[l]) {
+                    if (act[size_t(f)]) {
+                        fr.push_back(f);
+                    }
+                }
+            }
+        }
+        for (int f : fr) {
+            if (!act[size_t(f)]) {
+                continue;
+            }
+            act[size_t(f)] = 0;
+            --na;
+            rate[size_t(f)] = t;
+            for (size_t l : on[size_t(f)]) {
+                F[l] += t;
+                k[l] -= 1;
+            }
+        }
+    }
+    return rate;
 }
 
 double level(double cap, const std::vector<double>& others) {

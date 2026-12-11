@@ -11,6 +11,9 @@
 #pragma STDC FP_CONTRACT OFF
 
 #include <algorithm>
+#include <cstring>
+#include <memory>
+#include <unordered_map>
 #include <atomic>
 #include <cmath>
 #include <functional>
@@ -823,14 +826,35 @@ double phase_finish(const Phases& ph, double t0, double nbytes) {
 }  // namespace detail_api
 
 namespace {
-// _portfair_cached: the channel caps taken to 1/256 B/clk (Python round: ties to even)
+// _portfair_cached: the channel caps taken to 1/256 B/clk (Python round: ties to even). PSF step 3: the weight
+// responses' rates by exact progressive filling (noc::maxmin_fill) in place of portfair's damped iteration
 std::vector<double> portfair_q(const noc::Flows& flows, const std::map<noc::Link, double>& caps) {
     noc::Caps c;
     for (const auto& [k, v] : caps) {
         c.special[k] = std::nearbyint(v * 256) / 256;
     }
-    return noc::portfair(flows, c);
+    return noc::maxmin_fill(flows, c);
 }
+// PSF step 3: memoised per thread on what decides it: the NoC, each reader's (bank, physical core) in order, the
+// channel cap (the plan's other fields do not enter: variants and the lower bound share it)
+struct PfKey {
+    std::vector<int32_t> v;
+    double chb;
+    bool operator==(const PfKey&) const = default;
+};
+struct PfHash {
+    size_t operator()(const PfKey& k) const noexcept {
+        uint64_t h = 0x9E3779B97F4A7C15ull;
+        for (int32_t x : k.v) {
+            h = (h ^ uint64_t(uint32_t(x))) * 0x100000001B3ull;
+        }
+        uint64_t b;
+        std::memcpy(&b, &k.chb, sizeof b);
+        h ^= b + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+        h ^= h >> 31;
+        return size_t(h * 0xBF58476D1CE4E5B9ull);
+    }
+};
 
 }  // namespace
 
@@ -1015,31 +1039,72 @@ std::pair<std::map<LinkKey, std::vector<StandEnt>>, DoorBR> standing_requests(
 // A response crossing NoC0 link l holds at most W = NOC_LOW - (standing request flits on l) credits there before l
 // turns to low-throughput mode: it streams at most W flits per credit loop (L_HOP + NOC_CREDIT); below the bank's own
 // pace its time grows to flits / rate. Evaluated at CREDIT_NU points of the stream. -> extra AICLK cycles per bank
+// PSF step 3: what credit_extra needs that does not depend on the channel rates or the clock (the standing requests,
+// each reader's NoC0 response links that hold some), memoised per thread on the readers' banks, physical cores and
+// block shapes (all standing_requests reads)
+struct CreditPre {
+    std::map<LinkKey, std::vector<StandEnt>> cred;
+    DoorBR doors;
+    std::vector<std::vector<const std::vector<StandEnt>*>> ents;  // per reader
+};
+struct VecHash {
+    size_t operator()(const std::vector<int64_t>& v) const noexcept {
+        uint64_t h = 0xCBF29CE484222325ull;
+        for (int64_t x : v) {
+            h = (h ^ uint64_t(x)) * 0x100000001B3ull;
+            h ^= h >> 29;
+        }
+        return size_t(h);
+    }
+};
+const CreditPre& credit_pre(const WeightLayout& w, const Geometry& die, const Plan& pl) {
+    std::vector<int64_t> key;
+    key.reserve(pl.readers.size() * 7);
+    for (const auto& r : pl.readers) {
+        const auto ph = die.ph(r.core);
+        int64_t pb;
+        std::memcpy(&pb, &r.piece, sizeof pb);
+        key.insert(key.end(), {int64_t(r.bank), ph.first, ph.second, int64_t(r.blk), int64_t(r.nb), int64_t(r.D), pb});
+    }
+    thread_local std::unordered_map<std::vector<int64_t>, std::unique_ptr<CreditPre>, VecHash> memo;
+    auto& slot = memo[key];
+    if (!slot) {
+        slot = std::make_unique<CreditPre>();
+        std::tie(slot->cred, slot->doors) = standing_requests(w, die, pl);
+        for (const auto& r : pl.readers) {
+            auto& e = slot->ents.emplace_back();
+            for (const auto& l : noc::route(0, noc::EP_NOC0[r.bank], die.ph(r.core))) {
+                if (l.kind != noc::Link::Hop) {
+                    continue;
+                }
+                const auto it = slot->cred.find(LinkKey{l.a.first, l.a.second, l.b.first, l.b.second});
+                if (it != slot->cred.end() && !it->second.empty()) {
+                    e.push_back(&it->second);
+                }
+            }
+        }
+    }
+    return *slot;
+}
+
 std::array<double, 8> credit_extra(
     const WeightLayout& w, const Geometry& die, const Plan& pl, const std::array<double, 8>& ch_b, double f) {
-    const auto [cred, doors] = standing_requests(w, die, pl);
+    const auto& pre = credit_pre(w, die, pl);
+    const auto& doors = pre.doors;
     const double tl = double(noc::L_HOP + noc::NOC_CREDIT);
     std::array<double, 8> out{};
     for (uint32_t b = 0; b < 8; ++b) {
         double e = 0.0;
         const double chc = ch_b[b] / f;
-        for (const auto& r : pl.readers) {
+        for (size_t ri = 0; ri < pl.readers.size(); ++ri) {
+            const auto& r = pl.readers[ri];
             if (r.bank != b) {
                 continue;
             }
             const double fl = double(noc::flits(r.piece));
             const double ln = r.piece / chc;
             const double pace = fl / ln;
-            std::vector<const std::vector<StandEnt>*> ents;
-            for (const auto& l : noc::route(0, noc::EP_NOC0[b], die.ph(r.core))) {
-                if (l.kind != noc::Link::Hop) {
-                    continue;
-                }
-                const auto it = cred.find(LinkKey{l.a.first, l.a.second, l.b.first, l.b.second});
-                if (it != cred.end() && !it->second.empty()) {
-                    ents.push_back(&it->second);
-                }
-            }
+            const auto& ents = pre.ents[ri];
             if (ents.empty()) {
                 continue;
             }
@@ -1080,16 +1145,29 @@ std::pair<std::array<double, 8>, std::array<double, 8>> channel_rates(
         const auto& ep = pl.noc_w == 0 ? noc::EP_NOC0 : noc::EP_NOC1;
         const double fk_ = f * 1e3;
         const double chb = ch * 1e3 / fk_;
-        noc::Flows flows;
-        std::map<noc::Link, double> caps;
+        PfKey key{{int32_t(pl.noc_w)}, chb};
         for (const auto& r : pl.readers) {
-            noc::Route rt{noc::Link::ch(int(r.bank))};
-            const auto rr = noc::route(pl.noc_w, ep[r.bank], die.ph(r.core));
-            rt.insert(rt.end(), rr.begin(), rr.end());
-            flows.emplace_back(std::move(rt), 1e9);
-            caps[noc::Link::ch(int(r.bank))] = chb;
+            const auto ph = die.ph(r.core);
+            key.v.insert(key.v.end(), {int32_t(r.bank), ph.first, ph.second});
         }
-        const auto rr = portfair_q(flows, caps);
+        thread_local std::unordered_map<PfKey, std::vector<double>, PfHash> memo;
+        auto it = memo.find(key);
+        if (it == memo.end()) {
+            noc::Flows flows;
+            std::map<noc::Link, double> caps;
+            for (const auto& r : pl.readers) {
+                noc::Route rt{noc::Link::ch(int(r.bank))};
+                const auto rr = noc::route(pl.noc_w, ep[r.bank], die.ph(r.core));
+                rt.insert(rt.end(), rr.begin(), rr.end());
+                flows.emplace_back(std::move(rt), 1e9);
+                caps[noc::Link::ch(int(r.bank))] = chb;
+            }
+            if (memo.size() >= 4096) {
+                memo.clear();
+            }
+            it = memo.emplace(std::move(key), portfair_q(flows, caps)).first;
+        }
+        const auto& rr = it->second;
         for (size_t i = 0; i < pl.readers.size(); ++i) {
             mm[pl.readers[i].bank] += rr[i] * fk_ / 1e3;
         }
