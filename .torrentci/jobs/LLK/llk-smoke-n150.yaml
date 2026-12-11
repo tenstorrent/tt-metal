@@ -1,6 +1,6 @@
 ---
 # PR Gate llk-smoke-tests on one n150, as its two pytest-split groups.
-# 32 GiB: at 24 GiB xdist workers were killed.
+# 40Gi: anon peaked at 28.3 GiB uncapped; at 24 GiB xdist workers were killed.
 jobs:
   - id: llk-smoke-n150-g1
     name: LLK smoke n150 (1/2)
@@ -18,11 +18,11 @@ jobs:
         resources:
           requests:
             cpu: '16'
-            memory: 32Gi
+            memory: 40Gi
             ephemeral-storage: 30Gi
           limits:
             cpu: '16'
-            memory: 32Gi
+            memory: 40Gi
             ephemeral-storage: 30Gi
     env:
       CHIP_ARCH: wormhole
@@ -58,11 +58,11 @@ jobs:
         resources:
           requests:
             cpu: '16'
-            memory: 32Gi
+            memory: 40Gi
             ephemeral-storage: 30Gi
           limits:
             cpu: '16'
-            memory: 32Gi
+            memory: 40Gi
             ephemeral-storage: 30Gi
     env:
       CHIP_ARCH: wormhole
