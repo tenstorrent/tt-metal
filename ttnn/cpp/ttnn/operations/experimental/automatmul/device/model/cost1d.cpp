@@ -1111,8 +1111,9 @@ IlReaders il_readers(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb) {
 // ILCF2 (DESIGN.md 2.33 round 13): the il price in closed form (default); debug hook 1D_ILCF=0: the fluid il read and
 // the request-level refine (1D_ILR) as before
 bool il_cf_enabled() { return debug::get_or("1D_ILCF", "") != "0"; }
-// ILNOC1 (round 12): the program reads the shared-row door pair's cross banks on NoC1 (mode1d_program.cpp, the same hook)
-bool il_noc1_enabled() { return debug::get_or("1D_ILNOC1", "") == "1"; }
+// ILNOC1 (round 12; default on since INT4): the program reads the shared-row door pair's cross banks on NoC1
+// (mode1d_program.cpp, the same hook; 1D_ILNOC1=0: off in the price and the program alike)
+bool il_noc1_enabled() { return debug::get_or("1D_ILNOC1", "1") != "0"; }
 // the NoC1 endpoint of each channel (blackhole_140_arch.yaml dram_views, worker_endpoint[1], the views EP_NOC0 follows)
 constexpr std::array<XY, 8> EP_NOC1_IL{{{0, 1}, {0, 10}, {0, 4}, {0, 7}, {9, 1}, {9, 10}, {9, 4}, {9, 7}}};
 

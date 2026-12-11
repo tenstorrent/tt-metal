@@ -6041,7 +6041,15 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     picks pcn 3 ibw 4 1x1, 52.8 vs tt 63.8 (0.827); m128 picks pcn 2 ibw 16 1x2, 64.9 vs tt 70.9 (0.916; no on-config
     reference measured). In-op plan time on the 16-core QB2 host, cold: il_head 37.6 ms (warm 16.0; 7.02 s on the
     il_req path), il_q27 4.2 ms (warm 1.1). The price sits 6-8 % under the measured pick (682.8 vs 724-742).
-    Galaxy (272231) is pending.
+    Galaxy pick check (272231) pending.
+  - **ILNOC1 on Galaxy and the default (INT4).** Exabox 272081, Galaxy bh-glx-110-a09u20 chip 1 (mask 0x3ffb), int3
+    tree 45087001bb5, il_head_m32 ABBA, each side its own process (sustained us, a / b mean; tt 877.2): pick 81/1 1x3
+    tt 836.6 -> 752.9 (on / off 0.900, predicted 0.853), p45 1x3 857.1 -> 742.0 (0.866, 0.835), newbest 52/1 1x4 amm
+    862.0 -> 717.7 (0.833, 0.766), but p20 ibw 8 1x4 866.4 -> 908.8 (1.049, predicted 0.943: slower with NoC1); PCC
+    0.99996 both sides; on-config order as predicted 5 / 6. With QB2's 272080 (on beats off at ibw 1-2 on all four
+    dies, ibw 8 +0.6..+2.8 %) ILNOC1 is the default for the il path since INT4, in the program and the price alike
+    (`1D_ILNOC1=0`: the earlier NoC0-only read, kept for A / B). Open: ibw 8 on Galaxy, slower on (§4 IBW-1); the
+    release validation's il cells at ibw >= 4 (il_q27) on the Galaxy chip check that no pick loses to tt.
 
 - **Proposed (not landed, see the measured picks below).** A 1D program's TDP activity counts its compute cycles at the power per cycle of its FPU duty, as 2D's
   `kernel_busy` does: busy = n x per_core x duty_k(d), per_core = Mt pcn Kt x pair cycles + nb x (c_blk + C_NOCW) +
@@ -8221,6 +8229,10 @@ Each gap gives the suspected mechanism and the probe that would settle it.
     10, and tra p1 / p2 x ibw 8 / 16, chip 0 and the first chip with a09u14's harvest: `ntq3_glx.sh`) is staged in
     /data/tcheda/ntqx/scripts but did not run: a07u14's /scratch failed at staging (job 267159, no device work, exit
     reset rc 0), then bh_110a_sc16 stayed ~15 jobs deep (267163 / 267175 / 267228 cancelled while pending).
+- **IBW-1 (INT4 addendum): ILNOC1 at ibw 8.** With the cross-door banks on NoC1, ibw 8 gains only 0.6-2.8 % on QB2
+  (272080; il2 predicted 8-11 %) and is 4.9 % slower on the Galaxy chip (272081 p20 1x4: 866.4 -> 908.8 us, predicted
+  -5.7 %); ibw 1-2 gain 10-17 % on both. The mechanism that makes deep blocks lose the NoC1 gain is not named. The
+  release validation's Galaxy il cells (il_q27 picks at ibw 4-16) are the check that no pick loses to tt.
 - **IBW-1: the shallow-block read under load (§2.33); step 1 (the door column's head-of-line) priced round 6, step 2 open.** With the turnover priced away, the il read at few
   requests per reader per block is priced fast: tra pcn 2 ibw 4 (8 requests a block) -16 % on its free replay;
   il_q27_m32 on a09u08 c0 pcn 5 ibw 4 (20 requests, 26 readers) -4.2 % against pcn 2 ibw 5 (10 requests, 65 readers)

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
-// automatmul 1D, ILNOC1 (DESIGN.md 2.33 round 12; debug hook 1D_ILNOC1=1): the in0 receiver on RISCV_1 (NoC1) of a
+// automatmul 1D, ILNOC1 (DESIGN.md 2.33 round 12; default since INT4, 1D_ILNOC1=0: off): the in0 receiver on RISCV_1 (NoC1) of a
 // receiver core, plus this core's cross-door bank reads of each in1 block on NoC1. On NoC0 (X then Y) the responses of
 // the two DRAM doors that share a row cross each other's first link, and each door's DOOR_RD accepted reads stay held
 // behind the other door's packets; read on NoC1 (Y then X, from the bank's NoC1 endpoint: the accessor's NoC1 bank

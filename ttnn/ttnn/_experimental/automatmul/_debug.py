@@ -24,8 +24,9 @@ ones this package applies (the ops' arguments):
                       before NTP, DESIGN.md 2.30) instead of the row groups and the request-merge rule (A / B only)
   1D_ILR=0            C++: the 1D il candidates priced by the fluid il read only, not refined by the request-level
                       read and its branch and bound (DESIGN.md 2.33, §4 IBW-1 round 11) (A / B only)
-  1D_ILNOC1=1         C++: the 1D in-place interleaved read's cross-door bank on NoC1 from each receiver core's NoC1
-                      RISC (in0r_il.cpp; DESIGN.md 2.33 round 12): an A/B switch, off by default (the program unchanged)
+  1D_ILNOC1=0         C++: the 1D in-place interleaved read all on NoC0 (the earlier program and price) instead of each
+                      receiver core reading the cross-door bank on NoC1 (in0r_il.cpp; DESIGN.md 2.33 round 12; the
+                      default since INT4; A / B only)
   CMO=0               C++: the compute priced as before CMO (math only per subblock, no 1D partials handshake;
                       DESIGN.md 2.32): the old pick on any die (A / B only)
   2D_SIM=1            C++: the 2D estimate by the block simulation (simulate, its rho loop and clock solve) instead of

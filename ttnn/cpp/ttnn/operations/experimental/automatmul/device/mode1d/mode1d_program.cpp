@@ -388,14 +388,15 @@ Mode1DProgram build_1d_program(
         }
     }
 
-    // ILNOC1 (DESIGN.md 2.33 round 12; debug hook 1D_ILNOC1=1, off by default: the program is then unchanged): on NoC0 the
+    // ILNOC1 (DESIGN.md 2.33 round 12; default on since INT4, device A/Bs 272080 QB2 / 272081 Galaxy; debug hook
+    // 1D_ILNOC1=0: off, the earlier program): on NoC0 the
     // responses of the two DRAM doors that share a row (one in the west DRAM column, banks 0-3, one in the east, 4-7)
     // cross each other's first link; each receiver core reads the other side's door of that pair on NoC1 from its
     // NoC1 RISC (in0r_il.cpp): west cores (physical x < 9) the east bank, east cores the west bank. The pair comes from
     // the die's runtime DRAM view through tt-metal's bank -> worker anchors (WeightLayout::readers, j = 0: the anchor
     // row of each bank's NoC0 endpoint); none (no row shared): the hook changes nothing.
     std::optional<std::pair<uint32_t, uint32_t>> xpair;
-    if (il && !w.trb && w.batch == 1 && debug::get_or("1D_ILNOC1", "") == "1") {
+    if (il && !w.trb && w.batch == 1 && debug::get_or("1D_ILNOC1", "1") != "0") {
         std::map<uint32_t, uint32_t> row_of;
         for (const auto& r : w.readers) {
             if (r[3] == 0) {
