@@ -31,7 +31,7 @@
   "perf_sfpu_ternary": 8.7,
   "perf_transpose_dest": 8.1,
   "perf_unpack_a_bcast_eltwise": 1.2,
-  "perf_unpack_tilize": 5.0,
+  "perf_unpack_tilize": 10.3,
   "perf_unpack_transpose": 2.8,
   "perf_vif_equiv_sweep": 2.9
  },
@@ -108,7 +108,7 @@
   "perf_unpack_A_custom": 2.2,
   "perf_unpack_a_bcast_eltwise": 0.0,
   "perf_unpack_A_sdpa": 13.0,
-  "perf_unpack_tilize": 15.4,
+  "perf_unpack_tilize": 31.2,
   "perf_unpack_transpose": 3.6,
   "perf_vif_equiv_sweep": 7.8
  }
