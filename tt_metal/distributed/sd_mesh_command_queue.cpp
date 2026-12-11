@@ -26,6 +26,8 @@
 #include "emule_deferred_mesh_dispatch.hpp"
 #include "emulated_program_runner.hpp"  // emule mesh register/run split
 #endif
+#include <cstring>
+#include <memory>
 #include <utility>
 #include <unordered_set>
 #include <llrt/tt_cluster.hpp>
@@ -151,7 +153,6 @@ bool SDMeshCommandQueue::write_shard_to_device(
     std::shared_ptr<experimental::PinnedMemory> pinned_memory,
     const tt::tt_metal::CoreRangeSet* logical_core_filter,
     uint64_t host_page_stride) {
-    TT_FATAL(host_page_stride == 0, "A host page stride needs fast dispatch");
     if (!mesh_device_->impl().is_local(device_coord)) {
         return false;
     }
@@ -171,7 +172,17 @@ bool SDMeshCommandQueue::write_shard_to_device(
         return false;
     }
 
-    auto payload = ttsl::Span<const uint8_t>(static_cast<const uint8_t*>(src) + region_value.offset, region_value.size);
+    const auto* host_data = static_cast<const uint8_t*>(src);
+    std::unique_ptr<uint8_t[]> packed_pages;
+    if (host_page_stride != 0) {
+        const uint64_t page_size = shard_view->page_size();
+        packed_pages = std::make_unique_for_overwrite<uint8_t[]>(region_value.size);
+        for (uint64_t page = 0; page < region_value.size / page_size; page++) {
+            std::memcpy(packed_pages.get() + (page * page_size), host_data + (page * host_page_stride), page_size);
+        }
+        host_data = packed_pages.get();
+    }
+    auto payload = ttsl::Span<const uint8_t>(host_data, region_value.size);
     // Timed per shard, after wait_for_cores_idle(), so the time is the transfer alone.
     ScopedHostTransfer transfer_stats(
         host_transfer_stats_,
