@@ -35,7 +35,7 @@ s3() {
     local method=$1 key=$2; shift 2
     local body code
     body=$(mktemp)
-    code=$(curl -sS --retry 5 --retry-delay 5 -K "$CONF" --aws-sigv4 "aws:amz:garage:s3" \
+    code=$(curl -sS --retry 5 --retry-delay 5 -K "$CONF" --aws-sigv4 "aws:amz:garage:s3" -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" \
         -X "$method" "$@" -w '%{http_code}' -o "$body" "$ENDPOINT/$GARAGE_BUCKET/$key") || code=000
     if [ "${code:0:1}" != 2 ]; then
         echo "Garage $method $key: HTTP $code $(grep -oE '<(Code|Message)>[^<]*' "$body" | tr '\n' ' ')" >&2
