@@ -492,7 +492,8 @@ def _device_prefill_logits(mesh_device, moe_sd, n_layers, tokens):
             device=mesh_device,
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+            # The decoder expects the residual stream fractured on the hidden dim, as embd() returns it.
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, dims=(None, 2), mesh_shape=tt_model_args.cluster_shape),
         )
         x = ttnn.unsqueeze_to_4D(x)
 

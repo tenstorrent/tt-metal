@@ -20,11 +20,9 @@ from loguru import logger
 
 MOE_LLAVA_CKPT = "LanguageBind/MoE-LLaVA-Qwen-1.8B-4e"
 
-# TODO(before merge): fill in the validated 40-char commit SHAs from
-#   https://huggingface.co/LanguageBind/MoE-LLaVA-Qwen-1.8B-4e/commits/main
-#   https://huggingface.co/Qwen/Qwen-1_8B/commits/main
-_PINNED_MOE_LLAVA_REVISION = None
-_PINNED_QWEN_CODE_REVISION = None
+# Validated on N150 and N300; the PCC tests and demo ran against these commits.
+_PINNED_MOE_LLAVA_REVISION = "9f25f0cf5f56c49968f94508f9f6852cbae2b741"
+_PINNED_QWEN_CODE_REVISION = "fa6e214ccbbc6a55235c26ef406355b6bfdf5eed"
 
 _warned = False
 

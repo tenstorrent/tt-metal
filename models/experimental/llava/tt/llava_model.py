@@ -552,7 +552,10 @@ class LlavaModel(LightweightModule):
                 device=self.mesh_device,
                 dtype=ttnn.bfloat16,
                 layout=ttnn.TILE_LAYOUT,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
+                # The decoder expects the residual stream fractured on the hidden dim, as embd() returns it.
+                mesh_mapper=ttnn.ShardTensor2dMesh(
+                    self.mesh_device, dims=(None, 2), mesh_shape=tt_model_args.cluster_shape
+                ),
             )
             x = ttnn.unsqueeze_to_4D(x)
 
