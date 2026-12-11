@@ -84,9 +84,8 @@ def _shm() -> set:
 def _session_dirs() -> set:
     """Launcher and rank session directories of this user under the temp root. Open MPI 5 / PRRTE 3 names the
     launcher's ``prterun.<host>.<pid>.<uid>`` (seen here: ``/tmp/prterun.sandbox-rsong-0.1565428.4010/hwloc.sm``);
-    older layouts use ``prte.<host>.<uid>/dvm.<pid>`` and ``ompi.<host>.<uid>/...``; the DistributedContext's
-    singleton redirect uses ``tt_mpi_singleton.*``. prterun removes its directory on its exit path; a launcher that
-    is killed never runs it (P25)."""
+    older layouts use ``prte.<host>.<uid>/dvm.<pid>`` and ``ompi.<host>.<uid>/...``. prterun removes its directory
+    on its exit path; a killed launcher never runs it (P25)."""
     uid = os.getuid()
     tmp = tempfile.gettempdir()
     out = set()

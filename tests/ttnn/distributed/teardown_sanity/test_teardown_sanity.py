@@ -410,33 +410,17 @@ def test_recv_timeout():
 
 
 def test_singleton_shm(tmp_path):
-    """A tt-metal process nobody launched inits the distributed context as an MPI singleton. Open MPI would leave
-    both a 16 MB shared-memory segment and its session directory (``/tmp/ompi.<host>.<uid>/...``) behind, because the
-    launcher that reaps them never ran (#63870). The DistributedContext init asks for the ``self`` transport only (no
-    shm segment) and steers the session directory into a private ``TMPDIR`` it removes at exit (nothing left). This is
-    the less-invasive counterpart of tt-metal #63954, which fixes the same leak by not initialising MPI at all for a
-    singleton; both are carried in this PR. Slow, because it imports ttnn; kept in Python like the rest of the suite.
-
-    ``TMPDIR`` is pointed at a fresh directory so the session-dir check is scoped to this job (the shared
-    ``/tmp/ompi.*`` tree can hold a concurrent job's subdirs)."""
-    sess = tmp_path / "mpi"
-    sess.mkdir()
-    r = run_case(
-        "singleton",
-        {"TMPDIR": str(sess)},
-        DEADLINE_END,
-        cmd=[PYTHON, "-c", "import ttnn; ttnn.init_distributed_context()"],
-    )
+    """A standalone TTNN context uses the single-host backend by default and leaves no MPI files."""
+    r, session_dirs = _singleton("singleton", "import ttnn; ttnn.init_distributed_context()", tmp_path)
     ended(r)
     assert r.exit == 0, str(r)
     assert not r.shm_leaked, f"a tt-metal singleton left a shm segment {r.shm_leaked} (#63870)"
-    session_dirs = sorted(p.name for p in sess.iterdir() if p.name.startswith(("tt_mpi_singleton", "ompi.")))
     assert not session_dirs, f"a tt-metal singleton left an Open MPI session directory {session_dirs} (#63870)"
 
 
 def test_singleton_open_close_leaves_nothing(tmp_path):
     """The full path a one-host pytest takes without a launcher: init, open a 1x1 mesh on the mock, close, exit.
-    Nothing may be left: no segment, no session directory (the #63870 shape, the P11 fix on the clean path)."""
+    Nothing may be left: no segment, no session directory (the #63870 regression)."""
     r, left = _singleton(
         "singleton_open_close",
         "import ttnn; ttnn.init_distributed_context(); m = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1)); "
@@ -451,8 +435,7 @@ def test_singleton_open_close_leaves_nothing(tmp_path):
 
 
 def test_singleton_raise_leaves_nothing(tmp_path):
-    """A plain pytest on one host hits an exception after init. P31: a world of one has nobody to abort for, so the
-    exception exits normally and the atexit that removes the private session directory runs."""
+    """An exception in a standalone TTNN workload using the default backend leaves no MPI files."""
     r, left = _singleton(
         "singleton_raise", "import ttnn; ttnn.init_distributed_context(); raise RuntimeError('boom')", tmp_path
     )
@@ -463,9 +446,7 @@ def test_singleton_raise_leaves_nothing(tmp_path):
 
 
 def test_singleton_killed_leaves_nothing(tmp_path):
-    """A plain one-host process killed after init (OOM, kill -9) leaves nothing: since #63954 a process no launcher
-    started initialises no MPI session, so there is no directory and no segment to remove. (P32's sweep of a stale
-    tt_mpi_singleton directory stays in the context as the fallback for an older tree.)"""
+    """A standalone workload using the default backend has no MPI files to leave after SIGKILL."""
     r, left = _singleton(
         "singleton_killed",
         "import ttnn, os, signal; ttnn.init_distributed_context(); os.kill(os.getpid(), signal.SIGKILL)",

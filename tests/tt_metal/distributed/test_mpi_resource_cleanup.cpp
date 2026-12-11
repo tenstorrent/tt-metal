@@ -382,6 +382,10 @@ void get_current_world_and_expect_mpi(bool expect_mpi) {
     int mpi_initialized = 0;
     MPI_Initialized(&mpi_initialized);
     EXPECT_EQ(mpi_initialized != 0, expect_mpi) << "MPI_Initialized after get_current_world()";
+    // Inspect the live context: even an explicitly forced MPI singleton uses Open MPI's own session files.
+    for (const auto& entry : fs::directory_iterator(tmp_dir(*scratch))) {
+        EXPECT_FALSE(entry.path().filename().string().starts_with("tt_mpi_singleton.")) << entry.path();
+    }
     mark_child_ran(*scratch);
 }
 
