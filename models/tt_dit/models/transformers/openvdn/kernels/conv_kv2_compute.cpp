@@ -47,6 +47,9 @@ constexpr uint32_t RING = LAG + 3;
 constexpr uint32_t HALO = 3;
 constexpr uint32_t TAPS = 25;
 constexpr uint32_t I_TILE = 0, Q_TILE = 1, N_TILE = 2, T_TILE = 4, S_TILE = 6;
+// k in place (default; DEBUG bit 14 (16384): the stage + FPU normalization path): the row's 4 SiLU tiles stay in Dst
+// 2..5, TRISC2 scales them by 1/norm and packs them out (no stage tiles, no N tiles, 8 packs a row instead of 13).
+constexpr uint32_t K_T0 = 2;
 constexpr uint32_t SEM_S = 0, SEM_T = 2, SEM_N = 7;
 // Timing experiments (wrong results): bit 0 one ELWMUL per tap, bit 3 no SFPU work on TRISC2 (packs only),
 // bit 4 one 16-datum UNPACR per spatial tap, bit 6 no Dst zeroing. Bit 12 (4096): the library SiLU instead
@@ -214,32 +217,37 @@ inline void math_setup() {
     });
 }
 
+// FID2 (low precision, OPENVDN_LOW_PRECISION "conv_fid2"): two of the four fidelity phases per tap (HiFi2: the
+// products lose SrcB's low mantissa bits), half the FPU work; the fidelity counter is reset after each tap.
+constexpr bool FID2 = get_compile_time_arg_val(11) != 0;
+
 inline void math_tap() {
     if constexpr (DEBUG & 1) {
         TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_4, 0);
     } else {
         TTI_REPLAY(0, 8, 0, 0);
         TTI_REPLAY(0, 8, 0, 0);
-        TTI_REPLAY(0, 8, 0, 0);
-        TTI_REPLAY(0, 8, 0, 0);
+        if constexpr (!FID2) {
+            TTI_REPLAY(0, 8, 0, 0);
+            TTI_REPLAY(0, 8, 0, 0);
+        }
     }
-    TTI_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, p_setrwc::SET_AD);
+    TTI_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, FID2 ? p_setrwc::SET_AD_F : p_setrwc::SET_AD);
     TTI_INCRWC(0, 0, 1, 0);
 }
 
 inline void math_tap_spatial() {
     if constexpr (DEBUG & 1) {
         TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
-    } else if constexpr (DEBUG & 1024) {  // two fidelity phases only (timing experiment)
-        TTI_REPLAY(16, 8, 0, 0);
-        TTI_REPLAY(16, 8, 0, 0);
     } else {
         TTI_REPLAY(16, 8, 0, 0);
         TTI_REPLAY(16, 8, 0, 0);
-        TTI_REPLAY(16, 8, 0, 0);
-        TTI_REPLAY(16, 8, 0, 0);
+        if constexpr (!FID2) {
+            TTI_REPLAY(16, 8, 0, 0);
+            TTI_REPLAY(16, 8, 0, 0);
+        }
     }
-    TTI_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, (DEBUG & 1024) ? p_setrwc::SET_AD_F : p_setrwc::SET_AD);
+    TTI_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, FID2 ? p_setrwc::SET_AD_F : p_setrwc::SET_AD);
     TTI_INCRWC(0, 0, 1, 0);
 }
 
@@ -257,6 +265,14 @@ inline void set_dst(uint32_t tile) {
 #endif
 
 #ifdef TRISC_PACK
+// pack_tile, skipped under DEBUG bit 13 (8192, timing experiment).
+template <bool OUT_OF_ORDER = false>
+inline void pack_one(uint32_t tile, uint32_t cb, uint32_t index = 0) {
+    if constexpr (!(DEBUG & 8192)) {
+        pack_tile<OUT_OF_ORDER>(tile, cb, index);
+    }
+}
+
 inline void sfpu_base(uint32_t tile) {
     TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, tile * 64);
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
@@ -316,7 +332,7 @@ inline void accumulate() {
 // I[band] = 1 / sqrt(max(row sum of Q[band], 1e-12)): the lane rotations within a group of 8 (one row) leave every
 // lane with the row's sum; the result goes to column 0 of both faces (vectors v0, v0 + 8).
 template <uint32_t B>
-inline void inverse_band() {
+sfpi_inline sfpi::vFloat band_inverse() {
     constexpr uint32_t v0 = (B / 4) * 16 + 2 * (B % 4);
     sfpi::vFloat s = sfpi::dst_reg[32 * Q_TILE + v0];
     s = s + sfpi::subvec_shflror1(s);
@@ -335,8 +351,67 @@ inline void inverse_band() {
     y = y * (1.5f - half_s * y * y);
     y = y * (1.5f - half_s * y * y);
     y = y * (1.5f - half_s * y * y);
+    return y;
+}
+
+template <uint32_t B>
+inline void inverse_band() {
+    constexpr uint32_t v0 = (B / 4) * 16 + 2 * (B % 4);
+    const sfpi::vFloat y = band_inverse<B>();
     sfpi::dst_reg[32 * I_TILE + v0] = y;
     sfpi::dst_reg[32 * I_TILE + v0 + 8] = y;
+}
+
+// k, in place (K_INPLACE): the row's 4 SiLU tiles (Dst K_T0 ..) x 1/norm, band by band. 1/norm rounded to bf16 and
+// the products exact in fp32, packed to bf16: the rounding of the FPU normalization it replaces.
+template <uint32_t T, uint32_t V>
+sfpi_inline void scale_vector(sfpi::vFloat y) {
+    sfpi::dst_reg[32 * T + V] = sfpi::dst_reg[32 * T + V] * y;
+}
+
+template <uint32_t T, uint32_t B>
+sfpi_inline void scale_tile_band(sfpi::vFloat y) {
+    constexpr uint32_t v0 = (B / 4) * 16 + 2 * (B % 4);
+    scale_vector<T, v0>(y);
+    scale_vector<T, v0 + 1>(y);
+    scale_vector<T, v0 + 8>(y);
+    scale_vector<T, v0 + 9>(y);
+}
+
+template <uint32_t B>
+sfpi_inline void scale_band() {
+    sfpi::vFloat y = band_inverse<B>();
+    y = sfpi::convert<sfpi::vFloat16b>(y, sfpi::RoundMode::Nearest);
+    scale_tile_band<K_T0, B>(y);
+    scale_tile_band<K_T0 + 1, B>(y);
+    scale_tile_band<K_T0 + 2, B>(y);
+    scale_tile_band<K_T0 + 3, B>(y);
+}
+
+inline void scale_rows() {
+    if constexpr (DEBUG & 8) {
+        return;
+    }
+    sfpu_base(0);
+    scale_band<0>();
+    scale_band<1>();
+    scale_band<2>();
+    scale_band<3>();
+    scale_band<4>();
+    scale_band<5>();
+    scale_band<6>();
+    scale_band<7>();
+}
+
+// accumulate() for k tile K_T0 + gi.
+template <bool FIRST>
+inline void accumulate_k(uint32_t gi) {
+    switch (gi) {
+        case 0: accumulate<K_T0, FIRST>(); break;
+        case 1: accumulate<K_T0 + 1, FIRST>(); break;
+        case 2: accumulate<K_T0 + 2, FIRST>(); break;
+        default: accumulate<K_T0 + 3, FIRST>(); break;
+    }
 }
 
 inline void inverse() {
@@ -456,9 +531,12 @@ void kernel_main() {
     compute_kernel_hw_startup(cb_planes, cb_w, cb_out);
     UNPACK((unpack_setup(a, n, gw)));
     UNPACK((cb_wait_front(cb_w, NG)));
+    constexpr bool K_INPLACE = l2 && !(DEBUG & 16384);
     MATH((t6_semaphore_init(SEM_S, 0, 2)));
-    MATH((t6_semaphore_init(SEM_T, 0, 2)));
-    MATH((t6_semaphore_init(SEM_N, 0, 2)));
+    // In place: SEM_T counts the row's filled SiLU tiles not yet taken by TRISC2 (up to 4), SEM_N is 1 while the
+    // row's 4 tiles are in Dst (set by the FPU after the last, cleared by TRISC2 after packing them).
+    MATH((t6_semaphore_init(SEM_T, 0, K_INPLACE ? 4 : 2)));
+    MATH((t6_semaphore_init(SEM_N, 0, K_INPLACE ? 1 : 2)));
     // All of Dst reads as zero until written (the FPU's tiles start from zero; TRISC2 re-zeroes them after packing).
     MATH((TTI_ZEROACC(p_zeroacc::CLR_ALL, 1, 0, ADDR_MOD_1, 0)));
     MATH((math_setup()));
@@ -486,7 +564,7 @@ void kernel_main() {
             MATH((math_norm()));
             MATH((t6_semaphore_post<p_stall::MATH>(SEM_N)));
             PACK((t6_semaphore_wait_on_zero<p_stall::STALL_PACK>(SEM_N)));
-            PACK((pack_tile(nt, cb_out)));
+            PACK((pack_one(nt, cb_out)));
             PACK((zero_tile(nt)));
             PACK((t6_semaphore_get<p_stall::WAIT_SFPU>(SEM_N)));
             ++nc;
@@ -535,7 +613,7 @@ void kernel_main() {
                     }
                     MATH((t6_semaphore_post<p_stall::MATH>(SEM_S)));
                     PACK((t6_semaphore_wait_on_zero<p_stall::STALL_PACK>(SEM_S)));
-                    PACK((pack_tile<true>(st, cb_planes, RB / 2 + ((it % RING) * MAXR + r) * NG + gi)));
+                    PACK((pack_one<true>(st, cb_planes, RB / 2 + ((it % RING) * MAXR + r) * NG + gi)));
                     PACK((zero_tile(st)));
                     PACK((t6_semaphore_get<p_stall::WAIT_SFPU>(SEM_S)));
                     ++sc;
@@ -545,7 +623,10 @@ void kernel_main() {
                 }
                 if (temporal) {
                     DeviceZoneScopedN("K2-TM");
-                    const uint32_t tt = T_TILE + tc % 2;
+                    const uint32_t tt = K_INPLACE ? K_T0 + gi : T_TILE + tc % 2;
+                    if (K_INPLACE && gi == 0) {
+                        MATH((t6_semaphore_wait_on_max<p_stall::STALL_MATH>(SEM_N)));  // last row's tiles packed
+                    }
                     MATH((t6_semaphore_wait_on_max<p_stall::STALL_MATH>(SEM_T)));
                     MATH((set_dst(tt)));
                     for (int32_t dt = 0; dt < 5; ++dt) {
@@ -559,9 +640,19 @@ void kernel_main() {
                         }
                     }
                     MATH((t6_semaphore_post<p_stall::MATH>(SEM_T)));
+                    if (K_INPLACE && gi + 1 == NG) {
+                        MATH((t6_semaphore_post<p_stall::MATH>(SEM_N)));
+                    }
                     PACK((t6_semaphore_wait_on_zero<p_stall::STALL_SFPU>(SEM_T)));
                     PACK((silu(tt)));
-                    if constexpr (l2) {
+                    if constexpr (K_INPLACE) {
+                        PACK((sfpu_base(0)));
+                        if (gi == 0) {
+                            PACK((accumulate_k<true>(gi)));
+                        } else {
+                            PACK((accumulate_k<false>(gi)));
+                        }
+                    } else if constexpr (l2) {
                         PACK((sfpu_base(0)));
                         if (gi == 0) {
                             PACK(((tt == T_TILE) ? accumulate<T_TILE, true>() : accumulate<T_TILE + 1, true>()));
@@ -569,12 +660,14 @@ void kernel_main() {
                             PACK(((tt == T_TILE) ? accumulate<T_TILE, false>() : accumulate<T_TILE + 1, false>()));
                         }
                         PACK((TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU)));
-                        PACK((pack_tile<true>(tt, cb_planes, STAGE + (cycle % 2) * NG + gi)));
+                        PACK((pack_one<true>(tt, cb_planes, STAGE + (cycle % 2) * NG + gi)));
                     } else {
                         PACK((TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU)));
-                        PACK((pack_tile(tt, cb_out)));
+                        PACK((pack_one(tt, cb_out)));
                     }
-                    PACK((zero_tile(tt)));
+                    if constexpr (!K_INPLACE) {
+                        PACK((zero_tile(tt)));
+                    }
                     PACK((t6_semaphore_get<p_stall::WAIT_SFPU>(SEM_T)));
                     ++tc;
                 }
@@ -583,14 +676,28 @@ void kernel_main() {
             if (temporal && !l2) {
                 cb_push_back(cb_out, NG);
             }
-            if (temporal && l2) {
+            if (K_INPLACE && temporal) {
+                DeviceZoneScopedN("K2-NORM");
+                PACK((scale_rows()));
+                cb_reserve_back(cb_out, NG);
+                PACK((TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU)));
+                for (uint32_t gi = 0; gi < NG; ++gi) {
+                    PACK((pack_one(K_T0 + gi, cb_out)));
+                }
+                cb_push_back(cb_out, NG);
+                for (uint32_t gi = 0; gi < NG; ++gi) {
+                    PACK((zero_tile(K_T0 + gi)));
+                }
+                PACK((t6_semaphore_get<p_stall::WAIT_SFPU>(SEM_N)));
+            }
+            if (!K_INPLACE && temporal && l2) {
                 PACK((inverse()));
                 PACK((TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU)));
                 PACK((pack_tile<true>(I_TILE, cb_w, 4 + cycle % 2)));
                 cb_reserve_back(cb_stage, 1);
                 cb_push_back(cb_stage, 1);
             }
-            if constexpr (l2) {
+            if constexpr (l2 && !K_INPLACE) {
                 if (pending) {
                     normalize();
                 }
@@ -608,7 +715,7 @@ void kernel_main() {
             cb_pop_front(cb_ring, 1);
         }
     }
-    if constexpr (l2) {
+    if constexpr (l2 && !K_INPLACE) {
         if (pending) {
             normalize();
         }

@@ -30,13 +30,50 @@ BF16_TILE_BYTES = TILE * TILE * 2
 MAX_CBS = 64  # the unpack-to-dest vector covers Blackhole's buffer count
 # Passed as an extra compile-time arg to the kernels that include kernels/vdn_sfpu.h: the on-disk JIT cache keys on
 # the kernel file, not its includes, so bump this with every vdn_sfpu.h change.
-VDN_SFPU_TAG = 9
+VDN_SFPU_TAG = 11
 
 
 def enabled(name: str) -> bool:
     """`OPENVDN_KERNELS` (comma list, default all) selects which fused kernels replace their composites."""
     selected = os.environ.get("OPENVDN_KERNELS", "solve,scan,scan2,conv,convkv,convl1,readout,stats,alpha")
     return name in {s.strip() for s in selected.split(",")}
+
+
+# The low-precision configuration (stage 4 "Low precision"; default off, lossless): OPENVDN_LOW_PRECISION=1 turns on
+# the options below that were kept (they gained in the traced block A/B); OPENVDN_LOW_PRECISION=opt.opt selects
+# options by name (any of LOW_PRECISION_OPTIONS).
+#   pack_round      readout: the gated product rounded by the packer (fp32 SFPU multiply, no SFPU rounding)
+#   sfpu_deg3       readout: SiLU / sigmoid with a degree-3 2^f (vdn_sfpu.h LITE 1, ~1/40 bf16 ulp)
+#   sfpu_no_newton  readout: SiLU / sigmoid with SFPARECIP alone (LITE 2)
+#   fid_readout     readout matmuls at HiFi2, the state-lo products at LoFi
+#   fid_stats, fid_alpha, fid_solve, fid_scan: those kernels' matmuls at HiFi2 (lofi_<group>: LoFi)
+LOW_PRECISION_OPTIONS = (
+    "pack_round", "sfpu_deg3", "sfpu_no_newton", "fid_readout",
+    "fid_stats", "fid_alpha", "fid_solve", "fid_scan",
+    "lofi_readout", "lofi_stats", "lofi_alpha", "lofi_solve", "lofi_scan",
+    "conv_fid2",  # a1's two-phase FPU conv (conv_kv_*)
+)  # fmt: skip
+LOW_PRECISION_DEFAULT = ("pack_round", "sfpu_deg3")
+
+
+def low_precision(option: str) -> bool:
+    """Whether the low-precision `option` is on (OPENVDN_LOW_PRECISION, see above)."""
+    value = os.environ.get("OPENVDN_LOW_PRECISION", "0").strip()
+    if value in ("", "0"):
+        return False
+    selected = LOW_PRECISION_DEFAULT if value == "1" else value.replace(",", ".").split(".")
+    unknown = set(selected) - set(LOW_PRECISION_OPTIONS)
+    assert not unknown, f"OPENVDN_LOW_PRECISION: unknown options {sorted(unknown)}"
+    return option in selected
+
+
+def _fidelity(group: str, lossless: ttnn.MathFidelity) -> ttnn.MathFidelity:
+    """A kernel group's math fidelity: `lossless`, or HiFi2 / LoFi under fid_<group> / lofi_<group>."""
+    if low_precision(f"lofi_{group}"):
+        return ttnn.MathFidelity.LoFi
+    if low_precision(f"fid_{group}"):
+        return ttnn.MathFidelity.HiFi2
+    return lossless
 
 
 def _cores(device: ttnn.MeshDevice, count: int) -> tuple[list[ttnn.CoreCoord], ttnn.CoreRangeSet]:
@@ -289,7 +326,7 @@ def _delta_solve_program(
             core_ranges=cores,
             compile_time_args=[iterations, int(has_alpha), int(split), int(e_split)] + place + [int(dst_split), int(stop)],
             runtime_args=ttnn.RuntimeArgs(),
-            config=_compute_config([0, 1, 2, 3, 6, 7, 20]),
+            config=_compute_config([0, 1, 2, 3, 6, 7, 20], _fidelity("solve", ttnn.MathFidelity.HiFi4)),
         ),
     ]
     prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
@@ -546,7 +583,7 @@ def _frame_stats_program(
             core_ranges=cores,
             compile_time_args=[chunk, int(row_mop), place[0], unit_chunks],
             runtime_args=compute_rt,
-            config=_compute_config([24, 26, 27]),
+            config=_compute_config([24, 26, 27], _fidelity("stats", ttnn.MathFidelity.HiFi4)),
         ),
     ]
     return ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
@@ -716,7 +753,7 @@ def frame_alpha(
                     core_ranges=core_set,
                     compile_time_args=[kg, senders, grid_x],
                     runtime_args=ttnn.RuntimeArgs(),
-                    config=_compute_config([0, 5, 6, 17, 18, 24, 25], ttnn.MathFidelity.HiFi3),
+                    config=_compute_config([0, 5, 6, 17, 18, 24, 25], _fidelity("alpha", ttnn.MathFidelity.HiFi3)),
                 ),
             ]
             semaphores = [ttnn.SemaphoreDescriptor(id=i, core_ranges=core_set, initial_value=0) for i in range(2)]
@@ -916,7 +953,7 @@ def frame_scan_split(
                 core_ranges=core_set,
                 compile_time_args=[int(has_start), updates],
                 runtime_args=ttnn.RuntimeArgs(),
-                config=_compute_config([1, 2, 6]),
+                config=_compute_config([1, 2, 6], _fidelity("scan", ttnn.MathFidelity.HiFi4)),
             ),
         ]
         semaphores = [ttnn.SemaphoreDescriptor(id=0, core_ranges=core_set, initial_value=0)]
@@ -1001,7 +1038,7 @@ def frame_scan(
             core_ranges=core_set,
             compile_time_args=[int(has_start)],
             runtime_args=compute_rt,
-            config=_compute_config([0, 1, 2, 6, 7, 20]),
+            config=_compute_config([0, 1, 2, 6, 7, 20], _fidelity("scan", ttnn.MathFidelity.HiFi4)),
         ),
     ]
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
@@ -1194,16 +1231,21 @@ def conv_kv_features(
     # The program depends only on shapes and options; the buffer addresses are common runtime args set per call, so
     # an eager call does not rebuild the 120 cores' argument lists.
     nocs = os.environ.get("OPENVDN_CONVKV_NOC", "0")
-    cache_key = (id(device), tuple(k.shape), frames, frame_size, row0, frame_stride, mask, debug, nocs, l1)
+    # OPENVDN_CONVKV_ONLY=k or v (timing experiments): only that kind of core runs (the other's output is garbage).
+    only = os.environ.get("OPENVDN_CONVKV_ONLY", "")
+    fid2 = int(low_precision("conv_fid2"))
+    cache_key = (id(device), tuple(k.shape), frames, frame_size, row0, frame_stride, mask, debug, nocs, l1, only, fid2)
     if cache_key not in _conv_kv_programs:
         _conv_kv_programs[cache_key] = (
             device,
             _conv_kv_program(
-                k, v, k_pages, v_pages, k_out, v_out, frames, frame_size, row0, frame_stride, mask, debug, l1
+                k, v, k_pages, v_pages, k_out, v_out, frames, frame_size, row0, frame_stride, mask, debug, l1, only,
+                fid2,
             ),
         )
     prog = _conv_kv_programs[cache_key][1]
-    for t, (x, pages, out_t) in enumerate(((k, k_pages, k_out), (v, v_pages, v_out))):
+    kinds = [kind for name, kind in (("k", (k, k_pages, k_out)), ("v", (v, v_pages, v_out))) if only in ("", name)]
+    for t, (x, pages, out_t) in enumerate(kinds):
         prog.kernels[3 * t].common_runtime_args = [x.buffer_address(), pages.buffer_address()]
         prog.kernels[3 * t + 1].common_runtime_args = [out_t.buffer_address()]
     io = [k, v, k_pages, v_pages, k_out] + ([] if l1 else [v_out])
@@ -1255,7 +1297,8 @@ _conv_kv_programs: dict[tuple, tuple[ttnn.MeshDevice, ttnn.ProgramDescriptor]] =
 
 
 def _conv_kv_program(
-    k, v, k_pages, v_pages, k_out, v_out, frames, frame_size, row0, frame_stride, mask, debug, l1=False
+    k, v, k_pages, v_pages, k_out, v_out, frames, frame_size, row0, frame_stride, mask, debug, l1=False, only="",
+    fid2=0,
 ):
     """The conv_kv_features program (runtime args without the buffer addresses, see `conv_kv_features`)."""
     device = k.device()
@@ -1303,6 +1346,8 @@ def _conv_kv_program(
         read_noc, write_noc = ttnn.NOC.NOC_0, ttnn.NOC.NOC_1
     kernels = []
     for is_k, work, x, pages, out in ((True, k_work, k, k_pages, k_out), (False, v_work, v, v_pages, v_out)):
+        if only and only != ("k" if is_k else "v"):
+            continue
         ng = 4 if is_k else 1
         maxr = 1 if is_k else max_rows
         pu = maxr + 6  # 1 KB units per half plane: its window rows
@@ -1347,7 +1392,7 @@ def _conv_kv_program(
                 kernel_source=f"{KERNEL_DIR}/{compute_source}",
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=kernel_set,
-                compile_time_args=[frames, gw, S, int(is_k), ng, pu, maxr, mask, zero_unit, debug, variants],
+                compile_time_args=[frames, gw, S, int(is_k), ng, pu, maxr, mask, zero_unit, debug, variants, fid2],
                 runtime_args=compute_rt,
                 config=ttnn.ComputeConfigDescriptor(
                     math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -1587,7 +1632,10 @@ def readout_fused(
                 _cb(13, f32, 4, core_set),  # gate_up product
                 _cb(14, bf16, 4, core_set),  # gate_up output
             ]
-    config = _compute_config([1, 2, 8, 9])  # 8, 9: fp32 readout and gate (gated)
+    config = _compute_config([1, 2, 8, 9], _fidelity("readout", ttnn.MathFidelity.HiFi4))  # 8, 9: fp32 readout and gate (gated)
+    lofi_lo = lofi_lo or low_precision("fid_readout") or low_precision("lofi_readout")
+    pack_round = pack_round or low_precision("pack_round")
+    lite = int(low_precision("sfpu_deg3")) | 2 * int(low_precision("sfpu_no_newton"))
     config.dst_full_sync_en = True
     reader_config, writer_config = ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor()
     if swap_nocs:
@@ -1632,6 +1680,7 @@ def readout_fused(
                 int(pre_split),
                 int(fast),
                 VDN_SFPU_TAG,
+                lite,
             ],
             runtime_args=compute_rt,
             defines=zone_defines,
@@ -1792,7 +1841,7 @@ def conv_temporal_features(
     return out
 
 
-def sfpu_probe(a: ttnn.Tensor, b: ttnn.Tensor | None, mode: int) -> ttnn.Tensor:
+def sfpu_probe(a: ttnn.Tensor, b: ttnn.Tensor | None, mode: int, lite: int = 0) -> ttnn.Tensor:
     """Test hook for the SFPU routines of vdn_sfpu.h (sfpu_probe_compute.cpp), one core: per fp32 tile of `a` (and
     `b`), mode 0 library SiLU, 1 vdn SiLU, 2 library sigmoid (bf16 arithmetic), 3 vdn sigmoid (bf16), 4 vdn bf16(a b),
     5 library mul_binary_tile + typecast_tile, 6 vdn sigmoid unrounded. Returns fp32 tiles like `a`."""
@@ -1829,7 +1878,7 @@ def sfpu_probe(a: ttnn.Tensor, b: ttnn.Tensor | None, mode: int) -> ttnn.Tensor:
             kernel_source=f"{KERNEL_DIR}/sfpu_probe_compute.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core_set,
-            compile_time_args=[mode, VDN_SFPU_TAG],
+            compile_time_args=[mode, VDN_SFPU_TAG, lite],
             runtime_args=compute_rt,
             config=_compute_config([0, 1]),
         ),

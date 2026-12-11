@@ -129,18 +129,22 @@ def _diagnose(name, got, x, sp, tm, gh, gw, l2):
 @ONE_CHIP
 @pytest.mark.parametrize(
     ("version", "mask", "shape"),
-    [("2", "2", "production"), ("2", "2", "small"), ("2", "2", "small_wide")],
+    [("2", "2", "production"), ("2", "2", "small"), ("2", "2", "small_wide"), ("2", "2", "production_fid2")],
 )
 def test_conv_kv_kernel(mesh_device, version, mask, shape, monkeypatch):
     """mask 0 (debug: wrapped rows left in) is checked against the unmasked variant. Shapes: the production frames
     (35 of 24 x 42 in 1024-row slots) and the mesh tests' small ones (37 of 6 x 14 in 96-row slots: three tile rows
     a frame, the last one partly padding, tile rows spanning three image rows). small_wide: the small shape with
-    inputs x 40, so the SiLU sees |x| up to ~200 (its exp range limits)."""
+    inputs x 40, so the SiLU sees |x| up to ~200 (its exp range limits). production_fid2: the low-precision option
+    (OPENVDN_LOW_PRECISION=conv_fid2), accuracy logged, not asserted."""
     from models.tt_dit.models.transformers.openvdn import kernels_openvdn as kernels
 
+    fid2 = shape.endswith("_fid2")
+    shape = shape.removesuffix("_fid2")
+    monkeypatch.setenv("OPENVDN_LOW_PRECISION", "conv_fid2" if fid2 else "")
     monkeypatch.setenv("OPENVDN_CONVKV", version)
     monkeypatch.setenv("OPENVDN_CONVKV_MASK", mask)
-    version = f"{version}m{mask}{shape}"
+    version = f"{version}m{mask}{shape}{'_fid2' if fid2 else ''}"
     gen = torch.Generator().manual_seed(23)
     frames, (gh, gw), slot = (35, (24, 42), 1024) if shape == "production" else (37, (6, 14), 96)
     heads = 2
@@ -238,27 +242,36 @@ def test_conv_kv_kernel(mesh_device, version, mask, shape, monkeypatch):
     ttnn.synchronize_device(mesh_device)
     previous = (time.perf_counter() - start) / old_iters
     logger.info(f"two-kernel path k+v: {previous * 1e3:.3f} ms per call; fused speedup {previous / fused:.1f}x")
+    if fid2:
+        logger.info(f"conv_kv_kernel low precision (conv_fid2): {'; '.join(failures) or 'within the bf16 bars'}")
+        return
     assert not failures, "; ".join(failures)
 
 
 @ONE_CHIP
 @pytest.mark.parametrize("device_params", [{"trace_region_size": 20_000_000}], indirect=True)
 @pytest.mark.parametrize(
-    ("mask", "debug", "noc", "frames"),
+    ("mask", "debug", "noc", "frames", "only"),
     [
-        ("2", "0", "0", 35),
-        ("2", "4096", "0", 35),
-        ("2", "388", "0", 35),
-        ("2", "4484", "0", 35),
-        ("2", "396", "0", 35),
-    ],
+        ("2", "0", "0", 35, ""),
+        ("2", "388", "0", 35, ""),  # compute only (no DRAM reads/writes, no halo)
+    ]
+    # Each kind of core alone (job 272912): v 0.259 (= compute only; no SFPU + one ELWMUL 0.208, + tiny unpacks
+    # 0.165, without DRAM / halo then 0.050); k 0.274 (no halo exchange 0.230, no DRAM reads 0.245, compute only
+    # 0.225).
+    + [("2", d, "0", 35, kind) for kind in ("v", "k") for d in ("0", "388", "9")]
+    # The low-precision two-phase FPU (OPENVDN_LOW_PRECISION=conv_fid2), all / one kind of core.
+    + [("2", d, "0", 35, kind) for kind in ("+fid2", "v+fid2", "k+fid2") for d in ("0", "388")],
 )
-def test_conv_kv_timing(mesh_device, mask, debug, noc, frames, monkeypatch):
+def test_conv_kv_timing(mesh_device, mask, debug, noc, frames, only, monkeypatch):
     """Device time of conv_kv_features in isolation: 10 calls in a trace, replayed 3 times (no host time). With
     OPENVDN_CONVKV_DEBUG bits parts are switched off for the timing (1 no ELWMUL, 2 one UNPACR per tap, 4 no
-    neighbour exchange, 8 no SFPU); results are then wrong."""
+    neighbour exchange, 8 no SFPU); results are then wrong. `only`: k or v cores alone."""
     from models.tt_dit.models.transformers.openvdn import kernels_openvdn as kernels
 
+    kind, _, lowp = only.partition("+")  # "v+fid2": v cores alone, low-precision two-phase FPU
+    monkeypatch.setenv("OPENVDN_LOW_PRECISION", "conv_fid2" if lowp == "fid2" else "")
+    monkeypatch.setenv("OPENVDN_CONVKV_ONLY", kind)
     monkeypatch.setenv("OPENVDN_CONVKV_MASK", mask)
     monkeypatch.setenv("OPENVDN_CONVKV_NOC", noc)
     monkeypatch.setenv("OPENVDN_CONVKV_DEBUG", debug)
@@ -295,7 +308,9 @@ def test_conv_kv_timing(mesh_device, mask, debug, noc, frames, monkeypatch):
 
     run()
     ttnn.synchronize_device(mesh_device)
-    per_trace, replays = 10, 3
+    # OPENVDN_TIMING_CALLS=1: one call per trace, one replay (for profiler captures: fewer zone records).
+    per_trace = int(os.environ.get("OPENVDN_TIMING_CALLS", "10"))
+    replays = 3 if per_trace > 1 else 1
     trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
     for _ in range(per_trace):
         run()
@@ -307,7 +322,10 @@ def test_conv_kv_timing(mesh_device, mask, debug, noc, frames, monkeypatch):
     ttnn.synchronize_device(mesh_device)
     seconds = (time.perf_counter() - start) / (replays * per_trace)
     ttnn.release_trace(mesh_device, trace_id)
-    logger.info(f"conv_kv traced mask={mask} debug={debug} noc={noc} frames={frames}: {seconds * 1e3:.3f} ms per call (device)")
+    logger.info(
+        f"conv_kv traced mask={mask} debug={debug} noc={noc} frames={frames} only={only or 'all'}: "
+        f"{seconds * 1e3:.3f} ms per call (device)"
+    )
     _dump_disassembly("conv_kv2_compute", f"debug{debug}")
 
 
@@ -380,7 +398,7 @@ def test_conv_kv_statistics_l1(mesh_device, shape):
         ("statistics only, dram features", lambda: kernels.frame_statistics(key, value, beta, beta_rows=(0, slot))),
         ("statistics only, l1 features", stats_l1),
     )
-    for spread, batch in (("0", "1"), ("1", "2"), ("1", "4")):
+    for spread, batch in (("0", "1"),):
 
         def stats_variant(spread=spread, batch=batch):
             os.environ["OPENVDN_STATS_L1_SPREAD"], os.environ["OPENVDN_STATS_L1_BATCH"] = spread, batch
@@ -406,6 +424,58 @@ def test_conv_kv_statistics_l1(mesh_device, shape):
         seconds = (time.perf_counter() - start) / (replays * per_trace)
         ttnn.release_trace(mesh_device, trace_id)
         logger.info(f"{name} ({shape}) traced: {seconds * 1e3:.3f} ms per call (device)")
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
+@pytest.mark.parametrize("device_params", [{"trace_region_size": 20_000_000}], indirect=True)
+def test_conv_kv_timing_per_device(mesh_device):
+    """conv_kv_features (L1 output) and the statistics from it, traced, on each device of the mesh alone (1x1
+    submeshes, one after the other): the per-device spread of the kernel time without the rest of the block."""
+    from models.tt_dit.models.transformers.openvdn import kernels_openvdn as kernels
+
+    gen = torch.Generator().manual_seed(5)
+    frames, (gh, gw), heads, slot = 35, (24, 42), 2, 1024
+    channels = heads * 128
+    row0 = 2 * slot
+    rows = row0 + (frames + 1) * slot
+    xs = {name: torch.randn(1, 1, rows, channels, generator=gen).bfloat16() for name in ("k", "v")}
+    pages = {name: kernels.conv_kv_pages(torch.randn(channels, 1, 5, 5) / 5, torch.randn(channels, 1, 5) / 3) for name in ("k", "v")}
+    beta_t = torch.rand(1, 1, frames * slot, heads, generator=gen).bfloat16()
+    place = dict(frames=frames, frame_size=(gh, gw), row0=row0, frame_stride=slot)
+    results = []
+    for index, sub in enumerate(mesh_device.create_submeshes(ttnn.MeshShape(1, 1))):
+        tt = {n: ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=sub) for n, x in xs.items()}
+        pg = {n: ttnn.from_torch(p, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=sub) for n, p in pages.items()}
+        beta = ttnn.from_torch(beta_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=sub)
+        args = (tt["k"], tt["v"], pg["k"], pg["v"])
+        kept = kernels.conv_kv_features(*args, **place, l1=True)
+
+        def conv():
+            ttnn.deallocate(kernels.conv_kv_features(*args, **place, l1=True).buffer)
+
+        def stats():
+            kernels.frame_statistics(kept, None, beta, beta_rows=(0, slot))
+
+        times = []
+        for run in (conv, stats):
+            run()
+            ttnn.synchronize_device(sub)
+            trace_id = ttnn.begin_trace_capture(sub, cq_id=0)
+            for _ in range(10):
+                run()
+            ttnn.end_trace_capture(sub, trace_id, cq_id=0)
+            ttnn.execute_trace(sub, trace_id, cq_id=0, blocking=True)
+            start = time.perf_counter()
+            for _ in range(3):
+                ttnn.execute_trace(sub, trace_id, cq_id=0, blocking=False)
+            ttnn.synchronize_device(sub)
+            times.append((time.perf_counter() - start) / 30)
+            ttnn.release_trace(sub, trace_id)
+        ttnn.deallocate(kept.buffer)
+        results.append(times)
+        logger.info(f"submesh {index} (device ids {sub.get_device_ids()}): conv {times[0] * 1e3:.3f} ms, statistics {times[1] * 1e3:.3f} ms (traced)")
+    conv_ms = sorted(t[0] * 1e3 for t in results)
+    logger.info(f"conv per device: min {conv_ms[0]:.3f} median {conv_ms[len(conv_ms) // 2]:.3f} max {conv_ms[-1]:.3f} ms")
 
 
 def _dump_disassembly(kernel: str, tag: str) -> None:

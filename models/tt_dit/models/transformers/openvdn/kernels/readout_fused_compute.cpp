@@ -125,10 +125,13 @@ __attribute__((noinline)) void vdn_row_norm() {
     norm_rows<RMS, 1>(3);
 }
 
-inline void vdn_silu4() { vdn::silu_fast_tiles<4>(); }
-inline void vdn_sigmoid4() { vdn::sigmoid_fast_tiles<4>(); }
+// LITE (arg 6, low-precision configuration only): see vdn_sfpu.h.
+constexpr int VDN_LITE = get_compile_time_arg_val(6);
+inline void vdn_silu4() { vdn::silu_fast_tiles<4, VDN_LITE>(); }
+inline void vdn_sigmoid4() { vdn::sigmoid_fast_tiles<4, true, VDN_LITE>(); }
 inline void vdn_gate_mul4() { vdn::mul_round_tiles<4, 4>(); }
-inline void vdn_bias_sigmoid4() { vdn::bias_sigmoid_tiles<4, 4>(); }
+inline void vdn_gate_mul4_unrounded() { vdn::mul_round_tiles<4, 4, false>(); }
+inline void vdn_bias_sigmoid4() { vdn::bias_sigmoid_tiles<4, 4, VDN_LITE>(); }
 
 // DST tiles 0..3 -> hi in place, lo in tiles 4..7.
 __attribute__((noinline)) void vdn_split_bf16() {
@@ -235,7 +238,7 @@ FORCE_INLINE void gate_chain(uint32_t head) {
         }
         unary_bcast_uninit<BroadcastType::ROW>(cb_bg);
         MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-        MATH((ckernel::sfpu::vdn::exp2_init()));
+        MATH((ckernel::sfpu::vdn::exp2_init<ckernel::sfpu::VDN_LITE>()));
         MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_bias_sigmoid4, 0, VectorMode::RC_custom)));
         tile_regs_commit();
         cb_pop_front(cb_d, HEAD_TILES);
@@ -287,7 +290,7 @@ FORCE_INLINE void gate_chain(uint32_t head) {
         if constexpr (FAST) {
             // 1 / (1 + 2^t), t = -x log2(e) (vdn_sfpu.h), rounded to bf16 as ttnn.sigmoid's output.
             MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-            MATH((ckernel::sfpu::vdn::exp2_init()));
+            MATH((ckernel::sfpu::vdn::exp2_init<ckernel::sfpu::VDN_LITE>()));
             MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_sigmoid4, 0, VectorMode::RC_custom)));
         } else {
             sigmoid_tile_init<false>();
@@ -373,7 +376,7 @@ void kernel_main() {
             VDN_ZONE("M-SILU");
             if constexpr (FAST) {
                 MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-                MATH((ckernel::sfpu::vdn::exp2_init()));
+                MATH((ckernel::sfpu::vdn::exp2_init<ckernel::sfpu::VDN_LITE>()));
                 MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_silu4, 0, VectorMode::RC_custom)));
             } else {
                 silu_tile_init();
@@ -467,6 +470,11 @@ void kernel_main() {
                 // One pass: the fp32 product rounded to bf16 (vdn_sfpu.h mul_round_tiles).
                 MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
                 MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_gate_mul4, 0, VectorMode::RC_custom)));
+            } else if constexpr (FAST) {
+                // pack_round: the fp32 product, rounded by the packer.
+                MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+                MATH((_llk_math_eltwise_unary_sfpu_params_(
+                    ckernel::sfpu::vdn_gate_mul4_unrounded, 0, VectorMode::RC_custom)));
             } else {
                 mul_binary_tile_init();
                 for (uint32_t c = 0; c < HEAD_TILES; ++c) {
