@@ -40,7 +40,7 @@ def _ccl_manager():
     return SimpleNamespace(
         num_links=1,
         topology=ttnn.Topology.Ring,
-        axis_topology=lambda mesh_axis: ttnn.Topology.Ring,
+        get_topology=lambda mesh_axis, op=None: ttnn.Topology.Ring,
         get_ag_ping_pong_buffer=lambda *args, **kwargs: None,
         get_ag_ping_pong_semaphore=lambda mesh_axis: None,
         get_barrier_semaphore=lambda mesh_axis: None,

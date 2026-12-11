@@ -9,6 +9,7 @@ import torch
 import ttnn
 from models.common.utility_functions import is_blackhole
 
+from ..parallel.manager import CCLOp
 from ..utils.matmul import (
     agmm_shape_buffers,
     get_1d_matmul_config,
@@ -20,6 +21,11 @@ from ..utils.matmul import (
 )
 from ..utils.tensor import prepare_for_fused_swiglu
 from .module import Module, Parameter
+
+# Fabric-mux buffers per channel of all_gather_minimal_matmul_async.
+# TODO: one home for these and the same literals in attention_opt.py, attention_ltx.py, attention_wan.py.
+AGMM_BUFFERS_PER_CHANNEL_WORMHOLE = 48
+AGMM_BUFFERS_PER_CHANNEL_BLACKHOLE = 24
 
 # Fidelity per weight dtype. Quantized dtypes (e.g. bfloat8_b) are deliberately absent: callers
 # look up with .get(dtype, HiFi2). This compute_config is a dead default for any op handed an
@@ -333,7 +339,7 @@ class ColParallelLinear(Module):
             strided_all_gather_core_grid_offset=fabric_cfg.ag_core_grid_offset,
             num_links=self.ccl_manager.num_links,
             memory_config_ag=dram,
-            topology=self.ccl_manager.axis_topology(mesh_axis),
+            topology=self.ccl_manager.get_topology(mesh_axis),
             cluster_axis=mesh_axis,
             bias=self.bias.data if self.bias is not None else None,
             fused_activation=self.fused_activation_fn,
@@ -489,7 +495,7 @@ class ColParallelLinear(Module):
                 persistent_output_buffer=ag_persistent_buffer,
                 multi_device_global_semaphore=ag_global_semaphores,
                 num_links=self.ccl_manager.num_links,
-                topology=self.ccl_manager.axis_topology(parallel_config.tensor_parallel.mesh_axis),
+                topology=self.ccl_manager.get_topology(parallel_config.tensor_parallel.mesh_axis),
                 cluster_axis=parallel_config.tensor_parallel.mesh_axis,
                 barrier_semaphore=(
                     None if use_persistent_buffer else self.ccl_manager.get_barrier_semaphore(tp_mesh_axis)
@@ -498,7 +504,7 @@ class ColParallelLinear(Module):
                 transpose_core_grid=transpose_core_grid,
                 num_workers_per_link=num_workers_per_link,
                 num_buffers_per_channel=agmm_shape_buffers(M, K, N, parallel_config.tensor_parallel.factor)
-                or (48 if not is_blackhole() else 24),
+                or (AGMM_BUFFERS_PER_CHANNEL_BLACKHOLE if is_blackhole() else AGMM_BUFFERS_PER_CHANNEL_WORMHOLE),
                 chunks=self.chunks if self.chunks is not None else 1,
                 # Op's N is per-device, so pass per-device widths (each global width is % TP == 0).
                 chunk_sizes=(
@@ -744,8 +750,8 @@ class RowParallelLinear(Module):
     ) -> ttnn.Tensor:
         """Fused RowParallel matmul + reduce-scatter + addcmul at the RS final write step.
 
-        The fused op is Ring only, so on an axis whose reduce-scatter resolves Linear (see
-        ``CCLManager.axis_topology``) this runs matmul + reduce-scatter, then the addcmul.
+        The fused op is Ring only, so on an axis whose reduce-scatter is Linear (``CCLManager.get_topology``) this
+        runs matmul + reduce-scatter, then the addcmul.
 
         Computes: output = addcmul_a + scalar * rs_result * addcmul_b
 
@@ -761,7 +767,7 @@ class RowParallelLinear(Module):
         a caller serving varying lengths passes ``use_persistent_buffer=False`` (the op then allocates its exact
         output and uses the barrier semaphore) rather than pinning a pair per length.
         """
-        rs_topology = self.ccl_manager.axis_topology(self.mesh_axis, self.ccl_manager.reduce_scatter_topology)
+        rs_topology = self.ccl_manager.get_topology(self.mesh_axis, CCLOp.REDUCE_SCATTER)
         if rs_topology != ttnn.Topology.Ring:
             output = self.forward(
                 x, compute_kernel_config=compute_kernel_config, use_persistent_buffer=use_persistent_buffer, dtype=dtype
