@@ -16,7 +16,8 @@
 // split parts stay in L1 between iterations.
 //
 // Compile-time args: iterations, has_alpha, split_t, e_split, units, main cores, grid width (this core's matrices as in
-// delta_solve_reader.cpp), dst_split, stop (see kernel_main).
+// delta_solve_reader.cpp), dst_split, stop (see kernel_main), SKIP (timing probes), ONE_INIT, GROUP_SEED, FAST_ONCE,
+// EYE_MM.
 
 #include <cstdint>
 
@@ -45,31 +46,45 @@ constexpr int TILE_VECS = 32;  // SFPU vectors in a 32x32 fp32 tile
 // DST tiles 0, 1 (plus tiles 2, 3 when ADD_LO) -> x; hi = bf16(x) rounded to nearest in tiles 0, 1, lo = x - hi
 // (exact in fp32) in tiles 2, 3. NORM 1: also adds x^2 to the per-lane sums kept in LReg7 across calls (NORM 2:
 // starting them from 0), for the residual's Frobenius norm.
-template <bool ADD_LO, int NORM>
+template <bool ADD_LO, int NORM, int UNROLL = 1>
 __attribute__((noinline)) void vdn_split_pair() {
     sfpi::vFloat acc = 0.0f;
     if constexpr (NORM == 1) {
         acc = sfpi::l_reg[sfpi::LRegs::LReg7];
     }
+    // UNROLL vectors per loop step (less loop overhead; the SFPU issues one instruction a cycle).
 #pragma GCC unroll 1
-    for (int v = 0; v < TILE_VECS; ++v) {
-#pragma GCC unroll 2
-        for (int t = 0; t < 2; ++t) {
-            sfpi::vFloat x = sfpi::dst_reg[t * TILE_VECS];
+    for (int v = 0; v < TILE_VECS; v += UNROLL) {
+#pragma GCC unroll 8
+        for (int k = 0; k < 2 * UNROLL; ++k) {
+            const int t = k / UNROLL, u = k % UNROLL;
+            sfpi::vFloat x = sfpi::dst_reg[t * TILE_VECS + u];
             if constexpr (ADD_LO) {
-                x = x + sfpi::dst_reg[(t + 2) * TILE_VECS];
+                x = x + sfpi::dst_reg[(t + 2) * TILE_VECS + u];
             }
             if constexpr (NORM != 0) {
                 acc = x * x + acc;
             }
             const sfpi::vFloat hi = sfpi::convert<sfpi::vFloat16b>(x, sfpi::RoundMode::Nearest);
-            sfpi::dst_reg[t * TILE_VECS] = hi;
-            sfpi::dst_reg[(t + 2) * TILE_VECS] = x - hi;
+            sfpi::dst_reg[t * TILE_VECS + u] = hi;
+            sfpi::dst_reg[(t + 2) * TILE_VECS + u] = x - hi;
         }
-        sfpi::dst_reg++;
+        sfpi::dst_reg += UNROLL;
     }
     if constexpr (NORM != 0) {
         sfpi::l_reg[sfpi::LRegs::LReg7] = acc;
+    }
+}
+
+// DST tile 0 (fp32) -> hi = bf16(x) rounded to nearest in tile 0, lo = x - hi in tile 1.
+__attribute__((noinline)) void vdn_split_one() {
+#pragma GCC unroll 1
+    for (int v = 0; v < TILE_VECS; ++v) {
+        const sfpi::vFloat x = sfpi::dst_reg[0];
+        const sfpi::vFloat hi = sfpi::convert<sfpi::vFloat16b>(x, sfpi::RoundMode::Nearest);
+        sfpi::dst_reg[0] = hi;
+        sfpi::dst_reg[TILE_VECS] = x - hi;
+        sfpi::dst_reg++;
     }
 }
 
@@ -90,6 +105,24 @@ namespace {
 
 constexpr uint32_t NT = 4;  // tiles per side
 constexpr uint32_t TILES = NT * NT;
+// Timing probes only (wrong results), in the iterations: 1 no matmuls, 2 no SFPU splits, 4 no DST seeds, 8 no packs,
+// 16 no seeds of E, 32 no seeds of X.
+constexpr uint32_t SKIP = get_compile_time_arg_val(9);
+// ONE_INIT: a half block's three split products share one matmul init and format reconfig (all operands are bf16
+// tiles of the same shape, so the init is the same; only the buffers differ, and each call names them).
+constexpr bool ONE_INIT = get_compile_time_arg_val(10) != 0;
+// GROUP_SEED: a half block's seed copies grouped by source buffer, one reconfig + copy init per group.
+constexpr bool GROUP_SEED = get_compile_time_arg_val(11) != 0;
+// FAST_ONCE: the once-per-matrix splits (M, B, the transition) in DST on the SFPU instead of through L1.
+constexpr bool FAST_ONCE = get_compile_time_arg_val(12) != 0;
+// EYE_MM: E = I - M X starts from an empty DST, I added by one more block matmul (identity x identity, bf16, exact)
+// instead of seed copies of I and zeros.
+constexpr bool EYE_MM = get_compile_time_arg_val(13) != 0;
+constexpr uint32_t cb_eye = 23;  // bf16 [I, 0, I] (EYE_MM)
+// SFPU_UNROLL: vectors per step of the split's loop (1, 2 or 4).
+constexpr int SFPU_UNROLL = get_compile_time_arg_val(14);
+// STOP_FROM: the converged stop's residual check from this iteration on (it costs ~2 us an iteration).
+constexpr uint32_t STOP_FROM = get_compile_time_arg_val(15);
 
 // fp32 inputs and work buffers (unpacked to DST)
 constexpr uint32_t cb_a = 0;
@@ -171,8 +204,12 @@ FORCE_INLINE void make_lo(uint32_t f32, uint32_t hi, uint32_t lo, uint32_t base)
 // DST tiles 0, 1 (+ tiles 2, 3 with add_lo) split in place: hi in 0, 1, lo (fp32) in 2, 3.
 template <bool ADD_LO, int NORM = 0>
 FORCE_INLINE void split_pair_in_dst() {
+    if constexpr ((SKIP & 2) != 0) {
+        return;
+    }
     MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-    MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_split_pair<ADD_LO, NORM>, 0, VectorMode::RC_custom)));
+    MATH((_llk_math_eltwise_unary_sfpu_params_(
+        ckernel::sfpu::vdn_split_pair<ADD_LO, NORM, SFPU_UNROLL>, 0, VectorMode::RC_custom)));
 }
 
 constexpr uint32_t cb_norm = 5;  // fp32, the residual's per-lane sums of squares (read by the unpack thread)
@@ -212,12 +249,36 @@ FORCE_INLINE bool residual_small() {
 }
 
 // DST[0, 1] += half h (columns 2 h, 2 h + 1) of row block i of (a b), the a_lo b_lo term dropped (ct = 2 blocks).
-FORCE_INLINE void split_matmul_half(uint32_t a_hi, uint32_t a_lo, uint32_t b_hi, uint32_t b_lo, uint32_t i, uint32_t h) {
+FORCE_INLINE void split_matmul_half(
+    uint32_t a_hi, uint32_t a_lo, uint32_t b_hi, uint32_t b_lo, uint32_t i, uint32_t h, bool init = true) {
+    if constexpr ((SKIP & 1) != 0) {
+        return;
+    }
     const uint32_t terms[3][2] = {{a_hi, b_hi}, {a_hi, b_lo}, {a_lo, b_hi}};
+    bool first = init;
     for (const auto& term : terms) {
-        reconfig_data_format<SrcOrder::Reverse>(term[0], term[1]);
-        matmul_block_init(term[0], term[1], 0, 2, 1, NT);
+        if (!ONE_INIT || first) {
+            reconfig_data_format<SrcOrder::Reverse>(term[0], term[1]);
+            matmul_block_init(term[0], term[1], 0, 2, 1, NT);
+            first = false;
+        }
         matmul_block_k(term[0], term[1], i * NT, 2 * h, 0, 0, 2, 1, NT, NT, NT);
+    }
+}
+
+// Iteration-loop wrappers for the timing probes.
+FORCE_INLINE void seed_to(uint32_t cb, uint32_t tile, uint32_t dst) {
+    if constexpr ((SKIP & 4) == 0) {
+        copy_to(cb, tile, dst);
+    }
+}
+
+FORCE_INLINE void it_pack(uint32_t dst, uint32_t cb) {
+    if constexpr ((SKIP & 8) == 0) {
+        pack_to(dst, cb);
+    } else {
+        cb_reserve_back(cb, 1);
+        cb_push_back(cb, 1);
     }
 }
 
@@ -251,6 +312,44 @@ FORCE_INLINE void split_input(uint32_t in, bool add_identity, uint32_t hi, uint3
     cb_wait_front(lo, TILES);
 }
 
+// split_input in DST: tiles in pairs, hi / lo split on the SFPU (FAST_ONCE).
+FORCE_INLINE void split_input_dst(uint32_t in, bool add_identity, uint32_t hi, uint32_t lo, bool negate = false) {
+    for (uint32_t t = 0; t < TILES; t += 2) {
+        cb_wait_front(in, 2);
+        tile_regs_acquire();
+        reconfig_data_format_srca(in);
+        copy_init(in);
+        copy_tile(in, 0, 0);
+        copy_tile(in, 1, 1);
+        if (add_identity) {
+            for (uint32_t c = 0; c < 2; ++c) {
+                if ((t + c) / NT == (t + c) % NT) {
+                    copy_to(cb_const, IDENTITY, 2);
+                    add_binary_tile_init();
+                    add_binary_tile(c, 2, c);
+                }
+            }
+        }
+        if (negate) {
+            negative_tile_init();
+            negative_tile(0);
+            negative_tile(1);
+        }
+        MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+        MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_split_pair<false, 0>, 0, VectorMode::RC_custom)));
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_to(0, hi);
+        pack_to(1, hi);
+        pack_to(2, lo);
+        pack_to(3, lo);
+        tile_regs_release();
+        cb_pop_front(in, 2);
+    }
+    cb_wait_front(hi, TILES);
+    cb_wait_front(lo, TILES);
+}
+
 }  // namespace
 
 void kernel_main() {
@@ -277,10 +376,26 @@ void kernel_main() {
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_m_hi, cb_x_hi[0], cb_x32[0]);
     cb_wait_front(cb_const, 3);
+    if constexpr (EYE_MM) {  // [I, 0, I] as bf16 tiles (exact)
+        for (uint32_t t = 0; t < 3; ++t) {
+            tile_regs_acquire();
+            copy_to(cb_const, t == 1 ? ZEROS : IDENTITY, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_to(0, cb_eye);
+            tile_regs_release();
+        }
+        cb_wait_front(cb_eye, 3);
+    }
 
     for (uint32_t m = 0; m < num_matrices; ++m) {
         // M = A + I, split.
-        split_input(cb_a, true, cb_m_hi, cb_m_lo, true);  // -M = -(A + I), so E = I + (-M) X accumulates in DST
+        // -M = -(A + I), so E = I + (-M) X accumulates in DST
+        if constexpr (FAST_ONCE) {
+            split_input_dst(cb_a, true, cb_m_hi, cb_m_lo, true);
+        } else {
+            split_input(cb_a, true, cb_m_hi, cb_m_lo, true);
+        }
 
         // X0 = c I (c is bf16-exact, so X0's lo part is zero).
         uint32_t cur = 0;
@@ -322,11 +437,34 @@ void kernel_main() {
             for (uint32_t i = 0; i < NT; ++i) {
                 for (uint32_t h = 0; h < 2; ++h) {
                     tile_regs_acquire();
-                    for (uint32_t c = 0; c < 2; ++c) {
-                        copy_to(cb_const, i == 2 * h + c ? IDENTITY : ZEROS, c);
+                    if constexpr ((SKIP & 16) == 0 && !EYE_MM) {
+                        if constexpr (GROUP_SEED) {
+                            if constexpr ((SKIP & 4) == 0) {
+                                reconfig_data_format_srca(cb_const);
+                                copy_init(cb_const);
+                                for (uint32_t c = 0; c < 2; ++c) {
+                                    copy_tile(cb_const, i == 2 * h + c ? IDENTITY : ZEROS, c);
+                                }
+                            }
+                        } else {
+                            for (uint32_t c = 0; c < 2; ++c) {
+                                seed_to(cb_const, i == 2 * h + c ? IDENTITY : ZEROS, c);
+                            }
+                        }
                     }
-                    split_matmul_half(cb_m_hi, cb_m_lo, x_hi, x_lo, i, h);
-                    if (!stop) {
+                    if constexpr (EYE_MM && (SKIP & 1) == 0) {
+                        // I first (as the seed was: the products then add to it), by a block matmul whose init the
+                        // split products share (same shapes and formats).
+                        reconfig_data_format<SrcOrder::Reverse>(cb_m_hi, x_hi);
+                        matmul_block_init(cb_m_hi, x_hi, 0, 2, 1, NT);
+                        if (i / 2 == h) {  // the diagonal tile is in this half
+                            matmul_block_k(cb_eye, cb_eye, 0, i % 2, 0, 0, 2, 1, NT, 1, 1);
+                        }
+                        split_matmul_half(cb_m_hi, cb_m_lo, x_hi, x_lo, i, h, !ONE_INIT);
+                    } else {
+                        split_matmul_half(cb_m_hi, cb_m_lo, x_hi, x_lo, i, h);
+                    }
+                    if (!stop || it < STOP_FROM) {
                         split_pair_in_dst<false>();
                     } else if (i == 0 && h == 0) {
                         split_pair_in_dst<false, 2>();
@@ -335,16 +473,16 @@ void kernel_main() {
                     }
                     tile_regs_commit();
                     tile_regs_wait();
-                    pack_to(0, cb_e_hi);
-                    pack_to(1, cb_e_hi);
+                    it_pack(0, cb_e_hi);
+                    it_pack(1, cb_e_hi);
                     if constexpr (e_split) {
-                        pack_to(2, cb_e_lo);
-                        pack_to(3, cb_e_lo);
+                        it_pack(2, cb_e_lo);
+                        it_pack(3, cb_e_lo);
                     }
                     tile_regs_release();
                 }
             }
-            if (stop) {
+            if (stop && it >= STOP_FROM) {
                 emit_norm();
             }
             cb_wait_front(cb_e_hi, TILES);
@@ -356,9 +494,26 @@ void kernel_main() {
             for (uint32_t i = 0; i < NT; ++i) {
                 for (uint32_t h = 0; h < 2; ++h) {
                     tile_regs_acquire();
-                    for (uint32_t c = 0; c < 2; ++c) {
-                        copy_to(x_hi, i * NT + 2 * h + c, c);
-                        copy_to(xlo32, i * NT + 2 * h + c, 2 + c);
+                    if constexpr ((SKIP & 32) == 0) {
+                        if constexpr (GROUP_SEED) {
+                            if constexpr ((SKIP & 4) == 0) {
+                                reconfig_data_format_srca(x_hi);
+                                copy_init(x_hi);
+                                for (uint32_t c = 0; c < 2; ++c) {
+                                    copy_tile(x_hi, i * NT + 2 * h + c, c);
+                                }
+                                reconfig_data_format_srca(xlo32);
+                                copy_init(xlo32);
+                                for (uint32_t c = 0; c < 2; ++c) {
+                                    copy_tile(xlo32, i * NT + 2 * h + c, 2 + c);
+                                }
+                            }
+                        } else {
+                            for (uint32_t c = 0; c < 2; ++c) {
+                                seed_to(x_hi, i * NT + 2 * h + c, c);
+                                seed_to(xlo32, i * NT + 2 * h + c, 2 + c);
+                            }
+                        }
                     }
                     if constexpr (e_split) {
                         split_matmul_half(x_hi, x_lo, cb_e_hi, cb_e_lo, i, h);
@@ -373,12 +528,12 @@ void kernel_main() {
                     split_pair_in_dst<true>();
                     tile_regs_commit();
                     tile_regs_wait();
-                    pack_to(0, nx_hi);
-                    pack_to(1, nx_hi);
-                    pack_to(2, nxlo32);
-                    pack_to(3, nxlo32);
-                    pack_to(2, nx_lo);
-                    pack_to(3, nx_lo);
+                    it_pack(0, nx_hi);
+                    it_pack(1, nx_hi);
+                    it_pack(2, nxlo32);
+                    it_pack(3, nxlo32);
+                    it_pack(2, nx_lo);
+                    it_pack(3, nx_lo);
                     tile_regs_release();
                 }
             }
@@ -393,7 +548,7 @@ void kernel_main() {
             cb_wait_front(nx_hi, TILES);
             cb_wait_front(nx_lo, TILES);
             cur = 1 - cur;
-            if (stop) {
+            if (stop && it >= STOP_FROM) {
                 // Converged stop: once |E|_F <= 2^-6 the update just made leaves a residual E^2 <= 2^-12, and one
                 // more iteration E^4 <= 2^-24 (|E|_2 <= |E|_F); the fixed count stays the upper bound.
                 const bool small = residual_small();  // always read: the norm tile must leave cb_norm
@@ -497,16 +652,26 @@ void kernel_main() {
                     transpose_dest<true>(1);
                     add_binary_tile_init();
                     add_binary_tile(0, 1, 0);
-                    fill_tile_init();
-                    fill_tile(1, 0.5f);
-                    mul_binary_tile_init();
-                    mul_binary_tile(0, 1, 0);
+                    if constexpr (!FAST_ONCE) {  // with FAST_ONCE the reader halves alpha instead (exact)
+                        fill_tile_init();
+                        fill_tile(1, 0.5f);
+                        mul_binary_tile_init();
+                        mul_binary_tile(0, 1, 0);
+                    }
                     copy_to(cb_alpha, i, 1);
                     mul_binary_tile_init();
                     mul_binary_tile(0, 1, 0);
+                    if constexpr (split_t && FAST_ONCE) {
+                        MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+                        MATH((_llk_math_eltwise_unary_sfpu_params_(
+                            ckernel::sfpu::vdn_split_one, 0, VectorMode::RC_custom)));
+                    }
                     tile_regs_commit();
                     tile_regs_wait();
-                    if constexpr (split_t) {
+                    if constexpr (split_t && FAST_ONCE) {
+                        pack_to(0, cb_tr_hi);
+                        pack_to(1, cb_tr_lo);
+                    } else if constexpr (split_t) {
                         pack_to(0, cb_tmp);
                         pack_to(0, cb_tr_hi);
                     } else {
@@ -516,7 +681,7 @@ void kernel_main() {
                 }
             }
             cb_pop_front(cb_alpha, NT);
-            if constexpr (split_t) {
+            if constexpr (split_t && !FAST_ONCE) {
                 // The scan's operand split, once here rather than in each of its cores at every step.
                 cb_wait_front(cb_tmp, TILES);
                 cb_wait_front(cb_tr_hi, TILES);
@@ -526,7 +691,11 @@ void kernel_main() {
         }
 
         // injection = B X.
-        split_input(cb_b, false, cb_b_hi, cb_b_lo);
+        if constexpr (FAST_ONCE) {
+            split_input_dst(cb_b, false, cb_b_hi, cb_b_lo);
+        } else {
+            split_input(cb_b, false, cb_b_hi, cb_b_lo);
+        }
         for (uint32_t i = 0; i < NT; ++i) {
             tile_regs_acquire();
             split_matmul_row(cb_b_hi, cb_b_lo, x_hi, x_lo, i);

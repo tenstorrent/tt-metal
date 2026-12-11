@@ -219,8 +219,9 @@ class OpenVDNPipeline(MiniMaxH3Pipeline):
     # ------------------------------------------------------------------ transformer
 
     #: Bumped whenever the transformer's device parameters change (names or layout), so a weight cache written by
-    #: earlier code is not loaded. 2: row-broadcast conv taps for the fused feature kernels (stage 4).
-    PARAMETERS_VERSION = 2
+    #: earlier code is not loaded. 2: row-broadcast conv taps for the fused feature kernels (stage 4). 3: k/v conv
+    #: tap pages of the one-launch conv kernel, the output gate's per-head weights.
+    PARAMETERS_VERSION = 3
 
     def _dit_weight_mode(self) -> str:
         return f"{super()._dit_weight_mode()}_openvdn_{self.checkpoint_dir.name}_p{self.PARAMETERS_VERSION}"

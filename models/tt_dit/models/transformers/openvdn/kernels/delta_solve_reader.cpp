@@ -6,8 +6,8 @@
 // (HAS_ALPHA), then B's 16 tiles. A and B are `[..., 128, 128]` fp32 tiled, so matrix m is pages 16 m .. 16 m + 15;
 // alpha is `[..., 1, 128]` fp32 tiled (row 0 of 4 tiles per matrix, pages 4 m .. 4 m + 3).
 //
-// Compile-time args: has_alpha, units, main cores, grid width, L1_IN, then the tensor accessor args of a, b, alpha,
-// constants.
+// Compile-time args: has_alpha, units, main cores, grid width, L1_IN, HALF_ALPHA, then the tensor accessor args of a,
+// b, alpha, constants.
 // Common runtime args: a, b, alpha, constants addresses, then a, b, constants of the extra set (see delta_solve).
 // No per-core args: core i of the grid (row-major) takes the main set's matrices first .. first + count - 1 as
 // `_split_work` deals them, or, from i = main cores on, extra matrix i - main cores.
@@ -49,7 +49,10 @@ void kernel_main() {
     // a's address + 4096 (32 slot + t) (A) and + 4096 (32 slot + 16 + t) (B) on the core of common arg 7 + m
     // (x | y << 8 | slot << 16).
     constexpr bool L1_IN = get_compile_time_arg_val(4) != 0;
-    constexpr auto a_args = TensorAccessorArgs<5>();
+    // HALF_ALPHA: the broadcast alpha tiles hold alpha / 2 (exact: one less in the exponent), the compute's
+    // symmetrisation (X + X^T) / 2 then needs no separate halving.
+    constexpr bool HALF_ALPHA = get_compile_time_arg_val(5) != 0;
+    constexpr auto a_args = TensorAccessorArgs<6>();
     constexpr auto b_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
     constexpr auto alpha_args = TensorAccessorArgs<b_args.next_compile_time_args_offset()>();
     constexpr auto const_args = TensorAccessorArgs<alpha_args.next_compile_time_args_offset()>();
@@ -73,25 +76,26 @@ void kernel_main() {
     noc.async_read_barrier();
     const_buf.push_back(3);
 
+    // A matrix's 16 tiles with one barrier (the buffers hold a whole matrix: B then arrives while the iterations run,
+    // and A's reads overlap each other instead of one latency per tile).
     const auto stream = [&](DataflowBuffer& buf, const auto& src, uint32_t first_page) {
+        buf.reserve_back(TILES);
         for (uint32_t t = 0; t < TILES; ++t) {
-            buf.reserve_back(1);
-            noc.async_read(src, buf, tile_bytes, {.page_id = first_page + t}, {.offset_bytes = 0});
-            noc.async_read_barrier();
-            buf.push_back(1);
+            noc.async_read(src, buf, tile_bytes, {.page_id = first_page + t}, {.offset_bytes = t * tile_bytes});
         }
+        noc.async_read_barrier();
+        buf.push_back(TILES);
     };
 
     // Matrix m's A (part 0) or B (part 1) from the statistics core's L1.
     const auto stream_l1 = [&](DataflowBuffer& buf, uint32_t m, uint32_t part) {
         const uint32_t entry = get_common_arg_val<uint32_t>(7 + m);
         const uint32_t base = a_addr + ((entry >> 16) * 2 + part) * TILES * tile_bytes;
-        for (uint32_t t = 0; t < TILES; ++t) {
-            buf.reserve_back(1);
-            noc_async_read(get_noc_addr(entry & 0xFF, (entry >> 8) & 0xFF, base + t * tile_bytes), buf.get_write_ptr(), tile_bytes);
-            noc_async_read_barrier();
-            buf.push_back(1);
-        }
+        buf.reserve_back(TILES);
+        noc_async_read(
+            get_noc_addr(entry & 0xFF, (entry >> 8) & 0xFF, base), buf.get_write_ptr(), TILES * tile_bytes);
+        noc_async_read_barrier();
+        buf.push_back(TILES);
     };
     const bool from_l1 = L1_IN && in_main;
 
@@ -113,7 +117,11 @@ void kernel_main() {
                 alpha_buf.reserve_back(1);
                 auto* out = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(alpha_buf.get_write_ptr());
                 for (uint32_t r = 0; r < 32; ++r) {
-                    const uint32_t value = r < 16 ? row[r] : row[256 + r - 16];
+                    uint32_t value = r < 16 ? row[r] : row[256 + r - 16];
+                    if constexpr (HALF_ALPHA) {
+                        const uint32_t exponent = (value >> 23) & 0xFF;
+                        value = exponent > 1 ? value - (1u << 23) : (value & 0x80000000u);  // |alpha| < 2^-125: 0
+                    }
                     const uint32_t base = 256 * (2 * (r >= 16)) + 16 * (r % 16);
                     for (uint32_t c = 0; c < 16; ++c) {
                         out[base + c] = value;
