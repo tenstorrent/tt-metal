@@ -1,7 +1,7 @@
 # ViT Quasar per-op tests on blackhole
 
 All 31 cases: 30 passed, 1 xfail, 0 failed, 0 skipped, 0 not run.
-Last run: 2026-12-11, commit e39cab10397, grid end 1,0, 31 cases; the others keep their result from an earlier run.
+Last run: 2026-12-11, commit 88b1d7cd124, grid end 1,0, 31 cases; the others keep their result from an earlier run.
 
 - passed: the device output matches the host output.
 - xfail: the device op raised the error it raised in the recorded run, a known Quasar gap.
