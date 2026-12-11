@@ -273,21 +273,39 @@ void JitBuildEnv::init(
     // Use local sfpi for development
     // Use system sfpi for production to avoid packaging it
     // Ordered by precedence
-    const std::array<std::string, 2> sfpi_roots = {this->root_ + "runtime/sfpi", "/opt/tenstorrent/sfpi"};
+    // TT_METAL_SFPI_PATH, when set, comes first: an SFPI root (a directory holding compiler/ and include/)
+    // to build every kernel with, e.g. a separately installed release or a custom compiler build.
+    // The compiler path is not part of the build key: use a separate TT_METAL_CACHE per compiler.
+    std::vector<std::string> sfpi_roots;
+    const char* sfpi_override = std::getenv("TT_METAL_SFPI_PATH");
+    if (sfpi_override != nullptr && sfpi_override[0] != '\0') {
+        // Never fall back silently from a requested compiler to the packaged one.
+        TT_FATAL(
+            std::filesystem::exists(std::string(sfpi_override) + "/compiler/bin/riscv-tt-elf-g++"),
+            "TT_METAL_SFPI_PATH={} has no compiler/bin/riscv-tt-elf-g++",
+            sfpi_override);
+        sfpi_roots.emplace_back(sfpi_override);
+    }
+    sfpi_roots.push_back(this->root_ + "runtime/sfpi");
+    sfpi_roots.emplace_back("/opt/tenstorrent/sfpi");
 
     bool sfpi_found = false;
-    for (unsigned i = 0; i < 2; ++i) {
-        auto gxx = sfpi_roots[i] + "/compiler/bin/riscv-tt-elf-g++";
+    for (const auto& sfpi_root : sfpi_roots) {
+        auto gxx = sfpi_root + "/compiler/bin/riscv-tt-elf-g++";
         if (std::filesystem::exists(gxx)) {
             this->gpp_ += gxx + " ";
-            this->gpp_include_dir_ = sfpi_roots[i] + "/include";
-            log_debug(tt::LogBuildKernels, "Using {} sfpi at {}", i ? "system" : "local", sfpi_roots[i]);
+            this->gpp_include_dir_ = sfpi_root + "/include";
+            if (sfpi_override != nullptr && sfpi_root == sfpi_override) {
+                log_info(tt::LogBuildKernels, "TT_METAL_SFPI_PATH: using sfpi at {}", sfpi_root);
+            } else {
+                log_debug(tt::LogBuildKernels, "Using sfpi at {}", sfpi_root);
+            }
             sfpi_found = true;
             break;
         }
     }
     if (!sfpi_found) {
-        TT_THROW("sfpi not found at {} or {}", sfpi_roots[0], sfpi_roots[1]);
+        TT_THROW("sfpi not found in any of: {}", fmt::format("{}", fmt::join(sfpi_roots, ", ")));
     }
 
     // Flags
