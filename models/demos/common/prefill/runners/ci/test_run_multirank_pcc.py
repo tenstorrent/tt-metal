@@ -462,6 +462,20 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 self.assertNotIn("PREFILL_KV_ERROR_BARS", self.one_record(records, "producer")["env"])
                 self.assertRegex(result.stdout, r"PCC GATE PASS: \d+/\d+ ranks ok, all caches >= threshold\n")
 
+    def test_ml4_bf16_kv_fallback_reaches_every_runner_rank(self):
+        """The on-demand check of the bf16 KV fallback (tt_metal_tracker-5nmd.2.32) is this leg run with
+        PREFILL_SCALED_FP8_KV_CACHE=0: tt-run forwards no PREFILL_*, so the launch must export it to each rank."""
+        result, records = self.run_harness(
+            "mistral_large_4",
+            config="sc1_4x4",
+            hosts=self.SC4_HOSTS[:1],
+            extra_env={"PREFILL_SCALED_FP8_KV_CACHE": "0"},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # (the harness's ranks inherit the caller's env; tt-run's do not: the launch is what must carry it)
+        launch = " ".join(self.one_record(records, "runner_launch")["args"])
+        self.assertIn("export PREFILL_SCALED_FP8_KV_CACHE=0;", launch)
+
     def test_ml4_kv_error_bars_fail_the_gate_when_breached_unechoed_or_short(self):
         reasons = {
             "breached": "KV error bars breached: ['layer 66 nope NRMSE 0.25000 > 0.2473 (gain 0.98000)']",

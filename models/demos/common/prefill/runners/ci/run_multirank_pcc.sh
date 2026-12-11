@@ -367,6 +367,24 @@ case "${MODEL}" in
     ML4_CACHE="${PREFILL_TTNN_CACHE:-/mnt/weka/model-cache/scratch/mistralai/Mistral-Large-4-Cache/prefill}"
     PP_CACHE_DIR="${ML4_CACHE}/mistral_large_4_bh_16dev/4x4"
     RUNNER_ENV="export PREFILL_TTNN_CACHE='${ML4_CACHE}';"
+    # The bf16 row-major KV fallback, PREFILL_SCALED_FP8_KV_CACHE=0 (forwarded to every rank below): supported, not
+    # validated. No CI leg runs it and no bars are committed; a host test keeps the switch working (the KV table
+    # publishes the bf16 cache as stored, 32 x 1152 B = 36,864 B chunks: test_kv_chunk_table.py::
+    # test_mistral_large_4_table_publishes_72_kv_rows_as_stored[bf16-fallback]). When the fallback is needed, check
+    # it on demand, on a shared host through the wrapper:
+    #   PREFILL_SCALED_FP8_KV_CACHE=0 PREFILL_SUMMARIES=<run dir>/prefill_summaries \
+    #     scripts/run_safe_multirank_pcc.sh mistral_large_4 sc1_4x4
+    # The leg still gates on the scaled-FP8 bars above: a breach fails the gate, and says only that bf16 reads worse
+    # than scaled FP8 on that layer. Every layer's measured PCC, NRMSE and gain land in
+    # <run dir>/prefill_summaries/pcc/mistral_large_4/pcc_verdict/rank*.json either way. The fallback's own bars come
+    # from two clean 7680-token runs, on the window those runs scored ([0, 7680), held at every request length), from
+    # the worktree root with its python_env:
+    #   python -m models.demos.common.prefill.runners.kv_error_bars <run 1>/prefill_summaries/pcc/mistral_large_4/
+    #     pcc_verdict <run 2>/.../pcc_verdict --error-factor 1.25 --source "<host, date, sha>, bf16 RM KV" --out <file>
+    # Keep that file with the check's evidence: it is not committed, and this leg reads no other bar file. Then run
+    # 1M (PREFILL_REQUEST_LEN=1044480): each stage's DRAM guard (the adapter's check_binding) logs its users at the
+    # 1M window as "predicted to fit N user slot(s)", 3 and 3 at cut 35 in bf16 against 6 and 5 in scaled FP8
+    # (mistral_large_4_capacity.stage_dram: a prediction, not measured in bf16).
     ;;
   mistral4)
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/mistral4_pp4_kv}"
