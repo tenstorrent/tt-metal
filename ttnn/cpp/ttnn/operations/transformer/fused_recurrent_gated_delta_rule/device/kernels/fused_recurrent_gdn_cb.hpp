@@ -20,7 +20,7 @@
 //   c_3   v16        16x32  Vt x 2    row 0 = v[j*32..+32]                            reader -> vector pass (utd)
 //   c_4   gcol32     32x32  1 x 2     column 0 (all 32 rows) = g                      reader -> constants pass (utd)
 //   c_5   bcol16     16x32  1 x 2     column 0 (rows 0-15) = beta                     reader -> vector pass (utd)
-//   c_6   S          32x32  kv        the state at t = 0                              reader -> pass 2 seed (utd); c_20 is its matmul view
+//   c_6   S          32x32  kv x 2    the state at t = 0, of this unit and the next   reader -> pass 2 seed (utd); c_20 is its matmul view
 //   c_7   ones32     32x32  1         all 1.0, written once at kernel start           reader -> constants pass in0
 //   c_8   zero32     32x32  1         zeros, written once                             reader -> compute (utd)
 //   c_9   ecol32     32x32  1         exp(gcol32): column 0 = e, elsewhere 1          compute -> vector pass, pass 2 (utd)
@@ -48,15 +48,18 @@
 // StateCb below. The `utd` id is UnpackToDestFp32 and owns all the flow control: it is reserved, pushed, waited on and
 // popped. The `mm` id is a format view for the read-pass matmul (a utd CB cannot be a matmul operand: the jit-build
 // gives it the Float32 unpack format and the matmul reads garbage from SrcA; measured on Blackhole)
-// and is never reserved, pushed, waited on or popped. That is sound because a state CB holds exactly one state (kv
-// tiles, single-buffered) and every token produces and consumes it whole: the read and write pointers of both ids
-// start at the CB base and wrap back to it after kv tiles, so tile i sits at base + i tiles for every id, every token.
-// (The reader pushes the t = 0 state in column groups of Kt tiles as the columns land and the read pass waits for it
-// column by column; the pushes move the write pointer only, and it has wrapped to the base after the last group.)
-// The unpack thread waits on the utd id before it unpacks through the mm view, and that wait is the only ordering the
-// view needs. The factory checks the one-state sizing (add_state_cb); the compute passes check the pointers under LLK
-// asserts (gdn_decode::check_state_views). Double-buffering a state CB would break the invariant; the view would then
-// have to copy the utd id's read pointer before each read pass instead (the matmul kernels' evil_set_read_ptr form).
+// and is never reserved, pushed, waited on or popped. For the ring CBs s2 and s3 that is sound because each holds
+// exactly one state (kv tiles, single-buffered) and every token produces and consumes it whole: the read and write
+// pointers of both ids start at the CB base and wrap back to it after kv tiles, so tile i sits at base + i tiles for
+// every id, every token. The unpack thread waits on the utd id before it unpacks through the mm view, and that wait is
+// the only ordering the view needs. The factory checks the one-state sizing (add_state_cb); the compute passes check
+// the pointers under LLK asserts (gdn_decode::check_state_views).
+// When a core runs several units, S holds two states (state_S_nbuf), so the reader lands the next unit's state while
+// this unit runs; with one unit a core it holds one, as the ring CBs do. Two states sit at the base and one state in,
+// in turn, so the view cannot stay at the base: the compute copies the utd id's read
+// pointer into the view before the read pass of token 0 (gdn_decode::sync_cb_view, as qk16's utd view does).
+// (The reader pushes a t = 0 state in column groups of Kt tiles as the columns land and the read pass waits for it
+// column by column; the pushes move the write pointer only.)
 #pragma once
 
 #include <array>
@@ -109,9 +112,14 @@ constexpr std::array<StateCb, 3> state_cbs = {{state_S, state_s2, state_s3}};
 constexpr StateCb state_cur(uint32_t t) { return t == 0 ? state_S : ((t & 1u) ? state_s2 : state_s3); }
 constexpr StateCb state_next(uint32_t t) { return (t & 1u) ? state_s3 : state_s2; }
 
+// States the S CB holds when a core runs several units, one after the other: this unit's and the next unit's. A core
+// with one unit holds one state, which saves a state's L1.
+constexpr uint32_t state_S_nbuf = 2;
+
 // The reader's per-token CBs (qk16, kT16, qcol32, v16, gcol32, bcol16) hold this many tokens, so the reader builds
 // token t+1 while the compute consumes token t (decode_token pops its inputs only at its end). The reader zero-fills
-// every slot set once at kernel start; the per-token reserve/push walks the slot sets in a fixed order.
+// every slot set once at kernel start; the per-token reserve/push walks the slot sets in a fixed order, across the
+// units of a core too.
 constexpr uint32_t token_cb_nbuf = 2;
 
 // Tile dims {rows, cols} per CB id (blkidx is not a tile CB; its entry is a placeholder).
@@ -190,6 +198,23 @@ static_assert(state_views_consistent(), "a state CB's utd id must be UnpackToDes
 
 // Byte size of an fp32 tile of the given dims.
 constexpr uint32_t tile_bytes(std::array<uint32_t, 2> dims) { return dims[0] * dims[1] * 4u; }
+
+// The L1 bytes of one unit's CBs, as the program factory allocates them (it checks its total against this, and the
+// op's pick of the slices skips a count whose buffers do not fit). Kt x Vs state tiles a unit; S holds s_nbuf states;
+// obf16 only with a bf16 o; raw64 only with a bf16 input; the ring's block-index page (0 without the ring).
+constexpr uint64_t tile_bytes_of(uint32_t id) { return tile_bytes(tile_dims[id]); }
+constexpr uint64_t unit_l1_bytes(
+    uint64_t Kt, uint64_t Vs, uint64_t s_nbuf, bool bf16_out, bool bf16_in, uint64_t blk_page_bytes) {
+    const uint64_t kvs = Kt * Vs;
+    const uint64_t nb = token_cb_nbuf;
+    return nb * Kt * (tile_bytes_of(qk16) + tile_bytes_of(kT16) + tile_bytes_of(qcol32)) +
+           nb * Vs * tile_bytes_of(v16) + nb * (tile_bytes_of(gcol32) + tile_bytes_of(bcol16)) +
+           s_nbuf * kvs * tile_bytes_of(S) + tile_bytes_of(ones32) + tile_bytes_of(zero32) + tile_bytes_of(ecol32) +
+           tile_bytes_of(craw16) + tile_bytes_of(ebc16) + tile_bytes_of(ncol16) + Vs * tile_bytes_of(u16) +
+           kvs * (tile_bytes_of(s2) + tile_bytes_of(s3)) + 2 * Vs * tile_bytes_of(out16) +
+           (bf16_out ? Vs * 2 * 32 : 0) + 2 * kvs * tile_bytes_of(state_out) +
+           (bf16_in ? ((2 * Kt + Vs) * 2 + 2) * 64 : 0) + blk_page_bytes;
+}
 
 // Byte offsets inside the tiles the reader builds (see the layout notes above).
 constexpr uint32_t face_bytes_16x16 = 16u * 16u * 4u;  // 1024

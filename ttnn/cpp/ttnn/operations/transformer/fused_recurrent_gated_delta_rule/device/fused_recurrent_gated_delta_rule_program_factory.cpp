@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Program factory for fused_recurrent_gated_delta_rule.
-// Parallelism: one Tensix core per unit, a unit being one V-slice of one (b, hv) head (kernels/
-// fused_recurrent_gdn_units.hpp); each core walks the T token axis sequentially, holding its slice of the
-// recurrent state S [K, V / NV] on-core. All math is in the compute kernel (the two-pass
-// recurrence of kernels/compute/fused_recurrent_gdn_math.hpp), derived from flash-linear-attention
+// Parallelism: the call's units are balanced over its cores, a unit being one V-slice of one (b, hv) head (kernels/
+// fused_recurrent_gdn_units.hpp). A core runs its units one after the other; for each it walks the T token axis
+// sequentially, holding the unit's slice of the recurrent state S [K, V / NV] on-core. All math is in the compute
+// kernel (the two-pass recurrence of kernels/compute/fused_recurrent_gdn_math.hpp), derived from flash-linear-attention
 // `naive_recurrent_gated_delta_rule`.
 //
 // The circular-buffer plan (ids, tile dims, which CBs unpack straight into fp32 DEST) is the shared
@@ -30,6 +30,7 @@
 #include "kernels/fused_recurrent_gdn_cb.hpp"
 #include "kernels/fused_recurrent_gdn_units.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include "ttnn/operations/core/program_cache_l1.hpp"
 
 using namespace tt::tt_metal;
 using namespace tt::constants;
@@ -53,7 +54,7 @@ tt::tt_metal::ProgramDescriptor FusedRecurrentGatedDeltaRuleProgramFactory::crea
     // The [BH] index vector is one ROW_MAJOR page; the aligned page size keeps the DRAM read aligned.
     const uint32_t blk_page_bytes = ring ? blk_buf->aligned_page_size() : 0u;
 
-    // The geometry: N units, one per core; a unit holds Vs of the head's Vt V tile columns.
+    // The geometry: N units balanced over C cores; a unit holds Vs of the head's Vt V tile columns.
     const uint32_t NV = attrs.num_slices;
     const uint32_t Vs = Vt / NV;
     const uint32_t kvs = Kt * Vs;  // the state tiles of one unit
@@ -69,8 +70,8 @@ tt::tt_metal::ProgramDescriptor FusedRecurrentGatedDeltaRuleProgramFactory::crea
     const CoreCoord grid = device->compute_with_storage_grid_size();
     const uint32_t grid_y = grid.y;
     TT_FATAL(
-        C == N && C <= grid.x * grid_y,
-        "fused_recurrent_gated_delta_rule: this build runs one unit per core, got {} units on {} cores of {}",
+        C >= 1 && C <= N && C <= grid.x * grid_y,
+        "fused_recurrent_gated_delta_rule: {} units on {} cores does not fit the {}-core grid",
         N,
         C,
         grid.x * grid_y);
@@ -103,12 +104,13 @@ tt::tt_metal::ProgramDescriptor FusedRecurrentGatedDeltaRuleProgramFactory::crea
             .format_descriptors = {{fmt_desc(idx)}}});
     };
     // A state CB: one allocation under its two ids, `utd` (UnpackToDestFp32, all the flow control, read by copy_tile)
-    // and `mm` (the read-pass matmul's format view, never pushed or popped). The view relies on the CB holding exactly
-    // one state, so the pointers of both ids address the same tiles every token; see fused_recurrent_gdn_cb.hpp.
-    auto add_state_cb = [&](cb::StateCb s, uint32_t n_tiles) {
-        TT_FATAL(n_tiles == kvs, "a state CB holds exactly one unit's state ({} tiles), got {}", kvs, n_tiles);
+    // and `mm` (the read-pass matmul's format view, never pushed or popped). A ring CB holds exactly one state, so the
+    // pointers of both ids address the same tiles every token. S holds state_S_nbuf states when a core runs several
+    // units, else one, and the compute syncs its view before the read pass; see fused_recurrent_gdn_cb.hpp.
+    auto add_state_cb = [&](cb::StateCb s, uint32_t n_tiles, uint32_t nbuf = 1) {
+        TT_FATAL(n_tiles == kvs, "a state CB holds whole unit states ({} tiles each), got {}", kvs, n_tiles);
         desc.cbs.push_back(CBDescriptor{
-            .total_size = n_tiles * cb::tile_bytes(cb::tile_dims[s.utd]),
+            .total_size = n_tiles * nbuf * cb::tile_bytes(cb::tile_dims[s.utd]),
             .core_ranges = cores,
             .format_descriptors = {{fmt_desc(s.utd), fmt_desc(s.mm)}}});
     };
@@ -129,7 +131,8 @@ tt::tt_metal::ProgramDescriptor FusedRecurrentGatedDeltaRuleProgramFactory::crea
     add_cb(cb::v16, Vs, cb::token_cb_nbuf);
     add_cb(cb::gcol32, 1, cb::token_cb_nbuf);
     add_cb(cb::bcol16, 1, cb::token_cb_nbuf);
-    add_state_cb(cb::state_S, kvs);
+    const uint32_t state_S_nbuf = attrs.units_per_core > 1 ? cb::state_S_nbuf : 1u;
+    add_state_cb(cb::state_S, kvs, state_S_nbuf);
     add_cb(cb::ones32, 1);
     add_cb(cb::zero32, 1);
     // compute -> compute (c_10 r16 and c_12 ccol32 are not allocated: the fused read+vector pass keeps r in DEST
@@ -173,6 +176,28 @@ tt::tt_metal::ProgramDescriptor FusedRecurrentGatedDeltaRuleProgramFactory::crea
                 .data_format = idx_fmt,
                 .page_size = blk_page_bytes}}}});
     }
+
+    // A core holds one unit's buffers whatever the batch, so the batch is not bound by the grid; the unit must fit L1.
+    uint64_t cb_bytes = 0;
+    for (const auto& c : desc.cbs) {
+        cb_bytes += c.total_size;
+    }
+    const bool out_bf16 = outputs[0].dtype() == tt::tt_metal::DataType::BFLOAT16;
+    TT_FATAL(
+        cb_bytes == cb::unit_l1_bytes(Kt, Vs, state_S_nbuf, out_bf16, any_bf16, blk_page_bytes),
+        "fused_recurrent_gated_delta_rule: the CBs take {} B, and the plan the op's pick uses counts {} B",
+        cb_bytes,
+        cb::unit_l1_bytes(Kt, Vs, state_S_nbuf, out_bf16, any_bf16, blk_page_bytes));
+    // What the device has for CBs now (the outputs are allocated already): the bound the op's pick used.
+    const uint64_t l1_for_cbs = ttnn::operations::core::available_program_l1_capacity(device);
+    TT_FATAL(
+        cb_bytes <= l1_for_cbs,
+        "fused_recurrent_gated_delta_rule: one unit's buffers take {} B of L1 and a core has {} B: K {} with V / "
+        "num_slices {} is too large",
+        cb_bytes,
+        l1_for_cbs,
+        attrs.key_dim,
+        attrs.val_dim / NV);
 
     const std::string kdir = "ttnn/cpp/ttnn/operations/transformer/fused_recurrent_gated_delta_rule/device/kernels/";
     const uint32_t norm = attrs.use_qk_l2norm_in_kernel ? 1u : 0u;
@@ -252,7 +277,7 @@ tt::tt_metal::ProgramDescriptor FusedRecurrentGatedDeltaRuleProgramFactory::crea
     reader.emplace_common_runtime_args(
         {T, q_buf, k_buf, v_buf, g_buf, beta_buf, s0_buf, blk_buf, blk_page_bytes, BH, grid_y, N, C});
     writer.emplace_common_runtime_args({T, o_buf, st_buf, BH, grid_y, N, C});
-    compute.emplace_common_runtime_args({T, scale_bits});
+    compute.emplace_common_runtime_args({T, scale_bits, N, C, grid_y});
 
     desc.kernels.push_back(std::move(reader));
     desc.kernels.push_back(std::move(writer));

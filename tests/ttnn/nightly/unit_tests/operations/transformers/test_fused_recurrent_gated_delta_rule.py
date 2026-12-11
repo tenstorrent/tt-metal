@@ -36,7 +36,9 @@ from tests.ttnn.unit_tests.operations.transformers.gdn_decode_test_utils import 
     accuracy_cases,
     assert_accuracy,
     assert_compatibility_golden,
+    assert_batch_beyond_grid,
     assert_decode_matches_golden,
+    assert_looped_equals_one_unit_per_core,
     assert_multi_token_equals_chained,
     assert_slices_equal_whole_head,
     case_id,
@@ -45,7 +47,6 @@ from tests.ttnn.unit_tests.operations.transformers.gdn_decode_test_utils import 
     make_inputs,
     metrics,
     run_op,
-    skip_unless_fits,
     to_device,
 )
 from ttnn.operations.transformer_golden import recurrent_gated_delta_rule
@@ -102,7 +103,6 @@ def test_layer_inputs_match_golden(device, shape, B, T, with_state, dtype, norm)
     """The calling convention of the layer: bf16 inputs or the norm in the kernel. o and the state after every token
     (T > 1) or the final state (T = 1) match the golden on the same rounded inputs."""
     sh = SHAPES[shape]
-    skip_unless_fits(device, B, sh.num_value_heads)
     seed = zlib.crc32(f"layer-{shape}-{B}-{T}".encode())
     x = make_inputs(
         B, T, sh.num_key_heads, sh.num_value_heads, K, V, seed=seed, normalize_qk=not norm, with_state=with_state
@@ -145,7 +145,6 @@ def test_inplace_state_and_output_tensor_equal_plain_call(device, shape, dtype):
     bits of the plain call. Rows [B:] of the state are untouched, and the caller's buffers come back."""
     sh = SHAPES[shape]
     B, T, HV = _widest_batch(sh), 4, sh.num_value_heads
-    skip_unless_fits(device, B, HV)
     x = make_inputs(B, T, sh.num_key_heads, HV, K, V, seed=zlib.crc32(f"inplace-{shape}".encode()), normalize_qk=False)
     args, _ = _layer_inputs(device, x, dtype)
     o_plain, state_plain = OP(
@@ -179,7 +178,6 @@ def test_ring_mode_matches_golden(device, shape, B, T, dtype, norm):
     sh = SHAPES[shape]
     HV = sh.num_value_heads
     BH = B * HV
-    skip_unless_fits(device, B, HV)
     seed = zlib.crc32(f"ring-{shape}-{B}-{T}".encode())
     golden = ttnn.get_golden_function(OP)
     ring = torch.zeros(T * BH, K, V)
@@ -250,6 +248,65 @@ def test_slices_equal_whole_head(device, shape, B, T, mode, dtype, norm):
     the state the mode leaves (the final state, from a given state and from zeros; the per-token states; the caller's
     state in place, with its extra row; the ring)."""
     assert_slices_equal_whole_head(device, shape, B, T, mode, dtype=dtype, norm=norm)
+
+
+@pytest.mark.parametrize(
+    "dtype, norm", [pytest.param(ttnn.float32, False, id="fp32"), pytest.param(ttnn.bfloat16, True, id="bf16-norm")]
+)
+@pytest.mark.parametrize("num_slices", [1, 4])
+@pytest.mark.parametrize("mode", STATE_MODES)
+def test_units_looped_per_core(device, mode, num_slices, dtype, norm):
+    """2, 3, 4 and 12 units looped on a core give the bits of one unit per core, at the 27B TP 4 head count with whole
+    heads and with four slices per head, in every state mode."""
+    T = 3 if mode in ("per_token", "ring") else 1
+    assert_looped_equals_one_unit_per_core(
+        device, "qwen27b_tp4", 1, T, mode, dtype=dtype, norm=norm, num_slices=num_slices
+    )
+
+
+def beyond_grid_cases():
+    """(B, T, mode, dtype, norm): batches of 16 and 32 at HV 12 (192 and 384 heads), decode in the modes that leave
+    one state and a 3-draft verify in the per-token ones, in fp32; and one case of each kind with bf16 inputs and the
+    norm in the kernel."""
+    for B in (16, 32):
+        for T, modes in ((1, ("final", "zero", "inplace")), (4, ("per_token", "ring"))):
+            for mode in modes:
+                yield B, T, mode, ttnn.float32, False
+    yield 32, 1, "final", ttnn.bfloat16, True
+    yield 16, 4, "per_token", ttnn.bfloat16, True
+
+
+@pytest.mark.parametrize(
+    "B, T, mode, dtype, norm",
+    [pytest.param(*c, id=f"B{c[0]}-T{c[1]}-{c[2]}-{'bf16-norm' if c[4] else 'fp32'}") for c in beyond_grid_cases()],
+)
+def test_batch_beyond_grid(device, B, T, mode, dtype, norm):
+    """A batch with more heads than the grid has cores runs in one call, units looped per core: o and the state in
+    bits against the same batch rows run 8 at a time with one unit per core, and o against the golden."""
+    assert_batch_beyond_grid(device, B, T, mode, dtype=dtype, norm=norm)
+
+
+def test_default_pick_fits_l1(device):
+    """K 512, HV 24: the estimates of whole heads, two and four slices tie (the state traffic is the bound), and a whole
+    head's buffers do not fit L1. The op's pick skips whole heads, and the call matches the golden."""
+    B, T, H, HV, key_dim, value_dim = 1, 1, 24, 24, 512, 128
+    geometry = dict(
+        batch_size=B,
+        num_value_heads=HV,
+        value_dim=value_dim,
+        key_dim=key_dim,
+        grid_size=device.compute_with_storage_grid_size(),
+    )
+    helper = ttnn.transformer.fused_recurrent_gated_delta_rule_geometry
+    assert helper(**geometry).num_slices == 1  # without L1, the tie goes to whole heads
+    assert helper(**geometry, l1_size=ttnn.get_max_worker_l1_unreserved_size()).num_slices > 1
+    x = make_inputs(B, T, H, HV, key_dim, value_dim, seed=zlib.crc32(b"k512-hv24"), with_state=True)
+    o, state = run_op(device, x, output_final_state=True)
+    o_ref, state_ref = ttnn.get_golden_function(OP)(
+        x["q"], x["k"], x["v"], x["g"], x["beta"], initial_state=x["initial_state"], output_final_state=True
+    )
+    assert_accuracy(o_ref, o, "o")
+    assert_accuracy(state_ref, state, "final state")
 
 
 @pytest.mark.parametrize("B", [1, 8])

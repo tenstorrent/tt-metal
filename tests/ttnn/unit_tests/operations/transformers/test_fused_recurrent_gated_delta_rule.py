@@ -8,7 +8,8 @@
 - the contract: every validation rule fails on its own message, an unknown keyword is a TypeError, the program config,
   the in-op norm against host-normalised inputs, bf16 inputs, the in-place final state with leading rows, the
   preallocated output (also in q's or k's buffer), and the program cache;
-- the geometry: a head split into V-slices gives the bits of the whole head.
+- the geometry: a head split into V-slices, and several units looped on a core, give the bits of whole heads on
+  one core each.
 
 The ttnn sanity job ("ttnn misc ops group" in tests/pipeline_reorg/ttnn_sanity_tests.yaml) runs this directory on every
 SKU, the ttsim simulators included, which are roughly 100x slower than silicon; this file is sized for that. The shape
@@ -33,13 +34,14 @@ from tests.ttnn.unit_tests.operations.transformers.gdn_decode_test_utils import 
     assert_accuracy,
     assert_compatibility_golden,
     assert_decode_matches_golden,
+    assert_looped_equals_one_unit_per_core,
     assert_multi_token_equals_chained,
     assert_slices_equal_whole_head,
     case_id,
     golden_case_id,
     make_inputs,
 )
-from ttnn.operations.transformer_golden import l2_norm
+from ttnn.operations.transformer_golden import _fused_recurrent_gdn_unit_l1_bytes, l2_norm
 
 pytestmark = pytest.mark.skipif(not is_blackhole(), reason="fused_recurrent_gated_delta_rule is Blackhole-only")
 
@@ -96,6 +98,14 @@ def _extra_padding(device, t):
     shape = list(t.shape)
     host = ttnn.from_torch(t, dtype=ttnn.float32).pad(shape[:-2] + [64, shape[-1]], [0] * len(shape), 0.0)
     return host.to(ttnn.TILE_LAYOUT).to(device)
+
+
+def _view(t):
+    """A view of t's memory: a TILE reshape that keeps the last two dims gets its own buffer at t's address."""
+    shape = list(t.shape)
+    view = ttnn.reshape(ttnn.reshape(t, [shape[0] * shape[1], 1, shape[2], shape[3]]), shape)
+    assert view.buffer_unique_id() == t.buffer_unique_id(), "not a view"
+    return view
 
 
 def _i32(device, values):
@@ -244,18 +254,42 @@ RULES = [
         lambda d, x: dict(program_config=Config(units_per_core=0)),
         r"units_per_core must be at least 1",
     ),
-    ("one unit per core", lambda d, x: dict(program_config=Config(units_per_core=2)), r"one unit per core"),
     (
-        "grid",
-        lambda d, x: dict(repl=_inputs(b=16, t=1), initial_state=_dev(d, _inputs(b=16, t=1)["initial_state"])),
-        r"192 units .* exceed the \d+ compute cores",
+        "output_tensor in initial_state's buffer",  # T = HV = K: o has the state's shape
+        lambda d, x: (lambda s: dict(repl=_inputs(t=32, hv=32, k=32, v=32), initial_state=s, output_tensor=s))(
+            _dev(d, _inputs(t=32, hv=32, k=32, v=32)["initial_state"])
+        ),
+        r"output_tensor must not share initial_state's buffer",
     ),
     (
-        "grid with slices",
-        lambda d, x: dict(
-            repl=_inputs(b=4), initial_state=_dev(d, _inputs(b=4)["initial_state"]), program_config=Config(num_slices=4)
+        "inplace_final_state into v",  # T = HV = K: v has the state's shape
+        lambda d, x: (
+            lambda s: dict(
+                repl=_inputs(t=32, hv=32, k=32, v=32), dev_repl={"v": s}, initial_state=s, inplace_final_state=True
+            )
+        )(_dev(d, _inputs(t=32, hv=32, k=32, v=32)["v"])),
+        r"with inplace_final_state, initial_state must not share v's buffer",
+    ),
+    (
+        "output_tensor in a view of initial_state",
+        lambda d, x: (lambda s: dict(repl=_inputs(t=32, hv=32, k=32, v=32), initial_state=s, output_tensor=_view(s)))(
+            _dev(d, _inputs(t=32, hv=32, k=32, v=32)["initial_state"])
         ),
-        r"192 units .* exceed the \d+ compute cores",
+        r"output_tensor must not share initial_state's buffer",
+    ),
+    (
+        "sharded memory_config",
+        lambda d, x: dict(memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1)),
+        r"memory_config must be interleaved, not sharded",
+    ),
+    (
+        "units_per_core needs more cores than the grid",
+        lambda d, x: dict(
+            repl=_inputs(b=16, t=1),
+            initial_state=_dev(d, _inputs(b=16, t=1)["initial_state"]),
+            program_config=Config(num_slices=1, units_per_core=1),
+        ),
+        r"units_per_core \(1\) puts 192 units on 192 cores, and the grid has \d+",
     ),
 ]
 
@@ -300,6 +334,22 @@ def test_slices_equal_whole_head(device, mode, dtype, norm):
     """A head split into 2 and into 4 V-slices, one core each, gives the bits of the whole head on one core. The
     matrix over the shapes and the modes is in the nightly file."""
     assert_slices_equal_whole_head(device, "qwen27b_tp4", 1, 2, mode, dtype=dtype, norm=norm)
+
+
+@pytest.mark.parametrize(
+    "mode, dtype, norm, num_slices, units_per_core",
+    [
+        pytest.param("per_token", ttnn.float32, False, 1, (3,), id="per_token-fp32-nv1"),
+        pytest.param("inplace", ttnn.bfloat16, True, 4, (2, 4), id="inplace-bf16-norm-nv4", marks=hw_only),
+        pytest.param("ring", ttnn.float32, True, 2, (3, 12), id="ring-fp32-norm-nv2", marks=hw_only),
+    ],
+)
+def test_units_looped_per_core(device, mode, dtype, norm, num_slices, units_per_core):
+    """Several units looped on a core give the bits of one unit per core. The matrix over the modes, and the batches
+    with more heads than cores, are in the nightly file."""
+    assert_looped_equals_one_unit_per_core(
+        device, "qwen27b_tp4", 1, 2, mode, dtype=dtype, norm=norm, num_slices=num_slices, units_per_core=units_per_core
+    )
 
 
 @pytest.mark.parametrize(
@@ -430,6 +480,48 @@ def test_output_tensor_in_q_or_k_buffer(device, shared, expect_error):
     buf = _dev(device, x[shared])
     with expect_error(RuntimeError, r"output_tensor shares q's or k's buffer"):
         _op(device, x, dev_repl={shared: buf}, output_tensor=buf, program_config=Config(num_slices=4))
+    with expect_error(RuntimeError, r"output_tensor shares q's or k's buffer"):
+        _op(device, x, dev_repl={shared: buf}, output_tensor=_view(buf), program_config=Config(num_slices=4))
+
+
+def test_pick_leaves_l1_for_the_outputs(device, expect_error):
+    """With the outputs in L1, the default slice count is one whose buffers fit next to them. L1 is filled so that the
+    buffers of two slices (the pick at B 4) fit before the outputs are allocated but not after; the op then takes four
+    slices, with the bits of an explicit four-slice call."""
+    b, t, hv, kt, vt = 4, 2, HV, K // 32, V // 32
+    x = _inputs(seed=18, b=b, t=t)
+    grid = device.compute_with_storage_grid_size()
+    assert b * hv * 2 <= grid.x * grid.y < b * hv * 4, "the pick at this shape must be two slices"
+    l1 = ttnn.L1_MEMORY_CONFIG
+    banks = ttnn.get_memory_view(device, ttnn.BufferType.L1).num_banks
+    base = ttnn.device.get_allocator_base_address(device, ttnn.BufferType.L1)
+    per_bank = lambda pages: -(-pages // banks) * 4096  # fp32 tiles
+    outputs = per_bank(b * t * vt) + per_bank(b * t * hv * kt * vt)  # o (HV pads to one tile row) and the states
+    blk = -(-(b * hv * 4) // 64) * 64
+    worst2 = _fused_recurrent_gdn_unit_l1_bytes(kt, vt // 2, 1, True, True, blk)  # the pick's bound for two slices
+    worst4 = _fused_recurrent_gdn_unit_l1_bytes(kt, vt // 4, 2, True, True, blk)
+    # Fill L1 down to the two-slice bound plus half the outputs: two slices fit before them and not after.
+    probe = _dev(device, torch.zeros(1, 1, 32, 32 * banks))
+    probe_ttnn = ttnn.to_memory_config(probe, l1)
+    filler_bytes = probe_ttnn.buffer_address() - base - worst2 - outputs // 2
+    filler = ttnn.to_memory_config(_dev(device, torch.zeros(1, 1, 32, 32 * banks * (filler_bytes // 4096))), l1)
+    room = filler.buffer_address() - base
+    assert worst2 <= room < worst2 + outputs and worst4 <= room - outputs, (room, worst2, worst4, outputs)
+
+    def run(**kw):
+        o, s = _op(device, x, output_per_token_state=True, memory_config=l1, **kw)
+        got = ttnn.to_torch(o), ttnn.to_torch(s)
+        ttnn.deallocate(o)
+        ttnn.deallocate(s)
+        return got
+
+    with expect_error(RuntimeError, r"one unit's buffers take"):
+        run(program_config=Config(num_slices=2))
+    o4, s4 = run(program_config=Config(num_slices=4))
+    o, s = run()
+    assert torch.equal(o, o4) and torch.equal(s, s4), "the default is not the four-slice call"
+    ttnn.deallocate(filler)
+    ttnn.deallocate(probe_ttnn)
 
 
 def test_program_cache_grows_only_with_the_program(device):

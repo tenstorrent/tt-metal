@@ -4,8 +4,8 @@
 // Writer: o per token into the caller's [B, T, HV, V] tensor in the input dtype; the state [K, V] per token (verify
 // slots) or once (final), into the caller's layouts. Device 2.0 API.
 //
-// The core runs one unit: V-slice s of head (b, hv), the V tile columns [s*Vs, s*Vs + Vs) of the head's Vt
-// (../fused_recurrent_gdn_units.hpp).
+// The core runs its units one after the other (../fused_recurrent_gdn_units.hpp). A unit is V-slice s of head
+// (b, hv), the V tile columns [s*Vs, s*Vs + Vs) of the head's Vt.
 //
 // o arrives as Vs fp32 tiles of 16x32 (row 0 = o; see ../fused_recurrent_gdn_cb.hpp): the core writes the two face
 // rows (16 elements each) of tile j into row hv % 32 of tile ((b*T + t) * ceil(HV/32) + hv/32) * Vt + s*Vs + j of the
@@ -77,9 +77,6 @@ void kernel_main() {
     // 5 = N and 6 = C of the unit map.
     const auto units =
         gdn_decode_units::core_units(get_common_arg_val<uint32_t>(5), get_common_arg_val<uint32_t>(6), core);
-    const auto unit = gdn_decode_units::unit_at(units.first, HV, NV);  // one unit per core in this build
-    const uint32_t h = unit.b * HV + unit.hv;
-    const uint32_t v_col0 = unit.s * Vs;  // the slice's first V tile column
 
     // o: 32x32 tiles of the output dtype in DRAM, fp32 16x32 tiles in the CB; the state: 32x32 fp32 tiles.
     constexpr uint32_t e_o = o_bf16 ? 2u : 4u;
@@ -95,9 +92,17 @@ void kernel_main() {
     constexpr uint32_t kvs = Kt * Vs;  // the unit's state tiles: the CB
     constexpr uint32_t group = Vs;     // state tiles per wait: one i row of the compute's (i, j) pack order
     constexpr uint32_t HV_t = (HV + 31u) / 32u;
-    const uint32_t b = unit.b;
-    const uint32_t hv = unit.hv;
-    const uint32_t vr = hv % 32u, vpr = hv / 32u;  // o's row within the tile, tile row
+    // The current unit: head (b, hv) = h, the slice's first V tile column, and o's row within the tile and tile row.
+    // set_unit fills them for each unit of the core.
+    uint32_t h = 0, b = 0, hv = 0, v_col0 = 0, vr = 0, vpr = 0;
+    auto set_unit = [&](uint32_t u) {
+        const auto unit = gdn_decode_units::unit_at(u, HV, NV);
+        b = unit.b;
+        hv = unit.hv;
+        h = b * HV + hv;
+        v_col0 = unit.s * Vs;
+        vr = hv % 32u, vpr = hv / 32u;
+    };
 
     Noc noc;
     CircularBuffer cbout(cb::out16);
@@ -169,21 +174,24 @@ void kernel_main() {
         }
     };
 
-    for (uint32_t t = 0; t < T; t++) {
-        issue_o(t);
-        if constexpr (per_token) {
-            const uint32_t slab = ring ? (t * BH + h) : ((b * T + t) * HV + hv);
-            issue_state(slab * kv);
+    for (uint32_t ui = 0; ui < units.count; ui++) {
+        set_unit(units.first + ui);
+        for (uint32_t t = 0; t < T; t++) {
+            issue_o(t);
+            if constexpr (per_token) {
+                const uint32_t slab = ring ? (t * BH + h) : ((b * T + t) * HV + hv);
+                issue_state(slab * kv);
+            }
+            noc.async_write_barrier();
+            cbout.pop_front(Vs);
+            if constexpr (per_token) {
+                cbst.pop_front(kvs);
+            }
         }
-        noc.async_write_barrier();
-        cbout.pop_front(Vs);
-        if constexpr (per_token) {
+        if constexpr (!per_token) {
+            issue_state(h * kv);  // final state only: slab h of [B, HV, K, V]
+            noc.async_write_barrier();
             cbst.pop_front(kvs);
         }
-    }
-    if constexpr (!per_token) {
-        issue_state(h * kv);  // final state only: slab h of [B, HV, K, V]
-        noc.async_write_barrier();
-        cbst.pop_front(kvs);
     }
 }

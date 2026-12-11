@@ -28,6 +28,8 @@ struct FusedRecurrentGdnGeometry {
     uint32_t num_units;       // N = B * HV * NV
     uint32_t grid_y;
     uint32_t num_value_heads;  // HV
+    // The cost model's estimate of the program's device time, in ns (a P100, fp32 inputs, the state in DRAM).
+    uint64_t predicted_time_ns;
 
     // The units core c runs: {first, count}.
     std::pair<uint32_t, uint32_t> core_units(uint32_t c) const;
@@ -36,15 +38,20 @@ struct FusedRecurrentGdnGeometry {
 };
 
 // Resolves the geometry and checks the program config, each rule on its own message. A field the config leaves out is
-// the op's pick. The grid comes at CoreCoord's width, so its check sees the whole value.
+// the op's pick: the slices per head with the lowest estimated time at one token among those whose buffers fit
+// `l1_bytes` (a core's L1 for CBs; nullopt: not checked), the units spread over the grid. The buffers are counted as
+// the largest the call can take (a bf16 input and output, the ring). The grid comes at CoreCoord's width, so its check
+// sees the whole value.
 FusedRecurrentGdnGeometry resolve_fused_recurrent_gdn_geometry(
     uint32_t batch_size,
     uint32_t num_value_heads,
+    uint32_t key_dim,
     uint32_t value_dim,
     uint32_t num_tokens,
     uint64_t grid_x,
     uint64_t grid_y,
-    const std::optional<FusedRecurrentGdnProgramConfig>& program_config = std::nullopt);
+    const std::optional<FusedRecurrentGdnProgramConfig>& program_config = std::nullopt,
+    std::optional<uint64_t> l1_bytes = std::nullopt);
 
 // The per-token CBs and the ring layout are sized for at most this many tokens in one call.
 inline constexpr uint32_t kFusedRecurrentGdnMaxTokensPerCall = 32;

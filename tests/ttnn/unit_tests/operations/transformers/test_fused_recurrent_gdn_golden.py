@@ -220,7 +220,10 @@ def test_geometry_unit_map(grid):
                     num_slices=num_slices,
                     units_per_core=units_per_core,
                 )
-                got = {name: getattr(geo, name) for name in ("num_slices", "units_per_core", "num_cores", "num_units")}
+                got = {
+                    name: getattr(geo, name)
+                    for name in ("num_slices", "units_per_core", "num_cores", "num_units", "predicted_time_ns")
+                }
                 assert got == {name: ref[name] for name in got}, (heads, num_slices, units_per_core)
                 assert geo.grid_y == grid[1] and geo.num_units == n and geo.num_cores == c
                 ranges = [geo.core_units(core) for core in range(c)]
@@ -253,6 +256,20 @@ def test_geometry_unit_ids(batch_size, num_value_heads, num_slices):
     assert repr(geo).startswith("FusedRecurrentGdnGeometry(num_slices=")
 
 
+@pytest.mark.parametrize(
+    "num_tokens, key_dim, expect",
+    [(63_000_000, 32, "above int64"), (2**32 - 1, 2**32 - 32, "saturated")],
+    ids=["above_int64", "saturated"],
+)
+def test_geometry_estimate_bounds(num_tokens, key_dim, expect):
+    """The estimate is exact up to uint64's max and saturates there; the helper equals the mirror at both."""
+    kwargs = dict(batch_size=1, num_value_heads=1, value_dim=2**32 - 32, num_tokens=num_tokens, key_dim=key_dim)
+    geo = helper(**kwargs, grid_size=ttnn.CoreCoord(1, 1), program_config=Config(num_slices=1))
+    ns = mirror(**kwargs, grid_size=(1, 1), num_slices=1)["predicted_time_ns"]
+    assert geo.predicted_time_ns == ns
+    assert (2**63 < ns < 2**64 - 1) if expect == "above int64" else ns == 2**64 - 1
+
+
 # (B, HV, V) -> the op's pick of NV on the 110-core grid of a p150: four slices up to 72 cores, two while they fit the
 # grid, else whole heads; NV divides V / 32.
 PICKS = [
@@ -280,6 +297,90 @@ def test_geometry_default_num_slices(shape, num_slices):
     ref = mirror(**kwargs, grid_size=(11, 10))
     assert geo.num_slices == ref["num_slices"] == num_slices
     assert geo.num_units == geo.num_cores == batch_size * num_value_heads * num_slices and geo.units_per_core == 1
+
+
+# Program device time measured on a P100 on 2026-12-02 (us, fp32 inputs, the state in DRAM) for (B, HV, T, num_slices,
+# units_per_core); None is the op's pick. The cost model's estimate must be within 15 % of each.
+MEASURED_US = [
+    ((1, 12, 1, None, None), 13.09),
+    ((1, 12, 1, 1, None), 18.23),
+    ((1, 12, 1, 2, None), 14.10),
+    ((1, 6, 1, None, None), 10.71),
+    ((1, 24, 1, None, None), 17.86),
+    ((1, 32, 1, None, None), 21.89),
+    ((2, 12, 1, None, None), 17.22),
+    ((4, 12, 1, None, None), 26.32),
+    ((8, 12, 1, None, None), 41.46),
+    ((16, 12, 1, None, None), 77.72),
+    ((32, 12, 1, None, None), 152.28),
+    ((1, 12, 4, None, None), 26.32),
+    ((1, 12, 8, None, None), 42.77),
+    ((1, 12, 12, None, None), 61.16),
+    ((1, 12, 1, 1, 2), 24.24),
+    ((1, 12, 1, 1, 12), 107.91),
+    ((1, 12, 1, 4, 4), 23.22),
+    ((8, 12, 1, 1, 2), 45.48),
+    ((16, 12, 1, 1, 4), 85.23),
+    ((32, 12, 1, 1, 8), 159.68),
+]
+
+
+@pytest.mark.parametrize("case, measured_us", MEASURED_US, ids=[str(c) for c, _ in MEASURED_US])
+def test_geometry_cost_model_tracks_the_measurements(case, measured_us):
+    """The cost model's estimate against the device times it was fitted on: within 15 %."""
+    batch_size, num_value_heads, num_tokens, num_slices, units_per_core = case
+    geo = helper(
+        batch_size=batch_size,
+        num_value_heads=num_value_heads,
+        value_dim=128,
+        key_dim=128,
+        num_tokens=num_tokens,
+        grid_size=ttnn.CoreCoord(11, 10),
+        program_config=Config(num_slices=num_slices, units_per_core=units_per_core),
+    )
+    predicted_us = geo.predicted_time_ns / 1000.0
+    assert abs(predicted_us - measured_us) <= 0.15 * measured_us, f"predicted {predicted_us:.2f} us"
+
+
+# Wide V: the first-unit term of the estimate is negative past Vs = 32, and the DRAM bound is the estimate. The helper
+# and the mirror agree on it and on the pick (V 1088: whole heads, 34 V tiles a unit).
+@pytest.mark.parametrize("value_dim, num_slices", [(1056, None), (1056, 1), (1088, None), (1088, 1), (1088, 2)])
+def test_geometry_wide_value_dim(value_dim, num_slices):
+    """The helper's estimate and pick equal the mirror's when the model's first-unit term is negative."""
+    kwargs = dict(batch_size=1, num_value_heads=1, value_dim=value_dim, key_dim=32)
+    geo = helper(**kwargs, grid_size=ttnn.CoreCoord(11, 10), program_config=Config(num_slices=num_slices))
+    ref = mirror(**kwargs, grid_size=(11, 10), num_slices=num_slices)
+    assert geo.num_slices == ref["num_slices"]
+    assert geo.predicted_time_ns == ref["predicted_time_ns"] < 10**6
+    if num_slices is None and value_dim == 1088:
+        assert geo.num_slices == 1
+
+
+# The pick and L1: (K, V, B * HV, l1_size) -> the pick. 1_400_000 B is about a Blackhole core's L1 for buffers. At K 512,
+# HV 24 the estimates tie and a whole head's buffers (about 1.65 MB) do not fit. At K = V = 512 no count fits, and the
+# pick is the most slices (the factory then reports the size).
+L1_PICKS = [
+    ((512, 128, 24, None), 1),
+    ((512, 128, 24, 1_400_000), 2),
+    ((512, 128, 24, 100_000), 4),
+    ((128, 128, 12, 1_400_000), 4),
+    ((128, 128, 384, 1_400_000), 1),
+    ((256, 256, 12, 1_400_000), 4),
+    ((512, 512, 12, 1_400_000), 4),
+    ((1024, 128, 8, 1_400_000), 4),
+    ((32, 1088, 1, 1_400_000), 1),
+]
+
+
+@pytest.mark.parametrize("case, num_slices", L1_PICKS, ids=[str(c) for c, _ in L1_PICKS])
+def test_geometry_pick_fits_l1(case, num_slices):
+    """The op's pick of NV skips a count whose buffers do not fit l1_size; the helper and the mirror agree."""
+    key_dim, value_dim, heads, l1_size = case
+    kwargs = dict(batch_size=1, num_value_heads=heads, value_dim=value_dim, key_dim=key_dim)
+    geo = helper(**kwargs, grid_size=ttnn.CoreCoord(11, 10), l1_size=l1_size)
+    ref = mirror(**kwargs, grid_size=(11, 10), l1_size=l1_size)
+    assert geo.num_slices == ref["num_slices"] == num_slices
+    assert geo.predicted_time_ns == ref["predicted_time_ns"]
 
 
 RULES = [

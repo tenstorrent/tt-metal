@@ -1842,21 +1842,72 @@ def fused_recurrent_gated_delta_rule_golden(
     return o, (state if (output_final_state or output_per_token_state) else None)
 
 
+def _fused_recurrent_gdn_time_ns(heads, kt, vt, tokens, nv, cores, units_on_core):
+    """The op's cost model, in the op's integer arithmetic: the program's device time in ns (see
+    fused_recurrent_gated_delta_rule.cpp)."""
+    vs = vt // nv
+    first = 4000 + 3150 * vs - 100 * vs * vs
+    later_token = 2950 + 1420 * vs
+    later_unit = 3000 + 1100 * vs
+    state_tiles = heads * kt * vt
+    core = (
+        first
+        + (tokens - 1) * later_token
+        + (units_on_core - 1) * (later_unit + (tokens - 1) * later_token)
+        + state_tiles * 25 // 2
+        + 75 * cores
+    )
+    return min(max(core, 2000 + state_tiles * 25), 2**64 - 1)  # saturates, as the op's uint64
+
+
+def _fused_recurrent_gdn_unit_l1_bytes(kt, vs, s_nbuf, bf16_out, bf16_in, blk_page_bytes):
+    """The L1 bytes of one unit's CBs, as the op's factory allocates them (gdn_decode_cb::unit_l1_bytes): fp32 tiles of
+    4096 B (32x32) and 2048 B (16x32, 32x16), the per-token CBs double-buffered."""
+    kvs = kt * vs
+    return (
+        2 * kt * (2048 + 2048 + 4096)  # qk16, kT16, qcol32
+        + 2 * vs * 2048  # v16
+        + 2 * (4096 + 2048)  # gcol32, bcol16
+        + s_nbuf * kvs * 4096  # S
+        + 3 * 4096  # ones32, zero32, ecol32
+        + 3 * 2048  # craw16, ebc16, ncol16
+        + vs * 2048  # u16
+        + 2 * kvs * 4096  # s2, s3
+        + 2 * vs * 2048  # out16
+        + (vs * 2 * 32 if bf16_out else 0)  # obf16
+        + 2 * kvs * 4096  # state_out
+        + (((2 * kt + vs) * 2 + 2) * 64 if bf16_in else 0)  # raw64
+        + blk_page_bytes
+    )
+
+
 def fused_recurrent_gated_delta_rule_geometry_golden(
-    *, batch_size, num_value_heads, value_dim, grid_size, num_tokens=1, num_slices=None, units_per_core=None
+    *,
+    batch_size,
+    num_value_heads,
+    value_dim,
+    grid_size,
+    num_tokens=1,
+    key_dim=None,
+    num_slices=None,
+    units_per_core=None,
+    l1_size=None,
 ):
     """Python mirror of ttnn.transformer.fused_recurrent_gated_delta_rule_geometry: the geometry the op resolves for a
     call. grid_size is (x, y) or an object with x and y; num_slices and units_per_core are the program config's fields
-    (None: the op's pick). A unit is (b, hv, s): unit u = (b * HV + hv) * NV + s. The N = B * HV * NV units are
-    balanced over the cores 0 .. C - 1 in order, and core c is the core at (c // grid_y, c % grid_y). Returns a dict
-    with the geometry's fields, core_units (the (first unit, unit count) of every core) and units (the (b, hv, s) of
-    every unit)."""
+    (None: the op's pick); l1_size is a core's L1 for buffers, which the pick's slices must fit (None: not checked).
+    A unit is (b, hv, s): unit u = (b * HV + hv) * NV + s. The N = B * HV * NV units are balanced over the cores
+    0 .. C - 1 in order, and core c is the core at (c // grid_y, c % grid_y). Returns a dict with the geometry's
+    fields, core_units (the (first unit, unit count) of every core) and units (the (b, hv, s) of every unit)."""
     grid_x, grid_y = (grid_size.x, grid_size.y) if hasattr(grid_size, "x") else grid_size
+    key_dim = value_dim if key_dim is None else key_dim
     if min(batch_size, num_value_heads, num_tokens, grid_x, grid_y) < 1:
         raise ValueError("the batch, the value heads, the tokens and the grid must be at least 1")
     if value_dim < 32 or value_dim % 32:
         raise ValueError(f"V must be a non-zero multiple of 32, got {value_dim}")
-    vt = value_dim // 32
+    if key_dim < 32 or key_dim % 32:
+        raise ValueError(f"K must be a non-zero multiple of 32, got {key_dim}")
+    kt, vt = key_dim // 32, value_dim // 32
     grid_cores = grid_x * grid_y
     heads = batch_size * num_value_heads
     max32 = 2**32 - 1
@@ -1872,16 +1923,36 @@ def fused_recurrent_gated_delta_rule_geometry_golden(
             raise ValueError(f"num_slices ({num_slices}) must divide V / 32 ({vt})")
     if units_per_core is not None and units_per_core < 1:
         raise ValueError(f"units_per_core must be at least 1, got {units_per_core}")
-    if num_slices is not None:
-        nv = num_slices
-    elif vt % 4 == 0 and heads * 4 <= min(grid_cores, 72):
-        nv = 4  # the op's pick: four slices up to 72 cores, two while they fit the grid, else whole heads
-    elif vt % 2 == 0 and heads * 2 <= grid_cores:
-        nv = 2
-    else:
-        nv = 1
+
+    def cores_of(nv):
+        units = heads * nv
+        return -(-units // units_per_core) if units_per_core is not None else min(units, grid_cores)
+
+    def time_of(nv, tokens):
+        units, cores = heads * nv, cores_of(nv)
+        return _fused_recurrent_gdn_time_ns(heads, kt, vt, tokens, nv, cores, -(-units // cores))
+
+    def fits_l1(nv):
+        # The largest buffers the call can take: a bf16 input and output, and the ring's index page.
+        s_nbuf = 2 if -(-(heads * nv) // cores_of(nv)) > 1 else 1
+        blk_page_bytes = -(-(heads * 4) // 64) * 64
+        return (
+            l1_size is None
+            or _fused_recurrent_gdn_unit_l1_bytes(kt, vt // nv, s_nbuf, True, True, blk_page_bytes) <= l1_size
+        )
+
+    # The op's pick: the lowest estimate at one token among the slice counts that fit the grid and L1; a tie goes to
+    # the smaller NV. When none fits L1, the most slices that fit the grid.
+    nv = 1 if num_slices is None else num_slices
+    if num_slices is None:
+        fit_grid = [c for c in (1, 2, 4) if vt % c == 0 and cores_of(c) <= grid_cores]
+        fit = [c for c in fit_grid if fits_l1(c)]
+        if fit:
+            nv = min(fit, key=lambda c: (time_of(c, 1), c))
+        elif fit_grid:
+            nv = fit_grid[-1]
     n = heads * nv
-    c = -(-n // units_per_core) if units_per_core is not None else min(n, grid_cores)
+    c = cores_of(nv)
     if c > grid_cores:
         raise ValueError(
             f"units_per_core ({units_per_core}) puts {n} units on {c} cores, and the grid has {grid_cores}"
@@ -1893,6 +1964,7 @@ def fused_recurrent_gated_delta_rule_geometry_golden(
         "num_cores": c,
         "num_units": n,
         "grid_y": grid_y,
+        "predicted_time_ns": time_of(nv, num_tokens),
         "core_units": [(core * q + min(core, r), q + (1 if core < r else 0)) for core in range(c)],
         "units": [(u // nv // num_value_heads, u // nv % num_value_heads, u % nv) for u in range(n)],
     }
