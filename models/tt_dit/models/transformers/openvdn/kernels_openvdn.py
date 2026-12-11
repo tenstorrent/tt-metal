@@ -51,6 +51,7 @@ LOW_PRECISION_OPTIONS = (
     "pack_round", "sfpu_deg3", "sfpu_no_newton", "fid_readout",
     "fid_stats", "fid_alpha", "fid_solve", "fid_scan",
     "lofi_readout", "lofi_stats", "lofi_alpha", "lofi_solve", "lofi_scan",
+    "conv_fid2",  # a1's two-phase FPU conv (conv_kv_*)
 )  # fmt: skip
 LOW_PRECISION_DEFAULT = ("pack_round", "sfpu_deg3")
 
