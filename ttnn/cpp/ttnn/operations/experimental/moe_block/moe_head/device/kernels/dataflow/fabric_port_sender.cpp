@@ -6,7 +6,8 @@
 // Runs on: port cores (one per X direction and fabric link), RISCV_1 (NCRISC), NoC 0 (RISCV_0_default)
 // Responsibilities:
 //  - x all-gather: pops CB 0 (fabric_port_stager) and fabric-writes each packet into the neighbour's matmul cores'
-//    x-own L1, incrementing the downstream port's arrival counter; +1 on the neighbour's x_gather_watcher a shard
+//    x-own L1, incrementing the downstream port's arrival counter; +1 on the neighbour's x_gather_watcher a shard's
+//    segment
 //  - from CB 0: reduce-scatter sub-blocks (the downstream chip's zones), latent all-to-all rows (the destination's
 //    LATZ); from L1: router logits partials (the owner chips' router arrival zones), the routing exchange's X packets
 //    (the destination chips' DRAM slots)
@@ -172,8 +173,18 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
         !routing_exchange.done || zone_credits_to_forward || (router_done_gates_zone && zone_free_signals)) {
         size_t fabric_arg = args.fabric_connection_arg;
         auto connection = WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(fabric_arg);
-        // (packets_per_group data headers, the blocking header, then one a latent destination)
+        // (packets_per_group data headers, the blocking header, then one a latent destination; the routing-exchange,
+        // logits and latent "started" headers come from the pool below: moe_head_port_headers::headers_besides_group)
         constexpr uint32_t max_latent_destinations = moe_head_port_headers::kMaxLatentDestinations;  // 3
+        // (the pool overflows into a spin, not an error: the planner's budget must be the pool's)
+        static_assert(
+            MEM_PACKET_HEADER_POOL_SIZE / MaxDMProcessorsPerCoreType / PACKET_HEADER_MAX_SIZE ==
+                moe_head_port_headers::kHeadersPerRisc,
+            "moe_head_port_headers::kHeadersPerRisc must be the packet header pool's per-RISC capacity");
+        static_assert(
+            packets_per_group + moe_head_port_headers::headers_besides_group(0) <=
+                moe_head_port_headers::kHeadersPerRisc,
+            "the port's packet group must leave its other headers");
         volatile tt_l1_ptr PACKET_HEADER_TYPE* packet_headers[packets_per_group + 1 + max_latent_destinations];
         for (uint32_t header = 0; header <= packets_per_group; ++header) {
             packet_headers[header] = PacketHeaderPool::allocate_header();
@@ -243,6 +254,7 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
                 if (*router_iterations_done >= args.logits.router_counts_per_iteration * (logits_started_rounds + 1)) {
                     noc_async_writes_flushed();  // (the logits header's last packet left: re-routed here)
                     tell_started(logits_header, logits_started_targets, logits_fence.fence_address);
+                    logits_stream.forget_route();
                     ++logits_started_rounds;
                 }
             } else if (logits_started_rounds + 1 < router_logits_iterations) {
@@ -323,7 +335,9 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
             }
             routing_exchange.poll(connection, routing_exchange_header, false, ROUTING_EXCHANGE_MY_CHIP);
         };
-        for (uint32_t chunk = 0; chunk < x_gather_num_live_chunks && args.num_entries > 0; ++chunk) {
+        uint32_t packets_popped = 0;         // (as the stager's packets_pushed)
+        uint32_t reduce_scatter_chunks = 0;  // (reduce-scatter chunks sent)
+        for (uint32_t chunk = 0; chunk < x_gather_num_live_chunks; ++chunk) {
             for (uint32_t entry = 0; entry < args.num_entries; ++entry) {
                 const uint32_t packets_per_chunk = args.entries.packets_per_chunk(entry);
                 uint32_t packets_sent = 0;
@@ -339,15 +353,28 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
                         uint32_t step_tile,
                         uint32_t packet_tiles,
                         uint32_t) {
-                        // (chunks: the upstream's chunk 0 reduce-scatter comes before my gather of the last chunk's x
-                        // ends; one chunk: after it - no blocking header between the x packets, it cost K3 640 ~3 us
-                        // of gather)
-                        if (row_chunks > 1 && !router_done_told) {
+                        // (the polls between x packets once a packet group, and still while waiting for x - not before
+                        // every packet: a K3 carve chunk sends 360 packets a port, K3 carve 5k ~35 us of moe_head)
+                        const bool group_start = unflushed_packets == 0;
+                        // (chunks: router done may come while the gather runs - the reduce-scatter of chunk 0 goes
+                        // out after chunk 1's x; one chunk: after it - no blocking header between the x packets, it
+                        // cost K3 640 ~3 us of gather)
+                        if (group_start && row_chunks > 1 && !router_done_told) {
                             invalidate_l1_cache();
                             poll_router_done();
                         }
                         if constexpr (router_logits_first) {
-                            poll_interleaved_sends();  // (GLM-type: the logits ahead of the x gather)
+                            if (group_start) {
+                                poll_interleaved_sends();  // (logits_first: ready logits go before each packet group)
+                            }
+                            while (!cb_pages_available_at_front(0, tiles_per_packet * (unflushed_packets + 1))) {
+                                poll_interleaved_sends();
+                            }
+                        } else if (reduce_scatter_chunks > 0) {
+                            // (a gather after a reduce-scatter: its x may wait on an upstream port whose
+                            // reduce-scatter waits on router done - the go of my chip's router cores, which waits on
+                            // my logits sends: polled while the x is not here, never between packets - the stager
+                            // pushes whole groups, so this waits only when unflushed_packets == 0)
                             while (!cb_pages_available_at_front(0, tiles_per_packet * (unflushed_packets + 1))) {
                                 poll_interleaved_sends();
                             }
@@ -388,19 +415,42 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
                             cb_pop_front(0, tiles_per_packet * packets_per_group);
                             unflushed_packets = 0;
                         }
+                    },
+                    [&](uint32_t segment) {
+                        // a segment of this chunk's shard `entry` sent: the neighbour's watcher (behind its packets on
+                        // this link)
+                        send_increment(
+                            blocking_header,
+                            get_noc_addr(args.watcher_noc_x, args.watcher_noc_y, args.watcher_counter_address));
                     });
-                // this chunk's shard `entry` all sent: the neighbour's watcher (behind its packets on this link)
-                send_increment(
-                    blocking_header,
-                    get_noc_addr(args.watcher_noc_x, args.watcher_noc_y, args.watcher_counter_address));
             }
-        }
-        poll_interleaved_sends();
-        uint32_t packets_popped = 0;  // (as the stager's packets_pushed)
-        for (uint32_t chunk = 0; chunk < x_gather_num_live_chunks; ++chunk) {
-            latent_all_to_all_send(latent, connection, packet_headers, poll_interleaved_sends, packets_popped, chunk);
-            reduce_scatter_send(
-                reduce_scatter, connection, packet_headers, poll_interleaved_sends, packets_popped, chunk);
+            const uint32_t reduce_scatter_target = reduce_scatter_chunks_after_gather(chunk);
+            if (reduce_scatter_chunks < reduce_scatter_target) {
+                poll_interleaved_sends();
+                for (; reduce_scatter_chunks < reduce_scatter_target; ++reduce_scatter_chunks) {
+                    latent_all_to_all_send(
+                        latent,
+                        connection,
+                        packet_headers,
+                        poll_interleaved_sends,
+                        packets_popped,
+                        reduce_scatter_chunks);
+                    reduce_scatter_send(
+                        reduce_scatter,
+                        connection,
+                        packet_headers,
+                        poll_interleaved_sends,
+                        packets_popped,
+                        reduce_scatter_chunks);
+                }
+                if (chunk + 1 < x_gather_num_live_chunks && packets_popped % packets_per_group) {
+                    // (more gather follows: the stager's padding to a whole group)
+                    const uint32_t pad = packets_per_group - packets_popped % packets_per_group;
+                    cb_wait_front(0, pad * tiles_per_packet);
+                    cb_pop_front(0, pad * tiles_per_packet);
+                    packets_popped += pad;
+                }
+            }
         }
         if constexpr (row_block::BLOCKS > 1) {
             if (packets_popped % packets_per_group) {  // (row blocks: the stager padded its last group - the next

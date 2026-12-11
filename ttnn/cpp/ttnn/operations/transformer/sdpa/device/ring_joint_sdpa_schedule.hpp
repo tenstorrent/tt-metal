@@ -37,7 +37,11 @@ inline RotatedQSchedule build_rotated_q_schedule(
     uint32_t rotation_unit_chunks,
     std::span<const RotatedQLockstepGroup> rotated_groups) {
     TT_ASSERT(rotation_unit_chunks == 1 || rotation_unit_chunks == 2);
-    TT_ASSERT(rotated_base_chunks >= rotation_unit_chunks && rotated_base_chunks % rotation_unit_chunks == 0);
+    TT_FATAL(
+        rotated_base_chunks >= rotation_unit_chunks && rotated_base_chunks % rotation_unit_chunks == 0,
+        "rotated_base_chunks ({}) should be at least rotation_unit_chunks ({}) and divisible by it",
+        rotated_base_chunks,
+        rotation_unit_chunks);
     TT_ASSERT(!rotated_groups.empty() && !rotated_groups.front().members.empty());
     const uint32_t num_groups = static_cast<uint32_t>(rotated_groups.size());
     const uint32_t rotated_group_size = static_cast<uint32_t>(rotated_groups.front().members.size());

@@ -10,7 +10,7 @@
 #include <string>
 #include <tt-umd/types/arch.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <tt-metalium/system_mesh.hpp>
+#include <tt-metalium/discovery/system_mesh.hpp>
 
 namespace tt::tt_metal {
 
@@ -28,6 +28,7 @@ struct MetalEnvDescriptor {
 };
 
 class MetalEnvImpl;
+enum class BufferType;
 
 // Hardware properties of the devices in a MetalEnv, e.g. architecture, memory sizes and alignments.
 //
@@ -39,26 +40,40 @@ class MetalEnvImpl;
 // answered by all of them.
 class MetalDeviceProperties {
 public:
+    // Architecture
+
     /// @return Architecture of the devices.
     tt::ARCH arch() const;
 
     /// @return Human-readable name of the architecture of the devices.
     std::string arch_name() const;
 
+    // Node local mem
+
     /// @return Size in bytes of each Tensix core's node local mem.
     uint32_t node_local_mem_size() const;
 
-    /// @return Required address alignment in bytes for DRAM allocations.
-    uint32_t dram_alignment() const;
+    /// @return Maximum usable node local mem size in bytes when the ring-buffer size is 0.
+    uint32_t max_worker_node_local_mem_unreserved_size() const;
 
     /// @return Required address alignment in bytes for node local mem allocations.
     uint32_t node_local_mem_alignment() const;
 
+    // DRAM
+
+    /// @return Required address alignment in bytes for DRAM allocations.
+    uint32_t dram_alignment() const;
+
+    // By buffer type: maps each type to the memory above
+
+    /// @return Required address alignment in bytes for allocations of the given buffer type: the DRAM alignment for
+    /// DRAM and TRACE, the node local mem alignment for L1 and L1_SMALL. Throws for other buffer types.
+    uint32_t alignment(BufferType buffer_type) const;
+
+    // Kernel limits and constants
+
     /// @return Maximum number of dataflow buffers per core.
     uint32_t num_dataflow_buffers() const;
-
-    /// @return Maximum usable node local mem size in bytes when the ring-buffer size is 0.
-    uint32_t max_worker_node_local_mem_unreserved_size() const;
 
     /// @return Representable SFPU epsilon value.
     float sfpu_eps() const;

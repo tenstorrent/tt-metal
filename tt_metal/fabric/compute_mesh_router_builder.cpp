@@ -20,10 +20,10 @@
 #include "impl/kernels/kernel.hpp"
 #include "llrt/rtoptions.hpp"
 #include "llrt/tt_cluster.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
-#include <tt-metalium/host_api.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include "llrt/metal_soc_descriptor.hpp"
-#include "tt_metal.hpp"
+#include "tt-metalium/execution/slow_dispatch.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/fmt.hpp>
@@ -380,7 +380,7 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
         // Non-express meshes keep the heuristic untouched.
         // This router's producer-slot mapping, shared by every VC's derivation.
         const builder::RouterProducerSlots producer_slots(
-            builder::routing_direction_to_eth_direction(location.direction), vc_shape.sender_counts);
+            builder::routing_direction_to_eth_direction(location.direction), vc_shape.producer_sender_counts());
         // The policy is a per-router fact: express enablement is mesh-wide, so it is selected once,
         // not per VC. Its facts arrive bound from the chip scope (the queries were bound in the
         // FabricBuilder constructor; the capabilities were classified at discovery).
@@ -394,17 +394,24 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
         const InjectionPolicy& injection_policy = express_enabled
                                                       ? static_cast<const InjectionPolicy&>(express_policy)
                                                       : static_cast<const InjectionPolicy&>(non_express_policy);
+        const auto worker_channel_injects = [&](uint32_t vc) {
+            return builder_config::bubble_flow_control_enabled_on_vc(vc, topology) && injection_policy.participates(vc) &&
+                   injection_policy.worker_is_injection(vc);
+        };
 
         for (uint32_t vc = 0; vc < num_vcs; ++vc) {
             uint32_t num_channels_in_vc = vc_shape.sender_counts[vc];
             // A policy answers whether a slot acquires a protected ring; whether that acquisition is
-            // guarded is the separate question of which VCs realize bubble flow control. The express
-            // derivation classifies a VC1 intermesh landing's first protected egress as an acquisition,
-            // which is the correct classification, but VC1 runs unguarded today -- so emitting the flag
-            // there would demand a bubble the rest of the stack does not provide.
-            auto vc_injection_flags = builder_config::bubble_flow_control_enabled_on_vc(vc)
+            // guarded is the separate question of which VCs realize bubble flow control.
+            auto vc_injection_flags = builder_config::bubble_flow_control_enabled_on_vc(vc, topology)
                                           ? compute_sender_channel_injection_flags(producer_slots, vc, injection_policy)
-                                          : std::vector<bool>(num_channels_in_vc, false);
+                                          : std::vector<bool>(producer_slots.sender_count(vc), false);
+            if (vc == 0 && vc_shape.host_rdma_channel.has_value()) {
+                TT_FATAL(
+                    vc_injection_flags.size() == *vc_shape.host_rdma_channel,
+                    "The host_rdma channel must follow every other VC0 sender channel");
+                vc_injection_flags.push_back(worker_channel_injects(vc));
+            }
             // Flatten into router-level vector
             for (uint32_t ch_idx = 0; ch_idx < num_channels_in_vc; ++ch_idx) {
                 router_injection_flags.push_back(vc_injection_flags.at(ch_idx));
@@ -586,9 +593,12 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
         edm_builder->set_firmware_context_switch_type(FabricEriscDatamoverContextSwitchType::WAIT_FOR_IDLE);
         // An idle TX queue returns the acknowledgements for its paired RX queue only in a keepalive. At the
         // firmware's period (8000 cycles) that caps one-way traffic; 1000 lifts the cap and costs the link nothing
-        // measurable.
+        // measurable. ttsim doesn't model the keepalive register (ETH_TXQ_LOCAL_SEQ_UPDATE_TIMEOUT) and stops on
+        // the router's first access to it, so the simulator keeps the firmware's period.
         constexpr uint32_t k_BlackholeEthTxqSeqUpdateTimeout = 1000;
-        edm_builder->set_eth_txq_seq_update_timeout(k_BlackholeEthTxqSeqUpdateTimeout);
+        if (fabric_context.get_rtoptions().get_target_device() != tt::TargetDevice::Simulator) {
+            edm_builder->set_eth_txq_seq_update_timeout(k_BlackholeEthTxqSeqUpdateTimeout);
+        }
     }
 
     // Create tensix builder if needed
@@ -747,6 +757,25 @@ void ComputeMeshRouterBuilder::connect_to_downstream_channel(
         channel);
 }
 
+void ComputeMeshRouterBuilder::connect_inter_domain_relay(
+    ComputeMeshRouterBuilder& target, uint32_t channel, bool split) {
+    auto* target_builder = dynamic_cast<FabricEriscDatamoverBuilder*>(target.get_builder_for_vc_channel(0, channel));
+    TT_FATAL(target_builder != nullptr, "inter-domain relay into a router that is not an ERISC router");
+    erisc_builder_->setup_inter_domain_relay(*target_builder, target.vc_shape_.flat_sender_id(0, channel), channel);
+    erisc_builder_->inter_domain_relay_->split = split;
+}
+
+void ComputeMeshRouterBuilder::connect_inter_domain_scatter(ComputeMeshRouterBuilder& downstream, uint32_t channel) {
+    // the scatter bank is listed as VC0's downstream connections (a perimeter router has no VC0 receiver)
+    erisc_builder_->setup_downstream_vc_connection(
+        downstream.get_builder_for_vc_channel(2, channel), 0, 2, downstream.vc_shape_.flat_sender_id(2, channel), channel);
+    erisc_builder_->inter_domain_scatter_ = true;
+}
+
+void ComputeMeshRouterBuilder::connect_inter_domain_receive_relay(ComputeMeshRouterBuilder& owner) {
+    erisc_builder_->setup_inter_domain_receive_relay(*owner.erisc_builder_);
+}
+
 void ComputeMeshRouterBuilder::establish_connections_to_router(ComputeMeshRouterBuilder& downstream_router) {
     // Establish VC connections between this router and the specified downstream router
     // This function does NOT iterate through targets - it connects to the single downstream_router passed in.
@@ -761,7 +790,7 @@ void ComputeMeshRouterBuilder::establish_connections_to_router(ComputeMeshRouter
     // this router (as producer) feeds is read off the same mapping the injection-flag derivation
     // names producers from, so placement and naming cannot drift apart.
     const builder::RouterProducerSlots downstream_slots(
-        downstream_router.get_eth_direction(), downstream_router.vc_shape_.sender_counts);
+        downstream_router.get_eth_direction(), downstream_router.vc_shape_.producer_sender_counts());
 
     for (uint32_t vc = 0; vc < num_vcs; ++vc) {
         const auto& targets = turns_by_vc_[vc];
@@ -900,8 +929,8 @@ void ComputeMeshRouterBuilder::apply_link_settings(
     uint32_t num_links,
     Topology topology,
     bool is_galaxy) {
-    erisc_builder_->config.edm_noc_vc = noc_vc;
-    peer.erisc_builder_->config.edm_noc_vc = noc_vc;
+    erisc_builder_->config.set_edm_noc_vcs(noc_vc);
+    peer.erisc_builder_->config.set_edm_noc_vcs(noc_vc);
     core_placement::CorePlacementContext cctx{
         .topology = topology,
         .is_galaxy = is_galaxy,
@@ -984,8 +1013,8 @@ void ComputeMeshRouterBuilder::create_kernel(tt::tt_metal::Program& program, con
     const auto num_enabled_risc_cores = get_configured_risc_count();
 
     for (uint32_t risc_id = 0; risc_id < num_enabled_risc_cores; risc_id++) {
-        // Get compile-time args (positional + named) and append cluster-wide coordination info
-        auto [ct_args, named_ct_args] = erisc_builder_->get_compile_time_args(risc_id);
+        // Get the named compile-time args and append cluster-wide coordination info
+        auto named_ct_args = erisc_builder_->get_compile_time_args(risc_id);
 
         const auto is_master_risc_core = (eth_chan == ctx.master_router_chan) && (risc_id == 0);
         named_ct_args["IS_LOCAL_HANDSHAKE_MASTER"] = is_master_risc_core;
@@ -1011,7 +1040,7 @@ void ComputeMeshRouterBuilder::create_kernel(tt::tt_metal::Program& program, con
             tt::tt_metal::EthernetConfig{
                 .noc = erisc_builder_->config.risc_configs[risc_id].get_configured_noc(),
                 .processor = proc,
-                .compile_args = ct_args,
+                .compile_args = {},
                 .defines = defines,
                 .named_compile_args = named_ct_args,
                 .opt_level = opt_level});

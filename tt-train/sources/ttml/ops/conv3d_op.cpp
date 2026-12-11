@@ -12,8 +12,9 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <ttnn/operations/core/to_layout/to_layout_op.hpp>
 #include <ttnn/operations/data_movement/concat/concat.hpp>
 #include <ttnn/operations/data_movement/pad/pad.hpp>
@@ -51,6 +52,7 @@ struct Conv3dGeometry {
     Conv3dDims stride{};
     Conv3dDims padding{};
     Conv3dDims dilation{};
+    uint32_t c_in_block;  // blocking of C_in for the device the tensors live on, set when the geometry is built
 
     [[nodiscard]] uint32_t kernel_volume() const {
         return kernel[0] * kernel[1] * kernel[2];
@@ -61,11 +63,8 @@ struct Conv3dGeometry {
     [[nodiscard]] uint32_t effective_kernel(size_t i) const {
         return dilation[i] * (kernel[i] - 1U) + 1U;
     }
-    [[nodiscard]] uint32_t c_in_block() const {
-        return ttnn::operations::experimental::conv3d::default_c_in_block(kernel_volume());
-    }
     [[nodiscard]] uint32_t padded_activation(uint32_t channels) const {
-        return tt::round_up(channels, c_in_block());
+        return tt::round_up(channels, c_in_block);
     }
     [[nodiscard]] static uint32_t padded_output(uint32_t channels) {
         return tt::round_up(channels, kCOutBlock);
@@ -131,10 +130,8 @@ struct PreparedWeight {
 
 // ttnn's preparation pads C_in itself and stays on device for a device tensor; C_out must already be the launch
 // count.
-PreparedWeight prepare_weight(const ttnn::Tensor& raw_layout_weight) {
+PreparedWeight prepare_weight(const ttnn::Tensor& raw_layout_weight, uint32_t c_in_block) {
     const auto& shape = raw_layout_weight.logical_shape();
-    const uint32_t c_in_block =
-        ttnn::operations::experimental::conv3d::default_c_in_block(shape[2] * shape[3] * shape[4]);
     auto prepared = ttnn::operations::experimental::conv3d::prepare_conv3d_weights(
         raw_layout_weight, /*groups=*/1U, c_in_block, /*alignment=*/c_in_block, raw_layout_weight.device());
     // The kernel accepts only the rank-2 prepared form from device.
@@ -174,12 +171,13 @@ ttnn::Tensor concat_or_single(std::vector<ttnn::Tensor>& parts, int dim) {
     return parts.size() == 1U ? parts.front() : ttnn::concat(parts, dim);
 }
 
-PreparedWeight prepare_forward_weight(const ttnn::Tensor& raw_weight, uint32_t c_out_padded) {
-    return prepare_weight(pad_output_channels(to_row_major(raw_weight), c_out_padded));
+PreparedWeight prepare_forward_weight(const ttnn::Tensor& raw_weight, uint32_t c_out_padded, uint32_t c_in_block) {
+    return prepare_weight(pad_output_channels(to_row_major(raw_weight), c_out_padded), c_in_block);
 }
 
 // Weight of the transposed convolution for dX: channel roles swap and the kernel is flipped on every spatial axis.
-PreparedWeight prepare_transposed_weight(const ttnn::Tensor& raw_weight, uint32_t c_in_padded, uint32_t c_out_padded) {
+PreparedWeight prepare_transposed_weight(
+    const ttnn::Tensor& raw_weight, uint32_t c_in_padded, uint32_t c_out_padded, uint32_t c_in_block) {
     const auto& shape = raw_weight.logical_shape();
     const uint32_t C_out = shape[0];
     const uint32_t C_in = shape[1];
@@ -208,7 +206,7 @@ PreparedWeight prepare_transposed_weight(const ttnn::Tensor& raw_weight, uint32_
     weight = pad_after(weight, /*dim=*/1, c_out_padded - C_out);
     weight = ttnn::reshape(weight, ttnn::Shape({kD, kH, kW, c_out_padded, C_in}));
     weight = ttnn::permute(weight, ttsl::SmallVector<int64_t>{4, 3, 0, 1, 2});
-    return prepare_weight(pad_output_channels(weight, c_in_padded));
+    return prepare_weight(pad_output_channels(weight, c_in_padded), c_in_block);
 }
 
 // Rank-4 view so the pad kernel addresses the padded axis directly.
@@ -470,6 +468,10 @@ Conv3dGeometry validate_and_build_geometry(
     geometry.stride = stride;
     geometry.padding = padding;
     geometry.dilation = dilation;
+    const uint32_t l1_alignment =
+        tt::tt_metal::experimental::get_device_properties(*input_value.device()).node_local_mem_alignment();
+    geometry.c_in_block =
+        ttnn::operations::experimental::conv3d::default_c_in_block(geometry.kernel_volume(), l1_alignment);
 
     if (weight_shape[1] != geometry.C_in) {
         throw std::invalid_argument(
@@ -519,7 +521,7 @@ Conv3dGeometry validate_and_build_geometry(
     // One core per C_in block of the kernel's activation; in dX that activation is dY, hence the C_out check.
     const auto grid = input_value.device()->compute_with_storage_grid_size();
     const uint32_t cores = static_cast<uint32_t>(grid.x * grid.y);
-    const uint32_t c_in_block = geometry.c_in_block();
+    const uint32_t c_in_block = geometry.c_in_block;
     if (geometry.padded_activation(geometry.C_in) / c_in_block > cores) {
         throw std::invalid_argument(fmt::format(
             "conv3d: {} input channels need {} channel blocks of {} but the device has {} cores",
@@ -563,7 +565,7 @@ autograd::TensorPtr conv3d(
 
     auto output = run_ttnn_conv3d(
         input_row_major,
-        prepare_forward_weight(weight->get_value(), c_out_padded),
+        prepare_forward_weight(weight->get_value(), c_out_padded, geometry.c_in_block),
         bias_tile,
         c_out_padded,
         geometry.kernel,
@@ -584,7 +586,10 @@ autograd::TensorPtr conv3d(
             // Built from the weight's current value on every call, like every other op's closure reads its
             // parameters at backward time, so a retained graph never computes dX from a stale weight.
             const auto transposed = prepare_transposed_weight(
-                weight_value, geometry.padded_output(geometry.C_in), geometry.padded_activation(geometry.C_out));
+                weight_value,
+                geometry.padded_output(geometry.C_in),
+                geometry.padded_activation(geometry.C_out),
+                geometry.c_in_block);
             input->add_grad(to_layout_of(conv3d_input_grad(grad_output_row_major, transposed, geometry), input_value));
         }
 

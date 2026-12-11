@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Metal 2.0 fork of reduce.cpp. Identical compute; CB indices → dfb:: bindings (in / scaler / out, no
-// self-loop), CTAs → named args. The legacy reduce.cpp is retained for not-yet-ported reduce factories.
+// self-loop), CTAs → named args.
 
 #include <cstdint>
 #include "api/compute/cb_api.h"

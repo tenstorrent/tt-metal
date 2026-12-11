@@ -64,7 +64,22 @@ inline void _llk_unpack_unary_operand_variable_tile_size_mop_config_(
     if constexpr (EN_32BIT_DEST)
     {
         const std::uint32_t clr_unused_unpacr_engine = nop_insn_for_unused_unpacker_engine<UNP_SEL>();
-        temp.set_start_op(clr_unused_unpacr_engine);
+        if constexpr (UNP_SEL == p_unpacr::UNP_A)
+        {
+            const std::uint32_t retag_srcb = retag_insn_for_cleared_srcb(buf_desc_id);
+            // The end ops are taken, so the retag and the clear go in through the replay buffer as the start op.
+            load_replay_buf<0, 2>(
+                [retag_srcb, clr_unused_unpacr_engine]
+                {
+                    TT_INSN(retag_srcb);
+                    TT_INSN(clr_unused_unpacr_engine);
+                });
+            temp.set_start_op(TT_OP_REPLAY(0 /*start_idx*/, 2 /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
+        }
+        else
+        {
+            temp.set_start_op(clr_unused_unpacr_engine);
+        }
     }
 
     temp.program_bank0_sw_cntl(instrn_buffer);
@@ -106,7 +121,14 @@ inline void _llk_unpack_unary_operand_mop_config_(const std::uint32_t buf_desc_i
     if constexpr (EN_32BIT_DEST)
     {
         const std::uint32_t clr_unused_unpacr_engine = nop_insn_for_unused_unpacker_engine<UNP_SEL>();
-        temp.set_end_op(clr_unused_unpacr_engine);
+        if constexpr (UNP_SEL == p_unpacr::UNP_A)
+        {
+            temp.set_end_ops(retag_insn_for_cleared_srcb(buf_desc_id), clr_unused_unpacr_engine);
+        }
+        else
+        {
+            temp.set_end_op(clr_unused_unpacr_engine);
+        }
     }
 
     temp.program_bank0_sw_cntl(instrn_buffer);
@@ -191,7 +213,14 @@ inline void _llk_unpack_unary_operand_transpose_mop_config_(const std::uint32_t 
     if constexpr (EN_32BIT_DEST)
     {
         const std::uint32_t clr_unused_unpacr_engine = nop_insn_for_unused_unpacker_engine<UNP_SEL>();
-        temp.set_end_op(clr_unused_unpacr_engine);
+        if constexpr (UNP_SEL == p_unpacr::UNP_A)
+        {
+            temp.set_end_ops(retag_insn_for_cleared_srcb(buf_desc_id), clr_unused_unpacr_engine);
+        }
+        else
+        {
+            temp.set_end_op(clr_unused_unpacr_engine);
+        }
     }
 
     temp.program_bank0_sw_cntl(instrn_buffer);
@@ -283,6 +312,9 @@ inline void _llk_unpack_unary_operand_reuse_dest_mop_config_(const std::uint32_t
 template <std::uint32_t UNP_SEL, bool TRANSPOSE_EN, bool EN_32BIT_DEST, EltwiseBinaryReuseDestType reuse_dest = EltwiseBinaryReuseDestType::NONE>
 inline void _llk_unpack_unary_operand_init_(const std::uint32_t buf_desc_id, const TensorShape& tensor_shape, const std::uint32_t num_tiles)
 {
+    // The tiny tile strided reduce init leaves these set, clear them so this unpack writes every row.
+    cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_NO_WRITE_RMW, 0);
+    cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK1_RMW, 0);
     static_assert(
         (UNP_SEL == p_unpacr::UNP_A) || (UNP_SEL == p_unpacr::UNP_B),
         "UNP_SEL can only be set to p_unpacr::UNP_A/UNP_B; for unpack to DEST please use _llk_unpack_unary_operand_to_dest_init_");

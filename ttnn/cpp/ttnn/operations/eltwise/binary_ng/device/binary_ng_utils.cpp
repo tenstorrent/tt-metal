@@ -4,7 +4,7 @@
 
 #include "binary_ng_utils.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
-#include <tt-metalium/hal.hpp>
+#include <tt-metalium/discovery/hal.hpp>
 #include <tt_stl/assert.hpp>
 
 #include <fmt/core.h>
@@ -70,6 +70,7 @@ BinaryNgKernelConfig::BinaryNgKernelConfig(SubtileBroadcastType subtile_broadcas
             compute_kernel = KernelName::ComputeBcast;
             bcast_input = 1;
             break;
+        default: TT_THROW("Unsupported subtile broadcast type");
     }
 }
 
@@ -430,6 +431,13 @@ OpConfig::OpConfig(
                 TT_THROW("Unsupported binary op for FPU {}", binary_op_type);
             }
             break;
+        case BinaryOpType::SILU_GLU:
+            if (is_sfpu_op()) {
+                binary_op = SfpuBinaryOp::SILU_GLU;
+            } else {
+                TT_THROW("Unsupported binary op for FPU {}", binary_op_type);
+            }
+            break;
         default: TT_THROW("Unsupported binary op {}", binary_op_type);
     }
 }
@@ -611,6 +619,7 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
         case ISCLOSE: return {"isclose_binary_tile_init();", "isclose_binary_tile<(bool)ISCLOSE_EQUAL_NAN>"};
         case SITU_GLU: return {"situ_glu_tile_init();", "situ_glu_tile"};
         case GEGLU_TANH: return {"geglu_tanh_tile_init();", "geglu_tanh_tile"};
+        case SILU_GLU: return {"silu_glu_tile_init();", "silu_glu_tile"};
         default: TT_THROW("Unsupported sfpu binary op {}", sfpu_binary_op);
     }
 }
@@ -632,6 +641,7 @@ std::map<std::string, std::string> OpConfig::as_defines(DataType dtype) const {
     // kernels compile it only for the op that calls it.
     switch (std::get<SfpuBinaryOp>(binary_op)) {
         case SfpuBinaryOp::GEGLU_TANH: defines["SFPU_OP_GEGLU_TANH_INCLUDE"] = "1"; break;
+        case SfpuBinaryOp::SILU_GLU: defines["SFPU_OP_SILU_GLU_INCLUDE"] = "1"; break;
         default: break;
     }
     return defines;
@@ -641,18 +651,28 @@ void add_activation_defines(
     std::map<std::string, std::string>& defines,
     ttsl::Span<const unary::EltwiseUnaryWithParam> activations,
     std::string_view operand,
-    std::optional<DataType> dtype) {
+    std::optional<DataType> dtype,
+    unary::utils::RuntimeScalars* runtime_scalars) {
+    // As in unary::utils::get_block_defines, the ops after a TYPECAST are generated for its target dtype.
+    std::optional<DataType> op_dtype = dtype;
     defines[fmt::format("PROCESS_{}_ACTIVATIONS(i)", operand)] = std::accumulate(
         activations.begin(),
         activations.end(),
         std::string{},
         [&](std::string&& process, const unary::EltwiseUnaryWithParam& a) {
             const auto& [op_init, op_func] = std::visit(
-                [&](auto params) { return unary::utils::get_op_init_and_func(a.type(), params, "i", dtype); },
+                [&](auto params) {
+                    return unary::utils::get_op_init_and_func(a.type(), params, "i", op_dtype, runtime_scalars);
+                },
                 a.get_params());
             process += op_init;
             process += op_func;
             unary::utils::update_macro_defines(a.type(), defines);
+            if (a.type() == unary::UnaryOpType::TYPECAST) {
+                if (const auto target_dtype = unary::utils::typecast_target_dtype(a)) {
+                    op_dtype = target_dtype;
+                }
+            }
             return std::move(process);
         });
     // The activations run in the SFPU kernels the unary op uses; give them the same input-dtype define so the
@@ -974,6 +994,7 @@ bool is_native_L1_sharding(
             case SubtileBroadcastType::ROW_A_COL_B:
             case SubtileBroadcastType::ROW_B_COL_A:
             case SubtileBroadcastType::NONE: break;
+            default: TT_THROW("Unsupported subtile broadcast type");
         }
     }
 

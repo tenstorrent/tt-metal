@@ -14,7 +14,7 @@ pytestmark = [skip_for_wormhole, skip_for_quasar]
 
 def _recorded_key(case):
     """Kernel config the perf CSV records. The input mode is stimulus only."""
-    k, chunks, tail, rows, _mode, fp32, seg, ascending = case
+    k, chunks, tail, rows, _mode, fp32, seg, ascending, _first_chunk = case
     return (k, chunks, tail, rows, fp32, seg, ascending)
 
 
@@ -23,6 +23,7 @@ PERF_CASES = []
 PERF_CASE_IDS = []
 for _case, _case_id in zip(topk_split.CASES, topk_split.CASE_IDS):
     _key = _recorded_key(_case)
+    # A first_chunk offset only changes the stamps, not the timing: each shape is measured once.
     if _key in _seen:
         continue
     _seen.add(_key)

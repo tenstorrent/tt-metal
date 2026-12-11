@@ -76,8 +76,6 @@ sfpi_inline sfpi::vFloat _sfpu_sigmoid_(sfpi::vFloat x) {
 namespace ckernel {
 namespace sfpu {
 
-// Whether BF16 DEST runs the generated sigmoid kernel as one call over the whole tile.
-inline constexpr bool sigmoid_bf16_whole_tile = true;
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_sigmoid() {
     if constexpr (!is_fp32_dest_acc_en && !APPROXIMATION_MODE && ITERATIONS == 32) {

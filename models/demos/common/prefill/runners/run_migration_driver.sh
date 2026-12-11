@@ -42,6 +42,7 @@ exec "$LAUNCHER" \
   --tag-output \
   --allow-run-as-root \
   --mca btl self,tcp \
+  --mca mpi_ft_enable 1 \
   --mca btl_tcp_if_include "$TCP_IFACE" \
   "${FWD[@]}" \
-  python3 -m "$MODULE" --manifest "$MANIFEST" "$@"
+  "$TT_METAL_HOME/build/tools/scaleout/tt-run-rank" -- python3 -m "$MODULE" --manifest "$MANIFEST" "$@"

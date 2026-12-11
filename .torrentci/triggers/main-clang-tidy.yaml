@@ -1,0 +1,27 @@
+---
+# Keeps main's ctcache partition warm for clang-tidy. Nothing else writes it:
+# queue entries and pull requests write their own partitions and read main's
+# as the fallback. Readers of main's partition:
+# - every PR Gate clang-tidy run (pull requests never read the queue pool);
+# - merge-queue entries after a cold pool (epoch bump or image-digest change).
+# A change of the ci-build image digest cold-starts main once; the next firing
+# after it rewarms. Cron-only triggers run on the default branch (main).
+# Cron, not a push trigger: a stale partition costs a PR's changed TUs, and a
+# firing every two hours is enough for that while a busy day would otherwise
+# run clang-tidy once per merge burst.
+# Delete this file to turn the warm off.
+triggers:
+  - id: clang-tidy-main-warm
+    kind: automatic
+    # Every two hours, UTC.
+    cron: '0 */2 * * *'
+    # Low tier (224-254): yields to merge-queue (64) and pull-request (100)
+    # runs and to other repositories' Normal-tier work.
+    priority: 240
+    # Firings that back up under contention collapse to the newest tip.
+    concurrency:
+      supersede: queued
+    targets:
+      jobs:
+        - clang-tidy
+      dashboards: []
