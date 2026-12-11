@@ -1482,6 +1482,17 @@ std::map<std::string, std::string> get_unary_chain_defines(
     const std::vector<EltwiseUnaryWithParam>& op_chain, DataType input_dtype, std::vector<uint32_t>& scalars) {
     RuntimeScalars runtime_scalars{.arg_format = "get_arg(args::sfpu_scalar{})"};
     auto defines = get_block_defines(op_chain, "0", "0", input_dtype, &runtime_scalars);
+    // A chain that starts with one of these ops has no SFPU math: the kernel copies tiles through (llk_copy_kernel.h).
+    if (!op_chain.empty()) {
+        switch (op_chain[0].type()) {
+            case UnaryOpType::IDENTITY:
+            case UnaryOpType::BITCAST:
+            case UnaryOpType::LGAMMA:
+            case UnaryOpType::HARDSWISH:
+            case UnaryOpType::LOGSIGMOID: defines["LLK_COPY_KERNEL_HINT"] = "1"; break;
+            default: break;
+        }
+    }
     scalars = std::move(runtime_scalars.values);
     return defines;
 }

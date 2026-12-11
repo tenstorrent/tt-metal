@@ -44,3 +44,28 @@ constexpr bool llk_32cb_hifi4_fp32(const T (&formats)[n], const MathFidelity fid
 }
 
 }  // namespace ckernel
+
+namespace ckernel {
+
+/**
+ * @brief Whether a format array entry is Int32 or UInt32.
+ */
+template <typename T>
+constexpr bool llk_int32_format(const T format) {
+    return llk_format_is(format, DataFormat::Int32) || llk_format_is(format, DataFormat::UInt32);
+}
+
+/**
+ * @brief Whether any CB of the kernel holds Int32 or UInt32 data.
+ */
+template <std::size_t n, typename T>
+constexpr bool llk_int32_cbs(const T (&formats)[n]) {
+    for (std::size_t i = 0; i < n; i++) {
+        if (llk_int32_format(formats[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace ckernel
