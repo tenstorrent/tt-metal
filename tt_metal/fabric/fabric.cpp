@@ -13,7 +13,7 @@
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph_descriptor.hpp>
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
@@ -915,11 +915,13 @@ std::vector<uint32_t> compute_fabric_connection_rt_args_impl(
         // a 16 B SenderChannelProducerCursor into the buffer-index address.
         constexpr uint32_t k_sem_address_alignment = 16;
         const auto& hal = fabric_context.get_hal();
-        const uint32_t l1_unreserved_base = hal.get_dev_addr(
-            tt::tt_metal::HalProgrammableCoreType::TENSIX, tt::tt_metal::HalL1MemAddrType::DEFAULT_UNRESERVED);
-        const uint32_t l1_end = l1_unreserved_base + hal.get_dev_size(
-                                                         tt::tt_metal::HalProgrammableCoreType::TENSIX,
-                                                         tt::tt_metal::HalL1MemAddrType::DEFAULT_UNRESERVED);
+        // A larger worker_l1_size puts the L1 allocator base below DEFAULT_UNRESERVED, but Device::initialize keeps
+        // it at or above the kernel config base, so that is the floor.
+        const uint32_t kernel_config_base = hal.get_dev_addr(
+            tt::tt_metal::HalProgrammableCoreType::TENSIX, tt::tt_metal::HalL1MemAddrType::KERNEL_CONFIG);
+        const uint32_t l1_end =
+            hal.get_dev_addr(tt::tt_metal::HalProgrammableCoreType::TENSIX, tt::tt_metal::HalL1MemAddrType::BASE) +
+            hal.get_dev_size(tt::tt_metal::HalProgrammableCoreType::TENSIX, tt::tt_metal::HalL1MemAddrType::BASE);
         for (const auto& [values, name] : sem_arg_arrays) {
             for (size_t i = 0; i < values.size(); i++) {
                 TT_FATAL(
@@ -930,13 +932,13 @@ std::vector<uint32_t> compute_fabric_connection_rt_args_impl(
                     values[i],
                     k_sem_address_alignment);
                 TT_FATAL(
-                    values[i] >= l1_unreserved_base,
-                    "{}[{}] ({:#x}) is below the unreserved L1 base ({:#x}); it looks like a program "
-                    "semaphore id, but sem_args_are_l1_addresses says these are addresses",
+                    values[i] >= kernel_config_base,
+                    "{}[{}] ({:#x}) is below the kernel config base ({:#x}); sem_args_are_l1_addresses says these are "
+                    "L1 addresses, not program semaphore ids",
                     name,
                     i,
                     values[i],
-                    l1_unreserved_base);
+                    kernel_config_base);
                 TT_FATAL(
                     values[i] <= l1_end - k_sem_address_alignment,
                     "{}[{}] ({:#x}) must leave its {} B landing zone below the Tensix L1 end ({:#x})",

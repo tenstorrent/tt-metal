@@ -77,6 +77,8 @@ Tensor group_norm(
     std::optional<Tensor> beta,
     std::optional<Tensor> input_mask,
     std::optional<Tensor> negative_mask,
-    bool synthesize_negative_mask = false);
+    bool synthesize_negative_mask = false,
+    std::optional<Tensor> mean = std::nullopt,
+    std::optional<Tensor> rstd = std::nullopt);
 
 }  // namespace ttnn::prim

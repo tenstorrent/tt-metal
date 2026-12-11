@@ -8,7 +8,7 @@
 #include <algorithm>
 #include <iterator>
 #include <tt-metalium/mesh/allocator.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>  // preferred_noc_for_dram_read
 #include "ttnn/kernel_lib/mcast/host/mcast.hpp"
 #include <tt-metalium/memory/buffer/buffer.hpp>
@@ -237,8 +237,9 @@ tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
 }
 
 // The KV staging layout's alignments (kv_stage::Alignment), also passed to the reader and writer.
-::sparse_sdpa::kv_stage::Alignment stage_alignment() {
-    return {tt::tt_metal::hal::get_l1_alignment(), tt::tt_metal::hal::get_dram_alignment()};
+::sparse_sdpa::kv_stage::Alignment stage_alignment(const tt::tt_metal::distributed::MeshDevice& device) {
+    const auto props = tt::tt_metal::experimental::get_device_properties(device);
+    return {props.node_local_mem_alignment(), props.dram_alignment()};
 }
 
 // CB bytes of a program, each CB rounded up as ProgramImpl::allocate_circular_buffers places it (at the DRAM
@@ -334,8 +335,9 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
         ks::supported(bc, chunk_local, banks) && (kv_rows >> shift) > 0;
     const uint32_t slot_bytes = op_dims(attrs, t).packed_page_bytes;
     const uint32_t run = ks::run_rows(bc, chunk_local, banks);
+    const auto stage_align = stage_alignment(*t.q.device());
     const auto blocks_for = [&](uint32_t stage_pages) {
-        return ks::cap_blocks(stage_pages, slot_bytes, num_cores, run, stage_alignment(), shift);
+        return ks::cap_blocks(stage_pages, slot_bytes, num_cores, run, stage_align, shift);
     };
     // Staging pages beside a K FIFO whose plan has this L1 footprint (0: no staging).
     const auto stage_pages_for = [&](uint64_t used) {
@@ -423,13 +425,14 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         }
     }
     // KV staging (kv_stage): staged rows sit in slots of the kv page stride (DRAM-aligned, like the source).
+    const auto stage_align = stage_alignment(*device);
     const std::vector<uint32_t> stage_ct = {
         stage_pages,
         num_cores,
         cb_stage,
         static_cast<uint32_t>(device->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM)),
-        stage_alignment().l1,
-        stage_alignment().dram,
+        stage_align.l1,
+        stage_align.dram,
         plan.block_shift};
 
     // ---- compile-time args ----

@@ -41,7 +41,7 @@ constexpr std::array<size_t, 3> DOWNSTREAM_EDM_COUNT_BY_VC = {
 // downstream entry (the host's compact order), holding the fabric position of the sender channel there that takes
 // traffic arriving from this router's direction (DOWNSTREAM_VC<n>_SENDER_POSITIONS). The host owns the placement: it
 // reads the channel off the downstream router's own producer-slot mapping, so the router does not derive it.
-constexpr uint32_t downstream_sender_position_bits = 4;
+using tt::tt_fabric::downstream_sender_position_bits;
 constexpr std::array<uint32_t, 3> DOWNSTREAM_SENDER_POSITIONS_BY_VC = {
     NAMED_CT_ARG("DOWNSTREAM_VC0_SENDER_POSITIONS"),
     NAMED_CT_ARG("DOWNSTREAM_VC1_SENDER_POSITIONS"),

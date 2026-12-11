@@ -193,6 +193,7 @@ class TT_CCL:
         self.sparse_mla_overlap_semaphores: dict[str, tuple] = {}
 
         self.sparse_kv_dispatch_planner = None  # SparseKvDispatchPlanner, created on first use
+        self.layer_shared = {}  # objects a model variant's layers share on this mesh; see get_layer_shared
 
         # The routed expert / combine_fabric2d overlap's fwd_arrived, final_arrived and expert_go, then its channel
         # counters, shared by every MoE layer; one set per combine axis. Created on first use; see
@@ -202,7 +203,7 @@ class TT_CCL:
         self.combine_forwarding_buffers = {}
         # dispatch_fabric2d's forwarding and staging buffers, one pair per shape; see get_dispatch_fabric2d_buffers.
         self.dispatch_fabric2d_buffers = {}
-        # ready/data_valid pair for MLA's TP high_bw_all_gather calls; see get_mla_high_bw_gather_semaphores.
+        # ready/data_valid pair for the model's serial high_bw_all_gather calls; see get_mla_high_bw_gather_semaphores.
         self.mla_high_bw_gather_semaphores = None
         # ttnn.experimental.all_to_all_matmul's resources (its global semaphores), one per call signature; see
         # get_all_to_all_matmul_resources.
@@ -565,6 +566,13 @@ class TT_CCL:
             )
         return self.mla_chunked_kv_buffers[key]
 
+    def get_layer_shared(self, key, build):
+        """The object ``build()`` made for ``key`` on this mesh, built on first use: state a model variant's layers
+        share (they run serially). ``key`` names the owner and every input ``build`` depends on."""
+        if key not in self.layer_shared:
+            self.layer_shared[key] = build()
+        return self.layer_shared[key]
+
     def get_sparse_kv_dispatch_planner(self, links: int):
         """The sparse KVPE dispatch planner; layers run serially and share it."""
         if self.sparse_kv_dispatch_planner is None:
@@ -602,7 +610,7 @@ class TT_CCL:
         return self.mla_sparse_kv_gather_buffers[key]
 
     def get_mla_high_bw_all_gather_buffer(self, *, name, shape, dtype, layout):
-        """Return an MLA TP all-gather output allocated during model construction.
+        """Return a cached high_bw_all_gather DRAM output (MLA's TP gathers, MTP's gathers), made on first use.
 
         Layers execute serially, so one buffer for each fixed activation shape can be shared across the
         model.  ``shape`` is the maximum (fixed) prefill chunk shape seen by the corresponding gather.
@@ -618,8 +626,28 @@ class TT_CCL:
             )
         return self.mla_high_bw_all_gather_buffers[key]
 
+    def high_bw_all_gather_borrowed(self, t, *, name, dim, cluster_axis):
+        """``t`` gathered along ``dim`` over ``cluster_axis``, in mesh order.
+
+        high_bw_all_gather into a persistent DRAM buffer (one per ``name`` and shape) with MLA's shared counters, so
+        a gather adds no L1_SMALL of its own. The result is borrowed: it holds until the next gather into the same
+        buffer; callers consume it and do not deallocate it (nor a view of it).
+        """
+        shape = list(t.shape)
+        shape[dim] *= self.mesh_device.shape[cluster_axis]
+        output = self.get_mla_high_bw_all_gather_buffer(name=name, shape=shape, dtype=t.dtype, layout=t.layout)
+        ready_semaphore, data_valid_semaphore = self.get_mla_high_bw_gather_semaphores()
+        return ttnn.experimental.high_bw_all_gather(
+            t,
+            dim=dim,
+            output_tensor=output,
+            cluster_axis=cluster_axis,
+            ready_semaphore=ready_semaphore,
+            data_valid_semaphore=data_valid_semaphore,
+        )
+
     def get_mla_high_bw_gather_semaphores(self):
-        """ready and data_valid counters shared by MLA's TP high_bw_all_gather calls.
+        """ready and data_valid counters shared by the model's serial high_bw_all_gather calls (MLA, MTP).
 
         Without them each gather program allocates its own pair on its first (cache-miss) call, mid-forward, under
         whatever L1 activation is live at that moment; that pair outlives the activation and can land inside a later

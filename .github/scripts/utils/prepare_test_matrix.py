@@ -7,11 +7,12 @@ This script:
 2. Filters tests based on enabled SKUs (comma-separated string)
 3. Optionally intersects with --sku-allowlist (change gating)
 4. Optionally rewrites SKUs to merge_queue_sku when --event is merge_group
-5. Adds runs_on labels from the SKU configuration
-6. Annotates each entry with weights-cache-mode from sku_config.yaml
+5. Drops SKU legs whose tier is "deprecated"
+6. Adds runs_on labels from the SKU configuration
+7. Annotates each entry with weights-cache-mode from sku_config.yaml
    (used by the Blackhole demo pipeline so the per-job container volume mount can
    pick the right cache source)
-7. Outputs the filtered matrix as JSON
+8. Outputs the filtered matrix as JSON
 
 Usage:
     python prepare_test_matrix.py <tests_yaml_path> <enabled_skus> <sku_config_yaml_path>
@@ -47,6 +48,8 @@ import yaml
 
 ALL_SKUS_IN_TESTS = "ALL_SKUS_IN_TESTS"
 MERGE_GROUP_EVENT = "merge_group"
+# A SKU leg with this tier stays in the yaml for reference but never runs in CI.
+DEPRECATED_TIER = "deprecated"
 
 
 def collect_skus_from_tests(tests):
@@ -252,6 +255,7 @@ def build_test_matrix(tests, enabled_skus, sku_config, event=None, allow_missing
             sys.exit(1)
 
     filtered_tests = {}
+    deprecated_legs = 0
 
     for test in tests:
         test_name = test.get("name", "Unnamed Test")
@@ -279,6 +283,9 @@ def build_test_matrix(tests, enabled_skus, sku_config, event=None, allow_missing
 
         for logical_sku in matching_skus:
             sku_test_config = test_skus[logical_sku]
+            if isinstance(sku_test_config, dict) and sku_test_config.get("tier") == DEPRECATED_TIER:
+                deprecated_legs += 1
+                continue
             # logical_sku is guaranteed to be in sku_config (enabled_skus is validated
             # above); resolve_sku_for_event returns either logical_sku or an alias it
             # has already validated (else it exits), so concrete_sku is always valid.
@@ -324,6 +331,9 @@ def build_test_matrix(tests, enabled_skus, sku_config, event=None, allow_missing
     selected = [entry for entries in filtered_tests.values() for entry in entries]
 
     if not tests:
+        return []
+    elif not selected and deprecated_legs:
+        print(f"No tests selected: all {deprecated_legs} leg(s) on SKUs '{','.join(enabled_skus)}' are deprecated.")
         return []
     elif not selected:
         print(f"::error::No tests selected for enabled SKUs '{','.join(enabled_skus)}'.")
