@@ -42,6 +42,32 @@ constexpr bool has_supported_fast_untilize_format() {
     return supported_input && supported_output;
 }
 
+template <uint32_t input_dfb>
+constexpr bool fast_untilize_block_float_input() {
+#ifdef ARCH_QUASAR
+    return false;
+#else
+    return dfb_l1_format<input_dfb>() == static_cast<uint32_t>(DataFormat::Bfp8_b) ||
+           dfb_l1_format<input_dfb>() == static_cast<uint32_t>(DataFormat::Bfp4_b);
+#endif
+}
+
+// One SrcA bank per tile: a single chunk (not four-tile chunks) of Float16_b input at 4, 6 or 8 tiles or Bfp8_b input
+// at 4 to 8, 16-bit DEST.
+template <uint32_t block_width_tiles, uint32_t input_dfb, untilize_config::FastChunk fast_chunk>
+constexpr bool fast_untilize_bank_per_tile() {
+#ifdef ARCH_BLACKHOLE
+    constexpr auto input_format = dfb_l1_format<input_dfb>();
+    return fast_chunk == untilize_config::FastChunk::Auto &&
+           ((input_format == static_cast<uint32_t>(DataFormat::Float16_b) &&
+             fast_untilize_bank_per_tile_ct<block_width_tiles, DST_ACCUM_MODE, false>()) ||
+            (input_format == static_cast<uint32_t>(DataFormat::Bfp8_b) &&
+             fast_untilize_bank_per_tile_ct<block_width_tiles, DST_ACCUM_MODE, true>()));
+#else
+    return false;
+#endif
+}
+
 template <uint32_t block_width_tiles, uint32_t input_dfb, uint32_t output_dfb>
 constexpr bool can_use_fast_untilize() {
 #ifdef ARCH_BLACKHOLE
@@ -97,16 +123,34 @@ ALWI void untilize_wait_for_block(DFB& in_dfb, const uint32_t tile_count) {
 // Standalone Init/Uninit Wrapper Functions Implementations
 // =============================================================================
 
-template <uint32_t block_width_tiles, uint32_t input_dfb, uint32_t output_dfb, untilize_config::RemapMode remap_mode>
+template <
+    uint32_t block_width_tiles,
+    uint32_t input_dfb,
+    uint32_t output_dfb,
+    untilize_config::RemapMode remap_mode,
+    untilize_config::FastChunk fast_chunk>
 ALWI void untilize_init() {
     using dispatch = UntilizeDispatchConfig<block_width_tiles, input_dfb, output_dfb>;
     constexpr bool configure_remap = (remap_mode == untilize_config::RemapMode::Configure);
+    constexpr bool four_tile_chunks = fast_chunk == untilize_config::FastChunk::FourTiles;
 
     if constexpr (dispatch::use_fast) {
         if constexpr (configure_remap) {
-            fast_untilize_init<block_width_tiles>(input_dfb, output_dfb);
+            fast_untilize_init<
+                block_width_tiles,
+                DST_ACCUM_MODE,
+                four_tile_chunks,
+                true,
+                fast_untilize_block_float_input<input_dfb>(),
+                fast_untilize_bank_per_tile<block_width_tiles, input_dfb, fast_chunk>()>(input_dfb, output_dfb);
         } else {
-            fast_untilize_init_skip_remap<block_width_tiles>(input_dfb, output_dfb);
+            fast_untilize_init_skip_remap<
+                block_width_tiles,
+                DST_ACCUM_MODE,
+                four_tile_chunks,
+                true,
+                fast_untilize_block_float_input<input_dfb>(),
+                fast_untilize_bank_per_tile<block_width_tiles, input_dfb, fast_chunk>()>(input_dfb, output_dfb);
         }
     } else if constexpr (dispatch::use_block_based_pack_path) {
         if constexpr (configure_remap) {
@@ -123,12 +167,16 @@ ALWI void untilize_init() {
     }
 }
 
-template <uint32_t block_width_tiles, uint32_t input_dfb, uint32_t output_dfb>
+template <uint32_t block_width_tiles, uint32_t input_dfb, uint32_t output_dfb, untilize_config::FastChunk fast_chunk>
 ALWI void untilize_uninit() {
     using dispatch = UntilizeDispatchConfig<block_width_tiles, input_dfb, output_dfb>;
 
     if constexpr (dispatch::use_fast) {
-        fast_untilize_uninit<block_width_tiles>(output_dfb);
+        fast_untilize_uninit<
+            block_width_tiles,
+            DST_ACCUM_MODE,
+            fast_chunk == untilize_config::FastChunk::FourTiles,
+            fast_untilize_bank_per_tile<block_width_tiles, input_dfb, fast_chunk>()>(output_dfb);
     } else {
         pack_untilize_uninit(output_dfb);
     }
@@ -146,6 +194,7 @@ template <
     untilize_config::WaitMode wait_mode,
     untilize_config::ReconfigureRegisterDatatypeMode reconfig_mode,
     untilize_config::RemapMode remap_mode,
+    untilize_config::FastChunk fast_chunk,
     typename InDFB,
     typename OutDFB>
 ALWI void untilize(InDFB& in_dfb, OutDFB& out_dfb, uint32_t num_blocks) {
@@ -190,7 +239,7 @@ ALWI void untilize(InDFB& in_dfb, OutDFB& out_dfb, uint32_t num_blocks) {
     if constexpr (
         init_uninit_mode == untilize_config::InitUninitMode::InitAndUninit ||
         init_uninit_mode == untilize_config::InitUninitMode::InitOnly) {
-        untilize_init<block_width_tiles, input_dfb, output_dfb, remap_mode>();
+        untilize_init<block_width_tiles, input_dfb, output_dfb, remap_mode, fast_chunk>();
     }
 
     // =================================================================
@@ -233,7 +282,13 @@ ALWI void untilize(InDFB& in_dfb, OutDFB& out_dfb, uint32_t num_blocks) {
         for (uint32_t r = 0; r < num_blocks; ++r) {
             untilize_wait_for_block<wait_mode>(in_dfb, block_width_tiles);
             out_dfb.reserve_back(block_width_tiles);
-            fast_untilize_block<block_width_tiles>(input_dfb, output_dfb);
+            fast_untilize_block<
+                block_width_tiles,
+                DST_ACCUM_MODE,
+                fast_chunk == untilize_config::FastChunk::FourTiles,
+                true,
+                fast_untilize_block_float_input<input_dfb>(),
+                fast_untilize_bank_per_tile<block_width_tiles, input_dfb, fast_chunk>()>(input_dfb, output_dfb);
             in_dfb.pop_front(block_width_tiles);
             out_dfb.push_back(block_width_tiles);
         }
@@ -277,7 +332,7 @@ ALWI void untilize(InDFB& in_dfb, OutDFB& out_dfb, uint32_t num_blocks) {
     if constexpr (
         init_uninit_mode == untilize_config::InitUninitMode::InitAndUninit ||
         init_uninit_mode == untilize_config::InitUninitMode::UninitOnly) {
-        untilize_uninit<block_width_tiles, input_dfb, output_dfb>();
+        untilize_uninit<block_width_tiles, input_dfb, output_dfb, fast_chunk>();
     }
 }
 
