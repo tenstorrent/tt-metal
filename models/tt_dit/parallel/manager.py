@@ -40,7 +40,7 @@ class CCLManager:
         self,
         mesh_device,
         num_links=1,
-        topology=ttnn.Topology.Ring,
+        topology=None,
     ):
         self.mesh_device = mesh_device
         self.num_links = num_links
@@ -915,8 +915,8 @@ class CCLManager:
         )
 
     def _usable(self, topology):
-        # Per mesh axis, `topology` if it can run there, else its fallback (Ring -> Linear, Torus -> Mesh):
-        # what the ops pick.
+        # Per mesh axis, `topology` (None: the fabric's own) if it can run there, else its fallback
+        # (Ring -> Linear, Torus -> Mesh): what the ops pick.
         probe = ttnn.allocate_tensor_on_device(ttnn.Shape((32, 32)), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh_device)
         usable = [ttnn.get_usable_topology(probe, topology, axis) for axis in range(self.mesh_device.shape.dims())]
         ttnn.deallocate(probe)
