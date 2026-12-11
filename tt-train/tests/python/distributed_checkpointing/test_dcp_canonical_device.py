@@ -203,9 +203,12 @@ def test_assign_canonical_writes_each_device_its_piece(tp_mesh, expect_error):
     for shard in _shards(params[inp]):
         np.testing.assert_array_equal(shard, arrays[inp])
 
-    # 2D input matching the trailing dims of a 4D canonical shape is accepted.
-    dcp.assign_canonical(model, {head: arrays[head][0, 0]})
-    np.testing.assert_array_equal(_as_float(dict(dcp.canonical_parameters(model, names=[head]))[head]), arrays[head])
+    # 2D input matching the trailing dims of a 4D canonical shape is accepted and writes new values.
+    head_2d = -arrays[head][0, 0]
+    dcp.assign_canonical(model, {head: head_2d})
+    np.testing.assert_array_equal(
+        _as_float(dict(dcp.canonical_parameters(model, names=[head]))[head]), head_2d[None, None]
+    )
 
     # A bad array (including same element count with transposed dims) is refused before any parameter is written.
     with expect_error(dcp.ShapeMismatchError, "canonical"):

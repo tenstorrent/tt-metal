@@ -293,15 +293,29 @@ class _DataFiles:
         self.fds.clear()
 
 
+@dataclass(frozen=True)
+class _PartialFailureWording:
+    op: str
+    placed_items: str
+    partly: str
+    retry: str
+    verb: str
+
+
+_LOAD_WORDING = _PartialFailureWording(
+    op="the load",
+    placed_items="tensors were placed",
+    partly="the model and optimizer are partly restored",
+    retry="load again or discard them",
+    verb="loading",
+)
+
+
 def _partly_restored_advice(
     shared_mesh: bool,
     restored: bool = True,
     *,
-    subject: str = "the model and optimizer are",
-    state: str = "restored",
-    action: str = "load",
-    pronoun: str = "them",
-    verb: str = "loading",
+    wording: _PartialFailureWording = _LOAD_WORDING,
 ) -> str:
     """What a load (or ``assign_canonical``) that stopped after placing tensors tells its caller to do. Ranks that
     share a mesh must make the same device allocations in the same order, and ranks that stopped at different tensors
@@ -310,11 +324,11 @@ def _partly_restored_advice(
     restart advice alone."""
     allocations = (
         f"the ranks sharing this mesh may now hold different device allocations: end the job and restart it instead "
-        f"of {verb} again"
+        f"of {wording.verb} again"
     )
     if shared_mesh:
-        return f"{subject} partly {state}, and {allocations}" if restored else allocations
-    return f"{subject} partly {state}: {action} again or discard {pronoun}"
+        return f"{wording.partly}, and {allocations}" if restored else allocations
+    return f"{wording.partly}: {wording.retry}"
 
 
 def _shares_mesh(local: set[tuple[int, ...]], device=None) -> bool:
@@ -330,9 +344,7 @@ def _raise_partly_restored(
     shared_mesh: bool = False,
     placing: bool = False,
     *,
-    op: str = "the load",
-    items: str = "tensors were placed",
-    advice_kwargs: dict[str, str] | None = None,
+    wording: _PartialFailureWording = _LOAD_WORDING,
 ) -> None:
     """Re-raise ``err``, as a ``CheckpointError`` that says the live state is partly restored once a tensor was
     placed, and what to do about it (``_partly_restored_advice``). On a mesh other ranks share, a failure while
@@ -345,9 +357,9 @@ def _raise_partly_restored(
     if not placed and not (placing and shared_mesh):
         raise err
     first = f" (the first: {placed[0]})" if placed else ""
-    advice = _partly_restored_advice(shared_mesh, restored=bool(placed), **(advice_kwargs or {}))
+    advice = _partly_restored_advice(shared_mesh, restored=bool(placed), wording=wording)
     raise CheckpointError(
-        f"{op} failed at {at} after {len(placed)} of {total} {items}{first}; "
+        f"{wording.op} failed at {at} after {len(placed)} of {total} {wording.placed_items}{first}; "
         f"{advice}. The error: {type(err).__name__}: {err}"
     ) from err
 
