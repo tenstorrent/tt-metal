@@ -15,6 +15,7 @@ from helpers.device import BootMode
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
+    REGISTER_FORMAT_FAMILY,
     MatmulLayout,
     MatmulSpec,
     get_golden,
@@ -264,15 +265,18 @@ FULL_MATMUL_SHAPES = [((TILE_DIM, TILE_DIM), (TILE_DIM, TILE_DIM))]
 
 
 def heavyweight_golden_applies(formats):
-    """No MX output, A and B formats equal.
+    """No MX output, A and B formats equal, and no register format hint the
+    golden does not model.
 
     An MX output stays on the old golden because the comparison below
     requantizes the golden onto the MX lattice, which the heavyweight pack
     already did.
     """
+    hint = formats.register_format_hint
     return (
         formats.input_format == formats.input_format_B
         and not formats.output_format.is_mx_format()
+        and (hint is None or hint in REGISTER_FORMAT_FAMILY)
     )
 
 
