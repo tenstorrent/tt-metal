@@ -27,6 +27,8 @@ from typing import Any
 
 import numpy as np
 
+from models.tt_dit.utils import video_checks
+
 from .output import Output
 from .spec import ReferenceFreeModelPerfSpec
 from .video import write_video
@@ -117,16 +119,6 @@ def _per_clip(fn: Callable[[np.ndarray], float | None]) -> Callable[[Output, dic
     return metric
 
 
-def _std(clip: np.ndarray) -> float:
-    return float(clip.std())
-
-
-def _mean_frame_delta(clip: np.ndarray) -> float | None:
-    if clip.ndim != 4 or clip.shape[0] < 2:
-        return None
-    return float(np.abs(np.diff(clip.astype(np.int16), axis=0)).mean())
-
-
 def _shape_ok(output: Output, ctx: dict) -> float | None:
     expected = output.extra.get("expected_shape")
     if expected is None:
@@ -135,15 +127,16 @@ def _shape_ok(output: Output, ctx: dict) -> float | None:
 
 
 def _first_frame_pcc(output: Output, ctx: dict) -> float | None:
-    seed_image = output.extra.get("seed_image")  # uint8 (H, W, 3), already cropped to the output size
+    seed_image = output.extra.get("seed_image")  # the PIL image the I2V pipeline was conditioned on
     if seed_image is None:
         return None
-    return float(np.mean([pcc(np.asarray(clip)[0], seed_image) for clip in output.clips]))
+    return float(np.mean([video_checks.first_frame_pcc(clip, seed_image) for clip in output.clips]))
 
 
 REFERENCE_FREE: dict[str, Callable[[Output, dict], float | None]] = {
-    "sanity.std": _per_clip(_std),
-    "sanity.mean_frame_delta": _per_clip(_mean_frame_delta),
+    # The statistics the Wan2.2 tests assert on (tests/models/wan2_2/common.py).
+    "sanity.std": _per_clip(video_checks.frame_std),
+    "sanity.mean_frame_delta": _per_clip(video_checks.mean_frame_delta),
     "sanity.shape_ok": _shape_ok,
     "sanity.first_frame_pcc": _first_frame_pcc,
     "quality.colorfulness": _per_clip(lambda clip: colorfulness(_sample(clip))),
