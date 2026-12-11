@@ -39,7 +39,10 @@ from models.demos.gpt_oss.tt.fused_decode.boundary import (
 from models.demos.gpt_oss.tt.fused_decode.config import DOWN_STREAM_READERS, GATE_UP_STREAM_READERS
 from models.demos.gpt_oss.tt.fused_decode.stream import ExpertDownStream, ExpertGateUpStream
 
-from ..test_factory import parametrize_mesh_with_fabric
+from ..test_factory import parametrize_mesh_with_fabric, skip_on_single_device
+
+
+pytestmark = skip_on_single_device
 
 H, INTER, EXPERTS, TOP_K = 2880, 768, 8, 4
 LIMIT, ALPHA = 7.0, 1.702

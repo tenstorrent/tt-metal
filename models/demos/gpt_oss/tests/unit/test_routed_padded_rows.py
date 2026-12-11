@@ -14,6 +14,11 @@ import ttnn
 from models.demos.gpt_oss.tt.experts.prefill_routed import ROUTED_PREFILL_SEQ_MULTIPLE, RoutedPrefillExperts
 from models.demos.gpt_oss.tt.mlp import MLP
 
+from ..test_factory import skip_on_single_device
+
+
+pytestmark = skip_on_single_device
+
 H = 2880
 
 
