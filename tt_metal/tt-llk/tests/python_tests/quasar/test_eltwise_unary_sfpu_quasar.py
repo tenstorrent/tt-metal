@@ -2441,32 +2441,22 @@ def test_eltwise_unary_sfpu_tail_iterations_quasar(
 
 # exp_tile and square_tile reach the kernels through calculate_exponential and calculate_square, which take the
 # HW-implied Dest format. The sweeps above run the op types with an explicit layout, so this keeps those entries covered.
-_COMPUTE_API_FORMATS = [
-    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
-    InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
-]
-
-
-def _compute_api_dest_acc(formats):
-    """A 16-bit Dest for Float16_b, a 32-bit Dest for Float32."""
-    if formats.output_format == DataFormat.Float32:
-        return [DestAccumulation.Yes]
-    return [DestAccumulation.No]
-
-
+# Perf ids time these kernels, so the axes are the ones the perf sweep builds (test_perf_eltwise_unary_sfpu_quasar uses
+# the same three helpers): every (format, Dest mode, approximation mode) a perf id times has a golden-checked run here.
 @pytest.mark.quasar
 @parametrize(
     mathop=[MathOperation.Exp, MathOperation.Square],
-    formats=_COMPUTE_API_FORMATS,
-    dest_acc=_compute_api_dest_acc,
+    formats=_float_formats_for_mathop,
+    dest_acc=_dest_acc_for_mathop_formats,
+    approx_mode=_approx_modes_for_mathop,
 )
-def test_unary_compute_api_kernel_quasar(mathop, formats, dest_acc):
-    """exp and square through the kernels exp_tile and square_tile call, on a 16-bit and a 32-bit Dest."""
+def test_unary_compute_api_kernel_quasar(mathop, formats, dest_acc, approx_mode):
+    """exp and square through the kernels exp_tile and square_tile call, on every format and Dest mode the perf ids time."""
     run_eltwise_unary_sfpu_quasar(
         formats,
         dest_acc,
         mathop,
-        ApproximationMode.No,
+        approx_mode,
         [64, 64],
         compute_api_kernels=True,
     )

@@ -631,27 +631,16 @@ def test_eltwise_binary_sfpu_float_quasar(
 
 # add_binary_tile reaches the kernel through calculate_sfpu_binary (HW-implied Dest format). The float sweep
 # above runs ADD through the Dest op type with an explicit layout, so this keeps that entry covered.
-_ADD_COMPUTE_API_FORMATS = [
-    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
-    InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
-]
-
-
-def _add_compute_api_dest_acc(formats):
-    """A 16-bit Dest for Float16_b, a 32-bit Dest for Float32."""
-    if formats.output_format == DataFormat.Float32:
-        return [DestAccumulation.Yes]
-    return [DestAccumulation.No]
-
-
+# Perf ids time this kernel, so the axes are FLOAT_SWEEP's, which the perf float ids use: every (format, Dest mode)
+# a perf id times has a golden-checked run here.
 @pytest.mark.quasar
 @parametrize(
     mathop=[MathOperation.SfpuElwadd],
-    formats=_ADD_COMPUTE_API_FORMATS,
-    dest_acc=_add_compute_api_dest_acc,
+    formats=FLOAT_SWEEP["formats"],
+    dest_acc=FLOAT_SWEEP["dest_acc"],
 )
 def test_add_compute_api_kernel_quasar(mathop, formats, dest_acc):
-    """Float ADD through calculate_sfpu_binary, the kernel add_binary_tile calls, on a 16-bit and a 32-bit Dest."""
+    """Float ADD through calculate_sfpu_binary, the kernel add_binary_tile calls, on every format and Dest mode the perf ids time."""
     format_variant = resolve_quasar_sfpu_variant(mathop, formats, dest_acc)
     assert (
         format_variant is not None
@@ -684,6 +673,26 @@ def test_add_int_compute_api_kernel_quasar(formats, dest_acc, sign_magnitude):
             f, dims, s0, s1, op, None
         ),
         sign_magnitude=sign_magnitude,
+        compute_api_kernels=True,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(mathop=[MathOperation.SfpuElwadd])
+def test_add_compute_api_kernel_bf16_rne_quasar(mathop):
+    """Float ADD through calculate_sfpu_binary with NearestEven rounding on bfloat16 inputs, as the bf16_rne perf id times it."""
+    formats = InputOutputFormat(
+        input_format=DataFormat.Float16_b, output_format=DataFormat.Float16_b
+    )
+    _run_sfpu_binary_llk_golden(
+        formats,
+        DestAccumulation.No,
+        DEFAULT_SFPU_BINARY_TILE_INDICES,
+        mathop,
+        prepare_stimuli=_prepare_float_stimuli,
+        dst_rounding_mode=DstRoundingMode.NearestEven,
+        # Bit-exact, as in test_eltwise_binary_sfpu_bf16_rne_quasar.
+        max_ulp=0,
         compute_api_kernels=True,
     )
 
@@ -1312,7 +1321,8 @@ def _run_max_min(
     }
 
     if is_perf:
-        # Compile-only, like the other binary perf ids: every perf build sets it.
+        # Compile-only. Max/min call the same SFPU kernel with or without it; it is set only so every perf
+        # build has the same define set, not to change the kernel.
         test_config_kwargs["templates"].append(
             compile_only(SFPU_COMPUTE_API_KERNELS(True))
         )
@@ -1577,7 +1587,8 @@ def _run_quant(
         "dest_acc": dest_acc,
     }
     if is_perf:
-        # Compile-only, like the other binary perf ids: every perf build sets it.
+        # Compile-only. Quant calls the same SFPU kernel with or without it; it is set only so every perf
+        # build has the same define set, not to change the kernel.
         test_config_kwargs["templates"].append(
             compile_only(SFPU_COMPUTE_API_KERNELS(True))
         )
