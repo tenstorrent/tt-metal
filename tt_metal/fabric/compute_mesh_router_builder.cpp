@@ -598,6 +598,14 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
         constexpr uint32_t k_BlackholeEthTxqSeqUpdateTimeout = 1000;
         if (fabric_context.get_rtoptions().get_target_device() != tt::TargetDevice::Simulator) {
             edm_builder->set_eth_txq_seq_update_timeout(k_BlackholeEthTxqSeqUpdateTimeout);
+            // EXPERIMENTAL, off by default (TT_METAL_FABRIC_ETH_FEC_DECODER_BYPASS): bypass the RX FEC decoder, about
+            // 110 ns per link crossed. Errors are then only detected (bad FCS) and recovered by the TX queue's resend,
+            // so the resend timeout drops from the firmware's 40000 cycles (~30 us) to 4000: it must exceed the
+            // keepalive above plus the link's ack round trip (up to ~1500 cycles on Galaxy links with retimers).
+            if (fabric_context.get_rtoptions().get_fabric_eth_fec_decoder_bypass()) {
+                constexpr uint32_t k_BlackholeEthTxqResendTimeout = 4000;
+                edm_builder->set_eth_fec_decoder_bypass(true, k_BlackholeEthTxqResendTimeout);
+            }
         }
     }
 
