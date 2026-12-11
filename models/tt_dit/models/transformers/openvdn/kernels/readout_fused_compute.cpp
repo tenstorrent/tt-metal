@@ -17,8 +17,7 @@
 // DST full-sync, fp32: 8 tiles. Slots 0..3 the unit's 4 column tiles; slot 4 the w face (see the reader) in
 // phase B; slots 4..7 the lo parts in the split.
 //
-// Compile-time args: LOFI_LO (the lo matmuls at one fidelity phase), SKIP (timing probes, see kernel_main),
-// FAST_SILU (vdn_silu_face instead of silu_tile).
+// Compile-time args: LOFI_LO (the lo matmuls at one fidelity phase), SKIP (timing probes, see kernel_main).
 // Runtime args: number of units, first unit, RT.
 
 #include <cstdint>
@@ -36,7 +35,6 @@
 
 #ifdef TRISC_MATH
 #include "ckernel_sfpu_rsqrt.h"
-#include "ckernel_sfpu_sigmoid.h"
 #include "experimental/llk_sfpu/ckernel_sfpu_row_common.h"
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 #include "sfpi.h"
@@ -115,27 +113,6 @@ __attribute__((noinline)) void vdn_row_norm() {
     norm_rows<RMS, 1>(3);
 }
 
-// silu over one face (called per face, as the stock calculate_silu): the stock fp32 math (x / (1 + exp(-x)), Juffa
-// exp, two Newton steps) without its non-finite guards; the exp's argument is clamped to [-80, 80] instead, so the
-// exp neither overflows nor underflows and 1 + exp(-x) is a finite normal >= 1. Below x = -80 silu is under 1e-33
-// either way. Needs sigmoid_init<false>'s constants (Prgm0 = 2, Prgm1 = 1/ln2).
-template <int ITERATIONS>
-inline void vdn_silu_face() {
-    const sfpi::vFloat neg_ln2_hi = EXP_FP32_NEG_LN2_HI;
-    const sfpi::vFloat p0 = EXP_FP32_P0;
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        const sfpi::vFloat x = sfpi::dst_reg[0];
-        sfpi::vFloat a = -x;
-        v_if(a > 80.0f) { a = 80.0f; }
-        v_elseif(a < -80.0f) { a = -80.0f; }
-        v_endif;
-        const sfpi::vFloat e = _sfpu_exp_fp32_accurate_<true>(a, sfpi::vConstFloatPrgm1, neg_ln2_hi, p0, EXP_FP32_P1);
-        sfpi::dst_reg[0] = x * sfpu_reciprocal_iter<2, true>(1.0f + e);
-        sfpi::dst_reg++;
-    }
-}
-
 // DST tiles 0..3 -> hi in place, lo in tiles 4..7.
 __attribute__((noinline)) void vdn_split_bf16() {
 #pragma GCC unroll 1
@@ -189,31 +166,21 @@ FORCE_INLINE void sqrt_consts() { MATH((ckernel::sfpu::sqrt_init<false>())); }
 template <bool SKIP_SFPU>
 FORCE_INLINE void split_state() {
     for (uint32_t t0 = 0; t0 < STATE_TILES; t0 += STATE_PUSH) {
-        {
-            DeviceZoneScopedN("M-S-WAIT");
-            cb_wait_front(cb_s, STATE_PUSH);
-            tile_regs_acquire();
-        }
+        cb_wait_front(cb_s, STATE_PUSH);
+        tile_regs_acquire();
         copy_init_for(cb_s);
         for (uint32_t t = 0; t < STATE_PUSH; ++t) {
             copy_to(cb_s, t, t);
         }
         MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
         if constexpr (!SKIP_SFPU) {
-            DeviceZoneScopedN("M-S-SFPU");
             MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_split_bf16, 0, VectorMode::RC_custom)));
         }
-        {
-            DeviceZoneScopedN("M-S-COMMIT");
-            tile_regs_commit();
-        }
+        tile_regs_commit();
         cb_pop_front(cb_s, STATE_PUSH);
         tile_regs_wait();
-        {
-            DeviceZoneScopedN("P-S-PACK");
-            pack_tiles(0, STATE_PUSH, cb_hi);
-            pack_tiles(STATE_PUSH, STATE_PUSH, cb_lo);
-        }
+        pack_tiles(0, STATE_PUSH, cb_hi);
+        pack_tiles(STATE_PUSH, STATE_PUSH, cb_lo);
         tile_regs_release();
     }
 }
@@ -226,12 +193,18 @@ void kernel_main() {
     constexpr bool LOFI_LO = get_compile_time_arg_val(0) != 0;
     // Timing probes only (wrong results): skip the SiLU (1), both norms (2), the matmuls (4), the split's SFPU (8).
     constexpr uint32_t SKIP = get_compile_time_arg_val(1);
-    constexpr bool FAST_SILU = get_compile_time_arg_val(2) != 0;
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_qn, cb_hi, cb_out);
     cb_wait_front(cb_w, 1);
 
     for (uint32_t u = first; u < first + count; ++u) {
+        if (u == first || u % rt_count == 0) {
+            DeviceZoneScopedN("C-SPLIT");
+            split_state<(SKIP & 8) != 0>();
+            cb_wait_front(cb_hi, STATE_TILES);
+            cb_wait_front(cb_lo, STATE_TILES);
+        }
+
         // Phase A: q features.
         {
             DeviceZoneScopedN("C-QWAIT");
@@ -247,14 +220,7 @@ void kernel_main() {
         for (uint32_t c = 0; c < HEAD_TILES; ++c) {
             copy_to(cb_q, c, c);
         }
-        if constexpr (FAST_SILU && !(SKIP & 1)) {
-            DeviceZoneScopedN("M-SILU");
-            MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-            MATH((ckernel::sfpu::sigmoid_init<false>()));
-            for (uint32_t c = 0; c < HEAD_TILES; ++c) {
-                MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_silu_face<8>, c, VectorMode::RC)));
-            }
-        } else if constexpr (!(SKIP & 1)) {
+        if constexpr (!(SKIP & 1)) {
             DeviceZoneScopedN("M-SILU");
             silu_tile_init();
             for (uint32_t c = 0; c < HEAD_TILES; ++c) {
@@ -274,15 +240,6 @@ void kernel_main() {
         tile_regs_wait();
         pack_tiles(0, HEAD_TILES, cb_qn);
         tile_regs_release();
-        }
-
-        // At a group's first unit on this core: its state's split, after the q features so that the state read
-        // overlaps them.
-        if (u == first || u % rt_count == 0) {
-            DeviceZoneScopedN("C-SPLIT");
-            split_state<(SKIP & 8) != 0>();
-            cb_wait_front(cb_hi, STATE_TILES);
-            cb_wait_front(cb_lo, STATE_TILES);
         }
 
         // Phase B: q^ state^T, RMSNorm, w.

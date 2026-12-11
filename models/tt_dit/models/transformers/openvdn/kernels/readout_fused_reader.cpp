@@ -63,17 +63,63 @@ void kernel_main() {
     const uint32_t s_bytes = s_buf.get_entry_size();
     const uint32_t col_tiles = heads * HEAD_TILES;
 
-    const auto read_state = [&](uint32_t group) {
-        s_buf.reserve_back(STATE_TILES);
-        for (uint32_t t = 0; t < STATE_TILES; ++t) {
-            noc.async_read(s, s_buf, s_bytes, {.page_id = group * STATE_TILES + t}, {.offset_bytes = t * s_bytes});
+    // The w face, first: the compute needs it only after its first split and q features. cb_wrows is scratch
+    // (reserved, never pushed).
+    {
+    DeviceZoneScopedN("RD-W");
+    wrows_buf.reserve_back(HEAD_TILES);
+    for (uint32_t c = 0; c < HEAD_TILES; ++c) {
+        noc.async_read(w, wrows_buf, s_bytes, {.page_id = c}, {.offset_bytes = c * s_bytes});
+    }
+    noc.async_read_barrier();
+    {
+        // Row 0 of tile t holds w[32 t ..]: columns 0..15 in face 0, 16..31 in face 1 (words 256 ..).
+        auto* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wrows_buf.get_write_ptr());
+        w_buf.reserve_back(1);
+        auto* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(w_buf.get_write_ptr());
+        const uint32_t tile_words = s_bytes / 4;
+        for (uint32_t i = 0; i < tile_words; ++i) {
+            dst[i] = 0;
         }
-    };
-    const auto read_q = [&](uint32_t u0, uint32_t n) {
+        for (uint32_t face = 0; face < 2; ++face) {
+            for (uint32_t r = 0; r < 16; ++r) {
+                // Columns 16 face + j of row r: w[64 face + 32 (r / 8) + 16 ((r / 4) % 2) + j].
+                const uint32_t base = 64 * face + 32 * (r / 8) + 16 * ((r / 4) % 2);
+                const uint32_t tile = base / 32;
+                const uint32_t src_face = (base % 32) / FACE_COLS;
+                auto* from = src + tile * tile_words + src_face * FACE_WORDS;
+                auto* to = dst + face * FACE_WORDS + r * FACE_COLS;
+                for (uint32_t j = 0; j < FACE_COLS; ++j) {
+                    to[j] = from[j];
+                }
+            }
+        }
+        w_buf.push_back(1);
+    }
+    }
+
+    // Q_BATCH units of q (and the state of a group starting among them, first) per read barrier. A batch holds at
+    // most one group start (Q_BATCH <= RT); the state goes first so the compute's split never waits on q.
+    for (uint32_t u0 = first; u0 < first + count; u0 += Q_BATCH) {
+        const uint32_t n = (first + count - u0) < Q_BATCH ? (first + count - u0) : Q_BATCH;
+        for (uint32_t u = u0; u < u0 + n; ++u) {
+            if (u == first || u % rt_count == 0) {
+                DeviceZoneScopedN("RD-S");
+                const uint32_t group = u / rt_count;
+                s_buf.reserve_back(STATE_TILES);
+                for (uint32_t t = 0; t < STATE_TILES; ++t) {
+                    noc.async_read(
+                        s, s_buf, s_bytes, {.page_id = group * STATE_TILES + t}, {.offset_bytes = t * s_bytes});
+                }
+                noc.async_read_barrier();
+                s_buf.push_back(STATE_TILES);
+            }
+        }
         {
             DeviceZoneScopedN("RD-QWAIT");
             q_buf.reserve_back(n * HEAD_TILES);
         }
+        DeviceZoneScopedN("RD-Q");
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t u = u0 + i;
             const uint32_t group = u / rt_count;
@@ -89,66 +135,7 @@ void kernel_main() {
                     {.offset_bytes = (i * HEAD_TILES + c) * q_bytes});
             }
         }
-    };
-    const uint32_t end = first + count;
-    const auto batch = [&](uint32_t u0) { return (end - u0) < Q_BATCH ? (end - u0) : Q_BATCH; };
-
-    // First: the weight rows (cb_wrows is scratch, reserved and never pushed), the first group's state and the first
-    // q batch under one barrier. The compute's first unit needs q, then the state (its split runs after the q
-    // features), then the w face, which is built here last.
-    {
-        DeviceZoneScopedN("RD-FIRST");
-        wrows_buf.reserve_back(HEAD_TILES);
-        for (uint32_t c = 0; c < HEAD_TILES; ++c) {
-            noc.async_read(w, wrows_buf, s_bytes, {.page_id = c}, {.offset_bytes = c * s_bytes});
-        }
-        read_state(first / rt_count);
-        read_q(first, batch(first));
-        noc.async_read_barrier();
-        q_buf.push_back(batch(first) * HEAD_TILES);
-        s_buf.push_back(STATE_TILES);
-    }
-    {
-        DeviceZoneScopedN("RD-W");
-        // Row 0 of tile t holds w[32 t ..]: columns 0..15 in face 0, 16..31 in face 1 (words 256 ..).
-        auto* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wrows_buf.get_write_ptr());
-        w_buf.reserve_back(1);
-        auto* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(w_buf.get_write_ptr());
-        for (uint32_t face = 0; face < 2; ++face) {
-            for (uint32_t r = 0; r < 16; ++r) {
-                // Columns 16 face + j of row r: w[64 face + 32 (r / 8) + 16 ((r / 4) % 2) + j].
-                const uint32_t base = 64 * face + 32 * (r / 8) + 16 * ((r / 4) % 2);
-                const uint32_t tile = base / 32;
-                const uint32_t src_face = (base % 32) / FACE_COLS;
-                auto* from = src + tile * (s_bytes / 4) + src_face * FACE_WORDS;
-                auto* to = dst + face * FACE_WORDS + r * FACE_COLS;
-                for (uint32_t j = 0; j < FACE_COLS; ++j) {
-                    to[j] = from[j];
-                }
-            }
-        }
-        w_buf.push_back(1);  // rows 16..31 of the tile are never read
-    }
-
-    // Then Q_BATCH units of q per barrier. The next group's state is read ahead, with the first batch at least one
-    // unit into the current group: by then the compute's split of the current group (after the group's first q
-    // features) has started and frees cb_s without waiting on this reader, and the state still lands no later than
-    // the batch holding the next group's first unit.
-    uint32_t next_group = (first / rt_count + 1) * rt_count;
-    for (uint32_t u0 = first + batch(first); u0 < end; u0 += Q_BATCH) {
-        const uint32_t n = batch(u0);
-        DeviceZoneScopedN("RD-Q");
-        const uint32_t current = next_group - rt_count > first ? next_group - rt_count : first;
-        const bool prefetch = next_group < end && u0 >= current + 1;
-        read_q(u0, n);
-        if (prefetch) {
-            read_state(next_group / rt_count);
-        }
         noc.async_read_barrier();
         q_buf.push_back(n * HEAD_TILES);
-        if (prefetch) {
-            s_buf.push_back(STATE_TILES);
-            next_group += rt_count;
-        }
     }
 }
