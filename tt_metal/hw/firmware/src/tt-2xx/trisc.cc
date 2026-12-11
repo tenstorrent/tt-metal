@@ -263,6 +263,8 @@ extern "C" std::uint32_t _start1() {
     std::uint32_t hartid = internal_::read_hw_thread_idx();
     std::uint32_t neo_id = internal_::get_neo_id();
     std::uint32_t trisc_id = internal_::get_trisc_id();
+    // On at reset, but a kernel may turn it off: re-enable before this TRISC's first MMIO write.
+    ckernel::set_ttsync_enables<ckernel::TRACK_ALL>(trisc_id);
     volatile tt_l1_ptr std::uint8_t* const trisc_run =
         &((tt_l1_ptr mailboxes_t*)(MEM_MAILBOX_BASE + MEM_L1_UNCACHED_BASE))
              ->subordinate_sync.map[hartid];  // first entry is for NCRISC
