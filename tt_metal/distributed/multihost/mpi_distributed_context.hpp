@@ -5,7 +5,7 @@
 #pragma once
 
 #include <mpi.h>
-#include <atomic>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <vector>
@@ -15,6 +15,7 @@ namespace tt::tt_metal::distributed::multihost {
 
 class MPIContext;
 class MPIRequest;
+class MpiWait;
 
 class MPIDistributedException : public DistributedException {
 public:
@@ -50,7 +51,10 @@ public:
     bool active() const override;
 
 private:
-    mutable MPI_Request req_{};
+    enum class Poll { Once, UntilComplete };
+    std::optional<Status> poll(Poll mode, OperationTimeout timeout);
+    std::unique_ptr<MpiWait> progress_;
+    MPI_Request req_{};
     MPI_Group group_{MPI_GROUP_NULL};
     bool done_{};
 };

@@ -72,6 +72,7 @@ struct RankFailure {
     int code;
     std::string reason;
 };
+bool has_local_failure() noexcept;
 bool is_terminating() noexcept;
 /// For a terminating rank, use the first local failure or the status of the received STOP.
 RankFailure teardown_outcome();

@@ -203,8 +203,13 @@ public:
         comm(comm), what(what), timeout(timeout), request_group(group) {}
 
     void check(WaitRequest kind = WaitRequest::Collective, MPI_Request* request = nullptr);
-    bool wrapper_interrupted(int rc, const char* call);
-    bool test(MPI_Request& request, MPI_Status* status);
+    void check_result(int rc, const char* call, WaitRequest kind = WaitRequest::Collective);
+    bool test_once(MPI_Request& request, MPI_Status* status, WaitRequest kind);
+    void begin_wait(OperationTimeout budget) {
+        what = "wait";
+        start = Clock::now();
+        timeout = budget;
+    }
     void wait_for_request(
         MPI_Request& request, WaitRequest kind = WaitRequest::Collective, MPI_Status* status = MPI_STATUS_IGNORE);
 
@@ -228,9 +233,17 @@ private:
     rank_control::PeerExitCursor peer_exits{};
     std::optional<rank_control::PeerExit> peer;
 
-    bool interrupted() {
-        if (job_stop::is_terminating() || peer) {
-            return true;
+    enum class Interruption { None, Stopping, PeerExit, Deadline, MissingReport };
+    Interruption interruption();
+    // MPI may report failure before the wrapper delivers STOP or NOTIFY. Keep the first observation
+    // across test() calls, including when MPI_Test has already cleared the native request handle.
+    int peer_error = MPI_SUCCESS;
+    const char* failed_call = nullptr;
+    Clock::time_point wrapper_deadline{};
+    void observe_result(int rc, const char* call);
+    void read_peer_exit() {
+        if (peer) {
+            return;
         }
         while (auto event = peer_exits.next()) {
             MPI_Group world, group = request_group;
@@ -246,10 +259,9 @@ private:
             }
             if (local != MPI_UNDEFINED) {
                 peer = std::move(event);
-                return true;
+                return;
             }
         }
-        return false;
     }
 };
 
@@ -308,36 +320,80 @@ static std::string failed_peers(MPI_Comm comm) {
             " and no stop reached this rank within 2 s");
 }
 
-// A rank's dispatcher handles STOP even inside MPI. A pending call also checks for
-// recoverable peer exits, a previously reported local failure, or its own deadline.
-void MpiWait::check(WaitRequest kind, MPI_Request* request) {
-    bool can_unwind = kind != WaitRequest::Collective;
-    MPI_Request* cancellable = kind == WaitRequest::PointToPoint ? request : nullptr;
-    if (!interrupted() && (!timeout || Clock::now() - start < *timeout)) {
+// Freeing a request handle does not release MPI's use of its buffer. Before returning control to
+// the owner, prove completion; if that is impossible, leave the process with its storage intact.
+static void finish_interrupted_p2p(MPI_Request& request, bool timeout_reported) {
+    if (request == MPI_REQUEST_NULL) {
         return;
     }
+    int done = 0;
+    if (MPI_Cancel(&request) == MPI_SUCCESS) {
+        // A timed-out rank already reported failure. Its peers are now stopping, so MPI can finish
+        // a rendezvous send as they disconnect. Allow bounded progress before the terminal fallback.
+        const auto until = MpiWait::Clock::now() + std::chrono::seconds(2);
+        do {
+            const int rc = MPI_Test(&request, &done, MPI_STATUS_IGNORE);
+            if (request == MPI_REQUEST_NULL || (rc == MPI_SUCCESS && done)) {
+                return;
+            }
+            if (!timeout_reported || rc != MPI_SUCCESS) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } while (MpiWait::Clock::now() < until);
+    }
+    if (!job_stop::is_terminating()) {
+        rank_control::fail(1, "unable to complete interrupted MPI point-to-point request");
+    }
+    rank_process::teardown();
+}
+
+MpiWait::Interruption MpiWait::interruption() {
+    if (job_stop::is_terminating()) {
+        return Interruption::Stopping;
+    }
+    read_peer_exit();
+    if (peer) {
+        return Interruption::PeerExit;
+    }
+    const auto now = Clock::now();
+    if (timeout && now - start >= *timeout) {
+        return Interruption::Deadline;
+    }
+    if (peer_error != MPI_SUCCESS && now >= wrapper_deadline) {
+        return Interruption::MissingReport;
+    }
+    return Interruption::None;
+}
+
+void MpiWait::check(WaitRequest kind, MPI_Request* request) {
+    const auto cause = interruption();
+    if (cause == Interruption::None) {
+        return;
+    }
+    std::string reason;
+    if (cause == Interruption::Deadline) {
+        reason = fmt::format("{} did not complete within {} s (a peer is wedged or gone)", what, timeout->count());
+        rank_control::fail(1, reason);
+    }
+    if (kind == WaitRequest::PointToPoint) {
+        finish_interrupted_p2p(*request, cause == Interruption::Deadline);
+    }
     if (job_stop::stop_signal_seen()) {
-        // A buffer must remain alive until MPI completes its request, even after cancellation.
-        if (cancellable && *cancellable != MPI_REQUEST_NULL) {
-            int done = 0;
-            can_unwind = MPI_Cancel(cancellable) == MPI_SUCCESS &&
-                         MPI_Test(cancellable, &done, MPI_STATUS_IGNORE) == MPI_SUCCESS && done;
-        }
-        if (!can_unwind) {
+        if (kind == WaitRequest::Collective) {
             rank_process::teardown();
         }
         if (::gettid() == ::getpid()) {
             owner_handles_stop = true;
         }
     }
-    if (cancellable && *cancellable != MPI_REQUEST_NULL) {
-        MPI_Cancel(cancellable);
-        MPI_Request_free(cancellable);
+    if (cause == Interruption::Deadline) {
+        throw std::runtime_error("[MPIContext] " + reason);
     }
     if (job_stop::is_terminating()) {
         throw std::runtime_error(std::string("[MPIContext] ") + what + " abandoned, the job is stopping");
     }
-    if (peer) {
+    if (cause == Interruption::PeerExit) {
         int rank = 0;
         MPI_Comm_rank(comm, &rank);
         throw PeerExitError(
@@ -346,38 +402,43 @@ void MpiWait::check(WaitRequest kind, MPI_Request* request) {
             peer->exit_code,
             "[MPIContext] rank " + std::to_string(rank) + ": " + what + " abandoned, " + peer->describe());
     }
-    const std::string reason =
-        fmt::format("{} did not complete within {} s (a peer is wedged or gone)", what, timeout->count());
-    rank_control::fail(1, reason);
-    throw std::runtime_error("[MPIContext] " + reason);
+    throw_peer_failed(comm, peer_error, failed_call);
 }
 
-// MPI can detect a lost peer before its wrapper delivers STOP or NOTIFY.
-bool MpiWait::wrapper_interrupted(int rc, const char* call) {
-    if (rc == MPI_SUCCESS || !peer_failed_error(rc) || !job_stop::in_rank_wrapper()) {
-        return false;
+void MpiWait::observe_result(int rc, const char* call) {
+    if (rc == MPI_SUCCESS) {
+        return;
     }
-    const auto until = Clock::now() + std::chrono::seconds(2);
-    while (!interrupted()) {
-        if (timeout && Clock::now() - start >= *timeout) {
-            return true;
-        }
-        if (Clock::now() >= until) {
-            throw_peer_failed(comm, rc, call);
-        }
+    if (!peer_failed_error(rc) || !job_stop::in_rank_wrapper()) {
+        mpi_check(rc, call);
+    }
+    peer_error = rc;
+    failed_call = call;
+    wrapper_deadline = Clock::now() + std::chrono::seconds(2);
+}
+
+// A posting or communicator-creation error has no pending request to poll for a wrapper report.
+void MpiWait::check_result(int rc, const char* call, WaitRequest kind) {
+    observe_result(rc, call);
+    while (peer_error != MPI_SUCCESS) {
+        check(kind);
         pause();
     }
-    return true;
 }
 
-bool MpiWait::test(MPI_Request& req, MPI_Status* status) {
-    int done = 0;
-    const int rc = MPI_Test(&req, &done, status);
-    if (wrapper_interrupted(rc, "MPI_Test")) {
-        return false;
+bool MpiWait::test_once(MPI_Request& req, MPI_Status* status, WaitRequest kind) {
+    if (peer_error == MPI_SUCCESS) {
+        int done = 0;
+        observe_result(MPI_Test(&req, &done, status), "MPI_Test");
+        if (done && peer_error == MPI_SUCCESS) {
+            if (job_stop::stop_signal_seen()) {
+                check(WaitRequest::Completed);
+            }
+            return true;
+        }
     }
-    mpi_check(rc, "MPI_Test");
-    return done != 0;
+    check(kind, &req);
+    return false;
 }
 
 void MpiWait::wait_for_request(MPI_Request& req, WaitRequest kind, MPI_Status* status) {
@@ -392,14 +453,7 @@ void MpiWait::wait_for_request(MPI_Request& req, WaitRequest kind, MPI_Status* s
             --interruptible_waits;
         }
     });
-    for (;;) {
-        if (test(req, status)) {
-            if (job_stop::stop_signal_seen()) {
-                check(WaitRequest::Completed);
-            }
-            return;
-        }
-        check(kind, &req);
+    while (!test_once(req, status, kind)) {
         pause();
     }
 }
@@ -432,24 +486,28 @@ MPIRequest::~MPIRequest() {
     }
 }
 
-Status MPIRequest::wait(OperationTimeout timeout) {
-    MPI_Status status{};
-    MpiWait(MPI_COMM_WORLD, "wait", timeout, group_).wait_for_request(req_, WaitRequest::PointToPoint, &status);
-    done_ = true;
+Status MPIRequest::wait(OperationTimeout timeout) { return poll(Poll::UntilComplete, timeout).value(); }
 
-    int count = 0;
-    MPI_CHECK(MPI_Get_count(&status, MPI_CHAR, &count));
-    return Status{Rank(status.MPI_SOURCE), Tag(status.MPI_TAG), count};
-}
+std::optional<Status> MPIRequest::test() { return poll(Poll::Once, std::nullopt); }
 
-std::optional<Status> MPIRequest::test() {
-    MPI_Status status{};
-    MpiWait wait{MPI_COMM_WORLD, "test", std::nullopt, group_};
-    if (!wait.test(req_, &status)) {
-        wait.check(WaitRequest::PointToPoint, &req_);
-        return std::nullopt;
+std::optional<Status> MPIRequest::poll(Poll mode, OperationTimeout timeout) {
+    if (!progress_) {
+        progress_ = std::make_unique<MpiWait>(MPI_COMM_WORLD, "test", std::nullopt, group_);
     }
-
+    MPI_Status status{};
+    try {
+        if (mode == Poll::UntilComplete) {
+            progress_->begin_wait(timeout);
+            progress_->wait_for_request(req_, WaitRequest::PointToPoint, &status);
+        } else if (!progress_->test_once(req_, &status, WaitRequest::PointToPoint)) {
+            return std::nullopt;
+        }
+    } catch (...) {
+        done_ = req_ == MPI_REQUEST_NULL;
+        progress_.reset();
+        throw;
+    }
+    progress_.reset();
     done_ = true;
     int count = 0;
     MPI_CHECK(MPI_Get_count(&status, MPI_CHAR, &count));
@@ -457,11 +515,11 @@ std::optional<Status> MPIRequest::test() {
 }
 
 void MPIRequest::cancel() {
-    if (done_ || req_ == MPI_REQUEST_NULL) {
-        return;
+    if (req_ != MPI_REQUEST_NULL) {
+        MPI_CHECK(MPI_Cancel(&req_));
+        (void)wait();
     }
-    MPI_CHECK(MPI_Cancel(&req_));
-    MPI_CHECK(MPI_Request_free(&req_));
+    progress_.reset();
     done_ = true;
 }
 
@@ -723,10 +781,7 @@ void MPIContext::barrier(OperationTimeout timeout) const {
     wait.check(WaitRequest::Barrier);
     MPI_Request req{};
     const int rc = MPI_Ibarrier(comm_, &req);
-    if (wait.wrapper_interrupted(rc, "MPI_Ibarrier")) {
-        wait.check(WaitRequest::Barrier);
-    }
-    mpi_check(rc, "MPI_Ibarrier");
+    wait.check_result(rc, "MPI_Ibarrier", WaitRequest::Barrier);
     try {
         wait.wait_for_request(req, WaitRequest::Barrier);
     } catch (const PeerExitError&) {
@@ -1061,8 +1116,7 @@ static int run_leaveable(
     for (;;) {
         if (state->done.load(std::memory_order_acquire)) {
             if (state->rc != MPI_SUCCESS) {
-                wait.wrapper_interrupted(state->rc, what);
-                wait.check();
+                wait.check_result(state->rc, what);
             }
             out = state->out;
             return state->rc;
@@ -1213,7 +1267,7 @@ std::size_t MPIContext::snoop_incoming_msg_size(Rank source, Tag tag, OperationT
     // A polled probe, for the same reason as wait_for_request: a blocking MPI_Probe never returns on a signal.
     MpiWait wait{comm_, "probe", timeout};
     for (int found = 0; found == 0;) {
-        MPI_CHECK(MPI_Iprobe(*source, *tag, comm_, &found, &status));
+        wait.check_result(MPI_Iprobe(*source, *tag, comm_, &found, &status), "MPI_Iprobe");
         if (found == 0) {
             wait.check();
             wait.pause();

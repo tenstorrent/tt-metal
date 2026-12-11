@@ -54,7 +54,11 @@ skips `MPI_Finalize`. Other uncaught C++ exceptions, a blocked native operation 
 and a signal during MPI initialization or finalization can still require immediate exit.
 A clean rank still enters its usual finalize fence. A job-wide stop can interrupt that fence.
 ULFM can report a peer failure before the wrapper delivers its event. The MPI adapter gives the wrapper
-up to two seconds and otherwise reports the world ranks MPI knows have failed.
+up to two seconds, bounded by the operation deadline, and otherwise reports the world ranks MPI knows
+have failed. Each asynchronous request remembers the first MPI failure across calls to `test()`; each poll
+returns immediately while waiting for the wrapper report. If a peer exit interrupts a pending send or
+receive, the rank confirms MPI has released the buffer before raising `PeerExitError`. If it cannot
+establish completion, it reports a terminal failure and exits.
 
 - A blocking context operation accepts an optional timeout. For example, C++ callers can use
   `ctx.barrier(std::chrono::seconds{5})` and Python callers can use `ttnn.distributed_context_barrier(timeout_seconds=5)`.

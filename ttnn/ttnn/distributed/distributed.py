@@ -780,7 +780,13 @@ def _install_rank_hooks():
             # The wrapper and PRRTE can both deliver this STOP. Keep a second delivery from
             # interrupting finally or the native destructors during interpreter shutdown.
             signal.signal(signum, signal.SIG_IGN)
-            if exiting_after_peer or isinstance(sys.exc_info()[1], KeyboardInterrupt):
+            # Our own failure report also triggers job-wide STOP. Preserve the original
+            # exception when CPython delivers that echo on return from the native wait.
+            if (
+                exiting_after_peer
+                or isinstance(sys.exc_info()[1], KeyboardInterrupt)
+                or ttnn._ttnn.multi_device.has_local_rank_failure()
+            ):
                 return
             raise SystemExit(128 + signum)
         if exiting_after_peer or os.getpid() != _rank_pid:

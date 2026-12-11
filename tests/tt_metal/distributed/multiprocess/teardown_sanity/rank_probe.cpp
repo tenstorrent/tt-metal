@@ -23,6 +23,7 @@
 
 #include <cxxabi.h>
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -295,11 +296,54 @@ void collectives(const DistributedContext& ctx, OperationTimeout timeout) {
                     timeout);
             });
         }
-    } else if (COLL == "recover") {
-        // the survivors of a peer's exit in notify mode: the barrier throws PeerExitError, the survivors shrink the
-        // world to themselves (revoke_and_shrink, a collective) and the next barrier works on it
+    } else if (COLL == "poll_lost_peer") {
+        // The victim and its wrapper die together. MPI reports the failure but no NOTIFY will arrive.
+        std::array<std::byte, 16> buffer{};
+        auto request = ctx.irecv(buffer, Rank{VICTIM}, Tag{7});
+        using Clock = std::chrono::steady_clock;
+        const auto started = Clock::now();
+        timed("coll_poll_lost_peer", [&] {
+            while (true) {
+                const auto before = Clock::now();
+                try {
+                    if (request->test()) {
+                        throw std::runtime_error("failed receive reported completion");
+                    }
+                } catch (...) {
+                    if (Clock::now() - before > std::chrono::seconds(1)) {
+                        throw std::runtime_error("test() blocked waiting for the wrapper report");
+                    }
+                    throw;
+                }
+                if (Clock::now() - before > std::chrono::seconds(1)) {
+                    throw std::runtime_error("test() blocked waiting for the wrapper report");
+                }
+                if (timeout && Clock::now() - started >= std::chrono::seconds(1)) {
+                    mark("polled_before_deadline");
+                    timed("coll_wait_after_poll", [&] { (void)request->wait(timeout); });
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        });
+    } else if (COLL == "recover" || COLL == "recover_receive") {
         if (!is_victim()) {
-            timed("coll_barrier", barrier);
+            if (COLL == "recover_receive") {
+                std::array<std::byte, 16> buffer{};
+                // Receive from a live rank (self). Only the wrapper event for the third rank can end it.
+                auto request = ctx.irecv(buffer, Rank{rank}, Tag{7});
+                try {
+                    (void)request->wait();
+                    throw std::runtime_error("unmatched receive completed");
+                } catch (const PeerExitError& error) {
+                    if (request->active() || error.peer_rank() != VICTIM) {
+                        throw std::runtime_error("peer exit left the receive active or named the wrong peer");
+                    }
+                    mark("receive_buffer_released");
+                }
+            } else {
+                timed("coll_barrier", barrier);
+            }
             // The interrupted wait read this event. A workload reader can still see it exactly once.
             rank_control::PeerExitCursor cursor;
             const auto peer = cursor.next();
