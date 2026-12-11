@@ -41,6 +41,7 @@ from ._state_dict import (
     check_undeclared_fusion,
     collect_model,
     collect_optimizer,
+    frozen_param_names,
     live_group_members,
     local_coords,
     mesh_device,
@@ -568,11 +569,12 @@ def load(
         if optimizer is not None:
             state_live, _ = collect_optimizer(optimizer, live_model)
             live.extend(state_live)
+        excluded = frozen_param_names(live_model) if trainable_only else set()
         if trainable_only:
             live = only_trainable(live)
-        return live, set(local_coords())
+        return live, excluded, set(local_coords())
 
-    live, local = group.phase("collecting the live tensors", collect)
+    live, excluded, local = group.phase("collecting the live tensors", collect)
     by_key = {lt.key: lt for lt in live}
     roles = {"param", "buffer"} | ({"optimizer_state"} if optimizer is not None else set())
     saved_trainable_only = bool(index.trainable_only)
@@ -598,7 +600,7 @@ def load(
         for key, kplan in plan.keys.items():
             check_undeclared_fusion(by_key[key], kplan.entry)
         if optimizer is not None:
-            check_param_groups(optimizer, index.scalars, strict)  # before anything is placed
+            check_param_groups(optimizer, index.scalars, strict, excluded=excluded)  # before anything is placed
         return plan
 
     files = _DataFiles()
@@ -610,7 +612,7 @@ def load(
         report = {
             "keys": sorted({kp.entry.key for kp in plan.keys.values()}),
             "has_param": any(lt.info.role == "param" for lt in live),
-            "members": live_group_members(optimizer) if optimizer is not None else {},
+            "members": live_group_members(optimizer, excluded=excluded) if optimizer is not None else {},
             "in_part": in_part,
             "whole_of_part": whole_of_part,
         }
@@ -627,10 +629,11 @@ def load(
             if trainable_only and not any(report["has_param"] for report in reports):
                 raise CheckpointError("trainable_only: no parameter of the model requires a gradient")
             union_used = {key for report in reports for key in report["keys"]}
-            if strict and optimizer is not None:
+            unexpected = unexpected_keys(index, union_used, roles)
+            if strict and optimizer is not None and not unexpected:
                 check_member_union(index.scalars, [report["members"] for report in reports])
             checkers = elect_checkers(index, [(report["in_part"], report["whole_of_part"]) for report in reports])
-            verdict = {"unexpected": unexpected_keys(index, union_used, roles), "checkers": checkers}
+            verdict = {"unexpected": unexpected, "checkers": checkers}
             return checked_payload(json.dumps(verdict).encode(), "the unexpected keys and the elected checkers")
 
         verdict = json.loads(group.broadcast(group.phase("judging the unexpected entries", judge)))

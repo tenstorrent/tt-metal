@@ -12,6 +12,7 @@ padded weight is cut at its logical row count.
 import ml_dtypes
 import numpy as np
 import pytest
+import ttnn
 from dcp_oracle import per_shard_fused
 from tp_block import device_slices, gathered_fsdp_stack, make_adamw, train_step
 
@@ -19,7 +20,7 @@ import ttml
 import ttml.distributed_checkpointing as dcp
 import ttml.distributed_checkpointing._canonical as canonical_module
 from ttml.fsdp import _ShardedState
-from ttml.modules import AbstractModuleBase, ColumnParallelLinear, LinearLayer
+from ttml.modules import AbstractModuleBase, Buffer, ColumnParallelLinear, LinearLayer
 
 pytestmark = [pytest.mark.requires_device, pytest.mark.timeout(1800)]
 
@@ -35,6 +36,8 @@ class _Fused(AbstractModuleBase):
         self.head = ColumnParallelLinear(DIM, 64, has_bias=False, gather_output=True)
         self.head.weight.checkpoint_layout = {"logical_extent": (2, LOGICAL_ROWS)}
         self.inp = LinearLayer(DIM, DIM)
+        bias = np.arange(DIM, dtype=np.float32).reshape(1, 1, 1, DIM) * 0.01
+        self.expert_bias = Buffer(ttml.autograd.Tensor.from_numpy(bias, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16))
 
     def forward(self, x):
         return self.head(self.inp(x))
@@ -106,9 +109,10 @@ def test_trainable_only_saves_and_loads_only_what_is_trained(tp_mesh, tmp_path, 
     model = _Fused()
     params = model.parameters()
     # Build the optimizer before freezing so AdamW allocates moments for the frozen parameters too, exercising
-    # only_trainable's param_ref filter.
+    # only_trainable's param_ref filter and structural param-group scalar filtering. Freeze qkv and inp/bias so
+    # trained spans both a TP-sharded parameter (head/weight) and a replicated parameter (inp/weight).
     optimizer = make_adamw(params)
-    frozen = [n for n in params if "qkv" in n or "head" in n]
+    frozen = [n for n in params if "qkv" in n or n.endswith("inp/bias")]
     for name in frozen:
         params[name].set_requires_grad(False)
     trained = [n for n in params if n not in frozen]
@@ -116,20 +120,25 @@ def test_trainable_only_saves_and_loads_only_what_is_trained(tp_mesh, tmp_path, 
 
     ckpt = str(tmp_path / "trained")
     dcp.save(ckpt, model=model, optimizer=optimizer, trainable_only=True)
-    keys = set(dcp.read_index(ckpt).entries)
-    assert {k for k in keys if k.startswith("model/")} == {f"model/{n}" for n in trained}
+    index = dcp.read_index(ckpt)
+    keys = set(index.entries)
+    buffer_keys = {k for k, e in index.entries.items() if e.role == "buffer"}
+    assert any(k.endswith("/expert_bias") for k in buffer_keys), "buffers must be retained under trainable_only"
+    assert {k for k in keys if k.startswith("model/") and index.entries[k].role == "param"} == {
+        f"model/{n}" for n in trained
+    }
     assert not any(frozen_name in key for key in keys for frozen_name in frozen)
-    assert dcp.read_index(ckpt).trainable_only is True
+    assert index.trainable_only is True
 
-    # Save a full checkpoint before mutating the frozen head so loading it with trainable_only=True, strict=False
+    # Save a full checkpoint before mutating a frozen parameter so loading it with trainable_only=True, strict=False
     # genuinely tests that frozen parameters are left untouched.
     full_ckpt = str(tmp_path / "full")
     dcp.save(full_ckpt, model=model, optimizer=optimizer)
 
     saved = {n: _as_float(a) for n, a in dcp.canonical_parameters(model, names=trained)}
-    head = next(n for n in frozen if n.endswith("head/weight"))
-    mutated_head = np.ones((1, 1, LOGICAL_ROWS, DIM), dtype=np.float32) * 3.0
-    dcp.assign_canonical(model, {head: mutated_head})
+    qkv = next(n for n in frozen if n.endswith("qkv/weight"))
+    mutated_qkv = np.ones((1, 1, sum(SEGMENTS), DIM), dtype=np.float32) * 3.0
+    dcp.assign_canonical(model, {qkv: mutated_qkv})
     frozen_after_mutation = {n: _as_float(a) for n, a in dcp.canonical_parameters(model, names=frozen)}
     train_step(model, optimizer, DIM)  # moves the trained parameters away from the checkpoint
     after_step = {n: _as_float(a) for n, a in dcp.canonical_parameters(model, names=trained)}
@@ -141,10 +150,10 @@ def test_trainable_only_saves_and_loads_only_what_is_trained(tp_mesh, tmp_path, 
     with expect_error(dcp.UnexpectedKeyError, "full checkpoint saved with trainable_only=False"):
         dcp.load(full_ckpt, model=model, optimizer=optimizer, trainable_only=True)
     # Loading a trainable_only checkpoint with trainable_only=True before freezing the base:
-    params[head].set_requires_grad(True)
+    params[qkv].set_requires_grad(True)
     with expect_error(dcp.MissingKeyError, "freeze the parameters it leaves out"):
         dcp.load(ckpt, model=model, optimizer=optimizer, trainable_only=True)
-    params[head].set_requires_grad(False)
+    params[qkv].set_requires_grad(False)
     # Loading a trainable_only checkpoint when a saved entry is now frozen in the live model:
     params[trained[0]].set_requires_grad(False)
     with expect_error(dcp.UnexpectedKeyError, "some checkpoint entries are frozen in the live model"):
@@ -161,8 +170,15 @@ def test_trainable_only_saves_and_loads_only_what_is_trained(tp_mesh, tmp_path, 
     for name, array in dcp.canonical_parameters(model, names=trained):
         np.testing.assert_array_equal(_as_float(array), after_step[name], err_msg=name)
 
-    # Loading the full checkpoint (which holds the pre-mutation head) with trainable_only=True, strict=False restores
-    # only the trained parameters and leaves the mutated frozen head untouched.
+    # Resuming a checkpoint saved with a built-before-freezing optimizer into a fresh trainable-only optimizer works.
+    trainable_opt = make_adamw({n: params[n] for n in trained})
+    dcp.load(ckpt, model=model, optimizer=trainable_opt, trainable_only=True)
+    train_step(model, trainable_opt, DIM)
+    for name, array in dcp.canonical_parameters(model, names=trained):
+        np.testing.assert_array_equal(_as_float(array), after_step[name], err_msg=name)
+
+    # Loading the full checkpoint (which holds the pre-mutation qkv) with trainable_only=True, strict=False restores
+    # only the trained parameters and leaves the mutated frozen qkv untouched.
     dcp.load(full_ckpt, model=model, optimizer=optimizer, trainable_only=True, strict=False)
     for name, array in dcp.canonical_parameters(model, names=trained):
         np.testing.assert_array_equal(_as_float(array), saved[name], err_msg=name)

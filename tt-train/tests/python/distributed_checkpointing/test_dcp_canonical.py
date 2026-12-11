@@ -27,7 +27,15 @@ from ttml.distributed_checkpointing._errors import (
     LayoutError,
 )
 from ttml.distributed_checkpointing._layouts import Identity, Pad, fused_segments
-from ttml.distributed_checkpointing._state_dict import LiveTensor, only_trainable
+from ttml.distributed_checkpointing._state_dict import (
+    LiveTensor,
+    check_member_union,
+    check_param_groups,
+    filter_trainable_scalars,
+    frozen_param_names,
+    live_group_members,
+    only_trainable,
+)
 
 TP2_ROWS = world([R(), S(2)], (1, 2))  # a column-parallel weight: rows split over two devices
 ROWS2_COLS2 = world([S(2), S(3)], (2, 2))
@@ -335,19 +343,33 @@ def test_live_canonical_apis_refuse_undeclared_tp_fused_weight(expect_error, mon
         dcp.assign_canonical(object(), {"layer/kv_linear/weight": np.zeros((1, 1, 64, 32), np.float32)})
 
 
-def test_iter_and_canonical_validate_role_and_names(tmp_path, expect_error):
-    """``iter_canonical`` refuses unknown roles, and both canonical readers refuse a bare ``str``/``bytes`` for
-    ``names`` instead of iterating its characters."""
+def test_iter_and_canonical_validate_role_and_names(tmp_path, expect_error, monkeypatch):
+    """``iter_canonical`` refuses unknown or non-string roles, canonical readers refuse bare ``str``/``bytes``/
+    ``bytearray`` or non-string elements in ``names``, and ``assign_canonical`` refuses non-string keys before
+    resharding."""
     canonical = arange((1, 1, 32, 32))
     path = _write(tmp_path, {"model/w": (canonical, TP2_ROWS, Identity(), canonical.shape)})
     with expect_error(ValueError, "role"):
         list(dcp.iter_canonical(path, role="params"))
+    with expect_error(ValueError, "role"):
+        list(dcp.iter_canonical(path, role=["param"]))
     with expect_error(TypeError, "str"):
         list(dcp.iter_canonical(path, names="w"))
     with expect_error(TypeError, "bytes"):
         list(dcp.iter_canonical(path, names=b"w"))
+    with expect_error(TypeError, "bytearray"):
+        list(dcp.iter_canonical(path, names=bytearray(b"w")))
+    with expect_error(TypeError, "only str"):
+        list(dcp.iter_canonical(path, names=["w", 123]))
     with expect_error(TypeError, "str"):
         list(dcp.canonical_parameters(object(), names="w"))
+    with expect_error(TypeError, "only str"):
+        list(dcp.canonical_parameters(object(), names=["w", 123]))
+    resharded = []
+    monkeypatch.setattr(canonical_module, "reshard_fsdp_modules", lambda model: (resharded.append(True), [])[1])
+    with expect_error(CheckpointError, "parameter names must be str"):
+        dcp.assign_canonical(object(), {1: canonical, "w": canonical})
+    assert resharded == []
 
 
 def test_iter_canonical_defaults_role_by_prefix(tmp_path, expect_error):
@@ -404,7 +426,7 @@ def test_canonical_apis_resolve_tied_weight_aliases(tmp_path, expect_error, monk
     monkeypatch.setattr(canonical_module, "collect_model", lambda model: live)
     monkeypatch.setattr(canonical_module, "local_coords", lambda: [(0, 0)])
     monkeypatch.setattr(canonical_module, "mesh_device", lambda: SimpleNamespace(shape=(1, 1)))
-    monkeypatch.setattr(canonical_module, "_read_live", lambda lt, chunks: (reads.append(lt.key), arr)[1])
+    monkeypatch.setattr(canonical_module, "_read_live", lambda lt, chunks: (reads.append(lt.key), arr.copy())[1])
 
     assert [n for n, _ in dcp.canonical_parameters(object())] == ["embedding/weight"]
     reads.clear()
@@ -414,13 +436,17 @@ def test_canonical_apis_resolve_tied_weight_aliases(tmp_path, expect_error, monk
     assert reads == ["model/embedding/weight"]
 
     reads.clear()
-    both = list(dcp.canonical_parameters(object(), names=["embedding/weight", "head/weight"]))
-    assert [n for n, _ in both] == ["embedding/weight", "head/weight"]
+    # Mutating the first yielded alias in place during streaming must not corrupt the subsequent alias.
+    streamed = []
+    for i, (n, a) in enumerate(dcp.canonical_parameters(object(), names=["embedding/weight", "head/weight"])):
+        if i == 0:
+            a *= 10.0
+        streamed.append((n, a))
+    assert [n for n, _ in streamed] == ["embedding/weight", "head/weight"]
     assert reads == ["model/embedding/weight"]  # read once even when both aliases are requested
-    # Aliases after the first receive an independent copy so in-place edits do not alias.
-    assert not np.shares_memory(both[0][1], both[1][1])
-    both[1][1][0, 0, 0, 0] = -999.0
-    np.testing.assert_array_equal(both[0][1], arr)
+    assert not np.shares_memory(streamed[0][1], streamed[1][1])
+    np.testing.assert_array_equal(streamed[0][1], arr * 10.0)
+    np.testing.assert_array_equal(streamed[1][1], arr)
 
     placed = []
     monkeypatch.setattr(canonical_module, "_place", lambda lt, shards, device, local: placed.append(lt.key))
@@ -456,12 +482,16 @@ def test_canonical_apis_resolve_tied_weight_aliases(tmp_path, expect_error, monk
     assert chunk_reads == ["model/embedding/weight"]
 
     chunk_reads.clear()
-    both_ckpt = list(dcp.iter_canonical(path, names=["embedding/weight", "head/weight"]))
-    assert [n for n, _ in both_ckpt] == ["embedding/weight", "head/weight"]
+    streamed_ckpt = []
+    for i, (n, a) in enumerate(dcp.iter_canonical(path, names=["embedding/weight", "head/weight"])):
+        if i == 0:
+            a *= 10.0
+        streamed_ckpt.append((n, a))
+    assert [n for n, _ in streamed_ckpt] == ["embedding/weight", "head/weight"]
     assert chunk_reads == ["model/embedding/weight"]
-    assert not np.shares_memory(both_ckpt[0][1], both_ckpt[1][1])
-    both_ckpt[1][1][0, 0, 0, 0] = -999.0
-    np.testing.assert_array_equal(both_ckpt[0][1], arr)
+    assert not np.shares_memory(streamed_ckpt[0][1], streamed_ckpt[1][1])
+    np.testing.assert_array_equal(streamed_ckpt[0][1], arr * 10.0)
+    np.testing.assert_array_equal(streamed_ckpt[1][1], arr)
 
     # Requesting a tied alias under a sub-prefix that differs from the primary key's prefix also resolves it.
     ((sub_name, sub_got),) = dcp.iter_canonical(path, prefix="model/head/", names=["weight"])
@@ -586,12 +616,14 @@ def test_assign_canonical_refuses_lossy_overflowing_and_non_finite_conversions(e
     and out-of-range integer casts before placing any parameter."""
     single = world([R(), R()], (1, 1))
     shape = (1, 1, 4, 4)
-    placed = []
+    placed: dict[str, np.ndarray] = {}
     monkeypatch.setattr(canonical_module, "reshard_fsdp_modules", lambda model: [])
     monkeypatch.setattr(canonical_module, "local_coords", lambda: [(0, 0)])
     monkeypatch.setattr(canonical_module, "mesh_device", lambda: SimpleNamespace(shape=(1, 1)))
     monkeypatch.setattr(canonical_module, "check_label_unchanged", lambda lt, when: None)
-    monkeypatch.setattr(canonical_module, "_place", lambda lt, shards, device, local: placed.append(lt.key))
+    monkeypatch.setattr(
+        canonical_module, "_place", lambda lt, shards, device, local: placed.__setitem__(lt.key, shards[()])
+    )
 
     # Two parameters ("a" valid, "b" bad) ensure every refusal happens before any placement.
     bf16_live = [
@@ -601,30 +633,36 @@ def test_assign_canonical_refuses_lossy_overflowing_and_non_finite_conversions(e
     valid_bf16 = np.ones(shape, dtype=ml_dtypes.bfloat16)
     monkeypatch.setattr(canonical_module, "collect_model", lambda model: bf16_live)
 
-    # float16 and big-endian float32 convert cleanly to BF16.
-    dcp.assign_canonical(object(), {"a": np.ones(shape, dtype=np.float16), "b": np.ones(shape, dtype=">f4")})
-    assert placed == ["model/a", "model/b"]
+    # float16 and big-endian float32 convert cleanly to native BF16 carrier bytes (uint16).
+    f16_vals = (np.arange(16, dtype=np.float16).reshape(shape) - 4) * np.float16(0.5)
+    be_f32_vals = (np.arange(16, dtype=">f4").reshape(shape) + 1.25).astype(">f4")
+    dcp.assign_canonical(object(), {"a": f16_vals, "b": be_f32_vals})
+    assert list(placed) == ["model/a", "model/b"]
+    assert placed["model/a"].dtype == np.uint16
+    assert placed["model/b"].dtype == np.uint16
+    np.testing.assert_array_equal(placed["model/a"].view(ml_dtypes.bfloat16), f16_vals.astype(ml_dtypes.bfloat16))
+    np.testing.assert_array_equal(placed["model/b"].view(ml_dtypes.bfloat16), be_f32_vals.astype(ml_dtypes.bfloat16))
     placed.clear()
 
     # float64 -> BF16 silent downcast is refused.
     with expect_error(dcp.DtypeMismatchError, "refusing silent downcast"):
         dcp.assign_canonical(object(), {"a": valid_bf16, "b": np.ones(shape, dtype=np.float64)})
-    assert placed == []
+    assert placed == {}
 
     # Integer and bool arrays -> floating parameter are refused.
     with expect_error(dcp.DtypeMismatchError, "cannot convert"):
         dcp.assign_canonical(object(), {"a": valid_bf16, "b": np.ones(shape, dtype=np.int32)})
-    assert placed == []
+    assert placed == {}
     with expect_error(dcp.DtypeMismatchError, "cannot convert"):
         dcp.assign_canonical(object(), {"a": valid_bf16, "b": np.ones(shape, dtype=np.bool_)})
-    assert placed == []
+    assert placed == {}
 
     # Finite float32 overflowing BF16 max (~3.39e38) to inf is refused.
     overflow_f32 = np.full(shape, 3.4e38, dtype=np.float32)
     assert np.all(np.isfinite(overflow_f32))
     with expect_error(dcp.DtypeMismatchError, "overflows to non-finite"):
         dcp.assign_canonical(object(), {"a": valid_bf16, "b": overflow_f32})
-    assert placed == []
+    assert placed == {}
 
     # Non-finite inputs (NaN / Inf) are refused for both float32 and exact-dtype bfloat16 arrays.
     for bad in (
@@ -633,18 +671,38 @@ def test_assign_canonical_refuses_lossy_overflowing_and_non_finite_conversions(e
     ):
         with expect_error(CheckpointError, "non-finite"):
             dcp.assign_canonical(object(), {"a": valid_bf16, "b": bad})
-        assert placed == []
+        assert placed == {}
 
-    # F32 target also refuses float64 downcast and integer arrays.
+    # F32 target accepts big-endian float32 (normalized to native) and refuses float64 / integer arrays.
     f32_live = [LiveTensor("model/w", SimpleNamespace(), info("model/w", single, shape, Identity(), dtype="F32"))]
     monkeypatch.setattr(canonical_module, "collect_model", lambda model: f32_live)
+    dcp.assign_canonical(object(), {"w": be_f32_vals})
+    assert placed["model/w"].dtype == np.dtype(np.float32)
+    np.testing.assert_array_equal(placed["model/w"], be_f32_vals.astype(np.float32))
+    placed.clear()
     with expect_error(dcp.DtypeMismatchError, "refusing silent downcast"):
         dcp.assign_canonical(object(), {"w": np.ones(shape, dtype=np.float64)})
     with expect_error(dcp.DtypeMismatchError, "cannot convert"):
         dcp.assign_canonical(object(), {"w": np.ones(shape, dtype=np.int32)})
-    assert placed == []
+    assert placed == {}
 
-    # Integer targets refuse floats, bools, and out-of-range / sign-wrapping integers before any placement.
+    # Integer targets accept big-endian ints (normalized to native) and refuse floats, bools, timedelta64,
+    # and out-of-range / sign-wrapping integers before any placement.
+    i32_live = [LiveTensor("model/w", SimpleNamespace(), info("model/w", single, shape, Identity(), dtype="I32"))]
+    monkeypatch.setattr(canonical_module, "collect_model", lambda model: i32_live)
+    be_i32_vals = np.arange(-8, 8, dtype=">i4").reshape(shape)
+    dcp.assign_canonical(object(), {"w": be_i32_vals})
+    assert placed["model/w"].dtype == np.dtype(np.int32)
+    np.testing.assert_array_equal(placed["model/w"], be_i32_vals.astype(np.int32))
+    placed.clear()
+    for td_dtype in ("timedelta64[ns]", "timedelta64[s]"):
+        with expect_error(dcp.DtypeMismatchError, "cannot convert"):
+            dcp.assign_canonical(object(), {"w": np.arange(16, dtype=td_dtype).reshape(shape)})
+    if hasattr(np.dtypes, "StringDType"):
+        with expect_error(dcp.DtypeMismatchError, "cannot convert"):
+            dcp.assign_canonical(object(), {"w": np.full(shape, "x", dtype=np.dtypes.StringDType())})
+    assert placed == {}
+
     int_live = [
         LiveTensor("model/a", SimpleNamespace(), info("model/a", single, shape, Identity(), dtype="U8")),
         LiveTensor("model/b", SimpleNamespace(), info("model/b", single, shape, Identity(), dtype="U8")),
@@ -653,19 +711,66 @@ def test_assign_canonical_refuses_lossy_overflowing_and_non_finite_conversions(e
     monkeypatch.setattr(canonical_module, "collect_model", lambda model: int_live)
     with expect_error(dcp.DtypeMismatchError, "cannot convert"):
         dcp.assign_canonical(object(), {"a": valid_u8, "b": np.ones(shape, dtype=np.float32)})
-    assert placed == []
+    assert placed == {}
     with expect_error(dcp.DtypeMismatchError, "cannot convert"):
         dcp.assign_canonical(object(), {"a": valid_u8, "b": np.ones(shape, dtype=np.bool_)})
-    assert placed == []
+    assert placed == {}
     with expect_error(dcp.DtypeMismatchError, "out of range"):
         dcp.assign_canonical(object(), {"a": valid_u8, "b": np.full(shape, -1, dtype=np.int32)})
-    assert placed == []
+    assert placed == {}
     with expect_error(dcp.DtypeMismatchError, "out of range"):
         dcp.assign_canonical(object(), {"a": valid_u8, "b": np.full(shape, 256, dtype=np.int32)})
-    assert placed == []
+    assert placed == {}
 
     i8_live = [LiveTensor("model/w", SimpleNamespace(), info("model/w", single, shape, Identity(), dtype="I8"))]
     monkeypatch.setattr(canonical_module, "collect_model", lambda model: i8_live)
     with expect_error(dcp.DtypeMismatchError, "out of range"):
         dcp.assign_canonical(object(), {"w": np.full(shape, 200, dtype=np.uint8)})
-    assert placed == []
+    assert placed == {}
+
+
+def test_trainable_only_filters_frozen_params_from_optimizer_param_groups():
+    """``frozen_param_names`` and ``filter_trainable_scalars`` strip frozen parameter FQNs (including tied aliases)
+    from ``optimizer/param_groups.<g>.params``, so a ``trainable_only`` save and load agree whether the optimizer was
+    built before freezing or over only the trainable parameters."""
+    live = [
+        SimpleNamespace(
+            key="model/train_w",
+            info=SimpleNamespace(role="param", live_keys=("model/train_w",)),
+            tensor=SimpleNamespace(get_requires_grad=lambda: True),
+        ),
+        SimpleNamespace(
+            key="model/frozen_w",
+            info=SimpleNamespace(role="param", live_keys=("model/frozen_w", "model/frozen_alias")),
+            tensor=SimpleNamespace(get_requires_grad=lambda: False),
+        ),
+        SimpleNamespace(
+            key="model/buf",
+            info=SimpleNamespace(role="buffer", live_keys=("model/buf",)),
+            tensor=SimpleNamespace(get_requires_grad=lambda: False),
+        ),
+    ]
+    excluded = frozen_param_names(live)
+    assert excluded == {"frozen_w", "frozen_alias"}
+
+    raw_scalars = {
+        "optimizer/steps": 5,
+        "optimizer/num_param_groups": 1,
+        "optimizer/param_groups.0.params": "train_w\nfrozen_w\nfrozen_alias",
+    }
+    saved_scalars = filter_trainable_scalars(raw_scalars, excluded)
+    assert saved_scalars["optimizer/param_groups.0.params"] == "train_w"
+    assert saved_scalars["optimizer/steps"] == 5
+
+    # Scenario A: saved with built-before-freezing optimizer, loaded with trainable-only optimizer.
+    trainable_opt = SimpleNamespace(get_state_dict=lambda: {"num_param_groups": 1, "param_groups.0.params": "train_w"})
+    check_param_groups(trainable_opt, saved_scalars, strict=True, excluded=excluded)
+    check_member_union(saved_scalars, [live_group_members(trainable_opt, excluded=excluded)])
+
+    # Scenario B: saved with trainable-only optimizer, loaded with built-before-freezing optimizer (strict and non-strict).
+    full_opt = SimpleNamespace(
+        get_state_dict=lambda: {"num_param_groups": 1, "param_groups.0.params": "train_w\nfrozen_w"}
+    )
+    for strict in (True, False):
+        check_param_groups(full_opt, saved_scalars, strict=strict, excluded=excluded)
+    check_member_union(saved_scalars, [live_group_members(full_opt, excluded=excluded)])
