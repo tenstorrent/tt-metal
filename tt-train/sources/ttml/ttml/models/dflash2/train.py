@@ -562,7 +562,7 @@ def main(argv=None):
     )
     log(f"{len(data.train)} train / {len(data.heldout)} held-out sequences; {steps_per_epoch} steps per epoch")
 
-    os.environ.setdefault(
+    mgd = os.environ.setdefault(
         "TT_MESH_GRAPH_DESC_PATH",
         os.path.join(
             get_tt_metal_runtime_root(),
@@ -572,6 +572,8 @@ def main(argv=None):
             f"bh_galaxy_{args.dp}_{args.tp}_ring_ring.textproto",
         ),
     )
+    if not os.path.isfile(mgd):
+        raise FileNotFoundError(f"no mesh graph descriptor for --dp {args.dp} --tp {args.tp}: {mgd}")
     from .tap_ingest import command_queues
 
     ttml.open_device_mesh(ttml.Mesh((args.dp, args.tp), ("dp", "tp")), num_command_queues=command_queues())
