@@ -31,9 +31,15 @@ import pytest
 import torch
 
 import ttnn
-from models.common.utility_functions import is_wormhole_b0
+from models.common.utility_functions import is_quasar, is_wormhole_b0
 
 
+@pytest.mark.xfail(
+    condition=is_quasar(),
+    reason="Debug probe, not expected to pass: the stem-sized input needs 3.67 MB per core and runs out of L1 "
+    "on the 2-core grid",
+    strict=False,
+)
 @pytest.mark.timeout(1200)
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
 def test_quasar_conv2d_unpack_tilize_probe(mesh_device):

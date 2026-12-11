@@ -850,6 +850,12 @@ def is_quasar():
     return "quasar" in ARCH_NAME
 
 
+def is_ttsim():
+    """True when running on ttsim, the software chip simulator (TT_METAL_SIMULATOR names a libttsim .so file).
+    The hardware emulators set TT_METAL_SIMULATOR to a folder instead."""
+    return os.environ.get("TT_METAL_SIMULATOR", "").endswith(".so")
+
+
 def is_blackhole():
     ARCH_NAME = ttnn.get_arch_name()
     return "blackhole" in ARCH_NAME

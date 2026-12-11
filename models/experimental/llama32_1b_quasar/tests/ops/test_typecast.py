@@ -34,7 +34,14 @@ _CAST_SITES = [
 @U.with_default_mesh()
 @pytest.mark.parametrize(
     "name, src_dtype, tgt_dtype, pcc",
-    [pytest.param(*s, id=s[0]) for s in _CAST_SITES],
+    [
+        pytest.param(
+            *s,
+            id=s[0],
+            marks=[U.xfail_on_quasar("Quasar has no bfloat8_b format")] if ttnn.bfloat8_b in s[1:3] else [],
+        )
+        for s in _CAST_SITES
+    ],
 )
 def test_typecast(ttnn_mesh_device, reset_seeds, name, src_dtype, tgt_dtype, pcc):
     mesh = ttnn_mesh_device

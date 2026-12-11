@@ -43,6 +43,7 @@ def _compute_kernel_config():
     )
 
 
+@U.xfail_on_quasar("layernorm_distributed only builds Wormhole/Blackhole compute settings so far")
 @U.with_default_mesh()
 @pytest.mark.parametrize(
     "shape",

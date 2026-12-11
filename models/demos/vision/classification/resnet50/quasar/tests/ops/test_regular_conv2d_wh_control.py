@@ -33,6 +33,7 @@ import pytest
 import torch
 
 import ttnn
+from models.common.utility_functions import is_quasar
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 PCC = 0.98
@@ -168,6 +169,10 @@ _CASES = [
 _IDS = ["stem4x4_pure", "stem4x4_bias_relu", "wide_n256_4x4_bias_relu", "relu_3x3_bias", "stem7x7_s2"]
 
 
+@pytest.mark.skipif(
+    is_quasar(),
+    reason="Wormhole-only control: runs the mainline ttnn.conv2d, which has no Quasar port",
+)
 @pytest.mark.timeout(1200)
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
 @pytest.mark.parametrize("case", _CASES, ids=_IDS)

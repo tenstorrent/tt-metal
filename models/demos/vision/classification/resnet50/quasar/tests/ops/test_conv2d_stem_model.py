@@ -37,7 +37,7 @@ import pytest
 import torch
 
 import ttnn
-from models.common.utility_functions import _nearest_y
+from models.common.utility_functions import _nearest_y, is_quasar, is_ttsim
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 
@@ -45,7 +45,27 @@ from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 # batch=1 (emulator / small-grid) PASSES: the stem fits L1 in one slice (num_slices=1 -> L1_FULL). batch=16
 # (the WH full-model config) does NOT fit, so the stem takes the DRAM height-slicing path -- which is where
 # the WH full-model stem diverges (op002 stem_conv1 PCC ~0.52). Run the batch-16 case on WH to reproduce.
-@pytest.mark.parametrize("batch_size", [1, 16])
+@pytest.mark.parametrize(
+    "batch_size",
+    [
+        # The stem's fold uses the sharded transpose, whose Quasar address-generator path ttsim doesn't model;
+        # ttsim aborts the whole pytest process, so skip there (an xfail can't catch the abort).
+        pytest.param(
+            1,
+            marks=pytest.mark.skipif(
+                is_ttsim(), reason="ttsim doesn't model the Quasar address generator used by the sharded transpose"
+            ),
+        ),
+        pytest.param(
+            16,
+            marks=pytest.mark.xfail(
+                condition=is_quasar(),
+                reason="Expected: Wormhole repro case; the batch-16 input doesn't fit L1 on the 2-core Quasar grid",
+                strict=False,
+            ),
+        ),
+    ],
+)
 def test_quasar_conv2d_stem_model(mesh_device, batch_size):
     device = mesh_device
     torch.manual_seed(0)

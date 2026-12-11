@@ -37,7 +37,7 @@ import pytest
 import torch
 
 import ttnn
-from models.common.utility_functions import is_wormhole_b0
+from models.common.utility_functions import is_quasar, is_wormhole_b0
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 PCC = 0.999
@@ -298,9 +298,24 @@ def _id4(cfg):
     return f"{k[0]}x{k[1]}_{ic}to{oc}_s{s}_{h}x{w}_dram{ns}"
 
 
+# The experiment's answer for these layer4 convs is "no": DRAM slicing doesn't shrink the weights, and on the
+# 2-core grid their weight buffers don't fit in L1 (TT_FATAL ring_bytes <= unreserved_l1_size).
+_DRAM_SLICE_L1_XFAIL = pytest.mark.xfail(
+    condition=is_quasar(),
+    reason="Expected: DRAM slicing doesn't shrink layer4 weights; they overflow L1 on the 2-core grid",
+    strict=False,
+)
+
+
+def _dram_param(cfg):
+    ic, oc, h, w, k, s, p, ns, _ = cfg
+    weights_overflow = k == (3, 3) or (ic, oc, s) == (1024, 2048, 2)
+    return pytest.param(cfg, id=_id4(cfg), marks=[_DRAM_SLICE_L1_XFAIL] if weights_overflow else [])
+
+
 @pytest.mark.timeout(1200)
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
-@pytest.mark.parametrize("cfg", _LAYER4_DRAM, ids=[_id4(c) for c in _LAYER4_DRAM])
+@pytest.mark.parametrize("cfg", [_dram_param(c) for c in _LAYER4_DRAM])
 def test_quasar_conv2d_layer4_dram_sliced(mesh_device, cfg):
     """Layer4 convs via the DRAM output-height-slicing path. See the module docstring: this ANSWERS whether DRAM
     slicing is a viable layer4 route (it only helps activation footprint, not the weights fit or the fused hang)."""
