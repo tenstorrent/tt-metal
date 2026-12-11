@@ -74,10 +74,10 @@ def test_large_read_only_file_backed_tensor_upload(tmp_path, device):
     file_name = tmp_path / "large_read_only.tensorbin"
     ttnn.dump_tensor(str(file_name), host_tensor)
 
-    # With a device that can pin host memory, load_tensor reads the shards into reused staging buffers
-    # before uploading; without one it maps the file O_RDONLY, PROT_READ | MAP_SHARED (MAP_PRIVATE where
-    # the filesystem refuses a shared mapping). Either way the result must match.
-    device_tensor = ttnn.load_tensor(str(file_name), device=device)
+    # A host load opens the file O_RDONLY and maps it PROT_READ | MAP_SHARED (MAP_PRIVATE where the
+    # filesystem refuses a shared mapping), so the upload starts from that read-only mapping. Loading
+    # straight onto a device that can pin would read into writable staging buffers instead.
+    device_tensor = ttnn.to_device(ttnn.load_tensor(str(file_name)), device)
     result = ttnn.to_torch(device_tensor)
     assert torch.equal(result, torch_tensor)
 
