@@ -60,6 +60,10 @@ void copy_runtimes_from_L1(struct RuntimeParams* temp_args)
 
 int main(void)
 {
+#if defined(ARCH_QUASAR)
+    // Enable TTSync (as tt-metal's trisc.cc does)
+    ckernel::set_ttsync_enables<ckernel::TRACK_ALL>(ckernel::TRISC_ID);
+#endif
 #if defined(ARCH_QUASAR) && !defined(TT_METAL_TTSIM)
     // Raise the memory-access timeout from the 65536-cycle reset value: a long wait (big MOP, long unpack) would otherwise
     // fire it, the queued stores and Tensix pushes are dropped and the kernel computes with missing instructions. Match
