@@ -691,6 +691,7 @@ def test_window_softmax(mesh_device, tokens, globals_rows):
 # Stage 4 kernel tests kept in their own files, collected here so the `ops` job step runs them.
 from models.tt_dit.tests.models.openvdn.test_kernels_readout_openvdn import (  # noqa: E402, F401
     test_readout_fused_kernel,
+    test_sfpu_exhaustive,
 )
 from models.tt_dit.tests.models.openvdn.test_kernels_stats_openvdn import (  # noqa: E402, F401
     test_delta_solve_joint_text,

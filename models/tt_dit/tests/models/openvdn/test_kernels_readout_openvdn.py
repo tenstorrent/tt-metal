@@ -364,3 +364,74 @@ def test_readout_fused_kernel(mesh_device):
         probe_ms = _traced_ms(mesh_device, fused(skip=skip))
         logger.info(f"readout fused probe, without {what}: {probe_ms * 1e3:.1f} us traced per launch")
     assert not failures, "; ".join(failures)
+
+
+def _bf16_ulp(y: torch.Tensor) -> torch.Tensor:
+    """The bf16 unit in the last place at |y| (normal range)."""
+    e = torch.floor(torch.log2(y.abs().clamp(min=1e-38)))
+    return torch.pow(2.0, e - 7)
+
+
+def _near_tie(exact: torch.Tensor, frac: float = 1 / 16) -> torch.Tensor:
+    """Whether `exact` lies within `frac` bf16 ulp of a rounding midpoint between two bf16 values."""
+    ulp = _bf16_ulp(exact)
+    pos = (exact.abs() / ulp) % 1.0  # position within the bf16 step, midpoint 0.5
+    return (pos - 0.5).abs() < frac
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+def test_sfpu_exhaustive(mesh_device):
+    """vdn_sfpu.h's fast SiLU and sigmoid over all 65,536 bf16 inputs (the finite ones): max error vs float64 at most
+    1/16 bf16 ulp before rounding, and the bf16-rounded outputs equal the library's except at near-ties (counted);
+    the gate multiply bf16(a g) vs mul_binary_tile + typecast_tile on random operands."""
+    from models.tt_dit.models.transformers.openvdn import kernels_openvdn as kernels
+
+    bits = torch.arange(65536, dtype=torch.int32).to(torch.int16).view(torch.bfloat16).float()
+    x = bits[torch.isfinite(bits)]
+    x = x[(x == 0) | (x.abs() >= 2.0**-126)]  # no subnormals (flushed on the SFPU)
+    n = x.numel()
+    pad = (-n) % 1024
+    xp = torch.cat([x, torch.zeros(pad)]).reshape(1, 1, -1, 32)
+    x_tt = _to_device(xp, mesh_device)
+    xd = x.double()
+    failures = []
+
+    def run(mode, b=None):
+        return ttnn.to_torch(kernels.sfpu_probe(x_tt, b, mode)).float().reshape(-1)[:n]
+
+    for name, mode_lib, mode_fast, mode_raw, exact in (
+        ("silu", 0, 1, 1, xd * torch.sigmoid(xd)),
+        ("sigmoid", 2, 3, 6, torch.sigmoid(xd)),
+    ):
+        lib, fast, raw = run(mode_lib), run(mode_fast), run(mode_raw)
+        ok = exact.abs() >= 2.0**-120  # error relative to the bf16 step where the step is a normal number
+        err_ulps = ((raw.double() - exact).abs() / _bf16_ulp(exact))[ok]
+        worst = err_ulps.max().item()
+        lib_b, fast_b = lib.bfloat16().float(), fast.bfloat16().float()
+        differ = lib_b != fast_b
+        ties = _near_tie(exact)
+        logger.info(
+            f"{name} over {n} bf16 inputs: max error {worst:.4f} bf16 ulp (<= 1/16 = 0.0625); rounded outputs differ "
+            f"from the library's at {int(differ.sum())} inputs, {int((differ & ~ties).sum())} of them not within 1/16 "
+            f"ulp of a tie; library's own max error {((lib.double() - exact).abs() / _bf16_ulp(exact))[ok].max().item():.4f} ulp"
+        )
+        if worst > 1 / 16:
+            failures.append(f"{name}: max error {worst:.4f} bf16 ulp")
+        if int((differ & ~ties).sum()):
+            failures.append(f"{name}: {int((differ & ~ties).sum())} rounded outputs differ away from ties")
+
+    gen = torch.Generator().manual_seed(5)
+    a = torch.randn(1, 1, 256, 256, generator=gen)
+    g = torch.sigmoid(torch.randn(1, 1, 256, 256, generator=gen)).bfloat16().float()
+    a_tt, g_tt = _to_device(a, mesh_device), _to_device(g, mesh_device)
+    mine = ttnn.to_torch(kernels.sfpu_probe(a_tt, g_tt, 4)).float()
+    lib = ttnn.to_torch(kernels.sfpu_probe(a_tt, g_tt, 5)).float()
+    prod = a.double() * g.double()
+    differ = mine != lib
+    logger.info(
+        f"gate multiply over {a.numel()}: {int(differ.sum())} differ from mul_binary_tile + typecast_tile, "
+        f"{int((differ & ~_near_tie(prod, 1 / 1024)).sum())} of them away from exact ties"
+    )
+    if int((differ & ~_near_tie(prod, 1 / 1024)).sum()):
+        failures.append("gate multiply differs away from ties")
+    assert not failures, "; ".join(failures)
