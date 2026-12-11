@@ -631,8 +631,9 @@ class TtPi07:
         return ttnn.from_torch(t, dtype, layout=ttnn.TILE_LAYOUT, device=dev)
 
     def input_dtype(self, key):
-        """The fused expert attention reads the additive suffix mask as bf4 (0 and -1e9 survive block floats)."""
-        return ttnn.bfloat4_b if key == "suffix_mask" and self.fused_attn else ttnn.bfloat16
+        """The fused expert attention reads the additive suffix masks (cond, and uncond with CFG: suffix_mask_u) as bf4
+        (0 and -1e9 survive block floats)."""
+        return ttnn.bfloat4_b if key in ("suffix_mask", "suffix_mask_u") and self.fused_attn else ttnn.bfloat16
 
     def _shard_rows(self, t, dtype=ttnn.bfloat16):
         """[1, 1, tp*sp_rows, n] host tensor -> chip c holds rows [c*sp_rows, (c+1)*sp_rows) (tile layout)."""

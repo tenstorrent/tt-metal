@@ -2120,3 +2120,17 @@ D: CD, DB, AD) and the schedule ended at ~474 us. Now A -> C, A -> D and C -> D 
 Not kept: B's 1-frame plain-layer SDPA at HiFi2 / bf16 DST / 128-256 chunks (132 -> 102 us alone, PCC 0.99974 vs
 0.99982): full policy unchanged (67.6 ms), B's own layers are not what row 0 waits on.
 Row 0 with no exchange at all (timing only): 41.4 ms vs 43.2 with it (before this change).
+
+### 2026-12-11: the CFG uncond pass's suffix mask in bf4 too (full policy 67.2 -> 66.1 ms, denoise 24.6 -> 23.5)
+
+A denoise-stage profile showed the expert attention at ~32 us per layer in the cond pass and ~45 us in the uncond
+pass, every other op identical. `TtPi07.input_dtype` uploaded only `suffix_mask` as bf4 for the fused attention
+(which is NoC-bound and reads the mask with K and V); the uncond pass's `suffix_mask_u` (added with CFG) stayed bf16,
+4x the mask bytes. Both are bf4 now (0 and -1e9 are exact in bf4, outputs unchanged). With CFG the uncond chain trails
+the cond chain by one stage, and a slower uncond stage (~65 us per 5 layers) outran the hop slack, so the uncond pass
+set the step time: denoise -1.1 ms.
+
+| Full policy, 16 chips | e2e | row 0 | denoise | throughput | Actions PCC (new noise) | d = 0, β = 0 |
+|---|---|---|---|---|---|---|
+| h on every MEM transfer | 67.2 ms | 42.6 | 24.6 | 46.0 | 0.99913 (0.99928) | 0.99950 |
+| **+ bf4 uncond mask** | **66.1** (min 66.0) | 42.6 | **23.5** | **44.7** | 0.99913 (0.99928) | 0.99950 |
