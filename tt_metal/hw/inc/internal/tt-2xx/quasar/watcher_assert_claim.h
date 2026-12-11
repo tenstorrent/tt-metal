@@ -19,7 +19,7 @@ inline bool watcher_assert_claim_at_l1(uint32_t claim_l1_addr) {
 #endif
     uint64_t hart;
     asm volatile("csrr %0, mhartid" : "=r"(hart));
-    const uint32_t ret_slot = MEM_SEM_CAS_RET_BASE + static_cast<uint32_t>(hart) * 4;
+    const uint32_t ret_slot = MEM_WATCHER_CAS_RET_BASE + static_cast<uint32_t>(hart) * 4;
     volatile uint32_t* ret = reinterpret_cast<volatile uint32_t*>(MEM_L1_UNCACHED_BASE + ret_slot);
     // Waits for this CAS's response rather than the outstanding count, which a stuck earlier transaction holds up.
     // The claim word never holds no_response.

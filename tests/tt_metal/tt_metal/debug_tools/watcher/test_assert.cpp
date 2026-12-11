@@ -796,5 +796,9 @@ TEST_F(MeshWatcherFixture, QuasarAssertClaimDmTriscRace) {
     if (MetalContext::instance().hal().get_arch() != tt::ARCH::QUASAR) {
         GTEST_SKIP() << "Quasar only";
     }
+    const auto& rtoptions = MetalContext::instance().rtoptions();
+    if (!rtoptions.get_noc_att_map().has_value() && rtoptions.get_quasar_noc_api_version() < 2) {
+        GTEST_SKIP() << "The DM claim needs the NoC CAS, which NoC API v1 lacks";
+    }
     this->RunTestOnDevice(RunAssertClaimRaceTest, this->devices_[0]);
 }
