@@ -9,8 +9,6 @@ recipe lives in exactly one place. The 4-chip variant (`test_ring_indexer_score_
 directly and keeps its own copy of `_open_ccl` (no (2,4)->(1,4) submesh carve).
 """
 
-import gc
-
 import torch
 
 import ttnn
@@ -84,10 +82,6 @@ def _open_ring4_ccl(trace_region_size: int = 0):
     existing caller is unchanged)."""
     rows, cols = ring_parent_shape()
     assert cols >= RING, f"ring-of-4 needs a system mesh with axis-1 >= {RING}; got {rows}x{cols}"
-    # An expected error's traceback (expect_error) forms a reference cycle that keeps the previous test's frame, and
-    # the mesh objects in it, alive until the cyclic collector runs; the fabric config cannot change while they hold
-    # devices open.
-    gc.collect()
     ttnn.set_fabric_config(
         ttnn.FabricConfig.FABRIC_2D,
         ttnn.FabricReliabilityMode.STRICT_INIT,

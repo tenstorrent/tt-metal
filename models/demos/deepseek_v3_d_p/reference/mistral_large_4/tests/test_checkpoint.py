@@ -64,10 +64,7 @@ def test_reader_reads_a_written_checkpoint(tmp_path, expect_error):
     expected = fp8.float() * scale.repeat_interleave(128, 0)[:130].repeat_interleave(128, 1)
     assert torch.equal(reader.tensor("layers.0.feed_forward.w1.weight"), expected)
     assert torch.equal(reader.lerope_alpha(), tensors["lerope.alpha"].float())
-    token_ids = torch.tensor([[6, 0], [3, 3]])
-    assert torch.equal(reader.embedding(token_ids), embedding.float()[token_ids])
-    with expect_error(IndexError, "outside vocabulary"):
-        reader.embedding(torch.tensor([7]))
+    assert torch.equal(reader.tensor("tok_embeddings.weight"), embedding.float())
     with expect_error(KeyError, "feed_forward.w2"):
         reader.tensor("layers.0.feed_forward.w2.weight")
 
@@ -154,6 +151,4 @@ def test_model_level_tensors(checkpoint):
     dims = checkpoint.dims
     assert checkpoint.lerope_alpha().shape == (dims.qk_rope_head_dim // 2,)
     assert checkpoint.final_norm().shape == (dims.hidden_size,)
-    rows = checkpoint.embedding(torch.tensor([[1, 2, dims.vocab_size - 1]]))
-    assert rows.shape == (1, 3, dims.hidden_size) and torch.isfinite(rows).all()
-    assert not torch.equal(rows[0, 0], rows[0, 1])
+    assert checkpoint.tensor("tok_embeddings.weight").shape == (dims.vocab_size, dims.hidden_size)

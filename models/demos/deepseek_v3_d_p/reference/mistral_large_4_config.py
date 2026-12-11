@@ -153,8 +153,8 @@ def mistral_large_4_hf_config(max_seq: int = 8192):
 
     Hand-built rather than read via ``AutoConfig``: the pinned transformers has no ``mistral_large4``,
     the checkpoint nests ``rope_theta`` and the YaRN block under ``rope_parameters`` where ttMLA reads
-    a top-level ``rope_theta`` and a DeepSeek-shaped ``rope_scaling`` dict, and its
-    ``quantization_config`` sits on the outer (multimodal) config.
+    a top-level ``rope_theta`` and a DeepSeek-shaped ``rope_scaling`` dict. The checkpoint's fp8 blocks are read by
+    the ML4 checkpoint reader, so the config carries no ``quantization_config``.
 
     The three per-layer schedules (``indexer_types``, ``no_rope_layers``, ``kv_source_layers``) have
     one entry per layer and are read by layer index.
@@ -225,19 +225,4 @@ def mistral_large_4_hf_config(max_seq: int = 8192):
         topk_group=C.NUM_LIMITED_GROUPS,
         routed_scaling_factor=C.ROUTE_SCALE,
         final_logit_softcapping=C.FINAL_LOGIT_SOFTCAPPING,
-        # fp8 (e4m3) in 128x128 blocks; the listed modules stay unquantized (config.json).
-        quantization_config={
-            "quant_method": "fp8",
-            "activation_scheme": "dynamic",
-            "weight_block_size": [128, 128],
-            "modules_to_not_convert": [
-                "model.vision_tower",
-                "model.multi_modal_projector",
-                "lm_head",
-                "kv_b_proj",
-                "indexer.wk",
-                "indexer.weights_proj",
-                "kv_a_proj_with_mqa",
-            ],
-        },
     )

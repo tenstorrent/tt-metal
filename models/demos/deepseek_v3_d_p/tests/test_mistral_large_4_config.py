@@ -114,11 +114,6 @@ def test_hf_config_carries_the_fields_the_device_reads():
         "mscale_all_dim": 1.0,
     }
     assert (cfg.ssmax_scaling, cfg.lerope) == (True, True)
-    assert cfg.quantization_config["quant_method"] == "fp8"
-    assert cfg.quantization_config["weight_block_size"] == [128, 128]
-    assert {"kv_b_proj", "indexer.wk", "indexer.weights_proj", "kv_a_proj_with_mqa", "lm_head"} <= set(
-        cfg.quantization_config["modules_to_not_convert"]
-    )
     # One source: the schedules on the HF config are the config class's.
     assert cfg.indexer_types == MistralLarge4Config.indexer_types()
     assert cfg.no_rope_layers == MistralLarge4Config.no_rope_layers()
@@ -143,8 +138,6 @@ def test_hf_config_equals_the_checkpoint_config_on_disk():
     for key in ("factor", "original_max_position_embeddings", "beta_fast", "beta_slow"):
         assert cfg["rope_scaling"][key] == rope[key], key
     assert rope["attention_factor"] == 1.0  # what mla_disable_yarn_mscale states
-    for key, value in cfg["quantization_config"].items():
-        assert checkpoint["quantization_config"][key] == value, key
 
 
 # ---------------------------------------------------------------------------

@@ -120,26 +120,6 @@ class ML4Checkpoint:
         scale = self._read(native_name[: -len("weight")] + "qscale_weight")
         return dequantize_fp8_blocks(raw, scale, self.dtype)
 
-    def embedding(self, token_ids: torch.Tensor) -> torch.Tensor:
-        """Rows of the token embedding table for ``token_ids`` (any shape), without reading the table."""
-        entry, data_start, path = self._entry("tok_embeddings.weight")
-        if entry["dtype"] != "BF16":
-            raise ValueError(f"unexpected embedding dtype {entry['dtype']}")
-        vocab, hidden = entry["shape"]
-        row_bytes = 2 * hidden
-        flat = token_ids.reshape(-1).tolist()
-        rows = torch.empty(len(flat), hidden, dtype=torch.bfloat16)
-        fd = os.open(path, os.O_RDONLY)
-        try:
-            for i, token in enumerate(flat):
-                if not 0 <= token < vocab:
-                    raise IndexError(f"token id {token} outside vocabulary of {vocab}")
-                offset = data_start + entry["data_offsets"][0] + token * row_bytes
-                rows[i] = torch.frombuffer(_pread_exact(fd, row_bytes, offset), dtype=torch.bfloat16)
-        finally:
-            os.close(fd)
-        return rows.reshape(*token_ids.shape, hidden).to(self.dtype)
-
     def lerope_alpha(self) -> torch.Tensor:
         """Learned log-scale of the RoPE inverse frequencies, ``[qk_rope_head_dim / 2]``, shared by all layers."""
         return self.tensor("lerope.alpha")
