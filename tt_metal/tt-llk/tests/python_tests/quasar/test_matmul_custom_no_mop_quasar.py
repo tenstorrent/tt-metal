@@ -6,8 +6,9 @@
 Exercises _llk_math_matmul_init_no_mop_ / _llk_math_matmul_block_no_mop_. The MOP-based matmul
 programs BANK0 with [REPLAY(0, len), matmul_op] x FIDELITY_PHASES (matmul_op_last closing the
 last phase); the no-MOP path issues that identical stream from the RISC core so MOP BANK0 stays
-free for a fused op. Same replay image and addrmods, so the golden is the ordinary MatmulGolden
-any mismatch means the hand-issued stream diverged from what the MOP expands to.
+free for a fused op. Same replay image and addrmods, so the golden is the ordinary matmul golden,
+the heavyweight one wherever test_matmul_quasar uses it. Any mismatch means the hand-issued stream
+diverged from what the MOP expands to.
 
 Axes mirror the Blackhole/Wormhole no-MOP test (test_matmul_custom.py): fidelity x format x
 dest_acc x dimensions. Two things differ from that test, both forced by the arch:
@@ -35,6 +36,7 @@ from helpers.constraints import (
 from helpers.data_format_inference import data_formats
 from helpers.device import BootMode
 from helpers.format_config import DataFormat, InputOutputFormat, is_dest_acc_needed
+from helpers.golden_generator.heavyweight.operations import MatmulLayout
 from helpers.golden_generators import (
     MatmulGolden,
     get_golden_generator,
@@ -62,6 +64,10 @@ from helpers.param_config import (
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
+from helpers.test_config import (
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     CRK_TILE_DIMM,
     DEST_SYNC,
@@ -79,6 +85,8 @@ from helpers.tilize_untilize import tilize_block, untilize_block
 from helpers.utils import passed_test, result_tensor
 from quasar.test_matmul_quasar import (
     IndependentMatmulStimuliConfig,
+    heavyweight_golden_applies,
+    heavyweight_matmul_golden,
     matmul_golden_tile_layout,
     matmul_stimuli_spec,
     matmul_tile_shapes,
@@ -140,6 +148,43 @@ def _run_matmul_custom_no_mop(
 
     matmul_dims = generate_tile_dims((input_A_dimensions, input_B_dimensions))
 
+    formats_config = data_formats(
+        input_format=formats.input_format,
+        input_format_B=formats.input_format_B,
+        output_format=formats.output_format,
+        is_fp32_dest_acc_en=dest_acc,
+        num_iterations=1,
+        unpacking_to_dest=False,
+        register_format_hint=formats.register_format_hint,
+    )[0]
+    pack_src_format = formats_config.pack_src
+
+    # What the StimuliConfig below writes to L1: the tensors, unless the golden
+    # has already packed them.
+    stimuli_A, stimuli_B = tilized_A.flatten(), tilized_B.flatten()
+    use_heavyweight = heavyweight_golden_applies(formats)
+    # Bound either way, so a run that reaches the comparison without a golden
+    # fails on the assert instead of a NameError.
+    golden_tensor = None
+    # Golden only for functional runs: perf runs discard it.
+    if use_heavyweight and not is_perf:
+        skip_if_direct_golden_unsupported("the heavyweight matmul golden")
+        if should_compute_direct_golden():
+            (stimuli_A, stimuli_B), golden_tensor = heavyweight_matmul_golden(
+                stimuli_A,
+                stimuli_B,
+                formats=formats,
+                math_fidelity=math_fidelity,
+                dest_acc=dest_acc,
+                unpack_A_dst=formats_config.unpack_A_dst,
+                layout=MatmulLayout(
+                    rt_dim=matmul_dims.rt_dim,
+                    ct_dim=matmul_dims.ct_dim,
+                    kt_dim=matmul_dims.kt_dim,
+                ),
+                transpose=unpack_transpose_faces,
+            )
+
     test_config_kwargs = dict(
         test_name="sources/quasar/matmul_custom_no_mop_quasar_test.cpp",
         formats=formats,
@@ -160,9 +205,9 @@ def _run_matmul_custom_no_mop(
             NUM_FACES_C_DIM(2, 2),
         ],
         variant_stimuli=StimuliConfig(
-            tilized_A.flatten(),
+            stimuli_A,
             formats.input_format,
-            tilized_B.flatten(),
+            stimuli_B,
             formats.input_format,
             formats.output_format,
             tile_count_A=tile_cnt_A,
@@ -184,62 +229,52 @@ def _run_matmul_custom_no_mop(
         configuration.run(perf_report)
         return
 
-    # Golden only for functional runs: perf runs discard it.
-    # MX inputs are quantized onto their lattice by the unpacker, so golden has to see
-    # quantized operands rather than the raw stimuli (mirrors test_matmul_quasar).
-    src_A_golden = src_A
-    src_B_golden = src_B
-    if formats.input_format.is_mx_format():
-        tilized_A_golden = quantize_mx_tensor_chunked(
-            tilized_A.flatten().to(torch.bfloat16), formats.input_format
-        ).reshape(tilized_A.shape)
-        tilized_B_golden = quantize_mx_tensor_chunked(
-            tilized_B.flatten().to(torch.bfloat16), formats.input_format
-        ).reshape(tilized_B.shape)
-        src_A_golden = untilize_block(
-            tilized_A_golden,
-            stimuli_format=formats.input_format,
-            dimensions=input_A_dimensions,
-        )
-        src_B_golden = untilize_block(
-            tilized_B_golden,
-            stimuli_format=formats.input_format,
-            dimensions=input_B_dimensions,
-        )
+    # The old golden, wherever the heavyweight one does not apply.
+    if not use_heavyweight:
+        # MX inputs are quantized onto their lattice by the unpacker, so golden has to see
+        # quantized operands rather than the raw stimuli (mirrors test_matmul_quasar).
+        src_A_golden = src_A
+        src_B_golden = src_B
+        if formats.input_format.is_mx_format():
+            tilized_A_golden = quantize_mx_tensor_chunked(
+                tilized_A.flatten().to(torch.bfloat16), formats.input_format
+            ).reshape(tilized_A.shape)
+            tilized_B_golden = quantize_mx_tensor_chunked(
+                tilized_B.flatten().to(torch.bfloat16), formats.input_format
+            ).reshape(tilized_B.shape)
+            src_A_golden = untilize_block(
+                tilized_A_golden,
+                stimuli_format=formats.input_format,
+                dimensions=input_A_dimensions,
+            )
+            src_B_golden = untilize_block(
+                tilized_B_golden,
+                stimuli_format=formats.input_format,
+                dimensions=input_B_dimensions,
+            )
 
-    # The unpacker transposes B (faces and the elements within each face) on its way into SrcA.
-    if unpack_transpose_faces == Transpose.Yes:
-        src_B_golden = transpose_matmul_b_golden(
-            src_B_golden, formats.input_format, tile_cnt_B, input_B_dimensions
+        # The unpacker transposes B (faces and the elements within each face) on its way into SrcA.
+        if unpack_transpose_faces == Transpose.Yes:
+            src_B_golden = transpose_matmul_b_golden(
+                src_B_golden, formats.input_format, tile_cnt_B, input_B_dimensions
+            )
+
+        generate_golden = get_golden_generator(MatmulGolden)
+        golden_tensor = generate_golden(
+            src_A_golden,
+            src_B_golden,
+            formats.output_format,
+            math_fidelity,
+            input_A_dimensions=input_A_dimensions,
+            input_B_dimensions=input_B_dimensions,
+            # Golden cannot model FPU strided for tilized data computation, so we tilize output after computation
+            tilize=True,
+            input_A_format=formats.input_format,
+            input_B_format=formats.input_format,
+            # For accumulation of results in matmul we require to calculate in pack_src_format.
+            math_format=pack_src_format,
+            dest_acc=dest_acc,
         )
-
-    formats_config = data_formats(
-        input_format=formats.input_format,
-        input_format_B=formats.input_format_B,
-        output_format=formats.output_format,
-        is_fp32_dest_acc_en=dest_acc,
-        num_iterations=1,
-        unpacking_to_dest=False,
-        register_format_hint=formats.register_format_hint,
-    )[0]
-    pack_src_format = formats_config.pack_src
-
-    generate_golden = get_golden_generator(MatmulGolden)
-    golden_tensor = generate_golden(
-        src_A_golden,
-        src_B_golden,
-        formats.output_format,
-        math_fidelity,
-        input_A_dimensions=input_A_dimensions,
-        input_B_dimensions=input_B_dimensions,
-        # Golden cannot model FPU strided for tilized data computation, so we tilize output after computation
-        tilize=True,
-        input_A_format=formats.input_format,
-        input_B_format=formats.input_format,
-        # For accumulation of results in matmul we require to calculate in pack_src_format.
-        math_format=pack_src_format,
-        dest_acc=dest_acc,
-    )
 
     res_from_L1 = configuration.run().result
 
