@@ -53,16 +53,23 @@ constexpr auto max_fp32_mode = ReduceFp32Mode::Accurate;
 #else
 constexpr auto max_fp32_mode = ReduceFp32Mode::Fast;
 #endif
-#ifdef FP32_SFPU_PRE_EXP
 // exp of x - max(x), which is <= 0 or NaN: exp_nonpositive_tile gives exp_tile<false>'s result there, faster.
 ALWI void exp_sub_max_tile(std::uint32_t idst) {
+#ifdef ARCH_QUASAR
+    exp_tile<EXP_APPROX>(idst);
+#else
     if constexpr (EXP_APPROX) {
         exp_tile<true>(idst);
     } else {
         exp_nonpositive_tile(idst);
     }
-}
 #endif
+}
+// exp_sub_max_tile as an eltwise_chain op.
+struct ExpSubMax : ckl::UnaryOp<ExpSubMax, ckl::Dst::D0> {
+    static ALWI void init() { exp_tile_init<EXP_APPROX>(); }
+    static ALWI void exec_impl(uint32_t slot_offset) { exp_sub_max_tile(slot_offset); }
+};
 #ifdef FP32_SFPU_POST_EXP
 constexpr auto sum_fp32_mode = ReduceFp32Mode::Accurate;
 #else
@@ -108,11 +115,7 @@ void calc_numeric_stable(
         dfb_in,
         dfb_max_scaler,
         dfb_max,
-#ifdef FP32_SFPU_PRE_EXP
         compute_kernel_lib::ReduceInputPolicy::WaitCumulativeNoPop,
-#else
-        compute_kernel_lib::ReduceInputPolicy::WaitUpfrontNoPop,
-#endif
         compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT,
         max_fp32_mode>(dfb_in_obj, dfb_max_scaler_obj, dfb_max_obj, compute_kernel_lib::ReduceInputBlockShape::row(Wt));
 
@@ -194,7 +197,7 @@ void calc_numeric_stable(
                 ckl::DataFormatReconfig::Disabled),
             ckl::input(dfb_max, ckl::BroadcastDim::Col, ckl::WaitPolicy::Upfront, ckl::PopPolicy::AtEnd)>{
             dfb_in_obj, dfb_max_obj},
-        ckl::Exp<static_cast<ckl::Approx>(EXP_APPROX), ckl::Dst::D0>{},
+        ExpSubMax{},
         // reuse the exps buffer again, this time in a circular manner
         ckl::PackTile<ckl::output(
             dfb_out,

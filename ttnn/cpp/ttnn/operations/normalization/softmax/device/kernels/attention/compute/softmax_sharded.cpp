@@ -31,6 +31,24 @@
 
 namespace ckl = compute_kernel_lib;
 
+// exp of x - max(x), which is <= 0 or NaN: exp_nonpositive_tile gives exp_tile<false>'s result there, faster.
+ALWI void exp_sub_max_tile(std::uint32_t idst) {
+#ifdef ARCH_QUASAR
+    exp_tile<EXP_APPROX>(idst);
+#else
+    if constexpr (EXP_APPROX) {
+        exp_tile<true>(idst);
+    } else {
+        exp_nonpositive_tile(idst);
+    }
+#endif
+}
+// exp_sub_max_tile as an eltwise_chain op.
+struct ExpSubMax : ckl::UnaryOp<ExpSubMax, ckl::Dst::D0> {
+    static ALWI void init() { exp_tile_init<EXP_APPROX>(); }
+    static ALWI void exec_impl(uint32_t slot_offset) { exp_sub_max_tile(slot_offset); }
+};
+
 #ifdef FP32_SFPU_PRE_EXP
 // Dest tiles 0..aux_dst-1 hold data; aux_dst holds a broadcast or mask operand.
 constexpr std::uint32_t aux_dst = compute_kernel_lib::DEST_AUTO_LIMIT - 1;
@@ -39,14 +57,6 @@ constexpr auto sum_fp32_mode = ReduceFp32Mode::Accurate;
 #else
 constexpr auto sum_fp32_mode = ReduceFp32Mode::Fast;
 #endif
-// exp of x - max(x), which is <= 0 or NaN: exp_nonpositive_tile gives exp_tile<false>'s result there, faster.
-ALWI void exp_sub_max_tile(std::uint32_t idst) {
-    if constexpr (EXP_APPROX) {
-        exp_tile<true>(idst);
-    } else {
-        exp_nonpositive_tile(idst);
-    }
-}
 
 template <typename DFB>
 ALWI void copy_to_aux(DFB& dfb_obj, std::uint32_t tile) {
@@ -230,7 +240,7 @@ ALWI void calc_numeric_stable(DFB0& dfb_in_obj, DFB1& dfb_max_scaler_obj, DFB2& 
             ckl::input(dfb_in_token, ckl::WaitPolicy::None, ckl::PopPolicy::AtEnd, ckl::InputTileMapping::Block),
             ckl::input(dfb_max_token, ckl::BroadcastDim::Col, ckl::WaitPolicy::Upfront, ckl::PopPolicy::AtEnd)>{
             dfb_in_obj, dfb_max_obj},
-        ckl::Exp<static_cast<ckl::Approx>(EXP_APPROX), ckl::Dst::D0>{},
+        ExpSubMax{},
         ckl::PackTile<ckl::output(
             dfb_out_token, ckl::ReservePolicy::Upfront, ckl::PushPolicy::AtEnd, ckl::DataFormatReconfig::Disabled)>{
             dfb_out_obj});
@@ -385,7 +395,7 @@ void kernel_main() {
                     sub_tiles_bcast_cols(dfb::in0, dfb::max, j * block_w + b + d, j, d);
                 }
                 for (std::uint32_t d = 0; d < n; ++d) {
-                    exp_tile<EXP_APPROX>(d);
+                    exp_sub_max_tile(d);
                 }
                 tile_regs_commit();
                 tile_regs_wait();
@@ -403,7 +413,7 @@ void kernel_main() {
                 sub_tiles_bcast_cols(dfb::x, dfb::max, j + d, j + d, d);
             }
             for (std::uint32_t d = 0; d < n; ++d) {
-                exp_tile<EXP_APPROX>(d);
+                exp_sub_max_tile(d);
             }
             tile_regs_commit();
             tile_regs_wait();
@@ -755,7 +765,7 @@ void kernel_main() {
                     ckl::input(dfb::in0, ckl::WaitPolicy::None, ckl::PopPolicy::AtEnd, ckl::InputTileMapping::Block),
                     ckl::input(dfb::max, ckl::BroadcastDim::Col, ckl::WaitPolicy::Upfront, ckl::PopPolicy::None)>{
                     dfb_in0_obj, dfb_max_obj},
-                ckl::Exp<static_cast<ckl::Approx>(EXP_APPROX), ckl::Dst::D0>{},
+                ExpSubMax{},
                 ckl::PackTile<ckl::output(dfb::exps, ckl::ReservePolicy::Upfront, ckl::PushPolicy::AtEnd)>{
                     dfb_exps_obj});
         }
@@ -768,7 +778,7 @@ void kernel_main() {
                 ckl::input(dfb::x, ckl::WaitPolicy::None, ckl::PopPolicy::AtEnd),
                 ckl::input(dfb::max, ckl::BroadcastDim::Col, ckl::WaitPolicy::Upfront, ckl::PopPolicy::AtEnd)>{
                 dfb_x_obj, dfb_max_obj},
-            ckl::Exp<static_cast<ckl::Approx>(EXP_APPROX), ckl::Dst::D0>{},
+            ExpSubMax{},
             ckl::PackTile<ckl::output(dfb::exps, ckl::ReservePolicy::PerTile, ckl::PushPolicy::PerTile)>{dfb_exps_obj});
         dfb_exps_obj.wait_front(block_w);
 #elif defined(MASK_PADDED_DATA)
