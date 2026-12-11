@@ -63,6 +63,9 @@ inline void llk_math_eltwise_unary_sfpu_init() {
         sfpu::power_init();
     } else if constexpr (sfpu_op == SfpuType::sigmoid || sfpu_op == SfpuType::silu) {
         // The sigmoid / silu group bodies issue the SFPLOADMACRO sequence this init programs.
+        // Call this init immediately before the sigmoid / silu op: another op's SFPLOADMACRO init in between
+        // (for example signbit_tile_init) reprograms templates 4 and 5, sequence 0 and MACRO_CTRL, and the
+        // op then computes wrong results.
         sfpu::sigmoid_silu_macro_init();
     } else if constexpr (sfpu_op == SfpuType::softcap) {
         sfpu::softcap_init();
