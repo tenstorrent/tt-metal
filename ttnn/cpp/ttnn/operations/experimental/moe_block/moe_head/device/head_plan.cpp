@@ -348,6 +348,9 @@ std::string degradation(const HeadPlanned& chosen, const std::optional<HeadPlann
 
 uint32_t engine_width(const HeadShape& shape) {
     int64_t engine_columns = std::min<int64_t>(int64_t(shape.grid[0]) - 1, shape.shared_expert_dim / 32);
+    if (const uint32_t cap = head_engine_column_cap(); cap > 0) {
+        engine_columns = std::min<int64_t>(engine_columns, cap);  // (LAB: head_sizing.hpp head_engine_column_cap)
+    }
     if (shape.latent) {
         engine_columns = std::min<int64_t>(engine_columns, *shape.latent / 32 / shape.tp_size);
     }

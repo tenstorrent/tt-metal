@@ -647,6 +647,23 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
     // (the last prep unit: the fence's source / rows - mine: nothing else writes them)
     uint32_t fence_source = 0, fence_row = 0, fence_column_offset = 0;
     uint32_t prep_units_written = 0;
+#ifdef SPD_PREP_SUB
+    // (LAB: the TP positions' slices of this chunk signalled to the SP dispatch hub; units in the chunk so far)
+    uint32_t sub_done = 0, sub_units = 0;
+    const auto sub_fence = [&](uint32_t source, uint32_t row, uint32_t column_offset) {
+        for (uint32_t i = 0; i < NUM_DRAM_BANKS; ++i) {
+            noc_async_write(
+                source + i * prep_row_bytes, dispatch_buffer_accessor.get_noc_addr(row + i) + column_offset, 4);
+        }
+        noc_async_write_barrier();
+    };
+#endif
+#ifdef LAB_PREP_MARKS
+    // (LAB: a chunk's prep writes: SE-PA = its first unit available (timestamp), SE-PW = cycles in the units' writes
+    // + flushes, SE-PF = cycles in the chunk's fence + hub inc, SE-PN = units, at the chunk's end)
+    uint64_t lab_pw = 0, lab_pf = 0;
+    uint32_t lab_pn = 0;
+#endif
     while (router_out_pending || send_round < w_rounds || pushed_rounds < w_rounds || credited_rounds < w_rounds ||
            forward_slots_done < live_chunks * forward_arrival_slots ||
            backward_slots_done < live_chunks * backward_arrival_slots ||
@@ -667,10 +684,31 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
         if (prep_units_written < prep_units &&
             cb_pages_available_at_front(
                 dispatch_prep_out_cb, dispatch_prep_full_column_tiles)) {  // a prep unit's 32 rows to the buffer
+#ifdef LAB_PREP_MARKS
+            if (lab_pn == 0) {
+                DeviceTimestampedData("SE-PA", prep_units_written);
+            }
+            const uint64_t lab_t0 = get_timestamp();
+#endif
             const uint32_t prep_source = get_read_ptr(dispatch_prep_out_cb);
             const uint32_t buffer_row = args.prep_unit_row(prep_units_written) + block * row_block::kDispatchRowStride,
                            column_offset = args.prep_unit_column_offset(prep_units_written),
                            unit_row_bytes = args.prep_unit_row_bytes(prep_units_written);
+#ifdef SPD_PREP_SUB
+            {  // (LAB: this unit's TP position past the signalled ones: the earlier slices' rows landed, signal them.
+               // The fence: a non-posted rewrite of this unit's first 4 B in every bank - its page is still mine)
+                const uint32_t unit_p = (buffer_row / SPD_PREP_S_ALL) % SPD_PREP_TP;
+                if (sub_done < unit_p) {
+                    if (sub_units) {
+                        sub_fence(prep_source, buffer_row, column_offset);
+                    }
+                    noc_semaphore_inc(get_noc_addr(SPD_HUB_X, SPD_HUB_Y, get_semaphore(4)), unit_p - sub_done);
+                    noc_async_atomic_barrier();
+                    sub_done = unit_p;
+                }
+                ++sub_units;
+            }
+#endif
             // (posted: non-posted DRAM writes on NOC1 - their acks - under the W stream's NOC1 DRAM reads wedged a
             // chip's NOC1, ~1 in 200 calls with the prep in every chunk; landed by the fence at the end:
             // test_posted_fence)
@@ -682,6 +720,45 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
             }
             noc_async_posted_writes_flushed();  // (the out page may be refilled once they left L1)
             fence_source = prep_source, fence_row = buffer_row, fence_column_offset = column_offset;
+#ifdef LAB_PREP_MARKS
+            const uint64_t lab_t1 = get_timestamp();
+            lab_pw += lab_t1 - lab_t0;
+            ++lab_pn;
+#endif
+#if defined(SPD_PREP_SUB)
+            if ((prep_units_written + 1) % (args.prep_units / row_chunks) == 0) {  // (LAB: the chunk's last slices)
+                sub_fence(fence_source, fence_row, fence_column_offset);
+                noc_semaphore_inc(get_noc_addr(SPD_HUB_X, SPD_HUB_Y, get_semaphore(4)), SPD_PREP_TP - sub_done);
+                noc_async_atomic_barrier();
+                sub_done = 0, sub_units = 0;
+            }
+#elif defined(SPD_HUB_X)
+            if ((prep_units_written + 1) % (args.prep_units / row_chunks) == 0) {
+                // (LAB: a chunk's prep units all written - the fence (see the block's end) then +1 on the SP
+                // dispatch hub's rows word, its semaphore 4; sp_dispatch_port.cpp)
+                for (uint32_t i = 0; i < NUM_DRAM_BANKS; ++i) {
+                    noc_async_write(
+                        fence_source + i * prep_row_bytes,
+                        dispatch_buffer_accessor.get_noc_addr(fence_row + i) + fence_column_offset,
+                        4);
+                }
+                noc_async_write_barrier();
+                noc_semaphore_inc(get_noc_addr(SPD_HUB_X, SPD_HUB_Y, get_semaphore(4)), 1);
+                noc_async_atomic_barrier();
+#ifdef LAB_PREP_MARKS
+                lab_pf += get_timestamp() - lab_t1;
+#endif
+            }
+#endif
+#ifdef LAB_PREP_MARKS
+            if ((prep_units_written + 1) % (args.prep_units / row_chunks) == 0) {
+                DeviceTimestampedData("SE-PW", lab_pw);
+                DeviceTimestampedData("SE-PF", lab_pf);
+                DeviceTimestampedData("SE-PN", lab_pn);
+                lab_pw = lab_pf = 0;
+                lab_pn = 0;
+            }
+#endif
             cb_pop_front(dispatch_prep_out_cb, dispatch_prep_full_column_tiles);
             ++prep_units_written;
         }

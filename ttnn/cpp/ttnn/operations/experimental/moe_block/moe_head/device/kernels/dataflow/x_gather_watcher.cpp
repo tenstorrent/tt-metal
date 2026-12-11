@@ -56,6 +56,11 @@ struct XGatherWatcherArgs {
     RoutingExchangeSendArgs routing_exchange;
     uint32_t has_remote_destinations;
     size_t fabric_connection_arg;  // where build_from_args reads the connection's args (runtime args)
+#ifdef SPD_HANDOVER
+    // (LAB: the link is the SP dispatch port's - sp_dispatch_port.cpp - asked for and given back: its NoC x / y, my ack
+    // word = the hello word + 16 x (1 + SPD_HANDOVER_ACK))
+    uint32_t hello_address, handover_x, handover_y;
+#endif
 #endif
 };
 
@@ -82,11 +87,18 @@ FORCE_INLINE XGatherWatcherArgs read_x_gather_watcher_args() {
     args.has_remote_destinations = moe_block_args::arg(arg_index++);
     args.fabric_connection_arg = 0;
     if (args.has_remote_destinations) {
+#ifdef SPD_HANDOVER
+        args.hello_address = moe_block_args::arg(arg_index);
+#endif
         arg_index += 3;  // (the Y hello's words: the BRISC's direction only)
         // (the fabric connection's args: runtime args - kept from the block, from index 0; their eth channel differs
         // by chip, a per-device runtime arg)
         args.fabric_connection_arg = moe_block_args::kEnabled ? 0 : arg_index;
         arg_index += 3;
+#ifdef SPD_HANDOVER
+        args.handover_x = moe_block_args::arg(arg_index++);
+        args.handover_y = moe_block_args::arg(arg_index++);
+#endif
     }
 #endif
     return args;
@@ -137,9 +149,15 @@ void process_row_block(uint32_t block, const XGatherWatcherArgs& args) {
             size_t fabric_arg = args.fabric_connection_arg;
             auto connection = WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(fabric_arg);
             volatile tt_l1_ptr PACKET_HEADER_TYPE* header = PacketHeaderPool::allocate_header();
+#ifdef SPD_HANDOVER
+            spd_handover_take(args.routing_exchange, args.handover_x, args.handover_y, args.hello_address + 16 * (1 + SPD_HANDOVER_ACK));
+#endif
             connection.open();
             routing_exchange.poll(connection, header, true, ROUTING_EXCHANGE_MY_CHIP);
             connection.close();
+#ifdef SPD_HANDOVER
+            spd_handover_give(args.handover_x, args.handover_y);
+#endif
         }
         noc_async_atomic_barrier();
     }

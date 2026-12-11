@@ -287,7 +287,79 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
             }
         };
         // (what goes between the x gather's / the latent's / the reduce-scatter's packets: credits, logits, routing)
+#ifdef SPD_HUB_X
+        // LAB (12-08): the SP dispatch's route-word swap (sp_dispatch_port.cpp) - a link-0 port, once its chip's hub
+        // port has its own route words of the block in its table (hub semaphore 7), reads them and multicasts them into
+        // the TP peers' hub tables (+1 on their semaphore 6): N / E 2 hops, S / W 1 hop - every peer of a TP ring of 4
+        // once. Scratch past the port's x-gather staging in the arena (SPD_PORT_SCRATCH_OFFSET).
+        // (per chunk: chunk k's slice once the hub has staged it - its semaphore 7 >= k + 1)
+        uint32_t spd_forwarded = args.gather_link != 0 ? SPD_CHUNKS : 0;
+        uint32_t spd_polls = 0, spd_position = 0xFFFFFFFF;
+        auto spd_forward = [&](bool blocking) {
+            if (spd_forwarded == SPD_CHUNKS || (!blocking && (++spd_polls & 63))) {
+                return;
+            }
+            const uint32_t arena = args.x_own_address - SPD_XOWN_OFFSET, scratch = arena + SPD_PORT_SCRATCH_OFFSET;
+            const uint32_t table = arena + SPD_HUB_TABLE_OFFSET;
+            constexpr uint32_t chunk_tokens = SPD_S_BLOCK / SPD_CHUNKS;
+            volatile tt_l1_ptr uint32_t* probe = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch);
+            const uint64_t t0 = get_timestamp();
+            do {
+                noc_async_read(get_noc_addr(SPD_HUB_X, SPD_HUB_Y, get_semaphore(7)), scratch, 4);
+                noc_async_read_barrier();
+                invalidate_l1_cache();
+                if (blocking && *probe < SPD_CHUNKS && get_timestamp() - t0 > 27000000ull) {  // (LAB debug: give up)
+                    DeviceTimestampedData("SPD-FWD-TIMEOUT", *probe);
+                    spd_forwarded = SPD_CHUNKS;
+                    return;
+                }
+            } while (blocking && *probe < SPD_CHUNKS);
+            const uint32_t staged = *probe;
+            if (spd_forwarded >= staged) {
+                return;
+            }
+            if (spd_position == 0xFFFFFFFF) {
+                noc_async_read(get_noc_addr(SPD_HUB_X, SPD_HUB_Y, table - 16), scratch + 64, 16);
+                noc_async_read_barrier();
+                invalidate_l1_cache();
+                spd_position = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch + 64)[0];
+            }
+            volatile tt_l1_ptr PACKET_HEADER_TYPE* header =
+                reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(scratch + 128);
+            const uint32_t dir = get_router_direction(get_arg_val<uint32_t>(args.fabric_connection_arg));
+            const uint32_t range = (dir == eth_chan_directions::NORTH || dir == eth_chan_directions::EAST) ? 2 : 1;
+            tt_l1_ptr routing_l1_info_t* routing = reinterpret_cast<tt_l1_ptr routing_l1_info_t*>(ROUTING_TABLE_BASE);
+            const uint32_t words = scratch + 448;
+            for (; spd_forwarded < staged; ++spd_forwarded) {
+                const uint32_t slice = table + (block & 1) * SPD_TP * SPD_S_BLOCK * 4 +  // (the block's parity table)
+                                       (spd_position * SPD_S_BLOCK + spd_forwarded * chunk_tokens) * 4;
+                noc_async_read(get_noc_addr(SPD_HUB_X, SPD_HUB_Y, slice), words, chunk_tokens * 4);
+                noc_async_read_barrier();
+                fabric_set_mcast_route(
+                    header,
+                    routing->my_device_id,
+                    routing->my_mesh_id,
+                    dir == eth_chan_directions::EAST ? range : 0,
+                    dir == eth_chan_directions::WEST ? range : 0,
+                    dir == eth_chan_directions::NORTH ? range : 0,
+                    dir == eth_chan_directions::SOUTH ? range : 0);
+                header->to_noc_fused_unicast_write_atomic_inc(
+                    NocUnicastAtomicIncFusedCommandHeader{
+                        get_noc_addr(SPD_HUB_X, SPD_HUB_Y, slice),
+                        get_noc_addr(SPD_HUB_X, SPD_HUB_Y, get_semaphore(6)),
+                        1,
+                        true},
+                    chunk_tokens * 4);
+                connection.wait_for_empty_write_slot();
+                connection.send_current_slot_non_blocking(words, chunk_tokens * 4, reinterpret_cast<uint32_t>(header));
+                noc_async_writes_flushed();
+            }
+        };
+#endif
         auto poll_interleaved_sends = [&]() {
+#ifdef SPD_HUB_X
+            spd_forward(false);
+#endif
             poll_zone_free();
             if constexpr (iterating) {
                 send_logits_started_rounds();
@@ -467,6 +539,9 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
             logits_stream.poll(connection, logits_header, true);  // (whatever is left of the logits)
         }
         routing_exchange.poll(connection, routing_exchange_header, true, ROUTING_EXCHANGE_MY_CHIP);  // (the routing)
+#ifdef SPD_HUB_X
+        spd_forward(true);  // (LAB: the SP dispatch's route words - if not out yet)
+#endif
         noc_async_writes_flushed();
         if (zone_credits_to_forward) {
             noc_semaphore_inc(

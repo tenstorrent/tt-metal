@@ -493,6 +493,7 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
             data_movement(DataMovementProcessor::RISCV_0, NOC::NOC_1));
         router_named_args(output_writer);
         named_arg(output_writer, names::kRouterFold, model.config.shape.fold);
+        sp_defines(output_writer, false);  // (LAB: the SP dispatch's route-word count)
         output_writer.compile_time_args = writer_compile_time_args;
         named_arg(output_writer, names::kRouterRouteAccessorOffset, route_accessor_compile_time_args_offset);
         named_arg(output_writer, names::kRouterRoutePageBytes, buffers[SOURCE_ROUTE]->aligned_page_size());

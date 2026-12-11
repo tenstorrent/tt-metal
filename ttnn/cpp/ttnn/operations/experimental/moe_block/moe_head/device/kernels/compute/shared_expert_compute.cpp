@@ -18,6 +18,9 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/pack_untilize.h"
+#ifdef LAB_FAST_PREP_UNTILIZE
+#include "api/compute/experimental/fast_untilize.h"
+#endif
 #include "api/debug/kernel_profiler.hpp"
 
 // The GLU activation of gate / up: common/kernels/expert_activation.hpp (shared with the routed experts) - its kind the
@@ -760,8 +763,12 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                         // (the last pass left srcA at the weights' format)
                         reconfig_data_format_srca(dispatch_prep_unit_cb);
                         pack_reconfig_data_format(dispatch_prep_out_cb);
+#ifdef LAB_FAST_PREP_UNTILIZE
+                        fast_untilize_init<dispatch_prep_full_column_tiles>(dispatch_prep_unit_cb, dispatch_prep_out_cb);
+#else
                         pack_untilize_init<dispatch_prep_block_column_tiles, dispatch_prep_full_column_tiles>(
                             dispatch_prep_unit_cb, dispatch_prep_out_cb);
+#endif
                     }
                     for (uint32_t unit = first_unit; unit < end_unit; ++unit) {
                         const uint32_t unit_offset = args.prep_unit_offset(prep_table, unit),
@@ -773,6 +780,14 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                             cb_wait_front(latent_ready_cb, latent_chunks_ready);
                         }
                         cb_reserve_back(dispatch_prep_out_cb, dispatch_prep_full_column_tiles);
+#ifdef LAB_FAST_PREP_UNTILIZE
+                        // (the whole unit in one fast_untilize block: the read pointer at the unit)
+                        UNPACK(
+                            (get_local_cb_interface(dispatch_prep_unit_cb).fifo_rd_ptr =
+                                 unit_cb_read_pointer + unit_offset / 16));
+                        fast_untilize_block<dispatch_prep_full_column_tiles>(dispatch_prep_unit_cb, dispatch_prep_out_cb);
+                        (void)unit_tiles;
+#else
                         for (uint32_t block = 0; block * dispatch_prep_block_column_tiles < unit_tiles; ++block) {
                             // (the unit's block in L1: the CB's read pointer is in 16 B words)
                             UNPACK(
@@ -783,10 +798,15 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                             pack_untilize_block<dispatch_prep_block_column_tiles, dispatch_prep_full_column_tiles>(
                                 dispatch_prep_unit_cb, 1, dispatch_prep_out_cb, block);
                         }
+#endif
                         cb_push_back(dispatch_prep_out_cb, dispatch_prep_full_column_tiles);
                     }
                     if (units_per_chunk) {
+#ifdef LAB_FAST_PREP_UNTILIZE
+                        fast_untilize_uninit<dispatch_prep_full_column_tiles>(dispatch_prep_out_cb);
+#else
                         pack_untilize_uninit(dispatch_prep_out_cb);
+#endif
                     }
                     UNPACK((get_local_cb_interface(dispatch_prep_unit_cb).fifo_rd_ptr = unit_cb_read_pointer));
                 } else {  // (OperationKind::Finish) entry `index`: its held partial + the arrival(s)

@@ -35,6 +35,9 @@ struct RoutingExchangeYSenderArgs {
     uint32_t y_neighbour_chip_id, y_neighbour_mesh_id;
     size_t fabric_connection_arg;  // where build_from_args reads the connection's args (runtime args)
     uint32_t hellos_expected;
+#ifdef SPD_HANDOVER
+    uint32_t handover_x, handover_y;  // (LAB: the SP dispatch port's NoC x / y - sp_dispatch_port.cpp)
+#endif
 };
 
 FORCE_INLINE RoutingExchangeYSenderArgs read_routing_exchange_y_sender_args() {
@@ -51,6 +54,10 @@ FORCE_INLINE RoutingExchangeYSenderArgs read_routing_exchange_y_sender_args() {
         args.fabric_connection_arg = moe_block_args::kEnabled ? 0 : arg_index;
         arg_index += 3;
         args.hellos_expected = moe_block_args::arg(arg_index++);
+#ifdef SPD_HANDOVER
+        args.handover_x = moe_block_args::arg(arg_index++);
+        args.handover_y = moe_block_args::arg(arg_index++);
+#endif
     }
     return args;
 }
@@ -65,6 +72,9 @@ void process_row_block(uint32_t block, const RoutingExchangeYSenderArgs& args) {
         size_t fabric_arg = args.fabric_connection_arg;
         auto connection = WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(fabric_arg);
         volatile tt_l1_ptr PACKET_HEADER_TYPE* header = PacketHeaderPool::allocate_header();
+#ifdef SPD_HANDOVER
+        spd_handover_take(args.routing_exchange, args.handover_x, args.handover_y, args.hello_address + 16 * (1 + SPD_HANDOVER_ACK));
+#endif
         connection.open();
         // measurement only: "started" to the Y neighbour's watcher; the neighbour's landing here is stamped when seen
         // (between the sends' polls, never waited on before they are done) - the rows' launch skew
@@ -95,6 +105,9 @@ void process_row_block(uint32_t block, const RoutingExchangeYSenderArgs& args) {
         }
         routing_exchange.poll(connection, header, true, ROUTING_EXCHANGE_MY_CHIP);
         connection.close();
+#ifdef SPD_HANDOVER
+        spd_handover_give(args.handover_x, args.handover_y);
+#endif
     } else {
         struct NoConnection {
             void wait_for_empty_write_slot() {}

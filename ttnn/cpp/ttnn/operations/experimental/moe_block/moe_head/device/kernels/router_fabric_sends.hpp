@@ -271,6 +271,34 @@ routing_exchange_bytes(uint32_t packet_address, uint32_t planner_instances, uint
     }
     return align(header_bytes + 4 * tokens, moe_head_alignment::kAlignBytes);
 }
+#ifdef SPD_HANDOVER
+// LAB (12-08, not for main): this Y link is the SP dispatch port's (dataflow/sp_dispatch_port.cpp) - take it only once
+// my packets are ready: +1 on the port's request word (its semaphore 2), wait for its ack on my word (re-armed); give it
+// back after the send (+1 on its semaphore 3)
+template <typename SendArgs>
+FORCE_INLINE void spd_handover_take(const SendArgs& send_args, uint32_t port_x, uint32_t port_y, uint32_t ack_address) {
+    volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(send_args.ready_address);
+    do {
+        invalidate_l1_cache();
+    } while (*ready < routing_exchange_params::planner_instances);
+    noc_semaphore_inc(get_noc_addr(port_x, port_y, get_semaphore(2)), 1);
+    volatile tt_l1_ptr uint32_t* ack = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ack_address);
+    const uint64_t t0 = get_timestamp();
+    do {
+        invalidate_l1_cache();
+        if (get_timestamp() - t0 > 27000000ull) {  // (LAB debug: give up)
+            DeviceTimestampedData("SPD-ACK-TIMEOUT", *ack);
+            return;
+        }
+    } while (*ack < 1);
+    noc_semaphore_inc(get_noc_addr(ack_address), 0u - 1u);
+    noc_async_atomic_barrier();
+}
+FORCE_INLINE void spd_handover_give(uint32_t port_x, uint32_t port_y) {
+    noc_semaphore_inc(get_noc_addr(port_x, port_y, get_semaphore(3)), 1);
+    noc_async_atomic_barrier();
+}
+#endif
 // The send's progress through a call: once the planner instances are ready, every destination's packet at once
 struct RoutingExchangeSend {
     const RoutingExchangeSendArgs& args;

@@ -208,6 +208,21 @@ void process_row_block(const OutputWriterArgs& args, uint32_t block) {
             route_words_accessor.get_noc_addr(0) + first_token * sizeof(uint32_t) * route_words_per_token,
             tt::constants::TILE_HEIGHT * sizeof(uint32_t) * route_words_per_token);
         noc_async_write_barrier();
+#ifdef SPD_HUB_X
+        // (LAB: the tile into the SP dispatch hub port's staging too - L1, no DRAM read there - then +1 on its count of
+        // the tiles, semaphore 5; sp_dispatch_port.cpp. My arena: rows_l1 is router region "out".)
+        noc_async_write(
+            args.route_words_l1,
+            get_noc_addr(
+                SPD_HUB_X,
+                SPD_HUB_Y,
+                args.rows_l1 - SPD_ROUTER_OUT_OFFSET + SPD_HUB_STAGE_OFFSET +
+                    first_token * sizeof(uint32_t) * route_words_per_token),
+            tt::constants::TILE_HEIGHT * sizeof(uint32_t) * route_words_per_token);
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(SPD_HUB_X, SPD_HUB_Y, get_semaphore(5)), 1);
+        noc_async_atomic_barrier();
+#endif
     };
     cb_wait_front(cb_bias, expert_tiles);
     if constexpr (padded_chunk) {
@@ -309,6 +324,9 @@ void process_row_block(const OutputWriterArgs& args, uint32_t block) {
             noc_async_atomic_barrier();
         }
     }
+#ifdef SPD_HUB_X
+    write_route_words(router_iterations - 1);  // (LAB: the SP dispatch waits for it - ahead of the planner)
+#endif
     {  // the routing exchange + planner: every router core's rows written, then the routing planner (always here)
         DeviceZoneScopedN("SE-RPLAN");
         noc_semaphore_wait(
@@ -318,7 +336,9 @@ void process_row_block(const OutputWriterArgs& args, uint32_t block) {
             routing_planner::plan(args.planner, args.planner_region_base);
         }
     }
+#ifndef SPD_HUB_X
     write_route_words(router_iterations - 1);  // (the last iteration's after the planner: off the routing chain)
+#endif
 }
 
 void kernel_main() {

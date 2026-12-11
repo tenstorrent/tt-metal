@@ -12,6 +12,8 @@
 
 #pragma once
 
+#include <cstdlib>
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -375,6 +377,21 @@ PlannerPlace place_planner(
 // head takes at most (row blocks: planner_only_cores) - under routing_exchange_sizes' 16 instances. (source not
 // recorded) TODO: record where 14 comes from
 inline constexpr uint32_t kPlannerCores = 14;
+// LAB (12-08, not for main; SP dispatch in the head): MOE_HEAD_ENGINE_COLUMNS caps the matmul columns (frees a column
+// for other cores); MOE_HEAD_RESERVE_CELLS keeps the first N free cells (head_free_cells' order) from the planner-only
+// cores - the SP dispatch's cores.
+inline uint32_t head_engine_column_cap() {
+    const char* e = std::getenv("MOE_HEAD_ENGINE_COLUMNS");
+    return e != nullptr && std::atoi(e) > 0 ? static_cast<uint32_t>(std::atoi(e)) : 0;
+}
+inline uint32_t head_prep_out_depth() {  // (LAB: the dispatch prep's out CB, in units; default 2)
+    const char* e = std::getenv("MOE_HEAD_PREP_OUT_DEPTH");
+    return e != nullptr && std::atoi(e) > 0 ? static_cast<uint32_t>(std::atoi(e)) : 2;
+}
+inline uint32_t head_reserved_cells() {
+    const char* e = std::getenv("MOE_HEAD_RESERVE_CELLS");
+    return e != nullptr && std::atoi(e) > 0 ? static_cast<uint32_t>(std::atoi(e)) : 0;
+}
 // The cells no head piece takes, (x, y): left of the mover column (the grid's last), past the matmul cores
 // (engine_columns x engine_rows), less the router cores placed under the matmul cores (the first `under` of rows
 // engine_rows .. by row, columns 0 .. engine_columns); the planner-only cores (row blocks) are the first of them.
@@ -406,7 +423,8 @@ inline uint32_t planner_only_cores(uint32_t row_blocks, size_t free) {
     if (row_blocks <= 1) {
         return 0;
     }
-    return static_cast<uint32_t>(std::min<size_t>(free, kPlannerCores));
+    const size_t reserved = head_reserved_cells();
+    return static_cast<uint32_t>(std::min<size_t>(free > reserved ? free - reserved : 0, kPlannerCores));
 }
 // an earlier row block's planner plans no token: sized for one row tile
 inline constexpr uint32_t kPlannerIdleTokens = 32;

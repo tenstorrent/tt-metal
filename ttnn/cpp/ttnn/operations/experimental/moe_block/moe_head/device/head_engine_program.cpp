@@ -6,6 +6,8 @@
 // ChipProgram::engine and its arg helpers.
 #include "head_chip_program.hpp"
 
+#include <cstdlib>
+
 namespace ttnn::operations::experimental::moe_block::moe_head {
 
 // The engine's K order: K steps a segment, the segments, then the segment order (K segment ids - shard x segments a
@@ -192,39 +194,58 @@ std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>> ChipPr
     const uint32_t segment_steps = model.x_segment_steps;
     const uint32_t family0_slots = sizing.family0_slots(core_x), owned_slots = sizing.owned_slots(core_x);
     const uint32_t owner_chunk_row_tiles = sizing.chunk_row_tiles / num_shards;
-    for (uint32_t owner_row = 0; owner_row < owner_row_tiles; ++owner_row) {
-        uint32_t chunk, local_row_tile;
-        if (sizing.row_chunks > 1) {
-            chunk = owner_row / owner_chunk_row_tiles;
-            local_row_tile = position * owner_chunk_row_tiles + owner_row % owner_chunk_row_tiles;
-        } else {
-            chunk = (position * owner_row_tiles + owner_row) / sizing.chunk_row_tiles;
-            local_row_tile = (position * owner_row_tiles + owner_row) % sizing.chunk_row_tiles;
-        }
-        const uint32_t owner_global_row = position * owner_row_tiles + owner_row;
-        if (local_row_tile / row_tiles_per_core != core_y) {
-            continue;
-        }
-        const uint32_t core_row_tile = local_row_tile % row_tiles_per_core;
-        for (uint32_t j = 0; j < segment_ranks.size() * segment_steps; ++j) {
-            // (K step j's processing position)
-            const uint32_t k_step = segment_ranks.at(j / segment_steps) * segment_steps + j % segment_steps;
-            const auto [column, family, _] = sizing.owner(k_step);
-            if (column != core_x) {
+    // LAB (12-08, not for main): MOE_HEAD_PREP_SHARD=1 - the prep of every TP position's rows (the whole SP shard: the
+    // x own of a matmul core holds its row tiles of every shard), each into its owner's xbuf slots (the block's chip
+    // coord.first x TP + p), for an SP-only dispatch. Units stay chunk-major (the compute takes a chunk's at once).
+    const char* shard_env = std::getenv("MOE_HEAD_PREP_SHARD");
+    const bool whole_shard = shard_env != nullptr && std::atoi(shard_env) != 0;
+    std::vector<std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>>> by_chunk(sizing.row_chunks);
+    for (uint32_t p = whole_shard ? 0 : position; p < (whole_shard ? num_shards : position + 1); ++p) {
+        const uint32_t p_first_row = (coord.first * model.mesh_columns + p) * model.tokens_per_chip_all_blocks +
+                                     buffers.block * model.tokens_per_chip;
+        for (uint32_t owner_row = 0; owner_row < owner_row_tiles; ++owner_row) {
+            uint32_t chunk, local_row_tile;
+            if (sizing.row_chunks > 1) {
+                chunk = owner_row / owner_chunk_row_tiles;
+                local_row_tile = p * owner_chunk_row_tiles + owner_row % owner_chunk_row_tiles;
+            } else {
+                chunk = (p * owner_row_tiles + owner_row) / sizing.chunk_row_tiles;
+                local_row_tile = (p * owner_row_tiles + owner_row) % sizing.chunk_row_tiles;
+            }
+            if (local_row_tile / row_tiles_per_core != core_y) {
                 continue;
             }
-            const uint32_t pair_index = k_step / 2;
-            const uint32_t slot =
-                family ? family0_slots + pair_index / sizing.family1_size : pair_index / sizing.family0_size;
-            out.emplace_back(
-                ((chunk * owned_slots + slot) * row_tiles_per_core + core_row_tile) * k_step_tiles * kBf16TileBytes,
-                k_step_tiles,
-                0,
-                first_row + (owner_global_row - position * owner_row_tiles) * 32,
-                j * k_step_tiles * 64);
+            const uint32_t core_row_tile = local_row_tile % row_tiles_per_core;
+            for (uint32_t j = 0; j < segment_ranks.size() * segment_steps; ++j) {
+                // (K step j's processing position)
+                const uint32_t k_step = segment_ranks.at(j / segment_steps) * segment_steps + j % segment_steps;
+                const auto [column, family, _] = sizing.owner(k_step);
+                if (column != core_x) {
+                    continue;
+                }
+                const uint32_t pair_index = k_step / 2;
+                const uint32_t slot =
+                    family ? family0_slots + pair_index / sizing.family1_size : pair_index / sizing.family0_size;
+                by_chunk.at(chunk).emplace_back(
+                    ((chunk * owned_slots + slot) * row_tiles_per_core + core_row_tile) * k_step_tiles * kBf16TileBytes,
+                    k_step_tiles,
+                    0,
+                    p_first_row + owner_row * 32,
+                    j * k_step_tiles * 64);
+            }
         }
     }
+    for (const auto& units : by_chunk) {
+        out.insert(out.end(), units.begin(), units.end());
+    }
     return out;
+}
+
+// LAB (12-08, not for main): LAB_PREP_EARLY=1: the prep per chunk, first in the chunk's operations (right after its
+// gate / up), not after the last down pass (and not the last chunk's only)
+static bool lab_prep_early() {
+    const char* e = std::getenv("LAB_PREP_EARLY");
+    return e != nullptr && std::atoi(e) != 0;
 }
 
 std::vector<uint32_t> ChipProgram::prep_compute(
@@ -241,7 +262,7 @@ std::vector<uint32_t> ChipProgram::prep_compute(
     const uint32_t prep_units_index = u32(num_prefix_args + 1 + num_operations + 1 + rest.size());
     const auto units = prep_units(core_x, core_y);
     operations.insert(
-        operations.begin() + last_down_pass + 1,
+        lab_prep_early() ? operations.begin() : operations.begin() + last_down_pass + 1,
         moe_head_reduce_scatter_words::kOperationKind.pack(3) |
             moe_head_reduce_scatter_words::kOperationIndex.pack(prep_units_index));  // (DispatchPrep)
     TT_FATAL(units.size() % sizing.row_chunks == 0, "moe_head: dispatch prep units not whole chunks");
@@ -355,7 +376,8 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
                                            int64_t(sizing.row_chunks - 1) * sizing.latent_pages * kBf16TileBytes
                                      : sizing.at("xown") + sizing.x_own_tiles * kBf16TileBytes;
         add_cb(kDispatchPrepUnitCb, prep_region, prep_end - sizing.at(prep_region), bf16, kBf16TileBytes);
-        add_cb(kDispatchPrepOutCb, "po", 2 * sizing.prep_full_column_tiles * kBf16TileBytes, bf16, kBf16TileBytes);
+        add_cb(kDispatchPrepOutCb, "po", head_prep_out_depth() * sizing.prep_full_column_tiles * kBf16TileBytes, bf16,
+               kBf16TileBytes);
         if (sizing.latent_tiles) {
             add_cb(kLatentReadyCb, "lrdy", sizing.latent_ready_bytes(), bf16, kFlagBytes);
         }
@@ -529,7 +551,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         {names::kSharedExpertOwnerRowTiles, owner_form ? sizing.rows / 32 / sizing.shards : 0},
         {names::kSharedExpertChunkRowTiles, owner_form ? 0 : sizing.chunk_row_tiles},
         {names::kSharedExpertWRingSlots, sizing.w_ring_slots},
-        {names::kDispatchPrepLast, sizing.row_chunks > 1},
+        {names::kDispatchPrepLast, sizing.row_chunks > 1 && !lab_prep_early()},
         // (the reduce-scatter; pass-major scatter passes, 0: none)
         {names::kReduceScatterEntries, reduce_scatter.tp_size},
         {names::kReduceScatterHoldCb, kReduceScatterHoldCb},
@@ -611,6 +633,10 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         "dataflow/shared_expert_column_dataflow.cpp",
         all_cores,
         data_movement(DataMovementProcessor::RISCV_1, NOC::NOC_1));
+    sp_defines(column_dataflow, false);  // (LAB: the SP dispatch's rows-ready count)
+    if (const char* e = std::getenv("MOE_HEAD_PREP_MARKS"); e && e[0] == '1') {
+        define(column_dataflow, "LAB_PREP_MARKS", "1");  // (LAB: the prep writer's per-chunk profiler data)
+    }
     auto& column_dataflow_compile_time_args = column_dataflow.compile_time_args;
     column_dataflow_compile_time_args.insert(
         column_dataflow_compile_time_args.end(), w_accessor_args.begin(), w_accessor_args.end());
@@ -660,6 +686,9 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         }
         auto compute = kernel("compute/shared_expert_compute.cpp", model.column_cores(columns), compute_config);
         set_engine_named_args(compute);
+        if (const char* e = std::getenv("MOE_HEAD_FAST_UNTILIZE"); e && e[0] == '1') {
+            define(compute, "LAB_FAST_PREP_UNTILIZE", "1");  // (LAB: the prep's untilize on BH fast_untilize)
+        }
         compute.named_compile_time_args.emplace_back(kExpertActivationArgName, activation_code);
         compute.named_compile_time_args.insert(
             compute.named_compile_time_args.end(), activation_constant_args.begin(), activation_constant_args.end());

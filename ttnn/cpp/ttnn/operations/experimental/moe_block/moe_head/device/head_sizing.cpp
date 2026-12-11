@@ -1316,7 +1316,7 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
                 int64_t(sizing_args.shards - 1) * row_tiles_per_core * max_latent_column_tiles * kBf16TileBytes +
                     int64_t(row_chunks - 1) * latent_pages * kBf16TileBytes);
         }
-        sequential.emplace_back("po", int64_t(2) * prep_full_column_tiles * kBf16TileBytes);
+        sequential.emplace_back("po", int64_t(head_prep_out_depth()) * prep_full_column_tiles * kBf16TileBytes);
         if (sizing_args.latent) {
             sequential.emplace_back("lrdy", kFlagBytes * int64_t(std::max<uint32_t>(4, row_chunks)));
         }

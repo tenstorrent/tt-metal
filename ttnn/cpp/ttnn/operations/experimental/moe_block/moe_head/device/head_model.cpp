@@ -622,8 +622,9 @@ std::shared_ptr<const HeadModel> make_head_model(
         const uint32_t num_planner_only = planner_only_cores(model.row_blocks, free_cells.size());
         model.planner_cores = model.router_cores;
         model.num_planner_only_cores = num_planner_only;
+        const uint32_t reserved = head_reserved_cells();  // (LAB: the first free cells stay free - head_sizing.hpp)
         for (uint32_t i = 0; i < num_planner_only; ++i) {
-            model.planner_cores.emplace_back(free_cells[i].first, free_cells[i].second);
+            model.planner_cores.emplace_back(free_cells[reserved + i].first, free_cells[reserved + i].second);
         }
         const int64_t bias = region_bytes(model.router_offsets, "bias");
         const auto placement = place_planner(

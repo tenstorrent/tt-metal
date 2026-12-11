@@ -6,6 +6,12 @@
 // exchange's Y senders: ChipProgram::gather, ChipProgram::y_kernels and their arg blocks.
 #include "head_chip_program.hpp"
 
+#include <limits>
+#include <set>
+#include <internal/mesh_device.hpp>
+#include <tt-metalium/experimental/device.hpp>
+#include <tt-metalium/experimental/fabric/fabric.hpp>
+
 namespace ttnn::operations::experimental::moe_block::moe_head {
 
 namespace port_words = moe_head_port_words;  // (the port / router words' fields, shared with the kernels)
@@ -332,6 +338,7 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
         port_core_set,
         data_movement(DataMovementProcessor::RISCV_1, NOC::RISCV_0_default));
     set_port_named_args(sender);
+    sp_defines(sender, true);  // (LAB: the SP dispatch's route-word swap)
     named_arg(sender, names::kRouterLogitsFirst, model.logits_first());
     named_arg(sender, names::kRouterIterations, model.router_iterations);
     routing_args(sender);
@@ -459,6 +466,13 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
         routing_args(watcher);
         define(watcher, "WATCHER_ROUTING_ARGS_OFFSET", integer_literal(watcher_args.size()));
         add(watcher_args, y_keys.size() >= 2 ? y_args(y_keys[1], model.watcher, false) : Args{0u, 0u});
+        if (y_keys.size() >= 2) {
+            if (const auto port = sp_handover_port(y_keys[1])) {  // (LAB: sp_dispatch_port.cpp's hand-over)
+                define(watcher, "SPD_HANDOVER", "1");
+                define(watcher, "SPD_HANDOVER_ACK", "1");
+                add(watcher_args, Args{u32(port->x), u32(port->y)});
+            }
+        }
     }
     set_runtime_args(watcher, model.watcher, watcher_args);
     const std::optional<uint32_t> live_args_at = skip_padding() ? std::optional<uint32_t>(0) : std::nullopt;
@@ -515,9 +529,276 @@ std::vector<KernelDescriptor> ChipProgram::y_kernels() {
             data_movement(DataMovementProcessor::RISCV_0, NOC::RISCV_0_default));
         routing_args(y_sender);
         routing_accessors(y_sender);
-        set_runtime_args(y_sender, core, y_args(key, core));
+        Args y_sender_args = y_args(key, core);
+        if (const auto port = sp_handover_port(key)) {  // (LAB: sp_dispatch_port.cpp's hand-over)
+            define(y_sender, "SPD_HANDOVER", "1");
+            define(y_sender, "SPD_HANDOVER_ACK", "0");
+            add(y_sender_args, Args{u32(port->x), u32(port->y)});
+        }
+        set_runtime_args(y_sender, core, y_sender_args);
         push(kernels, y_sender);
         break;  // (the first Y direction; the second rides the watcher's NCRISC)
+    }
+    return kernels;
+}
+
+// LAB (12-08, not for main): the SP dispatch inside the head, stage 2a (timing only - sp_dispatch_port.cpp). One core a
+// SP direction on the free cells (the freed engine column, MOE_HEAD_ENGINE_COLUMNS / MOE_HEAD_RESERVE_CELLS), each a
+// reader (RISCV_1, NoC 0) and a sender (RISCV_0, NoC 1) on the SP neighbour's fabric link MOE_HEAD_SP_LINK (default 1:
+// the watcher's routing exchange holds link 0).
+std::vector<CoreCoord> ChipProgram::sp_dispatch_cores() const {
+    // [0] the hub (the same free cell on every chip: the signals multicast to it), [1 .. 4] the ports ((+, link 0),
+    // (+, link 1), (-, link 0), (-, link 1)) on the other reserved cells, each the cheapest for its link: NoC1 hops to
+    // the worker nearest the link's Ethernet core (tt_fabric::get_forwarding_eth_core; as common/port_placement.cpp) -
+    // MOE_HEAD_SP_PLACE=0: in order
+    const uint32_t router_core_count = u32(model.router_cores.size());
+    const auto free_cells = head_free_cells(
+        model.grid.x,
+        model.grid.y,
+        sizing.engine_columns,
+        sizing.engine_rows,
+        router_core_count + 2 * model.gather_links + 1 > model.grid.y ? router_core_count : 0);
+    const uint32_t reserved = head_reserved_cells();
+    TT_FATAL(
+        free_cells.size() >= reserved && reserved >= 5,
+        "moe_head: SP dispatch: {} free cells, {} reserved (MOE_HEAD_ENGINE_COLUMNS / MOE_HEAD_RESERVE_CELLS, >= 5)",
+        free_cells.size(),
+        reserved);
+    // (LAB: MOE_HEAD_SP_HUB_LAST=1 the hub on the last reserved cell - the first ones nearer the Ethernet row)
+    const char* hub_last_env = std::getenv("MOE_HEAD_SP_HUB_LAST");
+    const uint32_t hub_cell = hub_last_env != nullptr && std::atoi(hub_last_env) != 0 ? reserved - 1 : 0;
+    std::vector<CoreCoord> cores = {CoreCoord(free_cells[hub_cell].first, free_cells[hub_cell].second)};
+    std::vector<CoreCoord> candidates;
+    for (uint32_t i = 0; i < reserved; ++i) {
+        if (i != hub_cell) {
+            candidates.emplace_back(free_cells[i].first, free_cells[i].second);
+        }
+    }
+    const char* place_env = std::getenv("MOE_HEAD_SP_PLACE");
+    if (place_env != nullptr && std::atoi(place_env) == 0) {
+        cores.insert(cores.end(), candidates.begin(), candidates.begin() + 4);
+        return cores;
+    }
+    auto* device = tt::tt_metal::internal::get_device(
+        *model.mesh, mesh_coord(ChipCoord{coord.first, coord.second}, model.topology()));
+    std::set<std::pair<size_t, size_t>> taken;
+    // (LAB: MOE_HEAD_SP_PLACE=2 the (-) ports pick first; =3 placed as default, then (+) and (-) cells swapped)
+    const int place_mode = place_env != nullptr ? std::atoi(place_env) : 1;
+    std::vector<CoreCoord> placed(4);
+    for (uint32_t pick = 0; pick < 4; ++pick) {
+        const uint32_t port = place_mode == 2 ? (pick + 2) % 4 : pick;
+        const int64_t step = port / 2 == 0 ? 1 : -1;
+        const Coord peer{u32(positive_modulo(int64_t(coord.first) + step, model.mesh_rows)), coord.second};
+        const auto links = tt::tt_fabric::get_forwarding_link_indices(*model.mesh, model.node(coord), model.node(peer));
+        TT_FATAL(links.size() > port % 2, "moe_head: SP dispatch: no link {} toward the SP neighbour", port % 2);
+        const auto eth = tt::tt_fabric::get_forwarding_eth_core(*model.mesh, model.node(coord), model.node(peer), links[port % 2]);
+        const auto closest = tt::tt_metal::experimental::Device::get_closest_worker_to_eth_core(*device, eth, NOC::NOC_1);
+        std::optional<CoreCoord> best;
+        uint32_t best_cost = std::numeric_limits<uint32_t>::max();
+        for (const auto& candidate : candidates) {
+            if (taken.contains({candidate.x, candidate.y})) {
+                continue;
+            }
+            const uint32_t cost =
+                (candidate == closest.logical_coord ? 0u
+                                                    : tt::tt_metal::experimental::Device::get_worker_noc_hop_distance(
+                                                          device, candidate, closest.logical_coord, NOC::NOC_1)) +
+                closest.distance_in_noc_hops;
+            if (cost < best_cost) {
+                best_cost = cost;
+                best = candidate;
+            }
+        }
+        TT_FATAL(best.has_value(), "moe_head: SP dispatch: too few reserved cells for the ports");
+        taken.insert({best->x, best->y});
+        placed[port] = *best;
+    }
+    if (place_mode == 3) {
+        std::swap(placed[0], placed[2]);
+        std::swap(placed[1], placed[3]);
+    }
+    cores.insert(cores.end(), placed.begin(), placed.end());
+    return cores;
+}
+
+bool ChipProgram::sp_real() {
+    const char* e = std::getenv("MOE_HEAD_SP_REAL");
+    return sp_dispatch_on() && (e == nullptr || std::atoi(e) != 0);
+}
+
+uint32_t ChipProgram::sp_table_offset() const {
+    return 1024;  // (the hub cell: the route-word table and staging only; [table - 64, table) its words)
+}
+
+void ChipProgram::sp_defines(KernelDescriptor& kernel_descriptor, bool port) const {
+    if (!sp_real()) {
+        return;
+    }
+    const auto hub = model.virtual_core(sp_dispatch_cores()[0]);
+    define(kernel_descriptor, "SPD_HUB_X", integer_literal(u32(hub.x)));
+    define(kernel_descriptor, "SPD_HUB_Y", integer_literal(u32(hub.y)));
+    // (the router writer: its tiles into the hub's staging, after the table - its arena from its "out" region)
+    define(kernel_descriptor, "SPD_HUB_STAGE_OFFSET",
+           integer_literal(sp_table_offset() + 2 * model.mesh_columns * model.tokens_per_chip * 4 + 64));
+    define(kernel_descriptor, "SPD_ROUTER_OUT_OFFSET", integer_literal(region_of_router("out")));
+    if (spd_prep_sub()) {  // (LAB: the prep's rows ready per chunk and TP position; sp_dispatch_port.cpp)
+        define(kernel_descriptor, "SPD_PREP_SUB", "1");
+        define(kernel_descriptor, "SPD_PREP_S_ALL", integer_literal(model.tokens_per_chip_all_blocks));
+        define(kernel_descriptor, "SPD_PREP_TP", integer_literal(model.mesh_columns));
+    }
+    if (port) {
+        const uint32_t scratch = u32((model.x_gather_cb_offset + model.x_gather_cb_bytes + 63) / 64 * 64);
+        TT_FATAL(
+            int64_t(scratch) + 448 + model.tokens_per_chip * 4 <= model.args_offset,
+            "moe_head: SP dispatch: no port scratch past the x-gather staging ({} B at {}, args at {})",
+            448 + model.tokens_per_chip * 4,
+            scratch,
+            model.args_offset);
+        TT_FATAL(
+            int64_t(sp_table_offset()) + (2 * model.mesh_columns + 1) * model.tokens_per_chip * 4 + 64 <= model.args_offset,
+            "moe_head: SP dispatch: the route-word table at {} past the args region {}",
+            sp_table_offset(),
+            model.args_offset);
+        define(kernel_descriptor, "SPD_XOWN_OFFSET", integer_literal(u32(sizing.at("xown"))));
+        define(kernel_descriptor, "SPD_PORT_SCRATCH_OFFSET", integer_literal(scratch));
+        define(kernel_descriptor, "SPD_HUB_TABLE_OFFSET", integer_literal(sp_table_offset()));
+        define(kernel_descriptor, "SPD_S_BLOCK", integer_literal(model.tokens_per_chip));
+        define(kernel_descriptor, "SPD_CHUNKS", integer_literal(sizing.row_chunks));
+        define(kernel_descriptor, "SPD_TP", integer_literal(model.mesh_columns));
+    }
+}
+
+bool ChipProgram::spd_prep_sub() {
+    const char* e = std::getenv("MOE_HEAD_SPD_PREP_SUB");
+    return e != nullptr && std::atoi(e) != 0;
+}
+
+bool ChipProgram::sp_dispatch_on() {
+    const char* e = std::getenv("MOE_HEAD_SP_DISPATCH");
+    return e != nullptr && std::atoi(e) != 0;
+}
+
+uint32_t ChipProgram::y_remote(const SendKey& key) const {
+    const auto& destinations = senders.at(key);
+    return u32(destinations.size()) - (destinations.back() == my_chip ? 1 : 0);
+}
+
+std::optional<CoreCoord> ChipProgram::sp_handover_port(const SendKey& key) const {
+    if (!sp_dispatch_on() || y_remote(key) == 0) {
+        return std::nullopt;
+    }
+    const auto cores = sp_dispatch_cores();
+    return model.virtual_core(cores[key.direction_code == 2 ? 1 : 3]);  // (the direction's link-0 port)
+}
+
+std::vector<KernelDescriptor> ChipProgram::sp_dispatch_kernels() {
+    std::vector<KernelDescriptor> kernels;
+    const auto cores = sp_dispatch_cores();
+    const char* nslot_env = std::getenv("MOE_HEAD_SPD_NSLOT");
+    const char* g_env = std::getenv("MOE_HEAD_SPD_G");
+    const uint32_t nslot = nslot_env != nullptr ? u32(std::atoi(nslot_env)) : 16u;
+    const uint32_t group = g_env != nullptr ? u32(std::atoi(g_env)) : 4u;
+    TT_FATAL(nslot % group == 0 && nslot >= 2 * group, "moe_head: SP dispatch: {} slots, groups of {}", nslot, group);
+    for (uint32_t id = 0; id < 9; ++id) {  // (0 / 1 the ring, 2 / 3 the hand-over, 4 .. 8 the hub's counts)
+        program_descriptor.semaphores.push_back(
+            SemaphoreDescriptor{.id = id, .core_ranges = cells(cores), .initial_value = 0});
+    }
+    // (MOE_HEAD_SP_LINKS: 2 both links, the link-0 ports handing their link to the watcher's routing exchange; 1 link 1)
+    const char* links_env = std::getenv("MOE_HEAD_SP_LINKS");
+    const uint32_t num_links = links_env != nullptr ? u32(std::atoi(links_env)) : 2u;
+    const auto& xbuf = buffers[SOURCE_DISPATCH_BUFFER];
+    const auto& route = buffers[SOURCE_ROUTE];
+    const uint32_t row_bytes = u32(xbuf->aligned_page_size());
+    const uint32_t s_all = model.tokens_per_chip_all_blocks, s_block = model.tokens_per_chip;
+    const uint32_t packet = std::min<uint32_t>(row_bytes, model.payload) / 16 * 16;
+    const CoreCoord watcher = model.virtual_core(model.watcher);
+    const CoreCoord hub_core = model.virtual_core(cores[0]);
+    // (a block's rows-ready count: every engine core with prep units signals once a chunk)
+    uint32_t prep_cores = 0;
+    for (uint32_t x = 0; x < sizing.engine_columns; ++x) {
+        for (uint32_t y = 0; y < sizing.engine_rows; ++y) {
+            prep_cores += prep_units(x, y).empty() ? 0 : 1;
+        }
+    }
+    TT_FATAL(
+        model.tokens_per_chip % (32 * sizing.row_chunks) == 0,
+        "moe_head: SP dispatch: {} tokens a chip a block in {} chunks of whole tiles",
+        model.tokens_per_chip,
+        sizing.row_chunks);
+    for (uint32_t port = 0; port < 5; ++port) {  // (4 ports, then the hub: role 2 on cores[0], no connection)
+        const bool hub = port == 4;
+        const uint32_t d = hub ? 0 : port / 2, link_index = hub ? 0 : port % 2;
+        if (!hub && num_links == 1 && link_index == 0) {
+            continue;
+        }
+        const int64_t step = d == 0 ? 1 : -1;  // (d 0: toward SP row r + 1)
+        const Coord peer{u32(positive_modulo(int64_t(coord.first) + step, model.mesh_rows)), coord.second};
+        const auto links = tt::tt_fabric::get_forwarding_link_indices(*model.mesh, model.node(coord), model.node(peer));
+        TT_FATAL(links.size() > link_index, "moe_head: SP dispatch: no link {} toward the SP neighbour", link_index);
+        const uint32_t link = links[link_index];
+        const CoreCoord core = hub ? cores[0] : cores[1 + port];
+        // (a link-0 port whose direction a watcher kernel's routing exchange sends in: one hand-over a block)
+        uint32_t handovers = 0, ack_index = 0;
+        if (!hub && link_index == 0) {
+            for (uint32_t k = 0; k < y_keys.size() && k < 2; ++k) {
+                if ((y_keys[k].direction_code == 2) == (d == 0) && y_remote(y_keys[k]) > 0) {
+                    handovers = 1;
+                    ack_index = k;
+                }
+            }
+        }
+        for (uint32_t role = hub ? 2 : 0; role < (hub ? 3 : 2); ++role) {
+            auto k = kernel(
+                "dataflow/sp_dispatch_port.cpp",
+                cells({core}),
+                role != 1 ? data_movement(DataMovementProcessor::RISCV_1, NOC::NOC_0)
+                          : data_movement(DataMovementProcessor::RISCV_0, NOC::NOC_1));
+            if (spd_prep_sub()) {
+                define(k, "SPD_PREP_SUB", "1");
+            }
+            if (const char* far = std::getenv("MOE_HEAD_SPD_D2_PLUS"); far != nullptr && far[0] != 0) {
+                define(k, "SPD_D2_PLUS", integer_literal(u32(std::atoi(far))));  // (LAB: (+)'s far items, of 16)
+            }
+            if (const char* share = std::getenv("MOE_HEAD_SPD_L1_SHARE"); share != nullptr && share[0] != 0) {
+                define(k, "SPD_L1_SHARE", integer_literal(u32(std::atoi(share))));  // (LAB: link 1's items, of 16)
+                define(k, "SPD_TP_ITEMS", integer_literal(model.mesh_columns));
+            }
+            tt::tt_metal::TensorAccessorArgs(*xbuf).append_to(k.compile_time_args);
+            const uint32_t route_offset = u32(k.compile_time_args.size());
+            tt::tt_metal::TensorAccessorArgs(*route).append_to(k.compile_time_args);
+            named_arg(k, "spd_role", role);
+            named_arg(k, "spd_plus", d == 0);
+            named_arg(k, "spd_s_all", s_all);
+            named_arg(k, "spd_s_block", s_block);
+            named_arg(k, "spd_tp", model.mesh_columns);
+            named_arg(k, "spd_sp", model.mesh_rows);
+            named_arg(k, "spd_row_bytes", row_bytes);
+            named_arg(k, "spd_packet_bytes", packet);
+            named_arg(k, "spd_nslot", nslot);
+            named_arg(k, "spd_g", group);
+            named_arg(k, "spd_route_page_bytes", u32(route->aligned_page_size()));
+            named_arg(k, "spd_route_acc_offset", route_offset);
+            named_arg(k, "spd_handover_expected", handovers);
+            named_arg(k, "spd_links", num_links);
+            named_arg(k, "spd_link", link_index);
+            named_arg(k, "spd_real", sp_real());
+            named_arg(k, "spd_is_hub", 0);
+            named_arg(k, "spd_hub_x", u32(hub_core.x));
+            named_arg(k, "spd_hub_y", u32(hub_core.y));
+            named_arg(k, "spd_table_offset", sp_table_offset());
+            named_arg(k, "spd_stage_offset", sp_table_offset() + 2 * model.mesh_columns * model.tokens_per_chip * 4 + 64);
+            named_arg(k, "spd_rows_per_chunk", prep_cores);
+            named_arg(k, "spd_chunks", sizing.row_chunks);
+            named_arg(k, "spd_landings", 4 * num_links);  // (2 directions x links x the 2 chips behind)
+            Args args = {source_arg(SOURCE_DISPATCH_BUFFER), source_arg(SOURCE_ROUTE), arena_base,
+                         u32(model.node(coord).chip_id), u32(*model.node(coord).mesh_id), coord.first, coord.second,
+                         u32(watcher.x), u32(watcher.y), word("yhello") + 16 * (1 + ack_index)};
+            if (role == 1) {
+                add(args, fabric_connection_args(peer, link, core));
+            }
+            set_runtime_args(k, core, args);
+            push(kernels, k);
+        }
     }
     return kernels;
 }

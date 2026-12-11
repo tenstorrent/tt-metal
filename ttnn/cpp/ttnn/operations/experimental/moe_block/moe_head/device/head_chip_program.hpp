@@ -149,6 +149,21 @@ private:
     std::vector<KernelDescriptor> gather(std::vector<CBDescriptor>& cbs);
     std::vector<KernelDescriptor> router(std::vector<CBDescriptor>& cbs);
     std::vector<KernelDescriptor> y_kernels();
+    // LAB (12-08, not for main): the SP dispatch's ports inside the head (MOE_HEAD_SP_DISPATCH=1;
+    // kernels/dataflow/sp_dispatch_port.cpp), on the first free cells; their semaphores
+    std::vector<KernelDescriptor> sp_dispatch_kernels();
+    std::vector<CoreCoord> sp_dispatch_cores() const;
+    static bool sp_dispatch_on();
+    static bool spd_prep_sub();
+    // (the Y key's routing exchange takes its link from the SP dispatch's link-0 port of the key's direction: that
+    // port's virtual core, or none)
+    std::optional<CoreCoord> sp_handover_port(const SendKey& key) const;
+    // (spd real mode, MOE_HEAD_SP_REAL default 1: the hub port's virtual core, the route-word table's arena offset, the
+    // defines the router writer / prep writer / port sender take)
+    static bool sp_real();
+    uint32_t sp_table_offset() const;
+    void sp_defines(KernelDescriptor& kernel_descriptor, bool port) const;
+    uint32_t y_remote(const SendKey& key) const;
     Args reduce_scatter_row_dataflow_args(uint32_t core_x, uint32_t core_y) const;
     Args latent_row_dataflow_args(uint32_t core_x, uint32_t core_y) const;
     Args latent_column_dataflow_args(uint32_t core_y) const;

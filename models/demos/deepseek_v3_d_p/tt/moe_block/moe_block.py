@@ -10,6 +10,7 @@ allocation and free."""
 
 from __future__ import annotations
 
+import os
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Optional, Union
@@ -86,6 +87,14 @@ class MoEBlock:
         # (the mesh axes: SP on resources.config.sp_axis - 1 for the 4x4 tray-half stage - and TP on the other)
         self.sp_axis = int(resources.config.sp_axis)
         self.tp_axis = 1 - self.sp_axis
+        # (LAB v0, SP_DISPATCH=1: the dispatch on the SP axis only - sp_dispatch.py; made here, before the first head,
+        # so the head's L1 plan sees its counter words)
+        self.sp_dispatch = None
+        if os.environ.get("SP_DISPATCH") == "1":
+            from models.demos.deepseek_v3_d_p.tt.moe_block.sp_dispatch import SPDispatch
+
+            self.sp_dispatch = SPDispatch(mesh_device, self.sp_axis)
+            logger.info("MoEBlock: SP dispatch (SP_DISPATCH=1)")
         if layout is None:
             layout = moe_block_utils.FlatLayoutOptions()
         self.combine = combine if combine is not None else moe_block_utils.CombineConfig()
@@ -340,10 +349,17 @@ class MoEBlock:
             )
         self.last_head = head  # (its persistent outputs: a model's checks read the routing rows)
         # (the dispatch's CBs in the call's arena - between the head's use of it and the combine's)
-        with _zone("MoEBlock sparse_dispatch_2d"):
-            dispatched = ttnn.experimental.moe_block.sparse_dispatch_2d(
-                head.dispatch_buffer, head.route_words, self.resources, arena=arena
-            )
+        if os.environ.get("MOE_HEAD_SP_DISPATCH") == "1":
+            # (LAB stage 2a: the SP dispatch ran inside the head - timing only, the rows are not this call's)
+            dispatched = head.dispatch_buffer
+        elif self.sp_dispatch is not None:
+            with _zone("MoEBlock sp_dispatch"):
+                dispatched = self.sp_dispatch(head.dispatch_buffer, head.route_words, arena)
+        else:
+            with _zone("MoEBlock sparse_dispatch_2d"):
+                dispatched = ttnn.experimental.moe_block.sparse_dispatch_2d(
+                    head.dispatch_buffer, head.route_words, self.resources, arena=arena
+                )
         with _zone("MoEBlock routed_experts_combine"):
             y_own = ttnn.experimental.moe_block.routed_experts_combine(
                 dispatched,

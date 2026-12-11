@@ -27,9 +27,16 @@ ProgramDescriptor ChipProgram::build(HeadAddressArgs* address_args) {
     auto y_sender_patches = take_pushed();
     auto engine_kernels = engine(engine_cbs);
     auto engine_patches = take_pushed();
+    // (LAB, MOE_HEAD_SP_DISPATCH=1: the SP dispatch's ports - head_gather_program.cpp)
+    std::vector<KernelDescriptor> sp_kernels;
+    if (sp_dispatch_on()) {
+        sp_kernels = sp_dispatch_kernels();
+    }
+    auto sp_patches = take_pushed();
     TT_FATAL(
         gather_patches.size() == gather_kernels.size() && router_patches.size() == router_kernels.size() &&
             y_sender_patches.size() == y_sender_kernels.size() && engine_patches.size() == engine_kernels.size() &&
+            sp_patches.size() == sp_kernels.size() &&
             kernel_patches.empty(),
         "moe_head: a kernel's address args not carried to the assembly");
     for (auto* role_cbs : {&gather_cbs, &router_cbs, &engine_cbs}) {
@@ -40,7 +47,8 @@ ProgramDescriptor ChipProgram::build(HeadAddressArgs* address_args) {
          {std::pair{&gather_kernels, &gather_patches},
           std::pair{&router_kernels, &router_patches},
           std::pair{&y_sender_kernels, &y_sender_patches},
-          std::pair{&engine_kernels, &engine_patches}}) {
+          std::pair{&engine_kernels, &engine_patches},
+          std::pair{&sp_kernels, &sp_patches}}) {
         for (size_t i = 0; i < role_kernels->size(); ++i) {
             if (address_args) {
                 for (auto patch : (*role_patches)[i]) {
