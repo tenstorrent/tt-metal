@@ -15,6 +15,7 @@
 #include "core/distributed/cp_sharding.hpp"
 #include "core/distributed/socket_manager.hpp"
 #include "core/mesh_device.hpp"
+#include "core/sub_devices.hpp"
 #include "core/tt_profiler.hpp"
 #include "graph.hpp"
 
@@ -160,6 +161,14 @@ public:
     void set_gradient_reduce_dtype(std::optional<ttnn::DataType> dtype);
     [[nodiscard]] std::optional<ttnn::DataType> get_gradient_reduce_dtype() const;
 
+    // Splits the open device into one sub-device per set of Tensix cores; see core::SubDeviceSplit. The split serves
+    // the calling thread on its current command queue, and lasts until unload_sub_devices or close_device.
+    void load_sub_devices(std::vector<tt::tt_metal::CoreRangeSet> cores);
+    // Gives the device back its whole grid. Throws if sub-device scopes are still open. Does nothing without a split.
+    void unload_sub_devices();
+    // The loaded split, or nullptr.
+    [[nodiscard]] core::SubDeviceSplit* get_sub_device_split();
+
 private:
     AutoContext();
     uint32_t m_seed = 5489U;
@@ -180,6 +189,8 @@ private:
     std::unique_ptr<core::distributed::SocketManager> m_socket_manager;
 
     std::unique_ptr<ParallelismContext> m_parallelism_context;
+
+    std::unique_ptr<core::SubDeviceSplit> m_sub_device_split;
 
     std::optional<ttnn::DataType> m_gradient_reduce_dtype;
 

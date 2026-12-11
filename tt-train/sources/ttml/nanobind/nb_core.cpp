@@ -37,6 +37,7 @@ NB_MAKE_OPAQUE(ttml::serialization::NamedParameters)
 #include "core/distributed/distributed.hpp"
 #include "core/distributed/socket_manager.hpp"
 #include "core/parameter_dtype.hpp"
+#include "core/sub_devices.hpp"
 #include "core/tt_profiler.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "ttnn_fixed/distributed/tt_metal.hpp"
@@ -46,6 +47,29 @@ NB_MAKE_OPAQUE(ttml::serialization::NamedParameters)
 namespace ttml::nanobind::core {
 
 namespace {
+
+// Backs `with ttml.core.sub_device(i):`, which runs the calling thread's work on sub-device i. An object can't be
+// entered again while it is open.
+class SubDeviceScopeContext {
+public:
+    explicit SubDeviceScopeContext(tt::tt_metal::SubDeviceId sub_device) : m_sub_device(sub_device) {
+    }
+
+    void enter() {
+        if (m_scope) {
+            throw std::runtime_error("This sub-device scope is already open. Call ttml.core.sub_device for another.");
+        }
+        m_scope = std::make_unique<ttml::core::SubDeviceScope>(m_sub_device);
+    }
+
+    void exit() {
+        m_scope.reset();
+    }
+
+private:
+    tt::tt_metal::SubDeviceId m_sub_device;
+    std::unique_ptr<ttml::core::SubDeviceScope> m_scope;
+};
 
 // `placements` as a list of ttnn's Python placement objects (ttnn.PlacementShard / ttnn.PlacementReplicate).
 nb::list placements_list(const ttsl::SmallVector<tt::tt_metal::distributed::MeshMapperConfig::Placement>& placements) {
@@ -72,6 +96,19 @@ void py_module_types(nb::module_& m) {
 
     // TTProfiler binding
     nb::class_<ttml::core::TTProfiler>(m, "TTProfiler");
+
+    nb::class_<SubDeviceScopeContext>(m, "SubDeviceScope")
+        .def(
+            "__enter__",
+            [](SubDeviceScopeContext& self) -> SubDeviceScopeContext& {
+                self.enter();
+                return self;
+            },
+            nb::rv_policy::reference)
+        .def("__exit__", [](SubDeviceScopeContext& self, const nb::args& /*exc_info*/) {
+            self.exit();
+            return false;
+        });
 
     // Utils submodule for memory tracking
     m.def_submodule("utils");
@@ -183,6 +220,39 @@ void py_module(nb::module_& m) {
         "Replace every fp32 gradient of parameters with its bf16 cast; bf16 and missing gradients stay as they are. "
         "With reduce_dtype float32 a gradient can be fp32 when the step starts: an optimizer whose math takes bf16 "
         "gradients, such as one registered from Python, calls this first.");
+
+    // Sub-device placement; see core/sub_devices.hpp.
+    m.def(
+        "sub_device",
+        [](uint8_t sub_device) { return SubDeviceScopeContext(tt::tt_metal::SubDeviceId{sub_device}); },
+        nb::arg("sub_device"),
+        "A context manager that runs this thread's work on a sub-device of the loaded split. Scopes nest, and the "
+        "innermost one wins.");
+    m.def(
+        "sub_core_grids",
+        &ttml::core::sub_core_grids,
+        nb::arg("device"),
+        "The cores this thread's work runs on, or None if `device` isn't split. Pass them as sub_core_grids to ttnn "
+        "ops.");
+    m.def(
+        "sub_device_id",
+        &ttml::core::sub_device_id,
+        nb::arg("device"),
+        "The sub-device this thread's work runs on, or None if `device` isn't split. Pass it as subdevice_id to "
+        "ttnn collectives.");
+    m.def(
+        "compute_grid",
+        &ttml::core::compute_grid,
+        nb::arg("device"),
+        "The grid size for ops that take one: the size of the current sub-device if `device` is split, or else the "
+        "device's compute grid. Raises unless the sub-device is a rectangle starting at core (0, 0).");
+    m.def(
+        "split_last_columns",
+        &ttml::core::split_last_columns,
+        nb::arg("device"),
+        nb::arg("columns"),
+        "Core sets for load_sub_devices that split `device` in two: all Tensix columns but the last `columns`, then "
+        "the last `columns`.");
 
     {
         auto py_distributed = static_cast<nb::module_>(m.attr("distributed"));
