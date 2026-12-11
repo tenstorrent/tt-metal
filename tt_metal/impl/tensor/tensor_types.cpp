@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-#include <array>
 #include <cstdint>
 #include <string_view>
+#include <tt-metalium/experimental/gguf.hpp>
 #include <tt-metalium/memory/tensor/tensor_types.hpp>
 #include <tt_stl/assert.hpp>
 
@@ -12,46 +12,6 @@ namespace tt::tt_metal {
 namespace {
 
 constexpr int kFirstGguf = static_cast<int>(DataType::GGUF_Q8_0);
-
-// In DataType order.
-constexpr std::array<std::string_view, 33> kGgufNames{{
-    "DataType::GGUF_Q8_0",
-    "DataType::GGUF_Q4_0",
-    "DataType::GGUF_IQ4_NL",
-    "DataType::GGUF_MXFP4",
-    "DataType::GGUF_NVFP4",
-    "DataType::GGUF_Q6_K",
-    "DataType::GGUF_Q4_K",
-    "DataType::GGUF_Q5_K",
-    "DataType::GGUF_Q3_K",
-    "DataType::GGUF_Q2_K",
-    "DataType::GGUF_IQ4_XS",
-    "DataType::GGUF_TQ2_0",
-    "DataType::GGUF_Q2_0",
-    "DataType::GGUF_Q1_0",
-    "DataType::GGUF_IQ2_XXS",
-    "DataType::GGUF_IQ1_S",
-    "DataType::GGUF_IQ2_S",
-    "DataType::GGUF_IQ3_S",
-    "DataType::GGUF_IQ3_XXS",
-    "DataType::GGUF_IQ2_XS",
-    "DataType::GGUF_IQ1_M",
-    "DataType::GGUF_Q4_1",
-    "DataType::GGUF_Q5_0",
-    "DataType::GGUF_Q5_1",
-    "DataType::GGUF_TQ1_0",
-    "DataType::GGUF_IQ2_XXS_EXPANDED",
-    "DataType::GGUF_IQ1_S_EXPANDED",
-    "DataType::GGUF_IQ2_S_EXPANDED",
-    "DataType::GGUF_IQ3_S_EXPANDED",
-    "DataType::GGUF_IQ3_XXS_EXPANDED",
-    "DataType::GGUF_IQ2_XS_EXPANDED",
-    "DataType::GGUF_IQ1_M_EXPANDED",
-    "DataType::GGUF_TQ1_0_EXPANDED",
-}};
-static_assert(kFirstGguf + static_cast<int>(kGgufNames.size()) == static_cast<int>(DataType::INVALID));
-
-std::string_view gguf_name(DataType dtype) { return kGgufNames[static_cast<int>(dtype) - kFirstGguf]; }
 
 }  // namespace
 
@@ -76,7 +36,7 @@ std::ostream& operator<<(std::ostream& os, const tt::tt_metal::DataType& data_ty
         case DataType::MXINT4: return os << "DataType::MXINT4";
         case DataType::MXINT2: return os << "DataType::MXINT2";
         case DataType::INVALID: return os << "Invalid";
-        default: return os << (is_gguf(data_type) ? gguf_name(data_type) : "Invalid");
+        default: return os << (is_gguf(data_type) ? experimental::gguf_name(data_type) : "Invalid");
     }
 }
 
@@ -245,7 +205,7 @@ auto fmt::formatter<tt::tt_metal::DataType>::format(tt::tt_metal::DataType dt, f
         case tt::tt_metal::DataType::MXINT4: name = "DataType::MXINT4"; break;
         case tt::tt_metal::DataType::MXINT2: name = "DataType::MXINT2"; break;
         case tt::tt_metal::DataType::INVALID: name = "Invalid"; break;
-        default: name = tt::tt_metal::is_gguf(dt) ? tt::tt_metal::gguf_name(dt) : "Invalid"; break;
+        default: name = tt::tt_metal::is_gguf(dt) ? tt::tt_metal::experimental::gguf_name(dt) : "Invalid"; break;
     }
     return formatter<string_view>::format(name, ctx);
 }
