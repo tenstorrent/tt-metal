@@ -703,6 +703,7 @@ from models.tt_dit.tests.models.openvdn.test_kernels_readout_openvdn import (  #
 from models.tt_dit.tests.models.openvdn.test_kernels_stats_openvdn import (  # noqa: E402, F401
     test_delta_solve_joint_text,
     test_delta_solve_split_transition,
+    test_delta_solve_timing,
     test_frame_scan_split_kernel,
     test_frame_alpha_kernel,
     test_frame_stats_kernel,

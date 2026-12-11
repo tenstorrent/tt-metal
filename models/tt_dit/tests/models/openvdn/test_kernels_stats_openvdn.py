@@ -461,6 +461,68 @@ def test_delta_solve_split_transition(mesh_device):
 
 
 @pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+@pytest.mark.parametrize("device_params", [{"trace_region_size": 20_000_000}], indirect=True)
+def test_delta_solve_timing(mesh_device):
+    """The delta solve as the block runs it (35 frames x 2 heads, correlated statistics, alpha, split transition):
+    device time per call from a traced loop for each `OPENVDN_SOLVE_VARIANTS` setting (`name:K=V+K2=V2 ..`), and
+    each lossless variant's outputs against the default's (bit for bit, or the max difference logged)."""
+    gen = torch.Generator().manual_seed(9)
+    key, value, beta = _inputs(35, 2, 1008, "correlated", gen)
+    a_ref, b_ref = ref.frame_statistics(key, value, beta)
+    alpha = 0.8 + 0.2 * torch.rand(35, 2, HEAD_DIM, generator=gen)
+    t_ref, j_ref = ref.vdn_factor_apply(alpha, a_ref, b_ref)
+
+    def dev(x):
+        return tensor.from_torch(x, device=mesh_device, dtype=ttnn.float32)
+
+    a, b, alpha_tt = dev(a_ref), dev(b_ref), dev(alpha.reshape(35, 2, 1, HEAD_DIM))
+
+    def run():
+        return kernels.delta_solve(a, b, alpha_tt, max_eig=1009.0, split_transition=True)
+
+    (hi0, lo0), j0 = run()
+    base = [ttnn.to_torch(x).double() for x in (hi0, lo0, j0)]
+    spec = os.environ.get("OPENVDN_SOLVE_VARIANTS", "default:")
+    for item in spec.split():
+        name, _, assigns = item.partition(":")
+        env = dict(x.split("=", 1) for x in assigns.split("+") if x)
+        saved = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        try:
+            (hi, lo), j = run()
+            if "OPENVDN_SOLVE_SKIP" not in env:
+                got = [ttnn.to_torch(x).double() for x in (hi, lo, j)]
+                diff = max((g - b0).abs().max().item() for g, b0 in zip(got, base))
+                t = got[0] + got[1]
+                pcc, rmse = _metrics(t, t_ref.double())
+                pcc_j, rmse_j = _metrics(got[2], j_ref.double())
+                logger.info(
+                    f"delta_solve[{name}] max |diff| vs default {diff:.3e}; transition RMSE/std {rmse:.3e}, "
+                    f"injection RMSE/std {rmse_j:.3e}"
+                )
+            ttnn.synchronize_device(mesh_device)
+            per_trace, replays = 4, 5
+            trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+            for _ in range(per_trace):
+                run()
+            ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
+            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+            t0 = time.perf_counter()
+            for _ in range(replays):
+                ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
+            ttnn.synchronize_device(mesh_device)
+            ms = (time.perf_counter() - t0) * 1e3 / (replays * per_trace)
+            ttnn.release_trace(mesh_device, trace_id)
+            logger.info(f"delta_solve[{name}] {env}: {ms:.4f} ms per call (traced)")
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
 def test_delta_solve_joint_text(mesh_device):
     """`kernels.delta_solve(..., extra=text)`: the frames' solve (35 frames x 2 heads, with alpha) and the text
     state's (64 tokens, 2 heads, no alpha) in one launch. The frames' outputs must equal the frames-only launch bit for
