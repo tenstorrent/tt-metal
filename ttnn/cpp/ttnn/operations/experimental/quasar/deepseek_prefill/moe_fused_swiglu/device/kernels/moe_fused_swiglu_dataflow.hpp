@@ -191,16 +191,15 @@ FORCE_INLINE void read_wd_rows(
 //: `scatter_payload()` uses this core's CB cursor as the remote address proxy, valid ONLY when the
 //: logical landing capacity equals the physical one. A phase-aliased CB has a larger LCM capacity,
 //: so its caller must use this block-indexed form. The barrier before the signals is load-bearing.
-template <class Peers>
+template <class Peers, typename SrcDFB>
 FORCE_INLINE void scatter_payload_to(
     const Peers& rt_peers,
-    uint32_t src_cb,
+    SrcDFB& src_buf,
     uint32_t dst,
     uint32_t workers,
     uint32_t slice_tiles,
     uint32_t my_row,
     uint32_t tile_bytes) {
-    DataflowBuffer src_buf(src_cb);
     Noc noc;
     dst += my_row * slice_tiles * tile_bytes;
     const uint32_t bytes = slice_tiles * tile_bytes;
@@ -215,17 +214,16 @@ FORCE_INLINE void scatter_payload_to(
     noc.async_write_barrier();
 }
 
-template <class Peers>
+template <class Peers, typename SrcDFB, typename DstDFB>
 FORCE_INLINE void scatter_payload(
     const Peers& rt_peers,
-    uint32_t src_cb,
-    uint32_t dst_cb,
+    SrcDFB& src_buf,
+    DstDFB& dst_buf,
     uint32_t workers,
     uint32_t slice_tiles,
     uint32_t my_row,
     uint32_t tile_bytes) {
-    scatter_payload_to(
-        rt_peers, src_cb, DataflowBuffer(dst_cb).get_write_ptr(), workers, slice_tiles, my_row, tile_bytes);
+    scatter_payload_to(rt_peers, src_buf, dst_buf.get_write_ptr(), workers, slice_tiles, my_row, tile_bytes);
 }
 
 //: Publish one completion per destination after its payload has landed.  This is separate from
@@ -245,17 +243,17 @@ FORCE_INLINE void scatter_signal(const Peers& rt_peers, Sem sem_data, uint32_t w
     noc.async_atomic_barrier();
 }
 
-template <class Peers, class Sem>
+template <class Peers, class Sem, typename SrcDFB, typename DstDFB>
 FORCE_INLINE void scatter_leg(
     const Peers& rt_peers,
-    uint32_t src_cb,
-    uint32_t dst_cb,
+    SrcDFB& src_buf,
+    DstDFB& dst_buf,
     Sem sem_data,
     uint32_t workers,
     uint32_t slice_tiles,
     uint32_t my_row,
     uint32_t tile_bytes) {
-    scatter_payload(rt_peers, src_cb, dst_cb, workers, slice_tiles, my_row, tile_bytes);
+    scatter_payload(rt_peers, src_buf, dst_buf, workers, slice_tiles, my_row, tile_bytes);
     scatter_signal(rt_peers, sem_data, workers);
 }
 

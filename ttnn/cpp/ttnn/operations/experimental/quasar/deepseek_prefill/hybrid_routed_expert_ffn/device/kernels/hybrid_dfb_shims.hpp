@@ -50,7 +50,9 @@ inline constexpr bool is_dataflow_buffer_v<HybDataflowBuffer> = true;
 
 namespace hyb_fused {
 using DataflowBuffer = ::HybDataflowBuffer;
+using DataflowBufferAnyPattern = ::HybDataflowBuffer;
 }
 namespace hyb_unified {
 using DataflowBuffer = ::HybDataflowBuffer;
+using DataflowBufferAnyPattern = ::HybDataflowBuffer;
 }

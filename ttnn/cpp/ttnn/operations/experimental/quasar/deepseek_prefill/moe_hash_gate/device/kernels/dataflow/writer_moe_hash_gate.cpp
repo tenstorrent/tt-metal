@@ -11,11 +11,11 @@
 void kernel_main() {
     constexpr uint32_t cb_out_weights = dfb::out_weights;
     constexpr uint32_t cb_out_indices = dfb::out_indices;
-    constexpr uint32_t cb_sigmoid_scores = dfb::sigmoid_scores;
-    constexpr uint32_t cb_gathered_sigmoid = dfb::gathered_sigmoid;
-    constexpr uint32_t cb_reduce_ones_scalar = dfb::reduce_ones_scalar;
-    constexpr uint32_t cb_epsilon_scalar = dfb::epsilon_scalar;
-    constexpr uint32_t cb_route_scale_scalar = dfb::route_scale_scalar;
+    DataflowBuffer cb_sigmoid_scores(dfb::sigmoid_scores);
+    DataflowBuffer cb_gathered_sigmoid(dfb::gathered_sigmoid);
+    DataflowBuffer cb_reduce_ones_scalar(dfb::reduce_ones_scalar);
+    DataflowBuffer cb_epsilon_scalar(dfb::epsilon_scalar);
+    DataflowBuffer cb_route_scale_scalar(dfb::route_scale_scalar);
 
     constexpr uint32_t scores_page_size = get_arg(args::scores_page_size);
     constexpr uint32_t weights_page_size = get_arg(args::weights_page_size);
@@ -78,13 +78,8 @@ void kernel_main() {
         out_indices_cb.wait_front(1);
 
         // Gather the unbiased activated scores at the hash indices produced by the reader.
-        gather<
-            cb_out_indices,
-            cb_sigmoid_scores,
-            cb_gathered_sigmoid,
-            width_tiles,
-            n_activated_experts,
-            n_activated_expert_tiles>(tokens_per_tile);
+        gather<width_tiles, n_activated_experts, n_activated_expert_tiles>(
+            out_indices_cb, cb_sigmoid_scores, cb_gathered_sigmoid, tokens_per_tile);
 
         // Overwrite indices for padded token rows with SENTINEL = experts (num_routed_experts).
         if (num_real_tokens < tokens) {

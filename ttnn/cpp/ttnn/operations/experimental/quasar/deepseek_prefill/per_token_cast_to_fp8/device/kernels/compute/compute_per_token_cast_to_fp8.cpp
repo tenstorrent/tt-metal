@@ -116,7 +116,7 @@ void kernel_main() {
             dfb_in.pop_front(tiles_per_block);
 #else
             // ROW_MAJOR input: tilize the row-major block into tiles.
-            compute_kernel_lib::tilize<tiles_per_block, dfb::in, dfb::tile>(block_ht);
+            compute_kernel_lib::tilize<tiles_per_block, dfb::in, dfb::tile>(dfb_in, dfb_tile, block_ht);
 #endif
 
             // ----- Phase 2: block amax -> scale (col 0) and 1/scale (col 0) -----

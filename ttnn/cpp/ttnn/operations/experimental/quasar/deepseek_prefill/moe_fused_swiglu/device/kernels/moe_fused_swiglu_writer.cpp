@@ -449,8 +449,7 @@ void kernel_main() {
                 if constexpr (SCATTER_ONE_SIGNAL) {
                     {
                         MaybeDeviceZoneScope("writer_scatter_gate_payload");
-                        moe_fused_swiglu::scatter_payload_to(
-                            peers, dfb::gate_acc, gate_dst, sl_w, sl_a, my_row, H_TILE);
+                        moe_fused_swiglu::scatter_payload_to(peers, gate_acc_buf, gate_dst, sl_w, sl_a, my_row, H_TILE);
                     }
                     {
                         MaybeDeviceZoneScope("writer_scatter_up_wait");
@@ -467,8 +466,7 @@ void kernel_main() {
                 } else {
                     {
                         MaybeDeviceZoneScope("writer_scatter_gate_payload");
-                        moe_fused_swiglu::scatter_payload_to(
-                            peers, dfb::gate_acc, gate_dst, sl_w, sl_a, my_row, H_TILE);
+                        moe_fused_swiglu::scatter_payload_to(peers, gate_acc_buf, gate_dst, sl_w, sl_a, my_row, H_TILE);
                     }
                     {
                         MaybeDeviceZoneScope("writer_scatter_signal");

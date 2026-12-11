@@ -55,10 +55,10 @@ uint32_t cpu_l1_addr(const Scratchpad<T>& scratch) {
     return static_cast<uint32_t>(addr);
 }
 
+template <typename ReduceDFB>
 FORCE_INLINE void generate_reduce_scalar(
-    const uint32_t cb_reduce_ones_scalar, const uint32_t packed_scalar, const uint32_t n_activated_experts) {
+    ReduceDFB& reduce_cb, const uint32_t packed_scalar, const uint32_t n_activated_experts) {
     Noc noc;
-    DataflowBuffer reduce_cb(cb_reduce_ones_scalar);
     reduce_cb.reserve_back(1);
 
     uint32_t write_addr = reduce_cb.get_write_ptr();
@@ -93,8 +93,8 @@ FORCE_INLINE void generate_reduce_scalar(
     reduce_cb.push_back(1);
 }
 
-FORCE_INLINE void write_single_scalar(const uint32_t cb_scalar, const uint32_t packed_scalar) {
-    DataflowBuffer cb(cb_scalar);
+template <typename ScalarDFB>
+FORCE_INLINE void write_single_scalar(ScalarDFB& cb, const uint32_t packed_scalar) {
     cb.reserve_back(1);
     uint32_t write_addr = cb.get_write_ptr();
     tt_l1_ptr uint32_t* write_ptr = reinterpret_cast<tt_l1_ptr uint32_t*>(write_addr);
@@ -103,17 +103,14 @@ FORCE_INLINE void write_single_scalar(const uint32_t cb_scalar, const uint32_t p
 }
 
 template <
-    uint32_t cb_out_indices,
-    uint32_t cb_sigmoid_scores,
-    uint32_t cb_gathered_sigmoid,
     uint32_t width_tiles,
     uint32_t n_activated_experts,
-    uint32_t n_activated_expert_tiles>
-FORCE_INLINE void gather(uint32_t tokens_per_tile) {
-    DataflowBuffer sigmoid_cb(cb_sigmoid_scores);
-    DataflowBuffer out_indices_cb(cb_out_indices);
-    DataflowBuffer gathered_cb(cb_gathered_sigmoid);
-
+    uint32_t n_activated_expert_tiles,
+    typename OutIndicesDFB,
+    typename SigmoidDFB,
+    typename GatheredDFB>
+FORCE_INLINE void gather(
+    OutIndicesDFB& out_indices_cb, SigmoidDFB& sigmoid_cb, GatheredDFB& gathered_cb, uint32_t tokens_per_tile) {
     sigmoid_cb.wait_front(width_tiles);
     out_indices_cb.wait_front(1);
 

@@ -85,7 +85,8 @@ void kernel_main() {
         {
 #ifdef NARROW_SCALES_TO_BF16
             // ----- Phase 1 (bf16): tilize casts e4m3 straight into bf16 tiles -----
-            compute_kernel_lib::tilize<tiles_per_block, dfb::input_e4m3, dfb::in_tile>(block_ht);
+            compute_kernel_lib::tilize<tiles_per_block, dfb::input_e4m3, dfb::in_tile>(
+                dfb_input_e4m3, dfb_in_tile, block_ht);
 
             // ----- Phase 2 (bf16): cast fp32 scale -> bf16 -----
             // Packer narrows the fp32 scale to bf16 so the multiply's SrcB matches SrcA.
@@ -128,7 +129,8 @@ void kernel_main() {
             }
 
             // ----- Phase 2: tilize -----
-            compute_kernel_lib::tilize<tiles_per_block, dfb::in_rm_fp32, dfb::in_tile>(block_ht);
+            compute_kernel_lib::tilize<tiles_per_block, dfb::in_rm_fp32, dfb::in_tile>(
+                dfb_in_rm_fp32, dfb_in_tile, block_ht);
 #endif
 
             // ----- Phase 3: multiply by broadcast scale and untilize to output -----

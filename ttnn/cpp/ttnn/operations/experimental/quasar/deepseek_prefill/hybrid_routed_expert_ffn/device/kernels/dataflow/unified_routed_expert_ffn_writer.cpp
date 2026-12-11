@@ -187,6 +187,7 @@ void kernel_main() {
     // multicasts it on NoC 0. A local same-core (NCRISC reader <-> BRISC writer)
     // handshake (up_go / up_done, monotonic) orders the two.
     Noc noc_up(1);
+    DataflowBuffer cb_in1_gate_buf(dfb::in1_gate);
     DataflowBuffer cb_in1_up_buf(dfb::in1_up);
     const uint32_t up_tile_bytes = cb_in1_up_buf.get_tile_size();
     // UP_SPLIT local handshake sems (see reader): up_go = slot reserved,
@@ -296,7 +297,6 @@ void kernel_main() {
                             mcast_go_sem.wait_min(mc_seq);
                             in1_ready_sem.wait(in1_num_receivers);
                             in1_ready_sem.set(0);
-                            DataflowBuffer cb_in1_gate_buf(dfb::in1_gate);
                             const uint32_t gate_tile_bytes = cb_in1_gate_buf.get_tile_size();
                             const uint32_t gate_slot_bytes = g_in1_block_num_tiles * gate_tile_bytes;
                             const uint32_t gate_slot_offset = ((up_seq - 1) % kUpNumSlots) * gate_slot_bytes;
