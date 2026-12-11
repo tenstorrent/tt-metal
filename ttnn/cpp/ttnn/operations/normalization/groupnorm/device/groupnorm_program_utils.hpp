@@ -82,8 +82,8 @@ void add_group_norm_mean_rstd_writer_args(
 // reconfig_data_format calls. When all are bf16 those calls are no-ops and the kernel skips them.
 bool groupnorm_needs_fp32_reconfig(std::initializer_list<tt::DataFormat> reconfig_formats);
 
-// The SFPU local statistics combiner is shared by Wormhole and Blackhole. Quasar does not support
-// the two-pass GroupNorm path.
+// The SFPU local statistics combiner (Wormhole, Blackhole and Quasar): with fp32 Dest, merge each
+// group's per-column statistics on the SFPU in fp32 before they are packed.
 bool groupnorm_use_sfpu_local_combine(bool use_welford, tt::ARCH arch, bool fp32_dest_acc_en, uint32_t tile_width);
 
 // Welford row_stats_normalize CB (c_1); the replay-plan footprint must use the same condition.
