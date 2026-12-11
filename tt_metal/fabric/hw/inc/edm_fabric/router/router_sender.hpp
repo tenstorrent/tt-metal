@@ -87,8 +87,10 @@ struct PackedTorusReservation {
     template <bool IS_INJECTION, size_t CH>
     FORCE_INLINE void note_sent() {
         if constexpr (!IS_INJECTION) {
-            thru_blocked = 0;
-            reserve_thru = false;
+            if (thru_blocked != 0) {
+                thru_blocked = 0;
+                reserve_thru = false;
+            }
         } else {
             if (reserved_inj == static_cast<uint8_t>(CH)) {
                 reserved_inj = NONE;
@@ -97,7 +99,6 @@ struct PackedTorusReservation {
         }
     }
 };
-inline PackedTorusReservation packed_torus_reservation{};
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Channels and their features
@@ -658,7 +659,7 @@ FORCE_INLINE uint32_t channels_with_packets(uint32_t* connection_semaphores = nu
 // when the TX queue was busy (nothing sent). After a send, `completions` holds the completions since `completed` and,
 // on first-level-ack VCs, `acks` the ack count, read in the send's second read group so the visit does not wait on
 // them. Inlined per channel with its slot bounds, counters and id as immediates: a shared copy is slower on forwards.
-template <size_t CH>
+template <size_t CH, typename TorusReservation>
 FORCE_INLINE bool send(
     uint32_t& next_slot_addr,
     RemoteProgress<SenderChannel<CH>::vc>& remote,
@@ -666,7 +667,8 @@ FORCE_INLINE bool send(
     uint32_t completed,
     uint32_t& completions,
     uint32_t& acks,
-    bool& send_yielded) {
+    bool& send_yielded,
+    TorusReservation& torus_reservation) {
     constexpr size_t VC = SenderChannel<CH>::vc;
     // An injection channel's free remote slots to send with: the bubble's two at least, and no more than the remote
     // receiver channel has (or it could never send).
@@ -693,7 +695,7 @@ FORCE_INLINE bool send(
                                       : units;
         if (__builtin_expect(!remote.has_room(required), 0)) {
             if constexpr (enable_deadlock_avoidance) {
-                packed_torus_reservation.template note_blocked<SenderChannel<CH>::bubble_flow_control_injection, CH>();
+                torus_reservation.template note_blocked<SenderChannel<CH>::bubble_flow_control_injection, CH>();
             }
             return false;
         }
@@ -750,7 +752,7 @@ FORCE_INLINE bool send(
         acks = reported_acks;
     }
     if constexpr (SenderChannel<CH>::is_packed && enable_deadlock_avoidance) {
-        packed_torus_reservation.template note_sent<SenderChannel<CH>::bubble_flow_control_injection, CH>();
+        torus_reservation.template note_sent<SenderChannel<CH>::bubble_flow_control_injection, CH>();
     }
     return true;
 }
@@ -823,9 +825,13 @@ FORCE_INLINE bool split_packet(SenderChannelState<CH>& state) {
 // The loop-local VC's worker channel, on the loop's copy of its state (visited every pass): send if it has a packet and
 // the remote receiver channel has room, take completions (and first-level acks), credit the worker. (Its connection is
 // checked at the top of the pass: check_worker_connection.)
-template <size_t CH>
+template <size_t CH, typename TorusReservation>
 FORCE_INLINE void visit_worker(
-    SenderChannelState<CH>& state, bool has_packet, RemoteProgress<SenderChannel<CH>::vc>& remote, bool& send_yielded) {
+    SenderChannelState<CH>& state,
+    bool has_packet,
+    RemoteProgress<SenderChannel<CH>::vc>& remote,
+    bool& send_yielded,
+    TorusReservation& torus_reservation) {
     SenderChannelProgress& progress = state.progress;
     uint32_t completions = 0;
     uint32_t sent_acks = 0;  // the ack count the send read (first-level-ack VCs)
@@ -839,13 +845,20 @@ FORCE_INLINE void visit_worker(
                         ? has_packet
                         : (has_packet && remote.has_room(SenderChannel<CH>::remote_free_slots_to_send));
     if constexpr (SenderChannel<CH>::is_packed && enable_deadlock_avoidance) {
-        if (packed_torus_reservation.template paused<SenderChannel<CH>::bubble_flow_control_injection, CH>()) {
+        if (can_send && torus_reservation.template paused<SenderChannel<CH>::bubble_flow_control_injection, CH>()) {
             can_send = false;
         }
     }
     if (can_send) {
         sent = send<CH>(
-            progress.next_slot_addr, remote, progress.sent, progress.completed, completions, sent_acks, send_yielded);
+            progress.next_slot_addr,
+            remote,
+            progress.sent,
+            progress.completed,
+            completions,
+            sent_acks,
+            send_yielded,
+            torus_reservation);
     }
     // The visit's counters, unless the send read them, as one read group: completions, then acks (first-level-ack VCs),
     // so the acks seen are never fewer than the completions seen. (Measured without the group: some rows up to 3 cycles
@@ -888,13 +901,14 @@ FORCE_INLINE void visit_worker(
 // producer, and keep its bit in `channels_in_flight` equal to "packets not yet completed (or acked)". Fields are taken
 // into locals where first needed and written back where changed (the send's read group would make the compiler store
 // and reload memory state).
-template <size_t CH>
+template <size_t CH, typename TorusReservation>
 FORCE_INLINE void visit_channel_with_work(
     SenderChannelState<CH>& state,
     uint32_t& channels_in_flight,
     bool has_packet,
     RemoteProgress<SenderChannel<CH>::vc>& remote,
-    bool& send_yielded) {
+    bool& send_yielded,
+    TorusReservation& torus_reservation) {
     if constexpr (is_inter_domain_split) {
         if (has_packet && split_packet<CH>(state)) {
             has_packet = false;
@@ -909,13 +923,14 @@ FORCE_INLINE void visit_channel_with_work(
                         ? has_packet
                         : (has_packet && remote.has_room(SenderChannel<CH>::remote_free_slots_to_send));
     if constexpr (SenderChannel<CH>::is_packed && enable_deadlock_avoidance) {
-        if (packed_torus_reservation.template paused<SenderChannel<CH>::bubble_flow_control_injection, CH>()) {
+        if (can_send && torus_reservation.template paused<SenderChannel<CH>::bubble_flow_control_injection, CH>()) {
             can_send = false;
         }
     }
     if (can_send) {
         uint32_t next_slot_addr = state.progress.next_slot_addr;
-        did_send = send<CH>(next_slot_addr, remote, sent, completed, completions, sent_acks, send_yielded);
+        did_send =
+            send<CH>(next_slot_addr, remote, sent, completed, completions, sent_acks, send_yielded, torus_reservation);
         if (did_send) {
             state.progress.next_slot_addr = next_slot_addr;
             state.progress.sent = sent;
@@ -982,6 +997,8 @@ struct SenderChannelStates {
     [[no_unique_address]] std::conditional_t<is_inter_domain_router, CarriedForwarding, ForwardingChannelStates>
         forwarding;
     [[no_unique_address]] Each<SenderChannels::other_worker_channels, SenderChannelState> other_workers;
+    [[no_unique_address]] Present<vc_packed_channel_enabled[0] && enable_deadlock_avoidance, PackedTorusReservation, 4>
+        torus_reservation{};
 
     // The VC whose send state run() carries as a loop local: the lowest VC this router sends on (channel trimming can
     // leave a router sending on VC2 and not VC0). 0 where it sends on none: then nothing is visited.
@@ -1034,7 +1051,12 @@ FORCE_INLINE void visit_forwarding_channels(
         const bool has_packet = ((holding >> CH) & 1u) != 0;
         if (has_packet || ((channels_in_flight >> CH) & 1u) != 0) {
             visit_channel_with_work<CH>(
-                states.forwarding.template get<CH>(), channels_in_flight, has_packet, remote, send_yielded);
+                states.forwarding.template get<CH>(),
+                channels_in_flight,
+                has_packet,
+                remote,
+                send_yielded,
+                states.torus_reservation);
         }
         visit_forwarding_channels<without_lowest_bit(MASK)>(states, holding, channels_in_flight, remote, send_yielded);
     }
@@ -1054,7 +1076,12 @@ FORCE_INLINE void visit_other_worker_channels(
         const bool has_packet = ((holding >> CH) & 1u) != 0;
         if (has_packet || ((channels_in_flight >> CH) & 1u) != 0) {
             visit_channel_with_work<CH>(
-                states.other_workers.template get<CH>(), channels_in_flight, has_packet, remote, send_yielded);
+                states.other_workers.template get<CH>(),
+                channels_in_flight,
+                has_packet,
+                remote,
+                send_yielded,
+                states.torus_reservation);
         }
         visit_other_worker_channels<without_lowest_bit(MASK)>(
             states, holding, channels_in_flight, remote, send_yielded);
@@ -1076,9 +1103,10 @@ FORCE_INLINE void visit_channels(
         constexpr size_t CH = SenderVc<VC>::worker_channel;
         const bool has_packet = ((holding >> CH) & 1u) != 0;
         if constexpr (SenderChannelStates::visited_every_pass<VC>) {
-            visit_worker<CH>(send_state.worker, has_packet, remote, send_yielded);
+            visit_worker<CH>(send_state.worker, has_packet, remote, send_yielded, states.torus_reservation);
         } else if (has_packet || ((channels_in_flight >> CH) & 1u) != 0) {
-            visit_channel_with_work<CH>(send_state.worker, channels_in_flight, has_packet, remote, send_yielded);
+            visit_channel_with_work<CH>(
+                send_state.worker, channels_in_flight, has_packet, remote, send_yielded, states.torus_reservation);
         }
     }
     if constexpr (SenderVc<VC>::other_worker_channels != 0) {
@@ -1330,9 +1358,6 @@ __attribute__((noinline)) void run() {
         }
     }();
     uint32_t channels_in_flight = 0;  // the channels kept in memory with packets not yet completed (or acked)
-    if constexpr (vc_packed_channel_enabled[0] && enable_deadlock_avoidance) {
-        packed_torus_reservation = {};
-    }
 
     SenderRound round;
     while (!terminating() && !disconnect_requested()) {
