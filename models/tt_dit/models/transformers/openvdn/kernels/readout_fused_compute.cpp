@@ -312,6 +312,13 @@ void kernel_main() {
             DeviceZoneScopedN("M-ACQ-B");
             tile_regs_acquire();
         }
+        if constexpr (GATE && (SKIP & 256)) {  // probe: the gate copies before the matmuls
+            cb_wait_front(cb_g, HEAD_TILES);
+            copy_init_for(cb_g);
+            for (uint32_t c = 0; c < 3; ++c) {
+                copy_to(cb_g, c, 5 + c);
+            }
+        }
         reconfig_data_format<SrcOrder::Reverse>(cb_qn, cb_hi);
         matmul_init(cb_qn, cb_hi, 1);
         {
@@ -338,7 +345,7 @@ void kernel_main() {
         }
         // The w face goes to DST after the matmuls: unpacked to DST before them in the same acquire, it left output
         // tile 0 with only its last k term (job 271632/271676).
-        if constexpr (GATE && !(SKIP & 16)) {
+        if constexpr (GATE && !(SKIP & (16 | 128 | 256))) {
             // Gate tiles 0..2 before the w face (bf16, through SrcA); tile 3 once the first three are done.
             cb_wait_front(cb_g, HEAD_TILES);
             copy_init_for(cb_g);
@@ -371,8 +378,12 @@ void kernel_main() {
                 ckernel::sfpu::vdn_rms_gate_tile<2, 7, NO_GATE>, 0, VectorMode::RC_custom)));
             // Slot 5 is reused for gate tile 3: wait for the SFPU's reads of gate tile 0 first.
             MATH((TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU)));
-            copy_init_for(cb_g);
-            copy_to(cb_g, 3, 5);
+            if constexpr (!(SKIP & 128)) {
+                copy_init_for(cb_g);
+                copy_to(cb_g, 3, 5);
+            } else {
+                cb_wait_front(cb_g, HEAD_TILES);
+            }
             MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
             MATH((_llk_math_eltwise_unary_sfpu_params_(
                 ckernel::sfpu::vdn_rms_gate_tile<3, 5, NO_GATE>, 0, VectorMode::RC_custom)));
