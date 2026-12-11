@@ -15,6 +15,7 @@ import ttnn
 from models.demos.common.prefill.runners.runner_utils import stage_sp_axis
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import KimiK31Config
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
     create_fabric_router_config,
     get_max_payload_size,
@@ -30,7 +31,7 @@ def moe_fabric_payload(model_config):
 
 
 # Each model opens the fabric at its production packet size; other variants at the arch maximum.
-MODEL_PAYLOAD_CONFIGS = {"kimi_k3_1": KimiK31Config, "glm_5_3": GLM53Config}
+MODEL_PAYLOAD_CONFIGS = {"kimi_k3_1": KimiK31Config, "glm_5_3": GLM53Config, "mistral_large_4": MistralLarge4Config}
 
 
 def model_fabric_payload(variant_name):

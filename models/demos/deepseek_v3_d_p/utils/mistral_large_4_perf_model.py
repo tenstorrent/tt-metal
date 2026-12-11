@@ -26,14 +26,16 @@ How a stage time is built (``stage_time``), per layer, then summed, then the sta
   a per-layer ``residual`` calibrated at the first probe, and the growth with context as a per-full-indexer-layer
   ``depth`` term (``fit_glm53``), both calibrated on GLM-5.3's period (the max over its two stages).
 * **Measured components** of a layer, isolated on a 4x4 stage: the MoE block per op (``BLOCK_US``: ML4 at SP axis 0;
-  GLM-5.3 at SP axis 1, the closest row) and GLM-5.3's sparse MLA attention half, full and shared layers
-  (``test_sparse_mla_perf`` "Galaxy 4x4" targets: estimates scaled from one Galaxy, SP on axis 1).
-* **Modelled deltas** (the op functions below): what ML4's attention does differently from GLM-5.3's (direct Q, qk
-  64/64 and v 128, NoPE layers' wider q and wkv_b1, KV consumers without a KV branch, the indexer query from
-  LayerNorm(hidden), SSMax), the dense layer (I 24576 against 12288) and ML4's D2D payloads, as theoretical per-chip
+  GLM-5.3 at SP axis 1, the closest row) and the sparse MLA attention half (``test_sparse_mla_perf`` "Galaxy 4x4"
+  targets): ML4's own full-indexer RoPE layer for ML4's full layers (``ML4_MLA_4X4_MS``, SP axis 0, measured), and
+  GLM-5.3's full and shared layers (estimates scaled from one Galaxy, SP on axis 1) for GLM-5.3 and for ML4's shared
+  layers, which have no ML4 row.
+* **Modelled deltas** (the op functions below): an ML4 full layer against ML4's anchor layer (NoPE layers' wider q
+  and wkv_b1, KV consumers without a KV branch), an ML4 shared layer against GLM-5.3's (direct Q, qk 64/64 and v 128,
+  SSMax), the dense layer (I 24576 against 12288) and ML4's D2D payloads, as theoretical per-chip
   bounds scaled by the scenario's time-per-ideal multipliers.
 * **ML4 calibration, measured on ML4's own stage pair at cut 35** (``ML4_SC1_4X4_130W``, ``fit_ml4``): the composition
-  above under-predicts ML4 at the same power, by ~1.1 ms on every layer at short context and by ~1.5x on a full
+  above under-predicts ML4 at the same power, by ~1.3 ms on every layer at short context and by ~1.5x on a full
   layer's growth with context (per-layer acks: shared layers 3.5-4.2 against GLM-5.3's 2.5 ms; a full layer grows 14 ms
   to 1M against GLM-5.3's 9.3 ms). Neither excess is attributed to an op (no ML4 op profile at depth). Two numbers
   absorb them: ``excess_ms`` per layer, fitted at the first probe, and ``depth_ratio`` on the GLM-5.3 depth, fitted at
@@ -462,21 +464,35 @@ ML4_SC1_4X4_130W = {
 # MoE block per op, traced device time, us (slowest chip, median of 5 replays) at 2560 tokens on a 4x4 tray half:
 # test_moe_block_models.BLOCK_US (moe_head, sparse_dispatch_2d, routed_experts_combine, moe_tail).
 MOE_BLOCK_US = {
-    "mistral_large_4": (284.0, 143.2, 1287.4, 63.5),  # "mistral_large_4-4x4-sp0-2560", synthetic weights
+    "mistral_large_4": (287.1, 146.7, 1287.4, 62.0),  # "mistral_large_4-4x4-sp0-2560", synthetic weights
     "glm_5_3": (317.3, 182.6, 998.2, 73.1),  # "glm53-4x4-sp1-2560" (no SP-axis-0 row at 2560)
 }
 # GLM-5.3 sparse MLA attention half, traced host time ms, 4x4 tray half ("Galaxy 4x4", SP on axis 1; estimates scaled
 # from one Galaxy): test_sparse_mla_perf._TARGETS_MS -> (warm @ 51,200 cached, long @ 512,000 cached).
 GLM53_MLA_4X4_MS = {"full": (2.16, 5.99), "shared": (1.47, 1.49)}
+# ML4's own sparse MLA attention half, the same measure on its stage (SP on axis 0, scaled-FP8 KV, the model's fabric
+# payload and L1_SMALL, synthetic weights): the full-indexer RoPE layer 16, test_sparse_mla_perf._TARGETS_MS
+# "Galaxy 4x4" "mistral_large_4" -> (warm, long). ML4 has no shared-layer row: its shared layers keep GLM-5.3's.
+ML4_MLA_4X4_MS = {"full": (2.03, 8.07)}
+ML4_MLA_ANCHOR_LAYER = 16
 MLA_WARM_PREFIX, MLA_LONG_PREFIX = 51_200, 512_000  # tests/sparse_mla/perf_cases.py WARM_/LONG_CACHE_TOKENS
 
 
+def _at_prefix_0(warm_ms: float, long_ms: float) -> float:
+    """A full layer's attention half at prefix 0, extrapolated linearly from the warm and long points. The depth growth
+    itself comes from the stack (``fit_glm53``, ``fit_ml4``), not from these points."""
+    slope = (long_ms - warm_ms) / (MLA_LONG_PREFIX - MLA_WARM_PREFIX)
+    return warm_ms - slope * MLA_WARM_PREFIX
+
+
 def glm53_attention_anchor_ms() -> dict:
-    """GLM-5.3's attention half at prefix 0: shared as measured (flat), full extrapolated linearly to 0 from the warm
-    and long points. The depth growth itself comes from the stack (``fit_glm53``), not from these points."""
-    (fw, fl), (sw, _) = GLM53_MLA_4X4_MS["full"], GLM53_MLA_4X4_MS["shared"]
-    slope = (fl - fw) / (MLA_LONG_PREFIX - MLA_WARM_PREFIX)
-    return {"shared": sw, "full": fw - slope * MLA_WARM_PREFIX}
+    """GLM-5.3's attention half at prefix 0: shared as measured (flat), full extrapolated to 0 (``_at_prefix_0``)."""
+    return {"shared": GLM53_MLA_4X4_MS["shared"][0], "full": _at_prefix_0(*GLM53_MLA_4X4_MS["full"])}
+
+
+def ml4_attention_anchor_ms() -> float:
+    """ML4's full-indexer RoPE layer's attention half at prefix 0 (``_at_prefix_0`` of its own row)."""
+    return _at_prefix_0(*ML4_MLA_4X4_MS["full"])
 
 
 # --- scenarios ------------------------------------------------------------------------------------------------------
@@ -532,18 +548,30 @@ def _by_name(ops: list[OpBound]) -> dict:
     return {o.name: o.ideal_ns for o in ops}
 
 
-def attention_delta_ms(layer: Layer, sc: Scenario) -> float:
-    """ML4's attention half minus GLM-5.3's of the same indexer kind, per layer: per op, the ideal saved times
-    ``saved_per_ideal`` and the ideal added times ``added_per_ideal``, plus a launch per op GLM-5.3 does not run."""
-    glm = _by_name(attention_ops(GLM53, Layer(layer.index, layer.kind, layer.full_indexer)))
-    ml4 = _by_name(attention_ops(ML4, layer))
+def _ops_delta_ms(base: list[OpBound], ops: list[OpBound], sc: Scenario) -> float:
+    """``ops`` minus ``base``: per op, the ideal saved times ``saved_per_ideal`` and the ideal added times
+    ``added_per_ideal``, plus a launch per op ``base`` does not run."""
+    base, ops = _by_name(base), _by_name(ops)
     delta = 0.0
-    for name in set(glm) | set(ml4):
-        d = ml4.get(name, 0.0) - glm.get(name, 0.0)
+    for name in set(base) | set(ops):
+        d = ops.get(name, 0.0) - base.get(name, 0.0)
         delta += d * (sc.added_per_ideal if d > 0 else sc.saved_per_ideal)
-        if name not in glm:
+        if name not in base:
             delta += sc.launch_ns
     return _ms(delta)
+
+
+def attention_delta_ms(layer: Layer, sc: Scenario) -> float:
+    """ML4's attention half minus GLM-5.3's of the same indexer kind, per layer (``_ops_delta_ms``)."""
+    glm = attention_ops(GLM53, Layer(layer.index, layer.kind, layer.full_indexer))
+    return _ops_delta_ms(glm, attention_ops(ML4, layer), sc)
+
+
+def ml4_full_delta_ms(layer: Layer, sc: Scenario) -> float:
+    """An ML4 full-indexer layer's attention half minus the anchor layer's (``ML4_MLA_ANCHOR_LAYER``: RoPE, owns its
+    KV): a NoPE layer's wider q and ``wkv_b1``, a KV consumer's missing KV branch (``_ops_delta_ms``)."""
+    anchor = layers_of(ML4, ML4_MLA_ANCHOR_LAYER, 1, last_stage=False)[0]
+    return _ops_delta_ms(attention_ops(ML4, anchor), attention_ops(ML4, layer), sc)
 
 
 def moe_block_ms(model: str, sc: Scenario) -> float:
@@ -558,9 +586,12 @@ def layer_base_ms(cfg, layer: Layer, sc: Scenario) -> dict:
     if layer.kind == "kv_only":
         ops = attention_ops(cfg, layer)
         return {"attention": _ms(sum(o.ideal_ns for o in ops) * sc.added_per_ideal), "ffn": 0.0}
-    attention = glm53_attention_anchor_ms()["full" if layer.full_indexer else "shared"]
-    if ml4:
-        attention += attention_delta_ms(layer, sc)
+    if ml4 and layer.full_indexer:
+        attention = ml4_attention_anchor_ms() + ml4_full_delta_ms(layer, sc)
+    else:
+        attention = glm53_attention_anchor_ms()["full" if layer.full_indexer else "shared"]
+        if ml4:
+            attention += attention_delta_ms(layer, sc)
     if layer.kind == "dense":
         ffn = _ms(dense_ffn(cfg).ideal_ns * sc.dense_per_ideal)
     else:

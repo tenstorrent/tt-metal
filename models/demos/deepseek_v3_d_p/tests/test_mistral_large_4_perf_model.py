@@ -84,6 +84,15 @@ def test_glm53_full_attention_anchor_extrapolates_to_prefix_zero():
     assert pm.glm53_attention_anchor_ms() == pytest.approx({"shared": 1.47, "full": 1.734444}, abs=1e-6)
 
 
+def test_ml4_full_attention_anchor_extrapolates_to_prefix_zero():
+    # ML4's own full-indexer RoPE row: 2.03 - (8.07 - 2.03) / (512,000 - 51,200) x 51,200 = 1.358889
+    assert pm.ml4_attention_anchor_ms() == pytest.approx(1.358889, abs=1e-6)
+    # The anchor layer itself takes no delta; a full layer's NoPE / consumer variants take only theirs.
+    anchor = pm.layers_of(pm.ML4, pm.ML4_MLA_ANCHOR_LAYER, 1, last_stage=False)[0]
+    assert (anchor.full_indexer, anchor.nope, anchor.owns_kv) == (True, False, True)
+    assert pm.ml4_full_delta_ms(anchor, pm.CENTRAL) == 0.0
+
+
 @pytest.mark.parametrize("scenario", sorted(pm.SCENARIOS))
 def test_the_glm53_calibration_solves_the_130w_periods(scenario):
     # A solver check, not a validation: one free number per measured period.
@@ -106,9 +115,9 @@ def test_the_ml4_calibration_solves_its_two_calibration_probes():
     for idx in (min(periods), max(periods)):
         ml4 = max(pm.stage_time(pm.ML4, f, c, idx * pm.CHUNK, pm.CENTRAL, glm, fit).total_ms for f, c in pm.SPLIT)
         assert ml4 == pytest.approx(periods[idx], rel=1e-9)
-    # ~1.1 ms a layer and 1.5x GLM-5.3's depth: the measured excesses the model names but does not attribute (1.14 and
-    # 1.48 at cut 35; 1.0 and 1.5 at cut 36 on bh-glx-120-b06u02).
-    assert fit.excess_ms == pytest.approx(1.1, abs=0.1)
+    # ~1.3 ms a layer and 1.5x GLM-5.3's depth: the measured excesses the model names but does not attribute (1.27 and
+    # 1.49 at cut 35 with ML4's own full-layer attention anchor; 1.14 and 1.48 when it borrowed GLM-5.3's).
+    assert fit.excess_ms == pytest.approx(1.27, abs=0.1)
     assert fit.depth_ratio == pytest.approx(1.5, abs=0.1)
 
 
@@ -130,7 +139,7 @@ def test_a_kv_consumer_saves_its_kv_branch():
     # 6144 x 576 x 1.0625 B + 640 x (6144 + 576) x 2 B = 3,760,128 + 8,601,600 = 12,361,728 B / 512 B/ns = 24,143.9 ns.
     consumer, owner = pm.Layer(39, "moe", True, nope=True, owns_kv=False), pm.Layer(3, "moe", True, nope=True)
     kv_a = 12_361_728
-    delta = pm.attention_delta_ms(consumer, pm.CENTRAL) - pm.attention_delta_ms(owner, pm.CENTRAL)
+    delta = pm.ml4_full_delta_ms(consumer, pm.CENTRAL) - pm.ml4_full_delta_ms(owner, pm.CENTRAL)
     assert delta == pytest.approx(-2 * kv_a / 512 / 1e6, rel=1e-9)
 
 
@@ -182,6 +191,10 @@ def test_anchors_are_the_in_tree_tables():
         rows["glm_5_3-no_indexer"][warm_traced],
         rows["glm_5_3-no_indexer"][long_traced],
     )
+    assert pm.ML4_MLA_4X4_MS["full"] == (rows["mistral_large_4"][warm_traced], rows["mistral_large_4"][long_traced])
+    from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import ML4_PERF_LAYER
+
+    assert pm.ML4_MLA_ANCHOR_LAYER == ML4_PERF_LAYER
     from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import LONG_CACHE_TOKENS, WARM_CACHE_TOKENS
 
     assert (pm.MLA_WARM_PREFIX, pm.MLA_LONG_PREFIX) == (WARM_CACHE_TOKENS, LONG_CACHE_TOKENS)
