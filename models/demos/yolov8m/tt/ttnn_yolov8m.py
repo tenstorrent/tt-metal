@@ -171,11 +171,13 @@ class TtConv:
         reshard_if_not_optimal=False,
         batch_size=1,
         slice_config=None,
+        block_core_grid=None,
     ):
         self.device = device
         self.parameters = parameters
         self.path = path
         self.input_params = input_params
+        self.block_core_grid = block_core_grid
         self.groups = groups
         self.dilation = dilation
         self.act_block_h = act_block_h
@@ -227,6 +229,13 @@ class TtConv:
 
         if self.block_shard:
             conv_config.shard_layout = ttnn.TensorMemoryLayout.BLOCK_SHARDED
+
+        if self.block_core_grid is not None:
+            # Explicit block-sharded grid (reshards a height-sharded input itself).
+            conv_config.shard_layout = ttnn.TensorMemoryLayout.BLOCK_SHARDED
+            conv_config.reshard_if_not_optimal = True
+            conv_config.core_grid = self.block_core_grid
+            conv_config.override_sharding_config = True
 
         if self.width_shard:
             conv_config.shard_layout = ttnn.TensorMemoryLayout.WIDTH_SHARDED
@@ -302,6 +311,7 @@ class TtBottleneck:
         tilize=False,
         bottleneck_slice_config_cv1=None,
         bottleneck_slice_config_cv2=None,
+        block_core_grid=None,
     ):
         self.device = device
         self.path = path
@@ -318,6 +328,7 @@ class TtBottleneck:
             deallocate_activation=deallocate_activation,
             output_layout=output_layout,
             slice_config=bottleneck_slice_config_cv1,
+            block_core_grid=block_core_grid,
         )
         self.cv2 = TtConv(
             device,
@@ -329,6 +340,7 @@ class TtBottleneck:
             block_shard=self.block_shard,
             deallocate_activation=deallocate_activation,
             slice_config=bottleneck_slice_config_cv2,
+            block_core_grid=block_core_grid,
         )
 
     def __call__(self, x, ensure_dram=False):
@@ -369,6 +381,7 @@ class TtC2f:
         bottleneck_slice_cv1_list=[],
         bottleneck_slice_cv2_list=[],
         cv2_slice_config=None,
+        bottleneck_block_core_grid=None,
     ):
         self.device = device
         self.parameters = parameters
@@ -388,6 +401,7 @@ class TtC2f:
         self.bottleneck_slice_cv1_list = bottleneck_slice_cv1_list
         self.bottleneck_slice_cv2_list = bottleneck_slice_cv2_list
         self.cv2_slice_config = cv2_slice_config
+        self.bottleneck_block_core_grid = bottleneck_block_core_grid
         self.cv1_a = TtConv(
             device,
             self.parameters,
@@ -449,6 +463,7 @@ class TtC2f:
                     bottleneck_slice_config_cv1=self.bottleneck_slice_config_cv1
                     if i in self.bottleneck_slice_cv1_list
                     else _bn_default_sc,
+                    block_core_grid=self.bottleneck_block_core_grid,
                     bottleneck_slice_config_cv2=self.bottleneck_slice_config_cv2
                     if i in self.bottleneck_slice_cv2_list
                     else _bn_default_sc,
@@ -860,6 +875,15 @@ class TtDetectionModel:
             _detect_cv3_conv0_slices = lambda i: 4 if i in [0, 1] else 1
             _detect_cv3_conv1_slices = lambda i: 4 if i == 0 else 1
 
+        # 40x40x192 bottleneck 3x3 convs (c2f_6/12/18, 16 per frame): block-sharded on an explicit grid instead of
+        # height-sharded on ~50 cores (where every core streams the full 1728x192 weights). Probe: cv1->cv2 pair
+        # 62.5 -> 52.1 us incl. reshard, PCC 0.9998 vs height-sharded.
+        bn40_grid = (
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 9))})
+            if (self._use_l1 and not is_wormhole_b0())
+            else None
+        )
+
         self.conv_0 = TtConv(
             device,
             parameters,
@@ -917,6 +941,7 @@ class TtDetectionModel:
             parameters,
             "model.6",
             n=C2F_DEPTH["model.6"],
+            bottleneck_block_core_grid=bn40_grid,
             shortcut=True,
             block_shard=True,
             change_shard=True,
@@ -952,6 +977,7 @@ class TtDetectionModel:
             parameters,
             "model.12",
             n=C2F_DEPTH["model.12"],
+            bottleneck_block_core_grid=bn40_grid,
             shortcut=False,
             bfloat8=True,
             block_shard=True,
@@ -982,6 +1008,7 @@ class TtDetectionModel:
             parameters,
             "model.18",
             n=C2F_DEPTH["model.18"],
+            bottleneck_block_core_grid=bn40_grid,
             shortcut=False,
             input_params=c2f_configs["model.18"]["input_params"],
             slice_config=_sc,
