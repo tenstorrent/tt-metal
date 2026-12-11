@@ -117,15 +117,15 @@ def test_large_load_after_releasing_staging(tmp_path, device):
     # Releasing the staging buffers between large loads must leave later loads correct, and releasing twice or
     # before any load is harmless.
     skip_unless_loads_stage(device)
-    ttnn.release_load_staging(device)
+    ttnn._ttnn.tensor.release_load_staging(device)
     shape = (1, 1, 1024, 9216)  # 36 MiB of float32, so the load is staged
     expected = torch.arange(shape[-1] * shape[-2], dtype=torch.float32).reshape(shape)
     file_name = tmp_path / "large.tensorbin"
     ttnn.dump_tensor(str(file_name), ttnn.from_torch(expected, dtype=ttnn.float32))
 
     assert torch.equal(ttnn.to_torch(ttnn.load_tensor(str(file_name), device=device)), expected)
-    ttnn.release_load_staging(device)
-    ttnn.release_load_staging(device)
+    ttnn._ttnn.tensor.release_load_staging(device)
+    ttnn._ttnn.tensor.release_load_staging(device)
     assert torch.equal(ttnn.to_torch(ttnn.load_tensor(str(file_name), device=device)), expected)
 
 
