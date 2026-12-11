@@ -141,7 +141,7 @@ __attribute__((noinline)) void vdn_rms_inv() {
     rms_inv_rows<1>();
 }
 
-template <int T, int G_SLOT, int H>
+template <int T, int G_SLOT, int H, bool NO_GATE>
 sfpi_inline void gate_rows(const int g) {
     const sfpi::vFloat inv = sfpi::dst_reg[INV_VEC + H];
 #pragma GCC unroll 2
@@ -150,26 +150,28 @@ sfpi_inline void gate_rows(const int g) {
         for (int p = 0; p < 2; ++p) {
             sfpi::vFloat x = sfpi::dst_reg[vec(T, H, fc, p)] * inv;
             x = x * sfpi::dst_reg[W_SLOT * TILE_VECS + 4 * T + 2 * fc + p - 2 * g];
-            x = x * sfpi::dst_reg[vec(G_SLOT, H, fc, p)];
+            if constexpr (!NO_GATE) {
+                x = x * sfpi::dst_reg[vec(G_SLOT, H, fc, p)];
+            }
             sfpi::dst_reg[vec(T, H, fc, p)] = sfpi::convert<sfpi::vFloat16b>(x, sfpi::RoundMode::Nearest);
         }
     }
 }
 
 // bf16(x * (1 / rms) * w * gate) for DST tile T, its gate tile in G_SLOT.
-template <int T, int G_SLOT>
+template <int T, int G_SLOT, bool NO_GATE = false>
 __attribute__((noinline)) void vdn_rms_gate_tile() {
-    gate_rows<T, G_SLOT, 0>(0);
-    gate_rows<T, G_SLOT, 1>(0);
+    gate_rows<T, G_SLOT, 0, NO_GATE>(0);
+    gate_rows<T, G_SLOT, 1, NO_GATE>(0);
     sfpi::dst_reg += 2;
-    gate_rows<T, G_SLOT, 0>(1);
-    gate_rows<T, G_SLOT, 1>(1);
+    gate_rows<T, G_SLOT, 0, NO_GATE>(1);
+    gate_rows<T, G_SLOT, 1, NO_GATE>(1);
     sfpi::dst_reg += 2;
-    gate_rows<T, G_SLOT, 0>(2);
-    gate_rows<T, G_SLOT, 1>(2);
+    gate_rows<T, G_SLOT, 0, NO_GATE>(2);
+    gate_rows<T, G_SLOT, 1, NO_GATE>(2);
     sfpi::dst_reg += 2;
-    gate_rows<T, G_SLOT, 0>(3);
-    gate_rows<T, G_SLOT, 1>(3);
+    gate_rows<T, G_SLOT, 0, NO_GATE>(3);
+    gate_rows<T, G_SLOT, 1, NO_GATE>(3);
 }
 
 // DST tiles 0..3 -> hi in place, lo in tiles 4..7.
@@ -354,22 +356,26 @@ void kernel_main() {
             }
         }
         MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-        if constexpr (GATE) {
+        constexpr bool NO_GATE = (SKIP & 32) != 0;  // probe: the gate tiles copied but not applied
+        if constexpr (GATE && (SKIP & 64)) {
+            // probe: output the gate tiles as copied to DST (slots 5, 6, 7, 7)
+            cb_pop_front(cb_g, HEAD_TILES);
+        } else if constexpr (GATE) {
             DeviceZoneScopedN("M-RMS");
             MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_rms_inv, 0, VectorMode::RC_custom)));
             MATH((_llk_math_eltwise_unary_sfpu_params_(
-                ckernel::sfpu::vdn_rms_gate_tile<0, 5>, 0, VectorMode::RC_custom)));
+                ckernel::sfpu::vdn_rms_gate_tile<0, 5, NO_GATE>, 0, VectorMode::RC_custom)));
             MATH((_llk_math_eltwise_unary_sfpu_params_(
-                ckernel::sfpu::vdn_rms_gate_tile<1, 6>, 0, VectorMode::RC_custom)));
+                ckernel::sfpu::vdn_rms_gate_tile<1, 6, NO_GATE>, 0, VectorMode::RC_custom)));
             MATH((_llk_math_eltwise_unary_sfpu_params_(
-                ckernel::sfpu::vdn_rms_gate_tile<2, 7>, 0, VectorMode::RC_custom)));
+                ckernel::sfpu::vdn_rms_gate_tile<2, 7, NO_GATE>, 0, VectorMode::RC_custom)));
             // Slot 5 is reused for gate tile 3: wait for the SFPU's reads of gate tile 0 first.
             MATH((TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU)));
             copy_init_for(cb_g);
             copy_to(cb_g, 3, 5);
             MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
             MATH((_llk_math_eltwise_unary_sfpu_params_(
-                ckernel::sfpu::vdn_rms_gate_tile<3, 5>, 0, VectorMode::RC_custom)));
+                ckernel::sfpu::vdn_rms_gate_tile<3, 5, NO_GATE>, 0, VectorMode::RC_custom)));
             cb_pop_front(cb_g, HEAD_TILES);
         } else if constexpr (!(SKIP & 2)) {
             DeviceZoneScopedN("M-RMS");
@@ -381,7 +387,17 @@ void kernel_main() {
         }
         cb_pop_front(cb_qn, HEAD_TILES);
         tile_regs_wait();
-        pack_tiles(0, HEAD_TILES, cb_out);
+        if constexpr (GATE && (SKIP & 64)) {
+            cb_reserve_back(cb_out, HEAD_TILES);
+            pack_reconfig_data_format(cb_out);
+            pack_tile(5, cb_out);
+            pack_tile(6, cb_out);
+            pack_tile(7, cb_out);
+            pack_tile(7, cb_out);
+            cb_push_back(cb_out, HEAD_TILES);
+        } else {
+            pack_tiles(0, HEAD_TILES, cb_out);
+        }
         tile_regs_release();
 
         if (u + 1 == first + count || (u + 1) % rt_count == 0) {
