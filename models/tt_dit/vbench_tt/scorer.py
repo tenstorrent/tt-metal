@@ -89,6 +89,9 @@ class TorchModels:
 
     # Loaders: exactly what each compute_<dimension> builds.
     def _load_dino(self):
+        from models.tt_dit.utils.vbench import fetch_dino_hub_repo
+
+        fetch_dino_hub_repo()  # so this load hits the cache, not the rate-limited GitHub API
         return torch.hub.load(**_submodules("subject_consistency")).eval()
 
     def _load_clip_vbench(self):
