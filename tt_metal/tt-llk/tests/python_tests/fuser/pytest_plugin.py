@@ -50,7 +50,7 @@ def expand_perf_selector(selector):
     filename, separator, test = selector.partition("::test_fuser[")
     if (
         not separator
-        or Path(filename).name not in {"perf_fused.py", "perf_fused_quasar.py"}
+        or Path(filename).name != "perf_fused.py"
         or not test.endswith("]")
     ):
         return [selector]
