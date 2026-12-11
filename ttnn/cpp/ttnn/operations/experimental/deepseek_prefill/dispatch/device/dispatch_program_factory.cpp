@@ -586,9 +586,15 @@ tt::tt_metal::ProgramDescriptor create_dispatch_program(
         "FABRIC_2D dispatch requires cluster_axis 0 or 1; got {}",
         operation_attributes.axis.value_or(2));
 
+    auto fabric_max_packet_size = local_only ? 0 : tt::tt_fabric::get_tt_fabric_max_payload_size_bytes();
+    log_debug(
+        tt::LogOp, "Fabric max packet size: {} bytes, L1 alignment: {} bytes", fabric_max_packet_size, l1_alignment);
+
     // c_8: packet header CB for fabric sends (sender-only)
     if (operation_attributes.num_links > 0) {
-        constexpr uint32_t num_packet_headers = 2;
+        // Page packets, metadata and handshake headers.
+        uint32_t num_packet_headers =
+            static_cast<uint32_t>(tt::div_up(detail::get_aligned_page_size(output_tensor), fabric_max_packet_size) + 2);
         auto packet_header_size_bytes = tt::tt_fabric::get_tt_fabric_packet_header_size_bytes();
         uint32_t packet_header_cb_size = num_packet_headers * packet_header_size_bytes;
 
@@ -616,10 +622,6 @@ tt::tt_metal::ProgramDescriptor create_dispatch_program(
     log_debug(tt::LogOp, "dest_chip_id: {}", ccl::common::stringify(dest_chip_id));
     log_debug(tt::LogOp, "dest_mesh_id: {}", ccl::common::stringify(dest_mesh_id));
     log_debug(tt::LogOp, "directions: {}", ccl::common::stringify(directions));
-
-    auto fabric_max_packet_size = local_only ? 0 : tt::tt_fabric::get_tt_fabric_max_payload_size_bytes();
-    log_debug(
-        tt::LogOp, "Fabric max packet size: {} bytes, L1 alignment: {} bytes", fabric_max_packet_size, l1_alignment);
 
     // ==================== Compile-time args for the sender writer kernel ====================
     std::vector<uint32_t> compile_time_args = {

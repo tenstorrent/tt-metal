@@ -191,6 +191,8 @@ void kernel_main() {
     constexpr uint8_t dest_mesh_ids[num_devices] = DEST_MESH_ID;
 
     uint32_t packet_header_buffer_address = get_read_ptr(cb_packet_header_id);
+    // One header per packet of a page.
+    constexpr uint32_t packets_per_page = div_up(aligned_output_page_size, fabric_max_packet_size);
     auto* unicast_packet_header = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_header_buffer_address);
 
 #ifdef FABRIC_2D
@@ -260,8 +262,8 @@ void kernel_main() {
     constexpr std::array<bool, 4> directions = DIRECTIONS;
     std::array<tt::tt_fabric::WorkerToFabricEdmSender, 4> fabric_connections;
     open_direction_connections_async(directions, fabric_connections, rt_args_idx);
-    auto* sem_packet_header =
-        reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_header_buffer_address + sizeof(PACKET_HEADER_TYPE));
+    auto* sem_packet_header = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(
+        packet_header_buffer_address + (packets_per_page + 1) * sizeof(PACKET_HEADER_TYPE));
     open_direction_connections_barrier(directions, fabric_connections);
 #endif
 
@@ -381,25 +383,34 @@ void kernel_main() {
 
                     // One payload write fanned out to all co-directional destinations; a chip hit by
                     // multiple pages (counts[c] > 1) receives them all from this single multicast.
-                    fabric_send_chip_sparse_multicast_noc_scatter_write_1d_in_direction<fabric_max_packet_size>(
-                        output_addr_gen,
-                        fabric_connections,
-                        unicast_packet_header,
-                        hop_mask,
-                        direction,
-                        dest_pages,
-                        static_cast<uint8_t>(num_dests),
-                        counts,
-                        num_chips,
-                        payload_addr,
-                        (int)aligned_output_page_size,
-                        l1_alignment);
+                    // Issue all packets; metadata flush drains them.
+                    auto& payload_sender = fabric_connections[direction];
+                    for (uint32_t packet = 0; packet < packets_per_page; packet++) {
+                        const uint32_t offset = packet * fabric_max_packet_size;
+                        const uint32_t packet_size =
+                            std::min(fabric_max_packet_size, aligned_output_page_size - offset);
+                        volatile PACKET_HEADER_TYPE* packet_header = unicast_packet_header + packet;
+                        fabric_set_sparse_multicast_route(
+                            (volatile tt_l1_ptr LowLatencyPacketHeader*)packet_header, hop_mask);
+                        tt::tt_fabric::linear::to_noc_sparse_mcast_write(
+                            align(packet_size, l1_alignment),
+                            packet_header,
+                            dest_pages,
+                            static_cast<uint8_t>(num_dests),
+                            counts,
+                            num_chips,
+                            output_addr_gen,
+                            offset);
+                        payload_sender.wait_for_empty_write_slot();
+                        payload_sender.send_current_slot_non_blocking(
+                            payload_addr + offset, packet_size, reinterpret_cast<uint32_t>(packet_header));
+                    }
 
                     // Metadata is per-destination: build each one in-place in the meta ring slot from
                     // the grouped route_info, then unicast it along the same direction/hop. One at a
                     // time (single scratch slot) with a flush between so the next build can't clobber an
                     // in-flight source.
-                    auto& metadata_sender = fabric_connections[direction];
+                    volatile PACKET_HEADER_TYPE* metadata_packet_header = unicast_packet_header + packets_per_page;
                     uint32_t meta_addr = ring_meta_base[s] + slot * aligned_metadata_page_size;
                     volatile tt_l1_ptr int32_t* meta = reinterpret_cast<volatile tt_l1_ptr int32_t*>(meta_addr);
                     for (uint32_t i = 0; i < num_dests; ++i) {
@@ -417,11 +428,11 @@ void kernel_main() {
                         ccl_routing_utils::line_unicast_route_info_t pkt_route_info{};
                         pkt_route_info.distance_in_hops = static_cast<uint16_t>(dest_dist[i]);
                         ccl_routing_utils::fabric_set_line_unicast_route(
-                            pkt_hdr_for_route_helper(unicast_packet_header), pkt_route_info);
+                            pkt_hdr_for_route_helper(metadata_packet_header), pkt_route_info);
                         fabric_send_noc_unicast<fabric_max_packet_size>(
                             metadata_addr_gen,
-                            metadata_sender,
-                            unicast_packet_header,
+                            payload_sender,
+                            metadata_packet_header,
                             meta_addr,
                             dest_pages[i],
                             (int)aligned_metadata_page_size,
