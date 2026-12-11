@@ -6186,6 +6186,17 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     then needs only the slot (block k + 1 - nslot0 popped). Deadlock-free as 1 (il_go(k) needs compute k - 2 only).
     Open: a straggler more than nslot0 - 1 blocks behind still holds the multicast through its slot (checked in the
     zones of the order 3 job). Becomes the default only if it beats 0 at q16 and is no worse at q4, then on the Galaxy.
+  - **273902 (QB2 p03t06 d0, clk 1.345-1.347 GHz, PCC 0.999967): order 3 fails, the default stays 0.** il_q27 m128
+    2 / 4 old 67.59 / evt 67.47 us (0.998), 2 / 16 60.53 / 62.75 (1.037). With the il_go wait gone RISCV_0 issues block
+    k + 1 before in0 block k lands (q16 block 1: 5.69 vs 6.48 us), the fast readers run ahead and the slowest falls
+    further behind (I1_BAR max - median up to 14.1 us vs 6.7 us in order 0). The multicast stall now comes through the
+    slot: q16 block 6's credits wait 4.7 us and end 1.0 us after the slowest core's last pack of block 3 (35.67 us;
+    nslot0 = 3), whose in1 block 3 landed at 33.09. So a straggler nslot0 blocks behind holds the row through its slot,
+    and round 12's order, where the in0 chain paces every reader, is the fastest of the four orders on both platforms
+    (QB2 273809 / 273902; Galaxy 273808: order 1 1.015, order 2 1.03-1.10 at ibw 4 / 8 / 16). 273809's release sets
+    (dies 0-3): order 1 il_q27 m128 1.023-1.025, m32 1.051-1.057, other il cells within 0.5 %; the held door's notra
+    BANDS -> 2D 3 / 16 1.214-1.221 on every die. The deep-block term is then the readers' unfair service under the
+    row's per-block barrier (C3 / C5 with the multicast), not a kernel order; it is not priced yet.
   - **Price.** Edge (a) is deterministic under orders 0 / 1 and is priced in IL0's closed form (debug hook 1D_ILA=0:
     without): with T1 = one reader block (IL_ISS0 + IL_ISS ibw ncmax + IL_RT, ILCF2's per-block chain term), in1 block
     j is delivered at S1(j) = S0(j - 1) + T1 (block 0 at T1), a slot loop of nslot0 + 1 blocks per (T1 + t_blk + cred
