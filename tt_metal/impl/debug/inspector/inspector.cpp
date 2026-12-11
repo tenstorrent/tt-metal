@@ -742,7 +742,7 @@ std::string Inspector::get_kernel_elf_path(
 namespace experimental::inspector {
 
 bool IsEnabled(const tt::tt_metal::distributed::MeshDevice& mesh_device) {
-    return tt::tt_metal::Inspector::is_enabled(mesh_device.impl().metal_context());
+    return get_inspector_data(mesh_device.impl()) != nullptr;
 }
 
 bool ShouldCaptureTensorSpecs(const tt::tt_metal::distributed::MeshDevice& mesh_device) {

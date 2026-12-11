@@ -83,7 +83,10 @@ Data::Data(MetalContext& context, std::optional<int> rank, uint64_t fw_hash) :
             get_rpc_server().setGetConfigurationCallback([this](auto result) { this->rpc_get_configuration(result); });
             get_rpc_server().setGetSystemMeshCallback([this](auto result) { this->rpc_get_system_mesh(result); });
         } catch (const std::exception& e) {
-            TT_INSPECTOR_THROW(rtoptions, "Failed to start Inspector RPC server: {}", e.what());
+            if (rtoptions.get_inspector_initialization_is_important()) {
+                TT_THROW("Failed to start Inspector RPC server: {}", e.what());
+            }
+            log_warning(tt::LogInspector, "Failed to start Inspector RPC server: {}", e.what());
         }
     }
     on_session_created();

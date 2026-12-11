@@ -184,4 +184,24 @@ TEST(InspectorSessionTest, HardwareSessionDoesNotRecordMockObjects) {
     }
 }
 
+// Closing a MeshDevice that owns its MetalContext destroys the context while the MeshDevice object remains alive;
+// IsEnabled() must not dereference the expired context.
+TEST(InspectorSessionTest, IsEnabledReturnsFalseAfterOwnedContextClosed) {
+    const int port = find_free_port();
+    ASSERT_NE(port, 0);
+    ScopedEnvVars env_vars({
+        {"TT_METAL_INSPECTOR", "1"},
+        {"TT_METAL_INSPECTOR_RPC", "1"},
+        {"TT_METAL_INSPECTOR_RPC_SERVER_ADDRESS", "localhost:" + std::to_string(port)},
+        {"TT_METAL_INSPECTOR_INITIALIZATION_IS_IMPORTANT", "1"},
+    });
+
+    MetalEnv env;
+    auto mesh = distributed::MeshDevice::open_unit_mesh(env, /*device_id=*/0);
+    EXPECT_TRUE(experimental::inspector::IsEnabled(*mesh));
+
+    mesh->close();
+    EXPECT_FALSE(experimental::inspector::IsEnabled(*mesh));
+}
+
 }  // namespace tt::tt_metal
