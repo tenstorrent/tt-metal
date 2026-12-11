@@ -23,6 +23,9 @@
 //   kModeErrorGate    aux1 writes, then waits until the local word aux0 is non-zero (host: the router has failed),
 //                     then the remaining num_writes - aux1 writes; afterwards sets the local word aux0 + 16 to 1. The
 //                     final drain returns only once every transaction counter is zero (the host clears them).
+//   kModeEveryApi     num_writes Fabric writes interleaved with a2a, linear and mesh writes of aux0 (see the mode),
+//   then
+//                     one atomic inc through each surface.
 //
 // Runtime args: peer_mask, self_node, dst_noc_x, dst_noc_y, dst_l1, done_l1 (local word, host-polled), aux0, aux1.
 
@@ -32,6 +35,10 @@
 #include "api/dataflow/fabric_dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 #include "tt_metal/fabric/hw/inc/fabric_pull.hpp"
+#include "tt_metal/fabric/hw/inc/a2a/api.h"
+#include "tt_metal/fabric/hw/inc/linear/api.h"
+#include "tt_metal/fabric/hw/inc/mesh/api.h"
+#include "tt_metal/fabric/hw/inc/saturn/saturn_worker_sender.hpp"
 
 constexpr uint32_t num_bytes = get_arg(args::num_bytes);
 constexpr uint32_t num_writes = get_arg(args::num_writes);
@@ -44,6 +51,7 @@ constexpr uint32_t kModeInlineFusedScatter = 2;
 constexpr uint32_t kModeTxnLog = 3;
 constexpr uint32_t kModeOrdering = 4;
 constexpr uint32_t kModeErrorGate = 5;
+constexpr uint32_t kModeEveryApi = 6;
 // Must match test_saturn_router_sim.cpp.
 constexpr uint32_t kChunkPitch = 2048;
 constexpr uint16_t kScatterSizes[3] = {1024, 512, 1536};  // last chunk: num_bytes - 3072
@@ -119,6 +127,40 @@ void kernel_main() {
                 while (*ack < it + 1) {
                 }
             }
+        } else if constexpr (mode == kModeEveryApi) {
+            // Every Saturn API surface on this one DM, interleaved, to the same destination node: each Fabric write
+            // leaves its FabricDataflowBuffer transaction in flight while an a2a, a linear and a mesh write (source:
+            // aux0, num_bytes in this core's L1) go out under the sender's own transaction id. Write e of the Fabric
+            // API lands in slot e; round e's a2a / linear / mesh writes in slots num_writes + 3e + {0, 1, 2}. Then
+            // one atomic increment through each surface on the semaphore after the slots: the count must be 4.
+            namespace ata = tt::tt_fabric::a2a::experimental;
+            namespace lin = tt::tt_fabric::linear::experimental;
+            namespace m2d = tt::tt_fabric::mesh::experimental;
+            const uint32_t remote = peer_mask & ~(1u << self_node);
+            const uint8_t dst_node = static_cast<uint8_t>(31 - __builtin_clz(remote));
+            ASSERT(remote == (1u << dst_node) && dst_node > self_node);
+            const uint8_t hops = static_cast<uint8_t>(dst_node - self_node);  // East along the 1 x N line
+            tt::tt_fabric::saturn::SaturnWorkerSender sender;
+            sender.init_from_connection_record(eth_chan_directions::EAST);
+            volatile PACKET_HEADER_TYPE* header = PacketHeaderPool::allocate_header();
+            auto slot = [&](uint32_t s) { return get_noc_addr(dst_x, dst_y, dst_l1 + s * num_bytes); };
+            for (uint32_t e = 0; e < num_writes; e++) {
+                write(e * num_bytes);
+                const uint32_t s = num_writes + 3 * e;
+                ata::fabric_unicast_noc_unicast_write(
+                    dst_node, 0, aux0, num_bytes, tt::tt_fabric::NocUnicastCommandHeader{slot(s)});
+                lin::fabric_unicast_noc_unicast_write(
+                    &sender, header, aux0, num_bytes, tt::tt_fabric::NocUnicastCommandHeader{slot(s + 1)}, hops);
+                m2d::fabric_unicast_noc_unicast_write(
+                    &sender, header, dst_node, 0, aux0, num_bytes, tt::tt_fabric::NocUnicastCommandHeader{slot(s + 2)});
+            }
+            const uint64_t sem = slot(4 * num_writes);
+            const tt::tt_fabric::NocUnicastAtomicIncCommandHeader inc{sem, 1, /*flush=*/true};
+            ata::fabric_unicast_noc_unicast_atomic_inc(dst_node, 0, inc);
+            lin::fabric_unicast_noc_unicast_atomic_inc(&sender, header, inc, hops);
+            m2d::fabric_unicast_noc_unicast_atomic_inc(&sender, header, dst_node, 0, inc);
+            fabric.set_atomic_inc_multicast_state<kTopology>(request, route);
+            fabric.atomic_inc_multicast_with_state(request, sem, 1, /*flush=*/true);
         } else if constexpr (mode == kModeErrorGate) {
             for (uint32_t e = 0; e < aux1; e++) {
                 write(e * num_bytes);
