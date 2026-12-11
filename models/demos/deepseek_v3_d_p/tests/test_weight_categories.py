@@ -87,3 +87,66 @@ def test_checkpoint_layout_matches_the_reader_for_enabled_adapters():
         checked += 1
     if not checked:
         pytest.skip("no enabled adapter's checkpoint is readable on this host")
+
+
+def _missing(hf_config, model_cfg, cache_path):
+    return wc.missing_trunk_categories(
+        cache_path,
+        num_layers=4,
+        first_layer_idx=0,
+        experts_per_chip=8,
+        model_cfg=model_cfg,
+        routed_expert_weights_dtype=None,
+        is_first_rank=True,
+        is_last_rank=False,
+        mtp_levels=0,
+        kv_only_last_layer=False,
+        hf_config=hf_config,
+    )
+
+
+def test_missing_cache_lists_every_category_of_a_deepseek_rank(tmp_path):
+    """No cache dir: every piece of a first rank's layers 0..3 (DeepSeek V3.2: 3 dense layers, then MoE) is missing."""
+    pytest.importorskip("ttnn")
+    from models.demos.deepseek_v3_d_p.reference.deepseek_v3_2_config import DeepseekV32Config, deepseek_v32_hf_config
+
+    missing = _missing(deepseek_v32_hf_config(), DeepseekV32Config, tmp_path / "absent")
+    assert missing == {
+        wc.EMBEDDING: [-1],
+        wc.NORMS: [0, 1, 2, 3],
+        wc.MLA: [0, 1, 2, 3],
+        wc.DENSE_FFN: [0, 1, 2],
+        wc.MOE_GATE: [3],
+        wc.SHARED_EXPERTS: [3],
+        wc.ROUTED_EXPERTS: [3],
+    }
+
+
+@pytest.mark.parametrize(
+    "feature, attrs",
+    [
+        ("direct Q", {"q_lora_rank": None}),
+        ("SSMax", {"ssmax_scaling": True}),
+        ("KV sharing", {"kv_source_layers": [0, 1, 1, 3]}),
+    ],
+)
+def test_missing_cache_check_refuses_mla_features_it_cannot_check(tmp_path, expect_error, feature, attrs):
+    """Its file lists are the q_lora layout with a KV branch per layer: such a model must stay cache-only."""
+    pytest.importorskip("ttnn")
+    from models.demos.deepseek_v3_d_p.reference.deepseek_v3_2_config import DeepseekV32Config, deepseek_v32_hf_config
+
+    hf_config = deepseek_v32_hf_config()
+    vars(hf_config).update(attrs)
+    with expect_error(ValueError, feature):
+        _missing(hf_config, DeepseekV32Config, tmp_path)
+
+
+def test_missing_cache_check_refuses_mistral_large_4(tmp_path, expect_error):
+    pytest.importorskip("ttnn")
+    from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import (
+        MistralLarge4Config,
+        mistral_large_4_hf_config,
+    )
+
+    with expect_error(ValueError, r"direct Q .*SSMax.*KV sharing.*cache-only"):
+        _missing(mistral_large_4_hf_config(), MistralLarge4Config, tmp_path)
