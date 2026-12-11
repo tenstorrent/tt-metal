@@ -180,7 +180,8 @@ class SEED_BROADCAST_TYPE(TemplateParameter):
 
 @dataclass
 class SFPU_BCAST_DIM(TemplateParameter):
-    """Dest-side SFPU row/col broadcast for ``sfpu_binary_bcast_test.cpp``.
+    """Dest-side SFPU row/col broadcast for ``sfpu_binary_bcast_test.cpp`` and
+    ``quasar/eltwise_binary_sfpu_quasar_test.cpp``.
 
     Distinct from :class:`BROADCAST_TYPE`, which selects unpack-A broadcast on
     the pairing kernel. ``None_`` is unused by the 3-tile kernel; pairing and

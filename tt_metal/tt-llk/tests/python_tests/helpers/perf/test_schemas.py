@@ -2759,10 +2759,9 @@ PERF_TEST_SCHEMAS_QSR = {
         },
     },
     "perf_eltwise_binary_sfpu_quasar": {
-        "version": 6,
+        "version": 7,
         "columns": [
             "approx_mode",
-            "broadcast_type",
             "data_copy_type",
             "dest_acc",
             "dest_sync",
@@ -2786,6 +2785,7 @@ PERF_TEST_SCHEMAS_QSR = {
             "num_faces_A",
             "num_faces_B",
             "output_format",
+            "sfpu_bcast_dim",
             "sign_magnitude",
             "src0_tile_idx",
             "src1_tile_idx",
@@ -2797,6 +2797,7 @@ PERF_TEST_SCHEMAS_QSR = {
         "aliases": {
             "formats.sfpu_math": "formats.sfpu_src",
             "op": "mathop",
+            "broadcast_type": "sfpu_bcast_dim",
         },
         "test_name_aliases": {
             "perf_eltwise_binary_sfpu_quasar": "perf_eltwise_binary_sfpu_quasar"

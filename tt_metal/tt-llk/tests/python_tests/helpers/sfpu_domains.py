@@ -878,8 +878,9 @@ _OP_EDGES: dict[MathOperation, dict[Operand, Edges]] = {
     MathOperation.UnaryMinInt32: _a((INT_MAXMIN_SCALAR,)),
     MathOperation.UnaryMaxUint32: _a((INT_MAXMIN_SCALAR,)),
     MathOperation.UnaryMinUint32: _a((INT_MAXMIN_SCALAR,)),
-    # pow(x, 0) == 1 for every x, a negative base included; the kernel compares the
-    # exponent on setsgn, so -0.0 needs its own probe.
+    # pow(x, 0) == 1 for every x, a negative base included. The fp32-Dest kernel
+    # (_sfpu_binary_power_f32_) takes |pow| before its bit-exact integer and zero-exponent
+    # compares, so -0.0 needs its own probe.
     MathOperation.SfpuElwpow: {
         **_a((-2.0, 2.0)),
         Operand.B: Edges((-0.0, 0.0, 1.0, 2.0)),
