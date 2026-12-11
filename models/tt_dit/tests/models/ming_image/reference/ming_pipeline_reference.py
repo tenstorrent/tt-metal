@@ -49,6 +49,7 @@ def parse_args():
     p.add_argument("--steps", type=int, default=12)
     p.add_argument("--cfg", type=float, default=1.0)
     p.add_argument("--seed", type=int, default=None, help="default: inputs.seed of the spec")
+    p.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float32"], help="model dtype (bfloat16 as in the card)")
     return p.parse_args()
 
 
@@ -81,13 +82,13 @@ def main():
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     weights = Path(args.weights).resolve()
-    log(f"torch {torch.__version__} threads {torch.get_num_threads()} size {args.size} steps {args.steps} cfg {args.cfg} seed {seed}")
+    log(f"torch {torch.__version__} dtype {args.dtype} threads {torch.get_num_threads()} size {args.size} steps {args.steps} cfg {args.cfg} seed {seed}")
 
     t = time.time()
     profile = infer.load_checkpoint_capabilities(weights)
     sampling = profile.resolve_sampling_parameters(steps=args.steps, cfg=args.cfg)
     load_args = SimpleNamespace(
-        processor=None, dtype="bfloat16", attn_implementation="eager", device="cpu", device_map="none", num_gpus=1
+        processor=None, dtype=args.dtype, attn_implementation="eager", device="cpu", device_map="none", num_gpus=1
     )
     model, processor = infer.load_model_and_processor(weights, load_args)
     model.eval()
@@ -180,7 +181,7 @@ def main():
                 sampling=sampling,
                 seed=seed,
                 num_layers=1,
-                dtype=torch.bfloat16,
+                dtype=getattr(torch, args.dtype),
             )
         wall = round(time.time() - t, 2)
         image = images[0]
@@ -200,7 +201,7 @@ def main():
             "size": list(image.size),
             "steps": sampling.steps,
             "cfg": sampling.cfg,
-            "dtype": "bfloat16",
+            "dtype": args.dtype,
             "device": "cpu",
             "torch": torch.__version__,
             "threads": torch.get_num_threads(),
