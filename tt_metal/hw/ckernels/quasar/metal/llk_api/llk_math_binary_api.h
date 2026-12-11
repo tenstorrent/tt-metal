@@ -14,11 +14,6 @@
  * LLK ELTWISE BINARY
  *************************************************************************/
 
-// acc_to_dest of the last llk_math_eltwise_binary_init on this Neo. The calculate call has no such argument, but a
-// phase-major HiFi multiply issues its non-accumulating phase 0 only without it. Per Neo like alu_cfg; defined in
-// tt_metal/hw/firmware/src/tt-2xx/trisc.cc.
-extern thread_local bool eltwise_binary_acc_to_dest;
-
 /**
  * @brief Initialize FPU to perform an elementwise binary operation where Output = SrcA [+, -, *] SrcB.
  * Derives the tensor shape from operand_A to support non-default tile dimensions.
@@ -48,7 +43,6 @@ inline void llk_math_eltwise_binary_init(
     const DataFormat srcB_format = static_cast<DataFormat>(get_operand_dst_format(operandB_id));
 
     constexpr auto effective_math_fidelity = get_effective_math_fidelity<eltwise_binary_type, math_fidelity>();
-    eltwise_binary_acc_to_dest = acc_to_dest;
 
     _configure_alu_cfg_<AluCfgType::DEFAULT, DST_ACCUM_MODE>(srcA_format, srcB_format);
     if constexpr (src_b_bcast_type == BroadcastType::NONE) {
@@ -98,18 +92,8 @@ inline void llk_math_eltwise_binary(std::uint32_t dst_index, [[maybe_unused]] co
 
     WAYPOINT("MBIW");
     if constexpr (src_b_bcast_type == BroadcastType::NONE) {
-        static_assert(
-            binary_reuse_dest == EltwiseBinaryReuseDestType::NONE && effective_math_fidelity == MathFidelity::LoFi,
-            "Quasar: dest reuse and HiFi multiplies need the operand ids to derive the source formats, use the "
-            "overload "
-            "that takes operand_A and operand_B");
-        // The formats only select the HiFi phase schedule, so they are unused at LoFi.
         _llk_math_eltwise_binary_<eltwise_binary_type, effective_math_fidelity, binary_reuse_dest>(
-            dst_index,
-            ckernel::DEFAULT_TENSOR_SHAPE,
-            DataFormat::Float16_b,
-            DataFormat::Float16_b,
-            eltwise_binary_acc_to_dest);
+            dst_index, ckernel::DEFAULT_TENSOR_SHAPE);
     } else {
         static_assert(
             binary_reuse_dest == EltwiseBinaryReuseDestType::NONE,
@@ -133,8 +117,7 @@ inline void llk_math_eltwise_binary(std::uint32_t dst_index, [[maybe_unused]] co
  * @tparam binary_reuse_dest: When not NONE, reuses the destination register as SrcA or SrcB.
  *     The MOVD2A/B instruction copies a face from dest to the source register before each MOP run.
  * @param operand_A: Logical dataflow buffer id for input A, used to derive the number of faces
- * @param operand_B: Logical dataflow buffer id for input B, used to derive the source format for dest reuse. Unused
- * otherwise.
+ * @param operand_B: Unused param; only for API compatibility.
  * @param dst_index: Tile index into the destination register
  * If dest reg in float16 mode -> values = [0 - 8] in double buffering mode, values = [0 - 16] in full mode
  * If dest reg in float32 mode -> values = [0 - 4] in double buffering mode, values = [0 - 8] in full mode
@@ -148,7 +131,7 @@ template <
     EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE>
 inline void llk_math_eltwise_binary(
     const std::uint32_t operand_A,
-    const std::uint32_t operand_B,
+    [[maybe_unused]] const std::uint32_t operand_B,
     std::uint32_t dst_index,
     [[maybe_unused]] const bool clear_fp32_dst_acc) {
     LLK_ASSERT(
@@ -160,23 +143,7 @@ inline void llk_math_eltwise_binary(
         const std::uint32_t operand_id = get_operand_id(operand_A);
         const ckernel::TensorShape tensor_shape_A = get_operand_tensor_shape(operand_id);
         constexpr auto effective_math_fidelity = get_effective_math_fidelity<eltwise_binary_type, math_fidelity>();
-        // Same source formats as llk_math_eltwise_binary_init, so the HiFi phase schedule matches. LoFi ignores them.
-        DataFormat srcA_format = DataFormat::Float16_b;
-        DataFormat srcB_format = DataFormat::Float16_b;
-        if constexpr (effective_math_fidelity != MathFidelity::LoFi) {
-            srcA_format = static_cast<DataFormat>(get_operand_dst_format(operand_id));
-            srcB_format = static_cast<DataFormat>(get_operand_dst_format(get_operand_id(operand_B)));
-            if constexpr (binary_reuse_dest != EltwiseBinaryReuseDestType::NONE) {
-                const DataFormat dest_src_format = ckernel::math::dest_src_format<DST_ACCUM_MODE>(srcA_format);
-                if constexpr (binary_reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA) {
-                    srcA_format = dest_src_format;
-                } else {
-                    srcB_format = dest_src_format;
-                }
-            }
-        }
-        _llk_math_eltwise_binary_<eltwise_binary_type, effective_math_fidelity, binary_reuse_dest>(
-            dst_index, tensor_shape_A, srcA_format, srcB_format, eltwise_binary_acc_to_dest);
+        _llk_math_eltwise_binary_<eltwise_binary_type, effective_math_fidelity, binary_reuse_dest>(dst_index, tensor_shape_A);
     } else {
         static_assert(
             binary_reuse_dest == EltwiseBinaryReuseDestType::NONE,

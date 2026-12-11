@@ -153,8 +153,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     {
                         for (std::uint32_t tile = 0; tile < num_tiles_per_accum; ++tile)
                         {
-                            _llk_math_eltwise_binary_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE, ENABLE_DIRECT_INDEXING>(
-                                dest_idx, tensor_shape, static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math), ACC_TO_DEST);
+                            _llk_math_eltwise_binary_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE, ENABLE_DIRECT_INDEXING>(dest_idx, tensor_shape);
                         }
                     }
                     if constexpr (PERF_RUN_TYPE != PerfRunType::MATH_ISOLATE)

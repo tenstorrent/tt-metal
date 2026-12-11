@@ -91,6 +91,16 @@ inline void eltwise_di_binary_func(
 // Only the shape differs per path: a pass covers the whole tile (plain, scalar broadcast) or one face (dest reuse, row/column broadcast).
 //----------------------
 
+/// Whether the execute of the HiFi Elwmul that the last @ref _llk_math_eltwise_binary_init_ on this Neo set up issues the non-accumulating phase 0 itself
+/// (plain and dest-reuse phase-major schedule, acc_to_dest false). Init decides it from the source formats, the tile shape and acc_to_dest, and execute only
+/// reads it, so a format or acc_to_dest argument that changes after init cannot send execute down a schedule init did not program. Per Neo like @ref alu_cfg
+/// (thread_local in the metal build, defined in tt_metal/hw/firmware/src/tt-2xx/trisc.cc).
+#ifdef ENV_LLK_INFRA
+static bool eltwise_binary_issue_phase0 = false;
+#else
+extern thread_local bool eltwise_binary_issue_phase0;
+#endif
+
 /// The path a phase-major schedule is built for.
 enum class PhaseMajorPath : std::uint8_t
 {
@@ -119,7 +129,8 @@ constexpr PhaseMajorPath phase_major_path()
 constexpr std::uint32_t ELTWISE_BINARY_MUL_GROUPS = NUM_FACES * (MAX_FACE_R_DIM / ELTWISE_MATH_ROWS);
 
 /**
- * @brief The one gate for the phase-major schedule. Init (addrmod and MOP config), execute and the broadcast init all ask it, so they cannot disagree.
+ * @brief The one gate for the phase-major schedule. Init (addrmod and MOP config) and the broadcast init ask it; the plain and dest-reuse execute does not
+ * ask again but reads the decision init stored in @ref eltwise_binary_issue_phase0, so they cannot disagree.
  *
  * Compile time: ELWMUL with a fidelity above LoFi and no direct indexing; the face-local and broadcast paths also need a face of two row groups
  * (MAX_FACE_R_DIM == 2 * ELTWISE_MATH_ROWS), so four-row builds keep the plain MOP. Run time: more than one phase and full 16-row faces, plus
@@ -286,7 +297,8 @@ inline void _llk_math_eltwise_binary_phase_major_issue_phase0_()
  * - SCALAR: like PLAIN over 2, 4 or 8 row groups, but a non-accumulating phase 0 is replayed from replay slots [0, GROUPS), and with three or more phases
  *   slots [GROUPS, 2 * GROUPS - 1) hold the step ops of a later phase.
  * - ROW/COL: per face phase_count phases of two row groups; a non-accumulating phase 0 is replayed from replay slots 0 and 1.
- * The broadcast paths keep the replay buffer as main's HiFi broadcast already does: their execute has no formats or acc_to_dest to issue phase 0 from.
+ * The broadcast paths keep the replay buffer as main's HiFi broadcast already does: a row or column pass is a face, so issuing its phase 0 from the math thread
+ * would need a MOP run per face with its own end ops, and the scalar schedule would give up the single MOP run per tile.
  *
  * @tparam PATH: Path the schedule is for
  * @param fidelity: Resolved source-format phase schedule with phase_count > 1.
@@ -653,12 +665,13 @@ inline void _llk_math_eltwise_binary_init_(
     else
     {
         _llk_math_eltwise_binary_addrmod_(fidelity);
-        if (_llk_math_eltwise_binary_phase_major_selected_<
-                ELTWISE_BINARY_TYPE,
-                BroadcastType::NONE,
-                reuse_dest,
-                MATH_FIDELITY_TYPE,
-                false /*ENABLE_DIRECT_INDEXING*/>(fidelity, tensor_shape, acc_to_dest))
+        const bool phase_major = _llk_math_eltwise_binary_phase_major_selected_<
+            ELTWISE_BINARY_TYPE,
+            BroadcastType::NONE,
+            reuse_dest,
+            MATH_FIDELITY_TYPE,
+            false /*ENABLE_DIRECT_INDEXING*/>(fidelity, tensor_shape, acc_to_dest);
+        if (phase_major)
         {
             // Programs ADDR_MOD_0 and ADDR_MOD_2/3 over what the plain addrmod set, and the MOP of the phase-major schedule.
             constexpr PhaseMajorPath PATH = phase_major_path<BroadcastType::NONE, reuse_dest>();
@@ -668,6 +681,11 @@ inline void _llk_math_eltwise_binary_init_(
         else
         {
             _llk_math_eltwise_binary_mop_config_<ELTWISE_BINARY_TYPE, reuse_dest>(fidelity, tensor_shape, acc_to_dest);
+        }
+        if constexpr (ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWMUL && MATH_FIDELITY_TYPE != ckernel::MathFidelity::LoFi)
+        {
+            // With acc_to_dest the MOP runs phase 0 itself; without it the execute issues phase 0 before each MOP run.
+            eltwise_binary_issue_phase0 = phase_major && !acc_to_dest;
         }
     }
 
@@ -697,34 +715,29 @@ inline void _llk_math_eltwise_binary_init_(
  * @tparam ENABLE_DIRECT_INDEXING: Must match @ref _llk_math_eltwise_binary_init_
  * @param tile_idx: Tile index into the destination register. If dest reg in 16-bit mode -> values = [0 - 8] in double buffering mode, values = [0 - 16] in
  * full mode. If dest reg in 32-bit mode -> values = [0 - 4] in double buffering mode, values = [0 - 8] in full mode
- * @param tensor_shape: Contains all the information of the tensor shape: num faces, face row/col dim, etc
- * @param src_a_format: SrcA register format passed to init, selects the phase schedule
- * @param src_b_format: SrcB register format passed to init, selects the phase schedule
- * @param acc_to_dest: Must match the value passed to init
- * @note Call @ref _llk_math_eltwise_binary_init_ with matching template args and arguments before this function.
+ * @param tensor_shape: Contains all the information of the tensor shape: num faces, face row/col dim, etc. Must be the shape init was given.
+ * @note Call @ref _llk_math_eltwise_binary_init_ with matching template args and arguments before this function. The HiFi schedule is the one init chose from
+ * its source formats and acc_to_dest (@ref eltwise_binary_issue_phase0), so a format that changes after init needs a new init to change the schedule.
  */
 template <
     EltwiseBinaryType ELTWISE_BINARY_TYPE,
     ckernel::MathFidelity MATH_FIDELITY_TYPE,
     EltwiseBinaryReuseDestType reuse_dest = EltwiseBinaryReuseDestType::NONE,
     bool ENABLE_DIRECT_INDEXING           = false>
-inline void _llk_math_eltwise_binary_(
-    const std::uint32_t tile_idx,
-    const ckernel::TensorShape& tensor_shape,
-    const DataFormat src_a_format,
-    const DataFormat src_b_format,
-    const bool acc_to_dest = false)
+inline void _llk_math_eltwise_binary_(const std::uint32_t tile_idx, const ckernel::TensorShape& tensor_shape)
 {
     _set_dst_write_addr_by_rows_(tile_idx);
 
     if constexpr (ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWMUL && MATH_FIDELITY_TYPE != ckernel::MathFidelity::LoFi && !ENABLE_DIRECT_INDEXING)
     {
-        // The schedule comes from the formats init was given; phase 0 is issued here only when the MOP does not run it (acc_to_dest false).
+        // Phase 0 is issued here only when init chose the phase-major schedule without acc_to_dest, which is what the MOP it programmed expects.
         constexpr PhaseMajorPath PATH = phase_major_path<BroadcastType::NONE, reuse_dest>();
-        const auto fidelity           = math_fidelity_schedule<MATH_FIDELITY_TYPE>(src_a_format, src_b_format);
-        const bool issue_phase0 =
-            !acc_to_dest && _llk_math_eltwise_binary_phase_major_selected_<ELTWISE_BINARY_TYPE, BroadcastType::NONE, reuse_dest, MATH_FIDELITY_TYPE, false>(
-                                fidelity, tensor_shape, acc_to_dest);
+        const bool issue_phase0       = eltwise_binary_issue_phase0;
+        // The MOP init programmed covers the tile shape init was given. Execute with another shape reads past it.
+        LLK_ASSERT(
+            !issue_phase0 || (PATH == PhaseMajorPath::PLAIN ? (tensor_shape.face_r_dim == MAX_FACE_R_DIM && tensor_shape.total_num_faces() == NUM_FACES)
+                                                            : padded_face_rows(tensor_shape) == MAX_FACE_R_DIM),
+            "Eltwise binary HiFi phase 0 issue needs the tile shape init was given");
         if constexpr (reuse_dest != EltwiseBinaryReuseDestType::NONE)
         {
             const std::uint32_t face_dest_rows = padded_face_rows(tensor_shape);

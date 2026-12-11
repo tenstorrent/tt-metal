@@ -135,8 +135,9 @@ using namespace ckernel;
 thread_local ckernel::math::AluCfgTracker alu_cfg __attribute__((used)) = {};
 // Unpack-to-dest: set once math has seen the unpacker's first UNPACK_MATH post of the program.
 thread_local bool unpack_math_seeded __attribute__((used)) = false;
-// acc_to_dest of the last binary init on this Neo; declared extern thread_local in llk_math_binary_api.h.
-thread_local bool eltwise_binary_acc_to_dest __attribute__((used)) = false;
+// Whether the HiFi multiply the last eltwise binary init on this Neo set up has its execute issue phase 0; declared
+// extern thread_local in llk_math_eltwise_binary.h.
+thread_local bool eltwise_binary_issue_phase0 __attribute__((used)) = false;
 #endif
 
 // Called from trisc_irq_entry, which saves no vector registers, so built without the vector extension.
