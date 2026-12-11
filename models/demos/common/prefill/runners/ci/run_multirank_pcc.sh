@@ -434,10 +434,7 @@ case "${MODEL}" in
     # test_mistral_large_4_table_publishes_72_kv_rows_as_stored[bf16-fallback]). When the fallback is needed, check
     # it on demand with PREFILL_SCALED_FP8_KV_CACHE=0 on this leg. It still gates on the scaled-FP8 bars above: a
     # breach fails the gate, and says only that bf16 reads worse than scaled FP8 on that layer. Every layer's measured
-    # PCC, NRMSE and gain land in <run dir>/prefill_summaries/pcc/mistral_large_4/pcc_verdict/rank*.json either way. At
-    # 1M (PREFILL_REQUEST_LEN=1044480), each stage's DRAM guard (the adapter's check_binding) logs its users at the
-    # 1M window as "predicted to fit N user slot(s)", 3 and 3 in bf16 against 6 and 5 in scaled FP8
-    # (mistral_large_4_capacity.stage_dram: a prediction, not measured in bf16).
+    # PCC, NRMSE and gain land in <run dir>/prefill_summaries/pcc/mistral_large_4/pcc_verdict/rank*.json either way.
     ;;
   mistral4)
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/mistral4_pp4_kv}"

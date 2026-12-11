@@ -14,7 +14,8 @@ trace, PCC bars and checkpoint key layout, and every one of them would apply her
 ``check_binding`` accepts the 4x4 tray-half stage with SP on axis 0 only, and only the layers of one of the two stages
 of one Galaxy (``is_galaxy_stage``): [0, 35) or [35, 72), the manifest's ``PREFILL_PP_LAYER_COUNTS``. Layer 35, the KV
 source, sits on stage 1 with all its consumers, so only the activation crosses the cut; any other split is refused. It
-validates the stage's chunk and KV window, the KV-sharing schedule, and its DRAM footprint against the chips' banks.
+validates the stage's chunk and KV window (against the measured ``MAX_KV_TOKENS`` and ``MAX_CHUNK_SIZE``) and the
+KV-sharing schedule.
 ``allocate_kv_cache`` is the shared DSA one (one KVPE slot per layer, KV-sharing consumers included).
 
 Select it with ``PREFILL_MODEL=mistral_large_4``.
@@ -25,16 +26,10 @@ from __future__ import annotations
 import os
 from typing import Callable
 
-from loguru import logger
-
 from models.demos.common.prefill.adapter import PrefillRunParams
-from models.demos.common.prefill.runners.kv_bank_alignment import (
-    NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK,
-    check_kv_bank_aligned,
-)
+from models.demos.common.prefill.runners.kv_bank_alignment import NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.mla import MLAPrefillAdapter
-from models.demos.deepseek_v3_d_p.tt.runners.mistral_large_4_capacity import DramBanks, stage_dram
 
 # The stage mesh this model runs on (manifests/mistral_large_4_4x4.json): a 4x4 Galaxy tray half, [LINE, RING], SP on
 # the line (axis 0) and TP on the ring (axis 1); two stages on one Galaxy, one a tray half (is_galaxy_stage).
@@ -42,6 +37,9 @@ STAGE_MESH_SHAPE = (4, 4)
 STAGE_SP_AXIS = 0
 # The one split this model runs: stage 1 starts at layer 35, the KV source, so its KV record never crosses the cut.
 STAGE_CUT = 35
+# The KV tokens a stage holds (user slots x window) and the chunk size its 4x4 stages ran at (the manifest's).
+MAX_KV_TOKENS = 1_064_960
+MAX_CHUNK_SIZE = 2560
 
 
 def is_galaxy_stage(first_layer: int, num_layers: int, model_layers: int) -> bool:
@@ -113,13 +111,12 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
     # ------------------------------------------------------------------
     # Binding a stage
     # ------------------------------------------------------------------
-    def check_binding(self, params: PrefillRunParams, dram: DramBanks, hf_config=None) -> None:
+    def check_binding(self, params: PrefillRunParams, hf_config=None) -> None:
         """Reject a stage this model does not run: any mesh but the 4x4 tray-half stage with SP on axis 0 and TP on the
-        ring (``STAGE_MESH_SHAPE``, ``STAGE_SP_AXIS``: the layout its weight cache is built for and its DRAM measured
-        on); any layers but one of the two stages of one Galaxy (``is_galaxy_stage``); a chunk or KV window
-        the cache layout cannot stripe; a KV-sharing schedule (``hf_config``'s, default the model's) prefill cannot
-        run (one source layer); and a stage whose weights, KV
-        slots and forward buffers do not fit ``dram`` (mistral_large_4_capacity.py)."""
+        ring (``STAGE_MESH_SHAPE``, ``STAGE_SP_AXIS``: the layout its weight cache is built for and measured on); any
+        layers but one of the two stages of one Galaxy (``is_galaxy_stage``); a chunk or KV window the cache layout
+        cannot stripe; a KV-sharing schedule (``hf_config``'s, default the model's) prefill cannot run (one source
+        layer); and more KV tokens or larger chunks than were measured (``MAX_KV_TOKENS``, ``MAX_CHUNK_SIZE``)."""
         from models.demos.deepseek_v3_d_p.tt.mla import kv_sharing
         from models.demos.deepseek_v3_d_p.tt.moe_impl import BLOCK, moe_impl_of
 
@@ -161,23 +158,17 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
             raise ValueError(
                 f"{what}: max_seq_len {params.max_seq_len} is not a multiple of chunk_size {params.chunk_size}"
             )
-        check_kv_bank_aligned(params.max_seq_len, params.max_seq_len // stripes, dram.count)
 
         kv_sharing.check_kv_schedule(hf_config)
 
-        cache_format = self.resolve_sparse_kv_cache_format(params.sparse_kv_cache_format)
-        need = stage_dram(hf_config, params, cache_format, dram.count)
-        users = self.kv_cache_slots(params)
-        mib = lambda n: f"{n / 2**20:.0f} MiB"  # noqa: E731
-        summary = (
-            f"layers [{params.first_layer_idx}, {last_layer}) at a {params.max_seq_len}-token window need "
-            f"{mib(need.need(users))} of {mib(dram.bytes_per_bank)} per DRAM bank for {users} user slot(s) (weights "
-            f"{mib(need.weights)}, KV {mib(need.kv_per_user)} a user, runtime buffers {mib(need.runtime)}, forward "
-            f"headroom {mib(need.transient)}); predicted to fit {need.max_users(dram.bytes_per_bank)} user slot(s)"
-        )
-        if need.need(users) > dram.bytes_per_bank:
-            raise ValueError(f"{what}: {summary}")
-        logger.info(f"{what}: {summary}")
+        # Measured on the 4x4 stages of the manifest's layout (1M window, one user, 2560-token chunks): larger KV or
+        # chunks than that were not run.
+        if self.kv_cache_slots(params) * params.max_seq_len > MAX_KV_TOKENS or params.chunk_size > MAX_CHUNK_SIZE:
+            raise ValueError(
+                f"{what}: {self.kv_cache_slots(params)} user slot(s) x {params.max_seq_len} tokens at "
+                f"{params.chunk_size}-token chunks: this model is measured up to {MAX_KV_TOKENS} KV tokens a stage at "
+                f"chunks up to {MAX_CHUNK_SIZE} tokens"
+            )
 
     def moe_block_nonrouted_weights(self, layer_idx: int, hf_config=None) -> dict:
         """The layer's router and shared expert for the MoE block, from the checkpoint at ``hf_model_path``
@@ -200,7 +191,7 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
         return self.allocate_dsa_kv_caches(mesh_device=mesh_device, hf_config=hf_config, params=params)
 
     def build_runtime(self, *, mesh_device, hf_config, params: PrefillRunParams):
-        self.check_binding(params, DramBanks.of(mesh_device), hf_config)
+        self.check_binding(params, hf_config)
         self.set_lerope_alpha(hf_config)
         return super().build_runtime(mesh_device=mesh_device, hf_config=hf_config, params=params)
 

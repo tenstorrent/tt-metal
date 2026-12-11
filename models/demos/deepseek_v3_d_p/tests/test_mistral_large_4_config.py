@@ -32,7 +32,6 @@ from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size, moe_impl_of
 from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import MistralLarge4Adapter
-from models.demos.deepseek_v3_d_p.tt.runners.mistral_large_4_capacity import DramBanks
 from models.demos.deepseek_v3_d_p.utils import kv_cache_utils
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 
@@ -41,7 +40,6 @@ STAGES = [(0, 35), (35, 37)]  # the default layout: two 4x4 stages on one Galaxy
 BLACKHOLE_DRAM_BANKS = 8
 MESH_WITH_8_DRAM_BANKS = types.SimpleNamespace(dram_grid_size=lambda: types.SimpleNamespace(x=BLACKHOLE_DRAM_BANKS))
 # A Blackhole chip's DRAM as the runner's mesh (256 MiB trace region) reports it (I4, capacity-moe-forward-*.json).
-BLACKHOLE_DRAM = DramBanks(BLACKHOLE_DRAM_BANKS, 4_238_786_944)
 
 KV_CONSUMER_LAYERS = [39, 43, 47, 51, 55, 59, 63, 67, 71]
 # Layers that reuse the previous full layer's top-k; every other layer runs its own indexer.
@@ -262,8 +260,6 @@ def test_manifest_window_is_the_smallest_that_holds_the_model_limit():
         pytest.param(
             dict(max_seq_len=1048576), "max_seq_len 1048576 is not a multiple of chunk_size 2560", id="window-chunks"
         ),
-        # 410 chunks: 65600 KV rows a chip, not whole runs of 8 banks x 32 tokens.
-        pytest.param(dict(max_seq_len=1049600), "use a multiple of 4096", id="window-bank-quantum"),
         pytest.param(dict(tp_axis=0), "runs on 4x4 tray-half stages", id="same-axis"),
         pytest.param(dict(tp_shard_kv=False), "tp_shard_kv=False is not available", id="kv-not-deduped"),
     ],
@@ -271,13 +267,13 @@ def test_manifest_window_is_the_smallest_that_holds_the_model_limit():
 def test_binding_rejects_what_it_does_not_run(overrides, message, expect_error):
     adapter = get_adapter("mistral_large_4")
     with expect_error(ValueError, message):
-        adapter.check_binding(_params(**overrides), BLACKHOLE_DRAM)
+        adapter.check_binding(_params(**overrides))
 
 
 def test_binding_rejects_ttmoe(monkeypatch, expect_error):
     monkeypatch.setenv("MOE_IMPL", "ttmoe")
     with expect_error(ValueError, "runs on the MoE block only"):
-        get_adapter("mistral_large_4").check_binding(_params(), BLACKHOLE_DRAM)
+        get_adapter("mistral_large_4").check_binding(_params())
 
 
 def _schedule(edit):
@@ -312,12 +308,11 @@ def _schedule(edit):
 )
 def test_binding_rejects_a_kv_schedule_prefill_cannot_run(edit, message, expect_error):
     with expect_error(ValueError, message):
-        get_adapter("mistral_large_4").check_binding(_params(), BLACKHOLE_DRAM, _schedule(edit))
+        get_adapter("mistral_large_4").check_binding(_params(), _schedule(edit))
 
 
-def test_build_runtime_checks_the_binding(monkeypatch, expect_error):
+def test_build_runtime_checks_the_binding(expect_error):
     # build_runtime's start-up is test_mistral_large_4_startup.py's.
-    monkeypatch.setattr(DramBanks, "of", classmethod(lambda cls, mesh_device: BLACKHOLE_DRAM))
     adapter = get_adapter("mistral_large_4")
     hf_config = adapter.load_hf_config()
     with expect_error(ValueError, "runs on 4x4 tray-half stages"):

@@ -7,8 +7,8 @@ the line (axis 0) and TP on the ring, two a Galaxy. The model runs one layout: t
 on one Galaxy (pipeline_prefill_intragalaxy_2x4x4_sp1_mgd.textproto), 2 stages split by compute_layer_split at the
 manifest's PREFILL_PP_LAYER_COUNTS (cut 35). Any other split is refused.
 
-Each stage must bind (MistralLarge4Adapter.check_binding), DRAM capacity included (mistral_large_4_capacity.py). The
-expected splits, stage roles and user counts are written out by hand.
+Each stage must bind (MistralLarge4Adapter.check_binding), within the measured KV and chunk sizes. The expected splits
+and stage roles are written out by hand.
 """
 
 import json
@@ -22,23 +22,13 @@ from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS, c
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
 from models.demos.deepseek_v3_d_p.tt.mla import kv_sharing
 from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
-from models.demos.deepseek_v3_d_p.tt.runners.mistral_large_4_capacity import (
-    KV_A_PROJ_BF16_EXTRA_BYTES_PER_CHIP,
-    DramBanks,
-    layer_kind,
-    stage_dram,
-)
 from models.demos.deepseek_v3_d_p.utils.assemble_pipeline_binding import mgd_mesh_count
-from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 
 MANIFEST = Path(mistral_large_4.__file__).parents[1] / "manifests" / "mistral_large_4_4x4.json"
 TOPOLOGY = Path(__file__).parents[2] / "common" / "prefill" / "runners" / "topology_configuration"
 ONE_GALAXY_MGD = TOPOLOGY / "pipeline_prefill_intragalaxy_2x4x4_sp1_mgd.textproto"
 
 NUM_LAYERS = 72
-WINDOW_1M = 1_064_960  # the manifest's window
-# A Blackhole chip's DRAM as the runner's mesh (256 MiB trace region) reports it (I4, capacity-moe-forward-*.json).
-BLACKHOLE_DRAM = DramBanks(8, 4_238_786_944)
 ML4 = mistral_large_4_hf_config()
 
 
@@ -109,7 +99,7 @@ def test_the_descriptor_places_its_stages_and_each_binds(monkeypatch):
     assert [l for first, count in split for l in range(first, first + count)] == list(range(NUM_LAYERS))
     adapter = get_adapter("mistral_large_4")
     for first, count in split:
-        adapter.check_binding(_params(first, count), BLACKHOLE_DRAM)
+        adapter.check_binding(_params(first, count))
 
     indexer_types = MistralLarge4Config.indexer_types()
     assert [first for first, _ in split if indexer_types[first] == "shared"] == []
@@ -133,75 +123,16 @@ def test_binding_refuses_any_stage_but_the_two_of_one_galaxy(first, count, expec
     """The model runs only as the one-Galaxy layout, layers [0, 35) and [35, 72) (see above); any other stage, another
     cut's included, is refused, with the contract in the message."""
     with expect_error(ValueError, "one a tray half, layers \\[0, 35\\) and \\[35, 72\\)"):
-        get_adapter("mistral_large_4").check_binding(_params(first, count), BLACKHOLE_DRAM)
-
-
-# ---------------------------------------------------------------------------------------------------------------------
-# Capacity
-# ---------------------------------------------------------------------------------------------------------------------
-def test_every_layer_has_a_measured_weight_kind():
-    kinds = [layer_kind(ML4, l) for l in range(NUM_LAYERS)]
-    assert kinds[0] == "dense"
-    assert [l for l, k in enumerate(kinds) if k == "moe_kv_consumer"] == [
-        l for l in range(NUM_LAYERS) if not kv_sharing.owns_kv(ML4, l)
-    ]
-    assert [l for l, k in enumerate(kinds) if k == "moe_nope"] == list(range(3, 36, 4))
-    assert len([k for k in kinds if k == "moe_shared_indexer"]) == 28
-    assert len([k for k in kinds if k == "moe"]) == 25
+        get_adapter("mistral_large_4").check_binding(_params(first, count))
 
 
 @pytest.mark.parametrize(
-    "first, window, weights, kv",
+    "first, count, overrides",
     [
-        # (I4 capacity-rank{0,1}-*-1u.json: stand-in weights per bank, KV caches per bank for one user)
-        pytest.param(0, WINDOW_1M, 2_659_530_240, 240_285_696, id="layers0-35-1m"),
-        pytest.param(36, WINDOW_1M, 2_624_962_176, 231_233_536, id="layers36-71-1m"),
-        pytest.param(0, 8192, 2_659_530_240, 1_852_416, id="layers0-35-8k"),
-        pytest.param(36, 8192, 2_624_962_176, 1_782_784, id="layers36-71-8k"),
+        pytest.param(35, 37, dict(num_users=2), id="two-users-at-the-1m-window"),
+        pytest.param(0, 35, dict(chunk_size=5120), id="chunk-larger-than-measured"),
     ],
 )
-def test_the_capacity_model_reproduces_the_measured_36_layer_stages(first, window, weights, kv):
-    need = stage_dram(ML4, _params(first, 36, max_seq_len=window), MlaKvCacheFormat.SCALED_FP8, 8)
-    # Weights: the cache's per-kind host count spread over 8 banks; the device rounds each tensor to its pages. I4 ran
-    # with kv_a_proj_with_mqa at bfloat8_b; each KV-owning layer's bfloat16 kv_a adds its derived increment.
-    owning = sum(kv_sharing.owns_kv(ML4, layer) for layer in range(first, first + 36))
-    assert abs(need.weights - (weights + owning * KV_A_PROJ_BF16_EXTRA_BYTES_PER_CHIP // 8)) <= 64 * 1024
-    # KV: the allocator adds 2 KiB to each of the two caches.
-    assert 0 <= kv - need.kv_per_user <= 4096
-
-
-def test_the_kv_of_more_users_is_the_kv_of_one_times_the_users():
-    # I4 capacity-rank0-1064960-4u.json: 3,620,660,736 - 2,659,530,240 B per bank of KV for 4 users.
-    need = stage_dram(ML4, _params(0, 36), MlaKvCacheFormat.SCALED_FP8, 8)
-    assert 0 <= 961_130_496 - 4 * need.kv_per_user <= 4096
-
-
-def test_users_that_fit_each_stage_at_the_1m_window():
-    split, max_users = [(0, 35), (35, 37)], [6, 5]
-    got = [
-        stage_dram(ML4, _params(first, count), MlaKvCacheFormat.SCALED_FP8, 8).max_users(BLACKHOLE_DRAM.bytes_per_bank)
-        for first, count in split
-    ]
-    assert got == max_users
-    assert min(got) >= int(_manifest_env()["PREFILL_NUM_USERS"])
-
-
-@pytest.mark.parametrize(
-    "first, count, overrides, message",
-    [
-        # Stage 1 fits five (test_users_that_fit_each_stage_at_the_1m_window).
-        pytest.param(
-            35,
-            37,
-            dict(num_users=6),
-            "for 6 user slot\\(s\\) .* predicted to fit 5 user slot",
-            id="cut-35-stage1-6-users",
-        ),
-        pytest.param(
-            0, 35, dict(chunk_size=5120), "measured at chunks up to 2560 tokens", id="chunk-larger-than-measured"
-        ),
-    ],
-)
-def test_binding_refuses_a_stage_that_does_not_fit(first, count, overrides, message, expect_error):
-    with expect_error(ValueError, message):
-        get_adapter("mistral_large_4").check_binding(_params(first, count, **overrides), BLACKHOLE_DRAM)
+def test_binding_refuses_more_than_was_measured(first, count, overrides, expect_error):
+    with expect_error(ValueError, "this model is measured up to 1064960 KV tokens a stage at chunks up to 2560 tokens"):
+        get_adapter("mistral_large_4").check_binding(_params(first, count, **overrides))
