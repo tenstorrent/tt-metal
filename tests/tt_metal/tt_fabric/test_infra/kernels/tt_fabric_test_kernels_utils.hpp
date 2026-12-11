@@ -1442,6 +1442,40 @@ struct SenderKernelTrafficConfig {
         setup_credit_update_noc_state(*conn, get_fabric_worker_noc());
 
         // Phase 2: Steady state — credit-only sends with stateful NOC
+        if constexpr (BENCHMARK_MODE) {
+            if (conn->is_packed_channel) {
+                const uint32_t total_packet_bytes = payload_size_bytes + sizeof(PACKET_HEADER_TYPE);
+                const uint32_t q = (total_packet_bytes + 127u) >> 7;
+                const uint32_t n_q = conn->buffer_size_bytes;
+                uint32_t wr_q = conn->packed_wr_q;
+                uint32_t wr_cnt = conn->buffer_slot_write_counter.counter;
+                auto* const rd_ptr = conn->edm_buffer_local_free_slots_read_ptr;
+                invalidate_l1_cache();
+                uint32_t cached_rd = *rd_ptr;
+                const uint8_t noc = get_fabric_worker_noc();
+                const uint8_t sync_cmd_buf = conn->sync_noc_cmd_buf;
+
+                const uint32_t max_used = n_q - q;
+                for (uint32_t pkt = warmup_end; pkt < num_packets; pkt++) {
+                    while ((wr_cnt - cached_rd) > max_used) {
+                        invalidate_l1_cache();
+                        cached_rd = *rd_ptr;
+                    }
+                    wr_cnt += q;
+                    wr_q += q;
+                    if (wr_q >= n_q) {
+                        wr_q -= n_q;
+                    }
+                    noc_inline_dw_write_with_state<false, true, false, false, false, InlineWriteDst::REG>(
+                        0, 0, sync_cmd_buf, noc);
+                }
+                conn->packed_wr_q = static_cast<uint16_t>(wr_q);
+                conn->buffer_slot_write_counter.counter = wr_cnt;
+                conn->edm_buffer_addr = conn->edm_buffer_base_addr + (wr_q << 7);
+                num_packets_processed += (num_packets - warmup_end);
+                return;
+            }
+        }
         for (uint32_t pkt = warmup_end; pkt < num_packets; pkt++) {
             this->template send_one_packet<BENCHMARK_MODE, true>();
         }
@@ -1464,13 +1498,22 @@ struct SenderKernelTrafficConfig {
 
         // STEP 2: Wait for space
         if constexpr (BENCHMARK_MODE) {
-            connection_manager_->template wait_for_empty_write_slot<BENCHMARK_MODE>(connection_ptr_, connection_idx_);
-            // STEP 3: Send packet
             auto* conn = static_cast<EdmSenderT*>(connection_ptr_);
-            if (num_packets_processed < conn->num_buffers_per_channel) {
-                conn->send_payload_flush_non_blocking_from_address((uint32_t)packet_header, sizeof(PACKET_HEADER_TYPE));
+            const uint32_t total_packet_bytes = payload_size_bytes + sizeof(PACKET_HEADER_TYPE);
+            conn->wait_for_space(payload_size_bytes);
+            // STEP 3: Send packet
+            if constexpr (STATEFUL_NOC) {
+                fabric_detail::update_credits_and_slots<true>(conn, total_packet_bytes);
             } else {
-                fabric_detail::update_credits_and_slots<STATEFUL_NOC>(conn);
+                const uint32_t warmup_limit = conn->is_packed_channel
+                                                  ? static_cast<uint32_t>(conn->buffer_size_bytes)
+                                                  : static_cast<uint32_t>(conn->num_buffers_per_channel);
+                if (num_packets_processed < warmup_limit) {
+                    conn->send_payload_flush_non_blocking_from_address(
+                        (uint32_t)packet_header, sizeof(PACKET_HEADER_TYPE));
+                } else {
+                    fabric_detail::update_credits_and_slots<false>(conn, total_packet_bytes);
+                }
             }
         } else {
             const bool has_payload = payload_size_bytes > 0 && payload_buffer_;
@@ -1611,7 +1654,7 @@ struct SenderKernelTrafficConfig {
     FORCE_INLINE static uint32_t connection_free_slots(const SenderHotState& h) {
         return h.is_mux ? static_cast<typename FabricConnectionArray<EdmSenderT>::MuxConnectionType*>(h.conn)
                               ->get_num_free_write_slots()
-                        : static_cast<EdmSenderT*>(h.conn)->get_num_free_write_slots();
+                        : static_cast<EdmSenderT*>(h.conn)->get_num_free_packets(h.payload_size);
     }
 
     // send_one_packet() on local-memory state. slot_budget is the sender's cached count of free slots on this config's

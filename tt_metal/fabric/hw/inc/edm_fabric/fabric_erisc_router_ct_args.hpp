@@ -284,6 +284,12 @@ constexpr bool ENABLE_FIRST_LEVEL_ACK_VC2 = NAMED_CT_ARG("ENABLE_FIRST_LEVEL_ACK
 
 // Per-VC features, indexed by VC, as the host sets them (one arg or define per VC: MAX_NUM_VCS entries each).
 static_assert(MAX_NUM_VCS == 3, "the per-VC features below list one host arg per VC");
+// Per-VC channel buffer allocation mode: false = FIXED_SLOT, true = PACKED (quantum-packed circular ring).
+constexpr std::array<bool, MAX_NUM_VCS> vc_packed_channel_enabled = {
+    NAMED_CT_ARG_OR("VC0_PACKED_CHANNEL", 0) != 0,
+    NAMED_CT_ARG_OR("VC1_PACKED_CHANNEL", 0) != 0,
+    NAMED_CT_ARG_OR("VC2_PACKED_CHANNEL", 0) != 0,
+};
 // Whether this router is configured for the VC: VC0 always; VC1 and VC2 where the host's mode gives it the VC
 // (FABRIC_2D_VC1_SERVICED / FABRIC_2D_VC2_SERVICED). Configuration only: channel trimming is per channel ("serviced").
 // runs_vc (router_common.hpp) combines both and is this array's only reader.

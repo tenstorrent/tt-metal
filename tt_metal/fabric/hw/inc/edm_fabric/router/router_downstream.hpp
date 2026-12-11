@@ -105,8 +105,12 @@ struct DownstreamTraits {
     static constexpr size_t count = DOWNSTREAM_EDM_COUNT_BY_VC[VC];
     // the host records a bank's ring size where it lists the bank (a scatter bank: as VC0's)
     static constexpr uint32_t num_slots = DOWNSTREAM_SENDER_NUM_BUFFERS_ARRAY[CREDIT_VC];
-    // The last slot's offset from the ring's base (the ring wraps after it).
-    static constexpr uint32_t last_slot_offset = (num_slots - 1) * channel_buffer_size;
+    static constexpr bool is_packed = ChannelBufferTraits<VC>::is_packed;
+    // The last slot's offset from the ring's base (the ring wraps after it) for FIXED_SLOT;
+    // logical span in bytes (N_q << 7) for PACKED.
+    static constexpr uint32_t last_slot_offset =
+        is_packed ? (num_slots << 7) : ChannelBufferTraits<VC, false>::last_slot_offset(num_slots);
+    static constexpr uint32_t logical_span_bytes = num_slots << 7;
     static constexpr uint8_t data_cmd_buf = CommandBuffers::forward_data[VC];
     static constexpr uint8_t sync_cmd_buf = CommandBuffers::forward_credits[VC];
     static constexpr uint8_t noc = tt::tt_fabric::edm_to_downstream_noc;
@@ -181,8 +185,11 @@ struct DownstreamLink {
 };
 
 // The slot after `slot` in a channel whose slots start at `first_slot_addr` and end at `last_slot_offset` from it.
+template <size_t VC>
 FORCE_INLINE uint32_t slot_after(uint32_t slot, uint32_t first_slot_addr, uint32_t last_slot_offset) {
-    return slot == first_slot_addr + last_slot_offset ? first_slot_addr : slot + channel_buffer_size;
+    return slot == first_slot_addr + last_slot_offset
+               ? first_slot_addr
+               : slot + ChannelBufferTraits<VC, false>::stride_bytes;
 }
 
 // A downstream sender channel's progress: changes with every forward.
@@ -416,7 +423,7 @@ struct Relay {
         using Traits = DownstreamTraits<vc>;
         const uint32_t dst = progress.next_slot_addr;
         forward_stateless<Traits::noc, Traits::data_cmd_buf>(link, dst, src_addr, size_bytes, trid);
-        progress.next_slot_addr = slot_after(dst, link.first_slot_addr, last_slot_offset);
+        progress.next_slot_addr = slot_after<vc>(dst, link.first_slot_addr, last_slot_offset);
         progress.free_slots--;
         increment_local_update_ptr_val<local_credit_stream>(-1);
     }
@@ -433,11 +440,11 @@ struct Downstreams {
     std::array<DownstreamSenderChannelProgress, Traits::count> progress;  // by entry
     std::array<DownstreamLink, Traits::count> links;                      // by entry, set at init
 
-    // Every downstream in `forward_to` (live names, one bit each) has a free slot. The known counts are tested first;
-    // only when one the packet needs is used up are the live local credit registers re-read, as one group (measured
-    // without it: a VC1 router's 2-hop row about 4 cycles per packet slower, single-ERISC forwarding up to 2.6 faster).
-    FORCE_INLINE bool admit(uint32_t forward_to) {
-        if (!any_without_free_slot<live>(forward_to)) {
+    // Every downstream in `forward_to` (live names, one bit each) has at least `units` free units (1 slot for
+    // FIXED_SLOT, q quanta for PACKED). The known counts are tested first; only when one the packet needs is used up
+    // are the live local credit registers re-read, as one group.
+    FORCE_INLINE bool admit(uint32_t forward_to, uint32_t units = 1u) {
+        if (!any_without_free_units<live>(forward_to, units)) {
             return true;
         }
         uint32_t raw[Traits::count];  // by entry
@@ -445,38 +452,52 @@ struct Downstreams {
         read_local_credits<live>(raw);
         end_read_group();
         set_free_slots<live>(raw);
-        return !any_without_free_slot<live>(forward_to);
+        return !any_without_free_units<live>(forward_to, units);
     }
 
     // One full-packet copy into downstream NAME, tagged with `trid`, then its credits.
     template <size_t NAME>
-    FORCE_INLINE void forward(uint32_t src_addr, uint32_t size_bytes, uint8_t trid) {
+    FORCE_INLINE void forward(uint32_t src_addr, uint32_t size_bytes, uint8_t trid, uint32_t units = 1u) {
         constexpr size_t entry = downstream_entry(NAME);
         DownstreamSenderChannelProgress& downstream = progress[entry];
         const uint32_t dst = downstream.next_slot_addr;
         ForwardCommands<VC>::template forward<entry>(links[entry], dst, src_addr, size_bytes, trid);
-        downstream.next_slot_addr = slot_after(dst, links[entry].first_slot_addr, Traits::last_slot_offset);
-        downstream.free_slots--;
-        increment_local_update_ptr_val<Traits::template local_credit_stream<entry>>(-1);
+        if constexpr (Traits::is_packed) {
+            downstream.next_slot_addr = ChannelBufferTraits<VC, true>::advance_addr(
+                dst, links[entry].first_slot_addr + Traits::logical_span_bytes, Traits::logical_span_bytes, units);
+            downstream.free_slots -= units;
+            increment_local_update_ptr_val_masked<Traits::template local_credit_stream<entry>>(
+                -static_cast<int32_t>(units));
+        } else {
+            downstream.next_slot_addr = slot_after<VC>(dst, links[entry].first_slot_addr, Traits::last_slot_offset);
+            downstream.free_slots--;
+            increment_local_update_ptr_val<Traits::template local_credit_stream<entry>>(-1);
+        }
     }
 
     // Forwards to every downstream in `forward_to` (live names), lowest name first.
-    FORCE_INLINE void forward_all(uint32_t forward_to, uint32_t src_addr, uint32_t size_bytes, uint8_t trid) {
-        forward_each<live>(forward_to, src_addr, size_bytes, trid);
+    FORCE_INLINE void forward_all(
+        uint32_t forward_to, uint32_t src_addr, uint32_t size_bytes, uint8_t trid, uint32_t units = 1u) {
+        forward_each<live>(forward_to, src_addr, size_bytes, trid, units);
     }
 
 private:
     // Per-packet helpers recurse over a mask of names rather than take per-bit closures: a lambda capturing the loop's
     // state can keep that state in memory.
 
-    // Whether a downstream in NAMES that `forward_to` needs has no known free slot. Bitwise & and | on the tests: no
-    // branch per downstream.
+    // Whether a downstream in NAMES that `forward_to` needs lacks `units` known free units. Bitwise & and | on the
+    // tests: no branch per downstream. For FIXED_SLOT (`units == 1`), `free_slots < 1u` compiles to `seqz`.
     template <uint32_t NAMES>
-    FORCE_INLINE bool any_without_free_slot(uint32_t forward_to) const {
+    FORCE_INLINE bool any_without_free_units(uint32_t forward_to, uint32_t units) const {
         if constexpr (NAMES != 0) {
             constexpr size_t name = lowest_bit(NAMES);
-            return ((((forward_to >> name) & 1u) != 0) & (progress[downstream_entry(name)].free_slots == 0)) |
-                   any_without_free_slot<without_lowest_bit(NAMES)>(forward_to);
+            if constexpr (Traits::is_packed) {
+                return ((((forward_to >> name) & 1u) != 0) & (progress[downstream_entry(name)].free_slots < units)) |
+                       any_without_free_units<without_lowest_bit(NAMES)>(forward_to, units);
+            } else {
+                return ((((forward_to >> name) & 1u) != 0) & (progress[downstream_entry(name)].free_slots == 0)) |
+                       any_without_free_units<without_lowest_bit(NAMES)>(forward_to, units);
+            }
         } else {
             return false;
         }
@@ -502,13 +523,14 @@ private:
     }
 
     template <uint32_t NAMES>
-    FORCE_INLINE void forward_each(uint32_t forward_to, uint32_t src_addr, uint32_t size_bytes, uint8_t trid) {
+    FORCE_INLINE void forward_each(
+        uint32_t forward_to, uint32_t src_addr, uint32_t size_bytes, uint8_t trid, uint32_t units) {
         if constexpr (NAMES != 0) {
             constexpr size_t name = lowest_bit(NAMES);
             if (((forward_to >> name) & 1u) != 0) {
-                forward<name>(src_addr, size_bytes, trid);
+                forward<name>(src_addr, size_bytes, trid, units);
             }
-            forward_each<without_lowest_bit(NAMES)>(forward_to, src_addr, size_bytes, trid);
+            forward_each<without_lowest_bit(NAMES)>(forward_to, src_addr, size_bytes, trid, units);
         }
     }
 };
@@ -551,7 +573,7 @@ __attribute__((noinline)) void scatter_forward_all(
         while (!noc_cmd_buf_ready(Traits::noc, Traits::data_cmd_buf)) {
         }
         forward_stateless<Traits::noc, Traits::data_cmd_buf>(link, dst, src_addr, size_bytes, trid);
-        progress.next_slot_addr = slot_after(dst, link.first_slot_addr, Traits::last_slot_offset);
+        progress.next_slot_addr = slot_after<Traits::vc>(dst, link.first_slot_addr, Traits::last_slot_offset);
         progress.free_slots--;
         increment_local_update_ptr_val(static_cast<uint8_t>(local_downstream_credit_streams[0][entry]), -1);
     }

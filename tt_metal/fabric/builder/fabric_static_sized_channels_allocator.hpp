@@ -140,6 +140,19 @@ public:
     // Override virtual print method from base class
     void print(std::ostream& os) const override;
 
+    bool is_vc_packed(size_t vc_id) const {
+        return vc_id < builder_config::MAX_NUM_VCS &&
+               options_.channel_buffer_mode_by_vc[vc_id] == ChannelBufferMode::PACKED;
+    }
+
+    size_t channel_size_bytes_for(size_t vc_id, size_t count) const {
+        if (count == 0) {
+            return 0;
+        }
+        return is_vc_packed(vc_id) ? packed_channel_physical_bytes(count, channel_buffer_size_bytes)
+                                   : count * channel_buffer_size_bytes;
+    }
+
 private:
     void assign_base_addresses();
     /*

@@ -54,12 +54,17 @@ inline uint32_t split_count = 0;
 template <size_t CH>
 struct SenderChannel {
     static constexpr size_t vc = vc_of_sender_channel(CH);  // the host's layout (ct args)
+    static constexpr bool is_packed = ChannelBufferTraits<vc>::is_packed;
     // A worker channel takes a worker on this chip (the host's role, SENDER_CH_<i>_IS_WORKER_CHANNEL); the others are
     // forwarding channels, which the routers on this chip facing other directions write into.
     static constexpr bool worker = is_sender_channel_worker[CH];
     static constexpr uint32_t num_slots = SENDER_NUM_BUFFERS_ARRAY[CH];
     static constexpr uint32_t first_slot_addr = channel_allocs::Entry<SENDER_TO_ENTRY_IDX[CH]>::base_address;
-    static constexpr uint32_t last_slot_addr = first_slot_addr + (num_slots - 1) * channel_buffer_size;
+    static constexpr uint32_t last_slot_addr =
+        is_packed ? (first_slot_addr + (num_slots << 7))
+                  : ChannelBufferTraits<vc, false>::last_slot_addr(first_slot_addr, num_slots);
+    static constexpr uint32_t logical_span_bytes = num_slots << 7;
+    static constexpr uint32_t logical_end_addr = first_slot_addr + logical_span_bytes;
     // Its free-slots register: the host's table is by fabric position, the same on every router.
     static constexpr uint32_t free_slots_stream = sender_free_slots_streams[fabric_position_for_compact_sender(CH)];
     // Counters the remote receiver writes over the link.
@@ -80,10 +85,15 @@ struct SenderChannel {
     static constexpr uint8_t producer_noc = tt::tt_fabric::worker_handshake_noc;
 
     // Whether its free-slots register (raw) says it holds a packet: the producer takes a slot per packet it writes, the
-    // router gives one back per packet it sends, so anything but the slot count means a packet. ("Below the slot count"
-    // would not do: an over-fill must read as holding packets, as the generic loop reads it, or it is never served.)
+    // router gives one back per packet it sends, so anything but the initial value means a packet. ("Below the slot
+    // count" would not do: an over-fill must read as holding packets, as the generic loop reads it, or it is never
+    // served.)
     static FORCE_INLINE bool holds_packet(uint32_t free_slots_register) {
-        return (free_slots_register & stream_count_mask) != num_slots;
+        if constexpr (is_packed) {
+            return (free_slots_register & stream_count_mask) != ChannelBufferTraits<vc>::doorbell_init;
+        } else {
+            return (free_slots_register & stream_count_mask) != num_slots;
+        }
     }
 
     static_assert(num_slots > 0 && num_slots <= stream_count_mask);
@@ -164,11 +174,16 @@ struct SenderChannels {
 // The remote router's receiver channel of VC: its slots and its packets-received register.
 template <size_t VC>
 struct RemoteReceiverChannel {
+    static constexpr bool is_packed = ChannelBufferTraits<VC>::is_packed;
     static constexpr size_t rx = receiver_channel_by_vc[is_inter_domain_router ? 2 : VC];
     static constexpr uint32_t num_slots = REMOTE_RECEIVER_NUM_BUFFERS_ARRAY[rx];
     static constexpr uint32_t first_slot_addr =
         eth_remote_channel_allocs::Entry<REMOTE_RECEIVER_TO_ENTRY_IDX[rx]>::base_address;
-    static constexpr uint32_t last_slot_addr = first_slot_addr + (num_slots - 1) * channel_buffer_size;
+    static constexpr uint32_t last_slot_addr =
+        is_packed ? (first_slot_addr + (num_slots << 7))
+                  : ChannelBufferTraits<VC, false>::last_slot_addr(first_slot_addr, num_slots);
+    static constexpr uint32_t logical_span_bytes = num_slots << 7;
+    static constexpr uint32_t logical_end_addr = first_slot_addr + logical_span_bytes;
     static constexpr uint32_t packets_received_stream = to_receiver_packets_sent_streams[rx];
 };
 
@@ -195,14 +210,22 @@ public:
     // 1 << ADDR_SHIFT, so it shifts out).
     FORCE_INLINE uint32_t next_slot_addr() const { return word >> ADDR_SHIFT; }
 
-    // After a send into the next slot: the next slot advances (after the last, back to the first) and one free slot is
-    // taken, in one add. The next slot is the last one exactly when the word is at least the last slot's high half.
-    FORCE_INLINE void take_slot() {
-        ASSERT(has_room(1));
-        word += word >= last_slot_word ? wrap_add : advance_add;
+    // After a send into the next slot: the next slot advances (wrapping modulo the ring span) and `units` free units
+    // (1 slot for FIXED_SLOT, q quanta for PACKED) are taken.
+    FORCE_INLINE void take_slot(uint32_t units = 1u) {
+        if constexpr (ChannelBufferTraits<VC>::is_packed) {
+            ASSERT(has_room(units));
+            word += (units << (ADDR_SHIFT + ChannelBufferTraits<VC, true>::log2_quantum)) - units;
+            if (__builtin_expect(word >= logical_end_word, 0)) {
+                word -= logical_span_word;
+            }
+        } else {
+            ASSERT(has_room(1));
+            word += word >= last_slot_word ? wrap_add : advance_add;
+        }
     }
 
-    // Slots the remote receiver completed: free again.
+    // Units (slots or quanta) the remote receiver completed: free again.
     FORCE_INLINE void add_free_slots(uint32_t n) {
         ASSERT(free_slots() + n <= RemoteReceiverChannel<VC>::num_slots);
         word += n;
@@ -211,7 +234,7 @@ public:
     FORCE_INLINE bool operator!=(const RemoteReceiverChannelProgress& other) const { return word != other.word; }
 
 private:
-    // The word: the free-slot count in the low FREE_SLOTS_BITS, the next slot's address in 16 B units above it.
+    // The word: the free-unit count in the low FREE_SLOTS_BITS, the next address in 16 B units above it.
     static constexpr uint32_t FREE_SLOTS_BITS = 16;
     static constexpr uint32_t SLOT_ADDR_UNIT_BITS = 4;
     static constexpr uint32_t ADDR_SHIFT = FREE_SLOTS_BITS - SLOT_ADDR_UNIT_BITS;
@@ -219,16 +242,24 @@ private:
         return (slot_addr >> SLOT_ADDR_UNIT_BITS) << FREE_SLOTS_BITS | free_slots;
     }
     static constexpr uint32_t last_slot_word = encode(0, RemoteReceiverChannel<VC>::last_slot_addr);
-    static constexpr uint32_t advance_add = encode(0, channel_buffer_size) - 1;
+    static constexpr uint32_t advance_add = encode(0, ChannelBufferTraits<VC>::stride_bytes) - 1;
     static constexpr uint32_t wrap_add =
         encode(0, RemoteReceiverChannel<VC>::first_slot_addr) - last_slot_word - 1;  // mod 2^32
+    static constexpr uint32_t logical_end_word = encode(0, RemoteReceiverChannel<VC>::logical_end_addr);
+    static constexpr uint32_t logical_span_word = encode(0, RemoteReceiverChannel<VC>::logical_span_bytes);
     static constexpr uint32_t SLOT_ADDR_UNIT_MASK = (1u << SLOT_ADDR_UNIT_BITS) - 1;
     static_assert(
         (RemoteReceiverChannel<VC>::first_slot_addr & SLOT_ADDR_UNIT_MASK) == 0 &&
-        (channel_buffer_size & SLOT_ADDR_UNIT_MASK) == 0);
+        (ChannelBufferTraits<VC>::stride_bytes & SLOT_ADDR_UNIT_MASK) == 0);
     static_assert(
         (RemoteReceiverChannel<VC>::last_slot_addr >> SLOT_ADDR_UNIT_BITS) < (1u << (32 - FREE_SLOTS_BITS)),
         "a slot address fits in the high half");
+    static_assert(
+        !ChannelBufferTraits<VC>::is_packed ||
+            ((RemoteReceiverChannel<VC>::logical_end_addr +
+              ChannelBufferTraits<VC, true>::q_max * ChannelBufferTraits<VC, true>::quantum_bytes) >>
+             SLOT_ADDR_UNIT_BITS) < (1u << (32 - FREE_SLOTS_BITS)),
+        "packed overhang address fits in the high half without wrapping uint32_t");
     static_assert(
         RemoteReceiverChannel<VC>::num_slots < (1u << ADDR_SHIFT), "the free-slot count stays below 1 << ADDR_SHIFT");
 
@@ -295,10 +326,22 @@ struct SenderVcState {
 // Every sender channel position's library interface: its producer's connection (connection info, connection semaphore,
 // the producer's credit address, cached when it connects). At a fixed location, not in run()'s frame: the out-of-line
 // connection path reaches them by channel. Storage and an explicit start: the kernel runs no global constructors.
+constexpr std::array<size_t, NUM_SENDER_CHANNELS> SENDER_INTERFACE_NUM_BUFFERS = [] {
+    std::array<size_t, NUM_SENDER_CHANNELS> out = SENDER_NUM_BUFFERS_ARRAY;
+    if constexpr (vc_packed_channel_enabled[0]) {
+        for (size_t ch = 0; ch < NUM_SENDER_CHANNELS; ++ch) {
+            if (vc_of_sender_channel(ch) == 0) {
+                out[ch] = 1;
+            }
+        }
+    }
+    return out;
+}();
+
 struct SenderChannelInterfaces {
     using All =
         decltype(tt::tt_fabric::
-                     EdmChannelWorkerInterfaces<tt::tt_fabric::worker_handshake_noc, SENDER_NUM_BUFFERS_ARRAY>::make(
+                     EdmChannelWorkerInterfaces<tt::tt_fabric::worker_handshake_noc, SENDER_INTERFACE_NUM_BUFFERS>::make(
                          std::make_index_sequence<NUM_SENDER_CHANNELS>{}));
 
     // Channel `ch`'s read counter in its connection info: the credits returned so far, which a worker reads when it
@@ -325,12 +368,12 @@ struct SenderChannelInterfaces {
         info->edm_read_counter = 0;
         ASSERT(!worker || connection_semaphores[CH] == worker_connection_semaphore_addrs[CH]);
         new (&of<CH>()) tt::tt_fabric::
-            StaticSizedSenderChannelWorkerInterface<tt::tt_fabric::worker_handshake_noc, SENDER_NUM_BUFFERS_ARRAY[CH]>(
+            StaticSizedSenderChannelWorkerInterface<tt::tt_fabric::worker_handshake_noc, SENDER_INTERFACE_NUM_BUFFERS[CH]>(
                 info,
                 /*remote_producer_write_counter (unused)=*/0,
                 reinterpret_cast<volatile tt_l1_ptr uint32_t* const>(connection_semaphores[CH]),
                 CommandBuffers::worker_credits[CH],
-                worker ? 0 : SENDER_NUM_BUFFERS_ARRAY[CH],
+                worker ? 0 : static_cast<uint8_t>(SENDER_INTERFACE_NUM_BUFFERS[CH]),
                 worker ? read_counter_addr(CH) : notify_worker_of_read_counter_update_src_address);
     }
 
@@ -584,6 +627,13 @@ FORCE_INLINE bool send(
 
     const uint32_t payload_size = header->get_payload_size_excluding_header();
     const uint32_t status = read_txq_status(sender_txq_id);
+    const uint32_t size = payload_size + sizeof(PACKET_HEADER_TYPE);
+    const uint32_t units = ChannelBufferTraits<VC>::units_of(size);
+    if constexpr (SenderChannel<CH>::is_packed) {
+        if (__builtin_expect(!remote.has_room(units), 0)) {
+            return false;
+        }
+    }
     if constexpr (!skip_src_ch_id_update) {
         header->src_ch_id = static_cast<uint8_t>(CH);
     }
@@ -591,16 +641,21 @@ FORCE_INLINE bool send(
         send_yielded = true;
         return false;
     }
-    const uint32_t size = payload_size + sizeof(PACKET_HEADER_TYPE);
     if constexpr (ENABLE_CHANNEL_TRIMMING_RESOURCE_USAGE_CAPTURE) {
         channel_trimming_usage_recorder.set_sender_channel_used(CH);
         channel_trimming_usage_recorder.update_sender_channel_packet_size(CH, static_cast<uint16_t>(size));
     }
 
     internal_::eth_send_packet_bytes_unsafe(sender_txq_id, slot_addr, remote.next_slot_addr(), size);
-    remote.take_slot();
-    next_slot_addr = slot_addr == SenderChannel<CH>::last_slot_addr ? SenderChannel<CH>::first_slot_addr
-                                                                    : slot_addr + channel_buffer_size;
+    if constexpr (SenderChannel<CH>::is_packed) {
+        remote.take_slot(units);
+        next_slot_addr = ChannelBufferTraits<VC, true>::advance_addr(
+            slot_addr, SenderChannel<CH>::logical_end_addr, SenderChannel<CH>::logical_span_bytes, units);
+    } else {
+        remote.take_slot();
+        next_slot_addr = ChannelBufferTraits<VC, false>::advance_addr(
+            slot_addr, SenderChannel<CH>::first_slot_addr, SenderChannel<CH>::last_slot_addr);
+    }
 
     // The TX queue's status after the send and the channel's counters, as one read group (without it, a 2D 3-hop row
     // measured about 2 cycles per packet slower at 256 B).
@@ -622,7 +677,7 @@ FORCE_INLINE bool send(
     }
     // The remote router's packets-received register +1: after the data, on the same TX queue.
     remote_update_ptr_val<RemoteReceiverChannel<VC>::packets_received_stream, sender_txq_id>(1);
-    sent++;
+    sent += units;
     if constexpr (telemetry::counts_sent) {
         telemetry::note_sent(size);
     }
@@ -688,8 +743,8 @@ FORCE_INLINE bool split_packet(SenderChannelState<CH>& state) {
     const uint32_t slot = state.progress.next_slot_addr;
     const Split split = split_relay(slot);
     if (split == Split::RELAYED) {
-        state.progress.next_slot_addr =
-            slot == SenderChannel<CH>::last_slot_addr ? SenderChannel<CH>::first_slot_addr : slot + channel_buffer_size;
+        state.progress.next_slot_addr = ChannelBufferTraits<SenderChannel<CH>::vc>::advance_addr(
+            slot, SenderChannel<CH>::first_slot_addr, SenderChannel<CH>::last_slot_addr);
         increment_local_update_ptr_val<SenderChannel<CH>::free_slots_stream>(1);
         state.split = state.split + 1;
         credit_slots<CH>(
@@ -713,7 +768,9 @@ FORCE_INLINE void visit_worker(
             has_packet = false;
         }
     }
-    if (has_packet && remote.has_room(SenderChannel<CH>::remote_free_slots_to_send)) {
+    const bool can_send =
+        SenderChannel<CH>::is_packed ? has_packet : (has_packet && remote.has_room(SenderChannel<CH>::remote_free_slots_to_send));
+    if (can_send) {
         sent = send<CH>(
             progress.next_slot_addr, remote, progress.sent, progress.completed, completions, sent_acks, send_yielded);
     }
@@ -775,7 +832,9 @@ FORCE_INLINE void visit_channel_with_work(
     uint32_t completions = 0;
     uint32_t sent_acks = 0;  // the ack count the send read (first-level-ack VCs)
     bool did_send = false;
-    if (has_packet && remote.has_room(SenderChannel<CH>::remote_free_slots_to_send)) {
+    const bool can_send =
+        SenderChannel<CH>::is_packed ? has_packet : (has_packet && remote.has_room(SenderChannel<CH>::remote_free_slots_to_send));
+    if (can_send) {
         uint32_t next_slot_addr = state.progress.next_slot_addr;
         did_send = send<CH>(next_slot_addr, remote, sent, completed, completions, sent_acks, send_yielded);
         if (did_send) {
@@ -1222,7 +1281,12 @@ __attribute__((noinline)) void init_channel_streams() {
     for_each_index<own_channels>([](auto ch) {
         constexpr size_t CH = decltype(ch)::value;
         constexpr size_t position = fabric_position_for_compact_sender(CH);
-        init_ptr_val<sender_free_slots_streams[position]>(SENDER_NUM_BUFFERS_ARRAY[CH]);
+        constexpr size_t vc = vc_of_sender_channel(CH);
+        if constexpr (ChannelBufferTraits<vc>::is_packed) {
+            init_ptr_val<sender_free_slots_streams[position]>(ChannelBufferTraits<vc>::doorbell_init);
+        } else {
+            init_ptr_val<sender_free_slots_streams[position]>(SENDER_NUM_BUFFERS_ARRAY[CH]);
+        }
         init_stream_if_used<to_sender_packets_acked_streams[position]>(0);
         init_stream_if_used<to_sender_packets_completed_streams[position]>(0);
     });
@@ -1252,11 +1316,39 @@ FORCE_INLINE void reset_connections(
     });
 }
 
+template <bool PACKED, typename Allocs = channel_allocs>
+FORCE_INLINE void init_sender_channel_buffers() {
+    if constexpr (PACKED) {
+        for_each_index<NUM_SENDER_CHANNELS>([](auto ch) {
+            constexpr size_t CH = decltype(ch)::value;
+            constexpr size_t vc = vc_of_sender_channel(CH);
+            constexpr uint32_t base = Allocs::template Entry<SENDER_TO_ENTRY_IDX[CH]>::base_address;
+            if constexpr (ChannelBufferTraits<vc>::is_packed) {
+                for (size_t j = 0; j < sizeof(PACKET_HEADER_TYPE) / sizeof(uint32_t); ++j) {
+                    reinterpret_cast<volatile uint32_t*>(base)[j] = 0;
+                }
+            } else {
+                constexpr uint32_t slots = SENDER_NUM_BUFFERS_ARRAY[CH];
+                uint32_t addr = base;
+                for (uint32_t i = 0; i < slots; ++i) {
+#pragma GCC unroll 1
+                    for (size_t j = 0; j < sizeof(PACKET_HEADER_TYPE) / sizeof(uint32_t); ++j) {
+                        reinterpret_cast<volatile uint32_t*>(addr)[j] = 0;
+                    }
+                    addr += channel_buffer_size;
+                }
+            }
+        });
+    } else {
+        auto sender_channels =
+            SenderChannelBuffersFromAllocs<PACKET_HEADER_TYPE, Allocs, SENDER_TO_ENTRY_IDX>::make();
+        sender_channels.template init<Allocs>(channel_buffer_size, sizeof(PACKET_HEADER_TYPE));
+    }
+}
+
 // At init, before the Ethernet handshake: the channels' slot buffers, then their interfaces.
 FORCE_INLINE void set_up_channels(const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores) {
-    auto sender_channels =
-        SenderChannelBuffersFromAllocs<PACKET_HEADER_TYPE, channel_allocs, SENDER_TO_ENTRY_IDX>::make();
-    sender_channels.init<channel_allocs>(channel_buffer_size, sizeof(PACKET_HEADER_TYPE));
+    init_sender_channel_buffers<vc_packed_channel_enabled[0]>();
     SenderChannelInterfaces::start(connection_semaphores);
 }
 

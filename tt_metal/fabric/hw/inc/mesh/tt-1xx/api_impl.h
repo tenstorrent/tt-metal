@@ -23,6 +23,15 @@ namespace tt::tt_fabric::mesh::experimental {
 
 // FABRIC_MAX_PACKET_SIZE is available via macro from addrgen_api.h
 
+template <typename FabricSenderType>
+FORCE_INLINE void wait_for_fabric_space(tt_l1_ptr FabricSenderType* client_interface, uint32_t payload_size_bytes) {
+    if constexpr (requires { client_interface->wait_for_space(payload_size_bytes); }) {
+        client_interface->wait_for_space(payload_size_bytes);
+    } else {
+        client_interface->wait_for_empty_write_slot();
+    }
+}
+
 template <typename FabricSenderType, bool SetRoute>
 FORCE_INLINE void fabric_unicast_noc_unicast_write(
     tt_l1_ptr FabricSenderType* client_interface,
@@ -38,7 +47,7 @@ FORCE_INLINE void fabric_unicast_noc_unicast_write(
         fabric_set_unicast_route(packet_header, dst_dev_id, dst_mesh_id);
     }
     packet_header->to_noc_unicast_write(noc_unicast_command_header, size);
-    client_interface->wait_for_empty_write_slot();
+    wait_for_fabric_space(client_interface, size);
     client_interface->send_payload_without_header_non_blocking_from_address(src_addr, size);
     client_interface->send_payload_flush_non_blocking_from_address(
         reinterpret_cast<uintptr_t>(packet_header), sizeof(PACKET_HEADER_TYPE));
@@ -67,7 +76,7 @@ FORCE_INLINE void fabric_unicast_noc_unicast_write_with_state(
     uint16_t packet_size_bytes) {
     [[maybe_unused]] CheckFabricSenderType<FabricSenderType> check;
     populate_unicast_write_fields<UpdateMask>(packet_header, packet_size_bytes, noc_unicast_command_header);
-    client_interface->wait_for_empty_write_slot();
+    wait_for_fabric_space(client_interface, packet_header->payload_size_bytes);
     client_interface->send_payload_without_header_non_blocking_from_address(
         src_addr, packet_header->payload_size_bytes);
     client_interface->send_payload_flush_non_blocking_from_address(
@@ -124,7 +133,7 @@ FORCE_INLINE void fabric_unicast_noc_unicast_atomic_inc(
 
     fabric_set_unicast_route(packet_header, dst_dev_id, dst_mesh_id);
     packet_header->to_noc_unicast_atomic_inc(noc_unicast_atomic_inc_command_header);
-    client_interface->wait_for_empty_write_slot();
+    wait_for_fabric_space(client_interface, 0);
     client_interface->send_payload_flush_non_blocking_from_address(
         reinterpret_cast<uintptr_t>(packet_header), sizeof(PACKET_HEADER_TYPE));
 }
@@ -147,7 +156,7 @@ FORCE_INLINE void fabric_unicast_noc_unicast_atomic_inc_with_state(
     CommandHeaderT noc_unicast_atomic_inc_command_header) {
     [[maybe_unused]] CheckFabricSenderType<FabricSenderType> check;
     populate_unicast_atomic_inc_fields<UpdateMask>(packet_header, noc_unicast_atomic_inc_command_header);
-    client_interface->wait_for_empty_write_slot();
+    wait_for_fabric_space(client_interface, 0);
     client_interface->send_payload_flush_non_blocking_from_address(
         reinterpret_cast<uintptr_t>(packet_header), sizeof(PACKET_HEADER_TYPE));
 }
@@ -201,7 +210,7 @@ FORCE_INLINE void fabric_unicast_noc_scatter_write(
         fabric_set_unicast_route(packet_header, dst_dev_id, dst_mesh_id);
     }
     packet_header->to_noc_unicast_scatter_write(noc_unicast_scatter_command_header, size);
-    client_interface->wait_for_empty_write_slot();
+    wait_for_fabric_space(client_interface, size);
     client_interface->send_payload_without_header_non_blocking_from_address(src_addr, size);
     client_interface->send_payload_flush_non_blocking_from_address(
         reinterpret_cast<uintptr_t>(packet_header), sizeof(PACKET_HEADER_TYPE));
@@ -243,7 +252,7 @@ FORCE_INLINE void fabric_unicast_noc_fused_scatter_write_atomic_inc(
     }
     packet_header->to_noc_fused_unicast_scatter_write_atomic_inc(
         noc_unicast_scatter_atomic_inc_fused_command_header, size);
-    client_interface->wait_for_empty_write_slot();
+    wait_for_fabric_space(client_interface, size);
     client_interface->send_payload_without_header_non_blocking_from_address(src_addr, size);
     client_interface->send_payload_flush_non_blocking_from_address(
         reinterpret_cast<uintptr_t>(packet_header), sizeof(PACKET_HEADER_TYPE));
@@ -279,7 +288,7 @@ FORCE_INLINE void fabric_unicast_noc_fused_scatter_write_atomic_inc_with_state(
     [[maybe_unused]] CheckFabricSenderType<FabricSenderType> check;
     populate_unicast_fused_scatter_write_atomic_inc_fields<UpdateMask>(
         packet_header, packet_size_bytes, noc_unicast_scatter_atomic_inc_fused_command_header);
-    client_interface->wait_for_empty_write_slot();
+    wait_for_fabric_space(client_interface, packet_header->payload_size_bytes);
     client_interface->send_payload_without_header_non_blocking_from_address(
         src_addr, packet_header->payload_size_bytes);
     client_interface->send_payload_flush_non_blocking_from_address(
@@ -344,7 +353,7 @@ FORCE_INLINE void fabric_unicast_noc_scatter_write_with_state(
     [[maybe_unused]] CheckFabricSenderType<FabricSenderType> check;
     populate_unicast_scatter_write_fields<UpdateMask>(
         packet_header, packet_size_bytes, noc_unicast_scatter_command_header);
-    client_interface->wait_for_empty_write_slot();
+    wait_for_fabric_space(client_interface, packet_header->payload_size_bytes);
     client_interface->send_payload_without_header_non_blocking_from_address(
         src_addr, packet_header->payload_size_bytes);
     client_interface->send_payload_flush_non_blocking_from_address(
@@ -401,7 +410,7 @@ FORCE_INLINE void fabric_unicast_noc_unicast_inline_write(
 
     fabric_set_unicast_route(packet_header, dst_dev_id, dst_mesh_id);
     packet_header->to_noc_unicast_inline_write(noc_unicast_inline_write_command_header);
-    client_interface->wait_for_empty_write_slot();
+    wait_for_fabric_space(client_interface, 0);
     client_interface->send_payload_flush_non_blocking_from_address(
         reinterpret_cast<uintptr_t>(packet_header), sizeof(PACKET_HEADER_TYPE));
 }
@@ -424,7 +433,7 @@ FORCE_INLINE void fabric_unicast_noc_unicast_inline_write_with_state(
     CommandHeaderT noc_unicast_inline_write_command_header) {
     [[maybe_unused]] CheckFabricSenderType<FabricSenderType> check;
     populate_unicast_inline_fields<UpdateMask>(packet_header, noc_unicast_inline_write_command_header);
-    client_interface->wait_for_empty_write_slot();
+    wait_for_fabric_space(client_interface, 0);
     client_interface->send_payload_flush_non_blocking_from_address(
         reinterpret_cast<uintptr_t>(packet_header), sizeof(PACKET_HEADER_TYPE));
 }
@@ -478,7 +487,7 @@ FORCE_INLINE void fabric_unicast_noc_fused_unicast_with_atomic_inc(
         fabric_set_unicast_route(packet_header, dst_dev_id, dst_mesh_id);
     }
     packet_header->to_noc_fused_unicast_write_atomic_inc(noc_fused_unicast_atomic_inc_command_header, size);
-    client_interface->wait_for_empty_write_slot();
+    wait_for_fabric_space(client_interface, size);
     client_interface->send_payload_without_header_non_blocking_from_address(src_addr, size);
     client_interface->send_payload_flush_non_blocking_from_address(
         reinterpret_cast<uintptr_t>(packet_header), sizeof(PACKET_HEADER_TYPE));
@@ -514,7 +523,7 @@ FORCE_INLINE void fabric_unicast_noc_fused_unicast_with_atomic_inc_with_state(
     [[maybe_unused]] CheckFabricSenderType<FabricSenderType> check;
     populate_unicast_fused_atomic_inc_fields<UpdateMask>(
         packet_header, packet_size_bytes, noc_fused_unicast_atomic_inc_command_header);
-    client_interface->wait_for_empty_write_slot();
+    wait_for_fabric_space(client_interface, packet_header->payload_size_bytes);
     client_interface->send_payload_without_header_non_blocking_from_address(
         src_addr, packet_header->payload_size_bytes);
     client_interface->send_payload_flush_non_blocking_from_address(
@@ -576,7 +585,7 @@ FORCE_INLINE void fabric_multicast_noc_unicast_write(
         fabric_set_mcast_route(packet_header, dst_dev_id, dst_mesh_id, ranges.e, ranges.w, ranges.n, ranges.s);
     }
     packet_header->to_noc_unicast_write(noc_unicast_command_header, size);
-    client_interface->wait_for_empty_write_slot();
+    wait_for_fabric_space(client_interface, size);
     client_interface->send_payload_without_header_non_blocking_from_address(src_addr, size);
     client_interface->send_payload_flush_non_blocking_from_address(
         reinterpret_cast<uintptr_t>(packet_header), sizeof(PACKET_HEADER_TYPE));
@@ -681,7 +690,7 @@ FORCE_INLINE void submit_multicast_branch_fanout_impl(
             return;
         }
         pending_outputs &= static_cast<uint8_t>(~output_bit);
-        sender.wait_for_empty_write_slot();
+        sender.wait_for_space(SendPayload ? size : 0u);
         if constexpr (SendPayload) {
             sender.send_payload_without_header_non_blocking_from_address(src_addr, size);
         }
@@ -763,7 +772,7 @@ FORCE_INLINE void fabric_multicast_noc_unicast_write_with_state(
     uint16_t packet_size_bytes) {
     [[maybe_unused]] CheckFabricSenderType<FabricSenderType> check;
     populate_unicast_write_fields<UpdateMask>(packet_header, packet_size_bytes, noc_unicast_command_header);
-    client_interface->wait_for_empty_write_slot();
+    wait_for_fabric_space(client_interface, packet_header->payload_size_bytes);
     client_interface->send_payload_without_header_non_blocking_from_address(
         src_addr, packet_header->payload_size_bytes);
     client_interface->send_payload_flush_non_blocking_from_address(
@@ -823,7 +832,7 @@ FORCE_INLINE void fabric_multicast_noc_unicast_atomic_inc(
 
     fabric_set_mcast_route(packet_header, dst_dev_id, dst_mesh_id, ranges.e, ranges.w, ranges.n, ranges.s);
     packet_header->to_noc_unicast_atomic_inc(noc_unicast_atomic_inc_command_header);
-    client_interface->wait_for_empty_write_slot();
+    wait_for_fabric_space(client_interface, 0);
     client_interface->send_payload_flush_non_blocking_from_address(
         reinterpret_cast<uintptr_t>(packet_header), sizeof(PACKET_HEADER_TYPE));
 }
@@ -852,7 +861,7 @@ FORCE_INLINE void fabric_multicast_noc_unicast_atomic_inc_with_state(
     CommandHeaderT noc_unicast_atomic_inc_command_header) {
     [[maybe_unused]] CheckFabricSenderType<FabricSenderType> check;
     populate_unicast_atomic_inc_fields<UpdateMask>(packet_header, noc_unicast_atomic_inc_command_header);
-    client_interface->wait_for_empty_write_slot();
+    wait_for_fabric_space(client_interface, 0);
     client_interface->send_payload_flush_non_blocking_from_address(
         reinterpret_cast<uintptr_t>(packet_header), sizeof(PACKET_HEADER_TYPE));
 }
@@ -909,7 +918,7 @@ FORCE_INLINE void fabric_multicast_noc_scatter_write(
 
     fabric_set_mcast_route(packet_header, dst_dev_id, dst_mesh_id, ranges.e, ranges.w, ranges.n, ranges.s);
     packet_header->to_noc_unicast_scatter_write(noc_unicast_scatter_command_header, size);
-    client_interface->wait_for_empty_write_slot();
+    wait_for_fabric_space(client_interface, size);
     client_interface->send_payload_without_header_non_blocking_from_address(src_addr, size);
     client_interface->send_payload_flush_non_blocking_from_address(
         reinterpret_cast<uintptr_t>(packet_header), sizeof(PACKET_HEADER_TYPE));
@@ -946,7 +955,7 @@ FORCE_INLINE void fabric_multicast_noc_scatter_write_with_state(
     [[maybe_unused]] CheckFabricSenderType<FabricSenderType> check;
     populate_unicast_scatter_write_fields<UpdateMask>(
         packet_header, packet_size_bytes, noc_unicast_scatter_command_header);
-    client_interface->wait_for_empty_write_slot();
+    wait_for_fabric_space(client_interface, packet_header->payload_size_bytes);
     client_interface->send_payload_without_header_non_blocking_from_address(
         src_addr, packet_header->payload_size_bytes);
     client_interface->send_payload_flush_non_blocking_from_address(
@@ -1006,7 +1015,7 @@ FORCE_INLINE void fabric_multicast_noc_unicast_inline_write(
 
     fabric_set_mcast_route(packet_header, dst_dev_id, dst_mesh_id, ranges.e, ranges.w, ranges.n, ranges.s);
     packet_header->to_noc_unicast_inline_write(noc_unicast_inline_write_command_header);
-    client_interface->wait_for_empty_write_slot();
+    wait_for_fabric_space(client_interface, 0);
     client_interface->send_payload_flush_non_blocking_from_address(
         reinterpret_cast<uintptr_t>(packet_header), sizeof(PACKET_HEADER_TYPE));
 }
@@ -1035,7 +1044,7 @@ FORCE_INLINE void fabric_multicast_noc_unicast_inline_write_with_state(
     CommandHeaderT noc_unicast_inline_write_command_header) {
     [[maybe_unused]] CheckFabricSenderType<FabricSenderType> check;
     populate_unicast_inline_fields<UpdateMask>(packet_header, noc_unicast_inline_write_command_header);
-    client_interface->wait_for_empty_write_slot();
+    wait_for_fabric_space(client_interface, 0);
     client_interface->send_payload_flush_non_blocking_from_address(
         reinterpret_cast<uintptr_t>(packet_header), sizeof(PACKET_HEADER_TYPE));
 }
@@ -1094,7 +1103,7 @@ FORCE_INLINE void fabric_multicast_noc_fused_unicast_with_atomic_inc(
         fabric_set_mcast_route(packet_header, dst_dev_id, dst_mesh_id, ranges.e, ranges.w, ranges.n, ranges.s);
     }
     packet_header->to_noc_fused_unicast_write_atomic_inc(noc_fused_unicast_atomic_inc_command_header, size);
-    client_interface->wait_for_empty_write_slot();
+    wait_for_fabric_space(client_interface, size);
     client_interface->send_payload_without_header_non_blocking_from_address(src_addr, size);
     client_interface->send_payload_flush_non_blocking_from_address(
         reinterpret_cast<uintptr_t>(packet_header), sizeof(PACKET_HEADER_TYPE));
@@ -1138,7 +1147,7 @@ FORCE_INLINE void fabric_multicast_noc_fused_scatter_write_atomic_inc(
     }
     packet_header->to_noc_fused_unicast_scatter_write_atomic_inc(
         noc_unicast_scatter_atomic_inc_fused_command_header, size);
-    client_interface->wait_for_empty_write_slot();
+    wait_for_fabric_space(client_interface, size);
     client_interface->send_payload_without_header_non_blocking_from_address(src_addr, size);
     client_interface->send_payload_flush_non_blocking_from_address(
         reinterpret_cast<uintptr_t>(packet_header), sizeof(PACKET_HEADER_TYPE));
@@ -1175,7 +1184,7 @@ FORCE_INLINE void fabric_multicast_noc_fused_scatter_write_atomic_inc_with_state
     [[maybe_unused]] CheckFabricSenderType<FabricSenderType> check;
     populate_unicast_fused_scatter_write_atomic_inc_fields<UpdateMask>(
         packet_header, packet_size_bytes, noc_unicast_scatter_atomic_inc_fused_command_header);
-    client_interface->wait_for_empty_write_slot();
+    wait_for_fabric_space(client_interface, packet_header->payload_size_bytes);
     client_interface->send_payload_without_header_non_blocking_from_address(
         src_addr, packet_header->payload_size_bytes);
     client_interface->send_payload_flush_non_blocking_from_address(
@@ -1242,7 +1251,7 @@ FORCE_INLINE void fabric_multicast_noc_fused_unicast_with_atomic_inc_with_state(
     [[maybe_unused]] CheckFabricSenderType<FabricSenderType> check;
     populate_unicast_fused_atomic_inc_fields<UpdateMask>(
         packet_header, packet_size_bytes, noc_fused_unicast_atomic_inc_command_header);
-    client_interface->wait_for_empty_write_slot();
+    wait_for_fabric_space(client_interface, packet_header->payload_size_bytes);
     client_interface->send_payload_without_header_non_blocking_from_address(
         src_addr, packet_header->payload_size_bytes);
     client_interface->send_payload_flush_non_blocking_from_address(

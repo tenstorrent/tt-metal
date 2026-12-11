@@ -71,6 +71,60 @@ constexpr bool tensix_mux_mode = fabric_tensix_extension_mux_mode && !udm_mode;
 constexpr uint32_t stream_count_mask = 0x7FFu;
 static_assert(stream_count_mask <= ((1u << REMOTE_DEST_WORDS_FREE_WIDTH) - 1));
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Per-VC channel buffer mode traits (FIXED_SLOT vs PACKED)
+// ---------------------------------------------------------------------------------------------------------------------
+
+template <size_t VC, bool IS_PACKED = vc_packed_channel_enabled[VC]>
+struct ChannelBufferTraits;
+
+template <size_t VC>
+struct ChannelBufferTraits<VC, false> {
+    static constexpr bool is_packed = false;
+    static constexpr uint32_t stride_bytes = channel_buffer_size;
+
+    static constexpr uint32_t last_slot_offset(uint32_t num_slots) { return (num_slots - 1) * stride_bytes; }
+
+    static constexpr uint32_t last_slot_addr(uint32_t first_slot_addr, uint32_t num_slots) {
+        return first_slot_addr + last_slot_offset(num_slots);
+    }
+
+    static FORCE_INLINE uint32_t slot_addr(uint32_t first_slot_addr, uint32_t index) {
+        return first_slot_addr + index * stride_bytes;
+    }
+
+    static FORCE_INLINE uint32_t units_of(uint32_t) { return 1u; }
+
+    static FORCE_INLINE uint32_t advance_addr(uint32_t slot, uint32_t first_slot_addr, uint32_t last_addr) {
+        return slot == last_addr ? first_slot_addr : slot + stride_bytes;
+    }
+};
+
+template <size_t VC>
+struct ChannelBufferTraits<VC, true> {
+    static constexpr bool is_packed = true;
+    static constexpr uint32_t log2_quantum = 7;
+    static constexpr uint32_t quantum_bytes = 1u << log2_quantum;  // 128 B
+    static constexpr uint32_t stride_bytes = quantum_bytes;
+    static constexpr uint32_t q_max = (channel_buffer_size + quantum_bytes - 1) >> log2_quantum;
+    static constexpr uint32_t overhang_quanta = q_max - 1;
+    // Packet doorbell stream initial value (< 0x7FFu; cannot alias for any 1 <= pending <= 2047).
+    static constexpr uint32_t doorbell_init = 0x400u;
+
+    static constexpr uint32_t logical_span_bytes(uint32_t num_quanta) { return num_quanta << log2_quantum; }
+    static constexpr uint32_t logical_end_addr(uint32_t first_addr, uint32_t num_quanta) {
+        return first_addr + (num_quanta << log2_quantum);
+    }
+    static FORCE_INLINE uint32_t units_of(uint32_t size_bytes) {
+        return (size_bytes + (quantum_bytes - 1)) >> log2_quantum;
+    }
+    static FORCE_INLINE uint32_t advance_addr(
+        uint32_t addr, uint32_t logical_end, uint32_t span_bytes, uint32_t units) {
+        const uint32_t next = addr + (units << log2_quantum);
+        return __builtin_expect(next >= logical_end, 0) ? (next - span_bytes) : next;
+    }
+};
+
 // The Ethernet firmware's heartbeat word. While the router runs instead of the base firmware, each loop keeps it moving
 // every HEARTBEAT_INTERVAL rounds, the count in the lower half and UMD's fabric signature in the upper half (the host's
 // contract: hostdevcommon/fabric_common.h).

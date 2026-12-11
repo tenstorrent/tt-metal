@@ -249,6 +249,14 @@ struct FabricEriscDatamoverConfig {
         {};  // Per-VC sender channel counts
     std::array<std::size_t, builder_config::MAX_NUM_VCS> num_used_receiver_channels_per_vc =
         {};  // Per-VC receiver channel counts
+    std::array<ChannelBufferMode, builder_config::MAX_NUM_VCS> channel_buffer_mode_by_vc = {
+        ChannelBufferMode::FIXED_SLOT,
+        ChannelBufferMode::FIXED_SLOT,
+        ChannelBufferMode::FIXED_SLOT,
+    };
+    bool is_vc_packed_channel(std::size_t vc) const {
+        return vc < builder_config::MAX_NUM_VCS && channel_buffer_mode_by_vc[vc] == ChannelBufferMode::PACKED;
+    }
     std::size_t num_fwd_paths = 0;
     std::size_t sender_txq_id = 0;
     std::size_t receiver_txq_id = 0;

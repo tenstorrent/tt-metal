@@ -92,26 +92,123 @@ FabricStaticSizedChannelsAllocator::FabricStaticSizedChannelsAllocator(
 
     configure_buffer_slots_helper(topology, options, num_sender_buffer_slots_per_vc, num_receiver_buffer_slots_per_vc);
 
-    // Calculate total slots across all VCs
-    size_t total_slot_count = 0;
+    // If VC0 uses PackedChannels (Blackhole 2D, no Tensix extension), convert VC0 channel counts from fixed slots
+    // into logical quanta N_q (Q = 128 B) with contiguous overhang G = q_max - 1 quanta, preserving VC1/VC2 verbatim.
+    if (is_vc_packed(0) && !has_tensix_extension && options.arch == tt::ARCH::BLACKHOLE) {
+        size_t other_vcs_bytes = 0;
+        for (size_t vc = 1; vc < builder_config::MAX_NUM_VCS; ++vc) {
+            for (size_t i = 0; i < num_used_sender_channels_per_vc[vc]; ++i) {
+                other_vcs_bytes += num_sender_buffer_slots_per_vc[vc][i] * channel_buffer_size_bytes;
+            }
+            for (size_t i = 0; i < num_used_receiver_channels_per_vc[vc]; ++i) {
+                other_vcs_bytes += num_receiver_buffer_slots_per_vc[vc][i] * channel_buffer_size_bytes;
+            }
+        }
+        TT_FATAL(
+            other_vcs_bytes < available_channel_buffering_space,
+            "VC1/VC2 channel bytes ({}) leave no space for packed VC0 (avail {})",
+            other_vcs_bytes,
+            available_channel_buffering_space);
+        const size_t vc0_avail_bytes = available_channel_buffering_space - other_vcs_bytes;
+        const size_t q_max = packed_channel_q_max(channel_buffer_size_bytes);
+        const size_t overhang_q = packed_channel_overhang_quanta(channel_buffer_size_bytes);
+        const size_t total_phys_q = vc0_avail_bytes / PACKED_CHANNEL_QUANTUM_BYTES;
+
+        const size_t n_tx = num_used_sender_channels_per_vc[0];
+        const size_t n_rx = num_used_receiver_channels_per_vc[0];
+        const uint32_t worker_ch = get_worker_connected_sender_channel();
+        const bool has_worker = n_tx > 0 && worker_ch < n_tx;
+        const size_t n_fwd = has_worker ? (n_tx - 1) : n_tx;
+        const size_t n_ch = n_rx + (has_worker ? 1 : 0) + n_fwd;
+        TT_FATAL(n_ch > 0, "PackedChannels VC0 has zero active channels");
+        TT_FATAL(
+            total_phys_q >= n_ch * (overhang_q + q_max),
+            "Insufficient L1 space ({} B = {} q) for {} packed VC0 channels (q_max={}, overhang={})",
+            vc0_avail_bytes,
+            total_phys_q,
+            n_ch,
+            q_max,
+            overhang_q);
+
+        // Allocate VC0 channels directly in logical quanta (Modulo-N_q overhang): every channel gets N_q + overhang_q
+        // physical quanta. Start from the staged/legacy FIXED_SLOT slot ratios (which balance the longer worker->E0->
+        // link->E1->E0->worker RTT against the shorter E0<->E1 link RTT), snap forwarding channels to whole q_max
+        // multiples so fractional max-packet tails are not stranded, and raise RX to the next whole q_max multiple
+        // whenever the worker channel still retains its proportional whole-packet depth.
+        const size_t total_logical_q = total_phys_q - n_ch * overhang_q;
+        const size_t fixed_rx = n_rx > 0 ? num_receiver_buffer_slots_per_vc[0][0] : 0;
+        const size_t fixed_wrk = has_worker ? num_sender_buffer_slots_per_vc[0][worker_ch] : 0;
+        size_t fixed_fwd = 0;
+        for (size_t i = 0; i < n_tx; ++i) {
+            if (!has_worker || i != worker_ch) {
+                fixed_fwd = num_sender_buffer_slots_per_vc[0][i];
+                break;
+            }
+        }
+        const size_t fixed_total = n_rx * fixed_rx + (has_worker ? fixed_wrk : 0) + n_fwd * fixed_fwd;
+        TT_FATAL(fixed_total > 0, "PackedChannels VC0 fixed baseline has zero slots");
+
+        size_t nq_rx =
+            n_rx > 0 ? std::min<size_t>(PACKED_CHANNEL_MAX_LOGICAL_QUANTA, (total_logical_q * fixed_rx) / fixed_total)
+                     : 0;
+        size_t nq_fwd =
+            n_fwd > 0 ? std::min<size_t>(PACKED_CHANNEL_MAX_LOGICAL_QUANTA, (total_logical_q * fixed_fwd) / fixed_total)
+                      : 0;
+        if (has_worker) {
+            const size_t prop_wrk = total_logical_q - n_rx * nq_rx - n_fwd * nq_fwd;
+            const size_t min_wrk_q = std::max<size_t>(q_max, (prop_wrk / q_max) * q_max);
+            if (n_fwd > 0 && nq_fwd >= q_max) {
+                nq_fwd = (nq_fwd / q_max) * q_max;
+            }
+            if (n_rx > 0) {
+                const size_t rx_up =
+                    std::min<size_t>(PACKED_CHANNEL_MAX_LOGICAL_QUANTA, ((nq_rx + q_max - 1) / q_max) * q_max);
+                const size_t rx_next =
+                    std::min<size_t>(PACKED_CHANNEL_MAX_LOGICAL_QUANTA, ((nq_rx / q_max) + 1) * q_max);
+                const size_t target_rx = (rx_up > nq_rx) ? rx_up : rx_next;
+                if (n_rx * target_rx + n_fwd * nq_fwd + min_wrk_q <= total_logical_q) {
+                    nq_rx = target_rx;
+                }
+            }
+        }
+        const size_t rem_q = total_logical_q - n_rx * nq_rx - n_fwd * nq_fwd;
+        const size_t nq_wrk = has_worker ? std::min<size_t>(rem_q, PACKED_CHANNEL_MAX_LOGICAL_QUANTA) : 0;
+
+        for (size_t i = 0; i < n_tx; ++i) {
+            num_sender_buffer_slots_per_vc[0][i] = (has_worker && i == worker_ch) ? nq_wrk : nq_fwd;
+        }
+        for (size_t i = 0; i < n_rx; ++i) {
+            num_receiver_buffer_slots_per_vc[0][i] = nq_rx;
+        }
+        log_debug(
+            tt::LogFabric,
+            "PackedChannels VC0 quanta-native allocation (Q=128 B, q_max={}, overhang={} q): rx={} q, worker={} q, "
+            "fwd(x{})={} q",
+            q_max,
+            overhang_q,
+            nq_rx,
+            nq_wrk,
+            n_fwd,
+            nq_fwd);
+    }
+
+    // Calculate total bytes across all VCs
+    size_t total_allocated_bytes = 0;
     for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
-        size_t vc_sender_slots = std::accumulate(
-            num_sender_buffer_slots_per_vc[vc].begin(),
-            num_sender_buffer_slots_per_vc[vc].begin() + num_used_sender_channels_per_vc[vc],
-            size_t{0});
-        size_t vc_receiver_slots = std::accumulate(
-            num_receiver_buffer_slots_per_vc[vc].begin(),
-            num_receiver_buffer_slots_per_vc[vc].begin() + num_used_receiver_channels_per_vc[vc],
-            size_t{0});
-        total_slot_count += vc_sender_slots + vc_receiver_slots;
+        for (size_t i = 0; i < num_used_sender_channels_per_vc[vc]; ++i) {
+            total_allocated_bytes += channel_size_bytes_for(vc, num_sender_buffer_slots_per_vc[vc][i]);
+        }
+        for (size_t i = 0; i < num_used_receiver_channels_per_vc[vc]; ++i) {
+            total_allocated_bytes += channel_size_bytes_for(vc, num_receiver_buffer_slots_per_vc[vc][i]);
+        }
 
         log_trace(tt::LogFabric, "VC{} num_sender_buffer_slots: {}", vc, num_sender_buffer_slots_per_vc[vc]);
         log_trace(tt::LogFabric, "VC{} num_receiver_buffer_slots: {}", vc, num_receiver_buffer_slots_per_vc[vc]);
     }
     TT_FATAL(
-        total_slot_count * channel_buffer_size_bytes <= available_channel_buffering_space,
+        total_allocated_bytes <= available_channel_buffering_space,
         "Total channel size of {} B exceeds available space of {} B",
-        total_slot_count * channel_buffer_size_bytes,
+        total_allocated_bytes,
         available_channel_buffering_space);
 
     log_trace(tt::LogFabric, "Available channel buffering space: {}", this->available_channel_buffering_space);
@@ -120,13 +217,13 @@ FabricStaticSizedChannelsAllocator::FabricStaticSizedChannelsAllocator(
     for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
         // set the sender channel sizes and num buffers
         for (uint32_t i = 0; i < num_used_sender_channels_per_vc[vc]; i++) {
-            this->sender_channels_size_bytes[vc][i] = channel_buffer_size_bytes * num_sender_buffer_slots_per_vc[vc][i];
+            this->sender_channels_size_bytes[vc][i] = channel_size_bytes_for(vc, num_sender_buffer_slots_per_vc[vc][i]);
             this->sender_channels_num_buffers[vc][i] = num_sender_buffer_slots_per_vc[vc][i];
         }
         // set the local receiver channel sizes and num buffers
         for (uint32_t i = 0; i < num_used_receiver_channels_per_vc[vc]; i++) {
             this->receiver_channels_size_bytes[vc][i] =
-                channel_buffer_size_bytes * num_receiver_buffer_slots_per_vc[vc][i];
+                channel_size_bytes_for(vc, num_receiver_buffer_slots_per_vc[vc][i]);
             this->receiver_channels_num_buffers[vc][i] = num_receiver_buffer_slots_per_vc[vc][i];
         }
     }
@@ -228,10 +325,10 @@ FabricStaticSizedChannelsAllocator::FabricStaticSizedChannelsAllocator(
     const FabricStaticSizedChannelsAllocator& reference, const RouterChannelLayout& layout) :
     FabricStaticSizedChannelsAllocator(reference, sender_counts_of(layout)) {
     size_t end = buffer_region_start;
-    const auto place = [&](const RouterChannelLayout::Channel& channel, size_t& base, size_t& num_buffers, size_t& size) {
+    const auto place = [&](size_t vc, const RouterChannelLayout::Channel& channel, size_t& base, size_t& num_buffers, size_t& size) {
         base = channel.base_address;
         num_buffers = channel.num_slots;
-        size = channel.num_slots * channel_buffer_size_bytes;
+        size = channel_size_bytes_for(vc, channel.num_slots);
         end = std::max(end, base + size);
     };
     for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
@@ -243,6 +340,7 @@ FabricStaticSizedChannelsAllocator::FabricStaticSizedChannelsAllocator(
             num_used_receiver_channels_per_vc[vc]);
         for (size_t i = 0; i < layout.senders[vc].size(); ++i) {
             place(
+                vc,
                 layout.senders[vc][i],
                 sender_channels_base_address[vc][i],
                 sender_channels_num_buffers[vc][i],
@@ -250,6 +348,7 @@ FabricStaticSizedChannelsAllocator::FabricStaticSizedChannelsAllocator(
         }
         for (size_t i = 0; i < layout.receivers[vc].size(); ++i) {
             place(
+                vc,
                 layout.receivers[vc][i],
                 receiver_channels_base_address[vc][i],
                 receiver_channels_num_buffers[vc][i],

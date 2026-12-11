@@ -245,6 +245,12 @@ FabricContext::FabricContext(
     // Step 5: Compute packet specifications (depends on: routing flags)
     this->compute_packet_specifications(control_plane, hal, cluster.arch());
 
+    // Resolve per-VC channel buffer modes (env override applies on top of FabricRouterConfig)
+    this->channel_buffer_mode_by_vc_ = router_config_.channel_buffer_mode_by_vc;
+    if (rtoptions_.get_fabric_vc0_packed_channels()) {
+        this->channel_buffer_mode_by_vc_[0] = ChannelBufferMode::PACKED;
+    }
+
     // Step 6: Additional independent configs
     this->fabric_tensix_config_ = control_plane.get_fabric_tensix_config();
 

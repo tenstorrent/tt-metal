@@ -6,6 +6,7 @@
 
 #include <fmt/base.h>
 #include <stdint.h>
+#include <array>
 #include <cstddef>
 #include <functional>
 #include <ostream>
@@ -56,12 +57,49 @@ FabricManagerMode operator|(FabricManagerMode lhs, FabricManagerMode rhs);
 FabricManagerMode operator&(FabricManagerMode lhs, FabricManagerMode rhs);
 bool has_flag(FabricManagerMode flags, FabricManagerMode test_flag);
 
+inline constexpr std::size_t MAX_NUM_FABRIC_VCS = 3;
+
+// PackedChannels geometry constants (Blackhole 2D VC0):
+// Q = 128 B quantum (LOG2_Q = 7), N_q <= 2,047 (fits 1-instruction RV32I `andi 0x7FF`),
+// contiguous tail overhang G = q_max - 1 quanta.
+inline constexpr std::size_t PACKED_CHANNEL_QUANTUM_BYTES = 128;
+inline constexpr std::size_t PACKED_CHANNEL_LOG2_QUANTUM = 7;
+inline constexpr std::size_t PACKED_CHANNEL_MAX_LOGICAL_QUANTA = 2047;
+inline constexpr uint16_t PACKED_CHANNEL_STREAM_ID_FLAG = 0x8000u;
+
+constexpr std::size_t packed_channel_q_max(std::size_t channel_buffer_size_bytes) {
+    return (channel_buffer_size_bytes + PACKED_CHANNEL_QUANTUM_BYTES - 1) / PACKED_CHANNEL_QUANTUM_BYTES;
+}
+
+constexpr std::size_t packed_channel_overhang_quanta(std::size_t channel_buffer_size_bytes) {
+    return packed_channel_q_max(channel_buffer_size_bytes) - 1;
+}
+
+constexpr std::size_t packed_channel_physical_bytes(
+    std::size_t logical_quanta, std::size_t channel_buffer_size_bytes) {
+    return (logical_quanta + packed_channel_overhang_quanta(channel_buffer_size_bytes)) * PACKED_CHANNEL_QUANTUM_BYTES;
+}
+
+// Per-VC router channel buffer allocation mode.
+// FIXED_SLOT: uniform fixed-size slots sized to the worst-case packet (stock behavior, zero overhead).
+// PACKED: quantum-packed circular buffer with contiguous tail overhang (Blackhole 2D VC0).
+enum class ChannelBufferMode : uint8_t {
+    FIXED_SLOT = 0,
+    PACKED = 1,
+};
+
 // Configuration for router-level parameters
 // Extensible for future router tuning (buffer counts, VC settings, etc.)
 struct FabricRouterConfig {
     // Optional override for maximum packet payload size (bytes)
     // If not set, uses architecture and routing mode defaults
     std::optional<size_t> max_packet_payload_size_bytes = std::nullopt;
+    // Per-VC channel buffer allocation mode (defaults to FIXED_SLOT on all VCs)
+    std::array<ChannelBufferMode, MAX_NUM_FABRIC_VCS> channel_buffer_mode_by_vc = {
+        ChannelBufferMode::FIXED_SLOT,
+        ChannelBufferMode::FIXED_SLOT,
+        ChannelBufferMode::FIXED_SLOT,
+    };
 };
 
 enum class FabricType {

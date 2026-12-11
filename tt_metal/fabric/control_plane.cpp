@@ -3437,14 +3437,31 @@ void fill_connection_info_fields(
     connection_info.edm_noc_x = static_cast<uint8_t>(virtual_core.x);
     connection_info.edm_noc_y = static_cast<uint8_t>(virtual_core.y);
     connection_info.edm_buffer_base_addr = static_channel_allocator->get_sender_channel_base_address(sender_channel);
-    connection_info.num_buffers_per_channel =
-        static_channel_allocator->get_sender_channel_number_of_slots(sender_channel);
     connection_info.edm_connection_handshake_addr = config.sender_channels_connection_semaphore_address[sender_channel];
     connection_info.edm_worker_location_info_addr =
         config.sender_channels_worker_conn_info_base_address[sender_channel];
-    connection_info.buffer_size_bytes = config.channel_buffer_size_bytes;
     connection_info.buffer_index_semaphore_id = config.sender_channels_buffer_index_semaphore_address[sender_channel];
-    connection_info.worker_free_slots_stream_id = worker_free_slots_stream_id;
+    if (config.is_vc_packed_channel(0)) {
+        // PackedChannels VC0 encoding inside 24 B fabric_connection_info_t:
+        //   buffer_size_bytes            = N_q (logical quanta <= 2,047)
+        //   num_buffers_per_channel      = q_max (ceil(channel_buffer_size / 128), e.g., 65)
+        //   worker_free_slots_stream_id  = stream_id | PACKED_CHANNEL_STREAM_ID_FLAG (bit 15 = 1)
+        const size_t n_q = static_channel_allocator->get_sender_channel_number_of_slots(sender_channel);
+        const size_t q_max = packed_channel_q_max(config.channel_buffer_size_bytes);
+        TT_FATAL(
+            n_q <= PACKED_CHANNEL_MAX_LOGICAL_QUANTA && q_max <= UINT8_MAX,
+            "PackedChannels VC0 connection metadata out of range (N_q={}, q_max={})",
+            n_q,
+            q_max);
+        connection_info.buffer_size_bytes = static_cast<uint16_t>(n_q);
+        connection_info.num_buffers_per_channel = static_cast<uint8_t>(q_max);
+        connection_info.worker_free_slots_stream_id = worker_free_slots_stream_id | PACKED_CHANNEL_STREAM_ID_FLAG;
+    } else {
+        connection_info.num_buffers_per_channel =
+            static_channel_allocator->get_sender_channel_number_of_slots(sender_channel);
+        connection_info.buffer_size_bytes = config.channel_buffer_size_bytes;
+        connection_info.worker_free_slots_stream_id = worker_free_slots_stream_id;
+    }
 }
 
 // Helper function to fill tensix connection info with tensix-specific configuration
@@ -3539,14 +3556,18 @@ tt::tt_fabric::fabric_connection_info_t ControlPlane::get_router_connection_info
         sender_channel,
         builder_context.get_stream_assignment(fabric_node_id.mesh_id)
             .id(StreamRole::SENDER_FREE_SLOTS, 0, sender_channel));
+    const uint32_t expected_count =
+        builder_context.get_fabric_router_config().is_vc_packed_channel(0)
+            ? static_cast<uint32_t>(info.buffer_size_bytes)
+            : static_cast<uint32_t>(info.num_buffers_per_channel);
     TT_FATAL(
         info.edm_buffer_base_addr == vc0[sender_channel].base_address &&
-            info.num_buffers_per_channel == vc0[sender_channel].num_slots && info.num_buffers_per_channel > 0,
-        "Router {} eth chan {} sender channel {}: {} slots at {:#x}, but its layout has {} slots at {:#x}",
+            expected_count == vc0[sender_channel].num_slots && expected_count > 0,
+        "Router {} eth chan {} sender channel {}: {} slots/quanta at {:#x}, but its layout has {} at {:#x}",
         fabric_node_id,
         eth_chan,
         sender_channel,
-        info.num_buffers_per_channel,
+        expected_count,
         info.edm_buffer_base_addr,
         vc0[sender_channel].num_slots,
         vc0[sender_channel].base_address);

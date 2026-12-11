@@ -55,7 +55,10 @@ PhysicalGraph lower_to_physical(ChannelGraph graph, const ChannelAllocator& allo
     return pg;
 }
 
-std::vector<std::string> buffer_overlaps(const PhysicalGraph& graph, size_t slot_bytes) {
+std::vector<std::string> buffer_overlaps(
+    const PhysicalGraph& graph,
+    size_t slot_bytes,
+    const std::array<ChannelBufferMode, builder_config::MAX_NUM_VCS>& channel_buffer_mode_by_vc) {
     std::vector<std::string> problems;
     for (RouterIndex r = 0; r < graph.layouts.size(); ++r) {
         struct Buffer {
@@ -65,15 +68,19 @@ std::vector<std::string> buffer_overlaps(const PhysicalGraph& graph, size_t slot
         std::vector<Buffer> buffers;
         const auto& layout = graph.layouts[r];
         for (uint32_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
+            const bool packed = channel_buffer_mode_by_vc[vc] == ChannelBufferMode::PACKED;
+            const auto span_bytes = [&](size_t count) {
+                return packed ? packed_channel_physical_bytes(count, slot_bytes) : count * slot_bytes;
+            };
             for (size_t i = 0; i < layout.senders[vc].size(); ++i) {
                 const auto& b = layout.senders[vc][i];
                 buffers.push_back(
-                    {b.base_address, b.base_address + (b.num_slots * slot_bytes), fmt::format("tx {}:{}", vc, i)});
+                    {b.base_address, b.base_address + span_bytes(b.num_slots), fmt::format("tx {}:{}", vc, i)});
             }
             for (size_t i = 0; i < layout.receivers[vc].size(); ++i) {
                 const auto& b = layout.receivers[vc][i];
                 buffers.push_back(
-                    {b.base_address, b.base_address + (b.num_slots * slot_bytes), fmt::format("rx {}:{}", vc, i)});
+                    {b.base_address, b.base_address + span_bytes(b.num_slots), fmt::format("rx {}:{}", vc, i)});
             }
         }
         std::sort(buffers.begin(), buffers.end(), [](const Buffer& a, const Buffer& b) { return a.begin < b.begin; });

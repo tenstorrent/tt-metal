@@ -140,6 +140,17 @@ void validate_router_config(tt::ARCH arch, const std::unordered_map<std::string,
     TT_FATAL(
         local_tensix_connections == 0 || tensix_mux_mode || udm_mode,
         "local Tensix connections are supported in mux mode and UDM only");
+    const bool vc0_packed = arg("VC0_PACKED_CHANNEL") != 0;
+    const bool vc1_packed = arg("VC1_PACKED_CHANNEL") != 0;
+    const bool vc2_packed = arg("VC2_PACKED_CHANNEL") != 0;
+    TT_FATAL(!vc1_packed && !vc2_packed, "PackedChannels is only supported on VC0");
+    TT_FATAL(
+        !vc0_packed || (arch == tt::ARCH::BLACKHOLE && num_active_eriscs == 2 && is_2d && !udm_mode && !tensix_mux_mode),
+        "PackedChannels on VC0 requires Blackhole 2-ERISC 2D routers without UDM or Tensix mux");
+    // Phase 2: 2D mesh support on VC0; torus/ring (bubble flow control / first-level ack) is Phase 3.
+    TT_FATAL(
+        !vc0_packed || !deadlock_avoidance,
+        "PackedChannels on torus/ring (ENABLE_DEADLOCK_AVOIDANCE) is deferred to Phase 3");
 }
 
 // No two credit or bookkeeping regions of a router may overlap, nor the far receivers it writes into, nor two roles
@@ -206,13 +217,13 @@ void validate_router_resources(
     overlaps(std::move(local), "L1");
     std::vector<Region> far;
     for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
+        const bool vc_packed = named_args.at(fmt::format("VC{}_PACKED_CHANNEL", vc)) != 0;
         for (size_t c = 0; c < peer_layout.receivers[vc].size(); ++c) {
             const auto& r = peer_layout.receivers[vc][c];
             if (r.num_slots != 0) {
-                far.push_back(
-                    {fmt::format("far vc{} receiver {}", vc, c),
-                     r.base_address,
-                     r.base_address + r.num_slots * slot_bytes});
+                const size_t bytes =
+                    vc_packed ? packed_channel_physical_bytes(r.num_slots, slot_bytes) : r.num_slots * slot_bytes;
+                far.push_back({fmt::format("far vc{} receiver {}", vc, c), r.base_address, r.base_address + bytes});
             }
         }
     }
@@ -539,7 +550,12 @@ FabricEriscDatamoverConfig::FabricEriscDatamoverConfig(const FabricContext& fabr
         this->max_l1_loading_size =
             tt::tt_metal::streaming_profiler::link_sync::router_l1_limit(fabric_context, this->max_l1_loading_size);
     }
-    auto buffer_region_start = (buffer_address + buffer_alignment) & ~(buffer_alignment - 1);  // Align
+    const size_t align_bytes =
+        fabric_context.is_vc_packed_channel(0) ? PACKED_CHANNEL_QUANTUM_BYTES : buffer_alignment;
+    auto buffer_region_start =
+        fabric_context.is_vc_packed_channel(0)
+            ? tt::align(buffer_address, align_bytes)
+            : ((buffer_address + buffer_alignment) & ~(buffer_alignment - 1));  // Align
     auto available_channel_buffering_space = max_l1_loading_size - buffer_region_start;
     this->available_buffer_memory_regions.emplace_back(buffer_region_start, available_channel_buffering_space);
 }
@@ -553,6 +569,7 @@ FabricEriscDatamoverConfig::FabricEriscDatamoverConfig(
     const std::array<std::size_t, builder_config::MAX_NUM_VCS>& receiver_channels_per_vc) :
     FabricEriscDatamoverConfig(fabric_context, topology) {
     this->channel_buffer_size_bytes = channel_buffer_size_bytes;
+    this->channel_buffer_mode_by_vc = options.channel_buffer_mode_by_vc;
 
     // Set channel counts from parameters
     for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
@@ -1382,7 +1399,8 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
     // shape, and optionally enable a terminal-only speedy receiver when the
     // host has already proven that the exact peer on this link is the
     // matching worker-only source router.
-    const bool enable_speedy_vc0 = !express_routing_enabled && !final_enable_deadlock_avoidance &&
+    const bool enable_speedy_vc0 = !fabric_context.is_vc_packed_channel(0) && !express_routing_enabled &&
+                                   !final_enable_deadlock_avoidance &&
                                    vc0_speedy_path_enabled(
                                        actual_sender_channels_vc0,
                                        base_enable_deadlock_avoidance,
@@ -1535,6 +1553,9 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
         named_args["INTER_DOMAIN_RX_RELAYED"] = 1;
     }
     named_args["CHANNEL_BUFFER_SIZE"] = static_cast<uint32_t>(this->channel_buffer_size);
+    named_args["VC0_PACKED_CHANNEL"] = fabric_context.is_vc_packed_channel(0) ? 1 : 0;
+    named_args["VC1_PACKED_CHANNEL"] = fabric_context.is_vc_packed_channel(1) ? 1 : 0;
+    named_args["VC2_PACKED_CHANNEL"] = fabric_context.is_vc_packed_channel(2) ? 1 : 0;
     named_args["FABRIC_TENSIX_EXTENSION_MUX_MODE"] = this->has_tensix_extension;
     named_args["ENABLE_FIRST_LEVEL_ACK_VC0"] = final_enable_first_level_ack_vc0 ? 1 : 0;
     // Sender and receiver of a link must agree; the fabric graph checks it.
@@ -1826,9 +1847,23 @@ FabricEriscDatamoverBuilder::CompileTimeArgs FabricEriscDatamoverBuilder::get_co
             const bool wormhole_forwards = config.arch == tt::ARCH::WORMHOLE_B0 &&
                                            named_args.at(fmt::format("DISABLE_RX_CH{}_FORWARDING", vc)) == 0;
             const bool credit_each_slot = first_level_ack || wormhole_forwards;
+            const bool vc_packed = fabric_context.is_vc_packed_channel(vc);
             for (size_t i = 0; i < config.num_used_receiver_channels_per_vc[vc]; ++i) {
-                receivers.push_back(
-                    {static_channel_allocator->get_receiver_channel_number_of_slots(vc, i), credit_each_slot});
+                const size_t raw_slots = static_channel_allocator->get_receiver_channel_number_of_slots(vc, i);
+                size_t slots_for_trids = raw_slots;
+                if (vc_packed) {
+                    // Modulo-N_q max-size packet capacity = floor(N_q / q_max).
+                    // Rings with >= 15 max-size packets (e.g. 4 KB) use groups of 4 (8 TRIDs); smaller rings
+                    // (e.g. 8 KB 1-VC/2-VC/3-VC) use 8 per-slot TRIDs (group_size = 1) so credit_completions can
+                    // batch small/medium packets while crediting max-size packets immediately without a 2-pkt holdback.
+                    const size_t q_max = packed_channel_q_max(config.channel_buffer_size_bytes);
+                    const size_t rx_max_pkts = raw_slots / q_max;
+                    const bool packed_per_slot_trids = credit_each_slot || rx_max_pkts < 15;
+                    slots_for_trids = rx_max_pkts >= 15 ? size_t{32} : size_t{8};
+                    receivers.push_back({slots_for_trids, packed_per_slot_trids});
+                    continue;
+                }
+                receivers.push_back({slots_for_trids, credit_each_slot});
             }
         }
         TT_FATAL(

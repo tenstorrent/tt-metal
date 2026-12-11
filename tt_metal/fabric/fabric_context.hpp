@@ -106,6 +106,11 @@ public:
     size_t get_fabric_packet_header_size_bytes() const { return packet_header_size_bytes_; }
     size_t get_fabric_max_payload_size_bytes() const { return max_payload_size_bytes_; }
     size_t get_fabric_channel_buffer_size_bytes() const { return channel_buffer_size_bytes_; }
+    ChannelBufferMode get_channel_buffer_mode(size_t vc) const {
+        TT_FATAL(vc < MAX_NUM_FABRIC_VCS, "VC {} out of bounds (max {})", vc, MAX_NUM_FABRIC_VCS);
+        return channel_buffer_mode_by_vc_[vc];
+    }
+    bool is_vc_packed_channel(size_t vc) const { return get_channel_buffer_mode(vc) == ChannelBufferMode::PACKED; }
 
     // ============ Dynamic Header Sizing ============
     uint32_t get_1d_pkt_hdr_extension_words() const {
@@ -185,6 +190,11 @@ private:
     size_t packet_header_size_bytes_ = 0;
     size_t max_payload_size_bytes_ = 0;
     size_t channel_buffer_size_bytes_ = 0;
+    std::array<ChannelBufferMode, MAX_NUM_FABRIC_VCS> channel_buffer_mode_by_vc_ = {
+        ChannelBufferMode::FIXED_SLOT,
+        ChannelBufferMode::FIXED_SLOT,
+        ChannelBufferMode::FIXED_SLOT,
+    };
 
     // Dynamic header sizing (set by compute_packet_specifications based on mode)
     uint32_t max_1d_hops_ = 0;                 // Valid only in 1D mode

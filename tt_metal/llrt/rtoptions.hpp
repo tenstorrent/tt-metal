@@ -425,6 +425,9 @@ class RunTimeOptions {
     bool fabric_inter_domain = false;
     std::set<uint32_t> fabric_inter_domain_down_planes;
 
+    // Enable PackedChannels on VC0 (Blackhole 2D fabric routers)
+    bool fabric_vc0_packed_channels = false;
+
     // Enable fabric telemetry
     bool enable_fabric_telemetry = false;
     FabricTelemetrySettings fabric_telemetry_settings;
@@ -1092,6 +1095,10 @@ public:
     void set_fabric_inter_domain_down_planes(std::set<uint32_t> planes) {
         fabric_inter_domain_down_planes = std::move(planes);
     }
+
+    // PackedChannels override for VC0
+    bool get_fabric_vc0_packed_channels() const { return fabric_vc0_packed_channels; }
+    void set_fabric_vc0_packed_channels(bool enable) { fabric_vc0_packed_channels = enable; }
 
     // Reliability mode override accessor
     std::optional<tt::tt_fabric::FabricReliabilityMode> get_reliability_mode() const { return reliability_mode; }

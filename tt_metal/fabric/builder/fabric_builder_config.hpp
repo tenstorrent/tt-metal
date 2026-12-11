@@ -40,11 +40,17 @@ struct FabricEriscDatamoverOptions {
     eth_chan_directions direction = eth_chan_directions::EAST;  // only used by 2D to get the correct router direction
     tt::ARCH arch = tt::ARCH::Invalid;                          // selects the per-arch buffer slot tables
     bool vc2_forwards = false;                                  // VC2's senders forward, none is a worker
+    std::array<ChannelBufferMode, MAX_NUM_FABRIC_VCS> channel_buffer_mode_by_vc = {
+        ChannelBufferMode::FIXED_SLOT,
+        ChannelBufferMode::FIXED_SLOT,
+        ChannelBufferMode::FIXED_SLOT,
+    };
 };
 
 namespace builder_config {
-// Number of Virtual Channels supported (VC0 and VC1)
+// Number of Virtual Channels supported (VC0, VC1, and VC2)
 static constexpr std::size_t MAX_NUM_VCS = 3;
+static_assert(MAX_NUM_VCS == MAX_NUM_FABRIC_VCS, "MAX_NUM_VCS must match MAX_NUM_FABRIC_VCS");
 
 // linear/mesh/ring/torus: for fabric with tensix extension, only one sender channel will be present on fabric router
 static constexpr std::size_t num_sender_channels_with_tensix_config = 1;

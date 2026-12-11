@@ -56,7 +56,14 @@ using IsLocal = std::function<bool(const FabricNodeId&)>;
 PhysicalGraph lower_to_physical(ChannelGraph graph, const ChannelAllocator& allocate, const IsLocal& is_local = {});
 
 // Channel buffers that overlap in a laid-out router's L1, across all its VCs.
-std::vector<std::string> buffer_overlaps(const PhysicalGraph& graph, size_t slot_bytes);
+std::vector<std::string> buffer_overlaps(
+    const PhysicalGraph& graph,
+    size_t slot_bytes,
+    const std::array<ChannelBufferMode, builder_config::MAX_NUM_VCS>& channel_buffer_mode_by_vc = {
+        ChannelBufferMode::FIXED_SLOT,
+        ChannelBufferMode::FIXED_SLOT,
+        ChannelBufferMode::FIXED_SLOT,
+    });
 
 // The live eth channels facing a direction, by plane. On device:
 // ControlPlane::get_active_fabric_eth_routing_planes_in_direction.

@@ -123,10 +123,14 @@ struct ReceiverChannel {
     // the VC its packets travel on (the receive relay's: VC2), and the host's index of the channel
     static constexpr size_t vc = KEY == kReceiveRelayKey ? 2 : KEY;
     static constexpr size_t rx = KEY == kReceiveRelayKey ? 0 : receiver_channel_of(KEY);
+    static constexpr bool is_packed = KEY != kReceiveRelayKey && ChannelBufferTraits<vc>::is_packed;
 
-    // num_slots slots of channel_buffer_size bytes from first_slot_addr, each starting with its packet header.
+    // num_slots slots of channel_buffer_size bytes from first_slot_addr (FIXED_SLOT),
+    // or num_slots logical quanta (128 B each) + overhang from first_slot_addr (PACKED).
     static constexpr uint32_t num_slots = RECEIVER_NUM_BUFFERS_ARRAY[rx];
     static constexpr uint32_t first_slot_addr = channel_allocs::template Entry<RECEIVER_TO_ENTRY_IDX[rx]>::base_address;
+    static constexpr uint32_t logical_span_bytes = num_slots << 7;
+    static constexpr uint32_t logical_end_addr = first_slot_addr + logical_span_bytes;
     static constexpr uint32_t packets_received_stream = to_receiver_packets_sent_streams[rx];
 
     // Without forwarding, a channel only delivers: every packet is for this chip, nothing to decode or admit.
@@ -150,17 +154,22 @@ struct ReceiverChannel {
     static constexpr uint32_t completion_group_size = RX_CH_COMPLETION_GROUP_SIZE[rx];
     static_assert(!first_level_ack || completion_group_size == 1, "first-level acks credit every slot: groups of 1");
     static_assert(!(is_wormhole_arch && forwards) || completion_group_size == 1, "Wormhole forwards: groups of 1");
-    static constexpr uint32_t completion_groups = (num_slots + completion_group_size - 1) / completion_group_size;
+    static constexpr uint32_t completion_groups =
+        is_packed ? (32u / completion_group_size) : ((num_slots + completion_group_size - 1) / completion_group_size);
     // The channel's own transaction IDs, from the host: one per completion group, or shared by mask when fewer.
     using CompletionTrids =
         CompletionGroupTrids<completion_group_size, RX_CH_TRID_STARTS[rx], RX_CH_NUM_TRIDS[rx], completion_groups>;
 
-    static FORCE_INLINE uint32_t slot_addr(uint32_t index) { return first_slot_addr + index * channel_buffer_size; }
+    static FORCE_INLINE uint32_t slot_addr(uint32_t index) {
+        return ChannelBufferTraits<vc, false>::slot_addr(first_slot_addr, index);
+    }
     static FORCE_INLINE uint32_t index_after(uint32_t index) { return index + 1 == num_slots ? 0 : index + 1; }
+    static FORCE_INLINE uint32_t trid_slot(uint32_t index) { return is_packed ? (index & 31u) : index; }
 
     // Credits go back as counts in one frame (send_credit_frame); stream-register credits are not brought up.
     static_assert(receiver_channel_uses_counter_credits(rx));
-    static_assert(num_slots > 0 && num_slots <= 255 && num_slots <= stream_count_mask);
+    static_assert(
+        num_slots > 0 && (is_packed || KEY == kReceiveRelayKey || num_slots <= 255) && num_slots <= stream_count_mask);
 };
 
 constexpr bool any_first_level_ack_channel = [] {
@@ -196,10 +205,21 @@ struct ReceiverChannelProgress {
 };
 
 template <size_t VC>
-FORCE_INLINE void advance(ReceiverChannelProgress& progress) {
-    progress.next_index = ReceiverChannel<VC>::index_after(progress.next_index);
-    progress.next_slot_addr =
-        progress.next_index == 0 ? ReceiverChannel<VC>::first_slot_addr : progress.next_slot_addr + channel_buffer_size;
+FORCE_INLINE void advance(ReceiverChannelProgress& progress, uint32_t units = 1u) {
+    if constexpr (ReceiverChannel<VC>::is_packed) {
+        progress.next_index++;
+        progress.next_slot_addr = ChannelBufferTraits<ReceiverChannel<VC>::vc, true>::advance_addr(
+            progress.next_slot_addr,
+            ReceiverChannel<VC>::logical_end_addr,
+            ReceiverChannel<VC>::logical_span_bytes,
+            units);
+    } else {
+        progress.next_index = ReceiverChannel<VC>::index_after(progress.next_index);
+        progress.next_slot_addr =
+            progress.next_index == 0
+                ? ReceiverChannel<VC>::first_slot_addr
+                : progress.next_slot_addr + ChannelBufferTraits<ReceiverChannel<VC>::vc, false>::stride_bytes;
+    }
 }
 
 // The sender channel each slot's packet came from, byte k of word w for slot 4w + k, so an aligned group lies in one
@@ -211,7 +231,7 @@ struct SlotSources {
     static constexpr uint32_t num_words = (NUM_SLOTS + slots_per_word - 1) / slots_per_word;
     std::array<uint32_t, num_words> words;
 
-    FORCE_INLINE void set(uint32_t index, uint8_t source) { bytes()[index] = source; }
+    FORCE_INLINE void set(uint32_t index, uint8_t source, uint32_t = 1u) { bytes()[index] = source; }
 
     FORCE_INLINE uint32_t source_of(uint32_t index) const { return bytes()[index]; }
 
@@ -226,6 +246,52 @@ private:
     FORCE_INLINE const uint8_t* bytes() const { return reinterpret_cast<const uint8_t*>(words.data()); }
 };
 
+// PackedChannels VC0 slot metadata (64 B in ReceiverChannelState; 0 B global .bss): records source channel and
+// exact quanta consumed per retired packet across the 32-entry uncredited TRID window.
+struct PackedSlotSources {
+    static constexpr uint32_t RING_CAP = 32;
+    static constexpr uint32_t RING_MASK = RING_CAP - 1;
+
+    alignas(4) uint8_t src_ch[RING_CAP];
+    alignas(4) uint8_t units[RING_CAP];
+
+    FORCE_INLINE void set(uint32_t seq, uint8_t source, uint32_t q) {
+        const uint32_t slot = seq & RING_MASK;
+        src_ch[slot] = source;
+        units[slot] = static_cast<uint8_t>(q);
+    }
+
+    template <typename CreditSender>
+    FORCE_INLINE void credit_one(uint32_t slot, CreditSender& credits) const {
+        credits.accumulate_completion_credit(src_ch[slot], units[slot]);
+    }
+
+    template <uint32_t GROUP_SIZE, typename CreditSender>
+    FORCE_INLINE void credit_group(uint32_t first_slot, uint32_t count, CreditSender& credits) const {
+        if constexpr (GROUP_SIZE == 1) {
+            credit_one(first_slot, credits);
+        } else {
+            if (count == 4u && (first_slot & 3u) == 0) {
+                const uint32_t group = reinterpret_cast<const uint32_t*>(src_ch)[first_slot >> 2];
+                const uint32_t first_src = group & 0xFFu;
+                if (group == first_src * 0x01010101u) {
+                    const uint32_t dq = static_cast<uint32_t>(units[first_slot]) + units[first_slot + 1] +
+                                        units[first_slot + 2] + units[first_slot + 3];
+                    credits.accumulate_completion_credit(static_cast<uint8_t>(first_src), dq);
+                } else {
+                    for (uint32_t k = 0; k < 4; ++k) {
+                        credit_one(first_slot + k, credits);
+                    }
+                }
+            } else {
+                for (uint32_t k = 0; k < count; ++k) {
+                    credit_one(first_slot + k, credits);
+                }
+            }
+        }
+    }
+};
+
 template <size_t VC>
 constexpr ReceiverChannelProgress progress_start() {
     ReceiverChannelProgress progress;
@@ -233,9 +299,11 @@ constexpr ReceiverChannelProgress progress_start() {
     return progress;
 }
 
-// In memory: indexed by ring slot at run time.
 template <size_t VC>
-using SlotSourcesOf = SlotSources<ReceiverChannel<VC>::num_slots>;
+using SlotSourcesOf = std::conditional_t<
+    ReceiverChannel<VC>::is_packed,
+    PackedSlotSources,
+    SlotSources<ReceiverChannel<VC>::num_slots>>;
 
 template <size_t VC>
 struct ReceiverChannelState {
@@ -295,17 +363,18 @@ FORCE_INLINE bool accumulate_first_level_acks(ReceiverChannelProgress& progress,
 // Packets
 // ---------------------------------------------------------------------------------------------------------------------
 
-// The next slot's NoC commands are issued: record its source for the completion credit, count it uncredited, consume
-// its packets-received count (already done at the ack under first-level acks), move on.
+// The next slot's NoC commands are issued: record its source (and units for PACKED) for the completion credit, count it
+// uncredited, consume its packets-received count (already done at the ack under first-level acks), move on.
 template <size_t VC>
-FORCE_INLINE void retire(ReceiverChannelProgress& progress, SlotSourcesOf<VC>& sources, uint8_t source) {
-    sources.set(progress.next_index, source);
+FORCE_INLINE void retire(
+    ReceiverChannelProgress& progress, SlotSourcesOf<VC>& sources, uint8_t source, uint32_t units = 1u) {
+    sources.set(progress.next_index, source, units);
     progress.uncredited++;
     progress.packets_ready--;
     if constexpr (!ReceiverChannel<VC>::first_level_ack) {
         increment_local_update_ptr_val<ReceiverChannel<VC>::packets_received_stream>(-1);
     }
-    advance<VC>(progress);
+    advance<VC>(progress, units);
 }
 
 // Channel-trimming capture and telemetry: a packet of `size` bytes (header included) taken on VC's channel. Telemetry
@@ -472,7 +541,8 @@ FORCE_INLINE bool handle(
     const auto packet = PACKET_HEADER_TYPE::PackedPayloadAndSendType::unpack(header_word);
     auto* const header = reinterpret_cast<tt_l1_ptr PACKET_HEADER_TYPE*>(progress.next_slot_addr);
     if constexpr (ReceiverChannel<VC>::forwards) {
-        auto& routers = downstreams.template of<ReceiverChannel<VC>::forwards_on_vc>();
+        constexpr size_t fwd_vc = ReceiverChannel<VC>::forwards_on_vc;
+        auto& routers = downstreams.template of<fwd_vc>();
         const typename Routing::Route route(route_word);
         // an inter-domain router lands some of it on its partner plane (scatter bank): only the admit and the forward
         // differ, so the rest of the step stays one copy
@@ -483,15 +553,24 @@ FORCE_INLINE bool handle(
                 return false;
             }
         }
-        if (route.forwards() && !partner && !routers.admit(route.forward_to())) {
-            return false;
+        if constexpr (ChannelBufferTraits<fwd_vc>::is_packed) {
+            const uint32_t fwd_units =
+                ChannelBufferTraits<fwd_vc>::units_of(packet.payload_size_bytes + sizeof(PACKET_HEADER_TYPE));
+            if (route.forwards() && !partner && !routers.admit(route.forward_to(), fwd_units)) {
+                return false;
+            }
+        } else {
+            if (route.forwards() && !partner && !routers.admit(route.forward_to())) {
+                return false;
+            }
         }
         if constexpr (ReceiverChannel<VC>::delivers_through_relay) {
             if (route.delivers() && !downstreams.relay.admit()) {
                 return false;
             }
         }
-        const uint8_t trid = ReceiverChannel<VC>::CompletionTrids::of_slot(progress.next_index);
+        const uint8_t trid =
+            ReceiverChannel<VC>::CompletionTrids::of_slot(ReceiverChannel<VC>::trid_slot(progress.next_index));
         const uint32_t size = packet.payload_size_bytes + sizeof(PACKET_HEADER_TYPE);
         note_received<VC>(size);
         if (!is_2d && route.delivers() && route.forwards() &&
@@ -513,9 +592,23 @@ FORCE_INLINE bool handle(
                     if (partner) {
                         scatter_forward_all(
                             downstreams.vc2_scatter, route.forward_to(), progress.next_slot_addr, size, trid);
+                    } else if constexpr (ChannelBufferTraits<fwd_vc>::is_packed) {
+                        routers.forward_all(
+                            route.forward_to(),
+                            progress.next_slot_addr,
+                            size,
+                            trid,
+                            ChannelBufferTraits<fwd_vc>::units_of(size));
                     } else {
                         routers.forward_all(route.forward_to(), progress.next_slot_addr, size, trid);
                     }
+                } else if constexpr (ChannelBufferTraits<fwd_vc>::is_packed) {
+                    routers.forward_all(
+                        route.forward_to(),
+                        progress.next_slot_addr,
+                        size,
+                        trid,
+                        ChannelBufferTraits<fwd_vc>::units_of(size));
                 } else {
                     routers.forward_all(route.forward_to(), progress.next_slot_addr, size, trid);
                 }
@@ -535,9 +628,15 @@ FORCE_INLINE bool handle(
             header,
             packet.payload_size_bytes,
             packet.noc_send_type,
-            ReceiverChannel<VC>::CompletionTrids::of_slot(progress.next_index));
+            ReceiverChannel<VC>::CompletionTrids::of_slot(ReceiverChannel<VC>::trid_slot(progress.next_index)));
     }
-    retire<VC>(progress, sources, source_channel(packet.src_ch_id));
+    if constexpr (ReceiverChannel<VC>::is_packed) {
+        const uint32_t units = ChannelBufferTraits<ReceiverChannel<VC>::vc, true>::units_of(
+            packet.payload_size_bytes + sizeof(PACKET_HEADER_TYPE));
+        retire<VC>(progress, sources, source_channel(packet.src_ch_id), units);
+    } else {
+        retire<VC>(progress, sources, source_channel(packet.src_ch_id));
+    }
     return true;
 }
 
@@ -551,6 +650,11 @@ FORCE_INLINE bool receive(
     uint32_t arrived,
     const ChipCoordinates& my_chip) {
     router_invalidate_l1_cache<ENABLE_RISC_CPU_DATA_CACHE>();
+    if constexpr (ReceiverChannel<VC>::is_packed) {
+        if (progress.uncredited >= PackedSlotSources::RING_CAP) {
+            return false;
+        }
+    }
     if (progress.packets_ready == 0) {
         if constexpr (ReceiverChannel<VC>::first_level_ack) {
             return false;  // nothing acked to process
@@ -679,50 +783,131 @@ FORCE_INLINE void accumulate_completion_credits(
 template <size_t VC, typename CreditSender>
 FORCE_INLINE bool credit_completions(
     ReceiverChannelProgress& progress, const SlotSourcesOf<VC>& sources, bool handled_packet, CreditSender& credits) {
-    constexpr uint32_t completion_group_size = ReceiverChannel<VC>::completion_group_size;
-    constexpr uint32_t num_slots = ReceiverChannel<VC>::num_slots;
-    static_assert(completion_group_size >= 1 && completion_group_size <= 4 && completion_group_size <= num_slots);
-    const uint32_t next_index = progress.next_index;
-    const uint32_t waiting = progress.uncredited;
-    const uint32_t count = slots_due_for_credit<completion_group_size, num_slots>(progress, next_index, handled_packet);
-    if (count == 0) {
-        return false;
-    }
-    constexpr uint32_t proof_checks = completion_group_size == 1 ? 1 : COMPLETION_PROOF_MAX_CHECKS;
-    const uint32_t first = oldest_uncredited<num_slots>(next_index, waiting);
-    if constexpr (credit_this_pass_slot) {
-        // The slot may have been retired this pass, its writes issued just now: order the status read after them
-        // (wait_cmd_bufs_ready). Blackhole never proves this pass's slot: its writes went out a pass or more before,
-        // and under traffic the pass's forward has read the same buffers' ready states first.
-        if (handled_packet) {
-            if constexpr (ReceiverChannel<VC>::forwards) {
-                // Do not spin on the command buffers: a packet that is both forwarded and delivered issues two long
-                // writes, and on a single-ERISC router the wait also stalls the sender (large multicast packets
-                // measured 8-11% slower on a Wormhole Galaxy). The used reads of the ready states still order the
-                // status read after the commands issued so far. While this pass's writes are still being issued,
-                // prove an older slot if one waits (its commands went out a pass or more ago, on its own
-                // transaction ID); otherwise leave the credit to a later pass.
-                const bool local_write_ready = noc_cmd_buf_ready(LOCAL_DELIVERY_NOC, CommandBuffers::local_writes);
-                const bool forward_ready =
-                    noc_cmd_buf_ready(
-                        tt::tt_fabric::edm_to_downstream_noc, CommandBuffers::forward_data[ReceiverChannel<VC>::vc]);
-                if (!(local_write_ready & forward_ready) && waiting <= 1) {
-                    return false;
+    if constexpr (ReceiverChannel<VC>::is_packed) {
+        constexpr uint32_t kGroupSize = ReceiverChannel<VC>::completion_group_size;
+        static_assert(kGroupSize == 1 || kGroupSize == 4);
+        const uint32_t waiting = progress.uncredited;
+        if (waiting == 0) {
+            return false;
+        }
+        const uint32_t first_slot = (progress.next_index - waiting) & PackedSlotSources::RING_MASK;
+        if constexpr (kGroupSize == 1) {
+            const uint32_t first_units = sources.units[first_slot];
+            if constexpr (!ReceiverChannel<VC>::first_level_ack) {
+                constexpr uint32_t kLargeQ = ChannelBufferTraits<ReceiverChannel<VC>::vc, true>::q_max;
+                if (first_units < kLargeQ) {
+                    const uint32_t batch = (first_units >= (kLargeQ >> 1)) ? 2u : 4u;
+                    bool is_due;
+                    if (handled_packet) {
+                        progress.idle_passes_with_partial_group = 0;
+                        is_due = waiting > batch;
+                    } else {
+                        is_due = waiting >= batch ||
+                                 (++progress.idle_passes_with_partial_group >= IDLE_PASSES_BEFORE_PARTIAL_CREDIT);
+                    }
+                    if (!is_due) {
+                        return false;
+                    }
+                    const uint32_t max_count = std::min(waiting - static_cast<uint32_t>(handled_packet), batch);
+                    uint32_t credited = 0;
+                    while (credited < max_count) {
+                        const uint32_t slot = (first_slot + credited) & PackedSlotSources::RING_MASK;
+                        if (!trid_writes_sent(ReceiverChannel<VC>::CompletionTrids::of_slot(slot))) {
+                            break;
+                        }
+                        sources.credit_one(slot, credits);
+                        credited++;
+                    }
+                    if (credited == 0) {
+                        return false;
+                    }
+                    progress.idle_passes_with_partial_group = 0;
+                    progress.uncredited = waiting - credited;
+                    return true;
                 }
+            }
+            // Large packet (q >= q_max) or first-level ack: credit oldest slot immediately once its writes leave.
+            if (handled_packet && waiting <= 1u) {
+                return false;
+            }
+            if (!trid_writes_sent(ReceiverChannel<VC>::CompletionTrids::of_slot(first_slot))) {
+                return false;
+            }
+            progress.idle_passes_with_partial_group = 0;
+            sources.credit_one(first_slot, credits);
+            progress.uncredited = waiting - 1u;
+            return true;
+        } else {
+            bool is_due;
+            if (handled_packet) {
+                progress.idle_passes_with_partial_group = 0;
+                is_due = waiting > kGroupSize;
             } else {
-                while (!noc_cmd_buf_ready(LOCAL_DELIVERY_NOC, CommandBuffers::local_writes));
+                is_due = waiting >= kGroupSize ||
+                         (++progress.idle_passes_with_partial_group >= IDLE_PASSES_BEFORE_PARTIAL_CREDIT);
+            }
+            if (!is_due) {
+                return false;
+            }
+            const uint32_t group_end = (first_slot | (kGroupSize - 1)) + 1;
+            const uint32_t count = std::min(waiting, group_end - first_slot);
+            if (!trid_writes_sent_within<COMPLETION_PROOF_MAX_CHECKS>(
+                    ReceiverChannel<VC>::CompletionTrids::of_slot(first_slot))) {
+                return false;
+            }
+            progress.idle_passes_with_partial_group = 0;
+            sources.template credit_group<kGroupSize>(first_slot, count, credits);
+            progress.uncredited = waiting - count;
+            return true;
+        }
+    } else {
+        constexpr uint32_t completion_group_size = ReceiverChannel<VC>::completion_group_size;
+        constexpr uint32_t num_slots = ReceiverChannel<VC>::num_slots;
+        static_assert(completion_group_size >= 1 && completion_group_size <= 4 && completion_group_size <= num_slots);
+        const uint32_t next_index = progress.next_index;
+        const uint32_t waiting = progress.uncredited;
+        const uint32_t count =
+            slots_due_for_credit<completion_group_size, num_slots>(progress, next_index, handled_packet);
+        if (count == 0) {
+            return false;
+        }
+        constexpr uint32_t proof_checks = completion_group_size == 1 ? 1 : COMPLETION_PROOF_MAX_CHECKS;
+        const uint32_t first = oldest_uncredited<num_slots>(next_index, waiting);
+        if constexpr (credit_this_pass_slot) {
+            // The slot may have been retired this pass, its writes issued just now: order the status read after them
+            // (wait_cmd_bufs_ready). Blackhole never proves this pass's slot: its writes went out a pass or more before,
+            // and under traffic the pass's forward has read the same buffers' ready states first.
+            if (handled_packet) {
+                if constexpr (ReceiverChannel<VC>::forwards) {
+                    // Do not spin on the command buffers: a packet that is both forwarded and delivered issues two long
+                    // writes, and on a single-ERISC router the wait also stalls the sender (large multicast packets
+                    // measured 8-11% slower on a Wormhole Galaxy). The used reads of the ready states still order the
+                    // status read after the commands issued so far. While this pass's writes are still being issued,
+                    // prove an older slot if one waits (its commands went out a pass or more ago, on its own
+                    // transaction ID); otherwise leave the credit to a later pass.
+                    const bool local_write_ready = noc_cmd_buf_ready(LOCAL_DELIVERY_NOC, CommandBuffers::local_writes);
+                    const bool forward_ready =
+                        noc_cmd_buf_ready(
+                            tt::tt_fabric::edm_to_downstream_noc,
+                            CommandBuffers::forward_data[ReceiverChannel<VC>::vc]);
+                    if (!(local_write_ready & forward_ready) && waiting <= 1) {
+                        return false;
+                    }
+                } else {
+                    while (!noc_cmd_buf_ready(LOCAL_DELIVERY_NOC, CommandBuffers::local_writes));
+                }
             }
         }
+        if (!trid_writes_sent_within<proof_checks>(ReceiverChannel<VC>::CompletionTrids::of_slot(first))) {
+            return false;
+        }
+        if constexpr (completion_group_size > 1) {
+            progress.idle_passes_with_partial_group = 0;
+        }
+        accumulate_completion_credits<completion_group_size>(sources, first, count, credits);
+        progress.uncredited = waiting - count;
+        return true;
     }
-    if (!trid_writes_sent_within<proof_checks>(ReceiverChannel<VC>::CompletionTrids::of_slot(first))) {
-        return false;
-    }
-    if constexpr (completion_group_size > 1) {
-        progress.idle_passes_with_partial_group = 0;
-    }
-    accumulate_completion_credits<completion_group_size>(sources, first, count, credits);
-    progress.uncredited = waiting - count;
-    return true;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -891,6 +1076,36 @@ __attribute__((noinline)) void init_channel_streams() {
 // A single-ERISC router's loop takes them whatever channel trimming left it (empty without a receiver channel).
 constexpr bool has_downstream_connections = is_receiver_role || NUM_ACTIVE_ERISCS == 1;
 
+template <bool PACKED, typename Allocs = channel_allocs>
+FORCE_INLINE void init_receiver_channel_buffers() {
+    if constexpr (PACKED) {
+        for_each_index<NUM_RECEIVER_CHANNELS>([](auto rx_c) {
+            constexpr size_t rx = decltype(rx_c)::value;
+            constexpr size_t vc = vc_of_receiver_channel(rx);
+            constexpr uint32_t base = Allocs::template Entry<RECEIVER_TO_ENTRY_IDX[rx]>::base_address;
+            if constexpr (ChannelBufferTraits<vc>::is_packed) {
+                for (size_t j = 0; j < sizeof(PACKET_HEADER_TYPE) / sizeof(uint32_t); ++j) {
+                    reinterpret_cast<volatile uint32_t*>(base)[j] = 0;
+                }
+            } else {
+                constexpr uint32_t slots = RECEIVER_NUM_BUFFERS_ARRAY[rx];
+                uint32_t addr = base;
+                for (uint32_t i = 0; i < slots; ++i) {
+#pragma GCC unroll 1
+                    for (size_t j = 0; j < sizeof(PACKET_HEADER_TYPE) / sizeof(uint32_t); ++j) {
+                        reinterpret_cast<volatile uint32_t*>(addr)[j] = 0;
+                    }
+                    addr += channel_buffer_size;
+                }
+            }
+        });
+    } else {
+        auto receiver_channels =
+            ReceiverChannelBuffersFromAllocs<PACKET_HEADER_TYPE, Allocs, RECEIVER_TO_ENTRY_IDX>::make();
+        receiver_channels.template init<Allocs>(channel_buffer_size, sizeof(PACKET_HEADER_TYPE));
+    }
+}
+
 // Before the Ethernet handshake: the downstream connections for the receiver loop, set up on the receiver's ERISC, and
 // the receiver slot buffers. A template so an absent connection is named only in template-dependent code.
 template <typename Connections = Present<has_downstream_connections, DownstreamConnections, 0>>
@@ -913,9 +1128,7 @@ FORCE_INLINE Connections set_up_channels(const RuntimeArgs& args) {
         if constexpr (udm_mode) {
             init_relay(downstreams.relay, args.relay);
         }
-        auto receiver_channels =
-            ReceiverChannelBuffersFromAllocs<PACKET_HEADER_TYPE, channel_allocs, RECEIVER_TO_ENTRY_IDX>::make();
-        receiver_channels.init<channel_allocs>(channel_buffer_size, sizeof(PACKET_HEADER_TYPE));
+        init_receiver_channel_buffers<vc_packed_channel_enabled[0]>();
         if constexpr (is_inter_domain_rx_relay) {
             init_receive_relay_target(args.inter_domain_receive_relay);
         }

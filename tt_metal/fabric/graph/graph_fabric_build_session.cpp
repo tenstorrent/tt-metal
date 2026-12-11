@@ -328,7 +328,9 @@ GraphFabricBuildSession::GraphFabricBuildSession(FabricContext& fabric_context) 
     throw_if_any(
         "channel buffer",
         buffer_overlaps(
-            *graph_, fabric_context.get_builder_context().get_fabric_router_config().channel_buffer_size_bytes));
+            *graph_,
+            fabric_context.get_builder_context().get_fabric_router_config().channel_buffer_size_bytes,
+            fabric_context.get_builder_context().get_fabric_router_config().channel_buffer_mode_by_vc));
     graph_->eth_chans = bind_eth_channels(graph_->logical, [&](const FabricNodeId& node, RoutingDirection d) {
         const auto it = perimeter_chans.find({node, d});
         return it != perimeter_chans.end() ? it->second

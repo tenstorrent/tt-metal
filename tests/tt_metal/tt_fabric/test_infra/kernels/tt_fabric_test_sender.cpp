@@ -73,7 +73,22 @@ void kernel_main() {
         auto* traffic_config = sender_config->traffic_config_ptrs[0];
         auto* conn = static_cast<EdmSenderType*>(traffic_config->connection_ptr_);
         const uint32_t num_packets = traffic_config->metadata.num_packets;
-        const uint32_t num_warmup = conn->num_buffers_per_channel;
+        const uint32_t total_packet_bytes = traffic_config->payload_size_bytes + sizeof(PACKET_HEADER_TYPE);
+        const uint32_t q = (total_packet_bytes + 127u) >> 7;
+        uint32_t num_warmup;
+        if (conn->is_packed_channel) {
+            // Under Modulo-N_q advance (+q mod n_q), the orbit period from any starting wr_q is exact n_q / gcd(n_q, q).
+            uint32_t a = conn->buffer_size_bytes;
+            uint32_t b = q;
+            while (b != 0) {
+                uint32_t t = a % b;
+                a = b;
+                b = t;
+            }
+            num_warmup = static_cast<uint32_t>(conn->buffer_size_bytes) / a;
+        } else {
+            num_warmup = static_cast<uint32_t>(conn->num_buffers_per_channel);
+        }
 
         traffic_config->template send_packets_stateful<BENCHMARK_MODE>(num_packets, num_warmup);
     };

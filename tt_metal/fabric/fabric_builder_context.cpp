@@ -257,6 +257,11 @@ std::unique_ptr<FabricEriscDatamoverConfig> FabricBuilderContext::create_edm_con
         .arch = fabric_context_.get_hal().get_arch(),
         .vc2_forwards = intermesh_vc_config_.vc2_forwards,
     };
+    if (fabric_tensix_config == FabricTensixConfig::DISABLED) {
+        for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
+            edm_options.channel_buffer_mode_by_vc[vc] = fabric_context_.get_channel_buffer_mode(vc);
+        }
+    }
 
     // MUX/UDM modes are mutually exclusive with VC2 — zero out VC2 channels
     auto sender_channels = max_sender_channels_per_vc_;

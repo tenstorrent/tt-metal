@@ -71,6 +71,16 @@ FORCE_INLINE void increment_local_update_ptr_val(uint8_t stream_id, int32_t val)
         stream_id, STREAM_REMOTE_DEST_BUF_SPACE_AVAILABLE_UPDATE_REG_INDEX, val << REMOTE_DEST_BUF_WORDS_FREE_INC);
 }
 
+// Masked 17-bit signed update: keeps bits [31:23] (REMOTE_DEST_MSG_INFO_BUF_WORDS_FREE_INC) clean on negative values.
+template <uint32_t stream_id>
+FORCE_INLINE void increment_local_update_ptr_val_masked(int32_t val) {
+    constexpr uint32_t width_mask = (1u << REMOTE_DEST_WORDS_FREE_WIDTH) - 1u;
+    NOC_STREAM_WRITE_REG(
+        stream_id,
+        STREAM_REMOTE_DEST_BUF_SPACE_AVAILABLE_UPDATE_REG_INDEX,
+        (static_cast<uint32_t>(val) & width_mask) << REMOTE_DEST_BUF_WORDS_FREE_INC);
+}
+
 template <uint32_t stream_id>
 constexpr FORCE_INLINE uint32_t get_stream_reg_read_addr() {
     return STREAM_REG_ADDR(stream_id, STREAM_REMOTE_DEST_BUF_SPACE_AVAILABLE_REG_INDEX);
