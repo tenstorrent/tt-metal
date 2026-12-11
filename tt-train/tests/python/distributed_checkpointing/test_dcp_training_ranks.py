@@ -21,6 +21,7 @@ runs it.
 """
 
 import os
+import traceback
 
 import pytest
 import torch
@@ -79,13 +80,20 @@ def _seeded_pair_model(rank: int):
 
 @pytest.fixture(scope="module")
 def pair_checkpoint(three_ranks):
-    """A checkpoint ranks 1 and 2 save among themselves, for a test that loads it elsewhere: its path."""
+    """A checkpoint ranks 1 and 2 save among themselves, for a test that loads it elsewhere: its path, and the save's
+    failure as text or None. The save runs when the fixture is set up, before the test's step check, so every load
+    comes after it. A failed save is raised by the test once past that check: raised here, it would leave rank 0
+    waiting in the check alone."""
     rank, root = three_ranks
     path = os.path.join(root, "pair", dcp.step_dir_name(1))
+    failure = None
     if rank in PAIR:
-        model, _, opt, loader = _seeded_pair_model(rank)
-        dcp.save(path, model=model, optimizer=opt, dataloader=loader, header={"step": 1}, ranks=PAIR)
-    return path
+        try:
+            model, _, opt, loader = _seeded_pair_model(rank)
+            dcp.save(path, model=model, optimizer=opt, dataloader=loader, header={"step": 1}, ranks=PAIR)
+        except Exception:  # noqa: BLE001  (raised by the test, after the step check)
+            failure = traceback.format_exc()
+    return path, failure
 
 
 def test_a_rank_whose_mesh_an_unlisted_rank_shares_is_refused_before_any_device_work(three_ranks, expect_error):
@@ -163,6 +171,9 @@ def test_a_group_of_one_restores_the_state_at_its_position_on_another_mesh(three
     rank 1 drew them, hold what position 0, world rank 1, saved. The state of position 1 is not restored, which a
     warning says. Ranks 1 and 2 take no part."""
     rank, _ = three_ranks
+    path, failure = pair_checkpoint
+    if failure is not None:
+        pytest.fail(f"the pair's save failed:\n{failure}")
     if rank != 0:
         return
     local = local_coords()
@@ -175,7 +186,7 @@ def test_a_group_of_one_restores_the_state_at_its_position_on_another_mesh(three
     assert_some_differ(model_shards(params, local), expected_shards)
 
     with pytest.warns(UserWarning, match=r"saved by 2 rank\(s\) and is loaded by 1: .*position\(s\) \[1\] is not"):
-        loaded = dcp.load(pair_checkpoint, model=model, optimizer=opt, dataloader=loader, ranks=[0])
+        loaded = dcp.load(path, model=model, optimizer=opt, dataloader=loader, ranks=[0])
 
     assert loaded.missing == [] and loaded.unexpected == []
     assert_same_shards(model_shards(params, local), expected_shards, "parameters")
