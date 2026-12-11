@@ -152,6 +152,9 @@ def _normalise(mnemonic, operands, function, positions):
     return f"{mnemonic} {_TARGET.sub(repl, operands)}"
 
 
+_PAD_WORDS = ("unimp", "c.unimp", ".insn", ".word", ".short")
+
+
 def _compute(objdump, elf_path):
     result = subprocess.run(
         [objdump, "-d", "--no-show-raw-insn", str(elf_path)],
@@ -178,8 +181,9 @@ def _compute(objdump, elf_path):
         if function in seen or function not in funcs:
             continue
         seen.add(function)
-        body = funcs[function]
-        offsets = {a: a - body[0][0] for a, _, _ in body}
+        # Index positions, not byte offsets, and no pad words: a layout pad (a jump over zero bytes) reads the same.
+        body = [i for i in funcs[function] if i[1] not in _PAD_WORDS]
+        offsets = {a: n for n, (a, _, _) in enumerate(body)}
         lines.append(f"<{function}>")
         lines += [_normalise(m, o, function, offsets) for _, m, o in body]
         todo += [
