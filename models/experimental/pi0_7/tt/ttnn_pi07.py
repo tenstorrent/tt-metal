@@ -186,11 +186,13 @@ class TtPi07:
         self.fused_norm_in = self.fused_resnorm and os.environ.get("PI07_FUSED_NORM_IN", "1") == "1"
         # tt/fused_pmlp.py: sequence-parallel prefix gate|up + GELU-multiply in one kernel streaming the weights from DRAM
         # (GELU-tanh and the multiply run on the pack thread's SFPU, overlapping the next block's matmul)
-        # (x stays in L1 on every core: 160 rows x 2560 bf16 = 819 KB; at 256 rows (subgoals) it does not fit)
-        self.fused_pmlp = self.sp and self.sp_rows <= 160 and os.environ.get("PI07_FUSED_PMLP", "1") == "1"
+        # (x stays in L1 on every core: 160 rows x 2560 bf16 = 819 KB; at 256 rows (subgoals) x comes in bf8, 696 KB)
+        self.fused_pmlp = self.sp and self.sp_rows <= 256 and os.environ.get("PI07_FUSED_PMLP", "1") == "1"
+        self.pmlp_x_dtype = ttnn.bfloat16 if self.sp_rows <= 160 else ttnn.bfloat8_b
         # ... and the first PI07_PMLP_PF K chunks (of 10) of each core's first weight pair read into its ring CB by the
         # prefix attention kernel before it, while attention leaves DRAM idle (0 = off)
-        self.pmlp_pf = int(os.environ.get("PI07_PMLP_PF", "10")) if self.fused_pmlp else 0
+        # (at 256 rows the prefetch's x-sized dummy CB + landing CB does not fit next to the attention's CBs: off)
+        self.pmlp_pf = int(os.environ.get("PI07_PMLP_PF", "10")) if self.fused_pmlp and self.sp_rows <= 160 else 0
         self._pmlp_landed = None  # (chunks, dummy CB bytes) prefetched for the next fused_gate_up_geglu
         # sequence-parallel prefix: residual stream width-sharded ([160, 32] per core on 10 x 8) and each post norm +
         # residual add + next pre norm one fused_res_norm (2 x 26 us of norms / layout conversions / adds per layer)
@@ -1164,7 +1166,8 @@ class TtPi07:
             kvs.append(kv)
             if kv_only:
                 return kvs, None
-            x, h = fused_res_norm(x, a, L["post_attn"], L["pre_ffw"], zero, eps=cfg.eps)  # a: o's sharded output
+            hd = self.pmlp_x_dtype if self.fused_pmlp else ttnn.bfloat16
+            x, h = fused_res_norm(x, a, L["post_attn"], L["pre_ffw"], zero, eps=cfg.eps, h_dtype=hd)  # a: o's output
             m = self._mlp(h, L)
             nxt = (self.lm[i + 1]["in_norm"], zero) if i + 1 < n else ()
             x, h = fused_res_norm(x, m, L["post_ffw"], *nxt, eps=cfg.eps)

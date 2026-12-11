@@ -5,7 +5,8 @@
 // chunks of KX are waited for cumulatively and popped at the end). The weights arrive in reads of UNIT tiles (column
 // 2i over kg k tiles, then column 2i + 1), popped as they are consumed. Per column, the Mt output tiles accumulate over
 // kg in fp32 DST (full sync: 8 fp32 tiles). Group 0 then adds the other groups' fp32 partials (SFPU) and packs
-// bf16 for the writer; groups 1 and 2 pack their fp32 partial.
+// bf16 for the writer; groups 1 and 2 pack their fp32 partial. At Mt > 7 (256 rows) group 0 first spills its sums to
+// the fp32 partial-out CB (unused there) and adds in blocks of 7 rows (one DST tile left as scratch).
 // Compile-time args: Mt, KX, UNIT, NG. Runtime args: kg, is_final
 #include <cstdint>
 
@@ -22,6 +23,8 @@ void kernel_main() {
     const uint32_t kg = get_arg_val<uint32_t>(0);
     const uint32_t is_final = get_arg_val<uint32_t>(1);
     constexpr uint32_t cb_x = 0, cb_w = 1, cb_p = 3, cb_part = 4, cb_out = 16;
+    constexpr bool SPILL = Mt + 1 > 8;  // full-sync fp32 DST holds 8 tiles
+    constexpr uint32_t HB = 7;          // rows per add block in the spill path (+ 1 scratch tile)
     const uint32_t cb_dst = is_final ? cb_out : cb_part;
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_x, cb_w, cb_dst);
@@ -49,6 +52,51 @@ void kernel_main() {
                 w_front += UNIT;
                 w_av -= UNIT;
             }
+        }
+        if (is_final && SPILL) {
+            // Mt + 1 > 8 fp32 DST tiles (256 rows): no scratch tile for the adds. Spill the Mt sums to cb_part (fp32,
+            // unused by group 0's writer), then add the partials in blocks of HB rows, reloading the sums exactly
+            tile_regs_commit();
+            pack_reconfig_data_format(cb_part);
+            cb_reserve_back(cb_part, Mt);
+            tile_regs_wait();
+            for (uint32_t r = 0; r < Mt; ++r) {
+                pack_tile(r, cb_part);
+            }
+            tile_regs_release();
+            cb_push_back(cb_part, Mt);
+            cb_wait_front(cb_part, Mt);
+            cb_wait_front(cb_p, (NG - 1) * Mt);
+            pack_reconfig_data_format(cb_out);
+            for (uint32_t r0 = 0; r0 < Mt; r0 += HB) {
+                const uint32_t nb = Mt - r0 < HB ? Mt - r0 : HB;
+                tile_regs_acquire();
+                reconfig_data_format_srca(cb_part);
+                copy_tile_to_dst_init_short(cb_part);
+                for (uint32_t r = 0; r < nb; ++r) {
+                    copy_tile(cb_part, r0 + r, r);
+                }
+                reconfig_data_format_srca(cb_p);
+                copy_tile_to_dst_init_short(cb_p);
+                add_binary_tile_init();
+                for (uint32_t s = 0; s < NG - 1; ++s) {
+                    for (uint32_t r = 0; r < nb; ++r) {
+                        copy_tile(cb_p, s * Mt + r0 + r, HB);
+                        add_binary_tile(r, HB, r);
+                    }
+                }
+                tile_regs_commit();
+                cb_reserve_back(cb_dst, nb);
+                tile_regs_wait();
+                for (uint32_t r = 0; r < nb; ++r) {
+                    pack_tile(r, cb_dst);
+                }
+                tile_regs_release();
+                cb_push_back(cb_dst, nb);
+            }
+            cb_pop_front(cb_p, (NG - 1) * Mt);
+            cb_pop_front(cb_part, Mt);
+            continue;
         }
         if (is_final) {
             // exact fp32 adds on the SFPU (the partial CB unpacks straight to fp32 DST; an FPU add would round

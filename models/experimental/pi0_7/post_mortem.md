@@ -1733,3 +1733,24 @@ new `full_variant/test_pcc_pi07_full16.py` (4 cameras × 6 MEM frames + 3 subgoa
     referenced through that stage's uncond pass. The busiest denoise chips have no L1 to spare. Fix: deallocate it
     right after its send is enqueued (the queue is in order).
   - `fused_res_norm` CBs 26 / 27 held one tile but were sized Mt: now 1 tile (−4 KB per norm program).
+
+### 2026-12-11: fused prefix MLP kernels at 256 rows (full policy 106.2 -> 104.1 ms)
+
+With subgoals the prefix runs 256 rows per chip, and `fused_pmlp` / `fused_sp_down` were off there (x did not fit in
+L1). A row-0-only harness (traced) split row 0 of the full variant into **53.1 ms of image embedding (the MEM encoder
+alone: 52.6 ms) and 27.6 ms of prefix**.
+- **`fused_pmlp` at 256 rows:** x comes in bf8 (696 KB per core instead of 1.31 MB; `fused_res_norm(h_dtype=)` writes
+  it). Its weight prefetch in the attention kernel stays off at 256 rows (the x-sized dummy CB + landing CB clash with
+  the L1 buffers by 18 KB). Prefix 27.6 -> 26.5 ms.
+- **`fused_sp_down` at 256 rows** fit in L1 but came out wrong (K/V PCC 0.52): group 0 accumulates Mt output tiles in
+  fp32 DST (8 tiles, full sync) and used tile Mt as the scratch for the exact SFPU partial adds, i.e. tile 8 at
+  Mt = 8. It now spills its sums to the fp32 partial-out CB (unused in group 0), reloads them exactly (unpack to
+  fp32 DST) and adds in blocks of 7 rows. 160 rows keep the old path. Prefix 26.5 -> 25.5 ms.
+
+| Full policy, 16 chips (4 cameras × 6 MEM frames + 3 subgoals, 6 states, RTC, CFG) | e2e | row 0 | throughput | Actions PCC (new noise) | d = 0, β = 0 |
+|---|---|---|---|---|---|
+| before | 106.2 ms | 82.0 | 83.9 | 0.99917 (0.99924) | 0.99951 |
+| fused_pmlp, bf8 x | 105.1 | 81.0 | 82.8 | 0.99909 (0.99922) | 0.99946 |
+| **+ fused_sp_down** | **104.1** | **80.0** | **81.8** | **0.99916 (0.99921)** | **0.99952** |
+
+The 4-camera regression (160 rows) is unchanged: 49.3 ms, 0.99952.

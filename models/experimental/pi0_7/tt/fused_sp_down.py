@@ -140,6 +140,7 @@ def fused_sp_down(h, w, memory_config, *, kx=4, unit=8, sx=3, sy=9, ring=4, dept
     )
     u2d = [ttnn.UnpackToDestMode.Default] * 64  # NUM_CIRCULAR_BUFFERS on Blackhole
     u2d[3] = ttnn.UnpackToDestMode.UnpackToDestFp32  # the fp32 partials, added exactly on the SFPU
+    u2d[4] = ttnn.UnpackToDestMode.UnpackToDestFp32  # group 0's spilled sums (Mt > 7), reloaded exactly
     cfg.unpack_to_dest_mode = u2d
     desc = ttnn.ProgramDescriptor(
         kernels=[
