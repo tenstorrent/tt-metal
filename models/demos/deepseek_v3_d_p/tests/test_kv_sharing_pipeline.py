@@ -142,7 +142,7 @@ TRACE_DEVICE_PARAMS = {**DEVICE_PARAMS, "trace_region_size": 256 * 1024 * 1024}
             (4, 4),
             TRACE_DEVICE_PARAMS,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp0",
+            id="torus-x-4x4",
         ),
     ],
     indirect=True,

@@ -360,6 +360,7 @@ class TtPrefillBlock(LightweightModule):
         use_fused_rmsnorm: Optional[bool] = None,
         forward_chunks: int = 1,
         moe_impl: Optional[str] = None,
+        mla_cls: Optional[type] = None,
     ):
         super().__init__()
         # Packed forward (forward_packed): `forward_chunks` chunks of `seq_len` tokens back to back. The
@@ -447,7 +448,10 @@ class TtPrefillBlock(LightweightModule):
         # In chunked prefill the MLA's seq_len sizes the gathered-KV ring buffer (= full per-user
         # cache length), while the block's seq_len is the per-chunk size used by the MoE/FFN dispatch
         # buffers. They are equal in the single-shot path (max_seq_len is None).
-        self.mla = ttMLA(
+        # mla_cls: ttMLA or a model variant's subclass of it that adds a mode of the same layer (GLM-5.4's loop
+        # layers, TtGlm54LoopMLA); None means ttMLA, looked up here at call time rather than bound as the
+        # default at import, so a caller (or test) that replaces this module's ttMLA reaches it.
+        self.mla = (mla_cls or ttMLA)(
             config,
             state_dict.get("mla_weights", {}),  # Empty dict if cache exists
             mesh_device,
@@ -723,6 +727,8 @@ class TtPrefillBlock(LightweightModule):
         ack_layer_idx: Optional[int] = None,
         ack_alias_layer_ids: tuple = (),
         force_kv_only: bool = False,
+        next_step=SAME_CHUNK_NEXT_LAYER,
+        attention: Optional[Callable] = None,
         kv_record: Optional[ttnn.Tensor] = None,
     ):
         """
@@ -766,6 +772,9 @@ class TtPrefillBlock(LightweightModule):
                 sees the ROTATED block-cyclic layout, so the per-chip real-token split depends on
                 BOTH values (see MoeGate.build_padding_config).
             padding_side: "right" or "left"; threaded to the MoE FFN for padding-aware routing.
+            next_step: the sparse-KV dispatch's pre-send target (ttMLA.forward).
+            attention: an attention core run instead of MLA's own (ttMLA.forward), for a model variant's mode of
+                this layer (GLM-5.4's loop pass 2).
             force_kv_only: run this one call KV-only on top of the construction-time flag -- MLA
                 fills the cache and returns, no FFN/MoE, no block output. For MTP's last level.
             kv_record: the chunk's KV record of the layer this one attends to (ttMLA.forward), exactly when
@@ -803,6 +812,8 @@ class TtPrefillBlock(LightweightModule):
             ack_layer_idx=ack_layer_idx,
             ack_alias_layer_ids=ack_alias_layer_ids,
             kv_only=kv_only,
+            next_step=next_step,
+            attention=attention,
             kv_record=kv_record,
         )
 
@@ -1065,11 +1076,13 @@ class TtPrefillBlock(LightweightModule):
         zero_pad_only: bool = False,
         next_step=SAME_CHUNK_NEXT_LAYER,
         new_indices: Optional[bool] = None,
+        attention: Optional[Callable] = None,
         kv_record: Optional[ttnn.Tensor] = None,
     ):
-        """attn_norm -> MLA (KV write) -> pad-zero / ack -> residual. next_step / new_indices: the sparse-KV
-        dispatch's pre-send target and plan freshness (ttMLA.forward). Returns (x + mla_out, this layer's
-        top-k indices or None, kv_intermediates or None); x is None for a kv_only block."""
+        """attn_norm -> MLA (KV write) -> pad-zero / ack -> residual. next_step / new_indices / attention: the
+        sparse-KV dispatch's pre-send target and plan freshness, and the attention core override (ttMLA.forward).
+        Returns (x + mla_out, this layer's top-k indices or None, kv_intermediates or None); x is None for a kv_only
+        block."""
         attn_norm_out = self.attn_norm(x)
         seq_len_local = attn_norm_out.shape[2]
         mla_out = self.mla.forward(
@@ -1088,6 +1101,7 @@ class TtPrefillBlock(LightweightModule):
             force_kv_only=kv_only,
             next_step=next_step,
             new_indices=new_indices,
+            attention=attention,
             kv_record=kv_record,
         )
         kv_intermediates = None

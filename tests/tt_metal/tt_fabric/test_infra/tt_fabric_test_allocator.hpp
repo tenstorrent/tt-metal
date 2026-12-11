@@ -785,7 +785,8 @@ public:
                 const auto& sender = config.senders[i];
 
                 // We split senders that don't have a pinned core + have more configs than the hot state cap
-                if (!sender.core.has_value() && sender.patterns.size() > hot_state_max_configs) {
+                if (!sender.core.has_value() && !sender.is_host_rdma() &&
+                    sender.patterns.size() > hot_state_max_configs) {
                     splittable.push_back(i);
                     largest = std::max(largest, sender.patterns.size());
                 }
@@ -916,6 +917,10 @@ public:
         using RouterChannel = std::tuple<FabricNodeId, RoutingDirection, uint32_t /* link */, uint8_t /* vc */>;
         std::map<RouterChannel, /* num sender cores */ uint32_t> sender_cores_per_router_channel;
         for (const auto& sender : config.senders) {
+            // The host_rdma service sends on its own router channel, not on a worker's
+            if (sender.is_host_rdma()) {
+                continue;
+            }
             const uint8_t vc_id = sender.vc_id.value_or(default_worker_vc_id);
             // A sender core is one client of each channel, however many of its configs use it
             std::set<RoutingDirection> directions;

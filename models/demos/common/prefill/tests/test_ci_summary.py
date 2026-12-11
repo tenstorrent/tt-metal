@@ -43,6 +43,112 @@ def test_metrics_sidecar_splits_the_config_suffix_with_its_layout(tmp_path, monk
         assert (rec["model"], rec["config"]) == (model, config)
 
 
+def _d2d_line(rank, c, start, post, recv, free):
+    where = "slot=- start=-" if start is None else f"slot=0 start={start}"
+    return (
+        f"[1,{rank}]<stderr>: 2026-11-24 | INFO | [pp rank {rank}] D2D_TIMING c={c} {where} "
+        f"post={post:.6f} recv={recv:.6f} free={free:.6f}\n"
+    )
+
+
+def _write_stage_logs(root, offsets, warmup=2, chunks=3, chunk_size=10):
+    """offsets[rank] = (post, recv, free) seconds past each chunk's whole second; one warmup request of `warmup`
+    chunks first, then the measured request of `chunks`, then the shutdown record."""
+    for rank, (post, recv, free) in offsets.items():
+        log = root / "runner" / "1" / f"rank.{rank}" / "stderr"
+        log.parent.mkdir(parents=True)
+        lines = [f"[pp rank {rank}/{len(offsets)}] mesh=(8, 4) layers=[{rank}, {rank + 1}) is_first=x\n"]
+        starts = [i * chunk_size for i in range(warmup)] + [i * chunk_size for i in range(chunks)] + [None]
+        for c, start in enumerate(starts):
+            t = float(c)
+            lines.append(_d2d_line(rank, c, start, t + post, t + recv, t + free))
+        log.write_text("".join(lines))
+
+
+def test_stage_metrics_reads_each_rank_clock_and_takes_the_smaller_side_of_a_boundary(tmp_path):
+    from models.demos.common.prefill.runners.ci.summarize_ci_run import _stage_metrics, _stage_records
+
+    # Per chunk (one second apart): rank 0 hands off at +0.0 and its link is free at +0.2; rank 1 receives 50 ms after
+    # it posts at +0.5; rank 2 receives 200 ms after it posts at +0.7. So:
+    #   rank 0: fwd = 1.0 - 0.2 = 800 ms, send = 200 ms;  rank 1: recv = 50 ms, send = 0.6 - 0.5 = 100 ms
+    #   rank 2: recv = 200 ms;  boundary 0->1 = min(200, 50) = 50 ms, 1->2 = min(100, 200) = 100 ms
+    _write_stage_logs(tmp_path, {0: (0.0, 0.1, 0.2), 1: (0.5, 0.55, 0.6), 2: (0.7, 0.9, 0.95)})
+    records, stages, notes = _stage_records(tmp_path, real_chunks=3, chunk_size=10)
+    assert notes == [] and sorted(records) == [0, 1, 2]
+    assert stages[1] == "layers=[1, 2)"
+    lines, rec = _stage_metrics(records, stages, notes, chunk_size=10, probe_chunks={0, 2})
+    cell = rec["d2d_stage_ms"]["0"]["@10"]
+    assert round(cell["fwd"], 3) == 800.0 and round(cell["cycle"], 3) == 1000.0 and round(cell["send"], 3) == 200.0
+    assert "recv" not in cell
+    assert round(rec["d2d_stage_ms"]["2"]["@30"]["recv"], 3) == 200.0 and "send" not in rec["d2d_stage_ms"]["2"]["@30"]
+    assert round(rec["boundary_ms"]["0->1"]["@30"]["transfer"], 3) == 50.0
+    assert round(rec["boundary_ms"]["1->2"]["@10"]["transfer"], 3) == 100.0
+    assert any(line.startswith("  0->1") for line in lines)
+
+
+# The GLM-5.4 SC4 runner's startup lines, verbatim from a CI run at the PR head (mpirun's tag kept): the stage and
+# host within it come before the mesh.
+_MERGED_RANK_LINES = (
+    "[1,0]<stdout>: [pp rank 0/4] stage=0/4 host_rank=0 mesh=(8, 4) passes=[0, 26) loop_passes=() layers=[0, 26) "
+    "is_first=True is_last=False chunk_size=5120 forward_chunks=1 max_seq_len=1064960 num_users=32",
+    "[1,1]<stdout>: [pp rank 1/4] stage=1/4 host_rank=0 mesh=(8, 4) passes=[26, 54) loop_passes=(1,) layers=[26, 54) "
+    "is_first=False is_last=False chunk_size=5120 forward_chunks=1 max_seq_len=1064960 num_users=32",
+    "[1,2]<stdout>: [pp rank 2/4] stage=2/4 host_rank=0 mesh=(8, 4) passes=[54, 82) loop_passes=(2,) layers=[26, 54) "
+    "is_first=False is_last=False chunk_size=5120 forward_chunks=1 max_seq_len=1064960 num_users=32",
+    "[1,3]<stdout>: [pp rank 3/4] stage=3/4 host_rank=0 mesh=(8, 4) passes=[82, 106) loop_passes=() layers=[54, 78) "
+    "is_first=False is_last=True chunk_size=5120 forward_chunks=1 max_seq_len=1064960 num_users=32",
+)
+
+
+def test_stage_records_read_the_stage_from_the_runner_line_with_stage_and_host(tmp_path):
+    from models.demos.common.prefill.runners.ci.summarize_ci_run import _stage_records
+
+    _write_stage_logs(tmp_path, {rank: (0.0, 0.1, 0.2) for rank in range(4)})
+    for rank, line in enumerate(_MERGED_RANK_LINES):
+        log = tmp_path / "runner" / "1" / f"rank.{rank}" / "stderr"
+        log.write_text(line + "\n" + "".join(log.read_text().splitlines(True)[1:]))
+    records, stages, notes = _stage_records(tmp_path, real_chunks=3, chunk_size=10)
+    assert notes == [] and sorted(records) == [0, 1, 2, 3]
+    assert stages == {
+        0: "passes=[0, 26) loop_passes=() layers=[0, 26)",
+        1: "passes=[26, 54) loop_passes=(1,) layers=[26, 54)",
+        2: "passes=[54, 82) loop_passes=(2,) layers=[26, 54)",
+        3: "passes=[82, 106) loop_passes=() layers=[54, 78)",
+    }
+
+
+# A looped rank's setup line carries its pass positions between the mesh and its layers; each stage counts the
+# positions it runs (stages 1 and 2 build the same layers for loop passes 1 and 2). The GLM-5.4 SC4 lines above, with
+# the fields the runner now appends; without stage=, ranks group by their pass positions, not their shared layers.
+@pytest.mark.parametrize("with_stage", [True, False])
+def test_setup_line_of_a_looped_model(tmp_path, with_stage):
+    import re
+
+    from models.demos.common.prefill.runners.ci.summarize_ci_run import _setup_from_logs
+
+    lines = [line + " sp=8 tp=4 sp_axis=0 traced=1\n" for line in _MERGED_RANK_LINES]
+    if not with_stage:
+        lines = [re.sub(r"stage=\d+/\d+ host_rank=\d+ ", "", line) for line in lines]
+    (tmp_path / "stdout").write_text("".join(lines))
+    assert _setup_from_logs(tmp_path) == (
+        "4 stages x [8,4] (SP8 on mesh axis 0, TP4), 106 layers as 26+28+28+24, 32 slots, "
+        "5120-token chunks, 1 per forward, traced"
+    )
+
+
+def test_stage_records_leave_out_a_rank_without_an_end_or_with_foreign_chunks(tmp_path):
+    from models.demos.common.prefill.runners.ci.summarize_ci_run import _stage_records
+
+    _write_stage_logs(tmp_path, {0: (0.0, 0.1, 0.2), 1: (0.5, 0.55, 0.6)})
+    log = tmp_path / "runner" / "1" / "rank.1" / "stderr"
+    log.write_text("".join(line for line in log.read_text().splitlines(True) if "slot=-" not in line))
+    records, _, notes = _stage_records(tmp_path, real_chunks=3, chunk_size=10)
+    assert sorted(records) == [0] and "rank 1: no shutdown record" in notes[0]
+    # Asking for more chunks than the request holds reaches into the warmup: not the request's chunks in order.
+    records, _, notes = _stage_records(tmp_path, real_chunks=4, chunk_size=10)
+    assert records == {} and "rank 0: its last 4 chunks" in notes[0]
+
+
 def test_perf_summary_and_gate_name_what_ran(tmp_path, monkeypatch):
     import json
     import sys
@@ -58,13 +164,13 @@ def test_perf_summary_and_gate_name_what_ran(tmp_path, monkeypatch):
         "".join(
             f"[1,{r}]<stdout>: [pp rank {r}/8] stage={r}/8 host_rank=0 mesh=(4, 4) "
             f"layers=[{12 * r}, {min(12 * r + 12, 93)}) is_first={r == 0} is_last={r == 7} "
-            "chunk_size=2560 forward_chunks=4 max_seq_len=1064960 num_users=87 sp=4 tp=4 sp_axis=1 traced=1\n"
+            "chunk_size=2560 forward_chunks=4 max_seq_len=1064960 num_users=87 sp=4 tp=4 sp_axis=0 traced=1\n"
             for r in range(8)
         )
     )
     setup = _setup_from_logs(logs)
     assert setup == (
-        "8 stages x [4,4] (SP4 on mesh axis 1, TP4), 93 layers as 12+12+12+12+12+12+12+9, 87 slots, "
+        "8 stages x [4,4] (SP4 on mesh axis 0, TP4), 93 layers as 12+12+12+12+12+12+12+9, 87 slots, "
         "2560-token chunks, 4 per forward (packed), traced"
     )
     lines, rec = _perf_metrics(_packed_spans(40, 4, 0.2, tail_s=0.2), 2560, 8, {39}, chunks_per_forward=4, setup=setup)
@@ -345,7 +451,7 @@ def test_a_stage_on_two_ranks_counts_once(tmp_path, stage_field):
         head.append(
             f"[1,{r}]<stdout>: [pp rank {r}/4] {tag}mesh=(4, 4) layers=[{lo}, {hi}) is_first={r == 0} "
             f"is_last={r == 3} chunk_size=2560 forward_chunks=1 max_seq_len=1064960 num_users=55 sp=4 tp=4 "
-            "sp_axis=1 traced=1\n"
+            "sp_axis=0 traced=1\n"
         )
     log.write_text("".join(head) + "".join(l for l in log.read_text().splitlines(True) if "[pp rank" not in l))
     assert _stage_ranges(logs) == [(0, 12), (12, 24), (24, 33)]
@@ -364,7 +470,8 @@ def test_packed_stage_times_are_per_chunk(tmp_path):
     rec = _measure(logs, 38, 4)
     assert rec["stage_ms"]["@95k"] == pytest.approx([30.0, 25.0], abs=0.2)
     assert rec["chunk_time_ms"]["@95k"] == pytest.approx(55.0, abs=0.2)
-    per_forward = _stage_times(_spans_from_logs(logs, 38), _stage_ranges(logs), 4)
+    per_forward, split = _stage_times(_spans_from_logs(logs, 38), _stage_ranges(logs), 4)
+    assert split
     assert per_forward[37][0] == pytest.approx([60.0, 50.0], abs=0.2)  # chunks 36 and 37
 
 
@@ -409,6 +516,32 @@ def test_scaling_report_shows_an_unmeasured_probe_as_missing_and_drops_an_unmeas
     assert [row[0] for row in _rows(unmeasured, unmeasured)] == ["throughput @1M"]
 
 
+# A looped model's pass-2 stage logs the loop's layers but acks under ids past the model's layers, so its stages
+# cannot be split by layer range: chunk_time is n/a, not the pass-1 stage's acks counted twice. Its latency (first to
+# last layer ack) needs no split and is still reported.
+def test_a_looped_model_has_no_stage_split(tmp_path):
+    from models.demos.common.prefill.runners.ci.summarize_ci_run import _perf_metrics, _spans_from_logs, _stage_ranges
+
+    logs = _pipeline_logs(tmp_path / "logs", _uniform([100.0, 100.0], [4, 4]))
+    assert _stage_ranges(logs) == [(0, 4), (4, 8)]
+    log = logs / "log"
+    log.write_text(
+        log.read_text().replace("mesh=(4, 4) layers=[4, 8)", "mesh=(4, 4) passes=[4, 8) loop_passes=(2,) layers=[0, 4)")
+    )
+    assert _stage_ranges(logs) == []
+    rec = _measure(logs)
+    assert rec["chunk_time_ms"]["@100k"] != rec["chunk_time_ms"]["@100k"]
+    # Two 100 ms stages back to back, every forward queued at the start: each forward's first ack comes 100 ms after
+    # the previous one's, its last 200 ms after its first ack minus one layer (stage 0's first layer, 25 ms).
+    assert rec["latency_ms"]["@100k"] == pytest.approx(175.0, abs=0.5)
+    assert len(rec["latency_curve_ms"]) == 40 and all(
+        v == pytest.approx(175.0, abs=0.5) for v in rec["latency_curve_ms"]
+    )
+    lines, _ = _perf_metrics(_spans_from_logs(logs, 40), 2560, 2, {39}, stages=_stage_ranges(logs))
+    assert "a looped model" in next(line for line in lines if line.startswith("chunk_time"))
+    assert any(line.startswith("  latency") and "175." in line for line in lines)
+
+
 # The last stage's time covers its auxiliary tail (an MTP level acks once per decode level, past the last trunk
 # layer): trunk's last ack -> tail's last ack, once, however many tail acks.
 @pytest.mark.parametrize("tail_ms", [(), (6.0,), (2.0, 2.0, 2.0)])
@@ -427,7 +560,7 @@ def test_a_packed_forward_divides_its_tail_by_its_chunks(tmp_path):
     )
     rec = _measure(logs, 38, 4)
     assert rec["stage_ms"]["@95k"] == pytest.approx([30.0, 27.0], abs=0.2)
-    per_forward = _stage_times(_spans_from_logs(logs, 38), _stage_ranges(logs), 4)
+    per_forward, _split = _stage_times(_spans_from_logs(logs, 38), _stage_ranges(logs), 4)
     assert per_forward[37][0] == pytest.approx([60.0, 54.0], abs=0.2)  # chunks 36 and 37
 
 
@@ -443,7 +576,7 @@ def _rank_lines(ranks, tags):
     return "".join(
         f"[1,{r}]<stdout>: [pp rank {r}/{len(ranks)}] {tags[r]}mesh=(4, 4) layers=[{lo}, {hi}) is_first={r == 0} "
         f"is_last={r == len(ranks) - 1} chunk_size=2560 forward_chunks=1 max_seq_len=1064960 num_users=55 sp=4 "
-        "tp=4 sp_axis=1 traced=1\n"
+        "tp=4 sp_axis=0 traced=1\n"
         for r, (_stage, lo, hi) in enumerate(ranks)
     )
 

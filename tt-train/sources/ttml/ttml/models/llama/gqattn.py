@@ -10,6 +10,7 @@ from typing import Callable, Optional
 
 import ttnn
 import ttml
+from ttml._mesh import context_parallel_axis
 from ttml.common.utils import scaled_dot_product_attention_auto
 from ttml.modules import AbstractModuleBase, LinearLayer, ColumnParallelLinear, RowParallelLinear, RunMode
 
@@ -27,6 +28,8 @@ class GroupedQueryAttention(AbstractModuleBase):
     ``use_composite_sdpa`` selects ``scaled_dot_product_attention_composite`` for the
     forward without a KV cache; it also accepts non-broadcast masks such as ``(B, 1, S, S)``.
     The KV-cache forward picks the fused SDPA for a ``[1, 1, S, S]`` mask and the composite otherwise.
+    When the parallelism context has CP at construction, the forward without a KV cache runs ``ring_attention_sdpa``
+    over the context-parallel axis, as the RoPE tables built then hold the CP positions.
     """
 
     def __init__(
@@ -55,11 +58,14 @@ class GroupedQueryAttention(AbstractModuleBase):
         self.embedding_size = embedding_size
         self.dropout_prob = dropout
         self.rope_params = rope_params
-        self.sdpa_op = (
-            ttml.ops.attention.scaled_dot_product_attention_composite
-            if use_composite_sdpa
-            else ttml.ops.attention.scaled_dot_product_attention
-        )
+        if context_parallel_axis() is not None:
+            if use_composite_sdpa:
+                raise ValueError("use_composite_sdpa is not supported under context parallelism")
+            self.sdpa_op = ttml.ops.distributed.ring_attention_sdpa
+        elif use_composite_sdpa:
+            self.sdpa_op = ttml.ops.attention.scaled_dot_product_attention_composite
+        else:
+            self.sdpa_op = ttml.ops.attention.scaled_dot_product_attention
 
         head_dim = embedding_size // num_heads
         # Fused Q+K+V: on one device the rows are [Q | K | V]. Under TP, device d takes a contiguous

@@ -23,6 +23,7 @@ from models.demos.common.prefill.adapter import (
     adapter_of_model_config,
     get_adapter,
 )
+from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import glm_5_3_hf_config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import kimi_k3_1_hf_config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import kimi_k3_hf_config
@@ -220,8 +221,8 @@ def _params(first_layer_idx=0, num_layers=35, **overrides) -> PrefillRunParams:
         gate_mode_name="GPT_DEVICE",
         kv_only_last_layer=False,
         weight_cache_path=None,
-        sp_axis=int(env["PREFILL_SP_AXIS"]),
-        tp_axis=1 - int(env["PREFILL_SP_AXIS"]),
+        sp_axis=SP_AXIS,
+        tp_axis=TP_AXIS,
         tp_shard_kv=env["PREFILL_TP_SHARD_KV"] == "1",
     )
     fields.update(overrides)
@@ -231,7 +232,8 @@ def _params(first_layer_idx=0, num_layers=35, **overrides) -> PrefillRunParams:
 def test_manifest_selects_the_adapter_on_4x4_stages():
     env = _manifest_env()
     assert type(get_adapter(env["PREFILL_MODEL"])) is MistralLarge4Adapter
-    assert (env["PREFILL_SP"], env["PREFILL_TP"], env["PREFILL_SP_AXIS"]) == ("4", "4", "0")
+    assert (env["PREFILL_SP"], env["PREFILL_TP"]) == ("4", "4")
+    assert "PREFILL_SP_AXIS" not in env  # SP is always on mesh axis 0 (runner_utils.SP_AXIS)
     assert env["PREFILL_SCALED_FP8_KV_CACHE"] == "1"
     assert all(isinstance(value, str) for value in env.values())
 

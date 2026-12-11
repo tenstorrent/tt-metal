@@ -104,7 +104,7 @@ def _host(t, mesh_device):
             (4, 4),
             DEVICE_PARAMS,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp0",
+            id="torus-x-4x4",
         ),
     ],
     indirect=True,

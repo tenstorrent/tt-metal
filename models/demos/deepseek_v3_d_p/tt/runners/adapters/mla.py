@@ -62,6 +62,9 @@ class MLAPrefillAdapter(PrefillModelAdapter):
     # Missing TTNN cache pieces are converted from the HF checkpoint (PREFILL_HF_MODEL) at start-up, which needs the
     # DeepSeek-V3 HF key layout (see tt/runners/weight_categories.py). A model whose checkpoint differs sets False.
     builds_missing_weight_cache = True
+    # Model name the TTNN weight-cache directory is named after; None = ``name``. A variant that reads another
+    # model's cache unchanged (GLM-5.4 reads GLM-5.3's) names that model, so no directory of its own is created.
+    weight_cache_model: Optional[str] = None
 
     def fabric_payload_size(self) -> int:
         from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import moe_fabric_payload_size
@@ -101,7 +104,8 @@ class MLAPrefillAdapter(PrefillModelAdapter):
             # A [RING,RING] seam stage's mesh spans two hosts, so this process sees only its own half of the
             # chips; the cache is keyed by the stage mesh, which every stage of the run shares.
             num_devices = int(mesh_shape[0]) * int(mesh_shape[1])
-        path = Path(env_cache) / f"{self.name}_{arch}_{num_devices}dev" / self.weight_cache_key(mesh_shape, sp_axis)
+        model = self.weight_cache_model or self.name
+        path = Path(env_cache) / f"{model}_{arch}_{num_devices}dev" / self.weight_cache_key(mesh_shape, sp_axis)
         path.mkdir(parents=True, exist_ok=True)
         return path
 
@@ -134,6 +138,11 @@ class MLAPrefillAdapter(PrefillModelAdapter):
             )
         )
 
+    def kv_cache_slot_rows(self, hf_config, params) -> tuple[int, bool]:
+        """(positions per cache slot, whether each slot must start on DRAM bank 0) of the DSA caches
+        (allocate_dsa_kv_caches): ``max_seq_len`` slots, aligned for the paged KV migration that reads them."""
+        return params.max_seq_len, True
+
     def allocate_dsa_kv_caches(self, *, mesh_device, hf_config, params: PrefillRunParams) -> MlaKvCaches:
         """The caches of a sparse (DSA) MLA stage (GLM-5.3, Mistral Large 4), for their allocate_kv_cache. Two device
         caches, returned as a KvCaches tuple (the runner hands the whole tuple to every runtime call; the runtime
@@ -150,9 +159,10 @@ class MLAPrefillAdapter(PrefillModelAdapter):
             ``TtIndexer``). Like the KVPE cache it holds THIS pipeline stage only, so its slots are
             numbered from this stage's first full layer and the migration table needs no extra stride.
             ``full_indexer_rank`` degenerates to the layer count without an ``indexer_types`` map
-            (every layer is full).
+            (every layer is full). None on a stage of only shared layers (GLM-5.4's loop pass-2 stage): it runs no
+            indexer.
 
-        The engine owns both, exactly like the dense KVPE cache."""
+        Each slot holds kv_cache_slot_rows' positions. The engine owns both, exactly like the dense KVPE cache."""
         import ttnn
         from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank
         from models.demos.deepseek_v3_d_p.tt.mtp_prefill.utils import enable_mtp_indexer_slot
@@ -165,33 +175,38 @@ class MLAPrefillAdapter(PrefillModelAdapter):
         if params.mtp_levels:
             enable_mtp_indexer_slot(hf_config)
 
+        seq_len, bank_aligned = self.kv_cache_slot_rows(hf_config, params)
         kvpe_cache = init_mla_kv_cache(
             cache_format=self.resolve_sparse_kv_cache_format(params.sparse_kv_cache_format),
             hf_config=hf_config,
             mesh_device=mesh_device,
-            seq_len=params.max_seq_len,
+            seq_len=seq_len,
             mesh_shape=list(params.mesh_shape),
             sp_axis=params.sp_axis,
             num_kvpe_cache_layers=params.num_layers + mtp_levels,
             num_users=self.kv_cache_slots(params),
             tp_axis=kv_tp_axis,
-            bank_aligned=True,
+            bank_aligned=bank_aligned,
         )
         first_full = full_indexer_rank(hf_config, params.first_layer_idx)
         num_index_layers = (
             full_indexer_rank(hf_config, params.first_layer_idx + params.num_layers + mtp_levels) - first_full
         )
-        index_cache = init_kvpe_cache(
-            kvpe_cache_head_dim=hf_config.index_head_dim,
-            mesh_device=mesh_device,
-            seq_len=params.max_seq_len,
-            mesh_shape=list(params.mesh_shape),
-            sp_axis=params.sp_axis,
-            num_kvpe_cache_layers=num_index_layers,
-            num_users=self.kv_cache_slots(params),
-            dtype=ttnn.bfloat8_b,
-            tp_axis=kv_tp_axis,
-            bank_aligned=True,
+        index_cache = (
+            None
+            if num_index_layers == 0
+            else init_kvpe_cache(
+                kvpe_cache_head_dim=hf_config.index_head_dim,
+                mesh_device=mesh_device,
+                seq_len=seq_len,
+                mesh_shape=list(params.mesh_shape),
+                sp_axis=params.sp_axis,
+                num_kvpe_cache_layers=num_index_layers,
+                num_users=self.kv_cache_slots(params),
+                dtype=ttnn.bfloat8_b,
+                tp_axis=kv_tp_axis,
+                bank_aligned=bank_aligned,
+            )
         )
         return MlaKvCaches(kvpe=kvpe_cache, index=index_cache)
 
@@ -222,7 +237,7 @@ class MLAPrefillAdapter(PrefillModelAdapter):
         passes it into each runtime call; the runtime knows the layout to read/write it."""
         from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
         from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
-        from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime, TtPrefillRuntimeConfig
+        from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntimeConfig
 
         # Per-axis CCL topology derived from the opened fabric: Ring on a physically-wrapped axis
         # (FABRIC_2D_TORUS_{X,Y,XY}), Linear otherwise. Querying the active fabric keeps topology
@@ -265,6 +280,15 @@ class MLAPrefillAdapter(PrefillModelAdapter):
             build_missing_cache=self.builds_missing_weight_cache,
             hf_model_path=self.hf_model_path,
         )
+        return self._new_runtime(
+            mesh_device=mesh_device, hf_config=hf_config, params=params, runtime_config=runtime_config
+        )
+
+    def _new_runtime(self, *, mesh_device, hf_config, params: PrefillRunParams, runtime_config):
+        """The runtime over ``runtime_config`` (cache-only: empty state_dict). A model with its own runtime class
+        (GLM-5.4) overrides this."""
+        from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+
         return TtPrefillRuntime(
             mesh_device=mesh_device,
             hf_config=hf_config,

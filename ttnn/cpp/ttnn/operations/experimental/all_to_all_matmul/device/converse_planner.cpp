@@ -9,7 +9,7 @@
 #include <set>
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/memory/tensor/tensor_types.hpp>
 #include <tt-metalium/utils/work_split.hpp>
@@ -134,7 +134,8 @@ Geometry make_geometry(const Tensor& input_tensor, const Tensor& weight, uint32_
     const auto max_payload = static_cast<uint32_t>(tt::tt_fabric::get_tt_fabric_max_payload_size_bytes());
     g.tiles_per_packet = std::min({g.Nt, kScatterMaxChunks, max_payload / g.out_tile_bytes});
     TT_FATAL(g.tiles_per_packet >= 1, "fabric payload smaller than one tile");
-    g.l1_alignment = tt::tt_metal::hal::get_l1_alignment();
+    g.l1_alignment =
+        tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).node_local_mem_alignment();
     g.packets_per_head = 0;
     for (uint32_t mb = 0; mb < g.num_mt_blocks; ++mb) {
         const uint32_t rows = std::min(kMtBlock, g.Mt - (mb * kMtBlock));

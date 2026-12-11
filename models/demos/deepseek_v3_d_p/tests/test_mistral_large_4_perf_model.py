@@ -182,11 +182,14 @@ def test_anchors_are_the_in_tree_tables():
     from models.demos.deepseek_v3_d_p.tests.moe_block.test_moe_block_models import BLOCK_US
     from models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla_perf import _TARGETS_MS
 
-    assert pm.MOE_BLOCK_US["mistral_large_4"] == BLOCK_US["mistral_large_4-4x4-sp0-2560"]
-    assert pm.MOE_BLOCK_US["glm_5_3"] == BLOCK_US["glm53-4x4-sp1-2560"]
+    assert pm.MOE_BLOCK_US["mistral_large_4"] == BLOCK_US["mistral_large_4-4x4-2560"]
+    assert pm.MOE_BLOCK_US["glm_5_3"] == BLOCK_US["glm53-4x4-2560"]
     warm_traced, long_traced = 1, 3  # (warm untraced, warm traced, long untraced, long traced)
     rows = _TARGETS_MS["Galaxy 4x4"]
-    assert pm.GLM53_MLA_4X4_MS["full"] == (rows["glm_5_3"][warm_traced], rows["glm_5_3"][long_traced])
+    assert pm.GLM53_MLA_4X4_MS["full"][0] == rows["glm_5_3"][warm_traced]
+    # The long full point is the gathering one, no longer in the table: "Galaxy 4x4" "glm_5_3" long traced up to
+    # 1575029e5d4 (#69249), before #68628 re-centred it to 3.56 ms for full-layer KV dispatch from 165K.
+    assert pm.GLM53_MLA_4X4_MS["full"][1] == 5.99
     assert pm.GLM53_MLA_4X4_MS["shared"] == (
         rows["glm_5_3-no_indexer"][warm_traced],
         rows["glm_5_3-no_indexer"][long_traced],

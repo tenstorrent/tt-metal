@@ -512,7 +512,7 @@ def _run_eltwise_binary_dest_reuse_test(
     ],
     mathop=DEST_REUSE_MATH_OPS,
     formats=get_dest_reuse_formats,
-    dest_acc=[DestAccumulation.No],
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
     dest_sync=[DestSync.Half],
     unpack_to_dest=[False],
     math_fidelity=lambda formats, mathop: get_valid_math_fidelities(formats, mathop),

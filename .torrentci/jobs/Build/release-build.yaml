@@ -25,19 +25,14 @@ jobs:
             memory: 32Gi
             ephemeral-storage: 150Gi
     env:
-      - name: CMAKE_BUILD_PARALLEL_LEVEL
-        value: '16'
+      CMAKE_BUILD_PARALLEL_LEVEL: '16'
       # Hash the compiler, not its mtime, so hits survive image rebuilds.
-      - name: CCACHE_COMPILERCHECK
-        value: content
+      CCACHE_COMPILERCHECK: content
       # Keeps cache keys path-independent.
-      - name: CCACHE_BASEDIR
-        value: /workspace
-      - name: CPM_SOURCE_CACHE
-        value: /workspace/.cpmcache
-      # Keep git in cached sources (no .git) from finding tt-metal's repo.
-      - name: GIT_CEILING_DIRECTORIES
-        value: /workspace/.cpmcache
+      CCACHE_BASEDIR: /workspace
+      CPM_SOURCE_CACHE: /workspace/.cpmcache
+      # A downloaded source without its own .git must not find tt-metal's repo above it.
+      GIT_CEILING_DIRECTORIES: /workspace/.cpmcache
     # No keyed CPM cache (interim until the source mirror retires it, tenstorrent/torrentci#2990):
     # a restore only ever found a stale main entry, and a save was never read back (#5428).
     artifacts:
@@ -58,53 +53,15 @@ jobs:
         shell:
           run:
             - ccache -z
-      - id: cpm-cache
-        kind: shell
-        shell:
-          # Bash is the default step shell, so a failing cat or sha256sum fails the step instead of hashing empty input.
-          run:
-            # Key the CPM source cache on every file that declares a CPM dependency.
-            - >-
-              cat cmake/CPM.cmake third_party/CMakeLists.txt third_party/*.patch
-              tt_metal/third_party/CMakeLists.txt tt_metal/third_party/tracy/cmake/CPM.cmake
-              tt_metal/third_party/tracy/cmake/vendor.cmake tt_metal/third_party/umd/cmake/CPM.cmake
-              tt_metal/third_party/umd/third_party/CMakeLists.txt tt-train/cmake/CPM.cmake
-              tt-train/cmake/dependencies.cmake
-              | sha256sum | cut -d' ' -f1 > /tmp/cpm-deps.sha256
-            - >-
-              if [ ! -f .cpmcache/.deps.sha256 ]; then echo "CPM cache: miss";
-              elif cmp -s .cpmcache/.deps.sha256 /tmp/cpm-deps.sha256; then
-              echo "CPM cache: hit, $(du -sh .cpmcache | cut -f1)"; touch /tmp/cpm-unchanged;
-              else echo "CPM cache: dependencies changed, dropping it"; rm -rf .cpmcache; fi
-            - mkdir -p .cpmcache && cp /tmp/cpm-deps.sha256 .cpmcache/.deps.sha256
       - id: configure
         kind: shell
         shell:
-          # Bash is the default step shell, so a failing stage in the pipelines below fails the step.
           run:
             - >-
-              configure() { ./build_metal.sh --build-dir build --build-type Release
+              ./build_metal.sh --build-dir build --build-type Release
               --toolchain-path cmake/x86_64-linux-clang-20-libstdcpp-toolchain.cmake
               --build-all --enable-ccache --configure-only
-              --use-system-sfpi --disable-profiler; }
-            - configure
-            # After a fresh download, normalise the tree the way the cache
-            # stores it (no .git, symlinks or sparse files) and reconfigure, so
-            # ccache keys match later restored runs. Dropping .git changes no
-            # dependency version: google/benchmark and flatbuffers read `git describe`
-            # but fall back to their release numbers, and GIT_CEILING_DIRECTORIES
-            # keeps them from finding tt-metal's .git.
-            - if [ -f /tmp/cpm-unchanged ]; then exit 0; fi
-            - find .cpmcache -name .git -prune -exec rm -rf {} +
-            - >-
-              find .cpmcache -type l -print0 | while IFS= read -r -d '' l; do
-              t=$(readlink -f "$l") && rm "$l" && cp -rL "$t" "$l" || true; done
-            - find .cpmcache -type l -delete
-            - >-
-              find .cpmcache -type f -size +0 -printf '%S %p\n' | awk '$1 < 1 {sub(/^[^ ]+ /, ""); print}'
-              | while IFS= read -r f; do cp --sparse=never "$f" "$f.dense" && mv "$f.dense" "$f"; done
-            - rm -rf build
-            - configure
+              --use-system-sfpi --disable-profiler
       - id: compile
         kind: shell
         shell:

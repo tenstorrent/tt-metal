@@ -63,6 +63,13 @@ class KimiK3Adapter(MLAPrefillAdapter):
     supports_packed_forward_trace = True
     supports_packed_forward_d2h_acks = True
 
+    # Image rows spliced into the first rank's token embeddings (kimi_k3/media_splice.py). K3.1 inherits this.
+    # The reader is the media embedding store (Mooncake), or the stub reader with PREFILL_MEDIA_STUB_EMBEDDINGS=1
+    # (_open_media_reader). The vision encoder is not started here. Traced media is K3.1's only
+    # (supports_traced_media): K3's packed trace is not runner-driven, so prefill_runner.py refuses
+    # PREFILL_MEDIA_MAX_REFS together with PREFILL_USE_TRACE for K3.
+    supports_media = True
+
     # Dedups the MLA KV cache only. PREFILL_TP_SHARD_KV=0 rolls back to the TP-replicated cache.
     supports_tp_shard_kv = True
     tp_shard_kv_default = True
@@ -474,9 +481,46 @@ class KimiK3Adapter(MLAPrefillAdapter):
             overlap_shared_expert_with_dispatch=params.overlap_shared_expert_with_dispatch,
             tp_shard_kv=True if self._dense_tp_shard_kv(params) else None,
         )
-        return TtKimiK3Runtime(
-            mesh_device=mesh_device,
-            hf_config=hf_config,
-            state_dict={},
-            config=runtime_config,
+        # Opened before the weights load, so a bad store config fails in seconds, as in MiniMax-M3's adapter.
+        media_embedding_reader = self._open_media_reader(hf_config, params)
+        try:
+            return TtKimiK3Runtime(
+                mesh_device=mesh_device,
+                hf_config=hf_config,
+                state_dict={},
+                config=runtime_config,
+                media_embedding_reader=media_embedding_reader,
+            )
+        except BaseException:
+            if media_embedding_reader is not None:
+                try:
+                    media_embedding_reader.close()
+                except Exception:
+                    logger.exception("[kimi_k3] closing the media embedding reader after a failed build")
+            raise
+
+    @staticmethod
+    def _open_media_reader(hf_config, params):
+        """The first rank's image-embedding reader, or None when this run takes no media.
+
+        The same contract as MiniMax-M3's adapter, so a deployment's settings carry over: with
+        ``params.media_max_refs`` (PREFILL_MEDIA_MAX_REFS) > 0 on the first rank, the Mooncake reader when
+        PREFILL_MEDIA_STORE_MASTER is set, else the stub reader when PREFILL_MEDIA_STUB_EMBEDDINGS=1, else refuse.
+        """
+        if not (params.is_first_rank and params.media_max_refs):
+            return None
+        from models.common.multimedia_store.config import MediaEmbeddingStoreConfig
+
+        media_store_config = MediaEmbeddingStoreConfig.from_env()
+        if media_store_config is not None:  # imports Mooncake only when the store is on
+            from models.common.multimedia_store.mooncake_store import MooncakeEmbeddingReader
+
+            return MooncakeEmbeddingReader.open(media_store_config)
+        if os.environ.get("PREFILL_MEDIA_STUB_EMBEDDINGS") == "1":
+            from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_stub_reader import StubEmbeddingReader
+
+            return StubEmbeddingReader(hf_config.hidden_size)
+        raise ValueError(
+            "PREFILL_MEDIA_MAX_REFS > 0 needs the media embedding store (PREFILL_MEDIA_STORE_MASTER) "
+            "or PREFILL_MEDIA_STUB_EMBEDDINGS=1"
         )

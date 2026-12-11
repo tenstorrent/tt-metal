@@ -554,7 +554,7 @@ def _ml4_check_stage(first: int, n: int, result: dict, mesh_device) -> list[str]
             (4, 4),
             _ml4_device_params(),
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp0",
+            id="torus-x-4x4",
         ),
     ],
     indirect=True,

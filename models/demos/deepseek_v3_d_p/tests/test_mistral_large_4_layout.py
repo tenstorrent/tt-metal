@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 
 from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
-from models.demos.common.prefill.runners.runner_utils import compute_layer_split
+from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS, compute_layer_split
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
 from models.demos.deepseek_v3_d_p.tt.mla import kv_sharing
 from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
@@ -50,7 +50,7 @@ def _manifest_env() -> dict:
 def _params(first: int, count: int, **overrides) -> PrefillRunParams:
     """A stage as the runner builds it from the manifest (runner defaults for the rest)."""
     env = _manifest_env()
-    sp_axis = int(env["PREFILL_SP_AXIS"])
+    sp_axis = SP_AXIS
     fields = dict(
         mesh_shape=(int(env["PREFILL_SP"]), int(env["PREFILL_TP"])),
         num_layers=count,
@@ -112,8 +112,7 @@ LAYOUTS = [
 
 @pytest.mark.parametrize("mgd, layer_counts, split, index_takers, kv_roles", LAYOUTS)
 def test_a_descriptor_places_its_stages_and_each_binds(monkeypatch, mgd, layer_counts, split, index_takers, kv_roles):
-    env = _manifest_env()
-    tp_axis = 1 - int(env["PREFILL_SP_AXIS"])
+    tp_axis = TP_AXIS
     # Every stage is a 4x4 tray half whose ring carries TP.
     topologies = _device_topologies(mgd)
     assert topologies and all(dims == (4, 4) and types == ("LINE", "RING") for dims, types in topologies)
