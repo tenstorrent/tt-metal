@@ -6,6 +6,7 @@ reported."""
 
 import json
 import math
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -13,7 +14,7 @@ import torch
 from safetensors.torch import save_file
 
 from models.demos.common.prefill.runners import prefill_producer
-from models.demos.common.prefill.runners.kv_error_bars import KvErrorBars, bars_from_verdicts, half_errors
+from models.demos.common.prefill.runners.kv_error_bars import KvErrorBars, bars_from_verdicts, half_errors, main
 from models.demos.deepseek_v3_d_p.utils.test_utils import interleave_pe
 
 ROWS, KV_LORA, ROPE, LAYERS = 64, 8, 4, 3
@@ -21,7 +22,7 @@ ROWS, KV_LORA, ROPE, LAYERS = 64, 8, 4, 3
 
 def _bar_file(tmp_path, layers: dict) -> KvErrorBars:
     path = tmp_path / "bars.json"
-    path.write_text(json.dumps({"layers": layers}))
+    path.write_text(json.dumps({"window": [0, ROWS], "layers": layers}))
     return KvErrorBars(path)
 
 
@@ -57,6 +58,33 @@ def test_pcc_fails_a_swap_that_nrmse_allows_and_the_breach_carries_the_gain(tmp_
 def test_a_malformed_bar_file_is_rejected(tmp_path, entry, expect_error):
     with expect_error(ValueError, "layer 0"):
         _bar_file(tmp_path, {"0": entry})
+
+
+@pytest.mark.parametrize("window", [None, [32, 32], [-1, 8], [0.0, 8.0], [0, 8, 16]], ids=str)
+def test_a_bar_file_without_a_window_is_rejected(tmp_path, window, expect_error):
+    path = tmp_path / "bars.json"
+    bar = {h: {"pcc_min": 0.99, "nrmse_max": 0.1} for h in ("nope", "pe")}
+    path.write_text(json.dumps({"layers": {"0": bar}} | ({} if window is None else {"window": window})))
+    with expect_error(ValueError, re.escape("'window': [start, end)")):
+        KvErrorBars(path)
+
+
+def test_the_window_maps_to_rows_of_a_covering_span_and_refuses_any_other(tmp_path, expect_error):
+    path = tmp_path / "bars.json"
+    bar = {h: {"pcc_min": 0.99, "nrmse_max": 0.1} for h in ("nope", "pe")}
+    path.write_text(json.dumps({"window": [0, 7680], "layers": {"0": bar}}))
+    bars = KvErrorBars(path)
+    # The CI request scores [0, 7680) and a 1M request [0, 8192) of an 8193-token golden: both cover the window.
+    assert bars.rows_of(0, 7680) == slice(0, 7680)
+    assert bars.rows_of(0, 8192) == slice(0, 7680)
+    # A windowed golden starting at position 512 holds the bars' rows from its row 0.
+    path.write_text(json.dumps({"window": [512, 1024], "layers": {"0": bar}}))
+    assert KvErrorBars(path).rows_of(256, 1024) == slice(256, 768)
+    for start, length in ((0, 4096), (32, 8192), (8192, 4096)):
+        with expect_error(
+            ValueError, re.escape(f"derived on positions [0,7680) but this slot's KV check scores [{start},")
+        ):
+            bars.rows_of(start, length)
 
 
 def test_an_all_zero_golden_half_has_no_pcc_or_gain_and_must_stay_zero(tmp_path):
@@ -141,10 +169,13 @@ def mla_slot(tmp_path, monkeypatch):
         ok = prefill_producer._verify_resident_slots(_Table(), stats, 0.99, {0: trace})
         return ok, json.loads((tmp_path / "verdicts" / "rank0.json").read_text())
 
-    def bars(layers, nrmse_max=0.01):
+    verify.device = device
+
+    def bars(layers, nrmse_max=0.01, window=(0, ROWS)):
         path = tmp_path / "bars.json"
         bar = {"pcc_min": 0.999, "nrmse_max": nrmse_max}
-        path.write_text(json.dumps({"layers": {str(layer): {"nope": bar, "pe": bar} for layer in layers}}))
+        layer_bars = {str(layer): {"nope": bar, "pe": bar} for layer in layers}
+        path.write_text(json.dumps({"window": list(window), "layers": layer_bars}))
         monkeypatch.setenv("PREFILL_KV_ERROR_BARS", str(path))
         return str(path)
 
@@ -166,6 +197,7 @@ def test_bars_fail_the_scaled_layer_and_name_it(mla_slot):
     assert not ok and verdict["ok"] is False
     assert verdict["per_cache"]["kvpe"] == pytest.approx(1.0, abs=1e-6)
     assert verdict["kv_error_bars"]["file"] == path
+    assert verdict["kv_error_bars"]["window"] == [0, ROWS]
     assert verdict["kv_error_bars"]["layers"] == [0, 1, 2]
     assert verdict["kv_error_bars"]["failures"] == [
         "layer 2 nope NRMSE 0.02000 > 0.01 (gain 0.98000)",
@@ -192,3 +224,48 @@ def test_a_model_off_the_mla_path_rejects_bars(mla_slot, monkeypatch, expect_err
         prefill_producer._read_slot_kv_and_check_pcc(
             _Table(), {}, 0, ROWS, None, error_bars=KvErrorBars(bars(range(LAYERS)))
         )
+
+
+def test_bars_score_their_window_of_a_longer_request(mla_slot):
+    # Layer 2's scale fault confined to positions [32, 64): bars derived on [0, 32) do not see it, bars on [32, 64) do.
+    verify, bars = mla_slot
+    verify.device[2][:32] /= 0.98
+    bars(range(LAYERS), window=(0, 32))
+    ok, verdict = verify()
+    assert ok and verdict["kv_error_bars"]["window"] == [0, 32] and verdict["kv_error_bars"]["failures"] == []
+    assert verdict["kv_error_bars"]["measured"]["2"]["nope"]["gain"] == pytest.approx(1.0)
+
+    bars(range(LAYERS), window=(32, ROWS))
+    ok, verdict = verify()
+    assert not ok and verdict["kv_error_bars"]["failures"] == [
+        "layer 2 nope NRMSE 0.02000 > 0.01 (gain 0.98000)",
+        "layer 2 pe NRMSE 0.02000 > 0.01 (gain 0.98000)",
+    ]
+
+
+def test_bars_refuse_a_request_that_does_not_cover_their_window(mla_slot, expect_error):
+    verify, bars = mla_slot
+    path = bars(range(LAYERS), window=(0, 2 * ROWS))
+    with expect_error(
+        ValueError, re.escape(f"{path}: the bars were derived on positions [0,{2 * ROWS}) but this slot's KV")
+    ):
+        verify()
+
+
+def test_the_refresh_cli_writes_the_runs_window_and_refuses_mixed_windows(tmp_path, expect_error):
+    measured = {"0": {h: {"pcc": 0.99, "nrmse": 0.02, "gain": 1.0} for h in ("nope", "pe")}}
+
+    def run(name, window):
+        run_dir = tmp_path / name
+        run_dir.mkdir()
+        verdict = {"kv_error_bars": {"window": window, "measured": measured}}
+        (run_dir / "rank0.json").write_text(json.dumps(verdict))
+        return str(run_dir)
+
+    a, b, c = run("a", [0, 7680]), run("b", [0, 7680]), run("c", [0, 8192])
+    out = tmp_path / "bars.json"
+    main([a, b, "--error-factor", "1.5", "--source", "test", "--out", str(out)])
+    assert json.loads(out.read_text())["window"] == [0, 7680]
+    assert KvErrorBars(out).rows_of(0, 8192) == slice(0, 7680)
+    with expect_error(ValueError, "different windows"):
+        main([a, c, "--error-factor", "1.5", "--source", "test", "--out", str(out)])

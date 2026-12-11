@@ -1,5 +1,6 @@
 {
- "source": "Mistral-Large-4 sc1_4x4 launcher leg (7680 tokens, cut 35, scaled-fp8 KV) on bh-glx-120-b08u08 (130 W), 2026-12-10: run 1 (517819e35c0 + the KV error bar change) re-scored offline from its KV dump with the PCC + NRMSE scoring code; its NRMSE bars equal those of runs 1 and 2 (c320b136fc4), whose 288 NRMSE and gain values were bit-identical; nrmse_max = 1.25 x max clean NRMSE, 1 - pcc_min = 1.25 x max clean (1 - PCC); the gain is a diagnostic with no bar",
+ "source": "Mistral-Large-4 sc1_4x4 launcher leg (7680 tokens, cut 35, scaled-fp8 KV) on bh-glx-120-b08u08 (130 W), 2026-12-10: run 1 (517819e35c0 + the KV error bar change) re-scored offline from its KV dump with the PCC + NRMSE scoring code; its NRMSE bars equal those of runs 1 and 2 (c320b136fc4), whose 288 NRMSE and gain values were bit-identical; nrmse_max = 1.25 x max clean NRMSE, 1 - pcc_min = 1.25 x max clean (1 - PCC); the gain is a diagnostic with no bar; window: the positions the bars were derived on (the 7680-token request's KV rows), scored at every request length (5nmd.4.17)",
+ "window": [0, 7680],
  "layers": {
   "0": {"nope": {"pcc_min": 0.999572, "nrmse_max": 0.0327}, "pe": {"pcc_min": 0.99998, "nrmse_max": 0.0078}},
   "1": {"nope": {"pcc_min": 0.999439, "nrmse_max": 0.0381}, "pe": {"pcc_min": 0.999944, "nrmse_max": 0.0122}},

@@ -1477,6 +1477,9 @@ def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_
     tokens_per_block = NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
     first_pos, skip_rows, cmp_len, golden_offset = _resolve_pcc_window(trace_dir, real_len, tokens_per_block)
     read_end = ((first_pos + skip_rows + cmp_len + tokens_per_block - 1) // tokens_per_block) * tokens_per_block
+    # The bars hold on the window they were derived on, whatever the request length; refused before any read when the
+    # scored span does not cover it. The whole-cache PCC below still scores the full span.
+    bar_rows = None if error_bars is None else error_bars.rows_of(first_pos + skip_rows, cmp_len)
 
     # Which layers own a KV slab according to the MODEL, not according to what happens to be on
     # disk. A hybrid stack legitimately has goldens for only some layers, but a mispointed or partial
@@ -1535,6 +1538,10 @@ def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_
 
         golden_layer = golden_layers[layer]
         golden = _load_golden_kv_post(trace_dir, golden_layer, cmp_len, start=golden_offset)
+        if bar_rows is not None:
+            bar_kv, bar_golden = _visible_rows(
+                device_kv[bar_rows], available[bar_rows], golden[bar_rows], f"layer {layer} KVPE bar window"
+            )
         device_kv, golden = _visible_rows(device_kv, available, golden, f"layer {layer} KVPE")
         # Re-base the pe half only if the model rotates it. Kimi-K3 is NoPE (`mla_use_nope`): its 64
         # rope dims pass through unrotated, so applying the half-split re-interleave scores the
@@ -1545,7 +1552,7 @@ def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_
         checked += 1
         scale_note = ""
         if error_bars is not None:
-            errors = error_bars.check(layer, cache_halves(golden, device_kv, KV_LORA, pe_interleave=_KVPE_INTERLEAVE))
+            errors = error_bars.check(layer, cache_halves(bar_golden, bar_kv, KV_LORA, pe_interleave=_KVPE_INTERLEAVE))
             scale_note = " " + " ".join(f"{half}: {e}" for half, e in errors.items())
         logger.info(
             f"[producer] slot {slot_id} layer {layer:>2} KV PCC: nope={pcc_nope:.5f} pe={pcc_pe:.5f}"
@@ -1860,7 +1867,8 @@ def _verify_resident_slots(
     )
     if error_bars is not None:
         logger.success(
-            f"[producer] KV error bars (PCC, NRMSE) PASSED on layers {error_bars.layers_checked} ({error_bars.path});"
+            f"[producer] KV error bars (PCC, NRMSE) PASSED on layers {error_bars.layers_checked} over positions"
+            f" [{error_bars.window[0]},{error_bars.window[1]}) ({error_bars.path});"
             f" diagnostic: {error_bars.gain_summary()}"
         )
     if min_dflash_overall is not None:
