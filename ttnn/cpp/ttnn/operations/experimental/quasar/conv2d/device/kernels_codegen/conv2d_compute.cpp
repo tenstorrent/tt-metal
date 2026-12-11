@@ -17,8 +17,8 @@
 //                        product runs k-outer instead and waits for the slice share by share as the multicast lands,
 //                        so its products run under the wave instead of behind it.
 //                        That unit is not tilized at all (CONV2D_FUSED_TILIZE). Its product unpacks the window
-//                        straight from the row-major entries of cb_window_rows (UNPACR_TILIZE into SrcB, see
-//                        fused_tilize_unpack below), entry by entry as the readers push them, so the tilizes, their
+//                        straight from the row-major entries of cb_window_rows (UNPACR_TILIZE into SrcB,
+//                        mm_tilize_in0_block below), entry by entry as the readers push them, so the tilizes, their
 //                        init / uninit, the packer's re-aim and the wait for the whole window leave the NEO's chain.
 //                        (Not where a tile-row's window is one entry, a 1x1 window or DENSE, which keeps the
 //                        tilize: nothing to overlap there; the host's fused_tilize.)
@@ -37,24 +37,27 @@
 //                          one pack of N_sub tiles, the fused activation (ReLU after the bias) applied
 //                          by the packer on the way out of DEST (see out_relu below).
 //
-// RAW LLK for the product, NOT the helper:
+// The compute API's matmul (matmul_tiles) for the product, NOT the kernel library's helper:
 //   * compute_kernel_lib::matmul_block (matmul_block_helpers.hpp) does not compile for Quasar: buffer_compat.hpp:20
 //     and sfpu_activation_helpers.hpp:86-180; an op must not edit them.
 //   * compute_kernel_lib::add_bias_bcast_rows (bias_add_helpers.hpp) includes those two headers.
 //   * the eltwise chain opens its own DEST window, so it cannot add a broadcast bias to, apply an activation to, or
-//     pack a DEST the raw matmul filled; using it would spill each sum to L1 and read it back.
+//     pack a DEST the matmul filled; using it would spill each sum to L1 and read it back.
 //   What would close the gap: a Quasar-compiling matmul helper with a stride-aware unpack and a bias preload.
 //
 // The Quasar matmul unpack adds a tile index to the ring cursor WITHOUT the ring's stride (unlike llk_unpack_A,
 // which the bias broadcast uses, and the packer): every matmul index into a ring is scaled by its
 // get_consumer_stride_tiles() (cb_window_tiles is STRIDED over the C NEOs; the ALL weight ring's stride is 1).
 //
-// RAW LLK for the progressive unit's unpack, NOT the helpers (fused_tilize_unpack_init / fused_tilize_unpack): the
-// matmul's in0 unpacker tilizes the window from row-major L1 itself (UNPACR_TILIZE, the instruction
-// compute_kernel_lib::tilize's unpack issues into SrcA), and the weight streams into SrcA N_b tiles a run (the MOP
-// shape of matmul_block with ct_dim = N_b, SrcB reused). compute_kernel_lib::tilize can only tilize into a ring
-// (through DEST and the packer), and matmul_tiles / matmul_block unpack in0 only from a tiled ring; no API unpacks in0
-// with UNPACR_TILIZE. What would close the gap: a matmul init/unpack taking a row-major in0 ring.
+// The fused units (the progressive unit 0, CONV2D_FUSED_TILIZE; the two-tile-row units, CONV2D_MB2 and
+// CONV2D_MB2_ONE) run their product on the experimental compute API matmul_tilize_in0.h: the matmul's in0 unpacker
+// tilizes the window from the row-major entries of cb_window_rows itself (UNPACR_TILIZE into SrcB, the instruction
+// compute_kernel_lib::tilize's unpack issues into SrcA), at the entry's row pitch or, with TAPS, a stick's. The
+// progressive unit streams the weight into SrcA N_b tiles a run (mm_tilize_in0_block: the MOP shape of matmul_block
+// with ct_dim = N_b, SrcB reused); the two-tile-row units load one operand a product and release only the source
+// register the next product reloads (mm_tilize_in0_unpack_in0 / _in1, mm_tilize_in0_math). compute_kernel_lib::tilize
+// can only tilize into a ring (through DEST and the packer), and matmul_tiles / matmul_block unpack in0 only from a
+// tiled ring.
 //
 // The output ring (Conv2dCodegenProgramFactory): with the output in L1, cb_out_tiles is BLOCKED; with g_n = 1 it is the
 // output's own shard (borrowed), a block = one unit, and the NEOs pack the output in place: with several subblocks or
@@ -80,6 +83,9 @@
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/reg_api.h"
+#include "api/compute/experimental/matmul_tilize_in0.h"
+#include "api/compute/experimental/pack_relu_drained.h"
+#include "api/compute/experimental/unpack_wait_stream.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/kernel_thread_globals.h"
 #include "experimental/kernel_args.h"
@@ -94,13 +100,10 @@ constexpr uint32_t ACT_NONE = 0, ACT_RELU = 1;  // Conv2dCodegenActivation
 // The ReLU by the packer (its ZERO_RELU mode, pack_relu_config: tt-metal's own Quasar binary ops apply their ReLU the
 // same way) on the way out of DEST, instead of relu_tile on the math thread before the commit: the same max(x, 0), bit
 // for bit, off the math thread's chain after the last product.
-// The mode is a packer config register, so it is switched with the packer drained (_llk_stall_cfg_on_): on before a
-// unit's first output pack, off after its last when a tilize (a pack that must not clamp) follows. The next program's
-// compute_kernel_hw_startup sets it back to none (llk_pack_hw_configure).
-ALWI void out_relu(bool on) {
-    PACK((_llk_stall_cfg_on_<p_stall::PACK>()));
-    pack_relu_config(on ? ReluConfig::zero() : ReluConfig::none());
-}
+// The mode is a packer config register, so it is switched with the packer drained (pack_relu_config_drained): on
+// before a unit's first output pack, off after its last when a tilize (a pack that must not clamp) follows. The next
+// program's compute_kernel_hw_startup sets it back to none.
+ALWI void out_relu(bool on) { pack_relu_config_drained(on ? ReluConfig::zero() : ReluConfig::none()); }
 
 // The weight's own K split (k_weight_split_tiles): the slice in cb_weight (KW_lo K tiles) and cb_weight_hi (the rest)
 // while the window stays in one ring (CONV2D_SPLIT_W without CONV2D_SPLIT_K: a slice larger than a ring, e.g. the
@@ -139,72 +142,29 @@ ALWI void tilize_entries(In& rows, Out& tiles, uint32_t count) {
 // next tap's first stick, or the reader's zeroed slack behind the last tap). The prepared weight has every tap padded
 // to whole tiles (rows (a*kW + b) * ceil32(C_in) + c, zero for c >= C_in), so those foreign values are multiplied by
 // zero rows. Everything else is the one-entry fused unit as it is below (CONV2D_MB2_ONE).
-// RAW LLK, NOT the helpers: bypassed are compute_kernel_lib::tilize (tilize_window_block) + matmul_tiles, the path of
-// DENSE, this channel count's other regime. compute_kernel_lib::tilize takes its row pitch from the ring's entry
-// (full_ct_dim tiles: _llk_unpack_tilize_init_ writes STRIDE_OFFSET_0 = full_ct_dim * num_faces_c_dim), so it cannot
-// read rows a stick apart; with it the window must be gathered as dense im2col rows, one NoC read per (position,
-// window row). No API sets the tilize unpack's row pitch.
-// What would close the gap: a tilize / matmul unpack init that takes the row pitch of its row-major source.
+// compute_kernel_lib::tilize (tilize_window_block) + matmul_tiles, the path of DENSE, this channel count's other
+// regime, cannot read it: compute_kernel_lib::tilize takes its row pitch from the ring's entry (full_ct_dim tiles), so
+// with it the window must be gathered as dense im2col rows, one NoC read per (position, window row). The fused unit's
+// mm_tilize_in0_init takes the row pitch of its row-major source.
 #if defined(CONV2D_FUSED_TILIZE) || defined(CONV2D_MB2)
-#ifdef TRISC_UNPACK
-// The progressive unit's unpack (see RAW LLK above): in0 (rows_cb, row-major entries entry_tiles tiles wide) -> SrcB
-// by UNPACR_TILIZE, in1 (w_cb, tiles) -> SrcA, ct_dim tiles a run. The UNPACK_TILIZE strides of UNPACKER1 as
-// _llk_unpack_tilize_init_ writes them for the unpacker it uses; the buffer descriptors as llk_unpack_AB_matmul_init.
-template <uint32_t entry_tiles>
-ALWI void fused_tilize_unpack_init(uint32_t rows_cb, uint32_t w_cb, uint32_t ct_dim) {
-    const uint32_t rows_id = get_operand_id(rows_cb);
-    const uint32_t w_id = get_operand_id(w_cb);
-    const ckernel::TensorShape rows_shape = get_operand_tensor_shape(rows_id);
-    llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP1>(rows_id);
-    constexpr uint8_t bfd_b = ckernel::trisc::BFD_ID_UNP1;
-    llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP0>(w_id);
-    constexpr uint8_t bfd_a = ckernel::trisc::BFD_ID_UNP0;
-    cfg_rmw(THCON_UNPACKER0_REG0_TRANSPOSE_RMW, 0);
-    cfg_rmw(THCON_UNPACKER1_REG0_TRANSPOSE_RMW, 0);
-    TTI_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_unpacr::UNP_B, 0);
-    TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_unpacr::UNP_B, 0);
-    ckernel::unpack::unpack_tilize_cfg_u unpk_cfg = {};
-    unpk_cfg.f.src_z_stride = rows_shape.num_faces_c_dim;  // a tile's column in L1, in faces
-    unpk_cfg.f.dst_z_stride = 1;
-    unpk_cfg.f.stride_val_source = 0;
-#ifdef CONV2D_TAPS
-    // TAPS: the entry's rows are the sticks themselves, C_in values apart (window_row_faces = C_in / 16 faces), not
-    // the entry's width: tile row r of a tile column reads 32 values from stick r on (see TAPS above).
-    unpk_cfg.f.stride_offset_0 = get_arg(args::window_row_faces);
-#else
-    unpk_cfg.f.stride_offset_0 = entry_tiles * rows_shape.num_faces_c_dim;  // one stick of the entry
-#endif
-    cfg[THCON_UNPACKER1_REG1_UNPACK_TILIZE_SRC_Z_STRIDE_ADDR32] = unpk_cfg.val[0];
-    cfg[THCON_UNPACKER1_REG2_UNPACK_STRIDE_OFFSET_0_ADDR32] = unpk_cfg.val[2];
-    // SrcB once (tilized from L1), then ct_dim SrcA tiles, consecutive in the weight ring.
-    ckernel::ckernel_template temp(1, ct_dim, TT_OP_UNPACR0_TILE_INC(0, 1, bfd_a, 1 /*SetDatValid*/));
-    temp.set_start_op(TT_OP_UNPACR_TILIZE(0, 1 /*Cntr_Reset*/, 0, 0, p_unpacr::UNP_B, bfd_b, 1 /*SetDatValid*/));
-    temp.program_bank0_sw_cntl(instrn_buffer);
-}
+// One row of 32 datums in L1 is two face rows: the unit of the tilize row pitch (32x32 tiles).
+constexpr uint32_t FACE_ROWS_A_TILE_ROW = 2;
 
-// One K tile: column `col` of the front entry of rows_cb (SrcB, tilized) against w_cb tiles [w_tile, w_tile + ct_dim)
-// from its front (SrcA). The L1 position as llk_unpack_tilize_block computes it.
-ALWI void fused_tilize_unpack(uint32_t rows_cb, uint32_t w_cb, uint32_t col, uint32_t w_tile) {
-    const uint32_t rows_id = get_operand_id(rows_cb);
-    const uint32_t w_id = get_operand_id(w_cb);
-    const ckernel::TensorShape rows_shape = get_operand_tensor_shape(rows_id);
-    const LocalDFBInterface& r = get_local_dfb_interface(rows_id);
-    const LocalDFBInterface& w = get_local_dfb_interface(w_id);
-    const uint32_t face_row_16B = SCALE_DATUM_SIZE(unpack_src_format[rows_id], ckernel::trisc::FACE_C_DIM) >> 4;
-    const uint32_t l1_index_per_entry = r.entry_size / (face_row_16B * rows_shape.num_faces_c_dim);
-    const uint32_t l1_idx = r.tc_slots[r.tc_idx].rd_entry_idx * l1_index_per_entry + col;
-    _llk_unpack_tilize_set_src_offset_<p_unpacr::UNP_B>(rows_shape, l1_idx);
-    TTI_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_unpacr::UNP_B, 0);
-    TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_unpacr::UNP_B, 0);
-    TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, 0);
-    TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, w.tc_slots[w.tc_idx].rd_entry_idx + w_tile);
-    ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
-}
+// The fused units' in0 row pitch, in face rows: one stick of the entry (entry_tiles tiles wide), or with TAPS the
+// stick's own C_in values (window_row_faces = C_in / 16: tile row r of a tile column reads 32 values from stick r on,
+// see TAPS above).
+template <uint32_t entry_tiles>
+constexpr uint32_t window_row_pitch() {
+#ifdef CONV2D_TAPS
+    return get_arg(args::window_row_faces);
+#else
+    return entry_tiles * FACE_ROWS_A_TILE_ROW;
 #endif
+}
 #endif
 
 #ifdef CONV2D_MB2
-// --- FUSED2 (CONV2D_MB2): the fused two-tile-row unit, RAW LLK (see the head comment) ---
+// --- FUSED2 (CONV2D_MB2): the fused two-tile-row unit (see the head comment) ---
 // A unit is M_b = 2 output tile-rows x N_b channel tiles x the whole K. Its window is never tilized into a ring: per K
 // tile k (tap e, column c of the tap's entries) the in0 unpacker tilizes tile-row i's tile straight from its row-major
 // entry of cb_window_rows (UNPACR_TILIZE into SrcB, as the progressive unit 0 does), and the 2 x N_b products of k run
@@ -227,63 +187,17 @@ ALWI void fused_tilize_unpack(uint32_t rows_cb, uint32_t w_cb, uint32_t col, uin
 // tile (the unpack thread issues a K tile's loads back to back: what it computes between them is on the chain), and
 // issue the window load without its row-index resets.
 //
-// RAW LLK for the fused unit, NOT the helpers or matmul_tiles (bypassed: matmul_tiles / llk_unpack_AB_matmul +
-// llk_math_matmul_tile, which fetch both operands for every product and close each with CLR_A + SETRWC CLR_B;
-// llk_math_matmul_block, whose MOP streams one operand side for the whole block; compute_kernel_lib::matmul_block and
-// compute_kernel_lib::tilize, which do not compile on Quasar / only tilize into a ring through DEST and the packer).
-// No API unpacks in0 by UNPACR_TILIZE nor releases one source register a product. The math keeps matmul_init's replay
-// image and address modifiers and only re-programs the MOP's closing MVMUL to keep both registers; the unpack keeps
-// fused_tilize_unpack_init's buffer descriptors and tilize strides.
-// What would close the gap: a matmul init/unpack taking a row-major in0 ring and a block matmul that alternates the
-// released source register.
-// The fused units' ring waits on the unpack thread: the WAIT_TILES of DataflowBuffer::wait_front (llk_wait_tiles)
-// without its wait_sync_idle(). That call holds the RISC until the WAIT_TILES has resolved, i.e. until every unpack
-// queued before it has issued, so that a RISC-side L1 read of the waited entries is safe; then the stream runs dry
-// while the RISC queues the next K tile's loads. A fused unit reads no entry from the RISC (the unpackers do, behind
-// the WAIT_TILES in the same stream, and a load's L1 offset is set in the stream too: cfg_rmw is RMWCIB), so the stream
-// alone is gated. Used for a tap's entries and a share of the weight (the several-entry unit: nine taps and up to g_m
-// shares a unit) and the one-entry unit's pair and shares; not for the bias, whose preload is followed by RISC-side
-// configuration writes (fused_tilize_unpack_init).
-// RAW LLK, NOT DataflowBuffer::wait_front (ergonomics: no wait_front form gates the stream alone).
-#if defined(TRISC_UNPACK)
-ALWI void wait_stream(uint32_t dfb_id, uint32_t num_tiles) {
-    LocalDFBInterface& intf = get_local_dfb_interface(dfb_id);
-    if (dfb_op_is_split<dfb::AccessPattern::UNKNOWN, dfb::AccessPattern::UNKNOWN, false>(intf)) {
-        const uint32_t per_tc = num_tiles / intf.num_tcs_to_rr;
-        for (uint8_t i = 0; i < intf.num_tcs_to_rr; i++) {
-            TT_WAIT_TILES(
-                ckernel::p_stall::STALL_UNPACK, per_tc, dfb::get_counter_id(intf.tc_slots[i].packed_tile_counter));
-        }
-    } else {
-        TT_WAIT_TILES(
-            ckernel::p_stall::STALL_UNPACK,
-            num_tiles,
-            dfb::get_counter_id(intf.tc_slots[intf.tc_idx].packed_tile_counter));
-    }
-    LLK_TDMA_GUARD_NOTE_WAIT(dfb_id);
-}
-#define CONV2D_WAIT(buf, n) wait_stream((buf).get_id(), (n))
-#else
-#define CONV2D_WAIT(buf, n) (buf).wait_front(n)
-#endif
-#if defined(TRISC_MATH)
+// The walks run on matmul_tilize_in0.h (see the head comment): mm_tilize_in0_unpack_in0 / _in1 load one operand,
+// mm_tilize_in0_math multiplies and releases the source register(s) the next product reloads. matmul_tiles fetches
+// both operands for every product and llk_math_matmul_block streams one operand side for the whole block.
+// The fused units' ring waits on the unpack thread (unpack_wait_front_stream): DataflowBuffer::wait_front's wait
+// without holding the RISC until it resolves. A fused unit reads no entry from the RISC (the unpackers do, behind the
+// wait in the same stream, and a load's L1 offset is set in the stream too), so the stream alone is gated and the RISC
+// queues the next K tile's loads meanwhile. Used for a tap's entries and a share of the weight (the several-entry
+// unit: nine taps and up to g_m shares a unit) and the one-entry unit's pair and shares; not for the bias, whose
+// preload is followed by RISC-side configuration writes. On the other threads DataflowBuffer::wait_front of these
+// rings is a no-op, so the wait is the unpack thread's alone.
 namespace mb2 {
-// matmul_init's MOP for one tile pair with a closing MVMUL that keeps SrcA and SrcB: the SETRWC after each product
-// releases the register the next product takes afresh.
-inline void math_init(std::uint32_t in0, std::uint32_t in1) {
-    const DataFormat src_b = static_cast<DataFormat>(get_operand_dst_format(get_operand_id(in0)));
-    const DataFormat src_a = static_cast<DataFormat>(get_operand_dst_format(get_operand_id(in1)));
-    const auto fidelity = math_fidelity_schedule<MATH_FIDELITY>(src_a, src_b);
-    const auto geometry = _llk_math_matmul_execution_geometry_(1, 1, DEFAULT_TENSOR_SHAPE, DEFAULT_TENSOR_SHAPE);
-    ckernel_template mop(
-        1,
-        fidelity.phase_count,
-        TT_OP_REPLAY(geometry.replay_start_idx, geometry.replay_len, 0, 0, 0, 0),
-        TT_OP_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0));
-    mop.set_last_outer_loop_instr(TT_OP_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_5, 0));
-    mop.program_bank0_sw_cntl(instrn_buffer);
-}
-
 // The 2 x n_b products of one K tile as a snake; accumulator (i, d) at DEST tile i * n_b + d. Product j of walk A
 // takes tile-row i = ((j + 1) >> 1) & 1 and channel d = j >> 1: the window (SrcB) is fresh after an even product, the
 // weight (SrcA) after an odd one. Product j of walk B takes i = (j >> 1) & 1 and d = ((j + 1) >> 1) % n_b: the other
@@ -295,96 +209,49 @@ ALWI void math_walk() {
     for (uint32_t j = 0; j < P; ++j) {
         const uint32_t i = walk_a ? ((j + 1) >> 1) & 1 : (j >> 1) & 1;
         const uint32_t d = walk_a ? j >> 1 : ((j + 1) >> 1) % n_b;
-        _set_dst_write_addr_by_rows_(i * n_b + d);
-        ckernel_template::run_bank0_sw_cntl(instrn_buffer);
-        if (j + 1 == P) {
-            TTI_SETRWC(p_setrwc::CLR_AB, 0, 0, p_setrwc::SET_ABD_F);  // the next K tile: both afresh
-        } else if (((j & 1) == 0) == walk_a) {
-            TTI_SETRWC(p_setrwc::CLR_B, 0, 0, p_setrwc::SET_ABD_F);  // next: the other tile-row's window tile
-        } else {
-            TTI_SETRWC(p_setrwc::CLR_A, 0, 0, p_setrwc::SET_ABD_F);  // next: the next channel's weight tile
-        }
+        const MatmulRelease release = j + 1 == P                   ? MatmulRelease::Both  // the next K tile
+                                      : (((j & 1) == 0) == walk_a) ? MatmulRelease::In0   // the other tile-row
+                                                                   : MatmulRelease::In1;  // the next channel
+        mm_tilize_in0_math(i * n_b + d, release);
     }
 }
 
-// One K tile's products: walk A (walk = 0) or walk B.
-// Walk B's channel index wraps, so it takes every product once only for an even n_b: an odd n_b takes walk A at every
-// K tile (walk A's channel index does not wrap).
-template <uint32_t n_b>
-ALWI void math_k(uint32_t walk) {
-    if (n_b % 2 == 1 || walk == 0) {
-        math_walk<n_b, true>();
-    } else {
-        math_walk<n_b, false>();
-    }
-}
-}  // namespace mb2
-#endif
-
-#if defined(TRISC_UNPACK)
-namespace mb2 {
-// Tile-row i's K tile into SrcB, tilized from its row-major entry: `l1_idx` in L1 rows one tile wide from the ring's
-// base (the entry's first row plus the column), as fused_tilize_unpack computes it.
-// The unpacker's row and tile counters are not set here: fused_tilize_unpack_init clears them for the unit, and every
-// load leaves them cleared (Cntr_Reset, no Z step).
-ALWI void load_window(const ckernel::TensorShape& shape, uint32_t l1_idx, uint8_t bfd_b) {
-    _llk_unpack_tilize_set_src_offset_<p_unpacr::UNP_B>(shape, l1_idx);
-    TT_UNPACR_TILIZE(0, 1 /*Cntr_Reset*/, 0, 0, p_unpacr::UNP_B, bfd_b, 1 /*SetDatValid*/);
-}
-
-// A weight tile into SrcA: `tile` is the ring index (cursor included).
-ALWI void load_weight(uint32_t tile, uint8_t bfd_a) {
-    TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, 0);
-    TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, tile);
-    TT_UNPACR0_TILE_INC(0, 0, bfd_a, 1 /*SetDatValid*/);
-}
-
-// The unpacks of mb2::math_walk in its order: product 0 takes both operands; after it walk A takes the window (SrcB)
-// at an odd product and the weight (SrcA) at an even one, walk B the other way round.
-// win[i]: tile-row i's tile; w0: the weight ring index of (k, channel 0); s_wt: the ring's stride.
+// The unpacks of math_walk in its order: product 0 takes both operands; after it walk A takes the window (SrcB) at an
+// odd product and the weight (SrcA) at an even one, walk B the other way round.
+// win0 / win1: tile-row 0's / 1's tile of the K tile in cb_window_rows (mm_tilize_in0_front_row plus the column);
+// w_cb, w0: the weight ring and its tile of (k, channel 0); s_wt: the ring's stride.
 template <uint32_t n_b, bool walk_a>
-ALWI void unpack_walk(
-    const ckernel::TensorShape& shape,
-    uint32_t win0,
-    uint32_t win1,
-    uint32_t w0,
-    uint32_t s_wt,
-    uint8_t bfd_b,
-    uint8_t bfd_a) {
+ALWI void unpack_walk(uint32_t win0, uint32_t win1, uint32_t w_cb, uint32_t w0, uint32_t s_wt) {
     constexpr uint32_t P = 2 * n_b;
-    load_weight(w0, bfd_a);
-    load_window(shape, win0, bfd_b);
+    mm_tilize_in0_unpack_in1(w_cb, w0);
+    mm_tilize_in0_unpack_in0(dfb::cb_window_rows, win0);
 #pragma GCC unroll 8
     for (uint32_t j = 1; j < P; ++j) {
         const uint32_t i = walk_a ? ((j + 1) >> 1) & 1 : (j >> 1) & 1;
         const uint32_t d = walk_a ? j >> 1 : ((j + 1) >> 1) % n_b;
         if (((j & 1) == 1) == walk_a) {
-            load_window(shape, i ? win1 : win0, bfd_b);
+            mm_tilize_in0_unpack_in0(dfb::cb_window_rows, i ? win1 : win0);
         } else {
-            load_weight(w0 + d * s_wt, bfd_a);
+            mm_tilize_in0_unpack_in1(w_cb, w0 + d * s_wt);
         }
     }
 }
 
-// One K tile's unpacks for mb2::math_k's walk.
+// One K tile: walk A (walk = 0) or walk B. Walk B's channel index wraps, so it takes every product once only for an
+// even n_b: an odd n_b takes walk A at every K tile (walk A's channel index does not wrap). Each thread runs its own
+// half (the other compiles to nothing) and counts the walks itself, in step: both make the same calls in the same
+// order.
 template <uint32_t n_b>
-ALWI void unpack_k(
-    uint32_t walk,
-    const ckernel::TensorShape& shape,
-    uint32_t win0,
-    uint32_t win1,
-    uint32_t w0,
-    uint32_t s_wt,
-    uint8_t bfd_b,
-    uint8_t bfd_a) {
+ALWI void product_k(uint32_t walk, uint32_t win0, uint32_t win1, uint32_t w_cb, uint32_t w0, uint32_t s_wt) {
     if (n_b % 2 == 1 || walk == 0) {
-        unpack_walk<n_b, true>(shape, win0, win1, w0, s_wt, bfd_b, bfd_a);
+        unpack_walk<n_b, true>(win0, win1, w_cb, w0, s_wt);
+        math_walk<n_b, true>();
     } else {
-        unpack_walk<n_b, false>(shape, win0, win1, w0, s_wt, bfd_b, bfd_a);
+        unpack_walk<n_b, false>(win0, win1, w_cb, w0, s_wt);
+        math_walk<n_b, false>();
     }
 }
 }  // namespace mb2
-#endif
 #endif  // CONV2D_MB2
 
 #if defined(CONV2D_MB2_ONE)
@@ -400,12 +267,9 @@ ALWI void unpack_k(
 //     entry at a time, so any number of slots a NEO from two up serves (three 65 KB entries of a 1,024-channel 1x1).
 //   * the weight: unit 0's first subblock waits for the slice share by share (the WMC wave), or once for the whole
 //     resident slice where the plan has no wave (the host then passes one share).
-// RAW LLK as the unit above (mb2::unpack_k / mb2::math_k: the same bypass, for the same reason), NOT the helpers the
-// one-tile-row unit runs such a window through: compute_kernel_lib::tilize (one pass of the entry through DEST and the
-// packer into cb_window_tiles, one init/uninit a unit) + matmul_tiles (both operands fetched for every product).
-// Neither can unpack the matmul's in0 from row-major L1 (UNPACR_TILIZE) nor release one source register a product.
-// What would close the gap: a matmul init/unpack taking a row-major in0 ring and a block matmul that alternates the
-// released source register.
+// The walks of the unit above (mb2::product_k), not what the one-tile-row unit runs such a window through:
+// compute_kernel_lib::tilize (one pass of the entry through DEST and the packer into cb_window_tiles, one init/uninit
+// a unit) + matmul_tiles (both operands fetched for every product).
 void kernel_main() {
     constexpr uint32_t M_b = get_arg(args::unit_tile_rows);
     static_assert(M_b == 2, "the fused unit is written for two tile-rows");
@@ -446,9 +310,9 @@ void kernel_main() {
     const uint32_t S = get_arg(args::wmc_shares);  // the wave's shares; 1 on a plan without the wave
     const uint32_t neo = get_my_thread_id();
     const uint32_t reps = tag_threads ? neo + 1 : 1;
-    // The next K tile's walk (mb2::math_k, mb2::unpack_k): A and B in turn. The unpack and the math thread each count
-    // their own, in step: both make the same calls in the same order.
-    [[maybe_unused]] uint32_t walk = 0;
+    // The next K tile's walk (mb2::product_k): A and B in turn. The unpack and the math thread each count their own,
+    // in step: both make the same calls in the same order.
+    uint32_t walk = 0;
 
     DataflowBuffer rows(dfb::cb_window_rows);
     DataflowBuffer weight(dfb::cb_weight);
@@ -468,7 +332,7 @@ void kernel_main() {
             bias.wait_front(N_b);
         }
 #endif
-        CONV2D_WAIT(rows, M_b);  // both tile-rows' windows
+        unpack_wait_front_stream(dfb::cb_window_rows, M_b);  // both tile-rows' windows
         pack_reconfig_data_format(dfb::cb_out_tiles);
         pack_init(dfb::cb_out_tiles);
 #if defined(CONV2D_OUT_SHADOW)
@@ -489,74 +353,34 @@ void kernel_main() {
             }
 #endif
             reconfig_data_format<SrcOrder::Reverse>(dfb::cb_window_rows, dfb::cb_weight);
-            UNPACK((fused_tilize_unpack_init<entry_tiles>(dfb::cb_window_rows, dfb::cb_weight, N_sub)));
-            MATH((llk_math_matmul_init<MATH_FIDELITY>(dfb::cb_window_rows, dfb::cb_weight, 1, 1)));
-            MATH((mb2::math_init(dfb::cb_window_rows, dfb::cb_weight)));
-#if defined(TRISC_UNPACK)
+            mm_tilize_in0_init(dfb::cb_window_rows, dfb::cb_weight, window_row_pitch<entry_tiles>());
             // Where the pass's operands lie, taken once a pass and not once a K tile (the ring cursors do not move
-            // inside a unit; the buffer descriptors are the pass's own): the unit's two entries in L1 rows one tile
-            // wide, and the weight ring's cursor at the pass's first channel. The unpack thread issues a K tile's
-            // loads back to back, and what it computes between them is on the NEO's chain: reading these again for
-            // every K tile of a pass would slow every product of the pass.
-            const ckernel::TensorShape pass_shape = get_operand_tensor_shape(get_operand_id(dfb::cb_window_rows));
-            constexpr uint8_t pass_bfd_b = ckernel::trisc::BFD_ID_UNP1;
-            constexpr uint8_t pass_bfd_a = ckernel::trisc::BFD_ID_UNP0;
-            uint32_t pass_win0, pass_win1, pass_w0;
-            {
-                const uint32_t rows_id = get_operand_id(dfb::cb_window_rows);
-                const LocalDFBInterface& r = get_local_dfb_interface(rows_id);
-                const DFBTCSlot& slot = r.tc_slots[r.tc_idx];
-                const uint32_t face_row_16B =
-                    SCALE_DATUM_SIZE(unpack_src_format[rows_id], ckernel::trisc::FACE_C_DIM) >> 4;
-                const uint32_t per_entry = r.entry_size / (face_row_16B * pass_shape.num_faces_c_dim);
-                const uint32_t e0 = slot.rd_entry_idx;
-                // this NEO's next entry: where a pop of one entry leaves the cursor (dfb_step_slot)
-                uint32_t e1 = e0 + r.jump;
-                if (dfb_slot_cursor_offset_units(r, slot, e1) >= slot.ring_size) {
-                    e1 = slot.base_entry_idx;
-                }
-                const LocalDFBInterface& w = get_local_dfb_interface(get_operand_id(dfb::cb_weight));
-                pass_win0 = e0 * per_entry;
-                pass_win1 = e1 * per_entry;
-                pass_w0 = w.tc_slots[w.tc_idx].rd_entry_idx + col0 * s_wt;
-            }
-#endif
+            // inside a unit): the unit's two entries (this NEO's front entry and the one a pop of it leads to), and the
+            // weight ring's front at the pass's first channel. The unpack thread issues a K tile's loads back to back,
+            // and what it computes between them is on the NEO's chain: reading these again for every K tile of a pass
+            // would slow every product of the pass.
+            const uint32_t pass_win0 = mm_tilize_in0_front_row(dfb::cb_window_rows);
+            const uint32_t pass_win1 = mm_tilize_in0_next_row(dfb::cb_window_rows, 1);
+            const uint32_t pass_w0 = mm_tilize_in0_in1_front(dfb::cb_weight) + col0 * s_wt;
             for (uint32_t k = 0; k < K_t; ++k) {
                 if (u == 0 && s == 0 && (k + 1) * N_b > landed) {  // the share holding weight tile-row k
                     while ((q + 1) * T / S < (k + 1) * N_b) {
                         ++q;
                     }
                     landed = (q + 1) * T / S;
-                    CONV2D_WAIT(weight, landed);
+                    unpack_wait_front_stream(dfb::cb_weight, landed);
                 }
-#if defined(TRISC_UNPACK)
-                {
 #ifdef CONV2D_TAPS
-                    // K tile k: tile column k % tap_cols of tap k / tap_cols' block
-                    const uint32_t col = (k / tap_cols) * tap_block_rows + k % tap_cols;
+                // K tile k: tile column k % tap_cols of tap k / tap_cols' block
+                const uint32_t col = (k / tap_cols) * tap_block_rows + k % tap_cols;
 #else
-                    const uint32_t col = k;  // K tile k: tile column k of the entry
+                const uint32_t col = k;  // K tile k: tile column k of the entry
 #endif
-                    for (uint32_t rp = 0; rp < reps; ++rp) {
-                        mb2::unpack_k<N_sub>(
-                            walk,
-                            pass_shape,
-                            pass_win0 + col,
-                            pass_win1 + col,
-                            pass_w0 + k * N_b * s_wt,
-                            s_wt,
-                            pass_bfd_b,
-                            pass_bfd_a);
-                        walk ^= 1;
-                    }
-                }
-#endif
-#if defined(TRISC_MATH)
                 for (uint32_t rp = 0; rp < reps; ++rp) {
-                    mb2::math_k<N_sub>(walk);
+                    mb2::product_k<N_sub>(
+                        walk, pass_win0 + col, pass_win1 + col, dfb::cb_weight, pass_w0 + k * N_b * s_wt, s_wt);
                     walk ^= 1;
                 }
-#endif
             }
             tile_regs_commit();
             if constexpr (activation == ACT_RELU) {
@@ -664,9 +488,9 @@ void kernel_main() {
     const uint32_t S = get_arg(args::wmc_shares);
     const uint32_t neo = get_my_thread_id();
     const uint32_t reps = tag_threads ? neo + 1 : 1;
-    // The next K tile's walk (mb2::math_k, mb2::unpack_k): A and B in turn. The unpack and the math thread each count
-    // their own, in step: both make the same calls in the same order.
-    [[maybe_unused]] uint32_t walk = 0;
+    // The next K tile's walk (mb2::product_k): A and B in turn. The unpack and the math thread each count their own,
+    // in step: both make the same calls in the same order.
+    uint32_t walk = 0;
 
     DataflowBuffer rows(dfb::cb_window_rows);
     DataflowBuffer weight(dfb::cb_weight);
@@ -703,37 +527,17 @@ void kernel_main() {
         }
 #endif
         reconfig_data_format<SrcOrder::Reverse>(dfb::cb_window_rows, dfb::cb_weight);
-        UNPACK((fused_tilize_unpack_init<entry_tiles>(dfb::cb_window_rows, dfb::cb_weight, N_b)));
-        MATH((llk_math_matmul_init<MATH_FIDELITY>(dfb::cb_window_rows, dfb::cb_weight, 1, 1)));
-        MATH((mb2::math_init(dfb::cb_window_rows, dfb::cb_weight)));
-#if defined(TRISC_UNPACK)
-        // Where the unit's operands lie, taken once a unit (the tap's entries once a tap) and not once a K tile, as
-        // the one-entry unit does once a pass: the window ring's tile shape and an entry's height in L1 rows one tile
-        // wide, the unpackers' buffer descriptors, and the weight ring in use (its cursor, its stride, the K tile of
-        // its first tile). The ring cursors move with the pops alone: the window's after a tap, the weight's at the
-        // kernel's end.
-        const uint32_t rows_id = get_operand_id(dfb::cb_window_rows);
-        const ckernel::TensorShape shape = get_operand_tensor_shape(rows_id);
-        const LocalDFBInterface& r = get_local_dfb_interface(rows_id);
-        const uint32_t face_row_16B = SCALE_DATUM_SIZE(unpack_src_format[rows_id], ckernel::trisc::FACE_C_DIM) >> 4;
-        const uint32_t per_entry = r.entry_size / (face_row_16B * shape.num_faces_c_dim);
-        constexpr uint8_t bfd_b = ckernel::trisc::BFD_ID_UNP1;
-        constexpr uint8_t bfd_a = ckernel::trisc::BFD_ID_UNP0;
-        uint32_t w_stride = s_wt, w_k0 = 0;
-        uint32_t w_cur;
-        {
-            const LocalDFBInterface& w = get_local_dfb_interface(get_operand_id(dfb::cb_weight));
-            w_cur = w.tc_slots[w.tc_idx].rd_entry_idx;
-        }
-#endif
+        mm_tilize_in0_init(dfb::cb_window_rows, dfb::cb_weight, window_row_pitch<entry_tiles>());
+        // Where the unit's weight lies, taken once a unit (the tap's entries once a tap) and not once a K tile, as the
+        // one-entry unit does once a pass: the weight ring in use (its front, its stride, the K tile of its first
+        // tile). The ring cursors move with the pops alone: the window's after a tap, the weight's at the kernel's end.
+        uint32_t w_cb = dfb::cb_weight, w_stride = s_wt, w_k0 = 0;
+        uint32_t w_cur = mm_tilize_in0_in1_front(dfb::cb_weight);
         for (uint32_t e = 0; e < row_entries; ++e) {
-            CONV2D_WAIT(rows, M_b);  // tap e of both tile-rows
-#if defined(TRISC_UNPACK)
+            unpack_wait_front_stream(dfb::cb_window_rows, M_b);  // tap e of both tile-rows
             // the tap's pair: this NEO's front entry and its next one, in L1 rows one tile wide
-            const uint32_t e0 = r.tc_slots[r.tc_idx].rd_entry_idx;
-            const uint32_t tap0 = e0 * per_entry;
-            const uint32_t tap1 = (e0 + r.stride_size_tiles) * per_entry;
-#endif
+            const uint32_t tap0 = mm_tilize_in0_front_row(dfb::cb_window_rows, 0);
+            const uint32_t tap1 = mm_tilize_in0_front_row(dfb::cb_window_rows, 1);
             for (uint32_t c = 0; c < entry_tiles; ++c) {
                 const uint32_t k = e * entry_tiles + c;
                 if (u == 0 && (k + 1) * N_b > landed) {  // the wave's share holding weight tile-row k
@@ -741,37 +545,26 @@ void kernel_main() {
                         ++q;
                     }
                     landed = (q + 1) * T / S;
-                    CONV2D_WAIT(weight, landed < T_lo ? landed : T_lo);
+                    unpack_wait_front_stream(dfb::cb_weight, landed < T_lo ? landed : T_lo);
 #ifdef CONV2D_W_ONLY
                     if (landed > T_lo) {
-                        CONV2D_WAIT(weight_hi, landed - T_lo);
+                        unpack_wait_front_stream(dfb::cb_weight_hi, landed - T_lo);
                     }
 #endif
                 }
 #ifdef CONV2D_W_ONLY
-                if (k == KW_lo) {  // the slice's high ring: UNPACKER0's buffer descriptor re-aimed at it
-                    UNPACK((fused_tilize_unpack_init<entry_tiles>(dfb::cb_window_rows, dfb::cb_weight_hi, N_b)));
-#if defined(TRISC_UNPACK)
-                    const LocalDFBInterface& w = get_local_dfb_interface(get_operand_id(dfb::cb_weight_hi));
-                    w_cur = w.tc_slots[w.tc_idx].rd_entry_idx;
+                if (k == KW_lo) {  // the slice's high ring: the unpackers re-aimed at it
+                    mm_tilize_in0_init(dfb::cb_window_rows, dfb::cb_weight_hi, window_row_pitch<entry_tiles>());
+                    w_cb = dfb::cb_weight_hi;
+                    w_cur = mm_tilize_in0_in1_front(dfb::cb_weight_hi);
                     w_stride = s_wt_hi;
                     w_k0 = KW_lo;
-#endif
                 }
 #endif
-#if defined(TRISC_UNPACK)
                 for (uint32_t rp = 0; rp < reps; ++rp) {
-                    mb2::unpack_k<N_b>(
-                        walk, shape, tap0 + c, tap1 + c, w_cur + (k - w_k0) * N_b * w_stride, w_stride, bfd_b, bfd_a);
+                    mb2::product_k<N_b>(walk, tap0 + c, tap1 + c, w_cb, w_cur + (k - w_k0) * N_b * w_stride, w_stride);
                     walk ^= 1;
                 }
-#endif
-#if defined(TRISC_MATH)
-                for (uint32_t rp = 0; rp < reps; ++rp) {
-                    mb2::math_k<N_b>(walk);
-                    walk ^= 1;
-                }
-#endif
             }
             rows.pop_front(M_b);
         }
@@ -993,8 +786,7 @@ void kernel_main() {
             }
 #endif
             reconfig_data_format<SrcOrder::Reverse>(dfb::cb_window_rows, dfb::cb_weight);
-            UNPACK((fused_tilize_unpack_init<entry_tiles>(dfb::cb_window_rows, dfb::cb_weight, N_b)));
-            MATH((llk_math_matmul_init<MATH_FIDELITY>(dfb::cb_window_rows, dfb::cb_weight, N_b, 1)));
+            mm_tilize_in0_block_init(dfb::cb_window_rows, dfb::cb_weight, window_row_pitch<entry_tiles>(), N_b);
             // The wave's shares: share q is slice tiles [q * T / S, (q + 1) * T / S) (the host's split), pushed whole;
             // wait at share boundaries only (one wait a share, not a tile-row). With the weight's own split the
             // slice's tiles [0, T_lo) are in cb_weight, the rest in cb_weight_hi: the weight reader pushes each ring
@@ -1024,22 +816,22 @@ void kernel_main() {
 #endif
                     }
 #ifdef CONV2D_W_ONLY
-                    if (k == KW_lo) {  // the slice's high ring: UNPACKER0's buffer descriptor re-aimed at it
-                        UNPACK((fused_tilize_unpack_init<entry_tiles>(dfb::cb_window_rows, dfb::cb_weight_hi, N_b)));
+                    if (k == KW_lo) {  // the slice's high ring: the unpackers re-aimed at it
+                        mm_tilize_in0_block_init(
+                            dfb::cb_window_rows, dfb::cb_weight_hi, window_row_pitch<entry_tiles>(), N_b);
                     }
                     const bool hi = k >= KW_lo;
 #endif
                     for (uint32_t r = 0; r < reps; ++r) {
 #ifdef CONV2D_W_ONLY
                         if (hi) {
-                            UNPACK((fused_tilize_unpack(
-                                dfb::cb_window_rows, dfb::cb_weight_hi, c, (k - KW_lo) * N_b * s_wt_hi)));
+                            mm_tilize_in0_block(
+                                dfb::cb_window_rows, dfb::cb_weight_hi, c, (k - KW_lo) * N_b * s_wt_hi, N_b);
                         } else
 #endif
                         {
-                            UNPACK((fused_tilize_unpack(dfb::cb_window_rows, dfb::cb_weight, c, k * N_b * s_wt)));
+                            mm_tilize_in0_block(dfb::cb_window_rows, dfb::cb_weight, c, k * N_b * s_wt, N_b);
                         }
-                        MATH((llk_math_matmul_block(N_b, 1)));
                     }
                 }
                 rows.pop_front(1);
