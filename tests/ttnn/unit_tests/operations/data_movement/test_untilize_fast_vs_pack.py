@@ -82,6 +82,19 @@ void kernel_main() {
 }
 """
 
+HELPER_COMPUTE = """
+#include <cstdint>
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
+
+void kernel_main() {
+    constexpr uint32_t width = get_compile_time_arg_val(0);
+    constexpr uint32_t num_rows = get_compile_time_arg_val(1);
+    compute_kernel_hw_startup(0, 16);
+    compute_kernel_lib::untilize<width, 0, 16>(num_rows);
+}
+"""
+
 # The untilize helper's pack path: one block for rows up to 8 tiles, else blocks of the largest divisor up to 8.
 PACK_COMPUTE = """
 #include <cstdint>
@@ -122,7 +135,7 @@ def _cb(cb_id, dtype, num_pages):
     )
 
 
-def _untilize(device, tt_in, in_dtype, num_rows, width, compute_source, extra_args):
+def _untilize(device, tt_in, in_dtype, num_rows, width, compute_source, extra_args, fp32_dest=False):
     row_datums = width * TILE
     num_tiles = (num_rows // TILE) * width
     tt_out = ttnn.from_torch(
@@ -149,7 +162,7 @@ def _untilize(device, tt_in, in_dtype, num_rows, width, compute_source, extra_ar
             source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
             core_ranges=_core(),
             compile_time_args=[width, num_rows // TILE, *extra_args],
-            config=ttnn.ComputeConfigDescriptor(),
+            config=ttnn.ComputeConfigDescriptor(fp32_dest_acc_en=fp32_dest),
         ),
         ttnn.KernelDescriptor(
             kernel_source=WRITER,
@@ -214,16 +227,24 @@ def _bfp4_raw_tiles(width, min_tile_rows=1):
     return torch.cat([exponents, datums], dim=1), tile_rows * TILE
 
 
-# bf16 rows over eight tiles take face-pair passes, over sixteen with a chunk for a rest of 2 to 8 tiles.
-@pytest.mark.parametrize("width", [5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18, 20, 24, 32, 40])
+# A bank per tile at 4 to 8 tiles; bf16 rows over eight tiles take face-pair passes, over sixteen with a chunk for a rest of 2 to 8 tiles.
+@pytest.mark.parametrize("width", [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18, 20, 24, 32, 40])
 def test_fast_and_pack_untilize_match_bf16(device, width):
     values = _bf16_patterns(width)
     tt_in = ttnn.from_torch(values, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     _compare(device, tt_in, ttnn.bfloat16, values.shape[0], width)
 
 
+# With a 32-bit DEST, a row of 5 to 8 tiles takes two face-pair passes of the whole row; the others keep chunks of up to four tiles.
+@pytest.mark.parametrize("width", [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16])
+def test_fast_and_pack_untilize_match_bf16_fp32_dest(device, width):
+    values = _bf16_patterns(width)
+    tt_in = ttnn.from_torch(values, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    _compare(device, tt_in, ttnn.bfloat16, values.shape[0], width, fp32_dest=True)
+
+
 # Rests of 1 to 8 tiles (17, 18 to 23, 24, 33, 34 to 39, 40) go as a chunk, 9 to 15 as a pass unit; 32 and 256 rows.
-BFP_WIDTHS = [5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, *range(17, 24), 24, 25, 31, 32, 33, *range(34, 40), 40]
+BFP_WIDTHS = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, *range(17, 24), 24, 25, 31, 32, 33, *range(34, 40), 40]
 
 
 @pytest.mark.parametrize("tile_rows", [1, 8])
