@@ -244,12 +244,14 @@ def delta_solve(
         constants2 = _solve_constants(device, c2)
         injection2 = _empty(device, shape2)
     iterations = default_iterations if iterations is None else iterations
+    iterations = int(os.environ.get("OPENVDN_SOLVE_ITERS", iterations))  # timing probe only
 
     # No per-core runtime args (in eager mode each core's args are host dispatch time on every device): core i of the
     # grid (row-major, as `_cores` lays them out) takes the main set's matrices `_split_work` deals it, or, past the
     # main cores, extra matrix `i - main_cores`. Buffer addresses go in as common args, set per call.
     key = (id(device), tuple(shape), None if shape2 is None else tuple(shape2), has_alpha, split, e_split, iterations, dst_split, stop, stats_l1 is not None,
-           _solve_skip(), *(_solve_flag(n) for n in ("ONE_INIT", "GROUP_SEED", "FAST_ONCE", "EYE_MM")))
+           _solve_skip(), *(_solve_flag(n) for n in ("ONE_INIT", "GROUP_SEED", "FAST_ONCE", "EYE_MM")),
+           os.environ.get("OPENVDN_SOLVE_UNROLL", "1"), os.environ.get("OPENVDN_SOLVE_STOP_FROM", "0"))
     if key not in _solve_programs:
         _solve_programs[key] = (
             device,
@@ -353,7 +355,8 @@ def _delta_solve_program(
             core_ranges=cores,
             compile_time_args=[iterations, int(has_alpha), int(split), int(e_split)] + place
             + [int(dst_split), int(stop), _solve_skip()]
-            + [int(_solve_flag(name)) for name in ("ONE_INIT", "GROUP_SEED", "FAST_ONCE", "EYE_MM")],
+            + [int(_solve_flag(name)) for name in ("ONE_INIT", "GROUP_SEED", "FAST_ONCE", "EYE_MM")]
+            + [int(os.environ.get("OPENVDN_SOLVE_UNROLL", "1")), int(os.environ.get("OPENVDN_SOLVE_STOP_FROM", "0"))],
             runtime_args=ttnn.RuntimeArgs(),
             config=_compute_config([0, 1, 2, 3, 6, 7, 20], _fidelity("solve", ttnn.MathFidelity.HiFi4)),
         ),

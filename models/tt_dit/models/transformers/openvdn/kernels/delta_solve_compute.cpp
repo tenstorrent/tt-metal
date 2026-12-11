@@ -46,28 +46,30 @@ constexpr int TILE_VECS = 32;  // SFPU vectors in a 32x32 fp32 tile
 // DST tiles 0, 1 (plus tiles 2, 3 when ADD_LO) -> x; hi = bf16(x) rounded to nearest in tiles 0, 1, lo = x - hi
 // (exact in fp32) in tiles 2, 3. NORM 1: also adds x^2 to the per-lane sums kept in LReg7 across calls (NORM 2:
 // starting them from 0), for the residual's Frobenius norm.
-template <bool ADD_LO, int NORM>
+template <bool ADD_LO, int NORM, int UNROLL = 1>
 __attribute__((noinline)) void vdn_split_pair() {
     sfpi::vFloat acc = 0.0f;
     if constexpr (NORM == 1) {
         acc = sfpi::l_reg[sfpi::LRegs::LReg7];
     }
+    // UNROLL vectors per loop step (less loop overhead; the SFPU issues one instruction a cycle).
 #pragma GCC unroll 1
-    for (int v = 0; v < TILE_VECS; ++v) {
-#pragma GCC unroll 2
-        for (int t = 0; t < 2; ++t) {
-            sfpi::vFloat x = sfpi::dst_reg[t * TILE_VECS];
+    for (int v = 0; v < TILE_VECS; v += UNROLL) {
+#pragma GCC unroll 8
+        for (int k = 0; k < 2 * UNROLL; ++k) {
+            const int t = k / UNROLL, u = k % UNROLL;
+            sfpi::vFloat x = sfpi::dst_reg[t * TILE_VECS + u];
             if constexpr (ADD_LO) {
-                x = x + sfpi::dst_reg[(t + 2) * TILE_VECS];
+                x = x + sfpi::dst_reg[(t + 2) * TILE_VECS + u];
             }
             if constexpr (NORM != 0) {
                 acc = x * x + acc;
             }
             const sfpi::vFloat hi = sfpi::convert<sfpi::vFloat16b>(x, sfpi::RoundMode::Nearest);
-            sfpi::dst_reg[t * TILE_VECS] = hi;
-            sfpi::dst_reg[(t + 2) * TILE_VECS] = x - hi;
+            sfpi::dst_reg[t * TILE_VECS + u] = hi;
+            sfpi::dst_reg[(t + 2) * TILE_VECS + u] = x - hi;
         }
-        sfpi::dst_reg++;
+        sfpi::dst_reg += UNROLL;
     }
     if constexpr (NORM != 0) {
         sfpi::l_reg[sfpi::LRegs::LReg7] = acc;
@@ -117,6 +119,10 @@ constexpr bool FAST_ONCE = get_compile_time_arg_val(12) != 0;
 // instead of seed copies of I and zeros.
 constexpr bool EYE_MM = get_compile_time_arg_val(13) != 0;
 constexpr uint32_t cb_eye = 23;  // bf16 [I, 0, I] (EYE_MM)
+// SFPU_UNROLL: vectors per step of the split's loop (1, 2 or 4).
+constexpr int SFPU_UNROLL = get_compile_time_arg_val(14);
+// STOP_FROM: the converged stop's residual check from this iteration on (it costs ~2 us an iteration).
+constexpr uint32_t STOP_FROM = get_compile_time_arg_val(15);
 
 // fp32 inputs and work buffers (unpacked to DST)
 constexpr uint32_t cb_a = 0;
@@ -202,7 +208,8 @@ FORCE_INLINE void split_pair_in_dst() {
         return;
     }
     MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-    MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_split_pair<ADD_LO, NORM>, 0, VectorMode::RC_custom)));
+    MATH((_llk_math_eltwise_unary_sfpu_params_(
+        ckernel::sfpu::vdn_split_pair<ADD_LO, NORM, SFPU_UNROLL>, 0, VectorMode::RC_custom)));
 }
 
 constexpr uint32_t cb_norm = 5;  // fp32, the residual's per-lane sums of squares (read by the unpack thread)
@@ -454,7 +461,7 @@ void kernel_main() {
                             matmul_block_k(cb_eye, cb_eye, 0, i % 2, 0, 0, 2, 1, NT, 1, 1);
                         }
                     }
-                    if (!stop) {
+                    if (!stop || it < STOP_FROM) {
                         split_pair_in_dst<false>();
                     } else if (i == 0 && h == 0) {
                         split_pair_in_dst<false, 2>();
@@ -472,7 +479,7 @@ void kernel_main() {
                     tile_regs_release();
                 }
             }
-            if (stop) {
+            if (stop && it >= STOP_FROM) {
                 emit_norm();
             }
             cb_wait_front(cb_e_hi, TILES);
@@ -538,7 +545,7 @@ void kernel_main() {
             cb_wait_front(nx_hi, TILES);
             cb_wait_front(nx_lo, TILES);
             cur = 1 - cur;
-            if (stop) {
+            if (stop && it >= STOP_FROM) {
                 // Converged stop: once |E|_F <= 2^-6 the update just made leaves a residual E^2 <= 2^-12, and one
                 // more iteration E^4 <= 2^-24 (|E|_2 <= |E|_F); the fixed count stays the upper bound.
                 const bool small = residual_small();  // always read: the norm tile must leave cb_norm
