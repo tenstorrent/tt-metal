@@ -26,6 +26,7 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/pack.h"
 #include "api/compute/tile_move_copy.h"
+#include "api/debug/kernel_profiler.hpp"
 #ifdef TRISC_PACK
 #include "sfpi.h"
 #include "ckernel_sfpu_silu.h"
@@ -106,22 +107,27 @@ inline void unpack_tap(uint32_t q, uint32_t r, uint32_t ul, uint32_t ur) {
     const uint32_t w = static_cast<uint32_t>(static_cast<int32_t>((r + HALO) * 32) + tap_shift[q]);
     const uint32_t j = q % 5;
     const uint32_t nz = wrap_count[r][j];
-    unpack_face(ul, w, 0);
-    unpack_face(ur, w, 0);
-    unpack_face(ul, w + 16, 0);
-    unpack_face(ur, w + 16, nz == 0 ? 1 : 0);
+    // Plane order: SrcA rows 0-31 = L channels of tokens w .. w + 31, rows 32-63 = R (two 512-datum runs; the FPU's
+    // Dst row immediates put them back in tile order).
+    const uint32_t x = (w % 128) * 16;
+    TT_SETADC(p_setadc::UNP_A, 0, p_setadc::SET_Z, ul + w / 128);
+    TT_SETADC(p_setadc::UNP_A, 0, p_setadc::SET_X, x);
+    TT_SETADC(p_setadc::UNP_A, 1, p_setadc::SET_X, x + 511);
+    TTI_UNPACR(p_srcs::SrcA, 0b00100000 /*ch1 Z += 2*/, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+    TT_SETADC(p_setadc::UNP_A, 0, p_setadc::SET_Z, ur + w / 128);
+    TT_UNPACR(p_srcs::SrcA, 0, 0, 0, 0, 1, nz == 0 ? 1 : 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
     if (nz > 0) {
         if constexpr (MASK == 2) {  // a row of the zero unit
             TT_SETADC(p_setadc::UNP_A, 0, p_setadc::SET_Z, ZU);
             TTI_SETADC(p_setadc::UNP_A, 0, p_setadc::SET_X, 0);
             TTI_SETADC(p_setadc::UNP_A, 1, p_setadc::SET_X, 15);
         } else {
-            TT_SETADC(p_setadc::UNP_A, 1, p_setadc::SET_X, ((w + 16) % 128) * 16 + 15);
+            TT_SETADC(p_setadc::UNP_A, 1, p_setadc::SET_X, x + 15);
         }
         for (uint32_t k = 0; k < nz; ++k) {
             const uint32_t t = wrap_rows[r][j][k];
             for (uint32_t half = 0; half < 2; ++half) {
-                TT_SETADC(p_setadc::UNP_A, 1, p_setadc::SET_Z, (t < 16 ? 0 : 2) + half);
+                TT_SETADC(p_setadc::UNP_A, 1, p_setadc::SET_Z, 2 * half + t / 16);
                 TT_SETADC(p_setadc::UNP_A, 1, p_setadc::SET_Y, t % 16);
                 const uint32_t last = (k + 1 == nz && half == 1) ? 1 : 0;
                 TT_UNPACR(
@@ -152,7 +158,23 @@ inline void math_setup() {
     addr_mod_t{.srca = {.incr = 8}, .srcb = {.incr = 8}, .dest = {.incr = 8}}.set(ADDR_MOD_7);
     addr_mod_t{.srca = {.incr = 0, .clr = 1}, .srcb = {.incr = 0, .clr = 1}, .dest = {.incr = 0, .clr = 1}, .fidelity = {.incr = 1}}
         .set(ADDR_MOD_3);
-    // Taps, SrcB row broadcast (slots 0..7).
+    // Spatial taps, SrcA in plane order (slots 16..23): block b = SrcA rows 8b .. 8b + 7, L tokens 8b .. for b < 4,
+    // R tokens 8 (b - 4) .. after; Dst row immediates map them to tile order (L 0-15 -> face 0, 16-31 -> face 2,
+    // R -> faces 1, 3). SrcB: L row q for blocks 0-3, R row q + 32 for 4-7, back to q after the sweep.
+    addr_mod_t{.srca = {.incr = 8}}.set(ADDR_MOD_0);
+    addr_mod_t{.srca = {.incr = 8}, .srcb = {.incr = 32}}.set(ADDR_MOD_1);
+    addr_mod_t{.srca = {.incr = 0, .clr = 1}, .srcb = {.incr = 32}, .fidelity = {.incr = 1}}.set(ADDR_MOD_2);
+    load_replay_buf(16, 8, [] {
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 8);
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 32);
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_1, 40);
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 16);
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 24);
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 48);
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_2, 56);
+    });
+    // Temporal taps, SrcA in tile order (slots 0..7).
     load_replay_buf(0, 8, [] {
         TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_4, 0);
         TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_5, 0);
@@ -181,6 +203,15 @@ inline void math_tap() {
     TTI_REPLAY(0, 8, 0, 0);
     TTI_REPLAY(0, 8, 0, 0);
     TTI_REPLAY(0, 8, 0, 0);
+    TTI_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, p_setrwc::SET_AD);
+    TTI_INCRWC(0, 0, 1, 0);
+}
+
+inline void math_tap_spatial() {
+    TTI_REPLAY(16, 8, 0, 0);
+    TTI_REPLAY(16, 8, 0, 0);
+    TTI_REPLAY(16, 8, 0, 0);
+    TTI_REPLAY(16, 8, 0, 0);
     TTI_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, p_setrwc::SET_AD);
     TTI_INCRWC(0, 0, 1, 0);
 }
@@ -322,6 +353,7 @@ void kernel_main() {
     uint32_t sc = 0, tc = 0, nc = 0, cycle = 0;
     bool pending = false;  // k: the previous row's stage awaits normalization
     const auto normalize = [&]() {
+        DeviceZoneScopedN("K2-NORM");
         // k: the previous row's stage tiles x 1/norm (FPU), packed by TRISC2.
         const uint32_t p = (cycle - 1) % 2;
         UNPACK((cb_wait_front(cb_stage, 1)));
@@ -363,6 +395,7 @@ void kernel_main() {
             cb_reserve_back(cb_ring, 1);
         }
         for (uint32_t r = 0; r < n; ++r) {
+            DeviceZoneScopedN("K2-ROW");
             if (temporal && !l2) {
                 cb_reserve_back(cb_out, NG);
             }
@@ -376,7 +409,7 @@ void kernel_main() {
                     const uint32_t ul = ((slot * NG + gi) * 2) * PU;
                     for (uint32_t q = 0; q < TAPS; ++q) {
                         UNPACK((unpack_tap(q, r, ul, ul + PU)));
-                        MATH((math_tap()));
+                        MATH((math_tap_spatial()));
                     }
                     MATH((t6_semaphore_post<p_stall::MATH>(SEM_S)));
                     PACK((t6_semaphore_wait_on_zero<p_stall::STALL_PACK>(SEM_S)));

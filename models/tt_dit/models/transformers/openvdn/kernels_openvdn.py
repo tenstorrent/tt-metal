@@ -464,8 +464,9 @@ def conv_kv_features(
             v_work.append((k_units + s * per_stream + j, s // 4, s % 4, first, n))
             first += n
     max_rows = base + (1 if extra else 0)
-    # OPENVDN_CONVKV=1: SFPU and packs on the FPU's thread (conv_kv_compute.cpp); 2: on TRISC2 (conv_kv2_compute.cpp).
-    compute_source = "conv_kv2_compute.cpp" if os.environ.get("OPENVDN_CONVKV", "1") == "2" else "conv_kv_compute.cpp"
+    # OPENVDN_CONVKV=1: SFPU and packs on the FPU's thread (conv_kv_compute.cpp); 2 (default): on TRISC2
+    # (conv_kv2_compute.cpp), overlapped with the FPU.
+    compute_source = "conv_kv_compute.cpp" if os.environ.get("OPENVDN_CONVKV", "2") == "1" else "conv_kv2_compute.cpp"
     # Wrapped rows: 0 left as read (debug), 1 ZeroWrite UNPACR, 2 a row of the zero unit.
     mask = int(os.environ.get("OPENVDN_CONVKV_MASK", "2"))
     debug = int(os.environ.get("OPENVDN_CONVKV_DEBUG", "0"))  # timing experiments, see the kernels
