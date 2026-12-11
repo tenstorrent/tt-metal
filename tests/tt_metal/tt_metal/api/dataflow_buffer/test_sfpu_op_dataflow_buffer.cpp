@@ -43,6 +43,23 @@ struct SfpuOpDfbCase {
     uint32_t total_entries;                  // tiles sent through
 };
 
+// Bytes per element of the L1 tiles and their data formats, by the data type of the case.
+struct SfpuOpTileTypes {
+    uint32_t in_bytes;
+    uint32_t out_bytes;
+    tt::DataFormat in_format;
+    tt::DataFormat out_format;
+};
+
+SfpuOpTileTypes tile_types(SfpuOpData data) {
+    switch (data) {
+        case SfpuOpData::Int8ToInt32: return {1, 4, tt::DataFormat::Int8, tt::DataFormat::Int32};
+        case SfpuOpData::Float32: return {4, 4, tt::DataFormat::Float32, tt::DataFormat::Float32};
+        case SfpuOpData::Bfloat16: break;
+    }
+    return {2, 2, tt::DataFormat::Float16_b, tt::DataFormat::Float16_b};
+}
+
 float exp_of_in(float in, float /*in1*/) { return std::exp(in); }
 float exp_of_2in(float in, float /*in1*/) { return std::exp(2.0f * in); }
 float in_plus_in1(float in, float in1) { return in + in1; }
@@ -53,11 +70,11 @@ void run_sfpu_op_dfb_case(distributed::MeshDevice& mesh_device, const SfpuOpDfbC
     const bool is_int = test_case.data == SfpuOpData::Int8ToInt32;
     const bool is_f32 = test_case.data == SfpuOpData::Float32;
     // Int8 tile = 1024 B, bf16 tile = 2048 B, Float32 and Int32 tiles = 4096 B
-    const uint32_t in_entry_size = (is_int ? 1 : (is_f32 ? 4 : 2)) * elements_per_tile;
-    const uint32_t out_entry_size = (is_int || is_f32 ? 4 : 2) * elements_per_tile;
-    const tt::DataFormat in_format = is_int ? tt::DataFormat::Int8 : (is_f32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b);
-    const tt::DataFormat out_format =
-        is_int ? tt::DataFormat::Int32 : (is_f32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b);
+    const SfpuOpTileTypes types = tile_types(test_case.data);
+    const uint32_t in_entry_size = types.in_bytes * elements_per_tile;
+    const uint32_t out_entry_size = types.out_bytes * elements_per_tile;
+    const tt::DataFormat in_format = types.in_format;
+    const tt::DataFormat out_format = types.out_format;
     const uint32_t total_entries = test_case.total_entries;
     const bool has_in1 = test_case.route == SfpuOpRoute::DestTwoInputs ||
                          test_case.route == SfpuOpRoute::SrcsTwoInputs ||
@@ -193,12 +210,17 @@ void run_sfpu_op_dfb_case(distributed::MeshDevice& mesh_device, const SfpuOpDfbC
         }
         return words;
     };
-    auto input = is_int   ? tt::test_utils::create_random_vector_of_int8(input_bytes, 0x5F9E)
-                 : is_f32 ? random_f32_words(0x5F9E)
-                          : create_random_vector_of_bfloat16(input_bytes, 1.0f, 0x5F9E);
-    auto input1 = is_int   ? tt::test_utils::create_random_vector_of_int8(input_bytes, 0x1D2B)
-                  : is_f32 ? random_f32_words(0x1D2B)
-                           : create_random_vector_of_bfloat16(input_bytes, 1.0f, 0x1D2B);
+    const auto random_input = [&](uint32_t seed) {
+        if (is_int) {
+            return tt::test_utils::create_random_vector_of_int8(input_bytes, seed);
+        }
+        if (is_f32) {
+            return random_f32_words(seed);
+        }
+        return create_random_vector_of_bfloat16(input_bytes, 1.0f, seed);
+    };
+    auto input = random_input(0x5F9E);
+    auto input1 = random_input(0x1D2B);
     slow_dispatch::WriteToBuffer(in_tensor.mesh_buffer(), input);
     m2_writeshard_barrier_uint32(mesh_device, in_tensor, input);
     if (has_in1) {
