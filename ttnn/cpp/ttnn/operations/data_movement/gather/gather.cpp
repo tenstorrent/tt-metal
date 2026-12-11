@@ -467,8 +467,7 @@ Tensor gather_dispatch(
     // dim == last wrote straight into the caller's buffer, so nothing is copied there.
     if (caller_output_tensor.has_value()) {
         if (result.buffer() != caller_output_tensor->buffer()) {
-            ttnn::to_memory_config(
-                result, caller_output_tensor->memory_config(), caller_output_tensor->dtype(), caller_output_tensor);
+            ttnn::to_memory_config(result, caller_output_tensor->memory_config(), std::nullopt, caller_output_tensor);
         }
         return caller_output_tensor.value();
     }

@@ -737,6 +737,21 @@ def test_gather_rank1_nd_sharded_input(device):
     ],
 )
 def test_gather_out_writes_into_caller_tensor(input_shape, index_shape, dim, layout, device):
+    _check_gather_out(input_shape, index_shape, dim, layout, device, ttnn.DRAM_MEMORY_CONFIG)
+
+
+@pytest.mark.parametrize(
+    "layout, strategy",
+    [(ttnn.TILE_LAYOUT, ttnn.ShardStrategy.HEIGHT), (ttnn.ROW_MAJOR_LAYOUT, ttnn.ShardStrategy.WIDTH)],
+    ids=["tile_height_sharded", "row_major_width_sharded"],
+)
+def test_gather_non_last_dim_sharded_out(layout, strategy, device):
+    index_shape = [1, 1, 64, 64]
+    output_config = ttnn.create_sharded_memory_config(index_shape, ttnn.CoreGrid(x=2, y=1), strategy)
+    _check_gather_out([1, 1, 128, 64], index_shape, -2, layout, device, output_config)
+
+
+def _check_gather_out(input_shape, index_shape, dim, layout, device, output_config):
     torch.manual_seed(0)
 
     input = torch.randn(input_shape, dtype=torch.bfloat16)
@@ -747,7 +762,7 @@ def test_gather_out_writes_into_caller_tensor(input_shape, index_shape, dim, lay
     ttnn_index = ttnn.from_torch(index, ttnn.uint32, layout=layout, device=device)
     # Sentinel that no gathered value can equal, so an unwritten `out` cannot pass.
     sentinel = torch.full(index_shape, 12345.0, dtype=torch.bfloat16)
-    ttnn_output = ttnn.from_torch(sentinel, ttnn.bfloat16, layout=layout, device=device)
+    ttnn_output = ttnn.from_torch(sentinel, ttnn.bfloat16, layout=layout, device=device, memory_config=output_config)
     out_address = ttnn_output.buffer_address()
 
     returned = ttnn.gather(ttnn_input, dim, index=ttnn_index, out=ttnn_output)
