@@ -1317,6 +1317,7 @@ struct KernelArgNames {
     std::vector<std::string> reader;
     std::vector<std::string> writer;
     std::vector<std::string> compute;
+    bool sharded = false;  // some operand is natively sharded: the shard sizes are per-core args
 };
 
 template <size_t N>
@@ -1344,7 +1345,7 @@ KernelArgNames kernel_arg_names(
                                   .has_value();
     const bool row_major = CMAKE_UNIQUE_NAMESPACE::should_use_row_major_path(operation_attributes, b, has_sharding);
 
-    KernelArgNames names;
+    KernelArgNames names{.sharded = has_sharding};
     names.reader = row_major ? to_names(kReaderRmArgNames) : to_names(kReaderArgNames);
     names.writer = row_major       ? to_names(kWriterRmArgNames)
                    : b.has_value() ? to_names(kWriterArgNames)
@@ -1371,20 +1372,48 @@ KernelArgNames kernel_arg_names(
     return names;
 }
 
-// A kernel's runtime-arg schema: the named slots of its table, in slot order.
-Group<std::string> runtime_arg_names(const std::vector<std::string>& names) {
-    Group<std::string> result;
-    for (const auto& name : names) {
-        if (!name.empty()) {
-            result.emplace_back(name);
-        }
-    }
-    return result;
+// The args whose value differs from core to core: the core's place in the work split and its share of it. Every other
+// named arg holds the same value on every work core, so it goes once as a common runtime arg. A noop core then sees
+// the real dims and scalars beside a zero tile count instead of all zeros; every kernel bounds its work by its tile
+// count, so it still does nothing. Fewer per-core args keep a cache hit cheap on the host: each one is a table entry
+// per core to build and to apply.
+// (Compute's tile_freq, the broadcast period, is common: every compute kernel returns before reading it when num_tiles
+// is 0.)
+constexpr std::array<std::string_view, 5> kPerCoreArgNames = {
+    "start_tile_id",        // reader, writer: the core's first output tile
+    "dst_num_tiles",        // reader, writer: the core's output tiles (row blocks on the row-major path)
+    "current_block_start",  // row-major reader, writer: the core's first row block
+    "num_tiles",            // compute: the core's tiles
+    "tile_start",           // compute: the core's offset into the broadcast period
+};
+// The core's shard sizes, 0 on every core unless an operand is sharded.
+constexpr std::array<std::string_view, 3> kShardPerCoreArgNames = {
+    "src_num_tiles",    // reader: the core's a shard, in tiles
+    "src_num_tiles_b",  // reader: the core's b shard, in tiles
+    "dst_shard_width",  // reader, writer: the core's output shard width, in tiles
+};
+
+bool is_per_core_arg(std::string_view name, bool sharded) {
+    return std::ranges::find(kPerCoreArgNames, name) != kPerCoreArgNames.end() ||
+           (sharded && std::ranges::find(kShardPerCoreArgNames, name) != kShardPerCoreArgNames.end());
 }
 
-// Builds the complete ProgramRunArgs: every named runtime arg of the three kernels on every core of the worker grid
-// (noop cores get zeros), and a TensorArgument for every TensorParameter. create_program_artifacts() (cache miss) and
-// override_runtime_arguments() (cache hit) both return it, which keeps the two paths identical.
+// A kernel's runtime-arg schema: its named slots, in slot order, split into per-core and common args.
+KernelSpec::RuntimeArgSchema runtime_arg_schema(const std::vector<std::string>& names, bool sharded) {
+    KernelSpec::RuntimeArgSchema schema;
+    for (const auto& name : names) {
+        if (!name.empty()) {
+            (is_per_core_arg(name, sharded) ? schema.runtime_arg_names : schema.common_runtime_arg_names)
+                .emplace_back(name);
+        }
+    }
+    return schema;
+}
+
+// Builds the complete ProgramRunArgs: every per-core runtime arg of the three kernels on every core of the worker grid
+// (noop cores get zeros), every common runtime arg, and a TensorArgument for every TensorParameter.
+// create_program_artifacts() (cache miss) and override_runtime_arguments() (cache hit) both return it, which keeps the
+// two paths identical.
 ProgramRunArgs build_program_run_args(
     const BinaryNgDeviceOperation::operation_attributes_t& operation_attributes,
     const Tensor& a,
@@ -1401,42 +1430,71 @@ ProgramRunArgs build_program_run_args(
     }
     run_args.tensor_args.emplace(OUTPUT_TENSOR, c.mesh_tensor());
 
-    // One value table per named slot, created up front so the per-core loop below only indexes them.
+    // A per-core slot's values are kept by core, in the order the builder visits the cores, and become a table of
+    // their own at the end: a copy of one core -> visit-order table, so the cores are hashed once per call rather
+    // than once per arg. A common slot takes its value from the first work core and must hold it on every other work
+    // core (noop cores get zeros for every slot and are not compared); with no work core at all it stays 0, which
+    // every core used to get.
     struct KernelTables {
+        const char* kernel = nullptr;
         KernelRunArgs run_args;
-        std::vector<Table<NodeCoord, ArgValue>*> slots;
+        std::vector<const std::string*> per_core;    // per slot; the name of a per-core arg, else null
+        std::vector<const std::string*> common;      // per slot; the name of a common arg, else null
+        std::vector<std::vector<uint32_t>> by_core;  // per slot; a per-core arg's values, in visit order
+        std::vector<uint32_t> common_values;         // per slot
+        bool have_common_values = false;
     };
-    const auto make_tables = [](const KernelSpecName& kernel, const std::vector<std::string>& slot_names) {
-        KernelTables tables{.run_args = KernelRunArgs{.kernel = kernel}};
-        for (const auto& name : slot_names) {
-            if (!name.empty()) {
-                tables.run_args.runtime_arg_values[name];
+    const auto make_tables =
+        [&](const KernelSpecName& kernel, const std::vector<std::string>& slot_names, const char* kernel_label) {
+            KernelTables tables{.kernel = kernel_label, .run_args = KernelRunArgs{.kernel = kernel}};
+            for (const auto& name : slot_names) {
+                const bool per_core = !name.empty() && is_per_core_arg(name, names.sharded);
+                tables.per_core.push_back(per_core ? &name : nullptr);
+                tables.common.push_back(!name.empty() && !per_core ? &name : nullptr);
             }
-        }
-        // No more names are added, so the pointers stay valid.
-        for (const auto& name : slot_names) {
-            tables.slots.push_back(name.empty() ? nullptr : &tables.run_args.runtime_arg_values[name]);
-        }
-        return tables;
-    };
-    auto reader = make_tables(READER_KERNEL, names.reader);
-    auto writer = make_tables(WRITER_KERNEL, names.writer);
-    auto compute = make_tables(COMPUTE_KERNEL, names.compute);
+            tables.by_core.resize(slot_names.size());
+            tables.common_values.assign(slot_names.size(), 0u);
+            return tables;
+        };
+    auto reader = make_tables(READER_KERNEL, names.reader, "reader");
+    auto writer = make_tables(WRITER_KERNEL, names.writer, "writer");
+    auto compute = make_tables(COMPUTE_KERNEL, names.compute, "compute");
 
-    const auto add = [](KernelTables& tables, const CoreCoord& core, const RuntimeArgList& row, const char* kernel) {
+    const auto add = [](KernelTables& tables, const CoreCoord& core, const RuntimeArgList& row, bool has_work) {
         TT_FATAL(
-            row.size() == tables.slots.size(),
+            row.size() == tables.per_core.size(),
             "binary_ng: the {} runtime-arg builder filled {} slots, but the {} kernel's schema has {}",
-            kernel,
+            tables.kernel,
             row.size(),
-            kernel,
-            tables.slots.size());
+            tables.kernel,
+            tables.per_core.size());
         for (size_t slot = 0; slot < row.size(); ++slot) {
-            if (tables.slots[slot] != nullptr) {
-                (*tables.slots[slot])[core] = row[slot];
+            if (tables.per_core[slot] != nullptr) {
+                tables.by_core[slot].push_back(row[slot]);
             }
         }
+        if (!has_work) {
+            return;
+        }
+        if (!tables.have_common_values) {
+            tables.common_values.assign(row.begin(), row.end());
+            tables.have_common_values = true;
+            return;
+        }
+        for (size_t slot = 0; slot < row.size(); ++slot) {
+            TT_FATAL(
+                tables.common[slot] == nullptr || row[slot] == tables.common_values[slot],
+                "binary_ng: the {} kernel's common runtime arg {} is {} on core {} but {} on an earlier work core",
+                tables.kernel,
+                *tables.common[slot],
+                row[slot],
+                core.str(),
+                tables.common_values[slot]);
+        }
     };
+
+    // Each core, mapped to its place in the visit order.
+    Table<NodeCoord, ArgValue> core_order;
     for_each_core_runtime_args(
         operation_attributes,
         a,
@@ -1446,15 +1504,31 @@ ProgramRunArgs build_program_run_args(
             const RuntimeArgList& reader_args,
             const RuntimeArgList& writer_args,
             const RuntimeArgList& compute_args,
-            bool /*has_work*/) {
-            add(reader, core, reader_args, "reader");
-            add(writer, core, writer_args, "writer");
-            add(compute, core, compute_args, "compute");
+            bool has_work) {
+            const bool first_visit = core_order.emplace(core, static_cast<uint32_t>(core_order.size())).second;
+            TT_FATAL(first_visit, "binary_ng: the runtime-arg builder visited core {} twice", core.str());
+            add(reader, core, reader_args, has_work);
+            add(writer, core, writer_args, has_work);
+            add(compute, core, compute_args, has_work);
         });
 
-    run_args.kernel_run_args.push_back(std::move(reader.run_args));
-    run_args.kernel_run_args.push_back(std::move(writer.run_args));
-    run_args.kernel_run_args.push_back(std::move(compute.run_args));
+    const auto finish = [&core_order](KernelTables& tables) {
+        for (size_t slot = 0; slot < tables.per_core.size(); ++slot) {
+            if (tables.per_core[slot] != nullptr) {
+                Table<NodeCoord, ArgValue> values = core_order;
+                for (auto& [core, value] : values) {
+                    value = tables.by_core[slot][value.to_uint32()];
+                }
+                tables.run_args.runtime_arg_values.emplace(*tables.per_core[slot], std::move(values));
+            } else if (tables.common[slot] != nullptr) {
+                tables.run_args.common_runtime_arg_values.emplace(*tables.common[slot], tables.common_values[slot]);
+            }
+        }
+        return std::move(tables.run_args);
+    };
+    run_args.kernel_run_args.push_back(finish(reader));
+    run_args.kernel_run_args.push_back(finish(writer));
+    run_args.kernel_run_args.push_back(finish(compute));
     return run_args;
 }
 
@@ -1916,7 +1990,7 @@ ttnn::device_operation::ProgramArtifacts BinaryNgDeviceOperation::ProgramFactory
         .dfb_bindings = std::move(writer_dfb_bindings),
         .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT_TENSOR, .accessor_name = "dst"}},
         .compile_time_args = {{"has_sharding", static_cast<uint32_t>(has_sharding)}},
-        .runtime_arg_schema = {.runtime_arg_names = runtime_arg_names(arg_names.writer)},
+        .runtime_arg_schema = runtime_arg_schema(arg_names.writer, arg_names.sharded),
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
 
@@ -2040,7 +2114,7 @@ ttnn::device_operation::ProgramArtifacts BinaryNgDeviceOperation::ProgramFactory
                 {"num_tiles_per_cycle", num_tiles_per_cycle},
                 {"fill_with_value_int", static_cast<uint32_t>(fill_with_value_int)},
             },
-        .runtime_arg_schema = {.runtime_arg_names = runtime_arg_names(arg_names.compute)},
+        .runtime_arg_schema = runtime_arg_schema(arg_names.compute, arg_names.sharded),
         // The legacy config set only fp32_dest_acc_en and unpack_to_dest_mode. Every other field's default equals
         // the legacy default (HiFi4, precise SFPU, double-buffered Dest, approximate BFP8 packing).
         .hw_config =
@@ -2084,7 +2158,7 @@ ttnn::device_operation::ProgramArtifacts BinaryNgDeviceOperation::ProgramFactory
         .scratchpad_bindings = std::move(reader_scratchpad_bindings),
         .tensor_bindings = std::move(reader_tensor_bindings),
         .compile_time_args = {{"has_sharding", static_cast<uint32_t>(has_sharding)}},
-        .runtime_arg_schema = {.runtime_arg_names = runtime_arg_names(arg_names.reader)},
+        .runtime_arg_schema = runtime_arg_schema(arg_names.reader, arg_names.sharded),
         .hw_config = ttnn::create_reader_datamovement_config(),
     };
 
@@ -2118,11 +2192,11 @@ ProgramRunArgs BinaryNgDeviceOperation::ProgramFactory::override_runtime_argumen
     // differently-allocated (in-place, out=x, included) calls. Every shape- and work-split-dependent per-core arg is
     // re-derived for the current tensors by the same builder create_program_artifacts() uses.
     //
-    // On this factory concept the framework applies exactly the ProgramRunArgs returned here: every named runtime
+    // On this factory concept the framework applies exactly the ProgramRunArgs returned here: every per-core runtime
     // arg on every core of the worker grid (a core can switch between work and noop across hits, so noop cores get
-    // zeros), and a TensorArgument for every TensorParameter. The tensor arguments carry the accessors' addresses and
-    // shapes, and a DFB borrowed from a tensor follows its own TensorParameter's argument to the tensor's current
-    // shard, so an output that aliases an input still lands in the output's DFB.
+    // zeros), every common runtime arg, and a TensorArgument for every TensorParameter. The tensor arguments carry the
+    // accessors' addresses and shapes, and a DFB borrowed from a tensor follows its own TensorParameter's argument to
+    // the tensor's current shard, so an output that aliases an input still lands in the output's DFB.
     const auto& a = tensor_args.input_tensor_a;
     const auto& b = tensor_args.input_tensor_b;
     return build_program_run_args(operation_attributes, a, b, c, kernel_arg_names(operation_attributes, a, b, c));
