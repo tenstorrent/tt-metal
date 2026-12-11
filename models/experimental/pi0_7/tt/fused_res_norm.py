@@ -30,7 +30,8 @@ def fused_res_norm(x, a, w1, w2=None, b2=None, *, eps, h_dtype=ttnn.bfloat16, pr
     prefetch: (w, t0) to also read tiles t0.. of the next fused_mm64's weights (fused_mm64.shard_cols) into its landing
     CB, on the 64 cores this kernel does not use (fused_down read tiles 0 .. t0 before).
     xi, mem (x, a, w1 None): norm only, x' = xi (interleaved L1) in the width-sharded layout mem, and h; replaces
-    to_memory_config + rms_norm + to_memory_config where a pipeline stage starts from the received hidden state."""
+    to_memory_config + rms_norm + to_memory_config where a pipeline stage starts from the received hidden state.
+    w1 / w2 / b2 are row vectors ([.., 1, W] or [.., W]), or all per row ([1, 1, M, W]: RTC's per-token adaRMS)."""
     norm_only = xi is not None
     if norm_only:
         assert x is None and a is None and w1 is None and w2 is not None and prefetch is None
@@ -39,6 +40,10 @@ def fused_res_norm(x, a, w1, w2=None, b2=None, *, eps, h_dtype=ttnn.bfloat16, pr
     M, W = int(x.shape[-2]), int(x.shape[-1])
     Mt, NC = M // 32, W // 32
     has2 = w2 is not None
+    ws = [t for t in (w1, w2, b2) if t is not None]
+    per_row = len(ws[0].shape) == 4 and int(ws[0].shape[-2]) == M
+    assert all((len(t.shape) == 4 and int(t.shape[-2]) == M) == per_row for t in ws), [t.shape for t in ws]
+    WT = Mt if per_row else 1  # weight tiles per core
     xmc = mem if norm_only else x.memory_config()
     spec = xmc.shard_spec
     assert xmc.memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED and list(spec.shape) == [M, 32]
@@ -109,19 +114,19 @@ def fused_res_norm(x, a, w1, w2=None, b2=None, *, eps, h_dtype=ttnn.bfloat16, pr
             else [ttnn.cb_descriptor_from_sharded_tensor(0, a), ttnn.cb_descriptor_from_sharded_tensor(1, x)]
         ),
         ttnn.cb_descriptor_from_sharded_tensor(16, xo),
-        cb(2, 1),
+        cb(2, WT),
         cb(5, 1),
         cb(10, 1),
         cb(6, Mt * nt),
         cb(8, Mt),
         cb(24, Mt),
         cb(25, Mt),
-        cb(26, Mt),
-        cb(27, Mt),
+        cb(26, 1),  # one tile at a time (the reducer's mean, then its rsqrt column)
+        cb(27, 1),
     ]
     if has2:
         hb = {ttnn.bfloat16: 2048, ttnn.bfloat8_b: 1088}[h_dtype]
-        cbs += [cb(3, 1), cb(4, 1), cb(7, Mt * nt), cb(9, Mt)]
+        cbs += [cb(3, WT), cb(4, WT), cb(7, Mt * nt), cb(9, Mt)]
         cbs.append(
             ttnn.CBDescriptor(
                 total_size=2 * hb,
@@ -130,7 +135,7 @@ def fused_res_norm(x, a, w1, w2=None, b2=None, *, eps, h_dtype=ttnn.bfloat16, pr
             )
         )
     ta = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
-    nd = [("NORM_ONLY", "1")] if norm_only else []
+    nd = ([("NORM_ONLY", "1")] if norm_only else []) + ([("PER_ROW", str(NC))] if per_row else [])
     desc = ttnn.ProgramDescriptor(
         kernels=[
             ttnn.KernelDescriptor(

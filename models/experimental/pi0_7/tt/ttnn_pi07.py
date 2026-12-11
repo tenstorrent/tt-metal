@@ -38,7 +38,6 @@ from models.experimental.pi0_7.reference.torch_pi07 import (
     Pi07Config,
     Pi07Reference,
     make_att_2d,
-    prefix_pad_ar,
     rope_cos_sin,
     window_mask,
 )
@@ -90,6 +89,9 @@ class TtPi07:
         expert_layers=None,
         expert_l1_mlp=False,
         history=1,
+        num_states=1,
+        cfg_rows=0,
+        rtc=False,
     ):
         """prefix=False builds no vision/backbone weights; expert_layers (default all, [] for none) picks the expert
         layers this instance owns, so a pipeline stage can hold a slice of the expert (see tt/pipeline_16.py).
@@ -99,9 +101,23 @@ class TtPi07:
         views; set self.subgoal_valid ([num_subgoals] bool) before host_inputs to hide some (pad masks, same shapes).
         history: MEM frames per camera (tt/mem_vision.py), oldest first. With history > 1 on a 1 x 2*num_cams mesh each
         camera's frames are split over a chip pair, images carry num_cams * history camera frames (camera-major) then
-        the subgoal views, and the subgoal views are encoded apart (encode_subgoals: cached, they change every ~4 s)."""
+        the subgoal views, and the subgoal views are encoded apart (encode_subgoals: cached, they change every ~4 s).
+        num_states: state tokens after the text (paper: one per history frame, oldest first); set self.state_valid
+        ([num_states] bool) to hide dropped frames' states.
+        cfg_rows: rows for CFG's unconditional tail (paper VII: the uncond prompt drops the episode metadata). The uncond
+        prompt shares the cond prompt's first self.cfg_head text tokens (BOS, task, subtask); what follows the metadata
+        (control mode, then the states) is appended as cfg_rows extra rows that see the shared rows and themselves,
+        never the metadata or the cond tail, at their uncond positions. tokens then carry text_len cond ids followed by
+        cfg_rows - num_states uncond tail ids. One prefix pass serves both; the expert runs a cond and an uncond pass
+        (inputs suffix_* and suffix_*_u).
+        rtc: training-time RTC (arXiv 2512.05964): the adaRMS modulations become per row, so the first d action rows
+        (the committed actions, kept fixed) get the clean time's (t = 0) scale / shift / gate; set_rtc_delay(d)."""
         self.device, self.cfg, self.num_cams, self.text_len = device, cfg, num_cams, text_len
         self.num_subgoals, self.subgoal_valid = num_subgoals, None
+        self.num_states, self.state_valid = num_states, None
+        self.cfg_rows, self.cfg_head = cfg_rows, None
+        assert cfg_rows == 0 or cfg_rows > num_states, (cfg_rows, num_states)
+        self.rtc, self.rtc_delay = rtc, 0
         self.num_images = num_cams + num_subgoals
         # Head split / merge parallelize only over tile rows by default (2 cores for the expert's 64 rows); these
         # tt-metal knobs (π0.5's production settings, read when the program is built) also split over heads:
@@ -115,7 +131,7 @@ class TtPi07:
             assert self.tp == 2 * num_cams and num_subgoals <= self.tp, "MEM: one chip pair per camera"
         else:
             assert self.tp == 1 or self.num_images <= self.tp, "vision runs one image per chip"
-        self.prefix_len = self.num_images * cfg.tokens_per_image + text_len + 1
+        self.prefix_len = self.num_images * cfg.tokens_per_image + text_len + num_states + cfg_rows
         assert self.prefix_len % 32 == 0, self.prefix_len
         # Prefix parallelism on a mesh: "seq" (default) gives each chip 1/tp of the tokens and a full copy of the
         # backbone weights, so a layer's only collective is the K/V all-gather (the expert needs every K/V anyway);
@@ -416,12 +432,17 @@ class TtPi07:
                 torch.zeros(1, 1, n, self.cfg.width), ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=m
             )
 
-    def _init_modulations(self, w):
-        """adaRMS (1+scale, shift, gate) per step and layer: constants, since the time schedule is fixed."""
-        cfg = self.cfg
-        self.mods, self.final_mods = [], []
+    def _mod_host(self, w, d=0):
+        """adaRMS (1+scale, shift, gate) per step and layer as host tensors: [1, E] rows, or with RTC [64, E] (rows < d
+        at the clean time t = 0, the rest at the step's time). -> (per step: [per layer {norm: (sc, sh, g)}],
+        per step: (sc, sh) of the final norm)"""
+        cfg, F = self.cfg, torch.nn.functional
+        t0 = self.ref.time_cond(torch.tensor([0.0]))
+        mods, finals = [], []
         for s in range(cfg.num_steps):
             cond = self.ref.time_cond(torch.tensor([1.0 - s / cfg.num_steps]))
+            if self.rtc:
+                cond = torch.cat([t0.expand(d, -1), cond.expand(SUFFIX_ROWS - d, -1)])
             per_layer = []
             for i in self.ex_layers:
                 p = f"expert.layers.{i}."
@@ -432,35 +453,58 @@ class TtPi07:
                     ("input_layernorm", "post_attention_layernorm"),
                     ("pre_feedforward_layernorm", "post_feedforward_layernorm"),
                 ):
-                    sc, sh, g = torch.nn.functional.linear(
-                        cond, w[p + n + ".dense.weight"], w[p + n + ".dense.bias"]
-                    ).chunk(3, -1)
+                    sc, sh, g = F.linear(cond, w[p + n + ".dense.weight"], w[p + n + ".dense.bias"]).chunk(3, -1)
                     f, pad = self.ex_f, self._pad
-                    m[n] = (
-                        self._vec(pad((1 + sc) * f)),
-                        self._vec(pad(sh)),
-                        self._vec(pad((1 + w[p + post + ".weight"]) * g * f)),
-                    )
+                    m[n] = (pad((1 + sc) * f), pad(sh), pad((1 + w[p + post + ".weight"]) * g * f))
                 per_layer.append(m)
-            self.mods.append(per_layer)
-            sc, sh = torch.nn.functional.linear(cond, w["expert.norm.dense.weight"], w["expert.norm.dense.bias"]).chunk(
-                2, -1
-            )
-            self.final_mods.append((self._vec(self._pad((1 + sc) * self.ex_f)), self._vec(self._pad(sh))))
+            mods.append(per_layer)
+            sc, sh = F.linear(cond, w["expert.norm.dense.weight"], w["expert.norm.dense.bias"]).chunk(2, -1)
+            finals.append((self._pad((1 + sc) * self.ex_f), self._pad(sh)))
+        return mods, finals
+
+    def _mod_dev(self, t):
+        if not self.rtc:
+            return self._vec(t)
+        return ttnn.from_torch(t[None, None], ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device)
+
+    def _init_modulations(self, w):
+        """adaRMS modulations on device: constants, since the time schedule is fixed (with RTC: until set_rtc_delay)."""
+        mods, finals = self._mod_host(w)
+        self.mods = [[{n: tuple(map(self._mod_dev, v)) for n, v in m.items()} for m in per] for per in mods]
+        self.final_mods = [tuple(map(self._mod_dev, v)) for v in finals]
+
+    def set_rtc_delay(self, d):
+        """RTC: the first d action rows are the committed actions (clean time). Rewrites the per-row modulations in
+        place (the traces read the same buffers); only needed when d changes."""
+        cfg = self.cfg
+        assert self.rtc and 0 <= d <= 12 and d < cfg.action_horizon, d
+        if d == self.rtc_delay:
+            return
+        mods, finals = self._mod_host(self.ref.w, d)
+        up = lambda t, dev_t: ttnn.copy_host_to_device_tensor(  # noqa: E731
+            ttnn.from_torch(t[None, None], ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), dev_t
+        )
+        for per, per_d in zip(mods, self.mods):
+            for m, m_d in zip(per, per_d):
+                for n in m:
+                    for t, dt in zip(m[n], m_d[n]):
+                        up(t, dt)
+        for v, v_d in zip(finals, self.final_mods):
+            for t, dt in zip(v, v_d):
+                up(t, dt)
+        self.rtc_delay = d
 
     # ------------------------------------------------------------ host input prep
     def host_inputs(self, images, tokens, token_mask, state, noise):
         """Torch tensors for every model input. Masks (additive, (local, global) pairs: the prefix is longer than
         Gemma3's 1024 sliding window, so local layers see less) and RoPE tables depend on the prompt padding."""
         cfg = self.cfg
-        assert tokens.shape == (1, self.text_len), tokens.shape
+        n_tok = self.text_len + (self.cfg_rows - self.num_states if self.cfg_rows else 0)
+        assert tokens.shape == (1, n_tok) and token_mask.shape == (1, n_tok), (tokens.shape, n_tok)
         B = 1
-        pad, ar = prefix_pad_ar(cfg, self.num_cams, self.num_subgoals, token_mask, self.subgoal_valid)
-        pre_pos = torch.cumsum(pad.long(), 1) - 1
-        att = make_att_2d(pad, ar)
+        att, pre_pos, passes = self._layout(token_mask[0].bool())
+        att, pre_pos = att[None], pre_pos[None]
         pre_masks = (att & window_mask(pre_pos, pre_pos, cfg.sliding_window), att)
-
-        sfx_masks, sfx_pos = self.ref.suffix_masks(pad)
         H = cfg.action_horizon
         S = SUFFIX_ROWS
 
@@ -469,8 +513,6 @@ class TtPi07:
             full[:, :H, : self.prefix_len + H] = m
             full[:, H:] = full[:, :1]
             return full.repeat(1, cfg.num_heads // cfg.num_kv_heads, 1)  # rows per stacked head
-
-        sfx_pos = torch.cat([sfx_pos, sfx_pos[:, -1:] + 1 + torch.arange(S - H)[None]], 1)
 
         def additive(m):
             return torch.where(m, 0.0, NEG)[:, None].to(torch.bfloat16)
@@ -483,17 +525,71 @@ class TtPi07:
 
         x0 = torch.zeros(B, 1, S, cfg.action_dim)
         x0[:, 0, :H] = noise
-        return {
+        out = {
             "pixels": images[0].float(),
             "tokens": tokens,
-            "state": state.float()[:, None, None],
+            "state": self.state_host(state),
             "noise": x0,
             "prefix_mask": [additive(m) for m in pre_masks],
-            "suffix_mask": [additive(suffix(m)) for m in sfx_masks],
             "prefix_rope": ropes(pre_pos),
-            "suffix_rope": ropes(sfx_pos),
-            "suffix_rope_fused": [(c, signed_sin(s)) for c, s in ropes(sfx_pos)],  # fused q/k norm + RoPE kernel
         }
+        for sfx, (ok, n) in zip(("", "_u"), passes):  # expert passes: cond, then uncond (CFG)
+            # action rows see the prefix rows of their prompt and every action row
+            sa = torch.cat([ok[None, None].expand(B, H, -1), torch.ones(B, H, H, dtype=torch.bool)], 2)
+            sp = n + torch.arange(H)[None]
+            sfx_masks = (sa & window_mask(sp, torch.cat([pre_pos, sp], 1), cfg.sliding_window), sa)
+            sp = torch.cat([sp, sp[:, -1:] + 1 + torch.arange(S - H)[None]], 1)
+            out["suffix_mask" + sfx] = [additive(suffix(m)) for m in sfx_masks]
+            out["suffix_rope" + sfx] = ropes(sp)
+            out["suffix_rope_fused" + sfx] = [(c, signed_sin(s)) for c, s in ropes(sp)]  # fused q/k norm + RoPE
+        return out
+
+    def state_host(self, state):
+        """[1, state_dim] or [1, num_states, state_dim] (oldest first) -> [1, 1, num_states, state_dim]"""
+        st = state.float().reshape(1, 1, -1, self.cfg.state_dim)
+        assert st.shape[2] == self.num_states, (st.shape, self.num_states)
+        return st
+
+    def _layout(self, tm):
+        """Prefix [cameras | subgoals | text | states | uncond tail (CFG)] for the text mask tm (cond text, then the
+        uncond tail tokens). -> attention [P, P] bool, positions [P], and per expert pass (cond, uncond with CFG) the
+        prefix rows its action rows see [P] and the number of them (the first action position).
+        Cond rows follow make_att_2d (cameras one bidirectional block; subgoals a second one that sees the cameras;
+        text and states causal). The uncond tail (its control-mode tokens, then the states again) sees the shared rows
+        (cameras, subgoals, the first cfg_head text tokens) and itself causally, at the positions it has in the
+        uncond prompt."""
+        cfg, T = self.cfg, self.cfg.tokens_per_image
+        Ni, Lt, Kh, U, P = self.num_cams * T, self.text_len, self.num_states, self.cfg_rows, self.prefix_len
+        bool_ = lambda v, n: torch.ones(n, dtype=torch.bool) if v is None else torch.as_tensor(v, dtype=torch.bool)
+        gv = bool_(self.subgoal_valid, self.num_subgoals).repeat_interleave(T)
+        sv = bool_(self.state_valid, Kh)
+        sg_ar = torch.zeros(gv.shape[0], dtype=torch.bool)
+        if gv.shape[0]:
+            sg_ar[0] = True
+        pad = torch.cat([torch.ones(Ni, dtype=torch.bool), gv, tm[:Lt], sv])
+        ar = torch.cat([torch.zeros(Ni, dtype=torch.bool), sg_ar, torch.ones(Lt + Kh, dtype=torch.bool)])
+        Pc = pad.shape[0]
+        att = torch.eye(P, dtype=torch.bool)  # padding rows see only themselves (finite softmax)
+        att[:Pc, :Pc] = make_att_2d(pad[None], ar[None])[0]
+        pos = torch.zeros(P, dtype=torch.long)
+        pos[:Pc] = torch.cumsum(pad.long(), 0) - 1
+        ok_c = torch.zeros(P, dtype=torch.bool)
+        ok_c[:Pc] = pad
+        passes = [(ok_c, int(pad.sum()))]
+        if U:
+            assert self.cfg_head is not None, "set cfg_head (shared text tokens) before host_inputs"
+            sh = Ni + gv.shape[0] + self.cfg_head
+            pu = torch.cat([tm[Lt:], sv])
+            assert pu.shape[0] == U, (pu.shape, U)
+            att[Pc:, :sh] = pu[:, None] & pad[None, :sh]
+            att[Pc:, Pc:] |= torch.ones(U, U, dtype=torch.bool).tril() & pu[:, None] & pu[None]
+            ns = int(pad[:sh].sum())
+            pos[Pc:] = ns + torch.cumsum(pu.long(), 0) - 1
+            ok_u = torch.zeros(P, dtype=torch.bool)
+            ok_u[:sh] = pad[:sh]
+            ok_u[Pc:] = pu
+            passes.append((ok_u, ns + int(pu.sum())))
+        return att, pos, passes
 
     @staticmethod
     def upload(t, dev, dtype=ttnn.bfloat16):
@@ -789,10 +885,21 @@ class TtPi07:
         img = self.embed_images(inp["pixels"])  # [1,1,256*cams,2560]
         txt = ttnn.embedding(inp["tokens"], self.embed, layout=ttnn.ROW_MAJOR_LAYOUT)  # [1,T,2560]
         txt = ttnn.multiply(txt, math.sqrt(cfg.width))
-        st = self._linear(inp["state"], self.state_w, self.state_b)  # [1,1,1,2560]
-        txt = ttnn.reshape(txt, (1, 1, self.text_len, cfg.width))
+        st = self._linear(inp["state"], self.state_w, self.state_b)  # [1,1,num_states,2560]
+        n_tok = inp["tokens"].shape[-1]
+        txt = ttnn.reshape(txt, (1, 1, n_tok, cfg.width))
         st = ttnn.to_layout(st, ttnn.ROW_MAJOR_LAYOUT)
-        tail = ttnn.to_layout(ttnn.concat([txt, st], dim=2), ttnn.TILE_LAYOUT)
+        if n_tok == self.text_len:
+            parts = [txt, st]
+        else:  # CFG: [cond text | states | uncond tail tokens | states]
+            Lt, W = self.text_len, cfg.width
+            parts = [
+                ttnn.slice(txt, (0, 0, 0, 0), (1, 1, Lt, W)),
+                st,
+                ttnn.slice(txt, (0, 0, Lt, 0), (1, 1, n_tok, W)),
+                st,
+            ]
+        tail = ttnn.to_layout(ttnn.concat(parts, dim=2), ttnn.TILE_LAYOUT)
         x = ttnn.concat([img, tail], dim=2)
         if self.sp:  # this chip's rows (exact: one-hot rows, fp32 accumulation)
             x = ttnn.matmul(self.sel, x, compute_kernel_config=self.norm_cfg, memory_config=self._mc(self.sel))

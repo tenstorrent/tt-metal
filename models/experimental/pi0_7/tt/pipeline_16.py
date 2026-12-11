@@ -53,12 +53,31 @@ def _pair(src_mesh, src_coord, dst_mesh, cores):
 
 class Pi07Pipeline16:
     def __init__(
-        self, handles, cfg, weights, num_cams=4, splits=SPLITS, l1_mlp=True, l1_kv=True, num_subgoals=0, history=1
+        self,
+        handles,
+        cfg,
+        weights,
+        num_cams=4,
+        splits=SPLITS,
+        l1_mlp=True,
+        l1_kv=True,
+        num_subgoals=0,
+        history=1,
+        num_states=1,
+        text_len=63,
+        cfg_rows=0,
+        rtc=False,
     ):
+        """num_states / text_len / cfg_rows / rtc: see TtPi07. With cfg_rows each Euler step runs the expert twice
+        (cond, then uncond), back to back on every stage, so the uncond pass trails the cond pass by one stage through
+        the 8-chip pipeline; stage 0 combines v = v_c + beta (v_c - v_u) (set_cfg). With rtc the first d action rows are
+        the committed actions and stay fixed (set_rtc)."""
         assert sum(splits) == cfg.depth and len(splits) == len(handles.denoise_per_chip)
         self.cfg, self.num_cams = cfg, num_cams
         self.pmesh, self.dmeshes = handles.prefill_submesh, handles.denoise_per_chip
-        sg = dict(num_cams=num_cams, num_subgoals=num_subgoals)  # images: cameras, then subgoal views
+        sg = dict(
+            num_cams=num_cams, num_subgoals=num_subgoals, num_states=num_states, text_len=text_len, cfg_rows=cfg_rows
+        )  # images: cameras, then subgoal views
         # history > 1: MEM frames, each camera's split over a chip pair of row 0 (subgoals then encoded apart, cached)
         self.prefix = TtPi07(self.pmesh, cfg, weights, **sg, expert_layers=[], history=history)
         self.bounds, lo = [], 0
@@ -66,10 +85,13 @@ class Pi07Pipeline16:
             self.bounds.append((lo, lo + n))
             lo += n
         self.stages = [
-            TtPi07(m, cfg, weights, **sg, prefix=False, expert_layers=range(a, b), expert_l1_mlp=l1_mlp)
+            TtPi07(m, cfg, weights, **sg, prefix=False, expert_layers=range(a, b), expert_l1_mlp=l1_mlp, rtc=rtc)
             for m, (a, b) in zip(self.dmeshes, self.bounds)
         ]
         self.dt = -1.0 / cfg.num_steps
+        self.cfg_on, self.rtc = cfg_rows > 0, rtc
+        self.beta, self.delay, self.prefix_actions = 0.0, 0, None
+        self.passes = ("", "_u") if self.cfg_on else ("",)  # expert passes per step: cond (, uncond)
         self.l1_kv = l1_kv
         # bf8 needs the fused q/k kernel, which writes the suffix K/V rows in the buffer's dtype
         self.kv_dtype = ttnn.bfloat8_b if (KV_BF8 and l1_kv and KV_FILL and self.stages[0].fused_qk) else ttnn.bfloat16
@@ -88,12 +110,20 @@ class Pi07Pipeline16:
                 {
                     k: TtPi07.upload(h[k], m, st.input_dtype(k))
                     for k in ("suffix_mask", "suffix_rope", "suffix_rope_fused")
+                    for k in [k + p for p in self.passes]
                 }
                 for m, st in zip(self.dmeshes, self.stages)
             ]
+            x0 = self._x0(x0)
             self.x_t = ttnn.from_torch(
                 x0, ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.dmeshes[0], memory_config=ttnn.L1_MEMORY_CONFIG
             )
+            # Euler weights per action row (stage 0, fp32): x += v_c * dts[0] (+ v_u * dts[1] with CFG). DRAM: 16 KB more
+            # L1 on stage 0 pushes a static-CB kernel into the L1 buffers
+            self.dts = [
+                ttnn.from_torch(w, ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.dmeshes[0])
+                for w in self._dt_host()
+            ]
             if "sg_pixels" in self.inp:
                 self.prefix.encode_subgoals(self.inp["sg_pixels"])
                 self._sg_last = self._sg_views(images)
@@ -106,7 +136,46 @@ class Pi07Pipeline16:
             # MEM layout: the subgoal tokens are cached; re-encode when the views change (eager, outside the traces)
             self.prefix.encode_subgoals(new["sg_pixels"])
             self._sg_last = self._sg_views(images)
-        ttnn.copy_host_to_device_tensor(ttnn.from_torch(x0, ttnn.float32, layout=ttnn.TILE_LAYOUT), self.x_t)
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(self._x0(x0), ttnn.float32, layout=ttnn.TILE_LAYOUT), self.x_t)
+
+    # ------------------------------------------------------------ RTC / CFG
+    def _x0(self, x0):
+        """RTC: the first d rows of x start as (and stay) the committed actions."""
+        if self.delay:
+            x0 = x0.clone()
+            x0[0, 0, : self.delay] = self.prefix_actions[: self.delay].float()
+        return x0
+
+    def _dt_host(self):
+        """[1, 1, 64, action_dim] Euler weights for v_c (and v_u): dt, times (1 + beta) and -beta with CFG; 0 on the
+        RTC rows."""
+        w = torch.full((1, 1, SUFFIX_ROWS, self.cfg.action_dim), self.dt)
+        w[:, :, : self.delay] = 0.0
+        return [w * (1 + self.beta), w * -self.beta] if self.cfg_on else [w]
+
+    def set_rtc(self, delay, prefix_actions=None):
+        """RTC: actions [0, delay) are committed (prefix_actions [>= delay, action_dim], the previous chunk's actions at
+        those times). Takes effect at the next set_inputs / _noise; rewrites the per-row modulations when delay
+        changes (in place: the traces stay valid)."""
+        assert self.rtc and 0 <= delay <= 12
+        assert delay == 0 or prefix_actions is not None
+        self.prefix_actions = None if prefix_actions is None else torch.as_tensor(prefix_actions)
+        if delay != self.delay:
+            for st in self.stages:
+                st.set_rtc_delay(delay)
+            self.delay = delay
+            self._write_dts()
+
+    def set_cfg(self, beta):
+        """CFG weight (paper VII: v = v_c + beta (v_c - v_u), beta in {1.3, 1.7, 2.2}; 0 = unguided)."""
+        assert self.cfg_on
+        self.beta = float(beta)
+        self._write_dts()
+
+    def _write_dts(self):
+        if hasattr(self, "dts"):
+            for t, w in zip(self.dts, self._dt_host()):
+                ttnn.copy_host_to_device_tensor(ttnn.from_torch(w, ttnn.float32, layout=ttnn.TILE_LAYOUT), t)
 
     def _sg_views(self, images):
         return images[0][self.prefix.num_cams * self.prefix.history :].clone()
@@ -128,13 +197,13 @@ class Pi07Pipeline16:
         ttnn.deallocate(t)
         tok = ttnn.from_torch(tokens.to(torch.int32), ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep)
         ttnn.copy_host_to_device_tensor(tok, self.inp["tokens"])
-        st = ttnn.from_torch(state.float()[:, None, None], ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
+        st = ttnn.from_torch(p.state_host(state), ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
         ttnn.copy_host_to_device_tensor(st, self.inp["state"])
 
     def _noise(self, noise):
         x0 = torch.zeros(1, 1, SUFFIX_ROWS, self.cfg.action_dim)
         x0[:, 0, : self.cfg.action_horizon] = noise
-        ttnn.copy_host_to_device_tensor(ttnn.from_torch(x0, ttnn.float32, layout=ttnn.TILE_LAYOUT), self.x_t)
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(self._x0(x0), ttnn.float32, layout=ttnn.TILE_LAYOUT), self.x_t)
 
     # ------------------------------------------------------------ prefix row
     def _prefix_and_send(self):
@@ -163,18 +232,31 @@ class Pi07Pipeline16:
 
     # ------------------------------------------------------------ denoise row
     def _step(self, s):
-        x = self.stages[0].velocity(ttnn.typecast(self.x_t, ttnn.bfloat16), s, self.kvs[0], self.sinp[0])
-        for c in range(1, len(self.stages)):
-            ttnn.experimental.send_direct_async(x, self.hops[c][0])
-            if self.stages[c].fused_qkv and QKV0_PF:  # while waiting for the hop: layer 0's qkv weights into L1
-                self.stages[c].prefetch_qkv0()
-                self.stages[c].qkv0_pf = True
-            ttnn.experimental.recv_direct_async(self.hop_buf[c], self.hops[c][1])
-            x = self.stages[c].velocity(self.hop_buf[c], s, self.kvs[c], self.sinp[c])
-        ttnn.experimental.send_direct_async(x, self.wrap[0])
-        ttnn.experimental.recv_direct_async(self.wrap_buf, self.wrap[1])
-        v = ttnn.typecast(self.wrap_buf, ttnn.float32, memory_config=ttnn.L1_MEMORY_CONFIG)
-        ttnn.add(self.x_t, ttnn.multiply(v, self.dt, memory_config=ttnn.L1_MEMORY_CONFIG), output_tensor=self.x_t)
+        """One Euler step. With CFG every stage runs the cond pass, sends it on, then runs the uncond pass: the two
+        passes pipeline through the stages (same modulations; their own masks, RoPE tables and suffix K/V rows)."""
+        keys = ("suffix_mask", "suffix_rope", "suffix_rope_fused")
+        x0 = ttnn.typecast(self.x_t, ttnn.bfloat16)
+        n = len(self.stages)
+        for c, st in enumerate(self.stages):
+            for p in self.passes:
+                inp = {k: self.sinp[c][k + p] for k in keys}
+                if c == 0:
+                    x = st.velocity(x0, s, self.kvs[0], inp)
+                else:
+                    if st.fused_qkv and QKV0_PF:  # while waiting for the hop: layer 0's qkv weights into L1
+                        st.prefetch_qkv0()
+                        st.qkv0_pf = True
+                    ttnn.experimental.recv_direct_async(self.hop_buf[c], self.hops[c][1])
+                    x = st.velocity(self.hop_buf[c], s, self.kvs[c], inp)
+                ttnn.experimental.send_direct_async(x, self.hops[c + 1][0] if c + 1 < n else self.wrap[0])
+                # free it now (the queue is in order, so the send has read it before anything reuses the space): with
+                # CFG it would otherwise stay in L1 through this chip's uncond pass, and the busiest denoise chips have
+                # no L1 to spare (a static-CB kernel then clashes with the L1 buffers)
+                ttnn.deallocate(x)
+        for w in self.dts:  # v_c, then v_u (CFG)
+            ttnn.experimental.recv_direct_async(self.wrap_buf, self.wrap[1])
+            v = ttnn.typecast(self.wrap_buf, ttnn.float32, memory_config=ttnn.L1_MEMORY_CONFIG)
+            ttnn.add(self.x_t, ttnn.multiply(v, w, memory_config=ttnn.L1_MEMORY_CONFIG), output_tensor=self.x_t)
 
     def _make_sockets(self):
         cfg, S = self.cfg, self.prefix.prefix_len

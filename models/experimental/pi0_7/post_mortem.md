@@ -1692,3 +1692,44 @@ then the prefix. Next: the even chip's K/V send blocks its queue (~5 ms over 6 l
   subgoal set), asynchronously. Our 101.7 ms is the same scope.
 - Still missing on the model: the 6 history state tokens (1 today), training-time RTC, metadata CFG, real π0.7
   weights (expert sizes assumed, random).
+
+### 2026-12-11: history state tokens, training-time RTC and metadata CFG on 16 chips (106.2 ms)
+
+All three on the 16-chip pipeline, checked against `full_variant/torch_pi07_full.py` (`sample_actions_full`) by the
+new `full_variant/test_pcc_pi07_full16.py` (4 cameras × 6 MEM frames + 3 subgoals; paper example prompt):
+
+| Added | e2e | Row 0 | Denoise | Throughput | Actions PCC (new noise) |
+|---|---|---|---|---|---|
+| — (1 state token) | 101.8 ms | 82.1 | 19.7 | 84.0 | 0.99952 (0.99960) |
+| 6 state tokens + RTC, d = 5 | 101.9 ms | 82.0 | 19.9 | 83.9 | 0.99956 (0.99961) |
+| + CFG, β = 1.7 | **106.2 ms** | 82.0 | 24.1 | 83.9 | **0.99917 (0.99924)** |
+
+- **State tokens.** `TtPi07(num_states=6)`; the text region stays 64 rows (58 text + 6 states, or 42 + 6 + 16 with
+  CFG), so the prefix keeps 1,088 / 1,856 rows and every kernel shape. `state_valid` hides dropped frames' states.
+- **RTC.** The adaRMS modulations become per row ([64, W] instead of a broadcast row): rows < d get the clean time
+  (t = 0). `fused_res_norm` reads Mt weight tiles per core and applies them elementwise (`PER_ROW`), no other kernel
+  changes. The Euler step multiplies by a per-row dt that is 0 on the committed rows, and x_t starts with the
+  committed actions there. `set_rtc(d, actions)` rewrites the modulations in place, so the traces stay valid.
+  Cost: +0.2 ms (the norm reads 2 weight tiles per core instead of 1).
+- **CFG, one prefix pass.** The uncond prompt drops the metadata, so it shares the cond prompt's head (cameras,
+  subgoals, BOS / task / subtask). Only what follows the metadata differs (control mode, states). Those rows are
+  appended as 16 extra rows, see the shared head + themselves, never the metadata, at their uncond positions
+  (`TtPi07._layout`, checked on CPU against two separate reference prefixes: masks, positions, first action
+  position all equal). Within the 64-row text region, so the prefix costs nothing extra; the prompt limit becomes
+  42 tokens (paper example: 38).
+  - Why not longer: the expert's key count (prefix + 64) must split into 9 / 10 / 12 chunks for the fused
+    attention, and the prefix attention's key tiles must fit the gathered K/V; 1,120 or 1,952 rows break one or the
+    other.
+- **CFG, two expert passes that pipeline.** Each stage runs the cond pass, sends it on, then runs the uncond pass
+  (own masks / RoPE / suffix K/V rows, same modulations). The uncond pass trails by one stage through the 8-chip
+  pipeline, so CFG costs +4.3 ms over 5 steps instead of doubling the 19.7 ms. Stage 0 combines
+  x += v_c (1 + β) dt + v_u (−β) dt with per-row weights (DRAM).
+- **PCC with CFG is lower (0.99917), as expected.** v = 2.7 v_c − 1.7 v_u amplifies both passes' errors; at β = 0,
+  d = 0 the same traces give 0.99951.
+- **Bugs on the way:**
+  - A `TT_THROW` (static CBs clash with L1 buffers) in the eager pass is raised on a worker thread and never
+    reaches Python: the test just hangs. The test runs now watch the log and kill on `TT_THROW`.
+  - The clash itself: with CFG, a stage's cond output (the 160 KB L1 hidden state for the next stage) stayed
+    referenced through that stage's uncond pass. The busiest denoise chips have no L1 to spare. Fix: deallocate it
+    right after its send is enqueued (the queue is in order).
+  - `fused_res_norm` CBs 26 / 27 held one tile but were sized Mt: now 1 tile (−4 KB per norm program).
