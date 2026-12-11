@@ -1,6 +1,6 @@
 # tt-dit perf specs
 
-Each folder here is one perf spec, run by `models/tt_dit/model_perf.py` (the harness is in
+Each folder here is one perf spec, run by `models/tt_dit/tools/model_perf.py` (the harness is in
 `models/tt_dit/perf/`). The design doc is "Perf specs: tt-dit perf and accuracy harness".
 
 ```
@@ -18,11 +18,11 @@ From the repo root:
 
 ```bash
 # reference-free
-python -m models.tt_dit.model_perf --test_config models/tt_dit/perf_specs/wan2_2/t2v_720p/wh-galaxy-4x8/test_config.json
+python -m models.tt_dit.tools.model_perf --test_config models/tt_dit/perf_specs/wan2_2/t2v_720p/wh-galaxy-4x8/test_config.json
 
 # against a reference (read from the cache; add --rerun_reference the first time)
 D=models/tt_dit/perf_specs/wan2_2/t2v_720p_dbcache/bh-galaxy-4x8
-python -m models.tt_dit.model_perf --test_config $D/test_config.json \
+python -m models.tt_dit.tools.model_perf --test_config $D/test_config.json \
     --reference_config $D/vs_uncached/reference_config.json --reference_perf_spec $D/vs_uncached/reference_perf_spec.json
 
 # every config for one model and machine, through pytest
@@ -30,7 +30,8 @@ pytest models/tt_dit/tests/test_model_perf.py -k "wan2_2 and wh-galaxy-4x8"
 ```
 
 Every run writes `result.json` (default `runs/<test id>/<timestamp>/`): each metric's value, bounds
-and status, the resolved accuracy mode, the machine, the commit and where the reference came from.
+and status, the resolved accuracy mode, the machine, the commit (from `GITHUB_SHA`, so CI runs only)
+and where the reference came from.
 Exit code 0 is pass, 1 fail, 2 error.
 
 `--generate_baseline` runs without gating and writes `proposed_perf_spec.json` (and
@@ -55,7 +56,7 @@ which needs L1_SMALL, so it cannot share the model's mesh:
   once every rank has exited:
 
   ```bash
-  python -m models.tt_dit.model_perf --score_run runs/<test id>/<timestamp>
+  python -m models.tt_dit.tools.model_perf --score_run runs/<test id>/<timestamp>
   ```
 
   This scores the clips, checks their bounds and rewrites `result.json` with the final verdict and exit
@@ -91,4 +92,4 @@ which needs L1_SMALL, so it cannot share the model's mesh:
 
 Write `models/tt_dit/perf/runners/<model>.py` with a `Runner` subclass per component, registered with
 `@register("<model_name>", "<component>")`, and add the module to `MODEL_MODULES` in
-`models/tt_dit/perf/runners/__init__.py`. `runners/wan2_2.py` is the worked example.
+`models/tt_dit/perf/runner.py`. `runners/wan2_2.py` is the worked example.

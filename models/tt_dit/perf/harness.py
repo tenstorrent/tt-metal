@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import subprocess
+import os
 import time
 import traceback
 from dataclasses import dataclass, field
@@ -38,7 +38,7 @@ from loguru import logger
 
 from . import bounds, cache, machine, metrics
 from .output import Output
-from .runners import Runner, runner_for
+from .runner import Runner, runner_for
 from .spec import Bounds, ReferenceBasedModelPerfSpec, ReferenceFreeModelPerfSpec, SpecError, is_tt_machine
 
 # "pending": every bound checked so far passed, and the scored metrics wait for `finish_scoring`.
@@ -102,7 +102,7 @@ class RunResult:
             pending = self.info.get("pending_scoring", {})
             lines.append(
                 f"  pending: {', '.join(pending.get('metrics', []))} -- score with "
-                f"`python -m models.tt_dit.model_perf --score_run {self.output_dir}`"
+                f"`python -m models.tt_dit.tools.model_perf --score_run {self.output_dir}`"
             )
         return "\n".join(lines)
 
@@ -112,14 +112,10 @@ def default_output_dir(test: ReferenceFreeModelPerfSpec) -> Path:
     return Path("runs") / test.id.replace("/", "__") / stamp
 
 
-def git_commit() -> str | None:
-    try:
-        out = subprocess.run(
-            ["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True, cwd=Path(__file__).parent
-        )
-    except (OSError, subprocess.CalledProcessError):
-        return None
-    return out.stdout.strip()
+def source_commit() -> str | None:
+    """The commit under test, as CI states it in `GITHUB_SHA`; None for a local run. The harness does not
+    ask git, so it runs the same from an installed tree, a container or a checkout."""
+    return os.environ.get("GITHUB_SHA") or None
 
 
 def run(
@@ -142,7 +138,7 @@ def run(
     result = RunResult(verdict="error", test_id=test.id, reference_id=reference.id if reference else None)
     result.output_dir = output_dir
     result.info = {
-        "commit": git_commit(),
+        "commit": source_commit(),
         "started": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "test_config": test.source,
         "reference_config": reference.source if reference else None,
@@ -318,7 +314,7 @@ def finish_scoring(output_dir: Path) -> RunResult:
         result.info.pop("pending_scoring", None)
         result.info["scored_after_run"] = {
             "started": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "commit": git_commit(),
+            "commit": source_commit(),
         }
     except Exception as e:  # noqa: BLE001 -- as in run(): an "error" result, never a traceback exit
         result.verdict = "error"

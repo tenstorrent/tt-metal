@@ -28,6 +28,7 @@ from typing import Any
 
 import numpy as np
 
+from . import video
 from .output import Output
 from .spec import ReferenceFreeModelPerfSpec, canonical_json, is_tt_machine
 
@@ -57,16 +58,11 @@ def entry_dir(spec: ReferenceFreeModelPerfSpec) -> Path:
 
 
 def write_video(clip: np.ndarray, path: Path, fps: int) -> None:
-    from models.tt_dit.utils.video import export_to_video
-
-    export_to_video(np.asarray(clip), str(path), fps=fps, crf=VIDEO_CRF, preset=VIDEO_PRESET)
+    video.write_video(clip, path, fps, crf=VIDEO_CRF, preset=VIDEO_PRESET)
 
 
 def read_video(path: Path) -> np.ndarray:
-    import av
-
-    with av.open(str(path)) as container:
-        return np.stack([frame.to_ndarray(format="rgb24") for frame in container.decode(video=0)])
+    return video.read_video(path)
 
 
 def roundtrip(clips: list[Any], fps: int) -> list[np.ndarray]:
