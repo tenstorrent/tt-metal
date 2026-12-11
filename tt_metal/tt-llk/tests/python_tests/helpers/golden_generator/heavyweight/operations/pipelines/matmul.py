@@ -3,8 +3,9 @@
 
 """Matmul, the MVMUL family."""
 
+from dataclasses import dataclass
 from functools import lru_cache, partial
-from typing import TYPE_CHECKING, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Optional, Sequence, Tuple
 
 import torch
 from helpers.format_config import DataFormat
@@ -17,7 +18,7 @@ from helpers.tile_constants import (
 from helpers.tilize_untilize import tilize_block, untilize_block
 
 from ...data_transfer_blocks.l1_codec import datums_per_tile
-from ..chain import Chain, Reg, Registers
+from ..chain import Chain, Dest, Out, Reg, Registers
 from ..golden import Golden, OpConfig
 
 #: Datums along one edge of a tile.
@@ -82,6 +83,15 @@ if TYPE_CHECKING:
     from ..arch import Arch
 
 
+@dataclass(frozen=True)
+class MatmulLayout:
+    """A is ``rt_dim x kt_dim`` tiles and B ``kt_dim x ct_dim``, both row-major."""
+
+    rt_dim: int = 1
+    ct_dim: int = 1
+    kt_dim: int = 1
+
+
 class MatmulGolden(Golden):
     """L1 -> SrcA, L1 -> SrcB -> product -> Dest -> L1.
 
@@ -134,22 +144,64 @@ class MatmulGolden(Golden):
         if not self.models_fidelity(cfg):
             self.blocks.fpu_warn_split_unmodelled(self.op_name)
 
+    LAYOUT = MatmulLayout
+
+    def tile_grid(
+        self, layout: MatmulLayout, operand_tiles: Sequence[int]
+    ) -> Tuple[int, int]:
+        """``kt_dim`` tiles fold into each of ``rt_dim * ct_dim`` outputs."""
+        rt, ct, kt = layout.rt_dim, layout.ct_dim, layout.kt_dim
+        if min(rt, ct, kt) <= 0:
+            raise ValueError(
+                f"rt_dim, ct_dim and kt_dim must be positive, got {rt}, {ct} and {kt}"
+            )
+        expected = [rt * kt, kt * ct]
+        if list(operand_tiles) != expected:
+            raise ValueError(
+                f"operands hold {list(operand_tiles)} tiles, but rt_dim={rt}, "
+                f"ct_dim={ct}, kt_dim={kt} needs {expected}"
+            )
+        return kt, rt * ct
+
     def build_chain(self, cfg: OpConfig) -> Chain:
+        """Output tile ``(r, c)`` is ``sum_k A(r, k) @ B(k, c)``, folded in Dest.
+
+        K tile is the outer loop, as in the kernel, and every Dest write rounds.
+        """
+        ct, kt = cfg.layout.ct_dim, cfg.tiles_per_output
         unpack = {Reg.SRC_A: self.l1_to_srcA, Reg.SRC_B: self.l1_to_srcB}
-        chain = Chain(
-            [
-                unpack[register](
-                    cfg, source=self.source(operand), into=register, index=operand
+        chain = Chain()
+        for out in range(cfg.output_tiles):
+            r, c = divmod(out, ct)
+            for k in range(kt):
+                tile_of = (r * kt + k, k * ct + c)
+                chain.then(
+                    *(
+                        unpack[register](
+                            cfg,
+                            source=self.source(operand, tile_of[operand]),
+                            into=register,
+                            index=operand,
+                        )
+                        for operand, register in enumerate(self.OPERAND_REGISTERS)
+                    )
                 )
-                for operand, register in enumerate(self.OPERAND_REGISTERS)
-            ]
-        )
+                self._k_tile_steps(chain, cfg, k, Dest(out))
+            chain.then(self.dest_to_l1(cfg, into=Out(out), source=Dest(out)))
+        return chain
+
+    def _k_tile_steps(
+        self, chain: Chain, cfg: OpConfig, k_tile: int, dest: Dest
+    ) -> None:
+        """One Dest write per (phase, K face). Only the very first one replaces Dest."""
+        # A single-K-tile chain keeps its unprefixed step names.
+        prefix = f"t{k_tile}" if cfg.tiles_per_output > 1 else ""
         if self.models_fidelity(cfg):
-            # One Dest write per (phase, K face). See the class docstring.
             srcA_format, srcB_format = self.src_formats(cfg)
-            for phase in self.blocks.fpu_phases(
+            phases = self.blocks.fpu_phases(
                 self.math_fidelity, srcA_format, srcB_format
-            ):
+            )
+            for phase in phases:
                 for k_face in range(K_FACES):
                     chain.then(
                         self.src_to_dest(
@@ -161,8 +213,9 @@ class MatmulGolden(Golden):
                                 geometry=cfg.geometry,
                             ),
                             reads=(Reg.SRC_A, Reg.SRC_B),
-                            accumulate=(phase, k_face) != (0, 0),
-                            name=f"{self.op_name}[p{phase}k{k_face}]",
+                            into=dest,
+                            accumulate=(k_tile, phase, k_face) != (0, 0, 0),
+                            name=f"{self.op_name}[{prefix}p{phase}k{k_face}]",
                         )
                     )
         else:
@@ -174,11 +227,11 @@ class MatmulGolden(Golden):
                         cfg,
                         partial(self.apply, k_face=k_face, geometry=cfg.geometry),
                         reads=(Reg.SRC_A, Reg.SRC_B),
-                        accumulate=k_face > 0,
-                        name=f"{self.op_name}[k{k_face}]",
+                        into=dest,
+                        accumulate=(k_tile, k_face) != (0, 0),
+                        name=f"{self.op_name}[{prefix}k{k_face}]",
                     )
                 )
-        return chain.then(self.dest_to_l1(cfg, into=Reg.OUT))
 
     # ------------------------------------------------------------------
 
@@ -203,8 +256,8 @@ class MatmulGolden(Golden):
                 f"matmul handles one {TILE_DIM}x{TILE_DIM} tile at a time; got "
                 f"{values.numel()} datums where {TILE_DATUMS} were expected "
                 f"(geometry {geometry} gives {datums_per_tile(**geometry)}). "
-                f"A partial-face or multi-tile matmul is a block matmul over "
-                f"the inner dimension, which this golden does not model yet."
+                f"A partial-face tile is not modelled yet. Multi-tile operands "
+                f"go through layout=MatmulLayout(...)."
             )
         return values[index]
 

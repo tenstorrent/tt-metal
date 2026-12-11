@@ -20,9 +20,9 @@ Writing a test only involves the first one::
 
     from helpers.golden_generator.heavyweight.operations import (
         QUASAR,
-        Op,
+        DataCopySpec,
         get_golden,
     )
 
-    result = get_golden(Op.DataCopy, QUASAR).run(stimuli, in_format, out_format)
+    result = get_golden(DataCopySpec(), QUASAR).run(stimuli, in_format, out_format)
 """
