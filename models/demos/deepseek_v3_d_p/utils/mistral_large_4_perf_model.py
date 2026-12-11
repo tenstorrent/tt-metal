@@ -51,15 +51,17 @@ every position, against an overlapped floor of ~8.3 ms per full layer at 1M (``d
 Prediction = the central scenario; the band = the optimistic and conservative scenarios. Acceptance tolerance on the
 central value: ``ACCEPTANCE_TOLERANCE``. Below ~252K the GLM-5.3 depth over-attributes stage-1 shared-layer growth
 to full layers, so the measured ML4 periods at @100k and @252k fall below the band (157.7 and 189.0 ms against
-optimistic edges of 168.5 and 194.4), still within the tolerance.
+optimistic edges of 168.4 and 194.3), still within the tolerance.
 
-Hosts: every measured number here is at TDP limit 130 W (the "14 kW" power class), on two Blackhole Galaxies. The
-GLM-5.3 anchor is from bh-glx-120-b06u02 (2026-12-09); the ML4 anchor and its probe tables are from bh-glx-120-b09u08
-(2026-12-11, full layers overlapped). The ML4 anchor moved host twice: a same-request serial ML4 run on b09u08 read
-every probe within 1.4% of the serial b08u08 anchor before it (2026-12-10), and a cut-36 run on b08u08 within 0.6% per
-stage of the b06u02 cut-36 run the model was first calibrated on, so the host changes are not expected to move the
-calibration beyond that; GLM-5.3 was not rerun on b08u08 or b09u08. The model does not transfer to the 75 W ("8 kW") class
-without a curve measured there.
+Hosts: every measured number here is at TDP limit 130 W (the "14 kW" power class), on Blackhole Galaxies. The
+GLM-5.3 anchor is from bh-glx-120-b06u02 (2026-12-09). ML4's anchor and its probe tables (2026-12-11, full layers
+overlapped) and its MoE block (``MOE_BLOCK_US``, test_moe_block_models.BLOCK_US, 2026-12-11) are both from
+bh-glx-120-b09u08; there the block's routed_experts_combine reads ~8% above an earlier host's (bh-glx-110-c10u14; a
+host offset, GLM-5.3's combine moved alike), which ``excess_ms`` absorbs. The ML4 anchor moved host twice: a
+same-request serial ML4 run on b09u08 read every probe within 1.4% of the serial b08u08 anchor before it (2026-12-10),
+and a cut-36 run on b08u08 within 0.6% per stage of the b06u02 cut-36 run the model was first calibrated on, so the host
+changes are not expected to move the calibration beyond that; GLM-5.3 was not rerun on b08u08 or b09u08. The model
+does not transfer to the 75 W ("8 kW") class without a curve measured there.
 
 Operation models (``OpBound``: one op on one chip for one 2560-token chunk, one layer) are theoretical lower bounds
 against aggregate per-chip capability: FPU matmul time, DRAM time and fabric time, assumed to overlap. Work is the
@@ -469,7 +471,7 @@ ML4_SC1_4X4_130W = {
 # MoE block per op, traced device time, us (slowest chip, median of 5 replays) at 2560 tokens on a 4x4 tray half:
 # test_moe_block_models.BLOCK_US (moe_head, sparse_dispatch_2d, routed_experts_combine, moe_tail).
 MOE_BLOCK_US = {
-    "mistral_large_4": (287.1, 146.7, 1287.4, 62.0),  # "mistral_large_4-4x4-2560", synthetic weights
+    "mistral_large_4": (290.8, 141.6, 1400.4, 58.1),  # "mistral_large_4-4x4-2560", synthetic weights, b09u08
     "glm_5_3": (317.3, 182.6, 998.2, 73.1),  # "glm53-4x4-2560" (measured with SP on axis 1, kept by #68747)
 }
 # GLM-5.3 sparse MLA attention half, traced host time ms, 4x4 tray half ("Galaxy 4x4"): test_sparse_mla_perf._TARGETS_MS

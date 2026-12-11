@@ -115,10 +115,11 @@ def test_the_ml4_calibration_solves_its_two_calibration_probes():
     for idx in (min(periods), max(periods)):
         ml4 = max(pm.stage_time(pm.ML4, f, c, idx * pm.CHUNK, pm.CENTRAL, glm, fit).total_ms for f, c in pm.SPLIT)
         assert ml4 == pytest.approx(periods[idx], rel=1e-9)
-    # ~1.2 ms a layer the model names but does not attribute, and GLM-5.3's depth: 1.16 and 1.01 at cut 35 with the
-    # full layers' top-k overlapped with the KV gather. Serial (before tt_metal_tracker-5nmd.3.10) they were 1.27 and
-    # 1.49.
-    assert fit.excess_ms == pytest.approx(1.16, abs=0.1)
+    # ~1.05 ms a layer the model names but does not attribute, and GLM-5.3's depth: 1.05 and 1.01 at cut 35 with the
+    # full layers' top-k overlapped with the KV gather (tt_metal_tracker-5nmd.3.10) and the MoE block re-centred on
+    # b09u08. Serial they were 1.15 and 1.49 with that block, 1.27 and 1.49 with its earlier c10u14 numbers (0.11 ms
+    # faster a layer); 1.14 and 1.48 when the model borrowed GLM-5.3's attention.
+    assert fit.excess_ms == pytest.approx(1.05, abs=0.1)
     assert fit.depth_ratio == pytest.approx(1.0, abs=0.1)
 
 
@@ -247,7 +248,7 @@ def _within_tolerance(predicted: float, measured: float) -> bool:
 
 @pytest.mark.parametrize("chunk", _HELD_OUT_CHUNKS, ids=lambda c: f"chunk{c}")
 def test_held_out_period_is_within_tolerance(chunk):
-    # Observed (cut 35, 7a196529cc2): +1.5%, +10.3%, +7.5%, -0.2%. The @100k excess is the anchor's: GLM-5.3's period
+    # Observed (cut 35, 7a196529cc2): +1.5%, +10.2%, +7.4%, -0.2%. The @100k excess is the anchor's: GLM-5.3's period
     # grows faster below 100K than its full layers do, and the fit charges that to the full-layer depth. Measured,
     # stage 1 paces up to @100k (by 10.8 and 8.3 ms at @50k and @100k) and stage 0 from @252k; the model has stage 1 at
     # @50k and stage 0 from @100k.
