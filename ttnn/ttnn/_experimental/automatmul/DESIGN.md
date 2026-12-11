@@ -6878,6 +6878,46 @@ builds and bounds. Next, in order: the 1D strip estimate as a closed form (step 
 layout instead of per clock grid point; the BANDS channel rates as a function of the channel cap (one rule R walk per
 plan, not per clock); the lazy BANDS build from the layout summary.
 
+### 2.39 Planning in about 10 ms, continued: door_kresp per layout, the 1D strip and BANDS rates (P8, 2026-12-11)
+
+Goal as 2.38: every non-il shape of the release suite planned in about 10 ms at p90, cold, one thread; every price a
+short closed-form calculation, judged against device data (a replacement no worse than today's model on the measured
+runs); speed-only changes exact (bit-identical picks and prices). Branch `tcheda/automatmul-pf` (from P7 64103ee6b0c).
+Harness: `scratchpad/p8` of the P8 session (P7's: `pharn` with `thr=1`, `run.sh`, `cmp.py`, `pick_cmp.py`,
+`modetab.py`, `meas_bands.py`; `profagg2.py`: the instrumented build's per-function time over the runs above a
+threshold). Times: the first plan in the process, 10 runs in parallel, one thread each, on the shared Mac against stub
+headers (the Mac's load moves them by about 5 %).
+
+| step | 1D median / p90 / max (>10 ms) | BANDS | 2D | all non-il | picks and prices |
+|---|---|---|---|---|---|
+| base (P7 64103ee6b0c) | 5.6 / 79 / 148 (9 of 22) | 7.2 / 13.5 / 157 (28 of 122) | 5.5 / 16.1 / 120 (41 of 166) | 6.7 / 16.5 / 157 (78) | - |
+| a1 door_kresp per layout, portfair_finish dense | 5.8 / 68 / 116 (7) | 7.4 / 13.5 / 109 (27) | 5.4 / 16.0 / 74 (41) | 6.4 / 15.8 / 116 (75) | bit-identical, 310 + 22 runs |
+
+**Step a1, door_kresp: what it depends on, and its clock-free part once per layout (exact).** door_kresp(layout, f)
+was memoised per (layout, kresp_clock(f)): a p128-p512 prefill shape calls it for 5-9 layouts at 2-6 clock grid points
+each (glx q27_down_p256 prep: 42 calls, 1.3 ms each, 55 of its 130 ms). Its dependence on f:
+- the clock enters only through the channel rate chb = CH_GBPS / f (B per AICLK cycle): each bank's channel
+  pseudo-link cap[b] = bb / (bb / chb + bq req_occ(bb / bq, chb)) (homogeneous in chb) and t[b] = bank bytes / cap[b];
+- the NoC links' capacity is LINK_B = 64 B/clk at every clock. At 0.8 GHz chb is 79 B/clk, at 1.35 GHz 47: the
+  channel caps cross the links' over the clock range, so which constraint binds changes with f. The port-fair solve is
+  homogeneous only in (caps, LINK_B) together, not in the caps alone, and it is a damped iteration stopped at an
+  absolute tolerance. No exact factoring of f out of it exists; it stays per clock grid point.
+- Everything else is clock-free: the flows (every strip read of one K row) and their NoC0 routes, the banks' bytes and
+  requests, which banks are coupled, the constraints (links with their flows by input port), and the 32 Monte Carlo
+  draws. The draws are taken by the flows' weights, which with KRESP_PASSES = 1 are their bytes, not their rates
+  (static_assert added). These are now built once per layout (`kresp_prep`, memoised per thread), each draw's reduced
+  constraints compiled to dense arrays (the constraint's cap kept symbolic: its bank, or LINK_B); per clock only the
+  32 port-fair solves run (`pf_solve`: the same operations in the same order, no allocation). door_kresp on that shape
+  55 -> 23 ms.
+- `noc::portfair_finish` (the event loop behind `door_fluid`, which the 1D `pref` tie-break reads at 1.35 GHz;
+  6.5 ms a call, 2-6 calls on these shapes): the links' ports built once and filtered to the flows still sending at
+  each landing (a port's flows keep their order; empty ports and links drop out; neither order moves a value: offers
+  are minima, port totals are sorted), and a port's within-share for each of its flows from one sorted copy of its
+  rates with the asking flow's value skipped, the water-filling's prefix shared by the port's flows (it was a copy and a
+  sort per flow per round). It drops out of the profile (14 ms -> under 1 ms on glx q27_down_p256 prep).
+Checks: picks and prices bit-identical on all 310 non-il and all 22 il runs (`cmp.py`: 0 differing). Device data
+unchanged by construction.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.

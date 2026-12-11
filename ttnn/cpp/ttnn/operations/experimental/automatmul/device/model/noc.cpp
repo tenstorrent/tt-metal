@@ -1006,6 +1006,61 @@ double level(double cap, const std::vector<double>& others) {
     return left;
 }
 
+namespace {
+
+// level(cap, o2) for o2 = sv without one copy of the value v (sv sorted, k = sv.size()): the same operations as
+// level on that array. pre / at: the water-filling over sv with o2's denominators until its first return (i_ret;
+// sv.size() when none), computed once per port and shared by its flows (P8)
+struct WithinPre {
+    std::vector<double> left;  // left before step i, i <= i_ret
+    size_t i_ret = 0;  // the step it returned at (k: none)
+    double ret = 0;
+};
+void within_pre(double cap, const double* sv, size_t k, WithinPre& w) {
+    w.left.clear();
+    double left = cap;
+    for (size_t i = 0; i < k; ++i) {
+        w.left.push_back(left);
+        if (i + 1 >= k) {  // o2 has k - 1 entries: step i exists for i < k - 1 only
+            break;
+        }
+        const double share = left / static_cast<double>(k - i);
+        if (sv[i] >= share) {
+            w.i_ret = i;
+            w.ret = share;
+            return;
+        }
+        left -= sv[i];
+    }
+    w.i_ret = k;
+}
+double within_at(const WithinPre& w, const double* sv, size_t k, double v) {
+    size_t j = 0;
+    while (sv[j] != v) {
+        ++j;
+    }
+    if (j > w.i_ret) {  // the prefix returned at a step before the skipped value
+        return w.ret;
+    }
+    // steps i < j are the prefix's (they did not return); from j on o2[i] = sv[i + 1]
+    double left = w.left[j];
+    for (size_t i = j; i + 1 < k; ++i) {
+        const double share = left / static_cast<double>(k - i);
+        if (sv[i + 1] >= share) {
+            return share;
+        }
+        left -= sv[i + 1];
+    }
+    return left;
+}
+
+}  // namespace
+
+// P8 (DESIGN.md 2.39): the same event loop and the same iteration as before, on dense arrays. The links' ports are
+// built once over every flow with bytes and filtered at each landing to the flows still sending: a port's flows keep
+// their order (the totals sum in it), ports and links left empty drop out, and the order of links and ports moves no
+// value (offers are minima, port totals are sorted before the water-filling). Within a port, a flow's share is the
+// water-filling of the other flows' rates in sorted order: one sorted copy per port, the asking flow's value skipped.
 std::pair<double, std::vector<double>> portfair_finish(
     const std::vector<Route>& paths, const std::vector<double>& sizes, const Caps& cap, int iters, double tol) {
     const size_t n = sizes.size();
@@ -1017,52 +1072,94 @@ std::pair<double, std::vector<double>> portfair_finish(
             rem[f] = sizes[f];
         }
     }
+    if (rem_order.empty()) {
+        return {0.0, land};
+    }
+    const auto all = build_ports(rem_order, paths, cap);
+    std::vector<char> alive(n, 0);
+    for (int f : rem_order) {
+        alive[f] = 1;
+    }
+    // the alive structure: per link its cap and ports [cp[l], cp[l + 1]), per port its flows [pf[q], pf[q + 1])
+    std::vector<double> cc;
+    std::vector<uint32_t> cp, pf;
+    std::vector<int> fl;
+    std::vector<double> offer(n, 1e18), nw(n), tot, others, sv;
+    WithinPre wp;
     double t = 0.0;
     while (!rem_order.empty()) {
-        const auto lk = build_ports(rem_order, paths, cap);
+        cc.clear();
+        cp.assign(1, 0);
+        pf.assign(1, 0);
+        fl.clear();
+        for (const auto& [ports, c] : all) {
+            size_t np = 0;
+            for (const auto& [q, flows] : ports) {
+                size_t nq = 0;
+                for (int g : flows) {
+                    if (alive[g]) {
+                        fl.push_back(g);
+                        ++nq;
+                    }
+                }
+                if (nq) {
+                    pf.push_back(uint32_t(fl.size()));
+                    ++np;
+                }
+            }
+            if (np) {
+                cc.push_back(c);
+                cp.push_back(uint32_t(pf.size() - 1));
+            }
+        }
         for (int it = 0; it < iters; ++it) {
-            std::vector<double> offer(n, 1e18);
-            for (const auto& [ports, c] : lk) {
-                if (ports.size() == 1 && ports[0].second.size() == 1) {
-                    const int f = ports[0].second[0];
+            for (int f : rem_order) {
+                offer[f] = 1e18;
+            }
+            for (size_t li = 0; li < cc.size(); ++li) {
+                const double c = cc[li];
+                const uint32_t p0 = cp[li], p1 = cp[li + 1];
+                if (p1 - p0 == 1 && pf[p0 + 1] - pf[p0] == 1) {
+                    const int f = fl[pf[p0]];
                     if (c < offer[f]) {
                         offer[f] = c;
                     }
                     continue;
                 }
-                std::vector<double> tot;
-                for (const auto& [q, fl] : ports) {
-                    double s = 0;
-                    for (int g : fl) {
-                        s += r[g];
+                const size_t np = p1 - p0;
+                tot.resize(np);
+                for (size_t i = 0; i < np; ++i) {
+                    double sm = 0;
+                    for (uint32_t q = pf[p0 + i]; q < pf[p0 + i + 1]; ++q) {
+                        sm += r[fl[q]];
                     }
-                    tot.push_back(s);
+                    tot[i] = sm;
                 }
-                for (size_t p = 0; p < ports.size(); ++p) {
-                    std::vector<double> others;
-                    for (size_t q = 0; q < tot.size(); ++q) {
-                        if (q != p) {
-                            others.push_back(tot[q]);
+                for (size_t i = 0; i < np; ++i) {
+                    others.clear();
+                    for (size_t j = 0; j < np; ++j) {
+                        if (j != i) {
+                            others.push_back(tot[j]);
                         }
                     }
                     std::sort(others.begin(), others.end());
                     const double ps = level(c, others);
-                    const auto& fl = ports[p].second;
-                    if (fl.size() == 1) {
-                        if (ps < offer[fl[0]]) {
-                            offer[fl[0]] = ps;
+                    const uint32_t q0 = pf[p0 + i], q1 = pf[p0 + i + 1];
+                    if (q1 - q0 == 1) {
+                        if (ps < offer[fl[q0]]) {
+                            offer[fl[q0]] = ps;
                         }
                         continue;
                     }
-                    for (int f : fl) {
-                        std::vector<double> o2;
-                        for (int g : fl) {
-                            if (g != f) {
-                                o2.push_back(r[g]);
-                            }
-                        }
-                        std::sort(o2.begin(), o2.end());
-                        const double within = level(ps, o2);
+                    sv.clear();
+                    for (uint32_t q = q0; q < q1; ++q) {
+                        sv.push_back(r[fl[q]]);
+                    }
+                    std::sort(sv.begin(), sv.end());
+                    within_pre(ps, sv.data(), sv.size(), wp);
+                    for (uint32_t q = q0; q < q1; ++q) {
+                        const int f = fl[q];
+                        const double within = within_at(wp, sv.data(), sv.size(), r[f]);
                         if (within < offer[f]) {
                             offer[f] = within;
                         }
@@ -1070,7 +1167,6 @@ std::pair<double, std::vector<double>> portfair_finish(
                 }
             }
             double mx = 0;
-            std::vector<double> nw(n);
             for (int f : rem_order) {
                 nw[f] = 0.5 * r[f] + 0.5 * offer[f];
                 mx = std::max(mx, std::abs(nw[f] - r[f]));
@@ -1092,6 +1188,7 @@ std::pair<double, std::vector<double>> portfair_finish(
             rem[f] -= r[f] * dt;
             if (rem[f] <= 1e-6 * sizes[f]) {
                 land[f] = t;
+                alive[f] = 0;
             } else {
                 keep.push_back(f);
             }

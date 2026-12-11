@@ -169,15 +169,17 @@ void kresp_flows(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Se
 
 // N15: the links of door_kresp's flows ks (each with its bank's channel pseudo-link first) as port-fair constraints
 // (capacity, the flows entering by each input port); links with the same capacity and the same flows by port are one
-// constraint (_kresp_constraints: first occurrence order, ports as sorted tuples of sorted flow ids)
+// constraint (_kresp_constraints: first occurrence order, ports as sorted tuples of sorted flow ids).
+// P8: the capacity kept symbolic (cap: the bank of a channel pseudo-link, -1 for LINK_B) so that the constraints are
+// built once per layout; two links merged by the value only when their banks' caps coincide give the same offers
+// twice, so the solve's minima are the same
 struct Cons {
-    double c = 0;
+    int cap = -1;
     std::vector<std::vector<size_t>> grp;
 };
 
-std::vector<Cons> kresp_constraints(
-    const std::vector<noc::Route>& paths, const std::vector<Flow>& flows, const std::vector<size_t>& ks,
-    const noc::Caps& caps) {
+std::vector<Cons> kresp_constraints(const std::vector<noc::Route>& paths, const std::vector<Flow>& flows,
+                                    const std::vector<size_t>& ks) {
     std::vector<noc::Link> order;
     std::map<noc::Link, std::vector<std::pair<std::optional<noc::Link>, std::vector<size_t>>>> at;
     for (size_t k : ks) {
@@ -201,7 +203,7 @@ std::vector<Cons> kresp_constraints(
         }
     }
     std::vector<Cons> out;
-    std::set<std::pair<double, std::vector<std::vector<size_t>>>> seen;
+    std::set<std::pair<int, std::vector<std::vector<size_t>>>> seen;
     for (const auto& l : order) {
         std::vector<std::vector<size_t>> grp;
         for (const auto& [port, v] : at.at(l)) {
@@ -210,7 +212,7 @@ std::vector<Cons> kresp_constraints(
             grp.push_back(sv);
         }
         std::sort(grp.begin(), grp.end());
-        const double c = caps.at(l);
+        const int c = l.kind == noc::Link::Channel ? l.v : -1;
         if (seen.insert({c, grp}).second) {
             out.push_back(Cons{c, grp});
         }
@@ -218,93 +220,140 @@ std::vector<Cons> kresp_constraints(
     return out;
 }
 
-// N15 _pf_cons: _noc.portfair's fixed point on the reduced constraints for the active flows act (every flow asking
-// for everything): round robin between a constraint's input ports, then between one port's flows, damped from LINK_B
-// (PSF: the same iteration on dense per-flow arrays instead of std::map per round: the same operations in the same
-// order, the same rates)
-std::map<size_t, double> pf_cons(const std::vector<Cons>& cons, const std::vector<size_t>& act, int iters = 40,
-                                 double tol = 1e-3) {
+// N15 _pf_cons's reduced constraints for one draw's active flows, as dense arrays (P8: built once per layout). The
+// flows are numbered by their place in the draw; a port lists its flows in increasing flow id (the order the sums
+// take them in)
+struct Draw {
+    std::vector<size_t> act;    // the draw's flows, in draw order
+    std::vector<int> ccap;      // per constraint: its cap (bank, or -1: LINK_B)
+    std::vector<uint32_t> cp;   // per constraint: its first port (ncons + 1 entries)
+    std::vector<uint32_t> pf;   // per port: its first flow in fl (nports + 1 entries)
+    std::vector<uint32_t> fl;   // the ports' flows (draw positions)
+};
+
+Draw compile_draw(const std::vector<Cons>& cons, std::vector<size_t> act) {
+    Draw d;
     size_t nmax = 0;
     for (size_t f : act) {
         nmax = std::max(nmax, f + 1);
     }
-    std::vector<char> a(nmax, 0);
-    for (size_t f : act) {
-        a[f] = 1;
+    std::vector<int> pos(nmax, -1);
+    for (size_t i = 0; i < act.size(); ++i) {
+        pos[act[i]] = int(i);
     }
-    std::vector<std::pair<double, std::vector<std::vector<size_t>>>> lk;
+    d.cp.push_back(0);
+    d.pf.push_back(0);
     for (const auto& [c, grp] : cons) {
-        std::vector<std::vector<size_t>> g;
+        size_t np = 0;
         for (const auto& p : grp) {
-            std::vector<size_t> q;
+            size_t nq = 0;
             for (size_t f : p) {
-                if (f < nmax && a[f]) {
-                    q.push_back(f);
+                if (f < nmax && pos[f] >= 0) {
+                    d.fl.push_back(uint32_t(pos[f]));
+                    ++nq;
                 }
             }
-            if (!q.empty()) {
-                g.push_back(q);
+            if (nq) {
+                d.pf.push_back(uint32_t(d.fl.size()));
+                ++np;
             }
         }
-        if (!g.empty()) {
-            lk.emplace_back(c, g);
+        if (np) {
+            d.ccap.push_back(c);
+            d.cp.push_back(uint32_t(d.pf.size() - 1));
         }
     }
-    std::vector<double> r(nmax, 0.0), offer(nmax, 0.0);
-    for (size_t f : act) {
-        r[f] = noc::LINK_B;
+    d.act = std::move(act);
+    return d;
+}
+
+// water-filling (noc::level) on a sorted array
+inline double level_n(double cap, const double* others, size_t k) {
+    double left = cap;
+    const size_t n = k + 1;
+    for (size_t i = 0; i < k; ++i) {
+        const double share = left / static_cast<double>(n - i);
+        if (others[i] >= share) {
+            return share;
+        }
+        left -= others[i];
     }
-    std::vector<double> tot, others, ov;
-    std::vector<std::pair<double, size_t>> rs;
+    return left;
+}
+
+inline void sort_small(double* v, size_t n) {
+    for (size_t i = 1; i < n; ++i) {
+        const double x = v[i];
+        size_t j = i;
+        for (; j > 0 && v[j - 1] > x; --j) {
+            v[j] = v[j - 1];
+        }
+        v[j] = x;
+    }
+}
+
+// N15 _pf_cons: _noc.portfair's fixed point on the reduced constraints for the draw's flows (every flow asking for
+// everything): round robin between a constraint's input ports, then between one port's flows, damped from LINK_B.
+// The same operations in the same order as the per-round std::map form (PSF) and its dense form, so the same rates.
+// r: the rates by draw position
+void pf_solve(const Draw& d, const double* capv, std::vector<double>& r, int iters = 40, double tol = 1e-3) {
+    const size_t m = d.act.size();
+    r.assign(m, noc::LINK_B);
+    thread_local std::vector<double> offer, tot, buf;
+    offer.resize(m);
+    const size_t nc = d.ccap.size();
     for (int it = 0; it < iters; ++it) {
-        for (size_t f : act) {
+        for (size_t f = 0; f < m; ++f) {
             offer[f] = 1e18;
         }
-        for (const auto& [c, ports] : lk) {
-            if (ports.size() == 1 && ports[0].size() == 1) {
-                const size_t f0 = ports[0][0];
+        for (size_t ci = 0; ci < nc; ++ci) {
+            const double c = d.ccap[ci] < 0 ? noc::LINK_B : capv[d.ccap[ci]];
+            const uint32_t p0 = d.cp[ci], p1 = d.cp[ci + 1];
+            if (p1 - p0 == 1 && d.pf[p0 + 1] - d.pf[p0] == 1) {
+                const uint32_t f0 = d.fl[d.pf[p0]];
                 if (c < offer[f0]) {
                     offer[f0] = c;
                 }
                 continue;
             }
-            tot.clear();
-            for (const auto& fl : ports) {
+            const size_t np = p1 - p0;
+            tot.resize(np);
+            for (size_t i = 0; i < np; ++i) {
                 double sm = 0;
-                for (size_t g : fl) {
-                    sm += r[g];
+                for (uint32_t q = d.pf[p0 + i]; q < d.pf[p0 + i + 1]; ++q) {
+                    sm += r[d.fl[q]];
                 }
-                tot.push_back(sm);
+                tot[i] = sm;
             }
-            for (size_t i = 0; i < ports.size(); ++i) {
-                const auto& fl = ports[i];
-                others.clear();
-                for (size_t j = 0; j < tot.size(); ++j) {
+            for (size_t i = 0; i < np; ++i) {
+                const uint32_t q0 = d.pf[p0 + i], q1 = d.pf[p0 + i + 1];
+                buf.resize(np + (q1 - q0));
+                double* others = buf.data();
+                size_t k = 0;
+                for (size_t j = 0; j < np; ++j) {
                     if (j != i) {
-                        others.push_back(tot[j]);
+                        others[k++] = tot[j];
                     }
                 }
-                std::sort(others.begin(), others.end());
-                const double ps = noc::level(c, others);
-                if (fl.size() == 1) {
-                    if (ps < offer[fl[0]]) {
-                        offer[fl[0]] = ps;
+                sort_small(others, k);
+                const double ps = level_n(c, others, k);
+                if (q1 - q0 == 1) {
+                    if (ps < offer[d.fl[q0]]) {
+                        offer[d.fl[q0]] = ps;
                     }
                     continue;
                 }
-                rs.clear();
-                for (size_t g : fl) {
-                    rs.emplace_back(r[g], g);
-                }
-                std::sort(rs.begin(), rs.end());
-                for (size_t f : fl) {
-                    ov.clear();
-                    for (const auto& [v, g] : rs) {
-                        if (g != f) {
-                            ov.push_back(v);
+                double* ov = buf.data() + np;
+                for (uint32_t q = q0; q < q1; ++q) {
+                    const uint32_t f = d.fl[q];
+                    size_t kk = 0;
+                    for (uint32_t qq = q0; qq < q1; ++qq) {
+                        if (qq != q) {
+                            ov[kk++] = r[d.fl[qq]];
                         }
                     }
-                    const double wv = noc::level(ps, ov);
+                    sort_small(ov, kk);
+                    const double wv = level_n(ps, ov, kk);
                     if (wv < offer[f]) {
                         offer[f] = wv;
                     }
@@ -313,76 +362,122 @@ std::map<size_t, double> pf_cons(const std::vector<Cons>& cons, const std::vecto
         }
         double dmax = 0;
         bool first = true;
-        for (size_t f : act) {
+        for (size_t f = 0; f < m; ++f) {
             const double nw = 0.5 * r[f] + 0.5 * offer[f];
-            const double d = std::abs(nw - r[f]);
-            dmax = first ? d : std::max(dmax, d);
+            const double dd = std::abs(nw - r[f]);
+            dmax = first ? dd : std::max(dmax, dd);
             first = false;
-            offer[f] = nw;  // (the new rate; r is replaced after the round, as the map version did)
+            offer[f] = nw;
         }
-        for (size_t f : act) {
+        for (size_t f = 0; f < m; ++f) {
             r[f] = offer[f];
         }
         if (dmax < tol) {
             break;
         }
     }
-    std::map<size_t, double> out;
-    for (size_t f : act) {
-        out[f] = r[f];
-    }
-    return out;
 }
 
-std::vector<std::pair<int, double>> door_kresp_impl(
-    const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner,
-    std::optional<double> f) {
-    const double chb = f ? noc::ch_bclk(*f) : DOOR_REF_BCLK;
+// P8: everything door_kresp reads that does not depend on the clock, once per layout: the flows and their routes, the
+// banks' bytes and requests, the coupled banks' flows, the symbolic constraints and the KRESP_SAMPLES draws (drawn by
+// bytes: with KRESP_PASSES = 1 the draws' weights are the flows' bytes, not their rates)
+static_assert(KRESP_PASSES == 1, "door_kresp's draws are clock-independent only with one pass");
+struct KPrep {
     std::vector<Flow> flows;
     std::vector<noc::Route> paths;
-    std::set<int> coupled;
-    kresp_flows(geo, Nt, pcn, w_tb, segs, place, corner, flows, paths, coupled);
     std::vector<int> banks;  // bank_b's insertion order
-    std::map<int, int64_t> bank_b, bank_q;
-    for (const auto& f : flows) {
-        if (!bank_b.contains(f.bank)) {
-            banks.push_back(f.bank);
-        }
-        bank_b[f.bank] += f.bytes;
-        bank_q[f.bank] += 1;
-    }
-    std::map<int, double> cap, t;
-    for (int b : banks) {
-        const double bb = double(bank_b[b]), bq = double(bank_q[b]);
-        cap[b] = bb / (bb / chb + bq * req_occ(bb / bq, chb));
-    }
-    for (int b : banks) {
-        t[b] = double(bank_b[b]) / cap[b];
-    }
-    if (coupled.empty()) {
-        return {};
-    }
+    std::array<int64_t, 8> bank_b{}, bank_q{};
+    bool coupled = false;
     std::vector<std::pair<int, std::vector<size_t>>> by_bank;  // insertion order
-    for (size_t k = 0; k < flows.size(); ++k) {
-        const int b = flows[k].bank;
+    std::vector<Draw> draws;
+};
+
+KPrep kresp_prep(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner) {
+    KPrep P;
+    std::set<int> coupled;
+    kresp_flows(geo, Nt, pcn, w_tb, segs, place, corner, P.flows, P.paths, coupled);
+    for (const auto& f : P.flows) {
+        if (std::find(P.banks.begin(), P.banks.end(), f.bank) == P.banks.end()) {
+            P.banks.push_back(f.bank);
+        }
+        P.bank_b[f.bank] += f.bytes;
+        P.bank_q[f.bank] += 1;
+    }
+    P.coupled = !coupled.empty();
+    if (!P.coupled) {
+        return P;
+    }
+    for (size_t k = 0; k < P.flows.size(); ++k) {
+        const int b = P.flows[k].bank;
         if (!coupled.contains(b)) {
             continue;
         }
-        auto it = std::find_if(by_bank.begin(), by_bank.end(), [&](const auto& e) { return e.first == b; });
-        if (it == by_bank.end()) {
-            by_bank.emplace_back(b, std::vector<size_t>{k});
+        auto it = std::find_if(P.by_bank.begin(), P.by_bank.end(), [&](const auto& e) { return e.first == b; });
+        if (it == P.by_bank.end()) {
+            P.by_bank.emplace_back(b, std::vector<size_t>{k});
         } else {
             it->second.push_back(k);
         }
     }
-    noc::Caps caps;  // _LinkCaps: the channels' pseudo-links, LINK_B elsewhere
-    for (int b : banks) {
-        caps.special[noc::Link::ch(b)] = cap[b];
-    }
     std::vector<size_t> all_ks;
-    for (const auto& [b, ks] : by_bank) {
+    for (const auto& [b, ks] : P.by_bank) {
         all_ks.insert(all_ks.end(), ks.begin(), ks.end());
     }
+    const auto cons = kresp_constraints(P.paths, P.flows, all_ks);
+    PyRandom rnd(1);
+    for (int s = 0; s < KRESP_SAMPLES; ++s) {
+        std::vector<size_t> act;
+        for (const auto& [b, ks] : P.by_bank) {
+            std::vector<size_t> pool = ks;
+            std::vector<double> ws;
+            for (size_t k : ks) {
+                ws.push_back(double(P.flows[k].bytes));
+            }
+            const size_t q_n = std::min<size_t>(K_RESP, pool.size());
+            for (size_t q = 0; q < q_n; ++q) {
+                const size_t j = rnd.choice(ws);
+                act.push_back(pool[j]);
+                pool.erase(pool.begin() + j);
+                ws.erase(ws.begin() + j);
+            }
+        }
+        P.draws.push_back(compile_draw(cons, std::move(act)));
+    }
+    return P;
+}
+
+std::shared_ptr<const KPrep> kresp_prep_ptr(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs,
+                                            Place place, bool corner) {
+    using K = std::tuple<Geo, int64_t, int64_t, int64_t, Segs, Place, bool>;
+    thread_local std::map<K, std::shared_ptr<const KPrep>> memo;
+    K key{geo, Nt, pcn, w_tb, segs, place, corner};
+    auto it = memo.find(key);
+    if (it != memo.end()) {
+        return it->second;
+    }
+    auto v = std::make_shared<const KPrep>(kresp_prep(geo, Nt, pcn, w_tb, segs, place, corner));
+    if (memo.size() >= 1024) {
+        memo.clear();
+    }
+    memo.emplace(std::move(key), v);
+    return v;
+}
+
+std::vector<std::pair<int, double>> door_kresp_impl(const KPrep& P, std::optional<double> f) {
+    const double chb = f ? noc::ch_bclk(*f) : DOOR_REF_BCLK;
+    const auto& flows = P.flows;
+    std::array<double, 8> cap{}, t{};
+    for (int b : P.banks) {
+        const double bb = double(P.bank_b[b]), bq = double(P.bank_q[b]);
+        cap[b] = bb / (bb / chb + bq * req_occ(bb / bq, chb));
+    }
+    for (int b : P.banks) {
+        t[b] = double(P.bank_b[b]) / cap[b];
+    }
+    if (!P.coupled) {
+        return {};
+    }
+    const auto& by_bank = P.by_bank;
     if (kresp_rr()) {
         // P7 (DESIGN.md 2.38): the order the requests reach the doors. The readers issue their strip rows in turn, so
         // each door's queue round-robins over its readers in reader order and serves K_RESP of them at a time; with
@@ -390,6 +485,10 @@ std::vector<std::pair<int, double>> door_kresp_impl(
         // queued flows of readers >= s (cyclically). The phases are the readers; each distinct active set is solved
         // once by rule R (the channel pseudo-link first, LINK_B on every link), and a flow's door time is its bytes
         // over its rate averaged over the phases it is active in (each phase one turn of the sweep)
+        noc::Caps caps;  // _LinkCaps: the channels' pseudo-links, LINK_B elsewhere
+        for (int b : P.banks) {
+            caps.special[noc::Link::ch(b)] = cap[b];
+        }
         int nrd = 0;
         for (const auto& fl : flows) {
             nrd = std::max(nrd, fl.reader + 1);
@@ -422,7 +521,7 @@ std::vector<std::pair<int, double>> door_kresp_impl(
                 noc::Flows fl;
                 for (size_t k : act) {
                     noc::Route rt{noc::Link::ch(flows[k].bank)};
-                    rt.insert(rt.end(), paths[k].begin(), paths[k].end());
+                    rt.insert(rt.end(), P.paths[k].begin(), P.paths[k].end());
                     fl.emplace_back(std::move(rt), 1e9);
                 }
                 it = solved.emplace(act, noc::rule_r(fl, caps)).first;
@@ -442,51 +541,23 @@ std::vector<std::pair<int, double>> door_kresp_impl(
         }
         return out;
     }
-    const auto cons = kresp_constraints(paths, flows, all_ks, caps);
-    PyRandom rnd(1);
-    std::vector<double> share(flows.size(), 0.0);
-    for (const auto& [b, ks] : by_bank) {
-        for (size_t k : ks) {
-            share[k] = double(flows[k].bytes);
-        }
-    }
-    for (int pass = 0; pass < KRESP_PASSES; ++pass) {
-        std::vector<double> inv(flows.size(), 0.0);
-        std::vector<int64_t> cnt(flows.size(), 0);
-        for (int s = 0; s < KRESP_SAMPLES; ++s) {
-            std::vector<size_t> act;
-            for (const auto& [b, ks] : by_bank) {
-                std::vector<size_t> pool = ks;
-                std::vector<double> ws;
-                for (size_t k : ks) {
-                    ws.push_back(share[k]);
-                }
-                const size_t q_n = std::min<size_t>(K_RESP, pool.size());
-                for (size_t q = 0; q < q_n; ++q) {
-                    const size_t j = rnd.choice(ws);
-                    act.push_back(pool[j]);
-                    pool.erase(pool.begin() + j);
-                    ws.erase(ws.begin() + j);
-                }
-            }
-            const auto r = pf_cons(cons, act);
-            for (size_t k : act) {
-                inv[k] += 1.0 / r.at(k);
-                cnt[k] += 1;
-            }
-        }
-        for (const auto& [b, ks] : by_bank) {
-            for (size_t k : ks) {
-                share[k] = double(flows[k].bytes) *
-                           (cnt[k] ? inv[k] / double(cnt[k]) : 1.0 / cap[flows[k].bank]);
-            }
+    std::vector<double> inv(flows.size(), 0.0);
+    std::vector<int64_t> cnt(flows.size(), 0);
+    std::vector<double> r;
+    for (const auto& d : P.draws) {
+        pf_solve(d, cap.data(), r);
+        for (size_t i = 0; i < d.act.size(); ++i) {
+            inv[d.act[i]] += 1.0 / r[i];
+            cnt[d.act[i]] += 1;
         }
     }
     std::vector<std::pair<int, double>> out;
     for (const auto& [b, ks] : by_bank) {
         double s = 0.0;
         for (size_t i = 0; i < ks.size(); ++i) {
-            s = i == 0 ? share[ks[0]] : s + share[ks[i]];
+            const size_t k = ks[i];
+            const double sh = double(flows[k].bytes) * (cnt[k] ? inv[k] / double(cnt[k]) : 1.0 / cap[flows[k].bank]);
+            s = i == 0 ? sh : s + sh;
         }
         out.emplace_back(b, std::max(1.0, s / double(std::min<size_t>(K_RESP, ks.size())) / t[b]));
     }
@@ -511,7 +582,7 @@ std::vector<std::pair<int, double>> door_kresp(
         return *it->second;
     }
     auto v = std::make_shared<const std::vector<std::pair<int, double>>>(
-        door_kresp_impl(geo, Nt, pcn, w_tb, segs, place, corner, f));
+        door_kresp_impl(*kresp_prep_ptr(geo, Nt, pcn, w_tb, segs, place, corner), f));
     if (memo.size() >= 8192) {
         memo.clear();
     }
