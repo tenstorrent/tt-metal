@@ -136,7 +136,7 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
         ops/binary_ops_bw_test.cpp
         PROPERTIES
             COMPILE_OPTIONS
-                "-Wno-nonnull"
+                "-Wno-error=nonnull"
     )
 endif()
 
