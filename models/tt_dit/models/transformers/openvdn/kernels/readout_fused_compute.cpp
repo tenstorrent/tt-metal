@@ -118,10 +118,12 @@ __attribute__((noinline)) void vdn_row_norm() {
 // G_SLOT: the rounding points of the unfused path (the fp32 readout times the bf16 gate in fp32, then bf16).
 template <int T, int G_SLOT>
 __attribute__((noinline)) void vdn_gate_tile() {
+    // dst_reg indices must be compile-time constants: walk the tile by advancing dst_reg.
 #pragma GCC unroll 8
     for (int v = 0; v < TILE_VECS; ++v) {
-        const sfpi::vFloat x = sfpi::dst_reg[T * TILE_VECS + v] * sfpi::dst_reg[G_SLOT * TILE_VECS + v];
-        sfpi::dst_reg[T * TILE_VECS + v] = sfpi::convert<sfpi::vFloat16b>(x, sfpi::RoundMode::Nearest);
+        const sfpi::vFloat x = sfpi::dst_reg[T * TILE_VECS] * sfpi::dst_reg[G_SLOT * TILE_VECS];
+        sfpi::dst_reg[T * TILE_VECS] = sfpi::convert<sfpi::vFloat16b>(x, sfpi::RoundMode::Nearest);
+        sfpi::dst_reg++;
     }
 }
 
