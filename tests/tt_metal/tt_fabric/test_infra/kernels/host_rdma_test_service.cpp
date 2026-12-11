@@ -7,13 +7,14 @@
 // encode cannot tell them apart; its loop is the one exp 13 measured fastest on one RISC (64 KiB requests: 31 GB/s
 // against the library's 15, 8 KB packets, P150x8).
 //
-// The loop (DATA and L1 modes). The staging slots form a ring of groups of TEST_SERVICE_GROUP slots. Each pass:
-// - retire: the oldest group being written, once the NoC acknowledged its writes (one transaction-ID poll), frees its
-//   slots and publishes as consumed the requests whose last packet it carried;
-// - send: the oldest group whose reads landed (one transaction-ID poll) goes to the router back to back, under one
-//   write transaction ID, with router slots taken from a cached count;
-// - fill: free groups ahead are filled from one channel: per packet the header (see below) and the read of its payload
-//   into the staging slot, all under the group's read transaction ID.
+// The loop (DATA and L1 modes). The staging slots form a ring of groups of TEST_SERVICE_GROUP slots, tracked by three
+// counts that only grow (as mux v2 tracks its transaction-ID ring): groups filled, sent and retired. Each pass:
+// - retire: while a sent group's writes are acknowledged (one transaction-ID poll), its slots are free and the requests
+//   whose last packet it carried are published as consumed;
+// - send: the oldest filled group whose reads landed (one transaction-ID poll) goes to the router back to back, under
+//   one write transaction ID, with router slots taken from a cached count;
+// - fill: while a group is free, it is filled from one channel: per packet the header (see below) and the read of its
+//   payload into the staging slot, all under the group's read transaction ID.
 // Only the newest transfer on a command buffer can still be untaken (every later issue waits for the buffer), so a
 // group's ID is polled only after checking that its newest transfer was taken.
 // Headers: each staging slot keeps its header and a record of what it holds. Per packet only the NoC address is
@@ -198,27 +199,34 @@ struct RouteKey {
     }
 };
 
-struct ChannelState {
-    tt::tt_fabric::WorkerToFabricEdmSender conn;
-    uint32_t loaded;
-    uint32_t consumed;
-    uint32_t produced_seen;
-    uint32_t max_payload;  // the channel entry's, read once
-    uint32_t free_slots;   // router slots known free and not yet taken
-    uint32_t bytes_packetized;
-    uint32_t replay_headers_written;
-    uint32_t wait_start;
-    bool packetizing;
-    bool waiting;
+// The request a channel is turning into packets, and what is computed once for it.
+struct RequestState {
     abi::Request req;
     RouteKey key;
-    // Per request: NoC addresses as the receiving router uses them (dst, completion) or as this core reads (src).
+    // NoC addresses as the receiving router uses them (dst, completion) or as this core reads (src).
     uint64_t src_noc_base;
     uint64_t dst_noc_base;
     uint64_t completion_noc;
-    bool flush;
     uint32_t route_id;  // changes when the route does
-    uint32_t req_seq;   // the request's sequence number
+    uint32_t seq;       // the request's sequence number
+    uint32_t offset;    // bytes already put into packets
+    bool flush;
+    bool multi_packet;  // spans more than one packet
+    bool open;          // has bytes left to put into packets
+};
+
+// An open channel: its router connection, the host queue's counts and its current request.
+struct ChannelState {
+    tt::tt_fabric::WorkerToFabricEdmSender conn;
+    uint32_t loaded;         // requests taken from the queue
+    uint32_t consumed;       // requests acknowledged, as published to the host
+    uint32_t produced_seen;  // the host's produced count when last read
+    uint32_t max_payload;    // the channel entry's, read once
+    uint32_t free_slots;     // router slots known free and not yet taken
+    uint32_t replay_headers_written;
+    uint32_t wait_start;  // instruments: the current router-slot wait
+    bool waiting;
+    RequestState cur;
 };
 
 volatile tt_l1_ptr abi::Header* header;
@@ -307,7 +315,7 @@ FORCE_INLINE bool flush_for(const abi::Request& r) {
            (TEST_SERVICE_FLUSH == 1 && (r.completion.x != r.dst.x || r.completion.y != r.dst.y));
 }
 
-// The next request of channel c into s.req, with its per-request values. False when the channel has none.
+// The next request of channel c into s.cur, with its per-request values. False when the channel has none.
 FORCE_INLINE bool load_next_request(uint32_t c, ChannelState& s) {
     StepScope scope(S_REQ);
     if (s.loaded == s.produced_seen) {
@@ -320,22 +328,24 @@ FORCE_INLINE bool load_next_request(uint32_t c, ChannelState& s) {
             return false;
         }
     }
-    s.req = load_request(channels[c].queue[s.loaded & (abi::QUEUE_DEPTH - 1)]);
-    const RouteKey previous = s.key;
-    s.key = key_of(s.req);
-    if (ROUTE_EACH_REQUEST || s.route_id == 0 || !(previous == s.key)) {
-        s.route_id = ++next_route_id;
+    RequestState& r = s.cur;
+    r.req = load_request(channels[c].queue[s.loaded & (abi::QUEUE_DEPTH - 1)]);
+    const RouteKey previous = r.key;
+    r.key = key_of(r.req);
+    if (ROUTE_EACH_REQUEST || r.route_id == 0 || !(previous == r.key)) {
+        r.route_id = ++next_route_id;
     }
-    s.req_seq = ++next_req_seq;
-    s.src_noc_base = get_noc_addr(s.req.src.x, s.req.src.y, s.req.src.addr);
-    s.dst_noc_base = edm_noc_addr(s.req.dst.x, s.req.dst.y, s.req.dst.addr);
-    if (s.req.completion_inc != 0) {
-        s.completion_noc = edm_noc_addr(s.req.completion.x, s.req.completion.y, s.req.completion.addr);
-        s.flush = flush_for(s.req);
+    r.seq = ++next_req_seq;
+    r.src_noc_base = get_noc_addr(r.req.src.x, r.req.src.y, r.req.src.addr);
+    r.dst_noc_base = edm_noc_addr(r.req.dst.x, r.req.dst.y, r.req.dst.addr);
+    if (r.req.completion_inc != 0) {
+        r.completion_noc = edm_noc_addr(r.req.completion.x, r.req.completion.y, r.req.completion.addr);
+        r.flush = flush_for(r.req);
     }
+    r.offset = 0;
+    r.multi_packet = r.req.size > s.max_payload;
+    r.open = true;
     s.loaded++;
-    s.bytes_packetized = 0;
-    s.packetizing = true;
     return true;
 }
 
@@ -437,48 +447,48 @@ struct SlotState {
 };
 SlotState slot_state[abi::WINDOW];
 
-// The header of the packet at offset `off` of s's request in `slot`.
+// The header of r's packet at r.offset in `slot`.
 constexpr uint32_t KIND_ATOMIC = 0x40000000u;  // READONLY: a payload-free completion increment
 
-FORCE_INLINE void form_header(SlotState& slot, const ChannelState& s, uint32_t off, uint32_t payload, bool last) {
+FORCE_INLINE void form_header(SlotState& slot, const RequestState& r, uint32_t payload, bool last) {
     StepScope scope(S_HEADER);
     auto* hdr = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(slot.staging);
     if constexpr (MODE == MODE_READONLY) {
-        if (!(last && s.req.completion_inc != 0)) {
+        if (!(last && r.req.completion_inc != 0)) {
             slot.bytes = 0;  // not sent
             return;
         }
     }
-    if (slot.route_id != s.route_id) {
+    if (slot.route_id != r.route_id) {
         auto* run = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot.staging + ROUTE_RUN_BEGIN);
-        if (route_words_id == s.route_id) {
+        if (route_words_id == r.route_id) {
             copy_route_words_to(run, std::make_index_sequence<ROUTE_RUN_WORDS>{});
             route_copies++;
         } else {
-            set_route(hdr, s.req);
+            set_route(hdr, r.req);
             route_computes++;
-            if (s.req.size > s.max_payload) {  // other slots will want this route: keep its words
+            if (r.multi_packet) {  // other slots will want this route: keep its words
                 read_route_words_from(run, std::make_index_sequence<ROUTE_RUN_WORDS>{});
-                route_words_id = s.route_id;
+                route_words_id = r.route_id;
             }
         }
-        slot.route_id = s.route_id;
+        slot.route_id = r.route_id;
     }
     if constexpr (MODE == MODE_READONLY) {
-        if (slot.kind != KIND_ATOMIC || slot.fused_req != s.req_seq) {
+        if (slot.kind != KIND_ATOMIC || slot.fused_req != r.seq) {
             hdr->to_noc_unicast_atomic_inc(tt::tt_fabric::NocUnicastAtomicIncCommandHeader{
-                get_noc_addr(s.req.completion.x, s.req.completion.y, s.req.completion.addr),
-                s.req.completion_inc,
+                get_noc_addr(r.req.completion.x, r.req.completion.y, r.req.completion.addr),
+                r.req.completion_inc,
                 /*flush=*/false});
             slot.kind = KIND_ATOMIC;
-            slot.fused_req = s.req_seq;
+            slot.fused_req = r.seq;
         }
         slot.bytes = HEADER_BYTES;
         return;
     }
-    const bool fused = last && s.req.completion_inc != 0;
+    const bool fused = last && r.req.completion_inc != 0;
     // Both command layouts start with the write's NoC address.
-    hdr->command_fields.unicast_write.noc_address = s.dst_noc_base + off;
+    hdr->command_fields.unicast_write.noc_address = r.dst_noc_base + r.offset;
     const uint32_t kind = payload | (fused ? 0x80000000u : 0u);
     if (slot.kind != kind) {
         hdr->noc_send_type = fused ? tt::tt_fabric::NOC_FUSED_UNICAST_ATOMIC_INC : tt::tt_fabric::NOC_UNICAST_WRITE;
@@ -486,117 +496,111 @@ FORCE_INLINE void form_header(SlotState& slot, const ChannelState& s, uint32_t o
         slot.kind = kind;
         slot.bytes = align(HEADER_BYTES + payload, abi::NOC_ALIGNMENT);
     }
-    if (fused && slot.fused_req != s.req_seq) {
-        hdr->command_fields.unicast_seminc_fused.semaphore_noc_address = s.completion_noc;
-        hdr->command_fields.unicast_seminc_fused.val = s.req.completion_inc;
-        hdr->command_fields.unicast_seminc_fused.flush = s.flush;
-        slot.fused_req = s.req_seq;
+    if (fused && slot.fused_req != r.seq) {
+        hdr->command_fields.unicast_seminc_fused.semaphore_noc_address = r.completion_noc;
+        hdr->command_fields.unicast_seminc_fused.val = r.req.completion_inc;
+        hdr->command_fields.unicast_seminc_fused.flush = r.flush;
+        slot.fused_req = r.seq;
     }
 }
 
 // ---- The loop -------------------------------------------------------------------------------------------------------
 
+// NUM_GROUPS groups of GROUP_SLOTS staging slots, used as a ring and tracked by counts that only grow:
+// retired <= sent <= filled <= retired + NUM_GROUPS. Count n is group n % NUM_GROUPS; each group has its own read and
+// write transaction ID.
 constexpr uint32_t GROUP_SLOTS = TEST_SERVICE_GROUP;
 static_assert(abi::WINDOW % GROUP_SLOTS == 0, "the staging slots split into whole groups");
 constexpr uint32_t NUM_GROUPS = abi::WINDOW / GROUP_SLOTS;
+static_assert((NUM_GROUPS & (NUM_GROUPS - 1)) == 0, "the ring index is a mask");
 static_assert(2 * NUM_GROUPS + 1 <= 15, "a read and a write transaction ID per group");
-constexpr uint8_t GROUP_FREE = 0;
-constexpr uint8_t GROUP_READING = 1;
-constexpr uint8_t GROUP_WRITING = 2;
 struct Group {
-    uint8_t state;
     uint8_t channel;
-    uint8_t count;
+    uint8_t packets;
     uint8_t requests_done;  // requests whose last packet is in this group
 };
 Group groups[NUM_GROUPS];
-uint32_t fill_group = 0;
-uint32_t send_group = 0;
-uint32_t retire_group = 0;
-uint32_t newest_read_group = NUM_GROUPS;   // the group whose reads were issued last (NUM_GROUPS: none)
-uint32_t newest_write_group = NUM_GROUPS;  // the group whose writes were issued last
-uint32_t newest_write_cmd_buf = 0;
-FORCE_INLINE uint32_t read_trid_of_group(uint32_t g) { return 1 + g; }
-FORCE_INLINE uint32_t write_trid_of_group(uint32_t g) { return 1 + NUM_GROUPS + g; }
-FORCE_INLINE uint32_t next_group(uint32_t g) { return g + 1 == NUM_GROUPS ? 0 : g + 1; }
+uint32_t filled = 0;          // groups whose packets were formed and reads issued
+uint32_t sent = 0;            // groups written to the router
+uint32_t retired = 0;         // groups whose writes were acknowledged
+uint32_t newest_written = 0;  // 1 + the newest group with writes (READONLY groups can have none); 0: none
+FORCE_INLINE uint32_t group_of(uint32_t n) { return n & (NUM_GROUPS - 1); }
+FORCE_INLINE uint32_t read_trid(uint32_t n) { return 1 + group_of(n); }
+FORCE_INLINE uint32_t write_trid(uint32_t n) { return 1 + NUM_GROUPS + group_of(n); }
+FORCE_INLINE SlotState* slots_of(uint32_t n) { return &slot_state[group_of(n) * GROUP_SLOTS]; }
 
-// Fills group g from the next channel with work. False when no channel has any.
-bool fill_group_from_next_channel(uint32_t g) {
+FORCE_INLINE uint32_t next_channel() {
+    if (num_active == 1) {
+        return active[0];
+    }
+    const uint32_t c = active[next_active];
+    next_active = next_active + 1 == num_active ? 0 : next_active + 1;
+    return c;
+}
+
+// Fills group `filled` from the next channel with work: per packet its header and the read of its payload. False when
+// no channel has any.
+bool fill_group() {
     StepScope scope(S_FILL);
     for (uint32_t tried = 0; tried < num_active; tried++) {
-        uint32_t c;
-        if (num_active == 1) {
-            c = active[0];
-        } else {
-            c = active[next_active];
-            next_active = next_active + 1 == num_active ? 0 : next_active + 1;
-        }
+        const uint32_t c = next_channel();
         ChannelState& s = state(c);
-        if (!s.packetizing && !load_next_request(c, s)) {
+        if (!s.cur.open && !load_next_request(c, s)) {
             continue;
         }
         if constexpr (READS) {
-            noc_async_read_set_trid(read_trid_of_group(g));
+            noc_async_read_set_trid(read_trid(filled));
         }
-        SlotState* slot = &slot_state[g * GROUP_SLOTS];
-        SlotState* const end = slot + GROUP_SLOTS;
-        uint32_t done = 0;
-        while (slot != end) {
-            if (!s.packetizing && !load_next_request(c, s)) {
-                break;
+        SlotState* const slots = slots_of(filled);
+        uint32_t packets = 0;
+        uint32_t requests_done = 0;
+        do {
+            RequestState& r = s.cur;
+            const uint32_t remaining = r.req.size - r.offset;
+            const uint32_t payload = remaining < s.max_payload ? remaining : s.max_payload;
+            const bool last = payload == remaining;
+            form_header(slots[packets], r, payload, last);
+            if constexpr (READS) {
+                StepScope read_scope(S_READ);
+                noc_async_read_one_packet(r.src_noc_base + r.offset, slots[packets].staging + HEADER_BYTES, payload);
             }
-            const uint32_t size = s.req.size;
-            uint32_t off = s.bytes_packetized;
-            bool last = false;
-            while (slot != end) {
-                const uint32_t remaining = size - off;
-                const uint32_t payload = remaining < s.max_payload ? remaining : s.max_payload;
-                last = payload == remaining;
-                form_header(*slot, s, off, payload, last);
-                if constexpr (READS) {
-                    StepScope read_scope(S_READ);
-                    noc_async_read_one_packet(s.src_noc_base + off, slot->staging + HEADER_BYTES, payload);
-                }
-                off += payload;
-                slot++;
-                if (last) {
-                    break;
-                }
+            r.offset += payload;
+            packets++;
+            if (last) {
+                r.open = false;
+                requests_done++;
             }
-            s.bytes_packetized = off;
-            s.packetizing = !last;
-            done += last ? 1 : 0;
-        }
-        Group& grp = groups[g];
-        grp.channel = static_cast<uint8_t>(c);
-        grp.count = static_cast<uint8_t>(slot - &slot_state[g * GROUP_SLOTS]);
-        grp.requests_done = static_cast<uint8_t>(done);
-        grp.state = GROUP_READING;
-        newest_read_group = g;
-        count_packets(grp.count);
+        } while (packets < GROUP_SLOTS && (s.cur.open || load_next_request(c, s)));
+        groups[group_of(filled)] =
+            Group{static_cast<uint8_t>(c), static_cast<uint8_t>(packets), static_cast<uint8_t>(requests_done)};
+        filled++;
+        count_packets(packets);
         return true;
     }
     return false;
 }
 
-FORCE_INLINE bool group_reads_landed(uint32_t g) {
+// Group n's reads landed (its newest read is the newest on the read command buffer when n is the last filled).
+FORCE_INLINE bool reads_landed(uint32_t n) {
     if constexpr (!READS) {
         return true;
     }
-    if (newest_read_group == g && !noc_took_request(read_cmd_buf)) {
+    if (n + 1 == filled && !noc_took_request(read_cmd_buf)) {
         return false;
     }
-    return ncrisc_noc_read_with_transaction_id_flushed(noc_index, read_trid_of_group(g));
+    return ncrisc_noc_read_with_transaction_id_flushed(noc_index, read_trid(n));
 }
 
-void send_group_packets(uint32_t g) {
+// Writes group n's packets to its channel's router.
+void send_group(uint32_t n) {
     StepScope scope(S_SEND);
-    Group& grp = groups[g];
+    const Group& grp = groups[group_of(n)];
     ChannelState& s = state(grp.channel);
     use_stateful_cmd_bufs(grp.channel);
-    uint32_t writes = 0;
-    for (uint32_t i = 0; i < grp.count; i++) {
-        const SlotState& slot = slot_state[g * GROUP_SLOTS + i];
+    const SlotState* const slots = slots_of(n);
+    bool any = false;
+    for (uint32_t i = 0; i < grp.packets; i++) {
+        const SlotState& slot = slots[i];
         if constexpr (MODE == MODE_READONLY) {
             if (slot.bytes == 0) {
                 continue;  // read only: not sent
@@ -609,45 +613,40 @@ void send_group_packets(uint32_t g) {
         }
         StepScope write_scope(S_WRITE);
         s.conn.send_current_slot_stateful_non_blocking_from_address_with_trid(
-            slot.staging, slot.bytes, write_trid_of_group(g), noc_index);
-        writes++;
+            slot.staging, slot.bytes, write_trid(n), noc_index);
+        any = true;
     }
-    grp.state = GROUP_WRITING;
-    if (writes != 0) {
-        newest_write_group = g;
-        newest_write_cmd_buf = s.conn.get_stateful_send_data_noc_cmd_buf();
+    if (any) {
+        newest_written = n + 1;
     }
 }
 
-FORCE_INLINE bool group_writes_done(uint32_t g) {
-    if (newest_write_group == g && !noc_took_request(newest_write_cmd_buf)) {
+// Group n's writes were acknowledged.
+FORCE_INLINE bool writes_done(uint32_t n) {
+    if (n + 1 == newest_written &&
+        !noc_took_request(state(groups[group_of(n)].channel).conn.get_stateful_send_data_noc_cmd_buf())) {
         return false;
     }
-    return ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, write_trid_of_group(g));
+    return ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, write_trid(n));
 }
 
-void batched_pass() {
+void window_pass() {
     {
-        // Retire written groups, oldest first: their staging slots are free and their requests done.
         StepScope retire_scope(S_RETIRE);
-        while (groups[retire_group].state == GROUP_WRITING && group_writes_done(retire_group)) {
-            Group& grp = groups[retire_group];
+        while (retired != sent && writes_done(retired)) {
+            const Group& grp = groups[group_of(retired)];
             ChannelState& s = state(grp.channel);
             s.consumed += grp.requests_done;
             channels[grp.channel].consumed = s.consumed;
             last_retire = get_timestamp_32b();
-            grp.state = GROUP_FREE;
-            retire_group = next_group(retire_group);
+            retired++;
         }
     }
-    // Send the oldest group whose reads landed.
-    if (groups[send_group].state == GROUP_READING && group_reads_landed(send_group)) {
-        send_group_packets(send_group);
-        send_group = next_group(send_group);
+    if (sent != filled && reads_landed(sent)) {
+        send_group(sent);
+        sent++;
     }
-    // Fill free groups ahead.
-    while (groups[fill_group].state == GROUP_FREE && fill_group_from_next_channel(fill_group)) {
-        fill_group = next_group(fill_group);
+    while (filled - retired < NUM_GROUPS && fill_group()) {
     }
 }
 
@@ -660,24 +659,24 @@ void replay_packets_of(uint32_t c) {
         if (!load_next_request(c, s)) {
             break;
         }
-        ASSERT(s.req.size <= s.max_payload);
+        ASSERT(!s.cur.multi_packet);
         if (!take_router_slot(s)) {
             // Not sent: give the request back.
             s.loaded--;
-            s.packetizing = false;
+            s.cur.open = false;
             break;
         }
         use_stateful_cmd_bufs(c);
         if (s.replay_headers_written < s.conn.num_buffers_per_channel) {
             if (s.replay_headers_written == 0) {
-                form_header(slot_state[0], s, 0, s.req.size, /*last=*/true);
+                form_header(slot_state[0], s.cur, s.cur.req.size, /*last=*/true);
             }
             s.conn.send_current_slot_stateful_non_blocking_from_address(slot_state[0].staging, HEADER_BYTES, noc_index);
             s.replay_headers_written++;
         } else {
             tt::tt_fabric::fabric_detail::update_credits_and_slots</*STATEFUL_NOC=*/true>(&s.conn);
         }
-        s.packetizing = false;
+        s.cur.open = false;
         s.consumed++;
         any = true;
         count_packets(1);
@@ -754,9 +753,6 @@ void kernel_main() {
     for (uint32_t c = 0; c < abi::MAX_CHANNELS; c++) {
         initialized[c] = false;
     }
-    for (uint32_t g = 0; g < NUM_GROUPS; g++) {
-        groups[g].state = GROUP_FREE;
-    }
     for (uint32_t i = 0; i < abi::WINDOW; i++) {
         // The staging layout does not change while the service runs: read it once.
         slot_state[i] = SlotState{header->staging_addr + i * header->staging_stride + HEADER_PAD, 0, 0xFFFFFFFFu, 0, 0};
@@ -790,7 +786,7 @@ void kernel_main() {
             replay_pass();
         } else {
             StepScope pass_scope(S_PASS);
-            batched_pass();
+            window_pass();
         }
         if (header->terminate != 0) {
             break;
