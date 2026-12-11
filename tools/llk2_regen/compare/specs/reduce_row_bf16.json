@@ -1,0 +1,16 @@
+{
+ "name": "reduce_row_sum_bf16",
+ "pattern": "reduce_row",
+ "seed": 42,
+ "inputs": [
+  {"shape": [1, 1, 256, 512], "dtype": "bfloat16", "dist": "activation"},
+  {"shape": [1, 1, 32, 32], "dtype": "bfloat16", "dist": "constant", "params": {"value": 1.0}, "role": "tile"}
+ ],
+ "output": {"dtype": "bfloat16"},
+ "common": {"kernel": "tools/llk2_regen/compare/kernels/compute/reduce_row.cpp", "math_fidelity": "HiFi4",
+            "fp32_dest_acc_en": true},
+ "a": {},
+ "b": {},
+ "golden": "x0.sum(-1, keepdim=True).expand(*x0.shape[:-1], 32)",
+ "tolerance_class": "op"
+}

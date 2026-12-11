@@ -1,0 +1,16 @@
+{
+ "name": "matmul_bf16",
+ "pattern": "matmul",
+ "seed": 42,
+ "inputs": [
+  {"shape": [1, 1, 512, 1024], "dtype": "bfloat16", "dist": "activation"},
+  {"shape": [1, 1, 1024, 512], "dtype": "bfloat16", "dist": "weight", "params": {"std": 0.03125}}
+ ],
+ "output": {"dtype": "bfloat16"},
+ "common": {"kernel": "tools/llk2_regen/compare/kernels/compute/matmul.cpp", "math_fidelity": "HiFi4",
+            "fp32_dest_acc_en": true},
+ "a": {},
+ "b": {},
+ "golden": "x0 @ x1",
+ "tolerance_class": "op"
+}
