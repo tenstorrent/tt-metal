@@ -17,7 +17,8 @@
 // DST full-sync, fp32: 8 tiles. Slots 0..3 the unit's 4 column tiles; slot 4 the w face (see the reader) in
 // phase B; slots 4..7 the lo parts in the split.
 //
-// Compile-time args: LOFI_LO (the lo matmuls at one fidelity phase), SKIP (timing probes, see kernel_main).
+// Compile-time args: LOFI_LO (the lo matmuls at one fidelity phase), SKIP (timing probes, see kernel_main),
+// FAST_SILU (vdn_silu4 instead of silu_tile).
 // Runtime args: number of units, first unit, RT.
 
 #include <cstdint>
@@ -34,6 +35,7 @@
 
 #ifdef TRISC_MATH
 #include "ckernel_sfpu_rsqrt.h"
+#include "ckernel_sfpu_sigmoid.h"
 #include "experimental/llk_sfpu/ckernel_sfpu_row_common.h"
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 #include "sfpi.h"
@@ -110,6 +112,26 @@ __attribute__((noinline)) void vdn_row_norm() {
     sfpi::dst_reg += 2;
     norm_rows<RMS, 0>(3);
     norm_rows<RMS, 1>(3);
+}
+
+// silu of DST tiles 0..3 in place: the stock fp32 path (x / (1 + exp(-x)), Juffa exp, two Newton steps) without
+// its non-finite guards. The argument of the exp is clamped to 80, so the exp cannot overflow and 1 + exp(-x) is a
+// finite normal >= 1 (silu(x) below x = -80 is under 1e-33 either way). Needs sigmoid_init<false>'s constants
+// (Prgm0 = 2, Prgm1 = 1/ln2).
+__attribute__((noinline)) void vdn_silu4() {
+    const sfpi::vFloat neg_ln2_hi = EXP_FP32_NEG_LN2_HI;
+    const sfpi::vFloat p0 = EXP_FP32_P0;
+    // Tiles 0..3 are vectors 0..127 in order.
+#pragma GCC unroll 2
+    for (int v = 0; v < 4 * TILE_VECS; ++v) {
+        const sfpi::vFloat x = sfpi::dst_reg[0];
+        sfpi::vFloat a = -x;
+        v_if(a > 80.0f) { a = 80.0f; }
+        v_endif;
+        const sfpi::vFloat e = _sfpu_exp_fp32_accurate_<true>(a, sfpi::vConstFloatPrgm1, neg_ln2_hi, p0, EXP_FP32_P1);
+        sfpi::dst_reg[0] = x * sfpu_reciprocal_iter<2, true>(1.0f + e);
+        sfpi::dst_reg++;
+    }
 }
 
 // DST tiles 0..3 -> hi in place, lo in tiles 4..7.
@@ -192,6 +214,7 @@ void kernel_main() {
     constexpr bool LOFI_LO = get_compile_time_arg_val(0) != 0;
     // Timing probes only (wrong results): skip the SiLU (1), both norms (2), the matmuls (4), the split's SFPU (8).
     constexpr uint32_t SKIP = get_compile_time_arg_val(1);
+    constexpr bool FAST_SILU = get_compile_time_arg_val(2) != 0;
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_qn, cb_hi, cb_out);
     cb_wait_front(cb_w, 1);
@@ -210,7 +233,11 @@ void kernel_main() {
         for (uint32_t c = 0; c < HEAD_TILES; ++c) {
             copy_to(cb_q, c, c);
         }
-        if constexpr (!(SKIP & 1)) {
+        if constexpr (FAST_SILU && !(SKIP & 1)) {
+            MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+            MATH((ckernel::sfpu::sigmoid_init<false>()));
+            MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_silu4, 0, VectorMode::RC_custom)));
+        } else if constexpr (!(SKIP & 1)) {
             silu_tile_init();
             for (uint32_t c = 0; c < HEAD_TILES; ++c) {
                 silu_tile(c);

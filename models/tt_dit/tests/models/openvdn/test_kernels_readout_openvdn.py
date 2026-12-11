@@ -105,9 +105,9 @@ def test_readout_fused_kernel(mesh_device):
     out_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh_device)
     base_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh_device)
 
-    def fused(lofi_lo: bool):
+    def fused(lofi_lo: bool, fast_silu: bool = False):
         return lambda: kernels.readout_fused(
-            q_tt, state_tt, w_tt, out_tt, row0=row0, frame_stride=slot, lofi_lo=lofi_lo
+            q_tt, state_tt, w_tt, out_tt, row0=row0, frame_stride=slot, lofi_lo=lofi_lo, fast_silu=fast_silu
         )
 
     def base():  # what forward_aligned ran before: three launches and the TTNN glue around the state
@@ -123,18 +123,16 @@ def test_readout_fused_kernel(mesh_device):
     logger.info(f"readout base path (features + transpose/split + readout): {base_ms * 1e3:.1f} us traced per launch")
     _check("readout_base_path", base_out, expected, pcc=FP32_PCC, rmse=FP32_RMSE)
 
-    for lofi_lo in (False, True):
-        fused(lofi_lo)()
+    for lofi_lo, fast_silu in ((False, False), (True, False), (True, True)):
+        tag = f"lofi_lo={lofi_lo},fast_silu={fast_silu}"
+        fused(lofi_lo, fast_silu)()
         ttnn.synchronize_device(mesh_device)
         out = ttnn.to_torch(out_tt).double().reshape(total, -1)
-        fused_ms = _traced_ms(mesh_device, fused(lofi_lo))
-        logger.info(
-            f"readout fused (lofi_lo={lofi_lo}) F{f} H{h} slot {slot}: {fused_ms * 1e3:.1f} us traced per launch, "
-            f"grid {grid.x}x{grid.y}"
-        )
-        _log_compare(f"readout_fused (lofi_lo={lofi_lo}) vs base path", out, base_out)
+        fused_ms = _traced_ms(mesh_device, fused(lofi_lo, fast_silu))
+        logger.info(f"readout fused ({tag}) F{f} H{h} slot {slot}: {fused_ms * 1e3:.1f} us traced per launch, grid {grid.x}x{grid.y}")
+        _log_compare(f"readout_fused ({tag}) vs base path", out, base_out)
         assert bool((out[:row0] == 0).all()) and bool((out[row0 + f * slot :] == 0).all()), "rows outside the frames"
-        _check(f"readout_fused_kernel[lofi_lo={lofi_lo}]", out, expected, pcc=FP32_PCC, rmse=FP32_RMSE)
+        _check(f"readout_fused_kernel[{tag}]", out, expected, pcc=FP32_PCC, rmse=FP32_RMSE)
 
     # Timing probes (results not checked): the time each part adds, by leaving it out.
     for skip, what in ((1, "SiLU"), (2, "norms"), (4, "matmuls"), (8, "split SFPU"), (15, "all math")):
