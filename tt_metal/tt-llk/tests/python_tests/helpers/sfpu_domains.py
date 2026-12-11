@@ -445,6 +445,65 @@ def swept_unary_ops() -> frozenset[MathOperation]:
     return sfpu_unary_ops() - _UNARY_OPS_NOT_SWEPT
 
 
+# Quasar's main unary SFPU family (MAIN_MATHOPS in quasar/test_eltwise_unary_sfpu_quasar.py, which
+# asserts it equals this set). The Wormhole/Blackhole perf sweep reads it from here, so it does not
+# import a module under quasar/, and editing that family is a change the perf gate sees.
+QUASAR_MAIN_UNARY_OPS = frozenset(
+    {
+        MathOperation.Abs,
+        MathOperation.Square,
+        MathOperation.Rsqrt,
+        MathOperation.Exp,
+        MathOperation.Gelu,
+        MathOperation.Lrelu,
+        MathOperation.ReluMin,
+        MathOperation.ReluMax,
+        MathOperation.Reciprocal,
+        MathOperation.Sqrt,
+        MathOperation.Log,
+        MathOperation.LogWithBase,
+        MathOperation.Erfinv,
+        MathOperation.Tanh,
+        MathOperation.Sigmoid,
+        MathOperation.Silu,
+        MathOperation.Hardmish,
+        MathOperation.Mish,
+        MathOperation.Tanhshrink,
+        MathOperation.Clamp,
+        MathOperation.Neg,
+        MathOperation.Softplus,
+        MathOperation.Softsign,
+        MathOperation.I0,
+        MathOperation.Erf,
+        MathOperation.Erfc,
+        MathOperation.Digamma,
+        MathOperation.UnaryMax,
+        MathOperation.UnaryMin,
+        MathOperation.Sin,
+        MathOperation.Cos,
+        MathOperation.Tan,
+        MathOperation.Acosh,
+        MathOperation.Asinh,
+        MathOperation.Atanh,
+        MathOperation.Atan,
+        MathOperation.Asin,
+        MathOperation.Acos,
+        MathOperation.Floor,
+        MathOperation.Ceil,
+        MathOperation.Trunc,
+        MathOperation.Frac,
+        MathOperation.Round,
+        MathOperation.EqualZero,
+        MathOperation.NotEqualZero,
+        MathOperation.LessThanZero,
+        MathOperation.GreaterThanZero,
+        MathOperation.LessThanEqualZero,
+        MathOperation.GreaterThanEqualZero,
+        MathOperation.Signbit,
+    }
+)
+
+
 # ── Singularities, and the guard bands a random draw keeps off them ───────────
 
 
