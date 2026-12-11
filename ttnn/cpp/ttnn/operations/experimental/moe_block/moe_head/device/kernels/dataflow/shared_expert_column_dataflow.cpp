@@ -597,6 +597,8 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
     const uint32_t w_rounds = live_chunks * w_blocks_per_chunk;  // (W rounds a call)
     // (send, its offset in my W-own, pushed, credited)
     uint32_t send_round = 0, send_offset = 0, pushed_rounds = 0, credited_rounds = w_slots;
+    // (the NIU's write-ack count once my last W chain is acknowledged: the next chain waits for it - BH-85)
+    uint32_t w_chain_acks = NOC_STATUS_READ_REG(noc_index, NIU_MST_WR_ACK_RECEIVED);
     uint32_t slot_reuses[w_slots] = {};  // (a slot's sends past its first: the W-free count it waits for)
     while (send_round < w_rounds && w_block_of_round(send_round) % engine_rows != args.row) {
         ++send_round;  // (skip rounds I do not hold)
@@ -835,12 +837,18 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
             }
             const uint32_t slot_address = args.w_in_address + w_slot_of(send_round) * w_slot_tiles * w_tile_bytes,
                            w_valid_word = args.w_valid_words + (send_round & 3) * 16;
+            // (BH-85: a multicast chain only after this sender's previous one is acknowledged - rotating senders'
+            // chains down one column must not overlap in flight)
+            while (static_cast<int32_t>(NOC_STATUS_READ_REG(noc_index, NIU_MST_WR_ACK_RECEIVED) - w_chain_acks) < 0) {
+            }
             noc_async_writes_flushed();  // (the last send's valid word - flushed lazily - out before this send's)
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(w_valid_word) = send_round + 1;
             // (hand-rolled, not kernel_lib's McastArgs pipe: its send() / receive() block, credit a round at a time and
             // pick the sender by round % NUM_SENDERS; this NCRISC polls in one loop (W prefetch, RS arrivals, y
             // writes), credits w_slots slots ahead, sends block w from row w % engine_rows, rotates the valid word. The
             // valid word's multicast is not flushed here: before the next send writes its valid word)
+            // One linked chain: the block's multicast holds its path, the valid word's multicast closes it - no flush
+            // between them, and the block's 8 KB packets do not each set up the tree again (K3 10k: -7.5% moe_head)
             noc_async_write_multicast_loopback_src(
                 args.w_own_address + send_offset * w_tile_bytes,
                 get_noc_multicast_addr(
@@ -850,8 +858,8 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                     args.column_top_noc_y,
                     slot_address),
                 w_tiles * w_tile_bytes,
-                engine_rows);
-            noc_async_writes_flushed();  // (the block out before its valid word)
+                engine_rows,
+                /*linked=*/true);
             noc_semaphore_set_multicast_loopback_src(
                 w_valid_word,
                 get_noc_multicast_addr(
@@ -861,6 +869,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                     args.column_top_noc_y,
                     get_semaphore(w_valid_semaphore_id + w_slot_of(send_round))),
                 engine_rows);
+            w_chain_acks = noc_nonposted_writes_acked[noc_index];  // (this chain's acks: the next chain waits for them)
             if (send_round >= w_slots) {
                 ++slot_reuses[w_slot_of(send_round)];
             }
