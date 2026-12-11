@@ -1154,6 +1154,16 @@ def test_a_load_over_four_ranks_has_one_reader_check_each_chunk_they_all_read_in
         ), (rank, str(err))
 
 
+def test_rank_0_alone_warns_of_another_group_size(tmp_path, monkeypatch):
+    """Four ranks load a checkpoint one rank saved: the warning that the group sizes differ is given once, by rank 0,
+    not by every rank."""
+    body = _four_rank_load(tmp_path, monkeypatch)[-1]
+    calls = []
+    monkeypatch.setattr(_load, "warn_other_group_size", lambda state, saved, size, **kw: calls.append((saved, size)))
+    _, errors = _run_ranks(4, body)
+    assert errors == {} and calls == [(1, 4)], (errors, calls)
+
+
 def test_a_failure_while_placing_the_first_tensor_on_a_shared_mesh_says_to_restart(tmp_path, monkeypatch):
     """Ranks sharing a mesh that each fail while placing their first tensor have placed nothing, but a rank cannot see
     where the others stopped, and one that failed after its device allocated part of the tensor may hold buffers the
