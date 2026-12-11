@@ -37,7 +37,7 @@ def main():
     ap.add_argument("--ctx", type=int, default=0)
     ap.add_argument("--layers", type=int, default=40)
     ap.add_argument("--prof", action="store_true")
-    ap.add_argument("--cmp-opt", default="", help="k=v: after timing, rerun with this Opts change; last-token logits "
+    ap.add_argument("--cmp-opt", default="", help="k=v (qsa.k=v: a QsaPrefill attribute): after timing, rerun with this Opts change; last-token logits "
                     "must be bitwise equal (prints PASS / FAIL)")  # fmt: skip
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--opcount", action="store_true", help="after timing, one run counting the ttnn calls by name "
@@ -48,6 +48,12 @@ def main():
                     "function (is the short prefill host-bound? time blocked in reads / syncs vs dispatch)")  # fmt: skip
     ap.add_argument("--buckets", action="store_true", help="served prefill buckets (gen_core.PREFILL_BUCKETS: Sp)")
     ap.add_argument("--out", default="")
+    ap.add_argument(
+        "--text-src",
+        default="",
+        help="prompt = this checkout's .md / models .py files tokenized (real text, "
+        "as tools/long_request.py) instead of the repeated golden prompt",
+    )
     ap.add_argument("--qsa", default="device", choices=["torch", "device"])
     ap.add_argument("--no-xrm", action="store_true", help="experts kernel x rows from a gathered copy")
     ap.add_argument("--gr-tail", action="store_true", help="(default now)")
@@ -62,6 +68,26 @@ def main():
     base = json.load(open(os.path.join(GOLD, "index.json")))["token_ids"]
     n = a.ctx + a.len
     ids = torch.tensor((base * (n // len(base) + 1))[:n])
+    if a.text_src:
+        import glob
+
+        from tokenizers import Tokenizer
+
+        tok = Tokenizer.from_file(sorted(glob.glob("/home/ubuntu/bringup/hf/hub/models--Qwen--Qwen4-35B-A3B/snapshots/*/"
+                                                   "tokenizer-compat/tokenizer.json"))[-1])  # fmt: skip
+        tt_ids = []
+        for f in sorted(glob.glob(f"{a.text_src}/**/*.md", recursive=True)) + sorted(
+            glob.glob(f"{a.text_src}/models/**/*.py", recursive=True)
+        ):
+            t = open(f, errors="ignore").read()
+            if t.strip():
+                tt_ids += tok.encode(
+                    f"\n\n===== file {os.path.relpath(f, a.text_src)} =====\n{t}", add_special_tokens=False
+                ).ids
+            if len(tt_ids) >= n:
+                break
+        assert len(tt_ids) >= n, (len(tt_ids), n)
+        ids = torch.tensor(tt_ids[:n])
     mesh = open_mesh()
     res = dict(len=a.len, chunk=a.chunk, ctx=a.ctx, layers=a.layers)
     try:
@@ -140,13 +166,14 @@ def main():
             print("PASS" if same else "FAIL", flush=True)
         if a.cmp_opt:
             k, v = a.cmp_opt.split("=")
-            old = getattr(pf.o, k)
-            setattr(pf.o, k, bool(int(v)) if isinstance(old, bool) else type(old)(v))
+            obj, kk = (qsa, k[4:]) if k.startswith("qsa.") else (pf.o, k)  # qsa.<attr>: a QsaPrefill switch
+            old = getattr(obj, kk)
+            setattr(obj, kk, PF.opt_value(old, v))
             carry2 = None
             if a.ctx:
                 carry2, _ = pf.run(ids[: a.ctx], chunk=a.chunk, logits=False)
             carry2, lg2 = pf.run(ids[a.ctx :], carry=carry2, chunk=a.chunk)
-            setattr(pf.o, k, old)
+            setattr(obj, kk, old)
             same = torch.equal(lg.float(), lg2.float())
             res["cmp_opt"] = dict(opt=a.cmp_opt, equal=same)
             print(f"cmp-opt {a.cmp_opt} vs {k}={old}: last-token logits bitwise equal {same} "
@@ -216,6 +243,8 @@ def main():
             pf.prof = True
             pf.prof_t = {}
             pf._t_last = time.perf_counter()
+            if qsa is not None:  # QSA sections (synchronized; inside the "qsa" stage)
+                qsa.prof = {}
             t0 = time.time()
             carry, _ = pf.run(ids[a.ctx :] if not a.ctx else ids[a.ctx :], chunk=a.chunk)
             pt = time.time() - t0
@@ -223,6 +252,12 @@ def main():
             res["prof_total"] = pt
             print(f"profiled run {pt:.3f} s: " + ", ".join(f"{k} {v:.3f}" for k, v in sorted(pf.prof_t.items(),
                                                                                            key=lambda kv: -kv[1])))  # fmt: skip
+            if qsa is not None and qsa.prof:
+                res["qsa_prof"] = qsa.prof
+                print(
+                    "qsa sections: "
+                    + ", ".join(f"{k} {v:.3f}" for k, v in sorted(qsa.prof.items(), key=lambda kv: -kv[1]))
+                )
     finally:
         close_mesh(mesh)
     if a.out:

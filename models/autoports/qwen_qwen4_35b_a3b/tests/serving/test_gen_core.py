@@ -26,11 +26,12 @@ def test_state_entries_fit_block_region():
         assert ((s[:, 2] >= lo) & (s[:, 2] < hi)).all() and ((r[:, 2] >= lo) & (r[:, 2] < hi)).all()
         assert (r[:, 3] + GC.REC_UNIT <= GC.KV_PAGE).all() and (r[:, 1] + GC.REC_UNIT <= GC.REC_PAGE).all()
         # byte ranges in the region do not overlap: S pages then records
-        byte = torch.cat([s[:, 2] * 4096, r[:, 2] * 4096 + r[:, 3]]) - lo * 4096
+        P = GC.KV_PAGE
+        byte = torch.cat([s[:, 2] * P, r[:, 2] * P + r[:, 3]]) - lo * P
         size = torch.cat([torch.full((128,), 4096), torch.full((72,), GC.REC_UNIT)])
         order = torch.argsort(byte)
         assert ((byte[order][1:] - byte[order][:-1]) >= size[order][:-1]).all()
-        assert int((byte + size).max()) <= GC.PAGES_PER_VB * 4096
+        assert int((byte + size).max()) <= GC.PAGES_PER_VB * P
         b, _ = GC.state_copy_entries(slot, block, to_block=False)
         assert torch.equal(b[:, [2, 3, 0, 1]], s)
         assert set(s[:, 0].tolist()) == set(range(slot * 128, slot * 128 + 128))

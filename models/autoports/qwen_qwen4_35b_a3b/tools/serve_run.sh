@@ -32,7 +32,8 @@ export HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1}
 # devjob SNAPSHOT=1 puts the frozen model folder first on PYTHONPATH: keep it first, so the server (and its EngineCore)
 # import the snapshot's model code, not the live tree (which other agents edit while the server runs)
 SNAP_PP=""; case "${PYTHONPATH:-}" in "$BRINGUP"/snapshots/*) SNAP_PP="${PYTHONPATH%%:*}:";; esac
-export TT_METAL_HOME PYTHONPATH="$SNAP_PP$TT_METAL_HOME:$TT_METAL_HOME/ttnn:$TT_METAL_HOME/tools"
+# SERVE_PP (tbperf A): extra entries put first (e.g. a plugin copy's src, the offload spec dir); unset: unchanged
+export TT_METAL_HOME PYTHONPATH="${SERVE_PP:+$SERVE_PP:}$SNAP_PP$TT_METAL_HOME:$TT_METAL_HOME/ttnn:$TT_METAL_HOME/tools"
 [ -n "$SNAP_PP" ] && echo "[serve_run] model code from snapshot ${SNAP_PP%:}"
 export MESH_DEVICE=${MESH_DEVICE:-P300x2}
 export TT_METAL_TRACE_ALLOC_TRACKING=1            # before ttnn is imported (ttnn-traps)
@@ -69,9 +70,10 @@ qwen4)
   export QWEN4_BACKEND=${QWEN4_BACKEND:-real}
   if [ "$QWEN4_BACKEND" = real ]; then
     # the fused decode programs (tt/mk/mesh.py open_mesh): 1x4 ring descriptor + 2D torus fabric, 200 KB kernel config
-    # window (worker_l1_size = 1536 KiB - 41888 - 200 KiB, QMK_KERNEL_CONFIG_KB default: no program-boundary gap), l1_small 24 KiB, 256 MiB trace region (42 programs)
+    # window (worker_l1_size = 1536 KiB - 41888 - 256 KiB: the served stacks (B <= 8) fit; 256 vs 200 KB served C1 +1..+2.4 %,
+    # bitwise equal, prefill fits to 480K (wsb 12-09); dev stacks B 16 / 32 keep QMK_KERNEL_CONFIG_KB 200), l1_small 24 KiB, 256 MiB trace region (42 programs)
     export TT_MESH_GRAPH_DESC_PATH=${TT_MESH_GRAPH_DESC_PATH:-$MODEL_DIR/tools/qb2_1x4_ring_mgd.textproto}
-    TTCFG=${TTCFG:-'{"tt":{"sample_on_device_mode":"all","trace_mode":"decode_only","trace_region_size":268435456,"fabric_config":"FABRIC_2D_TORUS_X","worker_l1_size":1326176,"l1_small_size":24576}}'}
+    TTCFG=${TTCFG:-'{"tt":{"sample_on_device_mode":"all","trace_mode":"decode_only","trace_region_size":268435456,"fabric_config":"FABRIC_2D_TORUS_X","worker_l1_size":1268832,"l1_small_size":24576}}'}
     # release max_model_len 172032: the served ceiling (QSA prefill select scratch L1; ctx168k_20261205T1325 served checks
     # B=8 / 16 ALL PASS, DRAM measured at 172032). The card's 393K is not servable until QSA_PF_LONG passes its gates
     MAXSEQS=${MAXSEQS_REAL:-$MAXSEQS}; MAXLEN=${MAXLEN_REAL:-${MAXLEN_SET:-172032}}
@@ -82,7 +84,16 @@ qwen4)
   # /v1/chat/completions request is a 400 ("default chat template is no longer allowed"). The jinja in tokenizer-compat/
   # renders text identical to encoding_qwen4.py; the custom tokenizer then encodes it to the same ids (except user text that
   # contains a literal "<think>", see doc/SERVING.md).
-  PARSERS=${PARSERS_OVERRIDE-"--chat-template $MODEL/tokenizer-compat/chat_template.jinja --reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser qwen3_coder"}
+  # EFFORT_MAP_OR=1 (provider serving): the checkpoint's encoder (encoding_qwen4.py, not the jinja) accepts efforts
+  # xhigh/high/low/off only and answers 400 to the other OpenAI/OpenRouter names; map max->xhigh, medium->high,
+  # minimal->low. "none" cannot be mapped here (vLLM then adds enable_thinking=true, a conflict with off): the provider
+  # gate (tbperf k1/or_gate.py) rewrites it to chat_template_kwargs {enable_thinking: false, reasoning_effort: off}.
+  EFFORT_MAP=
+  [ "${EFFORT_MAP_OR:-0}" = 1 ] && EFFORT_MAP=' --reasoning-effort-map {"max":"xhigh","medium":"high","minimal":"low"}'
+  # Tool parser qwen4_coder (tools/qwen4_tool_parser.py) = vLLM's qwen3_coder + local JSON-schema $ref normalization of
+  # tool parameters / response_format: escaped refs ("#/$defs/a~1b%20c") made strict tools a 400 (XGrammar "Cannot find
+  # field", no Guidance fallback for this tokenizer). Schemas without such refs are passed unchanged.
+  PARSERS=${PARSERS_OVERRIDE-"--chat-template $MODEL/tokenizer-compat/chat_template.jinja$EFFORT_MAP --reasoning-parser qwen3 --enable-auto-tool-choice --tool-parser-plugin $HERE/qwen4_tool_parser.py --tool-call-parser qwen4_coder"}
   TRUST=--trust-remote-code                       # tokenization_qwen4.py (tiktoken) needs it
   export QWEN4_STEP_LOG=${QWEN4_STEP_LOG:-$OUT/steps.jsonl}   # adapter: one line per prefill/decode step
   ;;

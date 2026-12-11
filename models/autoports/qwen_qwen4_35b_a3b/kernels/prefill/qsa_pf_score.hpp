@@ -59,4 +59,14 @@ inline uint32_t row_tiles(const ScoreArgs& a, uint32_t k) {
     }
     return (cg + 31) / 32;
 }
+
+// qsa_pf_score2_*: work units of (tile-row k, group tiles j0 .. j1 - 1), at most JU tiles each, numbered over this
+// chip's tile-rows in order; core me takes the units u = me (mod NC). K tiles move in batches of KB tiles (4 bf16
+// pages each; CB_KC holds 2 batches); the last batch of a unit is padded: its unread pages are not used).
+constexpr uint32_t JU = 64, KB = 4;
+#define QPF_FOR_UNITS(a, k, j0, j1)                                            \
+    for (uint32_t k = (a).chip, _u = 0; k < (a).ntr; k += (a).nchip)           \
+        for (uint32_t _nj = row_tiles(a, k), j0 = 0; j0 < _nj; j0 += JU, _u++) \
+            if (_u % (a).NC == (a).me)                                         \
+                for (uint32_t j1 = (j0 + JU < _nj ? j0 + JU : _nj), _once = 1; _once; _once = 0)
 }  // namespace qpf

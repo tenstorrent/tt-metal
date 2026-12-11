@@ -63,6 +63,40 @@ BLOCK_TOK = 128
 FP32, BF16 = ttnn.float32, ttnn.bfloat16
 COPY_SCR = 1024 + 8 * 4096  # per RISC (qsa_pf_copy.cpp)
 KVTILE_SCR = 1024 + 32 * 1024 + 16 * 2048  # per RISC (qsa_pf_kvtile.cpp)
+KVPACK_SCR = 1024 + 4 * (2304 + 4 * 1024)  # per RISC (qsa_pf_kvpack.cpp)
+
+
+# K1-0 (tbperf): QWEN4_KV_FQ = 1 bfp8_b | 2 int8 per-row (k / v) scale | 3 e4m3: the cache rows [.., S, 512] (k | v,
+# bf16 TILE) are rounded to that format's value grid and kept as bf16 (decode: qsa_common.hpp fq_row)
+KV_FQ = int(os.environ.get("QWEN4_KV_FQ", "0"))
+# K1-3 (tbperf) QWEN4_KV_FMT=bfp8: the cache holds bfp8_b group pages (tt/kvfmt.py): the chunk's rows are packed into
+# them on the RISC-V (qsa_pf_kvpack.cpp) and the dense K / V gather decodes them (qsa_pf_kvtile.cpp KV_BFP8)
+KV_BFP8 = os.environ.get("QWEN4_KV_FMT", "bf16") == "bfp8"
+assert not (KV_BFP8 and KV_FQ), "QWEN4_KV_FMT=bfp8 rounds the rows itself: QWEN4_KV_FQ must be 0"
+
+
+def _kv_fq(t):
+    if KV_FQ == 0:
+        return t
+    if KV_FQ == 1:  # one exponent per 16 consecutive dims of a token (tile face row)
+        return ttnn.typecast(ttnn.typecast(t, ttnn.bfloat8_b), BF16)
+    if KV_FQ == 3:
+        rm = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT)  # ttnn's FP8_E4M3 typecast is ROW_MAJOR only
+        return ttnn.to_layout(ttnn.typecast(ttnn.typecast(rm, ttnn.DataType.FP8_E4M3), BF16), ttnn.TILE_LAYOUT)
+    shp = t.shape
+    halves = []
+    for j in range(2):
+        x = ttnn.typecast(ttnn.slice(t, (0, 0, 0, 256 * j), (shp[0], shp[1], shp[2], 256 * (j + 1))), FP32)
+        sc = ttnn.typecast(
+            ttnn.typecast(ttnn.multiply(ttnn.max(ttnn.abs(x), dim=-1, keepdim=True), 1.0 / 127.0), BF16), FP32
+        )
+        q = ttnn.clamp(ttnn.round(ttnn.div(x, ttnn.maximum(sc, 1e-30))), -127.0, 127.0)
+        halves.append(ttnn.typecast(ttnn.multiply(q, sc), BF16))
+    return ttnn.concat(halves, dim=3)
+KVRM_SCR = 1024 + 2 * 32 * 1024  # per RISC (qsa_pf_kvrm.cpp)
+KVRM_SCR_BFP8 = KVRM_SCR + 8 * 2304  # + raw bfp8 group pages (KV_BFP8)
+SP_TOPK = 2080  # sparse_sdpa index row: 512 groups x 4 + <= 3 incomplete-group tokens, padded to 65 x 32
+IDX_SCR = 2 * SP_TOPK * 4 + 4096  # per RISC (qsa_pf_idx.cpp)
 
 
 CTX_POW2_MAX = 8192  # context buckets: powers of two 128 .. 8192, then multiples of 8192
@@ -76,6 +110,12 @@ def ctx_bucket(T, Sp):
     if n <= CTX_POW2_MAX:
         return 1 << (n - 1).bit_length()
     return (n + CTX_POW2_MAX - 1) // CTX_POW2_MAX * CTX_POW2_MAX
+
+
+def sparse_q_chunk(Tp):
+    """query rows per sub-chunk on the sparse path (QSA_PF_SPARSE_MIN): fp32 scores [rows, Tp / 4] <= 512 MiB (no mask;
+    the dense path's 2048-row floor would make them 2 GiB at a 1M bucket)"""
+    return max(512, (1 << 29) // Tp // 128 * 128)
 
 
 def ctx_buckets(Sp, max_ctx):
@@ -157,6 +197,26 @@ class QsaPrefill:
         #                     QSA_PF_KVTILE_CHECK=1 also runs the unfused path and asserts the same bytes
         self.kvtile = os.environ.get("QSA_PF_KVTILE", "1") == "1"
         self.kvtile_check = os.environ.get("QSA_PF_KVTILE_CHECK", "0") == "1"
+        #   QSA_PF_SPARSE_MIN (opt-in, 0 = off) context buckets Tp >= this run the attention through
+        #                     ttnn.transformer.sparse_sdpa over each row's selected tokens (no mask, no dense K / V tiles):
+        #                     rows [v | k] (qsa_pf_kvrm.cpp), q [0 | q] padded to 32 heads, index rows from the split's
+        #                     bits (qsa_pf_idx.cpp). Not bitwise equal to the masked SDPA (summation order)
+        self.sparse_min = int(os.environ.get("QSA_PF_SPARSE_MIN", "0"))
+        self.sparse_kch = int(os.environ.get("QSA_PF_SPARSE_KCH", "160"))
+        self._qpad = {}  # n -> the q buffer's copy tables (sparse path)
+        self._zpage = None  # one zero page [1, 1, 1, 256] bf16 (sparse path)
+        # QSA_PF_SPARSE_PAIR=1 (with QSA_PF_SPARSE_MIN): the chip pair sharing a KV head splits the rows (_sparse_pair)
+        self.sparse_pair = os.environ.get("QSA_PF_SPARSE_PAIR", "0") == "1"
+        self.sparse_pair_check = os.environ.get("QSA_PF_SPARSE_PAIR_CHECK", "0") == "1"
+        # QSA_PF_SCORE2=1: indexer scores by qsa_pf_score2_* (work units of 64 group tiles over every core, batched K
+        # reads, no write round trip per tile): the same per-tile operations, so the same bytes. _CHECK=1 runs both
+        # kernels per call and asserts equal score bytes
+        # QSA_PF_SELBM=1 (QSA_PF_LONG selection, mode 1): exact top-512 from the keys >= a block-maximum threshold
+        # (qsa_pf_selt2.cpp select_row_bm): the same bits, tau and gcut with two cheap passes instead of the histogram
+        self.selbm = os.environ.get("QSA_PF_SELBM", "0") == "1"
+        self.score2 = os.environ.get("QSA_PF_SCORE2", "0") == "1"
+        self.score2_check = os.environ.get("QSA_PF_SCORE2_CHECK", "0") == "1"
+        self._pairt = {}  # n -> the pair split's per-chip copy tables
         #   QSA_PF_SDPA_PRESCALE=1 (opt-in until gated) q * SCALE and SDPA scale 1: no mask copy inside ttnn SDPA;
         #                     QSA_PF_SDPA_PRESCALE_CHECK=1 also runs the scaled SDPA and asserts the same output bits
         # default since l1m_serve1m: SDPA output bitwise equal at 32768 / 262144 / 100003 (permuted block table)
@@ -386,8 +446,235 @@ class QsaPrefill:
                     min(ng, r * per), min(ng, (r + 1) * per), risc * KVTILE_SCR]  # fmt: skip
 
         key = (kv.buffer_address(), btt.buffer_address(), K.buffer_address(), V.buffer_address(), T, Tp)
-        ttnn.generic_op([kv, btt, K, V], self._dm_program("qsa_pf_kvtile.cpp", args, KVTILE_SCR, key=key))
+        dfn = [("KV_BFP8", "1")] if KV_BFP8 else []
+        ttnn.generic_op([kv, btt, K, V], self._dm_program("qsa_pf_kvtile.cpp", args, KVTILE_SCR, dfn, key=key))
         return K, V
+
+    def _kvpack(self, rows, kv, tbl):
+        """qsa_pf_kvpack.cpp (KV_BFP8): chunk rows [.., Sp, 512] bf16 ROW_MAJOR -> bfp8_b group pages (one table entry
+        per group: row i0, group id, first row in the group, rows; a group is packed by one RISC)"""
+        tdev, n = tbl
+        nr = 2 * len(self.cores)
+        per = (n + nr - 1) // nr
+
+        def args(i, risc):
+            r = 2 * i + risc
+            return [rows.buffer_address(), kv.buffer_address(), tdev.buffer_address(), min(n, r * per),
+                    min(n, (r + 1) * per), risc * KVPACK_SCR]  # fmt: skip
+
+        key = (rows.buffer_address(), kv.buffer_address(), tdev.buffer_address(), n)
+        ttnn.generic_op([rows, tdev, kv], self._dm_program("qsa_pf_kvpack.cpp", args, KVPACK_SCR, key=key))
+
+    def _kvrm(self, kv, btt, T, Tp):
+        """qsa_pf_kvrm.cpp: paged kv rows 0 .. T-1 -> [1, 1, Tp, 512] bf16 ROW_MAJOR rows [v | k] (rows >= T unwritten)"""
+        D = ttnn.empty([1, 1, Tp, 512], BF16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+        ng, nr = Tp // 32, 2 * len(self.cores)
+        per = (ng + nr - 1) // nr
+        scr, dfn = (KVRM_SCR_BFP8, [("KV_BFP8", "1")]) if KV_BFP8 else (KVRM_SCR, [])
+
+        def args(i, risc):
+            r = 2 * i + risc
+            return [kv.buffer_address(), btt.buffer_address(), D.buffer_address(), T, min(ng, r * per),
+                    min(ng, (r + 1) * per), risc * scr]  # fmt: skip
+
+        key = (kv.buffer_address(), btt.buffer_address(), D.buffer_address(), T, Tp)
+        ttnn.generic_op([kv, btt, D], self._dm_program("qsa_pf_kvrm.cpp", args, scr, dfn, key=key))
+        if os.environ.get("QSA_PF_KVRM_CHECK", "0") == "1":  # rows 0 .. T-1 must equal the K / V tiles (qsa_pf_kvtile.cpp)
+            K, V = self._kvtile(kv, btt, T, Tp)
+            comp = ttnn.ConcatMeshToTensor(self.mesh, dim=0)
+            d = ttnn.to_torch(D, mesh_composer=comp).reshape(self.ndev, Tp, 512)[:, :T].view(torch.int16)
+            k = ttnn.to_torch(K, mesh_composer=comp).reshape(self.ndev, Tp, 256)[:, :T].view(torch.int16)
+            v = ttnn.to_torch(V, mesh_composer=comp).reshape(self.ndev, Tp, 256)[:, :T].view(torch.int16)
+            nd = int((d[..., 256:] != k).sum()) + int((d[..., :256] != v).sum())
+            print(f"QSA_PF_KVRM_CHECK T {T} Tp {Tp} bfp8 {KV_BFP8}: {nd} differing values", flush=True)
+            assert nd == 0, f"QSA_PF_KVRM: [v | k] rows differ from the K / V tiles in {nd} values"
+            ttnn.deallocate(K)
+            ttnn.deallocate(V)
+        return D
+
+    def _idx(self, allb, bwp, rpc, p0, nvalid, nrows, pair=False):
+        """qsa_pf_idx.cpp: the split's gathered bit rows -> sparse_sdpa index rows [1, 1, nrows, SP_TOPK] u32. pair:
+        chip c only the rows of half c % 2 ([1, 1, nrows / 2, SP_TOPK])"""
+        nout = nrows // 2 if pair else nrows
+        idx = ttnn.empty([1, 1, nout, SP_TOPK], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+        nr = 2 * len(self.cores)
+        per = (nout + nr - 1) // nr
+
+        def prog(c):
+            base = (c % 2) * nout if pair else 0
+
+            def args(i, risc):
+                r = 2 * i + risc
+                return [allb.buffer_address(), bwp, rpc, self.ndev, idx.buffer_address(), SP_TOPK, p0, nvalid,
+                        base + min(nout, r * per), base + min(nout, (r + 1) * per), risc * IDX_SCR, base]  # fmt: skip
+
+            key = (allb.buffer_address(), bwp, rpc, idx.buffer_address(), p0, nvalid, nrows, base)
+            return self._dm_program("qsa_pf_idx.cpp", args, IDX_SCR, key=key)
+
+        ttnn.generic_op([allb, idx], self._mesh(prog) if pair else prog(0))
+        return idx
+
+    def _table_per_chip(self, ents):
+        """per-chip entry lists (same length) [ndev x [n, 4]] -> a sharded DRAM u32 table (chip c: its own entries)"""
+        n = ents[0].shape[0]
+        npg = max(1, (n + 63) // 64)
+        t = torch.zeros(len(ents), npg * 64, 4, dtype=torch.int64)
+        for c, e in enumerate(ents):
+            assert e.shape[0] == n
+            t[c, :n] = e
+        return self._shard(t.reshape(len(ents), 1, npg, 256).to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT), n
+
+    def _pair_tables(self, n):
+        """the pair split's copy tables for n query rows (cached): chip c (pair heads 8 (c // 2) .. +7, rows of half
+        h = c % 2): zero page -> q buffer columns 0..255 of heads 0..7; gathered q rows [1, 16, n, 256] -> the q buffer
+        [1, 32, n / 2, 512] columns 256..; gathered attention [1, 32, n / 2, 256] (chip k's 8 pair heads at 8 k ..) ->
+        this chip's heads j0 = 4 (c % 2) .. +3 for all n rows [1, 4, n, 256]"""
+        if n not in self._pairt:
+            m = n // 2
+            rl = torch.arange(m)
+            zs, qs, os_ = [], [], []
+            for c in range(self.ndev):
+                hb, h, p, j0 = 8 * (c // 2), c % 2, c ^ 1, 4 * (c % 2)
+                dst = torch.cat([j * m + rl for j in range(8)])
+                z = torch.zeros_like(dst)
+                zs.append(torch.stack([z, z, dst, z], 1))
+                src = torch.cat([(hb + j) * n + h * m + rl for j in range(8)])
+                qs.append(torch.stack([src, z, dst, torch.full_like(dst, 512)], 1))
+                osrc, odst = [], []
+                for jj in range(4):
+                    for k, hh in ((c, h), (p, 1 - h)):  # own half from this chip's block, the other from the partner
+                        osrc.append((8 * k + j0 + jj) * m + rl)
+                        odst.append(jj * n + hh * m + rl)
+                osrc, odst = torch.cat(osrc), torch.cat(odst)
+                os_.append(torch.stack([osrc, torch.zeros_like(osrc), odst, torch.zeros_like(osrc)], 1))
+            self._pairt[n] = (self._table_per_chip(zs), self._table_per_chip(qs), self._table_per_chip(os_))
+        return self._pairt[n]
+
+    def _sparse_pair(self, q16, c0, n, idx, kvr):
+        """QSA_PF_SPARSE_PAIR: chips 2k, 2k + 1 hold the same KV head, so each runs sparse_sdpa for half the rows with
+        all 8 of the pair's q heads (the 32-head padding absorbs them): half the K / V reads per chip. q all-gathered
+        in, the attention all-gathered back. Per row the same op inputs as the unsplit path"""
+        m = n // 2
+        ztbl, qtbl, otbl = self._pair_tables(n)
+        qrm = ttnn.to_layout(ttnn.slice(q16, (0, 0, c0, 0), (1, 4, c0 + n, 256)), ttnn.ROW_MAJOR_LAYOUT)
+        # every buffer a chip uses between two all-gathers stays allocated until the next all-gather is enqueued: the
+        # gather's senders write straight into the receivers' output buffers without waiting for them, so an output
+        # placed on memory freed a moment ago can be overwritten by a lagging receiver's own earlier op (seen: each
+        # chip's partner half came back garbage while its own half was exact)
+        qall = ttnn.all_gather(qrm, 1, cluster_axis=1, topology=ttnn.Topology.Linear,
+                               memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+        if self._zpage is None:
+            self._zpage = self._rep(torch.zeros(1, 1, 1, 256), BF16, ttnn.ROW_MAJOR_LAYOUT)
+        qp = ttnn.empty([1, 32, m, 512], BF16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+        self._copy(self._zpage, qp, ztbl, 512, 512, 1024)
+        self._copy(qall, qp, qtbl, 512, 512, 1024)
+        o32 = ttnn.transformer.sparse_sdpa(qp, kvr, idx, 256, kv_format=ttnn.SparseKVFormat.BF16, scale=R.SCALE,
+                                           k_chunk_size=self.sparse_kch, compute_kernel_config=self.ck_sdpa)  # fmt: skip
+        o8 = ttnn.slice(o32, (0, 0, 0, 0), (1, 8, m, 256))
+        oall = ttnn.all_gather(o8, 1, cluster_axis=1, topology=ttnn.Topology.Linear,
+                               memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+        if self.sparse_pair_check and os.environ.get("QSA_PF_SPARSE_PAIR_DUMP"):  # debug: the split's intermediates
+            ct = lambda t: ttnn.to_torch(t, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0))
+            self._pair_dbg = dict(qall=ct(qall), qp=ct(qp), idx=ct(idx).view(torch.int32), o8=ct(o8), oall=ct(oall),
+                                  kvr=ct(kvr)[:, :, :4096], q16=ct(q16), c0=c0, n=n)  # fmt: skip
+        for t in (qrm, qall, qp, o32, o8):
+            ttnn.deallocate(t)
+        orm = ttnn.empty([1, 4, n, 256], BF16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+        self._copy(oall, orm, otbl, 512, 512, 512)
+        ttnn.deallocate(oall)
+        o = ttnn.to_layout(orm, ttnn.TILE_LAYOUT)
+        ttnn.deallocate(orm)
+        return o
+
+    def _qpad_get(self, n):
+        """the q buffer [1, 32, n, 512] bf16 ROW_MAJOR, per call (32 KiB per row is too much DRAM to keep per row
+        bucket; ttnn.zeros fills on the host and uploads): ttnn.empty, then heads 0..3 get zeros in columns 0..255
+        (they meet the v half of the [v | k] rows) and q in 256..511 (_sparse_attn). Heads 4..31 stay garbage: their
+        softmax rows are independent and their outputs are dropped. Cached per n: the two copy tables"""
+        if n not in self._qpad:
+            r = torch.arange(4 * n)
+            z = torch.zeros_like(r)
+            self._qpad[n] = (self._table(torch.stack([z, z, r, z], 1)),  # zero page -> columns 0..255
+                             self._table(torch.stack([r, z, r, torch.full_like(r, 512)], 1)))  # fmt: skip
+        if self._zpage is None:
+            self._zpage = self._rep(torch.zeros(1, 1, 1, 256), BF16, ttnn.ROW_MAJOR_LAYOUT)
+        qp = ttnn.empty([1, 32, n, 512], BF16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+        ztbl, qtbl = self._qpad[n]
+        self._copy(self._zpage, qp, ztbl, 512, 512, 1024)
+        return qp, qtbl
+
+    def _sparse_attn(self, q16, c0, n, scores, dbg, p0, nvalid, Tp, gmax, kvr_box, st, P):
+        """the sparse path of one query chunk: selection bits -> index rows; q [0 | q]; sparse_sdpa -> [1, 4, n, 256]
+        bf16 TILE (heads 0..3). kvr_box: [kv rows tensor or None], gathered once per call (after the first selection)"""
+        allb, bwp, rpc = self._select_tiles(scores, None, dbg, p0, nvalid, n, Tp, gmax, 0, 0, split=True,
+                                            bits_only=True)  # fmt: skip
+        pair = self.sparse_pair and self.ndev == 4 and n % 2 == 0
+        idx = self._idx(allb, bwp, rpc, p0, nvalid, n, pair=pair)
+        idx_full = self._idx(allb, bwp, rpc, p0, nvalid, n) if pair and self.sparse_pair_check else None
+        late = [allb] + ([scores] if scores is not None and dbg is None else [])  # pair: freed after its q gather
+        if not pair:
+            for t in late:
+                ttnn.deallocate(t)
+            late = []
+        self._mark("  sparse: index rows")
+        if kvr_box[0] is None:
+            kvr_box[0] = self._kvrm(st["kv"], P["bt_t"], P["T"], Tp)
+            self._mark("  sparse: kv rows")
+        if not pair:
+            return self._sparse_full(q16, c0, n, idx, kvr_box[0])
+        o = self._sparse_pair(q16, c0, n, idx, kvr_box[0])
+        for t in late + [idx]:
+            ttnn.deallocate(t)
+        if idx_full is not None:  # QSA_PF_SPARSE_PAIR_CHECK=1: the unsplit path must give the same bytes
+            dd = os.environ.get("QSA_PF_SPARSE_PAIR_DUMP")
+            ift = (
+                ttnn.to_torch(idx_full, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).view(torch.int32)
+                if dd
+                else None
+            )
+            ref = self._sparse_full(q16, c0, n, idx_full, kvr_box[0])
+            ta = ttnn.to_torch(o, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).view(torch.int16)
+            tb = ttnn.to_torch(ref, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).view(torch.int16)
+            nd = int((ta != tb).sum())
+            print(f"QSA_PF_SPARSE_PAIR_CHECK L{getattr(self, '_cur_L', -1)} p0 {p0} n {n}: {nd} differing values of "
+                  f"{ta.numel()}", flush=True)  # fmt: skip
+            if nd:  # where: per chip, head, row half (and is the pair output another row / head of the reference?)
+                d = (ta != tb).reshape(self.ndev, 4, 2, n // 2, 256).sum(-1).sum(-1)
+                print(f"  differing per [chip][head][half]: {d.tolist()}", flush=True)
+                for c in range(self.ndev):
+                    for hd in range(4):
+                        for hh in range(2):
+                            r = hh * (n // 2)
+                            a_ = ta.reshape(self.ndev, 4, n, 256)[c, hd, r]
+                            hit = [
+                                (c2, h2, r2)
+                                for c2 in range(self.ndev)
+                                for h2 in range(4)
+                                for r2 in (r, r + 1, r - 1, 0)
+                                if 0 <= r2 < n and torch.equal(a_, tb.reshape(self.ndev, 4, n, 256)[c2, h2, r2])
+                            ]
+                            print(f"  chip {c} head {hd} row {r}: pair row equals ref (chip, head, row) {hit[:3]}")
+            if nd and dd and getattr(self, "_pair_dbg", None) is not None:
+                torch.save(dict(self._pair_dbg, o=ta, ref=tb, idx_full=ift, p0=p0), dd)
+                print(f"QSA_PF_SPARSE_PAIR_DUMP -> {dd}", flush=True)
+            assert nd == 0, f"QSA_PF_SPARSE_PAIR: {nd} values differ from the unsplit sparse path"
+            ttnn.deallocate(ref)
+        return o
+
+    def _sparse_full(self, q16, c0, n, idx, kvr):
+        """sparse_sdpa over all n rows with this chip's 4 heads (frees idx)"""
+        qp, tbl = self._qpad_get(n)
+        qrm = ttnn.to_layout(ttnn.slice(q16, (0, 0, c0, 0), (1, 4, c0 + n, 256)), ttnn.ROW_MAJOR_LAYOUT)
+        self._copy(qrm, qp, tbl, 512, 512, 1024)
+        ttnn.deallocate(qrm)
+        o32 = ttnn.transformer.sparse_sdpa(qp, kvr, idx, 256, kv_format=ttnn.SparseKVFormat.BF16,
+                                           scale=R.SCALE, k_chunk_size=self.sparse_kch,
+                                           compute_kernel_config=self.ck_sdpa)  # fmt: skip
+        ttnn.deallocate(idx)
+        ttnn.deallocate(qp)
+        o = ttnn.to_layout(ttnn.slice(o32, (0, 0, 0, 0), (1, 4, n, 256)), ttnn.TILE_LAYOUT)
+        ttnn.deallocate(o32)
+        return o
 
     def _select(self, scores, mask, dbg, p0, nvalid, nrows, Tp, gmax):
         nr = 2 * len(self.cores)
@@ -405,34 +692,59 @@ class QsaPrefill:
         key = (sca, gmax, mask.buffer_address(), Tp, dbg.buffer_address() if dbg is not None else 0, p0, nvalid, nrows)
         ttnn.generic_op(io, self._dm_program("qsa_pf_sel.cpp", args, scr, key=key))
 
-    def _score(self, iq, kc, btd, nbt, scores, c0, n, pos0, S, G, Gp, Sp, split=False):
+    def _score(self, iq, kc, btd, nbt, scores, c0, n, pos0, S, G, Gp, Sp, split=False, v2=None):
         if split:  # chip c: tile-rows k = c (mod ndev)
             mpd = self._mesh(
-                lambda c: self._score_prog(iq, kc, btd, nbt, scores, c0, n, pos0, S, G, Gp, Sp, c, self.ndev)
+                lambda c: self._score_prog(iq, kc, btd, nbt, scores, c0, n, pos0, S, G, Gp, Sp, c, self.ndev, v2)
             )
             ttnn.generic_op([iq, kc, btd, scores], mpd)
         else:
             ttnn.generic_op([iq, kc, btd, scores], self._score_prog(iq, kc, btd, nbt, scores, c0, n, pos0, S, G, Gp, Sp,
-                                                                     0, 1))  # fmt: skip
+                                                                     0, 1, v2))  # fmt: skip
+        if self.score2_check and v2 is None:  # both kernels; compare the bytes each one writes
+            ref = ttnn.empty(list(scores.shape), FP32, ttnn.ROW_MAJOR_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+            self._score(iq, kc, btd, nbt, ref, c0, n, pos0, S, G, Gp, Sp, split=split, v2=not self.score2)
+            ta = ttnn.to_torch(scores, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).view(torch.int32)
+            tb = ttnn.to_torch(ref, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).view(torch.int32)
+            ttnn.deallocate(ref)
+            nd = nv = 0
+            for k in range(n // 32):  # the written part: tile-row k's group tiles (split: on its own chip)
+                r0 = c0 + 32 * k
+                if r0 >= S:
+                    break
+                cg = (pos0 + min(r0 + 31, S - 1) + 1) // 4
+                if cg <= 512:
+                    continue
+                w = 32 * ((cg + 31) // 32)
+                ch = [k % self.ndev] if split else range(self.ndev)
+                for c in ch:
+                    a_, b_ = ta[c, 0, 32 * k : 32 * k + 32, :w], tb[c, 0, 32 * k : 32 * k + 32, :w]
+                    nd += int((a_ != b_).sum())
+                    nv += a_.numel()
+            print(
+                f"QSA_PF_SCORE2_CHECK L{getattr(self, '_cur_L', -1)} c0 {c0} n {n}: {nd} differing of {nv}", flush=True
+            )
+            assert nd == 0, f"QSA_PF_SCORE2: {nd} score values differ between the kernels"
 
-    def _score_prog(self, iq, kc, btd, nbt, scores, c0, n, pos0, S, G, Gp, Sp, chip, nchip):
+    def _score_prog(self, iq, kc, btd, nbt, scores, c0, n, pos0, S, G, Gp, Sp, chip, nchip, v2=None):
         """fused indexer scores of the chunk's sparse tile-rows -> scores [n, Gp] fp32 ROW_MAJOR (qsa_pf_score*)"""
         NC = len(self.cores)
         ntr = n // 32
         base = [NC, ntr, c0, pos0, S, G, iq.buffer_address(), Sp // 32, kc.buffer_address(), btd.buffer_address(),
                 nbt, scores.buffer_address(), Gp, chip, nchip]  # fmt: skip
-        return pf_desc.get(("score", id(self)) + tuple(base), lambda: self._score_build(base, nbt))
+        v2 = self.score2 if v2 is None else v2
+        return pf_desc.get(("score", id(self), v2) + tuple(base), lambda: self._score_build(base, nbt, v2))
 
-    def _score_build(self, base, nbt):
+    def _score_build(self, base, nbt, v2=False):
         rt = ttnn.RuntimeArgs()
         for i, c in enumerate(self.cores):
             rt[c.x][c.y] = [i] + base
         cbs = [
             ttnn.CBDescriptor(total_size=16 * 4096, core_ranges=self.crs, format_descriptors=[
                 ttnn.CBFormatDescriptor(buffer_index=0, data_format=FP32, page_size=4096)]),
-            ttnn.CBDescriptor(total_size=8 * 2048, core_ranges=self.crs, format_descriptors=[
+            ttnn.CBDescriptor(total_size=(32 if v2 else 8) * 2048, core_ranges=self.crs, format_descriptors=[
                 ttnn.CBFormatDescriptor(buffer_index=1, data_format=BF16, page_size=2048)]),
-            ttnn.CBDescriptor(total_size=2 * 4096, core_ranges=self.crs, format_descriptors=[
+            ttnn.CBDescriptor(total_size=(4 if v2 else 2) * 4096, core_ranges=self.crs, format_descriptors=[
                 ttnn.CBFormatDescriptor(buffer_index=2, data_format=FP32, page_size=4096)]),
             ttnn.CBDescriptor(total_size=rup(nbt * 4, 64), core_ranges=self.crs, format_descriptors=[
                 ttnn.CBFormatDescriptor(buffer_index=3, data_format=ttnn.uint32, page_size=rup(nbt * 4, 64))]),
@@ -443,22 +755,28 @@ class QsaPrefill:
         dm = lambda p, noc: ttnn.DataMovementConfigDescriptor(processor=p, noc=noc)  # noqa: E731
         cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
                                           fp32_dest_acc_en=True)  # fmt: skip
+        sfx = "2" if v2 else ""
+        probe = (
+            [("QPF_PROBE", os.environ["QSA_PF_SCORE2_PROBE"])] if v2 and os.environ.get("QSA_PF_SCORE2_PROBE") else []
+        )
         prog = ttnn.ProgramDescriptor(
             kernels=[
                 kd(
-                    "qsa_pf_score_dm.cpp",
+                    f"qsa_pf_score{sfx}_dm.cpp",
                     dm(ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default),
-                    [("QPF_READER", "1")],
+                    [("QPF_READER", "1")] + probe,
                 ),  # fmt: skip
-                kd("qsa_pf_score_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default)),
-                kd("qsa_pf_score_compute.cpp", cc),
+                kd(
+                    f"qsa_pf_score{sfx}_dm.cpp", dm(ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default), probe
+                ),
+                kd(f"qsa_pf_score{sfx}_compute.cpp", cc, probe),
             ],
             semaphores=[],
             cbs=cbs,
         )
         return prog
 
-    def _select_tiles(self, scores, mask, dbg, p0, nvalid, nrows, Tp, gmax, qc, kc, split=False):
+    def _select_tiles(self, scores, mask, dbg, p0, nvalid, nrows, Tp, gmax, qc, kc, split=False, bits_only=False):
         """selection + the additive mask as bf16 / bfp8_b TILES (qsa_pf_selt.cpp). split: each chip selects its
         tile-rows (mode 1) -> bit rows all-gathered -> every chip the whole mask from them (mode 2)"""
         if split:
@@ -474,6 +792,16 @@ class QsaPrefill:
                                    memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
             ttnn.deallocate(loc)
             self._mark("  split: all-gather bits")
+            if bits_only:  # the sparse path: the caller turns the bits into index rows
+                return allb, bwp, rpc
+            dd = os.environ.get("QSA_PF_DUMP_BITS")  # debug: the gathered selection bits of chunks at p0 >= MINPOS
+            if dd and p0 >= int(os.environ.get("QSA_PF_DUMP_MINPOS", "0")):
+                tb = ttnn.to_torch(allb, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0))[0]
+                os.makedirs(dd, exist_ok=True)
+                torch.save(dict(bits=tb.reshape(-1, tb.shape[-1]).clone(), rpc=rpc, bwp=bwp, p0=p0, nrows=nrows,
+                                nvalid=nvalid, ndev=self.ndev, L=getattr(self, "_cur_L", -1), Tp=Tp, gmax=gmax),
+                           f"{dd}/L{getattr(self, '_cur_L', -1)}_p{p0}.pt")  # fmt: skip
+                self._mark(None)
             ttnn.generic_op([allb, mask], self._selt_prog(None, mask, None, p0, nvalid, nrows, Tp, gmax, 2, allb, 0))
             self._mark("  split: mask from bits")
             ttnn.deallocate(allb)
@@ -516,6 +844,9 @@ class QsaPrefill:
         else:
             assert gmax < 65536 and gmax % 32 == 0
             scr = rup(2 * gmax * 4 + 65536 + 2048 + 32 * gmax // 8 + 8 * 2048 + 2048 + 2048, 64)
+        bm = lng and mode == 1 and self.selbm
+        if bm:  # QSA_PF_SELBM: + the block maxima (8192 u32) and the kept keys (2 x 16384 u32) after the constant tile
+            scr += 8192 * 4 + 2 * 16384 * 4
         assert 2 * scr < 1200 * 1024, f"select scratch {scr} B per RISC"
         bwp, rpc = self._bits_shape(nrows, gmax) if mode in (1, 2) else (gmax // 32, nrows // self.ndev)
         sca = scores.buffer_address() if scores is not None else 0
@@ -530,7 +861,8 @@ class QsaPrefill:
                int(mask.dtype == ttnn.bfloat8_b), self.bound.get("selt_phase", 0), mode,
                bits.buffer_address() if bits is not None else 0, chip, self.ndev, bwp, rpc)  # fmt: skip
         return self._dm_program("qsa_pf_selt2.cpp" if sel2 else "qsa_pf_selt.cpp", args, scr,
-                                [("QSA_PF_LONG", "1")] if lng else [], key=key)  # fmt: skip
+                                ([("QSA_PF_LONG", "1")] if lng else []) + ([("QSA_PF_SELBM", "1")] if bm else []),
+                                key=key)  # fmt: skip
 
     def _prologue(self, xw, rope, wt, Sp):
         """norms / RoPE / casts of the projections (qsa_pf_pro*) -> q16 [1,4,Sp,256] bf16, kv [1,1,Sp,512] bf16
@@ -667,6 +999,11 @@ class QsaPrefill:
         kvpage = bt[t // BLOCK_TOK] * 32 + (t % BLOCK_TOK) // 4
         P["kv_w"] = self._table(torch.stack([torch.arange(S), torch.zeros(S, dtype=torch.long), kvpage,
                                              (t % 4) * 1024], 1))  # fmt: skip
+        if KV_BFP8:  # one entry per group of the chunk's tokens: (row i0, group id, first row in the group, rows)
+            gs = torch.arange(pos0 // 4, (T + 3) // 4)
+            ta, tb = torch.clamp(4 * gs, min=pos0), torch.clamp(4 * gs + 4, max=T)
+            P["kv_pack"] = self._table(torch.stack([ta - pos0, bt[ta // BLOCK_TOK] * 32 + (ta % BLOCK_TOK) // 4,
+                                                    ta % 4, tb - ta], 1))  # fmt: skip
         # kv gather: tokens 0 .. T-1 -> dense rows
         ta = torch.arange(T)
         pa = bt[ta // BLOCK_TOK] * 32 + (ta % BLOCK_TOK) // 4
@@ -761,6 +1098,7 @@ class QsaPrefill:
         Sx = int(tuple(x.shape)[-2])
         assert Sx % 32 == 0 and Sx >= S > 0, (x.shape, S)
         P = self._plan(slot, pos0, S, Sx)
+        self._cur_L = L
         W = self.w[L]
         st = self.state.qsa[L]
         Sp, T, Tp, G, Gp = P["Sp"], P["T"], P["Tp"], P["G"], P["Gp"]
@@ -784,7 +1122,7 @@ class QsaPrefill:
         if self.prologue_kernel:
             q16, kvt, iq = self._prologue(xw, P["rope"], W["wt"], Sp)
             self._mark("proj+norm+rope")
-            kvrow = ttnn.to_layout(kvt, ttnn.ROW_MAJOR_LAYOUT)
+            kvrow = ttnn.to_layout(_kv_fq(kvt), ttnn.ROW_MAJOR_LAYOUT)
         else:
             q = self._rope(self._rms(self._heads(xw, C_Q, 4, 256, Sp), W["qn"]), P["cos"], P["sin"])
             k = self._rope(self._rms(ttnn.slice(xw, (0, 0, 0, C_K), (1, 1, Sp, C_V)), W["kn"]), P["cos"], P["sin"])
@@ -793,8 +1131,11 @@ class QsaPrefill:
             q16 = ttnn.typecast(q, BF16)
             self._mark("proj+norm+rope")
             # ---- kv cache rows (k | v bf16)
-            kvrow = ttnn.to_layout(ttnn.typecast(ttnn.concat([k, v], dim=3), BF16), ttnn.ROW_MAJOR_LAYOUT)
-        self._copy(kvrow, st["kv"], P["kv_w"], 1024, 1024, 4096)
+            kvrow = ttnn.to_layout(_kv_fq(ttnn.typecast(ttnn.concat([k, v], dim=3), BF16)), ttnn.ROW_MAJOR_LAYOUT)
+        if KV_BFP8:
+            self._kvpack(kvrow, st["kv"], P["kv_pack"])
+        else:
+            self._copy(kvrow, st["kv"], P["kv_w"], 1024, 1024, 4096)
         # ---- indexer raw rows -> compressed keys of the completed groups, new tail
         raw = self._zeros((1, 1, P["Rp"], 128), FP32, ttnn.ROW_MAJOR_LAYOUT)
         self._copy(st["tail"], raw, P["tail_r"], 512, 2048, 512)
@@ -837,6 +1178,7 @@ class QsaPrefill:
             if self.kvtile:
                 K, V = self._kvtile(st["kv"], P["bt_t"], P["T"], Tp)
             if not self.kvtile or self.kvtile_check:
+                assert not KV_BFP8, "QWEN4_KV_FMT=bfp8: the dense K / V gather is qsa_pf_kvtile.cpp (QSA_PF_KVTILE=1)"
                 kvr = self._zeros((1, 1, Tp, 512), BF16, ttnn.ROW_MAJOR_LAYOUT)
                 self._copy(st["kv"], kvr, P["kv_g"], 1024, 4096, 1024)
                 kvd = ttnn.to_layout(kvr, ttnn.TILE_LAYOUT)
@@ -860,7 +1202,9 @@ class QsaPrefill:
         # freed first: the peak is max(scores + mask, mask + K / V) instead of scores + mask + K / V (l1m_serve1m:
         # warm-up out of DRAM at Sp 1024 x 794624). Same ops, same bytes
         kv_late = os.environ.get("QSA_PF_KV_LATE", "0") == "1"
-        K, V = (None, None) if kv_late else gather_kv()
+        sp_call = bool(self.sparse_min) and Tp >= self.sparse_min and self.kvtile  # QSA_PF_SPARSE_MIN
+        kvr_box = [None]  # the sparse path's [v | k] rows, gathered once per call
+        K, V = (None, None) if kv_late or sp_call else gather_kv()
         any_sparse = (Tp // 4) > R.TOPK_G
         if any_sparse and not self.score_kernel:
             kcd = self._zeros((1, 1, Gp, 128), BF16, ttnn.TILE_LAYOUT)
@@ -874,7 +1218,7 @@ class QsaPrefill:
         outs = []
         # query chunk: as many rows as keep the additive mask <= 512 MB (SDPA parallelises over heads x q-chunks of
         # 128 rows: 2048-row chunks used only 64 of the 110 cores)
-        Cq = self.q_chunk or max(2048, (1 << 28) // Tp // 128 * 128)
+        Cq = self.q_chunk or (sparse_q_chunk(Tp) if sp_call else max(2048, (1 << 28) // Tp // 128 * 128))
         Cq = min(Cq, Sp)
         for c0 in range(0, Sp, Cq):
             n = min(Cq, Sp - c0)
@@ -898,82 +1242,95 @@ class QsaPrefill:
                 scores = ttnn.to_layout(ssum, ttnn.ROW_MAJOR_LAYOUT)
             self._mark("indexer scores")
             seld = self._zeros((1, 1, n, 16), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT) if dbg is not None else None
-            qc, kc_ = self.sdpa_chunks
-            if n % qc or Tp % kc_:
-                qc, kc_ = (128 if n % 128 == 0 else 32), 128
-            if self.mask_tiles:
-                mask = ttnn.empty([1, 1, n, Tp], self.mask_dtype, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
-                self._select_tiles(scores, mask, seld, pos0 + c0, max(0, min(n, S - c0)), n, Tp, Gp, qc, kc_,
-                                   split=split)  # fmt: skip
+            if sp_call and split:
+                o = self._sparse_attn(q16, c0, n, scores, seld, pos0 + c0, max(0, min(n, S - c0)), Tp, Gp, kvr_box,
+                                      st, P)  # fmt: skip
+                self._mark("sparse sdpa")
+                if dbg is not None:
+                    dbg.setdefault("sel", []).append(seld)
+                    dbg.setdefault("scores", []).append(scores)
+                    dbg.setdefault("split", []).append(split)
             else:
-                mask = self._zeros((1, 1, n, Tp), BF16, ttnn.ROW_MAJOR_LAYOUT)
-                self._select(scores, mask, seld, pos0 + c0, max(0, min(n, S - c0)), n, Tp, Gp)
-                mask = ttnn.to_layout(mask, ttnn.TILE_LAYOUT)
-            if dbg is not None:
-                dbg.setdefault("mask", []).append(mask)
-                dbg.setdefault("sel", []).append(seld)
-                dbg.setdefault("scores", []).append(scores)
-                dbg.setdefault("split", []).append(
-                    split
-                )  # split: row i's debug words / scores on chip (i // 32) % ndev
-            self._mark("select + mask")
-            if K is None:
-                if scores is not None and dbg is None:
-                    ttnn.deallocate(scores)
-                K, V = gather_kv()
-                self._mark("gathers (K/V) late")
-            Kc, Vc, Tk = K, V, Tp
-            if self.kslice:
-                Tk = min(Tp, ctx_bucket(pos0 + c0 + n, 0))
-                if Tk < Tp and Tk % kc_ == 0:
-                    Kc = ttnn.slice(K, (0, 0, 0, 0), (1, 1, Tk, 256))
-                    Vc = ttnn.slice(V, (0, 0, 0, 0), (1, 1, Tk, 256))
-                    mask = ttnn.slice(mask, (0, 0, 0, 0), (1, 1, n, Tk))
+                qc, kc_ = self.sdpa_chunks
+                if n % qc or Tp % kc_:
+                    qc, kc_ = (128 if n % 128 == 0 else 32), 128
+                if self.mask_tiles:
+                    mask = ttnn.empty(
+                        [1, 1, n, Tp], self.mask_dtype, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
+                    )
+                    self._select_tiles(scores, mask, seld, pos0 + c0, max(0, min(n, S - c0)), n, Tp, Gp, qc, kc_,
+                                       split=split)  # fmt: skip
                 else:
-                    Tk = Tp
-            nq, nk = n // qc, Tk // kc_
-            bm = torch.zeros(1, 1, nq, nk, dtype=torch.int32)
-            for i in range(nq):
-                pm = pos0 + c0 + min((i + 1) * qc, S - c0 if S > c0 else 1) - 1
-                bm[0, 0, i, : pm // kc_ + 1] = 1
-            pc = ttnn.SDPAProgramConfig(compute_with_storage_grid_size=ttnn.CoreCoord(self.gx, self.gy),
-                                        q_chunk_size=qc, k_chunk_size=kc_,
-                                        exp_approx_mode=self.sdpa_exp_approx
-                                        or bool(self.bound.get("sdpa_exp_approx")))  # fmt: skip
-            qq = ttnn.slice(q16, (0, 0, c0, 0), (1, 4, c0 + n, 256))
-            if self.bound.get("sdpa") in ("causal", "nomask_full"):  # timing bounds only
-                o = ttnn.transformer.scaled_dot_product_attention(
-                    qq, Kc, Vc, is_causal=self.bound["sdpa"] == "causal", scale=R.SCALE, program_config=pc,
-                    compute_kernel_config=self.ck_sdpa)  # fmt: skip
-            else:
-                bmd = self._rep(bm, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
-                if self.sdpa_prescale:
-                    # ttnn SDPA multiplies the mask by 1 / scale into a COPY when scale != 1 (sdpa.cpp: n x Tp bfp8,
-                    # 1.13 GB per chip at a 1M bucket: the 1M warm-up's OOM). SCALE = 1/16 is a power of two: q * SCALE
-                    # and scale 1 give the same softmax arguments exactly, with no mask copy
-                    assert R.SCALE == 1 / 16
+                    mask = self._zeros((1, 1, n, Tp), BF16, ttnn.ROW_MAJOR_LAYOUT)
+                    self._select(scores, mask, seld, pos0 + c0, max(0, min(n, S - c0)), n, Tp, Gp)
+                    mask = ttnn.to_layout(mask, ttnn.TILE_LAYOUT)
+                if dbg is not None:
+                    dbg.setdefault("mask", []).append(mask)
+                    dbg.setdefault("sel", []).append(seld)
+                    dbg.setdefault("scores", []).append(scores)
+                    dbg.setdefault("split", []).append(
+                        split
+                    )  # split: row i's debug words / scores on chip (i // 32) % ndev
+                self._mark("select + mask")
+                if K is None:
+                    if scores is not None and dbg is None:
+                        ttnn.deallocate(scores)
+                    K, V = gather_kv()
+                    self._mark("gathers (K/V) late")
+                Kc, Vc, Tk = K, V, Tp
+                if self.kslice:
+                    Tk = min(Tp, ctx_bucket(pos0 + c0 + n, 0))
+                    if Tk < Tp and Tk % kc_ == 0:
+                        Kc = ttnn.slice(K, (0, 0, 0, 0), (1, 1, Tk, 256))
+                        Vc = ttnn.slice(V, (0, 0, 0, 0), (1, 1, Tk, 256))
+                        mask = ttnn.slice(mask, (0, 0, 0, 0), (1, 1, n, Tk))
+                    else:
+                        Tk = Tp
+                nq, nk = n // qc, Tk // kc_
+                bm = torch.zeros(1, 1, nq, nk, dtype=torch.int32)
+                for i in range(nq):
+                    pm = pos0 + c0 + min((i + 1) * qc, S - c0 if S > c0 else 1) - 1
+                    bm[0, 0, i, : pm // kc_ + 1] = 1
+                pc = ttnn.SDPAProgramConfig(compute_with_storage_grid_size=ttnn.CoreCoord(self.gx, self.gy),
+                                            q_chunk_size=qc, k_chunk_size=kc_,
+                                            exp_approx_mode=self.sdpa_exp_approx
+                                            or bool(self.bound.get("sdpa_exp_approx")))  # fmt: skip
+                qq = ttnn.slice(q16, (0, 0, c0, 0), (1, 4, c0 + n, 256))
+                if self.bound.get("sdpa") in ("causal", "nomask_full"):  # timing bounds only
                     o = ttnn.transformer.scaled_dot_product_attention(
-                        ttnn.multiply(qq, R.SCALE), Kc, Vc, is_causal=False, attn_mask=mask, scale=1.0,
-                        program_config=pc, compute_kernel_config=self.ck_sdpa, attn_mask_block_map=bmd)  # fmt: skip
-                    if self.sdpa_prescale_check:
-                        o0 = ttnn.transformer.scaled_dot_product_attention(
+                        qq, Kc, Vc, is_causal=self.bound["sdpa"] == "causal", scale=R.SCALE, program_config=pc,
+                        compute_kernel_config=self.ck_sdpa)  # fmt: skip
+                else:
+                    bmd = self._rep(bm, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+                    if self.sdpa_prescale:
+                        # ttnn SDPA multiplies the mask by 1 / scale into a COPY when scale != 1 (sdpa.cpp: n x Tp bfp8,
+                        # 1.13 GB per chip at a 1M bucket: the 1M warm-up's OOM). SCALE = 1/16 is a power of two: q * SCALE
+                        # and scale 1 give the same softmax arguments exactly, with no mask copy
+                        assert R.SCALE == 1 / 16
+                        o = ttnn.transformer.scaled_dot_product_attention(
+                            ttnn.multiply(qq, R.SCALE), Kc, Vc, is_causal=False, attn_mask=mask, scale=1.0,
+                            program_config=pc, compute_kernel_config=self.ck_sdpa, attn_mask_block_map=bmd)  # fmt: skip
+                        if self.sdpa_prescale_check:
+                            o0 = ttnn.transformer.scaled_dot_product_attention(
+                                qq, Kc, Vc, is_causal=False, attn_mask=mask, scale=R.SCALE, program_config=pc,
+                                compute_kernel_config=self.ck_sdpa, attn_mask_block_map=bmd)  # fmt: skip
+                            ta = ttnn.to_torch(o, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).view(
+                                torch.int16
+                            )
+                            tb = ttnn.to_torch(o0, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).view(
+                                torch.int16
+                            )
+                            nd = int((ta != tb).sum())
+                            print(
+                                f"QSA_PF_SDPA_PRESCALE_CHECK L{L} T {P['T']} Tp {Tp} n {n}: {nd} differing values of {ta.numel()}"
+                            )
+                            assert nd == 0, f"QSA_PF_SDPA_PRESCALE: {nd} output values differ"
+                            ttnn.deallocate(o0)
+                    else:
+                        o = ttnn.transformer.scaled_dot_product_attention(
                             qq, Kc, Vc, is_causal=False, attn_mask=mask, scale=R.SCALE, program_config=pc,
                             compute_kernel_config=self.ck_sdpa, attn_mask_block_map=bmd)  # fmt: skip
-                        ta = ttnn.to_torch(o, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).view(torch.int16)
-                        tb = ttnn.to_torch(o0, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).view(
-                            torch.int16
-                        )
-                        nd = int((ta != tb).sum())
-                        print(
-                            f"QSA_PF_SDPA_PRESCALE_CHECK L{L} T {P['T']} Tp {Tp} n {n}: {nd} differing values of {ta.numel()}"
-                        )
-                        assert nd == 0, f"QSA_PF_SDPA_PRESCALE: {nd} output values differ"
-                        ttnn.deallocate(o0)
-                else:
-                    o = ttnn.transformer.scaled_dot_product_attention(
-                        qq, Kc, Vc, is_causal=False, attn_mask=mask, scale=R.SCALE, program_config=pc,
-                        compute_kernel_config=self.ck_sdpa, attn_mask_block_map=bmd)  # fmt: skip
-            self._mark("sdpa")
+                self._mark("sdpa")
             if dbg is not None:
                 dbg.setdefault("attn", []).append(o)
             o = ttnn.mul(ttnn.typecast(o, FP32), ttnn.slice(gate, (0, 0, c0, 0), (1, 4, c0 + n, 256)))
@@ -989,6 +1346,8 @@ class QsaPrefill:
                 )
             )
             self._mark("gate + o_proj")
+        if kvr_box[0] is not None:
+            ttnn.deallocate(kvr_box[0])
         return outs[0] if len(outs) == 1 else ttnn.concat(outs, dim=2)
 
 

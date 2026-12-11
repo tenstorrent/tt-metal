@@ -184,6 +184,13 @@ FORCE_INLINE void cb_shift(uint32_t cb, uint32_t off, uint32_t bytes) {
     i.fifo_num_pages = bytes / i.fifo_page_size;
 }
 FORCE_INLINE void qsa_cb_shift() {
+#if QSA_KV_BFP8
+    {  // the descriptor's page is a 64-B placeholder (a 1088-B page does not divide the 64 KB region)
+        LocalCBInterface& i = get_local_cb_interface(CB_KVRM);
+        i.fifo_page_size = KV_TB;
+        cb_shift(CB_KVRM, 0, 16 * QSA_KVR * KV_TB);
+    }
+#endif
     if constexpr (QSA_CBOFF_XQK != 0) {
         cb_shift(CB_XQK, QSA_CBOFF_XQK, QSA_CBSZ_XQK);
     }
@@ -797,6 +804,69 @@ __attribute__((noinline)) void poison_step(const Ctx& x, bool own) {
 }
 #endif
 
+#ifndef QSA_K1DBG
+#define QSA_K1DBG \
+    0  // K1 timing experiments only (wrong output): 1 no mantissa reads, 2 no exponent copies, 4 no raw DRAM reads
+#endif
+#if QSA_KV_BFP8
+// K1-3: raw group pages (slot j at raw + j KV_GP; the filler group at slot 8) -> the 16 bfp8_b tiles of a chunk at w
+// (tt/kvfmt.py chunk_tiles). Slot j fills tile rows 4 j .. 4 j + 3: faces (j >= 4) * 2 + h, face rows 4 (j % 4) ..;
+// vv: 3 bits per slot, its valid rows (rows >= them take the filler group's row fr). Full slots: 64-B local NoC
+// reads (one per tile half; the caller waits for them) + exponent words; partial slots: RISC-V copies per row
+// rows r0 .. 3 of the raw group page at d <- row fr of the raw group page at f (16-B mantissa rows, exponent bytes)
+FORCE_INLINE void kv_rows_from(uint32_t d, uint32_t f, uint32_t r0, uint32_t fr) {
+    volatile tt_l1_ptr uint8_t* de = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(d);
+    volatile tt_l1_ptr uint8_t* fe = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(f);
+    uint32_t dm = d + 128, fm = f + 128 + fr * 16;
+    for (uint32_t b = 0; b < 32; ++b, dm += 64, fm += 64) {
+        const uint32_t e = fe[b * 4 + fr];
+        volatile tt_l1_ptr uint32_t* ms = w32(fm);
+        const uint32_t m0 = ms[0], m1 = ms[1], m2 = ms[2], m3 = ms[3];
+        for (uint32_t r = r0; r < 4; ++r) {
+            volatile tt_l1_ptr uint32_t* md = w32(dm + r * 16);
+            md[0] = m0;
+            md[1] = m1;
+            md[2] = m2;
+            md[3] = m3;
+            de[b * 4 + r] = e;
+        }
+    }
+}
+__attribute__((noinline)) void kv_shuffle(uint32_t w, uint32_t raw, uint32_t vv, uint32_t fr) {
+    const uint32_t fg = raw + 8 * KV_GP;
+    if (vv != 0x924924) {  // invalid rows: the filler group page becomes 4 copies of row fr, partial pages take it
+        kv_rows_from(fg, fg, 0, fr);  // (row fr onto itself is a no-op copy)
+        for (uint32_t j = 0; j < 8; ++j) {
+            const uint32_t vj = (vv >> (3 * j)) & 7;
+            if (vj > 0 && vj < 4) {
+                kv_rows_from(raw + j * KV_GP, fg, vj, fr);
+            }
+        }
+    }
+    // every slot is now a whole group page (its own, or the filler's when empty): 64-B local reads with the read
+    // command buffer's state set once, addresses advanced by addition only (K1-5: index arithmetic and per-row
+    // RISC-V copies, not the NoC, were the step cost)
+    noc_async_read_one_packet_set_state(get_noc_addr(raw), 64);
+    for (uint32_t j = 0; j < 8; ++j) {
+        const uint32_t g = ((vv >> (3 * j)) & 7) ? raw + j * KV_GP : fg;
+        const uint32_t off = (j < 4 ? 0 : 2) * 256 + (j % 4) * 64, eoff = (j < 4 ? 0 : 2) * 16 + (j % 4) * 4;
+        uint32_t md = w + 64 + off, ed = w + eoff, gm = g + 128;
+        volatile tt_l1_ptr uint32_t* ge = w32(g);
+        for (uint32_t t = 0; t < 16; ++t, gm += 128, md += KV_TB, ed += KV_TB, ge += 2) {
+#if !(QSA_K1DBG & 1)
+            noc_async_read_one_packet_with_state(gm, md);
+            noc_async_read_one_packet_with_state(gm + 64, md + 256);
+#endif
+#if !(QSA_K1DBG & 2)
+            const uint32_t e0 = ge[0], e1 = ge[1];
+            *w32(ed) = e0;
+            *w32(ed + 16) = e1;
+#endif
+        }
+    }
+}
+#endif
+
 __attribute__((noinline)) void br_attend(Ctx& x) {
     const Plan& p = *x.pl;
     const uint32_t lo = p.ch_lo(x.a.me), hi = p.ch_lo(x.a.me + 1);
@@ -851,6 +921,69 @@ __attribute__((noinline)) void br_attend(Ctx& x) {
             ocb_reserve_back(CB_MASK, 1);
             rd(x.cst.get_noc_addr(C_MASKV + vlast), get_write_ptr(CB_MASK), T32);
         }
+#if QSA_KV_BFP8
+        // K1-3: per chunk, the 8 group pages (+ the filler group) land raw past the tile ring, then become the 16
+        // bfp8_b tiles of the chunk (kv_shuffle); pushed whole, the TRISC unpacks chunk j while chunk j + 1 gathers
+        (void)kvo;
+        const uint32_t raw = kvb + 16 * QSA_KVR * KV_TB;
+        // chunk kk's raw group pages (+ the filler group); returns the valid rows per slot (3 bits each)
+        auto issue_raw = [&](uint32_t kk) -> uint32_t {
+            uint32_t vv = 0x924924;  // all 4
+            if (up.sparse() && kk < 64) {
+                volatile tt_l1_ptr uint32_t* sl = w32(x.scr + SCR_SELL);
+                for (uint32_t j = 0; j < 8; ++j) {
+                    const uint32_t g = sl[8 * (kk - k0) + j];
+#if !(QSA_K1DBG & 4)
+                    rd(x.kv.get_noc_addr(g >> 1, (g & 1) * KV_GP), raw + j * KV_GP, KV_GP);
+#endif
+                }
+                return vv;
+            }
+            const uint32_t g0 = up.sparse() ? up.cg : 8 * kk;
+            const uint32_t t0 = 4 * g0;
+            const uint32_t v = up.n - t0 < 32 ? up.n - t0 : 32;
+            bool fill = false;
+            for (uint32_t j = 0; j < 8; ++j) {
+                const uint32_t tj = t0 + 4 * j;
+                const uint32_t vj = v > 4 * j ? (v - 4 * j < 4 ? v - 4 * j : 4) : 0;
+                vv = (vv & ~(7u << (3 * j))) | (vj << (3 * j));
+                fill = fill || vj < 4;
+                if (vj > 0) {
+                    const uint32_t g = bt_of(u, tj / BLOCK_TOK) * PAGES_PER_BLOCK + (tj % BLOCK_TOK) / 4;
+                    rd(x.kv.get_noc_addr(g >> 1, (g & 1) * KV_GP), raw + j * KV_GP, KV_GP);
+                }
+            }
+            if (fill) {  // the current token's group (valid, finite rows for the invalid ones)
+                const uint32_t g = bt_of(u, pos / BLOCK_TOK) * PAGES_PER_BLOCK + (pos % BLOCK_TOK) / 4;
+                rd(x.kv.get_noc_addr(g >> 1, (g & 1) * KV_GP), raw + 8 * KV_GP, KV_GP);
+            }
+            return vv;
+        };
+        // chunk kk + 1's DRAM reads are issued as soon as chunk kk is pushed, before waiting for a free ring slot
+        uint32_t vv = k0 < k1 ? issue_raw(k0) : 0;
+        for (uint32_t kk = k0; kk < k1; ++kk) {
+            ocb_reserve_back(CB_KVRM, 16);
+            noc_async_read_barrier();
+#if defined(QSA_DBG_NOGATHER)
+            ocb_push_back(CB_KVRM, 16);  // timing experiment only: whatever L1 holds
+            if (kk + 1 < k1) {
+                vv = issue_raw(kk + 1);
+            }
+            continue;
+#endif
+#if !(QSA_K1DBG & 16)
+            invalidate_l1_cache();
+#endif
+#if !(QSA_K1DBG & 8)
+            kv_shuffle(get_write_ptr(CB_KVRM), raw, vv, pos % 4);
+#endif
+            noc_async_read_barrier();
+            ocb_push_back(CB_KVRM, 16);
+            if (kk + 1 < k1) {
+                vv = issue_raw(kk + 1);
+            }
+        }
+#else
         uint32_t kk = k0;
         for (uint32_t jp = 0;; ++jp) {
             for (; kk < k1 && kk - k0 < jp + QSA_KVR; ++kk) {
@@ -922,6 +1055,7 @@ __attribute__((noinline)) void br_attend(Ctx& x) {
 #endif
             ocb_push_back(CB_KVRM, 16);
         }
+#endif
         if (masked) {
             noc_async_read_barrier();
             ocb_push_back(CB_MASK, 1);
@@ -1167,9 +1301,44 @@ __attribute__((noinline)) void nc_pro2(Ctx& x, uint32_t u, uint32_t mask) {
         }
         noc_async_read_barrier();
         ocb_pop_front(cb, 8);
+#if QSA_KV_BFP8
+        {  // read-modify-write of this half's spans of the group page: exponents [64 part, + 64), mantissas
+           // [128 + 1024 part, + 1024) (4 tokens interleaved; the other half's bytes are not touched)
+            invalidate_l1_cache();
+            const uint32_t g = x.R_own * PAGES_PER_BLOCK + (pos % BLOCK_TOK) / 4, r = pos % 4, st = x.scr + SCR_OROW;
+            const uint32_t pg = g >> 1, go = (g & 1) * KV_GP;
+            rd(x.kv.get_noc_addr(pg, go + 64 * part), st, 64);
+            rd(x.kv.get_noc_addr(pg, go + 128 + 1024 * part), st + 64, 1024);
+            // encode while the page reads fly: mantissa words and exponents into scratch past the page span
+            const uint32_t enc = st + 1088;  // 16 x 16 B mantissas + 16 exponent words (SCR_OROW has 2 KiB)
+            for (uint32_t bb = 0; bb < 16; ++bb) {
+                w32(enc + 256)[bb] = bfp8_enc16w(w32(dst) + bb * 8, w32(enc + bb * 16));
+            }
+            noc_async_read_barrier();
+            invalidate_l1_cache();
+            volatile tt_l1_ptr uint8_t* s8 = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(st);
+            for (uint32_t bb = 0; bb < 16; ++bb) {
+                volatile tt_l1_ptr uint32_t* ms = w32(enc + bb * 16);
+                volatile tt_l1_ptr uint32_t* md = w32(st + 64 + bb * 64 + r * 16);
+                md[0] = ms[0];
+                md[1] = ms[1];
+                md[2] = ms[2];
+                md[3] = ms[3];
+                s8[bb * 4 + r] = w32(enc + 256)[bb];
+            }
+            wr(st, x.kv.get_noc_addr(pg, go + 64 * part), 64);
+            wr(st + 64, x.kv.get_noc_addr(pg, go + 128 + 1024 * part), 1024);
+            noc_async_write_barrier();  // st is reused by the next half
+        }
+#else
+#if QSA_KV_FQ
+        invalidate_l1_cache();
+        fq_row(w32(dst));
+#endif
         wr(dst,
            x.kv.get_noc_addr(x.R_own * PAGES_PER_BLOCK + (pos % BLOCK_TOK) / 4, (pos % 4) * ROW + 512 * part),
            512);  // fmt: skip
+#endif
         ocb_wait_front(part ? CB_G : CB_Q32, 8);
     }
     noc_async_write_barrier();

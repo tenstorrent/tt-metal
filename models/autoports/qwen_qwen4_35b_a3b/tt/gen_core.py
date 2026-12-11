@@ -31,9 +31,16 @@ import torch
 VB = 1024  # vLLM attention block (tokens); chosen by get_kv_cache_spec (GDN state page <= attention page)
 BLOCK_TOK = 128  # device QSA block (tokens)
 DEV_PER_VB = VB // BLOCK_TOK  # 8
-PAGES_PER_DEV_BLOCK = 32  # kv pages (4 tokens each) per device block
-PAGES_PER_VB = DEV_PER_VB * PAGES_PER_DEV_BLOCK  # 256 pages = 1 MiB
-KV_PAGE = 4096  # kv row: 4 tokens x 512 bf16 (k | v of the chip's KV head)
+# K1 (tbperf) QWEN4_KV_FMT=bfp8: QSA k | v rows in bfp8_b, 2 groups (4 tokens each, 2304 B: tt/kvfmt.py) per 4608-B kv
+# page (16 pages per device block, 128 per vLLM block = 589824 B >= the GDN state 561152 B: S tile k = page k bytes
+# 0..4095, conv-record unit u (512 B) = page u bytes 4096..4607). bf16 (release): 1 group per 4096-B page.
+KV_FMT = os.environ.get("QWEN4_KV_FMT", "bf16")
+assert KV_FMT in ("bf16", "bfp8"), KV_FMT
+KV_BFP8 = KV_FMT == "bfp8"
+KV_PAGE = 4608 if KV_BFP8 else 4096
+GROUPS_PER_PAGE = 2 if KV_BFP8 else 1
+PAGES_PER_DEV_BLOCK = 32 // GROUPS_PER_PAGE  # kv pages per device block (32 groups)
+PAGES_PER_VB = DEV_PER_VB * PAGES_PER_DEV_BLOCK  # 256 x 4096 = 1 MiB | 128 x 4608
 S_TILES = 8 * 16  # fp32 [8, 128, 128] = 128 tiles of 4096 B
 REC_ROWS, REC_PAGE = 8, 1152 * 4  # conv records per slot: 8 rows of 4608 B
 REC_UNIT = 512  # copy unit for records (4608 = 9 x 512, 4096 = 8 x 512: no unit straddles a page)
@@ -66,6 +73,18 @@ def device_bt(page_table: torch.Tensor, max_blocks: int, rows: int = 32) -> torc
     return out
 
 
+def rec_loc(r: int, q: int):
+    """(page within the vLLM block's region, byte offset) of conv record row r, 512-B unit q of a GDN state"""
+    if KV_BFP8:  # unit u = r * 9 + q in the 512-B tail of page u (S tile k = page k bytes 0 .. 4095)
+        return r * (REC_PAGE // REC_UNIT) + q, 4096
+    off = S_TILES * KV_PAGE + r * REC_PAGE + q * REC_UNIT
+    return off // KV_PAGE, off % KV_PAGE
+
+
+assert S_TILES * 4096 + REC_ROWS * REC_PAGE <= PAGES_PER_VB * KV_PAGE
+assert not KV_BFP8 or (REC_ROWS * REC_PAGE // REC_UNIT <= PAGES_PER_VB and KV_PAGE - 4096 == REC_UNIT)
+
+
 def state_copy_entries(slot: int, block: int, to_block: bool):
     """page-copy table entries (src_page, src_off, dst_page, dst_off) moving slot `slot`'s GDN state rows to vLLM block
     `block`'s region of a kv tensor (to_block) or back.  Returns (S entries [128, 4] unit 4096, rec entries [72, 4] unit
@@ -75,8 +94,8 @@ def state_copy_entries(slot: int, block: int, to_block: bool):
     rec = []
     for r in range(REC_ROWS):
         for q in range(REC_PAGE // REC_UNIT):
-            off = S_TILES * KV_PAGE + r * REC_PAGE + q * REC_UNIT
-            rec.append([REC_ROWS * slot + r, q * REC_UNIT, base + off // KV_PAGE, off % KV_PAGE])
+            pg, off = rec_loc(r, q)
+            rec.append([REC_ROWS * slot + r, q * REC_UNIT, base + pg, off])
     rec = torch.tensor(rec, dtype=torch.int64)
     if not to_block:
         s, rec = s[:, [2, 3, 0, 1]], rec[:, [2, 3, 0, 1]]
@@ -110,8 +129,8 @@ def xfer_table(layers: list, to_block: bool | None):
                 if to_block is None:
                     ent.append((*slot, r_a, REC_PAGE, r | (K_R_B << 28), q * REC_UNIT | (REC_UNIT << 16)))
                     continue
-                off = S_TILES * KV_PAGE + r * REC_PAGE + q * REC_UNIT
-                blk = (kv_a, KV_PAGE, (off // KV_PAGE) | (K_BLOCK << 28), off % KV_PAGE)
+                pg, off = rec_loc(r, q)
+                blk = (kv_a, KV_PAGE, pg | (K_BLOCK << 28), off)
                 src, dst = (slot, blk) if to_block else (blk, slot)
                 ent.append((*src, dst[0], dst[1], dst[2], dst[3] | (REC_UNIT << 16)))
     return torch.tensor(ent, dtype=torch.int64)
@@ -292,7 +311,9 @@ def ngram_ctx(history, pos: int):
 # ---------------------------------------------------------------------------------------------------------- DRAM
 GIB = 1 << 30
 DRAM_PER_CHIP = 4_238_786_944 * 8  # DRAM bank size x 8 with the served config (256 MiB trace region): 33.91 GB
-KV_BYTES_PER_TOKEN_LAYER = 1024 + 64  # kv row share (512 bf16) + kc row share (128 bf16 per 4 tokens)
+KV_BYTES_PER_TOKEN_LAYER = (
+    KV_PAGE // (4 * GROUPS_PER_PAGE) + 64
+)  # kv row share (1024 | 576 bfp8) + kc (128 bf16 / 4 tok)
 N_QSA = 10
 N_GDN = 30
 GDN_SLOT_BYTES = S_TILES * 4096 + REC_ROWS * REC_PAGE  # 561152 per layer per slot
@@ -318,6 +339,8 @@ def dram_variant() -> str:
         v.append("ple_bfp8")
     if os.environ.get("QWEN4_KV8", "0") == "1":
         v.append("kv8")
+    if KV_BFP8:  # K1 (tbperf): QWEN4_KV_FMT=bfp8
+        v.append("kv_bfp8")
     return "+".join(v)
 
 
@@ -450,11 +473,19 @@ def qsa_pool_cap(buckets, max_seqs: int, max_len: int, prefix_caching: bool = Tr
     B 2-7 are capped here: they stay on QMK_QSA_MIN_CORES (23) cores whatever the context (layer.py); B 1 takes 64
     cores for long context, B 8-16 have 64. vLLM's blocks on top of the pool (vllm_extra_blocks) count against it"""
     nc = int(os.environ.get("QMK_QSA_MIN_CORES", 23))
+    # QMK_QSA_LONG_MAXB (tt/mk/qsa_stage.qsa_long_maxb, default 4) puts the B 2..4 stacks on 59 QSA cores, which admit
+    # far more than any DRAM pool; the cap still uses the 23-core limit unless QWEN4_POOL_LONG_CORES=1, so the served
+    # pools stay the release ones (a larger pool, e.g. 8@262144 563200 -> 662528 from the DRAM measurement, is a
+    # separate change that needs its own DRAM check)
+    long_maxb = int(os.environ.get("QMK_QSA_LONG_MAXB", "4")) if os.environ.get("QWEN4_POOL_LONG_CORES") == "1" else 1
     cap = None
     for b in buckets:
-        if not 2 <= b <= 7 or b * max_len <= 0:
+        if b < 2 or b * max_len <= 0:
             continue
-        lim = (qsa_max_tile_rows(b, max(b, nc)) - b) * QSA_BLOCK_TOK  # tokens in flight the stack admits
+        # B >= 8 stacks: up to 64 QSA cores, but 59 seen on the 1x4 mesh (tbperf A integ_v3: 8@524288 at pool 1611776
+        # refused at start, "B=8 on 59 QSA cores ... ~1473536 tokens"); count them at 59, the generator's own check is exact
+        ncb = 59 if b >= 8 else (max(nc, 59) if b <= long_maxb else nc)
+        lim = (qsa_max_tile_rows(b, max(b, ncb)) - b) * QSA_BLOCK_TOK  # tokens in flight the stack admits
         if b * max_len <= lim:
             continue
         blocks = lim // VB - vllm_extra_blocks(max_seqs, prefix_caching)

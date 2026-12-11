@@ -414,9 +414,26 @@ QSA_OP void op_attend(uint32_t nch, bool masked, bool popq) {
         cb_reserve_back(CB_KV, 16);
         reconfig_data_format_srca(CB_KVRM);
         pack_reconfig_data_format(CB_KV);
+#if QSA_KV_BFP8
+        // K1-3: the chunk arrives as 16 bfp8_b tiles: unpack-copy to bf16 (exact: bfp8_b values are bf16 values)
+        copy_init(CB_KVRM);
+        for (uint32_t q = 0; q < 16; q += 4) {
+            tile_regs_acquire();
+            for (uint32_t d = 0; d < 4; ++d) {
+                copy_tile(CB_KVRM, q + d, d);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t d = 0; d < 4; ++d) {
+                pack_tile(d, CB_KV);
+            }
+            tile_regs_release();
+        }
+#else
         tilize_init(CB_KVRM, 16, CB_KV);
         tilize_block(CB_KVRM, 16, CB_KV);
         tilize_uninit(CB_KVRM, CB_KV);
+#endif
         cb_push_back(CB_KV, 16);
         cb_pop_front(CB_KVRM, 16);
         cb_wait_front(CB_KV, 16 * (i + 1));
@@ -725,6 +742,13 @@ QSA_OP void qsa_trisc_loop() {
 
 // DIET2 >= 2: CBs at offsets inside their region (once per kernel, before any CB use; the builder entry calls it too)
 ALWI void qsa_tc_shift() {
+#if QSA_KV_BFP8
+    UNPACK(({  // KVRM: a ring of 16 KVR bfp8_b tiles at the region base (qsa_dm.hpp qsa_cb_shift)
+        get_local_cb_interface(CB_KVRM).fifo_page_size = KV_TB >> cb_addr_shift;
+    }));
+    PACK(({ get_local_cb_interface(CB_KVRM).fifo_page_size = KV_TB >> cb_addr_shift; }));
+    tc_shift(CB_KVRM, 0, 16 * QSA_KVR * KV_TB);
+#endif
     if constexpr (QSA_CBOFF_XQK != 0) {
         tc_shift(CB_XQK, QSA_CBOFF_XQK, QSA_CBSZ_XQK);
     }

@@ -77,6 +77,13 @@ def rnd(t, dtype):
     return t.to(dtype).float() if dtype is not None else t.float()
 
 
+KV_ROUND = None  # tests (K1, tbperf): the cache format's rounding of kv rows [.., 512] after store_dtype (bfp8_b)
+
+
+def _kvr(t):
+    return KV_ROUND(t) if KV_ROUND is not None else t
+
+
 class Weights:
     """Per-chip QSA norm weights (fp32): q_norm, k_norm [256]; indexer q_layernorm, k_layernorm [128]."""
 
@@ -128,7 +135,7 @@ def prefill_user(k_raw, v, kix_raw, w: Weights, store_dtype=torch.bfloat16):
     L = k_raw.shape[0]
     c, s = rope_cos_sin(torch.arange(L))
     k = rope(rms(k_raw, w.k_norm), c, s)
-    kv = rnd(torch.cat([k, v.float()], -1), store_dtype)
+    kv = _kvr(rnd(torch.cat([k, v.float()], -1), store_dtype))
     cg = L // GROUP
     kc = compress(kix_raw[: cg * GROUP].reshape(cg, GROUP, IXD), torch.arange(cg) * GROUP, w, store_dtype)
     tail = torch.zeros(GROUP, IXD)
@@ -164,7 +171,7 @@ def decode_step(x, caches, w: Weights, store_dtype=torch.bfloat16, sel_override=
         q = rope(rms(q, w.q_norm), c, s)
         k = rope(rms(x[b, K0 : K0 + HD], w.k_norm), c, s)
         v = x[b, V0 : V0 + HD]
-        uc.kv = torch.cat([uc.kv, rnd(torch.cat([k, v]), store_dtype)[None]], 0)
+        uc.kv = torch.cat([uc.kv, _kvr(rnd(torch.cat([k, v]), store_dtype))[None]], 0)
         # indexer
         qi = rope(rms(x[b, IQ0 : IQ0 + NIX * IXD].reshape(NIX, IXD), w.iq_norm), c, s)
         uc.tail = uc.tail.clone()

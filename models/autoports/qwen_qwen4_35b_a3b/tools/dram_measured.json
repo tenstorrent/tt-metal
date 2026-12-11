@@ -55,6 +55,21 @@
   "total_bytes": 33910295552,
   "variant": "ple_bfp8"
  },
+ "4@1048576/ple_bfp8+kv_bfp8": {
+  "kv_bytes_per_token": 6400,
+  "max_model_len": 1048576,
+  "min_free_bytes": 3083066880,
+  "min_largest_free_bytes": 3034152448,
+  "num_vblocks": 1213,
+  "peak_alloc_bytes": 30865628672,
+  "pool_tokens": 1212416,
+  "samples": 611885,
+  "source": "tbperf A integ_v3 (integ_v2 327ba74c159 + QWEN4_PLE_FMT=bfp8) KV bfp8, 4 seats @1M, 59-core, c1_bfp8m incl. a 1M cold prefill",
+  "steady_bytes": 27766799872,
+  "tag": "prefill",
+  "total_bytes": 33948695552,
+  "variant": "ple_bfp8+kv_bfp8"
+ },
  "8": {
   "kv_bytes_per_token": 10880,
   "min_free_bytes": 1424400384,
@@ -67,6 +82,21 @@
   "steady_bytes": 31264730112,
   "tag": "release",
   "total_bytes": 33910295552
+ },
+ "8@1048576/ple_bfp8+kv_bfp8": {
+  "kv_bytes_per_token": 6400,
+  "max_model_len": 1048576,
+  "min_free_bytes": 3353422848,
+  "min_largest_free_bytes": 2941320192,
+  "num_vblocks": 1439,
+  "peak_alloc_bytes": 30595272704,
+  "pool_tokens": 1415168,
+  "samples": 736158,
+  "source": "tbperf A p05t06 m8_1m (integ_v4, 8@1048576, pool 1415168, 1M cold + 1.01M hit + 7x40K)",
+  "steady_bytes": 28617576448,
+  "tag": "prefill",
+  "total_bytes": 33948695552,
+  "variant": "ple_bfp8+kv_bfp8"
  },
  "8@172032": {
   "kv_bytes_per_token": 10880,
@@ -105,5 +135,35 @@
   "steady_bytes": 30098542592,
   "tag": "prefill",
   "total_bytes": 33948695552
+ },
+ "8@524288/kv_bfp8": {
+  "kv_bytes_per_token": 6400,
+  "max_model_len": 524288,
+  "min_free_bytes": 1464413184,
+  "min_largest_free_bytes": 976224256,
+  "num_vblocks": 976,
+  "peak_alloc_bytes": 32484282368,
+  "pool_tokens": 941056,
+  "samples": 680066,
+  "source": "tbperf A K1-5 integ_v2 3d951b79232 bfp8 KV, 8 seats, B 1/2/4 59-core",
+  "steady_bytes": 30226010112,
+  "tag": "prefill",
+  "total_bytes": 33948695552,
+  "variant": "kv_bfp8"
+ },
+ "8@524288/ple_bfp8+kv_bfp8": {
+  "kv_bytes_per_token": 6400,
+  "max_model_len": 524288,
+  "min_free_bytes": 3230981120,
+  "min_largest_free_bytes": 2491888640,
+  "num_vblocks": 1439,
+  "peak_alloc_bytes": 30717714432,
+  "pool_tokens": 1415168,
+  "samples": 445017,
+  "source": "tbperf A integ_v3 KV bfp8 + PLE bfp8, 8 seats @524288, 59-core, c1_bfp8p (k1 matrix, 4x230K, 0 preemptions)",
+  "steady_bytes": 28459474944,
+  "tag": "prefill",
+  "total_bytes": 33948695552,
+  "variant": "ple_bfp8+kv_bfp8"
  }
 }

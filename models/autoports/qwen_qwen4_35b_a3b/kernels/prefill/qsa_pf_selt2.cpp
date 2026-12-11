@@ -346,6 +346,187 @@ void kernel_main() {
         });
     };
 #endif
+#if defined(QSA_PF_SELBM) && defined(QSA_PF_LONG)
+    // QSA_PF_SELBM prefilter (mode 1): t = the lower bound of the 16-bit bin of the 512th largest 32-group block
+    // maximum, so >= 512 keys are >= t and the row's 512th largest key is >= t; the keys >= t (one cheap pass) then
+    // go through select_row_long's digits, tie rule and bit predicate: every key at or above the threshold is in the
+    // list, so the same b1, d1, d2, tau, gcut and bits. false = not applicable (< 512 blocks, > BMX blocks, or more
+    // than CCB keys >= t): the caller runs select_row_long
+    constexpr uint32_t BMX = 8192;   // block maxima per row (cg < 262144)
+    constexpr uint32_t CCB = 16384;  // keys >= t kept (group, key): 512 whole blocks fit
+    volatile tt_l1_ptr uint32_t* bm = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(neg_a + 2048);
+    volatile tt_l1_ptr uint32_t* sg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(neg_a + 2048 + BMX * 4);
+    volatile tt_l1_ptr uint32_t* sk = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(neg_a + 2048 + BMX * 4 + CCB * 4);
+    auto select_row_bm = [&](uint32_t i, uint32_t cg, uint32_t u, uint32_t& tau, uint32_t& gcut) -> bool {
+        const uint32_t nbk = (cg + 31) / 32;
+        if (nbk < TOPK || nbk > BMX) {
+            return false;
+        }
+        // plain (non-volatile) unrolled loads: the chunk is complete after stream's read barrier (the compiler
+        // barrier keeps the loads after it). max over nk(key) == the signed max from 0 (negative keys are < 0)
+        stream(i, cg, [&](uint32_t g0, uint32_t n, volatile tt_l1_ptr uint32_t* kk) {
+            asm volatile("" ::: "memory");
+            const int32_t* k = reinterpret_cast<const int32_t*>(const_cast<const uint32_t*>(kk));
+            uint32_t x0 = 0;
+            for (; x0 + 32 <= n; x0 += 32) {
+                const int32_t* p = k + x0;
+                int32_t m0 = 0, m1 = 0, m2 = 0, m3 = 0;
+#pragma GCC unroll 8
+                for (uint32_t x = 0; x < 32; x += 4) {
+                    const int32_t a0 = p[x], a1 = p[x + 1], a2 = p[x + 2], a3 = p[x + 3];
+                    m0 = a0 > m0 ? a0 : m0;
+                    m1 = a1 > m1 ? a1 : m1;
+                    m2 = a2 > m2 ? a2 : m2;
+                    m3 = a3 > m3 ? a3 : m3;
+                }
+                m0 = m1 > m0 ? m1 : m0;
+                m2 = m3 > m2 ? m3 : m2;
+                bm[(g0 + x0) / 32] = static_cast<uint32_t>(m2 > m0 ? m2 : m0);
+            }
+            if (x0 < n) {
+                int32_t m = 0;
+                for (uint32_t x = x0; x < n; x++) {
+                    m = k[x] > m ? k[x] : m;
+                }
+                bm[(g0 + x0) / 32] = static_cast<uint32_t>(m);
+            }
+        });
+        uint32_t bmin = 0xFFFF, bmax = 0;
+        for (uint32_t b = 0; b < nbk; b++) {
+            const uint32_t d = bm[b] >> 16;
+            h32[d]++;
+            bmin = d < bmin ? d : bmin;
+            bmax = d > bmax ? d : bmax;
+        }
+        uint32_t cum = 0, bt = bmax;
+        while (true) {
+            cum += h32[bt];
+            if (cum >= TOPK) {
+                break;
+            }
+            bt--;
+        }
+        for (uint32_t b = bmin; b <= bmax; b++) {
+            h32[b] = 0;
+        }
+        // second digit of the threshold among bin bt's block maxima (>= 512 maxima stay >= t)
+        for (uint32_t b = 0; b < 256; b++) {
+            h8[b] = 0;
+        }
+        uint32_t above = 0;
+        for (uint32_t b = 0; b < nbk; b++) {
+            const uint32_t d = bm[b] >> 16;
+            if (d == bt) {
+                h8[(bm[b] >> 8) & 0xFF]++;
+            } else if (d > bt) {
+                above++;
+            }
+        }
+        uint32_t needb = TOPK - above;
+        const uint32_t db = top_bin(h8, 256, needb);
+        const uint32_t t = (bt << 16) | (db << 8);
+        if (t == 0) {  // every key qualifies (negative keys count as 0): the full path
+            return false;
+        }
+        // keys >= t (t > 0, so a signed compare drops the negative keys, as nk would map them to 0 < t)
+        uint32_t ns = 0;
+        const int32_t ts = static_cast<int32_t>(t);
+        stream(i, cg, [&](uint32_t g0, uint32_t n, volatile tt_l1_ptr uint32_t* kk) {
+            asm volatile("" ::: "memory");
+            const int32_t* k = reinterpret_cast<const int32_t*>(const_cast<const uint32_t*>(kk));
+            uint32_t x = 0;
+            for (; x + 4 <= n; x += 4) {
+                const int32_t a0 = k[x], a1 = k[x + 1], a2 = k[x + 2], a3 = k[x + 3];
+                if ((a0 >= ts) | (a1 >= ts) | (a2 >= ts) | (a3 >= ts)) {
+                    const int32_t aa[4] = {a0, a1, a2, a3};
+                    for (uint32_t e = 0; e < 4; e++) {
+                        if (aa[e] >= ts) {
+                            if (ns < CCB) {
+                                sg[ns] = g0 + x + e;
+                                sk[ns] = static_cast<uint32_t>(aa[e]);
+                            }
+                            ns++;
+                        }
+                    }
+                }
+            }
+            for (; x < n; x++) {
+                if (k[x] >= ts) {
+                    if (ns < CCB) {
+                        sg[ns] = g0 + x;
+                        sk[ns] = static_cast<uint32_t>(k[x]);
+                    }
+                    ns++;
+                }
+            }
+        });
+        if (ns > CCB) {
+            return false;
+        }
+        bmin = 0xFFFF;
+        bmax = 0;
+        for (uint32_t c = 0; c < ns; c++) {
+            const uint32_t d = sk[c] >> 16;
+            h32[d]++;
+            bmin = d < bmin ? d : bmin;
+            bmax = d > bmax ? d : bmax;
+        }
+        uint32_t need = TOPK;
+        uint32_t b1 = bmax;
+        while (h32[b1] < need) {
+            need -= h32[b1];
+            b1--;
+        }
+        for (uint32_t b = bmin; b <= bmax; b++) {
+            h32[b] = 0;
+        }
+        for (uint32_t b = 0; b < 512; b++) {
+            h8[b] = 0;
+        }
+        for (uint32_t c = 0; c < ns; c++) {
+            const uint32_t key = sk[c];
+            if ((key >> 16) == b1) {
+                h8[(key >> 8) & 0xFF]++;
+            }
+        }
+        const uint32_t d1 = top_bin(h8, 256, need);
+        const uint32_t pre = (b1 << 8) | d1;
+        for (uint32_t c = 0; c < ns; c++) {
+            const uint32_t key = sk[c];
+            if ((key >> 8) == pre) {
+                h8[256 + (key & 0xFF)]++;
+            }
+        }
+        const uint32_t d2 = top_bin(h8 + 256, 256, need);
+        tau = (b1 << 16) | (d1 << 8) | d2;
+        uint32_t cnt = 0;
+        for (uint32_t c = 0; c < ns; c++) {
+            if (sk[c] == tau && ++cnt == need) {
+                gcut = sg[c];
+                break;
+            }
+        }
+        // the bit row (words of groups 0 .. cg - 1), LCH groups per write as select_row_long
+        uint32_t c = 0;
+        for (uint32_t g0 = 0; g0 < cg; g0 += LCH) {
+            const uint32_t n = cg - g0 < LCH ? cg - g0 : LCH;
+            const uint32_t nw = (n + 31) / 32;
+            noc_async_write_barrier();  // the previous piece's words are out
+            for (uint32_t w = 0; w < nw; w++) {
+                bwb[w] = 0;
+            }
+            for (; c < ns && sg[c] < g0 + n; c++) {
+                const uint32_t key = sk[c];
+                if (key > tau || (key == tau && sg[c] <= gcut)) {
+                    const uint32_t x = sg[c] - g0;
+                    bwb[x / 32] |= 1u << (x % 32);
+                }
+            }
+            noc_async_write(bwb_a, pg(bits_addr, bwp * 4, u, (g0 / 32) * 4), nw * 4);
+        }
+        return true;
+    };
+#endif
 
     const uint32_t ntr = nrows / 32;
     if (mode == 1) {
@@ -365,7 +546,10 @@ void kernel_main() {
             if (cg > TOPK && !(phase & 1)) {
                 sparse = 1;
 #if defined(QSA_PF_LONG)
-                select_row_long(i, cg, u, tau, gcut);
+#if defined(QSA_PF_SELBM)
+                if (!select_row_bm(i, cg, u, tau, gcut))
+#endif
+                    select_row_long(i, cg, u, tau, gcut);
 #else
                 select_row(i, cg, bits + slot * bw, tau, gcut);
 #endif

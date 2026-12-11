@@ -548,6 +548,25 @@ def run(args):
                                               [(toks[q - 2], toks[q - 1]) for q in pos] + [(0, 0)] * (32 - B),
                                               list(range(32)), [0.0] * 32, [32] * 32, [1.0] * 32))  # fmt: skip
             res["distinct"] = True
+        if (
+            args.long_logits
+        ):  # wsb F2: N steps at the --time-pos rows (random-filled caches: the sparse path), logits saved
+            lsv = []
+            ds.run()
+            ttnn.synchronize_device(mesh)
+            if args.trace and not traced:
+                ds.capture()
+                traced = True
+            for _ in range(args.long_steps):
+                ds.replay(blocking=True) if traced else ds.run()
+                ttnn.synchronize_device(mesh)
+                lsv.append(torch.cat([HS.read_logits(ds.head.hd, B, c) for c in range(HS.NCHIP)], 1).clone())
+            lsv = torch.stack(lsv)
+            torch.save(lsv, args.long_logits)
+            fin_ok = bool(torch.isfinite(lsv).all())
+            ok &= fin_ok
+            print(f"[long-logits] {args.long_steps} steps at pos {args.time_pos} B={B}: finite {fin_ok}, top1 row 0 "
+                  f"{lsv[:, 0].argmax(-1).tolist()} -> {args.long_logits}", flush=True)  # fmt: skip
         # ---- timing (state keeps advancing: numbers only)
         n = args.time_iters
         ds.run()
@@ -634,6 +653,8 @@ def main():
         help="--cross-pos: load every row's full block table once (no page-table reloads)",
     )
     p.add_argument("--cross-every", type=int, default=25, help="--cross-pos: sync + progress line every N steps")
+    p.add_argument("--long-logits", default=None, help="--head --time-pos: --long-steps steps there, logits saved")
+    p.add_argument("--long-steps", type=int, default=8)
     p.add_argument("--per-layer", action="store_true", help="diagnostic: stream pcc after every layer (host dispatch)")
     p.add_argument("--forced", action="store_true", help="--per-layer: each layer's input = its golden stream_in")
     ok = run(p.parse_args())

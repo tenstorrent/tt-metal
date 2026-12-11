@@ -832,13 +832,15 @@ class Qwen4Generator:
         for g0 in range(0, len(ids), G):
             grp = ids[g0 : g0 + G]
             grp = grp + [grp[-1]] * (G - len(grp))
-            kv_ent = torch.tensor([[0, 0, b * GC.PAGES_PER_VB + k, 0] for b in grp for k in range(GC.PAGES_PER_VB)])
+            ku = GC.KV_PAGE // GC.GROUPS_PER_PAGE  # (bfp8: 2 x 2304 B per 4608-B page; bf16: 4096)
+            kv_ent = torch.tensor([[0, 0, b * GC.PAGES_PER_VB + k, o] for b in grp for k in range(GC.PAGES_PER_VB)
+                                   for o in range(0, GC.KV_PAGE, ku)])  # fmt: skip
             kc_ent = torch.tensor([[0, 0, 32 * b + k, 0] for b in grp for k in range(32)])
             tkv = self.copier.table(None, kv_ent)
             tkc = self.copier.table(None, kc_ent)
             for L in QSA_LAYERS:
                 t = self.state.qsa[L]
-                self.copier.copy(self.zero_src, t["kv"], tkv, 4096, 4096, 4096)
+                self.copier.copy(self.zero_src, t["kv"], tkv, ku, 4096, GC.KV_PAGE)
                 self.copier.copy(self.zero_src, t["kc"], tkc, 2048, 4096, 2048)
             ttnn.deallocate(tkv[0])
             ttnn.deallocate(tkc[0])

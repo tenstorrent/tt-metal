@@ -23,7 +23,20 @@ constexpr uint32_t GROUP = 4;
 constexpr uint32_t TOPK_G = 512;          // groups selected (2048 tokens)
 constexpr uint32_t BLOCK_TOK = 128;       // KV block (vLLM block_size): 128 tokens
 constexpr uint32_t PAGES_PER_BLOCK = 32;  // KV pages (one group of 4 tokens, 4 KiB) per block
+#ifndef QSA_KV_BFP8
+#define QSA_KV_BFP8 0
+#endif
+#if QSA_KV_BFP8
+// K1 (tbperf) QWEN4_KV_FMT=bfp8: a kv page holds 2 bfp8_b group pages (tt/kvfmt.py): group id g (= block * 32 + group,
+// as the selection ids) is page g / 2 at byte (g % 2) * KV_GP; in a group page: exponents at (t * 2 + h) * 4 + r,
+// mantissas at 128 + (t * 2 + h) * 64 + r * 16 + c (tile t, face column half h, token r, dim c)
+constexpr uint32_t KV_PAGE = 4608;
+constexpr uint32_t KV_GP = 2304;
+constexpr uint32_t KV_TB = 1088;  // bfp8_b tile: 64 B exponents (face f row i at f * 16 + i), 4 x 256 B mantissas
+#else
 constexpr uint32_t KV_PAGE = 4096;        // 4 tokens x (k 256 | v 256) bf16
+#endif
+#include "models/autoports/qwen_qwen4_35b_a3b/kernels/stages/kv_bfp8.hpp"
 constexpr uint32_t ROW = 1024;            // one token row
 constexpr uint32_t KC_TILES = 4;          // compressed-key tiles per tile row (128 dims)
 #ifndef QSA_DIET2
@@ -186,6 +199,12 @@ struct Plan {
             p.n = ps >= 0 ? static_cast<uint32_t>(ps) + 1 : 0;
             p.cg = p.n / GROUP;
             p.ntr = p.cg > TOPK_G ? (p.cg + 31) / 32 : 0;
+#if defined(QSA_DBG_QUARTER)  // timing ablation: score / top-k over the first quarter of the tile rows (the per-chip
+                              // key work of an indexer split by sequence over 4 chips, without its exchange)
+            if (p.ntr > 4 * (TOPK_G / 32 + 1)) {
+                p.ntr = (p.ntr + 3) / 4;
+            }
+#endif
             p.nch = !p.active() ? 0 : (p.sparse() ? TOPK_G / 8 + ((p.n % GROUP) ? 1 : 0) : (p.n + 31) / 32);
             TR += p.ntr;
             CH += p.nch;
@@ -315,6 +334,146 @@ struct Plan {
         return B;
     }
 };
+
+// K1-0 fake-quant (QSA_KV_FQ, workstream A tbperf): the owner's new k or v row (256 bf16, natural dim order) is rounded
+// in place to an 8-bit format's value grid and stored as bf16 (layout unchanged). 0: off (release), 1: bfp8_b (one
+// shared exponent per 16 consecutive dims = a tile face row of a [tokens, dims] tile; 7-bit magnitude, nearest-even,
+// clamp 127 = tools/blockfloat.py), 2: int8 with a per-row scale amax / 127 (q * scale rounded to bf16), 3: fp8 e4m3.
+#ifndef QSA_KV_FQ
+#define QSA_KV_FQ 0
+#endif
+inline uint32_t fq_bfp8_one(uint32_t h, uint32_t E) {
+    const uint32_t e = (h >> 7) & 0xFF;
+    if (e == 0) {
+        return 0;
+    }
+    const uint32_t full = 0x80 | (h & 0x7F), sh = E - e + 1;
+    if (sh > 9) {
+        return 0;
+    }
+    uint32_t q = full >> sh;
+    const uint32_t rem = full & ((1u << sh) - 1), half = (1u << sh) >> 1;
+    if (rem > half || (rem == half && (q & 1))) {
+        q++;
+    }
+    if (q > 127) {
+        q = 127;
+    }
+    if (q == 0) {
+        return 0;
+    }
+    uint32_t L = 0;
+    while ((q >> (L + 1)) != 0) {
+        L++;
+    }
+    const int32_t ef = (int32_t)E + (int32_t)L - 6;
+    if (ef <= 0) {
+        return 0;
+    }
+    return (h & 0x8000) | ((uint32_t)ef << 7) | ((q << (7 - L)) & 0x7F);
+}
+inline float fq_bf2f(uint32_t h) {
+    union {
+        uint32_t u;
+        float f;
+    } c;
+    c.u = h << 16;
+    return c.f;
+}
+inline uint32_t fq_f2bf(float f) {  // nearest-even
+    union {
+        uint32_t u;
+        float f;
+    } c;
+    c.f = f;
+    const uint32_t u = c.u;
+    return (u + 0x7FFF + ((u >> 16) & 1)) >> 16;
+}
+inline uint32_t fq_e4m3_to_bf16(uint32_t b) {
+    const uint32_t s = (b & 0x80) << 8, E = (b >> 3) & 0xF, m = b & 7;
+    if (E == 0) {
+        if (m == 0) {
+            return s;
+        }
+        uint32_t L = 0;  // subnormal: m * 2^-9
+        while ((m >> (L + 1)) != 0) {
+            L++;
+        }
+        return s | ((127 - 9 + L) << 7) | (((m << (3 - L)) & 7) << 4);
+    }
+    return s | ((E + 120) << 7) | (m << 4);
+}
+inline uint32_t fq_e4m3(uint32_t h) {
+    const uint32_t s = (h >> 8) & 0x80, E = (h >> 7) & 0xFF, m = h & 0x7F;
+    uint32_t b;
+    if (E > 120) {
+        const uint32_t m3 = m >> 4, r = m & 0xF;
+        uint32_t v = ((E - 120) << 3) | m3;
+        if (r > 8 || (r == 8 && (m3 & 1))) {
+            v++;
+        }
+        b = s | (v > 0x7E ? 0x7E : v);
+    } else {
+        const uint32_t sh = 125 - E;
+        if (E == 0 || sh >= 9) {
+            b = s;
+        } else {
+            const uint32_t full = 0x80 | m;
+            uint32_t q = full >> sh;
+            const uint32_t rem = full & ((1u << sh) - 1), half = 1u << (sh - 1);
+            if (rem > half || (rem == half && (q & 1))) {
+                q++;
+            }
+            b = s | q;
+        }
+    }
+    return fq_e4m3_to_bf16(b);
+}
+// io: 128 words = 256 bf16 (one k or v row)
+inline void fq_row(volatile uint32_t* io) {
+#if QSA_KV_FQ == 1
+    for (uint32_t blk = 0; blk < 16; ++blk) {
+        volatile uint32_t* w = io + blk * 8;
+        uint32_t E = 0;
+        for (uint32_t i = 0; i < 8; ++i) {
+            const uint32_t a = w[i], e0 = (a >> 7) & 0xFF, e1 = (a >> 23) & 0xFF;
+            E = e0 > E ? e0 : E;
+            E = e1 > E ? e1 : E;
+        }
+        for (uint32_t i = 0; i < 8; ++i) {
+            const uint32_t a = w[i];
+            w[i] = fq_bfp8_one(a & 0xFFFF, E) | (fq_bfp8_one(a >> 16, E) << 16);
+        }
+    }
+#elif QSA_KV_FQ == 2
+    float amax = 0.f;
+    for (uint32_t i = 0; i < 128; ++i) {
+        const uint32_t a = io[i];
+        const float x0 = fq_bf2f(a & 0x7FFF), x1 = fq_bf2f((a >> 16) & 0x7FFF);
+        amax = x0 > amax ? x0 : amax;
+        amax = x1 > amax ? x1 : amax;
+    }
+    if (amax > 0.f) {
+        const float sc = fq_bf2f(fq_f2bf(amax / 127.f)), inv = 1.f / sc;
+        for (uint32_t i = 0; i < 128; ++i) {
+            const uint32_t a = io[i];
+            uint32_t r = 0;
+            for (uint32_t j = 0; j < 2; ++j) {
+                const float x = fq_bf2f((a >> (16 * j)) & 0xFFFF) * inv;
+                float q = (float)(int32_t)(x + (x >= 0.f ? 0.5f : -0.5f));
+                q = q > 127.f ? 127.f : (q < -127.f ? -127.f : q);
+                r |= fq_f2bf(q * sc) << (16 * j);
+            }
+            io[i] = r;
+        }
+    }
+#elif QSA_KV_FQ == 3
+    for (uint32_t i = 0; i < 128; ++i) {
+        const uint32_t a = io[i];
+        io[i] = fq_e4m3(a & 0xFFFF) | (fq_e4m3(a >> 16) << 16);
+    }
+#endif
+}
 
 // tile-row-in-face offsets: row r (0..31) of a tile, element column half (0: cols 0-15, 1: cols 16-31)
 inline uint32_t row_off32(uint32_t r, uint32_t half) { return ((r >> 4) * 2 + half) * 1024 + (r & 15) * 64; }

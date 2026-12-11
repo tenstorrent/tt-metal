@@ -31,6 +31,7 @@ import types
 import torch
 
 import ttnn
+from models.autoports.qwen_qwen4_35b_a3b.tt import gen_core as GC
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk import gdn_ref as GR
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk import ple_stage as PS
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk import qsa_ref as R
@@ -263,7 +264,7 @@ class DeviceState:
 
     def device_bytes_per_chip(self) -> dict:
         gdn = sum(8 * 128 * 128 * 4 * self.B + self.B * 8 * 1152 * 4 for _ in self.gdn)
-        qsa = len(self.qsa) * (self.num_blocks * PAGES_PER_BLOCK * (2048 * 2 + 128 * 2) + 32 * 512 * 4)
+        qsa = len(self.qsa) * (self.num_blocks * PAGES_PER_BLOCK * 4 * GC.KV_BYTES_PER_TOKEN_LAYER + 32 * 512 * 4)
         return dict(gdn=gdn, qsa=qsa)
 
 

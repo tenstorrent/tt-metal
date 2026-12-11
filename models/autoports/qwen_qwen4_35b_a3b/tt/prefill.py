@@ -49,11 +49,20 @@ QSA_TRANSIENT_B_PER = 1 + 1088 / 1024
 QSA_TRANSIENT_MAX = 8192 * 172032 * QSA_TRANSIENT_B_PER  # 2.9 GB
 
 
-def qsa_transient(n, T):
-    """bytes per chip of QSA's scores + mask for a chunk of n rows ending at context T (its context bucket)"""
-    from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import ctx_bucket
+# QSA_PF_SPARSE_MIN (tt/qsa_prefill.py): context buckets >= it run the sparse attention path (no mask; scores per query
+# sub-chunk of qsa_prefill.sparse_q_chunk rows; the [v | k] rows Tb x 1 KiB; per row ~64 KiB of q / out / index rows)
+QSA_SPARSE_MIN = int(os.environ.get("QSA_PF_SPARSE_MIN", "0"))
 
-    return n * ctx_bucket(T, n) * QSA_TRANSIENT_B_PER
+
+def qsa_transient(n, T):
+    """bytes per chip of QSA's transient for a chunk of n rows ending at context T (its context bucket): scores + mask
+    (dense path), or the sparse path's scores of one query sub-chunk + the [v | k] rows + per-row buffers"""
+    from models.autoports.qwen_qwen4_35b_a3b.tt.qsa_prefill import ctx_bucket, sparse_q_chunk
+
+    Tb = ctx_bucket(T, n)
+    if QSA_SPARSE_MIN and Tb >= QSA_SPARSE_MIN:
+        return min(n, sparse_q_chunk(Tb)) * Tb + Tb * 1024 + n * 65536
+    return n * Tb * QSA_TRANSIENT_B_PER
 
 
 # QSA_PF_512_ABOVE=T (opt-in; 0 = off): chunks ending past context T run 512 rows instead of 1024 (QSA transient
@@ -86,6 +95,16 @@ def _cfg():
     if CK4 is None:
         CK4 = dict(hifi4=ck("hifi4"), hifi2=ck("hifi2"), lofi=ck("lofi"))
     return CK4
+
+
+def opt_value(old, v: str):
+    """an Opts value from its string form (QWEN4_PF_OPTS / --cmp-opt): bool 0/1, ttnn.Topology by name (Ring / Linear),
+    else the old value's type"""
+    if isinstance(old, bool):
+        return bool(int(v))
+    if isinstance(old, ttnn.Topology):
+        return getattr(ttnn.Topology, v)
+    return type(old)(v)
 
 
 class Opts:
@@ -161,8 +180,7 @@ class Opts:
         for kv in filter(None, os.environ.get("QWEN4_PF_OPTS", "").split(",")):
             k, v = kv.split("=")
             assert hasattr(self, k), k
-            old = getattr(self, k)
-            setattr(self, k, bool(int(v)) if isinstance(old, bool) else type(old)(v))
+            setattr(self, k, opt_value(getattr(self, k), v))
 
 
 # ----------------------------------------------------------------------------------------------------- host helpers

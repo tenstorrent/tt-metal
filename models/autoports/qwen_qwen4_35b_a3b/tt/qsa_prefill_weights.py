@@ -63,6 +63,7 @@ def random_host_weights(seed: int = 0) -> dict:
     r = lambda *s, sc=1.0: (torch.randn(*s, generator=g) * sc)  # noqa: E731
     proj = r(NCHIP, 2048, C_END, sc=2048**-0.5)
     proj[1:, :, C_IQ:] = proj[0, :, C_IQ:]  # the indexer is replicated (as in the checkpoint): one selection per call
+    proj[1::2, :, C_K:C_IQ] = proj[0::2, :, C_K:C_IQ]  # chips 2k, 2k + 1 hold the same KV head (as the checkpoint)
     return dict(
         proj=proj.bfloat16(),
         o=r(NCHIP, 1024, 2048, sc=1024**-0.5).bfloat16(),

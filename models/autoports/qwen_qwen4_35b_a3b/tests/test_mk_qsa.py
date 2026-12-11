@@ -25,7 +25,13 @@ import time
 
 import torch
 
+from models.autoports.qwen_qwen4_35b_a3b.tt import kvfmt
+from models.autoports.qwen_qwen4_35b_a3b.tt.gen_core import KV_BFP8
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk import qsa_ref as R
+from models.autoports.qwen_qwen4_35b_a3b.tt.mk.qsa_stage import kv_rows
+
+if KV_BFP8:  # the oracle attends over the bfp8_b-rounded rows the device stores (K1-3: equal to the QWEN4_KV_FQ=1 rows)
+    R.KV_ROUND = lambda t: kvfmt.decode(*kvfmt.encode(t.float()))
 
 BLOCK = 128
 
@@ -300,7 +306,7 @@ def run_case(ttnn, mesh, st_cls, args, B, ctx, tie=False):
             tok = caches[0].n  # (the row of position n, written by this step; identical users share positions)
             kv_all, tl_all = st.read(t, "kv"), st.read(t, "tail")
             for d in range(nd):
-                kvd = kv_all[d].float().reshape(-1, 4, 512)
+                kvd = kv_rows(kv_all[d])
                 tld = tl_all[d].float().reshape(32, 4, 128)
                 rows = torch.stack(
                     [kvd[bt[u, tok // BLOCK].long() * 32 + (tok % BLOCK) // 4, tok % 4] for u in range(B)]
@@ -365,7 +371,7 @@ def run_case(ttnn, mesh, st_cls, args, B, ctx, tie=False):
         print(f"B={B} ctx={ctx}{' tie' if tie else ''} step {s} pos {caches[0].n - 1}: out max|err| {err:.3g} "
               f"(max|ref| {mx:.3g}) pcc {pcc:.6f} gain {gain:.5f}{sel_note}")  # fmt: skip
     # caches: the rows written by the decode steps
-    kv_d = st.read(t, "kv")[0].float().reshape(-1, 4, 512)
+    kv_d = kv_rows(st.read(t, "kv")[0])
     kc_d = st.read(t, "kc")[0].float()
     tail_d = st.read(t, "tail")[0].float().reshape(32, 4, 128)
     ekv = ekc = etl = 0.0
@@ -375,7 +381,10 @@ def run_case(ttnn, mesh, st_cls, args, B, ctx, tie=False):
         n = uc.n
         tok = torch.arange(n - steps, n)
         page = bt[u, tok // BLOCK].long() * 32 + (tok % BLOCK) // 4
-        ekv = max(ekv, (kv_d[page, tok % 4] - uc.kv[tok]).abs().max().item())
+        rkv = uc.kv[tok]
+        if KV_BFP8:  # K1-3: the device stores the bfp8_b rounding of the row (exact: compare to it)
+            rkv = kvfmt.decode(*kvfmt.encode(rkv.float()))
+        ekv = max(ekv, (kv_d[page, tok % 4] - rkv).abs().max().item())
         g0 = (n - steps) // 4
         g = torch.arange(g0, n // 4)
         if g.numel():

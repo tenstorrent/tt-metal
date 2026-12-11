@@ -34,8 +34,15 @@ def test_pool_cap():
 
     # the CI failures' shapes: the cap equals the pools CI's workaround found by hand (tti 087e69c1)
     os.environ["QWEN4_DECODE_BUCKETS"], os.environ["QWEN4_BUCKET_AUTO_MAX"] = "auto", "16"
+    os.environ["QMK_QSA_LONG_MAXB"] = "1"  # the release layout (B 2-7 on 23 QSA cores)
     assert GC.qsa_pool_cap(GC.decode_buckets(16), 16, 262144, True) == 505856
     assert GC.qsa_pool_cap(GC.decode_buckets(8), 8, 262144, True) == 563200
+    os.environ.pop("QMK_QSA_LONG_MAXB")  # default 4: B 2 / 4 on 59 cores; the cap stays the release one by default
+    assert GC.qsa_pool_cap(GC.decode_buckets(8), 8, 262144, True) == 563200
+    os.environ["QWEN4_POOL_LONG_CORES"] = "1"  # opt-in: the cap follows the 59 cores (more than any DRAM pool)
+    assert GC.qsa_pool_cap(GC.decode_buckets(16), 16, 262144, True) is None
+    assert GC.qsa_pool_cap(GC.decode_buckets(8), 8, 524288, True) > 1_500_000  # B 4 on 59: 1.61M
+    os.environ.pop("QWEN4_POOL_LONG_CORES")
     bad = []
     for seats, max_len, prefix, pin in _cases():
         if pin is None:
@@ -50,7 +57,10 @@ def test_pool_cap():
             continue
         nvb = pool // GC.VB + GC.vllm_extra_blocks(seats, prefix)
         for b in GC.decode_buckets(seats):
-            nc = max(b, 23) if 2 <= b <= 7 else 64  # layer.py: B 2-7 on 23 cores; B 1 grows to 64 for long context
+            lmb = int(
+                os.environ.get("QMK_QSA_LONG_MAXB", "4")
+            )  # B 2..lmb on 59 cores (qsa_cores_for), other B 2-7 on 23
+            nc = (max(b, 23) if b > lmb else 59) if 2 <= b <= 7 else 64
             if not _fits(GC, b, nc, min(nvb * GC.VB, b * max_len)):
                 bad.append((seats, max_len, prefix, pin, pool, b))
         print(f"seats {seats} len {max_len} prefix {prefix} pin {pin}: pool {pool} ({nvb} blocks with vLLM's)")

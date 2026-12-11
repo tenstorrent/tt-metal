@@ -9,6 +9,11 @@
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#if defined(KV_BFP8)
+// K1 (tbperf) QWEN4_KV_FMT=bfp8: the cache holds bfp8_b group pages (tt/kvfmt.py; group id g at page g / 2 of 4608 B,
+// byte (g % 2) * 2304): they land in the tile area and are decoded to the same bf16 rows first
+#include "models/autoports/qwen_qwen4_35b_a3b/kernels/stages/kv_bfp8.hpp"
+#endif
 
 namespace {
 FORCE_INLINE uint64_t pg(uint32_t addr, uint32_t page, uint32_t p, uint32_t off) {
@@ -47,10 +52,31 @@ void kernel_main() {
             }
             const uint32_t p0 = btp[blk % 256] * 32 + (t0 % 128) / 4;
             const uint32_t np = (nv + 3) / 4;
+#if defined(KV_BFP8)
+            for (uint32_t j = 0; j < np; j++) {
+                const uint32_t g = p0 + j;
+                noc_async_read(pg(kv_addr, 4608, g >> 1, (g & 1) * 2304), out_a + j * 2304, 2304);
+            }
+            noc_async_read_barrier();
+            invalidate_l1_cache();
+            volatile tt_l1_ptr uint8_t* g8 = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(out_a);
+            for (uint32_t r = 0; r < nv; r++) {
+                volatile tt_l1_ptr uint8_t* gp = g8 + (r / 4) * 2304;
+                const uint32_t rr = r % 4;
+                for (uint32_t b = 0; b < 32; b++) {
+                    const uint32_t E = gp[b * 4 + rr];
+                    volatile tt_l1_ptr uint8_t* m = gp + 128 + b * 64 + rr * 16;
+                    for (uint32_t c = 0; c < 16; c += 2) {
+                        in[r * 256 + b * 8 + c / 2] = bfp8_dec(m[c], E) | (bfp8_dec(m[c + 1], E) << 16);
+                    }
+                }
+            }
+#else
             for (uint32_t j = 0; j < np; j++) {
                 noc_async_read(pg(kv_addr, 4096, p0 + j, 0), in_a + j * 4096, 4096);
             }
             noc_async_read_barrier();
+#endif
         }
         // rows >= nv: zeros
         for (uint32_t w = nv * 256; w < 32 * 256; w++) {

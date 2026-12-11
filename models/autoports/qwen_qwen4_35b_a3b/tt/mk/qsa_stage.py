@@ -55,24 +55,31 @@ import struct
 import torch
 
 import ttnn
+from models.autoports.qwen_qwen4_35b_a3b.tt import kvfmt
+from models.autoports.qwen_qwen4_35b_a3b.tt.gen_core import KV_BFP8, KV_PAGE
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk import qsa_ref as R
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.ksrc import MODEL_DIR, inline_source
 
 KDIR = os.path.join("models", "autoports", "qwen_qwen4_35b_a3b", "kernels", "stages")
 BLOCK_TOK = 128
-PAGES_PER_BLOCK = 32
+PAGES_PER_BLOCK = 32  # groups (4 tokens) per block: kc rows per block, selection ids block * 32 + group % 32
+# K1 QWEN4_KV_FMT=bfp8 (gen_core.KV_BFP8): kv [num_blocks * 16, 4608] uint8, 2 bfp8_b group pages (tt/kvfmt.py) per page
+KV_PAGES_PER_BLOCK = PAGES_PER_BLOCK // (2 if KV_BFP8 else 1)
 # QSA_DIET2 (default 2: validated 56b80dadef3 standalone / builder 23 / layer-cfg / timing; 0 = the 712 KB layout):
 # 1: -96 KB static CBs per QSA core: CHMAX 3 (CB_KV 96 KB; the plan's cp was 3 at B=1 / 32 anyway) and the PREST v /
 # gate inputs read into the q / k input regions once the TRISC has consumed those (qsa_dm.hpp in2_vg); 2: also XQK /
 # XV / ROPE at offsets inside CB_KVRM's region and S / E next to TMP2 / M4: 580 KB (-132 KB)
 DIET2 = int(os.environ.get("QSA_DIET2", "2"))
+# K1-0 (tbperf): QWEN4_KV_FQ = 0 off | 1 bfp8_b | 2 int8 per-row scale | 3 e4m3: the owner's new k / v row is rounded to
+# that format's value grid and stored as bf16 (qsa_common.hpp fq_row); qsa_prefill.py rounds its cache rows the same way
+KV_FQ = int(os.environ.get("QWEN4_KV_FQ", "0"))
 CHMAX = 3 if DIET2 else 4
 MINCH = 3
 MAXSTACK = 3  # partial stacks per user (qsa_common.hpp MAXPART = 8 MAXSTACK)
 MAXTR = 256
 N_CONST = 19 + 32
 C_WQK, C_WIX, C_WKC, C_MASK4, C_W01, C_ZERO, C_MASKV = 0, 8, 12, 16, 17, 18, 19
-FP32, BF16, U32 = ttnn.float32, ttnn.bfloat16, ttnn.uint32
+FP32, BF16, U32, BFP8 = ttnn.float32, ttnn.bfloat16, ttnn.uint32, ttnn.bfloat8_b
 KC_PAGES = int(os.environ.get("QSA_KC_PAGES", "32"))  # CB_KC request (tiles); it aliases OST (96 KB): <= 48 free
 SCR_BYTES = 32768
 N_SEM = 7
@@ -140,7 +147,13 @@ CB_GROUPS = [
     *([] if DIET2 >= 2 else [[("ROPE", FP32, 4096, 4)] + ([("E", FP32, 4096, CHMAX)] if DIET2 else [])]),
     [("MX", FP32, 4096, 1)],  # read by the TRISC (no pop) and the NCRISC (pop): one page, so both stay at the base
     [("WKC", FP32, 4096, 4), ("MASK", FP32, 4096, 2), ("EW", FP32, 4096, 3)],  # EW: combine, 3 stacks per acquire
-    [("QK16", BF16, 2048, 8), ("KVRM", BF16, 2048, 16 * KVR), ("XIX", FP32, 4096, 4)]
+    # K1 bfp8 KV: KVRM holds 16 KVR bfp8_b tiles (1088 B; the kernels set that page, the descriptor's 64-B page is
+    # a placeholder: 1088 does not divide the region) + 9 raw group pages of staging past them
+    [
+        ("QK16", BF16, 2048, 8),
+        ("KVRM", BFP8, 64, 1024) if KV_BFP8 else ("KVRM", BF16, 2048, 16 * KVR),
+        ("XIX", FP32, 4096, 4),
+    ]
     # DIET2 >= 2: prologue CBs at offsets inside KVRM's region (attention only; CB_OFF, rebased in-kernel: qsa_cb_shift)
     + ([("XQK", FP32, 4096, 8), ("XV", FP32, 4096, 8), ("ROPE", FP32, 4096, 4)] if DIET2 >= 2 else []),
     [("V16", BF16, 2048, 8), ("OUT", BF16, 2048, 8), ("XCM", FP32, 4096, 4)],
@@ -216,6 +229,9 @@ def check_rings(region_of, kc_pages):
             assert cap % PUSH[n] == 0, f"CB {n}: capacity {cap} pages (region {region} B), push {PUSH[n]}"
             if n == "KC":
                 assert cap == kc_ring_pages(kc_pages), f"CB KC: capacity {cap} vs kernel KC_PAGES"
+            if n == "KVRM" and KV_BFP8:
+                assert region >= 16 * KVR * 1088 + 9 * 2304, region  # tile ring + raw staging (qsa_dm.hpp)
+                continue
             if n == "KVRM":
                 assert cap == 16 * KVR, f"CB KVRM: capacity {cap} vs the kernel ring 16 KVR = {16 * KVR}"
 
@@ -328,7 +344,8 @@ class QsaStage:
         put = lambda v, shape, dt, lay: (
             self._put(v, dt, lay) if v is not None else self._zeros(shape, dt, lay)
         )  # noqa: E731
-        t["kv"] = put(kv, (self.num_blocks * PAGES_PER_BLOCK, 2048), BF16, ttnn.ROW_MAJOR_LAYOUT)
+        t["kv"] = (put(kv, (self.num_blocks * KV_PAGES_PER_BLOCK, KV_PAGE), ttnn.uint8, ttnn.ROW_MAJOR_LAYOUT) if KV_BFP8
+                   else put(kv, (self.num_blocks * PAGES_PER_BLOCK, 2048), BF16, ttnn.ROW_MAJOR_LAYOUT))  # fmt: skip
         t["kc"] = put(kc, (self.num_blocks * PAGES_PER_BLOCK, 128), BF16, ttnn.TILE_LAYOUT)
         t["tail"] = put(tail, (32, 512), FP32, ttnn.ROW_MAJOR_LAYOUT)
         t["bt"] = self._put(bt or [torch.zeros(32, self.max_blocks, dtype=torch.int32)] * n, ttnn.int32,
@@ -381,6 +398,9 @@ class QsaStage:
                 ("QSA_POISON", str(POISON)),
                 ("QSA_SELORD", str(SELORD)),
                 ("QSA_DIET2", str(DIET2)),
+                ("QSA_KV_FQ", str(KV_FQ)),
+                ("QSA_KV_BFP8", str(int(KV_BFP8))),
+                ("QSA_K1DBG", os.environ.get("QSA_K1DBG", "0")),
             ]
             + [(f"QSA_CBOFF_{k}", str(v)) for k, v in CB_OFF.items()]
             + [(f"QSA_CBSZ_{k}", str(v)) for k, v in CB_SZ.items()]
@@ -479,13 +499,26 @@ def paged_caches(users: list, bt: torch.Tensor, num_blocks: int, stale: float = 
         tail[u, : n % 4] = uc.tail[: n % 4]
         if not stale:
             tail[u] = uc.tail
+    if KV_BFP8:  # [num_blocks * 32 groups, 4, 512] -> bfp8_b group pages, 2 per 4608-B page
+        e, m = kvfmt.encode(kv)
+        return kvfmt.to_pages(e, m).reshape(-1, KV_PAGE), kc, tail.reshape(32, 512)
     return kv.reshape(-1, 2048), kc, tail.reshape(32, 512)
+
+
+def kv_rows(kv_dev: torch.Tensor) -> torch.Tensor:
+    """a chip's kv tensor as read back (bf16 [N, 2048] or bfp8 uint8 [N, 4608]) -> fp32 [num_blocks * 32, 4, 512]
+    (selection-id order: group = block * 32 + group % 32)"""
+    if KV_BFP8:
+        e, m = kvfmt.from_pages(kv_dev.reshape(-1, kvfmt.GP).to(torch.uint8))
+        return kvfmt.decode(e, m)
+    return kv_dev.float().reshape(-1, 4, 512)
 
 
 # timing ablations (wrong output; payload / math skipped, every sync kept): QMK_ABL_QSA=<bitmask> (the shared
 # QMK_ABL_<STAGE> scheme) or the old names. Bit 1: QSA_DBG_NOKC (no compressed-key reads), 2: QSA_DBG_NOGATHER (no
-# attention KV reads), 4: QSA_DBG_NOCOMPUTE (attention gathers only, no math)
-ABL_BITS = {1: "QSA_DBG_NOKC", 2: "QSA_DBG_NOGATHER", 4: "QSA_DBG_NOCOMPUTE"}
+# attention KV reads), 4: QSA_DBG_NOCOMPUTE (attention gathers only, no math), 8: QSA_DBG_QUARTER (score / top-k over
+# a quarter of each sparse user's compressed-key tile rows: the per-chip work of an indexer split over 4 chips)
+ABL_BITS = {1: "QSA_DBG_NOKC", 2: "QSA_DBG_NOGATHER", 4: "QSA_DBG_NOCOMPUTE", 8: "QSA_DBG_QUARTER"}
 _abl_said = set()
 
 
@@ -531,9 +564,15 @@ def qsa_cores_for(B: int, ctx_tokens: int, nmin: int) -> int:
     B=1 from 131072 tokens (speed: l1m_dec262k / l1m_dec1m, B=1 262K 8.108 -> 7.499 ms/step, 32K 6.481 vs 6.521).
     B=1 only: B > 1 keeps nmin (B 8-16 already 64; B 2-7 at 23, the served layout, never validated on 64 cores; a
     served B=4 172032 start that got 59 cores here hung in decode, cause unknown). The generator warns at B 2-7."""
-    if B == 1 and (ctx_tokens >= 131072 or not qsa_ctx_fits(B, nmin, ctx_tokens)):
+    if B <= qsa_long_maxb() and (ctx_tokens >= 131072 or not qsa_ctx_fits(B, nmin, ctx_tokens)):
         return max(nmin, 64)
     return nmin
+
+
+def qsa_long_maxb() -> int:
+    """largest B whose stacks take the long-context QSA cores (qsa_cores_for): QMK_QSA_LONG_MAXB, default 4 (wsb; 1 = release d7524e49808:
+    B=1 only). 4 / 7: the B 2-4 / 2-7 bucket stacks too (workstream B; gen_core.qsa_pool_cap follows it)"""
+    return int(os.environ.get("QMK_QSA_LONG_MAXB", "4"))
 
 
 def qsa_step_fits(pos, B: int, NC: int) -> bool:
@@ -661,7 +700,7 @@ def phase_report(ts, B, us=None):
 def _make_qsa_mk():
     from models.autoports.qwen_qwen4_35b_a3b.tt.mk.builder import Call, Stage
 
-    DT = {FP32: "fp32", BF16: "bf16", U32: "u32"}
+    DT = {FP32: "fp32", BF16: "bf16", U32: "u32", BFP8: "bf8"}
 
     class QsaMk(Stage):
         """The QSA stage inside an MkBuilder program (tt/mk/builder.py). Same kernels as the standalone QsaStage
@@ -702,7 +741,7 @@ def _make_qsa_mk():
                     if name == "KC":
                         pages = self.kc_pages
                     kw = {}
-                    if name in ("CMD", "SCR", "ZERO"):
+                    if name in ("CMD", "SCR", "ZERO") or (name == "KVRM" and KV_BFP8):
                         kw["page_bytes"] = page
                     if len(g) > 1:  # one L1 region per group (lifetimes disjoint, as in the standalone program)
                         kw["alias"] = (self.name, gi)
@@ -742,6 +781,8 @@ def _make_qsa_mk():
             lines.append(f"#define QSA_POISON {POISON}")
             lines.append(f"#define QSA_SELORD {SELORD}")
             lines.append(f"#define QSA_DIET2 {DIET2}")
+            lines.append(f"#define QSA_KV_FQ {KV_FQ}")
+            lines.append(f"#define QSA_KV_BFP8 {int(KV_BFP8)}")
             lines += [f"#define QSA_CBOFF_{k} {v}" for k, v in CB_OFF.items()]
             lines += [f"#define QSA_CBSZ_{k} {v}" for k, v in CB_SZ.items()]
             lines.append(f"#define QSA_W2 {W2}")
