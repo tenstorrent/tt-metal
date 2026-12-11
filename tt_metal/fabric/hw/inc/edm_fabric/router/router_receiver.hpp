@@ -246,52 +246,89 @@ private:
     FORCE_INLINE const uint8_t* bytes() const { return reinterpret_cast<const uint8_t*>(words.data()); }
 };
 
-// PackedChannels VC0 slot metadata (in ReceiverChannelState; 0 B global .bss): records source channel and exact
-// quanta consumed per retired packet across the 32-entry uncredited TRID window, plus running ack_slot_addr for
-// first-level-ack (torus/ring) channels.
-template <uint32_t FIRST_SLOT_ADDR>
+// PackedChannels VC0 quanta-closed TRID groups (in ReceiverChannelState; 0 B global .bss): dynamically groups
+// consecutive packets onto one NIU TRID until Q_BATCH quanta (Q_MAX - 1, so max-size packets flush immediately in
+// 1 packet) or K_MAX packets accumulate (or idle/backpressure), with a single-source fast path and a per-packet
+// fallback ring for mixed-source traffic (e.g. AllToAllMcast) so mixed sources never cause early TRID closes or
+// aliasing. Also tracks running ack_slot_addr and quanta-batched first-level-ack flushing for torus/ring channels.
+template <uint32_t FIRST_SLOT_ADDR, uint32_t FIRST_TRID, uint32_t NUM_TRIDS, uint32_t Q_MAX>
 struct PackedSlotSources {
-    static constexpr uint32_t RING_CAP = 32;
-    static constexpr uint32_t RING_MASK = RING_CAP - 1;
+    static constexpr uint32_t CAP = NUM_TRIDS;
+    static constexpr uint32_t MASK = CAP - 1;
+    static constexpr uint32_t Q_BATCH = Q_MAX - 1;  // 64 q at 8 KB, 32 q at 4 KB; max-size (Q_MAX) flushes in 1 pkt
+    static constexpr uint32_t K_MAX = 8;
+    static constexpr uint32_t PKT_CAP = CAP * K_MAX;
+    static constexpr uint32_t PKT_MASK = PKT_CAP - 1;
+    static constexpr uint8_t MIXED_SRC = 0xFFu;
+    static_assert(CAP >= 2 && is_power_of_2(CAP), "packed TRID groups require power-of-2 NUM_TRIDS >= 2");
+    static_assert(Q_MAX <= 255, "packet quanta must fit in uint8_t");
 
-    alignas(4) uint8_t src_ch[RING_CAP];
-    alignas(4) uint8_t units[RING_CAP];
+    alignas(4) uint16_t group_quanta[CAP]{};
+    alignas(4) uint8_t group_src[CAP]{};
+    alignas(4) uint8_t group_start[CAP]{};
+    alignas(4) uint8_t group_pkts[CAP]{};
+    alignas(4) uint8_t pkt_src[PKT_CAP]{};
+    alignas(4) uint8_t pkt_q[PKT_CAP]{};
+    uint8_t pkt_wr = 0;
+    uint8_t open_idx = 0;
+    uint8_t open_pkts = 0;
+    uint8_t closed_head = 0;
+    uint8_t closed_count = 0;
+    uint8_t idle_ack_passes = 0;
     uint32_t ack_slot_addr = FIRST_SLOT_ADDR;
+    uint32_t unflushed_ack_quanta = 0;
 
-    FORCE_INLINE void set(uint32_t seq, uint8_t source, uint32_t q) {
-        const uint32_t slot = seq & RING_MASK;
-        src_ch[slot] = source;
-        units[slot] = static_cast<uint8_t>(q);
+    FORCE_INLINE bool has_trid_room() const { return closed_count < CAP; }
+
+    FORCE_INLINE void close_open_group() {
+        group_pkts[open_idx] = open_pkts;
+        closed_count++;
+        open_idx = static_cast<uint8_t>((open_idx + 1u) & MASK);
+        open_pkts = 0;
     }
+
+    FORCE_INLINE uint8_t acquire_trid() const { return static_cast<uint8_t>(FIRST_TRID + open_idx); }
+
+    FORCE_INLINE void retire_packet(uint8_t src, uint32_t q) {
+        const uint8_t p = pkt_wr;
+        pkt_src[p] = src;
+        pkt_q[p] = static_cast<uint8_t>(q);
+        pkt_wr = static_cast<uint8_t>((p + 1u) & PKT_MASK);
+        if (open_pkts == 0) {
+            group_src[open_idx] = src;
+            group_quanta[open_idx] = static_cast<uint16_t>(q);
+            group_start[open_idx] = p;
+            open_pkts = 1;
+        } else {
+            if (group_src[open_idx] != src) {
+                group_src[open_idx] = MIXED_SRC;
+            }
+            group_quanta[open_idx] = static_cast<uint16_t>(group_quanta[open_idx] + q);
+            open_pkts++;
+        }
+        if (group_quanta[open_idx] >= Q_BATCH || open_pkts >= K_MAX) {
+            close_open_group();
+        }
+    }
+
+    FORCE_INLINE uint32_t oldest_closed_trid() const { return FIRST_TRID + closed_head; }
 
     template <typename CreditSender>
-    FORCE_INLINE void credit_one(uint32_t slot, CreditSender& credits) const {
-        credits.accumulate_completion_credit(src_ch[slot], units[slot]);
-    }
-
-    template <uint32_t GROUP_SIZE, typename CreditSender>
-    FORCE_INLINE void credit_group(uint32_t first_slot, uint32_t count, CreditSender& credits) const {
-        if constexpr (GROUP_SIZE == 1) {
-            credit_one(first_slot, credits);
+    FORCE_INLINE void credit_oldest_closed(CreditSender& credits) {
+        const uint8_t g = closed_head;
+        const uint8_t s = group_src[g];
+        if (s != MIXED_SRC) {
+            credits.accumulate_completion_credit(s, group_quanta[g]);
         } else {
-            if (count == 4u && (first_slot & 3u) == 0) {
-                const uint32_t group = reinterpret_cast<const uint32_t*>(src_ch)[first_slot >> 2];
-                const uint32_t first_src = group & 0xFFu;
-                if (group == first_src * 0x01010101u) {
-                    const uint32_t dq = static_cast<uint32_t>(units[first_slot]) + units[first_slot + 1] +
-                                        units[first_slot + 2] + units[first_slot + 3];
-                    credits.accumulate_completion_credit(static_cast<uint8_t>(first_src), dq);
-                } else {
-                    for (uint32_t k = 0; k < 4; ++k) {
-                        credit_one(first_slot + k, credits);
-                    }
-                }
-            } else {
-                for (uint32_t k = 0; k < count; ++k) {
-                    credit_one(first_slot + k, credits);
-                }
+            uint8_t p = group_start[g];
+            const uint8_t n = group_pkts[g];
+            for (uint8_t k = 0; k < n; ++k) {
+                credits.accumulate_completion_credit(pkt_src[p], pkt_q[p]);
+                p = static_cast<uint8_t>((p + 1u) & PKT_MASK);
             }
         }
+        closed_head = static_cast<uint8_t>((g + 1u) & MASK);
+        closed_count--;
     }
 };
 
@@ -305,7 +342,11 @@ constexpr ReceiverChannelProgress progress_start() {
 template <size_t VC>
 using SlotSourcesOf = std::conditional_t<
     ReceiverChannel<VC>::is_packed,
-    PackedSlotSources<ReceiverChannel<VC>::first_slot_addr>,
+    PackedSlotSources<
+        ReceiverChannel<VC>::first_slot_addr,
+        RX_CH_TRID_STARTS[ReceiverChannel<VC>::rx],
+        RX_CH_NUM_TRIDS[ReceiverChannel<VC>::rx],
+        ChannelBufferTraits<ReceiverChannel<VC>::vc, true>::q_max>,
     SlotSources<ReceiverChannel<VC>::num_slots>>;
 
 template <size_t VC>
@@ -354,6 +395,7 @@ FORCE_INLINE bool accumulate_first_level_acks(
     increment_local_update_ptr_val<ReceiverChannel<VC>::packets_received_stream>(-static_cast<int32_t>(arrived));
     if constexpr (ReceiverChannel<VC>::is_packed) {
         uint32_t addr = sources.ack_slot_addr;
+        uint32_t acked_quanta = 0;
         for (uint32_t i = 0; i < arrived; i++) {
             const auto* header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(addr);
             const uint32_t header_word = PACKET_HEADER_TYPE::PackedPayloadAndSendType::load_word(header);
@@ -361,6 +403,7 @@ FORCE_INLINE bool accumulate_first_level_acks(
             const uint32_t units = ChannelBufferTraits<ReceiverChannel<VC>::vc, true>::units_of(
                 packet.payload_size_bytes + sizeof(PACKET_HEADER_TYPE));
             credits.accumulate_ack_credit(source_channel(packet.src_ch_id), units);
+            acked_quanta += units;
             addr = ChannelBufferTraits<ReceiverChannel<VC>::vc, true>::advance_addr(
                 addr,
                 ReceiverChannel<VC>::logical_end_addr,
@@ -368,6 +411,9 @@ FORCE_INLINE bool accumulate_first_level_acks(
                 units);
         }
         sources.ack_slot_addr = addr;
+        sources.unflushed_ack_quanta += acked_quanta;
+        progress.packets_ready += arrived;
+        return sources.unflushed_ack_quanta >= SlotSourcesOf<VC>::Q_BATCH;
     } else {
         uint32_t index = index_add<ReceiverChannel<VC>::num_slots>(progress.next_index, progress.packets_ready);
         for (uint32_t i = 0; i < arrived; i++) {
@@ -376,9 +422,9 @@ FORCE_INLINE bool accumulate_first_level_acks(
             credits.accumulate_ack_credit(source_channel(header->src_ch_id));
             index = index_add<ReceiverChannel<VC>::num_slots>(index, 1);
         }
+        progress.packets_ready += arrived;
+        return true;
     }
-    progress.packets_ready += arrived;
-    return true;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -390,8 +436,12 @@ FORCE_INLINE bool accumulate_first_level_acks(
 template <size_t VC>
 FORCE_INLINE void retire(
     ReceiverChannelProgress& progress, SlotSourcesOf<VC>& sources, uint8_t source, uint32_t units = 1u) {
-    sources.set(progress.next_index, source, units);
-    progress.uncredited++;
+    if constexpr (ReceiverChannel<VC>::is_packed) {
+        sources.retire_packet(source, units);
+    } else {
+        sources.set(progress.next_index, source, units);
+        progress.uncredited++;
+    }
     progress.packets_ready--;
     if constexpr (!ReceiverChannel<VC>::first_level_ack) {
         increment_local_update_ptr_val<ReceiverChannel<VC>::packets_received_stream>(-1);
@@ -591,8 +641,13 @@ FORCE_INLINE bool handle(
                 return false;
             }
         }
-        const uint8_t trid =
-            ReceiverChannel<VC>::CompletionTrids::of_slot(ReceiverChannel<VC>::trid_slot(progress.next_index));
+        const uint8_t trid = [&] {
+            if constexpr (ReceiverChannel<VC>::is_packed) {
+                return sources.acquire_trid();
+            } else {
+                return ReceiverChannel<VC>::CompletionTrids::of_slot(ReceiverChannel<VC>::trid_slot(progress.next_index));
+            }
+        }();
         const uint32_t size = packet.payload_size_bytes + sizeof(PACKET_HEADER_TYPE);
         note_received<VC>(size);
         if (!is_2d && route.delivers() && route.forwards() &&
@@ -646,11 +701,14 @@ FORCE_INLINE bool handle(
         }
     } else {
         note_received<VC>(packet.payload_size_bytes + sizeof(PACKET_HEADER_TYPE));
-        deliver<ReceiverChannel<VC>::rx>(
-            header,
-            packet.payload_size_bytes,
-            packet.noc_send_type,
-            ReceiverChannel<VC>::CompletionTrids::of_slot(ReceiverChannel<VC>::trid_slot(progress.next_index)));
+        const uint8_t trid = [&] {
+            if constexpr (ReceiverChannel<VC>::is_packed) {
+                return sources.acquire_trid();
+            } else {
+                return ReceiverChannel<VC>::CompletionTrids::of_slot(ReceiverChannel<VC>::trid_slot(progress.next_index));
+            }
+        }();
+        deliver<ReceiverChannel<VC>::rx>(header, packet.payload_size_bytes, packet.noc_send_type, trid);
     }
     if constexpr (ReceiverChannel<VC>::is_packed) {
         const uint32_t units = ChannelBufferTraits<ReceiverChannel<VC>::vc, true>::units_of(
@@ -673,7 +731,7 @@ FORCE_INLINE bool receive(
     const ChipCoordinates& my_chip) {
     router_invalidate_l1_cache<ENABLE_RISC_CPU_DATA_CACHE>();
     if constexpr (ReceiverChannel<VC>::is_packed) {
-        if (progress.uncredited >= SlotSourcesOf<VC>::RING_CAP) {
+        if (!sources.has_trid_room()) {
             return false;
         }
     }
@@ -804,84 +862,30 @@ FORCE_INLINE void accumulate_completion_credits(
 // Credits VC's oldest uncredited slots when they are due and their writes have left; returns whether it did.
 template <size_t VC, typename CreditSender>
 FORCE_INLINE bool credit_completions(
-    ReceiverChannelProgress& progress, const SlotSourcesOf<VC>& sources, bool handled_packet, CreditSender& credits) {
+    ReceiverChannelProgress& progress, SlotSourcesOf<VC>& sources, bool handled_packet, CreditSender& credits) {
     if constexpr (ReceiverChannel<VC>::is_packed) {
-        constexpr uint32_t kGroupSize = ReceiverChannel<VC>::completion_group_size;
-        static_assert(kGroupSize == 1 || kGroupSize == 4);
-        const uint32_t waiting = progress.uncredited;
-        if (waiting == 0) {
+        if (handled_packet) {
+            progress.idle_passes_with_partial_group = 0;
+        } else if (sources.open_pkts != 0) {
+            // Backpressure (packets_ready != 0) flushes immediately so rings never deadlock; idle traffic flushes
+            // after IDLE_PASSES_BEFORE_PARTIAL_CREDIT passes.
+            if (progress.packets_ready != 0 ||
+                ++progress.idle_passes_with_partial_group >= IDLE_PASSES_BEFORE_PARTIAL_CREDIT) {
+                sources.close_open_group();
+                progress.idle_passes_with_partial_group = 0;
+            }
+        }
+        // Never prove a group that was closed on this pass (handled_packet && open_pkts == 0).
+        const uint32_t older_closed =
+            sources.closed_count - ((handled_packet && sources.open_pkts == 0) ? 1u : 0u);
+        if (older_closed == 0) {
             return false;
         }
-        const uint32_t first_slot = (progress.next_index - waiting) & SlotSourcesOf<VC>::RING_MASK;
-        if constexpr (kGroupSize == 1) {
-            const uint32_t first_units = sources.units[first_slot];
-            if constexpr (!ReceiverChannel<VC>::first_level_ack) {
-                constexpr uint32_t kLargeQ = ChannelBufferTraits<ReceiverChannel<VC>::vc, true>::q_max;
-                if (first_units < kLargeQ) {
-                    const uint32_t batch = (first_units >= (kLargeQ >> 1)) ? 2u : 4u;
-                    bool is_due;
-                    if (handled_packet) {
-                        progress.idle_passes_with_partial_group = 0;
-                        is_due = waiting > batch;
-                    } else {
-                        is_due = waiting >= batch ||
-                                 (++progress.idle_passes_with_partial_group >= IDLE_PASSES_BEFORE_PARTIAL_CREDIT);
-                    }
-                    if (!is_due) {
-                        return false;
-                    }
-                    const uint32_t max_count = std::min(waiting - static_cast<uint32_t>(handled_packet), batch);
-                    uint32_t credited = 0;
-                    while (credited < max_count) {
-                        const uint32_t slot = (first_slot + credited) & SlotSourcesOf<VC>::RING_MASK;
-                        if (!trid_writes_sent(ReceiverChannel<VC>::CompletionTrids::of_slot(slot))) {
-                            break;
-                        }
-                        sources.credit_one(slot, credits);
-                        credited++;
-                    }
-                    if (credited == 0) {
-                        return false;
-                    }
-                    progress.idle_passes_with_partial_group = 0;
-                    progress.uncredited = waiting - credited;
-                    return true;
-                }
-            }
-            // Large packet (q >= q_max) or first-level ack: credit oldest slot immediately once its writes leave.
-            if (handled_packet && waiting <= 1u) {
-                return false;
-            }
-            if (!trid_writes_sent(ReceiverChannel<VC>::CompletionTrids::of_slot(first_slot))) {
-                return false;
-            }
-            progress.idle_passes_with_partial_group = 0;
-            sources.credit_one(first_slot, credits);
-            progress.uncredited = waiting - 1u;
-            return true;
-        } else {
-            bool is_due;
-            if (handled_packet) {
-                progress.idle_passes_with_partial_group = 0;
-                is_due = waiting > kGroupSize;
-            } else {
-                is_due = waiting >= kGroupSize ||
-                         (++progress.idle_passes_with_partial_group >= IDLE_PASSES_BEFORE_PARTIAL_CREDIT);
-            }
-            if (!is_due) {
-                return false;
-            }
-            const uint32_t group_end = (first_slot | (kGroupSize - 1)) + 1;
-            const uint32_t count = std::min(waiting, group_end - first_slot);
-            if (!trid_writes_sent_within<COMPLETION_PROOF_MAX_CHECKS>(
-                    ReceiverChannel<VC>::CompletionTrids::of_slot(first_slot))) {
-                return false;
-            }
-            progress.idle_passes_with_partial_group = 0;
-            sources.template credit_group<kGroupSize>(first_slot, count, credits);
-            progress.uncredited = waiting - count;
-            return true;
+        if (!trid_writes_sent(sources.oldest_closed_trid())) {
+            return false;
         }
+        sources.credit_oldest_closed(credits);
+        return true;
     } else {
         constexpr uint32_t completion_group_size = ReceiverChannel<VC>::completion_group_size;
         constexpr uint32_t num_slots = ReceiverChannel<VC>::num_slots;
@@ -961,6 +965,19 @@ FORCE_INLINE void step(
     const bool handled_packet = receive<VC>(progress, sources, downstreams, arrived, my_chip);
     timer.close();
     credit_frame_due |= credit_completions<VC>(progress, sources, handled_packet, credits);
+    if constexpr (ReceiverChannel<VC>::is_packed && ReceiverChannel<VC>::first_level_ack) {
+        if (handled_packet) {
+            sources.idle_ack_passes = 0;
+        } else if (!credit_frame_due && sources.unflushed_ack_quanta != 0) {
+            if (progress.packets_ready != 0 || ++sources.idle_ack_passes >= IDLE_PASSES_BEFORE_PARTIAL_CREDIT) {
+                credit_frame_due = true;
+            }
+        }
+        if (credit_frame_due) {
+            sources.unflushed_ack_quanta = 0;
+            sources.idle_ack_passes = 0;
+        }
+    }
 }
 
 // VC's packets-received register, raw, for the pass's grouped reads; 0 where its channel does not run.
