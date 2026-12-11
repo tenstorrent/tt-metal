@@ -546,7 +546,7 @@
       # here) run on the Blackhole legs and the 26B / 31B wh_llmbox units, so this leg caps prefill at 2048.
       unit_extra_args: "--max-prefill 2048"
     bh_p150:
-      timeout: 14
+      timeout: 15
       tier: 3
       # #64930 added Blackhole-only device tests (test_kv_fused_update.py and more), which pushed this leg past its
       # 10-min step (2026-11-29). The tier-3 bh_p150 budget is fully used, so trim instead: the fused K+V update and
@@ -1104,7 +1104,7 @@
       timeout: 32
       tier: 2
     bh_p150:
-      timeout: 33
+      timeout: 32
       tier: 2
   owner_id: U09LNK7BT1Q # Andrija Cicovic
   team: models
@@ -2461,7 +2461,7 @@
     bh_p150b_civ2:
       # Measured 21m03s on a cold JIT cache (0/3829 kernel-cache hits), run 34484668114.
       # 26 min leaves ~5 min for a first-run 1.9 GB weight download on a fresh runner.
-      timeout: 31
+      timeout: 33
       tier: 3
   owner_id: U087HGJ455E # Sudhanshu Singhal
   team: shield
