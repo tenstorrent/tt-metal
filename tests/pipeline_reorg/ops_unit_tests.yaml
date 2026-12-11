@@ -719,6 +719,21 @@
   budget_type: e2e
   category: dp_op_unit_tests
 
+- name: ttnn indexer_fused tests (QB2)
+  # ttnn.experimental.indexer_fused, the fused sparse MLA indexer stem. The whole QuietBox 2 as a TP group of 4: every
+  # cell the box can run vs a torch reference (FABRIC_2D_TORUS_XY, FABRIC_2D, FABRIC_2D_TORUS_X / _Y; Ring and Linear
+  # along TP), the refusals, the one-row-block L1 limit, and the Kimi K3.1 / GLM-5.3 device-time gates on the TP ring
+  # and the TP line at three chunk sizes (real-time profiler, fail only on a regression). The Galaxy 4x4 layouts run by
+  # hand (indexer_fused/galaxy/run_galaxy_4x4.sh).
+  cmd: pytest tests/ttnn/unit_tests/operations/experimental/indexer_fused -v --timeout=600
+  skus:
+    bh_quietbox_2:
+      timeout: 25
+  owner_id: U0BCCPS862F # Milan Alimpic
+  team: ttnn
+  budget_type: e2e
+  category: dp_op_unit_tests
+
 # combine_fabric2d's production shape is the 8x4 XY torus, which no other dp_op_unit_tests SKU can form, and
 # its relaunch, back-to-back and next-op cases are 8x4-only. A CI Galaxy skips TorusXY unless certified;
 # BH Galaxy runners are health-checked against the XY-torus cabling, so this leg certifies itself.
