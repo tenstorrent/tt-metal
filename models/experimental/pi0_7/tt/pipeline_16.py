@@ -75,6 +75,7 @@ class Pi07Pipeline16:
         self.kv_dtype = ttnn.bfloat8_b if (KV_BF8 and l1_kv and KV_FILL and self.stages[0].fused_qk) else ttnn.bfloat16
         self._built = False
         self._px_staging = None
+        self._sg_last = None  # MEM layout: the subgoal views last encoded (re-encode only when they change)
 
     # ------------------------------------------------------------ inputs
     def set_inputs(self, images, tokens, token_mask, state, noise):
@@ -95,14 +96,20 @@ class Pi07Pipeline16:
             )
             if "sg_pixels" in self.inp:
                 self.prefix.encode_subgoals(self.inp["sg_pixels"])
+                self._sg_last = self._sg_views(images)
             return
         # masks and RoPE tables are baked per prompt padding: a different token mask needs a new pipeline
         new = self.prefix.prepare_inputs(images, tokens, token_mask, state, noise)
         for k in ("pixels", "tokens", "state"):
             ttnn.copy(new[k], self.inp[k])
-        if "sg_pixels" in new:  # MEM layout: the subgoal tokens are cached; re-encode (eager, outside the traces)
+        if "sg_pixels" in new and not torch.equal(self._sg_views(images), self._sg_last):
+            # MEM layout: the subgoal tokens are cached; re-encode when the views change (eager, outside the traces)
             self.prefix.encode_subgoals(new["sg_pixels"])
+            self._sg_last = self._sg_views(images)
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(x0, ttnn.float32, layout=ttnn.TILE_LAYOUT), self.x_t)
+
+    def _sg_views(self, images):
+        return images[0][self.prefix.num_cams * self.prefix.history :].clone()
 
     def _prefix_inputs(self, images, tokens, state):
         """Row 0's per-inference inputs only (masks / RoPE stay: same prompt padding as at build). Written straight into

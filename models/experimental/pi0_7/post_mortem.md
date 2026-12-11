@@ -1679,3 +1679,16 @@ end-to-end output is bit-identical to the 1-chip run with bf16 K/V (0.94486), 0.
 The paper's H100 takes 127 ms for history + subgoals. Row 0 is now 80% of the latency: the MEM encoder (~46 ms of it)
 then the prefix. Next: the even chip's K/V send blocks its queue (~5 ms over 6 layers); the 6 history state tokens
 (one per frame) are not in the prefix yet; `fused_pmlp` / `fused_sp_down` are still off at 256 rows.
+
+### 2026-12-11: audit of the full-variant run
+
+- Re-run of `PI07_HISTORY=6 PI07_SUBGOALS=3` on 16 chips reproduces 101.7 ms e2e, row 0 82.0 ms, throughput 83.9 ms,
+  actions PCC 0.99952 (eager, traced, streamed; 0.99960 with new noise).
+- Subgoal re-encode (eager, 3 views through the plain tower + projector + all_gather): **35.8 ms**, paid only when
+  the subgoals change (the world model refreshes them every few seconds). PCC after a re-encode: 0.99952.
+- Fix: `Pi07Pipeline16.set_inputs` re-encoded the subgoals on every call; it now compares the views with the last
+  encoded ones. Timings were not affected (the encode ran outside the timed replays).
+- Paper check (App. A-D): the 127 ms on one H100 is the policy only; the 14B world model runs on 4× H100 (1.25 s per
+  subgoal set), asynchronously. Our 101.7 ms is the same scope.
+- Still missing on the model: the 6 history state tokens (1 today), training-time RTC, metadata CFG, real π0.7
+  weights (expert sizes assumed, random).
