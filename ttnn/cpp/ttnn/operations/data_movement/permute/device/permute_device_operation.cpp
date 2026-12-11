@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <numeric>
 #include <utility>
+#include <variant>
 
 #include <tt-logger/tt-logger.hpp>
 
@@ -53,6 +55,25 @@ void PermuteDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(
         attributes.dims.size() == tensor_args.input_tensor.logical_shape().rank(),
         "Permute dimensions must match input tensor rank");
+    operations::data_movement::validate_default_tile(tensor_args.input_tensor, "Permute");
+    if (tensor_args.optional_output_tensor.has_value()) {
+        operations::data_movement::validate_default_tile(*tensor_args.optional_output_tensor, "Permute", "the output");
+    }
+
+    // MultiCoreTiledGeneric indexes rows and tile blocks in uint32_t.
+    if (std::holds_alternative<MultiCoreTiledGeneric>(select_program_factory(attributes, tensor_args))) {
+        const uint64_t logical_volume = tensor_args.input_tensor.logical_shape().volume();
+        TT_FATAL(
+            logical_volume <= std::numeric_limits<uint32_t>::max(),
+            "permute: logical volume of {} elements exceeds the uint32_t limit",
+            logical_volume);
+
+        const uint64_t xw_blocks = MultiCoreTiledGeneric::compute_xw_blocks(attributes, tensor_args);
+        TT_FATAL(
+            xw_blocks <= std::numeric_limits<uint32_t>::max(),
+            "permute: tile-padded volume of {} tiles exceeds the uint32_t work-split limit",
+            xw_blocks);
+    }
 }
 
 void PermuteDeviceOperation::validate_on_program_cache_hit(
@@ -112,10 +133,12 @@ PermuteDeviceOperation::spec_return_value_t PermuteDeviceOperation::compute_outp
         }
         auto output_padded_shape = Shape(std::move(output_padded_vec));
 
-        // Adapt input shard spec only when input/output share the same shard layout.
+        // Adapt input shard spec only when input/output share the same shard layout and buffer type;
+        // a buffer-type change (e.g. L1 → DRAM) falls through to fresh synthesis on the output grid.
         bool derived = false;
         if (input_tensor.is_sharded() && input_tensor.shard_spec().has_value() &&
-            input_tensor.memory_config().memory_layout() == output_mem_config.memory_layout()) {
+            input_tensor.memory_config().memory_layout() == output_mem_config.memory_layout() &&
+            input_tensor.memory_config().buffer_type() == output_mem_config.buffer_type()) {
             const auto& from_shape = input_tensor.padded_shape();
             auto vol_except_last = [](const auto& shape) {
                 return std::accumulate(shape.cbegin(), shape.cend() - 1, uint64_t{1}, std::multiplies<uint64_t>());
@@ -144,7 +167,7 @@ PermuteDeviceOperation::spec_return_value_t PermuteDeviceOperation::compute_outp
         if (!derived) {
             // Generate a fresh shard spec for the permuted shape.
             auto shard_spec = transpose::generate_transpose_shard_spec(
-                input_tensor, output_padded_shape, output_mem_config.memory_layout());
+                input_tensor, output_padded_shape, output_mem_config.memory_layout(), output_mem_config.buffer_type());
             output_mem_config =
                 MemoryConfig(output_mem_config.memory_layout(), output_mem_config.buffer_type(), shard_spec);
         }
@@ -186,12 +209,13 @@ ttnn::operations::data_movement::PermuteDeviceOperation::tensor_return_value_t p
     float pad_value) {
     using OperationType = ttnn::operations::data_movement::PermuteDeviceOperation;
 
-    // BH 8-bit int RM pack_untilize drops the top 24 bits of each 32-bit Dest lane (#61827).
+    // BH sharded 8-bit int RM permute (#61827): the RM reader's alignment bounce covers interleaved input only,
+    // so sharded input can still make misaligned reads.
     // Workaround: stage via UInt32 in DRAM, permute, cast back. Lives in prim (not user API)
     // because fold/transpose/quasar call prim::permute directly; a user-API-only workaround
-    // would need to be duplicated at every call site. Delete this block once #61827 lands.
+    // would need to be duplicated at every call site.
     if ((input_tensor.dtype() == DataType::UINT8 || input_tensor.dtype() == DataType::INT8) &&
-        input_tensor.layout() == Layout::ROW_MAJOR && input_tensor.device() != nullptr &&
+        input_tensor.is_sharded() && input_tensor.layout() == Layout::ROW_MAJOR && input_tensor.device() != nullptr &&
         input_tensor.device()->arch() == tt::ARCH::BLACKHOLE && !dims.empty() &&
         dims.back() != static_cast<uint32_t>(dims.size() - 1)) {
         const auto src_dtype = input_tensor.dtype();
@@ -203,8 +227,8 @@ ttnn::operations::data_movement::PermuteDeviceOperation::tensor_return_value_t p
             !(optional_output_tensor.has_value() && final_memory_config.is_sharded()),
             "prim::permute BH 8-bit RM workaround cannot honor a sharded optional_output_tensor; "
             "pass interleaved or omit it (see #61827).");
-        const auto interleaved_l1 = tt::tt_metal::MemoryConfig(
-            tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::L1);
+        const auto interleaved_l1 =
+            tt::tt_metal::MemoryConfig(tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::L1);
         auto staged = input_tensor.is_sharded() ? ttnn::to_memory_config(input_tensor, interleaved_l1, std::nullopt)
                                                 : input_tensor;
         auto as_u32 = ttnn::typecast(staged, DataType::UINT32, ttnn::DRAM_MEMORY_CONFIG);

@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import torch
 import ttnn
-from models.common.utility_functions import is_blackhole, is_wormhole_b0
+from tt_py_test_utils_common.utility_functions import is_blackhole, is_wormhole_b0
 from tests.ttnn.utils_for_testing import generate_all_bfloat16_bitpatterns
 
 
@@ -112,7 +112,7 @@ def _reference(values):
 _NUMERIC_TERMINALS_BY_ARCH = {"blackhole": ("neg_zero",), "wormhole_b0": ("neg_subnormal", "neg_zero")}
 
 
-def _assert_finite_math(raw_words, result_words, reference_values, bound=None):
+def _assert_finite_math(raw_words, result_words, reference_values):
     """Every finite input's output within the bound, in pure ULP against the float64 reference."""
     scored = (raw_words & np.uint16(0x7FFF)) < np.uint16(0x7F80)
     architecture = "blackhole" if is_blackhole() else "wormhole_b0" if is_wormhole_b0() else None
@@ -128,7 +128,7 @@ def _assert_finite_math(raw_words, result_words, reference_values, bound=None):
         golden_ftz = np.where(rounded[numeric] == 0.0, np.copysign(0.0, golden[numeric]), golden[numeric])
         pure_ulp = np.abs(golden_ftz - got) / _ulp_spacing(rounded[numeric])
     assert np.isfinite(pure_ulp).all()
-    assert not pure_ulp.size or (float(pure_ulp.max()) < 1.0 if bound is None else float(pure_ulp.max()) <= bound)
+    assert not pure_ulp.size or float(pure_ulp.max()) < 1.0
 
 
 @pytest.mark.skipif(
@@ -147,4 +147,4 @@ def test_log2_bf16_fast_and_approximate_exhaustive(device):
     raw_classes = _raw_classes(raw)
     with np.errstate(invalid="ignore"):
         reference_values = _reference_inputs(raw_classes, values.astype(np.float64))
-    _assert_finite_math(raw, result_words, reference_values, bound=4.0)
+    _assert_finite_math(raw, result_words, reference_values)

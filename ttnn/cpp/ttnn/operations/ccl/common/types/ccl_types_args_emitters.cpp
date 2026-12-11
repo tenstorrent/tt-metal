@@ -4,11 +4,11 @@
 
 #include <tt_stl/reflection.hpp>
 #include "ttnn/operations/ccl/common/types/ccl_types_args_emitters.hpp"
-#include <tt-metalium/buffer_types.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/tensor/types.hpp"
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include "ttnn/operations/ccl/sharding_addrgen_helper.hpp"
 
 using namespace tt::tt_metal;
@@ -145,8 +145,8 @@ void ShardedAddrGenArgBuilder::log_sharded_tensor_kernel_args(const Tensor& t, c
         shard_grid_from_shard_spec(t.shard_spec().value());
     [[maybe_unused]] bool shard_grid_transposed = shard_grid_is_transposed(t);
 
-    TT_ASSERT(pages_per_shard_y > 0);
-    TT_ASSERT(pages_per_shard_x > 0);
+    TT_FATAL(pages_per_shard_y > 0, "pages_per_shard_y should be positive but is zero");
+    TT_FATAL(pages_per_shard_x > 0, "pages_per_shard_x should be positive but is zero");
     log_trace(tt::LogOp, "\t{}_shard_grid_height: {}", prefix, shard_grid_end.y - shard_grid_start.y + 1);
     log_trace(tt::LogOp, "\t{}_shard_grid_width: {}", prefix, shard_grid_end.x - shard_grid_start.x + 1);
     log_trace(tt::LogOp, "\t{}_shard_grid_start_y: {}", prefix, shard_grid_start.y);

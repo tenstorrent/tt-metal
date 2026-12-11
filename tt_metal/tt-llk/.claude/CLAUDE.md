@@ -39,6 +39,8 @@ Execution model: RISC-V cores push instructions to corresponding coprocessor thr
 | Trigger | Skill | What it does |
 |---------|-------|--------------|
 | Architecture, instruction, or LLK questions | `arch-lookup` (`.claude/skills/arch-lookup/SKILL.md`) | Orchestrates sage agents in parallel, aggregates results |
+| Planning, adding, changing, or reviewing anything under `tests/` | `test-development` (`.claude/skills/test-development/SKILL.md`) | Classifies the test type and architecture, inventories functional/perf coverage, and routes to the owning authoring and validation skills |
+| Creating, extending, repairing, or reviewing a functional test | `functional-test` (`.claude/skills/functional-test/SKILL.md`) | Covers new `test_*.py` + `*_test.cpp` pairs, new functions in existing modules, goldens/configs, and the required perf-coverage outcome |
 | Running tests | `run-test` (`.claude/skills/run-test/SKILL.md`) | Dispatches llk-test-runner with correct scenario flags |
 | Debugging kernel errors | `debug-kernel` (`.claude/skills/debug-kernel/SKILL.md`) | Dispatches llk-debugger with inferred arch/kernel type |
 | Inspecting VCS/FSDB waves for a Quasar runtime failure | `llk-wave-debug` (`.claude/skills/llk-wave-debug/SKILL.md`) | Runs deterministic private waveform diagnosis and reports evidence (Quasar only) |
@@ -76,12 +78,27 @@ We use lightweight Doxygen docstrings — high-signal, low-noise (`@brief`, `@pa
 
 ## Test Infrastructure
 
+For any change under `tests/`, start with `test-development`; it routes
+functional, perf, Quasar, fuser, accuracy, hardware-free, and out-of-tree
+work to the correct contract.
+
 ### Two-Phase Test Flow
-1. **Compile-producer**: `pytest --compile-producer -n N -x ./test_name.py` — compiles all variants in parallel
-2. **Compile-consumer**: `pytest --compile-consumer -x ./test_name.py` — runs compiled variants on hardware
+`run-test` owns both phases and the simulator/silicon lock:
+1. **Compile-producer** compiles selected variants in parallel.
+2. **Compile-consumer** runs the matching artifacts on the target.
+
+Use `/run-test <test_file> --arch <arch>` for both phases,
+`--compile-only` for the producer, `--rerun` for the consumer, and `--count`
+for collection without compiling or opening a device. Do not invoke the
+underlying `pytest` phases directly. SFPU ULP and accuracy workflows are the
+documented exception: their `--ulp-emit`, `--ulp-measure`, and accuracy
+`--mode` flows use the raw `pytest` commands in `tests/SFPU_ULP.md` and
+`docs/tests/accuracy_tests.md` because `run-test` does not expose those flags.
 
 ### Key Concepts
-- `CHIP_ARCH` env var selects the target architecture (`blackhole`, `wormhole`, `quasar`)
+- Target architecture, first match: `CHIP_ARCH` if set; else the simulator's `soc_descriptor.yaml` when `--run-simulator` is on the command line or in `PYTEST_ADDOPTS` (this includes a `--compile-producer` step); else the card the harness runs on (UMD logical device 0); else that descriptor on a host with no card. The card wins over `TT_METAL_SIMULATOR` / `TT_UMD_SIMULATOR_PATH` unless `--run-simulator` is passed, so a producer on a card host still needs `CHIP_ARCH` or `--run-simulator` to target the simulator
+- Under `--run-simulator` the descriptor is the only answer: with none, the run stops instead of compiling for the card. A ttsim `.so` that ships no descriptor (UMD reads its architecture out of the image) is the one case that needs `CHIP_ARCH` there
+- `CHIP_ARCH` is not a way to retarget a run. A session that will touch a device fails at `pytest_configure` if `CHIP_ARCH` disagrees with the card (or, under `--run-simulator`, the descriptor) it is about to run on. Set it where nothing is there to answer: hardware-free runs, the cross-arch host tools, and `--compile-producer` for a simulator on a card host
 - Tests run from the `tests/` directory
 - Test isolation: tests can affect each other via HW state leaking between kernel reconfigurations (reconfig escapes)
 - Key files: `tests/python_tests/conftest.py`, `tests/python_tests/helpers/test_config.py`

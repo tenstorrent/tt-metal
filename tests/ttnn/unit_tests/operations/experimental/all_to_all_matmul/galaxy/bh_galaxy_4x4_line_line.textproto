@@ -1,0 +1,12 @@
+# One Blackhole Galaxy tray half as a 4x4 mesh with no wrap on either axis: open it with FABRIC_2D and
+# TT_VISIBLE_DEVICES set to that half's 16 chips (see run_galaxy_4x4.sh).
+
+mesh_descriptors {
+  name: "M0"
+  arch: BLACKHOLE
+  device_topology { dims: [ 4, 4 ] dim_types: [ LINE, LINE ] }
+  host_topology   { dims: [ 1, 1 ] }
+  channels { count: 2 policy: STRICT }
+}
+
+top_level_instance { mesh { mesh_descriptor: "M0" mesh_id: 0 } }

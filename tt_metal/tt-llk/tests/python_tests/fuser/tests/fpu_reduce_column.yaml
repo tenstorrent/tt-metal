@@ -28,7 +28,6 @@ operations:
         reduce_pool: "SUM"
         unpacker: "ReduceUnpacker"
         math_fidelity: "LoFi"
-        enforce_fp32_accumulation: true
     pack:
       - output: "reduce_col_out"
         block_tiles: [1, 4]

@@ -4,13 +4,14 @@ This guide explains how to configure and run distributed training with TTML, cov
 
 ## Overview
 
-TTML supports four types of distributed parallelism:
+TTML supports three types of distributed parallelism:
 - **Data Parallel (DP/DDP)**: Replicate model across devices, shard data, synchronize gradients
 - **Tensor Parallel (TP)**: Shard model parameters across devices, gather/reduce as needed
 - **Context Parallel (CP)**: Shard sequence length across devices for long-context training
-- **Pipeline Parallel (PP)**: Shard layers sequentially across devices (multi-host)
 
 These can be combined (e.g., TP + DDP, or CP + TP) to scale training across large device meshes.
+Pipeline parallelism (PP) is not supported; [#66216](https://github.com/tenstorrent/tt-metal/issues/66216) tracks
+adding it.
 
 ---
 
@@ -57,7 +58,7 @@ ctx.open_device({4, 8});  // 4×8 = 32 devices
 ctx.initialize_parallelism_context({
     .enable_ddp = true,   // Data parallelism on axis 0
     .enable_tp = true,    // Tensor parallelism on axis 1
-    .enable_cp = false    // No context parallelism
+    .cp = std::nullopt    // No context parallelism (set a ContextParallelConfig to enable it)
 });
 
 // Now you can query:
@@ -72,6 +73,15 @@ autograd_ctx = ttml.autograd.AutoContext.get_instance()
 autograd_ctx.open_device([4, 8])
 autograd_ctx.initialize_parallelism_context(
     DistributedConfig(enable_ddp=True, enable_tp=True)
+)
+```
+
+With context parallelism, `cp` takes a `ContextParallelConfig`, and the call also sets up the distributed context and
+the FABRIC sockets ring attention uses:
+
+```python
+autograd_ctx.initialize_parallelism_context(
+    DistributedConfig(enable_tp=True, cp=ContextParallelConfig(sharding=CpSharding.ZigZag))
 )
 ```
 
@@ -178,7 +188,7 @@ optimizer.step();
    - Output is sharded; optionally `all_gather` to get full output
 
 2. **Row Parallel** (`RowParallelLinear`): Shard input features
-   - Input must be sharded (or scatter it first)
+   - Input is sharded along the features, or replicated.
    - Each device computes partial output, then `all_reduce` to sum
 
 ```cpp
@@ -208,6 +218,37 @@ auto weight_mapper = ttnn::distributed::shard_tensor_to_mesh_mapper(
 | Enables training larger models | More complex implementation |
 | Lower memory per device | Communication overhead (all-gather, reduce-scatter) |
 | Can combine with DDP | Requires model code changes |
+
+#### Parameters with partial gradients
+
+A parameter replicated across the tensor-parallel axis usually gets the same gradient on every rank. Some see only
+part of the data on each rank, though. Each rank
+then holds a partial sum of the gradient, which no label can say: a placement is only `Replicate` or `Shard`
+([#62347](https://github.com/tenstorrent/tt-metal/issues/62347)). So the module that creates such a parameter marks it, and
+`ttml.sync_gradients` adds the partial sums up:
+
+```python
+if sequence_parallel:
+    ttml.parallel.mark_partial(self.attention_norm, "tp")
+```
+
+Marked parameters:
+
+- `lora_A` of the column-parallel LoRA;
+- under SP: the norms, the row-parallel bias and `lora_B` of the row-parallel LoRA;
+- in the Qwen3 example: the per-head QK norms.
+
+Only `ttml.sync_gradients` sums these gradients, so any training loop with a TP axis must call it every step, even
+without data parallelism:
+
+```python
+loss.backward(retain_graph=False)
+ttml.sync_gradients(model.parameters())
+optimizer.step()
+```
+
+Skip it and the copies of these parameters silently drift apart. The C++
+`ttml::core::distributed::synchronize_gradients` won't help: it only averages over the data-parallel axes.
 
 ---
 
@@ -285,70 +326,6 @@ For each device d holding Q_local, K_local, V_local:
 
 ---
 
-### Pipeline Parallelism (PP)
-
-**Concept**: Shard model layers sequentially across devices (typically across hosts). Each device processes a subset of layers, passing activations to the next device.
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│                  Pipeline Parallelism (PP)                  │
-├─────────────────────────────────────────────────────────────┤
-│                                                             │
-│   Model: 24 Transformer Blocks                              │
-│                                                             │
-│   ┌─────────────────────────────────────────────────────┐   │
-│   │  Host 0       Host 1       Host 2       Host 3      │   │
-│   │  (Rank 0)     (Rank 1)     (Rank 2)     (Rank 3)    │   │
-│   │  ┌───────┐    ┌───────┐    ┌───────┐    ┌───────┐   │   │
-│   │  │Embed  │    │Block  │    │Block  │    │Block  │   │   │
-│   │  │Block  │    │6-11   │    │12-17  │    │18-23  │   │   │
-│   │  │0-5    │    │       │    │       │    │LM Head│   │   │
-│   │  └───┬───┘    └───┬───┘    └───┬───┘    └───┬───┘   │   │
-│   │      │            │            │            │       │   │
-│   │      │   Send     │   Send     │   Send     │       │   │
-│   │      │───────────→│───────────→│───────────→│       │   │
-│   │      │ activations│ activations│ activations│       │   │
-│   │      │            │            │            │       │   │
-│   │      │←───────────│←───────────│←───────────│       │   │
-│   │      │   Send     │   Send     │   Send     │       │   │
-│   │      │ gradients  │ gradients  │ gradients  │       │   │
-│   └─────────────────────────────────────────────────────┘   │
-│                                                             │
-│   Forward: Input → Rank 0 → Rank 1 → Rank 2 → Rank 3 → Loss │
-│   Backward: Loss → Rank 3 → Rank 2 → Rank 1 → Rank 0        │
-│                                                             │
-└─────────────────────────────────────────────────────────────┘
-```
-
-**Configuration**:
-```yaml
-multihost_config:
-  enabled: true
-  num_workers: 4
-  socket_type: "fabric"
-  pipeline_parallel_config:
-    num_blocks: 24
-    blocks_per_rank:
-      0: 6   # Embedding + Blocks 0-5
-      1: 6   # Blocks 6-11
-      2: 6   # Blocks 12-17
-      3: 6   # Blocks 18-23 + LM Head
-```
-
-**When to Use**:
-- Model too large for single host (multiple hosts needed)
-- Want to scale across many hosts
-- Can tolerate pipeline bubbles
-
-**Tradeoffs**:
-| Pros | Cons |
-|------|------|
-| Scales across hosts | Pipeline bubbles reduce efficiency |
-| Each host has subset of layers | Complex gradient flow |
-| Can combine with TP within host | Requires careful load balancing |
-
----
-
 ## Tradeoffs Summary
 
 | Strategy | Memory Efficiency | Communication | Complexity | Best For |
@@ -356,7 +333,6 @@ multihost_config:
 | **DDP** | Low (full model replicated) | Gradient all-reduce | Low | Small-medium models, scaling batch size |
 | **TP** | High (params sharded) | All-gather, reduce-scatter | Medium | Large models, single-host multi-device |
 | **CP** | High (sequence sharded) | Ring communication | Medium | Very long sequences |
-| **PP** | High (layers sharded) | Activation/gradient transfer | High | Multi-host, very large models |
 
 ### Combining Strategies
 
@@ -365,15 +341,12 @@ Common combinations:
   - Use when model needs TP for memory, but want more parallelism
 - **CP + TP** (`mesh_shape: [4, 8]` with CP on axis 0): 4 CP devices × 8 TP devices
   - Use for long sequences with large models
-- **PP + TP** (multi-host): Pipeline across hosts, TP within each host
-  - Use for very large models across many hosts
 
 ### Decision Guide
 
 ```
 Is your model too large for one device?
 ├── Yes → Use Tensor Parallelism (TP)
-│         └── Still too large? → Add Pipeline Parallelism (PP)
 └── No  → Is your sequence too long?
           ├── Yes → Use Context Parallelism (CP)
           └── No  → Use Data Parallelism (DDP)
@@ -405,9 +378,11 @@ The default MGD directory used by the training scripts is:
 $TT_METAL_RUNTIME_ROOT/tt_metal/fabric/mesh_graph_descriptors/
 ```
 
-Common examples include:
-- `galaxy_1x32_mesh_graph_descriptor.textproto` - For 32-device Galaxy setups (1×32 mesh)
-- `t3k_1x8_mesh_graph_descriptor.textproto` - For 8-device T3K setups (1×8 mesh)
+Common Blackhole examples in that directory include `p150_x8_mesh_graph_descriptor.textproto` (8 devices, 2×4 mesh) and `single_bh_galaxy_mesh_graph_descriptor.textproto` (32-device Galaxy, 8×4 mesh).
+
+The 1D descriptors used by several training examples are in `$TT_METAL_HOME/tt-train/configs/mgd/`:
+- `bh_galaxy_32_1_ring_ring.textproto` - For 32-device Galaxy setups (32×1 ring)
+- `bh_1_8_line_line.textproto` - For 8-device setups such as a LoudBox (1×8 mesh)
 
 You can also find additional MGD files in:
 - `$TT_METAL_HOME/tt_metal/fabric/mesh_graph_descriptors/` - Standard mesh descriptors
@@ -421,28 +396,30 @@ If `TT_MESH_GRAPH_DESC_PATH` is not set, the training binary (via `get_mgd_path`
 - **32 devices**: `$TT_METAL_RUNTIME_ROOT/tt_metal/fabric/mesh_graph_descriptors/single_galaxy_mesh_graph_descriptor.textproto`
 - Anything else: no default — you must set `TT_MESH_GRAPH_DESC_PATH` explicitly.
 
+Both defaults are Wormhole descriptors, so on Blackhole set `TT_MESH_GRAPH_DESC_PATH` explicitly.
+
 This automatic selection requires `TT_METAL_RUNTIME_ROOT` to be set.
 
 ### MGD File Format
 
-MGD files use Protocol Buffer text format. Here's an example for a 1×32 Galaxy mesh:
+MGD files use Protocol Buffer text format. Here's `tt-train/configs/mgd/bh_1_8_line_line.textproto`, a 1×8 mesh of eight Blackhole devices on one host:
 
 ```proto
 mesh_descriptors {
   name: "M0"
-  arch: WORMHOLE_B0
-  device_topology { dims: [ 1, 32 ] }
+  arch: BLACKHOLE
+  device_topology { dims: [ 1, 8 ], dim_types: [ LINE, LINE ] }
   host_topology   { dims: [ 1, 1 ] }
-  channels { count: 4 policy: RELAXED }
+  channels { count: 2 policy: STRICT }
 }
 
 top_level_instance { mesh { mesh_descriptor: "M0" mesh_id: 0 } }
 ```
 
-You can also specify if you want wrap around connections to be visible to ccls like this:
+You can also specify if you want wrap around connections to be visible to ccls like this (from `bh_galaxy_32_1_ring_ring.textproto`):
 
 ```
-device_topology { dims: [ 1, 32 ], dim_types: [RING, LINE] }
+device_topology { dims: [ 32, 1 ], dim_types: [ RING, RING ] }
 ```
 
 **Important**: The `device_topology` dimensions in the MGD file define the physical device arrangement, which must be compatible with your logical mesh shape specified in the device config.
@@ -474,10 +451,12 @@ device_config:
 
 In the device config, you can specify which parallelism strategies to use:
 
-- **`enable_tp`**: Enable tensor parallelism (shard model parameters)
+- **`enable_tp`**: Enable tensor parallelism (shard model parameters). With DP and without `enable_sp`, dropout on the residual stream, which is replicated across TP ranks and sharded across DP ranks, draws the same mask on every DP rank until dropout can seed per mesh axis (#55947).
+- **`enable_sp`**: Enable Megatron sequence parallelism on top of TP (norms and residual adds run on a sequence-sharded stream; requires `enable_tp`, Llama only, `examples/train/train.py` only)
 - **`enable_ddp`**: Enable data parallelism (replicate model, shard data)
-- **`enable_pp`**: Enable pipeline parallelism (shard layers sequentially)
-- **`enable_cp`**: Enable context parallelism (shard input along sequence dimension)
+- **`enable_cp`**: Enable context parallelism (shard input along sequence dimension). In `examples/train/train.py` (Llama only) it runs alone or with `enable_tp`; DDP, FSDP and SP with CP are rejected
+- **`cp_reuse_forward_kv`**: With CP, ring attention keeps the forward's K/V for backward instead of shifting them again (default off; costs 2 × (cp_size − 2) K-sized tensors per device per layer that holds them)
+- **`cp_sharding`**: How CP splits the sequence: `contiguous` (default) gives device d block d of N; `zigzag` gives it blocks d and 2N−1−d of 2N, which balances causal ring attention. Needs `enable_cp: true`, a sequence length divisible by 2 × cp_size with a tile-aligned half per device (local sequence a multiple of 64). Design and results: [CONTEXT_PARALLEL_ZIGZAG.md](CONTEXT_PARALLEL_ZIGZAG.md)
 
 ### Mesh Shape Determination
 
@@ -514,7 +493,7 @@ Examples:
 - `mesh_shape: [1, 32]`, `enable_tp: true` → TP on axis 1 (the non-trivial axis), 32 TP devices
 - `mesh_shape: [32, 1]`, `enable_ddp: true` → DDP on axis 0 (the non-trivial axis), 32 DDP replicas
 - `mesh_shape: [4, 8]`, `enable_ddp: true` + `enable_tp: true` → DDP on axis 0 (4 replicas), TP on axis 1 (8 devices/replica)
-- `mesh_shape: [8, 4]`, `enable_ddp: true` + `enable_cp: true` → DDP on axis 0 (8 replicas), CP on axis 1 (4 shards)
+- `mesh_shape: [8, 4]`, `enable_ddp: true` + `enable_cp: true` → DDP on axis 0 (8 replicas), CP on axis 1 (4 shards); C++ only, the Python config rejects DDP with CP
 - `mesh_shape: [4, 8]`, `enable_cp: true` + `enable_tp: true` → CP on axis 0, TP on axis 1
 
 ### Implementation Details
@@ -529,13 +508,13 @@ if (is_line_topology) {
         if (mesh_shape[i] > 1) { active_axis = i; break; }
     }
     if (config.enable_ddp)      m_ddp_axis = active_axis;
-    else if (config.enable_cp)  m_cp_axis  = active_axis;
+    else if (config.cp)         m_cp_axis  = active_axis;
     else if (config.enable_tp)  m_tp_axis  = active_axis;
 } else {
     // 2D mesh: must enable exactly 2 parallelisms; assign in order DDP -> CP -> TP
     uint32_t axis = 0;
     if (config.enable_ddp) { m_ddp_axis = axis++; }
-    if (config.enable_cp)  { m_cp_axis  = axis++; }
+    if (config.cp)         { m_cp_axis  = axis++; }
     if (config.enable_tp)  { m_tp_axis  = axis++; }
 }
 ```
@@ -580,7 +559,7 @@ export TT_METAL_RUNTIME_ROOT=/path/to/tt-metal
 
 ```bash
 cd "$TT_METAL_RUNTIME_ROOT"
-./build/tt-train/sources/examples/nano_gpt/nano_gpt \
+python tt-train/sources/examples/train/train.py \
     --config tt-train/configs/training_configs/training_llama8b_tp_ddp_galaxy.yaml
 ```
 
@@ -614,7 +593,7 @@ cd $TT_METAL_RUNTIME_ROOT
 # Pick one of the MGDs from the table
 export TT_MESH_GRAPH_DESC_PATH=$TT_METAL_RUNTIME_ROOT/tt-train/configs/mgd/bh_galaxy_4_8_line_line.textproto
 
-./build/tt-train/sources/examples/nano_gpt/nano_gpt \
+python tt-train/sources/examples/train/train.py \
     --config tt-train/configs/training_configs/llama8b/training_shakespeare_llama_8b_tp8_ddp4.yaml
 ```
 
@@ -665,7 +644,7 @@ export TT_MESH_GRAPH_DESC_PATH=$TT_METAL_RUNTIME_ROOT/tt-train/configs/mgd/bh_ga
        {.enable_ddp = device_config.enable_ddp, .enable_tp = device_config.enable_tp});
    ```
 
-3. If using distributed models (e.g., `DistributedLlama`), ensure the parallelism context is initialized before model construction, as the model may query parallelism settings during initialization.
+3. If using distributed models (e.g., the distributed Qwen3 example in `sources/examples/qwen3/`), ensure the parallelism context is initialized before model construction, as the model may query parallelism settings during initialization.
 
 ### ParallelismContext Already Initialized
 
@@ -725,10 +704,10 @@ Check that your mesh graph descriptor specifies the correct topology
    - If using 8 chips with `mesh_shape: [1, 8]`, ensure all 8 chips are configured
    - If using 32 chips with `mesh_shape: [4, 8]`, ensure all 32 chips are configured
 
-3. **Check device configuration**: Some device configurations (e.g., n300) may default to using fewer chips than available. If you want to use all chips:
+3. **Check device configuration**: A device config may use fewer chips than the machine has (e.g., a 2-device config on a LoudBox). If you want to use all chips:
    - Check your device config YAML file
    - Update `mesh_shape` to match the number of chips you want to use
-   - Example: Change `mesh_shape: [1, 2]` to `mesh_shape: [1, 8]` to use all 8 chips on an n300 configuration
+   - Example: Change `mesh_shape: [1, 2]` to `mesh_shape: [1, 8]` to use all 8 chips of a LoudBox
 
 **Important Notes**:
 - **Graceful shutdown**: When terminating a training process (e.g., with Ctrl+C), the fabric may not exit gracefully. If you encounter errors on subsequent runs, reset the cards:
@@ -746,6 +725,6 @@ Check that your mesh graph descriptor specifies the correct topology
 ## Additional Resources
 
 - **MGD Format Documentation**: `$TT_METAL_RUNTIME_ROOT/tt_metal/fabric/MGD_README.md`
-- **Multihost Training Examples**: `$TT_METAL_RUNTIME_ROOT/tt-train/sources/examples/python/multihost/`
+- **Multihost Examples**: `$TT_METAL_RUNTIME_ROOT/tt-train/sources/examples/python/multihost/`
 - **Device Config Examples**: `$TT_METAL_RUNTIME_ROOT/tt-train/configs/training_configs/`
 - **TP+DP Example (Python)**: `$TT_METAL_RUNTIME_ROOT/tt-train/sources/examples/linear_regression_tp_dp/linear_regression_tp_dp.py` - Complete example demonstrating combined Tensor Parallelism and Data Parallelism with proper mesh configuration, parallelism context initialization, and distributed tensor mapping

@@ -2,13 +2,13 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/tensor/spec/tensor_spec.hpp>
-#include <tt-metalium/tensor/tensor_types.hpp>
+#include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
+#include <tt-metalium/memory/tensor/tensor_types.hpp>
 #include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
 #include <tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp>
-#include <tt-metalium/tensor/spec/memory_config/memory_config.hpp>
+#include <tt-metalium/memory/tensor/spec/memory_config/memory_config.hpp>
 #include <tt-metalium/experimental/tensor_serialization_support.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/fmt.hpp>
 
@@ -411,6 +411,12 @@ std::optional<MemoryConfig> TensorSpec::populate_legacy_shard_spec_from_nd() con
             break;
         }
 
+        return std::nullopt;
+    }
+
+    // A ROW_MAJOR 2D shard must be as wide as a multiple of the width alignment, which can exceed an ND shard's width:
+    // a custom alignment of 32 with a 48-wide shard gives lcm 96. Keep such a tensor ND-sharded.
+    if (layout() == Layout::ROW_MAJOR && shard_shape[1] % tensor_layout_.get_alignment()[-1] != 0) {
         return std::nullopt;
     }
 

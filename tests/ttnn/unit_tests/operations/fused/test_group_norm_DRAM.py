@@ -391,7 +391,7 @@ def run_group_norm_non_tile_aligned_DRAM(
 
 @pytest.mark.parametrize("device_params", DEVICE_PARAMS_L1_SMALL_SIZE, indirect=True)
 @pytest.mark.parametrize("N, C, H, W, num_groups", GROUP_NORM_NON_TILE_ALIGNED_DRAM_SHAPES)
-@pytest.mark.parametrize("use_welford", [False, True], ids=["tile_reduction", "two_pass_tile_fallback"])
+@pytest.mark.parametrize("use_welford", [False, True], ids=["tile_reduction", "welford_requested_falls_back"])
 def test_group_norm_non_tile_aligned_DRAM(device, N, C, H, W, num_groups, use_welford):
     # Fused interleaved group_norm must match torch even when N*H*W is not a multiple of the tile
     # height. use_welford=True requests stable statistics but falls back to tile reduction so the
@@ -399,7 +399,13 @@ def test_group_norm_non_tile_aligned_DRAM(device, N, C, H, W, num_groups, use_we
     if device.core_grid.y == 7:
         pytest.skip()
 
-    expected, actual = run_group_norm_non_tile_aligned_DRAM(device, N, C, H, W, num_groups, use_welford)
+    expected, actual = run_group_norm_non_tile_aligned_DRAM(device, N, C, H, W, num_groups, use_welford=False)
+    if use_welford:
+        # The fallback reuses the tile-reduction program: it adds no cache entry and gives bit-identical output.
+        cache_entries = device.num_program_cache_entries()
+        _, fallback = run_group_norm_non_tile_aligned_DRAM(device, N, C, H, W, num_groups, use_welford=True)
+        assert device.num_program_cache_entries() == cache_entries
+        assert torch.equal(fallback, actual)
     # rtol is left at its default rather than the 0.060 used for the tile-aligned cases: this bug
     # was a per-group affine drift, so PCC cannot see it and a value-proportional tolerance would
     # partly absorb it. atol is the discriminator here (pre-fix this shape measured ~0.36).

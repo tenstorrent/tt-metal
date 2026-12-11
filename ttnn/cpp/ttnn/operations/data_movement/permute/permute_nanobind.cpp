@@ -48,7 +48,14 @@ void bind_permute(nb::module_& mod) {
 
             ``BFLOAT8_B`` is supported for interleaved tensors of rank 4 or less.
 
-            ``BFLOAT16`` input values must not be NaN when ``dims`` moves the last dimension.
+            On Quasar, the input can also be an MX tensor (one of ``ttnn.MX_DTYPES``) in TILE layout. MX tensors are
+            supported for any rank. Swapping N and C of a rank-4 tensor, and the identity permutation, run natively.
+            Every other permutation, including rank > 4, requires interleaved input and output (sharded MX tensors are
+            rejected; convert with ``ttnn.to_memory_config`` first); it is done in BFLOAT16 (staged in DRAM) and the
+            result is converted back to the input's MX format.
+
+            On Quasar, ``BFLOAT16`` input values must not be NaN when ``dims`` moves the last dimension, and ``-0.0``
+            can come out as ``0.0`` (https://github.com/tenstorrent/tt-metal/issues/67719).
 
         Memory Support:
             - Interleaved: DRAM and L1
