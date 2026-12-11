@@ -10,8 +10,6 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
-#include "ckernel_instr_params.h"
-#include "ckernel_ops.h"
 #include "ckernel_sfpu_exp.h"
 #include "ckernel_sfpu_row_common.h"
 #include "llk_assert.h"
@@ -40,7 +38,7 @@ sfpi_inline sfpi::vFloat eval_exp(sfpi::vFloat x) {
 
 namespace ckernel::sfpu {
 
-// noinline scopes GCC's rvtt_replay buffer to this leaf; WAIT_SFPU drains before follow-on FPU ops.
+// noinline scopes GCC's rvtt_replay buffer to this leaf.
 template <bool is_fp32_dest_acc_en, std::uint32_t NUM_ROWS>
 __attribute__((noinline)) inline void _calculate_softmax_k_(const std::uint32_t k) {
     static_assert(softmax_k_detail::valid_num_rows<NUM_ROWS>, "softmax_k: NUM_ROWS must be 1, 2, 4, or 8");
@@ -90,8 +88,6 @@ __attribute__((noinline)) inline void _calculate_softmax_k_(const std::uint32_t 
         softmax_k_detail::store<is_fp32_dest_acc_en>(v + 0, e_even * inv_sum);
         softmax_k_detail::store<is_fp32_dest_acc_en>(v + 1, e_odd * inv_sum);
     }
-
-    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU);
 }
 
 }  // namespace ckernel::sfpu
