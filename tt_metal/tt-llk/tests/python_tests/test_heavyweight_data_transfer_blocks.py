@@ -23,6 +23,7 @@ from helpers.format_config import DataFormat
 from helpers.golden_generator.heavyweight.data_transfer_blocks import (
     BlackholeDataTransferBlocks,
     EdgeMaskMode,
+    Geometry,
     PackEdgeMask,
     QuasarDataTransferBlocks,
     UnmodelledHardwareWarning,
@@ -43,17 +44,19 @@ from helpers.llk_params import (
     MathOperation,
     PackerReluType,
     StochasticRounding,
+    Transpose,
 )
+from helpers.tilize_untilize import untilize_block
 
 QUASAR = QuasarDataTransferBlocks()
 WORMHOLE = WormholeDataTransferBlocks()
 BLACKHOLE = BlackholeDataTransferBlocks()
 
 TILE = 1024
-ONE_TILE_GEOMETRY = dict(num_faces=4, face_r_dim=16)
+ONE_TILE_GEOMETRY = Geometry(num_faces=4, face_r_dim=16)
 # Two faces of a single row: a 1x32 tile, the smallest shape where BFP's
 # 16-exponent minimum pads the stride beyond the datum count.
-ONE_ROW_TILE_GEOMETRY = dict(num_faces=2, face_r_dim=1)
+ONE_ROW_TILE_GEOMETRY = Geometry(num_faces=2, face_r_dim=1)
 
 
 def _arch_id(blocks):
@@ -121,7 +124,12 @@ def test_a_defaulted_wide_float_src_format_is_refused():
     ):  # allow-pytest.raises: host-only test
         QUASAR.l1_to_srcA(l1, DataFormat.Float32)
     # dest_acc on, the device really does use Tf32, so no caller input needed.
-    assert QUASAR.l1_to_srcA(l1, DataFormat.Float32, dest_acc=True)[0].item() == 1.0
+    assert (
+        QUASAR.l1_to_srcA(l1, DataFormat.Float32, geometry=Geometry(dest_acc=True))[
+            0
+        ].item()
+        == 1.0
+    )
 
 
 def test_srcs_is_refused_on_architectures_without_it():
@@ -155,7 +163,9 @@ def test_float16_src_saturates_and_flushes_outside_its_range():
 @pytest.mark.parametrize("dest_acc", [False, True])
 def test_float32_into_srcs_keeps_every_bit(dest_acc):
     x = _tile_of(1 + 2**-23, -(1 + 2**-10 + 2**-11), 3.14159265)
-    l1 = QUASAR.pack_to_l1(x, DataFormat.Float32, use_srcs=True, dest_acc=dest_acc)
+    l1 = QUASAR.pack_to_l1(
+        x, DataFormat.Float32, geometry=Geometry(use_srcs=True, dest_acc=dest_acc)
+    )
     srcs = QUASAR.l1_to_srcS(l1, DataFormat.Float32, dest_acc=dest_acc)
     assert torch.equal(_bits(srcs), _bits(x))
 
@@ -175,6 +185,61 @@ def test_float32_into_srcs_keeps_every_bit(dest_acc):
 )
 def test_srcs_storage_format(l1_format, dest_acc, expected):
     assert QUASAR.srcs_format(l1_format, dest_acc) == expected
+
+
+# ---------------------------------------------------------------------------
+# Unpack transpose
+
+# Float16 holds every integer below 2048 exactly, so the values double as their
+# own L1 positions.
+
+
+def _unpack_with(transpose, tile_count=1):
+    values = torch.arange(1024.0 * tile_count)
+    geometry = Geometry(tile_count=tile_count)
+    l1 = QUASAR.pack_to_l1(values, DataFormat.Float16, geometry=geometry)
+    got = QUASAR.l1_to_srcA(
+        l1, DataFormat.Float16, transpose=transpose, geometry=geometry
+    )
+    return values, got
+
+
+def _logical_tiles(values, tile_count):
+    return untilize_block(
+        values.float(),
+        stimuli_format=DataFormat.Float32,
+        dimensions=[32, 32 * tile_count],
+        tile_dimensions=[32, 32],
+    ).reshape(32, tile_count, 32)
+
+
+def test_unpack_transpose_transposes_every_tile_in_place():
+    """Faces 0, 2, 1, 3 with each face transposed is a 32x32 transpose, per tile."""
+    values, got = _unpack_with(Transpose.Yes, tile_count=2)
+    before, after = _logical_tiles(values, 2), _logical_tiles(got, 2)
+    for tile in range(2):
+        assert torch.equal(after[:, tile], before[:, tile].T)
+
+
+def test_unpack_transpose_no_leaves_the_tile_alone():
+    """Transpose.No is truthy, so a plain ``if`` would transpose it too."""
+    values, got = _unpack_with(Transpose.No)
+    assert torch.equal(got, values)
+
+
+def test_unpack_transpose_refuses_a_partial_tile():
+    l1 = QUASAR.pack_to_l1(
+        torch.arange(512.0), DataFormat.Float16, geometry=Geometry(num_faces=2)
+    )
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="full 32x32 tiles only"
+    ):  # allow-pytest.raises: host-only test
+        QUASAR.l1_to_srcA(
+            l1,
+            DataFormat.Float16,
+            transpose=Transpose.Yes,
+            geometry=Geometry(num_faces=2),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -220,7 +285,9 @@ def test_quasar_accepts_legal_srca_pairs(l1_format, src_format):
     ],
 )
 def test_srcs_rejects_converting_fp16_under_dest_acc(l1_format, src_format):
-    l1 = QUASAR.pack_to_l1(torch.ones(TILE), l1_format, use_srcs=True, dest_acc=True)
+    l1 = QUASAR.pack_to_l1(
+        torch.ones(TILE), l1_format, geometry=Geometry(use_srcs=True, dest_acc=True)
+    )
     with pytest.raises(ValueError):  # allow-pytest.raises: host-only test
         QUASAR.l1_to_srcS(l1, l1_format, src_format, dest_acc=True)
 
@@ -378,18 +445,18 @@ def test_partial_tiles_round_trip(num_faces, face_r_dim):
     x = (
         torch.arange(n, dtype=torch.float32) % 256 - 128
     ) / 8  # <= 8 bits: exact in bf16
-    geometry = dict(num_faces=num_faces, face_r_dim=face_r_dim)
-    l1 = QUASAR.pack_to_l1(x, DataFormat.Float16_b, **geometry)
+    geometry = Geometry(num_faces=num_faces, face_r_dim=face_r_dim)
+    l1 = QUASAR.pack_to_l1(x, DataFormat.Float16_b, geometry=geometry)
     assert len(l1) == 2 * n
-    back = QUASAR.unpack_from_l1(l1, DataFormat.Float16_b, **geometry)
+    back = QUASAR.unpack_from_l1(l1, DataFormat.Float16_b, geometry=geometry)
     assert torch.equal(back.float(), x)
 
 
 def test_multi_tile_buffers_round_trip_tile_by_tile():
     x = torch.randn(3 * TILE, generator=torch.Generator().manual_seed(0))
-    l1 = QUASAR.pack_to_l1(x, DataFormat.Float32, **ONE_TILE_GEOMETRY)
+    l1 = QUASAR.pack_to_l1(x, DataFormat.Float32, geometry=ONE_TILE_GEOMETRY)
     assert len(l1) == 3 * 4 * TILE
-    back = QUASAR.unpack_from_l1(l1, DataFormat.Float32, **ONE_TILE_GEOMETRY)
+    back = QUASAR.unpack_from_l1(l1, DataFormat.Float32, geometry=ONE_TILE_GEOMETRY)
     assert torch.equal(_bits(back), _bits(x))
 
 
@@ -400,10 +467,10 @@ def test_multi_tile_buffers_round_trip_tile_by_tile():
         (DataFormat.Bfp8_b, ONE_ROW_TILE_GEOMETRY, 48),
         # MX dense vs the SrcS per-slice layout, and its 32-bit variant.
         (DataFormat.MxFp8R, ONE_TILE_GEOMETRY, 1056),
-        (DataFormat.MxFp8R, dict(ONE_TILE_GEOMETRY, use_srcs=True), 1152),
+        (DataFormat.MxFp8R, Geometry(use_srcs=True), 1152),
         (
             DataFormat.MxFp8R,
-            dict(ONE_TILE_GEOMETRY, use_srcs=True, dest_acc=True),
+            Geometry(use_srcs=True, dest_acc=True),
             1280,
         ),
     ],
@@ -411,16 +478,23 @@ def test_multi_tile_buffers_round_trip_tile_by_tile():
 def test_tile_stride_accounts_for_padding_and_layout(
     l1_format, geometry, expected_bytes
 ):
-    assert tile_bytes_for(l1_format, **geometry) == expected_bytes
+    got = tile_bytes_for(
+        l1_format,
+        geometry.num_faces,
+        geometry.face_r_dim,
+        geometry.use_srcs,
+        geometry.dest_acc,
+    )
+    assert got == expected_bytes
 
 
 def test_multi_tile_bfp8_reads_every_tile_at_the_padded_stride():
     """A datum-count stride (34 B) would misalign every tile after the first."""
     geometry = ONE_ROW_TILE_GEOMETRY
     tiles = [torch.full((32,), float(v)) for v in (0.5, -2.0, 8.0)]
-    l1 = WORMHOLE.pack_to_l1(torch.cat(tiles), DataFormat.Bfp8_b, **geometry)
+    l1 = WORMHOLE.pack_to_l1(torch.cat(tiles), DataFormat.Bfp8_b, geometry=geometry)
     assert len(l1) == 3 * 48
-    back = WORMHOLE.unpack_from_l1(l1, DataFormat.Bfp8_b, **geometry).float()
+    back = WORMHOLE.unpack_from_l1(l1, DataFormat.Bfp8_b, geometry=geometry).float()
     assert back.tolist() == torch.cat(tiles).tolist()
 
 
@@ -434,12 +508,12 @@ def test_a_partial_tile_is_refused_rather_than_dropped(datums):
 
 def test_an_explicit_tile_count_packs_a_prefix_but_not_past_the_end():
     x = torch.arange(2 * TILE, dtype=torch.float32)
-    l1 = QUASAR.pack_to_l1(x, DataFormat.Float32, tile_count=1)
+    l1 = QUASAR.pack_to_l1(x, DataFormat.Float32, geometry=Geometry(tile_count=1))
     assert QUASAR.unpack_from_l1(l1, DataFormat.Float32).tolist() == x[:TILE].tolist()
     with pytest.raises(  # allow-pytest.raises: host-only test
         ValueError, match="tile_count=3"
     ):  # allow-pytest.raises: host-only test
-        QUASAR.pack_to_l1(x, DataFormat.Float32, tile_count=3)
+        QUASAR.pack_to_l1(x, DataFormat.Float32, geometry=Geometry(tile_count=3))
 
 
 # ---------------------------------------------------------------------------
@@ -800,9 +874,9 @@ def test_the_legal_integer_dest_pairings_still_resolve(l1_format, dest_acc, expe
     ids=lambda f: f.name,
 )
 def test_the_unpacker_does_not_widen_into_a_32_bit_dest(l1_format):
-    l1 = QUASAR.pack_to_l1(torch.zeros(TILE), l1_format, **ONE_TILE_GEOMETRY)
+    l1 = QUASAR.pack_to_l1(torch.zeros(TILE), l1_format, geometry=ONE_TILE_GEOMETRY)
     with pytest.raises(ValueError):  # allow-pytest.raises: host-only test
-        QUASAR.l1_to_dest(l1, l1_format, dest_acc=True, **ONE_TILE_GEOMETRY)
+        QUASAR.l1_to_dest(l1, l1_format, dest_acc=True, geometry=ONE_TILE_GEOMETRY)
 
 
 @pytest.mark.parametrize("fraction", [0.75, 0.6], ids=["0.75ulp", "0.6ulp"])
@@ -813,16 +887,16 @@ def test_unpack_to_dest_truncates_rather_than_rounding(fraction):
     l1 = QUASAR.pack_to_l1(
         torch.full((TILE,), value, dtype=torch.float32),
         DataFormat.Float32,
-        **ONE_TILE_GEOMETRY,
+        geometry=ONE_TILE_GEOMETRY,
     )
     got = QUASAR.l1_to_dest(
-        l1, DataFormat.Float32, DataFormat.Float16_b, **ONE_TILE_GEOMETRY
+        l1, DataFormat.Float32, DataFormat.Float16_b, geometry=ONE_TILE_GEOMETRY
     ).float()[0]
     assert got.item() == 1.0
     assert torch.tensor([value]).to(torch.bfloat16).float()[0].item() != 1.0
 
 
-# DestAccumulation has no __bool__, so the enum passed through **geometry used
+# DestAccumulation has no __bool__, so the enum passed in the geometry used
 # to pick the 32-bit SrcS layout for BOTH members, 1280 bytes where No wants
 # 1152, and the read back then decoded one tile in the wrong layout without
 # complaining.
@@ -840,9 +914,7 @@ def test_geometry_dest_acc_accepts_the_enum(dest_acc, expected_bytes):
     packed = QUASAR.pack_to_l1(
         torch.zeros(TILE),
         DataFormat.MxFp8R,
-        use_srcs=True,
-        dest_acc=dest_acc,
-        **ONE_TILE_GEOMETRY,
+        geometry=Geometry(use_srcs=True, dest_acc=dest_acc),
     )
     assert len(packed) == expected_bytes
 
@@ -854,17 +926,13 @@ def test_the_enum_and_the_bool_round_trip_identically():
         buf = QUASAR.pack_to_l1(
             values,
             DataFormat.MxFp8R,
-            use_srcs=True,
-            dest_acc=dest_acc,
-            **ONE_TILE_GEOMETRY,
+            geometry=Geometry(use_srcs=True, dest_acc=dest_acc),
         )
         out.append(
             QUASAR.unpack_from_l1(
                 buf,
                 DataFormat.MxFp8R,
-                use_srcs=True,
-                dest_acc=dest_acc,
-                **ONE_TILE_GEOMETRY,
+                geometry=Geometry(use_srcs=True, dest_acc=dest_acc),
             ).float()
         )
     assert torch.equal(out[0], out[1])
@@ -881,10 +949,12 @@ def test_the_srcs_slice_layout_follows_the_src_width_not_dest_acc(l1_format):
     device-written buffer at the 80-byte stride."""
     values = torch.randn(TILE)
     buf = QUASAR.pack_to_l1(
-        values, l1_format, use_srcs=True, dest_acc=False, **ONE_TILE_GEOMETRY
+        values, l1_format, geometry=Geometry(use_srcs=True, dest_acc=False)
     )
     read = [
-        QUASAR.l1_to_srcS(buf, l1_format, None, dest_acc=acc, **ONE_TILE_GEOMETRY)
+        QUASAR.l1_to_srcS(
+            buf, l1_format, None, dest_acc=acc, geometry=ONE_TILE_GEOMETRY
+        )
         for acc in (False, True)
     ]
     assert read[0].numel() == TILE

@@ -90,14 +90,14 @@ per fidelity phase, which only Quasar models here.
 
 | Method | Models |
 |---|---|
-| `l1_to_srcA(l1_bytes, l1_format, src_format=None, **geometry)` | The T0 unpack. Delegates to the unpacker. What varies by architecture is the format metadata, not this method. |
+| `l1_to_srcA(l1_bytes, l1_format, src_format=None, *, transpose=Transpose.No, geometry=Geometry())` | The T0 unpack. Delegates to the unpacker. What varies by architecture is the format metadata, not this method. `transpose` rearranges the tile, see below. |
 | `l1_to_srcB(...)` | Delegates to the same place as `l1_to_srcA`, because SrcA and SrcB share the datum layout. |
-| `l1_to_srcS(l1_bytes, l1_format, src_format=None, *, dest_acc=False, **geometry)` | Not a delegate, because SrcS has its own format rules (`srcs_format`). Float32 keeps full fp32 here, where SrcA truncates it to Tf32, and with `dest_acc` every float except Float16 and Float16_b widens to Float32. `use_srcs=True` is defaulted into the geometry, because SrcS uses a per-slice L1 layout and the buffer must have been *packed* that way. |
-| `l1_to_dest(l1_bytes, l1_format, dest_format, **geometry)` | Straight into Dest, bypassing the src registers, so the value keeps **more** mantissa than the same buffer read through `l1_to_srcA`. This is how a feedback loop starts. |
+| `l1_to_srcS(l1_bytes, l1_format, src_format=None, *, dest_acc=False, geometry=Geometry())` | Not a delegate, because SrcS has its own format rules (`srcs_format`). Float32 keeps full fp32 here, where SrcA truncates it to Tf32, and with `dest_acc` every float except Float16 and Float16_b widens to Float32. `use_srcs=True` is defaulted into the geometry, because SrcS uses a per-slice L1 layout and the buffer must have been *packed* that way. |
+| `l1_to_dest(l1_bytes, l1_format, dest_format, *, dest_acc=False, geometry=Geometry())` | Straight into Dest, bypassing the src registers, so the value keeps **more** mantissa than the same buffer read through `l1_to_srcA`. This is how a feedback loop starts. |
 | `src_to_dest(values, dest_format, current=None)` | Where a math result lands. |
 | `dest_to_srcA(dest_values, dest_format, src_format)` | The feedback path. Lossy, and the table below says by how much. |
 | `dest_to_srcB(...)` | The same conversion. |
-| `dest_to_l1(dest_values, l1_format, dest_format, *, relu_type, relu_threshold, edge_mask, stoch_rnd, **geometry)` | The T2 pack, mirroring `l1_to_srcA`. |
+| `dest_to_l1(dest_values, l1_format, dest_format, *, relu_type, relu_threshold, edge_mask, stoch_rnd, geometry=Geometry())` | The T2 pack, mirroring `l1_to_srcA`. |
 | `pack_to_l1` and `unpack_from_l1` | L1 access, format-checked against the architecture. |
 | `supports(l1_format)` and `supported_dest_formats` | What this architecture can read, and what it can hold in Dest. |
 | `chip_architecture` | Which chip these blocks model. The operations layer passes it to the harness's `effective_dest_acc` so the promotion follows the golden's architecture rather than the one the session targets. |
@@ -115,6 +115,14 @@ only, and an integer input never becomes a float in a src register. An
 architecture that leaves the table empty is unmodelled at this level and falls
 back to the weaker "is this a src storage format" check. That fallback is not a
 claim that every pair is legal.
+
+`transpose=Transpose.Yes` is `UNPACK_TRANS_FACES` with
+`UNPACK_TRANS_WITHIN_FACE`, the pair every kernel sets together. The faces
+unpack in the order 0, 2, 1, 3 and each 16x16 face is transposed, which
+transposes every 32x32 tile in place. `Unpack.l1_to_src` applies it right after
+the L1 read. It moves values and never rounds. Only full 32x32 tiles are
+modelled, and anything smaller is refused, as the kernel's own `LLK_ASSERT`
+refuses it for matmul.
 
 ---
 

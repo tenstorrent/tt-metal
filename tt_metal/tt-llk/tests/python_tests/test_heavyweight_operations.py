@@ -20,6 +20,7 @@ import torch
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.data_format_inference import infer_unpack_out
 from helpers.format_config import DataFormat
+from helpers.golden_generator.heavyweight.data_transfer_blocks import Geometry
 from helpers.golden_generator.heavyweight.operations import (
     BLACKHOLE,
     OP_SPECS,
@@ -47,6 +48,7 @@ from helpers.llk_params import (
     EltwiseBinaryReuseDestType,
     MathFidelity,
     MathOperation,
+    Transpose,
 )
 from helpers.tile_constants import MAX_TILE_ELEMENTS
 from helpers.tilize_untilize import tilize_block, untilize_block
@@ -123,7 +125,7 @@ def test_the_float32_src_family_matches_the_harness(arch):
                 DataFormat.Float32,
                 out_format,
                 operands=2,
-                geometry=dict(num_faces=4, face_r_dim=16),
+                geometry=Geometry(num_faces=4, face_r_dim=16),
                 tiles_per_output=1,
                 dest_format=dest_format,
                 dest_acc=dest_acc,
@@ -394,7 +396,7 @@ def _int8_config(golden, tiles_per_output=1):
         DataFormat.Int8,
         DataFormat.Int8,
         operands=2,
-        geometry=dict(num_faces=4, face_r_dim=16),
+        geometry=Geometry(num_faces=4, face_r_dim=16),
         tiles_per_output=tiles_per_output,
         dest_format=None,
         dest_acc=True,
@@ -490,7 +492,7 @@ def test_the_l1_to_dest_step_widens_dest_for_a_32_bit_format(arch, l1_format):
     Left at the default, `dest_acc` is False and the unpacker refuses the pair
     as a caller widening a 16-bit Dest.
     """
-    geometry = dict(num_faces=4, face_r_dim=16)
+    geometry = Geometry(num_faces=4, face_r_dim=16)
     golden = DataCopyGolden(arch=arch)
     _, cfg = golden._make_config(
         l1_format,
@@ -503,9 +505,9 @@ def test_the_l1_to_dest_step_widens_dest_for_a_32_bit_format(arch, l1_format):
     )
     chain = Chain([golden.l1_to_dest(cfg), golden.dest_to_l1(cfg, into=Out())])
     values = torch.arange(TILE, dtype=torch.float32) - TILE // 2
-    l1 = golden.blocks.pack_to_l1(values, l1_format, **geometry)
+    l1 = golden.blocks.pack_to_l1(values, l1_format, geometry=geometry)
     out = chain.run(Registers({In(0): l1}), result=Out())
-    back = golden.blocks.unpack_from_l1(out, l1_format, **geometry).float()
+    back = golden.blocks.unpack_from_l1(out, l1_format, geometry=geometry).float()
     assert torch.equal(back, values)
 
 
@@ -518,7 +520,7 @@ def _config(golden, operands, tiles_per_output=1):
         DataFormat.Float16_b,
         DataFormat.Float16_b,
         operands=operands,
-        geometry=dict(num_faces=4, face_r_dim=16),
+        geometry=Geometry(num_faces=4, face_r_dim=16),
         tiles_per_output=tiles_per_output,
         dest_format=None,
         dest_acc=False,
@@ -753,6 +755,44 @@ def test_a_multi_tile_integer_matmul_is_exact():
         dest_acc=True,
     )
     assert torch.equal(_untilize_grid(out.flatten(), rt * 32, ct * 32), a @ b)
+
+
+def test_a_transposed_srcA_matmul_transposes_each_b_tile_in_place():
+    """The kernel transposes every B tile where it sits, which is not B.T.
+
+    A non-square tile grid, so transposing the tiles' positions as well would
+    not even fit, and an exact Int32 Dest, so a wrong element shows."""
+    torch.manual_seed(0)
+    rt, ct, kt = 2, 3, 4
+    a = torch.randint(-127, 128, (rt * 32, kt * 32)).float()
+    b = torch.randint(-127, 128, (kt * 32, ct * 32)).float()
+    out = MatmulGolden(MathFidelity.LoFi, Transpose.Yes, arch=QUASAR).run(
+        [_tilize_grid(a), _tilize_grid(b)],
+        DataFormat.Int8,
+        DataFormat.Int32,
+        layout=MatmulLayout(rt_dim=rt, ct_dim=ct, kt_dim=kt),
+        dest_acc=True,
+    )
+    # (k, row, c, col) -> (k, col, c, row) transposes each tile, not the grid.
+    b_tiles_transposed = (
+        b.reshape(kt, 32, ct, 32).transpose(1, 3).reshape(kt * 32, ct * 32)
+    )
+    got = _untilize_grid(out.flatten(), rt * 32, ct * 32)
+    assert torch.equal(got, a @ b_tiles_transposed)
+    assert not torch.equal(got, a @ b)
+
+
+def test_matmul_transpose_takes_the_enum_not_its_truthiness():
+    """Transpose.No is truthy, so a plain ``if`` would transpose it too."""
+    a = torch.arange(1.0, 32 * 32 + 1).reshape(32, 32) % 7 - 3
+    b = torch.arange(1.0, 32 * 32 + 1).reshape(32, 32) % 5 - 2
+    out = MatmulGolden(MathFidelity.HiFi4, Transpose.No, arch=QUASAR).run(
+        [_tilize(a), _tilize(b)],
+        DataFormat.Float32,
+        DataFormat.Float32,
+        dest_acc=True,
+    )
+    assert torch.equal(_untilize(out.flatten()), a @ b)
 
 
 def test_matmul_k_tiles_are_outermost_and_only_the_first_write_replaces():

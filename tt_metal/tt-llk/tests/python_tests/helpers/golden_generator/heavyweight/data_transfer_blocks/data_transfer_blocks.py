@@ -27,6 +27,7 @@ from helpers.llk_params import (
     MathOperation,
     PackerReluType,
     StochasticRounding,
+    Transpose,
 )
 
 from .arch import (
@@ -80,11 +81,13 @@ class DataTransferBlocks:
         l1_bytes: L1Buffer,
         l1_format: DataFormat,
         src_format: Optional[DataFormat] = None,
-        **geometry,
+        *,
+        transpose: Transpose = Transpose.No,
+        geometry: Geometry = Geometry(),
     ) -> torch.Tensor:
         """Values visible in SrcA after unpacking `l1_bytes` from L1."""
         return self.arch.unpack.l1_to_src(
-            l1_bytes, l1_format, src_format, Geometry(**geometry)
+            l1_bytes, l1_format, src_format, geometry, transpose
         )
 
     def l1_to_srcB(
@@ -92,11 +95,13 @@ class DataTransferBlocks:
         l1_bytes: L1Buffer,
         l1_format: DataFormat,
         src_format: Optional[DataFormat] = None,
-        **geometry,
+        *,
+        transpose: Transpose = Transpose.No,
+        geometry: Geometry = Geometry(),
     ) -> torch.Tensor:
         """Values visible in SrcB. SrcA and SrcB share the datum layout."""
         return self.arch.unpack.l1_to_src(
-            l1_bytes, l1_format, src_format, Geometry(**geometry)
+            l1_bytes, l1_format, src_format, geometry, transpose
         )
 
     def l1_to_srcS(
@@ -106,7 +111,7 @@ class DataTransferBlocks:
         src_format: Optional[DataFormat] = None,
         *,
         dest_acc: Union[bool, DestAccumulation] = False,
-        **geometry,
+        geometry: Geometry = Geometry(),
     ) -> torch.Tensor:
         """Values visible in SrcS. Quasar only."""
         return self.arch.unpack.l1_to_srcs(
@@ -114,7 +119,7 @@ class DataTransferBlocks:
             l1_format,
             src_format,
             dest_acc=dest_acc,
-            geometry=Geometry(**geometry),
+            geometry=geometry,
         )
 
     def l1_to_dest(
@@ -124,7 +129,7 @@ class DataTransferBlocks:
         dest_format: Optional[DataFormat] = None,
         *,
         dest_acc: Union[bool, DestAccumulation] = False,
-        **geometry,
+        geometry: Geometry = Geometry(),
     ) -> torch.Tensor:
         """Load an L1 buffer straight into Dest, bypassing the src registers."""
         return self.arch.unpack.l1_to_dest(
@@ -132,7 +137,7 @@ class DataTransferBlocks:
             l1_format,
             dest_format,
             dest_acc=dest_acc,
-            geometry=Geometry(**geometry),
+            geometry=geometry,
         )
 
     # ------------------------------------------------------------------
@@ -180,7 +185,7 @@ class DataTransferBlocks:
         relu_threshold: float = 0.0,
         edge_mask: Optional[PackEdgeMask] = None,
         stoch_rnd: StochasticRounding = StochasticRounding.No,
-        **geometry,
+        geometry: Geometry = Geometry(),
     ) -> bytearray:
         """Pack Dest into L1, the T2 half mirroring :meth:`l1_to_srcA`."""
         return self.arch.pack.dest_to_l1(
@@ -191,7 +196,7 @@ class DataTransferBlocks:
             relu_threshold=relu_threshold,
             edge_mask=edge_mask,
             stoch_rnd=stoch_rnd,
-            geometry=Geometry(**geometry),
+            geometry=geometry,
         )
 
     # ------------------------------------------------------------------
@@ -199,16 +204,24 @@ class DataTransferBlocks:
     # ------------------------------------------------------------------
 
     def pack_to_l1(
-        self, tensor: torch.Tensor, l1_format: DataFormat, **geometry
+        self,
+        tensor: torch.Tensor,
+        l1_format: DataFormat,
+        *,
+        geometry: Geometry = Geometry(),
     ) -> bytearray:
         """Lay `tensor` out in L1 as `l1_format`. This is where precision is lost."""
-        return self.arch.l1.write(tensor, l1_format, Geometry(**geometry))
+        return self.arch.l1.write(tensor, l1_format, geometry)
 
     def unpack_from_l1(
-        self, l1_bytes: L1Buffer, l1_format: DataFormat, **geometry
+        self,
+        l1_bytes: L1Buffer,
+        l1_format: DataFormat,
+        *,
+        geometry: Geometry = Geometry(),
     ) -> torch.Tensor:
         """Read `l1_bytes` back as values, before any src-register conversion."""
-        return self.arch.l1.read(l1_bytes, l1_format, Geometry(**geometry))
+        return self.arch.l1.read(l1_bytes, l1_format, geometry)
 
     def supports(self, l1_format: DataFormat) -> bool:
         """Whether this golden can move `l1_format` through L1 on this arch."""
