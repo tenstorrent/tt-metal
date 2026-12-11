@@ -27,6 +27,7 @@
 #include <tt-metalium/experimental/pinned_memory.hpp>
 #include <tt-metalium/memory/buffer/host_buffer.hpp>
 #include <tt-metalium/memory/utils/memory_pin.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt_stl/assert.hpp>
 
 #include "tensor/flatbuffer/tensor_flatbuffer.hpp"
@@ -228,6 +229,22 @@ std::optional<Tensor> load_tensor_file_staged(
     const uint64_t data_offset = sizeof(header_size) + header_size;
     const uint64_t data_size = file_size - data_offset;
     const auto extents = shard_extents(fb_tensor, data_size);
+    // A file that holds other hosts' shards keeps the mapped path, which reads only the shards this host uploads.
+    // A single shard is replicated to every device, so it is always needed.
+    if (extents.size() > 1) {
+        const auto local_range = device->get_view().get_local_mesh_coord_range();
+        for (const auto* shard : *fb_tensor->shards()) {
+            const auto* fb_coord = shard->mesh_coordinate();
+            if (fb_coord == nullptr) {
+                return std::nullopt;
+            }
+            const tt::tt_metal::distributed::MeshCoordinate coord(
+                std::vector<uint32_t>(fb_coord->values()->begin(), fb_coord->values()->end()));
+            if (coord.dims() != local_range.dims() || !local_range.contains(coord)) {
+                return std::nullopt;
+            }
+        }
+    }
     uint64_t staged_bytes = 0;
     uint64_t needed_capacity = 0;
     for (const auto& extent : extents) {
