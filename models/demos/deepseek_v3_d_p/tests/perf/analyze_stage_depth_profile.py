@@ -77,6 +77,45 @@ def programs(records: list[dict]) -> list[dict]:
     return out
 
 
+def categories(progs: list[dict], layers: list[int]) -> list[str]:
+    """A coarse role per program, from its label and its place in its layer: what the gap readings group by.
+
+    kv_prefix_gather: an all-gather after the layer's last KV-cache write (the prefix KV every chip needs for attention);
+    attn_out: the all-to-all after attention (in an overlapped replay its exposed time also covers the attention it
+    waits for); moe_*: the MoE block's four programs."""
+    out = []
+    last_write = {}
+    for i, (p, lay) in enumerate(zip(progs, layers)):
+        if "update_padded_kv_cache" in p["label"]:
+            last_write[lay] = i
+    seen_attn = defaultdict(bool)
+    for i, (p, lay) in enumerate(zip(progs, layers)):
+        lab = p["label"]
+        if "moe_block/" in lab:
+            cat = "moe_" + lab.split("moe_block/")[1].split("+")[0]
+        elif "indexer_score" in lab:
+            cat = "indexer_score"
+        elif "topk_large_indices" in lab:
+            cat = "topk"
+        elif "sparse_kv_dispatch" in lab:
+            cat = "kv_dispatch"
+        elif lab == "transformer/sdpa":
+            cat = "sdpa"
+            seen_attn[lay] = True
+        elif "high_bw_all_gather" in lab and i > last_write.get(lay, 1 << 30):
+            cat = "kv_prefix_gather"
+        elif "all_to_all_matmul" in lab and seen_attn[lay]:
+            cat = "attn_out"
+        elif "matmul" in lab or "all_to_all" in lab or "all_gather" in lab:
+            cat = "proj_ccl"
+        elif "rmsnorm" in lab or "layernorm" in lab:
+            cat = "norm"
+        else:
+            cat = "other"
+        out.append(cat)
+    return out
+
+
 def layer_of(progs: list[dict], layers: int, marker: str) -> list[int]:
     """Layer index of each program: a new layer starts at each program labelled with ``marker`` (-1 before the first)."""
     idx, out = -1, []
@@ -161,6 +200,17 @@ def main():
     summ.append("layer\t" + "\t".join(f"c{c}r{r}_c2c_ms" for c, r in keys))
     for lay, vals in sorted(per_layer.items()):
         summ.append(f"{lay}\t" + "\t".join(f"{vals.get(k, 0) / 1e6:.3f}" for k in keys))
+    cats = categories(ref, [args.first_layer + lay if lay >= 0 else -1 for lay in layers])
+    per_cat = defaultdict(lambda: defaultdict(float))
+    for k in keys:
+        for i, p in enumerate(probes[k]["progs"]):
+            lay = args.first_layer + layers[i] if layers[i] >= 0 else -1
+            if p["c2c"] == p["c2c"]:
+                per_cat[(lay, cats[i])][k] += p["c2c"]
+    summ.append("")
+    summ.append("layer\tcategory\t" + "\t".join(f"c{c}r{r}_c2c_us" for c, r in keys))
+    for (lay, cat), vals in sorted(per_cat.items()):
+        summ.append(f"{lay}\t{cat}\t" + "\t".join(f"{vals.get(k, 0) / 1e3:.1f}" for k in keys))
     summ.append("")
     summ.append("layer\tlabel\t" + "\t".join(f"c{c}r{r}_c2c_us" for c, r in keys))
     for (lay, lab), vals in sorted(per_group.items()):
