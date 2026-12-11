@@ -37,6 +37,6 @@ def test_models_without_a_schedule_share_nothing():
 
 def test_a_kv_sharing_model_runs_one_chunk_a_forward(expect_error):
     """No packed forward carries KV records: a stage of a KV-sharing model is refused at more than one chunk a forward
-    before it touches a device (the runner refuses it too, packed_forward_refusals)."""
+    before it touches a device."""
     with expect_error(ValueError, "forward_chunks=2: a model with KV sharing"):
         TtPrefillTransformer(None, ML4, None, {}, num_layers=36, seq_len=2560, forward_chunks=2)

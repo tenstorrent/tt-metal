@@ -29,7 +29,7 @@ from models.demos.common.prefill.runners.runner_utils import (
     SP_AXIS,
     TP_AXIS,
     axis_mapper_config,
-    boundary_tail_global_spec,
+    indexer_indices_global_spec,
 )
 
 # Cache rows per D2D page of the KVPE segment: the smallest packing at the measured plateau (16, 32 and
@@ -97,10 +97,7 @@ class LoopHandoff:
         """``(global spec, mapper config)`` of each segment, in wire order: the KVPE rows, then the top-k sets.
         The index sets travel as today's one-set index segment does: rows over SP, top-k over TP."""
         mapper = self.index_mapper_config()
-        index = (
-            boundary_tail_global_spec((self.index_shape, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT), self.mesh_shape),
-            mapper,
-        )
+        index = (indexer_indices_global_spec(self.index_shape, self.mesh_shape), mapper)
         return [(self.kvpe_spec(), mapper)] + [index] * self.num_index_sets
 
     @staticmethod
