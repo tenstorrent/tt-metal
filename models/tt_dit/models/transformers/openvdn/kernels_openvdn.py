@@ -385,6 +385,8 @@ def frame_statistics(
         grid = device.compute_with_storage_grid_size()
         words = slots * 2 * 16 * FP32_TILE_BYTES // 4
         # OPENVDN_STATS_L1_KEEP=1: one buffer kept for every call (no allocation per call; its L1 held throughout).
+        # Isolated it saves ~90 us of host time per eager call, but in the block another op's buffers no longer fit
+        # (job 273015), so it is off.
         keep = os.environ.get("OPENVDN_STATS_L1_KEEP", "0") == "1"
         buffer_key = (id(device), words)
         if keep and buffer_key in _stats_buffers:
