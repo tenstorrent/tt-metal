@@ -74,14 +74,9 @@ jobs:
           sparse-checkout: |
             tests/scripts/multihost
             tools/scaleout/exabox
-            ttnn
-            tt_metal
-            tests/tt_metal/distributed/config
+            ttnn/ttnn/distributed
             tests/tt_metal/distributed/multiprocess/teardown_sanity
-            tests/tt_metal/tt_fabric/physical_groupings
-            tests/ttnn/distributed/teardown_sanity
-      - name: Fetch mock hardware descriptors
-        run: git submodule update --init --depth 1 -- tt_metal/third_party/umd tt_metal/third_party/tt-cluster-descriptors
+            tt_metal/fabric/mesh_graph_descriptors
       - name: Make room for the build archive and MPI image
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -89,84 +84,11 @@ jobs:
           name: ${{ inputs.build-artifact-name }}
           path: ${{ runner.temp }}
           digest-mismatch: error
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: ${{ inputs.wheel-artifact-name }}
-          path: ${{ runner.temp }}/rank-image/wheels
-          digest-mismatch: error
-      - name: Add the tested launcher, mesh probe and TTNN wheel to the workflow's MPI image
+      - name: Run MPI container smoke tests
         env:
           DEV_IMAGE: ${{ inputs.docker-image }}
           HARBOR_PREFIX: ${{ vars.HARBOR_PREFIX }}
-        run: |
-          context="$RUNNER_TEMP/rank-image"
-          tar --zstd -xf "$RUNNER_TEMP/ttm_any.tar.zst" -C "$context" \
-            build/tools/scaleout/tt-run-rank build/tools/scaleout/tt-run-guard build/test/tt_metal/distributed/teardown_mpi_probe \
-            build/test/tt_metal/distributed/teardown_rank_probe runtime tt_metal/pre-compiled --wildcards 'build/lib/*.so*'
-          # Both SSH hosts mount this checkout. Share the exact build's firmware and compiler there.
-          mv "$context/runtime" "$GITHUB_WORKSPACE/runtime"
-          mv "$context/tt_metal/pre-compiled" "$GITHUB_WORKSPACE/tt_metal/pre-compiled"
-          rm "$RUNNER_TEMP/ttm_any.tar.zst"
-          # GitHub-hosted runners pull the same tag directly from GHCR.
-          docker build --tag "tt-mpi-test:$GITHUB_SHA" --build-arg "DEV_IMAGE=${DEV_IMAGE#"$HARBOR_PREFIX"}" \
-            --file - "$context" <<'DOCKERFILE'
-          ARG DEV_IMAGE
-          FROM ${DEV_IMAGE}
-          COPY build /opt/tt/build
-          RUN --mount=type=bind,source=wheels,target=/wheels uv pip install --python /opt/venv/bin/python /wheels/*.whl
-          ENV LD_LIBRARY_PATH=/opt/tt/build/lib:${LD_LIBRARY_PATH}
-          WORKDIR /opt/tt
-          RUN ln -s /checkout/tests /checkout/ttnn /checkout/tt_metal /checkout/runtime .
-          DOCKERFILE
-      - name: Run the SC4 Docker test group over TCP
-        run: |
-          interface=$(ip -4 route show default | awk 'NR == 1 {print $5}')
-          image="tt-mpi-test:$GITHUB_SHA"
-          # The launcher and rank containers need the same host network and PMIx session directory.
-          docker run --rm --network host --uts host --pid host --user 0:0 \
-            -e OMPI_ALLOW_RUN_AS_ROOT=1 -e OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1 \
-            -v /tmp:/tmp -v /var/run/docker.sock:/var/run/docker.sock \
-            -v "$(command -v docker):/usr/local/bin/docker:ro" -v "$GITHUB_WORKSPACE:/checkout:ro" \
-            --workdir /checkout --entrypoint bash "$image" \
-            tests/scripts/multihost/run_teardown_multihost_tests.sh --group teardown-sanity-docker \
-            --image "$image" --image-build-dir /opt/tt/build --mpi-interface "$interface"
-
-      - name: Run the SC4 teardown suite on two container hosts
-        run: |
-          image="tt-mpi-test:$GITHUB_SHA"
-          network="sc4-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          keydir=$(mktemp -d)
-          cleanup() {
-            docker rm -f "$network-a" "$network-b" >/dev/null 2>&1 || true
-            docker network rm "$network" >/dev/null 2>&1 || true
-            rm -rf "$keydir"
-          }
-          trap cleanup EXIT
-          ssh-keygen -q -t ed25519 -N '' -f "$keydir/id_ed25519"
-          docker network create "$network"
-          for suffix in a b; do
-            node="node-$suffix"
-            container="$network-$suffix"
-            ssh-keygen -q -t ed25519 -N '' -f "$keydir/$node"
-            docker run -d --init --name "$container" --hostname "$node" --network "$network" --network-alias "$node" \
-              --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/checkout,readonly" \
-              --mount "type=bind,src=$keydir/id_ed25519.pub,dst=/run/sc4_authorized_keys,readonly" \
-              --mount "type=bind,src=$keydir/$node,dst=/run/sc4_host_key,readonly" \
-              --user 0:0 --workdir /opt/tt --entrypoint /usr/sbin/sshd "$image" -D -e \
-              -h /run/sc4_host_key -o AuthorizedKeysFile=/run/sc4_authorized_keys \
-              -o PasswordAuthentication=no -o PermitRootLogin=prohibit-password
-            ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$container")
-            awk -v hosts="$node,$ip" '{print hosts, $1, $2}' "$keydir/$node.pub" >> "$keydir/known_hosts"
-          done
-          docker exec "$network-a" mkdir -p -m 700 /root/.ssh
-          docker cp "$keydir/id_ed25519" "$network-a:/root/.ssh/id_ed25519"
-          docker cp "$keydir/known_hosts" "$network-a:/root/.ssh/known_hosts"
-          [[ $(docker exec "$network-a" ssh -o BatchMode=yes -o ConnectionAttempts=5 node-b hostname) == node-b ]]
-          docker exec --workdir /opt/tt -e TT_METAL_HOME=/opt/tt -e TT_METAL_RUNTIME_ROOT=/opt/tt \
-            -e TT_SANITY_PYTHON=/opt/venv/bin/python3 \
-            -e 'TEARDOWN_TTRUN=python3 /checkout/ttnn/ttnn/distributed/ttrun.py' \
-            -e OMPI_ALLOW_RUN_AS_ROOT=1 -e OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1 "$network-a" \
-            bash /checkout/tests/scripts/multihost/run_teardown_multihost_tests.sh --hosts node-a,node-b
+        run: tests/scripts/multihost/run_mpi_docker_ci.sh "${DEV_IMAGE#"$HARBOR_PREFIX"}" "$RUNNER_TEMP/ttm_any.tar.zst"
 
   load-test-matrix:
     if: ${{ inputs.run-fabric-hw-tests }}

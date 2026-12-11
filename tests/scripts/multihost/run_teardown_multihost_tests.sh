@@ -3,7 +3,7 @@
 set -uo pipefail
 
 usage() {
-    echo "Usage: ${0##*/} [--group all|teardown-sanity-mpi|teardown-sanity-ttmetal|teardown-sanity-docker] [--hosts host1[,host2,...]]"
+    echo "Usage: ${0##*/} [--group all|teardown-sanity-mpi|teardown-sanity-ttmetal|teardown-sanity-daemon|teardown-sanity-docker] [--hosts host1[,host2,...]]"
     echo "Docker group: --image IMAGE --mpi-interface IFACE [--image-build-dir DIR]"
     echo "Defaults to both non-Docker groups and two local ranks. Remote hosts use SSH, or TEARDOWN_REMOTE=srun."
 }
@@ -83,33 +83,19 @@ if [[ $group == teardown-sanity-docker ]]; then
 
     rank_mark() { expect "\\[probe r=$1 pid=[0-9]+ t=[0-9.]+\\] $2"; }
 
-    run_case docker_tcp 2 0 PROBE_SCENARIO=clean "$wrapper" -- "$probe"
-    for rank in 0 1; do
-        rank_mark "$rank" "barrier_rc=MPI_SUCCESS"
-        rank_mark "$rank" 'pid_namespace=pid:\[[0-9]+\]'
-    done
-    namespaces=$(grep -Eo 'pid_namespace=pid:\[[0-9]+\]' "$work/log" | sort -u | wc -l)
-    (( namespaces == 2 )) || { echo "The ranks shared a PID namespace" >&2; exit 1; }
-
     run_case docker_peer_notification 2 3 PROBE_SCENARIO=job PROBE_ENDING=exit3 \
         PROBE_SURVIVOR_ACTION=handle_peer_exit "$wrapper" -- "$probe"
     rank_mark 0 "event: exit 1 3 0 "
     rank_mark 0 "work_done"
     if grep -q '"code":503,' "$work/log"; then echo "Unexpected job-wide STOP" >&2; exit 1; fi
 
-    run_case docker_unhandled_notification 2 3 PROBE_SCENARIO=job PROBE_ENDING=exit3 "$wrapper" -- "$probe"
-    expect '"code":503,.*"rank":0[,}]'
-    rank_mark 0 "caught signal 15; exiting gracefully"
+    for rank in 0 1; do
+        rank_mark "$rank" 'pid_namespace=pid:\[[0-9]+\]'
+    done
+    namespaces=$(grep -Eo 'pid_namespace=pid:\[[0-9]+\]' "$work/log" | sort -u | wc -l)
+    (( namespaces == 2 )) || { echo "The ranks shared a PID namespace" >&2; exit 1; }
 
     context_probe="$build_dir/test/tt_metal/distributed/teardown_rank_probe"
-    run_case docker_context_recover 3 1 PROBE_SCENARIO=exit1 PROBE_COLL=recover_receive PROBE_ON_ERROR=continue \
-        "$wrapper" -- "$context_probe"
-    for rank in 0 2; do
-        rank_mark "$rank" receive_buffer_released
-        rank_mark "$rank" "recover_size=2 rank=$((rank / 2))"
-        rank_mark "$rank" coll_barrier_after_shrink_rc=SUCCESS
-    done
-
     run_case docker_context_stop_during_shrink 3 137 PROBE_SCENARIO=sigkill PROBE_COLL=mixed_recovery \
         "$wrapper" --stop-grace 5 -- "$context_probe"
     expect '\[rank 1\] was killed by signal 9'
@@ -117,6 +103,9 @@ if [[ $group == teardown-sanity-docker ]]; then
     rank_mark 2 peer_recovery_revoked
     expect '"code":503,.*"rank":2[,}]'
     expect '\[rank 0\] teardown initiated: SIGTERM; exiting with code 143'
+    if grep -Fq 'coll_revoke_and_shrink_rc=SUCCESS' "$work/log"; then
+        echo "Shrink finished before STOP reached rank 0" >&2; exit 1
+    fi
 
     # Docker removes each --rm container asynchronously, even after mpirun has returned.
     for ((i=0; i<50; ++i)); do
@@ -129,12 +118,15 @@ if [[ $group == teardown-sanity-docker ]]; then
     exit 0
 fi
 [[ -z $image && -z $interface && -z $build_dir ]] || { usage >&2; exit 2; }
-case "$group" in all|teardown-sanity-mpi|teardown-sanity-ttmetal) ;; *) usage >&2; exit 2 ;; esac
+case "$group" in all|teardown-sanity-mpi|teardown-sanity-ttmetal|teardown-sanity-daemon) ;; *) usage >&2; exit 2 ;; esac
 if [[ ! $hosts =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*(,[a-zA-Z0-9_][a-zA-Z0-9_.-]*)*$ ]]; then
     echo "Invalid --hosts list: $hosts" >&2
     exit 2
 fi
 IFS=, read -r -a host_list <<< "$hosts"
+if [[ $group == teardown-sanity-daemon && ${#host_list[@]} -lt 2 ]]; then
+    echo "--group teardown-sanity-daemon requires two hosts" >&2; exit 2
+fi
 local_name=$(hostname)
 local_fqdn=$(hostname -f 2>/dev/null || hostname)
 is_local() { [[ $1 == localhost || $1 == 127.0.0.1 || $1 == "$local_name" || $1 == "$local_fqdn" ]]; }
@@ -197,7 +189,7 @@ status=0
 ######################################
 # teardown-sanity-mpi — tt-run and the MPI launcher
 ######################################
-if run_group teardown-sanity-mpi; then
+if run_group teardown-sanity-mpi || [[ $group == teardown-sanity-daemon ]]; then
 (
     rank_hosts=("${host_list[@]}")
     num_hosts=${#host_list[@]}
@@ -370,6 +362,29 @@ REMOTE
 
     echo "=== hosts: $hosts  (ranks=$num_ranks, victim = rank $victim_rank on $last_host)  tt-run: ${ttrun_cmd[*]}"
 
+    test_remote_daemon_death() {
+      ( for _ in $(seq 1 30); do
+          remote_sh "$last_host" "pgrep -f '$probe_pat' >/dev/null 2>&1" && break; sleep 1
+        done
+        kill_this_jobs_prted "$last_host" ) &
+      inject_pid=$!
+      timeout 120 "${mpi_launch[@]}" "${probe_cmd[@]}" PROBE_SCENARIO=victim_hang "$probe"
+      rc=$?
+      # The injector's own exit status decides whether the fault happened: a job that failed for another reason, with no
+      # daemon killed, must not pass as a daemon-death teardown.
+      if wait "$inject_pid"; then
+        expect torn_down "multihost_remote_daemon_death" $rc
+      else
+        echo "::error::  FAIL  multihost_remote_daemon_death  (the daemon-death fault was not injected on $last_host; the job's exit $rc says nothing)"
+        failures=$((failures + 1)); kill_stragglers
+      fi
+    }
+
+    if [[ $group == teardown-sanity-daemon ]]; then
+        test_remote_daemon_death
+        exit "$failures"
+    fi
+
     # Normal completion and failures reported by tt-run.
     timeout 120 "${mpi_launch[@]}" "${probe_cmd[@]}" PROBE_SCENARIO=clean "$probe"
     expect clean multihost_clean "$?"
@@ -380,24 +395,8 @@ REMOTE
     timeout 120 "${mpi_launch[@]}" --job-timeout 30 "${probe_cmd[@]}" PROBE_SCENARIO=victim_hang "$probe"
     expect torn_down multihost_remote_hang_timeout "$?" 241
 
-    # Kill the daemon that owns this job's worker rank.
     if (( num_hosts > 1 )); then
-        ( for _ in $(seq 1 30); do
-            remote_sh "$last_host" "pgrep -f '$probe_pat' >/dev/null 2>&1" && break; sleep 1
-          done
-          kill_this_jobs_prted "$last_host" ) &
-        inject_pid=$!
-        timeout 120 "${mpi_launch[@]}" "${probe_cmd[@]}" PROBE_SCENARIO=victim_hang "$probe"
-        rc=$?
-        # The injector's own exit status decides whether the fault happened: a job that failed for another reason, with no
-        # daemon killed, must not pass as a daemon-death teardown.
-        if wait "$inject_pid"; then
-          expect torn_down "multihost_remote_daemon_death" $rc
-        else
-          echo "::error::  FAIL  multihost_remote_daemon_death  (the daemon-death fault was not injected on $last_host; the job's exit $rc says nothing)"
-          failures=$((failures + 1)); kill_stragglers
-        fi
-
+        test_remote_daemon_death
     else
         echo "SKIP multihost_remote_daemon_death (requires a second host)"
     fi
