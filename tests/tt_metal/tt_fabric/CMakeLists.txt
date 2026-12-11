@@ -310,6 +310,31 @@ set_target_properties(
             ${PROJECT_BINARY_DIR}/test/tt_metal/tt_fabric
 )
 
+# Saturn a2a API over the Saturn router on the Quasar TT-sim (skips without TT_METAL_SIMULATOR; needs
+# TT_METAL_QUASAR_IP_VARIANT=saturn).
+add_executable(test_saturn_a2a_sim ${CMAKE_CURRENT_SOURCE_DIR}/saturn/test_saturn_a2a_sim.cpp)
+target_link_libraries(
+    test_saturn_a2a_sim
+    PRIVATE
+        tt_metal
+        test_common_libs
+)
+target_include_directories(
+    test_saturn_a2a_sim
+    PRIVATE
+        ${UMD_HOME}
+        ${PROJECT_SOURCE_DIR}
+        ${PROJECT_SOURCE_DIR}/tests
+        ${PROJECT_SOURCE_DIR}/tt_metal
+        ${CMAKE_CURRENT_SOURCE_DIR}/common
+)
+set_target_properties(
+    test_saturn_a2a_sim
+    PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY
+            ${PROJECT_BINARY_DIR}/test/tt_metal/tt_fabric
+)
+
 # Host-only Saturn fabric router logic tests (no device).
 add_executable(test_saturn_router_logic ${CMAKE_CURRENT_SOURCE_DIR}/saturn/test_saturn_router_logic.cpp)
 target_link_libraries(

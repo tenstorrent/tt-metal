@@ -9,6 +9,10 @@
 // {mesh_id, dev_id, noc_x, noc_y, addr} to a flat address through the fabric routing table in L1 and issues
 // the NoC transaction directly from the calling core.
 //
+// Saturn implements the same calls over its per-module fabric routers: each call publishes one request to this
+// module's router, which the caller never sees as a connection or a packet header. Its completion rules differ
+// from the ones below; see a2a/tt-2xx/quasar_saturn/api_impl.h.
+//
 // Destinations are addressed exactly like the mesh/linear APIs: a device and mesh id, plus a NoC command
 // header whose noc_address comes from get_noc_addr(noc_x, noc_y, addr) on the destination's coordinates.
 //
@@ -381,6 +385,8 @@ FORCE_INLINE void fabric_multicast_noc_fused_scatter_write_atomic_inc(
 // API IMPL files for architectures with an all-to-all interconnect are included here as they are added
 #if defined(ARCH_QUASAR) && defined(IP_VARIANT_HORIZON)
 #include "tt_metal/fabric/hw/inc/a2a/tt-2xx/quasar_horizon/api_impl.h"
+#elif defined(ARCH_QUASAR) && defined(IP_VARIANT_SATURN)
+#include "tt_metal/fabric/hw/inc/a2a/tt-2xx/quasar_saturn/api_impl.h"
 #else
-#error "a2a (all-to-all) API is only supported on Horizon (ARCH_QUASAR + IP_VARIANT_HORIZON)"
+#error "a2a fabric APIs require an all-to-all interconnect (currently Horizon and Saturn only)"
 #endif
