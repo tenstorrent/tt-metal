@@ -1,11 +1,12 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Index-score head max (chunked.idx_headmax): the per-head matmul + running maximum ("loop") selects the same top-k
-blocks as the matmul + ttnn.max(dim=1) path ("reduce") at long context, measured against an fp32 torch reference.
+"""Index-score head max (chunked.idx_headmax): the batched matmul + halving maximum tree ("tree", default) and the
+per-head matmul + running maximum ("loop") select the same top-k blocks as the matmul + ttnn.max(dim=1) path
+("reduce") at long context, measured against an fp32 torch reference.
 
 At G = 2560 pooled keys the two device paths are bit-exact; at larger G the matmul blocking differs and the scores
 differ by a few bf16 ulp, which can only flip near-tied blocks. Gate: the loop's top-k recall vs fp32 is within 0.5
-percentage points of the reduce path's (and >= 0.97 absolute), at C5120 shapes (640 rows per chip, 16 heads, D 128).
+percentage points of the reduce path's (and >= 0.97 absolute), for loop and tree, at C5120 shapes (640 rows per chip, 16 heads, D 128).
 One chip, no fabric."""
 
 import pytest
@@ -54,15 +55,24 @@ def test_m4_idx_headmax(device, G):
         sh = ttnn.matmul(ttnn.slice(qd, [0, h, 0, 0], [1, h + 1, CL, D]), kd, transpose_b=True)
         m = sh if m is None else ttnn.maximum(m, sh)
     loop = ttnn.to_torch(m)[0, 0]
+    t, n = ttnn.matmul(qd, kd, transpose_b=True), HEADS  # [1,16,CL,G]
+    while n > 1:
+        n //= 2
+        t = ttnn.maximum(ttnn.slice(t, [0, 0, 0, 0], [1, n, CL, G]), ttnn.slice(t, [0, n, 0, 0], [1, 2 * n, CL, G]))
+    tree = ttnn.to_torch(t)[0, 0]
 
     qb, kb = q.bfloat16().float(), k.bfloat16().float()  # the device inputs, in fp32 math
     ref = torch.einsum("hcd,gd->hcg", qb[0], kb[0, 0]).amax(dim=0)
     r_ref = _topk_blocks(ref)
     rec_red, rec_loop = _recall(_topk_blocks(red), r_ref), _recall(_topk_blocks(loop), r_ref)
+    rec_tree = _recall(_topk_blocks(tree), r_ref)
     agree = _recall(_topk_blocks(loop), _topk_blocks(red))
     print(
-        f"G={G}: top-{TOPK} recall vs fp32: reduce {rec_red:.4f}, loop {rec_loop:.4f}; loop vs reduce {agree:.4f}; "
-        f"max|loop-reduce| {(loop.float() - red.float()).abs().max().item():.4g}"
+        f"G={G}: top-{TOPK} recall vs fp32: reduce {rec_red:.4f}, loop {rec_loop:.4f}, tree {rec_tree:.4f}; loop vs reduce {agree:.4f}; "
+        f"max|loop-reduce| {(loop.float() - red.float()).abs().max().item():.4g}; "
+        f"max|tree-loop| {(tree.float() - loop.float()).abs().max().item():.4g}"
     )
     assert rec_loop >= 0.97, f"loop recall {rec_loop:.4f} < 0.97"
     assert rec_loop >= rec_red - 0.005, f"loop recall {rec_loop:.4f} below reduce {rec_red:.4f} - 0.005"
+    assert rec_tree >= 0.97, f"tree recall {rec_tree:.4f} < 0.97"
+    assert rec_tree >= rec_red - 0.005, f"tree recall {rec_tree:.4f} below reduce {rec_red:.4f} - 0.005"
