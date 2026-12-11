@@ -22,7 +22,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.common.ci_failure import assert_perf_gate
+from tt_py_test_utils_common.ci_failure import assert_perf_gate
 from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program_merged
 
 # the MoE block's ops, each by a path its program's kernel sources contain

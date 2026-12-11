@@ -50,7 +50,7 @@ inline void _llk_math_eltwise_ternary_sfpu_init_()
  * @tparam Callable: Callable type matching one of the two kernel contracts above.
  * @tparam Args: Any extra arguments forwarded verbatim to @p sfpu_func.
  *
- * @param sfpu_func: Ternary SFPU kernel, per-face or face-walking (@c calculate_where is face-walking).
+ * @param sfpu_func: Ternary SFPU kernel, per-face or face-walking (@c calculate_where<DataFormat::Float32, false> is face-walking).
  * @param dst_index_in0: DEST tile index for the first input operand (e.g. condition).
  * @param dst_index_in1: DEST tile index for the second input operand (e.g. true_val).
  * @param dst_index_in2: DEST tile index for the third input operand (e.g. false_val).

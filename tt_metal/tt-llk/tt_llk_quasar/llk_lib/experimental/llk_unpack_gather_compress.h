@@ -75,6 +75,9 @@ inline void _llk_unpack_gather_compress_hw_configure_()
 template <ckernel::GatherCompressModeSelect MODE>
 inline void _llk_unpack_gather_compress_init_(const std::uint32_t buf_desc_id, const DataFormat unpack_dst_format)
 {
+    // The tiny tile strided reduce init leaves these set, clear them so this unpack writes every row.
+    cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_NO_WRITE_RMW, 0);
+    cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK1_RMW, 0);
     LLK_ASSERT(
         unpack_dst_format == DataFormat::Int8 || unpack_dst_format == DataFormat::UInt8 || unpack_dst_format == DataFormat::Float16_b,
         "Gather/compress supports Int8, UInt8, and Float16_b formats");

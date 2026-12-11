@@ -34,26 +34,26 @@ _SP4_MESH_SHAPE = (4, 4)
 pytestmark = run_for_blackhole()
 
 _ON_4X4_STAGE = pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4")
-# LoudBox with TP on either axis, and one 4x4 prefill stage (a Galaxy tray half) with its deployed layout:
-# TP=4 on the axis-0 line, SP=4 on the axis-1 ring.
+# LoudBox, and one 4x4 prefill stage (a Galaxy tray half) with its deployed layout: SP=4 on the axis-0 line,
+# TP=4 on the axis-1 ring.
 _ON_DISTRIBUTED_MESHES = pytest.mark.parametrize(
     "mesh_device,device_params,tensor_parallel_axis",
     [
-        pytest.param((2, 4), kda_device_params((2, 4)), 0, id="2x4-tp0"),
         pytest.param((2, 4), kda_device_params((2, 4)), 1, id="2x4-tp1"),
+        pytest.param((4, 2), kda_device_params((4, 2)), 1, id="4x2-tp1"),
         pytest.param(
             (4, 4),
             kda_device_params((4, 4)),
-            0,
+            1,
             marks=_ON_4X4_STAGE,
-            id="4x4-torus-x-tp0",
+            id="4x4-torus-x",
         ),
         pytest.param(
             (4, 4),
             kda_device_params((4, 4), wrap_both_axes=True),
-            0,
+            1,
             marks=_ON_4X4_STAGE,
-            id="4x4-torus-xy-tp0",
+            id="4x4-torus-xy",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -174,24 +174,24 @@ def test_sp_explicit_grouping_matches_reference(
     "mesh_device,device_params,tensor_parallel_axis,summary_group_chunks,splits",
     [
         pytest.param((2, 4), kda_device_params((2, 4)), 1, 8, (2048, 3072), id="2x4-tp1-uneven-split"),
-        pytest.param((2, 4), kda_device_params((2, 4)), 0, 10, (2560, 2560), id="2x4-tp0-even-split"),
+        pytest.param((4, 2), kda_device_params((4, 2)), 1, 10, (2560, 2560), id="4x2-SP4-even-split"),
         pytest.param(
             (4, 4),
             kda_device_params((4, 4)),
-            0,
+            1,
             10,
             (2560, 2560),
             marks=_ON_4X4_STAGE,
-            id="4x4-torus-x-tp0-even-split",
+            id="4x4-torus-x-even-split",
         ),
         pytest.param(
             (4, 4),
             kda_device_params((4, 4), wrap_both_axes=True),
-            0,
+            1,
             10,
             (2560, 2560),
             marks=_ON_4X4_STAGE,
-            id="4x4-torus-xy-tp0-even-split",
+            id="4x4-torus-xy-even-split",
         ),
     ],
     indirect=["mesh_device", "device_params"],

@@ -14,7 +14,7 @@ mesh_descriptors {
 top_level_instance { mesh { mesh_descriptor: "M0" mesh_id: 0 } }
 
 # --- Pinnings ---------------------------------------------------------------
-# Corner pinnings fix the torus orientation (no rotation, folding or reflection), so SP is mesh axis 1 and TP axis 0.
+# Corner pinnings fix the torus orientation (no rotation, folding or reflection), so the mesh axes match on every run.
 # Rev A/B and Rev C swap trays 2/3, so each corner pin names its revision.
 # Middle column (asic 3)
 pinnings {

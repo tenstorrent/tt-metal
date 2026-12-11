@@ -128,15 +128,6 @@ def shared_expert_sub_device(mesh_device):
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 4), topology="mesh-2x4"),
             id="fabric2d-2x4",
         ),
-        # The same LoudBox, transposed: TP=4 on mesh axis 0, as when SP moves to axis 1.
-        pytest.param(
-            (4, 2),
-            fabric2d_device_params(),
-            1,
-            0,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 2), topology="mesh-4x2"),
-            id="fabric2d-4x2-tp0",
-        ),
         # BH Galaxy. A Blackhole box accepts no mesh smaller than all 32 devices, so this is the
         # only param where the SiTU cases can run at all -- SiTU needs ttnn.softcap, Blackhole-only.
         pytest.param(
@@ -147,31 +138,22 @@ def shared_expert_sub_device(mesh_device):
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="torus-xy-8x4",
         ),
-        # The same Galaxy with TP=8 on mesh axis 0, as when SP moves to axis 1.
-        pytest.param(
-            (8, 4),
-            torus_xy_device_params(fabric_payload_size=KimiK3Config.FABRIC_PAYLOAD_SIZE),
-            2,
-            0,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-            id="torus-xy-8x4-tp0",
-        ),
-        # One 4x4 prefill stage (a Galaxy tray half): TP=4 on the axis-0 line, SP's ring on axis 1.
+        # One 4x4 prefill stage (a Galaxy tray half): TP=4 on the axis-1 ring, SP on the axis-0 line.
         pytest.param(
             (4, 4),
             torus_x_device_params(fabric_payload_size=KimiK3Config.FABRIC_PAYLOAD_SIZE),
             2,
-            0,
+            1,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-tp0",
+            id="torus-x-4x4",
         ),
         pytest.param(
             (4, 4),
             torus_xy_device_params(fabric_payload_size=KimiK3Config.FABRIC_PAYLOAD_SIZE),
             2,
-            0,
+            1,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-xy-4x4-tp0",
+            id="torus-xy-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],

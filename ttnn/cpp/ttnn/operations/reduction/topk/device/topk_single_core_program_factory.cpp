@@ -18,9 +18,7 @@ using namespace tt::tt_metal;
 namespace ttnn::prim {
 
 ttnn::device_operation::ProgramArtifacts TopKDeviceOperation::TopKSingleCoreProgramFactory::create_program_artifacts(
-    const TopkParams& operation_attributes,
-    const TopkInputs& tensor_args,
-    std::tuple<Tensor, Tensor>& tensor_return_value) {
+    const TopkParams& operation_attributes, const TopkInputs& tensor_args, tensor_return_value_t& tensor_return_value) {
     const auto& args = operation_attributes;
     auto& output_tensors = tensor_return_value;
     // Tensor references
