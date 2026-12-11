@@ -97,10 +97,11 @@ constexpr uint8_t unpack_num_faces_c_dim[32] = {
 
 // chlkc_descriptors.h (scalars)
 #include "ckernel_defs.h"
+#include "llk_defs.h"
 constexpr bool DST_ACCUM_MODE = false;
 #define DST_SYNC_MODE DstSync::SyncHalf
 constexpr bool APPROX = true;
-constexpr std::int32_t MATH_FIDELITY = 255;
+constexpr ckernel::MathFidelity MATH_FIDELITY = ckernel::MathFidelity::HiFi4;
 #endif  // COMPILE_FOR_TRISC
 
 #include "internal/risc_attribs.h"
