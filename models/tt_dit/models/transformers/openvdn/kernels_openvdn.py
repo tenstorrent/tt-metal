@@ -1148,6 +1148,7 @@ def conv_kv_pages(sp: torch.Tensor, tm: torch.Tensor) -> torch.Tensor:
     taps = torch.zeros(32, channels, dtype=torch.float32)
     taps[:25] = sp.reshape(channels, 25).T.float()
     taps[25:30] = tm.reshape(channels, 5).T.float()
+    taps[30] = 1.0  # the ones row: the stream-layout k cores copy tiles to Dst with it (exact)
     r = torch.arange(32).view(32, 1)
     col = torch.arange(32).view(1, 32)
     q = 16 * (col // 16) + r % 16  # [32, 32]
@@ -1234,7 +1235,10 @@ def conv_kv_features(
     # OPENVDN_CONVKV_ONLY=k or v (timing experiments): only that kind of core runs (the other's output is garbage).
     only = os.environ.get("OPENVDN_CONVKV_ONLY", "")
     fid2 = int(low_precision("conv_fid2"))
-    cache_key = (id(device), tuple(k.shape), frames, frame_size, row0, frame_stride, mask, debug, nocs, l1, only, fid2)
+    cache_key = (
+        id(device), tuple(k.shape), frames, frame_size, row0, frame_stride, mask, debug, nocs, l1, only, fid2,
+        conv_kv_streams(),
+    )  # fmt: skip
     if cache_key not in _conv_kv_programs:
         _conv_kv_programs[cache_key] = (
             device,
@@ -1256,15 +1260,18 @@ def conv_kv_features(
 
 
 class ConvKVLayout(collections.namedtuple(
-    "ConvKVLayout", "cores noc k_units streams per_stream base extra max_rows tiles_per_frame"
+    "ConvKVLayout", "cores noc k_units streams per_stream base extra max_rows tiles_per_frame k_streams v_first"
 )):
-    """conv_kv_features' work split: `cores` the conv cores in order (k cores first, one per (head, tile row), then
-    each (head, group) stream's `per_stream` cores, the first `extra` with `base + 1` tile rows, the rest `base`),
-    `noc` their NoC coordinates; `tiles_per_frame` the most feature tiles a core makes per frame."""
+    """conv_kv_features' work split: `cores` the conv cores in order, `noc` their NoC coordinates. Row layout
+    (`k_streams` False): k cores first, one per (head, tile row) with the head's 4 groups (`k_units`), then the v
+    (head, group) streams. Stream layout: the k (head, group) streams, then the v ones (from core `v_first`). A
+    stream has `per_stream` cores, the first `extra` with `base + 1` tile rows, the rest `base`. `tiles_per_frame`:
+    the most feature tiles a core makes per frame."""
 
     def reader_args(self, rt: int) -> list[int]:
         """The layout as `frame_stats_l1_reader.cpp` takes it (after the three addresses)."""
-        return [rt, self.k_units, self.per_stream, self.base, self.extra] + [c.x | (c.y << 16) for c in self.noc]
+        head = [rt, self.k_units, self.per_stream, self.base, self.extra, self.v_first, int(self.k_streams)]
+        return head + [c.x | (c.y << 16) for c in self.noc]
 
 
 class ConvKVL1(collections.namedtuple("ConvKVL1", "buffer layout frames heads rows")):
@@ -1273,11 +1280,20 @@ class ConvKVL1(collections.namedtuple("ConvKVL1", "buffer layout frames heads ro
     `buffer` once the statistics ran."""
 
 
-def _conv_kv_layout(device, heads: int, rt: int) -> ConvKVLayout:
+def conv_kv_streams() -> bool:
+    """OPENVDN_CONVKV_LAYOUT: "streams" (k cores in (head, group) streams like v, the L2 norm's other groups
+    exchanged between the cores of a row block) or "rows" (a k core per (head, tile row))."""
+    return os.environ.get("OPENVDN_CONVKV_LAYOUT", "rows") == "streams"
+
+
+def _conv_kv_layout(device, heads: int, rt: int, streams_layout: bool | None = None) -> ConvKVLayout:
+    if streams_layout is None:
+        streams_layout = conv_kv_streams()
     grid = device.compute_with_storage_grid_size()
     n_cores = grid.x * grid.y
-    k_units = heads * rt
-    streams = heads * 4
+    k_units = 0 if streams_layout else heads * rt
+    v_streams = heads * 4
+    streams = 2 * v_streams if streams_layout else v_streams
     # At most one core per tile row of a stream (small frames have few rows).
     per_stream = min(rt, (n_cores - k_units) // streams)
     assert per_stream >= 1 and math.ceil(rt / per_stream) <= 5, f"{n_cores} cores are too few for {heads} heads"
@@ -1289,7 +1305,10 @@ def _conv_kv_layout(device, heads: int, rt: int) -> ConvKVLayout:
     noc = [device.worker_core_from_logical_core(core) for core in cores]
     base, extra = divmod(rt, per_stream)
     max_rows = base + (1 if extra else 0)
-    return ConvKVLayout(cores, noc, k_units, streams, per_stream, base, extra, max_rows, max(4, max_rows))
+    v_first = n_used - v_streams * per_stream
+    return ConvKVLayout(
+        cores, noc, k_units, streams, per_stream, base, extra, max_rows, max(4, max_rows), streams_layout, v_first
+    )
 
 
 #: conv_kv_features programs by shape and options; the device is held so its id is not reused.
@@ -1315,14 +1334,21 @@ def _conv_kv_program(
     if n_used % grid.x:  # the last, partial grid row is filled right to left when it is odd
         core_set = ttnn.CoreRangeSet([ttnn.CoreRange(core, core) for core in cores])
     # (core index, head, first group, first row, rows) per core, by stream in core order.
-    k_work = [(h * rt + c, h, 0, c, 1) for h in range(heads) for c in range(rt)]
-    v_work = []
-    for s in range(streams):
-        first = 0
-        for j in range(per_stream):
-            n = base + (1 if j < extra else 0)
-            v_work.append((k_units + s * per_stream + j, s // 4, s % 4, first, n))
-            first += n
+    def stream_work(first_core: int) -> list[tuple]:
+        work = []
+        for s in range(heads * 4):
+            first = 0
+            for j in range(per_stream):
+                n = base + (1 if j < extra else 0)
+                work.append((first_core + s * per_stream + j, s // 4, s % 4, first, n))
+                first += n
+        return work
+
+    if layout.k_streams:
+        k_work = stream_work(0)
+    else:
+        k_work = [(h * rt + c, h, 0, c, 1) for h in range(heads) for c in range(rt)]
+    v_work = stream_work(layout.v_first)
     # conv_kv2_compute.cpp: SiLU, L2 and the packs on TRISC2, overlapped with the FPU. (conv_kv_compute.cpp, the first
     # version with them on the FPU's thread, uses 4 KB plane units and is no longer wired.)
     compute_source = "conv_kv2_compute.cpp"
@@ -1348,9 +1374,11 @@ def _conv_kv_program(
     for is_k, work, x, pages, out in ((True, k_work, k, k_pages, k_out), (False, v_work, v, v_pages, v_out)):
         if only and only != ("k" if is_k else "v"):
             continue
-        ng = 4 if is_k else 1
-        maxr = 1 if is_k else max_rows
+        l2x = is_k and layout.k_streams  # k in streams: the L2 norm's other groups from the sibling cores
+        ng = 4 if is_k and not l2x else 1
+        maxr = 1 if is_k and not l2x else max_rows
         pu = maxr + 6  # 1 KB units per half plane: its window rows
+        share = 3 * ng * variants * pu + 7 * maxr * ng  # first tile after the planes and the ring (L2X share slots)
         core_list = [cores[i] for i, *_ in work]
         kernel_set = ttnn.CoreRangeSet([ttnn.CoreRange(core, core) for core in core_list])
         reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
@@ -1368,8 +1396,15 @@ def _conv_kv_program(
             for d, j, aj, nj in nbs:
                 args += [d & 0xFFFFFFFF, noc[j].x, noc[j].y, aj, nj]
             reader_rt[core.x][core.y] = args
-            writer_rt[core.x][core.y] = [h, g0, a, n]
-            compute_rt[core.x][core.y] = [a, n]
+            writer = [h, g0, a, n]
+            if l2x:  # the k cores of the other 3 groups of this head and row block
+                j_block = idx % per_stream
+                for g in range(4):
+                    if g != g0:
+                        sib = noc[(h * 4 + g) * per_stream + j_block]
+                        writer += [sib.x, sib.y, g]
+            writer_rt[core.x][core.y] = writer
+            compute_rt[core.x][core.y] = [a, n, g0]
         kernels += [
             ttnn.KernelDescriptor(
                 kernel_source=f"{KERNEL_DIR}/conv_kv_reader.cpp",
@@ -1384,7 +1419,8 @@ def _conv_kv_program(
                 kernel_source=f"{KERNEL_DIR}/conv_kv_writer.cpp",
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=kernel_set,
-                compile_time_args=[frames, heads, rt, S, ng, debug, int(l1)] + _accessor_args(x if l1 else out),
+                compile_time_args=[frames, heads, rt, S, ng, debug, int(l1), int(l2x), share]
+                + _accessor_args(x if l1 else out),
                 runtime_args=writer_rt,
                 config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=write_noc),
             ),
@@ -1392,7 +1428,9 @@ def _conv_kv_program(
                 kernel_source=f"{KERNEL_DIR}/{compute_source}",
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=kernel_set,
-                compile_time_args=[frames, gw, S, int(is_k), ng, pu, maxr, mask, zero_unit, debug, variants, fid2],
+                compile_time_args=[
+                    frames, gw, S, int(is_k), ng, pu, maxr, mask, zero_unit, debug, variants, fid2, int(l2x)
+                ],  # fmt: skip
                 runtime_args=compute_rt,
                 config=ttnn.ComputeConfigDescriptor(
                     math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -1415,11 +1453,14 @@ def _conv_kv_program(
         _cb(2, ttnn.bfloat16, 6, core_set),  # weight pages + v2's two 1 / norm tiles
         sync_cb(3, 3),  # frame slots
         sync_cb(4, 7),  # ring frames (v1 uses 6)
-        sync_cb(5, 2),  # v2: k stage
+        sync_cb(6, 2),  # stream k: the row's sibling tiles arrived
+        sync_cb(7, 2),  # stream k: own SiLU tile in its share slot
+        sync_cb(8, 2),  # stream k: the row's share slots read
         _cb(16, ttnn.bfloat16, 8, core_set),  # out
     ]
-    # Ready (0..5) and done (6..11) per neighbour offset, see kernels/conv_kv_reader.cpp.
-    semaphores = [ttnn.SemaphoreDescriptor(id=i, core_ranges=core_set, initial_value=0) for i in range(12)]
+    # Ready (0..5) and done (6..11) per neighbour offset, see kernels/conv_kv_reader.cpp; stream k: the share slots'
+    # READY (12) and CREDIT (13), see kernels/conv_kv_writer.cpp.
+    semaphores = [ttnn.SemaphoreDescriptor(id=i, core_ranges=core_set, initial_value=0) for i in range(14)]
     prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
     prog.custom_program_hash = ttnn.compute_program_descriptor_hash(prog)
     return prog

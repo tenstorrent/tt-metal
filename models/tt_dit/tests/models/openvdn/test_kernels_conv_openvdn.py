@@ -129,7 +129,18 @@ def _diagnose(name, got, x, sp, tm, gh, gw, l2):
 @ONE_CHIP
 @pytest.mark.parametrize(
     ("version", "mask", "shape"),
-    [("2", "2", "production"), ("2", "2", "small"), ("2", "2", "small_wide"), ("2", "2", "production_fid2")],
+    [
+        ("2", "2", shape)
+        for shape in (
+            "production",
+            "small",
+            "small_wide",
+            "production_fid2",
+            "production_streams",
+            "small_streams",
+            "small_wide_streams",
+        )
+    ],
 )
 def test_conv_kv_kernel(mesh_device, version, mask, shape, monkeypatch):
     """mask 0 (debug: wrapped rows left in) is checked against the unmasked variant. Shapes: the production frames
@@ -141,10 +152,13 @@ def test_conv_kv_kernel(mesh_device, version, mask, shape, monkeypatch):
 
     fid2 = shape.endswith("_fid2")
     shape = shape.removesuffix("_fid2")
+    streams = shape.endswith("_streams")
+    shape = shape.removesuffix("_streams")
+    monkeypatch.setenv("OPENVDN_CONVKV_LAYOUT", "streams" if streams else "rows")
     monkeypatch.setenv("OPENVDN_LOW_PRECISION", "conv_fid2" if fid2 else "")
     monkeypatch.setenv("OPENVDN_CONVKV", version)
     monkeypatch.setenv("OPENVDN_CONVKV_MASK", mask)
-    version = f"{version}m{mask}{shape}{'_fid2' if fid2 else ''}"
+    version = f"{version}m{mask}{shape}{'_streams' if streams else ''}{'_fid2' if fid2 else ''}"
     gen = torch.Generator().manual_seed(23)
     frames, (gh, gw), slot = (35, (24, 42), 1024) if shape == "production" else (37, (6, 14), 96)
     heads = 2
@@ -261,7 +275,9 @@ def test_conv_kv_kernel(mesh_device, version, mask, shape, monkeypatch):
     # 0.225).
     + [("2", d, "0", 35, kind) for kind in ("v", "k") for d in ("0", "388", "9")]
     # The low-precision two-phase FPU (OPENVDN_LOW_PRECISION=conv_fid2), all / one kind of core.
-    + [("2", d, "0", 35, kind) for kind in ("+fid2", "v+fid2", "k+fid2") for d in ("0", "388")],
+    + [("2", d, "0", 35, kind) for kind in ("+fid2", "v+fid2", "k+fid2") for d in ("0", "388")]
+    # The stream layout: all, k cores alone, compute only.
+    + [("2", d, "0", 35, kind) for kind in ("+streams", "k+streams") for d in ("0", "388")],
 )
 def test_conv_kv_timing(mesh_device, mask, debug, noc, frames, only, monkeypatch):
     """Device time of conv_kv_features in isolation: 10 calls in a trace, replayed 3 times (no host time). With
@@ -269,8 +285,10 @@ def test_conv_kv_timing(mesh_device, mask, debug, noc, frames, only, monkeypatch
     neighbour exchange, 8 no SFPU); results are then wrong. `only`: k or v cores alone."""
     from models.tt_dit.models.transformers.openvdn import kernels_openvdn as kernels
 
-    kind, _, lowp = only.partition("+")  # "v+fid2": v cores alone, low-precision two-phase FPU
-    monkeypatch.setenv("OPENVDN_LOW_PRECISION", "conv_fid2" if lowp == "fid2" else "")
+    # "v+fid2": v cores alone, low-precision two-phase FPU; "+streams": the stream layout.
+    kind, *opts = only.split("+")
+    monkeypatch.setenv("OPENVDN_LOW_PRECISION", "conv_fid2" if "fid2" in opts else "")
+    monkeypatch.setenv("OPENVDN_CONVKV_LAYOUT", "streams" if "streams" in opts else "rows")
     monkeypatch.setenv("OPENVDN_CONVKV_ONLY", kind)
     monkeypatch.setenv("OPENVDN_CONVKV_MASK", mask)
     monkeypatch.setenv("OPENVDN_CONVKV_NOC", noc)
@@ -331,12 +349,16 @@ def test_conv_kv_timing(mesh_device, mask, debug, noc, frames, only, monkeypatch
 
 @ONE_CHIP
 @pytest.mark.parametrize("device_params", [{"trace_region_size": 20_000_000}], indirect=True)
-@pytest.mark.parametrize("shape", ["production", "small"])
-def test_conv_kv_statistics_l1(mesh_device, shape):
+@pytest.mark.parametrize("shape", ["production", "small", "production_streams", "small_streams"])
+def test_conv_kv_statistics_l1(mesh_device, shape, monkeypatch):
     """conv_kv_features with the features left in L1 (`l1=True`) feeding `frame_statistics` (A = sym(K^T diag(beta)
     K), B = (V beta)^T K per frame and head) against the same statistics from the DRAM features, and both against
-    float64 statistics of the DRAM features. Then both pipelines (conv + statistics) traced."""
+    float64 statistics of the DRAM features. Then both pipelines (conv + statistics) traced. *_streams: the stream
+    layout (OPENVDN_CONVKV_LAYOUT=streams)."""
     from models.tt_dit.models.transformers.openvdn import kernels_openvdn as kernels
+
+    monkeypatch.setenv("OPENVDN_CONVKV_LAYOUT", "streams" if shape.endswith("_streams") else "rows")
+    shape = shape.removesuffix("_streams")
 
     gen = torch.Generator().manual_seed(31)
     frames, (gh, gw), slot = (35, (24, 42), 1024) if shape == "production" else (37, (6, 14), 96)

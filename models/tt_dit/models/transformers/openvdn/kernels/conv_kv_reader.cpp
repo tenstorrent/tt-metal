@@ -173,6 +173,16 @@ void kernel_main() {
         noc_async_read(zeros, p, MEM_ZEROS_SIZE);
     }
     noc_async_read_barrier();
+    // The pages' ones row (tap 30: tile rows 14 and 30, columns 16..31 = face 1 and face 3, row 14), for the compute's
+    // exact copies (stream-layout k cores), whatever the host put there.
+    for (uint32_t gi = 0; gi < NG; ++gi) {
+        for (uint32_t face = 1; face < 4; face += 2) {
+            auto* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(w_l1 + gi * TILE_BYTES + face * 512 + 14 * 32);
+            for (uint32_t k = 0; k < 8; ++k) {
+                p[k] = 0x3F803F80;
+            }
+        }
+    }
     cb_push_back(cb_w, NG);
 
     // Push model: each core writes its own rows into its neighbours' planes (posted NoC writes; remote reads of the same
