@@ -19,7 +19,6 @@
 #include <cerrno>
 #include <csignal>
 #include <filesystem>
-#include <fstream>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -181,19 +180,8 @@ bool was_mpi_finalized() noexcept {
 
 #define MPI_CHECK(call) mpi_check((call), #call)
 
-// The singleton's private Open MPI session directory (see init_env) and the job's world size, kept at file scope so
-// the abort paths (MPIContext::abort, std::terminate) can clean up and decide whether there is anybody to abort for.
-static std::string g_singleton_session_dir;
 static int g_world_size = 0;
 static bool g_launched = false;  // started by a launcher (PRRTE/PMIx), so the rank leads its own process group
-
-static void remove_singleton_session_dir() {
-    if (!g_singleton_session_dir.empty()) {
-        std::error_code ec;
-        std::filesystem::remove_all(g_singleton_session_dir, ec);
-        g_singleton_session_dir.clear();
-    }
-}
 
 // Teardown plan P25: the launcher's session directory (prterun.<host>.<pid>.<uid>) is PRRTE's. prterun removes it on
 // its exit path and tt-run sweeps the launch host's stale ones (#65121); a launcher killed on a REMOTE host leaves its
@@ -229,25 +217,6 @@ static void sweep_stale_launcher_dirs() {
             continue;
         }
         if (::kill(static_cast<pid_t>(pid), 0) == -1 && errno == ESRCH) {  // the launcher is gone: stale
-            std::filesystem::remove_all(entry.path(), ec);
-        }
-    }
-}
-
-// Teardown plan P32: a singleton that was killed could not remove its directory; the next singleton init on this host
-// removes the directories whose owner (the pid written into owner.pid at creation) no longer exists.
-static void sweep_stale_singleton_dirs(const std::filesystem::path& base) {
-    std::error_code ec;
-    for (const auto& entry : std::filesystem::directory_iterator(base, ec)) {
-        if (!entry.is_directory(ec) || !entry.path().filename().string().starts_with("tt_mpi_singleton.")) {
-            continue;
-        }
-        std::ifstream owner(entry.path() / "owner.pid");
-        long pid = 0;
-        if (!(owner >> pid) || pid <= 0) {
-            continue;
-        }
-        if (::kill(static_cast<pid_t>(pid), 0) == -1 && errno == ESRCH) {  // a liveness probe, no signal is sent
             std::filesystem::remove_all(entry.path(), ec);
         }
     }
@@ -598,7 +567,6 @@ static void handle_mpi_process_exit(int status, void*) {
         }
         MPI_Abort(MPI_COMM_WORLD, 1);
     }
-    remove_singleton_session_dir();  // P31: a world of one has nobody to abort for; leave nothing behind
     std::_Exit(EXIT_FAILURE);
 }
 
@@ -618,42 +586,10 @@ inline void init_env(int& argc, char**& argv) {
 
         int provided = 0;
 
-        // A process nobody launched (no PMIx rank from mpirun / tt-run) is a singleton: it has no peers, so it has
-        // no use for the shared-memory transport, and Open MPI never unlinks a singleton's 16 MB segment
-        // (tt-metal #63870). Ask for the self transport only; an explicit OMPI_MCA_btl in the environment wins.
-        bool singleton_tmpdir_redirected = false;
-        bool had_caller_tmpdir = false;
-        std::string caller_tmpdir;
-        // Teardown plan P29: the TCP-only transport line (btl self,tcp) stays tt-run's launch-line policy. It is not
-        // set from here for launched ranks: every environment write before MPI_Init races the tracy profiler's
-        // worker thread reading the environment (a segfault in getenv seen in CI), and the launch line wins anyway.
-        // test_bare_launch_dead_rank_leaves_no_shm guards the outcome.
         const bool launched = std::getenv("PMIX_RANK") != nullptr || std::getenv("OMPI_COMM_WORLD_SIZE") != nullptr;
         if (!launched) {
+            // A forced singleton has no peers. Avoid a shared-memory segment unless the caller chose a transport.
             setenv("OMPI_MCA_btl", "self", /*overwrite=*/0);
-            // Open MPI also leaves a singleton's session directory (/tmp/ompi.<host>.<uid>/...) behind — the
-            // launcher that would reap it never ran (tt-metal #63870, comprehensively fixed by #63954). Steer that
-            // session dir into a private directory we own by pointing TMPDIR at it just for MPI_Init, then remove
-            // the directory at exit. The caller's TMPDIR is restored immediately after init so nothing else moves.
-            const char* base_env = std::getenv("TMPDIR");
-            const std::string base = (base_env != nullptr && base_env[0] != '\0') ? base_env : "/tmp";
-            sweep_stale_singleton_dirs(base);  // P32: what a killed singleton could not remove
-            std::string tmpl = base + "/tt_mpi_singleton.XXXXXX";
-            std::vector<char> buf(tmpl.c_str(), tmpl.c_str() + tmpl.size() + 1);
-            if (mkdtemp(buf.data()) != nullptr) {
-                g_singleton_session_dir = buf.data();
-                std::ofstream(std::filesystem::path(g_singleton_session_dir) / "owner.pid") << ::getpid() << "\n";
-                had_caller_tmpdir = (base_env != nullptr);
-                if (had_caller_tmpdir) {
-                    caller_tmpdir = base_env;
-                }
-                setenv("TMPDIR", g_singleton_session_dir.c_str(), /*overwrite=*/1);
-                singleton_tmpdir_redirected = true;
-                // Runs after the MPI_Finalize atexit below (atexit is LIFO), so the session dir is empty by then.
-                // The abort paths (P31) and the next init (P32) remove it too; #63954 makes all of this moot by not
-                // initialising MPI for a process no launcher started.
-                std::atexit(remove_singleton_session_dir);
-            }
         }
         constexpr auto init = rank_control::RuntimeCheckpoint::MPI_INITIALIZATION;
         rank_control::checkpoint(init, rank_control::CheckpointState::ENTERED);
@@ -663,15 +599,6 @@ inline void init_env(int& argc, char**& argv) {
             TT_THROW("MPI_Init_thread failed");
         }
         provided_thread_level = provided;
-
-        // The TMPDIR redirect was only needed to place OpenMPI's session dir at init; give the caller theirs back.
-        if (singleton_tmpdir_redirected) {
-            if (had_caller_tmpdir) {
-                setenv("TMPDIR", caller_tmpdir.c_str(), /*overwrite=*/1);
-            } else {
-                unsetenv("TMPDIR");
-            }
-        }
 
         g_launched = launched;
         if (launched) {
@@ -1240,8 +1167,7 @@ void MPIContext::translate_ranks_to_other_ctx(
 
 void MPIContext::abort(int error_code) const {
     if (size_ <= 1) {
-        // Teardown plan P31: a singleton has no peers to end; an MPI_Abort here would only skip the atexit that removes
-        // its private session directory. Exit normally with the code instead, so MPI_Finalize and the cleanup run.
+        // A singleton has no peers to abort. Let its normal exit handlers run.
         std::exit(error_code);
     }
     // Leave as a failed rank: this rank exits with the code and its wrapper ends the job, so the other ranks get

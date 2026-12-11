@@ -7,6 +7,13 @@ truthful code, through one place (`teardown`). A rank never signals its peers an
 
 Target stack: Open MPI 5.0.7 (ULFM build), PRRTE 3.0.8, PMIx 5.0.5.
 
+With an MPI-enabled build, `TT_METAL_MPI_INIT=auto` (the default) selects MPI for launched ranks
+or reuses an already initialized MPI runtime. A standalone process otherwise gets the single-host
+context. Set `TT_METAL_MPI_INIT=always` to exercise the MPI backend in a standalone process, for
+example to test a real size-one MPI communicator. Open MPI manages its session files in the caller's
+temporary directory. Version 5.0.7 can leave an `ompi.*` directory after an unlaunched singleton
+exits. With `mpirun -np 1`, the launcher manages cleanup.
+
 ## Who ends the job
 
 Every stop is SIGTERM to every rank on every host through PRRTE job control (PMIx `PMIX_JOB_CTRL_SIGNAL`): each host's
