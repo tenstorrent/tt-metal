@@ -41,16 +41,25 @@ inline std::filesystem::path make_run_directory(const std::filesystem::path& log
     return make_runs_directory(logs_dir) / run_id;
 }
 
-// The newest run's folder under `logs_dir` that holds `file_name`, such as one rank's manifest. A run id starts with
-// the UTC time it was made, so the newest run is the last by name. Null when no run's folder holds it.
+// The newest run's folder under `logs_dir` that holds `file_name`, such as one rank's manifest: the one whose copy of
+// the file was written last, or the last by name if the write times are equal. (A run id starts with the UTC time to
+// the second, so two runs made within one second can't be told apart by name alone.) Null when no run's folder holds
+// it.
 inline std::optional<std::filesystem::path> find_latest_run_directory(
     const std::filesystem::path& logs_dir, std::string_view file_name) {
     std::optional<std::filesystem::path> latest;
+    std::filesystem::file_time_type latest_write_time;
     std::error_code error;
     for (const auto& entry : std::filesystem::directory_iterator(make_runs_directory(logs_dir), error)) {
-        if (entry.is_directory() && std::filesystem::exists(entry.path() / file_name) &&
-            (!latest.has_value() || entry.path().filename() > latest->filename())) {
+        const std::filesystem::path file = entry.path() / file_name;
+        if (!entry.is_directory() || !std::filesystem::exists(file)) {
+            continue;
+        }
+        const auto write_time = std::filesystem::last_write_time(file, error);
+        if (!latest.has_value() || write_time > latest_write_time ||
+            (write_time == latest_write_time && entry.path().filename() > latest->filename())) {
             latest = entry.path();
+            latest_write_time = write_time;
         }
     }
     return latest;
