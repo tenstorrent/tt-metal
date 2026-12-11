@@ -150,6 +150,16 @@ TEST_F(ClipGradNormOpTest, ClipGradsRejectsInvalidInputs) {
         {core::from_xtensor(xt::xarray<float>(xt::ones<float>({1U, 1U, 1U, 1U})), device)},
         2.0F,
         "partial sum has unsupported dtype");
+    const tt::tt_metal::TensorSpec small_tiles_spec(
+        ttnn::Shape({1U, 1U, 1U, 1U}),
+        tt::tt_metal::TensorLayout(
+            ttnn::DataType::FLOAT32,
+            tt::tt_metal::PageConfig(ttnn::Layout::TILE, tt::tt_metal::Tile({16U, 32U})),
+            ttnn::DRAM_MEMORY_CONFIG));
+    expect_throw(
+        {ttnn::Tensor::from_vector(std::vector<float>{1.0F}, small_tiles_spec, device)},
+        2.0F,
+        "partial sum tiles must be 32x32, got 16x32");
     expect_throw({sum}, 0.0F, "p must be finite and positive");
 }
 

@@ -20,6 +20,9 @@ void ClipGradsDeviceOperation::validate_on_program_cache_miss(
             shape.rank() == 4U && shape[1] == 1U && shape[2] == 1U && shape[3] == 1U,
             "ClipGrads: partial sums must be [k, 1, 1, 1], one value per tile, got {}",
             shape);
+        // The reader counts partials in 32x32 tiles of the padded shape, so other tiles would miscount them.
+        check_default_tile(pow_sum, "ClipGrads", "partial sum");
+        check_tile_padding(pow_sum, "ClipGrads", "partial sum");
         TT_FATAL(
             pow_sum.memory_config() == pow_sums.front().memory_config(),
             "ClipGrads: all partial sums must share one memory config");
