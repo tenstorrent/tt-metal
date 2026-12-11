@@ -1,26 +1,27 @@
-name: "Nightly L2 on emule (shadow)"
+name: "Nightly L2 on emule"
 
 # Runs the Nightly L2 test lists on tt-emule, the software emulator of Wormhole and
-# Blackhole, next to the silicon run of tt-metal-l2-nightly.yaml. A shadow: it is no
-# required check, changes no other workflow and never touches a device.
+# Blackhole, instead of on devices. Same lists, categories and single-card SKUs as the
+# scheduled tt-metal-l2-nightly.yaml, expanded by the same prepare_test_matrix.py;
+# each test group runs its own `cmd` on a CPU runner. Not a required check; it
+# changes no other workflow.
 #
-# - tt-emule-blaze is private and this repository is public. Every job that needs it
-#   (plan, each sweep shard, each report, summary) checks it out itself with
-#   .github/actions/emule-checkout: a read token from the OSPO Vault through the
-#   emule-read environment, revoked right after the checkout, before any other code
-#   runs. Nothing private is handed on: no tree, build or ccache goes into an
-#   artifact or a cache, so each shard builds tt-metal itself, and shards upload
-#   their result XML and only the error lines of their logs.
-# - plan, sweep, report: thin wrappers around tt-emule-blaze's scripts
-#   (scripts/post_commit_sweep/, .github/scripts/ci-*.sh). Which lists, SKUs and
-#   shards run, and the known-failures list, live there too.
-# - A report job fails only on a failure that is new: not on the known-failures
-#   list and not failing in the previous scheduled run. Every test job is
-#   continue-on-error, so the run itself stays green.
+# Every test is expected to pass. The failures emule cannot pass yet are listed in
+# .github/emule-l2-allowlist.tsv, each against the tt-emule-blaze issue that tracks it;
+# any other failure fails its job.
+#
+# tt-emule-blaze is private and this repository is public:
+# - Only the build job reads it: a read token from the OSPO Vault through the emule-read
+#   environment (main only), revoked right after the checkout, before any build code
+#   runs (.github/actions/emule-checkout).
+# - The build (which holds emule) goes from the build job to the test jobs through
+#   the in-cluster Garage S3 store, never as a GitHub artifact, and is deleted at the
+#   end of the run. No emule object enters the ccache.
+# - Test output (which quotes emule sources) stays out of the job logs; it goes to
+#   Garage with the result XML. Job logs and summaries show test ids, counts and
+#   one-line failure messages only.
 #
 # Bump the emule commit by editing .github/emule-pin.txt in a normal PR.
-# The summary job writes summary.json for a weekly CI stats post to read; nothing
-# here posts anywhere.
 
 on:
   schedule:
@@ -32,18 +33,14 @@ on:
         description: "Comma-separated archs: blackhole, wormhole"
         type: string
         default: "blackhole,wormhole"
-      manifests:
-        description: "Comma-separated tests/pipeline_reorg list names, e.g. tt_cnn_unit_tests (empty: all)"
+      suites:
+        description: "Comma-separated tests/pipeline_reorg lists, e.g. tt_cnn_unit_tests (empty: all of the Nightly L2)"
         type: string
         default: ""
-      shards:
-        description: "Shards per list group and arch (empty: tt-emule-blaze's count)"
+      only:
+        description: "Run only test groups whose name contains this (empty: all)"
         type: string
         default: ""
-      groups:
-        description: "tt-emule-blaze coverage groups (metal_coverage_groups.yaml)"
-        type: string
-        default: "nightly-l2,nightly-l2-p100"
 
 permissions:
   contents: read
@@ -53,91 +50,66 @@ concurrency:
   group: emule-l2-nightly-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  GARAGE_BUCKET: ${{ vars.EMULE_GARAGE_BUCKET || 'ccache' }}
+  GARAGE_PREFIX: emule-l2-nightly/${{ github.run_id }}-${{ github.run_attempt }}
+
 jobs:
   plan:
-    name: Plan lists and shards
+    name: Plan test groups
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    environment: emule-read
-    permissions:
-      contents: read
-      id-token: write # OSPO Vault sign-in for the tt-emule-blaze read token
-      actions: read # find the previous scheduled run
     outputs:
-      pin: ${{ steps.emule.outputs.sha }}
-      sweep: ${{ steps.plan.outputs.sweep }}
-      report: ${{ steps.plan.outputs.report }}
-      previous: ${{ steps.previous.outputs.run_id }}
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
         with:
           sparse-checkout: |
+            .github
             tests/pipeline_reorg
-            .github/actions/emule-checkout
-            .github/emule-pin.txt
           persist-credentials: false
-      - name: Check out tt-emule-blaze
-        id: emule
-        uses: ./.github/actions/emule-checkout
-      - name: Plan
+      - name: Expand the Nightly L2 lists for emule
         id: plan
         env:
-          GROUPS_IN: ${{ inputs.groups || 'nightly-l2,nightly-l2-p100' }}
-          ARCHS_IN: ${{ inputs.archs || 'blackhole,wormhole' }}
-          MANIFESTS_IN: ${{ inputs.manifests || '' }}
-          SHARDS_IN: ${{ inputs.shards || '0' }}
-          EMULE_SHA: ${{ steps.emule.outputs.sha }}
+          ARCHS: ${{ inputs.archs || 'blackhole,wormhole' }}
+          SUITES: ${{ inputs.suites }}
+          ONLY: ${{ inputs.only }}
+          RUNNER: ${{ vars.EMULE_RUNNER || 'tt-ubuntu-2204-xlarge-stable' }}
         run: |
-          set -euo pipefail
-          python3 -m venv "$RUNNER_TEMP/venv" && "$RUNNER_TEMP/venv/bin/pip" install --quiet pyyaml
-          plan=$("$RUNNER_TEMP/venv/bin/python" tt-emule/scripts/post_commit_sweep/coverage_plan.py \
-            --tt-metal-dir . --groups "$GROUPS_IN" --archs "$ARCHS_IN" --manifests "$MANIFESTS_IN" --shards "$SHARDS_IN")
-          echo "sweep=$(jq -c .sweep <<<"$plan")" >> "$GITHUB_OUTPUT"
-          echo "report=$(jq -c .report <<<"$plan")" >> "$GITHUB_OUTPUT"
+          pip3 install --quiet PyYAML
+          python3 .github/scripts/emule/l2_matrix.py --archs "$ARCHS" --suites "$SUITES" --only "$ONLY" \
+            --runner "$RUNNER" --out plan.json
           {
-            echo "### Nightly L2 on emule: plan"
-            echo ""
-            echo "tt-emule-blaze \`$EMULE_SHA\`, tt-metal \`$GITHUB_SHA\`"
-            echo ""
-            echo "| Group | Arch | Shards | Lists |"
-            echo "|---|---|---:|---|"
-            jq -r '.report[] | "| \(.title) | \(.arch) | \(.shard_count) | \(.manifests) |"' <<<"$plan"
+            echo "### Emule Nightly L2 plan"
+            echo
+            echo "| Test group | SKU | Time limit (min) |"
+            echo "|---|---|---|"
+            jq -r '.matrix[] | "| \(.name) | \(.sku) | \(.limit_min) |"' plan.json
+            jq -r 'if (.not_applicable | length) > 0 then "\nNot applicable to a source build:\n" else empty end' plan.json
+            jq -r '.not_applicable[] | "- \(.name) [\(.arch)]: \(.reason)"' plan.json
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Find the previous scheduled run
-        id: previous
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          run_id=$(gh run list -R "$GITHUB_REPOSITORY" -w emule-l2-nightly.yaml -b main -e schedule -s completed \
-            -L 5 --json databaseId -q "[.[] | select(.databaseId != $GITHUB_RUN_ID)][0].databaseId // empty" || true)
-          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
-          echo "previous scheduled run: ${run_id:-none}" >> "$GITHUB_STEP_SUMMARY"
 
   docker-image:
     name: Docker image
-    needs: plan
     uses: ./.github/workflows/build-docker-artifact.yaml
     permissions:
       contents: read
       packages: write
 
-  sweep:
-    name: ${{ matrix.title }} (${{ matrix.arch }}, ${{ matrix.shard }}/${{ matrix.shard_count }})
+  build:
+    name: Build tt-metal with emule
     needs: [plan, docker-image]
-    if: ${{ needs.plan.outputs.sweep != '[]' }}
-    runs-on: ${{ vars.EMULE_SWEEP_RUNNER || 'tt-ubuntu-2204-xlarge-stable' }}
-    timeout-minutes: 360
-    continue-on-error: true
+    if: ${{ needs.plan.outputs.matrix != '[]' }}
+    runs-on: ${{ vars.EMULE_RUNNER || 'tt-ubuntu-2204-xlarge-stable' }}
+    timeout-minutes: 120
     environment: emule-read
     permissions:
       contents: read
       id-token: write # OSPO Vault sign-in for the tt-emule-blaze read token
     container:
       image: ${{ needs.docker-image.outputs.dev-tag }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJson(needs.plan.outputs.sweep) }}
+    outputs:
+      emule-sha: ${{ steps.emule.outputs.sha }}
     steps:
       # tt-emule-blaze first, while no checkout has turned cachew on (see the action).
       - uses: tenstorrent/tt-metal/.github/actions/cachew-checkout@7586e1e528b173057dbaa828c9ae1fa945fd2a9f # cachew checkout
@@ -148,9 +120,6 @@ jobs:
             .github/actions/emule-checkout
             .github/emule-pin.txt
           persist-credentials: false
-      # The shards start together; spread their Vault sign-ins.
-      - name: Stagger the Vault sign-in
-        run: sleep $(( ${{ strategy.job-index }} * 10 ))
       - name: Check out tt-emule-blaze
         id: emule
         uses: ./emule-action/.github/actions/emule-checkout
@@ -163,147 +132,153 @@ jobs:
           submodules: false
           persist-credentials: false
       - name: Init required submodules
+        working-directory: tt-metal
         run: |
-          cd tt-metal
           git submodule update --init --depth=1 tt_metal/third_party/umd
           git submodule update --init --depth=1 tt_metal/third_party/tracy
-      # In the shard: a build holds emule objects, so it is never uploaded or cached.
-      - name: Build tt-metal against tt-emule
-        env:
-          TT_EMULE_DIR: ${{ github.workspace }}/tt-emule
-          TT_METAL_DIR: ${{ github.workspace }}/tt-metal
-          BUILD_DIR: ${{ github.workspace }}/tt-metal/build_emule
-          TT_EMULE_BUILD_PROFILE: coverage
-        run: bash tt-emule/.github/scripts/ci-build.sh
       - name: Install SFPI
         run: bash tt-metal/install_dependencies.sh --sfpi
-      - name: Run the shard
+      - name: Build
         env:
           TT_METAL_DIR: ${{ github.workspace }}/tt-metal
-          BUILD_DIR: ${{ github.workspace }}/tt-metal/build_emule
-          TT_EMULE_ARCH: ${{ matrix.arch }}
-          SHARD_INDEX: ${{ matrix.shard }}
-          SHARD_COUNT: ${{ matrix.shard_count }}
-          MANIFESTS: ${{ matrix.manifests }}
-          SWEEP_SKUS: ${{ matrix.skus }}
-          SWEEP_EXCLUDE: ${{ matrix.exclude }}
-          SWEEP_SHELL_ENTRIES: "1"
-          SWEEP_SILICON_ENV: "1"
-          SWEEP_TIMINGS: ${{ matrix.timings && format('{0}/tt-emule/{1}', github.workspace, matrix.timings) || '' }}
-          # Logs are public here: keep only their error lines, all the report reads.
-          SWEEP_LOG_FAILURE_LINES: "200000"
-          GTEST_XML_DIR: ${{ runner.temp }}/sweep-xml
-        run: bash tt-emule/.github/scripts/ci-post-commit-sweep.sh
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: ${{ always() }}
-        with:
-          name: emule-results-${{ matrix.group }}-${{ matrix.arch }}-shard-${{ matrix.shard }}-${{ github.run_id }}
-          path: |
-            ${{ runner.temp }}/sweep-xml/*.xml
-            ${{ runner.temp }}/sweep-xml/*.log
-            ${{ runner.temp }}/sweep-xml/*.json
-          retention-days: 14
-          if-no-files-found: warn
+          TT_EMULE_DIR: ${{ github.workspace }}/tt-emule
+          BUILD_DIR: ${{ github.workspace }}/tt-metal/build
+        run: bash tt-metal/.github/scripts/emule/build.sh
+      - name: Hand the build to the test jobs through Garage
+        env:
+          AWS_ACCESS_KEY_ID: ${{ vars.GARAGE_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.GARAGE_S3_SECRET_KEY }}
+        run: |
+          tar --zstd -cf "$RUNNER_TEMP/build.tar.zst" --exclude='*.o' --exclude=.git -C "$GITHUB_WORKSPACE" tt-metal/build tt-emule
+          bash tt-metal/.github/scripts/emule/garage.sh put "$RUNNER_TEMP/build.tar.zst" "$GARAGE_PREFIX/build.tar.zst"
 
-  report:
-    name: Report ${{ matrix.title }} (${{ matrix.arch }})
-    needs: [plan, sweep]
-    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.report != '[]' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    continue-on-error: true
-    environment: emule-read
-    permissions:
-      contents: read
-      id-token: write # OSPO Vault sign-in for the tt-emule-blaze read token
-      actions: read # the previous run's report
+  test:
+    name: ${{ matrix.group.name }}
+    needs: [plan, docker-image, build]
+    if: ${{ needs.build.result == 'success' }}
+    runs-on: ${{ matrix.group.runs_on }}
+    timeout-minutes: ${{ matrix.group.job_timeout_min }}
+    container:
+      image: ${{ needs.docker-image.outputs.dev-tag }}
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJson(needs.plan.outputs.report) }}
+        group: ${{ fromJson(needs.plan.outputs.matrix) }}
+    env:
+      TT_METAL_DIR: ${{ github.workspace }}/tt-metal
+      TT_EMULE_DIR: ${{ github.workspace }}/tt-emule
+      BUILD_DIR: ${{ github.workspace }}/tt-metal/build
+      RESULTS_DIR: ${{ github.workspace }}/results
+      AWS_ACCESS_KEY_ID: ${{ vars.GARAGE_S3_ACCESS_KEY_ID }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: tenstorrent/tt-metal/.github/actions/cachew-checkout@7586e1e528b173057dbaa828c9ae1fa945fd2a9f # cachew checkout
         with:
-          sparse-checkout: |
-            tests/pipeline_reorg
-            .github/actions/emule-checkout
-            .github/emule-pin.txt
+          path: tt-metal
+          fetch-depth: 1
+          submodules: false
           persist-credentials: false
-      - name: Check out tt-emule-blaze
-        id: emule
-        uses: ./.github/actions/emule-checkout
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: emule-results-${{ matrix.group }}-${{ matrix.arch }}-shard-*-${{ github.run_id }}
-          path: shard-artifacts
-      - name: Download the previous run's report
-        if: ${{ needs.plan.outputs.previous != '' }}
-        continue-on-error: true
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: emule-report-${{ matrix.group }}-${{ matrix.arch }}-${{ needs.plan.outputs.previous }}
-          run-id: ${{ needs.plan.outputs.previous }}
-          github-token: ${{ github.token }}
-          path: previous-report
-      - name: Parse, compare, summarize
+      - name: Init required submodules
+        working-directory: tt-metal
+        run: |
+          git submodule update --init --depth=1 tt_metal/third_party/umd
+          git submodule update --init --depth=1 tt_metal/third_party/tracy
+      - name: Install SFPI
+        run: bash tt-metal/install_dependencies.sh --sfpi
+      - name: Fetch the build from Garage
         env:
-          TT_METAL_DIR: ${{ github.workspace }}
-          TT_EMULE_DIR: ${{ github.workspace }}/tt-emule
-          RESULTS_DIR: shard-artifacts
-          OUT_DIR: report
-          ARCH: ${{ matrix.arch }}
-          GROUP: ${{ matrix.group }}
-          TITLE: ${{ matrix.title }}
-          MANIFESTS: ${{ matrix.manifests }}
-          SKUS: ${{ matrix.skus }}
-          SWEEP_EXCLUDE: ${{ matrix.exclude }}
-          METAL_SHA: ${{ github.sha }}
-          EMULE_SHA: ${{ steps.emule.outputs.sha }}
-          KNOWN: ${{ matrix.known }}
-          PREVIOUS_DIR: previous-report
-          FAIL_ON_NEW: "1"
-        run: bash tt-emule/.github/scripts/ci-sweep-report.sh
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.GARAGE_S3_SECRET_KEY }}
+        run: |
+          bash tt-metal/.github/scripts/emule/garage.sh get "$GARAGE_PREFIX/build.tar.zst" "$RUNNER_TEMP/build.tar.zst"
+          tar --zstd -xf "$RUNNER_TEMP/build.tar.zst" -C "$GITHUB_WORKSPACE"
+          rm "$RUNNER_TEMP/build.tar.zst"
+      - name: Run on emule
+        env:
+          ARCH: ${{ matrix.group.arch }}
+          CMD: ${{ matrix.group.cmd }}
+          DISPATCH_MODE: ${{ matrix.group.dispatch_mode }}
+          MESH_DEVICE: ${{ matrix.group.mesh_device }}
+          CLUSTER_DESC: ${{ matrix.group.cluster_desc }}
+          LIMIT_MIN: ${{ matrix.group.limit_min }}
+        run: bash tt-metal/.github/scripts/emule/run_test_group.sh
+      - name: Check against the allowlist
+        env:
+          ARCH: ${{ matrix.group.arch }}
+          GROUP: ${{ matrix.group.group }}
+        run: |
+          python3 tt-metal/.github/scripts/emule/check_results.py --results "$RESULTS_DIR" \
+            --allowlist tt-metal/.github/emule-l2-allowlist.tsv --arch "$ARCH" --group "${GROUP% (shard *}" \
+            --json-out "$GITHUB_WORKSPACE/result.json" --md-out "$GITHUB_STEP_SUMMARY"
+      # Full output and XML: private, so to Garage, not to an artifact.
+      - name: Keep the output in Garage
+        if: ${{ always() }}
+        env:
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.GARAGE_S3_SECRET_KEY }}
+          JOB: ${{ strategy.job-index }}
+        run: |
+          [ -d "$RESULTS_DIR" ] || exit 0
+          tar --zstd -cf "$RUNNER_TEMP/results.tar.zst" -C "$GITHUB_WORKSPACE" results
+          bash tt-metal/.github/scripts/emule/garage.sh put "$RUNNER_TEMP/results.tar.zst" "$GARAGE_PREFIX/results/$JOB.tar.zst"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ always() }}
         with:
-          name: emule-report-${{ matrix.group }}-${{ matrix.arch }}-${{ github.run_id }}
-          path: report/*
+          name: emule-l2-result-${{ strategy.job-index }}
+          path: result.json
+          if-no-files-found: ignore
           retention-days: 30
-          if-no-files-found: warn
 
   summary:
     name: Summary
-    needs: [plan, report]
+    needs: [plan, build, test]
     if: ${{ always() && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    continue-on-error: true
-    environment: emule-read
-    permissions:
-      contents: read
-      id-token: write # OSPO Vault sign-in for the tt-emule-blaze read token
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          sparse-checkout: |
-            .github/actions/emule-checkout
-            .github/emule-pin.txt
-          persist-credentials: false
-      - name: Check out tt-emule-blaze
-        uses: ./.github/actions/emule-checkout
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: emule-report-*-${{ github.run_id }}
-          path: reports
-      # summary.json (in the emule-summary artifact) is what a weekly CI stats post would
-      # read: one record per group and arch, with the known-failures comparison counts.
-      - name: Table
+          pattern: emule-l2-result-*
+          path: results
+      - name: Write the summary
+        env:
+          EMULE_SHA: ${{ needs.build.outputs.emule-sha }}
+          BUILD: ${{ needs.build.result }}
         run: |
-          python3 tt-emule/.github/scripts/sweep-summary-table.py reports "Nightly L2 on emule" --json summary.json \
-            | tee -a "$GITHUB_STEP_SUMMARY"
+          shopt -s nullglob
+          files=(results/*/result.json)
+          {
+            echo "## Nightly L2 on emule"
+            echo
+            echo "tt-metal \`${GITHUB_SHA}\`, tt-emule-blaze \`${EMULE_SHA:-unknown}\`; build: ${BUILD}"
+            echo
+            if [ ${#files[@]} -eq 0 ]; then echo "No test group reported."; exit 0; fi
+            jq -s -r '
+              (map(.passed) | add) as $p | (map(.failed) | add) as $f | (map(.allowlisted) | add) as $a | (map(.unexpected) | add) as $u |
+              "\($p) passed, \($f) failed: \($a) allowlisted, **\($u) unexpected**, in \(length) test groups\n",
+              "| Test group | Arch | Passed | Failed | Allowlisted | Unexpected | Min |",
+              "|---|---|---|---|---|---|---|",
+              (sort_by(-.unexpected, .group)[] | "| \(.group) | \(.arch) | \(.passed) | \(.failed) | \(.allowlisted) | \(.unexpected) | \(.seconds / 60 | floor) |")
+            ' "${files[@]}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          jq -s '{passed: (map(.passed) | add), failed: (map(.failed) | add), allowlisted: (map(.allowlisted) | add),
+                  unexpected: (map(.unexpected) | add), groups: map(del(.unexpected_ids, .now_passing))}' "${files[@]}" > summary.json
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: emule-summary-${{ github.run_id }}
+          name: emule-l2-summary
           path: summary.json
-          retention-days: 90
-          if-no-files-found: warn
+          if-no-files-found: ignore
+
+  cleanup:
+    name: Delete the build from Garage
+    needs: [build, test]
+    if: ${{ always() && needs.build.result != 'skipped' }}
+    runs-on: ${{ vars.EMULE_RUNNER || 'tt-ubuntu-2204-xlarge-stable' }}
+    timeout-minutes: 10
+    steps:
+      - uses: tenstorrent/tt-metal/.github/actions/cachew-checkout@7586e1e528b173057dbaa828c9ae1fa945fd2a9f # cachew checkout
+        with:
+          sparse-checkout: .github/scripts/emule
+          persist-credentials: false
+      - name: Delete
+        env:
+          AWS_ACCESS_KEY_ID: ${{ vars.GARAGE_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.GARAGE_S3_SECRET_KEY }}
+        run: bash .github/scripts/emule/garage.sh rm "$GARAGE_PREFIX/build.tar.zst"

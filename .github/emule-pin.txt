@@ -2,4 +2,4 @@
 # runs. The workflow reads the first line that is not a comment: a full 40-character
 # commit id. To bump it, open a normal PR that changes that line; dispatch
 # emule-l2-nightly.yaml on the PR branch to see the new commit's results first.
-563a420f8b39f3bbaeb19ab42aeb235d74bb93a1
+3512eafff21aaa6bfa13bc7d4bd5ea6767ccc03a
