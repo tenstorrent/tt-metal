@@ -249,6 +249,14 @@ public:
         reduce_scatter(as_writable_bytes(send_buf), as_writable_bytes(recv_buf), op, dtype_of_v<T>);
     }
 
+    // --- All-gather with typed buffers ---------------------------------------
+    // recv_buf holds send_buf.size() elements per rank, in rank order.
+    template <class T>
+        requires std::is_trivially_copyable_v<T>
+    void all_gather(ttsl::Span<T> send_buf, ttsl::Span<T> recv_buf) const {
+        all_gather(as_writable_bytes(send_buf), as_writable_bytes(recv_buf));
+    }
+
     //--- Communicator management -------------------------------------------
     [[nodiscard]] virtual ContextPtr duplicate() const = 0;
     [[nodiscard]] virtual ContextPtr split(Color color, Key key) const = 0;

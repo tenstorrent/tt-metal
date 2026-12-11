@@ -391,10 +391,7 @@ void py_module(nb::module_& m) {
                 std::vector<int> values(static_cast<std::size_t>(*self.size()));
                 {
                     nb::gil_scoped_release release;
-                    self.all_gather(
-                        ttsl::Span<std::byte>(reinterpret_cast<std::byte*>(&value), sizeof(value)),
-                        ttsl::Span<std::byte>(
-                            reinterpret_cast<std::byte*>(values.data()), values.size() * sizeof(int)));
+                    self.all_gather(ttsl::Span<int>(&value, 1), ttsl::Span<int>(values.data(), values.size()));
                 }
                 return values;
             },
