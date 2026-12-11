@@ -18,7 +18,8 @@ test_moe_block_determinism: `calls` eager calls, then `calls` replays of a captu
     order.
 test_moe_block_perf: traced replays on the real-time program profiler, each op's device time (its slowest chip,
     the median over op_checks.PERF_RUNS (5) replays) no slower than its baseline + margin; baselines in BLOCK_US by
-    case (a case without them runs and logs its numbers with a reminder to add them).
+    case (a case without them runs and logs its numbers with a reminder to add them). A case in BAND_MARGINS (Mistral
+    Large 4) is gated two-sided instead: each op within baseline ± its margin.
 
 4x4 cases run on half a Galaxy: TT_MESH_GRAPH_DESC_PATH (the sub-torus descriptor) and TT_VISIBLE_DEVICES set as for
 test_k3_moe_block's 4x4 runs. Kimi-K3 Weka cases need $KIMI_K3_CKPT and the golden trace ($KIMI_K3_GOLDEN_TRACE or the
@@ -34,8 +35,10 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.common.ci_failure import assert_perf_gate
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import measure_accuracy
+from models.demos.deepseek_v3_d_p.tests.measure.gate import band_failure
 from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import MESH_SP_AXIS, MESHES, MODELS
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 from tt_py_test_utils_common.moe_block_op_checks import (
@@ -44,6 +47,7 @@ from tt_py_test_utils_common.moe_block_op_checks import (
     DeterminismMarker,
     MeshBarrier,
     assert_no_perf_failures,
+    machine,
     median_us,
     op_device_times,
     perf_failure,
@@ -185,9 +189,13 @@ def _params(cases):
     return out
 
 
-PARAMS = pytest.mark.parametrize(
-    "case, mesh_device, device_params", _params(CASES), indirect=["mesh_device", "device_params"]
-)
+def _parametrize(cases):
+    return pytest.mark.parametrize(
+        "case, mesh_device, device_params", _params(cases), indirect=["mesh_device", "device_params"]
+    )
+
+
+PARAMS = _parametrize(CASES)
 
 
 # ---------------------------------------------------------------------------------------------------------- the runs
@@ -435,6 +443,20 @@ BLOCK_US = {
 }
 
 
+# Cases gated two-sided (measure/gate.py's band: faster than baseline - margin fails too, "re-centre it"), each op at its
+# own margin, from the measured run-to-run spread: (moe_head, sparse_dispatch_2d, routed_experts_combine, moe_tail).
+# Every other case keeps perf_failure's one-sided limit (baseline + perf_margin + SLACK_US).
+BAND_MARGINS = {
+    # (each op's half-range over 4 runs on bh-glx-120-b09u08 at 130 W, 2026-12-11, 3 on one tray half and 1 on the other:
+    # moe_head 286.0-288.7, sparse_dispatch_2d 145.0-148.4, routed_experts_combine 1389.6-1413.5 us, each within ±1.2%
+    # of its midpoint -> ±5%; moe_tail 57.4-66.6 us, ±7.4% -> ±10%. On that host routed_experts_combine reads ~8.5%
+    # above its BLOCK_US baseline, both tray halves, with no MoE block change since the baseline's commit.)
+    "mistral_large_4-4x4-sp0-2560": (0.05, 0.05, 0.05, 0.10),
+}
+# test_moe_block_perf's cases: a Mistral Large 4 case without baselines would only log its numbers, so it does not run.
+PERF_CASES = [c for c in CASES if c.model != "mistral_large_4" or c.id in BLOCK_US]
+
+
 def _spread(t):
     """{op: [ns]} -> 'op median (min-max) us | ...'"""
     return " | ".join(
@@ -471,7 +493,7 @@ def _traced_times(run: _Run, mesh_device, out=None) -> dict:
     return t
 
 
-@PARAMS
+@_parametrize(PERF_CASES)
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
 @pytest.mark.timeout(1800)
 def test_moe_block_perf(case, mesh_device, device_params):
@@ -494,6 +516,25 @@ def test_moe_block_perf(case, mesh_device, device_params):
         logger.info(f"PERF {case.id} landing {TEST_LANDING}: measured only")
         return
     baselines = dict(zip(BLOCK_OPS, BLOCK_US[case.id])) if case.id in BLOCK_US else {}
+    if case.id in BAND_MARGINS:
+        margins = dict(zip(BLOCK_OPS, BAND_MARGINS[case.id]))
+        failures = []
+        for op in BLOCK_OPS:
+            if not t[op]:
+                continue
+            lower, upper = baselines[op] * (1 - margins[op]), baselines[op] * (1 + margins[op])
+            print(
+                f"PERF {case.id} {op}: {measured[op]:.1f} us, baseline {baselines[op]:.1f} us "
+                f"[{lower:.1f}, {upper:.1f}] (±{margins[op]:.0%}) on {machine()}"
+            )
+            failures.append(band_failure(f"PERF {case.id} {op}", measured[op], baselines[op], margins[op], unit="us"))
+        failures = [f for f in failures if f]
+        assert_perf_gate(
+            not failures,
+            f'{len(failures)} perf number(s) outside their band (BLOCK_US["{case.id}"], '
+            f"BAND_MARGINS):\n" + "\n".join(failures),
+        )
+        return
     assert_no_perf_failures(
         perf_failure(
             f"{case.id} {op}",
@@ -513,7 +554,7 @@ EAGER_RUNS = 5
 EAGER_FLUSH_BYTES = 256 << 20  # (past the host's last-level cache: a cold forward, as one between other layers' ops)
 
 
-@PARAMS
+@_parametrize([c for c in CASES if c.model != "mistral_large_4"])  # (ML4: measured only, no consumer)
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
 @pytest.mark.timeout(1800)
 def test_moe_block_eager_time(case, mesh_device, device_params):
@@ -572,14 +613,12 @@ LANDING_CHUNKS = {
     "kimi_k3": (2560, 5120, 7680, 10240),
     "dsv41_flash": (2560, 5120, 7680, 10240),
     "minimax_m3": (2048, 2560, 4096, 5120, 7680, 10240),
-    "mistral_large_4": (2560,),
 }
 LANDING_MESHES = {
     "glm53": ("8x4", "4x4-y", "4x4-sp1"),
     "kimi_k3": ("8x4", "4x4-y", "4x4-sp1"),
     "dsv41_flash": ("8x4", "4x4-y", "4x4-sp1"),
     "minimax_m3": ("8x4", "4x4-y", "4x4-sp1", "2x4", "4x2"),
-    "mistral_large_4": ("4x4-sp0",),
 }
 
 

@@ -14,7 +14,8 @@ index-key cache), and compared with ``ml4_attention`` per chunk:
 * the layer's attention output (PCC).
 
 Layers: 0 (full, RoPE), 3 (full, NoPE), and 16 -> 17 (full, then a shared layer that reuses 16's top-k), from the
-model's ``indexer_types``, ``no_rope_layers`` and ``kv_source_layers``.
+model's ``indexer_types``, ``no_rope_layers`` and ``kv_source_layers``. The 16 -> 17 window is also the ML4 MLA block's
+determinism owner (``test_ml4_mla_full_shared_is_deterministic``: tests/measure/determinism.py's check_determinism).
 
 Weights are synthetic, under HF names. The hidden state has a per-row scale and offset (bias of q_input_norm,
 std 0.3): on plain randn rows a missing q_input_norm barely moves the selection (measured on the oracle, recall
@@ -44,6 +45,8 @@ from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.blocks i
     topk_rows,
 )
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import measure_accuracy
+from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
+from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tests.test_mla import (
     _DIRECT_Q_CASES,
     _ML4_FABRIC_PAYLOAD,
@@ -148,6 +151,13 @@ def _config(case):
     return config, chunk
 
 
+def ml4_layer_config_weights(layer):
+    """(config, device weights) of `layer` at the model's dimensions, as this test runs it (the ML4 case): for the
+    sparse MLA perf gate's ML4 row (sparse_mla/perf_cases.py), which times the same layer."""
+    config, _ = _config("ml4")
+    return config, _layer_weights(config, layer, seed=100 + layer)[1]
+
+
 def _oracle(config, dims, layers, weights, hidden, chunk):
     """{(chunk index, layer): (output [chunk, hidden], topk [chunk, k], scores [chunk, keys] or None)} in fp32: the
     oracle's attention, and on a full layer the indexer score its top-k ranks (index_scores)."""
@@ -239,22 +249,15 @@ def _check_chunk(case, label, positions, k, device_topk, device_logits, expected
     assert not failures, "; ".join(failures) + f" (score gain {scores.gain:.5f}; {label})"
 
 
-def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_path=None):
-    """The layers over _CHUNKS chunks against the oracle (_check_chunk and the output gate). With `weight_cache_path`
-    each layer's TTNN cache is built there first (ttMLA.build_ttnn_cache) and the layers load from it alone."""
-    config, chunk = _config(case)
+def _build_window(mesh_device, device_params, config, chunk, layers, device_weights, weight_cache_path=None):
+    """The layers' ttMLA (from `device_weights`, or from a TTNN cache built at `weight_cache_path` and read alone),
+    the indexed rope tables and the KVPE and index-key caches for _CHUNKS chunks of `chunk`, as the model runs them."""
     dims = ML4Dims.from_hf_attr_config(config)
-    assert dims.runs_indexer[layers[0]], f"layer {layers[0]} reuses a top-k: start the window at a full layer"
-    assert all(not dims.shares_kv(layer) for layer in layers), "KV sharing is not part of this test"
     seq_len = _CHUNKS * chunk
-    weights = {layer: _layer_weights(config, layer, seed=100 + layer) for layer in layers}
-    hidden = {layer: _hidden(seq_len, config.hidden_size, seed=200 + layer) for layer in layers}
-    expected = _oracle(config, dims, layers, {l: w[0] for l, w in weights.items()}, hidden, chunk)
-
     mesh_shape = list(mesh_device.shape)
     if weight_cache_path is not None:
         for layer in layers:
-            ttMLA.build_ttnn_cache(weights[layer][1], weight_cache_path, mesh_device, config, layer, seq_len)
+            ttMLA.build_ttnn_cache(device_weights[layer], weight_cache_path, mesh_device, config, layer, seq_len)
         init_checker(weight_cache_path)
         for layer in layers:
             prefix = f"layer_{layer}.mla"
@@ -271,7 +274,7 @@ def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_pat
     mla = [
         ttMLA(
             config,
-            {} if weight_cache_path is not None else weights[layer][1],
+            {} if weight_cache_path is not None else device_weights[layer],
             mesh_device,
             layer_idx=layer,
             seq_len=seq_len,
@@ -312,6 +315,38 @@ def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_pat
         dtype=ttnn.bfloat8_b,
         tp_axis=_TP_AXIS,
     )
+    return mla, rope_tensors, kvpe_cache, index_kv_cache
+
+
+def _to_device(mesh_device, rows, chunk):
+    """[chunk, hidden] rows sharded as a layer's input: sequence over SP, hidden over TP."""
+    shard_dims = [None, None]
+    shard_dims[_SP_AXIS], shard_dims[_TP_AXIS] = -2, -1
+    return ttnn.from_torch(
+        rows.reshape(1, 1, chunk, -1),
+        device=mesh_device,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims),
+    )
+
+
+def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_path=None):
+    """The layers over _CHUNKS chunks against the oracle (_check_chunk and the output gate). With `weight_cache_path`
+    each layer's TTNN cache is built there first (ttMLA.build_ttnn_cache) and the layers load from it alone."""
+    config, chunk = _config(case)
+    dims = ML4Dims.from_hf_attr_config(config)
+    assert dims.runs_indexer[layers[0]], f"layer {layers[0]} reuses a top-k: start the window at a full layer"
+    assert all(not dims.shares_kv(layer) for layer in layers), "KV sharing is not part of this test"
+    seq_len = _CHUNKS * chunk
+    weights = {layer: _layer_weights(config, layer, seed=100 + layer) for layer in layers}
+    hidden = {layer: _hidden(seq_len, config.hidden_size, seed=200 + layer) for layer in layers}
+    expected = _oracle(config, dims, layers, {l: w[0] for l, w in weights.items()}, hidden, chunk)
+
+    mla, rope_tensors, kvpe_cache, index_kv_cache = _build_window(
+        mesh_device, device_params, config, chunk, layers, {l: w[1] for l, w in weights.items()}, weight_cache_path
+    )
 
     logits = []
     score = TtIndexerBase.score
@@ -322,8 +357,6 @@ def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_pat
         return state
 
     monkeypatch.setattr(TtIndexerBase, "score", capture_score)
-    shard_dims = [None, None]
-    shard_dims[_SP_AXIS], shard_dims[_TP_AXIS] = -2, -1
     t0 = time.perf_counter()
     for c in range(_CHUNKS):
         start = c * chunk
@@ -331,14 +364,7 @@ def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_pat
         indices = None
         for layer, layer_tt in zip(layers, mla):
             runs = dims.runs_indexer[layer]
-            tt_h = ttnn.from_torch(
-                hidden[layer][start : start + chunk].reshape(1, 1, chunk, -1),
-                device=mesh_device,
-                dtype=ttnn.bfloat16,
-                layout=ttnn.TILE_LAYOUT,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_shape), dims=shard_dims),
-            )
+            tt_h = _to_device(mesh_device, hidden[layer][start : start + chunk], chunk)
             out = layer_tt.forward(
                 tt_h,
                 rope_tensors,
@@ -405,6 +431,68 @@ def test_ml4_indexer_chunked_prefill(mesh_device, device_params, monkeypatch, ca
     assert [config.indexer_types[l] for l in _SHARED_WINDOW] == ["full", "shared"]
     assert config.no_rope_layers[0] and not config.no_rope_layers[_NOPE_LAYER]
     _run(mesh_device, device_params, monkeypatch, case, layers)
+
+
+@_ML4_STAGE_4X4
+@pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
+@pytest.mark.timeout(0)
+def test_ml4_mla_full_shared_is_deterministic(mesh_device, device_params):
+    """The MLA block's determinism owner for Mistral Large 4 (SSMax, LeRoPE, direct Q and the indexer): the model's
+    full -> shared window (16 -> 17, model dimensions, top-k 2048) over two chunks, the second at an offset through the
+    caches. Per chunk, one step is both layers as the model runs them - the full layer's attention and top-k, then the
+    shared layer's attention on that top-k - and check_determinism runs it RUNS times eager and RUNS times replayed from
+    one trace, every output (both layers' attention outputs and the top-k) compared on device with the first eager
+    run's."""
+    config, chunk = _config("ml4")
+    layers = _SHARED_WINDOW
+    assert [config.indexer_types[l] for l in layers] == ["full", "shared"]
+    weights = {layer: _layer_weights(config, layer, seed=100 + layer)[1] for layer in layers}
+    mla, rope_tensors, kvpe_cache, index_kv_cache = _build_window(
+        mesh_device, device_params, config, chunk, layers, weights
+    )
+    full, shared = mla
+    failures = []
+    for c in range(_CHUNKS):
+        start = c * chunk
+        inputs = [
+            _to_device(mesh_device, _hidden(chunk, config.hidden_size, seed=300 + 10 * c + i), chunk) for i in (0, 1)
+        ]
+
+        def step():
+            # (a repeat rewrites the same cache rows with the same values: the steps are idempotent)
+            out, indices = full.forward(
+                inputs[0],
+                rope_tensors,
+                kvpe_cache,
+                cache_layer_idx=0,
+                actual_start=start,
+                index_kv_cache=index_kv_cache,
+                return_indexer_indices=True,
+            )
+            shared_out = shared.forward(
+                inputs[1],
+                rope_tensors,
+                kvpe_cache,
+                cache_layer_idx=1,
+                actual_start=start,
+                index_kv_cache=index_kv_cache,
+                indexer_indices=indices,
+            )
+            return out, indices, shared_out
+
+        def attach(controller):
+            for layer in mla:
+                layer.set_trace_controller(controller)
+
+        failure = check_determinism(
+            mesh_device, step, lambda: TracedStep(mesh_device, step, attach=attach, detach=lambda: attach(None))
+        )
+        logger.info(f"ml4 layers {layers} chunk {c} (start {start}): determinism {'FAIL' if failure else 'PASS'}")
+        if failure:
+            failures.append(f"chunk {c}: {failure}")
+        for t in inputs:
+            ttnn.deallocate(t)
+    assert not failures, "Mistral Large 4 full -> shared MLA is not deterministic:\n" + "\n".join(failures)
 
 
 @_ML4_STAGE_4X4

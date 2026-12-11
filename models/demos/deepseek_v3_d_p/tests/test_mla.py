@@ -1761,13 +1761,12 @@ def _ssmax_lerope_bars(case, config, layer_idx):
 
 
 def _run_ssmax_lerope_chunked_prefill(
-    request, mesh_device, device_params, monkeypatch, case, layer_idx, check, use_metadata_tensor=False
+    request, mesh_device, device_params, monkeypatch, case, layer_idx, use_metadata_tensor=False
 ):
-    """_run_chunked_prefill for an SSMax/LeRoPE layer. For `accuracy`, every forward's assembled query is also
-    compared with the host's (_check_ssmax_lerope_query), read where the forward itself produces it."""
+    """_run_chunked_prefill for an SSMax/LeRoPE layer against the CPU reference; every forward's assembled query is
+    also compared with the host's (_check_ssmax_lerope_query), read where the forward itself produces it."""
     _, _, chunk, iters_isl = _DIRECT_Q_CASES[case]
     config, weights = ssmax_lerope_config_weights(case, layer_idx)
-    accuracy = check == "accuracy"
     chunk_inputs = []
     checked = []
 
@@ -1805,51 +1804,48 @@ def _run_ssmax_lerope_chunked_prefill(
         checked.append(index)
         return tt_query
 
-    if accuracy:
-        monkeypatch.setattr(ttMLA, "_q_heads", q_heads_checked)
+    monkeypatch.setattr(ttMLA, "_q_heads", q_heads_checked)
     _run_chunked_prefill(
         request,
         mesh_device,
         iters_isl=iters_isl,
-        reference="cpu" if accuracy else None,
+        reference="cpu",
         chunk_size_global=chunk,
         topology=per_axis_topology(device_params["fabric_config"]),
-        determinism_check=not accuracy,
         use_metadata_tensor=use_metadata_tensor,
         sp_axis=0,
         config_weights=(config, weights),
         has_indexer=False,
         check_chunk=remember_chunk,
         layer_idx=layer_idx,
-        accuracy_bars=_ssmax_lerope_bars(case, config, layer_idx) if accuracy else None,
+        accuracy_bars=_ssmax_lerope_bars(case, config, layer_idx),
     )
-    assert not accuracy or checked == list(range(len(iters_isl))), f"query checked for chunks {checked}"
+    assert checked == list(range(len(iters_isl))), f"query checked for chunks {checked}"
 
 
 @_ML4_STAGE_4X4
 @pytest.mark.parametrize(
-    "case,layer_idx,check,use_metadata_tensor",
+    "case,layer_idx,use_metadata_tensor",
     [
-        ("reduced", 0, "accuracy", False),
-        ("reduced", _NOPE_LAYER, "accuracy", False),
-        ("reduced", 0, "accuracy", True),
-        ("ml4", 0, "accuracy", False),
-        ("ml4", 0, "determinism", False),
+        ("reduced", 0, False),
+        ("reduced", _NOPE_LAYER, False),
+        ("reduced", 0, True),
+        ("ml4", 0, False),
     ],
-    ids=["reduced-accuracy", "reduced-nope-accuracy", "reduced-metadata-accuracy", "ml4-accuracy", "ml4-determinism"],
+    # (the ML4 MLA block's determinism: test_mistral_large_4_indexer's full -> shared window, which runs the indexer)
+    ids=["reduced-accuracy", "reduced-nope-accuracy", "reduced-metadata-accuracy", "ml4-accuracy"],
 )
 @pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
 @pytest.mark.timeout(0)
 def test_mla_ssmax_lerope_chunked_prefill(
-    request, mesh_device, device_params, monkeypatch, case, layer_idx, check, use_metadata_tensor
+    request, mesh_device, device_params, monkeypatch, case, layer_idx, use_metadata_tensor
 ):
     """An SSMax/LeRoPE layer on device against the CPU MLA reference over two chunks, the second at a position
-    offset: every chunk's assembled query as values, the attention output and the KV cache; or, for
-    `determinism`, repeated eager and replayed forwards. `metadata` carries the chunk's SSMax position terms in
+    offset: every chunk's assembled query as values, the attention output and the KV cache. `metadata` carries the chunk's SSMax position terms in
     the trace path's ChunkMetadata buffer instead of a host-built tensor; the NoPE row is a layer with SSMax and
     no rotation, built at the model's qk width (softmax scale, zero rope columns)."""
     _run_ssmax_lerope_chunked_prefill(
-        request, mesh_device, device_params, monkeypatch, case, layer_idx, check, use_metadata_tensor
+        request, mesh_device, device_params, monkeypatch, case, layer_idx, use_metadata_tensor
     )
 
 
@@ -1899,7 +1895,7 @@ def test_mla_ssmax_lerope_fault_fails_the_query_gate(
     with expect_error(
         AssertionError, rf"^{_SSMAX_LEROPE_Q_GATE} chunk {failing_chunk} .*: {failing_part} part"
     ) as failure:
-        _run_ssmax_lerope_chunked_prefill(request, mesh_device, device_params, monkeypatch, "reduced", 0, "accuracy")
+        _run_ssmax_lerope_chunked_prefill(request, mesh_device, device_params, monkeypatch, "reduced", 0)
     logger.info(f"{request.node.callspec.id}: {failure.value}")
 
 
