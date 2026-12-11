@@ -182,10 +182,17 @@ void kernel_main() {
     // DOWN_SPLIT: K-rows of each down block this RISC reads on NoC 0; the writer reads
     // [down_split_k, in0_block_w_d) on NoC 1. Equals in0_block_w_d when the split is off.
     constexpr uint32_t down_split_k = get_compile_time_arg_val(30);
-    constexpr bool split_down = down_split_k < in0_block_w_d;
     // IN1_WRITER_MCAST: 1 => the WRITER runs the gate/up multicast on its own NoC 1
     // and this RISC only reads gate from DRAM, so the read overlaps the multicast.
     constexpr bool writer_mcasts_in1 = get_compile_time_arg_val(31) != 0;
+#ifdef UNGATED
+    // Reader reads down blocks whole; writer multicasts.
+    constexpr bool writer_mcasts_down = writer_mcasts_in1 && down_split_k < in0_block_w_d;
+#else
+    constexpr bool writer_mcasts_down = false;
+#endif
+    constexpr bool split_down = !writer_mcasts_down && down_split_k < in0_block_w_d;
+    constexpr uint32_t reader_down_rows = writer_mcasts_down ? in0_block_w_d : down_split_k;
     constexpr uint32_t min_active_tokens = get_compile_time_arg_val(32);
     constexpr uint32_t max_active_tokens = get_compile_time_arg_val(33);
     // Rows the expert regions may span.
@@ -1020,7 +1027,7 @@ void kernel_main() {
         // lag into the window where receivers are already acking for phase 4, and the writer
         // then consumes acks meant for the down multicast -- after which the reader's
         // phase-4 mcast waits forever for acks that were eaten.
-        if constexpr (writer_mcasts_in1) {
+        if constexpr (writer_mcasts_in1 && !writer_mcasts_down) {
             if (is_in1_sender) {
                 mcast_done_sem.wait_min(mc_seq);
             }
@@ -1059,6 +1066,15 @@ void kernel_main() {
                     down_go_sem.set(down_seq);
                 }
             }
+            // Slot reuse: writer has multicast block s-2.
+            if constexpr (writer_mcasts_down) {
+                if (is_in1_sender) {
+                    ++down_seq;
+                    if (down_seq > 2) {
+                        down_done_sem.wait_min(down_seq - 2);
+                    }
+                }
+            }
 
             // Step 1: receivers ack BOTH senders (in1_down and act) at the
             // top of the K-block iter. The in1_down ack lets the in1_down
@@ -1082,8 +1098,10 @@ void kernel_main() {
             // below on NoC 1.
             uint32_t in1_block_start = 0;
             if (is_in1_sender) {
-                in1_ready_sem.wait(in1_num_receivers);
-                in1_ready_sem.set(0);
+                if constexpr (!writer_mcasts_down) {
+                    in1_ready_sem.wait(in1_num_receivers);
+                    in1_ready_sem.set(0);
+                }
                 uint32_t l1_w = cb_in1_down_obj.get_write_ptr();
                 in1_block_start = l1_w;
                 // DOWN_SPLIT: only the rows this RISC keeps; the writer reads the rest on
@@ -1098,7 +1116,7 @@ void kernel_main() {
                 const uint32_t down_col0 = my_nt_d * per_core_N_d;
                 const uint32_t down_col_end =
                     (down_col0 + per_core_N_d < N_down_tiles_full) ? down_col0 + per_core_N_d : N_down_tiles_full;
-                for (uint32_t k = 0; k < down_split_k; ++k) {
+                for (uint32_t k = 0; k < reader_down_rows; ++k) {
                     const uint32_t row = kb * in0_block_w_d + k;
                     if (row < K_down_tiles) {
                         DRuns::read(
@@ -1122,9 +1140,12 @@ void kernel_main() {
                 if constexpr (split_down) {
                     down_done_sem.wait_min(down_seq);
                 }
+                if constexpr (writer_mcasts_down) {
+                    down_go_sem.set(down_seq);
+                }
                 // GRID_Y == 1: no column receivers — skip mcast/valid-sem; this
                 // core consumes the locally-read down weight directly.
-                if (in1_num_receivers > 0) {
+                if (!writer_mcasts_down && in1_num_receivers > 0) {
                     const uint32_t block_bytes = d_in1_block_num_tiles * down_tile_bytes;
                     // linked=true so the in1_valid-sem multicast is ordered behind
                     // the weight data on the same reserved path (see the activated

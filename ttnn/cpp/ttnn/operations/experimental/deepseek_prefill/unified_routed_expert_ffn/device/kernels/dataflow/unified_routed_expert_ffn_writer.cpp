@@ -137,6 +137,12 @@ void kernel_main() {
     // The multicast and its mcast_done signal live in the UP_SPLIT branch; without it the
     // reader would wait for mcast_done forever.
     static_assert(!writer_mcasts_in1 || writer_split_up != 0, "IN1_WRITER_MCAST requires UP_SPLIT (writer_split_up)");
+#ifdef UNGATED
+    // Reader reads down blocks whole; this RISC multicasts.
+    constexpr bool writer_mcasts_down = writer_mcasts_in1 && writer_split_down;
+#else
+    constexpr bool writer_mcasts_down = false;
+#endif
     // Active-token band, appended after the DOWN_SPLIT block above rather than at 20/21:
     // those slots carry the down-weight args this branch added, so the band moved instead.
     constexpr uint32_t min_active_tokens = get_compile_time_arg_val(28);
@@ -423,9 +429,37 @@ void kernel_main() {
                     for (uint32_t kb = 0; kb < num_blocks_d; ++kb) {
                         ++down_seq;
                         down_go_sem.wait_min(down_seq);
-                        uint32_t l1_w = down_cb_base + (down_blk % kDownNumSlots) * down_slot_bytes +
-                                        down_split_k * per_core_N_d * down_tile_bytes;
+                        const uint32_t down_slot_offset = (down_blk % kDownNumSlots) * down_slot_bytes;
                         ++down_blk;
+                        if constexpr (writer_mcasts_down) {
+                            // Linked data + valid multicast, as for up.
+                            in1_ready_sem.wait(in1_num_receivers);
+                            in1_ready_sem.set(0);
+                            noc_up.async_write_multicast(
+                                CoreLocalMem<uint32_t>(down_cb_base + down_slot_offset),
+                                cb_in1_down_buf,
+                                down_slot_bytes,
+                                in1_num_receivers,
+                                {.offset_bytes = 0},
+                                {.noc_x_start = in1_mc_nx_start,
+                                 .noc_y_start = in1_mc_ny_start,
+                                 .noc_x_end = in1_mc_nx_end,
+                                 .noc_y_end = in1_mc_ny_end,
+                                 .offset_bytes = down_slot_offset},
+                                /*linked=*/true);
+                            noc_up.async_writes_flushed();
+                            in1_valid_sem.set(1);
+                            in1_valid_sem.set_multicast<NocOptions::DEFAULT>(
+                                noc_up,
+                                in1_mc_nx_start,
+                                in1_mc_ny_start,
+                                in1_mc_nx_end,
+                                in1_mc_ny_end,
+                                in1_num_receivers);
+                            down_done_sem.set(down_seq);
+                            continue;
+                        }
+                        uint32_t l1_w = down_cb_base + down_slot_offset + down_split_k * per_core_N_d * down_tile_bytes;
                         // Both OOB directions left UNWRITTEN, matching the reader: the compute
                         // bounds its down K-loop by real_k_tiles and the writer's col guard drops
                         // phantom output columns.
