@@ -5,6 +5,7 @@
 #include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/operations/eltwise/unary/unary.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
+#include "ttnn/operations/eltwise/binary_backward/device/binary_backward_op_utils.hpp"
 #include "ttnn/operations/data_movement/bcast/bcast.hpp"
 #include "ttnn/operations/data_movement/copy/copy.hpp"
 #include "ttnn/operations/eltwise/ternary/ternary.hpp"
@@ -26,28 +27,12 @@ Tensor reduce_to_operand(const Tensor& grad, const Tensor& operand, const std::o
     if (grad_shape == operand_shape) {
         return grad;
     }
-    TT_FATAL(
-        operand_shape.rank() <= grad_shape.rank(),
-        "Operand shape {} is not broadcastable to gradient shape {}",
-        operand_shape,
-        grad_shape);
+    const auto axes = operations::binary_backward::broadcast_reduce_axes(operand_shape, grad_shape);
     const auto mc = memory_config.value_or(operand.memory_config());
-    const size_t rank_diff = grad_shape.rank() - operand_shape.rank();
-    ttsl::SmallVector<int> axes;
-    for (size_t i = 0; i < grad_shape.rank(); ++i) {
-        const uint32_t operand_dim = i < rank_diff ? 1u : operand_shape[i - rank_diff];
-        TT_FATAL(
-            operand_dim == 1u || operand_dim == grad_shape[i],
-            "Operand shape {} is not broadcastable to gradient shape {}",
-            operand_shape,
-            grad_shape);
-        if (operand_dim == 1u && grad_shape[i] != 1u) {
-            axes.push_back(static_cast<int>(i));
-        }
-    }
     Tensor reduced = grad;
     if (!axes.empty()) {
-        reduced = ttnn::sum(grad, std::variant<int, int64_t, ttsl::SmallVector<int>>{axes}, /*keepdim=*/true, mc);
+        ttsl::SmallVector<int> sum_axes(axes.begin(), axes.end());
+        reduced = ttnn::sum(grad, std::variant<int, int64_t, ttsl::SmallVector<int>>{sum_axes}, /*keepdim=*/true, mc);
     }
     if (reduced.logical_shape() != operand_shape) {
         reduced = ttnn::reshape(reduced, operand_shape, mc);
