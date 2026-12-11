@@ -204,6 +204,29 @@ def test_fp32_add_route(device, name):
 
 
 @pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+def test_int32_add_route(device):
+    """Plain int32 add runs native as an op type on SrcS, on two's complement words, and gives torch's sum."""
+    device.disable_and_clear_program_cache()
+    device.enable_program_cache()
+    cfg = dict(dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    gen = torch.Generator().manual_seed(11)
+    # Both signs, and sums that wrap.
+    a = torch.randint(-(2**31), 2**31, _SHAPE, generator=gen, dtype=torch.int64).to(torch.int32)
+    b = torch.randint(-(2**31), 2**31, _SHAPE, generator=gen, dtype=torch.int64).to(torch.int32)
+
+    before = len(_kernels_logged())
+    out = ttnn.experimental.quasar.add(ttnn.from_torch(a, **cfg), ttnn.from_torch(b, **cfg))
+    kernel_dir, source = _compute_kernel_since(before)
+
+    assert "/kernels_qsr/compute/eltwise_binary_sfpu_dfb.cpp" in source, f"the op bound {source}"
+    ran, defines = _route(kernel_dir)
+    assert "BINARY_SFPU_OP_TAG" in defines, "the compute kernel names no op type"
+    assert ran == "SrcS", f"the op ran on the {ran} route"
+    differ = ttnn.to_torch(out) != a + b
+    assert int(differ.sum()) == 0, f"{int(differ.sum())} of {differ.numel()} elements differ from torch's result"
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
 def test_fp32_add_in_place_route(device):
     """In-place float32 add of L1 height shards runs on SrcS: packer 1 writes each tile over the one unpacker 2 took."""
     device.disable_and_clear_program_cache()

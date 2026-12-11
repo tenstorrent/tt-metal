@@ -596,8 +596,9 @@ ProgramArtifacts create_native_artifacts(
         compute_defines["WHERE_DST_SLOTS"] = std::to_string(kNativeWhereDstSlots);
     }
 
-    // --- The SFPU route of plain float32 add. SrcS: no chain, no held operand, no post activation or RELU. Mixed: a
-    // chain on exactly one operand, which is not VALUE. Dest: the rest. ---
+    // --- The SFPU route of plain float32 and int32 add. SrcS: no chain, no held operand, no post activation or RELU.
+    // Mixed: a chain on exactly one operand, which is not VALUE. Dest: the rest. The gate admits int32 only where
+    // the route is SrcS. ---
     // An activation that emits no text (IDENTITY) is no chain.
     const auto emits_text = [](ttsl::Span<const unary::EltwiseUnaryWithParam> activations, DataType dtype) {
         std::map<std::string, std::string> defines;
@@ -608,14 +609,15 @@ ProgramArtifacts create_native_artifacts(
     const bool rhs_chain = emits_text(op.rhs_activations, b_dtype) || op_config.process_rhs.has_value();
     const bool post_chain = !op.post_activations.empty() || op_config.postprocess.has_value();
     const bool sfpu_pipeline_ok = compute_defines.contains("BINARY_SFPU_OP_TAG") && !post_chain && !held_a && !held_b &&
-                                  a_df == b_df &&
-                                  (c_df == tt::DataFormat::Float32 || c_df == tt::DataFormat::Float16_b);
+                                  a_df == b_df && (c_df == a_df || c_df == tt::DataFormat::Float16_b);
     const bool one_chain = lhs_chain != rhs_chain;
     const bool chain_on_value = lhs_chain ? value_a : value_b;
     const SfpuRoute sfpu_route = !sfpu_pipeline_ok                ? SfpuRoute::kDest
                                  : (one_chain && !chain_on_value) ? SfpuRoute::kMixed
                                  : (!lhs_chain && !rhs_chain)     ? SfpuRoute::kSrcS
                                                                   : SfpuRoute::kDest;
+    TT_FATAL(
+        a_df != tt::DataFormat::Int32 || sfpu_route == SfpuRoute::kSrcS, "int32 runs only on the SrcS route of add");
 
     // --- Activation assembly (faithful copy of the descriptor factory). ---
     {

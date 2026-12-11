@@ -15,6 +15,8 @@ CASES = {
         ttnn.where(t["m"], sc, -sc),
         torch.where(t["M"] != 0, s, -s).to(torch.bfloat16),
     ),
+    "where(m, s, z)": lambda t, s, st, sc: (ttnn.where(t["m"], sc, t["z"]), torch.where(t["M"] != 0, s, t["Z"])),
+    "where(m, a, s)": lambda t, s, st, sc: (ttnn.where(t["m"], t["a"], sc), torch.where(t["M"] != 0, t["A"], s)),
     "clamp(x, -|s|, |s|)": lambda t, s, st, sc: (
         ttnn.clamp(t["a"], min=-abs(sc), max=abs(sc)),
         torch.clamp(t["A"], -abs(s), abs(s)),

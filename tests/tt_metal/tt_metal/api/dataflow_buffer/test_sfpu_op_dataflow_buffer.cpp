@@ -29,11 +29,10 @@ enum class SfpuOpRoute {
 };
 
 enum class SfpuOpData {
-    Bfloat16,            // bfloat16 tiles in and out, compared with a tolerance
-    Float32,             // float32 tiles in and out, a 32-bit Dest, compared with a tolerance
-    Int8ToInt32,         // Int8 tiles in, sign-magnitude Int32 in a 32-bit Dest, Int32 tiles out, compared exactly
-    Int32SignMagnitude,  // Int32 tiles in and out that hold sign-magnitude words, compared exactly
-    Int32,               // two's-complement Int32 tiles in and out, unpacked straight into Dest, compared exactly
+    Bfloat16,     // bfloat16 tiles in and out, compared with a tolerance
+    Float32,      // float32 tiles in and out, a 32-bit Dest, compared with a tolerance
+    Int8ToInt32,  // Int8 tiles in, sign-magnitude Int32 in a 32-bit Dest, Int32 tiles out, compared exactly
+    Int32,        // two's-complement Int32 tiles in and out (on Dest: unpacked straight into Dest), compared exactly
 };
 
 struct SfpuOpDfbCase {
@@ -88,7 +87,6 @@ SfpuOpInput make_sfpu_op_input(SfpuOpData data, size_t num_elements, int seed) {
                     tt::test_utils::sign_mag_byte_to_int8(static_cast<uint8_t>(input.words[i / 4] >> (8 * (i % 4)))));
             }
             break;
-        case SfpuOpData::Int32SignMagnitude:
         case SfpuOpData::Int32: {
             // Int32 in [-2^20, 2^20], both signs, one word per element. A float holds these and their sums exactly.
             const auto values =
@@ -96,8 +94,7 @@ SfpuOpInput make_sfpu_op_input(SfpuOpData data, size_t num_elements, int seed) {
             input.words.resize(num_elements);
             for (size_t i = 0; i < num_elements; i++) {
                 input.values[i] = static_cast<float>(values[i]);
-                input.words[i] = data == SfpuOpData::Int32 ? static_cast<uint32_t>(values[i])
-                                                           : tt::test_utils::int32_to_sign_mag_word(values[i]);
+                input.words[i] = static_cast<uint32_t>(values[i]);
             }
             break;
         }
@@ -388,9 +385,8 @@ SFPU_OP_DFB_TEST(SfpuOpSrcsSquare, "sfpu_square_srcs_dfb_quasar.cpp", Srcs, squa
 SFPU_OP_DFB_TEST(SfpuOpSrcsAdd, "sfpu_add_srcs_dfb_quasar.cpp", SrcsTwoInputs, in_plus_in1, 8, 8)
 // The same on float32 tiles.
 SFPU_OP_DFB_TEST_DATA(SfpuOpSrcsAddFloat32, "sfpu_add_srcs_dfb_quasar.cpp", SrcsTwoInputs, Float32, in_plus_in1, 8, 8)
-// The same on Int32 tiles: the SrcS add takes the L1 words as sign-magnitude.
-SFPU_OP_DFB_TEST_DATA(
-    SfpuOpSrcsAddInt32, "sfpu_add_srcs_dfb_quasar.cpp", SrcsTwoInputs, Int32SignMagnitude, in_plus_in1, 8, 8)
+// The same on Int32 tiles: the SrcS add takes the L1 words in two's complement, as a DFB holds them.
+SFPU_OP_DFB_TEST_DATA(SfpuOpSrcsAddInt32, "sfpu_add_srcs_dfb_quasar.cpp", SrcsTwoInputs, Int32, in_plus_in1, 8, 8)
 // Two-input SrcS op: input 0 is the FPU result, read straight from Dest; input 1 is a tile trisc3 unpacks from L1.
 SFPU_OP_DFB_TEST(
     SfpuOpSrcsAddDestAndL1Inputs, "fpu_add_sfpu_add_srcs_quasar.cpp", FpuDestAndL1ToSrcs, two_in_plus_in1, 8, 8)

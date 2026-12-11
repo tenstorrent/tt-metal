@@ -38,7 +38,7 @@ void bind_tilize_with_val_padding(nb::module_& mod) {
                 sub_core_grids (ttnn.CoreRangeSet, optional): Cores to run the operation on. Defaults to `None`, which lets the operation choose its cores.
 
             Returns:
-                ttnn.Tensor: the output tensor, in TILE layout with 32x32 tiles. Its shape is the input's, and its padded shape is `output_tensor_shape`. For an input with no elements, `output_tensor_shape` must have no elements either, and it is the output's shape.
+                ttnn.Tensor: the output tensor, in TILE layout with 32x32 tiles. Its logical shape is the input's. Its padded shape is `output_tensor_shape`, except that zero-sized input dimensions remain zero for empty tensors.
 
             Note:
                 Supported dtypes and layouts:

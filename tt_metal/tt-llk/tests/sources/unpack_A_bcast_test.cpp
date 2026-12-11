@@ -216,8 +216,19 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
-        _llk_math_eltwise_unary_datacopy_init_wrapper_<copy_type, is_fp32_dest_acc_en, BROADCAST_TYPE, false /*is_int_fpu_en*/, PackMode::Default>(
-            tensor_shape, formats.math);
+        _llk_math_eltwise_unary_datacopy_init_wrapper_<
+            copy_type,
+            is_fp32_dest_acc_en,
+            BROADCAST_TYPE,
+            false /*is_int_fpu_en*/,
+            PackMode::Default,
+            false /*acc_to_dest*/,
+            EXACT_COL_BCAST>(tensor_shape, formats.math);
+        if constexpr (EXACT_COL_BCAST)
+        {
+            // MOVB2D keeps -0.0 only with the Src zero flag in its preserve state.
+            math::_configure_copy_zero_flag_state_(formats.math);
+        }
         PROFILER_SYNC();
     }
     {

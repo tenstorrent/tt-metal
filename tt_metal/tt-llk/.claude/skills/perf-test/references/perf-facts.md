@@ -52,6 +52,18 @@ comparison.
   zones (`counters.h`: the profiler zone plus, in counter builds, the counter
   window);
   `KERNEL` is the zone `trisc.cpp` wraps around every profiler build.
+- `UNINIT` (e.g. `fast_tilize_bh_test.cpp`, `fast_untilize_test.cpp`) is a
+  bare `ZONE_SCOPED` zone with no entry rendezvous: it is listed in
+  `NON_RENDEZVOUS_MARKERS` (`helpers/perf/schema.py`), or the cross-thread
+  overlap check fails. `L1_TO_L1` pairs unpack's zone start with pack's zone
+  end, so a zone that only one thread fills is still opened, empty, on every
+  thread. Its `L1_TO_L1` value then spans thread skew; when the module sweeps
+  the isolates, read the filling thread's (`PACK_ISOLATE` for a pack uninit).
+- A zone added after `TILE_LOOP` can still move `TILE_LOOP`: its inlined code
+  sits ahead of the out-of-line loop bodies and shifts them. This can slow
+  `TILE_LOOP` down significantly even when its instructions are unchanged.
+  Diff the `TILE_LOOP` disassembly and measure on the device before adding a
+  zone to a pinned kernel.
 - The raw `<module>.csv` holds per-marker means. The `<module>.post.csv`
   divides the `mean(...)` and `std(...)` columns of `TILE_LOOP` rows by
   `loop_factor * tile_cnt`: cycles per staged tile. `INIT` and `KERNEL` rows

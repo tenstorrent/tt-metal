@@ -2,6 +2,8 @@
 
 April 23, 2025
 
+> Snapshot as of April 23, 2025. `aggregate_as_tensor`, `DistributedTensorConfig` and the `DeviceStorage{buffer, config, spec_map}` constructor have since been removed; see `ttnn/api/ttnn/tensor/storage.hpp` for the current `DeviceStorage(MeshTensor[, coords])`.
+
 # Introduction
 
 There is a major change being merged to TT-Metal & TTNN in relation to working with multiple devices. Currently, TTNN manages multi-device tensors and operations by creating a tensor on each of user exposed device and deploying the same OP on each device with a lot of non-trivial multi-threading and synchronization involved.
@@ -70,7 +72,7 @@ If you need to close the device before destroying the object, you should simply 
 You should replace all mentions of `tt::tt_metal::IDevice` or `tt::tt_metal::Device` in your codebase with `tt::tt_metal::distributed::MeshDevice
 
 ### 3. Remove command_queue() calls
-All calls to `device->command_queue()` are fundamentally incompatible with MeshDevice, and an exception will be thrown on any such call. You should replace all usages of `command_queue()` with `mesh_command_queue()` in your codebase. Some specific use-cases may require special attention as listed below.
+All calls to `device->command_queue()` are fundamentally incompatible with MeshDevice, and an exception will be thrown on any such call. You should replace all usages of `command_queue()` with `mesh_command_queue(cq_id)` in your codebase. Some specific use-cases may require special attention as listed below.
 
 ### 4. Event synchronization
 
@@ -103,7 +105,6 @@ auto  input_tensor = allocate_tensor_on_device(tensor_spec, device.get());
 
 // New tensor_impl::allocate_device_buffer
 auto input_buffer = tt::tt_metal::tensor_impl::allocate_device_buffer(device, tensor_spec);
-auto storage = tt::tt_metal::DeviceStorage{input_buffer,  DistributedTensorConfig{},  {{tt::tt_metal::distributed::MeshCoordinate{0,  0},  tensor_spec}}};
 
 // Old EnqueueProgram
 tt::tt_metal::EnqueueProgram(device->command_queue(), program, true);

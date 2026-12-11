@@ -110,7 +110,12 @@ MeshTensor distributed::MeshCommandQueue::enqueue_write_tensor(
             old_spec.tensor_layout().get_alignment()));
     auto result =
         allocate_mesh_tensor_on_device_with_topology(mesh_device, tensor_spec, get_tensor_topology(host_tensor));
-    enqueue_write_tensor(host_tensor, result);
+    // The memory config can add padding, such as a ROW_MAJOR shard width beyond the tensor width.
+    if (host_tensor.padded_shape() != tensor_spec.padded_shape()) {
+        enqueue_write_tensor(tensor_impl::to_padding_of(host_tensor, tensor_spec), result);
+    } else {
+        enqueue_write_tensor(host_tensor, result);
+    }
     return result;
 }
 
@@ -163,11 +168,7 @@ void distributed::MeshCommandQueue::enqueue_write_tensor(const HostTensor& host_
         is_uniform_write(host_tensor, device_tensor.device()),
         "Incompatible shape between source host tensor and target MeshDevice. For non-uniform transfers, use the "
         "non-uniform data movement APIs.");
-    TT_FATAL(host_tensor.logical_shape() == device_tensor.logical_shape(), "Host tensor has different shape");
-    TT_FATAL(host_tensor.dtype() == device_tensor.dtype(), "Host tensor has different dtype");
-    TT_FATAL(
-        host_tensor.tensor_spec().page_config() == device_tensor.tensor_spec().page_config(),
-        "Host tensor has different page config");
+    tensor_impl::validate_host_tensor_matches(host_tensor, device_tensor);
 
     auto mesh_buffer = device_tensor.impl().raw_mesh_buffer();
     const auto& distributed_host_buffer = host_tensor.buffer();

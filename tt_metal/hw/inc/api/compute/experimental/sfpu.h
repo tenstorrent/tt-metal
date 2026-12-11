@@ -221,7 +221,7 @@ private:
 // clang-format off
 /**
  * OP on the SrcS pipeline, on the SFPU TRISC (TRISC3), every input from L1. Call init() first. Per tile: unpack() and
- * pack() take the L1 tiles, then tile() runs the op on them. Int32 tiles are sign-magnitude in SrcS.
+ * pack() take the L1 tiles, then tile() runs the op on them. Int32 tiles are two's complement, as in the DFB.
  *
  * | Template Parameter | Description                                                         | Type   | Valid Range                                     | Required |
  * |--------------------|---------------------------------------------------------------------|--------|-------------------------------------------------|----------|
@@ -258,10 +258,9 @@ private:
     static_assert(sizeof...(IN_DFB_IDS) >= 1, "Unpack<> names the DFB of every L1 input");
     static constexpr DataFormat l1_in_format = detail::sfpu_l1_first_format<IN_DFB_IDS...>;
     static constexpr sfpi::DataLayout layout = sfpu::srcs_layout<l1_in_format>();
+    static_assert(sfpu::op_takes_layout<OP, layout>, "this op does not take tiles of this format");
     static_assert(
-        sfpu::op_takes_layout<OP, sfpu::srcs_math_layout<layout>>, "this op does not take tiles of this format");
-    static_assert(
-        sizeof...(IN_DFB_IDS) == sfpu::math_arity<sfpu::math_for_t<OP, sfpu::srcs_math_layout<layout>>>,
+        sizeof...(IN_DFB_IDS) == sfpu::math_arity<sfpu::math_for_t<OP, layout>>,
         "Unpack<> names one DFB per input of the op");
     static_assert(detail::sfpu_l1_same_format<IN_DFB_IDS...>, "the DFBs of Unpack<> must have the same L1 format");
     static_assert(

@@ -6,7 +6,10 @@
 
 #include <algorithm>
 
+#include <tt-metalium/data_formats/data_format.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/memory/tensor/tensor_types.hpp>
+#include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 
@@ -22,6 +25,11 @@ const std::optional<tt::tt_metal::ShardSpec>& get_shard_spec(const tt::tt_metal:
 }
 
 }  // namespace
+
+uint32_t row_major_row_bytes(const tt::tt_metal::TensorSpec& tensor_spec) {
+    return tensor_spec.padded_shape()[-1] *
+           tt::datum_size(tt::tt_metal::datatype_to_dataformat_converter(tensor_spec.data_type()));
+}
 
 bool is_uneven(const tt::tt_metal::TensorSpec& t) {
     if (!t.memory_config().is_sharded()) {
@@ -49,7 +57,7 @@ bool is_uneven(const tt::tt_metal::TensorSpec& t) {
 
 bool is_native_indexed_fill_sharding(
     const tt::tt_metal::TensorSpec& input_a_spec,
-    const tt::tt_metal::TensorSpec& /*input_b_spec*/,
+    const tt::tt_metal::TensorSpec& input_b_spec,
     const tt::tt_metal::TensorSpec& batch_id_spec,
     const tt::tt_metal::MemoryConfig& output_memory_config) {
     using tt::tt_metal::BufferType;
@@ -115,6 +123,22 @@ bool is_native_indexed_fill_sharding(
         return false;
     }
     if (in_shard.shape[1] != padded[-1]) {
+        return false;
+    }
+
+    // Native path assumes row stride == row bytes (32B DFB slots, one bulk read per batch).
+    if (input_a_spec.layout() == tt::tt_metal::Layout::ROW_MAJOR &&
+        row_major_row_bytes(input_a_spec) % ROW_MAJOR_DFB_SLOT_ALIGNMENT != 0) {
+        return false;
+    }
+
+    // The native reader copies each input_b row from DRAM straight into its packed slot in the output shard, one
+    // row every page_size bytes. A DRAM NoC read needs the L1 destination aligned like the DRAM source, so on
+    // Blackhole (64B DRAM alignment) rows that are only a multiple of 32 bytes (e.g. 96B) land misaligned and the
+    // data is corrupted. Fall back to the generic path in that case.
+    if (input_a_spec.layout() == tt::tt_metal::Layout::ROW_MAJOR &&
+        input_b_spec.memory_config().buffer_type() == BufferType::DRAM &&
+        row_major_row_bytes(input_a_spec) % tt::tt_metal::hal::get_dram_alignment() != 0) {
         return false;
     }
 
@@ -290,10 +314,11 @@ tt::tt_metal::ShardSpec generate_output_shard_spec(
     const Tensor& input_tensor,
     const ttnn::Shape& padded_out_shape,
     tt::tt_metal::TensorMemoryLayout memory_layout,
+    tt::tt_metal::BufferType buffer_type,
     bool is_tile) {
     // IndexedFill: forced ROW_MAJOR — no input-orientation inheritance path (unlike Transpose/Repeat/Fold).
     return common::synthesize_output_shard_spec(
-        input_tensor.device()->compute_with_storage_grid_size(),
+        common::shard_synthesis_grid(input_tensor.device(), buffer_type),
         padded_out_shape,
         memory_layout,
         {.is_tile = is_tile,
@@ -316,8 +341,11 @@ tt::tt_metal::MemoryConfig resolve_output_memory_config(
         return output_mem_config;
     }
 
+    // Reuse input_a's grid only when its buffer type matches the output's; a buffer-type change
+    // (e.g. L1 → DRAM) synthesizes fresh so shards land on the output's grid.
     tt::tt_metal::ShardSpec derived_spec =
-        (input_tensor_a.is_sharded() && input_tensor_a.memory_config().shard_spec().has_value())
+        (input_tensor_a.is_sharded() && input_tensor_a.memory_config().shard_spec().has_value() &&
+         input_tensor_a.memory_config().buffer_type() == output_mem_config.buffer_type())
             ? adjust_to_shape(
                   *input_tensor_a.memory_config().shard_spec(),
                   input_tensor_a.padded_shape(),
@@ -327,6 +355,7 @@ tt::tt_metal::MemoryConfig resolve_output_memory_config(
                   input_tensor_a,
                   padded_out_shape,
                   output_mem_config.memory_layout(),
+                  output_mem_config.buffer_type(),
                   input_tensor_a.layout() == tt::tt_metal::Layout::TILE);
 
     return tt::tt_metal::MemoryConfig(output_mem_config.memory_layout(), output_mem_config.buffer_type(), derived_spec);

@@ -79,7 +79,9 @@ void kernel_main() {
     static_assert(tiles_per_packet >= 1 && tiles_per_packet <= NOC_SCATTER_WRITE_MAX_CHUNKS);
 
     constexpr uint32_t num_mt_blocks = (Mt + mt_block - 1) / mt_block;
-    constexpr uint32_t tiles_per_source_head = ring_size * Mt * Nt;
+    // Output tile (h_local, token tile row R, column c) = h_local * head_stride + R * row_stride + c (as the writer).
+    constexpr uint32_t head_stride = get_compile_time_arg_val(args::tx_writer_ct::HEAD_STRIDE);
+    constexpr uint32_t row_stride = get_compile_time_arg_val(args::tx_writer_ct::ROW_STRIDE);
     constexpr uint32_t packet_bytes = tiles_per_packet * tile_bytes;
     constexpr uint32_t batch_pages = tx_batch * tiles_per_packet;
     // Header pool: one inc header per destination and one unicast header; the rest (up to tx_batch) form the scatter
@@ -173,8 +175,7 @@ void kernel_main() {
     auto fill_next = [&]() {
         const uint32_t block_tiles = f_mb + 1 == num_mt_blocks ? last_block_tiles : mt_block * Nt;
         const uint32_t h_local = head_word(f_s) & args::head_word::H_LOCAL_MASK;
-        const uint32_t tile0 =
-            h_local * tiles_per_source_head + (my_pos * Mt + f_mb * mt_block) * Nt + f_pp * tiles_per_packet;
+        const uint32_t row0 = h_local * head_stride + (my_pos * Mt + f_mb * mt_block) * row_stride;
         const uint32_t chunks = (block_tiles - f_pp * tiles_per_packet) < tiles_per_packet
                                     ? (block_tiles - f_pp * tiles_per_packet)
                                     : tiles_per_packet;
@@ -182,7 +183,9 @@ void kernel_main() {
         for (uint32_t c = 0; c < tiles_per_packet; ++c) {
             uint64_t v = 0;
             if (c < chunks) {
-                v = tt::tt_fabric::linear::addrgen_detail::get_noc_address(out, tile0 + c, 0);
+                const uint32_t t = f_pp * tiles_per_packet + c;  // tile of the block, row-major (rows of Nt)
+                const uint32_t tile = row0 + (t / Nt) * row_stride + t % Nt;
+                v = tt::tt_fabric::linear::addrgen_detail::get_noc_address(out, tile, 0);
                 if (chunks > 1) {
                     const auto comps = get_noc_address_components(v);
                     v = safe_get_noc_addr(comps.first.x, comps.first.y, comps.second, edm_to_local_chip_noc);
