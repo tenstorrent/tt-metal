@@ -436,7 +436,9 @@ void kernel_main() {
 #endif
 
 #if defined FP32_DEST_ACC_EN or defined PACKER_L1_ACC
-                        PACK((pack_reconfig_data_format(mm_out_dfb_id)));
+                        if constexpr (!untilize_out) {
+                            PACK((pack_reconfig_data_format(mm_out_dfb_id)));
+                        }
 #endif
 
 #ifdef PACKER_L1_ACC
