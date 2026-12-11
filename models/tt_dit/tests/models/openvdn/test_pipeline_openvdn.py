@@ -6,7 +6,7 @@
 checked for ball-park correctness.
 
 Gates: frame and audio sanity (shape, range, motion, silence) and prompt alignment: the mean CLIP score (ViT-B/32,
-x100) over 8 evenly spaced frames must reach CLIP_FLOOR. No GPU score for OpenVDN exists yet (stage 3 not run); the
+x100) over 8 evenly spaced frames must reach CLIP_FLOOR. No GPU score for OpenVDN exists yet; the
 floor sits below the MiniMax-H3 base gate on the same prompt and encoder (33, `test_pipeline_minimax_h3.py`), which
 the VDN student is distilled from, and equals Wan's text-to-video floor (30, typical 37).
 
