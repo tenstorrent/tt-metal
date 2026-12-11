@@ -1133,6 +1133,8 @@ def test_unary_with_param_stores_python_scalars(value, expected_params):
     # Float-only ops (matmul, conv) take the activation with its parameters converted to float.
     config = ttnn.Conv2dConfig(activation=ttnn.UnaryWithParam(op, value))
     assert config.activation.params == torch.tensor(expected_params, dtype=torch.float64).float().tolist()
+    config.activation = ttnn.UnaryWithParam(op, value, value)
+    assert config.activation.params == 2 * torch.tensor(expected_params, dtype=torch.float64).float().tolist()
 
 
 @pytest.mark.parametrize(

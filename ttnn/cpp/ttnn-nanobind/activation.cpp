@@ -29,8 +29,17 @@ void py_module_types(nb::module_& mod) {
 
     // Python's UnaryWithParam is the int-capable EltwiseUnaryWithParam; float-only ops (matmul, conv) take the float
     // class, which it converts to. The tracer and sweeps match on the type name "UnaryWithParam".
-    nb::class_<UnaryWithParam>(mod, "FloatUnaryWithParam");
-    nb::class_<EltwiseUnaryWithParam>(mod, "UnaryWithParam");
+    nb::class_<UnaryWithParam>(
+        mod,
+        "FloatUnaryWithParam",
+        "An activation with float parameters, taken by float-only ops such as matmul and conv2d. Build it as "
+        "ttnn.UnaryWithParam; integer parameters are converted to float.");
+    nb::class_<EltwiseUnaryWithParam>(
+        mod,
+        "UnaryWithParam",
+        "A unary op type with its parameters. A Python int in int32 range is stored as int32, one in "
+        "[2^31, 2^32 - 1] as uint32, and any other value as float, so integer parameters reach INT32 and UINT32 "
+        "kernels exactly.");
     mod.attr("EltwiseUnaryWithParam") = mod.attr("UnaryWithParam");
 }
 

@@ -299,7 +299,7 @@ def test_bitwise_shift_scalar_uint32_full_range(device, ttnn_function, shift):
     assert torch.equal(tt_out, z_torch)
 
 
-# UnaryWithParam stores its scalar as a float, so the scalars are integers float32 holds exactly.
+# The (op, int) tuples reach the device and the golden as int-backed parameters.
 # 2^32 - 256 is 256 * (2^24 - 1), so its reference stays within int64.
 @pytest.mark.parametrize(
     "ops_chain, reference",
@@ -318,7 +318,6 @@ def test_bitwise_shift_scalar_uint32_full_range(device, ttnn_function, shift):
 )
 def test_unary_chain_scalar_ops_golden_uint32(device, ops_chain, reference):
     # The golden must wrap mod 2^32 like the device, not promote to float32.
-    ops_chain = [ttnn.UnaryWithParam(op[0], float(op[1])) if isinstance(op, tuple) else op for op in ops_chain]
     x_int64 = torch.linspace(0, 4294967295, 32 * 64, dtype=torch.float64).to(torch.int64)
     x_int64[:4] = torch.tensor([2**31 - 1, 2**31, 4294967294, 4294967295])
     x_int64 = x_int64.reshape(32, 64)

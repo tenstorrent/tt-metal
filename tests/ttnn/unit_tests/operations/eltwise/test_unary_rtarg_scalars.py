@@ -112,13 +112,19 @@ def test_runtime_scalars_reuse_program(device, case, dtype):
     _check_runtime_scalars(device, dtype, CASES[case])
 
 
+@pytest.mark.parametrize(
+    "as_int",
+    [(Op.MUL_UNARY_SFPU, 3), ttnn.UnaryWithParam(Op.XIELU, 2, 1)],
+    ids=["mul", "xielu"],
+)
 @pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32])
-def test_int_scalar_on_float_matches_float_scalar(device, dtype):
-    """(op, 3) is stored as int32; on float data it must give what (op, 3.0) gives."""
+def test_int_scalar_on_float_matches_float_scalar(device, dtype, as_int):
+    """An int-backed op on float data must give what the same op with float parameters gives."""
+    as_float = P(ttnn.UnaryWithParam(as_int).op_type, *ttnn.UnaryWithParam(as_int).params)
     torch_input = _input(dtype)
-    as_int = _run(device, torch_input, dtype, [(Op.MUL_UNARY_SFPU, 3)])
-    as_float = _run(device, torch_input, dtype, [P(Op.MUL_UNARY_SFPU, 3.0)])
-    assert torch.equal(as_int, as_float), "an int scalar on float data differs from the same float scalar"
+    int_out = _run(device, torch_input, dtype, [as_int])
+    float_out = _run(device, torch_input, dtype, [as_float])
+    assert torch.equal(int_out, float_out), f"int-backed {as_int} on float data differs from float-backed parameters"
 
 
 def test_sharded_relu_max_packer_threshold_stays_in_cache_key(device):

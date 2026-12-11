@@ -694,13 +694,14 @@ std::pair<std::string, std::string> get_op_init_and_func_parameterized(
         }
         case UnaryOpType::XIELU: {
             TT_ASSERT(params.size() == 2, "Expected xielu to take 2 parameters (alpha_p, alpha_n)");
+            float param1 = static_cast<float>(params[1]);
             return {
                 "xielu_tile_init();",
                 fmt::format(
                     "xielu_tile({}, {}, {});",
                     idst,
                     scalar(std::bit_cast<uint32_t>(param0)),
-                    scalar(std::bit_cast<uint32_t>(params[1])))};
+                    scalar(std::bit_cast<uint32_t>(param1)))};
         }
         case UnaryOpType::PRELU_SFPU: {
             return {
