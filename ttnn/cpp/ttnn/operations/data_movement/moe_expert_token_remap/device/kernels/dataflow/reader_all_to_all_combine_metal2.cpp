@@ -32,21 +32,23 @@ template <uint32_t DeviceIdx, uint32_t NumMappingPages, uint32_t MappingPageSize
 void get_device_expert_indices(
     const Noc& noc,
     const AddrGen& mapping_addrgen,
-    const uint32_t mapping_l1_buffer_addr,
+    const Scratchpad<uint16_t>& mapping_sp,
     const uint32_t mapping_page_size,
     volatile tt_l1_ptr uint16_t* output_ptr) {
-    auto mapping_ptr = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(mapping_l1_buffer_addr);
-    CoreLocalMem<uint32_t> mapping_dst(mapping_l1_buffer_addr);
+    auto mapping_ptr = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(
+        local_mem::detail::AddressAccess::address(mapping_sp.local_mem()));
 
     for (uint32_t expert_idx = 0; expert_idx < NumMappingPages; ++expert_idx) {
         noc.async_read(
             mapping_addrgen,
-            mapping_dst,
+            mapping_sp,
             MappingPageSizeBytes,
             {.page_id = expert_idx, .offset_bytes = 0},
             {.offset_bytes = 0});
         noc.async_read_barrier();
 
+        // On Quasar DM this core's cache can still hold the previous page; the lock invalidates it.
+        const auto mapping_lock = mapping_sp.scoped_lock(DeviceIdx, 1);
         if (mapping_ptr[DeviceIdx] == 1u) {
             *(output_ptr++) = expert_idx;
         }
@@ -85,12 +87,8 @@ void kernel_main() {
     local_experts_dfb.reserve_back(1);
     auto local_experts_ptr = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(local_experts_dfb.get_write_ptr());
 
-    // temp buffer just used here
-    uint32_t mapping_buffer_addr =
-        static_cast<uint32_t>(local_mem::detail::AddressAccess::address(mapping_sp.local_mem()));
-
     detail::get_device_expert_indices<linearized_mesh_coord, num_mapping_pages, mapping_page_size_bytes>(
-        noc, mapping_addrgen, mapping_buffer_addr, mapping_page_size_bytes, local_experts_ptr);
+        noc, mapping_addrgen, mapping_sp, mapping_page_size_bytes, local_experts_ptr);
     local_experts_dfb.push_back(1);
     for (uint32_t token = token_start_idx; token < token_end_idx; ++token) {
         metadata_dfb.reserve_back(1);
