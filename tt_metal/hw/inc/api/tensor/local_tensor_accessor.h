@@ -13,7 +13,7 @@
 #include "api/debug/assert.h"
 #include "api/tensor/tensor_accessor_args.h"
 #include "api/tensor/tensor_binding_token.h"
-#include "internal/tensor/lta_layout.h"
+#include "internal/tensor/lta_layout_args.h"
 #include "llk_assert.h"
 
 // Forward declared from dataflow_api.h / compute/common.h
@@ -257,37 +257,12 @@ private:
             return;
         }
         if constexpr (Args::is_sharded) {
-            page_layout_ = make_lta_layout<Args>(page_check_word);
+            page_layout_ = tensor_accessor::make_sharded_lta_layout(
+                tensor_accessor::shard_geometry<Args>(), /*bank_index=*/page_check_word);
         } else {
-            page_layout_ = tensor_accessor::LtaLayout{.is_interleaved = true, .num_valid_pages = page_check_word};
+            page_layout_ = tensor_accessor::make_interleaved_lta_layout(/*num_valid_pages=*/page_check_word);
         }
         checks_pages_ = true;
-    }
-
-    // Returns the page layout of the sharded tensor described by `Args` in the L1 region of the node with bank
-    // `bank_index`.
-    template <typename Args>
-    static tensor_accessor::LtaLayout make_lta_layout(uint32_t bank_index) noexcept {
-        const Args args{};
-        tensor_accessor::LtaLayout layout{
-            .rank = args.get_rank(),
-            .num_banks = args.get_num_banks(),
-            .bank_index = bank_index,
-            .is_shard_contiguous = args.resolve_shard_contiguous(),
-        };
-        for (uint32_t i = 0; i < layout.rank; ++i) {
-            if constexpr (Args::tensor_shape_is_crta) {
-                layout.tensor_shape_in_pages[i] = get_common_arg_val<uint32_t>(args.tensor_shape_crta_offset() + i);
-            } else {
-                layout.tensor_shape_in_pages[i] = kernel_compile_time_args[Args::TensorShapeCTAOffset + i];
-            }
-            if constexpr (Args::shard_shape_is_crta) {
-                layout.shard_shape_in_pages[i] = get_common_arg_val<uint32_t>(args.shard_shape_crta_offset() + i);
-            } else {
-                layout.shard_shape_in_pages[i] = kernel_compile_time_args[Args::ShardShapeCTAOffset + i];
-            }
-        }
-        return layout;
     }
 
     // Returns true if the page check is off, or the byte at `byte_offset` in the region is in a page that holds
