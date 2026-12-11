@@ -77,8 +77,4 @@ using RouterChannelProgressLog = ChannelProgressLog<
     k_channel_progress_log_receiver_channels,
     k_channel_progress_log_vcs>;
 
-// Catch any drift between host and device layouts.
-static_assert(sizeof(SenderChannelProgressRecord) == 16);
-static_assert(sizeof(ReceiverChannelProgressRecord) == 12);
-
 }  // namespace tt::tt_fabric

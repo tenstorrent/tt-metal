@@ -225,7 +225,7 @@ struct FabricEriscDatamoverConfig {
     size_t datapath_usage_l1_address = 0;
     size_t datapath_usage_buffer_size = 0;
 
-    // The channel progress log block, placed in the leftover above the channel buffers. 0 when the log is off.
+    // The channel progress log block base addr. 0 when the log is off.
     size_t channel_progress_log_l1_address = 0;
 
     /** Returns a consolidated view of all diagnostic buffer locations in this config's L1 layout. */
