@@ -342,7 +342,7 @@ def _check_pack_untilize_rows(formats, dest_acc, input_dimensions, block_ct_dim)
         and block_ct_dim * 32 < input_dimensions[1]
     ):
         pytest.skip(
-            "An Fp8_e4m3 block row of one tile pads the next 32 bytes, https://github.com/tenstorrent/tt-metal/issues/59140"
+            "An Fp8_e4m3 block row of one tile pads the next 32 bytes and is refused, https://github.com/tenstorrent/tt-metal/issues/59140"
         )
     test_pack_untilize(
         formats,
