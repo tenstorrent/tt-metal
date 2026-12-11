@@ -28,7 +28,8 @@
  * @param operandA: The input operand dataflow buffer for source A
  * @param operandB: The input operand dataflow buffer for source B
  * @param transpose: Unused param; only for API compatibility.
- * @note BroadcastType::NONE builds the unpack MOP from operandA's tile shape, so both operands must share it.
+ * @note BroadcastType::NONE supports 32x32 and 16x32 tiles, and builds the unpack MOP from operandA's tile shape,
+ *       so both operands must share it.
  * @note The broadcast types support full 32x32 tiles only.
  */
 template <BroadcastType BType = BroadcastType::NONE>
@@ -47,6 +48,12 @@ inline void llk_unpack_AB_init(
     constexpr std::uint8_t bfd_b = ckernel::trisc::BFD_ID_UNP1;
 
     if constexpr (BType == BroadcastType::NONE) {
+        // Other tile shapes wait for Metal integration coverage (tt-metal #47597).
+        constexpr ckernel::TensorShape tensor_shape_16x32 =
+            ckernel::tensor_shape_from_tile_dims(ckernel::MAX_FACE_R_DIM, ckernel::MAX_TILE_C_DIM);
+        LLK_ASSERT(
+            tensor_shape_a == ckernel::DEFAULT_TENSOR_SHAPE || tensor_shape_a == tensor_shape_16x32,
+            "this path supports 32x32 and 16x32 tiles only");
         LLK_ASSERT(tensor_shape_a == tensor_shape_b, "operandA and operandB must have the same tile shape");
         _llk_unpack_binary_operands_init_(bfd_a, bfd_b, tensor_shape_a, 1);
     } else {
