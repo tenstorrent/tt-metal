@@ -264,7 +264,7 @@ FULL_MATMUL_SHAPES = [((TILE_DIM, TILE_DIM), (TILE_DIM, TILE_DIM))]
 
 
 def heavyweight_golden_applies(formats):
-    """No MX output or 2x formats, A and B formats equal.
+    """No MX output, A and B formats equal.
 
     An MX output stays on the old golden because the comparison below
     requantizes the golden onto the MX lattice, which the heavyweight pack
@@ -273,7 +273,6 @@ def heavyweight_golden_applies(formats):
     return (
         formats.input_format == formats.input_format_B
         and not formats.output_format.is_mx_format()
-        and formats.register_format_hint is None
     )
 
 
@@ -294,7 +293,10 @@ def heavyweight_matmul_golden(
     result is in L1 tile order, so it compares against the device with no
     re-tilize. `unpack_A_dst` is the harness's, used for a 16-bit Dest.
     """
-    golden = get_golden(MatmulSpec(math_fidelity, transpose), QUASAR)
+    hint = formats.register_format_hint
+    golden = get_golden(
+        MatmulSpec(math_fidelity, transpose, register_format_hint=hint), QUASAR
+    )
     # One format list for both calls, so the pack and the decode cannot
     # disagree about an operand.
     operand_formats = [formats.input_format, formats.input_format_B]
@@ -306,8 +308,13 @@ def heavyweight_matmul_golden(
         layout=layout,
         dest_acc=dest_acc == DestAccumulation.Yes,
         # A Float32 input does not name its own register family, so a 16-bit
-        # Dest needs the format the harness configured.
-        dest_format=None if dest_acc == DestAccumulation.Yes else unpack_A_dst,
+        # Dest needs the format the harness configured. With a 2x hint that is
+        # the register format itself, and the golden derives Dest from the hint.
+        dest_format=(
+            None
+            if dest_acc == DestAccumulation.Yes or hint is not None
+            else unpack_A_dst
+        ),
     )
     return images, result
 

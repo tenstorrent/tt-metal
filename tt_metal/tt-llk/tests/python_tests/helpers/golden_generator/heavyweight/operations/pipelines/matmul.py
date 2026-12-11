@@ -29,6 +29,18 @@ TILE_DIM = DEFAULT_TILE_R_DIM
 #: A[16,16]``, so a 32-wide K takes two passes.
 K_FACE_DIM = MAX_FACE_R_DIM
 
+#: The src family each 2x register format holds its expanded datums in. Dest
+#: follows it, so ``MxFp4_2x_A`` runs a Float16 Dest where plain MxFp4 runs
+#: Float16_b.
+REGISTER_FORMAT_FAMILY = {
+    DataFormat.MxFp4_2x_A: DataFormat.Float16,
+    DataFormat.MxFp4_2x_B: DataFormat.Float16_b,
+}
+
+#: Datums of the inner dimension one 2x MVMUL consumes. SrcA expands two
+#: datums per element, so one pass covers a whole 32-wide K.
+K_FACE_DIM_2X = TILE_DIM
+
 #: ``(rows, cols)`` of one tile.
 TileDims = Tuple[int, int]
 
@@ -78,14 +90,14 @@ def face_order_permutation(dims: TileDims) -> Tuple[torch.Tensor, torch.Tensor]:
     return to_logical, to_face_order
 
 
-def k_faces(dims_A: TileDims) -> int:
+def k_faces(dims_A: TileDims, k_face_dim: int = K_FACE_DIM) -> int:
     """MVMULs that cover the inner dimension, hence Dest writes per phase."""
-    return dims_A[1] // K_FACE_DIM
+    return dims_A[1] // k_face_dim
 
 
 @lru_cache(maxsize=None)
 def k_face_indices(
-    dims_A: TileDims, dims_B: TileDims, k_face: int
+    dims_A: TileDims, dims_B: TileDims, k_face: int, k_face_dim: int = K_FACE_DIM
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Flat indices of the slice each operand contributes to one MVMUL.
 
@@ -93,7 +105,7 @@ def k_face_indices(
     Slicing per K face touches half the datums that permuting the whole tile
     would.
     """
-    lo, hi = k_face * K_FACE_DIM, (k_face + 1) * K_FACE_DIM
+    lo, hi = k_face * k_face_dim, (k_face + 1) * k_face_dim
     a_logical = face_order_permutation(dims_A)[0].reshape(dims_A)
     b_logical = face_order_permutation(dims_B)[0].reshape(dims_B)
     return a_logical[:, lo:hi], b_logical[lo:hi, :]
@@ -146,6 +158,10 @@ class MatmulGolden(Golden):
     ``D[8,16] += B[8,16] * A[16,16]``, so a 32-wide K takes two. Hence one
     ``src_to_dest`` per (phase, K face). See `README.md`, "Accumulation: exact
     within one MVMUL, rounded at every Dest write".
+
+    `register_format_hint` is ``MxFp4_2x_A`` or ``MxFp4_2x_B``. Both MxFp4
+    inputs then land in that family instead of Float16_b, Dest follows it, and
+    one MVMUL covers the whole 32-wide K. See `README.md`, "MxFp4_2x".
     """
 
     op_name = "matmul"
@@ -161,11 +177,76 @@ class MatmulGolden(Golden):
         transpose_srcA: Transpose = Transpose.No,
         arch: Optional["Arch"] = None,
         blocks=None,
+        register_format_hint: Optional[DataFormat] = None,
     ):
         """`transpose_srcA` transposes every tile unpacked into SrcA, so B."""
         super().__init__(arch, blocks)
+        if register_format_hint is not None:
+            if register_format_hint not in REGISTER_FORMAT_FAMILY:
+                raise ValueError(
+                    f"matmul models the MxFp4_2x_A and MxFp4_2x_B register "
+                    f"formats, not {register_format_hint}"
+                )
+            if math_fidelity != MathFidelity.LoFi:
+                raise ValueError(
+                    f"{register_format_hint} runs at LoFi only, got {math_fidelity}"
+                )
+            if transpose_srcA == Transpose.Yes:
+                raise ValueError(
+                    f"{register_format_hint} cannot transpose SrcA, the kernel "
+                    f"has no 2x transpose"
+                )
         self.math_fidelity = math_fidelity
         self.transpose_srcA = transpose_srcA
+        self.register_format_hint = register_format_hint
+        self.k_face_dim = K_FACE_DIM if register_format_hint is None else K_FACE_DIM_2X
+
+    def _register_family(self) -> Optional[DataFormat]:
+        """The src family the hint lands both inputs in, if there is a hint."""
+        if self.register_format_hint is None:
+            return None
+        return REGISTER_FORMAT_FAMILY[self.register_format_hint]
+
+    def _default_src_format(self, cfg: OpConfig, index: int) -> DataFormat:
+        """The hint's family, or the unpacker's own choice without one."""
+        family = self._register_family()
+        if family is None:
+            return super()._default_src_format(cfg, index)
+        return family
+
+    def _resolve_dest_format(
+        self,
+        dest_format: Optional[DataFormat],
+        in_format: DataFormat,
+        dest_acc: bool,
+    ) -> DataFormat:
+        """A 16-bit Dest takes the hint's family, never the input's."""
+        family = self._register_family()
+        if family is not None and not dest_acc:
+            if dest_format is None:
+                dest_format = family
+            elif dest_format != family:
+                raise ValueError(
+                    f"{self.register_format_hint} runs a {family} Dest, "
+                    f"got dest_format={dest_format}"
+                )
+        return super()._resolve_dest_format(dest_format, in_format, dest_acc)
+
+    def _check_register_format(self, cfg: OpConfig) -> None:
+        """Refuse what the 2x path cannot run: anything but MxFp4 32x32 tiles."""
+        if self.register_format_hint is None:
+            return
+        if any(fmt != DataFormat.MxFp4 for fmt in cfg.in_formats):
+            raise ValueError(
+                f"{self.register_format_hint} expands MxFp4 inputs only, got "
+                f"{list(cfg.in_formats)}"
+            )
+        layout = cfg.layout
+        if (layout.tile_dims_A, layout.tile_dims_B) != (FULL_TILE, FULL_TILE):
+            raise ValueError(
+                f"{self.register_format_hint} is modelled on 32x32 tiles only, "
+                f"got {layout.tile_dims_A} and {layout.tile_dims_B}"
+            )
 
     def src_formats(self, cfg: OpConfig) -> Tuple[DataFormat, DataFormat]:
         """The src format each register holds, as ``(srcA, srcB)``.
@@ -239,6 +320,7 @@ class MatmulGolden(Golden):
 
         K tile is the outer loop, as in the kernel, and every Dest write rounds.
         """
+        self._check_register_format(cfg)
         ct, kt = cfg.layout.ct_dim, cfg.tiles_per_output
         unpack = {Reg.SRC_A: self.l1_to_srcA, Reg.SRC_B: self.l1_to_srcB}
         # The kernel can transpose only SrcA.
@@ -276,7 +358,7 @@ class MatmulGolden(Golden):
                 self.math_fidelity, srcA_format, srcB_format
             )
             for phase in phases:
-                for k_face in range(k_faces(cfg.layout.tile_dims_A)):
+                for k_face in range(k_faces(cfg.layout.tile_dims_A, self.k_face_dim)):
                     chain.then(
                         self.src_to_dest(
                             cfg,
@@ -295,7 +377,7 @@ class MatmulGolden(Golden):
         else:
             # Still one step per K face. The missing mantissa split is a
             # separate gap from the Dest rounding between faces.
-            for k_face in range(k_faces(cfg.layout.tile_dims_A)):
+            for k_face in range(k_faces(cfg.layout.tile_dims_A, self.k_face_dim)):
                 chain.then(
                     self.src_to_dest(
                         cfg,
@@ -358,11 +440,11 @@ class MatmulGolden(Golden):
 
         The one place operand order lives, so a diverging subclass overrides
         this rather than both the exact and the per-phase paths. `k_face`
-        picks the 16-wide slice of the inner dimension: columns of A, rows
-        of B.
+        picks a slice of the inner dimension, columns of A and rows of B. It
+        is 16 wide, or the whole 32 with a 2x register format.
         """
         a_index, b_index = k_face_indices(
-            layout.tile_dims_A, layout.tile_dims_B, k_face
+            layout.tile_dims_A, layout.tile_dims_B, k_face, self.k_face_dim
         )
         product = self.blocks.fpu_sum_of_products(
             self._face_slice(srcB, a_index, layout.tile_dims_A),

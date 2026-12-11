@@ -849,6 +849,120 @@ def test_an_mx_input_matmul_is_the_float16_b_matmul_of_its_decoded_values(dest_a
     assert not torch.equal(decoded[0].float(), a)
 
 
+def _mxfp4_2x_operands(golden, rows, inner, cols):
+    """MxFp4 L1 images of a ``rows x inner`` A and ``inner x cols`` B, and
+    their decoded values as logical float64 matrices."""
+    a = torch.rand(rows, inner) * 2 - 1
+    b = torch.rand(inner, cols) * 2 - 1
+    layout = MatmulLayout(rt_dim=rows // 32, ct_dim=cols // 32, kt_dim=inner // 32)
+    images = golden.pack_stimuli(
+        [_tilize_grid(a), _tilize_grid(b)], DataFormat.MxFp4, layout=layout
+    )
+    decoded = [
+        _untilize_grid(
+            golden.blocks.unpack_from_l1(image, DataFormat.MxFp4).double().flatten(),
+            *shape,
+        ).double()
+        for image, shape in zip(images, [(rows, inner), (inner, cols)])
+    ]
+    return layout, images, decoded
+
+
+@pytest.mark.parametrize(
+    "hint, family, dtype",
+    [
+        (DataFormat.MxFp4_2x_A, DataFormat.Float16, torch.float16),
+        (DataFormat.MxFp4_2x_B, DataFormat.Float16_b, torch.bfloat16),
+    ],
+)
+def test_an_mxfp4_2x_matmul_rounds_once_per_k_tile_in_its_family(hint, family, dtype):
+    """One 2x MVMUL covers the whole 32-wide K, so each K tile is one exact
+    sum rounded once into the hint's family, the Dest format too."""
+    torch.manual_seed(0)
+    golden = get_golden(
+        MatmulSpec(MathFidelity.LoFi, register_format_hint=hint), QUASAR
+    )
+    layout, images, (a, b) = _mxfp4_2x_operands(golden, 32, 64, 64)
+    out = golden.run(images, DataFormat.MxFp4, family, layout=layout, dest_acc=False)
+    assert golden.last_dest_format == family
+    expected = (a[:, :32] @ b[:32]).to(dtype).double()
+    expected = (expected + a[:, 32:] @ b[32:]).to(dtype).double()
+    got = _untilize_grid(out.flatten(), 32, 64).double()
+    assert torch.equal(got, expected)
+
+
+def test_mxfp4_2x_b_differs_from_the_two_pass_k_walk():
+    """Float16_b is narrow enough that rounding after each 16-wide K face
+    shows, so the single 32-wide pass is observable."""
+    torch.manual_seed(0)
+    hint = DataFormat.MxFp4_2x_B
+    golden = MatmulGolden(MathFidelity.LoFi, arch=QUASAR, register_format_hint=hint)
+    layout, images, (a, b) = _mxfp4_2x_operands(golden, 32, 32, 64)
+    out = golden.run(images, DataFormat.MxFp4, DataFormat.Float16_b, layout=layout)
+    two_pass = (a[:, :16] @ b[:16]).to(torch.bfloat16).double()
+    two_pass = (two_pass + a[:, 16:] @ b[16:]).to(torch.bfloat16).double()
+    got = _untilize_grid(out.flatten(), 32, 64).double()
+    assert not torch.equal(got, two_pass)
+
+
+def test_mxfp4_2x_a_runs_a_float16_dest_where_plain_mxfp4_runs_float16_b():
+    """Without a hint MxFp4 unpacks to Float16_b, and 2x_A keeps 3 more bits."""
+    torch.manual_seed(0)
+    plain = MatmulGolden(MathFidelity.LoFi, arch=QUASAR)
+    hinted = MatmulGolden(
+        MathFidelity.LoFi, arch=QUASAR, register_format_hint=DataFormat.MxFp4_2x_A
+    )
+    layout, images, _ = _mxfp4_2x_operands(plain, 32, 64, 32)
+    outs = {}
+    for golden in (plain, hinted):
+        out = golden.run(images, DataFormat.MxFp4, DataFormat.Float16, layout=layout)
+        outs[golden.last_dest_format] = out
+    assert set(outs) == {DataFormat.Float16, DataFormat.Float16_b}
+    assert not torch.equal(outs[DataFormat.Float16], outs[DataFormat.Float16_b])
+
+
+def test_mxfp4_2x_refuses_what_the_2x_path_cannot_run():
+    hint = DataFormat.MxFp4_2x_A
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="MxFp4_2x_A and MxFp4_2x_B"
+    ):  # allow-pytest.raises: host-only test
+        MatmulGolden(arch=QUASAR, register_format_hint=DataFormat.Int8_2x)
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="LoFi only"
+    ):  # allow-pytest.raises: host-only test
+        MatmulGolden(MathFidelity.HiFi2, arch=QUASAR, register_format_hint=hint)
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="cannot transpose"
+    ):  # allow-pytest.raises: host-only test
+        MatmulGolden(
+            MathFidelity.LoFi, Transpose.Yes, arch=QUASAR, register_format_hint=hint
+        )
+    golden = MatmulGolden(MathFidelity.LoFi, arch=QUASAR, register_format_hint=hint)
+    stimuli = [torch.rand(1024), torch.rand(1024)]
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="MxFp4 inputs only"
+    ):  # allow-pytest.raises: host-only test
+        golden.run(stimuli, DataFormat.Float16, DataFormat.Float16)
+    images = golden.pack_stimuli(stimuli, DataFormat.MxFp4)
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="runs a .*Float16 Dest"
+    ):  # allow-pytest.raises: host-only test
+        golden.run(
+            images,
+            DataFormat.MxFp4,
+            DataFormat.Float16,
+            dest_format=DataFormat.Float16_b,
+        )
+    tiny = MatmulLayout(tile_dims_A=(16, 32), tile_dims_B=(32, 32))
+    tiny_images = golden.pack_stimuli(
+        [torch.rand(512), torch.rand(1024)], DataFormat.MxFp4, layout=tiny
+    )
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="32x32 tiles only"
+    ):  # allow-pytest.raises: host-only test
+        golden.run(tiny_images, DataFormat.MxFp4, DataFormat.Float16, layout=tiny)
+
+
 def test_a_transposed_srcA_matmul_transposes_each_b_tile_in_place():
     """The kernel transposes every B tile where it sits, which is not B.T.
 

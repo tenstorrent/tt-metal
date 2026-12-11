@@ -467,6 +467,19 @@ class Golden:
             f"one."
         )
 
+    def _resolve_dest_format(
+        self,
+        dest_format: Optional[DataFormat],
+        in_format: DataFormat,
+        dest_acc: bool,
+    ) -> DataFormat:
+        """The Dest format to run with, derived from the input or validated.
+
+        An op whose src registers do not hold the input's own family overrides
+        this, since Dest follows the src family.
+        """
+        return self.blocks.resolve_dest_format(dest_format, in_format, dest_acc)
+
     @staticmethod
     def _expand_formats(
         in_formats: Union[DataFormat, Sequence[DataFormat]], operands: int
@@ -507,9 +520,7 @@ class Golden:
         cfg = OpConfig(
             in_formats=in_formats,
             out_format=out_format,
-            dest_format=self.blocks.resolve_dest_format(
-                dest_format, in_formats[0], dest_acc
-            ),
+            dest_format=self._resolve_dest_format(dest_format, in_formats[0], dest_acc),
             geometry=geometry,
             tiles_per_output=tiles_per_output,
             output_tiles=output_tiles,
