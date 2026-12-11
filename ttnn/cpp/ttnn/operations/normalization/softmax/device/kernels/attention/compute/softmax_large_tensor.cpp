@@ -136,15 +136,11 @@ ALWI void drain_dfb_pad(DFB& dfb, std::uint32_t pad) {
 
 // exp of x - max(x), which is <= 0 or NaN: exp_nonpositive_tile gives exp_tile<false>'s result there, faster.
 ALWI void exp_sub_max_tile(std::uint32_t idst) {
-#ifdef ARCH_QUASAR
-    exp_tile<EXP_APPROX>(idst);
-#else
     if constexpr (EXP_APPROX) {
         exp_tile<true>(idst);
     } else {
         exp_nonpositive_tile(idst);
     }
-#endif
 }
 
 #ifdef FP32_SFPU_PRE_EXP

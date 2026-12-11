@@ -37,7 +37,8 @@
 // Writer contract (dfb::out):    per row, tiles in the reader's order.
 //
 // FP32_SFPU_POST_EXP keeps the row sum a full tile and reduces it once on the last block; dfb::exps and dfb::psum are
-// unused.
+// unused. Under FP32_SFPU_PRE_EXP dfb::rowmax holds the max in every column, and under FP32_SFPU_POST_EXP dfb::rsum
+// holds 1 / sum in every column, so each tile takes a plain SFPU sub or mul.
 //
 // Compile-time args: Nt, block_size, compute_threads   Runtime args: NCHt
 // SUM_ON_SFPU (set whenever the statistics are Float32): rowsum and psum unpack to Dest and rowsum += psum runs on the
@@ -57,6 +58,7 @@
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/exp.h"
+#include "api/compute/eltwise_unary/fill.h"
 #include "api/compute/eltwise_unary/recip.h"
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
@@ -87,8 +89,7 @@ ALWI void add_tiles_mask(uint32_t a, uint32_t b, uint32_t ia, uint32_t ib, uint3
     add_tiles_bcast_cols(a, b, ia, ib, d);
 }
 ALWI void sfpu_stat_init() { sfpu_bcast_row_init(); }
-ALWI void sfpu_sub_stat(uint32_t data, uint32_t stat) { sfpu_sub_bcast_row(data, stat); }
-ALWI void sfpu_mul_stat(uint32_t data, uint32_t stat) { sfpu_mul_bcast_row(data, stat); }
+ALWI void sfpu_add_stat(uint32_t data, uint32_t stat) { sfpu_add_bcast_row(data, stat); }
 #else
 constexpr ReduceDim kReduceDim = ReduceDim::REDUCE_ROW;
 ALWI void sub_stat_init(uint32_t a, uint32_t b) { sub_bcast_cols_init(a, b); }
@@ -104,8 +105,7 @@ ALWI void add_tiles_mask(uint32_t a, uint32_t b, uint32_t ia, uint32_t ib, uint3
     add_tiles_bcast_rows(a, b, ia, ib, d);
 }
 ALWI void sfpu_stat_init() { sfpu_bcast_col_init(); }
-ALWI void sfpu_sub_stat(uint32_t data, uint32_t stat) { sfpu_sub_bcast_col(data, stat); }
-ALWI void sfpu_mul_stat(uint32_t data, uint32_t stat) { sfpu_mul_bcast_col(data, stat); }
+ALWI void sfpu_add_stat(uint32_t data, uint32_t stat) { sfpu_add_bcast_col(data, stat); }
 #endif
 
 void kernel_main() {
@@ -163,16 +163,17 @@ void kernel_main() {
     mask.wait_front(1);  // likewise
 #endif
 
-    // Pack `nb` DST tiles (0..nb-1) into `dst_dfb` as one batch.
+    // Pack `nb` DST tiles (first..first+nb-1) into `dst_dfb` as one batch.
     // `auto&`: DataflowBuffer is a class template (one type per access-pattern pair).
-    auto pack_batch = [&](uint32_t dst_dfb, auto& dst_obj, uint32_t nb) __attribute__((always_inline)) {
+    auto pack_batch = [&](uint32_t dst_dfb, auto& dst_obj, uint32_t nb, uint32_t first = 0)
+                          __attribute__((always_inline)) {
         const auto nb16 = static_cast<uint16_t>(nb);
         dst_obj.reserve_back(nb16);
         tile_regs_wait();
         pack_reconfig_data_format(dst_dfb);
         pack_init(dst_dfb);  // BFD destination is baked at pack_init, not by the format reconfig
         for (uint32_t i = 0; i < nb; ++i) {
-            pack_tile(i, dst_dfb);
+            pack_tile(first + i, dst_dfb);
         }
         tile_regs_release();
         dst_obj.push_back(nb16);
@@ -213,18 +214,31 @@ void kernel_main() {
         if constexpr (stable) {
             copy_init(dfb_rowmax);
             copy_to_dst(dfb_rowmax, rowmax, max_dst, false);
-            sfpu_stat_init();
+            sub_binary_tile_init();
             for (uint32_t i = 0; i < nb; ++i) {
-                sfpu_sub_stat(i, max_dst);
+                sub_binary_tile(i, max_dst, i);
             }
-        }
-        exp_tile_init();
-        for (uint32_t i = 0; i < nb; ++i) {
-            exp_tile(i);
+            exp_tile_init();
+            for (uint32_t i = 0; i < nb; ++i) {
+                exp_nonpositive_tile(i);
+            }
+        } else {
+            exp_tile_init();
+            for (uint32_t i = 0; i < nb; ++i) {
+                exp_tile(i);
+            }
         }
     };
 
-    // Row max: elementwise max over the row's tiles in Dest tile 0, then over its columns.
+    // Dest tile `out` = the statistic in Dest tile `stat`, broadcast across the whole tile.
+    auto broadcast_stat = [&](uint32_t out, uint32_t stat) __attribute__((always_inline)) {
+        fill_tile_init();
+        fill_tile(out, 0.0f);
+        sfpu_stat_init();
+        sfpu_add_stat(out, stat);
+    };
+
+    // Row max: elementwise max over the row's tiles in Dest tile 0, then over its columns, packed in every column.
     auto row_max = [&]() __attribute__((always_inline)) {
         tile_regs_acquire();
         reconfig_data_format_srca(dfb_in);
@@ -238,8 +252,9 @@ void kernel_main() {
         }
         sfpu_reduce_init<PoolType::MAX, DataFormat::Float32>();
         sfpu_reduce<PoolType::MAX, DataFormat::Float32, kReduceDim>(0);
+        broadcast_stat(1, 0);
         tile_regs_commit();
-        pack_batch(dfb_rowmax, rowmax, 1);
+        pack_batch(dfb_rowmax, rowmax, 1, 1);
         rowmax.wait_front(1);
     };
 #endif
@@ -273,10 +288,11 @@ void kernel_main() {
                 sfpu_reduce<PoolType::SUM, DataFormat::Float32, kReduceDim>(0);
                 recip_tile_init();
                 recip_tile(0);
+                broadcast_stat(1, 0);
             }
             tile_regs_commit();
             if (last) {
-                pack_batch(dfb_rsum, rsum, 1);
+                pack_batch(dfb_rsum, rsum, 1, 1);
             } else {
                 pack_batch(dfb_rowsum, rowsum, 1);
             }
@@ -293,9 +309,9 @@ void kernel_main() {
             exp_block_dst(nb);
             copy_init(dfb_rsum);
             copy_to_dst(dfb_rsum, rsum, sum_dst, false);
-            sfpu_stat_init();
+            mul_binary_tile_init();
             for (uint32_t i = 0; i < nb; ++i) {
-                sfpu_mul_stat(i, sum_dst);
+                mul_binary_tile(i, sum_dst, i);
             }
             tile_regs_commit();
             pack_batch(dfb_out, out, nb);
@@ -375,7 +391,11 @@ void kernel_main() {
         }
         exp_tile_init();
         for (uint32_t i = 0; i < nb; ++i) {
-            exp_tile(i);
+            if constexpr (stable) {
+                exp_nonpositive_tile(i);
+            } else {
+                exp_tile(i);
+            }
         }
 #endif
         tile_regs_commit();

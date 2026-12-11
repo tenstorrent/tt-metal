@@ -93,14 +93,12 @@ ALWI void exp_tile(uint32_t idst, VectorMode vector_mode = VectorMode::RC, uint1
         scale));
 }
 
-#ifndef ARCH_QUASAR
-
 // clang-format off
 /**
  * exp_tile (accurate mode) for inputs that are <= 0, -inf or NaN, such as x - max(x) in softmax. The result equals
  * exp_tile<false>'s for those inputs; positive inputs are not supported. Call exp_tile_init<false>() first.
- * On Wormhole with an fp32 DEST it skips the overflow infinity and loads the polynomial coefficients once per
- * call instead of on every row. Otherwise it is exp_tile<false>.
+ * On Wormhole and Quasar with an fp32 DEST it loads the polynomial coefficients once per call instead of on every
+ * row, and on Wormhole it also skips the overflow infinity. Otherwise it is exp_tile<false>.
  *
  * | Argument    | Description                                                                | Type     | Valid Range                                           | Required |
  * |-------------|----------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|
@@ -118,6 +116,8 @@ ALWI void exp_nonpositive_tile(uint32_t idst, VectorMode vector_mode = VectorMod
         idst,
         vector_mode));
 }
+
+#ifndef ARCH_QUASAR
 
 /**
  * Pack-thread variant of exp_tile_init. Runs the init on the pack thread

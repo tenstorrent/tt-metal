@@ -222,8 +222,23 @@ sfpi_inline sfpi::vFloat _sfpu_exp_21f_bf16_(sfpi::vFloat val) {
 // a - j are both representable, so the only rounding before the polynomial is one multiply by
 // ln 2 on |a - j| <= 1/2. Passing a * ln2 to the base-e form instead rounds the argument,
 // and that relative error grows into the result in proportion to |a| (tens of ULP near 2^-126).
-template <bool unsafe = false, bool base_two = false>
-sfpi_inline sfpi::vFloat _sfpu_exp_fp32_accurate_(sfpi::vFloat a) {
+//
+// c5..c2 are the polynomial's coefficients after the leading 1.37805939e-3f. Typed arguments, so a row loop can keep
+// them in LRegs: each costs two SFPLOADIs per row as a literal.
+constexpr float EXP_FP32_C5 = 8.37312452e-3f;  // 0x1.125edcp-7
+constexpr float EXP_FP32_C4 = 4.16695364e-2f;  // 0x1.555b5ap-5
+constexpr float EXP_FP32_C3 = 1.66664720e-1f;  // 0x1.555450p-3
+constexpr float EXP_FP32_C2 = 4.99999851e-1f;  // 0x1.fffff6p-2
+
+template <
+    bool unsafe = false,
+    bool base_two = false,
+    typename C5 = float,
+    typename C4 = float,
+    typename C3 = float,
+    typename C2 = float>
+sfpi_inline sfpi::vFloat _sfpu_exp_fp32_accurate_(
+    sfpi::vFloat a, C5 c5 = EXP_FP32_C5, C4 c4 = EXP_FP32_C4, C3 c3 = EXP_FP32_C3, C2 c2 = EXP_FP32_C2) {
     sfpi::vInt i;
     sfpi::vFloat f, r, j;
 
@@ -242,10 +257,10 @@ sfpi_inline sfpi::vFloat _sfpu_exp_fp32_accurate_(sfpi::vFloat a) {
     }
 
     // r = exp(f) on [-ln2/2, ln2/2] via a degree-6 minimax polynomial in Horner form.
-    r = r * f + 8.37312452e-3f;  // 0x1.125edcp-7
-    r = r * f + 4.16695364e-2f;  // 0x1.555b5ap-5
-    r = r * f + 1.66664720e-1f;  // 0x1.555450p-3
-    r = r * f + 4.99999851e-1f;  // 0x1.fffff6p-2
+    r = r * f + c5;
+    r = r * f + c4;
+    r = r * f + c3;
+    r = r * f + c2;
     r = r * f + 1.0f;
     r = r * f + 1.0f;
 
@@ -338,6 +353,24 @@ void calculate_exponential([[maybe_unused]] const std::uint32_t exp_base_scale_f
         exp_base_scale_factor == p_sfpu::kCONST_1_FP16B,
         "Scaling is not supported in the current version of exp on Quasar.");
     SfpuDestOp<ExpAlgo<APPROXIMATION_MODE, EN_32BIT_DEST>, sfpi::DataLayout::Default, ITERATIONS>::calculate();
+}
+
+// Accurate exp for inputs <= 0, -inf or NaN, such as x - max(x): equal to calculate_exponential<false, ...> on those
+// inputs. With a 32-bit DEST it loads the polynomial coefficients once, not on every row.
+template <bool EN_32BIT_DEST, int ITERATIONS = SFPU_ITERATIONS>
+void calculate_exponential_nonpositive() {
+    if constexpr (!EN_32BIT_DEST) {
+        calculate_exponential<false, false, false, ITERATIONS>();
+    } else {
+        const sfpi::vFloat c5 = EXP_FP32_C5;
+        const sfpi::vFloat c4 = EXP_FP32_C4;
+#pragma GCC unroll 8
+        for (int d = 0; d < ITERATIONS; d++) {
+            sfpi::vFloat val = sfpi::dst_reg[0];
+            sfpi::dst_reg[0] = _sfpu_exp_fp32_accurate_(val, c5, c4);
+            sfpi::dst_reg++;
+        }
+    }
 }
 
 template <
