@@ -13,14 +13,6 @@
 #include "perf.h"
 #include "profiler.h"
 
-// A compile-time loop bound slows the combined L1_TO_L1 run on Blackhole (c_dimm=1, k_dimm=2, r_dimm=3, Float32->Bfp8_b, dest_acc=Yes: +1.4%).
-// Hiding it keeps the loops as they were with a runtime bound.
-static inline std::uint32_t opaque_loop_factor(std::uint32_t loop_factor)
-{
-    asm volatile("" : "+r"(loop_factor));
-    return loop_factor;
-}
-
 // Globals
 std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
@@ -77,7 +69,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else
         {
-            for (std::uint32_t loop = 0, loop_factor = opaque_loop_factor(LOOP_FACTOR); loop < loop_factor; ++loop)
+            for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
                 for (std::uint32_t j = 0; j < KT_DIM; j++)
                 {
@@ -138,7 +130,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else
         {
-            for (std::uint32_t loop = 0, loop_factor = opaque_loop_factor(LOOP_FACTOR); loop < loop_factor; ++loop)
+            for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
                 if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                 {
@@ -193,7 +185,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else
         {
-            for (std::uint32_t loop = 0, loop_factor = opaque_loop_factor(LOOP_FACTOR); loop < loop_factor; ++loop)
+            for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
                 if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                 {
