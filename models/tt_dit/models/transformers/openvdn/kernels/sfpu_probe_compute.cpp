@@ -103,7 +103,7 @@ void kernel_main() {
             typecast_tile<F32, BF16>(0);
         } else {
             MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-            MATH((ckernel::sfpu::vdn::exp2_init()));
+            MATH((ckernel::sfpu::vdn::exp2_init<ckernel::sfpu::PROBE_LITE>()));
             if constexpr (MODE == 1) {
                 MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::probe_silu, 0, VectorMode::RC_custom)));
             } else if constexpr (MODE == 3) {

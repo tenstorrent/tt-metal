@@ -32,10 +32,11 @@ sfpi_inline sfpi::vFloat round_bf16(const sfpi::vFloat y) {
 }
 
 // Prgm0..2 as the routines below read them (other inits overwrite these registers: call before each use).
+template <int LITE = 0>
 inline void exp2_init() {
     sfpi::vConstFloatPrgm0 = NEG_LOG2E;
     sfpi::vConstFloatPrgm1 = ROUND;
-    sfpi::vConstFloatPrgm2 = P2;
+    sfpi::vConstFloatPrgm2 = (LITE & 1) ? L2 : P2;
 }
 
 // d = 1 + exp(-x) for x clamped to [-86, 86].
@@ -74,8 +75,8 @@ sfpi_inline sfpi::vFloat recip_d(const sfpi::vFloat d) {
     a = a * sfpi::vConstFloatPrgm0 - da; /* f */                                           \
     b = b * sfpi::vConstFloatPrgm0 - db;                                                   \
     if constexpr ((LITE) & 1) {                                                            \
-        da = a * L3 + L2;                                                                  \
-        db = b * L3 + L2;                                                                  \
+        da = a * L3 + sfpi::vConstFloatPrgm2;                                              \
+        db = b * L3 + sfpi::vConstFloatPrgm2;                                              \
         da = da * a + L1;                                                                  \
         db = db * b + L1;                                                                  \
     } else {                                                                               \

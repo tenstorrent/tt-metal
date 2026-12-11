@@ -238,7 +238,7 @@ FORCE_INLINE void gate_chain(uint32_t head) {
         }
         unary_bcast_uninit<BroadcastType::ROW>(cb_bg);
         MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-        MATH((ckernel::sfpu::vdn::exp2_init()));
+        MATH((ckernel::sfpu::vdn::exp2_init<ckernel::sfpu::VDN_LITE>()));
         MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_bias_sigmoid4, 0, VectorMode::RC_custom)));
         tile_regs_commit();
         cb_pop_front(cb_d, HEAD_TILES);
@@ -290,7 +290,7 @@ FORCE_INLINE void gate_chain(uint32_t head) {
         if constexpr (FAST) {
             // 1 / (1 + 2^t), t = -x log2(e) (vdn_sfpu.h), rounded to bf16 as ttnn.sigmoid's output.
             MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-            MATH((ckernel::sfpu::vdn::exp2_init()));
+            MATH((ckernel::sfpu::vdn::exp2_init<ckernel::sfpu::VDN_LITE>()));
             MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_sigmoid4, 0, VectorMode::RC_custom)));
         } else {
             sigmoid_tile_init<false>();
@@ -376,7 +376,7 @@ void kernel_main() {
             VDN_ZONE("M-SILU");
             if constexpr (FAST) {
                 MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-                MATH((ckernel::sfpu::vdn::exp2_init()));
+                MATH((ckernel::sfpu::vdn::exp2_init<ckernel::sfpu::VDN_LITE>()));
                 MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_silu4, 0, VectorMode::RC_custom)));
             } else {
                 silu_tile_init();
