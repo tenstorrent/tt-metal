@@ -148,13 +148,15 @@ def delta_solve(
     `dst_split` (default on, `OPENVDN_SOLVE_DST_SPLIT=0` turns it off): E and X split into bf16 hi / lo in DST on the
     SFPU, X kept as hi + an fp32 lo, instead of through L1.
 
-    `stop` (with dst_split; default on, `OPENVDN_SOLVE_STOP=0` turns it off): each core ends its iterations one after
+    `stop` (with dst_split; default off, `OPENVDN_SOLVE_STOP=1` turns it on): each core ends its iterations one after
     the residual `E = I - M X` has Frobenius norm <= 2^-6 (then `|E|_2 <= 2^-24` at the end), instead of always running
-    the count for the worst start; the count stays the upper bound."""
+    the count for the worst start; the count stays the upper bound. Measured (job 272538): on the frames' statistics
+    (correlated, random, strong) the residual gets there only at the last iterations (results bit-identical to the
+    full count), and the per-iteration check costs ~3 us, so 0.771 against 0.717 ms per launch: off."""
     if dst_split is None:
         dst_split = os.environ.get("OPENVDN_SOLVE_DST_SPLIT", "1") != "0"
     if stop is None:
-        stop = os.environ.get("OPENVDN_SOLVE_STOP", "1") != "0"
+        stop = os.environ.get("OPENVDN_SOLVE_STOP", "0") == "1"
     stop = stop and dst_split
     device = a.device()
     shape = list(a.shape)

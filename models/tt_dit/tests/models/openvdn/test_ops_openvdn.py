@@ -276,17 +276,17 @@ def test_delta_solve_kernel(mesh_device, kind, frames, tokens, with_alpha):
         mesh_device, lambda: ops.vdn_factor_apply(alpha_tt, a_tt, b_tt, max_eig=max_eig, config=config)
     )
     _, iterations = kernels.solve_start(max_eig)
-    kernels.delta_solve(a_tt, b_tt, alpha_tt, max_eig=max_eig, stop=False)  # compile
-    (t_f, j_f), seconds_f = _timed(mesh_device, lambda: kernels.delta_solve(a_tt, b_tt, alpha_tt, max_eig=max_eig, stop=False))
+    kernels.delta_solve(a_tt, b_tt, alpha_tt, max_eig=max_eig, stop=True)  # compile
+    (t_s, j_s), seconds_s = _timed(mesh_device, lambda: kernels.delta_solve(a_tt, b_tt, alpha_tt, max_eig=max_eig, stop=True))
     logger.info(
-        f"delta_solve kernel {kind} F{frames} H{h} S{tokens}: {seconds * 1e3:.2f} ms (converged stop), "
-        f"{seconds_f * 1e3:.2f} ms (all {iterations} iterations), composite {seconds_c * 1e3:.2f} ms"
+        f"delta_solve kernel {kind} F{frames} H{h} S{tokens}: {seconds * 1e3:.2f} ms ({iterations} iterations), "
+        f"{seconds_s * 1e3:.2f} ms (converged stop option), composite {seconds_c * 1e3:.2f} ms"
     )
-    for name, out, full, exp in (("injection", j, j_f, j_ref), ("transition", t, t_f, t_ref if with_alpha else None)):
+    for name, out, early, exp in (("injection", j, j_s, j_ref), ("transition", t, t_s, t_ref if with_alpha else None)):
         if exp is None:
             continue
-        rmse = [((ttnn.to_torch(x).double() - exp).pow(2).mean().sqrt() / exp.std()).item() for x in (out, full)]
-        logger.info(f"delta_solve {kind} {name} RMSE/std: converged stop {rmse[0]:.3e}, all iterations {rmse[1]:.3e}")
+        rmse = [((ttnn.to_torch(x).double() - exp).pow(2).mean().sqrt() / exp.std()).item() for x in (out, early)]
+        logger.info(f"delta_solve {kind} {name} RMSE/std: all iterations {rmse[0]:.3e}, converged stop {rmse[1]:.3e}")
     tag = f"{kind}-F{frames}-S{tokens}"
     lowered = kind == "strong"
     j_out = ttnn.to_torch(j)

@@ -340,10 +340,10 @@ def test_delta_solve_split_transition(mesh_device):
     logger.info(f"delta_solve split transition: max |hi + lo - t| / max |t| = {err:.2e}")
     assert err < 2.0**-14
 
-    # The default (split in DST, converged stop) vs the split in DST with the full count vs the split through L1: all
-    # vs the reference's factors.
+    # The default (split in DST) vs the same with the converged stop vs the split through L1: all vs the reference's
+    # factors.
     t_ref, j_ref = ref.vdn_factor_apply(alpha, a_ref, b_ref)
-    modes = (("DST split + stop", {}), ("DST split", {"stop": False}), ("L1 split", {"dst_split": False}))
+    modes = (("DST split", {}), ("DST split + stop", {"stop": True}), ("L1 split", {"dst_split": False}))
     for name, kw in modes:
         t_m, j_m = kernels.delta_solve(a, b, alpha_tt, max_eig=1009.0, **kw)
         for part, out, exp in (("transition", t_m, t_ref), ("injection", j_m, j_ref)):
