@@ -245,7 +245,7 @@ def test_batched_requires_the_batch_32_model(dflash):
         assert not plan(None, seqs, K).accepted, seqs
 
 
-def test_batched_page_table_covers_a_round_at_the_last_position(dflash):
+def test_batched_page_table_covers_a_round_at_the_last_position(dflash, expect_error):
     """A round anchored at max_seq_len - 1 runs K positions past it: the target page table has entries (the null block)
     for them, so the KV write reads no entry past the table, and the row offers no draft past max_seq_len."""
     m, batched = _batched(dflash, rows_allocated=WIDTH)
@@ -263,7 +263,7 @@ def test_batched_page_table_covers_a_round_at_the_last_position(dflash):
     m.model = [None]
     with pytest.MonkeyPatch.context() as mp:
         mp.setitem(sys.modules, mod.__name__, mod)
-        with pytest.raises(RuntimeError, match="stop after"):
+        with expect_error(RuntimeError, "stop after"):
             m._build_dflash(kv)
     width = built["pt"].shape[-1]
     assert width * KV_BLOCK >= MAX_LEN + K
