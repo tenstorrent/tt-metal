@@ -26,6 +26,8 @@ reads (the others only steer the Python reference):
                       request-level read and its branch and bound (DESIGN.md 2.33, §4 IBW-1 round 11) (A / B only)
   CMO=0               C++ and _pyref: the compute priced as before CMO (math only per subblock, no 1D partials
                       handshake; DESIGN.md 2.32): the old pick on any die (A / B only)
+  IN0_PFWAIT=1        C++: the 2D in0 sender polls its own slot for the next block's prefetch through block k's read
+                      barrier and the receivers' wait, instead of checking it at one instant (DESIGN.md 2.37; A / B only)
   K6=0                C++: the K5 / K6 / K7 broadcast checks off (BANDS candidate filter and launch check): only to
                       measure a plan the rule refuses (DESIGN.md §1.2 K6); such a plan can hang the NoC
   MEMO, NOCSWAP, ASIDE, COMPACT, IN0_SENDER, 2D_*, WDIST_RA, ROWS_RA, 1D_WVC, 1D_WFLUSH, 1D_WNOC, BANDS_SKIP,
@@ -48,7 +50,7 @@ KNOWN = frozenset({"BANDS_SKIP", "MEMO", "ARGTAB", "NOCSWAP", "ASIDE", "COMPACT"
                    "ACT_FAST", "ACT_ROWS", "MLP_XZONE", "MLP_ONLY", "AG_PATH", "RS_PATH", "XRD_PLACE", "XRD_NOC",
                    "XRD_FIN", "XRD_ACCT", "XRD_RD_DELAY", "XRD_WR_DELAY", "XRD_ADD_DELAY", "XRD_DEPTH", "XRD_NSP",
                    "XRD_DBG", "XRD_DBG_K", "CCL_SWAP", "XRS_PZ", "XRS_SKEW", "CCL_LINE", "CCL_MC", "K6", "SKIPMM", "TOUT",
-                   "1D_ILQ", "1D_ILR", "CMO"})
+                   "1D_ILQ", "1D_ILR", "CMO", "IN0_PFWAIT"})
 # the AMM_1D* switches the 1D planner reads from the environment: part of key(), so they can be toggled in one process
 ENV_KEYED = ("AMM_1D", "AMM_1D_IN0", "AMM_1D_CORNER", "AMM_1D_IBW", "AMM_1D_PLACE", "AMM_1D_NS1", "AMM_1D_SUB", "AMM_1D_PCN", "AMM_BATCHED")
 

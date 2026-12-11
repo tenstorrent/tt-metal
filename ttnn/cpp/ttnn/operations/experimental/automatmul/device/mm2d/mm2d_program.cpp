@@ -13,6 +13,7 @@
 
 #include <tt_stl/assert.hpp>
 
+#include "../amm_debug.hpp"
 #include "../amm_hw.hpp"
 
 namespace ttnn::experimental::prim::automatmul::mm2d {
@@ -625,6 +626,11 @@ Mm2dProgram build_mm2d_program(
         if (c.in0_amm) {  // in0_amm_defines(): AMM_IN0_PFCAP / PFMIN defaults
             k.defines.emplace_back("IN0_PFCAP", "32");
             k.defines.emplace_back("IN0_PFMIN", "48");
+            // debug hook IN0_PFWAIT=1 (DESIGN.md 2.37, default off: the define absent, today's program): the prefetch
+            // polls the own slot through the read barrier and the receivers' wait instead of one instant's check
+            if (nslot0 > 2 && debug::get("IN0_PFWAIT") == std::optional<std::string>("1")) {
+                k.defines.emplace_back("IN0_PFWAIT", "1");
+            }
         }
         k.defines.insert(k.defines.end(), nob_def2.begin(), nob_def2.end());
         k.named_compile_time_args = {{"cb_in0", 0}, {"cb_in0_sharded", 2}, {"cb_sparsity", 6}, {"num_active", 0}};

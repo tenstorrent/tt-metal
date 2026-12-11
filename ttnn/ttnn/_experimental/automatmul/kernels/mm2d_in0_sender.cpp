@@ -73,6 +73,17 @@ void kernel_main() {
 #ifndef IN0_PFMIN
 #define IN0_PFMIN 48
 #endif
+    // IN0_PFWAIT = 1 (debug hook IN0_PFWAIT=1; absent: 0, today's kernel): the prefetch of block k + 1 does not depend on
+    // one instant. When the own slot is not free at the check, the sender keeps polling it while it waits for block k's
+    // reads (the trid barrier) and for the receivers (sem_s), and issues the prefetch as soon as the slot frees. Both
+    // waits come before block k's linked multicast opens (no read inside an open link, CATALOG NOC-28); same RISC, same
+    // NoC. If the slot frees only during the multicast, the next iteration reads block k + 1 after the flag, as today.
+    // Why (DESIGN.md 2.37): with the sender faster than compute (its stream n tp < t_blk) it drifts ahead until the
+    // one-instant check fails by a few cycles; the skipped block is then read after the multicast (read and multicast
+    // serial), compute stalls, and the sender settles into a prefetch 1,1,1,0 orbit (+14 % on dt_dn fp32 m1024).
+#ifndef IN0_PFWAIT
+#define IN0_PFWAIT 0
+#endif
     constexpr uint32_t PFCAP = IN0_DRAM == 1 ? IN0_PFCAP : 0;
     constexpr uint32_t PFMIN = IN0_PFMIN;
     // pages of global K block g (output block g / nblocks, K block g % nblocks): rows past the tensor are not read
@@ -127,6 +138,48 @@ void kernel_main() {
         prefetched = false;
         uint32_t rest0 = 0xffffffffu;  // pages of block blk + 1 issued before this block's flag (all: no rest)
         uint32_t next_l1 = 0;
+#if IN0_PFWAIT
+        // the prefetch of block blk + 1 if the own slot is free now (and not issued yet in this iteration)
+        auto try_pf = [&]() {
+            if constexpr (IN0_NSLOT > 2) {
+                if (!prefetched && blk + 1 < ntot && cb_pages_reservable_at_back(cb_in0, 2 * block_tiles)) {
+                    noc_async_writes_flushed();  // that slot's earlier multicast has left
+                    next_l1 = cb_base + ((slot + 1) % IN0_NSLOT) * block_bytes;
+                    const uint32_t np1 = npages_of(blk + 1);
+                    rest0 = (PFCAP > 0 && np1 > PFMIN && PFCAP < np1) ? PFCAP : np1;
+                    read_pages(blk + 1, next_l1, 0, rest0);
+                    prefetched = true;
+                }
+            }
+        };
+        try_pf();
+        {
+            DeviceZoneScopedN("I0_READ");
+            // noc_async_read_barrier_with_trid, polling the own slot meanwhile
+            const uint32_t trid = (blk % 15) + 1;
+            while (!noc_cmd_buf_ready(noc_index, read_cmd_buf));
+            while (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, trid)) {
+                if (!prefetched) {
+                    try_pf();
+                    while (!noc_cmd_buf_ready(noc_index, read_cmd_buf));
+                }
+            }
+            invalidate_l1_cache();
+        }
+#ifndef SKIP_MCAST
+        {
+            DeviceZoneScopedN("I0_RECV");
+            // noc_semaphore_wait(sem_s, ndests), polling the own slot meanwhile (the link is not open yet)
+            while (true) {
+                invalidate_l1_cache();
+                if (*sem_s == ndests) {
+                    break;
+                }
+                try_pf();
+            }
+        }
+#endif
+#else
         if constexpr (IN0_NSLOT > 2) {
             // only if the next slot is already free (the sender's own compute has released block blk + 1 - IN0_NSLOT):
             // waiting for it here would hold block blk's multicast, which the whole row waits for, on this core
@@ -149,6 +202,9 @@ void kernel_main() {
             DeviceZoneScopedN("I0_RECV");
             noc_semaphore_wait(sem_s, ndests);
         }
+#endif
+#endif
+#ifndef SKIP_MCAST
         noc_semaphore_set(sem_s, 0);
         {
             DeviceZoneScopedN("I0_MCAST");
