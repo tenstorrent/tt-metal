@@ -424,6 +424,9 @@ Optionally changes the layout and the memory configuration in the same call.</p>
 <li><p>If preallocated output tensor is used, it must match the input tensor’s shape and the output layout (output_layout, or the input layout when not given).</p></li>
 <li><p>BFLOAT8_B and BFLOAT4_B outputs require TILE output layout.</p></li>
 <li><p>With a layout change, sub_core_grids is supported only when the op runs in one pass (32x32 tiles, full-row row-major pages, aligned block width); otherwise it raises.</p></li>
+<li><p>MX formats (<code class="docutils literal notranslate"><span class="pre">ttnn.MX_DTYPES</span></code>) exist in TILE layout only. An MX tensor can be cast to or from
+BFLOAT16, FLOAT32 or another MX format; casts between an MX format and an integer or fp8 type
+are rejected (cast through BFLOAT16 first).</p></li>
 </ul>
 </dd>
 </dl>
