@@ -51,6 +51,12 @@ enum class RemapMode : uint8_t {
     AssumeConfigured  // Caller already configured remap for this kernel
 };
 
+// Blackhole fast untilize chunk width; init, untilize and uninit must agree on it.
+enum class FastChunk : uint8_t {
+    Auto,  // Default: up to eight tiles with a 16-bit DEST
+    FourTiles
+};
+
 }  // namespace untilize_config
 
 // Standalone init/uninit wrappers for manual lifecycle control.
@@ -65,10 +71,15 @@ template <
     uint32_t block_width_tiles,
     uint32_t input_dfb,
     uint32_t output_dfb,
-    untilize_config::RemapMode remap_mode = untilize_config::RemapMode::Configure>
+    untilize_config::RemapMode remap_mode = untilize_config::RemapMode::Configure,
+    untilize_config::FastChunk fast_chunk = untilize_config::FastChunk::Auto>
 ALWI void untilize_init();
 
-template <uint32_t block_width_tiles, uint32_t input_dfb, uint32_t output_dfb>
+template <
+    uint32_t block_width_tiles,
+    uint32_t input_dfb,
+    uint32_t output_dfb,
+    untilize_config::FastChunk fast_chunk = untilize_config::FastChunk::Auto>
 ALWI void untilize_uninit();
 
 /**
@@ -158,6 +169,7 @@ template <
     untilize_config::ReconfigureRegisterDatatypeMode reconfig_mode =
         untilize_config::ReconfigureRegisterDatatypeMode::UnpackAndPackReconfigure,
     untilize_config::RemapMode remap_mode = untilize_config::RemapMode::Configure,
+    untilize_config::FastChunk fast_chunk = untilize_config::FastChunk::Auto,
     typename InDFB,
     typename OutDFB>
 ALWI void untilize(InDFB& in_dfb, OutDFB& out_dfb, uint32_t num_blocks);
@@ -171,12 +183,20 @@ template <
     untilize_config::WaitMode wait_mode = untilize_config::WaitMode::WaitBlock,
     untilize_config::ReconfigureRegisterDatatypeMode reconfig_mode =
         untilize_config::ReconfigureRegisterDatatypeMode::UnpackAndPackReconfigure,
-    untilize_config::RemapMode remap_mode = untilize_config::RemapMode::Configure>
+    untilize_config::RemapMode remap_mode = untilize_config::RemapMode::Configure,
+    untilize_config::FastChunk fast_chunk = untilize_config::FastChunk::Auto>
 KERNEL_LIB_ID_ONLY_HELPER ALWI void untilize(uint32_t num_blocks) {
     DataflowBuffer in_dfb(input_dfb);
     DataflowBuffer out_dfb(output_dfb);
-    untilize<block_width_tiles, input_dfb, output_dfb, init_uninit_mode, wait_mode, reconfig_mode, remap_mode>(
-        in_dfb, out_dfb, num_blocks);
+    untilize<
+        block_width_tiles,
+        input_dfb,
+        output_dfb,
+        init_uninit_mode,
+        wait_mode,
+        reconfig_mode,
+        remap_mode,
+        fast_chunk>(in_dfb, out_dfb, num_blocks);
 }
 
 }  // namespace compute_kernel_lib

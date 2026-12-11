@@ -34,6 +34,10 @@ void kernel_main() {
 
     compute_kernel_hw_startup(dfb::in, dfb::untilized_in);
 
+    // Eight-tile fast untilize chunks only for rows of two chunks or more.
+    constexpr auto fast_chunk = Wt > 8 ? compute_kernel_lib::untilize_config::FastChunk::Auto
+                                       : compute_kernel_lib::untilize_config::FastChunk::FourTiles;
+
     // Untilize the T input tile rows (init only - no uninit needed), as the single-row kernel does
     // for its one row.
     compute_kernel_lib::untilize<
@@ -42,13 +46,22 @@ void kernel_main() {
         dfb::untilized_in,
         compute_kernel_lib::untilize_config::InitUninitMode::InitOnly,
         compute_kernel_lib::untilize_config::WaitMode::WaitBlock,
-        compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(
-        in, untilized_in, rows_per_user);
+        compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure,
+        compute_kernel_lib::untilize_config::RemapMode::Configure,
+        fast_chunk>(in, untilized_in, rows_per_user);
 
     for (uint32_t pass = 0; pass < num_passes; ++pass) {
         for (uint32_t cur_head = 0; cur_head < num_heads; ++cur_head) {
             // Untilize a block from the cache with reconfiguration from previous iteration
-            compute_kernel_lib::untilize<Wt, dfb::cache, dfb::untilized_cache>(cache, untilized_cache, 1);
+            compute_kernel_lib::untilize<
+                Wt,
+                dfb::cache,
+                dfb::untilized_cache,
+                compute_kernel_lib::untilize_config::InitUninitMode::InitAndUninit,
+                compute_kernel_lib::untilize_config::WaitMode::WaitBlock,
+                compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::UnpackAndPackReconfigure,
+                compute_kernel_lib::untilize_config::RemapMode::Configure,
+                fast_chunk>(cache, untilized_cache, 1);
 
             // Wait on writer to update block. Tilize with reconfiguration
 #ifdef ARCH_QUASAR
