@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdint>
+#include <optional>
 
 #define BCAST_LLKOP EltwiseBinaryType::ELWMUL
 #define BCAST_DIM BroadcastType::COL
@@ -27,12 +28,18 @@
 
 namespace ckl = compute_kernel_lib;
 
-template <uint32_t input_id, uint32_t scaler_id, uint32_t output_id>
-ALWI void reduce_partial_statistics(uint32_t rows, uint32_t cols) {
+template <
+    uint32_t input_id,
+    uint32_t scaler_id,
+    uint32_t output_id,
+    typename InputDFB,
+    typename ScalerDFB,
+    typename OutputDFB>
+ALWI void reduce_partial_statistics(
+    InputDFB& input, ScalerDFB& scaler, OutputDFB& output, uint32_t rows, uint32_t cols) {
     if (rows == 0) {
         // The reader gathers one partial per scheduled block, even for an empty tail.
         // Publish the sum identity without asking the reduction helper to read zero rows.
-        DataflowBuffer output(output_id);
         output.reserve_back(1);
         fill_tile_init();
         tile_regs_acquire();
@@ -50,8 +57,18 @@ ALWI void reduce_partial_statistics(uint32_t rows, uint32_t cols) {
             scaler_id,
             output_id,
             ckl::ReduceInputPolicy::NoWaitNoPop,
-            ckl::ReduceDataFormatReconfigMode::NONE>(ckl::ReduceInputBlockShape::of(rows, cols));
+            ckl::ReduceDataFormatReconfigMode::NONE>(input, scaler, output, ckl::ReduceInputBlockShape::of(rows, cols));
     }
+}
+
+// Copies a group's statistic tile into an output CB, from which the writer stores the mean/rstd outputs.
+template <uint32_t stat_id, uint32_t out_id>
+void copy_stat_for_writer(DataflowBuffer& stat) {
+    DataflowBuffer out(out_id);
+    ckl::eltwise_chain(
+        ckl::IterationShape::one_tile(),
+        ckl::CopyTile<ckl::input(stat_id, ckl::WaitPolicy::None, ckl::PopPolicy::None)>{stat},
+        ckl::PackTile<ckl::output(out_id)>{out});
 }
 
 void kernel_main() {
@@ -283,7 +300,14 @@ void kernel_main() {
     DataflowBuffer dfb_ex2_global(dfb_ex2_global_id);
     DataflowBuffer dfb_ex2pe(dfb_ex2pe_id);
     DataflowBuffer dfb_ex_global(dfb_ex_global_id);
-    const DataflowBuffer dfb_ex_partial(dfb_ex_partial_id);
+    std::optional<DataflowBufferAnyPattern> dfb_ex_local, dfb_ex2_local;
+    if constexpr (is_mcast_sender && num_cores_per_mcast_group > 1) {
+        dfb_ex_local.emplace(dfb_ex_id);
+        dfb_ex2_local.emplace(dfb_ex2_id);
+    }
+    DataflowBuffer dfb_ex_partial(dfb_ex_partial_id);
+    DataflowBuffer dfb_ex2_partial(dfb_ex2_partial_id);
+    DataflowBuffer dfb_ex_external(dfb_ex_external_id);
 #ifdef FUSE_GAMMA
     DataflowBuffer dfb_gamma(dfb_gamma_id);
 #endif
@@ -301,12 +325,26 @@ void kernel_main() {
     DataflowBuffer dfb_scaler_global(dfb_scaler_global_id);
     DataflowBuffer dfb_x(dfb_x_id);
     DataflowBuffer dfb_xmm(dfb_xmm_id);
+#ifdef READER_REPACK
+    DataflowBuffer dfb_repack(dfb_repack_id);
+#endif
+#ifdef UNTILIZE_OUT
+    DataflowBuffer dfb_reread_rm(dfb_reread_rm_id);
+    auto& dfb_untilize_in = (do_gamma or do_beta) ? dfb_outbeta : dfb_reread_write_out;
+#ifdef READER_REPACK
+    DataflowBuffer dfb_untilize_out(dfb_repack_out_id);
+#else
+    DataflowBuffer dfb_untilize_out(dfb_out_id);
+#endif
+#endif
 
 #ifdef TILIZE_IN
 #ifdef READER_REPACK
     constexpr std::uint32_t dfb_in_rm_id = dfb_repack_id;
+    auto& dfb_in_rm = dfb_repack;
 #else
     constexpr std::uint32_t dfb_in_rm_id = dfb_in0_id;
+    auto& dfb_in_rm = dfb_in0;
 #endif
     // Tilize the whole group once and reuse it for all three passes.
     compute_kernel_hw_startup(dfb_in0_id, dfb_in0_id, dfb_in_resident_id);
@@ -438,7 +476,7 @@ void kernel_main() {
                     compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
                     compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
                     compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(
-                    out_block_h_normal);
+                    dfb_in_rm, dfb_in_resident, out_block_h_normal);
                 dfb_in_resident.wait_front((out_block_index + 1) * out_block_hw_normal);
                 std::uint32_t out_block_base = out_block_index * out_block_hw_normal;
 #else
@@ -504,12 +542,14 @@ void kernel_main() {
 
                 // Partial/E[x]
                 dfb_x.wait_front(static_cast<uint16_t>(out_block_hw_normal));
-                reduce_partial_statistics<dfb_x_id, dfb_scaler_id, dfb_ex_partial_id>(out_block_h_actual, block_w);
+                reduce_partial_statistics<dfb_x_id, dfb_scaler_id, dfb_ex_partial_id>(
+                    dfb_x, dfb_scaler, dfb_ex_partial, out_block_h_actual, block_w);
                 dfb_x.pop_front(static_cast<uint16_t>(out_block_hw_normal));
             }
             // End Local Redcue
             // Start Global Reduce
             if constexpr (is_mcast_sender) {
+                auto& dfb_ex_sender_out = dfb_ex_local ? *dfb_ex_local : dfb_ex_global;
                 compute_kernel_lib::reduce<
                     PoolType::SUM,
                     ReduceDim::REDUCE_SCALAR,
@@ -518,6 +558,9 @@ void kernel_main() {
                     dfb_ex_sender_out_id,
                     compute_kernel_lib::ReduceInputPolicy::WaitAndPopPerTile,
                     compute_kernel_lib::ReduceDataFormatReconfigMode::NONE>(
+                    dfb_ex_external,
+                    dfb_scaler_global,
+                    dfb_ex_sender_out,
                     compute_kernel_lib::ReduceInputBlockShape::col(dfb_ex_external_tiles_required));
             }
             // End Global Reduce
@@ -662,12 +705,14 @@ void kernel_main() {
 
                 // Partial-Var(x)
                 dfb_xmm.wait_front(static_cast<uint16_t>(out_block_hw_normal));
-                reduce_partial_statistics<dfb_xmm_id, dfb_scaler_id, dfb_ex2_partial_id>(out_block_h_actual, block_w);
+                reduce_partial_statistics<dfb_xmm_id, dfb_scaler_id, dfb_ex2_partial_id>(
+                    dfb_xmm, dfb_scaler, dfb_ex2_partial, out_block_h_actual, block_w);
                 dfb_xmm.pop_front(static_cast<uint16_t>(out_block_hw_normal));
             }
             // End Local Reduce
             // Start Global Reduce
             if constexpr (is_mcast_sender) {
+                auto& dfb_ex2_sender_out = dfb_ex2_local ? *dfb_ex2_local : dfb_ex2_global;
                 compute_kernel_lib::reduce<
                     PoolType::SUM,
                     ReduceDim::REDUCE_SCALAR,
@@ -676,6 +721,9 @@ void kernel_main() {
                     dfb_ex2_sender_out_id,
                     compute_kernel_lib::ReduceInputPolicy::WaitAndPopPerTile,
                     compute_kernel_lib::ReduceDataFormatReconfigMode::NONE>(
+                    dfb_ex_external,
+                    dfb_scaler_global,
+                    dfb_ex2_sender_out,
                     compute_kernel_lib::ReduceInputBlockShape::col(dfb_ex_external_tiles_required));
             }
             // End Global Reduce
@@ -873,7 +921,7 @@ void kernel_main() {
                     compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
                     compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
                     compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(
-                    out_block_h_normal);
+                    dfb_reread_rm, dfb_reread_out, out_block_h_normal);
 #endif
 
                 dfb_reread_out.wait_front(static_cast<uint16_t>(out_block_hw_normal));
@@ -1013,7 +1061,7 @@ void kernel_main() {
                     compute_kernel_lib::untilize_config::InitUninitMode::InitAndUninit,
                     compute_kernel_lib::untilize_config::WaitMode::WaitBlock,
                     compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::UnpackAndPackReconfigure>(
-                    out_block_h_normal);
+                    dfb_untilize_in, dfb_untilize_out, out_block_h_normal);
 #endif
             }
             // End Final Val Calc
@@ -1051,6 +1099,12 @@ void kernel_main() {
                     index_g_offset += block_w_minus_two;
                 }
             }
+#ifdef MEAN_OUT
+            copy_stat_for_writer<dfb_ex_global_id, dfb::mean_out>(dfb_ex_global);
+#endif
+#ifdef RSTD_OUT
+            copy_stat_for_writer<dfb_ex2pe_id, dfb::rstd_out>(dfb_ex2pe);
+#endif
             dfb_ex_global.pop_front(1);
             dfb_ex2pe.pop_front(1);
             dfb_input_mask.pop_front(mask_tiles_per_group);

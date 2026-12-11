@@ -60,8 +60,8 @@ _TILE_MASK = (1 << _BITS_PER_TILE) - 1  # 0x3
 
 def _get_alignment(device, buffer_type) -> int:
     if buffer_type == ttnn.BufferType.DRAM:
-        return _bfp_utils.get_dram_alignment(device)
-    return _bfp_utils.get_l1_alignment(device)
+        return ttnn.get_dram_alignment(device)
+    return ttnn.get_l1_alignment(device)
 
 
 def _align(n: int, alignment: int) -> int:
@@ -940,7 +940,7 @@ class CompressedTensor:
                 self._multi_device_data_per_core[coord0] = self._create_per_core_tensors(
                     shard_data,
                     shard_data_sizes,
-                    _bfp_utils.get_dram_alignment(device),
+                    ttnn.get_dram_alignment(device),
                     memory_config,
                     device,
                     shard_mapping,
@@ -1361,7 +1361,7 @@ class CompressedTensor:
         self, all_shard_data, all_shard_sizes, memory_config, assignment_memory_config, device
     ):
         """Create per-device per-core tensors using to_single_device."""
-        alignment = _bfp_utils.get_dram_alignment(device)
+        alignment = ttnn.get_dram_alignment(device)
 
         for coord in self._iter_mesh_coords():
             shard_mapping = self._per_device_shard_mapping[coord]
@@ -1530,7 +1530,7 @@ class CompressedTensor:
             assign_shard_mapping = shard_mapping
 
         buffer_type = assign_memory_config.buffer_type if assign_memory_config else memory_config.buffer_type
-        alignment = _bfp_utils.get_dram_alignment(device)
+        alignment = ttnn.get_dram_alignment(device)
         assignment_per_core = {}
 
         for core, page_indices in assign_shard_mapping:

@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-import pytest
 from helpers.format_config import DataFormat
 from helpers.golden_generators import (
     TILE_DIMENSIONS,
@@ -16,6 +15,7 @@ from helpers.llk_params import (
     Transpose,
 )
 from helpers.param_config import (
+    generate_perf_input_dimensions,
     get_num_blocks_and_num_tiles_in_block,
     input_output_formats,
     parametrize,
@@ -40,21 +40,15 @@ UNPACK_TRANSPOSE_SWEEP = {
     ),
     "unpack_transpose_faces": [Transpose.No, Transpose.Yes],
     "unpack_transpose_within_face": [Transpose.No, Transpose.Yes],
-    "input_dimensions": [[128, 128]],
+    # 8 tiles fill one half-Dest section (the Quasar perf tile count); 16 tiles
+    # span two sections, so packing the second block is checked against the golden.
+    "input_dimensions": generate_perf_input_dimensions(
+        DestAccumulation.No, DestSync.Half
+    )[:1]
+    + [[128, 128]],
     # Tiles between unpack_A_init calls: 0 inits once, 1 before every tile, 2 before every other tile.
     "unpack_reinit_period": [0, 1, 2],
 }
-
-
-def _skip_unsupported(
-    unpack_transpose_faces,
-    unpack_transpose_within_face,
-):
-    if (
-        unpack_transpose_faces == Transpose.No
-        and unpack_transpose_within_face == Transpose.No
-    ):
-        pytest.skip("At least one unpack transpose mode must be enabled")
 
 
 def _transpose_golden(
@@ -107,11 +101,6 @@ def _run_unpack_transpose(
     loop_factor=1,
     unpack_reinit_period=0,
 ):
-    _skip_unsupported(
-        unpack_transpose_faces,
-        unpack_transpose_within_face,
-    )
-
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
     if run_types is None:

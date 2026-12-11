@@ -142,6 +142,21 @@ inline void compute_single_stage_noc_addrs(
 }
 
 /**
+ * @brief The block of the first remote coordinate compute_single_stage_noc_addrs or the first stage of
+ *        compute_two_stage_noc_addrs produces. Both start the walk at this core's own block, so remote
+ *        coordinate k belongs to block (first + k) % N, N the number of first-stage remote workers (for
+ *        the two-stage reduce, the length of the row or column the first stage walks).
+ */
+template <bool row_major, bool use_two_stage_reduce>
+inline uint32_t first_remote_block(
+    uint32_t start_core_x, uint32_t start_core_y, uint32_t num_cores_x, uint32_t num_cores_y) {
+    if constexpr (use_two_stage_reduce) {
+        return row_major ? start_core_x : start_core_y;
+    }
+    return row_major ? start_core_y * num_cores_x + start_core_x : start_core_x * num_cores_y + start_core_y;
+}
+
+/**
  * @brief Read a block of tiles from remote memory
  * to L1 for an input buffer. Reserves space for a full
  * block of tiles for synchronization purposes, but

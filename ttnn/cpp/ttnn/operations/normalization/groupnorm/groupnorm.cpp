@@ -276,7 +276,9 @@ Tensor group_norm(
     std::optional<int> num_out_blocks,
     const std::optional<DeviceComputeKernelConfig> compute_kernel_config,
     const std::optional<Tensor>& negative_mask,
-    bool use_welford) {
+    bool use_welford,
+    const std::optional<Tensor>& mean,
+    const std::optional<Tensor>& rstd) {
     if (input_tensor.layout() == Layout::TILE and inplace.has_value()) {
         TT_FATAL(
             !inplace.value(),
@@ -350,6 +352,7 @@ Tensor group_norm(
 
     // For 0V tensors
     if (input_tensor.logical_volume() == 0) [[unlikely]] {
+        TT_FATAL(!mean.has_value() && !rstd.has_value(), "group_norm mean/rstd are not supported for an empty input");
         return ttnn::clone(input_tensor, /*dtype=*/std::nullopt, memory_config, /*compute_kernel_config=*/std::nullopt);
     }
 
@@ -535,7 +538,10 @@ Tensor group_norm(
             beta,
             effective_input_mask,
             negative_mask,
-            synthesize_negative_mask);
+            synthesize_negative_mask,
+            // Passed so the device op rejects them: the sharded kernels cannot write mean/rstd.
+            mean,
+            rstd);
     }
 
     const uint32_t per_batch_hw = input_padded_shape[1] * input_padded_shape[2];
@@ -625,7 +631,9 @@ Tensor group_norm(
         effective_input_mask,
         negative_mask,
         // The interleaved factories have no negative-mask code path at all.
-        /*synthesize_negative_mask=*/false);
+        /*synthesize_negative_mask=*/false,
+        mean,
+        rstd);
     if (untilize_out_on_host) {
         output = ttnn::to_layout(output, Layout::ROW_MAJOR);
     }
