@@ -7,6 +7,7 @@ import torch
 
 import ttnn
 from models.experimental.ops.quasar.gpt_oss.config import MeshConfig
+from models.experimental.ops.quasar.gpt_oss.tt import prefetch
 from models.experimental.ops.quasar.gpt_oss.utils.general_utils import get_cache_file_name
 from models.experimental.ops.quasar.gpt_oss.utils.substate import substate
 
@@ -144,6 +145,16 @@ def load_attention_weights(
     col_mesh_mapper = mesh_config.column_parallel(mesh_device)
     row_mesh_mapper = mesh_config.row_parallel(mesh_device)
 
+    local_qkv_dim = (config.num_heads + 2 * config.num_kv_heads) * config.head_dim // mesh_config.tp
+    local_q_dim = (config.num_heads * config.head_dim) // mesh_config.tp
+    o_proj_width = padded_local_hidden * mesh_config.tp if (o_proj_pad_size > 0 and mesh_config.tp > 1) else hidden_size
+    wqkv_mem_cfg = prefetch.weight_memory_config_for_load(
+        mesh_device, (1, 1, hidden_size, local_qkv_dim), weight_dtype, grouped=False
+    )
+    o_proj_mem_cfg = prefetch.weight_memory_config_for_load(
+        mesh_device, (local_q_dim, o_proj_width), weight_dtype, grouped=False
+    )
+
     # Load QKV weight
     wqkv = ttnn.as_tensor(
         qkv_cat,
@@ -152,7 +163,7 @@ def load_attention_weights(
         dtype=weight_dtype,
         mesh_mapper=col_mesh_mapper,
         cache_file_name=get_cache_file_name(tensor_cache_path, "wqkv"),
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        memory_config=wqkv_mem_cfg,
     )
 
     wqkv_bias = ttnn.as_tensor(
@@ -172,7 +183,7 @@ def load_attention_weights(
         dtype=weight_dtype,
         mesh_mapper=row_mesh_mapper,
         cache_file_name=get_cache_file_name(tensor_cache_path, f"o_proj{o_proj_cache_suffix}"),
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        memory_config=o_proj_mem_cfg,
     )
 
     o_proj_bias_tt = ttnn.as_tensor(

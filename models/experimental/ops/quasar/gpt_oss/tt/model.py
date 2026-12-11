@@ -219,13 +219,16 @@ class Model:
                 )
         else:
             lm_head_weight = None
+        lm_head_mem_cfg = prefetch.weight_memory_config_for_load(
+            mesh_device, (hf_config.hidden_size, per_device_padded), ttnn.bfloat8_b, grouped=False
+        )
         self.lm_head_weight = ttnn.as_tensor(
             lm_head_weight,
             device=mesh_device,
             layout=ttnn.TILE_LAYOUT,
             dtype=ttnn.bfloat8_b,
             cache_file_name=get_cache_file_name(tensor_cache_path, "lm_head_padded_pow2.weight"),
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            memory_config=lm_head_mem_cfg,
             mesh_mapper=self.mesh_config.column_parallel(mesh_device),
         )
         prepared_lm_head = prefetch.prepare_dense_weight(self.lm_head_weight)

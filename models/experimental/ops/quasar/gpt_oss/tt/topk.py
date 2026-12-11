@@ -56,13 +56,16 @@ class TopKRouter:
         self.tensor_cache_path = tensor_cache_path
         torch_weight = state_dict["weight"].transpose(0, 1) if state_dict else None
         torch_bias = state_dict["bias"].unsqueeze(0) if state_dict else None
+        router_weight_mem_cfg = prefetch.weight_memory_config_for_load(
+            mesh_device, (self.hidden_dim, self.num_experts), ttnn.bfloat16, grouped=False
+        )
         self.weight = ttnn.as_tensor(
             torch_weight,
             device=mesh_device,
             layout=ttnn.TILE_LAYOUT,
             dtype=ttnn.bfloat16,
             cache_file_name=get_cache_file_name(tensor_cache_path, "weight"),
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            memory_config=router_weight_mem_cfg,
         )
         self.bias = ttnn.as_tensor(
             torch_bias,

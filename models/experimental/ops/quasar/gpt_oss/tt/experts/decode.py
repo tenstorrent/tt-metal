@@ -4,9 +4,11 @@
 """Decode forward pass for experts (seq_len=1)."""
 
 import ttnn
+from models.common.utility_functions import is_quasar
 from models.experimental.ops.quasar.gpt_oss.config import Mode
 
 from models.experimental.ops.quasar.gpt_oss.tt import prefetch
+from models.experimental.ops.quasar.gpt_oss.utils.quasar_dtype import resolve_quasar_dtype
 
 from .config import ExpertConfig, ProgramConfig
 from .operations import apply_expert_parallel_allreduce, apply_swiglu, apply_tensor_parallel_allreduce
@@ -33,21 +35,23 @@ def down_output_memory_config(down_input, output_width, mesh_device):
     return ttnn.L1_MEMORY_CONFIG
 
 
-def gate_up_output_memory_config(num_experts, width, mesh_device):
+def gate_up_output_memory_config(num_experts, width, mesh_device, dtype=ttnn.bfloat8_b):
     """Memory config for the gate and up projection outputs: SRAM, unless they do not fit there.
 
-    Each output is `[1, num_experts, 32, width]` in bfloat8_b, interleaved over every core's SRAM bank. `gate` and
+    Each output is `[1, num_experts, 32, width]`, interleaved over every core's SRAM bank. `gate` and
     `up` are live together, and SwiGLU adds two more temporaries of the same size (`gate_alpha`, `gate_sigmoid`), so
-    four such tensors must fit. On a small device (for example 2 cores) they take more than a bank holds and push
-    the SRAM allocations down into the region the next op's circular buffers need, so they go to DRAM. Half a
-    bank is the limit, which leaves the other half for the op's circular buffers and other live tensors.
+    four such tensors must fit. On a small device (for example Saturn's 1x3 3 MiB L1 grid) they take more than a bank
+    holds and push the SRAM allocations down into the region the next op's circular buffers need, so they go to DRAM.
+    Half a bank is the limit, which leaves the other half for the op's circular buffers and other live tensors.
     """
     grid = mesh_device.compute_with_storage_grid_size()
     num_banks = grid.x * grid.y
-    tile_h = tile_w = 32
-    bfloat8_b_tile_bytes = tile_h * tile_w + 64  # 1 byte per element plus the shared exponents
+    tile_w = 32
+    # On Quasar, block-float requests (bfloat8_b / bfloat4_b) map to bfloat16 or opt-in native MX formats.
+    effective_dtype = resolve_quasar_dtype(dtype) if is_quasar() else dtype
+    tile_bytes = prefetch._tile_bytes(effective_dtype)
     tiles = num_experts * (-(-width // tile_w))
-    tensor_bytes = tiles * bfloat8_b_tile_bytes
+    tensor_bytes = tiles * tile_bytes
     l1_bank_size = ttnn._ttnn.reports.get_device_info(mesh_device).l1_bank_size
     if 4 * tensor_bytes / num_banks > l1_bank_size / 2:
         return ttnn.DRAM_MEMORY_CONFIG
@@ -113,7 +117,7 @@ def decode_forward(
     output_tile = ttnn.Tile([32, 32])
 
     gate_up_memory_config = gate_up_output_memory_config(
-        config.num_experts, weights.intermediate_size_per_device, mesh_device
+        config.num_experts, weights.intermediate_size_per_device, mesh_device, dtype=activation_dtype
     )
 
     # Gate projection
