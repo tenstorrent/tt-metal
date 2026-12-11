@@ -928,7 +928,7 @@ class OpenVDNLinearBranch(Module):
             transition, injection = kernels.delta_solve(a, b, alpha, max_eig=1.0 + per_frame, split_transition=True)
         else:
             transition, injection = self.factor_apply(alpha, a, b, max_eig=1.0 + per_frame)
-        if stats_l1:
+        if stats_l1 and not a.kept:
             ttnn.deallocate(a.buffer)
         mark("inverse")
         if split_scan:

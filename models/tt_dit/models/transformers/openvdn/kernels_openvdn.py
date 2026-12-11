@@ -376,25 +376,39 @@ def frame_statistics(
         assert row0 + (frames - 1) * stride + rows <= beta.shape[-2], f"frame_statistics: beta {beta.shape} too short"
         beta_layout = (row0 // TILE, stride // TILE, math.ceil(beta.shape[-1] / TILE), heads, beta.shape[-1])
     if l1_out:
-        plan = _frame_stats_plan(device, frames * heads, rt // chunk, spread)
-        table, slots = _stats_owner_table(device, plan, frames * heads)
+        # The owner table depends only on the plan (shapes and options): computed once.
+        table_key = (id(device), frames * heads, rt // chunk, spread)
+        if table_key not in _stats_tables:
+            plan = _frame_stats_plan(device, frames * heads, rt // chunk, spread)
+            _stats_tables[table_key] = (device, *_stats_owner_table(device, plan, frames * heads))
+        table, slots = _stats_tables[table_key][1:]
         grid = device.compute_with_storage_grid_size()
         words = slots * 2 * 16 * FP32_TILE_BYTES // 4
-        out = ttnn.allocate_tensor_on_device(
-            ttnn.Shape([grid.x * grid.y, words]),
-            ttnn.uint32,
-            ttnn.ROW_MAJOR_LAYOUT,
-            device,
-            ttnn.MemoryConfig(
-                ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-                ttnn.BufferType.L1,
-                ttnn.ShardSpec(
-                    ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))]),
-                    [1, words],
-                    ttnn.ShardOrientation.ROW_MAJOR,
+        # OPENVDN_STATS_L1_KEEP=1: one buffer kept for every call (no allocation per call; its L1 held throughout).
+        keep = os.environ.get("OPENVDN_STATS_L1_KEEP", "0") == "1"
+        buffer_key = (id(device), words)
+        if keep and buffer_key in _stats_buffers:
+            out = _stats_buffers[buffer_key][1]
+        else:
+            out = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([grid.x * grid.y, words]),
+                ttnn.uint32,
+                ttnn.ROW_MAJOR_LAYOUT,
+                device,
+                ttnn.MemoryConfig(
+                    ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+                    ttnn.BufferType.L1,
+                    ttnn.ShardSpec(
+                        ttnn.CoreRangeSet(
+                            [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))]
+                        ),
+                        [1, words],
+                        ttnn.ShardOrientation.ROW_MAJOR,
+                    ),
                 ),
-            ),
-        )
+            )
+            if keep:
+                _stats_buffers[buffer_key] = (device, out)
         a = b = out
     else:
         a, b = _empty(device, [frames, heads, 128, 128]), _empty(device, [frames, heads, 128, 128])
@@ -456,14 +470,23 @@ def frame_statistics(
     io += [] if l1_out else [b]
     ttnn.generic_op(io, mesh)
     if l1_out:
-        return StatsL1(a, table, [frames, heads, 128, 128])
+        return StatsL1(a, table, [frames, heads, 128, 128], keep)
     return a, b
 
 
-class StatsL1(collections.namedtuple("StatsL1", "buffer table shape")):
+#: `_stats_owner_table` results by plan; the device is held so its id is not reused.
+_stats_tables: dict[tuple, tuple] = {}
+
+
+#: kept `StatsL1` buffers (OPENVDN_STATS_L1_KEEP) by device and size; the device is held so its id is not reused.
+_stats_buffers: dict[tuple, tuple] = {}
+
+
+class StatsL1(collections.namedtuple("StatsL1", "buffer table shape kept")):
     """A and B of `frame_statistics(..., l1_out=True)` in the L1 of the cores that finished each unit: unit u's 32
     fp32 tiles (A row-major, then B) at `buffer`'s shard + 4096 (32 slot + t) on core `table[u]` = x | y << 8 | slot <<
-    16 (NoC coordinates). `shape` the statistics' `[F, H, 128, 128]`. Deallocate `buffer` once the solve ran."""
+    16 (NoC coordinates). `shape` the statistics' `[F, H, 128, 128]`. Unless `kept`, deallocate `buffer` once the
+    solve ran."""
 
 
 def _stats_owner_table(device, plan, units: int) -> tuple[list[int], int]:

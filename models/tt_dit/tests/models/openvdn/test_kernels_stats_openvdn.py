@@ -194,14 +194,28 @@ def test_frame_stats_l1_kernel(mesh_device):
     stats = kernels.frame_statistics(features, None, beta, beta_rows=(0, slot), l1_out=True)
     _, j_dram = kernels.delta_solve(a, b, None, max_eig=1009.0)
     _, j_l1 = kernels.delta_solve(stats, None, None, max_eig=1009.0)
-    ttnn.deallocate(stats.buffer)
+    if not stats.kept:
+        ttnn.deallocate(stats.buffer)
     assert bool((ttnn.to_torch(j_dram) == ttnn.to_torch(j_l1)).all()), "solve from L1 statistics differs"
 
     def run_stats(l1_out):
         if l1_out:
-            ttnn.deallocate(kernels.frame_statistics(features, None, beta, beta_rows=(0, slot), l1_out=True).buffer)
+            stats = kernels.frame_statistics(features, None, beta, beta_rows=(0, slot), l1_out=True)
+            if not stats.kept:
+                ttnn.deallocate(stats.buffer)
         else:
             kernels.frame_statistics(features, None, beta, beta_rows=(0, slot))
+
+    for l1_out, keep in ((False, "0"), (True, "0"), (True, "1")):  # eager: host time per call
+        os.environ["OPENVDN_STATS_L1_KEEP"] = keep
+        run_stats(l1_out)
+        ttnn.synchronize_device(mesh_device)
+        t0 = time.perf_counter()
+        for _ in range(10):
+            run_stats(l1_out)
+        ttnn.synchronize_device(mesh_device)
+        logger.info(f"frame_stats_l1 eager l1_out={l1_out} keep={keep}: {(time.perf_counter() - t0) * 1e2:.4f} ms per call")
+    del os.environ["OPENVDN_STATS_L1_KEEP"]
 
     for name, env in _env_variants():
         l1_out = env.get("OPENVDN_STATS_TEST_L1_OUT") == "1"
