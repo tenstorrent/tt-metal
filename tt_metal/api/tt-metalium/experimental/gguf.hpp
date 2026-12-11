@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 #include <vector>
 
 #include <tt_stl/span.hpp>
@@ -45,6 +46,9 @@ struct GgufTraits {
 };
 
 const GgufTraits& gguf_traits(DataType dtype);
+
+// The name of a GGUF dtype, as DataType's operator<< prints it ("DataType::GGUF_Q4_K").
+std::string_view gguf_name(DataType dtype);
 
 // Records (K groups of one N tile) per page of a GGUF tensor with K rows: Q4_0 and Q4_1 store up to 4 consecutive K
 // groups of an N tile in one page (the largest of 4, 2, 1 that divides the groups), so that a page is one contiguous
