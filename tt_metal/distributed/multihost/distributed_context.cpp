@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <mutex>
@@ -15,7 +14,6 @@
 #include <unistd.h>
 #include <string_view>
 #include <typeinfo>
-#include <thread>
 
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
@@ -89,24 +87,23 @@ void rank_process::teardown(ExitMode mode) {
 }
 
 void rank_process::install_termination_handler(bool python_handles_stop) {
-    if (std::getenv("TT_METAL_SIMULATOR") == nullptr) {
-#if defined(OPEN_MPI)
-        MPIContext::owner_handles_stop = python_handles_stop;
-#else
-        (void)python_handles_stop;
-#endif
-        rank_control::install_stop_handler([] {
-#if defined(OPEN_MPI)
-            while (MPIContext::interruptible_waits.load() && !MPIContext::owner_handles_stop.load()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-            if (MPIContext::owner_handles_stop.load()) {
-                return;  // The owner unwinds its own stack and closes the mesh.
-            }
-#endif
-            teardown();
-        });
+    if (std::getenv("TT_METAL_SIMULATOR") != nullptr) {
+        return;
     }
+#if defined(OPEN_MPI)
+    if (use_mpi()) {
+        MPIContext::install_stop_handler(python_handles_stop);
+        return;
+    }
+#endif
+    // Reinstallation can hand STOP back to native code during interpreter shutdown.
+    static std::atomic<bool> owner_handles_stop;
+    owner_handles_stop = python_handles_stop;
+    rank_control::install_stop_handler([] {
+        if (!owner_handles_stop.load()) {
+            teardown();
+        }
+    });
 }
 
 /* -------------------- factory for generic interface --------------------- */
