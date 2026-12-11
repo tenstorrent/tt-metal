@@ -1121,9 +1121,9 @@
       "sc1_4x4": {
         "probe": "@8k",
         "14kw": {
-          "chunk_time_ms": 274,
-          "throughput_tok_s": 17690,
-          "ttft_s": 0.571
+          "chunk_time_ms": 272,
+          "throughput_tok_s": 17800,
+          "ttft_s": 0.567
         },
         "margin": {
           "@8k": {
