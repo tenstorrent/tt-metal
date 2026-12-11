@@ -284,9 +284,9 @@ case "${MODEL}" in
     # a chunk's time does not depend on the slot count. Capacity on the MoE block, each stage alone on one 8x4 galaxy
     # with real weights and the 1M request: G1 binds (35 fits, 36 runs out on the DSA indexer score buffer at trace
     # capture), G2 fits 37, and 32 fits on all four stages.
-    # Gated on perf_baselines.json glm54/sc4 at @1020k (throughput and TTFT, two-sided). No chunk_time: the summary
-    # does not split a looped model's acks by stage. Still demand a measurement, so a run that measured nothing
-    # cannot pass green.
+    # Gated on perf_baselines.json glm54/sc4 at @1020k (throughput and TTFT, two-sided). The summary reports chunk_time
+    # per stage (each rank logs the ids its passes ack under), but it is not gated yet: glm54 has no chunk_time
+    # baseline. Still demand a measurement, so a run that measured nothing cannot pass green.
     REQUIRE_TPS="${PREFILL_REQUIRE_TPS:-1}"
     # Four galaxies bring up 106 traced layer passes: all 4 ranks entered the request loop 235 s after launch in run
     # 45418316719 (d20054ac6ca, TtMoe). The MoE block lays out each layer's routed experts at the first forward, which
