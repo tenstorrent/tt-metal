@@ -10,6 +10,7 @@
 // own NoC.
 
 #include <array>
+#include <optional>
 #include <tuple>
 
 #include "api/dataflow/dataflow_api.h"
@@ -56,6 +57,7 @@ void kernel_main() {
     DataflowBuffer cb_values_obj(dfb::values);
     DataflowBuffer cb_weights_obj(dfb::weights);
     DataflowBuffer cb_partials_odd_obj(dfb::partials_odd);
+    std::optional<DataflowBufferAnyPattern> cb_mask_obj;
     auto stats_accessor = TensorAccessor(tensor::stats);
     auto partials_accessor = TensorAccessor(tensor::partials);
     auto closed_accessor = TensorAccessor(tensor::closed);
@@ -65,14 +67,14 @@ void kernel_main() {
         // holds it for every row.
         constexpr uint32_t cb_closed_mask =
             num_closed_sites > 0 ? uint32_t{*dfb::get_token_if_present<"closed_mask">()} : 0;
-        DataflowBuffer cb_mask_obj(*dfb::get_token_if_present<"closed_mask">());
-        cb_mask_obj.reserve_back(1);
-        dataflow_kernel_lib::zero_tile(cb_mask_obj);
+        cb_mask_obj.emplace(*dfb::get_token_if_present<"closed_mask">());
+        cb_mask_obj->reserve_back(1);
+        dataflow_kernel_lib::zero_tile(*cb_mask_obj);
         for (uint32_t col = 1; col <= num_closed_sites; ++col) {
             dataflow_kernel_lib::fill_tile_column<cb_closed_mask, uint32_t>(
-                cb_mask_obj.get_write_ptr(), col, 0x3F800000);
+                cb_mask_obj->get_write_ptr(), col, 0x3F800000);
         }
-        cb_mask_obj.push_back(1);
+        cb_mask_obj->push_back(1);
     }
 
     for_each_attn_res_block_mix_item([&](const AttnResBlockMixItem& item) {

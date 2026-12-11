@@ -104,6 +104,9 @@ void kernel_main() {
     // DFB entry size, NOT get_tile_size(): in ROW_MAJOR a page is one token row, and a tile-size read
     // overruns the DFB. The writer derives its page bytes the same way.
     const uint32_t src_page_bytes = cb_in0.get_entry_size();
+#if HAS_SCALED && TILED_ROPE
+    DataflowBuffer rope_cb(dfb::rope);
+#endif
 
     const uint32_t num_blocks = HAS_ROPE ? num_pages : num_pages / Wt;
     for (uint32_t block = 0; block < num_blocks; ++block) {
@@ -145,7 +148,6 @@ void kernel_main() {
             }
 #if TILED_ROPE
             constexpr uint32_t rope_tiles = get_arg(args::rope_wt);
-            DataflowBuffer rope_cb(dfb::rope);
             rope_cb.reserve_back(rope_tiles);
             read_pages(noc, rope, rope_cb, source_row * rope_tiles, rope_tiles, rope_cb.get_tile_size());
             noc.async_read_barrier();
