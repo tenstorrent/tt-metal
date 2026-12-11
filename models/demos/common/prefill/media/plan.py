@@ -10,8 +10,6 @@ from typing import Callable, NamedTuple
 import numpy as np
 import torch
 
-import ttnn
-from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk
 
 
@@ -27,35 +25,6 @@ def _positions(chunk_start: int, sp: int, chunk_local: int) -> torch.Tensor:
     return (local_row // chunk_local) * chunk_global + chip * chunk_local + local_row % chunk_local
 
 
-def next_table_height(height: int) -> int:
-    return math.ceil(int(height * 1.25) / ttnn.TILE_SIZE) * ttnn.TILE_SIZE
-
-
-def table_height(rows: int) -> int:
-    """Snap a media table's height up a ~1.25x ladder of whole tiles: 32, 64, 96, 128, 160, 224, ...
-
-    k moves with how many images a forward names, so an exact height would compile a new program for
-    every image count and could never be preallocated. Snapping leaves a few shapes the program cache hits
-    and compile() can warm. From 97 rows up, padding stays under ~30% of the table; smaller tables are whole tiles."""
-    height = ttnn.TILE_SIZE
-    while height < rows:
-        height = next_table_height(height)
-    return height
-
-
-def warm_media_refs(sp: int, chunk: int, n_chunks: int, by_position: bool) -> list[tuple[int, list[MediaRef]]]:
-    """(height, refs) for every table height a forward of n_chunks chunks can reach. Each height gets the
-    smallest image token count that lands in it, as stub-keyed refs filling chunks 0, 1, ... in turn. by_position
-    fills only the first chip's positions of each chunk, the most one SP row can be given."""
-    per_chunk = chunk // sp if by_position else chunk
-    height, below, plan = ttnn.TILE_SIZE, 0, []
-    while (n := max(1, below if by_position else sp * below)) <= n_chunks * per_chunk:
-        sizes = [min(per_chunk, n - k * per_chunk) for k in range(math.ceil(n / per_chunk))]
-        plan.append((height, [MediaRef(k, 0, m, stub_media_key(m, k)) for k, m in enumerate(sizes)]))
-        height, below = next_table_height(height), height
-    return plan
-
-
 class Run(NamedTuple):
     sp_row: int
     slot: int  # first table slot; slot 0 is the zero row
@@ -64,7 +33,6 @@ class Run(NamedTuple):
 
 @dataclass(frozen=True)
 class SplicePlan:
-    height: int
     lookup: torch.Tensor  # [sp, s_total] (2D) or [sp, s_local] (1D) int32, uploaded as uint32; 0 = keep the token
     is_img: torch.Tensor  # [s_total] bool
     runs: list[Run]
@@ -80,7 +48,6 @@ def plan_media_splice(
 ) -> SplicePlan:
     """Where each image row of a forward goes: runs of consecutive rows from rows_of at table slots 1.. of an SP
     row, and a lookup into them (0 = keep the token), in the forward's chip-major token order (_positions).
-    height is table_height(k + 1), so forwards share a few table shapes.
 
     2D (vocab sharded over SP): each image row goes to one SP row, and the reduce-scatter sums it into place.
     by_position (1D, no reduce-scatter): each image row goes to the SP row holding its position, and lookup is
@@ -120,7 +87,6 @@ def plan_media_splice(
         per_row = max(1, math.ceil(flats.numel() / sp))
         sp_row, slot = order // per_row, order % per_row + 1
 
-    height = table_height(int(slot.max()) + 1 if slot.numel() else 1)
     lookup = torch.zeros(sp, s_total // sp if by_position else s_total, dtype=torch.int32)
     is_img = torch.zeros(s_total, dtype=torch.bool)
     if by_position:
@@ -137,4 +103,4 @@ def plan_media_splice(
     for a, b in zip(starts, starts[1:] + [flats.numel()]):
         first = int(row_in_ref[a])
         runs.append(Run(int(sp_row[a]), int(slot[a]), ref_rows[int(ref_id[a])][first : first + b - a]))
-    return SplicePlan(height, lookup, is_img, runs)
+    return SplicePlan(lookup, is_img, runs)
