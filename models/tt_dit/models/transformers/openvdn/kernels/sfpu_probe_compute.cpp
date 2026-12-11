@@ -22,6 +22,8 @@
 
 #ifdef TRISC_MATH
 #include "llk_math_eltwise_unary_sfpu_macros.h"
+// The JIT kernel cache keys on this file, not its includes: bump VDN_SFPU_VERSION with every vdn_sfpu.h change.
+#define VDN_SFPU_VERSION 2
 #include "vdn_sfpu.h"
 
 namespace ckernel::sfpu {
