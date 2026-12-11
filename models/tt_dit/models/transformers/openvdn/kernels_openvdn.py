@@ -475,7 +475,8 @@ def readout_fused(
     frame_stride: int,
     lofi_lo: bool = False,
     skip: int = 0,
-    fast_silu: bool = False,
+    q_batch: int = 2,
+    w_batch: int = 2,
 ) -> ttnn.Tensor:
     """The readout from the raw q rows, one launch: per (frame, head) and 32-row block, the q features
     `bf16(l2_normalize(silu(q)))`, then `RMSNorm(q^ @ state^T) * w`, written token-major into `out` like `readout`.
@@ -485,13 +486,13 @@ def readout_fused(
     weight_rows: `[1, 1, 32, 128]` fp32 tiled, every row the norm weight. out: `[1, 1, R, h 128]` fp32.
     lofi_lo: the q^ x state-lo products at one fidelity phase (they are 2^-8 of the hi ones).
     skip: timing probes only, wrong results (bit mask: SiLU 1, norms 2, matmuls 4, state split SFPU 8).
-    fast_silu: the stock fp32 SiLU without its non-finite guards (argument of the exp clamped instead)."""
+    q_batch, w_batch: units per read barrier and per write flush."""
     device = q_rows.device()
     frames, heads = state.shape[0], state.shape[1]
     assert list(state.shape)[2:] == [128, 128] and state.dtype == ttnn.float32
     assert q_rows.dtype == ttnn.bfloat16 and q_rows.shape[-1] == heads * 128
     assert out.dtype == ttnn.float32 and list(out.shape)[-2:] == list(q_rows.shape)[-2:]
-    assert row0 % TILE == 0 and frame_stride % TILE == 0
+    assert row0 % TILE == 0 and frame_stride % TILE == 0 and 1 <= q_batch <= frame_stride // TILE
     assert row0 + frames * frame_stride <= q_rows.shape[-2], "frames past the end of q"
     rt = frame_stride // TILE
 
@@ -515,14 +516,14 @@ def readout_fused(
 
     f32, bf16 = ttnn.float32, ttnn.bfloat16
     cbs = [
-        _cb(0, bf16, 8, core_set),  # raw q, 2 units
-        _cb(1, f32, 8, core_set),  # state, fp32
+        _cb(0, bf16, 8 * q_batch, core_set),  # raw q, 2 read batches
+        _cb(1, f32, 16, core_set),  # state, fp32
         _cb(2, f32, 1, core_set),  # w face
         _cb(3, bf16, 16, core_set),  # state hi
         _cb(4, bf16, 16, core_set),  # state lo
         _cb(5, bf16, 4, core_set),  # q features
         _cb(6, f32, 4, core_set),  # norm weight rows (reader scratch)
-        _cb(16, f32, 8, core_set),  # out, 2 units
+        _cb(16, f32, 8 * w_batch, core_set),  # out, 2 write batches
     ]
     config = _compute_config([1, 2])
     config.dst_full_sync_en = True
@@ -531,7 +532,7 @@ def readout_fused(
             kernel_source=f"{KERNEL_DIR}/readout_fused_reader.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core_set,
-            compile_time_args=_accessor_args(q_rows, state, weight_rows),
+            compile_time_args=[q_batch] + _accessor_args(q_rows, state, weight_rows),
             runtime_args=reader_rt,
             config=ttnn.ReaderConfigDescriptor(),
         ),
@@ -539,7 +540,7 @@ def readout_fused(
             kernel_source=f"{KERNEL_DIR}/readout_fused_writer.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core_set,
-            compile_time_args=_accessor_args(out),
+            compile_time_args=[w_batch] + _accessor_args(out),
             runtime_args=writer_rt,
             config=ttnn.WriterConfigDescriptor(),
         ),
@@ -547,7 +548,7 @@ def readout_fused(
             kernel_source=f"{KERNEL_DIR}/readout_fused_compute.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core_set,
-            compile_time_args=[int(lofi_lo), skip, int(fast_silu)],
+            compile_time_args=[int(lofi_lo), skip],
             runtime_args=compute_rt,
             config=config,
         ),

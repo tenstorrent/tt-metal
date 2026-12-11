@@ -13,7 +13,7 @@
 //    16 ((r / 4) % 2) + c % 16], so the SFPU load of vector 4 t + 2 fc + p (face t / 2, row group 2 (t % 2) + fc,
 //    parity p) gives the weights of columns 32 t + 16 fc + 2 l + p in lane l of every row.
 //
-// Compile-time args: the tensor accessor args of q, state, w.
+// Compile-time args: Q_BATCH (units of q per read barrier), then the tensor accessor args of q, state, w.
 // Runtime args: q, state, w addresses, first unit, number of units, heads, RT, row_tile0, stride_tiles.
 
 #include <stdint.h>
@@ -30,7 +30,6 @@ constexpr uint32_t cb_w = 2;
 constexpr uint32_t cb_wrows = 6;
 constexpr uint32_t HEAD_TILES = 4;
 constexpr uint32_t STATE_TILES = 16;
-constexpr uint32_t STATE_PUSH = 4;
 constexpr uint32_t FACE_WORDS = 256;
 constexpr uint32_t FACE_COLS = 16;
 }  // namespace
@@ -46,7 +45,8 @@ void kernel_main() {
     const uint32_t row_tile0 = get_arg_val<uint32_t>(7);
     const uint32_t stride_tiles = get_arg_val<uint32_t>(8);
 
-    constexpr auto q_args = TensorAccessorArgs<0>();
+    constexpr uint32_t Q_BATCH = get_compile_time_arg_val(0);
+    constexpr auto q_args = TensorAccessorArgs<1>();
     constexpr auto s_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto w_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
 
@@ -94,32 +94,39 @@ void kernel_main() {
         w_buf.push_back(1);
     }
 
-    for (uint32_t u = first; u < first + count; ++u) {
-        const uint32_t group = u / rt_count;
-        if (u == first || u % rt_count == 0) {
-            for (uint32_t t0 = 0; t0 < STATE_TILES; t0 += STATE_PUSH) {
-                s_buf.reserve_back(STATE_PUSH);
-                for (uint32_t t = 0; t < STATE_PUSH; ++t) {
+    // Q_BATCH units of q (and the state of a group starting among them, first) per read barrier. A batch holds at
+    // most one group start (Q_BATCH <= RT); the state goes first so the compute's split never waits on q.
+    for (uint32_t u0 = first; u0 < first + count; u0 += Q_BATCH) {
+        const uint32_t n = (first + count - u0) < Q_BATCH ? (first + count - u0) : Q_BATCH;
+        for (uint32_t u = u0; u < u0 + n; ++u) {
+            if (u == first || u % rt_count == 0) {
+                const uint32_t group = u / rt_count;
+                s_buf.reserve_back(STATE_TILES);
+                for (uint32_t t = 0; t < STATE_TILES; ++t) {
                     noc.async_read(
-                        s,
-                        s_buf,
-                        s_bytes,
-                        {.page_id = group * STATE_TILES + t0 + t},
-                        {.offset_bytes = t * s_bytes});
+                        s, s_buf, s_bytes, {.page_id = group * STATE_TILES + t}, {.offset_bytes = t * s_bytes});
                 }
                 noc.async_read_barrier();
-                s_buf.push_back(STATE_PUSH);
+                s_buf.push_back(STATE_TILES);
             }
         }
-        const uint32_t f = group / heads;
-        const uint32_t head = group % heads;
-        const uint32_t row_tile = row_tile0 + f * stride_tiles + u % rt_count;
-        q_buf.reserve_back(HEAD_TILES);
-        for (uint32_t c = 0; c < HEAD_TILES; ++c) {
-            noc.async_read(
-                q, q_buf, q_bytes, {.page_id = row_tile * col_tiles + head * HEAD_TILES + c}, {.offset_bytes = c * q_bytes});
+        q_buf.reserve_back(n * HEAD_TILES);
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t u = u0 + i;
+            const uint32_t group = u / rt_count;
+            const uint32_t f = group / heads;
+            const uint32_t head = group % heads;
+            const uint32_t row_tile = row_tile0 + f * stride_tiles + u % rt_count;
+            for (uint32_t c = 0; c < HEAD_TILES; ++c) {
+                noc.async_read(
+                    q,
+                    q_buf,
+                    q_bytes,
+                    {.page_id = row_tile * col_tiles + head * HEAD_TILES + c},
+                    {.offset_bytes = (i * HEAD_TILES + c) * q_bytes});
+            }
         }
         noc.async_read_barrier();
-        q_buf.push_back(HEAD_TILES);
+        q_buf.push_back(n * HEAD_TILES);
     }
 }

@@ -17,8 +17,7 @@
 // DST full-sync, fp32: 8 tiles. Slots 0..3 the unit's 4 column tiles; slot 4 the w face (see the reader) in
 // phase B; slots 4..7 the lo parts in the split.
 //
-// Compile-time args: LOFI_LO (the lo matmuls at one fidelity phase), SKIP (timing probes, see kernel_main),
-// FAST_SILU (vdn_silu4 instead of silu_tile).
+// Compile-time args: LOFI_LO (the lo matmuls at one fidelity phase), SKIP (timing probes, see kernel_main).
 // Runtime args: number of units, first unit, RT.
 
 #include <cstdint>
@@ -35,7 +34,6 @@
 
 #ifdef TRISC_MATH
 #include "ckernel_sfpu_rsqrt.h"
-#include "ckernel_sfpu_sigmoid.h"
 #include "experimental/llk_sfpu/ckernel_sfpu_row_common.h"
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 #include "sfpi.h"
@@ -114,26 +112,6 @@ __attribute__((noinline)) void vdn_row_norm() {
     norm_rows<RMS, 1>(3);
 }
 
-// silu of DST tiles 0..3 in place: the stock fp32 path (x / (1 + exp(-x)), Juffa exp, two Newton steps) without
-// its non-finite guards. The argument of the exp is clamped to 80, so the exp cannot overflow and 1 + exp(-x) is a
-// finite normal >= 1 (silu(x) below x = -80 is under 1e-33 either way). Needs sigmoid_init<false>'s constants
-// (Prgm0 = 2, Prgm1 = 1/ln2).
-__attribute__((noinline)) void vdn_silu4() {
-    const sfpi::vFloat neg_ln2_hi = EXP_FP32_NEG_LN2_HI;
-    const sfpi::vFloat p0 = EXP_FP32_P0;
-    // Tiles 0..3 are vectors 0..127 in order.
-#pragma GCC unroll 2
-    for (int v = 0; v < 4 * TILE_VECS; ++v) {
-        const sfpi::vFloat x = sfpi::dst_reg[0];
-        sfpi::vFloat a = -x;
-        v_if(a > 80.0f) { a = 80.0f; }
-        v_endif;
-        const sfpi::vFloat e = _sfpu_exp_fp32_accurate_<true>(a, sfpi::vConstFloatPrgm1, neg_ln2_hi, p0, EXP_FP32_P1);
-        sfpi::dst_reg[0] = x * sfpu_reciprocal_iter<2, true>(1.0f + e);
-        sfpi::dst_reg++;
-    }
-}
-
 // DST tiles 0..3 -> hi in place, lo in tiles 4..7.
 __attribute__((noinline)) void vdn_split_bf16() {
 #pragma GCC unroll 1
@@ -184,15 +162,11 @@ FORCE_INLINE void pack_tiles(uint32_t first_dst, uint32_t n, uint32_t cb) {
 
 FORCE_INLINE void sqrt_consts() { MATH((ckernel::sfpu::sqrt_init<false>())); }
 
-template <bool SKIP_SFPU, bool W_FIRST>
+template <bool SKIP_SFPU>
 FORCE_INLINE void split_state() {
     for (uint32_t t0 = 0; t0 < STATE_TILES; t0 += STATE_PUSH) {
         cb_wait_front(cb_s, STATE_PUSH);
         tile_regs_acquire();
-        if constexpr (W_FIRST) {
-            copy_init_for(cb_w);
-            copy_to(cb_w, 0, 4);
-        }
         copy_init_for(cb_s);
         for (uint32_t t = 0; t < STATE_PUSH; ++t) {
             copy_to(cb_s, t, t);
@@ -217,17 +191,14 @@ void kernel_main() {
     const uint32_t rt_count = get_arg_val<uint32_t>(2);
     constexpr bool LOFI_LO = get_compile_time_arg_val(0) != 0;
     // Timing probes only (wrong results): skip the SiLU (1), both norms (2), the matmuls (4), the split's SFPU (8).
-    // Ordering experiments (results valid): w face copied after the matmuls (16), a w copy first in each split
-    // batch (32).
     constexpr uint32_t SKIP = get_compile_time_arg_val(1);
-    constexpr bool FAST_SILU = get_compile_time_arg_val(2) != 0;
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_qn, cb_hi, cb_out);
     cb_wait_front(cb_w, 1);
 
     for (uint32_t u = first; u < first + count; ++u) {
         if (u == first || u % rt_count == 0) {
-            split_state<(SKIP & 8) != 0, (SKIP & 32) != 0>();
+            split_state<(SKIP & 8) != 0>();
             cb_wait_front(cb_hi, STATE_TILES);
             cb_wait_front(cb_lo, STATE_TILES);
         }
@@ -239,11 +210,7 @@ void kernel_main() {
         for (uint32_t c = 0; c < HEAD_TILES; ++c) {
             copy_to(cb_q, c, c);
         }
-        if constexpr (FAST_SILU && !(SKIP & 1)) {
-            MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-            MATH((ckernel::sfpu::sigmoid_init<false>()));
-            MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_silu4, 0, VectorMode::RC_custom)));
-        } else if constexpr (!(SKIP & 1)) {
+        if constexpr (!(SKIP & 1)) {
             silu_tile_init();
             for (uint32_t c = 0; c < HEAD_TILES; ++c) {
                 silu_tile(c);
@@ -262,10 +229,6 @@ void kernel_main() {
         // Phase B: q^ state^T, RMSNorm, w.
         cb_wait_front(cb_qn, HEAD_TILES);
         tile_regs_acquire();
-        if constexpr (!(SKIP & 16)) {
-            copy_init_for(cb_w);
-            copy_to(cb_w, 0, 4);
-        }
         reconfig_data_format<SrcOrder::Reverse>(cb_qn, cb_hi);
         matmul_init(cb_qn, cb_hi, 1);
         for (uint32_t c = 0; c < HEAD_TILES && !(SKIP & 4); ++c) {
@@ -287,10 +250,10 @@ void kernel_main() {
                 }
             }
         }
-        if constexpr (SKIP & 16) {
-            copy_init_for(cb_w);
-            copy_to(cb_w, 0, 4);
-        }
+        // The w face goes to DST after the matmuls: unpacked to DST before them in the same acquire, it left output
+        // tile 0 with only its last k term (job 271632/271676).
+        copy_init_for(cb_w);
+        copy_to(cb_w, 0, 4);
         MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
         if constexpr (!(SKIP & 2)) {
             MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_row_norm<true>, 0, VectorMode::RC_custom)));
