@@ -590,7 +590,8 @@ class TTSampling(LightweightModule):
         if not batch_route(kinds, request_seeded=request_seeded, log_probs=self.log_probs_calculator.enable_log_probs):
             if FULL_VOCAB in kinds and not self._full_vocab_fallback_warned:
                 logger.warning(
-                    "A batch mixes rows without a top-k filter with top-k / top-p rows, request seeds or log-probs: "
+                    "A batch mixes rows without a top-k filter with top-k / top-p rows, temperatures outside "
+                    "[2^-64, 2^64], request seeds or log-probs: "
                     f"it samples from the top {self.max_top_k} candidates. Route such batches to host sampling."
                 )
                 self._full_vocab_fallback_warned = True
