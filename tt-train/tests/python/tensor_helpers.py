@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import ml_dtypes
 import numpy as np
 
 import ttnn
@@ -43,3 +44,21 @@ def stored_dtypes(model) -> set:
 
 def sigmoid(z):
     return 1.0 / (1.0 + np.exp(-z))
+
+
+def to_bf16(values) -> np.ndarray:
+    """Round to the nearest bf16 (ties to even), returned as float32."""
+    return np.asarray(values, dtype=np.float32).astype(ml_dtypes.bfloat16).astype(np.float32)
+
+
+def assert_relative_error(actual, expected, max_error: float, what: str) -> None:
+    """``||actual - expected|| / ||expected||`` must be at most ``max_error``; NaN or Inf fails, and so does an all-zero
+    ``expected``, which any wrong result would match in direction. Prints the error, so a run shows the margin."""
+    actual = np.asarray(actual, dtype=np.float64)
+    expected = np.asarray(expected, dtype=np.float64)
+    assert actual.shape == expected.shape, f"{what}: shape {actual.shape}, expected {expected.shape}"
+    scale = np.linalg.norm(expected)
+    assert np.isfinite(scale) and scale > 0, f"{what}: expected norm {scale}, so agreement would prove nothing"
+    error = np.linalg.norm(actual - expected) / scale
+    print(f"{what}: relative error {error:.3g}")
+    assert error <= max_error, f"{what}: relative error {error:.3g} above {max_error:g}"
