@@ -30,12 +30,12 @@ BF16_TILE_BYTES = TILE * TILE * 2
 MAX_CBS = 64  # the unpack-to-dest vector covers Blackhole's buffer count
 # Passed as an extra compile-time arg to the kernels that include kernels/vdn_sfpu.h: the on-disk JIT cache keys on
 # the kernel file, not its includes, so bump this with every vdn_sfpu.h change.
-VDN_SFPU_TAG = 12
+VDN_SFPU_TAG = 13
 
 
 def enabled(name: str) -> bool:
     """`OPENVDN_KERNELS` (comma list, default all) selects which fused kernels replace their composites."""
-    selected = os.environ.get("OPENVDN_KERNELS", "solve,scan,scan2,conv,convkv,convl1,statsl1,readout,stats,alpha")
+    selected = os.environ.get("OPENVDN_KERNELS", "solve,scan,scan2,conv,convkv,convl1,statsl1,readout,prep,stats,alpha")
     return name in {s.strip() for s in selected.split(",")}
 
 
@@ -156,6 +156,7 @@ def delta_solve(
     extra: tuple[ttnn.Tensor, ttnn.Tensor, float] | None = None,
     split_transition: bool = False,
     stop: bool | None = None,
+    companion=None,
 ) -> tuple:
     """`vdn_factor_apply(alpha, a, b)` fused: `inv = (I + a)^-1`, returns `(Diag(alpha) inv, b inv)`.
 
@@ -176,7 +177,11 @@ def delta_solve(
 
     `stop` (default on, `OPENVDN_SOLVE_STOP=0` turns it off): each core of the main set ends its iterations one after
     the residual `E = I - M X` has Frobenius norm <= 2^-6 (then `|E|_2 <= 2^-24` at the end), checking from half the
-    count on; the count for the worst start stays the upper bound, and the extra set runs it in full."""
+    count on; the count for the worst start stays the upper bound, and the extra set runs it in full.
+
+    `companion`: other kernels launched in the same program on the cores the solve leaves free (`ReadoutPrep`):
+    `.key`, `.program(device, first_core) -> (kernels, cbs)`, `.io`, `.update(prog, first_kernel)` (sets their common
+    args)."""
     # `a` may be a `StatsL1` (frame_statistics(..., l1_out=True)), b then None: A and B read from the statistics
     # cores' L1.
     stats_l1 = a if isinstance(a, StatsL1) else None
@@ -237,7 +242,7 @@ def delta_solve(
         stop,
         stats_l1 is not None,
         _solve_fidelity(),
-    )
+    ) + ((companion.key,) if companion is not None else ())
     if key not in _solve_programs:
         _solve_programs[key] = (
             device,
@@ -246,7 +251,17 @@ def delta_solve(
                 has_alpha, split, stop, stats_l1 is not None,
             ),
         )
+        if companion is not None:
+            prog = _solve_programs[key][1]
+            more_kernels, more_cbs = companion.program(device, main_cores + units2)
+            prog = ttnn.ProgramDescriptor(
+                kernels=list(prog.kernels) + more_kernels, semaphores=list(prog.semaphores), cbs=list(prog.cbs) + more_cbs
+            )
+            prog.custom_program_hash = ttnn.compute_program_descriptor_hash(prog)
+            _solve_programs[key] = (device, prog)
     prog = _solve_programs[key][1]
+    if companion is not None:
+        companion.update(prog, 3)
     if extra is None:
         a2, b2, constants2, injection2 = a, b, constants, injection  # unused
     prog.kernels[0].common_runtime_args = [
@@ -260,6 +275,8 @@ def delta_solve(
     io += [injection]
     if extra is not None:
         io += [a2, b2, constants2, injection2]
+    if companion is not None:
+        io += companion.io
     ttnn.generic_op(io, prog)
     out = (transition, transition_lo) if split else (transition if has_alpha else None)
     if extra is not None:
@@ -1571,6 +1588,108 @@ def readout(
     return out
 
 
+class ReadoutPrep:
+    """The readout's state-independent part (readout_prep_*.cpp): per unit (frame, head, 32 q rows) the q features
+    `bf16(l2_normalize(silu(q)))` and, with `gate_rows`, the gate `bf16(sigmoid(bf16(gate_down @ Wg + b)))`, as
+    `readout_fused` computes them, into unit-major `[1, 1, 32 units, 128]` bf16 tensors (`features`, `gate`) that
+    `readout_fused(..., prep=...)` reads. Launched beside the delta solve on the cores it leaves free
+    (`delta_solve(..., companion=prep)`), or alone (`launch()`).
+
+    q_rows, row0, frame_stride: as `readout_fused`; frames x heads (q_rows' width / 128) groups."""
+
+    def __init__(self, q_rows, *, frames: int, row0: int, frame_stride: int, gate_rows=None):
+        assert q_rows.dtype == ttnn.bfloat16 and row0 % TILE == 0 and frame_stride % TILE == 0
+        self.device = q_rows.device()
+        self.q_rows, self.gate_rows = q_rows, gate_rows
+        self.heads = q_rows.shape[-1] // 128
+        self.rt = frame_stride // TILE
+        self.row0, self.frame_stride = row0, frame_stride
+        self.units = frames * self.heads * self.rt
+        self.gated = gate_rows is not None
+        shape = [1, 1, self.units * TILE, 128]
+        self.features = ttnn.empty(shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG)
+        self.gate = (
+            ttnn.empty(shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG) if self.gated else None
+        )
+        self.key = ("readout_prep", self.units, self.heads, self.rt, self.gated, VDN_SFPU_TAG, tuple(_zone_defines()))
+        down, wg, bg = gate_rows if self.gated else (q_rows, q_rows, q_rows)
+        self.io = [q_rows] + ([down, wg, bg, self.gate] if self.gated else []) + [self.features]
+        self._reader_common = [
+            q_rows.buffer_address(), down.buffer_address(), wg.buffer_address(), bg.buffer_address(),
+            self.heads, self.rt, row0 // TILE, frame_stride // TILE,
+        ]  # fmt: skip
+        self._writer_common = [self.features.buffer_address(), (self.gate or self.features).buffer_address()]
+
+    def program(self, device, first_core: int) -> tuple[list, list]:
+        """Kernels and circular buffers on the grid's cores from `first_core` (row-major) to the last."""
+        grid = device.compute_with_storage_grid_size()
+        total = grid.x * grid.y
+        assert first_core < total, "readout prep: no cores left"
+        count = min(total - first_core, self.units)
+        cores = [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(first_core, first_core + count)]
+        core_set = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+        base, extra = divmod(self.units, count)
+        dm_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        first = 0
+        for i, core in enumerate(cores):
+            n = base + (1 if i < extra else 0)
+            dm_rt[core.x][core.y] = [first, n]
+            compute_rt[core.x][core.y] = [n, first, self.rt, self.heads]
+            first += n
+        bf16 = ttnn.bfloat16
+        cbs = [_cb(0, bf16, 8, core_set), _cb(5, bf16, 8, core_set)]  # q, q features: 2 units each
+        if self.gated:
+            cbs += [
+                _cb(7, bf16, 8, core_set),  # gate
+                _cb(10, bf16, 8, core_set),  # gate_down rows
+                _cb(11, bf16, 32, core_set),  # gate_up weight, both heads
+                _cb(12, bf16, 8, core_set),  # gate_up bias tiles
+            ]
+        config = _compute_config([])
+        config.dst_full_sync_en = True
+        down, wg, bg = self.gate_rows if self.gated else (self.q_rows,) * 3
+        kernels = [
+            ttnn.KernelDescriptor(
+                kernel_source=f"{KERNEL_DIR}/readout_prep_reader.cpp",
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=core_set,
+                compile_time_args=[int(self.gated)] + _accessor_args(self.q_rows, down, wg, bg),
+                runtime_args=dm_rt,
+                config=ttnn.ReaderConfigDescriptor(),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=f"{KERNEL_DIR}/readout_prep_writer.cpp",
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=core_set,
+                compile_time_args=[int(self.gated)] + _accessor_args(self.features, self.gate or self.features),
+                runtime_args=dm_rt,
+                config=ttnn.WriterConfigDescriptor(),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=f"{KERNEL_DIR}/readout_prep_compute.cpp",
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=core_set,
+                compile_time_args=[int(self.gated), 0, VDN_SFPU_TAG],
+                runtime_args=compute_rt,
+                defines=_zone_defines(),
+                config=config,
+            ),
+        ]
+        kernels[0].common_runtime_args = list(self._reader_common)
+        kernels[1].common_runtime_args = list(self._writer_common)
+        return kernels, cbs
+
+    def update(self, prog, first_kernel: int) -> None:
+        """This call's buffer addresses into `program`'s kernels (reader, writer, compute from `first_kernel`)."""
+        prog.kernels[first_kernel].common_runtime_args = list(self._reader_common)
+        prog.kernels[first_kernel + 1].common_runtime_args = list(self._writer_common)
+
+    def launch(self, first_core: int = 0) -> None:
+        """Alone, on the grid's cores from `first_core` on."""
+        kernels, cbs = self.program(self.device, first_core)
+        ttnn.generic_op(self.io, ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+
+
 def readout_fused(
     q_rows: ttnn.Tensor,
     state: ttnn.Tensor | tuple[ttnn.Tensor, ttnn.Tensor],
@@ -1581,6 +1700,7 @@ def readout_fused(
     frame_stride: int,
     gate: ttnn.Tensor | None = None,
     gate_rows: tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor] | None = None,
+    prep: ReadoutPrep | None = None,
 ) -> ttnn.Tensor:
     """The readout from the raw q rows, one launch: per (frame, head) and 32-row block, the q features
     `bf16(l2_normalize(silu(q)))`, then `RMSNorm(q^ @ state^T) * w`, written token-major into `out` like `readout`.
@@ -1592,7 +1712,9 @@ def readout_fused(
     gate: the output gate `[1, 1, R, h 128]` bf16 (q's rows and columns); `out` holds `bf16(readout * gate)`.
     gate_rows: `(gate_down rows [1, 1, R, 128], gate_up weight [128, h 128], bias [1, h 128])` bf16, instead of
     `gate`: the kernel computes the gate `sigmoid(gate_up(gate_down))` itself, rounded as the reference's bf16 ops.
-    SiLU and sigmoid are vdn_sfpu.h's (errors below 1/100 bf16 ulp before the bf16 roundings, test_sfpu_exhaustive)."""
+    SiLU and sigmoid are vdn_sfpu.h's (errors below 1/100 bf16 ulp before the bf16 roundings, test_sfpu_exhaustive).
+    prep: the q features and gate already computed (`ReadoutPrep`, for these q rows and gate_rows): only
+    q^ . state^T, the RMSNorm and the gate multiply are left; same results bit for bit."""
     device = q_rows.device()
     pre_split = isinstance(state, (tuple, list))
     state, state_lo = state if pre_split else (state, state)
@@ -1612,13 +1734,19 @@ def readout_fused(
     assert row0 % TILE == 0 and frame_stride % TILE == 0
     assert row0 + frames * frame_stride <= q_rows.shape[-2], "frames past the end of q"
     rt = frame_stride // TILE
+    features = prep is not None
+    if features:
+        assert (prep.units, prep.gated) == (frames * heads * rt, gate_kind == 2), "prep for other rows"
+        q_src, gate, gate_rows, gate_kind = prep.features, prep.gate, None, 1 if prep.gated else 0
+    else:
+        q_src = q_rows
 
     work = _split_work(device, frames * heads * rt)
     _, core_set = _cores(device, len(work))
     reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for core, first, n in work:
         reader_rt[core.x][core.y] = [
-            q_rows.buffer_address(),
+            q_src.buffer_address(),
             state.buffer_address(),
             weight_rows.buffer_address(),
             first,
@@ -1637,14 +1765,15 @@ def readout_fused(
 
     f32, bf16 = ttnn.float32, ttnn.bfloat16
     cbs = [
-        _cb(0, bf16, 8, core_set),  # raw q, 2 units
         _cb(2, f32, 1, core_set),  # w face
         _cb(3, bf16, 16, core_set),  # state hi
         _cb(4, bf16, 16, core_set),  # state lo
-        _cb(5, bf16, 4, core_set),  # q features
+        _cb(5, bf16, 8 if features else 4, core_set),  # q features (read: 2 units)
         _cb(6, f32, 4, core_set),  # norm weight rows (reader scratch)
         _cb(16, out.dtype, 8, core_set),  # out, 2 units
     ]
+    if not features:
+        cbs.append(_cb(0, bf16, 8, core_set))  # raw q, 2 units
     if not pre_split:
         cbs.append(_cb(1, f32, 16, core_set))  # state, fp32
     if gate_kind == 1:
@@ -1658,16 +1787,15 @@ def readout_fused(
         ]
     config = _compute_config([1, 2])  # fp32 state and w face unpacked to DST
     config.dst_full_sync_en = True
-    # Profiler zones only for OPENVDN_READOUT_PROFILE=1 (in-loop zones slow the kernel in the block).
-    zone_defines = [("VDN_ZONES", "1")] if os.environ.get("OPENVDN_READOUT_PROFILE") == "1" else []
+    zone_defines = _zone_defines()
     gate_args = q_rows if gate is None else gate
     kernels = [
         ttnn.KernelDescriptor(
             kernel_source=f"{KERNEL_DIR}/readout_fused_reader.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core_set,
-            compile_time_args=[gate_kind, int(pre_split)]
-            + _accessor_args(q_rows, state, weight_rows, gate_args)
+            compile_time_args=[gate_kind, int(pre_split), int(features)]
+            + _accessor_args(q_src, state, weight_rows, gate_args)
             + _accessor_args(*((q_rows, q_rows) if gate_rows is None else gate_rows[1:]))
             + _accessor_args(state_lo),
             runtime_args=reader_rt,
@@ -1685,13 +1813,13 @@ def readout_fused(
             kernel_source=f"{KERNEL_DIR}/readout_fused_compute.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core_set,
-            compile_time_args=[gate_kind, int(pre_split), VDN_SFPU_TAG],
+            compile_time_args=[gate_kind, int(pre_split), VDN_SFPU_TAG, int(features)],
             runtime_args=compute_rt,
             defines=zone_defines,
             config=config,
         ),
     ]
-    io = [q_rows, state] + ([state_lo] if pre_split else []) + [weight_rows] + ([] if gate is None else [gate])
+    io = [q_src, state] + ([state_lo] if pre_split else []) + [weight_rows] + ([] if gate is None else [gate])
     io += list((gate_rows or ())[1:]) + [out]
     ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
     return out

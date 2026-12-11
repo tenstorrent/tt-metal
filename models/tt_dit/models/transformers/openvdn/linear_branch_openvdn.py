@@ -912,6 +912,13 @@ class OpenVDNLinearBranch(Module):
             alpha_rows = self._head_split()[1](self.alpha_from_mean(mean))
             alpha = ops.rows_to_heads(alpha_rows, frames, local_heads, self.head_dim)
         mark("frame statistics and alpha")
+        # The readout's state-independent part (q features, the gate from the gate_down rows) on the cores the delta
+        # solve leaves free, in its launch (OPENVDN_KERNELS without "prep": all in the readout).
+        gate_in_kernel = rows.gate_down is not None and os.environ.get("OPENVDN_GATE_IN_KERNEL", "1") != "0"
+        gate_rows = (rows.gate_down, *self.gate_up_heads()) if gate_in_kernel else None
+        prep = None
+        if fused_readout and split_scan and kernels.enabled("prep") and (gate_in_kernel or rows.gate_down is None):
+            prep = kernels.ReadoutPrep(q_heads, frames=frames, gate_rows=gate_rows, **place)
         # The one-tile-per-core scan takes the transition already split by the delta solve.
         if joint_text:
             ta, tb = text_ab
@@ -922,10 +929,13 @@ class OpenVDNLinearBranch(Module):
                 max_eig=1.0 + per_frame,
                 extra=(ta, tb, 1.0 + (text[1] - text[0])),
                 split_transition=split_scan,
+                companion=prep,
             )
             text_state = ttnn.multiply(text_injection, self.TEXT_STATE_SCALE)
         elif split_scan:
-            transition, injection = kernels.delta_solve(a, b, alpha, max_eig=1.0 + per_frame, split_transition=True)
+            transition, injection = kernels.delta_solve(
+                a, b, alpha, max_eig=1.0 + per_frame, split_transition=True, companion=prep
+            )
         else:
             transition, injection = self.factor_apply(alpha, a, b, max_eig=1.0 + per_frame)
         if stats_l1:
@@ -955,11 +965,10 @@ class OpenVDNLinearBranch(Module):
             # kept for the purpose (each call overwrites the same frame rows).
             if rows.gate_down is not None:
                 out = self._readout_rows(total, q_heads.shape[-1], ttnn.bfloat16)
-                if os.environ.get("OPENVDN_GATE_IN_KERNEL", "1") != "0":
-                    # The kernel computes the gate from the gate_down rows, as head_gate does.
-                    gate_rows = (rows.gate_down, *self.gate_up_heads())
+                if gate_in_kernel:
+                    # The kernel computes the gate from the gate_down rows, as head_gate does (or the prep did).
                     kernels.readout_fused(
-                        q_heads, state, self._norm_rows(), out, row0=row0, frame_stride=frame_stride, gate_rows=gate_rows
+                        q_heads, state, self._norm_rows(), out, gate_rows=gate_rows, prep=prep, **place
                     )
                 else:
                     kernels.readout_fused(
@@ -974,7 +983,7 @@ class OpenVDNLinearBranch(Module):
                 mark("readout")
                 return out
             out = self._readout_rows(total, q_heads.shape[-1])
-            kernels.readout_fused(q_heads, state, self._norm_rows(), out, row0=row0, frame_stride=frame_stride)
+            kernels.readout_fused(q_heads, state, self._norm_rows(), out, prep=prep, **place)
             mark("readout")
             return out
 
