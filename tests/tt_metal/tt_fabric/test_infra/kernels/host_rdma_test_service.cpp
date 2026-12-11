@@ -4,15 +4,16 @@
 
 // Test host_rdma service (fabric_domains_perf exp 13; measurement only, never ships). Same ABI and behaviour as the
 // library service (tt_metal/fabric/impl/kernels/host_rdma_service.cpp), so the host, the posters and the cross-domain
-// encode cannot tell them apart; its loop is the one exp 13 measured fastest on one RISC (64 KiB requests: 31 GB/s
-// against the library's 15, 8 KB packets, P150x8).
+// encode cannot tell them apart; its loop is the one exp 13 measured fastest on one RISC (P150x8, 8 KB packets,
+// 64 KiB requests: 32.8 GB/s against the library's 15.0; a DRAM core at 4 KB packets: 18.2 against 8.9).
 //
-// The loop (DATA and L1 modes). The staging slots form a ring of groups of TEST_SERVICE_GROUP slots, tracked by three
-// counts that only grow (as mux v2 tracks its transaction-ID ring): groups filled, sent and retired. Each pass:
+// The loop (DATA mode). The staging slots form a ring of groups of GROUP_SLOTS slots, tracked by three counts that only
+// grow (as mux v2 tracks its transaction-ID ring): groups filled, sent and retired. Each pass:
 // - retire: while a sent group's posted writes have left L1 (one transaction-ID poll), its slots are free and the
 //   requests whose last packet it carried are published as consumed;
 // - send: the oldest filled group whose reads landed (one transaction-ID poll) goes to the router back to back, as
-//   posted writes under one write transaction ID, with router slots taken from a cached count;
+//   posted writes under one write transaction ID, with router slots taken from a cached count; one group per pass
+//   (sending every landed group spins on full router slots instead of filling: exp 13, +11%);
 // - fill: while a group is free, it is filled from one channel: per packet the header (see below) and the read of its
 //   payload into the staging slot, all under the group's read transaction ID.
 // Only the newest transfer on a command buffer can still be untaken (every later issue waits for the buffer), so a
@@ -24,17 +25,12 @@
 // and completion NoC addresses and a route id are computed once; the request is copied without zero-filling.
 // The completion increment asks the receiver to flush the writes first only when it goes to another core than the data
 // (the receiver's NoC keeps order to one core).
+// The host's words (terminate, active flags) are read every 64 passes behind a fence, `produced` behind its own fence;
+// router credits and transaction IDs are registers.
 //
-// Modes (TEST_SERVICE_MODE): 0 DATA (payload read from its source; the production shape), 1 L1 (no per-packet read;
-// staging holds stale bytes), 2 REPLAY (the first request's header written to each router slot once, then credits
-// only: no payload moves; the host_rdma channel's own ceiling; valid for one-packet requests to one place),
-// 3 READONLY (as DATA, but only each request's completion goes to the router, as a payload-free atomic increment:
-// the rate one core reads its sources at, with the loop around it).
-// Measurement switches: TEST_SERVICE_FLUSH (1 default: the library's rule; 0 never; 2 always, the library before the
-// fix), TEST_SERVICE_ROUTE_EACH_REQUEST (every request counts as a new route: a different destination per request on
-// an unchanged path), TEST_SERVICE_PMC_EV3/_EV4 (mcycle, minstret and two Blackhole event counters from packet
-// PMC_FIRST to PMC_LAST), TEST_SERVICE_ICOUNT (per-step minstret (1) or mcycle (2) totals). The counters are written at
-// exit (header pad; the per-step totals at the start of the staging area), pad[8] = 1 last.
+// Modes (TEST_SERVICE_MODE): 0 DATA (the production shape), 2 REPLAY (the first request's header written to each
+// router slot once, then credits only: no payload moves; the host_rdma channel's own ceiling; valid for one-packet
+// requests to one place).
 
 #include <cstddef>
 #include <cstdint>
@@ -57,43 +53,16 @@ namespace abi = tt::tt_fabric::host_rdma::service_abi;
 #ifndef TEST_SERVICE_MODE
 #define TEST_SERVICE_MODE 0
 #endif
-#ifndef TEST_SERVICE_GROUP
-#define TEST_SERVICE_GROUP 2
-#endif
-#ifndef TEST_SERVICE_FLUSH
-#define TEST_SERVICE_FLUSH 1
-#endif
-#ifndef TEST_SERVICE_ROUTE_EACH_REQUEST
-#define TEST_SERVICE_ROUTE_EACH_REQUEST 0
-#endif
-#ifndef TEST_SERVICE_PMC_EV3
-#define TEST_SERVICE_PMC_EV3 0
-#endif
-#ifndef TEST_SERVICE_PMC_EV4
-#define TEST_SERVICE_PMC_EV4 0
-#endif
-#ifndef TEST_SERVICE_ICOUNT
-#define TEST_SERVICE_ICOUNT 0
-#endif
 
 namespace {
 
 constexpr uint32_t MODE_DATA = 0;
-constexpr uint32_t MODE_L1 = 1;
 constexpr uint32_t MODE_REPLAY = 2;
-constexpr uint32_t MODE_READONLY = 3;
 constexpr uint32_t MODE = TEST_SERVICE_MODE;
-static_assert(MODE == MODE_DATA || MODE == MODE_L1 || MODE == MODE_REPLAY || MODE == MODE_READONLY);
-constexpr bool READS = MODE == MODE_DATA || MODE == MODE_READONLY;
-
-constexpr bool ROUTE_EACH_REQUEST = TEST_SERVICE_ROUTE_EACH_REQUEST != 0;
+static_assert(MODE == MODE_DATA || MODE == MODE_REPLAY);
 // Router data writes are posted and a group is retired once its writes left L1 (mux v2's pattern); REPLAY's
 // credit-only path stays non-posted.
-constexpr bool POSTED = MODE != MODE_REPLAY;
-constexpr bool PMC = TEST_SERVICE_PMC_EV3 != 0 || TEST_SERVICE_PMC_EV4 != 0;
-constexpr uint32_t PMC_FIRST = 1000;
-constexpr uint32_t PMC_LAST = 51000;
-constexpr uint32_t ICOUNT = TEST_SERVICE_ICOUNT;
+constexpr bool POSTED = MODE == MODE_DATA;
 
 constexpr uint32_t HEADER_BYTES = sizeof(PACKET_HEADER_TYPE);
 static_assert(HEADER_BYTES % abi::NOC_ALIGNMENT == 0);
@@ -106,85 +75,6 @@ constexpr ProgrammableCoreType SERVICE_CORE_TYPE = ProgrammableCoreType::DRAM;
 #else
 constexpr ProgrammableCoreType SERVICE_CORE_TYPE = ProgrammableCoreType::TENSIX;
 #endif
-
-// ---- Counters -------------------------------------------------------------------------------------------------------
-
-template <uint32_t CSR>
-FORCE_INLINE uint32_t read_csr() {
-    uint32_t value;
-    asm volatile("csrr %0, %1" : "=r"(value) : "i"(CSR) : "memory");
-    return value;
-}
-
-// PMC window: mcycle, minstret, event 3, event 4 at its two edges, and the packet counts there.
-uint32_t pmc_begin[4];
-uint32_t pmc_end[4];
-uint32_t pmc_begin_packets = 0;
-uint32_t pmc_end_packets = 0;
-FORCE_INLINE void pmc_snapshot(uint32_t* out) {
-    out[0] = read_csr<0xB00>();  // mcycle
-    out[1] = read_csr<0xB02>();  // minstret
-    out[2] = read_csr<0xB03>();  // mhpmcounter3
-    out[3] = read_csr<0xB04>();  // mhpmcounter4
-}
-
-// Per-step totals (TEST_SERVICE_ICOUNT). S_CAL is an empty step: the counter reads' own cost.
-enum Step : uint32_t { S_PASS, S_RETIRE, S_FILL, S_REQ, S_HEADER, S_READ, S_SEND, S_SLOT, S_WRITE, S_CAL, NUM_STEPS };
-uint32_t step_total[NUM_STEPS];
-uint32_t step_calls[NUM_STEPS];
-FORCE_INLINE uint32_t step_counter_now() {
-    if constexpr (ICOUNT == 1) {
-        return read_csr<0xB02>();
-    } else if constexpr (ICOUNT == 2) {
-        return read_csr<0xB00>();
-    } else {
-        return 0;
-    }
-}
-struct StepScope {
-    Step step;
-    uint32_t start;
-    FORCE_INLINE explicit StepScope(Step s) : step(s), start(step_counter_now()) {}
-    FORCE_INLINE ~StepScope() {
-        if constexpr (ICOUNT != 0) {
-            step_total[step] += step_counter_now() - start;
-            step_calls[step]++;
-        }
-    }
-};
-
-uint32_t packets_started = 0;
-uint32_t slot_waits = 0;      // packets that found the router's slots full
-uint32_t wait_cycles = 0;     // their wait, from the first full check to the slot
-uint32_t route_computes = 0;  // routes computed into a header
-uint32_t route_copies = 0;    // routes copied into a header as route words
-uint32_t first_start = 0;
-uint32_t last_retire = 0;
-uint32_t starve_cycles = 0;  // no request to start, counted up to the next packet (so not the idle tail)
-uint32_t starve_start = 0;
-bool starving = false;
-
-// Packets started: the span's start, the starvation it ends, the PMC window edges.
-FORCE_INLINE void count_packets(uint32_t n) {
-    if (packets_started == 0) {
-        first_start = get_timestamp_32b();
-    }
-    if (starving) {
-        starving = false;
-        starve_cycles += get_timestamp_32b() - starve_start;
-    }
-    const uint32_t before = packets_started;
-    packets_started += n;
-    if constexpr (PMC) {
-        if (before < PMC_FIRST && packets_started >= PMC_FIRST) {
-            pmc_snapshot(pmc_begin);
-            pmc_begin_packets = packets_started;
-        } else if (before < PMC_LAST && packets_started >= PMC_LAST) {
-            pmc_snapshot(pmc_end);
-            pmc_end_packets = packets_started;
-        }
-    }
-}
 
 // ---- Channels, requests -------------------------------------------------------------------------------------------
 
@@ -227,8 +117,6 @@ struct ChannelState {
     uint32_t max_payload;    // the channel entry's, read once
     uint32_t free_slots;     // router slots known free and not yet taken
     uint32_t replay_headers_written;
-    uint32_t wait_start;  // instruments: the current router-slot wait
-    bool waiting;
     RequestState cur;
 };
 
@@ -313,22 +201,14 @@ FORCE_INLINE uint64_t edm_noc_addr(uint32_t x, uint32_t y, uint32_t addr) {
 
 // The receiver delivers a write's packets and its increment on one NoC VC, which keeps order to one core
 // (router_local_delivery.hpp): it needs to flush the writes first only when the increment goes to another core.
-FORCE_INLINE bool flush_for(const abi::Request& r) {
-    return TEST_SERVICE_FLUSH == 2 ||
-           (TEST_SERVICE_FLUSH == 1 && (r.completion.x != r.dst.x || r.completion.y != r.dst.y));
-}
+FORCE_INLINE bool flush_for(const abi::Request& r) { return r.completion.x != r.dst.x || r.completion.y != r.dst.y; }
 
 // The next request of channel c into s.cur, with its per-request values. False when the channel has none.
 FORCE_INLINE bool load_next_request(uint32_t c, ChannelState& s) {
-    StepScope scope(S_REQ);
     if (s.loaded == s.produced_seen) {
         invalidate_l1_cache();  // the pass does not fence: see the host's latest produced count
         s.produced_seen = channels[c].produced;
         if (s.loaded == s.produced_seen) {
-            if (!starving && packets_started != 0) {
-                starving = true;
-                starve_start = get_timestamp_32b();
-            }
             return false;
         }
     }
@@ -336,7 +216,7 @@ FORCE_INLINE bool load_next_request(uint32_t c, ChannelState& s) {
     r.req = load_request(channels[c].queue[s.loaded & (abi::QUEUE_DEPTH - 1)]);
     const RouteKey previous = r.key;
     r.key = key_of(r.req);
-    if (ROUTE_EACH_REQUEST || r.route_id == 0 || !(previous == r.key)) {
+    if (r.route_id == 0 || !(previous == r.key)) {
         r.route_id = ++next_route_id;
     }
     r.seq = ++next_req_seq;
@@ -353,22 +233,13 @@ FORCE_INLINE bool load_next_request(uint32_t c, ChannelState& s) {
     return true;
 }
 
-// Takes one router slot for a packet. False (and the wait recorded) when the router has none free.
+// Takes one router slot for a packet. False when the router has none free.
 FORCE_INLINE bool take_router_slot(ChannelState& s) {
     if (s.free_slots == 0) {
         s.free_slots = s.conn.get_num_free_write_slots();
         if (s.free_slots == 0) {
-            if (!s.waiting) {
-                s.waiting = true;
-                s.wait_start = get_timestamp_32b();
-                slot_waits++;
-            }
             return false;
         }
-    }
-    if (s.waiting) {
-        s.waiting = false;
-        wait_cycles += get_timestamp_32b() - s.wait_start;
     }
     s.free_slots--;
     return true;
@@ -452,43 +323,20 @@ struct SlotState {
 SlotState slot_state[abi::WINDOW];
 
 // The header of r's packet at r.offset in `slot`.
-constexpr uint32_t KIND_ATOMIC = 0x40000000u;  // READONLY: a payload-free completion increment
-
 FORCE_INLINE void form_header(SlotState& slot, const RequestState& r, uint32_t payload, bool last) {
-    StepScope scope(S_HEADER);
     auto* hdr = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(slot.staging);
-    if constexpr (MODE == MODE_READONLY) {
-        if (!(last && r.req.completion_inc != 0)) {
-            slot.bytes = 0;  // not sent
-            return;
-        }
-    }
     if (slot.route_id != r.route_id) {
         auto* run = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot.staging + ROUTE_RUN_BEGIN);
         if (route_words_id == r.route_id) {
             copy_route_words_to(run, std::make_index_sequence<ROUTE_RUN_WORDS>{});
-            route_copies++;
         } else {
             set_route(hdr, r.req);
-            route_computes++;
             if (r.multi_packet) {  // other slots will want this route: keep its words
                 read_route_words_from(run, std::make_index_sequence<ROUTE_RUN_WORDS>{});
                 route_words_id = r.route_id;
             }
         }
         slot.route_id = r.route_id;
-    }
-    if constexpr (MODE == MODE_READONLY) {
-        if (slot.kind != KIND_ATOMIC || slot.fused_req != r.seq) {
-            hdr->to_noc_unicast_atomic_inc(tt::tt_fabric::NocUnicastAtomicIncCommandHeader{
-                get_noc_addr(r.req.completion.x, r.req.completion.y, r.req.completion.addr),
-                r.req.completion_inc,
-                /*flush=*/false});
-            slot.kind = KIND_ATOMIC;
-            slot.fused_req = r.seq;
-        }
-        slot.bytes = HEADER_BYTES;
-        return;
     }
     const bool fused = last && r.req.completion_inc != 0;
     // Both command layouts start with the write's NoC address.
@@ -512,8 +360,8 @@ FORCE_INLINE void form_header(SlotState& slot, const RequestState& r, uint32_t p
 
 // NUM_GROUPS groups of GROUP_SLOTS staging slots, used as a ring and tracked by counts that only grow:
 // retired <= sent <= filled <= retired + NUM_GROUPS. Count n is group n % NUM_GROUPS; each group has its own read and
-// write transaction ID.
-constexpr uint32_t GROUP_SLOTS = TEST_SERVICE_GROUP;
+// write transaction ID. Groups of 2 measured best with 8 slots (4 hide the DRAM read latency less: exp 13, +12%).
+constexpr uint32_t GROUP_SLOTS = 2;
 static_assert(abi::WINDOW % GROUP_SLOTS == 0, "the staging slots split into whole groups");
 constexpr uint32_t NUM_GROUPS = abi::WINDOW / GROUP_SLOTS;
 static_assert((NUM_GROUPS & (NUM_GROUPS - 1)) == 0, "the ring index is a mask");
@@ -526,8 +374,7 @@ struct Group {
 Group groups[NUM_GROUPS];
 uint32_t filled = 0;          // groups whose packets were formed and reads issued
 uint32_t sent = 0;            // groups written to the router
-uint32_t retired = 0;         // groups whose writes were acknowledged
-uint32_t newest_written = 0;  // 1 + the newest group with writes (READONLY groups can have none); 0: none
+uint32_t retired = 0;         // groups whose writes left L1
 FORCE_INLINE uint32_t group_of(uint32_t n) { return n & (NUM_GROUPS - 1); }
 FORCE_INLINE uint32_t read_trid(uint32_t n) { return 1 + group_of(n); }
 FORCE_INLINE uint32_t write_trid(uint32_t n) { return 1 + NUM_GROUPS + group_of(n); }
@@ -545,16 +392,13 @@ FORCE_INLINE uint32_t next_channel() {
 // Fills group `filled` from the next channel with work: per packet its header and the read of its payload. False when
 // no channel has any.
 bool fill_group() {
-    StepScope scope(S_FILL);
     for (uint32_t tried = 0; tried < num_active; tried++) {
         const uint32_t c = next_channel();
         ChannelState& s = state(c);
         if (!s.cur.open && !load_next_request(c, s)) {
             continue;
         }
-        if constexpr (READS) {
-            noc_async_read_set_trid(read_trid(filled));
-        }
+        noc_async_read_set_trid(read_trid(filled));
         SlotState* const slots = slots_of(filled);
         uint32_t packets = 0;
         uint32_t requests_done = 0;
@@ -564,10 +408,7 @@ bool fill_group() {
             const uint32_t payload = remaining < s.max_payload ? remaining : s.max_payload;
             const bool last = payload == remaining;
             form_header(slots[packets], r, payload, last);
-            if constexpr (READS) {
-                StepScope read_scope(S_READ);
-                noc_async_read_one_packet(r.src_noc_base + r.offset, slots[packets].staging + HEADER_BYTES, payload);
-            }
+            noc_async_read_one_packet(r.src_noc_base + r.offset, slots[packets].staging + HEADER_BYTES, payload);
             r.offset += payload;
             packets++;
             if (last) {
@@ -578,7 +419,6 @@ bool fill_group() {
         groups[group_of(filled)] =
             Group{static_cast<uint8_t>(c), static_cast<uint8_t>(packets), static_cast<uint8_t>(requests_done)};
         filled++;
-        count_packets(packets);
         return true;
     }
     return false;
@@ -586,9 +426,6 @@ bool fill_group() {
 
 // Group n's reads landed (its newest read is the newest on the read command buffer when n is the last filled).
 FORCE_INLINE bool reads_landed(uint32_t n) {
-    if constexpr (!READS) {
-        return true;
-    }
     if (n + 1 == filled && !noc_took_request(read_cmd_buf)) {
         return false;
     }
@@ -597,64 +434,38 @@ FORCE_INLINE bool reads_landed(uint32_t n) {
 
 // Writes group n's packets to its channel's router.
 void send_group(uint32_t n) {
-    StepScope scope(S_SEND);
     const Group& grp = groups[group_of(n)];
     ChannelState& s = state(grp.channel);
     use_stateful_cmd_bufs(grp.channel);
     const SlotState* const slots = slots_of(n);
-    bool any = false;
     for (uint32_t i = 0; i < grp.packets; i++) {
-        const SlotState& slot = slots[i];
-        if constexpr (MODE == MODE_READONLY) {
-            if (slot.bytes == 0) {
-                continue;  // read only: not sent
-            }
+        while (!take_router_slot(s)) {
         }
-        {
-            StepScope slot_scope(S_SLOT);
-            while (!take_router_slot(s)) {
-            }
-        }
-        StepScope write_scope(S_WRITE);
         s.conn.send_current_slot_stateful_non_blocking_from_address_with_trid<POSTED>(
-            slot.staging, slot.bytes, write_trid(n), noc_index);
-        any = true;
-    }
-    if (any) {
-        newest_written = n + 1;
+            slots[i].staging, slots[i].bytes, write_trid(n), noc_index);
     }
 }
 
-// Group n's writes were acknowledged.
+// Group n's writes left L1 (its newest write is the newest on the write command buffer when n is the last sent).
 FORCE_INLINE bool writes_done(uint32_t n) {
-    if (n + 1 == newest_written &&
+    if (n + 1 == sent &&
         !noc_took_request(state(groups[group_of(n)].channel).conn.get_stateful_send_data_noc_cmd_buf())) {
         return false;
     }
-    if constexpr (POSTED) {
-        // Its data left L1 (the outgoing count drops when the NoC has read it): the staging slots are free.
-        return ncrisc_noc_nonposted_write_with_transaction_id_sent(noc_index, write_trid(n));
-    } else {
-        return ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, write_trid(n));
-    }
+    // The outgoing count drops when the NoC has read the data out of L1: the staging slots are free.
+    return ncrisc_noc_nonposted_write_with_transaction_id_sent(noc_index, write_trid(n));
 }
 
 void window_pass() {
-    {
-        StepScope retire_scope(S_RETIRE);
-        while (retired != sent && writes_done(retired)) {
-            const Group& grp = groups[group_of(retired)];
-            if (grp.requests_done != 0) {
-                ChannelState& s = state(grp.channel);
-                s.consumed += grp.requests_done;
-                channels[grp.channel].consumed = s.consumed;
-            }
-            last_retire = get_timestamp_32b();
-            retired++;
+    while (retired != sent && writes_done(retired)) {
+        const Group& grp = groups[group_of(retired)];
+        if (grp.requests_done != 0) {
+            ChannelState& s = state(grp.channel);
+            s.consumed += grp.requests_done;
+            channels[grp.channel].consumed = s.consumed;
         }
+        retired++;
     }
-    // One group per pass: sending every landed group back to back spins on full router slots instead of filling
-    // (exp 13, +11%).
     if (sent != filled && reads_landed(sent)) {
         send_group(sent);
         sent++;
@@ -692,10 +503,8 @@ void replay_packets_of(uint32_t c) {
         s.cur.open = false;
         s.consumed++;
         any = true;
-        count_packets(1);
     }
     if (any) {
-        last_retire = get_timestamp_32b();
         channels[c].consumed = s.consumed;
     }
 }
@@ -783,15 +592,9 @@ void kernel_main() {
     invalidate_l1_cache();
     routing_table = reinterpret_cast<const tt_l1_ptr tt::tt_fabric::routing_l1_info_t*>(header->routing_table_addr);
 #endif
-    if constexpr (PMC) {
-        asm volatile("csrw 0x323, %0" ::"r"(static_cast<uint32_t>(TEST_SERVICE_PMC_EV3)));
-        asm volatile("csrw 0x324, %0" ::"r"(static_cast<uint32_t>(TEST_SERVICE_PMC_EV4)));
-    }
 
     uint32_t pass = 0;
     while (true) {
-        // The host's words (terminate, active flags) every 64 passes, behind a fence; `produced` is read behind its
-        // own fence; router credits and transaction IDs are registers.
         if ((pass++ & 63) == 0) {
             invalidate_l1_cache();
             if (header->terminate != 0) {
@@ -800,13 +603,9 @@ void kernel_main() {
             header->heartbeat = pass;
             open_or_close_channels_by_active_flag();
         }
-        {
-            StepScope calibration(S_CAL);  // an empty step: the counter reads' own cost
-        }
         if constexpr (MODE == MODE_REPLAY) {
             replay_pass();
         } else {
-            StepScope pass_scope(S_PASS);
             window_pass();
         }
     }
@@ -819,34 +618,4 @@ void kernel_main() {
             close_channel(c);
         }
     }
-    if constexpr (PMC) {
-        header->pad[0] = pmc_end_packets > pmc_begin_packets ? pmc_end_packets - pmc_begin_packets : 0;
-        header->pad[1] = pmc_end[0] - pmc_begin[0];
-        header->pad[2] = pmc_end[1] - pmc_begin[1];
-        header->pad[3] = pmc_end[2] - pmc_begin[2];
-        header->pad[4] = pmc_end[3] - pmc_begin[3];
-        header->pad[5] = TEST_SERVICE_PMC_EV3;
-        header->pad[6] = TEST_SERVICE_PMC_EV4;
-        header->pad[7] = packets_started;
-    } else {
-        header->pad[0] = MODE;
-        header->pad[1] = packets_started;
-        header->pad[2] = slot_waits;
-        header->pad[3] = wait_cycles;
-        header->pad[4] = last_retire - first_start;
-        header->pad[5] = route_computes;
-        header->pad[6] = starve_cycles;
-        header->pad[7] = route_copies;
-    }
-    if constexpr (ICOUNT != 0) {
-        auto* out = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(header->staging_addr);
-        out[0] = 0x1C0F0000 | ICOUNT;
-        out[1] = packets_started;
-        for (uint32_t i = 0; i < NUM_STEPS; i++) {
-            out[2 + 2 * i] = step_total[i];
-            out[3 + 2 * i] = step_calls[i];
-        }
-    }
-    asm volatile("fence" ::: "memory");
-    header->pad[8] = 1;
 }

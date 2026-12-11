@@ -56,16 +56,10 @@ int test_service_mode() {
     if (mode == "data") {
         return 0;
     }
-    if (mode == "l1") {
-        return 1;
-    }
     if (mode == "replay") {
         return 2;
     }
-    if (mode == "readonly") {
-        return 3;
-    }
-    TT_THROW("TT_FDP_TEST_SERVICE must be data, l1, replay or readonly, not '{}'", mode);
+    TT_THROW("TT_FDP_TEST_SERVICE must be data or replay, not '{}'", mode);
 }
 
 namespace sabi = tt::tt_fabric::host_rdma::service_abi;
@@ -296,9 +290,6 @@ HostRdmaService::~HostRdmaService() noexcept {
     try {
         publish_word(layout_addr_ + offsetof(sabi::Header, terminate), 1);
         finish_service_kernel(*mesh_device_, *kernel_);
-        if (test_service_mode() >= 0) {
-            log_test_service_counters();
-        }
     } catch (const std::exception& e) {
         log_warning(tt::LogFabric, "host_rdma: stopping the service on chip {} failed: {}", chip_, e.what());
     } catch (...) {
@@ -309,69 +300,6 @@ HostRdmaService::~HostRdmaService() noexcept {
 
 uint32_t HostRdmaService::channel_addr(uint32_t entry) const {
     return layout_addr_ + offsetof(sabi::Layout, channels) + entry * static_cast<uint32_t>(sizeof(sabi::Channel));
-}
-
-// exp 13: the test service writes its counters to the header's pad at exit, pad[8] = 1 last. An in-program service
-// exits on its own after `terminate`, so wait for the flag.
-void HostRdmaService::log_test_service_counters() const {
-    const uint32_t pad = layout_addr_ + offsetof(sabi::Header, pad);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (read_word(pad + 8 * sizeof(uint32_t)) != 1) {
-        if (std::chrono::steady_clock::now() > deadline) {
-            log_warning(tt::LogFabric, "TESTSVC chip={}: the test service did not write its counters", chip_);
-            return;
-        }
-    }
-    uint32_t w[8];
-    for (uint32_t i = 0; i < 8; i++) {
-        w[i] = read_word(pad + i * sizeof(uint32_t));
-    }
-    if (const char* icount = std::getenv("TT_FDP_TEST_SERVICE_ICOUNT"); icount != nullptr && icount[0] != '\0') {
-        const uint32_t staging = read_word(layout_addr_ + offsetof(sabi::Header, staging_addr));
-        static constexpr const char* kSteps[] = {
-            "pass", "retire", "fill", "req", "header", "read", "send", "slot", "write", "cal"};
-        std::string line = fmt::format(
-            "TESTICOUNT chip={} kind={} packets={}",
-            chip_,
-            read_word(staging) & 0xFF,
-            read_word(staging + sizeof(uint32_t)));
-        for (uint32_t i = 0; i < std::size(kSteps); i++) {
-            line += fmt::format(
-                " {}={}/{}",
-                kSteps[i],
-                read_word(staging + (2 + 2 * i) * sizeof(uint32_t)),
-                read_word(staging + (3 + 2 * i) * sizeof(uint32_t)));
-        }
-        log_info(tt::LogFabric, "{}", line);
-    }
-    if (const char* pmc = std::getenv("TT_FDP_TEST_SERVICE_PMC"); pmc != nullptr && pmc[0] != '\0') {
-        log_info(
-            tt::LogFabric,
-            "TESTPMC chip={} window_packets={} cycles={} instret={} ev3={} ev4={} sel3={} sel4={} packets={}",
-            chip_,
-            w[0],
-            w[1],
-            w[2],
-            w[3],
-            w[4],
-            w[5],
-            w[6],
-            w[7]);
-        return;
-    }
-    log_info(
-        tt::LogFabric,
-        "TESTSVC chip={} mode={} packets={} slot_waits={} wait_cycles={} span_cycles={} route_computes={} "
-        "starve_cycles={} route_copies={}",
-        chip_,
-        w[0],
-        w[1],
-        w[2],
-        w[3],
-        w[4],
-        w[5],
-        w[6],
-        w[7]);
 }
 
 uint32_t HostRdmaService::read_word(uint32_t addr) const {
@@ -583,28 +511,7 @@ std::map<std::string, std::string> service_kernel_extra_defines() {
     if (mode < 0) {
         return {};
     }
-    std::map<std::string, std::string> defines{{"TEST_SERVICE_MODE", std::to_string(mode)}};
-    // TT_FDP_TEST_SERVICE_PMC=<ev3>,<ev4>: the PMC window (selects as in TT_METAL_PROFILE_RISCV_PMC, hex or decimal).
-    if (const char* pmc = std::getenv("TT_FDP_TEST_SERVICE_PMC"); pmc != nullptr && pmc[0] != '\0') {
-        const std::string sel(pmc);
-        const auto comma = sel.find(',');
-        defines["TEST_SERVICE_PMC_EV3"] = std::to_string(std::stoul(sel.substr(0, comma), nullptr, 0));
-        defines["TEST_SERVICE_PMC_EV4"] =
-            comma == std::string::npos ? "0" : std::to_string(std::stoul(sel.substr(comma + 1), nullptr, 0));
-    }
-    if (const char* icount = std::getenv("TT_FDP_TEST_SERVICE_ICOUNT"); icount != nullptr && icount[0] != '\0') {
-        defines["TEST_SERVICE_ICOUNT"] = std::string(1, icount[0]);
-    }
-    if (const char* group = std::getenv("TT_FDP_TEST_SERVICE_GROUP"); group != nullptr && group[0] != '\0') {
-        defines["TEST_SERVICE_GROUP"] = std::to_string(std::stoul(group));
-    }
-    if (const char* each = std::getenv("TT_FDP_TEST_SERVICE_ROUTE_EACH_REQUEST"); each != nullptr && each[0] == '1') {
-        defines["TEST_SERVICE_ROUTE_EACH_REQUEST"] = "1";
-    }
-    if (const char* flush = std::getenv("TT_FDP_TEST_SERVICE_FLUSH"); flush != nullptr && flush[0] != '\0') {
-        defines["TEST_SERVICE_FLUSH"] = std::string(1, flush[0]);
-    }
-    return defines;
+    return {{"TEST_SERVICE_MODE", std::to_string(mode)}};
 }
 
 }  // namespace tt::tt_fabric::host_rdma
