@@ -289,11 +289,11 @@ class KimiK3Media:
 
         ccl = model = inputs = None
         try:
-            check_ring(mesh_device, SP_AXIS)
             ccl = TT_CCL(mesh_device, num_links=RING_NUM_LINKS, topology=ttnn.Topology.Ring)
             model = self._model = TT_MoonViT_Vision_Model(
                 self.config, mesh_device=mesh_device, sequence_parallel=ParallelFactor(RING_SIZE, SP_AXIS), ccl=ccl
             )
+            check_ring(mesh_device, SP_AXIS)
             load_cached(model, options.get("cache_dir"), lambda: load_vision_state_dict(weights_path))
             # The inputs are written in place on every call, so a trace captured on this image replays any other.
             inputs = model.prepare_image(np.zeros((28, 28, 3), np.uint8))

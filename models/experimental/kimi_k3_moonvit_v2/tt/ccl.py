@@ -26,6 +26,7 @@ one replay and the first of the next on the same slot.
 
 from __future__ import annotations
 
+import math
 from typing import NamedTuple
 
 import ttnn
@@ -64,13 +65,17 @@ def ring_fabric_router_config() -> ttnn.FabricRouterConfig:
 
 
 def check_ring(mesh_device: ttnn.MeshDevice, mesh_axis: int) -> None:
-    """Raise ValueError unless the chips along `mesh_axis` of a one-row `mesh_device` are wired as a ring.
+    """Raise ValueError unless `mesh_device` is one row of chips along `mesh_axis`, wired as a ring. The row's
+    width is the caller's to check.
 
     On a ring every chip reaches its two neighbours through different ethernet directions. On a line the end
     chips have one neighbour, so the fabric routes the wraparound hop out through the same direction as the
     inward hop, and ring attention then waits forever on data that never arrives. The fabric type does not tell
     the two apart: a Galaxy ring of 4 opens as a 2x2 MESH, the same type as a line."""
-    width = tuple(mesh_device.shape)[mesh_axis]
+    shape = tuple(mesh_device.shape)
+    width = shape[mesh_axis]
+    if math.prod(shape) != width:
+        raise ValueError(f"ring attention runs on one row of chips along mesh axis {mesh_axis}, got a {shape} mesh")
     coords = [[0, 0] for _ in range(width)]
     for column, coord in enumerate(coords):
         coord[mesh_axis] = column

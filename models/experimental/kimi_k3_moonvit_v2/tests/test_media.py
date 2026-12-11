@@ -439,6 +439,17 @@ def test_check_ring(monkeypatch, expect_error, directions, message):
             check_ring(Mesh(), 1)
 
 
+def test_check_ring_takes_one_row(expect_error):
+    """A mesh of more than one row is refused before any route is read: only one row would be checked."""
+    from models.experimental.kimi_k3_moonvit_v2.tt.ccl import check_ring
+
+    class Mesh:
+        shape = (2, 4)
+
+    with expect_error(ValueError, r"one row of chips along mesh axis 1, got a \(2, 4\) mesh"):
+        check_ring(Mesh(), 1)
+
+
 def test_stub_does_not_import_ttnn(media_args):
     """A stub load and encode, as the service runs them without a ring, import no ttnn."""
     code = (
