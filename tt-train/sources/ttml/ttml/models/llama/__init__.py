@@ -421,22 +421,10 @@ class Llama(AbstractModuleBase):
         return ttml.autograd.create_tensor(self._tp_vocab_pad_bias, requires_grad=False)
 
 
-# C++ Llama bindings from _ttml.models.llama
-from _ttml.models.llama import (
-    CppLlama,
-    CppLlamaConfig,
-    create_cpp_llama_model,
-)
-
 from .safetensors_loader import load_from_safetensors
 from .flops import calculate_flops_per_token
 
 __all__ = [
-    # C++ bindings
-    "CppLlama",
-    "CppLlamaConfig",
-    "create_cpp_llama_model",
-    # Python implementations
     "Llama",
     "LlamaConfig",
     "LlamaRopeScalingConfig",

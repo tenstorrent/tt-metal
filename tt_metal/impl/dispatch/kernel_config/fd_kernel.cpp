@@ -4,7 +4,7 @@
 
 #include "fd_kernel.hpp"
 
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <utility>
 #include <variant>
