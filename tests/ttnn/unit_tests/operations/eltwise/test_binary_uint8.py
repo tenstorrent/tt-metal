@@ -408,6 +408,8 @@ MISMATCHED_SOURCE_CHAINS = [
     [_cast(ttnn.uint16, ttnn.float32), _cast(ttnn.float32, ttnn.int32)],
     # The lane holds a float. INT32 to INT32 reads the float as an integer.
     [_cast(ttnn.int32, ttnn.float32), _cast(ttnn.int32, ttnn.int32)],
+    # The lane holds a float. FP8_E4M3 is a floating-point dtype, but the kernel has no conversion from it.
+    [_cast(ttnn.int32, ttnn.float32), _cast(ttnn.fp8_e4m3, ttnn.int32)],
 ]
 
 
