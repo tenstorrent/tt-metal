@@ -1,0 +1,195 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// TODO(saturn-mock): temporary TT-sim-only kludge (test_tt_fabric saturn_mock mode, see
+// tt_fabric_test_saturn_mock.hpp).
+//
+// Sender of a saturn_mock sender core: sends the core's traffic configs (tt_fabric_saturn_mock_common.hpp)
+// round-robin, one packet per config per turn, to the module's Saturn router. Payloads come from the producer's DFB
+// entries, in the same order. Each packet is one fabric_multicast_noc_* call of the header-less a2a API
+// (tt_metal/fabric/hw/inc/a2a/api.h) to the config's peers, published through SaturnWorkerSender::publish(); a payload
+// call returns once the router has read the entry, which is then popped.
+// Then it sets its local done word; the host polls the done words and only then raises the router teardown (workers
+// never tear the router down).
+//
+// With flow control the sender waits for receiver credits before it reuses a ring slot, and finishes only once every
+// receiver has returned a credit for every packet.
+//
+// The host may set the abort word (done_l1 + kAbortOffset) to end the credit waits; the sender then sends the rest
+// without credits and reports done = 2.
+//
+// Runtime args: table_l1, done_l1.
+
+#include <cstdint>
+
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
+#include "tt_metal/fabric/hw/inc/a2a/api.h"
+#include "tt_fabric_saturn_mock_common.hpp"
+
+using namespace tt::tt_fabric::fabric_tests;
+using namespace tt::tt_fabric::fabric_tests::saturn_mock;
+
+constexpr uint32_t kMaxConfigs = get_arg(args::max_configs);
+
+namespace {
+volatile uint32_t* uncached(uint32_t l1_addr) {
+    return reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(l1_addr) + MEM_L1_UNCACHED_BASE);
+}
+
+// Fewest credits any receiver of the config has returned (flow control).
+uint32_t min_returned_credits(volatile uint32_t* cfg) {
+    const uint32_t base = cfg[kCfgCreditBase];
+    uint32_t least = 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < cfg[kCfgNumReceivers]; i++) {
+        const uint32_t returned = *uncached(base + i * kCreditStride);
+        least = returned < least ? returned : least;
+    }
+    return least;
+}
+
+// Sends the core's configs round-robin, one packet per config per turn: send(cfg, seed, slot, sem, bytes) sends one.
+template <typename SendFn>
+void send_round_robin(
+    volatile uint32_t* cfgs, uint32_t num_configs, volatile uint32_t* abort, bool& aborted, SendFn&& send) {
+    uint32_t sent[kMaxConfigs];
+    uint32_t seed[kMaxConfigs];
+    for (uint32_t c = 0; c < num_configs; c++) {
+        sent[c] = 0;
+        seed[c] = cfgs[c * kCfgWords + kCfgSeed];
+    }
+    bool more = true;
+    while (more) {
+        more = false;
+        for (uint32_t c = 0; c < num_configs; c++) {
+            volatile uint32_t* cfg = cfgs + c * kCfgWords;
+            const uint32_t p = sent[c];
+            if (p == cfg[kCfgNumPackets]) {
+                continue;
+            }
+            more = true;
+
+            // Flow control: packet p reuses the ring slot of packet p - ring_slots, so it waits until every
+            // receiver has returned enough credits. Waits in place (no skipping to the next config): the producer
+            // fills the payload DFB in this round-robin order.
+            if (cfg[kCfgCreditBase] != 0) {
+                while (!aborted && p >= cfg[kCfgInitialCredits] + min_returned_credits(cfg)) {
+                    aborted = *abort != 0;
+                }
+            }
+
+            const uint32_t dst_x = cfg[kCfgDstNocX];
+            const uint32_t dst_y = cfg[kCfgDstNocY];
+            const uint64_t slot =
+                get_noc_addr(dst_x, dst_y, cfg[kCfgRingBase] + (p % cfg[kCfgRingSlots]) * cfg[kCfgSlotStride]);
+            const uint64_t sem = get_noc_addr(dst_x, dst_y, cfg[kCfgSemAddr]);
+            send(cfg, seed[c], slot, sem, cfg[kCfgPayloadBytes]);
+            seed[c] = prng_next(seed[c]);
+            sent[c] = p + 1;
+        }
+    }
+}
+
+// The scatter command of a config's packet whose ring slot is at `slot`.
+tt::tt_fabric::NocUnicastScatterCommandHeader scatter_command(volatile uint32_t* cfg, uint64_t slot) {
+    const uint32_t chunks = cfg[kCfgChunkCount];
+    uint64_t dst[kMaxScatterChunks] = {};
+    uint16_t sizes[kMaxScatterChunks - 1] = {};
+    for (uint32_t i = 0; i < chunks; i++) {
+        dst[i] = slot + cfg[kCfgChunkOffset + i];
+        if (i + 1 < chunks) {
+            sizes[i] = static_cast<uint16_t>(cfg[kCfgChunkSize + i]);
+        }
+    }
+    return tt::tt_fabric::NocUnicastScatterCommandHeader(dst, sizes, static_cast<uint8_t>(chunks));
+}
+
+// One packet through the a2a API to the config's peers (never this core's own node: the configs' peer masks exclude
+// it).
+template <typename PayloadDfb>
+void send_a2a(PayloadDfb& payload, volatile uint32_t* cfg, uint32_t seed, uint64_t slot, uint64_t sem, uint32_t bytes) {
+    namespace a2a = tt::tt_fabric::a2a::experimental;
+    constexpr uint16_t kMeshId = 0;
+    const uint32_t peers = cfg[kCfgPeerMask] & ~(1u << cfg[kCfgSelfNode]);
+    uint8_t ids[32];
+    uint32_t num_ids = 0;
+    for (uint32_t node = 0; node < 32; node++) {
+        if ((peers >> node) & 1u) {
+            ids[num_ids++] = static_cast<uint8_t>(node);
+        }
+    }
+    const a2a::DstDevIds dsts(ids, num_ids);
+    const uint32_t op = cfg[kCfgOp];
+    uint32_t src = 0;
+    if (op_has_payload(op)) {
+        payload.wait_front(1);
+        // The router reads the entry over NoC: the cached address, not get_read_ptr()'s uncached alias.
+        src = payload.get_read_ptr() - MEM_L1_UNCACHED_BASE;
+    }
+    switch (op) {
+        case kOpWrite: a2a::fabric_multicast_noc_unicast_write(kMeshId, src, bytes, {slot}, dsts); break;
+        case kOpInline:
+            a2a::fabric_multicast_noc_unicast_inline_write(
+                kMeshId, tt::tt_fabric::NocUnicastInlineWriteCommandHeader{slot, seed}, dsts);
+            break;
+        case kOpAtomic:
+            a2a::fabric_multicast_noc_unicast_atomic_inc(
+                kMeshId, tt::tt_fabric::NocUnicastAtomicIncCommandHeader(sem, cfg[kCfgAtomicInc], true), dsts);
+            break;
+        case kOpFused:
+            a2a::fabric_multicast_noc_fused_unicast_with_atomic_inc(
+                kMeshId,
+                src,
+                bytes,
+                tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader(slot, sem, cfg[kCfgAtomicInc], true),
+                dsts);
+            break;
+        case kOpScatter:
+            a2a::fabric_multicast_noc_scatter_write(kMeshId, src, bytes, scatter_command(cfg, slot), dsts);
+            break;
+        default: ASSERT(false);
+    }
+    if (op_has_payload(op)) {
+        // The a2a call returned once the router had read the entry for every peer.
+        payload.pop_front(1);
+    }
+}
+}  // namespace
+
+void kernel_main() {
+    const uint32_t table_l1 = get_vararg(0);
+    const uint32_t done_l1 = get_vararg(1);
+    // Host-written: stop waiting for flow-control credits (the run has timed out).
+    volatile uint32_t* abort = uncached(done_l1 + kAbortOffset);
+    bool aborted = false;
+    volatile uint32_t* table = uncached(table_l1);
+    const uint32_t num_configs = table[kHdrNumConfigs];
+    volatile uint32_t* cfgs = table + kHdrWords;
+
+    DataflowBuffer payload(dfb::payload);
+    send_round_robin(
+        cfgs,
+        num_configs,
+        abort,
+        aborted,
+        [&](volatile uint32_t* cfg, uint32_t seed, uint64_t slot, uint64_t sem, uint32_t bytes) {
+            send_a2a(payload, cfg, seed, slot, sem, bytes);
+        });
+
+    // Flow control: every receiver has returned a credit for every packet (the infra sender's close condition).
+    for (uint32_t c = 0; c < num_configs; c++) {
+        volatile uint32_t* cfg = cfgs + c * kCfgWords;
+        if (cfg[kCfgCreditBase] != 0) {
+            while (!aborted && min_returned_credits(cfg) < cfg[kCfgNumPackets]) {
+                aborted = *abort != 0;
+            }
+        }
+    }
+
+    // Every publish has reached the router before the host can see done (and so before it raises teardown); the
+    // router drains what was published before exiting.
+    noc_async_atomic_barrier();
+    *uncached(done_l1) = aborted ? 2 : 1;
+}
