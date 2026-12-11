@@ -1141,6 +1141,7 @@ def readout_fused(
     skip: int = 0,
     q_batch: int = 1,
     w_batch: int = 1,
+    gate: ttnn.Tensor | None = None,
 ) -> ttnn.Tensor:
     """The readout from the raw q rows, one launch: per (frame, head) and 32-row block, the q features
     `bf16(l2_normalize(silu(q)))`, then `RMSNorm(q^ @ state^T) * w`, written token-major into `out` like `readout`.
@@ -1150,12 +1151,17 @@ def readout_fused(
     weight_rows: `[1, 1, 32, 128]` fp32 tiled, every row the norm weight. out: `[1, 1, R, h 128]` fp32.
     lofi_lo: the q^ x state-lo products at one fidelity phase (they are 2^-8 of the hi ones).
     skip: timing probes only, wrong results (bit mask: SiLU 1, norms 2, matmuls 4, state split SFPU 8).
-    q_batch, w_batch: units per read barrier and per write flush."""
+    q_batch, w_batch: units per read barrier and per write flush.
+    gate: the output gate `[1, 1, R, h 128]` bf16 (q's rows and columns); then `out` is bf16 and holds
+    `bf16(readout * gate)`, the readout in fp32 times the gate, rounded once, as the unfused path."""
     device = q_rows.device()
     frames, heads = state.shape[0], state.shape[1]
     assert list(state.shape)[2:] == [128, 128] and state.dtype == ttnn.float32
     assert q_rows.dtype == ttnn.bfloat16 and q_rows.shape[-1] == heads * 128
-    assert out.dtype == ttnn.float32 and list(out.shape)[-2:] == list(q_rows.shape)[-2:]
+    assert out.dtype == (ttnn.float32 if gate is None else ttnn.bfloat16)
+    assert list(out.shape)[-2:] == list(q_rows.shape)[-2:]
+    if gate is not None:
+        assert gate.dtype == ttnn.bfloat16 and list(gate.shape)[-2:] == list(q_rows.shape)[-2:]
     assert row0 % TILE == 0 and frame_stride % TILE == 0 and 1 <= q_batch <= frame_stride // TILE
     assert row0 + frames * frame_stride <= q_rows.shape[-2], "frames past the end of q"
     rt = frame_stride // TILE
@@ -1174,6 +1180,7 @@ def readout_fused(
             rt,
             row0 // TILE,
             frame_stride // TILE,
+            0 if gate is None else gate.buffer_address(),
         ]
         writer_rt[core.x][core.y] = [out.buffer_address(), first, n, heads, rt, row0 // TILE, frame_stride // TILE]
         compute_rt[core.x][core.y] = [n, first, rt]
@@ -1187,16 +1194,21 @@ def readout_fused(
         _cb(4, bf16, 16, core_set),  # state lo
         _cb(5, bf16, 4, core_set),  # q features
         _cb(6, f32, 4, core_set),  # norm weight rows (reader scratch)
-        _cb(16, f32, 8 * w_batch, core_set),  # out, 2 write batches
+        _cb(16, out.dtype, 8 * w_batch, core_set),  # out, 2 write batches
     ]
-    config = _compute_config([1, 2])
+    if gate is not None:
+        cbs.append(_cb(7, bf16, 8 * q_batch, core_set))  # gate, with q
+        cbs.append(_cb(8, f32, 4, core_set))  # the RMSNorm output before the gate
+        cbs.append(_cb(9, f32, 4, core_set))  # the gate in fp32
+    config = _compute_config([1, 2, 8, 9])
     config.dst_full_sync_en = True
     kernels = [
         ttnn.KernelDescriptor(
             kernel_source=f"{KERNEL_DIR}/readout_fused_reader.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core_set,
-            compile_time_args=[q_batch] + _accessor_args(q_rows, state, weight_rows),
+            compile_time_args=[q_batch, int(gate is not None)]
+            + _accessor_args(q_rows, state, weight_rows, q_rows if gate is None else gate),
             runtime_args=reader_rt,
             config=ttnn.ReaderConfigDescriptor(),
         ),
@@ -1212,12 +1224,12 @@ def readout_fused(
             kernel_source=f"{KERNEL_DIR}/readout_fused_compute.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=core_set,
-            compile_time_args=[int(lofi_lo), skip],
+            compile_time_args=[int(lofi_lo), skip, int(gate is not None)],
             runtime_args=compute_rt,
             config=config,
         ),
     ]
-    io = [q_rows, state, weight_rows, out]
+    io = [q_rows, state, weight_rows] + ([] if gate is None else [gate]) + [out]
     ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
     return out
 

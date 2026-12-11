@@ -30,7 +30,7 @@ import torch
 
 import ttnn
 
-from ....layers.linear import ColParallelLinear, Linear
+from ....layers.linear import ColParallelLinear, Linear, _linear
 from ....layers.module import Module, Parameter
 from ....utils import tensor
 from . import kernels_openvdn as kernels
@@ -44,11 +44,14 @@ class RowInputs:
     """The branch's per-row inputs, computed by the caller on its own rows instead of from the whole `xv` (stage 4):
     `beta` `[1, 1, F*S, H]` = `sigmoid(beta_proj(xv))`, `frame_mean` `[1, 1, F, hidden]` fp32 = the per-frame mean of
     `xv`, `text_beta` `[1, 1, T, H]` the same as `beta` for the prompt rows (or None). With these the branch returns
-    the readout ungated, fp32: the caller applies `output_gate` on its own rows."""
+    the readout ungated, fp32: the caller applies `output_gate` on its own rows. With `gate_down` (`gate_down(x)`
+    `[1, 1, R, d]` bf16 for every row of the aligned sequence) `forward_aligned` gates the readout itself, on this
+    device's heads, and returns it bf16."""
 
     beta: ttnn.Tensor
     frame_mean: ttnn.Tensor
     text_beta: ttnn.Tensor | None = None
+    gate_down: ttnn.Tensor | None = None
 
 
 def to_heads(x: ttnn.Tensor, num_frames: int, num_heads: int) -> ttnn.Tensor:
@@ -730,15 +733,39 @@ class OpenVDNLinearBranch(Module):
         )
         return ttnn.concat([zeros, inner, zeros], dim=2)
 
-    def _readout_rows(self, rows: int, width: int) -> ttnn.Tensor:
-        """`[1, 1, rows, width]` fp32 zeros, made once and shared by every layer: the fused readout writes only its
+    def _readout_rows(self, rows: int, width: int, dtype: ttnn.DataType = ttnn.float32) -> ttnn.Tensor:
+        """`[1, 1, rows, width]` zeros, made once and shared by every layer: the fused readout writes only its
         frame rows, the same ones every call."""
         shape = [1, 1, rows, width]
         return ops._cached(
             self.mesh_device,
-            ("readout_rows", rows, width),
-            lambda: ttnn.zeros(shape, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.mesh_device),
+            ("readout_rows", rows, width, dtype),
+            lambda: ttnn.zeros(shape, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=self.mesh_device),
         )
+
+    def head_gate(self, gate_down: ttnn.Tensor) -> ttnn.Tensor:
+        """`sigmoid(gate_up(gate_down))` for this device's heads of the head split, `[1, 1, R, h d]` bf16, from
+        `gate_down(x)` `[1, 1, R, d]` for every row: `output_gate` with gate_up's columns (and bias) cut to these
+        heads (zero pad heads), the same matmul call and kernel config."""
+        if self._local_weights.get("gate_up_heads") is None:
+            _, local_channels, _ = self._head_split()
+            w, b = self.gate_up.weight.data, self.gate_up.bias.data
+            w = local_channels(ttnn.reshape(w, [1, 1, w.shape[-2], w.shape[-1]]))
+            b = local_channels(ttnn.reshape(b, [1, 1, 1, b.shape[-1]]))
+            self._local_weights["gate_up_heads"] = (
+                ttnn.reshape(w, [w.shape[-2], w.shape[-1]]),
+                ttnn.reshape(b, [1, b.shape[-1]]),
+            )
+        w, b = self._local_weights["gate_up_heads"]
+        up = _linear(
+            gate_down,
+            w,
+            bias=b,
+            mesh_device=self.mesh_device,
+            compute_kernel_config=self.gate_up.compute_config,
+            dtype=None,
+        )
+        return ttnn.sigmoid(up)
 
     def _norm_rows(self) -> ttnn.Tensor:
         """The RMSNorm weight as `[1, 1, 32, d]` fp32 rows (cached per layer; the weight is loaded by then)."""
@@ -859,6 +886,14 @@ class OpenVDNLinearBranch(Module):
             # One kernel from the raw q rows and the fp32 state to the token-major rows (q features, the state's
             # hi / lo split and transpose, q . state^T, RMSNorm); the rows outside the frames stay zero in a buffer
             # kept for the purpose (each call overwrites the same frame rows).
+            if rows.gate_down is not None:
+                gate = self.head_gate(rows.gate_down)
+                out = self._readout_rows(total, q_heads.shape[-1], ttnn.bfloat16)
+                kernels.readout_fused(
+                    q_heads, state, self._norm_rows(), out, row0=row0, frame_stride=frame_stride, gate=gate
+                )
+                mark("readout")
+                return out
             out = self._readout_rows(total, q_heads.shape[-1])
             kernels.readout_fused(q_heads, state, self._norm_rows(), out, row0=row0, frame_stride=frame_stride)
             mark("readout")

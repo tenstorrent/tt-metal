@@ -17,7 +17,8 @@
 // DST full-sync, fp32: 8 tiles. Slots 0..3 the unit's 4 column tiles; slot 4 the w face (see the reader) in
 // phase B; slots 4..7 the lo parts in the split.
 //
-// Compile-time args: LOFI_LO (the lo matmuls at one fidelity phase), SKIP (timing probes, see kernel_main).
+// Compile-time args: LOFI_LO (the lo matmuls at one fidelity phase), SKIP (timing probes, see kernel_main),
+// GATE (times the output gate, bf16 out: phase C).
 // Runtime args: number of units, first unit, RT.
 
 #include <cstdint>
@@ -27,6 +28,8 @@
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/typecast.h"
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
@@ -140,6 +143,9 @@ constexpr uint32_t cb_q = 0;
 constexpr uint32_t cb_hi = 3;
 constexpr uint32_t cb_lo = 4;
 constexpr uint32_t cb_qn = 5;
+constexpr uint32_t cb_g = 7;
+constexpr uint32_t cb_x = 8;   // fp32, unpacked to DST
+constexpr uint32_t cb_gf = 9;  // fp32, unpacked to DST
 // fp32, unpacked to DST
 constexpr uint32_t cb_s = 1;
 constexpr uint32_t cb_w = 2;
@@ -193,6 +199,7 @@ void kernel_main() {
     constexpr bool LOFI_LO = get_compile_time_arg_val(0) != 0;
     // Timing probes only (wrong results): skip the SiLU (1), both norms (2), the matmuls (4), the split's SFPU (8).
     constexpr uint32_t SKIP = get_compile_time_arg_val(1);
+    constexpr bool GATE = get_compile_time_arg_val(2) != 0;
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_qn, cb_hi, cb_out);
     cb_wait_front(cb_w, 1);
@@ -288,8 +295,48 @@ void kernel_main() {
         }
         cb_pop_front(cb_qn, HEAD_TILES);
         tile_regs_wait();
-        pack_tiles(0, HEAD_TILES, cb_out);
+        pack_tiles(0, HEAD_TILES, GATE ? cb_x : cb_out);
         tile_regs_release();
+
+        if constexpr (GATE) {
+            // Phase C: times the output gate, bf16. The gate to fp32 in L1, then two tiles at a time.
+            DeviceZoneScopedN("C-GATE");
+            cb_wait_front(cb_g, HEAD_TILES);
+            tile_regs_acquire();
+            copy_init_for(cb_g);
+            for (uint32_t c = 0; c < HEAD_TILES; ++c) {
+                copy_to(cb_g, c, c);
+            }
+            tile_regs_commit();
+            cb_pop_front(cb_g, HEAD_TILES);
+            tile_regs_wait();
+            pack_tiles(0, HEAD_TILES, cb_gf);
+            tile_regs_release();
+            cb_wait_front(cb_x, HEAD_TILES);
+            cb_wait_front(cb_gf, HEAD_TILES);
+            for (uint32_t c0 = 0; c0 < HEAD_TILES; c0 += 2) {
+                tile_regs_acquire();
+                copy_init_for(cb_x);
+                copy_to(cb_x, c0, 0);
+                copy_to(cb_x, c0 + 1, 1);
+                copy_init_for(cb_gf);
+                copy_to(cb_gf, c0, 2);
+                copy_to(cb_gf, c0 + 1, 3);
+                // The stock ops: mul_binary_tile in fp32, then typecast_tile to bf16 (ttnn.typecast's rounding).
+                mul_binary_tile_init();
+                mul_binary_tile(0, 2, 0);
+                mul_binary_tile(1, 3, 1);
+                typecast_tile_init<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>();
+                typecast_tile<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>(0);
+                typecast_tile<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>(1);
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_tiles(0, 2, cb_out);
+                tile_regs_release();
+            }
+            cb_pop_front(cb_x, HEAD_TILES);
+            cb_pop_front(cb_gf, HEAD_TILES);
+        }
 
         if (u + 1 == first + count || (u + 1) % rt_count == 0) {
             cb_pop_front(cb_hi, STATE_TILES);

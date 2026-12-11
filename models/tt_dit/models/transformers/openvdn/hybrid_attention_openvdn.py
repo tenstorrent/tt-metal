@@ -45,6 +45,7 @@ import ttnn
 from ....layers.linear import ColParallelLinear
 from ....utils import tensor
 from ..minimax_h3.attention_minimax_h3 import MiniMaxH3Attention, rope_channel_permutation, vsa_k_chunk_size
+from . import kernels_openvdn as kernels
 from . import linear_ops_openvdn as ops
 from .linear_branch_openvdn import OpenVDNLinearBranch, RowInputs, rows_slice
 from .reference_openvdn import window_bounds
@@ -55,6 +56,12 @@ from .window_softmax_openvdn import (
     WindowSoftmax,
     aligned_geometry,
 )
+
+
+def gate_on_heads() -> bool:
+    """The linear branch's output gate on the head owners (aligned layout, fused readout): the readout comes back
+    gated and bf16. OPENVDN_GATE_ON_HEADS=0 keeps the gate on the rows' owners."""
+    return kernels.enabled("readout") and os.environ.get("OPENVDN_GATE_ON_HEADS", "1") != "0"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -527,8 +534,9 @@ class OpenVDNHybridAttention(MiniMaxH3Attention):
         )
         self._mark("linear branch")
         readout = self._heads_to_rows(readout, self.n_local_heads * self.head_dim)
-        readout = ttnn.multiply(readout, ttnn.typecast(branch_gate, ttnn.float32))
-        readout = ttnn.typecast(readout, ttnn.bfloat16)
+        if rows.gate_down is None:
+            readout = ttnn.multiply(readout, ttnn.typecast(branch_gate, ttnn.float32))
+            readout = ttnn.typecast(readout, ttnn.bfloat16)
         readout = self._gather(readout, dim=3, mesh_axis=self.tp_mesh_axis, factor=self.tp_factor)
         out = ttnn.add(out, self.to_out_linear(readout))
         out = ttnn.multiply(out, self._aligned_valid(geo))  # pad rows zero
@@ -654,11 +662,14 @@ class OpenVDNHybridAttention(MiniMaxH3Attention):
         text_beta = None
         if layout.text_len:
             text_beta = rows_slice(beta, layout.text_start, layout.text_start + layout.text_len)
-        rows = RowInputs(
-            beta=rows_slice(beta, vs, ve),
-            frame_mean=ttnn.multiply(sums, 1.0 / layout.tokens_per_frame),
-            text_beta=text_beta,
-        )
+        frame_mean = ttnn.multiply(sums, 1.0 / layout.tokens_per_frame)
+        if layout.aligned and gate_on_heads():
+            # The output gate on the head owners: only the d-wide gate_down(x) moves (gathered to every row), not
+            # the readout in fp32; the linear branch applies gate_up for its heads and returns the gated readout.
+            down = self._gather(branch.gate_down(x_local), dim=2, mesh_axis=self.sp_mesh_axis, factor=self.sp_factor)
+            rows = RowInputs(beta=rows_slice(beta, vs, ve), frame_mean=frame_mean, text_beta=text_beta, gate_down=down)
+            return rows, None
+        rows = RowInputs(beta=rows_slice(beta, vs, ve), frame_mean=frame_mean, text_beta=text_beta)
         return rows, branch.output_gate(x_local)
 
     def _frame_selector(self, layout: HybridLayout, padded_len: int) -> ttnn.Tensor:
