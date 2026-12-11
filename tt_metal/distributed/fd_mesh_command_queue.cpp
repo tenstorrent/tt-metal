@@ -603,10 +603,6 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
                                 mesh_device_->impl().get_devices().size() > 1;
     program_writes_.clear();
     program_write_device_ids_.clear();
-    if (fan_out_writes && packed_programs_.size() < mesh_workload.get_programs().size()) {
-        packed_programs_.resize(mesh_workload.get_programs().size());
-    }
-    size_t program_index = 0;
 
     // Iterate over all programs. Update dispatch commands per program to reflect
     // current device state. Write the finalized program command sequence to each
@@ -655,22 +651,11 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
         } else if (fan_out_writes) {
             ProgramWrite write{
                 .program_cmd_seq = &program_cmd_seq, .program = update_on_worker ? &program.impl() : nullptr};
-            const auto size = program_cmd_seq.get_one_shot_fetch_size(
-                dispatch_metadata.stall_first, dispatch_metadata.stall_before_program, true);
-            if (local_devices.size() > 1 &&
-                size <= program_cmd_seq.ctx->dispatch_mem_map().max_prefetch_command_size()) {
-                auto& packed = packed_programs_[program_index];
-                program_dispatch::pack_program_command_sequence(
-                    program_cmd_seq,
-                    dispatch_metadata.stall_first,
-                    dispatch_metadata.stall_before_program,
-                    true,
-                    packed);
-                write.packed = &packed;
-                write.packed_size = size;
-            }
             if (host_transfer_stats_->enabled() && !local_devices.empty()) {
-                this->add_program_config_bytes(local_devices.size() * size);
+                this->add_program_config_bytes(
+                    local_devices.size() *
+                    program_cmd_seq.get_one_shot_fetch_size(
+                        dispatch_metadata.stall_first, dispatch_metadata.stall_before_program, true));
             }
             for (auto* device : local_devices) {
                 write.device = device;
@@ -681,7 +666,6 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
             this->write_program_commands_to_devices(
                 local_devices, program_cmd_seq, dispatch_metadata.stall_first, dispatch_metadata.stall_before_program);
         }
-        program_index++;
         if (!covers_entire_mesh) {
             for (const auto* device : local_devices) {
                 chip_ids_in_workload.insert(device->id());
@@ -755,34 +739,31 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
                         program_binary_status,
                         /*record_program_metadata=*/false);
                 }
-                const vector_aligned<uint32_t>* packed = write.packed;
-                uint32_t packed_size = write.packed_size;
-                // One hugepage write instead of one per fragment. The worker packs (and patches) its own copy: one
+                // One hugepage write instead of one per fragment. Each worker packs (and patches) its own copy: a copy
                 // packed by the caller would cost the caller a cache miss per line on its next enqueue.
-                static thread_local vector_aligned<uint32_t> worker_packed;
+                static thread_local vector_aligned<uint32_t> packed;
                 static thread_local std::vector<program_dispatch::PackedCommandChunk> chunks;
-                if (packed == nullptr && (write.program != nullptr || write.resolved != nullptr)) {
-                    const auto size =
-                        write.program_cmd_seq->get_one_shot_fetch_size(stall_first, stall_before_program, true);
-                    if (size <= write.program_cmd_seq->ctx->dispatch_mem_map().max_prefetch_command_size()) {
+                const auto size =
+                    write.program_cmd_seq->get_one_shot_fetch_size(stall_first, stall_before_program, true);
+                if (size <= write.program_cmd_seq->ctx->dispatch_mem_map().max_prefetch_command_size()) {
+                    if (patches.empty()) {
                         program_dispatch::pack_program_command_sequence(
-                            *write.program_cmd_seq, stall_first, stall_before_program, true, worker_packed, chunks);
+                            *write.program_cmd_seq, stall_first, stall_before_program, true, packed);
+                    } else {
+                        program_dispatch::pack_program_command_sequence(
+                            *write.program_cmd_seq, stall_first, stall_before_program, true, packed, chunks);
                         for (const auto& patch : patches) {
                             const uint32_t bytes = patch.num_words * sizeof(uint32_t);
                             std::memcpy(
-                                reinterpret_cast<uint8_t*>(worker_packed.data()) +
+                                reinterpret_cast<uint8_t*>(packed.data()) +
                                     program_dispatch::packed_offset_of(chunks, patch.location, bytes),
                                 patch.src,
                                 bytes);
                         }
-                        packed = &worker_packed;
-                        packed_size = size;
                     }
-                }
-                if (packed != nullptr) {
-                    cq.issue_queue_reserve(packed_size);
-                    cq.cq_write(packed->data(), packed_size, cq.issue_queue_write_ptr());
-                    cq.publish(packed_size);
+                    cq.issue_queue_reserve(size);
+                    cq.cq_write(packed.data(), size, cq.issue_queue_write_ptr());
+                    cq.publish(size);
                 } else {
                     program_dispatch::write_program_command_sequence(
                         *write.program_cmd_seq, cq, stall_first, stall_before_program, true, patches, nullptr);
