@@ -168,8 +168,9 @@ ALWI void tilize_block(
     // at DEST tiles 0 .. chunk - 1, and pack writes tile i of the chunk to output tile t + i + output_tile_index, so
     // the output order does not depend on the chunking. The capacity is that of 32x32 tiles, which no other tile
     // shape exceeds. The unpacker takes the same chunks (its Dest loans under UnpackToDestEn), so the three threads
-    // pair section for section.
-    constexpr uint32_t chunk_tiles = get_dest_max_tiles<DST_SYNC_MODE, is_fp32_dest_acc_en, DstTileShape::Tile32x32>();
+    // pair section for section. The capacity follows the Dest width the kernel is built with (DST_ACCUM_MODE), not the
+    // template argument: a section holds 4 tiles in a 32-bit Dest whatever the argument says.
+    constexpr uint32_t chunk_tiles = get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, DstTileShape::Tile32x32>();
     UNPACK((llk_unpack_tilize_block(icb, block, input_tile_index, chunk_tiles)));
 #else
     constexpr uint32_t chunk_tiles = 1;

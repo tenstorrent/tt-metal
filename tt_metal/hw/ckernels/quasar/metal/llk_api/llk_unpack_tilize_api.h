@@ -99,6 +99,14 @@ inline void llk_unpack_tilize_block(
         rd_entry_idx * l1_index_per_entry + block * (block_c_tiles * tensor_shape.total_row_dim());
 
     if constexpr (UnpackToDestEn) {
+        // A chunk past the section capacity would write tiles into the other SyncHalf bank while pack may still be
+        // draining it; a chunk of 0 would never advance.
+        [[maybe_unused]] constexpr std::uint32_t dest_section_tiles =
+            ckernel::trisc::get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, ckernel::trisc::DstTileShape::Tile32x32>();
+        LLK_ASSERT(
+            dest_chunk_tiles >= 1 && dest_chunk_tiles <= dest_section_tiles,
+            "unpack tilize to dest: dest_chunk_tiles must be 1 .. the DEST section capacity for this sync mode and "
+            "DEST width");
         _llk_unpack_tilize_to_dest_set_src_offset_(tensor_shape, l1_base_idx);
         for (std::uint32_t t = 0; t < block_c_tiles; t += dest_chunk_tiles) {
             const std::uint32_t chunk = (block_c_tiles - t < dest_chunk_tiles) ? block_c_tiles - t : dest_chunk_tiles;
