@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "bounce_arena.hpp"
+#include "experimental/gddr_mc.h"
 #include "hostdev/drisc_service/abi.hpp"
 #include "hostdev/remote_dfb_config_layout.h"
 #include "internal/crt1.h"
@@ -155,6 +156,7 @@ struct alignas(128) Client {
     uint32_t completed = 0;  // commands retired
     uint32_t inflight = 0;   // transactions not yet retired
     SlotState state = SLOT_IDLE;
+    uint8_t mpfe_weight[abi::MPFE_NUM_PORTS] = {};
     CarveCursor carve;
 };
 static_assert(sizeof(Client) == 128, "Client must be power-of-two sized for shift indexing");
@@ -1449,9 +1451,93 @@ FORCE_INLINE void issue_writes(TransactionRing& txn_ring, DmaInFlight& dma, uint
     }
 }
 
+// Managed GDDR6 MC MPFE ports (1..3 = subchannel + 1, indexed by NoC [0..1]; {0, 0} on NoC0 seat so only the bank's
+// free NoC1 seat accesses MC registers, avoiding SYSIP-400 APB arbiter contention).
+uint8_t mpfe_ports[abi::MPFE_NUM_PORTS] = {};
+uint8_t mpfe_cur_weight[abi::MPFE_NUM_PORTS] = {};
+uint32_t mpfe_status_word[abi::MPFE_NUM_PORTS] = {};
+
+// Write `target` to managed MPFE port `idx` with read-back verification and up to abi::MPFE_MAX_RETRIES retries.
+// Updates ServiceHeader::mpfe_status[idx] with WRITTEN_BIT, port, this write's expected/observed weight, maximum retry
+// count across all writes, and sticky mismatch bit.
+void mpfe_apply_weight(uint32_t idx, uint32_t target) {
+    const uint8_t port = mpfe_ports[idx];
+    if (port < 1u || port > 3u) {
+        return;
+    }
+    uint32_t observed = 0;
+    uint32_t retries = 0;
+    for (uint32_t attempt = 0; attempt <= abi::MPFE_MAX_RETRIES; ++attempt) {
+        gddr_mc_write_mpfe_weight(port, target);
+        observed = gddr_mc_read_mpfe_weight(port);
+        if (observed == target) {
+            break;
+        }
+        if (attempt < abi::MPFE_MAX_RETRIES) {
+            ++retries;
+        }
+    }
+    const bool mismatch = (observed != target);
+    const uint32_t prev_retries =
+        (mpfe_status_word[idx] >> abi::MPFE_STATUS_RETRIES_SHIFT) & abi::MPFE_STATUS_RETRIES_MASK;
+    const uint32_t max_retries = (retries > prev_retries) ? retries : prev_retries;
+    const uint32_t prev_mismatch = mpfe_status_word[idx] & abi::MPFE_STATUS_MISMATCH_BIT;
+    const uint32_t low = ((target & abi::MPFE_STATUS_EXPECTED_MASK) << abi::MPFE_STATUS_EXPECTED_SHIFT) |
+                         (observed & abi::MPFE_STATUS_OBSERVED_MASK);
+    mpfe_status_word[idx] =
+        (prev_mismatch | (mismatch ? abi::MPFE_STATUS_MISMATCH_BIT : 0u)) | abi::MPFE_STATUS_WRITTEN_BIT |
+        (max_retries << abi::MPFE_STATUS_RETRIES_SHIFT) |
+        ((static_cast<uint32_t>(port) & abi::MPFE_STATUS_PORT_MASK) << abi::MPFE_STATUS_PORT_SHIFT) | low;
+    command_block->header.mpfe_status[idx] = mpfe_status_word[idx];
+    mpfe_cur_weight[idx] = static_cast<uint8_t>(observed);
+}
+
+// Read-check managed MPFE ports at boot; write 0 only if hardware is non-zero (e.g. after a crashed/hung prior run).
+// Seats with mpfe_ports == {0, 0} (NoC0) perform zero MC accesses and leave header.mpfe_status zero.
+void mpfe_boot_check() {
+    for (uint32_t idx = 0; idx < abi::MPFE_NUM_PORTS; ++idx) {
+        const uint8_t port = command_block->header.mpfe_ports[idx];
+        mpfe_ports[idx] = port;
+        mpfe_cur_weight[idx] = 0;
+        mpfe_status_word[idx] = 0;
+        if (port < 1u || port > 3u) {
+            command_block->header.mpfe_status[idx] = 0;
+            continue;
+        }
+        const uint32_t observed = gddr_mc_read_mpfe_weight(port);
+        mpfe_cur_weight[idx] = static_cast<uint8_t>(observed);
+        mpfe_status_word[idx] =
+            ((static_cast<uint32_t>(port) & abi::MPFE_STATUS_PORT_MASK) << abi::MPFE_STATUS_PORT_SHIFT) |
+            (observed & abi::MPFE_STATUS_OBSERVED_MASK);
+        command_block->header.mpfe_status[idx] = mpfe_status_word[idx];
+        if (observed != GDDR_MC_MPFE_CFG_ROUNDROBIN_WEIGHT_DEFAULT) {
+            mpfe_apply_weight(idx, GDDR_MC_MPFE_CFG_ROUNDROBIN_WEIGHT_DEFAULT);
+        }
+    }
+}
+
+// Recompute the effective MPFE weight per managed port as the max across all live (attached or draining) slots, and
+// write only on change.
+void recompute_mpfe_weights() {
+    for (uint32_t idx = 0; idx < abi::MPFE_NUM_PORTS; ++idx) {
+        const uint8_t port = mpfe_ports[idx];
+        if (port < 1u || port > 3u) {
+            continue;
+        }
+        uint32_t target = GDDR_MC_MPFE_CFG_ROUNDROBIN_WEIGHT_DEFAULT;
+        for (uint32_t s = 0; s < abi::MAX_CLIENTS; ++s) {
+            if (clients[s].state != SLOT_IDLE && clients[s].mpfe_weight[idx] > target) {
+                target = clients[s].mpfe_weight[idx];
+            }
+        }
+        if (target != mpfe_cur_weight[idx]) {
+            mpfe_apply_weight(idx, target);
+        }
+    }
+}
+
 // Attach slot s if its request is an ATTACH the kernel has not answered yet, from a client that has not left.
-// The host zeroed the doorbell and filled the control page before writing the
-// request.
+// The host zeroed the doorbell and filled the control page and mpfe_weights before writing the request.
 bool try_attach(uint32_t s) {
     volatile abi::ClientSlot& slot = command_block->slots[s];
     const uint32_t request = slot.request;
@@ -1466,9 +1552,16 @@ bool try_attach(uint32_t s) {
     client.completed = 0;
     client.control_page.local_addr = slot.control_page.local_addr;
     client.control_page.noc_xy_addr = slot.control_page.noc_xy_addr;
+    const uint32_t packed_weights = slot.mpfe_weights;
+    for (uint32_t idx = 0; idx < abi::MPFE_NUM_PORTS; ++idx) {
+        const uint32_t w = abi::unpack_mpfe_weight(packed_weights, idx);
+        client.mpfe_weight[idx] = (w <= abi::MPFE_MAX_WEIGHT) ? static_cast<uint8_t>(w) : 0u;
+    }
     client.state = SLOT_ATTACHED;
     attached_mask |= 1u << s;
     active_mask |= 1u << s;
+    // Apply before acking ATTACH so the client's first command runs under the requested weight.
+    recompute_mpfe_weights();
     slot.ack = request;
     return true;
 }
@@ -1514,6 +1607,10 @@ bool scan_slots() {
                 }
             }
             client.state = SLOT_IDLE;
+            for (uint32_t idx = 0; idx < abi::MPFE_NUM_PORTS; ++idx) {
+                client.mpfe_weight[idx] = 0;
+            }
+            recompute_mpfe_weights();
             slot.ack = abi::slot_word(abi::SLOT_FREED, client.gen);
         }
         if (client.state == SLOT_IDLE) {
@@ -1552,6 +1649,8 @@ int main() {
     for (uint32_t i = 0; i < abi::BANK_ENDPOINTS; i++) {
         bank_noc_xy_addr[i] = command_block->header.bank_noc_xy_addr[i];
     }
+    // Read-check managed MPFE ports (NoC1 seat only); resets to 0 if left non-zero by a prior crash.
+    mpfe_boot_check();
     command_block->header.build.magic = build_block.magic;
     command_block->header.build.abi_version = build_block.abi_version;
     command_block->header.state = abi::SERVICE_RUNNING;
@@ -1582,6 +1681,12 @@ int main() {
     }
 
     // No client is left, so every transaction retired and every carve is idle.
+    // Safety net: restore any managed MPFE port still non-zero before SERVICE_STOPPED.
+    for (uint32_t idx = 0; idx < abi::MPFE_NUM_PORTS; ++idx) {
+        if (mpfe_cur_weight[idx] != GDDR_MC_MPFE_CFG_ROUNDROBIN_WEIGHT_DEFAULT) {
+            mpfe_apply_weight(idx, GDDR_MC_MPFE_CFG_ROUNDROBIN_WEIGHT_DEFAULT);
+        }
+    }
     // The last done_count publish must land before STOPPED tells the host it may reset the core.
     while (!ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, PUBLISH_TRID));
     command_block->header.state = abi::SERVICE_STOPPED;

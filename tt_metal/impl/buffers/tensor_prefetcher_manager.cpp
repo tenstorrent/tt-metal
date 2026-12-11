@@ -1032,7 +1032,7 @@ void TensorPrefetcherManager::start(const experimental::TensorPrefetcherConfig& 
         return;
     }
     if (on_x280_service()) {
-        start_on_x280_service();
+        start_on_x280_service(mpfe_policy);
         if (benchmark_enabled) {
             active_lifetime_timer_.emplace(std::string(kBenchmarkTimerName));
         }

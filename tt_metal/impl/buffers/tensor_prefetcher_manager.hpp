@@ -308,7 +308,7 @@ private:
         void operator()(X280ServiceState* ptr) const;
     };
     bool on_x280_service() const;
-    void start_on_x280_service();
+    void start_on_x280_service(const std::optional<MpfePolicy>& mpfe_policy);
     void worker_loop_x280_service();
     void stop_on_x280_service();
 
