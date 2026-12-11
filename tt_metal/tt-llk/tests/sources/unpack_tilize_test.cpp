@@ -228,7 +228,7 @@ __attribute__((aligned(32))) void run_kernel(RUNTIME_PARAMETERS params)
                 for (std::uint32_t tile = 0; tile < perf_tile_cnt; ++tile)
                 {
                     const std::uint32_t tile_index = tile % max_tiles_dest;
-                    _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, pack_exec_mode_v<UNTILIZE>>(tile_index, L1_ADDRESS(buffer_Res[tile_index]));
+                    _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, pack_exec_mode_v<UNTILIZE>>(tile_index, L1_ADDRESS(buffer_Res[tile]));
                 }
             }
         }
