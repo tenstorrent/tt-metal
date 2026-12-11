@@ -6,9 +6,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import ttnn
 
 TILE_BYTES_BF16 = 2048
+NUM_CIRCULAR_BUFFERS = 64  # length of the unpack-to-dest mode list a compute kernel takes
 
 
 def core_grid(mesh_device: ttnn.MeshDevice) -> tuple[int, int, ttnn.CoreRangeSet]:
@@ -56,13 +59,22 @@ def accessor_args(*tensors: ttnn.Tensor) -> list[int]:
 
 
 def compute_config(
-    *, full_sync: bool, math_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi4
+    *,
+    full_sync: bool,
+    math_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi4,
+    unpack_to_dest_fp32: Sequence[int] = (),
 ) -> ttnn.ComputeConfigDescriptor:
     """fp32 accumulation, no approximate math; ``full_sync`` gives the math thread the whole DST (8 fp32 tiles
-    instead of 4 per half)."""
-    return ttnn.ComputeConfigDescriptor(
+    instead of 4 per half). The circular buffers in ``unpack_to_dest_fp32`` unpack straight to DST in fp32."""
+    config = ttnn.ComputeConfigDescriptor(
         math_fidelity=math_fidelity,
         math_approx_mode=False,
         fp32_dest_acc_en=True,
         dst_full_sync_en=full_sync,
     )
+    if unpack_to_dest_fp32:
+        modes = [ttnn.UnpackToDestMode.Default] * NUM_CIRCULAR_BUFFERS
+        for i in unpack_to_dest_fp32:
+            modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        config.unpack_to_dest_mode = modes
+    return config

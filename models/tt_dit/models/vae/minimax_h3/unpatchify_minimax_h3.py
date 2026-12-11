@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import ttnn
 
-from ....utils.generic_op import cb_descriptor, core_grid, kernel_descriptor
+from ....utils.generic_op import accessor_args, cb_descriptor, core_grid, kernel_descriptor
 
 KERNEL_DIR = "models/tt_dit/models/vae/minimax_h3/kernels"
 _CB = 0
@@ -81,8 +81,8 @@ def unpatchify_tiled(
         mesh_device,
         ttnn.DRAM_MEMORY_CONFIG,
     )
-    reader_acc = tuple(ttnn.TensorAccessorArgs(tokens).get_compile_time_args())
-    writer_acc = tuple(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+    reader_acc = tuple(accessor_args(tokens))
+    writer_acc = tuple(accessor_args(out))
     key = (
         id(mesh_device),
         s_pad,

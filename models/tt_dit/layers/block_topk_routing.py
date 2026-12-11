@@ -429,13 +429,13 @@ class BlockTopKRouting:
         assert packet_tiles >= 1, packet_tiles
         cbs.append(cb_descriptor(6, 2 * DT, send_cores, TILE_BYTES_BF16, bf16))
         cbs.append(cb_descriptor(3, 1, send_cores, flag_bytes, ttnn.uint32))
-        config = compute_config(full_sync=True, math_fidelity=self.math_fidelity)
         # Exact fp32 copies and transposes for every tile the selection reads (scores, sort buffers, biases) and for
         # the reloaded coarse partial sums.
-        modes = [ttnn.UnpackToDestMode.Default] * 64
-        for i in (6, 7, 8, 9, 19, 20, 24, 25, 26, 28):
-            modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
-        config.unpack_to_dest_mode = modes
+        config = compute_config(
+            full_sync=True,
+            math_fidelity=self.math_fidelity,
+            unpack_to_dest_fp32=(6, 7, 8, 9, 19, 20, 24, 25, 26, 28),
+        )
         # 0: the gate's release count, multicast from core (0, 0) as the shards come in. 1: the pool-to-route barrier,
         # one increment per pool core on the gate, then multicast by it. 2: one increment per sender once its page is
         # zeroed. 3: the queue's reply to the pool reader's latest request. 4: the unit pages the pool reader has

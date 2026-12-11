@@ -170,11 +170,7 @@ class FusedActivation1d(Module):
             cb(CB_OUT, 2),
         ]
 
-        compute_cfg = compute_config(full_sync=True)
-        modes = [ttnn.UnpackToDestMode.Default] * 64
-        for i in (CB_UP, CB_AB, CB_DN):
-            modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
-        compute_cfg.unpack_to_dest_mode = modes
+        compute_cfg = compute_config(full_sync=True, unpack_to_dest_fp32=(CB_UP, CB_AB, CB_DN))
 
         taps = [_f32_bits(2.0 * t) for t in self._up_taps] + [_f32_bits(t) for t in self._down_taps]
         return dict(
