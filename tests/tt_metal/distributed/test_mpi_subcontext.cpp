@@ -490,6 +490,16 @@ TEST(MpiSubContext, CreateSubContextWithOneTagForGroupsThatShareTheirFirstRank) 
     job_world->barrier();
 }
 
+TEST(MpiSubContext, CreateSubContextWithTagOfThisRankAlone) {
+    // Each rank makes a context of itself alone, which needs no agreement with any other rank.
+    const auto& world = multihost::DistributedContext::get_current_world();
+    std::array<int, 1> self = {*world->rank()};
+    auto sub = world->create_sub_context({self.data(), self.size()}, "tt-metal.test.sub-context-alone");
+    EXPECT_EQ(*sub->size(), 1);
+    EXPECT_EQ(*sub->rank(), 0);
+    world->barrier();
+}
+
 TEST(MpiSubContext, CreateSubContextWithTagNumbersRanksInListOrder) {
     const auto& world = multihost::DistributedContext::get_current_world();
     const int size = *world->size();
