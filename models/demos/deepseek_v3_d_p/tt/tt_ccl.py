@@ -202,7 +202,7 @@ class TT_CCL:
         self.combine_forwarding_buffers = {}
         # dispatch_fabric2d's forwarding and staging buffers, one pair per shape; see get_dispatch_fabric2d_buffers.
         self.dispatch_fabric2d_buffers = {}
-        # ready/data_valid pair for MLA's TP high_bw_all_gather calls; see get_mla_high_bw_gather_semaphores.
+        # ready/data_valid pair for the model's serial high_bw_all_gather calls; see get_mla_high_bw_gather_semaphores.
         self.mla_high_bw_gather_semaphores = None
         # ttnn.experimental.all_to_all_matmul's resources (its global semaphores), one per call signature; see
         # get_all_to_all_matmul_resources.
@@ -604,13 +604,12 @@ class TT_CCL:
         return self.mla_high_bw_all_gather_buffers[key]
 
     def high_bw_all_gather_borrowed(self, t, *, name, dim, cluster_axis, num_links):
-        """``t`` gathered along ``dim`` over ``cluster_axis`` (the MTP SP rows and LM-head TP logits).
+        """``t`` gathered along ``dim`` over ``cluster_axis``, in mesh order.
 
         high_bw_all_gather into a persistent DRAM buffer (one per ``name`` and shape) with MLA's shared counters, so
         a gather adds no L1_SMALL of its own. The result is borrowed: it holds until the next gather into the same
         buffer; callers consume it and do not deallocate it (nor a view of it).
         """
-        dim %= len(t.shape)
         shape = list(t.shape)
         shape[dim] *= self.mesh_device.shape[cluster_axis]
         output = self.get_mla_high_bw_all_gather_buffer(name=name, shape=shape, dtype=t.dtype, layout=t.layout)
@@ -626,7 +625,7 @@ class TT_CCL:
         )
 
     def get_mla_high_bw_gather_semaphores(self):
-        """ready and data_valid counters shared by MLA's TP high_bw_all_gather calls.
+        """ready and data_valid counters shared by the model's serial high_bw_all_gather calls (MLA, MTP).
 
         Without them each gather program allocates its own pair on its first (cache-miss) call, mid-forward, under
         whatever L1 activation is live at that moment; that pair outlives the activation and can land inside a later

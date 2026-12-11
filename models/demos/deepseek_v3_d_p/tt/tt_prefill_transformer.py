@@ -404,9 +404,16 @@ class TtPrefillTransformer(LightweightModule):
         self.mtp_predictor = mtp_predictor
         self.num_mtp_levels = num_mtp_levels
         if mtp_predictor is not None and self.sp_factor > 1:
-            # The SP gather's shared counters: the layers make them when tp > 1; here for tp == 1, so they are never
-            # made mid-forward or inside a trace capture.
+            # The MTP gathers' shared counters: the MLA layers make them when tp > 1 (the TP gathers need it); here for
+            # tp == 1, so they are never made mid-forward or inside a trace capture.
             get_tt_ccl(mesh_device).get_mla_high_bw_gather_semaphores()
+        if mtp_predictor is not None and self.lm_head is not None and lm_head_is_column_parallel and self.tp_factor > 1:
+            # MTP generation gathers the vocab shards with high_bw_all_gather, which takes no tile padding on the
+            # gathered dim.
+            assert config.vocab_size % (self.tp_factor * ttnn.TILE_SIZE) == 0, (
+                f"column-parallel LM head: vocab {config.vocab_size} is not a multiple of tp {self.tp_factor} x "
+                f"{ttnn.TILE_SIZE}"
+            )
         # The MoE layers' implementation (tt/moe_impl.py; one for the whole model, the MTP layer's included): the MoE
         # block takes a packed forward's padding as a MoEBlockPacking, TtMoe as a PackedPadding (forward_packed;
         # TtPrefillRuntime's traced path).
@@ -1099,7 +1106,8 @@ class TtPrefillTransformer(LightweightModule):
         row = ttnn.slice(rm_logits, [0, 0, 0, 0], [s[0], s[1], 1, s[3]])
         ttnn.deallocate(rm_logits)
         if self.lm_head.is_column_parallel and self.tp_factor > 1:
-            # A row-major W gather caps pages at 64 KiB; fold the shard into rows, gather on H, unfold.
+            # A row-major gather cannot run on W (an output page would mix ranks): fold the shard into rows of one
+            # rank each, gather on H, unfold.
             shard = s[3]
             cols = _row_fold_width(shard)
             folded = ttnn.reshape(row, [s[0], s[1], shard // cols, cols])
