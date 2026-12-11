@@ -736,7 +736,6 @@ EXPECTED_PLANS = {
         "group_rows": 0,
         "stair": False,
         "head_wave": True,
-        "col": False,
     },
     "resnet50_layer3_conv2_full": {
         "design": "Plan",
@@ -886,7 +885,6 @@ EXPECTED_PLANS = {
         "group_rows": 7,
         "stair": True,
         "head_wave": True,
-        "col": True,
     },
     "resnet50_layer2_conv2_b16": {
         "design": "PadPlan",
@@ -904,7 +902,6 @@ EXPECTED_PLANS = {
         "group_rows": 0,
         "stair": False,
         "head_wave": False,
-        "col": False,
     },
     "resnet50_layer1_conv2_b16": {
         "design": "PadPlan",
@@ -922,7 +919,6 @@ EXPECTED_PLANS = {
         "group_rows": 0,
         "stair": False,
         "head_wave": False,
-        "col": False,
     },
     "resnet50_layer3_conv3_b16": {
         "design": "NeoChannelsPlan",
@@ -1554,7 +1550,6 @@ EXPECTED_PLANS = {
         "group_rows": 0,
         "stair": False,
         "head_wave": False,
-        "col": False,
     },
     "resnet50_layer2_conv2_lofi": {
         "design": "PadPlan",
@@ -1572,7 +1567,6 @@ EXPECTED_PLANS = {
         "group_rows": 0,
         "stair": False,
         "head_wave": False,
-        "col": False,
     },
     "resnet50_layer3_downsample_lofi": {
         "design": "Plan",

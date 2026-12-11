@@ -41,16 +41,6 @@ constexpr i64 kPadHeadMaxShares = 9;
 constexpr i64 kHeadBiasIssue = 49;
 constexpr i64 kHeadBiasStream = 25;
 constexpr i64 kHeadBiasFixed = 400;
-// Regime COL: the part's DRAM banks, the injectors' paced asks to DRAM, the band reader's hold at a head injector
-// and the band's flag.
-constexpr i64 kColDramBanks = 2;
-constexpr i64 kColHeadGroups = 2;
-constexpr i64 kColPaceFirst = 300;
-constexpr i64 kColPace = 380;
-constexpr i64 kColBandHold = 192;
-constexpr const char* kColBandSemaphore = "col_b";
-
-i64 pad_ceil_div(i64 a, i64 b) { return (a + b - 1) / b; }
 
 using PadLink = std::tuple<i64, i64, i64, i64>;
 using PadXY = std::pair<i64, i64>;
@@ -236,9 +226,6 @@ CoreValues head_wave_args(const Plan& plan, const CoreValues& values, bool has_b
 
 namespace {
 
-// The wait, in units of 64 cycles, of COL injector `me`'s band reader before its first request.
-i64 col_band_hold(i64 me) { return me < kColHeadGroups ? std::min<i64>(15, kColBandHold / 64) : 0; }
-
 i64 wave_rects_of(
     const Plan& plan, tt::tt_metal::distributed::MeshDevice& device, const std::vector<CoreCoord>& slots) {
     if (!plan.wmc()) {
@@ -385,97 +372,6 @@ i64 row_pieces(const Plan& plan) {
 bool padgrid_head_wave(const Plan& plan, tt::tt_metal::distributed::MeshDevice& device) {
     const auto grid = device.compute_with_storage_grid_size();
     return plan.head_wave(wave_rects_of(plan, device, padgrid_slots(plan, grid)));
-}
-
-bool col_regime(const Plan& plan, bool head, const ColCall& call) {
-    const Geometry& geo = plan.geo;
-    if (!plan.stair || !head || plan.group_rows_pad != 7 || plan.wp != 16 || geo.kh != 3) {
-        return false;
-    }
-    if (geo.sh != 1 || geo.sw != 1 || geo.dh != 1 || geo.dw != 1) {
-        return false;
-    }
-    if (plan.n_b() != plan.C() || plan.group_tile_rows() != 7 || plan.img_out() != 7 * kTile) {
-        return false;
-    }
-    if (!(plan.stair_len() == 7 && plan.stair_passes() == 1) || plan.m_pad_t() != plan.g_m * 7) {
-        return false;
-    }
-    if (geo.k_t() != geo.taps() * geo.c_in_t() || geo.k_t() != 72) {
-        return false;
-    }
-    if (plan.n_b() % kColDramBanks || geo.n_t() % kColDramBanks) {
-        return false;
-    }
-    const bool row_reads = geo.in_shard_rows % geo.w == 0 && geo.w * geo.stick_bytes() <= kPadgridReadBytes &&
-                           (geo.h * geo.w) % geo.in_shard_rows == 0;
-    if (!row_reads) {
-        return false;
-    }
-    for (i64 m = 0; m < plan.g_m; ++m) {
-        if (plan.band_of(m).first != m * plan.hp() * plan.wp) {
-            return false;
-        }
-    }
-    if (plan.g_m != geo.n || plan.n_b() > geo.c_in_t()) {
-        return false;
-    }
-    return call.fidelity == tt::tt_metal::MathFidelity::LoFi && !call.fp32_dest_acc_en && call.has_bias &&
-           call.row_major;
-}
-
-std::optional<ColWave> col_wave_args(
-    const Plan& plan, tt::tt_metal::distributed::MeshDevice& device, const std::vector<CoreCoord>& cores) {
-    ColWave wave;
-    for (i64 n = 0; n < plan.g_n; ++n) {
-        const std::vector<CoreCoord> group(cores.begin() + n * plan.g_m, cores.begin() + (n + 1) * plan.g_m);
-        i64 x0 = group.front().x, x1 = group.front().x, y0 = group.front().y, y1 = group.front().y;
-        std::set<CoreCoord> distinct;
-        for (const auto& c : group) {
-            x0 = std::min<i64>(x0, c.x);
-            x1 = std::max<i64>(x1, c.x);
-            y0 = std::min<i64>(y0, c.y);
-            y1 = std::max<i64>(y1, c.y);
-            distinct.insert(c);
-        }
-        if (static_cast<i64>(distinct.size()) != (x1 - x0 + 1) * (y1 - y0 + 1) || group.size() < 2) {
-            return std::nullopt;
-        }
-        auto reach = [&](const CoreCoord& c) {
-            const i64 x = c.x;
-            const i64 y = c.y;
-            return std::max(std::abs(x - x0), std::abs(x - x1)) + std::max(std::abs(y - y0), std::abs(y - y1));
-        };
-        std::vector<CoreCoord> order = group;
-        std::stable_sort(order.begin(), order.end(), [&](const CoreCoord& a, const CoreCoord& b) {
-            return std::make_tuple(reach(a), a.y, a.x) < std::make_tuple(reach(b), b.y, b.x);
-        });
-        const CoreCoord lo = device.worker_core_from_logical_core(CoreCoord(x0, y0));
-        const CoreCoord hi = device.worker_core_from_logical_core(CoreCoord(x1, y1));
-        if (std::max({lo.x, lo.y, hi.x, hi.y}) >= 32 || n * plan.n_b() >= 1024) {
-            return std::nullopt;
-        }
-        if (static_cast<i64>(hi.x) - static_cast<i64>(lo.x) != x1 - x0 ||
-            static_cast<i64>(hi.y) - static_cast<i64>(lo.y) != y1 - y0) {
-            return std::nullopt;
-        }
-        for (const auto& c : group) {
-            wave.root[c] = static_cast<std::uint32_t>(
-                n * plan.n_b() | static_cast<i64>(lo.x) << 11 | static_cast<i64>(lo.y) << 16 |
-                static_cast<i64>(hi.x) << 21 | static_cast<i64>(hi.y) << 26);
-            const auto it =
-                std::find_if(order.begin(), order.end(), [&](const CoreCoord& o) { return o.x == c.x && o.y == c.y; });
-            wave.me[c] = static_cast<std::uint32_t>(it - order.begin());
-        }
-    }
-    return wave;
-}
-
-bool padgrid_col(const Plan& plan, tt::tt_metal::distributed::MeshDevice& device, const ColCall& call) {
-    if (!col_regime(plan, padgrid_head_wave(plan, device), call)) {
-        return false;
-    }
-    return col_wave_args(plan, device, padgrid_cores(plan, device.compute_with_storage_grid_size())).has_value();
 }
 
 }  // namespace ttnn::operations::experimental::quasar::conv2d_codegen
@@ -631,40 +527,11 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridProgramFactory::cre
     }
     const bool stair = plan.stair;
 
-    // Regime COL: its own band reader, weight reader and compute kernel, the writer's path column-major. Only where its
-    // weight wave can run.
-    bool col = cg::col_regime(
-        plan,
-        head,
-        cg::ColCall{
-            .fidelity = params.math_fidelity,
-            .fp32_dest_acc_en = params.fp32_dest_acc_en,
-            .has_bias = has_bias,
-            .row_major = input.layout() == tt::tt_metal::Layout::ROW_MAJOR});
-    std::optional<cg::ColWave> col_wave;
-    if (col) {
-        col_wave = cg::col_wave_args(plan, *device, cores);
-        col = col_wave.has_value();
-    }
-    const i64 tile_bytes_in = pad_tile_bytes(in_dtype);
-    const i64 col_bias_entries = col && has_bias ? cg::pad_ceil_div(cg::kTile * geo.stick_bytes(), tile_bytes_in) : 0;
-    bool col_compact = false;
-
     tt::tt_metal::Group<DataflowBufferSpec> dfbs;
-    if (col) {
-        // the band ring: the band, then the bias's stick and the 31 a window tile spans behind it (no bias ring); the
-        // weight ring: an entry behind the slice for the wave's landing flags
-        dfbs.push_back(pad_ring("cb_band", plan.band_entries() + col_bias_entries, in_dtype));
-        dfbs.push_back(pad_ring("cb_weight", plan.weight_entries() + 1, weight.dtype()));
-        // The pack stores a NEO's image column in the output's layout and the writers send whole tiles: written for
-        // 14 x 14 outputs.
-        col_compact = geo.h_out == 14 && geo.w_out == 14 && plan.out_entries() >= 28;
-    } else {
-        dfbs.push_back(pad_ring("cb_band", plan.band_entries(), in_dtype));
-        dfbs.push_back(pad_ring("cb_weight", plan.weight_entries(), weight.dtype()));
-        if (has_bias) {
-            dfbs.push_back(pad_ring("cb_bias", plan.bias_entries(), inputs.bias->dtype()));
-        }
+    dfbs.push_back(pad_ring("cb_band", plan.band_entries(), in_dtype));
+    dfbs.push_back(pad_ring("cb_weight", plan.weight_entries(), weight.dtype()));
+    if (has_bias) {
+        dfbs.push_back(pad_ring("cb_bias", plan.bias_entries(), inputs.bias->dtype()));
     }
     for (const auto& [u, nodes] : units) {
         dfbs.push_back(pad_ring("cb_out_" + u, plan.out_entries(), out_dtype));
@@ -688,16 +555,10 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridProgramFactory::cre
         {"row_pitch", plan.wp}, {"img_out", plan.img_out()}, {"m_pad_tiles", plan.m_pad_t()}};
     const std::vector<std::pair<std::string, i64>> image_ct = {{"group_tile_rows", plan.group_tile_rows()}};
     const i64 page_pitch = static_cast<i64>(input.mesh_buffer().aligned_page_size());
-    // STAIR's and COL's defines of the compute kernel and the writer
+    // STAIR's define of the compute kernel and the writer
     KernelSpec::CompilerOptions::Defines regime_defines;
     if (stair) {
         regime_defines["CONV2D_PADGRID_STAIR"] = "1";
-    }
-    if (col) {
-        regime_defines["CONV2D_PADGRID_COL"] = "1";
-    }
-    if (col_compact) {
-        regime_defines["CONV2D_COL_COMPACT"] = "1";
     }
 
     // The band reader.
@@ -709,54 +570,22 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridProgramFactory::cre
     band_reader.dfb_bindings.push_back(tt::tt_metal::ProducerOf(DFBSpecName{"cb_band"}, "cb_band"));
     band_reader.tensor_bindings.push_back(
         {.tensor_parameter_name = TensorParamName{"input"}, .accessor_name = "input"});
-    if (!col) {
-        band_reader.source = std::string(kPadgridKernelDir) + "conv2d_padgrid_band_reader.cpp";
-        pad_set_args(
-            band_reader.compile_time_args,
-            {{"batch", geo.n},
-             {"in_h", geo.h},
-             {"in_w", geo.w},
-             {"pad_top", geo.pt},
-             {"pad_left", geo.pl},
-             {"row_pitch", plan.wp},
-             {"padded_rows", plan.hp()},
-             {"stick_bytes", geo.stick_bytes()},
-             {"page_pitch", page_pitch},
-             {"in_shard_rows", geo.in_shard_rows},
-             {"read_bytes", cg::kPadgridReadBytes},
-             {"band_entries", plan.band_entries()}});
-        band_reader.runtime_arg_schema.runtime_arg_names = {"band_lo", "band_count", "band_turn"};
-    } else {  // COL's band reader: the cluster's image by its rows, and the bias's stick behind the band
-        band_reader.source = std::string(kPadgridKernelDir) + "conv2d_col_band_reader.cpp";
-        band_reader.compiler_options.defines = bias_defines;
-        if (has_bias) {
-            band_reader.tensor_bindings.push_back(
-                {.tensor_parameter_name = TensorParamName{"bias"}, .accessor_name = "bias"});
-        }
-        pad_bind_semaphores(band_reader, {cg::kColBandSemaphore});
-        pad_set_args(
-            band_reader.compile_time_args,
-            {{"col_b_id", 0},
-             {"in_h", geo.h},
-             {"in_w", geo.w},
-             {"pad_top", geo.pt},
-             {"pad_left", geo.pl},
-             {"row_pitch", plan.wp},
-             {"stick_bytes", geo.stick_bytes()},
-             {"page_pitch", page_pitch},
-             {"in_shard_rows", geo.in_shard_rows},
-             {"band_entries", plan.band_entries()},
-             {"entry_bytes", tile_bytes_in}});
-        if (has_bias) {
-            pad_set_args(
-                band_reader.compile_time_args,
-                {{"bias_entries", col_bias_entries},
-                 {"n_block_tiles", plan.n_b()},
-                 {"dram_banks", cg::kColDramBanks},
-                 {"tile_bytes", pad_tile_bytes(inputs.bias->dtype())}});
-        }
-        band_reader.runtime_arg_schema.runtime_arg_names = {"band_arg"};
-    }
+    band_reader.source = std::string(kPadgridKernelDir) + "conv2d_padgrid_band_reader.cpp";
+    pad_set_args(
+        band_reader.compile_time_args,
+        {{"batch", geo.n},
+         {"in_h", geo.h},
+         {"in_w", geo.w},
+         {"pad_top", geo.pt},
+         {"pad_left", geo.pl},
+         {"row_pitch", plan.wp},
+         {"padded_rows", plan.hp()},
+         {"stick_bytes", geo.stick_bytes()},
+         {"page_pitch", page_pitch},
+         {"in_shard_rows", geo.in_shard_rows},
+         {"read_bytes", cg::kPadgridReadBytes},
+         {"band_entries", plan.band_entries()}});
+    band_reader.runtime_arg_schema.runtime_arg_names = {"band_lo", "band_count", "band_turn"};
 
     // The weight reader: the op's kernel and its arguments, as the op builds them.
     cg::CoreValues wmc_values;
@@ -801,95 +630,73 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridProgramFactory::cre
         .num_threads = 1,
     };
     std::vector<std::string> weight_args;
-    if (!col) {
-        weight_reader.source = std::string(kPadgridKernelDir) + "conv2d_weight_reader.cpp";
-        if (plan.wmc()) {
-            std::vector<std::string> explicit_dfbs = {"cb_weight"};
-            if (has_bias) {
-                explicit_dfbs.push_back("cb_bias");
-            }
-            weight_reader.hw_config = pad_explicit_sync(ttnn::create_reader_datamovement_config(), explicit_dfbs);
-        } else {
-            weight_reader.hw_config = ttnn::create_reader_datamovement_config();
+    weight_reader.source = std::string(kPadgridKernelDir) + "conv2d_weight_reader.cpp";
+    if (plan.wmc()) {
+        std::vector<std::string> explicit_dfbs = {"cb_weight"};
+        if (has_bias) {
+            explicit_dfbs.push_back("cb_bias");
         }
-        auto defines = bias_defines;
-        if (plan.wmc()) {
-            defines["CONV2D_WMC"] = "1";
-        }
+        weight_reader.hw_config = pad_explicit_sync(ttnn::create_reader_datamovement_config(), explicit_dfbs);
+    } else {
+        weight_reader.hw_config = ttnn::create_reader_datamovement_config();
+    }
+    auto defines = bias_defines;
+    if (plan.wmc()) {
+        defines["CONV2D_WMC"] = "1";
+    }
+    if (wmc_dchain) {
+        defines["CONV2D_WMC_DCHAIN"] = "1";
+    }
+    if (wmc_bias) {
+        defines["CONV2D_WMC_BIAS"] = "1";
+    }
+    if (head && has_bias && cg::head_bias_rows(plan)) {
+        defines["CONV2D_WMC_BIAS_ROWS"] = "1";
+    }
+    if (head) {
+        defines["CONV2D_WMC_HEAD"] = "1";
+    } else if (plan.wmc_pipe()) {
+        defines["CONV2D_WMC_PIPE"] = "1";
+    }
+    weight_reader.compiler_options.defines = defines;
+    weight_reader.dfb_bindings.push_back(tt::tt_metal::ProducerOf(DFBSpecName{"cb_weight"}, "cb_weight"));
+    weight_reader.tensor_bindings.push_back(
+        {.tensor_parameter_name = TensorParamName{"weight"}, .accessor_name = "weight"});
+    if (has_bias) {
+        weight_reader.dfb_bindings.push_back(tt::tt_metal::ProducerOf(DFBSpecName{"cb_bias"}, "cb_bias"));
+        weight_reader.tensor_bindings.push_back(
+            {.tensor_parameter_name = TensorParamName{"bias"}, .accessor_name = "bias"});
+    }
+    pad_set_args(weight_reader.compile_time_args, channel_ct);
+    pad_set_args(
+        weight_reader.compile_time_args,
+        {{"k_lo_tiles", geo.k_t()}, {"kw_lo_tiles", geo.k_t()}, {"k_tiles", geo.k_t()}});
+    if (plan.wmc()) {
+        pad_bind_semaphores(weight_reader, wave_semaphores);
         if (wmc_dchain) {
-            defines["CONV2D_WMC_DCHAIN"] = "1";
+            pad_bind_semaphores(weight_reader, kPadWmcDchainSemaphores);
         }
         if (wmc_bias) {
-            defines["CONV2D_WMC_BIAS"] = "1";
+            pad_bind_semaphores(weight_reader, kPadWmcBiasSemaphores);
         }
-        if (head && has_bias && cg::head_bias_rows(plan)) {
-            defines["CONV2D_WMC_BIAS_ROWS"] = "1";
+    }
+    weight_args = {"col_start"};
+    if (head) {
+        weight_args.insert(weight_args.end(), cg::kHeadWaveArgs.begin(), cg::kHeadWaveArgs.end());
+        if (wmc_dchain) {
+            weight_args.push_back("wmc_dnext");
         }
-        if (head) {
-            defines["CONV2D_WMC_HEAD"] = "1";
-        } else if (plan.wmc_pipe()) {
-            defines["CONV2D_WMC_PIPE"] = "1";
-        }
-        weight_reader.compiler_options.defines = defines;
-        weight_reader.dfb_bindings.push_back(tt::tt_metal::ProducerOf(DFBSpecName{"cb_weight"}, "cb_weight"));
-        weight_reader.tensor_bindings.push_back(
-            {.tensor_parameter_name = TensorParamName{"weight"}, .accessor_name = "weight"});
-        if (has_bias) {
-            weight_reader.dfb_bindings.push_back(tt::tt_metal::ProducerOf(DFBSpecName{"cb_bias"}, "cb_bias"));
-            weight_reader.tensor_bindings.push_back(
-                {.tensor_parameter_name = TensorParamName{"bias"}, .accessor_name = "bias"});
-        }
-        pad_set_args(weight_reader.compile_time_args, channel_ct);
-        pad_set_args(
-            weight_reader.compile_time_args,
-            {{"k_lo_tiles", geo.k_t()}, {"kw_lo_tiles", geo.k_t()}, {"k_tiles", geo.k_t()}});
+    } else {
         if (plan.wmc()) {
-            pad_bind_semaphores(weight_reader, wave_semaphores);
-            if (wmc_dchain) {
-                pad_bind_semaphores(weight_reader, kPadWmcDchainSemaphores);
-            }
-            if (wmc_bias) {
-                pad_bind_semaphores(weight_reader, kPadWmcBiasSemaphores);
-            }
+            const auto names = pad_wmc_runtime_arg_names();
+            weight_args.insert(weight_args.end(), names.begin(), names.end());
         }
-        weight_args = {"col_start"};
-        if (head) {
-            weight_args.insert(weight_args.end(), cg::kHeadWaveArgs.begin(), cg::kHeadWaveArgs.end());
-            if (wmc_dchain) {
-                weight_args.push_back("wmc_dnext");
-            }
-        } else {
-            if (plan.wmc()) {
-                const auto names = pad_wmc_runtime_arg_names();
-                weight_args.insert(weight_args.end(), names.begin(), names.end());
-            }
-            if (wmc_dchain) {
-                weight_args.insert(weight_args.end(), kPadWmcDchainArgs.begin(), kPadWmcDchainArgs.end());
-            }
-            if (wmc_bias) {
-                weight_args.insert(weight_args.end(), kPadWmcBiasArgs.begin(), kPadWmcBiasArgs.end());
-            }
+        if (wmc_dchain) {
+            weight_args.insert(weight_args.end(), kPadWmcDchainArgs.begin(), kPadWmcDchainArgs.end());
         }
-    } else {  // COL's weight reader: every cluster of an N group injects part of the slice, in the order of use
-        semaphores = {cg::kColBandSemaphore};
-        weight_reader.source = std::string(kPadgridKernelDir) + "conv2d_col_weight_reader.cpp";
-        weight_reader.hw_config = pad_explicit_sync(ttnn::create_reader_datamovement_config(), {"cb_weight"});
-        weight_reader.dfb_bindings.push_back(tt::tt_metal::ProducerOf(DFBSpecName{"cb_weight"}, "cb_weight"));
-        weight_reader.tensor_bindings.push_back(
-            {.tensor_parameter_name = TensorParamName{"weight"}, .accessor_name = "weight"});
-        pad_set_args(weight_reader.compile_time_args, channel_ct);
-        pad_set_args(
-            weight_reader.compile_time_args,
-            {{"k_tiles", geo.k_t()},
-             {"kperm_kw", geo.kw},
-             {"kperm_c", geo.c_in_t()},
-             {"dram_banks", cg::kColDramBanks},
-             {"tile_bytes", pad_tile_bytes(weight.dtype())},
-             {"injectors", plan.g_m},
-             {"head_groups", cg::kColHeadGroups},
-             {"pace_first", cg::kColPaceFirst},
-             {"pace", cg::kColPace}});
-        weight_args = {"col_root", "col_me"};
+        if (wmc_bias) {
+            weight_args.insert(weight_args.end(), kPadWmcBiasArgs.begin(), kPadWmcBiasArgs.end());
+        }
     }
     for (const auto& name : weight_args) {
         weight_reader.runtime_arg_schema.runtime_arg_names.push_back(name);
@@ -900,7 +707,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridProgramFactory::cre
     auto unit_compute = [&](const std::string& u) {
         KernelSpec compute{
             .unique_id = KernelSpecName{"compute_" + u},
-            .source = std::string(kPadgridKernelDir) + (col ? "conv2d_col_compute.cpp" : "conv2d_padgrid_compute.cpp"),
+            .source = std::string(kPadgridKernelDir) + "conv2d_padgrid_compute.cpp",
             .num_threads = pad_u32(C),
         };
         compute.hw_config = tt::tt_metal::ComputeHardwareConfig{
@@ -922,7 +729,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridProgramFactory::cre
         compute.dfb_bindings.push_back(tt::tt_metal::AllConsumerOf(DFBSpecName{"cb_band"}, "cb_band"));
         compute.dfb_bindings.push_back(tt::tt_metal::AllConsumerOf(DFBSpecName{"cb_weight"}, "cb_weight"));
         compute.dfb_bindings.push_back(tt::tt_metal::ProducerOf(DFBSpecName{"cb_out_" + u}, "cb_out_tiles"));
-        if (has_bias && !col) {
+        if (has_bias) {
             compute.dfb_bindings.push_back(tt::tt_metal::AllConsumerOf(DFBSpecName{"cb_bias"}, "cb_bias"));
         }
         pad_set_args(compute.compile_time_args, channel_ct);
@@ -942,11 +749,6 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridProgramFactory::cre
              {"tag_threads", 0}});
         if (stair) {
             pad_set_args(compute.compile_time_args, {{"stair_len", plan.stair_len()}});
-        }
-        if (col) {
-            pad_set_args(
-                compute.compile_time_args,
-                {{"bias_entries", col_bias_entries}, {"col_b_id", 0}, {"dram_banks", cg::kColDramBanks}});
         }
         compute.runtime_arg_schema.runtime_arg_names = {"num_rounds", "row_start", "band_lo"};
         if (!head) {
@@ -1033,34 +835,18 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridProgramFactory::cre
     using KernelRunArgs = ProgramRunArgs::KernelRunArgs;
     KernelRunArgs band_args{.kernel = KernelSpecName{"band_reader"}};
     KernelRunArgs weight_run{.kernel = KernelSpecName{cg::kPadgridWeightReader}};
-    if (col) {
-        // the COL band reader's word: the cluster's image (bits 0-15), its first channel tile (16-25), the shard of
-        // its image it starts with, its N group's turn (26-27), and the wait before its first request (28-31)
-        const i64 shard_turns = std::min<i64>(4, std::max<i64>(1, cg::pad_ceil_div(geo.h * geo.w, geo.in_shard_rows)));
-        for (const auto& [core, a] : per_core) {
-            const i64 word = a.band_lo / (plan.hp() * plan.wp) | a.col_start << 16 |
-                             (a.col_start / plan.n_b() % shard_turns) << 26 |
-                             cg::col_band_hold(col_wave->me.at(core)) << 28;
-            band_args.runtime_arg_values["band_arg"][core] = static_cast<std::uint32_t>(word);
+    for (const auto& [core, a] : per_core) {
+        band_args.runtime_arg_values["band_lo"][core] = pad_u32(a.band_lo);
+        band_args.runtime_arg_values["band_count"][core] = pad_u32(a.band_count);
+        band_args.runtime_arg_values["band_turn"][core] = pad_u32(a.band_turn);
+        weight_run.runtime_arg_values["col_start"][core] = pad_u32(a.col_start);
+    }
+    for (const auto& name : weight_args) {
+        if (name == "col_start") {
+            continue;
         }
-        for (const auto& core : cores) {
-            weight_run.runtime_arg_values["col_root"][core] = col_wave->root.at(core);
-            weight_run.runtime_arg_values["col_me"][core] = col_wave->me.at(core);
-        }
-    } else {
-        for (const auto& [core, a] : per_core) {
-            band_args.runtime_arg_values["band_lo"][core] = pad_u32(a.band_lo);
-            band_args.runtime_arg_values["band_count"][core] = pad_u32(a.band_count);
-            band_args.runtime_arg_values["band_turn"][core] = pad_u32(a.band_turn);
-            weight_run.runtime_arg_values["col_start"][core] = pad_u32(a.col_start);
-        }
-        for (const auto& name : weight_args) {
-            if (name == "col_start") {
-                continue;
-            }
-            for (const auto& [core, value] : wmc_values.at(name)) {
-                weight_run.runtime_arg_values[name][core] = value;
-            }
+        for (const auto& [core, value] : wmc_values.at(name)) {
+            weight_run.runtime_arg_values[name][core] = value;
         }
     }
 

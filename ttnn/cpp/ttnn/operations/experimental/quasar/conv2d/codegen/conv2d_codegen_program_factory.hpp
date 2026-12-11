@@ -43,8 +43,8 @@ struct Conv2dCodegenProgramFactory {
         const Conv2dCodegenParams& params, const Conv2dCodegenInputs& inputs, Tensor& output);
 };
 
-// The Metal 2.0 program of a PadPlan call (split PADGRID, with STAIR, the head-first wave and regime COL): its kernels,
-// arguments, buffers, semaphores and cores (conv2d_codegen_padgrid.cpp).
+// The Metal 2.0 program of a PadPlan call (split PADGRID, with STAIR and the head-first wave): its kernels, arguments,
+// buffers, semaphores and cores (conv2d_codegen_padgrid.cpp).
 struct Conv2dCodegenPadgridProgramFactory {
     static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const Conv2dCodegenParams& params, const Conv2dCodegenInputs& inputs, Tensor& output);

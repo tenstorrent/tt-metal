@@ -489,14 +489,7 @@ bool supported_by_codegen(const Conv2dCall& call) {
 
 PadRegimes pad_regimes_of_call(const Conv2dCall& call, const Plan& plan) {
     auto* device = call_device(call);
-    const DeviceComputeKernelConfig config = resolved_compute_config(call);
-    const ColCall col_call{
-        .fidelity = config.math_fidelity == tt::tt_metal::MathFidelity::Invalid ? tt::tt_metal::MathFidelity::HiFi4
-                                                                                : config.math_fidelity,
-        .fp32_dest_acc_en = config.fp32_dest_acc_en,
-        .has_bias = call.bias.has_value(),
-        .row_major = call.input.layout() == Layout::ROW_MAJOR};
-    return PadRegimes{.head_wave = padgrid_head_wave(plan, *device), .col = padgrid_col(plan, *device, col_call)};
+    return PadRegimes{.head_wave = padgrid_head_wave(plan, *device)};
 }
 
 bool is_demoted(const Conv2dCall& /*call*/) { return false; }

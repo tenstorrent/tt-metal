@@ -85,10 +85,9 @@ PlanChoice plan_of_call(const Conv2dCall& call);
 // the base plan, PadPlan, PlanesPlan, NeoChannelsPlan and KsplitPlan).
 bool supported_by_codegen(const Conv2dCall& call);
 
-// What the program of a PadPlan call decides on the call's device: the head-first wave and regime COL.
+// What the program of a PadPlan call decides on the call's device: the head-first wave.
 struct PadRegimes {
     bool head_wave = false;
-    bool col = false;
 };
 PadRegimes pad_regimes_of_call(const Conv2dCall& call, const Plan& plan);
 

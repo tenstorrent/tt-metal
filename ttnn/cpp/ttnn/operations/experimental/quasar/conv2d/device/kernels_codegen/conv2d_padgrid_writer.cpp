@@ -39,11 +39,6 @@
 // path, packed j-th and pushed as it is packed, and every pass moves the column by L (a short pass pushes its unused
 // entries empty). Its tile-rows get a slot of the table each (a new slot where a tile's tile-row is not the previous
 // tile's: at most L a pass), worked out before the pass's first tile.
-//
-// Regime COL (CONV2D_PADGRID_COL, conv2d_col_compute.cpp; a STAIR plan): NEO t's tiles are its own channel tile on the
-// group's seven padded tile-rows, so the "path" is column-major; the cluster's output is packed at the end of the
-// call, and the writes go on the write command buffer directly. With CONV2D_COL_COMPACT the pack has already laid the
-// NEO's image column out in the output's own layout, and the writes are whole tiles (see below).
 
 #include <cstdint>
 
@@ -65,22 +60,10 @@ struct Piece {
     uint16_t bytes_sel;
 };
 
-#ifdef CONV2D_PADGRID_COL
-#define COL_CMD(buf, reg, value) \
-    __builtin_riscv_ttrocc_cmdbuf_wr_reg(buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_##reg##_REG_OFFSET / 8, value)
-#endif
-
 #ifdef CONV2D_PADGRID_STAIR
 // Regime STAIR: the tile of position q of the group's path (the compute kernel's stair_tile, the same function).
 inline __attribute__((always_inline)) void stair_tile(
     uint32_t q, uint32_t rows, uint32_t n_b, uint32_t& r, uint32_t& c) {
-#ifdef CONV2D_PADGRID_COL
-    // Regime COL (conv2d_col_compute.cpp): a NEO's tiles are its own channel tile on the group's tile-rows in order,
-    // so position q of the "path" is column-major.
-    r = q % rows;
-    c = q / rows;
-    return;
-#endif
     const uint32_t s = q / (2 * rows);
     const uint32_t w = q - s * 2 * rows;
     uint32_t i = w, x = 0;
@@ -222,98 +205,6 @@ void kernel_main() {
     const uint32_t per_neo = (tiles + C - 1) / C;
     const uint32_t mine0 = t * per_neo;
     const uint32_t mine = tiles > mine0 ? (tiles - mine0 < per_neo ? tiles - mine0 : per_neo) : 0;
-#ifdef CONV2D_COL_COMPACT
-    // Regime COL with the compacted pack (conv2d_col_compute.cpp, col::pack_compact): the NEO's image column is in
-    // L1 in the OUTPUT's layout, in this NEO's region of the ring (the ring cut in C equal parts, by the place of
-    // the NEO's first entry): 16-datum row 32 B + 16 h + r for the real output row phase + p, B = (phase + p) / 16,
-    // r its rest, h the column half; a block of sixteen rows is then the bytes of half a tile. The writes: whole
-    // tiles, half tiles, and for the image's first and last block where it starts or ends inside one, the block's
-    // rows a column half: about ten packets a NEO, where the packed tiles cut into runs would take several times as
-    // many (the cluster's one NoC interface takes a packet at a time, whatever its size). The pack fills the region
-    // in the output's order and pushes an entry where two more blocks are whole: a packet leaves when its blocks are,
-    // most of them while the packer works.
-    {
-        static_assert(L * ROWS == img_out && FACE_ROWS * face_row_bytes * 4 == tile_bytes, "an image a cluster");
-        ASSERT(num_rounds == 1 && rows == L && mine == L && row_start * ROWS % img_out == 0);
-        struct Packet {
-            uint32_t src, dst, node;
-            uint16_t bytes, need;  // need: the NEO's pushes that say the packet's blocks are whole
-        };
-        Packet packets[16];
-        uint32_t num = 0;
-        const LocalDFBInterface& ring = get_local_dfb_interface(dfb::cb_out_tiles);
-        const auto& ring_slot = ring.tc_slots[ring.tc_idx];
-        // NEO t's first entry is the ring's t-th; its region the ring's t-th seven entries (the NIU's view of L1)
-        const uint32_t region = ring_slot.ptr + t * (L - 1) * tile_bytes;
-        const uint32_t o0 = row_start * ROWS / img_out * out_h * out_w, o1 = o0 + out_h * out_w;
-        const uint32_t ch = mine0 / rows;  // this NEO's channel tile (stair_tile)
-        constexpr uint32_t block_bytes = 2 * face_bytes;
-        uint32_t shard_now = ~0u, node = 0, base = 0;
-        auto add = [&](uint32_t gb, uint32_t in, uint32_t bytes) {
-            const uint32_t page0 = (gb / 2) * n_tiles + col_start;
-            const uint32_t shard = page0 / shard_pages;
-            if (shard != shard_now) {
-                const uint64_t a = acc_out.get_noc_addr(shard * shard_pages);
-                node = static_cast<uint32_t>(a >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK;
-                base = static_cast<uint32_t>(a);
-                shard_now = shard;
-            }
-            ASSERT(num < 16);
-            // The pack's push i says the region's first 2 i blocks are whole (the seventh: all; the generator's
-            // PACK_BLOCKS, gen_conv2d_col_compute.py).
-            const uint32_t last = gb - o0 / FACE_ROWS + (bytes > block_bytes);
-            const uint32_t need = last / 2 + 1 < L ? last / 2 + 1 : L;
-            packets[num++] = {
-                region + (gb - o0 / FACE_ROWS) * block_bytes + in,
-                base + (page0 - shard * shard_pages + ch) * tile_bytes + (gb & 1) * block_bytes + in,
-                node,
-                static_cast<uint16_t>(bytes),
-                static_cast<uint16_t>(need)};
-        };
-        for (uint32_t gb = o0 / FACE_ROWS; gb * FACE_ROWS < o1; ++gb) {
-            const uint32_t lo = gb * FACE_ROWS > o0 ? gb * FACE_ROWS : o0;
-            const uint32_t hi = (gb + 1) * FACE_ROWS < o1 ? (gb + 1) * FACE_ROWS : o1;
-            if (hi - lo != FACE_ROWS) {
-                const uint32_t in = (lo - gb * FACE_ROWS) * face_row_bytes, bytes = (hi - lo) * face_row_bytes;
-                add(gb, in, bytes);
-                add(gb, in + face_bytes, bytes);
-            } else if ((gb & 1) == 0 && (gb + 2) * FACE_ROWS <= o1) {
-                add(gb, 0, 2 * block_bytes);  // a whole tile
-                ++gb;
-            } else {
-                add(gb, 0, block_bytes);
-            }
-        }
-        out.wait_front(1);
-        COL_CMD(OVERLAY_WR_CMD_BUF, MISC, CMD_BUF_MISC_WRITE_TRANS | CMD_BUF_MISC_SRC_INCLUDE);
-        COL_CMD(OVERLAY_WR_CMD_BUF, REQ_VC, NocOptVals{}.vc);
-        COL_CMD(OVERLAY_WR_CMD_BUF, RESP_VC, NOC_OVERLAY_WR_RESP_VC);
-        uint32_t cur_node = ~0u, cur_bytes = ~0u, have = 1;
-        for (uint32_t i = 0; i < num; ++i) {
-            const Packet& pk = packets[i];
-            if (pk.need > have) {
-                have = pk.need;
-                out.wait_front(have);  // (cumulative: nothing popped yet)
-            }
-            if (pk.node != cur_node) {
-                cur_node = pk.node;
-                COL_CMD(OVERLAY_WR_CMD_BUF, DEST_COORD, cur_node);
-            }
-            if (pk.bytes != cur_bytes) {
-                cur_bytes = pk.bytes;
-                COL_CMD(OVERLAY_WR_CMD_BUF, LEN_BYTES, cur_bytes);
-            }
-            COL_CMD(OVERLAY_WR_CMD_BUF, SRC_ADDR, pk.src);
-            COL_CMD(OVERLAY_WR_CMD_BUF, DEST_ADDR, pk.dst);
-            __builtin_riscv_ttrocc_cmdbuf_issue_trans(OVERLAY_WR_CMD_BUF);
-        }
-        noc_nonposted_writes_num_issued[noc.get_noc_id()] += num;  // (the library's counts of this hart's writes)
-        noc_nonposted_writes_acked[noc.get_noc_id()] += num;
-        out.wait_front(L);
-        out.pop_front(L);  // nothing is packed after: the entries back before the writes land
-        noc.async_write_barrier<NocOptions::TXN_ID>(txn);
-    }
-#else
     for (uint32_t u = 0; u < num_rounds; ++u) {
         // the pass's real tiles (none: a pass that recomputes the path's last tile, never stored)
         const uint32_t count = mine > u * L ? (mine - u * L < L ? mine - u * L : L) : 0;
@@ -330,59 +221,11 @@ void kernel_main() {
             ch_of[j] = c * tile_bytes;
         }
         // Each tile's writes as soon as the compute has pushed it.
-#ifdef CONV2D_PADGRID_COL
-        // Regime COL packs a cluster's whole output at the end of the call, so the call ends when these harts have
-        // issued their writes: the write command buffer's state is set ONCE here (what ncrisc_noc_write_set_state
-        // writes a piece), and a write is its two addresses and the issue; a piece's length and its shard holder's
-        // node are written when they change (set_async_write_state / async_write_with_state rewrite more of the
-        // buffer's state a write).
-        uint32_t node[L][2], base[L][2];  // slot i's shards: the holder's node, the address of this thread's tiles
-        for (uint32_t i = 0; i < slots; ++i) {
-            for (uint32_t k = 0; k < 2; ++k) {
-                node[i][k] = static_cast<uint32_t>(bases[i][k] >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK;
-                base[i][k] = static_cast<uint32_t>(bases[i][k]);
-            }
-        }
-        COL_CMD(OVERLAY_WR_CMD_BUF, MISC, CMD_BUF_MISC_WRITE_TRANS | CMD_BUF_MISC_SRC_INCLUDE);
-        COL_CMD(OVERLAY_WR_CMD_BUF, REQ_VC, NocOptVals{}.vc);
-        COL_CMD(OVERLAY_WR_CMD_BUF, RESP_VC, NOC_OVERLAY_WR_RESP_VC);
-        uint32_t cur_node = ~0u, cur_bytes = ~0u, issued = 0;
-        const uint32_t src0 = out.get_read_ptr() - MEM_L1_UNCACHED_BASE;  // (the NIU's view of L1)
-        ASSERT(src0 < MEM_L1_SIZE);
-        for (uint32_t j = 0; j < count; ++j) {
-            out.wait_front(j + 1);  // the j-th tile the compute packed (cumulative: nothing popped yet)
-            const uint32_t i = slot_of[j];
-            const uint32_t src_tile = src0 + j * stride;
-            for (uint32_t pi = 0; pi < num_pieces[i]; ++pi) {
-                const Piece& pc = pieces[i][pi];
-                const uint32_t bytes = pc.bytes_sel & 0x7fff, k = pc.bytes_sel >> 15;
-                if (node[i][k] != cur_node) {
-                    cur_node = node[i][k];
-                    COL_CMD(OVERLAY_WR_CMD_BUF, DEST_COORD, cur_node);
-                }
-                if (bytes != cur_bytes) {
-                    cur_bytes = bytes;
-                    COL_CMD(OVERLAY_WR_CMD_BUF, LEN_BYTES, bytes);
-                }
-                const uint32_t src = src_tile + pc.src_in, dst = base[i][k] + pc.dst_off + ch_of[j];
-                COL_CMD(OVERLAY_WR_CMD_BUF, SRC_ADDR, src);
-                COL_CMD(OVERLAY_WR_CMD_BUF, DEST_ADDR, dst);
-                __builtin_riscv_ttrocc_cmdbuf_issue_trans(OVERLAY_WR_CMD_BUF);
-                COL_CMD(OVERLAY_WR_CMD_BUF, SRC_ADDR, src + face_bytes);
-                COL_CMD(OVERLAY_WR_CMD_BUF, DEST_ADDR, dst + face_bytes);
-                __builtin_riscv_ttrocc_cmdbuf_issue_trans(OVERLAY_WR_CMD_BUF);
-                issued += 2;
-            }
-        }
-        noc_nonposted_writes_num_issued[noc.get_noc_id()] += issued;  // (the library's counts of this hart's writes)
-        noc_nonposted_writes_acked[noc.get_noc_id()] += issued;
-#else
         const uint32_t src0 = out.get_read_ptr();
         for (uint32_t j = 0; j < count; ++j) {
             out.wait_front(j + 1);  // the j-th tile the compute packed (cumulative: nothing popped yet)
             issue_tile(slot_of[j], src0 + j * stride, ch_of[j]);
         }
-#endif
         out.wait_front(L);  // the pass's other entries (a short pass's, pushed empty)
         const bool last = u + 1 == num_rounds;
         if (last) {
@@ -393,7 +236,6 @@ void kernel_main() {
             out.pop_front(L);
         }
     }
-#endif  // CONV2D_COL_COMPACT
 #else
     for (uint32_t u = 0; u < num_rounds; ++u) {
         // The unit's pieces: tile-row i's runs of real rows, cut at the faces.
