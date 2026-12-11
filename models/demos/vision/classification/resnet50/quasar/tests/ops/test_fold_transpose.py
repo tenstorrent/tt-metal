@@ -37,7 +37,7 @@ import pytest
 import torch
 
 import ttnn
-from models.common.utility_functions import is_ttsim
+from models.common.utility_functions import is_quasar, is_ttsim
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 
@@ -82,7 +82,7 @@ TRANSPOSE_CONFIGS = [
 # (idma_copy_rows). ttsim doesn't model that instruction and aborts the whole pytest process, so these cases are
 # skipped there (an xfail can't catch the abort). They run on the Quasar emulator.
 _SKIP_TTSIM_ADDRGEN = pytest.mark.skipif(
-    is_ttsim(), reason="ttsim doesn't model the Quasar address generator used by the sharded transpose"
+    is_ttsim() and is_quasar(), reason="ttsim doesn't model the Quasar address generator used by the sharded transpose"
 )
 
 

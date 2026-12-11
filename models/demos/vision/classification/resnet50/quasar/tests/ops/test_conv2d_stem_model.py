@@ -53,7 +53,8 @@ from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
         pytest.param(
             1,
             marks=pytest.mark.skipif(
-                is_ttsim(), reason="ttsim doesn't model the Quasar address generator used by the sharded transpose"
+                is_ttsim() and is_quasar(),
+                reason="ttsim doesn't model the Quasar address generator used by the sharded transpose",
             ),
         ),
         pytest.param(
