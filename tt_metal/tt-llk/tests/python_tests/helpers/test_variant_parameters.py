@@ -209,10 +209,10 @@ class ELTWISE_BCAST_HIFI_INIT(TemplateParameter):
     SFPU init alone for the SFPU calculate that follows.
     """
 
-    broadcast_type: BroadcastType
+    bcast_hifi_init_type: BroadcastType
 
     def convert_to_cpp(self) -> str:
-        return f"#define ELTWISE_BCAST_HIFI_INIT ckernel::BroadcastType::{self.broadcast_type.value}"
+        return f"#define ELTWISE_BCAST_HIFI_INIT ckernel::BroadcastType::{self.bcast_hifi_init_type.value}"
 
 
 @dataclass

@@ -191,6 +191,41 @@ def test_eltwise_binary_reuse_dest_quasar(
     is_perf=False,
     perf_report=None,
     dest_acc=DestAccumulation.No,
+):
+    _eltwise_binary_reuse_dest(
+        formats,
+        mathop,
+        reuse_dest_type,
+        math_fidelity,
+        dest_sync,
+        tile_dimensions,
+        input_dimensions,
+        output_dimensions,
+        run_types,
+        loop_factor,
+        boot_mode,
+        is_perf=is_perf,
+        perf_report=perf_report,
+        dest_acc=dest_acc,
+    )
+
+
+def _eltwise_binary_reuse_dest(
+    formats,
+    mathop,
+    reuse_dest_type,
+    math_fidelity,
+    dest_sync,
+    tile_dimensions,
+    input_dimensions,
+    output_dimensions,
+    run_types,
+    loop_factor,
+    boot_mode=BootMode.DEFAULT,
+    *,
+    is_perf=False,
+    perf_report=None,
+    dest_acc=DestAccumulation.No,
     math_init_format=None,
 ):
 
@@ -534,7 +569,7 @@ def test_eltwise_binary_reuse_dest_init_format_change_quasar(
     input_dimensions,
     output_dimensions,
 ):
-    test_eltwise_binary_reuse_dest_quasar(
+    _eltwise_binary_reuse_dest(
         formats,
         mathop,
         reuse_dest_type,

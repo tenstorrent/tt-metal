@@ -256,6 +256,41 @@ def test_eltwise_binary(
     *,
     is_perf=False,
     perf_report=None,
+):
+    _eltwise_binary(
+        formats,
+        mathop,
+        math_fidelity,
+        dest_sync,
+        dest_acc,
+        input_dimensions,
+        acc_to_dest,
+        tile_dimensions,
+        enable_direct_indexing,
+        run_types,
+        loop_factor,
+        boot_mode,
+        is_perf=is_perf,
+        perf_report=perf_report,
+    )
+
+
+def _eltwise_binary(
+    formats,
+    mathop,
+    math_fidelity,
+    dest_sync,
+    dest_acc,
+    input_dimensions,
+    acc_to_dest,
+    tile_dimensions,
+    enable_direct_indexing,
+    run_types,
+    loop_factor,
+    boot_mode=BootMode.DEFAULT,
+    *,
+    is_perf=False,
+    perf_report=None,
     math_init_format=None,
     golden_fidelity=None,
 ):
@@ -529,7 +564,7 @@ def test_eltwise_binary_init_format_change_quasar(
     input_dimensions,
 ):
     """Elwmul with a 32-bit Dest whose init saw another source format than the data (no re-init), acc_to_dest false."""
-    test_eltwise_binary(
+    _eltwise_binary(
         formats,
         MathOperation.Elwmul,
         math_fidelity,
