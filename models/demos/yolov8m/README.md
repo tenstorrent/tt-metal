@@ -40,10 +40,10 @@ Input images are read from `models/demos/yolov8m/demo/images/`; outputs are writ
 
 | Resolution | PCC | End-to-end FPS (trace + 2 CQ) |
 |---|---|---|
-| 640x640 | 0.99988 | **272** |
+| 640x640 | 0.99993 | **304** |
 | 1280x1280 | 0.99996 | not measured |
 
-### 640x640 optimizations on top of the shared YOLOv8l path (192 -> 272 FPS)
+### 640x640 optimizations on top of the shared YOLOv8l path (192 -> 304 FPS)
 | Change | ms/frame |
 |---|---|
 | Baseline (YOLOv8l implementation, re-parameterized) | 5.21 |
@@ -53,8 +53,9 @@ Input images are read from `models/demos/yolov8m/demo/images/`; outputs are writ
 | Detect head: box / class outputs concatenated across levels along rows, one transpose each | 3.89 |
 | `enable_weights_double_buffer` on all convs | 3.75 |
 | 40x40 bottleneck convs (c2f_6/12/18) block-sharded on an explicit 2x10 grid (Blackhole) | 3.67 |
+| Fused Detect post-processing: DFL as `exp(x) @ bins / exp(x) @ ones`, dist2bbox + stride as one `[4, 84]` matmul + per-anchor offset, class scores placed by identity matmul, one transpose (~35 ops -> ~12, all tile-aligned; also more accurate boxes) | 3.29 |
 
-Worst PCC vs Torch on the tt-opt gate (2 real images + 1 random input) stays at 0.99976 throughout.
+Worst PCC vs Torch on the tt-opt gate (2 real images + 1 random input) stays >= 0.99976 throughout (0.99982 after the fused decode).
 
 ## Details
 - **Entry point:** `models/demos/yolov8m/tt/ttnn_yolov8m.py`

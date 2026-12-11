@@ -141,12 +141,10 @@ class TtSegmentHead:
 
     def __call__(self, x):
         p = self.proto(x[0])
-        mc = []
-        for i, branch in enumerate(self.cv4):
-            m, _, _ = branch(x[i])
-            mc.append(ttnn.reshape(m, (m.shape[0], -1, self.nm), memory_config=v8m._DETECT_MEM_CONFIG))
-        mc = ttnn.concat(mc, 1, memory_config=v8m._DETECT_MEM_CONFIG)  # [B, A, nm]
-        mc = ttnn.permute(mc, (0, 2, 1), memory_config=v8m._DETECT_MEM_CONFIG)  # [B, nm, A]
+        # Mask coefficients with anchors along rows [1, 1, A, nm]; the Detect head's fused decode places
+        # them in output columns 84.. (no unaligned [84 | 32] concat, no permute).
+        mc = [branch(x[i])[0] for i, branch in enumerate(self.cv4)]
+        mc = ttnn.concat(mc, 2, memory_config=v8m._DETECT_MEM_CONFIG)
         return mc, p
 
 
@@ -159,9 +157,8 @@ class TtSegmentationModel(TtDetectionModel):
         feats = self.forward_features(x)
         # Segment branches first: Detect rewrites its input list in place.
         mc, p = self.segment_22(feats)
-        y, detect_feats = self.detect_22(feats, nc=80, ch=DETECT_CH, reg_max=self.reg_max)
-        y = ttnn.concat((y, mc), dim=1, memory_config=v8m._DETECT_MEM_CONFIG)  # [B, 84 + nm, A]
-        return [y, [detect_feats, mc, p]]
+        y, detect_feats = self.detect_22(feats, nc=80, ch=DETECT_CH, reg_max=self.reg_max, extra_rows=mc)
+        return [y, [detect_feats, mc, p]]  # y: [B, 84 + nm, A]; mc: [B, 1, A, nm]
 
 
 class TtYolov8mSegModel:

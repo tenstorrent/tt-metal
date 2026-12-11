@@ -9,6 +9,7 @@ YOLOv8m detection implementation (`models/demos/yolov8m`) with all of its Blackh
 Segment-specific parts in `tt/ttnn_yolov8m_seg.py`:
 
 - `cv4`: per-level mask-coefficient branch (Conv3x3 → Conv3x3 → Conv1x1, 32 coefficients), reusing `TtDetectCv2`.
+- Mask coefficients are placed into output columns 84..115 inside the fused Detect decode (no `[84 | 32]` concat).
 - `proto`: Conv3x3 → ConvTranspose2d(2, 2) → Conv3x3 → Conv1x1 → 32 prototypes at 160x160. Runs in bf16 with HiFi2
   (the mask path is more precision-sensitive than boxes), with `act_block_h=32` on the 160x160 convs to fit L1.
 
@@ -34,9 +35,9 @@ The demo writes `demo/runs/{tt_model,torch_model,side_by_side}/<image>.jpg`.
 
 | Metric | Value |
 |---|---|
-| End-to-end FPS (trace + 2 CQ) | **229** (169 before the YOLOv8m 640 optimizations) |
+| End-to-end FPS (trace + 2 CQ) | **259** (169 before the YOLOv8m 640 optimizations) |
 | PCC box + class (output[0][:84]) | 0.9999 |
 | PCC mask coefficients, real images | 0.997 – 0.998 |
 | PCC prototypes, real images | 0.994 – 0.997 |
 | PCC prototypes, `torch.rand` input | 0.984 – 0.990 (borderline against the 0.99 test threshold) |
-| Demo mask IoU vs Torch (matched detections) | 0.81 – 0.91 |
+| Demo mask IoU vs Torch (matched detections) | 0.95 – 0.96 (38/39 Torch detections matched) |
