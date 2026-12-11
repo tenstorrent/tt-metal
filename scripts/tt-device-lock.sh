@@ -302,8 +302,10 @@ _tt_device_reset_event() {
     [[ -n "${TT_DEVICE_TIMING_LOG:-}" ]] || return 0
     local reason="${5//\\/\\\\}"
     reason="${reason//\"/\\\"}"
-    printf '{"event":"machine_reset","at_ms":%s,"ok":%s,"drain_s":%d,"seconds":%d,"devices":%d,"reason":"%s"}\n' \
-        "$(date +%s%3N)" "$1" "$2" "$3" "$4" "$reason" >> "$TT_DEVICE_TIMING_LOG" 2>/dev/null || true
+    local tag="${TT_DEVICE_TIMING_TAG:-}"
+    tag="${tag//\"/}"
+    printf '{"event":"machine_reset","at_ms":%s,"ok":%s,"drain_s":%d,"seconds":%d,"devices":%d,"reason":"%s","tag":"%s"}\n' \
+        "$(date +%s%3N)" "$1" "$2" "$3" "$4" "$reason" "$tag" >> "$TT_DEVICE_TIMING_LOG" 2>/dev/null || true
 }
 
 # A failed machine reset: $1 what failed, $2 why the reset ran. The quarantine stays.
