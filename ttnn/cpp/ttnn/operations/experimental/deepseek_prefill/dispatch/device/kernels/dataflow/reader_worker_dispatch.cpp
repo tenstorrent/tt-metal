@@ -295,30 +295,36 @@ void kernel_main() {
 #else
         uint32_t tile_base_page = batch_idx * tiles_per_row;
 
-        // 1. Signal compute to start untilizing this batch
-        cb_reserve_back(cb_signal_id, 1);
-        volatile tt_l1_ptr uint32_t* signal_ptr =
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_signal_id));
-        signal_ptr[0] = 0x00000000;
-        cb_push_back(cb_signal_id, 1);
+        {
+            DeviceZoneScopedN("dsp_payload");
+            // 1. Signal compute to start untilizing this batch
+            cb_reserve_back(cb_signal_id, 1);
+            volatile tt_l1_ptr uint32_t* signal_ptr =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_signal_id));
+            signal_ptr[0] = 0x00000000;
+            cb_push_back(cb_signal_id, 1);
 
-        // 2. Stream tiled input stripe from DRAM in blocks of block_ct_dim tiles
-        for (uint32_t blk = 0; blk < num_tile_blocks; blk++) {
-            cb_reserve_back(cb_input_id, block_ct_dim);
-            uint32_t blk_write_ptr = get_write_ptr(cb_input_id);
-            uint32_t blk_start = tile_base_page + blk * block_ct_dim;
-            for (uint32_t col = 0; col < block_ct_dim; col++) {
-                noc_async_read_page(blk_start + col, input_addr_gen, blk_write_ptr + col * aligned_input_page_size);
+            // 2. Stream tiled input stripe from DRAM in blocks of block_ct_dim tiles
+            for (uint32_t blk = 0; blk < num_tile_blocks; blk++) {
+                cb_reserve_back(cb_input_id, block_ct_dim);
+                uint32_t blk_write_ptr = get_write_ptr(cb_input_id);
+                uint32_t blk_start = tile_base_page + blk * block_ct_dim;
+                for (uint32_t col = 0; col < block_ct_dim; col++) {
+                    noc_async_read_page(blk_start + col, input_addr_gen, blk_write_ptr + col * aligned_input_page_size);
+                }
+                noc_async_read_barrier();
+                cb_push_back(cb_input_id, block_ct_dim);
+            }
+        }
+
+        {
+            DeviceZoneScopedN("dsp_indices");
+            // 3. Read this batch's indices pages
+            for (uint32_t t = 0; t < batch_count; t++) {
+                noc_async_read_page(batch_start + t, indices_addr_gen, indices_base + t * aligned_indices_page_size);
             }
             noc_async_read_barrier();
-            cb_push_back(cb_input_id, block_ct_dim);
         }
-
-        // 3. Read this batch's indices pages
-        for (uint32_t t = 0; t < batch_count; t++) {
-            noc_async_read_page(batch_start + t, indices_addr_gen, indices_base + t * aligned_indices_page_size);
-        }
-        noc_async_read_barrier();
 
 #endif
 
@@ -342,8 +348,12 @@ void kernel_main() {
             batch_idx,
             turn_expected,
             (uint32_t)(*turn_sem_ptr));
-        noc_semaphore_wait_min(turn_sem_ptr, turn_expected);
+        {
+            DeviceZoneScopedN("dsp_baton");
+            noc_semaphore_wait_min(turn_sem_ptr, turn_expected);
+        }
         DPRINT_DISPATCH("[R s={} c={}] b={} GOT baton\n", (uint32_t)sender_core_idx, (uint32_t)core_id, batch_idx);
+        DeviceZoneScopedN("dsp_plan");
         turn_expected++;
         if constexpr (!IS_OWNER) {
             noc.async_read(

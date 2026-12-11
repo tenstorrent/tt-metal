@@ -11,6 +11,7 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "api/debug/dprint.h"
+#include "api/debug/kernel_profiler.hpp"
 
 #define ENABLE_DISPATCH_DEBUG 0
 
@@ -57,6 +58,7 @@ void kernel_main() {
             break;
         }
 
+        DeviceZoneScopedN("dsp_untilize");
         for (uint32_t block = 0; block < num_blocks; block++) {
             cb_in.wait_front(block_ct_dim);
             pack_untilize_block<block_ct_dim, full_ct_dim>(cb_in_id, 1, cb_untilize_id, block);
