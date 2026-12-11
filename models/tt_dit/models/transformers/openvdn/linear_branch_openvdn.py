@@ -171,6 +171,18 @@ class OpenVDNLinearBranch(Module):
             setattr(self, f"{proj}_tm", fp32([self.KERNEL, 1, 1, channels], [None, None, None, tp]))
             setattr(self, f"{proj}_sp_rows", fp32([taps, 1, ttnn.TILE_SIZE, channels], [None, None, None, tp]))
             setattr(self, f"{proj}_tm_rows", fp32([self.KERNEL, 1, ttnn.TILE_SIZE, channels], [None, None, None, tp]))
+            # Both convs' taps as the fused k / v kernel's SrcB pages (`kernels.conv_kv_pages`), bf16 like the
+            # reference's conv weights.
+            setattr(
+                self,
+                f"{proj}_conv_pages",
+                Parameter(
+                    total_shape=[1, 1, ttnn.TILE_SIZE, channels],
+                    device=mesh_device,
+                    dtype=ttnn.bfloat16,
+                    mesh_axes=[None, None, None, tp],
+                ),
+            )
 
         linear = dict(mesh_device=mesh_device, compute_kernel_config=self.config)
         col = dict(mesh_device=mesh_device, compute_kernel_config=self.config, mesh_axis=tp)
@@ -201,6 +213,9 @@ class OpenVDNLinearBranch(Module):
         rows = ttnn.TILE_SIZE
         for proj in self.short_conv:
             sp = state.pop(f"short_conv.{proj}_sp.weight", None)  # [C, 1, k, k]
+            tm = state.get(f"short_conv.{proj}_tm.weight")  # [C, 1, k]
+            if sp is not None and tm is not None:
+                state[f"{proj}_conv_pages"] = kernels.conv_kv_pages(sp.bfloat16().float(), tm.bfloat16().float())
             if sp is not None:
                 state[f"{proj}_sp"] = sp.reshape(-1, taps).T.reshape(taps, 1, -1, 1)
                 state[f"{proj}_sp_rows"] = (
@@ -262,6 +277,16 @@ class OpenVDNLinearBranch(Module):
                 ttnn.mesh_partition(_pad_dim(sp, 3, width), dim=3, cluster_axis=axis),
                 ttnn.mesh_partition(_pad_dim(tm, 3, width), dim=3, cluster_axis=axis),
             )
+        return self._local_weights[key]
+
+    def _local_conv_pages(self, proj: str) -> ttnn.Tensor:
+        """`proj`'s fused k / v kernel weight pages for this device's channels under the head split (cached)."""
+        key = f"{proj}_pages_local"
+        if key not in self._local_weights:
+            axis, factor, _ = self.frame_split
+            width = (self.num_local_heads + (-self.num_local_heads % factor)) * self.head_dim
+            pages = getattr(self, f"{proj}_conv_pages").data
+            self._local_weights[key] = ttnn.mesh_partition(_pad_dim(pages, 3, width), dim=3, cluster_axis=axis)
         return self._local_weights[key]
 
     def fused_features(
@@ -749,8 +774,19 @@ class OpenVDNLinearBranch(Module):
         # q has no conv: the feature kernel reads its whole frame slots in place (so q . state covers the slots' pad
         # rows too, which the attention zeroes at the end).
         query = kernels.conv_temporal_features(q_heads, None, l2=True, rows=(frames, frame_stride, row0, frame_stride))
-        key = self.fused_features(k_heads, "k", frames, frame_size, **place)
-        value = self.fused_features(v_heads, "v", frames, frame_size, **place)
+        if kernels.enabled("convkv") and set(self.short_conv) >= {"k", "v"}:
+            key, value = kernels.conv_kv_features(
+                k_heads,
+                v_heads,
+                self._local_conv_pages("k"),
+                self._local_conv_pages("v"),
+                frames=frames,
+                frame_size=frame_size,
+                **place,
+            )
+        else:
+            key = self.fused_features(k_heads, "k", frames, frame_size, **place)
+            value = self.fused_features(v_heads, "v", frames, frame_size, **place)
         mark("q, k, v features (conv)")
 
         beta = rows_slice(rows.beta, first * frame_stride, (first + frames) * frame_stride)

@@ -686,3 +686,10 @@ def test_window_softmax(mesh_device, tokens, globals_rows):
         globals_rows=globals_rows,
         groups=len(attention.groups),
     )
+
+
+# Stage 4 a1: the fused k / v conv feature kernel test, collected here so the job's ops step runs it.
+from models.tt_dit.tests.models.openvdn.test_kernels_conv_openvdn import (  # noqa: E402, F401
+    test_conv_kv_kernel,
+    test_conv_kv_timing,
+)

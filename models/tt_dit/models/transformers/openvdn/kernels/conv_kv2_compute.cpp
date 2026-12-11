@@ -1,0 +1,452 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// conv_kv_compute.cpp with the SFPU work and the packing moved off the FPU's thread (stage 4, a1, v2): TRISC1 runs
+// only FPU work, TRISC2 runs SiLU, the L2 sums and the packs, on other Dst tiles at the same time. Same work split,
+// layout, unpack and FPU taps as conv_kv_compute.cpp (see there).
+//
+// Dst (8 fp32 tiles, no tile_regs flipping), each a ping-pong pair handed between the threads by a Tensix semaphore
+// counting the filled tiles (max 2): S 6, 7 (spatial s -> TRISC2 packs it to the ring), T 4, 5 (temporal t ->
+// TRISC2: SiLU, then for v the bf16 pack to the output; for k the bf16 pack to a stage tile and the row's sum of
+// squares into Q), N 2, 3 (k: the normalized output, FPU: stage tile x 1/norm). Q = 1, I = 0: TRISC2 turns Q into
+// 1/norm per row (column 0 of each face of I), packs it next to the weight pages for SrcB. TRISC2 zeroes each tile
+// after packing it (ELWMUL accumulates).
+//
+// k rounding points: SiLU output bf16 (the stage tile), 1/norm bf16, the product bf16: the reference's (bf16 SiLU,
+// bf16 norm, bf16 quotient), products exact.
+//
+// Compile-time args: frames F, grid width gw, S, l2, NG, PU, MAXR. Runtime args: a, n.
+
+#include <cstdint>
+
+#include "api/compute/cb_api.h"
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/pack.h"
+#include "api/compute/tile_move_copy.h"
+#ifdef TRISC_PACK
+#include "sfpi.h"
+#include "ckernel_sfpu_silu.h"
+#endif
+
+namespace {
+constexpr uint32_t cb_planes = 1;  // bf16 planes + ring + stage, never pushed
+constexpr uint32_t cb_w = 2;       // bf16 group weight pages, then two 1/norm tiles
+constexpr uint32_t cb_frame = 3;   // reader -> unpack: frame slot ready
+constexpr uint32_t cb_ring = 4;    // pack -> unpack: ring frame packed
+constexpr uint32_t cb_stage = 5;   // pack -> unpack (k): a row's stage tiles and 1/norm packed
+constexpr uint32_t cb_out = 16;    // bf16 features
+constexpr uint32_t SLOTS = 3;
+constexpr uint32_t RING = 6;
+constexpr uint32_t HALO = 3;
+constexpr uint32_t TAPS = 25;
+constexpr uint32_t I_TILE = 0, Q_TILE = 1, N_TILE = 2, T_TILE = 4, S_TILE = 6;
+constexpr uint32_t SEM_S = 0, SEM_T = 2, SEM_N = 7;
+
+#ifdef TRISC_UNPACK
+// Wrapped rows: 0 left as read (debug), 1 ZeroWrite UNPACR, 2 a row of the zero unit ZU.
+constexpr uint32_t MASK = get_compile_time_arg_val(7);
+constexpr uint32_t ZU = get_compile_time_arg_val(8);
+constexpr uint32_t MAX_ROWS = 5;
+int32_t tap_shift[TAPS];
+uint32_t wrap_rows[MAX_ROWS][5][2];
+uint32_t wrap_count[MAX_ROWS][5];
+
+inline void unpack_setup(uint32_t a, uint32_t n, uint32_t gw) {
+    for (uint32_t q = 0; q < TAPS; ++q) {
+        tap_shift[q] = (static_cast<int32_t>(q / 5) - 2) * static_cast<int32_t>(gw) + static_cast<int32_t>(q % 5) - 2;
+    }
+    for (uint32_t r = 0; r < n; ++r) {
+        for (uint32_t j = 0; j < 5; ++j) {
+            wrap_count[r][j] = 0;
+            const int32_t dj = static_cast<int32_t>(j) - 2;
+            for (uint32_t t = 0; t < 32; ++t) {
+                const int32_t x = static_cast<int32_t>((32 * (a + r) + t) % gw) + dj;
+                if (MASK != 0 && (x < 0 || x >= static_cast<int32_t>(gw)) && wrap_count[r][j] < 2) {
+                    wrap_rows[r][j][wrap_count[r][j]++] = t;
+                }
+            }
+        }
+    }
+    const uint32_t planes = get_local_cb_interface(cb_planes).fifo_rd_ptr - 1;
+    const uint32_t weights = get_local_cb_interface(cb_w).fifo_rd_ptr - 1;
+    volatile uint tt_reg_ptr* cfg = get_cfg_pointer();
+    cfg_reg_rmw_tensix<THCON_SEC0_REG5_Tile_x_dim_cntx0_ADDR32, 0, 0xffffffff>(2048 | (2048 << 16));
+    wait_for_next_context(1);
+    cfg[THCON_SEC0_REG3_Base_address_ADDR32] = planes;
+    cfg[THCON_SEC0_REG3_Base_cntx1_address_ADDR32] = planes;
+    cfg[THCON_SEC1_REG3_Base_address_ADDR32] = weights;
+    cfg[THCON_SEC1_REG3_Base_cntx1_address_ADDR32] = weights;
+    semaphore_post(semaphore::UNPACK_SYNC);
+    TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
+    t6_semaphore_get(semaphore::UNPACK_SYNC);
+    TTI_SETADCZW(p_setadc::UNP_AB, 0, 0, 0, 0, 0b1111);
+    TTI_SETADCXY(p_setadc::UNP_AB, 0, 0, 0, 0, 0b1111);
+}
+
+// SrcB tile t of the weights CB (pages 0..3, 1/norm tiles 4, 5): unpacker 1's x_dim is a 256-datum face.
+inline void unpack_srcb(uint32_t t) {
+    TT_SETADC(p_setadc::UNP_B, 0, p_setadc::SET_Z, 4 * t);
+    TTI_SETADC(p_setadc::UNP_B, 0, p_setadc::SET_X, 0);
+    TTI_SETADC(p_setadc::UNP_B, 1, p_setadc::SET_X, 1023);
+    TTI_UNPACR(p_srcs::SrcB, 0, 0, 0, 0, 1, 1 /*dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+}
+
+inline void unpack_face(uint32_t u, uint32_t w, uint32_t dvalid) {
+    const uint32_t x = (w % 128) * 16;
+    TT_SETADC(p_setadc::UNP_A, 0, p_setadc::SET_Z, u + w / 128);
+    TT_SETADC(p_setadc::UNP_A, 0, p_setadc::SET_X, x);
+    TT_SETADC(p_setadc::UNP_A, 1, p_setadc::SET_X, x + 255);
+    TT_UNPACR(p_srcs::SrcA, 0b00010000, 0, 0, 0, 1, dvalid, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+}
+
+inline void unpack_tap(uint32_t q, uint32_t r, uint32_t ul, uint32_t ur) {
+    const uint32_t w = static_cast<uint32_t>(static_cast<int32_t>((r + HALO) * 32) + tap_shift[q]);
+    const uint32_t j = q % 5;
+    const uint32_t nz = wrap_count[r][j];
+    unpack_face(ul, w, 0);
+    unpack_face(ur, w, 0);
+    unpack_face(ul, w + 16, 0);
+    unpack_face(ur, w + 16, nz == 0 ? 1 : 0);
+    if (nz > 0) {
+        if constexpr (MASK == 2) {  // a row of the zero unit
+            TT_SETADC(p_setadc::UNP_A, 0, p_setadc::SET_Z, ZU);
+            TTI_SETADC(p_setadc::UNP_A, 0, p_setadc::SET_X, 0);
+            TTI_SETADC(p_setadc::UNP_A, 1, p_setadc::SET_X, 15);
+        } else {
+            TT_SETADC(p_setadc::UNP_A, 1, p_setadc::SET_X, ((w + 16) % 128) * 16 + 15);
+        }
+        for (uint32_t k = 0; k < nz; ++k) {
+            const uint32_t t = wrap_rows[r][j][k];
+            for (uint32_t half = 0; half < 2; ++half) {
+                TT_SETADC(p_setadc::UNP_A, 1, p_setadc::SET_Z, (t < 16 ? 0 : 2) + half);
+                TT_SETADC(p_setadc::UNP_A, 1, p_setadc::SET_Y, t % 16);
+                const uint32_t last = (k + 1 == nz && half == 1) ? 1 : 0;
+                TT_UNPACR(
+                    p_srcs::SrcA, 0, 0, 0, 0, 1, last, p_unpacr::RAREFYB_DISABLE, MASK == 1 ? 1 : 0, 0, 0, 0, 1);
+            }
+        }
+        TTI_SETADC(p_setadc::UNP_A, 1, p_setadc::SET_Y, 0);
+    }
+    TTI_SETADC(p_setadc::UNP_A, 1, p_setadc::SET_Z, 0);
+}
+
+// A whole tile of the planes CB (tile index t: unit t / 2, half t % 2) in one UNPACR.
+inline void unpack_tile(uint32_t t) {
+    TT_SETADC(p_setadc::UNP_A, 0, p_setadc::SET_Z, t / 2);
+    TT_SETADC(p_setadc::UNP_A, 0, p_setadc::SET_X, (t % 2) * 1024);
+    TT_SETADC(p_setadc::UNP_A, 1, p_setadc::SET_X, (t % 2) * 1024 + 1023);
+    TTI_UNPACR(p_srcs::SrcA, 0, 0, 0, 0, 1, 1 /*dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+}
+#endif
+
+#ifdef TRISC_MATH
+inline void math_setup() {
+    addr_mod_t{.fidelity = {.incr = 1}}.set(ADDR_MOD_4);
+    addr_mod_t{.srca = {.incr = 8}, .dest = {.incr = 8}, .fidelity = {.incr = 0, .clr = 1}}.set(ADDR_MOD_5);
+    addr_mod_t{.srca = {.incr = 8}, .srcb = {.incr = 32}, .dest = {.incr = 8}, .fidelity = {.incr = 0, .clr = 1}}.set(
+        ADDR_MOD_6);
+    addr_mod_t{.srca = {.incr = 8}, .srcb = {.incr = 8}, .dest = {.incr = 8}, .fidelity = {.incr = 0, .clr = 1}}.set(
+        ADDR_MOD_7);
+    // Taps: one face = two 8-row blocks x four fidelity phases, SrcB row broadcast (slots 0..7).
+    load_replay_buf(0, 8, [] {
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_4, 0);
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_4, 0);
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_4, 0);
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_5, 0);
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_4, 0);
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_4, 0);
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_4, 0);
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_6, 0);
+    });
+    // Normalization: SrcB column 0 broadcast, SrcB rows following SrcA (slots 8..11, one block).
+    load_replay_buf(8, 4, [] {
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_COL, ADDR_MOD_4, 0);
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_COL, ADDR_MOD_4, 0);
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_COL, ADDR_MOD_4, 0);
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_COL, ADDR_MOD_7, 0);
+    });
+}
+
+inline void math_tap() {
+    TTI_REPLAY(0, 8, 0, 0);
+    TTI_REPLAY(0, 8, 0, 0);
+    TTI_REPLAY(0, 8, 0, 0);
+    TTI_REPLAY(0, 8, 0, 0);
+    TTI_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, p_setrwc::SET_AD);
+    TTI_INCRWC(0, 0, 1, 0);
+}
+
+inline void math_norm() {
+#pragma GCC unroll 8
+    for (uint32_t b = 0; b < 8; ++b) {
+        TTI_REPLAY(8, 4, 0, 0);
+    }
+    TTI_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
+}
+
+inline void set_dst(uint32_t tile) {
+    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(tile);
+}
+#endif
+
+#ifdef TRISC_PACK
+inline void sfpu_base(uint32_t tile) {
+    TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, tile * 64);
+    TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+}
+
+// Zero a Dst tile once the packer has read it (ELWMUL accumulates onto it next time).
+inline void zero_tile(uint32_t tile) {
+    TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::PACK);
+    sfpu_base(tile);
+#pragma GCC unroll 8
+    for (uint32_t v = 0; v < 32; ++v) {
+        sfpi::dst_reg[0] = 0.0f;
+        sfpi::dst_reg++;
+    }
+}
+
+template <uint32_t V>
+inline sfpi::vFloat sum_squares() {
+    const sfpi::vFloat a0 = sfpi::dst_reg[V];
+    const sfpi::vFloat a1 = sfpi::dst_reg[V + 1];
+    const sfpi::vFloat a2 = sfpi::dst_reg[V + 8];
+    const sfpi::vFloat a3 = sfpi::dst_reg[V + 9];
+    return (a0 * a0 + a1 * a1) + (a2 * a2 + a3 * a3);
+}
+
+// Q[band] (= or +=) the band's sum of squares of T tile TT, Dst based at tile 0. A band is 4 rows: vectors v0, v0 + 1
+// (left face, even / odd columns) and v0 + 8, v0 + 9 (right face).
+template <uint32_t TT, bool FIRST, uint32_t B>
+inline void accumulate_band() {
+    constexpr uint32_t v0 = (B / 4) * 16 + 2 * (B % 4);
+    const sfpi::vFloat s = sum_squares<32 * TT + v0>();
+    if constexpr (FIRST) {
+        sfpi::dst_reg[32 * Q_TILE + v0] = s;
+    } else {
+        sfpi::dst_reg[32 * Q_TILE + v0] = sfpi::dst_reg[32 * Q_TILE + v0] + s;
+    }
+}
+
+template <uint32_t TT, bool FIRST>
+inline void accumulate() {
+    accumulate_band<TT, FIRST, 0>();
+    accumulate_band<TT, FIRST, 1>();
+    accumulate_band<TT, FIRST, 2>();
+    accumulate_band<TT, FIRST, 3>();
+    accumulate_band<TT, FIRST, 4>();
+    accumulate_band<TT, FIRST, 5>();
+    accumulate_band<TT, FIRST, 6>();
+    accumulate_band<TT, FIRST, 7>();
+}
+
+// I[band] = 1 / sqrt(max(row sum of Q[band], 1e-12)): the lane rotations within a group of 8 (one row) leave every
+// lane with the row's sum; the result goes to column 0 of both faces (vectors v0, v0 + 8).
+template <uint32_t B>
+inline void inverse_band() {
+    constexpr uint32_t v0 = (B / 4) * 16 + 2 * (B % 4);
+    sfpi::vFloat s = sfpi::dst_reg[32 * Q_TILE + v0];
+    s = s + sfpi::subvec_shflror1(s);
+    sfpi::vFloat r = sfpi::subvec_shflror1(s);
+    r = sfpi::subvec_shflror1(r);
+    s = s + r;
+    r = sfpi::subvec_shflror1(s);
+    r = sfpi::subvec_shflror1(r);
+    r = sfpi::subvec_shflror1(r);
+    r = sfpi::subvec_shflror1(r);
+    s = s + r;
+    v_if(s < 1e-12f) { s = 1e-12f; }
+    v_endif;
+    sfpi::vFloat y = sfpi::as<sfpi::vFloat>(sfpi::vInt(0x5f3759df) - sfpi::as<sfpi::vInt>(sfpi::as<sfpi::vUInt>(s) >> 1));
+    const sfpi::vFloat half_s = 0.5f * s;
+    y = y * (1.5f - half_s * y * y);
+    y = y * (1.5f - half_s * y * y);
+    y = y * (1.5f - half_s * y * y);
+    sfpi::dst_reg[32 * I_TILE + v0] = y;
+    sfpi::dst_reg[32 * I_TILE + v0 + 8] = y;
+}
+
+inline void inverse() {
+    sfpu_base(0);
+    inverse_band<0>();
+    inverse_band<1>();
+    inverse_band<2>();
+    inverse_band<3>();
+    inverse_band<4>();
+    inverse_band<5>();
+    inverse_band<6>();
+    inverse_band<7>();
+}
+
+inline void silu(uint32_t tile) {
+    sfpu_base(tile);
+    ckernel::sfpu::calculate_silu<true, 32>();
+}
+#endif
+}  // namespace
+
+void kernel_main() {
+    constexpr uint32_t F = get_compile_time_arg_val(0);
+    constexpr uint32_t gw = get_compile_time_arg_val(1);
+    constexpr bool l2 = get_compile_time_arg_val(3) != 0;
+    constexpr uint32_t NG = get_compile_time_arg_val(4);
+    constexpr uint32_t PU = get_compile_time_arg_val(5);
+    constexpr uint32_t MAXR = get_compile_time_arg_val(6);
+    constexpr uint32_t RB = SLOTS * NG * 2 * PU;               // first ring unit
+    constexpr uint32_t STAGE = RB * 2 + RING * MAXR * NG;      // first stage tile (k: 2 x 4)
+    static_assert(!l2 || (NG == 4 && MAXR == 1), "the L2 norm needs the head's 4 groups, one row");
+    const uint32_t a = get_arg_val<uint32_t>(0);
+    const uint32_t n = get_arg_val<uint32_t>(1);
+
+    compute_kernel_hw_startup(cb_planes, cb_w, cb_out);
+    UNPACK((unpack_setup(a, n, gw)));
+    UNPACK((cb_wait_front(cb_w, NG)));
+    MATH((t6_semaphore_init(SEM_S, 0, 2)));
+    MATH((t6_semaphore_init(SEM_T, 0, 2)));
+    MATH((t6_semaphore_init(SEM_N, 0, 2)));
+    // All of Dst reads as zero until written (the FPU's tiles start from zero; TRISC2 re-zeroes them after packing).
+    MATH((TTI_ZEROACC(p_zeroacc::CLR_ALL, 1, 0, ADDR_MOD_1, 0)));
+    MATH((math_setup()));
+    PACK((ckernel::sfpu::silu_init<false>()));
+
+    uint32_t sc = 0, tc = 0, nc = 0, cycle = 0;
+    bool pending = false;  // k: the previous row's stage awaits normalization
+    const auto normalize = [&]() {
+        // k: the previous row's stage tiles x 1/norm (FPU), packed by TRISC2.
+        const uint32_t p = (cycle - 1) % 2;
+        UNPACK((cb_wait_front(cb_stage, 1)));
+        UNPACK((unpack_srcb(4 + p)));
+        cb_reserve_back(cb_out, NG);
+        for (uint32_t gi = 0; gi < NG; ++gi) {
+            UNPACK((unpack_tile(STAGE + p * NG + gi)));
+            const uint32_t nt = N_TILE + nc % 2;
+            MATH((t6_semaphore_wait_on_max<p_stall::STALL_MATH>(SEM_N)));
+            MATH((set_dst(nt)));
+            MATH((math_norm()));
+            MATH((t6_semaphore_post<p_stall::MATH>(SEM_N)));
+            PACK((t6_semaphore_wait_on_zero<p_stall::STALL_PACK>(SEM_N)));
+            PACK((pack_tile(nt, cb_out)));
+            PACK((zero_tile(nt)));
+            PACK((t6_semaphore_get<p_stall::WAIT_SFPU>(SEM_N)));
+            ++nc;
+        }
+        MATH((TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, 0)));
+        cb_push_back(cb_out, NG);
+        UNPACK((cb_pop_front(cb_stage, 1)));
+    };
+
+    for (uint32_t it = 0; it < F + 3; ++it) {
+        const bool spatial = it < F;
+        const bool temporal = it >= 3;
+        const int32_t o = static_cast<int32_t>(it) - 3;
+        const uint32_t slot = it % SLOTS;
+        if (spatial) {
+            cb_wait_front(cb_frame, 1);
+        }
+        if (temporal) {
+            const int32_t lo = o - 2 < 0 ? 0 : o - 2;
+            const int32_t hi = o + 2 > static_cast<int32_t>(F) - 1 ? static_cast<int32_t>(F) - 1 : o + 2;
+            cb_wait_front(cb_ring, static_cast<uint32_t>(hi - lo + 1));
+        }
+        if (spatial) {
+            cb_reserve_back(cb_ring, 1);
+        }
+        for (uint32_t r = 0; r < n; ++r) {
+            if (temporal && !l2) {
+                cb_reserve_back(cb_out, NG);
+            }
+            for (uint32_t gi = 0; gi < NG; ++gi) {
+                UNPACK((unpack_srcb(gi)));
+                MATH((TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_ABD_F)));
+                if (spatial) {
+                    const uint32_t st = S_TILE + sc % 2;
+                    MATH((t6_semaphore_wait_on_max<p_stall::STALL_MATH>(SEM_S)));
+                    MATH((set_dst(st)));
+                    const uint32_t ul = ((slot * NG + gi) * 2) * PU;
+                    for (uint32_t q = 0; q < TAPS; ++q) {
+                        UNPACK((unpack_tap(q, r, ul, ul + PU)));
+                        MATH((math_tap()));
+                    }
+                    MATH((t6_semaphore_post<p_stall::MATH>(SEM_S)));
+                    PACK((t6_semaphore_wait_on_zero<p_stall::STALL_PACK>(SEM_S)));
+                    PACK((pack_tile<true>(st, cb_planes, RB * 2 + ((it % RING) * MAXR + r) * NG + gi)));
+                    PACK((zero_tile(st)));
+                    PACK((t6_semaphore_get<p_stall::WAIT_SFPU>(SEM_S)));
+                    ++sc;
+                } else {
+                    MATH((TTI_INCRWC(0, 0, 15, 0)));
+                    MATH((TTI_INCRWC(0, 0, 10, 0)));
+                }
+                if (temporal) {
+                    const uint32_t tt = T_TILE + tc % 2;
+                    MATH((t6_semaphore_wait_on_max<p_stall::STALL_MATH>(SEM_T)));
+                    MATH((set_dst(tt)));
+                    for (int32_t dt = 0; dt < 5; ++dt) {
+                        const int32_t fr = o + dt - 2;
+                        if (fr >= 0 && fr < static_cast<int32_t>(F)) {
+                            const uint32_t i = ((static_cast<uint32_t>(fr) % RING) * MAXR + r) * NG + gi;
+                            UNPACK((unpack_tile(RB * 2 + i)));
+                            MATH((math_tap()));
+                        } else {
+                            MATH((TTI_INCRWC(0, 0, 1, 0)));
+                        }
+                    }
+                    MATH((t6_semaphore_post<p_stall::MATH>(SEM_T)));
+                    PACK((t6_semaphore_wait_on_zero<p_stall::STALL_SFPU>(SEM_T)));
+                    PACK((silu(tt)));
+                    if constexpr (l2) {
+                        PACK((sfpu_base(0)));
+                        if (gi == 0) {
+                            PACK(((tt == T_TILE) ? accumulate<T_TILE, true>() : accumulate<T_TILE + 1, true>()));
+                        } else {
+                            PACK(((tt == T_TILE) ? accumulate<T_TILE, false>() : accumulate<T_TILE + 1, false>()));
+                        }
+                        PACK((TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU)));
+                        PACK((pack_tile<true>(tt, cb_planes, STAGE + (cycle % 2) * NG + gi)));
+                    } else {
+                        PACK((TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU)));
+                        PACK((pack_tile(tt, cb_out)));
+                    }
+                    PACK((zero_tile(tt)));
+                    PACK((t6_semaphore_get<p_stall::WAIT_SFPU>(SEM_T)));
+                    ++tc;
+                }
+                MATH((TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, 0)));
+            }
+            if (temporal && !l2) {
+                cb_push_back(cb_out, NG);
+            }
+            if (temporal && l2) {
+                PACK((inverse()));
+                PACK((TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU)));
+                PACK((pack_tile<true>(I_TILE, cb_w, 4 + cycle % 2)));
+                cb_reserve_back(cb_stage, 1);
+                cb_push_back(cb_stage, 1);
+            }
+            if constexpr (l2) {
+                if (pending) {
+                    normalize();
+                }
+                pending = temporal;
+            }
+            if (temporal) {
+                ++cycle;
+            }
+        }
+        if (spatial) {
+            cb_push_back(cb_ring, 1);
+            cb_pop_front(cb_frame, 1);
+        }
+        if (temporal && o >= 2) {
+            cb_pop_front(cb_ring, 1);
+        }
+    }
+    if constexpr (l2) {
+        if (pending) {
+            normalize();
+        }
+    }
+}
