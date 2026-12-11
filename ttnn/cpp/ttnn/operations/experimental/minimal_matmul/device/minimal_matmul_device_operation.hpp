@@ -73,7 +73,7 @@ struct MinimalMatmulDeviceOperation {
         std::optional<float> fused_ternary_scalar = std::nullopt,
         const std::optional<Tensor>& fused_ternary_input_a = std::nullopt,
         const std::optional<Tensor>& fused_ternary_input_b = std::nullopt,
-        bool fuse_swiglu = false);
+        SwigluMode swiglu_mode = SwigluMode::Off);
 };
 
 }  // namespace ttnn::experimental::prim
@@ -94,7 +94,7 @@ std::vector<Tensor> minimal_matmul(
     std::optional<float> fused_ternary_scalar = std::nullopt,
     const std::optional<Tensor>& fused_ternary_input_a = std::nullopt,
     const std::optional<Tensor>& fused_ternary_input_b = std::nullopt,
-    bool fuse_swiglu = false,
+    experimental::prim::SwigluMode swiglu_mode = experimental::prim::SwigluMode::Off,
     // Fused concat (concat-free): when set, in0's K is input_tensor (prefix) then optional_input_tensor
     // (suffix); the split point is input_tensor's K width and the weight is stacked [W_prefix; W_suffix].
     const std::optional<Tensor>& optional_input_tensor = std::nullopt);

@@ -31,7 +31,7 @@ void StridedAllGatherMinimalMatmulAsync::validate_on_program_cache_miss(
     // SwiGLU packs gate/up tile-pairs along the weight's N, so the weight width must be an even
     // number of tiles; each pair collapses to one output tile. Restated here because this op does
     // not route through MinimalMatmulDeviceOperation::validate_*.
-    if (attributes.matmul_struct.fuse_swiglu) {
+    if (attributes.matmul_struct.swiglu_mode != SwigluMode::Off) {
         TT_FATAL(
             !attributes.matmul_struct.fused_activation.has_value(),
             "StridedAllGatherMinimalMatmulAsync cannot combine fuse_swiglu with a unary fused_activation");
@@ -256,7 +256,8 @@ std::vector<Tensor> strided_all_gather_minimal_matmul_async(
         .fused_ternary_scalar = fused_ternary_scalar,
         .compute_kernel_config = compute_kernel_config.value(),
         .chunks = chunks,
-        .fuse_swiglu = fuse_swiglu};
+        .swiglu_mode =
+            fuse_swiglu ? ttnn::experimental::prim::SwigluMode::Silu : ttnn::experimental::prim::SwigluMode::Off};
     ttnn::experimental::prim::StridedAllGatherAsync ag_op{};
 
     bool read_local_from_input = read_local_slice_from_input.value_or(false);

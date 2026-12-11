@@ -20,10 +20,16 @@
 namespace ttnn::operations::experimental::minimal_matmul::detail {
 
 void bind_minimal_matmul(nb::module_& mod) {
+    // Registered before the function bindings, which use it as a default kwarg value.
+    nb::enum_<SwigluMode>(mod, "SwigluMode")
+        .value("Off", SwigluMode::Off)
+        .value("Silu", SwigluMode::Silu)
+        .value("Oai", SwigluMode::Oai);
+
     ttnn::bind_function<"minimal_matmul", "ttnn.experimental.">(
         mod,
         R"doc(
-        minimal_matmul(input_tensor, weight_tensor, bias_tensor=None, *, fused_activation=None, config=None, memory_config=None, dtype=None, compute_kernel_config=None, fuse_swiglu=False)
+        minimal_matmul(input_tensor, weight_tensor, bias_tensor=None, *, fused_activation=None, config=None, memory_config=None, dtype=None, compute_kernel_config=None, swiglu_mode=SwigluMode.Off)
 
         Experimental, high-performance matrix multiply (A @ B [+ bias]) with optional fused activation.
         This op expects TILE layout tensors on device and operates in tile units internally. It is designed
@@ -69,13 +75,16 @@ void bind_minimal_matmul(nb::module_& mod) {
             for supported ops and parameters. Typical examples include relu/gelu/etc. If provided, it is applied
             after bias (if any) and before the tile is written out.
 
-        fuse_swiglu : bool, default: False
-            If True, applies SwiGLU activation fused into the matmul: the weight tensor's N columns are
+        swiglu_mode : ttnn.experimental.SwigluMode, default: SwigluMode.Off
+            Silu or Oai applies SwiGLU fused into the matmul: the weight tensor's N columns are
             interpreted as a tile-pair-interleaved [gate|up] layout — column tile 2p is the gate and 2p+1 is
             the up projection for each pair p (``models.tt_dit.utils.tensor.prepare_for_fused_swiglu``
-            can be used to produce this layout). The op computes silu(gate) * up and the output width is therefore N/2.
+            can be used to produce this layout), and the output width is therefore N/2.
             The bias (if provided) must use the same column layout. N must be divisible by 2*32 (two
             tile-aligned halves). Mutually exclusive with fused_activation.
+            - Silu: silu(gate) * up.
+            - Oai: the clamped SwiGLU of gpt-oss: g = min(gate, 7), u = clamp(up, -7, 7),
+              output = g * sigmoid(1.702 * g) * (u + 1). Not supported on Quasar.
 
         config : Optional[MinimalMatmulConfig], default: None
             Execution configuration in tile units. If omitted, reasonable defaults are selected based on tensor
@@ -116,15 +125,15 @@ void bind_minimal_matmul(nb::module_& mod) {
         -------
         ttnn.Tensor
             Output tensor in TILE layout with dtype specified by `dtype` (or same as `input_tensor` if not provided).
-            - fuse_swiglu=False: shape [..., M, N].
-            - fuse_swiglu=True: shape [..., M, N/2] (SwiGLU halves the output width).
+            - swiglu_mode=Off: shape [..., M, N].
+            - swiglu_mode=Silu/Oai: shape [..., M, N/2] (SwiGLU halves the output width).
 
         Shape Semantics
         ----------------
         - input_tensor: [..., M, K]
         - weight_tensor: [..., K, N]
-        - bias_tensor (optional): [..., N] (row-broadcast; width N regardless of fuse_swiglu)
-        - output: [..., M, N] normally; [..., M, N/2] when fuse_swiglu=True
+        - bias_tensor (optional): [..., N] (row-broadcast; width N regardless of swiglu_mode)
+        - output: [..., M, N] normally; [..., M, N/2] with a swiglu_mode
         Note: All leading dims (dims < -2) are required to be 1 (no batching). Tensors are read/written in tile units;
         if logical sizes are not tile-aligned, padding is handled internally (reads fill zeros; writes skip outside
         logical bounds).
@@ -159,7 +168,7 @@ void bind_minimal_matmul(nb::module_& mod) {
         nb::arg("memory_config") = nb::none(),
         nb::arg("dtype") = nb::none(),
         nb::arg("compute_kernel_config") = nb::none(),
-        nb::arg("fuse_swiglu") = false);
+        nb::arg("swiglu_mode") = SwigluMode::Off);
 
     auto py_minimal_matmul_config = nb::class_<MinimalMatmulConfig>(
                                         mod,

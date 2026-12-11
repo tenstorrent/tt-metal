@@ -98,7 +98,7 @@ tt::tt_metal::ProgramDescriptor StridedAllGatherMinimalMatmulAsyncProgramFactory
         tensor_args.fused_ternary_input_a,
         tensor_args.fused_ternary_input_b,
         empty_srs_fused_op_signaler,
-        attributes.matmul_struct.fuse_swiglu);
+        attributes.matmul_struct.swiglu_mode != SwigluMode::Off);
 
     // Create the all gather fused op signaler
     std::optional<ttnn::experimental::ccl::StridedAllGatherFusedOpSignaler> all_gather_fused_op_signaler =
