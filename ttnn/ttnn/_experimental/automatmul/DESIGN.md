@@ -6162,23 +6162,37 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     330 B / cycle in a q16 block); C6 (GDDR page policy) open; C7 (open): the clock solve gives q27 m128 1210 / 1295 MHz
     (ibw 16 / 4) where kernel cycles over the sustained time suggest >= 1350 (no clock stamp in 273615; the dbk jobs
     carry one).
-  - **Change (kernel).** in0r_il.cpp `AMM_IL_ORDER` (the factory's `il_order(nslot0)`): 1 (default with >= 2 in0
-    slots): cross reads, in0 data and push, then the next block's slot and credit, then the read barrier and the
-    count; the credit no longer waits for the cross reads (edge (b) off the credit path). No deadlock: the slot of block
-    k + 1 frees when compute pops block k + 1 - nslot0 <= k - 1, which needs in1 block k - 1 only, pushed once the count
-    reached k in iteration k - 1; with one in0 slot (it would need block k, whose in1 push waits for this count) the
-    order stays 0. Kernel rules: this RISC alone uses NoC1 on the core (RISCV_0 NoC0) and a receiver opens no linked
-    multicast, so no read sits inside one; the credit for k + 1 still follows the data of k (the sender resets its
-    semaphore before it multicasts k). 2 (debug hook 1D_ILPOLL=1, an A / B arm only): one polling loop posts the count
-    when the cross reads land and the credit when the in0 data has landed and the slot is free, so edge (a) goes too.
-    1D_ILCRED=0: order 0 (round 12), A / B only.
+  - **Change (kernel).** in0r_il.cpp `AMM_IL_ORDER` (the factory's `il_order(nslot0)`), A / B arms around round 12's
+    order (0, the default): 1 (debug hook 1D_ILCRED=1): cross reads, in0 data and push, then the next block's slot
+    and credit, then the read barrier and the count, so the credit no longer waits for the cross reads. No deadlock:
+    the slot of block k + 1 frees when compute pops block k + 1 - nslot0 <= k - 1, which needs in1 block k - 1 only,
+    pushed once the count reached k in iteration k - 1; with one in0 slot (it would need block k, whose in1 push waits
+    for this count) every arm falls back to 0. Kernel rules: this RISC alone uses NoC1 on the core (RISCV_0 NoC0) and a
+    receiver opens no linked multicast, so no read sits inside one; the credit for k + 1 still follows the data of k
+    (the sender resets its semaphore before it multicasts k). 2 (1D_ILPOLL=1): as 1 from one polling loop.
+  - **273809 (QB2 p03t06 d0, clk 1.346 GHz on every arm, PCC 0.999967): order 1 is not the fix.** il_q27 m128 2 / 4
+    old 67.51 / order 1 67.24 / order 2 67.20 us; 2 / 16 60.50 / 61.89 (1.023) / 62.74 (1.037). The zones refute edge
+    (b) as stated: X_BAR (the cross reads' barrier) is 42 cycles median, p90 ~330, in round 12's order too (the cross
+    reads land before the in0 data), and the I0_RECV stalls stay (q16 blocks 4 / 7 / 9: 3.9 / 3.3 / 1.1 us). Each ends
+    0.50-0.57 us after the slowest core's RISCV_0 barrier two blocks earlier (RECV end 25.78 / 42.21 / 50.12 vs I1_BAR
+    max of blocks 2 / 5 / 7 25.26 / 41.69 / 49.55). **C8, revised:** orders 0-2 block on RISCV_0's block address
+    (il_go(k)) before anything else in iteration k, and RISCV_0 posts it only after its push of block k - 1, i.e. its
+    own NoC0 barrier of k - 1: the credit for k + 1 waits for that core's NoC0 reads of k - 1, and the row's multicast
+    for the slowest reader. The stock receiver (ILNOC1 off) has no such wait (273119: the depth costs 3 % off, 19 %
+    on). Order 2 deepens the queues further (I1_BAR max - median ~13 us) and is slower. C7 settled for this cell: the
+    device ran at 1.346 GHz where the clock solve gave 1295 MHz (ibw 4) and 1210 MHz (ibw 16).
+  - **Order 3 (debug hook 1D_ILEVT=1).** One event loop with no blocking wait: the cross reads when il_go(k) appears,
+    the count when they land, the credit for k + 1 when block k's in0 data has landed and the slot is free. The credit
+    then needs only the slot (block k + 1 - nslot0 popped). Deadlock-free as 1 (il_go(k) needs compute k - 2 only).
+    Open: a straggler more than nslot0 - 1 blocks behind still holds the multicast through its slot (checked in the
+    zones of the order 3 job). Becomes the default only if it beats 0 at q16 and is no worse at q4, then on the Galaxy.
   - **Price.** Edge (a) is deterministic under orders 0 / 1 and is priced in IL0's closed form (debug hook 1D_ILA=0:
     without): with T1 = one reader block (IL_ISS0 + IL_ISS ibw ncmax + IL_RT, ILCF2's per-block chain term), in1 block
     j is delivered at S1(j) = S0(j - 1) + T1 (block 0 at T1), a slot loop of nslot0 + 1 blocks per (T1 + t_blk + cred
     + mc + fl0) (in0 delivery(k), in1 k + 1, its compute, the in0 slot of k + 1 + nslot0, that block's credits,
     multicast and flag), and the in0 chain's re-entry through a slot ends one T1 after in0 block nb - 2. Only where a
-    reader reads a cross bank on NoC1 (IlLoad::xr) and the order is not 2. The straggler lag of (b) is not priced: order
-    1 takes it off the critical path. Offline: 0 of 332 picks or prices change (T1 is below the in0 chain's period on
+    reader reads a cross bank on NoC1 (IlLoad::xr) and the order is 0 or 1 (2 and 3 remove the edge). The straggler lag is not priced (order 3 is
+    to take it off the critical path). Offline: 0 of 332 picks or prices change (order 0 with (a), and order 3 without it, against il0's harness) (T1 is below the in0 chain's period on
     every release cell: q27 m128 2 / 16 T1 1.5 us vs 4.7 us; il_head's read bound 676 us vs its in0 chain 83 us).
   - **Device check.** One job per platform, il0 (b37a6b5d4c8) vs dbk, AMM_CKC=1, ABBA, one process per arm, a clock
     stamp (wall-clock delta) on every arm. Galaxy: il_head 18 / 4 / 8 / 16 with ILNOC1, the new planner's pick, tt.

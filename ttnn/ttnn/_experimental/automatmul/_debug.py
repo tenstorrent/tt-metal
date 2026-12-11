@@ -27,10 +27,12 @@ ones this package applies (the ops' arguments):
   1D_ILNOC1=0         C++: the 1D in-place interleaved read all on NoC0 (the earlier program and price) instead of each
                       receiver core reading the cross-door bank on NoC1 (in0r_il.cpp; DESIGN.md 2.33 round 12; the
                       default since INT4; A / B only)
-  1D_ILCRED=0         C++: in0r_il.cpp's round 12 block order (the next in0 credit after the cross reads' barrier) instead
-                      of the credit before it (DESIGN.md 2.33 round 17; A / B only)
+  1D_ILCRED=1         C++: in0r_il.cpp's next in0 credit before the cross reads' barrier instead of round 12's order
+                      (DESIGN.md 2.33 round 17, order 1; an A / B arm, not the default)
   1D_ILPOLL=1         C++: in0r_il.cpp posts its count and the next credit from one polling loop, so the in1 block no
                       longer waits for the in0 data (round 17; an A / B arm, not the default)
+  1D_ILEVT=1          C++: in0r_il.cpp's event loop (round 17, order 3): no blocking wait for RISCV_0's block address,
+                      so the next credit does not wait for this core's NoC0 reads (an A / B arm, not the default)
   1D_ILA=0            C++: the 1D il price without round 17's edge (a) (in1 block k + 1 after in0 block k; A / B only)
   CMO=0               C++: the compute priced as before CMO (math only per subblock, no 1D partials handshake;
                       DESIGN.md 2.32): the old pick on any die (A / B only)
@@ -63,7 +65,7 @@ import os
 KNOWN = frozenset({"ARGTAB", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_PLACE", "XRD_NOC", "XRD_FIN",
                    "CCL_SWAP", "CCL_LINE", "CCL_MC", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
                    "2D_SIM", "BANDS_SIM", "KRESP", "IN0_PFWAIT", "1D_IL0",
-                   "1D_ILCRED", "1D_ILPOLL", "1D_ILA"})
+                   "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT"})
 
 
 def _check(names, where):

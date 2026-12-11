@@ -11,16 +11,20 @@
 // Per block: the in0 slot and the credit (as the receiver), then this block's cross-door tiles into the in1 block whose
 // address RISCV_0 posts (sem AMM_IL_SEM + 1) with its count (sem AMM_IL_SEM), then the in0 data, then the read barrier
 // and this RISC's count (sem AMM_IL_SEM + 2), which RISCV_0 waits for before it pushes the in1 block.
-// DBK (DESIGN.md 2.33 round 17), AMM_IL_ORDER (the factory sets it; 0 needs no in0 slot beyond the current block):
-// 0: the order above (round 12). The credit for block k + 1 then waits for this core's cross reads of block k, and the
-//    sender's multicast of k + 1, which waits for every receiver's credit, waits for the slowest core's cross reads.
-// 1 (default with >= 2 in0 slots): per block the cross reads, the in0 data and its push, then the next block's slot and
-//    credit, then the read barrier and this RISC's count. The credit no longer waits for the cross reads. No deadlock:
-//    the slot of block k + 1 frees when compute pops block k + 1 - nslot0 <= k - 1, which needs in1 block k - 1 only
-//    (pushed once this RISC's count reached k, in iteration k - 1).
-// 2 (debug hook 1D_ILPOLL=1, A / B only): the same, but the count is posted as soon as the cross reads land and the
-//    credit as soon as the in0 data has landed and the slot is free, whichever comes first (one polling loop), so
-//    RISCV_0's push of block k (and its issue of k + 1) no longer waits for the in0 data of block k either.
+// DBK (DESIGN.md 2.33 round 17), AMM_IL_ORDER (the factory sets it; 1-3 need a second in0 slot):
+// 0 (the default): the order above (round 12).
+// 1 (debug hook 1D_ILCRED=1, A / B only; slower at il_q27 m128 2 / 16, 273809): per block the cross reads, the in0
+//    data and its push, then the next block's slot and credit, then the read barrier and this RISC's count. No
+//    deadlock: the slot of block k + 1 frees when compute pops block k + 1 - nslot0 <= k - 1, which needs in1 block
+//    k - 1 only (pushed once this RISC's count reached k, in iteration k - 1).
+// 2 (debug hook 1D_ILPOLL=1, A / B only): as 1, but the count is posted as soon as the cross reads land and the credit
+//    as soon as the in0 data has landed and the slot is free (one polling loop).
+// 3 (debug hook 1D_ILEVT=1, A / B only): one event loop with no blocking wait at all: the cross reads go out when
+//    RISCV_0 posts block k's address, the count when they land, the credit for k + 1 when block k's in0 data has
+//    landed and the slot is free. Orders 0-2 block on that address first, and RISCV_0 posts it only after its own NoC0
+//    barrier of block k - 1 (its push): their credit for k + 1 waits for this core's NoC0 reads of k - 1 (273809: the
+//    multicast stalls end 0.5 us after the slowest core's barrier two blocks earlier). Deadlock-free as 1; the address
+//    needs compute k - 2 only.
 #ifndef AMM_IL_ORDER
 #define AMM_IL_ORDER 0
 #endif
@@ -75,11 +79,7 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* il_done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(AMM_IL_SEM + 2));
 
     uint32_t blk_tile0 = tile0;
-    auto issue_cross = [&](uint32_t block) {
-        // this block's cross-door tiles, once RISCV_0 has reserved the block and posted its address
-        while (*il_go < block + 1) {
-            invalidate_l1_cache();
-        }
+    auto send_cross = [&]() {
         const uint32_t l1_base = *il_baddr;
         uint32_t row = blk_tile0;
         for (uint32_t h = 0; h < in1_block_h; ++h) {
@@ -90,6 +90,13 @@ void kernel_main() {
             }
             row += in1_stride_h;
         }
+    };
+    auto issue_cross = [&](uint32_t block) {
+        // this block's cross-door tiles, once RISCV_0 has reserved the block and posted its address
+        while (*il_go < block + 1) {
+            invalidate_l1_cache();
+        }
+        send_cross();
     };
     auto credit = [&]() {  // in0, as the receiver: the slot (reserved), then the credit to the sender
         receiver_sem.set(INVALID);
@@ -115,10 +122,37 @@ void kernel_main() {
     credit();
     for (uint32_t block = 0; block < num_blocks_inner_dim; ++block) {
         const bool next = block + 1 < num_blocks_inner_dim;
+#if AMM_IL_ORDER == 3
+        volatile tt_l1_ptr uint32_t* rsem3 =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(get_compile_time_arg_val(5)));
+        bool issued = xbank >= nbanks, x_done = issued, got = false, cred = !next;
+        while (!(x_done && got && cred)) {
+            invalidate_l1_cache();
+            if (!issued && *il_go >= block + 1) {
+                send_cross();
+                issued = true;
+            }
+            if (issued && !x_done && ncrisc_noc_reads_flushed(noc_index)) {
+                *il_done = block + 1;
+                x_done = true;
+            }
+            if (!got && *rsem3 == VALID) {
+                dfb_in0.push_back(in0_block_num_tiles);
+                got = true;
+            }
+            if (got && !cred && dfb_in0.pages_reservable_at_back(in0_block_num_tiles)) {
+                dfb_in0.reserve_back(in0_block_num_tiles);
+                credit();
+                cred = true;
+            }
+        }
+#else
         if (xbank < nbanks) {
             issue_cross(block);
         }
-#if AMM_IL_ORDER == 1
+#endif
+#if AMM_IL_ORDER == 3
+#elif AMM_IL_ORDER == 1
         receiver_sem.wait(VALID);
         dfb_in0.push_back(in0_block_num_tiles);
         if (next) {

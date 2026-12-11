@@ -1117,13 +1117,19 @@ bool il0_enabled() { return debug::get_or("1D_IL0", "") != "0"; }
 // (mode1d_program.cpp, the same hook; 1D_ILNOC1=0: off in the price and the program alike)
 bool il_noc1_enabled() { return debug::get_or("1D_ILNOC1", "1") != "0"; }
 // DBK (DESIGN.md 2.33 round 17): in0r_il.cpp's block order (mode1d_program's il_order: the same choice). 0: round 12's
-// (the next credit after the cross reads' barrier), 1: the next credit before it (default; needs a second in0 slot),
-// 2: one polling loop (debug hook 1D_ILPOLL=1)
+// (the default); A / B arms with a second in0 slot: 1 the next credit before the cross reads' barrier (1D_ILCRED=1),
+// 2 one polling loop (1D_ILPOLL=1), 3 one event loop with no blocking wait (1D_ILEVT=1)
 int il_order(int64_t nslot0) {
-    if (nslot0 < 2 || debug::get_or("1D_ILCRED", "1") == "0") {
+    if (nslot0 < 2) {
         return 0;
     }
-    return debug::get_or("1D_ILPOLL", "") == "1" ? 2 : 1;
+    if (debug::get_or("1D_ILEVT", "") == "1") {
+        return 3;
+    }
+    if (debug::get_or("1D_ILPOLL", "") == "1") {
+        return 2;
+    }
+    return debug::get_or("1D_ILCRED", "") == "1" ? 1 : 0;
 }
 // DBK: with orders 0 / 1 RISCV_0 pushes in1 block k (and then issues block k + 1) only after the NoC1 RISC's count,
 // which follows block k's in0 data: in1 block k + 1 is delivered >= in0 block k's delivery + one reader block (issue +
@@ -1971,7 +1977,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         const double nbmax = *std::max_element(ld.bank.begin(), ld.bank.end());
         const double Rb = std::max({ld.link * FLc, nbmax * door_cyc, nbmax * (door_lat + FLc) / double(noc::DOOR_RD)});
         const double chain = double(nb) * (IL_ISS0 + IL_ISS * double(ibw * ld.ncmax) + IL_RT);
-        if (ld.xr && il_order(nslot0) != 2 && il_a_enabled()) {
+        if (ld.xr && il_order(nslot0) < 2 && il_a_enabled()) {
             il_T1 = (IL_ISS0 + IL_ISS * double(ibw * ld.ncmax) + IL_RT) / fk;
         }
         const double read_end = std::max(IL_ISS0 + IL_ISS + IL_RT + Rb, chain);
