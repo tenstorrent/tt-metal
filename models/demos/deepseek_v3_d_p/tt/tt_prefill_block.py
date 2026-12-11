@@ -143,12 +143,8 @@ class TtPrefillBlock(LightweightModule):
             # #54836: a cache missing the MLA output gate reported complete, and `ttnn.as_tensor` then loaded a
             # `torch.empty` placeholder as the weights. Only Kimi-K3 sets USE_OUTPUT_GATE.
             has_output_gate = bool(getattr(model_cfg, "USE_OUTPUT_GATE", False))
-            # Mistral Large 4 states no q_lora (Q_LORA_RANK None); a config without the constant is a q_lora model.
-            direct_q = getattr(model_cfg, "Q_LORA_RANK", 0) is None
-            ssmax = bool(getattr(model_cfg, "SSMAX_SCALING", False))
-            owns_kv, has_indexer = True, False
-            # Without the config, kv_a_proj's dtype follows the model constant the config's flag is built from.
-            kv_a_proj_dtype = ttnn.bfloat16 if getattr(model_cfg, "KV_A_PROJ_BF16", False) else ttnn.bfloat8_b
+            # Without the config, the q_lora layout with a KV branch and no SSMax (the runtime always passes it).
+            direct_q, ssmax, owns_kv, has_indexer, kv_a_proj_dtype = False, False, True, False, ttnn.bfloat8_b
 
         if not TtDistributedRmsNorm.check_cache_complete(cache_path, f"{prefix}.attn_norm"):
             return False

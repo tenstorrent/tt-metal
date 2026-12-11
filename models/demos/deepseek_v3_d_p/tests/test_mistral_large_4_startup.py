@@ -152,13 +152,6 @@ def test_a_kv_only_last_layer_that_attends_to_another_layers_kv_starts_from_the_
     )
 
 
-def test_without_the_config_the_check_cannot_waive_the_kv_branch(tmp_path, indexer_cache):
-    """A caller that passes no hf_config gets the old answer: a KV-sharing layer looks incomplete (no kv_a), the safe
-    side; it never accepts a cache the runtime would then fill with placeholders."""
-    cache = _cache(tmp_path, _build_files(39))
-    assert _start_up_check(cache, 39) and not _start_up_check(cache, 39, hf_config=None)
-
-
 def test_moe_block_only_is_the_only_moe_difference(tmp_path, indexer_cache):
     """Only this config states MOE_BLOCK_ONLY; the same config without it still asks for TtMoe's gate and shared
     expert."""

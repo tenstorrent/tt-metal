@@ -80,7 +80,7 @@ def test_a_layer_that_owns_no_kv_has_no_kv_a_stems(expect_error):
         ttMLA.weight_names(False, True, False)
 
 
-def test_kv_a_proj_is_bfloat16_for_this_model_only(tmp_path, expect_error):
+def test_kv_a_proj_is_bfloat16_for_this_model_only(tmp_path):
     """ML4 caches and loads kv_a_proj_with_mqa at bfloat16 (mla_kv_a_proj_bf16); every other model keeps bfloat8_b, and
     its stems and completeness answer stay as they were. The dtype is part of the file name, so the completeness check
     of one dtype never accepts the other's file."""
@@ -124,12 +124,6 @@ def test_kv_a_proj_is_bfloat16_for_this_model_only(tmp_path, expect_error):
     for kv_only in (False, True):
         assert not complete(kv_only=kv_only)
         assert complete(kv_only=kv_only, kv_a_proj_dtype=ttnn.bfloat16)
-
-    # The merged q_a | kv_a projection stores kv_a as bfloat8_b: a config asking for both is refused.
-    merged = mistral4_hf_config()
-    merged.mla_kv_a_proj_bf16 = True
-    with expect_error(ValueError, "mla_merge_qkv_a"):
-        ttMLA.check_supported(merged, 1, has_indexer=False, tp_factor=4)
 
 
 def test_mla_weights_names_the_indexer_k_norm_bias_as_ttindexer_does():

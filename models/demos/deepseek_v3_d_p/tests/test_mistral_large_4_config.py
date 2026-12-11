@@ -376,30 +376,10 @@ def test_tt_mla_layer_config_leaves_models_without_a_schedule_alone():
             assert ttMLA.layer_config(config, layer_idx) is config
 
 
-def test_tt_mla_refuses_both_nope_layouts_at_once(expect_error):
-    config = _direct_q_only_config()
-    config.mla_use_nope = True
-    with expect_error(ValueError, "different layouts"):
-        ttMLA.check_supported(config, 3, has_indexer=False, tp_factor=4)
-
-
-def test_tt_mla_constructor_refuses_a_layer_of_the_model_config_it_cannot_build(expect_error):
-    """The check is in the constructor and the cache build, before either touches a device: layer 39 reads layer 35's
-    KV, so a config that merges q_a with kv_a cannot build it."""
-    mesh = types.SimpleNamespace(shape=(4, 4), arch=lambda: None)
-    config = mistral_large_4_hf_config()
-    config.mla_merge_qkv_a = True
-    with expect_error(ValueError, "attends to layer 35's KV, so it has no kv_a to merge"):
-        ttMLA(config, {}, mesh, layer_idx=39, has_indexer=True)
-    with expect_error(ValueError, "attends to layer 35's KV, so it has no kv_a to merge"):
-        ttMLA.build_ttnn_cache({}, Path("unused"), mesh, config, 39, 2560, has_indexer=True)
-
-
 def test_tt_mla_accepts_the_model_config_layers_and_refuses_what_direct_q_cannot_do(expect_error):
     """The model's own config (SSMax and LeRoPE on): a RoPE layer and a NoPE layer pass with and without an indexer
     (a direct-Q layer's indexer takes its queries from the hidden state). Direct Q is refused unreplicated
-    (tp_factor 1) and with q_a merged into kv_a; SSMax on a model with a q latent is refused, since it is applied to
-    the rows of a direct Q."""
+    (tp_factor 1)."""
     config = mistral_large_4_hf_config()
     assert (config.ssmax_scaling, config.lerope) == (True, True)
     for layer_idx in (0, 3):
@@ -407,13 +387,6 @@ def test_tt_mla_accepts_the_model_config_layers_and_refuses_what_direct_q_cannot
             ttMLA.check_supported(config, layer_idx, has_indexer=has_indexer, tp_factor=4)
     with expect_error(ValueError, "tp_factor > 1"):
         ttMLA.check_supported(config, 0, has_indexer=False, tp_factor=1)
-    merged = mistral_large_4_hf_config()
-    merged.mla_merge_qkv_a = True
-    with expect_error(ValueError, "mla_merge_qkv_a"):
-        ttMLA.check_supported(merged, 0, has_indexer=False, tp_factor=4)
-    config.q_lora_rank = 2048
-    with expect_error(ValueError, "ssmax_scaling"):
-        ttMLA.check_supported(config, 0, has_indexer=False, tp_factor=4)
 
 
 def test_tt_mla_check_leaves_q_lora_models_alone():

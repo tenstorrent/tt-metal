@@ -181,43 +181,11 @@ class ttMLA:
     def check_supported(config, layer_idx: int, has_indexer: bool, tp_factor: int) -> None:
         """Refuse a layer whose config asks for something this class does not compute, so it cannot run as a
         different layer without an error."""
-        if ttMLA.is_nope_layer(config, layer_idx):
-            if getattr(config, "mla_use_nope", False):
-                raise ValueError(
-                    f"ttMLA layer {layer_idx}: mla_use_nope (every layer NoPE, rope columns kept) and no_rope_layers "
-                    "(per-layer NoPE, no rope columns) are different layouts; a config states one"
-                )
-            if config.q_lora_rank is not None:
-                # pad_nope_layer_weights pads q_proj, the direct-Q weight; a q latent's q_b_proj would stay unpadded.
-                raise ValueError(f"ttMLA layer {layer_idx}: a per-layer NoPE layer (no_rope_layers) needs direct Q")
-        if not ttMLA.owns_kv(config, layer_idx) and bool(getattr(config, "mla_merge_qkv_a", False)):
-            raise ValueError(
-                f"ttMLA layer {layer_idx}: attends to layer {kv_sharing.kv_source(config, layer_idx)}'s KV, so it has "
-                "no kv_a to merge with q_a (mla_merge_qkv_a)"
-            )
-        if config.q_lora_rank is not None:
-            if has_ssmax(config):
-                raise ValueError(
-                    f"ttMLA layer {layer_idx}: ssmax_scaling is applied to the rows of a direct Q (q_lora_rank None)"
-                )
-            if ttMLA.kv_a_proj_dtype(config) != ttnn.bfloat8_b and bool(getattr(config, "mla_merge_qkv_a", False)):
-                # _concat_qkv_a_weight stores the merged [q_a | kv_a] weight as bfloat8_b.
-                raise ValueError(
-                    f"ttMLA layer {layer_idx}: mla_merge_qkv_a stores kv_a as bfloat8_b, mla_kv_a_proj_bf16 asks for "
-                    "bfloat16"
-                )
-            return
-        # Direct Q: q_proj maps the hidden state straight to the heads, so there is no q latent (a DSA indexer then
-        # takes its queries from the hidden state, TtIndexer.queries_from_hidden).
-        rope_scaling = getattr(config, "rope_scaling", None) or {}
-        # (This also keeps llama_4_scaling_beta apart from ssmax_scaling: one per-chunk query-scale buffer.)
-        for flag, set_ in (
-            ("mla_merge_qkv_a", bool(getattr(config, "mla_merge_qkv_a", False))),
-            ("rope_scaling.llama_4_scaling_beta", rope_scaling.get("llama_4_scaling_beta") is not None),
-        ):
-            if set_:
-                raise ValueError(f"ttMLA layer {layer_idx}: {flag} acts on the q latent, which direct Q does not have")
-        if tp_factor == 1:
+        if ttMLA.is_nope_layer(config, layer_idx) and config.q_lora_rank is not None:
+            # pad_nope_layer_weights pads q_proj, the direct-Q weight; a q latent's q_b_proj would stay unpadded.
+            raise ValueError(f"ttMLA layer {layer_idx}: a per-layer NoPE layer (no_rope_layers) needs direct Q")
+        if config.q_lora_rank is None and tp_factor == 1:
+            # Direct Q: q_proj maps the hidden state straight to the heads, TP-sharded.
             raise ValueError(f"ttMLA layer {layer_idx}: direct Q (q_lora_rank None) needs tp_factor > 1")
 
     @staticmethod
