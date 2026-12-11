@@ -473,9 +473,10 @@ MOE_BLOCK_US = {
 # from 165K): the GLM-5.3 calibration periods (fit_glm53) were measured gathering, and ML4 gathers.
 GLM53_MLA_4X4_MS = {"full": (2.16, 5.99), "shared": (1.47, 1.49)}
 # ML4's own sparse MLA attention half, the same measure on its stage (SP on axis 0, scaled-FP8 KV, the model's fabric
-# payload and L1_SMALL, synthetic weights): the full-indexer RoPE layer 16, test_sparse_mla_perf._TARGETS_MS
-# "Galaxy 4x4" "mistral_large_4" -> (warm, long). ML4 has no shared-layer row: its shared layers keep GLM-5.3's.
-ML4_MLA_4X4_MS = {"full": (2.03, 8.07)}
+# payload and L1_SMALL, synthetic weights, top-k overlapped with the KV gather as GLM-5.3's): the full-indexer RoPE
+# layer 16, test_sparse_mla_perf._TARGETS_MS "Galaxy 4x4" "mistral_large_4" -> (warm, long). ML4 has no shared-layer
+# row: its shared layers keep GLM-5.3's.
+ML4_MLA_4X4_MS = {"full": (1.91, 6.14)}
 ML4_MLA_ANCHOR_LAYER = 16
 MLA_WARM_PREFIX, MLA_LONG_PREFIX = 51_200, 512_000  # tests/sparse_mla/perf_cases.py WARM_/LONG_CACHE_TOKENS
 

@@ -85,8 +85,8 @@ def test_glm53_full_attention_anchor_extrapolates_to_prefix_zero():
 
 
 def test_ml4_full_attention_anchor_extrapolates_to_prefix_zero():
-    # ML4's own full-indexer RoPE row: 2.03 - (8.07 - 2.03) / (512,000 - 51,200) x 51,200 = 1.358889
-    assert pm.ml4_attention_anchor_ms() == pytest.approx(1.358889, abs=1e-6)
+    # ML4's own full-indexer RoPE row: 1.91 - (6.14 - 1.91) / (512,000 - 51,200) x 51,200 = 1.91 - 4.23 / 9 = 1.44
+    assert pm.ml4_attention_anchor_ms() == pytest.approx(1.44, abs=1e-6)
     # The anchor layer itself takes no delta; a full layer's NoPE / consumer variants take only theirs.
     anchor = pm.layers_of(pm.ML4, pm.ML4_MLA_ANCHOR_LAYER, 1, last_stage=False)[0]
     assert (anchor.full_indexer, anchor.nope, anchor.owns_kv) == (True, False, True)
