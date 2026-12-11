@@ -140,6 +140,287 @@ weights over the fabric (~22 GB/s a link direction) are QB's floor. At 2x tokens
 - Knock out one traffic class at a time (timing only) to find a bottleneck; then confirm with the PCC check before
   trusting any speedup.
 
+## 2026-12-10 - matmul_block_k with the row MOP (uncommitted)
+
+`fk_compute.cpp`'s matmuls are now `matmul_block_k<true>` (Blackhole row MOP, #65115): gate/up one call per 24-step K
+block, downs one call per 3-column block over the 20 h tiles (`FK_ROWMOP`, default 1; `WS_FK_ROWMOP=0` the per-K
+`matmul_block` loop). Bit-identical by construction.
+
+- Microbench (ws_expert `test_mm_bench_k`, one core, resident, fp32 DEST, LoFi, bfp8 x / bfp4 w; cycles a tile
+  product, peak 16):
+
+  | shape | per-K matmul_block | matmul_block_k | + row MOP |
+  |---|---|---|---|
+  | owner gate/up 1 x 2, K 120 in 5 x 24, + SwiGLU | 18.14 | 18.14 | 17.36 (92.2%) |
+  | same, one call of 120 | 18.14 | 18.14 | 17.50 |
+  | owner down 1 x 3, K 20 | 17.53 | 17.55 | 16.66 (96.0%) |
+  | row-4 down 1 x 3 x 5 blocks, K 20 | 17.55 | 17.54 | 16.31 (98.1%) |
+
+  matmul_block_k alone changes nothing; the row MOP is the gain (4-7%).
+- In the op: one chip 21.55-21.57 -> 21.59-21.60 (DRAM-bound, no change); QB 24.08-24.09 -> 23.99-24.04 (~0.1 ms,
+  noise level). The stream is not limited by matmul rate. Kept on: free, and it gives the cores slack. The K split's
+  stream_compute.cpp still uses the per-K loop.
+
+## 2026-12-10 - the QB at 400G
+
+The QB's links had been pinned to 200G since 2026-12-07 (`bh-mod eth_speed_override=200`); every QB number above is
+200G. Set to 400 on all 4 chips (`tt-smi -r`, every ring link trained 400). The Galaxy runs 200G links but carries
+~0.65x the QB's weight traffic per link direction, so 400G is the closer QB proxy. Same session, M 586:
+
+| | weight-only floor (WS_T 640) | full K | K split |
+|---|---|---|---|
+| 200G | 22.6 ms | 23.8-24.1 | 26.7-27.0 |
+| 400G | 16.9 | **22.3-22.4** | 25.9-26.1 |
+
+- Full K is 14% faster than the K split at 400G (PCC 0.99988); without the row-4 tilizers (`fk_t4` off) 28.4.
+- No longer link-bound (5.5 ms above the floor). Chip 0's groups 20.0 / 20.9 / 21.8 / 21.0 ms. Owners: compute
+  11.9 ms, waits x 3.9, h 2.9, gate/up weights 1.4 (3.2 at 200G). Row 4: compute 14.3 (downs 11.7 + tilize 2.6),
+  h wait 6.5. NCRISCs ~47% busy (owners: result-row writes 6.6 ms; hub: x multicast 9.1).
+- Layer: head 3.57, stream 22.3, fold 9.63 ms.
+
+### Balancing at 400G
+
+- Per chip and rectangle (WS_STAMPS_DUMP now also saves every chip's stamps, `.all`): every lane does the same compute
+  (owner gate/up 9.6-9.7 ms), but the lanes' groups end 20.0-22.4 ms apart. With lane placement, lane 1 is slowest on
+  every chip (21.9-22.4) and the top-left rectangle (lane 0) fastest (~20.0-20.3). With placement off (identity):
+  22.5 ms overall and lane 3 is slowest (21.96) instead. place_lanes still models the muxes on NOC1; under it lane 1's mux
+  sits on the far side of its ethernet core (NOC0 east 12-14 hops across the chip), but the identity layout, which
+  shortens that, is no faster. The lane spread is path-dependent, and not explained by east-hop counts alone.
+- `fk_t4_reads` (row 4's gather reads in flight) at 400G: 3 26.5, 4 23.8, 5 22.4, **6 22.1-22.3**, 8 22.2-22.5, 12
+  22.5, 16 22.6. ring_stream default now 6; `fk_t4_reads` takes an int or one per rectangle.
+- Knockouts at 400G (WS_FK_KO, scratch, timing only): x gather from local L1 22.15 -> 21.70, x multicast payload
+  21.51, h multicast payload 21.80, both multicasts 20.97. No one stage dominates; even the fastest group's owners wait
+  ~6 ms on x, so the in-group x pipeline is the limit everywhere, and the lanes add 1-2 ms of path-dependent spread on
+  top.
+
+### The hubs' multicasts at 400G
+
+- The BH-85 gate's ack wait (each chain waits for the previous chain's acknowledgements) costs nothing: linked chains
+  without the wait (a measurement only, not safe to ship) 22.17 / 22.22 vs 22.12 / 22.22 ms.
+- Result-row writes (NOC1, the x multicast's NoC) knocked out: 22.15 -> 21.97; with the x multicast payload also out
+  21.29. Contention from the row writes is small.
+- The x row's data posted, only the closing flag acknowledged (one linked chain, so the flag's acks prove the chain
+  landed; ~95% fewer ack packets back into the hub): 22.13 / 22.31 vs 22.39 / 22.23, PCC 0.99988. No gain; reverted.
+- So the multicasts cost their data path: the x hub pushes a 130 KB row in ~3 us (~43 GB/s), about the owners' ~3.3 us
+  of compute a row; the x row rate is near saturated. Left: split the x row between two multicasters (A1 on NOC0 for
+  some K blocks, funnelled there on NOC1 by row 4; E5 on NOC1 for the rest), bounded by the x payload knockout's
+  0.64 ms.
+
+### The shared expert alone, and the launch skew in every QB span
+
+- ws_expert `test_ws_shared_chip` (T 31250, bfp4 LoFi, 92 cores = 2 clusters x 46 + a hub each; Stage 12's 4.97 ms /
+  84% was a Galaxy chip, fast dispatch). On QB chip 2 the column layout needs the 12 x 10 grid (fast dispatch leaves
+  11 x 10: only one 5-column block is NoC contiguous), so slow dispatch:
+
+  | layout | reported span | launch skew (start spread) | from the last core's start | % of the 92 cores |
+  |---|---|---|---|---|
+  | columns, slow dispatch | 5.54 ms | 0.69 ms | **4.84 ms** | **86%** |
+  | row bands (the fold's), slow dispatch | 6.89 | 0.69 | 6.19 | 67% |
+  | row bands, fast dispatch | 6.34-6.37 | 0.14 | 6.20-6.23 | 67% |
+
+  The column layout reproduces Stage 12 (4.97 ms, 84%). The difference was measurement: the start barrier added with
+  the fold (Stage 16) holds every core until the last one launched, so the span (earliest start to latest end) carries
+  the slow-dispatch launch skew. The row bands cost the fold's shared expert ~1.35 ms against the columns: each band
+  spans two NoC sub-rectangles, so the hub multicasts every block twice.
+- Correction: the DRAM column is no multicast limit. A NoC multicast over a rectangle that contains the DRAM / L2CPU
+  columns reaches only its Tensix cores (dispatch and the 2D matmul multicast over such bounding boxes), so the
+  "NoC contiguous" rule (`noc_rects`) was ours. `WSS_GAPMC=1` (one bounding-box multicast a cluster), fast dispatch
+  11 x 10, QB chip 2:
+
+  | layout | device ms | % of the 92 cores | pcc |
+  |---|---|---|---|
+  | columns (cluster 1 straddles the DRAM column) | 4.97 | 84% | 0.999883 |
+  | row bands (the fold's) | 4.99 | 84% (was 6.34, 66%) | 0.999883 |
+
+  The row bands' 1.35 ms was the two multicasts a block, nothing else.
+- bfp8 vs bf16 h (shared expert, T 31250, bfp4 LoFi weights, random data, 2048 sampled tokens, WSS_GAPMC=1). The
+  test's and the layer's references quantize h like the device, so their pcc cannot see it; rel = |got - r| / |r|:
+
+  | h | rows ms | columns ms | rel vs full-precision h | rel vs nothing quantized | pcc vs nothing quantized |
+  |---|---|---|---|---|---|
+  | bfp8 | 4.99 | 4.97 | 1.67e-2 | 0.2052 | 0.979368 |
+  | bf16 | 5.48 | 6.43 | 1.12e-2 | 0.2042 | 0.979416 |
+
+  bfp8 h adds ~1.2e-2 rel (host: 1.05e-2), in quadrature with the bfp4 weights' 0.204: lost in it. bf16 h doubles the
+  hub's h multicast bytes: +10% (rows), +29% (columns).
+- The h hub (`WSS_HHUB=1`, wsh_hub.cpp role 3): the h rows leave from their own multicaster, a weightless core of the
+  rectangle (its smallest NoC corner) on its BRISC / NOC0; the x hub keeps the x blocks on NOC1 (one multicaster a NoC
+  a rectangle). Same tests (QB chip 2, fast dispatch, WSS_GAPMC=1):
+
+  | weights | clusters | h | one hub | h hub | rel vs nothing quantized |
+  |---|---|---|---|---|---|
+  | bfp4 LoFi | 2 x 46 rows | bfp8 | 4.99 ms | 4.99 | 0.205 |
+  | bfp4 LoFi | 2 x 46 rows | bf16 | 5.48 | **5.00** | 0.204 |
+  | bfp4 LoFi | 2 x 46 columns | bf16 | 6.43 | **4.98** | 0.204 |
+  | bfp8 HiFi2 | 2 x 46 rows | bfp8 | 9.68 (86% of HiFi2) | - | 2.15e-2 |
+  | bf16 HiFi2 | 1 x 92 columns | bfp8 | 12.73 | **10.93** (76%) | 1.68e-2 |
+  | bfp4 LoFi | 1 x 92 columns | bfp8 | 11.83 | 9.39 | (x hub bound) |
+
+  bf16 weights fit only unreplicated (one cluster of 92, 868 KB of weights a core; two clusters hold a copy each) and
+  need HiFi2 (srcA). With bf16 h they do not fit (CBs end at 985 KB, the first L1 buffer at 756 KB). The 1 x 92 is
+  ~15% imbalanced (120 down columns over 92 cores: 28 take two; everyone waits on the slowest for the h row: h_wait
+  1.8 ms a core). bf16 weights buy 2.15e-2 -> 1.68e-2 over bfp8: what is left is bfp8 x and bfp8 h.
+- The same skew is in every QB layer phase span (stream_span_us, fold_span_us: earliest start to latest end; the QB
+  runs slow dispatch): the stream's cores start 0.75 ms apart on every chip, reported 22.1-22.3 ms vs 21.3-21.6 from the
+  last start (full K, 400G). Same-harness A/Bs (full K vs the K split) are unaffected; absolute QB numbers are ~0.7 ms
+  high against fast dispatch (Galaxy: ~0.14 ms).
+
+### A feeder core for the stream (`StreamConfig.fk_feed`, kernels/fk_feed.cpp) - not a win on the QB
+
+The shared expert's h hub carried over: per group a free core of the mux column (the group's top row: (0, 0), (0, 5),
+(6, 0), (6, 5); free on QB and Galaxy) gathers / tilizes x blocks 3-4 of every row itself and multicasts them to the
+owners plus the h rows to the group, both on NOC0 through one BH-85 gate; the x hub (E5) keeps blocks 0-2 on NOC1,
+row 4 tilizes only blocks 0-2, A1 no longer multicasts. Its CB 7 / 8 alias the weight ring's address (allocated on
+every core, used only on the group's). Correct (one chip pcc 0.99988; QB runs PASS).
+
+| | stream ms |
+|---|---|
+| one chip (64 experts), row 4 tilizes (fk_t4) | 17.93-17.96 |
+| one chip, feeder, 6 reads in flight | 19.99-20.00 (the feeder's gather starved: 96 KB a row) |
+| one chip, feeder, 12 / 20 / 28 reads | **17.40** |
+| QB 400G, base | 22.13-22.15 |
+| QB 400G, feeder (12 / 8 / 6 reads) | 23.33-23.48 / 23.33 / 23.21 |
+| QB 400G, feeder with only block 4 (fk_feed_xa 4) | 22.75 |
+| QB 400G, feeder, its x payload cut to 64 B (WS_FEED_KO, timing only) | **21.41** |
+
+The feeders keep up (QB: most of their time waits for owner credits). What hurts is the 52 KB a row of x moved onto
+NOC0 inside the group: the muxes reach their routers on NOC0 (east along the mux row, then down the ethernet column,
+through the groups - ws-mux-v2 note), and an x tree over the owners' rows crosses both. Per group the fastest group
+(1, 0) got faster (20.1 -> 17.8 ms) and the others slower. Without that payload the rest of the change is worth
+~0.7 ms (21.41 vs 22.13), about the x hub payload's knockout bound. Off by default.
+
+### The fold: one multicast rectangle, bounded routed-row reads (9.62 -> 8.76 ms, QB 400G)
+
+Profile (WS_FOLDPROF, chip 0, max / mean): shared cores end 9.3 / 8.7 ms with 4.4 / 2.9 ms of h waits, the hubs 3.55 ms
+in x multicasts; end cores' compute waits on its reader 7.6 / 7.0 ms - DRAM reads 3.55 / 2.4, the shared rows' flags
+2.7 / 2.3. Without the routed-row reads (WS_FABL=1, timing only) the fold is 5.82 ms (the shared expert ends at 5.55):
+the 2.88 GB of routed rows are the fold's cost, ~3.4 GB of DRAM traffic in all (with x and y).
+
+| fold (QB, 400G, stream 22.1-22.2) | ms |
+|---|---|
+| before | 9.62 |
+| one multicast a band (fold.GAPMC; x multicasts 3.55 -> 1.8 ms) | 9.36 |
+| + tokens in flight 2 / 1 / 3 (nbuf; 6 does not fit L1) | 9.01 / 9.13 / 9.16 |
+| + routed-row pages in flight (FOLD_PW, nbuf 4): 2 / 4 / **6** / 8 / 12 / 16 / 24 | 9.36 / 8.80 / **8.76** / 8.82 / 9.19 / 9.44 / 9.48 |
+| (probe: each end core's pages from one bank - nearest / round robin / farthest) | 9.37 / 9.19 / 10.60 |
+
+Defaults now one rectangle and 6 pages (y / rows pcc 0.99988, PASS). The end cores now wait on reads 6.9 of 8.5 ms and
+the shared expert ends with them (8.4): ~3.4 GB in ~8.1 ms past the launch skew, ~415 GB/s - the interleaved NOC0
+ceiling of the DRAM notes. Bank affinity is no help here: the end cores' reads got faster (read waits 3.05 vs 6.9 ms)
+but the shared rows came later (the hubs' interleaved x reads behind the concentrated banks).
+
+### Uneven routing (`WS_ROUTE`, layer.route_bias, scratch) - expert skew is cheap, lane skew is not
+
+Router logit biases built into W_r and x (layer.skewed_router): `lognorm:s` (per expert N(0, s), every chip),
+`chip:s` (chips disagree), `hot:n:m`, `zipf:a:p`, `lane:g:m` (every expert e % G == g), `sorted:s` (heavy experts
+first in every lane), summed with `+`. run_layer logs each chip's load and its lanes' rows. Top 12 of 640 sits far in
+the logit tail, so small biases move the load a lot. Checked at hot:8:1.2 (top expert 10x the mean): PASS, pcc
+0.99988. Full K, timing only, stream ms (max over chips 0 / 3):
+
+| routing | max / mean expert | lanes (lane 0 first) | 400G | 200G |
+|---|---|---|---|---|
+| uniform (the tests') | 1.25 | 1.00 | 22.17-22.22 | 24.01-24.16 |
+| lognorm 0.05 / 0.1 / 0.15 / 0.2 | 1.6 / 2.1 / 2.7 / 3.6 | within +-5% | +0.1 / +1.7 / +3.1 / +4.9% | +0.2 / +1.8 / +3.4 / +5.8% |
+| lognorm 0.1 + chip 0.1 | 2.7 | within +-4% | +4.1% | +4.4% |
+| sorted 0.15 | 2.9 | 1.00 | +5.7% | +5.1% |
+| hot 8 experts +0.8 / +1.2 | 5.6 / 10.2 | 0.89-1.11 at +1.2 | +3.6 / +6.4% | +4.6 / **+11.2%** |
+| zipf 1.0 / 1.5 | 8.0 / 15.5 | within +-9% | +2.8 / +6.4% | +2.7 / +6.1% |
+| lane 0 +0.1 / +0.3 | 1.4 / 1.8 | 1.19 / 1.62 | +5.2 / **+30.1%** | +0.9 / **+17.4%** |
+| lognorm 0.1 + lane 0 +0.1 | 2.0 | 1.19 | +5.0% | +5.4% |
+
+- A chip's work is fixed (every chip computes every expert on its own tokens); a heavy expert only stalls its lane's
+  pipeline. Lanes are the stream's unit: it ends with the slowest, and lane = e % G is a static choice, so popular
+  experts landing on one lane is what costs. Random popularity keeps lanes within +-5% (sums over 160 experts).
+  Placing experts on lanes by measured popularity (an EPLB for the stream: the schedule is built on the host) would.
+- At 200G (link-bound) a hot lane is partly hidden behind the links (1.19x: +0.9%), but stalls from very heavy experts
+  cost more (+11%): a stalled core idles the bottleneck link.
+
+### The head: the owners' weights stalled the x feed (3.57 -> 2.70 ms, QB)
+
+Knockouts (WS_HEAD_KO, scratch, timing only; WS_HEADPROF): the top-K network (`topk_local_sort` / `topk_merge` /
+`topk_rebuild`, fused keys) is off the critical path (no network: 3.62); the router matmul runs at its fidelity's peak
+(HiFi4 ~60 cycles a tile product, 64 peak); tilize and matmul each "cost" ~0.7 ms but not together (2.81) - a feed
+stall, not work. The stall: each core's NCRISC, which pushes the x ring into the compute's CB and sends the hub the
+x-progress credits, also made the owner's gate weights w = e_k / sum e_k in soft float (__addsf3 / __mulsf3 / __divsf3,
+~2 us a token, ~0.55 ms a core) 4 tokens a pass; every pass held up its group's lockstep feed. Without that work 2.47.
+
+| head (QB, WS_FK, 200G links; the head does not use them) | ms |
+|---|---|
+| before | 3.57 |
+| 1 token a pass, soft float | 2.97 |
+| integer weights (normalize_weights: block exponent, divu + one Newton step, mulhu a pick; ~1 ulp), 4 / 2 / 1 / 8 a pass | 2.77 / 2.70 / **2.69** / 2.83 |
+
+Then moved to the SFPU (head_compute normalize_picks, after the owner's exp: per face and column half the K / 4 row
+blocks summed, SFPTRANSP folds the 4 row positions, SFPARECIP + softmax_k's cubic refinement, a second SFPTRANSP
+broadcasts 1 / sum; ~2 us a core): the NCRISC now only copies the weights into the w rows (its weights-and-records time
+256 -> 120 us a core), tokens a pass no longer matter (4: 2.69, 1: 2.68). Default: SFPU weights, 4 tokens a pass;
+checked PASS (y / rows pcc 0.99988, head exact, w pcc vs torch 0.9999997 as before). Left: the start
+barrier holds every BRISC's first relay for the slow-dispatch launch skew (0.91 ms on the QB; the TRISC then waits for x
+rows, 0.53 ms mean), and from the last core's start the loop is its compute TRISC's own work (matmul 0.96, keys and
+network 0.22, tilize 0.18, merges 0.10 ms; 1.52 ms past the skew), then the exchange (0.27).
+
+### DRAM read VCs (`WS_RVC`, `WS_FOLD_RVC`, kernels/read_vc.hpp, scratch) - a one-chip win only
+
+In dedicated-NoC mode noc_async_read ignores its read_req_vc: every read went on VC 1 (the read command buffer's
+NOC_CTRL from init). read_vc.hpp sets it there, as the DRAM-sharded matmul does (VC bank_id & 3), for the stream's x
+gather and own weights (fk_writer) and the fold's routed rows. Reads are on NOC0, DRAM writes on NOC1 (BH-76 safe).
+Checked runs PASS.
+
+| stream (full K) | VC 1 (today) | bank & 3 | x gather only | weights only | column & 3 | round robin | west / east 0 / 2 |
+|---|---|---|---|---|---|---|---|
+| one chip (4 groups, DRAM-bound) | 21.55-21.60 | **21.00-21.07** | 21.14 | 22.18 | 21.95 | 21.38 | 21.40 |
+| QB 200G | 24.06-24.08 | 24.10-24.14 | | | | | |
+| QB 400G | 22.12-22.20 | 22.28-22.48 | 22.47 | | | | |
+
+Fold, one chip: 8.75 with VC 1, 8.81-9.06 with any spread. Off by default: the one-chip gain (-2.5%, from the x gather)
+does not carry to the QB, where row 4 gathers with 6 reads in flight and the muxes' NOC0 paths share the links.
+
+### DRAM endpoints: NOC1 moves with the descriptor alone (scratch; probe in the session scratchpad, ep/)
+
+The QB (fw 19.15) runs the legacy endpoint table (CMFW telemetry tag 72 = 0x2). Each bank's three subchannel cores:
+NOC0 endpoint (pinned: CMFW reads DRAM telemetry there, SYS-1419), NOC1 endpoint, and a free one. A one-core probe
+(read / write 64 pages through a chosen endpoint, compared on the host):
+- the free subchannel reads L1 garbage and swallows writes: Metal's DRISC firmware puts every NIU that is no view's
+  endpoint in stream mode (experimental/drisc_mode.h: L1 at addr mod 128 KB). Writes through it land in that DRISC's
+  L1 - reset the chip after such a probe.
+- That mask comes from the descriptor's dram_views. With NOC1 moved to the free subchannel in blackhole_140_arch.yaml
+  (worker_endpoint and eth_endpoint - Metal needs one subchannel a bank left free for its DRAM senders), the NIU stays
+  NOC2AXI: reads and writes through the new NOC1 endpoints are exact on every bank. That is the relocated table's
+  NOC1 for 7 of 8 banks (channel 0's relocated NOC1 is our NOC0 / MRISC port), off the Ethernet row.
+
+| full K, checked | stream, legacy | stream, NOC1 moved | without the result-row writes (WS_FK_KO 4) |
+|---|---|---|---|
+| one chip | 21.55-21.57 | 21.39-21.41 | |
+| QB 400G | 22.18-22.25 | **32.27-32.38** | legacy 22.03, moved 21.84 |
+
+Fold and head unchanged. On the QB the moved NOC1 endpoints cost the stream's NOC1 DRAM writes ~10 ms; without
+them the moved table is 0.9% ahead.
+
+Why (WS_PROF + per-core stamps, then one bank at a time): a few cores' result-row writes stall (packer waits for row
+space up to 17 ms on the row-4 down cores and one owner), and their late downs hold the group through the h exchange.
+The loss is banks 1 and 2 alone (moved alone: 28.86 / 28.24; bank 0, 3, 4-7 moved: 21.88-22.12). Their moved NOC1
+endpoints sit on physical rows 3 and 8 = logical rows 1 and 6, the data mux rows (one-way lanes use direction 0 only).
+NOC1 turns onto the endpoint's row and runs west to the DRAM column, so every row write to those banks crosses the
+mux core and the NOC1 links the group cores push their weight packets into the mux on. The same rule explains the old
+"only mux rows 1 / 6 or 1 / 7 are good": the legacy NOC1 endpoint rows are logical 2, 5, 8.
+
+| QB 400G stream | data muxes rows 1 / 6 (today) | rows 2 / 8 |
+|---|---|---|
+| legacy endpoints | 22.13-22.28 | 37.35 |
+| NOC1 moved | 32.18-32.38 | **21.20-21.26** (checked PASS, pcc 0.99988) |
+
+So data mux rows must stay off the NOC1 endpoint rows of the table the chip runs. The relocated firmware's NOC1 rows
+are these moved rows for banks 1-7 (bank 1 row 3, bank 2 row 8): on it, today's mux rows lose ~45% and rows 2 / 8 win
+~4%. The mux rows have to follow the endpoint table (as blaze's placements do). Descriptor restored; not kept.
+
+Now checked in software (stream.fit_mux_rows, called by layer.make_layer): dram_noc1_rows reads every chip's
+`get_optimal_dram_bank_to_logical_worker_assignment(NOC1, coord)` - Metal's worker for each bank's NOC1 endpoint, from
+the table that chip opened with (legacy: rows 0, 2, 5, 8; moved: 0, 1, 3, 4, 6, 7) - and a used mux on one of those
+rows is moved to the nearest free row of its rectangle's band (`StreamConfig.mux_rows_fit`: "move" in ring_stream,
+"warn" elsewhere, "off"). QB 400G, checked PASS: legacy unchanged (22.11); moved table -> mux rows 2 / 5 automatically,
+21.21-21.27 (2 / 8 by hand 21.17). The Galaxy (torus_stream, bidirectional lanes: both mux rows used) is on "warn":
+its direction-1 muxes of the bottom rectangles sit on row 8, a legacy NOC1 endpoint row - untested there.
+
 ## Open
 
 - `stream.place_lanes` still models the muxes on NOC1 (pre-V2); a NOC0-aware placement may lower the QB floor for

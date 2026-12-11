@@ -50,6 +50,9 @@ from models.demos.weight_streaming.common import (
     stamps_tensor,
 )
 
+# one NOC1 multicast over each band's bounding box (the DRAM / L2CPU columns inside it are skipped): 9.62 -> 9.36 ms
+# on QB (400G) against two multicasts a block, one each side of the DRAM column
+GAPMC = __import__("os").environ.get("WS_FOLD_GAPMC", "1") == "1"
 TPR = 4  # tile slots a row (3840 = 3.75 x 1024 elements)
 CB_ROWS, CB_W, CB_OUT = 20, 21, 22  # (the end pass's CBs, beside the shared expert's)
 
@@ -151,6 +154,9 @@ def shared_parts(mesh, cfg: SharedConfig, x_t, w13_t, w2_t, res_t, fold):
         rows = len(range(c, cfg.R, cfg.NCL))
         hx, hy = noc(mesh, *fs[0])
         rs = sorted(noc_rects(mesh, rect), key=lambda r: not (r[0] <= hx <= r[2] and r[1] <= hy <= r[3]))
+        if GAPMC:  # one multicast over the band's bounding box (the non-Tensix columns inside it are skipped)
+            ns = [noc(mesh, *cc) for cc in rect]
+            rs = [(min(n[0] for n in ns), min(n[1] for n in ns), hx, hy, len(rect))]
         assert (rs[0][2], rs[0][3]) == (hx, hy) and all(r[2] < hx for r in rs[1:]), "the hub starts its sub-rectangle"
         sub = [[r[2], r[3], r[0], r[1], r[4]] for r in rs]
         fxy = [noc(mesh, *f)[0] | noc(mesh, *f)[1] << 8 for f in fs]
@@ -294,10 +300,11 @@ def end_tokens(c, e, NE, NCL, R, T):
     return n
 
 
-def build_fold(mesh, cfg: SharedConfig, K, x_t, w13_t, w2_t, rows_t, w_t, y_t, fence_t, nbuf=4):
+def build_fold(mesh, cfg: SharedConfig, K, x_t, w13_t, w2_t, rows_t, w_t, y_t, fence_t, nbuf=4, pw=6):
     """The fold's mesh program; returns (mesh program, io tensors, stamps (shared, its hubs, end cores)). rows_t: the
     routed rows [T K + spare, H] row-major; w_t: the gate weights [TX, 16] fp32; y_t: [T, H] row-major; fence_t:
-    NUM_DRAM_BANKS 64-B pages (the y writes' fence); nbuf: tokens of routed-row reads in flight an end core."""
+    NUM_DRAM_BANKS 64-B pages (the y writes' fence); nbuf: tokens of routed-row reads in flight an end core, pw: their
+    pages in flight (QB 400G: unbounded - a token's 12 at once, up to 48 - 9.36 ms, 6 8.76, 4-8 8.76-8.83, 2 9.36)."""
     g = mesh.compute_with_storage_grid_size()
     ends = [[(x, c) for x in range(g.x)] for c in range(cfg.NCL)]  # (end row c: cluster c's end cores)
     fidelity = ttnn.MathFidelity.HiFi2
@@ -360,9 +367,11 @@ def build_fold(mesh, cfg: SharedConfig, K, x_t, w13_t, w2_t, rows_t, w_t, y_t, f
             + [eflags.buffer_address(), GC, fcred.buffer_address(), CB_ROWS, CB_W]
             + ta(rows_t)
             + ta(w_t),
-            defines=[("FOLD_ABL", __import__("os").environ["WS_FABL"])]
-            if __import__("os").environ.get("WS_FABL")
-            else [],
+            defines=(
+                [("FOLD_ABL", __import__("os").environ["WS_FABL"])] if __import__("os").environ.get("WS_FABL") else []
+            )
+            + [("FOLD_PW", __import__("os").environ.get("WS_FOLD_PW", str(pw)))]
+            + [("WS_RVC", __import__("os").environ.get("WS_FOLD_RVC", "0"))],  # (scratch: read_vc.hpp)
             runtime_args=rd_rt,
             config=dm(1, 0),
         ),

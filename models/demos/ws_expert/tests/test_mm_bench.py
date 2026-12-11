@@ -30,7 +30,22 @@ from models.demos.ws_expert.bench_util import (
 DT = {"bf16": ttnn.bfloat16, "bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b, "fp32": ttnn.float32}
 
 
-def run_bench(device, rt, ct, kt, nbr, nbc, act, x_dt="bf16", w_dt="bfp4", out_dt="bf16", full_sync=False, target=2e6):
+def run_bench(
+    device,
+    rt,
+    ct,
+    kt,
+    nbr,
+    nbc,
+    act,
+    x_dt="bf16",
+    w_dt="bfp4",
+    out_dt="bf16",
+    full_sync=False,
+    target=2e6,
+    mode=0,
+    kb=None,
+):
     core = tuple(int(v) for v in os.environ.get("WS_MMCORE", "0,0").split(","))
     grid = crs([core])
     ops_per_pass = nbr * nbc * rt * ct * kt
@@ -75,9 +90,9 @@ def run_bench(device, rt, ct, kt, nbr, nbc, act, x_dt="bf16", w_dt="bfp4", out_d
     cp = ttnn.KernelDescriptor(
         kernel_source=kpath("bench_mm_compute.cpp"),
         core_ranges=grid,
-        compile_time_args=[rt, ct, kt, nbr, nbc, passes, int(act)],
+        compile_time_args=[rt, ct, kt, nbr, nbc, passes, int(act), kb or kt],
         named_compile_time_args=activation_named_args(),
-        defines=[],
+        defines=[("MM_MODE", str(mode))],
         runtime_args=cp_rt,
         config=ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True, dst_full_sync_en=full_sync
@@ -179,5 +194,30 @@ def test_mm_bench_ksplit(device, case, out_dt):
     logger.info(
         f"MMKSPLIT {rt}x{ct} K{kt} N{ct * nbc} out {out_dt}: {r['cpt']:.2f} cyc/tile ({100 * r['util']:.1f}% LoFi) "
         f"pcc {r['pcc']:.5f}"
+    )
+    assert r["pcc"] > 0.99
+
+
+# matmul_block per K step (0) vs matmul_block_k (1) vs matmul_block_k with the row MOP (2), on the full-K stream's
+# shapes (rt, ct, kt, nbr, nbc, act, K steps a call): an owner's gate/up pair over K 120 in 5 calls of 24 (+ SwiGLU),
+# an owner's 3 down columns (K 20), a row-4 core's 15 (5 blocks of 3)
+MMK = [
+    (1, 2, 120, 4, 1, True, 24),
+    (1, 2, 120, 4, 1, True, 120),
+    (1, 3, 20, 4, 1, False, 20),
+    (1, 3, 20, 4, 5, False, 20),
+]
+
+
+@pytest.mark.parametrize("mode", [0, 1, 2])
+@pytest.mark.parametrize(
+    "case", MMK, ids=lambda c: f"{c[0]}x{c[1]}k{c[2]}n{c[1] * c[4]}kb{c[6]}{'act' if c[5] else ''}"
+)
+def test_mm_bench_k(device, case, mode):
+    rt, ct, kt, nbr, nbc, act, kb = case
+    r = run_bench(device, rt, ct, kt, nbr, nbc, act, x_dt="bfp8", mode=mode, kb=kb)
+    logger.info(
+        f"MMK mode {mode} {rt}x{ct} K{kt} N{ct * nbc} KB {kb} act {int(act)}: {r['cpt']:.2f} cyc/tile "
+        f"({100 * r['util']:.1f}% LoFi) pcc {r['pcc']:.5f} aiclk {r['aiclk']}"
     )
     assert r["pcc"] > 0.99

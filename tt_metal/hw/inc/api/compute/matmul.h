@@ -332,7 +332,7 @@ ALWI void matmul_block(
  * | rt_dim         | The row dimension for the output block.                                 | uint32_t | Must be equal to block A row dimension         | True     |
  * | kt_dim         | The inner dimension of block A (its row stride in tiles).               | uint32_t | Must be equal to block A column dimension      | True     |
  * | k_steps        | The number of inner-dimension steps to accumulate.                      | uint32_t | >= 1                                           | True     |
- * | in1_k_stride   | The tile stride between consecutive inner-dimension rows of block B.    | uint32_t | Any                                            | True     |
+ * | in1_k_stride   | The tile stride between consecutive innwaser-dimension rows of block B.    | uint32_t | Any                                            | True     |
  */
 // clang-format on
 template <bool row_mop = false>

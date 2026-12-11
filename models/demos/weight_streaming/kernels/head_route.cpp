@@ -20,12 +20,14 @@
 //   gather (owner): credits - my n-th owned row tile's gather slot is free once the compute has popped owned row tile
 //      n - NG: then n + 1 into my word of every group core's gather_credits; arrivals - gather_arrivals at
 //      GS (n + 1) -> push the slot (CB 5);
-//   weights and records (owner), per owned row tile: the top-K keys (CB 7) and exp of their logits (CB 8), a token a
-//      column: w (t, k) = e_k / sum_k e_k (soft float), each token's w row (16 fp32 words) to w page t (posted);
+//   weights and records (owner), per owned row tile: the top-K keys (CB 7) and the gate weights (CB 8: exp of the
+//      picks' logits normalized on the compute's SFPU), a token a column: each token's w row (16 fp32 words) to w
+//      page t (posted);
 //      records t | k << 16 | e << 20. With HEAD_EAST_LANES (layer side_rows; bit g: lane g's cores on the chip's east
 //      half, lane e % HEAD_G) expert k gets slot k' instead (w (t, k'), records t | k' << 16 | e << 20): a slot whose
 //      result row t S + k' sits on a DRAM bank of its lane's half (0-3 west, 4-7 east), or a free one of the other.
-//      TOKENS_A_PASS tokens a pass, so the soft float does not hold up the other queues.
+//      TOKENS_A_PASS tokens a pass, so the weight rows and records do not hold up the other queues (the x ring and
+//      its credits feed the group's lockstep: the soft-float weights this loop once made stalled it, 3.57 -> 2.68 ms).
 // A launch starts with this core's state words zeroed (flags, credits, the exchange's counts_in / offsets_in /
 // go_in: their L1 is another program's between launches), then a barrier over the chip (semaphores 5, 6; the BRISC
 // waits for its go too) before anything is sent. At the end a barrier over the chip (every core's multicasts and
@@ -158,7 +160,11 @@ void kernel_main() {
     const uintptr_t gather_acked_reg = (uintptr_t)get_cb_tiles_acked_ptr(gather_cb);
     uint16_t gather_acked = (uint16_t)reg_read(gather_acked_reg);
     // weights and records
+#ifdef HEAD_TAP
+    constexpr uint32_t TOKENS_A_PASS = HEAD_TAP;  // (scratch)
+#else
     constexpr uint32_t TOKENS_A_PASS = 4;
+#endif
     uint32_t w_done = 0, w_col = 0, n_records = 0, t_weights = 0;
 
     uint32_t t_mcast = 0, t_credit_wait = 0, t_run_credit_wait = 0, last = wall();
@@ -282,6 +288,17 @@ void kernel_main() {
         }
         // ---- weights and records
         if (w_done < n_owned && cb_pages_available_at_front(keys_cb, 1) && cb_pages_available_at_front(exp_cb, 1)) {
+#if defined(HKO_QA) || defined(HKO_QA_HUB)  // (scratch, timing only: no weights / records - all cores, or the hub)
+#ifdef HKO_QA_HUB
+            if (c == hub)
+#endif
+            {
+                cb_pop_front(keys_cb, 1);
+                cb_pop_front(exp_cb, 1);
+                ++w_done;
+                continue;
+            }
+#endif
             const uint32_t a = wall();
             const uint32_t r = first_row_tile + c + w_done * GS;
             volatile tt_l1_ptr uint32_t* keys = p<uint32_t>(get_read_ptr(keys_cb));
@@ -289,12 +306,6 @@ void kernel_main() {
             const uint32_t col_end = w_col + TOKENS_A_PASS < 32 ? w_col + TOKENS_A_PASS : 32;
             for (uint32_t col = w_col; col < col_end && r * 32 + col < T; ++col) {
                 const uint32_t t = r * 32 + col;
-                float v[K], sum = 0.0f;
-                for (uint32_t k = 0; k < K; ++k) {
-                    v[k] = __builtin_bit_cast(float, exps[at(k, col)]);
-                    sum += v[k];
-                }
-                const float inv = 1.0f / sum;
                 uint32_t slot[K];
 #ifdef HEAD_EAST_LANES
                 {  // (side_rows) expert k's result row t S + slot on a DRAM bank of the half its lane runs on
@@ -326,7 +337,7 @@ void kernel_main() {
                     w_row[k] = 0;
                 }
                 for (uint32_t k = 0; k < K; ++k) {
-                    w_row[slot[k]] = __builtin_bit_cast(uint32_t, v[k] * inv);
+                    w_row[slot[k]] = exps[at(k, col)];
                 }
                 noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(
                     w_staging + col * W_ROW_BYTES,

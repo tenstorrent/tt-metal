@@ -76,7 +76,14 @@ void kernel_main() {
         if (w_pieces < NP && (w_pieces == 0 || n_read > 0 || total == 0)) {  // (W_r^T piece w_pieces)
             for (uint32_t k = w_pieces * BK; k < (w_pieces + 1) * BK; ++k) {
                 for (uint32_t e = 0; e < EPC; ++e) {
+#ifdef HEAD_KO_W  // (scratch, timing only: W_r^T from this core's own L1 - no DRAM traffic)
+                    noc_async_read(
+                        get_noc_addr(my_x[noc_index], my_y[noc_index], w_l1 + (k * EPC + e) * tile_bytes),
+                        w_l1 + (k * EPC + e) * tile_bytes,
+                        tile_bytes);
+#else
                     noc_async_read_page((c * EPC + e) * KT + k, w_dram, w_l1 + (k * EPC + e) * tile_bytes);
+#endif
                 }
             }
             noc_async_read_barrier();

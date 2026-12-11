@@ -70,7 +70,15 @@ void kernel_main() {
     const uint32_t C0 = get_arg_val<uint32_t>(3), CL = get_arg_val<uint32_t>(4), T = get_arg_val<uint32_t>(6);
     const auto rs = TensorAccessor(rargs, get_arg_val<uint32_t>(5), rowb);
     const uint32_t NF = get_arg_val<uint32_t>(7);
-    const uint32_t hub = get_arg_val<uint32_t>(8), hx = hub & 0xFF, hy = hub >> 8;
+#if defined(WSH_HHUB) && defined(WSH_FOLD)
+    const uint32_t hub =
+        get_arg_val<uint32_t>(9 + NF + get_compile_time_arg_val(rargs.next_compile_time_args_offset()));
+#elif defined(WSH_HHUB)
+    const uint32_t hub = get_arg_val<uint32_t>(9 + NF);  // (the h hub, after the master)
+#else
+    const uint32_t hub = get_arg_val<uint32_t>(8);
+#endif
+    const uint32_t hx = hub & 0xFF, hy = hub >> 8;
     auto word = [](uint32_t base, uint32_t i) {
         return *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + i * 16);
     };

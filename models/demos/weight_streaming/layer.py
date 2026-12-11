@@ -44,6 +44,7 @@ from models.demos.weight_streaming.schedule import make_tables, tables_tensor
 from models.demos.weight_streaming.stream import (
     build_stream,
     east_lanes,
+    fit_mux_rows,
     lane_placement,
     rowts_spikes,
     stream_profile,
@@ -161,11 +162,62 @@ def hot_experts(spec, wr, x, lc, k=10.0):
     return wr, x
 
 
+def route_bias(spec, E, N, G, seed=99):
+    """(scratch) Router logit biases for a routing spec, "kind:args" joined by "+" (summed): per expert b [E] on every
+    chip, and per chip d [N, E].
+      lognorm:s       b_e ~ N(0, s) (expert popularity, the same on every chip)
+      chip:s          d_ce ~ N(0, s) (chips disagree on popularity)
+      hot:n:m         n random experts + m
+      zipf:a:p        a rank^-p over a random order of the experts
+      lane:g:m        every expert of lane g (e % G == g) + m
+      sorted:s        b_e ~ N(0, s) sorted by schedule index i = e // G, heaviest first in every lane"""
+    gen = torch.Generator().manual_seed(seed)
+    b, d = torch.zeros(E), torch.zeros(N, E)
+    for term in spec.split("+"):
+        kind, *a = term.split(":")
+        a = [float(v) for v in a]
+        if kind == "lognorm":
+            b += torch.randn(E, generator=gen) * a[0]
+        elif kind == "chip":
+            d += torch.randn(N, E, generator=gen) * a[0]
+        elif kind == "hot":
+            b[torch.randperm(E, generator=gen)[: int(a[0])]] += a[1]
+        elif kind == "zipf":
+            rank = torch.empty(E)
+            rank[torch.randperm(E, generator=gen)] = torch.arange(1, E + 1, dtype=torch.float32)
+            b += a[0] * rank ** -a[1]
+        elif kind == "lane":
+            b[int(a[0]) :: G] += a[1]
+        elif kind == "sorted":
+            v = (torch.randn(E, generator=gen) * a[0]).sort(descending=True).values
+            b += v.view(E // G, G).flatten()  # (e = i G + g: experts i of every lane in descending order)
+        else:
+            raise ValueError(term)
+    return b, d
+
+
+def skewed_router(wr, x, lc, b, d, k=4.0, seed=99):
+    """(scratch) Router logit biases b [E] (every chip) and d [N, E] (chip c alone), built like hot_experts: unit
+    directions u (shared) and u_c (chip c) out of W_r's columns, W_r[:, e] += (b_e u + d_ce u_c) / k and chip c's
+    tokens x += k (u + u_c)."""
+    gen = torch.Generator().manual_seed(seed)
+    H, N = lc.H, x.shape[0]
+    Q, _ = torch.linalg.qr(torch.randn(H, 1 + N, generator=gen))
+    wr = wr.float()
+    wr -= Q @ (Q.T @ wr)
+    wr += torch.outer(Q[:, 0], b) / k
+    for c in range(N):
+        wr += torch.outer(Q[:, 1 + c], d[c]) / k
+        x[c, : lc.T] = (x[c, : lc.T].float() + k * (Q[:, 0] + Q[:, 1 + c])).to(torch.bfloat16)
+    return wr.to(torch.bfloat16), x
+
+
 def make_layer(mesh, lc: LayerConfig, sc: StreamConfig, seed=0):
     """The layer's device state and the host's view of its inputs (for the reference): the tokens (each chip its own)
     and the router's and the shared expert's weights drawn on the host, the routed experts' weights built on the device
     from small per-chip pools (expert_slices). Returns (state, host)."""
     N = mesh.get_num_devices()
+    sc = fit_mux_rows(mesh, sc)  # (the muxes off the DRAM NOC1 endpoint rows of the table the chips run)
     gen = torch.Generator().manual_seed(seed)
     H, E = lc.H, lc.nexp
     dram, rm = ttnn.DRAM_MEMORY_CONFIG, ttnn.ROW_MAJOR_LAYOUT
@@ -182,6 +234,8 @@ def make_layer(mesh, lc: LayerConfig, sc: StreamConfig, seed=0):
         x[c, : lc.T] = torch.randn(lc.T, H, generator=gen).to(torch.bfloat16)
     if os.environ.get("WS_HOT"):  # (scratch: hot experts - JSON, per chip [[expert, logit shift m], ...])
         wr, x = hot_experts(json.loads(os.environ["WS_HOT"]), wr, x, lc)
+    if os.environ.get("WS_ROUTE"):  # (scratch: uneven routing, route_bias's spec)
+        wr, x = skewed_router(wr, x, lc, *route_bias(os.environ["WS_ROUTE"], E, N, lc.G))
     shard = ttnn.ShardTensorToMesh(mesh, dim=0)
     # (x arrives row-major, as the previous layer's fold writes it)
     st = dict(x_rm=ttnn.from_torch(x.reshape(-1, H), dtype=ttnn.bfloat16, layout=rm, device=mesh, mesh_mapper=shard))
@@ -239,6 +293,7 @@ def fold_program(mesh, lc, st, hd):
         hd["w"],
         st["y_t"],
         st["hout"]["fence_t"],
+        nbuf=int(os.environ.get("WS_FOLD_NBUF", "4")),  # (scratch sweep: tokens of routed-row reads in flight)
     )
 
 
@@ -311,12 +366,30 @@ def layer_step(mesh, lc: LayerConfig, st, clk, span_chips=(), trace=False):
                     f"end: compute end {mm(en[:, 63] - b)} in {mm(en[:, 1])} out {mm(en[:, 2])} read_wait {mm(en[:, 3])} "
                     f"space {mm(en[:, 4])} flag {mm(en[:, 7])} writer wait {mm(en[:, 5])} flush {mm(en[:, 6])} (max/mean us)"
                 )
-            if name == "stream" and os.environ.get("WS_STAMPS_DUMP"):  # (scratch: chip 0's raw stamps)
-                torch.save(ttnn.to_torch(ttnn.get_device_tensors(stamps)[span_chips[0]]), os.environ["WS_STAMPS_DUMP"])
+            if name == "stream" and os.environ.get(
+                "WS_STAMPS_DUMP"
+            ):  # (scratch: chip 0's raw stamps; .all every chip's)
+                dts = ttnn.get_device_tensors(stamps)
+                torch.save(ttnn.to_torch(dts[span_chips[0]]), os.environ["WS_STAMPS_DUMP"])
+                torch.save([ttnn.to_torch(t) for t in dts], os.environ["WS_STAMPS_DUMP"] + ".all")
             if name == "stream" and os.environ.get("WS_ROWTS") and not os.environ.get("WS_FK"):  # (the per-row chain)
                 for ci in span_chips:
                     logger.info(f"WSY ROWTS chip {ci}:\n  {stream_rowts(stamps, ci, clk)}")
                     logger.info(f"WSY SPIKES chip {ci}:\n  {rowts_spikes(stamps, ci, clk)}")
+            if name == "stream" and os.environ.get("WS_FEEDPROF") == "1":  # (scratch: fk_feed's feeders, us)
+                from models.demos.weight_streaming import stream as _stream
+
+                for ci in span_chips:
+                    f = ttnn.to_torch(ttnn.get_device_tensors(_stream.FEED_ST[-1])[ci]).to(torch.int64) & 0xFFFFFFFF
+                    f = f.reshape(-1, 512).double()
+                    rows = []
+                    for r in f:
+                        sp = (r[63] - r[0]) / clk
+                        rows.append(
+                            f"span {sp:.0f} x_mc {r[1] / clk:.0f} h_mc {r[2] / clk:.0f} credit {r[3] / clk:.0f} "
+                            f"rows {int(r[4])}/{int(r[5])} tilize in {r[9] / clk:.0f} out {r[10] / clk:.0f}"
+                        )
+                    logger.info(f"WSY FEEDPROF chip {ci}: " + " | ".join(rows))
             if name == "stream" and os.environ.get("WS_PROF") == "1":  # (the stream's per-queue breakdown)
                 for ci in span_chips:
                     logger.info(f"WSY STREAMPROF chip {ci}: {stream_profile(stamps, ci, clk)}")
@@ -533,6 +606,7 @@ def check_chip(lc: LayerConfig, ref: Ref, c, hd, st, ntok, tag, full=False):
         lists=ok_idx,
         dests=True,
         w_pcc=pcc(w, w_ref),
+        w_max_rel=float(((w - w_ref).abs() / w_ref.abs().clamp(min=1e-30)).max()),
         same_topk=f"{same}/{len(toks)}",
         worst_pick=round(worst_pick, 5),
         rows_pcc=pcc(res[:, :K], eo),
@@ -590,6 +664,18 @@ def run_layer(mesh, lc: LayerConfig, sc: StreamConfig, tag, chips, ntok, warm, m
     logger.info(
         f"WSY {tag} routed M over {N} chip(s) x {lc.nexp} experts: min {int(M.min())}, median "
         f"{float(M.float().median()):.0f}, max {int(M.max())}, mean {float(M.float().mean()):.1f}"
+    )
+    Mf = M.float()
+    logger.info(
+        f"WSY {tag} LOAD per chip (max / mean, cv, top 64 experts' share): "
+        + "; ".join(
+            f"{c}: {float(m.max() / m.mean()):.2f}, {float(m.std() / m.mean()):.2f}, "
+            f"{float(m.sort(descending=True).values[:64].sum() / m.sum()) * 100:.1f}%"
+            for c, m in enumerate(Mf)
+        )
+        + f"; across chips, an expert's max / mean M {float((Mf.max(0).values / Mf.mean(0).clamp(min=1)).mean()):.2f}"
+        + "; lanes' rows / mean lane (lane = e % G): "
+        + "; ".join(" ".join(f"{float(v):.2f}" for v in m.view(-1, lc.G).sum(0) / (m.sum() / lc.G)) for m in Mf)
     )
     if meas:
         med = {k: statistics.median(r[0][k] for r in rows) for k in rows[0][0]}

@@ -28,7 +28,12 @@ MEAS = int(os.environ.get("WS_MEAS", "5"))
 @pytest.mark.parametrize("T", [2048, 31250], ids=["t2048", "t31250"])
 def test_ws_shared_chip(mesh_device, T):
     prec = os.environ.get("WSS_PREC", "bfp4_lofi")
-    w_dt, fid = {"bfp4_lofi": (ttnn.bfloat4_b, "LoFi"), "bfp8_hifi2": (ttnn.bfloat8_b, "HiFi2")}[prec]
+    w_dt, fid = {
+        "bfp4_lofi": (ttnn.bfloat4_b, "LoFi"),
+        "bfp8_hifi2": (ttnn.bfloat8_b, "HiFi2"),
+        "bf16_hifi2": (ttnn.bfloat16, "HiFi2"),
+        "bf16_hifi4": (ttnn.bfloat16, "HiFi4"),
+    }[prec]
     nf, xrm, xst = (int(os.environ.get(k, d)) for k, d in (("WSS_NF", "1"), ("WSS_XRM", "1"), ("WSS_XST", "2")))
     bk, nx = int(os.environ.get("WSS_BK", "24")), int(os.environ.get("WSS_NX", "9"))
     h_dt = {"bf16": ttnn.bfloat16, "bfp8": ttnn.bfloat8_b}[os.environ.get("WSS_HDT", "bfp8")]
@@ -43,6 +48,9 @@ def test_ws_shared_chip(mesh_device, T):
         NX=nx,
         h_dt=h_dt,
         layout=os.environ.get("WSS_LAYOUT", "cols"),
+        GC=int(os.environ.get("WSS_GC", "46")),
+        NCL=int(os.environ.get("WSS_NCL", "2")),
+        NS=3,
     )
     H, I, S = cfg.H, cfg.IS, cfg.S
     TX = -(-(T + 1) // 32) * 32
@@ -81,10 +89,21 @@ def test_ws_shared_chip(mesh_device, T):
     h = quantize(torch.nn.functional.silu(X @ q(w1)) * (X @ q(w3)), cfg.h_dt)
     ref = h @ q(w2)
     p = pcc(got, ref)
+    # (precision against references that do not model the device's h / weight quantization: rel = |got - r| / |r|)
+    ref_h = (torch.nn.functional.silu(X @ q(w1)) * (X @ q(w3))) @ q(w2)  # full-precision h
+    Xf = x[toks].float()
+    ref_f = (torch.nn.functional.silu(Xf @ w1.float()) * (Xf @ w3.float())) @ w2.float()  # nothing quantized
+    rel = lambda a, r: float((a - r).norm() / r.norm())
+    logger.info(
+        f"WSS precision h {h_dt}: device vs its model pcc {p:.6f} rel {rel(got, ref):.3e}; vs full-precision h pcc "
+        f"{pcc(got, ref_h):.6f} rel {rel(got, ref_h):.3e}; vs unquantized pcc {pcc(got, ref_f):.6f} rel "
+        f"{rel(got, ref_f):.3e}; host only: h quantization alone rel {rel(ref, ref_h):.3e}, everything quantized "
+        f"rel {rel(ref, ref_f):.3e}"
+    )
     others = float(res[toks][:, : cfg.KSH].abs().max())
     fl = 2 * T * H * I * 3
     dm, wm = statistics.median(dev), statistics.median(wall)
-    sol = 110 * 4096 * clk * 1e6 / (1 if fid == "LoFi" else 2)
+    sol = 110 * 4096 * clk * 1e6 / {"LoFi": 1, "HiFi2": 2, "HiFi3": 3, "HiFi4": 4}[fid]
     logger.info(
         f"WSS shared expert T {T}, {prec}, {len(active)} cores ({cfg.NCL} clusters x {cfg.GC}), {nf} x feeders a "
         f"cluster ({xrm} / {xst} staged row tiles), BK {bk} NX {nx} h {h_dt}, {WARM} warm-up + "

@@ -99,7 +99,13 @@ void kernel_main() {
     const auto cs = TensorAccessor(cargs, get_arg_val<uint32_t>(18), NEXP * 4);
     const auto ts = TensorAccessor(targs, get_arg_val<uint32_t>(19), TB);
     const auto dls = TensorAccessor(dargs, get_arg_val<uint32_t>(20), RMAX * 32 * 4);
+#ifdef FK_FEED
+    constexpr uint32_t MUX_RT = 22;  // (the mux client args: 12 a direction; RT 21 the feeder's NoC x | y << 8)
+    constexpr uint32_t XA = FK_XA;   // (the x hub's blocks of a row: 0 .. XA - 1; the feeder's the rest)
+#else
     constexpr uint32_t MUX_RT = 21;  // (the mux client args: 12 a direction)
+    constexpr uint32_t XA = XB;
+#endif
     auto W = [](uint32_t a) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a); };
 
     // ---- the counts and this lane's slot table (word 0 of the counts tells the BRISC and the compute they are in)
@@ -332,6 +338,11 @@ void kernel_main() {
         if (*W(xflags + (b_s % NXR) * 16) < b_s + 1) {
             return false;
         }
+#ifdef FK_FEED
+        if (*W(FK_XFLAGS2 + (b_s % NXR) * 16) < b_s + 1) {  // (the feeder's blocks)
+            return false;
+        }
+#endif
         cb_reserve_back(xr_cb, XRT);
         cb_push_back(xr_cb, XRT);
         RTS(8, b_s);
@@ -343,7 +354,11 @@ void kernel_main() {
     // once the hub freed row q - NS (HCRED)
     uint32_t a_q = 0;
     bool a_out = false;
+#ifdef FK_FEED
+    const uint32_t hidx = 4 * C + Y, h0x = get_arg_val<uint32_t>(21) & 0xFF, h0y = get_arg_val<uint32_t>(21) >> 8;
+#else
     const uint32_t hidx = 4 * C + Y, h0x = cx[0], h0y = ry[0];
+#endif
     auto qa = [&]() -> bool {
         if constexpr (!OWN) {
             return false;
@@ -443,7 +458,12 @@ void kernel_main() {
             const uint32_t m = counts[16 + (order[d_n] & 0xFFFF)] - d_r * 32;
             const uint32_t nr = m < 32 ? m : 32;
             for (uint32_t r = 0; r < nr; ++r, l1 += seg) {
+#if defined(FK_KO) && (FK_KO & 4)
+                noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(
+                    l1, get_noc_addr(my_x[noc_index], my_y[noc_index], l1), seg);
+#else
                 noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(l1, os.get_noc_addr(dst[r], DS * 64), seg);
+#endif
             }
             y_state = 2;
             return true;
@@ -484,7 +504,7 @@ void kernel_main() {
         }
         const uint32_t s = m_x % NXR;
         invalidate_l1_cache();
-        for (uint32_t kb = 0; kb < XB; ++kb) {
+        for (uint32_t kb = 0; kb < XA; ++kb) {
             if (*W(xfun + (s * XB + kb) * 16) < m_x + 1) {
                 return false;
             }
@@ -500,7 +520,11 @@ void kernel_main() {
         *W(scr) = m_x + 1;
         const uint32_t slot = xring + s * ROWB;
         noc_async_writes_flushed();
-        noc_async_write_multicast(slot, owners | slot, ROWB, NH, WS_MC_LINKED);
+#if defined(FK_KO) && (FK_KO & 16)
+        noc_async_write_multicast(slot, owners | slot, 64, NH, WS_MC_LINKED);  // (scratch)
+#else
+        noc_async_write_multicast(slot, owners | slot, XA * BK * xtile, NH, WS_MC_LINKED);
+#endif
         noc_async_write_multicast(scr, owners | (xflags + s * 16), 4, NH, false);
         mgate.issued(noc_index);
         RTS(6, m_x);
@@ -515,7 +539,7 @@ void kernel_main() {
         while (c_sent < x_sent) {
             const uint32_t q = c_sent + NXR;
             if (q < total_rows) {  // (row q's tilizers: the cores (q % 5, kb))
-                for (uint32_t kb = 0; kb < XB; ++kb) {
+                for (uint32_t kb = 0; kb < XA; ++kb) {
 #ifdef FK_T4
                     noc_inline_dw_write(get_noc_addr(cx[kb], ry[NR - 1], xc0), c_sent + 1);  // (row 4's tilizers)
 #else

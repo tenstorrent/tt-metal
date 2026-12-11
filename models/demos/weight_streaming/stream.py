@@ -34,10 +34,12 @@ NoC contiguous), rows 0-4 / 5-9; each rectangle's mux cores in the column just w
 chip's lanes on the rectangles by the ethernet cores they send on; a lane's core j sends to / credits the lane's core j
 on the neighbouring chips wherever those chips put the lane."""
 
+import dataclasses
 import itertools
 import os
 
 import torch
+from loguru import logger
 
 import ttnn
 from models.demos.weight_streaming.common import (
@@ -115,6 +117,53 @@ def row_load(flows):
             use[x] += 1
             x = (x - 1) % NOC_W
     return max(use), sum(use)
+
+
+def dram_noc1_rows(mesh):
+    """The logical rows of the mesh's DRAM banks' NOC1 endpoints: the worker Metal pairs with each bank on NOC1, from
+    the endpoint table the device opened with (legacy or relocated firmware). NOC1 runs vertically first, then along
+    the endpoint's row to the DRAM column, so every NOC1 DRAM write to a bank crosses that row."""
+    R, Cn = tuple(mesh.shape)
+    rows = set()
+    for r in range(R):
+        for c in range(Cn):
+            a = mesh.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_1, ttnn.MeshCoordinate(r, c))
+            rows |= {int(core.y) for core in a.values()}
+    return rows
+
+
+def fit_mux_rows(mesh, sc: StreamConfig):
+    """sc with no used fabric mux on a DRAM NOC1 endpoint row (dram_noc1_rows). The group cores push their packets into
+    their mux over NOC1 along its row; an endpoint on that row runs every result-row write to its bank through the mux
+    (QB 400G, full K: 22.2 ms -> 32-37). sc.mux_rows_fit "move": such a mux moves to the nearest free row of its
+    rectangle's band (its column, no other mux, no feeder); "warn": logged only; "off"."""
+    R, Cn = tuple(mesh.shape)
+    if sc.mux_rows_fit == "off" or R * Cn == 1:  # (one chip: no muxes)
+        return sc
+    bad = dram_noc1_rows(mesh)
+    nmux = 1 if sc.oneway else 2
+    rows = [list(r) for r in sc.mux_rows]
+    used = [(q, d) for q in range(len(rows)) for d in range(nmux)]
+    hits = [(q, d) for q, d in used if rows[q][d] in bad]
+    if not hits:
+        return sc
+    msg = f"DRAM NOC1 endpoint rows {sorted(bad)}: muxes (rectangle, direction) {hits} on them, mux_rows {sc.mux_rows}"
+    if sc.mux_rows_fit == "warn":
+        logger.warning(f"WSY {msg} (mux_rows_fit warn: kept)")
+        return sc
+    assert sc.mux_rows_fit == "move", sc.mux_rows_fit
+    taken = {(sc.mux_cols[q], rows[q][d]) for q, d in used}
+    feeders = {(sc.mux_cols[q], sc.origins[q][1]) for q in range(len(rows))} if sc.fk_feed else set()
+    for q, d in hits:
+        col, y0, old = sc.mux_cols[q], sc.origins[q][1], rows[q][d]
+        free = [y for y in range(y0, y0 + NR) if y not in bad and (col, y) not in taken | feeders]
+        assert free, f"rectangle {q}: no mux row in {y0}..{y0 + NR - 1} off the DRAM NOC1 endpoint rows {sorted(bad)}"
+        new = min(free, key=lambda y: (abs(y - old), y))
+        taken = (taken - {(col, old)}) | {(col, new)}
+        rows[q][d] = new
+    out = tuple(tuple(r) for r in rows)
+    logger.info(f"WSY {msg} -> moved to {out}")
+    return dataclasses.replace(sc, mux_rows=out)
 
 
 def place_lanes(mx, ex):
@@ -486,6 +535,9 @@ def build_stream(
     return mpd, io, st
 
 
+FEED_ST = []  # (fk_feed: the feeders' stamps of the last build - WS_FEEDPROF)
+
+
 def build_stream_fk(
     mesh, cfg: GroupConfig, sc: StreamConfig, x_t, idx_t, counts_t, ws_t, out_t, tab_t, T, dest_t, fence_row
 ):
@@ -511,6 +563,13 @@ def build_stream_fk(
     muxes = [(sc.mux_cols[q], sc.mux_rows[q][d]) for q in range(G) for d in range(nmux)]
     assert not set(muxes) & set(C)
     KTD, NS, NH, NXR = cfg.PAIRS, cfg.NS, OWN_ROWS * NCOL, sc.fk_x_ring
+    # (fk_feed: rectangle q's feeder, the mux column's core on the rectangle's top row; the state it shares with the
+    # group - h ring and its words, XCNT, scratch, counts, table, lists - is allocated on it too, same address)
+    feed = sc.fk_feed
+    spares = [(sc.mux_cols[q], sc.origins[q][1]) for q in range(G)] if feed else []
+    assert not set(spares) & set(C + muxes), "a feeder on a group or mux core"
+    assert not feed or (sc.fk_t4 and 1 <= sc.fk_feed_xa < cfg.KT // FK_BK)
+    CS = C + spares
     assert NS >= cfg.dn_lag + 1, "h ring below DN_LAG + 1 rows"
     K, E, TLW = T["K"], T["E"], T["TLW"]
     wtile, htile, xtile = (TILE_BYTES[d] for d in (cfg.w_dt, cfg.h_dt, cfg.x_dt))
@@ -528,19 +587,21 @@ def build_stream_fk(
     wring = sharded_l1(mesh, C, [K * SLOT_MAX * 32, 32], cfg.w_dt, ttnn.TILE_LAYOUT)
     assert wring.buffer_address() % 64 == 0
     warr, cred, freew = w16(K), w16(2 * K), w16(K)
-    hring = sharded_l1(mesh, C, [NS * KTD * 32, 32], cfg.h_dt, ttnn.TILE_LAYOUT)
-    hflags, hcolf, hcred = w16(NS * NH), w16(NS * NCOL), w16(2 * NR)
-    hcnt = w16(NS)  # (at the hub: the cores' consumed rows a h ring slot, atomic increments)
+    w16s = lambda n: sharded_l1(mesh, CS, [n, 4], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
+    hring = sharded_l1(mesh, CS, [NS * KTD * 32, 32], cfg.h_dt, ttnn.TILE_LAYOUT)
+    hflags, hcolf, hcred = w16s(NS * NH), w16(NS * NCOL), w16(2 * NR)
+    hcnt = w16s(NS)  # (at the hub: the cores' consumed rows a h ring slot, atomic increments)
     xring = sharded_l1(mesh, C, [NXR * XB * BK * 32, 32], cfg.x_dt, ttnn.TILE_LAYOUT)
     # XFLAGS a word a ring row (the hub's multicast flag); XFUN a word a (row, block) at the hub (the tilizers' flags);
     # XCNT the owners' consumed rows a ring slot (at the hub, atomic increments); XC0 the hub's freed rows (a tilizer)
-    xflags, xfun, xcnt, xc0 = w16(NXR), w16(NXR * XB), w16(NXR), w16(1)
-    scr = w16(20)
+    xflags, xfun, xcnt, xc0 = w16(NXR), w16(NXR * XB), w16s(NXR), w16(1)
+    xflags2 = w16(NXR) if feed else None  # (the feeder's multicast flag a ring row)
+    scr = w16s(20)
     YD = 15 * max(2, -(-8 * sc.y_ring // 15))  # CB 17 tiles a core: whole down row tiles of 3 (owners) / 15 (row 4)
     ysh = sharded_l1(mesh, C, [YD * 32, 32], cfg.out_dt, ttnn.TILE_LAYOUT)
-    counts_l1 = sharded_l1(mesh, C, [1, 32 + max(4, cfg.nexp)], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
-    idx_l1 = sharded_l1(mesh, C, [8, 32], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
-    table_l1 = sharded_l1(mesh, C, [1, TLW + 16], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
+    counts_l1 = sharded_l1(mesh, CS, [1, 32 + max(4, cfg.nexp)], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
+    idx_l1 = sharded_l1(mesh, CS, [8, 32], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
+    table_l1 = sharded_l1(mesh, CS, [1, TLW + 16], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
     a64 = lambda a: (a + 63) // 64 * 64
     cnt_base, idx_addr, tab_base = (a64(t.buffer_address()) for t in (counts_l1, idx_l1, table_l1))
     st = stamps_tensor(mesh, C)
@@ -575,8 +636,16 @@ def build_stream_fk(
     # x gather reads in flight of core j of rectangle q (StreamConfig.fk_x_reads / fk_x_rows_top; core 0 FK_XW0)
     xr_core = lambda q, j: sc.fk_x_reads + (sc.origins[q][1] == 0 and j % NR < sc.fk_x_rows_top)
     if sc.fk_t4:
-        xr_core = lambda q, j: sc.fk_t4_reads if j % NR == NR - 1 else 1
+        t4r = sc.fk_t4_reads if isinstance(sc.fk_t4_reads, (list, tuple)) else [sc.fk_t4_reads] * G
+        xr_core = lambda q, j: t4r[q] if j % NR == NR - 1 else 1
     t4_defs = [("FK_T4", "1")] if sc.fk_t4 else []
+    t4_defs += [("FK_KO", os.environ["WS_FK_KO"])] if os.environ.get("WS_FK_KO") else []  # (scratch, timing only)
+    if feed:
+        t4_defs += [("FK_FEED", "1"), ("FK_XA", str(sc.fk_feed_xa)), ("FK_XFLAGS2", str(xflags2.buffer_address()))]
+        FW = (XB - sc.fk_feed_xa) * BK  # (the feeder's tiles a row)
+        nf7, nf8 = sc.fk_xrm * FW * TILE_BYTES[ttnn.bfloat16], sc.fk_feed_xst * FW * xtile
+        fst = stamps_tensor(mesh, spares)
+        FEED_ST.append(fst)
     reader_defs += t4_defs
 
     mpd = ttnn.MeshProgramDescriptor()
@@ -606,10 +675,15 @@ def build_stream_fk(
                     _, _, k0, _, ds, _, _ = cfg.core_geom(j)
                     wr = [j, E] + cx + ry + [x_t.buffer_address(), idx_t.buffer_address()]
                     wr_rt[x][y] = wr + [ws_t.buffer_address(), ch0[j], xr_core(pm[g], j)]
+                    if feed:
+                        fxy = noc(mesh, *spares[pm[g]])
+                        wr_rt[x][y].append(fxy[0] | fxy[1] << 8)
                     rd = [j, g, E, out_t.buffer_address(), ds, mesh_id, nid[0] | remote(0, j), nid[1] | remote(1, j)]
                     rd_rt[x][y] = (
                         rd + cx + ry + [counts_t.buffer_address(), tab_t.buffer_address(), dest_t.buffer_address()]
                     )
+                    if feed:
+                        rd_rt[x][y].append(fxy[0] | fxy[1] << 8)
                 cs = crs([xy for _, xy in sub])
                 kernels.append(
                     ttnn.KernelDescriptor(
@@ -623,7 +697,14 @@ def build_stream_fk(
                         + [sc.fk_x_reads, wgu[own], wdn[own], hcolf.buffer_address()]
                         + [a for t in (x_t, idx_t, ws_t) for a in accessor_ct(t)],
                         runtime_args=wr_rt,
-                        defines=prof_defs + dbg_defs + xw0_defs + t4_defs,
+                        defines=prof_defs
+                        + dbg_defs
+                        + xw0_defs
+                        + t4_defs
+                        + [("WS_RVC", os.environ.get("WS_RVC", "0"))]
+                        + [
+                            (d, "1") for d in os.environ.get("WS_RVC_ONLY", "").split(",") if d
+                        ],  # (scratch: read_vc.hpp)
                         config=dm(0),
                     )
                 )
@@ -674,7 +755,7 @@ def build_stream_fk(
                     ],
                     named_compile_time_args=activation_named_args(),
                     runtime_args=cp_rt[own],
-                    defines=prof_defs + t4_defs,
+                    defines=prof_defs + t4_defs + [("FK_ROWMOP", os.environ.get("WS_FK_ROWMOP", "1"))],
                     config=ccfg,
                 )
             )
@@ -687,7 +768,7 @@ def build_stream_fk(
             if own == 1:
                 cbs.append(sh(1, wring, total_size=K * wgu[own] * wtile, core_ranges=cs))
         cset = crs(C)
-        cbs += [sh(2, hring), cb(16, cfg.h_dt, 2, cset)]
+        cbs += [sh(2, hring, core_ranges=cset), cb(16, cfg.h_dt, 2, cset)]
         n7, n8 = sc.fk_xrm * BK * TILE_BYTES[ttnn.bfloat16], XST * BK * xtile
         if sc.fk_t4:
             # row 4 tilizes, the owners do not: row 4's gather / tilize CBs live in its x ring (row 4 takes no x rows),
@@ -705,6 +786,57 @@ def build_stream_fk(
             cbs += [sh(0, xring, core_ranges=crs(own_sets[1] + own_sets[2]))]
             cbs += [alias(7, xring, 0, ttnn.bfloat16, n7, r4), alias(8, xring, n7, cfg.x_dt, n8, r4)]
             cbs += [alias(7, wring, 0, ttnn.bfloat16, n7, hub), alias(8, wring, n7, cfg.x_dt, n8, hub)]
+            if feed:  # (the feeders' gather / tilize CBs at the weight ring's address: allocated on every core, used
+                # only on the group's)
+                sp = crs(spares)
+                assert nf7 + nf8 <= K * SLOT_MAX * wtile, "the feeder's CB 7 / 8 past the weight ring"
+                cbs += [alias(7, wring, 0, ttnn.bfloat16, nf7, sp), alias(8, wring, nf7, cfg.x_dt, nf8, sp)]
+                f_rt, fc_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+                for g, gr in enumerate(gl):
+                    x, y = spares[pm[g]]
+                    cx = [noc(mesh, *gr[NR * k])[0] for k in range(NCOL)]
+                    ry = [noc(mesh, *gr[k])[1] for k in range(NR)]
+                    f_rt[x][y] = (
+                        [g, E]
+                        + cx
+                        + ry
+                        + [x_t.buffer_address(), idx_t.buffer_address()]
+                        + [
+                            counts_t.buffer_address(),
+                            tab_t.buffer_address(),
+                            fst.buffer_address(),
+                        ]
+                    )
+                    fc_rt[x][y] = [E, fst.buffer_address()]
+                kernels.append(
+                    ttnn.KernelDescriptor(
+                        kernel_source=kernel("fk_feed.cpp"),
+                        core_ranges=sp,
+                        compile_time_args=[NXR, sc.fk_feed_xa, XB, BK, xtile, xring.buffer_address()]
+                        + [xflags2.buffer_address(), xcnt.buffer_address(), scr.buffer_address(), KTD, NS]
+                        + [hring.buffer_address(), hflags.buffer_address(), hcolf.buffer_address()]
+                        + [hcred.buffer_address(), hcnt.buffer_address(), htile, cnt_base, tab_base, idx_addr]
+                        + [cfg.RMAX, cfg.nexp, cfg.H * 2, sc.fk_feed_reads, TB]
+                        + [a for t in (x_t, idx_t, counts_t, tab_t) for a in accessor_ct(t)],
+                        runtime_args=f_rt,
+                        defines=[("FEED_ROLE", "0")]
+                        + mclink_defines()
+                        + ([("FEED_KO", "1")] if os.environ.get("WS_FEED_KO") else []),  # (scratch)
+                        config=dm(0),
+                    )
+                )
+                kernels.append(
+                    ttnn.KernelDescriptor(
+                        kernel_source=kernel("fk_feed.cpp"),
+                        core_ranges=sp,
+                        compile_time_args=[FW, cnt_base, tab_base + 64],
+                        defines=[("FEED_ROLE", "1")],
+                        runtime_args=fc_rt,
+                        config=ttnn.ComputeConfigDescriptor(
+                            math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True
+                        ),
+                    )
+                )
         else:
             cbs += [sh(0, xring), cb(7, ttnn.bfloat16, sc.fk_xrm * BK, cset), cb(8, cfg.x_dt, XST * BK, cset)]
         sems = [ttnn.SemaphoreDescriptor(id=s_, core_ranges=cset, initial_value=0) for s_ in range(4)]
@@ -750,6 +882,7 @@ def build_stream_fk(
         mpd[ttnn.MeshCoordinateRange(mc, mc)] = p
     io = [x_t, idx_t, counts_t, ws_t, tab_t, wring, warr, cred, freew, hring, hflags, hcolf, hcred, xring, xflags]
     io += [xfun, xcnt, xc0, scr, counts_l1, idx_l1, table_l1, st, out_t, hcnt, ysh, dest_t]
+    io += [xflags2, fst] if feed else []
     if dbg_path:
         io.append(dbg_l1)
     return mpd, io, st
