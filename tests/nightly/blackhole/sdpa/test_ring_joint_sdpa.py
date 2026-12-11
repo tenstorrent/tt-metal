@@ -5690,6 +5690,110 @@ def test_ring_joint_attention_sdpa_accuracy(model_name, fp32_dest_acc_en):
     )
 
 
+# (total keys, trailing pad rows masked by logical_n, causal, balanced, q_chunk_size, k_chunk_size)
+FP32_ACC_LONG_KEY_CASES = {
+    "16k": (16384, 0, False, False, 128, 512),
+    "64k": (65536, 0, False, False, 128, 512),
+    "16k_causal_balanced": (16384, 0, True, True, 128, 512),
+    "2k_partial_tile": (2048, 20, False, False, 128, 128),
+}
+FP32_ACC_PCC_THRESHOLD = 0.9999
+FP32_ACC_RELATIVE_RMSE_THRESHOLD = 0.01
+
+
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize("case", FP32_ACC_LONG_KEY_CASES.values(), ids=FP32_ACC_LONG_KEY_CASES.keys())
+def test_ring_joint_attention_fp32_acc_long_key_accuracy(case):
+    """HiFi4 with fp32_dest_acc_en must stay at bf16-output accuracy over long key sequences: the running output,
+    row statistics and the LSE carried between ring iterations are updated once per K chunk and per ring step, so
+    any of them kept in bf16 drifts by a few percent at 16k-64k keys."""
+    sq, pad_rows, is_causal, is_balanced, q_chunk_size, k_chunk_size = case
+    mesh_config = MESH_CONFIG
+    sp, tp = mesh_config.sp_size, mesh_config.tp_size
+    if sq % (sp * ttnn.TILE_SIZE * (2 if is_balanced else 1)):
+        pytest.skip(f"{sq} rows do not split into whole tiles over SP={sp}")
+    b, nh, d = 1, 2 * tp, 128
+    logical_n = sq - pad_rows
+
+    torch.manual_seed(1234)
+    Q, K, V = (fa_rand(b, nh, logical_n, d).bfloat16().float() for _ in range(3))
+    gt = torch_sdpa_reference(Q, K, V, is_causal=is_causal)
+    Q, K, V = (torch.nn.functional.pad(t, (0, 0, 0, pad_rows)) for t in (Q, K, V))
+
+    chunk_order = create_balanced_chunk_order(sp) if is_balanced else None
+    if is_balanced:
+        Q, K, V = (reorder_tensor_chunks(t, chunk_order) for t in (Q, K, V))
+
+    runtime = open_ring_joint_sdpa_runtime(mesh_config)
+    mesh_device = runtime.mesh_device
+    try:
+        seq_dims = [None, None]
+        seq_dims[runtime.sp_axis] = 2
+        gathered_dims = [None, None]
+        if tp > 1:
+            seq_dims[runtime.tp_axis] = 1
+            gathered_dims[runtime.tp_axis] = 1
+
+        def to_mesh(t, dims):
+            return ttnn.from_torch(
+                t,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh_device,
+                mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=dims),
+            )
+
+        tt_q, tt_k, tt_v = (to_mesh(t, seq_dims) for t in (Q, K, V))
+        p_buf_k, p_buf_v = (to_mesh(torch.zeros(b, nh, sq, d), gathered_dims) for _ in range(2))
+        fence_persistent_buffers(mesh_device)
+
+        tt_out = call_sdpa(
+            tt_q,
+            tt_k,
+            tt_v,
+            logical_n,
+            is_causal=is_causal,
+            is_balanced=is_balanced,
+            p_buf_k=p_buf_k,
+            p_buf_v=p_buf_v,
+            program_config=ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=runtime.sdpa_compute_grid,
+                q_chunk_size=q_chunk_size,
+                k_chunk_size=k_chunk_size,
+                exp_approx_mode=False,
+            ),
+            compute_kernel_config=ttnn.init_device_compute_kernel_config(
+                mesh_device.arch(),
+                math_fidelity=ttnn.MathFidelity.HiFi4,
+                math_approx_mode=False,
+                fp32_dest_acc_en=True,
+                packer_l1_acc=False,
+            ),
+            ccl_semaphore_handles=runtime.ccl_semaphore_handles,
+            num_links=runtime.num_links,
+            sp_axis=runtime.sp_axis,
+            mesh_device=mesh_device,
+            topology=runtime.topology,
+            worker_sub_device_id=runtime.worker_sub_device_id,
+            ccl_column=runtime.ccl_column,
+        )
+        composer_dims = [-1 if dim is None else dim for dim in seq_dims]
+        out = ttnn.to_torch(
+            tt_out, mesh_composer=ttnn.create_mesh_composer(mesh_device, ttnn.MeshComposerConfig(*composer_dims))
+        )
+        if is_balanced:
+            out = reverse_reorder_tensor_chunks(out, chunk_order)
+        out = out[:, :, :logical_n].float()
+    finally:
+        close_ring_joint_sdpa_runtime(runtime)
+
+    pcc, rmse = compute_pcc_rmse(gt, out)
+    relative_rmse = rmse / gt.std().item()
+    logger.info(f"fp32 accumulation, {logical_n} keys over SP={sp}: PCC {pcc:.6f}, RMSE/std {relative_rmse:.4%}")
+    assert relative_rmse <= FP32_ACC_RELATIVE_RMSE_THRESHOLD, f"RMSE/std {relative_rmse:.4%} above 1%"
+    assert pcc >= FP32_ACC_PCC_THRESHOLD, f"PCC {pcc:.6f} below {FP32_ACC_PCC_THRESHOLD}"
+
+
 @pytest.mark.parametrize(
     "b,sq,nhq,nhk,d_q,d_k,d_v,q_chunk_size,k_chunk_size,is_balanced,q_dtype,kv_dtype",
     RING_MLA_TEST_CONFIGS,
