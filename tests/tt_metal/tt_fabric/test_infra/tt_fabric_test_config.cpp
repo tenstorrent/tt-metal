@@ -365,6 +365,31 @@ ParsedTestConfig YamlConfigParser::parse_test_config(const YAML::Node& test_yaml
         test_config.skip_packet_validation = parse_scalar<bool>(test_yaml["skip_packet_validation"]);
     }
 
+    // TODO(saturn-mock): inline_write exists only for the temporary TT-sim Saturn mock; the normal sender has none.
+    if (!test_config.fabric_setup.saturn_mock.has_value()) {
+        auto is_inline = [](const std::optional<NocSendTypeSpec>& ntype) {
+            return ntype.has_value() && ntype->type == NocSendType::NOC_UNICAST_INLINE_WRITE;
+        };
+        bool uses_inline = test_config.defaults.has_value() && is_inline(test_config.defaults->ntype);
+        for (const auto& sender : test_config.senders) {
+            for (const auto& pattern : sender.patterns) {
+                uses_inline |= is_inline(pattern.ntype);
+            }
+        }
+        if (test_config.parametrization_params.has_value() && test_config.parametrization_params->contains("ntype")) {
+            if (const auto* specs =
+                    std::get_if<std::vector<NocSendTypeSpec>>(&test_config.parametrization_params->at("ntype"))) {
+                for (const auto& spec : *specs) {
+                    uses_inline |= spec.type == NocSendType::NOC_UNICAST_INLINE_WRITE;
+                }
+            }
+        }
+        TT_FATAL(
+            !uses_inline,
+            "Test '{}': ntype inline_write is only supported with fabric_setup.saturn_mock",
+            test_config.name);
+    }
+
     return test_config;
 }
 
@@ -486,6 +511,36 @@ TestFabricSetup YamlConfigParser::parse_fabric_setup(const YAML::Node& fabric_se
     if (fabric_setup_yaml["host_rdma"]) {
         fabric_setup.host_rdma = parse_scalar<bool>(fabric_setup_yaml["host_rdma"]);
     }
+
+    // TODO(saturn-mock): temporary TT-sim-only kludge (tt_fabric_test_saturn_mock.hpp).
+    if (fabric_setup_yaml["saturn_mock"]) {
+        const auto& mock_yaml = fabric_setup_yaml["saturn_mock"];
+        TT_FATAL(mock_yaml.IsMap() || mock_yaml.IsNull(), "Expected fabric_setup.saturn_mock to be a map");
+        SaturnMockFabricSetup mock;
+        if (mock_yaml["axes"]) {
+            mock.axes = mock_yaml["axes"].IsSequence() ? parse_scalar_sequence<std::string>(mock_yaml["axes"])
+                                                       : std::vector{parse_scalar<std::string>(mock_yaml["axes"])};
+            for (const auto& axis : mock.axes) {
+                TT_FATAL(axis == "Column" || axis == "Row", "saturn_mock axis must be Column or Row, got '{}'", axis);
+            }
+            TT_FATAL(!mock.axes.empty(), "saturn_mock axes must not be empty");
+        }
+        if (mock_yaml["num_modules"]) {
+            mock.num_modules = parse_scalar<uint32_t>(mock_yaml["num_modules"]);
+        }
+        if (mock_yaml["common_queue"]) {
+            mock.common_queue = parse_scalar<bool>(mock_yaml["common_queue"]);
+        }
+        if (mock_yaml["delay_max_steps"]) {
+            mock.delay_max_steps = parse_scalar<uint32_t>(mock_yaml["delay_max_steps"]);
+        }
+        fabric_setup.saturn_mock = std::move(mock);
+    }
+    TT_FATAL(
+        fabric_setup.saturn_mock.has_value() ==
+            (!fabric_setup.fabric_config_from_mgd && fabric_setup.topology == Topology::AllToAll),
+        "topology: AllToAll is only supported together with fabric_setup.saturn_mock (TT-sim Saturn mock), and "
+        "saturn_mock needs topology: AllToAll");
 
     return fabric_setup;
 }
