@@ -3,48 +3,35 @@
 
 #pragma once
 
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <optional>
+
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include "hybrid_routed_expert_ffn_types.hpp"
+#include "ttnn/distributed/types.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
 namespace ttnn::operations::experimental::quasar::deepseek_prefill::hybrid_routed_expert_ffn {
 
-// Everything the merged op rejects, checked before anything is placed. Each half also validates
-// what it will actually be handed, so a merged dispatch cannot pass a configuration either
-// implementation would reject on its own.
+// The per-core size of the L1 arena both passes' DFBs are laid over when the fused pass runs.
+uint32_t hybrid_l1_arena_bytes(const tt::tt_metal::distributed::MeshDevice& device);
+
+// Everything the op rejects, checked before anything is placed: the unified half validates what it
+// will actually be handed.
 void validate_arguments(const HybridRoutedExpertFfnParams& op, const HybridRoutedExpertFfnInputs& t);
 
-// The merged op's whole program, from one call.
-//
-// Which implementations are carried depends on the threshold: with no expert below it the fused
-// half is not built at all, and the result is a plain unified program. Otherwise both are built
-// and folded into one binary per RISC-V that runs them as ordered passes.
-tt::tt_metal::ProgramDescriptor create_hybrid_program_descriptor(
-    const HybridRoutedExpertFfnParams& op, const HybridRoutedExpertFfnInputs& t, ttnn::Tensor& output);
+// The routed expert alone: the unified half's program, the same on every chip.
+struct HybridSoloProgramFactory {
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+        const HybridRoutedExpertFfnParams& op, const HybridRoutedExpertFfnInputs& t, ttnn::Tensor& output);
 
-// The same, with both halves' circular buffers laid over `l1_arena` instead of the caller's t.l1_arena.
-tt::tt_metal::ProgramDescriptor create_hybrid_program_descriptor(
-    const HybridRoutedExpertFfnParams& op,
-    const HybridRoutedExpertFfnInputs& t,
-    ttnn::Tensor& output,
-    tt::tt_metal::Buffer* l1_arena);
-
-// The combine core every routed-expert writer reports to, once per expert index it walks, and the global
-// semaphore on the writer cores that says it may start. See kernels/hybrid_expert_done.hpp for the device side.
-struct ExpertDoneSignal {
-    uint32_t collector_noc_x = 0;
-    uint32_t collector_noc_y = 0;
-    uint32_t collector_counts_addr = 0;
-    uint32_t go_addr = 0;
+    // Every tensor binding is refreshed on a cache hit; per-core args stay hashed.
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
+        const HybridRoutedExpertFfnParams& op,
+        const HybridRoutedExpertFfnInputs& t,
+        ttnn::Tensor& output,
+        const std::optional<ttnn::MeshCoordinate>& coord = std::nullopt);
 };
-
-// Turns the hook on in a descriptor create_hybrid_program_descriptor built, whichever shape it has: the
-// merged union writer or the unified writer alone. The signal's block goes after every other runtime
-// argument, on every writer core, so neither half's argument layout moves.
-void append_expert_done_signal(tt::tt_metal::ProgramDescriptor& desc, const ExpertDoneSignal& signal);
-
-// How many writer cores report through that hook, each once per expert index it walks.
-uint32_t expert_done_writer_count(const tt::tt_metal::ProgramDescriptor& desc);
 
 }  // namespace ttnn::operations::experimental::quasar::deepseek_prefill::hybrid_routed_expert_ffn

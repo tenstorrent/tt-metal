@@ -1,1225 +1,47 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// The merged op's one program factory.
+// The op's one program factory.
 //
-// Both routed-expert implementations live here, each in its own namespace and each still a
-// recognizable copy of the op it was carried from -- that correspondence is what lets either be
-// diffed against its upstream when that upstream moves. What is unified is the INTERFACE: a
-// caller asks for one descriptor and gets one, and how the two halves are built, converted and
-// folded is settled here rather than at the call site.
-//
-// Order matters: each half is defined before the glue that converts into it and folds it.
+// The unified routed expert lives in its own namespace, still a recognizable copy of the op it was
+// carried from -- that correspondence is what lets it be diffed against its upstream when that
+// upstream moves. The glue that converts into it follows it.
 
 #include "hybrid_program_factory.hpp"
 #include "hybrid_routed_expert_ffn_device_operation.hpp"
 
-// Each half's own types, which its body below is written against. The headers that used to carry
-// these were the per-half program factory headers; the interface they declared is now one call.
-
 #include <algorithm>
-#include <set>
-#include <string>
 #include <array>
 #include <cstdint>
 #include <cstdlib>
-#include <string_view>
-#include <utility>
-#include <vector>
-#include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/experimental/mesh_device_properties.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
-#include <tt_stl/assert.hpp>
-#include "ttnn/operations/experimental/quasar/deepseek_prefill/moe_fused_swiglu/device/moe_fused_swiglu_geometry.hpp"
 #include <initializer_list>
-#include <map>
+#include <span>
+#include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
+#include <vector>
+
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <limits>
-#include "hybrid_half_merge.hpp"
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
-namespace ttnn::operations::experimental::quasar::deepseek_prefill::hybrid_routed_expert_ffn {
-namespace {
+#include <tt-metalium/experimental/sram_arena/sram_arena.hpp>
 
-// Every buffer base the dataflow kernels of both halves read, as ONE block of COMMON runtime args: [0] x, [1] counts,
-// [2] global_expert_idx_table, [3] start (expert_region_offsets, or what the half reads in its place), [4] output,
-// [5] expert_offsets (0 here; the routed expert overlapped with combine sets it, see append_far_run), then from
-// kCommonWeightsBase the per-expert weight and bias bases, role-major with experts_per_chip per role: gate, up, down,
-// and (fuse_bias) gate, up and down bias. The kernels read the same layout; the per-core slots these used to take
-// stay, zeroed, so no other offset moved.
-//
-// Common rather than per core because every core reads the same addresses. Per core they were ~11k buffer bindings
-// a program, every one re-patched on each program-cache hit, and the routed expert overlapped with combine carries a
-// copy of the program per chip: untraced, that patching made the overlap host-bound. One block serves both halves
-// of the merged kernel; see merge_kernel.
-//
-// weights_from_table leaves the three weight roles out, so the bias roles start at kCommonWeightsBase: the union
-// kernel reads the weight bases from its weight table, and common args sit in the same kernel-config ring that
-// table keeps them out of. Both halves of one union pass the same flag, so their blocks stay identical.
-constexpr uint32_t kCommonWeightsBase = 6;
-
-tt::tt_metal::KernelDescriptor::RTArgList routed_expert_common_args(
-    Buffer* x,
-    Buffer* counts,
-    Buffer* global_expert_idx_table,
-    Buffer* start,
-    Buffer* output,
-    const std::vector<Tensor>& gate,
-    const std::vector<Tensor>& up,
-    const std::vector<Tensor>& down,
-    const std::vector<Tensor>& gate_biases,
-    const std::vector<Tensor>& up_biases,
-    const std::vector<Tensor>& down_biases,
-    bool fuse_bias,
-    bool weights_from_table) {
-    tt::tt_metal::KernelDescriptor::RTArgList args;
-    args.reserve(kCommonWeightsBase + (((weights_from_table ? 0 : 3) + (fuse_bias ? 3 : 0)) * gate.size()));
-    for (Buffer* buffer : {x, counts, global_expert_idx_table, start, output}) {
-        args.push_back(buffer);
-    }
-    args.push_back(0u);  // expert_offsets, set by append_far_run
-    if (!weights_from_table) {
-        for (const auto* role : {&gate, &up, &down}) {
-            for (const auto& tensor : *role) {
-                args.push_back(tensor.buffer());
-            }
-        }
-    }
-    if (fuse_bias) {
-        for (const auto* role : {&gate_biases, &up_biases, &down_biases}) {
-            for (const auto& tensor : *role) {
-                args.push_back(tensor.buffer());
-            }
-        }
-    }
-    return args;
-}
-
-}  // namespace
-}  // namespace ttnn::operations::experimental::quasar::deepseek_prefill::hybrid_routed_expert_ffn
-
-namespace ttnn::operations::experimental::quasar::deepseek_prefill::hybrid_routed_expert_ffn::fused {
-namespace {
-constexpr uint32_t TILE = tt::constants::TILE_HEIGHT;
-
-bool is_dram_interleaved(const Tensor& tensor) {
-    const auto& memory_config = tensor.memory_config();
-    return memory_config.buffer_type() == tt::tt_metal::BufferType::DRAM &&
-           memory_config.memory_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED;
-}
-
-bool is_dram_nd_sharded(const Tensor& tensor) {
-    const auto& memory_config = tensor.memory_config();
-    return memory_config.buffer_type() == tt::tt_metal::BufferType::DRAM && memory_config.created_with_nd_shard_spec();
-}
-
-void validate_device_tensor(const Tensor& tensor, const char* name) {
-    TT_FATAL(tensor.storage_type() == StorageType::DEVICE, "moe_fused_swiglu: {} must be on device", name);
-    TT_FATAL(tensor.is_allocated(), "moe_fused_swiglu: {} must have an allocated device buffer", name);
-}
-
-void validate_aux_shape(const Tensor& tensor, const char* name) {
-    const auto& shape = tensor.logical_shape();
-    TT_FATAL(
-        shape.rank() == 1 || (shape.rank() == 2 && shape[0] == 1),
-        "moe_fused_swiglu: {} must be 1D or shape (1, N), got {}",
-        name,
-        shape);
-    TT_FATAL(shape[-1] > 0, "moe_fused_swiglu: {} must not be empty", name);
-}
-
-using namespace tt::tt_metal;
-using tt::DataFormat;
-// The fused half's geometry is used as it ships, not copied: this op carries a modified BODY of
-// that implementation, but its blocking maths is the same maths, and a second copy is a second
-// thing to keep in step with upstream.
-namespace geo = ::ttnn::operations::experimental::quasar::deepseek_prefill::moe_fused_swiglu::geometry;
-
-bool stage_profile_enabled() {
-    const char* value = std::getenv("MOE_FUSED_SWIGLU_STAGE_PROFILE");
-    if (value == nullptr) {
-        return false;
-    }
-    const std::string_view setting(value);
-    return setting != "0" && setting != "false" && setting != "False" && setting != "off";
-}
-
-constexpr const char* KERNEL_ROOT =
-    "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/hybrid_routed_expert_ffn/device/kernels";
-
-std::pair<uint32_t, uint32_t> virtual_core(IDevice* device, uint32_t x, uint32_t y) {
-    const auto core = device->worker_core_from_logical_core(CoreCoord{x, y});
-    return {core.x, core.y};
-}
-
-// Host-side wire encoder for this operation's rotating multicasts. The device
-// kernels consume a NOC-ordered rectangle followed by row-major senders.
-std::vector<uint32_t> rotating_mcast_args(
-    IDevice* device, NOC noc, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
-    uint32_t xlo = UINT32_MAX;
-    uint32_t ylo = UINT32_MAX;
-    uint32_t xhi = 0;
-    uint32_t yhi = 0;
-    std::vector<std::pair<uint32_t, uint32_t>> senders;
-    senders.reserve((x1 - x0 + 1) * (y1 - y0 + 1));
-    for (uint32_t y = y0; y <= y1; ++y) {
-        for (uint32_t x = x0; x <= x1; ++x) {
-            const auto v = virtual_core(device, x, y);
-            xlo = std::min(xlo, v.first);
-            ylo = std::min(ylo, v.second);
-            xhi = std::max(xhi, v.first);
-            yhi = std::max(yhi, v.second);
-            senders.push_back(v);
-        }
-    }
-    std::vector<uint32_t> args;
-    args.reserve(4 + 2 * senders.size());
-    if (noc == NOC::NOC_1) {
-        args.insert(args.end(), {xhi, yhi, xlo, ylo});
-    } else {
-        args.insert(args.end(), {xlo, ylo, xhi, yhi});
-    }
-    for (const auto& sender : senders) {
-        args.push_back(sender.first);
-        args.push_back(sender.second);
-    }
-    return args;
-}
-
-std::array<uint32_t, 4> mcast_rect_args(IDevice* device, NOC noc, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
-    const auto args = rotating_mcast_args(device, noc, x0, y0, x1, y1);
-    return {args[0], args[1], args[2], args[3]};
-}
-
-std::array<uint32_t, 5> mcast_compile_time_args(
-    uint32_t data_ready_sem, uint32_t consumer_ready_sem, uint32_t receivers, bool handshake) {
-    return {receivers == 0 ? 0u : 1u, data_ready_sem, consumer_ready_sem, receivers, handshake ? 1u : 0u};
-}
-
-template <typename Range>
-void append(std::vector<uint32_t>& destination, const Range& source) {
-    destination.insert(destination.end(), source.begin(), source.end());
-}
-
-DataFormat format_for(
-    geo::FormatKey key, DataFormat weight_format, DataFormat output_format, DataFormat activation_format) {
-    switch (key) {
-        case geo::FormatKey::Bfp8: return DataFormat::Bfp8_b;
-        case geo::FormatKey::Bf16: return DataFormat::Float16_b;
-        case geo::FormatKey::Weight: return weight_format;
-        case geo::FormatKey::Out: return output_format;
-        case geo::FormatKey::U32: return DataFormat::UInt32;
-        case geo::FormatKey::XIn: return activation_format;
-    }
-    TT_THROW("moe_fused_swiglu: unknown CB format key");
-}
-
-std::vector<uint32_t> make_reader_ct(
-    const geo::Blocking& blocking,
-    const OperationArguments& operation_arguments,
-    bool activations_are_row_major,
-    bool phase_alias,
-    bool direct_write,
-    uint32_t activation_page,
-    uint32_t activation_slice,
-    uint32_t counts_page,
-    uint32_t idx_page,
-    uint32_t num_global_experts,
-    uint32_t start_page,
-    uint32_t row_capacity,
-    uint32_t weight_tile,
-    uint32_t bfp8_tile,
-    uint32_t wg_shard_w,
-    uint32_t wd_shard_w) {
-    return {
-        activations_are_row_major ? 0u : 1u,
-        operation_arguments.m_tiles,
-        operation_arguments.experts_per_chip,
-        blocking.emb_t,
-        blocking.hid_t,
-        blocking.kr_pad,
-        blocking.hn_pad,
-        blocking.ec_max,
-        blocking.wd_ec_max,
-        blocking.ec_group_max,
-        geo::M_BLOCK,
-        blocking.hgroups,
-        blocking.kgroups,
-        blocking.num_cores,
-        geo::SEM_GO,
-        geo::SEM_DATA,
-        geo::SEM_HSLICE,
-        geo::SEM_XSTAGED,
-        geo::SEM_H_RDY_BASE,
-        geo::SEM_H_FREE,
-        geo::SEM_WDSPLIT,
-        geo::SEM_HROW_FREE,
-        geo::SEM_PHASE_FREE,
-        phase_alias,
-        geo::H_ROUND_NOC1_MASK,
-        geo::SCATTER_ONE_SIGNAL,
-        activation_page,
-        activation_slice,
-        counts_page,
-        idx_page,
-        num_global_experts,
-        weight_tile,
-        bfp8_tile,
-        geo::MAILBOX_MAGIC,
-        blocking.wd_ahead,
-        blocking.m_eff_min,
-        geo::W_RESIDENT,
-        blocking.wd_resident,
-        blocking.wd_mrow_rounds && blocking.wd_resident,
-        blocking.wd_mgroups,
-        blocking.mgroup_rows,
-        geo::WD_MGROUP_MIN_BLOCKS,
-        blocking.gu_chunks,
-        geo::XPRIO,
-        blocking.hack_ahead,
-        blocking.depth_h,
-        blocking.depth_x,
-        blocking.wd_split,
-        wg_shard_w,
-        wd_shard_w,
-        blocking.gather_pages,
-        direct_write || operation_arguments.read_x_at_offset,
-        operation_arguments.read_x_at_offset,
-        start_page,
-        row_capacity,
-        operation_arguments.min_active_tokens,
-        operation_arguments.max_active_tokens,
-        geo::CB_X_IN,
-        geo::CB_X_TILES,
-        geo::CB_X_STAGE,
-        geo::CB_W_GATE,
-        geo::CB_W_DOWN,
-        geo::CB_H,
-        geo::CB_H_LOCAL,
-        geo::CB_IDX_SCRATCH,
-        geo::CB_COUNTS_SCRATCH,
-        geo::CB_GATHER_GATE,
-        geo::CB_GATHER_UP,
-        geo::CB_UP_ACC,
-        geo::CB_MAILBOX_COMPUTE,
-        geo::CB_MAILBOX_WRITER,
-    };
-}
-
-std::vector<uint32_t> make_writer_ct(
-    const geo::Blocking& blocking,
-    uint32_t experts_per_chip,
-    bool phase_alias,
-    bool direct_write,
-    uint32_t output_m_tiles,
-    uint32_t weight_tile,
-    uint32_t bfp8_tile,
-    uint32_t output_tile,
-    uint32_t wg_shard_w,
-    uint32_t wd_shard_w) {
-    return {
-        experts_per_chip,
-        blocking.emb_t,
-        blocking.hid_t,
-        blocking.kr_pad,
-        blocking.hn_pad,
-        blocking.ec_max,
-        blocking.wd_ec_max,
-        blocking.ec_group_max,
-        geo::M_BLOCK,
-        blocking.hgroups,
-        blocking.kgroups,
-        blocking.num_cores,
-        geo::SEM_GO,
-        geo::SEM_DATA,
-        geo::SEM_HSLICE,
-        geo::SEM_XSTAGED,
-        geo::SEM_H_RDY_BASE,
-        geo::SEM_H_FREE,
-        geo::SEM_WDSPLIT,
-        geo::SEM_PHASE_FREE,
-        geo::SEM_HROW_FREE,
-        phase_alias,
-        weight_tile,
-        bfp8_tile,
-        output_tile,
-        geo::MAILBOX_MAGIC,
-        blocking.m_eff_min,
-        geo::W_RESIDENT,
-        blocking.wd_resident,
-        blocking.gu_chunks,
-        geo::XPRIO,
-        blocking.wd_mrow_rounds && blocking.wd_resident,
-        blocking.wd_mgroups,
-        blocking.mgroup_rows,
-        geo::WD_MGROUP_MIN_BLOCKS,
-        blocking.depth_h,
-        geo::H_ROUND_NOC1_MASK,
-        geo::SCATTER_ONE_SIGNAL,
-        blocking.wd_split,
-        wg_shard_w,
-        wd_shard_w,
-        blocking.gather_pages,
-        phase_alias ? blocking.phase_cb_alias_pages(output_tile) : 0,
-        direct_write,
-        output_m_tiles,
-        geo::CB_W_UP,
-        geo::CB_W_DOWN,
-        geo::CB_OUT_TILES,
-        geo::CB_GATE_ACC,
-        geo::CB_UP_ACC,
-        geo::CB_GATHER_GATE,
-        geo::CB_GATHER_UP,
-        geo::CB_H_SLICE,
-        geo::CB_H_LOCAL,
-        geo::CB_H,
-        geo::CB_MAILBOX_WRITER,
-    };
-}
-
-std::vector<uint32_t> make_compute_ct(
-    const geo::Blocking& blocking, uint32_t experts_per_chip, bool activations_are_row_major) {
-    return {
-        experts_per_chip,
-        geo::M_BLOCK,
-        blocking.kr_pad,
-        blocking.hn_pad,
-        blocking.ec_max,
-        blocking.wd_ec_max,
-        blocking.ec_group_max,
-        blocking.hgroups,
-        blocking.kgroups,
-        blocking.hid_t,
-        activations_are_row_major ? 0u : 1u,
-        geo::OUT_SUBBLOCK_H_GU,
-        blocking.out_subblock_h_dn,
-        geo::OUT_SUBBLOCK_H_DN_MAX,
-        geo::MAILBOX_MAGIC,
-        blocking.m_eff_min,
-        blocking.depth_x,
-        blocking.hn_block,
-        blocking.wd_resident,
-        blocking.wd_mrow_rounds && blocking.wd_resident,
-        blocking.wd_mgroups,
-        blocking.mgroup_rows,
-        geo::WD_MGROUP_MIN_BLOCKS,
-        blocking.gu_chunks,
-        geo::ELTWISE_BLK,
-        geo::DEST_LIMIT,
-        blocking.gather_pages,
-        blocking.depth_h,
-        geo::CB_X_IN,
-        geo::CB_X_TILES,
-        geo::CB_X_STAGE,
-        geo::CB_MAILBOX_COMPUTE,
-        geo::CB_W_GATE,
-        geo::CB_W_UP,
-        geo::CB_W_DOWN,
-        geo::CB_GATE_ACC,
-        geo::CB_UP_ACC,
-        geo::CB_GATE_SILU,
-        geo::CB_H_LOCAL,
-        geo::CB_H,
-        geo::CB_OUT_INTERM,
-        geo::CB_OUT_TILES,
-        geo::CB_GATHER_GATE,
-        geo::CB_GATHER_UP,
-        geo::CB_SLICE_GATE,
-        geo::CB_SLICE_UP,
-        geo::CB_H_SLICE,
-        geo::CB_GATE_BIAS,
-        geo::CB_UP_BIAS,
-        geo::CB_DOWN_BIAS,
-    };
-}
-
-// A gate/up weight run is ONE NoC transaction only while it stays inside a single shard. The reader
-// and the writer walk each core's hidden slice in gu_chunk_w-wide chunks (read_weight_chunk in
-// kernels/moe_fused_swiglu_dataflow.hpp), so a shard width that does not tile that walk splits every
-// crossing chunk into two transactions -- correct, and half the coalescing an ND-sharded placement
-// exists to buy. Counted against the real walk rather than a divisibility rule, because hn_starts is
-// ragged whenever the hidden split is balanced.
-//
-// A warning, not a fatal: the width is the CALLER's, it is pinned to whatever grid the weights were
-// built for, and this op takes a core_grid per call -- a mismatch here is slow, never wrong.
-void warn_if_gate_up_shard_splits_runs(const geo::Blocking& blocking, uint32_t shard_w) {
-    if (shard_w == 0) {
-        return;
-    }
-    uint32_t split = 0;
-    uint32_t total = 0;
-    for (uint32_t x = 0; x < blocking.hgroups; ++x) {
-        for (uint32_t chunk = 0; chunk < blocking.gu_chunks; ++chunk) {
-            const uint32_t col0 = chunk * blocking.gu_chunk_w;
-            if (col0 >= blocking.hn_sizes[x]) {
-                continue;
-            }
-            const uint32_t width = std::min(blocking.gu_chunk_w, blocking.hn_sizes[x] - col0);
-            const uint32_t start = blocking.hn_starts[x] + col0;
-            ++total;
-            split += static_cast<uint32_t>(start / shard_w != (start + width - 1) / shard_w);
-        }
-    }
-    if (split != 0) {
-        log_warning(
-            tt::LogOp,
-            "moe_fused_swiglu: gate/up DRAM ND shard width {} tiles does not tile this grid's chunk "
-            "walk (hn_pad {}, chunk {} tiles): {} of {} weight reads per K-row cross a shard edge "
-            "and issue as two transactions",
-            shard_w,
-            blocking.hn_pad,
-            blocking.gu_chunk_w,
-            split,
-            total);
-    }
-}
-
-}  // namespace
-
-void append_to_descriptor(
-    tt::tt_metal::ProgramDescriptor& descriptor,
-    const OperationArguments& operation_arguments,
-    const TensorArguments& tensor_arguments,
-    Tensor& tensor_return_value) {
-    auto* device = tensor_arguments.activations.device();
-    const uint32_t hgroups = operation_arguments.grid_x;
-    const uint32_t kgroups = operation_arguments.grid_y;
-    // Rectangle-relative coordinates everywhere below; this shifts them onto the grid.
-    const uint32_t OY = operation_arguments.origin_y;
-    const uint32_t num_cores = hgroups * kgroups;
-    const CoreRangeSet all_cores{CoreRange({0, OY}, {hgroups - 1, OY + kgroups - 1})};
-
-    const uint32_t emb = tensor_arguments.activations.logical_shape()[-1];
-    const uint32_t hidden = tensor_arguments.w_gates[0].logical_shape()[-1];
-    const bool activations_are_row_major = tensor_arguments.activations.layout() == Layout::ROW_MAJOR;
-    const DataFormat weight_format = datatype_to_dataformat_converter(tensor_arguments.w_gates[0].dtype());
-    const DataFormat output_format = datatype_to_dataformat_converter(tensor_return_value.dtype());
-    const DataFormat activation_format = datatype_to_dataformat_converter(tensor_arguments.activations.dtype());
-    const uint32_t weight_tile = tile_size(weight_format);
-    const uint32_t bfp8_tile = tile_size(DataFormat::Bfp8_b);
-    const uint32_t bf16_tile = tile_size(DataFormat::Float16_b);
-    const uint32_t output_tile = tile_size(output_format);
-    const uint32_t kr_pad = ((emb / geo::TILE) + kgroups - 1) / kgroups;
-    const uint32_t activation_slice =
-        activations_are_row_major ? kr_pad * geo::TILE * tensor_arguments.activations.element_size() : bfp8_tile;
-    // The standalone op budgets against hal::get_max_worker_l1_unreserved_size() less a fixed
-    // L1_CB_RESERVE -- a static ceiling that assumes the device was opened with the largest possible
-    // worker L1, and so breaks outright once the allocator base rises. Here the shared arena IS the
-    // budget: it is what a core actually owns, it already excludes the kernel-config ring, and the
-    // merge lays these buffers into it. Budgeting against anything else lets the blocking pick a
-    // size the arena cannot hold.
-    const uint32_t l1_budget =
-        operation_arguments.l1_budget_bytes != 0 ? operation_arguments.l1_budget_bytes : hybrid_l1_arena_bytes(device);
-    TT_FATAL(l1_budget > 0, "moe_fused_swiglu: the shared L1 arena is empty");
-
-    geo::Blocking blocking(
-        hgroups,
-        kgroups,
-        emb,
-        hidden,
-        operation_arguments.m_tiles,
-        weight_tile,
-        bfp8_tile,
-        bf16_tile,
-        activation_slice,
-        l1_budget,
-        output_tile,
-        /*enable_phase_alias_=*/true,
-        activations_are_row_major,
-        operation_arguments.fuse_bias);
-
-    const bool direct_write = tensor_arguments.expert_region_offsets.has_value();
-    const Tensor& start_tensor = direct_write ? *tensor_arguments.expert_region_offsets : tensor_arguments.counts;
-    const uint32_t dram_alignment = tt::tt_metal::experimental::get_device_properties(*device).dram_alignment();
-    const uint32_t idx_page =
-        std::max<uint32_t>(tensor_arguments.global_expert_idx_table.mesh_buffer().aligned_page_size(), dram_alignment);
-    const uint32_t start_page = std::max<uint32_t>(start_tensor.mesh_buffer().aligned_page_size(), dram_alignment);
-    // aligned_page_size() is a 64-bit DeviceAddr, and a narrowing conversion inside a braced-init
-    // list is ill-formed, so the cast is what lets the three bounds share one std::max.
-    const uint32_t counts_page = std::max<uint32_t>(
-        {static_cast<uint32_t>(tensor_arguments.counts.mesh_buffer().aligned_page_size()), dram_alignment, start_page});
-    const bool phase_alias = blocking.phase_cb_alias(output_tile);
-    const uint64_t l1_need = blocking.l1_bytes(activations_are_row_major, output_tile, true);
-    TT_FATAL(
-        l1_need <= blocking.l1_budget,
-        "moe_fused_swiglu: needs {} bytes of CB L1 but budget is {} ({})",
-        l1_need,
-        blocking.l1_budget,
-        blocking.describe());
-
-    // With NEED_START the counts scratch holds two pages: counts, then `start` (the reader's
-    // COUNTS_BCAST fills both once per dispatch, so start no longer reuses the counts page).
-    const bool need_start = direct_write || operation_arguments.read_x_at_offset;
-    const uint32_t counts_scratch_bytes = need_start ? 2 * counts_page : counts_page;
-    for (const auto& allocation : blocking.cb_allocations(
-             activations_are_row_major, output_tile, idx_page, counts_scratch_bytes, /*aliases_enabled=*/true)) {
-        CBDescriptor cb_descriptor{
-            .total_size = allocation.total_size,
-            .core_ranges = all_cores,
-        };
-        for (const auto& view : allocation.views) {
-            cb_descriptor.format_descriptors.push_back(CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(view.index),
-                .data_format = format_for(view.format, weight_format, output_format, activation_format),
-                .page_size = view.page_size,
-            });
-        }
-        descriptor.cbs.push_back(std::move(cb_descriptor));
-    }
-
-    // The device kernels use fixed IDs because the mcast wire carries them as
-    // compile-time arguments. Descriptor IDs are explicit, so preserve that order.
-    for (uint32_t expected = 0; expected < geo::SEM_COUNT; ++expected) {
-        descriptor.semaphores.push_back(SemaphoreDescriptor{
-            .id = expected,
-            .core_type = tt::CoreType::WORKER,
-            .core_ranges = all_cores,
-            .initial_value = 0,
-        });
-    }
-
-    const auto x_mcast_ct =
-        mcast_compile_time_args(geo::SEM_X_BASE, geo::SEM_X_BASE + 1, hgroups - 1, /*handshake=*/true);
-    const auto h_mcast_ct =
-        mcast_compile_time_args(geo::SEM_H_BASE, geo::SEM_H_BASE + 1, num_cores - 1, /*handshake=*/true);
-    const auto h_mcast_noc1_args = mcast_rect_args(device, NOC::NOC_1, 0, OY, hgroups - 1, OY + kgroups - 1);
-
-    std::vector<std::array<uint32_t, 4>> h_group_rect_args(
-        (kgroups + blocking.mgroup_rows - 1) / blocking.mgroup_rows, {0, 0, 0, 0});
-    if (blocking.wd_mgroups) {
-        for (uint32_t group = 0; group < h_group_rect_args.size(); ++group) {
-            const uint32_t y0 = group * blocking.mgroup_rows;
-            h_group_rect_args[group] = mcast_rect_args(
-                device, NOC::NOC_0, 0, OY + y0, hgroups - 1, OY + std::min(y0 + blocking.mgroup_rows - 1, kgroups - 1));
-        }
-    }
-
-    // Every expert shares expert 0's layout (the device operation validates it), so ONE accessor
-    // layout descriptor per role serves the whole loop and only the base address varies.
-    const uint32_t wg = [&]() {
-        const uint32_t gate_width = geo::nd_shard_n_tiles(tensor_arguments.w_gates[0]);
-        const uint32_t up_width = geo::nd_shard_n_tiles(tensor_arguments.w_ups[0]);
-        // Both tensors are read through ONE compile-time width, so widths that disagree leave no
-        // correct value to take: a run sized to either one crosses the other's real shard boundary
-        // and would issue a single transaction spanning two banks.
-        TT_FATAL(
-            gate_width == up_width,
-            "moe_fused_swiglu: w_gate and w_up must share a weight placement; DRAM ND shard widths "
-            "are {} and {} tiles",
-            gate_width,
-            up_width);
-        return gate_width;
-    }();
-    // W_down carries no such check: its shard is deliberately WIDER than the ec slice one core
-    // reads, which costs nothing (a slice inside a shard is still one transaction) and keeps the
-    // shards-per-row count coprime with the bank count, which is what rotates a core's K-rows
-    // across all DRAM banks.
-    const uint32_t wd = geo::nd_shard_n_tiles(tensor_arguments.w_downs[0]);
-    warn_if_gate_up_shard_splits_runs(blocking, wg);
-    const uint32_t experts_per_chip = operation_arguments.experts_per_chip;
-
-    auto reader_ct = make_reader_ct(
-        blocking,
-        operation_arguments,
-        activations_are_row_major,
-        phase_alias,
-        direct_write,
-        tensor_arguments.activations.mesh_buffer().page_size(),
-        activation_slice,
-        std::max<uint32_t>(tensor_arguments.counts.mesh_buffer().aligned_page_size(), dram_alignment),
-        idx_page,
-        static_cast<uint32_t>(tensor_arguments.counts.logical_shape()[-1]),
-        start_page,
-        static_cast<uint32_t>(tensor_arguments.activations.padded_shape()[-2]),
-        weight_tile,
-        bfp8_tile,
-        wg,
-        wd);
-    append(reader_ct, x_mcast_ct);
-    append(reader_ct, h_mcast_ct);
-    for (auto* buffer :
-         {tensor_arguments.activations.buffer(),
-          tensor_arguments.w_gates[0].buffer(),
-          tensor_arguments.w_downs[0].buffer(),
-          tensor_arguments.counts.buffer(),
-          tensor_arguments.global_expert_idx_table.buffer(),
-          start_tensor.buffer()}) {
-        TensorAccessorArgs(buffer).append_to(reader_ct);
-    }
-    // Bias CB ids then the three bias accessors, appended last so every offset the reader already
-    // derives is unmoved. Only present when fuse_bias, which is in the program cache key.
-    if (operation_arguments.fuse_bias) {
-        reader_ct.push_back(geo::CB_GATE_BIAS);
-        reader_ct.push_back(geo::CB_UP_BIAS);
-        reader_ct.push_back(geo::CB_DOWN_BIAS);
-        for (auto* buffer :
-             {tensor_arguments.gate_biases[0].buffer(),
-              tensor_arguments.up_biases[0].buffer(),
-              tensor_arguments.down_biases[0].buffer()}) {
-            TensorAccessorArgs(buffer).append_to(reader_ct);
-        }
-    }
-
-    auto writer_ct = make_writer_ct(
-        blocking,
-        experts_per_chip,
-        phase_alias,
-        direct_write,
-        tensor_return_value.padded_shape()[-2] / geo::TILE,
-        weight_tile,
-        bfp8_tile,
-        output_tile,
-        wg,
-        wd);
-    for (auto* buffer :
-         {tensor_arguments.w_ups[0].buffer(), tensor_return_value.buffer(), tensor_arguments.w_downs[0].buffer()}) {
-        TensorAccessorArgs(buffer).append_to(writer_ct);
-    }
-    auto compute_ct = make_compute_ct(blocking, experts_per_chip, activations_are_row_major);
-
-    KernelDescriptor::Defines dataflow_defines{{"H_MCAST_POSTED", geo::H_MCAST_POSTED ? "1" : "0"}};
-    if (operation_arguments.fuse_bias) {
-        dataflow_defines.emplace_back("FUSE_BIAS", "1");
-    }
-    KernelDescriptor::Defines compute_defines;
-    if (stage_profile_enabled()) {
-        dataflow_defines.emplace_back("MOE_FUSED_SWIGLU_STAGE_PROFILE", "1");
-        compute_defines.emplace_back("MOE_FUSED_SWIGLU_STAGE_PROFILE", "1");
-    }
-
-    KernelDescriptor reader_descriptor{
-        .kernel_source = std::string(KERNEL_ROOT) + "/moe_fused_swiglu_reader.cpp",
-        .source_type = KernelDescriptor::SourceType::FILE_PATH,
-        .core_ranges = all_cores,
-        .compile_time_args = std::move(reader_ct),
-        .defines = dataflow_defines,
-        .config = ReaderConfigDescriptor{},
-    };
-    KernelDescriptor writer_descriptor{
-        .kernel_source = std::string(KERNEL_ROOT) + "/moe_fused_swiglu_writer.cpp",
-        .source_type = KernelDescriptor::SourceType::FILE_PATH,
-        .core_ranges = all_cores,
-        .compile_time_args = std::move(writer_ct),
-        .defines = std::move(dataflow_defines),
-        .config = WriterConfigDescriptor{},
-    };
-
-    const auto& compute_config = *operation_arguments.compute_kernel_config;
-    KernelDescriptor compute_descriptor{
-        .kernel_source = std::string(KERNEL_ROOT) + "/moe_fused_swiglu_compute.cpp",
-        .source_type = KernelDescriptor::SourceType::FILE_PATH,
-        .core_ranges = all_cores,
-        .compile_time_args = std::move(compute_ct),
-        .defines = std::move(compute_defines),
-        .config =
-            ComputeConfigDescriptor{
-                .math_fidelity = compute_config.math_fidelity,
-                .fp32_dest_acc_en = compute_config.fp32_dest_acc_en,
-                .dst_full_sync_en = compute_config.dst_full_sync_en,
-                .bfp8_pack_precise = true,
-                .math_approx_mode = compute_config.math_approx_mode,
-            },
-    };
-    // SwiGlu-OAI's SFPU helper is templated on the dst-accumulator mode, which only the host knows;
-    // SiTU-GLU reads DST_ACCUM_MODE itself and ignores this.
-    compute_descriptor.defines.emplace_back("FP32_DEST_ACC_EN", compute_config.fp32_dest_acc_en ? "1" : "0");
-    // Exactly one variant define, so each activation caches as its own program. The kernel #errors
-    // if both ever arrive.
-    if (operation_arguments.fuse_bias) {
-        compute_descriptor.defines.emplace_back("FUSE_BIAS", "1");
-    }
-    if (operation_arguments.activation == RoutedExpertActivation::SituGlu) {
-        compute_descriptor.defines.emplace_back("SITU_GLU", "1");
-    } else if (operation_arguments.activation == RoutedExpertActivation::SwiGluOai) {
-        compute_descriptor.defines.emplace_back("SWIGLU_OAI", "1");
-    }
-
-    // The reader rebuilds any grid core's coordinates from its own row's and column's lists, which
-    // holds only while virtual x depends on the column alone and virtual y on the row alone.
-    for (uint32_t y = 0; y < kgroups; ++y) {
-        for (uint32_t x = 0; x < hgroups; ++x) {
-            const auto v = virtual_core(device, x, OY + y);
-            TT_FATAL(
-                v.first == virtual_core(device, x, OY).first && v.second == virtual_core(device, 0, OY + y).second,
-                "moe_fused_swiglu: virtual coordinates of the {}x{} grid are not separable at ({}, {})",
-                hgroups,
-                kgroups,
-                x,
-                y);
-        }
-    }
-    const auto h_mcast_rect = mcast_rect_args(device, NOC::NOC_0, 0, OY, hgroups - 1, OY + kgroups - 1);
-
-    for (uint32_t y = 0; y < kgroups; ++y) {
-        for (uint32_t x = 0; x < hgroups; ++x) {
-            const CoreCoord core{x, OY + y};
-            const uint32_t index = y * hgroups + x;
-            const uint32_t group_index = (y % blocking.mgroup_rows) * hgroups + x;
-            KernelDescriptor::RTArgList reader_args;
-            const auto x_mcast_args = rotating_mcast_args(device, NOC::NOC_0, 0, OY + y, hgroups - 1, OY + y);
-            reader_args.reserve(
-                17 + 2 * kgroups + x_mcast_args.size() + h_mcast_rect.size() +
-                h_group_rect_args[y / blocking.mgroup_rows].size());
-            // Slots 1-5 and 16 once held buffer bases, which are common runtime args now (see
-            // routed_expert_common_args). Kept, zeroed, so the offsets after them stay put; plain values, so no
-            // binding re-patches them on a program-cache hit.
-            reader_args.push_back(0u);  // reserved runtime slot
-            for (uint32_t slot = 1; slot <= 5; ++slot) {
-                reader_args.push_back(0u);
-            }
-            reader_args.push_back(blocking.kr_sizes[y]);
-            reader_args.push_back(blocking.kr_starts[y]);
-            reader_args.push_back(blocking.hn_starts[x]);
-            reader_args.push_back(blocking.hn_sizes[x]);
-            reader_args.push_back(blocking.ec_sizes[index]);
-            reader_args.push_back(blocking.ec_starts[index]);
-            reader_args.push_back(blocking.ec_group_sizes[group_index]);
-            reader_args.push_back(blocking.ec_group_starts[group_index]);
-            reader_args.push_back(x);
-            reader_args.push_back(y);
-            reader_args.push_back(0u);  // 16, start: a common runtime arg
-            for (uint32_t row = 0; row < kgroups; ++row) {
-                const auto [vx, vy] = virtual_core(device, x, OY + row);
-                reader_args.push_back(vx);
-                reader_args.push_back(vy);
-            }
-            reader_args.append(x_mcast_args);
-            for (const uint32_t arg : h_mcast_rect) {
-                reader_args.push_back(arg);
-            }
-            for (const uint32_t arg : h_group_rect_args[y / blocking.mgroup_rows]) {
-                reader_args.push_back(arg);
-            }
-            reader_descriptor.emplace_runtime_args(core, reader_args);
-
-            KernelDescriptor::RTArgList writer_args;
-            writer_args.reserve(17 + 2 * kgroups + 4);
-            writer_args.push_back(0u);  // reserved runtime slot
-            // Slots 1-3 once held buffer bases (2 the output), common runtime args now; kept, zeroed.
-            writer_args.push_back(0u);
-            writer_args.push_back(0u);
-            writer_args.push_back(0u);
-            writer_args.push_back(blocking.kr_sizes[y]);
-            writer_args.push_back(blocking.kr_starts[y]);
-            writer_args.push_back(blocking.hn_starts[x]);
-            writer_args.push_back(blocking.hn_sizes[x]);
-            writer_args.push_back(blocking.ec_sizes[index]);
-            writer_args.push_back(blocking.ec_starts[index]);
-            writer_args.push_back(blocking.ec_group_sizes[group_index]);
-            writer_args.push_back(blocking.ec_group_starts[group_index]);
-            writer_args.push_back(x);
-            writer_args.push_back(y);
-            writer_args.push_back(x % kgroups);
-            const auto [diag_x, diag_y] = virtual_core(device, y, OY + y);
-            writer_args.push_back(diag_x);
-            writer_args.push_back(diag_y);
-            for (uint32_t row = 0; row < kgroups; ++row) {
-                const auto [vx, vy] = virtual_core(device, x, OY + row);
-                writer_args.push_back(vx);
-                writer_args.push_back(vy);
-            }
-            for (uint32_t arg = 0; arg < 4; ++arg) {
-                writer_args.push_back(h_mcast_noc1_args[arg]);
-            }
-            writer_descriptor.emplace_runtime_args(core, writer_args);
-
-            compute_descriptor.emplace_runtime_args(
-                core,
-                {0,
-                 blocking.kr_sizes[y],
-                 blocking.hn_sizes[x],
-                 blocking.ec_sizes[index],
-                 blocking.ec_group_sizes[group_index],
-                 x,
-                 y});
-        }
-    }
-
-    const auto common_args = routed_expert_common_args(
-        tensor_arguments.activations.buffer(),
-        tensor_arguments.counts.buffer(),
-        tensor_arguments.global_expert_idx_table.buffer(),
-        start_tensor.buffer(),
-        tensor_return_value.buffer(),
-        tensor_arguments.w_gates,
-        tensor_arguments.w_ups,
-        tensor_arguments.w_downs,
-        tensor_arguments.gate_biases,
-        tensor_arguments.up_biases,
-        tensor_arguments.down_biases,
-        operation_arguments.fuse_bias,
-        operation_arguments.weights_from_table);
-    reader_descriptor.emplace_common_runtime_args(common_args);
-    writer_descriptor.emplace_common_runtime_args(common_args);
-
-    descriptor.kernels.push_back(std::move(reader_descriptor));
-    descriptor.kernels.push_back(std::move(writer_descriptor));
-    descriptor.kernels.push_back(std::move(compute_descriptor));
-}
-
-void validate(const OperationArguments& operation_arguments, const TensorArguments& tensor_arguments) {
-    TT_FATAL(
-        tensor_arguments.w_gates.size() == operation_arguments.experts_per_chip &&
-            tensor_arguments.w_ups.size() == operation_arguments.experts_per_chip &&
-            tensor_arguments.w_downs.size() == operation_arguments.experts_per_chip,
-        "moe_fused_swiglu: weight lists must hold experts_per_chip ({}) entries (got {}, {}, {})",
-        operation_arguments.experts_per_chip,
-        tensor_arguments.w_gates.size(),
-        tensor_arguments.w_ups.size(),
-        tensor_arguments.w_downs.size());
-    std::vector<std::pair<std::string, const Tensor*>> device_tensors{
-        {"activations", &tensor_arguments.activations},
-        {"counts", &tensor_arguments.counts},
-        {"global_expert_idx_table", &tensor_arguments.global_expert_idx_table}};
-    for (uint32_t e = 0; e < operation_arguments.experts_per_chip; ++e) {
-        device_tensors.emplace_back(fmt::format("w_gate[{}]", e), &tensor_arguments.w_gates[e]);
-        device_tensors.emplace_back(fmt::format("w_up[{}]", e), &tensor_arguments.w_ups[e]);
-        device_tensors.emplace_back(fmt::format("w_down[{}]", e), &tensor_arguments.w_downs[e]);
-    }
-    for (const auto& [name_str, tensor_ptr] : device_tensors) {
-        const char* name = name_str.c_str();
-        const Tensor& tensor = *tensor_ptr;
-        validate_device_tensor(tensor, name);
-        TT_FATAL(
-            tensor.device() == tensor_arguments.activations.device(),
-            "moe_fused_swiglu: {} must be on the activations device",
-            name);
-    }
-
-    const auto& activation_shape = tensor_arguments.activations.logical_shape();
-    TT_FATAL(
-        activation_shape.rank() == 2 || activation_shape.rank() == 4,
-        "moe_fused_swiglu: activations must have rank 2 or 4, got {}",
-        activation_shape.rank());
-    if (activation_shape.rank() == 4) {
-        TT_FATAL(
-            activation_shape[0] == 1 && activation_shape[1] == 1,
-            "moe_fused_swiglu: rank-4 activations leading dimensions must be (1, 1), got ({}, {})",
-            activation_shape[0],
-            activation_shape[1]);
-    }
-    TT_FATAL(
-        activation_shape[-2] % TILE == 0,
-        "moe_fused_swiglu: activation capacity ({}) must be tile-aligned",
-        activation_shape[-2]);
-    const bool activations_are_row_major = tensor_arguments.activations.layout() == tt::tt_metal::Layout::ROW_MAJOR;
-    const bool activations_are_tiled = tensor_arguments.activations.layout() == tt::tt_metal::Layout::TILE;
-    TT_FATAL(
-        (activations_are_row_major && tensor_arguments.activations.dtype() == tt::tt_metal::DataType::BFLOAT16) ||
-            (activations_are_tiled && tensor_arguments.activations.dtype() == tt::tt_metal::DataType::BFLOAT8_B),
-        "moe_fused_swiglu: activations must be BFLOAT16 ROW_MAJOR or BFLOAT8_B TILE "
-        "(got dtype {}, layout {})",
-        tensor_arguments.activations.dtype(),
-        tensor_arguments.activations.layout());
-    TT_FATAL(
-        is_dram_interleaved(tensor_arguments.activations), "moe_fused_swiglu: activations must be DRAM interleaved");
-
-    const auto& gate_shape = tensor_arguments.w_gates[0].logical_shape();
-    const auto& up_shape = tensor_arguments.w_ups[0].logical_shape();
-    const auto& down_shape = tensor_arguments.w_downs[0].logical_shape();
-    std::vector<std::pair<std::string, const Tensor*>> weights;
-    for (uint32_t e = 0; e < operation_arguments.experts_per_chip; ++e) {
-        weights.emplace_back(fmt::format("w_gate[{}]", e), &tensor_arguments.w_gates[e]);
-        weights.emplace_back(fmt::format("w_up[{}]", e), &tensor_arguments.w_ups[e]);
-        weights.emplace_back(fmt::format("w_down[{}]", e), &tensor_arguments.w_downs[e]);
-    }
-    for (const auto& [name_str, weight_ptr] : weights) {
-        const char* name = name_str.c_str();
-        const Tensor& weight = *weight_ptr;
-        TT_FATAL(weight.logical_shape().rank() == 2, "moe_fused_swiglu: {} must have rank 2", name);
-        TT_FATAL(weight.layout() == tt::tt_metal::Layout::TILE, "moe_fused_swiglu: {} must be TILE layout", name);
-        TT_FATAL(
-            weight.dtype() == tt::tt_metal::DataType::BFLOAT4_B ||
-                weight.dtype() == tt::tt_metal::DataType::BFLOAT8_B ||
-                weight.dtype() == tt::tt_metal::DataType::BFLOAT16,
-            "moe_fused_swiglu: {} dtype must be BFLOAT4_B, BFLOAT8_B, or BFLOAT16 (got {})",
-            name,
-            weight.dtype());
-        TT_FATAL(
-            is_dram_interleaved(weight) || is_dram_nd_sharded(weight),
-            "moe_fused_swiglu: {} must be DRAM interleaved or DRAM ND-sharded",
-            name);
-    }
-    // One program serves every expert, so a single accessor layout descriptor per role must fit
-    // them all: shape and dtype are pinned to expert 0 and only the base address varies.
-    const auto weights_dtype = tensor_arguments.w_gates[0].dtype();
-    for (const auto& [name_str, weight_ptr] : weights) {
-        TT_FATAL(
-            weight_ptr->dtype() == weights_dtype,
-            "moe_fused_swiglu: {} dtype {} must match w_gate[0] ({})",
-            name_str,
-            weight_ptr->dtype(),
-            weights_dtype);
-    }
-    for (uint32_t e = 1; e < operation_arguments.experts_per_chip; ++e) {
-        TT_FATAL(
-            tensor_arguments.w_gates[e].logical_shape() == gate_shape &&
-                tensor_arguments.w_ups[e].logical_shape() == up_shape &&
-                tensor_arguments.w_downs[e].logical_shape() == down_shape,
-            "moe_fused_swiglu: expert {} weight shapes must match expert 0",
-            e);
-        // The bank walk lives in the accessor layout descriptor, not in the base address, so an
-        // expert placed differently would be read through expert 0's page->bank map and give
-        // silently wrong numbers rather than fail.
-        TT_FATAL(
-            tensor_arguments.w_gates[e].memory_config() == tensor_arguments.w_gates[0].memory_config() &&
-                tensor_arguments.w_ups[e].memory_config() == tensor_arguments.w_ups[0].memory_config() &&
-                tensor_arguments.w_downs[e].memory_config() == tensor_arguments.w_downs[0].memory_config(),
-            "moe_fused_swiglu: expert {} weight memory configs must match expert 0",
-            e);
-    }
-    TT_FATAL(
-        gate_shape == up_shape,
-        "moe_fused_swiglu: gate and up shapes must match (got {} and {})",
-        gate_shape,
-        up_shape);
-    TT_FATAL(
-        gate_shape[-2] == activation_shape[-1],
-        "moe_fused_swiglu: gate K ({}) must equal activation embedding ({})",
-        gate_shape[-2],
-        activation_shape[-1]);
-    TT_FATAL(
-        down_shape[-2] == gate_shape[-1],
-        "moe_fused_swiglu: down K ({}) must equal gate/up hidden ({})",
-        down_shape[-2],
-        gate_shape[-1]);
-    TT_FATAL(
-        down_shape[-1] == activation_shape[-1],
-        "moe_fused_swiglu: down N ({}) must equal activation embedding ({})",
-        down_shape[-1],
-        activation_shape[-1]);
-    TT_FATAL(
-        activation_shape[-1] % TILE == 0 && gate_shape[-1] % TILE == 0,
-        "moe_fused_swiglu: embedding ({}) and hidden ({}) must be tile-aligned",
-        activation_shape[-1],
-        gate_shape[-1]);
-
-    for (const auto& [name, aux] : std::initializer_list<std::pair<const char*, const Tensor&>>{
-             {"counts", tensor_arguments.counts},
-             {"global_expert_idx_table", tensor_arguments.global_expert_idx_table}}) {
-        TT_FATAL(aux.dtype() == tt::tt_metal::DataType::UINT32, "moe_fused_swiglu: {} must be UINT32", name);
-        TT_FATAL(aux.layout() == tt::tt_metal::Layout::ROW_MAJOR, "moe_fused_swiglu: {} must be ROW_MAJOR", name);
-        TT_FATAL(is_dram_interleaved(aux), "moe_fused_swiglu: {} must be DRAM interleaved", name);
-        validate_aux_shape(aux, name);
-    }
-    TT_FATAL(
-        operation_arguments.experts_per_chip <= tensor_arguments.global_expert_idx_table.logical_shape()[-1],
-        "moe_fused_swiglu: experts_per_chip {} exceeds idx table length {}",
-        operation_arguments.experts_per_chip,
-        tensor_arguments.global_expert_idx_table.logical_shape()[-1]);
-    TT_FATAL(operation_arguments.m_tiles > 0, "moe_fused_swiglu: input_m_tiles must be positive");
-    TT_FATAL(
-        operation_arguments.m_tiles <= tensor_arguments.activations.padded_shape()[-2] / TILE,
-        "moe_fused_swiglu: input_m_tiles {} exceeds activation capacity {} tiles",
-        operation_arguments.m_tiles,
-        tensor_arguments.activations.padded_shape()[-2] / TILE);
-    // An inverted band drops every expert down the same count-0 path a genuine skip takes, so the
-    // op would run to completion and write nothing rather than fail.
-    TT_FATAL(
-        operation_arguments.min_active_tokens <= operation_arguments.max_active_tokens,
-        "moe_fused_swiglu: active-token band is inverted: min_active_tokens {} > max_active_tokens {}",
-        operation_arguments.min_active_tokens,
-        operation_arguments.max_active_tokens);
-    TT_FATAL(
-        operation_arguments.grid_x >= operation_arguments.grid_y && operation_arguments.grid_y >= 2,
-        "moe_fused_swiglu: core grid must have columns >= rows >= 2, got {}x{}",
-        operation_arguments.grid_x,
-        operation_arguments.grid_y);
-    const auto available_grid = tensor_arguments.activations.device()->compute_with_storage_grid_size();
-    TT_FATAL(
-        operation_arguments.grid_x <= available_grid.x && operation_arguments.grid_y <= available_grid.y,
-        "moe_fused_swiglu: requested grid {}x{} exceeds device grid {}x{}",
-        operation_arguments.grid_x,
-        operation_arguments.grid_y,
-        available_grid.x,
-        available_grid.y);
-    TT_FATAL(
-        operation_arguments.activation == RoutedExpertActivation::Silu ||
-            operation_arguments.activation == RoutedExpertActivation::SituGlu ||
-            operation_arguments.activation == RoutedExpertActivation::SwiGluOai,
-        "moe_fused_swiglu: activation must be RoutedExpertActivation::Silu, "
-        "RoutedExpertActivation::SituGlu or RoutedExpertActivation::SwiGluOai");
-    // All three or none: biasing some projections and not others is wrong numbers with no error.
-    const auto& gate_biases = tensor_arguments.gate_biases;
-    const auto& up_biases = tensor_arguments.up_biases;
-    const auto& down_biases = tensor_arguments.down_biases;
-    TT_FATAL(
-        gate_biases.empty() == up_biases.empty() && gate_biases.empty() == down_biases.empty(),
-        "moe_fused_swiglu: gate/up/down biases must all be supplied or all be omitted, got {}/{}/{}",
-        gate_biases.size(),
-        up_biases.size(),
-        down_biases.size());
-    if (!gate_biases.empty()) {
-        TT_FATAL(
-            gate_biases.size() == operation_arguments.experts_per_chip &&
-                up_biases.size() == operation_arguments.experts_per_chip &&
-                down_biases.size() == operation_arguments.experts_per_chip,
-            "moe_fused_swiglu: expected one bias per local expert ({}), got {}/{}/{}",
-            operation_arguments.experts_per_chip,
-            gate_biases.size(),
-            up_biases.size(),
-            down_biases.size());
-        // SiLU's kernel path has no bias branch: it applies the activation on the packer thread of
-        // the gate reduce, where there is no spare pass to add a bias into.
-        TT_FATAL(
-            operation_arguments.activation != RoutedExpertActivation::Silu,
-            "moe_fused_swiglu: expert biases require RoutedExpertActivation::SituGlu or "
-            "RoutedExpertActivation::SwiGluOai; the SiLU path has no bias branch");
-        // The CB layout reuses the bf16 tile for all three bias CBs rather than threading a bias
-        // format through it, so the tensors have to actually be bf16. The reader fetches bias tile
-        // `col` of tile-row 0 by page id, so each bias must also be one TILE row of exactly its
-        // projection's N in DRAM; any other layout or shape reads the wrong pages silently.
-        for (const auto& [list_name, list, expected_n] :
-             std::initializer_list<std::tuple<const char*, const std::vector<Tensor>&, uint32_t>>{
-                 {"gate_bias", gate_biases, static_cast<uint32_t>(gate_shape[-1])},
-                 {"up_bias", up_biases, static_cast<uint32_t>(up_shape[-1])},
-                 {"down_bias", down_biases, static_cast<uint32_t>(down_shape[-1])}}) {
-            for (uint32_t e = 0; e < list.size(); ++e) {
-                const Tensor& bias = list[e];
-                const std::string name = fmt::format("{}[{}]", list_name, e);
-                validate_device_tensor(bias, name.c_str());
-                TT_FATAL(
-                    bias.dtype() == tt::tt_metal::DataType::BFLOAT16,
-                    "moe_fused_swiglu: expert biases must be BFLOAT16, got {}",
-                    bias.dtype());
-                TT_FATAL(bias.layout() == tt::tt_metal::Layout::TILE, "moe_fused_swiglu: {} must be TILE layout", name);
-                TT_FATAL(is_dram_interleaved(bias), "moe_fused_swiglu: {} must be DRAM interleaved", name);
-                const auto& shape = bias.logical_shape();
-                TT_FATAL(
-                    static_cast<uint32_t>(shape[-1]) == expected_n && shape.volume() == expected_n,
-                    "moe_fused_swiglu: {} logical shape {} must be a single row of its projection N ({})",
-                    name,
-                    shape,
-                    expected_n);
-            }
-        }
-    }
-
-    TT_FATAL(
-        operation_arguments.output_dtype == tt::tt_metal::DataType::BFLOAT8_B ||
-            operation_arguments.output_dtype == tt::tt_metal::DataType::BFLOAT16,
-        "moe_fused_swiglu: output dtype must be BFLOAT8_B or BFLOAT16");
-    TT_FATAL(
-        operation_arguments.output_memory_config.buffer_type() == tt::tt_metal::BufferType::DRAM &&
-            operation_arguments.output_memory_config.memory_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED,
-        "moe_fused_swiglu: output must be DRAM interleaved");
-    TT_FATAL(
-        operation_arguments.compute_kernel_config.has_value(),
-        "moe_fused_swiglu: compute kernel configuration must be resolved before launching the primitive");
-    const auto& compute_config = *operation_arguments.compute_kernel_config;
-    TT_FATAL(
-        !compute_config.fp32_dest_acc_en,
-        "moe_fused_swiglu: fp32_dest_acc_en is unsupported because the kernel blocking requires eight DEST tiles");
-    TT_FATAL(
-        !compute_config.packer_l1_acc,
-        "moe_fused_swiglu: packer_l1_acc is managed explicitly inside the fused kernel and must be false");
-    TT_FATAL(
-        !compute_config.dst_full_sync_en,
-        "moe_fused_swiglu: dst_full_sync_en is unsupported by the BF16 row-major tilize path");
-
-    const bool direct_write = tensor_arguments.expert_region_offsets.has_value();
-    TT_FATAL(
-        !operation_arguments.read_x_at_offset || direct_write,
-        "moe_fused_swiglu: read_x_at_offset requires expert_region_offsets");
-    if (direct_write) {
-        const auto& offsets = *tensor_arguments.expert_region_offsets;
-        validate_device_tensor(offsets, "expert_region_offsets");
-        TT_FATAL(
-            offsets.device() == tensor_arguments.activations.device(),
-            "moe_fused_swiglu: expert_region_offsets must use the activations device");
-        TT_FATAL(
-            offsets.dtype() == tt::tt_metal::DataType::UINT32 && offsets.layout() == tt::tt_metal::Layout::ROW_MAJOR &&
-                is_dram_interleaved(offsets),
-            "moe_fused_swiglu: expert_region_offsets must be UINT32 ROW_MAJOR DRAM interleaved");
-        const auto& offsets_shape = offsets.logical_shape();
-        validate_aux_shape(offsets, "expert_region_offsets");
-        TT_FATAL(
-            offsets_shape[-1] == tensor_arguments.counts.logical_shape()[-1],
-            "moe_fused_swiglu: expert_region_offsets length {} must equal counts length {}",
-            offsets_shape[-1],
-            tensor_arguments.counts.logical_shape()[-1]);
-        TT_FATAL(tensor_arguments.optional_output.has_value(), "moe_fused_swiglu: direct-write mode requires output");
-    }
-
-    if (tensor_arguments.optional_output.has_value()) {
-        const auto& output = *tensor_arguments.optional_output;
-        validate_device_tensor(output, "output");
-        TT_FATAL(
-            output.device() == tensor_arguments.activations.device(),
-            "moe_fused_swiglu: output must use the activations device");
-        TT_FATAL(output.layout() == tt::tt_metal::Layout::TILE, "moe_fused_swiglu: output must be TILE layout");
-        TT_FATAL(
-            output.dtype() == operation_arguments.output_dtype,
-            "moe_fused_swiglu: output dtype contradicts dtype argument");
-        TT_FATAL(
-            output.memory_config() == operation_arguments.output_memory_config,
-            "moe_fused_swiglu: output memory config contradicts memory_config argument");
-        TT_FATAL(
-            output.logical_shape().rank() == activation_shape.rank(),
-            "moe_fused_swiglu: output rank {} must match activation rank {}",
-            output.logical_shape().rank(),
-            activation_shape.rank());
-        if (activation_shape.rank() == 4) {
-            TT_FATAL(
-                output.logical_shape()[0] == activation_shape[0] && output.logical_shape()[1] == activation_shape[1],
-                "moe_fused_swiglu: output leading dimensions ({}, {}) must match activations ({}, {})",
-                output.logical_shape()[0],
-                output.logical_shape()[1],
-                activation_shape[0],
-                activation_shape[1]);
-        }
-        TT_FATAL(
-            output.logical_shape()[-1] == activation_shape[-1],
-            "moe_fused_swiglu: output embedding {} must equal activation embedding {}",
-            output.logical_shape()[-1],
-            activation_shape[-1]);
-        TT_FATAL(output.logical_shape()[-2] % TILE == 0, "moe_fused_swiglu: output rows must be tile-aligned");
-        if (direct_write) {
-            TT_FATAL(
-                output.logical_shape()[-2] >= activation_shape[-2],
-                "moe_fused_swiglu: shared output rows {} must be >= activation rows {}",
-                output.logical_shape()[-2],
-                activation_shape[-2]);
-        } else {
-            TT_FATAL(
-                output.logical_shape() == activation_shape,
-                "moe_fused_swiglu: output shape {} must equal activation shape {} outside direct-write mode",
-                output.logical_shape(),
-                activation_shape);
-        }
-        std::vector<std::pair<std::string, const Tensor*>> alias_candidates{
-            {"activations", &tensor_arguments.activations},
-            {"counts", &tensor_arguments.counts},
-            {"global_expert_idx_table", &tensor_arguments.global_expert_idx_table}};
-        for (uint32_t e = 0; e < operation_arguments.experts_per_chip; ++e) {
-            alias_candidates.emplace_back(fmt::format("w_gate[{}]", e), &tensor_arguments.w_gates[e]);
-            alias_candidates.emplace_back(fmt::format("w_up[{}]", e), &tensor_arguments.w_ups[e]);
-            alias_candidates.emplace_back(fmt::format("w_down[{}]", e), &tensor_arguments.w_downs[e]);
-        }
-        for (const auto& [name, tensor] : alias_candidates) {
-            TT_FATAL(
-                output.mesh_buffer().address() != tensor->mesh_buffer().address(),
-                "moe_fused_swiglu: output must not alias {}; device readers can overlap output writeback",
-                name);
-        }
-        if (tensor_arguments.expert_region_offsets.has_value()) {
-            TT_FATAL(
-                output.mesh_buffer().address() != tensor_arguments.expert_region_offsets->mesh_buffer().address(),
-                "moe_fused_swiglu: output must not alias expert_region_offsets");
-        }
-    }
-}
-}  // namespace ttnn::operations::experimental::quasar::deepseek_prefill::hybrid_routed_expert_ffn::fused
+#include "ttnn/operation.hpp"
+#include "ttnn/operations/experimental/quasar/deepseek_prefill/moe_fused_swiglu/device/moe_fused_swiglu_device_operation.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 namespace ttnn::operations::experimental::quasar::deepseek_prefill::hybrid_routed_expert_ffn::unified {
 
 namespace {
+constexpr uint32_t TILE = tt::constants::TILE_HEIGHT;
+
 bool is_dram_interleaved(const ttnn::Tensor& t) {
     const auto& mem = t.memory_config();
     return mem.buffer_type() == tt::tt_metal::BufferType::DRAM &&
@@ -1250,66 +72,63 @@ bool is_dram_nd_sharded_by_tile_rows(const ttnn::Tensor& t) {
     return shard_shape[-2] >= tt::constants::TILE_HEIGHT && shard_shape[-2] % tt::constants::TILE_HEIGHT == 0 &&
            shard_shape[-1] % tt::constants::TILE_WIDTH == 0;
 }
-constexpr uint32_t TILE = tt::constants::TILE_HEIGHT;
 
-// CB index allocation (kept stable across kernels via named compile-time args).
-//
-// Offset past the fused half's block: both halves run on the same cores, and a CB index is
-// one slot of that core's cb_interface array -- sharing an index would be one FIFO driven by
-// both. Blackhole has 64 slots, so 25 + 20 fit side by side.
-//
-// Nothing downstream hardcodes these: every kernel takes its CB ids as compile-time args.
-// One past the fused half's highest circular-buffer index, so the unified half's block starts
-// clear of it: both halves run on the same cores, and a shared cb_interface slot would have one
-// half reading the other's buffer. Lives here rather than with the fused geometry because it is
-// a property of the UNION, not of that op -- it must track upstream's highest index.
-constexpr uint32_t CB_BASE =
-    ::ttnn::operations::experimental::quasar::deepseek_prefill::moe_fused_swiglu::geometry::CB_DOWN_BIAS + 1;
-// Tilize-once output: the helper asserts its CB index is below 32 (see CB_X_RM), so it takes
-// the base slot. CB_IN0_X is no longer a tilize operand and moves above the 25..31 block.
-constexpr uint32_t CB_X_TILIZED = CB_BASE + 0;
-constexpr uint32_t CB_IN0_X = CB_BASE + 20;
-constexpr uint32_t CB_IN1_GATE = CB_BASE + 16;
-constexpr uint32_t CB_IN1_UP = CB_BASE + 2;
-constexpr uint32_t CB_IN1_DOWN = CB_BASE + 3;
-constexpr uint32_t CB_GATE_INT = CB_BASE + 4;
-constexpr uint32_t CB_UP_INT = CB_BASE + 5;
-constexpr uint32_t CB_ACTIVATED = CB_BASE + 6;
-constexpr uint32_t CB_PARTIALS_GU = CB_BASE + 7;
-constexpr uint32_t CB_PARTIALS_D = CB_BASE + 8;
-constexpr uint32_t CB_OUT = CB_BASE + 9;
-constexpr uint32_t CB_COUNTS_SCRATCH = CB_BASE + 10;
-constexpr uint32_t CB_IDX_SCRATCH = CB_BASE + 11;
-constexpr uint32_t CB_IN0_DOWN_FULL = CB_BASE + 12;
+using tt::tt_metal::DFBSpecName;
+using tt::tt_metal::KernelSpecName;
+using tt::tt_metal::SemaphoreSpecName;
+using tt::tt_metal::TensorParamName;
+
+const KernelSpecName READER{"reader"};
+const KernelSpecName WRITER{"writer"};
+const KernelSpecName COMPUTE{"compute"};
+
+const DFBSpecName CB_IN0_X{"in0_x"};
+const DFBSpecName CB_IN1_GATE{"in1_gate"};
+const DFBSpecName CB_IN1_UP{"in1_up"};
+const DFBSpecName CB_IN1_DOWN{"in1_down"};
+const DFBSpecName CB_GATE_INT{"gate_intermed"};
+const DFBSpecName CB_ACTIVATED{"activated"};
+const DFBSpecName CB_PARTIALS_GU{"mm_partials_gu"};
+const DFBSpecName CB_PARTIALS_D{"mm_partials_d"};
+const DFBSpecName CB_OUT{"out"};
+const DFBSpecName CB_COUNTS_SCRATCH{"counts_scratch"};
+const DFBSpecName CB_IDX_SCRATCH{"idx_scratch"};
+const DFBSpecName CB_IN0_DOWN_FULL{"in0_down_full"};
 // Second gate/up matmul partials CB. With the fused gate+up phase, each
 // K-block accumulates simultaneously into partials_gu (gate matmul) and
 // partials_up (up matmul) using the SAME shared x K-block — one x read
 // per K-block feeds both matmuls instead of two.
-constexpr uint32_t CB_PARTIALS_UP = CB_BASE + 13;
-// CB_BASE + 14 is unused: the writer once had its own `start` scratch there.
+const DFBSpecName CB_PARTIALS_UP{"mm_partials_up"};
 // The `start` (expert_region_offsets) scratch, shared by reader and writer: the
 // reader offsets its x reads by start[global_id] and the writer adds
 // start[global_id]/TILE tile-rows to every output row. The reader's counts
 // broadcast fills it once on every core, before the counts push the writer
 // waits on; neither RISC writes it afterwards.
-constexpr uint32_t CB_START_SCRATCH_READER = CB_BASE + 15;
+const DFBSpecName CB_START_SCRATCH_READER{"start_scratch"};
 // Row-major bf16 staging for x when x_is_row_major: the reader fills it with
 // row-major sticks and the compute kernel tilizes it to bf8_b into CB_IN0_X.
 // Allocated ONLY in row-major mode (unlike the tiny start scratches, this is a
 // full per-K-block bf16 block, so allocating it unconditionally would grow the
-// bf8_b path's L1). The CT-arg index is passed either way; the CB just isn't
-// created (and never touched by the kernels) when x is already TILE.
-// Swapped down out of the +16 slot it would otherwise take: tilize_helpers.inl asserts both
-// the tilize input (this) and its output (CB_X_TILIZED) are below CB index 32, which is stricter
-// than the 64 slots the hardware has, and the fused block already occupies 0..24.
-constexpr uint32_t CB_X_RM = CB_BASE + 1;
+// bf8_b path's L1). Not bound (and never touched by the kernels) when x is
+// already TILE.
+const DFBSpecName CB_X_RM{"x_rm"};
 // Optional per-expert projection biases (gpt-oss, FUSE_BIAS). Each holds this
 // core's N-column slice of the (1, N) bias, read once by the reader and added
 // by the compute kernel (gate/up before the activation, down after the down
 // matmul). Allocated only when op.fuse_bias.
-constexpr uint32_t CB_GATE_BIAS = CB_BASE + 17;
-constexpr uint32_t CB_UP_BIAS = CB_BASE + 18;
-constexpr uint32_t CB_DOWN_BIAS = CB_BASE + 19;
+const DFBSpecName CB_GATE_BIAS{"gate_bias"};
+const DFBSpecName CB_UP_BIAS{"up_bias"};
+const DFBSpecName CB_DOWN_BIAS{"down_bias"};
+// bf8_b x staging for tilize-once (x_is_row_major only): per gate/up K-block, the M-row's
+// owner core (adaptive_chunk::x_owner_col) tilizes its cb_x_rm block into here, and its reader
+// multicasts it into every row core's CB_IN0_X. Allocated only in row-major mode.
+const DFBSpecName CB_X_TILIZED{"x_tilized"};
+
+const TensorParamName X{"x"};
+const TensorParamName COUNTS{"counts"};
+const TensorParamName IDX_TABLE{"idx_table"};
+const TensorParamName START{"start"};
+const TensorParamName OUT{"out"};
 
 // Tile columns per DRAM ND shard of a weight tensor, or 0 when it is not ND-sharded (the
 // interleaved default). The kernels take this as a compile-time arg and coalesce a shard row into
@@ -1326,15 +145,45 @@ uint32_t nd_shard_n_tiles(const ttnn::Tensor& w) {
     }
     return static_cast<uint32_t>(spec->shard_shape[-1]) / TILE;
 }
+
+// Per-expert weight and bias tensor parameters: "<list>_<local expert>", e.g. gate_proj_3. The kernels
+// reach them through one tensor binding sequence per list, in local-expert order.
+TensorParamName list_param(const char* list, uint32_t local_expert_id) {
+    return TensorParamName{std::string(list) + "_" + std::to_string(local_expert_id)};
+}
+
+// Every TensorParameter, bound on the cache miss and refreshed on every hit: x, counts, index table,
+// region offsets, output, gate/up/down weights and the optional biases.
+template <typename Inputs>
+void add_tensor_args(
+    tt::tt_metal::ProgramRunArgs& run_args, const Inputs& t, const Tensor& tensor_return_value, bool fuse_bias) {
+    TT_FATAL(t.expert_region_offsets.has_value(), "expert_region_offsets is required");
+    run_args.tensor_args.emplace(X, t.x.mesh_tensor());
+    run_args.tensor_args.emplace(COUNTS, t.counts.mesh_tensor());
+    run_args.tensor_args.emplace(IDX_TABLE, t.global_expert_idx_table.mesh_tensor());
+    run_args.tensor_args.emplace(START, t.expert_region_offsets->mesh_tensor());
+    run_args.tensor_args.emplace(OUT, tensor_return_value.mesh_tensor());
+    for (const auto& [list, tensors] : std::initializer_list<std::pair<const char*, const std::vector<Tensor>&>>{
+             {"gate_proj", t.gate_projs}, {"up_proj", t.up_projs}, {"down_proj", t.down_projs}}) {
+        for (uint32_t e = 0; e < tensors.size(); ++e) {
+            run_args.tensor_args.emplace(list_param(list, e), tensors[e].mesh_tensor());
+        }
+    }
+    if (fuse_bias) {
+        for (const auto& [list, tensors] : std::initializer_list<std::pair<const char*, const std::vector<Tensor>&>>{
+                 {"gate_bias", t.gate_biases}, {"up_bias", t.up_biases}, {"down_bias", t.down_biases}}) {
+            for (uint32_t e = 0; e < tensors.size(); ++e) {
+                run_args.tensor_args.emplace(list_param(list, e), tensors[e].mesh_tensor());
+            }
+        }
+    }
+}
 }  // namespace
 
-void append_to_descriptor(
-    tt::tt_metal::ProgramDescriptor& descriptor,
-    uint32_t& next_semaphore_id,
-    const UnifiedRoutedExpertFfnParams& op,
-    const UnifiedRoutedExpertFfnInputs& t,
-    Tensor& tensor_return_value,
-    bool weights_from_table) {
+ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+    const UnifiedRoutedExpertFfnParams& op, const UnifiedRoutedExpertFfnInputs& t, Tensor& tensor_return_value) {
+    using namespace tt::tt_metal;
+
     // All local experts share one shape/dtype (validated), so the program is
     // built once against expert 0's weights; the kernels loop over experts and
     // vary only the per-expert base address.
@@ -1527,6 +376,27 @@ void append_to_descriptor(
         d_sub_w = std::min<uint32_t>(DST_CAPACITY, per_core_N_d);
     }
     const uint32_t d_out_subblock_w = d_sub_w;
+    // Ceil, not exact: the last subblock may be narrower (d_out_subblock_w_tail). Equal to the
+    // exact division whenever the width divides, which is every shape but the ragged one.
+    const uint32_t d_in1_num_subblocks = (per_core_N_d + d_out_subblock_w - 1) / d_out_subblock_w;
+    const uint32_t d_out_subblock_w_tail = per_core_N_d - (d_in1_num_subblocks - 1) * d_out_subblock_w;
+    const bool d_subblocks_exact = (d_out_subblock_w_tail == d_out_subblock_w);
+
+    // Output CB: writer drains one subblock at a time. 2-subblock staging
+    // pipelines compute/writer one-ahead and is safe under the tightest L1
+    // budget (the 256-expert / 32-per-chip case the unfused path is run on).
+    constexpr uint32_t cb_out_stage_count = 2u;
+    // A CB wraps only when a push lands EXACTLY on fifo_limit (adaptive_chunk.hpp). On a ragged
+    // subblock grid the pushes alternate width and tail, so a ring sized in SUBBLOCKS is never hit
+    // exactly and the write pointer walks off into neighbouring L1. Size the ragged case in whole
+    // output ROWS -- the row period per_core_N_d is what the push sequence repeats on. Exact grids
+    // keep the original subblock sizing.
+    //
+    // Sized here, ahead of the L1 fitter, because cb_footprint_bytes must budget the ring that is
+    // actually allocated: the ragged row-sized ring is ceil(per_core_N_d / d_out_subblock_w) times
+    // the exact-grid one (22 tiles vs 16 on the 11-column grid).
+    const uint32_t cb_out_tiles =
+        d_out_subblock_h * (d_subblocks_exact ? d_out_subblock_w : per_core_N_d) * cb_out_stage_count;
 
     // -------------------------- data formats / tile sizes -----------------
     const tt::DataFormat x_df = tt::tt_metal::datatype_to_dataformat_converter(t.x.dtype());
@@ -1705,10 +575,6 @@ void append_to_descriptor(
     const uint32_t gu_out_block_num_tiles = per_core_M * per_core_N_gu;
 
     const uint32_t d_in0_num_subblocks = per_core_M / d_out_subblock_h;
-    // Ceil, not exact: the last subblock may be narrower (d_out_subblock_w_tail). Equal to the
-    // exact division whenever the width divides, which is every shape but the ragged one.
-    const uint32_t d_in1_num_subblocks = (per_core_N_d + d_out_subblock_w - 1) / d_out_subblock_w;
-    const uint32_t d_out_subblock_w_tail = per_core_N_d - (d_in1_num_subblocks - 1) * d_out_subblock_w;
     const uint32_t d_in0_block_num_tiles = per_core_M * in0_block_w_d;
     const uint32_t d_in0_subblock_num_tiles = d_out_subblock_h * in0_block_w_d;
     const uint32_t d_in1_block_num_tiles = in0_block_w_d * per_core_N_d;
@@ -1720,24 +586,30 @@ void append_to_descriptor(
     const CoreRange core_range({0, ORIGIN_Y}, {GRID_X - 1, ORIGIN_Y + GRID_Y - 1});
     const CoreRangeSet core_range_set{core_range};
 
-    // Representative expert-0 buffers: one TensorAccessorArgs layout descriptor
-    // per weight role covers every expert (identical shape/layout), and the
-    // kernels build a per-expert accessor from that descriptor + the per-expert
-    // base address (passed as a runtime-arg).
-    auto* x_buffer = t.x.buffer();
+    // Expert-0 buffers stand for every expert (identical shape/layout, validated);
+    // each expert's weights are their own tensor binding.
+    const auto* x_buffer = &t.x.mesh_buffer();
     const auto* gate_buffer = &t.gate_projs[0].mesh_buffer();
     const auto* up_buffer = &t.up_projs[0].mesh_buffer();
     const auto* down_buffer = &t.down_projs[0].mesh_buffer();
-    auto* counts_buffer = t.counts.buffer();
-    auto* idx_buffer = t.global_expert_idx_table.buffer();
+    const auto* counts_buffer = &t.counts.mesh_buffer();
+    const auto* idx_buffer = &t.global_expert_idx_table.mesh_buffer();
     auto* out_buffer = tensor_return_value.buffer();
+    TT_FATAL(x_buffer != nullptr, "x buffer must be allocated on device");
+    TT_FATAL(gate_buffer != nullptr, "gate weight buffer must be allocated on device");
+    TT_FATAL(up_buffer != nullptr, "up weight buffer must be allocated on device");
+    TT_FATAL(down_buffer != nullptr, "down weight buffer must be allocated on device");
+    TT_FATAL(counts_buffer != nullptr, "counts buffer must be allocated on device");
+    TT_FATAL(idx_buffer != nullptr, "global_expert_idx_table buffer must be allocated on device");
+    TT_FATAL(out_buffer != nullptr, "output buffer must be allocated on device");
 
     // expert_region_offsets is a mandatory input (validated in the device op):
     // the writer always writes an expert's output straight into the shared
     // output buffer at start[global_id]/TILE tile-rows (fusing
     // deepseek_prefill::insert), and the reader always reads x from the
     // same region.
-    auto* start_buffer = t.expert_region_offsets->buffer();
+    const auto* start_buffer = &t.expert_region_offsets->mesh_buffer();
+    TT_FATAL(start_buffer != nullptr, "expert_region_offsets buffer must be allocated on device");
     // dst_M_tiles bounds destination writes: the shared output buffer's
     // tile-row count.
     const uint32_t dst_M_tiles = tensor_return_value.padded_shape()[-2] / TILE;
@@ -1751,28 +623,19 @@ void append_to_descriptor(
     // mcast-sets `valid` to 1 on all receivers; receivers wait for valid==1.
     // Same sem pair is reused across gate/up/down phases (phases are
     // sequential, sem values reset between K-blocks).
-    // Descriptor semaphores carry explicit ids. They come from the caller's counter rather than
-    // from 0 so a merged program can place this half's ids above the other half's.
-    auto make_sem = [&]() {
-        const uint32_t id = next_semaphore_id++;
-        descriptor.semaphores.push_back(tt::tt_metal::SemaphoreDescriptor{
-            .id = id,
-            .core_type = tt::CoreType::WORKER,
-            .core_ranges = core_range_set,
-            .initial_value = 0,
-        });
-        return id;
+    Group<SemaphoreSpec> semaphores;
+    auto add_semaphore = [&](const char* name) {
+        semaphores.push_back(SemaphoreSpec{.unique_id = SemaphoreSpecName{name}, .target_nodes = core_range_set});
     };
-
-    const uint32_t in1_ready_sem_id = make_sem();
-    const uint32_t in1_valid_sem_id = make_sem();
+    add_semaphore("in1_ready");
+    add_semaphore("in1_valid");
     // in0 (x) multicast within M-row groups: sender at (gx=0, gy) reads x
     // for that M-row, mcasts to (gx=1..GRID_X-1, gy). Used for phases 1 and
     // 2 (gate and up matmul) where every core in a row needs the same x
     // slice. Phase 4 uses cb_in0_down_full (sourced from DRAM scratch) so
     // doesn't use this pair.
-    const uint32_t in0_ready_sem_id = make_sem();
-    const uint32_t in0_valid_sem_id = make_sem();
+    add_semaphore("in0_ready");
+    add_semaphore("in0_valid");
     // Activated multicast sems (phase 4): replace the DRAM scratch round-trip
     // with an L1 NoC mcast. For phase-4 K-block kb, sender = core at
     // (gx=kb, my_mt). Sender's reader mcasts its cb_activated block to all
@@ -1780,8 +643,8 @@ void append_to_descriptor(
     // act_valid_sem; sender waits on act_ready_sem reaching GRID_X-1 incs from
     // the 7 receivers. Sender position rotates per K-block so each core takes
     // a turn as sender exactly once per chunk.
-    const uint32_t act_ready_sem_id = make_sem();
-    const uint32_t act_valid_sem_id = make_sem();
+    add_semaphore("act_ready");
+    add_semaphore("act_valid");
     // Two-RISC weight read: use the writer (BRISC, idle until the down output)
     // as a second read engine for `up`, read on NoC 1 concurrent with the
     // reader's NoC-0 `gate` read. Two delivery schemes:
@@ -1807,7 +670,7 @@ void append_to_descriptor(
     // Local same-core handshake sems (UP_SPLIT only): up_go (reader -> writer:
     // slot reserved) and up_done (writer -> reader: up in L1). Monotonic.
     // COUNTS_BCAST: one core reads counts/idx and multicasts them; this gates the rest.
-    const uint32_t counts_valid_sem_id = make_sem();
+    add_semaphore("counts_valid");
     // DOWN_SPLIT: share each down K-block's K-rows between the reader (NoC 0) and the
     // writer (NoC 1). The down read was the only weight read left on the reader's
     // critical path once UP_SPLIT hides gate/up.
@@ -1835,8 +698,10 @@ void append_to_descriptor(
     // trusting this in production. Set DS_NO_WRITER_MCAST=1 to fall back to the reader's
     // NoC-0 multicast.
     const bool kWriterMcastsIn1 = std::getenv("DS_NO_WRITER_MCAST") == nullptr;
-    const uint32_t mcast_go_sem_id = kWriterMcastsIn1 ? make_sem() : 0;
-    const uint32_t mcast_done_sem_id = kWriterMcastsIn1 ? make_sem() : 0;
+    // The kernels construct every semaphore unconditionally (an unused mode's handshake is never
+    // touched), so the go/done pairs below are declared whether or not their mode is on.
+    add_semaphore("mcast_go");
+    add_semaphore("mcast_done");
 
     const bool kEnableSplitDown = in0_block_w_d >= 2;
     // Rows the READER keeps; the writer takes [down_split_k, in0_block_w_d).
@@ -1845,23 +710,29 @@ void append_to_descriptor(
     // off (up_seq - 1) % slots, which only holds while up_seq counts gate/up blocks
     // alone. Adding down blocks to that counter shifts the up slot by num_blocks_d per
     // chunk and silently corrupts the GATE/UP path from the second chunk on.
-    const uint32_t down_go_sem_id = kEnableSplitDown ? make_sem() : 0;
-    const uint32_t down_done_sem_id = kEnableSplitDown ? make_sem() : 0;
-    const uint32_t up_go_sem_id = (up_mode == 2) ? make_sem() : 0;
-    const uint32_t up_done_sem_id = (up_mode == 2) ? make_sem() : 0;
+    add_semaphore("down_go");
+    add_semaphore("down_done");
+    add_semaphore("up_go");
+    add_semaphore("up_done");
 
-    // -------------------------- circular buffers --------------------------
+    // -------------------------- dataflow buffers --------------------------
     // Double-buffered DRAM-streamed inputs.
-    auto make_cb = [&](uint32_t cb_idx, tt::DataFormat fmt, uint32_t num_tiles, uint32_t tile_bytes) {
-        descriptor.cbs.push_back(tt::tt_metal::CBDescriptor{
-            .total_size = num_tiles * tile_bytes,
-            .core_ranges = core_range_set,
-            .format_descriptors = {tt::tt_metal::CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(cb_idx),
-                .data_format = fmt,
-                .page_size = tile_bytes,
-            }},
-        });
+    // multi_bound: a third kernel besides the FIFO producer and consumer touches the DFB (the
+    // writer fills or multicasts the reader's weight entries, or reads the resident counts/idx).
+    Group<DataflowBufferSpec> dataflow_buffers;
+    auto make_cb = [&](const DFBSpecName& name,
+                       tt::DataFormat fmt,
+                       uint32_t num_tiles,
+                       uint32_t tile_bytes,
+                       bool multi_bound = false) {
+        DataflowBufferSpec spec{
+            .unique_id = name,
+            .entry_size = tile_bytes,
+            .num_entries = num_tiles,
+            .data_format_metadata = fmt,
+        };
+        spec.advanced_options.allow_instance_multi_binding = multi_bound;
+        dataflow_buffers.push_back(std::move(spec));
     };
 
     // Single-buffered DRAM-streamed inputs (no double-buffer) to fit L1.
@@ -1887,9 +758,9 @@ void append_to_descriptor(
             tt::tile_size(tt::DataFormat::Float16_b));
         make_cb(CB_X_TILIZED, in0_x_df, /*tiles=*/gu_in0_block_num_tiles, in0_x_tile_size);
     }
-    make_cb(CB_IN1_GATE, gate_df, /*tiles=*/gu_in1_block_num_tiles * 2, gate_tile_size);
-    make_cb(CB_IN1_UP, up_df, /*tiles=*/gu_in1_block_num_tiles * 2, up_tile_size);
-    make_cb(CB_IN1_DOWN, down_df, /*tiles=*/d_in1_block_num_tiles * 2, down_tile_size);
+    make_cb(CB_IN1_GATE, gate_df, /*tiles=*/gu_in1_block_num_tiles * 2, gate_tile_size, /*multi_bound=*/true);
+    make_cb(CB_IN1_UP, up_df, /*tiles=*/gu_in1_block_num_tiles * 2, up_tile_size, /*multi_bound=*/true);
+    make_cb(CB_IN1_DOWN, down_df, /*tiles=*/d_in1_block_num_tiles * 2, down_tile_size, /*multi_bound=*/true);
     // Intermediate L1 buffers hold one full per-core block each.
     make_cb(CB_GATE_INT, intermed_df, /*tiles=*/gu_out_block_num_tiles, intermed_tile_size);
     // cb_up_intermed removed — multiply reads cb_partials_up directly.
@@ -1912,18 +783,6 @@ void append_to_descriptor(
         partials_d_df,
         /*tiles=*/d_out_block_num_tiles,
         partials_d_tile_size);
-    // Output CB: writer drains one subblock at a time. 2-subblock staging
-    // pipelines compute/writer one-ahead and is safe under the tightest L1
-    // budget (the 256-expert / 32-per-chip case the unfused path is run on).
-    constexpr uint32_t cb_out_stage_count = 2u;
-    // A CB wraps only when a push lands EXACTLY on fifo_limit (adaptive_chunk.hpp). On a ragged
-    // subblock grid the pushes alternate width and tail, so a ring sized in SUBBLOCKS is never hit
-    // exactly and the write pointer walks off into neighbouring L1. Size the ragged case in whole
-    // output ROWS -- the row period per_core_N_d is what the push sequence repeats on. Exact grids
-    // keep the original subblock sizing.
-    const bool d_subblocks_exact = (d_out_subblock_w_tail == d_out_subblock_w);
-    const uint32_t cb_out_tiles =
-        d_out_subblock_h * (d_subblocks_exact ? d_out_subblock_w : per_core_N_d) * cb_out_stage_count;
     make_cb(
         CB_OUT,
         out_df,
@@ -1998,41 +857,19 @@ void append_to_descriptor(
     // host-side-validated MAX_GLOBAL_EXPERTS limit.
     const uint32_t counts_num_entries = static_cast<uint32_t>(t.counts.logical_shape()[-1]);
     const uint32_t idx_num_entries = static_cast<uint32_t>(t.global_expert_idx_table.logical_shape()[-1]);
-    uint32_t counts_scratch_bytes = std::max<uint32_t>(
+    const uint32_t counts_scratch_bytes = std::max<uint32_t>(
         static_cast<uint32_t>(counts_buffer->aligned_page_size()),
         counts_num_entries * static_cast<uint32_t>(sizeof(uint32_t)));
-    // The start-chunk table lands past the counts, 64-byte aligned because it is read straight from DRAM.
-    const uint32_t far_ext_off = (counts_scratch_bytes + 63u) & ~63u;
-    if (op.far_chunk_table) {
-        counts_scratch_bytes =
-            far_ext_off + ((counts_num_entries * static_cast<uint32_t>(sizeof(uint32_t)) + 63u) & ~63u);
-    }
     const uint32_t idx_scratch_bytes = std::max<uint32_t>(
         static_cast<uint32_t>(idx_buffer->aligned_page_size()),
         idx_num_entries * static_cast<uint32_t>(sizeof(uint32_t)));
-    descriptor.cbs.push_back(tt::tt_metal::CBDescriptor{
-        .total_size = counts_scratch_bytes,
-        .core_ranges = core_range_set,
-        .format_descriptors = {tt::tt_metal::CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(CB_COUNTS_SCRATCH),
-            .data_format = tt::DataFormat::UInt32,
-            .page_size = counts_scratch_bytes,
-        }},
-    });
+    make_cb(CB_COUNTS_SCRATCH, tt::DataFormat::UInt32, /*tiles=*/1, counts_scratch_bytes, /*multi_bound=*/true);
     // CB_IDX_SCRATCH holds the device-side global_expert_idx_table page so
     // reader/compute/writer can resolve `global_expert_id =
     // idx_table[local_expert_id]` without re-reading DRAM. Sized the same way:
     // a single-chip deployment can place all experts locally, so the idx table
     // may itself be up to MAX_GLOBAL_EXPERTS entries.
-    descriptor.cbs.push_back(tt::tt_metal::CBDescriptor{
-        .total_size = idx_scratch_bytes,
-        .core_ranges = core_range_set,
-        .format_descriptors = {tt::tt_metal::CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(CB_IDX_SCRATCH),
-            .data_format = tt::DataFormat::UInt32,
-            .page_size = idx_scratch_bytes,
-        }},
-    });
+    make_cb(CB_IDX_SCRATCH, tt::DataFormat::UInt32, /*tiles=*/1, idx_scratch_bytes, /*multi_bound=*/true);
 
     // CB_START_SCRATCH_READER holds the device-side `start` (expert_region_offsets)
     // page for reader and writer. Same sizing rationale as the counts scratch:
@@ -2042,15 +879,7 @@ void append_to_descriptor(
     const uint32_t start_scratch_bytes = std::max<uint32_t>(
         static_cast<uint32_t>(start_buffer->aligned_page_size()),
         counts_num_entries * static_cast<uint32_t>(sizeof(uint32_t)));
-    descriptor.cbs.push_back(tt::tt_metal::CBDescriptor{
-        .total_size = start_scratch_bytes,
-        .core_ranges = core_range_set,
-        .format_descriptors = {tt::tt_metal::CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(CB_START_SCRATCH_READER),
-            .data_format = tt::DataFormat::UInt32,
-            .page_size = start_scratch_bytes,
-        }},
-    });
+    make_cb(CB_START_SCRATCH_READER, tt::DataFormat::UInt32, /*tiles=*/1, start_scratch_bytes);
 
     // Bias CBs (FUSE_BIAS): one full per-core N-column slice each; single-buffered
     // (read once, reused across all chunks). gate/up: per_core_N_gu tiles; down:
@@ -2066,328 +895,433 @@ void append_to_descriptor(
         make_cb(CB_DOWN_BIAS, bias_df, /*tiles=*/per_core_N_d, bias_tile_size);
     }
 
+    // -------------------------- tensor parameters ---------------------------
+    // One parameter per tensor; each local expert's gate/up/down weights (and biases) are their
+    // own parameters, reached by the kernels through one tensor binding sequence per list.
+    const uint32_t num_lists = fuse_bias ? 6u : 3u;
+    Group<TensorParameter> tensor_parameters = {
+        TensorParameter{.unique_id = X, .spec = t.x.mesh_tensor().tensor_spec()},
+        TensorParameter{.unique_id = COUNTS, .spec = t.counts.mesh_tensor().tensor_spec()},
+        TensorParameter{.unique_id = IDX_TABLE, .spec = t.global_expert_idx_table.mesh_tensor().tensor_spec()},
+        TensorParameter{.unique_id = START, .spec = t.expert_region_offsets->mesh_tensor().tensor_spec()},
+        TensorParameter{.unique_id = OUT, .spec = tensor_return_value.mesh_tensor().tensor_spec()},
+    };
+    const std::tuple<const char*, const char*, const std::vector<Tensor>*> lists[] = {
+        {"gate_proj", "gate_projs", &t.gate_projs},
+        {"up_proj", "up_projs", &t.up_projs},
+        {"down_proj", "down_projs", &t.down_projs},
+        {"gate_bias", "gate_biases", &t.gate_biases},
+        {"up_bias", "up_biases", &t.up_biases},
+        {"down_bias", "down_biases", &t.down_biases},
+    };
+    for (uint32_t l = 0; l < num_lists; ++l) {
+        const auto& [list, sequence, tensors] = lists[l];
+        for (uint32_t e = 0; e < experts_per_chip; ++e) {
+            tensor_parameters.push_back(
+                TensorParameter{.unique_id = list_param(list, e), .spec = (*tensors)[e].mesh_tensor().tensor_spec()});
+        }
+    }
+    // Binds lists [first, last) on a kernel: one tensor binding per expert, and the sequence the
+    // kernel indexes by local expert.
+    auto bind_lists = [&](KernelSpec& kernel, uint32_t first, uint32_t last) {
+        for (uint32_t l = first; l < last; ++l) {
+            const auto& [list, sequence, tensors] = lists[l];
+            tt::tt_metal::experimental::KernelAdvancedOptions::TensorBindingSequence binding_sequence{
+                .sequence_name = sequence};
+            for (uint32_t e = 0; e < experts_per_chip; ++e) {
+                const TensorParamName name = list_param(list, e);
+                kernel.tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = name, .accessor_name = *name});
+                binding_sequence.members.push_back(*name);
+            }
+            kernel.advanced_options.tensor_binding_sequences.push_back(std::move(binding_sequence));
+        }
+    };
+
     // -------------------------- kernel build ------------------------------
-    // Reader compile-time args. Order must exactly match the layout the reader
-    // kernel reads via get_compile_time_arg_val(idx) and the TensorAccessor
-    // offsets it computes after the named-arg block.
-    std::vector<uint32_t> reader_ct_args = {
-        CB_IN0_X,
-        CB_IN1_GATE,
-        CB_IN1_UP,
-        CB_IN1_DOWN,
-        CB_IN0_DOWN_FULL,
-        CB_COUNTS_SCRATCH,
-        CB_IDX_SCRATCH,
-        experts_per_chip,
-        per_core_M,
-        per_core_N_gu,
-        per_core_N_d,
-        K_gate_tiles,
-        K_down_tiles,
-        in0_block_w_gu,
-        in0_block_w_d,
-        N_gate_tiles_full,
-        N_down_tiles_full,
-        M_tiles_full,
-        num_chunks,
-        chunk_M_tiles,
-        // CB_ACTIVATED — consumed by the reader during phase 4 L1 mcast.
-        CB_ACTIVATED,
-        // GRID_X — M-row mcast group size, used for both num_dests and the
-        // NoC-table endpoint index.
-        GRID_X,
-        // K_down_tiles_padded — phase-4 K-loop bound. K dim of down is
-        // padded to N_gate_padded so per-K-block sender = gx == kb holds.
-        K_down_tiles_padded,
-        // reader_reads_up — 1 only in LEGACY (reader issues the up DRAM read).
-        static_cast<uint32_t>(reader_reads_up),
-        // reader_mcasts_up — 1 in LEGACY and UP_SPLIT (reader NoC-0 mcasts up).
-        static_cast<uint32_t>(reader_mcasts_up),
-        // CB_START_SCRATCH_READER — L1 page holding the fetched `start` vector.
-        CB_START_SCRATCH_READER,
-        // x_is_row_major — 1 => x is ROW_MAJOR bf16; reader streams sticks into
-        // CB_X_RM and compute tilizes. 0 => x is TILE bf8_b, read directly.
-        static_cast<uint32_t>(op.x_is_row_major),
-        // CB_X_RM — row-major bf16 staging (only allocated/used in row-major mode).
-        CB_X_RM,
-        // TILE_HEIGHT — rows (token-row sticks) per tile-row; sizes the reader's
-        // row-major x reads and its token-count -> tile-row conversion.
-        TILE,
-        // X_RM_ELEM_BYTES — byte size of one row-major x element (x is bf16 in
-        // the row-major path).
-        tt::datum_size(tt::DataFormat::Float16_b),
-        // DOWN_SPLIT: K-rows of each down block this RISC keeps; the writer reads the
-        // rest on NoC 1. Equals in0_block_w_d when the split is off.
-        down_split_k,  // 30
-        // IN1_WRITER_MCAST: 1 => the writer runs the gate/up multicast on NoC 1.
-        static_cast<uint32_t>(kWriterMcastsIn1),  // 31
-        // Active-token band. Experts outside it are dropped like a zero count, so a
-        // hybrid dispatch can hand this op one load regime and moe_fused_swiglu the other
-        // over the SAME counts vector. Wide open by default.
-        op.min_active_tokens,  // 32
-        op.max_active_tokens,  // 33
-        // DRAM ND shard width in tiles per weight stream, 0 when interleaved. Drives the
-        // kernels' read coalescing only — both layouts run the same code path.
-        gu_shard_w,  // 34
-        d_shard_w,   // 35
+    KernelSpec reader_spec{
+        .unique_id = READER,
+        .source = std::filesystem::path(
+            "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/hybrid_routed_expert_ffn/device/kernels/"
+            "dataflow/"
+            "unified_routed_expert_ffn_reader.cpp"),
+        .dfb_bindings =
+            {
+                ProducerOf(CB_IN0_X, "in0_x"),
+                ProducerOf(CB_IN1_GATE, "in1_gate"),
+                ProducerOf(CB_IN1_UP, "in1_up"),
+                ProducerOf(CB_IN1_DOWN, "in1_down"),
+                ProducerOf(CB_IN0_DOWN_FULL, "in0_down_full"),
+                ProducerOf(CB_COUNTS_SCRATCH, "counts_scratch"),
+                ProducerOf(CB_IDX_SCRATCH, "idx_scratch"),
+                // CB_ACTIVATED — consumed by the reader during phase 4 L1 mcast.
+                ConsumerOf(CB_ACTIVATED, "activated"),
+                // CB_START_SCRATCH_READER — L1 page holding the fetched `start` vector.
+                ProducerOf(CB_START_SCRATCH_READER, "start_scratch"),
+            },
+        .semaphore_bindings =
+            {
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"in1_ready"}, .accessor_name = "in1_ready"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"in1_valid"}, .accessor_name = "in1_valid"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"in0_ready"}, .accessor_name = "in0_ready"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"in0_valid"}, .accessor_name = "in0_valid"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"act_ready"}, .accessor_name = "act_ready"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"act_valid"}, .accessor_name = "act_valid"},
+                SemaphoreBinding{
+                    .semaphore_spec_name = SemaphoreSpecName{"counts_valid"}, .accessor_name = "counts_valid"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"mcast_go"}, .accessor_name = "mcast_go"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"mcast_done"}, .accessor_name = "mcast_done"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"down_go"}, .accessor_name = "down_go"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"down_done"}, .accessor_name = "down_done"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"up_go"}, .accessor_name = "up_go"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"up_done"}, .accessor_name = "up_done"},
+            },
+        // `start` (= expert_region_offsets) accessor. Always read: x is the shared dispatched buffer
+        // and each expert's rows begin at start[global_id].
+        .tensor_bindings =
+            {
+                TensorBinding{.tensor_parameter_name = X, .accessor_name = "x"},
+                TensorBinding{.tensor_parameter_name = COUNTS, .accessor_name = "counts"},
+                TensorBinding{.tensor_parameter_name = IDX_TABLE, .accessor_name = "idx_table"},
+                TensorBinding{.tensor_parameter_name = START, .accessor_name = "start"},
+            },
+        .compile_time_args =
+            {
+                {"experts_per_chip", experts_per_chip},
+                {"per_core_M_max", per_core_M},
+                {"per_core_N_gu", per_core_N_gu},
+                {"per_core_N_d", per_core_N_d},
+                {"K_gate_tiles", K_gate_tiles},
+                {"K_down_tiles", K_down_tiles},
+                {"in0_block_w_gu", in0_block_w_gu},
+                {"in0_block_w_d", in0_block_w_d},
+                {"N_gate_tiles_full", N_gate_tiles_full},
+                {"N_down_tiles_full", N_down_tiles_full},
+                {"M_tiles_full", M_tiles_full},
+                {"num_chunks_max", num_chunks},
+                {"chunk_M_max", chunk_M_tiles},
+                // GRID_X — M-row mcast group size, used for both num_dests and the
+                // NoC-table endpoint index.
+                {"GRID_X_NOC", GRID_X},
+                // K_down_tiles_padded — phase-4 K-loop bound. K dim of down is
+                // padded to N_gate_padded so per-K-block sender = gx == kb holds.
+                {"K_down_tiles_padded", K_down_tiles_padded},
+                // reader_reads_up — 1 only in LEGACY (reader issues the up DRAM read).
+                {"reader_reads_up", static_cast<uint32_t>(reader_reads_up)},
+                // reader_mcasts_up — 1 in LEGACY and UP_SPLIT (reader NoC-0 mcasts up).
+                {"reader_mcasts_up", static_cast<uint32_t>(reader_mcasts_up)},
+                // x_is_row_major — 1 => x is ROW_MAJOR bf16; reader streams sticks into
+                // CB_X_RM and compute tilizes. 0 => x is TILE bf8_b, read directly.
+                {"x_is_row_major", static_cast<uint32_t>(op.x_is_row_major)},
+                // TILE_HEIGHT — rows (token-row sticks) per tile-row; sizes the reader's
+                // row-major x reads and its token-count -> tile-row conversion.
+                {"TILE_HEIGHT", TILE},
+                // X_RM_ELEM_BYTES — byte size of one row-major x element (x is bf16 in
+                // the row-major path).
+                {"X_RM_ELEM_BYTES", tt::datum_size(tt::DataFormat::Float16_b)},
+                // DOWN_SPLIT: K-rows of each down block this RISC keeps; the writer reads the
+                // rest on NoC 1. Equals in0_block_w_d when the split is off.
+                {"down_split_k", down_split_k},
+                // IN1_WRITER_MCAST: 1 => the writer runs the gate/up multicast on NoC 1.
+                {"writer_mcasts_in1", static_cast<uint32_t>(kWriterMcastsIn1)},
+                // Active-token band. Experts outside it are dropped like a zero count, so a
+                // hybrid dispatch can hand this op one load regime and moe_fused_swiglu the other
+                // over the SAME counts vector. Wide open by default.
+                {"min_active_tokens", op.min_active_tokens},
+                {"max_active_tokens", op.max_active_tokens},
+                // DRAM ND shard width in tiles per weight stream, 0 when interleaved. Drives the
+                // kernels' read coalescing only — both layouts run the same code path.
+                {"GU_SHARD_W", gu_shard_w},
+                {"D_SHARD_W", d_shard_w},
+            },
+        .runtime_arg_schema =
+            {
+                .runtime_arg_names =
+                    {"my_mt",
+                     "my_nt_gu",
+                     "my_nt_d",
+                     "is_in1_sender",
+                     "in1_num_receivers",
+                     "in1_mcast_nx_start",
+                     "in1_mcast_ny_start",
+                     "in1_mcast_nx_end",
+                     "in1_mcast_ny_end",
+                     "in1_sender_nx",
+                     "in1_sender_ny",
+                     "is_in0_sender",
+                     "in0_num_receivers",
+                     "in0_mcast_nx_start",
+                     "in0_mcast_ny_start",
+                     "in0_mcast_nx_end",
+                     "in0_mcast_ny_end",
+                     "in0_sender_nx",
+                     "in0_sender_ny",
+                     "is_counts_reader",
+                     "cb_nx_start",
+                     "cb_ny_start",
+                     "cb_nx_end",
+                     "cb_ny_end",
+                     "counts_num_receivers"},
+                .runtime_array_args = {{.name = "m_row_noc", .size = 2 * GRID_X}},
+            },
+        .hw_config = ttnn::create_reader_datamovement_config(),
     };
-    tt::tt_metal::TensorAccessorArgs(x_buffer).append_to(reader_ct_args);
-    tt::tt_metal::TensorAccessorArgs(gate_buffer).append_to(reader_ct_args);
-    tt::tt_metal::TensorAccessorArgs(up_buffer).append_to(reader_ct_args);
-    tt::tt_metal::TensorAccessorArgs(down_buffer).append_to(reader_ct_args);
-    tt::tt_metal::TensorAccessorArgs(counts_buffer).append_to(reader_ct_args);
-    tt::tt_metal::TensorAccessorArgs(idx_buffer).append_to(reader_ct_args);
-    // `start` (= expert_region_offsets) accessor — appended last, matching the
-    // reader's accessor stream. Always read: x is the shared dispatched buffer
-    // and each expert's rows begin at start[global_id].
-    tt::tt_metal::TensorAccessorArgs(start_buffer).append_to(reader_ct_args);
-
-    // FUSE_BIAS: after the `start` accessor, append the 3 bias CB ids then the 3
-    // bias tensor accessors (gate, up, down). The reader reads them at the
-    // offset after start_args.next_compile_time_args_offset(). Only present when
+    // FUSE_BIAS: the 3 bias DFBs and the 3 per-expert bias lists. Only present when
     // fuse_bias — a distinct program (FUSE_BIAS define is in the cache key).
-    std::map<std::string, std::string> reader_defines{};
+    bind_lists(reader_spec, 0, num_lists);
+    if (fuse_bias) {
+        reader_spec.compiler_options.defines.emplace("FUSE_BIAS", "1");
+        reader_spec.dfb_bindings.push_back(ProducerOf(CB_GATE_BIAS, "gate_bias"));
+        reader_spec.dfb_bindings.push_back(ProducerOf(CB_UP_BIAS, "up_bias"));
+        reader_spec.dfb_bindings.push_back(ProducerOf(CB_DOWN_BIAS, "down_bias"));
+    }
     // adaptive_chunk divides the host-sized max_chunk by this; see kGridY.
-    reader_defines["UNIFIED_RE_GRID_Y"] = std::to_string(GRID_Y);
-    if (op.far_chunk_table) {
-        reader_defines["URE_FAR_EXT_OFF"] = std::to_string(far_ext_off);
+    reader_spec.compiler_options.defines.emplace("UNIFIED_RE_GRID_Y", std::to_string(GRID_Y));
+    if (op.x_is_row_major) {
+        reader_spec.compiler_options.defines.emplace("X_IS_ROW_MAJOR", "1");
+        reader_spec.dfb_bindings.push_back(ProducerOf(CB_X_RM, "x_rm"));
+        reader_spec.dfb_bindings.push_back(ConsumerOf(CB_X_TILIZED, "x_tilized"));
     }
-    if (fuse_bias) {
-        reader_ct_args.push_back(CB_GATE_BIAS);
-        reader_ct_args.push_back(CB_UP_BIAS);
-        reader_ct_args.push_back(CB_DOWN_BIAS);
-        // Representative expert-0 bias buffers describe the layout; per-expert
-        // bias base addresses are passed as runtime-arg arrays below.
-        tt::tt_metal::TensorAccessorArgs(t.gate_biases[0].buffer()).append_to(reader_ct_args);
-        tt::tt_metal::TensorAccessorArgs(t.up_biases[0].buffer()).append_to(reader_ct_args);
-        tt::tt_metal::TensorAccessorArgs(t.down_biases[0].buffer()).append_to(reader_ct_args);
-        reader_defines["FUSE_BIAS"] = "1";
-    }
-    tt::tt_metal::KernelDescriptor reader_descriptor{
-        .kernel_source =
+
+    // The writer only peeks at the reader's weight and start entries (UP_SPLIT / DOWN_SPLIT /
+    // IN1_WRITER_MCAST and the start broadcast), so it binds those DFBs as a consumer.
+    KernelSpec writer_spec{
+        .unique_id = WRITER,
+        .source = std::filesystem::path(
             "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/hybrid_routed_expert_ffn/device/kernels/"
             "dataflow/"
-            "unified_routed_expert_ffn_reader.cpp",
-        .source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH,
-        .core_ranges = core_range_set,
-        .compile_time_args = reader_ct_args,
-        .named_compile_time_args = {{"cb_x_tilized", CB_X_TILIZED}},
-        .defines = {reader_defines.begin(), reader_defines.end()},
-        .config = tt::tt_metal::ReaderConfigDescriptor{},
+            "unified_routed_expert_ffn_writer.cpp"),
+        .dfb_bindings =
+            {
+                ConsumerOf(CB_OUT, "out"),
+                // device-side count read: writer also waits on the reader's push
+                // and bounds its cb_out drain loop by effective_chunks so it does
+                // not wait forever on chunks compute never pushes.
+                ConsumerOf(CB_COUNTS_SCRATCH, "counts_scratch"),
+                ConsumerOf(CB_IDX_SCRATCH, "idx_scratch"),
+                ConsumerOf(CB_START_SCRATCH_READER, "start_scratch"),
+                // UP_SPLIT up-weight read: the writer replicates the gate read on NoC 1.
+                ConsumerOf(CB_IN1_UP, "in1_up"),
+                // DOWN_SPLIT down-weight read: the writer reads the UPPER K-rows of each down block
+                // on NoC 1 while the reader reads the lower rows on NoC 0.
+                ConsumerOf(CB_IN1_DOWN, "in1_down"),
+                // IN1_WRITER_MCAST: cb_in1_gate so the writer can multicast it.
+                ConsumerOf(CB_IN1_GATE, "in1_gate"),
+            },
+        .semaphore_bindings =
+            {
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"up_go"}, .accessor_name = "up_go"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"up_done"}, .accessor_name = "up_done"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"down_go"}, .accessor_name = "down_go"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"down_done"}, .accessor_name = "down_done"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"in1_ready"}, .accessor_name = "in1_ready"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"in1_valid"}, .accessor_name = "in1_valid"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"mcast_go"}, .accessor_name = "mcast_go"},
+                SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"mcast_done"}, .accessor_name = "mcast_done"},
+            },
+        .tensor_bindings =
+            {
+                TensorBinding{.tensor_parameter_name = OUT, .accessor_name = "out"},
+                TensorBinding{.tensor_parameter_name = START, .accessor_name = "start"},
+            },
+        .compile_time_args =
+            {
+                {"per_core_M_max", per_core_M},
+                {"per_core_N_gu", per_core_N_gu},
+                {"per_core_N_d", per_core_N_d},
+                {"d_out_subblock_h", d_out_subblock_h},
+                {"d_out_subblock_w", d_out_subblock_w},
+                {"N_gate_tiles_full", N_gate_tiles_full},
+                {"N_down_tiles_full", N_down_tiles_full},
+                {"num_chunks_max", num_chunks},
+                {"chunk_M_max", chunk_M_tiles},
+                {"experts_per_chip", experts_per_chip},
+                // M_tiles_full: needed for the writer to skip OOB output writes when
+                // M_tiles_full doesn't divide chunk_M_tiles. The last chunk runs
+                // chunk_M_tiles rows per core, of which only those < M_tiles_full
+                // correspond to real output rows in the tensor.
+                {"M_tiles_full", M_tiles_full},
+                // dst_M_tiles: tile-row count of the shared destination buffer, which
+                // bounds the writer's destination rows.
+                {"dst_M_tiles", dst_M_tiles},
+                {"in0_block_w_gu", in0_block_w_gu},
+                {"K_gate_tiles", K_gate_tiles},
+                // writer_split_up gates the UP_SPLIT up-weight read (1 = UP_SPLIT).
+                {"writer_split_up", static_cast<uint32_t>(up_mode == 2)},
+                {"in0_block_w_d", in0_block_w_d},
+                {"K_down_tiles", K_down_tiles},
+                {"num_blocks_d", d_num_blocks},
+                {"d_in1_block_num_tiles", d_in1_block_num_tiles},
+                // Rows the READER keeps.
+                {"down_split_k", down_split_k},
+                {"writer_mcasts_in1", static_cast<uint32_t>(kWriterMcastsIn1)},
+                {"min_active_tokens", op.min_active_tokens},
+                {"max_active_tokens", op.max_active_tokens},
+                // DRAM ND shard widths, matching the reader's.
+                {"GU_SHARD_W", gu_shard_w},
+                {"D_SHARD_W", d_shard_w},
+                // Width of the LAST down N-subblock; equals d_out_subblock_w unless the subblock grid
+                // is ragged (see the program factory). The drain must not wait on tiles the compute
+                // kernel never packs.
+                {"d_out_subblock_w_tail", d_out_subblock_w_tail},
+            },
+        .runtime_arg_schema =
+            {
+                .runtime_arg_names =
+                    {"my_mt",
+                     "my_nt_d",
+                     "my_nt_gu",
+                     "is_up_sender",
+                     // IN1_WRITER_MCAST: the NoC-0 rectangle (the writer swaps the corners for
+                     // NoC 1) and receiver count.
+                     "in1_mcast_nx_start",
+                     "in1_mcast_ny_start",
+                     "in1_mcast_nx_end",
+                     "in1_mcast_ny_end",
+                     "in1_num_receivers"},
+            },
+        .hw_config = ttnn::create_writer_datamovement_config(),
     };
+    // up and down follow start; used only when the writer handles them.
+    bind_lists(writer_spec, 1, 3);
+    writer_spec.compiler_options.defines.emplace("UNIFIED_RE_GRID_Y", std::to_string(GRID_Y));
 
-    // Writer compile-time args (must match writer's get_compile_time_arg_val order).
-    std::vector<uint32_t> writer_ct_args = {
-        CB_OUT,             // 0
-        per_core_M,         // 1
-        per_core_N_gu,      // 2
-        per_core_N_d,       // 3
-        d_out_subblock_h,   // 4
-        d_out_subblock_w,   // 5
-        N_gate_tiles_full,  // 6
-        N_down_tiles_full,  // 7
-        num_chunks,         // 8
-        chunk_M_tiles,      // 9
-        // device-side count read: writer also waits on the reader's push
-        // and bounds its cb_out drain loop by effective_chunks so it does
-        // not wait forever on chunks compute never pushes.
-        CB_COUNTS_SCRATCH,  // 10
-        CB_IDX_SCRATCH,     // 11
-        experts_per_chip,   // 12
-        // M_tiles_full: needed for the writer to skip OOB output writes when
-        // M_tiles_full doesn't divide chunk_M_tiles. The last chunk runs
-        // chunk_M_tiles rows per core, of which only those < M_tiles_full
-        // correspond to real output rows in the tensor.
-        M_tiles_full,  // 13
-        // dst_M_tiles: tile-row count of the shared destination buffer, which
-        // bounds the writer's destination rows.
-        dst_M_tiles,              // 14
-        CB_START_SCRATCH_READER,  // 15: shared with the reader (counts broadcast)
-        // UP_SPLIT up-weight read: CB + dims let the writer replicate the gate
-        // read on NoC 1, and writer_split_up gates it (1 = UP_SPLIT).
-        CB_IN1_UP,                            // 16
-        in0_block_w_gu,                       // 17
-        K_gate_tiles,                         // 18
-        static_cast<uint32_t>(up_mode == 2),  // 19 writer_split_up
-        // DOWN_SPLIT down-weight read: the writer reads the UPPER K-rows of each down block
-        // on NoC 1 while the reader reads the lower rows on NoC 0.
-        CB_IN1_DOWN,            // 20
-        in0_block_w_d,          // 21
-        K_down_tiles,           // 22
-        d_num_blocks,           // 23
-        d_in1_block_num_tiles,  // 24
-        down_split_k,           // 25 rows the READER keeps
-        // IN1_WRITER_MCAST: cb_in1_gate so the writer can multicast it, plus the flag.
-        CB_IN1_GATE,                              // 26
-        static_cast<uint32_t>(kWriterMcastsIn1),  // 27 writer_mcasts_in1
-        // Active-token band, after the DOWN_SPLIT block rather than at 20/21.
-        op.min_active_tokens,  // 28
-        op.max_active_tokens,  // 29
-        // DRAM ND shard widths, matching the reader's args 34/35.
-        gu_shard_w,  // 30
-        d_shard_w,   // 31
-        // Width of the LAST down N-subblock; equals d_out_subblock_w unless the subblock grid
-        // is ragged (see the program factory). The drain must not wait on tiles the compute
-        // kernel never packs.
-        d_out_subblock_w_tail,  // 32
-    };
-    // Accessor compile-arg stream order MUST match the writer kernel:
-    // out, then start, then up (UP_SPLIT).
-    tt::tt_metal::TensorAccessorArgs(out_buffer).append_to(writer_ct_args);
-    tt::tt_metal::TensorAccessorArgs(start_buffer).append_to(writer_ct_args);
-    // up accessor follows start; used only when the writer handles `up`.
-    tt::tt_metal::TensorAccessorArgs(up_buffer).append_to(writer_ct_args);
-    // DOWN_SPLIT: down accessor follows up in the writer's compile-arg stream.
-    tt::tt_metal::TensorAccessorArgs(down_buffer).append_to(writer_ct_args);
-
-    tt::tt_metal::KernelDescriptor writer_descriptor{
-        .kernel_source =
+    // Compute kernel compile-time args.
+    KernelSpec compute_spec{
+        .unique_id = COMPUTE,
+        .source = std::filesystem::path(
             "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/hybrid_routed_expert_ffn/device/kernels/"
-            "dataflow/"
-            "unified_routed_expert_ffn_writer.cpp",
-        .source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH,
-        .core_ranges = core_range_set,
-        .compile_time_args = writer_ct_args,
-        .defines =
-            op.far_chunk_table
-                ? tt::tt_metal::KernelDescriptor::
-                      Defines{{"UNIFIED_RE_GRID_Y", std::to_string(GRID_Y)}, {"URE_FAR_EXT_OFF", std::to_string(far_ext_off)}}
-                : tt::tt_metal::KernelDescriptor::Defines{{"UNIFIED_RE_GRID_Y", std::to_string(GRID_Y)}},
-        .config = tt::tt_metal::WriterConfigDescriptor{},
+            "compute/"
+            "fused_swiglu.cpp"),
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings =
+            {
+                ConsumerOf(CB_IN0_X, "in0_x"),
+                ConsumerOf(CB_IN1_GATE, "in1_gate"),
+                ConsumerOf(CB_IN1_UP, "in1_up"),
+                ConsumerOf(CB_IN1_DOWN, "in1_down"),
+                // gate_intermed is the compute kernel's own (self-loop).
+                ProducerOf(CB_GATE_INT, "gate_intermed"),
+                ConsumerOf(CB_GATE_INT, "gate_intermed"),
+                ProducerOf(CB_ACTIVATED, "activated"),
+                ConsumerOf(CB_IN0_DOWN_FULL, "in0_down_full"),
+                // The matmul partials accumulate in place: a self-loop each.
+                ProducerOf(CB_PARTIALS_GU, "mm_partials_gu"),
+                ConsumerOf(CB_PARTIALS_GU, "mm_partials_gu"),
+                ProducerOf(CB_PARTIALS_UP, "mm_partials_up"),
+                ConsumerOf(CB_PARTIALS_UP, "mm_partials_up"),
+                ProducerOf(CB_PARTIALS_D, "mm_partials_d"),
+                ConsumerOf(CB_PARTIALS_D, "mm_partials_d"),
+                ProducerOf(CB_OUT, "out"),
+                // For device-side count read: compute waits on the reader's push and
+                // bounds its chunk loop by effective_chunks = ceil(count/chunk_M_tiles).
+                ConsumerOf(CB_COUNTS_SCRATCH, "counts_scratch"),
+                ConsumerOf(CB_IDX_SCRATCH, "idx_scratch"),
+            },
+        .compile_time_args =
+            {
+                // gate
+                {"g_in0_block_w", in0_block_w_gu},
+                {"g_in0_num_subblocks", gu_in0_num_subblocks},
+                {"g_in0_block_num_tiles", gu_in0_block_num_tiles},
+                {"g_in0_subblock_num_tiles", gu_in0_subblock_num_tiles},
+                {"g_in1_num_subblocks", gu_in1_num_subblocks},
+                {"g_in1_block_num_tiles", gu_in1_block_num_tiles},
+                {"g_in1_per_core_w", gu_in1_block_w},
+                {"g_num_blocks", gu_num_blocks},
+                // up
+                {"u_in0_block_w", in0_block_w_gu},
+                {"u_in0_num_subblocks", gu_in0_num_subblocks},
+                {"u_in0_block_num_tiles", gu_in0_block_num_tiles},
+                {"u_in0_subblock_num_tiles", gu_in0_subblock_num_tiles},
+                {"u_in1_num_subblocks", gu_in1_num_subblocks},
+                {"u_in1_block_num_tiles", gu_in1_block_num_tiles},
+                {"u_in1_per_core_w", gu_in1_block_w},
+                {"u_num_blocks", gu_num_blocks},
+                // down
+                {"d_in0_block_w", in0_block_w_d},
+                {"d_in0_num_subblocks", d_in0_num_subblocks},
+                {"d_in0_block_num_tiles", d_in0_block_num_tiles},
+                {"d_in0_subblock_num_tiles", d_in0_subblock_num_tiles},
+                {"d_in1_num_subblocks", d_in1_num_subblocks},
+                {"d_in1_block_num_tiles", d_in1_block_num_tiles},
+                {"d_in1_per_core_w", d_in1_block_w},
+                {"d_num_blocks", d_num_blocks},
+                // gate/up out subblock
+                {"gu_out_subblock_h", gu_out_subblock_h},
+                {"gu_out_subblock_w", gu_out_subblock_w},
+                {"gu_out_block_num_tiles", gu_out_block_num_tiles},
+                // down out subblock
+                {"d_out_subblock_h", d_out_subblock_h},
+                {"d_out_subblock_w", d_out_subblock_w},
+                {"d_out_subblock_w_tail", d_out_subblock_w_tail},
+                {"d_out_block_num_tiles", d_out_block_num_tiles},
+                // chunk loop control
+                {"num_chunks_max", num_chunks},
+                {"experts_per_chip", experts_per_chip},
+                {"chunk_M_max", chunk_M_tiles},
+                // x_is_row_major — 1 => compute tilizes CB_X_RM -> CB_IN0_X before the
+                // gate/up matmul. 0 => x already TILE in CB_IN0_X (no tilize).
+                {"x_is_row_major", static_cast<uint32_t>(op.x_is_row_major)},
+                // Real (unpadded) down-K tile count. Lets the compute skip the down
+                // matmul over the last K-block's tail padding tiles (zero-activated)
+                // instead of computing dead MACs.
+                {"d_K_down_tiles", K_down_tiles},
+                {"min_active_tokens", op.min_active_tokens},
+                {"max_active_tokens", op.max_active_tokens},
+                // Region size in tile-rows: caps the device-provided per-expert count
+                // (adaptive_chunk::clamp_count_tiles).
+                {"m_tiles_full", M_tiles_full},
+            },
+        .runtime_arg_schema =
+            {.runtime_arg_names = {"gu_valid_n_subblocks", "d_valid_n_subblocks", "my_gx", "grid_x", "my_gy"}},
+        .hw_config =
+            ComputeHardwareConfig{
+                .fpu_math_fidelity = MathFidelity::LoFi,
+                .sfpu_precision_mode = Precision::Precise,
+                .enable_32_bit_dest = kFp32DestAccEn,
+                .double_buffer_dest = true,
+            },
     };
-
-    // Compute kernel compile-time args: positional + named CB ids.
-    std::vector<uint32_t> compute_ct_args = {
-        // gate
-        in0_block_w_gu,
-        gu_in0_num_subblocks,
-        gu_in0_block_num_tiles,
-        gu_in0_subblock_num_tiles,
-        gu_in1_num_subblocks,
-        gu_in1_block_num_tiles,
-        gu_in1_block_w,
-        gu_num_blocks,
-        // up
-        in0_block_w_gu,
-        gu_in0_num_subblocks,
-        gu_in0_block_num_tiles,
-        gu_in0_subblock_num_tiles,
-        gu_in1_num_subblocks,
-        gu_in1_block_num_tiles,
-        gu_in1_block_w,
-        gu_num_blocks,
-        // down
-        in0_block_w_d,
-        d_in0_num_subblocks,
-        d_in0_block_num_tiles,
-        d_in0_subblock_num_tiles,
-        d_in1_num_subblocks,
-        d_in1_block_num_tiles,
-        d_in1_block_w,
-        d_num_blocks,
-        // gate/up out subblock
-        gu_out_subblock_h,
-        gu_out_subblock_w,
-        gu_out_block_num_tiles,
-        // down out subblock
-        d_out_subblock_h,
-        d_out_subblock_w,
-        d_out_subblock_w_tail,
-        d_out_block_num_tiles,
-        // chunk loop control
-        num_chunks,
-        experts_per_chip,
-        chunk_M_tiles,
-        // x_is_row_major — 1 => compute tilizes CB_X_RM -> CB_IN0_X before the
-        // gate/up matmul. 0 => x already TILE in CB_IN0_X (no tilize).
-        static_cast<uint32_t>(op.x_is_row_major),
-        // Real (unpadded) down-K tile count. Lets the compute skip the down
-        // matmul over the last K-block's tail padding tiles (zero-activated)
-        // instead of computing dead MACs.
-        K_down_tiles,
-        op.min_active_tokens,
-        op.max_active_tokens,
-    };
-    std::unordered_map<std::string, uint32_t> compute_named_args = {
+    if (op.x_is_row_major) {
+        compute_spec.compiler_options.defines.emplace("X_IS_ROW_MAJOR", "1");
         // Row-major bf16 x staging (x_is_row_major only); tilize input CB.
-        {"cb_x_rm", CB_X_RM},
+        compute_spec.dfb_bindings.push_back(ConsumerOf(CB_X_RM, "x_rm"));
         // bf8_b tilize-once staging (x_is_row_major only); tilize output on owner cores.
-        {"cb_x_tilized", CB_X_TILIZED},
-        {"cb_in0_x", CB_IN0_X},
-        {"cb_in1_gate", CB_IN1_GATE},
-        {"cb_in1_up", CB_IN1_UP},
-        {"cb_in1_down", CB_IN1_DOWN},
-        {"cb_gate_intermed", CB_GATE_INT},
-        {"cb_up_intermed", CB_UP_INT},
-        {"cb_activated", CB_ACTIVATED},
-        {"cb_in0_down_full", CB_IN0_DOWN_FULL},
-        {"cb_mm_partials_gu", CB_PARTIALS_GU},
-        {"cb_mm_partials_up", CB_PARTIALS_UP},
-        {"cb_mm_partials_d", CB_PARTIALS_D},
-        {"cb_out", CB_OUT},
-        // For device-side count read: compute waits on the reader's push and
-        // bounds its chunk loop by effective_chunks = ceil(count/chunk_M_tiles).
-        {"cb_counts_scratch", CB_COUNTS_SCRATCH},
-        {"cb_idx_scratch", CB_IDX_SCRATCH},
-        // Region size in tile-rows: caps the device-provided per-expert count
-        // (adaptive_chunk::clamp_count_tiles). Reader and writer take it as a
-        // positional CT arg; compute has no free positional slot, so it is named.
-        {"m_tiles_full", M_tiles_full},
-    };
+        compute_spec.dfb_bindings.push_back(ProducerOf(CB_X_TILIZED, "x_tilized"));
+    }
     if (fuse_bias) {
-        compute_named_args["cb_gate_bias"] = CB_GATE_BIAS;
-        compute_named_args["cb_up_bias"] = CB_UP_BIAS;
-        compute_named_args["cb_down_bias"] = CB_DOWN_BIAS;
+        compute_spec.dfb_bindings.push_back(ConsumerOf(CB_GATE_BIAS, "gate_bias"));
+        compute_spec.dfb_bindings.push_back(ConsumerOf(CB_UP_BIAS, "up_bias"));
+        compute_spec.dfb_bindings.push_back(ConsumerOf(CB_DOWN_BIAS, "down_bias"));
     }
 
     // PACKER_L1_ACC controls cross-K-block accumulation via packer L1 RMW.
-    std::map<std::string, std::string> compute_defines{};
-    compute_defines["UNIFIED_RE_GRID_Y"] = std::to_string(GRID_Y);
-    if (op.far_chunk_table) {
-        compute_defines["URE_FAR_EXT_OFF"] = std::to_string(far_ext_off);
-    }
-    compute_defines["PACKER_L1_ACC"] = "1";
+    auto& compute_defines = compute_spec.compiler_options.defines;
+    compute_defines.emplace("UNIFIED_RE_GRID_Y", std::to_string(GRID_Y));
+    compute_defines.emplace("PACKER_L1_ACC", "1");
     // Dst-accumulator mode -> compute kernel: the fused-binary-activation dst budget and
     // the SFPU fp32-dest template derive from this, staying in sync with
-    // DST_CAPACITY / ComputeConfig.fp32_dest_acc_en (single source above).
-    compute_defines["FP32_DEST_ACC_EN"] = kFp32DestAccEn ? "1" : "0";
+    // DST_CAPACITY / enable_32_bit_dest (single source above).
+    compute_defines.emplace("FP32_DEST_ACC_EN", kFp32DestAccEn ? "1" : "0");
     if (op.activation == RoutedExpertActivation::SwiGluOai) {
         // SwiGLU-OAI activation (MiniMax-M3 / gpt-oss): clamp(gate,max=L),
         // clamp(up,±L), (up+1)*gate*sigmoid(alpha*gate). Bakes alpha=1.702,
         // limit=7.0 (SwiGLUConfigGPTOSS) in the kernel.
-        compute_defines["SWIGLU_OAI"] = "1";
+        compute_defines.emplace("SWIGLU_OAI", "1");
     } else if (op.activation == RoutedExpertActivation::SituGlu) {
         // SiTU-GLU (Kimi K3), with beta_gate=4.0 / beta_up=25.0 baked into the kernel.
-        compute_defines["SITU_GLU"] = "1";
+        compute_defines.emplace("SITU_GLU", "1");
     } else if (op.activation == RoutedExpertActivation::ClampedSiluGlu) {
         // Clamped SiLU-GLU (DeepSeek V4), with limit=10.0 (ClampedSiluGluConfigDsV4) baked
         // into the kernel.
-        compute_defines["CLAMPED_SILU_GLU"] = "1";
+        compute_defines.emplace("CLAMPED_SILU_GLU", "1");
     }
     if (fuse_bias) {
         // FUSE_BIAS: add gate/up bias (broadcast across rows) before the fused binary
         // activation and down bias after the down matmul. Validation restricts this to
         // the activations that have that branch.
-        compute_defines["FUSE_BIAS"] = "1";
+        compute_defines.emplace("FUSE_BIAS", "1");
     }
-
-    tt::tt_metal::KernelDescriptor compute_descriptor{
-        .kernel_source =
-            "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/hybrid_routed_expert_ffn/device/kernels/"
-            "compute/"
-            "fused_swiglu.cpp",
-        .source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH,
-        .core_ranges = core_range_set,
-        .compile_time_args = compute_ct_args,
-        .named_compile_time_args = {compute_named_args.begin(), compute_named_args.end()},
-        .defines = {compute_defines.begin(), compute_defines.end()},
-        .config =
-            tt::tt_metal::ComputeConfigDescriptor{
-                .math_fidelity = tt::tt_metal::MathFidelity::LoFi,
-                .fp32_dest_acc_en = kFp32DestAccEn,
-                .math_approx_mode = false,
-            },
-    };
 
     // -------------------------- per-core runtime args ---------------------
     // Cross-core synchronization is now done entirely via L1-mcast: weights
@@ -2405,6 +1339,9 @@ void append_to_descriptor(
 
     auto* device = t.x.device();
 
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
+    KernelRunArgs compute_run_args{.kernel = COMPUTE};
     for (uint32_t idx = 0; idx < cores.size(); ++idx) {
         const auto& core = cores[idx];
         const uint32_t gy = idx / GRID_X;
@@ -2470,124 +1407,71 @@ void append_to_descriptor(
         const uint32_t in0_sender_nx = in0_sender_noc.x;
         const uint32_t in0_sender_ny = in0_sender_noc.y;
 
-        // Reader runtime arg layout (must match unified_routed_expert_ffn_reader.cpp):
-        //   0..2: tensor addrs (x, counts, idx). The per-expert gate/up/down
-        //     base addresses are passed as the arrays after start_addr below.
-        //   3: my_mt
-        //   4: my_nt_gu
-        //   5: my_nt_d
-        //   6..15: in1 multicast args
-        //  16..25: in0 multicast args
-        //  26: act_ready_sem_id  27: act_valid_sem_id
-        //  28: up_go_sem_id  29: up_done_sem_id
-        //  30..36: COUNTS_BCAST (is_counts_reader, rect x0,y0,x1,y1, sem, receivers)
-        //  37..38: DOWN_SPLIT go/done sem ids
-        //  39..39+2*GRID_X-1: M-row NoC coord table (GRID_X pairs of x, y)
-        //  39+2*GRID_X: 0 (start: common runtime arg 3)
-        tt::tt_metal::KernelDescriptor::RTArgList reader_args;
-        // 0-2 and the start slot once held buffer bases, common runtime args now (see routed_expert_common_args).
-        // Kept, zeroed, so no offset moves; plain values, so no binding re-patches them on a program-cache hit.
-        reader_args.append(std::vector<uint32_t>{0u, 0u, 0u});
-        reader_args.append(std::vector<uint32_t>{
-            my_mt,
-            my_nt_gu,
-            my_nt_d,
-            static_cast<uint32_t>(is_in1_sender),
-            in1_ready_sem_id,
-            in1_valid_sem_id,
-            in1_num_receivers,
-            in1_mcast_nx_start,
-            in1_mcast_ny_start,
-            in1_mcast_nx_end,
-            in1_mcast_ny_end,
-            in1_sender_nx,
-            in1_sender_ny,
-            static_cast<uint32_t>(is_in0_sender),
-            in0_ready_sem_id,
-            in0_valid_sem_id,
-            in0_num_receivers,
-            in0_mcast_nx_start,
-            in0_mcast_ny_start,
-            in0_mcast_nx_end,
-            in0_mcast_ny_end,
-            in0_sender_nx,
-            in0_sender_ny,
-            act_ready_sem_id,
-            act_valid_sem_id,
-            // UP_SPLIT local same-core handshake sems (0 when unused).
-            up_go_sem_id,
-            up_done_sem_id,
-        });
-        // COUNTS_BCAST args (7, at COUNTS_BCAST_RT). Every core needs counts/idx to
-        // derive its chunking, but all of them reading the same two DRAM pages at once
-        // serialises on one bank. Logical (0,0) reads them and multicasts to a rectangle
-        // spanning the whole worker grid; the non-loopback multicast drops the sender's
-        // own copy, so num_dests is one less than the grid.
-        {
-            const auto grid_first = device->worker_core_from_logical_core(CoreCoord{0, ORIGIN_Y});
-            const auto grid_last = device->worker_core_from_logical_core(CoreCoord{GRID_X - 1, ORIGIN_Y + GRID_Y - 1});
-            reader_args.push_back(static_cast<uint32_t>(gx == 0 && gy == 0));  // is_counts_reader
-            reader_args.push_back(static_cast<uint32_t>(grid_first.x));
-            reader_args.push_back(static_cast<uint32_t>(grid_first.y));
-            reader_args.push_back(static_cast<uint32_t>(grid_last.x));
-            reader_args.push_back(static_cast<uint32_t>(grid_last.y));
-            reader_args.push_back(counts_valid_sem_id);
-            reader_args.push_back(GRID_X * GRID_Y - 1);
-        }
-        // DOWN_SPLIT go/done sems (dedicated; see down_go_sem_id).
-        reader_args.push_back(down_go_sem_id);
-        reader_args.push_back(down_done_sem_id);
-        // IN1_WRITER_MCAST go/done sems.
-        reader_args.push_back(mcast_go_sem_id);
-        reader_args.push_back(mcast_done_sem_id);
+        // COUNTS_BCAST args. Every core needs counts/idx to derive its chunking, but all of
+        // them reading the same two DRAM pages at once serialises on one bank. Logical (0,0)
+        // reads them and multicasts to a rectangle spanning the whole worker grid; the
+        // non-loopback multicast drops the sender's own copy, so num_dests is one less than
+        // the grid.
+        const auto grid_first = device->worker_core_from_logical_core(CoreCoord{0, ORIGIN_Y});
+        const auto grid_last = device->worker_core_from_logical_core(CoreCoord{GRID_X - 1, ORIGIN_Y + GRID_Y - 1});
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values,
+            core,
+            {
+                {"my_mt", my_mt},
+                {"my_nt_gu", my_nt_gu},
+                {"my_nt_d", my_nt_d},
+                {"is_in1_sender", static_cast<uint32_t>(is_in1_sender)},
+                {"in1_num_receivers", in1_num_receivers},
+                {"in1_mcast_nx_start", in1_mcast_nx_start},
+                {"in1_mcast_ny_start", in1_mcast_ny_start},
+                {"in1_mcast_nx_end", in1_mcast_nx_end},
+                {"in1_mcast_ny_end", in1_mcast_ny_end},
+                {"in1_sender_nx", in1_sender_nx},
+                {"in1_sender_ny", in1_sender_ny},
+                {"is_in0_sender", static_cast<uint32_t>(is_in0_sender)},
+                {"in0_num_receivers", in0_num_receivers},
+                {"in0_mcast_nx_start", in0_mcast_nx_start},
+                {"in0_mcast_ny_start", in0_mcast_ny_start},
+                {"in0_mcast_nx_end", in0_mcast_nx_end},
+                {"in0_mcast_ny_end", in0_mcast_ny_end},
+                {"in0_sender_nx", in0_sender_nx},
+                {"in0_sender_ny", in0_sender_ny},
+                {"is_counts_reader", static_cast<uint32_t>(gx == 0 && gy == 0)},
+                {"cb_nx_start", static_cast<uint32_t>(grid_first.x)},
+                {"cb_ny_start", static_cast<uint32_t>(grid_first.y)},
+                {"cb_nx_end", static_cast<uint32_t>(grid_last.x)},
+                {"cb_ny_end", static_cast<uint32_t>(grid_last.y)},
+                {"counts_num_receivers", GRID_X * GRID_Y - 1},
+            });
         // M-row NoC coord table: for our M-row (gy=my_mt), the NoC (x, y) of
         // each of the GRID_X cores (gx=0..GRID_X-1). Reader uses this per
         // phase-4 K-block (kb=0..K_down_tiles_padded-1) to find the sender's
         // NoC addr and to build the M-row mcast rectangle.
+        std::vector<uint32_t> m_row_noc;
+        m_row_noc.reserve(2 * GRID_X);
         for (uint32_t gxi = 0; gxi < GRID_X; ++gxi) {
             const auto noc = device->worker_core_from_logical_core(CoreCoord{gxi, ORIGIN_Y + gy});
-            reader_args.push_back(static_cast<uint32_t>(noc.x));
-            reader_args.push_back(static_cast<uint32_t>(noc.y));
+            m_row_noc.push_back(static_cast<uint32_t>(noc.x));
+            m_row_noc.push_back(static_cast<uint32_t>(noc.y));
         }
-        // The start slot, at M_ROW_NOC_RT_OFFSET + 2*GRID_X: its base is a common runtime arg now.
-        reader_args.push_back(0u);
-        reader_descriptor.emplace_runtime_args(core, reader_args);
+        reader_run_args.runtime_array_arg_values["m_row_noc"][core] = m_row_noc;
 
-        // Writer runtime arg layout (must match unified_routed_expert_ffn_writer.cpp):
-        //   0: 0 (output: common runtime arg 4)  1: my_mt  2: my_nt_d
-        //   3: 0 (start: common runtime arg 3)
-        //   4: my_nt_gu  5: is_up_sender (gy==0)
-        //   6: up_go_sem_id  7: up_done_sem_id  (UP_SPLIT local same-core handshake)
-        //   8, 9: down_go/down_done sem ids  10..18: IN1_WRITER_MCAST
-        // The per-expert `up` and `down` bases are common runtime args; see expert_weight_common_args.
-        tt::tt_metal::KernelDescriptor::RTArgList writer_args;
-        writer_args.push_back(0u);  // 0, output: a common runtime arg
-        writer_args.append(std::vector<uint32_t>{
-            my_mt,    // 1
-            my_nt_d,  // 2
-        });
-        writer_args.push_back(0u);  // 3, start: a common runtime arg
-        writer_args.append(std::vector<uint32_t>{
-            my_nt_gu,                              // 4
-            static_cast<uint32_t>(is_in1_sender),  // 5 is_up_sender
-            up_go_sem_id,                          // 6
-            up_done_sem_id,                        // 7
-        });
-        // DOWN_SPLIT: the two dedicated go/done sem ids.
-        writer_args.push_back(down_go_sem_id);
-        writer_args.push_back(down_done_sem_id);
-        // IN1_WRITER_MCAST (9): the NoC-0 rectangle (the writer swaps the corners for
-        // NoC 1), receiver count, the shared in1 ready/valid sems, and its go/done pair.
-        writer_args.push_back(in1_mcast_nx_start);
-        writer_args.push_back(in1_mcast_ny_start);
-        writer_args.push_back(in1_mcast_nx_end);
-        writer_args.push_back(in1_mcast_ny_end);
-        writer_args.push_back(in1_num_receivers);
-        writer_args.push_back(in1_ready_sem_id);
-        writer_args.push_back(in1_valid_sem_id);
-        writer_args.push_back(mcast_go_sem_id);
-        writer_args.push_back(mcast_done_sem_id);
-        writer_descriptor.emplace_runtime_args(core, writer_args);
+        // Writer: M/N indices and sender role, then the weight multicast rectangle.
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values,
+            core,
+            {
+                {"my_mt", my_mt},
+                {"my_nt_d", my_nt_d},
+                {"my_nt_gu", my_nt_gu},
+                {"is_up_sender", static_cast<uint32_t>(is_in1_sender)},
+                {"in1_mcast_nx_start", in1_mcast_nx_start},
+                {"in1_mcast_ny_start", in1_mcast_ny_start},
+                {"in1_mcast_nx_end", in1_mcast_nx_end},
+                {"in1_mcast_ny_end", in1_mcast_ny_end},
+                {"in1_num_receivers", in1_num_receivers},
+            });
 
         // Compute: how many of this core's N subblocks hold REAL output columns.
         // per_core_N is the GRID-ceil'd width, so the highest-gx cores own phantom
@@ -2603,42 +1487,51 @@ void append_to_descriptor(
         const uint32_t valid_n_d = std::min(
             per_core_N_d,
             (N_down_tiles_full > my_nt_d * per_core_N_d) ? N_down_tiles_full - my_nt_d * per_core_N_d : 0u);
-        compute_descriptor.emplace_runtime_args(
+        AddRuntimeArgsForNode(
+            compute_run_args.runtime_arg_values,
             core,
-            {(valid_n_gu + gu_out_subblock_w - 1) / gu_out_subblock_w,  // 0 gu valid N subblocks
-             (valid_n_d + d_out_subblock_w - 1) / d_out_subblock_w,     // 1 down valid N subblocks
-             gx,                                                        // 2 tilize-once: own column
-             GRID_X,                                                    // 3 tilize-once: M-row width
-             gy});                                                      // 4 tilize-once: own row
+            {
+                {"gu_valid_n_subblocks", (valid_n_gu + gu_out_subblock_w - 1) / gu_out_subblock_w},
+                {"d_valid_n_subblocks", (valid_n_d + d_out_subblock_w - 1) / d_out_subblock_w},
+                {"my_gx", gx},       // tilize-once: own column
+                {"grid_x", GRID_X},  // tilize-once: M-row width
+                {"my_gy", gy},       // tilize-once: own row
+            });
     }
 
-    const auto common_args = routed_expert_common_args(
-        x_buffer,
-        counts_buffer,
-        idx_buffer,
-        start_buffer,
-        out_buffer,
-        t.gate_projs,
-        t.up_projs,
-        t.down_projs,
-        t.gate_biases,
-        t.up_biases,
-        t.down_biases,
-        fuse_bias,
-        weights_from_table);
-    reader_descriptor.emplace_common_runtime_args(common_args);
-    writer_descriptor.emplace_common_runtime_args(common_args);
+    ProgramSpec spec{
+        .name = "unified_routed_expert_ffn",
+        .kernels = {std::move(reader_spec), std::move(writer_spec), std::move(compute_spec)},
+        .dataflow_buffers = std::move(dataflow_buffers),
+        .semaphores = std::move(semaphores),
+        .tensor_parameters = std::move(tensor_parameters),
+        .work_units =
+            {
+                WorkUnitSpec{
+                    .name = "main",
+                    .kernels = {READER, WRITER, COMPUTE},
+                    .target_nodes = core_range_set,
+                },
+            },
+    };
 
-    descriptor.kernels.push_back(std::move(reader_descriptor));
-    descriptor.kernels.push_back(std::move(writer_descriptor));
-    descriptor.kernels.push_back(std::move(compute_descriptor));
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args.reserve(3);
+    run_args.kernel_run_args.push_back(std::move(reader_run_args));
+    run_args.kernel_run_args.push_back(std::move(writer_run_args));
+    run_args.kernel_run_args.push_back(std::move(compute_run_args));
+    add_tensor_args(run_args, t, tensor_return_value, fuse_bias);
+
+    return ttnn::device_operation::ProgramArtifacts{
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
 void validate(const UnifiedRoutedExpertFfnParams& op, const UnifiedRoutedExpertFfnInputs& t) {
     TT_FATAL(t.x.storage_type() == ttnn::StorageType::DEVICE, "x must be on device");
     // This half's kernels are built for LoFi, a bf16 DEST and exact SFPU whatever the caller
-    // asks for, while the fused half honours the config. Reject any other setting so the two
-    // halves never silently run at different fidelities.
+    // asks for. Reject any other setting rather than silently run at a different fidelity.
     if (op.compute_kernel_config.has_value()) {
         const auto& config = *op.compute_kernel_config;
         TT_FATAL(
@@ -2963,135 +1856,41 @@ void validate(const UnifiedRoutedExpertFfnParams& op, const UnifiedRoutedExpertF
 }
 
 }  // namespace ttnn::operations::experimental::quasar::deepseek_prefill::hybrid_routed_expert_ffn::unified
-
 namespace ttnn::operations::experimental::quasar::deepseek_prefill::hybrid_routed_expert_ffn {
 
 namespace {
 
-constexpr auto kKernelRoot =
+using namespace tt::tt_metal;
+using ttnn::device_operation::ProgramArtifacts;
+namespace fused = ::ttnn::operations::experimental::quasar::deepseek_prefill::moe_fused_swiglu;
+
+const KernelSpecName kReader{"reader"};
+const KernelSpecName kWriter{"writer"};
+
+constexpr const char* kKernelRoot =
     "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/hybrid_routed_expert_ffn/device/kernels/";
+const tt::tt_metal::experimental::SRAMArenaParamName kArena{"arena"};
+const SemaphoreSpecName kBarrier{"hyb_barrier"};
+// Both implementations name these alike; the fused ones are bound as fused_<name>, which the merged kernels map back
+// for the fused body (kernels/hybrid_reader.cpp, kernels/hybrid_compute.cpp).
+constexpr std::array<std::string_view, 3> kFusedRenamedDfbs = {"gate_bias", "up_bias", "down_bias"};
+// The fused pass's per-expert weight and bias sequences and the unified pass's sequence over the same tensors. The
+// merged kernels read the unified one in both bodies (kernels/hybrid_reader.cpp, kernels/hybrid_writer.cpp), so each
+// address takes one runtime arg.
+constexpr std::array<std::pair<std::string_view, std::string_view>, 6> kSharedSequences = {{
+    {"w_gates", "gate_projs"},
+    {"w_ups", "up_projs"},
+    {"w_downs", "down_projs"},
+    {"gate_biases", "gate_biases"},
+    {"up_biases", "up_biases"},
+    {"down_biases", "down_biases"},
+}};
 
-MergedKernelSources merged_kernel_sources() {
-    return MergedKernelSources{
-        .reader = std::string(kKernelRoot) + "hybrid_reader.cpp",
-        .writer = std::string(kKernelRoot) + "hybrid_writer.cpp",
-        .compute = std::string(kKernelRoot) + "hybrid_compute.cpp",
-    };
-}
-
-// The same L1 budget the unified half fits its blocking to: everything above the allocator base,
-// less the scratch margin. Both halves are checked against it, so it is by construction at least
-// as large as either half's buffers -- which is what the arena must hold, since the passes are
-// laid out over it one at a time rather than side by side.
-// The allocator base a Blackhole device gets at the default worker_l1_size, which is the
-// configuration this op is validated at. A caller may only make the arena SMALLER than the
-// default, never larger: the kernel-config ring is everything between the fixed firmware region
-// and the allocator base, so it grows only as worker_l1_size shrinks. Checked rather than
-// assumed: see validate_on_program_cache_miss.
-constexpr uint32_t kDefaultWorkerL1Size = 1'461'248;
-constexpr uint32_t kMinAllocatorBase = 111'616;
-
-uint32_t arena_bytes_for(tt::tt_metal::IDevice* device) {
-    // Everything above the allocator base, and nothing held back. The fused half sizes its
-    // blocking against hal::get_max_worker_l1_unreserved_size() less L1_CB_RESERVE when it runs
-    // standalone, and at the default worker_l1_size that is the SAME number as this -- the
-    // kernel-config ring L1_CB_RESERVE stands for already sits below the base. So this arena is
-    // exactly the budget that half would have had on its own, which is the invariant worth
-    // holding: the merge must not make a shape unservable that either op serves alone. Holding
-    // anything back here did precisely that, and cost the widest shape (emb 7168, hidden 3072 in
-    // ROW_MAJOR) 6 KB it needed.
-    const uint32_t reserved = device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
-    TT_FATAL(
-        device->l1_size_per_core() > reserved,
-        "unexpected L1 geometry: l1_size_per_core ({}) <= reserved base ({})",
-        device->l1_size_per_core(),
-        reserved);
-    const uint32_t usable = static_cast<uint32_t>(device->l1_size_per_core()) - reserved;
-    // Whole 64B units, so the arena tensor's shard shape is exact.
-    return usable & ~static_cast<uint32_t>(63);
-}
-
-PassBarrierPlan barrier_plan(tt::tt_metal::IDevice* device) {
-    const tt::tt_metal::CoreCoord master{0, kOriginY};
-    const auto master_noc = device->worker_core_from_logical_core(master);
-    const auto first = device->worker_core_from_logical_core(tt::tt_metal::CoreCoord{0, kOriginY});
-    const auto last = device->worker_core_from_logical_core(tt::tt_metal::CoreCoord{kGridX - 1, kOriginY + kGridY - 1});
-    const uint32_t cores = kGridX * kGridY;
-    return PassBarrierPlan{
-        .master_logical = master,
-        .master_noc_x = static_cast<uint32_t>(master_noc.x),
-        .master_noc_y = static_cast<uint32_t>(master_noc.y),
-        .rect_x_start = static_cast<uint32_t>(first.x),
-        .rect_y_start = static_cast<uint32_t>(first.y),
-        .rect_x_end = static_cast<uint32_t>(last.x),
-        .rect_y_end = static_cast<uint32_t>(last.y),
-        // Non-loopback multicast drops the sender's own copy.
-        .num_receivers = cores - 1,
-        // Reader and writer both arrive on every core.
-        .total_arrivals = 2 * cores,
-    };
-}
-
-// The fused half rejects packer L1 accumulation, an fp32 dst accumulator and full sync outright:
-// it drives L1 accumulation itself per K-block, needs all eight DEST tiles, and its row-major
-// tilize path requires half sync. The shared model config sets packer_l1_acc, which the unified
-// half wants, so the two halves are handed the same fidelity and approx mode with those three
-// flags cleared for the fused one.
-std::optional<ttnn::DeviceComputeKernelConfig> fused_compute_config(
-    const std::optional<ttnn::DeviceComputeKernelConfig>& caller) {
-    if (!caller.has_value()) {
-        return std::nullopt;
-    }
-    ttnn::DeviceComputeKernelConfig cleared = *caller;
-    cleared.fp32_dest_acc_en = false;
-    cleared.packer_l1_acc = false;
-    cleared.dst_full_sync_en = false;
-    return cleared;
-}
-
-fused::OperationArguments fused_attributes(
-    const HybridRoutedExpertFfnParams& op, const HybridRoutedExpertFfnInputs& t, uint32_t l1_budget_bytes = 0) {
-    return fused::OperationArguments{
-        .experts_per_chip = op.experts_per_chip,
-        .m_tiles = op.m_tiles,
-        // The fused pass owns the low band of token counts, on the whole rectangle.
-        .grid_x = kGridX,
-        .grid_y = kGridY,
-        .origin_y = kOriginY,
-        // x is the shared dispatched buffer, so each expert's rows start at its region offset.
-        .read_x_at_offset = true,
-        // The fused pass owns the low band: every expert at or below the threshold.
-        .min_active_tokens = 0,
-        .max_active_tokens = op.hybrid_token_threshold,
-        .activation = op.activation,
-        .fuse_bias = op.fuse_bias,
-        .output_dtype = t.output.dtype(),
-        .compute_kernel_config = fused_compute_config(op.compute_kernel_config),
-        .l1_budget_bytes = l1_budget_bytes,
-    };
-}
-
-fused::TensorArguments fused_inputs(const HybridRoutedExpertFfnInputs& t) {
-    return fused::TensorArguments{
-        .activations = t.x,
-        .w_gates = t.gate_projs,
-        .w_ups = t.up_projs,
-        .w_downs = t.down_projs,
-        .gate_biases = t.gate_biases,
-        .up_biases = t.up_biases,
-        .down_biases = t.down_biases,
-        .counts = t.counts,
-        .global_expert_idx_table = t.global_expert_idx_table,
-        .optional_output = t.output,
-        .expert_region_offsets = t.expert_region_offsets,
-    };
-}
+bool fused_pass_runs(const HybridRoutedExpertFfnParams& op) { return op.hybrid_token_threshold > 0; }
 
 unified::UnifiedRoutedExpertFfnParams unified_attributes(const HybridRoutedExpertFfnParams& op) {
-    // The unified pass owns everything above the threshold. With no threshold the fused pass does not run,
-    // so the band is left wide open rather than starting at 1 -- that keeps the program identical
-    // to what the unified op alone would build, which is what the port is graded against.
-    const bool fused_pass_runs = op.hybrid_token_threshold > 0;
+    // The unified pass owns every expert above the threshold. With no threshold the fused pass does not run, so the
+    // band is left wide open -- that keeps the program identical to what the unified op alone would build.
     return unified::UnifiedRoutedExpertFfnParams{
         .m_tiles = op.m_tiles,
         .experts_per_chip = op.experts_per_chip,
@@ -3099,14 +1898,12 @@ unified::UnifiedRoutedExpertFfnParams unified_attributes(const HybridRoutedExper
         .activation = op.activation,
         .fuse_bias = op.fuse_bias,
         .compute_kernel_config = op.compute_kernel_config,
-        .min_active_tokens = fused_pass_runs ? op.hybrid_token_threshold + 1 : 0,
+        .min_active_tokens = fused_pass_runs(op) ? op.hybrid_token_threshold + 1 : 0,
         .max_active_tokens = std::numeric_limits<uint32_t>::max(),
-        // The same rectangle the fused half runs on: the two passes are ordered in time, not
-        // split in space, so neither loses cores to the other.
+        // The two passes are ordered in time, not split in space, so both take the same rectangle.
         .grid_x = kGridX,
         .grid_y = kGridY,
         .origin_y = kOriginY,
-        .far_chunk_table = op.overlap_combine,
     };
 }
 
@@ -3130,199 +1927,562 @@ unified::UnifiedRoutedExpertFfnInputs unified_inputs(const HybridRoutedExpertFfn
     };
 }
 
-}  // namespace
-
-void validate_arguments(const HybridRoutedExpertFfnParams& op, const HybridRoutedExpertFfnInputs& t) {
-    // Each half validates what it will actually be handed, including its own band, so a merged
-    // dispatch cannot pass a configuration either op alone would reject.
-    unified::validate(unified_attributes(op), unified_inputs(t));
-    if (t.weight_table.has_value()) {
-        // The kernels read the table as one page from bank 0 at its base, rounded up to the DRAM
-        // alignment, so anything but exactly that layout reads the wrong words.
-        const auto& table = *t.weight_table;
-        const uint32_t entries = 3 * op.experts_per_chip;
-        const uint32_t dram_alignment =
-            tt::tt_metal::experimental::get_device_properties(*t.x.device()).dram_alignment();
-        const uint32_t read_bytes =
-            (entries * static_cast<uint32_t>(sizeof(uint32_t)) + dram_alignment - 1) / dram_alignment * dram_alignment;
-        TT_FATAL(
-            table.storage_type() == StorageType::DEVICE && table.buffer() != nullptr && table.device() == t.x.device(),
-            "hybrid_routed_expert_moe: weight_address_table must be on dispatched_buffer's device");
-        TT_FATAL(
-            table.dtype() == DataType::UINT32 && table.layout() == Layout::ROW_MAJOR &&
-                table.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM &&
-                table.memory_config().memory_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED,
-            "hybrid_routed_expert_moe: weight_address_table must be UINT32 ROW_MAJOR DRAM-interleaved, got {} {} {}",
-            table.dtype(),
-            table.layout(),
-            table.memory_config());
-        TT_FATAL(
-            table.logical_volume() == entries && table.buffer()->num_pages() == 1 &&
-                table.buffer()->aligned_page_size() >= read_bytes,
-            "hybrid_routed_expert_moe: weight_address_table must be one page of 3 * experts_per_chip = {} entries "
-            "(gate, up, down), got shape {} in {} pages",
-            entries,
-            table.logical_shape(),
-            table.buffer()->num_pages());
+// The fused pass rejects packer L1 accumulation, an fp32 dst accumulator and full sync outright, so it is handed the
+// caller's fidelity and approx mode with those three cleared.
+std::optional<ttnn::DeviceComputeKernelConfig> fused_compute_config(
+    const std::optional<ttnn::DeviceComputeKernelConfig>& caller) {
+    if (!caller.has_value()) {
+        return std::nullopt;
     }
-    if (op.hybrid_token_threshold > 0) {
-        fused::validate(fused_attributes(op, t), fused_inputs(t));
-
-        // A union program carries BOTH halves' kernel binaries, so its config is far larger than
-        // either op's alone, and the kernel-config ring has to hold it. It fits the ring the
-        // device gets by default with a little room to spare, so the only way to break it is to
-        // open the device with a LARGER arena than the default, which moves the allocator base
-        // down and takes those bytes off the ring. Left to tt_metal that surfaces as "Program
-        // size too large for kernel config buffer", which reports two numbers but not the knob
-        // that moves them.
-        const uint32_t base = t.x.device()->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
-        TT_FATAL(
-            base >= kMinAllocatorBase,
-            "hybrid_routed_expert_ffn needs the device opened with worker_l1_size <= {} (the Blackhole default): "
-            "the union program's kernel config does not fit the kernel-config ring otherwise. The allocator base "
-            "is at {} but this op needs it at {} or above.",
-            kDefaultWorkerL1Size,
-            base,
-            kMinAllocatorBase);
-    }
+    ttnn::DeviceComputeKernelConfig cleared = *caller;
+    cleared.fp32_dest_acc_en = false;
+    cleared.packer_l1_acc = false;
+    cleared.dst_full_sync_en = false;
+    return cleared;
 }
 
-tt::tt_metal::ProgramDescriptor create_hybrid_program_descriptor(
-    const HybridRoutedExpertFfnParams& op, const HybridRoutedExpertFfnInputs& t, ttnn::Tensor& output) {
-    return create_hybrid_program_descriptor(op, t, output, t.l1_arena ? t.l1_arena->buffer() : nullptr);
-}
-
-tt::tt_metal::ProgramDescriptor create_hybrid_program_descriptor(
-    const HybridRoutedExpertFfnParams& op,
-    const HybridRoutedExpertFfnInputs& t,
-    ttnn::Tensor& output,
-    tt::tt_metal::Buffer* l1_arena) {
-    // Both implementations, ONE program, ONE dispatch -- the two-op forward folded into a single
-    // launch so the layer can be overlapped with combine.
-    //
-    // The halves are NOT placed side by side: a program holds at most one kernel per processor
-    // per core and both want all 88, so their bodies are compiled into one binary per RISC-V and
-    // run in sequence, the unified pass then a grid-wide barrier then the fused pass. Each half therefore sees the
-    // whole grid, exactly as it does when the two ops are dispatched back to back.
-    const bool run_fused_pass = op.hybrid_token_threshold > 0;
-    // Only a merged program reads the weight bases from the table: the unified half alone fits the
-    // kernel-config ring with them in its runtime args, and it is built exactly as the op alone is.
-    const bool weights_from_table = run_fused_pass && t.weight_table.has_value();
-
-    tt::tt_metal::ProgramDescriptor unified_descriptor;
-    uint32_t next_semaphore_id = 0;
-    unified::append_to_descriptor(
-        unified_descriptor, next_semaphore_id, unified_attributes(op), unified_inputs(t), output, weights_from_table);
-
-    // No expert reaches the fused half, so it is not carried at all -- not merged, not compiled
-    // into the binaries, not present in the defines. Folding it in anyway would be wrong, not
-    // merely wasteful: the merge unions both halves' compile-time defines, and the fused half is
-    // built here from an activation it may not implement (its own validate is skipped for the
-    // same reason it is not running). That silently reshapes the unified half's binary.
-    if (!run_fused_pass) {
-        return unified_descriptor;
-    }
-
-    // Each half is built into its OWN descriptor and then folded in, rather than both appending
-    // to one: the fold has to see them separately to pair their kernels by processor class and to
-    // join each pair's argument lists behind the right base.
-    tt::tt_metal::ProgramDescriptor fused_descriptor;
-    TT_FATAL(l1_arena != nullptr, "the fused pass runs, so both halves' circular buffers need an L1 arena to share");
-    auto fused_args = fused_attributes(op, t, static_cast<uint32_t>(l1_arena->aligned_size_per_bank()));
-    fused_args.weights_from_table = weights_from_table;
-    fused::append_to_descriptor(fused_descriptor, fused_args, fused_inputs(t), output);
-
-    const WeightTablePlan table{
-        .buffer = weights_from_table ? t.weight_table->buffer() : nullptr, .experts_per_chip = op.experts_per_chip};
-    MergeReport report;
-    auto merged = merge_halves(
-        *t.x.device(),
-        std::move(fused_descriptor),
-        std::move(unified_descriptor),
-        merged_kernel_sources(),
-        /*run_fused_pass=*/true,
-        l1_arena,
-        barrier_plan(t.x.device()),
-        table,
-        report);
-
-    // The merge's own numbers, on a program-cache miss only. Every one of them is a silent-failure
-    // surface: a wrong argument base reads the other half's arguments, and the arena footprint is
-    // checked inside the merge but is the thing a future CB change will breach first.
-    log_debug(
-        tt::LogOp,
-        "hybrid routed expert: arena {} B/core, {} semaphores (barrier id {}), bases "
-        "reader(ct={},rt={}) writer(ct={},rt={}) compute(ct={},rt={})",
-        report.arena_bytes_per_core,
-        report.semaphore_count,
-        report.barrier_semaphore_id,
-        report.reader.ct,
-        report.reader.rt,
-        report.writer.ct,
-        report.writer.rt,
-        report.compute.ct,
-        report.compute.rt);
-    return merged;
-}
-
-uint32_t hybrid_l1_arena_bytes(tt::tt_metal::IDevice* device) { return arena_bytes_for(device); }
-
-namespace {
-
-template <typename Descriptor>
-auto find_writer(Descriptor& desc) {
-    const auto is_writer = [](const tt::tt_metal::KernelDescriptor& k) {
-        return k.kernel_source.ends_with("hybrid_writer.cpp") ||
-               k.kernel_source.ends_with("unified_routed_expert_ffn_writer.cpp");
+fused::OperationArguments fused_attributes(
+    const HybridRoutedExpertFfnParams& op, const HybridRoutedExpertFfnInputs& t) {
+    return fused::OperationArguments{
+        .experts_per_chip = op.experts_per_chip,
+        .m_tiles = op.m_tiles,
+        .grid_x = kGridX,
+        .grid_y = kGridY,
+        .origin_y = kOriginY,
+        // x is the shared dispatched buffer, so each expert's rows start at its region offset.
+        .read_x_at_offset = true,
+        // The fused pass owns the low band: every expert at or below the threshold.
+        .min_active_tokens = 0,
+        .max_active_tokens = op.hybrid_token_threshold,
+        .activation = op.activation,
+        .fuse_bias = op.fuse_bias,
+        .output_dtype = t.output.dtype(),
+        .output_memory_config = t.output.memory_config(),
+        .compute_kernel_config = fused_compute_config(op.compute_kernel_config),
     };
-    auto writer = desc.kernels.end();
-    for (auto it = desc.kernels.begin(); it != desc.kernels.end(); ++it) {
-        if (is_writer(*it)) {
-            TT_FATAL(writer == desc.kernels.end(), "hybrid routed expert: the program carries two writer kernels");
-            writer = it;
+}
+
+fused::TensorArguments fused_inputs(const HybridRoutedExpertFfnInputs& t) {
+    return fused::TensorArguments{
+        .activations = t.x,
+        .w_gates = t.gate_projs,
+        .w_ups = t.up_projs,
+        .w_downs = t.down_projs,
+        .gate_biases = t.gate_biases,
+        .up_biases = t.up_biases,
+        .down_biases = t.down_biases,
+        .counts = t.counts,
+        .global_expert_idx_table = t.global_expert_idx_table,
+        .optional_output = t.output,
+        .expert_region_offsets = t.expert_region_offsets,
+    };
+}
+
+// The fused pass's own TensorParameters, under the names moe_fused_swiglu's factory gives them; its weights and biases
+// are the unified pass's (share_fused_sequences). A cache hit rebinds them from here; the miss checks this against
+// the merged program's run args, so the two cannot drift apart.
+void add_fused_tensor_args(ProgramRunArgs& run_args, const HybridRoutedExpertFfnInputs& t) {
+    run_args.tensor_args.emplace(TensorParamName{"idx"}, t.global_expert_idx_table.mesh_tensor());
+    run_args.tensor_args.emplace(TensorParamName{"output"}, t.output.mesh_tensor());
+}
+
+// Drops the fused pass's weight and bias sequences, their bindings and their parameters: the merged kernels read the
+// unified pass's sequences over the same tensors instead (kSharedSequences).
+void share_fused_sequences(ProgramArtifacts& fused_pass, const ProgramSpec& unified_spec) {
+    const auto parameter_spec = [](const ProgramSpec& spec, const TensorParamName& name) -> const auto& {
+        const auto it = std::find_if(spec.tensor_parameters.begin(), spec.tensor_parameters.end(), [&](const auto& p) {
+            return p.unique_id == name;
+        });
+        TT_FATAL(it != spec.tensor_parameters.end(), "hybrid routed expert: no tensor parameter '{}'", name);
+        return it->spec;
+    };
+    const auto bound_parameter = [](const KernelSpec& kernel, const std::string& accessor) {
+        const auto it = std::find_if(kernel.tensor_bindings.begin(), kernel.tensor_bindings.end(), [&](const auto& b) {
+            return b.accessor_name == accessor;
+        });
+        TT_FATAL(it != kernel.tensor_bindings.end(), "hybrid routed expert: no tensor binding '{}'", accessor);
+        return it->tensor_parameter_name;
+    };
+    for (auto& kernel : fused_pass.spec.kernels) {
+        auto& sequences = kernel.advanced_options.tensor_binding_sequences;
+        if (sequences.empty()) {
+            continue;
+        }
+        const auto& unified_kernel =
+            *std::find_if(unified_spec.kernels.begin(), unified_spec.kernels.end(), [&](const auto& k) {
+                return k.unique_id == kernel.unique_id;
+            });
+        for (const auto& sequence : sequences) {
+            const auto* const shared =
+                std::find_if(kSharedSequences.begin(), kSharedSequences.end(), [&](const auto& pair) {
+                    return pair.first == sequence.sequence_name;
+                });
+            TT_FATAL(
+                shared != kSharedSequences.end(), "hybrid routed expert: fused sequence '{}'", sequence.sequence_name);
+            const auto& unified_sequences = unified_kernel.advanced_options.tensor_binding_sequences;
+            const auto target = std::find_if(unified_sequences.begin(), unified_sequences.end(), [&](const auto& s) {
+                return s.sequence_name == shared->second;
+            });
+            TT_FATAL(
+                target != unified_sequences.end() && target->members.size() == sequence.members.size(),
+                "hybrid routed expert: kernel '{}' has no unified sequence '{}' to stand in for '{}'",
+                kernel.unique_id,
+                shared->second,
+                sequence.sequence_name);
+            for (size_t i = 0; i < sequence.members.size(); ++i) {
+                TT_FATAL(
+                    parameter_spec(fused_pass.spec, bound_parameter(kernel, sequence.members[i])) ==
+                        parameter_spec(unified_spec, bound_parameter(unified_kernel, target->members[i])),
+                    "hybrid routed expert: '{}' and '{}' differ at member {}",
+                    sequence.sequence_name,
+                    shared->second,
+                    i);
+            }
+            std::erase_if(kernel.tensor_bindings, [&](const auto& binding) {
+                return std::find(sequence.members.begin(), sequence.members.end(), binding.accessor_name) !=
+                       sequence.members.end();
+            });
+        }
+        sequences.clear();
+    }
+    std::erase_if(fused_pass.spec.tensor_parameters, [&](const auto& parameter) {
+        const bool bound =
+            std::any_of(fused_pass.spec.kernels.begin(), fused_pass.spec.kernels.end(), [&](const auto& k) {
+                return std::any_of(k.tensor_bindings.begin(), k.tensor_bindings.end(), [&](const auto& b) {
+                    return b.tensor_parameter_name == parameter.unique_id;
+                });
+            });
+        if (!bound) {
+            fused_pass.run_params.tensor_args.erase(parameter.unique_id);
+        }
+        return !bound;
+    });
+}
+
+template <typename Name>
+void rename(Name& name, std::span<const std::string_view> names) {
+    if (std::find(names.begin(), names.end(), std::string_view{*name}) != names.end()) {
+        name = Name{"fused_" + *name};
+    }
+}
+
+void rename_fused_bindings(ProgramArtifacts& fused_pass) {
+    for (auto& dfb : fused_pass.spec.dataflow_buffers) {
+        rename(dfb.unique_id, kFusedRenamedDfbs);
+        for (auto& alias : dfb.advanced_options.alias_with) {
+            rename(alias, kFusedRenamedDfbs);
         }
     }
-    TT_FATAL(writer != desc.kernels.end(), "hybrid routed expert: the program carries no writer kernel");
-    return writer;
+    for (auto& kernel : fused_pass.spec.kernels) {
+        for (auto& binding : kernel.dfb_bindings) {
+            rename(binding.dfb_spec_name, kFusedRenamedDfbs);
+            if (std::find(kFusedRenamedDfbs.begin(), kFusedRenamedDfbs.end(), binding.accessor_name) !=
+                kFusedRenamedDfbs.end()) {
+                binding.accessor_name = "fused_" + binding.accessor_name;
+            }
+        }
+        if (auto* compute = std::get_if<ComputeHardwareConfig>(&kernel.hw_config)) {
+            ComputeHardwareConfig::ComputeUnpackModes renamed;
+            for (const auto& [name, mode] : compute->unpack_modes) {
+                DFBSpecName key = name;
+                rename(key, kFusedRenamedDfbs);
+                renamed.emplace(std::move(key), mode);
+            }
+            compute->unpack_modes = std::move(renamed);
+        }
+    }
+    for (auto& override_ : fused_pass.run_params.dfb_run_overrides) {
+        rename(override_.dfb, kFusedRenamedDfbs);
+    }
 }
 
-}  // namespace
-
-uint32_t expert_done_writer_count(const tt::tt_metal::ProgramDescriptor& desc) {
-    return static_cast<uint32_t>(find_writer(desc)->core_ranges.num_cores());
+// Lays one pass's DFBs and scratchpads out from the arena's base, one after another. The passes never run at once,
+// so each is laid out independently and the program's L1 cost is the larger pass, not the sum.
+void place_in_arena(ProgramSpec& pass, uint32_t alignment, uint32_t arena_size, std::string_view pass_name) {
+    uint32_t end = 0;
+    std::unordered_map<std::string, uint32_t> placed;
+    for (auto& dfb : pass.dataflow_buffers) {
+        // Aliased DFBs share their memory, so a group takes the place its first member got.
+        std::optional<uint32_t> offset;
+        for (const auto& alias : dfb.advanced_options.alias_with) {
+            if (auto it = placed.find(*alias); it != placed.end()) {
+                offset = it->second;
+                break;
+            }
+        }
+        if (!offset.has_value()) {
+            offset = end;
+            end = tt::round_up(end + dfb.entry_size * dfb.num_entries, alignment);
+        }
+        placed.emplace(*dfb.unique_id, *offset);
+        dfb.advanced_options.allocation_override =
+            tt::tt_metal::experimental::SRAMArenaAllocation{.arena = kArena, .offset = *offset};
+    }
+    for (auto& scratchpad : pass.scratchpads) {
+        scratchpad.advanced_options.allocation_override =
+            tt::tt_metal::experimental::SRAMArenaAllocation{.arena = kArena, .offset = end};
+        end = tt::round_up(end + scratchpad.size_per_node, alignment);
+    }
+    TT_FATAL(
+        end <= arena_size,
+        "hybrid routed expert: the {} pass needs {} B of L1 a core, the arena holds {} B",
+        pass_name,
+        end,
+        arena_size);
 }
 
-void append_expert_done_signal(tt::tt_metal::ProgramDescriptor& desc, const ExpertDoneSignal& signal) {
-    auto* writer = find_writer(desc);
+template <typename T, typename Key>
+void append_disjoint(Group<T>& into, const Group<T>& from, Key key, std::string_view what) {
+    for (const auto& item : from) {
+        TT_FATAL(
+            std::none_of(into.begin(), into.end(), [&](const T& existing) { return key(existing) == key(item); }),
+            "hybrid routed expert: both passes declare {} '{}'",
+            what,
+            key(item));
+        into.push_back(item);
+    }
+}
 
-    // One base for every core, so it can be a define: the widest core's list decides it.
-    uint32_t base = 0;
-    for (const auto& [core, args] : writer->runtime_args) {
-        base = std::max(base, static_cast<uint32_t>(args.size()));
+template <typename Map>
+void merge_table(Map& into, const Map& from, std::string_view what, std::string_view kernel) {
+    for (const auto& [key, value] : from) {
+        auto [it, inserted] = into.emplace(key, value);
+        TT_FATAL(
+            inserted || it->second == value,
+            "hybrid routed expert: kernel '{}' gets two values of {} '{}'",
+            kernel,
+            what,
+            key);
     }
-    // A writer core with no arguments of its own still walks every expert and must still report.
-    std::set<CoreCoord> carried;
-    for (const auto& [core, args] : writer->runtime_args) {
-        carried.insert(core);
+}
+
+// One merged kernel from the two passes' kernels for the same processor. The unified pass's spec is the base; the
+// fused pass's bindings and args join it under their own names, and the host-side choices both bodies compile
+// against must agree. The fused pass's semaphores are the unified pass's (kernels/hybrid_fused_semaphores.hpp: a core
+// has 16 and each pass uses 13), so a kernel that binds any binds all of the unified pass's.
+KernelSpec merge_kernel(
+    KernelSpec merged,
+    const KernelSpec& fused_kernel,
+    const Group<SemaphoreSpec>& unified_semaphores,
+    std::string_view source) {
+    const std::string name = *merged.unique_id;
+    merged.source = std::filesystem::path(std::string(kKernelRoot) + std::string(source));
+    TT_FATAL(merged.num_threads == fused_kernel.num_threads, "hybrid routed expert: '{}' thread counts differ", name);
+    // A kernel binds its internal DFBs as both producer and consumer under one name, so a collision is one the
+    // unified pass's kernel already has.
+    const auto unified_dfb_bindings = merged.dfb_bindings;
+    for (const auto& binding : fused_kernel.dfb_bindings) {
+        TT_FATAL(
+            std::none_of(
+                unified_dfb_bindings.begin(),
+                unified_dfb_bindings.end(),
+                [&](const auto& b) { return b.accessor_name == binding.accessor_name; }),
+            "hybrid routed expert: both passes' '{}' kernels bind DFB accessor '{}'",
+            name,
+            binding.accessor_name);
+        merged.dfb_bindings.push_back(binding);
     }
-    for (const auto& range : writer->core_ranges.ranges()) {
-        for (uint32_t y = range.start_coord.y; y <= range.end_coord.y; y++) {
-            for (uint32_t x = range.start_coord.x; x <= range.end_coord.x; x++) {
-                if (!carried.contains(CoreCoord{x, y})) {
-                    writer->runtime_args.emplace_back(
-                        CoreCoord{x, y}, tt::tt_metal::KernelDescriptor::CoreRuntimeArgs{});
-                }
+    append_disjoint(
+        merged.scratchpad_bindings,
+        fused_kernel.scratchpad_bindings,
+        [](const auto& b) { return b.accessor_name; },
+        "scratchpad accessor");
+    if (!fused_kernel.semaphore_bindings.empty()) {
+        for (const auto& semaphore : unified_semaphores) {
+            if (std::none_of(merged.semaphore_bindings.begin(), merged.semaphore_bindings.end(), [&](const auto& b) {
+                    return b.semaphore_spec_name == semaphore.unique_id;
+                })) {
+                merged.semaphore_bindings.push_back(SemaphoreBinding{
+                    .semaphore_spec_name = semaphore.unique_id, .accessor_name = *semaphore.unique_id});
             }
         }
     }
-    for (auto& [core, args] : writer->runtime_args) {
-        args.resize(base, 0);
-        args.push_back(signal.collector_noc_x);
-        args.push_back(signal.collector_noc_y);
-        args.push_back(signal.collector_counts_addr);
-        args.push_back(signal.go_addr);
+    // x, counts and start are the same tensors under the same names in both passes; one binding serves both.
+    for (const auto& binding : fused_kernel.tensor_bindings) {
+        const auto same_accessor =
+            std::find_if(merged.tensor_bindings.begin(), merged.tensor_bindings.end(), [&](const auto& b) {
+                return b.accessor_name == binding.accessor_name;
+            });
+        if (same_accessor == merged.tensor_bindings.end()) {
+            merged.tensor_bindings.push_back(binding);
+            continue;
+        }
+        TT_FATAL(
+            same_accessor->tensor_parameter_name == binding.tensor_parameter_name,
+            "hybrid routed expert: kernel '{}' binds tensor accessor '{}' to two parameters",
+            name,
+            binding.accessor_name);
     }
-    writer->defines.emplace_back("HYB_EXPERT_DONE_RT_BASE", std::to_string(base));
+    append_disjoint(
+        merged.advanced_options.tensor_binding_sequences,
+        fused_kernel.advanced_options.tensor_binding_sequences,
+        [](const auto& s) { return s.sequence_name; },
+        "tensor binding sequence");
+    merge_table(merged.compile_time_args, fused_kernel.compile_time_args, "compile-time arg", name);
+    merge_table(merged.compile_time_array_args, fused_kernel.compile_time_array_args, "compile-time array arg", name);
+    merge_table(merged.compiler_options.defines, fused_kernel.compiler_options.defines, "define", name);
+    for (const auto& path : fused_kernel.compiler_options.include_paths) {
+        if (std::find(
+                merged.compiler_options.include_paths.begin(), merged.compiler_options.include_paths.end(), path) ==
+            merged.compiler_options.include_paths.end()) {
+            merged.compiler_options.include_paths.push_back(path);
+        }
+    }
+    merged.compiler_options.opt_level =
+        std::max(merged.compiler_options.opt_level, fused_kernel.compiler_options.opt_level);
+    auto& schema = merged.runtime_arg_schema;
+    const auto& fused_schema = fused_kernel.runtime_arg_schema;
+    auto identity = [](const std::string& s) { return s; };
+    auto decl_name = [](const auto& d) { return d.name; };
+    append_disjoint(schema.runtime_arg_names, fused_schema.runtime_arg_names, identity, "runtime arg");
+    append_disjoint(
+        schema.common_runtime_arg_names, fused_schema.common_runtime_arg_names, identity, "common runtime arg");
+    append_disjoint(schema.runtime_array_args, fused_schema.runtime_array_args, decl_name, "runtime array arg");
+    append_disjoint(
+        schema.common_runtime_array_args,
+        fused_schema.common_runtime_array_args,
+        decl_name,
+        "common runtime array arg");
+    TT_FATAL(
+        merged.advanced_options.compile_time_varargs.empty() &&
+            fused_kernel.advanced_options.compile_time_varargs.empty(),
+        "hybrid routed expert: kernel '{}' takes compile-time varargs, which two passes cannot share",
+        name);
+
+    if (auto* compute = std::get_if<ComputeHardwareConfig>(&merged.hw_config)) {
+        const auto& other = std::get<ComputeHardwareConfig>(fused_kernel.hw_config);
+        // One binary gets one processor configuration. Where the passes disagree the merge has to choose, and a
+        // wrong choice is wrong numbers with no error, so everything but the pack precision must already agree.
+        TT_FATAL(
+            compute->fpu_math_fidelity == other.fpu_math_fidelity &&
+                compute->sfpu_precision_mode == other.sfpu_precision_mode &&
+                compute->enable_32_bit_dest == other.enable_32_bit_dest &&
+                compute->double_buffer_dest == other.double_buffer_dest,
+            "hybrid routed expert: the two passes' compute configurations differ beyond the pack precision "
+            "(fidelity, SFPU precision, fp32 dest, DEST double-buffering must match)");
+        merge_table(compute->unpack_modes, other.unpack_modes, "unpack mode", name);
+        const auto precision = [](const ComputeHardwareConfig& c) {
+            return c.config_1xx.has_value() ? c.config_1xx->bfp_pack_precision_mode : Precision::Approximate;
+        };
+        if (precision(*compute) != precision(other)) {
+            // The binary takes the fused pass's packing, and the DFBs the unified pass packs keep the unified pass's.
+            TT_FATAL(precision(other) == Precision::Precise, "hybrid routed expert: unexpected pack precisions");
+            const Precision unified_precision = precision(*compute);
+            compute->config_1xx = other.config_1xx;
+            for (const auto& binding : merged.dfb_bindings) {
+                const bool unified_pass = std::none_of(
+                    fused_kernel.dfb_bindings.begin(), fused_kernel.dfb_bindings.end(), [&](const auto& b) {
+                        return b.accessor_name == binding.accessor_name;
+                    });
+                if (unified_pass && binding.endpoint_type == DFBEndpointType::PRODUCER) {
+                    merged.advanced_options.bfp_pack_precision_overrides.emplace(
+                        binding.dfb_spec_name, unified_precision);
+                }
+            }
+        }
+    } else {
+        const auto& mine = std::get<DataMovementHardwareConfig>(merged.hw_config).config_1xx;
+        const auto& other = std::get<DataMovementHardwareConfig>(fused_kernel.hw_config).config_1xx;
+        TT_FATAL(
+            mine.has_value() && other.has_value() && mine->processor == other->processor && mine->noc == other->noc &&
+                mine->noc_mode == other->noc_mode,
+            "hybrid routed expert: the two passes put '{}' on different processors or NoCs",
+            name);
+    }
+    return merged;
+}
+
+KernelRunArgs merge_run_args(KernelRunArgs merged, const KernelRunArgs& fused_kernel) {
+    const std::string name = *merged.kernel;
+    merge_table(merged.runtime_arg_values, fused_kernel.runtime_arg_values, "runtime arg", name);
+    merge_table(merged.common_runtime_arg_values, fused_kernel.common_runtime_arg_values, "common runtime arg", name);
+    merge_table(merged.runtime_array_arg_values, fused_kernel.runtime_array_arg_values, "runtime array arg", name);
+    merge_table(
+        merged.common_runtime_array_arg_values,
+        fused_kernel.common_runtime_array_arg_values,
+        "common runtime array arg",
+        name);
+    return merged;
+}
+
+// The pass barrier's arguments (kernels/hybrid_pass_barrier.hpp): both data-movement kernels on every core arrive at
+// the master, whose reader releases the grid with one multicast.
+void add_barrier(ProgramSpec& spec, ProgramRunArgs& run_args, const distributed::MeshDevice& device) {
+    const CoreCoord first{0, kOriginY};
+    const CoreCoord last{kGridX - 1, kOriginY + kGridY - 1};
+    const auto first_noc = device.worker_core_from_logical_core(first);
+    const auto last_noc = device.worker_core_from_logical_core(last);
+    const uint32_t cores = kGridX * kGridY;
+    // Declared after every shared semaphore: the barrier zeroes ids [0, its own).
+    spec.semaphores.push_back(
+        SemaphoreSpec{.unique_id = kBarrier, .target_nodes = spec.semaphores.front().target_nodes});
+    for (auto& kernel : spec.kernels) {
+        if (kernel.is_compute_kernel()) {
+            continue;
+        }
+        kernel.semaphore_bindings.push_back(
+            SemaphoreBinding{.semaphore_spec_name = kBarrier, .accessor_name = "hyb_barrier"});
+        merge_table(
+            kernel.compile_time_args,
+            KernelSpec::CompileTimeArgs{
+                {"hyb_master_noc_x", static_cast<uint32_t>(first_noc.x)},
+                {"hyb_master_noc_y", static_cast<uint32_t>(first_noc.y)},
+                {"hyb_rect_x0", static_cast<uint32_t>(first_noc.x)},
+                {"hyb_rect_y0", static_cast<uint32_t>(first_noc.y)},
+                {"hyb_rect_x1", static_cast<uint32_t>(last_noc.x)},
+                {"hyb_rect_y1", static_cast<uint32_t>(last_noc.y)},
+                // Non-loopback multicast drops the sender's own copy.
+                {"hyb_num_receivers", cores - 1},
+                // Reader and writer both arrive on every core.
+                {"hyb_total_arrivals", 2 * cores},
+            },
+            "compile-time arg",
+            *kernel.unique_id);
+        kernel.runtime_arg_schema.runtime_arg_names.push_back("hyb_is_master");
+        auto& kernel_args =
+            *std::find_if(run_args.kernel_run_args.begin(), run_args.kernel_run_args.end(), [&](const auto& k) {
+                return k.kernel == kernel.unique_id;
+            });
+        for (uint32_t y = kOriginY; y < kOriginY + kGridY; ++y) {
+            for (uint32_t x = 0; x < kGridX; ++x) {
+                const bool master = x == first.x && y == first.y && kernel.unique_id == kReader;
+                kernel_args.runtime_arg_values["hyb_is_master"][NodeCoord{x, y}] = master ? 1u : 0u;
+            }
+        }
+    }
+}
+
+// The unified pass, then the fused pass, as ONE program on the same cores: a program holds one kernel per processor
+// per core, so each processor runs a merged kernel carrying both bodies, and both passes' DFBs are laid over one
+// arena because neither pass fits beside the other.
+ProgramArtifacts merge_passes(
+    ProgramArtifacts unified_pass, ProgramArtifacts fused_pass, const distributed::MeshDevice& device) {
+    rename_fused_bindings(fused_pass);
+    const uint32_t arena_size = hybrid_l1_arena_bytes(device);
+    const uint32_t alignment = device.allocator()->get_alignment(BufferType::L1);
+    place_in_arena(unified_pass.spec, alignment, arena_size, "unified");
+    place_in_arena(fused_pass.spec, alignment, arena_size, "fused");
+
+    ProgramSpec& spec = unified_pass.spec;
+    const ProgramSpec& other = fused_pass.spec;
+    spec.name = "hybrid_routed_expert_ffn";
+    TT_FATAL(
+        spec.work_units.size() == 1 && other.work_units.size() == 1 &&
+            spec.work_units.front().target_nodes == other.work_units.front().target_nodes,
+        "hybrid routed expert: the two passes must run on the same cores");
+    TT_FATAL(
+        other.semaphores.size() <= spec.semaphores.size(),
+        "hybrid routed expert: the fused pass has more semaphores ({}) than the unified pass ({}) to share",
+        other.semaphores.size(),
+        spec.semaphores.size());
+
+    for (auto& kernel : spec.kernels) {
+        const auto& fused_kernel = *std::find_if(
+            other.kernels.begin(), other.kernels.end(), [&](const auto& k) { return k.unique_id == kernel.unique_id; });
+        const char* source = kernel.unique_id == kReader   ? "hybrid_reader.cpp"
+                             : kernel.unique_id == kWriter ? "hybrid_writer.cpp"
+                                                           : "hybrid_compute.cpp";
+        kernel = merge_kernel(std::move(kernel), fused_kernel, spec.semaphores, source);
+    }
+    append_disjoint(spec.dataflow_buffers, other.dataflow_buffers, [](const auto& d) { return *d.unique_id; }, "DFB");
+    append_disjoint(spec.scratchpads, other.scratchpads, [](const auto& s) { return *s.unique_id; }, "scratchpad");
+    for (const auto& parameter : other.tensor_parameters) {
+        const auto same =
+            std::find_if(spec.tensor_parameters.begin(), spec.tensor_parameters.end(), [&](const auto& p) {
+                return p.unique_id == parameter.unique_id;
+            });
+        if (same == spec.tensor_parameters.end()) {
+            spec.tensor_parameters.push_back(parameter);
+        } else {
+            TT_FATAL(
+                same->spec == parameter.spec, "hybrid routed expert: two specs for tensor '{}'", parameter.unique_id);
+        }
+    }
+    spec.advanced_options.sram_arena_parameters.push_back(tt::tt_metal::experimental::SRAMArenaParameter{
+        .unique_id = kArena,
+        .properties = tt::tt_metal::experimental::LockstepSRAMArenaProperties{.per_bank_size = arena_size}});
+
+    ProgramRunArgs& run_args = unified_pass.run_params;
+    for (auto& kernel_args : run_args.kernel_run_args) {
+        const auto& fused_args = *std::find_if(
+            fused_pass.run_params.kernel_run_args.begin(),
+            fused_pass.run_params.kernel_run_args.end(),
+            [&](const auto& k) { return k.kernel == kernel_args.kernel; });
+        kernel_args = merge_run_args(std::move(kernel_args), fused_args);
+    }
+    for (const auto& [name, tensor] : fused_pass.run_params.tensor_args) {
+        run_args.tensor_args.emplace(name, tensor);
+    }
+    append_disjoint(
+        run_args.dfb_run_overrides,
+        fused_pass.run_params.dfb_run_overrides,
+        [](const auto& o) { return *o.dfb; },
+        "DFB override");
+    add_barrier(spec, run_args, device);
+    return unified_pass;
+}
+
+}  // namespace
+
+// The L1 the arena reserves on every worker core: everything above the allocator base. The fused pass sizes its
+// blocking against the same ceiling when it runs alone, so the merge leaves every shape servable that either
+// implementation serves alone.
+uint32_t hybrid_l1_arena_bytes(const tt::tt_metal::distributed::MeshDevice& device) {
+    const uint32_t base = device.allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
+    TT_FATAL(device.l1_size_per_core() > base, "unexpected L1 geometry: l1_size_per_core <= allocator base");
+    const uint32_t alignment = device.allocator()->get_alignment(tt::tt_metal::BufferType::L1);
+    return (static_cast<uint32_t>(device.l1_size_per_core()) - base) / alignment * alignment;
+}
+
+void validate_arguments(const HybridRoutedExpertFfnParams& op, const HybridRoutedExpertFfnInputs& t) {
+    unified::validate(unified_attributes(op), unified_inputs(t));
+    if (fused_pass_runs(op)) {
+        fused::MoeFusedSwiGluDeviceOperation::validate_on_program_cache_miss(fused_attributes(op, t), fused_inputs(t));
+        TT_FATAL(op.l1_arena != nullptr, "hybrid routed expert: the fused pass needs the L1 arena");
+        TT_FATAL(
+            t.output.buffer() != t.x.buffer(),
+            "hybrid routed expert: the fused pass needs an output distinct from dispatched_buffer");
+    }
+}
+
+ttnn::device_operation::ProgramArtifacts HybridSoloProgramFactory::create_program_artifacts(
+    const HybridRoutedExpertFfnParams& op, const HybridRoutedExpertFfnInputs& t, ttnn::Tensor& output) {
+    auto unified_pass = unified::create_program_artifacts(unified_attributes(op), unified_inputs(t), output);
+    if (!fused_pass_runs(op)) {
+        return unified_pass;
+    }
+    auto fused_pass =
+        fused::MoeFusedSwiGluProgramFactory::create_program_artifacts(fused_attributes(op, t), fused_inputs(t), output);
+    share_fused_sequences(fused_pass, unified_pass.spec);
+    // A cache hit rebinds the tensors through override_runtime_arguments, so it must name every one this binds.
+    ProgramRunArgs rebound;
+    unified::add_tensor_args(rebound, t, output, op.fuse_bias);
+    add_fused_tensor_args(rebound, t);
+    TT_FATAL(
+        std::all_of(
+            fused_pass.run_params.tensor_args.begin(),
+            fused_pass.run_params.tensor_args.end(),
+            [&](const auto& arg) { return rebound.tensor_args.contains(arg.first); }),
+        "hybrid routed expert: add_fused_tensor_args no longer names every moe_fused_swiglu tensor parameter");
+    auto merged = merge_passes(std::move(unified_pass), std::move(fused_pass), *t.x.device());
+    merged.run_params.advanced_options.sram_arena_args.emplace(kArena, std::cref(*op.l1_arena));
+    return merged;
+}
+
+tt::tt_metal::ProgramRunArgs HybridSoloProgramFactory::override_runtime_arguments(
+    const HybridRoutedExpertFfnParams& op,
+    const HybridRoutedExpertFfnInputs& t,
+    ttnn::Tensor& output,
+    const std::optional<ttnn::MeshCoordinate>&) {
+    // Per-core args depend only on hashed attributes. The tensor bindings, and the arena, are the values that change
+    // between two calls of the same spec.
+    tt::tt_metal::ProgramRunArgs run_args;
+    unified::add_tensor_args(run_args, t, output, op.fuse_bias);
+    if (fused_pass_runs(op)) {
+        add_fused_tensor_args(run_args, t);
+        run_args.advanced_options.sram_arena_args.emplace(kArena, std::cref(*op.l1_arena));
+    }
+    return run_args;
 }
 
 }  // namespace ttnn::operations::experimental::quasar::deepseek_prefill::hybrid_routed_expert_ffn

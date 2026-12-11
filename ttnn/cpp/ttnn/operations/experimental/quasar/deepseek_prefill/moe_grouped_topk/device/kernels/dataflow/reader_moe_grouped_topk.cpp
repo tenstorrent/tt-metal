@@ -5,30 +5,22 @@
 #include <cstdint>
 
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    constexpr uint32_t cb_in_scores_id = get_named_compile_time_arg_val("cb_in_scores");
-    constexpr uint32_t cb_in_bias_id = get_named_compile_time_arg_val("cb_in_bias");
-    constexpr uint32_t width_tiles = get_named_compile_time_arg_val("width_tiles");
-    constexpr uint32_t scores_page_size = get_named_compile_time_arg_val("scores_page_size");
-    constexpr uint32_t bias_page_size = get_named_compile_time_arg_val("bias_page_size");
+    constexpr uint32_t width_tiles = get_arg(args::width_tiles);
+
+    const uint32_t start_height_tile = get_arg(args::start_height_tile);
+    const uint32_t end_height_tile = get_arg(args::end_height_tile);
 
     // Get scores and bias tensor accessors
-    constexpr auto scores_args = TensorAccessorArgs<0>();
-    constexpr auto bias_args = TensorAccessorArgs<scores_args.next_compile_time_args_offset()>();
-
-    const uint32_t scores_addr = get_arg_val<uint32_t>(0);
-    const uint32_t bias_addr = get_arg_val<uint32_t>(1);
-    const uint32_t start_height_tile = get_arg_val<uint32_t>(2);
-    const uint32_t end_height_tile = get_arg_val<uint32_t>(3);
-
-    const auto scores_accessor = TensorAccessor(scores_args, scores_addr, scores_page_size);
-    const auto bias_accessor = TensorAccessor(bias_args, bias_addr, bias_page_size);
+    const auto scores_accessor = TensorAccessor(tensor::scores);
+    const auto bias_accessor = TensorAccessor(tensor::bias);
 
     Noc noc;
-    CircularBuffer cb_in_scores(cb_in_scores_id);
-    CircularBuffer cb_in_bias(cb_in_bias_id);
+    DataflowBuffer cb_in_scores(dfb::in_scores);
+    DataflowBuffer cb_in_bias(dfb::in_bias);
     const uint32_t scores_tile_bytes = cb_in_scores.get_tile_size();
     const uint32_t bias_tile_bytes = cb_in_bias.get_tile_size();
 

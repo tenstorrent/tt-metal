@@ -11,14 +11,18 @@
 #include <utility>
 #include <vector>
 
+#include <fmt/format.h>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt_stl/assert.hpp>
 
 #include "moe_fused_swiglu_geometry.hpp"
+#include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 namespace ttnn::operations::experimental::quasar::deepseek_prefill::moe_fused_swiglu {
 namespace {
@@ -35,6 +39,15 @@ bool stage_profile_enabled() {
     const std::string_view setting(value);
     return setting != "0" && setting != "false" && setting != "False" && setting != "off";
 }
+
+// DFB / scratchpad names, indexed by the geometry's CB id.
+constexpr std::array<const char*, 25> CB_NAMES = {
+    "x_in",      "x_tiles",     "tilize_done",    "w_gate",          "w_up",      "w_down",
+    "h",         "idx_scratch", "counts_scratch", "gather_gate",     "gather_up", "slice_gate",
+    "slice_up",  "h_slice",     "out_tiles",      "gate_acc",        "up_acc",    "gate_silu",
+    "h_local",   "out_interm",  "mailbox_writer", "mailbox_compute", "gate_bias", "up_bias",
+    "down_bias",
+};
 
 constexpr const char* KERNEL_ROOT =
     "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/moe_fused_swiglu/device/kernels";
@@ -84,16 +97,6 @@ std::array<uint32_t, 4> mcast_rect_args(
     return {args[0], args[1], args[2], args[3]};
 }
 
-std::array<uint32_t, 5> mcast_compile_time_args(
-    uint32_t data_ready_sem, uint32_t consumer_ready_sem, uint32_t receivers, bool handshake) {
-    return {receivers == 0 ? 0u : 1u, data_ready_sem, consumer_ready_sem, receivers, handshake ? 1u : 0u};
-}
-
-template <typename Range>
-void append(std::vector<uint32_t>& destination, const Range& source) {
-    destination.insert(destination.end(), source.begin(), source.end());
-}
-
 DataFormat format_for(
     geo::FormatKey key, DataFormat weight_format, DataFormat output_format, DataFormat activation_format) {
     switch (key) {
@@ -107,13 +110,12 @@ DataFormat format_for(
     TT_THROW("moe_fused_swiglu: unknown CB format key");
 }
 
-std::vector<uint32_t> make_reader_ct(
+KernelSpec::CompileTimeArgs make_reader_ct(
     const geo::Blocking& blocking,
     const OperationArguments& operation_arguments,
     bool activations_are_row_major,
     bool phase_alias,
     bool direct_write,
-    uint32_t activation_page,
     uint32_t activation_slice,
     uint32_t counts_page,
     uint32_t idx_page,
@@ -125,81 +127,57 @@ std::vector<uint32_t> make_reader_ct(
     uint32_t wg_shard_w,
     uint32_t wd_shard_w) {
     return {
-        activations_are_row_major ? 0u : 1u,
-        operation_arguments.m_tiles,
-        operation_arguments.experts_per_chip,
-        blocking.emb_t,
-        blocking.hid_t,
-        blocking.kr_pad,
-        blocking.hn_pad,
-        blocking.ec_max,
-        blocking.wd_ec_max,
-        blocking.ec_group_max,
-        geo::M_BLOCK,
-        blocking.hgroups,
-        blocking.kgroups,
-        blocking.num_cores,
-        geo::SEM_GO,
-        geo::SEM_DATA,
-        geo::SEM_HSLICE,
-        geo::SEM_XSTAGED,
-        geo::SEM_H_RDY_BASE,
-        geo::SEM_H_FREE,
-        geo::SEM_WDSPLIT,
-        geo::SEM_HROW_FREE,
-        geo::SEM_PHASE_FREE,
-        phase_alias,
-        geo::H_ROUND_NOC1_MASK,
-        geo::SCATTER_ONE_SIGNAL,
-        activation_page,
-        activation_slice,
-        counts_page,
-        idx_page,
-        num_global_experts,
-        weight_tile,
-        bfp8_tile,
-        geo::MAILBOX_MAGIC,
-        blocking.wd_ahead,
-        blocking.m_eff_min,
-        geo::W_RESIDENT,
-        blocking.wd_resident,
-        blocking.wd_mrow_rounds && blocking.wd_resident,
-        blocking.wd_mgroups,
-        blocking.mgroup_rows,
-        geo::WD_MGROUP_MIN_BLOCKS,
-        blocking.gu_chunks,
-        geo::XPRIO,
-        blocking.hack_ahead,
-        blocking.depth_h,
-        blocking.depth_x,
-        blocking.wd_split,
-        wg_shard_w,
-        wd_shard_w,
-        blocking.gather_pages,
-        direct_write || operation_arguments.read_x_at_offset,
-        operation_arguments.read_x_at_offset,
-        start_page,
-        row_capacity,
-        operation_arguments.min_active_tokens,
-        operation_arguments.max_active_tokens,
-        geo::CB_X_IN,
-        geo::CB_X_TILES,
-        geo::CB_X_STAGE,
-        geo::CB_W_GATE,
-        geo::CB_W_DOWN,
-        geo::CB_H,
-        geo::CB_H_LOCAL,
-        geo::CB_IDX_SCRATCH,
-        geo::CB_COUNTS_SCRATCH,
-        geo::CB_GATHER_GATE,
-        geo::CB_GATHER_UP,
-        geo::CB_UP_ACC,
-        geo::CB_MAILBOX_COMPUTE,
-        geo::CB_MAILBOX_WRITER,
+        {"INPUT_FORMAT", activations_are_row_major ? 0u : 1u},
+        {"M_T_MAX", operation_arguments.m_tiles},
+        {"EXPERTS_PER_CHIP", operation_arguments.experts_per_chip},
+        {"EMB_T", blocking.emb_t},
+        {"HID_T", blocking.hid_t},
+        {"KR_PAD", blocking.kr_pad},
+        {"HN_PAD", blocking.hn_pad},
+        {"EC_MAX", blocking.ec_max},
+        {"WD_EC_MAX", blocking.wd_ec_max},
+        {"EC_GROUP_MAX", blocking.ec_group_max},
+        {"M_BLOCK", geo::M_BLOCK},
+        {"HGROUPS", blocking.hgroups},
+        {"KGROUPS", blocking.kgroups},
+        {"NUM_CORES", blocking.num_cores},
+        {"PHASE_CB_ALIAS", phase_alias},
+        {"H_ROUND_NOC1_MASK", geo::H_ROUND_NOC1_MASK},
+        {"SCATTER_ONE_SIGNAL", geo::SCATTER_ONE_SIGNAL},
+        {"X_SLICE", activation_slice},
+        {"COUNTS_PAGE", counts_page},
+        {"IDX_PAGE", idx_page},
+        {"NUM_GLOBAL_EXPERTS", num_global_experts},
+        {"W_TILE_BYTES", weight_tile},
+        {"BFP8_TILE", bfp8_tile},
+        {"MAILBOX_MAGIC", geo::MAILBOX_MAGIC},
+        {"WD_AHEAD", blocking.wd_ahead},
+        {"M_EFF_MIN", blocking.m_eff_min},
+        {"W_RESIDENT", geo::W_RESIDENT},
+        {"WD_RESIDENT", blocking.wd_resident},
+        {"WD_MROW_ROUNDS", blocking.wd_mrow_rounds && blocking.wd_resident},
+        {"WD_MGROUPS", blocking.wd_mgroups},
+        {"MGROUP_ROWS", blocking.mgroup_rows},
+        {"WD_MGROUP_MIN_BLOCKS", geo::WD_MGROUP_MIN_BLOCKS},
+        {"GU_CHUNKS", blocking.gu_chunks},
+        {"XPRIO", geo::XPRIO},
+        {"HACK_AHEAD", blocking.hack_ahead},
+        {"DEPTH_H", blocking.depth_h},
+        {"DEPTH_X", blocking.depth_x},
+        {"WD_SPLIT", blocking.wd_split},
+        {"WG_SHARD_W", wg_shard_w},
+        {"WD_SHARD_W", wd_shard_w},
+        {"GATHER_PAGES", blocking.gather_pages},
+        {"NEED_START", direct_write || operation_arguments.read_x_at_offset},
+        {"READ_X_AT_OFFSET", operation_arguments.read_x_at_offset},
+        {"START_PAGE", start_page},
+        {"ROW_CAPACITY", row_capacity},
+        {"MIN_ACTIVE_TOKENS", operation_arguments.min_active_tokens},
+        {"MAX_ACTIVE_TOKENS", operation_arguments.max_active_tokens},
     };
 }
 
-std::vector<uint32_t> make_writer_ct(
+KernelSpec::CompileTimeArgs make_writer_ct(
     const geo::Blocking& blocking,
     uint32_t experts_per_chip,
     bool phase_alias,
@@ -211,118 +189,76 @@ std::vector<uint32_t> make_writer_ct(
     uint32_t wg_shard_w,
     uint32_t wd_shard_w) {
     return {
-        experts_per_chip,
-        blocking.emb_t,
-        blocking.hid_t,
-        blocking.kr_pad,
-        blocking.hn_pad,
-        blocking.ec_max,
-        blocking.wd_ec_max,
-        blocking.ec_group_max,
-        geo::M_BLOCK,
-        blocking.hgroups,
-        blocking.kgroups,
-        blocking.num_cores,
-        geo::SEM_GO,
-        geo::SEM_DATA,
-        geo::SEM_HSLICE,
-        geo::SEM_XSTAGED,
-        geo::SEM_H_RDY_BASE,
-        geo::SEM_H_FREE,
-        geo::SEM_WDSPLIT,
-        geo::SEM_PHASE_FREE,
-        geo::SEM_HROW_FREE,
-        phase_alias,
-        weight_tile,
-        bfp8_tile,
-        output_tile,
-        geo::MAILBOX_MAGIC,
-        blocking.m_eff_min,
-        geo::W_RESIDENT,
-        blocking.wd_resident,
-        blocking.gu_chunks,
-        geo::XPRIO,
-        blocking.wd_mrow_rounds && blocking.wd_resident,
-        blocking.wd_mgroups,
-        blocking.mgroup_rows,
-        geo::WD_MGROUP_MIN_BLOCKS,
-        blocking.depth_h,
-        geo::H_ROUND_NOC1_MASK,
-        geo::SCATTER_ONE_SIGNAL,
-        blocking.wd_split,
-        wg_shard_w,
-        wd_shard_w,
-        blocking.gather_pages,
-        phase_alias ? blocking.phase_cb_alias_pages(output_tile) : 0,
-        direct_write,
-        output_m_tiles,
-        geo::CB_W_UP,
-        geo::CB_W_DOWN,
-        geo::CB_OUT_TILES,
-        geo::CB_GATE_ACC,
-        geo::CB_UP_ACC,
-        geo::CB_GATHER_GATE,
-        geo::CB_GATHER_UP,
-        geo::CB_H_SLICE,
-        geo::CB_H_LOCAL,
-        geo::CB_H,
-        geo::CB_MAILBOX_WRITER,
+        {"EXPERTS_PER_CHIP", experts_per_chip},
+        {"EMB_T", blocking.emb_t},
+        {"HID_T", blocking.hid_t},
+        {"KR_PAD", blocking.kr_pad},
+        {"HN_PAD", blocking.hn_pad},
+        {"EC_MAX", blocking.ec_max},
+        {"WD_EC_MAX", blocking.wd_ec_max},
+        {"EC_GROUP_MAX", blocking.ec_group_max},
+        {"M_BLOCK", geo::M_BLOCK},
+        {"HGROUPS", blocking.hgroups},
+        {"KGROUPS", blocking.kgroups},
+        {"NUM_CORES", blocking.num_cores},
+        {"PHASE_CB_ALIAS", phase_alias},
+        {"W_TILE_BYTES", weight_tile},
+        {"BFP8_TILE", bfp8_tile},
+        {"OUT_TILE_BYTES", output_tile},
+        {"MAILBOX_MAGIC", geo::MAILBOX_MAGIC},
+        {"M_EFF_MIN", blocking.m_eff_min},
+        {"W_RESIDENT", geo::W_RESIDENT},
+        {"WD_RESIDENT", blocking.wd_resident},
+        {"GU_CHUNKS", blocking.gu_chunks},
+        {"XPRIO", geo::XPRIO},
+        {"WD_MROW_ROUNDS", blocking.wd_mrow_rounds && blocking.wd_resident},
+        {"WD_MGROUPS", blocking.wd_mgroups},
+        {"MGROUP_ROWS", blocking.mgroup_rows},
+        {"WD_MGROUP_MIN_BLOCKS", geo::WD_MGROUP_MIN_BLOCKS},
+        {"DEPTH_H", blocking.depth_h},
+        {"H_ROUND_NOC1_MASK", geo::H_ROUND_NOC1_MASK},
+        {"SCATTER_ONE_SIGNAL", geo::SCATTER_ONE_SIGNAL},
+        {"WD_SPLIT", blocking.wd_split},
+        {"WG_SHARD_W", wg_shard_w},
+        {"WD_SHARD_W", wd_shard_w},
+        {"GATHER_PAGES", blocking.gather_pages},
+        {"PHASE_ALIAS_PAGES", phase_alias ? blocking.phase_cb_alias_pages(output_tile) : 0},
+        {"DIRECT_WRITE", direct_write},
+        {"OUT_M_T", output_m_tiles},
     };
 }
 
-std::vector<uint32_t> make_compute_ct(
+KernelSpec::CompileTimeArgs make_compute_ct(
     const geo::Blocking& blocking, uint32_t experts_per_chip, bool activations_are_row_major) {
     return {
-        experts_per_chip,
-        geo::M_BLOCK,
-        blocking.kr_pad,
-        blocking.hn_pad,
-        blocking.ec_max,
-        blocking.wd_ec_max,
-        blocking.ec_group_max,
-        blocking.hgroups,
-        blocking.kgroups,
-        blocking.hid_t,
-        activations_are_row_major ? 0u : 1u,
-        geo::OUT_SUBBLOCK_H_GU,
-        blocking.out_subblock_h_dn,
-        geo::OUT_SUBBLOCK_H_DN_MAX,
-        geo::MAILBOX_MAGIC,
-        blocking.m_eff_min,
-        blocking.depth_x,
-        blocking.hn_block,
-        blocking.wd_resident,
-        blocking.wd_mrow_rounds && blocking.wd_resident,
-        blocking.wd_mgroups,
-        blocking.mgroup_rows,
-        geo::WD_MGROUP_MIN_BLOCKS,
-        blocking.gu_chunks,
-        geo::ELTWISE_BLK,
-        geo::DEST_LIMIT,
-        blocking.gather_pages,
-        blocking.depth_h,
-        geo::CB_X_IN,
-        geo::CB_X_TILES,
-        geo::CB_X_STAGE,
-        geo::CB_MAILBOX_COMPUTE,
-        geo::CB_W_GATE,
-        geo::CB_W_UP,
-        geo::CB_W_DOWN,
-        geo::CB_GATE_ACC,
-        geo::CB_UP_ACC,
-        geo::CB_GATE_SILU,
-        geo::CB_H_LOCAL,
-        geo::CB_H,
-        geo::CB_OUT_INTERM,
-        geo::CB_OUT_TILES,
-        geo::CB_GATHER_GATE,
-        geo::CB_GATHER_UP,
-        geo::CB_SLICE_GATE,
-        geo::CB_SLICE_UP,
-        geo::CB_H_SLICE,
-        geo::CB_GATE_BIAS,
-        geo::CB_UP_BIAS,
-        geo::CB_DOWN_BIAS,
+        {"EXPERTS_PER_CHIP", experts_per_chip},
+        {"M_BLOCK", geo::M_BLOCK},
+        {"KR_PAD", blocking.kr_pad},
+        {"HN_PAD", blocking.hn_pad},
+        {"EC_MAX", blocking.ec_max},
+        {"WD_EC_MAX", blocking.wd_ec_max},
+        {"EC_GROUP_MAX", blocking.ec_group_max},
+        {"HGROUPS", blocking.hgroups},
+        {"KGROUPS", blocking.kgroups},
+        {"HID_T", blocking.hid_t},
+        {"INPUT_FORMAT", activations_are_row_major ? 0u : 1u},
+        {"OUT_SUBBLOCK_H_GU", geo::OUT_SUBBLOCK_H_GU},
+        {"OUT_SUBBLOCK_H_DN", blocking.out_subblock_h_dn},
+        {"OUT_SUBBLOCK_H_DN_MAX", geo::OUT_SUBBLOCK_H_DN_MAX},
+        {"MAILBOX_MAGIC", geo::MAILBOX_MAGIC},
+        {"M_EFF_MIN", blocking.m_eff_min},
+        {"DEPTH_X", blocking.depth_x},
+        {"HN_BLOCK", blocking.hn_block},
+        {"WD_RESIDENT", blocking.wd_resident},
+        {"WD_MROW_ROUNDS", blocking.wd_mrow_rounds && blocking.wd_resident},
+        {"WD_MGROUPS", blocking.wd_mgroups},
+        {"MGROUP_ROWS", blocking.mgroup_rows},
+        {"WD_MGROUP_MIN_BLOCKS", geo::WD_MGROUP_MIN_BLOCKS},
+        {"GU_CHUNKS", blocking.gu_chunks},
+        {"ELTWISE_BLK", geo::ELTWISE_BLK},
+        {"DEST_LIMIT", geo::DEST_LIMIT},
+        {"GATHER_PAGES", blocking.gather_pages},
+        {"DEPTH_H", blocking.depth_h},
     };
 }
 
@@ -369,16 +305,25 @@ void warn_if_gate_up_shard_splits_runs(const geo::Blocking& blocking, uint32_t s
 
 }  // namespace
 
-tt::tt_metal::ProgramDescriptor create_moe_fused_swiglu_program_descriptor(
+ttnn::device_operation::ProgramArtifacts MoeFusedSwiGluProgramFactory::create_program_artifacts(
     const OperationArguments& operation_arguments,
     const TensorArguments& tensor_arguments,
     Tensor& tensor_return_value) {
-    ProgramDescriptor descriptor;
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
+    const TensorParamName X{"x"};
+    const TensorParamName COUNTS{"counts"};
+    const TensorParamName IDX{"idx"};
+    const TensorParamName START{"start"};
+    const TensorParamName OUTPUT{"output"};
+
     auto* device = tensor_arguments.activations.device();
     const uint32_t hgroups = operation_arguments.grid_x;
     const uint32_t kgroups = operation_arguments.grid_y;
+    const uint32_t origin_y = operation_arguments.origin_y;
     const uint32_t num_cores = hgroups * kgroups;
-    const CoreRangeSet all_cores{CoreRange({0, 0}, {hgroups - 1, kgroups - 1})};
+    const CoreRangeSet all_cores{CoreRange({0, origin_y}, {hgroups - 1, origin_y + kgroups - 1})};
 
     const uint32_t emb = tensor_arguments.activations.logical_shape()[-1];
     const uint32_t hidden = tensor_arguments.w_gates[0].logical_shape()[-1];
@@ -436,38 +381,65 @@ tt::tt_metal::ProgramDescriptor create_moe_fused_swiglu_program_descriptor(
     // COUNTS_BCAST fills both once per dispatch, so start no longer reuses the counts page).
     const bool need_start = direct_write || operation_arguments.read_x_at_offset;
     const uint32_t counts_scratch_bytes = need_start ? 2 * counts_page : counts_page;
+    // The kernels' L1 buffers. The idx / counts scratch and cb_h_local are raw L1 the kernels address directly (peers
+    // write into cb_h_local), so they are scratchpads. w_down, h and gather_gate also take the writer's binding: it
+    // derives remote landing addresses from their write pointer, which it never moves.
+    Group<DataflowBufferSpec> dataflow_buffers;
+    Group<ScratchpadSpec> scratchpads;
     for (const auto& allocation : blocking.cb_allocations(
              activations_are_row_major, output_tile, idx_page, counts_scratch_bytes, /*aliases_enabled=*/true)) {
-        CBDescriptor cb_descriptor{
-            .total_size = allocation.total_size,
-            .core_ranges = all_cores,
-        };
         for (const auto& view : allocation.views) {
-            cb_descriptor.format_descriptors.push_back(CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(view.index),
-                .data_format = format_for(view.format, weight_format, output_format, activation_format),
-                .page_size = view.page_size,
-            });
+            const DFBSpecName name{CB_NAMES.at(view.index)};
+            if (view.index == geo::CB_IDX_SCRATCH || view.index == geo::CB_COUNTS_SCRATCH ||
+                view.index == geo::CB_H_LOCAL) {
+                ScratchpadSpec scratchpad{
+                    .unique_id = ScratchpadSpecName{CB_NAMES.at(view.index)}, .size_per_node = allocation.total_size};
+                scratchpad.advanced_options.allow_instance_multi_binding = view.index == geo::CB_H_LOCAL;
+                scratchpads.push_back(std::move(scratchpad));
+                continue;
+            }
+            DataflowBufferSpec dfb{
+                .unique_id = name,
+                .entry_size = view.page_size,
+                .num_entries = allocation.total_size / view.page_size,
+                .data_format_metadata = format_for(view.format, weight_format, output_format, activation_format),
+            };
+            for (const auto& alias : allocation.views) {
+                if (alias.index != view.index) {
+                    dfb.advanced_options.alias_with.push_back(DFBSpecName{CB_NAMES.at(alias.index)});
+                }
+            }
+            dfb.advanced_options.allow_instance_multi_binding =
+                view.index == geo::CB_W_DOWN || view.index == geo::CB_H || view.index == geo::CB_GATHER_GATE;
+            dataflow_buffers.push_back(std::move(dfb));
         }
-        descriptor.cbs.push_back(std::move(cb_descriptor));
     }
 
-    // The device kernels use fixed IDs because the mcast wire carries them as
-    // compile-time arguments. Descriptor IDs are explicit, so preserve that order.
-    for (uint32_t expected = 0; expected < geo::SEM_COUNT; ++expected) {
-        descriptor.semaphores.push_back(SemaphoreDescriptor{
-            .id = expected,
-            .core_type = tt::CoreType::WORKER,
-            .core_ranges = all_cores,
-            .initial_value = 0,
-        });
+    // Every core binds every semaphore; h_rdy0..2 are the h all-gather's VALID cells (DEPTH_H <= 3).
+    const std::array<std::pair<SemaphoreSpecName, const char*>, 13> semaphore_names{{
+        {SemaphoreSpecName{"x_ready"}, "x_ready"},
+        {SemaphoreSpecName{"x_free"}, "x_free"},
+        {SemaphoreSpecName{"go"}, "go"},
+        {SemaphoreSpecName{"data"}, "data"},
+        {SemaphoreSpecName{"hslice"}, "hslice"},
+        {SemaphoreSpecName{"xstaged"}, "xstaged"},
+        {SemaphoreSpecName{"h_rdy0"}, "h_rdy0"},
+        {SemaphoreSpecName{"h_rdy1"}, "h_rdy1"},
+        {SemaphoreSpecName{"h_rdy2"}, "h_rdy2"},
+        {SemaphoreSpecName{"h_free"}, "h_free"},
+        {SemaphoreSpecName{"wdsplit"}, "wdsplit"},
+        {SemaphoreSpecName{"phase_free"}, "phase_free"},
+        {SemaphoreSpecName{"hrow_free"}, "hrow_free"},
+    }};
+    Group<SemaphoreSpec> semaphores;
+    std::vector<SemaphoreBinding> semaphore_bindings;
+    for (const auto& [name, accessor] : semaphore_names) {
+        semaphores.push_back(SemaphoreSpec{.unique_id = name, .target_nodes = all_cores});
+        semaphore_bindings.push_back(SemaphoreBinding{.semaphore_spec_name = name, .accessor_name = accessor});
     }
 
-    const auto x_mcast_ct =
-        mcast_compile_time_args(geo::SEM_X_BASE, geo::SEM_X_BASE + 1, hgroups - 1, /*handshake=*/true);
-    const auto h_mcast_ct =
-        mcast_compile_time_args(geo::SEM_H_BASE, geo::SEM_H_BASE + 1, num_cores - 1, /*handshake=*/true);
-    const auto h_mcast_noc1_args = mcast_rect_args(*device, NOC::NOC_1, 0, 0, hgroups - 1, kgroups - 1);
+    const auto h_mcast_noc1_args =
+        mcast_rect_args(*device, NOC::NOC_1, 0, origin_y, hgroups - 1, origin_y + kgroups - 1);
 
     std::vector<std::array<uint32_t, 4>> h_group_rect_args(
         (kgroups + blocking.mgroup_rows - 1) / blocking.mgroup_rows, {0, 0, 0, 0});
@@ -475,7 +447,12 @@ tt::tt_metal::ProgramDescriptor create_moe_fused_swiglu_program_descriptor(
         for (uint32_t group = 0; group < h_group_rect_args.size(); ++group) {
             const uint32_t y0 = group * blocking.mgroup_rows;
             h_group_rect_args[group] = mcast_rect_args(
-                *device, NOC::NOC_0, 0, y0, hgroups - 1, std::min(y0 + blocking.mgroup_rows - 1, kgroups - 1));
+                *device,
+                NOC::NOC_0,
+                0,
+                origin_y + y0,
+                hgroups - 1,
+                origin_y + std::min(y0 + blocking.mgroup_rows - 1, kgroups - 1));
         }
     }
 
@@ -503,13 +480,79 @@ tt::tt_metal::ProgramDescriptor create_moe_fused_swiglu_program_descriptor(
     warn_if_gate_up_shard_splits_runs(blocking, wg);
     const uint32_t experts_per_chip = operation_arguments.experts_per_chip;
 
+    // One TensorParameter per local expert and role, reached by the kernels positionally through a
+    // TensorBindingSequence; the expert loop indexes it.
+    Group<TensorParameter> tensor_parameters = {
+        TensorParameter{.unique_id = X, .spec = tensor_arguments.activations.mesh_tensor().tensor_spec()},
+        TensorParameter{.unique_id = COUNTS, .spec = tensor_arguments.counts.mesh_tensor().tensor_spec()},
+        TensorParameter{.unique_id = IDX, .spec = tensor_arguments.global_expert_idx_table.mesh_tensor().tensor_spec()},
+        TensorParameter{.unique_id = START, .spec = start_tensor.mesh_tensor().tensor_spec()},
+        TensorParameter{.unique_id = OUTPUT, .spec = tensor_return_value.mesh_tensor().tensor_spec()},
+    };
+    ProgramRunArgs run_args;
+    run_args.tensor_args.emplace(X, tensor_arguments.activations.mesh_tensor());
+    run_args.tensor_args.emplace(COUNTS, tensor_arguments.counts.mesh_tensor());
+    run_args.tensor_args.emplace(IDX, tensor_arguments.global_expert_idx_table.mesh_tensor());
+    run_args.tensor_args.emplace(START, start_tensor.mesh_tensor());
+    run_args.tensor_args.emplace(OUTPUT, tensor_return_value.mesh_tensor());
+    auto bind_expert_list = [&](const std::vector<Tensor>& tensors, const std::string& role) {
+        std::vector<std::string> members;
+        for (uint32_t e = 0; e < tensors.size(); ++e) {
+            const TensorParamName name{fmt::format("{}{}", role, e)};
+            tensor_parameters.push_back(
+                TensorParameter{.unique_id = name, .spec = tensors[e].mesh_tensor().tensor_spec()});
+            run_args.tensor_args.emplace(name, tensors[e].mesh_tensor());
+            members.push_back(*name);
+        }
+        return members;
+    };
+    const auto w_gate_names = bind_expert_list(tensor_arguments.w_gates, "w_gate");
+    const auto w_up_names = bind_expert_list(tensor_arguments.w_ups, "w_up");
+    const auto w_down_names = bind_expert_list(tensor_arguments.w_downs, "w_down");
+    const auto gate_bias_names = bind_expert_list(tensor_arguments.gate_biases, "gate_bias");
+    const auto up_bias_names = bind_expert_list(tensor_arguments.up_biases, "up_bias");
+    const auto down_bias_names = bind_expert_list(tensor_arguments.down_biases, "down_bias");
+    auto tensor_bindings_of = [](std::initializer_list<const std::vector<std::string>*> lists) {
+        Group<TensorBinding> bindings;
+        for (const auto* list : lists) {
+            for (const auto& name : *list) {
+                bindings.push_back(
+                    TensorBinding{.tensor_parameter_name = TensorParamName{name}, .accessor_name = name});
+            }
+        }
+        return bindings;
+    };
+
+    KernelSpec::CompilerOptions::Defines dataflow_defines;
+    if (operation_arguments.fuse_bias) {
+        dataflow_defines.emplace("FUSE_BIAS", "1");
+    }
+    KernelSpec::CompilerOptions::Defines compute_defines;
+    if (stage_profile_enabled()) {
+        dataflow_defines.emplace("MOE_FUSED_SWIGLU_STAGE_PROFILE", "1");
+        compute_defines.emplace("MOE_FUSED_SWIGLU_STAGE_PROFILE", "1");
+    }
+    // SwiGlu-OAI's SFPU helper is templated on the dst-accumulator mode, which only the host knows;
+    // SiTU-GLU reads DST_ACCUM_MODE itself and ignores this.
+    const auto& compute_config = *operation_arguments.compute_kernel_config;
+    compute_defines.emplace("FP32_DEST_ACC_EN", compute_config.fp32_dest_acc_en ? "1" : "0");
+    // Exactly one variant define, so each activation caches as its own program. The kernel #errors
+    // if both ever arrive.
+    if (operation_arguments.fuse_bias) {
+        compute_defines.emplace("FUSE_BIAS", "1");
+    }
+    if (operation_arguments.activation == RoutedExpertActivation::SituGlu) {
+        compute_defines.emplace("SITU_GLU", "1");
+    } else if (operation_arguments.activation == RoutedExpertActivation::SwiGluOai) {
+        compute_defines.emplace("SWIGLU_OAI", "1");
+    }
+
     auto reader_ct = make_reader_ct(
         blocking,
         operation_arguments,
         activations_are_row_major,
         phase_alias,
         direct_write,
-        tensor_arguments.activations.mesh_buffer().page_size(),
         activation_slice,
         std::max<uint32_t>(tensor_arguments.counts.mesh_buffer().aligned_page_size(), dram_alignment),
         idx_page,
@@ -520,211 +563,299 @@ tt::tt_metal::ProgramDescriptor create_moe_fused_swiglu_program_descriptor(
         bfp8_tile,
         wg,
         wd);
-    append(reader_ct, x_mcast_ct);
-    append(reader_ct, h_mcast_ct);
-    for (auto* buffer :
-         {tensor_arguments.activations.buffer(),
-          tensor_arguments.w_gates[0].buffer(),
-          tensor_arguments.w_downs[0].buffer(),
-          tensor_arguments.counts.buffer(),
-          tensor_arguments.global_expert_idx_table.buffer(),
-          start_tensor.buffer()}) {
-        TensorAccessorArgs(buffer).append_to(reader_ct);
-    }
-    // Bias CB ids then the three bias accessors, appended last so every offset the reader already
-    // derives is unmoved. Only present when fuse_bias, which is in the program cache key.
-    if (operation_arguments.fuse_bias) {
-        reader_ct.push_back(geo::CB_GATE_BIAS);
-        reader_ct.push_back(geo::CB_UP_BIAS);
-        reader_ct.push_back(geo::CB_DOWN_BIAS);
-        for (auto* buffer :
-             {tensor_arguments.gate_biases[0].buffer(),
-              tensor_arguments.up_biases[0].buffer(),
-              tensor_arguments.down_biases[0].buffer()}) {
-            TensorAccessorArgs(buffer).append_to(reader_ct);
-        }
-    }
+    // The row multicast (x) and the grid multicast (h) are always on; x has HGROUPS - 1 consumers.
+    reader_ct.emplace("XMCAST_ACTIVE", hgroups - 1 == 0 ? 0u : 1u);
+    reader_ct.emplace("XMCAST_CONSUMERS", hgroups - 1);
+    reader_ct.emplace("HMCAST_ACTIVE", num_cores - 1 == 0 ? 0u : 1u);
 
-    auto writer_ct = make_writer_ct(
-        blocking,
-        experts_per_chip,
-        phase_alias,
-        direct_write,
-        tensor_return_value.padded_shape()[-2] / geo::TILE,
-        weight_tile,
-        bfp8_tile,
-        output_tile,
-        wg,
-        wd);
-    for (auto* buffer :
-         {tensor_arguments.w_ups[0].buffer(), tensor_return_value.buffer(), tensor_arguments.w_downs[0].buffer()}) {
-        TensorAccessorArgs(buffer).append_to(writer_ct);
-    }
-    auto compute_ct = make_compute_ct(blocking, experts_per_chip, activations_are_row_major);
+    const auto h_mcast_args =
+        rotating_mcast_args(*device, NOC::NOC_0, 0, origin_y, hgroups - 1, origin_y + kgroups - 1);
+    const uint32_t x_mcast_size = 4 + 2 * hgroups;
 
-    KernelDescriptor::Defines dataflow_defines{{"H_MCAST_POSTED", geo::H_MCAST_POSTED ? "1" : "0"}};
-    if (operation_arguments.fuse_bias) {
-        dataflow_defines.emplace_back("FUSE_BIAS", "1");
-    }
-    KernelDescriptor::Defines compute_defines;
-    if (stage_profile_enabled()) {
-        dataflow_defines.emplace_back("MOE_FUSED_SWIGLU_STAGE_PROFILE", "1");
-        compute_defines.emplace_back("MOE_FUSED_SWIGLU_STAGE_PROFILE", "1");
-    }
-
-    KernelDescriptor reader_descriptor{
-        .kernel_source = std::string(KERNEL_ROOT) + "/moe_fused_swiglu_reader.cpp",
-        .source_type = KernelDescriptor::SourceType::FILE_PATH,
-        .core_ranges = all_cores,
-        .compile_time_args = std::move(reader_ct),
-        .defines = dataflow_defines,
-        .config = ReaderConfigDescriptor{},
+    Group<DFBBinding> reader_dfbs = {
+        ProducerOf(DFBSpecName{"x_in"}, "x_in"),
+        ProducerOf(DFBSpecName{"x_tiles"}, "x_tiles"),
+        ConsumerOf(DFBSpecName{"tilize_done"}, "tilize_done"),
+        ProducerOf(DFBSpecName{"mailbox_writer"}, "mailbox_writer"),
+        ProducerOf(DFBSpecName{"mailbox_compute"}, "mailbox_compute"),
+        ProducerOf(DFBSpecName{"w_gate"}, "w_gate"),
+        ProducerOf(DFBSpecName{"w_down"}, "w_down"),
+        ProducerOf(DFBSpecName{"h"}, "h"),
+        ProducerOf(DFBSpecName{"gather_gate"}, "gather_gate"),
+        ProducerOf(DFBSpecName{"gather_up"}, "gather_up"),
+        ConsumerOf(DFBSpecName{"up_acc"}, "up_acc"),
     };
-    KernelDescriptor writer_descriptor{
-        .kernel_source = std::string(KERNEL_ROOT) + "/moe_fused_swiglu_writer.cpp",
-        .source_type = KernelDescriptor::SourceType::FILE_PATH,
-        .core_ranges = all_cores,
-        .compile_time_args = std::move(writer_ct),
-        .defines = std::move(dataflow_defines),
-        .config = WriterConfigDescriptor{},
+    Group<TensorBinding> reader_tensors = {
+        TensorBinding{.tensor_parameter_name = X, .accessor_name = "x"},
+        TensorBinding{.tensor_parameter_name = COUNTS, .accessor_name = "counts"},
+        TensorBinding{.tensor_parameter_name = IDX, .accessor_name = "idx"},
+        TensorBinding{.tensor_parameter_name = START, .accessor_name = "start"},
     };
-
-    const auto& compute_config = *operation_arguments.compute_kernel_config;
-    KernelDescriptor compute_descriptor{
-        .kernel_source = std::string(KERNEL_ROOT) + "/moe_fused_swiglu_compute.cpp",
-        .source_type = KernelDescriptor::SourceType::FILE_PATH,
-        .core_ranges = all_cores,
-        .compile_time_args = std::move(compute_ct),
-        .defines = std::move(compute_defines),
-        .config =
-            ComputeConfigDescriptor{
-                .math_fidelity = compute_config.math_fidelity,
-                .fp32_dest_acc_en = compute_config.fp32_dest_acc_en,
-                .dst_full_sync_en = compute_config.dst_full_sync_en,
-                .bfp8_pack_precise = true,
-                .math_approx_mode = compute_config.math_approx_mode,
+    for (auto& binding : tensor_bindings_of({&w_gate_names, &w_down_names})) {
+        reader_tensors.push_back(std::move(binding));
+    }
+    KernelSpec reader_spec{
+        .unique_id = READER,
+        .source = std::filesystem::path(std::string(KERNEL_ROOT) + "/moe_fused_swiglu_reader.cpp"),
+        .compiler_options = {.defines = dataflow_defines},
+        .dfb_bindings = std::move(reader_dfbs),
+        .semaphore_bindings = semaphore_bindings,
+        .scratchpad_bindings =
+            {
+                ScratchpadBinding{
+                    .scratchpad_spec_name = ScratchpadSpecName{"idx_scratch"}, .accessor_name = "idx_scratch"},
+                ScratchpadBinding{
+                    .scratchpad_spec_name = ScratchpadSpecName{"counts_scratch"}, .accessor_name = "counts_scratch"},
+                ScratchpadBinding{.scratchpad_spec_name = ScratchpadSpecName{"h_local"}, .accessor_name = "h_local"},
             },
+        .tensor_bindings = std::move(reader_tensors),
+        .compile_time_args = std::move(reader_ct),
+        .runtime_arg_schema =
+            {
+                .runtime_arg_names =
+                    {"kr_rows",
+                     "kstart",
+                     "hstart",
+                     "hn_cols",
+                     "ec",
+                     "out_col_start",
+                     "ec_group",
+                     "jstart_group",
+                     "my_col",
+                     "my_row"},
+                .runtime_array_args =
+                    {
+                        {.name = "peers", .size = 2 * kgroups},
+                        {.name = "x_mcast", .size = x_mcast_size},
+                        {.name = "h_group_rect", .size = 4},
+                    },
+                .common_runtime_array_args = {{.name = "h_mcast", .size = static_cast<uint32_t>(h_mcast_args.size())}},
+            },
+        .hw_config = ttnn::create_reader_datamovement_config(),
     };
-    // SwiGlu-OAI's SFPU helper is templated on the dst-accumulator mode, which only the host knows;
-    // SiTU-GLU reads DST_ACCUM_MODE itself and ignores this.
-    compute_descriptor.defines.emplace_back("FP32_DEST_ACC_EN", compute_config.fp32_dest_acc_en ? "1" : "0");
-    // Exactly one variant define, so each activation caches as its own program. The kernel #errors
-    // if both ever arrive.
+    reader_spec.advanced_options.tensor_binding_sequences = {
+        {.sequence_name = "w_gates", .members = w_gate_names},
+        {.sequence_name = "w_downs", .members = w_down_names},
+    };
     if (operation_arguments.fuse_bias) {
-        compute_descriptor.defines.emplace_back("FUSE_BIAS", "1");
-    }
-    if (operation_arguments.activation == RoutedExpertActivation::SituGlu) {
-        compute_descriptor.defines.emplace_back("SITU_GLU", "1");
-    } else if (operation_arguments.activation == RoutedExpertActivation::SwiGluOai) {
-        compute_descriptor.defines.emplace_back("SWIGLU_OAI", "1");
+        // Bias DFBs and the per-expert bias sequences, bound only when the bias adds are compiled in.
+        for (const char* name : {"gate_bias", "up_bias", "down_bias"}) {
+            reader_spec.dfb_bindings.push_back(ProducerOf(DFBSpecName{name}, name));
+        }
+        for (auto& binding : tensor_bindings_of({&gate_bias_names, &up_bias_names, &down_bias_names})) {
+            reader_spec.tensor_bindings.push_back(std::move(binding));
+        }
+        reader_spec.advanced_options.tensor_binding_sequences.push_back(
+            {.sequence_name = "gate_biases", .members = gate_bias_names});
+        reader_spec.advanced_options.tensor_binding_sequences.push_back(
+            {.sequence_name = "up_biases", .members = up_bias_names});
+        reader_spec.advanced_options.tensor_binding_sequences.push_back(
+            {.sequence_name = "down_biases", .members = down_bias_names});
     }
 
-    // Tensor bindings are uniform across workers; keep only scheduling metadata per core.
-    KernelDescriptor::RTArgList reader_bindings;
-    reader_bindings.push_back(tensor_arguments.activations.buffer());
-    reader_bindings.push_back(tensor_arguments.counts.buffer());
-    reader_bindings.push_back(tensor_arguments.global_expert_idx_table.buffer());
-    reader_bindings.push_back(start_tensor.buffer());
-    KernelDescriptor::RTArgList writer_bindings;
-    writer_bindings.push_back(tensor_return_value.buffer());
-    for (const auto* weights : {&tensor_arguments.w_gates, &tensor_arguments.w_downs}) {
-        for (const auto& weight : *weights) {
-            reader_bindings.push_back(weight.buffer());
-        }
+    Group<TensorBinding> writer_tensors = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"}};
+    for (auto& binding : tensor_bindings_of({&w_up_names, &w_down_names})) {
+        writer_tensors.push_back(std::move(binding));
     }
-    // The full-grid multicast table is identical on every worker. Send it once
-    // as common arguments instead of repeating it in every core's launch payload.
-    const auto h_mcast_args = rotating_mcast_args(*device, NOC::NOC_0, 0, 0, hgroups - 1, kgroups - 1);
-    reader_bindings.append(h_mcast_args);
-    // Keep optional bias addresses last so the multicast offset is unconditional.
+    KernelSpec writer_spec{
+        .unique_id = WRITER,
+        .source = std::filesystem::path(std::string(KERNEL_ROOT) + "/moe_fused_swiglu_writer.cpp"),
+        .compiler_options = {.defines = std::move(dataflow_defines)},
+        .dfb_bindings =
+            {
+                ProducerOf(DFBSpecName{"w_up"}, "w_up"),
+                ProducerOf(DFBSpecName{"w_down"}, "w_down"),
+                ProducerOf(DFBSpecName{"h"}, "h"),
+                ProducerOf(DFBSpecName{"gather_gate"}, "gather_gate"),
+                ConsumerOf(DFBSpecName{"mailbox_writer"}, "mailbox_writer"),
+                ConsumerOf(DFBSpecName{"out_tiles"}, "out_tiles"),
+                ConsumerOf(DFBSpecName{"gate_acc"}, "gate_acc"),
+                ConsumerOf(DFBSpecName{"h_slice"}, "h_slice"),
+            },
+        .semaphore_bindings = semaphore_bindings,
+        .scratchpad_bindings = {ScratchpadBinding{
+            .scratchpad_spec_name = ScratchpadSpecName{"h_local"}, .accessor_name = "h_local"}},
+        .tensor_bindings = std::move(writer_tensors),
+        .compile_time_args = make_writer_ct(
+            blocking,
+            experts_per_chip,
+            phase_alias,
+            direct_write,
+            tensor_return_value.padded_shape()[-2] / geo::TILE,
+            weight_tile,
+            bfp8_tile,
+            output_tile,
+            wg,
+            wd),
+        .runtime_arg_schema =
+            {
+                .runtime_arg_names =
+                    {"kr",
+                     "kstart",
+                     "hstart",
+                     "hn",
+                     "ec",
+                     "jstart",
+                     "ec_group",
+                     "jstart_group",
+                     "my_col",
+                     "my_row",
+                     "root_row",
+                     "row_agg_vx",
+                     "row_agg_vy"},
+                .runtime_array_args = {{.name = "peers", .size = 2 * kgroups}},
+                .common_runtime_array_args = {{.name = "h_rect", .size = 4}},
+            },
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    };
+    writer_spec.advanced_options.tensor_binding_sequences = {
+        {.sequence_name = "w_ups", .members = w_up_names},
+        {.sequence_name = "w_downs", .members = w_down_names},
+    };
+
+    auto compute_hw = ttnn::to_compute_hardware_config(compute_config);
+    compute_hw.config_1xx->bfp_pack_precision_mode = Precision::Precise;
+    Group<DFBBinding> compute_dfbs = {
+        ConsumerOf(DFBSpecName{"x_in"}, "x_in"),
+        ConsumerOf(DFBSpecName{"x_tiles"}, "x_tiles"),
+        ProducerOf(DFBSpecName{"tilize_done"}, "tilize_done"),
+        ConsumerOf(DFBSpecName{"mailbox_compute"}, "mailbox_compute"),
+        ConsumerOf(DFBSpecName{"w_gate"}, "w_gate"),
+        ConsumerOf(DFBSpecName{"w_up"}, "w_up"),
+        ConsumerOf(DFBSpecName{"w_down"}, "w_down"),
+        ProducerOf(DFBSpecName{"gate_acc"}, "gate_acc"),
+        ProducerOf(DFBSpecName{"up_acc"}, "up_acc"),
+        ConsumerOf(DFBSpecName{"h"}, "h"),
+        ProducerOf(DFBSpecName{"out_tiles"}, "out_tiles"),
+        ConsumerOf(DFBSpecName{"gather_gate"}, "gather_gate"),
+        ConsumerOf(DFBSpecName{"gather_up"}, "gather_up"),
+        ProducerOf(DFBSpecName{"h_slice"}, "h_slice"),
+    };
+    // Compute-internal intermediates: produced and consumed by this kernel.
+    for (const char* name : {"slice_gate", "slice_up", "gate_silu", "out_interm"}) {
+        compute_dfbs.push_back(ProducerOf(DFBSpecName{name}, name));
+        compute_dfbs.push_back(ConsumerOf(DFBSpecName{name}, name));
+    }
     if (operation_arguments.fuse_bias) {
-        for (const auto* biases :
-             {&tensor_arguments.gate_biases, &tensor_arguments.up_biases, &tensor_arguments.down_biases}) {
-            for (const auto& bias : *biases) {
-                reader_bindings.push_back(bias.buffer());
-            }
+        for (const char* name : {"gate_bias", "up_bias", "down_bias"}) {
+            compute_dfbs.push_back(ConsumerOf(DFBSpecName{name}, name));
         }
     }
-    for (const auto* weights : {&tensor_arguments.w_ups, &tensor_arguments.w_downs}) {
-        for (const auto& weight : *weights) {
-            writer_bindings.push_back(weight.buffer());
-        }
-    }
-    for (const auto arg : h_mcast_noc1_args) {
-        writer_bindings.push_back(arg);
-    }
-    reader_descriptor.emplace_common_runtime_args(reader_bindings);
-    writer_descriptor.emplace_common_runtime_args(writer_bindings);
+    KernelSpec compute_spec{
+        .unique_id = COMPUTE,
+        .source = std::filesystem::path(std::string(KERNEL_ROOT) + "/moe_fused_swiglu_compute.cpp"),
+        .compiler_options = {.defines = std::move(compute_defines), .opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings = std::move(compute_dfbs),
+        .compile_time_args = make_compute_ct(blocking, experts_per_chip, activations_are_row_major),
+        .runtime_arg_schema =
+            {.runtime_arg_names = {"reserved", "kr_rows", "hn_cols", "ec", "ec_group", "my_col", "my_row"}},
+        .hw_config = compute_hw,
+    };
+
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
+    KernelRunArgs compute_run_args{.kernel = COMPUTE};
+    // The full-grid multicast table is identical on every worker, so it is a common argument.
+    reader_run_args.common_runtime_array_arg_values["h_mcast"] = h_mcast_args;
+    writer_run_args.common_runtime_array_arg_values["h_rect"] =
+        std::vector<uint32_t>(h_mcast_noc1_args.begin(), h_mcast_noc1_args.end());
 
     for (uint32_t y = 0; y < kgroups; ++y) {
         for (uint32_t x = 0; x < hgroups; ++x) {
-            const CoreCoord core{x, y};
+            const CoreCoord core{x, origin_y + y};
             const uint32_t index = y * hgroups + x;
             const uint32_t group_index = (y % blocking.mgroup_rows) * hgroups + x;
-            KernelDescriptor::RTArgList reader_args;
-            const auto x_mcast_args = rotating_mcast_args(*device, NOC::NOC_0, 0, y, hgroups - 1, y);
-            reader_args.reserve(
-                10 + 2 * kgroups + x_mcast_args.size() + h_group_rect_args[y / blocking.mgroup_rows].size());
-            reader_args.push_back(blocking.kr_sizes[y]);
-            reader_args.push_back(blocking.kr_starts[y]);
-            reader_args.push_back(blocking.hn_starts[x]);
-            reader_args.push_back(blocking.hn_sizes[x]);
-            reader_args.push_back(blocking.ec_sizes[index]);
-            reader_args.push_back(blocking.ec_starts[index]);
-            reader_args.push_back(blocking.ec_group_sizes[group_index]);
-            reader_args.push_back(blocking.ec_group_starts[group_index]);
-            reader_args.push_back(x);
-            reader_args.push_back(y);
+            std::vector<uint32_t> peers;
+            peers.reserve(2 * kgroups);
             for (uint32_t row = 0; row < kgroups; ++row) {
-                const auto [vx, vy] = virtual_core(*device, x, row);
-                reader_args.push_back(vx);
-                reader_args.push_back(vy);
+                const auto [vx, vy] = virtual_core(*device, x, origin_y + row);
+                peers.push_back(vx);
+                peers.push_back(vy);
             }
-            reader_args.append(x_mcast_args);
-            for (const uint32_t arg : h_group_rect_args[y / blocking.mgroup_rows]) {
-                reader_args.push_back(arg);
-            }
-            reader_descriptor.emplace_runtime_args(core, reader_args);
-
-            KernelDescriptor::RTArgList writer_args;
-            writer_args.reserve(13 + 2 * kgroups);
-            writer_args.push_back(blocking.kr_sizes[y]);
-            writer_args.push_back(blocking.kr_starts[y]);
-            writer_args.push_back(blocking.hn_starts[x]);
-            writer_args.push_back(blocking.hn_sizes[x]);
-            writer_args.push_back(blocking.ec_sizes[index]);
-            writer_args.push_back(blocking.ec_starts[index]);
-            writer_args.push_back(blocking.ec_group_sizes[group_index]);
-            writer_args.push_back(blocking.ec_group_starts[group_index]);
-            writer_args.push_back(x);
-            writer_args.push_back(y);
-            writer_args.push_back(x % kgroups);
-            const auto [diag_x, diag_y] = virtual_core(*device, y, y);
-            writer_args.push_back(diag_x);
-            writer_args.push_back(diag_y);
-            for (uint32_t row = 0; row < kgroups; ++row) {
-                const auto [vx, vy] = virtual_core(*device, x, row);
-                writer_args.push_back(vx);
-                writer_args.push_back(vy);
-            }
-            writer_descriptor.emplace_runtime_args(core, writer_args);
-
-            compute_descriptor.emplace_runtime_args(
+            AddRuntimeArgsForNode(
+                reader_run_args.runtime_arg_values,
                 core,
-                {0,
-                 blocking.kr_sizes[y],
-                 blocking.hn_sizes[x],
-                 blocking.ec_sizes[index],
-                 blocking.ec_group_sizes[group_index],
-                 x,
-                 y});
+                {
+                    {"kr_rows", blocking.kr_sizes[y]},
+                    {"kstart", blocking.kr_starts[y]},
+                    {"hstart", blocking.hn_starts[x]},
+                    {"hn_cols", blocking.hn_sizes[x]},
+                    {"ec", blocking.ec_sizes[index]},
+                    {"out_col_start", blocking.ec_starts[index]},
+                    {"ec_group", blocking.ec_group_sizes[group_index]},
+                    {"jstart_group", blocking.ec_group_starts[group_index]},
+                    {"my_col", x},
+                    {"my_row", y},
+                });
+            reader_run_args.runtime_array_arg_values["peers"][core] = peers;
+            reader_run_args.runtime_array_arg_values["x_mcast"][core] =
+                rotating_mcast_args(*device, NOC::NOC_0, 0, origin_y + y, hgroups - 1, origin_y + y);
+            const auto& group_rect = h_group_rect_args[y / blocking.mgroup_rows];
+            reader_run_args.runtime_array_arg_values["h_group_rect"][core] =
+                std::vector<uint32_t>(group_rect.begin(), group_rect.end());
+
+            const auto [diag_x, diag_y] = virtual_core(*device, y, origin_y + y);
+            AddRuntimeArgsForNode(
+                writer_run_args.runtime_arg_values,
+                core,
+                {
+                    {"kr", blocking.kr_sizes[y]},
+                    {"kstart", blocking.kr_starts[y]},
+                    {"hstart", blocking.hn_starts[x]},
+                    {"hn", blocking.hn_sizes[x]},
+                    {"ec", blocking.ec_sizes[index]},
+                    {"jstart", blocking.ec_starts[index]},
+                    {"ec_group", blocking.ec_group_sizes[group_index]},
+                    {"jstart_group", blocking.ec_group_starts[group_index]},
+                    {"my_col", x},
+                    {"my_row", y},
+                    {"root_row", x % kgroups},
+                    {"row_agg_vx", diag_x},
+                    {"row_agg_vy", diag_y},
+                });
+            writer_run_args.runtime_array_arg_values["peers"][core] = peers;
+
+            AddRuntimeArgsForNode(
+                compute_run_args.runtime_arg_values,
+                core,
+                {
+                    {"reserved", 0u},
+                    {"kr_rows", blocking.kr_sizes[y]},
+                    {"hn_cols", blocking.hn_sizes[x]},
+                    {"ec", blocking.ec_sizes[index]},
+                    {"ec_group", blocking.ec_group_sizes[group_index]},
+                    {"my_col", x},
+                    {"my_row", y},
+                });
         }
     }
 
-    descriptor.kernels.push_back(std::move(reader_descriptor));
-    descriptor.kernels.push_back(std::move(writer_descriptor));
-    descriptor.kernels.push_back(std::move(compute_descriptor));
-    return descriptor;
+    ProgramSpec spec{
+        .name = "moe_fused_swiglu",
+        .kernels = {std::move(reader_spec), std::move(writer_spec), std::move(compute_spec)},
+        .dataflow_buffers = std::move(dataflow_buffers),
+        .semaphores = std::move(semaphores),
+        .scratchpads = std::move(scratchpads),
+        .tensor_parameters = std::move(tensor_parameters),
+        .work_units =
+            {
+                WorkUnitSpec{
+                    .name = "main",
+                    .kernels = {READER, WRITER, COMPUTE},
+                    .target_nodes = all_cores,
+                },
+            },
+    };
+
+    run_args.kernel_run_args.reserve(3);
+    run_args.kernel_run_args.push_back(std::move(reader_run_args));
+    run_args.kernel_run_args.push_back(std::move(writer_run_args));
+    run_args.kernel_run_args.push_back(std::move(compute_run_args));
+
+    return ttnn::device_operation::ProgramArtifacts{
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
 }  // namespace ttnn::operations::experimental::quasar::deepseek_prefill::moe_fused_swiglu

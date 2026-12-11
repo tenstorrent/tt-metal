@@ -1,13 +1,11 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-#include "pack_scaled_fp8_kv_cache_device_operation.hpp"
+#include "pack_scaled_fp8_kv_cache_program_factory.hpp"
 
-#include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/pack_scaled_fp8_kv_cache/pack_scaled_fp8_kv_cache.hpp"
 
@@ -15,67 +13,90 @@ namespace ttnn::experimental::prim::qsr::pack_scaled_fp8_kv_cache {
 
 namespace packed = ttnn::operations::experimental::quasar::deepseek_prefill::pack_scaled_fp8_kv_cache;
 
-// Only the four buffer addresses vary between two calls sharing a program-cache key (the default hash keys the whole
-// spec of every input, so rows and the work split are fixed by a hit). They are declared as Buffer* bindings, which
-// the framework patches on cache hits; no override_runtime_arguments is needed.
-tt::tt_metal::ProgramDescriptor PackScaledFp8KvCacheDeviceOperation::create_descriptor(
+// Only the four tensors vary between two calls sharing a program-cache key (the default hash keys the whole
+// spec of every input, so rows and the work split are fixed by a hit). They are tensor bindings, which the
+// framework re-binds on cache hits; no override_runtime_arguments is needed.
+ttnn::device_operation::ProgramArtifacts PackScaledFp8KvCacheProgramFactory::create_program_artifacts(
     const PackScaledFp8KvCacheParams&, const PackScaledFp8KvCacheInputs& args, Tensor& output) {
     using namespace tt;
     using namespace tt::tt_metal;
 
-    Buffer* latent_buffer = args.latent.buffer();
-    Buffer* scale_buffer = args.scales.buffer();
-    Buffer* rope_buffer = args.rope.buffer();
-    Buffer* output_buffer = output.buffer();
+    const KernelSpecName PACK{"pack"};
+    const ScratchpadSpecName SCRATCH{"staging"};
+    const TensorParamName LATENT{"latent"};
+    const TensorParamName SCALES{"scales"};
+    const TensorParamName ROPE{"rope"};
+    const TensorParamName OUTPUT{"output"};
+
     const uint32_t rows = args.latent.logical_volume() / packed::LATENT_WIDTH;
 
     const auto grid = args.latent.device()->compute_with_storage_grid_size();
     auto [num_cores, all_cores, group_1, group_2, rows_group_1, rows_group_2] = split_work_to_cores(grid, rows);
     auto cores = corerange_to_cores(all_cores, num_cores, true);
 
-    ProgramDescriptor desc;
-
-    constexpr uint32_t cb_scratch = CBIndex::c_0;
     constexpr uint32_t scratch_bytes = packed::LATENT_WIDTH;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = scratch_bytes,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(cb_scratch),
-            .data_format = DataFormat::UInt8,
-            .page_size = scratch_bytes,
-        }}},
-    });
 
-    std::vector<uint32_t> compile_args = {
-        cb_scratch, packed::LATENT_WIDTH, packed::SCALE_WIDTH * sizeof(float), packed::ROPE_WIDTH * sizeof(uint16_t)};
-    TensorAccessorArgs(latent_buffer).append_to(compile_args);
-    TensorAccessorArgs(scale_buffer).append_to(compile_args);
-    TensorAccessorArgs(rope_buffer).append_to(compile_args);
-    TensorAccessorArgs(output_buffer).append_to(compile_args);
-
-    KernelDescriptor kernel;
-    kernel.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/pack_scaled_fp8_kv_cache/device/kernels/"
-        "dataflow/pack_scaled_fp8_kv_cache.cpp";
-    kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    kernel.core_ranges = all_cores;
-    kernel.compile_time_args = std::move(compile_args);
-    kernel.config = DataMovementConfigDescriptor{
-        .processor = DataMovementProcessor::RISCV_0,
-        .noc = NOC::RISCV_0_default,
+    KernelSpec kernel{
+        .unique_id = PACK,
+        .source = std::filesystem::path(
+            "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/pack_scaled_fp8_kv_cache/device/kernels/"
+            "dataflow/pack_scaled_fp8_kv_cache.cpp"),
+        .scratchpad_bindings = {ScratchpadBinding{.scratchpad_spec_name = SCRATCH, .accessor_name = "staging"}},
+        .tensor_bindings =
+            {
+                TensorBinding{.tensor_parameter_name = LATENT, .accessor_name = "latent"},
+                TensorBinding{.tensor_parameter_name = SCALES, .accessor_name = "scales"},
+                TensorBinding{.tensor_parameter_name = ROPE, .accessor_name = "rope"},
+                TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"},
+            },
+        .compile_time_args =
+            {
+                {"latent_bytes", packed::LATENT_WIDTH},
+                {"scale_bytes", packed::SCALE_WIDTH * sizeof(float)},
+                {"rope_bytes", packed::ROPE_WIDTH * sizeof(uint16_t)},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"start_row", "num_rows"}},
+        .hw_config =
+            DataMovementHardwareConfig{
+                .config_1xx =
+                    DataMovementHardwareConfig::DataMovement1XXConfig{
+                        .processor = DataMovementProcessor::RISCV_0,
+                        .noc = NOC::RISCV_0_default,
+                    },
+            },
     };
 
+    KernelRunArgs kernel_run_args{.kernel = PACK};
     uint32_t start_row = 0;
     for (const auto& core : cores) {
         const uint32_t core_rows = group_1.contains(core) ? rows_group_1 : rows_group_2;
-        kernel.emplace_runtime_args(
-            core, {latent_buffer, scale_buffer, rope_buffer, output_buffer, start_row, core_rows});
+        AddRuntimeArgsForNode(
+            kernel_run_args.runtime_arg_values, core, {{"start_row", start_row}, {"num_rows", core_rows}});
         start_row += core_rows;
     }
 
-    desc.kernels.push_back(std::move(kernel));
-    return desc;
+    ProgramSpec spec{
+        .name = "pack_scaled_fp8_kv_cache",
+        .kernels = {std::move(kernel)},
+        .scratchpads = {ScratchpadSpec{.unique_id = SCRATCH, .size_per_node = scratch_bytes}},
+        .tensor_parameters =
+            {
+                TensorParameter{.unique_id = LATENT, .spec = args.latent.mesh_tensor().tensor_spec()},
+                TensorParameter{.unique_id = SCALES, .spec = args.scales.mesh_tensor().tensor_spec()},
+                TensorParameter{.unique_id = ROPE, .spec = args.rope.mesh_tensor().tensor_spec()},
+                TensorParameter{.unique_id = OUTPUT, .spec = output.mesh_tensor().tensor_spec()},
+            },
+        .work_units = {WorkUnitSpec{.name = "main", .kernels = {PACK}, .target_nodes = all_cores}},
+    };
+
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args.push_back(std::move(kernel_run_args));
+    run_args.tensor_args.emplace(LATENT, args.latent.mesh_tensor());
+    run_args.tensor_args.emplace(SCALES, args.scales.mesh_tensor());
+    run_args.tensor_args.emplace(ROPE, args.rope.mesh_tensor());
+    run_args.tensor_args.emplace(OUTPUT, output.mesh_tensor());
+
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace ttnn::experimental::prim::qsr::pack_scaled_fp8_kv_cache

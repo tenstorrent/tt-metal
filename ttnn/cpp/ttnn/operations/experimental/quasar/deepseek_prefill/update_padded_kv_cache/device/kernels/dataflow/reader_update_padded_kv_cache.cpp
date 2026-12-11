@@ -8,7 +8,9 @@
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/scratchpad.h"
+#include "experimental/kernel_args.h"
 #include "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/update_padded_kv_cache/device/kernels/dataflow/cache_dataflow_helpers.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/pack_scaled_fp8_kv_cache/shared_with_host/packed_kv_layout.hpp"
 
@@ -16,12 +18,12 @@ namespace packed = ttnn::operations::experimental::quasar::deepseek_prefill::pac
 
 namespace {
 
-// Append contiguous tensor pages to a reserved CB range. Caller handles the barrier and CB publication.
+// Append contiguous tensor pages to a reserved DFB range. Caller handles the barrier and DFB publication.
 template <typename Accessor>
 inline void read_pages(
     Noc& noc,
     const Accessor& source,
-    const CircularBuffer& cb,
+    const DataflowBuffer& cb,
     uint32_t first_page,
     uint32_t page_count,
     uint32_t page_bytes,
@@ -38,82 +40,49 @@ inline void read_pages(
 
 }  // namespace
 
-// `kv_actual_global` reaches this kernel the same two ways the writer's does, selected by the
-// `has_metadata` compile-time flag: read on-device from the 1-element uint32 tensor whose base address is
-// bound to common arg 7 (metadata/traceable path), or straight out of common arg 7 as a value (scalar path). The
-// reader NEEDS the real value even under tp_axis -- its source-row mapping is derived from the chunk
-// start -- which is why the metadata path had to grow this read before tp_axis could be allowed on it.
+// `kv_actual_global` reaches this kernel the same two ways the writer's does, selected by HAS_METADATA: read
+// on-device from the 1-element uint32 tensor bound as tensor::kv_actual_global (metadata/traceable path), or the
+// kv_actual_global common arg (scalar path). The reader NEEDS the real value even under tp_axis -- its source-row
+// mapping is derived from the chunk start -- which is why the metadata path had to grow this read before tp_axis
+// could be allowed on it.
 //
-// Templated on HasMeta so `if constexpr` DISCARDS the unused branch: kernel_main is not a template, so
-// an `if constexpr` there would still instantiate the metadata TensorAccessor and fail to compile the
-// scalar program, which carries no metadata accessor args.
-template <bool HasMeta, bool HasRope, bool HasScaled, bool TiledRope>
-static void run_reader() {
-    // Index 8 follows the eight common args in update_padded_kv_cache_device_operation.cpp,
-    // where reader_kernel.emplace_common_runtime_args({src_buffer}) appends the source binding.
-    const uint32_t src_addr = get_common_arg_val<uint32_t>(8);
-    const uint32_t num_pages = get_arg_val<uint32_t>(0);
-    const uint32_t core_blocks_written = get_arg_val<uint32_t>(1);
+// HAS_METADATA, HAS_ROPE (BF16 untilize), HAS_SCALED (scaled-FP8 packing) and TILED_ROPE are 0/1 defines; the
+// bindings they gate are #if-ed, the rest of the code branches on them with `if constexpr`.
+void kernel_main() {
+    const uint32_t num_pages = get_arg(args::num_pages);
+    const uint32_t core_blocks_written = get_arg(args::core_blocks_written);
 #ifdef INPUT_ROW_STRIDE_T
-    // Window's first page-row in every head. A windowed call has no rope / scales bindings, so it follows src.
-    const uint32_t input_row_offset_t = get_common_arg_val<uint32_t>(9);
+    // Window's first page-row in every head.
+    const uint32_t input_row_offset_t = get_arg(args::input_row_offset_t);
 #endif
 
     const uint32_t linear_coord = kv_cache_dataflow::linear_coord_from_chip_table();
-    const uint32_t linear_factor = get_common_arg_val<uint32_t>(1);
-    const uint32_t chunk_local_t = get_common_arg_val<uint32_t>(2);  // stripe: page-rows THIS chip writes
-    const uint32_t input_Ht = get_common_arg_val<uint32_t>(3);       // page-rows per head this call writes
-    const uint32_t sp_factor = get_common_arg_val<uint32_t>(4);
-    const uint32_t tp_factor = get_common_arg_val<uint32_t>(5);
-    const uint32_t Wt = get_common_arg_val<uint32_t>(6);
-    // Common arg 7 is the value on the scalar path and the 1-element tensor's ADDRESS on the metadata
-    // path; resolved below, next to the mapping that consumes it.
+    const uint32_t linear_factor = get_arg(args::linear_factor);
+    const uint32_t chunk_local_t = get_arg(args::chunk_local_t);  // stripe: page-rows THIS chip writes
+    const uint32_t input_Ht = get_arg(args::input_Ht);            // page-rows per head this call writes
+    const uint32_t sp_factor = get_arg(args::sp_factor);
+    const uint32_t tp_factor = get_arg(args::tp_factor);
+    const uint32_t Wt = get_arg(args::Wt);
 
-    constexpr uint32_t tile_height = get_compile_time_arg_val(0);
-    // [1] = has_metadata (consumed as the HasMeta template param), [2] = metadata scratch CB (0 on the
-    // scalar path), [3] = untilize, [4..5] = split widths in tiles, [6] = scaled-FP8 packing.
-    // [7] = tiled RoPE CB (0 if absent). Accessors start at 8: source, optional RoPE/scales, then optional metadata.
-    constexpr auto src_args = TensorAccessorArgs<8>();
+    constexpr uint32_t tile_height = get_arg(args::tile_height);
 
-    constexpr uint32_t cb_id_in0 = 0;
-    CircularBuffer cb_in0(cb_id_in0);
+    DataflowBuffer cb_in0(dfb::in0);
 
 #ifdef INPUT_SHARDED
     cb_in0.reserve_back(num_pages);
     cb_in0.push_back(num_pages);
 #else
     Noc noc;
-    uint32_t kv_actual_global;
-    if constexpr (HasMeta) {
-        // Same on-device read the writer performs, so both derive the chunk start from ONE value and
-        // cannot disagree on a non-window-aligned start. Own scratch CB: the writer is doing its own
-        // metadata reads into kMetaCbIndex concurrently on this core.
-        constexpr uint32_t cb_id_meta = get_compile_time_arg_val(2);
-        // Gate the offset on HasMeta so this is a *dependent* template-id -- the scalar program has no
-        // metadata accessor and must not name a fixed out-of-range compile-arg offset here.
-        constexpr uint32_t kMetaArgsOffset = [] {
-            if constexpr (HasRope || HasScaled) {
-                constexpr auto rope_args = TensorAccessorArgs<
-                    (HasRope || HasScaled) ? decltype(src_args)::next_compile_time_args_offset() : 0>();
-                if constexpr (HasScaled) {
-                    constexpr auto scale_args =
-                        TensorAccessorArgs<HasScaled ? rope_args.next_compile_time_args_offset() : 0>();
-                    return scale_args.next_compile_time_args_offset();
-                } else {
-                    return rope_args.next_compile_time_args_offset();
-                }
-            } else {
-                return decltype(src_args)::next_compile_time_args_offset();
-            }
-        }();
-        CircularBuffer cb_meta(cb_id_meta);
-        cb_meta.reserve_back(1);
-        kv_actual_global =
-            kv_cache_dataflow::read_metadata<kMetaArgsOffset>(noc, cb_meta, get_common_arg_val<uint32_t>(7));
-        cb_meta.push_back(1);
-    } else {
-        kv_actual_global = get_common_arg_val<uint32_t>(7);  // per-call; patched on cache hits
-    }
+#if HAS_METADATA
+    // Same on-device read the writer performs, so both derive the chunk start from ONE value and
+    // cannot disagree on a non-window-aligned start. Own scratchpad: the writer is doing its own
+    // metadata reads concurrently on this core.
+    Scratchpad<uint32_t> meta(scratch::meta);
+    const uint32_t kv_actual_global =
+        kv_cache_dataflow::read_metadata(noc, TensorAccessor(tensor::kv_actual_global), meta);
+#else
+    const uint32_t kv_actual_global = get_arg(args::kv_actual_global);  // per-call; patched on cache hits
+#endif
 
     // Source-row mapping. The TP-replicated input holds one SP chip's whole window (input_Ht rows, in the
     // writer's rotated order) and this chip owns one chunk_local_t stripe of it. Inverting that rotation
@@ -131,12 +100,15 @@ static void run_reader() {
     const uint32_t jump = chunk_local_t * (tp_factor - 1);  // skip the other TP stripes; 0 at tp_factor == 1
 
     constexpr uint32_t onetile = 1;
-    const auto s = TensorAccessor(src_args, src_addr);
-    // CB page size, NOT get_tile_size(): in ROW_MAJOR a page is one token row, and a tile-size read
-    // overruns the CB into the writer's metadata scratch. The writer derives its page bytes the same way.
-    const uint32_t src_page_bytes = get_local_cb_interface(cb_id_in0).fifo_page_size;
+    const auto s = TensorAccessor(tensor::input);
+    // DFB entry size, NOT get_tile_size(): in ROW_MAJOR a page is one token row, and a tile-size read
+    // overruns the DFB. The writer derives its page bytes the same way.
+    const uint32_t src_page_bytes = cb_in0.get_entry_size();
+#if HAS_SCALED && TILED_ROPE
+    DataflowBuffer rope_cb(dfb::rope);
+#endif
 
-    const uint32_t num_blocks = HasRope ? num_pages : num_pages / Wt;
+    const uint32_t num_blocks = HAS_ROPE ? num_pages : num_pages / Wt;
     for (uint32_t block = 0; block < num_blocks; ++block) {
         const uint32_t j = core_blocks_written + block;
 #ifdef INPUT_ROW_STRIDE_T
@@ -146,14 +118,13 @@ static void run_reader() {
 #else
         const uint32_t source_row = base + j + (j + start_in_stripe >= chunk_local_t ? jump : 0);
 #endif
-        if constexpr (HasScaled) {
-            constexpr auto rope_args = TensorAccessorArgs<HasScaled ? src_args.next_compile_time_args_offset() : 0>();
-            constexpr auto scale_args = TensorAccessorArgs<HasScaled ? rope_args.next_compile_time_args_offset() : 0>();
-            const auto rope = TensorAccessor(rope_args, get_common_arg_val<uint32_t>(9));
-            const auto scales = TensorAccessor(scale_args, get_common_arg_val<uint32_t>(10));
+#if HAS_SCALED
+        {
+            const auto rope = TensorAccessor(tensor::rope);
+            const auto scales = TensorAccessor(tensor::scales);
             // Field pages stay aligned; tiled RoPE uses its own untilize pipeline.
-            constexpr uint32_t rows_per_block = TiledRope ? tile_height : 1;
-            constexpr uint32_t pages_per_row = TiledRope ? 2 : 3;
+            constexpr uint32_t rows_per_block = TILED_ROPE ? tile_height : 1;
+            constexpr uint32_t pages_per_row = TILED_ROPE ? 2 : 3;
             constexpr uint32_t block_pages = rows_per_block * pages_per_row;
             cb_in0.reserve_back(block_pages);
             for (uint32_t row = 0; row < rows_per_block; ++row) {
@@ -166,7 +137,7 @@ static void run_reader() {
                     packed::SCALE_WIDTH * sizeof(float),
                     {.page_id = token},
                     {.offset_bytes = offset + src_page_bytes});
-                if constexpr (!TiledRope) {
+                if constexpr (!TILED_ROPE) {
                     noc.async_read(
                         rope,
                         cb_in0,
@@ -175,24 +146,22 @@ static void run_reader() {
                         {.offset_bytes = offset + 2 * src_page_bytes});
                 }
             }
-            if constexpr (TiledRope) {
-                constexpr uint32_t rope_cb_id = get_compile_time_arg_val(7);
-                constexpr uint32_t rope_tiles = get_compile_time_arg_val(5);
-                CircularBuffer rope_cb(rope_cb_id);
-                rope_cb.reserve_back(rope_tiles);
-                read_pages(noc, rope, rope_cb, source_row * rope_tiles, rope_tiles, get_tile_size(rope_cb_id));
-                noc.async_read_barrier();
-                rope_cb.push_back(rope_tiles);
-            } else {
-                noc.async_read_barrier();
-            }
+#if TILED_ROPE
+            constexpr uint32_t rope_tiles = get_arg(args::rope_wt);
+            rope_cb.reserve_back(rope_tiles);
+            read_pages(noc, rope, rope_cb, source_row * rope_tiles, rope_tiles, rope_cb.get_tile_size());
+            noc.async_read_barrier();
+            rope_cb.push_back(rope_tiles);
+#else
+            noc.async_read_barrier();
+#endif
             cb_in0.push_back(block_pages);
-        } else if constexpr (HasRope) {
-            constexpr auto rope_args =
-                TensorAccessorArgs<(HasRope || HasScaled) ? src_args.next_compile_time_args_offset() : 0>();
-            const auto rope = TensorAccessor(rope_args, get_common_arg_val<uint32_t>(9));
-            constexpr uint32_t latent_wt = get_compile_time_arg_val(4);
-            constexpr uint32_t rope_wt = get_compile_time_arg_val(5);
+        }
+#elif HAS_ROPE
+        {
+            const auto rope = TensorAccessor(tensor::rope);
+            constexpr uint32_t latent_wt = get_arg(args::latent_wt);
+            constexpr uint32_t rope_wt = get_arg(args::rope_wt);
             constexpr uint32_t block_tiles = latent_wt + rope_wt;
             // Append both tile rows in L1 for the standard untilize compute kernel.
             cb_in0.reserve_back(block_tiles);
@@ -200,7 +169,9 @@ static void run_reader() {
             read_pages(noc, rope, cb_in0, source_row * rope_wt, rope_wt, src_page_bytes, latent_wt);
             noc.async_read_barrier();
             cb_in0.push_back(block_tiles);
-        } else {
+        }
+#else
+        {
             for (uint32_t page = 0; page < Wt; ++page) {
                 cb_in0.reserve_back(onetile);
                 read_pages(noc, s, cb_in0, source_row * Wt + page, onetile, src_page_bytes);
@@ -208,14 +179,7 @@ static void run_reader() {
                 cb_in0.push_back(onetile);
             }
         }
+#endif
     }
 #endif  // INPUT_SHARDED
-}
-
-void kernel_main() {
-    constexpr bool has_metadata = get_compile_time_arg_val(1) != 0;
-    constexpr bool has_rope = get_compile_time_arg_val(3) != 0;
-    constexpr bool has_scaled = get_compile_time_arg_val(6) != 0;
-    constexpr bool tiled_rope = get_compile_time_arg_val(7) != 0;
-    run_reader<has_metadata, has_rope, has_scaled, tiled_rope>();
 }

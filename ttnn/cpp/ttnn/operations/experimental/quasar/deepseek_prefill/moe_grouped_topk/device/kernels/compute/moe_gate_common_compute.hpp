@@ -29,7 +29,7 @@
 #include "api/compute/eltwise_unary/sqrt.h"
 #include "api/compute/bcast.h"
 #include "api/compute/eltwise_binary_sfpu.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/compute/moe_gate_sqrt_softplus.h"
 
 // Gate-only fused sqrt(softplus(x)) + bias SFPU pass (fp32-accurate softplus). Only Blackhole ships it;
@@ -160,10 +160,10 @@ ALWI void activate_add_bias_tile(uint32_t idst_score, uint32_t idst_key) {
 
 // Applies the selected router affinity activation to each logits tile. The output CB (historically
 // "sigmoid" scores) holds the unbiased activated scores that the writer later gathers for the weights.
-template <uint32_t score_func>
-void apply_score_func(uint32_t cb_in_scores_id, uint32_t cb_activated_scores_id, uint32_t width_tiles) {
-    CircularBuffer cb_in_scores(cb_in_scores_id);
-    CircularBuffer cb_activated_scores(cb_activated_scores_id);
+template <uint32_t score_func, typename InScoresDFB, typename ActivatedScoresDFB>
+ALWI void apply_score_func(InScoresDFB& cb_in_scores, ActivatedScoresDFB& cb_activated_scores, uint32_t width_tiles) {
+    const uint32_t cb_in_scores_id = cb_in_scores.get_id();
+    const uint32_t cb_activated_scores_id = cb_activated_scores.get_id();
     for (uint32_t width_tile = 0; width_tile < width_tiles; width_tile++) {
         cb_in_scores.wait_front(1);
         tile_regs_acquire();
@@ -192,19 +192,26 @@ void apply_score_func(uint32_t cb_in_scores_id, uint32_t cb_activated_scores_id,
 // no fp32 upcast pass is needed. The bias add runs on the SFPU in full fp32 (the FPU add would read the
 // activation through SrcA as TF32 first). Packs the unbiased activated scores (gathered later for the
 // weights) and the biased sort keys.
-template <uint32_t score_func, bool dump_biased = false>
-void apply_score_func_add_bias(
-    uint32_t cb_in_scores_id,
-    uint32_t cb_in_bias_id,
-    uint32_t cb_activated_scores_id,
-    uint32_t cb_biased_scores_id,
+template <
+    uint32_t score_func,
+    bool dump_biased = false,
+    typename InScoresDFB,
+    typename InBiasDFB,
+    typename ActivatedScoresDFB,
+    typename BiasedScoresDFB,
+    typename BiasedDumpDFB>
+ALWI void apply_score_func_add_bias(
+    InScoresDFB& cb_in_scores,
+    InBiasDFB& cb_in_bias,
+    ActivatedScoresDFB& cb_activated_scores,
+    BiasedScoresDFB& cb_biased_scores,
     uint32_t width_tiles,
-    uint32_t cb_biased_dump_id = 0) {
-    CircularBuffer cb_in_scores(cb_in_scores_id);
-    CircularBuffer cb_in_bias(cb_in_bias_id);
-    CircularBuffer cb_activated_scores(cb_activated_scores_id);
-    CircularBuffer cb_biased_scores(cb_biased_scores_id);
-    CircularBuffer cb_biased_dump(cb_biased_dump_id);
+    BiasedDumpDFB& cb_biased_dump) {
+    const uint32_t cb_in_scores_id = cb_in_scores.get_id();
+    const uint32_t cb_in_bias_id = cb_in_bias.get_id();
+    const uint32_t cb_activated_scores_id = cb_activated_scores.get_id();
+    const uint32_t cb_biased_scores_id = cb_biased_scores.get_id();
+    const uint32_t cb_biased_dump_id = cb_biased_dump.get_id();
     // DEST tiles: the logits, overwritten by the activated score, and the bias, overwritten by the key.
     constexpr uint32_t dst_score = 0;
     constexpr uint32_t dst_key = 1;
@@ -250,20 +257,25 @@ void apply_score_func_add_bias(
     }
 }
 
-template <bool stable_sort = false>
-void process_and_sort_tiles(
-    uint32_t cb_biased_scores_id,
-    uint32_t cb_expert_index_template_id,
-    uint32_t cb_sorted_group_scores_id,
-    uint32_t cb_sorted_expert_indices_temp_id,
+template <
+    bool stable_sort = false,
+    typename BiasedScoresDFB,
+    typename ExpertIndexTemplateDFB,
+    typename SortedGroupScoresDFB,
+    typename SortedExpertIndicesTempDFB>
+ALWI void process_and_sort_tiles(
+    BiasedScoresDFB& cb_biased_scores,
+    ExpertIndexTemplateDFB& cb_expert_index_template,
+    SortedGroupScoresDFB& cb_sorted_group_scores,
+    SortedExpertIndicesTempDFB& cb_sorted_expert_indices_temp,
     uint32_t Wt,
     bool switch_dir,
     bool ascending,
     int end_phase) {
-    CircularBuffer cb_biased_scores(cb_biased_scores_id);
-    CircularBuffer cb_expert_index_template(cb_expert_index_template_id);
-    CircularBuffer cb_sorted_group_scores(cb_sorted_group_scores_id);
-    CircularBuffer cb_sorted_expert_indices_temp(cb_sorted_expert_indices_temp_id);
+    const uint32_t cb_biased_scores_id = cb_biased_scores.get_id();
+    const uint32_t cb_expert_index_template_id = cb_expert_index_template.get_id();
+    const uint32_t cb_sorted_group_scores_id = cb_sorted_group_scores.get_id();
+    const uint32_t cb_sorted_expert_indices_temp_id = cb_sorted_expert_indices_temp.get_id();
     topk_tile_init();
     // streaming in input and index tiles to transpose and bitonic local sort them, two tiles at a time
     cb_expert_index_template.wait_front(Wt);
@@ -321,12 +333,13 @@ void process_and_sort_tiles(
 // Sums the top summed_experts_per_group rows of each group in full fp32: the top tiles are unpacked
 // straight to DEST (cb_top_experts_per_group is UnpackToDestFp32) and summed on the SFPU in index order,
 // not with an FPU add, whose SrcA/SrcB loads would truncate each summand to TF32.
-void sum_top_experts_per_group(
-    const uint32_t cb_top_experts_per_group_id,
-    const uint32_t cb_group_summed_scores_id,
+template <typename TopExpertsPerGroupDFB, typename GroupSummedScoresDFB>
+ALWI void sum_top_experts_per_group(
+    TopExpertsPerGroupDFB& cb_top_experts_per_group,
+    GroupSummedScoresDFB& cb_group_summed_scores,
     uint32_t summed_experts_per_group) {
-    CircularBuffer cb_top_experts_per_group(cb_top_experts_per_group_id);
-    CircularBuffer cb_group_summed_scores(cb_group_summed_scores_id);
+    const uint32_t cb_top_experts_per_group_id = cb_top_experts_per_group.get_id();
+    const uint32_t cb_group_summed_scores_id = cb_group_summed_scores.get_id();
     // DEST tiles: the running sum and the next summand.
     constexpr uint32_t dst_sum = 0;
     constexpr uint32_t dst_summand = 1;
@@ -357,17 +370,22 @@ void sum_top_experts_per_group(
 }
 
 // rank_tag: the rank-tag stable engine is valid here because column j of the summed-scores tile is group j.
-template <bool stable_sort = false, bool rank_tag = false>
-void topk_group_scores(
-    const uint32_t cb_group_summed_scores_id,
-    const uint32_t cb_group_index_template_id,
-    const uint32_t cb_sorted_group_order_id,
+template <
+    bool stable_sort = false,
+    bool rank_tag = false,
+    typename GroupSummedScoresDFB,
+    typename GroupIndexTemplateDFB,
+    typename SortedGroupOrderDFB>
+ALWI void topk_group_scores(
+    GroupSummedScoresDFB& cb_group_summed_scores,
+    GroupIndexTemplateDFB& cb_group_index_template,
+    SortedGroupOrderDFB& cb_sorted_group_order,
     bool switch_dir,
     bool ascending,
     int log_topk_groups) {
-    CircularBuffer cb_group_summed_scores(cb_group_summed_scores_id);
-    CircularBuffer cb_group_index_template(cb_group_index_template_id);
-    CircularBuffer cb_sorted_group_order(cb_sorted_group_order_id);
+    const uint32_t cb_group_summed_scores_id = cb_group_summed_scores.get_id();
+    const uint32_t cb_group_index_template_id = cb_group_index_template.get_id();
+    const uint32_t cb_sorted_group_order_id = cb_sorted_group_order.get_id();
     gate_topk_init<rank_tag>();
     cb_sorted_group_order.reserve_back(1);
 
@@ -411,9 +429,8 @@ void topk_group_scores(
     cb_sorted_group_order.push_back(1);
 }
 
-void transpose_and_pack(const uint32_t input_cb_index, const uint32_t output_cb_index, const uint32_t tiles) {
-    CircularBuffer input_cb(input_cb_index);
-    CircularBuffer output_cb(output_cb_index);
+template <uint32_t input_cb_index, uint32_t output_cb_index, typename InputDFB, typename OutputDFB>
+ALWI void transpose_and_pack(InputDFB& input_cb, OutputDFB& output_cb, const uint32_t tiles) {
     reconfig_data_format_srca(input_cb_index);
     transpose_init(input_cb_index);
     pack_reconfig_data_format(output_cb_index);
@@ -433,20 +450,30 @@ void transpose_and_pack(const uint32_t input_cb_index, const uint32_t output_cb_
     }
 }
 
+// topk and normalize_scores stay out of line, as they were before they took DFB references: inlined into the
+// per-row loop, the same change cost deepseek_grouped_gate about 6% device time.
 // rank_tag: the rank-tag stable engine is valid only when tile j holds indices above every index in
 // tiles 0..j-1 (single-group expert top-k: yes; the sum-ordered winning groups of the grouped path: no).
-template <bool stable_sort = false, bool indices_pretransposed = false, bool rank_tag = false>
-void topk(
-    const uint32_t cb_winning_group_scores_id,
-    const uint32_t cb_winning_group_indices_id,
-    const uint32_t cb_final_indices_transposed_id,
-    const uint32_t cb_out_indices_id,
+template <
+    bool stable_sort = false,
+    bool indices_pretransposed = false,
+    bool rank_tag = false,
+    uint32_t cb_winning_group_scores_id,
+    uint32_t cb_winning_group_indices_id,
+    uint32_t cb_final_indices_transposed_id,
+    uint32_t cb_out_indices_id,
+    typename WinningGroupScoresDFB,
+    typename WinningGroupIndicesDFB,
+    typename FinalIndicesTransposedDFB,
+    typename OutIndicesDFB>
+__attribute__((noinline)) void topk(
+    WinningGroupScoresDFB& cb_winning_group_scores,
+    WinningGroupIndicesDFB& cb_winning_group_indices,
+    FinalIndicesTransposedDFB& cb_final_indices_transposed,
+    OutIndicesDFB& cb_out_indices,
     const uint32_t tiles,
     const uint32_t log_tiles,
     const uint32_t k) {
-    CircularBuffer cb_winning_group_scores(cb_winning_group_scores_id);
-    CircularBuffer cb_winning_group_indices(cb_winning_group_indices_id);
-    CircularBuffer cb_final_indices_transposed(cb_final_indices_transposed_id);
     bool switch_dir = (k == 64);
     bool ascending = false;
     int end_phase = (tiles <= 2) ? log_tiles - 1 : 5;
@@ -525,25 +552,33 @@ void topk(
     tile_regs_release();
     cb_final_indices_transposed.push_back(1);
 
-    transpose_and_pack(cb_final_indices_transposed_id, cb_out_indices_id, 1);
+    transpose_and_pack<cb_final_indices_transposed_id, cb_out_indices_id>(
+        cb_final_indices_transposed, cb_out_indices, 1);
 
     cb_winning_group_scores.pop_front(tiles);
     cb_winning_group_indices.pop_front(tiles);
 }
 
-void normalize_scores(
-    const uint32_t cb_gathered_sigmoid_id,
-    const uint32_t cb_reduce_ones_scalar_id,
-    const uint32_t cb_reduce_intermediate_id,
-    const uint32_t cb_reciprocal_sums_id,
-    const uint32_t cb_epsilon_scalar_id,
-    const uint32_t cb_normalized_scores_id) {
-    CircularBuffer cb_gathered_sigmoid(cb_gathered_sigmoid_id);
-    CircularBuffer cb_reduce_ones_scalar(cb_reduce_ones_scalar_id);
-    CircularBuffer cb_reduce_intermediate(cb_reduce_intermediate_id);
-    CircularBuffer cb_reciprocal_sums(cb_reciprocal_sums_id);
-    CircularBuffer cb_epsilon_scalar(cb_epsilon_scalar_id);
-    CircularBuffer cb_normalized_scores(cb_normalized_scores_id);
+template <
+    uint32_t cb_gathered_sigmoid_id,
+    uint32_t cb_reduce_ones_scalar_id,
+    uint32_t cb_reduce_intermediate_id,
+    uint32_t cb_reciprocal_sums_id,
+    uint32_t cb_epsilon_scalar_id,
+    uint32_t cb_normalized_scores_id,
+    typename GatheredSigmoidDFB,
+    typename ReduceOnesScalarDFB,
+    typename ReduceIntermediateDFB,
+    typename ReciprocalSumsDFB,
+    typename EpsilonScalarDFB,
+    typename NormalizedScoresDFB>
+__attribute__((noinline)) void normalize_scores(
+    GatheredSigmoidDFB& cb_gathered_sigmoid,
+    ReduceOnesScalarDFB& cb_reduce_ones_scalar,
+    ReduceIntermediateDFB& cb_reduce_intermediate,
+    ReciprocalSumsDFB& cb_reciprocal_sums,
+    EpsilonScalarDFB& cb_epsilon_scalar,
+    NormalizedScoresDFB& cb_normalized_scores) {
     reconfig_data_format(cb_reduce_ones_scalar_id, cb_gathered_sigmoid_id);
     pack_reconfig_data_format(cb_normalized_scores_id);
     reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW>(
@@ -608,11 +643,14 @@ void normalize_scores(
     tile_regs_release();
 }
 
-void scale(
-    const uint32_t cb_normalized_scores_id, const uint32_t cb_route_scale_scalar_id, const uint32_t cb_out_weights_id) {
-    CircularBuffer cb_normalized_scores(cb_normalized_scores_id);
-    CircularBuffer cb_route_scale_scalar(cb_route_scale_scalar_id);
-    CircularBuffer cb_out_weights(cb_out_weights_id);
+template <typename NormalizedScoresDFB, typename RouteScaleScalarDFB, typename OutWeightsDFB>
+ALWI void scale(
+    NormalizedScoresDFB& cb_normalized_scores,
+    RouteScaleScalarDFB& cb_route_scale_scalar,
+    OutWeightsDFB& cb_out_weights) {
+    const uint32_t cb_normalized_scores_id = cb_normalized_scores.get_id();
+    const uint32_t cb_route_scale_scalar_id = cb_route_scale_scalar.get_id();
+    const uint32_t cb_out_weights_id = cb_out_weights.get_id();
     cb_normalized_scores.wait_front(1);
     cb_route_scale_scalar.wait_front(1);
     mul_bcast_scalar_init(cb_normalized_scores_id, cb_route_scale_scalar_id);

@@ -903,8 +903,15 @@ public:
 
     bool get_sfpu_replay_optimization_disabled() const override;
 
+    // Per-DFB-slot bfp8_pack_precise (Metal 2.0 KernelAdvancedOptions::bfp_pack_precision_overrides). Part of the
+    // kernel cache key, so set it before the kernel is compiled. Empty: every slot follows config().bfp8_pack_precise.
+    void set_bfp8_pack_precise_per_dfb(std::vector<bool> bfp8_pack_precise_per_dfb) {
+        bfp8_pack_precise_per_dfb_ = std::move(bfp8_pack_precise_per_dfb);
+    }
+
 private:
     const ComputeConfig config_;
+    std::vector<bool> bfp8_pack_precise_per_dfb_;
 
     uint8_t expected_num_binaries() const override;
 

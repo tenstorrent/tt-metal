@@ -218,10 +218,12 @@ void MoeFusedSwiGluDeviceOperation::validate_on_program_cache_miss(
         operation_arguments.grid_y);
     const auto available_grid = tensor_arguments.activations.device()->compute_with_storage_grid_size();
     TT_FATAL(
-        operation_arguments.grid_x <= available_grid.x && operation_arguments.grid_y <= available_grid.y,
-        "moe_fused_swiglu: requested grid {}x{} exceeds device grid {}x{}",
+        operation_arguments.grid_x <= available_grid.x &&
+            operation_arguments.origin_y + operation_arguments.grid_y <= available_grid.y,
+        "moe_fused_swiglu: requested grid {}x{} from row {} exceeds device grid {}x{}",
         operation_arguments.grid_x,
         operation_arguments.grid_y,
+        operation_arguments.origin_y,
         available_grid.x,
         available_grid.y);
     TT_FATAL(
@@ -430,13 +432,6 @@ MoeFusedSwiGluDeviceOperation::tensor_return_value_t MoeFusedSwiGluDeviceOperati
     }
     return create_device_tensor(
         compute_output_specs(operation_arguments, tensor_arguments), tensor_arguments.activations.device());
-}
-
-tt::tt_metal::ProgramDescriptor MoeFusedSwiGluDeviceOperation::create_descriptor(
-    const operation_attributes_t& operation_arguments,
-    const tensor_args_t& tensor_arguments,
-    tensor_return_value_t& output) {
-    return create_moe_fused_swiglu_program_descriptor(operation_arguments, tensor_arguments, output);
 }
 
 }  // namespace ttnn::operations::experimental::quasar::deepseek_prefill::moe_fused_swiglu

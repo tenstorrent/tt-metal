@@ -19,7 +19,7 @@
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "api/dataflow/endpoints.h"
@@ -27,10 +27,18 @@
 #include "api/debug/assert.h"
 
 #include "api/debug/kernel_profiler.hpp"
+#include "api/scratchpad.h"
+#include "experimental/kernel_args.h"
+#include "internal/local_mem/address_access.h"
 
 #include "moe_fused_swiglu_dataflow.hpp"  // the transport vocabulary shared with the reader
 #include "moe_fused_swiglu_common.hpp"    // the ONE definition of the mailbox word layout
-#include "moe_fused_swiglu_ct_args.hpp"   // the ONE definition of the compile-time arg order
+
+// Under HYB_NS this body is one pass of the hybrid op's merged kernel
+// (hybrid_routed_expert_ffn/device/kernels/hybrid_*.cpp); the namespace keeps the two passes apart.
+#ifdef HYB_NS
+namespace HYB_NS {
+#endif
 
 #ifdef MOE_FUSED_SWIGLU_STAGE_PROFILE
 #define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
@@ -38,7 +46,7 @@
 #define MaybeDeviceZoneScope(name)
 #endif
 
-MOE_DECLARE_CT_ENUM(MOE_WRITER_CT_ARGS);
+#define CT(name) get_arg(args::name)
 
 constexpr uint32_t EXPERTS_PER_CHIP = CT(EXPERTS_PER_CHIP);
 constexpr uint32_t EMB_T = CT(EMB_T);
@@ -53,15 +61,8 @@ constexpr uint32_t HGROUPS = CT(HGROUPS);
 constexpr uint32_t KGROUPS = CT(KGROUPS);
 constexpr uint32_t NUM_CORES = CT(NUM_CORES);
 
-constexpr uint32_t SEM_GO = CT(SEM_GO);
-constexpr uint32_t SEM_DATA = CT(SEM_DATA);
-constexpr uint32_t SEM_HSLICE = CT(SEM_HSLICE);
-constexpr uint32_t SEM_XSTAGED = CT(SEM_XSTAGED);
-constexpr uint32_t SEM_H_RDY_BASE = CT(SEM_H_RDY_BASE);
-constexpr uint32_t SEM_H_FREE = CT(SEM_H_FREE);
-constexpr uint32_t SEM_WDSPLIT = CT(SEM_WDSPLIT);
-constexpr uint32_t SEM_PHASE_FREE = CT(SEM_PHASE_FREE);
-constexpr uint32_t SEM_HROW_FREE = CT(SEM_HROW_FREE);
+// The h all-gather's VALID cells (DEPTH_H <= 3), picked by round.
+constexpr SemaphoreBindingToken H_RDY[] = {sem::h_rdy0, sem::h_rdy1, sem::h_rdy2};
 constexpr uint32_t PHASE_CB_ALIAS = CT(PHASE_CB_ALIAS);
 
 constexpr uint32_t W_TILE = CT(W_TILE_BYTES);  // weight tile stride: bfp4 576, bfp8 1088, bf16 2048
@@ -102,75 +103,31 @@ constexpr uint32_t DIRECT_WRITE = CT(DIRECT_WRITE);
 // the whole shared buffer's height under DIRECT_WRITE; either way it BOUNDS every write.
 constexpr uint32_t OUT_M_T = CT(OUT_M_T);
 
-constexpr uint32_t cb_w_up = CT(CB_W_UP);
-constexpr uint32_t cb_w_down = CT(CB_W_DOWN);
-constexpr uint32_t cb_out_tiles = CT(CB_OUT_TILES);
-constexpr uint32_t cb_gate_acc = CT(CB_GATE_ACC);
-constexpr uint32_t cb_up_acc = CT(CB_UP_ACC);
-constexpr uint32_t cb_gather_gate = CT(CB_GATHER_GATE);
-constexpr uint32_t cb_gather_up = CT(CB_GATHER_UP);
-constexpr uint32_t cb_h_slice = CT(CB_H_SLICE);
-constexpr uint32_t cb_h_local = CT(CB_H_LOCAL);
-constexpr uint32_t cb_h = CT(CB_H);
-constexpr uint32_t cb_mailbox_writer = CT(CB_MAILBOX_WRITER);
-
-constexpr uint32_t RT_PEERS = 13;  // KGROUPS (vx, vy) pairs — the whole column, in row order
-constexpr uint32_t COMMON_HRECT = 1 + 2 * EXPERTS_PER_CHIP;
-// Per-expert weight bases, role-major: EXPERTS_PER_CHIP W_up addresses then EXPERTS_PER_CHIP
-// W_down addresses, shared by every worker through common runtime arguments.
-constexpr uint32_t COMMON_WEIGHTS = 1;  // Common runtime arguments: shared expert buffer addresses.
-constexpr bool kHMcastPosted = (H_MCAST_POSTED != 0);
-
 inline bool h_round_on_writer(uint32_t r) { return ((H_ROUND_NOC1_MASK >> r) & 1u) != 0; }
 
 // A complete writer-owned round.  Payload, linked flag, flush and the rotating-sender local reset
 // all stay on this RISC/NoC, which is the ownership boundary the earlier byte-wise split violated.
-inline void h_slot_send_posted_noc1(uint32_t slot, uint32_t l1, uint32_t size) {
+inline void h_slot_send_noc1(uint32_t slot, uint32_t l1, uint32_t size) {
     Noc noc;
-    const auto hrect = moe_fused_swiglu::McastRect<noc_index>(
-        get_common_arg_val<uint32_t>(COMMON_HRECT + 0),
-        get_common_arg_val<uint32_t>(COMMON_HRECT + 1),
-        get_common_arg_val<uint32_t>(COMMON_HRECT + 2),
-        get_common_arg_val<uint32_t>(COMMON_HRECT + 3));
+    const auto h_rect = get_arg(args::h_rect);
+    const auto hrect = moe_fused_swiglu::McastRect<noc_index>(h_rect[0], h_rect[1], h_rect[2], h_rect[3]);
     const auto& rb = hrect.bounds();
     constexpr uint32_t ndest = NUM_CORES - 1;
-    Semaphore<> hf(SEM_H_RDY_BASE + slot);
+    Semaphore<> hf(H_RDY[slot]);
 
-    // Both arms as in the reader's twin: the POSTED variant stays raw because
-    // Noc::async_write_multicast static_asserts against it.
-    if constexpr (kHMcastPosted) {
-        ncrisc_noc_fast_write_any_len<noc_mode>(
-            noc.get_noc_id(),
-            write_cmd_buf,
-            l1,
-            get_noc_multicast_addr(rb.sx, rb.sy, rb.ex, rb.ey, l1, noc.get_noc_id()),
-            size,
-            NOC_MULTICAST_WRITE_VC,
-            /*mcast=*/true,
-            /*linked=*/true,
-            ndest,
-            /*multicast_path_reserve=*/true,
-            /*posted=*/true);
-    } else {
-        noc.async_write_multicast(
-            CoreLocalMem<uint32_t>(l1),
-            MulticastEndpoint{},
-            size,
-            ndest,
-            {},
-            {.noc_x_start = rb.sx, .noc_y_start = rb.sy, .noc_x_end = rb.ex, .noc_y_end = rb.ey, .addr = l1},
-            /*linked=*/true);
-    }
+    noc.async_write_multicast(
+        CoreLocalMem<uint32_t>(l1),
+        MulticastEndpoint{},
+        size,
+        ndest,
+        {},
+        {.noc_x_start = rb.sx, .noc_y_start = rb.sy, .noc_x_end = rb.ex, .noc_y_end = rb.ey, .addr = l1},
+        /*linked=*/true);
     hf.set(VALID);
     hf.set_multicast(noc, rb.sx, rb.sy, rb.ex, rb.ey, ndest, /*linked=*/false);
     noc.async_writes_flushed();
     hf.set(INVALID);
 }
-
-// The accessor block follows the scalar block; CT_COUNT is its length.
-constexpr auto wu_args = TensorAccessorArgs<CT_COUNT>();
-constexpr auto out_args = TensorAccessorArgs<wu_args.next_compile_time_args_offset()>();
-constexpr auto wd_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
 
 // The W_down NoC split: WD_SPLIT eighths of every phase-2 K-block's hidden rows are read HERE on
 // NOC_1 instead of on the reader's NOC_0, and published per K-block by transaction id.
@@ -190,50 +147,56 @@ using BRG = moe_fused_swiglu::WeightRuns<WG_SHARD_W>;
 // old and new numbers stay comparable; give any new fast path its own zone.
 
 void kernel_main() {
-    // Bound to this kernel's noc_index (NOC_1). The raw ncrisc_* multicasts below pass the same
-    // noc_index explicitly, so every transaction this kernel issues rides one NoC.
+    // Bound to this kernel's noc_index (NOC_1), so every transaction this kernel issues rides one NoC.
     Noc noc;
     // Device-2.0 CircularBuffer views over the same compile-time ids. A view only wraps the index,
     // so constructing them costs no L1 access and changes no ordering -- the free-function calls
     // below become methods on these.
-    CircularBuffer wu_buf(cb_w_up);
-    CircularBuffer wd_buf(cb_w_down);
-    CircularBuffer out_buf(cb_out_tiles);
-    CircularBuffer gate_acc_buf(cb_gate_acc);
-    CircularBuffer gather_gate_buf(cb_gather_gate);
-    CircularBuffer h_slice_buf(cb_h_slice);
-    CircularBuffer h_local_buf(cb_h_local);
-    CircularBuffer h_buf(cb_h);
-    CircularBuffer mailbox_buf(cb_mailbox_writer);
-    const uint32_t out_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t kr = get_arg_val<uint32_t>(0);
-    const uint32_t kstart = get_arg_val<uint32_t>(1);
-    const uint32_t hstart = get_arg_val<uint32_t>(2);
-    const uint32_t hn = get_arg_val<uint32_t>(3);
-    const uint32_t ec = get_arg_val<uint32_t>(4);
-    const uint32_t jstart = get_arg_val<uint32_t>(5);
-    const uint32_t ec_group = get_arg_val<uint32_t>(6);
-    const uint32_t jstart_group = get_arg_val<uint32_t>(7);
-    const uint32_t my_col = get_arg_val<uint32_t>(8);
+    DataflowBuffer wu_buf(dfb::w_up);
+    DataflowBuffer wd_buf(dfb::w_down);
+    DataflowBuffer out_buf(dfb::out_tiles);
+    DataflowBuffer gate_acc_buf(dfb::gate_acc);
+    DataflowBuffer gather_gate_buf(dfb::gather_gate);
+    DataflowBuffer h_slice_buf(dfb::h_slice);
+    DataflowBuffer h_buf(dfb::h);
+    DataflowBuffer mailbox_buf(dfb::mailbox_writer);
+    Scratchpad<uint32_t> h_local_buf(scratch::h_local);
+    const uint32_t h_local_addr = local_mem::detail::AddressAccess::address(h_local_buf.begin());
+    const auto peers = get_arg(args::peers);
+    const uint32_t kr = get_arg(args::kr);
+    const uint32_t kstart = get_arg(args::kstart);
+    const uint32_t hstart = get_arg(args::hstart);
+    const uint32_t hn = get_arg(args::hn);
+    const uint32_t ec = get_arg(args::ec);
+    const uint32_t jstart = get_arg(args::jstart);
+    const uint32_t ec_group = get_arg(args::ec_group);
+    const uint32_t jstart_group = get_arg(args::jstart_group);
+    const uint32_t my_col = get_arg(args::my_col);
     // My row in the grid column. It IS my contributor slot in every peer's landing CB and it IS the
     // index of the slice I own, so the scatter needs no host-side plan table.
-    const uint32_t my_row = get_arg_val<uint32_t>(9);
+    const uint32_t my_row = get_arg(args::my_row);
     // The row of THIS column's reduce root (`x % KGROUPS`) — the core the finished h slices are
     // gathered into, since it injects this column's h into the phase-2 all-gather.
-    const uint32_t root_row = get_arg_val<uint32_t>(10);
+    const uint32_t root_row = get_arg(args::root_row);
     const bool is_root = (my_row == root_row);
     const bool is_row_agg = (my_col == my_row);
-    const uint32_t row_agg_vx = get_arg_val<uint32_t>(11);
-    const uint32_t row_agg_vy = get_arg_val<uint32_t>(12);
-    const auto out_acc = TensorAccessor(out_args, out_addr, OUT_TILE);
+    const uint32_t row_agg_vx = get_arg(args::row_agg_vx);
+    const uint32_t row_agg_vy = get_arg(args::row_agg_vy);
+    const auto out_acc = TensorAccessor(tensor::output);
+    // One binding per local expert and role; the expert loop builds its accessor from member 0's configuration and
+    // the expert's address.
+    constexpr auto w_up_args = moe_fused_swiglu::sequence_args<decltype(tensor::w_ups)>;
+    constexpr auto w_down_args = moe_fused_swiglu::sequence_args<decltype(tensor::w_downs)>;
+    const auto w_up_addrs = moe_fused_swiglu::binding_addresses(tensor::w_ups);
+    const auto w_down_addrs = moe_fused_swiglu::binding_addresses(tensor::w_downs);
     // THE ADDRESS DERIVATION, and why it needs no CB state. This RISC-V never pushes cb_w_down
     // (the reader is its single producer), so its local `cb_interface` copy never advances and
     // `get_write_ptr` is the CB BASE for the whole kernel. Residency forces the capacity to
     // exactly HGROUPS K-blocks, so K-block r lives at `base + r * WD_BLOCK_TILES * W_TILE`.
     const uint32_t wd_base = wd_buf.get_write_ptr();
 
-    Semaphore<> sem_go(SEM_GO);
-    Semaphore<> phase_free(SEM_PHASE_FREE);
+    Semaphore<> sem_go(sem::go);
+    Semaphore<> phase_free(sem::phase_free);
     uint32_t invites = 0;
     // The reader's running totals, mirrored here. Every one is advanced on the blocks the READER
     // advances it on, so the two kernels agree without a second channel.
@@ -265,10 +228,8 @@ void kernel_main() {
     // selecting token rows and the weight-residency gate.
     uint32_t gb = 0;
     for (uint32_t local_expert_id = 0; local_expert_id < EXPERTS_PER_CHIP; ++local_expert_id) {
-        const auto wu_acc =
-            TensorAccessor(wu_args, get_common_arg_val<uint32_t>(COMMON_WEIGHTS + local_expert_id), W_TILE);
-        const auto wd_acc = TensorAccessor(
-            wd_args, get_common_arg_val<uint32_t>(COMMON_WEIGHTS + EXPERTS_PER_CHIP + local_expert_id), W_TILE);
+        const auto wu_acc = TensorAccessor(w_up_args, w_up_addrs[local_expert_id], W_TILE);
+        const auto wd_acc = TensorAccessor(w_down_args, w_down_addrs[local_expert_id], W_TILE);
         // The reader owns the device-resident count read and publishes it to the
         // program-local aliased mailbox CB. The FIFO event makes the raw payload
         // read safe even when L1 contains bytes from an earlier program.
@@ -357,7 +318,7 @@ void kernel_main() {
                 // blocked on. Intra-core: an L1 poll, no NoC traffic. Never entered when m_blocks == 0,
                 // so the zero-count dispatch still cannot hang.
                 if constexpr (XPRIO) {
-                    Semaphore<>(SEM_XSTAGED).wait_min(gb + 1);
+                    Semaphore<>(sem::xstaged).wait_min(gb + 1);
                 }
                 for (uint32_t c = 0; c < GU_CHUNKS; ++c) {
                     wu_buf.reserve_back(WU_CHUNK_TILES);
@@ -392,7 +353,7 @@ void kernel_main() {
                 // two RISC-Vs on the SAME core sharing one L1, and this word has exactly one writer.
                 // It counts K-BLOCKS COMPLETED SINCE THE START OF THE OP, so it is monotone across
                 // M-blocks and needs no reset — the same discipline as every other counter in this op.
-                Semaphore<> pub(SEM_WDSPLIT);
+                Semaphore<> pub(sem::wdsplit);
                 if (!((b == 0) || (WD_RESIDENT == 0))) {
                     pub.set((gb + 1) * HGROUPS);  // resident: nothing to read, the bytes are already there
                     return;
@@ -404,7 +365,7 @@ void kernel_main() {
                     // ONE TRANSACTION ID PER K-BLOCK. Every block still goes to DRAM at once (that
                     // concurrency is the point of the batch); tagging lets the drain below release
                     // block r when IT lands rather than when the last one does.
-                    noc_async_read_set_trid(r + 1);
+                    moe_fused_swiglu::set_read_trid(noc, r + 1);
                     moe_fused_swiglu::read_wd_rows<BRD>(
                         wd_acc,
                         hbase,
@@ -417,7 +378,7 @@ void kernel_main() {
                         wd_base + (WD_PACKED ? hbase * WD_EC_MAX : r * WD_BLOCK_TILES) * W_TILE,
                         W_TILE);
                 }
-                noc_async_read_set_trid(0);  // back to untagged for the output write-back's cmd buf
+                moe_fused_swiglu::set_read_trid(noc, 0);  // back to untagged for the output write-back's cmd buf
                 wd_drain_pending = true;
             };
             // DRAIN IN BLOCK ORDER, PUBLISHING AS WE GO. Costs the writer nothing over one blanket
@@ -428,9 +389,9 @@ void kernel_main() {
                     return;
                 }
                 MaybeDeviceZoneScope("writer_wd_drain");
-                Semaphore<> pub(SEM_WDSPLIT);
+                Semaphore<> pub(sem::wdsplit);
                 for (uint32_t r = 0; r < HGROUPS; ++r) {
-                    noc_async_read_barrier_with_trid(r + 1);
+                    noc.async_read_barrier<NocOptions::TXN_ID>({.trid = r + 1});
                     pub.set(gb * HGROUPS + r + 1);
                 }
                 wd_drain_pending = false;
@@ -477,10 +438,9 @@ void kernel_main() {
                     // The three BFP8 phase views have the physical LCM capacity, which can exceed
                     // GATHER_PAGES (N=1024: 48 vs 24). The reader advances the logical gather cursor;
                     // this writer's local CB-interface cursor is not a valid remote-address proxy in
-                    // that case. Derive the identical physical slot directly from block index.
-                    const auto& iface = get_local_cb_interface(cb_gather_gate);
-                    const uint32_t base = iface.fifo_limit - iface.fifo_size;
-                    gate_dst = base + ((gb * GATHER_PAGES) % PHASE_ALIAS_PAGES) * H_TILE;
+                    // that case. Derive the identical physical slot directly from block index. This RISC-V
+                    // never reserves cb_gather_gate, so its write pointer stays at the CB base.
+                    gate_dst += ((gb * GATHER_PAGES) % PHASE_ALIAS_PAGES) * H_TILE;
                 }
                 // The GATE half of the column all-to-all, on NOC_1. The reader carries the UP half on
                 // NOC_0: split by PAYLOAD, not destination, so each RISC-V owns one
@@ -489,8 +449,7 @@ void kernel_main() {
                 if constexpr (SCATTER_ONE_SIGNAL) {
                     {
                         MaybeDeviceZoneScope("writer_scatter_gate_payload");
-                        moe_fused_swiglu::scatter_payload_to(
-                            RT_PEERS, cb_gate_acc, gate_dst, sl_w, sl_a, my_row, H_TILE);
+                        moe_fused_swiglu::scatter_payload_to(peers, gate_acc_buf, gate_dst, sl_w, sl_a, my_row, H_TILE);
                     }
                     {
                         MaybeDeviceZoneScope("writer_scatter_up_wait");
@@ -502,17 +461,16 @@ void kernel_main() {
                     // pair proves both gate and up are resident in the target landing buffers.
                     {
                         MaybeDeviceZoneScope("writer_scatter_signal");
-                        moe_fused_swiglu::scatter_signal(RT_PEERS, SEM_DATA, sl_w);
+                        moe_fused_swiglu::scatter_signal(peers, sem::data, sl_w);
                     }
                 } else {
                     {
                         MaybeDeviceZoneScope("writer_scatter_gate_payload");
-                        moe_fused_swiglu::scatter_payload_to(
-                            RT_PEERS, cb_gate_acc, gate_dst, sl_w, sl_a, my_row, H_TILE);
+                        moe_fused_swiglu::scatter_payload_to(peers, gate_acc_buf, gate_dst, sl_w, sl_a, my_row, H_TILE);
                     }
                     {
                         MaybeDeviceZoneScope("writer_scatter_signal");
-                        moe_fused_swiglu::scatter_signal(RT_PEERS, SEM_DATA, sl_w);
+                        moe_fused_swiglu::scatter_signal(peers, sem::data, sl_w);
                     }
                 }
                 gate_acc_buf.pop_front(GU_FULL);
@@ -535,7 +493,7 @@ void kernel_main() {
                     // diagonal row aggregator, producing one contiguous HID_T-wide W_down operand.
                     // A short block splits each token row over `per_row` workers: worker my_row owns
                     // columns [n0, n0 + slice) of token row t, sent to that row's diagonal C(t, t).
-                    Semaphore<>(SEM_HROW_FREE).wait_min(hrow_seq);
+                    Semaphore<>(sem::hrow_free).wait_min(hrow_seq);
                     const uint32_t t = my_row / hrp.per_row;
                     const uint32_t n0 = (my_row % hrp.per_row) * hrp.slice;
                     if (m_eff == M_BLOCK) {
@@ -546,25 +504,21 @@ void kernel_main() {
                         rvx = packed & 0xFFFFu;
                         rvy = packed >> 16;
                     }
-                    dst = h_local_buf.get_write_ptr() + (hstart + n0) * H_TILE;
+                    dst = h_local_addr + (hstart + n0) * H_TILE;
                     const uint32_t real = (n0 < hn) ? ((hn - n0 < hrp.slice) ? (hn - n0) : hrp.slice) : 0u;
                     bytes = real * H_TILE;
                 } else {
-                    rvx = get_arg_val<uint32_t>(RT_PEERS + 2 * root_row + 0);
-                    rvy = get_arg_val<uint32_t>(RT_PEERS + 2 * root_row + 1);
-                    dst = h_local_buf.get_write_ptr() + my_row * slice_bytes;
+                    rvx = peers[2 * root_row + 0];
+                    rvy = peers[2 * root_row + 1];
+                    dst = h_local_addr + my_row * slice_bytes;
                     bytes = slice_bytes;
                 }
                 if (bytes != 0) {  // a padding-only fragment still signals, so arrival counts stay uniform
                     noc.async_write(
-                        use<CircularBuffer::AddrSelector::READ_PTR>(h_slice_buf),
-                        UnicastEndpoint{},
-                        bytes,
-                        {},
-                        {.noc_x = rvx, .noc_y = rvy, .addr = dst});
+                        h_slice_buf, UnicastEndpoint{}, bytes, {}, {.noc_x = rvx, .noc_y = rvy, .addr = dst});
                     noc.async_write_barrier();
                 }
-                Semaphore<>(SEM_HSLICE).up(noc, rvx, rvy, 1);
+                Semaphore<>(sem::hslice).up(noc, rvx, rvy, 1);
                 noc.async_atomic_barrier();
                 h_slice_buf.pop_front(SLICE_FULL);
             }
@@ -578,8 +532,8 @@ void kernel_main() {
             // round 1/4/7 with the intervening NoC0 rounds instead of merely moving serial traffic.
             if (wd_mrow && !wd_mgroup && row_sender && h_round_on_writer(my_row)) {
                 MaybeDeviceZoneScope("writer_hsend");
-                moe_fused_swiglu::sem_wait_min(SEM_HSLICE, hslice_seq);
-                moe_fused_swiglu::sem_wait_min(SEM_H_FREE, hfree_seq);
+                moe_fused_swiglu::sem_wait_min(sem::hslice, hslice_seq);
+                moe_fused_swiglu::sem_wait_min(sem::h_free, hfree_seq);
 
                 const uint32_t flag_slot = (gb * KGROUPS + my_row) % DEPTH_H;
                 // The ordinary mrow path publishes one payload-free alignment slot after its eight
@@ -587,13 +541,13 @@ void kernel_main() {
                 // physical row is therefore r % DEPTH_H even though its VALID flag rotates globally.
                 const uint32_t hdst = h_buf.get_write_ptr() + (my_row % DEPTH_H) * HID_T * H_TILE;
                 noc.async_read(
-                    PrecomposedUnicastEndpoint{},
+                    UnicastEndpoint{},
                     CoreLocalMem<uint32_t>(hdst),
                     HID_T * H_TILE,
-                    {.noc_addr = get_noc_addr(h_local_buf.get_write_ptr(), noc.get_noc_id())},
+                    {.noc_x = my_x[noc_index], .noc_y = my_y[noc_index], .addr = h_local_addr},
                     {});
                 noc.async_read_barrier();
-                h_slot_send_posted_noc1(flag_slot, hdst, HID_T * H_TILE);
+                h_slot_send_noc1(flag_slot, hdst, HID_T * H_TILE);
 
                 asm volatile("fence" ::: "memory");
                 mailbox_words[moe_fused_swiglu::MBOX_HSEND_DONE] = hsend_seq;
@@ -646,3 +600,7 @@ void kernel_main() {
         out_buf.pop_front(out_pending);
     }
 }
+
+#ifdef HYB_NS
+}  // namespace HYB_NS
+#endif

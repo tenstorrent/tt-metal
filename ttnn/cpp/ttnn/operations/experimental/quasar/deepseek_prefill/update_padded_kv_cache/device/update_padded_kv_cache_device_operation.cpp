@@ -15,10 +15,12 @@
 #include <tt-metalium/workload/specification/tensor_spec_relaxations.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/utils/math.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
 #include "ttnn/operations/ccl/ccl_common.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/ccl/common/host/mesh_ring_plan.hpp"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/chip_position/chip_position_table.hpp"
 #include "ttnn/tensor/tensor.hpp"
@@ -70,18 +72,16 @@ uint32_t input_row_offset_page_rows(
     return args.input_row_offset / (cache.layout() == Layout::ROW_MAJOR ? 1 : TILE_HEIGHT);
 }
 
-// Reader kernel is reused from the kv_cache fill path — purely (src_addr, num_tiles, src_start) rt-args.
+// Reader kernel is reused from the kv_cache fill path — purely (input, num_tiles, src_start).
 // Writer is a forked variant that derives `start_id` on-device from the per-request `slot_idx` and
 // `kv_actual_global` plus the structural common rt-args (`my_sp_coord`/`sp_factor`/`layer_idx` etc.).
 // Those per-request values reach the writer one of two ways (chosen by whether the slot_idx /
 // kv_actual_global tensors are supplied; both keep them out of the program hash so one cached program
 // per layer is reused):
-//   - metadata path: read on-device from 1-element uint32 tensors (bound to common runtime
-//     args, so the framework refreshes their addresses on cache hits) — off the host dispatch path, so
-//     the op is traceable.
-//   - scalar path: passed as common runtime args 8/9 and patched on cache hits by
-//     MeshWorkloadFactory::override_runtime_arguments, so the buffer-binding fast cache-hit path stays
-//     correct.
+//   - metadata path: read on-device from 1-element uint32 tensors (tensor bindings, so their addresses
+//     are refreshed on cache hits) — off the host dispatch path, so the op is traceable.
+//   - scalar path: passed as the slot_idx / kv_actual_global common runtime args and patched on cache hits by
+//     MeshWorkloadFactory::override_runtime_arguments.
 constexpr auto kReaderKernelPath =
     "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/update_padded_kv_cache/device/kernels/dataflow/"
     "reader_update_padded_kv_cache.cpp";
@@ -89,19 +89,33 @@ constexpr auto kWriterKernelPath =
     "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/update_padded_kv_cache/device/kernels/dataflow/"
     "writer_update_padded_kv_cache.cpp";
 
-constexpr uint32_t kSrcCbIndex = 0;
-constexpr uint32_t kUntilizedCbIndex = 16;
-constexpr uint32_t kRopeCbIndex = 3;
+constexpr auto kComputeKernelPath =
+    "ttnn/cpp/ttnn/operations/experimental/quasar/untilize_with_unpadding/device/kernels/compute/"
+    "untilize_variable_num_blocks.cpp";
+
+const KernelSpecName READER{"reader"};
+const KernelSpecName WRITER{"writer"};
+const KernelSpecName COMPUTE{"compute"};
+const DFBSpecName SRC_DFB{"src"};
+const DFBSpecName UNTILIZED_DFB{"untilized"};
+const DFBSpecName ROPE_DFB{"rope"};
+const TensorParamName CACHE{"cache"};
+const TensorParamName INPUT{"input"};
+const TensorParamName SLOT_IDX{"slot_idx"};
+const TensorParamName KV_ACTUAL_GLOBAL{"kv_actual_global"};
+const TensorParamName VALID_GLOBAL{"valid_global"};
+const TensorParamName ROPE{"rope"};
+const TensorParamName SCALES{"scales"};
+
 constexpr uint32_t kNumInputPagesDoubleBuffered = 2;
-// L1-scratch CB the writer reads each 1-element metadata tensor into (element [0], 4 bytes). Both the
-// slot_idx and kv_actual_global tensors share this scratch slot (read sequentially): the writer reads
-// the slot_idx tensor's element [0] then the kv_actual_global tensor's element [0]. Sized to hold a
-// 4B uint32 page; rounded up to a 16B alignment-friendly slot.
-constexpr uint32_t kMetaCbIndex = 1;
+// L1 scratch the writer reads each 1-element metadata tensor into (element [0], 4 bytes): slot_idx,
+// kv_actual_global, then valid_global, one after another. Sized to hold a 4B uint32 page; rounded up to a 16B
+// alignment-friendly size.
+const ScratchpadSpecName META_SCRATCH{"meta"};
 // The reader needs its OWN scratch: under tp_axis it reads kv_actual_global on-device to derive its
-// source-row mapping, and it runs concurrently with the writer on the same core -- sharing kMetaCbIndex
+// source-row mapping, and it runs concurrently with the writer on the same core -- sharing META_SCRATCH
 // would race the writer's own metadata reads.
-constexpr uint32_t kReaderMetaCbIndex = 2;
+const ScratchpadSpecName READER_META_SCRATCH{"reader_meta"};
 constexpr uint32_t kMetadataBytes = 16;
 // The kernels' chip table entry for `coord`: its position on the linearized sp*tp axis.
 uint32_t linear_coord_of(
@@ -134,7 +148,8 @@ uint32_t linear_coord_of(
     return sp_coord * tp_factor + tp_coord;
 }
 
-// The whole-mesh chip table, if any; create_descriptor and create_mesh_workload both decide through this.
+// The whole-mesh chip table, if any; create_program_artifacts_at and create_mesh_workload_artifacts both decide
+// through this.
 std::optional<std::vector<uint32_t>> whole_mesh_chip_table(
     const UpdatePaddedKvCacheDeviceOperation::operation_attributes_t& args,
     const UpdatePaddedKvCacheDeviceOperation::tensor_args_t& tensor_args) {
@@ -621,23 +636,19 @@ ttsl::hash::hash_t UpdatePaddedKvCacheDeviceOperation::compute_program_hash(
         chip_mapping_hash(*cache.device(), cache.device_storage().get_coords()));
 }
 
-tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFactory::create_descriptor(
-    const operation_attributes_t& args,
-    const tensor_args_t& tensor_args,
-    tensor_return_value_t& /*output*/,
-    const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate) {
-    TT_FATAL(
-        mesh_dispatch_coordinate.has_value(),
-        "UpdatePaddedKvCache::create_descriptor requires a mesh dispatch coordinate");
-    const auto& coord = mesh_dispatch_coordinate.value();
+namespace {
 
+ttnn::device_operation::ProgramArtifacts create_program_artifacts_at(
+    const UpdatePaddedKvCacheDeviceOperation::operation_attributes_t& args,
+    const UpdatePaddedKvCacheDeviceOperation::tensor_args_t& tensor_args,
+    const ttnn::MeshCoordinate& coord) {
     const auto& cache = tensor_args.cache;
     const auto& input = tensor_args.input;
     auto* device = input.device();
     const bool has_metadata = tensor_args.slot_idx.has_value();
     const bool has_valid = tensor_args.valid_global.has_value() || args.valid_global.has_value();
-    // linear_coord comes from the whole-mesh chip table, else (a per-chip program) common arg 0, which keeps it out
-    // of the compile-time args so every chip shares one kernel binary. Nothing else uses `coord`.
+    // linear_coord comes from the whole-mesh chip table, else (a per-chip program) the linear_coord common arg, which
+    // keeps it out of the compile-time args so every chip shares one kernel binary. Nothing else uses `coord`.
     const std::vector<uint32_t> chip_table = whole_mesh_chip_table(args, tensor_args).value_or(std::vector<uint32_t>{});
     const uint32_t linear_coord = chip_table.empty() ? linear_coord_of(args, tensor_args, coord) : 0;
 
@@ -656,7 +667,7 @@ tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFacto
     const bool tiled_rope = has_scaled && tensor_args.rope->layout() == Layout::TILE;
     const bool is_row_major = cache.layout() == Layout::ROW_MAJOR;
 
-    uint32_t single_page_size;  // bytes per page / CB page
+    uint32_t single_page_size;  // bytes per page / DFB entry
     uint32_t Wt;                // width pages per (head, seq-row)
     uint32_t input_Ht;          // input seq in page-rows
     uint32_t cache_HtWt;        // cache page-rows per head
@@ -710,236 +721,233 @@ tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFacto
     auto [num_cores, all_cores, core_group_1, core_group_2, num_blocks_per_core_g1, num_blocks_per_core_g2] =
         tt::tt_metal::split_work_to_cores(compute_grid, num_blocks_of_work, /*row_wise=*/true);
 
-    tt::tt_metal::ProgramDescriptor desc;
-
     const uint32_t block_tiles =
         has_rope ? cache_shape[-1] / TILE_WIDTH : (tiled_rope ? 2 * TILE_HEIGHT : (has_scaled ? 3 : 1));
     const uint32_t untilize_tiles =
         has_rope ? block_tiles : (tiled_rope ? tensor_args.rope->padded_shape()[-1] / TILE_WIDTH : 0);
 
-    // CB for the input pages (a page is a tile in TILE layout, a token row in ROW_MAJOR).
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = kNumInputPagesDoubleBuffered * block_tiles * single_page_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = kSrcCbIndex,
-            .data_format = data_format,
-            .page_size = single_page_size,
-        }}},
-    });
+    // DFB for the input pages (a page is a tile in TILE layout, a token row in ROW_MAJOR).
+    std::vector<DataflowBufferSpec> dfbs = {DataflowBufferSpec{
+        .unique_id = SRC_DFB,
+        .entry_size = single_page_size,
+        .num_entries = kNumInputPagesDoubleBuffered * block_tiles,
+        .data_format_metadata = data_format,
+    }};
 
     if (has_rope) {
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = kNumInputPagesDoubleBuffered * block_tiles * single_page_size,
-            .core_ranges = all_cores,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = kUntilizedCbIndex,
-                .data_format = data_format,
-                .page_size = single_page_size,
-            }}},
+        dfbs.push_back(DataflowBufferSpec{
+            .unique_id = UNTILIZED_DFB,
+            .entry_size = single_page_size,
+            .num_entries = kNumInputPagesDoubleBuffered * block_tiles,
+            .data_format_metadata = data_format,
         });
     }
 
     if (tiled_rope) {
         const uint32_t rope_tile_size = tt::tile_size(tt::DataFormat::Float16_b);
-        for (const auto cb_index : {kRopeCbIndex, kUntilizedCbIndex}) {
-            desc.cbs.push_back(CBDescriptor{
-                .total_size = kNumInputPagesDoubleBuffered * untilize_tiles * rope_tile_size,
-                .core_ranges = all_cores,
-                .format_descriptors = {{CBFormatDescriptor{
-                    .buffer_index = cb_index,
-                    .data_format = tt::DataFormat::Float16_b,
-                    .page_size = rope_tile_size,
-                }}},
+        for (const auto& dfb_name : {ROPE_DFB, UNTILIZED_DFB}) {
+            dfbs.push_back(DataflowBufferSpec{
+                .unique_id = dfb_name,
+                .entry_size = rope_tile_size,
+                .num_entries = kNumInputPagesDoubleBuffered * untilize_tiles,
+                .data_format_metadata = tt::DataFormat::Float16_b,
             });
         }
     }
 
-    // L1-scratch CBs the kernels read each metadata tensor's element into (each reused across its own
-    // reads). Metadata path only; the reader gets a separate index because both kernels read
+    // L1 scratch the kernels read each metadata tensor's element into (each reused across its own
+    // reads). Metadata path only; the reader gets a separate one because both kernels read
     // concurrently on the same core.
+    std::vector<ScratchpadSpec> scratchpads;
     if (has_metadata) {
-        for (const uint32_t meta_cb : {kMetaCbIndex, kReaderMetaCbIndex}) {
-            desc.cbs.push_back(CBDescriptor{
-                .total_size = kMetadataBytes,
-                .core_ranges = all_cores,
-                .format_descriptors = {{CBFormatDescriptor{
-                    .buffer_index = meta_cb,
-                    .data_format = tt::DataFormat::UInt32,
-                    .page_size = kMetadataBytes,
-                }}},
-            });
+        for (const auto& scratch_name : {META_SCRATCH, READER_META_SCRATCH}) {
+            scratchpads.push_back(ScratchpadSpec{.unique_id = scratch_name, .size_per_node = kMetadataBytes});
         }
     }
 
-    // Reader compile args: row height, metadata flag/CB, BF16 untilize flag, two tile widths,
-    // scaled packing flag, tiled RoPE input CB.
-    // Accessors follow for input, optional RoPE/scales, and optional kv_actual_global metadata.
-    KernelDescriptor::CompileTimeArgs reader_compile_args = {
-        writer_tile_height,
-        static_cast<uint32_t>(has_metadata),
-        has_metadata ? kReaderMetaCbIndex : 0u,
-        static_cast<uint32_t>(has_rope),
-        has_rope ? input_shape[-1] / TILE_WIDTH : 0u,
-        (has_rope || tiled_rope) ? tensor_args.rope->padded_shape()[-1] / TILE_WIDTH : 0u,
-        static_cast<uint32_t>(has_scaled),
-        tiled_rope ? kRopeCbIndex : 0u};
-    TensorAccessorArgs(input.buffer()).append_to(reader_compile_args);
+    // Every tensor is matched as compute_program_hash keys it: padded shape plus the whole TensorLayout.
+    const TensorSpecRelaxations padded_shape_only{.match_padded_shape_only = true};
+    std::vector<TensorParameter> tensor_params = {
+        TensorParameter{.unique_id = CACHE, .spec = cache.tensor_spec(), .relaxations = padded_shape_only},
+        TensorParameter{.unique_id = INPUT, .spec = input.tensor_spec(), .relaxations = padded_shape_only},
+    };
+    ProgramRunArgs run_args;
+    run_args.tensor_args.emplace(CACHE, cache.mesh_tensor());
+    run_args.tensor_args.emplace(INPUT, input.mesh_tensor());
+    for (const auto& [name, tensor] :
+         {std::pair{SLOT_IDX, &tensor_args.slot_idx},
+          std::pair{KV_ACTUAL_GLOBAL, &tensor_args.kv_actual_global},
+          std::pair{VALID_GLOBAL, &tensor_args.valid_global},
+          std::pair{ROPE, &tensor_args.rope},
+          std::pair{SCALES, &tensor_args.scales}}) {
+        if (tensor->has_value()) {
+            tensor_params.push_back(
+                TensorParameter{.unique_id = name, .spec = (*tensor)->tensor_spec(), .relaxations = padded_shape_only});
+            run_args.tensor_args.emplace(name, (*tensor)->mesh_tensor());
+        }
+    }
+
+    // Reader: row height and the two split widths in tiles; tensors input, optional RoPE/scales, and the optional
+    // kv_actual_global metadata tensor.
+    KernelSpec::CompilerOptions::Defines defines{
+        {"HAS_METADATA", has_metadata ? "1" : "0"},
+        {"HAS_VALID", has_valid ? "1" : "0"},
+        {"HAS_ROPE", has_rope ? "1" : "0"},
+        {"HAS_SCALED", has_scaled ? "1" : "0"},
+        {"TILED_ROPE", tiled_rope ? "1" : "0"}};
+    if (!chip_table.empty()) {
+        defines.emplace("CHIP_LOOKUP", "1");
+    }
+    KernelSpec::CompilerOptions::Defines reader_defines = defines;
+    std::vector<TensorBinding> reader_tensors = {
+        TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "input"}};
     if (tensor_args.rope.has_value()) {
-        TensorAccessorArgs(tensor_args.rope->buffer()).append_to(reader_compile_args);
+        reader_tensors.push_back(TensorBinding{.tensor_parameter_name = ROPE, .accessor_name = "rope"});
     }
     if (has_scaled) {
-        TensorAccessorArgs(tensor_args.scales->buffer()).append_to(reader_compile_args);
+        reader_tensors.push_back(TensorBinding{.tensor_parameter_name = SCALES, .accessor_name = "scales"});
     }
+    std::vector<ScratchpadBinding> reader_scratchpads;
     if (has_metadata) {
-        TensorAccessorArgs(tensor_args.kv_actual_global->buffer()).append_to(reader_compile_args);
+        reader_tensors.push_back(
+            TensorBinding{.tensor_parameter_name = KV_ACTUAL_GLOBAL, .accessor_name = "kv_actual_global"});
+        reader_scratchpads.push_back(
+            ScratchpadBinding{.scratchpad_spec_name = READER_META_SCRATCH, .accessor_name = "meta"});
+    }
+    std::vector<DFBBinding> reader_dfbs = {
+        DFBBinding{.dfb_spec_name = SRC_DFB, .accessor_name = "in0", .endpoint_type = DFBEndpointType::PRODUCER}};
+    if (tiled_rope) {
+        reader_dfbs.push_back(
+            DFBBinding{.dfb_spec_name = ROPE_DFB, .accessor_name = "rope", .endpoint_type = DFBEndpointType::PRODUCER});
     }
 
-    KernelDescriptor reader_kernel;
-    reader_kernel.kernel_source = kReaderKernelPath;
-    reader_kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_kernel.core_ranges = all_cores;
-    reader_kernel.compile_time_args = std::move(reader_compile_args);
-    reader_kernel.config = ReaderConfigDescriptor{};
-
-    // Writer kernel descriptor. Compile args (uniform leading layout so the kernel offsets are fixed):
-    // [0]=kSrcCbIndex, [1]=has_metadata, [2]=kMetaCbIndex (placeholder 0 on scalar path),
-    // [3]=writer_tile_height, [4]=has_valid, [5]=BF16 untilize, [6]=block_pages, [7]=scaled packing,
-    // [8]=tiled RoPE output CB, [9..]=cache accessor, then (metadata path only) one accessor per metadata
-    // tensor: slot_idx, kv_actual_global, and valid_global when clamping. writer_tile_height divides kv
-    // tokens into the page-row unit (TILE_HEIGHT for TILE, 1 for ROW_MAJOR). On the metadata path the
-    // writer reads element [0] of each tensor through its own accessor, at the base addresses bound to
-    // common args 8/9/10; on the scalar path it reads the values directly from common args 8/9/10.
-    KernelDescriptor::CompileTimeArgs writer_compile_args = {
-        has_rope ? kUntilizedCbIndex : kSrcCbIndex,
-        static_cast<uint32_t>(has_metadata),
-        has_metadata ? kMetaCbIndex : 0u,
-        writer_tile_height,
-        static_cast<uint32_t>(has_valid),
-        static_cast<uint32_t>(has_rope),
-        block_tiles,
-        static_cast<uint32_t>(has_scaled),
-        tiled_rope ? kUntilizedCbIndex : 0u};
-    TensorAccessorArgs(cache.buffer()).append_to(writer_compile_args);
-    if (has_metadata) {
-        TensorAccessorArgs(tensor_args.slot_idx->buffer()).append_to(writer_compile_args);
-        TensorAccessorArgs(tensor_args.kv_actual_global->buffer()).append_to(writer_compile_args);
-        if (has_valid) {
-            TensorAccessorArgs(tensor_args.valid_global->buffer()).append_to(writer_compile_args);
-        }
+    // Reader common args: the TP-linearization quantities its source-row mapping needs, plus kv_actual_global
+    // -- which rows this chip owns depends on the chunk start. Metadata path -> the kv_actual_global tensor,
+    // which the reader reads element [0] of on-device; scalar path -> the value itself, patched on cache hits.
+    // Same dual use as the writer's slot_idx / kv_actual_global.
+    KernelSpec::RuntimeArgSchema reader_schema{
+        .runtime_arg_names = {"num_pages", "core_blocks_written"},
+        .common_runtime_arg_names = {
+            "linear_coord", "linear_factor", "chunk_local_t", "input_Ht", "sp_factor", "tp_factor", "Wt"}};
+    KernelRunArgs reader_run{.kernel = READER};
+    reader_run.common_runtime_arg_values = {
+        {"linear_coord", linear_coord},
+        {"linear_factor", linear_factor},
+        {"chunk_local_t", chunk_local_t},
+        {"input_Ht", window_Ht},
+        {"sp_factor", sp_factor},
+        {"tp_factor", tp_factor},
+        {"Wt", Wt}};
+    if (!has_metadata) {
+        reader_schema.common_runtime_arg_names.push_back("kv_actual_global");
+        reader_run.common_runtime_arg_values.emplace("kv_actual_global", args.kv_actual_global);
     }
-
-    KernelDescriptor writer_kernel;
-    writer_kernel.kernel_source = kWriterKernelPath;
-    writer_kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_kernel.core_ranges = all_cores;
-    writer_kernel.compile_time_args = std::move(writer_compile_args);
-    writer_kernel.config = WriterConfigDescriptor{};
-
-    // Common rt-args: per-chip kernel inputs for on-device update_idxt + start_id derivation. Indices
-    // 0-7 are structural (constant for this cached program): linear_coord (0 with a chip table, which then holds
-    // it)/linear_factor/chunk_local_t are this chip's position on the linearized sp*tp axis, layer_idx is hashed.
-    // Indices 8, 9 and 10 carry the per-call inputs. Metadata path -> buffer bindings for the slot_idx,
-    // kv_actual_global and (when clamping) valid_global tensors, which the framework refreshes on cache hits;
-    // the writer reads element [0] of each on-device (trace-safe; the values stay out of the program hash).
-    // Scalar path -> the values themselves, which override_runtime_arguments patches on cache hits.
-    // The kernel composes batch_idx = slot_idx*num_layers + layer_idx.
-    if (has_metadata) {
-        KernelDescriptor::RTArgList writer_common;
-        for (const uint32_t structural :
-             {linear_coord,
-              linear_factor,
-              chunk_local_t,
-              args.layer_idx,
-              args.num_layers,
-              Wt,
-              cache_HtWt,
-              cache_CHtWt}) {
-            writer_common.push_back(structural);
-        }
-        writer_common.push_back(tensor_args.slot_idx->buffer());
-        writer_common.push_back(tensor_args.kv_actual_global->buffer());
-        // Arg 10: valid_global's binding when clamping, else an inert 0 (always present so the indices
-        // never shift).
-        if (has_valid) {
-            writer_common.push_back(tensor_args.valid_global->buffer());
-        } else {
-            writer_common.push_back(0u);
-        }
-        writer_kernel.emplace_common_runtime_args(writer_common);
-    } else {
-        writer_kernel.emplace_common_runtime_args({
-            linear_coord,
-            linear_factor,
-            chunk_local_t,
-            args.layer_idx,
-            args.num_layers,
-            Wt,
-            cache_HtWt,
-            cache_CHtWt,
-            args.slot_idx,
-            args.kv_actual_global,
-            args.valid_global.value_or(0),  // arg 10; read only by the has_valid program
-        });
-    }
-
-    // Reader common args: the TP-linearization quantities its source-row mapping needs, plus index 7
-    // -- which rows this chip owns depends on the chunk start. Metadata path -> a buffer binding for the
-    // kv_actual_global tensor, which the reader reads element [0] of on-device; scalar path -> the value
-    // itself, patched on cache hits. Same dual use as the writer's args 8/9.
-    KernelDescriptor::RTArgList reader_common;
-    for (const uint32_t structural :
-         {linear_coord, linear_factor, chunk_local_t, window_Ht, sp_factor, tp_factor, Wt}) {
-        reader_common.push_back(structural);
-    }
-    if (has_metadata) {
-        reader_common.push_back(tensor_args.kv_actual_global->buffer());
-    } else {
-        reader_common.push_back(args.kv_actual_global);
-    }
-    reader_kernel.emplace_common_runtime_args(reader_common);
-
-    // Bind each shared buffer once per kernel. Cache hits refresh these common bindings and the
-    // metadata controls above; per-core work assignments depend only on the hashed tensor specs.
-    auto* src_buffer = input.buffer();
-    auto* dst_buffer = cache.buffer();
-    reader_kernel.emplace_common_runtime_args({src_buffer});
     if (has_input_window(args, input_shape[-2])) {
-        // Window row r of head h reads input row h * INPUT_ROW_STRIDE_T + offset + r. A windowed call has no
-        // rope / scales bindings, so the offset sits right after the source binding (index 9).
-        reader_kernel.defines.emplace_back("INPUT_ROW_STRIDE_T", std::to_string(input_Ht));
-        reader_kernel.emplace_common_runtime_args({input_row_offset_page_rows(args, cache)});
+        // Window row r of head h reads input row h * INPUT_ROW_STRIDE_T + offset + r.
+        reader_defines.emplace("INPUT_ROW_STRIDE_T", std::to_string(input_Ht));
+        reader_schema.common_runtime_arg_names.push_back("input_row_offset_t");
+        reader_run.common_runtime_arg_values.emplace("input_row_offset_t", input_row_offset_page_rows(args, cache));
     }
-    if (tensor_args.rope.has_value()) {
-        reader_kernel.emplace_common_runtime_args({tensor_args.rope->buffer()});
+
+    KernelSpec reader_spec{
+        .unique_id = READER,
+        .source = std::filesystem::path{kReaderKernelPath},
+        .compiler_options = {.defines = reader_defines},
+        .dfb_bindings = reader_dfbs,
+        .scratchpad_bindings = reader_scratchpads,
+        .tensor_bindings = reader_tensors,
+        .compile_time_args =
+            {{"tile_height", writer_tile_height},
+             {"latent_wt", has_rope ? input_shape[-1] / TILE_WIDTH : 0u},
+             {"rope_wt", (has_rope || tiled_rope) ? tensor_args.rope->padded_shape()[-1] / TILE_WIDTH : 0u}},
+        .runtime_arg_schema = reader_schema,
+        .hw_config = ttnn::create_reader_datamovement_config()};
+
+    // Writer: page-row unit (TILE_HEIGHT for TILE, 1 for ROW_MAJOR) and pages per block; tensors cache and (metadata
+    // path only) slot_idx, kv_actual_global, and valid_global when clamping. On the metadata path the writer reads
+    // element [0] of each through its own accessor; on the scalar path it reads the values from the slot_idx /
+    // kv_actual_global / valid_global common args.
+    std::vector<TensorBinding> writer_tensors = {
+        TensorBinding{.tensor_parameter_name = CACHE, .accessor_name = "cache"}};
+    std::vector<ScratchpadBinding> writer_scratchpads;
+    if (has_metadata) {
+        writer_tensors.push_back(TensorBinding{.tensor_parameter_name = SLOT_IDX, .accessor_name = "slot_idx"});
+        writer_tensors.push_back(
+            TensorBinding{.tensor_parameter_name = KV_ACTUAL_GLOBAL, .accessor_name = "kv_actual_global"});
+        if (has_valid) {
+            writer_tensors.push_back(
+                TensorBinding{.tensor_parameter_name = VALID_GLOBAL, .accessor_name = "valid_global"});
+        }
+        writer_scratchpads.push_back(ScratchpadBinding{.scratchpad_spec_name = META_SCRATCH, .accessor_name = "meta"});
     }
-    if (has_scaled) {
-        reader_kernel.emplace_common_runtime_args({tensor_args.scales->buffer()});
+    std::vector<DFBBinding> writer_dfbs = {DFBBinding{
+        .dfb_spec_name = has_rope ? UNTILIZED_DFB : SRC_DFB,
+        .accessor_name = "out",
+        .endpoint_type = DFBEndpointType::CONSUMER}};
+    if (tiled_rope) {
+        writer_dfbs.push_back(DFBBinding{
+            .dfb_spec_name = UNTILIZED_DFB, .accessor_name = "rope", .endpoint_type = DFBEndpointType::CONSUMER});
     }
-    writer_kernel.emplace_common_runtime_args({dst_buffer});
-    // The chip table (size 0 without one) follows the other compile-time args (cache_dataflow_helpers.hpp).
-    for (KernelDescriptor* kernel : {&reader_kernel, &writer_kernel}) {
-        kernel->named_compile_time_args.emplace_back(
-            "chip_table_offset", static_cast<uint32_t>(kernel->compile_time_args.size()));
-        kernel->named_compile_time_args.emplace_back("chip_table_size", static_cast<uint32_t>(chip_table.size()));
-        kernel->compile_time_args.insert(kernel->compile_time_args.end(), chip_table.begin(), chip_table.end());
+
+    // Common rt-args: per-chip kernel inputs for on-device update_idxt + start_id derivation. The first eight are
+    // structural (constant for this cached program): linear_coord (0 with a chip table, which then holds it)/
+    // sp_factor (= linear_factor)/chunk_local_t are this chip's position on the linearized sp*tp axis, layer_idx is
+    // hashed. Scalar path -> slot_idx, kv_actual_global and valid_global (0 when not clamping) follow, patched by
+    // override_runtime_arguments on cache hits; the metadata path reads them on-device (trace-safe; the values stay
+    // out of the program hash). The kernel composes batch_idx = slot_idx*num_layers + layer_idx.
+    KernelSpec::RuntimeArgSchema writer_schema{
+        .runtime_arg_names = {"num_pages", "core_blocks_written"},
+        .common_runtime_arg_names = {
+            "linear_coord",
+            "sp_factor",
+            "chunk_local_t",
+            "layer_idx",
+            "num_layers",
+            "Wt",
+            "cache_HtWt",
+            "cache_CHtWt"}};
+    KernelRunArgs writer_run{.kernel = WRITER};
+    writer_run.common_runtime_arg_values = {
+        {"linear_coord", linear_coord},
+        {"sp_factor", linear_factor},
+        {"chunk_local_t", chunk_local_t},
+        {"layer_idx", args.layer_idx},
+        {"num_layers", args.num_layers},
+        {"Wt", Wt},
+        {"cache_HtWt", cache_HtWt},
+        {"cache_CHtWt", cache_CHtWt}};
+    if (!has_metadata) {
+        for (const auto& [name, value] :
+             {std::pair{"slot_idx", args.slot_idx},
+              std::pair{"kv_actual_global", args.kv_actual_global},
+              std::pair{"valid_global", args.valid_global.value_or(0)}}) {
+            writer_schema.common_runtime_arg_names.push_back(name);
+            writer_run.common_runtime_arg_values.emplace(name, value);
+        }
     }
+
+    KernelSpec writer_spec{
+        .unique_id = WRITER,
+        .source = std::filesystem::path{kWriterKernelPath},
+        .compiler_options = {.defines = defines},
+        .dfb_bindings = writer_dfbs,
+        .scratchpad_bindings = writer_scratchpads,
+        .tensor_bindings = writer_tensors,
+        .compile_time_args = {{"tile_height", writer_tile_height}, {"block_pages", block_tiles}},
+        .runtime_arg_schema = writer_schema,
+        .hw_config = ttnn::create_writer_datamovement_config()};
+    // The chip table follows the kernels' other compile-time args (cache_dataflow_helpers.hpp).
+    if (!chip_table.empty()) {
+        for (KernelSpec* kernel : {&reader_spec, &writer_spec}) {
+            kernel->compile_time_array_args.emplace("chip_table", chip_table);
+        }
+    }
+
     const uint32_t g1_numcores = core_group_1.num_cores();
 
     const auto cores = corerange_to_cores(all_cores, num_cores, /*row_wise=*/true);
-    reader_kernel.runtime_args.reserve(num_cores);
-    writer_kernel.runtime_args.reserve(num_cores);
 
-    KernelDescriptor compute_kernel;
-    if (has_rope || tiled_rope) {
-        compute_kernel.kernel_source =
-            "ttnn/cpp/ttnn/operations/experimental/quasar/untilize_with_unpadding/device/kernels/compute/"
-            "untilize_variable_num_blocks.cpp";
-        compute_kernel.core_ranges = all_cores;
-        compute_kernel.compile_time_args = {untilize_tiles, tiled_rope ? kRopeCbIndex : kSrcCbIndex, kUntilizedCbIndex};
-        // The FP8 staging CB shares this core with BF16 untilize; FP8 requires 32-bit DEST mode.
-        compute_kernel.config = ComputeConfigDescriptor{.fp32_dest_acc_en = tiled_rope};
-    }
+    KernelRunArgs compute_run{.kernel = COMPUTE};
     uint32_t num_blocks_written = 0;
     for (uint32_t i = 0; i < num_cores; ++i) {
         const CoreCoord& core = cores.at(i);
@@ -947,93 +955,124 @@ tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFacto
 
         // Reader: (num_pages, core_blocks_written) -- it derives its source rows from the common
         // args, since a TP-sharded chip's rows depend on the chunk start, not just its mesh position.
-        reader_kernel.emplace_runtime_args(core, {num_blocks_per_core * Wt, num_blocks_written});
+        AddRuntimeArgsForNode(
+            reader_run.runtime_arg_values,
+            core,
+            {{"num_pages", num_blocks_per_core * Wt}, {"core_blocks_written", num_blocks_written}});
 
         // Writer: (num_pages, core_blocks_written) — kernel derives update_idxt + head
         // offset from the slot_idx/kv_actual_global it reads (metadata tensors or common-arg scalars).
-        writer_kernel.emplace_runtime_args(core, {num_blocks_per_core * Wt, num_blocks_written});
+        AddRuntimeArgsForNode(
+            writer_run.runtime_arg_values,
+            core,
+            {{"num_pages", num_blocks_per_core * Wt}, {"core_blocks_written", num_blocks_written}});
 
         if (has_rope || tiled_rope) {
-            compute_kernel.emplace_runtime_args(core, {num_blocks_per_core});
+            AddRuntimeArgsForNode(compute_run.runtime_arg_values, core, {{"per_core_block_cnt", num_blocks_per_core}});
         }
         num_blocks_written += num_blocks_per_core;
     }
 
-    desc.kernels.push_back(std::move(reader_kernel));
-    desc.kernels.push_back(std::move(writer_kernel));
+    ProgramSpec spec{
+        .name = "update_padded_kv_cache",
+        .kernels = {std::move(reader_spec), std::move(writer_spec)},
+        .dataflow_buffers = std::move(dfbs),
+        .scratchpads = std::move(scratchpads),
+        .tensor_parameters = std::move(tensor_params),
+        .work_units = {WorkUnitSpec{.name = "main", .kernels = {READER, WRITER}, .target_nodes = all_cores}},
+    };
+    run_args.kernel_run_args = {std::move(reader_run), std::move(writer_run)};
+
     if (has_rope || tiled_rope) {
-        desc.kernels.push_back(std::move(compute_kernel));
+        // The FP8 staging DFB shares this core with BF16 untilize; FP8 requires 32-bit DEST mode.
+        spec.kernels.push_back(KernelSpec{
+            .unique_id = COMPUTE,
+            .source = std::filesystem::path{kComputeKernelPath},
+            .dfb_bindings =
+                {DFBBinding{
+                     .dfb_spec_name = tiled_rope ? ROPE_DFB : SRC_DFB,
+                     .accessor_name = "in",
+                     .endpoint_type = DFBEndpointType::CONSUMER},
+                 DFBBinding{
+                     .dfb_spec_name = UNTILIZED_DFB,
+                     .accessor_name = "out",
+                     .endpoint_type = DFBEndpointType::PRODUCER}},
+            .compile_time_args = {{"per_core_block_tile_cnt", untilize_tiles}},
+            .runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt"}},
+            .hw_config = ComputeHardwareConfig{.enable_32_bit_dest = tiled_rope}});
+        spec.work_units[0].kernels.push_back(COMPUTE);
+        run_args.kernel_run_args.push_back(std::move(compute_run));
     }
-    return desc;
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
-UpdatePaddedKvCacheDeviceOperation::MeshWorkloadFactory::cached_mesh_workload_t
-UpdatePaddedKvCacheDeviceOperation::MeshWorkloadFactory::create_mesh_workload(
+}  // namespace
+
+ttnn::device_operation::MeshWorkloadArtifacts
+UpdatePaddedKvCacheDeviceOperation::MeshWorkloadFactory::create_mesh_workload_artifacts(
     const operation_attributes_t& args,
-    const ttnn::MeshCoordinateRangeSet& tensor_coords,
     const tensor_args_t& tensor_args,
-    tensor_return_value_t& output) {
-    if (!whole_mesh_chip_table(args, tensor_args).has_value()) {
-        return descriptor_adapter_t::create_mesh_workload(args, tensor_coords, tensor_args, output);
+    tensor_return_value_t& /*output*/,
+    const ttnn::MeshCoordinateRangeSet& tensor_coords) {
+    ttnn::device_operation::MeshWorkloadArtifacts artifacts;
+    const auto add_program = [&](const ttnn::MeshCoordinateRange& range) {
+        auto program = create_program_artifacts_at(args, tensor_args, range.start_coord());
+        artifacts.programs.push_back(
+            {.range = range, .spec = std::move(program.spec), .run_params = std::move(program.run_params)});
+    };
+    // With a whole-mesh chip table the program does not depend on the coordinate: one program per range.
+    if (whole_mesh_chip_table(args, tensor_args).has_value()) {
+        for (const auto& range : tensor_coords.ranges()) {
+            add_program(range);
+        }
+        return artifacts;
     }
-    // One program per range, built as the adapter builds its per-coordinate ones (same cache-hit path).
-    tt::tt_metal::distributed::MeshWorkload workload;
-    std::unordered_map<ttnn::MeshCoordinateRange, descriptor_adapter_t::shared_variables_t> shared_variables;
-    const tt::tt_metal::WorkloadDescriptor no_workload_descriptor;
-    for (const auto& range : tensor_coords.ranges()) {
-        auto desc = ProgramFactory::create_descriptor(args, tensor_args, output, range.start_coord());
-        tt::tt_metal::Program program(*tensor_args.cache.device(), desc);
-        auto collected = descriptor_adapter_t::collect_tensor_buffers(tensor_args, output, no_workload_descriptor);
-        auto bindings = tt::tt_metal::resolve_bindings(program, desc, collected.buffers, collected.num_input_buffers);
-        workload.add_program(range, std::move(program));
-        shared_variables[range] = descriptor_adapter_t::shared_variables_t{.resolved_bindings = std::move(bindings)};
+    for (const auto& coord : tensor_coords.coords()) {
+        add_program(ttnn::MeshCoordinateRange(coord));
     }
-    return cached_mesh_workload_t{std::move(workload), std::move(shared_variables)};
+    return artifacts;
 }
 
-void UpdatePaddedKvCacheDeviceOperation::MeshWorkloadFactory::override_runtime_arguments(
-    cached_mesh_workload_t& cached_workload,
+tt::tt_metal::ProgramRunArgs UpdatePaddedKvCacheDeviceOperation::MeshWorkloadFactory::override_runtime_arguments(
     const operation_attributes_t& args,
     const tensor_args_t& tensor_args,
-    tensor_return_value_t& output) {
-    // Default adapter behaviour: patch buffer-binding addresses on cache hits. That covers every operand,
-    // including the metadata tensors bound to the writer's args 8/9/10 and the reader's arg 7.
-    descriptor_adapter_t::apply_descriptor(cached_workload, args, tensor_args, output);
-    // On the scalar path those args are raw values (not Buffer* bindings), so the buffer-binding fast path
-    // would leave them stale across calls; patch them on every cached program: writer arg 8 = slot_idx,
-    // arg 9 = kv_actual_global, arg 10 = valid_global (0 when not clamping), reader arg 7 =
-    // kv_actual_global.
-    constexpr uint32_t kReaderKernelHandle = 0;  // reader is pushed first in create_descriptor
-    constexpr uint32_t kWriterKernelHandle = 1;  // writer is pushed second
-    constexpr uint32_t kArg8 = 8;
-    constexpr uint32_t kArg9 = 9;
-    constexpr uint32_t kArg10 = 10;
-    // The reader derives its source rows from kv_actual_global too, so patch its copy or a cache hit at a
-    // new chunk start would re-read the previous call's rows.
-    constexpr uint32_t kReaderKvActualGlobalCommonArgIdx = 7;
-    // Window offset in page-rows; matches the index set in create_descriptor.
-    constexpr uint32_t kReaderInputRowOffsetCommonArgIdx = 9;
-    const bool window = has_input_window(args, tensor_args.input.padded_shape()[-2]);
-    const uint32_t input_row_offset_t = input_row_offset_page_rows(args, tensor_args.cache);
-    const bool has_metadata = tensor_args.slot_idx.has_value();
-    for (auto& [coordinate_range, program] : cached_workload.workload.get_programs()) {
-        auto& writer_common = GetCommonRuntimeArgs(program, kWriterKernelHandle);
-        TT_FATAL(
-            kArg10 < writer_common.size(), "update_padded_kv_cache writer is missing its per-call common runtime args");
-        auto& reader_common = GetCommonRuntimeArgs(program, kReaderKernelHandle);
-        TT_FATAL(
-            kReaderKvActualGlobalCommonArgIdx < reader_common.size(),
-            "update_padded_kv_cache reader is missing the kv_actual_global common arg");
-        if (!has_metadata) {
-            writer_common[kArg8] = args.slot_idx;
-            writer_common[kArg9] = args.kv_actual_global;
-            writer_common[kArg10] = args.valid_global.value_or(0);
-            reader_common[kReaderKvActualGlobalCommonArgIdx] = args.kv_actual_global;
-        }
-        if (window) {
-            reader_common[kReaderInputRowOffsetCommonArgIdx] = input_row_offset_t;
+    tensor_return_value_t& /*output*/,
+    const ttnn::MeshCoordinateRange& /*range*/) {
+    // Every tensor binding, including the metadata tensors read on the metadata path. On the scalar path the
+    // per-call values are common args, not bindings, so patch them too: writer slot_idx, kv_actual_global and
+    // valid_global (0 when not clamping), and the reader's kv_actual_global. The values are the same on every range.
+    ProgramRunArgs run_args;
+    run_args.tensor_args.emplace(CACHE, tensor_args.cache.mesh_tensor());
+    run_args.tensor_args.emplace(INPUT, tensor_args.input.mesh_tensor());
+    for (const auto& [name, tensor] :
+         {std::pair{SLOT_IDX, &tensor_args.slot_idx},
+          std::pair{KV_ACTUAL_GLOBAL, &tensor_args.kv_actual_global},
+          std::pair{VALID_GLOBAL, &tensor_args.valid_global},
+          std::pair{ROPE, &tensor_args.rope},
+          std::pair{SCALES, &tensor_args.scales}}) {
+        if (tensor->has_value()) {
+            run_args.tensor_args.emplace(name, (*tensor)->mesh_tensor());
         }
     }
+    KernelRunArgs reader_run{.kernel = READER};
+    if (!tensor_args.slot_idx.has_value()) {
+        KernelRunArgs writer_run{.kernel = WRITER};
+        writer_run.common_runtime_arg_values = {
+            {"slot_idx", args.slot_idx},
+            {"kv_actual_global", args.kv_actual_global},
+            {"valid_global", args.valid_global.value_or(0)}};
+        run_args.kernel_run_args.push_back(std::move(writer_run));
+        reader_run.common_runtime_arg_values.emplace("kv_actual_global", args.kv_actual_global);
+    }
+    // Window offset in page-rows; matches the value create_program_artifacts_at sets.
+    if (has_input_window(args, tensor_args.input.padded_shape()[-2])) {
+        reader_run.common_runtime_arg_values.emplace(
+            "input_row_offset_t", input_row_offset_page_rows(args, tensor_args.cache));
+    }
+    if (!reader_run.common_runtime_arg_values.empty()) {
+        run_args.kernel_run_args.push_back(std::move(reader_run));
+    }
+    return run_args;
 }
 
 }  // namespace ttnn::operations::experimental::quasar::deepseek_prefill::update_padded_kv_cache

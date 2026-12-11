@@ -14,6 +14,7 @@
 // (column) mcast are independent; either may be off.
 
 #include <algorithm>
+#include <optional>
 
 #include "api/tile_constants.h"
 
@@ -98,12 +99,12 @@ inline void mcast_recv(Noc noc, const McastDir& d) {
     r.wait(1);
 }
 
-/** Role-aware block read shared by the q-block, w-group and k-chunk readers. Reserve `ntiles` of cb_id;
+/** Role-aware block read shared by the q-block, w-group and k-chunk readers. Reserve `ntiles` of cb;
  *  receiver waits the sender's mcast and returns; everyone else runs `read_into(addr)` (DRAM read loop),
  *  barriers, and (sender only) broadcasts `bytes`. read_q_rows has its own per-row variant. */
-template <uint32_t cb_id, uint32_t mcast_on, typename ReadFn>
-inline void read_block_or_mcast(Noc noc, uint32_t ntiles, uint32_t bytes, const McastDir& dir, ReadFn&& read_into) {
-    DataflowBuffer cb(cb_id);
+template <uint32_t mcast_on, typename CbDFB, typename ReadFn>
+inline void read_block_or_mcast(
+    Noc noc, CbDFB& cb, uint32_t ntiles, uint32_t bytes, const McastDir& dir, ReadFn&& read_into) {
     cb.reserve_back(ntiles);
     const uint32_t addr = cb.get_write_ptr();
     if constexpr (mcast_on) {
@@ -165,8 +166,8 @@ inline void fill_compressed_causal_mask_tile(Noc noc, const DataflowBuffer& cb, 
     }
 }
 
-inline void build_mask_tiles(Noc noc) {
-    DataflowBuffer cb(cb_mask);
+template <typename MaskDFB>
+inline void build_mask_tiles(Noc noc, MaskDFB& cb) {
     cb.reserve_back(num_mask_tiles);
     for (uint32_t tile_id = 0; tile_id < key_compression_ratio; ++tile_id) {
         fill_compressed_causal_mask_tile(noc, cb, tile_id);
@@ -197,9 +198,10 @@ inline uint32_t read_q_row_into(Noc noc, const QAcc& q_acc, uint32_t ptr, uint32
 
 /** q head-group block [QC][heads_per_group][head_dim_tiles], role-aware (q row mcast). ONE block / ONE
  *  mcast handshake (unit-0 startup is bound by the rendezvous count). */
-template <typename QAcc>
-inline void read_q_block(Noc noc, const QAcc& q_acc, uint32_t q_row_start, uint32_t first_head, const McastDir& q_dir) {
-    read_block_or_mcast<cb_q, q_mcast_on>(noc, q_group_tiles, q_group_tiles * q_tile_bytes, q_dir, [&](uint32_t addr) {
+template <typename QAcc, typename QDFB>
+inline void read_q_block(
+    Noc noc, QDFB& q, const QAcc& q_acc, uint32_t q_row_start, uint32_t first_head, const McastDir& q_dir) {
+    read_block_or_mcast<q_mcast_on>(noc, q, q_group_tiles, q_group_tiles * q_tile_bytes, q_dir, [&](uint32_t addr) {
         uint32_t ptr = addr;
         for (uint32_t q_row = 0; q_row < q_tiles_per_unit; ++q_row) {
             ptr = read_q_row_into(noc, q_acc, ptr, q_row_start + q_row, first_head);
@@ -209,10 +211,9 @@ inline void read_q_block(Noc noc, const QAcc& q_acc, uint32_t q_row_start, uint3
 
 /** Resident-heads q, read/mcast ONE q-row at a time (QC pushes) so compute starts row-0 matmuls while
  *  row 1 drains. One mcast rendezvous per row. QC==1 is byte-identical to read_q_block. */
-template <typename QAcc>
-inline void read_q_rows(Noc noc, const QAcc& q_acc, uint32_t q_row_start, const McastDir& q_dir) {
+template <typename QAcc, typename QDFB>
+inline void read_q_rows(Noc noc, QDFB& cb, const QAcc& q_acc, uint32_t q_row_start, const McastDir& q_dir) {
     constexpr uint32_t row_tiles = heads_per_group * head_dim_tiles;  // one q-row across all resident heads
-    DataflowBuffer cb(cb_q);
     cb.reserve_back(q_group_tiles);
     const uint32_t base = cb.get_write_ptr();
     for (uint32_t q_row = 0; q_row < q_tiles_per_unit; ++q_row) {
@@ -237,8 +238,8 @@ inline void read_q_rows(Noc noc, const QAcc& q_acc, uint32_t q_row_start, const 
 
 /** MSA constant gate: fill the resident w group with gate_scale in L1 (no DRAM read, no mcast). Every core
  *  fills its own cb_w -- the gate is the same scalar for every (head, query). Mirrors the mask/scaler fills. */
-inline void fill_w_group_const() {
-    DataflowBuffer cb(cb_w);
+template <typename WDFB>
+inline void fill_w_group_const(WDFB& cb) {
     cb.reserve_back(w_group_tiles);
     volatile tt_l1_ptr uint32_t* ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb.get_write_ptr());
     constexpr uint32_t total_words = w_group_tiles * (bf16_tile_bytes / sizeof(uint32_t));
@@ -250,7 +251,8 @@ inline void fill_w_group_const() {
 
 // Prepare gate columns after the first K read so their local preparation overlaps QK matmul.
 // The weight row multicast must still complete before any column multicast or fabric wait.
-inline void expand_w_group() {
+template <typename WDFB>
+inline void expand_w_group(WDFB& gates) {
     constexpr uint32_t head_tiles = (num_heads + tt::constants::TILE_WIDTH - 1) / tt::constants::TILE_WIDTH;
     using namespace tt::constants;
     constexpr uint32_t bf16_per_word = sizeof(uint32_t) / sizeof(uint16_t);
@@ -261,7 +263,6 @@ inline void expand_w_group() {
     // read_w_group reserved the output group; compute waits until expansion finishes.
     // Walk input tiles and head pairs backward: expanded destinations are at or after their
     // source tile. The final head-0 store aliases its original column without changing it.
-    DataflowBuffer gates(cb_w);
     const uint32_t addr = gates.get_write_ptr();
     for (uint32_t row_end = q_tiles_per_unit; row_end > 0; --row_end) {
         const uint32_t q_row = row_end - 1;
@@ -294,17 +295,16 @@ inline void expand_w_group() {
 
 /** resident w (gates) group [q_tiles_per_unit][num_heads], role-aware (q row mcast). MSA fills a constant
  *  scale in L1 instead (no weights tensor); the q placeholder accessor is then unused. */
-template <typename WAcc>
-inline void read_w_group(Noc noc, const WAcc& w_acc, uint32_t q_row_start, const McastDir& q_dir) {
+template <typename WAcc, typename WDFB>
+inline void read_w_group(Noc noc, WDFB& cb, const WAcc& w_acc, uint32_t q_row_start, const McastDir& q_dir) {
     if constexpr (synthesize_gate) {
-        fill_w_group_const();
+        fill_w_group_const(cb);
         return;
     }
     // Transport [query, head] weight tiles, then prepare each core's resident gate columns.
     // Multicasting before expansion avoids broadcasting 31 padding columns per head.
     constexpr uint32_t head_tiles = (num_heads + tt::constants::TILE_WIDTH - 1) / tt::constants::TILE_WIDTH;
     constexpr uint32_t input_tiles = q_tiles_per_unit * head_tiles;
-    DataflowBuffer cb(cb_w);
     cb.reserve_back(w_group_tiles);
     const uint32_t addr = cb.get_write_ptr();
     if (q_mcast_on && q_dir.role == iscore::mcast_role_receiver) {
@@ -324,7 +324,7 @@ inline void read_w_group(Noc noc, const WAcc& w_acc, uint32_t q_row_start, const
         }
     }
     if constexpr (stream_heads || fuse_single) {
-        expand_w_group();
+        expand_w_group(cb);
     }
 }
 
@@ -340,9 +340,10 @@ inline void read_ktile_dims(Noc noc, const Acc& acc, uint32_t& ptr, uint32_t bas
 }
 
 /** k chunk [k_tiles_in_unit][head_dim_tiles], role-aware (k col mcast). ONE chunk / ONE mcast handshake. */
-template <typename KAcc>
+template <typename KAcc, typename KDFB>
 inline void read_k_chunk(
     Noc noc,
+    KDFB& k,
     const KAcc& k_acc,
     uint32_t k_tile_start,
     uint32_t k_tiles_in_unit,
@@ -351,7 +352,7 @@ inline void read_k_chunk(
     // Reserves/pushes the full k_chunk_tiles (keeps the 2-chunk ring half-aligned) but reads only the
     // k_tiles_in_unit valid cols (pad slots stale, compute masks them). k_batch_page_offset = indexed-cache
     // slot shift; 0 when not indexed.
-    read_block_or_mcast<cb_k, k_mcast_on>(noc, k_chunk_tiles, k_chunk_tiles * k_tile_bytes, k_dir, [&](uint32_t addr) {
+    read_block_or_mcast<k_mcast_on>(noc, k, k_chunk_tiles, k_chunk_tiles * k_tile_bytes, k_dir, [&](uint32_t addr) {
         uint32_t ptr = addr;
         for (uint32_t k_col = 0; k_col < k_tiles_in_unit; ++k_col) {
             // bc_ktile: identity for contiguous K; invP(logical seq tile) for the per-SP-shard block-cyclic layout.
@@ -364,13 +365,17 @@ inline void read_k_chunk(
 /** Fused path: read the k chunk in mm_col_batch sub-chunks, pushing each as it lands so compute matmuls
  *  it while the next reads (overlap). Pushes the full k_chunk_tiles (pad cols stale, compute masks them).
  *  No mcast. mm_col_batch is shared with the compute kernel's DEST column batch (indexer_score_common.hpp). */
-template <typename KAcc>
+template <typename KAcc, typename KDFB>
 inline void read_k_chunk_streaming(
-    Noc noc, const KAcc& k_acc, uint32_t k_tile_start, uint32_t k_tiles_in_unit, uint32_t k_batch_page_offset) {
+    Noc noc,
+    KDFB& cb,
+    const KAcc& k_acc,
+    uint32_t k_tile_start,
+    uint32_t k_tiles_in_unit,
+    uint32_t k_batch_page_offset) {
     // k_batch_page_offset = indexed-cache slot shift (0 when not indexed), applied on top of the (possibly
     // block-cyclic remapped) intra-slot page -- identical to read_k_chunk; the fused-streaming path must not
     // drop it, or an indexed slot would silently read slot 0.
-    DataflowBuffer cb(cb_k);
     for (uint32_t cbase = 0; cbase < k_tiles_per_unit; cbase += mm_col_batch) {
         const uint32_t c_end = (cbase + mm_col_batch <= k_tiles_per_unit) ? (cbase + mm_col_batch) : k_tiles_per_unit;
         const uint32_t sub_tiles = (c_end - cbase) * head_dim_tiles;
@@ -480,11 +485,18 @@ void kernel_main() {
     const auto w_acc = TensorAccessor(tensor::w);  // q placeholder when synthesize_gate
 
     Noc noc;
+    DataflowBuffer q(cb_q);
+    DataflowBuffer k(cb_k);
+    DataflowBuffer w(cb_w);
+    DataflowBuffer mask(cb_mask);
+    std::optional<DataflowBufferAnyPattern> scaler_dfb;
 
-    build_mask_tiles(noc);
+    build_mask_tiles(noc, mask);
     if constexpr (block_pool) {
+        scaler_dfb.emplace(cb_scaler);
         dataflow_kernel_lib::
-            calculate_and_prepare_reduce_scaler<cb_scaler, ckernel::PoolType::MAX, ckernel::ReduceDim::REDUCE_ROW>();
+            calculate_and_prepare_reduce_scaler<cb_scaler, ckernel::PoolType::MAX, ckernel::ReduceDim::REDUCE_ROW>(
+                *scaler_dfb);
     }
 
     WorkUnitSpan span;
@@ -494,11 +506,11 @@ void kernel_main() {
         const uint32_t group = row_group0 + phase * group_stride;
         const uint32_t q_row_start = group * q_tiles_per_unit;
         if constexpr (fuse_single) {
-            read_q_rows(noc, q_acc, q_row_start, q_dir);
-            read_w_group(noc, w_acc, q_row_start, q_dir);
+            read_q_rows(noc, q, q_acc, q_row_start, q_dir);
+            read_w_group(noc, w, w_acc, q_row_start, q_dir);
         }
         if constexpr (stream_heads) {
-            read_w_group(noc, w_acc, q_row_start, q_dir);
+            read_w_group(noc, w, w_acc, q_row_start, q_dir);
         }
         for (uint32_t band_i = 0; band_i < band_iters; ++band_i) {
             const uint32_t band = band_i;
@@ -509,29 +521,29 @@ void kernel_main() {
                 // happen even if that core's band falls past kv_len, since another column
                 // may still be waiting at the shared row rendezvous.
                 if (band == 0 && !stream_heads && !fuse_single) {
-                    read_q_rows(noc, q_acc, q_row_start, q_dir);
-                    read_w_group(noc, w_acc, q_row_start, q_dir);
+                    read_q_rows(noc, q, q_acc, q_row_start, q_dir);
+                    read_w_group(noc, w, w_acc, q_row_start, q_dir);
                 }
                 // Head streaming emits the q blocks below even for an empty K band; the
                 // compute kernel drains them before moving to the next band.
                 if (span.k_tiles() != 0) {
                     if constexpr (fuse_single && fused_stream_k) {
-                        read_k_chunk_streaming(noc, k_acc, span.k_tile_start(), span.k_tiles(), k_batch_page_offset);
+                        read_k_chunk_streaming(noc, k, k_acc, span.k_tile_start(), span.k_tiles(), k_batch_page_offset);
                     } else {
-                        read_k_chunk(noc, k_acc, span.k_tile_start(), span.k_tiles(), k_dir, k_batch_page_offset);
+                        read_k_chunk(noc, k, k_acc, span.k_tile_start(), span.k_tiles(), k_dir, k_batch_page_offset);
                     }
                 }
             }
             if constexpr (stream_heads) {
                 for (uint32_t tile_idx = 0; tile_idx < q_tiles_per_unit * k_tiles_per_unit; ++tile_idx) {
                     for (uint32_t first_head = 0; first_head < num_heads; first_head += heads_per_group) {
-                        read_q_block(noc, q_acc, q_row_start, first_head, q_dir);
+                        read_q_block(noc, q, q_acc, q_row_start, first_head, q_dir);
                     }
                 }
             }
             if constexpr (!synthesize_gate && !stream_heads && !fuse_single) {
                 if (band_i == 0) {
-                    expand_w_group();
+                    expand_w_group(w);
                 }
             }
         }
