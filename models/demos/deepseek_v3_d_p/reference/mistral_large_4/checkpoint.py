@@ -28,7 +28,12 @@ from pathlib import Path
 
 import torch
 
-from models.demos.deepseek_v3_d_p.reference.mistral_large_4.config import ML4Dims
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import (
+    is_moe,
+    mistral_large_4_hf_config,
+    runs_indexer,
+    shares_kv,
+)
 
 INDEX_FILE = "consolidated.safetensors.index.json"
 QUANT_BLOCK = 128  # config.json quantization_config.weight_block_size, both axes
@@ -82,7 +87,7 @@ class _RoutedExperts(Sequence):
         self._layer = layer
 
     def __len__(self) -> int:
-        return self._checkpoint.dims.n_routed_experts
+        return self._checkpoint.config.n_routed_experts
 
     def __getitem__(self, expert: int) -> dict[str, torch.Tensor]:
         if not 0 <= expert < len(self):
@@ -95,14 +100,17 @@ class ML4Checkpoint:
 
     ``dtype`` is the dtype of every tensor handed out. bfloat16 (the default) is the checkpoint's own
     dtype for unquantized tensors and represents every dequantized fp8 weight exactly, because the
-    block scales are powers of two; float32 holds the same values.
+    block scales are powers of two; float32 holds the same values. ``config`` (default
+    ``mistral_large_4_hf_config()``) gives the dims and per-layer schedules; the checkpoint's own config.json is not
+    read (test_mistral_large_4_config.py checks the two agree on a host that holds the checkpoint).
     """
 
-    def __init__(self, checkpoint_dir: str | Path, dtype: torch.dtype = torch.bfloat16) -> None:
+    def __init__(self, checkpoint_dir: str | Path, dtype: torch.dtype = torch.bfloat16, config=None) -> None:
         self.directory = Path(checkpoint_dir)
         index_bytes = (self.directory / INDEX_FILE).read_bytes()
         self._shard_of: dict[str, str] = json.loads(index_bytes)["weight_map"]
-        self.dims = ML4Dims.from_checkpoint(self.directory)
+        # The model's one config (mistral_large_4_hf_config): its dims and per-layer schedules say what a layer holds.
+        self.config = config if config is not None else mistral_large_4_hf_config()
         self.dtype = dtype
         self._headers: dict[str, tuple[dict, int]] = {}
 
@@ -140,7 +148,7 @@ class ML4Checkpoint:
             "post_attention_layernorm": self.tensor(f"layers.{layer}.ffn_norm.weight"),
             "attention": self.attention(layer),
         }
-        if self.dims.is_moe[layer]:
+        if is_moe(self.config, layer):
             weights["moe"] = self.moe(layer)
         else:
             weights["ffn"] = self.dense_ffn(layer)
@@ -156,9 +164,9 @@ class ML4Checkpoint:
                 continue
             weights[NATIVE_TO_HF_ATTENTION[leaf]] = self.tensor(native)
         expected = set(NATIVE_TO_HF_ATTENTION.values())
-        if self.dims.shares_kv(layer):
+        if shares_kv(self.config, layer):
             expected -= {"kv_a_proj_with_mqa.weight", "kv_a_layernorm.weight"}
-        if not self.dims.runs_indexer[layer]:
+        if not runs_indexer(self.config, layer):
             expected = {name for name in expected if not name.startswith("indexer.")}
         if set(weights) != expected:
             raise ValueError(

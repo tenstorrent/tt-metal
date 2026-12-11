@@ -18,7 +18,8 @@ from models.demos.deepseek_v3_d_p.reference.mistral_large_4.checkpoint import (
     dequantize_fp8_blocks,
 )
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4.tests.real_checkpoint import REAL_LAYERS, open_checkpoint
-from models.demos.deepseek_v3_d_p.reference.mistral_large_4.tests.reduced import reduced_text_config
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4.tests.reduced import reduced_hf_config
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import is_moe, rope_dim, runs_indexer, shares_kv
 
 
 @pytest.fixture(scope="module")
@@ -39,8 +40,7 @@ def test_dequantize_fp8_blocks_hand_values(expect_error):
 
 
 def test_reader_reads_a_written_checkpoint(tmp_path, expect_error):
-    """Byte-range reads, dequantization, name mapping and embedding rows on a checkpoint written here."""
-    config = {"text_config": reduced_text_config(8)}
+    """Byte-range reads, dequantization and name mapping on a checkpoint written here."""
     generator = torch.Generator().manual_seed(0)
     fp8 = (torch.randn(130, 256, generator=generator) * 20).to(torch.float8_e4m3fn)
     scale = torch.tensor([[0.25, 0.5], [1.0, 2.0]])
@@ -58,9 +58,8 @@ def test_reader_reads_a_written_checkpoint(tmp_path, expect_error):
         save_file({name: tensors[name] for name in names}, tmp_path / shard)
     weight_map = {name: shard for shard, names in shards.items() for name in names}
     (tmp_path / INDEX_FILE).write_text(json.dumps({"metadata": {}, "weight_map": weight_map}))
-    (tmp_path / "config.json").write_text(json.dumps(config))
 
-    reader = ML4Checkpoint(tmp_path, dtype=torch.float32)
+    reader = ML4Checkpoint(tmp_path, dtype=torch.float32, config=reduced_hf_config(8))
     expected = fp8.float() * scale.repeat_interleave(128, 0)[:130].repeat_interleave(128, 1)
     assert torch.equal(reader.tensor("layers.0.feed_forward.w1.weight"), expected)
     assert torch.equal(reader.lerope_alpha(), tensors["lerope.alpha"].float())
@@ -98,31 +97,31 @@ def test_index_matches_shard_headers(checkpoint):
 @pytest.mark.parametrize("layer", REAL_LAYERS)
 def test_layer_attention_tensors_follow_the_schedules(checkpoint, layer):
     """Each covered layer has exactly the attention tensors its schedule implies, with the implied shapes."""
-    dims = checkpoint.dims
+    config = checkpoint.config
     weights = checkpoint.attention(layer)  # raises when the tensor set differs from the schedule
-    nope_width = dims.qk_head_dim - dims.rope_dim(layer)
+    nope_width = config.qk_head_dim - rope_dim(config, layer)
     expected = {
-        "q_proj.weight": (dims.num_heads * dims.qk_head_dim, dims.hidden_size),
-        "kv_b_proj.weight": (dims.num_heads * (nope_width + dims.v_head_dim), dims.kv_lora_rank),
-        "o_proj.weight": (dims.hidden_size, dims.num_heads * dims.v_head_dim),
-        "softmax_scaling.scale": (dims.num_heads,),
-        "softmax_scaling.bias": (dims.num_heads,),
+        "q_proj.weight": (config.num_attention_heads * config.qk_head_dim, config.hidden_size),
+        "kv_b_proj.weight": (config.num_attention_heads * (nope_width + config.v_head_dim), config.kv_lora_rank),
+        "o_proj.weight": (config.hidden_size, config.num_attention_heads * config.v_head_dim),
+        "softmax_scaling.scale": (config.num_attention_heads,),
+        "softmax_scaling.bias": (config.num_attention_heads,),
     }
-    if not dims.shares_kv(layer):
-        expected["kv_a_proj_with_mqa.weight"] = (dims.kv_lora_rank + dims.rope_dim(layer), dims.hidden_size)
-        expected["kv_a_layernorm.weight"] = (dims.kv_lora_rank,)
-    if dims.runs_indexer[layer]:
+    if not shares_kv(config, layer):
+        expected["kv_a_proj_with_mqa.weight"] = (config.kv_lora_rank + rope_dim(config, layer), config.hidden_size)
+        expected["kv_a_layernorm.weight"] = (config.kv_lora_rank,)
+    if runs_indexer(config, layer):
         expected.update(
             {
-                "indexer.q_input_norm.weight": (dims.hidden_size,),
-                "indexer.q_input_norm.bias": (dims.hidden_size,),
-                "indexer.wq_b.weight": (dims.index_n_heads * dims.index_head_dim, dims.hidden_size),
-                "indexer.softmax_scaling.scale": (dims.index_n_heads,),
-                "indexer.softmax_scaling.bias": (dims.index_n_heads,),
-                "indexer.wk.weight": (dims.index_head_dim, dims.hidden_size),
-                "indexer.k_norm.weight": (dims.index_head_dim,),
-                "indexer.k_norm.bias": (dims.index_head_dim,),
-                "indexer.weights_proj.weight": (dims.index_n_heads, dims.hidden_size),
+                "indexer.q_input_norm.weight": (config.hidden_size,),
+                "indexer.q_input_norm.bias": (config.hidden_size,),
+                "indexer.wq_b.weight": (config.index_n_heads * config.index_head_dim, config.hidden_size),
+                "indexer.softmax_scaling.scale": (config.index_n_heads,),
+                "indexer.softmax_scaling.bias": (config.index_n_heads,),
+                "indexer.wk.weight": (config.index_head_dim, config.hidden_size),
+                "indexer.k_norm.weight": (config.index_head_dim,),
+                "indexer.k_norm.bias": (config.index_head_dim,),
+                "indexer.weights_proj.weight": (config.index_n_heads, config.hidden_size),
             }
         )
     assert {name: tuple(tensor.shape) for name, tensor in weights.items()} == expected
@@ -132,23 +131,23 @@ def test_layer_attention_tensors_follow_the_schedules(checkpoint, layer):
 def test_every_layer_has_the_tensors_its_schedule_implies(checkpoint):
     """From the index alone, over all 72 layers: KV-sharing layers own no latent projection, top-k reusing
     layers own no indexer, the first layer is dense and the others carry 128 routed experts and a shared one."""
-    dims = checkpoint.dims
-    for layer in range(dims.num_layers):
+    config = checkpoint.config
+    for layer in range(config.num_hidden_layers):
         names = set(checkpoint.native_names(f"layers.{layer}."))
         prefix = f"layers.{layer}."
-        assert (f"{prefix}attention.wkv_a_with_mqa.weight" in names) != dims.shares_kv(layer), layer
-        assert (f"{prefix}attention.indexer.wk.weight" in names) == dims.runs_indexer[layer], layer
-        assert (f"{prefix}feed_forward.w1.weight" in names) != dims.is_moe[layer], layer
-        assert (f"{prefix}gate.weight" in names) == dims.is_moe[layer], layer
-        if dims.is_moe[layer]:
+        assert (f"{prefix}attention.wkv_a_with_mqa.weight" in names) != shares_kv(config, layer), layer
+        assert (f"{prefix}attention.indexer.wk.weight" in names) == runs_indexer(config, layer), layer
+        assert (f"{prefix}feed_forward.w1.weight" in names) != is_moe(config, layer), layer
+        assert (f"{prefix}gate.weight" in names) == is_moe(config, layer), layer
+        if is_moe(config, layer):
             routed = {name.split(".")[3] for name in names if name.startswith(f"{prefix}experts.")}
-            assert routed == {str(expert) for expert in range(dims.n_routed_experts)}, layer
+            assert routed == {str(expert) for expert in range(config.n_routed_experts)}, layer
             assert f"{prefix}shared_experts.w2.weight" in names, layer
         assert not any("bias" in name and "norm" not in name for name in names), layer
 
 
 def test_model_level_tensors(checkpoint):
-    dims = checkpoint.dims
-    assert checkpoint.lerope_alpha().shape == (dims.qk_rope_head_dim // 2,)
-    assert checkpoint.final_norm().shape == (dims.hidden_size,)
-    assert checkpoint.tensor("tok_embeddings.weight").shape == (dims.vocab_size, dims.hidden_size)
+    config = checkpoint.config
+    assert checkpoint.lerope_alpha().shape == (config.qk_rope_head_dim // 2,)
+    assert checkpoint.final_norm().shape == (config.hidden_size,)
+    assert checkpoint.tensor("tok_embeddings.weight").shape == (config.vocab_size, config.hidden_size)

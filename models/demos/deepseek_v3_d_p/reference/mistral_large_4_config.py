@@ -226,3 +226,24 @@ def mistral_large_4_hf_config(max_seq: int = 8192):
         routed_scaling_factor=C.ROUTE_SCALE,
         final_logit_softcapping=C.FINAL_LOGIT_SOFTCAPPING,
     )
+
+
+# Per-layer facts of a config built by ``mistral_large_4_hf_config`` (or a reduced copy of it), read by the checkpoint
+# reader and the CPU oracle.
+def rope_dim(config, layer: int) -> int:
+    """Rotated width of the layer's queries and keys: 0 on a NoPE layer (``no_rope_layers``: 1 = RoPE)."""
+    return config.qk_rope_head_dim if config.no_rope_layers[layer] else 0
+
+
+def shares_kv(config, layer: int) -> bool:
+    """True when the layer attends to another layer's latent KV and owns none."""
+    return config.kv_source_layers[layer] != layer
+
+
+def runs_indexer(config, layer: int) -> bool:
+    """True when the layer computes its own top-k (a ``full`` indexer layer)."""
+    return config.indexer_types[layer] == "full"
+
+
+def is_moe(config, layer: int) -> bool:
+    return layer >= config.first_k_dense_replace

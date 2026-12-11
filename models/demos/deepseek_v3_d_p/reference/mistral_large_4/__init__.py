@@ -1,13 +1,10 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Mistral Large 4 CPU oracle and host checkpoint reader.
-
-``ML4Dims`` (torch-free) is imported eagerly. The oracle and the reader load on first use, so
-importing this package, or its ``config`` module, does not load the CPU reference stack.
+"""Mistral Large 4 CPU oracle and host checkpoint reader, both read from the model's one config
+(``reference/mistral_large_4_config.py``). They load on first use, so importing this package does not load the CPU
+reference stack.
 """
-
-from models.demos.deepseek_v3_d_p.reference.mistral_large_4.config import ML4Dims
 
 _LAZY = {
     "ML4Checkpoint": "checkpoint",
@@ -18,7 +15,7 @@ _LAZY = {
     "ml4_attention_state": "attention",
 }
 
-__all__ = ["ML4Dims", *_LAZY]
+__all__ = [*_LAZY]
 
 
 def __getattr__(name: str):

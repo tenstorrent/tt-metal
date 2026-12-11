@@ -120,7 +120,9 @@ def test_hf_config_carries_the_fields_the_device_reads():
 
 
 def test_hf_config_equals_the_checkpoint_config_on_disk():
-    """Every field the builder shares with the checkpoint's text_config, on a host that holds the checkpoint."""
+    """Every field the builder shares with the checkpoint's text_config, on a host that holds the checkpoint. The
+    checkpoint reader and the CPU oracle read this config, not config.json, so this is what ties them to the
+    checkpoint; it does not run in CI (the checkpoint is not staged there)."""
     adapter = get_adapter("mistral_large_4")
     path = Path(os.environ.get(adapter.env_var) or adapter.hf_model_default) / "config.json"
     if not path.is_file():
@@ -137,6 +139,10 @@ def test_hf_config_equals_the_checkpoint_config_on_disk():
     for key in ("factor", "original_max_position_embeddings", "beta_fast", "beta_slow"):
         assert cfg["rope_scaling"][key] == rope[key], key
     assert rope["attention_factor"] == 1.0  # what mla_disable_yarn_mscale states
+    # The dense prefix, which the config states as first_k_dense_replace and the checkpoint per layer.
+    assert text["mlp_layer_types"] == [
+        "dense" if layer < cfg["first_k_dense_replace"] else "sparse" for layer in range(cfg["num_hidden_layers"])
+    ]
 
 
 # ---------------------------------------------------------------------------

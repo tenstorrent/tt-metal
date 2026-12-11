@@ -35,8 +35,7 @@ from ttnn.device import is_blackhole
 
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4 import attention as oracle
-from models.demos.deepseek_v3_d_p.reference.mistral_large_4.config import ML4Dims
-from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, runs_indexer, shares_kv
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
 from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.blocks import (
     device_selection,
@@ -156,7 +155,7 @@ def ml4_layer_config_weights(layer):
     return config, _layer_weights(config, layer, seed=100 + layer)[1]
 
 
-def _oracle(config, dims, layers, weights, hidden, chunk):
+def _oracle(config, layers, weights, hidden, chunk):
     """{(chunk index, layer): (output [chunk, hidden], topk [chunk, k], scores [chunk, keys] or None)} in fp32: the
     oracle's attention, and on a full layer the indexer score its top-k ranks (index_scores)."""
     alpha = torch.as_tensor(config.lerope_alpha)
@@ -168,9 +167,9 @@ def _oracle(config, dims, layers, weights, hidden, chunk):
         topk = None
         for layer in layers:
             x = hidden[layer][None, start : start + chunk].float()
-            runs = dims.runs_indexer[layer]
+            runs = runs_indexer(config, layer)
             r = oracle.ml4_attention(
-                dims,
+                config,
                 layer,
                 weights[layer],
                 x,
@@ -183,8 +182,10 @@ def _oracle(config, dims, layers, weights, hidden, chunk):
             scores = None
             if runs:
                 topk = r.topk[0]
-                cos_sin = oracle._cos_sin(dims, layer, alpha, positions, x.dtype)
-                scores = oracle.index_scores(dims, layer, weights[layer], x[0], positions, cos_sin, r.state.index_keys)
+                cos_sin = oracle._cos_sin(config, layer, alpha, positions, x.dtype)
+                scores = oracle.index_scores(
+                    config, layer, weights[layer], x[0], positions, cos_sin, r.state.index_keys
+                )
             result[(c, layer)] = (r.output[0], topk, scores)
         logger.info(f"oracle: chunk {c} of layers {layers} in {time.perf_counter() - t0:.1f}s")
     return result
@@ -250,7 +251,6 @@ def _check_chunk(case, label, positions, k, device_topk, device_logits, expected
 def _build_window(mesh_device, device_params, config, chunk, layers, device_weights, weight_cache_path=None):
     """The layers' ttMLA (from `device_weights`, or from a TTNN cache built at `weight_cache_path` and read alone),
     the indexed rope tables and the KVPE and index-key caches for _CHUNKS chunks of `chunk`, as the model runs them."""
-    dims = ML4Dims.from_hf_attr_config(config)
     seq_len = _CHUNKS * chunk
     mesh_shape = list(mesh_device.shape)
     if weight_cache_path is not None:
@@ -309,7 +309,7 @@ def _build_window(mesh_device, device_params, config, chunk, layers, device_weig
         seq_len=seq_len,
         mesh_shape=mesh_shape,
         sp_axis=_SP_AXIS,
-        num_kvpe_cache_layers=sum(dims.runs_indexer[layer] for layer in layers),
+        num_kvpe_cache_layers=sum(runs_indexer(config, layer) for layer in layers),
         dtype=ttnn.bfloat8_b,
         tp_axis=_TP_AXIS,
     )
@@ -334,13 +334,12 @@ def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_pat
     """The layers over _CHUNKS chunks against the oracle (_check_chunk and the output gate). With `weight_cache_path`
     each layer's TTNN cache is built there first (ttMLA.build_ttnn_cache) and the layers load from it alone."""
     config, chunk = _config(case)
-    dims = ML4Dims.from_hf_attr_config(config)
-    assert dims.runs_indexer[layers[0]], f"layer {layers[0]} reuses a top-k: start the window at a full layer"
-    assert all(not dims.shares_kv(layer) for layer in layers), "KV sharing is not part of this test"
+    assert runs_indexer(config, layers[0]), f"layer {layers[0]} reuses a top-k: start the window at a full layer"
+    assert all(not shares_kv(config, layer) for layer in layers), "KV sharing is not part of this test"
     seq_len = _CHUNKS * chunk
     weights = {layer: _layer_weights(config, layer, seed=100 + layer) for layer in layers}
     hidden = {layer: _hidden(seq_len, config.hidden_size, seed=200 + layer) for layer in layers}
-    expected = _oracle(config, dims, layers, {l: w[0] for l, w in weights.items()}, hidden, chunk)
+    expected = _oracle(config, layers, {l: w[0] for l, w in weights.items()}, hidden, chunk)
 
     mla, rope_tensors, kvpe_cache, index_kv_cache = _build_window(
         mesh_device, device_params, config, chunk, layers, {l: w[1] for l, w in weights.items()}, weight_cache_path
@@ -361,7 +360,7 @@ def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_pat
         positions = torch.arange(start, start + chunk)
         indices = None
         for layer, layer_tt in zip(layers, mla):
-            runs = dims.runs_indexer[layer]
+            runs = runs_indexer(config, layer)
             tt_h = _to_device(mesh_device, hidden[layer][start : start + chunk], chunk)
             out = layer_tt.forward(
                 tt_h,
@@ -384,7 +383,7 @@ def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_pat
                 device_topk = device_selection(topk_rows(mesh_device, indices, chunk, _SP_AXIS))
                 assert len(logits) == 1, f"{label}: {len(logits)} indexer scores captured, expected 1"
                 _check_chunk(
-                    case, label, positions, dims.index_topk, device_topk, logits.pop(), expected_topk, expected_scores
+                    case, label, positions, config.index_topk, device_topk, logits.pop(), expected_topk, expected_scores
                 )
             else:
                 assert not logits, f"{label}: a shared layer ran an indexer"

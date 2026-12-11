@@ -42,8 +42,12 @@ from loguru import logger
 from ttnn.device import is_blackhole
 
 import ttnn
-from models.demos.deepseek_v3_d_p.reference.mistral_large_4.config import ML4Dims
-from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import is_moe as layer_is_moe
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import mistral_large_4_hf_config
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import rope_dim as layer_rope_dim
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import runs_indexer as layer_runs_indexer
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import shares_kv as layer_shares_kv
 from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.blocks import (
     device_selection,
     moe_routing,
@@ -162,18 +166,17 @@ FAMILY_BARS = {
 
 
 CONFIG = mistral_large_4_hf_config(max_seq=MAX_SEQ_LEN)
-DIMS = ML4Dims.from_hf_attr_config(CONFIG)
 
 
 def _family(layer: int) -> str:
     """``layer``'s family in FAMILY_BARS: the code path it runs (dense or MoE; RoPE or NoPE; its own indexer or the
     shared top-k; its own KV or a KV source's)."""
-    if not DIMS.is_moe[layer]:
+    if not layer_is_moe(CONFIG, layer):
         return "dense"
-    if DIMS.shares_kv(layer):
+    if layer_shares_kv(CONFIG, layer):
         return "kv-consumer"
-    rope = "rope" if DIMS.rope_dim(layer) else "nope"
-    return f"moe-{rope}-{'own' if DIMS.runs_indexer[layer] else 'shared'}-idx"
+    rope = "rope" if layer_rope_dim(CONFIG, layer) else "nope"
+    return f"moe-{rope}-{'own' if layer_runs_indexer(CONFIG, layer) else 'shared'}-idx"
 
 
 def _cache_path():
@@ -253,7 +256,7 @@ def _kv_rows(mesh_device, kvpe_cache, rows: int) -> torch.Tensor:
 
 def _trace_selection(reader, layer: int, rows: slice) -> torch.Tensor:
     """The trace's selection in force on ``layer``: the last full indexer layer's, ``[rows, index_topk]``."""
-    full = max(i for i in range(layer + 1) if DIMS.runs_indexer[i])
+    full = max(i for i in range(layer + 1) if layer_runs_indexer(CONFIG, i))
     return reader.get_dsa_topk_indices(full, rows=rows).long()
 
 
@@ -278,12 +281,16 @@ def _run_layer(mesh_device, device_params, layer: int, chunks: int) -> Measured:
     if not W.layer_cache_complete(cache, layer, mesh_device, CONFIG):
         pytest.skip(f"layer {layer} is not in the weight cache {cache}")
     ADAPTER.set_lerope_alpha(CONFIG)
-    runs_indexer, owns_kv, is_moe = DIMS.runs_indexer[layer], not DIMS.shares_kv(layer), DIMS.is_moe[layer]
+    runs_indexer, owns_kv, is_moe = (
+        layer_runs_indexer(CONFIG, layer),
+        not layer_shares_kv(CONFIG, layer),
+        layer_is_moe(CONFIG, layer),
+    )
     layer_input = reader.get_decoder_input(layer, rows=rows).float()
     expected = reader.get_decoder_output(layer, rows=rows).float()
     trace_selection = _trace_selection(reader, layer, rows)
     # A consumer's slot is checked against its source's KV, which it is given.
-    trace_kv = reader.get_kv(layer if owns_kv else DIMS.kv_source_layers[layer], rows=rows)
+    trace_kv = reader.get_kv(layer if owns_kv else CONFIG.kv_source_layers[layer], rows=rows)
     trace_experts = reader.get_expert_ids(layer, rows=rows).long() if is_moe else None
 
     topology = per_axis_topology(device_params["fabric_config"])
@@ -400,7 +407,7 @@ def _run_layer(mesh_device, device_params, layer: int, chunks: int) -> Measured:
         measured.exact["relayed_kv"] = (torch.cat([latent[0], rope[0]], dim=-1), kv)
     else:
         measured.streams["latent"] = latent
-        if DIMS.rope_dim(layer):
+        if layer_rope_dim(CONFIG, layer):
             measured.streams["rope"] = rope
         else:
             measured.exact["nope_rope"] = (torch.zeros_like(rope[1]), rope[1])

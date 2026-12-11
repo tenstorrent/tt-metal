@@ -28,7 +28,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
-from models.demos.deepseek_v3_d_p.reference.mistral_large_4.config import INDEX_NORM_EPS, ML4Dims
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import rope_dim, runs_indexer, shares_kv
 
 # Memory bounds of the blocked computations; they do not change any result.
 _MAX_SCORE_ELEMENTS = 2**28  # elements of one [heads, queries, keys] score block
@@ -70,26 +70,26 @@ class AttentionResult:
     topk: torch.Tensor  # [1, tokens, index_topk] int64 key positions, -1 where fewer keys exist
 
 
-def rope_frequencies(dims: ML4Dims, lerope_alpha: torch.Tensor) -> torch.Tensor:
+def rope_frequencies(config, lerope_alpha: torch.Tensor) -> torch.Tensor:
     """Per-pair rotation frequencies ``[qk_rope_head_dim / 2]`` in float32: YaRN times ``exp(alpha)``.
 
     Evaluated in float32 exactly as HF does, because the rounded values are the model's frequencies:
     a one-ulp change shifts the angle at position 1e6 by up to 0.06 rad.
     """
-    dim = dims.qk_rope_head_dim
-    base = dims.rope_theta
-    original_max = dims.yarn_original_max_position_embeddings
+    dim = config.qk_rope_head_dim
+    base = config.rope_theta
+    original_max = config.rope_scaling["original_max_position_embeddings"]
 
     def correction_dim(num_rotations: float) -> float:
         return (dim * math.log(original_max / (num_rotations * 2 * math.pi))) / (2 * math.log(base))
 
-    low = max(math.floor(correction_dim(dims.yarn_beta_fast)), 0)
-    high = min(math.ceil(correction_dim(dims.yarn_beta_slow)), dim - 1)
+    low = max(math.floor(correction_dim(config.rope_scaling["beta_fast"])), 0)
+    high = min(math.ceil(correction_dim(config.rope_scaling["beta_slow"])), dim - 1)
     if low == high:
         high += 0.001
     pos_freqs = base ** (torch.arange(0, dim, 2).to(torch.float32) / dim)
     extrapolation = 1.0 / pos_freqs
-    interpolation = 1.0 / (dims.yarn_factor * pos_freqs)
+    interpolation = 1.0 / (config.rope_scaling["factor"] * pos_freqs)
     ramp = torch.clamp((torch.arange(dim // 2, dtype=torch.float32) - low) / (high - low), 0, 1)
     extrapolation_factor = 1 - ramp
     inv_freq = interpolation * (1 - extrapolation_factor) + extrapolation * extrapolation_factor
@@ -129,36 +129,38 @@ def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     return weight.to(x.dtype) * (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps))
 
 
-def _index_keys(dims, layer, weights, x, cos_sin, previous_keys):
+def _index_keys(config, layer, weights, x, cos_sin, previous_keys):
     """The layer's indexer keys ``[S, index_head_dim]`` extended by the tokens ``x``."""
     dtype = x.dtype
     k = x @ weights["indexer.wk.weight"].to(dtype).T
     k = F.layer_norm(
         k,
-        (dims.index_head_dim,),
+        (config.index_head_dim,),
         weights["indexer.k_norm.weight"].to(dtype),
         weights["indexer.k_norm.bias"].to(dtype),
-        INDEX_NORM_EPS,
+        config.index_k_norm_eps,
     )
-    rope = dims.rope_dim(layer)
+    rope = rope_dim(config, layer)
     if rope:
         k = torch.cat([rotate_interleaved(k[..., :rope], *cos_sin), k[..., rope:]], dim=-1)
     return k if previous_keys is None else torch.cat([previous_keys, k])
 
 
-def _index_score_blocks(dims, layer, weights, x, positions, cos_sin, keys):
+def _index_score_blocks(config, layer, weights, x, positions, cos_sin, keys):
     """The indexer's score of each query in ``x`` against ``keys``, -inf past the query's position, as
     ``(rows, scores [block, keys])`` blocks of queries."""
     dtype = x.dtype
-    heads, width = dims.index_n_heads, dims.index_head_dim
+    heads, width = config.index_n_heads, config.index_head_dim
 
     def w(name: str) -> torch.Tensor:
         return weights[f"indexer.{name}"].to(dtype)
 
-    q = F.layer_norm(x, (dims.hidden_size,), w("q_input_norm.weight"), w("q_input_norm.bias"), INDEX_NORM_EPS)
+    q = F.layer_norm(
+        x, (config.hidden_size,), w("q_input_norm.weight"), w("q_input_norm.bias"), config.index_k_norm_eps
+    )
     q = (q @ w("wq_b.weight").T).view(-1, heads, width)
     q = ssmax_scale(q, positions, w("softmax_scaling.scale"), w("softmax_scaling.bias"))
-    rope = dims.rope_dim(layer)
+    rope = rope_dim(config, layer)
     if rope:
         q = torch.cat([rotate_interleaved(q[..., :rope], *cos_sin), q[..., rope:]], dim=-1)
 
@@ -174,28 +176,28 @@ def _index_score_blocks(dims, layer, weights, x, positions, cos_sin, keys):
         yield rows, scores.masked_fill(key_positions[None, :] > positions[rows, None], float("-inf"))
 
 
-def index_scores(dims, layer, weights, x, positions, cos_sin, keys) -> torch.Tensor:
+def index_scores(config, layer, weights, x, positions, cos_sin, keys) -> torch.Tensor:
     """The indexer's score ``[tokens, keys]`` that ``_select`` ranks (arguments as ``_select``'s), for tests that
     compare scores rather than selections."""
-    return torch.cat([scores for _, scores in _index_score_blocks(dims, layer, weights, x, positions, cos_sin, keys)])
+    return torch.cat([scores for _, scores in _index_score_blocks(config, layer, weights, x, positions, cos_sin, keys)])
 
 
-def _select(dims, layer, weights, x, positions, cos_sin, keys):
+def _select(config, layer, weights, x, positions, cos_sin, keys):
     """Top-k key positions ``[tokens, index_topk]`` of each query in ``x`` over the causal part of ``keys``."""
-    k_select = min(dims.index_topk, keys.shape[0])
-    topk = torch.full((x.shape[0], dims.index_topk), -1, dtype=torch.int64)
-    for rows, scores in _index_score_blocks(dims, layer, weights, x, positions, cos_sin, keys):
+    k_select = min(config.index_topk, keys.shape[0])
+    topk = torch.full((x.shape[0], config.index_topk), -1, dtype=torch.int64)
+    for rows, scores in _index_score_blocks(config, layer, weights, x, positions, cos_sin, keys):
         values, indices = scores.topk(k_select, dim=-1)
         topk[rows, :k_select] = indices.masked_fill(values == float("-inf"), -1)
     return topk
 
 
-def _own_latent(dims, layer, weights, x, cos_sin, previous):
+def _own_latent(config, layer, weights, x, cos_sin, previous):
     """The layer's own latent KV extended by the tokens ``x``."""
     compressed = x @ weights["kv_a_proj_with_mqa.weight"].to(x.dtype).T
-    k_pass = rms_norm(compressed[:, : dims.kv_lora_rank], weights["kv_a_layernorm.weight"], dims.rms_norm_eps)
-    k_rot = compressed[:, dims.kv_lora_rank :]
-    if dims.rope_dim(layer):
+    k_pass = rms_norm(compressed[:, : config.kv_lora_rank], weights["kv_a_layernorm.weight"], config.rms_norm_eps)
+    k_rot = compressed[:, config.kv_lora_rank :]
+    if rope_dim(config, layer):
         k_rot = rotate_interleaved(k_rot, *cos_sin)
     if previous is not None:
         k_pass = torch.cat([previous.k_pass, k_pass])
@@ -212,24 +214,24 @@ def _check_input(hidden_states, start_pos, state):
         raise ValueError("state is required exactly when start_pos > 0")
 
 
-def _extend_state(dims, layer, weights, x, cos_sin, state):
+def _extend_state(config, layer, weights, x, cos_sin, state):
     kv = None
-    if not dims.shares_kv(layer):
-        kv = _own_latent(dims, layer, weights, x, cos_sin, None if state is None else state.kv)
+    if not shares_kv(config, layer):
+        kv = _own_latent(config, layer, weights, x, cos_sin, None if state is None else state.kv)
     index_keys = None
-    if dims.runs_indexer[layer]:
-        index_keys = _index_keys(dims, layer, weights, x, cos_sin, None if state is None else state.index_keys)
+    if runs_indexer(config, layer):
+        index_keys = _index_keys(config, layer, weights, x, cos_sin, None if state is None else state.index_keys)
     return AttentionState(kv=kv, index_keys=index_keys)
 
 
-def _cos_sin(dims, layer, lerope_alpha, positions, dtype):
-    if not dims.rope_dim(layer):
+def _cos_sin(config, layer, lerope_alpha, positions, dtype):
+    if not rope_dim(config, layer):
         return None
-    return rope_cos_sin(rope_frequencies(dims, lerope_alpha), positions, dtype)
+    return rope_cos_sin(rope_frequencies(config, lerope_alpha), positions, dtype)
 
 
 def ml4_attention_state(
-    dims: ML4Dims,
+    config,
     layer: int,
     weights: dict[str, torch.Tensor],
     hidden_states: torch.Tensor,
@@ -247,25 +249,25 @@ def ml4_attention_state(
     _check_input(hidden_states, start_pos, state)
     x = hidden_states[0]
     positions = torch.arange(start_pos, start_pos + x.shape[0])
-    return _extend_state(dims, layer, weights, x, _cos_sin(dims, layer, lerope_alpha, positions, x.dtype), state)
+    return _extend_state(config, layer, weights, x, _cos_sin(config, layer, lerope_alpha, positions, x.dtype), state)
 
 
-def _attend(dims, layer, queries, latent, topk, kv_b_weight):
+def _attend(config, layer, queries, latent, topk, kv_b_weight):
     """Per-head softmax attention of each query over its selected keys; returns ``[tokens, heads, v_head_dim]``."""
-    heads = dims.num_heads
-    nope_width = dims.qk_head_dim - dims.rope_dim(layer)
-    scaling = dims.qk_head_dim**-0.5
+    heads = config.num_attention_heads
+    nope_width = (config.qk_nope_head_dim + config.qk_rope_head_dim) - rope_dim(config, layer)
+    scaling = (config.qk_nope_head_dim + config.qk_rope_head_dim) ** -0.5
     tokens, k = topk.shape
     expanded_bound = min(len(latent), _MAX_EXPANDED_KEYS)
     block = min(tokens, max(1, _MAX_SCORE_ELEMENTS // (heads * expanded_bound)))
     if len(latent) > _MAX_EXPANDED_KEYS:
         block = min(block, max(1, _MAX_EXPANDED_KEYS // k))
-    output = queries.new_empty(tokens, heads, dims.v_head_dim)
+    output = queries.new_empty(tokens, heads, config.v_head_dim)
     for begin in range(0, tokens, block):
         selected = topk[begin : begin + block]
         valid = selected >= 0
         unique, inverse = torch.unique(selected[valid], return_inverse=True)
-        expanded = (latent.k_pass[unique] @ kv_b_weight.T).view(len(unique), heads, nope_width + dims.v_head_dim)
+        expanded = (latent.k_pass[unique] @ kv_b_weight.T).view(len(unique), heads, nope_width + config.v_head_dim)
         k_nope, values = expanded[..., :nope_width], expanded[..., nope_width:]
         keys = torch.cat([k_nope, latent.k_rot[unique][:, None, :].expand(-1, heads, -1)], dim=-1)
         # [heads, block, unique]
@@ -278,7 +280,7 @@ def _attend(dims, layer, queries, latent, topk, kv_b_weight):
 
 
 def ml4_attention(
-    dims: ML4Dims,
+    config,
     layer: int,
     weights: dict[str, torch.Tensor],
     hidden_states: torch.Tensor,
@@ -302,37 +304,39 @@ def ml4_attention(
     """
     _check_input(hidden_states, start_pos, state)
     dtype = hidden_states.dtype
-    shares_kv, runs_indexer = dims.shares_kv(layer), dims.runs_indexer[layer]
-    if (shared_kv is not None) != shares_kv:
+    reads_shared_kv, owns_indexer = shares_kv(config, layer), runs_indexer(config, layer)
+    if (shared_kv is not None) != reads_shared_kv:
         raise ValueError(f"layer {layer}: shared_kv is required exactly on a KV-sharing layer")
-    if (prev_topk is not None) == runs_indexer:
+    if (prev_topk is not None) == owns_indexer:
         raise ValueError(f"layer {layer}: prev_topk is required exactly on a layer that reuses a top-k")
 
     x = hidden_states[0]
     tokens = x.shape[0]
     positions = torch.arange(start_pos, start_pos + tokens)
-    heads, rope = dims.num_heads, dims.rope_dim(layer)
-    nope_width = dims.qk_head_dim - rope
-    cos_sin = _cos_sin(dims, layer, lerope_alpha, positions, dtype)
-    new_state = _extend_state(dims, layer, weights, x, cos_sin, state)
+    heads, rope = config.num_attention_heads, rope_dim(config, layer)
+    nope_width = (config.qk_nope_head_dim + config.qk_rope_head_dim) - rope
+    cos_sin = _cos_sin(config, layer, lerope_alpha, positions, dtype)
+    new_state = _extend_state(config, layer, weights, x, cos_sin, state)
 
-    queries = (x @ weights["q_proj.weight"].to(dtype).T).view(tokens, heads, dims.qk_head_dim)
+    queries = (x @ weights["q_proj.weight"].to(dtype).T).view(
+        tokens, heads, (config.qk_nope_head_dim + config.qk_rope_head_dim)
+    )
     q_pass, q_rot = queries[..., :nope_width], queries[..., nope_width:]
     if rope:
         q_rot = rotate_interleaved(q_rot, *cos_sin)
     queries = torch.cat([q_pass, q_rot], dim=-1)
     queries = ssmax_scale(queries, positions, weights["softmax_scaling.scale"], weights["softmax_scaling.bias"])
 
-    latent = shared_kv if shares_kv else new_state.kv
+    latent = shared_kv if reads_shared_kv else new_state.kv
     if len(latent) != start_pos + tokens:
         raise ValueError(f"shared_kv covers {len(latent)} positions, expected {start_pos + tokens}")
-    if runs_indexer:
-        topk = _select(dims, layer, weights, x, positions, cos_sin, new_state.index_keys)
+    if owns_indexer:
+        topk = _select(config, layer, weights, x, positions, cos_sin, new_state.index_keys)
     else:
         topk = prev_topk[0]
-        if topk.shape != (tokens, dims.index_topk):
-            raise ValueError(f"prev_topk must be [1, {tokens}, {dims.index_topk}], got {tuple(prev_topk.shape)}")
+        if topk.shape != (tokens, config.index_topk):
+            raise ValueError(f"prev_topk must be [1, {tokens}, {config.index_topk}], got {tuple(prev_topk.shape)}")
 
-    attended = _attend(dims, layer, queries, latent, topk, weights["kv_b_proj.weight"].to(dtype))
-    output = attended.reshape(tokens, heads * dims.v_head_dim) @ weights["o_proj.weight"].to(dtype).T
+    attended = _attend(config, layer, queries, latent, topk, weights["kv_b_proj.weight"].to(dtype))
+    output = attended.reshape(tokens, heads * config.v_head_dim) @ weights["o_proj.weight"].to(dtype).T
     return AttentionResult(output=output[None], state=new_state, topk=topk[None])
