@@ -38,6 +38,10 @@ from models.demos.gpt_oss_d_p.utils.general_utils import get_cache_file_name
 SDPA_CHUNK = 128
 # Sliding attention takes only 128-token key chunks.
 GLOBAL_SDPA_K_CHUNK = 512
+# Fewer Q chunks leave grid rows to split keys.
+GLOBAL_SDPA_Q_CHUNK = 320
+# ring_joint::kKSplitMaxCount.
+SDPA_MAX_K_SPLITS = 4
 
 
 def _norm_weight(weight: torch.Tensor) -> torch.Tensor:
@@ -107,10 +111,18 @@ class ErgoAttention:
         )
         grid = mesh_device.compute_with_storage_grid_size()
         # One column stays free for the ring CCL workers.
+        sdpa_grid = ttnn.CoreCoord(grid.x - 1, grid.y)
+        q_chunk, k_chunk, k_splits = SDPA_CHUNK, SDPA_CHUNK, 1
+        if self.is_global:
+            q_chunk, k_chunk = GLOBAL_SDPA_Q_CHUNK, GLOBAL_SDPA_K_CHUNK
+            # Key bands of whole rows of (head, Q chunk) units.
+            units = self.local_heads * -(-seq_len_per_chip // q_chunk)
+            k_splits = min(sdpa_grid.y // -(-units // sdpa_grid.x), SDPA_MAX_K_SPLITS)
         self.sdpa_program = ttnn.SDPAProgramConfig(
-            compute_with_storage_grid_size=ttnn.CoreCoord(grid.x - 1, grid.y),
-            q_chunk_size=SDPA_CHUNK,
-            k_chunk_size=GLOBAL_SDPA_K_CHUNK if self.is_global else SDPA_CHUNK,
+            compute_with_storage_grid_size=sdpa_grid,
+            q_chunk_size=q_chunk,
+            k_chunk_size=k_chunk,
+            k_splits=k_splits,
             exp_approx_mode=False,
         )
         self.sdpa_compute = ttnn.init_device_compute_kernel_config(
