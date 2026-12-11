@@ -119,6 +119,30 @@ void kernel_main() {
 }
 )";
 
+// Unpacks tile `tile` of binding "a" through an LLK operand that LocalTensorAccessor makes. Only the unpack thread runs
+// the op: the math and pack threads do not wait for it, so a device assert in the unpack thread leaves no thread of
+// the node waiting (a waiting thread would block the node's later programs).
+constexpr const char* kUnpackTileSource = R"(
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/compute/experimental/2_0/eltwise_binary.h"
+#include "api/compute/experimental/2_0/hw_startup.h"
+#include "api/llk_operand_from_tokens.h"
+#include "api/tensor/local_tensor_accessor.h"
+#include "experimental/kernel_args.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> a(tensor::a);
+    using AOp = LLKOperandFrom<tensor::a>;
+    const uint32_t tile = get_arg(args::tile);
+
+    compute_kernel_hw_startup(AOp{0}, AOp{0}, AOp{0});
+    ckernel::experimental::add_init(AOp{0}, /*acc_to_dest=*/false);
+#if defined(TRISC_UNPACK)
+    ckernel::experimental::add_tiles(a.operand<AOp>(), a.operand<AOp>(), tile, tile, 0);
+#endif
+}
+)";
+
 // Test helper (not a public API): a Gen1 DM kernel that reads element `element` (a runtime arg) of TensorParameter
 // "t" through LocalTensorAccessor::operator[].
 KernelSpec MakeElementReadingDMKernel() {
@@ -126,6 +150,16 @@ KernelSpec MakeElementReadingDMKernel() {
     kernel.source = KernelSpec::SourceCode{kReadElementSource};
     kernel.runtime_arg_schema = {.runtime_arg_names = {"element"}};
     BindTensorParameterToKernel(kernel, "t", "t");
+    return kernel;
+}
+
+// Test helper (not a public API): a Gen1 compute kernel whose unpack thread unpacks tile `tile` (a runtime arg) of
+// TensorParameter "a" through LocalTensorAccessor::operand().
+KernelSpec MakeTileUnpackingComputeKernel() {
+    KernelSpec kernel = MakeMinimalGen1ComputeKernel("compute");
+    kernel.source = KernelSpec::SourceCode{kUnpackTileSource};
+    kernel.runtime_arg_schema = {.runtime_arg_names = {"tile"}};
+    BindTensorParameterToKernel(kernel, "a", "a");
     return kernel;
 }
 
@@ -253,11 +287,9 @@ TEST_F(LtaPageCheckHWTest, LlkOperandOnAPaddingTileAsserts) {
     }
     // 3 tiles high, 2 tiles per shard: local tile 1 of node (1, 0) is padding.
     const TensorParameter a = MakeShardedTensorParameter("a", Shape{3 * 32, 32}, {2 * 32, 32}, /*num_cores=*/2);
-    const TensorParameter c = MakeShardedTensorParameter("c", Shape{2 * 32, 32}, {32, 32}, /*num_cores=*/2);
     MeshTensor a_tensor = MeshTensor::allocate_on_device(*mesh_device, a.spec);
-    MeshTensor c_tensor = MeshTensor::allocate_on_device(*mesh_device, c.spec);
-    distributed::MeshWorkload workload = MakeTwoNodeWorkload(*mesh_device, MakeTileCopyingComputeKernel(), {a, c});
-    SetRunArgs(workload, "compute", "tile", 1, {{"a", &a_tensor}, {"c", &c_tensor}});
+    distributed::MeshWorkload workload = MakeTwoNodeWorkload(*mesh_device, MakeTileUnpackingComputeKernel(), {a});
+    SetRunArgs(workload, "compute", "tile", 1, {{"a", &a_tensor}});
 
     EXPECT_FALSE(RunAndReadWatcherException(*mesh_device, workload).empty());
 }
