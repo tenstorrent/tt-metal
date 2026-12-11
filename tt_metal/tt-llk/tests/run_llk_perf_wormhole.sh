@@ -71,18 +71,17 @@ RUN_XML="${REPORT}-run.xml"
 NODES="$PWD/layout_trial_nodes.txt"
 col() { pytest --collect-only -q -m "perf and not accuracy" -p no:cacheprovider "$1" 2>/dev/null | grep "::" || true; }
 {
-  col perf_math_matmul.py | awk 'NR%60==1 && c<12 {print; c++}'
-  col perf_reduce.py | awk 'NR%20==1 && c<8 {print; c++}'
-  col perf_pack.py | awk 'NR%80==1 && c<4 {print; c++}'
-  col perf_eltwise_unary_datacopy.py | awk 'NR%80==1 && c<4 {print; c++}'
-  col perf_eltwise_binary_sfpu.py | awk 'NR%80==1 && c<4 {print; c++}'
+  col perf_math_matmul.py | awk 'NR%30==1 && c<16 {print; c++}'
+  col perf_reduce.py | awk 'NR%10==1 && c<12 {print; c++}'
+  col perf_eltwise_unary_datacopy.py | awk 'NR%40==1 && c<4 {print; c++}'
+  col perf_pack.py | awk 'NR%80==1 && c<2 {print; c++}'
 } > "$NODES"
 echo "Layout trial nodes: $(wc -l < "$NODES")"; cut -d: -f1 "$NODES" | sort | uniq -c
 mapfile -t TRIAL_FILES < <(cut -d: -f1 "$NODES" | sort -u)
 export LLK_WINDOW_HASH=1 PERF_KEEP_RUNS=100
 export LLK_PERF_RUN_TYPES="L1_TO_L1,MATH_ISOLATE"
 i=0
-for seed in ${LLK_LAYOUT_SEEDS:-zero 1 2 3 4 5 6 7 8 1 zero}; do
+for seed in ${LLK_LAYOUT_SEEDS:-zero $(seq -s " " 1 64) 1 zero}; do
   i=$((i + 1))
   export LLK_LAYOUT_SEED="$seed" PERF_RUN_TAG="seed-${seed}-${i}"
   echo "=== layout seed $seed (#$i) $(date -u +%H:%M:%S)"
