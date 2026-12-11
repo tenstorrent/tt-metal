@@ -2323,6 +2323,17 @@ if sys.argv[4] == "crash":
         assert rc == 137, f"the launcher blocked on a stderr nobody drained (124) or the code was lost: {rc}"
         assert "origin=rank 1 on h1" in text, text[-2000:]
 
+    def test_run_launcher_preserves_failed_rank_when_survivor_requests_stop(self):
+        from ttnn.distributed.ttrun import run_launcher
+
+        script = (
+            "echo '[rank 1] exited with code 3 (on host, pid 10); the job goes on (exit 3)' >&2; "
+            """echo '[tt-run-rank] report {"code":503,"rank":2,"host":"host"}' >&2; exit 143"""
+        )
+        text, rc = self._logged_rc(lambda: run_launcher(["bash", "-c", script], cwd=Path.cwd()))
+        assert rc == 3 and "origin=rank 1 on host" in text
+        assert "the other ranks were sent SIGTERM" in text
+
     @pytest.mark.parametrize("sig", ["SIGUSR1", "SIGUSR2", "SIGALRM", "SIGQUIT", "SIGWINCH", "SIGCONT", "SIGTSTP"])
     def test_run_launcher_passes_other_signals_on_to_the_ranks(self, sig, tmp_path, monkeypatch):
         import signal
@@ -2949,17 +2960,18 @@ if sys.argv[4] == "crash":
         assert "did not exit within its stop grace of 1 s: forced (SIGKILL)" in err and "tt-smi -r" in err, err
         assert p.returncode == 137, err
 
-    def test_the_wrapper_gets_a_grace_below_tt_runs_and_the_notify_mode(self, monkeypatch):
+    def test_rank_wrapper_grace_and_peer_failure_detection(self, monkeypatch):
         from ttnn.distributed import ttrun as m
 
         monkeypatch.setenv("TT_RUN_STOP_GRACE_S", "5")
-        monkeypatch.setattr(m, "ON_PEER_EXIT", "notify")
-        assert m.rank_wrapper_prefix("w") == ["w", "--stop-grace", "3", "--on-peer-exit", "notify", "--"]
+        assert m.rank_wrapper_prefix("w") == ["w", "--stop-grace", "3", "--"]
         assert m.rank_wrapper_prefix(None) == []
         args = m.peer_failure_mca_args([], "w")
-        assert m.has_mca_param(args, "mpi_ft_enable") and m.has_mca_param(args, "mpi_ft_detector"), args
-        monkeypatch.setattr(m, "ON_PEER_EXIT", "stop")
-        assert not m.has_mca_param(m.peer_failure_mca_args([], "w"), "mpi_ft_detector")
+        assert m.has_mca_param(args, "mpi_ft_enable") and m.has_mca_param(args, "mpi_ft_detector")
+        custom = m.peer_failure_mca_args(["--mca", "mpi_ft_detector_timeout", "5"], "w")
+        assert m.has_mca_param(custom, "mpi_ft_detector") and not m.has_mca_param(custom, "mpi_ft_detector_timeout")
+        assert m.peer_failure_mca_args([], None) == []
+        assert m.peer_failure_mca_args(["--mca", "pml", "ucx"], "w") == []
 
     def test_phase1_ranks_run_in_the_wrapper_like_phase2(self, tmp_path, monkeypatch):
         from ttnn.distributed import ttrun as m

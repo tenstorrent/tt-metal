@@ -33,6 +33,7 @@ class ReportCode(IntEnum):
 
     PROGRAM_FAILED = 501
     PROGRAM_SIGNALED = 502
+    JOB_STOP_REQUESTED = 503
     LAUNCH_TIMEOUT = 602
     PROGRAM_STARTED = 701
     APPLICATION_CHECKPOINT = 703
@@ -139,12 +140,13 @@ class LauncherGuard:
             if (report := RankReport.from_json(line)) is not None:
                 on_report(report)
 
-    def relay_checkpoint(self, line: str) -> bool:
+    def read_wrapper_report(self, line: str) -> Optional[RankReport]:
+        """Decode one wrapper frame, forwarding any checkpoint to the startup guard."""
         _, prefix, frame = line.partition(_REPORT_PREFIX)
-        if prefix and (report := RankReport.from_json(frame)) is not None and report.category == Category.CHECKPOINT:
+        report = RankReport.from_json(frame) if prefix else None
+        if report is not None and report.category == Category.CHECKPOINT:
             self._write((frame.rstrip("\n") + "\n").encode())
-            return True
-        return False
+        return report
 
     def relay_legacy_start(self, line: str):
         if up := _UP_LINE.search(line):

@@ -255,8 +255,12 @@ Run `tt-run --help` for the full list.
 
 ## Without tt-run
 
-Every rank tt-run starts runs in `tt-run-rank`, which makes a failed rank stop the job gracefully. A plain mpirun gets
-the same with `mpirun --mca mpi_ft_enable 1 ... tt-run-rank -- <cmd>`; Ctrl-C at mpirun stays prterun's kill. See
+tt-run starts each rank under `tt-run-rank`. When a rank fails, a surviving workload with a SIGUSR1 handler
+receives the peer's exit details. A wrapper that cannot notify its workload requests job-wide STOP. A workload
+can also request STOP during recovery. Ctrl-C or SIGTERM at tt-run always starts graceful shutdown.
+
+A plain mpirun can launch the same wrapper with `mpirun --mca mpi_ft_enable 1 ... tt-run-rank -- <cmd>`.
+Ctrl-C at mpirun uses PRRTE's shutdown behavior. For the peer-event protocol and ULFM parameters see
 [tools/scaleout/README_tt_run_rank.md](../../../tools/scaleout/README_tt_run_rank.md).
 
 ## Per-rank CPU binding
@@ -304,4 +308,6 @@ cache key does not include them, so if a host's cgroup changes, for example in a
 
 ## Launcher Selection and Exit Codes
 
-tt-run looks for `mpirun-ulfm` on `PATH` to find the ULFM-capable Open MPI installation that tt-metal links against, but it launches with that installation's plain `mpirun` (the sibling of the resolved `mpirun-ulfm`). Older Docker images shipped `mpirun-ulfm` as a wrapper that injects `--with-ft ulfm`; under that mode a rank killed by a signal is treated as recoverable and `mpirun` can exit 0 even though ranks crashed. Bypassing the wrapper makes any rank that exits non-zero or dies from a signal abort the whole job, so tt-run exits non-zero. Programs that recover from rank failures themselves can opt in with `--mpi-args "--with-ft ulfm"`.
+tt-run looks for `mpirun-ulfm` on `PATH` to find the ULFM-capable Open MPI installation that tt-metal links against, but it launches with that installation's plain `mpirun` (the sibling of the resolved `mpirun-ulfm`). Some installations provide `mpirun-ulfm` as a script that injects `--with-ft ulfm`. With wrapped ob1 ranks,
+tt-run passes ULFM settings to the resolved launcher, including the heartbeat detector that allows surviving workloads
+to discover a failed peer. The wrapper reports the original failing workload's exit code even if survivors recover.

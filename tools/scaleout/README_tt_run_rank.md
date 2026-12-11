@@ -1,8 +1,9 @@
 # tt-run-rank
 
-`tt-run-rank` is the wrapper each MPI rank runs in. When one rank fails, every other rank gets one SIGTERM, closes its
-devices and exits; the job returns the failing rank's own code and names it. It ships with the tt-metal build
-(`build/tools/scaleout/tt-run-rank`) and needs no configuration. Your program does not change.
+`tt-run-rank` supervises one MPI workload. When a rank fails, its wrapper publishes the rank and exit status to its peers.
+A surviving workload can handle the peer exit and keep running. If a wrapper cannot notify its workload or the workload
+requests shutdown, the wrappers stop the job with SIGTERM. The job returns the original failure code even when the
+survivors recover. The wrapper ships at `build/tools/scaleout/tt-run-rank`.
 
 `tt-run` adds it to every rank for you. Use it directly only when you launch with `mpirun` yourself.
 
@@ -26,7 +27,7 @@ mpirun -np 4 python run.py
 mpirun --mca mpi_ft_enable 1 -np 4 tt-run-rank -- python run.py
 ```
 
-Without `mpi_ft_enable`, Open MPI aborts the surviving ranks on a dead peer's socket before the SIGTERM reaches them.
+Without `mpi_ft_enable`, Open MPI aborts the surviving ranks on a dead peer's socket before their workload can handle the peer exit.
 
 ## Usage
 
@@ -56,9 +57,9 @@ mpirun --mca mpi_ft_enable 1 ... tt-run-rank -- bash -c 'exec ./app > >(sed "s/^
 ./tools/scaleout/exabox/mpi-docker --host host1,host2 --mca mpi_ft_enable 1 \
     ./build/tools/scaleout/tt-run-rank -- ./build/tools/scaleout/run_cluster_validation
 
-# keep the job running when a rank fails; the others are told which rank (see --on-peer-exit)
+# use ULFM to recover after a peer exits, including when its wrapper is still running
 mpirun --mca mpi_ft_enable 1 --mca mpi_ft_detector true --mca mpi_ft_detector_period 0.2 \
-       --mca mpi_ft_detector_timeout 1 ... tt-run-rank --on-peer-exit notify -- python run.py
+       --mca mpi_ft_detector_timeout 1 ... tt-run-rank -- python run.py
 ```
 
 tt-run starts one `tt-run-guard` on the launch host and one `tt-run-rank` per rank.
@@ -88,11 +89,11 @@ unsupported. The job goes on. A failed exec produces a rank failure with exit co
 When a rank fails, its wrapper prints one line, which tt-run reads:
 
 ```
-[rank 1] was killed by signal 9 (SIGKILL) (on host1, pid 41212); stopping the job (exit 137)
+[rank 1] was killed by signal 9 (SIGKILL) (on host1, pid 41212); the job goes on (exit 137)
 ```
 
-Then every other rank gets SIGTERM, closes and exits (with whatever code it exits on SIGTERM, 143 by default); the job
-returns 137. The host in every line is the kernel's hostname, or `RUNNER_NAME` when that is a generic container name
+The wrapper has notified the surviving ranks. Whether they recover or request shutdown, the job returns 137.
+The host in every line is the kernel's hostname, or `RUNNER_NAME` when that is a generic container name
 (`localhost`, `mpirun-host`), so a CI annotation names the runner. Under GitHub Actions tt-run also prints its verdict
 as a workflow annotation (`::error title=tt-run: job failed (rank failure, rank 1 on host1)::...`, a `::warning` for
 a stop or a mixed MPI install), so the failing rank, its host and the cause show on the run's summary page.
@@ -100,11 +101,10 @@ a stop or a mixed MPI install), so the failing rank, its host and the cause show
 - **A failure** is a rank that dies (a signal: 128 + the signal), exits non-zero without a stop having reached it, or
   writes `failed <code> <reason>` to `TT_RUN_RANK_FD` (reported at once, before the rank has closed).
 - **A stopped rank** is one that a stop (SIGTERM, SIGINT, SIGHUP) reached first: whatever its code, it is not a failure.
-  The other ranks of a failed job exit 143.
+  A workload with the default SIGTERM disposition exits 143.
 - **The exit code** of the job is the failing rank's. A clean run returns 0.
-- **No rank is killed mid-close**: the wrappers of the failed and the stopped ranks hold their exits until every rank
-  has ended (up to the stop grace + 10 s), so the launcher's own kill finds nothing left to kill. This needs the PMIx
-  tool connection; without it the launcher ends the job its own way.
+- **Wrapper lifetime.** After publishing a failure, the wrapper waits for surviving workloads so that they can finish or
+  recover before the launcher observes its nonzero exit. During shutdown it waits up to the stop grace plus 10 seconds.
 - **A rank that never closes** is killed by its wrapper `--stop-grace` seconds after
   the stop or after it reported its own failure (exit 137, with a line saying the devices may need `tt-smi -r`).
 - **A core dump** of a crashing rank is cut short after 10 s, at once when the job is already stopping.
@@ -120,7 +120,7 @@ a stop or a mixed MPI install), so the failing rank, its host and the cause show
 ## Options
 
 ```
-tt-run-rank [--stop-grace <s>] [--on-peer-exit stop|notify] -- <program> [args...]
+tt-run-rank [--stop-grace <s>] -- <program> [args...]
 tt-run-guard <launcher pid> [<signal tool>] [--drain-fd <fd>] [--stop-grace <s>]
               [--expected-ranks <count> [--launch-timeout <s>]]
 tt-run-guard --uri <prterun PMIx server URI> --signal <N>
@@ -129,13 +129,23 @@ tt-run-guard --uri <prterun PMIx server URI> --signal <N>
 | Option | Default | Meaning |
 |---|---|---|
 | `--stop-grace <s>` | 120 | How long the rank has to exit after a stop reached it before the wrapper kills it (137). tt-run passes `max(grace - 2, grace / 2)` of its resolved stop grace, so the wrapper forces first. |
-| `--on-peer-exit stop` | yes | When another rank fails, write `exit <rank> <code> <signal> <reason>` to `TT_RUN_RANK_EVENTS_FD`, then send this rank SIGTERM: the job stops. |
-| `--on-peer-exit notify` | | The same line, then SIGUSR1 and no SIGTERM: the job goes on and the rank decides. A program with no SIGUSR1 handler (it would die of it) gets the SIGTERM instead. MPI calls on the dead rank fail only with ULFM's heartbeat detector on (the `mpi_ft_detector` options above; tt-run adds them). A collective that included the dead rank returns an error, not data: recover with `MPIX_Comm_revoke` / `MPIX_Comm_shrink`. The failure line ends "the job goes on (exit N)" and the job still returns N. |
 | `--launch-timeout <s>` | 120 | Startup deadline when the guard is given `--expected-ranks`. Set to `0` to disable it. |
 | `tt-run-guard <launcher pid>` | | Started by tt-run next to the launcher: stops the job gracefully if tt-run itself is killed. |
 | `--uri ... --signal N` | | Send signal N to every rank of a running prterun job through PRRTE job control (tt-run's stop). Exit 0 on success, 1 on a PMIx error, 2 on bad arguments, 3 without PMIx. |
 
-The wrapper writes a peer's exit record before choosing a signal. In notify mode, a workload with a SIGUSR1 handler can read the record from its event pipe. The wrapper falls back to SIGTERM if it cannot deliver the notification. [C++ interface](tt_run/README.md)
+### Peer failure and job cancellation
+
+| Event | What each wrapper does |
+|---|---|
+| A peer fails | Write `exit <rank> <code> <signal> <reason>` to the workload event pipe, then send SIGUSR1 to a workload with a handler. The workload can read the record and recover. A failed write or missing handler requests job-wide STOP. |
+| A workload abandons recovery | Accept a `JOB_STOP_REQUESTED` (503) report on its workload report pipe and request SIGTERM for all ranks. The original peer failure remains the job's exit status. |
+| Ctrl-C or SIGTERM at tt-run | Send SIGTERM to all ranks and enforce the stop grace regardless of any recovery in progress. |
+
+The event pipe carries the failed rank and reason. A signal alone carries neither. Workloads using ULFM can revoke
+and shrink an affected communicator before resuming MPI work. tt-run enables the heartbeat detector on supported ob1
+launches. A workload that receives SIGUSR1 but blocks without checking for the event may need an operator stop or
+an explicit job deadline. TT-Metal's language-specific exception handling lives in the distributed runtime.
+[C++ interface](tt_run/README.md)
 
 | Variable | Set by | Meaning |
 |---|---|---|

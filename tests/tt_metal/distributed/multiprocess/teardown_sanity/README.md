@@ -22,8 +22,9 @@ rank); how a tt-metal rank then closes its devices is the rank side, in [#64546]
 | Ctrl-C / SIGTERM at tt-run | SIGTERM to every rank through job control; every rank detects it | 130 / 143 | `test_ttrun_stop[ctrl_c, sigterm]` |
 | neither `tt-run-rank` nor `tt-run-guard` (not in the build tree, not on PATH) | a warning at the start; the job runs unwrapped and unguarded, a stop is forced through the launcher with the device warning, and SIGUSR1/2, SIGALRM, SIGTSTP and SIGCONT still reach the ranks through prterun (SIGQUIT and SIGWINCH cannot). (Built, `tt-run-rank` takes PMIx from the ULFM install, else the Open MPI tt-metal finds, else the distribution's libpmix; with none it still wraps and guards, and stops are forced the same way.) | 130 | `test_ttrun_stop[ctrl_c_no_helper]`, `test_ttrun.py::test_run_launcher_passes_signals_through_the_launcher_without_a_signal_tool` |
 | a rank killed, aborting or exiting non-zero | its wrapper stops the job; tt-run names the rank and returns its code | 128 + signal / the code | `test_ttrun_dead_rank`, `test_ttrun_abort_ends` |
+| a peer exits nonzero or dies from a signal | the survivors receive the peer record and finish when they handle SIGUSR1. With no handler they receive job-wide SIGTERM and close. Covered under both tt-run and mpirun. | original rank status (3 or 137) | `test_peer_exit` |
 | a rank exits cleanly or is killed with a detached worker still running | its wrapper terminates and reaps the orphan on the rank's host | original rank status (0 or 137) | `test_ttrun.py::TestJobOwnership::test_wrapper_reaps_orphaned_worker` |
-| a peer fails in NOTIFY mode while both workloads have workers | the failed rank's wrapper reaps its orphan and the survivor can still use its own worker | 3 from the failed rank | `test_teardown_sanity_mpi.py::test_notify_preserves_surviving_ranks_worker` |
+| a peer fails while the survivor handles SIGUSR1 and both workloads have workers | the failed rank's wrapper reaps its orphan and the survivor can still use its own worker | 3 from the failed rank | `test_teardown_sanity_mpi.py::test_notify_preserves_surviving_ranks_worker` |
 | the daemon on a host dies (a killed `prted`, a lost node) | each rank's wrapper there sees its daemon gone and stops its rank (SIGTERM, SIGKILL 10 s later); prterun ends the job but exits 0, so tt-run fails it, naming the host | 1 | `multihost_remote_daemon_death` (SC4), `test_ttrun.py::test_rank_wrapper_stops_its_rank_when_its_daemon_dies` |
 | the job reaches tt-run's `--job-timeout N` (off by default) | SIGTERM to every rank at N s, as for Ctrl-C | 241 | `test_ttrun_hang_timeout` |
 | `--mpi-args "--timeout N"` | PRRTE's own clock, passed to it unchanged: tt-run warns at the start; at N s PRRTE kills every rank at once, tt-run says the job was forced | 241 | `test_ttrun_mpi_args_timeout_is_prrtes_own` |
@@ -73,7 +74,7 @@ launch the raw C++ probe (`sanity_mpi_probe.cpp`) **through tt-run** (no heavy P
 tt-run ends the job correctly: the right exit code, every rank gone, nothing left in `/dev/shm`. The multi-host
 group (D) runs the same probe across hosts on the production `mpirun` line. The install group (E) queries the
 OpenMPI / PRRTE build directly. The rank-wrapper rows run tt-run-rank under tt-run and under a plain mpirun (every
-ending, the exit order, the stop grace, the peer-exit modes). Files: `test_teardown_sanity_mpi.py`, `sanity_mpi_probe.cpp`,
+ending, the exit order, the stop grace, peer notification and fallback when the workload has no handler). Files: `test_teardown_sanity_mpi.py`, `sanity_mpi_probe.cpp`,
 `sanity_mpi_binding.yaml`, `sanity_common.py`, `run_teardown_multihost_tests.sh`.
 
 ### Group A — fault classes

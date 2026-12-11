@@ -2,22 +2,13 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// tt-run-rank: the wrapper each rank runs in, so a failed rank stops the job gracefully, under tt-run or a plain
-// mpirun.
+// tt-run-rank [--stop-grace <s>] -- <program> [args...]
 //
-//   tt-run-rank [--stop-grace <s>] [--on-peer-exit stop|notify] -- <program> [args...]
-//
-// It runs the program as its child and passes it every signal the launcher sends. It connects to its PMIx server as a
-// tool for the whole run. It sends each failure to the guard as a JSON report.
-// The program fails when it writes "failed <code> <reason>" to TT_RUN_RANK_FD (read at once), or ends non-zero without
-// a stop having reached it: the wrapper prints "[rank R] <reason> (on HOST, pid P); stopping the job (exit CODE)",
-// which tt-run reads, and tells every other wrapper (a PMIx event). Each writes "exit <rank> <code> <signal> <reason>"
-// to its program's TT_RUN_RANK_EVENTS_FD, then sends it SIGTERM (stop) or SIGUSR1 (notify: the job goes on; a program
-// with no SIGUSR1 handler gets the stop instead). A wrapper whose program failed or was stopped holds its own exit
-// until every rank has exited (up to the grace + 10 s when stopping), so the launcher kills no rank still closing; the
-// failed rank's wrapper leaves first, so the launcher returns its code. A program still running --stop-grace seconds
-// (120) after a stop reached it is killed (137). If the daemon that started this wrapper dies, the program is sent
-// SIGTERM, then SIGKILL the stop grace later.
+// Each wrapper supervises one workload. On failure, it broadcasts the rank's identity and exit status to the
+// other wrappers. Each writes the peer-exit record to its child's pipe before signaling SIGUSR1. If the child
+// cannot receive the notification, or explicitly requests job shutdown, its wrapper sends SIGTERM job-wide.
+// During recovery the failing wrapper holds its exit so PRRTE leaves survivors running. During shutdown the
+// stop grace bounds cleanup. The first failed rank supplies the job's exit status.
 //
 // Launcher guard and signal command: tt_run_guard.cpp.
 
@@ -31,6 +22,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <climits>
@@ -46,6 +38,7 @@
 
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <glob.h>
 #include <pthread.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
@@ -251,7 +244,8 @@ void say_versions(const std::string& host) {
 struct Job {
     int me = -1;
     std::string nspace;
-    bool notify = false;                      // --on-peer-exit notify
+    // PMIx event callbacks cannot synchronously call back into PMIx job control.
+    std::atomic<bool> stop_requested{false};
     double grace = kDefaultStopGraceSeconds;  // --stop-grace
     int events_fd = -1;                       // the write end of the program's TT_RUN_RANK_EVENTS_FD
     bool tool = false;                        // connected to the PMIx server as a tool
@@ -292,7 +286,7 @@ int Job::peer_exit_signal(pid_t child, int rank, int code, int sig, const std::s
     const auto line =
         "exit " + std::to_string(rank) + " " + std::to_string(code) + " " + std::to_string(sig) + " " + reason + "\n";
     const bool delivered = events_fd >= 0 && write_rank_line(events_fd, line);
-    return notify && delivered && catches(child, SIGUSR1) ? SIGUSR1 : SIGTERM;
+    return delivered && catches(child, SIGUSR1) ? SIGUSR1 : SIGTERM;
 }
 
 void Job::on_peer(const std::string& what) {
@@ -315,6 +309,7 @@ void Job::on_peer(const std::string& what) {
     if (g_stop_signal == 0) {
         const int sig_to_send = peer_exit_signal(child, rank, code, sig, what.substr(static_cast<size_t>(used)));
         if (sig_to_send == SIGTERM) {
+            stop_requested.store(true);
             g_stop_signal = SIGTERM;
         }
         ::kill(child, sig_to_send);
@@ -442,7 +437,10 @@ bool tell(const std::string& what, const std::string& report = "") {
 
 // SIGTERM to every rank through PRRTE job control: the backstop to the event (a wrapper that missed it), or, without a
 // tool connection, the stop itself, sent as the rank's PMIx client once its program is gone.
-void stop_job() {
+void send_requested_stop() {
+    if (!g_job.stop_requested.load()) {
+        return;
+    }
 #ifdef TT_RUN_RANK_HAS_PMIX
     const bool client = !g_job.tool;
     pmix_proc_t me;
@@ -450,6 +448,14 @@ void stop_job() {
         (g_child > 0 || std::getenv("PMIX_NAMESPACE") == nullptr || PMIx_Init(&me, nullptr, 0) != PMIX_SUCCESS)) {
         return;  // the launcher ends the job
     }
+    g_job.stop_requested.store(false);
+    RankReport request;
+    request.code = RankReportCode::JOB_STOP_REQUESTED;
+    request.rank = g_job.me;
+    request.host = host_name();
+    request.exit_code = 0;
+    request.message = "rank " + std::string(rank_name()) + " requested job-wide STOP";
+    (void)write_rank_line(STDERR_FILENO, "[tt-run-rank] report " + encode_rank_report(request) + "\n");
     g_own_stop = 1;
     const auto rc = signal_ranks(SIGTERM, client ? me.nspace : g_job.nspace.c_str());
     if (rc != PMIX_SUCCESS) {
@@ -462,7 +468,7 @@ void stop_job() {
 #endif
 }
 
-// This rank's program failed: say so (tt-run reads the line), tell the other wrappers, and stop the job unless notify.
+// Publish the originating failure once. If publication fails, job control is the fallback.
 void report(const std::string& how, int code, int sig, pid_t pid) {
     RankReport what{sig != 0 ? RankReportCode::PROGRAM_SIGNALED : RankReportCode::PROGRAM_FAILED, host_name(), how};
     what.rank = g_job.me;
@@ -473,6 +479,9 @@ void report(const std::string& how, int code, int sig, pid_t pid) {
     g_reported = 1;
     g_job.reported = code;
     g_job.origin = how.find("MPI_ERR_PROC_FAILED") == std::string::npos;  // a dead peer's symptom is not the origin
+    const bool published = tell(
+        "failed " + std::to_string(g_job.me) + " " + std::to_string(code) + " " + std::to_string(sig) + " " + how,
+        json);
     std::fprintf(
         stderr,
         "[rank %s] %s (on %s, pid %d); %s (exit %d)\n",
@@ -480,26 +489,28 @@ void report(const std::string& how, int code, int sig, pid_t pid) {
         how.c_str(),
         host_name().c_str(),
         static_cast<int>(pid),
-        g_job.notify ? "the job goes on" : "stopping the job",
+        published ? "the job goes on" : "stopping the job",
         code);
     std::fflush(stderr);
-    tell(
-        "failed " + std::to_string(g_job.me) + " " + std::to_string(code) + " " + std::to_string(sig) + " " + how,
-        json);
-    if (!g_job.notify) {
-        if (g_job.tool) {
-            ::usleep(200000);  // the event, with its line, reaches the ranks first
-        }
-        stop_job();
+    if (!published) {
+        g_stop_signal = SIGTERM;
+        g_job.stop_requested.store(true);
+        send_requested_stop();
     }
 }
 
 // A program that failed or was stopped: hold this wrapper's exit until every rank's program has ended, so the launcher
 // (which ends the whole job at the first non-zero exit) kills none still running. Bounded by the grace when stopping;
-// under notify the others run on, so it waits for them. The failed rank leaves first, so the launcher reports its code.
+// while peers recover they can run indefinitely. The failed rank leaves first so the launcher reports its code.
 void hold() {
-    const double bound = g_job.notify ? 1e18 : g_job.grace + 10.0;
-    for (double waited = 0.0; g_job.tool && waited < bound && ::getppid() == g_job.daemon; waited += 0.1) {
+    double stopping_for = 0;
+    while (g_job.tool && ::getppid() == g_job.daemon) {
+        if (g_stop_signal != 0) {
+            if (stopping_for >= g_job.grace + 10.0) {
+                break;
+            }
+            stopping_for += 0.1;
+        }
         {
             std::lock_guard<std::mutex> lock(g_job.mu);
             if (g_job.me >= 0 && g_job.me < static_cast<int>(g_job.ended.size())) {
@@ -561,7 +572,13 @@ void read_rank_reports(int fd, std::string& buffer, pid_t child) {
         }
         const std::string line = buffer.substr(0, nl);
         if (auto message = decode_workload_report(line)) {
-            if (message->checkpoint_state && message->code != RankReportCode::PROGRAM_STARTED) {
+            if (message->code == RankReportCode::JOB_STOP_REQUESTED) {
+                if (g_stop_signal == 0) {
+                    // The reporting child is already unwinding. Bound its cleanup without interrupting it again.
+                    g_stop_signal = SIGTERM;
+                    g_job.stop_requested.store(true);
+                }
+            } else if (message->checkpoint_state && message->code != RankReportCode::PROGRAM_STARTED) {
                 // Rank identity comes from the wrapper, never from the workload.
                 message->rank = g_job.me;
                 message->host = host_name();
@@ -638,10 +655,6 @@ int main(int argc, char** argv) {
             if (!parse_stop_grace(argv[first + 1], g_job.grace)) {
                 return 2;
             }
-        } else if (
-            first + 1 < argc && std::strcmp(argv[first], "--on-peer-exit") == 0 &&
-            (std::strcmp(argv[first + 1], "stop") == 0 || std::strcmp(argv[first + 1], "notify") == 0)) {
-            g_job.notify = std::strcmp(argv[first + 1], "notify") == 0;
         } else {
             first = argc;  // an unknown option or value: usage
         }
@@ -650,8 +663,7 @@ int main(int argc, char** argv) {
         ++first;
     }
     if (first >= argc) {
-        std::fprintf(
-            stderr, "usage: %s [--stop-grace <s>] [--on-peer-exit stop|notify] -- <program> [args...]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s [--stop-grace <s>] -- <program> [args...]\n", argv[0]);
         return 2;
     }
 
@@ -793,6 +805,7 @@ int main(int argc, char** argv) {
         if (exec_pipe[0] < 0) {
             read_rank_reports(status_pipe[0], said, child);
         }
+        send_requested_stop();
         if (orphaned_ticks < 0 && (::getppid() != daemon || g_daemon_lost != 0)) {
             orphaned_ticks = 0;
             std::fprintf(
@@ -819,7 +832,7 @@ int main(int argc, char** argv) {
             ::kill(child, SIGKILL);
             dump_ended = true;
         }
-        if (g_stop_signal != 0 || (g_reported != 0 && !g_job.notify)) {
+        if (g_stop_signal != 0 || g_reported != 0) {
             ++stop_ticks;
         }
         if (!forced && stop_ticks >= g_job.grace * 10) {
@@ -844,7 +857,7 @@ int main(int argc, char** argv) {
     if (g_reported != 0 && g_job.reported != 0) {
         code = g_job.reported;  // the code its stop line gave, which tt-run returns too
     }
-    ::signal(SIGTERM, SIG_IGN);  // the job's stop comes back to this wrapper too
+    send_requested_stop();
 
     // After a stop, any code is a stopped rank's; with none, a non-zero code is a failure; 0 is a clean exit.
     const bool stopped = g_stop_signal != 0 || forced;
@@ -860,8 +873,6 @@ int main(int argc, char** argv) {
             how = "exited with code " + std::to_string(code);
         }
         report(how, code, sig, child);
-    } else if (g_reported != 0 && !g_job.tool && !g_job.notify) {
-        stop_job();  // its word came while it ran; without a tool connection the stop goes now, as a client
     }
     end_orphaned_workers();
     tell("ended " + std::to_string(g_job.me) + " " + std::to_string(code));
