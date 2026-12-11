@@ -61,7 +61,9 @@ Every perf PR the judge writes has this shape, and nothing else:
   Example: `[LLK][BH] Pack untilize −44 %: PACR address modes and one L1 stream per face pair`.
 - **Perf:** the table first: every perf point of each test, geomean change with its 95 % CI for TILE_LOOP and
   KERNEL, points faster and slower.
-- **How:** a few short bullets that say what the hardware now does less of. No long text.
+- **How:** a few short bullets in plain words for a reader who does not know the kernel: first one line on what
+  the op does, then **Before:** / **After:** with the counts from the trace (for example "183 instructions per tile,
+  of which 32 copy data" → "48"). Name an instruction only after saying what it does. No long text.
 - **Sources:** the CI run links (before and after, two runs each), and one line per cycle-exact simulation with
   the counts that explain the gain.
 - **Repro:** the commands that measure base and PR on a board.
