@@ -40,7 +40,7 @@ constexpr std::uint32_t reduce_scaler_bank_clear_op_()
  *        stored in the buffer descriptor table, values = 0 - 16
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc.
  * @param num_tiles: Number of tiles to unpack at a time for SrcA; SrcB will only have its first face unpacked.
- * @param clear_data_src: Clear the data source bank before every face, and for SUM/AVG the next scaler bank after every tile, values = <true/false>
+ * @param clear_data_src: Clear the data source bank before every face, and for SUM/AVG the scaler bank before every scaler write, values = <true/false>
  */
 template <PoolType POOL_TYPE, ReduceDim REDUCE_DIMENSION>
 inline void _llk_unpack_reduce_mop_config_(
@@ -85,13 +85,24 @@ inline void _llk_unpack_reduce_mop_config_(
             TT_OP_UNPACR_NOP(data_unpacker, 0, p_unpacr::UNP_STALL_UNP_WR, 0 /* clear curr bank */, clr_mode, p_unpacr::UNP_CLRSRC);
 
         ckernel_template temp(num_tiles, num_faces, clear_data_bank, unpack_data_face);
-        temp.set_start_op(unpack_scaler);
-        temp.set_last_inner_loop_instr(unpack_data_face_last);
         if (reduce_clears_scaler_bank_<POOL_TYPE>(clear_data_src))
         {
-            // The next tile's scaler bank
-            temp.set_end_op(reduce_scaler_bank_clear_op_<POOL_TYPE, REDUCE_DIMENSION>());
+            // Clean state on entry: this tile's scaler bank is zeroed right before its scaler write. The start op takes one
+            // instruction, so the clear and the scaler write go in through the replay buffer.
+            const std::uint32_t clear_scaler_bank = reduce_scaler_bank_clear_op_<POOL_TYPE, REDUCE_DIMENSION>();
+            load_replay_buf<0, 2>(
+                [clear_scaler_bank, unpack_scaler]
+                {
+                    TT_INSN(clear_scaler_bank);
+                    TT_INSN(unpack_scaler);
+                });
+            temp.set_start_op(TT_OP_REPLAY(0 /*start_idx*/, 2 /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
         }
+        else
+        {
+            temp.set_start_op(unpack_scaler);
+        }
+        temp.set_last_inner_loop_instr(unpack_data_face_last);
         temp.program_bank0_sw_cntl(instrn_buffer);
     }
     else
@@ -141,11 +152,6 @@ inline void _llk_unpack_reduce_init_(
     cfg_rmw(THCON_UNPACKER0_REG0_TRANSPOSE_RMW, (REDUCE_DIMENSION == ReduceDim::REDUCE_ROW));
     cfg_rmw(THCON_UNPACKER1_REG0_TRANSPOSE_RMW, 0);
     _llk_unpack_reduce_mop_config_<POOL_TYPE, REDUCE_DIMENSION>(buf_desc_id_0, buf_desc_id_1, tensor_shape, num_tiles, clear_data_src);
-    if (reduce_clears_scaler_bank_<POOL_TYPE>(clear_data_src))
-    {
-        // The first tile's scaler bank; the MOP end op clears each later one.
-        TTI_INSN((reduce_scaler_bank_clear_op_<POOL_TYPE, REDUCE_DIMENSION>()));
-    }
 }
 
 /**
