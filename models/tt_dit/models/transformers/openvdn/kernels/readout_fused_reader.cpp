@@ -13,8 +13,11 @@
 //    16 ((r / 4) % 2) + c % 16], so the SFPU load of vector 4 t + 2 fc + p (face t / 2, row group 2 (t % 2) + fc,
 //    parity p) gives the weights of columns 32 t + 16 fc + 2 l + p in lane l of every row.
 //
-// Compile-time args: Q_BATCH (units of q per read barrier), then the tensor accessor args of q, state, w.
-// Runtime args: q, state, w addresses, first unit, number of units, heads, RT, row_tile0, stride_tiles.
+// GATE: also the output gate `[1, 1, R, h 128]` bf16 (the rows and columns of q), 4 tiles a unit into cb_g.
+//
+// Compile-time args: Q_BATCH (units of q per read barrier), GATE, then the tensor accessor args of q, state, w
+// (and gate).
+// Runtime args: q, state, w addresses, first unit, number of units, heads, RT, row_tile0, stride_tiles, gate address.
 
 #include <stdint.h>
 
@@ -29,6 +32,7 @@ constexpr uint32_t cb_q = 0;
 constexpr uint32_t cb_s = 1;
 constexpr uint32_t cb_w = 2;
 constexpr uint32_t cb_wrows = 6;
+constexpr uint32_t cb_g = 7;
 constexpr uint32_t HEAD_TILES = 4;
 constexpr uint32_t STATE_TILES = 16;
 constexpr uint32_t FACE_WORDS = 256;
@@ -45,11 +49,14 @@ void kernel_main() {
     const uint32_t rt_count = get_arg_val<uint32_t>(6);
     const uint32_t row_tile0 = get_arg_val<uint32_t>(7);
     const uint32_t stride_tiles = get_arg_val<uint32_t>(8);
+    const uint32_t g_addr = get_arg_val<uint32_t>(9);
 
     constexpr uint32_t Q_BATCH = get_compile_time_arg_val(0);
-    constexpr auto q_args = TensorAccessorArgs<1>();
+    constexpr bool GATE = get_compile_time_arg_val(1) != 0;
+    constexpr auto q_args = TensorAccessorArgs<2>();
     constexpr auto s_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto w_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
+    constexpr auto g_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
 
     Noc noc;
     DataflowBuffer q_buf(cb_q);
@@ -58,6 +65,8 @@ void kernel_main() {
     DataflowBuffer wrows_buf(cb_wrows);
     const auto q = TensorAccessor(q_args, q_addr);
     const auto s = TensorAccessor(s_args, s_addr);
+    const auto gate = TensorAccessor(g_args, g_addr);
+    DataflowBuffer g_buf(cb_g);
     const auto w = TensorAccessor(w_args, w_addr);
     const uint32_t q_bytes = q_buf.get_entry_size();
     const uint32_t s_bytes = s_buf.get_entry_size();
@@ -118,6 +127,9 @@ void kernel_main() {
         {
             DeviceZoneScopedN("RD-QWAIT");
             q_buf.reserve_back(n * HEAD_TILES);
+            if constexpr (GATE) {
+                g_buf.reserve_back(n * HEAD_TILES);
+            }
         }
         DeviceZoneScopedN("RD-Q");
         for (uint32_t i = 0; i < n; ++i) {
@@ -133,9 +145,20 @@ void kernel_main() {
                     q_bytes,
                     {.page_id = row_tile * col_tiles + head * HEAD_TILES + c},
                     {.offset_bytes = (i * HEAD_TILES + c) * q_bytes});
+                if constexpr (GATE) {
+                    noc.async_read(
+                        gate,
+                        g_buf,
+                        q_bytes,
+                        {.page_id = row_tile * col_tiles + head * HEAD_TILES + c},
+                        {.offset_bytes = (i * HEAD_TILES + c) * q_bytes});
+                }
             }
         }
         noc.async_read_barrier();
         q_buf.push_back(n * HEAD_TILES);
+        if constexpr (GATE) {
+            g_buf.push_back(n * HEAD_TILES);
+        }
     }
 }

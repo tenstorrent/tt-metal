@@ -17,7 +17,8 @@
 // DST full-sync, fp32: 8 tiles. Slots 0..3 the unit's 4 column tiles; slot 4 the w face (see the reader) in
 // phase B; slots 4..7 the lo parts in the split.
 //
-// Compile-time args: LOFI_LO (the lo matmuls at one fidelity phase), SKIP (timing probes, see kernel_main).
+// Compile-time args: LOFI_LO (the lo matmuls at one fidelity phase), SKIP (timing probes, see kernel_main),
+// GATE (times the output gate, bf16 out: see vdn_rms_gate_tile).
 // Runtime args: number of units, first unit, RT.
 
 #include <cstdint>
@@ -113,6 +114,64 @@ __attribute__((noinline)) void vdn_row_norm() {
     norm_rows<RMS, 1>(3);
 }
 
+// GATE: the readout times the output gate, rounded to bf16 (the rounding points of the unfused path: the RMSNorm
+// in fp32, times the bf16 gate in fp32, then bf16). DST: x in tiles 0..3, the w face in faces 0, 1 of tile
+// W_SLOT, the per-row 1 / rms in its faces 2, 3 (vector INV_VEC + 2 g + h), the gate tiles in the slots after it.
+constexpr int INV_VEC = W_SLOT * TILE_VECS + 2 * FACE_VECS;
+
+template <int H>
+sfpi_inline void rms_inv_rows() {
+    sfpi::vFloat sum = row_sum_squares<H>();
+    sum = sum * (1.0f / 128.0f) + 1e-6f;
+    sfpi::dst_reg[INV_VEC + H] = _calculate_sqrt_body_<false, true, true>(sum);
+}
+
+// 1 / rms per row of DST tiles 0..3, into INV_VEC .. (sqrt_init's constants must be loaded).
+__attribute__((noinline)) void vdn_rms_inv() {
+    rms_inv_rows<0>();
+    rms_inv_rows<1>();
+    sfpi::dst_reg += 2;
+    rms_inv_rows<0>();
+    rms_inv_rows<1>();
+    sfpi::dst_reg += 2;
+    rms_inv_rows<0>();
+    rms_inv_rows<1>();
+    sfpi::dst_reg += 2;
+    rms_inv_rows<0>();
+    rms_inv_rows<1>();
+}
+
+template <int T, int G_SLOT, int H>
+sfpi_inline void gate_rows(const int g) {
+    const sfpi::vFloat inv = sfpi::dst_reg[INV_VEC + H];
+#pragma GCC unroll 2
+    for (int fc = 0; fc < 2; ++fc) {
+#pragma GCC unroll 2
+        for (int p = 0; p < 2; ++p) {
+            sfpi::vFloat x = sfpi::dst_reg[vec(T, H, fc, p)] * inv;
+            x = x * sfpi::dst_reg[W_SLOT * TILE_VECS + 4 * T + 2 * fc + p - 2 * g];
+            x = x * sfpi::dst_reg[vec(G_SLOT, H, fc, p)];
+            sfpi::dst_reg[vec(T, H, fc, p)] = sfpi::convert<sfpi::vFloat16b>(x, sfpi::RoundMode::Nearest);
+        }
+    }
+}
+
+// bf16(x * (1 / rms) * w * gate) for DST tile T, its gate tile in G_SLOT.
+template <int T, int G_SLOT>
+__attribute__((noinline)) void vdn_rms_gate_tile() {
+    gate_rows<T, G_SLOT, 0>(0);
+    gate_rows<T, G_SLOT, 1>(0);
+    sfpi::dst_reg += 2;
+    gate_rows<T, G_SLOT, 0>(1);
+    gate_rows<T, G_SLOT, 1>(1);
+    sfpi::dst_reg += 2;
+    gate_rows<T, G_SLOT, 0>(2);
+    gate_rows<T, G_SLOT, 1>(2);
+    sfpi::dst_reg += 2;
+    gate_rows<T, G_SLOT, 0>(3);
+    gate_rows<T, G_SLOT, 1>(3);
+}
+
 // DST tiles 0..3 -> hi in place, lo in tiles 4..7.
 __attribute__((noinline)) void vdn_split_bf16() {
 #pragma GCC unroll 1
@@ -140,6 +199,7 @@ constexpr uint32_t cb_q = 0;
 constexpr uint32_t cb_hi = 3;
 constexpr uint32_t cb_lo = 4;
 constexpr uint32_t cb_qn = 5;
+constexpr uint32_t cb_g = 7;
 // fp32, unpacked to DST
 constexpr uint32_t cb_s = 1;
 constexpr uint32_t cb_w = 2;
@@ -193,6 +253,7 @@ void kernel_main() {
     constexpr bool LOFI_LO = get_compile_time_arg_val(0) != 0;
     // Timing probes only (wrong results): skip the SiLU (1), both norms (2), the matmuls (4), the split's SFPU (8).
     constexpr uint32_t SKIP = get_compile_time_arg_val(1);
+    constexpr bool GATE = get_compile_time_arg_val(2) != 0;
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_qn, cb_hi, cb_out);
     cb_wait_front(cb_w, 1);
@@ -275,10 +336,35 @@ void kernel_main() {
         }
         // The w face goes to DST after the matmuls: unpacked to DST before them in the same acquire, it left output
         // tile 0 with only its last k term (job 271632/271676).
+        if constexpr (GATE) {
+            // Gate tiles 0..2 before the w face (bf16, through SrcA); tile 3 once the first three are done.
+            cb_wait_front(cb_g, HEAD_TILES);
+            copy_init_for(cb_g);
+            for (uint32_t c = 0; c < 3; ++c) {
+                copy_to(cb_g, c, 5 + c);
+            }
+        }
         copy_init_for(cb_w);
         copy_to(cb_w, 0, 4);
         MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-        if constexpr (!(SKIP & 2)) {
+        if constexpr (GATE) {
+            DeviceZoneScopedN("M-RMS");
+            MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_rms_inv, 0, VectorMode::RC_custom)));
+            MATH((_llk_math_eltwise_unary_sfpu_params_(
+                ckernel::sfpu::vdn_rms_gate_tile<0, 5>, 0, VectorMode::RC_custom)));
+            MATH((_llk_math_eltwise_unary_sfpu_params_(
+                ckernel::sfpu::vdn_rms_gate_tile<1, 6>, 0, VectorMode::RC_custom)));
+            MATH((_llk_math_eltwise_unary_sfpu_params_(
+                ckernel::sfpu::vdn_rms_gate_tile<2, 7>, 0, VectorMode::RC_custom)));
+            // Slot 5 is reused for gate tile 3: wait for the SFPU's reads of gate tile 0 first.
+            MATH((TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU)));
+            copy_init_for(cb_g);
+            copy_to(cb_g, 3, 5);
+            MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+            MATH((_llk_math_eltwise_unary_sfpu_params_(
+                ckernel::sfpu::vdn_rms_gate_tile<3, 5>, 0, VectorMode::RC_custom)));
+            cb_pop_front(cb_g, HEAD_TILES);
+        } else if constexpr (!(SKIP & 2)) {
             DeviceZoneScopedN("M-RMS");
             MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_row_norm<true>, 0, VectorMode::RC_custom)));
         }

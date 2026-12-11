@@ -197,6 +197,41 @@ def test_readout_fused_kernel(mesh_device):
         except AssertionError as e:
             failures.append(str(e))
 
+    # Gated (the output gate on the head owners): bf16(readout * gate) must match the unfused path's rounding of the
+    # same fp32 readout times the bf16 gate, up to exact ties (the kernel rounds them away from zero).
+    gate_t = torch.sigmoid(torch.randn(1, 1, total, h * HEAD_DIM, generator=gen)).bfloat16()
+    gate_tt = _to_device(gate_t, mesh_device, ttnn.bfloat16)
+    out_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+    fused()()
+    ungated = ttnn.to_torch(out_tt).float().reshape(total, -1)
+    gated_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+
+    def fused_gated():
+        return kernels.readout_fused(q_tt, state_tt, w_tt, gated_tt, row0=row0, frame_stride=slot, gate=gate_tt)
+
+    fused_gated()
+    ttnn.synchronize_device(mesh_device)
+    gated = ttnn.to_torch(gated_tt).reshape(total, -1)
+    emulated = (ungated * gate_t.float().reshape(total, -1)).bfloat16()
+    mismatches = int((gated != emulated).sum())
+    gated_ms = _traced_ms(mesh_device, fused_gated)
+    logger.info(
+        f"readout fused gated: {gated_ms * 1e3:.1f} us traced per launch; bf16 output vs the unfused rounding: "
+        f"{mismatches} of {gated.numel()} differ"
+    )
+    if mismatches > gated.numel() * 1e-4:
+        failures.append(f"gated: {mismatches} elements differ from bf16(readout * gate)")
+    try:
+        _check(
+            "readout_fused_kernel[gated]",
+            gated.double(),
+            expected * gate_t.double().reshape(total, -1),
+            pcc=0.9999,
+            rmse=0.01,
+        )
+    except AssertionError as e:
+        failures.append(str(e))
+
     # Timing probes (results not checked): the time each part adds, by leaving it out.
     for skip, what in ((1, "SiLU"), (2, "norms"), (4, "matmuls"), (8, "split SFPU"), (15, "all math")):
         probe_ms = _traced_ms(mesh_device, fused(skip=skip))
