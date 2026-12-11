@@ -301,13 +301,24 @@ def test_readout_fused_kernel(mesh_device):
         logger.info(f"gate in kernel: max |diff| {d.max().item():.3e}, mean |diff| {d.mean().item():.3e}")
         failures.append(f"gate in kernel: {bad} elements differ from the TTNN chain's gate")
 
-    # The state as bf16 hi / lo (state_gather split=True), built as the kernels' split does: hi = x rounded to bf16
-    # with ties away from zero (SFPSTOCHRND), lo = x - hi (exact in fp32) packed to bf16 (round to nearest even).
-    bits = state.float().contiguous().view(torch.int32)
-    hi_t = ((bits + 0x8000) & ~0xFFFF).view(torch.float32)
-    lo_t = (state.float() - hi_t).bfloat16()
-    hi_tt = _to_device(hi_t.bfloat16(), mesh_device, ttnn.bfloat16)
-    lo_tt = _to_device(lo_t, mesh_device, ttnn.bfloat16)
+    # The state from state_gather, fp32 and split=True (its bf16 hi / lo): the readouts must match bitwise.
+    from models.tt_dit.models.transformers.openvdn import reference_openvdn as vdn_ref
+
+    bounds_g = [(lo - 1, hi - 1) for lo, hi in vdn_ref.window_bounds(f + 2, 1, 5)[1:-1]]
+    prefix_g = _to_device(torch.randn(f, h, HEAD_DIM, HEAD_DIM, generator=gen) / HEAD_DIM**0.5, mesh_device)
+    suffix_g = _to_device(torch.randn(f, h, HEAD_DIM, HEAD_DIM, generator=gen) / HEAD_DIM**0.5, mesh_device)
+    la = torch.zeros(2 * 32, h * HEAD_DIM)
+    la[1 : 1 + f] = torch.log(0.8 + 0.2 * torch.rand(f, h * HEAD_DIM, generator=gen))
+    parts, rest = [], la
+    for _ in range(3):
+        parts.append(rest.bfloat16())
+        rest = rest - parts[-1].float()
+    la_g = _to_device(torch.stack(parts).unsqueeze(0), mesh_device, ttnn.bfloat16)
+    state_g = kernels.state_gather(prefix_g, suffix_g, la_g, bounds_g, first=1)
+    hi_tt, lo_tt = kernels.state_gather(prefix_g, suffix_g, la_g, bounds_g, first=1, split=True)
+    in_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+    kernels.readout_fused(q_tt, state_g, w_tt, in_tt, row0=row0, frame_stride=slot, gate_rows=(down_tt, wg_tt, bg_tt))
+    got = ttnn.to_torch(in_tt).reshape(total, -1)
     split_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
 
     def fused_split():

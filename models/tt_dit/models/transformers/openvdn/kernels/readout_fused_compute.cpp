@@ -239,9 +239,12 @@ FORCE_INLINE void gate_chain(uint32_t head) {
     for (uint32_t c = 0; c < HEAD_TILES; ++c) {
         copy_to(cb_upb, c, c);
     }
-    sigmoid_tile_init<false>();
-    for (uint32_t c = 0; c < HEAD_TILES; ++c) {
-        sigmoid_tile<VectorMode::RC, false, false>(c);
+    {
+        DeviceZoneScopedN("G-SIG");
+        sigmoid_tile_init<false>();
+        for (uint32_t c = 0; c < HEAD_TILES; ++c) {
+            sigmoid_tile<VectorMode::RC, false, false>(c);
+        }
     }
     tile_regs_commit();
     cb_pop_front(cb_upb, HEAD_TILES);
