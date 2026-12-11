@@ -7025,6 +7025,10 @@ headers (the Mac's load moves them by about 5 %).
 |---|---|---|---|---|---|
 | base (P7 64103ee6b0c) | 5.6 / 79 / 148 (9 of 22) | 7.2 / 13.5 / 157 (28 of 122) | 5.5 / 16.1 / 120 (41 of 166) | 6.7 / 16.5 / 157 (78) | - |
 | a1 door_kresp per layout, portfair_finish dense | 5.8 / 68 / 116 (7) | 7.4 / 13.5 / 109 (27) | 5.4 / 16.0 / 74 (41) | 6.4 / 15.8 / 116 (75) | bit-identical, 310 + 22 runs |
+| a2 1D strip closed form | 5.8 / 63 / 113 (7) | 7.4 / 13.5 / 107 (29) | 5.3 / 15.7 / 75 (41) | 6.6 / 15.7 / 113 (77) | 1 of 310 non-il picks moves (qb2 tra_m32, +0.15 %); il bit-identical |
+| b1 BANDS setup (write phase, rule R prep, plan caches, layout by pointer) | 5.9 / 37 / 74 (7) | 5.9 / 10.3 / 97 (14) | 5.6 / 15.1 / 66 (45) | 5.7 / 14.5 / 97 (66) | bit-identical, 310 + 22 runs |
+| c1 2D: the closed form's own clocked bound | 5.6 / 37 / 74 (7) | 6.3 / 11.2 / 89 (14) | 4.6 / 14.4 / 64 (32) | 5.5 / 14.2 / 89 (53) | bit-identical, 310 + 22 runs |
+| c2 1D: the bound at its clock | 5.7 / 32 / 42 (7) | 6.0 / 10.3 / 81 (14) | 4.7 / 14.1 / 54 (32) | 5.5 / 14.0 / 81 (53) | bit-identical, 310 + 22 runs |
 
 **Step a1, door_kresp: what it depends on, and its clock-free part once per layout (exact).** door_kresp(layout, f)
 was memoised per (layout, kresp_clock(f)): a p128-p512 prefill shape calls it for 5-9 layouts at 2-6 clock grid points
@@ -7050,6 +7054,135 @@ each (glx q27_down_p256 prep: 42 calls, 1.3 ms each, 55 of its 130 ms). Its depe
   sort per flow per round). It drops out of the profile (14 ms -> under 1 ms on glx q27_down_p256 prep).
 Checks: picks and prices bit-identical on all 310 non-il and all 22 il runs (`cmp.py`: 0 differing). Device data
 unchanged by construction.
+
+**Step a2, the 1D strip estimate as closed formulas (2.38's step 3).** `cost1d::simulate`'s block loop (non-il path)
+is replaced by the 2D form of 2.37; the setup (every per-block term: in0 read and multicast, the strip block from
+in1_block_us with door_kresp, strip_hol_cyc, readahead_steal, in0_door_wait, the credits) is unchanged, and the
+loop stays behind debug hook `1D_SIM=1` (offline A/B). The il path (simulate_il, il_req) is untouched.
+- **Loops** (cycle means, per K block): compute t_blk; the in0 sender's read stream (its NIU takes the block's pages and
+  the receivers' credit atomics: max(rd0, r_land + a_cred)); the receivers' credits after the flag, cred + mc0 + fl0;
+  no prefetch: max(iss0, L0 + R0) + mc0; prefetch (nslot0 = 3, the fixed kernel's, as 2D): iss0 + mc0, the issue paced
+  by the request queue L0 + R0 - q rd0 + mc0, block k's read to block k + 2's multicast (L0 + R0 + mc0) / 2; the
+  strip read W1 = max(L1 + rd1c, rd1ch, iss1); the slot loops (receivers' (t_blk + cred + mc0 + fl0) / nslot0, the
+  sender's own (t_blk + L0 + R0 + mc0) / nslot0, the strip slot (t_blk + W1 (+ iss1)) / nslot1 and with read-ahead
+  (t_blk + iss1) / (nslot1 - 1)). R0, one read after the sender's multicast: max(rd0, r_land + busy) with busy the
+  overlap of this block's credits (they arrive fl0 + cred after the previous multicast) with its landing (from L0).
+- **Terms that depend on the period**, both non-increasing in it (lam = Lam(lam) has one root, regula falsi as 2D):
+  the in0 read's door wait w_in0 times the strip windows' duty min(1, Wwin / lam) (the last in0 page waits behind a
+  strip request when it lands inside a strip window), and for a contended L1 weight the in0 landing and multicast
+  slowed by the in1 windows' duty d: work / (1 - d + d slow).
+- **Times**: block 0 by its own equations (the fill, A0 / B0). Each chain delivers block j on a line: in0 A0 + j
+  cl1 (its last interval without the issue of a next block), the strip read r1_0 + j W1 (+ the next block's issue with
+  read-ahead) + the read-ahead steal while the reader is door-bound: from block 1 until its slot first gates it, the
+  first block j* where one of the other chains' lines (C_end[i] >= S_c(i) + t_blk) crosses the reader's line (closed
+  form per line). C_last is the latest path: a chain delivers block j, compute takes it, then compute steps (t_blk) or
+  slot-loop cycles (s blocks in s mu) to the last block; or a chain delivers block j, compute frees a slot, a sender
+  re-enters its own chain s blocks later (the in0 chain after its own or the receivers' slot, the strip chain after
+  its slot) and runs at its period to the last block. The lines are linear between their breaks (0, 1, j*, nb - 1)
+  and the steps have period <= 3, so j within 3 of a break covers the latest path. The writer's tail in closed form
+  (as 2D: maxima of lines in the subblock index).
+- **Check against the simulation** (every non-il 1D estimate of the suite re-priced at its solved clock both ways,
+  4237 estimates): closed / simulate - 1 mean -0.0013, rms 0.0081, 4008 within 0.5 %, min -0.105, max +0.022. The
+  negative tail is the in0 prefetch's skip orbit (2.36 mechanism 4, 2.37): the 1D amm sender is the same kernel
+  (mm2d_in0_sender), whose one-instant own-slot check fails when the sender is slightly faster than compute; with the
+  simulation patched to the fixed kernel's wait (IN0_PFWAIT, lab patch) the closed form is within rms 0.0020, min
+  -0.020, max +0.022 of it. So the closed form prices the fixed kernel, as 2D's does; if the kernel fix is not
+  taken, both must model the skip orbit (not done). The +2 % are the contended L1 weights (duty in place of the
+  simulated window overlap; 34 estimates).
+- **Judged on the device** (hrv_glx 263925, Galaxy, the runs whose pick is 1D, n 10; each pick's configuration equals
+  the measured plan's): simulation mean log(model / measured) -0.0030, rms 0.0798; closed form -0.0030, rms 0.0798
+  (every run within 1e-4). None of the measured 1D runs is in the prefetch's mixed regime. 2D (n 83) and BANDS (n 61)
+  unchanged (+0.0123 / 0.0491, -0.0197 / 0.0332).
+- **Picks**: 1 of 310 non-il moves: qb2 tra_m32 prep, 1D ibw 8 near -> ibw 16 rows (+0.15 %; not measured on QB2; the
+  measured Galaxy tra_m32 pick is unchanged); 5 prices move by at most 0.77 %. The 22 il runs: bit-identical.
+- **Time**: the block loop was not where the 1D planner spends (about 1.5 % of the slow runs' time; door_kresp and
+  the bounds are), so planning time does not move (table row a2, within the Mac's noise).
+
+**Step b1, BANDS: the per-clock setup without its repeated work (exact).** Where a BANDS decode shape spent its time
+(lap timers inside `Sim::run`, glx il_head_m32 prep, 39 runs): the write phase 11.5 of 27 ms, the closed form 4.7,
+channel_rates 2.8, port phases 3.0, the rest a few ms each; glx bias_m32 prep: channel_rates (the rule R walk for every
+new clock, 36 per shape, and credit_extra) about 40 %. Each change below is bit-identical on all 310 non-il and 22 il
+runs:
+- The write phase read only the busiest resource of the DRAM output writes, but rebuilt every member's routes
+  (`write_links`, per estimate) and summed them link by link in std::maps on every clock iteration (and scanned the
+  whole list per member). It is clock-free: `write_load_max` sums the routes once per plan on dense per-link arrays
+  (a route is one run of x hops and one run of y hops; byte counts are whole numbers, so any order gives the same
+  sums) and caches the maximum in the plan (`Plan::wr_mx` replaces `wr_links`).
+- `Sim::closed`'s activation-arrival function A at pass 1 (MC_STARVE, the ring term) was re-evaluated for every
+  candidate window of every member: memoised (it reads only fixed values by then).
+- channel_rates: the rule R walk's structure (`noc::rule_prep`: links in first-seen order, their input ports, each
+  port's flows) built once per reader set and run per channel cap by `noc::rule_run` (dense arrays, the same
+  operations in the same order; `rule_r` = prep + run). Its results are memoised on the cap as the walk uses it
+  (rounded to 1/256 B/clk; the memo was keyed on the unrounded cap). The memo entries and credit_pre's entry are
+  kept on the plan (`Plan::rates`), so the clock iterations no longer rebuild the readers' keys.
+- `bands::layout_ptr`: the layout memo's entry without a copy (shape5, variants and build each copied the whole
+  layout on every call).
+The rates as a function of the channel cap (2.38's suggestion) were not built: under rule R a port's grant is split
+in proportion to its flows' arriving rates, so once a link throttles, a flow's rate is a ratio of affine functions of
+the cap (rational, not piecewise linear; it would be piecewise linear under max-min filling). A walk per distinct cap
+remains, now about 5x cheaper. Times (min of 15 cold plans, one at a time): glx bias_m32 prep 13.6 -> 9.8 ms, glx
+il_head_m32 prep 25.8 -> 13.4 ms, qb2 bias_silu_m32 inplace 10.4 -> 8.6 ms.
+
+**Step c1, the large-M 2D shapes: what limits the branch and bound, and the closed form's own bound (exact).** Count
+of the 2D chooser's estimates (lab patch, one run each): glx l70_ff1_p2k prep 2896 estimates of which 2697 came out at
+or above the threshold best x (1 + TIE) when priced (wasted), glx g31_up_p1k prep 1057 of 1210, glx l8_down_p1k
+inplace 342 of 362, qb2 q27_gateup_p4k inplace 497 of 598; 1618 / 759 / 1924 grids expanded. The wasted ones' prices
+are mostly 10-25 % above their clocked bound: the bound (lb_span, from the simulation era) has compute, the read
+streams and the output, but not the first block's delivery (its multicast and flag), the writer's tail after the last
+block's compute, the slot loops, nor the sender chains' per-block periods, which the closed form (2.37) has. An earlier
+incumbent cannot be used exactly: the walk's order decides the tie band's preference, so a config may be dropped only
+when it provably cannot be picked from where the walk is.
+- `simple_lb` (cost2d.cpp): a lower bound of `simple_span` at any rho, from its own terms: C_last >= the fill + every
+  block's compute + reload, with the fill >= block 0's in0 issue, read at the rows' all-reading rate, multicast and
+  flag, or its in1 read, multicast and flag; C_last >= each sender's first block + (nbt - 2) of its stream period (at
+  rho 0: the all-reading page rate, the least the estimate can use; the in1 block) + 2 blocks' compute; the four slot
+  loops at their rho-0 means, as simple_span applies them; span >= C_last + the writer's tail (the last subblock's
+  activation pass and write; every subblock's write from the first subblock; the output door from the first). Every
+  term is monotone in the page time, which rises with rho, so rho = 0 bounds every rho.
+- `simple_lb_clocked`: its fixed point T = T_lb(clock(busy / T)) (busy as simple_at's), bisected from below as
+  lb_clocked does (h(T) falls with T; the estimate's solve returns T(f) >= T_lb(f) at an f with clock(busy / T) >= f,
+  so it lies at or above the fixed point). Its F_MAX value first, and h(thr) > thr already decides a skip.
+- In `choose_state`: after the old clocked bound passes, a configuration not yet estimated gets this bound (kept on its
+  entry with the threshold it was decided against); at or above the threshold it is not priced.
+Checks: picks and prices bit-identical on all 310 non-il and 22 il runs. A check build that prices every skipped
+configuration anyway (56028 skips over the 332 runs): none priced below the threshold, none below its bound. Times
+(min of 7 cold plans, one at a time): glx l70_ff1_p2k prep 22.4 -> 14.2 ms, glx g31_up_p1k prep 9.1 -> 7.4, glx
+l8_down_p1k inplace 5.7 -> 4.9, qb2 q27_gateup_p4k inplace 12.8 -> 11.5 ms. What still limits these shapes: the grid
+expansions (every configuration of a grid bounded when its bound reaches the front: 30-40 % of the 2D time) and the
+remaining estimates, whose prices still exceed this bound where the period is set by a term the bound takes at its
+floor (the in0 multicast's slowdown by the next block's pages, PF4's m and the RX_S cross terms, the prefetch issue
+paced by the request queue, the rho the estimate converges to).
+
+**Step c2, the 1D chooser: the same skip by the bound at its clock (exact).** The 1D bound (`lower_bound`) is taken at
+F_MAX and without the doors' K_RESP slowdown, while the estimates run at the TDP clock (0.8-1.1 GHz on the 75 W
+Galaxy): most estimates of the p128-p512 shapes come out above the threshold. `lb_at` is lower_bound's terms at any
+AICLK (lower_bound = lb_at(F_MAX)); `lb_above` decides a skip with one evaluation: at T = thr the estimate's activity
+busy / thr gives a clock f_t (busy as simulate's: neither the clock nor the schedule enters it); h(T) = lb_at(clock(busy
+/ T)) falls with T, so h(thr) > thr puts h's fixed point, and so the estimate (its solve returns T(f) >= lb_at(f) at an
+f with clock(busy / T) >= f), above thr. The walk's order and its stop are unchanged; a configuration it would price
+is skipped when h(thr) > thr (strict). The 2D bound of c1 decides the same way (h(thr) > thr first).
+Checks: bit-identical on all 310 non-il and 22 il runs; a check build pricing every skipped configuration anyway
+(1827 skips over the 332 runs): none at or below its threshold (the closest 2.3 % above). glx q27_down_p256 prep
+(instrumented, one run) 130 -> 49 ms; 1D-picked runs' max 74 -> 42 ms.
+
+**Where planning time stands after P8, and the next step.** One run at a time (the suite sequentially, each the first
+plan in its process; the parallel runs of the table above agree within the Mac's noise):
+
+| | 1D median / p90 / max (>10 ms) | BANDS | 2D | all non-il |
+|---|---|---|---|---|
+| P7 64103ee6b0c | 6.6 / 74 / 133 (9) | 7.8 / 14.3 / 137 (29) | 5.7 / 14.8 / 110 (39) | 7.0 / 16.0 / 137 (77) |
+| P8 (after c2) | 6.3 / 30 / 39 (8) | 6.5 / 11.4 / 73 (15) | 4.8 / 13.4 / 48 (30) | 6.0 / 13.2 / 73 (53) |
+
+Device data on the final picks: 1D (n 10) -0.0030 / 0.0798, 2D (n 83) +0.0123 / 0.0491, BANDS (n 61) -0.0197 / 0.0332,
+pairwise order 1702 / 1727 (all as P7); against P7 one non-il pick moved (qb2 tra_m32 prep, a2). The p90 goal (about
+10 ms) is not reached. What the runs above 10 ms still spend (instrumented, the 61 slowest): the 1D planner alongside
+other modes (door_kresp's 32 port-fair solves per layout and clock, its bound and candidate lists: about a third), the
+BANDS per-clock setup (Sim::run's maps and classes, the rule R walk per distinct channel cap), and the 2D grid
+expansions (every configuration of an expanded grid bounded: 563k lb_cfg calls) and the estimates its bound still
+lets through. Next, in order: door_kresp as a closed form judged on device data (no C++-priced record of N14's per-door
+stamps exists; the deterministic KRESP=rr is no better on hrv_glx and not faster); a grid bound with the closed form's
+fill and tail terms (fewer expansions); the BANDS Sim setup per plan rather than per clock (its classes, phases and
+groups depend on the clock only through the channel rates).
 
 ## 3. Rejected or removed: do not retry
 

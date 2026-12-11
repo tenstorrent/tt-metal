@@ -909,52 +909,82 @@ std::vector<double> maxmin_fill(const Flows& flows, const Caps& cap) {
     return rate;
 }
 
-std::vector<double> rule_r(const Flows& flows, const Caps& cap) {
+RulePrep rule_prep(const Flows& flows) {
     const size_t n = flows.size();
     // links in first-seen order; per link its input ports (previous link or the flow's source) with their (flow, hop)
     struct Port {
         std::optional<Link> key;
         std::vector<std::pair<int, int>> fh;  // (flow, index of this link on its route)
     };
-    struct LinkP {
-        double c;
-        std::vector<Port> ports;
-    };
-    std::vector<LinkP> lk;
+    std::vector<std::vector<Port>> lk;
+    RulePrep P;
     std::map<Link, size_t> at;
-    std::vector<std::vector<double>> out(n);  // per flow, its rate out of each link of its route
+    P.off.push_back(0);
     for (size_t f = 0; f < n; ++f) {
         std::optional<Link> prev;
         const auto& rt = flows[f].first;
-        out[f].assign(rt.size(), flows[f].second);
+        P.off.push_back(P.off.back() + uint32_t(rt.size()));
+        P.dem.push_back(flows[f].second);
         for (size_t h = 0; h < rt.size(); ++h) {
             const auto& l = rt[h];
             auto [it, fresh] = at.emplace(l, lk.size());
             if (fresh) {
-                lk.push_back(LinkP{cap.at(l), {}});
+                lk.emplace_back();
+                P.links.push_back(l);
             }
             auto& L = lk[it->second];
             size_t p = 0;
-            while (p < L.ports.size() && L.ports[p].key != prev) {
+            while (p < L.size() && L[p].key != prev) {
                 ++p;
             }
-            if (p == L.ports.size()) {
-                L.ports.push_back(Port{prev, {}});
+            if (p == L.size()) {
+                L.push_back(Port{prev, {}});
             }
-            L.ports[p].fh.emplace_back(int(f), int(h));
+            L[p].fh.emplace_back(int(f), int(h));
             prev = l;
         }
     }
+    P.lport.push_back(0);
+    P.pfh.push_back(0);
+    for (const auto& L : lk) {
+        for (const auto& port : L) {
+            for (const auto& [f, h] : port.fh) {
+                P.fh_f.push_back(f);
+                P.fh_h.push_back(h);
+            }
+            P.pfh.push_back(uint32_t(P.fh_f.size()));
+        }
+        P.lport.push_back(uint32_t(P.pfh.size() - 1));
+    }
+    return P;
+}
+
+std::vector<double> rule_run(const RulePrep& P, const Caps& cap) {
+    const size_t n = P.dem.size(), nl = P.links.size();
+    std::vector<double> c(nl);
+    for (size_t l = 0; l < nl; ++l) {
+        c[l] = cap.at(P.links[l]);
+    }
+    std::vector<double> out(P.off.back());  // per flow, its rate out of each link of its route
+    for (size_t f = 0; f < n; ++f) {
+        for (uint32_t i = P.off[f]; i < P.off[f + 1]; ++i) {
+            out[i] = P.dem[f];
+        }
+    }
+    auto in_of = [&](size_t e) {
+        const int f = P.fh_f[e], h = P.fh_h[e];
+        return h == 0 ? P.dem[size_t(f)] : out[P.off[size_t(f)] + uint32_t(h - 1)];
+    };
     std::vector<double> offer, grant;
     std::vector<size_t> ord;
     for (int pass = 0; pass < 200; ++pass) {
         bool changed = false;
-        for (const auto& L : lk) {
-            const size_t np = L.ports.size();
+        for (size_t li = 0; li < nl; ++li) {
+            const uint32_t p0 = P.lport[li], np = P.lport[li + 1] - p0;
             offer.assign(np, 0.0);
-            for (size_t p = 0; p < np; ++p) {
-                for (const auto& [f, h] : L.ports[p].fh) {
-                    offer[p] += h == 0 ? flows[size_t(f)].second : out[size_t(f)][size_t(h - 1)];
+            for (uint32_t p = 0; p < np; ++p) {
+                for (uint32_t e = P.pfh[p0 + p]; e < P.pfh[p0 + p + 1]; ++e) {
+                    offer[p] += in_of(e);
                 }
             }
             // water-fill the capacity over the ports' offers
@@ -962,19 +992,18 @@ std::vector<double> rule_r(const Flows& flows, const Caps& cap) {
             std::iota(ord.begin(), ord.end(), 0);
             std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return offer[a] < offer[b]; });
             grant.assign(np, 0.0);
-            double left = L.c;
+            double left = c[li];
             for (size_t i = 0; i < np; ++i) {
                 const size_t p = ord[i];
                 const double share = left / double(np - i);
                 grant[p] = std::min(offer[p], share);
                 left -= grant[p];
             }
-            for (size_t p = 0; p < np; ++p) {
+            for (uint32_t p = 0; p < np; ++p) {
                 const double k = offer[p] > 0.0 && grant[p] < offer[p] ? grant[p] / offer[p] : 1.0;
-                for (const auto& [f, h] : L.ports[p].fh) {
-                    const double in = h == 0 ? flows[size_t(f)].second : out[size_t(f)][size_t(h - 1)];
-                    const double v = in * k;
-                    double& o = out[size_t(f)][size_t(h)];
+                for (uint32_t e = P.pfh[p0 + p]; e < P.pfh[p0 + p + 1]; ++e) {
+                    const double v = in_of(e) * k;
+                    double& o = out[P.off[size_t(P.fh_f[e])] + uint32_t(P.fh_h[e])];
                     if (std::abs(v - o) > 1e-12 * std::max(1.0, std::abs(o))) {
                         changed = true;
                     }
@@ -988,10 +1017,12 @@ std::vector<double> rule_r(const Flows& flows, const Caps& cap) {
     }
     std::vector<double> r(n, 0.0);
     for (size_t f = 0; f < n; ++f) {
-        r[f] = out[f].empty() ? flows[f].second : out[f].back();
+        r[f] = P.off[f + 1] == P.off[f] ? P.dem[f] : out[P.off[f + 1] - 1];
     }
     return r;
 }
+
+std::vector<double> rule_r(const Flows& flows, const Caps& cap) { return rule_run(rule_prep(flows), cap); }
 
 double level(double cap, const std::vector<double>& others) {
     double left = cap;

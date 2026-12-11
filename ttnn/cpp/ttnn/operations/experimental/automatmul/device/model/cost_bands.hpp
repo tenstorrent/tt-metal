@@ -14,6 +14,7 @@
 #include <array>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -105,6 +106,7 @@ struct McRes {
     std::set<std::pair<int, int>> soft, xc;
 };
 
+struct PlanRates;  // P8: channel_rates' clock-free parts, cached on the plan (cost_bands.cpp)
 // One built BANDS variant (_cost_bands.build's dict) plus the state the clock iterations carry (pl["_ub"], _mc_res).
 struct Plan {
     bands::Shape5 sh;
@@ -128,12 +130,12 @@ struct Plan {
     std::optional<McRes> mc_res;
     // BSM (FWD_OVERLAP): the previous iteration's forward rounds, core -> [(round, (start, end))] in insertion order
     std::optional<std::map<Core, std::vector<std::pair<uint32_t, std::pair<double, double>>>>> fwd_iv;
-    // BSM2: the DRAM output writes' resources per member (write_links; cached), insertion-ordered
-    using WrLinks = std::vector<std::pair<Core, std::vector<std::pair<noc::Link, double>>>>;
-    std::optional<WrLinks> wr_links;
+    // BSM2: the DRAM output writes' busiest resource, bytes (write_load_max; cached)
+    std::optional<double> wr_mx;
     // ISR-5: an L1-sharded output's geometry (build: epi.out_geo when out_l1) and its writes' NoC0 links (out_l1_links)
     std::optional<OutGeo> out_geo;
     std::optional<std::map<Core, std::map<noc::Link, double>>> ol_links;
+    mutable std::shared_ptr<PlanRates> rates;
 };
 
 // the traced period of the same launch with nothing to run (us), the replay share excluded (BSM launch_floor)

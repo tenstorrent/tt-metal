@@ -93,7 +93,8 @@ std::vector<BandsVariant> BandsPlanner::variants(
     std::vector<bool> compacts = can_c ? std::vector<bool>{false, true} : std::vector<bool>{false};
     std::vector<BandsVariant> out;
     for (bool comp : compacts) {
-        const auto lay = bands::layout(w_, ks > 1 ? ks : P, cs, comp);
+        const auto layp = bands::layout_ptr(w_, ks > 1 ? ks : P, cs, comp);
+        const auto& lay = *layp;
         if (!lay) {
             continue;
         }

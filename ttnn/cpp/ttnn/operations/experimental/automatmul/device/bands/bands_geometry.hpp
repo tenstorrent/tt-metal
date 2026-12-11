@@ -10,6 +10,7 @@
 #include <array>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <utility>
@@ -70,6 +71,8 @@ bool compact_allowed(const WeightLayout& w);
 std::pair<uint32_t, std::pair<int, int>> rd_cost(const WeightLayout& w, uint32_t bank, const Core& core);
 // layout(P, cs, compact); nullopt if P bands do not fit
 std::optional<Layout> layout(const WeightLayout& w, uint32_t P, uint32_t cs, bool compact);
+// P8: the same layout from the per-thread memo without a copy (the planner's callers)
+std::shared_ptr<const std::optional<Layout>> layout_ptr(const WeightLayout& w, uint32_t P, uint32_t cs, bool compact);
 uint32_t cb_budget5(std::optional<uint32_t> l1b_kb, std::optional<uint32_t> cb_room);
 std::optional<Shape5> shape5(
     const WeightLayout& w,

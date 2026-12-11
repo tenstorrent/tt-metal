@@ -152,6 +152,18 @@ std::vector<double> maxmin_fill(const Flows& flows, const Caps& cap = {});
 // routes from the flows' demands; on a torus a link can sit downstream of itself through other flows, so the walk
 // repeats until no rate changes (rates only fall: it settles). -> each flow's rate out of its last link
 std::vector<double> rule_r(const Flows& flows, const Caps& cap = {});
+// P8: rule_r's structure (links in first-seen order, their input ports, each port's (flow, hop) pairs) built once for a
+// set of flows, run for any caps with the same operations in the same order (rule_r = rule_prep + rule_run)
+struct RulePrep {
+    std::vector<Link> links;
+    std::vector<uint32_t> lport;    // per link: its first port (links + 1 entries)
+    std::vector<uint32_t> pfh;      // per port: its first (flow, hop) entry (ports + 1 entries)
+    std::vector<int32_t> fh_f, fh_h;
+    std::vector<uint32_t> off;      // per flow: its first out slot (flows + 1 entries)
+    std::vector<double> dem;        // per flow: its demand
+};
+RulePrep rule_prep(const Flows& flows);
+std::vector<double> rule_run(const RulePrep& p, const Caps& cap = {});
 double level(double cap, const std::vector<double>& others_sorted);
 // paths / sizes in the caller's order -> (time the last flow lands, landing time per flow; -1 for flows of 0 bytes)
 std::pair<double, std::vector<double>> portfair_finish(
