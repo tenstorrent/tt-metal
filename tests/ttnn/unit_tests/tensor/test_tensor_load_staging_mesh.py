@@ -10,10 +10,17 @@ import torch
 import ttnn
 
 
+def skip_unless_loads_stage(device):
+    # Without pinnable host memory a large load takes the mapped path, so a staging test would pass without staging.
+    if not ttnn._ttnn.tensor._can_stage_loads(device):
+        pytest.skip("this device cannot pin host memory, so large loads are not staged")
+
+
 @pytest.mark.parametrize("mesh_device", [pytest.param((1, 2), id="1x2")], indirect=True)
 def test_concurrent_large_loads_onto_two_submeshes(tmp_path, mesh_device):
     # Large loads onto different devices each have their own staging buffers but share the reader threads.
     # Loading onto two submeshes from two threads at once must still give each load its own file's bytes.
+    skip_unless_loads_stage(mesh_device)
     submeshes = mesh_device.create_submeshes(ttnn.MeshShape(1, 1))[:2]
     shape = (1, 1, 1024, 9216)  # 36 MiB of float32, so every load is staged
     expected = []
@@ -52,6 +59,7 @@ def test_consecutive_sharded_loads_of_same_layout(tmp_path, mesh_device):
     # Files with the same shape and data type fit the staging buffers of the previous load exactly, so each load
     # reuses them as they are. Loading different files of one layout back to back, each split across the mesh,
     # catches a load that returns the previous file's bytes.
+    skip_unless_loads_stage(mesh_device)
     shape = (1, 1, 2048, 9216)  # 72 MiB of float32, 36 MiB per device, so every load is staged
     files = []
     for i in range(2):

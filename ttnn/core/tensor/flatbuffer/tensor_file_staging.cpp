@@ -29,6 +29,7 @@
 #include <tt-metalium/memory/buffer/host_buffer.hpp>
 #include <tt-metalium/memory/utils/memory_pin.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
 
 #include "tensor/flatbuffer/tensor_flatbuffer.hpp"
@@ -259,6 +260,7 @@ std::optional<Tensor> load_tensor_file_staged(
         return std::nullopt;
     }
 
+    log_debug(tt::LogMetal, "Staging {} bytes in {} shards from \"{}\"", staged_bytes, extents.size(), file_name);
     auto& staging = staging_for(*device);
     std::lock_guard lock(staging.mutex);
     // Slots beyond this load's shards, and buffers larger than its shards need, would otherwise stay allocated and

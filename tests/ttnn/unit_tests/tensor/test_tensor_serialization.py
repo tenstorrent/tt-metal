@@ -16,6 +16,12 @@ from tests.ttnn.utils_for_testing import tt_dtype_to_torch_dtype, TORCH_INTEGER_
 pytestmark = pytest.mark.use_module_device
 
 
+def skip_unless_loads_stage(device):
+    # Without pinnable host memory a large load takes the mapped path, so a staging test would pass without staging.
+    if not ttnn._ttnn.tensor._can_stage_loads(device):
+        pytest.skip("this device cannot pin host memory, so large loads are not staged")
+
+
 @pytest.mark.parametrize("shape", [(2, 3, 64, 96)])
 @pytest.mark.parametrize(
     "tt_dtype",
@@ -86,6 +92,7 @@ def test_consecutive_large_loads_do_not_reuse_stale_staging(tmp_path, device):
     # Large loads onto a device reuse one set of staging buffers. Loading files of different sizes and data
     # types back to back, then the first one again, catches a load that returns another file's bytes or a
     # buffer still typed or sized for a previous file.
+    skip_unless_loads_stage(device)
     cases = [
         ((1, 1, 1024, 9216), torch.float32, ttnn.float32),  # 36 MiB
         ((1, 1, 2048, 10240), torch.bfloat16, ttnn.bfloat16),  # 40 MiB
@@ -109,6 +116,7 @@ def test_consecutive_large_loads_do_not_reuse_stale_staging(tmp_path, device):
 def test_large_load_after_releasing_staging(tmp_path, device):
     # Releasing the staging buffers between large loads must leave later loads correct, and releasing twice or
     # before any load is harmless.
+    skip_unless_loads_stage(device)
     ttnn.release_load_staging(device)
     shape = (1, 1, 1024, 9216)  # 36 MiB of float32, so the load is staged
     expected = torch.arange(shape[-1] * shape[-2], dtype=torch.float32).reshape(shape)
