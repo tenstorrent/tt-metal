@@ -962,7 +962,11 @@ uint64_t native_tensor_scalar_ring_bytes(
     const tt::DataFormat df = datatype_to_dataformat_converter(dtype);
     const tt::DataFormat scalar_df = datatype_to_dataformat_converter(native_scalar_dtype(is_sfpu, dtype));
     const NativeConfig config = resolve_native_config(
-        tuning, {.inputs = true, .output = true, .sfpu = is_sfpu, .dst_32bit = native_dst_32bit(df, scalar_df, df)});
+        tuning,
+        {.inputs = true,
+         .output = true,
+         .dst_slots_per_tile = is_sfpu ? kNativeSfpuDstSlots : kNativeFpuDstSlots,
+         .dst_32bit = native_dst_32bit(df, scalar_df, df)});
     const NativeRingEntries entries = native_ring_entries(config);
     return static_cast<uint64_t>(tile.get_tile_size(df)) * (entries.in + entries.out) +
            static_cast<uint64_t>(tile.get_tile_size(scalar_df)) * entries.value;
