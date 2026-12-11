@@ -112,6 +112,7 @@ public:
     [[nodiscard]] ContextPtr duplicate() const override;
     [[nodiscard]] ContextPtr split(Color color, Key key) const override;
     [[nodiscard]] ContextPtr create_sub_context(ttsl::Span<int> ranks) const override;
+    [[nodiscard]] ContextPtr create_sub_context(ttsl::Span<int> ranks, std::string_view tag) const override;
     void abort(int error_code) const override;
     void revoke_and_shrink() override;
     [[nodiscard]] bool is_revoked() override;
@@ -126,6 +127,10 @@ public:
     const MPI_Group& group() const { return group_; }
 
 private:
+    // The context of `ranks`: made with MPI_Comm_create_group under tag 0 on comm_ when `string_tag` is null, else with
+    // MPI_Comm_create_from_group under it.
+    [[nodiscard]] ContextPtr make_sub_context(ttsl::Span<int> ranks, const char* string_tag) const;
+
     MPI_Comm comm_{MPI_COMM_NULL};
     MPI_Group group_{MPI_GROUP_NULL};
     int rank_{0};

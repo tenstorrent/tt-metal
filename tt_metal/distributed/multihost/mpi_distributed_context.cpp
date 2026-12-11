@@ -25,6 +25,13 @@
 #define OMPI_HAS_ULFM 0
 #endif
 
+// MPI_Comm_create_from_group is MPI 4; Open MPI 5 provides it while still reporting MPI_VERSION 3.
+#if MPI_VERSION >= 4 || (defined(OMPI_MAJOR_VERSION) && OMPI_MAJOR_VERSION >= 5)
+#define TT_HAS_MPI_COMM_CREATE_FROM_GROUP 1
+#else
+#define TT_HAS_MPI_COMM_CREATE_FROM_GROUP 0
+#endif
+
 namespace tt::tt_metal::distributed::multihost {
 
 namespace {
@@ -607,23 +614,48 @@ ContextPtr MPIContext::split(Color color, Key key) const {
     return std::make_shared<MPIContext>(split_comm);
 }
 
-ContextPtr MPIContext::create_sub_context(ttsl::Span<int> ranks) const {
+ContextPtr MPIContext::make_sub_context(ttsl::Span<int> ranks, const char* string_tag) const {
     MPI_Group sub_grp = MPI_GROUP_NULL;
     MPI_Comm sub_comm = MPI_COMM_NULL;
-
     MPI_CHECK(MPI_Group_incl(group_, static_cast<int>(ranks.size()), ranks.data(), &sub_grp));
-    if (MPI_Comm_create_group(comm_, sub_grp, 0 /*tag*/, &sub_comm) != MPI_SUCCESS) {
-        // sub_comm is not valid, we are not in the group
-        MPI_Group_free(&sub_grp);
-        throw MPIDistributedException(rank(), MPI_ERR_GROUP, "MPI_Comm_create_group failed: not in the group");
-    }
-    if (sub_comm == MPI_COMM_NULL) {
-        // we are not in the group
-        MPI_Group_free(&sub_grp);
-        throw MPIDistributedException(rank(), MPI_ERR_GROUP, "MPI_Comm_create_group returned empty comm");
+    const char* call = "MPI_Comm_create_group";
+    int rc = MPI_SUCCESS;
+    if (string_tag == nullptr) {
+        rc = MPI_Comm_create_group(comm_, sub_grp, 0 /*tag*/, &sub_comm);
+    } else {
+#if TT_HAS_MPI_COMM_CREATE_FROM_GROUP
+        // Agrees on the communicator through the runtime, under the string tag, not with point-to-point messages on
+        // comm_ as MPI_Comm_create_group does, so it cannot match a message sent between the members.
+        call = "MPI_Comm_create_from_group";
+        rc = MPI_Comm_create_from_group(sub_grp, string_tag, MPI_INFO_NULL, MPI_ERRORS_RETURN, &sub_comm);
+#endif
     }
     MPI_Group_free(&sub_grp);
+    if (rc != MPI_SUCCESS) {
+        throw MPIDistributedException(rank(), rc, std::string(call) + " failed");
+    }
+    if (sub_comm == MPI_COMM_NULL) {
+        throw MPIDistributedException(rank(), MPI_ERR_GROUP, std::string(call) + " returned empty comm");
+    }
     return std::make_shared<MPIContext>(sub_comm);
+}
+
+ContextPtr MPIContext::create_sub_context(ttsl::Span<int> ranks) const { return make_sub_context(ranks, nullptr); }
+
+ContextPtr MPIContext::create_sub_context(ttsl::Span<int> ranks, std::string_view tag) const {
+#if TT_HAS_MPI_COMM_CREATE_FROM_GROUP
+    TT_FATAL(
+        !tag.empty() && tag.size() < MPI_MAX_STRINGTAG_LEN,
+        "create_sub_context: the tag must be 1 to {} characters, got {}",
+        MPI_MAX_STRINGTAG_LEN - 1,
+        tag.size());
+    const std::string tag_string(tag);  // NUL-terminated for MPI
+    return make_sub_context(ranks, tag_string.c_str());
+#else
+    TT_THROW(
+        "create_sub_context with a tag needs MPI_Comm_create_from_group (MPI 4 or Open MPI 5), which this MPI library "
+        "lacks; use create_sub_context(ranks)");
+#endif
 }
 
 void MPIContext::translate_ranks_to_other_ctx(

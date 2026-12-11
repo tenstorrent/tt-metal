@@ -31,6 +31,7 @@
 #include <llrt/tt_cluster.hpp>
 #include "impl/context/metal_context.hpp"
 #include <tt-logger/tt-logger.hpp>
+#include <array>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -404,6 +405,78 @@ TEST(MpiSubContext, OwnerRankRejectsSplitJob) {
     auto mesh = MeshDevice::create(MeshDeviceConfig(MetalContext::instance().get_system_mesh().shape()));
     EXPECT_ANY_THROW(experimental::get_owner_rank(*mesh, MeshCoordinate::zero_coordinate(mesh->shape().dims())));
     mesh->close();
+}
+
+// create_sub_context(ranks, tag): the members agree on the new context under a string tag instead of with
+// point-to-point messages under tag 0, so a tag-0 message outstanding between them reaches its receiver as sent. These
+// tests need no devices and run in any launch: in CI, the split launch above, where the current world has 2 ranks and
+// the job world 4; on one rank, only the list checks run.
+TEST(MpiSubContext, CreateSubContextWithTagLeavesPendingMessagesAlone) {
+    const auto& world = multihost::DistributedContext::get_current_world();
+    if (*world->size() < 2) {
+        GTEST_SKIP() << "needs two ranks or more";
+    }
+    // Rank 1 sends rank 0 a tag-0 message that rank 0 receives only after both make the sub-context. Made with
+    // create_sub_context(ranks), the creation can take that message and leave one of its own in its place.
+    const int me = *world->rank();
+    std::array<int, 2> members = {0, 1};
+    std::array<int, 4> sent = {111, 222, 333, 444};
+    std::array<int, 4> received = {0, 0, 0, 0};
+    multihost::RequestPtr pending;
+    if (me == 1) {
+        pending = world->isend(
+            ttsl::as_writable_bytes(ttsl::Span<int>(sent.data(), sent.size())), multihost::Rank{0}, multihost::Tag{0});
+    }
+    if (me < 2) {
+        auto sub = world->create_sub_context({members.data(), members.size()}, "tt-metal.test.sub-context-tag");
+        EXPECT_EQ(*sub->size(), 2);
+        EXPECT_EQ(*sub->rank(), me);
+        int one = 1;
+        int sum = 0;
+        sub->all_reduce(ttsl::Span<int>(&one, 1), ttsl::Span<int>(&sum, 1), multihost::ReduceOp::SUM);
+        EXPECT_EQ(sum, 2);
+    }
+    if (me == 0) {
+        world->recv(
+            ttsl::as_writable_bytes(ttsl::Span<int>(received.data(), received.size())),
+            multihost::Rank{1},
+            multihost::Tag{0});
+        EXPECT_EQ(received, sent);
+    }
+    if (pending) {
+        (void)pending->wait();
+    }
+    world->barrier();
+}
+
+TEST(MpiSubContext, CreateSubContextWithTagOfSomeRanksOnly) {
+    // Only the listed ranks call it: in the job world, ranks 1 and 2 make a context while the others take no part.
+    auto job_world = multihost::DistributedContext::get_world_context();
+    if (*job_world->size() < 3) {
+        GTEST_SKIP() << "needs three ranks or more";
+    }
+    const int me = *job_world->rank();
+    std::array<int, 2> members = {1, 2};
+    if (me == 1 || me == 2) {
+        auto sub = job_world->create_sub_context({members.data(), members.size()}, "tt-metal.test.sub-context-some");
+        EXPECT_EQ(*sub->size(), 2);
+        EXPECT_EQ(*sub->rank(), me - 1);
+        sub->barrier();
+    }
+    job_world->barrier();
+}
+
+TEST(MpiSubContext, CreateSubContextWithTagNumbersRanksInListOrder) {
+    const auto& world = multihost::DistributedContext::get_current_world();
+    const int size = *world->size();
+    std::vector<int> reversed(size);
+    for (int i = 0; i < size; ++i) {
+        reversed[i] = size - 1 - i;
+    }
+    auto sub = world->create_sub_context({reversed.data(), reversed.size()}, "tt-metal.test.sub-context-order");
+    EXPECT_EQ(*sub->size(), size);
+    EXPECT_EQ(*sub->rank(), size - 1 - *world->rank());
+    world->barrier();
 }
 
 }  // namespace tt::tt_metal::distributed

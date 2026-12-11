@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <tt_stl/strong_type.hpp>
 #include <tt_stl/span.hpp>
 #include <cstddef>
@@ -253,6 +254,14 @@ public:
     [[nodiscard]] virtual ContextPtr duplicate() const = 0;
     [[nodiscard]] virtual ContextPtr split(Color color, Key key) const = 0;
     [[nodiscard]] virtual ContextPtr create_sub_context(ttsl::Span<int> ranks) const = 0;
+    // Like create_sub_context(ranks), but the listed ranks agree on the new context under `tag`, a string in a name
+    // space of its own, instead of with point-to-point messages under tag 0 on this context, so point-to-point
+    // messages outstanding between the members cannot be taken by the creation or corrupt it. A blocking send whose
+    // receive is posted only after the creation must still not be pending: as with any collective, the sender then
+    // waits for the receiver and the receiver for the creation. It costs more (milliseconds rather than microseconds:
+    // the MPI library goes through the process launcher), so it suits contexts made rarely. Every listed rank passes
+    // the same tag. Needs MPI_Comm_create_from_group (MPI 4, or Open MPI 5) and throws without it.
+    [[nodiscard]] virtual ContextPtr create_sub_context(ttsl::Span<int> ranks, std::string_view tag) const = 0;
     virtual void translate_ranks_to_other_ctx(
         ttsl::Span<int> ranks, const ContextPtr& other_ctx, ttsl::Span<int> translated_ranks) const = 0;
     //--- Error handling -----------------------------------------------------
