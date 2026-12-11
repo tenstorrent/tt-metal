@@ -75,7 +75,7 @@ def get_valid_formats_dest_acc():
     ]
 
 
-def _operands(mathop: MathOperation, torch_format) -> tuple:
+def _operands(torch_format) -> tuple:
     """Three operands of NUM_SECTIONS tiles each, with ranges that keep a row left unprocessed, or
     computed from another row or face, far outside the comparison tolerance."""
     count = NUM_SECTIONS * TILE_ELEMENTS
@@ -87,12 +87,8 @@ def _operands(mathop: MathOperation, torch_format) -> tuple:
 
     src_a = uniform(-8.0, 8.0)
     src_b = uniform(-8.0, 8.0)
-    if mathop == MathOperation.SfpuLerp:
-        # Weight: inside (0, 1) and extrapolating past 1.
-        src_c = uniform(0.25, 1.75)
-    else:
-        # Addend of mac.
-        src_c = uniform(16.0, 32.0)
+    # Addend of mac.
+    src_c = uniform(16.0, 32.0)
     return src_a, src_b, src_c
 
 
@@ -164,7 +160,7 @@ def test_sfpu_mac_after_hifi_init_quasar(mathop, math_fidelity, formats_dest_acc
     dest_acc = format_variant.dest_acc
     unpack_to_dest = format_variant.unpack_to_dest
 
-    src_a, src_b, src_c = _operands(mathop, format_dict[formats.input_format])
+    src_a, src_b, src_c = _operands(format_dict[formats.input_format])
     src_A = _section_interleaved(src_a, src_b, src_c)
     tile_cnt_A = NUM_SECTIONS * OPERAND_TILES
 
@@ -223,18 +219,17 @@ def test_sfpu_mac_after_hifi_init_quasar(mathop, math_fidelity, formats_dest_acc
         max_ulp=0 if formats.output_format == DataFormat.Float16_b else None,
     ), "Assert against golden failed"
 
-    if mathop == MathOperation.SfpuMac:
-        math_elf = (
-            TestConfig.ARTEFACTS_DIR
-            / configuration.test_name
-            / configuration.variant_id
-            / "elf"
-            / "math.elf"
-        )
-        expected = _MAC_RECORD_BODY[dest_acc]
-        windows = _mac_record_windows(math_elf)
-        assert windows, f"no recording replay in {math_elf}"
-        for length, body in windows:
-            assert (
-                Counter(body) == expected and body[-1] == "sfpstore"
-            ), f"mac_init records {length} instructions, but they are not its two-row body: {body}"
+    math_elf = (
+        TestConfig.ARTEFACTS_DIR
+        / configuration.test_name
+        / configuration.variant_id
+        / "elf"
+        / "math.elf"
+    )
+    expected = _MAC_RECORD_BODY[dest_acc]
+    windows = _mac_record_windows(math_elf)
+    assert windows, f"no recording replay in {math_elf}"
+    for length, body in windows:
+        assert (
+            Counter(body) == expected and body[-1] == "sfpstore"
+        ), f"mac_init records {length} instructions, but they are not its two-row body: {body}"

@@ -85,9 +85,8 @@ inline void eltwise_di_binary_func(
 //----------------------
 // Phase-major HiFi ELWMUL, shared by the plain, dest-reuse and broadcast paths.
 //
-// The MOP of a HiFi multiply used to issue every fidelity phase of a row group before it started the next row group, so each later phase needed the dest rows
-// the previous phase had just written and the math thread stalled on its own dest writes. Phase-major order gives every row group phase 0, then every row group
-// phase 1, and so on, so a dependent phase follows its producer after a whole pass of row groups.
+// Phase-major order gives every row group phase 0, then every row group phase 1, and so on, so a dependent phase follows its producer after a whole pass
+// of row groups instead of stalling on the dest rows the previous phase has just written.
 // Only the shape differs per path: a pass covers the whole tile (plain, scalar broadcast) or one face (dest reuse, row/column broadcast).
 //----------------------
 
