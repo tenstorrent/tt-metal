@@ -59,9 +59,10 @@ for suffix in a b; do
     container="$network-$suffix"
     ssh-keygen -q -t ed25519 -N '' -f "$work/$node"
     docker run -d --init --name "$container" --hostname "$node" --network "$network" --network-alias "$node" \
-        "${checkout[@]}" -v "$work/id_ed25519.pub:/run/sc4_authorized_keys:ro" -v "$work/$node:/run/sc4_host_key:ro" \
+        "${checkout[@]}" -v "$work/$node:/run/sc4_host_key:ro" \
         --user 0:0 --workdir /opt/tt --entrypoint /usr/sbin/sshd "$image" -D -e -h /run/sc4_host_key \
         -o AuthorizedKeysFile=/run/sc4_authorized_keys -o PasswordAuthentication=no -o PermitRootLogin=prohibit-password
+    docker cp "$work/id_ed25519.pub" "$container:/run/sc4_authorized_keys"
     ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$container")
     awk -v hosts="$node,$ip" '{print hosts, $1, $2}' "$work/$node.pub" >> "$work/known_hosts"
 done
