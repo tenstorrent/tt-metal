@@ -1218,6 +1218,21 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
 
     auto op_type = operation_attributes.binary_op_type;
 
+    // fp32 dest accumulation must be enabled whenever any input or output is fp32, otherwise
+    // loading fp32 tiles into a DST configured for bf16 produces tile-aligned corruption
+    // for broadcast multiply (issue 43196). It also bounds the number of tiles a compute batch may
+    // hold in DST (below), and picks the DEST format of the where kernels' defines.
+    const bool fp32_dest_acc_en =
+        c_data_format == tt::DataFormat::UInt32 || c_data_format == tt::DataFormat::Int32 ||
+        c_data_format == tt::DataFormat::Float32 || a_data_format == tt::DataFormat::Float32 ||
+        b_data_format == tt::DataFormat::Float32 ||
+        (a_data_format == tt::DataFormat::Int32 && b_data_format == tt::DataFormat::Int32) ||
+        (a_data_format == tt::DataFormat::UInt32 && b_data_format == tt::DataFormat::UInt32) ||
+        // Quant SFPU kernels compute on the fp32 input in DST; keep fp32 dest
+        // accumulation regardless of the (possibly narrow, e.g. uint8) output format.
+        operation_attributes.is_quant_op ||
+        CMAKE_UNIQUE_NAMESPACE::is_int8_sub(operation_attributes.binary_op_type, a_dtype) || uint8_out_typecast;
+
     // TODO: when handling mixed types, we must identify the appropriate dtype and pass it here to define the respective
     // LLK APIs
     const auto& op_params = operation_attributes.op_params;
@@ -1225,7 +1240,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
                                ? OpConfig(op_type, std::in_place_type<OpConfig::SfpuBinaryOp>, a_dtype, op_params)
                                : OpConfig(op_type, std::in_place_type<OpConfig::FpuBinaryOp>, a_dtype, op_params);
 
-    auto compute_kernel_defines = op_config.as_defines(a_dtype);
+    auto compute_kernel_defines = op_config.as_defines(a_dtype, fp32_dest_acc_en);
 
     // Quant/requant round to nearest even for every output dtype. The init picks the clamp range:
     // [0, 255] for uint8 and [-128, 127] otherwise. The packer narrows the int32 SFPU result to uint8.
@@ -1321,21 +1336,6 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
             op_type);
     }
 
-    // fp32 dest accumulation must be enabled whenever any input or output is fp32, otherwise
-    // loading fp32 tiles into a DST configured for bf16 produces tile-aligned corruption
-    // for broadcast multiply (issue 43196). Computed here because it also bounds the number of
-    // tiles a compute batch may hold in DST (below), not only the compute kernel config.
-    const bool fp32_dest_acc_en =
-        c_data_format == tt::DataFormat::UInt32 || c_data_format == tt::DataFormat::Int32 ||
-        c_data_format == tt::DataFormat::Float32 || a_data_format == tt::DataFormat::Float32 ||
-        b_data_format == tt::DataFormat::Float32 ||
-        (a_data_format == tt::DataFormat::Int32 && b_data_format == tt::DataFormat::Int32) ||
-        (a_data_format == tt::DataFormat::UInt32 && b_data_format == tt::DataFormat::UInt32) ||
-        // Quant SFPU kernels compute on the fp32 input in DST; keep fp32 dest
-        // accumulation regardless of the (possibly narrow, e.g. uint8) output format.
-        operation_attributes.is_quant_op ||
-        CMAKE_UNIQUE_NAMESPACE::is_int8_sub(operation_attributes.binary_op_type, a_dtype) || uint8_out_typecast;
-
     // Determine max tiles per cycle based on sharding and output data type
     // Multi-tile processing only enabled when all tensors are sharded
     uint32_t num_tiles_per_cycle = 1;  // Conservative default
@@ -1416,14 +1416,26 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
 
     // On Blackhole, MOVB2D into an FP32 Dst corrupts non-32-bit sources, so ROW broadcasts fall back.
     // SCALAR takes ELWADD under an FP32 Dst, which loses NaN and -0.0, so it keeps the reader broadcast too.
+    // Wormhole's ROW broadcast also corrupts results in that mode for bfloat16, bfloat8_b and bfloat4_b
+    // sources, so those fall back too (#68023). is_llk_bcast only takes inputs of one dtype; under fp32
+    // DEST (e.g. a float32 output) those three were measured wrong, and float32, int32, uint32 and
+    // uint16 pairs correct. The LLK cause is not identified yet, so the condition is the measured one:
+    // the source format, not the op.
     if (use_llk_bcast && fp32_dest_acc_en) {
+        auto sbt = operation_attributes.subtile_broadcast_type;
+        const bool row_bcast = sbt == SubtileBroadcastType::ROW_A || sbt == SubtileBroadcastType::ROW_B ||
+                               sbt == SubtileBroadcastType::ROW_A_COL_B || sbt == SubtileBroadcastType::ROW_B_COL_A;
         if (arch == tt::ARCH::BLACKHOLE) {
-            auto sbt = operation_attributes.subtile_broadcast_type;
             bool falls_back =
-                (sbt == SubtileBroadcastType::SCALAR_A || sbt == SubtileBroadcastType::SCALAR_B ||
-                 sbt == SubtileBroadcastType::ROW_A || sbt == SubtileBroadcastType::ROW_B ||
-                 sbt == SubtileBroadcastType::ROW_A_COL_B || sbt == SubtileBroadcastType::ROW_B_COL_A);
+                row_bcast || sbt == SubtileBroadcastType::SCALAR_A || sbt == SubtileBroadcastType::SCALAR_B;
             if (falls_back) {
+                use_llk_bcast = false;
+            }
+        } else if (arch == tt::ARCH::WORMHOLE_B0 && row_bcast) {
+            const auto is_16_bit_float = [](tt::DataFormat df) {
+                return df == tt::DataFormat::Float16_b || df == tt::DataFormat::Bfp8_b || df == tt::DataFormat::Bfp4_b;
+            };
+            if (is_16_bit_float(a_data_format) || is_16_bit_float(b_data_format)) {
                 use_llk_bcast = false;
             }
         }
@@ -1693,15 +1705,9 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
         if (fill_with_value_int && compute_kernel != CMAKE_UNIQUE_NAMESPACE::KernelName::ComputeNoBcast) {
             compute_kernel_defines["FILL_WITH_VALUE_INT"] = "1";
         }
-        // where_tile<DataFormat::X> selector — mirrors get_sfpu_init_fn(WHERE, a_dtype)
-        // in binary_ng_utils.cpp so the eltwise_chain `Where` element can pick the
-        // exact same DataFormat the legacy BINARY_SFPU_OP macro baked in.
-        // Match DEST: with fp32 DEST (e.g. a float32 output), bf16 inputs are held as Float32.
-        const char* where_df = (a_dtype == DataType::INT32)                         ? "Int32"
-                               : (a_dtype == DataType::UINT32)                      ? "UInt32"
-                               : (a_dtype == DataType::FLOAT32 || fp32_dest_acc_en) ? "Float32"
-                                                                                    : "Float16_b";
-        compute_kernel_defines["WHERE_DATA_FORMAT"] = where_df;
+        // where_tile<DataFormat::X> selector for the eltwise_chain `Where` element; the same format as the
+        // BINARY_SFPU_OP define from as_defines.
+        compute_kernel_defines["WHERE_DATA_FORMAT"] = where_data_format(a_dtype, fp32_dest_acc_en);
     }
     compute_kernel_defines["WHERE_TTS"] = (op_type == BinaryOpType::WHERE_TTS) ? "1" : "0";
     compute_kernel_defines["WHERE_TST"] = (op_type == BinaryOpType::WHERE_TST) ? "1" : "0";

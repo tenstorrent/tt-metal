@@ -109,7 +109,7 @@ struct OpConfig {
         std::optional<DataType> dtype = std::nullopt,
         const std::optional<binary::BinaryOpParams>& op_params = std::nullopt);
 
-    std::map<std::string, std::string> as_defines(DataType dtype) const;
+    std::map<std::string, std::string> as_defines(DataType dtype, bool fp32_dest_acc_en) const;
 
     std::optional<unary::UnaryOpType> process_lhs;
     std::optional<unary::UnaryOpType> process_rhs;
@@ -128,6 +128,9 @@ void add_activation_defines(
     unary::utils::RuntimeScalars* runtime_scalars = nullptr);
 
 std::uint32_t pack_scalar_runtime_arg(unary::ScalarVariant scalar, DataType dtype, bool is_quant_op);
+
+// The DataFormat where_tile is instantiated with for inputs of dtype: DEST's format, so Float32 under fp32 DEST.
+const char* where_data_format(DataType dtype, bool fp32_dest_acc_en);
 
 std::map<std::string, std::string> make_dataflow_defines(
     DataType dtype, std::optional<DataType> b_dtype = std::nullopt);
