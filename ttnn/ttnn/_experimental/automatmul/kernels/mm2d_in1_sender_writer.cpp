@@ -324,6 +324,20 @@ void kernel_main() {
     [[maybe_unused]] const auto s1 = TensorAccessor(in1_args, in1_tensor_addr);
 #endif  // IN1_SHARDED / ENABLE_GLOBAL_CB
 
+#ifdef AMM_IL_NOC1
+    // ILNOC1 (DESIGN.md 2.33 round 12): this core's cross-door bank (runtime arg AMM_IL_ARG; >= 8: none) is read by the
+    // NoC1 RISC (in0r_il.cpp) into the same in1 block: per block this RISC posts the block's address (sem AMM_IL_SEM + 1)
+    // and its count (sem AMM_IL_SEM), skips that bank's tiles, and pushes the block once the NoC1 RISC's count (sem
+    // AMM_IL_SEM + 2) has reached it
+    const uint32_t amm_il_xbank = get_arg_val<uint32_t>(AMM_IL_ARG);
+    volatile tt_l1_ptr uint32_t* amm_il_go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(AMM_IL_SEM));
+    volatile tt_l1_ptr uint32_t* amm_il_addr =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(AMM_IL_SEM + 1));
+    volatile tt_l1_ptr uint32_t* amm_il_done =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(AMM_IL_SEM + 2));
+    uint32_t amm_il_blk = 0;
+#endif
+
 #ifdef ENABLE_GLOBAL_CB
     constexpr uint32_t remote_cb_id = tt::CBIndex::c_31;
     const uint32_t in1_fifo_tiles = get_local_cb_interface(dfb_id_in1).fifo_num_pages;
@@ -793,11 +807,22 @@ void kernel_main() {
                         in1_write_offset = in1_block_h * in1_block_w * in1_aligned_tile_size_bytes;
                         for (uint32_t h = 0; h < 0; ++h) {
 #else
+#ifdef AMM_IL_NOC1
+                        if (amm_il_xbank < 8) {
+                            *amm_il_addr = static_cast<uint32_t>(in1_start_address);
+                            *amm_il_go = ++amm_il_blk;  // after the address: one hart's stores land in order
+                        }
+#endif
                         for (uint32_t h = 0; h < in1_block_h; ++h) {
 #endif
                             uint32_t in1_tensor_tile_id = in1_tensor_row_start_tile_id;
                             for (uint32_t w = 0; w < in1_block_w; ++w) {
+#ifdef AMM_IL_NOC1
+                                if ((bw < num_blocks_w_dim - 1 || w < last_block_w) &&
+                                    in1_tensor_tile_id % NUM_DRAM_BANKS != amm_il_xbank) {
+#else
                                 if (bw < num_blocks_w_dim - 1 || w < last_block_w) {
+#endif
                                     noc.async_read(
                                         s1,
                                         dfb_in1,
@@ -814,6 +839,13 @@ void kernel_main() {
 
                         // Barrier! make sure the reads are done
                         noc.async_read_barrier();
+#ifdef AMM_IL_NOC1
+                        if (amm_il_xbank < 8) {  // the NoC1 RISC's tiles of this block have landed
+                            while (*amm_il_done < amm_il_blk) {
+                                invalidate_l1_cache();
+                            }
+                        }
+#endif
 #endif  // IN1_DRAM_WIDTH_SHARDED / IN1_DRAM_HEIGHT_SHARDED / IN1_SHARDED
 
 #ifndef SKIP_MCAST

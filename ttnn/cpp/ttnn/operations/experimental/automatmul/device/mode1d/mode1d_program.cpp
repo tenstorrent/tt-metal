@@ -388,6 +388,47 @@ Mode1DProgram build_1d_program(
         }
     }
 
+    // ILNOC1 (DESIGN.md 2.33 round 12; debug hook 1D_ILNOC1=1, off by default: the program is then unchanged): on NoC0 the
+    // responses of the two DRAM doors that share a row (one in the west DRAM column, banks 0-3, one in the east, 4-7)
+    // cross each other's first link; each receiver core reads the other side's door of that pair on NoC1 from its
+    // NoC1 RISC (in0r_il.cpp): west cores (physical x < 9) the east bank, east cores the west bank. The pair comes from
+    // the die's runtime DRAM view through tt-metal's bank -> worker anchors (WeightLayout::readers, j = 0: the anchor
+    // row of each bank's NoC0 endpoint); none (no row shared): the hook changes nothing.
+    std::optional<std::pair<uint32_t, uint32_t>> xpair;
+    if (il && !w.trb && w.batch == 1 && debug::get_or("1D_ILNOC1", "") == "1") {
+        std::map<uint32_t, uint32_t> row_of;
+        for (const auto& r : w.readers) {
+            if (r[3] == 0) {
+                row_of[r[2]] = r[1];
+            }
+        }
+        std::vector<std::pair<uint32_t, uint32_t>> pairs;
+        for (uint32_t bw = 0; bw < 4; ++bw) {
+            for (uint32_t be = 4; be < 8; ++be) {
+                if (row_of.count(bw) && row_of.count(be) && row_of[bw] == row_of[be]) {
+                    pairs.emplace_back(bw, be);
+                }
+            }
+        }
+        if (pairs.size() == 1) {
+            xpair = pairs[0];
+        }
+    }
+    const std::vector<int> px_il =
+        cfg.phys_x.size() >= cfg.geo_gx ? std::vector<int>(cfg.phys_x.begin(), cfg.phys_x.begin() + cfg.geo_gx)
+                                        : phys_columns(cfg.east_anchor, cfg.geo_gx);
+    auto il_xbank = [&](const Core& c) -> uint32_t {  // the bank this core reads on NoC1 (8: none)
+        if (!xpair || c == snd) {
+            return 8;
+        }
+        return px_il.at(c.first) < 9 ? xpair->second : xpair->first;
+    };
+    constexpr uint32_t IL_SEM = 4;  // 3 semaphores: the block count, the block address (RISCV_0), the NoC1 count
+    if (xpair) {
+        in1_def.emplace_back("AMM_IL_NOC1", "1");
+        in1_def.emplace_back("AMM_IL_SEM", std::to_string(IL_SEM));
+    }
+
     Mode1DProgram out;
     std::map<Core, std::vector<uint32_t>> rt_s, rt_r, rt_1;
     const auto st = noc0({gx - 1, gy - 1}), en = noc0({0, 0});
@@ -397,6 +438,7 @@ Mode1DProgram build_1d_program(
     for (const auto& c : recv) {
         rt_r[c] = {sn[0], sn[1]};
     }
+    uint32_t il_arg1 = 0;
     for (uint32_t i = 0; i < n; ++i) {
         const Core c = holder[i];
         std::vector<uint32_t> args{waddr, w.trb ? pcn * i * Kt : pcn * i, 0, 0, 0, 0, 0, io.out_addr, pcno * i};
@@ -407,6 +449,10 @@ Mode1DProgram build_1d_program(
         args.insert(args.end(), wpad.begin(), wpad.end());
         // bias addr, bias start tile (NAT: FUSE_BIAS), N blocks inside the tensor
         args.insert(args.end(), {bias ? io.bias_addr : 0u, bias ? pcn * i : 0u, 1});
+        if (xpair) {  // ILNOC1: runtime arg AMM_IL_ARG
+            il_arg1 = args.size();
+            args.push_back(il_xbank(c));
+        }
         const uint32_t seg_base = args.size();
         if (!il) {
             args.insert(args.end(), segs[i].begin(), segs[i].end());
@@ -436,6 +482,20 @@ Mode1DProgram build_1d_program(
                 r.insert(r.end(), wa.begin(), wa.end());
                 out.io_slots.push_back({2, c, 2, 2, 0});
             }
+        }
+    }
+    uint32_t il_arg_r = 0;
+    if (xpair) {  // ILNOC1: each receiver's NoC1 reads (runtime args from AMM_IL_ARG of in0r_il.cpp)
+        in1_def.emplace_back("AMM_IL_ARG", std::to_string(il_arg1));
+        for (uint32_t i = 0; i < n; ++i) {
+            const Core c = holder[i];
+            if (c == snd) {
+                continue;
+            }
+            auto& r = rt_r[c];
+            il_arg_r = r.size();
+            r.insert(r.end(), {il_xbank(c), waddr, pcn * i, i == n - 1 ? last_bw : pcn});
+            out.io_slots.push_back({2, c, il_arg_r + 1, 1, 0});
         }
     }
     auto to_rt = [](const std::map<Core, std::vector<uint32_t>>& m) {
@@ -483,12 +543,22 @@ Mode1DProgram build_1d_program(
     }
     {
         KernelDescriptor k;
-        k.kernel_source = kdir + (wr_r1 ? "/in0r_wr.cpp" : "/tt_mm2d_in0_receiver.cpp");
+        k.kernel_source = kdir + (xpair ? "/in0r_il.cpp" : (wr_r1 ? "/in0r_wr.cpp" : "/tt_mm2d_in0_receiver.cpp"));
         k.core_ranges = hw::rects_crs(recv);
         k.compile_time_args = in0_r_ct;
         k.runtime_args = to_rt(rt_r);
         k.defines = ow_def;
         k.named_compile_time_args = {{"cb_in0", 0}};
+        if (xpair) {  // ILNOC1: the in1 accessor and block geometry; the semaphores and the runtime-arg base
+            k.compile_time_args.insert(k.compile_time_args.end(), w_accessor_ct.begin(), w_accessor_ct.end());
+            k.compile_time_args.insert(k.compile_time_args.end(), {NF, ibw, pcn, ibw * NF, hw::NUM_BANKS});
+            k.defines.emplace_back("AMM_IL_SEM", std::to_string(IL_SEM));
+            k.defines.emplace_back("AMM_IL_ARG", std::to_string(il_arg_r));
+            if (wr_r1) {
+                k.defines.emplace_back("AMM_OUT_R1", "1");
+            }
+            k.named_compile_time_args.emplace_back("cb_in1", 1);
+        }
         if (wr_r1) {
             k.named_compile_time_args.emplace_back("cb_out", 4);
         }
@@ -555,7 +625,7 @@ Mode1DProgram build_1d_program(
         pd.cbs.push_back(cb(pcn * btb, box, CB_BIAS, hw::dt_format(epi.bdt), btb));
         pd.cbs.push_back(cb(sh * sw * ptb, box, CB_BTMP, pfmt, ptb));
     }
-    for (uint32_t i = 0; i < 4; ++i) {
+    for (uint32_t i = 0; i < (xpair ? IL_SEM + 3 : 4u); ++i) {
         SemaphoreDescriptor s;
         s.id = i;
         s.core_ranges = box;
