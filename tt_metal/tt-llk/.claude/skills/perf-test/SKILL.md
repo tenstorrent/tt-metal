@@ -246,9 +246,7 @@ skips the Dest clear and always packs bank 0, so part of the gap to
   `return` inside the zone. Keep the same `if constexpr` chain shape in every
   thread.
 - Uninit calls (`_llk_unpack_tilize_uninit_...`) go after the `TILE_LOOP`
-  zone, for every run type, in a `ZONE_SCOPED("UNINIT")` zone
-  ([references/perf-facts.md](references/perf-facts.md), "CSV and
-  normalization").
+  zone, for every run type.
 - Options such as tilize work in every run type. A `static_assert` that a
   feature is functional-only is drift.
 

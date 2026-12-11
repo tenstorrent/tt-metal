@@ -97,12 +97,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
 
     {
-        // Pack-only zones: unpack and math open them empty because L1_TO_L1 pairs unpack's start with pack's end.
-        ZONE_SCOPED("UNTILIZE_INIT")
-        PROFILER_SYNC();
-    }
-
-    {
         START_PERF_MEASURE("TILE_LOOP")
         if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
@@ -144,11 +138,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         PROFILER_SYNC();
     }
-
-    {
-        ZONE_SCOPED("UNINIT")
-        PROFILER_SYNC();
-    }
 }
 #endif
 
@@ -176,11 +165,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
         _llk_math_reconfig_remap_wrapper_(true /* remap_enable */);
-        PROFILER_SYNC();
-    }
-
-    {
-        ZONE_SCOPED("UNTILIZE_INIT")
         PROFILER_SYNC();
     }
 
@@ -257,11 +241,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         PROFILER_SYNC();
     }
-
-    {
-        ZONE_SCOPED("UNINIT")
-        PROFILER_SYNC();
-    }
 }
 
 #endif
@@ -318,12 +297,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PACK_MODE>(formats.pack_src, formats.pack_dst, NUM_DATUMS_IN_TILE /* tile_size */);
         _llk_pack_dest_init_wrapper_<dest_sync, is_fp32_dest_acc_en, PACK_MODE>();
-        PROFILER_SYNC();
-    }
-
-    {
-        // Production toggles untilize init/uninit between other pack modes, so each is timed on its own.
-        ZONE_SCOPED("UNTILIZE_INIT")
         _llk_pack_untilize_init_wrapper_<BLOCK_CT_DIM, FULL_CT_DIM>(formats.pack_src, formats.pack_dst, FACE_R_DIM, num_faces);
         PROFILER_SYNC();
     }
@@ -358,11 +331,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         PROFILER_SYNC();
     }
 
-    {
-        ZONE_SCOPED("UNINIT")
-        _llk_pack_untilize_uninit_wrapper_(formats.pack_src, FACE_R_DIM);
-        PROFILER_SYNC();
-    }
+    _llk_pack_untilize_uninit_wrapper_(formats.pack_src, FACE_R_DIM);
 }
 
 #endif
