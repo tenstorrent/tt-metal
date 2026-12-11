@@ -340,16 +340,15 @@ std::optional<manifest::RingBuffer> describe_ring_buffer(
     });
 }
 
-// The L1 from the end of what the router places to max_l1_loading_size, the end of the L1 the router may load into.
+// The unused L1 between the router's channel buffers and max_l1_loading_size.
 std::optional<manifest::L1At<std::byte>> describe_leftover_l1(const RouterDescribeContext& router_ctx) {
-    const size_t start = router_ctx.router.get_erisc_builder().get_allocated_l1_end_address();
-    const size_t end = router_ctx.router.get_erisc_builder().config.max_l1_loading_size;
-    if (start == end) {
+    const MemoryRegion unused = router_ctx.router.get_erisc_builder().get_unallocated_l1_region();
+    if (unused.get_size() == 0) {
         return std::nullopt;
     }
     // Nothing is placed there, so it's never active. Its bytes are still captured, so a write there shows.
-    auto leftover =
-        manifest::register_l1_region<std::byte>(static_cast<uint32_t>(start), static_cast<uint32_t>(end - start), 1);
+    auto leftover = manifest::register_l1_region<std::byte>(
+        static_cast<uint32_t>(unused.get_start_address()), static_cast<uint32_t>(unused.get_size()), 1);
     leftover.active = false;
     return leftover;
 }

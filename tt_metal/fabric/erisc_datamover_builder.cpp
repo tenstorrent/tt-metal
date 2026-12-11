@@ -644,9 +644,7 @@ FabricEriscDatamoverConfig::FabricEriscDatamoverConfig(
         this->available_buffer_memory_regions);
 
     this->channel_allocator = static_allocator;
-    // The channel buffers are the last allocated item placed below max_l1_loading_size.
-    // NOTE: If another item is placed after the channel buffers, this will need to reflect that change.
-    this->allocated_l1_end_address = static_allocator->get_channel_buffers_end_address();
+    this->channel_buffers_end_address = static_allocator->get_channel_buffers_end_address();
 
     // set default noc and cmd bufs (current setup in TG 4U)
     for (uint32_t i = 0; i < builder_config::num_max_receiver_channels; i++) {
@@ -995,7 +993,7 @@ FabricEriscDatamoverBuilder::FabricEriscDatamoverBuilder(
         graph_inputs != nullptr
             ? std::make_shared<tt::tt_fabric::FabricStaticSizedChannelsAllocator>(*fabric_allocator, graph_inputs->layout)
             : std::make_shared<tt::tt_fabric::FabricStaticSizedChannelsAllocator>(*fabric_allocator, sender_counts);
-    this->config.allocated_l1_end_address = router_allocator->get_channel_buffers_end_address();
+    this->config.channel_buffers_end_address = router_allocator->get_channel_buffers_end_address();
     this->config.channel_allocator = router_allocator;
     auto* static_allocator = router_allocator.get();
     this->receiver_channel_to_downstream_adapter =
@@ -1942,6 +1940,15 @@ FabricRouterDiagnosticBufferMap FabricEriscDatamoverConfig::get_telemetry_and_me
     }
 
     return map;
+}
+
+MemoryRegion FabricEriscDatamoverConfig::get_unallocated_l1_region() const {
+    TT_FATAL(
+        channel_buffers_end_address <= max_l1_loading_size,
+        "Channel buffers end at {:#x}, past max_l1_loading_size at {:#x}.",
+        channel_buffers_end_address,
+        max_l1_loading_size);
+    return MemoryRegion(channel_buffers_end_address, max_l1_loading_size - channel_buffers_end_address);
 }
 
 size_t FabricEriscDatamoverBuilder::get_actual_sender_channel_count(uint32_t vc) const {

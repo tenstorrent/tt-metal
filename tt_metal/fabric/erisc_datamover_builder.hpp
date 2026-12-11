@@ -229,9 +229,12 @@ struct FabricEriscDatamoverConfig {
 
     // Channel Allocations
     std::size_t max_l1_loading_size = 0;
-    // One past the last byte the router places below max_l1_loading_size.
-    std::size_t allocated_l1_end_address = 0;
+    // One past the last byte of this router's bottom-up channel buffers.
+    std::size_t channel_buffers_end_address = 0;
     std::vector<MemoryRegion> available_buffer_memory_regions;
+
+    // The unused L1 between the channel buffers and max_l1_loading_size (size 0 when none).
+    MemoryRegion get_unallocated_l1_region() const;
 
     FabricEriscDatamoverConfig(
         const FabricContext& fabric_context,
@@ -519,8 +522,8 @@ public:
 
     size_t get_configured_risc_count() const;
 
-    // One past the last byte the router places below config.max_l1_loading_size.
-    size_t get_allocated_l1_end_address() const { return config.allocated_l1_end_address; }
+    // The unused L1 between this router's channel buffers and config.max_l1_loading_size (size 0 when none).
+    MemoryRegion get_unallocated_l1_region() const { return config.get_unallocated_l1_region(); }
 
     // This router's channel buffers, as its link peer and the routers feeding it address them.
     RouterChannelLayout get_channel_layout() const;
