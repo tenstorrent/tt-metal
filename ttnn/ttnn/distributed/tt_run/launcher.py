@@ -69,15 +69,14 @@ LAUNCH_MPI_VERSION_ENV = "TT_RUN_LAUNCH_MPI"
 # Open MPI aborts a job that sees both a TCP include and exclude list (exit 14); the launch line's wins over the env's.
 _TCP_IF_PAIR = (("btl_tcp_if_include", "btl_tcp_if_exclude"), ("btl_tcp_if_exclude", "btl_tcp_if_include"))
 
-# The line a rank's tt-run-rank prints when the rank fails: tt-run names the rank and returns its code. "the job goes on"
-# under --on-peer-exit notify.
+# A wrapper names the original failure and reports whether it notified peers or started shutdown.
 _STOP_LINE = re.compile(
     r"\[rank (?P<rank>\S+)\] (?P<reason>.*?) \(on (?P<host>\S+), pid (?P<pid>\d+)\); "
     r"(?P<then>stopping the job|the job goes on) \(exit (?P<code>\d+)\)"
 )
 
 
-# tt-run-rank's hard warning when its host's Open MPI differs from the launch host's (TT_RUN_LAUNCH_MPI).
+# tt-run-rank's warning when the local MPI differs from the launch host's.
 _MPI_MISMATCH = "WARNING: this host runs Open MPI v"
 
 
@@ -465,7 +464,10 @@ class LaunchedJob:
                     pass  # tt-run's own stderr is gone (a closed terminal): keep draining the launcher's
                 self._stderr_tail.append(line)
                 del self._stderr_tail[:-400]
-                if self._guard.relay_checkpoint(line):
+                report = self._guard.read_wrapper_report(line)
+                if report is not None:
+                    if report.code == ReportCode.JOB_STOP_REQUESTED:
+                        self._rank_requested_stop(f"rank {report.rank} on {report.host} requested job-wide STOP")
                     continue
                 if prrte.MPI_ABORT_BANNER in line:
                     self._abort_seen = True
@@ -501,20 +503,24 @@ class LaunchedJob:
         dead rank's own line replaces it."""
         if self.rank_stop is not None and not (self._is_peer_failure(self.rank_stop) and not self._is_peer_failure(m)):
             return
-        replaced = self.rank_stop is not None
         self.rank_stop = m
-        if replaced or m["then"] != "stopping the job":
-            return  # notify: the rank failed, the job goes on
-        if self.stop_t0 is None:
-            self.stop_reason = "rank"
-            self.stop_t0 = time.monotonic()
-            self.stop_sent = True
-            if self.proc is not None and self.proc.poll() is not None:
-                return  # read after the launcher exited (the drain): the job is already over
-            logger.warning(
-                f"{TT_RUN_PREFIX} rank {m['rank']} on {m['host']} stopped the job ({m['reason']}): its wrapper sends "
-                f"SIGTERM to every rank; waiting up to {self.grace:g} s for them to exit (Ctrl-C to force)"
-            )
+        if m["then"] == "stopping the job":
+            self._rank_requested_stop(f"rank {m['rank']} on {m['host']} stopped the job ({m['reason']})")
+
+    def _rank_requested_stop(self, reason: str) -> None:
+        """Start the launcher's grace period when a wrapper requests job-wide termination."""
+        if self.stop_t0 is not None:
+            return
+        self.stop_reason = "rank"
+        self.stop_t0 = time.monotonic()
+        self.stop_sent = True
+        if self.proc is not None and self.proc.poll() is not None:
+            return
+        logger.warning(
+            f"{TT_RUN_PREFIX} {reason}: its wrapper sends SIGTERM to every rank; "
+            f"waiting up to {self.grace:g} s for them to exit (Ctrl-C to force)"
+        )
+        self._wake()
 
     def _start_guard(self) -> None:
         """Start tt-run-guard next to a prterun launcher, in its own session: it stops the job if tt-run dies."""
@@ -970,8 +976,8 @@ def run_launcher(
         rc, origin, cause = int(code), f"rank {r} on {host}", "rank failure"
         if job.forced_why:
             outcome, others = "forced", "the other ranks did not all exit in time and were killed"
-        elif m["then"] == "the job goes on":
-            outcome, others = "failed", "the other ranks went on (--on-peer-exit notify)"
+        elif m["then"] == "the job goes on" and job.stop_reason != "rank":
+            outcome, others = "failed", "the other ranks were notified"
         else:
             outcome, others = "failed", "the other ranks were sent SIGTERM and exited"
         message = f"rank {r} on {host} (pid {pid}): {reason}; {others}. tt-run returns {rc}."
