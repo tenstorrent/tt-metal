@@ -18,7 +18,7 @@
 // phase B; slots 4..7 the lo parts in the split.
 //
 // Compile-time args: LOFI_LO (the lo matmuls at one fidelity phase), SKIP (timing probes, see kernel_main),
-// GATE (times the output gate, bf16 out: see vdn_gate_mul).
+// GATE (times the output gate, bf16 out: phase C).
 // Runtime args: number of units, first unit, RT.
 
 #include <cstdint>
@@ -28,6 +28,8 @@
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/typecast.h"
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
@@ -112,23 +114,6 @@ __attribute__((noinline)) void vdn_row_norm() {
     sfpi::dst_reg += 2;
     norm_rows<RMS, 0>(3);
     norm_rows<RMS, 1>(3);
-}
-
-// GATE: DST tiles 0, 1 <- bf16(tile 0 * tile 2), bf16(tile 1 * tile 3): the RMSNorm output in fp32 times the gate,
-// rounded once, as the unfused path. Both operands are unpacked to DST (fp32): an SFPU product of tiles that the
-// FPU had copied to DST (the bf16 gate through SrcA) next to tiles unpacked to DST read wrong in full-sync mode
-// (jobs 271921-272063: each operand packed right from DST, the SFPU read other data), so the gate first goes to
-// fp32 in L1 (copied to DST through SrcA, packed fp32: exact).
-__attribute__((noinline)) void vdn_gate_mul() {
-#pragma GCC unroll 1
-    for (int v = 0; v < TILE_VECS; ++v) {
-#pragma GCC unroll 2
-        for (int t = 0; t < 2; ++t) {
-            const sfpi::vFloat x = sfpi::dst_reg[t * TILE_VECS] * sfpi::dst_reg[(t + 2) * TILE_VECS];
-            sfpi::dst_reg[t * TILE_VECS] = sfpi::convert<sfpi::vFloat16b>(x, sfpi::RoundMode::Nearest);
-        }
-        sfpi::dst_reg++;
-    }
 }
 
 // DST tiles 0..3 -> hi in place, lo in tiles 4..7.
@@ -337,8 +322,13 @@ void kernel_main() {
                 copy_init_for(cb_gf);
                 copy_to(cb_gf, c0, 2);
                 copy_to(cb_gf, c0 + 1, 3);
-                MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-                MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_gate_mul, 0, VectorMode::RC_custom)));
+                // The stock ops: mul_binary_tile in fp32, then typecast_tile to bf16 (ttnn.typecast's rounding).
+                mul_binary_tile_init();
+                mul_binary_tile(0, 2, 0);
+                mul_binary_tile(1, 3, 1);
+                typecast_tile_init<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>();
+                typecast_tile<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>(0);
+                typecast_tile<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>(1);
                 tile_regs_commit();
                 tile_regs_wait();
                 pack_tiles(0, 2, cb_out);
