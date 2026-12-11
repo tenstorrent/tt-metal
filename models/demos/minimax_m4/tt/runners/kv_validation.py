@@ -98,12 +98,64 @@ def read_slot_kv_and_check_pcc(table, device_map, slot_id: int, real_len: int, t
     return mins
 
 
+def load_device_map(path: str) -> dict:
+    """{(mesh_id, chip_id): asic unique id} from the runner's device map (text "mesh chip uid" lines, or JSON)."""
+    raw = Path(path).read_text()
+    try:
+        return {tuple(int(x) for x in k.split(":")): int(v) for k, v in json.loads(raw).items()}
+    except json.JSONDecodeError:
+        return {(int(m), int(c)): int(u) for m, c, u in (ln.split() for ln in raw.splitlines() if ln.strip())}
+
+
+def dump_slot_kv(table_path: str, device_map_path: str, slot_id: int, n_tokens: int, layers, out: str) -> str:
+    """Read one slot's KV for positions [0, n_tokens) through the KV chunk table, the bytes the KVM migrates, and
+    save {"L<l>": {"latent_raw" uint8 [n, row bytes], "latent" fp32 [n, 256] (fp8: subnormals flushed, the device
+    convention), "index_k" fp32 [n/4, 128]}} in DEVICE channel order (latent [V192 | rope64 interleaved], index_k
+    rotary_permutation(128, 64)). Device-less (UMD DRAM reads); safe while the runner serves. For P/D gate (b):
+    compare decode's imported rows against these (exact after FTZ expected; the migration is a byte copy)."""
+    import ttnn
+
+    from models.demos.common.prefill.runners import prefill_producer as prod
+
+    table = ttnn.experimental.disaggregation.import_from_protobuf_file(table_path)
+    dmap = load_device_map(device_map_path)
+    n_idx = n_tokens // 4
+    res = {"meta": {"slot": slot_id, "tokens": n_tokens, "table": table_path, "order": "device"}}
+    for l in layers:
+        raws = prod._read_chunks(table, dmap, 0, l, slot_id, range(0, n_tokens, LATENT_ENTRY_TOKENS))
+        lat_raw = torch.cat([torch.frombuffer(bytearray(bytes(r)), dtype=torch.uint8).reshape(LATENT_ENTRY_TOKENS, -1)
+                             for r in raws])[:n_tokens]
+        fp8 = lat_raw.shape[1] == 256
+        lat = lat_raw.view(torch.float8_e4m3fn if fp8 else torch.bfloat16).float()
+        if fp8:
+            lat = torch.where(lat.abs() < 2**-6, torch.zeros_like(lat), lat)
+        entry = {"latent_raw": lat_raw.clone(), "latent": lat}
+        if table.num_configs() > 1 and n_idx:
+            raws = prod._read_chunks(table, dmap, 1, l, slot_id, range(0, -(-n_tokens // INDEX_ENTRY_TOKENS) * INDEX_ENTRY_TOKENS,
+                                                                     INDEX_ENTRY_TOKENS))
+            entry["index_k"] = torch.cat([prod._decode_bfp8_chunk(bytes(r), 128) for r in raws])[:n_idx]
+        res[f"L{l}"] = entry
+        logger.info(f"[m4 kv dump] slot {slot_id} L{l}: latent {tuple(lat.shape)} ({'fp8' if fp8 else 'bf16'}), "
+                    f"index_k {tuple(entry['index_k'].shape) if 'index_k' in entry else None}")
+    torch.save(res, out)
+    logger.info(f"[m4 kv dump] -> {out}")
+    return out
+
+
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--trace-dir", required=True)
+    ap = argparse.ArgumentParser(description="m4ref golden caches (default), or --dump a slot's KV through the table")
+    ap.add_argument("--trace-dir")
     ap.add_argument("--layers", type=int, required=True)
     ap.add_argument("--tokens", type=int, required=True)
     ap.add_argument("--seed", type=int, default=51)
     ap.add_argument("--quant", default="bf4")
+    ap.add_argument("--dump", metavar="OUT.pt", help="dump slot --slot's KV [0, --tokens) for layers 0..--layers-1")
+    ap.add_argument("--slot", type=int, default=0)
+    ap.add_argument("--table", default=os.environ.get("PREFILL_MIGRATION_TABLE_PATH"))
+    ap.add_argument("--device-map", default=os.environ.get("PREFILL_MIGRATION_DEVICE_MAP_PATH"))
     a = ap.parse_args()
-    generate(a.trace_dir, a.layers, a.tokens, a.seed, a.quant)
+    if a.dump:
+        dump_slot_kv(a.table, a.device_map, a.slot, a.tokens, range(a.layers), a.dump)
+    else:
+        assert a.trace_dir, "--trace-dir is required to generate goldens"
+        generate(a.trace_dir, a.layers, a.tokens, a.seed, a.quant)
