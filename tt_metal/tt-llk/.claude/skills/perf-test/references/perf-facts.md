@@ -61,9 +61,9 @@ comparison.
   the isolates, read the filling thread's (`PACK_ISOLATE` for a pack uninit).
 - A zone added after `TILE_LOOP` can still move `TILE_LOOP`: its inlined code
   sits ahead of the out-of-line loop bodies and shifts them. This can slow
-  `TILE_LOOP` by up to 22% in some cases even when its instructions are
-  unchanged. Diff the `TILE_LOOP` disassembly and measure on the device before
-  adding a zone to a pinned kernel.
+  `TILE_LOOP` down significantly even when its instructions are unchanged.
+  Diff the `TILE_LOOP` disassembly and measure on the device before adding a
+  zone to a pinned kernel.
 - The raw `<module>.csv` holds per-marker means. The `<module>.post.csv`
   divides the `mean(...)` and `std(...)` columns of `TILE_LOOP` rows by
   `loop_factor * tile_cnt`: cycles per staged tile. `INIT` and `KERNEL` rows
