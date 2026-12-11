@@ -248,6 +248,10 @@ template <PoolType type, ReduceDim dim, bool is_fp32_dest_acc_en, MathFidelity m
 inline void _llk_math_reduce_(const std::uint32_t dst_index, const ckernel::TensorShape tensor_shape)
 {
     LLK_LAYOUT_PAD(1);
+    TTI_NOP; // trial: real Tensix work
+    TTI_NOP;
+    TTI_NOP;
+    TTI_NOP;
     LLK_VALIDATE_TENSOR_SHAPE_MATH("_llk_math_reduce_", tensor_shape);
 
     // Supported narrow tiles per BH Tiny Tile Summary: [16]x16 (num_faces=1) and [32]x16 (num_faces=2) only
