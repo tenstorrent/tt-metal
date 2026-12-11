@@ -70,7 +70,7 @@ def _mla_cache_complete(cache_path: Path, prefix: str, layer_idx: int, model_cfg
 
     # Sparse (DSA) attention is a property of the model; a `shared` layer is still sparse (it replicates wkv_b1) but
     # owns no indexer weights, so only the indexer files depend on the layer's own type.
-    sparse = hf_config is not None and resolve_has_indexer(hf_config)
+    sparse = resolve_has_indexer(hf_config)
     owns_indexer = sparse and not indexer_layer_is_reused(hf_config, layer_idx)
     replicated = sparse and ttMLA.replicates_wkv_b1(hf_config, tp_factor, sparse)
     # kv_a_proj_with_mqa is pinned to the dtype it loads at: a file at the other dtype is not this weight.

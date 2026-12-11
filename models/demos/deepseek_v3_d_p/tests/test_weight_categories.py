@@ -89,10 +89,10 @@ def test_checkpoint_layout_matches_the_reader_for_enabled_adapters():
         pytest.skip("no enabled adapter's checkpoint is readable on this host")
 
 
-def _missing(hf_config, model_cfg, cache_path):
+def _missing(hf_config, model_cfg, cache_path, num_layers=4):
     return wc.missing_trunk_categories(
         cache_path,
-        num_layers=4,
+        num_layers=num_layers,
         first_layer_idx=0,
         experts_per_chip=8,
         model_cfg=model_cfg,
@@ -120,6 +120,27 @@ def test_missing_cache_lists_every_category_of_a_deepseek_rank(tmp_path):
         wc.SHARED_EXPERTS: [3],
         wc.ROUTED_EXPERTS: [3],
     }
+
+
+@pytest.mark.parametrize("kv_a_dtype, mla_complete", [("BFLOAT8_B", True), ("BFLOAT16", False)])
+def test_mla_cache_counts_the_layer_files_with_kv_a_at_its_dtype(tmp_path, kv_a_dtype, mla_complete):
+    """A DeepSeek V3.2 layer-0 cache holding both norms, the q_lora MLA files and the indexer's is complete only when
+    kv_a_proj_with_mqa is at bf8, the dtype this model loads it at; a bf16 file is another weight."""
+    pytest.importorskip("ttnn")
+    from models.demos.deepseek_v3_d_p.reference.deepseek_v3_2_config import DeepseekV32Config, deepseek_v32_hf_config
+    from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer
+
+    tile = "_layout_TILE.tensorbin"
+    names = [f"layer_0.{norm}_weight_dtype_BFLOAT16_layout_ROW_MAJOR.tensorbin" for norm in ("attn_norm", "ffn_norm")]
+    names += [f"layer_0.mla.{n}_dtype_BFLOAT16_layout_ROW_MAJOR.tensorbin" for n in ("q_a_layernorm", "kv_a_layernorm")]
+    names += [f"layer_0.mla.{n}_dtype_BFLOAT8_B{tile}" for n in ("q_a_proj", "q_b_proj", "wkv_b1", "wkv_b2", "o_proj")]
+    names.append(f"layer_0.mla.kv_a_proj_with_mqa_dtype_{kv_a_dtype}{tile}")
+    names += [glob.replace("*", "layout_TILE") for glob in TtIndexer.cache_globs("layer_0.mla")]
+    for name in names:
+        (tmp_path / name).touch()
+
+    missing = _missing(deepseek_v32_hf_config(), DeepseekV32Config, tmp_path, num_layers=1)
+    assert missing == {wc.EMBEDDING: [-1], wc.DENSE_FFN: [0], **({} if mla_complete else {wc.MLA: [0]})}
 
 
 @pytest.mark.parametrize(
