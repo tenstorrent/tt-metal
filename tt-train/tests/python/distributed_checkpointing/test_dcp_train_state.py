@@ -253,9 +253,10 @@ def test_refused_state_stops_the_restore_first(expect_error):
 
 def test_a_group_of_another_size_is_warned_about_per_rank_state():
     """Per-rank state goes by position: a group of another size than the saving one restores each rank's state from
-    the saving rank at its position, which ran another layout, and leaves the positions past its size unread. Rank 0
-    says so once, suggesting rng=False when the generators are restored. Equal sizes, nothing stored per rank, or a
-    load that restores neither (an evaluation) stay quiet."""
+    the saving rank at its position, which ran another layout. A smaller group leaves the positions past its size
+    unread, and in a larger one the positions past the saved size have none stored and keep their own. Rank 0 says
+    so once, suggesting rng=False when the generators are restored. Equal sizes, nothing stored per rank, or a load
+    that restores neither (an evaluation) stay quiet."""
     stored = {
         "rng": {"format": 1, "ranks": {str(r): {} for r in range(5)}},
         "dataloader_ranks": {str(r): {"position": r} for r in range(5)},
@@ -270,8 +271,9 @@ def test_a_group_of_another_size_is_warned_about_per_rank_state():
     with pytest.warns(UserWarning) as record:
         warn_other_group_size({"rng": {"format": 1, "ranks": {"0": {}, "1": {}}}}, 2, 4, rng=True, dataloader=True)
     assert [str(w.message) for w in record] == [
-        "the checkpoint was saved by 2 rank(s) and is loaded by 4: each rank restores the generators of the saving "
-        "rank at its position, which ran another layout; pass rng=False to keep the current generators instead"
+        "the checkpoint was saved by 2 rank(s) and is loaded by 4: position(s) [0, 1] restore the generators of the "
+        "saving rank at their position, which ran another layout; position(s) [2, 3] have none stored and keep their "
+        "own; pass rng=False to keep the current generators instead"
     ]
     with warnings.catch_warnings():
         warnings.simplefilter("error")

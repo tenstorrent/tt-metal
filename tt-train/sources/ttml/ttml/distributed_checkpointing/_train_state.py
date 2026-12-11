@@ -382,10 +382,12 @@ def warn_unread_train_state(state: dict, passed: list[int], *, scheduler=None, d
 
 
 def warn_other_group_size(state: dict, saved: int, size: int, *, rng: bool, dataloader: bool) -> None:
-    """Warn, once per load (rank 0 calls it), when a group of another size than the saving one restores per-rank
-    state: the generators (with ``rng``) and a dataloader stored per rank (when some rank passes a ``dataloader``) go
-    by position, so each rank restores the state of the saving rank at its position, which ran another layout, and the
-    state stored for positions past the group's size is not restored. A load that restores neither stays quiet."""
+    """Warn, once per load (rank 0 calls it once the checks have passed), when a group of another size than the saving
+    one restores per-rank state: the generators (with ``rng``) and a dataloader stored per rank (when some rank passes
+    a ``dataloader``) go by position, so a rank at a position the save had restores the state of the saving rank
+    there, which ran another layout. A smaller group leaves the state stored for the positions past its size unread;
+    in a larger one, the positions past the saved size have none stored and keep their own. A load that restores
+    neither stays quiet."""
     if saved == size:
         return
     stored = {"generators": state.get("rng", {}).get("ranks", {}) if rng else {}}
@@ -393,13 +395,18 @@ def warn_other_group_size(state: dict, saved: int, size: int, *, rng: bool, data
     per_rank = [name for name, entries in stored.items() if entries]
     if not per_rank:
         return
-    unread = sorted({int(k) for entries in stored.values() for k in entries if _is_position(k) and int(k) >= size})
-    message = (
-        f"the checkpoint was saved by {saved} rank(s) and is loaded by {size}: each rank restores the "
-        f"{' and '.join(per_rank)} of the saving rank at its position, which ran another layout"
-    )
-    if unread:
-        message += f"; the state stored for position(s) {unread} is not restored"
+    what = " and ".join(per_rank)
+    message = f"the checkpoint was saved by {saved} rank(s) and is loaded by {size}: "
+    if size < saved:
+        message += f"each rank restores the {what} of the saving rank at its position, which ran another layout"
+        unread = sorted({int(k) for entries in stored.values() for k in entries if _is_position(k) and int(k) >= size})
+        if unread:
+            message += f"; the state stored for position(s) {unread} is not restored"
+    else:
+        message += (
+            f"position(s) {list(range(saved))} restore the {what} of the saving rank at their position, which ran "
+            f"another layout; position(s) {list(range(saved, size))} have none stored and keep their own"
+        )
     if "generators" in per_rank:
         message += "; pass rng=False to keep the current generators instead"
     warnings.warn(message, stacklevel=2)

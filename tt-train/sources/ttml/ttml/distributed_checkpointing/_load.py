@@ -515,9 +515,6 @@ def load(
             raise missing_train_state_error(missing_state, rng_by_default=rng_by_default)
         check_train_state(train_state, scheduler=scheduler, dataloader=dataloader, rng=rng, rank=rank)
         warn_unread_train_state(train_state, passed, scheduler=scheduler, dataloader=dataloader, rank=rank)
-        if group.is_coordinator:
-            saved_size = int(index.world["group_size"])
-            warn_other_group_size(train_state, saved_size, group.size, rng=rng, dataloader=any_dataloader(passed))
         return index, header, train_state, missing_state
 
     # Even the local work runs inside a phase, so a rank that fails here cannot leave the others waiting in the next
@@ -525,6 +522,9 @@ def load(
     # before the live tensors are collected: a check that fails on one rank alone (the train state it asks for, an
     # index a stale NFS view hides) must stop every rank before any rank reshards its FSDP modules.
     index, header, train_state, missing_state = group.phase("reading the index and the train state", open_and_check)
+    if group.is_coordinator:  # once every rank's checks have passed, so a refused load does not warn first
+        saved_size = int(index.world["group_size"])
+        warn_other_group_size(train_state, saved_size, group.size, rng=rng, dataloader=any_dataloader(passed))
     # Hosts holding their own copies at one path (a relative path into per-host clones, say) agree on the directory
     # string but read different checkpoints: the ranks also agree on the index's id and creation time.
     group.agree(

@@ -486,9 +486,11 @@ a trainer resumes exactly on other world ranks, alone at 0 to 3 or beside rollou
 `dcp.capture_rng` and `dcp.restore_rng` take the position as `position`, by default the process's position in the
 group their `ranks=` lists, as `save` and `load` number it.
 
-A group of another size than the saving one still loads every tensor, but each rank's per-rank state then comes from
-the rank that held its position under another layout, and the state stored for positions past the group's size is not
-restored. `load` warns, and `rng=False` keeps the current generators instead.
+A group of another size than the saving one still loads every tensor, but a rank's per-rank state then comes from the
+rank that held its position under another layout. A smaller group leaves the state stored for the positions past its
+size unread. In a larger one, the ranks past the saved size have none stored: they keep their own generators, and a
+strict load refuses a dataloader stored per rank, which they have none of. `load` warns, and `rng=False` keeps the
+current generators instead.
 
 ---
 
