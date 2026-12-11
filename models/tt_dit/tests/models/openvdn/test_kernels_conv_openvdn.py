@@ -238,7 +238,7 @@ def test_conv_kv_kernel(mesh_device, version, mask, monkeypatch):
 @pytest.mark.parametrize("device_params", [{"trace_region_size": 20_000_000}], indirect=True)
 @pytest.mark.parametrize(
     ("version", "debug"),
-    [("2", "0"), ("1", "0"), ("2", "4")],
+    [("2", "0"), ("2", "93"), ("2", "221"), ("2", "349"), ("2", "477"), ("2", "128"), ("2", "256"), ("2", "384")],
 )
 def test_conv_kv_timing(mesh_device, version, debug, monkeypatch):
     """Device time of conv_kv_features in isolation: 10 calls in a trace, replayed 3 times (no host time). With

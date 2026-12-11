@@ -473,7 +473,7 @@ def conv_kv_features(
     # Planes CB: planes (3 slots x NG groups x 2 halves x PU units of 4 KB) + the ring (6 frames x MAXR x NG tiles of
     # 2 KB), sized for the larger of the two kinds of core, + the k stage of v2 (2 x 4 tiles), + one zero unit.
     plane_tiles = max(
-        3 * ng * 2 * pu * 2 + 6 * maxr * ng for ng, pu, maxr in ((4, 2, 1), (1, math.ceil((max_rows + 6) / 4), max_rows))
+        3 * ng * 2 * pu * 2 + 7 * maxr * ng for ng, pu, maxr in ((4, 2, 1), (1, math.ceil((max_rows + 6) / 4), max_rows))
     )
     zero_unit = (plane_tiles + 8) // 2
     cb_units = zero_unit + 1
@@ -515,7 +515,7 @@ def conv_kv_features(
                 kernel_source=f"{KERNEL_DIR}/conv_kv_writer.cpp",
                 source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=kernel_set,
-                compile_time_args=[frames, heads, rt, S, ng] + _accessor_args(out),
+                compile_time_args=[frames, heads, rt, S, ng, debug] + _accessor_args(out),
                 runtime_args=writer_rt,
                 config=ttnn.WriterConfigDescriptor(),
             ),
@@ -545,7 +545,7 @@ def conv_kv_features(
         _cb(1, ttnn.bfloat16, 2 * cb_units, core_set),
         _cb(2, ttnn.bfloat16, 6, core_set),  # weight pages + v2's two 1 / norm tiles
         sync_cb(3, 3),  # frame slots
-        sync_cb(4, 6),  # ring frames
+        sync_cb(4, 7),  # ring frames (v1 uses 6)
         sync_cb(5, 2),  # v2: k stage
         _cb(16, ttnn.bfloat16, 8, core_set),  # out
     ]

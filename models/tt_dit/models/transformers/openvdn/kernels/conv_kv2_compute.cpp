@@ -40,11 +40,17 @@ constexpr uint32_t cb_ring = 4;    // pack -> unpack: ring frame packed
 constexpr uint32_t cb_stage = 5;   // pack -> unpack (k): a row's stage tiles and 1/norm packed
 constexpr uint32_t cb_out = 16;    // bf16 features
 constexpr uint32_t SLOTS = 3;
-constexpr uint32_t RING = 6;
+// The temporal output of iteration f is frame f - LAG; it reads ring frames up to f - LAG + 2, all packed and pushed
+// by iteration f - 2, so the unpacker never waits for the packer of the iteration just before (a per-frame bubble).
+constexpr uint32_t LAG = 4;
+constexpr uint32_t RING = LAG + 3;
 constexpr uint32_t HALO = 3;
 constexpr uint32_t TAPS = 25;
 constexpr uint32_t I_TILE = 0, Q_TILE = 1, N_TILE = 2, T_TILE = 4, S_TILE = 6;
 constexpr uint32_t SEM_S = 0, SEM_T = 2, SEM_N = 7;
+// Timing experiments (wrong results): bit 0 one ELWMUL per tap, bit 3 no SFPU work on TRISC2 (packs only),
+// bit 4 one 16-datum UNPACR per spatial tap, bit 6 no Dst zeroing.
+constexpr uint32_t DEBUG = get_compile_time_arg_val(9);
 
 #ifdef TRISC_UNPACK
 // Wrapped rows: 0 left as read (debug), 1 ZeroWrite UNPACR, 2 a row of the zero unit ZU.
@@ -107,6 +113,12 @@ inline void unpack_tap(uint32_t q, uint32_t r, uint32_t ul, uint32_t ur) {
     const uint32_t w = static_cast<uint32_t>(static_cast<int32_t>((r + HALO) * 32) + tap_shift[q]);
     const uint32_t j = q % 5;
     const uint32_t nz = wrap_count[r][j];
+    if constexpr (DEBUG & 16) {
+        TTI_SETADC(p_setadc::UNP_A, 0, p_setadc::SET_X, 0);  // X end must not be below X start (hangs)
+        TTI_SETADC(p_setadc::UNP_A, 1, p_setadc::SET_X, 15);
+        TTI_UNPACR(p_srcs::SrcA, 0, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        return;
+    }
     // Plane order: SrcA rows 0-31 = L channels of tokens w .. w + 31, rows 32-63 = R (two 512-datum runs; the FPU's
     // Dst row immediates put them back in tile order).
     const uint32_t x = (w % 128) * 16;
@@ -199,19 +211,27 @@ inline void math_setup() {
 }
 
 inline void math_tap() {
-    TTI_REPLAY(0, 8, 0, 0);
-    TTI_REPLAY(0, 8, 0, 0);
-    TTI_REPLAY(0, 8, 0, 0);
-    TTI_REPLAY(0, 8, 0, 0);
+    if constexpr (DEBUG & 1) {
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_4, 0);
+    } else {
+        TTI_REPLAY(0, 8, 0, 0);
+        TTI_REPLAY(0, 8, 0, 0);
+        TTI_REPLAY(0, 8, 0, 0);
+        TTI_REPLAY(0, 8, 0, 0);
+    }
     TTI_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, p_setrwc::SET_AD);
     TTI_INCRWC(0, 0, 1, 0);
 }
 
 inline void math_tap_spatial() {
-    TTI_REPLAY(16, 8, 0, 0);
-    TTI_REPLAY(16, 8, 0, 0);
-    TTI_REPLAY(16, 8, 0, 0);
-    TTI_REPLAY(16, 8, 0, 0);
+    if constexpr (DEBUG & 1) {
+        TTI_ELWMUL(0, 0, p_elwise::SRCB_BCAST_ROW, ADDR_MOD_0, 0);
+    } else {
+        TTI_REPLAY(16, 8, 0, 0);
+        TTI_REPLAY(16, 8, 0, 0);
+        TTI_REPLAY(16, 8, 0, 0);
+        TTI_REPLAY(16, 8, 0, 0);
+    }
     TTI_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, p_setrwc::SET_AD);
     TTI_INCRWC(0, 0, 1, 0);
 }
@@ -237,6 +257,9 @@ inline void sfpu_base(uint32_t tile) {
 
 // Zero a Dst tile once the packer has read it (ELWMUL accumulates onto it next time).
 inline void zero_tile(uint32_t tile) {
+    if constexpr (DEBUG & 64) {
+        return;
+    }
     TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::PACK);
     sfpu_base(tile);
 #pragma GCC unroll 8
@@ -270,6 +293,9 @@ inline void accumulate_band() {
 
 template <uint32_t TT, bool FIRST>
 inline void accumulate() {
+    if constexpr (DEBUG & 8) {
+        return;
+    }
     accumulate_band<TT, FIRST, 0>();
     accumulate_band<TT, FIRST, 1>();
     accumulate_band<TT, FIRST, 2>();
@@ -307,6 +333,9 @@ inline void inverse_band() {
 }
 
 inline void inverse() {
+    if constexpr (DEBUG & 8) {
+        return;
+    }
     sfpu_base(0);
     inverse_band<0>();
     inverse_band<1>();
@@ -319,6 +348,9 @@ inline void inverse() {
 }
 
 inline void silu(uint32_t tile) {
+    if constexpr (DEBUG & 8) {
+        return;
+    }
     sfpu_base(tile);
     // The bf16-accurate SiLU, rounded to bf16: the reference's SiLU in bf16.
     ckernel::sfpu::calculate_silu<false, 32>();
@@ -378,10 +410,10 @@ void kernel_main() {
         UNPACK((cb_pop_front(cb_stage, 1)));
     };
 
-    for (uint32_t it = 0; it < F + 3; ++it) {
+    for (uint32_t it = 0; it < F + LAG; ++it) {
         const bool spatial = it < F;
-        const bool temporal = it >= 3;
-        const int32_t o = static_cast<int32_t>(it) - 3;
+        const bool temporal = it >= LAG;
+        const int32_t o = static_cast<int32_t>(it) - static_cast<int32_t>(LAG);
         const uint32_t slot = it % SLOTS;
         if (spatial) {
             cb_wait_front(cb_frame, 1);

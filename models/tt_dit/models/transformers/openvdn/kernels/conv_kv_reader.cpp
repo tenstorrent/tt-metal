@@ -108,39 +108,45 @@ void kernel_main() {
     // Push model: each core writes its own rows into its neighbours' planes (posted NoC writes; remote reads of the same
     // data were latency-bound at ~3 B/cycle). FREE[k] counts the frames neighbour k has released the slot for (sent
     // once its compute kernel is done with the slot's previous frame, and after the initial zero fill), READY[k] the
-    // frames neighbour k has finished writing into ours.
+    // frames neighbour k has finished writing into ours. Software pipelined: frame f + 1's slot is released and its
+    // DRAM reads issued before waiting for frame f's halo, so the DRAM latency overlaps the exchange.
+    const auto release = [&](uint32_t f) {
+        for (uint32_t i = 0; i < n_nb; ++i) {
+            noc_semaphore_inc(get_noc_addr(nb_x[i], nb_y[i], their_free[i]), 1);
+        }
+    };
+    const auto read_own = [&](uint32_t f) {
+        DeviceZoneScopedN("RD-DRAM");
+        const uint32_t slot = f % SLOTS;
+        for (uint32_t r = 0; r < n; ++r) {
+            const uint32_t row = a + r;
+            const uint32_t tile_row = row_tile0 + f * stride_tiles + row;
+            // Faces 2 and 3 (tile rows 16..31) only where they hold tokens < S.
+            const bool lower_half = 32 * row + 16 < S;
+            for (uint32_t gi = 0; gi < NG; ++gi) {
+                const uint32_t page = tile_row * c_tiles + head * 4 + g0 + gi;
+                const uint32_t l = plane(slot, gi, 0, r + HALO);
+                const uint32_t rr = plane(slot, gi, 1, r + HALO);
+                if constexpr (DEBUG & 256) {
+                    continue;
+                }
+                noc_async_read(x.get_noc_addr(page, 0 * FACE_BYTES), l, FACE_BYTES);
+                noc_async_read(x.get_noc_addr(page, 1 * FACE_BYTES), rr, FACE_BYTES);
+                if (lower_half) {
+                    noc_async_read(x.get_noc_addr(page, 2 * FACE_BYTES), l + FACE_BYTES, FACE_BYTES);
+                    noc_async_read(x.get_noc_addr(page, 3 * FACE_BYTES), rr + FACE_BYTES, FACE_BYTES);
+                }
+            }
+        }
+    };
+    cb_reserve_back(cb_frame, 1);
+    release(0);
+    read_own(0);
     for (uint32_t f = 0; f < frames; ++f) {
         const uint32_t slot = f % SLOTS;
         {
-            DeviceZoneScopedN("RD-SLOT");
-            cb_reserve_back(cb_frame, 1);
-            for (uint32_t i = 0; i < n_nb; ++i) {
-                noc_semaphore_inc(get_noc_addr(nb_x[i], nb_y[i], their_free[i]), 1);
-            }
-        }
-        {
-            DeviceZoneScopedN("RD-DRAM");
-            for (uint32_t r = 0; r < n; ++r) {
-                const uint32_t row = a + r;
-                const uint32_t tile_row = row_tile0 + f * stride_tiles + row;
-                // Faces 2 and 3 (tile rows 16..31) only where they hold tokens < S.
-                const bool lower_half = 32 * row + 16 < S;
-                for (uint32_t gi = 0; gi < NG; ++gi) {
-                    const uint32_t page = tile_row * c_tiles + head * 4 + g0 + gi;
-                    const uint32_t l = plane(slot, gi, 0, r + HALO);
-                    const uint32_t rr = plane(slot, gi, 1, r + HALO);
-                    noc_async_read(x.get_noc_addr(page, 0 * FACE_BYTES), l, FACE_BYTES);
-                    noc_async_read(x.get_noc_addr(page, 1 * FACE_BYTES), rr, FACE_BYTES);
-                    if (lower_half) {
-                        noc_async_read(x.get_noc_addr(page, 2 * FACE_BYTES), l + FACE_BYTES, FACE_BYTES);
-                        noc_async_read(x.get_noc_addr(page, 3 * FACE_BYTES), rr + FACE_BYTES, FACE_BYTES);
-                    }
-                }
-            }
-            noc_async_read_barrier();
-        }
-        {
-            DeviceZoneScopedN("RD-FREE");
+            DeviceZoneScopedN("RD-WAIT");
+            noc_async_read_barrier();  // frame f's own rows
             for (uint32_t i = 0; i < n_nb; ++i) {
                 noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(my_free[i]), f + 1);
             }
@@ -171,6 +177,12 @@ void kernel_main() {
             for (uint32_t i = 0; i < n_nb; ++i) {
                 noc_semaphore_inc(get_noc_addr(nb_x[i], nb_y[i], their_ready[i]), 1);
             }
+        }
+        if (f + 1 < frames) {
+            DeviceZoneScopedN("RD-SLOT");
+            cb_reserve_back(cb_frame, 2);  // frames f (held) and f + 1
+            release(f + 1);
+            read_own(f + 1);
         }
         {
             DeviceZoneScopedN("RD-READY");

@@ -28,7 +28,8 @@ void kernel_main() {
     constexpr uint32_t RT = get_compile_time_arg_val(2);
     constexpr uint32_t S = get_compile_time_arg_val(3);
     constexpr uint32_t NG = get_compile_time_arg_val(4);
-    constexpr auto out_args = TensorAccessorArgs<5>();
+    constexpr uint32_t DEBUG = get_compile_time_arg_val(5);  // bit 7: no DRAM writes (timing experiment)
+    constexpr auto out_args = TensorAccessorArgs<6>();
 
     const uint32_t out_addr = get_arg_val<uint32_t>(0);
     const uint32_t head = get_arg_val<uint32_t>(1);
@@ -56,6 +57,9 @@ void kernel_main() {
                             p[k] = 0;
                         }
                     }
+                }
+                if constexpr (DEBUG & 128) {
+                    continue;
                 }
                 noc_async_write(
                     l1 + gi * TILE_BYTES,
