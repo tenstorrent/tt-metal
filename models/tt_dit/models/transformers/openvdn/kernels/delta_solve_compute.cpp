@@ -16,7 +16,7 @@
 // split parts stay in L1 between iterations.
 //
 // Compile-time args: iterations, has_alpha, split_t, e_split, units, main cores, grid width (this core's matrices as in
-// delta_solve_reader.cpp), dst_split, stop (see kernel_main).
+// delta_solve_reader.cpp), dst_split, stop (see kernel_main), SKIP (timing probes), ONE_INIT.
 
 #include <cstdint>
 
@@ -90,6 +90,11 @@ namespace {
 
 constexpr uint32_t NT = 4;  // tiles per side
 constexpr uint32_t TILES = NT * NT;
+// Timing probes only (wrong results), in the iterations: 1 no matmuls, 2 no SFPU splits, 4 no DST seeds, 8 no packs.
+constexpr uint32_t SKIP = get_compile_time_arg_val(9);
+// ONE_INIT: a half block's three split products share one matmul init and format reconfig (all operands are bf16
+// tiles of the same shape, so the init is the same; only the buffers differ, and each call names them).
+constexpr bool ONE_INIT = get_compile_time_arg_val(10) != 0;
 
 // fp32 inputs and work buffers (unpacked to DST)
 constexpr uint32_t cb_a = 0;
@@ -171,6 +176,9 @@ FORCE_INLINE void make_lo(uint32_t f32, uint32_t hi, uint32_t lo, uint32_t base)
 // DST tiles 0, 1 (+ tiles 2, 3 with add_lo) split in place: hi in 0, 1, lo (fp32) in 2, 3.
 template <bool ADD_LO, int NORM = 0>
 FORCE_INLINE void split_pair_in_dst() {
+    if constexpr ((SKIP & 2) != 0) {
+        return;
+    }
     MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
     MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_split_pair<ADD_LO, NORM>, 0, VectorMode::RC_custom)));
 }
@@ -213,11 +221,34 @@ FORCE_INLINE bool residual_small() {
 
 // DST[0, 1] += half h (columns 2 h, 2 h + 1) of row block i of (a b), the a_lo b_lo term dropped (ct = 2 blocks).
 FORCE_INLINE void split_matmul_half(uint32_t a_hi, uint32_t a_lo, uint32_t b_hi, uint32_t b_lo, uint32_t i, uint32_t h) {
+    if constexpr ((SKIP & 1) != 0) {
+        return;
+    }
     const uint32_t terms[3][2] = {{a_hi, b_hi}, {a_hi, b_lo}, {a_lo, b_hi}};
+    bool first = true;
     for (const auto& term : terms) {
-        reconfig_data_format<SrcOrder::Reverse>(term[0], term[1]);
-        matmul_block_init(term[0], term[1], 0, 2, 1, NT);
+        if (!ONE_INIT || first) {
+            reconfig_data_format<SrcOrder::Reverse>(term[0], term[1]);
+            matmul_block_init(term[0], term[1], 0, 2, 1, NT);
+            first = false;
+        }
         matmul_block_k(term[0], term[1], i * NT, 2 * h, 0, 0, 2, 1, NT, NT, NT);
+    }
+}
+
+// Iteration-loop wrappers for the timing probes.
+FORCE_INLINE void seed_to(uint32_t cb, uint32_t tile, uint32_t dst) {
+    if constexpr ((SKIP & 4) == 0) {
+        copy_to(cb, tile, dst);
+    }
+}
+
+FORCE_INLINE void it_pack(uint32_t dst, uint32_t cb) {
+    if constexpr ((SKIP & 8) == 0) {
+        pack_to(dst, cb);
+    } else {
+        cb_reserve_back(cb, 1);
+        cb_push_back(cb, 1);
     }
 }
 
@@ -323,7 +354,7 @@ void kernel_main() {
                 for (uint32_t h = 0; h < 2; ++h) {
                     tile_regs_acquire();
                     for (uint32_t c = 0; c < 2; ++c) {
-                        copy_to(cb_const, i == 2 * h + c ? IDENTITY : ZEROS, c);
+                        seed_to(cb_const, i == 2 * h + c ? IDENTITY : ZEROS, c);
                     }
                     split_matmul_half(cb_m_hi, cb_m_lo, x_hi, x_lo, i, h);
                     if (!stop) {
@@ -335,11 +366,11 @@ void kernel_main() {
                     }
                     tile_regs_commit();
                     tile_regs_wait();
-                    pack_to(0, cb_e_hi);
-                    pack_to(1, cb_e_hi);
+                    it_pack(0, cb_e_hi);
+                    it_pack(1, cb_e_hi);
                     if constexpr (e_split) {
-                        pack_to(2, cb_e_lo);
-                        pack_to(3, cb_e_lo);
+                        it_pack(2, cb_e_lo);
+                        it_pack(3, cb_e_lo);
                     }
                     tile_regs_release();
                 }
@@ -357,8 +388,8 @@ void kernel_main() {
                 for (uint32_t h = 0; h < 2; ++h) {
                     tile_regs_acquire();
                     for (uint32_t c = 0; c < 2; ++c) {
-                        copy_to(x_hi, i * NT + 2 * h + c, c);
-                        copy_to(xlo32, i * NT + 2 * h + c, 2 + c);
+                        seed_to(x_hi, i * NT + 2 * h + c, c);
+                        seed_to(xlo32, i * NT + 2 * h + c, 2 + c);
                     }
                     if constexpr (e_split) {
                         split_matmul_half(x_hi, x_lo, cb_e_hi, cb_e_lo, i, h);
@@ -373,12 +404,12 @@ void kernel_main() {
                     split_pair_in_dst<true>();
                     tile_regs_commit();
                     tile_regs_wait();
-                    pack_to(0, nx_hi);
-                    pack_to(1, nx_hi);
-                    pack_to(2, nxlo32);
-                    pack_to(3, nxlo32);
-                    pack_to(2, nx_lo);
-                    pack_to(3, nx_lo);
+                    it_pack(0, nx_hi);
+                    it_pack(1, nx_hi);
+                    it_pack(2, nxlo32);
+                    it_pack(3, nxlo32);
+                    it_pack(2, nx_lo);
+                    it_pack(3, nx_lo);
                     tile_regs_release();
                 }
             }
