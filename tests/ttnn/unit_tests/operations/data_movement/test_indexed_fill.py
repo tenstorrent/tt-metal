@@ -1154,7 +1154,11 @@ def test_indexed_fill_height_sharded_one_batch_per_core_unaligned_rows(device, d
     same way and batch_id in L1 took the native path even when its rows were not a multiple of 32 bytes. Rows of
     48 or 80 bytes overflowed the output shard (TT_FATAL); rows of 20, 24 or 88 bytes gave wrong output with no
     error, since the single bulk copy per batch stopped short of the 16-byte-aligned shard rows. These now take the
-    generic path. The 96-byte case is a control that still takes the native path."""
+    generic path. The 96-byte case is a control that still takes the native path.
+
+    #69315: with input_b in DRAM, the generic path read input_a's L1 shard rows with input_b's larger DRAM-aligned
+    page size, running past the end of L1 for the shard at the top of L1. On hardware the extra bytes only reach row
+    padding, so the output stays exact; the overrun shows up only on the simulator or with TT_METAL_WATCHER=1."""
     shape_a, shape_b = (4, 1, 32, width), (2, 1, 32, width)
     sharded = _row_major_height_sharded_padded(shape_a, 4, width)
     torch_a = full_range_input(shape_a, dtype, seed=1)
@@ -1173,6 +1177,41 @@ def test_indexed_fill_height_sharded_one_batch_per_core_unaligned_rows(device, d
     assert output.memory_config() == sharded
     assert_exact(golden_indexed_fill(torch_a, torch_b, torch.tensor([3, 1]), 0), ttnn.to_torch(output))
     assert_exact(torch_a, ttnn.to_torch(input_a))
+
+
+@pytest.mark.parametrize(
+    "dtype, width",
+    [
+        pytest.param(ttnn.bfloat16, 10, id="bf16_20B_rows"),
+        pytest.param(ttnn.bfloat16, 24, id="bf16_48B_rows"),
+        pytest.param(ttnn.bfloat16, 40, id="bf16_80B_rows"),
+        pytest.param(ttnn.float32, 12, id="fp32_48B_rows"),
+    ],
+)
+def test_indexed_fill_dram_a_height_sharded_b_unaligned_rows(device, dtype, width):
+    """Regression for #69315, the reverse of the case above: a DRAM input_a with an L1 HEIGHT_SHARDED input_b whose
+    rows are smaller than the DRAM alignment. The generic path read input_b's shard rows with input_a's DRAM-aligned
+    page size, running past the end of L1 for the shard at the top of L1. Like the case above, this is only caught
+    on the simulator or with TT_METAL_WATCHER=1."""
+    shape_a, shape_b = (4, 1, 32, width), (2, 1, 32, width)
+    torch_a = full_range_input(shape_a, dtype, seed=1)
+    torch_b = full_range_input(shape_b, dtype, seed=2)
+    # Allocate input_b first so its shards sit at the top of L1.
+    input_b = ttnn.from_torch(
+        torch_b,
+        dtype=dtype,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=_row_major_height_sharded_padded(shape_b, 2, width),
+    )
+    input_a = ttnn.from_torch(
+        torch_a, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+
+    output = ttnn.indexed_fill(_batch_id(device, [3, 1]), input_a, input_b)
+
+    assert_exact(golden_indexed_fill(torch_a, torch_b, torch.tensor([3, 1]), 0), ttnn.to_torch(output))
+    assert_exact(torch_b, ttnn.to_torch(input_b))
 
 
 @pytest.mark.parametrize("strategy", [ttnn.ShardStrategy.WIDTH, ttnn.ShardStrategy.BLOCK])

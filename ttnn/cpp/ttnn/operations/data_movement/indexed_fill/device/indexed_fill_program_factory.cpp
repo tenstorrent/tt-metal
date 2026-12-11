@@ -238,18 +238,26 @@ ttnn::device_operation::ProgramArtifacts IndexedFillProgramFactory::create_progr
     // overrun by the 64B NOC read and adjacent staged pages are clobbered (wrong output, PCC ~0.5).
     // This bites when the last-dim row is smaller than the DRAM alignment, e.g. the permute
     // fallback for dim==rank-1 ROW_MAJOR, which feeds the dim=0 primitive a tiny (4-elem = 8B) row.
-    // std::max sizes the DFB slot and the reads, which may over-fetch safely. Writes must not exceed
-    // the output's own page stride (e.g. L1 output with a DRAM input_b), so they use its size below.
+    // std::max sizes the DFB slot only. Each read and write must stay within its own buffer's page
+    // stride: an L1 input_a read with a DRAM input_b's larger aligned size runs past the end of the
+    // shard (and past the end of L1 when the shard sits at the top), so each tensor uses its own size.
     const uint32_t generic_aligned_page_size = is_tile ? rounded_page_size
                                                         : static_cast<uint32_t>(std::max({input_a_buffer->aligned_page_size(),
                                                                                           input_b_buffer->aligned_page_size(),
                                                                                           output_buffer->aligned_page_size()}));
+    const uint32_t generic_read_page_size_a =
+        is_tile ? rounded_page_size : static_cast<uint32_t>(input_a_buffer->aligned_page_size());
+    const uint32_t generic_read_page_size_b =
+        is_tile ? rounded_page_size : static_cast<uint32_t>(input_b_buffer->aligned_page_size());
     const uint32_t generic_write_page_size =
         is_tile ? rounded_page_size : static_cast<uint32_t>(output_buffer->aligned_page_size());
 
     // Use shard geometry for the shard_local path, full aligned pages for the generic path.
     const uint32_t kernel_page_size =
         is_shard_local ? shard_page_size : (is_native ? page_size : generic_aligned_page_size);
+    const bool is_generic = kernel_mode == MODE_GENERIC;
+    const uint32_t reader_page_size_a = is_generic ? generic_read_page_size_a : kernel_page_size;
+    const uint32_t reader_page_size_b = is_generic ? generic_read_page_size_b : kernel_page_size;
     const uint32_t kernel_rounded_page_size = is_shard_local
                                                   ? tt::round_up(shard_page_size, ROW_MAJOR_DFB_SLOT_ALIGNMENT)
                                               : is_native ? rounded_page_size
@@ -331,7 +339,8 @@ ttnn::device_operation::ProgramArtifacts IndexedFillProgramFactory::create_progr
                 TensorBinding{.tensor_parameter_name = IF_INPUT_B, .accessor_name = "input_b"},
             },
         .compile_time_args =
-            {{"page_size", kernel_page_size},
+            {{"page_size", reader_page_size_a},
+             {"input_b_page_size", reader_page_size_b},
              {"shard_page_stride", tt::round_up(kernel_page_size, ROW_MAJOR_DFB_SLOT_ALIGNMENT)},
              {"mode", kernel_mode}},
         .runtime_arg_schema =
