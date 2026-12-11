@@ -5,6 +5,7 @@
 #include "moreh_softmax_backward_device_operation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/device_operation.hpp"
+#include "ttnn/operations/moreh/moreh_helper_functions.hpp"
 
 namespace ttnn::operations::moreh::moreh_softmax_backward {
 
@@ -207,6 +208,8 @@ moreh_softmax_backward(
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
     using OperationType = ttnn::operations::moreh::moreh_softmax_backward::MorehSoftmaxBackwardOperation;
+    operations::check_tensor_on_device(output_tensor, "moreh_softmax_backward", "output_tensor");
+    operations::check_tensor_on_device(output_grad_tensor, "moreh_softmax_backward", "output_grad_tensor");
     auto operation_attributes = OperationType::operation_attributes_t{
         dim,
         op,
