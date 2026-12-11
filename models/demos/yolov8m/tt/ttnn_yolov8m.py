@@ -207,6 +207,9 @@ class TtConv:
             transpose_shards=False,
             deallocate_activation=False,
             enable_act_double_buffer=self.enable_act_double_buffer,
+            # 640 (L1-resident graph): double-buffer weights so the next weight block streams in while the
+            # current one is multiplied (40x40 192->192 3x3: 35.5 -> 32.4 us, bit-exact).
+            enable_weights_double_buffer=_DETECT_MEM_CONFIG == ttnn.L1_MEMORY_CONFIG,
             output_layout=self.output_layout,
             reallocate_halo_output=False,
             reshard_if_not_optimal=self.reshard_if_not_optimal,
