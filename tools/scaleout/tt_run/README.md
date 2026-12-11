@@ -86,3 +86,8 @@ first installed callback once. Reinstalling the handlers preserves that callback
 | Encoding and decoding JSON frames | [Report codec](rank_report_json.cpp) |
 | Deciding whether a departed rank interrupts a particular MPI wait | [MPI context](../../../tt_metal/distributed/multihost/mpi_distributed_context.cpp) |
 | Cleaning up a workload and exiting on STOP | [Workload exit path](../../../tt_metal/distributed/multihost/distributed_context.cpp) and [wrapper supervision of orphaned workers](../README_tt_run_rank.md) |
+
+A workload that abandons recovery sends `JOB_STOP_REQUESTED` (503) on `TT_RUN_RANK_FD`.
+Its wrapper requests job-wide SIGTERM and allows the reporting workload to finish its cleanup.
+An ordinary workload failure identifies the failed rank and prompts a peer notification instead.
+The wrapper owns delivery and escalation. Each workload decides when recovery has been abandoned.

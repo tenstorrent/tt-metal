@@ -18,6 +18,7 @@ enum class RankReportCode : int {
     NONE = 0,
     PROGRAM_FAILED = 501,
     PROGRAM_SIGNALED = 502,
+    JOB_STOP_REQUESTED = 503,
     LAUNCH_TIMEOUT = 602,
     MPI_INIT_TIMEOUT = 603,
     PROGRAM_STARTED = 701,
