@@ -1123,9 +1123,13 @@ def test_unary_chain_checks_ops_before_typecast(device, expect_error):
     ],
 )
 def test_unary_with_param_stores_python_scalars(value, expected_params):
-    # The tuple form must store the value as the constructor does: ints within int32 / uint32 exactly.
+    # The tuple form and a copy must store the value as the constructor does: ints within int32 / uint32 exactly.
     op = ttnn.UnaryOpType.MUL_UNARY_SFPU
-    for built in (ttnn.UnaryWithParam(op, value), ttnn.UnaryWithParam((op, value))):
+    for built in (
+        ttnn.UnaryWithParam(op, value),
+        ttnn.UnaryWithParam((op, value)),
+        ttnn.UnaryWithParam(ttnn.UnaryWithParam(op, value)),
+    ):
         assert built.params == expected_params, f"{value!r} stored as {built.params}"
         assert [type(p) for p in built.params] == [type(p) for p in expected_params], f"{value!r}: {built.params}"
         assert built.op_type == op
@@ -1135,6 +1139,11 @@ def test_unary_with_param_stores_python_scalars(value, expected_params):
     assert config.activation.params == torch.tensor(expected_params, dtype=torch.float64).float().tolist()
     config.activation = ttnn.UnaryWithParam(op, value, value)
     assert config.activation.params == 2 * torch.tensor(expected_params, dtype=torch.float64).float().tolist()
+    # The sweeps replay traced activations by type name, read-back ones included.
+    from tests.sweep_framework.sweep_utils.op_kwargs_utils import _parse_unary_with_param
+
+    traced = {"type": type(config.activation).__name__, "value": repr(config.activation)}
+    assert _parse_unary_with_param(traced).op_type == op, f"traced read-back activation not replayed: {traced}"
 
 
 @pytest.mark.parametrize(

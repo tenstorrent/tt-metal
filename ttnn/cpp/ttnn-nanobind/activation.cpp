@@ -106,6 +106,7 @@ void py_module(nb::module_& mod) {
         .def(nb::init<UnaryOpType, int32_t, int32_t>())
         .def(nb::init<UnaryOpType, uint32_t>())
         .def(nb::init<UnaryOpType, uint32_t, uint32_t>())
+        .def(nb::init<const EltwiseUnaryWithParam&>())
         .def(nb::init<UnaryWithParam>())
         .def(
             "__init__",
