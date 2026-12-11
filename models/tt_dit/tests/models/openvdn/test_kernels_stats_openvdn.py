@@ -212,6 +212,7 @@ def test_frame_stats_l1_kernel(mesh_device):
             for part, got, exp in (("A", a, a_ref), ("B", b, b_ref)):
                 if "OPENVDN_STATS_SKIP" not in env:  # the timing probes compute wrong results
                     _check(f"frame_stats_l1[{name}] {part}", ttnn.to_torch(got).double(), exp)
+            run_stats(l1_out)  # compile (no new binaries during capture)
             ttnn.synchronize_device(mesh_device)
             per_trace, replays = 10, 5
             trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
