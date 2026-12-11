@@ -8,13 +8,19 @@ Names are `<group>.<name>`. Groups: `time` (seconds, always collected), `sanity`
 video is not blank or frozen), `quality` (CLIP, VBench, colour statistics), `acc` (tensor accuracy
 against a reference). Video metrics are computed per clip (one clip per seed) and averaged.
 
-Heavy dependencies (open_clip, vbench) are imported only when their metric is requested.
+`quality.clip` and `quality.vbench.*` are "scored" metrics: `models.tt_dit.vbench_tt.scorer` computes
+them from the clips written as MP4, on a Tenstorrent mesh of its own (backend `tt`) or on the CPU
+(backend `cpu`, VBench's own models). They are kept apart from the host metrics because the device
+scorer cannot share the model's mesh, so the harness decides when they can run (see `harness`).
+
+Heavy dependencies (torch, open_clip, vbench, ttnn) are imported only when a scored metric runs.
 """
 
 from __future__ import annotations
 
 import fnmatch
 import math
+import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -24,14 +30,19 @@ import numpy as np
 from .output import Output
 from .spec import ReferenceFreeModelPerfSpec
 
-DEFAULT_VBENCH_DIMENSIONS = (
+# The VBench dimensions the scorer implements (vbench_tt.scorer.VBENCH_METRICS); `quality.vbench.*`
+# with no bounded dimension means all of them.
+VBENCH_DIMENSIONS = (
     "subject_consistency",
     "background_consistency",
     "motion_smoothness",
     "dynamic_degree",
     "imaging_quality",
 )
-SAMPLED_FRAMES = 8  # frames per clip for CLIP and colour statistics, evenly spaced
+SAMPLED_FRAMES = 8  # frames per clip for colour statistics, evenly spaced
+CLIP = "quality.clip"
+VBENCH_PREFIX = "quality.vbench."
+SCORER_BACKENDS = ("tt", "cpu")
 
 
 class MetricError(RuntimeError):
@@ -129,66 +140,87 @@ def _first_frame_pcc(output: Output, ctx: dict) -> float | None:
     return float(np.mean([pcc(np.asarray(clip)[0], seed_image) for clip in output.clips]))
 
 
-def _clip_score(output: Output, ctx: dict) -> float | None:
-    if not output.prompt:
-        return None
-    from PIL import Image
-
-    from models.tt_dit.tests.dataset_eval.clip_encoder import CLIPEncoder
-
-    encoder = ctx.get("clip_encoder") or CLIPEncoder()
-    ctx["clip_encoder"] = encoder
-    scores = [
-        encoder.get_clip_score(output.prompt, Image.fromarray(frame.astype(np.uint8))).item() * 100.0
-        for clip in output.clips
-        for frame in _sample(np.asarray(clip))
-    ]
-    return float(np.mean(scores))
-
-
 REFERENCE_FREE: dict[str, Callable[[Output, dict], float | None]] = {
     "sanity.std": _per_clip(_std),
     "sanity.mean_frame_delta": _per_clip(_mean_frame_delta),
     "sanity.shape_ok": _shape_ok,
     "sanity.first_frame_pcc": _first_frame_pcc,
-    "quality.clip": _clip_score,
     "quality.colorfulness": _per_clip(lambda clip: colorfulness(_sample(clip))),
     "quality.lab_b": _per_clip(lambda clip: lab_b(_sample(clip))),
 }
 
 
-def _vbench_dimensions(requested: list[str], perf_spec: dict[str, Any]) -> list[str]:
-    """VBench dimensions: those named explicitly or bounded in perf_spec, else the default five for `.*`."""
-    prefix = "quality.vbench."
-    explicit = {name[len(prefix) :] for name in requested if name.startswith(prefix) and "*" not in name}
-    if any(name.startswith(prefix) and "*" in name for name in requested):
-        bounded = {name[len(prefix) :] for name in perf_spec if name.startswith(prefix)}
-        explicit |= bounded or set(DEFAULT_VBENCH_DIMENSIONS)
-    return sorted(explicit)
+# ----------------------------------------------------------------------------- scored metrics
 
 
-def _vbench(output: Output, dimensions: list[str], workdir: Path) -> dict[str, float]:
-    from models.tt_dit.utils.vbench import score_vbench
+def scorer_backend(machine_spec: dict[str, Any]) -> str:
+    """`VBENCH_SCORER` if set (as for the Wan2.2 tests), else `tt` on Blackhole and `cpu` elsewhere.
+
+    The device scorer is validated against CPU VBench on Blackhole only
+    (models/tt_dit/tests/unit/test_vbench_tt_parity.py), so Wormhole and torch specs score on the CPU.
+    """
+    backend = os.environ.get("VBENCH_SCORER") or ("tt" if machine_spec.get("arch") == "blackhole" else "cpu")
+    if backend not in SCORER_BACKENDS:
+        raise MetricError(f"VBENCH_SCORER must be one of {SCORER_BACKENDS}, got {backend!r}")
+    return backend
+
+
+def scored_dimensions(spec: ReferenceFreeModelPerfSpec) -> list[str]:
+    """The scorer metrics `output_spec["metrics"]` asks for: VBench dimensions, plus `clip_score` for
+    `quality.clip`. `quality.vbench.*` means the dimensions bounded in perf_spec, else all five."""
+    requested = list(spec.output_spec.get("metrics", []))
+    dimensions = {
+        name[len(VBENCH_PREFIX) :] for name in requested if name.startswith(VBENCH_PREFIX) and "*" not in name
+    }
+    if any(name.startswith(VBENCH_PREFIX) and "*" in name for name in requested):
+        bounded = {name[len(VBENCH_PREFIX) :] for name in spec.perf_spec if name.startswith(VBENCH_PREFIX)}
+        dimensions |= bounded or set(VBENCH_DIMENSIONS)
+    unknown = dimensions - set(VBENCH_DIMENSIONS)
+    if unknown:
+        raise MetricError(f"unknown VBench dimensions {sorted(unknown)}; known: {list(VBENCH_DIMENSIONS)}")
+    ordered = [dim for dim in VBENCH_DIMENSIONS if dim in dimensions]
+    if any(fnmatch.fnmatchcase(CLIP, pattern) for pattern in requested):
+        ordered.append("clip_score")
+    return ordered
+
+
+def scored_metric_name(dimension: str) -> str:
+    return CLIP if dimension == "clip_score" else VBENCH_PREFIX + dimension
+
+
+def export_clips(output: Output, workdir: Path) -> list[Path]:
+    """The clips as the MP4 files the scorer reads, `<workdir>/scored_<index>.mp4`."""
     from models.tt_dit.utils.video import export_to_video
 
-    if not output.prompt:
-        raise MetricError("VBench needs the prompt the clips were made from")
-    per_clip: list[dict[str, float]] = []
+    if output.kind != "video":
+        raise MetricError(f"VBench and CLIP metrics need video output, not {output.kind}")
+    workdir.mkdir(parents=True, exist_ok=True)
+    paths = []
     for index, clip in enumerate(output.clips):
-        path = workdir / f"vbench_{index}.mp4"
+        path = workdir / f"scored_{index}.mp4"
         export_to_video(np.asarray(clip), str(path), fps=output.fps)
-        per_clip.append(score_vbench(str(path), prompt=output.prompt, dimensions=dimensions))
-    return {
-        f"quality.vbench.{dim}": float(np.mean([scores[dim] for scores in per_clip if dim in scores]))
-        for dim in dimensions
-        if any(dim in scores for scores in per_clip)
-    }
+        paths.append(path)
+    return paths
 
 
-def reference_free(spec: ReferenceFreeModelPerfSpec, output: Output, workdir: Path) -> dict[str, float]:
-    """Timing plus every metric `output_spec["metrics"]` asks for. Wildcards such as `sanity.*` expand
-    to the registered metrics that apply to this output; a metric named exactly but not applicable is
-    left out, so a bound on it reports `missing`."""
+def score(clips: list[Path], prompt: str | None, dimensions: list[str], backend: str) -> dict[str, float]:
+    """Score every clip and average over clips. With backend `tt` the scorer opens a mesh of its own on
+    this host's chips, so the model's mesh must already be closed; it is closed again before returning."""
+    from models.tt_dit.vbench_tt.scorer import close_scorer, score_clip
+
+    if not prompt:
+        raise MetricError("VBench and CLIP metrics need the prompt the clips were made from")
+    try:
+        per_clip = [score_clip(str(path), prompt=prompt, dimensions=dimensions, backend=backend) for path in clips]
+    finally:
+        close_scorer(backend)
+    return {scored_metric_name(dim): float(np.mean([scores[dim] for scores in per_clip])) for dim in dimensions}
+
+
+def reference_free(spec: ReferenceFreeModelPerfSpec, output: Output) -> dict[str, float]:
+    """Timing plus every host metric `output_spec["metrics"]` asks for; the scored metrics come from
+    `score`. Wildcards such as `sanity.*` expand to the registered metrics that apply to this output; a
+    metric named exactly but not applicable is left out, so a bound on it reports `missing`."""
     values = timing_metrics(output.timings)
     requested = list(spec.output_spec.get("metrics", []))
     ctx: dict[str, Any] = {}
@@ -197,19 +229,22 @@ def reference_free(spec: ReferenceFreeModelPerfSpec, output: Output, workdir: Pa
             value = fn(output, ctx)
             if value is not None:
                 values[name] = value
-    dimensions = _vbench_dimensions(requested, spec.perf_spec)
-    if dimensions:
-        workdir.mkdir(parents=True, exist_ok=True)
-        values.update(_vbench(output, dimensions, workdir))
+    check_requested(spec)
+    return values
+
+
+def check_requested(spec: ReferenceFreeModelPerfSpec) -> None:
+    """Raise `MetricError` for a requested metric pattern that matches nothing this harness computes."""
+    requested = list(spec.output_spec.get("metrics", []))
+    known = [*REFERENCE_FREE, CLIP]
     unknown = [
         pattern
         for pattern in requested
-        if not pattern.startswith("quality.vbench.")
-        and not any(fnmatch.fnmatchcase(name, pattern) for name in REFERENCE_FREE)
+        if not pattern.startswith(VBENCH_PREFIX) and not any(fnmatch.fnmatchcase(name, pattern) for name in known)
     ]
     if unknown:
         raise MetricError(f"unknown metrics requested: {unknown}")
-    return values
+    scored_dimensions(spec)
 
 
 # ----------------------------------------------------------------------------- comparison

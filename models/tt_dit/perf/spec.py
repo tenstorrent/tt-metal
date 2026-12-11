@@ -269,9 +269,7 @@ class ReferenceBasedModelPerfSpec:
         if canonical_json(ref.input_spec) != canonical_json(test.input_spec):
             raise SpecError("reference and test input_spec differ; both sides must see the same inputs")
         if ref.output_spec["kind"] != test.output_spec["kind"]:
-            raise SpecError(
-                f"reference output kind {ref.output_spec['kind']!r} != test {test.output_spec['kind']!r}"
-            )
+            raise SpecError(f"reference output kind {ref.output_spec['kind']!r} != test {test.output_spec['kind']!r}")
         _validate_bounds(self.perf_spec, where="reference_perf_spec")
 
     @property

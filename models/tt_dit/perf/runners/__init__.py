@@ -53,7 +53,9 @@ class Runner:
             raise SpecError(f"{where}: accuracy_mode keys {sorted(unknown)} not accepted; accepted: {sorted(allowed)}")
         unknown = set(self.spec.input_spec) - self.INPUT_KEYS - {"case"}
         if unknown:
-            raise SpecError(f"{where}: input_spec keys {sorted(unknown)} not accepted; accepted: {sorted(self.INPUT_KEYS)}")
+            raise SpecError(
+                f"{where}: input_spec keys {sorted(unknown)} not accepted; accepted: {sorted(self.INPUT_KEYS)}"
+            )
         for slot, choice in self.spec.overrides.items():
             if choice not in self.OVERRIDES.get(slot, ()):
                 raise SpecError(

@@ -13,6 +13,13 @@ Steps, in order:
 4. Run the test: open the mesh (unless one was passed in), build, run, close.
 5. With the device closed, compute the metrics (rank 0 only on a multi-host run).
 6. Check every bound, write result.json, and with `generate_baseline` the proposed perf_specs.
+
+Scored metrics (`quality.clip`, `quality.vbench.*`) with the device scorer need this host's chips
+for a mesh of their own, so step 5 scores them only when the harness opened and closed the model's
+mesh itself on a single host. Otherwise (a caller holds the mesh, or a multi-host run, where rank 0
+cannot open its chips alone) the run writes the clips and `pending_scores.json`, reports verdict
+`pending`, and `finish_scoring(output_dir)` (`model_perf --score_run DIR`, on the first host once
+every rank has exited) scores them, checks their bounds and rewrites result.json.
 """
 
 from __future__ import annotations
@@ -34,12 +41,14 @@ from .output import Output
 from .runners import Runner, runner_for
 from .spec import Bounds, ReferenceBasedModelPerfSpec, ReferenceFreeModelPerfSpec, SpecError, is_tt_machine
 
-EXIT_CODES = {"pass": 0, "fail": 1, "error": 2}
+# "pending": every bound checked so far passed, and the scored metrics wait for `finish_scoring`.
+EXIT_CODES = {"pass": 0, "fail": 1, "error": 2, "pending": 0}
+PENDING_SCORES = "pending_scores.json"
 
 
 @dataclass
 class RunResult:
-    verdict: str  # "pass", "fail" or "error"
+    verdict: str  # "pass", "fail", "error" or "pending"
     test_id: str
     reference_id: str | None = None
     metrics: list[bounds.MetricResult] = field(default_factory=list)
@@ -61,6 +70,20 @@ class RunResult:
             "errors": self.errors,
         }
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any], output_dir: Path | None = None) -> RunResult:
+        data = dict(data)
+        result = cls(
+            verdict=data.pop("verdict"),
+            test_id=data.pop("test_id"),
+            reference_id=data.pop("reference_id", None),
+            metrics=[_metric_from_dict(m) for m in data.pop("metrics", [])],
+            errors=data.pop("errors", []),
+        )
+        result.info = data
+        result.output_dir = output_dir
+        return result
+
     def write(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(self.to_dict(), indent=2, default=str) + "\n")
@@ -75,6 +98,12 @@ class RunResult:
             hi = "" if m.high is None else f" <= {m.high:g}"
             lines.append(f"  [{m.status:>11}] {m.side:>10} {m.name}: {lo}{value}{hi}")
         lines += [f"  error: {e.splitlines()[0]}" for e in self.errors]
+        if self.verdict == "pending":
+            pending = self.info.get("pending_scoring", {})
+            lines.append(
+                f"  pending: {', '.join(pending.get('metrics', []))} -- score with "
+                f"`python -m models.tt_dit.model_perf --score_run {self.output_dir}`"
+            )
         return "\n".join(lines)
 
 
@@ -117,7 +146,9 @@ def run(
         "started": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "test_config": test.source,
         "reference_config": reference.source if reference else None,
-        "notes": {k: v for k, v in {"test": test.note, "reference": reference.note if reference else None}.items() if v},
+        "notes": {
+            k: v for k, v in {"test": test.note, "reference": reference.note if reference else None}.items() if v
+        },
     }
     started = time.monotonic()
     try:
@@ -150,6 +181,9 @@ def _run(
         ReferenceBasedModelPerfSpec(reference, test, reference_perf_spec)
     test_runner = runner_for(test)
     reference_runner = runner_for(reference) if reference is not None else None
+    metrics.check_requested(test)
+    scored = metrics.scored_dimensions(test)
+    backend = metrics.scorer_backend(test.machine_spec) if scored else None
 
     # 2. Check the machine.
     if not is_tt_machine(test.machine_spec):
@@ -198,8 +232,31 @@ def _run(
     artifacts = _save_artifacts(test_output, output_dir) if test.output_spec.get("save", True) else {}
     if artifacts:
         result.info["artifacts"] = artifacts
-    test_values = metrics.reference_free(test, test_output, output_dir / "metrics")
-    checked = bounds.check(test_values, test.perf_spec, side="test")
+    test_values = metrics.reference_free(test, test_output)
+    perf_spec = test.perf_spec
+    pending = None
+    if scored:
+        result.info["scorer"] = backend
+        clips = metrics.export_clips(test_output, output_dir / "metrics")
+        if backend == "tt" and (mesh_device is not None or machine.is_multihost()):
+            names = [metrics.scored_metric_name(dim) for dim in scored]
+            pending = {
+                "backend": backend,
+                "prompt": test_output.prompt,
+                "dimensions": scored,
+                "clips": [str(path.relative_to(output_dir)) for path in clips],
+                "perf_spec": {k: v for k, v in perf_spec.items() if k in names},
+                "base_perf_spec": {k: v for k, v in perf_spec.items() if k not in names},
+            }
+            perf_spec = pending["base_perf_spec"]
+            (output_dir / PENDING_SCORES).write_text(json.dumps(pending, indent=2) + "\n")
+            result.info["pending_scoring"] = {"metrics": names, "file": str(output_dir / PENDING_SCORES)}
+            why = "the caller holds the mesh" if mesh_device is not None else "multi-host run"
+            logger.info(f"scored metrics pending ({why}): {names}")
+        else:
+            logger.info(f"scoring {scored} with the {backend} scorer")
+            test_values.update(metrics.score(clips, test_output.prompt, scored, backend))
+    checked = bounds.check(test_values, perf_spec, side="test")
     comparison_values: dict[str, float] = {}
     if reference is not None:
         compared_test = test_output
@@ -214,6 +271,8 @@ def _run(
     # 6. Check and report.
     result.metrics = checked
     result.verdict = bounds.verdict(checked)
+    if pending is not None and result.verdict == "pass":
+        result.verdict = "pending"
     if generate_baseline:
         proposals = {"proposed_perf_spec.json": bounds.propose(test.perf_spec, test_values)}
         if reference is not None:
@@ -222,7 +281,60 @@ def _run(
             (output_dir / name).write_text(json.dumps(proposal, indent=2) + "\n")
         result.info["proposals"] = [str(output_dir / name) for name in proposals]
         result.info["generate_baseline"] = True
-        result.verdict = "pass"  # a baseline run records; it does not gate
+        result.verdict = "pending" if pending is not None else "pass"  # a baseline run records; it does not gate
+
+
+def finish_scoring(output_dir: Path) -> RunResult:
+    """Score a run's pending metrics (see the module docstring) and rewrite its result.json.
+
+    Run where the device scorer can open this host's chips: on a single host after the run's process
+    has exited, or for a multi-host run on the first host once every rank has. Like `run`, it never
+    raises; a failure comes back as verdict "error".
+    """
+    output_dir = Path(output_dir)
+    result_path = output_dir / "result.json"
+    try:
+        result = RunResult.from_dict(json.loads(result_path.read_text()), output_dir)
+    except (OSError, ValueError, KeyError) as e:
+        result = RunResult(verdict="error", test_id=str(output_dir), errors=[f"cannot read {result_path}: {e}"])
+        result.output_dir = output_dir
+        return result
+    started = time.monotonic()
+    try:
+        pending = json.loads((output_dir / PENDING_SCORES).read_text())
+        clips = [output_dir / clip for clip in pending["clips"]]
+        values = metrics.score(clips, pending["prompt"], pending["dimensions"], pending["backend"])
+        checked = bounds.check(values, pending["perf_spec"], side="test")
+        result.metrics = [m for m in result.metrics if m.name not in values] + checked
+        if result.verdict != "error":
+            result.verdict = bounds.verdict(result.metrics)
+        if result.info.get("generate_baseline"):
+            proposal_path = output_dir / "proposed_perf_spec.json"
+            proposal = json.loads(proposal_path.read_text())
+            proposal_path.write_text(json.dumps(bounds.propose(proposal, values), indent=2) + "\n")
+            if result.verdict != "error":
+                result.verdict = "pass"
+        (output_dir / PENDING_SCORES).unlink()
+        result.info.pop("pending_scoring", None)
+        result.info["scored_after_run"] = {
+            "started": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "commit": git_commit(),
+        }
+    except Exception as e:  # noqa: BLE001 -- as in run(): an "error" result, never a traceback exit
+        result.verdict = "error"
+        result.errors.append(f"{type(e).__name__}: {e}\n{traceback.format_exc()}")
+        logger.error(f"{result.test_id}: scoring failed: {type(e).__name__}: {e}")
+    result.info["scoring_duration_s"] = round(time.monotonic() - started, 3)
+    result.write(result_path)
+    logger.info(f"wrote {result_path}\n{result.summary()}")
+    return result
+
+
+def _metric_from_dict(data: dict[str, Any]) -> bounds.MetricResult:
+    value = data.get("value")
+    if isinstance(value, str):  # NaN or inf, which to_dict wrote as a string
+        value = float(value)
+    return bounds.MetricResult(**{**data, "value": value})
 
 
 def _execute(runner: Runner, mesh_device: Any) -> Output:
