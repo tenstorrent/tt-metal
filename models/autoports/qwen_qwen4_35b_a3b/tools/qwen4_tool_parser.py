@@ -105,9 +105,102 @@ def _fix_request(request):
     return request
 
 
+# JSON-schema keywords this vLLM's XGrammar (0.2.8) compiles into a grammar that rejects valid values: patternProperties
+# (the regex becomes a literal key: {"x_": 340} instead of {"x_signups": -12}), propertyNames with a pattern (rejects
+# matching keys), contains / minContains / maxContains (behaves like items). Strict tool calling (--tool-strict-level
+# parameter, RC1.5) then forces a wrong answer (STRICT-TC 13:58Z: 8/2855 value_mismatch, all patternProperties). The
+# grammar gets a relaxed copy of such a parameter: its type only (unconstrained inside); keywords on the parameters
+# object itself are dropped. The prompt and the argument typing keep the client's schema (request.tools is untouched).
+UNSUPPORTED_KEYWORDS = ("patternProperties", "propertyNames", "contains", "minContains", "maxContains")
+
+
+def _uses_unsupported(node, root, seen=()):
+    """the unsupported keywords node uses, also through local $refs into root (cycles stop)"""
+    found = set()
+    if isinstance(node, dict):
+        found |= {k for k in UNSUPPORTED_KEYWORDS if k in node}
+        r = node.get("$ref")
+        if isinstance(r, str) and r not in seen:
+            found |= _uses_unsupported(_resolve(root, r), root, seen + (r,))
+        for k, v in node.items():
+            if k not in ("$defs", "definitions", "const", "enum", "default", "examples"):
+                found |= _uses_unsupported(v, root, seen)
+    elif isinstance(node, list):
+        for v in node:
+            found |= _uses_unsupported(v, root, seen)
+    return found
+
+
+def relax_schema(params):
+    """(schema for the grammar, {parameter: keywords}) for a tool's parameters schema; the input is not modified and
+    is returned as is when nothing needs relaxing"""
+    if not isinstance(params, dict):
+        return params, {}
+    changed, out = {}, None
+    top = {k for k in UNSUPPORTED_KEYWORDS if k in params}
+    if top:
+        out = {k: v for k, v in params.items() if k not in top and k != "additionalProperties"}
+        changed["(parameters)"] = top
+    props = params.get("properties")
+    if isinstance(props, dict):
+        new_props = dict(props)
+        for name, sch in props.items():
+            kw = _uses_unsupported(sch, params)
+            if kw:
+                new_props[name] = {k: sch[k] for k in ("type", "description") if isinstance(sch, dict) and k in sch}
+                changed[name] = kw
+        if len(changed) > bool(top):
+            out = dict(out if out is not None else params)
+            out["properties"] = new_props
+    return (out if out is not None else params), changed
+
+
+_SCHEMA_SHAPE_KEYS = ("properties", "additionalProperties", "patternProperties", "$ref", "anyOf", "oneOf", "allOf")
+
+
+def close_empty_parameters(params):
+    """{"type": "object", "properties": {}} for a tool that declares no parameters: parameters missing, {} or
+    {"type": "object"} (OpenAI: an omitted parameters schema is an empty parameter list). As JSON schema those are
+    free-form objects, so the strict grammar let the model invent arguments for a no-argument tool (Q's J1). Other
+    schemas are returned as is."""
+    if params is None:
+        return {"type": "object", "properties": {}}
+    if isinstance(params, dict) and params.get("type", "object") == "object":
+        if not any(k in params for k in _SCHEMA_SHAPE_KEYS):
+            return {**params, "type": "object", "properties": {}}
+    return params
+
+
+def _relaxed_tools_request(request):
+    """request itself, or a copy whose tools carry relax_schema'd / close_empty_parameters'd parameters (for the
+    grammar only)"""
+    tools = getattr(request, "tools", None) or []
+    new_tools, notes, changed_any = [], [], False
+    for t in tools:
+        f = getattr(t, "function", None)
+        p = getattr(f, "parameters", None)
+        q, changed = relax_schema(close_empty_parameters(p))
+        if q is not p:
+            t = t.model_copy(update={"function": f.model_copy(update={"parameters": q})})
+            changed_any = True
+        if changed:
+            notes.append(f"{f.name}: " + ", ".join(f"{k} ({'/'.join(sorted(v))})" for k, v in changed.items()))
+        new_tools.append(t)
+    if not changed_any:
+        return request
+    if not notes:
+        return request.model_copy(update={"tools": new_tools})
+    _log.info("strict tool grammar: unconstrained parameters with JSON-schema keywords XGrammar mis-compiles: %s",
+              "; ".join(notes))  # fmt: skip
+    return request.model_copy(update={"tools": new_tools})
+
+
 import ast  # noqa: E402
 import json  # noqa: E402
+import logging  # noqa: E402
 import math  # noqa: E402
+
+_log = logging.getLogger("vllm.qwen4_tool_parser")
 
 from vllm.parser.qwen3 import Qwen3Parser  # noqa: E402
 from vllm.tool_parsers.abstract_tool_parser import ToolParserManager  # noqa: E402
@@ -330,14 +423,113 @@ class Qwen4Parser(Qwen3Parser):
         return out if out != json.dumps(json.loads(args_json), ensure_ascii=False) else args_json
 
 
+ENVELOPE_MAX_WHITESPACE = 2
+"""Most consecutive whitespace characters the tool-call grammar admits between and around parameters (JSON-typed
+values included). String values are free text and are not limited."""
+
+
+def fix_tool_call_envelope(tag):
+    """Make xgrammar's qwen_3_coder tool-call tags accept every call the chat template renders, and nothing endless.
+
+    xgrammar 0.2.8 begins each call with "<tool_call>\n<function=NAME>\n" and ends it with
+    "\n</function>\n</tool_call>".
+    The template renders a call without arguments as "<function=NAME>\n</function>": one newline, where the grammar
+    wants two. The model's natural "</function>" is then masked, the stop token stays masked inside the call, and the
+    unbounded whitespace the JSON grammar allows absorbs the probability until max_tokens (C rc2_probe: 3/64 at the cap,
+    all on a no-argument tool). Arguments in another order than the schema's are rejected the same way. Per call tag:
+    the begin tag drops its trailing newline (the content's whitespace takes it), parameters are accepted in any order,
+    and whitespace runs are capped at ENVELOPE_MAX_WHITESPACE. Mutates ``tag`` in place and returns it (None passes)."""
+    from xgrammar.structural_tag import JSONSchemaFormat, TagFormat
+
+    def visit(node):
+        content = getattr(node, "content", None)
+        if isinstance(node, TagFormat) and isinstance(content, JSONSchemaFormat) and content.style == "qwen_xml":
+            if node.begin.startswith("<tool_call>") and node.begin.endswith(">\n"):
+                node.begin = node.begin[:-1]
+            node.content.any_order = True
+            node.content.max_whitespace_cnt = ENVELOPE_MAX_WHITESPACE
+        if isinstance(node, (list, tuple)):
+            for x in node:
+                visit(x)
+        elif hasattr(type(node), "model_fields"):
+            for name in type(node).model_fields:
+                visit(getattr(node, name))
+
+    if tag is not None:
+        visit(tag.format)
+    return tag
+
+
 class Qwen4CoderToolParser(Qwen3EngineToolParser):  # type: ignore[valid-type, misc]
     _parser_engine_cls = Qwen4Parser
 
     def get_structural_tag(self, request, **kw):
-        return super().get_structural_tag(_fix_request(request), **kw)
+        tag = super().get_structural_tag(_relaxed_tools_request(_fix_request(request)), **kw)
+        return fix_tool_call_envelope(tag)
 
     def adjust_request(self, request):
         return super().adjust_request(_fix_request(request))
 
 
 ToolParserManager.register_module(name="qwen4_coder", module=Qwen4CoderToolParser)
+
+
+# ---- stop strings apply to the answer, not to the reasoning (Q's J1 F5). vLLM 0.33 matches `stop` against the whole
+# detokenized output, so a stop string the model writes while thinking ends the request inside <think>: content null,
+# finish_reason "stop". OpenAI/OpenRouter apply stop to the visible output. When the prompt ends with <think> (thinking
+# on; off renders <think></think>), stop strings are checked only from the first token after </think>. Token ids and
+# texts are unchanged; only where a stop string may match moves. This module is the --tool-parser-plugin, so it is
+# imported in the API server process, which runs the detokenizer (AsyncLLM output processor).
+
+
+def _install_reasoning_stop():
+    from vllm.v1.engine import detokenizer as _dt
+
+    base = _dt.BaseIncrementalDetokenizer
+    if getattr(base, "_qwen4_reasoning_stop", False):
+        return
+    orig_init, orig_update = base.__init__, base.update
+    ids = {}  # id(tokenizer) -> (<think> id, </think> id) or None
+
+    def think_ids(tok):
+        key = id(tok)
+        if key not in ids:
+            try:
+                a, b = tok.convert_tokens_to_ids("<think>"), tok.convert_tokens_to_ids("</think>")
+                unk = getattr(tok, "unk_token_id", None)
+                ids[key] = (a, b) if isinstance(a, int) and isinstance(b, int) and unk not in (a, b) else None
+            except Exception:  # a tokenizer without these tokens: plain vLLM behaviour
+                ids[key] = None
+        return ids[key]
+
+    def __init__(self, request, *a, **kw):
+        orig_init(self, request, *a, **kw)
+        p = getattr(request, "prompt_token_ids", None)
+        self._q4_last_prompt = p[-1] if p else None
+        self._q4_end = None  # </think> id while the output is reasoning; None once it is not (or never was)
+        self._q4_undecided = bool(self.stop)
+
+    def update(self, new_token_ids, stop_terminated):
+        if self._q4_undecided:
+            self._q4_undecided = False
+            t = think_ids(getattr(self, "tokenizer", None))
+            if t is not None and self._q4_last_prompt == t[0]:
+                self._q4_end = t[1]
+        if self._q4_end is None or not new_token_ids:
+            return orig_update(self, new_token_ids, stop_terminated)
+        end = self._q4_end
+        i = new_token_ids.index(end) + 1 if end in new_token_ids else len(new_token_ids)
+        head, rest = new_token_ids[:i], new_token_ids[i:]
+        stop, self.stop = self.stop, []
+        try:
+            orig_update(self, head, stop_terminated and not rest)
+        finally:
+            self.stop = stop
+        if head[-1] == end:
+            self._q4_end = None
+        return orig_update(self, rest, stop_terminated) if rest else None
+
+    base.__init__, base.update, base._qwen4_reasoning_stop = __init__, update, True
+
+
+_install_reasoning_stop()
