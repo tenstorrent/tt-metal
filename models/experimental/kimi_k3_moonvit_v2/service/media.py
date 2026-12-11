@@ -252,8 +252,8 @@ class KimiK3Media:
         """Put the vision weights on `mesh_device`, run the encoder once and capture its trace.
 
         mesh_device: the (1, 4) ring, opened by the service with `device_params`; it is not opened, closed or reset
-        here, and any other width along axis 1 raises ValueError. weights_path: the Kimi-K3 checkpoint folder; only
-        the shards that hold the vision tower and projector are read. options:
+        here, and any other width along axis 1, or 4 chips wired as a line, raises ValueError. weights_path: the
+        Kimi-K3 checkpoint folder; only the shards that hold the vision tower and projector are read. options:
         - `cache_dir` (optional): a folder that keeps the converted weights for the next load
           (`tt/module.py:load_cached`); valid only for this mesh shape.
         - `stub_embeddings` (optional, bool): encode writes seeded stand-in embeddings; mesh_device and weights_path
@@ -277,13 +277,19 @@ class KimiK3Media:
             raise ValueError("mesh_device is None: load runs the encoder on the ring that the service opened")
         import ttnn
         from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import load_vision_state_dict
-        from models.experimental.kimi_k3_moonvit_v2.tt.ccl import RING_NUM_LINKS, TT_CCL, ParallelFactor
+        from models.experimental.kimi_k3_moonvit_v2.tt.ccl import (
+            RING_NUM_LINKS,
+            TT_CCL,
+            ParallelFactor,
+            check_ring,
+        )
         from models.experimental.kimi_k3_moonvit_v2.tt.module import load_cached
         from models.experimental.kimi_k3_moonvit_v2.tt.trace import Trace
         from models.experimental.kimi_k3_moonvit_v2.tt.vision_model import TT_MoonViT_Vision_Model
 
         ccl = model = inputs = None
         try:
+            check_ring(mesh_device, SP_AXIS)
             ccl = TT_CCL(mesh_device, num_links=RING_NUM_LINKS, topology=ttnn.Topology.Ring)
             model = self._model = TT_MoonViT_Vision_Model(
                 self.config, mesh_device=mesh_device, sequence_parallel=ParallelFactor(RING_SIZE, SP_AXIS), ccl=ccl

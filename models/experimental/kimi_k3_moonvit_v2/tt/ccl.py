@@ -63,6 +63,29 @@ def ring_fabric_router_config() -> ttnn.FabricRouterConfig:
     return config
 
 
+def check_ring(mesh_device: ttnn.MeshDevice, mesh_axis: int) -> None:
+    """Raise ValueError unless the chips along `mesh_axis` of a one-row `mesh_device` are wired as a ring.
+
+    On a ring every chip reaches its two neighbours through different ethernet directions. On a line the end
+    chips have one neighbour, so the fabric routes the wraparound hop out through the same direction as the
+    inward hop, and ring attention then waits forever on data that never arrives. The fabric type does not tell
+    the two apart: a Galaxy ring of 4 opens as a 2x2 MESH, the same type as a line."""
+    width = tuple(mesh_device.shape)[mesh_axis]
+    coords = [[0, 0] for _ in range(width)]
+    for column, coord in enumerate(coords):
+        coord[mesh_axis] = column
+    nodes = [mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(*coord)) for coord in coords]
+    for column in range(width):
+        forward = ttnn.get_eth_forwarding_direction(mesh_device, nodes[column], nodes[(column + 1) % width])
+        backward = ttnn.get_eth_forwarding_direction(mesh_device, nodes[column], nodes[(column - 1) % width])
+        if forward is None or backward is None or forward == backward:
+            raise ValueError(
+                f"the {width} chips along mesh axis {mesh_axis} are not wired as a ring: chip {column} reaches "
+                f"chips {(column + 1) % width} and {(column - 1) % width} through ethernet directions {forward} "
+                f"and {backward}. Open device ids that form a ring"
+            )
+
+
 class ParallelFactor(NamedTuple):
     factor: int
     mesh_axis: int
