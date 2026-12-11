@@ -67,12 +67,14 @@ def resize_image(image: Image.Image, config: MoonViTConfig) -> np.ndarray:
     return _resize_and_pad(image, image.width, image.height, config)
 
 
-def resize_array(media: np.ndarray, config: MoonViTConfig) -> np.ndarray:
+def resize_array(media: np.ndarray, config: MoonViTConfig, out: np.ndarray | None = None) -> np.ndarray:
     """`resize_image` for uint8 RGB pixels [height, width, 3]. An image that needs no resize never goes through PIL
-    (at scale 1 Pillow's resize returns a copy, so this is the same), and is copied once, into the padded array."""
+    (at scale 1 Pillow's resize returns a copy, so this is the same), and is copied once, into the padded array.
+    With `out`, a uint8 array of the padded size, the result is written there and `out` is returned: a video chunk
+    takes each frame straight into its own array."""
     if media.dtype != np.uint8 or media.ndim != 3 or media.shape[2] != 3 or 0 in media.shape:
         raise ValueError(f"expected a non-empty uint8 RGB [height, width, 3] array, got {media.dtype} {media.shape}")
-    return _resize_and_pad(media, media.shape[1], media.shape[0], config)
+    return _resize_and_pad(media, media.shape[1], media.shape[0], config, out)
 
 
 def chessboard(height: int, width: int) -> np.ndarray:
@@ -100,7 +102,9 @@ def _to_rgb(image: Image.Image | np.ndarray) -> np.ndarray:
     return np.asarray(image.convert("RGB"))
 
 
-def _resize_and_pad(image: Image.Image | np.ndarray, width: int, height: int, config: MoonViTConfig) -> np.ndarray:
+def _resize_and_pad(
+    image: Image.Image | np.ndarray, width: int, height: int, config: MoonViTConfig, out: np.ndarray | None = None
+) -> np.ndarray:
     """The steps `resize_image` and `resize_array` share, for an image of width x height: check the grid, resize
     with Pillow only if the size changes, make it RGB, and pad."""
     plan = resize_plan(width, height, config)
@@ -112,13 +116,17 @@ def _resize_and_pad(image: Image.Image | np.ndarray, width: int, height: int, co
         if isinstance(image, np.ndarray):
             image = Image.fromarray(image)
         image = image.resize((plan.new_w, plan.new_h), resample=Image.Resampling.BICUBIC)
-    return _pad(_to_rgb(image), plan)
+    return _pad(_to_rgb(image), plan, out)
 
 
-def _pad(pixels: np.ndarray, plan: ResizePlan) -> np.ndarray:
-    """`np.pad` with black on the bottom and right, zeroing only the pad."""
+def _pad(pixels: np.ndarray, plan: ResizePlan, out: np.ndarray | None = None) -> np.ndarray:
+    """`np.pad` with black on the bottom and right, zeroing only the pad; into `out` when given, else a new array."""
     height, width = pixels.shape[:2]
-    out = np.empty((height + plan.pad_h, width + plan.pad_w, 3), np.uint8)
+    shape = (height + plan.pad_h, width + plan.pad_w, 3)
+    if out is None:
+        out = np.empty(shape, np.uint8)
+    elif out.shape != shape or out.dtype != np.uint8:
+        raise ValueError(f"out must be uint8 {shape}, got {out.dtype} {out.shape}")
     out[:height, :width] = pixels
     out[:height, width:] = 0
     out[height:] = 0

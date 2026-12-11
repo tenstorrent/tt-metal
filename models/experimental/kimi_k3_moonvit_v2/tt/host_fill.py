@@ -46,7 +46,7 @@ POOL_THREADS = min(8, os.cpu_count() or 1)
 _POOL = ThreadPoolExecutor(max_workers=POOL_THREADS, thread_name_prefix="moonvit-host")
 
 
-def _run_split(count: int, elements_each: int, work) -> None:
+def run_split(count: int, elements_each: int, work) -> None:
     """Run `work(start, stop)` over range(count) in pieces of at least MIN_TASK_ELEMENTS elements: inline when there
     is one piece, else on the pool."""
     tasks = max(1, min(count, POOL_THREADS, count * elements_each // MIN_TASK_ELEMENTS))
@@ -112,7 +112,7 @@ def normalized_patches_into(dst: torch.Tensor, pixels: np.ndarray, config: MoonV
                     mode="clip",  # uint8 indices are always in range; "raise" would buffer the output
                 )
 
-    _run_split(h // kh, rows_per_window_row * config.patch_dim, work)
+    run_split(h // kh, rows_per_window_row * config.patch_dim, work)
 
 
 def patch_values_into(

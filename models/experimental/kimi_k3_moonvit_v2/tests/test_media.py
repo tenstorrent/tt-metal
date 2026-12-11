@@ -83,7 +83,7 @@ def test_prepare_matches_hf(media, processor, hw):
     assert (item.grid_h, item.grid_w) == (h // 2, w // 2)
     assert item.n_tokens == h * w // 4
     pad = media.placeholder_token_ids["image"]
-    assert media.placeholder_token_ids == {"image": pad, "video": pad}
+    assert media.placeholder_token_ids == {"image": pad}
     assert (item.height, item.width) == hw
     assert media.stored_nbytes(item) == 16 + item.n_tokens * TEXT_HIDDEN * 2
 
@@ -159,7 +159,7 @@ def test_constructor_takes_the_checkpoint_folder(monkeypatch, media_args):
     monkeypatch.delenv(CHECKPOINT_ENV, raising=False)
     media = KimiK3Media(config, weights_path=folder)
     pad = config["media_placeholder_token_id"]
-    assert media.placeholder_token_ids == {"image": pad, "video": pad}
+    assert media.placeholder_token_ids == {"image": pad}
     assert media.tokenizer.special_tokens["<|media_pad|>"] == media.placeholder_token_ids["image"]
 
 
@@ -260,7 +260,7 @@ def test_video_expansion(media):
     frames = np.stack([random_array(200, 300, seed=s) for s in range(10)])
     item = media.prepare("video", frames, fps=10.0)
     runs = media.expansion(item)
-    pad = media.placeholder_token_ids["video"]
+    pad = media.placeholder_token_ids["image"]
     assert [n for token, n in runs if token == pad] == [item.chunk_tokens] * len(item.chunks)
     assert all(n == 1 for token, n in runs if token != pad)
     text = media.tokenizer.decode([token for token, _ in runs])
@@ -567,6 +567,6 @@ def test_stub_encode_writes_a_video_value_prefill_reads(stub_media):
     assert media_format.Header.read(fetched).kind == "video"
     assert bytes(fetched[:16]) == bytes([1]) + bytes(15)  # kind 1 ("video"), then zero padding
     rows = media_format.embeddings(fetched, TEXT_HIDDEN)
-    pads = sum(n for token, n in media.expansion(item) if token == media.placeholder_token_ids["video"])
+    pads = sum(n for token, n in media.expansion(item) if token == media.placeholder_token_ids["image"])
     assert rows.shape == (pads, TEXT_HIDDEN) == (item.n_tokens, TEXT_HIDDEN)
     assert np.array_equal(rows, _stub_rows(item, TEXT_HIDDEN))

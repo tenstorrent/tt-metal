@@ -38,6 +38,7 @@ from typing import NamedTuple
 
 import numpy as np
 
+from .host_fill import run_split
 from .image_prep import ResizePlan, resize_array, resize_plan
 from .model_config import (
     IN_PATCH_LIMIT_EACH_FRAME,
@@ -118,7 +119,8 @@ def video_chunks(
     """A video's decoded frames, uint8 RGB [N, height, width, 3] at `fps` frames a second -> its chunks, each the
     resized and padded frames of one grid, uint8 [t, H, W, 3] with t up to `TEMPORAL_MERGE_KERNEL_SIZE` and H and W
     multiples of 28; each chunk's start time (`format_timestamp`); and the plan. Each frame is resized as
-    `image_prep.resize_array` resizes an image, at the per-frame limit, bit for bit.
+    `image_prep.resize_array` resizes an image, at the per-frame limit, bit for bit, straight into its chunk's array
+    and on the host pool when the video is large enough (`host_fill.run_split`).
 
     Without `plan`, `frames` is every source frame and the plan is made here (`plan_video`). With the `plan` of the
     source video (`plan_video` of its frame count, rate and size), `frames` is only the frames the plan samples,
@@ -144,7 +146,13 @@ def video_chunks(
             raise ValueError(f"{frames.shape[2]}x{frames.shape[1]} frames are not the size the plan was made for")
         sampled = range(frames.shape[0])
     k = TEMPORAL_MERGE_KERNEL_SIZE
-    chunks = [
-        np.stack([resize_array(frames[i], resize) for i in sampled[at : at + k]]) for at in range(0, len(sampled), k)
-    ]
+    count = len(sampled)
+    frame_shape = (plan.frame.new_h + plan.frame.pad_h, plan.frame.new_w + plan.frame.pad_w, 3)
+    chunks = [np.empty((min(k, count - at), *frame_shape), np.uint8) for at in range(0, count, k)]
+
+    def work(start: int, stop: int) -> None:
+        for n in range(start, stop):
+            resize_array(frames[sampled[n]], resize, out=chunks[n // k][n % k])
+
+    run_split(count, math.prod(frame_shape), work)
     return chunks, chunk_timestamps(plan, fps), plan
