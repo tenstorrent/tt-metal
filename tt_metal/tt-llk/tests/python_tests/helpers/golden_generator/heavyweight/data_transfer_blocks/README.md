@@ -509,7 +509,7 @@ stopped paying and inheritance is the better tool again.
 
 | | L1 formats | Dest formats | Has | Lacks |
 |---|---|---|---|---|
-| Quasar | 15 | `Float16` `Float16_b` `Float32` `Int8` `Int16` `Int32` `UInt8` | MX: `MxFp8R` `MxFp8P` `MxFp4` `MxInt8` `MxInt4` `MxInt2` | **No block float.** No `MxFp4_2x_A/B`, which are src-register formats and never L1 formats. |
+| Quasar | 16 | `Float16` `Float16_b` `Float32` `Int8` `Int16` `Int32` `UInt8` | MX: `MxFp8R` `MxFp8P` `MxFp4` `MxInt8` `MxInt4` `MxInt2`. Plain `Int4`, sign-magnitude. | **No block float.** No `MxFp4_2x_A/B`, which are src-register formats and never L1 formats. |
 | Blackhole | 14 | `Float16` `Float16_b` `Float32` `Int8` `Int32` `UInt8` | Block float: `Bfp8` `Bfp8_b` `Bfp4_b` `Bfp2_b` | **No MX.** |
 | Wormhole | 13 | `Float16` `Float16_b` `Float32` `Int8` `Int32` `UInt8` | Block float: `Bfp8` `Bfp8_b` `Bfp4_b` `Bfp2_b` | **No MX.** No `Fp8_e4m3`, because Wormhole's only fp8 is Lf8 (e5m2). |
 
@@ -523,6 +523,7 @@ Quasar's L1-to-src mapping in full:
 | `Float32` and `Tf32` | `Tf32` | 8-bit exponent, 10-bit mantissa |
 | all six MX formats | `Float16_b` | **whatever you pack to** |
 | `Int8` `Int16` `Int32` `UInt8` | unchanged | |
+| `Int4` | `Int8` | sign-magnitude S1.3, two per byte with the even datum in the low nibble. The unpacker widens it. |
 
 ---
 

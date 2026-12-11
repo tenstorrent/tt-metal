@@ -25,6 +25,7 @@ from helpers.pack import (
     pack_fp8_e4m3,
     pack_fp16,
     pack_fp32,
+    pack_int4,
     pack_int8,
     pack_int16,
     pack_int32,
@@ -67,6 +68,7 @@ PACKERS: Dict[DataFormat, Callable] = {
     DataFormat.UInt16: pack_uint16,
     DataFormat.Int8: pack_int8,
     DataFormat.UInt8: pack_uint8,
+    DataFormat.Int4: pack_int4,
 }
 
 

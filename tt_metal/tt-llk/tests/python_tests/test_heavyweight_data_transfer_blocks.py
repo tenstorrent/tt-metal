@@ -300,6 +300,7 @@ def test_srcs_rejects_converting_fp16_under_dest_acc(l1_format, src_format):
         (WORMHOLE, DataFormat.MxFp8R),  # MX is Quasar-only
         (WORMHOLE, DataFormat.Fp8_e4m3),  # Wormhole's only fp8 is Lf8
         (BLACKHOLE, DataFormat.MxInt8),
+        (BLACKHOLE, DataFormat.Int4),  # plain Int4 is Quasar-only
     ],
     ids=lambda v: getattr(v, "name", type(v).__name__),
 )
@@ -450,6 +451,25 @@ def test_partial_tiles_round_trip(num_faces, face_r_dim):
     assert len(l1) == 2 * n
     back = QUASAR.unpack_from_l1(l1, DataFormat.Float16_b, geometry=geometry)
     assert torch.equal(back.float(), x)
+
+
+def test_int4_is_sign_magnitude_two_per_byte_and_unpacks_to_int8():
+    """Bit 3 is the sign and the even datum takes the low nibble, as
+    ``pack_int4`` writes it. The unpacker widens it to Int8 unchanged."""
+    x = torch.arange(2 * TILE) % 15 - 7
+    l1 = QUASAR.pack_to_l1(x, DataFormat.Int4)
+    assert len(l1) == TILE
+    # Datums 0 and 1 are -7 and -6: sign set, magnitudes 7 and 6.
+    assert l1[0] == 0xEF
+    assert torch.equal(QUASAR.unpack_from_l1(l1, DataFormat.Int4).long(), x)
+    assert QUASAR.src_format(DataFormat.Int4) == DataFormat.Int8
+    src = QUASAR.l1_to_srcA(l1[: TILE // 2], DataFormat.Int4)
+    assert src.dtype == torch.int8
+    assert torch.equal(src.long(), x[:TILE])
+    # 0x8 is sign-magnitude -0, which reads as 0.
+    assert QUASAR.unpack_from_l1(bytes([0x98]) * (TILE // 2), DataFormat.Int4)[
+        :2
+    ].tolist() == [0, -1]
 
 
 def test_multi_tile_buffers_round_trip_tile_by_tile():
