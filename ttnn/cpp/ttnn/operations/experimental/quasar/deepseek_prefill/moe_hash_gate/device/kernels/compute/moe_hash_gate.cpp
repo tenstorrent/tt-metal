@@ -9,22 +9,22 @@
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/moe_grouped_topk/device/kernels/compute/moe_gate_common_compute.hpp"
 
 void kernel_main() {
-    constexpr uint32_t cb_in_scores = dfb::in_scores;
-    constexpr uint32_t cb_sigmoid_scores = dfb::sigmoid_scores;
-    constexpr uint32_t cb_out_weights = dfb::out_weights;
+    DataflowBuffer cb_in_scores(dfb::in_scores);
+    DataflowBuffer cb_sigmoid_scores(dfb::sigmoid_scores);
+    DataflowBuffer cb_out_weights(dfb::out_weights);
     constexpr uint32_t width_tiles = get_arg(args::width_tiles);
-    constexpr uint32_t cb_reduce_intermediate = dfb::reduce_intermediate;
-    constexpr uint32_t cb_reduce_ones_scalar = dfb::reduce_ones_scalar;
-    constexpr uint32_t cb_epsilon_scalar = dfb::epsilon_scalar;
-    constexpr uint32_t cb_route_scale_scalar = dfb::route_scale_scalar;
-    constexpr uint32_t cb_normalized_scores = dfb::normalized_scores;
-    constexpr uint32_t cb_reciprocal_sums = dfb::reciprocal_sums;
-    constexpr uint32_t cb_gathered_sigmoid = dfb::gathered_sigmoid;
+    DataflowBuffer cb_reduce_intermediate(dfb::reduce_intermediate);
+    DataflowBuffer cb_reduce_ones_scalar(dfb::reduce_ones_scalar);
+    DataflowBuffer cb_epsilon_scalar(dfb::epsilon_scalar);
+    DataflowBuffer cb_route_scale_scalar(dfb::route_scale_scalar);
+    DataflowBuffer cb_normalized_scores(dfb::normalized_scores);
+    DataflowBuffer cb_reciprocal_sums(dfb::reciprocal_sums);
+    DataflowBuffer cb_gathered_sigmoid(dfb::gathered_sigmoid);
     constexpr uint32_t score_func = get_arg(args::score_func);
 
     const uint32_t start_height_tile = get_arg(args::start_height_tile);
     const uint32_t end_height_tile = get_arg(args::end_height_tile);
-    compute_kernel_hw_startup(cb_in_scores, cb_reduce_ones_scalar, cb_out_weights);
+    compute_kernel_hw_startup(dfb::in_scores, dfb::reduce_ones_scalar, dfb::out_weights);
 
     for (uint32_t height_tile = start_height_tile; height_tile < end_height_tile; height_tile++) {
         // Activation over all experts. cb_sigmoid_scores is NOT popped here - the writer pops it after gather.
@@ -32,7 +32,13 @@ void kernel_main() {
 
         // Weights = scale * normalize(gather(activated_scores, hash_indices)). The gather (writer) fills
         // cb_gathered_sigmoid; normalize_scores waits on it.
-        blocks::normalize_scores(
+        blocks::normalize_scores<
+            dfb::gathered_sigmoid,
+            dfb::reduce_ones_scalar,
+            dfb::reduce_intermediate,
+            dfb::reciprocal_sums,
+            dfb::epsilon_scalar,
+            dfb::normalized_scores>(
             cb_gathered_sigmoid,
             cb_reduce_ones_scalar,
             cb_reduce_intermediate,
@@ -44,10 +50,11 @@ void kernel_main() {
 
 #ifdef ARCH_QUASAR
     // Quasar's kernel exit waits for every bound DFB to drain; the writer pushes each scalar once.
-    for (uint32_t scalar_dfb_id : {cb_reduce_ones_scalar, cb_epsilon_scalar, cb_route_scale_scalar}) {
-        DataflowBuffer scalar_dfb(scalar_dfb_id);
-        scalar_dfb.wait_front(1);
-        scalar_dfb.pop_front(1);
-    }
+    cb_reduce_ones_scalar.wait_front(1);
+    cb_reduce_ones_scalar.pop_front(1);
+    cb_epsilon_scalar.wait_front(1);
+    cb_epsilon_scalar.pop_front(1);
+    cb_route_scale_scalar.wait_front(1);
+    cb_route_scale_scalar.pop_front(1);
 #endif
 }

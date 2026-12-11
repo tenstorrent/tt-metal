@@ -9,28 +9,28 @@
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/moe_grouped_topk/device/kernels/compute/moe_gate_common_compute.hpp"
 
 void kernel_main() {
-    // Dataflow buffer indices
-    constexpr uint32_t cb_in_scores = dfb::in_scores;
-    constexpr uint32_t cb_in_bias = dfb::in_bias;
-    constexpr uint32_t cb_sigmoid_scores = dfb::sigmoid_scores;
-    constexpr uint32_t cb_biased_scores = dfb::biased_scores;
+    // Dataflow buffers
+    DataflowBuffer cb_in_scores(dfb::in_scores);
+    DataflowBuffer cb_in_bias(dfb::in_bias);
+    DataflowBuffer cb_sigmoid_scores(dfb::sigmoid_scores);
+    DataflowBuffer cb_biased_scores(dfb::biased_scores);
 #ifdef DUMP_BIASED_SCORES
-    constexpr uint32_t cb_biased_dump = dfb::biased_dump;
+    DataflowBuffer cb_biased_dump(dfb::biased_dump);
     constexpr uint32_t dump_biased_scores = 1;
 #else
-    constexpr uint32_t cb_biased_dump = cb_biased_scores;
+    auto& cb_biased_dump = cb_biased_scores;
     constexpr uint32_t dump_biased_scores = 0;
 #endif
-    constexpr uint32_t cb_out_weights = dfb::out_weights;
-    constexpr uint32_t cb_out_indices = dfb::out_indices;
+    DataflowBuffer cb_out_weights(dfb::out_weights);
+    DataflowBuffer cb_out_indices(dfb::out_indices);
     constexpr uint32_t width_tiles = get_arg(args::width_tiles);
     constexpr uint32_t scores_page_size = get_arg(args::scores_page_size);
     constexpr uint32_t bias_page_size = get_arg(args::bias_page_size);
-    constexpr uint32_t cb_sorted_group_scores = dfb::sorted_group_scores;
-    constexpr uint32_t cb_sorted_expert_indices_temp = dfb::sorted_expert_indices_temp;
-    constexpr uint32_t cb_expert_index_template = dfb::expert_index_template;
-    constexpr uint32_t cb_winning_group_scores = dfb::winning_group_scores;
-    constexpr uint32_t cb_winning_group_indices = dfb::winning_group_indices;
+    DataflowBuffer cb_sorted_group_scores(dfb::sorted_group_scores);
+    DataflowBuffer cb_sorted_expert_indices_temp(dfb::sorted_expert_indices_temp);
+    DataflowBuffer cb_expert_index_template(dfb::expert_index_template);
+    DataflowBuffer cb_winning_group_scores(dfb::winning_group_scores);
+    DataflowBuffer cb_winning_group_indices(dfb::winning_group_indices);
 
     constexpr uint32_t log_group_size = get_arg(args::log_group_size);
     constexpr uint32_t group_size = get_arg(args::group_size);
@@ -39,19 +39,19 @@ void kernel_main() {
     constexpr uint32_t n_activated_experts = get_arg(args::n_activated_experts);
     constexpr uint32_t n_activated_expert_tiles = get_arg(args::n_activated_expert_tiles);
 
-    constexpr uint32_t cb_group_index_template = dfb::group_index_template;
-    constexpr uint32_t cb_top_experts_per_group = dfb::top_experts_per_group;
-    constexpr uint32_t cb_group_summed_scores = dfb::group_summed_scores;
+    DataflowBuffer cb_group_index_template(dfb::group_index_template);
+    DataflowBuffer cb_top_experts_per_group(dfb::top_experts_per_group);
+    DataflowBuffer cb_group_summed_scores(dfb::group_summed_scores);
     constexpr uint32_t summed_experts_per_group = get_arg(args::summed_experts_per_group);
-    constexpr uint32_t cb_sorted_group_order = dfb::sorted_group_order;
-    constexpr uint32_t cb_reduce_intermediate = dfb::reduce_intermediate;
-    constexpr uint32_t cb_final_indices_transposed = dfb::final_indices_transposed;
-    constexpr uint32_t cb_reduce_ones_scalar = dfb::reduce_ones_scalar;
-    constexpr uint32_t cb_epsilon_scalar = dfb::epsilon_scalar;
-    constexpr uint32_t cb_route_scale_scalar = dfb::route_scale_scalar;
-    constexpr uint32_t cb_normalized_scores = dfb::normalized_scores;
-    constexpr uint32_t cb_reciprocal_sums = dfb::reciprocal_sums;
-    constexpr uint32_t cb_gathered_sigmoid = dfb::gathered_sigmoid;
+    DataflowBuffer cb_sorted_group_order(dfb::sorted_group_order);
+    DataflowBuffer cb_reduce_intermediate(dfb::reduce_intermediate);
+    DataflowBuffer cb_final_indices_transposed(dfb::final_indices_transposed);
+    DataflowBuffer cb_reduce_ones_scalar(dfb::reduce_ones_scalar);
+    DataflowBuffer cb_epsilon_scalar(dfb::epsilon_scalar);
+    DataflowBuffer cb_route_scale_scalar(dfb::route_scale_scalar);
+    DataflowBuffer cb_normalized_scores(dfb::normalized_scores);
+    DataflowBuffer cb_reciprocal_sums(dfb::reciprocal_sums);
+    DataflowBuffer cb_gathered_sigmoid(dfb::gathered_sigmoid);
 
     constexpr uint32_t n_groups = get_arg(args::n_groups);
     constexpr uint32_t log_n_groups = get_arg(args::log_n_groups);
@@ -66,7 +66,7 @@ void kernel_main() {
 
     const uint32_t start_height_tile = get_arg(args::start_height_tile);
     const uint32_t end_height_tile = get_arg(args::end_height_tile);
-    compute_kernel_hw_startup(cb_in_scores, cb_in_bias, cb_biased_scores);
+    compute_kernel_hw_startup(dfb::in_scores, dfb::in_bias, dfb::biased_scores);
 
     for (uint32_t height_tile = start_height_tile; height_tile < end_height_tile; height_tile++) {
         // Activation and bias add in one pass straight from the raw inputs (no fp32 upcast pass), with the
@@ -79,7 +79,14 @@ void kernel_main() {
             // Single expert group: grouping is a no-op, so select the top-k directly over the full
             // expert axis. blocks::topk is a general cross-tile top-k; feed it all width_tiles of
             // biased scores together with the identity expert-index template (0..experts-1).
-            blocks::topk<stable_sort, /*indices_pretransposed=*/true, rank_tag>(
+            blocks::topk<
+                stable_sort,
+                /*indices_pretransposed=*/true,
+                rank_tag,
+                dfb::biased_scores,
+                dfb::expert_index_template,
+                dfb::final_indices_transposed,
+                dfb::out_indices>(
                 cb_biased_scores,
                 cb_expert_index_template,
                 cb_final_indices_transposed,
@@ -103,7 +110,14 @@ void kernel_main() {
             blocks::topk_group_scores<stable_sort, rank_tag>(
                 cb_group_summed_scores, cb_group_index_template, cb_sorted_group_order, false, false, log_n_groups - 1);
             // Winning-group tiles arrive in group-sum order, so positional rank tags are not an option here.
-            blocks::topk<stable_sort, /*indices_pretransposed=*/false, /*rank_tag=*/false>(
+            blocks::topk<
+                stable_sort,
+                /*indices_pretransposed=*/false,
+                /*rank_tag=*/false,
+                dfb::winning_group_scores,
+                dfb::winning_group_indices,
+                dfb::final_indices_transposed,
+                dfb::out_indices>(
                 cb_winning_group_scores,
                 cb_winning_group_indices,
                 cb_final_indices_transposed,
@@ -112,7 +126,13 @@ void kernel_main() {
                 log_topk_groups,
                 n_activated_experts);
         }
-        blocks::normalize_scores(
+        blocks::normalize_scores<
+            dfb::gathered_sigmoid,
+            dfb::reduce_ones_scalar,
+            dfb::reduce_intermediate,
+            dfb::reciprocal_sums,
+            dfb::epsilon_scalar,
+            dfb::normalized_scores>(
             cb_gathered_sigmoid,
             cb_reduce_ones_scalar,
             cb_reduce_intermediate,

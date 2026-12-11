@@ -7,10 +7,9 @@
 #include "experimental/kernel_args.h"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/moe_grouped_topk/device/kernels/dataflow/moe_gate_common_dataflow.hpp"
 
-FORCE_INLINE void generate_index_tile(
-    const uint32_t cb_expert_index_template, const uint32_t index_write_addr, uint32_t start_expert_index) {
+template <typename IndexDFB>
+FORCE_INLINE void generate_index_tile(IndexDFB& cb, const uint32_t index_write_addr, uint32_t start_expert_index) {
     Noc noc;
-    DataflowBuffer cb(cb_expert_index_template);
     cb.reserve_back(1);
     const CoreLocalMem<uint32_t> index_tile_mem(index_write_addr);
     for (uint32_t width_face = 0; width_face < 2; width_face++) {
@@ -43,10 +42,10 @@ FORCE_INLINE void generate_index_tile(
 }
 
 // Row r holds expert (start + r) in every column, so compute copies the tile into DEST untransposed.
+template <typename IndexDFB>
 FORCE_INLINE void generate_index_tile_transposed(
-    const uint32_t cb_expert_index_template, const uint32_t index_write_addr, uint32_t start_expert_index) {
+    IndexDFB& cb, const uint32_t index_write_addr, uint32_t start_expert_index) {
     Noc noc;
-    DataflowBuffer cb(cb_expert_index_template);
     cb.reserve_back(1);
     const CoreLocalMem<uint32_t> index_tile_mem(index_write_addr);
     for (uint32_t row_face = 0; row_face < 2; row_face++) {
@@ -70,25 +69,23 @@ FORCE_INLINE void generate_index_tile_transposed(
     cb.push_back(1);
 }
 
-FORCE_INLINE void generate_index_tiles_transposed(const uint32_t cb_expert_index_template, uint32_t width_tiles) {
-    DataflowBuffer cb(cb_expert_index_template);
+template <typename IndexDFB>
+FORCE_INLINE void generate_index_tiles_transposed(IndexDFB& cb, uint32_t width_tiles) {
     for (uint32_t i = 0; i < width_tiles; i++) {
-        generate_index_tile_transposed(cb_expert_index_template, cb.get_write_ptr(), columns_per_tile * i);
+        generate_index_tile_transposed(cb, cb.get_write_ptr(), columns_per_tile * i);
     }
 }
 
-FORCE_INLINE void generate_index_tiles(
-    const uint32_t cb_expert_index_template, uint32_t width_tiles, uint32_t page_size) {
-    DataflowBuffer cb(cb_expert_index_template);
+template <typename IndexDFB>
+FORCE_INLINE void generate_index_tiles(IndexDFB& cb, uint32_t width_tiles, uint32_t page_size) {
     for (uint32_t i = 0; i < width_tiles; i++) {
-        generate_index_tile(cb_expert_index_template, cb.get_write_ptr(), columns_per_tile * i);
+        generate_index_tile(cb, cb.get_write_ptr(), columns_per_tile * i);
     }
 }
 
 // Vertically along each tile, write index 0, ..., n_groups - 1
-FORCE_INLINE void generate_group_indices_tiles(
-    const uint32_t cb_group_index_template, uint32_t width_tiles, uint32_t n_groups) {
-    DataflowBuffer cb(cb_group_index_template);
+template <typename GroupIndexDFB>
+FORCE_INLINE void generate_group_indices_tiles(GroupIndexDFB& cb, uint32_t width_tiles, uint32_t n_groups) {
     cb.reserve_back(1);
     uint32_t base_write_addr = cb.get_write_ptr();
     volatile tt_l1_ptr uint32_t* write_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base_write_addr);
@@ -118,9 +115,10 @@ FORCE_INLINE void generate_group_indices_tiles(
     cb.push_back(1);
 }
 
+template <typename TopDFB, typename SortedDFB>
 FORCE_INLINE void generate_summed_experts_tiles(
-    const uint32_t cb_top_experts_per_group,
-    const uint32_t cb_sorted_group_scores,
+    TopDFB& top_cb,
+    SortedDFB& sorted_cb,
     uint32_t width_tiles,
     uint32_t summed_experts_per_group,
     uint32_t tokens_per_tile) {
@@ -132,8 +130,6 @@ FORCE_INLINE void generate_summed_experts_tiles(
 
     // for each group, copy the top experts_per_group rows to cb_top_experts_per_group
     Noc noc;
-    DataflowBuffer top_cb(cb_top_experts_per_group);
-    DataflowBuffer sorted_cb(cb_sorted_group_scores);
     top_cb.reserve_back(summed_experts_per_group);
     for (uint32_t width_tile = 0; width_tile < width_tiles; width_tile++) {
         sorted_cb.wait_front(1);
@@ -185,21 +181,21 @@ FORCE_INLINE void generate_summed_experts_tiles(
 }
 
 template <
-    uint32_t cb_sorted_group_order,
-    uint32_t cb_biased_scores,
-    uint32_t cb_expert_index_template,
-    uint32_t cb_winning_group_scores,
-    uint32_t cb_winning_group_indices,
     uint32_t width_tiles,
     uint32_t topk_groups,
-    uint32_t num_group_tiles>
-FORCE_INLINE void generate_winning_group_tiles(uint32_t tokens_per_tile) {
-    DataflowBuffer biased_cb(cb_biased_scores);
-    DataflowBuffer expert_idx_cb(cb_expert_index_template);
-    DataflowBuffer sorted_order_cb(cb_sorted_group_order);
-    DataflowBuffer winning_scores_cb(cb_winning_group_scores);
-    DataflowBuffer winning_indices_cb(cb_winning_group_indices);
-
+    uint32_t num_group_tiles,
+    typename SortedOrderDFB,
+    typename BiasedDFB,
+    typename ExpertIdxDFB,
+    typename WinningScoresDFB,
+    typename WinningIndicesDFB>
+FORCE_INLINE void generate_winning_group_tiles(
+    SortedOrderDFB& sorted_order_cb,
+    BiasedDFB& biased_cb,
+    ExpertIdxDFB& expert_idx_cb,
+    WinningScoresDFB& winning_scores_cb,
+    WinningIndicesDFB& winning_indices_cb,
+    uint32_t tokens_per_tile) {
     biased_cb.wait_front(width_tiles);
     expert_idx_cb.wait_front(width_tiles);
     sorted_order_cb.wait_front(num_group_tiles);
@@ -326,15 +322,15 @@ void kernel_main() {
     constexpr uint32_t weights_page_size = get_arg(args::weights_page_size);
     constexpr bool row_major_weights = get_arg(args::row_major_weights) != 0;
     constexpr uint32_t indices_page_size = get_arg(args::indices_page_size);
-    constexpr uint32_t cb_expert_index_template = dfb::expert_index_template;
-    constexpr uint32_t cb_group_index_template = dfb::group_index_template;
-    constexpr uint32_t cb_top_experts_per_group = dfb::top_experts_per_group;
-    constexpr uint32_t cb_sorted_group_scores = dfb::sorted_group_scores;
-    constexpr uint32_t cb_sorted_group_order = dfb::sorted_group_order;
-    constexpr uint32_t cb_winning_group_scores = dfb::winning_group_scores;
-    constexpr uint32_t cb_winning_group_indices = dfb::winning_group_indices;
-    constexpr uint32_t cb_sigmoid_scores = dfb::sigmoid_scores;
-    constexpr uint32_t cb_biased_scores = dfb::biased_scores;
+    DataflowBuffer cb_expert_index_template(dfb::expert_index_template);
+    DataflowBuffer cb_group_index_template(dfb::group_index_template);
+    DataflowBuffer cb_top_experts_per_group(dfb::top_experts_per_group);
+    DataflowBuffer cb_sorted_group_scores(dfb::sorted_group_scores);
+    DataflowBuffer cb_sorted_group_order(dfb::sorted_group_order);
+    DataflowBuffer cb_winning_group_scores(dfb::winning_group_scores);
+    DataflowBuffer cb_winning_group_indices(dfb::winning_group_indices);
+    DataflowBuffer cb_sigmoid_scores(dfb::sigmoid_scores);
+    DataflowBuffer cb_biased_scores(dfb::biased_scores);
     constexpr uint32_t n_activated_expert_tiles = get_arg(args::n_activated_expert_tiles);
 
     constexpr uint32_t experts = get_arg(args::experts);
@@ -346,17 +342,17 @@ void kernel_main() {
     constexpr uint32_t n_groups = get_arg(args::n_groups);
     constexpr uint32_t summed_experts_per_group = get_arg(args::summed_experts_per_group);
     constexpr uint32_t num_group_tiles = get_arg(args::num_group_tiles);
-    constexpr uint32_t cb_reduce_ones_scalar = dfb::reduce_ones_scalar;
+    DataflowBuffer cb_reduce_ones_scalar(dfb::reduce_ones_scalar);
     constexpr uint32_t packed_one_scalar = get_arg(args::packed_one_scalar);
     constexpr uint32_t packed_route_scale = get_arg(args::packed_route_scale);
     constexpr uint32_t n_activated_experts = get_arg(args::n_activated_experts);
 
     constexpr uint32_t packed_epsilon = get_arg(args::packed_epsilon);
-    constexpr uint32_t cb_epsilon_scalar = dfb::epsilon_scalar;
-    constexpr uint32_t cb_route_scale_scalar = dfb::route_scale_scalar;
+    DataflowBuffer cb_epsilon_scalar(dfb::epsilon_scalar);
+    DataflowBuffer cb_route_scale_scalar(dfb::route_scale_scalar);
     constexpr uint32_t seq_len_tiles = get_arg(args::seq_len_tiles);
     constexpr uint32_t remainder_tokens_per_tile = get_arg(args::remainder_tokens_per_tile);
-    constexpr uint32_t cb_gathered_sigmoid = dfb::gathered_sigmoid;
+    DataflowBuffer cb_gathered_sigmoid(dfb::gathered_sigmoid);
     // Test-only debug output.
 #ifdef DUMP_BIASED_SCORES
     constexpr uint32_t cb_biased_dump = dfb::biased_dump;
@@ -426,28 +422,21 @@ void kernel_main() {
                 width_tiles,
                 summed_experts_per_group,
                 tokens_per_tile);
-            generate_winning_group_tiles<
+            generate_winning_group_tiles<width_tiles, topk_groups, num_group_tiles>(
                 cb_sorted_group_order,
                 cb_biased_scores,  // Use biased scores for selection/routing; unbiased (sigmoid-only) scores are
                                    // gathered later for final weight computation
                 cb_expert_index_template,
                 cb_winning_group_scores,
                 cb_winning_group_indices,
-                width_tiles,
-                topk_groups,
-                num_group_tiles>(tokens_per_tile);
+                tokens_per_tile);
         }
 
         out_indices_cb.wait_front(1);
 
         // Gather unbiased sigmoid scores using the final expert indices
-        gather<
-            cb_out_indices,
-            cb_sigmoid_scores,
-            cb_gathered_sigmoid,
-            width_tiles,
-            n_activated_experts,
-            n_activated_expert_tiles>(tokens_per_tile);
+        gather<width_tiles, n_activated_experts, n_activated_expert_tiles>(
+            out_indices_cb, cb_sigmoid_scores, cb_gathered_sigmoid, tokens_per_tile);
 
         // Overwrite indices for padded token rows with SENTINEL = experts (num_routed_experts).
         // Topk compute ran normally for all rows; we only patch the output indices here.
