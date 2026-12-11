@@ -40,7 +40,7 @@ from helpers.param_config import (
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
-from helpers.test_config import BootMode
+from helpers.test_config import BootMode, StimuliMode, TestConfig
 from helpers.test_variant_parameters import (
     DEST_SYNC,
     LOOP_FACTOR,
@@ -387,8 +387,11 @@ def test_unpack_reduce_col_tilizeA_strided_quasar(
         golden_tensor, res_tensor, formats.output_format, tile_shape=tile_shape
     ), "Assert against golden failed"
 
-    if runs_fidelity_phases(math_fidelity, formats, dest_acc):
-        # The exact golden cannot tell the fidelity phases ran; the Tf32 phase model can.
+    # The exact golden cannot tell the fidelity phases ran; the Tf32 phase model can.
+    # Cached-stimuli runs replay only the exact golden, so they skip this check.
+    if TestConfig.STIMULI_MODE == StimuliMode.INLINE and runs_fidelity_phases(
+        math_fidelity, formats, dest_acc
+    ):
         fidelity_golden = get_golden_generator(ReduceGapoolGolden)(
             golden_A,
             src_B,
