@@ -4,24 +4,30 @@
 
 #pragma once
 
-// Quasar Saturn implementation of the linear fabric API (included by linear/api.h under
-// ARCH_QUASAR && IP_VARIANT_SATURN).
+// Quasar Saturn implementation of the linear (1D) fabric API (included by linear/api.h under
+// ARCH_QUASAR && IP_VARIANT_SATURN). Every declaration in linear/api.h is defined here, with its exact signature.
 //
-// Saturn has no EDM channels: a worker publishes a header-only SaturnPacketHeader to the fabric router on its
-// module's DE core, which pulls the payload out of worker L1 itself (tt_metal/fabric/hw/inc/saturn/). On Saturn
-// device builds PACKET_HEADER_TYPE is tt::tt_fabric::SaturnPacketHeader (hostdev/fabric_edm_packet_header.hpp), so
-// the definitions below are the standard declarations in linear/api.h, with their exact signatures. Implemented
-// here: the multicast stateful write / atomic inc / inline write / fused write+atomic inc / scatter write calls that
-// take a fabric sender and a packet header. Every other declaration in linear/api.h has no Saturn implementation.
-//
-// Differences from the push-fabric versions:
-// - Nothing rides along with the header. `src_addr` (payload ops) is the worker L1 address the router pulls the
-//   payload from; this core's NoC x/y are stamped as the pull source.
-// - Requests go out through SaturnWorkerSender::publish(), under the transaction-id rule stated there: these calls
-//   have no transaction-id parameter, so a payload op counts under the sender's own id and returns once the router has
-//   read the source for every destination in the header's peer mask (src_addr is reusable on return).
+// Saturn has no EDM channels and nothing forwards: a worker publishes requests to the fabric router on its module's DE
+// core, which reaches every fabric node in one hop. A 1D route only names destinations, so each call translates it
+// into a peer mask (saturn/route_translation.hpp) and forwards to the Saturn a2a implementation, as Horizon's mesh
+// implementation forwards to its a2a one (see saturn/fabric_api_saturn.hpp):
+// - Hop counts walk from this core's fabric node along a direction over the system's logical shape (from its worker
+//   connection record): East/West along its row, North/South along its column; a 1D line is 1 x N with East =
+//   increasing node id. A Ring wraps; a Linear route that walks off the end is an error (ASSERT).
+// - The direction of a client_interface call is its sender's: client_interface must be a SaturnWorkerSender, whose
+//   `direction` (eth_chan_directions) stands in for which push-fabric connection it is. A connection-manager call takes
+//   each connection's direction from its tag (the slot senders themselves are not used: every Saturn sender DM has one
+//   router queue).
+// - Unicast is the one node num_hops away; multicast the nodes start_distance .. start_distance + range - 1 away;
+//   sparse multicast the nodes (i + 1) hops away for each set bit i of `hops`.
+// - Completion follows the a2a rules: a payload call returns once the router has read the payload (src_addr may be
+//   reused), destinations land later in per-DM publish order, a destination on this core's own node (a ring lap) is
+//   written by this core over the NoC.
+// - packet_header carries the state of the stateful calls only. _set_state stores the command fields, payload size and
+//   the 1D route (resolved by _with_state against its sender's direction); a non-stateful call leaves the header
+//   untouched. Every call has the same completion, stateful or not: requests go out through
+//   SaturnWorkerSender::publish() under the sender's own transaction id (these calls have no transaction-id parameter).
 // - Destination NoC addresses are used as given: Quasar has one NoC, so there is no NoC-1 translation.
-// - The router orders requests per request queue (one per sender DM), not by source NoC x/y.
 //
 // Definitions only: default template and function arguments live on the declarations in linear/api.h.
 
@@ -31,6 +37,7 @@
 #include "hostdev/fabric_edm_packet_header.hpp"
 #include "hostdev/saturn_packet_header.hpp"
 #include "tt_metal/fabric/hw/inc/api_common.h"
+#include "tt_metal/fabric/hw/inc/saturn/fabric_api_saturn.hpp"
 
 static_assert(
     std::is_same_v<PACKET_HEADER_TYPE, tt::tt_fabric::SaturnPacketHeader>,
@@ -39,35 +46,600 @@ static_assert(
 using namespace tt::tt_fabric::common::experimental;
 namespace tt::tt_fabric::linear::experimental {
 
+namespace saturn_api = tt::tt_fabric::saturn::api;
+namespace saturn_a2a = tt::tt_fabric::a2a::experimental::detail;
+using saturn_api::StatefulOp;
+
 namespace detail {
 
-// Publishes an already-filled Saturn header to its peer mask. A payload op (src_l1_address != 0) returns once the
-// router has read the payload for every peer; payload_size_bytes tells the router how much to read.
-template <typename FabricSenderType>
-FORCE_INLINE void saturn_publish_header(
-    FabricSenderType* client_interface,
-    volatile tt::tt_fabric::SaturnPacketHeader* packet_header,
-    uint32_t src_l1_address) {
-    const uint32_t peers = packet_header->peer_mask;
-    FabricSenderType::arm_own_transaction(__builtin_popcount(peers));
-    client_interface->publish(packet_header, peers, src_l1_address, FabricSenderType::kOwnTransactionId);
-    FabricSenderType::wait_own_transaction();
-}
-
-// Header-only ops (atomic inc, inline write) read no source and owe no source reads.
-template <typename FabricSenderType>
-FORCE_INLINE void saturn_publish_header_only(
-    FabricSenderType* client_interface, volatile tt::tt_fabric::SaturnPacketHeader* packet_header) {
-    packet_header->payload_size_bytes = 0;
-    client_interface->publish(
-        packet_header, packet_header->peer_mask, /*src_l1_address=*/0, FabricSenderType::kOwnTransactionId);
+// The direction of connection i of a connection manager (its tag).
+FORCE_INLINE uint8_t connection_direction(tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager, uint8_t i) {
+    return static_cast<uint8_t>(connection_manager.get(i).tag);
 }
 
 }  // namespace detail
 
-// Saturn (Quasar) has one NoC and its own NoC address layout, so a caller's get_noc_addr() result is already in the
-// router's coordinate frame: no NoC-1 translation (edm_to_local_chip_noc) and no 32-bit split, unlike the
-// populate_*_fields helpers in api_common.h.
+// ============================================================================
+// Route helpers
+// ============================================================================
+
+// 1D: a stateful header's route is its hop count (or start + range), which the stateful calls set themselves; there is
+// nothing to set from the connection, as on the push fabric's 1D build. 2D (FABRIC_2D): the connection's destination
+// chip, or the connection's direction's extent from range[i].
+static FORCE_INLINE void fabric_set_unicast_route(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    volatile PACKET_HEADER_TYPE* packet_header,
+    uint8_t i) {
+#if defined(FABRIC_2D)
+    const auto& slot = connection_manager.get(i);
+    saturn_api::set_peer_route(packet_header, saturn_api::mesh_unicast_mask(slot.dst_dev_id, slot.dst_mesh_id));
+#else
+    (void)connection_manager;
+    (void)packet_header;
+    (void)i;
+#endif
+}
+
+static FORCE_INLINE void fabric_set_mcast_route(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    volatile PACKET_HEADER_TYPE* packet_header,
+    uint8_t* range,
+    uint8_t i) {
+#if defined(FABRIC_2D)
+    if (range[i] != 0) {
+        const auto& slot = connection_manager.get(i);
+        const uint8_t hops = range[i];
+        const uint8_t dir = static_cast<uint8_t>(slot.tag);
+        ASSERT(dir <= eth_chan_directions::SOUTH);
+        saturn_api::set_peer_route(
+            packet_header,
+            saturn_api::mesh_mcast_mask(
+                slot.dst_mesh_id,
+                dir == eth_chan_directions::EAST ? hops : 0,
+                dir == eth_chan_directions::WEST ? hops : 0,
+                dir == eth_chan_directions::NORTH ? hops : 0,
+                dir == eth_chan_directions::SOUTH ? hops : 0));
+    }
+#else
+    (void)connection_manager;
+    (void)packet_header;
+    (void)range;
+    (void)i;
+#endif
+}
+
+// ============================================================================
+// Unicast write
+// ============================================================================
+
+template <typename FabricSenderType>
+FORCE_INLINE void fabric_unicast_noc_unicast_write(
+    tt_l1_ptr FabricSenderType* client_interface,
+    volatile PACKET_HEADER_TYPE* packet_header,
+    uint32_t src_addr,
+    uint32_t size,
+    tt::tt_fabric::NocUnicastCommandHeader noc_unicast_command_header,
+    uint8_t num_hops) {
+    (void)packet_header;
+    saturn_a2a::unicast_write(
+        saturn_api::line_mask(saturn_api::sender_direction(client_interface), num_hops, 1),
+        src_addr,
+        size,
+        noc_unicast_command_header);
+}
+
+FORCE_INLINE void fabric_unicast_noc_unicast_write(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    uint32_t src_addr,
+    uint32_t size,
+    tt::tt_fabric::NocUnicastCommandHeader noc_unicast_command_header,
+    uint8_t* num_hops) {
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE*, uint8_t i) {
+        saturn_a2a::unicast_write(
+            saturn_api::line_mask(detail::connection_direction(connection_manager, i), num_hops[i], 1),
+            src_addr,
+            size,
+            noc_unicast_command_header);
+    });
+}
+
+template <UnicastWriteUpdateMask UpdateMask, typename FabricSenderType, typename CommandHeaderT>
+FORCE_INLINE void fabric_unicast_noc_unicast_write_with_state(
+    tt_l1_ptr FabricSenderType* client_interface,
+    volatile PACKET_HEADER_TYPE* packet_header,
+    uint32_t src_addr,
+    CommandHeaderT noc_unicast_command_header,
+    uint16_t packet_size_bytes) {
+    saturn_api::update_unicast_write<UpdateMask>(packet_header, noc_unicast_command_header, packet_size_bytes);
+    saturn_api::publish_stateful<StatefulOp::UnicastWrite>(
+        client_interface, packet_header, saturn_api::sender_direction(client_interface), src_addr);
+}
+
+template <UnicastWriteUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_unicast_noc_unicast_write_with_state(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    uint32_t src_addr,
+    CommandHeaderT noc_unicast_command_header,
+    uint16_t packet_size_bytes) {
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE* packet_header, uint8_t i) {
+        saturn_api::update_unicast_write<UpdateMask>(packet_header, noc_unicast_command_header, packet_size_bytes);
+        saturn_api::publish_stateful_from_record<StatefulOp::UnicastWrite>(
+            packet_header, detail::connection_direction(connection_manager, i), src_addr);
+    });
+}
+
+template <UnicastWriteUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_unicast_noc_unicast_write_set_state(
+    volatile PACKET_HEADER_TYPE* packet_header,
+    uint8_t num_hops,
+    CommandHeaderT command_header,
+    uint16_t packet_size_bytes) {
+    packet_header->noc_send_type = tt::tt_fabric::NOC_UNICAST_WRITE;
+    saturn_api::update_unicast_write<UpdateMask>(packet_header, command_header, packet_size_bytes);
+    saturn_api::set_line_route(packet_header, num_hops, 1);
+}
+
+template <UnicastWriteUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_unicast_noc_unicast_write_set_state(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    uint8_t* num_hops,
+    CommandHeaderT command_header,
+    uint16_t packet_size_bytes) {
+    (void)connection_manager;
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE* packet_header, uint8_t i) {
+        fabric_unicast_noc_unicast_write_set_state<UpdateMask>(
+            packet_header, num_hops[i], command_header, packet_size_bytes);
+    });
+}
+
+// ============================================================================
+// Unicast atomic inc
+// ============================================================================
+
+template <typename FabricSenderType>
+FORCE_INLINE void fabric_unicast_noc_unicast_atomic_inc(
+    tt_l1_ptr FabricSenderType* client_interface,
+    volatile PACKET_HEADER_TYPE* packet_header,
+    tt::tt_fabric::NocUnicastAtomicIncCommandHeader noc_unicast_atomic_inc_command_header,
+    uint8_t num_hops) {
+    (void)packet_header;
+    saturn_a2a::unicast_atomic_inc(
+        saturn_api::line_mask(saturn_api::sender_direction(client_interface), num_hops, 1),
+        noc_unicast_atomic_inc_command_header);
+}
+
+FORCE_INLINE void fabric_unicast_noc_unicast_atomic_inc(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    tt::tt_fabric::NocUnicastAtomicIncCommandHeader noc_unicast_atomic_inc_command_header,
+    uint8_t* num_hops) {
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE*, uint8_t i) {
+        saturn_a2a::unicast_atomic_inc(
+            saturn_api::line_mask(detail::connection_direction(connection_manager, i), num_hops[i], 1),
+            noc_unicast_atomic_inc_command_header);
+    });
+}
+
+template <UnicastAtomicIncUpdateMask UpdateMask, typename FabricSenderType, typename CommandHeaderT>
+FORCE_INLINE void fabric_unicast_noc_unicast_atomic_inc_with_state(
+    tt_l1_ptr FabricSenderType* client_interface,
+    volatile PACKET_HEADER_TYPE* packet_header,
+    CommandHeaderT noc_unicast_atomic_inc_command_header) {
+    saturn_api::update_atomic_inc<UpdateMask>(packet_header, noc_unicast_atomic_inc_command_header);
+    saturn_api::publish_stateful<StatefulOp::AtomicInc>(
+        client_interface, packet_header, saturn_api::sender_direction(client_interface), 0);
+}
+
+template <UnicastAtomicIncUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_unicast_noc_unicast_atomic_inc_with_state(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    CommandHeaderT noc_unicast_atomic_inc_command_header) {
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE* packet_header, uint8_t i) {
+        saturn_api::update_atomic_inc<UpdateMask>(packet_header, noc_unicast_atomic_inc_command_header);
+        saturn_api::publish_stateful_from_record<StatefulOp::AtomicInc>(
+            packet_header, detail::connection_direction(connection_manager, i), 0);
+    });
+}
+
+template <UnicastAtomicIncUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_unicast_noc_unicast_atomic_inc_set_state(
+    volatile PACKET_HEADER_TYPE* packet_header, uint8_t num_hops, CommandHeaderT command_header) {
+    packet_header->noc_send_type = tt::tt_fabric::NOC_UNICAST_ATOMIC_INC;
+    packet_header->payload_size_bytes = 0;
+    saturn_api::update_atomic_inc<UpdateMask>(packet_header, command_header);
+    saturn_api::set_line_route(packet_header, num_hops, 1);
+}
+
+template <UnicastAtomicIncUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_unicast_noc_unicast_atomic_inc_set_state(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    uint8_t* num_hops,
+    CommandHeaderT command_header) {
+    (void)connection_manager;
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE* packet_header, uint8_t i) {
+        fabric_unicast_noc_unicast_atomic_inc_set_state<UpdateMask>(packet_header, num_hops[i], command_header);
+    });
+}
+
+// ============================================================================
+// Unicast scatter write
+// ============================================================================
+
+template <typename FabricSenderType>
+FORCE_INLINE void fabric_unicast_noc_scatter_write(
+    tt_l1_ptr FabricSenderType* client_interface,
+    volatile PACKET_HEADER_TYPE* packet_header,
+    uint32_t src_addr,
+    uint32_t size,
+    tt::tt_fabric::NocUnicastScatterCommandHeader noc_unicast_scatter_command_header,
+    uint8_t num_hops) {
+    (void)packet_header;
+    saturn_a2a::scatter_write(
+        saturn_api::line_mask(saturn_api::sender_direction(client_interface), num_hops, 1),
+        src_addr,
+        size,
+        noc_unicast_scatter_command_header);
+}
+
+FORCE_INLINE void fabric_unicast_noc_scatter_write(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    uint32_t src_addr,
+    uint32_t size,
+    tt::tt_fabric::NocUnicastScatterCommandHeader noc_unicast_scatter_command_header,
+    uint8_t* num_hops) {
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE*, uint8_t i) {
+        saturn_a2a::scatter_write(
+            saturn_api::line_mask(detail::connection_direction(connection_manager, i), num_hops[i], 1),
+            src_addr,
+            size,
+            noc_unicast_scatter_command_header);
+    });
+}
+
+template <UnicastScatterWriteUpdateMask UpdateMask, typename FabricSenderType, typename CommandHeaderT>
+FORCE_INLINE void fabric_unicast_noc_scatter_write_with_state(
+    tt_l1_ptr FabricSenderType* client_interface,
+    volatile PACKET_HEADER_TYPE* packet_header,
+    uint32_t src_addr,
+    CommandHeaderT noc_unicast_scatter_command_header,
+    uint16_t packet_size_bytes) {
+    saturn_api::update_scatter_write<UpdateMask>(packet_header, noc_unicast_scatter_command_header, packet_size_bytes);
+    saturn_api::publish_stateful<StatefulOp::ScatterWrite>(
+        client_interface, packet_header, saturn_api::sender_direction(client_interface), src_addr);
+}
+
+template <UnicastScatterWriteUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_unicast_noc_scatter_write_with_state(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    uint32_t src_addr,
+    CommandHeaderT noc_unicast_scatter_command_header,
+    uint16_t packet_size_bytes) {
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE* packet_header, uint8_t i) {
+        saturn_api::update_scatter_write<UpdateMask>(
+            packet_header, noc_unicast_scatter_command_header, packet_size_bytes);
+        saturn_api::publish_stateful_from_record<StatefulOp::ScatterWrite>(
+            packet_header, detail::connection_direction(connection_manager, i), src_addr);
+    });
+}
+
+template <UnicastScatterWriteUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_unicast_noc_scatter_write_set_state(
+    volatile PACKET_HEADER_TYPE* packet_header,
+    uint8_t num_hops,
+    CommandHeaderT command_header,
+    uint16_t packet_size_bytes) {
+    packet_header->noc_send_type = tt::tt_fabric::NOC_UNICAST_SCATTER_WRITE;
+    saturn_api::update_scatter_write<UpdateMask>(packet_header, command_header, packet_size_bytes);
+    saturn_api::set_line_route(packet_header, num_hops, 1);
+}
+
+template <UnicastScatterWriteUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_unicast_noc_scatter_write_set_state(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    uint8_t* num_hops,
+    CommandHeaderT command_header,
+    uint16_t packet_size_bytes) {
+    (void)connection_manager;
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE* packet_header, uint8_t i) {
+        fabric_unicast_noc_scatter_write_set_state<UpdateMask>(
+            packet_header, num_hops[i], command_header, packet_size_bytes);
+    });
+}
+
+// ============================================================================
+// Unicast fused scatter write + atomic inc
+// ============================================================================
+
+template <typename FabricSenderType>
+FORCE_INLINE void fabric_unicast_noc_fused_scatter_write_atomic_inc(
+    tt_l1_ptr FabricSenderType* client_interface,
+    volatile PACKET_HEADER_TYPE* packet_header,
+    uint32_t src_addr,
+    uint32_t size,
+    tt::tt_fabric::NocUnicastScatterAtomicIncFusedCommandHeader noc_unicast_scatter_atomic_inc_fused_command_header,
+    uint8_t num_hops) {
+    (void)packet_header;
+    saturn_a2a::fused_scatter_write_atomic_inc(
+        saturn_api::line_mask(saturn_api::sender_direction(client_interface), num_hops, 1),
+        src_addr,
+        size,
+        noc_unicast_scatter_atomic_inc_fused_command_header);
+}
+
+FORCE_INLINE void fabric_unicast_noc_fused_scatter_write_atomic_inc(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    uint32_t src_addr,
+    uint32_t size,
+    tt::tt_fabric::NocUnicastScatterAtomicIncFusedCommandHeader noc_unicast_scatter_atomic_inc_fused_command_header,
+    uint8_t* num_hops) {
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE*, uint8_t i) {
+        saturn_a2a::fused_scatter_write_atomic_inc(
+            saturn_api::line_mask(detail::connection_direction(connection_manager, i), num_hops[i], 1),
+            src_addr,
+            size,
+            noc_unicast_scatter_atomic_inc_fused_command_header);
+    });
+}
+
+template <UnicastFusedScatterWriteAtomicIncUpdateMask UpdateMask, typename FabricSenderType, typename CommandHeaderT>
+FORCE_INLINE void fabric_unicast_noc_fused_scatter_write_atomic_inc_with_state(
+    tt_l1_ptr FabricSenderType* client_interface,
+    volatile PACKET_HEADER_TYPE* packet_header,
+    uint32_t src_addr,
+    CommandHeaderT noc_unicast_scatter_atomic_inc_fused_command_header,
+    uint16_t packet_size_bytes) {
+    saturn_api::update_fused_scatter_write_atomic_inc<UpdateMask>(
+        packet_header, noc_unicast_scatter_atomic_inc_fused_command_header, packet_size_bytes);
+    saturn_api::publish_stateful<StatefulOp::FusedScatterWriteAtomicInc>(
+        client_interface, packet_header, saturn_api::sender_direction(client_interface), src_addr);
+}
+
+template <UnicastFusedScatterWriteAtomicIncUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_unicast_noc_fused_scatter_write_atomic_inc_with_state(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    uint32_t src_addr,
+    CommandHeaderT noc_unicast_scatter_atomic_inc_fused_command_header,
+    uint16_t packet_size_bytes) {
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE* packet_header, uint8_t i) {
+        saturn_api::update_fused_scatter_write_atomic_inc<UpdateMask>(
+            packet_header, noc_unicast_scatter_atomic_inc_fused_command_header, packet_size_bytes);
+        saturn_api::publish_stateful_from_record<StatefulOp::FusedScatterWriteAtomicInc>(
+            packet_header, detail::connection_direction(connection_manager, i), src_addr);
+    });
+}
+
+template <UnicastFusedScatterWriteAtomicIncUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_unicast_noc_fused_scatter_write_atomic_inc_set_state(
+    volatile PACKET_HEADER_TYPE* packet_header,
+    uint8_t num_hops,
+    CommandHeaderT command_header,
+    uint16_t packet_size_bytes) {
+    packet_header->noc_send_type = tt::tt_fabric::NOC_UNICAST_SCATTER_WRITE;
+    saturn_api::update_fused_scatter_write_atomic_inc<UpdateMask>(packet_header, command_header, packet_size_bytes);
+    saturn_api::set_line_route(packet_header, num_hops, 1);
+}
+
+template <UnicastFusedScatterWriteAtomicIncUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_unicast_noc_fused_scatter_write_atomic_inc_set_state(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    uint8_t* num_hops,
+    CommandHeaderT command_header,
+    uint16_t packet_size_bytes) {
+    (void)connection_manager;
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE* packet_header, uint8_t i) {
+        fabric_unicast_noc_fused_scatter_write_atomic_inc_set_state<UpdateMask>(
+            packet_header, num_hops[i], command_header, packet_size_bytes);
+    });
+}
+
+// ============================================================================
+// Unicast inline write
+// ============================================================================
+
+template <typename FabricSenderType>
+FORCE_INLINE void fabric_unicast_noc_unicast_inline_write(
+    tt_l1_ptr FabricSenderType* client_interface,
+    volatile PACKET_HEADER_TYPE* packet_header,
+    tt::tt_fabric::NocUnicastInlineWriteCommandHeader noc_unicast_inline_write_command_header,
+    uint8_t num_hops) {
+    (void)packet_header;
+    saturn_a2a::unicast_inline_write(
+        saturn_api::line_mask(saturn_api::sender_direction(client_interface), num_hops, 1),
+        noc_unicast_inline_write_command_header);
+}
+
+FORCE_INLINE void fabric_unicast_noc_unicast_inline_write(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    tt::tt_fabric::NocUnicastInlineWriteCommandHeader noc_unicast_inline_write_command_header,
+    uint8_t* num_hops) {
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE*, uint8_t i) {
+        saturn_a2a::unicast_inline_write(
+            saturn_api::line_mask(detail::connection_direction(connection_manager, i), num_hops[i], 1),
+            noc_unicast_inline_write_command_header);
+    });
+}
+
+template <UnicastInlineWriteUpdateMask UpdateMask, typename FabricSenderType, typename CommandHeaderT>
+FORCE_INLINE void fabric_unicast_noc_unicast_inline_write_with_state(
+    tt_l1_ptr FabricSenderType* client_interface,
+    volatile PACKET_HEADER_TYPE* packet_header,
+    CommandHeaderT noc_unicast_inline_write_command_header) {
+    saturn_api::update_inline_write<UpdateMask>(packet_header, noc_unicast_inline_write_command_header);
+    saturn_api::publish_stateful<StatefulOp::InlineWrite>(
+        client_interface, packet_header, saturn_api::sender_direction(client_interface), 0);
+}
+
+template <UnicastInlineWriteUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_unicast_noc_unicast_inline_write_with_state(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    CommandHeaderT noc_unicast_inline_write_command_header) {
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE* packet_header, uint8_t i) {
+        saturn_api::update_inline_write<UpdateMask>(packet_header, noc_unicast_inline_write_command_header);
+        saturn_api::publish_stateful_from_record<StatefulOp::InlineWrite>(
+            packet_header, detail::connection_direction(connection_manager, i), 0);
+    });
+}
+
+template <UnicastInlineWriteUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_unicast_noc_unicast_inline_write_set_state(
+    volatile PACKET_HEADER_TYPE* packet_header, uint8_t num_hops, CommandHeaderT command_header) {
+    packet_header->noc_send_type = tt::tt_fabric::NOC_UNICAST_INLINE_WRITE;
+    packet_header->payload_size_bytes = 0;
+    saturn_api::update_inline_write<UpdateMask>(packet_header, command_header);
+    saturn_api::set_line_route(packet_header, num_hops, 1);
+}
+
+template <UnicastInlineWriteUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_unicast_noc_unicast_inline_write_set_state(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    uint8_t* num_hops,
+    CommandHeaderT command_header) {
+    (void)connection_manager;
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE* packet_header, uint8_t i) {
+        fabric_unicast_noc_unicast_inline_write_set_state<UpdateMask>(packet_header, num_hops[i], command_header);
+    });
+}
+
+// ============================================================================
+// Unicast fused write + atomic inc
+// ============================================================================
+
+template <typename FabricSenderType>
+FORCE_INLINE void fabric_unicast_noc_fused_unicast_with_atomic_inc(
+    tt_l1_ptr FabricSenderType* client_interface,
+    volatile PACKET_HEADER_TYPE* packet_header,
+    uint32_t src_addr,
+    uint32_t size,
+    tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader noc_fused_unicast_atomic_inc_command_header,
+    uint8_t num_hops) {
+    (void)packet_header;
+    saturn_a2a::fused_unicast_with_atomic_inc(
+        saturn_api::line_mask(saturn_api::sender_direction(client_interface), num_hops, 1),
+        src_addr,
+        size,
+        noc_fused_unicast_atomic_inc_command_header);
+}
+
+FORCE_INLINE void fabric_unicast_noc_fused_unicast_with_atomic_inc(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    uint32_t src_addr,
+    uint32_t size,
+    tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader noc_fused_unicast_atomic_inc_command_header,
+    uint8_t* num_hops) {
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE*, uint8_t i) {
+        saturn_a2a::fused_unicast_with_atomic_inc(
+            saturn_api::line_mask(detail::connection_direction(connection_manager, i), num_hops[i], 1),
+            src_addr,
+            size,
+            noc_fused_unicast_atomic_inc_command_header);
+    });
+}
+
+template <UnicastFusedAtomicIncUpdateMask UpdateMask, typename FabricSenderType, typename CommandHeaderT>
+FORCE_INLINE void fabric_unicast_noc_fused_unicast_with_atomic_inc_with_state(
+    tt_l1_ptr FabricSenderType* client_interface,
+    volatile PACKET_HEADER_TYPE* packet_header,
+    uint32_t src_addr,
+    CommandHeaderT noc_fused_unicast_atomic_inc_command_header,
+    uint16_t packet_size_bytes) {
+    saturn_api::update_fused_atomic_inc<UpdateMask>(
+        packet_header, noc_fused_unicast_atomic_inc_command_header, packet_size_bytes);
+    saturn_api::publish_stateful<StatefulOp::FusedWriteAtomicInc>(
+        client_interface, packet_header, saturn_api::sender_direction(client_interface), src_addr);
+}
+
+template <UnicastFusedAtomicIncUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_unicast_noc_fused_unicast_with_atomic_inc_with_state(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    uint32_t src_addr,
+    CommandHeaderT noc_fused_unicast_atomic_inc_command_header,
+    uint16_t packet_size_bytes) {
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE* packet_header, uint8_t i) {
+        saturn_api::update_fused_atomic_inc<UpdateMask>(
+            packet_header, noc_fused_unicast_atomic_inc_command_header, packet_size_bytes);
+        saturn_api::publish_stateful_from_record<StatefulOp::FusedWriteAtomicInc>(
+            packet_header, detail::connection_direction(connection_manager, i), src_addr);
+    });
+}
+
+template <UnicastFusedAtomicIncUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_unicast_noc_fused_unicast_with_atomic_inc_set_state(
+    volatile PACKET_HEADER_TYPE* packet_header,
+    uint8_t num_hops,
+    CommandHeaderT command_header,
+    uint16_t packet_size_bytes) {
+    packet_header->noc_send_type = tt::tt_fabric::NOC_FUSED_UNICAST_ATOMIC_INC;
+    saturn_api::update_fused_atomic_inc<UpdateMask>(packet_header, command_header, packet_size_bytes);
+    saturn_api::set_line_route(packet_header, num_hops, 1);
+}
+
+template <UnicastFusedAtomicIncUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_unicast_noc_fused_unicast_with_atomic_inc_set_state(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    uint8_t* num_hops,
+    CommandHeaderT command_header,
+    uint16_t packet_size_bytes) {
+    (void)connection_manager;
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE* packet_header, uint8_t i) {
+        fabric_unicast_noc_fused_unicast_with_atomic_inc_set_state<UpdateMask>(
+            packet_header, num_hops[i], command_header, packet_size_bytes);
+    });
+}
+
+// ============================================================================
+// Multicast write
+// ============================================================================
+
+template <typename FabricSenderType>
+FORCE_INLINE void fabric_multicast_noc_unicast_write(
+    tt_l1_ptr FabricSenderType* client_interface,
+    volatile PACKET_HEADER_TYPE* packet_header,
+    uint32_t src_addr,
+    uint32_t size,
+    tt::tt_fabric::NocUnicastCommandHeader noc_unicast_command_header,
+    uint8_t start_distance,
+    uint8_t range) {
+    (void)packet_header;
+    saturn_a2a::unicast_write(
+        saturn_api::line_mask(saturn_api::sender_direction(client_interface), start_distance, range),
+        src_addr,
+        size,
+        noc_unicast_command_header);
+}
+
+FORCE_INLINE void fabric_multicast_noc_unicast_write(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    uint32_t src_addr,
+    uint32_t size,
+    tt::tt_fabric::NocUnicastCommandHeader noc_unicast_command_header,
+    uint8_t* start_distance,
+    uint8_t* range) {
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE*, uint8_t i) {
+        saturn_a2a::unicast_write(
+            saturn_api::line_mask(detail::connection_direction(connection_manager, i), start_distance[i], range[i]),
+            src_addr,
+            size,
+            noc_unicast_command_header);
+    });
+}
 
 template <UnicastWriteUpdateMask UpdateMask, typename FabricSenderType, typename CommandHeaderT>
 FORCE_INLINE void fabric_multicast_noc_unicast_write_with_state(
@@ -76,18 +648,80 @@ FORCE_INLINE void fabric_multicast_noc_unicast_write_with_state(
     uint32_t src_addr,
     CommandHeaderT noc_unicast_command_header,
     uint16_t packet_size_bytes) {
-    if constexpr (std::is_same_v<CommandHeaderT, std::nullptr_t>) {
-        static_assert(
-            !has_flag(UpdateMask, UnicastWriteUpdateMask::DstAddr),
-            "UnicastWriteUpdateMask requires command_header but std::nullptr_t was provided");
-    }
-    if constexpr (has_flag(UpdateMask, UnicastWriteUpdateMask::DstAddr)) {
-        packet_header->command_fields.unicast_write.noc_address = noc_unicast_command_header.noc_address;
-    }
-    if constexpr (has_flag(UpdateMask, UnicastWriteUpdateMask::PayloadSize)) {
-        packet_header->payload_size_bytes = packet_size_bytes;
-    }
-    detail::saturn_publish_header(client_interface, packet_header, src_addr);
+    saturn_api::update_unicast_write<UpdateMask>(packet_header, noc_unicast_command_header, packet_size_bytes);
+    saturn_api::publish_stateful<StatefulOp::UnicastWrite>(
+        client_interface, packet_header, saturn_api::sender_direction(client_interface), src_addr);
+}
+
+template <UnicastWriteUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_multicast_noc_unicast_write_with_state(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    uint32_t src_addr,
+    CommandHeaderT noc_unicast_command_header,
+    uint16_t packet_size_bytes) {
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE* packet_header, uint8_t i) {
+        saturn_api::update_unicast_write<UpdateMask>(packet_header, noc_unicast_command_header, packet_size_bytes);
+        saturn_api::publish_stateful_from_record<StatefulOp::UnicastWrite>(
+            packet_header, detail::connection_direction(connection_manager, i), src_addr);
+    });
+}
+
+template <UnicastWriteUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_multicast_noc_unicast_write_set_state(
+    volatile PACKET_HEADER_TYPE* packet_header,
+    uint8_t start_distance,
+    uint8_t range,
+    CommandHeaderT command_header,
+    uint16_t packet_size_bytes) {
+    packet_header->noc_send_type = tt::tt_fabric::NOC_UNICAST_WRITE;
+    saturn_api::update_unicast_write<UpdateMask>(packet_header, command_header, packet_size_bytes);
+    saturn_api::set_line_route(packet_header, start_distance, range);
+}
+
+template <UnicastWriteUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_multicast_noc_unicast_write_set_state(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    uint8_t* start_distance,
+    uint8_t* range,
+    CommandHeaderT command_header,
+    uint16_t packet_size_bytes) {
+    (void)connection_manager;
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE* packet_header, uint8_t i) {
+        fabric_multicast_noc_unicast_write_set_state<UpdateMask>(
+            packet_header, start_distance[i], range[i], command_header, packet_size_bytes);
+    });
+}
+
+// ============================================================================
+// Multicast atomic inc
+// ============================================================================
+
+template <typename FabricSenderType>
+FORCE_INLINE void fabric_multicast_noc_unicast_atomic_inc(
+    tt_l1_ptr FabricSenderType* client_interface,
+    volatile PACKET_HEADER_TYPE* packet_header,
+    tt::tt_fabric::NocUnicastAtomicIncCommandHeader noc_unicast_atomic_inc_command_header,
+    uint8_t start_distance,
+    uint8_t range) {
+    (void)packet_header;
+    saturn_a2a::unicast_atomic_inc(
+        saturn_api::line_mask(saturn_api::sender_direction(client_interface), start_distance, range),
+        noc_unicast_atomic_inc_command_header);
+}
+
+FORCE_INLINE void fabric_multicast_noc_unicast_atomic_inc(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    tt::tt_fabric::NocUnicastAtomicIncCommandHeader noc_unicast_atomic_inc_command_header,
+    uint8_t* start_distance,
+    uint8_t* range) {
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE*, uint8_t i) {
+        saturn_a2a::unicast_atomic_inc(
+            saturn_api::line_mask(detail::connection_direction(connection_manager, i), start_distance[i], range[i]),
+            noc_unicast_atomic_inc_command_header);
+    });
 }
 
 template <UnicastAtomicIncUpdateMask UpdateMask, typename FabricSenderType, typename CommandHeaderT>
@@ -95,78 +729,82 @@ FORCE_INLINE void fabric_multicast_noc_unicast_atomic_inc_with_state(
     tt_l1_ptr FabricSenderType* client_interface,
     volatile PACKET_HEADER_TYPE* packet_header,
     CommandHeaderT noc_unicast_atomic_inc_command_header) {
-    if constexpr (std::is_same_v<CommandHeaderT, std::nullptr_t>) {
-        static_assert(
-            !has_flag(UpdateMask, UnicastAtomicIncUpdateMask::DstAddr) &&
-                !has_flag(UpdateMask, UnicastAtomicIncUpdateMask::Val) &&
-                !has_flag(UpdateMask, UnicastAtomicIncUpdateMask::Flush),
-            "UnicastAtomicIncUpdateMask requires command_header but std::nullptr_t was provided");
-    }
-    if constexpr (has_flag(UpdateMask, UnicastAtomicIncUpdateMask::DstAddr)) {
-        packet_header->command_fields.unicast_seminc.noc_address = noc_unicast_atomic_inc_command_header.noc_address;
-    }
-    if constexpr (has_flag(UpdateMask, UnicastAtomicIncUpdateMask::Val)) {
-        packet_header->command_fields.unicast_seminc.val = noc_unicast_atomic_inc_command_header.val;
-    }
-    if constexpr (has_flag(UpdateMask, UnicastAtomicIncUpdateMask::Flush)) {
-        packet_header->command_fields.unicast_seminc.flush = noc_unicast_atomic_inc_command_header.flush;
-    }
-    detail::saturn_publish_header_only(client_interface, packet_header);
+    saturn_api::update_atomic_inc<UpdateMask>(packet_header, noc_unicast_atomic_inc_command_header);
+    saturn_api::publish_stateful<StatefulOp::AtomicInc>(
+        client_interface, packet_header, saturn_api::sender_direction(client_interface), 0);
 }
 
-template <UnicastInlineWriteUpdateMask UpdateMask, typename FabricSenderType, typename CommandHeaderT>
-FORCE_INLINE void fabric_multicast_noc_unicast_inline_write_with_state(
-    tt_l1_ptr FabricSenderType* client_interface,
-    volatile PACKET_HEADER_TYPE* packet_header,
-    CommandHeaderT noc_unicast_inline_write_command_header) {
-    if constexpr (std::is_same_v<CommandHeaderT, std::nullptr_t>) {
-        static_assert(
-            !has_flag(UpdateMask, UnicastInlineWriteUpdateMask::DstAddr) &&
-                !has_flag(UpdateMask, UnicastInlineWriteUpdateMask::Value),
-            "UnicastInlineWriteUpdateMask requires command_header but std::nullptr_t was provided");
-    }
-    if constexpr (has_flag(UpdateMask, UnicastInlineWriteUpdateMask::DstAddr)) {
-        packet_header->command_fields.unicast_inline_write.noc_address =
-            noc_unicast_inline_write_command_header.noc_address;
-    }
-    if constexpr (has_flag(UpdateMask, UnicastInlineWriteUpdateMask::Value)) {
-        packet_header->command_fields.unicast_inline_write.value = noc_unicast_inline_write_command_header.value;
-    }
-    detail::saturn_publish_header_only(client_interface, packet_header);
+template <UnicastAtomicIncUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_multicast_noc_unicast_atomic_inc_with_state(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    CommandHeaderT noc_unicast_atomic_inc_command_header) {
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE* packet_header, uint8_t i) {
+        saturn_api::update_atomic_inc<UpdateMask>(packet_header, noc_unicast_atomic_inc_command_header);
+        saturn_api::publish_stateful_from_record<StatefulOp::AtomicInc>(
+            packet_header, detail::connection_direction(connection_manager, i), 0);
+    });
 }
 
-template <UnicastFusedAtomicIncUpdateMask UpdateMask, typename FabricSenderType, typename CommandHeaderT>
-FORCE_INLINE void fabric_multicast_noc_fused_unicast_with_atomic_inc_with_state(
+template <UnicastAtomicIncUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_multicast_noc_unicast_atomic_inc_set_state(
+    volatile PACKET_HEADER_TYPE* packet_header, uint8_t start_distance, uint8_t range, CommandHeaderT command_header) {
+    packet_header->noc_send_type = tt::tt_fabric::NOC_UNICAST_ATOMIC_INC;
+    packet_header->payload_size_bytes = 0;
+    saturn_api::update_atomic_inc<UpdateMask>(packet_header, command_header);
+    saturn_api::set_line_route(packet_header, start_distance, range);
+}
+
+template <UnicastAtomicIncUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_multicast_noc_unicast_atomic_inc_set_state(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    uint8_t* start_distance,
+    uint8_t* range,
+    CommandHeaderT command_header) {
+    (void)connection_manager;
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE* packet_header, uint8_t i) {
+        fabric_multicast_noc_unicast_atomic_inc_set_state<UpdateMask>(
+            packet_header, start_distance[i], range[i], command_header);
+    });
+}
+
+// ============================================================================
+// Multicast scatter write
+// ============================================================================
+
+template <typename FabricSenderType>
+FORCE_INLINE void fabric_multicast_noc_scatter_write(
     tt_l1_ptr FabricSenderType* client_interface,
     volatile PACKET_HEADER_TYPE* packet_header,
     uint32_t src_addr,
-    CommandHeaderT noc_fused_unicast_atomic_inc_command_header,
-    uint16_t packet_size_bytes) {
-    if constexpr (std::is_same_v<CommandHeaderT, std::nullptr_t>) {
-        static_assert(
-            !has_flag(UpdateMask, UnicastFusedAtomicIncUpdateMask::WriteDstAddr) &&
-                !has_flag(UpdateMask, UnicastFusedAtomicIncUpdateMask::SemaphoreAddr) &&
-                !has_flag(UpdateMask, UnicastFusedAtomicIncUpdateMask::Val) &&
-                !has_flag(UpdateMask, UnicastFusedAtomicIncUpdateMask::Flush),
-            "UnicastFusedAtomicIncUpdateMask requires command_header but std::nullptr_t was provided");
-    }
-    auto& fused = packet_header->command_fields.unicast_seminc_fused;
-    if constexpr (has_flag(UpdateMask, UnicastFusedAtomicIncUpdateMask::WriteDstAddr)) {
-        fused.noc_address = noc_fused_unicast_atomic_inc_command_header.noc_address;
-    }
-    if constexpr (has_flag(UpdateMask, UnicastFusedAtomicIncUpdateMask::SemaphoreAddr)) {
-        fused.semaphore_noc_address = noc_fused_unicast_atomic_inc_command_header.semaphore_noc_address;
-    }
-    if constexpr (has_flag(UpdateMask, UnicastFusedAtomicIncUpdateMask::Val)) {
-        fused.val = noc_fused_unicast_atomic_inc_command_header.val;
-    }
-    if constexpr (has_flag(UpdateMask, UnicastFusedAtomicIncUpdateMask::Flush)) {
-        fused.flush = noc_fused_unicast_atomic_inc_command_header.flush;
-    }
-    if constexpr (has_flag(UpdateMask, UnicastFusedAtomicIncUpdateMask::PayloadSize)) {
-        packet_header->payload_size_bytes = packet_size_bytes;
-    }
-    detail::saturn_publish_header(client_interface, packet_header, src_addr);
+    uint32_t size,
+    tt::tt_fabric::NocUnicastScatterCommandHeader noc_unicast_scatter_command_header,
+    uint8_t start_distance,
+    uint8_t range) {
+    (void)packet_header;
+    saturn_a2a::scatter_write(
+        saturn_api::line_mask(saturn_api::sender_direction(client_interface), start_distance, range),
+        src_addr,
+        size,
+        noc_unicast_scatter_command_header);
+}
+
+FORCE_INLINE void fabric_multicast_noc_scatter_write(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    uint32_t src_addr,
+    uint32_t size,
+    tt::tt_fabric::NocUnicastScatterCommandHeader noc_unicast_scatter_command_header,
+    uint8_t* start_distance,
+    uint8_t* range) {
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE*, uint8_t i) {
+        saturn_a2a::scatter_write(
+            saturn_api::line_mask(detail::connection_direction(connection_manager, i), start_distance[i], range[i]),
+            src_addr,
+            size,
+            noc_unicast_scatter_command_header);
+    });
 }
 
 template <UnicastScatterWriteUpdateMask UpdateMask, typename FabricSenderType, typename CommandHeaderT>
@@ -176,39 +814,363 @@ FORCE_INLINE void fabric_multicast_noc_scatter_write_with_state(
     uint32_t src_addr,
     CommandHeaderT noc_unicast_scatter_command_header,
     uint16_t packet_size_bytes) {
-    constexpr bool update_addresses = has_flag(UpdateMask, UnicastScatterWriteUpdateMask::DstAddrs);
-    constexpr bool update_chunk_sizes = has_flag(UpdateMask, UnicastScatterWriteUpdateMask::ChunkSizes);
-    if constexpr (std::is_same_v<CommandHeaderT, std::nullptr_t>) {
-        static_assert(
-            !update_addresses && !update_chunk_sizes,
-            "UnicastScatterWriteUpdateMask requires command_header but std::nullptr_t was provided");
-    }
-    auto& scatter = packet_header->command_fields.unicast_scatter_write;
-    if constexpr (update_addresses || update_chunk_sizes) {
-        const uint8_t chunk_count = noc_unicast_scatter_command_header.chunk_count;
-        ASSERT(chunk_count >= NOC_SCATTER_WRITE_MIN_CHUNKS && chunk_count <= NOC_SCATTER_WRITE_MAX_CHUNKS);
-        scatter.chunk_count = chunk_count;
-    }
-    if constexpr (update_addresses) {
-        for (uint8_t i = 0; i < NOC_SCATTER_WRITE_MAX_CHUNKS; i++) {
-            scatter.noc_address[i] = i < noc_unicast_scatter_command_header.chunk_count
-                                         ? noc_unicast_scatter_command_header.noc_address[i]
-                                         : 0;
-        }
-    }
-    if constexpr (has_flag(UpdateMask, UnicastScatterWriteUpdateMask::PayloadSize)) {
-        packet_header->payload_size_bytes = packet_size_bytes;
-    }
-    if constexpr (update_chunk_sizes) {
-        // The last chunk's size is implicit: whatever of the payload the explicit chunks leave.
-        const uint8_t chunk_size_count = noc_unicast_scatter_command_header.chunk_count - 1;
-        for (uint8_t i = 0; i < NOC_SCATTER_WRITE_MAX_CHUNKS - 1; i++) {
-            scatter.chunk_size[i] = i < chunk_size_count ? noc_unicast_scatter_command_header.chunk_size[i] : 0;
-        }
-    }
-    scatter.chunk_encoding = tt::tt_fabric::expand_encoding_to_all_chunks(
-        tt::tt_fabric::NocScatterWriteChunkEncoding::CHUNK_ENCODING_UNICAST_WRITE);
-    detail::saturn_publish_header(client_interface, packet_header, src_addr);
+    saturn_api::update_scatter_write<UpdateMask>(packet_header, noc_unicast_scatter_command_header, packet_size_bytes);
+    saturn_api::publish_stateful<StatefulOp::ScatterWrite>(
+        client_interface, packet_header, saturn_api::sender_direction(client_interface), src_addr);
+}
+
+template <UnicastScatterWriteUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_multicast_noc_scatter_write_with_state(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    uint32_t src_addr,
+    CommandHeaderT noc_unicast_scatter_command_header,
+    uint16_t packet_size_bytes) {
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE* packet_header, uint8_t i) {
+        saturn_api::update_scatter_write<UpdateMask>(
+            packet_header, noc_unicast_scatter_command_header, packet_size_bytes);
+        saturn_api::publish_stateful_from_record<StatefulOp::ScatterWrite>(
+            packet_header, detail::connection_direction(connection_manager, i), src_addr);
+    });
+}
+
+template <UnicastScatterWriteUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_multicast_noc_scatter_write_set_state(
+    volatile PACKET_HEADER_TYPE* packet_header,
+    uint8_t start_distance,
+    uint8_t range,
+    CommandHeaderT command_header,
+    uint16_t packet_size_bytes) {
+    packet_header->noc_send_type = tt::tt_fabric::NOC_UNICAST_SCATTER_WRITE;
+    saturn_api::update_scatter_write<UpdateMask>(packet_header, command_header, packet_size_bytes);
+    saturn_api::set_line_route(packet_header, start_distance, range);
+}
+
+template <UnicastScatterWriteUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_multicast_noc_scatter_write_set_state(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    uint8_t* start_distance,
+    uint8_t* range,
+    CommandHeaderT command_header,
+    uint16_t packet_size_bytes) {
+    (void)connection_manager;
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE* packet_header, uint8_t i) {
+        fabric_multicast_noc_scatter_write_set_state<UpdateMask>(
+            packet_header, start_distance[i], range[i], command_header, packet_size_bytes);
+    });
+}
+
+// ============================================================================
+// Multicast inline write
+// ============================================================================
+
+template <typename FabricSenderType>
+FORCE_INLINE void fabric_multicast_noc_unicast_inline_write(
+    tt_l1_ptr FabricSenderType* client_interface,
+    volatile PACKET_HEADER_TYPE* packet_header,
+    tt::tt_fabric::NocUnicastInlineWriteCommandHeader noc_unicast_inline_write_command_header,
+    uint8_t start_distance,
+    uint8_t range) {
+    (void)packet_header;
+    saturn_a2a::unicast_inline_write(
+        saturn_api::line_mask(saturn_api::sender_direction(client_interface), start_distance, range),
+        noc_unicast_inline_write_command_header);
+}
+
+FORCE_INLINE void fabric_multicast_noc_unicast_inline_write(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    tt::tt_fabric::NocUnicastInlineWriteCommandHeader noc_unicast_inline_write_command_header,
+    uint8_t* start_distance,
+    uint8_t* range) {
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE*, uint8_t i) {
+        saturn_a2a::unicast_inline_write(
+            saturn_api::line_mask(detail::connection_direction(connection_manager, i), start_distance[i], range[i]),
+            noc_unicast_inline_write_command_header);
+    });
+}
+
+template <UnicastInlineWriteUpdateMask UpdateMask, typename FabricSenderType, typename CommandHeaderT>
+FORCE_INLINE void fabric_multicast_noc_unicast_inline_write_with_state(
+    tt_l1_ptr FabricSenderType* client_interface,
+    volatile PACKET_HEADER_TYPE* packet_header,
+    CommandHeaderT noc_unicast_inline_write_command_header) {
+    saturn_api::update_inline_write<UpdateMask>(packet_header, noc_unicast_inline_write_command_header);
+    saturn_api::publish_stateful<StatefulOp::InlineWrite>(
+        client_interface, packet_header, saturn_api::sender_direction(client_interface), 0);
+}
+
+template <UnicastInlineWriteUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_multicast_noc_unicast_inline_write_with_state(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    CommandHeaderT noc_unicast_inline_write_command_header) {
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE* packet_header, uint8_t i) {
+        saturn_api::update_inline_write<UpdateMask>(packet_header, noc_unicast_inline_write_command_header);
+        saturn_api::publish_stateful_from_record<StatefulOp::InlineWrite>(
+            packet_header, detail::connection_direction(connection_manager, i), 0);
+    });
+}
+
+template <UnicastInlineWriteUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_multicast_noc_unicast_inline_write_set_state(
+    volatile PACKET_HEADER_TYPE* packet_header, uint8_t start_distance, uint8_t range, CommandHeaderT command_header) {
+    packet_header->noc_send_type = tt::tt_fabric::NOC_UNICAST_INLINE_WRITE;
+    packet_header->payload_size_bytes = 0;
+    saturn_api::update_inline_write<UpdateMask>(packet_header, command_header);
+    saturn_api::set_line_route(packet_header, start_distance, range);
+}
+
+template <UnicastInlineWriteUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_multicast_noc_unicast_inline_write_set_state(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    uint8_t* start_distance,
+    uint8_t* range,
+    CommandHeaderT command_header) {
+    (void)connection_manager;
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE* packet_header, uint8_t i) {
+        fabric_multicast_noc_unicast_inline_write_set_state<UpdateMask>(
+            packet_header, start_distance[i], range[i], command_header);
+    });
+}
+
+// ============================================================================
+// Multicast fused write + atomic inc
+// ============================================================================
+
+template <typename FabricSenderType>
+FORCE_INLINE void fabric_multicast_noc_fused_unicast_with_atomic_inc(
+    tt_l1_ptr FabricSenderType* client_interface,
+    volatile PACKET_HEADER_TYPE* packet_header,
+    uint32_t src_addr,
+    uint32_t size,
+    tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader noc_fused_unicast_atomic_inc_command_header,
+    uint8_t start_distance,
+    uint8_t range) {
+    (void)packet_header;
+    saturn_a2a::fused_unicast_with_atomic_inc(
+        saturn_api::line_mask(saturn_api::sender_direction(client_interface), start_distance, range),
+        src_addr,
+        size,
+        noc_fused_unicast_atomic_inc_command_header);
+}
+
+FORCE_INLINE void fabric_multicast_noc_fused_unicast_with_atomic_inc(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    uint32_t src_addr,
+    uint32_t size,
+    tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader noc_fused_unicast_atomic_inc_command_header,
+    uint8_t* start_distance,
+    uint8_t* range) {
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE*, uint8_t i) {
+        saturn_a2a::fused_unicast_with_atomic_inc(
+            saturn_api::line_mask(detail::connection_direction(connection_manager, i), start_distance[i], range[i]),
+            src_addr,
+            size,
+            noc_fused_unicast_atomic_inc_command_header);
+    });
+}
+
+template <UnicastFusedAtomicIncUpdateMask UpdateMask, typename FabricSenderType, typename CommandHeaderT>
+FORCE_INLINE void fabric_multicast_noc_fused_unicast_with_atomic_inc_with_state(
+    tt_l1_ptr FabricSenderType* client_interface,
+    volatile PACKET_HEADER_TYPE* packet_header,
+    uint32_t src_addr,
+    CommandHeaderT noc_fused_unicast_atomic_inc_command_header,
+    uint16_t packet_size_bytes) {
+    saturn_api::update_fused_atomic_inc<UpdateMask>(
+        packet_header, noc_fused_unicast_atomic_inc_command_header, packet_size_bytes);
+    saturn_api::publish_stateful<StatefulOp::FusedWriteAtomicInc>(
+        client_interface, packet_header, saturn_api::sender_direction(client_interface), src_addr);
+}
+
+template <UnicastFusedAtomicIncUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_multicast_noc_fused_unicast_with_atomic_inc_with_state(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    uint32_t src_addr,
+    CommandHeaderT noc_fused_unicast_atomic_inc_command_header,
+    uint16_t packet_size_bytes) {
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE* packet_header, uint8_t i) {
+        saturn_api::update_fused_atomic_inc<UpdateMask>(
+            packet_header, noc_fused_unicast_atomic_inc_command_header, packet_size_bytes);
+        saturn_api::publish_stateful_from_record<StatefulOp::FusedWriteAtomicInc>(
+            packet_header, detail::connection_direction(connection_manager, i), src_addr);
+    });
+}
+
+template <UnicastFusedAtomicIncUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_multicast_noc_fused_unicast_with_atomic_inc_set_state(
+    volatile PACKET_HEADER_TYPE* packet_header,
+    uint8_t start_distance,
+    uint8_t range,
+    CommandHeaderT command_header,
+    uint16_t packet_size_bytes) {
+    packet_header->noc_send_type = tt::tt_fabric::NOC_FUSED_UNICAST_ATOMIC_INC;
+    saturn_api::update_fused_atomic_inc<UpdateMask>(packet_header, command_header, packet_size_bytes);
+    saturn_api::set_line_route(packet_header, start_distance, range);
+}
+
+template <UnicastFusedAtomicIncUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_multicast_noc_fused_unicast_with_atomic_inc_set_state(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    uint8_t* start_distance,
+    uint8_t* range,
+    CommandHeaderT command_header,
+    uint16_t packet_size_bytes) {
+    (void)connection_manager;
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE* packet_header, uint8_t i) {
+        fabric_multicast_noc_fused_unicast_with_atomic_inc_set_state<UpdateMask>(
+            packet_header, start_distance[i], range[i], command_header, packet_size_bytes);
+    });
+}
+
+// ============================================================================
+// Multicast fused scatter write + atomic inc
+// ============================================================================
+
+template <typename FabricSenderType>
+FORCE_INLINE void fabric_multicast_noc_fused_scatter_write_atomic_inc(
+    tt_l1_ptr FabricSenderType* client_interface,
+    volatile PACKET_HEADER_TYPE* packet_header,
+    uint32_t src_addr,
+    uint32_t size,
+    tt::tt_fabric::NocUnicastScatterAtomicIncFusedCommandHeader noc_unicast_scatter_atomic_inc_fused_command_header,
+    uint8_t start_distance,
+    uint8_t range) {
+    (void)packet_header;
+    saturn_a2a::fused_scatter_write_atomic_inc(
+        saturn_api::line_mask(saturn_api::sender_direction(client_interface), start_distance, range),
+        src_addr,
+        size,
+        noc_unicast_scatter_atomic_inc_fused_command_header);
+}
+
+FORCE_INLINE void fabric_multicast_noc_fused_scatter_write_atomic_inc(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    uint32_t src_addr,
+    uint32_t size,
+    tt::tt_fabric::NocUnicastScatterAtomicIncFusedCommandHeader noc_unicast_scatter_atomic_inc_fused_command_header,
+    uint8_t* start_distance,
+    uint8_t* range) {
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE*, uint8_t i) {
+        saturn_a2a::fused_scatter_write_atomic_inc(
+            saturn_api::line_mask(detail::connection_direction(connection_manager, i), start_distance[i], range[i]),
+            src_addr,
+            size,
+            noc_unicast_scatter_atomic_inc_fused_command_header);
+    });
+}
+
+template <UnicastFusedScatterWriteAtomicIncUpdateMask UpdateMask, typename FabricSenderType, typename CommandHeaderT>
+FORCE_INLINE void fabric_multicast_noc_fused_scatter_write_atomic_inc_with_state(
+    tt_l1_ptr FabricSenderType* client_interface,
+    volatile PACKET_HEADER_TYPE* packet_header,
+    uint32_t src_addr,
+    CommandHeaderT noc_unicast_scatter_atomic_inc_fused_command_header,
+    uint16_t packet_size_bytes) {
+    saturn_api::update_fused_scatter_write_atomic_inc<UpdateMask>(
+        packet_header, noc_unicast_scatter_atomic_inc_fused_command_header, packet_size_bytes);
+    saturn_api::publish_stateful<StatefulOp::FusedScatterWriteAtomicInc>(
+        client_interface, packet_header, saturn_api::sender_direction(client_interface), src_addr);
+}
+
+template <UnicastFusedScatterWriteAtomicIncUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_multicast_noc_fused_scatter_write_atomic_inc_with_state(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    uint32_t src_addr,
+    CommandHeaderT noc_unicast_scatter_atomic_inc_fused_command_header,
+    uint16_t packet_size_bytes) {
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE* packet_header, uint8_t i) {
+        saturn_api::update_fused_scatter_write_atomic_inc<UpdateMask>(
+            packet_header, noc_unicast_scatter_atomic_inc_fused_command_header, packet_size_bytes);
+        saturn_api::publish_stateful_from_record<StatefulOp::FusedScatterWriteAtomicInc>(
+            packet_header, detail::connection_direction(connection_manager, i), src_addr);
+    });
+}
+
+template <UnicastFusedScatterWriteAtomicIncUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_multicast_noc_fused_scatter_write_atomic_inc_set_state(
+    volatile PACKET_HEADER_TYPE* packet_header,
+    uint8_t start_distance,
+    uint8_t range,
+    CommandHeaderT command_header,
+    uint16_t packet_size_bytes) {
+    packet_header->noc_send_type = tt::tt_fabric::NOC_UNICAST_SCATTER_WRITE;
+    saturn_api::update_fused_scatter_write_atomic_inc<UpdateMask>(packet_header, command_header, packet_size_bytes);
+    saturn_api::set_line_route(packet_header, start_distance, range);
+}
+
+template <UnicastFusedScatterWriteAtomicIncUpdateMask UpdateMask, typename CommandHeaderT>
+FORCE_INLINE void fabric_multicast_noc_fused_scatter_write_atomic_inc_set_state(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    uint8_t* start_distance,
+    uint8_t* range,
+    CommandHeaderT command_header,
+    uint16_t packet_size_bytes) {
+    (void)connection_manager;
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE* packet_header, uint8_t i) {
+        fabric_multicast_noc_fused_scatter_write_atomic_inc_set_state<UpdateMask>(
+            packet_header, start_distance[i], range[i], command_header, packet_size_bytes);
+    });
+}
+
+// ============================================================================
+// Sparse multicast
+// ============================================================================
+
+template <typename FabricSenderType>
+FORCE_INLINE void fabric_sparse_multicast_noc_unicast_write(
+    tt_l1_ptr FabricSenderType* client_interface,
+    volatile PACKET_HEADER_TYPE* packet_header,
+    uint32_t src_addr,
+    uint32_t size,
+    tt::tt_fabric::NocUnicastCommandHeader noc_unicast_command_header,
+    uint16_t hops) {
+    (void)packet_header;
+    saturn_a2a::unicast_write(
+        saturn_api::sparse_line_mask(saturn_api::sender_direction(client_interface), hops),
+        src_addr,
+        size,
+        noc_unicast_command_header);
+}
+
+FORCE_INLINE void fabric_sparse_multicast_noc_unicast_write(
+    tt::tt_fabric::RoutingPlaneConnectionManager& connection_manager,
+    uint8_t route_id,
+    uint32_t src_addr,
+    uint32_t size,
+    tt::tt_fabric::NocUnicastCommandHeader noc_unicast_command_header,
+    uint16_t* hops) {
+    PacketHeaderPool::for_each_header(route_id, [&](volatile PACKET_HEADER_TYPE*, uint8_t i) {
+        saturn_a2a::unicast_write(
+            saturn_api::sparse_line_mask(detail::connection_direction(connection_manager, i), hops[i]),
+            src_addr,
+            size,
+            noc_unicast_command_header);
+    });
+}
+
+// Each writing chip (in hop order) gets the payload at each of its own counts[chip] addresses: one request per
+// address, since the router has no sparse request.
+template <typename FabricSenderType>
+FORCE_INLINE void fabric_sparse_multicast_noc_scatter_write(
+    tt_l1_ptr FabricSenderType* client_interface,
+    volatile PACKET_HEADER_TYPE* packet_header,
+    uint32_t src_addr,
+    uint32_t size,
+    tt::tt_fabric::NocSparseMulticastWriteCommandHeader sparse_mcast_command_header,
+    uint16_t hops) {
+    (void)packet_header;
+    saturn_api::sparse_multicast_scatter_write(
+        saturn_api::sender_direction(client_interface), src_addr, size, sparse_mcast_command_header, hops);
 }
 
 }  // namespace tt::tt_fabric::linear::experimental

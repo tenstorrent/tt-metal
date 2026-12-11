@@ -36,7 +36,15 @@ namespace tt::tt_fabric {
 //   52  transaction_id      (1B)
 //   53  src_noc_x           (1B)
 //   54  src_noc_y           (1B)
-//   55  padding             (9B)
+//   55  line_route_kind     (1B)  API-side only (the router never reads it): see below
+//   56  line_route_start    (1B)  API-side only
+//   57  line_route_range    (1B)  API-side only
+//   58  padding             (6B)
+//
+// line_route_*: a 1D route (linear API) set by a _set_state call before the sender, and so the direction, is known.
+// The linear API's _with_state call resolves it into peer_mask against its sender's direction. kLineRouteNone means
+// peer_mask already names the destinations; to_chip_peer_multicast() sets it, so a header that names its peers
+// directly (the pull API, the mesh API) is never re-resolved.
 //
 // The to_noc_* setters mirror PacketHeaderBase's for the same command types. On device the destination NOC
 // addresses are translated (to_edm_local_chip_noc_addr) exactly as the base does; on host (unit tests) they are
@@ -58,10 +66,26 @@ struct SaturnPacketHeader {
     uint8_t transaction_id;
     uint8_t src_noc_x;
     uint8_t src_noc_y;
-    uint8_t padding0[9];
+    uint8_t line_route_kind;
+    uint8_t line_route_start;
+    uint8_t line_route_range;
+    uint8_t padding0[6];
+
+    static constexpr uint8_t kLineRouteNone = 0;
+    static constexpr uint8_t kLineRoutePending = 1;
 
     volatile SaturnPacketHeader* to_chip_peer_multicast(uint32_t mask) volatile {
         this->peer_mask = mask;
+        this->line_route_kind = kLineRouteNone;
+        return this;
+    }
+
+    // 1D route, resolved against the sender's direction when published: the nodes start_distance ..
+    // start_distance + range - 1 hops away (unicast: range 1).
+    volatile SaturnPacketHeader* to_chip_line_route(uint8_t start_distance, uint8_t range) volatile {
+        this->line_route_kind = kLineRoutePending;
+        this->line_route_start = start_distance;
+        this->line_route_range = range;
         return this;
     }
 
@@ -157,6 +181,8 @@ static_assert(offsetof(SaturnPacketHeader, src_l1_address) == 48, "src_l1_addres
 static_assert(offsetof(SaturnPacketHeader, transaction_id) == 52, "transaction_id offset");
 static_assert(offsetof(SaturnPacketHeader, src_noc_x) == 53, "src_noc_x offset");
 static_assert(offsetof(SaturnPacketHeader, src_noc_y) == 54, "src_noc_y offset");
+static_assert(offsetof(SaturnPacketHeader, line_route_kind) == 55, "line_route_kind offset");
+static_assert(offsetof(SaturnPacketHeader, line_route_range) == 57, "line_route_range offset");
 
 }  // namespace tt::tt_fabric
 
