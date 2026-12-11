@@ -815,7 +815,18 @@ class ModelArgs:
 
         # Configure data precision and math fidelity for tensors and kernels
         if self.optimizations is None:
-            self.optimizations = DecodersPrecision.accuracy(num_decoders=self.n_layers, model_name=self.model_name)
+            if self.mistral_small_24b_on_p150():
+                logger.info(
+                    "Using DecodersPrecision.performance for Mistral-Small-24B on P150 "
+                    "(BFP4 FF1/FF3) to ease L1 during prefill"
+                )
+                self.optimizations = DecodersPrecision.performance(
+                    num_decoders=self.n_layers, model_name=self.model_name
+                )
+            else:
+                self.optimizations = DecodersPrecision.accuracy(
+                    num_decoders=self.n_layers, model_name=self.model_name
+                )
 
         self.dummy_weights = dummy_weights
         self.tile_padded_batch_rows = ttnn.TILE_SIZE * int(math.ceil(self.max_batch_size / ttnn.TILE_SIZE))
@@ -1467,14 +1478,23 @@ class ModelArgs:
                 # still divide K=4096 and halve the input CB staging vs. 8.
                 # Validated at 512/1024/2048 tokens (MLP PCC > 0.9996); this is
                 # a measured fit, not an assertion that 4 is throughput-optimal.
+                # P150 Mistral-Small-24B: stock divisors (~40) overflow L1 CBs on
+                # prefill MLP at seq=128; in0_block_w=2 validated on 1×P150.
                 in0_block_w=(
-                    4
-                    if (
-                        (self.device_name == "N150" and self.base_model_name in ("Llama-3.1-8B", "Llama-Krikri-8B"))
-                        or (self.device_name == "P100" and self.base_model_name == "Llama-3.1-8B")
+                    2
+                    if self.mistral_small_24b_on_p150()
+                    else (
+                        4
+                        if (
+                            (
+                                self.device_name == "N150"
+                                and self.base_model_name in ("Llama-3.1-8B", "Llama-Krikri-8B")
+                            )
+                            or (self.device_name == "P100" and self.base_model_name == "Llama-3.1-8B")
+                        )
+                        and seq_len >= self.prefill_len_cutoff
+                        else None
                     )
-                    and seq_len >= self.prefill_len_cutoff
-                    else None
                 ),
                 per_core_N=(
                     math.ceil(
@@ -1544,6 +1564,7 @@ class ModelArgs:
                     k=self.hidden_dim // (self.cluster_shape[1] if self.is_galaxy else 1),
                     n=self.dim,
                     grid_size=self.mlp2_grid(seq_len),
+                    in0_block_w=(2 if self.mistral_small_24b_on_p150() else None),
                     per_core_N=(
                         math.ceil(self.dim / (ttnn.TILE_SIZE * self.dram_shard_grid_width))
                         if not self.is_galaxy
@@ -2675,7 +2696,14 @@ class ModelArgs:
                 "Qwen3-32B": {"N150": None, "N300": None, "T3K": 64, "TG": 128, "P150x4": 128},
                 "Qwen3-Embedding-8B": {"N150": 4, "N300": 64, "T3K": 128, "TG": 128, "P150x4": 128},
                 "Phi-4": {"N150": 4, "N300": 64, "T3K": 128, "TG": 128, "P150x4": 128},
-                "Mistral-Small-3.1-24B": {"N150": 8, "N300": 128, "T3K": 128, "TG": 128, "P150x4": 128},
+                "Mistral-Small-3.1-24B": {
+                    "N150": 8,
+                    "N300": 128,
+                    "T3K": 128,
+                    "TG": 128,
+                    "P150": 8,
+                    "P150x4": 128,
+                },
                 "gemma-2-2b": {
                     "N150": 32,
                     "N300": 32,
@@ -3211,6 +3239,10 @@ class ModelArgs:
     def base_model_name(self):
         return get_base_model_name(self.model_name)
 
+    def mistral_small_24b_on_p150(self) -> bool:
+        """Mistral-Small 24B dense multimodal on a single Blackhole P150."""
+        return self.device_name == "P150" and self.base_model_name == "Mistral-Small-3.1-24B"
+
     @property
     def vision_chunk_ntok(self):
         """
@@ -3307,7 +3339,7 @@ class ModelArgs:
             merged_text_config = merge_text_config(config)
             self._set_params_from_dict(merged_text_config)
 
-            if "Mistral-Small-3.1-24B-Instruct-2503" in self.model_name:
+            if self.base_model_name == "Mistral-Small-3.1-24B":
                 self._set_vision_params(config["vision_config"])
             else:
                 if "vision_config" in config:
@@ -3375,7 +3407,7 @@ class ModelArgs:
             "mistral" in self.model_name.lower()
             and (
                 (self.CKPT_DIR is not None and "vision" in self.CKPT_DIR.lower())
-                or "Mistral-Small-3.1-24B-Instruct-2503" in self.model_name
+                or self.base_model_name == "Mistral-Small-3.1-24B"
             )
         )
 
@@ -3864,7 +3896,11 @@ class ModelArgs:
             if bw * per_worker_n > HOP_IN_WEIGHT_TILES:
                 continue
             if bw * per_worker_n <= l1_budget_tiles:
+                if self.mistral_small_24b_on_p150():
+                    return min(bw, 1)
                 return bw
+        if self.mistral_small_24b_on_p150():
+            return min(base, 1)
         return base
 
     def dram_shard_core_grid_for_k(self, k: int) -> Tuple[int, int]:
@@ -4239,6 +4275,7 @@ class ModelArgs:
             "Llama-3.2-90B": "meta-llama/Llama-3.2-90B-Vision-Instruct",
             "Mistral-7B": "mistralai/Mistral-7B-Instruct-v0.3",
             "Mistral-Small-3.1-24B": "mistralai/Mistral-Small-3.1-24B-Instruct-2503",
+            "Mistral-Small-3.2-24B": "mistralai/Mistral-Small-3.2-24B-Instruct-2506",
             "Phi-3-mini-128k-instruct": "microsoft/Phi-3-mini-128k-instruct",
             "gemma-3-4b": "google/gemma-3-4b-it",
             "gemma-3-27b": "google/gemma-3-27b-it",
@@ -4564,8 +4601,8 @@ class ModelArgs:
 
     def reference_vision_model(self):
         model = self.reference_vision_transformer(wrap=False)
-        if "Mistral-Small-3.1-24B-Instruct-2503" in self.model_name:
-            # Mistral-Small-3.1-24B-Instruct-2503 has a different structure
+        if self.base_model_name == "Mistral-Small-3.1-24B":
+            # Mistral-Small 24B multimodal has a different structure than Mllama
             layer = self._get_vision_tower(model)
         else:
             layer = self._get_vision_tower(model).vision_model
@@ -4576,7 +4613,7 @@ class ModelArgs:
     def reference_vision_mlp(self, layer_idx=0):
         model = self.reference_vision_transformer(wrap=False)
         vision_tower = self._get_vision_tower(model)
-        if "Mistral-Small-3.1-24B" in self.model_name:
+        if self.base_model_name == "Mistral-Small-3.1-24B":
             layer = vision_tower.transformer.layers[layer_idx].feed_forward
         else:
             layer = vision_tower.vision_model.encoder.layers[0].mlp
@@ -4620,7 +4657,7 @@ class ModelArgs:
     def reference_vision_attention(self, layer_idx=0):
         model = self.reference_vision_transformer(wrap=False)
         vision_tower = self._get_vision_tower(model)
-        if "Mistral-Small-3.1-24B" in self.model_name:
+        if self.base_model_name == "Mistral-Small-3.1-24B":
             layer = vision_tower.transformer.layers[layer_idx].attention
         else:
             layer = vision_tower.vision_model.encoder.layers[0].self_attn
@@ -4645,7 +4682,7 @@ class ModelArgs:
     def reference_vision_encoder(self):
         model = self.reference_vision_transformer(wrap=False)
         vision_tower = self._get_vision_tower(model)
-        if "Mistral-Small-3.1-24B" in self.model_name:
+        if self.base_model_name == "Mistral-Small-3.1-24B":
             layer = vision_tower.transformer
         else:
             layer = vision_tower.vision_model.encoder
@@ -4680,7 +4717,7 @@ class ModelArgs:
     def reference_vision_rot_emb(self):
         model = self.reference_vision_transformer(wrap=False)
         vision_tower = self._get_vision_tower(model)
-        if "Mistral-Small-3.1-24B" in self.model_name:
+        if self.base_model_name == "Mistral-Small-3.1-24B":
             layer = vision_tower.patch_positional_embedding
         else:
             raise NotImplementedError(f"reference_vision_rot_emb not implemented for {self.model_name}")
