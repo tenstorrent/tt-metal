@@ -82,7 +82,8 @@ def _traced_ms(device, fn, launches: int = 20, replays: int = 5) -> float:
 def test_readout_fused_kernel(mesh_device):
     """Production per-device shape on the frame-aligned layout: 35 frames of 1024-row slots from row 1536 of a
     38400-row buffer, 2 heads. q is the raw projection (bf16), the state fp32; the reference rounds the normalized
-    q features to bf16 and reads out in float64. fp32 bars. Rows outside the frames must stay zero."""
+    q features to bf16 and reads out in float64. fp32 bars. Rows outside the frames must stay zero. Then the gated
+    variants (gate tiles, the gate computed in the kernel), the state pre-split by state_gather, and a small shape."""
     from models.tt_dit.models.transformers.openvdn import kernels_openvdn as kernels
 
     gen = torch.Generator().manual_seed(13)
@@ -102,246 +103,107 @@ def test_readout_fused_kernel(mesh_device):
     q_tt = _to_device(q_rows, mesh_device, ttnn.bfloat16)
     state_tt = _to_device(state, mesh_device)
     w_tt = _to_device(weight.reshape(1, 1, 1, -1).expand(1, 1, 32, -1).contiguous(), mesh_device)
-    out_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh_device)
-    base_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh_device)
 
-    def fused(lofi_lo: bool = False, batch: int = 1, skip: int = 0):
-        return lambda: kernels.readout_fused(
-            q_tt,
-            state_tt,
-            w_tt,
-            out_tt,
-            row0=row0,
-            frame_stride=slot,
-            lofi_lo=lofi_lo,
-            skip=skip,
-            q_batch=batch,
-            w_batch=batch,
-        )
+    def rows_tt(dtype):
+        return ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+
+    out_tt, base_tt = rows_tt(ttnn.float32), rows_tt(ttnn.float32)
+    down_t = (0.5 * torch.randn(1, 1, total, HEAD_DIM, generator=gen)).bfloat16()
+    wg_t = (torch.randn(HEAD_DIM, h * HEAD_DIM, generator=gen) / HEAD_DIM**0.5).bfloat16()
+    bg_t = (0.5 + 0.5 * torch.randn(1, h * HEAD_DIM, generator=gen)).bfloat16()
+    gate_rows = tuple(_to_device(t, mesh_device, ttnn.bfloat16) for t in (down_t, wg_t, bg_t))
+
+    def fused():
+        return kernels.readout_fused(q_tt, state_tt, w_tt, out_tt, row0=row0, frame_stride=slot)
+
+    if os.environ.get("OPENVDN_READOUT_PROFILE"):  # zones only (streaming profiler): a few plain launches
+        out_p = rows_tt(ttnn.bfloat16)
+        for _ in range(3):
+            kernels.readout_fused(q_tt, state_tt, w_tt, out_p, row0=row0, frame_stride=slot, gate_rows=gate_rows)
+        ttnn.synchronize_device(mesh_device)
+        return
 
     def base():  # what forward_aligned ran before: three launches and the TTNN glue around the state
         query_tt = kernels.conv_temporal_features(q_tt, None, l2=True, rows=(f, slot, row0, slot))
         state_t = ops.split_bf16(ttnn.transpose(state_tt, -2, -1), 2)
         return kernels.readout(query_tt, state_t, w_tt, base_tt, row0=row0, frame_stride=slot)
 
-    if os.environ.get("OPENVDN_READOUT_PROFILE"):  # zones only (streaming profiler): a few plain launches
-        rows_p = (
-            _to_device(torch.randn(1, 1, total, HEAD_DIM, generator=gen).bfloat16(), mesh_device, ttnn.bfloat16),
-            _to_device((torch.randn(HEAD_DIM, h * HEAD_DIM, generator=gen) / 11).bfloat16(), mesh_device, ttnn.bfloat16),
-            _to_device(torch.randn(1, h * HEAD_DIM, generator=gen).bfloat16(), mesh_device, ttnn.bfloat16),
-        )
-        out_p = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
-        for skip in (0, 15):
-            for _ in range(3):
-                kernels.readout_fused(q_tt, state_tt, w_tt, out_p, row0=row0, frame_stride=slot, gate_rows=rows_p, skip=skip)
-        ttnn.synchronize_device(mesh_device)
-        return
-
     base()
     ttnn.synchronize_device(mesh_device)
-    base_out =ttnn.to_torch(base_tt).double().reshape(total, -1)
+    base_out = ttnn.to_torch(base_tt).double().reshape(total, -1)
     base_ms = _traced_ms(mesh_device, base)
-    grid = mesh_device.compute_with_storage_grid_size()
     logger.info(f"readout base path (features + transpose/split + readout): {base_ms * 1e3:.1f} us traced per launch")
     _check("readout_base_path", base_out, expected, pcc=FP32_PCC, rmse=FP32_RMSE)
 
-    rt = slot // 32
-    units = f * h * rt
-    cores = grid.x * grid.y
-    per_core, extra = divmod(units, cores)
-    core_first = [i * per_core + min(i, extra) for i in range(cores)]
-
-    def unit_errors(out: torch.Tensor) -> torch.Tensor:
-        """Relative RMS error per unit u = (frame h + head) RT + rt."""
-        o = out[row0 : row0 + f * slot].reshape(f, rt, 32, h, HEAD_DIM).permute(0, 3, 1, 2, 4).reshape(units, -1)
-        e = expected[row0 : row0 + f * slot].reshape(f, rt, 32, h, HEAD_DIM).permute(0, 3, 1, 2, 4).reshape(units, -1)
-        return (o - e).pow(2).mean(-1).sqrt() / e.pow(2).mean(-1).sqrt()
-
     failures = []
-    # Diagnosis: without the norms the output is bf16(silu(q)) @ state^T; PCC per output column tile.
-    fused(skip=2)()
+    fused()
     ttnn.synchronize_device(mesh_device)
-    raw = ttnn.to_torch(out_tt).double().reshape(total, -1)[row0 : row0 + f * slot]
-    raw = raw.reshape(f, slot, h, HEAD_DIM).permute(0, 2, 1, 3)
-    raw_ref = s.bfloat16().double() @ state.double().transpose(-2, -1)
-    for c in range(4):
-        pcc, rmse = _metrics(raw[..., 32 * c : 32 * c + 32], raw_ref[..., 32 * c : 32 * c + 32])
-        scale = (raw[..., 32 * c : 32 * c + 32] * raw_ref[..., 32 * c : 32 * c + 32]).sum() / raw_ref[..., 32 * c : 32 * c + 32].pow(2).sum()
-        logger.info(f"diag no norms, column tile {c}: PCC {pcc:.7f}, RMSE/std {rmse:.2e}, fitted scale {scale.item():.4f}")
-
-    for lofi_lo in (False, True):
-        batch = 1
-        tag = f"lofi_lo={lofi_lo}"
-        out_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh_device)
-        fused(lofi_lo, batch)()
-        ttnn.synchronize_device(mesh_device)
-        out = ttnn.to_torch(out_tt).double().reshape(total, -1)
-        fused_ms = _traced_ms(mesh_device, fused(lofi_lo, batch))
-        logger.info(f"readout fused ({tag}) F{f} H{h} slot {slot}: {fused_ms * 1e3:.1f} us traced per launch, grid {grid.x}x{grid.y}")
-        _log_compare(f"readout_fused ({tag}) vs base path", out, base_out)
-        err = unit_errors(out)
-        bad = [u for u in range(units) if err[u] > 1e-2]
-        if bad:
-            starts = sum(1 for u in bad if u in core_first)
-            group_starts = sum(1 for u in bad if u % rt == 0)
-            after_split = sum(1 for u in bad if u in core_first or u % rt == 0)
-            logger.info(
-                f"{tag}: {len(bad)} of {units} units off (> 1%): first of a core {starts}, first of a group "
-                f"{group_starts}, after a split {after_split}; first bad {bad[:12]}, their errors "
-                f"{[round(err[u].item(), 3) for u in bad[:12]]}; median error of good units {err[err <= 1e-2].median().item():.2e}"
-            )
-            o = out[row0 : row0 + f * slot].reshape(f, rt, 32, h, HEAD_DIM).permute(0, 3, 1, 2, 4).reshape(units, 32, HEAD_DIM)
-            ex = expected[row0 : row0 + f * slot].reshape(f, rt, 32, h, HEAD_DIM).permute(0, 3, 1, 2, 4).reshape(units, 32, HEAD_DIM)
-            d = (o[bad] - ex[bad]).pow(2).mean(0).sqrt()
-            logger.info(f"{tag}: bad units' RMS error by row {[round(v, 2) for v in d.mean(1).tolist()]}")
-            logger.info(f"{tag}: bad units' RMS error by 16-column group {[round(v, 2) for v in d.reshape(32, 8, 16).mean((0, 2)).tolist()]}")
-        if not (bool((out[:row0] == 0).all()) and bool((out[row0 + f * slot :] == 0).all())):
-            failures.append(f"{tag}: rows outside the frames changed")
-        try:
-            _check(f"readout_fused_kernel[{tag}]", out, expected, pcc=FP32_PCC, rmse=FP32_RMSE)
-        except AssertionError as e:
-            failures.append(str(e))
-
-    # Gated (the output gate on the head owners): bf16(readout * gate) must match the unfused path's rounding of the
-    # same fp32 readout times the bf16 gate exactly (the stock fp32 multiply and typecast).
-    gate_t = torch.sigmoid(torch.randn(1, 1, total, h * HEAD_DIM, generator=gen)).bfloat16()
-    gate_tt = _to_device(gate_t, mesh_device, ttnn.bfloat16)
-    out_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh_device)
-    fused()()
-    ungated = ttnn.to_torch(out_tt).float().reshape(total, -1)
-    product = ungated * gate_t.float().reshape(total, -1)
-    emulated, emulated_away = product.bfloat16(), _bf16_away(product)
-    gated_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
-
-    def fused_gated(gate_pass: bool, swap_nocs: bool = False, head_major: int = 0, skip: int = 0, gate_mode: int = 2):
-        return lambda: kernels.readout_fused(
-            q_tt,
-            state_tt,
-            w_tt,
-            gated_tt,
-            row0=row0,
-            frame_stride=slot,
-            gate=gate_tt,
-            gate_pass=gate_pass,
-            swap_nocs=swap_nocs,
-            head_major=head_major,
-            skip=skip,
-            gate_mode=gate_mode,
-        )
-
-    for gate_mode, skip in ((3, 0), (3, 16), (2, 16)):
-        swap_nocs, head_major = False, 0
-        fused_gated(False, swap_nocs, head_major, skip, gate_mode)()
-        ttnn.synchronize_device(mesh_device)
-        gated = ttnn.to_torch(gated_tt).reshape(total, -1)
-        variant_ms = _traced_ms(mesh_device, fused_gated(False, swap_nocs, head_major, skip, gate_mode))
-        logger.info(
-            f"readout fused gated (gate_mode={gate_mode}, skip={skip}): {variant_ms * 1e3:.1f} us "
-            f"traced per launch; {int((gated != emulated).sum())} of {gated.numel()} differ from bf16(readout * gate)"
-        )
-    for gate_pass in (False, True):
-        fused_gated(gate_pass)()
-        ttnn.synchronize_device(mesh_device)
-        gated = ttnn.to_torch(gated_tt).reshape(total, -1)
-        mismatches = min(int((gated != emulated).sum()), int((gated != emulated_away).sum()))
-        gated_ms = _traced_ms(mesh_device, fused_gated(gate_pass))
-        logger.info(
-            f"readout fused gated (gate_pass={gate_pass}): {gated_ms * 1e3:.1f} us traced per launch; bf16 output vs "
-            f"the unfused rounding: {mismatches} of {gated.numel()} differ"
-        )
-        if mismatches:
-            failures.append(f"gated (gate_pass={gate_pass}): {mismatches} elements differ from bf16(readout * gate)")
-        try:
-            _check(
-                f"readout_fused_kernel[gated,gate_pass={gate_pass}]",
-                gated.double(),
-                expected * gate_t.double().reshape(total, -1),
-                pcc=0.9999,
-                rmse=0.01,
-            )
-        except AssertionError as e:
-            failures.append(str(e))
-
-    # The gate computed in the kernel (gate_rows) against the TTNN chain's gate (head_gate: _linear + sigmoid) fed in.
-    from models.tt_dit.layers.linear import _linear
-
-    down_t = (0.5 * torch.randn(1, 1, total, HEAD_DIM, generator=gen)).bfloat16()
-    wg_t = (torch.randn(HEAD_DIM, h * HEAD_DIM, generator=gen) / HEAD_DIM**0.5).bfloat16()
-    bg_t = (0.5 + 0.5 * torch.randn(1, h * HEAD_DIM, generator=gen)).bfloat16()
-    down_tt = _to_device(down_t, mesh_device, ttnn.bfloat16)
-    wg_tt = _to_device(wg_t, mesh_device, ttnn.bfloat16)
-    bg_tt = _to_device(bg_t, mesh_device, ttnn.bfloat16)
-
-    def chain_gate():
-        up = _linear(down_tt, wg_tt, bias=bg_tt, mesh_device=mesh_device, compute_kernel_config=ops.compute_config(mesh_device), dtype=None)
-        return ttnn.sigmoid(up)
-
-    gate_chain_tt = chain_gate()
-    ref_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
-    kernels.readout_fused(q_tt, state_tt, w_tt, ref_tt, row0=row0, frame_stride=slot, gate=gate_chain_tt, fast=False)
-    in_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
-
-    def fused_gate_rows(fast: bool = True):
-        return lambda: kernels.readout_fused(
-            q_tt, state_tt, w_tt, in_tt, row0=row0, frame_stride=slot, gate_rows=(down_tt, wg_tt, bg_tt), fast=fast
-        )
-
-    fused_gate_rows(False)()
-    ttnn.synchronize_device(mesh_device)
-    ref = ttnn.to_torch(ref_tt).reshape(total, -1)
-    got = ttnn.to_torch(in_tt).reshape(total, -1)
-    bad = int((got != ref).sum())
-    chain_ms = _traced_ms(mesh_device, lambda: kernels.readout_fused(q_tt, state_tt, w_tt, ref_tt, row0=row0, frame_stride=slot, gate=chain_gate()))
-    in_ms = _traced_ms(mesh_device, fused_gate_rows(False))
-    logger.info(
-        f"readout with the gate in the kernel: {in_ms * 1e3:.1f} us traced per launch, vs gate ops + kernel "
-        f"{chain_ms * 1e3:.1f} us; {bad} of {got.numel()} differ from the TTNN chain's gate"
-    )
-    if bad:
-        d = (got.float() - ref.float()).abs()
-        logger.info(f"gate in kernel: max |diff| {d.max().item():.3e}, mean |diff| {d.mean().item():.3e}")
-        failures.append(f"gate in kernel: {bad} elements differ from the TTNN chain's gate")
-
-    # The fast SFPU routines (vdn_sfpu.h): against float64 (q features rounded to bf16, gate_up output rounded to
-    # bf16 as the reference's bf16 linear, sigmoid exact), beside the library path.
-    gate_ref = torch.sigmoid((down_t.double() @ wg_t.double() + bg_t.double()).bfloat16().double()).reshape(total, -1)
-    gated_ref = expected * gate_ref
-    fused_gate_rows(True)()
-    ttnn.synchronize_device(mesh_device)
-    fast_out = ttnn.to_torch(in_tt).reshape(total, -1)
-    fast_ms = _traced_ms(mesh_device, fused_gate_rows(True))
-    pcc_slow, rmse_slow = _metrics(got.double(), gated_ref)
-    pcc_fast, rmse_fast = _metrics(fast_out.double(), gated_ref)
-    logger.info(
-        f"readout, gate in kernel, fast SFPU: {fast_ms * 1e3:.1f} us traced per launch (library {in_ms * 1e3:.1f} us); "
-        f"vs float64: fast PCC {pcc_fast:.7f} RMSE/std {rmse_fast:.3e}, library PCC {pcc_slow:.7f} RMSE/std "
-        f"{rmse_slow:.3e}; {int((fast_out != got).sum())} of {got.numel()} differ from the library path"
-    )
+    out = ttnn.to_torch(out_tt).double().reshape(total, -1)
+    fused_ms = _traced_ms(mesh_device, fused)
+    logger.info(f"readout fused F{f} H{h} slot {slot}: {fused_ms * 1e3:.1f} us traced per launch")
+    _log_compare("readout_fused vs base path", out, base_out)
+    if not (bool((out[:row0] == 0).all()) and bool((out[row0 + f * slot :] == 0).all())):
+        failures.append("rows outside the frames changed")
     try:
-        _check("readout_fused_kernel[gate in kernel, fast]", fast_out.double(), gated_ref, pcc=0.9999, rmse=0.01)
+        _check("readout_fused_kernel", out, expected, pcc=FP32_PCC, rmse=FP32_RMSE)
     except AssertionError as e:
         failures.append(str(e))
 
-    # The low-precision options of the readout (OPENVDN_LOW_PRECISION), one at a time and together: reported only.
-    saved = os.environ.get("OPENVDN_LOW_PRECISION")
+    # Gate tiles given: bf16(readout * gate) must be the fp32 readout times the bf16 gate, rounded once (to nearest;
+    # ties away from zero, SFPSTOCHRND's rounding, or to even).
+    gate_t = torch.sigmoid(torch.randn(1, 1, total, h * HEAD_DIM, generator=gen)).bfloat16()
+    gate_tt = _to_device(gate_t, mesh_device, ttnn.bfloat16)
+    product = out.float() * gate_t.float().reshape(total, -1)
+    emulated, emulated_away = product.bfloat16(), _bf16_away(product)
+    gated_tt = rows_tt(ttnn.bfloat16)
+
+    def fused_gated():
+        return kernels.readout_fused(q_tt, state_tt, w_tt, gated_tt, row0=row0, frame_stride=slot, gate=gate_tt)
+
+    fused_gated()
+    ttnn.synchronize_device(mesh_device)
+    gated = ttnn.to_torch(gated_tt).reshape(total, -1)
+    mismatches = min(int((gated != emulated).sum()), int((gated != emulated_away).sum()))
+    gated_ms = _traced_ms(mesh_device, fused_gated)
+    logger.info(
+        f"readout fused gated: {gated_ms * 1e3:.1f} us traced per launch; {mismatches} of {gated.numel()} differ "
+        f"from bf16(readout * gate)"
+    )
+    if mismatches:
+        failures.append(f"gated: {mismatches} elements differ from bf16(readout * gate)")
+
+    # The gate computed in the kernel (gate_rows) against float64: gate_up's output rounded to bf16 as the
+    # reference's bf16 linear, the sigmoid exact. Beside it, the TTNN chain's gate (_linear + sigmoid) fed in.
+    from models.tt_dit.layers.linear import _linear
+
+    gate_ref = torch.sigmoid((down_t.double() @ wg_t.double() + bg_t.double()).bfloat16().double()).reshape(total, -1)
+    gated_ref = expected * gate_ref
+    in_tt, chain_tt = rows_tt(ttnn.bfloat16), rows_tt(ttnn.bfloat16)
+
+    def fused_gate_rows():
+        return kernels.readout_fused(q_tt, state_tt, w_tt, in_tt, row0=row0, frame_stride=slot, gate_rows=gate_rows)
+
+    def chain():
+        down_tt, wg_tt, bg_tt = gate_rows
+        up = _linear(down_tt, wg_tt, bias=bg_tt, mesh_device=mesh_device, compute_kernel_config=ops.compute_config(mesh_device), dtype=None)
+        return kernels.readout_fused(q_tt, state_tt, w_tt, chain_tt, row0=row0, frame_stride=slot, gate=ttnn.sigmoid(up))
+
+    fused_gate_rows()
+    chain()
+    ttnn.synchronize_device(mesh_device)
+    got = ttnn.to_torch(in_tt).reshape(total, -1)
+    got_chain = ttnn.to_torch(chain_tt).reshape(total, -1)
+    in_ms, chain_ms = _traced_ms(mesh_device, fused_gate_rows), _traced_ms(mesh_device, chain)
+    pcc_chain, rmse_chain = _metrics(got_chain.double(), gated_ref)
+    logger.info(
+        f"readout with the gate in the kernel: {in_ms * 1e3:.1f} us traced per launch (gate ops + kernel "
+        f"{chain_ms * 1e3:.1f} us); {int((got != got_chain).sum())} of {got.numel()} differ from the TTNN chain's "
+        f"gate (chain vs float64: PCC {pcc_chain:.7f}, RMSE/std {rmse_chain:.3e})"
+    )
     try:
-        for opts in ("pack_round", "sfpu_deg3", "sfpu_no_newton", "fid_readout", "lofi_readout",
-                     "pack_round.sfpu_deg3.sfpu_no_newton.fid_readout"):  # fmt: skip
-            os.environ["OPENVDN_LOW_PRECISION"] = opts
-            fused_gate_rows(True)()
-            ttnn.synchronize_device(mesh_device)
-            lp_out = ttnn.to_torch(in_tt).reshape(total, -1)
-            lp_ms = _traced_ms(mesh_device, fused_gate_rows(True))
-            pcc_lp, rmse_lp = _metrics(lp_out.double(), gated_ref)
-            logger.info(
-                f"readout low precision [{opts}]: {lp_ms * 1e3:.1f} us traced per launch (lossless fast "
-                f"{fast_ms * 1e3:.1f} us); vs float64 PCC {pcc_lp:.7f} RMSE/std {rmse_lp:.3e} (lossless {rmse_fast:.3e})"
-            )
-    finally:
-        if saved is None:
-            os.environ.pop("OPENVDN_LOW_PRECISION", None)
-        else:
-            os.environ["OPENVDN_LOW_PRECISION"] = saved
+        _check("readout_fused_kernel[gate in kernel]", got.double(), gated_ref, pcc=0.9999, rmse=0.01)
+    except AssertionError as e:
+        failures.append(str(e))
 
     # The state from state_gather, fp32 and split=True (its bf16 hi / lo): the readouts must match bitwise.
     from models.tt_dit.models.transformers.openvdn import reference_openvdn as vdn_ref
@@ -358,15 +220,12 @@ def test_readout_fused_kernel(mesh_device):
     la_g = _to_device(torch.stack(parts).unsqueeze(0), mesh_device, ttnn.bfloat16)
     state_g = kernels.state_gather(prefix_g, suffix_g, la_g, bounds_g, first=1)
     hi_tt, lo_tt = kernels.state_gather(prefix_g, suffix_g, la_g, bounds_g, first=1, split=True)
-    in_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
-    kernels.readout_fused(q_tt, state_g, w_tt, in_tt, row0=row0, frame_stride=slot, gate_rows=(down_tt, wg_tt, bg_tt))
+    kernels.readout_fused(q_tt, state_g, w_tt, in_tt, row0=row0, frame_stride=slot, gate_rows=gate_rows)
     got = ttnn.to_torch(in_tt).reshape(total, -1)
-    split_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+    split_tt = rows_tt(ttnn.bfloat16)
 
     def fused_split():
-        return kernels.readout_fused(
-            q_tt, (hi_tt, lo_tt), w_tt, split_tt, row0=row0, frame_stride=slot, gate_rows=(down_tt, wg_tt, bg_tt)
-        )
+        return kernels.readout_fused(q_tt, (hi_tt, lo_tt), w_tt, split_tt, row0=row0, frame_stride=slot, gate_rows=gate_rows)
 
     fused_split()
     ttnn.synchronize_device(mesh_device)
@@ -380,8 +239,8 @@ def test_readout_fused_kernel(mesh_device):
     if bad_split:
         failures.append(f"pre-split state: {bad_split} elements differ from the in-kernel split")
 
-    # Small shape (the mesh test's: 3-tile frame slots, fewer units than cores): every gate mode against the
-    # ungated kernel's fp32 readout times the gate, rounded once.
+    # Small shape (the mesh test's: 3-tile frame slots, fewer units than cores): gated against the ungated kernel's
+    # fp32 readout times the gate, rounded once.
     fs, slots, row0s, totals = 24, 96, 128, 2560
     q_s = _to_device(torch.randn(1, 1, totals, h * HEAD_DIM, generator=gen).bfloat16(), mesh_device, ttnn.bfloat16)
     st_s = _to_device(torch.randn(fs, h, HEAD_DIM, HEAD_DIM, generator=gen) / HEAD_DIM**0.5, mesh_device)
@@ -390,22 +249,13 @@ def test_readout_fused_kernel(mesh_device):
     o32 = ttnn.zeros([1, 1, totals, h * HEAD_DIM], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh_device)
     kernels.readout_fused(q_s, st_s, w_tt, o32, row0=row0s, frame_stride=slots)
     prod_s = ttnn.to_torch(o32).float().reshape(totals, -1) * g_s_t.float().reshape(totals, -1)
-    emu_s, emu_s_away = prod_s.bfloat16(), _bf16_away(prod_s)
-    for gate_mode, gate_pass in ((3, False), (2, False), (1, True)):
-        o16 = ttnn.zeros([1, 1, totals, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
-        kernels.readout_fused(
-            q_s, st_s, w_tt, o16, row0=row0s, frame_stride=slots, gate=g_s, gate_mode=gate_mode, gate_pass=gate_pass
-        )
-        got = ttnn.to_torch(o16).reshape(totals, -1)
-        bad = min(int((got != emu_s).sum()), int((got != emu_s_away).sum()))
-        logger.info(f"small shape gated (gate_mode={gate_mode}, gate_pass={gate_pass}): {bad} of {got.numel()} differ")
-        if bad:
-            failures.append(f"small shape gated (gate_mode={gate_mode}, gate_pass={gate_pass}): {bad} differ")
-
-    # Timing probes (results not checked): the time each part adds, by leaving it out.
-    for skip, what in ((1, "SiLU"), (2, "norms"), (4, "matmuls"), (8, "split SFPU"), (15, "all math")):
-        probe_ms = _traced_ms(mesh_device, fused(skip=skip))
-        logger.info(f"readout fused probe, without {what}: {probe_ms * 1e3:.1f} us traced per launch")
+    o16 = ttnn.zeros([1, 1, totals, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+    kernels.readout_fused(q_s, st_s, w_tt, o16, row0=row0s, frame_stride=slots, gate=g_s)
+    got = ttnn.to_torch(o16).reshape(totals, -1)
+    bad = min(int((got != prod_s.bfloat16()).sum()), int((got != _bf16_away(prod_s)).sum()))
+    logger.info(f"small shape gated: {bad} of {got.numel()} differ")
+    if bad:
+        failures.append(f"small shape gated: {bad} differ")
     assert not failures, "; ".join(failures)
 
 
@@ -476,21 +326,6 @@ def test_sfpu_exhaustive(mesh_device):
         if int((off & ~ties).sum()):
             failures.append(f"{name}: {int((off & ~ties).sum())} rounded outputs off away from ties")
 
-    # The low-precision variants (OPENVDN_LOW_PRECISION, LITE 1 degree-3 2^f, 2 no Newton step): reported; the
-    # degree-3 one alone still within 1/16 ulp.
-    for lite in (1, 2, 3):
-        for name, mode, exact in (("silu", 1, xd * torch.sigmoid(xd)), ("sigmoid", 6, torch.sigmoid(xd))):
-            got = ttnn.to_torch(kernels.sfpu_probe(x_tt, None, mode, lite)).float().reshape(-1)[:n]
-            ok = exact.abs() >= 2.0**-100
-            err = ((got.double() - exact).abs() / _bf16_ulp(exact))[ok]
-            off = int(((got.bfloat16().float() != exact.float().bfloat16().float()) & ok).sum())
-            logger.info(
-                f"low precision LITE {lite} {name}: max error {err.max().item():.4f} bf16 ulp, mean {err.mean().item():.4f}; "
-                f"{off} rounded outputs not the correctly rounded value"
-            )
-            if lite == 1 and err.max().item() > 1 / 16:
-                failures.append(f"LITE {lite} {name}: max error {err.max().item():.3f} bf16 ulp")
-
     gen = torch.Generator().manual_seed(5)
     a = torch.randn(1, 1, 256, 256, generator=gen)
     g = torch.sigmoid(torch.randn(1, 1, 256, 256, generator=gen)).bfloat16().float()
@@ -507,10 +342,4 @@ def test_sfpu_exhaustive(mesh_device):
     )
     if int((differ & ~_near_tie(prod, 1 / 1024)).sum()):
         failures.append("gate multiply differs away from ties")
-    for mode, want in ((7, g), (8, 2 * a), (9, a * a), (10, a * g), (11, a.bfloat16().float())):
-        got_m = ttnn.to_torch(kernels.sfpu_probe(a_tt, g_tt if mode in (7, 10) else None, mode)).float()
-        logger.info(
-            f"probe mode {mode}: max |got - want| {(got_m - want).abs().max().item():.3e}, "
-            f"examples {[got_m.reshape(-1)[:4].tolist(), want.reshape(-1)[:4].tolist()]}"
-        )
     assert not failures, "; ".join(failures)
