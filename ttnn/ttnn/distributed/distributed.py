@@ -721,8 +721,11 @@ def _handle_rank_failure(exc):
         code = 130 if isinstance(exc, KeyboardInterrupt) else 1
     text = str(exc)  # Native rank control formats the failure report for both C++ and Python.
     reason = f"Python exception {type(exc).__name__}{': ' + text if text else ''}"
+    if isinstance(exc, ttnn.PeerExitError):
+        ttnn._ttnn.multi_device.request_job_stop(reason)
+        return
     first_failure = ttnn._ttnn.multi_device.fail_rank(code, reason)
-    if first_failure and not isinstance(exc, (KeyboardInterrupt, ttnn.PeerExitError)):
+    if first_failure and not isinstance(exc, KeyboardInterrupt):
         ttnn._ttnn.multi_device.teardown()
 
 

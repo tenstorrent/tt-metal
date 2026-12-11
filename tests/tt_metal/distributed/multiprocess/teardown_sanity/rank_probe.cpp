@@ -22,6 +22,7 @@
 #include "distributed/mesh_device_impl.hpp"
 
 #include <cxxabi.h>
+#include <mpi.h>
 
 #include <array>
 #include <chrono>
@@ -326,6 +327,28 @@ void collectives(const DistributedContext& ctx, OperationTimeout timeout) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
         });
+    } else if (COLL == "mixed_recovery") {
+        auto world = DistributedContext::get_current_world();
+        try {
+            ctx.barrier();
+        } catch (const PeerExitError&) {
+            if (rank == 0) {
+                timed("coll_revoke_and_shrink", [&] { world->revoke_and_shrink(); });
+            } else {
+                // The other survivor has begun recovery. Its shrink needs this rank to join.
+                while (!world->is_revoked()) {
+                    // The local revocation flag changes as MPI progresses incoming controls.
+                    int pending = 0;
+                    MPI_Iprobe(0, 7, MPI_COMM_WORLD, &pending, MPI_STATUS_IGNORE);
+                    sleep_s(0.005);
+                }
+                mark("peer_recovery_revoked");
+                // Keep this MPI rank alive through ordinary cleanup. Otherwise ULFM can finish
+                // shrinking around its exit before the wrapper has even read the STOP request.
+                std::atexit([] { sleep_s(2); });
+                throw;
+            }
+        }
     } else if (COLL == "recover" || COLL == "recover_receive") {
         if (!is_victim()) {
             if (COLL == "recover_receive") {

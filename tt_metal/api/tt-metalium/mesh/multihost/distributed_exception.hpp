@@ -23,7 +23,7 @@ public:
     ~DistributedException() override = default;
 };
 
-/// Thrown by a context wait when another rank exited and the job goes on (tt-run-rank --on-peer-exit notify).
+/// Thrown by a context wait when its communicator contains a failed peer reported by the rank wrapper.
 class PeerExitError : public DistributedException {
 public:
     PeerExitError(Rank rank, int peer_rank, int peer_code, std::string msg) :

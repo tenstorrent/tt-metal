@@ -35,6 +35,9 @@ bool checkpoint(
 /// Record the first local failure and report it if wrapped. Returns false after a failure or STOP.
 bool fail(int code, const std::string& reason);
 
+/// Ask the wrapper to stop the job and preserve the first local failure for teardown.
+void request_job_stop(const std::string& reason);
+
 struct PeerExit {
     int rank;
     int exit_code;
@@ -44,7 +47,7 @@ struct PeerExit {
 };
 
 /// For standalone ranks. MPIContext installs its own callback; the first callback installed is retained.
-void install_stop_handler(void (*on_stop)());
+void install_stop_handler(void (*on_stop)(), bool receive_peer_exits = true);
 
 /// Snapshot of all peer exits reported to this process, in arrival order.
 std::vector<PeerExit> peer_exits();

@@ -3,22 +3,32 @@
 set -uo pipefail
 
 usage() {
-    echo "Usage: ${0##*/} [--group all|teardown-sanity-mpi|teardown-sanity-ttmetal] [--hosts host1[,host2,...]]"
-    echo "Defaults to both groups and two local ranks. Remote hosts use SSH, or TEARDOWN_REMOTE=srun."
+    echo "Usage: ${0##*/} [--group all|teardown-sanity-mpi|teardown-sanity-ttmetal|teardown-sanity-docker] [--hosts host1[,host2,...]]"
+    echo "Docker group: --image IMAGE --mpi-interface IFACE [--image-build-dir DIR]"
+    echo "Defaults to both non-Docker groups and two local ranks. Remote hosts use SSH, or TEARDOWN_REMOTE=srun."
 }
 
 group=all
 hosts=localhost
+docker_args=()
 while (($#)); do
     case "$1" in
-        --group|--hosts)
+        --group|--hosts|--image|--mpi-interface|--image-build-dir)
             [[ -n ${2:-} && $2 != --* ]] || { usage >&2; exit 2; }
-            if [[ $1 == --group ]]; then group=$2; else hosts=$2; fi
+            case $1 in
+                --group) group=$2 ;;
+                --hosts) hosts=$2 ;;
+                *) docker_args+=("$1" "$2") ;;
+            esac
             shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac
 done
+if [[ $group == teardown-sanity-docker ]]; then
+    exec bash "$(dirname "${BASH_SOURCE[0]}")/run_teardown_docker_tests.sh" --hosts "$hosts" "${docker_args[@]}"
+fi
+(( ${#docker_args[@]} == 0 )) || { usage >&2; exit 2; }
 case "$group" in all|teardown-sanity-mpi|teardown-sanity-ttmetal) ;; *) usage >&2; exit 2 ;; esac
 if [[ ! $hosts =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*(,[a-zA-Z0-9_][a-zA-Z0-9_.-]*)*$ ]]; then
     echo "Invalid --hosts list: $hosts" >&2
@@ -490,8 +500,8 @@ if run_group teardown-sanity-ttmetal; then
       if [[ -n "$stop" ]]; then
         local rank=${stop%% *} reason=${stop#* } origin
         origin=${rank_hostnames[$rank]}
-        if [[ -z "$origin" ]] || ! grep -aF "[rank $rank] " "$LOG" | grep -F "$reason" | grep -F "(on $origin, pid " | grep -F "stopping the job (exit $want)" >/dev/null; then
-          why="${why:+$why; }missing stop from rank $rank on $origin: $reason"
+        if [[ -z "$origin" ]] || ! grep -aF "[rank $rank] " "$LOG" | grep -F "$reason" | grep -F "(on $origin, pid " | grep -F "the job goes on (exit $want)" >/dev/null; then
+          why="${why:+$why; }missing peer-failure report from rank $rank on $origin: $reason"
         fi
       fi
       if [ -n "$extra" ] && ! grep -aqE "$extra" "$LOG"; then why="${why:+$why; }log lacks /$extra/"; fi
@@ -504,7 +514,7 @@ if run_group teardown-sanity-ttmetal; then
         echo "PASS  $name  (exit $RC; tore down: ${closed:-none}; nothing left)"
       else
         echo "::error::FAIL  $name  ($why)"; FAIL=1
-        grep -aE "stopping the job|teardown initiated|\[tt-run\]|Error" "$LOG" | tail -20 | sed 's/^/    /'
+        grep -aE "the job goes on|requested job-wide STOP|teardown initiated|\[tt-run\]|Error" "$LOG" | tail -20 | sed 's/^/    /'
         local h pid
         for h in "${rank_hosts[@]}"; do
           for pid in $(leftover_pids "$h"); do
@@ -512,7 +522,7 @@ if run_group teardown-sanity-ttmetal; then
           done
         done
       fi
-      grep -aE "stopping the job|job end:" "$LOG" | sed -E 's/^.*(\[rank [0-9]+\]|\[tt-run\] job end)/\1/' | sed 's/^/      /'
+      grep -aE "the job goes on|requested job-wide STOP|job end:" "$LOG" | sed -E 's/^.*(\[rank [0-9]+\]|\[tt-run\] job end)/\1/' | sed 's/^/      /'
       rm -f "$LOG"
     }
 

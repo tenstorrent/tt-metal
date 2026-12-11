@@ -617,12 +617,20 @@ def check_uncaught_peer_exit(cmd, *, survivors, reason, mesh_marker=None, operat
         cmd=cmd,
     )
     ended(r)
-    tore_down(r, ranks=survivors, reason=reason, code=1)
+    from ttnn.distributed.ttrun import ReportCode
+
+    requested = {m.rank for m in rank_checkpoints(r.log, ReportCode.JOB_STOP_REQUESTED)}
+    assert requested and requested <= set(survivors), r.log[-4000:]
     for rank in survivors:
-        if operation == "barrier":
-            rc_contains(r, rank, "PeerExitError")
+        if rank in requested or re.search(rf"\[rank {rank}\] teardown initiated: {re.escape(reason)}", r.log):
+            tore_down(r, ranks=(rank,), reason=reason, code=1)
+            if operation == "barrier":
+                rc_contains(r, rank, "PeerExitError")
+            else:
+                rank_saw(r, rank, "coll_sleep:")
         else:
-            rank_saw(r, rank, "coll_sleep:")
+            # Another survivor requested STOP before this rank could propagate its own peer exception.
+            tore_down(r, ranks=(rank,), code=143)
         if mesh_marker is not None:
             rank_saw(r, rank, mesh_marker)
     if mesh_marker is not None:
@@ -631,16 +639,13 @@ def check_uncaught_peer_exit(cmd, *, survivors, reason, mesh_marker=None, operat
     clean(r)
 
 
-def stopped_by(r, rank: int, reason: str, code: int) -> None:
-    """Rank ``rank`` stopped the job for ``reason``: its wrapper printed the stop line, every other rank was sent SIGTERM
-    and exited within the grace (nothing forced), and tt-run names the rank and returns its code."""
-    m = re.search(rf"\[rank {rank}\] (.*?) \(on \S+, pid \d+\); stopping the job \(exit {code}\)", r.log)
-    assert m, f"no stop line from rank {rank} with exit {code}\n{r.log[-3000:]}"
-    assert reason in m.group(1), f"rank {rank} stopped the job for {m.group(1)!r}, expected {reason!r}"
-    assert r.exit == code, f"tt-run returned {r.exit}, expected the stopping rank's {code}: {r}"
-    assert "the other ranks were sent SIGTERM and exited" in r.log, r.log[-3000:]
+def failed_at(r, rank: int, reason: str, code: int) -> None:
+    """The job preserves the first rank's reported reason and exit code through recovery or shutdown."""
+    m = re.search(rf"\[rank {rank}\] (.*?) \(on \S+, pid \d+\); the job goes on \(exit {code}\)", r.log)
+    assert m and reason in m.group(1), f"missing original failure from rank {rank}: {reason}\n{r.log[-3000:]}"
+    assert r.exit == code, str(r)
     assert f"origin=rank {rank} on" in r.log and "outcome=failed" in r.log, r.log[-3000:]
-    assert "job forced down" not in r.log, f"the stop was forced, not graceful\n{r.log[-3000:]}"
+    assert "job forced down" not in r.log, r.log[-3000:]
 
 
 def stopped_at_ttrun(r, sig: int) -> None:

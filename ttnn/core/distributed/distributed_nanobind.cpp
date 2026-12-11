@@ -1214,8 +1214,7 @@ void py_module(nb::module_& mod) {
             return out;
         },
         R"doc(
-            Every other rank of the job that exited while the job went on (tt-run-rank --on-peer-exit notify), as
-            dicts with rank, exit_code, signal and reason. Empty under the default stop mode.
+            Peer exits reported by the local rank wrapper, as dicts with rank, exit_code, signal and reason.
         )doc");
     mod.def(
         "fail_rank",
@@ -1227,8 +1226,9 @@ void py_module(nb::module_& mod) {
         },
         nb::arg("exit_code"),
         nb::arg("reason"),
-        "Mark this rank failed: its tt-run-rank wrapper gets ``reason`` and stops the job; this rank's exit code "
+        "Mark this rank failed: its tt-run-rank wrapper notifies peers; this rank's exit code "
         "becomes ``exit_code``. False when the job has no peers or the rank already failed.");
+    mod.def("request_job_stop", &rank_control::request_job_stop, nb::arg("reason"));
     mod.def("has_local_rank_failure", &job_stop::has_local_failure);
     mod.def("teardown", [] { rank_process::teardown(); }, "Exit with the recorded failure code or 128 + SIGTERM.");
     mod.def(
@@ -1241,7 +1241,7 @@ void py_module(nb::module_& mod) {
             DistributedContext::get_current_world()->revoke_and_shrink();
         },
         R"doc(
-            Recover the world after a peer died or exited while the job goes on (tt-run-rank --on-peer-exit notify):
+            Recover the world after a peer failure reported by the rank wrapper:
             every survivor calls it (a collective), the dead ranks are dropped and the world is the survivors, with
             new ranks and size. The collectives work again on it; the mesh devices keep the old world.
         )doc");

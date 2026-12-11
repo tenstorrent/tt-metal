@@ -218,6 +218,12 @@ int main(int argc, char** argv) {
         (int)getpgrp(),
         (int)getsid(0),
         host);
+    if (!std::strcmp(scenario, "clean")) {
+        char ns[64] = {};
+        if (::readlink("/proc/self/ns/pid", ns, sizeof(ns) - 1) > 0) {
+            mark("pid_namespace=%s", ns);
+        }
+    }
     // PROBE_PIDDIR: write rank_<r>.pid so a runner can send a signal to ONE rank from outside (rank_signal cases)
     const char* piddir = getenv("PROBE_PIDDIR");
     if (piddir && *piddir) {

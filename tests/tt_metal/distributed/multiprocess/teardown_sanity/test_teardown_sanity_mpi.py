@@ -36,6 +36,7 @@ from sanity_common import (
     MGD,
     ROOT,
     TTRUN,
+    TT_RUN_RANK,
     clean,
     ended,
     fault_delivered,
@@ -707,6 +708,22 @@ def test_peer_exit(launcher, has_handler, exit_kind):
         assert marked(r, "caught signal 15") == {0, 2} and not marked(r, "work_done"), r.log[-3000:]
 
 
+def test_program_missing_on_a_host_stops_the_job():
+    """A failed exec on rank 1 stops a live workload on rank 0 and returns the startup error."""
+    if not os.access(TT_RUN_RANK, os.X_OK):
+        pytest.skip("tt-run-rank is not built")
+    cmd = [mpirun_path(), "--allow-run-as-root", "--oversubscribe", "--mca", "mpi_ft_enable", "1"]
+    cmd += ["-np", "1", str(TT_RUN_RANK), "--", "/bin/sleep", "300"]
+    cmd += [":", "-np", "1", str(TT_RUN_RANK), "--", "/no/such/program"]
+    r = run_case("program_missing", {}, DEADLINE_END, cmd=cmd)
+    ended(r)
+    assert r.exit == 127, str(r)
+    assert stop_lines(r) == [
+        (1, "cannot run /no/such/program: No such file or directory", "stopping the job", 127)
+    ], r.log
+    clean(r)
+
+
 def test_notify_preserves_surviving_ranks_worker(tmp_path):
     """Rank 0 can use its worker after rank 1 fails and the wrapper reaps rank 1's worker."""
     ready = tmp_path / "ready"
@@ -845,20 +862,6 @@ def test_host_with_another_open_mpi_warns_and_runs():
     assert r.exit == 0, str(r)
     assert "WARNING: this host runs Open MPI v" in r.log and "launch host runs Open MPI v9.9.9" in r.log, r.log[-3000:]
     assert "the job goes on" in r.log, r.log[-3000:]
-    clean(r)
-
-
-def test_program_missing_on_a_host_stops_the_job():
-    """The checkout, the build or the Python environment is missing where a rank lands: the wrapper's exec fails. It
-    reports "cannot run <program>: <why>" as the rank's stop line with code 127 and the launcher returns 127; the
-    other ranks are stopped, nothing is left."""
-    env = {**JOB, "PROBE_SCENARIO": "clean"}
-    cmd = wrapped_mpirun_cmd(env, rank_program=["/no/such/program"])
-    r = run_case("program_missing", env, DEADLINE_END, cmd=cmd)
-    ended(r)
-    assert r.exit == 127, str(r)
-    assert "cannot run /no/such/program: No such file or directory" in r.log, r.log[-3000:]
-    assert "stopping the job (exit 127)" in r.log, r.log[-3000:]
     clean(r)
 
 

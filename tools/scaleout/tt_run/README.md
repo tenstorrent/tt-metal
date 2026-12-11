@@ -44,7 +44,10 @@ The detail string is for display. A return of `true` means the local pipe accept
 Call `rc::fail(7, "weights file unreadable")` when the rank has decided to fail, then follow the application's
 error-exit path. The first failure records the exit code and reason and reports them when a wrapper is present.
 The return value tells you whether this call recorded the failure. A subsequent failure or a previously observed
-STOP returns `false`. Calling `fail()` alone does not exit the process.
+STOP returns `false`. The wrapper notifies peers, and the workload follows its normal error-exit path.
+When a peer exit escapes the application's outermost exception handler, `rc::request_job_stop(reason)`
+records the local teardown reason and asks its wrapper to stop all ranks. This keeps the original peer
+as the source of the failure. Explicit context abort also requests STOP after reporting its own failure.
 
 ## Read peer exits
 
@@ -86,8 +89,3 @@ first installed callback once. Reinstalling the handlers preserves that callback
 | Encoding and decoding JSON frames | [Report codec](rank_report_json.cpp) |
 | Deciding whether a departed rank interrupts a particular MPI wait | [MPI context](../../../tt_metal/distributed/multihost/mpi_distributed_context.cpp) |
 | Cleaning up a workload and exiting on STOP | [Workload exit path](../../../tt_metal/distributed/multihost/distributed_context.cpp) and [wrapper supervision of orphaned workers](../README_tt_run_rank.md) |
-
-A workload that abandons recovery sends `JOB_STOP_REQUESTED` (503) on `TT_RUN_RANK_FD`.
-Its wrapper requests job-wide SIGTERM and allows the reporting workload to finish its cleanup.
-An ordinary workload failure identifies the failed rank and prompts a peer notification instead.
-The wrapper owns delivery and escalation. Each workload decides when recovery has been abandoned.

@@ -174,7 +174,7 @@ def rank_main() -> None:
                 timed("coll_barrier", barrier)
         elif COLL == "split_peer_raises":
             # the victim raises while every other rank is inside a communicator split (MPI_Comm_split, a blocking
-            # collective with no non-blocking form): the split must still be left on the stop
+            # collective with no non-blocking form). Its peer-exit notification interrupts the split.
             if is_victim():
                 time.sleep(1)
                 mark("victim acting: raise while the peers are in split")
@@ -254,8 +254,8 @@ from sanity_common import (  # noqa: E402
     clean,
     closed,
     ended,
+    failed_at,
     fault_delivered,
-    ttrun_cmd,
     mpirun_path,
     nonzero,
     rank_saw,
@@ -263,8 +263,8 @@ from sanity_common import (  # noqa: E402
     reached,
     run_case as observe_case,
     stopped_at_ttrun,
-    stopped_by,
     tore_down,
+    ttrun_cmd,
 )
 
 context_cmd = partial(ttrun_cmd, rank_program=[PYTHON, __file__])
@@ -310,25 +310,22 @@ def test_api_exits_cleanly(case):
 
 
 def test_exit_nofinalize():
-    """Rank 1 calls os._exit(1) with the mesh open (no atexit, no hook): its wrapper stops the job, rank 0 closes."""
+    """Rank 1 exits without running its hooks. Rank 0 receives PeerExitError and requests STOP during teardown."""
     r = run_case("exit_nofinalize_after_open", {"PROBE_SCENARIO": "exit_nofinalize"}, DEADLINE_END)
     ended(r)
-    stopped_by(r, 1, "exited with code 1", 1)
-    tore_down(r, ranks=(0,))
+    failed_at(r, 1, "exited with code 1", 1)
+    tore_down(r, ranks=(0,), reason="Python exception PeerExitError", code=1)
     clean(r)
 
 
 def test_barrier_timeout():
-    """P16, the per-collective timeout: rank 1 never joins the barrier, so rank 0 would wait forever. With
-    a four-second timeout argument, the barrier gives up at the deadline and tears the whole job down (both
-    ranks end, nothing left), rather than one rank raising while the peer keeps waiting. Ends well before the hang
-    deadline, which proves the operation timeout fired, not the harness kill."""
+    """The barrier's four-second deadline reports rank 0 as the original failure while rank 1 is asleep."""
     r = run_case(
         "barrier_skip", {"PROBE_COLL": "barrier_skip"}, DEADLINE_END, cmd=[*context_cmd(), "--operation-timeout", "4"]
     )
     ended(r)
     rc_contains(r, 0, "barrier did not complete within 4 s")
-    stopped_by(r, 0, "barrier did not complete within 4 s", 1)
+    failed_at(r, 0, "barrier did not complete within 4 s", 1)
     clean(r)
 
 
@@ -339,7 +336,7 @@ def test_send_timeout():
     )
     ended(r)
     rc_contains(r, 1, "send did not complete within 4 s")
-    stopped_by(r, 1, "send did not complete within 4 s", 1)
+    failed_at(r, 1, "send did not complete within 4 s", 1)
     clean(r)
 
 
@@ -377,9 +374,7 @@ def test_sigterm_at_ttrun():
 
 
 def test_allgather_timeout():
-    """The user's example on all_gather: rank 1 never joins, so the others would wait in distributed_context_allgather_int
-    forever. With the operation timeout set, the call gives up at the deadline and aborts the job (every rank ends),
-    not a local raise that leaves the peers waiting."""
+    """Rank 0's all-gather reaches its own deadline while rank 1 is still alive and has not joined."""
     r = run_case(
         "allgather_missing_peer",
         {"PROBE_COLL": "allgather_skip"},
@@ -388,7 +383,7 @@ def test_allgather_timeout():
     )
     ended(r)
     rc_contains(r, 0, "all_gather did not complete within 4 s")
-    stopped_by(r, 0, "all_gather did not complete within 4 s", 1)
+    failed_at(r, 0, "all_gather did not complete within 4 s", 1)
     clean(r)
 
 
@@ -403,7 +398,7 @@ def test_recv_timeout():
     )
     ended(r)
     rc_contains(r, 0, "recv did not complete within 4 s")
-    stopped_by(r, 0, "recv did not complete within 4 s", 1)
+    failed_at(r, 0, "recv did not complete within 4 s", 1)
     clean(r)
 
 
@@ -518,14 +513,15 @@ def test_mesh_close_before_rank_exit(stop):
     if stop:
         fault_delivered(r)
         rank_saw(r, 0, "coll_barrier_enter")
-        stopped_by(r, 0, "exited with code 143", 143)
+        failed_at(r, 0, "exited with code 143", 143)
     else:
         assert r.exit == 0, str(r)
     clean(r)
     for rank in (0, 1):
         rank_saw(r, rank, "native_mesh_close_returned")
     if stop:
-        tore_down(r)
+        tore_down(r, ranks=(0,), code=143)
+        tore_down(r, ranks=(1,), reason="Python exception PeerExitError", code=1)
 
 
 def test_bare_launch_dead_rank_leaves_no_shm():
@@ -640,12 +636,10 @@ def test_ttrun_killed_ranks_tear_down():
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# a peer's exit while the job goes on (tt-run-rank --on-peer-exit notify): the receiver and the recovery
+# Peer-exit delivery and recovery
 # ---------------------------------------------------------------------------------------------------------------
 def test_peer_exit_notify_is_an_exception():
-    """--on-peer-exit notify: rank 1 exits 1 while rank 0 waits in a receive from it; the job goes on. Rank 0's
-    SIGUSR1 handler raises ttnn.PeerExitError in the main thread; the probe records it (PROBE_ON_ERROR=continue),
-    closes and exits 0."""
+    """Rank 0 catches PeerExitError during receive and finishes. The job retains rank 1's failure."""
     r = run_case(
         "py_peer_exit_notify",
         {
@@ -654,32 +648,30 @@ def test_peer_exit_notify_is_an_exception():
             "PROBE_ON_ERROR": "continue",
         },
         DEADLINE_END,
-        cmd=context_cmd(ttrun_extra=("--on-peer-exit", "notify")),
     )
     ended(r)
     assert "the job goes on" in r.log, r.log[-3000:]
     rc_contains(r, 0, "PeerExitError")
     reached(r, 0, "main_exit")
-    assert "stopping the job" not in r.log, r.log[-3000:]
+    assert r.exit == 1 and "origin=rank 1 on " in r.log, r.log[-3000:]
+    assert "requested job-wide STOP" not in r.log, r.log[-3000:]
     clean(r)
 
 
 def test_peer_exit_notify_survivors_recover():
-    """--on-peer-exit notify, the recovery: rank 1 exits 1, both surviving barriers raise PeerExitError. Each survivor calls
-    ttnn.distributed_context_revoke_and_shrink() (ULFM: the world becomes the survivors) and its next barrier works
-    on the shrunken world. Nothing is stopped or forced."""
+    """Both survivors catch PeerExitError and complete a new barrier after explicit revoke and shrink."""
     r = run_case(
         "py_peer_exit_recover",
         {"PROBE_SCENARIO": "recover"},
         DEADLINE_END,
-        cmd=context_cmd(binding=THREE_RANK_BINDING, mapping=None, ttrun_extra=("--on-peer-exit", "notify")),
+        cmd=context_cmd(binding=THREE_RANK_BINDING, mapping=None),
     )
     ended(r)
     assert "the job goes on" in r.log, r.log[-3000:]
     for rank in (0, 2):
         assert f"rank {rank} completed the barrier after shrink" in r.log, r.log[-3000:]
     assert r.exit == 1 and "origin=rank 1 on " in r.log, r.log[-3000:]
-    assert "stopping the job" not in r.log and "forced" not in r.log, r.log[-3000:]
+    assert "requested job-wide STOP" not in r.log and "forced" not in r.log, r.log[-3000:]
     clean(r)
 
 
@@ -689,10 +681,11 @@ def test_peer_exit_can_recover_outside_mesh_scope():
         "py_peer_recover_outside_mesh",
         {"PROBE_SCENARIO": "recover"},
         DEADLINE_END,
-        cmd=ttrun_cmd(rank_program=[PYTHON, __file__, "--mesh"], ttrun_extra=("--on-peer-exit", "notify")),
+        cmd=ttrun_cmd(rank_program=[PYTHON, __file__, "--mesh"]),
     )
     ended(r)
     assert "rank 0 completed the barrier after shrink" in r.log, r.log[-3000:]
+    assert "requested job-wide STOP" not in r.log, r.log[-3000:]
     assert r.exit == 1 and "origin=rank 1 on " in r.log, r.log[-3000:]
     clean(r)
 
@@ -724,41 +717,35 @@ def run_mesh_case(name, env, deadline):
 
 
 def test_invalid_rank_uncaught_stops_the_job():
-    """The same receive from a rank that does not exist, but nothing catches it: the RuntimeError unwinds into the
-    mesh close, the close stops the job, rank 1 leaves the barrier it was in on the SIGTERM and closes, and tt-run
-    returns 1 naming rank 0 and the MPI error."""
+    """Rank 0 reports MPI_ERR_RANK. Its peer leaves the barrier with PeerExitError and requests STOP."""
     r = run_mesh_case("recv_bad_rank_uncaught", {"PROBE_COLL": "recv_bad_rank_peer_barrier"}, DEADLINE_END)
     ended(r)
-    stopped_by(r, 0, "Python exception RuntimeError: MPI_Irecv", 1)
+    failed_at(r, 0, "Python exception RuntimeError: MPI_Irecv", 1)
     assert "MPI_ERR_RANK" in r.log, r.log[-3000:]
-    tore_down(r, ranks=(1,))
+    tore_down(r, ranks=(1,), reason="Python exception PeerExitError", code=1)
     tore_down(r, ranks=(0,), reason="Python exception RuntimeError")
     clean(r)
 
 
 def test_raise_while_peer_in_split():
-    """Rank 1 raises while rank 0 is inside a communicator split (the one context call with no non-blocking form,
-    used by every mesh open and by the control plane): rank 0 must still leave it on the SIGTERM, close its mesh and
-    exit, so the job ends with 1 naming rank 1 instead of rank 0 sitting in MPI_Comm_split until the force."""
+    """Rank 1 raises while rank 0 is blocked in MPI_Comm_split. The peer exit interrupts the split."""
     r = run_mesh_case("raise_while_peer_in_split", {"PROBE_COLL": "split_peer_raises"}, DEADLINE_END)
     ended(r)
-    stopped_by(r, 1, "Python exception RuntimeError: injected failure while the peers are in split", 1)
+    failed_at(r, 1, "Python exception RuntimeError: injected failure while the peers are in split", 1)
     reached(r, 0, "coll_split_enter")
-    tore_down(r, ranks=(0,))
+    tore_down(r, ranks=(0,), reason="Python exception PeerExitError", code=1)
     tore_down(r, ranks=(1,), reason="Python exception")
     clean(r)
 
 
 def test_raise_after_open():
-    """Rank 1 raises after open: on the way out its finally closes the mesh, and that close stops the job first (the
-    exception is in flight), so rank 0 leaves its barrier on the SIGTERM and closes too, instead of rank 1's close
-    waiting on rank 0. tt-run returns 1 naming rank 1 and the exception."""
+    """Rank 1 reports its exception during mesh close. Rank 0 tears down after its uncaught peer exit."""
     r = run_mesh_case("raise_after_open", {"PROBE_SCENARIO": "raise"}, DEADLINE_END)
     ended(r)
     reason = "Python exception RuntimeError: injected failure at after_open"
-    stopped_by(r, 1, reason, 1)
+    failed_at(r, 1, reason, 1)
     assert f"[rank 1] {reason} (on " in r.log, r.log[-3000:]
-    tore_down(r, ranks=(0,))
+    tore_down(r, ranks=(0,), reason="Python exception PeerExitError", code=1)
     tore_down(r, ranks=(1,), reason="Python exception")
     clean(r)
 
@@ -766,7 +753,7 @@ def test_raise_after_open():
 @pytest.mark.parametrize("operation", ["barrier", "sleep"], ids=["in_mpi", "outside_mpi"])
 def test_uncaught_peer_exit_closes_mesh(operation):
     check_uncaught_peer_exit(
-        ttrun_cmd(rank_program=[PYTHON, __file__, "--mesh"], ttrun_extra=("--on-peer-exit", "notify")),
+        ttrun_cmd(rank_program=[PYTHON, __file__, "--mesh"]),
         survivors=(0,),
         reason="Python exception PeerExitError",
         mesh_marker="native_mesh_close_returned",
@@ -776,38 +763,35 @@ def test_uncaught_peer_exit_closes_mesh(operation):
 
 def test_uncaught_peer_exit_on_both_survivors():
     check_uncaught_peer_exit(
-        context_cmd(binding=THREE_RANK_BINDING, mapping=None, ttrun_extra=("--on-peer-exit", "notify")),
+        context_cmd(binding=THREE_RANK_BINDING, mapping=None),
         survivors=(0, 2),
         reason="Python exception PeerExitError",
     )
 
 
 def test_sigint_one_rank():
-    """SIGINT reaches rank 1 only (a user interrupts one pid): KeyboardInterrupt. P23: it stops the job with 130 (from
-    the mesh close it unwinds through), so the peer leaves its collective and closes."""
+    """SIGINT to rank 1 raises KeyboardInterrupt. Rank 0 receives PeerExitError and both meshes close."""
     r = run_mesh_case(
         "sigint_one_rank",
         {"PROBE_SCENARIO": "sigint", "TT_LOGGER_LEVEL": "info", "TT_LOGGER_TYPES": "UMD"},
         DEADLINE_END,
     )
     ended(r)
-    stopped_by(r, 1, "Python exception KeyboardInterrupt", 130)
+    failed_at(r, 1, "Python exception KeyboardInterrupt", 130)
     for rank in (0, 1):
         rank_saw(r, rank, "native_mesh_close_returned")
     # Each rank owns one cluster. Its destructor finishes after mesh close, during runtime shutdown.
     assert r.log.count("Cluster destructor completed.") == 2, r.log[-4000:]
-    tore_down(r, ranks=(0,), code=143)
+    tore_down(r, ranks=(0,), reason="Python exception PeerExitError", code=1)
     tore_down(r, ranks=(1,), reason="Python exception", code=130)
     clean(r)
 
 
 def test_exit1_stops_the_job():
-    """Rank 1 calls sys.exit(1) after open, the way click or a script's error return does. P26: sys.exit stops the job
-    at the call (SIGTERM to every rank), then the SystemExit unwinds through the finally that closes the mesh. Every
-    rank closes and leaves together; tt-run returns 1 naming rank 1."""
+    """Rank 1 exits via SystemExit. Its peer leaves the barrier with an uncaught PeerExitError."""
     r = run_mesh_case("exit1_after_open", {"PROBE_SCENARIO": "exit1"}, DEADLINE_END)
     ended(r)
-    stopped_by(r, 1, "Python exception SystemExit: 1", 1)
-    tore_down(r, ranks=(0,))
+    failed_at(r, 1, "Python exception SystemExit: 1", 1)
+    tore_down(r, ranks=(0,), reason="Python exception PeerExitError", code=1)
     tore_down(r, ranks=(1,), reason="Python exception")
     clean(r)

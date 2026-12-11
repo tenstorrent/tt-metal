@@ -43,6 +43,7 @@ std::string one_line(const std::string& reason) {
 struct FailureState {
     std::mutex mutex;
     std::optional<job_stop::RankFailure> first;
+    bool stop_requested = false;
 };
 FailureState& failure_state() {
     static auto* state = new FailureState;
@@ -79,6 +80,33 @@ bool send_checkpoint(
     return write_rank_line(fd, encode_rank_report(report) + '\n');
 }
 
+bool record_failure(int code, const std::string& reason, RankReportCode report_code) {
+    auto& state = failure_state();
+    std::lock_guard lock(state.mutex);
+    const bool request_stop = report_code == RankReportCode::JOB_STOP_REQUESTED;
+    if (job_stop::stop_signal_seen() || (request_stop ? state.stop_requested : state.first.has_value())) {
+        return false;
+    }
+    if (!state.first) {
+        state.first = job_stop::RankFailure{code != 0 ? code : 1, one_line(reason)};
+        failed.store(true);
+    }
+    state.stop_requested = request_stop;
+    if (const int fd = inherited_fd("TT_RUN_RANK_FD"); fd >= 0) {
+        if (!request_stop) {
+            // Older wrappers understand this bounded single-line failure report.
+            write_rank_line(fd, "failed " + std::to_string(state.first->code) + " " + state.first->reason + "\n");
+            return true;
+        }
+        RankReport report;
+        report.code = report_code;
+        report.exit_code = state.first->code;
+        report.message = state.first->reason;
+        write_rank_line(fd, encode_rank_report(report) + '\n');
+    }
+    return true;
+}
+
 }  // namespace
 
 bool rank_control::checkpoint(RuntimeCheckpoint milestone, CheckpointState state, std::string_view detail) {
@@ -96,18 +124,11 @@ bool rank_control::checkpoint(ApplicationCheckpointId id, CheckpointState state,
 bool job_stop::in_rank_wrapper() { return inherited_fd("TT_RUN_RANK_FD") >= 0; }
 
 bool rank_control::fail(int code, const std::string& reason) {
-    auto& state = failure_state();
-    std::lock_guard lock(state.mutex);
-    if (state.first || job_stop::stop_signal_seen()) {
-        return false;
-    }
-    state.first = job_stop::RankFailure{code != 0 ? code : 1, one_line(reason)};
-    failed.store(true);
-    if (const int fd = inherited_fd("TT_RUN_RANK_FD"); fd >= 0) {
-        // Older wrappers also understand this bounded, single-line failure frame.
-        write_rank_line(fd, "failed " + std::to_string(state.first->code) + " " + state.first->reason + "\n");
-    }
-    return true;
+    return record_failure(code, reason, RankReportCode::PROGRAM_FAILED);
+}
+
+void rank_control::request_job_stop(const std::string& reason) {
+    record_failure(1, reason, RankReportCode::JOB_STOP_REQUESTED);
 }
 
 bool job_stop::has_local_failure() noexcept { return failed.load(); }
@@ -129,7 +150,7 @@ public:
         return *receiver;
     }
 
-    void install_stop_handler(void (*on_stop)());
+    void install_stop_handler(void (*on_stop)(), bool receive_peer_exits);
     static bool stop_signal_seen() noexcept { return stopping_.load(); }
     std::optional<rank_control::PeerExit> next(size_t& next_index);
     std::vector<rank_control::PeerExit> peer_exits();
@@ -231,7 +252,7 @@ void RankSignalReceiver::read_events() {
     count_.store(events_.size());
 }
 
-void RankSignalReceiver::install_stop_handler(void (*on_stop)()) {
+void RankSignalReceiver::install_stop_handler(void (*on_stop)(), bool receive_peer_exits) {
     std::lock_guard lock(mutex_);
     if (wake_fd_.load() < 0) {
         const int fd = ::eventfd(0, EFD_CLOEXEC);
@@ -257,6 +278,9 @@ void RankSignalReceiver::install_stop_handler(void (*on_stop)()) {
         wake_fd_.store(fd);
     }
     install_signal(SIGTERM, previous_term_);
+    if (!receive_peer_exits) {
+        return;
+    }
     if (const int fd = inherited_fd("TT_RUN_RANK_EVENTS_FD"); fd >= 0) {
         const int flags = ::fcntl(fd, F_GETFL);
         if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
@@ -289,8 +313,8 @@ std::vector<rank_control::PeerExit> RankSignalReceiver::peer_exits() {
 
 }  // namespace
 
-void rank_control::install_stop_handler(void (*on_stop)()) {
-    RankSignalReceiver::instance().install_stop_handler(on_stop);
+void rank_control::install_stop_handler(void (*on_stop)(), bool receive_peer_exits) {
+    RankSignalReceiver::instance().install_stop_handler(on_stop, receive_peer_exits);
 }
 
 bool job_stop::stop_signal_seen() noexcept { return RankSignalReceiver::stop_signal_seen(); }

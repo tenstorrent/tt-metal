@@ -42,8 +42,8 @@ With a wrapper, [tt-run-rank](../../../tools/scaleout/README_tt_run_rank.md) rea
 | Trigger | Workload action | Coordination |
 |---|---|---|
 | SIGTERM from the launcher or directly to a rank | Python's default rank hook raises `SystemExit(143)` on its main thread. A native main-thread barrier or cancellable point-to-point wait can unwind into its caller. A rank without a cooperative owner uses the native exit fallback. | Wrappers distribute the stop and hold their exits while peers finish, subject to the stop grace. An interrupted rank can exit independently of a missing peer. |
-| Peer failure in STOP mode | Each live rank receives SIGTERM. | The failing wrapper reports the original rank, code and reason. |
-| Peer failure in NOTIFY mode | The wrapper writes the exit record and sends SIGUSR1. Pending MPI waits on a communicator containing that peer raise `PeerExitError`. | Surviving ranks can call `revoke_and_shrink()` together. A recovered communicator excludes the departed rank. If the wrapper cannot deliver the event or the workload has no SIGUSR1 handler, that workload receives SIGTERM. |
+| Wrapped rank fails | Its wrapper reports the original rank and status. Each survivor receives the event record and SIGUSR1. An affected barrier or safely cancelled receive raises `PeerExitError`. | The survivors can collectively revoke and shrink. A missing handler, undeliverable event or unhandled peer exit requests job-wide STOP. |
+| Explicit context abort | The initiating rank records its exit code and asks its wrapper for job-wide STOP. | With bare MPI it uses `MPI_Abort` for a multi-rank communicator. |
 
 The workload owns graceful close. In C++, catch the interrupted wait at the boundary that owns the
 mesh, close it or let its scope end, and return 143 on STOP. TTNN's mesh context manager runs the same
@@ -58,12 +58,12 @@ up to two seconds, bounded by the operation deadline, and otherwise reports the 
 have failed. Each asynchronous request remembers the first MPI failure across calls to `test()`; each poll
 returns immediately while waiting for the wrapper report. If a peer exit interrupts a pending send or
 receive, the rank confirms MPI has released the buffer before raising `PeerExitError`. If it cannot
-establish completion, it reports a terminal failure and exits.
+establish completion, it requests STOP and exits with its storage intact. The same fallback protects a data-bearing collective whose pending request cannot be cancelled.
 
 - A blocking context operation accepts an optional timeout. For example, C++ callers can use
   `ctx.barrier(std::chrono::seconds{5})` and Python callers can use `ttnn.distributed_context_barrier(timeout_seconds=5)`.
   Omitting the argument waits indefinitely. While a call is pending, SIGTERM and peer exit take precedence over the
-  deadline. On expiry, the call reports a rank failure and throws. The Metal runtime's
+  deadline. On expiry, the rank reports its own failure and requests STOP, so peers can release pending operations. The call raises when MPI can safely release its buffers. The Metal runtime's
   `TT_METAL_OPERATION_TIMEOUT_SECONDS` does not set a context deadline.
 - TT-Metal sends `MPI_INITIALIZATION` checkpoints before and after `MPI_Init_thread`. The launcher guard uses
   one `--launch-timeout` budget from launch through program startup and pending MPI initialization.
@@ -74,8 +74,7 @@ establish completion, it reports a terminal failure and exits.
 
 ## Handling a peer exit in a workload
 
-With the default `tt-run --on-peer-exit stop`, a lost rank stops the job. Choose
-`--on-peer-exit notify` when your application can continue with fewer ranks. With an ULFM-enabled
+A wrapped rank failure automatically notifies the surviving workloads. With an ULFM-enabled
 MPI build, each survivor can catch `PeerExitError` and collectively call `revoke_and_shrink()`
 on the affected context. A barrier on that context can be interrupted even with no deadline.
 After recovery, query its rank and size again. Existing meshes retain their original topology.
@@ -113,7 +112,10 @@ except ttnn.PeerExitError:
 To end the workload, let the exception escape. TTNN unwinds its `create_mesh_device` context
 manager and closes the mesh locally. A C++ exception escaping `main` can leave the mesh owner on
 the stack, so the MetalContext exit hook closes remaining live rank meshes. Both paths use the
-ordinary mesh close and skip `MPI_Finalize` on the failing survivor. The launcher preserves the
+ordinary mesh close and skip `MPI_Finalize` on the failing survivor. The top-level exception hook requests
+job-wide STOP, including for a peer already in shrink. A native workload outside a polling wait may
+never raise the pending notification. Use launcher cancellation or a job deadline to bound that case.
+The launcher preserves the
 original failed rank's status. Recovery requires the wrapper to report the lost workload. Losing
 a host or its launcher daemon can end the job before that notification arrives.
 
