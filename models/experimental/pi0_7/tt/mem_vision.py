@@ -53,9 +53,11 @@ class MemLayout:
     chip runs its recv, so the order across chips must not form a cycle):
         ("send", sender socket)              every local chunk's K, then V
         ("recv", receiver socket, [slot..])  one (K, V) per listed slot (the sender's chunks)
-    stop_at_drop: these chips' frames are done after the drop layer (the newest frame lives on another chip)."""
+    stop_at_drop: these chips' frames are done after the drop layer (the newest frame lives on another chip); they
+    then only send that layer's K/V (their outputs of it would never be read).
+    plan_last: the drop layer's plan, if different (only the chip with the newest frame still needs K/V there)."""
 
-    def __init__(self, L, firsts, recv=(), kv_pos=None, plan=(), stop_at_drop=False):
+    def __init__(self, L, firsts, recv=(), kv_pos=None, plan=(), stop_at_drop=False, plan_last=None):
         self.L, self.firsts, self.recv, self.plan, self.stop_at_drop = (
             L,
             list(firsts),
@@ -63,6 +65,7 @@ class MemLayout:
             list(plan),
             stop_at_drop,
         )
+        self.plan_last = None if plan_last is None else list(plan_last)
         self.kv_pos = kv_pos if kv_pos is not None else [list(range(f, f + L)) for f in self.firsts]
         assert all(len(k) == sum(self.recv) + L for k in self.kv_pos)
 
@@ -274,7 +277,9 @@ class TtMemVision:
         # the K/V exchange (MemLayout.plan) before the local SDPA: a send blocks until the receiving chip runs its recv;
         # with the recvs after the SDPA the even chips of the chip-pair split waited out the odd chips' SDPA at the first
         # temporal layer and stayed that far behind until the gather at the end of the encoder (0.9 ms of row 0)
-        for op in self.lay.plan:
+        last = i == self.drop
+        plan = self.lay.plan_last if last and self.lay.plan_last is not None else self.lay.plan
+        for op in plan:
             if op[0] == "send":
                 for c in range(len(self.chunks)):
                     ttnn.experimental.send_direct_async(km[c], op[1])
@@ -283,6 +288,10 @@ class TtMemVision:
                 for j in op[2]:
                     ttnn.experimental.recv_direct_async(self.kr[j], op[1])
                     ttnn.experimental.recv_direct_async(self.vr[j], op[1])
+        if last and self.lay.stop_at_drop:  # nothing reads these frames past the drop layer: their K/V are sent
+            for t in qs + ks + vs + (km + vm if km is not ks else []) + zs:
+                ttnn.deallocate(t)
+            return []
         for c in range(len(self.chunks)):
             os_.append(self._sdpa(blk, qs[c], ks[c], vs[c]))
         frames = lambda xs: [(x, b) for x, (a, e) in zip(xs, self.chunks) for b in range(e - a)]  # noqa: E731

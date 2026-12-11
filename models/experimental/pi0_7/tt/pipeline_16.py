@@ -125,8 +125,8 @@ class Pi07Pipeline16:
         D = row 1 chip 2c + 1 (3, 4) and B = row 0 chip 2c + 1 (5, the newest, whose features feed the prefix): at most
         2 frames per chip instead of 3 on a row-0 pair. Each temporal layer, every chip needs the K/V of the earlier
         positions: A -> C, D, B; C -> D, B; D -> B. Queue order per chip (a send blocks until its receiver's recv runs,
-        so this order has no cycle): A: send C, send D, send B; C: recv A, send D, send B; D: recv A, recv C, send B;
-        B: recv A, recv C, recv D. Row 0 runs one program on A and B (B's slots for A..D are zero and masked on A); C
+        so this order has no cycle): A: send B, send C, send D; C: send D, recv A, send B; D: recv C, send B, recv A;
+        B: recv A, recv D, recv C. Row 0 runs one program on A and B (B's slots for A..D are zero and masked on A); C
         and D stop at the drop layer."""
         from models.experimental.pi0_7.tt.mem_vision import MemLayout, TtMemVision
         from models.experimental.pi0_7.tt.ttnn_pi07 import siglip_tower
@@ -178,11 +178,19 @@ class Pi07Pipeline16:
                     "DB": sock(D, o, pm, b, (2, 3)),
                 }
             )
-        row0.plan[:] = [("send", S[c][k][0]) for k in ("AC", "AD", "AB") for c in range(n)]
-        row0.plan += [("recv", S[c][k][1], [j]) for j, k in enumerate(("AB", "CB", "DB")) for c in range(n)]
+        # A and B (1 frame) reach each temporal layer early; C and D (2 frames) carry the critical path. A chip's own
+        # sends need none of its receives, so C and D start with the C -> D transfer and each send to B goes when B is
+        # free: C: CD, AC, CB; D: CD, DB, AD; B: AB (early), DB, CB; A: AB, AC, AD (per layer, C ~0.66 ms and D ~0.58
+        # ms of transfers instead of C -> D waiting on A -> D and D -> B waiting on C -> B)
+        row0.plan[:] = [("send", S[c][k][0]) for k in ("AB", "AC", "AD") for c in range(n)]
+        row0.plan += [("recv", S[c][k][1], [j]) for k, j in (("AB", 0), ("DB", 2), ("CB", 1)) for c in range(n)]
         for c, (lay_c, lay_d) in enumerate(lays):
-            lay_c.plan[:] = [("recv", S[c]["AC"][1], [0]), ("send", S[c]["CD"][0]), ("send", S[c]["CB"][0])]
-            lay_d.plan[:] = [("recv", S[c]["AD"][1], [0]), ("recv", S[c]["CD"][1], [1]), ("send", S[c]["DB"][0])]
+            lay_c.plan[:] = [("send", S[c]["CD"][0]), ("recv", S[c]["AC"][1], [0]), ("send", S[c]["CB"][0])]
+            lay_d.plan[:] = [("recv", S[c]["CD"][1], [1]), ("send", S[c]["DB"][0]), ("recv", S[c]["AD"][1], [0])]
+            # the drop layer: only B attends there; C and D send it their K/V and stop
+            lay_c.plan_last, lay_d.plan_last = [("send", S[c]["CB"][0])], [("send", S[c]["DB"][0])]
+        row0.plan_last = [("send", S[c]["AB"][0]) for c in range(n)]
+        row0.plan_last += [("recv", S[c][k][1], [j]) for k, j in (("AB", 0), ("DB", 2), ("CB", 1)) for c in range(n)]
         self._mem_socks = S
         self.r1_px, self.r1_staging = None, None
 

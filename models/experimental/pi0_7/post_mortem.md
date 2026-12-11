@@ -1941,3 +1941,26 @@ What it took:
 
 Regressions: 4-camera test unchanged (48.5 ms, 31.4 ms, PCC 0.99956); `test_tt_mem_vision.py` unchanged (0.94057,
 70.0 ms). `PI07_MEM_R1=0` restores the row-0 chip-pair split.
+
+### 2026-12-11: MEM exchange order, and no work past the drop layer on C / D (full policy 77.5 -> 76.3 ms)
+
+A device profile of the full pipeline (one traced replay; the MEM FIFOs at 2 KB so the profiler's L1 fits, which
+inflates the transfers) showed the exchange as a chain. Per temporal layer, C's first send to D waited ~650 µs for D
+to finish receiving from A, and D's send to B waited ~670 µs for B to finish receiving from C. A and B (1 frame) reach
+each temporal layer 2-3 ms early, so they have slack. Without any exchange (timing only, numerically wrong) row 1's
+MEM ends at 24.4 ms instead of 28.9 and row 0 at 39.0 instead of 52.9 ms.
+Socket costs measured alone, camera 0's chips: ~36 µs per transfer plus ~19 µs/MB (2 connections). Transfers on one
+chip's queue run one after another (C -> B and D -> B together = their sum).
+- **Order:** a chip's own sends need none of its receives. C: send D, recv A, send B; D: recv C, send B, recv A;
+  B: recv A, recv D, recv C; A: send B, send C, send D. Full policy 77.4 -> 76.6 ms (quick run).
+- **Drop layer (`MemLayout.plan_last`):** past frames are dropped after the last temporal layer, so C and D's own
+  outputs of it are never read. There they compute q/k/v, send to B and stop; A sends only to B. This skips one
+  layer's attention, merge and MLP on C / D, and the A -> C, A -> D, C -> D transfers. Row-1 MEM 28.1 -> 26.6 ms.
+
+| Full policy, 16 chips | e2e | row 0 | denoise | throughput | Actions PCC (new noise) | d = 0, β = 0 |
+|---|---|---|---|---|---|---|
+| MEM over 4 chips | 77.5 ms | 52.9 | 24.5 | 56.6 | 0.99912 (0.99924) | 0.99949 |
+| **+ exchange order + drop-layer plan** | **76.3** | **51.8** | 24.6 | **55.0** | 0.99912 (0.99924) | 0.99949 |
+
+Per layer on a 2-frame chip (one chip, traced): QKV 128 µs, heads 30 + 12, SDPA ~230, O 37, 2 layer norms 34 each,
+fc1 + GELU 189, fc2 104; the matmuls run at 170-210 TFLOPS (head dim padded 72 -> 96, fc1 4304 -> 4608).
