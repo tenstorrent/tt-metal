@@ -61,6 +61,16 @@ class MiniMaxM3BlockConfig(MiniMaxM3Config):
     ROUTED_EXPERT_ACTIVATION = "swigluoai"
 
 
+class Narrow512BlockConfig(MiniMaxM3BlockConfig):
+    """Synthetic MoE with 512-wide rows (narrower than a tile), MiniMax-M3's router: 512 -> 1280 -> 512 experts."""
+
+    EMB_SIZE = 512
+    FABRIC_PAYLOAD_SIZE = EMB_SIZE
+    MOE_INTERMEDIATE_SIZE = 1280
+    SHARED_INTERMEDIATE_SIZE = 512
+    SHARED_EXPERT_INTERMEDIATE_SIZE = 512
+
+
 class MistralLarge4BlockConfig:
     """Mistral Large 4's MoE as the block runs it (the checkpoint's config.json): 128 experts, top-4 of softmax scores
     renormalized x 1.0 (one group: the block's Softmax score), routed experts and the one shared expert I 6144 at H 6144,
@@ -207,9 +217,8 @@ def _dsv41_reference(x, sd):
     return acc + glu(x @ shared["gate_proj"].float().T, x @ shared["up_proj"].float().T) @ shared["down_proj"].float().T
 
 
-def _m3_weights(chips):
+def _m3_weights(chips, K=MiniMaxM3BlockConfig):
     """128 distinct experts (bf16 ~14 GB on the host, less than GLM-5.3's 256)."""
-    K = MiniMaxM3BlockConfig
     g = torch.Generator().manual_seed(13)
     gate = _bf16_gate(K.NUM_ROUTED_EXPERTS, K.EMB_SIZE, g)
     routed = _bf16_experts(K.NUM_ROUTED_EXPERTS, K.EMB_SIZE, K.MOE_INTERMEDIATE_SIZE, g)
@@ -217,11 +226,10 @@ def _m3_weights(chips):
     return {"gate_weights": gate, "routed_expert_weights": routed, "shared_expert_weights": shared}
 
 
-def _m3_reference(x, sd):
+def _m3_reference(x, sd, K=MiniMaxM3BlockConfig):
     """MiniMax-M3's MoE in fp32 (minimax_m3/reference/model.py's sparse MoE): scores sigmoid(logits), top-4 of scores +
     bias, the scores renormalized x 2.0; experts down(swiglu_oai(gate, up)), swiglu_oai(g, u) = (clamp(u, +-7) + 1) *
     g' sigmoid(1.702 g'), g' = min(g, 7); plus the shared expert the same."""
-    K = MiniMaxM3BlockConfig
     a, L = K.SWIGLU_ALPHA, K.SWIGLU_LIMIT
 
     def glu(g, u):
@@ -332,6 +340,14 @@ MODELS = {
     "kimi_k3_1": BlockModel("kimi_k3_1", KimiK31Config, _k3_weights, _k3_reference, pcc=0.965),
     "dsv41_flash": BlockModel("dsv41_flash", DeepSeekV41FlashConfig, _dsv41_weights, _dsv41_reference, pcc=0.98),
     "minimax_m3": BlockModel("minimax_m3", MiniMaxM3BlockConfig, _m3_weights, _m3_reference, pcc=0.98, layer=3),
+    "narrow512": BlockModel(
+        "narrow512",
+        Narrow512BlockConfig,
+        lambda chips: _m3_weights(chips, Narrow512BlockConfig),
+        lambda x, sd: _m3_reference(x, sd, Narrow512BlockConfig),
+        pcc=0.98,
+        layer=3,
+    ),
     "mistral_large_4": BlockModel("mistral_large_4", MistralLarge4BlockConfig, _ml4_weights, _ml4_reference, pcc=0.98),
 }
 

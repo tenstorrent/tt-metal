@@ -123,6 +123,7 @@ constexpr bool landing_on_flat_expert_cores = combine_options::landing_on_flat_e
 constexpr bool accumulators_on_ports = combine_options::accumulators_on_ports;
 constexpr uint32_t cb_out = get_named_compile_time_arg_val(combine_names::kOutputCb);
 constexpr uint32_t NT_ = get_named_compile_time_arg_val(combine_names::kRowTiles);
+constexpr uint32_t rows_per_tile_ = get_named_compile_time_arg_val(combine_names::kRowsPerTile);
 // each finished row's accumulator-local token index, in the order the rows come out of cb_out
 constexpr uint32_t cb_finished = get_named_compile_time_arg_val(combine_names::kFinishedCb);
 constexpr auto o_args =
@@ -326,7 +327,10 @@ void kernel_main() {
         if (accumulators_on_ports && wr_i < n_tok && cb_pages_available_at_front(cb_finished, 1) &&
             cb_pages_available_at_front(cb_out, NT_)) {
             const uint32_t token = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_finished));
-            noc_async_write(get_read_ptr(cb_out), ob.get_noc_addr(token * A + acc_me), row_bytes);
+            noc_async_write(
+                get_read_ptr(cb_out) + (token % rows_per_tile_) * row_bytes,
+                ob.get_noc_addr(token * A + acc_me),
+                row_bytes);
             noc_async_writes_flushed();
             cb_pop_front(cb_out, NT_);
             cb_pop_front(cb_finished, 1);
