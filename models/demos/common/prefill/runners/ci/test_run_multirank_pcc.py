@@ -1291,7 +1291,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 )
 
     def test_every_model_uses_per_run_shm_names_in_ci(self):
-        """Not only GLM-5.4: a fixed ring_0 left on a shared host fails any model's leg (MINFRA-2672)."""
+        """In CI every model names its service and ring after the run, so a leftover on a shared host can't block it."""
         sc1 = dict(config="sc1", hosts=self.SC4_HOSTS[:1])
         legs = (
             ("kimi_k3_sc1", "kimi_k3", sc1),
