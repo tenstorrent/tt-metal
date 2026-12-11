@@ -317,3 +317,24 @@ def test_release_request_releases_the_generator_slot(dflash, monkeypatch):
     b._withheld = [False] * len(b._props)
     b.release_request(3)
     assert ("release", 3) in b.calls and b._props[3] is None
+
+
+def test_batched_unallocated_anchor_runs_the_plain_decode(dflash, monkeypatch, expect_error):
+    """A row without a proposal whose anchor has no KV block gets no bootstrap round (it would write the row into the
+    null block): the plain decode answers the step, as column 0 of a verify without drafts."""
+    m, batched = _batched(dflash, rows_allocated=1)  # positions 0..31 of every row have a block
+    monkeypatch.setattr(m, "_round", lambda rows: pytest.fail("no round for an unallocated anchor"))
+    sampling = types.SimpleNamespace(temperature=[0.0, 0.0])
+    out = m.decode_forward(tokens=torch.tensor([[5], [6]]), start_pos=torch.tensor([10, 32]), sampling_params=sampling)
+    assert m.calls == ["plain"] and out.tolist() == [99, 99]
+    blocks = torch.tensor([[5] + [PLACEHOLDER] * K, [6] + [PLACEHOLDER] * K])
+    pos = torch.tensor([[10 + i for i in range(K + 1)], [32 + i for i in range(K + 1)]])
+    out = m.decode_forward(tokens=blocks, start_pos=pos, spec_mode="argmax_ids", num_valid_drafts=torch.tensor([0, 0]),
+                           sampling_params=sampling)  # fmt: skip
+    assert out.argmax_ids[:, 0].tolist() == [99, 99] and (out.argmax_ids[:, 1:] == PLACEHOLDER).all()
+    assert m.plain_inputs[0].tolist() == [[5], [6]] and m.plain_inputs[1].tolist() == [10, 32]
+    m._props[0] = dflash[0].RetainedProposal(5, 10, list(range(K)), list(range(K + 1)))
+    blocks[0, 1:] = torch.arange(K)
+    with expect_error(RuntimeError, "no KV block"):
+        m.decode_forward(tokens=blocks, start_pos=pos, spec_mode="argmax_ids", num_valid_drafts=torch.tensor([K, 0]),
+                         sampling_params=sampling)  # fmt: skip
