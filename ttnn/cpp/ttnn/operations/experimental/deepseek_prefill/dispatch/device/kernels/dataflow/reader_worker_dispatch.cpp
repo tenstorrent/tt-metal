@@ -14,7 +14,11 @@
 //     there is no compute kernel on this path — no untilize happens.
 //
 // Token batches are distributed round-robin across total_workers worker cores:
-// core i processes batches i, i+total_workers, …
+// core i processes batches i, i+total_workers, …  Each batch is owned by one
+// sender group, (batch / total_workers) % num_sender_cores, so consecutive runs of
+// total_workers batches alternate between groups. The owning group stages the
+// batch's payload and sends every one of its entries; the other groups only read
+// its indices to advance offsets[], and stage nothing.
 //
 // Shared state — offsets[] (per-expert DRAM page allocators) is a single counter
 // array owned by core 0 of each sender group.  Cores take turns mutating it under
@@ -24,15 +28,16 @@
 // core keeps its own copy.
 //
 // For each assigned batch:
-//   1. Stage the payload: TILE signals compute (cb_signal_id) and streams the
-//      tiled input stripe from DRAM → cb_input_id, block_ct_dim tiles at a time;
-//      ROW_MAJOR reads input rows straight into the payload CB instead.
+//   1. If this group owns it, stage the payload: TILE signals compute (cb_signal_id)
+//      and streams the tiled input stripe from DRAM → cb_input_id, block_ct_dim
+//      tiles at a time; ROW_MAJOR reads input rows straight into the payload CB.
 //   2. Read this batch's indices pages from DRAM.
 //   3. Take the baton, then build the route plan into cb_plan_id: for each
-//      (token, top-k) routed to this dispatch core, allocate a DRAM page from
-//      offsets[expert] (drop if the dispatch buffer is full), classify it local
-//      vs cross-device (computing route/distance for the latter), and append a
-//      PlanEntry.  Write offsets[] back and release the baton.
+//      (token, top-k) routed to this dispatch group, allocate a DRAM page from
+//      offsets[expert] (drop if the dispatch buffer is full); if this group owns
+//      the batch, classify it local vs cross-device (computing route/distance for
+//      the latter) and append a PlanEntry.  Write offsets[] back and release the
+//      baton.  The plan page says whether a payload was staged (has_payload).
 //
 // After the last batch: push an end-of-plan sentinel — ROUTE_INFO_SENTINEL to
 // compute (cb_signal_id, TILE only) and a zero-entry sentinel plan page to the writer.
@@ -249,17 +254,12 @@ void kernel_main() {
     }
 #endif
 
-    // Running counts of the two send classes, used to spread work round-robin across sender
-    // cores: fabric_sends_seen picks the fabric link for cross-device tokens, dram_writes_seen
-    // picks the writer core for local (DRAM) tokens. Balanced independently so each class is
-    // uniform on its own.
-    uint32_t fabric_sends_seen = 0;
-    uint32_t dram_writes_seen = 0;
     for (uint32_t batch_idx = core_id; batch_idx < effective_total_batches; batch_idx += total_workers) {
         uint32_t batch_start = batch_idx * read_batch_size;
         uint32_t batch_end =
             (batch_start + read_batch_size < token_end_idx) ? batch_start + read_batch_size : token_end_idx;
         uint32_t batch_count = batch_end - batch_start;
+        const bool owned = (batch_idx / total_workers) % num_sender_cores == sender_core_idx;
 
 #ifdef ROW_MAJOR_INPUT
         // Row-major: there is no untilize compute. Read this batch's input rows straight into the
@@ -268,10 +268,12 @@ void kernel_main() {
         // path exactly; only batch_count rows are real (the plan only emits token_t < batch_count, so
         // the trailing slots are never referenced). Reads are 8-at-a-time (read_batch_size) and overlap
         // with the writer draining the previous batch via the double-buffered CB on the other RISC.
-        cb_reserve_back(cb_input_id, read_batch_size);
-        uint32_t payload_base = get_write_ptr(cb_input_id);
-        for (uint32_t t = 0; t < batch_count; t++) {
-            noc_async_read_page(batch_start + t, input_addr_gen, payload_base + t * aligned_input_page_size);
+        if (owned) {
+            cb_reserve_back(cb_input_id, read_batch_size);
+            uint32_t payload_base = get_write_ptr(cb_input_id);
+            for (uint32_t t = 0; t < batch_count; t++) {
+                noc_async_read_page(batch_start + t, input_addr_gen, payload_base + t * aligned_input_page_size);
+            }
         }
         // Read this batch's indices pages alongside the payload (single barrier covers all).
         for (uint32_t t = 0; t < batch_count; t++) {
@@ -281,21 +283,25 @@ void kernel_main() {
         // Read this batch's per-token fp8 scale rows into the scales CB, indexed by token_t parallel
         // to the payload, so the writer can copy them into the metadata tail. Same batch granularity
         // and double-buffering as c_0 so reader/writer stay in lockstep.
-        cb_reserve_back(cb_scales_id, read_batch_size);
-        uint32_t scales_base = get_write_ptr(cb_scales_id);
-        for (uint32_t t = 0; t < batch_count; t++) {
-            noc_async_read_page(batch_start + t, scales_addr_gen, scales_base + t * aligned_scales_page_size);
+        if (owned) {
+            cb_reserve_back(cb_scales_id, read_batch_size);
+            uint32_t scales_base = get_write_ptr(cb_scales_id);
+            for (uint32_t t = 0; t < batch_count; t++) {
+                noc_async_read_page(batch_start + t, scales_addr_gen, scales_base + t * aligned_scales_page_size);
+            }
         }
 #endif
         noc_async_read_barrier();
-        cb_push_back(cb_input_id, read_batch_size);
+        if (owned) {
+            cb_push_back(cb_input_id, read_batch_size);
 #ifdef FP8_SCALED
-        cb_push_back(cb_scales_id, read_batch_size);
+            cb_push_back(cb_scales_id, read_batch_size);
 #endif
+        }
 #else
         uint32_t tile_base_page = batch_idx * tiles_per_row;
 
-        {
+        if (owned) {
             DeviceZoneScopedN("dsp_payload");
             // 1. Signal compute to start untilizing this batch
             cb_reserve_back(cb_signal_id, 1);
@@ -382,11 +388,11 @@ void kernel_main() {
                 bool expert_lives_on_this_chip = (expert_chip == linearized_mesh_coord);
 
                 // Destination page in the expert's dispatch buffer, from offsets[e] (one per token:
-                // offset++). Every sender core processes the same entries in the same order, so their
-                // offsets[e] stay identical with no runtime sync — every core computes the SAME page
-                // for a given token. The send-split below then picks the one sender that handles it,
-                // so the token is written/sent exactly once (no double-send). (Within a group, its
-                // workers share one offsets[] copy via the baton.)
+                // offset++). Every sender group processes the same entries in the same order, so their
+                // offsets[e] stay identical with no runtime sync — every group computes the SAME page
+                // for a given token. Only the batch's owning group emits it, so the token is
+                // written/sent exactly once. (Within a group, its workers share one offsets[] copy via
+                // the baton.)
                 // If the dispatch buffer for this expert is full, still bump the counter
                 // (so capacity accounting stays consistent) but drop the token — no entry.
                 uint32_t& offset = offsets[routed_expert];
@@ -395,21 +401,8 @@ void kernel_main() {
                     continue;
                 }
                 uint32_t page_idx = offset++;
-
-                // Pick which sender core handles this token, round-robin so the work is spread evenly
-                // across sender cores. Balanced separately per class — local experts -> DRAM writes,
-                // remote experts -> fabric sends. Every sender core advances the same counter in
-                // lockstep, so exactly one core is selected per token (no double-send, no drop).
-                if (expert_lives_on_this_chip) {
-                    uint32_t target_writer_core = dram_writes_seen++ % num_sender_cores;
-                    if (target_writer_core != sender_core_idx) {
-                        continue;
-                    }
-                } else {
-                    uint32_t target_fabric_link = fabric_sends_seen++ % num_sender_cores;
-                    if (target_fabric_link != sender_core_idx) {
-                        continue;
-                    }
+                if (!owned) {
+                    continue;
                 }
 
                 volatile tt_l1_ptr PlanEntry* entry = &entries[entry_count];
@@ -470,6 +463,7 @@ void kernel_main() {
         }
 
         plan->entry_count = entry_count;
+        plan->has_payload = owned;
         cb_push_back(cb_plan_id, 1);
     }
 
