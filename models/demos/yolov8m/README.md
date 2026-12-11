@@ -40,8 +40,20 @@ Input images are read from `models/demos/yolov8m/demo/images/`; outputs are writ
 
 | Resolution | PCC | End-to-end FPS (trace + 2 CQ) |
 |---|---|---|
-| 640x640 | 0.99989 | **192** |
+| 640x640 | 0.99989 | **267** |
 | 1280x1280 | 0.99996 | not measured |
+
+### 640x640 optimizations on top of the shared YOLOv8l path (192 -> 267 FPS)
+| Change | ms/frame |
+|---|---|
+| Baseline (YOLOv8l implementation, re-parameterized) | 5.21 |
+| Input pad 3->16 ch + NCHW->NHWC permute in L1 (not DRAM), flat `[1, 1, HW, 16]` into `conv_0` | 4.07 |
+| Detect-head branches read their L1-resident inputs directly (no DRAM copy + reshard per branch) | 4.03 |
+| c2f_15 consumes the height-sharded concat output directly (no S2I + 2x I2S) | 3.99 |
+| Detect head: box / class outputs concatenated across levels along rows, one transpose each | 3.89 |
+| `enable_weights_double_buffer` on all convs | 3.75 |
+
+Worst PCC vs Torch on the tt-opt gate (2 real images + 1 random input) stays at 0.99976 throughout.
 
 ## Details
 - **Entry point:** `models/demos/yolov8m/tt/ttnn_yolov8m.py`

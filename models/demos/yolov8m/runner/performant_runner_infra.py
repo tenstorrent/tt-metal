@@ -184,13 +184,15 @@ class YOLOv8mPerformanceRunnerInfra:
         logger.info(f"{self.model_name} - batch_size={self.batch_size}, PCC={self.pcc_message}")
 
     def dealloc_output(self):
-        ttnn.deallocate(self.output_tensor[0])
-        for t in self.output_tensor[1]:
-            if isinstance(t, list):
-                for sub_t in t:
-                    ttnn.deallocate(sub_t)
+        # Outputs nest arbitrarily (detect: [y, [[box_i, cls_i] per level]]; seg adds [feats, mc, proto]).
+        def _free(t):
+            if isinstance(t, (list, tuple)):
+                for u in t:
+                    _free(u)
             else:
                 ttnn.deallocate(t)
+
+        _free(self.output_tensor)
 
 
 def yolov8m_dram_sharded_input_from_torch(device, torch_input_tensor):

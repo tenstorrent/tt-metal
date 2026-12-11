@@ -34,7 +34,7 @@ The demo writes `demo/runs/{tt_model,torch_model,side_by_side}/<image>.jpg`.
 
 | Metric | Value |
 |---|---|
-| End-to-end FPS (trace + 2 CQ) | **169** |
+| End-to-end FPS (trace + 2 CQ) | **226** (169 before the YOLOv8m 640 optimizations) |
 | PCC box + class (output[0][:84]) | 0.9999 |
 | PCC mask coefficients, real images | 0.997 – 0.998 |
 | PCC prototypes, real images | 0.994 – 0.997 |
