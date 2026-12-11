@@ -19,6 +19,11 @@ std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
 
+#ifndef PACK_UNTILIZE_ROW_DATUMS
+#define PACK_UNTILIZE_ROW_DATUMS 32
+#endif
+constexpr bool NARROW_ROW = PACK_UNTILIZE_ROW_DATUMS < 32;
+
 static_assert(PACK_UNTILIZE_IS_PERF || PERF_RUN_TYPE == PerfRunType::L1_TO_L1, "Functional pack_untilize only supports L1_TO_L1");
 
 static constexpr std::uint32_t MAX_TILES_DEST = ckernel::get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, ckernel::DstTileShape::Tile32x32>();
@@ -260,9 +265,11 @@ template <typename T>
 std::uint32_t functional_pack_address(const T& params, std::uint32_t rt, std::uint32_t block_num, std::uint32_t num_faces, std::uint32_t output_format)
 {
     const std::uint32_t num_datums_in_tile = FACE_R_DIM * FACE_C_DIM * num_faces;
-    const std::uint32_t row_stride_16B     = (FULL_CT_DIM * num_datums_in_tile * format_size_in_bytes(output_format)) / L1_ACCESS_ADDRESS_GRANULARITY;
-    const std::uint32_t block_stride_16B =
-        (BLOCK_CT_DIM * ((num_faces > 2) ? num_faces / 2 : num_faces) * FACE_C_DIM * format_size_in_bytes(output_format)) / L1_ACCESS_ADDRESS_GRANULARITY;
+    const std::uint32_t tile_row_datums    = ((num_faces > 2) ? num_faces / 2 : num_faces) * FACE_C_DIM;
+    const std::uint32_t row_datums         = NARROW_ROW ? PACK_UNTILIZE_ROW_DATUMS : tile_row_datums;
+    const std::uint32_t row_stride_16B =
+        (FULL_CT_DIM * num_datums_in_tile / tile_row_datums * row_datums * format_size_in_bytes(output_format)) / L1_ACCESS_ADDRESS_GRANULARITY;
+    const std::uint32_t block_stride_16B = (BLOCK_CT_DIM * row_datums * format_size_in_bytes(output_format)) / L1_ACCESS_ADDRESS_GRANULARITY;
     return L1_ADDRESS(params.buffer_Res[0]) + rt * row_stride_16B + block_num * block_stride_16B;
 }
 
@@ -281,7 +288,7 @@ std::uint32_t pack_address(const T& params, std::uint32_t rt, std::uint32_t bloc
 
 inline void untilize_block(std::uint32_t output_address, std::uint32_t output_format, std::uint32_t num_faces)
 {
-    _llk_pack_untilize_wrapper_<BLOCK_CT_DIM, FULL_CT_DIM, false /* diagonal */, false /* narrow_row */, TILE_C_DIM, TILE_DST_CT_OFFSET>(
+    _llk_pack_untilize_wrapper_<BLOCK_CT_DIM, FULL_CT_DIM, false /* diagonal */, NARROW_ROW, PACK_UNTILIZE_ROW_DATUMS, TILE_DST_CT_OFFSET>(
         output_address, output_format, FACE_R_DIM, num_faces, 0 /* tile_dst_rt_offset */);
 }
 
@@ -297,7 +304,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PACK_MODE>(formats.pack_src, formats.pack_dst, NUM_DATUMS_IN_TILE /* tile_size */);
         _llk_pack_dest_init_wrapper_<dest_sync, is_fp32_dest_acc_en, PACK_MODE>();
-        _llk_pack_untilize_init_wrapper_<BLOCK_CT_DIM, FULL_CT_DIM>(formats.pack_src, formats.pack_dst, FACE_R_DIM, num_faces);
+        _llk_pack_untilize_init_wrapper_<BLOCK_CT_DIM, FULL_CT_DIM, false /* diagonal */, NARROW_ROW, PACK_UNTILIZE_ROW_DATUMS>(
+            formats.pack_src, formats.pack_dst, FACE_R_DIM, num_faces);
         PROFILER_SYNC();
     }
 
