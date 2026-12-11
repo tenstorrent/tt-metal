@@ -150,6 +150,8 @@ class VaeRmsNorm(Module):
         self._ccl_manager = ctx.ccl_manager
         self._device = ctx.device
         self._tp_axis_size = tp_axis_size
+        # Compute kernel config of the norm op; None keeps the op's default.
+        self.compute_kernel_config = None
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         if "gamma" in state:
@@ -162,7 +164,9 @@ class VaeRmsNorm(Module):
         if not self._use_rms_workaround:
             # Both norms take the 4D tensor as is. Flattening it would be a costly tiled reshape
             # whenever w is not a multiple of the tile size.
-            return _apply_activation_fn(self.inner.forward(x), self.activation_fn)
+            return _apply_activation_fn(
+                self.inner.forward(x, compute_kernel_config=self.compute_kernel_config), self.activation_fn
+            )
 
         norm = ttnn.mean(ttnn.pow(x, 2), dim=-1, keepdim=True)
 
