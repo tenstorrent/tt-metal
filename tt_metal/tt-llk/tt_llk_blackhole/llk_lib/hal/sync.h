@@ -10,6 +10,7 @@
 #include "ckernel.h"
 #include "llk_assert.h"
 #include "utils/helpers.h"
+#include "utils/issue.h"
 #include "utils/memory_ordering.h"
 #include "utils/operation.h"
 #include "utils/validate.h"
@@ -548,7 +549,7 @@ inline __attribute__((always_inline)) void semaphore(const StallTarget targets, 
  */
 inline __attribute__((always_inline)) void thread_idle()
 {
-    hal::detail::store_blocking(&ckernel::pc_buf_base[detail::CoprocessorDoneCheck], 0);
+    hal::detail::pc_buf_store_blocking<detail::CoprocessorDoneCheck>();
 }
 
 /**
@@ -558,7 +559,7 @@ inline __attribute__((always_inline)) void thread_idle()
  */
 inline __attribute__((always_inline)) void mop_expander_idle()
 {
-    hal::detail::store_blocking(&ckernel::pc_buf_base[detail::MopExpanderDoneCheck], 0);
+    hal::detail::pc_buf_store_blocking<detail::MopExpanderDoneCheck>();
 }
 
 } // namespace wait

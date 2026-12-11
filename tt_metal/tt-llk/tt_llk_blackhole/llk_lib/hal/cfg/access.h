@@ -10,6 +10,7 @@
 
 #include "../utils/gpr.h"
 #include "../utils/helpers.h"
+#include "../utils/issue.h"
 #include "access_types.h"
 #include "ckernel_ops.h"
 #include "detail/mmio_read.h"
@@ -167,7 +168,7 @@ inline __attribute__((always_inline)) void read(hal::Gpr<GprIndex>)
     static_assert(F.shamt(S) + F.width <= 32, "field crosses a CFG word boundary");
     static_assert(F.addr32(S) < detail::StateCfgWordCount, "CFG read source lies outside the state bank");
 
-    TTI_RDCFG(GprIndex, F.addr32(S));
+    HAL_TTI_RDCFG(GprIndex, F.addr32(S));
 }
 
 /*************************************************************************************************
@@ -218,7 +219,7 @@ inline __attribute__((always_inline)) void write(const std::uint32_t value)
         {
             static_assert((F.mask(S) & ~detail::ThreadCfgWordMask) == 0u, "thread CFG field must lie in the low 16 bits of its word");
             // The value is checked against the field width above, so it reaches SETC16 unmasked, as in production.
-            TT_SETC16(cfg_word_addr, value << F.shamt(S));
+            HAL_TT_SETC16(cfg_word_addr, value << F.shamt(S));
         }
         else
         {
@@ -584,7 +585,7 @@ inline __attribute__((always_inline)) void add_scratch()
         1 /*disable_mask_on_old_val*/, 0b011 /*operation: add*/, 31 /*mask_width*/, 0 /*right_cshift_amt*/, hal::to_underlying(Scratch), F.addr32(S));
     if constexpr (Completion == WrcfgCompletion::Wait)
     {
-        TTI_NOP;
+        HAL_TTI_NOP;
     }
 }
 

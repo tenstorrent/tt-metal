@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "ckernel.h"
+#include "issue.h"
 
 namespace hal
 {
@@ -59,11 +60,12 @@ constexpr Operation make_operation(const std::uint32_t word)
     return Operation {word};
 }
 
-/** @brief Issue a compile-time word as an immediate instruction. */
+/** @brief Issue a compile-time word as an immediate instruction (through its builtin when the compiler has one,
+ *         see issue.h). */
 template <std::uint32_t Word>
 inline __attribute__((always_inline)) void run_immediate()
 {
-    TTI_INSN(Word);
+    ::hal::detail::issue<Word>();
 }
 } // namespace detail
 
@@ -76,7 +78,8 @@ inline __attribute__((always_inline)) void run_immediate()
  */
 inline __attribute__((always_inline)) void run(const Operation operation)
 {
-    TT_INSN(operation.word_);
+    // Exactly TT_INSN unless the compiler models Tensix state (see issue.h).
+    ::hal::detail::issue_buffered(operation.word_);
 }
 
 } // namespace hal
