@@ -249,6 +249,15 @@ tt::tt_metal::CoreCoord metal_SocDescriptor::get_physical_dram_core_from_logical
     return dram_bank_endpoint_coords[logical_coord.x][logical_coord.y];
 }
 
+uint32_t metal_SocDescriptor::get_gddr_mpfe_port(const tt::tt_metal::CoreCoord& dram_logical_core) const {
+    const tt::tt_metal::CoreCoord translated = get_physical_dram_core_from_logical(dram_logical_core);
+    const tt::umd::CoreCoord umd_logical = translate_coord_to(
+        tt::umd::CoreCoord(translated.x, translated.y, tt::CoreType::DRAM, tt::CoordSystem::TRANSLATED),
+        tt::CoordSystem::LOGICAL);
+    return blackhole_gddr_mpfe_port(
+        get_physical_channel_for_dram_view(static_cast<int>(dram_logical_core.x)), umd_logical.y);
+}
+
 tt::tt_metal::CoreCoord metal_SocDescriptor::get_logical_dram_core_for_subchannel(int dram_view, int subchannel) const {
     const int channel = static_cast<int>(get_channel_for_dram_view(dram_view));
     const tt::umd::CoreCoord phys_umd = get_dram_core_for_channel(channel, subchannel, tt::CoordSystem::TRANSLATED);
