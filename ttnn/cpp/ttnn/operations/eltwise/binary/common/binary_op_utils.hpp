@@ -20,6 +20,9 @@ bool is_quant_op(BinaryOpType op);
 // fractions and is undefined for out-of-range or non-finite values.
 bool scalar_fits_integer_dtype(float value, tt::tt_metal::DataType dtype);
 
+// True for SUB and MUL on a UINT8 or INT8 input. These run in an int32 lane and wrap modulo 256.
+bool is_8bit_wrapping_op(BinaryOpType op, tt::tt_metal::DataType input_dtype);
+
 // Returns true when dtype_a and dtype_b form a supported operand pair for op.
 // Most ops require matching dtypes; quant ops additionally require float32 scale (B).
 bool is_dtype_combination_supported(BinaryOpType op, tt::tt_metal::DataType dtype_a, tt::tt_metal::DataType dtype_b);

@@ -476,6 +476,9 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
                     fmt::format("mul_int_tile_init<DataFormat::{}>();", *int_data_format),
                     fmt::format("mul_int_tile<DataFormat::{}>", *int_data_format)};
             }
+            if (dtype == DataType::UINT8 || dtype == DataType::INT8) {
+                return {"mul_int_tile_init<DataFormat::Int32>();", "mul_int_tile<DataFormat::Int32>"};
+            }
             return {"mul_binary_tile_init();", "mul_binary_tile"};
         case DIV:
             if (dtype == DataType::INT32) {
