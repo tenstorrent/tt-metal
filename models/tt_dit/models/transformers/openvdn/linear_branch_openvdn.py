@@ -990,6 +990,22 @@ class OpenVDNLinearBranch(Module):
         mark("state gather")
         if snaps:
             _dbg_check("gather", snaps)
+            from loguru import logger
+
+            prep2 = kernels.ReadoutPrep(q_heads, frames=frames, gate_rows=gate_rows, **place)
+            prep2.launch()
+            for key_ in ("features", "gate"):
+                a_, b_ = getattr(prep, key_), getattr(prep2, key_)
+                if a_ is None:
+                    continue
+                for dev, (x_, y_) in enumerate(zip(ttnn.get_device_tensors(a_), ttnn.get_device_tensors(b_))):
+                    x_, y_ = ttnn.to_torch(x_).float().reshape(-1, 32 * 128), ttnn.to_torch(y_).float().reshape(-1, 32 * 128)
+                    bad_units = ((x_ != y_).sum(-1) > 0).nonzero().flatten().tolist()
+                    if bad_units or dev == 0:
+                        logger.info(
+                            f"prep debug early vs late {key_} dev {dev}: {len(bad_units)} of {x_.shape[0]} units differ, "
+                            f"first {bad_units[:16]}, last {bad_units[-4:]}"
+                        )
         if prep is not None and dbg == "after":
             prep.launch()
 
