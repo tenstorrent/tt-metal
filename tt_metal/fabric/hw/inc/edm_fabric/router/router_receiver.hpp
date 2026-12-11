@@ -1019,7 +1019,9 @@ FORCE_INLINE void pass(
             pass_flags::clear_credit_due(flags);
         }
         if constexpr (enable_nonblocking_atomic_flush) {
-            if (pass_flags::any_pending(flags) && poll_pending_atomics) {
+            // Rate-limit pending-atomic polling only while VC0 is active (not itself pending); when VC0 is pending,
+            // poll every pass so stop-and-wait VC0 flushes suffer no skipped-pass latency.
+            if (pass_flags::any_pending(flags) && (pass_flags::channel_pending<0>(flags) || poll_pending_atomics)) {
                 flags = settle_pending_atomics(flags);
             }
         }
