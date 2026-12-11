@@ -570,8 +570,7 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
         !tt::tt_metal::getDeviceProfilerState(mesh_device_->impl().metal_env()) && TracyIsConnected;
 #endif
 
-    // TT_METAL_WORKLOAD_FAN_OUT=1: write all devices in one parallel_for. A program on one device is updated by its
-    // worker; the others are updated here first.
+    // Write all devices in one parallel_for. Single-device programs are updated by their worker, the rest here.
     const bool fan_out_writes = mesh_device_->impl().metal_env().get_rtoptions().get_workload_fan_out() &&
                                 mesh_device_->impl().get_devices().size() > 1 &&
                                 !mesh_workload.impl().has_per_device_runtime_args();
@@ -594,7 +593,7 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
             use_prefetcher_cache,
             program_cmd_seq.prefetcher_cache_used);
         const auto& local_devices = mesh_device_->impl().get_local_devices(device_range);
-        // With host transfer stats on, update here so the bytes counted are the ones written.
+        // With host transfer stats on, update here so the counted bytes match the written ones.
         const bool update_on_worker = fan_out_writes && local_devices.size() == 1 && !host_transfer_stats_->enabled();
         if (!update_on_worker) {
             program_dispatch::update_program_dispatch_commands(
@@ -605,7 +604,7 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
                 dispatch_metadata,
                 program_binary_status);
         } else {
-            // Recorded here: the recording takes a process-wide mutex the workers would queue on.
+            // Here, not on the workers: it takes a process-wide mutex.
             RecordProgramMetadata(program.impl().get_context_id(), program.impl());
         }
 
@@ -696,7 +695,7 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
                 }
                 const vector_aligned<uint32_t>* packed = write.packed;
                 uint32_t packed_size = write.packed_size;
-                // Pack the program this worker updated: one stream to the hugepage, not one per fragment.
+                // One hugepage write instead of one per fragment.
                 static thread_local vector_aligned<uint32_t> worker_packed;
                 if (packed == nullptr && write.program != nullptr) {
                     const auto size =
