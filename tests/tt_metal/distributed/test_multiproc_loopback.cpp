@@ -146,11 +146,11 @@ void run_launcher(
 
     auto mesh_workload = MeshWorkload();
     mesh_workload.add_program(MeshCoordinateRange(socket_core.device_coord), std::move(program));
-    EnqueueMeshWorkload(mesh_device->mesh_command_queue(), mesh_workload, false);
+    EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), mesh_workload, false);
     if (drive_from_launcher) {
         drive_from_launcher(h2d_socket, d2h_socket);
     }
-    Finish(mesh_device->mesh_command_queue());
+    Finish(mesh_device->mesh_command_queue(0));
 }
 
 void run_launcher(
