@@ -431,6 +431,10 @@ void kernel_main() {
         }
         invalidate_l1_cache();
     }
+    // On Quasar DM invalidate_l1_cache does nothing and the scratch pages are read through the data cache; the
+    // locks invalidate them now that the read or multicast above has landed.
+    const auto idx_lock = idx_scratch_buf.scoped_lock(0, idx_scratch_buf.size());
+    const auto counts_lock = counts_scratch_buf.scoped_lock(0, counts_scratch_buf.size());
 
     // ======================= per-local-expert loop =======================
     // ONE program, every local expert. `gb` is the M-block index ACROSS experts: every monotone
