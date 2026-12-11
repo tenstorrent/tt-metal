@@ -1847,3 +1847,24 @@ Tried on the way and not kept (2026-12-11):
   the o-matmul and residual-norm programs that run in between (K/V garbage); a dummy CB to reserve the range clashes
   with L1 by 37 KB. Prefetch stays at <= 160 rows.
 - Fabric payloads of 8704 / 15232 B (above).
+
+### 2026-12-11: MEM K/V sockets: 4 tiles per fabric packet (full policy 93.1 -> 88.6 ms)
+
+A fresh row 0 profile (66.9 ms per chip): MEM encoder 42.4 ms (matmuls 17.7, SDPA 9.7, K/V transfers 6.0, layer
+norms 2.7), prefix 24.5 ms. The even chips spent 7.0 ms in `send_direct_async`, all of it on their critical path
+(the send blocks the queue; the odd chip's recv just waits for it), ~11 GB/s over 2 links.
+- `send_direct_async` sizes its fabric packets as min(fabric max payload, socket FIFO size), although a direct-write
+  socket's FIFO carries only the handshake. The MEM sockets had a 2 KB FIFO (kept small: the FIFOs of all sockets
+  take L1 at the same address on every chip), so each packet held one 1,088 B bf8 tile and the bank-grouped packing
+  (`0ce579f0ab9`) never kicked in.
+- FIFO 4,352 B (`PI07_MEM_FIFO`): 4 tiles per packet. A 3.3 MB K chunk goes in ~87 µs (~38 GB/s) instead of
+  ~290 µs; the sends total 2.5 ms, of which the first send of each temporal layer still waits ~50-100 µs for the
+  odd chip. Row 0 66.9 -> 62.8 ms in the profile. The tt-metal side (not capping the payload by the FIFO for direct
+  sockets) is the cleaner fix, left for upstream; the prefix K/V sockets already have 16 KB FIFOs.
+
+| Full policy, 16 chips | e2e | row 0 | denoise | throughput | Actions PCC (new noise) | d = 0, β = 0 |
+|---|---|---|---|---|---|---|
+| sigmoid-form fused GELU | 93.1 ms | 68.7 | 24.4 | 70.6 | 0.99919 (0.99929) | 0.99955 |
+| **+ MEM socket FIFO 4,352 B** | **88.6** | **64.2** | 24.4 | **66.1** | **0.99919 (0.99929)** | **0.99955** |
+
+4-camera regression (no MEM pairs): unchanged, 48.5 ms, PCC 0.99956 (new noise 0.99965).

@@ -426,9 +426,11 @@ class TtPi07:
                 )
                 for k in range(2)
             ]
-            # direct-write sockets use the FIFO only for the handshake; every socket's FIFO takes L1 at the same
-            # address on all 8 chips, and 4 x 16 KB pushed the prefix kernels' circular buffers into L1 tensors
-            mem = ttnn.SocketMemoryConfig(ttnn.BufferType.L1, 2048)
+            # direct-write sockets use the FIFO only for the handshake, but send_direct_async caps its fabric packets
+            # at the FIFO size: 4352 B = 4 bf8 tiles per packet (2 KB: one 1088 B tile, the K/V sends 7.0 -> 2.5 ms).
+            # Every socket's FIFO takes L1 at the same address on all 8 chips; 4 x 16 KB pushed the prefix kernels'
+            # circular buffers into L1 tensors
+            mem = ttnn.SocketMemoryConfig(ttnn.BufferType.L1, int(os.environ.get("PI07_MEM_FIFO", "4352")))
             pairs.append(ttnn.create_socket_pair(m, m, ttnn.SocketConfig(conns, mem)))
         fcfg = Pi07FullConfig(image_size=self.cfg.image_size, patch_size=self.cfg.patch_size)
         self.mem = TtMemVision(self.tower, fcfg, self.history, m, pairs=pairs)
