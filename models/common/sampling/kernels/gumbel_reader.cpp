@@ -7,7 +7,7 @@
 // 1. this core's PRNG state page (core seed, launch counter) -> cb_seed, for the compute kernel;
 // 2. the per-row noise-weight tile (FP32, w[r][c] = weight of row r) -> cb_w, kept for the whole launch;
 // 3. the per-row reference tile (FP32, ref[r][c] = maximum logit of row r over the whole vocabulary) -> cb_ref,
-//    kept for the whole launch;
+//    kept for the whole launch; rows with weight 0 (greedy) get 0 there, see zero_greedy_rows;
 // 4. this core's logits tiles [t0, t0 + n) of the device's [1, 1, 32, local vocab] logits (tile layout, one page
 //    per tile, any tile data format) -> cb_in, one at a time.
 // Maximum pass (noise = 0): step 4 only.
@@ -22,6 +22,29 @@
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
+
+namespace {
+// A greedy row (weight 0) is scored by its raw logits, as on the top-k path: its reference becomes 0. Subtracting
+// the maximum would flush a gap below the smallest normal FP32 number (two top logits within 2^-126 of each other,
+// both close to 0) to zero and make the lower id win the tie. Both tiles hold one value per row in all 32 columns,
+// in tile layout: four 16x16 faces, row-major inside a face, so row r starts at face 2 * (r / 16), line r % 16 and
+// continues in the next face. Only the L1 copy changes; ref_tile in DRAM keeps every row's maximum.
+inline void zero_greedy_rows(uint32_t w_l1, uint32_t ref_l1) {
+    constexpr uint32_t face = 16 * 16;
+    const volatile tt_l1_ptr uint32_t* w = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(w_l1);
+    volatile tt_l1_ptr uint32_t* ref = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ref_l1);
+    for (uint32_t r = 0; r < 32; ++r) {
+        const uint32_t start = (r / 16) * 2 * face + (r % 16) * 16;
+        if ((w[start] << 1) != 0) {  // weight not +-0.0: a noise row keeps its maximum
+            continue;
+        }
+        for (uint32_t c = 0; c < 16; ++c) {
+            ref[start + c] = 0;
+            ref[start + face + c] = 0;
+        }
+    }
+}
+}  // namespace
 
 void kernel_main() {
     const uint32_t logits_addr = get_arg_val<uint32_t>(0);
@@ -61,6 +84,7 @@ void kernel_main() {
         cb_reserve_back(cb_ref, 1);
         noc_async_read(ref.get_noc_addr(0), get_write_ptr(cb_ref), w_tile_bytes);
         noc_async_read_barrier();
+        zero_greedy_rows(get_write_ptr(cb_w), get_write_ptr(cb_ref));
         cb_push_back(cb_seed, 1);
         cb_push_back(cb_w, 1);
         cb_push_back(cb_ref, 1);

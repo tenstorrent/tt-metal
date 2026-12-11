@@ -6,9 +6,10 @@
 
 For every row r of the [1, 1, 32, local vocab] logits on each device (rows = users, vocabulary sharded over the
 sampling all-gather axis), GumbelSampler returns ``argmax_i(logits[r, i] - M[r] + w[r] * G[r, i])`` over the
-whole vocabulary, with ``M[r]`` the row's maximum logit, ``G`` i.i.d. standard Gumbel noise in FP32 and ``w[r]`` the
-row's temperature (0 for a greedy row). That is an exact draw from ``softmax(logits[r] / T)`` (``argmax`` with the
-lowest id on ties when ``w = 0``). Steps per call, all trace-safe:
+whole vocabulary, with ``M[r]`` the row's maximum logit (0 for a greedy row), ``G`` i.i.d. standard Gumbel noise in
+FP32 and ``w[r]`` the row's temperature (0 for a greedy row). That is a draw from ``softmax(logits[r] / T)`` up to the
+small errors in the precision note (``argmax`` with the lowest id on ties when ``w = 0``). Steps per call, all
+trace-safe:
 
 1. Maximum pass, ``kernels/gumbel_{reader,max,writer}.cpp`` on the noise cores of every device: each core takes a
    contiguous range of the device's real vocabulary tiles (padded ids are never read) and keeps the maximum of
@@ -28,13 +29,22 @@ replay without host writes, and the noise does not depend on other users of the 
 the token. The noise cores are disjoint from the cores ttnn.sampling uses, whose PRNG state the top-k path relies
 on being identical across devices.
 
-Precision: scores (logit - M + w * G) are rounded to FP32 and compared. Rounding never reorders two scores, it can
-only make them equal (ties go to the lowest id), so a draw changes only when the top two scores lie within one FP32
-step u of each other, which has probability at most u / T. Subtracting M rounds only at the scale of logit - M
-(exactly for logits within a factor 2 of M), so the winning score stays between about -2.8 T and 22.2 T (the range
-of G), u < 2^-18 T and the draw is within 2^-18 (4e-6) of softmax(logits / T) in total variation, whatever constant
-the logits carry. Without M, logits near 2^30 (FP32 spacing 128) would round the noise away and a flat row would
-always draw its lowest id. A row whose maximum is not finite uses M = 0.
+Precision: the draw follows softmax(logits / T) up to two small errors, whatever constant the logits carry.
+1. Rounding. Scores (logit - M + w * G) are rounded to FP32 and compared. Rounding never reorders two scores, it can
+   only make them equal (ties go to the lowest id), so a draw changes only when the top two scores lie within one
+   FP32 step u of each other, which has probability at most u / T. Subtracting M rounds only at the scale of
+   logit - M (exactly for logits within a factor 2 of M), so the winning score stays between about -2.8 T and
+   22.2 T, u < 2^-18 T and this moves less than 2^-18 (4e-6) of probability (total variation). Without M, logits
+   near 2^30 (FP32 spacing 128) would round the noise away and a flat row would always draw its lowest id.
+2. Noise resolution. Each token gets 31 random bits: V lies on a 2^-31 grid in [2^-32, 1 - 2^-23], so G lies in
+   [-2.77, 22.18] and its upper tail is coarse. A token more than about 25 T below the row maximum is never drawn,
+   and one 21 to 25 T below is drawn too rarely (by 2 % at 21 T, by half at 23 T). A host model of the noise (the exact
+   V grid, logs in float64; the device log and log1p are FP32 polynomials) puts this at most at about 5.5e-11 of
+   probability per token: 1.1e-5 for a 201,088-token vocabulary in the worst case (every other token 23 T below
+   one leading token).
+Greedy rows (w = 0) use M = 0, so they compare their raw logits exactly; so does a row whose maximum is not finite.
+T is limited to [2^-64, 2^64] (full_vocab.MIN_TEMPERATURE / MAX_TEMPERATURE): there w * G stays finite, and a
+logit - M that overflows to -inf belongs to a token softmax also gives probability 0.
 
 Every device buffer is allocated at construction; a call allocates only the gathered candidates (like the top-k
 path's gathers) and, when the caller passes none, the token tensor.

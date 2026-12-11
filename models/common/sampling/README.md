@@ -250,11 +250,13 @@ live in the paired standalone plugin document
 The top-k path samples from the top `max_top_k` (32) candidates of each row, so a row without a top-k filter
 (OpenAI defaults: temperature 1, top_p 1, no top_k) is not exact on it. With `args.full_vocab_device_sampling =
 True`, TTSampling also builds `GumbelSampler`, which draws `argmax_i(logits_i + T * G_i)` over the whole
-vocabulary with FP32 Gumbel noise `G`: an exact draw from `softmax(logits / T)`.
+vocabulary with FP32 Gumbel noise `G`: a draw from `softmax(logits / T)` over the whole vocabulary, up to the
+small errors listed below.
 
 - `reset_params` selects it per batch: every row greedy or "full vocab" (top_k < 1 or >= vocab size, top_p 1,
-  temperature > 0), at least one full-vocab row, no request seed, no logprobs. Anything else keeps the top-k path
-  (and a batch that mixes full-vocab rows with filtered rows logs a warning: route such batches to the host).
+  temperature from 2^-64 to 2^64), at least one full-vocab row, no request seed, no logprobs. Anything else keeps
+  the top-k path (and a batch that mixes full-vocab rows with filtered rows logs a warning: route such batches to
+  the host).
 - Callers must keep the unbounded top-k visible: `format_sampling_params(..., clamp_top_k=False)` when
   `tt_sampling.full_vocab_enabled` (`SamplingGenerator.apply_decode_state` does this).
 - Trace-safe: each noise core re-seeds from a device-resident (seed, counter) page at every launch, so replays
@@ -272,8 +274,11 @@ vocabulary with FP32 Gumbel noise `G`: an exact draw from `softmax(logits / T)`.
   Callers that bypass `SamplingGenerator` must pass `request_seeded=True` to `reset_params` for batches with
   request seeds, or those batches take the noise path and ignore the seeds.
 - Each row's maximum logit (over the whole vocabulary, every shard) is subtracted before the noise is added, so a
-  common offset in the logits does not change the draw; scores are compared in FP32 and the draw is within 4e-6 of
-  the exact distribution in total variation. See the precision note in `tt_gumbel.py`.
+  common offset in the logits does not change the draw. Greedy rows compare their raw logits.
+- Accuracy (precision note in `tt_gumbel.py`): FP32 rounding of the scores moves less than 4e-6 of probability
+  (total variation). The noise has 31 random bits per token, so a token more than about 25 T below the row maximum
+  is never drawn; this moves at most about 5.5e-11 per token, 1.1e-5 for a 201,088-token vocabulary in the worst
+  case (host model).
 
 ## Pitfalls
 

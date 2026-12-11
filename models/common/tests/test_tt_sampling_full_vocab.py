@@ -6,12 +6,14 @@
 The path is opt-in (args.full_vocab_device_sampling) and takes batches of greedy rows and rows without a top-k /
 top-p filter (OpenAI defaults). It must:
 * return the right global vocabulary ids from every vocab shard and noise core, never a padded id;
-* keep greedy rows bit-exact (argmax over the real vocabulary, lowest id on ties);
+* keep greedy rows bit-exact (argmax over the real vocabulary, lowest id on ties), also when the top two logits
+  differ by less than the smallest normal FP32 number;
 * draw from softmax(logits / T) over the WHOLE vocabulary: per-row chi-square, the mass outside the top-32
   candidates the top-k path keeps, total variation against torch.multinomial with the same number of draws;
 * draw independently for identical rows, and fresh noise on every trace replay without host writes;
 * not depend on a common offset added to a row's logits, up to +-2^30 (the row maximum is subtracted before the
   noise, see the precision note in tt_gumbel.py);
+* not overflow or underflow at the ends of the temperature range (2^-64, 2^64), with logits up to +-2^127;
 * give the same tokens on every device;
 * route mixed / seeded / log-prob batches back to the top-k path.
 * select the path for the constructor's parameters too, and reject tensors the kernels cannot read or write.
@@ -325,7 +327,8 @@ def test_full_vocab_ids_padding_and_device_agreement(mesh_device, vocab_size, pa
 @pytest.mark.parametrize("device_params", FABRIC_DEVICE_PARAMS, indirect=True)
 def test_full_vocab_greedy_rows_bit_exact(mesh_device):
     """A batch mixing greedy (temperature 0) and default rows takes the full-vocab path; greedy rows return the
-    argmax over the real vocabulary of the bf16 logits, lowest id on ties (ties planted across shards)."""
+    argmax over the real vocabulary of the bf16 logits, lowest id on ties (ties planted across shards), also when
+    the two top logits differ by less than the smallest normal FP32 number (greedy rows do not subtract M)."""
     vocab_size = 151936
     args = make_args(mesh_device, vocab_size)
     sg = new_generator(mesh_device, args)
@@ -341,12 +344,24 @@ def test_full_vocab_greedy_rows_bit_exact(mesh_device):
         a, b = 1000 + r, vocab_size - 1 - r
         logits[r, :vocab_size] = -logits[r, :vocab_size].abs() - 1.0
         logits[r, a], logits[r, b] = -0.0, 0.0
+    # Adjacent bf16 values near the smallest normal number, the higher id strictly larger: b must win. Their gap
+    # (2^-132, 2^-133) is below the smallest normal FP32 number, so logit - M would flush it to 0 (a tie, a wins).
+    tiny = {
+        22: (5000, 5001, 2.0**-126, (1 + 2.0**-7) * 2.0**-126),
+        24: (0, 1, 2.0**-125, (1 + 2.0**-7) * 2.0**-125),
+        26: (2000, vocab_size - 2000, -(1 + 2.0**-7) * 2.0**-125, -(2.0**-125)),  # another shard on 1x4
+    }
+    for r, (a, b, la, lb) in tiny.items():
+        logits[r, :vocab_size] = -1.0
+        logits[r, a], logits[r, b] = la, lb
+        assert float(logits[r, a]) == la and float(logits[r, b]) == lb and lb > la
     temps = [0.0 if r % 2 == 0 else 1.0 for r in range(BATCH_SIZE)]
     reset(sg, openai_params(temperature=temps))
     assert sg.tt_sampling.full_vocab_sampling
     tt_logits = to_device_logits(logits, mesh_device, args)
     tokens = draw(sg, tt_logits, 3, check_devices_every=1)
     expected = torch.argmax(logits[:, :vocab_size].float(), dim=-1).tolist()  # first maximum = lowest id
+    assert all(expected[r] == b for r, (_, b, _, _) in tiny.items())
     for step in tokens:
         for r in range(0, BATCH_SIZE, 2):
             assert step[r] == expected[r], f"greedy row {r}: {step[r]} != {expected[r]}"
@@ -645,6 +660,63 @@ def test_full_vocab_common_offset(mesh_device, dtype):
         if abs(z) > Z_FAIL:
             failures.append((r, kinds[r], offsets[r], z))
     assert not failures, f"statistical failures: {failures}"
+
+
+@BLACKHOLE_ONLY
+@pytest.mark.parametrize("mesh_device", [_mesh(1), _mesh((1, 4))], indirect=True)
+@pytest.mark.parametrize("device_params", TRACE_DEVICE_PARAMS, indirect=True)
+def test_full_vocab_temperature_range_ends(mesh_device):
+    """The ends of the temperature range the path takes (full_vocab.MIN_TEMPERATURE / MAX_TEMPERATURE, 2^-64 and
+    2^64), with logits as far apart as bf16 allows. No overflow or underflow may change the draw:
+    * T = 2^64, one token at +2^127, all others at -2^127: logit - M overflows, and softmax gives the others
+      exp(-2^64) = 0 too, so the draw is that token every time;
+    * T = 2^-64, one token 2 above all others: the draw is that token every time;
+    * flat rows at T = 2^64 and T = 2^-64: T * G must neither overflow nor flush to zero, so the draw stays uniform
+      (occupancy of the (shard, core) id ranges; a flushed noise would always draw the lowest id)."""
+    draws = 1000
+    vocab_size = 32000
+    args = make_args(mesh_device, vocab_size)
+    gen = torch.Generator().manual_seed(13)
+    logits = torch.full((BATCH_SIZE, args.padded_vocab_size), PAD_VALUE)
+    groups = (("overflow", 2.0**64), ("cold_one", 2.0**-64), ("flat", 2.0**64), ("flat", 2.0**-64))
+    kinds, temps, expected = [], [], {}
+    for r in range(BATCH_SIZE):
+        kind, temp = groups[r // 8]
+        if kind == "overflow":
+            logits[r, :vocab_size] = -(2.0**127)
+            expected[r] = (r * 3989) % vocab_size
+            logits[r, expected[r]] = 2.0**127
+        elif kind == "cold_one":
+            logits[r, :vocab_size] = torch.randn(vocab_size, generator=gen).clamp(-6.0, 6.0)
+            expected[r] = (r * 7919) % vocab_size
+            logits[r, expected[r]] = 8.0
+        else:
+            logits[r, :vocab_size] = 0.0
+        kinds.append(kind)
+        temps.append(temp)
+    sg = new_generator(mesh_device, args)
+    reset(sg, openai_params(BATCH_SIZE, temperature=temps))
+    assert sg.tt_sampling.full_vocab_sampling
+    tt_logits = to_device_logits(logits, mesh_device, args)
+    tokens = torch.tensor(draw(sg, tt_logits, draws, check_devices_every=97))  # [draws, 32]
+    sg.reset_trace()
+
+    assert int(tokens.min()) >= 0 and int(tokens.max()) < vocab_size, "padded or invalid id drawn"
+    sampler = sg.tt_sampling.full_vocab_sampler
+    failures = []
+    for r in range(BATCH_SIZE):
+        row = tokens[:, r]
+        if r in expected:
+            wrong = int((row != expected[r]).sum())
+            logger.info(f"row {r} {kinds[r]} T={temps[r]:g}: {wrong} of {draws} draws not {expected[r]}")
+            if wrong:
+                failures.append((r, kinds[r], f"{wrong} draws not {expected[r]}"))
+        else:
+            z, dof = occupancy_z(row, sampler, vocab_size, draws)
+            logger.info(f"row {r} flat T={temps[r]:g}: occupancy z={z:+.2f} (dof {dof}), lowest id {int(row.min())}")
+            if abs(z) > Z_FAIL:
+                failures.append((r, kinds[r], z))
+    assert not failures, f"failures: {failures}"
 
 
 @BLACKHOLE_ONLY

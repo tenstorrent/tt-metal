@@ -100,7 +100,7 @@ void kernel_main() {
         copy_init(cb_in);
         copy_tile(cb_in, 0, dst_logits);
         sub_binary_tile_init();
-        sub_binary_tile(dst_logits, dst_ref, dst_logits);  // logits - M
+        sub_binary_tile(dst_logits, dst_ref, dst_logits);  // logits - M (M = 0 on greedy rows, see the reader)
         rand_tile(dst_noise, v_from, v_scale);
         negative_tile_init();
         negative_tile(dst_noise);  // -V

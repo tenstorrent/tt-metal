@@ -25,7 +25,6 @@ vocabulary ids) can be unit-tested anywhere.
 
 from __future__ import annotations
 
-import math
 from typing import Iterable, Sequence
 
 GREEDY = "greedy"
@@ -35,6 +34,13 @@ OTHER = "other"
 # Canonical "no top-k filter" value that format_sampling_params(clamp_top_k=False) writes for k < 1.
 NO_TOP_K = 0
 TILE = 32
+
+# Temperatures T the path takes: 2^-64 <= T <= 2^64 (any real request). The kernel scores (logit - M) + T * G in FP32.
+# With T <= 2^64, T * G stays below 2^69, and a logit - M that overflows to -inf (logits near +-2^127) means a gap
+# above 2^64 T, which softmax(logits / T) also gives probability 0. With T >= 2^-64, T * G stays far above the FP32
+# subnormal range. Rows outside the range stay on the top-k path (the vLLM plugin samples them on the host).
+MIN_TEMPERATURE = 2.0**-64
+MAX_TEMPERATURE = 2.0**64
 
 _MASK32 = 0xFFFFFFFF
 
@@ -72,7 +78,8 @@ def classify_row(k, p, temp, vocab_size: int) -> str:
     """GREEDY, FULL_VOCAB or OTHER for one row of formatted sampling parameters.
 
     ``k`` must be the top-k before clamping to ``max_top_k`` (``format_sampling_params(clamp_top_k=False)``),
-    ``temp`` the formatted inverse temperature.
+    ``temp`` the formatted inverse temperature. A full-vocab row needs a temperature in
+    [MIN_TEMPERATURE, MAX_TEMPERATURE].
     """
     try:
         k = int(k)
@@ -83,7 +90,7 @@ def classify_row(k, p, temp, vocab_size: int) -> str:
     if k == 1 or p == 0.0:
         return GREEDY
     unbounded_k = k < 1 or k >= vocab_size
-    if unbounded_k and p == 1.0 and math.isfinite(temp) and temp > 0.0:
+    if unbounded_k and p == 1.0 and 1.0 / MAX_TEMPERATURE <= temp <= 1.0 / MIN_TEMPERATURE:
         return FULL_VOCAB
     return OTHER
 

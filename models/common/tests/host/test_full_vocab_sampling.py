@@ -57,6 +57,13 @@ VOCAB = 201088
         (NO_TOP_K, 1.0, math.nan, OTHER),
         (NO_TOP_K, 1.0, -1.0, OTHER),
         (None, 1.0, 1.0, OTHER),
+        # temperature T = 1 / temp must lie in [2^-64, 2^64] (MIN_TEMPERATURE, MAX_TEMPERATURE)
+        (NO_TOP_K, 1.0, 2.0**-64, FULL_VOCAB),
+        (NO_TOP_K, 1.0, 2.0**64, FULL_VOCAB),
+        (NO_TOP_K, 1.0, 2.0**-65, OTHER),
+        (NO_TOP_K, 1.0, 2.0**-125, OTHER),  # T = 2^125: logit - M could overflow before the noise is weighed
+        (NO_TOP_K, 1.0, 2.0**65, OTHER),
+        (1, 0.0, 2.0**-125, GREEDY),  # greedy rows do not use T
     ],
 )
 def test_classify_row(k, p, temp, expected):
