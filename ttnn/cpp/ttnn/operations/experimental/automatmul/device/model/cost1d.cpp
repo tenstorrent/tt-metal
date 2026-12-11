@@ -1114,6 +1114,12 @@ bool il_cf_enabled() { return debug::get_or("1D_ILCF", "") != "0"; }
 // ILNOC1 (round 12; default on since INT4): the program reads the shared-row door pair's cross banks on NoC1
 // (mode1d_program.cpp, the same hook; 1D_ILNOC1=0: off in the price and the program alike)
 bool il_noc1_enabled() { return debug::get_or("1D_ILNOC1", "1") != "0"; }
+// ILGATE (DESIGN.md 2.33 round 14): the in-place interleaved read at ibw <= 2 only. A measured boundary, not a derived
+// one: from ibw 4 the readers inject continuously and the request VCs into the door columns block at their heads
+// (two-NoC simulator: deeper router buffers remove 85-90 % of the excess), which the closed form does not price (device:
+// ibw >= 4 15-29 % slower than ibw 1-2, 272080 / 272081 / 272231). Debug hook 1D_ILGATE=0: every ibw, as before.
+// An explicit AMM_1D_IBW still prices the forced block depth.
+bool il_gate_enabled() { return debug::get_or("1D_ILGATE", "1") != "0"; }
 // the NoC1 endpoint of each channel (blackhole_140_arch.yaml dram_views, worker_endpoint[1], the views EP_NOC0 follows)
 constexpr std::array<XY, 8> EP_NOC1_IL{{{0, 1}, {0, 10}, {0, 4}, {0, 7}, {9, 1}, {9, 10}, {9, 4}, {9, 7}}};
 
@@ -2674,7 +2680,11 @@ std::optional<Choice> choose(int64_t Mt, int64_t Kt, int64_t Nt, const std::stri
     }
     const Segs& segs = *kw.segs;
     std::vector<std::pair<double, Cfg>> cands;
+    const bool gate = il_gate_enabled() && !kw.ibw_only;
     for (auto& c : candidates(Mt, Kt, Nt, fid, w_tb, grid, budget, kw)) {
+        if (gate && c.ibw > 2 && il_applies(c)) {
+            continue;  // ILGATE
+        }
         const double lb = lower_bound(Mt, Kt, Nt, fid, c, io, w_tb, dtype, segs);
         cands.emplace_back(lb, std::move(c));
     }

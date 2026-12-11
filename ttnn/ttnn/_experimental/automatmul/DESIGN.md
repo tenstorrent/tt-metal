@@ -6050,6 +6050,36 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     dies, ibw 8 +0.6..+2.8 %) ILNOC1 is the default for the il path since INT4, in the program and the price alike
     (`1D_ILNOC1=0`: the earlier NoC0-only read, kept for A / B). Open: ibw 8 on Galaxy, slower on (§4 IBW-1); the
     release validation's il cells at ibw >= 4 (il_q27) on the Galaxy chip check that no pick loses to tt.
+- **Round 14 (ILGATE): the in-place interleaved candidates at ibw <= 2 (debug hook `1D_ILGATE=0`: every ibw). A
+  measured boundary, not a derived one.** Why: on the Galaxy chip with mask 0x3ffb the closed form picks pcn 18 ibw 16
+  1x2 (priced 695.2), which measured 968.5 us against tt's 876.8 (1.105) and 749.7 for pcn 81 ibw 1 1x3 (exabox 272231,
+  a09u14 chip 0, ilcf2 tree, ILNOC1 on): the release bar (every pick at or under tt) fails. The candidates there are
+  priced within 0.5 % of each other (the door channel is the bound for all: 900.3 k cycles); ibw 16 wins by the TDP
+  clock (fewer block overheads, 1.2853 vs 1.2783 GHz at 75 W) and the output tail, 0.3-0.5 %, while the device has deep
+  blocks 15-29 % slower:
+  - device, ILNOC1 on: QB2 272080 ibw 8 0.94-0.98 of tt vs ibw 1-2 0.79-0.86 (four dies); Galaxy 272081 p20 ibw 8
+    908.8 vs ibw 1 717.7-752.9; Galaxy 272231 ibw 16 968.5 vs ibw 1 749.7.
+  - the two-NoC request model (il2, ILNOC1 on, the 8 harvests): the least excess over the whole-run bound per ibw is
+    0.3 % (ibw 1), 1.7-2.4 % (2), 8.1-12.4 % (4), 10-11.6 % (5), 10.5-17.1 % (8), 13.7-18.9 % (16); median 5-6 %, 6-8 %,
+    15-22 %, 17-23 %, 22 %, 18-23 %. At ibw >= 4 the excess grows with pcn (fewer, burstier readers): p3d0 pcn 18 14 %,
+    pcn 65 30 % at ibw 4.
+  - the mechanism (probes in a copy of il2): head-of-line blocking in the request VCs into the door columns once the
+    readers inject continuously. Deeper router buffers (16 -> 64) remove 85-90 % of the excess (65/4 30.4 -> 2.7 %,
+    45/4 23.9 -> 6.9 %, 18/4 15.4 -> 4.2 %); the doors' 8 read slots (DOOR_RD 16: 29.0 %), the in-flight block slots
+    (nslot1 + 1 / + 4: 26.4 / 27.8 %) and the request order (column-major: 28.4 %) are not it. At ibw 1-2 each reader's
+    block landing pause (ISS0 + round trip per block) throttles injection below the rings' saturation.
+  - not priced: neither a per-block closed form from il_req's rules nor a reader window (a cap of W unanswered reads:
+    Little's law W_i = ceil(reads_i x IL_RT / T_bound) starves the doors, 18/1 4.7 -> 21 %; the W that helps sits in
+    narrow dips, 65/4 W 12 8.7 %, 16 2.2 %, 24 13.5 %) holds on every configuration.
+  So the gate is the measured benefit, not a mechanism priced: where ibw 4 starts losing is read off the simulator's
+  step and the device points above, and a shape whose deep-block read is not saturated (compute-bound M 128) may lose
+  by the gate. Offline (P8's harness, int4 0c24d3ecbf7 + the gate): non-il picks unchanged on all 310 runs; 13 of 22 il
+  picks change (qb2 / glx): il_head glx ibw 16 -> pcn 27 ibw 2 1x1 (priced 695.2 -> 695.6), il_q27 m32 qb2 3/4 ->
+  2/2 (47.9 -> 48.2), glx 3/5 -> 3/2 (48.7 -> 52.0), il_q27 m128 qb2 / glx 2/16 -> 2/2 (55.6 -> 68.5, 76.0 -> 86.7),
+  q27_inproj_p128 qb2 4/8 -> 2/2 (48.3 -> 60.4), glx 2/20 -> 2/2 (53.8 -> 74.2), t5120_m128 qb2 1D 2/4 -> BANDS
+  (65.5 -> 68.2), glx 2/4 -> 2/2 (91.0 -> 96.3), notra_m128_k4096 qb2 / glx 1/32 -> BANDS (16.8 -> 19.2, 19.5 ->
+  22.1), tra_m32 qb2 / glx 1/4 -> 1/2 (11.9 -> 17.4, 12.1 -> 18.0); plan time unchanged (il_head 24-31 ms, the others
+  2-26 ms, this harness). The device check of every changed pick (gated vs ungated vs tt) decides the merge.
 
 - **Proposed (not landed, see the measured picks below).** A 1D program's TDP activity counts its compute cycles at the power per cycle of its FPU duty, as 2D's
   `kernel_busy` does: busy = n x per_core x duty_k(d), per_core = Mt pcn Kt x pair cycles + nb x (c_blk + C_NOCW) +

@@ -27,6 +27,8 @@ ones this package applies (the ops' arguments):
   1D_ILNOC1=0         C++: the 1D in-place interleaved read all on NoC0 (the earlier program and price) instead of each
                       receiver core reading the cross-door bank on NoC1 (in0r_il.cpp; DESIGN.md 2.33 round 12; the
                       default since INT4; A / B only)
+  1D_ILGATE=0         C++: the 1D in-place interleaved candidates at every ibw (the default keeps ibw <= 2: request-VC
+                      head-of-line from ibw 4, measured, not priced; DESIGN.md 2.33 round 14; A / B only)
   CMO=0               C++: the compute priced as before CMO (math only per subblock, no 1D partials handshake;
                       DESIGN.md 2.32): the old pick on any die (A / B only)
   2D_SIM=1            C++: the 2D estimate by the block simulation (simulate, its rho loop and clock solve) instead of
@@ -56,7 +58,7 @@ and call reset_caches() after changing one in a running process (a newly prepare
 import os
 
 KNOWN = frozenset({"ARGTAB", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_PLACE", "XRD_NOC", "XRD_FIN",
-                   "CCL_SWAP", "CCL_LINE", "CCL_MC", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "CMO",
+                   "CCL_SWAP", "CCL_LINE", "CCL_MC", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "1D_ILGATE", "CMO",
                    "2D_SIM", "BANDS_SIM", "KRESP", "IN0_PFWAIT"})
 
 
