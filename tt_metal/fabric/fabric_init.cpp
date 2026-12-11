@@ -10,7 +10,7 @@
 #include "tt_metal/fabric/fabric_builder.hpp"
 #include "tt_metal/fabric/fabric_init.hpp"
 #include "tt_metal/fabric/mcast_reverse_tree.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "impl/context/context_types.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include "impl/dispatch/dispatch_core_common.hpp"
