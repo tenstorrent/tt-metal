@@ -621,13 +621,13 @@ uint32_t finalize_kernel_bins(
     uint32_t& kernel_text_offset,
     uint32_t& kernel_text_size) {
     MetalContext& metal_ctx = MetalContext::instance(extract_context_id(device));
-    // On emule, a core type with no kernel groups has no text. Its base_offset can still be nonzero (ETH semaphores
-    // are laid out for both ETH core types), so return it here; the slot loop below would wrap kernel_text_size.
+    // On emule, a core type with no kernel groups has no text and, as on silicon, an empty config block: its
+    // base_offset can still count semaphores laid out for it (Quasar's DRAM cores have no config buffer to hold them).
     const auto target = metal_ctx.get_cluster().get_target_device_type();
     if (target == tt::TargetDevice::Emule && kernel_groups.empty()) {
         kernel_text_offset = base_offset;
         kernel_text_size = 0;
-        return base_offset;
+        return 0;
     }
     // Emule runs host code, not RISC-V binaries. Each binary still gets a text slot, which tt-emule fills with
     // the kernel's identity, so a kernel-config block names its kernels wherever it is copied, as silicon's does.
