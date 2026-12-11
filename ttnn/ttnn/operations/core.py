@@ -793,7 +793,8 @@ def _read_into_page_cache(file_name: str, stop: threading.Event) -> None:
     except OSError:
         return
     try:
-        chunk = memoryview(bytearray(_READ_AHEAD_CHUNK_BYTES))
+        # Sized to the file so a cache of many small files does not allocate a full chunk for each one.
+        chunk = memoryview(bytearray(min(_READ_AHEAD_CHUNK_BYTES, os.fstat(fd).st_size)))
         offset = 0
         while not stop.is_set() and (n := os.preadv(fd, [chunk], offset)) > 0:
             offset += n
