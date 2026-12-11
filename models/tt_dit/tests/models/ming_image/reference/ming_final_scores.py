@@ -4,8 +4,10 @@
 """Final-correctness scores of generated images against a reference image of the same prompt and seed.
 
 Per image (CPU only):
-- CLIP score vs its prompt, two scorers: open_clip ViT-B/32 "openai" (the scorer of the tt_dit pipeline tests,
-  models/tt_dit/tests/dataset_eval/clip_encoder.py, score = 100 * cosine) and ViT-L/14 "openai".
+- CLIP score vs its prompt, two scorers: open_clip ViT-B-32-quickgelu "openai" (gives the same scores as the tt_dit
+  pipeline tests' scorer, models/tt_dit/tests/dataset_eval/clip_encoder.py; score = 100 * cosine) and
+  ViT-L-14-quickgelu "openai". OpenAI CLIP uses QuickGELU: the plain open_clip names load these weights with GELU
+  and score about 6 points lower.
 - VBench's two per-frame quality dimensions, computed the way VBench computes them for one frame:
   aesthetic_quality = LAION aesthetic linear head on normalized CLIP ViT-L/14 image features, / 10;
   imaging_quality = MUSIQ (SPAQ checkpoint, pyiqa "musiq-spaq") on the image resized so its longer side is
@@ -86,8 +88,8 @@ def main():
 
     prompts = yaml.safe_load(open(args.spec))["inputs"]["prompts"]
     t0 = time.time()
-    clip_b = Clip("ViT-B-32")
-    clip_l = Clip("ViT-L-14")
+    clip_b = Clip("ViT-B-32-quickgelu")
+    clip_l = Clip("ViT-L-14-quickgelu")
     head = torch.nn.Linear(768, 1)
     head.load_state_dict(torch.load(args.aesthetic_head, map_location="cpu", weights_only=True))
     head.eval()
