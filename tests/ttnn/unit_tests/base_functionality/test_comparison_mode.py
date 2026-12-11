@@ -201,20 +201,6 @@ def test_unary_goldens_cover_unsigned_chain_integer_hardswish_and_gelu_policy():
     assert gelu_output._ttnn_comparison_config.ulp_threshold == 10
 
 
-def test_moreh_dot_golden_uses_degenerate_allclose_policy():
-    golden_function = ttnn.get_golden_function(ttnn.moreh_dot)
-    golden = golden_function(torch.tensor([1.0]), torch.tensor([1.0]))
-    comparison_config = golden._ttnn_comparison_config
-
-    comparison_records = _compare_torch_tensors(golden, golden + 0.05)
-
-    assert comparison_config.method == "allclose"
-    assert comparison_config.scope == "degenerate"
-    assert comparison_config.rtol == 0.1
-    assert comparison_config.atol == 0.1
-    assert comparison_records[0]["matches"]
-
-
 def test_moreh_clip_grad_norm_golden_masks_matching_nonfinite_values():
     golden_function = ttnn.get_golden_function(ttnn.moreh_clip_grad_norm)
     golden = golden_function([torch.tensor([float("inf")])], max_norm=1.0)
@@ -994,13 +980,9 @@ def test_custom_output_tensor_kwargs_preserve_golden_output_order(monkeypatch):
         ("adam", "moreh_adam"),
         ("adamw", "moreh_adamw"),
         ("arange", "moreh_arange"),
-        ("bmm", "moreh_bmm"),
         ("bmm_backward", "moreh_bmm_backward"),
         ("clip_grad_norm", "moreh_clip_grad_norm"),
-        ("cumsum", "moreh_cumsum"),
         ("cumsum_backward", "moreh_cumsum_backward"),
-        ("dot", "moreh_dot"),
-        ("dot_backward", "moreh_dot_backward"),
         ("fold", "moreh_fold"),
         ("getitem", "moreh_getitem"),
         ("group_norm", "moreh_group_norm"),

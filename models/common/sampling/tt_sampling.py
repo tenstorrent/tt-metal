@@ -988,7 +988,7 @@ class TTSampling(LightweightModule):
 
         The value half runs in bfloat16 and the index half in int32, and neither dtype is incidental --
         see the comments on each block. Validated on a restricted active sub-device by
-        tests/ttnn/unit_tests/operations/reduce/test_tiebreak_input_adjust.py.
+        tests/ttnn/integration_tests/sampling/test_tiebreak_input_adjust.py.
         """
         scg = self.sub_core_grids
         # Every intermediate is deallocated as soon as its last reader is issued: this runs once per

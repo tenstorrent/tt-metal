@@ -339,7 +339,7 @@ ALWI void topk_xl_add_lsb_indices(std::uint32_t idst) {
 /**
  * Initialize supplied-index packing after copying the score and index operands.
  * Call topk_xl_pack_supplied_indices before restoring TopK state as described there.
- * This programs ADDR_MOD_0 for advancing stores; reinitialize datacopy before copying again.
+ * The store advances through the ADDR_MOD_6 dest += 2 invariant that hw_configure establishes.
  *
  * Return value: None
  */
@@ -442,7 +442,8 @@ ALWI void topk_xl_add_lsb_indices_rt(std::uint32_t idst, std::uint32_t chunk_id)
  *
  * With TOPK_XL_BLAZE_COMPAT, the caller must drain prior SFPU work and restore
  * ADDR_MOD_7 to zero advance after MATH hands the section to PACK, then run this
- * init before removing values. The default init also programs ADDR_MOD_7.
+ * init before removing values. The default path relies on pack hw_configure having set ADDR_MOD_7 to zero
+ * advance.
  */
 ALWI void topk_xl_remove_msb_values_init() { PACK((llk_math_eltwise_unary_sfpu_topk_xl_remove_msb_values_init())); }
 
@@ -618,9 +619,11 @@ ALWI void topk_xl_split_math_row(
         topk_xl_split::math_row<K>(num_chunks, static_cast<CopyChunk&&>(copy_chunk), first_prefetched, prefetch_next)));
 }
 
+// first_chunk: the stamp of the row's first chunk within its 32-chunk block (see topk_xl_split::pack_row).
 template <std::uint32_t K, typename Epilogue>
-ALWI void topk_xl_split_pack_row(std::uint32_t num_chunks, bool mirror_last, Epilogue&& epilogue) {
-    PACK((topk_xl_split::pack_row<K>(num_chunks, mirror_last, static_cast<Epilogue&&>(epilogue))));
+ALWI void topk_xl_split_pack_row(
+    std::uint32_t num_chunks, bool mirror_last, Epilogue&& epilogue, std::uint32_t first_chunk = 0) {
+    PACK((topk_xl_split::pack_row<K>(num_chunks, mirror_last, static_cast<Epilogue&&>(epilogue), first_chunk)));
 }
 
 ALWI void topk_xl_split_post_token() { MATH((topk_xl_split::post_token())); }

@@ -18,24 +18,24 @@
 #include <utility>
 #include <vector>
 #include <gtest/gtest.h>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include "tests/tt_metal/tt_metal/api/allocator/hybrid_allocator_fixture.hpp"
 #include <tt-metalium/experimental/per_core_allocation/allocator_state.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
 #include <tt-metalium/vocabulary/node_coord.hpp>
-#include <tt-metalium/tensor/spec/layout/tensor_layout.hpp>
-#include <tt-metalium/tensor/spec/tensor_spec.hpp>
-#include <tt-metalium/tensor/spec/memory_config/memory_config.hpp>
+#include <tt-metalium/memory/tensor/spec/layout/tensor_layout.hpp>
+#include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
+#include <tt-metalium/memory/tensor/spec/memory_config/memory_config.hpp>
 #include <tt-metalium/experimental/pinned_memory.hpp>
 #include <tt-metalium/experimental/sockets/h2d_socket.hpp>
 #include <tt-metalium/experimental/sockets/mesh_socket.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include "tests/tt_metal/tt_metal/common/device_fixture.hpp"
 #include "impl/context/metal_context.hpp"
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
@@ -269,8 +269,8 @@ TEST_F(PerCoreAllocationTest, PerCoreSocketDataBufferPlacement) {
     EXPECT_GT(pc_addr, 0u) << "Receiver per-core address should be above the L1 base";
     EXPECT_LT(pc_addr, md->l1_size_per_core()) << "Receiver per-core address exceeds L1 size";
 
-    // A per-core buffer has no single lockstep address.
-    EXPECT_EQ(data_buffer->address(), 0u);
+    // The FIFO sits on one core of one device, so its mesh-level address is that core's address.
+    EXPECT_EQ(data_buffer->address(), pc_addr);
 }
 
 TEST_F(PerCoreAllocationTest, PerCoreSocketCoexistsWithLockstep) {
@@ -308,7 +308,7 @@ TEST_F(PerCoreAllocationTest, PerCoreSocketConfigMetadataUsesPerCoreAddress) {
     // The receiver's on-device config must point read_ptr/fifo_addr at the receiver core's per-core address.
     std::vector<receiver_socket_md> recv_config_readback;
     distributed::ReadShard(
-        md->mesh_command_queue(),
+        md->mesh_command_queue(0),
         recv_config_readback,
         recv_socket.get_config_buffer(),
         distributed::MeshCoordinate(0, 0));
@@ -320,7 +320,7 @@ TEST_F(PerCoreAllocationTest, PerCoreSocketConfigMetadataUsesPerCoreAddress) {
     // The sender's downstream_fifo_addr must match the same per-core address.
     std::vector<uint8_t> sender_config_bytes;
     distributed::ReadShard(
-        md->mesh_command_queue(),
+        md->mesh_command_queue(0),
         sender_config_bytes,
         send_socket.get_config_buffer(),
         distributed::MeshCoordinate(0, 0));
@@ -490,7 +490,7 @@ TEST_F(PerCoreAllocationTest, H2DSocketPerCoreEndToEndTransfer) {
 
     auto workload = distributed::MeshWorkload();
     workload.add_program(distributed::MeshCoordinateRange(recv_core.device_coord), std::move(recv_program));
-    distributed::EnqueueMeshWorkload(md->mesh_command_queue(), workload, false);
+    distributed::EnqueueMeshWorkload(md->mesh_command_queue(0), workload, false);
 
     const uint32_t page_size_words = page_size / sizeof(uint32_t);
     const uint32_t num_pages = data_size / page_size;

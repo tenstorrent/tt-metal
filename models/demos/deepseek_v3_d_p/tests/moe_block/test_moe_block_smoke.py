@@ -16,9 +16,7 @@ blackhole_galaxy.yaml pytest models/demos/deepseek_v3_d_p/tests/moe_block/test_m
 """
 
 import os
-import sys
 import time
-from pathlib import Path
 
 import pytest
 import torch
@@ -26,9 +24,7 @@ import torch
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.moe_block.flat_gather import flat_weights_module
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import MoEBlock, MoEBlockWeights
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "tests/ttnn/unit_tests/operations/experimental/moe_block"))
-from op_checks import check_perf, median_of_runs  # noqa: E402
+from tt_py_test_utils_common.moe_block_op_checks import check_perf, median_of_runs
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 

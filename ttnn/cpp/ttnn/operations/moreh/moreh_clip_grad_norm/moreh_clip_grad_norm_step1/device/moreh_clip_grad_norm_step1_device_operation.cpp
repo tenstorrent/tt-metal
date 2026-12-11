@@ -11,13 +11,30 @@
 namespace ttnn::operations::moreh::moreh_clip_grad_norm_step1 {
 
 void MorehClipGradNormStep1Operation::validate_inputs(
-    const operation_attributes_t& /*operation_attributes*/, const tensor_args_t& tensor_args) {
+    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     auto input_tensors = tensor_args.inputs;
+    const auto input_buffer_type = input_tensors.at(0).memory_config().buffer_type();
     for (const auto& input : input_tensors) {
         ttnn::operations::check_tensor(input, "moreh_clip_grad_norm_step1", "input");
+        // The kernels read every gradient with inputs.at(0)'s accessor layout.
+        TT_FATAL(
+            !input.memory_config().is_sharded() && input.memory_config().buffer_type() == input_buffer_type,
+            "moreh_clip_grad_norm_step1: every input must be interleaved in the first input's buffer type ({}), got {}",
+            input_buffer_type,
+            input.memory_config());
     }
 
-    ttnn::operations::check_tensor(tensor_args.tmp_pow_sum, "moreh_clip_grad_norm_step1", "tmp_pow_sum");
+    const auto& tmp_pow_sum = tensor_args.tmp_pow_sum;
+    ttnn::operations::check_tensor(
+        tmp_pow_sum, "moreh_clip_grad_norm_step1", "tmp_pow_sum", {DataType::BFLOAT16, DataType::FLOAT32});
+    // Without fp32 dest accumulation the kernel never reconfigures data formats, so all its CBs share one.
+    TT_FATAL(
+        get_fp32_dest_acc_en(operation_attributes.compute_kernel_config) ||
+            tmp_pow_sum.dtype() == input_tensors.at(0).dtype(),
+        "moreh_clip_grad_norm_step1: tmp_pow_sum ({}) must match the inputs' dtype ({}) unless fp32_dest_acc_en is "
+        "set",
+        tmp_pow_sum.dtype(),
+        input_tensors.at(0).dtype());
 }
 
 void MorehClipGradNormStep1Operation::validate_on_program_cache_miss(
