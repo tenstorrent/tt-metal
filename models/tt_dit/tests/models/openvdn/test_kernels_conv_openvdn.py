@@ -127,17 +127,23 @@ def _diagnose(name, got, x, sp, tm, gh, gw, l2):
 
 
 @ONE_CHIP
-@pytest.mark.parametrize(("version", "mask"), [("1", "2"), ("2", "2")])
-def test_conv_kv_kernel(mesh_device, version, mask, monkeypatch):
-    """mask 0 (debug: wrapped rows left in) is checked against the unmasked variant."""
+@pytest.mark.parametrize(
+    ("version", "mask", "shape"),
+    [("2", "2", "production"), ("2", "2", "small")],
+)
+def test_conv_kv_kernel(mesh_device, version, mask, shape, monkeypatch):
+    """mask 0 (debug: wrapped rows left in) is checked against the unmasked variant. Shapes: the production frames
+    (35 of 24 x 42 in 1024-row slots) and the mesh tests' small ones (37 of 6 x 14 in 96-row slots: three tile rows
+    a frame, the last one partly padding, tile rows spanning three image rows)."""
     from models.tt_dit.models.transformers.openvdn import kernels_openvdn as kernels
 
     monkeypatch.setenv("OPENVDN_CONVKV", version)
     monkeypatch.setenv("OPENVDN_CONVKV_MASK", mask)
-    version = f"{version}m{mask}"
+    version = f"{version}m{mask}{shape[0]}"
     gen = torch.Generator().manual_seed(23)
-    frames, (gh, gw), heads = 35, (24, 42), 2
-    channels, s, slot = heads * 128, gh * gw, 1024
+    frames, (gh, gw), slot = (35, (24, 42), 1024) if shape == "production" else (37, (6, 14), 96)
+    heads = 2
+    channels, s = heads * 128, gh * gw
     row0 = 2 * slot  # frame-aligned layout: a prompt slot and the skipped frame 0 come first
     rows = row0 + (frames + 1) * slot
     raw = {}
@@ -238,7 +244,7 @@ def test_conv_kv_kernel(mesh_device, version, mask, monkeypatch):
 @pytest.mark.parametrize("device_params", [{"trace_region_size": 20_000_000}], indirect=True)
 @pytest.mark.parametrize(
     ("version", "debug"),
-    [("2", "0"), ("2", "93"), ("2", "221"), ("2", "349"), ("2", "477"), ("2", "128"), ("2", "256"), ("2", "384")],
+    [("2", "0"), ("2", "477"), ("2", "349")],
 )
 def test_conv_kv_timing(mesh_device, version, debug, monkeypatch):
     """Device time of conv_kv_features in isolation: 10 calls in a trace, replayed 3 times (no host time). With

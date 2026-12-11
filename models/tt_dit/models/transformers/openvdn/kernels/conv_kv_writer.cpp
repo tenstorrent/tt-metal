@@ -7,7 +7,7 @@
 // last tile row's pad) are zeroed in L1 first, so the features' pad rows are zero as the statistics expect.
 //
 // Compile-time args: frames, heads, RT, S, NG, then the tensor accessor args of the output.
-// Runtime args: output address, head, g0, a, n.
+// Common runtime args: output address. Runtime args: head, g0, a, n.
 
 #include <stdint.h>
 
@@ -31,11 +31,11 @@ void kernel_main() {
     constexpr uint32_t DEBUG = get_compile_time_arg_val(5);  // bit 7: no DRAM writes (timing experiment)
     constexpr auto out_args = TensorAccessorArgs<6>();
 
-    const uint32_t out_addr = get_arg_val<uint32_t>(0);
-    const uint32_t head = get_arg_val<uint32_t>(1);
-    const uint32_t g0 = get_arg_val<uint32_t>(2);
-    const uint32_t a = get_arg_val<uint32_t>(3);
-    const uint32_t n = get_arg_val<uint32_t>(4);
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t head = get_arg_val<uint32_t>(0);
+    const uint32_t g0 = get_arg_val<uint32_t>(1);
+    const uint32_t a = get_arg_val<uint32_t>(2);
+    const uint32_t n = get_arg_val<uint32_t>(3);
     const auto out = TensorAccessor(out_args, out_addr);
 
     for (uint32_t f = 0; f < frames; ++f) {
