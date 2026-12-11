@@ -34,7 +34,11 @@ class _Generator:
 
     def decode_forward(self, *args, page_tables_per_layer=None, **kwargs):
         self.calls.append("plain")
+        self.plain_inputs = (kwargs["tokens"].clone(), kwargs.get("start_pos"))
         return torch.full((kwargs["tokens"].shape[0],), 99, dtype=torch.int32)
+
+    def release_request(self, slot):
+        self.calls.append(("release", slot))
 
     def _apply_sampling_slot_remap(self, slot_remap):
         self.calls.append("remap")
@@ -286,3 +290,30 @@ def test_single_recapture_writes_to_the_null_block_and_restores_the_context(dfla
     feats = object()
     m._recapture_round_trace(feats, 64)
     assert events == [("pt", [0] * WIDTH), ("seed",), ("capture",), ("context", feats, 64)]
+
+
+def test_single_undrafted_verify_without_a_round_runs_the_plain_decode(dflash, monkeypatch):
+    """Near max_seq_len the session ends (no round fits); a verify with no drafts then gets column 0's token from the
+    plain decode instead of failing the request."""
+    m = _single(dflash, monkeypatch, blocks=WIDTH)
+    m._session = None
+    block = torch.tensor([[100] + [PLACEHOLDER] * K])
+    pos = torch.tensor([[MAX_LEN - 3 + i for i in range(K + 1)]])
+    sampling = types.SimpleNamespace(temperature=[0.0])
+    out = m.decode_forward(tokens=block, start_pos=pos, spec_mode="argmax_ids", num_valid_drafts=torch.tensor([0]),
+                           page_table=_pt(WIDTH).reshape(1, -1), sampling_params=sampling)  # fmt: skip
+    assert m.calls == ["plain"] and m._dflash.rounds == []
+    assert out.argmax_ids[0, 0] == 99 and (out.argmax_ids[0, 1:] == PLACEHOLDER).all()
+    tokens, start = m.plain_inputs
+    assert tokens.tolist() == [[100]] and start.tolist() == [MAX_LEN - 3]
+
+
+def test_release_request_releases_the_generator_slot(dflash, monkeypatch):
+    """The generator's release_request frees the request's sampling seed slot: both DFlash classes call it."""
+    m = _single(dflash, monkeypatch, blocks=2)
+    m.release_request(0)
+    assert ("release", 0) in m.calls
+    b, _ = _batched(dflash)
+    b._withheld = [False] * len(b._props)
+    b.release_request(3)
+    assert ("release", 3) in b.calls and b._props[3] is None

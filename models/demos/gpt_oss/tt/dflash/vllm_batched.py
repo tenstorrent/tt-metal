@@ -514,3 +514,5 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         slot = int(slot)
         if 0 <= slot < USERS:
             self._props[slot] = None
+        # the generator's per-slot state (the request's sampling seed); not the batch-1 class's session handling
+        GptOssForCausalLM.release_request(self, slot)
