@@ -33,6 +33,7 @@ from helpers.test_variant_parameters import (
     LOOP_FACTOR,
     NUM_FACES,
     PACK_UNTILIZE_BENCHMARK,
+    PACK_UNTILIZE_DATUM_SIZES,
     TILE_COUNT,
     TILE_DST_CT_OFFSET,
     generate_input_dim,
@@ -162,6 +163,14 @@ def test_pack_untilize(
             BlocksCalculationAlgorithm.Untilize,
         )
 
+    unpack_to_dest = (
+        # Match perf_fast_untilize: its Float32 baseline unpacks through
+        # SrcA and performs A2D datacopy instead of unpacking to Dest.
+        False
+        if benchmark == PackUntilizeBenchmark.FastUntilizeBaseline
+        else functional_unpack_to_dest
+    )
+
     test_config_kwargs = {
         "test_name": "sources/pack_untilize_test.cpp",
         "formats": formats,
@@ -177,6 +186,11 @@ def test_pack_untilize(
             NUM_FACES(4),
             TILE_COUNT(tile_cnt_A),
             LOOP_FACTOR(loop_factor),
+            *(
+                [PACK_UNTILIZE_DATUM_SIZES(formats, dest_acc, unpack_to_dest)]
+                if get_chip_architecture() == ChipArchitecture.BLACKHOLE
+                else []
+            ),
         ],
         "runtimes": [],
         "variant_stimuli": StimuliConfig(
@@ -191,13 +205,7 @@ def test_pack_untilize(
             sfpu=False,
         ),
         "dest_acc": dest_acc,
-        "unpack_to_dest": (
-            # Match perf_fast_untilize: its Float32 baseline unpacks through
-            # SrcA and performs A2D datacopy instead of unpacking to Dest.
-            False
-            if benchmark == PackUntilizeBenchmark.FastUntilizeBaseline
-            else functional_unpack_to_dest
-        ),
+        "unpack_to_dest": unpack_to_dest,
         "compile_time_formats": compile_time_formats,
     }
 
