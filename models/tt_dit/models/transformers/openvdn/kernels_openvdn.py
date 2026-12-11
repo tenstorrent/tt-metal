@@ -249,7 +249,7 @@ def delta_solve(
     # grid (row-major, as `_cores` lays them out) takes the main set's matrices `_split_work` deals it, or, past the
     # main cores, extra matrix `i - main_cores`. Buffer addresses go in as common args, set per call.
     key = (id(device), tuple(shape), None if shape2 is None else tuple(shape2), has_alpha, split, e_split, iterations, dst_split, stop, stats_l1 is not None,
-           _solve_skip(), _solve_one_init())
+           _solve_skip(), _solve_one_init(), _solve_group_seed())
     if key not in _solve_programs:
         _solve_programs[key] = (
             device,
@@ -283,6 +283,11 @@ def _solve_skip() -> int:
     """`OPENVDN_SOLVE_SKIP` (timing probes only, wrong results), in the iterations: 1 no matmuls, 2 no SFPU splits,
     4 no DST seeds, 8 no packs."""
     return int(os.environ.get("OPENVDN_SOLVE_SKIP", "0"))
+
+
+def _solve_group_seed() -> bool:
+    """`OPENVDN_SOLVE_GROUP_SEED=1`: a half block's DST seed copies grouped by buffer (one copy init per group)."""
+    return os.environ.get("OPENVDN_SOLVE_GROUP_SEED", "0") == "1"
 
 
 def _solve_one_init() -> bool:
@@ -349,7 +354,7 @@ def _delta_solve_program(
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
             compile_time_args=[iterations, int(has_alpha), int(split), int(e_split)] + place
-            + [int(dst_split), int(stop), _solve_skip(), int(_solve_one_init())],
+            + [int(dst_split), int(stop), _solve_skip(), int(_solve_one_init()), int(_solve_group_seed())],
             runtime_args=ttnn.RuntimeArgs(),
             config=_compute_config([0, 1, 2, 3, 6, 7, 20], _fidelity("solve", ttnn.MathFidelity.HiFi4)),
         ),

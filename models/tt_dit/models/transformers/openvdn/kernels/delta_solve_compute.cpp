@@ -90,11 +90,14 @@ namespace {
 
 constexpr uint32_t NT = 4;  // tiles per side
 constexpr uint32_t TILES = NT * NT;
-// Timing probes only (wrong results), in the iterations: 1 no matmuls, 2 no SFPU splits, 4 no DST seeds, 8 no packs.
+// Timing probes only (wrong results), in the iterations: 1 no matmuls, 2 no SFPU splits, 4 no DST seeds, 8 no packs,
+// 16 no seeds of E, 32 no seeds of X.
 constexpr uint32_t SKIP = get_compile_time_arg_val(9);
 // ONE_INIT: a half block's three split products share one matmul init and format reconfig (all operands are bf16
 // tiles of the same shape, so the init is the same; only the buffers differ, and each call names them).
 constexpr bool ONE_INIT = get_compile_time_arg_val(10) != 0;
+// GROUP_SEED: a half block's seed copies grouped by source buffer, one reconfig + copy init per group.
+constexpr bool GROUP_SEED = get_compile_time_arg_val(11) != 0;
 
 // fp32 inputs and work buffers (unpacked to DST)
 constexpr uint32_t cb_a = 0;
@@ -353,8 +356,20 @@ void kernel_main() {
             for (uint32_t i = 0; i < NT; ++i) {
                 for (uint32_t h = 0; h < 2; ++h) {
                     tile_regs_acquire();
-                    for (uint32_t c = 0; c < 2; ++c) {
-                        seed_to(cb_const, i == 2 * h + c ? IDENTITY : ZEROS, c);
+                    if constexpr ((SKIP & 16) == 0) {
+                        if constexpr (GROUP_SEED) {
+                            if constexpr ((SKIP & 4) == 0) {
+                                reconfig_data_format_srca(cb_const);
+                                copy_init(cb_const);
+                                for (uint32_t c = 0; c < 2; ++c) {
+                                    copy_tile(cb_const, i == 2 * h + c ? IDENTITY : ZEROS, c);
+                                }
+                            }
+                        } else {
+                            for (uint32_t c = 0; c < 2; ++c) {
+                                seed_to(cb_const, i == 2 * h + c ? IDENTITY : ZEROS, c);
+                            }
+                        }
                     }
                     split_matmul_half(cb_m_hi, cb_m_lo, x_hi, x_lo, i, h);
                     if (!stop) {
@@ -387,9 +402,26 @@ void kernel_main() {
             for (uint32_t i = 0; i < NT; ++i) {
                 for (uint32_t h = 0; h < 2; ++h) {
                     tile_regs_acquire();
-                    for (uint32_t c = 0; c < 2; ++c) {
-                        seed_to(x_hi, i * NT + 2 * h + c, c);
-                        seed_to(xlo32, i * NT + 2 * h + c, 2 + c);
+                    if constexpr ((SKIP & 32) == 0) {
+                        if constexpr (GROUP_SEED) {
+                            if constexpr ((SKIP & 4) == 0) {
+                                reconfig_data_format_srca(x_hi);
+                                copy_init(x_hi);
+                                for (uint32_t c = 0; c < 2; ++c) {
+                                    copy_tile(x_hi, i * NT + 2 * h + c, c);
+                                }
+                                reconfig_data_format_srca(xlo32);
+                                copy_init(xlo32);
+                                for (uint32_t c = 0; c < 2; ++c) {
+                                    copy_tile(xlo32, i * NT + 2 * h + c, 2 + c);
+                                }
+                            }
+                        } else {
+                            for (uint32_t c = 0; c < 2; ++c) {
+                                seed_to(x_hi, i * NT + 2 * h + c, c);
+                                seed_to(xlo32, i * NT + 2 * h + c, 2 + c);
+                            }
+                        }
                     }
                     if constexpr (e_split) {
                         split_matmul_half(x_hi, x_lo, cb_e_hi, cb_e_lo, i, h);
