@@ -21,8 +21,8 @@ include(cmake/dependencies.cmake)
 add_compile_options("$<$<CXX_COMPILER_ID:Clang>:-Wno-c++11-narrowing>")
 add_compile_options("$<$<CXX_COMPILER_ID:GNU>:-Wno-narrowing>")
 
-# Character-level Shakespeare text at data/shakespeare.txt, read by the *_char training configs, the tokenizer
-# step of the CI training runs and nano_gpt_test.
+# Character-level Shakespeare text at data/shakespeare.txt, read by the *_char training configs and the tokenizer
+# step of the CI training runs.
 set(SHAKESPEARE_URL "https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt")
 set(SHAKESPEARE_FILE "${CMAKE_SOURCE_DIR}/data/shakespeare.txt")
 
