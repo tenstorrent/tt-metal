@@ -30,7 +30,6 @@ from PIL import Image
 
 import ttnn
 from models.perf.benchmarking_utils import BenchmarkProfiler
-
 from models.tt_dit.models.transformers.minimax_h3.attention_minimax_h3 import prepare_rope_tables
 from models.tt_dit.models.transformers.openvdn.transformer_block_openvdn import OpenVDNTransformerBlock
 from models.tt_dit.pipelines.minimax_h3.packing import MINIMAX_H3_FPS, resolve_canvas_size
@@ -136,9 +135,7 @@ def test_openvdn_block_performance(mesh_device: ttnn.MeshDevice, traced: bool) -
 
     _, layout = layouts(num_text=BLOCK_TEXT, num_audio=BLOCK_AUDIO, num_frames=BLOCK_FRAMES, grid=BLOCK_GRID)
     packing = Packing(mesh_device, layout)
-    position_ids, token_tags, timestep_indices = packed_layout(
-        BLOCK_TEXT, BLOCK_AUDIO, BLOCK_VIDEO, grid_hw=BLOCK_GRID
-    )
+    position_ids, token_tags, timestep_indices = packed_layout(BLOCK_TEXT, BLOCK_AUDIO, BLOCK_VIDEO, grid_hw=BLOCK_GRID)
     cos, sin = MiniMaxH3RotaryPosEmbed(rope_freq_dim=ROPE_FREQ_DIM, rope_theta=ROPE_THETA)(position_ids)
     tt_cos, tt_sin = packing.upload_rope(prepare_rope_tables(cos, sin, HEAD_DIM), mesh_device)
     num_timesteps = int(timestep_indices.max().item()) + 1

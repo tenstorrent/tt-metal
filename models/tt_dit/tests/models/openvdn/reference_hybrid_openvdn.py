@@ -84,9 +84,9 @@ class FrameKDAAlpha(nn.Module):
         self.down = nn.Linear(hidden_size, head_dim, bias=False)
         self.up = nn.Linear(head_dim, num_heads * head_dim, bias=False)
         self.A_log = nn.Parameter(torch.log(torch.empty(num_heads).uniform_(1, 16)))
-        dt = torch.exp(
-            torch.rand(num_heads * head_dim) * (math.log(0.1) - math.log(0.001)) + math.log(0.001)
-        ).clamp(min=1e-4)
+        dt = torch.exp(torch.rand(num_heads * head_dim) * (math.log(0.1) - math.log(0.001)) + math.log(0.001)).clamp(
+            min=1e-4
+        )
         self.dt_bias = nn.Parameter(dt + torch.log(-torch.expm1(-dt)))
 
     def forward(self, frame_mean_x):  # [F, hidden] -> [F, H, d_k] fp32
@@ -193,7 +193,16 @@ class BidirectionalLinearBranch(nn.Module):
         return self.alpha(xv.view(num_frames, tokens_per_frame, -1).mean(dim=1, dtype=torch.float32))
 
     def forward(
-        self, xv, num_frames, tokens_per_frame, bounds, qkv_raw, frame_size, skip_ends=True, text_x=None, text_qkv_raw=None
+        self,
+        xv,
+        num_frames,
+        tokens_per_frame,
+        bounds,
+        qkv_raw,
+        frame_size,
+        skip_ends=True,
+        text_x=None,
+        text_qkv_raw=None,
     ):
         """xv [F*S, hidden], qkv_raw raw q/k/v [F*S, H, d] -> readout [F*S, H*d] (gated, normed; zero on the anchor
         frames when skip_ends)."""
@@ -221,9 +230,7 @@ class BidirectionalLinearBranch(nn.Module):
         heads, head_dim = self.num_heads, self.head_dim
         shape_per_frame = (num_frames, tokens_per_frame, heads, head_dim)
 
-        query, key, value = (
-            self.feature(t, p, num_frames, frame_size) for t, p in zip(qkv_raw, ("q", "k", "v"))
-        )
+        query, key, value = (self.feature(t, p, num_frames, frame_size) for t, p in zip(qkv_raw, ("q", "k", "v")))
         query_by_frame = query.view(shape_per_frame)
         key_by_frame = key.view(shape_per_frame).permute(0, 2, 1, 3)
         value_by_frame = value.view(shape_per_frame).permute(0, 2, 1, 3)

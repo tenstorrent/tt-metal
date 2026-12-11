@@ -50,7 +50,9 @@ class WindowLayout:
         return self.video_start + self.num_frames * self.tokens_per_frame
 
 
-def window_groups(layout: WindowLayout, bounds: Sequence[Range], anchor_frames: str = "both") -> list[tuple[Range, list[Range]]]:
+def window_groups(
+    layout: WindowLayout, bounds: Sequence[Range], anchor_frames: str = "both"
+) -> list[tuple[Range, list[Range]]]:
     """`(query rows, key row ranges)` per group; the query ranges partition the sequence. Key order follows the
     reference: globals, the window's frames, then anchor columns outside the window."""
     vs, ve, f_count, s = layout.video_start, layout.video_end, layout.num_frames, layout.tokens_per_frame
@@ -253,9 +255,7 @@ class WindowSoftmax:
         )
         self.dense_compute = compute_config
 
-    def __call__(
-        self, q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, q_global: ttnn.Tensor | None
-    ) -> ttnn.Tensor:
+    def __call__(self, q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, q_global: ttnn.Tensor | None) -> ttnn.Tensor:
         """`q_global`: q's first `global_rows` rows `[1, H, g, d]` on the first SP device, None without global rows
         (a slice of q in the head layout is slow, so the caller makes them from its row-major projection)."""
         out, k_all, v_all = self.ring_sdpa(q, k, v, self.block_mask, self.block_counts)
@@ -268,7 +268,8 @@ class WindowSoftmax:
             qg = ttnn.pad(qg, [(0, 0), (0, 0), (0, self.split_rows - g), (0, 0)], 0.0)
         qg = ttnn.mesh_partition(qg, dim=2, cluster_axis=self.sp_axis)
         keys, values = (
-            kernels.copy_rows(local, gathered, row_tiles=self.slot_tiles) for local, gathered in ((k, k_all), (v, v_all))
+            kernels.copy_rows(local, gathered, row_tiles=self.slot_tiles)
+            for local, gathered in ((k, k_all), (v, v_all))
         )
         if keys.shape[2] != total:  # a capacity-sized gather pair
             keys, values = (ttnn.slice(t, [0, 0, 0, 0], [1, heads, total, dim]) for t in (keys, values))

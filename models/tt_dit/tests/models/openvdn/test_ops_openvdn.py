@@ -24,15 +24,7 @@ import ttnn
 from models.tt_dit.models.transformers.openvdn import kernels_openvdn as kernels
 from models.tt_dit.models.transformers.openvdn import linear_ops_openvdn as ops
 from models.tt_dit.tests.models.openvdn import reference_openvdn as ref
-from models.tt_dit.tests.models.openvdn.common import (
-    BF16_PCC,
-    BF16_RMSE,
-    CHUNK,
-    FP32_PCC,
-    FP32_RMSE,
-    RADIUS,
-    check,
-)
+from models.tt_dit.tests.models.openvdn.common import BF16_PCC, BF16_RMSE, CHUNK, FP32_PCC, FP32_RMSE, RADIUS, check
 from models.tt_dit.tests.models.openvdn.reference_hybrid_openvdn import LinearAttentionSepConv
 from models.tt_dit.utils import tensor
 
@@ -68,7 +60,7 @@ def _keys(shape: tuple[int, ...], kind: str, gen: torch.Generator) -> torch.Tens
 def _stats(f: int, h: int, s: int, kind: str, gen: torch.Generator):
     key = _keys((f, h, s, HEAD_DIM), kind, gen)
     value = torch.randn(f, h, s, HEAD_DIM, generator=gen).bfloat16()
-    beta = (torch.full((f, h, s), 0.99) if kind == "strong" else torch.sigmoid(torch.randn(f, h, s, generator=gen)))
+    beta = torch.full((f, h, s), 0.99) if kind == "strong" else torch.sigmoid(torch.randn(f, h, s, generator=gen))
     return key, value, beta.bfloat16()
 
 

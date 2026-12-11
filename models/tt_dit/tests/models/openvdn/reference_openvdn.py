@@ -132,9 +132,7 @@ def window_softmax(
         lo, hi = max(bounds[frame][0], 0), min(bounds[frame][1], num_frames - 1)
         if anchor_frames in ("rows", "both") and frame in (0, num_frames - 1):
             lo, hi = 0, num_frames - 1
-        extra = [
-            f for f in ((0, num_frames - 1) if anchor_frames in ("columns", "both") else ()) if not lo <= f <= hi
-        ]
+        extra = [f for f in ((0, num_frames - 1) if anchor_frames in ("columns", "both") else ()) if not lo <= f <= hi]
         window_key = torch.cat(
             [global_key, video_key[lo : hi + 1].reshape(-1, heads, head_dim)]
             + [video_key[f].reshape(-1, heads, head_dim) for f in extra]

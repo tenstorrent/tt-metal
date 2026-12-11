@@ -22,7 +22,15 @@ import ttnn
 from models.tt_dit.models.transformers.openvdn.linear_branch_openvdn import OpenVDNLinearBranch
 from models.tt_dit.tests.models.minimax_h3.common import REAL_BLOCK_CONFIG
 from models.tt_dit.tests.models.openvdn import reference_hybrid_openvdn as ref_h
-from models.tt_dit.tests.models.openvdn.common import BF16_PCC, BF16_RMSE, FP32_PCC, FP32_RMSE, bf16, check, round_params
+from models.tt_dit.tests.models.openvdn.common import (
+    BF16_PCC,
+    BF16_RMSE,
+    FP32_PCC,
+    FP32_RMSE,
+    bf16,
+    check,
+    round_params,
+)
 from models.tt_dit.utils import tensor
 
 HIDDEN = REAL_BLOCK_CONFIG["hidden_size"]

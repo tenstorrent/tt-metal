@@ -199,7 +199,9 @@ class OpenVDNLinearBranch(Module):
         return ops.cached(
             self.mesh_device,
             ("readout_rows", rows, width),
-            lambda: ttnn.zeros([1, 1, rows, width], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.mesh_device),
+            lambda: ttnn.zeros(
+                [1, 1, rows, width], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.mesh_device
+            ),
         )
 
     # ------------------------------------------------------------------ pieces
@@ -225,7 +227,10 @@ class OpenVDNLinearBranch(Module):
         else:
             channels = tokens.shape[-1]
             sp = ops.constant(
-                self.mesh_device, ("unit_tap", channels), lambda: torch.ones(1, 1, ttnn.TILE_SIZE, channels), ttnn.float32
+                self.mesh_device,
+                ("unit_tap", channels),
+                lambda: torch.ones(1, 1, ttnn.TILE_SIZE, channels),
+                ttnn.float32,
             )
             tm, kernel = None, 1
         y = kernels.conv_spatial(

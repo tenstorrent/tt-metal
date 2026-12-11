@@ -89,6 +89,7 @@ def resolve_openvdn_preset(mesh_shape: tuple[int, ...]) -> dict:
         raise ValueError(f"no OpenVDN preset for mesh shape {tuple(mesh_shape)}; known shapes are {list(_PRESETS_BH)}")
     return dict(preset)
 
+
 # The transform configuration this port implements (`stage-*/diffusers/config.json`, `vdn.transform`).
 _SUPPORTED_TRANSFORM = {
     "anchor_frames": "both",

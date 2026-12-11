@@ -162,9 +162,27 @@ def delta_solve(
     for x32, x_hi, x_lo in ((7, 10, 11), (20, 21, 22)):  # X, two sets
         cbs += [_cb(x32, f32, 16, cores), _cb(x_hi, bf16, 16, cores), _cb(x_lo, bf16, 16, cores)]
     kernels = [
-        _kernel("delta_solve_reader", cores, [int(has_alpha)] + generic_op.accessor_args(a, b, alpha, constants), reader_rt, ttnn.ReaderConfigDescriptor()),
-        _kernel("delta_solve_writer", cores, [int(has_alpha)] + generic_op.accessor_args(transition, injection), writer_rt, ttnn.WriterConfigDescriptor()),
-        _kernel("delta_solve_compute", cores, [iterations, int(has_alpha)], compute_rt, _compute_config([0, 1, 2, 3, 6, 7, 20])),
+        _kernel(
+            "delta_solve_reader",
+            cores,
+            [int(has_alpha)] + generic_op.accessor_args(a, b, alpha, constants),
+            reader_rt,
+            ttnn.ReaderConfigDescriptor(),
+        ),
+        _kernel(
+            "delta_solve_writer",
+            cores,
+            [int(has_alpha)] + generic_op.accessor_args(transition, injection),
+            writer_rt,
+            ttnn.WriterConfigDescriptor(),
+        ),
+        _kernel(
+            "delta_solve_compute",
+            cores,
+            [iterations, int(has_alpha)],
+            compute_rt,
+            _compute_config([0, 1, 2, 3, 6, 7, 20]),
+        ),
     ]
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     io = [a, b, alpha, constants] + ([transition] if has_alpha else []) + [injection]
@@ -222,8 +240,16 @@ def frame_scan(
     for s32, s_hi, s_lo in ((7, 10, 11), (20, 21, 22)):  # state block, two sets
         cbs += [_cb(s32, f32, 4, core_set), _cb(s_hi, bf16, 4, core_set), _cb(s_lo, bf16, 4, core_set)]
     kernels = [
-        _kernel("frame_scan_reader", core_set, [int(has_start)] + generic_op.accessor_args(transition, injection, start), reader_rt, ttnn.ReaderConfigDescriptor()),
-        _kernel("frame_scan_writer", core_set, generic_op.accessor_args(prefix), writer_rt, ttnn.WriterConfigDescriptor()),
+        _kernel(
+            "frame_scan_reader",
+            core_set,
+            [int(has_start)] + generic_op.accessor_args(transition, injection, start),
+            reader_rt,
+            ttnn.ReaderConfigDescriptor(),
+        ),
+        _kernel(
+            "frame_scan_writer", core_set, generic_op.accessor_args(prefix), writer_rt, ttnn.WriterConfigDescriptor()
+        ),
         _kernel("frame_scan_compute", core_set, [int(has_start)], compute_rt, _compute_config([0, 1, 2, 6, 7, 20])),
     ]
     program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
@@ -292,8 +318,20 @@ def conv_spatial(
         _cb(16, ttnn.float32, 2, core_set),  # out
     ]
     kernels = [
-        _kernel("conv_spatial_reader", core_set, [kernel, gh, gw, c_tiles] + generic_op.accessor_args(x, weights), reader_rt, ttnn.ReaderConfigDescriptor()),
-        _kernel("conv_spatial_writer", core_set, [heads, rt] + generic_op.accessor_args(out), writer_rt, ttnn.WriterConfigDescriptor()),
+        _kernel(
+            "conv_spatial_reader",
+            core_set,
+            [kernel, gh, gw, c_tiles] + generic_op.accessor_args(x, weights),
+            reader_rt,
+            ttnn.ReaderConfigDescriptor(),
+        ),
+        _kernel(
+            "conv_spatial_writer",
+            core_set,
+            [heads, rt] + generic_op.accessor_args(out),
+            writer_rt,
+            ttnn.WriterConfigDescriptor(),
+        ),
         _kernel("conv_spatial_compute", core_set, [taps], compute_rt, _compute_config([0])),
     ]
     ttnn.generic_op([x, weights, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
@@ -357,7 +395,13 @@ def readout(
         _cb(16, f32, 2, core_set),  # out
     ]
     kernels = [
-        _kernel("readout_reader", core_set, generic_op.accessor_args(query, hi, lo, weight_rows, ones), reader_rt, ttnn.ReaderConfigDescriptor()),
+        _kernel(
+            "readout_reader",
+            core_set,
+            generic_op.accessor_args(query, hi, lo, weight_rows, ones),
+            reader_rt,
+            ttnn.ReaderConfigDescriptor(),
+        ),
         _kernel("readout_writer", core_set, generic_op.accessor_args(out), writer_rt, ttnn.WriterConfigDescriptor()),
         _kernel("readout_compute", core_set, [], compute_rt, _compute_config([3, 6, 7, 10])),
     ]
@@ -470,9 +514,23 @@ def conv_temporal_features(
     ]
     flags = [int(temporal), int(l2), c_tiles]
     kernels = [
-        _kernel("conv_temporal_reader", core_set, flags + [int(rows is not None)] + generic_op.accessor_args(y, w, ones), reader_rt, ttnn.ReaderConfigDescriptor()),
-        _kernel("conv_temporal_writer", core_set, generic_op.accessor_args(out), writer_rt, ttnn.WriterConfigDescriptor()),
-        _kernel("conv_temporal_compute", core_set, flags, compute_rt, _compute_config(([0] if y.dtype == f32 else []) + [1, 3, 6, 7])),
+        _kernel(
+            "conv_temporal_reader",
+            core_set,
+            flags + [int(rows is not None)] + generic_op.accessor_args(y, w, ones),
+            reader_rt,
+            ttnn.ReaderConfigDescriptor(),
+        ),
+        _kernel(
+            "conv_temporal_writer", core_set, generic_op.accessor_args(out), writer_rt, ttnn.WriterConfigDescriptor()
+        ),
+        _kernel(
+            "conv_temporal_compute",
+            core_set,
+            flags,
+            compute_rt,
+            _compute_config(([0] if y.dtype == f32 else []) + [1, 3, 6, 7]),
+        ),
     ]
     ttnn.generic_op([y, w, ones, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
     return out

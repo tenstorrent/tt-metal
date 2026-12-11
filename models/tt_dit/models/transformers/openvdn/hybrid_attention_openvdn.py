@@ -355,7 +355,9 @@ class OpenVDNHybridAttention(MiniMaxH3Attention):
         )
         return out, buffer_k, buffer_v
 
-    def _row_inputs(self, x_local: ttnn.Tensor, layout: HybridLayout, geo: AlignedGeometry) -> tuple[RowInputs, ttnn.Tensor]:
+    def _row_inputs(
+        self, x_local: ttnn.Tensor, layout: HybridLayout, geo: AlignedGeometry
+    ) -> tuple[RowInputs, ttnn.Tensor]:
         """The linear branch's per-row projections on this device's rows `x_local` `[1, 1, N / SP, hidden]`:
         `RowInputs` (beta gathered to the whole sequence, a few columns wide; per-frame means as a 0/1 frame-selector
         matmul on the local rows, exact bf16 products summed in fp32, partial sums added over SP) and the output gate
@@ -364,7 +366,9 @@ class OpenVDNHybridAttention(MiniMaxH3Attention):
         beta = self._gather(
             ttnn.sigmoid(branch.beta_proj(x_local)), dim=2, mesh_axis=self.sp_mesh_axis, factor=self.sp_factor
         )
-        sums = ttnn.matmul(self._frame_selector(layout, geo), x_local, dtype=ttnn.float32, compute_kernel_config=self.gate_config)
+        sums = ttnn.matmul(
+            self._frame_selector(layout, geo), x_local, dtype=ttnn.float32, compute_kernel_config=self.gate_config
+        )
         sums = self._gather(sums, dim=1, mesh_axis=self.sp_mesh_axis, factor=self.sp_factor)
         sums = ttnn.sum(sums, dim=1, keepdim=True)
         sums = ttnn.slice(sums, [0, 0, 0, 0], [1, 1, layout.num_frames, sums.shape[-1]])
