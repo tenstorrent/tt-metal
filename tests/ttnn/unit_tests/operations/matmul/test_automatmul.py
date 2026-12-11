@@ -90,6 +90,37 @@ def test_automatmul_forced_paths(device, M, plan):
     run(device, M, 2560, 4160, "bf8", "LoFi", ttnn.DRAM_MEMORY_CONFIG, plan=plan)
 
 
+def test_automatmul_debug_hook_program_key(device):
+    """a kernel-define-only debug hook (TOUT=reconf: AMM_OUT_RECONF on the BANDS compute kernel, the same launch, the
+    same output) must not share the unforced call's program-cache entry (native_launch_hash carries the hook table;
+    without it a forced call in one process reran the unforced program). One weight, one activation for every call."""
+    from ttnn._experimental.automatmul import _debug
+
+    M, K, N = 128, 2560, 4160
+    torch.manual_seed(0)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    w = ttnn.experimental.automatmul.prepare_weight(device, w_t, dtype=ttnn.bfloat8_b, math_fidelity="LoFi")
+    a_t = torch.randn(1, 1, M, K) * 0.5
+    a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    ref = a_t.float() @ w_t.float()
+
+    def call():
+        y = ttnn.experimental.automatmul.matmul(a, w, plan="BANDS")
+        p = pcc(ttnn.to_torch(y).float(), ref)
+        ttnn.deallocate(y)
+        assert p >= PCC["bf8"], f"PCC {p:.5f}"
+        return device.num_program_cache_entries()
+
+    call()
+    assert w.last_info.get("mode") == "BANDS", w.last_info
+    n0 = call()  # warm: the unforced call hits its own entry
+    with _debug.force(TOUT="reconf"):
+        n1 = call()
+    assert n1 > n0, "the forced call reused the unforced call's program (the hook is not in the program key)"
+    assert call() == n1, "the unforced call missed its own entry after the forced one"
+    ttnn.deallocate(a)
+
+
 @pytest.mark.parametrize("M, P", [(96, 2), (320, 3), (1024, 7)])
 def test_automatmul_uneven_bands(device, M, P):
     """BANDS with a band count that does not divide the row tiles (the last band short)"""
