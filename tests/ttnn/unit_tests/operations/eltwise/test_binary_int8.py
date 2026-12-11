@@ -293,6 +293,52 @@ def test_sub_mul_int8_post_activation_cast_chains(device, ttnn_op, torch_op, cha
     assert torch.equal(golden_tensor, torch_output_tensor)
 
 
+@pytest.mark.parametrize("scalar_first", [False, True])
+@pytest.mark.parametrize("chain", POST_ACTIVATION_CHAINS)
+@pytest.mark.parametrize("ttnn_op, torch_op", SUB_MUL_OPS)
+def test_sub_mul_int8_integral_float_scalar_post_activation_chain(device, ttnn_op, torch_op, chain, scalar_first):
+    values = torch.arange(-128, 128, dtype=torch.int32)
+    torch_input_tensor_a = values.reshape(8, 32).to(torch.int8).contiguous()
+    a = _to_device(torch_input_tensor_a, device)
+    golden_function = ttnn.get_golden_function(ttnn_op)
+    for scalar in (2.0, 100.0):
+        scalar_tensor = torch.tensor(int(scalar), dtype=torch.int8)
+        if scalar_first:
+            torch_output_tensor = torch_op(scalar_tensor, torch_input_tensor_a)
+        else:
+            torch_output_tensor = torch_op(torch_input_tensor_a, scalar_tensor)
+        for activation in chain:
+            torch_output_tensor = TORCH_ACTIVATIONS[activation](torch_output_tensor)
+
+        operands = (scalar, a) if scalar_first else (a, scalar)
+        output_tensor = ttnn_op(*operands, activations=list(chain))
+        assert output_tensor.dtype == ttnn.int8
+        assert torch.equal(ttnn.to_torch(output_tensor), torch_output_tensor), f"scalar={scalar}"
+
+        golden_operands = (scalar, torch_input_tensor_a) if scalar_first else (torch_input_tensor_a, scalar)
+        golden_tensor = golden_function(*golden_operands, activations=list(chain))
+        assert torch.equal(golden_tensor, torch_output_tensor), f"golden scalar={scalar}"
+
+
+MISMATCHED_SOURCE_CHAINS = [
+    # The lane holds an integer. FLOAT32 to FLOAT32 does nothing and FLOAT32 to INT32 reads the integer as a float.
+    [_cast(ttnn.float32, ttnn.float32), _cast(ttnn.float32, ttnn.int32)],
+    # The lane holds an integer. UINT16 is neither INT32 nor the input dtype.
+    [_cast(ttnn.uint16, ttnn.float32), _cast(ttnn.float32, ttnn.int32)],
+    # The lane holds a float. INT32 to INT32 reads the float as an integer.
+    [_cast(ttnn.int32, ttnn.float32), _cast(ttnn.int32, ttnn.int32)],
+]
+
+
+@pytest.mark.parametrize("chain", MISMATCHED_SOURCE_CHAINS)
+@pytest.mark.parametrize("ttnn_op", [ttnn.subtract, ttnn.multiply])
+def test_sub_mul_int8_rejects_post_activation_cast_from_mismatched_source(device, expect_error, ttnn_op, chain):
+    a = _to_device(torch.ones((1, 1, 32, 32), dtype=torch.int8), device)
+    b = _to_device(torch.ones((1, 1, 32, 32), dtype=torch.int8), device)
+    with expect_error(RuntimeError, r"Post activation cast from .* is not valid here"):
+        ttnn_op(a, b, activations=chain)
+
+
 @pytest.mark.parametrize(
     "cast_dtype", [ttnn.DataType.UINT16, ttnn.DataType.UINT32, ttnn.DataType.UINT8, ttnn.DataType.BFLOAT8_B]
 )

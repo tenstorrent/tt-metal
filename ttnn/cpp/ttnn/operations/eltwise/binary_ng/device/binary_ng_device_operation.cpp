@@ -421,6 +421,19 @@ void BinaryNgDeviceOperation::validate_on_program_cache_miss(
                     "only to the input dtype {}, or through FLOAT32 or BFLOAT16 and back to INT32.",
                     target_dtype.value_or(DataType::INVALID),
                     input_tensor_a.dtype());
+                if (target_dtype != input_tensor_a.dtype()) {
+                    const auto source_dtype = unary::utils::typecast_source_dtype(activation);
+                    TT_FATAL(
+                        source_dtype.has_value() && (lane_is_float ? tt::tt_metal::is_floating_point(*source_dtype)
+                                                                   : (*source_dtype == DataType::INT32 ||
+                                                                      *source_dtype == input_tensor_a.dtype())),
+                        "Post activation cast from {} is not valid here for 8-bit subtract and multiply. The value "
+                        "is {} at this point. A cast must read {}.",
+                        source_dtype.value_or(DataType::INVALID),
+                        lane_is_float ? "floating-point" : "an integer",
+                        lane_is_float ? std::string{"a floating-point dtype"}
+                                      : fmt::format("INT32 or the input dtype {}", input_tensor_a.dtype()));
+                }
                 lane_dtype = target_dtype;
             } else {
                 TT_FATAL(
