@@ -514,28 +514,42 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewTiledProgramFactory::create_
     };
 }
 
+bool reshape_tiled_rows_layout(const Tensor& tensor) {
+    using tt::constants::TILE_HEIGHT;
+    using tt::constants::TILE_WIDTH;
+    if (tensor.layout() != Layout::TILE) {
+        return false;
+    }
+    const auto& tile = tensor.tensor_spec().tile();
+    const auto tile_shape = tile.get_tile_shape();
+    const auto face_shape = tile.get_face_shape();
+    const auto& in = tensor.logical_shape();
+    const auto& padded = tensor.padded_shape();
+    return tile_shape[0] == TILE_HEIGHT && tile_shape[1] == TILE_WIDTH && face_shape[0] == 16 && face_shape[1] == 16 &&
+           in.rank() >= 2 && padded.rank() == in.rank() && padded[-1] == tt::round_up(in[-1], TILE_WIDTH) &&
+           padded[-2] == tt::round_up(in[-2], TILE_HEIGHT);
+}
+
 bool reshape_view_tiled_keeps_last_dim(const ReshapeViewParams& operation_attributes, const Tensor& input) {
+    return reshape_view_tiled_keeps_last_dim(
+        input, operation_attributes.logical_output_shape, operation_attributes.padded_output_shape);
+}
+
+bool reshape_view_tiled_keeps_last_dim(
+    const Tensor& input, const ttnn::Shape& output_shape, const ttnn::Shape& output_padded_shape) {
     using tt::constants::TILE_HEIGHT;
     using tt::constants::TILE_WIDTH;
     const auto& in = input.logical_shape();
-    const auto& out = operation_attributes.logical_output_shape;
-    if (input.layout() != Layout::TILE || in.rank() != 3 || out.rank() != 3 || in[-1] != out[-1] || in[-2] == 0 ||
-        out[-2] == 0 || static_cast<uint64_t>(in[-3]) * in[-2] != static_cast<uint64_t>(out[-3]) * out[-2]) {
-        return false;
-    }
-    const auto& tile = input.tensor_spec().tile();
-    const auto tile_shape = tile.get_tile_shape();
-    const auto face_shape = tile.get_face_shape();
-    if (tile_shape[0] != TILE_HEIGHT || tile_shape[1] != TILE_WIDTH || face_shape[0] != 16 || face_shape[1] != 16) {
+    const auto& out = output_shape;
+    if (in.rank() != 3 || out.rank() != 3 || in[-1] != out[-1] || in[-2] == 0 || out[-2] == 0 ||
+        static_cast<uint64_t>(in[-3]) * in[-2] != static_cast<uint64_t>(out[-3]) * out[-2]) {
         return false;
     }
     // The kernels index tiles assuming each of the last two dims is padded to
     // whole tiles only.
-    const auto& in_padded = input.padded_shape();
-    const auto& out_padded = operation_attributes.padded_output_shape;
-    return in_padded.rank() == 3 && out_padded.rank() == 3 && in_padded[-1] == tt::round_up(in[-1], TILE_WIDTH) &&
-           in_padded[-2] == tt::round_up(in[-2], TILE_HEIGHT) && out_padded[-1] == tt::round_up(out[-1], TILE_WIDTH) &&
-           out_padded[-2] == tt::round_up(out[-2], TILE_HEIGHT);
+    return reshape_tiled_rows_layout(input) && output_padded_shape.rank() == 3 &&
+           output_padded_shape[-1] == tt::round_up(out[-1], TILE_WIDTH) &&
+           output_padded_shape[-2] == tt::round_up(out[-2], TILE_HEIGHT);
 }
 
 namespace {

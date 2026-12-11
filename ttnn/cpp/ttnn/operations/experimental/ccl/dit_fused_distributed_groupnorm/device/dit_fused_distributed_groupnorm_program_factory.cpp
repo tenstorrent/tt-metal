@@ -342,9 +342,9 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
         uint32_t device_index = 0;
         uint32_t num_targets_forward = 0;
         uint32_t num_targets_backward = 0;
-        // First stats page this axis's forwarder writes; it gets this as its
-        // forwarder_index, so its pages are page_offset + device_index
-        // (num_chunks_per_device == 1, max_rounds == 1).
+        // First stats page this axis's forwarder writes, so its pages are
+        // page_offset + device_index (num_chunks_per_device == 1,
+        // max_rounds == 1).
         uint32_t page_offset = 0;
     };
     std::vector<AxisExchange> exchanges;
@@ -799,10 +799,7 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
             packet_cb_id,
             reserved_packet_header_cb_id,
             ex.ring_size,
-            // forwarder_index. The kernel writes page device_index *
-            // num_chunks_per_device + forwarder_index * max_rounds, so this
-            // places the axis's pages at page_offset.
-            ex.page_offset,
+            0u,           // forwarder_index, the only forwarder on this axis
             1u,           // num_forwarders on this axis
             num_masters,  // group_size (masters coalesced by this forwarder)
             max_rounds,
@@ -810,6 +807,7 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
             num_chunks_per_device,
             arrival_sem_ids[f],
             go_sem_ids[f],
+            ex.page_offset,
         };
         TensorAccessorArgs(stats_dram_buffer).append_to(fwd_ct);
         // 2D fabric multicasts N hops in one physical direction, so each
