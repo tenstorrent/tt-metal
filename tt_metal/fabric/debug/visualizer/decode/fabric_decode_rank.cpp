@@ -17,7 +17,6 @@
 
 #include <tt_stl/assert.hpp>
 
-#include "tt_metal/fabric/debug/visualizer/capture/fabric_capture_utils.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_files.hpp"
 #include "tt_metal/fabric/debug/visualizer/common/fabric_visualizer_serialize.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_capture.hpp"
@@ -30,29 +29,13 @@ namespace tt::tt_fabric::decode {
 
 namespace {
 
-// The file at `path`, by its name, with its size and the BLAKE3 of its bytes.
-visualizer::FileDigest describe_file(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    TT_FATAL(in.is_open(), "Fabric decode: can't open {} to hash it", path.string());
-    const std::vector<char> chars{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-    return visualizer::FileDigest{
-        .file = path.filename().string(),
-        .size_bytes = chars.size(),
-        .blake3 = capture::compute_blake3_hex(std::as_bytes(std::span(chars)))};
-}
-
-DecodeProvenance make_provenance(const DecodeRequest& request, const DecodeInputs& inputs, DecodeIdentity identity) {
+DecodeProvenance make_provenance(const DecodeInputs& inputs, DecodeIdentity identity) {
     const capture::CaptureRecord& record = inputs.capture.get_record();
     return DecodeProvenance{
         .inputs =
             DecodeInputFiles{
-                // The manifest's hash is of the bytes decode parsed, which read_manifest_file hashed as it read them.
-                .manifest =
-                    visualizer::FileDigest{
-                        .file = inputs.manifest.path.filename().string(),
-                        .size_bytes = std::filesystem::file_size(inputs.manifest.path),
-                        .blake3 = inputs.manifest.blake3},
-                .capture_record = describe_file(request.capture_record_path),
+                .manifest = inputs.manifest.digest,
+                .capture_record = inputs.capture.get_record_digest(),
                 .bin = record.bin,
             },
         .capture = record.capture,
@@ -86,8 +69,8 @@ bool DecodedRank::is_complete() const {
     return all_routers_complete && no_errors;
 }
 
-DecodedRank decode_rank(const DecodeRequest& request, const DecodeInputs& inputs, DecodeIdentity identity) {
-    DecodedRank rank{.provenance = make_provenance(request, inputs, std::move(identity))};
+DecodedRank decode_rank(const DecodeInputs& inputs, DecodeIdentity identity) {
+    DecodedRank rank{.provenance = make_provenance(inputs, std::move(identity))};
     const RankCapture rank_capture = index_rank_capture(inputs);
     rank.findings = find_pairing_findings(rank_capture);
     rank.routers.reserve(rank_capture.routers.size());
