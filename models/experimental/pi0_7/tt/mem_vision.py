@@ -12,6 +12,8 @@ earlier valid frames. Done as stock SDPA + one merge kernel (mem_merge.py), usin
 The o-proj's padded rows are zero, so dims 72..95 never reach the residual.
 """
 
+import os
+
 import torch
 import ttnn
 
@@ -20,6 +22,26 @@ from models.experimental.pi0_7.tt.mem_merge import mem_merge
 
 KXV = -85.0  # marker key value in the constant dim: mu = scale * KXV ~ -10, see mem_merge.py
 CONST_DIM, MARKER_DIM = 95, 82
+# SDPA (q_chunk, k_chunk) per frames in the call, 1024 patches per frame. 16 heads x 2 frames x 4 q chunks of 256 is
+# 128 work units on 120 cores (a second, nearly empty round). Traced one-chip sweep (HiFi4, DRAM inputs):
+#   plain, 1024 keys:  2 frames 64/256 364 us -> 128/256 251 us
+#   temporal, 1056:    2 frames 256/352 411 -> 128/352 318 (128/1056: 296);  1 frame 256/352 204 -> 64/352 166
+# k chunks of 1056 (and 1-frame plain 256/512) clash with the L1 buffers in the model; in row 0 of the 16-chip
+# pipeline the encoder went 46.4 -> 44.3 ms. Frames not listed keep the tower's / previous chunks.
+_PLAIN_CHUNKS = {2: (128, 256)}
+_TEMPORAL_CHUNKS = {2: (128, 352), 1: (64, 352)}
+
+
+def _chunks_env(name, default):
+    """PI07_MEM_SDPA_PLAIN / _TEMPORAL = "frames:q,k;frames:q,k" ("" = the tower's / old defaults)"""
+    v = os.environ.get(name)
+    if v is None:
+        return default
+    return {int(a): tuple(int(x) for x in b.split(",")) for a, b in (p.split(":") for p in v.split(";") if p)}
+
+
+_PLAIN_CHUNKS = _chunks_env("PI07_MEM_SDPA_PLAIN", _PLAIN_CHUNKS)
+_TEMPORAL_CHUNKS = _chunks_env("PI07_MEM_SDPA_TEMPORAL", _TEMPORAL_CHUNKS)
 
 
 class TtMemVision:
@@ -130,7 +152,7 @@ class TtMemVision:
 
     def _block(self, blk, z, b):
         mh, mq, ma, mi = self._mcs(b)
-        return blk.forward_bs(z, mh, mq, ma, mi, n_batch=b, n_seq=self.P)
+        return blk.forward_bs(z, mh, mq, ma, mi, n_batch=b, n_seq=self.P, sdpa_chunks=_PLAIN_CHUNKS.get(b))
 
     def _qkv(self, blk, z, b, i):
         at = blk.attention
@@ -160,10 +182,11 @@ class TtMemVision:
         n = int(k.shape[0])
         k2 = ttnn.concat([k, self.kx[n]], dim=2)
         v2 = ttnn.concat([v, self.vx[n]], dim=2)
+        qc, kc = _TEMPORAL_CHUNKS.get(n, (256, self._kchunk(int(k2.shape[2]))))
         pcfg = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=at.grid_size,
-            q_chunk_size=256,
-            k_chunk_size=self._kchunk(int(k2.shape[2])),
+            q_chunk_size=qc,
+            k_chunk_size=kc,
             exp_approx_mode=False,
         )
         o = ttnn.transformer.scaled_dot_product_attention(

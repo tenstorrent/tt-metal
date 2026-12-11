@@ -1754,3 +1754,31 @@ alone: 52.6 ms) and 27.6 ms of prefix**.
 | **+ fused_sp_down** | **104.1** | **80.0** | **81.8** | **0.99916 (0.99921)** | **0.99952** |
 
 The 4-camera regression (160 rows) is unchanged: 49.3 ms, 0.99952.
+
+### 2026-12-11: MEM encoder: socket sends 3.4x faster, SDPA chunks per batch (full policy 104.1 -> 95.5 ms)
+
+A device profile of row 0 (one traced replay, `python -m tracy`) split the MEM encoder's 52.5 ms per chip into
+matmuls 19.5 ms, SDPA 11.6, **the even -> odd K/V transfers 11.0** (both chips of a pair sit in the send / receive),
+layer norms 2.6, the merge kernel 2.0.
+- **`send_direct_async` was latency-bound.** Each of its 2 sender cores read one fabric packet (4 bf8 pages, 4.3 KB)
+  from DRAM, waited on the read barrier, handed it to the writer, and the CB held only 2 packets: ~2.8 GB/s per core,
+  a 3.3 MB K chunk took 600 µs. The reader now reads 4 packets per barrier into an 8-packet CB: 272 µs (12 GB/s over
+  the 2 links); a batch of 8 gives nothing more (the writer / fabric now bound it). Transfers 11.0 -> 5.0 ms; MEM
+  encoder 52.5 -> 46.4 ms, output bit-identical. The same op carries row 0's prefix K/V to the denoise chips (row 0
+  of the 4-camera pipeline 32.0 -> 31.6 ms).
+- **SDPA chunk sizes per frames in the call.** 16 heads × 2 frames × 4 q chunks of 256 = 128 work units on 120
+  cores: a second, nearly empty round. Traced one-chip sweep: plain 2-frame 64/256 364 µs -> 128/256 251 µs;
+  temporal 2-frame 256/352 411 -> 128/352 318, 1-frame 256/352 204 -> 64/352 166. k chunks of 1,056 (296 µs) and
+  q 256 / k 512 for 1 frame clash with L1 in the model (each such attempt hung the Galaxy: reset). The tower's
+  `forward_bs` takes an optional `sdpa_chunks`; `PI07_MEM_SDPA_PLAIN` / `_TEMPORAL` override. Encoder 46.4 -> 44.3 ms.
+
+| Full policy, 16 chips | e2e | row 0 | denoise | throughput | Actions PCC (new noise) | d = 0, β = 0 |
+|---|---|---|---|---|---|---|
+| before | 104.1 ms | 80.0 | 24.1 | 81.8 | 0.99916 (0.99921) | 0.99952 |
+| **socket reads batched + SDPA chunks** | **95.5** | **71.1** | 24.4 | **73.0** | **0.99916 (0.99921)** | **0.99952** |
+
+4-camera regression: 49.3 -> 49.1 ms (row 0 31.6, denoise 17.4), PCC 0.99952. Denoise is 0.1-0.3 ms slower,
+probably the hop sends (160 KB) waiting for 4-packet batches; to look at.
+
+Row 0 now: MEM encoder ~44 ms (matmuls 19.5, SDPA ~9.5, transfers 5, fc1's fused GELU-tanh ~4 of the matmul
+time), prefix 25.5 ms.

@@ -621,8 +621,9 @@ class SigLIPAttentionTTNN:
         *,
         n_batch: int,
         n_seq: int,
+        sdpa_chunks=None,
     ) -> ttnn.Tensor:
-        """ViT-BH-style attention with block-sharded data path.
+        """ViT-BH-style attention with block-sharded data path. sdpa_chunks: optional (q_chunk, k_chunk) override.
 
         Round-trip: BS in → QKV(BS) → L1 → nlp_create_qkv_heads → DRAM →
         SDPA → L1 → nlp_concat_heads → BS → O-proj(BS) → BS out (4D).
@@ -684,6 +685,8 @@ class SigLIPAttentionTTNN:
         q_chunk, k_chunk = sdpa_prefill_chunk_sizes(n_seq, n_seq)
         if os.environ.get("PI0_SIGLIP_SDPA_CHUNKS"):  # "q,k": SigLIP-only override (pi0.7 runs 1024 tokens/image)
             q_chunk, k_chunk = (int(v) for v in os.environ["PI0_SIGLIP_SDPA_CHUNKS"].split(","))
+        if sdpa_chunks is not None:
+            q_chunk, k_chunk = sdpa_chunks
         sdpa_cfg = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=self.grid_size,
             q_chunk_size=q_chunk,
@@ -1294,6 +1297,7 @@ class SigLIPBlockTTNN:
         *,
         n_batch: int,
         n_seq: int,
+        sdpa_chunks=None,
     ) -> ttnn.Tensor:
         """Full block in BS: input 4D BS → output 4D BS. No internal reshards
         except for the SDPA round-trip inside attention.
@@ -1310,6 +1314,7 @@ class SigLIPBlockTTNN:
             bs_memcfg_attn,
             n_batch=n_batch,
             n_seq=n_seq,
+            sdpa_chunks=sdpa_chunks,
         )
         ttnn.deallocate(normed)
         # Residual add on BS — both operands share bs_memcfg_hidden.

@@ -122,7 +122,8 @@ SendDirectAsyncMeshWorkloadFactory::create_at(
     // to comfortably hold the dest-info struct and keep it independent of the data page size.
     uint32_t handshake_page_size = tt::align(static_cast<uint32_t>(64), max_alignment);
 
-    uint32_t cb_num_pages = 2;
+    constexpr uint32_t kReadBatch = 4;  // packets the reader reads per barrier (sender_direct_reader.cpp READ_BATCH)
+    uint32_t cb_num_pages = 2 * kReadBatch;
     uint32_t cb_page_size = fabric_max_payload_size;
 
     tt::DataFormat df = tt::tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());
