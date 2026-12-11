@@ -70,6 +70,13 @@ struct MoEComputeParams {
     tt::tt_metal::MathFidelity math_fidelity = tt::tt_metal::MathFidelity::LoFi;
     bool fp32_dest_acc_en = false;
 
+    // W2 held as GGUF records of this format (prepare_w2_gguf_tensor_for_moe_compute), decoded on the device; nullopt:
+    // BFLOAT4_B tiles. Only the expert rows path reads it.
+    std::optional<tt::tt_metal::DataType> w2_gguf_dtype;
+    // W0/W1 held as GGUF records of this format (prepare_w0_w1_gguf_tensor_for_moe_compute), with W2 as GGUF
+    // records; nullopt: BFLOAT4_B tiles.
+    std::optional<tt::tt_metal::DataType> w0_w1_gguf_dtype;
+
     // Same value as combine_params->axis (single source of truth when combine_params is set).
     // ComputeOnly path returns nullopt; Full-path call-sites must unwrap with .value().
     std::optional<uint32_t> cluster_axis() const {
@@ -79,7 +86,7 @@ struct MoEComputeParams {
     auto attributes() const {
         using ttsl::reflection::Attribute;
         std::vector<std::tuple<std::string, Attribute>> attrs;
-        attrs.reserve(14);
+        attrs.reserve(15);
         attrs.emplace_back("layer_id", layer_id);
         attrs.emplace_back("output_height_shard_dim", output_height_shard_dim);
         attrs.emplace_back("intermediate_size", intermediate_size);
@@ -94,6 +101,8 @@ struct MoEComputeParams {
         attrs.emplace_back("activation_limit", activation_limit);
         attrs.emplace_back("math_fidelity", static_cast<uint32_t>(math_fidelity));
         attrs.emplace_back("fp32_dest_acc_en", fp32_dest_acc_en);
+        attrs.emplace_back("w2_gguf_dtype", w2_gguf_dtype);
+        attrs.emplace_back("w0_w1_gguf_dtype", w0_w1_gguf_dtype);
         return attrs;
     }
 };

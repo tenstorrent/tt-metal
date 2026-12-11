@@ -149,6 +149,23 @@ struct ExpertRowsPlan : Buffering {
 // The plan, or why there is none.
 using PlanOrRefusal = std::variant<ExpertRowsPlan, std::string>;
 
+// Cost of one K-tile step of a core's gate/up and down phases, for splitting a ring position's W2 output groups among
+// its cores. Not weighted (BFLOAT4_B weights): the split of tile counts.
+// Weighted: the plan is the one of least estimated time (busiest core's cost per job times the jobs of the busiest
+// expert group), and with W0/W1 as GGUF records a ring position may take more cores than it has column groups, the
+// further ones down-only.
+struct StepCosts {
+    uint32_t gate_up_ns = 1;
+    uint32_t down_ns = 1;
+    bool weighted = false;
+    bool down_only_cores = false;
+};
+
+// The step costs of the weight formats (nullopt: BFLOAT4_B).
+StepCosts step_costs(
+    const std::optional<tt::tt_metal::DataType>& w0_w1_gguf_dtype,
+    const std::optional<tt::tt_metal::DataType>& w2_gguf_dtype);
+
 // The plan for `shape` with jobs of `row_tiles` row tiles within `cb_budget` CB bytes per core, or why there is none.
 // shard_banks[r] is the DRAM bank of the prepared weights' shard r (moe_compute ring position r).
 PlanOrRefusal plan_expert_rows(
@@ -157,7 +174,8 @@ PlanOrRefusal plan_expert_rows(
     const std::vector<uint32_t>& shard_banks,
     uint32_t cb_budget,
     uint32_t row_tiles,
-    tt::DataFormat partials);
+    tt::DataFormat partials,
+    const StepCosts& costs = {});
 
 std::vector<uint32_t> shard_banks_of(const ttnn::Tensor& weights);
 
@@ -209,6 +227,72 @@ JobCycles job_cycles(
     uint32_t num_shards,
     tt::ARCH arch,
     tt::tt_metal::MathFidelity fidelity);
+
+// Weights held as GGUF records (MoEComputeParams::w2_gguf_dtype, w0_w1_gguf_dtype). The prepared tensor holds, in the
+// bank of each ring position and for each (layer, expert), the records of the position's N tiles: W2's output tiles,
+// or W0/W1's column tiles in the order DEST takes them (per column group: W0 then W1 of its first column, then of its
+// second), N tile major, each N tile's K groups in order, record_stride bytes apart, in a slice of slice_bytes (the
+// most N tiles of any position). It is a UINT32 row-major tensor of shape (num_cores, L, E, 1, slice_bytes /
+// kGgufRowBytes, kGgufRowBytes / 4), HEIGHT_SHARDED over the DRAM banks as the BFLOAT4_B weights are.
+constexpr uint32_t kGgufRowBytes = 128;
+constexpr uint32_t kGgufRecordAlignment = 64;  // DRAM read alignment of a record
+constexpr uint32_t kGgufRecordSlots = 3;       // records staged in L1 by the reader, one in flight from DRAM
+constexpr uint32_t kGgufRunBytes = 8 * 1024;   // one-page records: bytes of a run of records read at once
+constexpr uint32_t kGgufPairedInFlight = 6;    // MXFP4: records in flight from DRAM
+
+struct GgufRecordLayout {
+    tt::tt_metal::DataType dtype = tt::tt_metal::DataType::INVALID;
+    uint32_t record_bytes = 0;      // one record: 32 N columns by 32 * group_tiles K rows
+    uint32_t record_stride = 0;     // record_bytes rounded up to kGgufRecordAlignment
+    uint32_t k_groups = 0;          // records per N tile
+    uint32_t pages_per_record = 0;  // decoder pages a record fills (group_tiles / page_tiles)
+    uint32_t l1_page_bytes = 0;     // a decoder page in L1
+    uint32_t page_bytes = 0;        // a page of the reader's page CB (MXFP4: a codes part and the scale row)
+    uint32_t ring_pages = 0;        // pages of the reader's page CB
+    uint32_t unit = 1;              // one-page records per unit of reads (a run, one read)
+    uint32_t in_flight = 1;         // units (one-page records) or records in flight from DRAM
+    uint32_t bias_offset = 0;       // with a bias: its bf16 tiles (one per N tile, row 0) from here in a slice; else 0
+    uint32_t bias_slots = 0;        // with a bias: group slots of the reader's bias CB (the most groups of a position)
+    uint32_t slice_bytes = 0;       // per (layer, expert) in a bank
+};
+
+// Codebook formats: the CB of the compute threads' lookup counts (gguf_pipeline::CodebookLookups' cb_sync words).
+constexpr uint32_t kGgufLookupSyncBytes = 64;
+
+// Whether the format's pages hold grid levels looked up from index words (codebook formats).
+bool gguf_codebook(const GgufRecordLayout& layout);
+
+// Whether the reader stages each record (several pages, not MXFP4's paired pages).
+inline bool gguf_staged(const GgufRecordLayout& layout) {
+    return layout.pages_per_record > 1 && layout.dtype != tt::tt_metal::DataType::GGUF_MXFP4;
+}
+
+// Why the expert rows path cannot take W2 (or W0/W1) as GGUF records of `dtype`, or nullopt.
+std::optional<std::string> gguf_w2_refusal(
+    tt::tt_metal::DataType dtype, uint32_t hidden_tiles, uint32_t intermediate_tiles, bool has_bias);
+std::optional<std::string> gguf_w0_w1_refusal(
+    tt::tt_metal::DataType dtype, uint32_t hidden_tiles, uint32_t intermediate_tiles, bool has_bias);
+
+GgufRecordLayout gguf_w2_layout(
+    tt::tt_metal::DataType dtype,
+    uint32_t hidden_tiles,
+    uint32_t intermediate_tiles,
+    uint32_t num_shards,
+    bool has_bias = false);
+GgufRecordLayout gguf_w0_w1_layout(
+    tt::tt_metal::DataType dtype,
+    uint32_t hidden_tiles,
+    uint32_t intermediate_tiles,
+    uint32_t num_shards,
+    bool has_bias = false);
+
+// CB bytes per core of a GGUF weight reader: its page CB, the staging slots of a staged record, and with a bias its
+// bias CB.
+constexpr uint32_t kGgufBiasTileBytes = 2048;  // a bf16 tile
+uint32_t gguf_cb_bytes(const GgufRecordLayout& layout, uint32_t dram_alignment);
+
+// W0/W1 as GGUF records: one full-width slot of a column group's fp32 sums, before the activation.
+constexpr uint32_t kGgufSumsBytes = expert_rows::group_tiles * 4096;
 
 void create_cb(
     tt::tt_metal::ProgramDescriptor& desc,

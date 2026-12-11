@@ -258,7 +258,8 @@ struct IntermediateExchange {
                 Semaphore<>(sem_intermediate_free + slot).wait_min(group_cores * use);
             }
         }
-        for (GroupCoreIterator core(group_mask_arg); core.next();) {
+        // a down-only core has no activated columns
+        for (GroupCoreIterator core(group_mask_arg); activated_columns != 0 && core.next();) {
             for (uint32_t row_tile = 0; row_tile < job_row_tiles; ++row_tile) {
                 const uint32_t tile =
                     slot * row_tiles * intermediate_tiles + row_tile * intermediate_tiles + first_column;
@@ -361,6 +362,9 @@ void kernel_main() {
     const uint32_t output_tiles = get_arg_val<uint32_t>(arg++);  // real output tiles
     const uint32_t group = get_arg_val<uint32_t>(arg++);
     const uint32_t member = get_arg_val<uint32_t>(arg++);  // index of this core in its group
+    if (group == expert_rows::idle_core) {
+        return;
+    }
     const uint32_t group_mask_arg = arg;
 
     // cb_scratch: [x staging: tile_rows row_tiles rows of piece_row_stride][piece tiles: chunk_piece_max x row_tiles]

@@ -177,6 +177,10 @@ constexpr uint32_t unit_padding(uint32_t blocks, uint32_t unit_blocks) {
     return (unit_blocks - blocks % unit_blocks) % unit_blocks;
 }
 
+// The expert rows program covers the whole worker grid (one core range per launch write); a core outside the plan gets
+// this as its core index (reader), group (writer) and column groups (compute) and returns.
+constexpr uint32_t idle_core = 0xFFFFFFFFu;
+
 // Activation rows place.cpp keeps in flight before a write barrier.
 constexpr uint32_t activation_buffers = 8;
 

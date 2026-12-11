@@ -6,8 +6,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <set>
+#include <string_view>
 
+#include <tt-metalium/experimental/gguf.hpp>
 #include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/utils/math.hpp>
@@ -149,6 +152,10 @@ std::optional<CbSizes> cb_sizes(
 struct CoreSplit {
     uint32_t readers_per_bank = 0, block_tiles = 0, block_packets = 0;
     uint32_t activated_tiles = 0;
+    uint64_t busiest_cost = 0;  // the busiest member's steps of one job, at the step costs
+    // the most gate/up steps and the most down steps of any member: one job spans at least their sum, as every down
+    // waits for every gate/up of the job
+    uint64_t gate_up_most = 0, down_most = 0;
     std::vector<ExpertRowsCore> members;
 };
 
@@ -240,6 +247,18 @@ std::vector<uint32_t> split_output_groups(
     return outputs;
 }
 
+// The busiest member's cost of a split of output groups (split_output_groups' inputs).
+uint64_t busiest_member(
+    const std::vector<uint64_t>& gate_up,
+    const std::vector<uint64_t>& output_prefix,
+    const std::vector<uint32_t>& outputs) {
+    uint64_t busiest = 0;
+    for (uint32_t member = 0, first = 0; member < gate_up.size(); first += outputs[member++]) {
+        busiest = std::max(busiest, gate_up[member] + output_prefix[first + outputs[member]] - output_prefix[first]);
+    }
+    return busiest;
+}
+
 // The plan search of one call: the core splits, their placement and their buffering.
 struct Planner {
     const MoEExpertRowsShape& shape;
@@ -250,6 +269,7 @@ struct Planner {
     uint32_t partial_tile_bytes = 0;
     const std::vector<ShardLayout>& layouts;
     const PreparedLayout& prepared;
+    StepCosts costs;
     uint32_t l1_alignment;
     uint32_t dram_alignment;
 
@@ -260,7 +280,10 @@ struct Planner {
         return tt::div_up(tt::div_up(shape.tokens, program_cores), shape.tokens / shape.num_sources) + 1;
     }
 
-    CoreSplit split_cores(uint32_t readers_per_bank, uint32_t block_tiles, uint32_t block_packets) const {
+    // down_only: a ring position takes readers_per_bank cores even with fewer column groups; the further cores take
+    // only W2 output groups.
+    CoreSplit split_cores(
+        uint32_t readers_per_bank, uint32_t block_tiles, uint32_t block_packets, bool down_only = false) const {
         CoreSplit split{
             .readers_per_bank = readers_per_bank, .block_tiles = block_tiles, .block_packets = block_packets};
         const uint32_t w0_w1_k_rows = shape.hidden_tiles() + shape.bias_rows();
@@ -268,7 +291,8 @@ struct Planner {
         for (uint32_t position = 0; position < shard_banks.size(); ++position) {
             const ShardLayout& shard = layouts[position];
             const GroupRun columns = shard.column_groups();
-            const uint32_t readers = std::min(readers_per_bank, columns.count), output_groups = shard.output_groups();
+            const uint32_t readers = down_only ? readers_per_bank : std::min(readers_per_bank, columns.count),
+                           output_groups = shard.output_groups();
             std::vector<uint32_t> member_groups(readers);
             std::vector<uint64_t> gate_up_tiles(readers), output_prefix(output_groups + 1, 0);
             for (uint32_t reader = 0, column_group = 0; reader < readers; ++reader) {
@@ -281,7 +305,30 @@ struct Planner {
                 output_prefix[output_group + 1] =
                     output_prefix[output_group] + prepared.w2_groups.width(output_group) * w2_k_rows;
             }
-            const std::vector<uint32_t> member_outputs = split_output_groups(gate_up_tiles, output_prefix);
+            std::vector<uint32_t> member_outputs = split_output_groups(gate_up_tiles, output_prefix);
+            if (costs.weighted) {
+                // each member's gate/up and down steps at their costs: the weighted split where it lowers the busiest
+                // member's cost, else the split of tile counts
+                std::vector<uint64_t> gate_up_cost(readers), output_cost(output_groups + 1);
+                for (uint32_t reader = 0; reader < readers; ++reader) {
+                    gate_up_cost[reader] = gate_up_tiles[reader] * costs.gate_up_ns;
+                }
+                for (uint32_t output_group = 0; output_group <= output_groups; ++output_group) {
+                    output_cost[output_group] = output_prefix[output_group] * costs.down_ns;
+                }
+                std::vector<uint32_t> weighted = split_output_groups(gate_up_cost, output_cost);
+                if (busiest_member(gate_up_cost, output_cost, weighted) <
+                    busiest_member(gate_up_cost, output_cost, member_outputs)) {
+                    member_outputs = std::move(weighted);
+                }
+                split.busiest_cost =
+                    std::max(split.busiest_cost, busiest_member(gate_up_cost, output_cost, member_outputs));
+                for (uint32_t member = 0, first = 0; member < readers; first += member_outputs[member++]) {
+                    split.gate_up_most = std::max(split.gate_up_most, gate_up_cost[member]);
+                    split.down_most =
+                        std::max(split.down_most, output_cost[first + member_outputs[member]] - output_cost[first]);
+                }
+            }
             uint32_t first_group = 0, first_output = 0;
             for (uint32_t reader = 0; reader < readers; ++reader) {
                 ExpertRowsCore member;
@@ -289,7 +336,8 @@ struct Planner {
                 member.bank = shard_banks[position];
                 member.first_column_group = first_group;
                 member.column_groups = member_groups[reader];
-                member.half_column = shard.half_column && first_group + member_groups[reader] == columns.count;
+                member.half_column = shard.half_column && member_groups[reader] > 0 &&
+                                     first_group + member_groups[reader] == columns.count;
                 member.first_column = shard.first_column + kColumnsPerGroup * first_group;
                 member.activated_columns =
                     std::min(shard.columns - kColumnsPerGroup * first_group, kColumnsPerGroup * member_groups[reader]);
@@ -504,7 +552,8 @@ PlanOrRefusal plan_expert_rows(
     const std::vector<uint32_t>& shard_banks,
     uint32_t cb_budget,
     uint32_t row_tiles,
-    tt::DataFormat partials) {
+    tt::DataFormat partials,
+    const StepCosts& costs) {
     const uint32_t hidden_tiles = shape.hidden_tiles();
     const uint32_t intermediate_tiles = shape.intermediate_tiles();
     const std::vector<CoreCoord> optimal =
@@ -539,7 +588,7 @@ PlanOrRefusal plan_expert_rows(
     }
     const auto layouts = shard_layouts(hidden_tiles, intermediate_tiles, shape.has_bias, num_shards);
     const PreparedLayout prepared = prepared_layout(hidden_tiles, intermediate_tiles, shape.has_bias, num_shards);
-    uint32_t most_groups = 0;
+    uint32_t most_groups = 0, most_output_groups = 0;
     for (uint32_t position = 0; position < num_shards; ++position) {
         const ShardLayout& shard = layouts[position];
         if (shard.columns == 0) {
@@ -559,14 +608,28 @@ PlanOrRefusal plan_expert_rows(
                 num_shards);
         }
         most_groups = std::max(most_groups, shard.column_groups().count);
+        most_output_groups = std::max(most_output_groups, shard.output_groups());
     }
     // Reader cores per bank, tried in order: 1 or 2 by grid size, then up to the busiest bank's column groups. Jobs of
-    // several row tiles use only the first.
+    // several row tiles use only the first. A weighted plan also tries every other count up to the busiest bank's
+    // column groups, with down-only cores up to its column and output groups as well: with fewer jobs than expert
+    // groups, larger groups use the cores that would idle.
     std::vector<uint32_t> readers_options;
-    for (const uint32_t readers : {grid_cores / num_shards < kTwoReadersCoresPerBank ? 1u : 2u, 2u, most_groups}) {
-        if (readers <= most_groups &&
-            std::find(readers_options.begin(), readers_options.end(), readers) == readers_options.end()) {
+    const auto add_readers = [&](uint32_t readers) {
+        if (std::find(readers_options.begin(), readers_options.end(), readers) == readers_options.end()) {
             readers_options.push_back(readers);
+        }
+    };
+    for (const uint32_t readers : {grid_cores / num_shards < kTwoReadersCoresPerBank ? 1u : 2u, 2u, most_groups}) {
+        if (readers <= most_groups) {
+            add_readers(readers);
+        }
+    }
+    if (costs.weighted && row_tiles == 1) {
+        const uint32_t most_readers =
+            costs.down_only_cores ? std::min(grid_cores / num_shards, most_groups + most_output_groups) : most_groups;
+        for (uint32_t readers = 1; readers <= most_readers; ++readers) {
+            add_readers(readers);
         }
     }
     if (row_tiles > 1) {
@@ -581,21 +644,49 @@ PlanOrRefusal plan_expert_rows(
         .partial_tile_bytes = tt::tile_size(partials),
         .layouts = layouts,
         .prepared = prepared,
+        .costs = costs,
         .l1_alignment = device_properties.node_local_mem_alignment(),
         .dram_alignment = device_properties.dram_alignment()};
+    // Weighted: every split that fits, the one of least estimated time; its jobs: the expected distinct local experts
+    // of tokens * top_k routings. Else the first split that fits.
+    const double miss = std::pow(1.0 - static_cast<double>(shape.top_k) / shape.global_experts, shape.tokens);
+    const uint64_t expected_jobs = std::max<uint64_t>(1, std::ceil(shape.local_experts * (1.0 - miss)));
+    std::optional<ExpertRowsPlan> best;
+    uint64_t best_cost = 0;
+    std::vector<bool> down_only_options = {false};
+    if (costs.down_only_cores && row_tiles == 1) {
+        down_only_options.push_back(true);
+    }
     for (const uint32_t block_packets : packet_counts) {
         for (const uint32_t readers : readers_options) {
-            const uint32_t block_tiles =
-                tt::round_down(std::min(block_packets * packet_tiles, kBlockBytes / weight_tile_bytes), kGroupTiles);
-            const CoreSplit split = planner.split_cores(readers, block_tiles, block_packets);
-            if (split.members.size() > grid_cores) {
-                continue;
-            }
-            auto plan = row_tiles == 1 ? planner.plan_one_row_tile(split) : planner.plan_row_tiles(split, row_tiles);
-            if (plan.has_value()) {
-                return std::move(*plan);
+            for (const bool down_only : down_only_options) {
+                const uint32_t block_tiles = tt::round_down(
+                    std::min(block_packets * packet_tiles, kBlockBytes / weight_tile_bytes), kGroupTiles);
+                const CoreSplit split = planner.split_cores(readers, block_tiles, block_packets, down_only);
+                if (split.members.size() > grid_cores) {
+                    continue;
+                }
+                auto plan =
+                    row_tiles == 1 ? planner.plan_one_row_tile(split) : planner.plan_row_tiles(split, row_tiles);
+                if (!plan.has_value()) {
+                    continue;
+                }
+                if (!costs.weighted) {
+                    return std::move(*plan);
+                }
+                // the busiest group's jobs at the busiest member's steps, its last job at least one job's span
+                const uint64_t rounds = tt::div_up(expected_jobs, plan->expert_groups);
+                const uint64_t cost = split.busiest_cost * (rounds - 1) +
+                                      std::max(split.busiest_cost, split.gate_up_most + split.down_most);
+                if (!best.has_value() || cost < best_cost) {
+                    best = std::move(plan);
+                    best_cost = cost;
+                }
             }
         }
+    }
+    if (best.has_value()) {
+        return std::move(*best);
     }
     return "no core split with " + std::to_string(row_tiles) +
            " row tiles per job fits the circular-buffer budget of " + std::to_string(cb_budget) + " B per core";
@@ -689,6 +780,152 @@ CombineLayout combine_layout(
     layout.scratch_stage = cursor.take(2 * layout.batch_rows * layout.row_stride);
     layout.bytes = cursor.end;
     return layout;
+}
+
+namespace {
+
+// Why the expert rows path cannot take a weight of K = k_tiles tiles (`what`) as GGUF records of `dtype`, or nullopt.
+std::optional<std::string> gguf_refusal(
+    std::string_view what, tt::tt_metal::DataType dtype, uint32_t k_tiles, uint32_t n_tiles) {
+    // TQ2_0's decode matmul is a kernel of its own, not the per-tile weight pipeline the expert rows kernels share;
+    // the expanded layouts are not taken yet
+    if (dtype == tt::tt_metal::DataType::GGUF_TQ2_0 || tt::tt_metal::experimental::is_gguf_expanded(dtype)) {
+        return fmt::format("{} as GGUF records does not take {}", what, dtype);
+    }
+    const tt::tt_metal::experimental::GgufTraits& f = tt::tt_metal::experimental::gguf_traits(dtype);
+    if (k_tiles % f.group_tiles != 0 || (k_tiles * 32) % f.block_elems != 0) {
+        return fmt::format(
+            "{}'s K of {} is not whole {} K groups of {} rows", what, k_tiles * 32, dtype, f.page_height());
+    }
+    if (n_tiles == 0) {
+        return fmt::format("{} has no N tiles", what);
+    }
+    return std::nullopt;
+}
+
+// Records of K = k_tiles tiles, at most most_tiles N tiles per ring position; with a bias, a bf16 tile per N tile after
+// them.
+GgufRecordLayout gguf_layout(tt::tt_metal::DataType dtype, uint32_t k_tiles, uint32_t most_tiles, bool has_bias) {
+    const tt::tt_metal::experimental::GgufTraits& f = tt::tt_metal::experimental::gguf_traits(dtype);
+    GgufRecordLayout layout;
+    layout.dtype = dtype;
+    layout.record_bytes = f.page_bytes();
+    layout.record_stride = tt::round_up(layout.record_bytes, kGgufRecordAlignment);
+    layout.k_groups = k_tiles / f.group_tiles;
+    layout.pages_per_record = f.group_tiles / f.page_tiles;
+    layout.l1_page_bytes = f.l1_page_bytes();
+    // the reader loops of the GGUF matmul (gguf_record_reader.hpp): MXFP4's records whole as two pages of a codes part
+    // and the scale row, kGgufPairedInFlight in flight; larger ones staged, one in flight. A one-page record is the
+    // first record_bytes of its decoder page and the decoder reads nothing past them, so the page CB's pages are
+    // record_stride apart: a run of a pass's records (contiguous in the slice) is one read into consecutive pages, up
+    // to kGgufRunBytes, two runs in flight. The unpacker still reads a whole decoder page (l1_page_bytes, its tile),
+    // the rest from the next record.
+    const bool paired = dtype == tt::tt_metal::DataType::GGUF_MXFP4;
+    layout.page_bytes = paired ? f.code_bytes + 64 * f.scale_rows : layout.l1_page_bytes;
+    if (layout.pages_per_record == 1) {
+        layout.page_bytes = layout.record_stride;
+        layout.unit = std::max(1u, kGgufRunBytes / layout.record_stride);
+        layout.in_flight = 2;
+        layout.ring_pages = (layout.in_flight + 1) * layout.unit;
+    } else if (paired) {
+        layout.in_flight = kGgufPairedInFlight;
+        layout.ring_pages = 2 * (layout.in_flight + 1);
+    } else {
+        layout.in_flight = 1;
+        layout.ring_pages = 2 * layout.pages_per_record;
+    }
+    const uint32_t record_bytes = most_tiles * layout.k_groups * layout.record_stride;
+    if (has_bias) {
+        layout.bias_offset = tt::round_up(record_bytes, kGgufRecordAlignment);
+        layout.bias_slots = tt::div_up(most_tiles, expert_rows::group_tiles);
+    }
+    layout.slice_bytes =
+        tt::round_up(has_bias ? layout.bias_offset + most_tiles * kGgufBiasTileBytes : record_bytes, kGgufRowBytes);
+    return layout;
+}
+
+}  // namespace
+
+std::optional<std::string> gguf_w2_refusal(
+    tt::tt_metal::DataType dtype, uint32_t hidden_tiles, uint32_t intermediate_tiles, bool has_bias) {
+    (void)has_bias;  // a bias is taken: GgufRecordLayout::bias_offset
+    return gguf_refusal("W2", dtype, intermediate_tiles, hidden_tiles);
+}
+
+std::optional<std::string> gguf_w0_w1_refusal(
+    tt::tt_metal::DataType dtype, uint32_t hidden_tiles, uint32_t intermediate_tiles, bool has_bias) {
+    (void)has_bias;
+    return gguf_refusal("W0/W1", dtype, hidden_tiles, intermediate_tiles);
+}
+
+GgufRecordLayout gguf_w2_layout(
+    tt::tt_metal::DataType dtype,
+    uint32_t hidden_tiles,
+    uint32_t intermediate_tiles,
+    uint32_t num_shards,
+    bool has_bias) {
+    uint32_t most_tiles = 0;
+    for (const ShardLayout& shard : shard_layouts(hidden_tiles, intermediate_tiles, false, num_shards)) {
+        most_tiles = std::max(most_tiles, shard.output_tiles);
+    }
+    return gguf_layout(dtype, intermediate_tiles, most_tiles, has_bias);
+}
+
+GgufRecordLayout gguf_w0_w1_layout(
+    tt::tt_metal::DataType dtype,
+    uint32_t hidden_tiles,
+    uint32_t intermediate_tiles,
+    uint32_t num_shards,
+    bool has_bias) {
+    // a W0 and a W1 tile per intermediate column
+    uint32_t most_tiles = 0;
+    for (const ShardLayout& shard : shard_layouts(hidden_tiles, intermediate_tiles, false, num_shards)) {
+        most_tiles = std::max(most_tiles, 2 * shard.columns);
+    }
+    return gguf_layout(dtype, hidden_tiles, most_tiles, has_bias);
+}
+
+namespace {
+
+// ns per K-tile step of the slowest core of each phase, measured on BH p150b at 1350 MHz with the device profiler at
+// E128, N768, H2048, top_k 8, T=1; a GGUF format not listed here was not measured and takes kGgufStepNs.
+constexpr uint32_t kBf4GateUpStepNs = 79, kBf4DownStepNs = 169, kGgufStepNs = 270;
+
+uint32_t gguf_step_ns(tt::tt_metal::DataType dtype, bool down) {
+    switch (dtype) {
+        case tt::tt_metal::DataType::GGUF_Q6_K: return down ? 271 : kGgufStepNs;
+        case tt::tt_metal::DataType::GGUF_Q4_K: return down ? kGgufStepNs : 214;
+        case tt::tt_metal::DataType::GGUF_MXFP4: return down ? 286 : 248;
+        default: return kGgufStepNs;
+    }
+}
+
+}  // namespace
+
+StepCosts step_costs(
+    const std::optional<tt::tt_metal::DataType>& w0_w1_gguf_dtype,
+    const std::optional<tt::tt_metal::DataType>& w2_gguf_dtype) {
+    if (!w0_w1_gguf_dtype.has_value() && !w2_gguf_dtype.has_value()) {
+        return {};
+    }
+    return {
+        .gate_up_ns = w0_w1_gguf_dtype ? gguf_step_ns(*w0_w1_gguf_dtype, false) : kBf4GateUpStepNs,
+        .down_ns = w2_gguf_dtype ? gguf_step_ns(*w2_gguf_dtype, true) : kBf4DownStepNs,
+        .weighted = true,
+        .down_only_cores = w0_w1_gguf_dtype.has_value()};
+}
+
+bool gguf_codebook(const GgufRecordLayout& layout) {
+    return tt::tt_metal::experimental::gguf_traits(layout.dtype).code_offset > 0;
+}
+
+uint32_t gguf_cb_bytes(const GgufRecordLayout& layout, uint32_t dram_alignment) {
+    const uint32_t pages = layout.ring_pages * layout.page_bytes;
+    const uint32_t stage = gguf_staged(layout) ? kGgufRecordSlots * layout.record_stride : 0;
+    const uint32_t bias = layout.bias_slots * expert_rows::group_tiles * kGgufBiasTileBytes;
+    const uint32_t sync = gguf_codebook(layout) ? kGgufLookupSyncBytes : 0;
+    return align_to_part(pages, dram_alignment) + align_to_part(stage, dram_alignment) +
+           align_to_part(bias, dram_alignment) + align_to_part(sync, dram_alignment);
 }
 
 void create_cb(

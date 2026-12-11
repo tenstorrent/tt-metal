@@ -165,6 +165,77 @@ def _xfail_on_short_wormhole_grid(mesh_device, num_combine_cores):
 
 
 @torch.no_grad()
+def _gguf_weights(dtype, count, K, N, seed=0, q6k_bounded=False):
+    """`count` [K, N] weights as GGUF blocks of `dtype`: host GGUF tensors ([K, N], ttnn.experimental.from_gguf) and their
+    dequantizations as float [K, N] tensors. q6k_bounded (Q6_K): random blocks with scale fields that keep the weights
+    within about +-0.5, as create_torch_w2's are. Otherwise the GGUF tests' blocks (gguf_test_utils.blocks), their
+    scales times a power of two where that keeps the weights' mean magnitude plus standard deviation at most about 1
+    (the K-quants' mins put their mean far from 0, and a mean adds up over K), within the combine check's absolute
+    tolerance."""
+    gguf = pytest.importorskip("gguf")
+    import numpy as np
+
+    from tests.ttnn.unit_tests.tensor.gguf_test_utils import FP16_FIELDS, blocks as gguf_blocks, fmt as gguf_fmt
+    from tests.ttnn.unit_tests.tensor.gguf_test_utils import LOCAL, dequantize as gguf_dequantize, qtype as gguf_qtype
+
+    name = gguf_fmt(dtype)
+    block_elems, block_bytes = LOCAL[name] if name in LOCAL else gguf.GGML_QUANT_SIZES[gguf_qtype(dtype)]
+    rng = np.random.default_rng(seed)
+    tensors, weights = [], []
+    for i in range(count):
+        if q6k_bounded:
+            assert dtype == ttnn.gguf_q6_k
+            blocks = rng.integers(0, 256, size=(K * N // block_elems, block_bytes), dtype=np.uint8)
+            # Q6_K: ql[128], qh[64], int8 scales[16], fp16 d: |d * scale * q| <= 2^-9 * 8 * 32
+            blocks[:, 192:208] = rng.integers(-8, 9, size=(blocks.shape[0], 16), dtype=np.int8).view(np.uint8)
+            blocks[:, 208:210] = (
+                (rng.uniform(0.5, 1.0, size=(blocks.shape[0], 1)) * 2.0**-9).astype(np.float16).view(np.uint8)
+            )
+            blocks = blocks.reshape(N, -1)
+        else:
+            blocks = gguf_blocks(dtype, K, N, seed=seed + i)
+            values = gguf_dequantize(blocks, dtype)
+            shift = int(np.ceil(np.log2(abs(values.mean()) + values.std())))
+            if shift > 0 and (name == "NVFP4" or name in FP16_FIELDS):
+                flat = blocks.reshape(-1, block_bytes).copy()
+                if name == "NVFP4":  # four UE4M3 scales, exponent in bits 3..6 (5..8 in gguf_test_utils.blocks)
+                    flat[:, :4] -= np.uint8(shift << 3)
+                else:
+                    for offset in FP16_FIELDS[name]:
+                        field = flat[:, offset : offset + 2].copy().view(np.float16) * np.float16(2.0**-shift)
+                        flat[:, offset : offset + 2] = field.astype(np.float16).view(np.uint8)
+                blocks = flat.reshape(blocks.shape)
+        tensors.append(ttnn.experimental.from_gguf(blocks, (K, N), dtype))
+        values = gguf_dequantize(blocks, dtype).reshape(N, K).T
+        weights.append(torch.from_numpy(np.ascontiguousarray(values)))
+    return tensors, weights
+
+
+def _gguf_w2(dtype, num_layers, experts_per_device, N, hidden_size, seed=0):
+    """W2 as GGUF blocks of `dtype` per (layer, expert) (_gguf_weights; Q6_K bounded): host GGUF tensors
+    [N, hidden_size] and their dequantization as the golden's (L, E, N, hidden_size) W2."""
+    tensors, weights = _gguf_weights(
+        dtype, num_layers * experts_per_device, N, hidden_size, seed, q6k_bounded=dtype == ttnn.gguf_q6_k
+    )
+    torch_w2 = torch.stack(weights).reshape(num_layers, experts_per_device, N, hidden_size).to(torch.bfloat16)
+    return tensors, torch_w2
+
+
+def _gguf_w0_w1(dtype, num_layers, experts_per_device, N, hidden_size, seed=1):
+    """W0 and W1 as GGUF blocks of `dtype` per (layer, expert) (_gguf_weights): host GGUF tensors [hidden_size, N] and
+    their dequantizations as the golden's (L, E, hidden_size, N) W0 and W1."""
+    count = num_layers * experts_per_device
+    shape = (num_layers, experts_per_device, hidden_size, N)
+    w0, torch_w0 = _gguf_weights(dtype, count, hidden_size, N, seed)
+    w1, torch_w1 = _gguf_weights(dtype, count, hidden_size, N, seed + count)
+    return (
+        w0,
+        w1,
+        torch.stack(torch_w0).reshape(shape).to(torch.bfloat16),
+        torch.stack(torch_w1).reshape(shape).to(torch.bfloat16),
+    )
+
+
 def _run_moe_compute_single_card_test(
     mesh_device,
     mesh_shape,
@@ -190,6 +261,8 @@ def _run_moe_compute_single_card_test(
     weight_initializer=None,
     math_fidelity=ttnn.MathFidelity.LoFi,
     fp32_dest_acc_en=False,
+    w2_gguf_dtype=None,
+    w0_w1_gguf_dtype=None,
 ):
     """
     Single-card MoE compute test body. The op is called with cluster_axis=op_cluster_axis:
@@ -409,6 +482,16 @@ def _run_moe_compute_single_card_test(
             f"compute_only={compute_only}"
         )
         torch_w0, torch_w1, torch_w2 = weight_initializer(num_layers, experts_per_device, hidden_size, N)
+    # W2 as GGUF records: the golden takes their dequantization
+    gguf_w2_tensors = None
+    if w2_gguf_dtype is not None:
+        gguf_w2_tensors, torch_w2 = _gguf_w2(w2_gguf_dtype, num_layers, experts_per_device, N, hidden_size)
+    # W0/W1 as GGUF records: the golden takes their dequantizations
+    gguf_w0_w1_tensors = None
+    if w0_w1_gguf_dtype is not None:
+        *gguf_w0_w1_tensors, torch_w0, torch_w1 = _gguf_w0_w1(
+            w0_w1_gguf_dtype, num_layers, experts_per_device, N, hidden_size
+        )
 
     # Bias tensors (mirrors test_moe_compute_6U.run_moe_compute_test bias block).
     # Use the same _bias_std and PyTorch shape conventions so the prepare-with-bias
@@ -469,6 +552,34 @@ def _run_moe_compute_single_card_test(
         w0_w1_mem_config,
         w2_mem_config,
     )
+
+    # GGUF records with a bias: its values as host float32 tensors, with the records in each slice
+    def host_bias(torch_bias):
+        return None if torch_bias is None else ttnn.from_torch(torch_bias.float(), dtype=ttnn.float32)
+
+    if gguf_w2_tensors is not None:
+        ttnn.deallocate(tt_w2)
+        tt_w2 = ttnn.experimental.prepare_w2_gguf_tensor_for_moe_compute(
+            mesh_device,
+            gguf_w2_tensors,
+            L=num_layers,
+            E=experts_per_device,
+            hidden_size=hidden_size,
+            intermediate_size=N,
+            b2=host_bias(torch_b2),
+        )
+    if gguf_w0_w1_tensors is not None:
+        ttnn.deallocate(tt_w0_w1)
+        tt_w0_w1 = ttnn.experimental.prepare_w0_w1_gguf_tensor_for_moe_compute(
+            mesh_device,
+            *gguf_w0_w1_tensors,
+            L=num_layers,
+            E=experts_per_device,
+            hidden_size=hidden_size,
+            intermediate_size=N,
+            b0=host_bias(torch_b0),
+            b1=host_bias(torch_b1),
+        )
 
     #########################################
     # RUN OP
@@ -533,6 +644,8 @@ def _run_moe_compute_single_card_test(
             activation_limit=activation_limit,
             math_fidelity=math_fidelity,
             fp32_dest_acc_en=fp32_dest_acc_en,
+            w2_gguf_dtype=w2_gguf_dtype,
+            w0_w1_gguf_dtype=w0_w1_gguf_dtype,
             **ccl_kwargs,
         )
 
@@ -1278,6 +1391,276 @@ def test_moe_compute_single_card_full_local_b1(mesh_device, mesh_shape):
         activation_type=MoEActivationFunction.SILU,
         has_bias=False,
         compute_only=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "device_params",
+    [{"dispatch_core_axis": ttnn.DispatchCoreAxis.ROW, "trace_region_size": 500000}],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "experts_per_device, tokens_per_device, N, hidden_size",
+    [(16, 1, 512, 2048), (16, 32, 768, 2048), (128, 1, 768, 2048), (16, 64, 768, 2048)],
+    ids=["e16_t1_n512", "e16_t32_n768", "e128_t1_n768", "e16_t64_n768"],
+)
+@pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
+def test_moe_compute_single_card_gguf_w2(
+    mesh_device, mesh_shape, experts_per_device, tokens_per_device, N, hidden_size
+):
+    """W2 as GGUF Q6_K records (w2_gguf_dtype) on the expert rows path, BFLOAT4_B W0/W1, the local output
+    (cluster_axis=0): the golden takes the records' dequantization. Blackhole only."""
+    if mesh_device.arch() != ttnn.device.Arch.BLACKHOLE:
+        pytest.skip("W2 as GGUF records runs on Blackhole")
+    _run_moe_compute_single_card_test(
+        mesh_device=mesh_device,
+        mesh_shape=mesh_shape,
+        experts_per_device=experts_per_device,
+        tokens_per_device=tokens_per_device,
+        selected_experts_k=8,
+        N=N,
+        hidden_size=hidden_size,
+        output_height_shard_dim=4,
+        output_width_shard_dim=auto_output_width_shard_dim(hidden_size),
+        dtype=ttnn.bfloat16,
+        activation_type=MoEActivationFunction.SILU,
+        has_bias=False,
+        compute_only=False,
+        op_cluster_axis=0,
+        fp32_dest_acc_en=True,
+        w2_gguf_dtype=ttnn.gguf_q6_k,
+    )
+
+
+# The GGUF formats W2 may take besides Q6_K: all but TQ2_0 (a decode matmul of its own)
+_GGUF_W2_OTHER_DTYPES = [d for d in ttnn.GGUF_DTYPES if d not in (ttnn.gguf_q6_k, ttnn.gguf_tq2_0)]
+
+
+@pytest.mark.parametrize(
+    "device_params",
+    [{"dispatch_core_axis": ttnn.DispatchCoreAxis.ROW, "trace_region_size": 500000}],
+    indirect=True,
+)
+@pytest.mark.parametrize("w2_gguf_dtype", _GGUF_W2_OTHER_DTYPES, ids=lambda d: d.name.removeprefix("GGUF_"))
+@pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
+def test_moe_compute_single_card_gguf_w2_formats(mesh_device, mesh_shape, w2_gguf_dtype):
+    """W2 as GGUF records of each other format, as test_moe_compute_single_card_gguf_w2 at E=16, T=1, N=512."""
+    if mesh_device.arch() != ttnn.device.Arch.BLACKHOLE:
+        pytest.skip("W2 as GGUF records runs on Blackhole")
+    _run_moe_compute_single_card_test(
+        mesh_device=mesh_device,
+        mesh_shape=mesh_shape,
+        experts_per_device=16,
+        tokens_per_device=1,
+        selected_experts_k=8,
+        N=512,
+        hidden_size=2048,
+        output_height_shard_dim=4,
+        output_width_shard_dim=auto_output_width_shard_dim(2048),
+        dtype=ttnn.bfloat16,
+        activation_type=MoEActivationFunction.SILU,
+        has_bias=False,
+        compute_only=False,
+        op_cluster_axis=0,
+        fp32_dest_acc_en=True,
+        w2_gguf_dtype=w2_gguf_dtype,
+    )
+
+
+# W2 as GGUF records at hidden = intermediate = 2880 (cores of 3 or 8 output tiles: passes of a one- or two-page format
+# that leave the page CB's write pointer mid-ring), several jobs per core from T = 4
+@pytest.mark.parametrize(
+    "device_params",
+    [{"dispatch_core_axis": ttnn.DispatchCoreAxis.ROW, "trace_region_size": 500000}],
+    indirect=True,
+)
+@pytest.mark.parametrize("tokens_per_device", [4, 32], ids=["t4", "t32"])
+@pytest.mark.parametrize("w2_gguf_dtype", [ttnn.gguf_mxfp4, ttnn.gguf_q8_0], ids=["MXFP4", "Q8_0"])
+@pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
+def test_moe_compute_single_card_gguf_w2_h2880(mesh_device, mesh_shape, w2_gguf_dtype, tokens_per_device):
+    """W2 as GGUF records with hidden and intermediate size 2880, BFLOAT4_B W0/W1, 16 experts, top-k 4, SWIGLU."""
+    if mesh_device.arch() != ttnn.device.Arch.BLACKHOLE:
+        pytest.skip("W2 as GGUF records runs on Blackhole")
+    _run_moe_compute_single_card_test(
+        mesh_device=mesh_device,
+        mesh_shape=mesh_shape,
+        experts_per_device=16,
+        tokens_per_device=tokens_per_device,
+        selected_experts_k=4,
+        N=2880,
+        hidden_size=2880,
+        output_height_shard_dim=4,
+        output_width_shard_dim=auto_output_width_shard_dim(2880),
+        dtype=ttnn.bfloat16,
+        activation_type=MoEActivationFunction.SWIGLU,
+        has_bias=False,
+        compute_only=False,
+        op_cluster_axis=0,
+        fp32_dest_acc_en=True,
+        w2_gguf_dtype=w2_gguf_dtype,
+    )
+
+
+# W0/W1 and W2 formats: each W2 format for both, Q4_K gate/up with a Q6_K down (as Q4_K_M files hold them), and the
+# IQ gate/up with IQ4_NL / Q2_0 down pairs of mixed low-bit files
+_GGUF_WEIGHT_FIRST = [ttnn.gguf_q4_k, ttnn.gguf_mxfp4]
+_GGUF_WEIGHT_PAIRS = [
+    (d, d)
+    for d in _GGUF_WEIGHT_FIRST + [d for d in _GGUF_W2_OTHER_DTYPES if d not in _GGUF_WEIGHT_FIRST] + [ttnn.gguf_q6_k]
+] + [
+    (ttnn.gguf_q4_k, ttnn.gguf_q6_k),
+    (ttnn.gguf_iq2_s, ttnn.gguf_q2_0),
+    (ttnn.gguf_iq3_xxs, ttnn.gguf_iq4_nl),
+    (ttnn.gguf_iq3_s, ttnn.gguf_iq4_nl),
+    (ttnn.gguf_iq4_xs, ttnn.gguf_iq4_nl),
+]
+
+
+@pytest.mark.parametrize(
+    "device_params",
+    [{"dispatch_core_axis": ttnn.DispatchCoreAxis.ROW, "trace_region_size": 500000}],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "experts_per_device, tokens_per_device, N",
+    [(16, 1, 512), (16, 64, 768)],
+    ids=["e16_t1_n512", "e16_t64_n768"],
+)
+@pytest.mark.parametrize(
+    "w0_w1_gguf_dtype, w2_gguf_dtype",
+    _GGUF_WEIGHT_PAIRS,
+    ids=[f"w01{a.name.removeprefix('GGUF_')}_w2{b.name.removeprefix('GGUF_')}" for a, b in _GGUF_WEIGHT_PAIRS],
+)
+@pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
+def test_moe_compute_single_card_gguf_weights(
+    mesh_device, mesh_shape, experts_per_device, tokens_per_device, N, w0_w1_gguf_dtype, w2_gguf_dtype
+):
+    """W0/W1 and W2 as GGUF records (w0_w1_gguf_dtype, w2_gguf_dtype), hidden size 2048, the local output: the golden
+    takes the records' dequantizations. Blackhole only."""
+    if mesh_device.arch() != ttnn.device.Arch.BLACKHOLE:
+        pytest.skip("GGUF weights run on Blackhole")
+    _run_moe_compute_single_card_test(
+        mesh_device=mesh_device,
+        mesh_shape=mesh_shape,
+        experts_per_device=experts_per_device,
+        tokens_per_device=tokens_per_device,
+        selected_experts_k=8,
+        N=N,
+        hidden_size=2048,
+        output_height_shard_dim=4,
+        output_width_shard_dim=auto_output_width_shard_dim(2048),
+        dtype=ttnn.bfloat16,
+        activation_type=MoEActivationFunction.SILU,
+        has_bias=False,
+        compute_only=False,
+        op_cluster_axis=0,
+        fp32_dest_acc_en=True,
+        w2_gguf_dtype=w2_gguf_dtype,
+        w0_w1_gguf_dtype=w0_w1_gguf_dtype,
+    )
+
+
+# GGUF weights with a bias: a cell per format family (W0/W1 format, W2 format; None: BFLOAT4_B W0/W1) and the stress
+# shape (N2880, H2880, top_k 4: test_moe_compute_single_card_gguf_odd_columns)
+_GGUF_BIAS_CELLS = {
+    "w01Q4_K_w2Q6_K": (ttnn.gguf_q4_k, ttnn.gguf_q6_k, 16, 1, 8, 512, 2048, MoEActivationFunction.SILU),
+    "w01MXFP4_w2MXFP4": (ttnn.gguf_mxfp4, ttnn.gguf_mxfp4, 16, 1, 8, 512, 2048, MoEActivationFunction.SILU),
+    "w01NVFP4_w2NVFP4": (ttnn.gguf_nvfp4, ttnn.gguf_nvfp4, 16, 1, 8, 512, 2048, MoEActivationFunction.SILU),
+    "w01Q8_0_w2Q8_0": (ttnn.gguf_q8_0, ttnn.gguf_q8_0, 16, 1, 8, 512, 2048, MoEActivationFunction.SILU),
+    "w01Q4_0_w2Q4_0": (ttnn.gguf_q4_0, ttnn.gguf_q4_0, 16, 1, 8, 512, 2048, MoEActivationFunction.SILU),
+    "w01IQ4_XS_w2IQ4_XS": (ttnn.gguf_iq4_xs, ttnn.gguf_iq4_xs, 16, 1, 8, 512, 2048, MoEActivationFunction.SILU),
+    "w01IQ2_XXS_w2IQ2_XXS": (ttnn.gguf_iq2_xxs, ttnn.gguf_iq2_xxs, 16, 1, 8, 512, 2048, MoEActivationFunction.SILU),
+    "w01BF4_w2Q6_K": (None, ttnn.gguf_q6_k, 16, 1, 8, 512, 2048, MoEActivationFunction.SILU),
+    "w01MXFP4_w2MXFP4_e16_t64_n768": (
+        ttnn.gguf_mxfp4,
+        ttnn.gguf_mxfp4,
+        16,
+        64,
+        8,
+        768,
+        2048,
+        MoEActivationFunction.SILU,
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "device_params",
+    [{"dispatch_core_axis": ttnn.DispatchCoreAxis.ROW, "trace_region_size": 500000}],
+    indirect=True,
+)
+@pytest.mark.parametrize("cell", list(_GGUF_BIAS_CELLS))
+@pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
+def test_moe_compute_single_card_gguf_bias(mesh_device, mesh_shape, cell):
+    """GGUF weights with a bias (has_bias, the prepare functions' b0/b1/b2), the local output: the golden takes the
+    records' dequantizations and the biases. Blackhole only."""
+    if mesh_device.arch() != ttnn.device.Arch.BLACKHOLE:
+        pytest.skip("GGUF weights run on Blackhole")
+    w0_w1_gguf_dtype, w2_gguf_dtype, experts, tokens, k, N, hidden_size, activation = _GGUF_BIAS_CELLS[cell]
+    _run_moe_compute_single_card_test(
+        mesh_device=mesh_device,
+        mesh_shape=mesh_shape,
+        experts_per_device=experts,
+        tokens_per_device=tokens,
+        selected_experts_k=k,
+        N=N,
+        hidden_size=hidden_size,
+        output_height_shard_dim=4,
+        output_width_shard_dim=auto_output_width_shard_dim(hidden_size),
+        dtype=ttnn.bfloat16,
+        activation_type=activation,
+        has_bias=True,
+        compute_only=False,
+        op_cluster_axis=0,
+        fp32_dest_acc_en=True,
+        w2_gguf_dtype=w2_gguf_dtype,
+        w0_w1_gguf_dtype=w0_w1_gguf_dtype,
+    )
+
+
+# GGUF W0/W1 where ring positions own an odd column count outside the compact layout (intermediate 90 tiles over 8
+# positions: 11 or 12 columns each): N2880 H2880 top_k 4 in MXFP4, with and without a bias, and Q4_K gate/up with a Q8_0
+# down. (W0/W1 format, W2 format, tokens, top_k, hidden size, activation, has_bias)
+_GGUF_ODD_COLUMN_CELLS = {
+    "n2880_mxfp4_t1": (ttnn.gguf_mxfp4, ttnn.gguf_mxfp4, 1, 4, 2880, MoEActivationFunction.SWIGLU, False),
+    "n2880_mxfp4_t32": (ttnn.gguf_mxfp4, ttnn.gguf_mxfp4, 32, 4, 2880, MoEActivationFunction.SWIGLU, False),
+    "n2880_mxfp4_bias_t1": (ttnn.gguf_mxfp4, ttnn.gguf_mxfp4, 1, 4, 2880, MoEActivationFunction.SWIGLU, True),
+    "n2880_mxfp4_bias_t32": (ttnn.gguf_mxfp4, ttnn.gguf_mxfp4, 32, 4, 2880, MoEActivationFunction.SWIGLU, True),
+    "q4_k_q8_0_h2048_t1": (ttnn.gguf_q4_k, ttnn.gguf_q8_0, 1, 8, 2048, MoEActivationFunction.SILU, False),
+}
+
+
+@pytest.mark.parametrize(
+    "device_params",
+    [{"dispatch_core_axis": ttnn.DispatchCoreAxis.ROW, "trace_region_size": 500000}],
+    indirect=True,
+)
+@pytest.mark.parametrize("cell", list(_GGUF_ODD_COLUMN_CELLS))
+@pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
+def test_moe_compute_single_card_gguf_odd_columns(mesh_device, mesh_shape, cell):
+    """GGUF W0/W1 and W2 with intermediate size 2880 (odd column counts per ring position, not compact), 16 experts,
+    the local output: the golden takes the records' dequantizations. Blackhole only."""
+    if mesh_device.arch() != ttnn.device.Arch.BLACKHOLE:
+        pytest.skip("GGUF weights run on Blackhole")
+    w0_w1_gguf_dtype, w2_gguf_dtype, tokens, k, hidden_size, activation, has_bias = _GGUF_ODD_COLUMN_CELLS[cell]
+    _run_moe_compute_single_card_test(
+        mesh_device=mesh_device,
+        mesh_shape=mesh_shape,
+        experts_per_device=16,
+        tokens_per_device=tokens,
+        selected_experts_k=k,
+        N=2880,
+        hidden_size=hidden_size,
+        output_height_shard_dim=4,
+        output_width_shard_dim=auto_output_width_shard_dim(hidden_size),
+        dtype=ttnn.bfloat16,
+        activation_type=activation,
+        has_bias=has_bias,
+        compute_only=False,
+        op_cluster_axis=0,
+        fp32_dest_acc_en=True,
+        w2_gguf_dtype=w2_gguf_dtype,
+        w0_w1_gguf_dtype=w0_w1_gguf_dtype,
     )
 
 

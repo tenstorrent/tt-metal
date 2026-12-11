@@ -8,10 +8,16 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <cstring>
+#include <bit>
 #include <numeric>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/experimental/gguf.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
@@ -35,6 +41,7 @@
 #include "ttnn/tensor/tensor.hpp"
 
 #include "device/kernels/moe_ring_common.h"
+#include "device/moe_expert_rows_plan.hpp"
 
 namespace ttnn::experimental {
 
@@ -448,6 +455,206 @@ WeightCoreShardMaps get_weight_core_shard_maps(
 
     result.dram_core_range_set = ttnn::CoreRangeSet(std::move(dram_core_ranges));
     return result;
+}
+
+namespace {
+
+namespace gguf_host = ttnn::experimental::prim::expert_rows_host;
+
+// One GGUF source tensor of a ring position's N tile: the tensor of `expert` and its N tile.
+struct GgufTileSource {
+    const ttnn::Tensor* tensor;
+    uint32_t n_tile;
+};
+
+// The bias of local N tile n as a bf16 tile of the expert rows reader: its 32 values in row 0 (faces 0 and 1), zeros
+// elsewhere; values(c) is the bias of the tile's column c.
+template <class Values>
+void write_bias_tile(uint32_t* tile_words, Values&& values) {
+    std::array<uint16_t, 1024> tile{};
+    for (uint32_t c = 0; c < 32; ++c) {
+        tile[(c < 16 ? 0 : 256) + c % 16] = std::bit_cast<uint16_t>(bfloat16(values(c)));
+    }
+    std::memcpy(tile_words, tile.data(), sizeof(tile));
+}
+
+// GGUF records into the layout the expert rows reader reads (gguf_host::GgufRecordLayout): per ring position's DRAM
+// bank, per (layer, expert), the records of the position's `tiles(shard)` N tiles, each N tile's K groups in order;
+// source(shard, expert, n) names the source of local N tile n. Every source is [k_tiles * 32, n_tiles * 32] ([K, N],
+// from_gguf). With a bias (layout.bias_offset), bias(shard, expert, n, c) is the bias of column c of local N tile n.
+// Only bits move.
+template <class Tiles, class Source, class Bias>
+ttnn::Tensor gguf_records_tensor(
+    ttnn::MeshDevice* mesh_device,
+    const gguf_host::GgufRecordLayout& layout,
+    const CoreRangeSet& banks,
+    uint32_t num_shards,
+    uint32_t L,
+    uint32_t E,
+    uint32_t k_tiles,
+    uint32_t n_tiles,
+    Tiles&& tiles,
+    Source&& source,
+    Bias&& bias) {
+    const tt::tt_metal::DataType dtype = layout.dtype;
+    const uint32_t records_per_page = tt::tt_metal::experimental::gguf_records_per_page(dtype, k_tiles * TILE_SIZE);
+    const uint32_t word = sizeof(uint32_t);
+    TT_FATAL(layout.record_bytes % word == 0 && layout.record_stride % word == 0, "GGUF records of whole words");
+    const size_t slice_words = layout.slice_bytes / word, record_words = layout.record_bytes / word;
+    std::vector<uint32_t> words(size_t{num_shards} * L * E * slice_words, 0u);
+    for (uint32_t expert = 0; expert < L * E; ++expert) {
+        for (uint32_t shard = 0; shard < num_shards; ++shard) {
+            const size_t slice = (size_t{shard} * L * E + expert) * slice_words;
+            for (uint32_t n = 0; n < tiles(shard); ++n) {
+                const GgufTileSource src = source(shard, expert, n);
+                // the records' raw words (get_as refuses GGUF dtypes)
+                const tt::tt_metal::HostBuffer buffer =
+                    tt::tt_metal::host_buffer::get_host_buffer(src.tensor->host_tensor());
+                const auto words_of = buffer.view_as<uint32_t>();
+                for (uint32_t g = 0; g < layout.k_groups; ++g) {
+                    // the from_gguf page of record (g, n_tile): records_per_page consecutive K groups of one N tile
+                    const size_t page = size_t{g / records_per_page} * n_tiles + src.n_tile;
+                    const size_t from = (page * records_per_page + g % records_per_page) * record_words;
+                    const size_t to = slice + (size_t{n} * layout.k_groups + g) * (layout.record_stride / word);
+                    TT_FATAL(
+                        from + record_words <= words_of.size(), "a GGUF tensor holds fewer records than its shape");
+                    std::copy_n(words_of.begin() + from, record_words, words.begin() + to);
+                }
+                if (layout.bias_offset != 0) {
+                    const size_t at = slice + (layout.bias_offset + size_t{n} * gguf_host::kGgufBiasTileBytes) / word;
+                    write_bias_tile(&words[at], [&](uint32_t c) { return bias(shard, expert, n, c); });
+                }
+            }
+        }
+    }
+    const uint32_t row_words = gguf_host::kGgufRowBytes / word,
+                   slice_rows = layout.slice_bytes / gguf_host::kGgufRowBytes;
+    const ttnn::MemoryConfig memory_config{
+        tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED,
+        tt::tt_metal::BufferType::DRAM,
+        tt::tt_metal::ShardSpec(banks, {L * E * slice_rows, row_words}, tt::tt_metal::ShardOrientation::ROW_MAJOR),
+    };
+    const tt::tt_metal::TensorSpec spec(
+        ttnn::Shape({num_shards, L, E, 1u, slice_rows, row_words}),
+        tt::tt_metal::TensorLayout(
+            tt::tt_metal::DataType::UINT32, tt::tt_metal::PageConfig(tt::tt_metal::Layout::ROW_MAJOR), memory_config));
+    return ttnn::Tensor(tt::tt_metal::HostTensor::from_buffer(tt::tt_metal::HostBuffer(std::move(words)), spec))
+        .to_device(mesh_device, memory_config);
+}
+
+// Checks GGUF host tensors of one dtype, each of `shape`; returns their dtype.
+tt::tt_metal::DataType check_gguf_tensors(
+    std::string_view what, const std::vector<ttnn::Tensor>& tensors, size_t count, const ttnn::Shape& shape) {
+    TT_FATAL(count > 0 && tensors.size() == count, "expected {} {} tensors, got {}", count, what, tensors.size());
+    const tt::tt_metal::DataType dtype = tensors.front().dtype();
+    for (const ttnn::Tensor& t : tensors) {
+        TT_FATAL(t.dtype() == dtype, "every {} tensor must be {}, got {}", what, dtype, t.dtype());
+        TT_FATAL(t.logical_shape() == shape, "each {} tensor must be {}, got {}", what, shape, t.logical_shape());
+        TT_FATAL(t.storage_type() == ttnn::StorageType::HOST, "{} tensors must be on the host", what);
+    }
+    return dtype;
+}
+
+// A bias of `count` values (L * E rows, (layer, expert) order), as floats; empty without one.
+std::vector<float> bias_values(std::string_view what, const std::optional<ttnn::Tensor>& bias, size_t count) {
+    if (!bias.has_value()) {
+        return {};
+    }
+    TT_FATAL(bias->storage_type() == ttnn::StorageType::HOST, "{} must be on the host", what);
+    std::vector<float> values = bias->to_vector<float>();
+    TT_FATAL(values.size() == count, "{} must hold L * E rows ({} values), got {}", what, count, values.size());
+    return values;
+}
+
+}  // namespace
+
+ttnn::Tensor prepare_w2_gguf_tensor_for_moe_compute(
+    ttnn::MeshDevice* mesh_device,
+    const std::vector<ttnn::Tensor>& w2,
+    uint32_t L,
+    uint32_t E,
+    uint32_t hidden_size,
+    uint32_t intermediate_size,
+    const std::optional<ttnn::Tensor>& b2) {
+    TT_FATAL(
+        hidden_size % TILE_SIZE == 0 && intermediate_size % TILE_SIZE == 0,
+        "hidden_size {} and intermediate_size {} must be multiples of {}",
+        hidden_size,
+        intermediate_size,
+        TILE_SIZE);
+    const auto dtype = check_gguf_tensors("W2", w2, size_t{L} * E, ttnn::Shape({intermediate_size, hidden_size}));
+    const uint32_t hidden_tiles = hidden_size / TILE_SIZE, intermediate_tiles = intermediate_size / TILE_SIZE;
+    const auto refusal = gguf_host::gguf_w2_refusal(dtype, hidden_tiles, intermediate_tiles, false);
+    TT_FATAL(!refusal.has_value(), "prepare_w2_gguf_tensor_for_moe_compute: {}", refusal.value_or(""));
+    const auto shard_maps = get_weight_core_shard_maps(mesh_device, hidden_size, intermediate_size);
+    const uint32_t num_shards = shard_maps.dram_core_range_set.num_cores();
+    const auto shards = gguf_host::shard_layouts(hidden_tiles, intermediate_tiles, false, num_shards);
+    const std::vector<float> bias = bias_values("b2", b2, size_t{L} * E * hidden_size);
+    return gguf_records_tensor(
+        mesh_device,
+        gguf_host::gguf_w2_layout(dtype, hidden_tiles, intermediate_tiles, num_shards, b2.has_value()),
+        shard_maps.dram_core_range_set,
+        num_shards,
+        L,
+        E,
+        intermediate_tiles,
+        hidden_tiles,
+        [&](uint32_t shard) { return shards[shard].output_tiles; },
+        [&](uint32_t shard, uint32_t expert, uint32_t n) {
+            return GgufTileSource{&w2[expert], shards[shard].first_output_tile + n};
+        },
+        [&](uint32_t shard, uint32_t expert, uint32_t n, uint32_t c) {
+            return bias[size_t{expert} * hidden_size + (shards[shard].first_output_tile + n) * TILE_SIZE + c];
+        });
+}
+
+ttnn::Tensor prepare_w0_w1_gguf_tensor_for_moe_compute(
+    ttnn::MeshDevice* mesh_device,
+    const std::vector<ttnn::Tensor>& w0,
+    const std::vector<ttnn::Tensor>& w1,
+    uint32_t L,
+    uint32_t E,
+    uint32_t hidden_size,
+    uint32_t intermediate_size,
+    const std::optional<ttnn::Tensor>& b0,
+    const std::optional<ttnn::Tensor>& b1) {
+    TT_FATAL(
+        hidden_size % TILE_SIZE == 0 && intermediate_size % TILE_SIZE == 0,
+        "hidden_size {} and intermediate_size {} must be multiples of {}",
+        hidden_size,
+        intermediate_size,
+        TILE_SIZE);
+    TT_FATAL(b0.has_value() == b1.has_value(), "prepare_w0_w1_gguf_tensor_for_moe_compute: b0 and b1 go together");
+    const ttnn::Shape shape({hidden_size, intermediate_size});
+    const auto dtype = check_gguf_tensors("W0", w0, size_t{L} * E, shape);
+    TT_FATAL(check_gguf_tensors("W1", w1, size_t{L} * E, shape) == dtype, "W0 and W1 must be one GGUF dtype");
+    const uint32_t hidden_tiles = hidden_size / TILE_SIZE, intermediate_tiles = intermediate_size / TILE_SIZE;
+    const auto refusal = gguf_host::gguf_w0_w1_refusal(dtype, hidden_tiles, intermediate_tiles, false);
+    TT_FATAL(!refusal.has_value(), "prepare_w0_w1_gguf_tensor_for_moe_compute: {}", refusal.value_or(""));
+    const auto shard_maps = get_weight_core_shard_maps(mesh_device, hidden_size, intermediate_size);
+    const uint32_t num_shards = shard_maps.dram_core_range_set.num_cores();
+    const auto shards = gguf_host::shard_layouts(hidden_tiles, intermediate_tiles, false, num_shards);
+    const std::vector<float> bias0 = bias_values("b0", b0, size_t{L} * E * intermediate_size);
+    const std::vector<float> bias1 = bias_values("b1", b1, size_t{L} * E * intermediate_size);
+    // a column group's tiles in the order DEST takes them: W0 then W1 of its first column, then of its second
+    return gguf_records_tensor(
+        mesh_device,
+        gguf_host::gguf_w0_w1_layout(dtype, hidden_tiles, intermediate_tiles, num_shards, b0.has_value()),
+        shard_maps.dram_core_range_set,
+        num_shards,
+        L,
+        E,
+        hidden_tiles,
+        intermediate_tiles,
+        [&](uint32_t shard) { return 2 * shards[shard].columns; },
+        [&](uint32_t shard, uint32_t expert, uint32_t n) {
+            const auto& weights = n % 2 == 0 ? w0 : w1;
+            return GgufTileSource{&weights[expert], shards[shard].first_column + n / 2};
+        },
+        [&](uint32_t shard, uint32_t expert, uint32_t n, uint32_t c) {
+            const auto& bias = n % 2 == 0 ? bias0 : bias1;
+            return bias[size_t{expert} * intermediate_size + (shards[shard].first_column + n / 2) * TILE_SIZE + c];
+        });
 }
 
 WeightMemoryConfigs get_weight_mem_configs(

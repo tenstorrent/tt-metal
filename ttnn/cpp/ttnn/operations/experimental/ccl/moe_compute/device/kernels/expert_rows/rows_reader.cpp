@@ -19,6 +19,11 @@
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 #include "expert_rows_common.h"
+#if MOE_W2_GGUF
+#include "experimental/gguf_page.h"
+#include "ttnn/operations/matmul/device/kernels/gguf/gguf_record_reader.hpp"
+#include "gguf_lookup_split.h"
+#endif
 
 namespace {
 
@@ -93,6 +98,8 @@ static_assert(packet_tiles * weight_tile_bytes <= NOC_MAX_BURST_SIZE, "a block's
 static_assert(top_k >= 1 && top_k <= 32, "top_k in 1..32 (kMaxTopK, moe_expert_rows_plan.hpp)");
 constexpr uint32_t index_page_entries = index_page_bytes / expert_rows::u16_bytes;
 constexpr uint16_t not_local = 0xFFFFu;
+// Two u16 entries of the routing scratch as one word; may alias their u16 accesses.
+using u16_pair = uint32_t __attribute__((may_alias));
 
 constexpr uint32_t single_chunk_tiles = expert_rows::single_chunk_tiles(chunk_tiles, row_tiles, hidden_tiles);
 constexpr uint32_t gate_up_chunks = expert_rows::div_up(hidden_tiles, chunk_tiles);
@@ -148,7 +155,7 @@ FORCE_INLINE EntryArea entry_area(uint32_t routing, uint32_t core, uint32_t area
     return {addr, expert, expert + capacity, expert + 2 * capacity, expert + 3 * capacity};
 }
 
-// The device's own mapping row, the mapping rows of this core's sources, and its tokens' expert ids and scores.
+// The device's own mapping row, the mapping rows of this core's other sources, and its tokens' expert ids and scores.
 template <typename MappingAccessor, typename IndicesAccessor, typename ScoresAccessor>
 FORCE_INLINE void read_routing_inputs(
     const Noc& noc,
@@ -163,6 +170,9 @@ FORCE_INLINE void read_routing_inputs(
     noc.async_read(
         mapping, CoreLocalMem<uint32_t>(routing + routing_own_mapping), mapping_bytes, {.page_id = device_id}, {});
     for (uint32_t source = 0; source < range.sources; ++source) {
+        if (source_mapping_row(range.first_source + source) == device_id) {
+            continue;
+        }
         noc.async_read(
             mapping,
             CoreLocalMem<uint32_t>(routing + routing_source_mappings + source * mapping_page_bytes),
@@ -188,15 +198,27 @@ FORCE_INLINE void read_routing_inputs(
 }
 
 // The mapping rows in place: the own row becomes each global expert's local expert (not_local unless the device maps
-// it to itself), each source's row the local expert of the experts that source sends to this device.
-FORCE_INLINE void map_to_local_experts(uint32_t routing, uint32_t sources, uint32_t device_id) {
-    // this RISC alone works on the scratch after the reads: plain pointers
-    tt_l1_ptr uint16_t* local_expert = reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_own_mapping);
+// it to itself), each other source's row the local expert of the experts that source sends to this device.
+FORCE_INLINE void map_to_local_experts(uint32_t routing, const TokenRange& range, uint32_t device_id) {
+    // this RISC alone works on the scratch after the reads: plain pointers; the own row two experts per word
+    static_assert(routing_own_mapping % sizeof(uint32_t) == 0, "the own mapping row is word aligned");
+    tt_l1_ptr u16_pair* local_pair = reinterpret_cast<tt_l1_ptr u16_pair*>(routing + routing_own_mapping);
     uint32_t next_local_expert = 0;
-    for (uint32_t expert = 0; expert < global_experts; ++expert) {
-        local_expert[expert] = local_expert[expert] == device_id ? next_local_expert++ : not_local;
+    for (uint32_t pair = 0; pair < global_experts / 2; ++pair) {
+        const uint32_t devices = local_pair[pair];
+        const uint32_t low = (devices & 0xFFFFu) == device_id ? next_local_expert++ : not_local;
+        const uint32_t high = (devices >> 16) == device_id ? next_local_expert++ : not_local;
+        local_pair[pair] = low | (high << 16);
     }
-    for (uint32_t source = 0; source < sources; ++source) {
+    tt_l1_ptr uint16_t* local_expert = reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_own_mapping);
+    if constexpr (global_experts % 2 == 1) {
+        local_expert[global_experts - 1] =
+            local_expert[global_experts - 1] == device_id ? next_local_expert : not_local;
+    }
+    for (uint32_t source = 0; source < range.sources; ++source) {
+        if (source_mapping_row(range.first_source + source) == device_id) {
+            continue;
+        }
         tt_l1_ptr uint16_t* source_expert =
             reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_source_mappings + source * mapping_page_bytes);
         for (uint32_t expert = 0; expert < global_experts; ++expert) {
@@ -206,14 +228,19 @@ FORCE_INLINE void map_to_local_experts(uint32_t routing, uint32_t sources, uint3
 }
 
 // This core's local entries (local expert, token, score, k) in token order, then k order, into its entry area.
-FORCE_INLINE void collect_local_entries(uint32_t routing, const EntryArea& area, const TokenRange& range) {
+FORCE_INLINE void collect_local_entries(
+    uint32_t routing, const EntryArea& area, const TokenRange& range, uint32_t device_id) {
     const tt_l1_ptr uint16_t* token_ids = reinterpret_cast<const tt_l1_ptr uint16_t*>(routing + routing_token_ids);
     const tt_l1_ptr uint16_t* token_scores =
         reinterpret_cast<const tt_l1_ptr uint16_t*>(routing + routing_token_scores);
     uint32_t entry_count = 0;
     for (uint32_t token = range.first; token < range.end; ++token) {
+        // a source whose mapping row is this device's own row maps as the own row
+        const uint32_t source = token / tokens_per_source - range.first_source;
         const tt_l1_ptr uint16_t* source_expert = reinterpret_cast<const tt_l1_ptr uint16_t*>(
-            routing + routing_source_mappings + (token / tokens_per_source - range.first_source) * mapping_page_bytes);
+            source_mapping_row(range.first_source + source) == device_id
+                ? routing + routing_own_mapping
+                : routing + routing_source_mappings + source * mapping_page_bytes);
         const tt_l1_ptr uint16_t* ids = token_ids + (token - range.first) * index_page_entries;
         for (uint32_t k_index = 0; k_index < top_k; ++k_index) {
             const uint32_t id = ids[k_index];
@@ -257,12 +284,25 @@ struct RoutingTable {
     uint32_t routed_rows = 0;
 };
 
+// Zeroes n u16 from a word-aligned address, two per store.
+FORCE_INLINE void zero_u16(tt_l1_ptr uint16_t* first, uint32_t n) {
+    tt_l1_ptr u16_pair* pairs = reinterpret_cast<tt_l1_ptr u16_pair*>(first);
+    for (uint32_t pair = 0; pair < n / 2; ++pair) {
+        pairs[pair] = 0;
+    }
+    if (n % 2 == 1) {
+        first[n - 1] = 0;
+    }
+}
+
+static_assert(
+    routing_expert_rows % sizeof(uint32_t) == 0 && (routing_table + table_block.row_counts) % sizeof(uint32_t) == 0,
+    "the expert row counts are word aligned");
+
 // Rows per local expert over every core's entries, at most `tokens` each (its e_t page).
 FORCE_INLINE void count_expert_rows(
     RoutingTable& table, uint32_t routing, uint32_t program_cores, uint32_t area_bytes, uint32_t capacity) {
-    for (uint32_t expert = 0; expert < local_experts; ++expert) {
-        table.expert_rows[expert] = 0;
-    }
+    zero_u16(table.expert_rows, local_experts);
     for (uint32_t core = 0; core < program_cores; ++core) {
         const EntryArea area = entry_area(routing, core, area_bytes, capacity);
         const uint32_t entry_count = area.count();
@@ -274,14 +314,21 @@ FORCE_INLINE void count_expert_rows(
     }
 }
 
-// The local experts with rows ascending and their first rows; each expert's count becomes its fill cursor.
+// The local experts with rows ascending and their first rows; each expert's count becomes its fill cursor. The counts
+// are read two per word, which skips pairs of experts without rows.
 FORCE_INLINE void lay_out_experts(RoutingTable& table) {
-    for (uint32_t expert = 0; expert < local_experts; ++expert) {
-        if (table.expert_rows[expert]) {
-            table.active_experts[table.active++] = expert;
-            table.expert_first_row[expert] = table.routed_rows;
-            table.routed_rows += table.expert_rows[expert];
-            table.expert_rows[expert] = 0;
+    const tt_l1_ptr u16_pair* pairs = reinterpret_cast<const tt_l1_ptr u16_pair*>(table.expert_rows);
+    for (uint32_t pair = 0; pair < expert_rows::div_up(local_experts, 2); ++pair) {
+        if (pairs[pair] == 0 && 2 * pair + 1 < local_experts) {
+            continue;
+        }
+        for (uint32_t expert = 2 * pair; expert < 2 * pair + 2 && expert < local_experts; ++expert) {
+            if (table.expert_rows[expert]) {
+                table.active_experts[table.active++] = expert;
+                table.expert_first_row[expert] = table.routed_rows;
+                table.routed_rows += table.expert_rows[expert];
+                table.expert_rows[expert] = 0;
+            }
         }
     }
 }
@@ -438,7 +485,7 @@ FORCE_INLINE uint32_t deal_jobs(const RoutingTable& table, uint32_t routing, tt_
 }
 
 // The ctl block (job count, active experts, routed rows) and the table head for the placement program: routed rows,
-// per-expert counts and first rows.
+// per-expert counts, and the first rows of the experts with rows (no reader of the table uses the others').
 FORCE_INLINE void write_table_head(
     const RoutingTable& table, uint32_t routing, volatile tt_l1_ptr expert_rows::CtlHeader* ctl, uint32_t table_jobs) {
     ctl->table_jobs = table_jobs;
@@ -449,11 +496,11 @@ FORCE_INLINE void write_table_head(
         reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_table + table_block.row_counts);
     tt_l1_ptr uint16_t* head_expert_first_row =
         reinterpret_cast<tt_l1_ptr uint16_t*>(routing + routing_table + table_block.first_rows);
-    uint32_t first_row = 0;
-    for (uint32_t expert = 0; expert < local_experts; ++expert) {
+    zero_u16(head_expert_rows, local_experts);
+    for (uint32_t active_slot = 0; active_slot < table.active; ++active_slot) {
+        const uint32_t expert = table.active_experts[active_slot];
         head_expert_rows[expert] = table.expert_rows[expert];
-        head_expert_first_row[expert] = first_row;
-        first_row += table.expert_rows[expert];
+        head_expert_first_row[expert] = table.expert_first_row[expert];
     }
     asm volatile("" ::: "memory");  // the table's stores are issued before NoC commands send it
 }
@@ -776,11 +823,16 @@ FORCE_INLINE void read_block(StreamCursor& cursor, ReadState& state, uint32_t ds
     }
 }
 
-// The whole stream into cb_w: blocks_in_flight blocks in flight at most, one transaction id each; a block is pushed
-// once its reads landed.
+// total_blocks of the stream into cb_w, whose block slots start at weight_slots, after first_block blocks streamed
+// before: blocks_in_flight blocks in flight at most, one transaction id each; a block is pushed once its reads landed.
 FORCE_INLINE void stream_weights(
-    const Noc& noc, CircularBuffer& cb_w, StreamCursor& cursor, uint32_t total_blocks, uint32_t bank) {
-    const uint32_t weight_slots = cb_w.get_write_ptr();
+    const Noc& noc,
+    CircularBuffer& cb_w,
+    StreamCursor& cursor,
+    uint32_t total_blocks,
+    uint32_t bank,
+    uint32_t weight_slots,
+    uint32_t first_block = 0) {
     ReadState state;
     state.set(bank, packet_tiles);
     cursor.open_pass();
@@ -795,7 +847,7 @@ FORCE_INLINE void stream_weights(
                 read_block(
                     cursor,
                     state,
-                    weight_slots + (issued % block_slots) * block_bytes,
+                    weight_slots + ((first_block + issued) % block_slots) * block_bytes,
                     tiles,
                     issued % transaction_ids + 1);
             }
@@ -811,6 +863,202 @@ FORCE_INLINE void stream_weights(
     }
     noc_async_read_set_trid(0);
 }
+
+#if MOE_W2_GGUF
+// Weights as GGUF records: per pass, this core's N tiles of the job's expert (W2: its output tiles; W0/W1: its column
+// tiles), each tile's K groups in order, from the slice of that (layer, expert) in this ring position's bank
+// (moe_expert_rows_plan.hpp GgufRecordLayout), into the page CB as the decoder's pages, by the GGUF matmul's reader
+// loops (gguf_record_reader.hpp): one-page records directly, MXFP4's as two pages, larger ones staged in the stage CB.
+// Codebook formats: the reader looks up its parts of each page (gguf_lookup_split.h). With a bias, the pass's bias
+// tiles (one bf16 tile per N tile, after the slice's records) first, into the bias CB, one group slot per group.
+alignas(4) std::uint16_t gguf_table_copy[1024 / 2];  // local_level_table
+
+// The reader's lookups of a record's pages: one copy per format, shared by the W2 and W0/W1 streams (kernel size).
+template <experimental::gguf::Format FMT, uint32_t pages, uint32_t page, uint32_t parts, uint32_t reader_parts>
+__attribute__((noinline)) void lookup_record(const uint32_t first, const std::uint16_t* table) {
+    gguf_reader::lookup_pages<FMT, pages>(first, page, table, 0, parts, reader_parts);
+}
+
+template <
+    uint32_t fmt,
+    uint32_t pages_cb,
+    uint32_t stage_cb,
+    uint32_t record_bytes,
+    uint32_t record_stride,
+    uint32_t k_groups,
+    uint32_t slice_bytes,
+    uint32_t page,         // bytes per page CB page
+    uint32_t ring,         // page CB pages
+    uint32_t unit,         // one-page records per unit
+    uint32_t in_flight,    // units / records in flight
+    uint32_t bias_cb,      // with a bias
+    uint32_t bias_offset>  // with a bias: of its tiles in a slice; else 0
+struct GgufStream {
+    static constexpr auto FMT = static_cast<experimental::gguf::Format>(fmt);
+    static constexpr bool expanded = false;
+    using R = gguf_reader::Record<FMT, expanded>;
+    static constexpr uint32_t P = R::pages;
+    // MXFP4's two pages are read whole (moe_expert_rows_plan.hpp)
+    static constexpr bool staged = P > 1 && FMT != experimental::gguf::Format::MXFP4;
+    static constexpr uint32_t slots = 3;  // expert_rows_host::kGgufRecordSlots
+    static constexpr bool lookups = experimental::gguf::is_codebook<FMT>() && !expanded;
+    static constexpr expert_rows::GgufLookupSplit split = expert_rows::gguf_lookup_split<fmt>();
+    static_assert(record_bytes == R::bytes, "a record is its scale rows then its codes parts");
+
+    // The page CB's write pointer in its ring of `ring` pages: a pass of a one- or two-page format pushes any number of
+    // pages, and the next pass's reads wrap from where it left off.
+    static inline uint32_t ring_start = 0;
+
+    // Once, before the first pass: the stage CB's slots (never pushed).
+    static FORCE_INLINE void reserve_stage() {
+        if constexpr (staged) {
+            CircularBuffer(stage_cb).reserve_back(1);
+        }
+    }
+
+    static FORCE_INLINE void stream_pass(
+        const Noc& noc,
+        uint32_t bank,
+        uint32_t addr,
+        uint32_t expert,
+        uint32_t first_tile,
+        uint32_t tiles,
+        uint32_t groups) {
+        using namespace experimental::gguf;
+        if constexpr (has_bias) {
+            static_assert(bias_offset != 0, "a bias has its tiles in the slice");
+            constexpr uint32_t bias_tile_bytes = 2048;  // a bf16 tile
+            // one group slot at a time: the CB is whole slots, so a slot never crosses its end
+            CircularBuffer bias(bias_cb);
+            const uint32_t from = addr + expert * slice_bytes + bias_offset + first_tile * bias_tile_bytes;
+            for (uint32_t group = 0, tile = 0; group < groups; ++group) {
+                const uint32_t real = tiles - tile < expert_rows::group_tiles ? tiles - tile : expert_rows::group_tiles;
+                bias.reserve_back(expert_rows::group_tiles);
+                if (real != 0) {  // a core of a split ring position may have no tiles in a pass
+                    noc_async_read(
+                        get_noc_addr_from_bank_id<true>(bank, from + tile * bias_tile_bytes),
+                        bias.get_write_ptr(),
+                        real * bias_tile_bytes);
+                    noc_async_read_barrier();
+                }
+                bias.push_back(expert_rows::group_tiles);
+                tile += real;
+            }
+        }
+        CircularBuffer pages(pages_cb);
+        uint32_t next = first_tile * k_groups;
+        const uint32_t total = tiles * k_groups;
+        auto record_address = [&]() {
+            return get_noc_addr_from_bank_id<true>(bank, addr + expert * slice_bytes + next++ * record_stride);
+        };
+        if constexpr (P == 1 && page == record_stride) {
+            // a unit is a run of records, one read into consecutive pages; it ends at the ring's end
+            gguf_reader::single_page_records<ring, unit, in_flight, page>(
+                noc,
+                pages,
+                total,
+                [](uint32_t n, uint32_t at) { return n < ring - at % ring ? n : ring - at % ring; },
+                [](uint32_t) { return false; },
+                [](uint32_t) {},
+                []() {},
+                [&](uint32_t j, uint32_t n, uint32_t offset, uint32_t trid, bool) {
+                    if (j == 0) {
+                        noc_async_read_set_trid(trid);
+                        noc_async_read(record_address(), pages.get_write_ptr() + offset, n * record_stride);
+                        next += n - 1;
+                    }
+                },
+                ring_start);
+            ring_start = (ring_start + total) % ring;
+        } else if constexpr (P == 1) {
+            gguf_reader::single_page_records<ring, unit, in_flight, page>(
+                noc,
+                pages,
+                total,
+                [&](uint32_t offset, uint32_t trid) {
+                    noc_async_read_set_trid(trid);
+                    noc_async_read(record_address(), pages.get_write_ptr() + offset, record_bytes);
+                },
+                ring_start);
+            ring_start = (ring_start + total) % ring;
+        } else if constexpr (FMT == Format::MXFP4) {
+            gguf_reader::paired_page_records<FMT, ring, in_flight, page>(
+                noc,
+                pages,
+                total,
+                [&](uint32_t offset, uint32_t trid) {
+                    noc_async_read_set_trid(trid);
+                    noc_async_read(record_address(), pages.get_write_ptr() + offset, record_bytes);
+                },
+                ring_start);
+            ring_start = (ring_start + 2 * total) % ring;
+        } else {
+            // Level tables of at most 1 KiB are copied to local memory; the larger ones (IQ2_S, IQ1_S, IQ1_M) stay in
+            // L1, as this kernel's stack has no room for them.
+            [[maybe_unused]] const std::uint16_t* table = nullptr;
+            CircularBuffer stage(stage_cb);
+            gguf_reader::staged_records<FMT, expanded, page, slots, in_flight>(
+                noc,
+                pages,
+                stage.get_write_ptr(),  // reserved once (reserve_stage), never pushed
+                record_stride,
+                total,
+                [&](uint32_t slot, uint32_t trid) {
+                    noc_async_read_set_trid(trid);
+                    noc_async_read(record_address(), stage.get_write_ptr() + slot * record_stride, record_bytes);
+                },
+                [&]() {
+                    if constexpr (lookups) {
+                        if constexpr (table_entries<FMT>() * 2 <= 1024) {
+                            table = local_level_table<FMT>(gguf_table_copy);
+                        } else {
+                            table = level_table<FMT>();
+                        }
+                    }
+                },
+                [&](const uint32_t first, auto&& spread_scales) {
+                    spread_scales();
+                    if constexpr (lookups) {
+                        lookup_record<FMT, P, page, split.parts, split.reader>(first, table);
+                        asm volatile("fence" ::: "memory");
+                    }
+                });
+        }
+        noc_async_read_set_trid(0);
+    }
+};
+
+using GgufW2 = GgufStream<
+    MOE_W2_GGUF_FMT,
+    get_named_compile_time_arg_val("cb_gguf_pages"),
+    get_named_compile_time_arg_val("cb_gguf_stage"),
+    get_named_compile_time_arg_val("gguf_record_bytes"),
+    get_named_compile_time_arg_val("gguf_record_stride"),
+    get_named_compile_time_arg_val("gguf_k_groups"),
+    get_named_compile_time_arg_val("gguf_slice_bytes"),
+    get_named_compile_time_arg_val("gguf_page_bytes"),
+    get_named_compile_time_arg_val("gguf_ring_pages"),
+    get_named_compile_time_arg_val("gguf_unit"),
+    get_named_compile_time_arg_val("gguf_in_flight"),
+    get_named_compile_time_arg_val("cb_gguf_bias"),
+    get_named_compile_time_arg_val("gguf_bias_offset")>;
+#if MOE_W0_W1_GGUF
+using GgufW0W1 = GgufStream<
+    MOE_W0_W1_GGUF_FMT,
+    get_named_compile_time_arg_val("cb_gguf_gu_pages"),
+    get_named_compile_time_arg_val("cb_gguf_gu_stage"),
+    get_named_compile_time_arg_val("gguf_gu_record_bytes"),
+    get_named_compile_time_arg_val("gguf_gu_record_stride"),
+    get_named_compile_time_arg_val("gguf_gu_k_groups"),
+    get_named_compile_time_arg_val("gguf_gu_slice_bytes"),
+    get_named_compile_time_arg_val("gguf_gu_page_bytes"),
+    get_named_compile_time_arg_val("gguf_gu_ring_pages"),
+    get_named_compile_time_arg_val("gguf_gu_unit"),
+    get_named_compile_time_arg_val("gguf_gu_in_flight"),
+    get_named_compile_time_arg_val("cb_gguf_gu_bias"),
+    get_named_compile_time_arg_val("gguf_gu_bias_offset")>;
+#endif
+#endif
 
 }  // namespace
 
@@ -840,6 +1088,11 @@ void kernel_main() {
     const uint32_t device_id = get_arg_val<uint32_t>(arg++);
     const bool half_column = get_arg_val<uint32_t>(arg++) == 1;
     const bool half_output = get_arg_val<uint32_t>(arg++) == 1;
+    [[maybe_unused]] const uint32_t output_tiles = get_arg_val<uint32_t>(arg++);        // real W2 output tiles
+    [[maybe_unused]] const uint32_t first_column_group = get_arg_val<uint32_t>(arg++);  // in this ring position
+    if (core_index == expert_rows::idle_core) {
+        return;
+    }
     const CommonArgs common = common_args();
     const bool root = core_index == 0;
 
@@ -855,9 +1108,9 @@ void kernel_main() {
     const auto indices = TensorAccessor(indices_args, indices_addr, index_page_bytes);
     const auto scores = TensorAccessor(scores_args, scores_addr, index_page_bytes);
     read_routing_inputs(noc, mapping, indices, scores, routing, range, device_id);
-    map_to_local_experts(routing, range.sources, device_id);
+    map_to_local_experts(routing, range, device_id);
     const EntryArea area = entry_area(routing, core_index, area_bytes, capacity);
-    collect_local_entries(routing, area, range);
+    collect_local_entries(routing, area, range, device_id);
     if (!root) {
         send_entries_to_root(noc, area, area_bytes, root_x, root_y);
     }
@@ -885,6 +1138,47 @@ void kernel_main() {
         .half_output = half_output};
     const uint32_t passes = 2 * jobs.count;
     StreamCursor cursor(jobs, groups, passes, w0_w1_addr, w2_addr, bank, common.piece_banks_arg);
-    stream_weights(noc, cb_w, cursor, stream_blocks(jobs, groups, passes), bank);
+#if MOE_W2_GGUF
+    // the gate/up passes stream their BFLOAT4_B blocks into cb_w as without GGUF (W0/W1 as GGUF records: their
+    // records), each down pass its records
+    static_assert(!weight_stationary, "W2 as GGUF records takes jobs of one row tile");
+    GgufW2::reserve_stage();
+#if MOE_W0_W1_GGUF
+    GgufW0W1::reserve_stage();
+#endif
+    [[maybe_unused]] const uint32_t weight_slots = cb_w.get_write_ptr();
+    [[maybe_unused]] uint32_t streamed = 0;
+    for (uint32_t pass_index = 0; pass_index < passes; ++pass_index) {
+        const Pass pass = pass_at(pass_index, passes, jobs.count);
+        if (pass.projection == Projection::GateUp) {
+#if MOE_W0_W1_GGUF
+            GgufW0W1::stream_pass(
+                noc,
+                bank,
+                w0_w1_addr,
+                jobs.expert(pass.job),
+                expert_rows::group_tiles * first_column_group,
+                groups.columns().tiles(),
+                column_groups);
+#else
+            cursor.pass = pass_index;
+            const uint32_t blocks = single_pass_blocks(groups, Projection::GateUp);
+            stream_weights(noc, cb_w, cursor, blocks, bank, weight_slots, streamed);
+            streamed += blocks;
+#endif
+        } else {
+            GgufW2::stream_pass(
+                noc,
+                bank,
+                w2_addr,
+                jobs.expert(pass.job),
+                expert_rows::group_tiles * first_output_group,
+                output_tiles,
+                output_groups);
+        }
+    }
+#else
+    stream_weights(noc, cb_w, cursor, stream_blocks(jobs, groups, passes), bank, cb_w.get_write_ptr());
+#endif
     noc.async_write_barrier();  // the root's table block
 }

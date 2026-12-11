@@ -13,6 +13,7 @@
 #include "api/dataflow/noc_semaphore.h"
 #include "api/core_local_mem.h"
 #include "experimental/gguf_page.h"
+#include "gguf_record_reader.hpp"
 
 alignas(4) std::uint16_t table_copy[1024 / 2];  // local_level_table
 
@@ -127,15 +128,8 @@ void kernel_main() {
             if (requests.value() > served) {
                 const uint32_t first = address.value();
                 invalidate_l1_cache();
-                for (uint32_t p = 0; p < P; p++) {
-                    lookup_grid<FMT>(
-                        reinterpret_cast<const uint32_t*>(first + p * page + index_offset<FMT>()),
-                        table,
-                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(first + p * page),
-                        GGUF_READER_PARTS,
-                        GGUF_LOOKUP_PARTS,
-                        GGUF_READER_PARTS + GGUF_WRITER_PARTS);
-                }
+                gguf_reader::lookup_pages<FMT, P>(
+                    first, page, table, GGUF_READER_PARTS, GGUF_LOOKUP_PARTS, GGUF_READER_PARTS + GGUF_WRITER_PARTS);
                 asm volatile("fence" ::: "memory");
                 answers.set(++served);
                 if (served == (table_entries<FMT>() * 2 <= 1024 ? 1u : 2u)) {
