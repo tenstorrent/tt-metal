@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <tuple>
 #include <numeric>
@@ -159,7 +160,16 @@ double pack_sub_cycles(int64_t tiles, bool dst16) {
 
 // CMO: one subblock's steady-state period: the slower of the math (pair_cycles per pair) and the pack thread
 // CMO debug hook AMM_DEBUG=CMO=0 (C++ and _pyref): the price before CMO (math only per subblock, no handshake), A / B only
-bool cmo_enabled() { return debug::get_or("CMO", "") != "0"; }
+// (PSF: the hook read once per debug::set generation, per thread)
+bool cmo_enabled() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = true;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("CMO", "") != "0";
+        gen = g;
+    }
+    return on;
+}
 
 double sub_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb, int64_t kdepth,
                   bool dst16) {
@@ -545,12 +555,102 @@ double in1_block_us(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t N
                      occ, per});
 }
 
+// PSF step 2: in1_block_us split into its f-independent part (the strip shape, the doors' requests), prepared once per
+// configuration, and its evaluation at an AICLK (the same operations in the same order: the same value)
+struct In1Pre {
+    bool generic = false;  // an L1 weight read tile by tile: its shape depends on f (in1_block_us itself)
+    int64_t pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, Kt;
+    bool il, trb;
+    uint32_t l1b, shr, shc, perm;
+    In1Shape s{};
+    bool door = false;
+    std::array<std::vector<int64_t>, 8> reqs;
+    In1Pre(int64_t pcn_, int64_t nbx_, int64_t nt0_, int64_t Nt_, int64_t Nt_full_, int64_t ibw_, int64_t w_tb_,
+           bool il_, bool trb_, int64_t Kt_, uint32_t l1b_, uint32_t shr_, uint32_t shc_, uint32_t perm_)
+        : pcn(pcn_), nbx(nbx_), nt0(nt0_), Nt(Nt_), Nt_full(Nt_full_), ibw(ibw_), w_tb(w_tb_), Kt(Kt_), il(il_), trb(trb_),
+          l1b(l1b_), shr(shr_), shc(shc_), perm(perm_) {
+        generic = il && l1b;
+        if (generic) {
+            return;
+        }
+        s = in1_shape(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, il, trb, Kt, l1b, 1.0, shr, shc, perm);
+        door = cmo_enabled() && !il;
+        if (door) {  // (in1_door_us' request lists)
+            const auto segs = segments_2d(Nt_full, perm);
+            for (int64_t x = 0; x < nbx; ++x) {
+                const int64_t n0 = nt0 + x * pcn, n1 = nt0 + std::min(Nt, (x + 1) * pcn);
+                for (const auto& [c0, w, bank] : segs) {
+                    const int64_t lo = std::max(n0, c0), hi = std::min(n1, c0 + w);
+                    if (lo < hi) {
+                        reqs[bank].push_back((hi - lo) * w_tb);
+                    }
+                }
+            }
+        }
+    }
+    double eval(double f, double req_us, bool tr) const {
+        if (generic) {
+            return in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, req_us, tr, il, trb, Kt, l1b, shr, shc, perm);
+        }
+        double agg, per;
+        if (!tr) {  // IN1_R0AGG
+            agg = r0_bclk(nbx) * f;
+            per = 0.0;
+        } else {
+            agg = c1_bclk(nbx) * f;
+            per = s.link / (agg / double(nbx) * 1e3);
+        }
+        double occ = s.occ;
+        if (door) {
+            double t = 0.0;
+            for (int c = 0; c < 2; ++c) {
+                int k = 0;
+                for (int b = 4 * c; b < 4 * c + 4; ++b) {
+                    k += reqs[b].empty() ? 0 : 1;
+                }
+                for (int b = 4 * c; b < 4 * c + 4; ++b) {
+                    double sm = 0.0;
+                    for (const int64_t sz : reqs[b]) {
+                        sm += noc::door_read_cycles(double(sz), f, k);
+                    }
+                    t = std::max(t, double(ibw) * sm);
+                }
+            }
+            occ = t / (f * 1e3);
+        }
+        return std::max({s.link / (C::LINK_B_CLK * f * 1e3), double(s.nreq_max) * req_us,
+                         agg ? s.tot / (agg * 1e3) : 0.0, occ, per});
+    }
+};
+
 double in1_req_us(double f, double in0_gbps, double atb) {  // IN1_CH_SHARE
     const double u0 = std::min(1.0, in0_gbps / (8 * C::CH_PG_GBPS));
     return C::C_REQ1_ALONE / (f * 1e3) + u0 * atb / (C::CH_PG_GBPS * 1e3) / 2;  // half an activation page queued
 }
 
+namespace {
+double in0_bank_balance_calc(int64_t Mt, int64_t Kt, int64_t ibw, int64_t nb);
+}  // namespace
+// PSF: memoised per thread (a function of four integers)
 double in0_bank_balance(int64_t Mt, int64_t Kt, int64_t ibw, int64_t nb) {
+    struct H {
+        size_t operator()(const std::array<int64_t, 4>& k) const noexcept {
+            uint64_t x = uint64_t(k[0]) * 0x9E3779B97F4A7C15ull ^ uint64_t(k[1]) * 0xC2B2AE3D27D4EB4Full ^
+                         uint64_t(k[2]) * 0x165667B19E3779F9ull ^ uint64_t(k[3]) * 0x27D4EB2F165667C5ull;
+            x ^= x >> 31;
+            x *= 0xBF58476D1CE4E5B9ull;
+            return size_t(x ^ (x >> 29));
+        }
+    };
+    thread_local std::unordered_map<std::array<int64_t, 4>, double, H> memo;
+    const std::array<int64_t, 4> key{Mt, Kt, ibw, nb};
+    if (auto it = memo.find(key); it != memo.end()) {
+        return it->second;
+    }
+    return memo.emplace(key, in0_bank_balance_calc(Mt, Kt, ibw, nb)).first->second;
+}
+namespace {
+double in0_bank_balance_calc(int64_t Mt, int64_t Kt, int64_t ibw, int64_t nb) {
     std::vector<double> bal;
     for (int64_t blk = 0; blk < std::min<int64_t>(nb, 8); ++blk) {
         std::array<int64_t, 8> load{};
@@ -569,6 +669,7 @@ double in0_bank_balance(int64_t Mt, int64_t Kt, int64_t ibw, int64_t nb) {
     }
     return t / double(bal.size());
 }
+}  // namespace
 
 std::string tb_name(uint32_t w_tb) { return w_tb >= 2048 ? "bf16" : (w_tb == 576 ? "bf4" : "bf8"); }  // (NAT-4: fp32 as bf16)
 
@@ -1104,9 +1205,23 @@ dispatch::Terms dispatch_terms_2d(uint32_t Mt, uint32_t Nt, const Cfg& cfg, doub
 double dram_cyc_per_b() { return C::DRAM_CYC_PER_B; }
 double noc_cyc_per_b() { return C::NOC_CYC_PER_B; }
 
+namespace {
+std::pair<double, double> lower_bound_impl(
+    uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, const std::string& fid, const Cfg& cfg, Io io, uint32_t w_tb,
+    const std::string& dtype_in, bool clocked, std::optional<double> T0_known);
+}  // namespace
+
 std::pair<double, double> lower_bound(
     uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, const std::string& fid, const Cfg& cfg, Io io, uint32_t w_tb,
     const std::string& dtype_in, bool clocked) {
+    return lower_bound_impl(Mt_, Kt_, Nt_, fid, cfg, io, w_tb, dtype_in, clocked, std::nullopt);
+}
+
+namespace {
+// PSF step 2: T0_known = this configuration's unclocked bound already computed (the chooser keeps it): the same value
+std::pair<double, double> lower_bound_impl(
+    uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, const std::string& fid, const Cfg& cfg, Io io, uint32_t w_tb,
+    const std::string& dtype_in, bool clocked, std::optional<double> T0_known) {
     const int64_t Mt = Mt_, Kt = Kt_, Nt = Nt_;
     const int64_t pcm = cfg.pcm, pcn = cfg.pcn, ibw = cfg.ibw, sh = cfg.sh, sw = cfg.sw;
     const int64_t nobm = std::max<uint32_t>(1, cfg.nob), nobw = std::max<uint32_t>(1, cfg.nobw);
@@ -1151,6 +1266,8 @@ std::pair<double, double> lower_bound(
         out_cyc = double(nbt - 1) * blk_cyc + std::max(double(nsub) * w_cyc, (blk_cyc + rl_cyc) / double(nsub) + door);
     }
     const double iss0pg = C::C_ISS0_PG();
+    const In1Pre in1p(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, cfg.il, cfg.trb, Kt, cfg.l1b, cfg.l1shr, cfg.l1shc,
+                      cfg.out_perm);
     auto span_at = [&](double f) {
         const double fk = f * 1e3;
         double r0, agg = 0;
@@ -1167,9 +1284,7 @@ std::pair<double, double> lower_bound(
         if (din) {
             s0 = std::max(s0, L0 + double(nby * nbt) * B0 / (agg * 1e3));
         }
-        const double rd1 =
-            in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, in1_req_us(f, 0.0, atb), tr, cfg.il, cfg.trb, Kt, cfg.l1b,
-                         cfg.l1shr, cfg.l1shc, cfg.out_perm);
+        const double rd1 = in1p.eval(f, in1_req_us(f, 0.0, atb), tr);
         const double mc1 = tr ? mcast_us(B1, nby - 1, C::H_WRONG, f) : mcast_col_us(B1, nby - 1, f);
         const double L1b = C::L_RD_IN1;
         double s1 = nslot1 > 2 ? L1b + double(nbt) * rd1 : double(nbt) * (L1b + rd1 + mc1);
@@ -1180,7 +1295,7 @@ std::pair<double, double> lower_bound(
         }
         return std::max({first + comp_cyc / fk, out_cyc / fk, std::max(s0, s1) + blk_cyc / fk});
     };
-    const double T0 = period(span_at(C::F_MAX), cores);
+    const double T0 = T0_known ? *T0_known : period(span_at(C::F_MAX), cores);
     if (!clocked) {
         return {T0, 0.0};
     }
@@ -1205,6 +1320,7 @@ std::pair<double, double> lower_bound(
     }
     return {lo, clk::clock(dtype, fid, busy / (lo * 1e3), cfg.dst16)};
 }
+}  // namespace
 
 // ---------------------------------------------------------------------------------------------------- chooser
 namespace {
@@ -1219,145 +1335,91 @@ std::vector<int64_t> divs(int64_t x) {
     return d;
 }
 
-std::vector<Cfg> candidates_one(
-    int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, int64_t w_tb, std::pair<uint32_t, uint32_t> grid,
-    uint32_t budget, const CandKw& kw, bool tr, int64_t nob, int64_t nobw) {
-    std::vector<Cfg> out;
-    const bool pair = kw.pair;
-    auto ev = [&](int64_t d) { return !pair || d % 2 == 0; };
-    std::vector<bool> in0s{false, true};  // ("tt", "amm")
-    if (kw.tt_only || kw.tra) {  // (NAT-4: transpose_a reads in0 with the tt sender's swapped strides)
-        in0s = {false};
-    }
-    if (nob * nobw > 1 || kw.amm_only) {
-        in0s = kw.tt_only ? std::vector<bool>{} : std::vector<bool>{true};
-    }
-    for (int64_t gy = 1; gy <= int64_t(grid.second); ++gy) {
-        const int64_t pcm = cdiv(Mt, gy * nob);
-        if (cdiv(Mt, pcm * nob) != gy || (nob > 1 && (gy < 2 || cdiv(Mt, pcm) <= (gy - 1) * nob))) {
-            continue;
+// PSF step 2 (DESIGN.md 2.36): the candidates grid by grid. A grid is one (orientation, output blocks per core, gy, gx)
+// of candidates(): its pcm / pcn, cores and every bound term but the K block, the subblock, the sender and read-ahead
+// are fixed. grids_of lists them in candidates()' order, grid_cfgs expands one in that order, so candidates() is the
+// concatenation and a configuration's place in it is (its grid's order, its index in the grid).
+struct Grid {
+    bool tr = false;
+    int64_t nob = 1, nobw = 1, gy = 1, gx = 1, pcm = 1, pcn = 1;
+    uint32_t order = 0;
+    double gb = 0.0;  // the grid bound (ChunkState)
+};
+
+struct SubOpt {
+    int64_t sh, sw;
+    bool pad;
+    int64_t rem;
+};
+
+// AMM_2D_FORCE (CMO debug hook, C++ only, DESIGN.md 2.32): "pcm:pcn:ibw:sh:sw:gx:gy:in0:rem" keeps only the 2D
+// configurations that match ("-" = any field; in0 amm | tt) - to time a given 2D pick on hardware
+struct ForceFilter {
+    bool on = false;
+    std::vector<std::string> fs;
+    bool keep(const Cfg& c) const {
+        if (!on) {
+            return true;
         }
-        for (int64_t gx = 1; gx <= int64_t(grid.first); ++gx) {
-            const int64_t pcn0 = cdiv(Nt, gx * nobw);
-            if (cdiv(Nt, pcn0 * nobw) != gx || gx * gy < 2 || (nobw > 1 && cdiv(Nt, pcn0) <= (gx - 1) * nobw)) {
-                continue;
+        auto ok = [&](size_t i, uint32_t v) { return fs[i] == "-" || uint32_t(std::stoul(fs[i])) == v; };
+        return ok(0, c.pcm) && ok(1, c.pcn) && ok(2, c.ibw) && ok(3, c.sh) && ok(4, c.sw) && ok(5, c.grid_x) &&
+               ok(6, c.grid_y) && (fs[7] == "-" || (fs[7] == "amm") == c.in0_amm) && ok(8, c.rem);
+    }
+};
+ForceFilter force_filter() {
+    ForceFilter ff;
+    if (const char* e = std::getenv("AMM_2D_FORCE"); e != nullptr && *e) {
+        ff.on = true;
+        std::string cur;
+        for (const char* p = e;; ++p) {
+            if (*p == ':' || *p == '\0') {
+                ff.fs.push_back(cur);
+                cur.clear();
+                if (*p == '\0') {
+                    break;
+                }
+            } else {
+                cur.push_back(*p);
             }
-            for (int64_t pcn : {pcn0}) {  // PCN_WIDEN off
-                const int64_t last = Nt - (cdiv(Nt, pcn) - 1) * pcn;  // the last block's columns
-                if (pair && (pcn % 2 || last % 2)) {
+        }
+        ff.fs.resize(9, "-");
+    }
+    return ff;
+}
+
+std::vector<Grid> grids_of(int64_t Mt, int64_t Nt, std::pair<uint32_t, uint32_t> grid, const CandKw& kw) {
+    std::vector<Grid> out;
+    const std::vector<bool> orients = kw.tr_only ? std::vector<bool>{true} : (kw.tr ? std::vector<bool>{false, true}
+                                                                                   : std::vector<bool>{false});
+    uint32_t order = 0;
+    for (bool orient : orients) {
+        for (uint32_t nb_ = 1; nb_ <= std::max<uint32_t>(1, kw.nob); ++nb_) {
+            for (uint32_t nw_ = 1; nw_ <= std::max<uint32_t>(1, kw.nobw); ++nw_) {
+                if (nb_ * nw_ < std::max<uint32_t>(1, kw.nob_min)) {
                     continue;
                 }
-                int64_t sh = 1;
-                if (pcn == 1) {
-                    for (auto d : divs(pcm)) {
-                        if (d <= 4) {
-                            sh = std::max(sh, d);
+                const auto g = orient ? std::make_pair(grid.second, grid.first) : grid;
+                const int64_t nob = nb_, nobw = nw_;
+                for (int64_t gy = 1; gy <= int64_t(g.second); ++gy) {
+                    const int64_t pcm = cdiv(Mt, gy * nob);
+                    if (cdiv(Mt, pcm * nob) != gy || (nob > 1 && (gy < 2 || cdiv(Mt, pcm) <= (gy - 1) * nob))) {
+                        continue;
+                    }
+                    for (int64_t gx = 1; gx <= int64_t(g.first); ++gx) {
+                        const int64_t pcn0 = cdiv(Nt, gx * nobw);
+                        if (cdiv(Nt, pcn0 * nobw) != gx || gx * gy < 2 || (nobw > 1 && cdiv(Nt, pcn0) <= (gx - 1) * nobw)) {
+                            continue;
                         }
-                    }
-                }
-                int64_t sw0 = 0, swp = 0;
-                for (auto d : divs(std::gcd(pcn, last))) {
-                    if (d <= 4 && ev(d)) {
-                        sw0 = std::max(sw0, d);
-                    }
-                }
-                for (auto d : divs(pcn)) {
-                    if (d <= 4 && ev(d)) {
-                        swp = std::max(swp, d);
-                    }
-                }
-                std::set<std::tuple<int64_t, int64_t, bool>> subs{{sh, sw0, false}};
-                if (swp > sw0 && fid != "HiFi4") {
-                    subs.insert({sh, swp, true});
-                }
-                if (kw.trb) {  // NAT: matmul_block (transposed in1 tiles): whole subblocks, no padded / remainder ones
-                    for (auto it = subs.begin(); it != subs.end();) {
-                        it = std::get<2>(*it) ? subs.erase(it) : std::next(it);
-                    }
-                }
-                std::set<std::tuple<int64_t, int64_t, int64_t>> rem_subs;
-                if (kw.rem && !kw.trb && sh == 1) {  // REM_SUB
-                    int64_t swr = !pair ? 4 : (pcn >= 4 ? 4 : 2);
-                    swr = std::min(swr, pcn);
-                    const int64_t r = pcn % swr;
-                    if (r && swr > std::max(sw0, fid != "HiFi4" ? swp : sw0) && ev(r)) {
-                        rem_subs.insert({1, swr, r});
-                    }
-                }
-                const int64_t cap = (pcn == 1 && pcm <= 2) ? 40 : (pcm >= 2 ? std::max<int64_t>(16, Kt / 16) : 16);
-                std::vector<bool> ras{false};
-                if (pcm <= 2 && pcn > 1 && Mt >= 4 && !tr && nob == 1 && !kw.il) {  // (NAT il: the stock read)
-                    ras = {false, true};
-                }
-                std::vector<std::tuple<int64_t, int64_t, bool, int64_t>> all;
-                for (const auto& [a, b, c] : subs) {
-                    all.emplace_back(a, b, c, 0);
-                }
-                for (const auto& [a, b, r] : rem_subs) {
-                    all.emplace_back(1, b, false, r);
-                }
-                for (const auto& [sh_, sw_, pad, rw] : all) {
-                    for (bool ra : ras) {
-                        for (bool in0 : in0s) {
-                            for (int64_t ibw : divs(Kt)) {
-                                const int64_t only = kw.ibw_only;
-                                if ((ibw > cap && ibw != only) || (only && ibw != only)) {
-                                    continue;
-                                }
-                                const int64_t nb = Kt / ibw;
-                                if (nob * nobw > 1 && nb < 3) {
-                                    continue;
-                                }
-                                const int64_t s1 = ra ? in1_slots(nb) : std::min<int64_t>(nb, 2);
-                                // the output CB keeps one full sw-wide slot per subblock (program_2d pcno_cb, VOC)
-                                const int64_t pcn_o = cdiv(pcn, sw_) * sw_;
-                                const double bias_b = (kw.bias ? double(pcn * kw.bias_tb + sh_ * sw_ * 4096) : 0.0) +
-                                                      (kw.tra ? double(pcm * ibw * 2 * kw.atb) : 0.0);  // NAT-4
-                                if (double(pcm * ibw * 2 * kw.atb + s1 * pcn * ibw * w_tb) + double(pcm * pcn) * out_l1(kw.ocb) +
-                                        double(pcm * (pcn_o - pcn) * kw.ocb) + bias_b >
-                                    double(budget)) {
-                                    continue;
-                                }
-                                Cfg c;
-                                c.grid_x = tr ? gy : gx;
-                                c.grid_y = tr ? gx : gy;
-                                c.pcm = pcm;
-                                c.pcn = pcn;
-                                c.ibw = ibw;
-                                c.sh = sh_;
-                                c.sw = sw_;
-                                c.pad = pad;
-                                c.read_ahead = ra;
-                                c.in0_amm = in0;
-                                c.Mt = Mt;
-                                c.Nt = Nt;
-                                c.budget = budget;
-                                c.cores = gx * gy;
-                                c.l1acc = nb > 2;
-                                if (kw.oscale != 1.0) {
-                                    c.oscale = kw.oscale;
-                                }
-                                if (kw.ocb != 2048) {
-                                    c.ocb = kw.ocb;
-                                }
-                                if (kw.atb != 2048) {
-                                    c.atb = kw.atb;
-                                }
-                                c.bias = kw.bias;
-                                c.il = kw.il;
-                                c.trb = kw.trb;
-                                c.l1b = kw.l1b;
-                                c.l1shr = kw.l1shr;
-                                c.l1shc = kw.l1shc;
-                                c.tra = kw.tra;
-                                c.bias_tb = kw.bias_tb;
-                                c.rem = rw;
-                                c.tr = tr;
-                                c.nob = nob;
-                                c.nobw = nobw;
-                                out.push_back(c);
-                            }
-                        }
+                        Grid G;
+                        G.tr = orient;
+                        G.nob = nob;
+                        G.nobw = nobw;
+                        G.gy = gy;
+                        G.gx = gx;
+                        G.pcm = pcm;
+                        G.pcn = pcn0;  // PCN_WIDEN off
+                        G.order = order++;
+                        out.push_back(G);
                     }
                 }
             }
@@ -1366,26 +1428,533 @@ std::vector<Cfg> candidates_one(
     return out;
 }
 
+// the grid's subblock choices in candidates()' order ((sh, sw0), the padded (sh, swp), then the remainder one);
+// empty when a pair epilogue's widths are odd
+std::vector<SubOpt> grid_subs(int64_t pcm, int64_t pcn, int64_t Nt, const std::string& fid, const CandKw& kw) {
+    const bool pair = kw.pair;
+    auto ev = [&](int64_t d) { return !pair || d % 2 == 0; };
+    std::vector<SubOpt> all;
+    const int64_t last = Nt - (cdiv(Nt, pcn) - 1) * pcn;  // the last block's columns
+    if (pair && (pcn % 2 || last % 2)) {
+        return all;
+    }
+    int64_t sh = 1;
+    if (pcn == 1) {
+        for (auto d : divs(pcm)) {
+            if (d <= 4) {
+                sh = std::max(sh, d);
+            }
+        }
+    }
+    int64_t sw0 = 0, swp = 0;
+    for (auto d : divs(std::gcd(pcn, last))) {
+        if (d <= 4 && ev(d)) {
+            sw0 = std::max(sw0, d);
+        }
+    }
+    for (auto d : divs(pcn)) {
+        if (d <= 4 && ev(d)) {
+            swp = std::max(swp, d);
+        }
+    }
+    std::set<std::tuple<int64_t, int64_t, bool>> subs{{sh, sw0, false}};
+    if (swp > sw0 && fid != "HiFi4") {
+        subs.insert({sh, swp, true});
+    }
+    if (kw.trb) {  // NAT: matmul_block (transposed in1 tiles): whole subblocks, no padded / remainder ones
+        for (auto it = subs.begin(); it != subs.end();) {
+            it = std::get<2>(*it) ? subs.erase(it) : std::next(it);
+        }
+    }
+    std::set<std::tuple<int64_t, int64_t, int64_t>> rem_subs;
+    if (kw.rem && !kw.trb && sh == 1) {  // REM_SUB
+        int64_t swr = !pair ? 4 : (pcn >= 4 ? 4 : 2);
+        swr = std::min(swr, pcn);
+        const int64_t r = pcn % swr;
+        if (r && swr > std::max(sw0, fid != "HiFi4" ? swp : sw0) && ev(r)) {
+            rem_subs.insert({1, swr, r});
+        }
+    }
+    for (const auto& [a, b, c] : subs) {
+        all.push_back({a, b, c, 0});
+    }
+    for (const auto& [a, b, r] : rem_subs) {
+        all.push_back({1, b, false, r});
+    }
+    return all;
+}
+
+int64_t grid_cap(int64_t pcm, int64_t pcn, int64_t Kt) {
+    return (pcn == 1 && pcm <= 2) ? 40 : (pcm >= 2 ? std::max<int64_t>(16, Kt / 16) : 16);
+}
+
+bool ibw_ok(int64_t ibw, int64_t cap, int64_t only) { return !((ibw > cap && ibw != only) || (only && ibw != only)); }
+
+// one grid's configurations in candidates()' order (the inner loops of the former candidates_one)
+void grid_cfgs(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, int64_t w_tb, uint32_t budget,
+               const CandKw& kw, const Grid& G, const ForceFilter& ff, const std::vector<int64_t>& kdivs,
+               std::vector<Cfg>& out, bool first_only = false) {
+    const bool tr = G.tr;
+    const int64_t nob = G.nob, nobw = G.nobw, pcm = G.pcm, pcn = G.pcn, gx = G.gx, gy = G.gy;
+    std::vector<bool> in0s{false, true};  // ("tt", "amm")
+    if (kw.tt_only || kw.tra) {  // (NAT-4: transpose_a reads in0 with the tt sender's swapped strides)
+        in0s = {false};
+    }
+    if (nob * nobw > 1 || kw.amm_only) {
+        in0s = kw.tt_only ? std::vector<bool>{} : std::vector<bool>{true};
+    }
+    const auto all = grid_subs(pcm, pcn, Nt, fid, kw);
+    const int64_t cap = grid_cap(pcm, pcn, Kt);
+    std::vector<bool> ras{false};
+    if (pcm <= 2 && pcn > 1 && Mt >= 4 && !tr && nob == 1 && !kw.il) {  // (NAT il: the stock read)
+        ras = {false, true};
+    }
+    for (const auto& [sh_, sw_, pad, rw] : all) {
+        for (bool ra : ras) {
+            for (bool in0 : in0s) {
+                for (int64_t ibw : kdivs) {
+                    if (!ibw_ok(ibw, cap, kw.ibw_only)) {
+                        continue;
+                    }
+                    const int64_t nb = Kt / ibw;
+                    if (nob * nobw > 1 && nb < 3) {
+                        continue;
+                    }
+                    const int64_t s1 = ra ? in1_slots(nb) : std::min<int64_t>(nb, 2);
+                    // the output CB keeps one full sw-wide slot per subblock (program_2d pcno_cb, VOC)
+                    const int64_t pcn_o = cdiv(pcn, sw_) * sw_;
+                    const double bias_b = (kw.bias ? double(pcn * kw.bias_tb + sh_ * sw_ * 4096) : 0.0) +
+                                          (kw.tra ? double(pcm * ibw * 2 * kw.atb) : 0.0);  // NAT-4
+                    if (double(pcm * ibw * 2 * kw.atb + s1 * pcn * ibw * w_tb) + double(pcm * pcn) * out_l1(kw.ocb) +
+                            double(pcm * (pcn_o - pcn) * kw.ocb) + bias_b >
+                        double(budget)) {
+                        continue;
+                    }
+                    Cfg c;
+                    c.grid_x = tr ? gy : gx;
+                    c.grid_y = tr ? gx : gy;
+                    c.pcm = pcm;
+                    c.pcn = pcn;
+                    c.ibw = ibw;
+                    c.sh = sh_;
+                    c.sw = sw_;
+                    c.pad = pad;
+                    c.read_ahead = ra;
+                    c.in0_amm = in0;
+                    c.Mt = Mt;
+                    c.Nt = Nt;
+                    c.budget = budget;
+                    c.cores = gx * gy;
+                    c.l1acc = nb > 2;
+                    if (kw.oscale != 1.0) {
+                        c.oscale = kw.oscale;
+                    }
+                    if (kw.ocb != 2048) {
+                        c.ocb = kw.ocb;
+                    }
+                    if (kw.atb != 2048) {
+                        c.atb = kw.atb;
+                    }
+                    c.bias = kw.bias;
+                    c.il = kw.il;
+                    c.trb = kw.trb;
+                    c.l1b = kw.l1b;
+                    c.l1shr = kw.l1shr;
+                    c.l1shc = kw.l1shc;
+                    c.tra = kw.tra;
+                    c.bias_tb = kw.bias_tb;
+                    c.rem = rw;
+                    c.tr = tr;
+                    c.nob = nob;
+                    c.nobw = nobw;
+                    if (ff.keep(c)) {
+                        out.push_back(c);
+                        if (first_only) {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 std::tuple<bool, int64_t> pref(const Cfg& c, const std::string& fid) {
     const bool measured_amm = c.pcm <= 8 && fid != "HiFi4";
     return {c.in0_amm == measured_amm, -int64_t(c.cores)};
 }
 
-std::vector<std::pair<double, Cfg>> bounded_candidates(
-    uint32_t Mt, uint32_t Kt, uint32_t Nt, const std::string& dtype, const std::string& fid, Io io,
-    std::pair<uint32_t, uint32_t> grid, uint32_t budget, uint32_t w_tb, uint32_t Nt_full, uint32_t nt0,
-    const CandKw& kw) {
-    std::vector<std::pair<double, Cfg>> r;
-    for (auto c : candidates(Mt, Kt, Nt, fid, w_tb, grid, budget, kw)) {
-        c.Nt_full = Nt_full ? Nt_full : Nt;
-        c.nt0 = nt0;
-        c.out_px = kw.out_px;
-        c.out_perm = kw.out_px.empty() ? 0 : kw.out_perm;
-        c.dst16 = kw.dst16;
-        r.emplace_back(lower_bound(Mt, Kt, Nt, fid, c, io, w_tb, dtype, false).first, c);
+// The grid bound: lower bounds of lower_bound(..) for every configuration of the grid, from the terms of span_at that
+// do not need the K block, subblock, sender or read-ahead, each at its least over them:
+//  - compute: nob (Kt pcm pcn cyc + nb (c_blk + C_NOCW + tra) + reload), cyc at its least over the grid's subblocks at
+//    the largest K block (pair cycles fall with the K depth), nb at its least, c_blk at least C_BLK_FB_1, the reload
+//    only when every K block leaves nb >= 2; plus the first in0 read (DRAM in0) at the bank balance's upper bound 1;
+//  - the in1 stream: per K row the widest column's bytes over its link, all columns' bytes over the row-0 aggregate
+//    (the transposed: c1 aggregate and its per-reader share), the column multicast's fixed and per-packet cycles;
+//  - the in0 stream: the rows' pages at the fastest page rate (balance 1), with DRAM in0 the rows of all nby senders
+//    over the aggregate; plus one block's compute at the least.
+// Each term is a + b / f (a, b >= 0), so the bound holds at any AICLK. unclocked(): at F_MAX (period() is monotone),
+// scaled by (1 - 1e-9) against rounding (the sums run in another order). clocked(): the same terms at the clock of the
+// least TDP activity of the grid (busy_lo: the busy cycles' least over the configurations, u duty_k(c / u) at its least
+// over u >= u_lo, which is at u_lo or a duty knot; the byte terms are the grid's), solved as lower_bound solves it.
+struct GridLB {
+    bool none = true;  // no configuration
+    int64_t cores = 1, nob = 1, nby = 1, nbx = 1, pcm = 1, Kt = 1, nb_lo = 1;
+    bool tr = false, din = true;
+    double comp = 0, blk = 0, L0 = 0, atb = 2048, cap0 = 0, A_ = 0;
+    double s1_link = 0, s1_tot = 0, s1_per = 0, s1_mc = 0;  // cycles at 1 GHz-ms scale: divided by f below
+    double iss0pg = 0, busy_lo = 0;
+    std::string dt, fid;
+    bool dst16 = false;
+    double span(double f) const {
+        const double fk = f * 1e3;
+        const double aggmax = std::min(cap0 * f, 8 * C::CH_PG_GBPS);
+        const double first = din ? L0 + double(nby * pcm) * atb / (aggmax * 1e3) : 0.0;
+        const double agg1 = A_ * f;
+        double s1 = std::max(s1_link / (C::LINK_B_CLK * fk), s1_tot / (agg1 * 1e3));
+        if (tr) {
+            s1 = std::max(s1, s1_per / (agg1 * 1e3));
+        }
+        s1 = std::max(s1, s1_mc / fk);
+        s1 *= double(nob);
+        const double r0max = din ? std::min({C::LINK_B_CLK * f, aggmax, atb * f / iss0pg}) : atb * f / C::C_PG_L1;
+        double s0 = L0 + double(nob * Kt * pcm) * atb / (r0max * 1e3);
+        if (din) {
+            s0 = std::max(s0, L0 + double(nby * nob * Kt * pcm) * atb / (aggmax * 1e3));
+        }
+        return std::max(first + comp / fk, std::max(s0, s1) + blk / fk);
     }
-    std::stable_sort(r.begin(), r.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-    return r;
+    double unclocked() const {
+        return none ? std::numeric_limits<double>::infinity() : period(span(C::F_MAX), uint32_t(cores)) * (1.0 - 1e-9);
+    }
+    // lower_bound's bisection returns lo >= T* - (h(T0) - T0) / 4096 >= T* (1 - 1.68e-4) (h(T0) <= T0 F_MAX / F_MIN:
+    // every term is a + b / f; clock >= F_MIN), and lo >= T0: the grid's fixed point (bisected from below) less 3e-4
+    double clocked() const {
+        if (none) {
+            return std::numeric_limits<double>::infinity();
+        }
+        const double T0 = period(span(C::F_MAX), uint32_t(cores));
+        if (!clk::clock_monotone(dt, fid, dst16)) {
+            return T0 * (1.0 - 1e-9);
+        }
+        auto h = [&](double T) { return period(span(clk::clock(dt, fid, busy_lo / (T * 1e3), dst16)), uint32_t(cores)); };
+        double lo = T0, hi = h(T0);
+        if (hi > T0) {
+            for (int i = 0; i < 30 && hi - lo > 1e-7 * lo; ++i) {
+                const double mid = 0.5 * (lo + hi);
+                if (h(mid) > mid) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+        }
+        return std::max(T0, lo * (1.0 - 3e-4)) * (1.0 - 1e-9);
+    }
+};
+
+GridLB grid_lb(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dtype, const std::string& fid, const Io& io,
+               uint32_t w_tb, const CandKw& kw, const Grid& G, int64_t Nt_full, int64_t nt0, uint32_t perm, bool dst16,
+               const std::vector<int64_t>& kdivs) {
+    GridLB b;
+    const int64_t pcm = G.pcm, pcn = G.pcn;
+    const int64_t nob = G.nob * G.nobw;
+    const int64_t nbx = cdiv(Nt, pcn * G.nobw), nby = cdiv(Mt, pcm * G.nob);
+    const int64_t cores = nbx * nby;
+    const auto subs = grid_subs(pcm, pcn, Nt, fid, kw);
+    const int64_t cap = grid_cap(pcm, pcn, Kt);
+    int64_t ibw_max = 0;
+    for (int64_t d : kdivs) {
+        if (ibw_ok(d, cap, kw.ibw_only)) {
+            ibw_max = std::max(ibw_max, d);
+        }
+    }
+    if (subs.empty() || ibw_max == 0) {
+        return b;  // no configuration
+    }
+    b.none = false;
+    b.dt = dtype.empty() ? tb_name(w_tb) : dtype;
+    b.fid = fid;
+    b.dst16 = dst16;
+    double cyc = std::numeric_limits<double>::infinity();
+    for (const auto& so : subs) {
+        Cfg c;
+        c.pcm = pcm;
+        c.pcn = pcn;
+        c.sh = so.sh;
+        c.sw = so.sw;
+        c.rem = so.rem;
+        c.dst16 = dst16;
+        cyc = std::min(cyc, cfg_pair_cycles(b.dt, c, fid, w_tb, ibw_max));
+    }
+    b.cores = cores;
+    b.nob = nob;
+    b.nby = nby;
+    b.nbx = nbx;
+    b.pcm = pcm;
+    b.Kt = Kt;
+    b.tr = G.tr;
+    b.din = io.din;
+    const int64_t nb_lo = Kt / ibw_max;
+    b.nb_lo = nb_lo;
+    const double nocw = cores > 1 ? C::C_NOCW : 0.0;
+    const double tra = kw.tra ? tra_pass_cycles(double(pcm)) : 0.0;
+    const double rl = nb_lo >= 2 ? reload_cycles(pcm * pcn, dst16) : 0.0;
+    b.comp = double(nob) * (double(Kt * pcm * pcn) * cyc + double(nb_lo) * (C::C_BLK_FB_1 + nocw + tra) + rl);
+    b.blk = double(pcm * pcn) * cyc + C::C_BLK_FB_1 + nocw + tra;
+    b.atb = double(kw.atb);
+    b.L0 = io.din ? C::L_PAGE_DRAM : C::L_PAGE_L1;
+    b.cap0 = in0_cap_bclk(nby, G.tr);
+    b.iss0pg = C::C_ISS0_PG();
+    const int64_t cover = kw.il ? std::numeric_limits<int64_t>::max() : (perm ? 8 * int64_t(perm) : Nt_full);
+    int64_t wsum = 0, wmax = 0;
+    for (int64_t x = 0; x < nbx; ++x) {
+        const int64_t n0 = nt0 + x * pcn, n1 = std::min(nt0 + std::min(Nt, (x + 1) * pcn), cover);
+        const int64_t wd = std::max<int64_t>(0, n1 - n0);
+        wsum += wd;
+        wmax = std::max(wmax, wd);
+    }
+    b.A_ = G.tr ? c1_bclk(nbx) : r0_bclk(nbx);
+    b.s1_link = double(Kt * wmax * w_tb);
+    b.s1_tot = double(Kt * wsum * w_tb);
+    b.s1_per = double(Kt * wmax * w_tb) * double(nbx);
+    if (!G.tr && nby > 1) {
+        b.s1_mc = double(nb_lo) * C::MC_COL_A +
+                  double(Kt * pcn * w_tb) / 16384 * (C::MC_COL_PKT + C::MC_PKT_DEST * double(nby - 1 - 7));
+    }
+    // busy_lo (lower_bound's busy: nob kernel_busy + the grid's byte terms)
+    const double u_lo = double(pcm * pcn * Kt) * cyc + double(nb_lo) * (C::C_BLK_FB_1 + C::C_NOCW) + rl;
+    const double cc = double(16 * phases(fid) * pcm * pcn * Kt);
+    double g = u_lo * clk::duty_k(b.dt, fid, cc / u_lo);
+    for (double d : clk::duty_k_knots(b.dt, fid)) {
+        if (d > 0 && cc / d > u_lo) {
+            g = std::min(g, (cc / d) * clk::duty_k(b.dt, fid, d));
+        }
+    }
+    const int64_t nobm = G.nob, nobw = G.nobw;
+    const double osc = kw.oscale;
+    const double A_b = double(nobw * Mt * Kt) * b.atb, W_b = double(nobm * Kt * Nt * w_tb),
+                 O_b = double(Mt * Nt * 2048) * osc;
+    const bool din = io.din, dout = io.dout;
+    b.busy_lo = double(nob) * double(cores) * g +
+                C::DRAM_CYC_PER_B * ((kw.l1b ? 0.0 : W_b) + (din ? A_b : 0.0) + (dout ? O_b : 0.0)) +
+                C::NOC_CYC_PER_B * ((nbx > 1 ? A_b : 0.0) + (nby > 1 ? W_b : 0.0) + (din ? 0.0 : A_b) +
+                                    (dout ? 0.0 : O_b) + (kw.l1b ? W_b : 0.0));
+    b.busy_lo *= 1.0 - 1e-9;
+    return b;
+}
+
+// One chunk shape's candidates, bounded lazily grid by grid. The order a chooser visits them is bounded_candidates'
+// sort ((bound, place in candidates())); grids are expanded (their configurations bounded) in the order of their grid
+// bound, and a configuration is released once no unexpanded grid can hold one that sorts before it.
+struct ChunkState {
+    struct Ent {
+        double lb;
+        uint32_t order, j;
+        size_t g;  // the grid's index here
+        Cfg cfg;
+    };
+    int64_t Mt, Kt, Nt, Nt_full, nt0;
+    std::string dtype, fid;
+    Io io;
+    uint32_t w_tb, budget;
+    const CandKw* kw;
+    ForceFilter ff;
+    std::vector<int64_t> kdivs;
+    std::vector<Grid> grids;  // by (gb, order)
+    std::vector<GridLB> glb;
+    std::vector<double> gbc;                 // the clocked grid bound (NaN: not computed yet)
+    std::vector<std::vector<Ent>> ents;      // per grid, by (lb, j); empty until expanded
+    std::vector<char> expanded;
+    double gb_min = std::numeric_limits<double>::infinity();
+    std::optional<double> lb_min;
+    ChunkState(int64_t Mt_, int64_t Kt_, int64_t Nt_, const std::string& dtype_, const std::string& fid_, Io io_,
+               std::pair<uint32_t, uint32_t> grid, uint32_t budget_, uint32_t w_tb_, int64_t Nt_full_, int64_t nt0_,
+               const CandKw& kw_)
+        : Mt(Mt_), Kt(Kt_), Nt(Nt_), Nt_full(Nt_full_ ? Nt_full_ : Nt_), nt0(nt0_), dtype(dtype_), fid(fid_), io(io_),
+          w_tb(w_tb_), budget(budget_), kw(&kw_), ff(force_filter()), kdivs(divs(Kt_)) {
+        grids = grids_of(Mt, Nt, grid, kw_);
+        const uint32_t perm = kw_.out_px.empty() ? 0 : kw_.out_perm;
+        std::vector<GridLB> lbs;
+        for (auto& G : grids) {
+            lbs.push_back(grid_lb(Mt, Kt, Nt, dtype, fid, io, w_tb, kw_, G, Nt_full, nt0, perm, kw_.dst16, kdivs));
+            G.gb = lbs.back().unclocked();
+            gb_min = std::min(gb_min, G.gb);
+        }
+        std::vector<size_t> idx(grids.size());
+        std::iota(idx.begin(), idx.end(), 0);
+        std::stable_sort(idx.begin(), idx.end(), [&](size_t a, size_t b) { return grids[a].gb < grids[b].gb; });
+        std::vector<Grid> g2;
+        for (size_t i : idx) {
+            g2.push_back(grids[i]);
+            glb.push_back(std::move(lbs[i]));
+        }
+        grids.swap(g2);
+        gbc.assign(grids.size(), std::numeric_limits<double>::quiet_NaN());
+        ents.resize(grids.size());
+        expanded.assign(grids.size(), 0);
+    }
+    double clocked_bound(size_t g) {
+        if (std::isnan(gbc[g])) {
+            gbc[g] = glb[g].clocked();
+        }
+        return gbc[g];
+    }
+    const std::vector<Ent>& expand(size_t g) {
+        if (expanded[g]) {
+            return ents[g];
+        }
+        expanded[g] = 1;
+        std::vector<Cfg> cs;
+        grid_cfgs(Mt, Kt, Nt, fid, w_tb, budget, *kw, grids[g], ff, kdivs, cs);
+        auto& es = ents[g];
+        for (uint32_t j = 0; j < cs.size(); ++j) {
+            Cfg& c = cs[j];
+            c.Nt_full = uint32_t(Nt_full);
+            c.nt0 = uint32_t(nt0);
+            c.out_px = kw->out_px;
+            c.out_perm = kw->out_px.empty() ? 0 : kw->out_perm;
+            c.dst16 = kw->dst16;
+            const double lb = lower_bound_impl(uint32_t(Mt), uint32_t(Kt), uint32_t(Nt), fid, c, io, w_tb, dtype, false,
+                                               std::nullopt).first;
+            es.push_back(Ent{lb, grids[g].order, j, g, std::move(c)});
+        }
+        std::stable_sort(es.begin(), es.end(), [](const Ent& a, const Ent& b) { return a.lb < b.lb; });
+        return es;
+    }
+    // the least bound of all configurations (bounded_candidates' first); nullopt: none
+    std::optional<double> min_lb() {
+        if (!lb_min) {
+            double m = std::numeric_limits<double>::infinity();
+            bool any = false;
+            for (size_t g = 0; g < grids.size() && grids[g].gb <= m; ++g) {
+                const auto& es = expand(g);
+                if (!es.empty()) {
+                    any = true;
+                    m = std::min(m, es.front().lb);
+                }
+            }
+            if (!any) {
+                return std::nullopt;
+            }
+            lb_min = m;
+        }
+        return lb_min;
+    }
+};
+
+// A chooser's walk over a ChunkState in bound order (a k-way merge of the expanded grids' sorted configurations).
+// A grid whose clocked bound is at or above the chooser's threshold when it comes up is passed over unexpanded: every
+// configuration in it would be dropped (its lower_bound at or above the threshold), and dropping them changes neither
+// what the chooser prices nor where it stops (the first configuration bounded at or above the threshold stops it; the
+// next one does too). The threshold can rise (a tie-band pick with the better preference); then the passed grids
+// whose clocked bound is now below it are merged back from the walk's position on.
+struct Walk {
+    struct Head {
+        double lb;
+        uint32_t order, j;
+        size_t g, p;
+    };
+    ChunkState& st;
+    size_t next = 0;
+    std::vector<Head> heap;
+    std::vector<size_t> passed;
+    bool any = false;
+    double last_lb = -std::numeric_limits<double>::infinity();
+    uint32_t last_order = 0, last_j = 0;
+    explicit Walk(ChunkState& s) : st(s) {}
+    static bool after(const Head& a, const Head& b) { return std::tie(a.lb, a.order, a.j) > std::tie(b.lb, b.order, b.j); }
+    void push(size_t g, size_t p) {
+        const auto& es = st.ents[g];
+        if (p < es.size()) {
+            heap.push_back(Head{es[p].lb, es[p].order, es[p].j, g, p});
+            std::push_heap(heap.begin(), heap.end(), after);
+        }
+    }
+    // the next configuration in bound order; nullptr past the last, or when every one not yet released is bounded at
+    // or above thr
+    const ChunkState::Ent* pop(double thr) {
+        for (;;) {
+            const double top = heap.empty() ? INF : heap.front().lb;
+            const double ng = next < st.grids.size() ? st.grids[next].gb : INF;
+            if (std::min(top, ng) >= thr) {
+                return nullptr;
+            }
+            if (next < st.grids.size() && ng <= top) {
+                const size_t g = next++;
+                if (st.clocked_bound(g) >= thr) {
+                    passed.push_back(g);
+                } else {
+                    st.expand(g);
+                    push(g, 0);
+                }
+                continue;
+            }
+            std::pop_heap(heap.begin(), heap.end(), after);
+            const Head h = heap.back();
+            heap.pop_back();
+            push(h.g, h.p + 1);
+            any = true;
+            last_lb = h.lb;
+            last_order = h.order;
+            last_j = h.j;
+            return &st.ents[h.g][h.p];
+        }
+    }
+    void raised(double thr) {
+        for (size_t i = 0; i < passed.size();) {
+            const size_t g = passed[i];
+            if (st.clocked_bound(g) < thr) {
+                const auto& es = st.expand(g);
+                size_t p = 0;  // its first configuration after the walk's position
+                while (any && p < es.size() &&
+                       std::tie(es[p].lb, es[p].order, es[p].j) <= std::tie(last_lb, last_order, last_j)) {
+                    ++p;
+                }
+                push(g, p);
+                passed.erase(passed.begin() + i);
+            } else {
+                ++i;
+            }
+        }
+    }
+};
+
+std::optional<Choice> choose_state(ChunkState& st, std::optional<double> bound, double act_cyc) {
+    std::optional<Choice> best;
+    const double lim = bound.value_or(INF);
+    const double tie = 1.0 + TIE;
+    Walk wk(st);
+    double thr = lim;
+    for (;;) {
+        const auto* e = wk.pop(thr);
+        if (!e || e->lb >= thr) {
+            break;
+        }
+        const auto& c = e->cfg;
+        if (st.clocked_bound(e->g) >= thr) {
+            continue;  // its lower_bound is at or above thr
+        }
+        const auto [lbc, f_lo] = lower_bound_impl(uint32_t(st.Mt), uint32_t(st.Kt), uint32_t(st.Nt), st.fid, c, st.io,
+                                                  st.w_tb, st.dtype, true, e->lb);
+        if (lbc >= thr) {
+            continue;
+        }
+        const auto [t, tm] = estimate(uint32_t(st.Mt), uint32_t(st.Kt), uint32_t(st.Nt), st.dtype, st.fid, c, st.io,
+                                      st.w_tb, f_lo, act_cyc);
+        if (!best || t < best->t / tie || (t <= best->t * tie && pref(c, st.fid) > pref(best->cfg, st.fid))) {
+            best = Choice{t, c, tm};
+            const double nthr = best->t * tie;
+            if (nthr > thr) {
+                wk.raised(nthr);
+            }
+            thr = nthr;
+        }
+    }
+    if (best && bound && best->t >= *bound) {
+        return std::nullopt;
+    }
+    return best;
 }
 
 }  // namespace
@@ -1604,46 +2173,10 @@ std::vector<Cfg> candidates(
     uint32_t Mt, uint32_t Kt, uint32_t Nt, const std::string& fid, uint32_t w_tb, std::pair<uint32_t, uint32_t> grid,
     uint32_t budget, const CandKw& kw) {
     std::vector<Cfg> out;
-    const std::vector<bool> orients = kw.tr_only ? std::vector<bool>{true} : (kw.tr ? std::vector<bool>{false, true}
-                                                                                   : std::vector<bool>{false});
-    for (bool orient : orients) {
-        for (uint32_t nb_ = 1; nb_ <= std::max<uint32_t>(1, kw.nob); ++nb_) {
-            for (uint32_t nw_ = 1; nw_ <= std::max<uint32_t>(1, kw.nobw); ++nw_) {
-                if (nb_ * nw_ < std::max<uint32_t>(1, kw.nob_min)) {
-                    continue;
-                }
-                const auto g = orient ? std::make_pair(grid.second, grid.first) : grid;
-                auto c = candidates_one(Mt, Kt, Nt, fid, w_tb, g, budget, kw, orient, nb_, nw_);
-                out.insert(out.end(), c.begin(), c.end());
-            }
-        }
-    }
-    // CMO debug hook (C++ only, DESIGN.md 2.32): AMM_2D_FORCE="pcm:pcn:ibw:sh:sw:gx:gy:in0:rem" keeps only the 2D
-    // configurations that match ("-" = any field; in0 amm | tt) - to time a given 2D pick on hardware
-    if (const char* e = std::getenv("AMM_2D_FORCE"); e != nullptr && *e) {
-        std::vector<std::string> fs;
-        std::string cur;
-        for (const char* p = e;; ++p) {
-            if (*p == ':' || *p == '\0') {
-                fs.push_back(cur);
-                cur.clear();
-                if (*p == '\0') {
-                    break;
-                }
-            } else {
-                cur.push_back(*p);
-            }
-        }
-        fs.resize(9, "-");
-        auto ok = [&](size_t i, uint32_t v) { return fs[i] == "-" || uint32_t(std::stoul(fs[i])) == v; };
-        std::vector<Cfg> kept;
-        for (const auto& c : out) {
-            if (ok(0, c.pcm) && ok(1, c.pcn) && ok(2, c.ibw) && ok(3, c.sh) && ok(4, c.sw) && ok(5, c.grid_x) &&
-                ok(6, c.grid_y) && (fs[7] == "-" || (fs[7] == "amm") == c.in0_amm) && ok(8, c.rem)) {
-                kept.push_back(c);
-            }
-        }
-        out.swap(kept);
+    const auto ff = force_filter();
+    const auto kd = divs(Kt);
+    for (const auto& G : grids_of(Mt, Nt, grid, kw)) {
+        grid_cfgs(Mt, Kt, Nt, fid, w_tb, budget, kw, G, ff, kd, out);
     }
     return out;
 }
@@ -1652,27 +2185,8 @@ std::optional<Choice> choose(
     uint32_t Mt, uint32_t Kt, uint32_t Nt, const std::string& dtype, const std::string& fid, Io io,
     std::pair<uint32_t, uint32_t> grid, uint32_t budget, uint32_t w_tb, uint32_t Nt_full, uint32_t nt0,
     std::optional<double> bound, double act_cyc, const CandKw& kw) {
-    const auto cands = bounded_candidates(Mt, Kt, Nt, dtype, fid, io, grid, budget, w_tb, Nt_full, nt0, kw);
-    std::optional<Choice> best;
-    const double lim = bound.value_or(INF);
-    const double tie = 1.0 + TIE;
-    for (const auto& [lb, c] : cands) {
-        if (lb >= (best ? best->t * tie : lim)) {
-            break;
-        }
-        const auto [lbc, f_lo] = lower_bound(Mt, Kt, Nt, fid, c, io, w_tb, dtype, true);
-        if (lbc >= (best ? best->t * tie : lim)) {
-            continue;
-        }
-        const auto [t, tm] = estimate(Mt, Kt, Nt, dtype, fid, c, io, w_tb, f_lo, act_cyc);
-        if (!best || t < best->t / tie || (t <= best->t * tie && pref(c, fid) > pref(best->cfg, fid))) {
-            best = Choice{t, c, tm};
-        }
-    }
-    if (best && bound && best->t >= *bound) {
-        return std::nullopt;
-    }
-    return best;
+    ChunkState st(Mt, Kt, Nt, dtype, fid, io, grid, budget, w_tb, Nt_full, nt0, kw);
+    return choose_state(st, bound, act_cyc);
 }
 
 namespace {
@@ -1686,6 +2200,16 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
         return std::nullopt;
     }
     using Key = std::tuple<int64_t, int64_t, int64_t>;
+    // PSF step 2: one ChunkState per chunk shape, shared by its least bound (min_lb), its grid-bound floor (split
+    // pruning) and every choose on it: its candidates bounded once, lazily, in bound order
+    std::map<Key, std::unique_ptr<ChunkState>> states;
+    auto state = [&](int64_t mt, int64_t nt, int64_t n0) -> ChunkState& {
+        auto& p = states[Key{mt, nt, n0}];
+        if (!p) {
+            p = std::make_unique<ChunkState>(mt, Kt, nt, dtype, fid, io, grid, budget, w_tb, Nt, n0, kw);
+        }
+        return *p;
+    };
     std::map<Key, std::optional<Choice>> memo;
     std::map<Key, std::optional<double>> memo_b;
     auto pick = [&](int64_t mt, int64_t nt, int64_t n0, std::optional<double> b) -> std::optional<Choice> {
@@ -1697,7 +2221,7 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
             redo = mb.has_value() && (!b.has_value() || *b > *mb);
         }
         if (redo) {
-            memo[key] = choose(mt, Kt, nt, dtype, fid, io, grid, budget, w_tb, Nt, n0, b, act_cyc, kw);
+            memo[key] = choose_state(state(mt, nt, n0), b, act_cyc);
             memo_b[key] = b;
         }
         return memo[key];
@@ -1708,7 +2232,17 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
         if (it != feas.end()) {
             return it->second;
         }
-        return feas[{mt, nt}] = !candidates(mt, Kt, nt, fid, w_tb, grid, budget, kw).empty();
+        // (any configuration: candidates() non-empty)
+        const auto ff = force_filter();
+        const auto kd = divs(Kt);
+        std::vector<Cfg> one;
+        for (const auto& G : grids_of(mt, nt, grid, kw)) {
+            grid_cfgs(mt, Kt, nt, fid, w_tb, budget, kw, G, ff, kd, one, true);
+            if (!one.empty()) {
+                break;
+            }
+        }
+        return feas[{mt, nt}] = !one.empty();
     };
     std::map<Key, double> lbmin;
     auto min_lb = [&](int64_t mt, int64_t nt, int64_t n0) {
@@ -1717,8 +2251,19 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
         if (it != lbmin.end()) {
             return it->second;
         }
-        const auto bc = bounded_candidates(mt, Kt, nt, dtype, fid, io, grid, budget, w_tb, Nt, n0, kw);
-        return lbmin[key] = bc.at(0).first;
+        const auto m = state(mt, nt, n0).min_lb();
+        if (!m) {
+            throw std::out_of_range("cost2d: a feasible chunk without candidates");
+        }
+        return lbmin[key] = *m;
+    };
+    // a floor of min_lb from the grid bounds alone (no configuration bounded)
+    auto min_gb = [&](int64_t mt, int64_t nt, int64_t n0) {
+        const Key key{mt, nt, n0};
+        if (auto it = lbmin.find(key); it != lbmin.end()) {
+            return it->second;
+        }
+        return state(mt, nt, n0).gb_min;
     };
     std::optional<std::pair<double, std::vector<Chunk>>> best;
     using Part = std::vector<std::pair<int64_t, int64_t>>;
@@ -1729,11 +2274,20 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
                 chunks.push_back({m0, mt, n0, nt});
             }
         }
+        const std::optional<double> cap = best ? std::optional<double>(best->first) : bound;
+        if (cap) {  // PSF step 2: the grid bounds' floor first (<= every min_lb: the same rejection, nothing bounded)
+            double lo = 0;
+            for (const auto& c : chunks) {
+                lo += min_gb(c[1], c[3], c[2]);
+            }
+            if (lo >= *cap) {
+                return false;
+            }
+        }
         std::vector<double> rest;
         for (const auto& c : chunks) {
             rest.push_back(min_lb(c[1], c[3], c[2]));
         }
-        const std::optional<double> cap = best ? std::optional<double>(best->first) : bound;
         double srest = 0;
         for (double v : rest) {
             srest += v;

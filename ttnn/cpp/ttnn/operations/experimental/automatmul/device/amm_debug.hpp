@@ -29,5 +29,7 @@ std::string key();
 // The activation epilogue's form bits (act_variant): ACT_FAST (default 4) and the rows form (ACT_ROWS != "0").
 uint32_t act_fast_form();
 bool act_rows();
+// PSF: bumped by every set(): a reader caching a hook's value per thread re-reads it only when this changes
+uint64_t generation();
 
 }  // namespace ttnn::experimental::prim::automatmul::debug

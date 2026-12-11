@@ -459,10 +459,28 @@ Route mc_tree(int noc, XY src, const std::array<int, 4>& r, const std::vector<XY
     return links;
 }
 
+namespace {
+double door_hol_frac_shared(int k, int cap, int n);
+}  // namespace
+
 double door_hol_frac(int k, int cap, int n) {
     if (k <= 1) {
         return 1.0;
     }
+    // PSF: a per-thread copy of the shared memo in front of its lock (the default cap and n, k < 64)
+    if (cap == DOOR_RD && n == DOOR_HOL_N && k < 64) {
+        thread_local std::array<double, 64> fast{};
+        double& v = fast[size_t(k)];
+        if (v == 0.0) {
+            v = door_hol_frac_shared(k, cap, n);
+        }
+        return v;
+    }
+    return door_hol_frac_shared(k, cap, n);
+}
+
+namespace {
+double door_hol_frac_shared(int k, int cap, int n) {
     static std::mutex mu;
     static std::map<std::tuple<int, int, int>, double> memo;
     {
@@ -497,6 +515,7 @@ double door_hol_frac(int k, int cap, int n) {
     memo[{k, cap, n}] = r;
     return r;
 }
+}  // namespace
 
 double door_read_cycles(double nbytes, double f_ghz, int k) {
     return std::max({nbytes / (ch_bclk(f_ghz) * door_hol_frac(k)), T_REQ_MIN, double(flits(nbytes)) * FLIT / LINK_B});

@@ -6425,6 +6425,7 @@ runs whose 1D il read prices run (`il_applies()`: il weights and in-place weight
 |---|---|---|---|
 | base (ILFAST 8280e9a) | 232 / 1395 / 5027 | 6549 / 33131 / 146678 | - |
 | 1 out_write_loads | 193 / 873 / 3021 | (not rerun) | bit-identical, 310 non-il runs |
+| 2 grid branch and bound | 83 / 199 / 660 | 6539 / 31446 / 142304 | bit-identical, 332 runs |
 
 **Step 1, `cost2d::out_write_loads` (exact).** It was a static `std::map` keyed by a tuple holding the die's column
 vector, under a mutex. Most of its time was not the lookup but its misses: one per (chunk shape, pcm, pcn), each
@@ -6434,6 +6435,35 @@ for the column map), the memo thread-local (no lock), and a miss is computed fro
 bank are its rows' residues x its columns' residues mod 8, each route is one run of x hops and one run of y hops added
 to cyclic difference arrays, the last hop being the eject page. Integer counts, so the loads are the same exactly
 (checked against the map version on 13k random keys, and the suite's picks bit-identical).
+
+**Step 2, the 2D chooser as an exact branch and bound (C(ii)/(iii)).** `choose` priced the candidates in the order of
+their unclocked bound (stable: ties in `candidates()` order), stopping at the first bounded at or above `best x (1 +
+TIE)` (or the caller's bound), skipping those whose clocked bound is above it. The same order and the same skips, with
+far fewer bounds computed:
+- A *grid* is one (orientation, output blocks per core, gy, gx) of `candidates()`: pcm, pcn and the cores are fixed,
+  the K block, subblock, sender and read-ahead vary. `grids_of` / `grid_cfgs` enumerate exactly as `candidates()` did
+  (which is now their concatenation), so a configuration's place is (its grid's order, its index in the grid).
+- The grid bound `grid_lb` takes every term of `lower_bound`'s `span_at` that does not depend on what varies inside a
+  grid, each at its least over it (compute at the least pair cycles over the grid's subblocks at the largest K block,
+  the in1 column link and row-0 aggregate per K row, the column multicast, the in0 pages at bank balance 1, ...). All
+  terms are a + b / f with a, b >= 0, so it holds at any AICLK: unclocked at F_MAX, and clocked at the clock of the
+  grid's least TDP activity (busy's least over the grid: u duty_k(c / u) is piecewise linear in u, least at u_lo or a
+  duty knot), solved as `lower_bound` solves it and lowered by the bisection's own tolerance (3e-4).
+- One `ChunkState` per chunk shape (mt, nt, n0) per `plan`: shared by min_lb, the split pruning and every `choose` on
+  it, so each candidate is bounded once (before: twice per chunk shape, plus once more in every `choose`).
+- A chooser's walk merges the expanded grids' sorted candidates; a grid is expanded only when its bound reaches the
+  walk's front, and passed over unexpanded when its clocked bound is at or above the threshold (all of its candidates
+  would be skipped; removing skipped candidates moves neither what is priced nor where the loop stops). The threshold
+  can rise (a tie-band pick with the better preference): passed grids then come back from the walk's position on.
+- A split is rejected from the grid bounds' sum first (<= the sum of min_lb: the same rejection) before any of its
+  chunk shapes is bounded.
+- Exact speedups of `lower_bound` itself: the in1 block's strip shape and door requests prepared once per
+  configuration (the clocked bisection re-evaluated them 13 times), `in0_bank_balance` memoised, the CMO hook read
+  once per `debug::set` generation (it was a locked map lookup per pair-cycles call), `door_hol_frac` behind a
+  per-thread copy of its memo.
+Checks: in a check build every grid's two bounds were compared with every configuration's two bounds over the whole
+non-il suite (no violation; the bounds are on average 0.78 / 0.82 of the configurations'); picks and prices
+bit-identical on all 332 runs. l70_ff2_p4k (Galaxy, prepared): 5.03 s -> 0.12 s, 568k bounds -> 18k.
 
 ## 3. Rejected or removed: do not retry
 

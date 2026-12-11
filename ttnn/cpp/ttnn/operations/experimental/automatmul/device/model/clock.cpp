@@ -92,7 +92,8 @@ std::vector<Point> censor(std::vector<Point> pts) {
     return out;
 }
 
-double clock(const std::string& dtype, const std::string& fid, double gcyc, bool dst16) {
+namespace {
+const std::vector<Point>& contour_pts(const std::string& dtype, const std::string& fid, bool dst16) {
     const auto& T = tdp();
     auto it = T.end();
     if (dst16) {  // ISR-7 (_cost2d.clock): the bf16-Dst contour first
@@ -110,7 +111,12 @@ double clock(const std::string& dtype, const std::string& fid, double gcyc, bool
     if (it == T.end() || it->second.empty()) {
         it = T.find({"bf8", "HiFi2"});
     }
-    const auto& pts = it->second;
+    return it->second;
+}
+}  // namespace
+
+double clock(const std::string& dtype, const std::string& fid, double gcyc, bool dst16) {
+    const auto& pts = contour_pts(dtype, fid, dst16);
     const double f0 = pts[0].first, g0 = pts[0].second;
     if (gcyc <= g0) {
         return gcyc <= g0 / 2 ? F_MAX : F_MAX + (f0 - F_MAX) * (gcyc - g0 / 2) / (g0 / 2);
@@ -128,7 +134,43 @@ double clock(const std::string& dtype, const std::string& fid, double gcyc, bool
 }
 
 
-double duty_k(const std::string& dtype, const std::string& fid, double d, bool il) {
+namespace {
+const std::vector<Point>& duty_tab(const std::string& dtype, const std::string& fid, bool il);
+const std::vector<Point>& contour_pts(const std::string& dtype, const std::string& fid, bool dst16);
+}  // namespace
+
+std::vector<double> duty_k_knots(const std::string& dtype, const std::string& fid, bool il) {
+    const auto& pts = duty_tab(dtype, fid, il);
+    std::vector<double> out;
+    for (size_t i = 0; i < pts.size(); ++i) {
+        out.push_back(pts[i].first);
+        if (i + 1 < pts.size()) {
+            const auto [a0, k0] = pts[i];
+            const auto [a1, k1] = pts[i + 1];
+            if (k1 != k0) {
+                out.push_back(a0 + (0.5 - k0) * (a1 - a0) / (k1 - k0));
+            }
+        }
+    }
+    return out;
+}
+
+bool clock_monotone(const std::string& dtype, const std::string& fid, bool dst16) {
+    const auto& pts = contour_pts(dtype, fid, dst16);
+    if (pts.size() < 2 || pts[0].first > F_MAX) {
+        return false;
+    }
+    for (size_t i = 0; i < pts.size(); ++i) {
+        if (pts[i].first < F_MIN || (i + 1 < pts.size() && (pts[i + 1].first > pts[i].first ||
+                                                              pts[i + 1].second <= pts[i].second))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+namespace {
+const std::vector<Point>& duty_tab(const std::string& dtype, const std::string& fid, bool il) {
     static const std::map<Key, std::vector<Point>> tab2{
         {{"bf8", "LoFi"}, {{0.515, 0.73}, {0.742, 0.95}, {0.806, 1.0}, {0.895, 1.134}}},
         {{"bf4", "LoFi"}, {{0.602, 0.86}, {0.760, 0.97}, {0.807, 1.0}, {0.897, 1.108}}},
@@ -150,7 +192,12 @@ double duty_k(const std::string& dtype, const std::string& fid, double d, bool i
         auto f = by_fid.find(fid);
         it = tab.find(f != by_fid.end() ? f->second : Key{"bf8", "HiFi2"});
     }
-    const auto& pts = it->second;
+    return it->second;
+}
+}  // namespace
+
+double duty_k(const std::string& dtype, const std::string& fid, double d, bool il) {
+    const auto& pts = duty_tab(dtype, fid, il);
     Point a, b;
     if (d <= pts[0].first) {
         a = pts[0];

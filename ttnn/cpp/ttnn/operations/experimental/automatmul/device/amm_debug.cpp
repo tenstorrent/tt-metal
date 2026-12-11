@@ -16,6 +16,7 @@ std::map<std::string, std::string> g_hooks;
 std::string g_key;
 std::atomic<uint32_t> g_act_fast{4};
 std::atomic<bool> g_act_rows{true};
+std::atomic<uint64_t> g_gen{0};
 }  // namespace
 
 void set(const std::map<std::string, std::string>& hooks) {
@@ -37,6 +38,7 @@ void set(const std::map<std::string, std::string>& hooks) {
     g_key = std::move(k);
     g_act_fast.store(fast, std::memory_order_relaxed);
     g_act_rows.store(r == hooks.end() || r->second != "0", std::memory_order_relaxed);
+    g_gen.fetch_add(1, std::memory_order_release);
 }
 
 std::map<std::string, std::string> all() {
@@ -62,5 +64,6 @@ std::string key() {
 
 uint32_t act_fast_form() { return g_act_fast.load(std::memory_order_relaxed); }
 bool act_rows() { return g_act_rows.load(std::memory_order_relaxed); }
+uint64_t generation() { return g_gen.load(std::memory_order_acquire); }
 
 }  // namespace ttnn::experimental::prim::automatmul::debug
