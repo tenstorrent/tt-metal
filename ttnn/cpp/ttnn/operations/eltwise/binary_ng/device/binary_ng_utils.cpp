@@ -254,15 +254,15 @@ OpConfig::OpConfig(
             process_rhs = unary::UnaryOpType::NEZ;
             postprocess = unary::UnaryOpType::NEZ;
             break;
-        // a * (2**b). The fused SFPU kernel adds b to a's exponent, so 2**b is never formed on its own; the FPU form,
-        // which still forms it (EXP2 of b, then a multiply), is left for the mixed-dtype pairs the SFPU route does not
-        // take.
+        // a * (2**b), in the fused SFPU kernel, which adds b to a's exponent so that 2**b is never formed on its own.
+        // There is no FPU form: EXP2 of b and then a multiply is 0 below b = -126 and saturated from 128 even where
+        // a * 2**b is a normal value. LDEXP takes same-dtype float pairs only, all of which the SFPU gate accepts, so the
+        // throw keeps a future widening of either set from bringing that chain back.
         case BinaryOpType::LDEXP:
             if (is_sfpu_op()) {
                 binary_op = SfpuBinaryOp::LDEXP;
             } else {
-                process_rhs = unary::UnaryOpType::EXP2;
-                binary_op = EnumT::MUL;
+                TT_THROW("Unsupported binary op for FPU {}", binary_op_type);
             }
             break;
         // max(a, b) + log1p(exp(-|a - b|)), in the fused SFPU kernel. There is no FPU form:
