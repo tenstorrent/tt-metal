@@ -109,7 +109,7 @@ def test_hybrid_attention_mesh(mesh_device: ttnn.MeshDevice) -> None:
                 use_persistent_ccl_buffers=False,
             )
             tt_model.load_torch_state_dict(model.state_dict())
-        x =bf16(torch.randn(1, ref_layout.seq_len, HIDDEN, generator=gen))
+        x = bf16(torch.randn(1, ref_layout.seq_len, HIDDEN, generator=gen))
         with torch.no_grad():
             expected = model(x, rope)[0]
 
