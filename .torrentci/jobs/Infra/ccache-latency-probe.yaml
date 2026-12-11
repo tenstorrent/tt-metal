@@ -1,0 +1,32 @@
+---
+jobs:
+  - id: ccache-latency-probe
+    name: kv latency probe
+    description: "One-off cache latency measurement"
+    timeout: 25m
+    temporary-direct-egress: "#2835"
+    compiler-cache: ccache
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: ci-build-image
+          image: ci-build
+        resources:
+          requests:
+            cpu: '4'
+            memory: 8Gi
+            ephemeral-storage: 10Gi
+          limits:
+            cpu: '4'
+            memory: 8Gi
+            ephemeral-storage: 10Gi
+    steps:
+      - id: probe
+        kind: shell
+        timeout: 15m
+        shell:
+          run:
+            - echo "$CCACHE_REMOTE_STORAGE" | sed 's/|.*//'
+            - python3 .torrentci/probe/kv_latency.py
