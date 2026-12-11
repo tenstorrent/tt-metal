@@ -35,13 +35,15 @@ void kernel_main() {
     constexpr auto grad_args = TensorAccessorArgs<param_args.next_compile_time_args_offset()>();
     constexpr auto exp_avg_args = TensorAccessorArgs<grad_args.next_compile_time_args_offset()>();
     constexpr auto exp_avg_sq_args = TensorAccessorArgs<exp_avg_args.next_compile_time_args_offset()>();
-    constexpr auto max_exp_avg_sq_args = TensorAccessorArgs<exp_avg_sq_args.next_compile_time_args_offset()>();
+    [[maybe_unused]] constexpr auto max_exp_avg_sq_args = TensorAccessorArgs<exp_avg_sq_args.next_compile_time_args_offset()>();
 
     const auto param_addr_gen = TensorAccessor(param_args, param_addr);
     const auto grad_addr_gen = TensorAccessor(grad_args, grad_addr);
     const auto exp_avg_addr_gen = TensorAccessor(exp_avg_args, exp_avg_addr);
     const auto exp_avg_sq_addr_gen = TensorAccessor(exp_avg_sq_args, exp_avg_sq_addr);
+#if AMSGRAD
     const auto max_exp_avg_sq_addr_gen = TensorAccessor(max_exp_avg_sq_args, max_exp_avg_sq_addr);
+#endif
 
     uint32_t end_tile = start_tile + num_tiles_to_process;
     for (uint32_t tile_idx = start_tile; tile_idx < end_tile; tile_idx += block_size) {
