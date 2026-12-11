@@ -249,6 +249,10 @@ void kernel_main() {
                     cb_reserve_back(cb_land_first + c, Rp * ((c >> 1) == PART_K ? kTileRowTiles : Hw));
                 }
             }
+            // This block's arrival-counter decrements (async self-atomics above) must have landed before the next
+            // block's arrivals can start (FREED -> the ports' ready -> sends), or the next poll could still read this
+            // block's count and push a landing before its data.
+            noc_async_atomic_barrier();
             for (uint32_t port = 0; port < 2 * L; ++port) {
                 const uint32_t px = get_common_arg_val<uint32_t>(ports_idx + 2 * port);
                 const uint32_t py = get_common_arg_val<uint32_t>(ports_idx + 2 * port + 1);
