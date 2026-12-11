@@ -4,7 +4,6 @@
 
 import math
 import os
-import secrets
 
 import numpy as np
 import pytest
@@ -108,9 +107,9 @@ def offset_increment_tensor(shape, offset=0, dtype=torch.int32, step=1):
 def test_slice_write_nd(rank, layout, device):
     torch.manual_seed(2005)
 
-    # A fresh seed per run for variety. It is printed, and SLICE_WRITE_ND_SEED=<seed> replays a failing run.
-    seed = int(os.environ.get("SLICE_WRITE_ND_SEED", secrets.randbits(32)))
-    rng = np.random.default_rng(seed)
+    # Deterministic by default; set SLICE_WRITE_ND_SEED=<seed> to explore other shapes and slices locally.
+    seed = int(os.environ.get("SLICE_WRITE_ND_SEED", 2005))
+    rng = np.random.default_rng([seed, rank])  # per-rank stream, so each rank gets its own shape and slice
     shape = _rand_shape(rng, rank)
     begins, ends, strides = _rand_slice_params(rng, shape)
     print(f"SLICE_WRITE_ND_SEED={seed} shape={shape} begins={begins} ends={ends} strides={strides}")
