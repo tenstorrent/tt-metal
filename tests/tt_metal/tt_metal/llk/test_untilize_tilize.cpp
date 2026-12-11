@@ -48,6 +48,7 @@
 #include "tt_metal/test_utils/print_helpers.hpp"
 #include <tt-umd/types/arch.hpp>
 #include "impl/data_format/bfloat16_utils.hpp"
+#include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
@@ -1071,9 +1072,22 @@ static void run_quasar_tilize_untilize_test(
     bool timed = false,
     bool use_fast_tilize = false) {
     bool is_tilize = (mode == QuasarTestMode::TILIZE);
-    // timed: tilize_timed.cpp, which stamps the Neo wall clock around the tilize loop into L1 at kTimingL1Addr
-    // (start) and kTimingL1Addr + 16 (end), away from the DFBs; the stamps are logged after the run.
-    constexpr std::uint32_t kTimingL1Addr = 0x300000;
+    // timed: tilize_timed.cpp, which stamps the Neo wall clock around the tilize loop into a small L1 buffer taken
+    // from the allocator (start stamp at its address, end stamp at kEndStampOffset); the stamps are logged after the run.
+    constexpr std::uint32_t kStampMarker = 0x71AE57A9;
+    constexpr std::uint32_t kEndStampOffset = 16;
+    constexpr std::uint32_t kStampBytes = 2 * kEndStampOffset;
+    std::shared_ptr<distributed::MeshBuffer> timing_buffer;
+    std::uint32_t timing_l1_addr = 0;
+    if (timed) {
+        timing_buffer = distributed::MeshBuffer::create(
+            distributed::ReplicatedBufferConfig{.size = kStampBytes},
+            {.page_size = kStampBytes, .buffer_type = BufferType::L1},
+            &mesh_device);
+        const std::uint32_t bank_id =
+            mesh_device.allocator()->get_bank_ids_from_logical_core(BufferType::L1, CoreCoord{0, 0}).at(0);
+        timing_l1_addr = timing_buffer->address() + mesh_device.allocator()->get_bank_offset(BufferType::L1, bank_id);
+    }
 
     auto& cq = mesh_device.mesh_command_queue(0);
     const NodeCoord node{0, 0};
@@ -1176,7 +1190,9 @@ static void run_quasar_tilize_untilize_test(
                     {"per_core_block_cnt", num_tiles_r},
                     {"per_core_block_tile_cnt", num_tiles_c},
                     {"use_fast", use_fast_tilize ? 1u : 0u},
-                    {"timing_l1_addr", kTimingL1Addr},
+                    {"timing_l1_addr", timing_l1_addr},
+                    {"stamp_marker", kStampMarker},
+                    {"end_stamp_offset", kEndStampOffset},
                 };
             }
             break;
@@ -1270,8 +1286,8 @@ static void run_quasar_tilize_untilize_test(
     IDevice* timing_device = nullptr;
     if (timed) {
         timing_device = mesh_device.get_devices().at(0);
-        std::vector<std::uint32_t> zeros(8, 0u);
-        detail::WriteToDeviceL1(timing_device, CoreCoord{0, 0}, kTimingL1Addr, zeros);
+        std::vector<std::uint32_t> zeros(kStampBytes / sizeof(std::uint32_t), 0u);
+        detail::WriteToDeviceL1(timing_device, CoreCoord{0, 0}, timing_l1_addr, zeros);
     }
 
     // This test configures the DRAM buffers as a single whole-buffer page, so
@@ -1311,13 +1327,13 @@ static void run_quasar_tilize_untilize_test(
 
     if (timed) {
         std::vector<std::uint32_t> stamps;
-        detail::ReadFromDeviceL1(timing_device, CoreCoord{0, 0}, kTimingL1Addr, 32, stamps);
-        constexpr std::uint32_t kStampMarker = 0x71AE57A9;
-        ASSERT_EQ(stamps.size(), 8u);
+        detail::ReadFromDeviceL1(timing_device, CoreCoord{0, 0}, timing_l1_addr, kStampBytes, stamps);
+        constexpr std::uint32_t kEndWord = kEndStampOffset / sizeof(std::uint32_t);
+        ASSERT_EQ(stamps.size(), kStampBytes / sizeof(std::uint32_t));
         ASSERT_EQ(stamps[2], kStampMarker) << "start stamp missing";
-        ASSERT_EQ(stamps[6], kStampMarker) << "end stamp missing";
+        ASSERT_EQ(stamps[kEndWord + 2], kStampMarker) << "end stamp missing";
         const std::uint64_t start = (static_cast<std::uint64_t>(stamps[1]) << 32) | stamps[0];
-        const std::uint64_t end = (static_cast<std::uint64_t>(stamps[5]) << 32) | stamps[4];
+        const std::uint64_t end = (static_cast<std::uint64_t>(stamps[kEndWord + 1]) << 32) | stamps[kEndWord];
         fmt::print("TILIZE_TIMING cycles={}\n", end - start);
     }
 
@@ -1619,8 +1635,8 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeDestChunks
             for (tt::DataFormat output_format : output_formats) {
                 run_quasar_tilize_untilize_test(
                     this->device(),
-                    1,
-                    blk[0],
+                    /*num_tiles_r=*/1,
+                    /*num_tiles_c=*/blk[0],
                     QuasarTestMode::TILIZE,
                     /*dst_full_sync_en=*/blk[1] != 0,
                     fp32_dest_acc_en,
@@ -1644,8 +1660,8 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeDestChunks
             for (tt::DataFormat output_format : output_formats) {
                 run_quasar_tilize_untilize_test(
                     this->device(),
-                    2,
-                    width,
+                    /*num_tiles_r=*/2,
+                    /*num_tiles_c=*/width,
                     QuasarTestMode::TILIZE,
                     dst_full_sync_en,
                     fp32_dest_acc_en,
@@ -1667,8 +1683,8 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeToDestChun
         for (tt::DataFormat output_format : {tt::DataFormat::Float32, tt::DataFormat::Float16_b}) {
             run_quasar_tilize_untilize_test(
                 this->device(),
-                1,
-                blk[0],
+                /*num_tiles_r=*/1,
+                /*num_tiles_c=*/blk[0],
                 QuasarTestMode::TILIZE,
                 /*dst_full_sync_en=*/blk[1] != 0,
                 /*fp32_dest_acc_en=*/true,
@@ -1683,8 +1699,8 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeToDestChun
     for (const auto& blk : std::vector<std::array<std::uint32_t, 2>>{{9, 0}, {17, 1}}) {
         run_quasar_tilize_untilize_test(
             this->device(),
-            1,
-            blk[0],
+            /*num_tiles_r=*/1,
+            /*num_tiles_c=*/blk[0],
             QuasarTestMode::TILIZE,
             /*dst_full_sync_en=*/blk[1] != 0,
             /*fp32_dest_acc_en=*/false,
@@ -1715,8 +1731,8 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeTinyTileDe
                 for (tt::DataFormat output_format : output_formats) {
                     run_quasar_tilize_untilize_test(
                         this->device(),
-                        1,
-                        width,
+                        /*num_tiles_r=*/1,
+                        /*num_tiles_c=*/width,
                         QuasarTestMode::TILIZE,
                         dst_full_sync_en,
                         fp32_dest_acc_en,
@@ -2091,7 +2107,7 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeFastTilize) {
 }
 
 // Compute API tilize loop timed on the Neo wall clock (tilize_timed.cpp), output checked against the golden. Each case
-// logs a TILIZE_TIMING line. Blocks of one chunk and of more than one chunk (8 / 4 tiles per chunk in a 16 / 32-bit DEST).
+// logs a TILIZE_TIMING line, at 4 tile rows and at 1. Blocks of one chunk and of more than one chunk (8 / 4 tiles per chunk in a 16 / 32-bit DEST).
 // {name, block width, fp32 dest, unpack to dest, fast tilize, tiny 1x32}
 TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarTilizeTiming) {
     struct Case {
@@ -2113,25 +2129,28 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarTilizeTiming) {
         {"tiny1x32_w8", 8, false, false, false, true},
         {"tiny1x32_w17", 17, false, false, false, true},
     };
-    for (const auto& c : cases) {
-        fmt::print("TILIZE_TIMING_CASE {}\n", c.name);
-        const tt::DataFormat in_fmt = c.to_dest ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
-        const tt::DataFormat out_fmt = c.fp32_dest ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
-        run_quasar_tilize_untilize_test(
-            this->device(),
-            4,
-            c.width,
-            QuasarTestMode::TILIZE,
-            /*dst_full_sync_en=*/false,
-            c.fp32_dest,
-            in_fmt,
-            out_fmt,
-            /*tile_shape_in_faces=*/c.tiny ? std::array<std::uint32_t, 2>{1, 2} : std::array<std::uint32_t, 2>{2, 2},
-            /*face_r_dim=*/c.tiny ? 1u : tt::constants::FACE_HEIGHT,
-            /*tilize_cross_tile_rows=*/true,
-            c.to_dest,
-            /*timed=*/true,
-            c.fast);
+    // 4 tile rows (back-to-back calls) and a single row (one call, no later call to hide the drain of the last section).
+    for (const std::uint32_t rows : {4u, 1u}) {
+        for (const auto& c : cases) {
+            fmt::print("TILIZE_TIMING_CASE {} rows={}\n", c.name, rows);
+            const tt::DataFormat in_fmt = c.to_dest ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+            const tt::DataFormat out_fmt = c.fp32_dest ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+            run_quasar_tilize_untilize_test(
+                this->device(),
+                /*num_tiles_r=*/rows,
+                /*num_tiles_c=*/c.width,
+                QuasarTestMode::TILIZE,
+                /*dst_full_sync_en=*/false,
+                c.fp32_dest,
+                in_fmt,
+                out_fmt,
+                /*tile_shape_in_faces=*/c.tiny ? std::array<std::uint32_t, 2>{1, 2} : std::array<std::uint32_t, 2>{2, 2},
+                /*face_r_dim=*/c.tiny ? 1u : tt::constants::FACE_HEIGHT,
+                /*tilize_cross_tile_rows=*/true,
+                c.to_dest,
+                /*timed=*/true,
+                c.fast);
+        }
     }
 }
 
