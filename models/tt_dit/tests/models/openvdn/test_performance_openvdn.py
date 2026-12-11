@@ -128,6 +128,17 @@ def test_openvdn_t2va_performance(mesh_device, reset_seeds):
     paths = write_artifacts(frames, output.audio.cpu().numpy(), output.sampling_rate, artifacts, stem=stem)
     for i in np.linspace(0, frames.shape[0] - 1, 8).astype(int):
         Image.fromarray(frames[i]).save(artifacts / f"{stem}_frame{i:03d}.png")
+    # Temporal check against another configuration's output (same prompt and seed): OPENVDN_FRAMES_SAVE writes the
+    # frames (.npy), OPENVDN_FRAMES_REF compares with saved ones (video_compare_openvdn.py).
+    if os.environ.get("OPENVDN_FRAMES_SAVE"):
+        np.save(os.environ["OPENVDN_FRAMES_SAVE"], frames)
+    if os.environ.get("OPENVDN_FRAMES_REF"):
+        from ....pipelines.minimax_h3.packing import video_latent_num_frames
+        from .video_compare_openvdn import compare
+
+        report = compare(frames, np.load(os.environ["OPENVDN_FRAMES_REF"]), video_latent_num_frames(num_frames), artifacts, stem)
+        (artifacts / f"{stem}_vs_ref.json").write_text(json.dumps(report))
+        logger.info(f"vs reference video: { {k: v for k, v in report.items() if k not in ('video', 'ref', 'abs_diff_per_frame')} }")
     alignment = clip_prompt_alignment(frames, PROMPT)
     summary = {
         "traced": TRACE,
