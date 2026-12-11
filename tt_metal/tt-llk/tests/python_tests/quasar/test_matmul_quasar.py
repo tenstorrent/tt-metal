@@ -277,6 +277,41 @@ def heavyweight_golden_applies(formats):
     )
 
 
+def heavyweight_matmul_golden(
+    stimuli_A,
+    stimuli_B,
+    *,
+    formats,
+    math_fidelity,
+    dest_acc,
+    unpack_A_dst,
+    layout,
+    transpose=Transpose.No,
+):
+    """The heavyweight golden's result, and the L1 images of A and B it read.
+
+    Write the images to L1, so the device reads the bytes the golden read. The
+    result is in L1 tile order, so it compares against the device with no
+    re-tilize. `unpack_A_dst` is the harness's, used for a 16-bit Dest.
+    """
+    golden = get_golden(MatmulSpec(math_fidelity, transpose), QUASAR)
+    # One format list for both calls, so the pack and the decode cannot
+    # disagree about an operand.
+    operand_formats = [formats.input_format, formats.input_format_B]
+    images = golden.pack_stimuli([stimuli_A, stimuli_B], operand_formats, layout=layout)
+    result = golden.run(
+        images,
+        operand_formats,
+        formats.output_format,
+        layout=layout,
+        dest_acc=dest_acc == DestAccumulation.Yes,
+        # A Float32 input does not name its own register family, so a 16-bit
+        # Dest needs the format the harness configured.
+        dest_format=None if dest_acc == DestAccumulation.Yes else unpack_A_dst,
+    )
+    return images, result
+
+
 TINY_MATMUL_SHAPE_CASES = [((16, 16), (16, 16))] + [
     ((height, 32), (32, width))
     for height in (1, 2, 4, 8, 16, 32)
@@ -461,36 +496,21 @@ def test_matmul(
             # L1-layout in and out, so no tilize afterwards.
             skip_if_direct_golden_unsupported("the heavyweight matmul golden")
             if should_compute_direct_golden():
-                generate_golden = get_golden(
-                    MatmulSpec(math_fidelity, unpack_transpose_faces), QUASAR
-                )
-                # Packed once and shared, so the StimuliConfig writes the same
-                # bytes the golden read. One format list for both calls, so the
-                # pack and the decode cannot disagree about an operand.
-                operand_formats = [formats.input_format, formats.input_format_B]
-                layout = MatmulLayout(
-                    rt_dim=rt_dim,
-                    ct_dim=ct_dim,
-                    kt_dim=kt_dim,
-                    tile_dims_A=input_A_tile_dimensions,
-                    tile_dims_B=input_B_tile_dimensions,
-                )
-                stimuli_A, stimuli_B = generate_golden.pack_stimuli(
-                    [stimuli_A, stimuli_B], operand_formats, layout=layout
-                )
-                golden_tensor = generate_golden.run(
-                    [stimuli_A, stimuli_B],
-                    operand_formats,
-                    formats.output_format,
-                    layout=layout,
-                    dest_acc=dest_acc == DestAccumulation.Yes,
-                    # A Float32 input does not name its own register family, so
-                    # a 16-bit Dest needs the format the harness configured.
-                    dest_format=(
-                        None
-                        if dest_acc == DestAccumulation.Yes
-                        else formats_config.unpack_A_dst
+                (stimuli_A, stimuli_B), golden_tensor = heavyweight_matmul_golden(
+                    stimuli_A,
+                    stimuli_B,
+                    formats=formats,
+                    math_fidelity=math_fidelity,
+                    dest_acc=dest_acc,
+                    unpack_A_dst=formats_config.unpack_A_dst,
+                    layout=MatmulLayout(
+                        rt_dim=rt_dim,
+                        ct_dim=ct_dim,
+                        kt_dim=kt_dim,
+                        tile_dims_A=input_A_tile_dimensions,
+                        tile_dims_B=input_B_tile_dimensions,
                     ),
+                    transpose=unpack_transpose_faces,
                 )
         else:
             generate_golden = get_golden_generator(MatmulGolden)
