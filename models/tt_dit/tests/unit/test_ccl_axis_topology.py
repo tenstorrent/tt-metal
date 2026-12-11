@@ -166,3 +166,13 @@ def test_get_topology_matches_the_ops(mesh_device: ttnn.MeshDevice, submesh_shap
     for i, chip in enumerate(ttnn.get_device_tensors(out)):  # row-major over the submesh: slice k on coordinate k
         k = divmod(i, submesh_shape[1])[axis]
         assert_quality(expected[..., 32 * k : 32 * (k + 1)], ttnn.to_torch(chip).float(), pcc=0.999)
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1), (1, 8)], indirect=True)
+def test_manager_without_fabric(mesh_device: ttnn.MeshDevice) -> None:
+    """With fabric off the init probe still answers, from the static mesh graph, as the ops would."""
+    manager = CCLManager(mesh_device, topology=Ring)
+    probe = tensor.from_torch(torch.zeros(32, 32), device=mesh_device)
+    assert [manager.get_topology(axis) for axis in (0, 1)] == [
+        ttnn.get_usable_topology(probe, Ring, axis) for axis in (0, 1)
+    ]
