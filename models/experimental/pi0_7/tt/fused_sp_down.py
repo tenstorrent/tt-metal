@@ -23,7 +23,7 @@ from models.experimental.pi0_7.tt.fused_down import _banks
 _K = Path(__file__).resolve().parent / "kernels"
 NG = 3
 GW = 4  # grid columns per K group
-_TB = {ttnn.bfloat8_b: 1088, ttnn.bfloat16: 2048, ttnn.float32: 4096}
+_TB = {ttnn.bfloat4_b: 576, ttnn.bfloat8_b: 1088, ttnn.bfloat16: 2048, ttnn.float32: 4096}
 
 
 def _kranges(Kt):

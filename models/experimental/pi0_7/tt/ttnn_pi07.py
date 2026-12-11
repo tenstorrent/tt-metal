@@ -56,6 +56,10 @@ def _matmul_cfg(fidelity=ttnn.MathFidelity.HiFi2, fp32_acc=False):
     )
 
 
+# PI07_PMLP_BF4 (comma list of gate_up,down): those prefix MLP weights in bfp4 (half the DRAM bytes of bf8)
+_PMLP_W = {n: ttnn.bfloat4_b for n in os.environ.get("PI07_PMLP_BF4", "").split(",") if n}
+
+
 def _ccl_kwargs(kind=None):
     """kind: "rs" / "ag" / "kv" picks the per-op worker count (PI07_RS_WORKERS / PI07_AG_WORKERS / PI07_KV_WORKERS);
     L1 output via PI07_CCL_L1. The sequence-parallel K/V gather defaults to 2 workers per link (130 -> 85 us) and
@@ -321,10 +325,14 @@ class TtPi07:
         }
         if not ada and self.fused_pmlp:  # pairs of (gate, up) weight columns, contiguous per pair in DRAM
             wg, wu = w[p + "mlp.gate_proj.weight"], w[p + "mlp.up_proj.weight"]
-            L["gate_up_sh"] = shard_gate_up(wg.T.contiguous(), wu.T.contiguous(), self.device, dtype=self.w_dtype)
+            L["gate_up_sh"] = shard_gate_up(
+                wg.T.contiguous(), wu.T.contiguous(), self.device, dtype=_PMLP_W.get("gate_up", self.w_dtype)
+            )
             L["gate_up_n"] = wg.shape[0]
         if not ada and self.fused_spdown:  # each core's (2 columns, k third) weight block contiguous in one bank
-            L["down_spd"] = shard_sp_down(w[p + "mlp.down_proj.weight"].T.contiguous(), self.device, dtype=self.w_dtype)
+            L["down_spd"] = shard_sp_down(
+                w[p + "mlp.down_proj.weight"].T.contiguous(), self.device, dtype=_PMLP_W.get("down", self.w_dtype)
+            )
         elif ada and self.fused_down:
             L["down_sd"] = shard_down(
                 pout(w[p + "mlp.down_proj.weight"]).T.contiguous(), self.device, dtype=self.w_dtype

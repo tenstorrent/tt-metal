@@ -1891,3 +1891,18 @@ block-sharded matmul requires in0_block_w to divide the shard width.
 Note: `test_tt_mem_vision.py` (one chip, no sockets) now reads 0.94057 vs the MEM reference (K = 1: 0.93041),
 0.94486 (0.93474) before the sigmoid-form GELU. That metric swings with any rounding change (bf16 residual with
 outliers ~220); the actions PCC went up with the same change (0.99916 -> 0.99919).
+
+### 2026-12-11: measured and not kept: bfp4 prefix MLP weights, SDPA approx exp, MEM on row 1 as is
+
+- **bfp4 gate | up weights for the prefix MLP** (`PI07_PMLP_BF4=gate_up`, opt-in): the fused prefix MLP is DRAM-bound
+  (55.7 MB of bf8 weights per layer per chip), bfp4 halves the bytes. Full policy 88.0 -> 85.8 ms (throughput 65.5 ->
+  63.4) but actions PCC 0.99919 -> 0.99865 (d = 0, β = 0: 0.99955 -> 0.99905). `gate_up,down`: 85.7 ms, 0.99828.
+  More accuracy than the LUT GELU cost, so off by default.
+- **The vision SDPA is not exp-bound.** Same fp32-DST kernel, MEM shapes, one chip: `exp_approx_mode=True` 247 -> 251 µs
+  (plain, 2 frames), 319 -> 329 (temporal); even LoFi only 247 -> 223. It is the kernel's own overhead (fp32 DST: 4-tile
+  subblocks, intermediates through L1), not the SFPU or the FPU.
+- **MEM frames on the denoise chips as they are:** a 2-frame `TtMemVision` on a denoise chip clashes with L1 (a
+  static CB region to 594 KB vs L1 tensors from 272 KB per core): the 5-layer chips keep the expert's up|gate shards
+  (~370 KB per core) and the prefix K/V (~175 KB) in L1. Without them (`l1_mlp=False, l1_kv=False`) it runs: 23.4 ms
+  traced for 2 frames (vs ~37.5 ms for 3 frames on row 0). But in DRAM they cost the denoise +10.6 ms (up|gate) and
+  +4.5 ms (K/V). Next: allocate them inside the denoise trace instead (see the next entry).

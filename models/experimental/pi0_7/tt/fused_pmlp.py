@@ -22,7 +22,7 @@ import ttnn
 from models.experimental.pi0_7.tt.fused_mm64 import _rects, core_set
 
 _K = Path(__file__).resolve().parent / "kernels"
-_TB = {ttnn.bfloat8_b: 1088, ttnn.bfloat16: 2048}
+_TB = {ttnn.bfloat4_b: 576, ttnn.bfloat8_b: 1088, ttnn.bfloat16: 2048}
 
 
 def _cores(dev):
