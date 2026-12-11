@@ -1615,7 +1615,11 @@ def test_eltwise_binary_sfpu_quant_quasar(
 @parametrize(
     mathop=[MathOperation.SfpuRequant, MathOperation.SfpuQuant],
     bcast_hifi_init=lambda mathop: [
-        BroadcastType.Scalar if mathop == MathOperation.SfpuRequant else BroadcastType.Row
+        (
+            BroadcastType.Scalar
+            if mathop == MathOperation.SfpuRequant
+            else BroadcastType.Row
+        )
     ],
     tile_indices=runtime([DEFAULT_SFPU_BINARY_TILE_INDICES]),
 )

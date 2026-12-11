@@ -507,9 +507,11 @@ def test_eltwise_binary_dest_depth_quasar(
         InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
     ],
     math_init_format=lambda formats: [
-        DataFormat.Float32
-        if formats.input_format == DataFormat.Float16_b
-        else DataFormat.Float16_b
+        (
+            DataFormat.Float32
+            if formats.input_format == DataFormat.Float16_b
+            else DataFormat.Float16_b
+        )
     ],
     math_fidelity=[MathFidelity.HiFi2, MathFidelity.HiFi3, MathFidelity.HiFi4],
     dest_sync=[DestSync.Half],
