@@ -424,16 +424,17 @@
     mpirun --bind-to none --pernode --tag-output bash -lc '
       export OMP_NUM_THREADS=$(nproc)
       T=models/demos/deepseek_v3_d_p/tests
+      rc=0  # (CI run: every step runs; any failure fails the job at the end)
       gated() {
         "$@" 2>&1 | tee /tmp/k3_moe_perf.out
         local status=${PIPESTATUS[0]}
-        [ "$status" -eq 0 ] || exit "$status"
-        grep -qE "[0-9]+ passed" /tmp/k3_moe_perf.out || { echo "::error::k3_moe_perf: no test passed (skipped?): $*"; exit 1; }
+        [ "$status" -eq 0 ] || { echo "::error::k3_moe_perf: exit $status: $*"; rc=1; return; }
+        grep -qE "[0-9]+ passed" /tmp/k3_moe_perf.out || { echo "::error::k3_moe_perf: no test passed (skipped?): $*"; rc=1; }
       }
       gated python3 -m pytest $T/perf/test_moe_block_host_perf.py -k "kimi_k3-8x4-5120" -vvv --tb=short
       gated python3 -m pytest $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "kimi_k3-8x4-5120 and not weka and not real" -vvv --tb=short
-      $T/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 6 $T/perf/test_moe_block_host_perf.py $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "kimi_k3_1-xy4-2560 or (kimi_k3-xy4-5120-packed and not 1800) or (kimi_k3-xy4-10240-packed and not 1600)" || exit $?
-      echo K3_MOE_PERF_OK
+      $T/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 6 $T/perf/test_moe_block_host_perf.py $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "kimi_k3_1-xy4-2560 or (kimi_k3-xy4-5120-packed and not 1800) or (kimi_k3-xy4-10240-packed and not 1600)" || rc=1
+      [ "$rc" -eq 0 ] && echo K3_MOE_PERF_OK
     ' 2>&1 | tee /tmp/k3_moe_job.out
     # mpirun exits 0 when it loses its remote daemon (a test killed on the device host): pass only on the marker.
     grep -q K3_MOE_PERF_OK /tmp/k3_moe_job.out || { echo "::error::k3_moe_perf: mpirun ended without the success marker (killed or lost daemon)"; exit 1; }
@@ -768,9 +769,11 @@
       timeout -k 2m 32m mpirun --bind-to none --pernode --tag-output bash -lc '
         export OMP_NUM_THREADS=$(nproc)
         export DS_PREFILL_REUSE_MODEL=1  # one mesh open for all cases
-        python3 -m pytest models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py -k "glm_5_3 and shape-8x4 and not kv_only" -vvv --tb=short &&
-        python3 -m pytest models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_determinism.py -k glm_5_3 -vvv --tb=short &&
-        models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh --half top -- models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_determinism.py -k glm_5_3 -vvv --tb=short  # one 4x4 stage, 2.5k chunks
+        rc=0  # (CI run: every step runs)
+        python3 -m pytest models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py -k "glm_5_3 and shape-8x4 and not kv_only" -vvv --tb=short || rc=1
+        python3 -m pytest models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_determinism.py -k glm_5_3 -vvv --tb=short || rc=1
+        models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh --half top -- models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_determinism.py -k glm_5_3 -vvv --tb=short || rc=1  # one 4x4 stage, 2.5k chunks
+        exit $rc
       '
     )
 
@@ -785,13 +788,15 @@
         export OMP_NUM_THREADS=$(nproc)
         set -o pipefail  # (pytest | tee keeps the pytest status)
         # (the plan cases on the staged 1M top-k must run too: none may skip)
-        python3 -m pytest models/demos/deepseek_v3_d_p/tests/op_unit_tests/test_sparse_kv_plan.py -vvv --tb=short -rs 2>&1 | tee /tmp/glm_kv_plan.out &&
-        grep -qE "[0-9]+ passed" /tmp/glm_kv_plan.out && ! grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/glm_kv_plan.out &&
-        python3 -m pytest tests/ttnn/integration_tests/deepseek_v3_d_p/test_sparse_kv_dispatch.py -k "(test_dispatch_tier and 8x4 and full) or test_dispatch_unsupported or test_dispatch_after_reshape or test_dispatch_rejects" -vvv --tb=short &&
-        models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 1 tests/ttnn/integration_tests/deepseek_v3_d_p/test_sparse_kv_dispatch.py -k "test_dispatch_tier and torus_xy and full" &&
+        rc=0  # (CI run: every step runs)
+        { python3 -m pytest models/demos/deepseek_v3_d_p/tests/op_unit_tests/test_sparse_kv_plan.py -vvv --tb=short -rs 2>&1 | tee /tmp/glm_kv_plan.out &&
+          grep -qE "[0-9]+ passed" /tmp/glm_kv_plan.out && ! grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/glm_kv_plan.out; } || rc=1
+        python3 -m pytest tests/ttnn/integration_tests/deepseek_v3_d_p/test_sparse_kv_dispatch.py -k "(test_dispatch_tier and 8x4 and full) or test_dispatch_unsupported or test_dispatch_after_reshape or test_dispatch_rejects" -vvv --tb=short || rc=1
+        models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 1 tests/ttnn/integration_tests/deepseek_v3_d_p/test_sparse_kv_dispatch.py -k "test_dispatch_tier and torus_xy and full" || rc=1
         # (the staged 1M top-k must be there: both layers must run, none skip)
-        python3 -m pytest models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_kv_dispatch_glm.py::test_sparse_kv_dispatch_real_topk_matches_gather -vvv --tb=short -rs 2>&1 | tee /tmp/glm_dispatch_gather.out &&
-        grep -qE "(^|[^0-9])2 passed" /tmp/glm_dispatch_gather.out && ! grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/glm_dispatch_gather.out
+        { python3 -m pytest models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_kv_dispatch_glm.py::test_sparse_kv_dispatch_real_topk_matches_gather -vvv --tb=short -rs 2>&1 | tee /tmp/glm_dispatch_gather.out &&
+          grep -qE "(^|[^0-9])2 passed" /tmp/glm_dispatch_gather.out && ! grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/glm_dispatch_gather.out; } || rc=1
+        exit $rc
       '
     )
 
@@ -855,27 +860,30 @@
       # high_bw_all_gather on both rings. The carve's CCL perf gates run in the GLM chunked perf leg, on the high-power pool.
       # The full set is models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_all.sh.
       timeout -k 2m 10m mpirun --bind-to none --pernode --tag-output bash -lc '
-        set -e
+        rc=0  # (CI run: every step runs)
         export OMP_NUM_THREADS=$(nproc)
-        models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 600 models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py
-        models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 300 tests/ttnn/unit_tests/operations/experimental/test_high_bw_all_gather.py -k "not perf"
+        models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 600 models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py || rc=1
+        models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 300 tests/ttnn/unit_tests/operations/experimental/test_high_bw_all_gather.py -k "not perf" || rc=1
+        exit $rc
       '
     )
 
+    failed=0  # (CI run: every section runs; the job fails at the end if any did)
     echo "===== [1/7] (GLM-5.3-744B) sparse MLA accuracy, incl. chunked 5k@1k, and production-shape determinism ====="
-    glm_dsa_mla || exit $?
+    glm_dsa_mla || { echo "::error::section [1/7] glm_dsa_mla failed"; failed=$((failed + 1)); }
     echo "===== [2/7] (GLM-5.3-744B) sparse KV plan + dispatch, incl. real 1M top-k ====="
-    glm_sparse_kv_dispatch || exit $?
+    glm_sparse_kv_dispatch || { echo "::error::section [2/7] glm_sparse_kv_dispatch failed"; failed=$((failed + 1)); }
     echo "===== [3/7] (GLM-5.3-744B) sparse MLA and high_bw_all_gather on the 4x4 [RING, RING] sub-torus ====="
-    glm_subtorus_4x4 || exit $?
+    glm_subtorus_4x4 || { echo "::error::section [3/7] glm_subtorus_4x4 failed"; failed=$((failed + 1)); }
     echo "===== [4/7] (GLM-5.3-744B) prefill block accuracy 5k ====="
-    glm_prefill_block || exit $?
+    glm_prefill_block || { echo "::error::section [4/7] glm_prefill_block failed"; failed=$((failed + 1)); }
     echo "===== [5/7] (GLM-5.3-744B) MTP module + predictor accuracy 5k ====="
-    glm_mtp || exit $?
+    glm_mtp || { echo "::error::section [5/7] glm_mtp failed"; failed=$((failed + 1)); }
     echo "===== [6/7] (GLM-5.3-744B) MoE accuracy + perf 5k ====="
-    glm_moe || exit $?
+    glm_moe || { echo "::error::section [6/7] glm_moe failed"; failed=$((failed + 1)); }
     echo "===== [7/7] (GLM-5.3-744B) multi-user: interleaved, packed and traced packed forwards 5k ====="
-    glm_multiuser || exit $?
+    glm_multiuser || { echo "::error::section [7/7] glm_multiuser failed"; failed=$((failed + 1)); }
+    [ "$failed" -eq 0 ] || { echo "===== $failed of 7 sections failed ====="; exit 1; }
     echo "===== all 7 sections passed ====="
   test_type: glm_components_suite
   test_tags: [glm_5_3, mla, determinism, block, mtp, moe, dsa_mla_glm, glm_prefill_block, glm_mtp, glm_moe, sparse_kv_dispatch, glm_multiuser]
@@ -937,33 +945,35 @@
     export PREFILL_TRACE_DIR=/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/golden_traces/vllm-glm53-indexer-kcache-55k
     mpirun --bind-to none --pernode --tag-output bash -lc '
       export OMP_NUM_THREADS=$(nproc)
+      rc=0  # (CI run: every step runs; any failure fails the job at the end)
       # GLM-5.3 sparse MLA host-time gate, full-indexer and shared (no indexer) layers: warm and long, each untraced
       # (fastest of 10 after 10 warm-up) and traced (one replay), on 8x4 and on one [RING, RING] 4x4 stage (the
       # sub-torus carve, 2.5k chunks).
       # 8x4: every GLM-5.3 case of the file (CI skips its exploration matrix), with the full-indexer and shared-layer
       # variants also on a real prompt: full layers L58 (median) and L42 (max distinct rows), 64K-512K.
-      python3 -m pytest models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_perf.py -k glm_5_3 -vvv --tb=short || exit $?
-      models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 4 models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_perf.py::test_sparse_mla_perf -k glm_5_3 || exit $?
+      python3 -m pytest models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_perf.py -k glm_5_3 -vvv --tb=short || rc=1
+      models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 4 models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_perf.py::test_sparse_mla_perf -k glm_5_3 || rc=1
       # CCL perf gates of the 4x4 [RING, RING] carve (a 16-chip sub-torus of this Galaxy): the whole-mesh high_bw_all_gather
       # bandwidth floors, and the sparse KV plan and dispatch ceilings at the 1M cache of a stage. Their
       # numbers depend on the power rating of the host, so they run here and not in the 8 kW GLM components leg.
-      models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 600 --expect 1 tests/ttnn/unit_tests/operations/experimental/test_high_bw_all_gather.py -k perf || exit $?
-      models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 3 tests/ttnn/integration_tests/deepseek_v3_d_p/test_sparse_kv_dispatch.py -k ring_ring_4x4_perf || exit $?
-      # The rest of the stage's per-layer ops on the same carve, at GLM-5.3's production shape (SP 4 x TP 4, 2,560-token
-      # chunks): matmul_reduce_scatter_prefill (MLA q_a and o_proj, the indexer's key and weights projections, the dense
+      models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 600 --expect 1 tests/ttnn/unit_tests/operations/experimental/test_high_bw_all_gather.py -k perf || rc=1
+      models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 3 tests/ttnn/integration_tests/deepseek_v3_d_p/test_sparse_kv_dispatch.py -k ring_ring_4x4_perf || rc=1
+      # The rest of the stage per-layer ops on the same carve, at the GLM-5.3 production shape (SP 4 x TP 4, 2,560-token
+      # chunks): matmul_reduce_scatter_prefill (MLA q_a and o_proj, the indexer key and weights projections, the dense
       # down projection), the dense FFN (fused all-gather matmul + matmul reduce-scatter) and the fused RMSNorm.
-      models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 600 --expect 5 tests/ttnn/unit_tests/operations/ccl/blackhole_CI/box/nightly/test_matmul_reduce_scatter_prefill_perf_bh.py -k ring_ring_4x4_perf || exit $?
-      models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 600 --expect 1 models/demos/deepseek_v3_d_p/tests/pcc/test_ffn.py -k ring_ring_4x4_perf || exit $?
-      models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 600 --expect 2 models/demos/deepseek_v3_d_p/tests/pcc/test_rmsnorm_fused.py -k ring_ring_4x4_perf || exit $?
+      models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 600 --expect 5 tests/ttnn/unit_tests/operations/ccl/blackhole_CI/box/nightly/test_matmul_reduce_scatter_prefill_perf_bh.py -k ring_ring_4x4_perf || rc=1
+      models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 600 --expect 1 models/demos/deepseek_v3_d_p/tests/pcc/test_ffn.py -k ring_ring_4x4_perf || rc=1
+      models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 600 --expect 2 models/demos/deepseek_v3_d_p/tests/pcc/test_rmsnorm_fused.py -k ring_ring_4x4_perf || rc=1
       # MoE block perf: host time of one layer on 8x4 @5120, then host time and per-op device time on the carve
       # in forwards of one, two and four packed 2,560-token chunks, in one process (one seeded weight build for the six
       # cases). ~5 min.
       # (the 8x4 step fails when its one test does not pass: a skip, say; the carve wrapper checks its own six)
       python3 -m pytest models/demos/deepseek_v3_d_p/tests/perf/test_moe_block_host_perf.py -k "glm53-8x4-5120" -vvv --tb=short 2>&1 | tee /tmp/glm_moe_host_perf.out
       status=${PIPESTATUS[0]}
-      [ "$status" -eq 0 ] || exit "$status"
-      grep -qE "[0-9]+ passed" /tmp/glm_moe_host_perf.out && ! grep -qE "[0-9]+ skipped" /tmp/glm_moe_host_perf.out || { echo "::error::glm_moe_host_perf: glm53-8x4-5120 did not pass (skipped?)"; exit 1; }
-      models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 6 models/demos/deepseek_v3_d_p/tests/perf/test_moe_block_host_perf.py models/demos/deepseek_v3_d_p/tests/moe_block/test_moe_block_models.py::test_moe_block_perf -k "glm53" || exit $?
+      [ "$status" -eq 0 ] || rc=1
+      grep -qE "[0-9]+ passed" /tmp/glm_moe_host_perf.out && ! grep -qE "[0-9]+ skipped" /tmp/glm_moe_host_perf.out || { echo "::error::glm_moe_host_perf: glm53-8x4-5120 did not pass (skipped?)"; rc=1; }
+      models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 6 models/demos/deepseek_v3_d_p/tests/perf/test_moe_block_host_perf.py models/demos/deepseek_v3_d_p/tests/moe_block/test_moe_block_models.py::test_moe_block_perf -k "glm53" || rc=1
+      exit $rc
     '
   test_type: glm_chunked_perf_suite
   test_tags: [glm_5_3, glm_chunked, sparse_mla, glm_sparse_mla_perf, moe, glm_moe]
