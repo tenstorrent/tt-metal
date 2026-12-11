@@ -340,18 +340,16 @@ def test_delta_solve_split_transition(mesh_device):
     logger.info(f"delta_solve split transition: max |hi + lo - t| / max |t| = {err:.2e}")
     assert err < 2.0**-14
 
-    # The split in DST (default) vs through L1: both vs the reference's factors.
+    # The default (split in DST, converged stop) vs the split in DST with the full count vs the split through L1: all
+    # vs the reference's factors.
     t_ref, j_ref = ref.vdn_factor_apply(alpha, a_ref, b_ref)
-    t_old, j_old = kernels.delta_solve(a, b, alpha_tt, max_eig=1009.0, dst_split=False)
-    for name, out, exp in (
-        ("transition", t, t_ref),
-        ("injection", j, j_ref),
-        ("transition L1 split", t_old, t_ref),
-        ("injection L1 split", j_old, j_ref),
-    ):
-        pcc, rmse = _metrics(ttnn.to_torch(out).double(), exp)
-        logger.info(f"delta_solve {name} vs reference: PCC {pcc:.7f}, RMSE/std {rmse:.2e}")
-    for name, kw in (("DST split", {}), ("L1 split", {"dst_split": False})):
+    modes = (("DST split + stop", {}), ("DST split", {"stop": False}), ("L1 split", {"dst_split": False}))
+    for name, kw in modes:
+        t_m, j_m = kernels.delta_solve(a, b, alpha_tt, max_eig=1009.0, **kw)
+        for part, out, exp in (("transition", t_m, t_ref), ("injection", j_m, j_ref)):
+            pcc, rmse = _metrics(ttnn.to_torch(out).double(), exp)
+            logger.info(f"delta_solve {name} {part} vs reference: PCC {pcc:.7f}, RMSE/std {rmse:.2e}")
+    for name, kw in modes:
         ttnn.synchronize_device(mesh_device)
         t0 = time.perf_counter()
         for _ in range(10):

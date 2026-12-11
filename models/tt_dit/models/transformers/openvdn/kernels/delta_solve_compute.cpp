@@ -16,7 +16,7 @@
 // split parts stay in L1 between iterations.
 //
 // Compile-time args: iterations, has_alpha, split_t, e_split, units, main cores, grid width (this core's matrices as in
-// delta_solve_reader.cpp), dst_split (see kernel_main).
+// delta_solve_reader.cpp), dst_split, stop (see kernel_main).
 
 #include <cstdint>
 
@@ -43,9 +43,14 @@ namespace ckernel::sfpu {
 constexpr int TILE_VECS = 32;  // SFPU vectors in a 32x32 fp32 tile
 
 // DST tiles 0, 1 (plus tiles 2, 3 when ADD_LO) -> x; hi = bf16(x) rounded to nearest in tiles 0, 1, lo = x - hi
-// (exact in fp32) in tiles 2, 3.
-template <bool ADD_LO>
+// (exact in fp32) in tiles 2, 3. NORM 1: also adds x^2 to the per-lane sums kept in LReg7 across calls (NORM 2:
+// starting them from 0), for the residual's Frobenius norm.
+template <bool ADD_LO, int NORM>
 __attribute__((noinline)) void vdn_split_pair() {
+    sfpi::vFloat acc = 0.0f;
+    if constexpr (NORM == 1) {
+        acc = sfpi::l_reg[sfpi::LRegs::LReg7];
+    }
 #pragma GCC unroll 1
     for (int v = 0; v < TILE_VECS; ++v) {
 #pragma GCC unroll 2
@@ -54,10 +59,26 @@ __attribute__((noinline)) void vdn_split_pair() {
             if constexpr (ADD_LO) {
                 x = x + sfpi::dst_reg[(t + 2) * TILE_VECS];
             }
+            if constexpr (NORM != 0) {
+                acc = x * x + acc;
+            }
             const sfpi::vFloat hi = sfpi::convert<sfpi::vFloat16b>(x, sfpi::RoundMode::Nearest);
             sfpi::dst_reg[t * TILE_VECS] = hi;
             sfpi::dst_reg[(t + 2) * TILE_VECS] = x - hi;
         }
+        sfpi::dst_reg++;
+    }
+    if constexpr (NORM != 0) {
+        sfpi::l_reg[sfpi::LRegs::LReg7] = acc;
+    }
+}
+
+// Every vector of DST tile 0 <- the per-lane sums in LReg7.
+__attribute__((noinline)) void vdn_store_norm() {
+    const sfpi::vFloat acc = sfpi::l_reg[sfpi::LRegs::LReg7];
+#pragma GCC unroll 1
+    for (int v = 0; v < TILE_VECS; ++v) {
+        sfpi::dst_reg[0] = acc;
         sfpi::dst_reg++;
     }
 }
@@ -148,10 +169,46 @@ FORCE_INLINE void make_lo(uint32_t f32, uint32_t hi, uint32_t lo, uint32_t base)
 }
 
 // DST tiles 0, 1 (+ tiles 2, 3 with add_lo) split in place: hi in 0, 1, lo (fp32) in 2, 3.
-template <bool ADD_LO>
+template <bool ADD_LO, int NORM = 0>
 FORCE_INLINE void split_pair_in_dst() {
     MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-    MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_split_pair<ADD_LO>, 0, VectorMode::RC_custom)));
+    MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_split_pair<ADD_LO, NORM>, 0, VectorMode::RC_custom)));
+}
+
+constexpr uint32_t cb_norm = 5;  // fp32, the residual's per-lane sums of squares (read by the unpack thread)
+
+// The per-lane sums of squares (LReg7) as a tile into cb_norm.
+FORCE_INLINE void emit_norm() {
+    tile_regs_acquire();
+    MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+    MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_store_norm, 0, VectorMode::RC_custom)));
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_to(0, cb_norm);
+    tile_regs_release();
+}
+
+// Whether |E|_F^2 <= 2^-12 (|E|_F <= 2^-6), on every thread: the unpack thread reads the per-lane sums from cb_norm
+// (rows 0..7 of face 0 hold every lane: each vector of the tile is the same 32 lanes) and requires each lane's sum
+// <= 2^-17 (32 lanes), comparing the non-negative fp32 bits as integers (a NaN fails), then hands the verdict to the
+// math and pack threads.
+FORCE_INLINE bool residual_small() {
+    uint32_t verdict = 0;
+    cb_wait_front(cb_norm, 1);
+    UNPACK({
+        const auto* sums = reinterpret_cast<volatile uint32_t*>(get_tile_l1_byte_address(get_operand_id(cb_norm), 0));
+        uint32_t worst = 0;
+        for (uint32_t k = 0; k < 128; ++k) {
+            worst = sums[k] > worst ? sums[k] : worst;
+        }
+        verdict = worst <= 0x37000000u ? 1 : 0;  // 2^-17
+        mailbox_write(ckernel::ThreadId::MathThreadId, verdict);
+        mailbox_write(ckernel::ThreadId::PackThreadId, verdict);
+    })
+    MATH(verdict = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
+    PACK(verdict = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
+    cb_pop_front(cb_norm, 1);
+    return verdict != 0;
 }
 
 // DST[0, 1] += half h (columns 2 h, 2 h + 1) of row block i of (a b), the a_lo b_lo term dropped (ct = 2 blocks).
@@ -212,6 +269,9 @@ void kernel_main() {
     // tiles 2, 3), and X is kept as hi (bf16) + lo (fp32, exact) instead of fp32 + the two parts; without it the
     // split goes through L1 (pack fp32, unpack it and the packed hi again, subtract on the SFPU, pack lo).
     constexpr bool dst_split = get_compile_time_arg_val(7) != 0;
+    // stop (with dst_split): end the iterations one after the residual's Frobenius norm is <= 2^-6, instead of always
+    // running the count for the worst start (eigenvalues of I + A spread over all of [1, max_eig]).
+    constexpr bool stop = get_compile_time_arg_val(8) != 0 && dst_split;
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_m_hi, cb_x_hi[0], cb_x32[0]);
     cb_wait_front(cb_const, 3);
@@ -252,6 +312,7 @@ void kernel_main() {
         cb_wait_front(cb_x_hi[cur], TILES);
         cb_wait_front(cb_x_lo[cur], TILES);
 
+        uint32_t stop_at = iterations;
         for (uint32_t it = 0; it < iterations && dst_split; ++it) {
             const uint32_t xlo32 = cb_x32[cur], x_hi = cb_x_hi[cur], x_lo = cb_x_lo[cur];
             const uint32_t nxlo32 = cb_x32[1 - cur], nx_hi = cb_x_hi[1 - cur], nx_lo = cb_x_lo[1 - cur];
@@ -263,7 +324,13 @@ void kernel_main() {
                         copy_to(cb_const, i == 2 * h + c ? IDENTITY : ZEROS, c);
                     }
                     split_matmul_half(cb_m_hi, cb_m_lo, x_hi, x_lo, i, h);
-                    split_pair_in_dst<false>();
+                    if constexpr (!stop) {
+                        split_pair_in_dst<false>();
+                    } else if (i == 0 && h == 0) {
+                        split_pair_in_dst<false, 2>();
+                    } else {
+                        split_pair_in_dst<false, 1>();
+                    }
                     tile_regs_commit();
                     tile_regs_wait();
                     pack_to(0, cb_e_hi);
@@ -274,6 +341,9 @@ void kernel_main() {
                     }
                     tile_regs_release();
                 }
+            }
+            if constexpr (stop) {
+                emit_norm();
             }
             cb_wait_front(cb_e_hi, TILES);
             if constexpr (e_split) {
@@ -321,6 +391,17 @@ void kernel_main() {
             cb_wait_front(nx_hi, TILES);
             cb_wait_front(nx_lo, TILES);
             cur = 1 - cur;
+            if constexpr (stop) {
+                // Converged stop: once |E|_F <= 2^-6 the update just made leaves a residual E^2 <= 2^-12, and one
+                // more iteration E^4 <= 2^-24 (|E|_2 <= |E|_F); the fixed count stays the upper bound.
+                const bool small = residual_small();  // always read: the norm tile must leave cb_norm
+                if (it == stop_at) {
+                    break;
+                }
+                if (small && stop_at == iterations) {
+                    stop_at = it + 1;
+                }
+            }
         }
 
         for (uint32_t it = 0; it < iterations && !dst_split; ++it) {
