@@ -63,7 +63,12 @@ void kernel_main() {
                 }
             }
         }
+#if defined(ARCH_QUASAR)
+        // The seed stores go through the uncached alias; order them before the NoC self-reads below.
+        __asm__ __volatile__("fence" ::: "memory");
+#else
         asm volatile("" ::: "memory");
+#endif
 
         for (uint32_t len = seed_bytes; len < row_bytes; len *= 2) {
             const uint32_t n = (2 * len <= row_bytes) ? len : (row_bytes - len);

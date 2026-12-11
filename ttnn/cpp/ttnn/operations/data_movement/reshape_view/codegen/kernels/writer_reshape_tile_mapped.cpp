@@ -34,7 +34,12 @@ FORCE_INLINE uint32_t copy_segment(Noc noc, uint32_t dst, uint32_t src, uint32_t
         tt::data_movement::common::tt_memmove<false, true, false, tile_bytes>(noc, dst, src, bytes);
         return last_store;
     }
+#if defined(ARCH_QUASAR)
+    // Uncached stores land in L1 for the NoC write of the tile; cached ones would wait in the RISC cache.
+    return codegen_kernels::riscv_copy_elements(dst + MEM_L1_UNCACHED_BASE, src, bytes);
+#else
     return codegen_kernels::riscv_copy_elements(dst, src, bytes);
+#endif
 }
 
 void kernel_main() {

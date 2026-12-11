@@ -72,6 +72,12 @@ void kernel_main() {
 
         const uint32_t scratch_addr =
             static_cast<uint32_t>(local_mem::detail::AddressAccess::address(cb_scratch.local_mem()));
+#if defined(ARCH_QUASAR)
+        // A NoC write does not invalidate the RISC cache, so the repack reads the scratch through the uncached alias.
+        const uint32_t scratch_cpu = scratch_addr + MEM_L1_UNCACHED_BASE;
+#else
+        const uint32_t scratch_cpu = scratch_addr;
+#endif
         uint32_t i_stick = start_stick;
         // A NOC read requires source and local-L1 destination addresses to have
         // equal residues modulo the architecture's read alignment (64B on BH,
@@ -108,7 +114,7 @@ void kernel_main() {
                     cb.reserve_back(ratio);
                     uint32_t cb_base = cb.get_write_ptr();
                     uint16_t* src_ptr =
-                        reinterpret_cast<uint16_t*>(scratch_addr + b * scratch_slot_size + byte_offsets[b]);
+                        reinterpret_cast<uint16_t*>(scratch_cpu + b * scratch_slot_size + byte_offsets[b]);
                     // When new_stick_size is 16B-aligned (cb_page_bytes == new_stick_size), the ratio destination
                     // pages and the source are one contiguous block of ratio*new_half uint16, so it is copied as
                     // uint64 words when both ends are 8B-aligned; otherwise each page is repacked per element.
@@ -168,7 +174,7 @@ void kernel_main() {
                     noc.async_read_barrier();
                     for (uint32_t b = 0; b < batch; ++b) {
                         uint16_t* src_ptr =
-                            reinterpret_cast<uint16_t*>(scratch_addr + b * scratch_slot_size + byte_offsets[b]);
+                            reinterpret_cast<uint16_t*>(scratch_cpu + b * scratch_slot_size + byte_offsets[b]);
                         for (uint32_t w = 0; w < old_half; ++w) {
                             cb_dst[dst_off + w] = src_ptr[w];
                         }
@@ -178,7 +184,8 @@ void kernel_main() {
                     i_stick += batch;
                     done += batch;
                 }
-                drain_halfword_stores(reinterpret_cast<uint32_t>(cb_dst + dst_off - 1), last_value);
+                drain_halfword_stores(
+                    static_cast<uint32_t>(reinterpret_cast<uintptr_t>(cb_dst + dst_off - 1)), last_value);
                 cb.push_back(1);
             }
         }

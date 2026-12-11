@@ -106,8 +106,12 @@ void kernel_main() {
         noc.async_read_barrier();
         // Staged-copy drain: RISC stores can retire after push_back, so the consumer could read the page before
         // they land. Reading the last stored address back blocks until they have reached L1.
-        // The DFB write pointer is the uncached alias on Quasar, so there is nothing to drain there.
-#if !defined(ARCH_QUASAR)
+        // On Quasar the stores go through the uncached alias, which still needs a fence to order them before the push.
+#if defined(ARCH_QUASAR)
+        if (drain_addr != 0) {
+            __asm__ __volatile__("fence" ::: "memory");
+        }
+#else
         if (drain_addr != 0) {
             if (drain_wide) {
                 (void)ckernel::load_blocking(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(drain_addr));

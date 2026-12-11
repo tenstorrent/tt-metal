@@ -130,6 +130,10 @@ void kernel_main() {
                         }
                     }
                 }
+#if defined(ARCH_QUASAR)
+                // The replicated stores go through the uncached alias; order them before the push.
+                __asm__ __volatile__("fence" ::: "memory");
+#endif
             }
         }
 

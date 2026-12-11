@@ -310,7 +310,7 @@ ProgramArtifacts build_lcm(const rcg::LcmPlan& p, const Tensor& input, Tensor& o
     // 16-bit data runs as UInt16 through a 16-bit DEST: unpack, MOVA2D and pack then copy the bits, where as bf16 or
     // through fp32 DEST they would convert them. UInt16 also keeps both phases off their fast paths.
     const bool is_16bit = input.element_size() == 2;
-    const auto fmt = is_16bit ? tt::DataFormat::UInt16 : datatype_to_dataformat_converter(input.dtype());
+    const auto fmt = rcg::lcm_dfb_format(input.dtype());
     TT_FATAL(
         rcg::lcm_bit_exact(input.dtype()),
         "ReshapeCodegen: the LCM program takes only bfloat16, uint16, float32, int32 and uint32");

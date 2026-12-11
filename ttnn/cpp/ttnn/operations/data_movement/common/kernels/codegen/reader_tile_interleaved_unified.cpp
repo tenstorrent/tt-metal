@@ -33,9 +33,9 @@
 //                                      {.page_id = next_page}, {.offset_bytes})
 // PAD has a different loop body (conditional reads).
 
-template <typename Accessor, typename State, typename NextFn>
+template <typename Dfb, typename Accessor, typename State, typename NextFn>
 FORCE_INLINE void read_pages(
-    DataflowBuffer& cb,
+    Dfb& cb,
     uint32_t BATCH,
     uint32_t cb_page_size,
     uint32_t source_read_size,
