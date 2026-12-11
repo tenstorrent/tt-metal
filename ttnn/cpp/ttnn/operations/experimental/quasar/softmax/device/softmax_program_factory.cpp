@@ -5,7 +5,11 @@
 #include "softmax_program_factory.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/utils/work_split.hpp>
@@ -27,32 +31,55 @@ using namespace tt::tt_metal;
 namespace {
 namespace CMAKE_UNIQUE_NAMESPACE {
 
-const KernelSpecName READER{"reader"};
-const KernelSpecName COMPUTE{"compute"};
-const KernelSpecName WRITER{"writer"};
-
 const TensorParamName INPUT{"input"};
 const TensorParamName OUTPUT{"output"};
 
-const DFBSpecName IN{"in"};          // reader -> compute, the row streamed once per pass
-const DFBSpecName SCALER{"scaler"};  // reader -> compute, one reduce-scaler tile per NEO (explicit sync)
-const DFBSpecName ROWMAX{"rowmax"};  // compute self-loop: per-row max, column 0
-const DFBSpecName EXPS{"exps"};      // compute self-loop: exp(x - max) block
-const DFBSpecName PSUM{"psum"};      // compute self-loop: row-sum of one block, column 0
-const DFBSpecName ROWSUM{"rowsum"};  // compute self-loop: running row-sum, column 0
-const DFBSpecName RSUM{"rsum"};      // compute self-loop: 1 / row-sum, column 0
-const DFBSpecName OUT{"out"};        // compute -> writer
-// Only when the last dim is not a multiple of the tile width:
-const DFBSpecName MASK{"mask"};  // reader -> compute, one row-0 pad-mask tile per NEO (explicit sync)
-const DFBSpecName INM{"inm"};    // compute self-loop: the row's padded tile with the -inf mask added
+// Kernel and DFB names of one work unit. The program has up to three (see the work split), each with its own
+// thread plan, so each gets its own kernels and rings; `suffix` keeps their names apart.
+struct UnitNames {
+    explicit UnitNames(const std::string& suffix) :
+        reader("reader" + suffix),
+        compute("compute" + suffix),
+        writer("writer" + suffix),
+        in("in" + suffix),
+        scaler("scaler" + suffix),
+        rowmax("rowmax" + suffix),
+        exps("exps" + suffix),
+        psum("psum" + suffix),
+        rowsum("rowsum" + suffix),
+        rsum("rsum" + suffix),
+        out("out" + suffix),
+        mask("mask" + suffix),
+        inm("inm" + suffix) {}
+
+    KernelSpecName reader;
+    KernelSpecName compute;
+    KernelSpecName writer;
+    DFBSpecName in;      // reader -> compute, the row (streamed once per pass, or resident)
+    DFBSpecName scaler;  // reader -> compute, one reduce-scaler tile per NEO (explicit sync)
+    DFBSpecName rowmax;  // compute self-loop: per-row max, column 0
+    DFBSpecName exps;    // compute self-loop: exp(x - max), a block (streamed kernel) or the row (staged kernel)
+    DFBSpecName psum;    // compute self-loop: row-sum of one block, column 0 (streamed kernel only)
+    DFBSpecName rowsum;  // compute self-loop: running row-sum, column 0 (streamed kernel only)
+    DFBSpecName rsum;    // compute self-loop: 1 / row-sum, column 0
+    DFBSpecName out;     // compute -> writer
+    // Only when the last dim is not a multiple of the tile width:
+    DFBSpecName mask;  // reader -> compute, one row-0 pad-mask tile per NEO (explicit sync)
+    DFBSpecName inm;   // compute self-loop: the row's padded tile with the -inf mask added
+};
+
+// Tile rows [row_start, row_start + rows) for one node.
+struct NodeRows {
+    CoreCoord core;
+    uint32_t row_start = 0;
+    uint32_t rows = 0;
+};
 
 constexpr const char* KERNEL_DIR = "ttnn/cpp/ttnn/operations/experimental/quasar/softmax/device/kernels/";
 
 // Thread plan: DM0 (DFB ISR) and DM1 (remapper) are reserved, leaving six DM harts; 4 readers + 2 writers
-// use all six, and the 4 NEOs each take a quarter of the rows. The reader streams every row two or three
-// times (max pass, sum pass, normalise pass) while the writer stores it once, so the reader side gets the
-// extra harts. Each writer hart drains 2 NEOs in rotation.
-// The plan is an op attribute (ThreadPlan, see common/thread_plan.hpp); the host entry reads the
+// use all six, and each of the 4 NEOs takes one tile row at a time. Each writer hart drains 2 NEOs in
+// rotation. The plan is an op attribute (ThreadPlan, see common/thread_plan.hpp); the host entry reads the
 // TTNN_QSR_SOFTMAX_THREADS override.
 
 }  // namespace CMAKE_UNIQUE_NAMESPACE
@@ -67,9 +94,7 @@ ttnn::device_operation::ProgramArtifacts SoftmaxProgramFactory::create_program_a
     const Tensor& output = tensor_return_value;
     auto* device = input.device();
     const ThreadPlan& threads = operation_attributes.threads;
-    const uint32_t R = threads.reader;
-    const uint32_t C = threads.compute;
-    const uint32_t Wr = threads.writer;
+    const bool stable = operation_attributes.numeric_stable;
 
     // ---- Geometry ----
     const uint32_t W_padded = input.padded_shape()[-1];
@@ -80,11 +105,14 @@ ttnn::device_operation::ProgramArtifacts SoftmaxProgramFactory::create_program_a
     const uint32_t num_pad_cols = W_padded - input.logical_shape()[-1];
     TT_FATAL(num_pad_cols < TILE_WIDTH, "softmax: {} padded columns, expected fewer than one tile", num_pad_cols);
     const bool mask_padded = num_pad_cols > 0;
-    const bool fp32_dest_acc_en = ttnn::get_fp32_dest_acc_en(operation_attributes.compute_kernel_config);
+    const auto config_args =
+        ttnn::get_compute_kernel_config_args(device->arch(), operation_attributes.compute_kernel_config);
+    const bool math_approx_mode = std::get<1>(config_args);
+    const bool fp32_dest_acc_en = std::get<2>(config_args);
 
-    // Per-NEO window 2 * B with B a divisor of Wt: every ring's per-row stream (in: 2 or 3 x Wt, out: Wt)
-    // is then a whole number of DM0 ISR credit batches, so the ~DataflowBuffer drains (reverse declaration
-    // order, at kernel exit) never wait on a partial batch the ISR will not complete.
+    // Streamed rings have a window of 2 * batch tiles per NEO, with batch a divisor of Wt: every ring's per-row
+    // stream is then a whole number of DM0 ISR credit batches (half a window), so the ~DataflowBuffer drains
+    // (reverse declaration order, at kernel exit) never wait on a partial batch the ISR will not complete.
     auto largest_divisor_up_to = [](uint32_t n, uint32_t cap) {
         for (uint32_t d = cap; d > 1; --d) {
             if (n % d == 0) {
@@ -94,177 +122,309 @@ ttnn::device_operation::ProgramArtifacts SoftmaxProgramFactory::create_program_a
         return 1u;
     };
     const uint32_t batch = largest_divisor_up_to(Wt, 4);
-    const uint32_t cb_length = 2 * batch;
-    // Tiles per DST acquire in the exp / normalise blocks (fp32 dest halves the register file). A divisor
-    // of Wt, so every block is full: a pack batch must never straddle the end of its ring (the packer
-    // writes a batch linearly), and with full blocks the 2 * block_size exps ring and the 2 * batch out
-    // ring are always entered on a block boundary.
-    const uint32_t block_size = largest_divisor_up_to(Wt, fp32_dest_acc_en ? 2u : 4u);
+    const uint32_t stream_window = 2 * batch;
+    // Tiles per DST acquire in the exp / normalise blocks: Quasar's SyncHalf DST holds 4 fp32 tiles (8 in
+    // 16-bit mode), so 4 is the cap in both modes. A divisor of Wt, so every block is full: a pack batch
+    // must never straddle the end of its ring (the packer writes a batch linearly), and with full blocks
+    // every ring is entered on a block boundary.
+    const uint32_t block_size = batch;
 
     // ---- Formats ----
+    // Same split as ttnn.softmax (softmax_program_factory_attention_optimized.cpp): the accumulators (row sum,
+    // its reciprocal) follow fp32_dest_acc_en, because a 16-bit round trip of the running sum undoes what the
+    // fp32 DEST earned. The bulk rings (exps, and the row max that is subtracted from the input) hold one
+    // value per element and stay 16-bit under the defaulted compute config; a caller who passes a config with
+    // fp32_dest_acc_en keeps them in Float32. Intermediates never use an MX format (the unpacker expands MX
+    // to Float16_b, the packer converts back only for the MX output ring).
     const tt::DataFormat in_df = datatype_to_dataformat_converter(input.dtype());
     const tt::DataFormat out_df = datatype_to_dataformat_converter(output.dtype());
-    // Intermediates never use an MX format (the unpacker expands MX to Float16_b, the packer converts back
-    // only for the MX output ring), so non-fp32 statistics rings are Float16_b. UNVERIFIED on device.
-    const tt::DataFormat stats_df = fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+    const tt::DataFormat acc_df = fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+    const tt::DataFormat bulk_df = (fp32_dest_acc_en && operation_attributes.has_explicit_compute_kernel_config)
+                                       ? tt::DataFormat::Float32
+                                       : tt::DataFormat::Float16_b;
     const tt::DataFormat scaler_df = tt::DataFormat::Float16_b;  // the reader fills a bf16 tile
+    const tt::DataFormat mask_df = tt::DataFormat::Float16_b;    // likewise; the masked tile is packed at bf16
     const auto& tile = input.tensor_spec().tile();
     auto tile_bytes = [&](tt::DataFormat df) { return tile.get_tile_size(df); };
 
     // ---- Work split over the compute grid ----
+    // Every NEO takes whole tile rows, and the NEOs of a node work in lock-step: the STRIDED rings hand tiles
+    // to (and take them from) the NEOs of a hart's group in a fixed rotation, so all NEOs of a node must have
+    // the same number of rows. Rows are therefore dealt in groups of C, one row per NEO: a node of the main
+    // work unit gets a whole number of groups. The rows left over (fewer than C) go to extra nodes whose plans
+    // have exactly as many NEOs as rows, each NEO fed by its own reader hart and drained by its own writer
+    // hart. A kernel runs on 1, 2 or 4 threads, so the leftover is dealt in powers of two (3 rows = a 2-NEO
+    // node and a 1-NEO node). No NEO ever recomputes another's row.
     const auto grid = device->compute_with_storage_grid_size();
-    const CoreRangeSet full_grid({CoreRange({0, 0}, {grid.x - 1, grid.y - 1})});
-    const auto [num_cores, all_cores, core_group_1, core_group_2, rows_per_core_1, rows_per_core_2] =
-        split_work_to_cores(full_grid, num_tile_rows, true);
+    const std::vector<CoreCoord> grid_cores =
+        corerange_to_cores(CoreRangeSet(CoreRange({0, 0}, {grid.x - 1, grid.y - 1})), std::nullopt, true);
+    ThreadPlan main_plan = threads;
+    uint32_t num_groups = num_tile_rows / main_plan.compute;
+    uint32_t leftover_rows = num_tile_rows % main_plan.compute;
+    if (grid_cores.size() < static_cast<size_t>(std::popcount(leftover_rows)) + (num_groups > 0 ? 1 : 0)) {
+        // Too few nodes for the leftover work units: one NEO per node takes every row instead.
+        main_plan = ThreadPlan{.reader = 1, .compute = 1, .writer = 1};
+        num_groups = num_tile_rows;
+        leftover_rows = 0;
+    }
+    const uint32_t main_node_limit =
+        static_cast<uint32_t>(grid_cores.size()) - static_cast<uint32_t>(std::popcount(leftover_rows));
+    const uint32_t num_main_nodes = std::min(num_groups, main_node_limit);
+    std::vector<NodeRows> main_nodes;
+    uint32_t next_row = 0;
+    uint32_t next_node = 0;
+    for (uint32_t i = 0; i < num_main_nodes; ++i) {
+        const uint32_t groups = num_groups / num_main_nodes + (i < num_groups % num_main_nodes ? 1 : 0);
+        const uint32_t rows = groups * main_plan.compute;
+        main_nodes.push_back({.core = grid_cores[next_node++], .row_start = next_row, .rows = rows});
+        next_row += rows;
+    }
+    // (rows, node) of each leftover work unit, largest first.
+    std::vector<NodeRows> leftover_nodes;
+    for (uint32_t rows = std::bit_floor(leftover_rows); rows > 0; rows >>= 1) {
+        if (leftover_rows & rows) {
+            leftover_nodes.push_back({.core = grid_cores[next_node++], .row_start = next_row, .rows = rows});
+            next_row += rows;
+        }
+    }
 
-    // ---- ProgramSpec ----
+    // ---- ProgramSpec / ProgramRunArgs ----
     ProgramSpec spec;
     spec.name = "quasar_softmax";
+    ProgramRunArgs run_args;
 
     spec.tensor_parameters.push_back(TensorParameter{.unique_id = INPUT, .spec = input.tensor_spec()});
     spec.tensor_parameters.push_back(TensorParameter{.unique_id = OUTPUT, .spec = output.tensor_spec()});
 
-    // num_entries = per-thread capacity x NEOs: STRIDED rings slice into one sub-ring per consumer NEO;
-    // compute self-loops are per-NEO intra rings.
-    auto dfb = [&](const DFBSpecName& name, tt::DataFormat df, uint32_t capacity_per_thread) {
-        return DataflowBufferSpec{
-            .unique_id = name,
-            .entry_size = tile_bytes(df),
-            .num_entries = capacity_per_thread * C,
-            .data_format_metadata = df,
-            .tile_format_metadata = tile,
+    constexpr uint64_t l1_margin_bytes = 64 * 1024;
+    const uint64_t l1_ceiling = device->lowest_occupied_compute_l1_address().value_or(device->l1_size_per_core());
+    const uint64_t l1_base = device->allocator()->get_base_allocator_addr(HalMemType::L1);
+    const uint64_t l1_budget = l1_ceiling > l1_base + l1_margin_bytes ? l1_ceiling - l1_base - l1_margin_bytes : 0;
+
+    // NEOs at work in the whole program, each reading its own row (see the L1 plan's Auto rule).
+    constexpr uint32_t auto_row_min_neos = 32;
+    const uint32_t active_neos = static_cast<uint32_t>(main_nodes.size()) * main_plan.compute + leftover_rows;
+
+    // One work unit: its kernels, rings and per-node runtime args.
+    auto add_work_unit = [&](const std::string& suffix, const ThreadPlan& plan, const std::vector<NodeRows>& nodes) {
+        const UnitNames names(suffix);
+        const uint32_t R = plan.reader;
+        const uint32_t C = plan.compute;
+        const uint32_t Wr = plan.writer;
+
+        // ---- L1 plan: what stays resident (SoftmaxResident) ----
+        //   None  streamed kernel (softmax.cpp): small rings; the row is read once per pass (3 passes, 2 without
+        //         numeric_stable) and exp() runs in two of them.
+        //   Exps  staged kernel (softmax_staged.cpp): the row's exps stay in dfb::exps (Wt entries per NEO), so
+        //         exp() runs once per tile; the row is read twice (max, exp), once without numeric_stable.
+        //   Row   as Exps, and the input row stays in dfb::in between the max and the exp stage (window 2 * Wt
+        //         per NEO: the row plus one DM0 ISR credit batch of the same size), so it is read once. The ISR
+        //         releases tiles to the compute in batches of half the window, i.e. a whole row at a time.
+        // A mode that does not fit the L1 budget falls back to the next smaller one.
+        auto ring_bytes = [&](tt::DataFormat df, uint32_t capacity_per_thread) {
+            return static_cast<uint64_t>(tile_bytes(df)) * capacity_per_thread * C;
         };
-    };
-    spec.dataflow_buffers.push_back(dfb(IN, in_df, cb_length));
-    spec.dataflow_buffers.push_back(dfb(SCALER, scaler_df, 1));
-    spec.dataflow_buffers.push_back(dfb(ROWMAX, stats_df, 1));
-    spec.dataflow_buffers.push_back(dfb(EXPS, stats_df, 2 * block_size));
-    spec.dataflow_buffers.push_back(dfb(PSUM, stats_df, 2));
-    spec.dataflow_buffers.push_back(dfb(ROWSUM, stats_df, 2));
-    spec.dataflow_buffers.push_back(dfb(RSUM, stats_df, 1));
-    spec.dataflow_buffers.push_back(dfb(OUT, out_df, cb_length));
-    if (mask_padded) {
-        // Both bf16: the reader fills the mask tile, and the masked input tile is packed back at bf16 (the
-        // input is bf16, or MX, which the unpacker expands to bf16), so it unpacks like dfb::in. A FLOAT32
-        // input (rejected by validation today) would need a Float32 inm ring.
-        spec.dataflow_buffers.push_back(dfb(MASK, tt::DataFormat::Float16_b, 1));
-        spec.dataflow_buffers.push_back(dfb(INM, tt::DataFormat::Float16_b, 1));
-    }
-
-    KernelSpec::CompilerOptions::Defines defines;
-    if (operation_attributes.numeric_stable) {
-        defines.emplace("NUMERIC_STABLE", "1");
-    }
-    if (mask_padded) {
-        // The reader streams each row's padded (last) tile first so the compute can mask it before a pass's
-        // reduction starts; the writer stores the first output tile of each row at the last position.
-        defines.emplace("MASK_PADDED_DATA", "1");
-    }
-
-    // Reader: implicit sync on dfb::in; the scaler and pad-mask tiles are RISC-filled and pushed explicitly.
-    auto reader_hw = ttnn::create_reader_datamovement_config();
-    Group<DFBSpecName> explicit_sync_dfbs{SCALER};
-    if (mask_padded) {
-        explicit_sync_dfbs.push_back(MASK);
-    }
-    reader_hw.config_2xx =
-        DataMovementHardwareConfig::DataMovement2XXConfig{.disable_dfb_implicit_sync_for = explicit_sync_dfbs};
-    KernelSpec reader{
-        .unique_id = READER,
-        .source = std::string(KERNEL_DIR) + "dataflow/reader_softmax.cpp",
-        .num_threads = R,
-        .compiler_options = {.defines = defines},
-        .dfb_bindings = {ProducerOf(IN, "in"), ProducerOf(SCALER, "scaler")},
-        .tensor_bindings = {TensorBinding{INPUT, "input"}},
-        .compile_time_args = {{"Wt", Wt}, {"compute_threads", C}, {"num_pad_cols", num_pad_cols}},
-        .runtime_arg_schema = {.runtime_arg_names = {"row_start", "NCHt"}},
-        .hw_config = reader_hw,
-    };
-
-    // Compute: C NEOs.
-    auto compute_hw = ttnn::to_compute_hardware_config(operation_attributes.compute_kernel_config);
-    if (stats_df == tt::DataFormat::Float32) {
-        for (const auto& name : {ROWMAX, EXPS, PSUM, ROWSUM, RSUM}) {
-            compute_hw.unpack_modes.emplace(name, UnpackMode::UnpackToSrc);
+        auto in_window_of = [&](SoftmaxResident mode) { return mode == SoftmaxResident::Row ? 2 * Wt : stream_window; };
+        auto exps_entries_of = [&](SoftmaxResident mode) {
+            return mode == SoftmaxResident::None ? 2 * block_size : Wt;
+        };
+        auto l1_bytes_of = [&](SoftmaxResident mode) {
+            uint64_t bytes = ring_bytes(in_df, in_window_of(mode)) + ring_bytes(scaler_df, 1) + ring_bytes(bulk_df, 1) +
+                             ring_bytes(bulk_df, exps_entries_of(mode)) + ring_bytes(acc_df, 2 + 2 + 1) +
+                             ring_bytes(out_df, stream_window);
+            if (mask_padded) {
+                bytes += 2 * ring_bytes(mask_df, 1);
+            }
+            return bytes;
+        };
+        // Auto: Row pays when DRAM is what binds, which is when many NEOs read at once: a second stream of
+        // every row then costs its bytes at the part's DRAM rate. With few NEOs the reads are not the bound
+        // and the row-sized credit batch only delays the max stage (measured on the timed simulator, 32-tile
+        // rows: Exps ahead by 3% on 8 nodes, Row ahead by 9% on 12, 17% on 16, 25% on 32).
+        SoftmaxResident mode = operation_attributes.resident;
+        if (mode == SoftmaxResident::Auto) {
+            mode = active_neos > auto_row_min_neos ? SoftmaxResident::Row : SoftmaxResident::Exps;
         }
-    }
-    KernelSpec compute{
-        .unique_id = COMPUTE,
-        .source = std::string(KERNEL_DIR) + "compute/softmax.cpp",
-        .num_threads = C,
-        .compiler_options = {.defines = defines},
-        .dfb_bindings =
-            {ConsumerOf(IN, "in"),
-             ConsumerOf(SCALER, "scaler"),
-             ProducerOf(ROWMAX, "rowmax"),
-             ConsumerOf(ROWMAX, "rowmax"),
-             ProducerOf(EXPS, "exps"),
-             ConsumerOf(EXPS, "exps"),
-             ProducerOf(PSUM, "psum"),
-             ConsumerOf(PSUM, "psum"),
-             ProducerOf(ROWSUM, "rowsum"),
-             ConsumerOf(ROWSUM, "rowsum"),
-             ProducerOf(RSUM, "rsum"),
-             ConsumerOf(RSUM, "rsum"),
-             ProducerOf(OUT, "out")},
-        .compile_time_args = {{"Wt", Wt}, {"block_size", block_size}, {"compute_threads", C}},
-        .runtime_arg_schema = {.runtime_arg_names = {"NCHt"}},
-        .hw_config = compute_hw,
-    };
-
-    if (mask_padded) {
-        reader.dfb_bindings.push_back(ProducerOf(MASK, "mask"));
-        compute.dfb_bindings.push_back(ConsumerOf(MASK, "mask"));
-        compute.dfb_bindings.push_back(ProducerOf(INM, "inm"));
-        compute.dfb_bindings.push_back(ConsumerOf(INM, "inm"));
-    }
-
-    KernelSpec::CompilerOptions::Defines writer_defines;  // NUMERIC_STABLE does not change the writer
-    if (mask_padded) {
-        writer_defines.emplace("MASK_PADDED_DATA", "1");
-    }
-    // Writer: hart w drains NEOs w, w+Wr, ... in rotation (STRIDED out ring, C producers / Wr consumers).
-    KernelSpec writer{
-        .unique_id = WRITER,
-        .source = std::string(KERNEL_DIR) + "dataflow/writer_softmax.cpp",
-        .num_threads = Wr,
-        .compiler_options = {.defines = writer_defines},
-        .dfb_bindings = {ConsumerOf(OUT, "out")},
-        .tensor_bindings = {TensorBinding{OUTPUT, "output"}},
-        .compile_time_args = {{"Wt", Wt}, {"compute_threads", C}},
-        .runtime_arg_schema = {.runtime_arg_names = {"row_start", "NCHt"}},
-        .hw_config = ttnn::create_writer_datamovement_config(),
-    };
-
-    spec.kernels = {reader, compute, writer};
-    spec.work_units.push_back(WorkUnitSpec{
-        .name = "wu",
-        .kernels = {READER, COMPUTE, WRITER},
-        .target_nodes = all_cores,
-    });
-
-    // ---- ProgramRunArgs ----
-    ProgramRunArgs run_args;
-    KernelRunArgs reader_run_args{.kernel = READER};
-    KernelRunArgs compute_run_args{.kernel = COMPUTE};
-    KernelRunArgs writer_run_args{.kernel = WRITER};
-
-    uint32_t curr_row = 0;
-    for (const auto& core : corerange_to_cores(all_cores, std::nullopt, true)) {
-        uint32_t rows = 0;
-        if (core_group_1.contains(core)) {
-            rows = rows_per_core_1;
-        } else if (core_group_2.contains(core)) {
-            rows = rows_per_core_2;
-        } else {
-            TT_THROW("softmax: core ({}, {}) is not in either work group", core.x, core.y);
+        if (mode == SoftmaxResident::Row && (!stable || l1_bytes_of(mode) > l1_budget)) {
+            mode = SoftmaxResident::Exps;  // without the max stage nothing needs the row twice
         }
-        AddRuntimeArgsForNode(reader_run_args.runtime_arg_values, core, {{"row_start", curr_row}, {"NCHt", rows}});
-        AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, core, {{"NCHt", rows}});
-        AddRuntimeArgsForNode(writer_run_args.runtime_arg_values, core, {{"row_start", curr_row}, {"NCHt", rows}});
-        curr_row += rows;
+        if (mode == SoftmaxResident::Exps && l1_bytes_of(mode) > l1_budget) {
+            mode = SoftmaxResident::None;
+        }
+        const bool staged = mode != SoftmaxResident::None;
+        const uint32_t in_window = in_window_of(mode);
+        // Times the reader streams a row: one per stage that consumes the input.
+        const uint32_t passes = staged ? ((stable && mode != SoftmaxResident::Row) ? 2u : 1u) : (stable ? 3u : 2u);
+
+        // DFBs. num_entries = per-thread capacity x NEOs: STRIDED rings slice into one sub-ring per consumer
+        // NEO; compute self-loops are per-NEO intra rings.
+        auto dfb = [&](const DFBSpecName& name, tt::DataFormat df, uint32_t capacity_per_thread) {
+            return DataflowBufferSpec{
+                .unique_id = name,
+                .entry_size = tile_bytes(df),
+                .num_entries = capacity_per_thread * C,
+                .data_format_metadata = df,
+                .tile_format_metadata = tile,
+            };
+        };
+        // The streamed kernel binds dfb::rowmax whether or not it is used; the staged one only with the max.
+        const bool has_rowmax = stable || !staged;
+        spec.dataflow_buffers.push_back(dfb(names.in, in_df, in_window));
+        spec.dataflow_buffers.push_back(dfb(names.scaler, scaler_df, 1));
+        if (has_rowmax) {
+            spec.dataflow_buffers.push_back(dfb(names.rowmax, bulk_df, 1));
+        }
+        spec.dataflow_buffers.push_back(dfb(names.exps, bulk_df, exps_entries_of(mode)));
+        if (!staged) {
+            spec.dataflow_buffers.push_back(dfb(names.psum, acc_df, 2));
+            spec.dataflow_buffers.push_back(dfb(names.rowsum, acc_df, 2));
+        }
+        spec.dataflow_buffers.push_back(dfb(names.rsum, acc_df, 1));
+        spec.dataflow_buffers.push_back(dfb(names.out, out_df, stream_window));
+        if (mask_padded) {
+            // Both bf16: the reader fills the mask tile, and the masked input tile is packed back at bf16 (the
+            // input is bf16, or MX, which the unpacker expands to bf16), so it unpacks like dfb::in. A FLOAT32
+            // input (rejected by validation today) would need a Float32 inm ring.
+            spec.dataflow_buffers.push_back(dfb(names.mask, mask_df, 1));
+            spec.dataflow_buffers.push_back(dfb(names.inm, mask_df, 1));
+        }
+
+        KernelSpec::CompilerOptions::Defines defines;
+        if (mask_padded) {
+            // The reader streams each row's padded (last) tile first so the compute can mask it before a
+            // pass's reduction starts; the writer stores the first output tile of each row at the last position.
+            defines.emplace("MASK_PADDED_DATA", "1");
+        }
+
+        // Reader: implicit sync on dfb::in; the scaler and pad-mask tiles are RISC-filled and pushed explicitly.
+        auto reader_hw = ttnn::create_reader_datamovement_config();
+        Group<DFBSpecName> explicit_sync_dfbs{names.scaler};
+        Group<DFBBinding> reader_dfbs{ProducerOf(names.in, "in"), ProducerOf(names.scaler, "scaler")};
+        if (mask_padded) {
+            explicit_sync_dfbs.push_back(names.mask);
+            reader_dfbs.push_back(ProducerOf(names.mask, "mask"));
+        }
+        reader_hw.config_2xx =
+            DataMovementHardwareConfig::DataMovement2XXConfig{.disable_dfb_implicit_sync_for = explicit_sync_dfbs};
+        KernelSpec reader{
+            .unique_id = names.reader,
+            .source = std::string(KERNEL_DIR) + "dataflow/reader_softmax.cpp",
+            .num_threads = R,
+            .compiler_options = {.defines = defines},
+            .dfb_bindings = reader_dfbs,
+            .tensor_bindings = {TensorBinding{INPUT, "input"}},
+            .compile_time_args =
+                {{"Wt", Wt}, {"compute_threads", C}, {"num_pad_cols", num_pad_cols}, {"passes", passes}},
+            .runtime_arg_schema = {.runtime_arg_names = {"row_start", "NCHt"}},
+            .hw_config = reader_hw,
+        };
+
+        // Compute: C NEOs. math_approx_mode selects the hardware exp table (always used with a 16-bit DEST).
+        KernelSpec::CompilerOptions::Defines compute_defines = defines;
+        compute_defines.emplace("EXP_APPROX", math_approx_mode ? "1" : "0");
+        if (stable) {
+            compute_defines.emplace("NUMERIC_STABLE", "1");
+        }
+        if (mode == SoftmaxResident::Row) {
+            compute_defines.emplace("IN_RESIDENT", "1");
+        }
+        Group<DFBBinding> compute_dfbs{
+            ConsumerOf(names.in, "in"),
+            ConsumerOf(names.scaler, "scaler"),
+            ProducerOf(names.exps, "exps"),
+            ConsumerOf(names.exps, "exps"),
+            ProducerOf(names.rsum, "rsum"),
+            ConsumerOf(names.rsum, "rsum"),
+            ProducerOf(names.out, "out"),
+        };
+        std::vector<std::pair<DFBSpecName, tt::DataFormat>> self_loops{{names.exps, bulk_df}, {names.rsum, acc_df}};
+        if (has_rowmax) {
+            compute_dfbs.push_back(ProducerOf(names.rowmax, "rowmax"));
+            compute_dfbs.push_back(ConsumerOf(names.rowmax, "rowmax"));
+            self_loops.emplace_back(names.rowmax, bulk_df);
+        }
+        if (!staged) {
+            compute_dfbs.push_back(ProducerOf(names.psum, "psum"));
+            compute_dfbs.push_back(ConsumerOf(names.psum, "psum"));
+            self_loops.emplace_back(names.psum, acc_df);
+            compute_dfbs.push_back(ProducerOf(names.rowsum, "rowsum"));
+            compute_dfbs.push_back(ConsumerOf(names.rowsum, "rowsum"));
+            self_loops.emplace_back(names.rowsum, acc_df);
+        }
+        if (mask_padded) {
+            compute_dfbs.push_back(ConsumerOf(names.mask, "mask"));
+            compute_dfbs.push_back(ProducerOf(names.inm, "inm"));
+            compute_dfbs.push_back(ConsumerOf(names.inm, "inm"));
+        }
+        // to_compute_hardware_config carries math_fidelity, math_approx_mode, fp32_dest_acc_en and
+        // dst_full_sync_en to the kernel build. Float32 self-loop rings need an explicit unpack mode, and the
+        // FPU ops unpack to SRC.
+        auto compute_hw = ttnn::to_compute_hardware_config(operation_attributes.compute_kernel_config);
+        for (const auto& [name, df] : self_loops) {
+            if (df == tt::DataFormat::Float32) {
+                compute_hw.unpack_modes.emplace(name, UnpackMode::UnpackToSrc);
+            }
+        }
+        KernelSpec compute{
+            .unique_id = names.compute,
+            .source = std::string(KERNEL_DIR) + (staged ? "compute/softmax_staged.cpp" : "compute/softmax.cpp"),
+            .num_threads = C,
+            .compiler_options = {.defines = compute_defines},
+            .dfb_bindings = compute_dfbs,
+            .compile_time_args = {{"Wt", Wt}, {"block_size", block_size}, {"compute_threads", C}},
+            .runtime_arg_schema = {.runtime_arg_names = {"NCHt"}},
+            .hw_config = compute_hw,
+        };
+
+        // Writer: hart w drains NEOs w, w+Wr, ... in rotation (STRIDED out ring, C producers / Wr consumers).
+        KernelSpec writer{
+            .unique_id = names.writer,
+            .source = std::string(KERNEL_DIR) + "dataflow/writer_softmax.cpp",
+            .num_threads = Wr,
+            .compiler_options = {.defines = defines},
+            .dfb_bindings = {ConsumerOf(names.out, "out")},
+            .tensor_bindings = {TensorBinding{OUTPUT, "output"}},
+            .compile_time_args = {{"Wt", Wt}, {"compute_threads", C}},
+            .runtime_arg_schema = {.runtime_arg_names = {"row_start", "NCHt"}},
+            .hw_config = ttnn::create_writer_datamovement_config(),
+        };
+
+        std::vector<CoreCoord> cores;
+        KernelRunArgs reader_run_args{.kernel = names.reader};
+        KernelRunArgs compute_run_args{.kernel = names.compute};
+        KernelRunArgs writer_run_args{.kernel = names.writer};
+        for (const auto& node : nodes) {
+            cores.push_back(node.core);
+            AddRuntimeArgsForNode(
+                reader_run_args.runtime_arg_values, node.core, {{"row_start", node.row_start}, {"NCHt", node.rows}});
+            AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, node.core, {{"NCHt", node.rows}});
+            AddRuntimeArgsForNode(
+                writer_run_args.runtime_arg_values, node.core, {{"row_start", node.row_start}, {"NCHt", node.rows}});
+        }
+
+        spec.kernels.push_back(std::move(reader));
+        spec.kernels.push_back(std::move(compute));
+        spec.kernels.push_back(std::move(writer));
+        spec.work_units.push_back(WorkUnitSpec{
+            .name = "wu" + suffix,
+            .kernels = {names.reader, names.compute, names.writer},
+            .target_nodes = CoreRangeSet(ttsl::Span<const CoreCoord>(cores)),
+        });
+        run_args.kernel_run_args.push_back(std::move(reader_run_args));
+        run_args.kernel_run_args.push_back(std::move(compute_run_args));
+        run_args.kernel_run_args.push_back(std::move(writer_run_args));
+    };
+
+    if (!main_nodes.empty()) {
+        add_work_unit("", main_plan, main_nodes);
     }
-    run_args.kernel_run_args = {std::move(reader_run_args), std::move(compute_run_args), std::move(writer_run_args)};
+    for (const auto& node : leftover_nodes) {
+        add_work_unit(
+            "_leftover" + std::to_string(node.rows),
+            ThreadPlan{.reader = node.rows, .compute = node.rows, .writer = node.rows},
+            {node});
+    }
+
     run_args.tensor_args.emplace(INPUT, input.mesh_tensor());
     run_args.tensor_args.emplace(OUTPUT, output.mesh_tensor());
 

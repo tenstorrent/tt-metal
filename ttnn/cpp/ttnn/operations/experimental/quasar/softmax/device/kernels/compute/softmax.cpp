@@ -2,12 +2,12 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Quasar softmax over the last dimension, streamed three-pass compute.
+// Quasar softmax over the last dimension, streamed three-pass compute: the fallback for rows whose exps do not
+// fit L1 (softmax_staged.cpp keeps them resident and computes exp() once per tile).
 //
-// Threading: the kernel runs on C NEOs (num_threads = C). NEO t owns tile-rows t, t+C, ... of the core's
-// NCHt rows. Every NEO runs rounds = ceil(NCHt / C) rounds; a NEO that runs out of rows recomputes NEO 0's
-// row for that round (the reader feeds it the same tiles and the writer stores the identical result to the
-// same pages), so all NEOs, reader harts and writer harts stay in lock-step on the STRIDED rings.
+// Threading: the kernel runs on C NEOs (num_threads = C). NEO t owns tile-rows t, t+C, ... of the node's NCHt
+// rows. The host deals rows in groups of C, so NCHt is a multiple of C and every NEO runs rounds = NCHt / C
+// rows of its own: all NEOs, reader harts and writer harts stay in lock-step on the STRIDED rings.
 //
 // Per tile-row (the reader streams the row once per pass through dfb::in):
 //
@@ -32,7 +32,7 @@
 // Writer contract (dfb::out):    per row, tiles in the reader's order.
 //
 // Compile-time args: Wt, block_size, compute_threads   Runtime args: NCHt
-// Defines: NUMERIC_STABLE, MASK_PADDED_DATA
+// Defines: NUMERIC_STABLE, MASK_PADDED_DATA, EXP_APPROX (0 / 1)
 //
 // The pack destination is baked at pack_init; every pack-target switch re-inits.
 
@@ -67,9 +67,12 @@ void kernel_main() {
 #else
     constexpr bool masked = false;
 #endif
+    // math_approx_mode of the compute config: the hardware exp table instead of the accurate fp32 series (a
+    // 16-bit DEST always takes the table).
+    constexpr bool exp_approx = EXP_APPROX;
 
     static_assert(Wt > 0 && blk > 0 && C > 0, "bad geometry");
-    static_assert(blk <= 4, "block is limited by DST capacity (fp32 acc)");
+    static_assert(blk <= 4, "block is limited by DST capacity (4 fp32 tiles in SyncHalf)");
 
     constexpr auto dfb_in = dfb::in;
     constexpr auto dfb_scaler = dfb::scaler;
@@ -99,7 +102,8 @@ void kernel_main() {
 #endif
 
     constexpr uint32_t dst0 = 0;
-    const uint32_t rounds = (NCHt + C - 1) / C;
+    // Every NEO has a row of its own in every round (NCHt is a multiple of C).
+    const uint32_t rounds = NCHt / C;
 
     compute_kernel_hw_startup(dfb_in, dfb_scaler, dfb_out);
     scaler.wait_front(1);  // pushed once by the reader, popped after its last use
@@ -176,9 +180,9 @@ void kernel_main() {
                 in.pop_front(1);
             }
         }
-        exp_tile_init();
+        exp_tile_init<exp_approx>();
         for (uint32_t i = 0; i < nb; ++i) {
-            exp_tile(i);
+            exp_tile<exp_approx>(i);
         }
         tile_regs_commit();
         pack_batch(dfb_exps, exps, nb);
@@ -282,8 +286,15 @@ void kernel_main() {
         rowsum.wait_front(1);
         copy_tile(dfb_rowsum, 0, dst0);
         rowsum.pop_front(1);
-        recip_tile_init();
-        recip_tile(dst0);
+        // An fp32 row sum keeps its precision in the reciprocal whatever math_approx_mode says about exp (as in
+        // ttnn.softmax).
+        if constexpr (DST_ACCUM_MODE) {
+            recip_tile_init<ReciprocalDestAcc::FP32, ReciprocalApproxMode::Precise>();
+            recip_tile<ReciprocalDestAcc::FP32, ReciprocalApproxMode::Precise>(dst0);
+        } else {
+            recip_tile_init();
+            recip_tile(dst0);
+        }
         tile_regs_commit();
         pack_batch(dfb_rsum, rsum, 1);
         rsum.wait_front(1);
