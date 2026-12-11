@@ -159,10 +159,15 @@ class TtM4PrefillRuntime:
         actual_start: int = 0,
         actual_end: int = 0,
         request_id: int = 0,
+        d2h_service=None,
+        metadata_msg=None,
         **_,
     ):
         """Prefill one chunk [actual_start, actual_end) of user slot_id into kv_cache. Returns this rank's D2D payload
-        [1,out_planes,cl,H] per chip on a non-last rank, None on the last."""
+        [1,out_planes,cl,H] per chip on a non-last rank, None on the last. With d2h_service (PREFILL_LAYER_ACK_D2H=1)
+        each layer's completion is a device-side D2H record (metadata_msg, enqueued after the layer's cache writes on
+        the same queue); otherwise the host sink, if set, gets layers_completed after a device sync."""
+        assert d2h_service is None or metadata_msg is not None, "the D2H ack record needs metadata_msg"
         cfg = self.config
         with zone("embed" if cfg.is_first_rank else "unpack", COARSE):
             if cfg.is_first_rank:
@@ -183,8 +188,11 @@ class TtM4PrefillRuntime:
             pre.pop(l - self.cfg.lookahead, None)  # layer l + 1 reads at most l + 1 - lookahead
             if self.taps is not None:
                 self.taps[l] = (o["pre_ffn"], o["out"])
-            if self._sink is not None:
-                with zone("ack_sync", COARSE):  # P7: a full device drain per layer for the completion ack
+            if d2h_service is not None:  # P7: the layer's 12 B {slot,start,end} record goes out over D2H, no host sync
+                with zone("ack_d2h", COARSE):
+                    ttnn.experimental.deepseek_prefill.outbound_socket_service_sync(d2h_service, metadata=metadata_msg)
+            elif self._sink is not None:
+                with zone("ack_sync", COARSE):  # host fallback: a full device drain per layer for the completion ack
                     ttnn.synchronize_device(self.mesh_device)
                     self._sink.layers_completed(l, l + 1, slot_id, actual_start, actual_end)
         if cfg.is_last_rank:
@@ -211,6 +219,12 @@ class TtM4PrefillRuntime:
             f"{time.perf_counter() - t0:.1f}s"
         )
         self.compiled = True
+
+    def set_d2h_ack_service(self, service) -> None:
+        """Traced runtimes take the D2H ack service once here; the eager path gets it per chunk in prefill_chunk."""
+        if not self.config.use_trace:
+            raise NotImplementedError("M4 prefill is eager: the runner passes d2h_service to prefill_chunk")
+        self._d2h_service = service
 
     def set_layer_completion_sink(self, sink) -> None:
         self._sink = sink
