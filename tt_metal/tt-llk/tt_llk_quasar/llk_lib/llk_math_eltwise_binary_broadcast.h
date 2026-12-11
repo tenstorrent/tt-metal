@@ -65,11 +65,14 @@ inline void _llk_math_eltwise_binary_broadcast_mop_config_(const MathFidelitySch
         eltwise_binary_func<ELTWISE_BINARY_TYPE, p_elwise::CLR_SRCAB_VLD, SRCB_BROADCAST_TYPE, ADDR_MOD_1>(advancing_acc);
 
     const std::uint32_t replay_buf_len = fidelity.phase_count - 1;
+    LLK_ASSERT(replay_buf_len <= FALLBACK_BROADCAST_REPLAY_LEN_MAX, "The high-fidelity broadcast replay is at most three slots");
+    // At the top of replay bank 0, out of the way of the SFPU bodies recorded from slot 0 upwards, like the phase-major schedules.
+    constexpr std::uint32_t replay_buf_base = broadcast_replay_base<FALLBACK_BROADCAST_REPLAY_LEN_MAX>();
 
     if (high_fidelity)
     {
         load_replay_buf(
-            0 /*start*/,
+            replay_buf_base /*start*/,
             replay_buf_len,
             false /*exec_while_loading*/,
             0 /*set_mutex*/,
@@ -98,7 +101,7 @@ inline void _llk_math_eltwise_binary_broadcast_mop_config_(const MathFidelitySch
     ROW -> Unpacker unpacks 4 (default in 32x32 tile) faces: F0, F1, F0, F1, SrcB Inc = 0
     COL -> Unpacker unpacks 4 (default in 32x32 tile) faces: F0, F0, F2, F2, SrcB Inc += ELTWISE_MATH_ROWS
     */
-    ckernel_template temp = high_fidelity ? ckernel_template(MOP_OUTER_LOOP, MOP_INNER_LOOP, TT_OP_REPLAY(0, replay_buf_len, 0, 0, 0, 0), eltwise_binary_op)
+    ckernel_template temp = high_fidelity ? ckernel_template(MOP_OUTER_LOOP, MOP_INNER_LOOP, TT_OP_REPLAY(replay_buf_base, replay_buf_len, 0, 0, 0, 0), eltwise_binary_op)
                                           : ckernel_template(MOP_OUTER_LOOP, MOP_INNER_LOOP, eltwise_binary_op);
 
     // Only need to clear per face for ROW/COL, since SCALAR only has 1 face from the unpacker.

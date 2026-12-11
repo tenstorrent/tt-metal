@@ -128,6 +128,32 @@ constexpr PhaseMajorPath phase_major_path()
 /// Row groups one ELWMUL pass issues over a full four-face tile.
 constexpr std::uint32_t ELTWISE_BINARY_MUL_GROUPS = NUM_FACES * (MAX_FACE_R_DIM / ELTWISE_MATH_ROWS);
 
+/// Replay bank 0 holds 32 slots and its last one flips the bank, so recorded bodies stay below it (the Quasar SFPU quant family keeps to the same bound).
+constexpr std::uint32_t REPLAY_BANK_SWITCH_SLOT = 31;
+
+/**
+ * @brief First replay slot of a broadcast HiFi schedule that records @p LEN slots.
+ *
+ * SFPU code on the math thread records its bodies into the same bank-0 replay buffer, from slot 0 upwards: tanh 0 to 2, approximate gelu 0 to 3, mac 0 and the
+ * quant family 0 to 18 (requant 6 to 14, dequant 15 to 18). A schedule that replays from the low slots loses them to the init of such an SFPU op that follows
+ * its own init, and the op it follows loses its body to the init of the schedule. The broadcast schedules sit at the top of the bank instead, ending below the
+ * bank switch slot, so a flow with one init per op and a tile loop of multiply then SFPU op keeps both. The longest one is the scalar schedule of a full tile
+ * (15 slots, 16 to 30), which still overlaps dequant (15 to 18) and the long bodies of lcm and the other integer ops; those need the schedule's init after theirs.
+ *
+ * @tparam LEN: Slots the schedule records, at most the slots below the bank switch slot
+ */
+template <std::uint32_t LEN>
+constexpr std::uint32_t broadcast_replay_base()
+{
+    static_assert(LEN > 0 && LEN <= REPLAY_BANK_SWITCH_SLOT, "the broadcast replay schedule must fit in the slots below the bank switch slot");
+    return REPLAY_BANK_SWITCH_SLOT - LEN;
+}
+
+/// Replay slots of the row and column broadcast schedule: phase 0 of both row groups.
+constexpr std::uint32_t FACE_BROADCAST_REPLAY_LEN = 2;
+/// Most replay slots the high-fidelity broadcast fallback (a tile the phase-major schedule does not take) records: phase_count - 1, at most 3.
+constexpr std::uint32_t FALLBACK_BROADCAST_REPLAY_LEN_MAX = 3;
+
 /**
  * @brief The one gate for the phase-major schedule. Init (addrmod and MOP config) and the broadcast init ask it; the plain and dest-reuse execute does not
  * ask again but reads the decision init stored in @ref eltwise_binary_issue_phase0, so they cannot disagree.
@@ -294,9 +320,10 @@ inline void _llk_math_eltwise_binary_phase_major_issue_phase0_()
  *
  * - PLAIN: phase_count - 1 passes of one instruction per row group, or phase_count with acc_to_dest; phase 0 is issued by execute.
  * - REUSE: one face, phase_count - 1 phases of two row groups; phase 0 is issued by execute.
- * - SCALAR: like PLAIN over 2, 4 or 8 row groups, but a non-accumulating phase 0 is replayed from replay slots [0, GROUPS), and with three or more phases
- *   slots [GROUPS, 2 * GROUPS - 1) hold the step ops of a later phase.
- * - ROW/COL: per face phase_count phases of two row groups; a non-accumulating phase 0 is replayed from replay slots 0 and 1.
+ * - SCALAR: like PLAIN over 2, 4 or 8 row groups, but a non-accumulating phase 0 is replayed from GROUPS replay slots, and with three or more phases
+ *   GROUPS - 1 more slots hold the step ops of a later phase. The slots sit at the top of replay bank 0 (@ref broadcast_replay_base) so SFPU bodies recorded
+ *   from slot 0 upwards do not overlap them: 2 * GROUPS - 1 slots at most, from 32 - 2 * GROUPS (GROUPS 8: 16 to 30).
+ * - ROW/COL: per face phase_count phases of two row groups; a non-accumulating phase 0 is replayed from two replay slots, 29 and 30.
  * The broadcast paths keep the replay buffer as main's HiFi broadcast already does: a row or column pass is a face, so issuing its phase 0 from the math thread
  * would need a MOP run per face with its own end ops, and the scalar schedule would give up the single MOP run per tile.
  *
@@ -334,13 +361,14 @@ inline void _llk_math_eltwise_binary_phase_major_mop_(
             }
             if constexpr (PATH == PhaseMajorPath::SCALAR)
             {
-                // Replay [0, GROUPS) holds phase 0 without accumulate; with three or more phases, [GROUPS, 2 * GROUPS - 1) holds a later phase's step ops.
+                // GROUPS slots from REPLAY_BASE hold phase 0 without accumulate; with three or more phases, GROUPS - 1 more hold a later phase's step ops.
                 // Two phases need only the phase 0 replay, which skips loading the GROUPS - 1 later-phase slots of the general path.
+                constexpr std::uint32_t REPLAY_BASE = broadcast_replay_base<2 * GROUPS - 1>();
                 constexpr std::uint32_t replay_phase0 =
-                    TT_OP_REPLAY(0 /*start_idx*/, GROUPS, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
+                    TT_OP_REPLAY(REPLAY_BASE /*start_idx*/, GROUPS, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
                 if (fidelity.phase_count == 2)
                 {
-                    load_replay_buf<0, GROUPS>(
+                    load_replay_buf<REPLAY_BASE, GROUPS>(
                         []
                         {
 #pragma GCC unroll 8
@@ -356,7 +384,7 @@ inline void _llk_math_eltwise_binary_phase_major_mop_(
                     temp.program_bank0_sw_cntl(instrn_buffer);
                     return;
                 }
-                load_replay_buf<0, 2 * GROUPS - 1>(
+                load_replay_buf<REPLAY_BASE, 2 * GROUPS - 1>(
                     []
                     {
 #pragma GCC unroll 8
@@ -374,7 +402,7 @@ inline void _llk_math_eltwise_binary_phase_major_mop_(
                 ckernel_template temp(
                     1,
                     fidelity.phase_count - 1,
-                    TT_OP_REPLAY(GROUPS /*start_idx*/, GROUPS - 1, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/),
+                    TT_OP_REPLAY(REPLAY_BASE + GROUPS /*start_idx*/, GROUPS - 1, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/),
                     phase_acc);
                 temp.set_start_op(replay_phase0);
                 temp.set_last_outer_loop_instr(last);
@@ -423,14 +451,16 @@ inline void _llk_math_eltwise_binary_phase_major_mop_(
         ckernel_template temp(tensor_shape.total_num_faces() /*outer loop: faces*/, fidelity.phase_count /*inner loop: phases*/, step, turn);
         if (!acc_to_dest)
         {
-            load_replay_buf<0, 2>(
+            constexpr std::uint32_t REPLAY_BASE = broadcast_replay_base<FACE_BROADCAST_REPLAY_LEN>();
+            load_replay_buf<REPLAY_BASE, FACE_BROADCAST_REPLAY_LEN>(
                 []
                 {
                     TTI_ELWMUL(p_elwise::CLR_NONE, 0 /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
                     TTI_ELWMUL(p_elwise::CLR_NONE, 0 /*en_dst_acc*/, BCAST, ADDR_MOD_3, 0 /*dst*/);
                 });
             temp.set_inner_loop_len(fidelity.phase_count - 1);
-            temp.set_start_op(TT_OP_REPLAY(0 /*start_idx*/, 2 /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
+            temp.set_start_op(
+                TT_OP_REPLAY(REPLAY_BASE /*start_idx*/, FACE_BROADCAST_REPLAY_LEN, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
         }
         temp.set_last_inner_loop_instr(face_end);
         temp.set_last_outer_loop_instr(tile_end);
