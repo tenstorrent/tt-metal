@@ -898,6 +898,7 @@ class CCLManager:
     def _usable(self, topology):
         # Per mesh axis, `topology` (None: the fabric's own) if it can run there, else its fallback
         # (Ring -> Linear, Torus -> Mesh): what the ops pick.
+        # TODO: drop the probe once ttnn.get_usable_topology takes a mesh device (follow-up).
         probe = ttnn.allocate_tensor_on_device(ttnn.Shape((32, 32)), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh_device)
         usable = [ttnn.get_usable_topology(probe, topology, axis) for axis in range(self.mesh_device.shape.dims())]
         ttnn.deallocate(probe)
