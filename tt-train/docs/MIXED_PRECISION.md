@@ -56,14 +56,12 @@ These optimizers write in place, and all of them take views:
 | `AdamW` (fused) | the parameter and its moments |
 | `SGD` (fused) | the parameter and its momentum buffer |
 | `MorehAdamW` | the parameter and its moments, as `ttnn::moreh_adamw` output tensors |
-| `RemoteOptimizer` | the parameter, received from the aggregator |
 
 `AdamWComposite`, `SGDComposite` and `MuonComposite` compute new tensors and install them with `set_value()`.
 
 Taking the view is checked at run time, not by the compiler, so every in-place write path has a test that reads the
 other view after a step (`AutogradTensorTest.*Tracks*` in `tests/autograd/autograd_tensor.cpp`). A new optimizer, or
 a new path in an existing one (for example a config option that changes which tensors the step writes), needs one too.
-`RemoteOptimizer` is the exception: its step needs a second host, so its write is covered by review only.
 
 ## Parameter dtypes the optimizers accept
 
@@ -101,8 +99,6 @@ optimizer state follows. It is applied once per run, where the optimizer is buil
 The load order is: build the model, convert, load weights, create the optimizer, then load a training checkpoint,
 which restores the optimizer state too. Every loader writes the dtype a tensor is stored in, so values loaded after
 the conversion keep their fp32 bits; loaded before it, they are rounded to bf16 first. `train.py` keeps this order.
-In the Python hierarchical example the workers keep bf16 parameters for `RemoteOptimizer`; the rank that runs the
-optimizer holds the fp32 master weights.
 The fp32 parameter is the master weight: fused `AdamW` updates it in place with fp32 moments, and forward and backward
 read its bf16 view, which is refreshed into its existing buffer the first time it is read after the step. Parameters
 managed by `ttml.fsdp.fully_shard` are the exception: FSDP swaps the gathered weight and the cached fp32 shard in with
@@ -176,9 +172,6 @@ gradient.
   the `[2, 2]` test about 98.5% of its elements, rounded to bf16, land on the exact mean, where an exact sum would give
   100% and rounding the shard to bf16 before the `dp` sum 76%. No shipped config enables HSDP, and none of the
   measurements above is an HSDP run.
-- **Not covered yet.** The aggregators of 2- and 3-tier training, `aggregator()` and `aggregator_optimizer()` in the
-  Python hierarchical example (`sources/examples/python/multihost/hierarchical_parallel/trainer.py`), add the
-  workers' gradients and all-reduce them in bf16.
 
 In the DDP sync, a bf16 gradient's mean is written in bf16 rather than kept in fp32: it is used once per step, so this
 costs one rounding, while the optimizer state and the master weights, which accumulate, stay in fp32 with
@@ -221,11 +214,11 @@ a tied embedding and LM head.
   left to the FSDP gradient accumulation work in #56901.
 - **One rounding before the step.** Fused `AdamW` reads an fp32 gradient as it is. The other consumers that take bf16
   gradients install a bf16 copy first with `core::cast_fp32_gradients_to_bf16()`, which frees the fp32 gradient:
-  `SGD`, `SGDComposite`, `MorehAdamW`, `AdamWComposite` and `MuonComposite` at the start of their step,
-  `clip_grad_norm()`, and `RemoteOptimizer` before it sends. With clipping on, fused `AdamW` therefore gets the clipped
-  bf16 gradient; a clip op that reads and scales fp32 gradients in place (#64517) would keep them in fp32 at about the
-  same bytes. A Python optimizer registered with `ttml.optimizers.register_optimizer()` gets the gradients as stored;
-  one whose math takes bf16 calls `ttml.core.cast_fp32_gradients_to_bf16(parameters)` first.
+  `SGD`, `SGDComposite`, `MorehAdamW`, `AdamWComposite` and `MuonComposite` at the start of their step, and
+  `clip_grad_norm()`. With clipping on, fused `AdamW` therefore gets the clipped bf16 gradient; a clip op that reads and
+  scales fp32 gradients in place (#64517) would keep them in fp32 at about the same bytes. A Python optimizer registered
+  with `ttml.optimizers.register_optimizer()` gets the gradients as stored; one whose math takes bf16 calls
+  `ttml.core.cast_fp32_gradients_to_bf16(parameters)` first.
 - **Memory.** An fp32 gradient takes 2 bytes per parameter more than a bf16 one while gradients are held. With fp32
   master weights and fused `AdamW` that is 18 instead of 16 bytes per parameter (4 for the master, 2 for its bf16
   view, 8 for the moments, 4 for the gradient); with bf16 parameters, 10 instead of 8.
@@ -250,17 +243,13 @@ file.
   fp32 tensor gets the exact values, a bf16 tensor the values rounded with `ml_dtypes`. `ttml.checkpointing` (which
   loads parameters and optimizer state into the live tensors), the safetensors loaders, the SFT trainer's default
   checkpoint loader and `LinearLayer.__setstate__` use it.
-- The C++ GPT-2 and Llama safetensors loaders read the file's values as floats and install each one with
-  `serialization::assign_from_floats()`, which builds the host tensor in the parameter's stored dtype: an fp32
-  parameter gets the file's values exactly, a bf16 one the values rounded on the host.
 - C++ checkpoints are written as stored (`get_value(NATIVE)`), and `read_autograd_tensor` loads parameters and
   optimizer state through `assign()`. A checkpoint from an fp32 run resumes into a bf16 model as bf16, and the other
   way round, and the AdamW moments follow the parameters, as the fused kernel requires.
 - Transfers through `SocketManager` carry the bf16 view, from C++ and from Python. `SocketManager::recv_value()`
   receives a tensor's value: a bf16 tensor in place through `get_value_for_update()`, any other tensor into a bf16
-  buffer that `assign()` installs, so it keeps the dtype it is stored in. `RemoteOptimizer` and the Python
-  `SocketManager.recv()` receive values this way. `RemoteOptimizer` rounds an fp32 gradient to bf16 before it sends
-  it.
+  buffer that `assign()` installs, so it keeps the dtype it is stored in. The Python `SocketManager.recv()` receives
+  values this way.
 
 ## Reading values from Python
 
