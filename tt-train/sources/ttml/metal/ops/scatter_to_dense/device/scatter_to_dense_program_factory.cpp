@@ -75,7 +75,7 @@ CreatedProgram create_program_for_device(
         tt::tt_metal::TensorAccessorArgs(tensor_args.values->buffer()).append_to(ct_args);
         defines["HAS_VALUES"] = "1";
     }
-    auto writer = ttml::metal::create_kernel(
+    auto writer = tt::tt_metal::CreateKernel(
         program, kWriterKernelPath, all_cores, tt::tt_metal::WriterDataMovementConfig(ct_args, defines));
 
     const uint32_t values_addr = tensor_args.values.has_value() ? tensor_args.values->buffer()->address() : 0U;
