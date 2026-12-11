@@ -7,6 +7,7 @@
 
 #include "bands_geometry.hpp"
 
+#include <unordered_map>
 #include <algorithm>
 #include <cmath>
 #include <tuple>
@@ -71,7 +72,49 @@ std::pair<uint32_t, std::pair<int, int>> rd_cost(const WeightLayout& w, uint32_t
     return {static_cast<uint32_t>(d), {ex, ey}};
 }
 
+namespace {
+std::optional<Layout> layout_calc(const WeightLayout& w, uint32_t P, uint32_t cs, bool compact);
+struct KeyHash {
+    size_t operator()(const std::vector<int64_t>& v) const noexcept {
+        uint64_t h = 0xCBF29CE484222325ull;
+        for (int64_t x : v) {
+            h = (h ^ uint64_t(x)) * 0x100000001B3ull;
+            h ^= h >> 29;
+        }
+        return size_t(h);
+    }
+};
+}  // namespace
+
+// PSF (DESIGN.md 2.36): memoised per thread on everything it reads of the weight (grid, tile bytes, pairs, the
+// strips, the cores' NoC coordinates, the readers) and its arguments: the same layout
 std::optional<Layout> layout(const WeightLayout& w, uint32_t P, uint32_t cs, bool compact) {
+    std::vector<int64_t> key{P, cs, int64_t(compact), w.gx, w.gy, w.tb, int64_t(w.pairs)};
+    key.reserve(16 + 6 * w.strips.size() + 6 * w.co.size() + 4 * w.readers.size());
+    key.push_back(int64_t(w.strips.size()));
+    for (const auto& st : w.strips) {
+        key.insert(key.end(), {st.bank, st.j, st.w, st.c0, st.off_tiles, st.row_stride});
+    }
+    key.push_back(int64_t(w.co.size()));
+    for (const auto& [c, v] : w.co) {
+        key.insert(key.end(), {c.first, c.second, v[0], v[1], v[2], v[3]});
+    }
+    key.push_back(int64_t(w.readers.size()));
+    for (const auto& r : w.readers) {
+        key.insert(key.end(), {r[0], r[1], r[2], r[3]});
+    }
+    thread_local std::unordered_map<std::vector<int64_t>, std::optional<Layout>, KeyHash> memo;
+    if (auto it = memo.find(key); it != memo.end()) {
+        return it->second;
+    }
+    if (memo.size() >= 1024) {
+        memo.clear();
+    }
+    return memo.emplace(std::move(key), layout_calc(w, P, cs, compact)).first->second;
+}
+
+namespace {
+std::optional<Layout> layout_calc(const WeightLayout& w, uint32_t P, uint32_t cs, bool compact) {
     compact = compact && P == 1 && cs == 1 && compact_allowed(w);
     const auto Gopt = strip_set(w, cs);
     const uint32_t gy = w.gy, gx = w.gx;
@@ -258,6 +301,7 @@ std::optional<Layout> layout(const WeightLayout& w, uint32_t P, uint32_t cs, boo
     }
     return best;
 }
+}  // namespace
 
 uint32_t cb_budget5(std::optional<uint32_t> l1b_kb, std::optional<uint32_t> cb_room) {
     const uint32_t b = l1b_kb.has_value() ? std::min(L1_BUDGET5, *l1b_kb * 1024) : L1_BUDGET5;

@@ -1749,6 +1749,11 @@ struct ChunkState {
         uint32_t order, j;
         size_t g;  // the grid's index here
         Cfg cfg;
+        // PSF: the clocked bound (with its clock) and the estimate, once computed: a later choose on the same chunk
+        // shape (a larger bound) reads them instead of recomputing (deterministic: the same values)
+        std::optional<std::pair<double, double>> lbc;
+        std::optional<std::pair<double, Terms>> est;
+        double est_act = 0.0;
     };
     int64_t Mt, Kt, Nt, Nt_full, nt0;
     std::string dtype, fid, dt_eff;  // dt_eff: the dtype the price uses (tb_name when none)
@@ -1934,13 +1939,21 @@ std::optional<Choice> choose_state(ChunkState& st, std::optional<double> bound, 
         if (st.clocked_bound(e->g) >= thr) {
             continue;  // its lower_bound is at or above thr
         }
-        const auto [lbc, f_lo] = lower_bound_impl(uint32_t(st.Mt), uint32_t(st.Kt), uint32_t(st.Nt), st.fid, c, st.io,
-                                                  st.w_tb, st.dtype, true, e->lb);
+        auto* em = const_cast<ChunkState::Ent*>(e);
+        if (!em->lbc) {
+            em->lbc = lower_bound_impl(uint32_t(st.Mt), uint32_t(st.Kt), uint32_t(st.Nt), st.fid, c, st.io, st.w_tb,
+                                       st.dtype, true, e->lb);
+        }
+        const auto [lbc, f_lo] = *em->lbc;
         if (lbc >= thr) {
             continue;
         }
-        const auto [t, tm] = estimate(uint32_t(st.Mt), uint32_t(st.Kt), uint32_t(st.Nt), st.dtype, st.fid, c, st.io,
-                                      st.w_tb, f_lo, act_cyc);
+        if (!em->est || em->est_act != act_cyc) {
+            em->est = estimate(uint32_t(st.Mt), uint32_t(st.Kt), uint32_t(st.Nt), st.dtype, st.fid, c, st.io, st.w_tb,
+                               f_lo, act_cyc);
+            em->est_act = act_cyc;
+        }
+        const auto& [t, tm] = *em->est;
         if (!best || t < best->t / tie || (t <= best->t * tie && pref(c, st.fid) > pref(best->cfg, st.fid))) {
             best = Choice{t, c, tm};
             const double nthr = best->t * tie;

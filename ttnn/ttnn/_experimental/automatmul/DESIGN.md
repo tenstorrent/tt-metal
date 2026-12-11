@@ -6428,6 +6428,7 @@ runs whose 1D il read prices run (`il_applies()`: il weights and in-place weight
 | 2 grid branch and bound | 83 / 199 / 660 | 6539 / 31446 / 142304 | bit-identical, 332 runs |
 | 3 channel rates (rule R) | 22 / 96 / 449 | 6185 / 30629 / 142060 | same picks (332); price changed on 67 + 2 runs, <= 3.6e-5 |
 | 4 closed-form clock (bounds) | 22 / 87 / 261 | (as 3) | same picks (332); 86 + 2 runs moved <= 1.0e-6 |
+| after 4: exact speedups (layout memo, credit caps, entry cache) | 15 / 85 / 259 (one run at a time: 14 / 78 / 242) | 6494 / 30774 / 140791 | bit-identical to 4 (332) |
 
 **Step 1, `cost2d::out_write_loads` (exact).** It was a static `std::map` keyed by a tuple holding the die's column
 vector, under a mutex. Most of its time was not the lookup but its misses: one per (chunk shape, pcm, pcn), each
@@ -6522,6 +6523,23 @@ recursion with mins and branches, not a known max of a + b / f terms, until step
 Also exact in this step: door_kresp's sampled port-fair solve (`pf_cons`) on dense per-flow arrays instead of a
 std::map per round (49 layouts on Galaxy q27_qkvg_p128 4.6 -> about 1.5 ms each), and the grid bounds without string
 copies (the duty knots once per chunk shape).
+
+**After step 4: exact speedups, and steps 5 and 6 not done (PSF, 2026-12-11).** Exact (bit-identical on the suite):
+- `bands::layout` memoised per thread on everything it reads of the weight (grid, tile bytes, pairs, strips, NoC
+  coordinates, readers) and its arguments: it was called 129 times per BANDS shape (build, variants, shape5) at 155 us;
+  BANDS decode shapes about 21 -> 15 ms.
+- The ISR-6 credit loop's per-stream-point rate cap precomputed per reader geometry (independent of clock and rates).
+- A 2D configuration's clocked bound and estimate kept on its ChunkState entry: a later choose on the same chunk
+  shape (a larger bound) reads them.
+Not done:
+- Step 5 (B, E, G): the 2D `simulate` (with its rho loop and JUMP), BANDS `Sim::run` and the 1D strip simulation are
+  still in the planning path, so the estimates' clocks still iterate them (`solve_clock`). After the steps above the
+  2D simulation is the largest remaining cost (about a third of the non-il suite's planning time; the largest 2D
+  shapes run 1-3k estimates of 2-12 simulations each), the BANDS simulation and channel rates most of a BANDS shape's
+  remaining 10-15 ms. door_kresp's analytic expectation F was not written: no definition of F was found in DESIGN or
+  the fp_model notes, and an exact expectation over the coupled doors' K_RESP = 2 active sets is a product over
+  all coupled doors' pairs (most layouts couple all 8); its Monte Carlo now costs about 1.5 ms per layout and clock.
+- Step 6 (lazy BANDS build): not done as such; `build` itself got cheaper (the layout memo: about 380 -> 100 us).
 
 portfair is kept for other callers, its iteration rewritten without per-flow allocations (bit-identical on all 29750
 plans); `noc::maxmin_fill` is kept as the comparison. The rates as a closed form in the channel cap (rate_r = min(a_r

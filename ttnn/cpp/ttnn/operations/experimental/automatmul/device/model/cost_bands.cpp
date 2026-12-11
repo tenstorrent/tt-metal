@@ -1046,6 +1046,9 @@ struct CreditPre {
     std::map<LinkKey, std::vector<StandEnt>> cred;
     DoorBR doors;
     std::vector<std::vector<const std::vector<StandEnt>*>> ents;  // per reader
+    // per reader, per stream point u_j: the least credit-loop rate over its links holding standing requests
+    // (max(1, NOC_LOW - standing) / (L_HOP + NOC_CREDIT); independent of the clock and the channel rates)
+    std::vector<std::array<double, CREDIT_NU>> cap;
 };
 struct VecHash {
     size_t operator()(const std::vector<int64_t>& v) const noexcept {
@@ -1082,6 +1085,18 @@ const CreditPre& credit_pre(const WeightLayout& w, const Geometry& die, const Pl
                     e.push_back(&it->second);
                 }
             }
+            auto& cp = slot->cap.emplace_back();
+            const double tl = double(noc::L_HOP + noc::NOC_CREDIT);
+            for (int j = 0; j < CREDIT_NU; ++j) {
+                const double u = (j + 0.5) / CREDIT_NU;
+                double rate = std::numeric_limits<double>::infinity();
+                for (const auto* el : e) {
+                    const auto [tot, ns] = standing_at(*el, slot->doors, u);
+                    (void)ns;
+                    rate = std::min(rate, std::max(1.0, double(noc::NOC_LOW) - tot) / tl);
+                }
+                cp[size_t(j)] = rate;
+            }
         }
     }
     return *slot;
@@ -1090,8 +1105,6 @@ const CreditPre& credit_pre(const WeightLayout& w, const Geometry& die, const Pl
 std::array<double, 8> credit_extra(
     const WeightLayout& w, const Geometry& die, const Plan& pl, const std::array<double, 8>& ch_b, double f) {
     const auto& pre = credit_pre(w, die, pl);
-    const auto& doors = pre.doors;
-    const double tl = double(noc::L_HOP + noc::NOC_CREDIT);
     std::array<double, 8> out{};
     for (uint32_t b = 0; b < 8; ++b) {
         double e = 0.0;
@@ -1110,13 +1123,7 @@ std::array<double, 8> credit_extra(
             }
             const double n = double(int64_t(r.blk) * r.nb) / r.piece;
             for (int j = 0; j < CREDIT_NU; ++j) {
-                const double u = (j + 0.5) / CREDIT_NU;
-                double rate = pace;
-                for (const auto* el : ents) {
-                    const auto [tot, ns] = standing_at(*el, doors, u);
-                    (void)ns;
-                    rate = std::min(rate, std::max(1.0, double(noc::NOC_LOW) - tot) / tl);
-                }
+                const double rate = std::min(pace, pre.cap[ri][size_t(j)]);
                 if (rate < pace) {
                     e += n / CREDIT_NU * (fl / rate - ln);
                 }
