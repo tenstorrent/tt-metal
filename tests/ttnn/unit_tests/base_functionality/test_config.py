@@ -23,6 +23,7 @@ def restore_config():
 
 
 def test_apply_json_overrides():
+    ttnn.CONFIG.validate_program_args = False
     ttnn.CONFIG.apply_json_overrides(
         json.dumps(
             {
@@ -124,22 +125,32 @@ def run_python(script, extra_env):
     )
 
 
-def load_raw_ttnn_module(extra_env):
+def load_raw_ttnn_module(extra_env, attr="enable_model_cache"):
     """Load _ttnn directly, bypassing ttnn/__init__.py, as a pure C++ consumer would."""
     return run_python(
         "import importlib.util, sys\n"
         f"spec = importlib.util.spec_from_file_location('_ttnn', {ttnn._ttnn.__file__!r})\n"
         "m = importlib.util.module_from_spec(spec)\n"
         "spec.loader.exec_module(m)\n"
-        "print(m.CONFIG.validate_program_args)\n",
+        f"print(getattr(m.CONFIG, {attr!r}))\n",
         extra_env,
     )
 
 
 def test_env_overrides_apply_without_python_init():
-    result = load_raw_ttnn_module({"TTNN_CONFIG_OVERRIDES": '{"validate_program_args": true}'})
+    result = load_raw_ttnn_module({"TTNN_CONFIG_OVERRIDES": '{"enable_model_cache": true}'})
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "True"
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_validate_program_args_env_override(value):
+    result = load_raw_ttnn_module(
+        {"TTNN_CONFIG_OVERRIDES": json.dumps({"validate_program_args": value})},
+        attr="validate_program_args",
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(value)
 
 
 @pytest.mark.parametrize(
@@ -160,7 +171,7 @@ def test_bad_env_overrides_exit_cleanly_at_load(overrides, message):
 
 def test_config_file_applies_without_python_init(tmp_path):
     path = tmp_path / "config.json"
-    path.write_text(json.dumps({"validate_program_args": True}))
+    path.write_text(json.dumps({"enable_model_cache": True}))
     result = load_raw_ttnn_module({"TTNN_CONFIG_PATH": str(path)})
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.strip().splitlines()[-1] == "True"
@@ -169,19 +180,20 @@ def test_config_file_applies_without_python_init(tmp_path):
 def test_missing_config_file_is_seeded_with_defaults_without_python_init(tmp_path):
     path = tmp_path / "nested" / "config.json"
     result = load_raw_ttnn_module(
-        {"TTNN_CONFIG_PATH": str(path), "TTNN_CONFIG_OVERRIDES": '{"validate_program_args": true}'}
+        {"TTNN_CONFIG_PATH": str(path), "TTNN_CONFIG_OVERRIDES": '{"enable_model_cache": true}'}
     )
     assert result.returncode == 0, result.stdout + result.stderr
     saved = json.loads(path.read_text())
     assert set(saved) == set(ttnn.Config.keys())
     # The env override applies to the process but must not be baked into the file as a default.
-    assert saved["validate_program_args"] is False
+    assert saved["enable_model_cache"] is False
+    assert saved["validate_program_args"] is ttnn.Config().validate_program_args
     assert result.stdout.strip().splitlines()[-1] == "True"
 
 
 def test_stale_config_file_key_warns_and_keeps_the_rest(tmp_path):
     path = tmp_path / "config.json"
-    path.write_text(json.dumps({"report_path": "generated", "validate_program_args": True}))
+    path.write_text(json.dumps({"report_path": "generated", "enable_model_cache": True}))
     result = load_raw_ttnn_module({"TTNN_CONFIG_PATH": str(path)})
     assert result.returncode == 0, result.stdout + result.stderr
     assert "Unknown configuration key: report_path" in result.stdout
@@ -198,13 +210,14 @@ def test_corrupt_config_file_does_not_fail_the_load(tmp_path):
 
 def test_env_overrides_take_precedence_over_the_config_file(tmp_path):
     path = tmp_path / "config.json"
-    path.write_text(json.dumps({"enable_model_cache": True, "validate_program_args": True}))
+    non_default_validate = not ttnn.Config().validate_program_args
+    path.write_text(json.dumps({"enable_model_cache": True, "validate_program_args": non_default_validate}))
     result = run_python(
         "import ttnn; print(ttnn.CONFIG.enable_model_cache, ttnn.CONFIG.validate_program_args)",
         {"TTNN_CONFIG_PATH": str(path), "TTNN_CONFIG_OVERRIDES": '{"enable_model_cache": false}'},
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip().splitlines()[-1] == "False True"
+    assert result.stdout.strip().splitlines()[-1] == f"False {non_default_validate}"
 
 
 def test_env_overrides_are_validated_once_per_process():

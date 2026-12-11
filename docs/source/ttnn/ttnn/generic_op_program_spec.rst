@@ -133,8 +133,9 @@ Every call checks its run args against the spec before Metal sees them: each ker
 and arrays it declares, each array with its declared length, each tensor parameter gets a tensor from ``io_tensors``
 that matches it, each GlobalSemaphore parameter gets a global semaphore on the MeshDevice the program runs on, and each
 dataflow buffer (DFB) size override names a buffer of the spec, at most once and with no size of 0. Whether every node
-got its values is checked on later calls only when ``ttnn.CONFIG.validate_program_args`` is on, which it is not by
-default; with it off, a node that a later call leaves out keeps its previous values. A DFB size override in
+got its values is checked on later calls only when ``ttnn.CONFIG.validate_program_args`` is on (on by default in Debug
+builds and in CI; off by default in Release and RelWithDebInfo builds); with it off, a node that a later call leaves
+out keeps its previous values. A DFB size override in
 ``ProgramRunArgs.dfb_run_overrides`` stays in effect for later calls that reuse the cached program, including calls with
 an equal spec from other code, until a call changes it. ``prepare_generic_op`` with a program that is already cached
 applies its run args to it the same way, even if the preparation then fails.
