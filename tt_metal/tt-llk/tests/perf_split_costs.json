@@ -29,10 +29,10 @@
   "perf_sfpu_sdpa": 49.6,
   "perf_sfpu_sdpa_fw": 2.9,
   "perf_sfpu_ternary": 8.7,
-  "perf_transpose_dest": 1.2,
+  "perf_transpose_dest": 8.1,
   "perf_unpack_a_bcast_eltwise": 1.2,
   "perf_unpack_tilize": 5.0,
-  "perf_unpack_transpose": 1.4,
+  "perf_unpack_transpose": 2.8,
   "perf_vif_equiv_sweep": 2.9
  },
  "blackhole": {
@@ -104,12 +104,12 @@
   "perf_topk_pack_supplied_indices": 38.3,
   "perf_topk_xl": 155.9,
   "perf_topk_xl_split": 60.7,
-  "perf_transpose_dest": 1.6,
+  "perf_transpose_dest": 10.8,
   "perf_unpack_A_custom": 2.2,
   "perf_unpack_a_bcast_eltwise": 0.0,
   "perf_unpack_A_sdpa": 13.0,
   "perf_unpack_tilize": 15.4,
-  "perf_unpack_transpose": 1.8,
+  "perf_unpack_transpose": 3.6,
   "perf_vif_equiv_sweep": 7.8
  }
 }
