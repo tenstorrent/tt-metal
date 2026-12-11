@@ -9,7 +9,10 @@ Single-chip PCC test for the ungated ReLU^2 activation of ``unified_routed_exper
 down weights and computes ``relu(x @ up)^2 @ down`` per expert, with no gate reads, gate matmul or gate circular
 buffers. Several experts run on one chip at Ergo's expert dims with token counts that cover a small ragged expert, an
 empty one, one past 256 rows and one spanning several M chunks, laid out ``max_tokens`` apart like the real dispatch
-buffer. Both dispatch layouts run: ROW_MAJOR bf16 (tilized in the op, Ergo's path) and TILE bf8 (written in place),
+buffer. Further count sets cover the split-K path, which serves an expert of at most four row tiles (128 rows) by
+splitting the gate/up reduction over the eight cores of each grid column: experts of 128 and 129 rows on either side
+of that edge, several split-K experts back to back, and split-K experts mixed with large and empty ones. Both dispatch
+layouts run: ROW_MAJOR bf16 (tilized in the op, Ergo's path) and TILE bf8 (written in place),
 each with bfp8 and bf16 intermediates. Each expert's rows are compared with a torch reference built from the device's
 own bfp4 weights, so the check isolates the op from weight quantization. On the same inputs, bf16 intermediates must
 land closer to that fp32 reference than bfp8 ones; that comparison runs at HiFi3 because LoFi and HiFi2 multiply only
@@ -40,6 +43,14 @@ PCC = 0.97
 
 # Small ragged, empty, past 256 rows, several M chunks.
 COUNTS = [37, 0, 300, 2100]
+
+# Split-K takes experts of at most 128 rows.
+COUNT_SETS = [
+    pytest.param(COUNTS, id="ragged"),
+    pytest.param([128, 129], id="split-k-edge"),
+    pytest.param([1, 32, 33, 100, 128], id="split-k-run"),
+    pytest.param([97, 2100, 0, 128, 300, 5], id="split-k-mix"),
+]
 
 X_LAYOUTS = [
     pytest.param(ttnn.ROW_MAJOR_LAYOUT, ttnn.bfloat16, id="rm"),
@@ -86,16 +97,16 @@ def _expert_compute(mesh_device, math_fidelity):
     )
 
 
-def _ergo_experts(mesh_device, x_layout, x_dtype, rows=None):
+def _ergo_experts(mesh_device, counts, x_layout, x_dtype, rows=None):
     """Ergo-sized experts laid out ``max_tokens`` apart in a dispatch buffer of ``rows``, and their reference rows."""
     torch.manual_seed(0)
-    num_experts = len(COUNTS)
-    max_tokens = -(-max(COUNTS) // ttnn.TILE_SIZE) * ttnn.TILE_SIZE
+    num_experts = len(counts)
+    max_tokens = -(-max(counts) // ttnn.TILE_SIZE) * ttnn.TILE_SIZE
     offsets = [e * max_tokens for e in range(num_experts)]
 
     ups, downs, expected = [], [], []
     buf = torch.randn(num_experts * max_tokens, EMB)
-    for e, count in enumerate(COUNTS):
+    for e, count in enumerate(counts):
         up, up_ref = _weight(mesh_device, (EMB, HIDDEN), UP_SCALE)
         down, down_ref = _weight(mesh_device, (HIDDEN, EMB), DOWN_SCALE)
         ups.append(up)
@@ -114,13 +125,15 @@ def _ergo_experts(mesh_device, x_layout, x_dtype, rows=None):
     return dispatched, ups, downs, offsets, max_tokens, expected
 
 
-def _relu_squared_moe(mesh_device, dispatched, ups, downs, offsets, max_tokens, math_fidelity, intermediate_dtype):
+def _relu_squared_moe(
+    mesh_device, counts, dispatched, ups, downs, offsets, max_tokens, math_fidelity, intermediate_dtype
+):
     """The op's output on host for the given experts, with no gate weights passed."""
     out = ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
         dispatched,
         _uint32(mesh_device, offsets),
-        _uint32(mesh_device, COUNTS),
-        _uint32(mesh_device, list(range(len(COUNTS)))),
+        _uint32(mesh_device, counts),
+        _uint32(mesh_device, list(range(len(counts)))),
         [],
         ups,
         downs,
@@ -133,20 +146,23 @@ def _relu_squared_moe(mesh_device, dispatched, ups, downs, offsets, max_tokens, 
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="unified_routed_expert op is Blackhole-only")
+@pytest.mark.parametrize("counts", COUNT_SETS)
 @pytest.mark.parametrize("x_layout, x_dtype", X_LAYOUTS)
 @pytest.mark.parametrize("math_fidelity", [ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi2], ids=["lofi", "hifi2"])
 @pytest.mark.parametrize("intermediate_dtype", INTERMEDIATE_DTYPES)
 @pytest.mark.parametrize(
     "mesh_device, device_params", SINGLE_CHIP_MESH_PARAMS, indirect=["mesh_device", "device_params"]
 )
-def test_relu_squared_routed_expert(mesh_device, device_params, x_layout, x_dtype, math_fidelity, intermediate_dtype):
+def test_relu_squared_routed_expert(
+    mesh_device, device_params, counts, x_layout, x_dtype, math_fidelity, intermediate_dtype
+):
     """Every expert's rows match relu(x @ up)^2 @ down, with no gate weights passed."""
-    dispatched, ups, downs, offsets, max_tokens, expected = _ergo_experts(mesh_device, x_layout, x_dtype)
+    dispatched, ups, downs, offsets, max_tokens, expected = _ergo_experts(mesh_device, counts, x_layout, x_dtype)
     out_torch = _relu_squared_moe(
-        mesh_device, dispatched, ups, downs, offsets, max_tokens, math_fidelity, intermediate_dtype
+        mesh_device, counts, dispatched, ups, downs, offsets, max_tokens, math_fidelity, intermediate_dtype
     )
 
-    for e, count in enumerate(COUNTS):
+    for e, count in enumerate(counts):
         if count == 0:
             continue
         region = out_torch[offsets[e] : offsets[e] + count]
@@ -167,7 +183,7 @@ def test_relu_squared_routed_expert_stops_at_buffer_end(mesh_device, device_para
     last = len(COUNTS) - 1
     max_tokens = -(-max(COUNTS) // ttnn.TILE_SIZE) * ttnn.TILE_SIZE
     rows = last * max_tokens + 2 * ttnn.TILE_SIZE
-    dispatched, ups, downs, offsets, max_tokens, expected = _ergo_experts(mesh_device, x_layout, x_dtype, rows)
+    dispatched, ups, downs, offsets, max_tokens, expected = _ergo_experts(mesh_device, COUNTS, x_layout, x_dtype, rows)
     # Row-major x gets a new output, which reuses this placeholder's slot.
     placeholder = (
         ttnn.empty([rows, EMB], ttnn.bfloat8_b, ttnn.TILE_LAYOUT, mesh_device, ttnn.DRAM_MEMORY_CONFIG)
@@ -186,7 +202,7 @@ def test_relu_squared_routed_expert_stops_at_buffer_end(mesh_device, device_para
     if placeholder is not None:
         ttnn.deallocate(placeholder)
     out_torch = _relu_squared_moe(
-        mesh_device, dispatched, ups, downs, offsets, max_tokens, ttnn.MathFidelity.LoFi, ttnn.bfloat8_b
+        mesh_device, COUNTS, dispatched, ups, downs, offsets, max_tokens, ttnn.MathFidelity.LoFi, ttnn.bfloat8_b
     )
 
     assert torch.equal(_to_torch(mesh_device, after_out), after_out_before), "the tensor after the output changed"
@@ -209,9 +225,17 @@ def test_bf16_intermediates_closer_to_reference(mesh_device, device_params, x_la
     errors = {}
     for intermediate_dtype in (ttnn.bfloat8_b, ttnn.bfloat16):
         # TILE x is written in place: rebuild it.
-        dispatched, ups, downs, offsets, max_tokens, expected = _ergo_experts(mesh_device, x_layout, x_dtype)
+        dispatched, ups, downs, offsets, max_tokens, expected = _ergo_experts(mesh_device, COUNTS, x_layout, x_dtype)
         out_torch = _relu_squared_moe(
-            mesh_device, dispatched, ups, downs, offsets, max_tokens, ttnn.MathFidelity.HiFi3, intermediate_dtype
+            mesh_device,
+            COUNTS,
+            dispatched,
+            ups,
+            downs,
+            offsets,
+            max_tokens,
+            ttnn.MathFidelity.HiFi3,
+            intermediate_dtype,
         )
         errors[intermediate_dtype] = [
             ((out_torch[offsets[e] : offsets[e] + count] - expected[e]).norm() / expected[e].norm()).item()
