@@ -30,13 +30,13 @@ enum SegmentWord : uint32_t {
     kSegmentWords,      // the word count
 };
 
-inline constexpr uint32_t pack_valid_rows_cols(uint32_t rows, uint32_t cols) {
+constexpr uint32_t pack_valid_rows_cols(uint32_t rows, uint32_t cols) {
     return rows << 8U | cols;
 }
-inline constexpr uint32_t valid_rows_of(uint32_t packed) {
+constexpr uint32_t valid_rows_of(uint32_t packed) {
     return packed >> 8U;
 }
-inline constexpr uint32_t valid_cols_of(uint32_t packed) {
+constexpr uint32_t valid_cols_of(uint32_t packed) {
     return packed & 0xFFU;
 }
 
