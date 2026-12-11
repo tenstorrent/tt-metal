@@ -344,6 +344,8 @@ def frame_statistics(
     device = key.device()
     rt = math.ceil(rows / TILE)
     # Buffers hold two chunks; each unit must fill them in whole chunks so its tiles never wrap.
+    if l1 is not None:
+        chunk = int(os.environ.get("OPENVDN_STATS_L1_CHUNK", str(chunk)))
     chunk = max(c for c in range(1, min(chunk, rt) + 1) if rt % c == 0)
     # The reader's row tiles per barrier: 1 measured fastest (138 us against 152 for 4 at the production shape).
     batch = max(b for b in (1, 2, 4) if chunk % b == 0 and b <= read_batch)
@@ -529,9 +531,11 @@ def _frame_stats_program(
 
     f32, bf16 = ttnn.float32, ttnn.bfloat16
     cbs = [
-        _cb(0, bf16, 2 * chunk * 4, cores),  # key, two chunks
-        _cb(1, bf16, 2 * chunk * 4, cores),  # value
-        _cb(2, bf16, 2 * chunk, cores),  # beta^T row tiles
+        # key: two chunks (the L1 reader: a chunk, held for its matmuls, and 4 rows ahead); value and beta^T: two chunks
+        # (the L1 reader: 2 rows, the prep takes them row by row)
+        _cb(0, bf16, (chunk + 4) * 4 if l1 else 2 * chunk * 4, cores),
+        _cb(1, bf16, 2 * 4 if l1 else 2 * chunk * 4, cores),
+        _cb(2, bf16, 2 if l1 else 2 * chunk, cores),
         _cb(3, bf16, 1, cores),  # zeros
         # reader scratch: beta faces of 4 row tiles, or (L1 reader with a read depth) of a whole segment, 1 KB a row
         _cb(4, bf16, max(2, math.ceil(unit_chunks * chunk / 2)) if l1 and _stats_l1_depth() else 2, cores),
