@@ -37,6 +37,7 @@ from sanity_common import (
     MGD,
     ROOT,
     TTRUN,
+    TT_RUN_RANK,
     clean,
     ended,
     fault_delivered,
@@ -712,6 +713,22 @@ def test_peer_exit(launcher, has_handler, exit_kind):
     else:
         assert stop_requests and stop_requests <= {0, 2}, r.log[-3000:]
         assert marked(r, "caught signal 15") == {0, 2} and not marked(r, "work_done"), r.log[-3000:]
+
+
+def test_program_missing_on_a_host_stops_the_job():
+    """A failed exec on rank 1 stops a live workload on rank 0 and returns the startup error."""
+    if not os.access(TT_RUN_RANK, os.X_OK):
+        pytest.skip("tt-run-rank is not built")
+    cmd = [mpirun_path(), "--allow-run-as-root", "--oversubscribe", "--mca", "mpi_ft_enable", "1"]
+    cmd += ["-np", "1", str(TT_RUN_RANK), "--", "/bin/sleep", "300"]
+    cmd += [":", "-np", "1", str(TT_RUN_RANK), "--", "/no/such/program"]
+    r = run_case("program_missing", {}, DEADLINE_END, cmd=cmd)
+    ended(r)
+    assert r.exit == 127, str(r)
+    assert stop_lines(r) == [
+        (1, "cannot run /no/such/program: No such file or directory", "stopping the job", 127)
+    ], r.log
+    clean(r)
 
 
 def test_notify_preserves_surviving_ranks_worker(tmp_path):
