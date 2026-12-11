@@ -232,7 +232,6 @@ FORCE_INLINE void gate_chain(uint32_t head) {
     tile_regs_wait();
     pack_tiles(0, HEAD_TILES, cb_upb);
     tile_regs_release();
-    DeviceZoneScopedN("G-SIG");
 
     cb_wait_front(cb_upb, HEAD_TILES);
     tile_regs_acquire();
