@@ -4,16 +4,22 @@
 
 #include "ttnn/operations/data_movement/reshape_view/device/reshape_tiled_program_factory.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <string>
+#include <vector>
 
 #include "ttnn/operations/core/work_split/work_split_tilize.hpp"
 #include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/experimental/work_split.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include "ttnn/operations/core/program_cache_l1.hpp"
+#include "ttnn/operations/data_movement/reshape_view/codegen/reshape_codegen_plan.hpp"
 #include "ttnn/operations/data_movement/reshape_view/device/hostdevcommon/common.hpp"
 
 namespace ttnn::prim {
@@ -229,13 +235,57 @@ std::vector<SegmentMapData> reshape_map_output_page(
     return flat_map_data;
 }
 
+// Width of a mapping page in segments, with the padding that keeps the map data aligned.
+uint32_t aligned_segments(const uint32_t segments, const uint32_t l1_alignment) {
+    return segments + segments % l1_alignment;
+}
+
+// The largest segment count of any output page, before the alignment padding. It depends only on the shapes, and
+// finding it walks every output element, so it is remembered per shape pair: the program hash asks for it on
+// every call.
+uint32_t max_segments_per_output_page(
+    const Shape& input_shape,
+    const Shape& output_shape,
+    const std::array<uint32_t, 2>& tile_shape,
+    const std::array<uint32_t, 2>& face_shape) {
+    using Key = std::array<uint64_t, 10>;
+    constexpr size_t memo_entries = 1024;
+    static ttnn::operations::data_movement::reshape_codegen::PlanMemo<Key, uint32_t> memo(memo_entries);
+    const Key key{
+        input_shape[0],
+        input_shape[1],
+        input_shape[2],
+        output_shape[0],
+        output_shape[1],
+        output_shape[2],
+        tile_shape[0],
+        tile_shape[1],
+        face_shape[0],
+        face_shape[1]};
+    if (const auto hit = memo.find(key)) {
+        return *hit;
+    }
+    const Dims tile_dims_input(input_shape, tile_shape), tile_dims_output(output_shape, tile_shape);
+    uint32_t max_segments = 0;
+    for (uint32_t page = 0; page < tile_dims_output.total; ++page) {
+        const uint32_t segments =
+            reshape_map_output_page(
+                page, input_shape, output_shape, tile_dims_input, tile_dims_output, tile_shape, face_shape)
+                .size();
+        max_segments = std::max(max_segments, segments);
+    }
+    memo.insert(key, max_segments);
+    return max_segments;
+}
+
 Tensor compute_reshape_mapping_host_tensor(
     const uint32_t /*num_input_pages*/,
     const uint32_t num_output_pages,
     const Shape& input_shape,
     const Shape& output_shape,
     const std::array<uint32_t, 2>& tile_shape,
-    const std::array<uint32_t, 2>& face_shape) {
+    const std::array<uint32_t, 2>& face_shape,
+    const uint32_t l1_alignment) {
     Dims tile_dims_input(input_shape, tile_shape), tile_dims_output(output_shape, tile_shape);
 
     std::vector<std::vector<SegmentMapData>> mapping_vector;
@@ -253,7 +303,7 @@ Tensor compute_reshape_mapping_host_tensor(
         })->size();
 
     // Ensure that map data is always aligned
-    max_input_segments += max_input_segments % (tt::tt_metal::hal::get_l1_alignment());
+    max_input_segments = aligned_segments(max_input_segments, l1_alignment);
 
     // initialize to 0 because that will be checked by the kernel as a stopping condition
     std::vector<uint32_t> flat_mapping_vector(SegmentMapData::size * num_output_pages * max_input_segments, 0);
@@ -296,6 +346,51 @@ Tensor compute_reshape_mapping_host_tensor(
 // map, the writer copies the segment from the input page to a scratch page stored in L1. When all segments are written,
 // the scratch page is copied to its output destination.
 
+uint32_t ReshapeViewTiledProgramFactory::num_pairs(const ReshapeViewParams& operation_attributes, const Tensor& input) {
+    auto* device = input.device();
+    if (device->arch() != tt::ARCH::QUASAR) {
+        return 1;
+    }
+    // Three pairs fill the six DM harts a program can use: eight per cluster, two kept by the firmware.
+    constexpr uint32_t max_pairs_per_cluster = 3;
+    // Every DM kernel a program launches delays the start of all of them, so a pair is added only while each
+    // pair still gets enough pages on the busiest core for this many copy segments. A page's cost follows its
+    // segment count, and every page is counted at the largest one's.
+    constexpr uint32_t min_map_entries_per_pair = 32;
+
+    const auto& tile_shape = input.tensor_spec().tile().get_tile_shape();
+    const auto& face_shape = input.tensor_spec().tile().get_face_shape();
+    const uint32_t num_output_pages =
+        tt::div_up(operation_attributes.padded_output_shape.volume(), tile_shape[0] * tile_shape[1]);
+    const auto grid = device->compute_with_storage_grid_size();
+    const uint32_t num_cores = operation_attributes.sub_core_grid.has_value()
+                                   ? operation_attributes.sub_core_grid->num_cores()
+                                   : grid.x * grid.y;
+    const uint32_t pages_on_busiest_core =
+        tt::tt_metal::experimental::split_work_to_cores_counts(num_cores, num_output_pages).units_per_leading_core;
+    // The cheap limit comes first: a core with one page cannot use a second pair whatever the mapping is.
+    if (pages_on_busiest_core <= 1) {
+        return 1;
+    }
+    const uint32_t max_segments = detail::max_segments_per_output_page(
+        input.logical_shape(), operation_attributes.logical_output_shape, tile_shape, face_shape);
+    const uint32_t pages_per_pair = tt::div_up(min_map_entries_per_pair, std::max(max_segments, 1u));
+    const uint32_t pairs_with_work = std::min(pages_on_busiest_core / pages_per_pair, max_pairs_per_cluster);
+    // L1 is asked last, so that the answer, and with it the program hash, does not change with L1 for a program
+    // that keeps the single pair anyway.
+    if (pairs_with_work <= 1) {
+        return 1;
+    }
+    // A pair holds one mapping page, one input tile and one scratch tile.
+    const uint32_t l1_alignment = tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment();
+    const uint64_t mapping_page_bytes = uint64_t{detail::aligned_segments(max_segments, l1_alignment)} *
+                                        detail::SegmentMapData::size * sizeof(detail::SegmentMapData::value_type);
+    const uint64_t tile_bytes = tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(input.dtype()));
+    const uint64_t pair_bytes = mapping_page_bytes + 2 * tile_bytes;
+    return std::clamp<uint64_t>(
+        ttnn::operations::core::usable_program_l1_capacity(device) / pair_bytes, 1, pairs_with_work);
+}
+
 ttnn::device_operation::ProgramArtifacts ReshapeViewTiledProgramFactory::create_program_artifacts(
     const ReshapeViewParams& operation_attributes, const ReshapeViewInputs& tensor_args, Tensor& tensor_return_value) {
     using namespace tt::tt_metal;
@@ -322,7 +417,13 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewTiledProgramFactory::create_
 
     // Host-compute and upload the input->output page-mapping tensor.
     Tensor mapping_tensor = detail::compute_reshape_mapping_host_tensor(
-                                num_input_pages, num_output_pages, input_shape, output_shape, tile_shape, face_shape)
+                                num_input_pages,
+                                num_output_pages,
+                                input_shape,
+                                output_shape,
+                                tile_shape,
+                                face_shape,
+                                tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment())
                                 .to_device(device);
 
     const uint32_t mapping_page_size = mapping_tensor.logical_shape()[-1];
@@ -372,110 +473,124 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewTiledProgramFactory::create_
     const uint32_t max_map_entries = mapping_page_size / detail::SegmentMapData::size;
 
     // Resource names.
-    const KernelSpecName READER{"reader"};
-    const KernelSpecName WRITER{"writer"};
-    const DFBSpecName MAPPING{"mapping"};  // reader-produces / writer-consumes mapping-page FIFO
-    const DFBSpecName IN_TILES{"in_tiles"};  // reader-produces / writer-consumes input-tile FIFO
-                                             // (distinct from tensor::input, the input tensor)
-    const ScratchpadSpecName WORKING{"working"};  // writer-private L1 scratch page
+    // One reader/writer hart pair runs at its instruction issue rate on this map-driven copy, and the input
+    // tiles a page needs are not a fixed stride, so Quasar runs independent pairs per cluster over disjoint page
+    // ranges rather than one multi-threaded pair. num_pairs() holds the rule for how many. Each pair owns its
+    // rings, and pairs sync them explicitly, which needs implicit sync off. WH/BH keep the single pair, and a
+    // Quasar program with too little work or L1 for a second pair is that same program. On a core with fewer
+    // pages than pairs, a pair whose page range is empty exits at once.
+    const uint32_t num_pairs = ReshapeViewTiledProgramFactory::num_pairs(operation_attributes, input_tensor);
+    const bool split_pairs = num_pairs > 1;
     const TensorParamName INPUT_T{"input"};
     const TensorParamName MAPPING_T{"map"};  // the op-owned page-mapping tensor
     const TensorParamName OUTPUT_T{"output"};
 
     ProgramSpec spec;
     spec.name = "reshape_view_tiled";
-
-    // DFBs (placement derived from bindings; no core_ranges). The mapping metadata DFB stages
-    // mapping pages on the fly; the input DFB stages input tiles. The working buffer is a
-    // writer-private L1 scratch page (formerly a self-loop DFB the writer filled and drained;
-    // that FIFO synchronized nothing and is rejected on Quasar) — now a Scratchpad.
-    spec.dataflow_buffers = {
-        DataflowBufferSpec{
-            .unique_id = MAPPING,
-            .entry_size = mapping_page_size_bytes,
-            .num_entries = reader_dfb_len,
-            .data_format_metadata = mapping_dataformat,
-        },
-        DataflowBufferSpec{
-            .unique_id = IN_TILES,
-            .entry_size = input_tile_size_bytes,
-            .num_entries = reader_dfb_len,
-            .data_format_metadata = input_dfb_data_format,
-        },
-    };
-    spec.scratchpads = {
-        ScratchpadSpec{
-            .unique_id = WORKING,
-            .size_per_node = output_tile_size_bytes,  // entry_size * num_entries (1)
-        },
-    };
-
-    KernelSpec reader{
-        .unique_id = READER,
-        .source = "ttnn/cpp/ttnn/operations/data_movement/reshape_view/device/device/dataflow/reader_reshape_tiled.cpp",
-        .dfb_bindings =
-            {
-                DFBBinding{
-                    .dfb_spec_name = MAPPING, .accessor_name = "mapping", .endpoint_type = DFBEndpointType::PRODUCER},
-                DFBBinding{
-                    .dfb_spec_name = IN_TILES, .accessor_name = "in_tiles", .endpoint_type = DFBEndpointType::PRODUCER},
-            },
-        .tensor_bindings =
-            {
-                TensorBinding{.tensor_parameter_name = INPUT_T, .accessor_name = "input"},
-                TensorBinding{.tensor_parameter_name = MAPPING_T, .accessor_name = "map"},
-            },
-        .compile_time_args =
-            {
-                {"Max_Map_Size_Bytes", mapping_page_size_bytes},
-                {"Tile_size_bytes", input_tile_size_bytes},
-            },
-        .runtime_arg_schema = {.runtime_arg_names = {"start_output_page_idx", "end_output_page_idx"}},
-        .hw_config = create_reader_datamovement_config(),
-    };
-
-    KernelSpec writer{
-        .unique_id = WRITER,
-        .source = "ttnn/cpp/ttnn/operations/data_movement/reshape_view/device/device/dataflow/writer_reshape_tiled.cpp",
-        .dfb_bindings =
-            {
-                DFBBinding{
-                    .dfb_spec_name = MAPPING, .accessor_name = "mapping", .endpoint_type = DFBEndpointType::CONSUMER},
-                DFBBinding{
-                    .dfb_spec_name = IN_TILES, .accessor_name = "in_tiles", .endpoint_type = DFBEndpointType::CONSUMER},
-            },
-        .scratchpad_bindings =
-            {
-                ScratchpadBinding{.scratchpad_spec_name = WORKING, .accessor_name = "working"},
-            },
-        .tensor_bindings =
-            {
-                TensorBinding{.tensor_parameter_name = OUTPUT_T, .accessor_name = "output"},
-            },
-        .compile_time_args =
-            {
-                {"Tile_size_bytes", input_tile_size_bytes},
-                {"Max_Map_Entries", max_map_entries},
-                {"element_sz_bytes", tt::datum_size(output_dfb_data_format)},
-            },
-        .runtime_arg_schema = {.runtime_arg_names = {"start_output_page", "end_output_page"}},
-        .hw_config = create_writer_datamovement_config(),
-    };
-
-    spec.kernels = {reader, writer};
     spec.tensor_parameters = {
         TensorParameter{.unique_id = INPUT_T, .spec = input_mt.tensor_spec()},
         TensorParameter{.unique_id = MAPPING_T, .spec = mapping_owned.tensor_spec()},
         TensorParameter{.unique_id = OUTPUT_T, .spec = output_mt.tensor_spec()},
     };
-    spec.work_units = {WorkUnitSpec{.name = "main", .kernels = {READER, WRITER}, .target_nodes = all_cores}};
+    WorkUnitSpec work_unit{.name = "main", .target_nodes = all_cores};
+    std::vector<KernelRunArgs> reader_kras;
+    std::vector<KernelRunArgs> writer_kras;
 
-    // Per-node runtime args. The run-args table is keyed name-first (name -> node -> value);
-    // AddRuntimeArgsForNode builds that from the per-core loop below.
-    KernelRunArgs reader_kra{.kernel = READER};
-    KernelRunArgs writer_kra{.kernel = WRITER};
+    for (uint32_t k = 0; k < num_pairs; ++k) {
+        const std::string suffix = k == 0 ? "" : "_" + std::to_string(k);
+        const KernelSpecName READER{"reader" + suffix};
+        const KernelSpecName WRITER{"writer" + suffix};
+        const DFBSpecName MAPPING{"mapping" + suffix};         // reader-produces / writer-consumes mapping-page FIFO
+        const DFBSpecName IN_TILES{"in_tiles" + suffix};       // reader-produces / writer-consumes input-tile FIFO
+        const ScratchpadSpecName WORKING{"working" + suffix};  // writer-private L1 scratch page
 
-    uint32_t page_idx_start = 0, page_idx_end = 0;
+        spec.dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = MAPPING,
+            .entry_size = mapping_page_size_bytes,
+            .num_entries = reader_dfb_len,
+            .data_format_metadata = mapping_dataformat,
+        });
+        spec.dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = IN_TILES,
+            .entry_size = input_tile_size_bytes,
+            .num_entries = reader_dfb_len,
+            .data_format_metadata = input_dfb_data_format,
+        });
+        spec.scratchpads.push_back(ScratchpadSpec{
+            .unique_id = WORKING,
+            .size_per_node = output_tile_size_bytes,  // entry_size * num_entries (1)
+        });
+
+        spec.kernels.push_back(KernelSpec{
+            .unique_id = READER,
+            .source =
+                "ttnn/cpp/ttnn/operations/data_movement/reshape_view/device/device/dataflow/reader_reshape_tiled.cpp",
+            .dfb_bindings =
+                {
+                    DFBBinding{
+                        .dfb_spec_name = MAPPING,
+                        .accessor_name = "mapping",
+                        .endpoint_type = DFBEndpointType::PRODUCER},
+                    DFBBinding{
+                        .dfb_spec_name = IN_TILES,
+                        .accessor_name = "in_tiles",
+                        .endpoint_type = DFBEndpointType::PRODUCER},
+                },
+            .tensor_bindings =
+                {
+                    TensorBinding{.tensor_parameter_name = INPUT_T, .accessor_name = "input"},
+                    TensorBinding{.tensor_parameter_name = MAPPING_T, .accessor_name = "map"},
+                },
+            .compile_time_args =
+                {
+                    {"Max_Map_Size_Bytes", mapping_page_size_bytes},
+                    {"Tile_size_bytes", input_tile_size_bytes},
+                },
+            .runtime_arg_schema = {.runtime_arg_names = {"start_output_page_idx", "end_output_page_idx"}},
+            .hw_config = create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/split_pairs),
+        });
+
+        spec.kernels.push_back(KernelSpec{
+            .unique_id = WRITER,
+            .source =
+                "ttnn/cpp/ttnn/operations/data_movement/reshape_view/device/device/dataflow/writer_reshape_tiled.cpp",
+            .dfb_bindings =
+                {
+                    DFBBinding{
+                        .dfb_spec_name = MAPPING,
+                        .accessor_name = "mapping",
+                        .endpoint_type = DFBEndpointType::CONSUMER},
+                    DFBBinding{
+                        .dfb_spec_name = IN_TILES,
+                        .accessor_name = "in_tiles",
+                        .endpoint_type = DFBEndpointType::CONSUMER},
+                },
+            .scratchpad_bindings =
+                {
+                    ScratchpadBinding{.scratchpad_spec_name = WORKING, .accessor_name = "working"},
+                },
+            .tensor_bindings =
+                {
+                    TensorBinding{.tensor_parameter_name = OUTPUT_T, .accessor_name = "output"},
+                },
+            .compile_time_args =
+                {
+                    {"Tile_size_bytes", input_tile_size_bytes},
+                    {"Max_Map_Entries", max_map_entries},
+                    {"element_sz_bytes", tt::datum_size(output_dfb_data_format)},
+                },
+            .runtime_arg_schema = {.runtime_arg_names = {"start_output_page", "end_output_page"}},
+            .hw_config = create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/split_pairs),
+        });
+
+        work_unit.kernels.push_back(READER);
+        work_unit.kernels.push_back(WRITER);
+        reader_kras.push_back(KernelRunArgs{.kernel = READER});
+        writer_kras.push_back(KernelRunArgs{.kernel = WRITER});
+    }
+    spec.work_units = {std::move(work_unit)};
+
+    uint32_t page_idx_start = 0;
     for (auto c : corerange_to_cores(all_cores, std::nullopt)) {
         uint32_t increment = 0;
         if (core_group_1.contains(c)) {
@@ -485,22 +600,32 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewTiledProgramFactory::create_
         } else {
             continue;
         }
-        page_idx_end += increment;
 
-        AddRuntimeArgsForNode(
-            reader_kra.runtime_arg_values,
-            c,
-            {{"start_output_page_idx", page_idx_start}, {"end_output_page_idx", page_idx_end}});
-        AddRuntimeArgsForNode(
-            writer_kra.runtime_arg_values,
-            c,
-            {{"start_output_page", page_idx_start}, {"end_output_page", page_idx_end}});
+        // The core's page range is dealt out to the pairs in contiguous chunks; the first `increment % num_pairs`
+        // pairs take one page more.
+        uint32_t chunk_start = page_idx_start;
+        for (uint32_t k = 0; k < num_pairs; ++k) {
+            const uint32_t chunk = increment / num_pairs + (k < increment % num_pairs ? 1 : 0);
+            const uint32_t chunk_end = chunk_start + chunk;
+            AddRuntimeArgsForNode(
+                reader_kras[k].runtime_arg_values,
+                c,
+                {{"start_output_page_idx", chunk_start}, {"end_output_page_idx", chunk_end}});
+            AddRuntimeArgsForNode(
+                writer_kras[k].runtime_arg_values,
+                c,
+                {{"start_output_page", chunk_start}, {"end_output_page", chunk_end}});
+            chunk_start = chunk_end;
+        }
 
         page_idx_start += increment;
     }
 
     ProgramRunArgs run_args;
-    run_args.kernel_run_args = {std::move(reader_kra), std::move(writer_kra)};
+    for (uint32_t k = 0; k < num_pairs; ++k) {
+        run_args.kernel_run_args.push_back(std::move(reader_kras[k]));
+        run_args.kernel_run_args.push_back(std::move(writer_kras[k]));
+    }
     run_args.tensor_args = {
         {INPUT_T, TensorArgument{input_mt}},
         {MAPPING_T, TensorArgument{mapping_owned}},

@@ -46,7 +46,7 @@ SECTIONS=(
 )
 
 section_subtorus_sparse_kv_dispatch_xy4() {
-  "$HELPER" --timeout-s 900 --expect 1 $X/test_sparse_kv_dispatch.py -k "test_dispatch_tier and torus_xy and full"
+  "$HELPER" --timeout-s 900 --expect 1 tests/ttnn/integration_tests/deepseek_v3_d_p/test_sparse_kv_dispatch.py -k "test_dispatch_tier and torus_xy and full"
 }
 
 section_subtorus_ccl_attn_res() {

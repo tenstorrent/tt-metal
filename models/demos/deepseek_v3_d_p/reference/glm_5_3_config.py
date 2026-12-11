@@ -26,6 +26,10 @@ class GLM53Config:
     # The dense FFN (layers 0-2) fuses its TP gather and reduce-scatter into its matmuls (TtFfn fuse_tp_collectives).
     FUSE_DENSE_FFN_TP_COLLECTIVES = True
     FABRIC_PAYLOAD_SIZE = EMB_SIZE  # max fabric packet payload; must stay in sync with migration code
+    # The MoE block sends a combine row as 2 packets: meshes open at 6208 B (half a row + trailer), not a whole row's
+    # 12352 B (moe_impl.moe_block_split_rows). Smaller packets leave the fabric routers more buffer slots (the SC4
+    # [RING, RING] VC1 case) for ~125 us a forward in the MoE layers.
+    MOE_BLOCK_SPLIT_ROWS = 1
     # The one definition of GLM's l1_small pool, read by the runner adapter and the tests. 5696 = the model's own ops'
     # 3328 B (routing, the sparse-MLA high-bandwidth-gather and all-gather semaphores, matmul_reduce_scatter_prefill's
     # semaphores and mailbox; the GLM chunked-accuracy CI job, Nov 6) + the MoE block's persistent words' slab (2304 B,
@@ -149,6 +153,10 @@ def glm_5_3_hf_config(max_seq: int = 8192):
         # worker row below the Ethernet row (11 cores on QB2, 12 on LoudBox/Galaxy); TopK gets the other
         # nine rows. Shared layers reuse those indices.
         sparse_mla_overlap_profile="auto",
+        # Full layers dispatch their rows (two-level top-k, then sparse_kv_dispatch) instead of top-k || gather for
+        # chunks starting at 165K on: on a 4x4 [RING,RING] stage (2560-token chunks), real-prompt L58 (median) gains
+        # from below 128K and L42 (most rows) from ~165K (8x4: ~128K, ~155K).
+        sparse_kv_full_layers_from=165 * 1024,
         # Indexer reuse: the per-layer full/shared map (length NUM_LAYERS) plus the params it derives
         # from. Consumers read `indexer_types` by layer index; absent -> all layers full.
         indexer_types=GLM53Config.indexer_types(),

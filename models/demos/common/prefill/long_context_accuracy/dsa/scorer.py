@@ -27,7 +27,7 @@ Metric tiers (``score_run``; a whole-run metric whose name a window also uses ca
   ``missed_key_max_median`` / ``_max`` (per-head outlier weight of one missed key), ``miss_top_half_fraction`` and the
   caches' errors (``kv_latent_*``, ``kv_rope_*``, ``index_key_*``); over the run: ``attn_gain`` (least-squares gain of
   the device output on the reference), ``run_scored_rows``, ``recompute_nrmse`` and ``nrmse_floor`` (the per-row
-  NRMSE floor, ``windowed_errors.golden_floor`` of the reference row norms).
+  NRMSE floor, ``windowed_errors.nrmse_floor`` of the reference row norms).
 
 Per chunk (``score_chunk``): the output is finite and no row selects a key after itself (causality); no measurement
 (the bars are per window).
@@ -50,8 +50,8 @@ from models.demos.common.prefill.long_context_accuracy.windowed_errors import (
     WindowedErrors,
     errors,
     gain,
-    golden_floor,
     nrmse,
+    nrmse_floor,
     quantile,
     row_nrmse,
     row_sums,
@@ -235,7 +235,7 @@ class DsaScorer:
             )
         fields = ("rows", "device", "sel", "tail", "missed_key_max")
         arms = {f: torch.cat([getattr(a, f) for a in self.arms]) for f in fields}
-        floor = golden_floor(arms["device"][:, SUM_YY].sqrt())  # every arm's sums hold the same reference row norms
+        floor = nrmse_floor(arms["device"][:, SUM_YY].sqrt())  # every arm's sums hold the same reference row norms
         self.series.add_events("scored", row=arms["rows"], **{f: arms[f] for f in fields[1:]})
         lora, kv, index = self.dims.lora, carried_state["kv_cache"].double(), carried_state["index_cache"].double()
         caches = WindowedErrors()

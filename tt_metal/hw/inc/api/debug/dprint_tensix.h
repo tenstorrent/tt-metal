@@ -338,8 +338,8 @@ inline void dprint_tensix_dest_reg(DataFormat data_format, int tile_id = 0) {
         MATH(ckernel::tensix_sync());
         MATH(_llk_sync_spin_until_posted_(semaphore::UNPACK_MATH));
     } else {
-        UNPACK(ckernel::dbg_thread_halt<ckernel::UnpackThreadId>());
-        MATH(ckernel::dbg_thread_halt<ckernel::MathThreadId>());
+        UNPACK(ckernel::dbg_thread_halt<ckernel::ThreadId::UnpackThreadId>());
+        MATH(ckernel::dbg_thread_halt<ckernel::ThreadId::MathThreadId>());
     }
     MATH({
         // Reading DEST at the wrong element width yields plausible-looking garbage rather than an
@@ -369,7 +369,7 @@ inline void dprint_tensix_dest_reg(DataFormat data_format, int tile_id = 0) {
         } else {
             // Program Math's section for MMIO DEST reads. configure_dest_access issues RMWCIB config writes,
             // so wait for the config unit before the first read.
-            ckernel::configure_dest_access<ckernel::MathThreadId>(read_format, /*enable_swizzle=*/true);
+            ckernel::configure_dest_access<ckernel::ThreadId::MathThreadId>(read_format, /*enable_swizzle=*/true);
             ckernel::wait_cfg_idle();
 
             DPRINT("Tile ID = {}\n", tile_id);
@@ -379,7 +379,7 @@ inline void dprint_tensix_dest_reg(DataFormat data_format, int tile_id = 0) {
         }
     })
     if constexpr (!UnpackToDestEn) {
-        MATH(ckernel::dbg_thread_unhalt<ckernel::MathThreadId>());
+        MATH(ckernel::dbg_thread_unhalt<ckernel::ThreadId::MathThreadId>());
     }
 }
 #else

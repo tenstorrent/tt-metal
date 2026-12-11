@@ -207,6 +207,29 @@ void py_module(nb::module_& m) {
             "Destroy the process-global MetalContext and the MetalEnv it owns, so the next "
             "device access rebuilds both from the current environment. Raises if any device "
             "is still open.");
+        py_distributed.def(
+            "shard_sequence",
+            [](nb::object array,
+               uint32_t seq_dim,
+               tt::tt_metal::Layout layout,
+               std::optional<tt::tt_metal::DataType> new_type) {
+                auto& context = ttml::autograd::ctx();
+                const auto& pctx = context.get_parallelism_context();
+                const auto shape = nb::cast<nb::tuple>(array.attr("shape"));
+                TT_FATAL(seq_dim < shape.size(), "seq_dim {} is out of range for a {}-d array", seq_dim, shape.size());
+                const auto seq_len = nb::cast<uint32_t>(shape[seq_dim]);
+                const auto reordered = nb::cast<nb::ndarray<nb::numpy, nb::ro>>(
+                    array.attr("take")(nb::cast(pctx.cp_token_order(seq_len)), nb::arg("axis") = seq_dim));
+                const auto mapper = pctx.sequence_mapper(context.get_device(), seq_dim);
+                return ttml::autograd::create_tensor(
+                    ttml::nanobind::util::make_metal_tensor(reordered, layout, new_type, mapper.get()));
+            },
+            nb::arg("array"),
+            nb::arg("seq_dim"),
+            nb::arg("layout"),
+            nb::arg("new_type") = nb::none(),
+            "A natural-order numpy batch (uint32, int32 or float32) as a mesh tensor in the parallelism context's "
+            "layout: seq_dim reordered into cp_token_order and sharded over the CP axis.");
 
         // Returns std::unique_ptr<TensorToMesh>
         py_distributed.def(

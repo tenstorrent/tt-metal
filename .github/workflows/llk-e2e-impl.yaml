@@ -110,6 +110,7 @@ jobs:
         working-directory: ${{ env.LLK_PATH }}
         env:
           PYTEST_MARKERS: ${{ inputs.pytest-markers }}
+          LLK_TRISC_REUSE: check
         run: |
           ${{ matrix.test-group.cmd }}
 

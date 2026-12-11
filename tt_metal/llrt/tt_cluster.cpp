@@ -26,7 +26,7 @@
 #include <unordered_set>
 #include <utility>
 
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include "get_platform_architecture.hpp"
 #include "llrt/hal_types.hpp"
@@ -38,8 +38,11 @@
 #include <tt-umd-workload/cluster.hpp>
 #include <tt-umd/cluster_descriptor.hpp>
 #include <tt-umd/firmware/firmware_utils.hpp>
+#include <tt-umd/firmware/firmware_info_provider.hpp>
 #include <tt-umd-workload/simulation/simulation_chip.hpp>
 #include <tt-umd/tt_device/tt_device.hpp>
+#include <tt-umd/tt_device/simulation_tt_device.hpp>
+#include <tt-umd/simulation/simulation_server_protocol.hpp>
 #include <tt-umd/system_memory/system_memory_allocator.hpp>
 #include <tt-umd/tt_device/protocol/pcie_interface.hpp>
 #include <tt-umd/types/arch.hpp>
@@ -51,31 +54,6 @@ static constexpr uint32_t HOST_MEM_CHANNELS = 4;
 static constexpr uint32_t HOST_MEM_CHANNELS_MASK = HOST_MEM_CHANNELS - 1;
 
 namespace {
-
-inline std::string get_soc_description_file(
-    const tt::ARCH& arch, tt::TargetDevice target_device, const tt::llrt::RunTimeOptions& rtoptions) {
-    if (target_device == tt::TargetDevice::Simulator) {
-        // A wh/bh ttsim image may ship no SoC descriptor; it then models the full silicon grid below.
-        std::string sim_soc_desc = tt::tt_metal::find_simulator_soc_descriptor_path(rtoptions.get_simulator_path());
-        if (!sim_soc_desc.empty()) {
-            return sim_soc_desc;
-        }
-    }
-    std::string path = rtoptions.get_root_dir();
-    if (path.back() != '/') {
-        path.push_back('/');
-    }
-    path += "tt_metal/soc_descriptors/";
-    const char* file = nullptr;
-    switch (arch) {
-        case tt::ARCH::WORMHOLE_B0: file = "wormhole_b0_80_arch.yaml"; break;
-        case tt::ARCH::BLACKHOLE: file = "blackhole_140_arch.yaml"; break;
-        case tt::ARCH::QUASAR: file = "quasar_32_arch.yaml"; break;
-        default: throw std::runtime_error("Unsupported device arch");
-    }
-    path += file;
-    return path;
-}
 
 std::unique_ptr<tt::umd::ClusterDescriptor> get_mock_cluster_desc(const tt::llrt::RunTimeOptions& rtoptions) {
     TT_FATAL(rtoptions.get_mock_enabled(), "Mock cluster descriptor not enabled");
@@ -111,7 +89,11 @@ std::unordered_set<ChipId> Cluster::simulator_target_devices(const std::filesyst
     // Open every chip UMD discovery finds for wh/bh.
     const bool umd_discovers_topology = simulator_dir.extension() == ".so" && arch != tt::ARCH::QUASAR;
     std::error_code error;  // An unreadable directory counts as no layout, rather than throwing.
-    if (umd_discovers_topology || std::filesystem::exists(simulator_dir / "ip_layout.yaml", error)) {
+    // A simulation server's directory (UMD sim_server) serves every chip of its host's cluster: open them all, as the
+    // host process would.
+    const bool simulation_server = std::filesystem::exists(simulator_dir / "tt-umd-sim-0.sock", error);
+    if (umd_discovers_topology || simulation_server ||
+        std::filesystem::exists(simulator_dir / "ip_layout.yaml", error)) {
         return {};
     }
     return {0};
@@ -260,6 +242,18 @@ Cluster::Cluster(llrt::RunTimeOptions& rtoptions) : rtoptions_(rtoptions) {
     this->detect_arch_and_target();
 
     this->initialize_device_drivers();
+
+    if (this->target_type_ == tt::TargetDevice::Simulator) {
+        // A simulation server's directory doesn't say whether its host runs ttsim or an RTL build; the served
+        // devices do.
+        const auto chip_ids = this->driver_->get_target_device_ids();
+        auto* simulation_device =
+            chip_ids.empty()
+                ? nullptr
+                : dynamic_cast<umd::SimulationTTDevice*>(this->driver_->get_chip(*chip_ids.begin())->get_tt_device());
+        rtoptions.set_simulation_backend_is_ttsim(
+            simulation_device != nullptr && simulation_device->backend_type() == umd::SimulationBackendType::TTSIM);
+    }
 
     this->initialize_ethernet_cores_router_mode();
 
@@ -438,9 +432,10 @@ void Cluster::assign_mem_channels_to_devices(
 }
 
 void Cluster::get_metal_desc_from_tt_desc() {
-    // UMD uses arch-default soc descriptors on silicon, and on a ttsim image that ships no soc_descriptor.yaml, so
-    // device_descriptor_file_path is empty until we set it on a copy (public field on tt::umd::SocDescriptor) for
-    // metal_SocDescriptor's dram_views YAML load.
+    // UMD leaves device_descriptor_file_path empty when it uses an arch-default soc descriptor (silicon, or a ttsim
+    // image that ships no soc_descriptor.yaml); only then is it set, on a copy (public field on tt::umd::SocDescriptor),
+    // for metal_SocDescriptor's dram_views YAML load. A descriptor UMD loaded from a YAML, as for IP clients'
+    // silicon, keeps its own path.
     std::string default_dram_metadata_yaml;
     if (this->target_type_ == TargetDevice::Silicon || this->target_type_ == TargetDevice::Simulator) {
         default_dram_metadata_yaml = get_soc_description_file(this->arch_, this->target_type_, rtoptions_);
@@ -464,8 +459,8 @@ void Cluster::get_metal_desc_from_tt_desc() {
     }
     for (const auto& id : this->driver_->get_target_device_ids()) {
         tt::umd::SocDescriptor umd_soc = this->driver_->get_soc_descriptor(id);
-        if (this->target_type_ == TargetDevice::Silicon ||
-            (this->target_type_ == TargetDevice::Simulator && umd_soc.device_descriptor_file_path.empty())) {
+        if ((this->target_type_ == TargetDevice::Silicon || this->target_type_ == TargetDevice::Simulator) &&
+            umd_soc.device_descriptor_file_path.empty()) {
             umd_soc.device_descriptor_file_path = default_dram_metadata_yaml;
         }
         std::optional<uint64_t> dram_view_size_limit;
@@ -583,7 +578,12 @@ void Cluster::set_hal(const tt_metal::Hal* hal) {
     umd::BarrierAddressParams barrier_params;
     barrier_params.tensix_l1_barrier_base =
         hal->get_dev_addr(tt_metal::HalProgrammableCoreType::TENSIX, tt_metal::HalL1MemAddrType::BARRIER);
-    barrier_params.dram_barrier_base = hal->get_dev_addr(tt_metal::HalDramMemAddrType::BARRIER);
+    // The HAL gives the DRAM barrier as a bank offset; like every other DRAM address tt-metal hands to UMD, it is
+    // reached through a DRAM view, so add that view's address offset (0 on architectures whose views start at 0).
+    // UMD takes one DRAM barrier for all chips, so view 0 of the first chip's descriptor stands for all of them.
+    const uint64_t dram_view_offset =
+        this->sdesc_per_chip_.empty() ? 0 : this->sdesc_per_chip_.begin()->second.get_address_offset(0);
+    barrier_params.dram_barrier_base = hal->get_dev_addr(tt_metal::HalDramMemAddrType::BARRIER) + dram_view_offset;
 
     barrier_params.eth_l1_barrier_base =
         hal->get_dev_addr(tt_metal::HalProgrammableCoreType::ACTIVE_ETH, tt_metal::HalL1MemAddrType::BARRIER);
@@ -650,6 +650,10 @@ const metal_SocDescriptor& Cluster::get_soc_desc(ChipId chip) const {
             chip);
     }
     return this->sdesc_per_chip_.at(chip);
+}
+
+void Cluster::restrict_metal_dram_cores(ChipId chip, const std::vector<tt::tt_metal::CoreCoord>& translated_cores) {
+    this->sdesc_per_chip_.at(chip).restrict_metal_dram_cores(translated_cores);
 }
 
 void Cluster::generate_virtual_to_umd_coord_mapping() {
@@ -830,8 +834,7 @@ std::unordered_map<int, int> Cluster::get_worker_logical_to_virtual_y(ChipId chi
 int Cluster::get_device_aiclk(const ChipId& chip_id) const {
     // Functional ttsim (.so) clock queries are unreliable; RTL sim uses a directory path and
     // metal/umd unit tests expect a non-zero AICLK (see test_dram_kernels, watcher tests).
-    if (this->target_type_ == TargetDevice::Simulator && rtoptions_.get_simulator_enabled() &&
-        rtoptions_.get_simulator_path().extension() == ".so") {
+    if (this->target_type_ == TargetDevice::Simulator && rtoptions_.is_ttsim_simulator()) {
         return 0;
     }
     return this->driver_->get_chip(chip_id)->get_clock();
@@ -887,7 +890,8 @@ void Cluster::write_dram_vec(
     ChipId device_id,
     int dram_view,
     uint64_t addr,
-    std::optional<tt::umd::IoOrdering> ordering) const {
+    std::optional<tt::umd::IoOrdering> ordering,
+    tt::umd::SysmemBuffer* pinned_src) const {
     const metal_SocDescriptor& desc_to_use = get_soc_desc(device_id);
     TT_FATAL(
         dram_view < desc_to_use.get_num_dram_views(),
@@ -898,7 +902,8 @@ void Cluster::write_dram_vec(
     tt::tt_metal::CoreCoord dram_core_coord = desc_to_use.get_preferred_worker_core_for_dram_view(dram_view, tt_metal::NOC::NOC_0);
     tt_cxy_pair dram_core = tt_cxy_pair(device_id, dram_core_coord.x, dram_core_coord.y);
     size_t offset = desc_to_use.get_address_offset(dram_view);
-    write_core(mem_ptr, sz_in_bytes, tt_cxy_pair(device_id, dram_core.x, dram_core.y), addr + offset, ordering);
+    write_core(
+        mem_ptr, sz_in_bytes, tt_cxy_pair(device_id, dram_core.x, dram_core.y), addr + offset, ordering, pinned_src);
 }
 
 void Cluster::read_dram_vec(void* mem_ptr, uint32_t sz_in_bytes, ChipId device_id, int dram_view, uint64_t addr) const {
@@ -948,7 +953,8 @@ void Cluster::write_core(
     uint32_t sz_in_bytes,
     tt_cxy_pair core,
     uint64_t addr,
-    std::optional<tt::umd::IoOrdering> ordering) const {
+    std::optional<tt::umd::IoOrdering> ordering,
+    tt::umd::SysmemBuffer* pinned_src) const {
     if (sz_in_bytes == 0) {
         return;  // nothing to write
     }
@@ -974,7 +980,31 @@ void Cluster::write_core(
         core_coord.core_type == CoreType::DRAM ? tt::umd::IoOrdering::Relaxed : tt::umd::IoOrdering::Strict);
 
     if (this->use_dma_write(chip_id, sz_in_bytes, addr, resolved_ordering)) {
-        this->driver_->dma_write_to_device(mem_ptr, sz_in_bytes, core.chip, core_coord, addr);
+        const auto* src = static_cast<const uint8_t*>(mem_ptr);
+        const auto* pinned_base = pinned_src != nullptr ? static_cast<const uint8_t*>(pinned_src->get_va()) : nullptr;
+        const bool in_pinned = pinned_base != nullptr && src >= pinned_base &&
+                               src + sz_in_bytes <= pinned_base + pinned_src->get_size();
+        const uint64_t src_iova = in_pinned ? pinned_src->get_iova(static_cast<size_t>(src - pinned_base)) : 0;
+        // The KMD maps UMD's host memory channels to the NOC from address 0 up. A zero-copy DMA whose source IOVA is
+        // below the end of those windows reads the channel instead of the caller's pages, so it takes the bounce
+        // buffer.
+        uint64_t host_channel_windows_end = 0;
+        if (in_pinned) {
+            for (uint32_t channel = 0; channel < this->get_num_host_channels(chip_id); channel++) {
+                host_channel_windows_end += this->get_host_channel_size(chip_id, channel);
+            }
+        }
+        if (in_pinned && src_iova >= host_channel_windows_end) {
+            // The DMA engine reads the caller's pinned pages directly; the call returns once the transfer is done.
+            this->driver_->get_chip(chip_id)->get_tt_device()->dma_write_zero_copy(
+                src_iova,
+                addr,
+                sz_in_bytes,
+                tt_xy_pair{core_coord.x, core_coord.y},
+                tt::umd::get_selected_noc_id());
+        } else {
+            this->driver_->dma_write_to_device(mem_ptr, sz_in_bytes, core.chip, core_coord, addr);
+        }
     } else {
         this->driver_->write_to_device(mem_ptr, sz_in_bytes, core.chip, core_coord, addr, resolved_ordering);
     }

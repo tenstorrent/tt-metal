@@ -558,8 +558,12 @@ def _read_sliding_tail_from_bounded_ring(
         for part in parts:
             if part is not run:
                 part.deallocate(True)
-        tail = ttnn.slice(run, [0, 0, first_row, 0], [1, cache_kv, first_row + take, cache_hd])
-        if tail is not run:
+        # A full-range slice returns the run's own storage, so free the run only after a real crop.
+        window_is_whole_run = first_row == 0 and take == int(run.shape[-2])
+        if window_is_whole_run:
+            tail = run
+        else:
+            tail = ttnn.slice(run, [0, 0, first_row, 0], [1, cache_kv, first_row + take, cache_hd])
             run.deallocate(True)
         if out_dtype is not None and tail.dtype != out_dtype:
             cast = ttnn.typecast(tail, out_dtype)
@@ -1010,8 +1014,19 @@ def _recompute_vision_rows_pair(
         pos = ttnn.from_torch(
             torch.tensor(positions, dtype=torch.int32), device=mesh_device, dtype=ttnn.int32, mesh_mapper=mapper
         )
+        # no K from V (GEMMA4_SDPA_K_FROM_V): it is measured on the pair / group split's decode call only
         share = pair_split_sdpa(
-            q_dec, k_cache, v_cache, pos, table_rows, config, weights, program_config, mesh_config, ccl_manager
+            q_dec,
+            k_cache,
+            v_cache,
+            pos,
+            table_rows,
+            config,
+            weights,
+            program_config,
+            mesh_config,
+            ccl_manager,
+            k_from_v=False,
         )
         q_dec.deallocate(True)
         pos.deallocate(True)
@@ -1051,6 +1066,7 @@ def _sdpa_single_chunk(tt_q, tt_k, tt_v, config, seq_len, sliding_window, comput
                 sliding_window=None,
                 num_heads=int(tt_q.shape[1]),
                 device_grid=sdpa_device_grid(tt_q),
+                masked=True,
             ),
             compute_kernel_config=compute_kernel_config,
         )
@@ -1227,6 +1243,25 @@ def _pair_partner_lse(lse_self, selector, mesh_config, ccl_manager):
     return column
 
 
+PAIR_PREFILL_KCHUNK_ENV = "GEMMA4_KV_PAIR_PREFILL_KCHUNK"
+PAIR_PREFILL_Q_CHUNK = 128  # the q chunk of both pair-split prefill calls (SdpaPrefillSplitK's default)
+
+
+def pair_prefill_k_chunk(tokens: int, page: int, q_chunk: int | None = None) -> int:
+    """K chunk (tokens) of a pair-sharded global layer's prefill SDPA call over ``tokens`` keys held in ``page``-token
+    pages: ``GEMMA4_KV_PAIR_PREFILL_KCHUNK`` (default 128) when it is a multiple of ``page`` that divides ``tokens``
+    and, for a causal call, its ``q_chunk`` (the op's causal rule), else one page. A K chunk may span pages: the prefix
+    call reads the pages through the table, unmasked, and the causal own-chunk call reads the chunk's contiguous keys.
+    A 128-token chunk halves the K-chunk steps (and their softmax rescales) of 64-token pages. One BH chip, 8 Q heads
+    x 4096 rows, head_dim 512, bfp8 K/V, HiFi4: the prefix call over 32K keys 35.5 -> 33.0 ms (torch PCC 0.99994 ->
+    0.99996), over 64K keys 71.9 -> 63.2 ms; the 4096-key causal own-chunk call 4.39 -> 3.72 ms (torch PCC 0.999991 ->
+    0.999995). Read at call time; ``64``: one page per K chunk."""
+    want = int(os.environ.get(PAIR_PREFILL_KCHUNK_ENV, "128"))
+    if want > 0 and want % page == 0 and tokens % want == 0 and (q_chunk is None or q_chunk % want == 0):
+        return want
+    return page
+
+
 def pair_split_prefill_attention(
     tt_q,
     tt_k,
@@ -1248,10 +1283,10 @@ def pair_split_prefill_attention(
     the slot ``logical_table`` names. Each chip:
 
     1. attends its half of the prefix ``[0, chunk_offset)`` with every head of the group, unmasked (every cached key
-       precedes the chunk), read straight from the paged cache, merged over the splits with statistics
-       (``SdpaPrefillSplitK``);
+       precedes the chunk), read straight from the paged cache in K chunks of ``pair_prefill_k_chunk`` (two pages
+       where the page count allows), merged over the splits with statistics (``SdpaPrefillSplitK``);
     2. attends the chunk's own keys, causal: both chips hold the KV head's whole chunk (``tt_k`` / ``tt_v``, viewed as
-       ``page``-token pages through an identity table);
+       ``page``-token pages through an identity table), in K chunks of ``pair_prefill_k_chunk`` within the q chunk;
     3. takes the partner's prefix LSE from the row (``_pair_partner_lse``) and returns its share of the three-way
        merge (``pair_prefill_contribution``).
 
@@ -1277,10 +1312,21 @@ def pair_split_prefill_attention(
     )
     width = int(logical_table.shape[-1])
     table = logical_table if int(logical_table.shape[0]) == 1 else ttnn.slice(logical_table, [row, 0], [row + 1, width])
-    kw = dict(num_kv_heads=1, block_size=page, k_chunk_size=page, compute_kernel_config=ckc)
+    kw = dict(num_kv_heads=1, block_size=page, q_chunk_size=PAIR_PREFILL_Q_CHUNK, compute_kernel_config=ckc)
 
+    prefix_keys = chunk_offset // 2  # this chip's page of every logical block before the chunk
+    k_pre = pair_prefill_k_chunk(prefix_keys, page)
     o_self, st_self = SdpaPrefillSplitK.op(
-        tt_q, k_cache, v_cache, table, 0, causal=False, k_chunks=chunk_offset // (2 * page), merge_stats=True, **kw
+        tt_q,
+        k_cache,
+        v_cache,
+        table,
+        0,
+        causal=False,
+        k_chunks=prefix_keys // k_pre,
+        merge_stats=True,
+        k_chunk_size=k_pre,
+        **kw,
     )
     if table is not logical_table:
         table.deallocate(True)
@@ -1293,7 +1339,10 @@ def pair_split_prefill_attention(
         layout=ttnn.ROW_MAJOR_LAYOUT,
         mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
     )
-    o_chunk, st_chunk, _ = SdpaPrefillSplitK.op(tt_q, fresh[0], fresh[1], ident, 0, splits=1, merge=False, **kw)
+    k_own = pair_prefill_k_chunk(n, page, q_chunk=PAIR_PREFILL_Q_CHUNK)
+    o_chunk, st_chunk, _ = SdpaPrefillSplitK.op(
+        tt_q, fresh[0], fresh[1], ident, 0, splits=1, merge=False, k_chunk_size=k_own, **kw
+    )
     ident.deallocate(True)
 
     lse_self, lse_chunk = _lse_column(st_self), _lse_column(st_chunk)

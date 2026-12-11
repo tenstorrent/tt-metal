@@ -87,8 +87,8 @@ BMC_IP=... BMC_USER=... BMC_PASSWORD=... \
 | Tier | Resets | Tests | Triage | ETH status | QSFP tests | sys-triage | Duration | Use when |
 |---|---|---|---|---|---|---|---|---|
 | `flash` | none | — | — | 2 reads, 30 s apart | — | yes, if installed and BMC credentials set | snapshot + 2 triage reads + 30 s + sys-triage | Quick ETH link health, the unit read as found |
-| `daily` | `tt-smi -r`, `tt-smi -glx_reset`, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + gddr_fast (DRAM_TEST_FAST=1)                | host_side + device_side | — | yes, if installed | — | ~5 min + triage + ~7 min | The scheduled fleet run |
-| `weekly` | `tt-smi -r`, `tt-smi -glx_reset` × 2, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + full gddr matrix (3 DramDeployment tests) + gddr_retention (pytest, ~42 s) + gddr_act_c3 (pytest, ~10.3 min) + didt_matmul_galaxy (pytest, ~5 min); if gddr_act_c3 and gddr_retention passed, `tt-smi -glx_reset`, a snapshot and both again (~12 min), then 3 more rounds of `tt-smi -glx_reset`, a snapshot and gddr_retention (~1.4 min each), so gddr_retention sees 5 boots | host_side + device_side | — | yes, if installed | — | ~39 min + triage + ~7 min | Every test, less often |
+| `daily` | `tt-smi -r`, `tt-smi -glx_reset`, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + gddr_fast (DRAM_TEST_FAST=1) + didt_runner_daily (~7 min) | host_side + device_side | — | yes, if installed | — | ~12 min + triage + ~7 min | The scheduled fleet run |
+| `weekly` | `tt-smi -r`, `tt-smi -glx_reset` × 2, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + full gddr matrix (3 DramDeployment tests) + gddr_retention (pytest, ~42 s) + gddr_act_c3 (pytest, ~10.3 min) + didt_runner_weekly (~18-28 min, up to its 120 min step timeout when ND chips get a VF sweep); if gddr_act_c3 and gddr_retention passed, `tt-smi -glx_reset`, a snapshot and both again (~12 min), then 3 more rounds of `tt-smi -glx_reset`, a snapshot and gddr_retention (~1.4 min each), so gddr_retention sees 5 boots | host_side + device_side | — | yes, if installed | — | ~59 min + triage + ~7 min (up to ~175 min when DIDT screens fail; tier limit 180 min); over the 30-minute fleet wall | Every test, less often |
 | `full` | as `weekly` | as `weekly`, with gddr_act_all (pytest, ~25.5 min) in place of gddr_act_c3, which the retest after the reset runs again too | host_side + device_side | — | yes, if installed | yes, if installed and BMC credentials set | `weekly` + ~30 min + sys-triage | A unit with an issue: everything, for the logs on its DIIM ticket |
 | `pre_bmc_reboot` | none | — | host_side + device_side | — | yes, if installed | yes, if installed and BMC credentials set | snapshot + triage + ~7 min + sys-triage | Collect data before a BMC reboot |
 | `post_bmc_reboot` | none | — | host_side + device_side | — | yes, if installed | yes, if installed and BMC credentials set | snapshot + triage + ~7 min + sys-triage | Collect data after a BMC reboot; for now the same as `pre_bmc_reboot` |
@@ -116,8 +116,8 @@ What each tier runs is defined in one place, `TIERS` in
 reset, the triage tools, and whether the ETH status read, the QSFP tests,
 sys-triage and the ERISC debug dump run. To add a step to a tier, or drop one,
 edit its entry there. The steps it can name are
-defined beside the phase that runs them: gtests in `TESTS` and pytests in
-`PYTESTS` (`diag/device_tests.py`), triage tools in `TRIAGE_TOOLS`
+defined beside the phase that runs them: gtests in `TESTS`, pytests in
+`PYTESTS` and DIDT runner configs in `DIDT_RUNNERS` (`diag/device_tests.py`), triage tools in `TRIAGE_TOOLS`
 (`diag/triage.py`). An unknown name fails at import. The phase order is fixed in
 `diag_runner.run_diag()` and is not a per-tier choice. A new tier also has to be
 added to the tier lists in `run_diag.sh`, `run_diag_docker.sh` and
@@ -148,23 +148,40 @@ which `tests/tt_metal/tt_metal/deployment/sources.cmake` now compiles. Both run
 with `TT_METAL_SLOW_DISPATCH_MODE=1`: fast dispatch to active ethernet cores was
 removed, and under fast dispatch each eth test skips itself and exits 0.
 
+The GDDR tests (`gddr_fast`, `gddr_full`) test 32 MB at offset 0 of each 4 GB
+GDDR controller by default, about 0.8% of it. `--gddr-mbytes N` passes
+`DRAM_TEST_MBYTES=N` to them to test more; the test clamps it to
+4 GB - 16 MB - 2 KB, and run time grows with it. The other knobs the test reads
+(`DRAM_TEST_LOOPS`, `DRAM_TEST_CHUNK_BYTES`, `DRAM_TEST_NOC_MODE`,
+`DRAM_TEST_MAX_CHIPS`) are taken from the caller's environment. Each check's
+`env_overrides` records every one of them that is set, so the report shows what
+a GDDR check actually covered.
+
 A gtest check passes only if at least one of its test cases passed, as a pytest
 check does. A filter that matches nothing (one without the index wildcard, say)
 and a run whose tests all skip both exit 0 having tested nothing, and are
 recorded as FAIL with the `passed` / `failed` / `skipped` counts.
 
-`weekly` and `full` also run `didt_matmul_galaxy`, a pytest-based dI/dt stress
-test: 1000 matmul iterations on the full (8, 4) mesh with a determinism
-re-check every 50, via the repo venv's pytest. Measured ~9 min on a BH galaxy
-(mostly cold bring-up + the 20 output readbacks); bump
-`--didt-workload-iterations` when triaging a suspect unit — a marginal chip
-that passed 1000 iterations failed under a 5000-iteration soak. `--timeout
-1200` overrides the repo-wide 300 s pytest-timeout (too short for this run)
-while still bounding a wedged run in standalone invocations, and
-zero-collected runs are recorded as FAIL, same trap as the zero-match gtest
-filters above. Needs the venv (`./create_venv.sh`) and standard mesh cabling —
-on torus-cabled units set `TT_MESH_GRAPH_DESC_PATH` to the matching descriptor
-or fabric mesh mapping fails.
+`daily` ends with `didt_runner_daily` and `weekly` and `full` with `didt_runner_weekly`: each runs
+[`tests/didt/didt_runner.py`](../../../../tests/didt/README.md) with that tier's config from
+`tests/didt/runner_configs/`. `daily` is the minimal matmul screen (1000 iterations on the full galaxy mesh,
+determinism checked every 50); `weekly` is every DIDT ND/hang screen. A failing screen gets its fallbacks: a rerun
+at `TT_MM_THROTTLE_PERF=5`, and a rerun of each failing chip alone (or, for the per-chip multicast screens, a
+throttled rerun after a hang). The runner resets the galaxy before each of its attempts, which is why it runs after
+the gtests. Its output is `<output dir>/didt_runner_<tier>/LOG_*/status.json`, naming each failing chip by BDF,
+tray and ASIC, and its hung or non-deterministic cores; the check's `details` and `data.status_json` point there.
+The check passes only when the runner exits 0, its `status.json` exists, at least one screen passed and none
+failed or hung; a run that wrote no `status.json` or ran nothing is a FAIL. `passed` / `failed` count screens.
+The step has its own timeout (45 min daily, 120 min weekly): the runner gets SIGTERM, which stops its workloads,
+then SIGKILL.
+
+**Time.** Measured on BH galaxies: `didt_runner_daily` ~7 min when it passes; `didt_runner_weekly` ~28 min when
+every screen passes, plus one full-mesh VF sweep per step with new ND chips (each chip is swept once per run, and all
+sweeping in the run stops at 45 min, `budget_s`). `run_health_check.py`'s tier limits (`TIER_TIMEOUT_MINUTES`:
+weekly and deploy 180 min, full 210 min) cover the weekly step's whole 120-min timeout. `daily` gets 60 min, needed
+only when its screen finds a bad node and the fallbacks run (a throttled rerun, then each failing chip alone). The
+fleet's 30-minute wall does not cover either: the fleet caller must raise its timeout, or a failing unit's report is
+lost with the killed run.
 
 GDDR ACT screen (pytest, `tests/dram/test_dram_act_patterns.py`):
 
@@ -227,7 +244,7 @@ python_env/bin/pytest tests/dram/test_dram_retention.py
 ```
 
 The reset cadence and test set per tier are in `tiers.py`; the gtest filters and
-pytest invocations themselves are `TESTS` / `PYTESTS` in `diag/device_tests.py`.
+pytest and DIDT runner invocations themselves are `TESTS` / `PYTESTS` / `DIDT_RUNNERS` in `diag/device_tests.py`.
 
 ## Triage phase
 
@@ -302,11 +319,12 @@ can't vanish from the console summary.
   32-chip Galaxy they were verified against, `host_side.sh` returned DEGRADED on five
   correctable-AER findings on a unit `device_side.sh` and the rest of the suite called
   healthy. Gating on that from day one would ticket the fleet.
-- Two are held the other way: **`hostside_pcie_aer` and `hostside_kernel_log` record
-  their WARN as PASS** (`TRIAGE_ADVISORY_WARN` in `diag/triage.py`). Both count host
-  state accumulated over a boot, so they WARN on units everything else calls healthy,
-  and one phase WARN is a run WARN. FAIL continues to follow `--triage-gating`; the
-  finding still reaches `details` and `data`, annotated `[advisory: WARN recorded as PASS]`.
+- Three are held the other way: **`hostside_pcie_aer`, `hostside_bridge_aer` and
+  `hostside_kernel_log` record their WARN as PASS** (`TRIAGE_ADVISORY_WARN` in
+  `diag/triage.py`). All three count host state accumulated over a boot, so they WARN
+  on units everything else calls healthy, and one phase WARN is a run WARN. FAIL
+  continues to follow `--triage-gating`; the finding still reaches `details` and
+  `data`, annotated `[advisory: WARN recorded as PASS]`.
 
 The text reports land in `<output_dir>/logs/triage_<tool>.txt`, so
 `collect_run_artifacts()` attaches them to the JIRA ticket with no extra wiring.
@@ -613,7 +631,7 @@ wiring.
 **Budget.** The cage sweep is the dominant cost and the tool self-bounds it at
 its own 600 s `--qsfp-budget`; a full run measures ~7 min. The phase's own
 timeout is 1200 s as a backstop. That has to stay well inside
-`run_health_check.py`'s whole-run `--timeout-minutes` (30, or 75 weekly and 120 full, by default), which
+`run_health_check.py`'s whole-run `--timeout-minutes` (30, or 60 daily, 180 weekly and deploy and 210 full, by default), which
 kills the process group and takes the report with it — so raise it when running
 any tier on a host that has the package.
 
@@ -1005,7 +1023,7 @@ tools/scaleout/exabox/health_check_test_suite/
 │   ├── snapshot.py         # phase 1: tt-smi snapshot capture, BMC FRU inventory
 │   ├── snapshot_checks.py  # phase 1: the checks over a snapshot
 │   ├── resets.py           # phase 2: pre-test reset loop; phase 4: post-test reset
-│   ├── device_tests.py     # phase 3: deployment gtests (TESTS) and pytests (PYTESTS)
+│   ├── device_tests.py     # phase 3: deployment gtests (TESTS), pytests (PYTESTS), DIDT runner (DIDT_RUNNERS)
 │   ├── retest.py           # phase 3b: test -> reset -> snapshot -> test for Tier.retest, a round per extra boot
 │   ├── external.py         # ingesting checks written by external tools
 │   ├── triage.py           # phase 5: kmd_triage tools (TRIAGE_TOOLS)

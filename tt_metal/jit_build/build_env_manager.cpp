@@ -108,6 +108,9 @@ uint64_t compute_build_key(const JitDeviceConfig& config, const llrt::RunTimeOpt
     hasher.update(static_cast<uint32_t>(config.l1_banks_form_selector_run));
 
     hasher.update(rtoptions.get_compile_hash_string());
+    if (config.arch == tt::ARCH::QUASAR) {
+        hasher.update(rtoptions.get_riscv_pmc_dm_hash_string());
+    }
 
     return hasher.digest();
 }

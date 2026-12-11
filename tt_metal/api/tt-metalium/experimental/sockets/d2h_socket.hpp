@@ -153,12 +153,49 @@ public:
      * performs and writes the socket metadata directly to `external_config.address`
      * on the sender core. Intended for callers that need their sender-core L1 to
      * be off-allocator (e.g. cores not present in the L1 bank table).
+     *
+     * The metadata is written directly, not through a command queue, so earlier writes
+     * into the region must complete before construction.
+     *
+     * Construction is not collective. Only the rank owning sender_core sets up the host
+     * side; on other ranks the socket behaves as a non-owning standard socket.
      */
     D2HSocket(
         const std::shared_ptr<MeshDevice>& mesh_device,
         const MeshCoreCoord& sender_core,
         uint32_t fifo_size,
         ExternalConfigBuffer external_config,
+        ProcessScope scope = ProcessScope::CrossProcess);
+
+    /**
+     * @brief Constructs a D2HSocket for a Tensix sender whose config buffer sits inside an L1 buffer the caller
+     *        allocated.
+     *
+     * Behaves as the ExternalConfigBuffer constructor, with the config buffer at `l1_offset` of `l1_buffer` on
+     * sender_core: required_config_buffer_size() bytes there. One buffer can hold sockets on several chips of the
+     * mesh, and sockets of either direction side by side on one core at different offsets.
+     *
+     * `l1_buffer` must be a sharded L1 buffer of `mesh_device` with a shard on sender_core's core, allocated in
+     * lockstep or per core; the socket uses its address on sender_core's chip. The socket does not own the buffer: it
+     * must stay allocated while the socket or any connector attached to it lives.
+     *
+     * Construction is not collective, as with ExternalConfigBuffer. Only the rank owning sender_core sets up the host
+     * side and resolves the buffer's address on that chip; another rank's socket reports the buffer's address on the
+     * first chip that rank drives.
+     *
+     * @param mesh_device The mesh device containing the sender core; `l1_buffer`'s device.
+     * @param sender_core The Tensix core (device + logical core) that sends data.
+     * @param fifo_size Size of the circular FIFO buffer in bytes. Must be PCIe-aligned.
+     * @param l1_buffer The caller's L1 buffer.
+     * @param l1_offset L1-aligned offset of the config buffer in `l1_buffer`'s shard on sender_core.
+     * @param scope CrossProcess or InProcess, as for the standard constructor.
+     */
+    D2HSocket(
+        MeshDevice& mesh_device,
+        const MeshCoreCoord& sender_core,
+        uint32_t fifo_size,
+        const MeshBuffer& l1_buffer,
+        uint32_t l1_offset = 0,
         ProcessScope scope = ProcessScope::CrossProcess);
 
     /**

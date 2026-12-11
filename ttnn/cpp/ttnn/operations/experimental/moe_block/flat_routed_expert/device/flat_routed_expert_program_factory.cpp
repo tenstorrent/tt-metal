@@ -16,7 +16,7 @@
 #include <map>
 #include <string>
 
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/legacy/circular_buffer.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
@@ -25,6 +25,7 @@
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include "ttnn/tensor/tensor_utils.hpp"
 #include <unordered_map>
 
 namespace ttnn::operations::experimental::moe_block::flat_routed_expert {
@@ -130,7 +131,8 @@ FlatProgramHandles add_flat_routed_expert_program(
     tt::tt_metal::distributed::MeshDevice& mesh_device,
     const FlatRoutedExpertConfig& cfg,
     const FlatRoutedExpertPlan& p,
-    const FlatRoutedExpertInputs& t) {
+    const FlatRoutedExpertInputs& t,
+    ttsl::optional_reference<const tt::tt_metal::MeshTensor> y_table) {
     using namespace tt::tt_metal;
     auto* device = &mesh_device;
     FlatProgramHandles sv;
@@ -193,7 +195,8 @@ FlatProgramHandles add_flat_routed_expert_program(
     // arrived (cut-through: the next core need not wait for the whole block). The forwarder runs on the
     // gate/up NCRISC on NOC0 (gate_up_x_forwarder.cpp), the receiver on the BRISC on NOC1 (gate_up_core_reader.cpp).
     // (a piece is one NoC write into L1: its size a multiple of the L1 alignment)
-    const uint32_t l1_align = tt::tt_metal::hal::get_l1_alignment();
+    const auto props = tt::tt_metal::experimental::get_device_properties(mesh_device);
+    const uint32_t l1_align = props.node_local_mem_alignment();
     const auto aligned = [&](uint32_t n) { return x_bytes % n == 0 && (x_bytes / n) % l1_align == 0; };
     // Pieces a block: one a row tile when the x path is split by row pass (XR < MT: fewer, larger pieces than 4 a
     // block, so the pieces in flight carry more bytes: GLM-5.3 4x4 M 320 1055 vs 1192 us with 4 a 2-row block); else
@@ -266,7 +269,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     // ---- compile-time options (kernels/flat_options.hpp) ----
     // (the schedule page and one scratch buffer: the plan's sizes, flat_routed_expert_plan.hpp)
     const uint32_t meta_bytes = flat_schedule_page_bytes(E);
-    const uint32_t dyn_half = flat_schedule_scratch_bytes(p.global_experts, E);
+    const uint32_t dyn_half = flat_schedule_scratch_bytes(p.global_experts, E, props.dram_alignment());
     const uint32_t nreg_gu = p.gate_up_weight_ring_blocks / p.gate_up_k_blocks;
     bool dn_reg = PIN != 0;
     for (uint32_t d = 0; d < ND && dn_reg; ++d) {
@@ -404,15 +407,15 @@ FlatProgramHandles add_flat_routed_expert_program(
     };
     // Every data-movement kernel's positional compile-time args are the op's DRAM tensors' accessor args (a
     // TensorAccessorArgs chain is offset-based; every other compile-time arg is named), in flat_accessors.hpp's order:
-    // x, y, counts, regions, expert ids, token index, the combine's y-row tables (the last two interleaved DRAM
-    // placeholders when this program has none).
+    // x, y, counts, regions, expert ids, token index, the combine's y-row table. A program without a token index or
+    // table gets a placeholder, built from no buffer, in its place.
     std::vector<uint32_t> acc_ct;
     for (const Tensor* tensor : {&t.x, &t.output, &t.counts, &t.regions, &t.global_expert_ids}) {
         TensorAccessorArgs(*tensor->buffer()).append_to(acc_ct);
     }
-    (t.token_index ? TensorAccessorArgs(*t.token_index->buffer()) : TensorAccessorArgs::create_dram_interleaved())
-        .append_to(acc_ct);
-    TensorAccessorArgs::create_dram_interleaved().append_to(acc_ct);
+    TensorAccessorArgs(ttnn::as_optional_mesh_tensor(t.token_index)).append_to(acc_ct);
+    TT_FATAL(!cfg.y_l1 || y_table.has_value(), "flat_routed_expert: y_l1 needs the combine's row table");
+    TensorAccessorArgs(y_table).append_to(acc_ct);
     auto dm = [&](const std::string& name,
                   const std::vector<CoreCoord>& cores,
                   DataMovementProcessor proc,
@@ -945,7 +948,7 @@ FlatRoutedExpertProgramFactory::cached_mesh_workload_t FlatRoutedExpertProgramFa
                 .offset = patch.offset});
         }
         addresses.arena_cbs = arena_backed_cbs(desc, t.arena.buffer());
-        tt::tt_metal::Program program(desc);
+        tt::tt_metal::Program program(mesh_device, desc);
         write_program_addresses(program, addresses, flat_source_addresses(t), t.arena.buffer());
         workload.add_program(range, std::move(program));
         shared.emplace(range, std::move(addresses));

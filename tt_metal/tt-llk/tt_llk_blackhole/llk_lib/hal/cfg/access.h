@@ -108,7 +108,7 @@ inline __attribute__((always_inline)) std::uint32_t read_word()
 {
     constexpr const Field& F = detail::word_anchor<Anchor>;
     static_assert(A == Access::MMIO, "value-returning CFG reads require Access::MMIO");
-    static_assert(static_cast<std::uint32_t>(S) < F.count, "section index out of range for this register");
+    static_assert(hal::to_underlying(S) < F.count, "section index out of range for this register");
     static_assert(WordOffset < detail::anchor_word_limit(F, S), "CFG word offset extends past its anchor field");
 
     constexpr std::uint64_t addr       = std::uint64_t {F.addr32(S)} + WordOffset;
@@ -163,7 +163,7 @@ inline __attribute__((always_inline)) void read(hal::Gpr<GprIndex>)
     static_assert(GprIndex < hal::detail::GprCount, "RDCFG GPR index must be in [0, 63]");
     static_assert(F.scope == RegisterScope::State, "RDCFG cannot read thread CFG (SETC16) fields");
     static_assert(F.width <= 32, "field wider than 32b cannot be selected through a single CFG word");
-    static_assert(static_cast<std::uint32_t>(S) < F.count, "section index out of range for this register");
+    static_assert(hal::to_underlying(S) < F.count, "section index out of range for this register");
     static_assert(F.shamt(S) + F.width <= 32, "field crosses a CFG word boundary");
     static_assert(F.addr32(S) < detail::StateCfgWordCount, "CFG read source lies outside the state bank");
 
@@ -202,7 +202,7 @@ inline __attribute__((always_inline)) void write(const std::uint32_t value)
 {
     static_assert(A == Access::MMIO || A == Access::TensixCfgUnit, "value-backed cfg::write requires Access::MMIO or Access::TensixCfgUnit");
     static_assert(F.width <= 32, "field wider than 32b cannot be written through a single value");
-    static_assert(static_cast<std::uint32_t>(S) < F.count, "section index out of range for this register");
+    static_assert(hal::to_underlying(S) < F.count, "section index out of range for this register");
 
     constexpr std::uint32_t cfg_word_addr = F.addr32(S);
     LLK_ASSERT(value <= detail::max_field_value(F.width), "value exceeds field width");
@@ -265,7 +265,7 @@ inline __attribute__((always_inline)) void write()
 {
     static_assert(A == Access::TensixCfgUnit, "compile-time instruction emission requires Access::TensixCfgUnit");
     static_assert(F.width <= 32, "field wider than 32b cannot be written through a single value");
-    static_assert(static_cast<std::uint32_t>(S) < F.count, "section index out of range for this register");
+    static_assert(hal::to_underlying(S) < F.count, "section index out of range for this register");
     static_assert(Value <= ((std::uint64_t {1} << F.width) - 1u), "value exceeds field width");
 
     detail::write_word<F.scope, F.addr32(S), F.mask(S), Value << F.shamt(S)>();
@@ -438,7 +438,7 @@ public:
     {
         static_assert(F.scope == RegisterScope::State, "RISC writes target state CFG; use Access::TensixCfgUnit for thread CFG");
         static_assert(F.width <= 32, "field wider than 32b cannot be written through a single value");
-        static_assert(static_cast<std::uint32_t>(S) < F.count, "section index out of range for this register");
+        static_assert(hal::to_underlying(S) < F.count, "section index out of range for this register");
 
         LLK_ASSERT(value <= detail::max_field_value(F.width), "value exceeds field width");
         detail::write_word<Access::MMIO, F.scope, F.addr32(S), F.shamt(S), F.mask(S)>(value, words_);
@@ -482,7 +482,7 @@ public:
         constexpr std::size_t count = sizeof...(Fields);
         static_assert(count >= 2, "write_indexed selects between at least two fields; use write for one");
         static_assert(((Fields.scope == RegisterScope::State) && ...), "RISC writes target state CFG; use Access::TensixCfgUnit for thread CFG");
-        static_assert(((static_cast<std::uint32_t>(S) < Fields.count) && ...), "section index out of range for this register");
+        static_assert(((hal::to_underlying(S) < Fields.count) && ...), "section index out of range for this register");
         static_assert(((Fields.width <= 32) && ...), "field wider than 32b cannot be written through a single value");
 
         constexpr std::array<std::uint32_t, count> words {Fields.addr32(S)...};
@@ -554,7 +554,7 @@ inline __attribute__((always_inline)) void add_scratch()
 {
     constexpr const Field& F = detail::word_anchor<Anchor>;
     static_assert(F.scope == RegisterScope::State, "add_scratch requires a state-CFG destination");
-    static_assert(static_cast<std::uint32_t>(S) < F.count, "section index out of range for this register");
+    static_assert(hal::to_underlying(S) < F.count, "section index out of range for this register");
     static_assert(F.shamt(S) == 0 && F.mask(S) == 0xffffffffu, "add_scratch requires a field covering a whole 32-bit CFG word");
     static_assert(F.addr32(S) < detail::StateCfgWordCount, "CFG write destination lies outside its register scope");
 

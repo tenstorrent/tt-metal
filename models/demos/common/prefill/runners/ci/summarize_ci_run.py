@@ -6,6 +6,7 @@ import math
 import os
 import re
 import statistics
+import sys
 
 _KV = re.compile(r"slot\s+(\d+)\s+layer\s+(\d+)\s+KV PCC:\s+nope=([-\d.]+)\s+pe=([-\d.]+)")
 _GQA = re.compile(r"layer\s+(\d+):\s+K=([-\d.]+)\s+V=([-\d.]+)")
@@ -16,34 +17,79 @@ _CHUNK_RETIRE = re.compile(
 )
 # One entry of a CHUNK_RETIRE line's layers= field: layers [a, b) acked t ms after the chunk's first ack.
 _LAYER_ACK = re.compile(r"(\d+)-(\d+)@([\d.]+)")
-# A runner rank's start-up line: the layers [lo, hi) its pipeline stage owns.
-_RANK_LAYERS = re.compile(r"\[pp rank (\d+)/(\d+)\] .*?layers=\[(\d+), (\d+)\)")
+# A runner rank's start-up line: its pipeline stage (when logged) and the layers [lo, hi) that stage owns. A stage can
+# span several ranks (a [RING,RING] seam stage runs on two hosts, one rank each), all logging the same layers.
+_RANK_LAYERS = re.compile(r"\[pp rank (\d+)/(\d+)\] (?:stage=(\d+)/(\d+) )?.*?layers=\[(\d+), (\d+)\)")
 # A stage whose acks are closer than this apart (median gap) acked as a batch, not layer by layer: the producer
 # drains a batch in well under a millisecond, while a layer takes several.
 _MIN_LAYER_ACK_GAP_S = 0.5e-3
-# Each runner rank's start-up line (prefill_runner.py).
+# Each runner rank's start-up line (prefill_runner.py). A looped model's rank also logs the pass positions [plo, phi)
+# it runs, which can exceed its layers (a layer run in several loop passes).
 _RANK_SETUP = re.compile(
-    r"\[pp rank (?P<rank>\d+)/(?P<ranks>\d+)\] mesh=\((?P<rows>\d+), (?P<cols>\d+)\) "
+    r"\[pp rank (?P<rank>\d+)/(?P<ranks>\d+)\] (?:stage=(?P<stage>\d+)/(?P<stages>\d+) host_rank=\d+ )?"
+    r"mesh=\((?P<rows>\d+), (?P<cols>\d+)\) "
+    r"(?:passes=\[(?P<plo>\d+), (?P<phi>\d+)\) loop_passes=\([\d, ]*\) )?"
     r"layers=\[(?P<lo>\d+), (?P<hi>\d+)\) .*?chunk_size=(?P<chunk>\d+) forward_chunks=(?P<cpf>\d+) "
     r"max_seq_len=\d+ num_users=(?P<users>\d+) "
     r"sp=(?P<sp>\d+) tp=(?P<tp>\d+) sp_axis=(?P<axis>\d+) traced=(?P<traced>[01])"
 )
+
+# The runner's PREFILL_D2D_TIMING line (prefill_runner._D2DStageClock): rank-clock seconds of three device points per
+# chunk. slot=- marks the shutdown sentinel, whose post ends the last chunk.
+_D2D_TIMING = re.compile(
+    r"\[pp rank (\d+)\] D2D_TIMING c=(\d+) slot=(-|\d+) start=(-|\d+) post=([\d.]+) recv=([\d.]+) free=([\d.]+)"
+)
+# The rank's stage, as the runner prints it at startup: its pipeline stage and host within it, then a looped model's
+# pass positions, then its layers.
+_RANK_STAGE = re.compile(
+    r"\[pp rank (\d+)/\d+\] (?:stage=\d+/\d+ host_rank=\d+ )?mesh=.*? "
+    r"((?:passes=\[\d+, \d+\) loop_passes=\([\d, ]*\) )?layers=\[\d+, \d+\))"
+)
+
+# The runner's line when a rank has built its stage and entered its request loop.
+_RANK_READY = re.compile(r"\[pp rank (\d+)\] setup complete, entering request loop")
+
+# The last rank's output check on a perf-only leg (deepseek_v3_d_p/tt/runners/output_check.py).
+_OUTPUT_CHECK = re.compile(r"\[pp rank (\d+)\] OUTPUT_FINITE_CHECK (ok|FAIL)")
 
 # Chunks spanned by a throughput probe. A single chunk can run half again as long as its neighbours,
 # so one interval is too noisy to be a rate; eight is still under 5% of the shortest measured request.
 _TPUT_WINDOW = 8
 
 
-def _iter_lines(root):
+def _log_files(root):
+    # Every file under the root, whatever its name: OpenMPI's --output-filename writes rank.N/{stdout,stderr} on some
+    # builds and flat <prefix>.<job>@1.N.{out,err} files on others (the SC4 runners).
     for dirpath, _dirs, files in os.walk(root):
         for name in sorted(files):
-            path = os.path.join(dirpath, name)
-            try:
-                with open(path, errors="replace") as fh:
-                    for line in fh:
-                        yield line
-            except OSError:
-                continue
+            yield os.path.join(dirpath, name)
+
+
+def _iter_lines(root):
+    for path in _log_files(root):
+        try:
+            with open(path, errors="replace") as fh:
+                for line in fh:
+                    yield line
+        except OSError:
+            continue
+
+
+def ready_ranks(root):
+    """(rank-log files under root, distinct runner ranks that logged entering their request loop)."""
+    files = sum(1 for _ in _log_files(root))
+    ranks = {m.group(1) for line in _iter_lines(root) if (m := _RANK_READY.search(line))}
+    return files, len(ranks)
+
+
+def output_check_verdicts(root):
+    """{runner rank: 'ok' or 'FAIL'} of every output-check verdict line under root (a FAIL wins over an ok)."""
+    verdicts = {}
+    for line in _iter_lines(root):
+        if m := _OUTPUT_CHECK.search(line):
+            rank = int(m.group(1))
+            verdicts[rank] = "FAIL" if "FAIL" in (verdicts.get(rank), m.group(2)) else "ok"
+    return verdicts
 
 
 def _pcc_matrix(root):
@@ -160,15 +206,184 @@ def _spans_from_logs(root, real_chunks):
     return spans[-real_chunks:] if real_chunks > 0 else spans
 
 
+def _probes(n, chunk_size, probe_chunks, offsets, *, skip_first_chunk=False):
+    """[(label, chunk)]: the launcher's probe chunks within the n measured ones, else the chunks holding `offsets`."""
+    if probe_chunks is None:
+        picked = {max(0, min(n - 1, tok // chunk_size)) for tok in offsets}
+    else:
+        picked = {d for d in probe_chunks if 0 <= d < n}
+    if skip_first_chunk:
+        picked.discard(0)
+    picked = sorted(picked)
+    toks = [(d + 1) * chunk_size for d in picked]
+    labels = [f"@{round(t / 1048576)}M" if t >= 1048576 else f"@{round(t / 1024)}k" for t in toks]
+    if len(set(labels)) != len(labels):
+        labels = [f"@{t}" for t in toks]
+    return list(zip(labels, picked))
+
+
+def _stage_records(root, real_chunks, chunk_size):
+    """{rank: [(post, recv, free)]} for the measured request's chunks plus the shutdown record that ends the last,
+    and {rank: its stage text}. A rank's records are its last real_chunks chunks, which must be the request's chunks
+    in order (start = index x chunk_size); a rank that does not show that is left out, with a note."""
+    raw, stages, notes = {}, {}, []
+    for line in _iter_lines(root):
+        m = _D2D_TIMING.search(line)
+        if m:
+            rank, c = int(m.group(1)), int(m.group(2))
+            start = None if m.group(4) == "-" else int(m.group(4))
+            raw.setdefault(rank, {})[c] = (start, float(m.group(5)), float(m.group(6)), float(m.group(7)))
+            continue
+        m = _RANK_STAGE.search(line)
+        if m:
+            stages[int(m.group(1))] = m.group(2)
+    records = {}
+    for rank, by_c in sorted(raw.items()):
+        rows = [by_c[c] for c in sorted(by_c)]
+        if not rows or rows[-1][0] is not None:
+            notes.append(f"rank {rank}: no shutdown record, so its last chunk has no end; left out")
+            continue
+        measured = rows[-1 - real_chunks : -1] if real_chunks > 0 else rows[:-1]
+        if [r[0] for r in measured] != [i * chunk_size for i in range(len(measured))] or (
+            real_chunks > 0 and len(measured) != real_chunks
+        ):
+            notes.append(f"rank {rank}: its last {real_chunks} chunks are not the request's in order; left out")
+            continue
+        records[rank] = [r[1:] for r in measured] + [rows[-1][1:]]
+    return records, stages, notes
+
+
+def _median(values):
+    s = sorted(v for v in values if v is not None)
+    if not s:
+        return None
+    return s[len(s) // 2] if len(s) % 2 else 0.5 * (s[len(s) // 2 - 1] + s[len(s) // 2])
+
+
+def _stage_metrics(records, stages, notes, chunk_size, probe_chunks=None):
+    """Per-stage chunk times and per-boundary D2D transfer times from the runners' D2D_TIMING lines.
+
+    Every quantity is a difference of one rank's own stamps, so no cross-host clock enters. For chunk i on rank r
+    (post/recv/free as prefill_runner._D2DStageClock defines them; i+1 is the next chunk, or the shutdown record):
+      fwd   = post(i+1) - free(i)    the stage's forward and send hand-off: its compute per chunk
+      cycle = post(i+1) - post(i)    the rank's period: fwd plus the receive and the lease fence
+      recv  = recv(i) - post(i)      receive side: waiting for the upstream send, then the transfer (rank > 0)
+      send  = free(i+1) - post(i+1)  send side: waiting for the downstream grant, then the transfer, then the fence;
+                                     it also holds the next chunk's receive (rank < last)
+    A boundary's transfer for chunk i is min(sender's send, receiver's recv): each side is the transfer plus a wait
+    for the other side, and at most one side waits, so the smaller is the transfer (an upper bound if both waited).
+    Each probe is the median over the chunks d-4..d+4."""
+    if not records:
+        return [], {}
+    n = min(len(rows) - 1 for rows in records.values())
+    ranks = sorted(records)
+    last = max(ranks)
+
+    def per_chunk(rank):
+        rows = records[rank]
+        out = []
+        for i in range(n):
+            (post, recv, free), (post_next, _, free_next) = rows[i], rows[i + 1]
+            out.append(
+                {
+                    "fwd": (post_next - free) * 1000.0,
+                    "cycle": (post_next - post) * 1000.0,
+                    "recv": (recv - post) * 1000.0 if rank > 0 else None,
+                    "send": (free_next - post_next) * 1000.0 if rank < last else None,
+                }
+            )
+        return out
+
+    chunks = {rank: per_chunk(rank) for rank in ranks}
+    window = _TPUT_WINDOW // 2
+    probes = _probes(n, chunk_size, probe_chunks, (0, 50000, n * chunk_size // 2, (n - 1) * chunk_size))
+    rec = {"stage": {}, "d2d_stage_ms": {}, "boundary_ms": {}}
+    out = [
+        "==================== per-stage chunk time and D2D boundary transfer (runner D2D_TIMING) ===================="
+    ]
+    out.append(
+        "each value is one rank's own clock (no cross-host clock); median over chunks d-4..d+4 of the measured request"
+    )
+    out.append("fwd = stage compute per chunk (lease fence passed -> its forward and send hand-off done)")
+    out.append("cycle = the rank's period; recv / send = receive / send side of its inbound / outbound boundary")
+    for note in notes:
+        out.append(f"note: {note}")
+    for rank in ranks:
+        rec["stage"][str(rank)] = stages.get(rank, "")
+        out.append(f"rank {rank}: {stages.get(rank, '(stage line not found)')}")
+    out.append(
+        f"{'rank':>4}  {'probe':>8}  {'chunk':>5}  {'fwd ms':>9}  {'cycle ms':>9}  {'recv ms':>9}  {'send ms':>9}"
+    )
+    fmt = lambda v: f"{v:>9.3f}" if v is not None else f"{'-':>9}"  # noqa: E731
+    for rank in ranks:
+        cells = rec["d2d_stage_ms"].setdefault(str(rank), {})
+        for label, d in probes:
+            span = chunks[rank][max(0, d - window) : d + window + 1]
+            cell = {key: _median(c[key] for c in span) for key in ("fwd", "cycle", "recv", "send")}
+            cells[label] = {k: v for k, v in cell.items() if v is not None}
+            out.append(
+                f"{rank:>4}  {label:>8}  {d:>5}  {fmt(cell['fwd'])}  {fmt(cell['cycle'])}  {fmt(cell['recv'])}  "
+                f"{fmt(cell['send'])}"
+            )
+    out.append("boundary transfer per chunk = min(sender's send, receiver's recv); median over chunks d-4..d+4")
+    out.append(f"{'boundary':>8}  {'probe':>8}  {'chunk':>5}  {'send ms':>9}  {'recv ms':>9}  {'transfer':>9}")
+    for src in ranks:
+        dst = src + 1
+        if dst not in chunks:
+            continue
+        cells = rec["boundary_ms"].setdefault(f"{src}->{dst}", {})
+        for label, d in probes:
+            lo, hi = max(0, d - window), d + window + 1
+            send = [c["send"] for c in chunks[src][lo:hi]]
+            recv = [c["recv"] for c in chunks[dst][lo:hi]]
+            cell = {
+                "send": _median(send),
+                "recv": _median(recv),
+                "transfer": _median(min(s, r) for s, r in zip(send, recv)),
+            }
+            cells[label] = cell
+            out.append(
+                f"{src:>3}->{dst:<3}  {label:>8}  {d:>5}  {fmt(cell['send'])}  {fmt(cell['recv'])}  "
+                f"{fmt(cell['transfer'])}"
+            )
+    return out, rec
+
+
 def _stage_ranges(root):
-    """Each pipeline stage's layers [lo, hi), in stage order; [] unless every runner rank logged them."""
+    """Each pipeline stage's layers [lo, hi), in stage order, once per stage; [] unless every runner rank logged them,
+    or for a looped model: a rank's loop passes ack under ids other than its layers (pass_schedule.loop_ack_id).
+
+    A stage run by several ranks (a [RING,RING] seam stage: two hosts, one rank each) is one stage: its ranks log the
+    same layers, and timing it once per rank would count its work twice. The rank line's stage= groups them; without
+    it, ranks in a row with the same layers are one stage (two stages never own the same layers)."""
     ranks, num_ranks = {}, 0
     for line in _iter_lines(root):
         m = _RANK_LAYERS.search(line)
         if m:
-            ranks[int(m[1])] = (int(m[3]), int(m[4]))
+            if " passes=[" in line:
+                return []
+            stage = (int(m[3]), int(m[4])) if m[3] is not None else None
+            ranks[int(m[1])] = (stage, int(m[5]), int(m[6]))
             num_ranks = int(m[2])
-    return [ranks[r] for r in range(num_ranks)] if sorted(ranks) == list(range(num_ranks)) else []
+    if sorted(ranks) != list(range(num_ranks)):
+        return []
+    tagged = [stage is not None for stage, _lo, _hi in ranks.values()]
+    if any(tagged) and not all(tagged):
+        return []  # (some rank lines name their stage and some do not: no stage split to trust)
+    if all(tagged):
+        seen, declared = {}, {stage[1] for stage, _lo, _hi in ranks.values()}
+        for stage, lo, hi in ranks.values():
+            if seen.setdefault(stage[0], (lo, hi)) != (lo, hi):
+                return []  # (a stage's ranks disagree on its layers)
+        if len(declared) != 1 or sorted(seen) != list(range(declared.pop())):
+            return []  # (the ranks disagree on the stage count, or a declared stage has no rank)
+        return [seen[k] for k in sorted(seen)]
+    out = []
+    for r in range(num_ranks):
+        _stage, lo, hi = ranks[r]
+        if not out or out[-1] != (lo, hi):
+            out.append((lo, hi))
+    return out
 
 
 def _stage_timing(acks, stages):
@@ -176,8 +391,11 @@ def _stage_timing(acks, stages):
 
     Working ms is the stage's first to last layer ack, scaled to all its layers (the first ack's layers count at the
     others' average). Both acks come from the stage's own layers, so a queue in front of it or a busy stage after it
-    does not move them. Only the trunk layers count (an MTP level's acks are outside every stage). NaN when the acks
-    do not show when the stage started: acked as a batch, or in one ack."""
+    does not move them. NaN when the acks do not show when the stage started: acked as a batch, or in one ack.
+
+    The last stage's time also covers its auxiliary tail: acks past the last trunk layer (an MTP level, which acks
+    once per decode level; a DFlash tail), from the trunk's last ack to the tail's last ack, counted once whatever the
+    number of tail acks. Its ms a layer in the per-stage table therefore divides trunk plus tail by the trunk layers."""
     out = []
     for lo, hi in stages:
         own = [(a, b, t) for a, b, t in acks if lo <= a < hi]
@@ -190,25 +408,29 @@ def _stage_timing(acks, stages):
         spread = hi - lo > first_layers and statistics.median(gaps) >= _MIN_LAYER_ACK_GAP_S
         work = (times[-1] - first) * (hi - lo) / (hi - lo - first_layers) * 1000.0 if spread else math.nan
         out.append((work, times[-1]))
+    # The auxiliary tail (see above) is the last stage's work too: trunk's last ack -> tail's last ack, once.
+    tail = [t for a, _b, t in acks if a >= stages[-1][1]]
+    if out and tail and max(tail) > out[-1][1]:
+        work, last = out[-1]
+        out[-1] = (work + (max(tail) - last) * 1000.0, max(tail))
     return out
 
 
 def _stage_times(spans, stages, cpf):
-    """Per forward, keyed by its last chunk: ([working ms per stage, per chunk], queued ms, latency ms); {} when no
-    forward splits by stage.
+    """Per forward, keyed by its last chunk: ([working ms per stage, per chunk], queued ms, latency ms), and whether
+    any forward splits by stage.
 
     A packed forward's stage time is divided by its real chunk count. queued sums, over stages k >= 1, how long stage
     k was still busy with the previous forward after stage k-1 finished this one; a queue before stage 0 is not seen.
-    latency is the forward's first to last layer ack, over all its chunks. A forward that does not split has NaN stage
-    times and queued,
-    as has the next forward's queued."""
+    latency is the forward's first to last layer ack, over all its chunks; it needs no stages, so a looped model (no
+    stage split, _stage_ranges) has it too. A forward that does not split has NaN stage times and queued, as has the
+    next forward's queued."""
     ends = [i for i in range(len(spans)) if (i + 1) % cpf == 0 or i == len(spans) - 1]
     timing = {i: _stage_timing(spans[i][3], stages) for i in ends} if stages else {}
-    if not any(timing.values()):
-        return {}
+    split = any(timing.values())
     out, prev = {}, None
     for j, i in enumerate(ends):
-        t = timing[i]
+        t = timing.get(i)
         first = min(span[0] for span in spans[(ends[j - 1] + 1 if j else 0) : i + 1])
         latency = (spans[i][1] - first) * 1000.0
         if t is None:
@@ -223,7 +445,7 @@ def _stage_times(spans, stages, cpf):
             chunks = i - (ends[j - 1] if j else -1)
             out[i] = ([work / chunks for work, _last in t], queued, latency)
         prev = t
-    return out
+    return out, split
 
 
 def _finite_median(xs):
@@ -243,11 +465,20 @@ def _setup_from_logs(root):
     if not ranks:
         return ""
     g = ranks[min(ranks)]
+    # (once per stage: a stage's ranks own the same layers; a log without stage= groups ranks by their layers. A
+    # looped stage counts the pass positions it runs.)
+    per_stage = {}
+    for _, r in sorted(ranks.items()):
+        lo, hi = (int(r["plo"]), int(r["phi"])) if r["plo"] is not None else (int(r["lo"]), int(r["hi"]))
+        key = int(r["stage"]) if r["stage"] is not None else (lo, hi)
+        per_stage.setdefault(key, hi - lo)
+    counts = list(per_stage.values())
+    num_stages = int(g["stages"]) if g.get("stages") is not None else len(per_stage)
+    on_ranks = f" on {g['ranks']} ranks" if str(num_stages) != g["ranks"] else ""  # (seam stages: more ranks)
     stages = (
-        f"{g['ranks']} stage{'s' if g['ranks'] != '1' else ''} x [{g['rows']},{g['cols']}]"
+        f"{num_stages} stage{'s' if num_stages != 1 else ''}{on_ranks} x [{g['rows']},{g['cols']}]"
         f" (SP{g['sp']} on mesh axis {g['axis']}, TP{g['tp']})"
     )
-    counts = [int(r["hi"]) - int(r["lo"]) for _, r in sorted(ranks.items())]
     layers = f"{sum(counts)} layers" + (f" as {'+'.join(map(str, counts))}" if len(counts) > 1 else "")
     if len(ranks) < int(g["ranks"]):
         layers += f" ({len(ranks)} of {g['ranks']} ranks reported)"
@@ -282,18 +513,7 @@ def _perf_metrics(spans, chunk_size, pipeline_ranks, probe_chunks=None, chunks_p
     }
 
     def probes(offsets, *, skip_first_chunk=False):
-        if probe_chunks is None:
-            picked = {max(0, min(n - 1, tok // chunk_size)) for tok in offsets}
-        else:
-            picked = {d for d in probe_chunks if 0 <= d < n}
-        if skip_first_chunk:
-            picked.discard(0)
-        picked = sorted(picked)
-        toks = [(d + 1) * chunk_size for d in picked]
-        labels = [f"@{round(t / 1048576)}M" if t >= 1048576 else f"@{round(t / 1024)}k" for t in toks]
-        if len(set(labels)) != len(labels):
-            labels = [f"@{t}" for t in toks]
-        return list(zip(labels, picked))
+        return _probes(n, chunk_size, probe_chunks, offsets, skip_first_chunk=skip_first_chunk)
 
     out = ["==================== perf metrics (measured request, warmup excluded) ===================="]
     if setup:
@@ -331,10 +551,22 @@ def _perf_metrics(spans, chunk_size, pipeline_ranks, probe_chunks=None, chunks_p
         # against the time of a 2-chunk tail forward. One chunk per forward leaves lo and hi as they are.
         lo = max((i for i in forward_ends if i <= lo), default=forward_ends[0])
         hi = min((i for i in forward_ends if i >= hi), default=forward_ends[-1])
-        if hi <= lo:  # both ends on one forward end (the first probe, cpf > window): take a neighbour
-            later = [i for i in forward_ends if i > lo]
+        # Every window must hold at least min_fwds retire intervals. Unpacked, one interval is a chunk and a
+        # window clipped at the request's edge still holds four. Packed, a clipped window can hold a single
+        # forward (the first probe: chunks 3 -> 7; the last: 403 -> 407 at 4 a forward), so one slow
+        # interval, such as the first forward after pipeline fill, sets the probe. Widen it away from the
+        # edge to two forwards, as many as an interior window holds at up to 4 chunks a forward (wider packing
+        # can widen interior windows too). A request of two forwards has one interval, and reports it.
+        min_fwds = 2 if cpf > 1 else 1
+        while sum(1 for i in forward_ends if lo < i <= hi) < min_fwds:
+            later = [i for i in forward_ends if i > hi]
             earlier = [i for i in forward_ends if i < lo]
-            lo, hi = (lo, later[0]) if later else ((earlier[-1], lo) if earlier else (lo, hi))
+            if later:
+                hi = later[0]
+            elif earlier:
+                lo = earlier[-1]
+            else:
+                break
         if hi - lo < 1 or end[hi] <= end[lo]:
             out.append(f"  throughput {lbl:>14} (chunk {d:>3}): {'-':>12}")
             continue
@@ -350,27 +582,23 @@ def _chunk_time(out, rec, spans, stages, cpf, probe_list):
     A pipeline holds about one forward in front of its slowest stage. A chunk's first to last layer ack (latency)
     counts that wait only when the slowest stage is past the first, and with near-equal stages which one is slowest
     changes from run to run. Summed stage work leaves the wait out, along with hand-offs between stages."""
-    per_forward = _stage_times(spans, stages, cpf)
-    if not per_forward:
-        out.append("chunk_time: n/a (no per-stage layer acks, or a runner rank did not log its layers)")
-        rec["chunk_time_curve_ms"] = [math.nan] * len(spans)
-        for lbl, d in probe_list:
-            rec["chunk_index"][lbl], rec["chunk_time_ms"][lbl] = d, math.nan
-        return
+    per_forward, split = _stage_times(spans, stages, cpf)
     fwd = sorted(per_forward)
 
     def windowed(at):
         window = fwd[max(0, at - _TPUT_WINDOW // 2) : at + _TPUT_WINDOW // 2 + 1]
         stage = [_finite_median([per_forward[i][0][k] for i in window]) for k in range(len(stages))]
-        total = _finite_median([sum(per_forward[i][0]) for i in window])
+        total = _finite_median([sum(per_forward[i][0]) for i in window]) if split else math.nan
         queued = _finite_median([per_forward[i][1] for i in window])
         return total, stage, queued, _finite_median([per_forward[i][2] for i in window])
 
     smoothed = [windowed(at) for at in range(len(fwd))]  # chunk c is in forward c // cpf
     rec["chunk_time_curve_ms"] = [smoothed[c // cpf][0] for c in range(len(spans))]
     rec["latency_curve_ms"] = [smoothed[c // cpf][3] for c in range(len(spans))]
-    measured = any(math.isfinite(sum(stage)) for stage, _queued, _latency in per_forward.values())
-    if not measured:
+    measured = split and any(math.isfinite(sum(stage)) for stage, _queued, _latency in per_forward.values())
+    if not split:
+        out.append("chunk_time: n/a (no per-stage layer acks, a runner rank did not log its layers, or a looped model)")
+    elif not measured:
         out.append(
             "chunk_time: n/a (every forward has a stage whose acks do not show when it started: acked as a batch or "
             "in one ack)"
@@ -384,6 +612,11 @@ def _chunk_time(out, rec, spans, stages, cpf, probe_list):
         out.append("  stages: per stage; queued: waits between stages (not before stage 0); latency: first to last ack")
         if cpf > 1:
             out.append("  packed: chunk_time and stages per chunk; queued and latency per forward")
+    if not measured:
+        out.append(
+            f"latency = a forward's first to last layer ack; median of the probe's forward and {_TPUT_WINDOW // 2} "
+            "either side"
+        )
 
     def ms(x, fmt=".0f"):
         return f"{x:{fmt}}" if math.isfinite(x) else "n/a"
@@ -399,6 +632,32 @@ def _chunk_time(out, rec, spans, stages, cpf, probe_list):
                 f"  chunk_time {lbl:>14} (chunk {d:>3}): {ms(total, '.3f'):>12} ms   stages "
                 f"{' '.join(ms(x) for x in stage)} (slowest {max(timed, key=stage.__getitem__) if timed else '-'}), "
                 f"queued {ms(queued)}, latency {ms(latency)}"
+            )
+        else:
+            out.append(f"  latency    {lbl:>14} (chunk {d:>3}): {ms(latency, '.3f'):>12} ms")
+    rec["stages"] = [list(r) for r in stages]
+    if measured and probe_list:
+        # (the balance view: each stage's time a chunk at every probe; ms a layer and share at the deepest probe)
+        deep = probe_list[-1][0]
+        out.append(f"per stage (ms a chunk; ms/layer and share of chunk_time at {deep}):")
+        out.append(
+            f"  {'stage':>5} {'layers':>10} {'n':>3} "
+            + " ".join(f"{lbl:>9}" for lbl, _d in probe_list)
+            + f" {'ms/layer':>9} {'share':>6}"
+        )
+        for k, (lo, hi) in enumerate(stages):
+            vals = [rec["stage_ms"][lbl][k] for lbl, _d in probe_list]
+            last, total = vals[-1], rec["chunk_time_ms"][deep]
+            share = f"{100 * last / total:5.1f}%" if math.isfinite(last) and math.isfinite(total) and total else "n/a"
+            out.append(
+                f"  {k:>5} {f'[{lo}, {hi})':>10} {hi - lo:>3} "
+                + " ".join(f"{ms(v, '.1f'):>9}" for v in vals)
+                + f" {ms(last / (hi - lo) if hi > lo else math.nan, '.2f'):>9} {share:>6}"
+            )
+        if any(a >= stages[-1][1] for span in spans for a, _b, _t in span[3]):
+            out.append(
+                f"  (stage {len(stages) - 1} includes its auxiliary tail, the acks past layer {stages[-1][1]}: an MTP "
+                "level / DFlash tail; its ms/layer divides that by its trunk layers)"
             )
 
 
@@ -422,7 +681,30 @@ def main():
     ap.add_argument(
         "--summary-name", default=None, help="<model>_<config>; names the metrics sidecar the scaling job reads"
     )
+    ap.add_argument(
+        "--ready-ranks",
+        action="store_true",
+        help="print '<rank-log files> <ranks in their request loop>' and exit (the launcher's readiness check)",
+    )
+    ap.add_argument(
+        "--output-check",
+        type=int,
+        default=None,
+        metavar="RANK",
+        help="gate a perf-only leg: exit 0 only if runner rank RANK logged an ok output check (no other verdict)",
+    )
     args = ap.parse_args()
+    if args.output_check is not None:
+        verdicts = output_check_verdicts(args.ranklogs)
+        verdict = verdicts.get(args.output_check)
+        print(
+            f"OUTPUT GATE {'PASS' if verdict == 'ok' else 'FAIL'}: rank {args.output_check} output check "
+            f"{verdict or 'missing'} (finite KV rows of its last cache layer; all verdicts {verdicts})"
+        )
+        sys.exit(0 if verdict == "ok" else 1)
+    if args.ready_ranks:
+        print(*ready_ranks(args.ranklogs))
+        return
     if not os.path.isdir(args.ranklogs):
         print(f"ranklogs dir {args.ranklogs} not found; nothing to summarize")
         return
@@ -431,18 +713,25 @@ def main():
     if args.probe_chunks:
         probe_chunks = {int(tok) for tok in args.probe_chunks.split(",") if tok.strip()}
     spans = _spans_from_logs(args.ranklogs, args.real_chunks)
-    if not spans:
+    lines, rec = [], {}
+    if spans:
+        lines, rec = _perf_metrics(
+            spans,
+            args.chunk_size,
+            args.pipeline_ranks,
+            probe_chunks,
+            args.chunks_per_forward,
+            _setup_from_logs(args.ranklogs),
+            _stage_ranges(args.ranklogs),
+        )
+    else:
         print("no producer CHUNK_RETIRE lines found (the producer's completion drain did not run)")
-        return
-    lines, rec = _perf_metrics(
-        spans,
-        args.chunk_size,
-        args.pipeline_ranks,
-        probe_chunks,
-        args.chunks_per_forward,
-        _setup_from_logs(args.ranklogs),
-        _stage_ranges(args.ranklogs),
-    )
+    if args.chunk_size > 0:
+        stage_lines, stage_rec = _stage_metrics(
+            *_stage_records(args.ranklogs, args.real_chunks, args.chunk_size), args.chunk_size, probe_chunks
+        )
+        lines += stage_lines
+        rec.update(stage_rec)
     if lines:
         _publish(lines, args.summary_name)
     if rec and args.real_chunks > 0:
