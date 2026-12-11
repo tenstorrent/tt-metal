@@ -748,24 +748,43 @@ class TtDetect:
         nl = len(ch)
         no = nc + reg_max * 4
 
-        for i in range(nl):
-            a, _, _ = self.detect_cv2_modules[i](x[i])
-            b, _, _ = self.detect_cv3_modules[i](x[i])
-            x[i] = ttnn.concat((a, b), dim=3, memory_config=_DETECT_MEM_CONFIG)
-
-        shape = x[0].shape
         anchors, strides = self.parameters["anchors"], self.parameters["strides"]
 
-        xi = []
-        for i in x:
-            i = ttnn.reshape(i, (shape[0], -1, no), memory_config=_DETECT_MEM_CONFIG)
-            xi.append(i)
+        if _DETECT_MEM_CONFIG == ttnn.L1_MEMORY_CONFIG:
+            # 640 (batch 1 per device): concatenate box (64-ch) and class (80-ch) outputs across levels
+            # along rows (6400 + 1600 + 400 anchors, all tile-aligned) and transpose once each, instead of
+            # per-level channel concats + reshape + level concat + permute + slices, which each went
+            # through untilize -> concat -> tilize (~0.18 ms). Same values, same [1, C, A] layouts.
+            box_levels, cls_levels = [], []
+            for i in range(nl):
+                a, _, _ = self.detect_cv2_modules[i](x[i])
+                b, _, _ = self.detect_cv3_modules[i](x[i])
+                box_levels.append(a)
+                cls_levels.append(b)
+            box = ttnn.concat(box_levels, dim=2, memory_config=_DETECT_MEM_CONFIG)  # [1, 1, A, 64]
+            cls = ttnn.concat(cls_levels, dim=2, memory_config=_DETECT_MEM_CONFIG)  # [1, 1, A, nc]
+            box = ttnn.transpose(box, 2, 3, memory_config=_DETECT_MEM_CONFIG)
+            cls = ttnn.transpose(cls, 2, 3, memory_config=_DETECT_MEM_CONFIG)
+            box = ttnn.reshape(box, (box.shape[0], box.shape[2], box.shape[3]))  # [1, 64, A]
+            cls = ttnn.reshape(cls, (cls.shape[0], cls.shape[2], cls.shape[3]))  # [1, nc, A]
+            x = [list(pair) for pair in zip(box_levels, cls_levels)]  # raw per-level head outputs
+        else:
+            for i in range(nl):
+                a, _, _ = self.detect_cv2_modules[i](x[i])
+                b, _, _ = self.detect_cv3_modules[i](x[i])
+                x[i] = ttnn.concat((a, b), dim=3, memory_config=_DETECT_MEM_CONFIG)
 
-        x_cat = ttnn.concat(xi, 1, memory_config=_DETECT_MEM_CONFIG)
-        x_cat = ttnn.permute(x_cat, (0, 2, 1), memory_config=_DETECT_MEM_CONFIG)
+            shape = x[0].shape
+            xi = []
+            for i in x:
+                i = ttnn.reshape(i, (shape[0], -1, no), memory_config=_DETECT_MEM_CONFIG)
+                xi.append(i)
 
-        box = ttnn.slice(x_cat, [0, 0, 0], [1, 64, x_cat.shape[2]], memory_config=_DETECT_MEM_CONFIG)
-        cls = ttnn.slice(x_cat, [0, 64, 0], [1, 144, x_cat.shape[2]], memory_config=_DETECT_MEM_CONFIG)
+            x_cat = ttnn.concat(xi, 1, memory_config=_DETECT_MEM_CONFIG)
+            x_cat = ttnn.permute(x_cat, (0, 2, 1), memory_config=_DETECT_MEM_CONFIG)
+
+            box = ttnn.slice(x_cat, [0, 0, 0], [1, 64, x_cat.shape[2]], memory_config=_DETECT_MEM_CONFIG)
+            cls = ttnn.slice(x_cat, [0, 64, 0], [1, 144, x_cat.shape[2]], memory_config=_DETECT_MEM_CONFIG)
         dfl = self.dfl_module(box)
 
         # Box decode stays in bf16: bfloat8_b's shared per-16-element exponent quantizes pixel
