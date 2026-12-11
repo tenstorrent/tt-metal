@@ -33,7 +33,11 @@ void kernel_main() {
     const uint32_t local_weights_l1_addr =
         static_cast<uint32_t>(local_mem::detail::AddressAccess::address(local_weights_sp.local_mem()));
 
-    fill_with_val<weight_addr_t>(local_weights_l1_addr, num_cluster_experts, 0u);
+    {
+        // On Quasar DM the zeros are cached stores; releasing the lock writes them to L1 before the NoC scatters.
+        const auto local_weights_lock = local_weights_sp.scoped_lock(0, num_cluster_experts);
+        fill_with_val<weight_addr_t>(local_weights_l1_addr, num_cluster_experts, 0u);
+    }
 
     routing_weights_dfb.wait_front(1);
     local_weights_idxs_dfb.wait_front(1);
