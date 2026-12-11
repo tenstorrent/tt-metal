@@ -34,8 +34,9 @@ struct CachedSemaphore {
 // zeroes the bookkeeping word so the next program starts fresh. Any number of local
 // kernels/threads works.
 __attribute__((always_inline)) inline std::uint32_t* cached_pool_row(std::uint32_t id) {
+    // This CCE's own SRAM in its cached view (ETH_CCE_LOCAL_BASE is 0 except on an ethernet CCE1).
     return reinterpret_cast<std::uint32_t*>(
-        static_cast<std::uintptr_t>(MEM_SEM_CACHED_POOL_BASE) + id * MEM_SEM_CACHED_POOL_ROW);
+        static_cast<std::uintptr_t>(ETH_CCE_LOCAL_BASE) + MEM_SEM_CACHED_POOL_BASE + id * MEM_SEM_CACHED_POOL_ROW);
 }
 
 template <ProgrammableCoreType core_type>
