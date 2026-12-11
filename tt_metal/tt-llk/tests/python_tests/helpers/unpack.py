@@ -115,6 +115,21 @@ def _decode_uint8(packed, twos_complement=False):
     return np.frombuffer(packed, dtype=np.uint8)
 
 
+def _decode_int4(packed, twos_complement=False):
+    """Two datums per byte, even index in the low nibble, as pack_int4 writes them.
+
+    INT4 is sign-magnitude in hardware: bit 3 = sign, bits 2:0 = magnitude.
+    """
+    if twos_complement:
+        raise ValueError("Int4 is sign-magnitude only, it has no two's complement form")
+    raw = np.frombuffer(packed, dtype=np.uint8)
+    nibbles = np.empty(raw.size * 2, dtype=np.uint8)
+    nibbles[0::2] = raw & 0x0F
+    nibbles[1::2] = raw >> 4
+    magnitude = (nibbles & 0x07).astype(np.int8)
+    return np.where(nibbles & 0x08, -magnitude, magnitude)
+
+
 def unpack_fp16(packed_list):
     return _decode_fp16(bytes(packed_list)).tolist()
 
@@ -153,6 +168,10 @@ def unpack_int8(packed_list, twos_complement=False):
 
 def unpack_uint8(packed_list):
     return _decode_uint8(bytes(packed_list)).tolist()
+
+
+def unpack_int4(packed_list):
+    return _decode_int4(bytes(packed_list)).tolist()
 
 
 # ============================================================================
@@ -714,6 +733,7 @@ _ARRAY_DECODERS = {
     DataFormat.Fp8_e4m3: _decode_fp8_e4m3,
     DataFormat.Int8: _decode_int8,
     DataFormat.UInt8: _decode_uint8,
+    DataFormat.Int4: _decode_int4,
 }
 
 _UNPACKERS = {
@@ -727,6 +747,7 @@ _UNPACKERS = {
     DataFormat.Fp8_e4m3: unpack_fp8_e4m3,
     DataFormat.Int8: unpack_int8,
     DataFormat.UInt8: unpack_uint8,
+    DataFormat.Int4: unpack_int4,
 }
 
 

@@ -502,12 +502,12 @@ the kernel's assert does, and `test_matmul_tiny` only transposes 32x32 B tiles.
 
 `MatmulSpec(MathFidelity.LoFi, register_format_hint=DataFormat.MxFp4_2x_A)`
 is the harness's `register_format_hint`. `REGISTER_FORMATS` lists the ones
-modelled, each a `RegisterFormat(family, l1_format)`. With a hint both src
+modelled, each a `RegisterFormat(family, l1_formats)`. With a hint both src
 registers hold the 2x format, which changes three things:
 
 | | Plain MxFp4 | `MxFp4_2x_A` | `MxFp4_2x_B` | Plain Int8 | `Int8_2x` |
 |---|---|---|---|---|---|
-| L1 input | MxFp4 | MxFp4 | MxFp4 | Int8 | Int8 |
+| L1 input | MxFp4 | MxFp4 | MxFp4 | Int8 or Int4 | Int8 or Int4 |
 | src family | Float16_b | Float16 | Float16_b | Int8 | Int8 |
 | 16-bit Dest | Float16_b | Float16 | Float16_b | Int8 | Int8 |
 | Dest writes per K tile | 2 | 1 | 1 | 2 | 1 |
@@ -517,14 +517,15 @@ K and the kernel runs half the MVMULs per tile. Each K tile is then one exact
 sum rounded once into Dest. With fp4 operands a Float16 Dest holds both halves'
 sums exactly, so only 2x_B shows the single rounding, and only 2x_A shows the
 wider Dest. An integer sum is exact in the Int32 Dest `test_matmul_int8_2x`
-runs, so `Int8_2x` gives the plain Int8 result and the hint only decides which
-kernel path is checked.
+and `test_matmul_int4` run, so `Int8_2x` gives the plain Int8 result and the
+hint only decides which kernel path is checked. Int4 widens to Int8 in the
+unpacker, so Int8 activations by Int4 weights are an Int8 matmul too.
 
 `MxFp4_2x_A/B` exist only on the 8-row arch and `Int8_2x` only on the 4-row
 one. The golden does not know which arch it models, so the tests choose.
 
 The golden refuses what the 2x path cannot run: a fidelity other than LoFi, a
-transposed SrcA, an input other than the hint's `l1_format`, a tile other than
+transposed SrcA, an input outside the hint's `l1_formats`, a tile other than
 32x32, and a 16-bit `dest_format` outside the hint's family. With `dest_acc`
 Dest is 32-bit as usual. The 2x formats stay out of the architecture's L1 and
 src tables. The pipeline asks for the family instead.
@@ -693,7 +694,7 @@ for information that is `ops + architectures`.
 
 | Architecture | Has | Lacks |
 |---|---|---|
-| Quasar | MX — `MxFp8R`, `MxFp8P`, `MxFp4`, `MxInt8`, `MxInt4`, `MxInt2` | **No block float.** No `MxFp4_2x_A/B` — those are src-register formats, never L1 formats. |
+| Quasar | MX — `MxFp8R`, `MxFp8P`, `MxFp4`, `MxInt8`, `MxInt4`, `MxInt2`. Plain sign-magnitude `Int4`. | **No block float.** No `MxFp4_2x_A/B` — those are src-register formats, never L1 formats. |
 | Wormhole · Blackhole | Block float — `Bfp8`, `Bfp8_b`, `Bfp4_b`, `Bfp2_b` | **No MX.** |
 
 Available today: `Op.DataCopy`, `Op.EltwiseBinary` and `Op.Matmul` on all

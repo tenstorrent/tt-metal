@@ -265,16 +265,19 @@ FULL_MATMUL_SHAPES = [((TILE_DIM, TILE_DIM), (TILE_DIM, TILE_DIM))]
 
 
 def heavyweight_golden_applies(formats):
-    """No MX output, A and B formats equal, and no register format hint the
-    golden does not model.
+    """No MX output, A and B formats equal or both integer, and no register
+    format hint the golden does not model.
 
     An MX output stays on the old golden because the comparison below
     requantizes the golden onto the MX lattice, which the heavyweight pack
-    already did.
+    already did. Int8 activations with Int4 weights are the integer pair.
     """
     hint = formats.register_format_hint
+    same_family = formats.input_format == formats.input_format_B or (
+        formats.input_format.is_integer() and formats.input_format_B.is_integer()
+    )
     return (
-        formats.input_format == formats.input_format_B
+        same_family
         and not formats.output_format.is_mx_format()
         and (hint is None or hint in REGISTER_FORMATS)
     )
