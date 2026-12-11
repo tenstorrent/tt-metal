@@ -78,9 +78,61 @@ def test_daily_is_minimal_matmul_with_its_fallbacks():
     assert daily.hang_secs == load(WEEKLY).hang_secs
 
 
+# The original single-VC screens, then the full transaction-type matrix of #66133 (eth_txns, tensix_all). The
+# Ethernet-source cases run in the C++ test (tests/didt/noc_eth), the others in test_noc_integrity.py.
+NOC_GTEST = {"eth": "Eth", "eth_txns": "EthTxns", "eth_mcast": "EthMcast"}
+NOC_INTEGRITY_CASES = {
+    "nd:noc-integrity-eth": "eth",
+    "nd:noc-integrity-tensix": "tensix",
+    "nd:noc-integrity-eth-txns": "eth_txns",
+    "nd:noc-integrity-tensix-all": "tensix_all",
+    "nd:noc-integrity-tensix-mcast": "tensix_mcast",
+    "nd:noc-integrity-eth-mcast": "eth_mcast",
+    "nd:noc-integrity-pcie-mcast": "pcie_mcast",
+}
+NOC_INTEGRITY_KEYS = list(NOC_INTEGRITY_CASES)
+
+
 def test_install_is_weekly():
     """The deployment suite runs what the weekly health check runs."""
     assert (CONFIGS / "install.json").read_bytes() == WEEKLY.read_bytes()
+
+
+def test_install_noc_integrity_steps():
+    for config in (WEEKLY, CONFIGS / "install.json"):
+        steps = load(config).steps
+        # last, so a NOC hang (slow dispatch, not swept here) cannot cost the DIDT screens their time
+        n = len(NOC_INTEGRITY_KEYS)
+        assert [s.key for s in steps[-n:]] == NOC_INTEGRITY_KEYS
+        for s in steps[-n:]:
+            src = NOC_INTEGRITY_CASES[s.key]
+            cpp = src in NOC_GTEST
+            if cpp:  # the C++ test opens the whole system mesh, as the galaxy id does
+                assert s.ids == [f"build/test/didt/unit_tests_didt_noc_eth::NocEth.{NOC_GTEST[src]}"]
+            else:
+                assert s.ids == [f"tests/didt/test_noc_integrity.py::test_noc_integrity[blackhole-galaxy-{src}]"]
+            runner = "gtest" if cpp else "pytest"
+            assert (s.runner, s.check, s.env) == (runner, "nd_report", {"TT_METAL_SLOW_DISPATCH_MODE": "1"})
+            # the vf_sweep fallback sweeps at the step's own iterations: a multiple of the check interval
+            assert "--didt-workload-iterations=20" in s.opts and "--determinism-check-interval=5" in s.opts
+            # the sweep first, so it sweeps the screen's own load; then the diagnostic reruns, after a FAIL only: all 16
+            # transaction types where the case runs one, and every Tensix core as a source to every destination (a
+            # Tensix rerun, so not for the C++ Ethernet steps). The multicast cases run all their types from every
+            # sender already: the sweep only
+            one_type, mcast = src in ("eth", "tensix"), src.endswith("_mcast")
+            every_tensix = not mcast and not cpp
+            assert [(f.name, f.kind) for f in s.fallbacks] == [("vf_sweep", "vf_sweep")] + (
+                [("noc_all_txns", "env")] if one_type else []
+            ) + ([("noc_every_tensix", "env")] if every_tensix else [])
+            diagnostics = {f.name: (f.env, f.opts, f.on) for f in s.fallbacks[1:]}
+            # every Tensix core to every destination takes about 9 min per step at 20 passes on a galaxy: 5 passes
+            every = ({"NOC_TEST_EVERY_TENSIX": "1"}, ["--didt-workload-iterations=5"], ("FAIL",))
+            assert not every_tensix or diagnostics["noc_every_tensix"] == every
+            if one_type:
+                assert diagnostics["noc_all_txns"] == ({"NOC_TEST_TXN_MASK": "0xffff"}, [], ("FAIL",))
+            # the sweep reruns this full-mesh id and forces AICLK/VDD only on the failing chips
+            assert not s.pin_id and not s.chip_id
+            assert s.fallbacks[0].force == "failing"
 
 
 def test_weekly_steps_and_fallbacks():
@@ -96,9 +148,10 @@ def test_weekly_steps_and_fallbacks():
         "nd:mcast-ack",
         "maxutil:all-devices",
         "nd:mla-soak",
+        *NOC_INTEGRITY_KEYS,
     ]
     for s in c.steps:
-        if s.check == "nd_report" and s.runner == "pytest":
+        if s.check == "nd_report" and s.runner == "pytest" and s.key not in NOC_INTEGRITY_KEYS:
             assert ("galaxy" in s.ids[0] or "-all]" in s.ids[0]) and not s.pin_id and not s.chip_id
             assert [(f.name, f.kind) for f in s.fallbacks] == [("throttle", "env"), ("vf_sweep", "vf_sweep")]
     throttle, sweep = c.steps[0].fallbacks
@@ -170,12 +223,20 @@ def test_vf_sweep_bad_force_and_budget(tmp_path):
     assert "fallback vf_sweep: budget_s must be seconds > 0 or null" in errors
 
 
-def test_vf_sweep_needs_a_pytest_step(tmp_path):
+def test_vf_sweep_needs_a_full_mesh_step(tmp_path):
     cfg = _sweep_cfg()
     cfg["steps"][0] |= {"runner": "each_chip", "fallbacks": ["vf_sweep"]}
-    assert "nd:x: fallback 'vf_sweep' (vf_sweep) reruns the step's pytest ids; not for 'each_chip'" in _errors(
+    assert "nd:x: fallback 'vf_sweep' (vf_sweep) reruns the step's full-mesh ids; not for 'each_chip'" in _errors(
         tmp_path, cfg
     )
+
+
+def test_vf_sweep_on_a_gtest_step_loads(tmp_path):
+    cfg = _sweep_cfg()
+    cfg["steps"][0] |= {"runner": "gtest", "ids": ["build/test/didt/unit_tests_didt_noc_eth::NocEth.Eth"], "opts": []}
+    path = tmp_path / "c.json"
+    path.write_text(json.dumps(cfg))
+    assert [f.kind for f in load(path).steps[0].fallbacks] == ["env", "vf_sweep"]
 
 
 def test_vf_sweep_needs_one_id(tmp_path):
@@ -262,6 +323,19 @@ def test_each_chip_with_pin_id(tmp_path):
 def test_each_chip_needs_nd_report(tmp_path):
     errors = _errors(tmp_path, _with_step(runner="each_chip", check="run_to_run"))
     assert any("each_chip runner needs check 'nd_report'" in e for e in errors)
+
+
+def test_gtest_step_with_nd_report_loads(tmp_path):
+    path = tmp_path / "c.json"
+    step = {"runner": "gtest", "ids": ["build/test/didt/unit_tests_didt_noc_eth::NocEth.Eth"], "opts": []}
+    path.write_text(json.dumps(_with_step(**step)))
+    s = load(path).steps[0]
+    assert (s.runner, s.check) == ("gtest", "nd_report")
+
+
+def test_gtest_step_needs_gtest_or_nd_report(tmp_path):
+    step = {"runner": "gtest", "ids": ["build/test/didt/x::S.T"], "check": "run_to_run"}
+    assert "nd:x: gtest runner needs check 'gtest' or 'nd_report'" in _errors(tmp_path, _with_step(**step))
 
 
 def test_cmd_is_not_a_step_field(tmp_path):

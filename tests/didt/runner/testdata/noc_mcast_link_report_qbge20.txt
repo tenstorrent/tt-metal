@@ -1,0 +1,65 @@
+2026-12-08 16:17:13.588 | ERROR    | tests.didt.test_noc_integrity:_log_failure_summary:1182 - NOC FAILURE SUMMARY (pass 1):
+chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) noc 0: 7 failing pair(s), 4 source(s), 3 destination(s)
+  Recurring sources (one source -> many destinations: suspect the source's path):
+    src tensix [logical 0-0, virtual 1-2] -> 3 destinations
+        dst tensix [logical 1-0, virtual 2-2] by grid
+        dst tensix [logical 1-0, virtual 2-2] by row
+        dst tensix [logical 1-0, virtual 2-2] by column leak
+    src tensix [logical 11-0, virtual 14-2] -> 2 destinations
+        dst tensix [logical 1-0, virtual 2-2] by grid
+        dst tensix [logical 1-0, virtual 2-2] by row
+  Recurring destinations (many sources -> one destination: suspect the destination's path):
+    dst tensix [logical 1-0, virtual 2-2] by grid <- 4 sources
+        src tensix [logical 0-0, virtual 1-2]
+        src tensix [logical 11-0, virtual 14-2]
+        src tensix [logical 0-9, virtual 1-11]
+        src tensix [logical 11-9, virtual 14-11]
+    dst tensix [logical 1-0, virtual 2-2] by row <- 2 sources
+        src tensix [logical 0-0, virtual 1-2]
+        src tensix [logical 11-0, virtual 14-2]
+chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) noc 1: 7 failing pair(s), 4 source(s), 3 destination(s)
+  Recurring sources (one source -> many destinations: suspect the source's path):
+    src tensix [logical 0-0, virtual 1-2] -> 3 destinations
+        dst tensix [logical 1-0, virtual 2-2] by grid
+        dst tensix [logical 1-0, virtual 2-2] by row
+        dst tensix [logical 1-0, virtual 2-2] by column leak
+    src tensix [logical 11-0, virtual 14-2] -> 2 destinations
+        dst tensix [logical 1-0, virtual 2-2] by grid
+        dst tensix [logical 1-0, virtual 2-2] by row
+  Recurring destinations (many sources -> one destination: suspect the destination's path):
+    dst tensix [logical 1-0, virtual 2-2] by grid <- 4 sources
+        src tensix [logical 0-0, virtual 1-2]
+        src tensix [logical 11-0, virtual 14-2]
+        src tensix [logical 0-9, virtual 1-11]
+        src tensix [logical 11-9, virtual 14-11]
+    dst tensix [logical 1-0, virtual 2-2] by row <- 2 sources
+        src tensix [logical 0-0, virtual 1-2]
+        src tensix [logical 11-0, virtual 14-2]
+2026-12-08 16:17:13.588 | INFO     | tt_py_test_utils_common.op_test_base:_run_op_test:851 - Reference output 0 taken from iteration 0
+2026-12-08 16:17:13.588 | WARNING  | tt_py_test_utils_common.op_test_base:_run_op_test:875 - Device 0 output failed its own check
+2026-12-08 16:17:13.588 | DEBUG    | tt_py_test_utils_common.op_test_base:_run_op_test:907 - Switching activation tensor for new determinism iterations...
+2026-12-08 16:17:13.589 | DEBUG    | tt_py_test_utils_common.op_test_base:_run_op_test:914 - Iteration = 0, done!
+2026-12-08 16:17:13.589 | INFO     | tt_py_test_utils_common.op_test_base:log_nd_core_summary:421 - Chip map device 0: non-UBB /dev/tenstorrent/0 0000:01:00.0 board=0x4613193412d
+2026-12-08 16:17:13.589 | INFO     | tt_py_test_utils_common.op_test_base:log_nd_core_summary:423 - ND report: 1 of 1 devices non-deterministic (1 checks)
+2026-12-08 16:17:13.589 | INFO     | tt_py_test_utils_common.op_test_base:log_nd_core_summary:443 - ND summary device 0 [non-UBB /dev/tenstorrent/0 0000:01:00.0 board=0x4613193412d]: 1/1 checks; pattern no core mapping for this test; failing checks per core:
+2026-12-08 16:17:13.591 | ERROR    | tests.didt.test_noc_integrity:_log_link_report:1243 - NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC0 all: 7/904 pairs fail; types 0x400000: vc 4, linked, 2048 B, loopback only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC0 dst tensix-mcast: 7/904 pairs fail; types 0x400000: vc 4, linked, 2048 B, loopback only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC0 shape column leak: 1/4 pairs fail; types 0x400000: vc 4, linked, 2048 B, loopback only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC0 shape grid: 4/476 pairs fail; types 0x400000: vc 4, linked, 2048 B, loopback only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC0 shape row: 2/44 pairs fail; types 0x400000: vc 4, linked, 2048 B, loopback only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC0 src tensix: 7/904 pairs fail; types 0x400000: vc 4, linked, 2048 B, loopback only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC0 endpoint dst tensix [logical 1-0, virtual 2-2]: 7/11 pairs fail; types 0x400000: vc 4, linked, 2048 B, loopback only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC0 endpoint src tensix [logical 0-0, virtual 1-2]: 3/168 pairs fail; types 0x400000: vc 4, linked, 2048 B, loopback only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC0 endpoint src tensix [logical 11-0, virtual 14-2]: 2/168 pairs fail; types 0x400000: vc 4, linked, 2048 B, loopback only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC1 all: 7/904 pairs fail; types 0x400000: vc 4, linked, 2048 B, loopback only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC1 dst tensix-mcast: 7/904 pairs fail; types 0x400000: vc 4, linked, 2048 B, loopback only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC1 shape column leak: 1/4 pairs fail; types 0x400000: vc 4, linked, 2048 B, loopback only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC1 shape grid: 4/476 pairs fail; types 0x400000: vc 4, linked, 2048 B, loopback only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC1 shape row: 2/44 pairs fail; types 0x400000: vc 4, linked, 2048 B, loopback only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC1 src tensix: 7/904 pairs fail; types 0x400000: vc 4, linked, 2048 B, loopback only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC1 endpoint dst tensix [logical 1-0, virtual 2-2]: 7/11 pairs fail; types 0x400000: vc 4, linked, 2048 B, loopback only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC1 endpoint src tensix [logical 0-0, virtual 1-2]: 3/168 pairs fail; types 0x400000: vc 4, linked, 2048 B, loopback only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC1 endpoint src tensix [logical 11-0, virtual 14-2]: 2/168 pairs fail; types 0x400000: vc 4, linked, 2048 B, loopback only (1 of 16 run)
+=========================== short test summary info ============================
+FAILED tests/didt/test_noc_integrity.py::test_noc_integrity[blackhole-1chips-tensix_mcast]
+============================== 1 failed in 2.33s ===============================
