@@ -375,6 +375,7 @@ def frame_statistics(
         spread,
         _stats_sfpu_split(),
         _stats_skip(),
+        _stats_l1_depth(),
     )
     if cache_key not in _frame_stats_programs:
         _frame_stats_programs[cache_key] = (
@@ -416,6 +417,12 @@ def frame_statistics(
 def _stats_sfpu_split() -> bool:
     """`OPENVDN_STATS_SFPU_SPLIT=1`: the statistics' hi / lo split in DST on the SFPU (frame_stats_compute.cpp)."""
     return os.environ.get("OPENVDN_STATS_SFPU_SPLIT", "0") == "1"
+
+
+def _stats_l1_depth() -> int:
+    """`OPENVDN_STATS_L1_DEPTH` (default 0): rows of feature reads the L1 reader keeps in flight (0: BATCH rows per
+    barrier, beta read per row)."""
+    return int(os.environ.get("OPENVDN_STATS_L1_DEPTH", "0"))
 
 
 def _stats_skip() -> int:
@@ -519,7 +526,8 @@ def _frame_stats_program(
         _cb(1, bf16, 2 * chunk * 4, cores),  # value
         _cb(2, bf16, 2 * chunk, cores),  # beta^T row tiles
         _cb(3, bf16, 1, cores),  # zeros
-        _cb(4, bf16, 2, cores),  # reader scratch (beta faces of 4 row tiles)
+        # reader scratch: beta faces of 4 row tiles, or (L1 reader with a read depth) of a whole segment, 1 KB a row
+        _cb(4, bf16, max(2, math.ceil(unit_chunks * chunk / 2)) if l1 and _stats_l1_depth() else 2, cores),
         _cb(8, bf16, chunk * 4, cores),  # (beta key)^T hi
         _cb(9, bf16, chunk * 4, cores),  # (beta key)^T lo
         _cb(10, bf16, chunk * 4, cores),  # (value beta)^T
@@ -538,7 +546,7 @@ def _frame_stats_program(
             kernel_source=f"{KERNEL_DIR}/{'frame_stats_l1_reader.cpp' if l1 else 'frame_stats_reader.cpp'}",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=_accessor_args(beta) + [(_stats_skip() >> 2) & 3] if l1 else place + _accessor_args(key, value, beta),
+            compile_time_args=_accessor_args(beta) + [(_stats_skip() >> 2) & 3, _stats_l1_depth()] if l1 else place + _accessor_args(key, value, beta),
             runtime_args=reader_rt,
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=read_noc),
         ),
