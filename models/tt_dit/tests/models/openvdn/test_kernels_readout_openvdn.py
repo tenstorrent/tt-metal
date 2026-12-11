@@ -212,7 +212,7 @@ def test_readout_fused_kernel(mesh_device):
         )
 
     emulated = (ungated * gate_t.float().reshape(total, -1)).bfloat16()
-    for skip in (32 | 128, 32, 256, 32 | 256, 0):
+    for skip in (64, 32, 0):
         fused_gated(skip)
         ttnn.synchronize_device(mesh_device)
         gated = ttnn.to_torch(gated_tt).reshape(total, -1)
