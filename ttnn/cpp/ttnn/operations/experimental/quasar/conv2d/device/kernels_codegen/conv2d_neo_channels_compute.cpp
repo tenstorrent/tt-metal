@@ -60,6 +60,7 @@
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/reg_api.h"
+#include "api/compute/tile_move_copy.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/kernel_thread_globals.h"
 #include "experimental/kernel_args.h"
@@ -308,6 +309,12 @@ void kernel_main() {
     }
     if (num_units == 0) {  // a pad of the wave (no row-pairs) holds the same rings: it frees them below
         weight.wait_front(T);
+        // Nothing unpacks these entries here: dummy_unpack orders each pop after its wait (TEN-4746: a pop that
+        // follows its wait with no unpack of the buffer in between may retire tiles the wait has not seen land).
+        dummy_unpack(dfb::cb_weight);
+#ifdef CONV2D_HAS_BIAS
+        dummy_unpack(dfb::cb_bias);
+#endif
     }
     weight.pop_front(T);
 #ifdef CONV2D_HAS_BIAS
@@ -316,6 +323,7 @@ void kernel_main() {
     // The rest of the ring: a pad's, and the row-pairs a last cluster does not have (pushed unread behind its own).
     if (num_units * unit_entries != band_entries) {
         band.wait_front(band_entries);
+        dummy_unpack(dfb::cb_band);  // nothing unpacks the rest of the ring: order its pop after the wait
     }
     band.pop_front(band_entries);
 }

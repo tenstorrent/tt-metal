@@ -83,6 +83,7 @@
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/reg_api.h"
+#include "api/compute/tile_move_copy.h"
 #include "api/compute/experimental/matmul_tilize_in0.h"
 #include "api/compute/experimental/pack_relu_drained.h"
 #include "api/compute/experimental/unpack_wait_stream.h"
@@ -444,6 +445,12 @@ void kernel_main() {
 #ifdef CONV2D_HAS_BIAS
         bias.wait_front(N_b);
 #endif
+        // Nothing unpacks these entries here: dummy_unpack orders each pop after its wait (TEN-4746: a pop that
+        // follows its wait with no unpack of the buffer in between may retire tiles the wait has not seen land).
+        dummy_unpack(dfb::cb_weight);
+#ifdef CONV2D_HAS_BIAS
+        dummy_unpack(dfb::cb_bias);
+#endif
     }
     {
 #else
@@ -541,11 +548,16 @@ void kernel_main() {
             for (uint32_t c = 0; c < entry_tiles; ++c) {
                 const uint32_t k = e * entry_tiles + c;
                 if (u == 0 && (k + 1) * N_b > landed) {  // the wave's share holding weight tile-row k
+                    // cb_weight is not waited for in full yet: a wait once it is adds nothing, and with only
+                    // cb_weight_hi unpacked after it (the high K tiles) would leave its pop unordered (TEN-4746)
+                    const bool lo_open = landed < T_lo;
                     while ((q + 1) * T / S < (k + 1) * N_b) {
                         ++q;
                     }
                     landed = (q + 1) * T / S;
-                    unpack_wait_front_stream(dfb::cb_weight, landed < T_lo ? landed : T_lo);
+                    if (lo_open) {
+                        unpack_wait_front_stream(dfb::cb_weight, landed < T_lo ? landed : T_lo);
+                    }
 #ifdef CONV2D_W_ONLY
                     if (landed > T_lo) {
                         unpack_wait_front_stream(dfb::cb_weight_hi, landed - T_lo);
@@ -620,6 +632,15 @@ void kernel_main() {
 #endif
 #ifdef CONV2D_HAS_BIAS
         bias.wait_front(N_b);
+#endif
+        // Nothing unpacks these entries here: dummy_unpack orders each pop after its wait (TEN-4746: a pop that
+        // follows its wait with no unpack of the buffer in between may retire tiles the wait has not seen land).
+        dummy_unpack(dfb::cb_weight);
+#ifdef CONV2D_W_ONLY
+        dummy_unpack(dfb::cb_weight_hi);
+#endif
+#ifdef CONV2D_HAS_BIAS
+        dummy_unpack(dfb::cb_bias);
 #endif
     }
     {
@@ -804,11 +825,16 @@ void kernel_main() {
                 for (uint32_t c = 0; c < entry_tiles; ++c) {
                     const uint32_t k = e * entry_tiles + c;
                     if ((k + 1) * N_b > landed) {
+                        // cb_weight is not waited for in full yet: a wait once it is adds nothing, and with only
+                        // cb_weight_hi unpacked after it (the high K tiles) would leave its pop unordered (TEN-4746)
+                        const bool lo_open = landed < T_lo;
                         while ((q + 1) * T / S < (k + 1) * N_b) {
                             ++q;
                         }
                         landed = (q + 1) * T / S;
-                        weight.wait_front(landed < T_lo ? landed : T_lo);
+                        if (lo_open) {
+                            weight.wait_front(landed < T_lo ? landed : T_lo);
+                        }
 #ifdef CONV2D_W_ONLY
                         if (landed > T_lo) {
                             weight_hi.wait_front(landed - T_lo);
@@ -1176,6 +1202,15 @@ void kernel_main() {
 #endif
 #ifdef CONV2D_HAS_BIAS
         bias.wait_front(N_b);
+#endif
+        // Nothing unpacks these entries here: dummy_unpack orders each pop after its wait (TEN-4746: a pop that
+        // follows its wait with no unpack of the buffer in between may retire tiles the wait has not seen land).
+        dummy_unpack(dfb::cb_weight);
+#if defined(CONV2D_W_ONLY) || defined(CONV2D_SPLIT_K)
+        dummy_unpack(dfb::cb_weight_hi);
+#endif
+#ifdef CONV2D_HAS_BIAS
+        dummy_unpack(dfb::cb_bias);
 #endif
     }
     {
