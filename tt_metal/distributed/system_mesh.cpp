@@ -20,7 +20,7 @@
 #include "tt_metal/distributed/distributed_coordinate_translator.hpp"
 
 #include "impl/context/metal_context.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 
 namespace tt::tt_metal::distributed {
 // Helper type to keep track of device ID and fabric node ID for a given mesh coordinate.

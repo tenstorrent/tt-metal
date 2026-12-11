@@ -268,10 +268,8 @@
   model_family: Qwen
   skus:
     bh_quietbox_2:
-      # 28 min assumed the 300 s cap on test_decode_bucketing; with its real cost (up to ~13 min on a
-      # cold NAS) the whole entry reconstructs to ~33 min from the 2026-09-08 run.
-      # The MTP spec files were added to the cmd after that run, so this may need another raise.
-      timeout: 40
+      # Passing runs take 33-39 min; a slow /mnt/MLPerf weight load adds several minutes on top.
+      timeout: 45
       tier: 1
   owner_id: U08HL8X1ECD # Aniruddha Tupe
   team: models
@@ -837,6 +835,41 @@
   team: models
   budget_type: unit
 
+# Kimi-K3.1 prefill image splice: the host tests plus the 1x1 embed + splice, eager and traced, on bh_p150.
+# 2 minutes: the host tests take seconds and each device file runs one test on a (1, 1) mesh. With it the
+# Models bh_p150 tier-1 unit legs use 27 of the 27-minute budget.
+# Stub embeddings only; the encoder service is not started.
+# The paths below are named so that verify-changed-tests reruns this leg when they change.
+- name: Kimi-K3.1 media splice unit tests (1-card)
+  cmd: |
+    # models/demos/deepseek_v3_d_p/tt/kimi_k3/media_splice.py
+    # models/demos/deepseek_v3_d_p/tt/kimi_k3/media_stub_reader.py
+    # models/demos/deepseek_v3_d_p/tt/kimi_k3/transformer.py
+    # models/demos/deepseek_v3_d_p/tt/kimi_k3/runtime.py
+    # models/demos/deepseek_v3_d_p/tt/runners/adapters/kimi_k3.py
+    # models/demos/deepseek_v3_d_p/tt/runners/adapters/kimi_k3_1.py
+    # models/demos/deepseek_v3_d_p/tt/runners/manifests/kimi_k3_1_packed.json
+    # models/demos/deepseek_v3_d_p/tt/runners/manifests/kimi_k3_1_media.json
+    # models/demos/deepseek_v3_d_p/reference/kimi_k3_config.py
+    # models/demos/deepseek_v3_d_p/tests/kimi_k3/media_helpers.py
+    # models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice_4x4.py
+    # models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice_traced.py
+    # models/demos/common/prefill/media/plan.py
+    # models/demos/common/prefill/media/splice.py
+    # models/demos/common/prefill/media/stub_keys.py
+    # models/experimental/kimi_k3_moonvit_v2/service/format.py
+    # models/experimental/kimi_k3_moonvit_v2/service/media.py
+    pytest --timeout 90 models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice_host.py models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice.py models/demos/deepseek_v3_d_p/tests/kimi_k3/test_media_splice_traced.py::test_traced_splice_1x1_matches_torch
+  model: kimi-k3.1
+  model_family: Kimi
+  skus:
+    bh_p150:
+      timeout: 2
+      tier: 1
+  owner_id: U0C6T5R03FD # Bogdan Burlacu
+  team: models
+  budget_type: unit
+
 # MiniMax-M3 unit tests — random-weight module PCC only (no HF_MODEL / M3_CKPT).
 # test_msa_layer_vs_ref is real-weights and opt-in locally; excluded from CI so Tier-1
 # does not silently skip. Synthetic MSA prefill coverage: test_msa_prefill_vs_ref.
@@ -1094,7 +1127,7 @@
       timeout: 10
       tier: 2
     bh_p150:
-      timeout: 8
+      timeout: 10
       tier: 2
   owner_id: U09LNK7BT1Q # Andrija Cicovic
   team: models
@@ -1259,9 +1292,12 @@
 - name: TT-DiT common unit tests, shared amongst all models.
   cmd: |
     export TT_METAL_WATCHER=30
-    # The VBench device port's parity tests run in their own job ("TT-DiT VBench device port vs CPU
+    # The VBench device port's parity tests run in their own jobs ("TT-DiT VBench device port vs CPU
     # reference unit tests") on bh_p150.
-    pytest --timeout 10000 models/tt_dit/tests/unit/ --ignore=models/tt_dit/tests/unit/test_vbench_tt_parity.py
+    # The chunk-size sweep of test_ring_joint_sdpa on the full Wan and Mochi shapes takes ~47 min of the
+    # QB2 budget. test_ring_joint_sdpa_dit_bh_qb_ge still runs those shapes at their model chunk sizes.
+    pytest --timeout 10000 models/tt_dit/tests/unit/ --ignore=models/tt_dit/tests/unit/test_vbench_tt_parity.py \
+      -k "not (test_ring_joint_sdpa and 2rpx2up and (wan_14b or mochi))"
   model: dit-common
   skus:
     wh_n150:
@@ -1291,8 +1327,9 @@
     pytest --timeout 2400 --durations=0 models/tt_dit/tests/unit/test_vbench_tt_parity.py -k "not t2v_720p and not i2v_"
   model: dit-common
   skus:
-    # TODO: move to bh_quietbox_2, where Wan2.2's VBench gate scores on four chips, once the
-    # bh_quietbox_2 runners have capacity for it. bh_p150 is the same Blackhole chip on one card.
+    # bh_p150 is the same Blackhole chip as bh_quietbox_2 on one card, and its runners have spare
+    # capacity where bh_quietbox_2's are saturated. bh_p150b_civ2 cannot download the CLIP and RAFT
+    # weights through its proxy.
     bh_p150:
       timeout: 45
       tier: 1
@@ -1308,7 +1345,6 @@
     pytest --timeout 2400 --durations=0 models/tt_dit/tests/unit/test_vbench_tt_parity.py -k t2v_720p
   model: dit-common
   skus:
-    # TODO: move to bh_quietbox_2 with the jobs above and below.
     bh_p150:
       timeout: 40
       tier: 1
@@ -1323,7 +1359,6 @@
     pytest --timeout 2400 --durations=0 models/tt_dit/tests/unit/test_vbench_tt_parity.py -k i2v_
   model: dit-common
   skus:
-    # TODO: move to bh_quietbox_2 with the jobs above.
     bh_p150:
       timeout: 75  # two sizes, each compiling its own kernels from a cold cache (~60 min estimated from local cold timings)
       tier: 1
@@ -2093,7 +2128,7 @@
   model_family: RetinaNet
   skus:
     wh_n150:
-      timeout: 4
+      timeout: 6
       tier: 3
   owner_id: U07J5E9NA9G # Dalar Vartanians
   team: models

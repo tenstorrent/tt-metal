@@ -54,8 +54,9 @@ The reference is VBench itself for the VBench metrics, and the `cpu` backend for
 
 1. **`tests/unit/test_vbench_tt_parity.py`** is the reference check. Model gates score on the device
    only, and rely on it. It runs in three tier-1 CI jobs named "TT-DiT VBench device port vs CPU
-   reference unit tests", one per group of sizes, on a single-card `bh_p150` for now, until the
-   `bh_quietbox_2` runners have capacity for them. The test runs only on Blackhole and skips elsewhere.
+   reference unit tests", one per group of sizes, on a single-card `bh_p150`. That is the same
+   Blackhole chip as `bh_quietbox_2`, whose runners are much busier; `bh_p150b_civ2` can't download
+   the CLIP and RAFT weights through its proxy. The test runs only on Blackhole and skips elsewhere.
    It has two kinds of test:
    - `test_scores_match_cpu_vbench` scores committed Wan2.2 clips (`tests/unit/media/`) with VBench on
      the CPU and with the device. Every metric must agree within `SCORE_TOLERANCE`. It runs at every
