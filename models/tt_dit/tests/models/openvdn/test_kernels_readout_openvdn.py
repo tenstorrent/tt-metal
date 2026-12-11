@@ -212,7 +212,7 @@ def test_readout_fused_kernel(mesh_device):
         )
 
     emulated = (ungated * gate_t.float().reshape(total, -1)).bfloat16()
-    for skip in (512, 1024, 0):
+    for skip in (2048, 4096, 0):
         fused_gated(skip)
         ttnn.synchronize_device(mesh_device)
         gated = ttnn.to_torch(gated_tt).reshape(total, -1)
@@ -222,9 +222,9 @@ def test_readout_fused_kernel(mesh_device):
             round(((frame[:, 32 * c : 32 * c + 32] - emu[:, 32 * c : 32 * c + 32]).abs().mean() / emu[:, 32 * c : 32 * c + 32].abs().mean()).item(), 3)
             for c in range(h * 4)
         ]
-        if skip & 512:
+        if skip & (512 | 2048):
             emu = ungated[row0 : row0 + f * slot].bfloat16().float()
-        if skip == 1024:
+        if skip in (1024, 4096):
             g = gate_t.float().reshape(total, -1)[row0 : row0 + f * slot]
             emu = g.clone()
         per_tile = [

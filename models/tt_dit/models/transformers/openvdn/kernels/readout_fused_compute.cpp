@@ -118,12 +118,18 @@ __attribute__((noinline)) void vdn_row_norm() {
 // times the bf16 gate (copied to tiles 0..3), rounded once, as the unfused path. The gate cannot sit in tiles 4..7
 // next to x in tiles 0..3: with fp32 DST in full-sync mode, what the FPU (SrcA copy) writes to tiles 4..7 is not
 // where the SFPU reads it (job 271921: the gate tiles packed right from there, the SFPU product wrong).
+template <int PROBE = 0>
 __attribute__((noinline)) void vdn_gate_mul() {
 #pragma GCC unroll 1
     for (int v = 0; v < TILE_VECS; ++v) {
 #pragma GCC unroll 4
         for (int t = 0; t < 4; ++t) {
-            const sfpi::vFloat x = sfpi::dst_reg[(4 + t) * TILE_VECS] * sfpi::dst_reg[t * TILE_VECS];
+            sfpi::vFloat x = sfpi::dst_reg[(4 + t) * TILE_VECS] * sfpi::dst_reg[t * TILE_VECS];
+            if constexpr (PROBE == 1) {
+                x = sfpi::dst_reg[(4 + t) * TILE_VECS];
+            } else if constexpr (PROBE == 2) {
+                x = sfpi::dst_reg[t * TILE_VECS];
+            }
             sfpi::dst_reg[t * TILE_VECS] = sfpi::convert<sfpi::vFloat16b>(x, sfpi::RoundMode::Nearest);
         }
         sfpi::dst_reg++;
@@ -330,7 +336,8 @@ void kernel_main() {
             }
             if constexpr (!(SKIP & (512 | 1024))) {
                 MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-                MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_gate_mul, 0, VectorMode::RC_custom)));
+                MATH((_llk_math_eltwise_unary_sfpu_params_(
+                    ckernel::sfpu::vdn_gate_mul<(SKIP & 2048) ? 1 : (SKIP & 4096) ? 2 : 0>, 0, VectorMode::RC_custom)));
             }
             tile_regs_commit();
             cb_pop_front(cb_g, HEAD_TILES);
