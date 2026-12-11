@@ -30,7 +30,7 @@ BF16_TILE_BYTES = TILE * TILE * 2
 MAX_CBS = 64  # the unpack-to-dest vector covers Blackhole's buffer count
 # Passed as an extra compile-time arg to the kernels that include kernels/vdn_sfpu.h: the on-disk JIT cache keys on
 # the kernel file, not its includes, so bump this with every vdn_sfpu.h change.
-VDN_SFPU_TAG = 4
+VDN_SFPU_TAG = 5
 
 
 def enabled(name: str) -> bool:
@@ -1343,6 +1343,7 @@ def readout_fused(
     gate_mode: int = 3,
     pack_round: bool = False,
     gate_rows: tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor] | None = None,
+    fast: bool = True,
 ) -> ttnn.Tensor:
     """The readout from the raw q rows, one launch: per (frame, head) and 32-row block, the q features
     `bf16(l2_normalize(silu(q)))`, then `RMSNorm(q^ @ state^T) * w`, written token-major into `out` like `readout`.
@@ -1362,7 +1363,9 @@ def readout_fused(
     gate_mode: 2 the gate to fp32 through L1 before it meets the readout in DST, 3 copied straight (bf16).
     pack_round: the packer rounds the gated product to bf16 instead of typecast_tile (differs on exact ties).
     gate_rows: `(gate_down rows [1, 1, R, 128], gate_up weight [128, h 128], bias [1, h 128])` bf16, instead of
-    `gate`: the kernel computes `sigmoid(gate_up(gate_down))` for these heads itself, as the TTNN chain does."""
+    `gate`: the kernel computes `sigmoid(gate_up(gate_down))` for these heads itself, as the TTNN chain does.
+    fast: SiLU, sigmoid and the gate multiply from vdn_sfpu.h (errors below 1/100 bf16 ulp before the bf16
+    roundings, test_sfpu_exhaustive) instead of the library's."""
     device = q_rows.device()
     pre_split = isinstance(state, (tuple, list))
     state, state_lo = state if pre_split else (state, state)
@@ -1480,6 +1483,8 @@ def readout_fused(
                 skip | (16 if pack_round else 0),
                 0 if gate is None else 4 if gate_rows is not None else 1 if gate_pass else gate_mode,
                 int(pre_split),
+                int(fast),
+                VDN_SFPU_TAG,
             ],
             runtime_args=compute_rt,
             config=config,

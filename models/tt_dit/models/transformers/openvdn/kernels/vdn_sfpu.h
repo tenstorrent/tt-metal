@@ -67,7 +67,7 @@ inline void silu_fast_tiles() {
         const sfpi::vFloat e = 1.0f - d * r;
         // x reloaded, as a1's: fewer live LRegs; clamped below so x < -86 gives a value under 4e-36 (exact: below
         // 1e-35 there), not x times 1 / (1 + e^86).
-        const sfpi::vFloat x1 = sfpi::clamp(sfpi::vFloat(sfpi::dst_reg[0]), -86.0f, 3.0e38f);
+        const sfpi::vFloat x1 = sfpi::clamp(sfpi::vFloat(sfpi::dst_reg[0]), -86.0f, 3.4e38f);
         const sfpi::vFloat u = x1 * r;
         sfpi::dst_reg[0] = u * e + u;
         sfpi::dst_reg++;

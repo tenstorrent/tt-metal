@@ -277,21 +277,21 @@ def test_readout_fused_kernel(mesh_device):
 
     gate_chain_tt = chain_gate()
     ref_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
-    kernels.readout_fused(q_tt, state_tt, w_tt, ref_tt, row0=row0, frame_stride=slot, gate=gate_chain_tt)
+    kernels.readout_fused(q_tt, state_tt, w_tt, ref_tt, row0=row0, frame_stride=slot, gate=gate_chain_tt, fast=False)
     in_tt = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
 
-    def fused_gate_rows():
-        return kernels.readout_fused(
-            q_tt, state_tt, w_tt, in_tt, row0=row0, frame_stride=slot, gate_rows=(down_tt, wg_tt, bg_tt)
+    def fused_gate_rows(fast: bool = True):
+        return lambda: kernels.readout_fused(
+            q_tt, state_tt, w_tt, in_tt, row0=row0, frame_stride=slot, gate_rows=(down_tt, wg_tt, bg_tt), fast=fast
         )
 
-    fused_gate_rows()
+    fused_gate_rows(False)()
     ttnn.synchronize_device(mesh_device)
     ref = ttnn.to_torch(ref_tt).reshape(total, -1)
     got = ttnn.to_torch(in_tt).reshape(total, -1)
     bad = int((got != ref).sum())
     chain_ms = _traced_ms(mesh_device, lambda: kernels.readout_fused(q_tt, state_tt, w_tt, ref_tt, row0=row0, frame_stride=slot, gate=chain_gate()))
-    in_ms = _traced_ms(mesh_device, fused_gate_rows)
+    in_ms = _traced_ms(mesh_device, fused_gate_rows(False))
     logger.info(
         f"readout with the gate in the kernel: {in_ms * 1e3:.1f} us traced per launch, vs gate ops + kernel "
         f"{chain_ms * 1e3:.1f} us; {bad} of {got.numel()} differ from the TTNN chain's gate"
@@ -300,6 +300,26 @@ def test_readout_fused_kernel(mesh_device):
         d = (got.float() - ref.float()).abs()
         logger.info(f"gate in kernel: max |diff| {d.max().item():.3e}, mean |diff| {d.mean().item():.3e}")
         failures.append(f"gate in kernel: {bad} elements differ from the TTNN chain's gate")
+
+    # The fast SFPU routines (vdn_sfpu.h): against float64 (q features rounded to bf16, gate_up output rounded to
+    # bf16 as the reference's bf16 linear, sigmoid exact), beside the library path.
+    gate_ref = torch.sigmoid((down_t.double() @ wg_t.double() + bg_t.double()).bfloat16().double()).reshape(total, -1)
+    gated_ref = expected * gate_ref
+    fused_gate_rows(True)()
+    ttnn.synchronize_device(mesh_device)
+    fast_out = ttnn.to_torch(in_tt).reshape(total, -1)
+    fast_ms = _traced_ms(mesh_device, fused_gate_rows(True))
+    pcc_slow, rmse_slow = _metrics(got.double(), gated_ref)
+    pcc_fast, rmse_fast = _metrics(fast_out.double(), gated_ref)
+    logger.info(
+        f"readout, gate in kernel, fast SFPU: {fast_ms * 1e3:.1f} us traced per launch (library {in_ms * 1e3:.1f} us); "
+        f"vs float64: fast PCC {pcc_fast:.7f} RMSE/std {rmse_fast:.3e}, library PCC {pcc_slow:.7f} RMSE/std "
+        f"{rmse_slow:.3e}; {int((fast_out != got).sum())} of {got.numel()} differ from the library path"
+    )
+    try:
+        _check("readout_fused_kernel[gate in kernel, fast]", fast_out.double(), gated_ref, pcc=0.9999, rmse=0.01)
+    except AssertionError as e:
+        failures.append(str(e))
 
     # The state from state_gather, fp32 and split=True (its bf16 hi / lo): the readouts must match bitwise.
     from models.tt_dit.models.transformers.openvdn import reference_openvdn as vdn_ref

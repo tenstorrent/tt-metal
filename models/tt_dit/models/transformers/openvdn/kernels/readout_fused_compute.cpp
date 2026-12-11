@@ -40,6 +40,7 @@
 #ifdef TRISC_MATH
 #include "ckernel_sfpu_rsqrt.h"
 #include "experimental/llk_sfpu/ckernel_sfpu_row_common.h"
+#include "vdn_sfpu.h"  // with every change, bump VDN_SFPU_TAG (kernels_openvdn.py)
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 #include "sfpi.h"
 
@@ -92,7 +93,7 @@ sfpi_inline void norm_rows(const int g) {
                     // dst_reg is advanced by 2 g vectors: undo it for the w face.
                     x = x * sfpi::dst_reg[W_SLOT * TILE_VECS + 4 * t + 2 * fc + p - 2 * g];
                 } else {
-                    x = sfpi::convert<sfpi::vFloat16b>(x, sfpi::RoundMode::Nearest);
+                    x = vdn::round_bf16(x);  // gaps first: a rounding right behind the MAD read a stale value
                 }
                 sfpi::dst_reg[vec(t, H, fc, p)] = x;
             }
@@ -116,6 +117,10 @@ __attribute__((noinline)) void vdn_row_norm() {
     norm_rows<RMS, 0>(3);
     norm_rows<RMS, 1>(3);
 }
+
+inline void vdn_silu4() { vdn::silu_fast_tiles<4>(); }
+inline void vdn_sigmoid4() { vdn::sigmoid_fast_tiles<4>(); }
+inline void vdn_gate_mul4() { vdn::mul_round_tiles<4, 4>(); }
 
 // DST tiles 0..3 -> hi in place, lo in tiles 4..7.
 __attribute__((noinline)) void vdn_split_bf16() {
@@ -200,6 +205,7 @@ FORCE_INLINE void split_state() {
 // operands, HiFi4, fp32 DST, the product packed fp32), plus the bias by a row-broadcast add (the fp32 product
 // through SrcA, as minimal_matmul's add_bias_block), packed bf16; then ttnn.sigmoid on the bf16 values (its
 // 16-bit-DST arithmetic: sigmoid_tile with is_fp32_dest_acc_en false), packed bf16.
+template <bool FAST>
 FORCE_INLINE void gate_chain(uint32_t head) {
     {
     DeviceZoneScopedN("G-MM");
@@ -241,9 +247,16 @@ FORCE_INLINE void gate_chain(uint32_t head) {
     }
     {
         DeviceZoneScopedN("G-SIG");
-        sigmoid_tile_init<false>();
-        for (uint32_t c = 0; c < HEAD_TILES; ++c) {
-            sigmoid_tile<VectorMode::RC, false, false>(c);
+        if constexpr (FAST) {
+            // 1 / (1 + 2^t), t = -x log2(e) (vdn_sfpu.h), rounded to bf16 as ttnn.sigmoid's output.
+            MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+            MATH((ckernel::sfpu::vdn::exp2_init()));
+            MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_sigmoid4, 0, VectorMode::RC_custom)));
+        } else {
+            sigmoid_tile_init<false>();
+            for (uint32_t c = 0; c < HEAD_TILES; ++c) {
+                sigmoid_tile<VectorMode::RC, false, false>(c);
+            }
         }
     }
     tile_regs_commit();
@@ -270,6 +283,8 @@ void kernel_main() {
     constexpr uint32_t GATE = get_compile_time_arg_val(2);
     // PRE_SPLIT: the reader brings the state as bf16 hi / lo (state_gather's split): no split here.
     constexpr bool PRE_SPLIT = get_compile_time_arg_val(3) != 0;
+    // FAST: SiLU, sigmoid and the gate multiply from vdn_sfpu.h instead of the library's (arg 5: VDN_SFPU_TAG).
+    constexpr bool FAST = get_compile_time_arg_val(4) != 0;
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_qn, cb_hi, cb_out);
     cb_wait_front(cb_w, 1);
@@ -291,7 +306,7 @@ void kernel_main() {
                 cb_wait_front(cb_bg, 2 * HEAD_TILES);
             }
             const uint32_t g = u / rt_count;
-            gate_chain(head_major ? g / frames : g % heads);
+            gate_chain<FAST>(head_major ? g / frames : g % heads);
         }
 
         // Phase A: q features.
@@ -319,9 +334,15 @@ void kernel_main() {
         }
         if constexpr (!(SKIP & 1)) {
             DeviceZoneScopedN("M-SILU");
-            silu_tile_init();
-            for (uint32_t c = 0; c < HEAD_TILES; ++c) {
-                silu_tile(c);
+            if constexpr (FAST) {
+                MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+                MATH((ckernel::sfpu::vdn::exp2_init()));
+                MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_silu4, 0, VectorMode::RC_custom)));
+            } else {
+                silu_tile_init();
+                for (uint32_t c = 0; c < HEAD_TILES; ++c) {
+                    silu_tile(c);
+                }
             }
         }
         sqrt_consts();
@@ -405,14 +426,20 @@ void kernel_main() {
                     copy_to(cb_gf, c, 4 + c);
                 }
             }
-            mul_binary_tile_init();
-            for (uint32_t c = 0; c < HEAD_TILES; ++c) {
-                mul_binary_tile(c, 4 + c, c);
-            }
-            if constexpr (!(SKIP & 16)) {  // 16 (pack_round): the packer's fp32 -> bf16 instead
-                typecast_tile_init<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>();
+            if constexpr (FAST && !(SKIP & 16)) {
+                // One pass: the fp32 product rounded to bf16 (vdn_sfpu.h mul_round_tiles).
+                MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+                MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::vdn_gate_mul4, 0, VectorMode::RC_custom)));
+            } else {
+                mul_binary_tile_init();
                 for (uint32_t c = 0; c < HEAD_TILES; ++c) {
-                    typecast_tile<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>(c);
+                    mul_binary_tile(c, 4 + c, c);
+                }
+                if constexpr (!(SKIP & 16)) {  // 16 (pack_round): the packer's fp32 -> bf16 instead
+                    typecast_tile_init<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>();
+                    for (uint32_t c = 0; c < HEAD_TILES; ++c) {
+                        typecast_tile<static_cast<uint32_t>(DataFormat::Float32), static_cast<uint32_t>(DataFormat::Float16_b)>(c);
+                    }
                 }
             }
         }
