@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <functional>
 #include <numeric>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -23,6 +24,9 @@
 
 #include "ttnn/distributed/types.hpp"
 #include "ttnn/tensor/tensor.hpp"
+
+#include <enchantum/enchantum.hpp>
+#include <fmt/format.h>
 
 namespace ttnn::device_operation::detail {
 
@@ -316,6 +320,22 @@ void validate_no_per_core_allocation(const ttnn::Tensor& tensor, std::string_vie
         operation_name,
         input_index,
         tensor.memory_config());
+}
+
+std::string llk2_tensor_desc(const ttnn::Tensor& tensor) {
+    const auto& shape = tensor.logical_shape();
+    std::string desc;
+    for (size_t i = 0; i < shape.rank(); ++i) {
+        desc += fmt::format("{}{}", i == 0 ? "" : "x", shape[i]);
+    }
+    desc += fmt::format(":{}:{}", enchantum::to_string(tensor.dtype()), enchantum::to_string(tensor.layout()));
+    if (tensor.storage_type() == ttnn::StorageType::DEVICE) {
+        desc += fmt::format(
+            ":{}:{}",
+            enchantum::to_string(tensor.memory_config().memory_layout()),
+            enchantum::to_string(tensor.memory_config().buffer_type()));
+    }
+    return desc;
 }
 
 }  // namespace ttnn::device_operation::detail

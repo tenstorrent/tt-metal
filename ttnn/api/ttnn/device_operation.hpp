@@ -37,6 +37,7 @@
 #include "ttnn/device_operation_detail.hpp"
 #include "ttnn/compiled_program.hpp"
 #include <tt-metalium/experimental/kernel_config_buffer.hpp>
+#include <tt-metalium/experimental/llk2_switch.hpp>
 
 namespace ttnn::device_operation {
 
@@ -270,6 +271,14 @@ void enqueue_mesh_workload(
         program.set_runtime_id(runtime_id);
     }
 
+    // LLK 2.0 detection and trace hooks (tt-metalium/experimental/llk2_switch.hpp): observe only, and do nothing
+    // unless TT_LLK2=1 or TT_LLK2_TRACE_DIR is set. The compile hook gets the op name from the runtime id.
+    const bool llk2_hooks = tt::tt_metal::experimental::llk2::hooks_on();
+    if (llk2_hooks) [[unlikely]] {
+        tt::tt_metal::experimental::llk2::set_launch_context(
+            runtime_id, get_operation_name<mesh_device_operation_t>(operation_attributes));
+    }
+
     const auto cq_id = ttnn::core::get_current_command_queue_id_for_thread();
 
     // Inspector: emit debug entry with tensor parameters
@@ -318,6 +327,23 @@ void enqueue_mesh_workload(
     }
 
     ttnn::graph::track_mesh_workload_execution(workload, mesh_device, runtime_id);
+
+    if (llk2_hooks && tt::tt_metal::experimental::llk2::trace_on()) [[unlikely]] {
+        std::vector<std::string> llk2_inputs;
+        std::vector<std::string> llk2_outputs;
+        ttsl::reflection::visit_object_of_type<Tensor>(
+            [&llk2_inputs](const Tensor& t) { llk2_inputs.push_back(detail::llk2_tensor_desc(t)); }, tensor_args);
+        ttsl::reflection::visit_object_of_type<Tensor>(
+            [&llk2_outputs](const Tensor& t) { llk2_outputs.push_back(detail::llk2_tensor_desc(t)); },
+            tensor_return_value);
+        tt::tt_metal::experimental::llk2::record_launch(
+            runtime_id,
+            get_operation_name<mesh_device_operation_t>(operation_attributes),
+            *mesh_device,
+            workload,
+            llk2_inputs,
+            llk2_outputs);
+    }
 
     TracyOpMeshWorkload(
         mesh_device,
@@ -635,6 +661,14 @@ void launch_operation_with_adapter(
         }
     }
 
+    // LLK 2.0 hooks: name the op for the compile hook before the factory runs (Metal 2.0 programs compile there,
+    // before the runtime id is set); the id is the one enqueue_mesh_workload will assign.
+    if (tt::tt_metal::experimental::llk2::hooks_on()) [[unlikely]] {
+        tt::tt_metal::experimental::llk2::set_launch_context(
+            ttnn::CoreIDs::instance().get_device_operation_id(),
+            get_operation_name<mesh_device_operation_t>(operation_attributes));
+    }
+
     ProgramCacheLookup lookup;
     if (compiled != nullptr) {
         // The compiled program serves these arguments only if the program cache would have served them from it.
@@ -705,6 +739,14 @@ void prepare_operation_with_adapter(
             mesh_device_operation_t::validate_on_program_cache_miss(operation_attributes, tensor_args);
             return;
         }
+    }
+
+    // LLK 2.0 hooks: name the op for the compile hook before the factory runs (Metal 2.0 programs compile there,
+    // before the runtime id is set); the id is the one enqueue_mesh_workload will assign.
+    if (tt::tt_metal::experimental::llk2::hooks_on()) [[unlikely]] {
+        tt::tt_metal::experimental::llk2::set_launch_context(
+            ttnn::CoreIDs::instance().get_device_operation_id(),
+            get_operation_name<mesh_device_operation_t>(operation_attributes));
     }
 
     const auto lookup = look_up_program_cache<mesh_device_operation_t>(operation_attributes, tensor_args, mesh_device);

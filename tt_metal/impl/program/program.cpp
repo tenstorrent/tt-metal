@@ -70,6 +70,7 @@
 #include "program_command_sequence.hpp"
 #include "program_device_map.hpp"
 #include "program_impl.hpp"
+#include "llk2_hooks.hpp"
 #include "slow_dispatch.hpp"
 #include "kernel_config_buffer_impl.hpp"
 #include "tt-metalium/workload/program.hpp"
@@ -3466,6 +3467,17 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
         const std::string kernel_path_suffix = kernel->name() + "/" + std::to_string(kernel_hash) + "/";
         kernel->set_full_name(kernel_path_suffix);
         build_options.set_name(kernel_path_suffix);
+
+        // LLK 2.0 detection and trace hooks: observe only; a no-op unless TT_LLK2=1 or TT_LLK2_TRACE_DIR is set.
+        llk2_hooks::on_kernel_prepared(
+            *kernel,
+            build_options,
+            kernel_path_suffix,
+            this->runtime_id,
+            this->id,
+            static_cast<int>(device->id()),
+            build_env.build_key(),
+            device_context.rtoptions().get_root_dir());
 
         return std::pair{std::move(build_options), kernel_hash};
     };
