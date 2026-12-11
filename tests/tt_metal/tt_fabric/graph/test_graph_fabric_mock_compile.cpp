@@ -18,7 +18,7 @@
 #include <enchantum/enchantum.hpp>
 
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>

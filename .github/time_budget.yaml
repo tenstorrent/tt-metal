@@ -201,8 +201,9 @@ shield:
   demo:
     bh_sc4: 380
     bh_sc1: 120
-    # SC1 model perf jobs: GLM-5.3 MTP 2x[4,4] (100) + Kimi-K3 L24 (60) + Kimi-K3.1 L24 (70) = 230.
-    bh_sc1_high_power: 240
+    # SC1 model perf jobs: GLM-5.3 MTP 2x[4,4] (100) + Kimi-K3 L24 (60) + Kimi-K3.1 L24 (70)
+    # + GLM-5.4 SC1 1M@5k (62) = 292.
+    bh_sc1_high_power: 292
 
 scaleout:
   merge_gate:
