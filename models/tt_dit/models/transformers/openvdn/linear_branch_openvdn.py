@@ -845,7 +845,7 @@ class OpenVDNLinearBranch(Module):
             query = kernels.conv_temporal_features(
                 q_heads, None, l2=True, rows=(frames, frame_stride, row0, frame_stride)
             )
-        if kernels.enabled("convkv") and set(self.short_conv) >= {"k", "v"}:
+        if kernels.enabled("convkv") and set(self.short_conv) >= {"k", "v"} and kernels.conv_kv_fits(frame_size):
             key, value = kernels.conv_kv_features(
                 k_heads,
                 v_heads,

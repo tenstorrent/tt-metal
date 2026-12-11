@@ -11,15 +11,16 @@
 // stencil reaches 86 tokens either side. Window tokens outside the frame (and the pad rows past S) are zero from the
 // initial fill and never written. Once every neighbour has written its rows, the slot goes to the compute kernel.
 //
-// Planes CB: 4 KB units; plane (slot, group i, half) = PU units from unit ((slot NG + i) 2 + half) PU, slots 0..2;
+// Planes CB: 1 KB units; plane (slot, group i, half) = PU units (its window rows) from unit
+// ((slot NG + i) 2 + half) VARS PU, its masked copies after it, slots 0..2;
 // the units after the planes hold the compute kernel's ring.
 // Semaphores, one per neighbour offset k (-3..3, the neighbour's place in the stream's core order), cumulative:
 // FREE counts the frames that neighbour may write into our slots for (we release a slot once our compute kernel is
 // done with its previous frame), READY the frames it has written.
 //
-// Compile-time args: frames, c_tiles (channel tiles of x), S, NG, PU, the planes CB size in units, debug, then the
-// tensor accessor args of x, w.
-// Runtime args: x address, w address, head, g0, a, n, first tile row of frame 0, frame stride in tile rows,
+// Compile-time args: frames, c_tiles (channel tiles of x), S, NG, PU, the zero unit, debug, VARS, gw, then the tensor
+// accessor args of x, w.
+// Common runtime args: x, w addresses. Runtime args: head, g0, a, n, first tile row of frame 0, frame stride in tile rows,
 // neighbour count, then per neighbour: offset k, noc x, noc y, its first row, its row count.
 
 #include <stdint.h>
@@ -35,7 +36,7 @@ constexpr uint32_t cb_frame = 3;
 constexpr uint32_t SEM_READY = 0;  // ids 0..5
 constexpr uint32_t SEM_FREE = 6;   // ids 6..11
 constexpr uint32_t SLOTS = 3;
-constexpr uint32_t UNIT = 4096;
+constexpr uint32_t UNIT = 1024;  // one tile row of a half plane
 constexpr uint32_t TOKEN_BYTES = 32;
 constexpr uint32_t ROW_BYTES = 32 * TOKEN_BYTES;  // one tile row of a half plane
 constexpr uint32_t FACE_BYTES = 512;
@@ -50,29 +51,34 @@ void kernel_main() {
     constexpr uint32_t S = get_compile_time_arg_val(2);
     constexpr uint32_t NG = get_compile_time_arg_val(3);
     constexpr uint32_t PU = get_compile_time_arg_val(4);
-    constexpr uint32_t ZERO_UNITS = get_compile_time_arg_val(5);  // the whole planes CB, zeroed once
-    constexpr auto x_args = TensorAccessorArgs<7>();
+    constexpr uint32_t ZERO_UNITS = get_compile_time_arg_val(5);  // the zero unit's index
+    // VARS = 5: each plane is followed by 4 masked copies, for horizontal tap offsets -2, -1, +1, +2, in which the
+    // image columns that offset would wrap into from the neighbouring image row ({40, 41}, {41}, {0}, {0, 1} for
+    // gw = 42) are zero; the compute kernel reads tap (i, j) from copy j and needs no per-row masking.
+    constexpr uint32_t VARS = get_compile_time_arg_val(7);
+    constexpr uint32_t gw = get_compile_time_arg_val(8);
+    constexpr auto x_args = TensorAccessorArgs<9>();
     constexpr auto w_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
 
-    const uint32_t x_addr = get_arg_val<uint32_t>(0);
-    const uint32_t w_addr = get_arg_val<uint32_t>(1);
-    const uint32_t head = get_arg_val<uint32_t>(2);
-    const uint32_t g0 = get_arg_val<uint32_t>(3);
-    const uint32_t a = get_arg_val<uint32_t>(4);
-    const uint32_t n = get_arg_val<uint32_t>(5);
-    const uint32_t row_tile0 = get_arg_val<uint32_t>(6);
-    const uint32_t stride_tiles = get_arg_val<uint32_t>(7);
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t w_addr = get_common_arg_val<uint32_t>(1);
+    const uint32_t head = get_arg_val<uint32_t>(0);
+    const uint32_t g0 = get_arg_val<uint32_t>(1);
+    const uint32_t a = get_arg_val<uint32_t>(2);
+    const uint32_t n = get_arg_val<uint32_t>(3);
+    const uint32_t row_tile0 = get_arg_val<uint32_t>(4);
+    const uint32_t stride_tiles = get_arg_val<uint32_t>(5);
     // Timing experiment (wrong results): DEBUG bit 2 drops the neighbour exchange.
     constexpr uint32_t DEBUG = get_compile_time_arg_val(6);
-    const uint32_t n_nb = (DEBUG & 4) ? 0 : get_arg_val<uint32_t>(8);
+    const uint32_t n_nb = (DEBUG & 4) ? 0 : get_arg_val<uint32_t>(6);
     int32_t nb_k[MAX_NEIGHBOURS];
     uint32_t nb_x[MAX_NEIGHBOURS], nb_y[MAX_NEIGHBOURS], nb_a[MAX_NEIGHBOURS], nb_n[MAX_NEIGHBOURS];
     for (uint32_t i = 0; i < n_nb; ++i) {
-        nb_k[i] = static_cast<int32_t>(get_arg_val<uint32_t>(9 + 5 * i));
-        nb_x[i] = get_arg_val<uint32_t>(10 + 5 * i);
-        nb_y[i] = get_arg_val<uint32_t>(11 + 5 * i);
-        nb_a[i] = get_arg_val<uint32_t>(12 + 5 * i);
-        nb_n[i] = get_arg_val<uint32_t>(13 + 5 * i);
+        nb_k[i] = static_cast<int32_t>(get_arg_val<uint32_t>(7 + 5 * i));
+        nb_x[i] = get_arg_val<uint32_t>(8 + 5 * i);
+        nb_y[i] = get_arg_val<uint32_t>(9 + 5 * i);
+        nb_a[i] = get_arg_val<uint32_t>(10 + 5 * i);
+        nb_n[i] = get_arg_val<uint32_t>(11 + 5 * i);
     }
 
     const auto x = TensorAccessor(x_args, x_addr);
@@ -90,7 +96,47 @@ void kernel_main() {
     }
     // Plane address of window tile row i of (slot, group, half).
     const auto plane = [&](uint32_t slot, uint32_t gi, uint32_t half, uint32_t i) {
-        return planes + ((slot * NG + gi) * 2 + half) * PU * UNIT + i * ROW_BYTES;
+        return planes + ((slot * NG + gi) * 2 + half) * VARS * PU * UNIT + i * ROW_BYTES;
+    };
+    const uint32_t window_rows = n + 2 * HALO;
+    // The masked copies of frame f's planes (VARS = 5), once its rows and the neighbours' are in place.
+    const auto make_masked = [&](uint32_t slot) {
+        DeviceZoneScopedN("RD-MASK");
+        for (uint32_t gi = 0; gi < NG; ++gi) {
+            for (uint32_t half = 0; half < 2; ++half) {
+                const uint32_t src = plane(slot, gi, half, 0);
+                for (uint32_t var = 1; var < VARS; ++var) {
+                    noc_async_read(get_noc_addr(src), src + var * PU * UNIT, window_rows * ROW_BYTES);
+                }
+            }
+        }
+        noc_async_read_barrier();
+        // Window token w is frame token p = 32 (a - 3) + w; zero the copies' tokens in the wrapped columns.
+        const int32_t p0 = 32 * (static_cast<int32_t>(a) - static_cast<int32_t>(HALO));
+        const int32_t w_end = static_cast<int32_t>(window_rows * 32);
+        const int32_t y0 = p0 > 0 ? p0 / static_cast<int32_t>(gw) : 0;
+        for (int32_t y = y0; y * static_cast<int32_t>(gw) < p0 + w_end && y * static_cast<int32_t>(gw) < static_cast<int32_t>(S); ++y) {
+            for (uint32_t var = 1; var < VARS; ++var) {
+                // var 1: offset -2 -> columns gw-2, gw-1; 2: -1 -> gw-1; 3: +1 -> 0; 4: +2 -> 0, 1.
+                const uint32_t c_lo = var == 1 ? gw - 2 : var == 2 ? gw - 1 : 0;
+                const uint32_t c_hi = var == 1 || var == 2 ? gw : var == 3 ? 1 : 2;
+                for (uint32_t col = c_lo; col < c_hi; ++col) {
+                    const int32_t w_tok = y * static_cast<int32_t>(gw) + static_cast<int32_t>(col) - p0;
+                    if (w_tok < 0 || w_tok >= w_end) {
+                        continue;
+                    }
+                    for (uint32_t gi = 0; gi < NG; ++gi) {
+                        for (uint32_t half = 0; half < 2; ++half) {
+                            auto* q = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                                plane(slot, gi, half, 0) + var * PU * UNIT + static_cast<uint32_t>(w_tok) * TOKEN_BYTES);
+                            for (uint32_t k = 0; k < TOKEN_BYTES / 4; ++k) {
+                                q[k] = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     };
 
     cb_reserve_back(cb_w, NG);
@@ -99,7 +145,18 @@ void kernel_main() {
         noc_async_read(w.get_noc_addr(head * 4 + g0 + gi), w_l1 + gi * TILE_BYTES, TILE_BYTES);
     }
     const uint64_t zeros = get_noc_addr(MEM_ZEROS_BASE);
-    for (uint32_t p = planes; p < planes + ZERO_UNITS * UNIT; p += MEM_ZEROS_SIZE) {
+    // Zero the planes (their masked copies are made from them) and the zero unit (compute's masked rows, MASK 2).
+    for (uint32_t s = 0; s < SLOTS; ++s) {
+        for (uint32_t gi = 0; gi < NG; ++gi) {
+            for (uint32_t half = 0; half < 2; ++half) {
+                const uint32_t p0 = plane(s, gi, half, 0);
+                for (uint32_t p = p0; p < p0 + PU * UNIT; p += MEM_ZEROS_SIZE) {
+                    noc_async_read(zeros, p, MEM_ZEROS_SIZE);
+                }
+            }
+        }
+    }
+    for (uint32_t p = planes + ZERO_UNITS * UNIT; p < planes + (ZERO_UNITS + 1) * UNIT; p += MEM_ZEROS_SIZE) {
         noc_async_read(zeros, p, MEM_ZEROS_SIZE);
     }
     noc_async_read_barrier();
@@ -147,6 +204,21 @@ void kernel_main() {
         {
             DeviceZoneScopedN("RD-WAIT");
             noc_async_read_barrier();  // frame f's own rows
+            // Tokens past S in the last tile row's lower faces (read whole when the tile row has any token < S
+            // there): zero, they are the frame's bottom padding for the taps.
+            for (uint32_t r = 0; r < n; ++r) {
+                const uint32_t row = a + r;
+                if (32 * row + 16 < S && 32 * (row + 1) > S) {
+                    for (uint32_t gi = 0; gi < NG; ++gi) {
+                        for (uint32_t half = 0; half < 2; ++half) {
+                            auto* q = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(plane(slot, gi, half, r + HALO));
+                            for (uint32_t k = (S - 32 * row) * TOKEN_BYTES / 4; k < ROW_BYTES / 4; ++k) {
+                                q[k] = 0;
+                            }
+                        }
+                    }
+                }
+            }
             for (uint32_t i = 0; i < n_nb; ++i) {
                 noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(my_free[i]), f + 1);
             }
@@ -189,6 +261,9 @@ void kernel_main() {
             for (uint32_t i = 0; i < n_nb; ++i) {
                 noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(my_ready[i]), f + 1);
             }
+        }
+        if constexpr (VARS > 1) {
+            make_masked(slot);
         }
         cb_push_back(cb_frame, 1);
     }

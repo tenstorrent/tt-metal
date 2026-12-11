@@ -58,7 +58,9 @@ constexpr uint32_t MASK = get_compile_time_arg_val(7);
 constexpr uint32_t ZU = get_compile_time_arg_val(8);
 constexpr uint32_t MAX_ROWS = 5;
 int32_t tap_shift[TAPS];
-uint32_t wrap_rows[MAX_ROWS][5][2];
+// Up to 2 wrapped tokens per image row the tile row touches: 32 tokens meet up to 32 / gw + 1 image-row starts.
+constexpr uint32_t MAX_WRAP = 12;  // the host asserts 2 (32 / gw + 1) <= 12
+uint32_t wrap_rows[MAX_ROWS][5][MAX_WRAP];
 uint32_t wrap_count[MAX_ROWS][5];
 
 inline void unpack_setup(uint32_t a, uint32_t n, uint32_t gw) {
@@ -71,7 +73,8 @@ inline void unpack_setup(uint32_t a, uint32_t n, uint32_t gw) {
             const int32_t dj = static_cast<int32_t>(j) - 2;
             for (uint32_t t = 0; t < 32; ++t) {
                 const int32_t x = static_cast<int32_t>((32 * (a + r) + t) % gw) + dj;
-                if (MASK != 0 && (x < 0 || x >= static_cast<int32_t>(gw)) && wrap_count[r][j] < 2) {
+                const bool wraps = x < 0 || x >= static_cast<int32_t>(gw);
+                if (MASK != 0 && MASK != 3 && wraps && wrap_count[r][j] < MAX_WRAP) {
                     wrap_rows[r][j][wrap_count[r][j]++] = t;
                 }
             }
@@ -80,7 +83,7 @@ inline void unpack_setup(uint32_t a, uint32_t n, uint32_t gw) {
     const uint32_t planes = get_local_cb_interface(cb_planes).fifo_rd_ptr - 1;
     const uint32_t weights = get_local_cb_interface(cb_w).fifo_rd_ptr - 1;
     volatile uint tt_reg_ptr* cfg = get_cfg_pointer();
-    cfg_reg_rmw_tensix<THCON_SEC0_REG5_Tile_x_dim_cntx0_ADDR32, 0, 0xffffffff>(2048 | (2048 << 16));
+    cfg_reg_rmw_tensix<THCON_SEC0_REG5_Tile_x_dim_cntx0_ADDR32, 0, 0xffffffff>(512 | (512 << 16));
     wait_for_next_context(1);
     cfg[THCON_SEC0_REG3_Base_address_ADDR32] = planes;
     cfg[THCON_SEC0_REG3_Base_cntx1_address_ADDR32] = planes;
@@ -102,8 +105,8 @@ inline void unpack_srcb(uint32_t t) {
 }
 
 inline void unpack_face(uint32_t u, uint32_t w, uint32_t dvalid) {
-    const uint32_t x = (w % 128) * 16;
-    TT_SETADC(p_setadc::UNP_A, 0, p_setadc::SET_Z, u + w / 128);
+    const uint32_t x = (w % 32) * 16;
+    TT_SETADC(p_setadc::UNP_A, 0, p_setadc::SET_Z, u + w / 32);
     TT_SETADC(p_setadc::UNP_A, 0, p_setadc::SET_X, x);
     TT_SETADC(p_setadc::UNP_A, 1, p_setadc::SET_X, x + 255);
     TT_UNPACR(p_srcs::SrcA, 0b00010000, 0, 0, 0, 1, dvalid, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
@@ -121,12 +124,12 @@ inline void unpack_tap(uint32_t q, uint32_t r, uint32_t ul, uint32_t ur) {
     }
     // Plane order: SrcA rows 0-31 = L channels of tokens w .. w + 31, rows 32-63 = R (two 512-datum runs; the FPU's
     // Dst row immediates put them back in tile order).
-    const uint32_t x = (w % 128) * 16;
-    TT_SETADC(p_setadc::UNP_A, 0, p_setadc::SET_Z, ul + w / 128);
+    const uint32_t x = (w % 32) * 16;
+    TT_SETADC(p_setadc::UNP_A, 0, p_setadc::SET_Z, ul + w / 32);
     TT_SETADC(p_setadc::UNP_A, 0, p_setadc::SET_X, x);
     TT_SETADC(p_setadc::UNP_A, 1, p_setadc::SET_X, x + 511);
     TTI_UNPACR(p_srcs::SrcA, 0b00100000 /*ch1 Z += 2*/, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
-    TT_SETADC(p_setadc::UNP_A, 0, p_setadc::SET_Z, ur + w / 128);
+    TT_SETADC(p_setadc::UNP_A, 0, p_setadc::SET_Z, ur + w / 32);
     TT_UNPACR(p_srcs::SrcA, 0, 0, 0, 0, 1, nz == 0 ? 1 : 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
     if (nz > 0) {
         if constexpr (MASK == 2) {  // a row of the zero unit
@@ -151,11 +154,11 @@ inline void unpack_tap(uint32_t q, uint32_t r, uint32_t ul, uint32_t ur) {
     TTI_SETADC(p_setadc::UNP_A, 1, p_setadc::SET_Z, 0);
 }
 
-// A whole tile of the planes CB (tile index t: unit t / 2, half t % 2) in one UNPACR.
+// A whole tile of the planes CB (tile index t: units 2 t, 2 t + 1) in one UNPACR.
 inline void unpack_tile(uint32_t t) {
-    TT_SETADC(p_setadc::UNP_A, 0, p_setadc::SET_Z, t / 2);
-    TT_SETADC(p_setadc::UNP_A, 0, p_setadc::SET_X, (t % 2) * 1024);
-    TT_SETADC(p_setadc::UNP_A, 1, p_setadc::SET_X, (t % 2) * 1024 + 1023);
+    TT_SETADC(p_setadc::UNP_A, 0, p_setadc::SET_Z, 2 * t);
+    TTI_SETADC(p_setadc::UNP_A, 0, p_setadc::SET_X, 0);
+    TTI_SETADC(p_setadc::UNP_A, 1, p_setadc::SET_X, 1023);
     TTI_UNPACR(p_srcs::SrcA, 0, 0, 0, 0, 1, 1 /*dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
 }
 #endif
@@ -260,13 +263,13 @@ inline void zero_tile(uint32_t tile) {
     if constexpr (DEBUG & 64) {
         return;
     }
-    TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::PACK);
-    sfpu_base(tile);
-#pragma GCC unroll 8
-    for (uint32_t v = 0; v < 32; ++v) {
-        sfpi::dst_reg[0] = 0.0f;
-        sfpi::dst_reg++;
-    }
+    // ZEROACC marks the tile's 4 faces (32-bit mode: face index 4 tile + f) as unwritten: ELWMUL reads them as zero.
+    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::PACK);
+    sfpu_base(0);  // ZEROACC's face index is relative to this thread's Dst offset (moved by the SiLU)
+    TT_ZEROACC(p_zeroacc::CLR_16, 1, 0, ADDR_MOD_1, 4 * tile + 0);
+    TT_ZEROACC(p_zeroacc::CLR_16, 1, 0, ADDR_MOD_1, 4 * tile + 1);
+    TT_ZEROACC(p_zeroacc::CLR_16, 1, 0, ADDR_MOD_1, 4 * tile + 2);
+    TT_ZEROACC(p_zeroacc::CLR_16, 1, 0, ADDR_MOD_1, 4 * tile + 3);
 }
 
 template <uint32_t V>
@@ -365,8 +368,11 @@ void kernel_main() {
     constexpr uint32_t NG = get_compile_time_arg_val(4);
     constexpr uint32_t PU = get_compile_time_arg_val(5);
     constexpr uint32_t MAXR = get_compile_time_arg_val(6);
-    constexpr uint32_t RB = SLOTS * NG * 2 * PU;               // first ring unit
-    constexpr uint32_t STAGE = RB * 2 + RING * MAXR * NG;      // first stage tile (k: 2 x 4)
+    // VARS = 5 (MASK 3): each half plane is followed by its 4 masked copies (conv_kv_reader.cpp); tap (i, j) reads
+    // copy VAR_OF[j] (j = 2, offset 0, the plane itself).
+    constexpr uint32_t VARS = get_compile_time_arg_val(10);
+    constexpr uint32_t RB = SLOTS * NG * 2 * VARS * PU;        // first ring unit
+    constexpr uint32_t STAGE = RB / 2 + RING * MAXR * NG;      // first stage tile (k: 2 x 4)
     static_assert(!l2 || (NG == 4 && MAXR == 1), "the L2 norm needs the head's 4 groups, one row");
     const uint32_t a = get_arg_val<uint32_t>(0);
     const uint32_t n = get_arg_val<uint32_t>(1);
@@ -435,17 +441,21 @@ void kernel_main() {
                 UNPACK((unpack_srcb(gi)));
                 MATH((TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_ABD_F)));
                 if (spatial) {
+                    DeviceZoneScopedN("K2-SP");
                     const uint32_t st = S_TILE + sc % 2;
                     MATH((t6_semaphore_wait_on_max<p_stall::STALL_MATH>(SEM_S)));
                     MATH((set_dst(st)));
-                    const uint32_t ul = ((slot * NG + gi) * 2) * PU;
+                    const uint32_t ul = ((slot * NG + gi) * 2) * VARS * PU;
                     for (uint32_t q = 0; q < TAPS; ++q) {
-                        UNPACK((unpack_tap(q, r, ul, ul + PU)));
+                        // VARS = 5: copies 1, 2 (offsets -2, -1), plane (0), 3, 4 (+1, +2).
+                        const uint32_t var = VARS == 1 ? 0 : (q % 5 < 2 ? q % 5 + 1 : (q % 5 == 2 ? 0 : q % 5));
+                        const uint32_t u = ul + var * PU;
+                        UNPACK((unpack_tap(q, r, u, u + VARS * PU)));
                         MATH((math_tap_spatial()));
                     }
                     MATH((t6_semaphore_post<p_stall::MATH>(SEM_S)));
                     PACK((t6_semaphore_wait_on_zero<p_stall::STALL_PACK>(SEM_S)));
-                    PACK((pack_tile<true>(st, cb_planes, RB * 2 + ((it % RING) * MAXR + r) * NG + gi)));
+                    PACK((pack_tile<true>(st, cb_planes, RB / 2 + ((it % RING) * MAXR + r) * NG + gi)));
                     PACK((zero_tile(st)));
                     PACK((t6_semaphore_get<p_stall::WAIT_SFPU>(SEM_S)));
                     ++sc;
@@ -454,6 +464,7 @@ void kernel_main() {
                     MATH((TTI_INCRWC(0, 0, 10, 0)));
                 }
                 if (temporal) {
+                    DeviceZoneScopedN("K2-TM");
                     const uint32_t tt = T_TILE + tc % 2;
                     MATH((t6_semaphore_wait_on_max<p_stall::STALL_MATH>(SEM_T)));
                     MATH((set_dst(tt)));
@@ -461,7 +472,7 @@ void kernel_main() {
                         const int32_t fr = o + dt - 2;
                         if (fr >= 0 && fr < static_cast<int32_t>(F)) {
                             const uint32_t i = ((static_cast<uint32_t>(fr) % RING) * MAXR + r) * NG + gi;
-                            UNPACK((unpack_tile(RB * 2 + i)));
+                            UNPACK((unpack_tile(RB / 2 + i)));
                             MATH((math_tap()));
                         } else {
                             MATH((TTI_INCRWC(0, 0, 1, 0)));
