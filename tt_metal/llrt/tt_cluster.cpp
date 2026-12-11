@@ -24,7 +24,7 @@
 #include <unordered_set>
 #include <utility>
 
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include "get_platform_architecture.hpp"
 #include "llrt/hal_types.hpp"
@@ -36,6 +36,7 @@
 #include <tt-umd-workload/cluster.hpp>
 #include <tt-umd/cluster_descriptor.hpp>
 #include <tt-umd/firmware/firmware_utils.hpp>
+#include <tt-umd/firmware/firmware_info_provider.hpp>
 #include <tt-umd-workload/simulation/simulation_chip.hpp>
 #include <tt-umd/tt_device/tt_device.hpp>
 #include <tt-umd/tt_device/simulation_tt_device.hpp>

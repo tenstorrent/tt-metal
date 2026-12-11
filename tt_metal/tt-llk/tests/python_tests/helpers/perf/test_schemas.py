@@ -1745,7 +1745,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_reduce_block_max": "perf_reduce_block_max"},
     },
     "perf_sfpu_binop_scalar": {
-        "version": 3,
+        "version": 4,
         "columns": [
             "approx_mode",
             "binop_mathop",
@@ -1768,12 +1768,15 @@ PERF_TEST_SCHEMAS = {
             "unpack_transpose_faces",
             "unpack_transpose_within_face",
             "value_bits",
+            "vector_mode",
         ],
         "aliases": {
             "formats.sfpu_math": "formats.sfpu_src",
             "mathop": "binop_mathop",
         },
         "test_name_aliases": {"perf_sfpu_binop_scalar": "perf_sfpu_binop_scalar"},
+        # A baseline without the column ran VectorMode.RC, so the perf gate matches it there.
+        "column_defaults": {"vector_mode": "VectorMode.RC"},
     },
     "perf_sfpu_clamped_silu": {
         "version": 1,
@@ -3294,6 +3297,39 @@ PERF_TEST_SCHEMAS_QSR = {
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
         "test_name_aliases": {"perf_sfpu_reduce_quasar": "perf_sfpu_reduce_quasar"},
+    },
+    "perf_sfpu_binop_scalar_quasar": {
+        "version": 1,
+        "columns": [
+            "approx_mode",
+            "binop_mathop",
+            "data_copy_type",
+            "dest_acc",
+            "dest_sync",
+            "dst_index",
+            "face_c_dim",
+            "face_r_dim",
+            "formats.input_A",
+            "formats.input_B",
+            "formats.output",
+            "formats.register_A",
+            "formats.register_B",
+            "formats.sfpu_src",
+            "formats.sfpu_dst",
+            "loop_factor",
+            "marker",
+            "num_faces",
+            "num_faces_A",
+            "num_faces_B",
+            "tile_cnt",
+            "unpack_to_dest",
+            "unpacker_engine_sel",
+            "value_bits",
+        ],
+        "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
+        "test_name_aliases": {
+            "perf_sfpu_binop_scalar_quasar": "perf_sfpu_binop_scalar_quasar"
+        },
     },
     "perf_sfpu_ternary_quasar": {
         "version": 3,

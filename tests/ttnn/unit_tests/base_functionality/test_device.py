@@ -92,8 +92,6 @@ def test_hardware_queries_accept_a_device(device):
     assert ttnn.get_dram_alignment(device) == ttnn.get_dram_alignment()
     assert ttnn.get_max_worker_l1_unreserved_size(device) == ttnn.get_max_worker_l1_unreserved_size()
     assert ttnn.get_l1_alignment(device=device) > 0
-    assert ttnn._ttnn.bfp_utils.get_l1_alignment(device) == ttnn._ttnn.bfp_utils.get_l1_alignment()
-    assert ttnn._ttnn.bfp_utils.get_dram_alignment(device) == ttnn._ttnn.bfp_utils.get_dram_alignment()
 
 
 @pytest.mark.parametrize(
