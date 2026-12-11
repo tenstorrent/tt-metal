@@ -107,7 +107,7 @@ and reloads already-imported modules. Pass Quasar paths as
    | Functional-only axis that changes the MOP | `num_faces` swept only in functional | share it; perf must measure each MOP functional checks |
    | Perf-only packaging | a shared sweep multiplied by the run types is too big | narrow in the perf module, as below |
    | Same axis, different spelling | `math_op` against `mathop`, `reduce_pool` against `pool_type` | rename in the test (`perf-test`, "Canonical axis names"); never alias in the comparer |
-   | Documented perf generator | Quasar `PERF_TILE_SIZES`, `DestSync.Half` | keep; it is the architecture's documented narrowing |
+   | Documented perf generator | Quasar `PERF_TILE_SIZES`, `DestSync.Half`; Blackhole fast untilize `DestSync.Half` | keep; it is the architecture's documented narrowing |
    | Functional-only axis | `runtime(...)` axes such as `tile_indices`, edge stimuli | keep; not a separate MOP. `runtime()` drops the axis from the compile key, so never wrap a value that reaches a template (a scalar or alpha emitted as a compile-time constant): its variants would share one ELF |
 
 3. Fix the tests, not the comparer, and rerun until only expected

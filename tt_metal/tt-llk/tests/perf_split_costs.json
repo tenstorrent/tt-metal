@@ -57,7 +57,7 @@
   "perf_fast_tilize": 0.0,
   "perf_fast_tilize_full": 16.4,
   "perf_fast_tilize_metal_api": 7.6,
-  "perf_fast_untilize": 413.2,
+  "perf_fast_untilize": 215.8,
   "perf_generalized_moe_gate": 512.0,
   "perf_fused": 0.0,
   "perf_hadamard": 26.7,
