@@ -82,7 +82,7 @@ body = dict(
     stream_options={"include_usage": True},
 )
 if not a.thinking:
-    body["chat_template_kwargs"] = {"enable_thinking": False}
+    body["chat_template_kwargs"] = {"enable_thinking": False, "reasoning_effort": "off"}
 t0 = time.time()
 first, last, ntok, text, reason, usage, finish = None, None, 0, "", "", None, None
 with httpx.Client(timeout=httpx.Timeout(a.timeout, connect=60)) as c:

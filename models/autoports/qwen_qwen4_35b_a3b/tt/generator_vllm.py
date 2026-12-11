@@ -54,6 +54,9 @@ _BACKEND = os.environ.get("QWEN4_BACKEND", "real")  # real: tt/generator.py (the
 _PREFIX_CACHING = os.environ.get("QWEN4_PREFIX_CACHING", "1") == "1"  # skeleton default off; flip once the model's
 # prefill resumes from a state block (see "prefix caching" in doc/SERVING.md)
 _MAX_CONTEXT = 1048576
+# image input (workstream V): QWEN4_VISION=1 registers the adapter as a vLLM multimodal (image) model; default off = the
+# text-only class and code path exactly as before (tt/vision_vllm.py, tt/vision_host.py)
+_VISION = os.environ.get("QWEN4_VISION", "0") == "1"
 _TP = 4  # QB2 mesh (1, 4)
 
 
@@ -185,7 +188,9 @@ class Qwen4TTForCausalLM:
         if cap is not None and pool > cap:
             logger.warning(f"Qwen4 KV pool {pool} tokens capped to {cap}: the QSA batch-sum limit of decode buckets "
                            f"{[b for b in bks if 2 <= b <= 7]} on {os.environ.get('QMK_QSA_MIN_CORES', 23)} QSA cores "
-                           f"(+ {GC.vllm_extra_blocks(seqs, _PREFIX_CACHING)} vLLM blocks on top of the pool)")  # fmt: skip
+                           f"(+ {GC.vllm_extra_blocks(seqs, _PREFIX_CACHING)} vLLM blocks on top of the pool; "
+                           f"QWEN4_POOL_LONG_CORES={os.environ.get('QWEN4_POOL_LONG_CORES')} "
+                           f"QMK_QSA_LONG_MAXB={os.environ.get('QMK_QSA_LONG_MAXB')} pid {os.getpid()})")  # fmt: skip
             pool = cap
         if max_model_len and pool < int(max_model_len):
             raise ValueError(f"KV pool {pool} tokens < max_model_len {max_model_len} at {seqs} seqs")
@@ -356,6 +361,8 @@ class Qwen4TTForCausalLM:
             "QWEN4_STEP_LOG"
         )  # jsonl, one line per prefill/decode step (host-sampled steps are not logged by the plugin)
         self.stats = dict(prefill=0, decode=0, host_sampled=0, device_sampled=0)
+        if _VISION:  # load the host vision tower now (not inside the first image request's prefill step)
+            self._vision_encoder()
 
     def _log_step(self, **kw):
         if self._step_log:
@@ -422,9 +429,10 @@ class Qwen4TTForCausalLM:
         slots = list(range(len(ends))) if empty_slots is None else [int(s) for s in empty_slots]
         # engine progress for tools/serve_run.sh's stall watchdog: a prefill in flight (may take minutes) vs a stuck step
         self._log_step(kind="prefill_start", rows=len(ends), tokens=int(sum(e - s for s, e in zip(starts, ends))))
+        mm, deltas = self._mm_rows(tokens, starts, ends, kw) if _VISION else (None, None)
         if self.real:
             return self._prefill_real(tokens, starts, ends, page_table, slots, mamba_state, sampling_params, t0,
-                                      kw.get("prefill_sampling_mask"))  # fmt: skip
+                                      kw.get("prefill_sampling_mask"), mm=mm, deltas=deltas)  # fmt: skip
         groups = mamba_state.groups if mamba_state is not None else []
         rows = [(tokens[i], int(starts[i]), int(ends[i]), slots[i]) for i in range(len(ends))]
         # >>> REAL MODEL: self.model.prefill(...) over the real caches
@@ -453,7 +461,129 @@ class Qwen4TTForCausalLM:
         )
         return (out, torch.zeros(len(ends), dtype=torch.int64)) if self.request_specific_rope else out
 
-    def _prefill_real(self, tokens, starts, ends, page_table, slots, mamba_state, sampling_params, t0, final_mask=None):
+    # ---- image input (QWEN4_VISION) ---------------------------------------------------------------------------------
+    def _vision_encoder(self):
+        """QWEN4_VENC=host (default): fp32 CPU tower, encodes inside _mm_rows. QWEN4_VENC=device (phase 2): the device
+        tower (tt/vision_tt.py) on the generator's mesh; _mm_rows hands lazy rows to the generator, which encodes after
+        parking the decode stack's L1; every image bucket is compiled before the decode trace capture."""
+        if getattr(self, "_venc", None) is None:
+            from models.autoports.qwen_qwen4_35b_a3b.reference.common import CKPT
+            from models.autoports.qwen_qwen4_35b_a3b.tt.vision_host import Qwen4VisionHost
+
+            t0 = time.time()
+            host = Qwen4VisionHost.from_checkpoint(os.environ.get("QWEN4_CKPT", CKPT), dtype=torch.float32)
+            self._venc_cache = {}  # identifier -> encoder rows [n, 2048] fp32 (or a Pending), while prefilling
+            self._venc_device = os.environ.get("QWEN4_VENC", "host") == "device" and self.real
+            if self._venc_device:
+                from models.autoports.qwen_qwen4_35b_a3b.tt import vision_tt as VT
+
+                self._venc = VT.Qwen4VisionTT(self.model.mesh, host)
+                mx = int(os.environ.get("QWEN4_VENC_MAX_TOKENS", "8192"))  # 8 MP cap = 8192 tokens of 32x32 px
+                buckets = VT.serve_buckets(mx, quantum=32 * self._venc.nd)
+
+                def warm(enc=self._venc, buckets=buckets):
+                    t1 = time.time()
+                    per = enc.warm(buckets)
+                    logger.info(f"Qwen4 vision encoder (device) warmed {len(per)} buckets in {time.time() - t1:.1f}s: "
+                                f"{ {k: round(v, 2) for k, v in per.items()} }")  # fmt: skip
+
+                self.model.pre_capture_hooks = list(getattr(self.model, "pre_capture_hooks", [])) + [warm]
+                logger.info(f"Qwen4 vision encoder (device, sp={self._venc.sp}) loaded in {time.time() - t0:.1f}s; "
+                            f"buckets {buckets}")  # fmt: skip
+            else:
+                self._venc = host
+                logger.info(f"Qwen4 vision encoder (host, fp32) loaded in {time.time() - t0:.1f}s")
+        return self._venc
+
+    def _mm_rows(self, tokens, starts, ends, kw):
+        """Per prefill row: None (no image) or dict(P3, img_pos, img_emb, embed, delta) for Prefill.run. The plugin's
+        multimodal kwargs are lists aligned with the rows (None for a text-only row), each a list per item in prompt
+        order: pixel_values (None when the item lies in a cached prefix), image_grid_thw (always), and the item's
+        placeholder offset / length / identifier. Positions come from the whole token history and every item's grid."""
+        from models.autoports.qwen_qwen4_35b_a3b.tt.vision_host import IMAGE_TOKEN, mrope_delta, rope_index
+
+        grids_all = kw.get("image_grid_thw")
+        n = len(ends)
+        if not grids_all or all(g is None for g in grids_all):
+            return None, [0] * n
+        pvs_all = kw.get("pixel_values") or [None] * n
+        offs_all = kw.get("mm_placeholder_offsets") or [None] * n
+        idents_all = kw.get("mm_identifiers") or [None] * n
+        rows, deltas = [], []
+        for i in range(n):
+            g = grids_all[i]
+            if not g:
+                rows.append(None)
+                deltas.append(0)
+                continue
+            grids = [tuple(int(v) for v in torch.as_tensor(x).reshape(-1)[:3]) for x in g]
+            e, s0 = int(ends[i]), int(starts[i])
+            ids = torch.as_tensor(tokens[i]).reshape(-1)[:e].to(torch.int64)
+            P3, _ = rope_index(ids, grids, partial_tail=True)
+            delta = mrope_delta(grids)
+            # placeholder runs (one per item, in order) -> the items this chunk touches need encoder rows
+            is_img = (ids == IMAGE_TOKEN).to(torch.int8)
+            edges = torch.diff(torch.cat([torch.zeros(1, dtype=torch.int8), is_img, torch.zeros(1, dtype=torch.int8)]))
+            run_s = torch.nonzero(edges == 1).reshape(-1).tolist()
+            run_e = torch.nonzero(edges == -1).reshape(-1).tolist()
+            pos_l, emb_l, lazy = [], [], False
+            for k, (a, b) in enumerate(zip(run_s, run_e)):
+                if b <= s0:
+                    continue  # before the chunk (computed earlier / cached prefix)
+                offs = offs_all[i]
+                if offs is not None and offs[k] is not None and int(offs[k]) != a:
+                    raise RuntimeError(f"row {i} image {k}: placeholder run at {a}, vLLM offset {offs[k]}")
+                ident = (idents_all[i] or [None] * len(g))[k]
+                emb = self._venc_cache.get(ident) if (ident is not None and hasattr(self, "_venc_cache")) else None
+                if emb is None:
+                    pv = (pvs_all[i] or [None] * len(g))[k]
+                    if pv is None:
+                        raise RuntimeError(f"row {i} image {k} at {a}..{b} is in the chunk but has no pixel_values")
+                    if getattr(self, "_venc_device", False):
+                        from models.autoports.qwen_qwen4_35b_a3b.tt.vision_tt import Pending
+
+                        emb = Pending(self._vision_encoder(), pv, grids[k])  # encoded by the generator, parked
+                        lazy = True
+                    else:
+                        t1 = time.time()
+                        # vLLM runs the engine with 1 torch thread (set_torch_threads_for_runtime); the encoder is the
+                        # one large host op per image, so it gets QWEN4_VENC_THREADS threads for its duration
+                        nth = torch.get_num_threads()
+                        torch.set_num_threads(int(os.environ.get("QWEN4_VENC_THREADS", "8")))
+                        try:
+                            with torch.inference_mode():
+                                emb = self._vision_encoder()(torch.as_tensor(pv), torch.tensor([grids[k]]))
+                        finally:
+                            torch.set_num_threads(nth)
+                        self._log_step(kind="vision", tokens=int(emb.shape[0]), threads=int(os.environ.get("QWEN4_VENC_THREADS", "8")),
+                                       ms=(time.time() - t1) * 1e3)  # fmt: skip
+                    if ident is not None:
+                        self._venc_cache[ident] = emb
+                elif not isinstance(emb, torch.Tensor):
+                    lazy = True  # a Pending from an earlier chunk (resolved by then; LazyRows handles both)
+                full = grids[k][0] * (grids[k][1] // 2) * (grids[k][2] // 2)
+                assert emb.shape[0] == full, (emb.shape, full)
+                pos_l.append(torch.arange(a, b))
+                emb_l.append((emb, b - a))  # a run cut by the chunk end holds the item's first b - a rows
+                if ident is not None:
+                    if b - a == full:  # the item ends in this chunk: no later chunk needs its rows
+                        self._venc_cache.pop(ident, None)
+                    elif len(self._venc_cache) > 64:  # aborted prefills: drop the oldest
+                        self._venc_cache.pop(next(iter(self._venc_cache)))
+            img_pos = torch.cat(pos_l) if pos_l else torch.zeros(0, dtype=torch.long)
+            if lazy:
+                from models.autoports.qwen_qwen4_35b_a3b.tt.vision_tt import LazyRows
+
+                img_emb = LazyRows(emb_l)  # called by Qwen4Generator.prefill after parking the L1
+            else:
+                img_emb = torch.cat([e[:n] for e, n in emb_l]) if emb_l else torch.zeros(0, 2048)
+            rows.append(dict(P3=P3, img_pos=img_pos, img_emb=img_emb, embed=self.model.embed if self.real else None,
+                             delta=delta))  # fmt: skip
+            deltas.append(delta)
+        return rows, deltas
+
+    def _prefill_real(self, tokens, starts, ends, page_table, slots, mamba_state, sampling_params, t0, final_mask=None,
+                      mm=None, deltas=None):  # fmt: skip
         n = len(ends)
         mask = getattr(mamba_state, "intermediate_prefill_mask", None) if mamba_state is not None else None
         if mask is not None:
@@ -468,7 +598,8 @@ class Qwen4TTForCausalLM:
         pf = getattr(self.model, "pf", None)  # device runs of this step: Prefill.run's per-chunk (rows, s) record
         ch = pf.timing.setdefault("chunks", []) if pf is not None and hasattr(pf, "timing") else None
         n0 = len(ch) if ch is not None else 0
-        outs = self.model.prefill(tokens, starts, ends, pt, slots, mamba_state, sampling_params, inter)
+        outs = self.model.prefill(tokens, starts, ends, pt, slots, mamba_state, sampling_params, inter,
+                                  **({"mm": mm} if mm is not None else {}))  # fmt: skip
         runs = (
             [[int(r), int(pf.padded(int(r))), round(float(s) * 1e3, 2)] for r, s in ch[n0:]] if ch is not None else None
         )
@@ -496,7 +627,9 @@ class Qwen4TTForCausalLM:
             ms=(time.time() - t0) * 1e3,
             runs=runs,
         )  # fmt: skip  # runs: [[rows, padded rows, ms], ...] one per device run
-        return (out, torch.zeros(n, dtype=torch.int64)) if self.request_specific_rope else out
+        if self.request_specific_rope:
+            return out, torch.tensor(deltas if deltas is not None else [0] * n, dtype=torch.int64)
+        return out
 
     # ---- decode -----------------------------------------------------------------------------------------------------
     def decode_forward(
@@ -660,3 +793,9 @@ class Qwen4TTForCausalLM:
             self.model.release()
             return
         logger.info(f"Qwen4 stats: {self.stats} stub counters: {self.model.counters}")
+
+
+if _VISION:
+    from models.autoports.qwen_qwen4_35b_a3b.tt.vision_vllm import enable_vision
+
+    Qwen4TTForCausalLM = enable_vision(Qwen4TTForCausalLM)

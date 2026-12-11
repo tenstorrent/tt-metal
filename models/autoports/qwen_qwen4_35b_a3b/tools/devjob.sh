@@ -6,15 +6,16 @@
 #  - unclean exit (signal/timeout/TT_THROW/TT_FATAL in log) -> tt-smi -r, wait 60 s
 #  - one line per job in /home/ubuntu/bringup/devjobs.log (name, start, end, rc, commit, log)
 NAME=$1; TO=$2; shift 2
-LOCK=/home/ubuntu/bringup/devjob.lock; JL=/home/ubuntu/bringup/devjobs.log
-LOGDIR=/home/ubuntu/bringup/devlogs; mkdir -p $LOGDIR
+DJD=${DEVJOB_DIR:-/home/ubuntu/bringup}   # lock / job log / logs (another host: set DEVJOB_DIR)
+LOCK=$DJD/devjob.lock; JL=$DJD/devjobs.log
+LOGDIR=$DJD/devlogs; mkdir -p $LOGDIR
 LOG=$LOGDIR/$(date -u +%Y%m%dT%H%M%S)_$NAME.log
 HANG_S=${HANG_S:-600}
 exec 9>$LOCK
 echo "[devjob] waiting for board lock ($NAME)" >&2
 # PRIO=1 (critical-path jobs, assigned by the coordinator): registered in $PD; a non-priority job that gets the lock
 # while a live priority job waits hands the lock back and retries.
-PD=/home/ubuntu/bringup/devjob.prio.d; mkdir -p $PD
+PD=$DJD/devjob.prio.d; mkdir -p $PD
 [ "${PRIO:-0}" = 1 ] && echo $$ > $PD/$$
 # aging: flock is not FIFO, so a non-priority job waiting longer than AGE_S (default 3600) becomes a priority job
 W0=$(date +%s); AGED=0

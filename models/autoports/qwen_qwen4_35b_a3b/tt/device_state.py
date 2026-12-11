@@ -40,6 +40,9 @@ from models.autoports.qwen_qwen4_35b_a3b.tt.mk.gdn_stage import GdnStage
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.head_stage import DecodeState
 from models.autoports.qwen_qwen4_35b_a3b.tt.mk.qsa_stage import BLOCK_TOK, PAGES_PER_BLOCK, QsaStage, paged_caches
 
+# image input (workstream V): the QSA decode stage reads a per-slot RoPE offset (QSA_ROFF); off = the release kernels
+_VISION = os.environ.get("QWEN4_VISION", "0") == "1"
+
 NLAYERS = 40
 QSA_LAYERS = tuple(range(3, 40, 4))
 NCHIP = 4
@@ -95,16 +98,18 @@ class DeviceState:
             )  # last QSA layer
             # one rope table for every QSA layer (2.4 GB per chip saved at 1M context)
             t = self.qsa_stage.alloc(w, bt=[self.bt] * self.ndev, pos=[self.pos] * self.ndev, debug_sel=False,
-                                     debug_ts=ts, rope_t=self.shared_rope)  # fmt: skip
+                                     debug_ts=ts, rope_t=self.shared_rope, roff=_VISION)  # fmt: skip
             self.shared_rope = t["rope"]
+            keys = ("bt", "pos", "roff") if _VISION else ("bt", "pos")
             if shared is None:
-                shared = (t["bt"], t["pos"])
+                shared = tuple(t[k] for k in keys)
             else:
-                ttnn.deallocate(t["bt"])
-                ttnn.deallocate(t["pos"])
-                t["bt"], t["pos"] = shared
+                for k, v in zip(keys, shared):
+                    ttnn.deallocate(t[k])
+                    t[k] = v
             self.qsa[L] = t
-        self.shared_bt, self.shared_pos = shared if shared else (None, None)
+        self.shared_bt, self.shared_pos = shared[:2] if shared else (None, None)
+        self.roff = torch.zeros((1, 32), dtype=torch.int32)  # image input: per-slot M-RoPE decode offset (host copy)
         self.decode = DecodeState(mesh)
         self.ple_rings = None
         ttnn.synchronize_device(mesh)
@@ -136,6 +141,21 @@ class DeviceState:
         self.pos = p
         if self.qsa:
             self.qsa_stage.write(next(iter(self.qsa.values())), "pos", [p] * self.ndev)
+
+    def set_rope_offsets(self, roff):
+        """image input (QWEN4_VISION): per slot the RoPE position offset of decode (the M-RoPE delta: RoPE position =
+        cache index + offset); 0 for text. Written only when it changes (admit of an image request / slot moves)."""
+        p = torch.zeros((1, 32), dtype=torch.int32)
+        p[0, : len(roff)] = torch.tensor([int(v) for v in roff], dtype=torch.int32)
+        if not _VISION:
+            if bool(p.any()):
+                raise RuntimeError("non-zero RoPE offsets need QWEN4_VISION=1 (the QSA decode stage reads them)")
+            return
+        if torch.equal(p, self.roff):
+            return
+        self.roff = p
+        if self.qsa:
+            self.qsa_stage.write(next(iter(self.qsa.values())), "roff", [p] * self.ndev)
 
     # ------------------------------------------------------------------------------------------ prefilled state
     def load_prefilled(

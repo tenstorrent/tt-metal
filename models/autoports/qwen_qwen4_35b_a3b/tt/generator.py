@@ -729,6 +729,17 @@ class Qwen4Generator:
         t0 = time.time()
         if os.environ.get("QWEN4_WARM_PREFILL", "1") == "1":
             self._warm_prefill()
+        # extra programs the server runs inside a prefill (the device vision encoder's buckets): compiled here, with the
+        # decode L1 parked as in a prefill, before any capture
+        for hook in getattr(self, "pre_capture_hooks", ()):
+            park = os.environ.get("QWEN4_PARK_L1", "1") == "1"
+            if park:
+                self.ds.park_l1()
+            try:
+                hook()
+            finally:
+                if park:
+                    self.ds.restore_l1()
         # every bucket's programs compiled before ANY capture: a program compiled after a capture allocates its binary
         # buffers while that trace exists (the trace allocation tracker refuses the replay)
         for bk in self.buckets[:-1]:
@@ -894,10 +905,13 @@ class Qwen4Generator:
             ttnn.synchronize_device(self.mesh)
         st.set_block_table(st.bt)
 
-    def prefill(self, tokens, starts, ends, page_table, slots, mamba_state, sampling, intermediate):
+    def prefill(self, tokens, starts, ends, page_table, slots, mamba_state, sampling, intermediate, mm=None):
         """rows i: tokens[i, starts[i]:ends[i]] at absolute positions into slot slots[i]. Returns per row the last-token
-        logits [V] (host sampling, or None for intermediate chunks) or the sampled token (device sampling)."""
+        logits [V] (host sampling, or None for intermediate chunks) or the sampled token (device sampling).
+        mm: None, or per row None / the image-input dict of Prefill.run (QWEN4_VISION; adapter builds it) plus
+        "delta" (the request's M-RoPE decode offset, kept for the slot when the row's prefill ends)."""
         self._finish_deferred()
+        self._mm = mm
         PF = self.PF
         groups = self._groups(mamba_state) if mamba_state is not None else []
         ckpt_pos = getattr(mamba_state, "checkpoint_positions", None) if mamba_state is not None else None
@@ -938,10 +952,17 @@ class Qwen4Generator:
         defer = park and os.environ.get("QWEN4_DEFER_RESTORE", "0") == "1"
         ok = False
         try:
+            if mm:  # image input, device encoder (QWEN4_VENC=device): lazy rows are encoded here, with the L1 parked
+                for m_ in mm:
+                    if m_ is not None and callable(m_.get("img_emb")):
+                        t1 = time.time()
+                        m_["img_emb"] = m_["img_emb"]()
+                        self.timing["venc_s"] = self.timing.get("venc_s", 0.0) + time.time() - t1
             self._prefill_rows(tokens, starts, ends, page_table, slots, groups, ckpt_pos, sampling, intermediate,
                                out, admits)  # fmt: skip
             ok = True
         finally:
+            self._mm = None
             if park and not (ok and defer):
                 self._restore_after(up, up_carry)
         if ok and defer:
@@ -1093,7 +1114,9 @@ class Qwen4Generator:
             # snapshot inside one device run (Prefill.snap_at) instead of a second run of the chunk's tail
             if len(cuts) == 3 and os.environ.get("QWEN4_PF_CKPT_ONE", "0") == "1":
                 self.pf.snap_at, self.pf.snap_carry = p - s0, None
-                carry, lg = self.pf.run(ids[s0:e], carry=carry, slot=slot, chunk=self.prefill_chunk, logits=final)
+                mm_i = self._mm[i] if getattr(self, "_mm", None) else None
+                carry, lg = self.pf.run(ids[s0:e], carry=carry, slot=slot, chunk=self.prefill_chunk, logits=final,
+                                        mm=mm_i)  # fmt: skip
                 mk("pf_run_tail")
                 sc, self.pf.snap_carry = self.pf.snap_carry, None
                 if sc is None:
@@ -1108,8 +1131,9 @@ class Qwen4Generator:
                 sc.release()
                 cuts = []
             for a, b in zip(cuts[:-1], cuts[1:]):
+                mm_i = self._mm[i] if getattr(self, "_mm", None) else None
                 carry, lg = self.pf.run(ids[a:b], carry=carry, slot=slot, chunk=self.prefill_chunk,
-                                        logits=final and b == e)  # fmt: skip
+                                        logits=final and b == e, mm=mm_i)  # fmt: skip
                 mk("pf_run_tail")
                 if b < e:  # prefill checkpoint at token count b
                     self.write_gdn_state(slot, carry)
@@ -1138,6 +1162,11 @@ class Qwen4Generator:
             carry.release()  # the carry's device GDN tensors: the state now lives in the slot rows / blocks
             if final:
                 admits.append((slot, e, ids, carry))
+                if hasattr(self.state, "set_rope_offsets"):  # image input: decode RoPE position = index + delta
+                    ro = self.state.roff[0].tolist()
+                    mm_i = self._mm[i] if getattr(self, "_mm", None) else None
+                    ro[slot] = int(mm_i["delta"]) if mm_i is not None else 0
+                    self.state.set_rope_offsets(ro)
                 if sampling is not None:
                     sp = sampling
                     self.book.admit(slot, sp.temperature[i], sp.top_k[i], sp.top_p[i], sp.seed[i])
@@ -1554,6 +1583,9 @@ class Qwen4Generator:
         rows[:n] = rows[torch.as_tensor(remap)]
         self.state.decode.set(rows)
         self.book.permute(remap)
+        if hasattr(self.state, "set_rope_offsets"):  # image input: the per-slot M-RoPE offset moves with the slot
+            ro = self.state.roff[0].tolist()
+            self.state.set_rope_offsets([ro[j] for j in remap] + ro[n:])
         self.pos = [self.pos[j] for j in remap] + self.pos[n:]
         self.fresh = {i: self.fresh[j] for i, j in enumerate(remap) if j in self.fresh}
         self.idle_at = {i: self.idle_at[j] for i, j in enumerate(remap) if j in self.idle_at}

@@ -53,6 +53,8 @@ constexpr uint32_t SCR_PLAN_BR = 24064;  // Plan (BRISC)
 constexpr uint32_t SCR_PLAN_NC = 25216;  // Plan (NCRISC)
 constexpr uint32_t SCR_SEGS = 26368;     // NCRISC score segments (BMAX x 36 B)
 constexpr uint32_t SCR_TS = SCR_TS_OFF;  // debug timestamps: BRISC words 0-31, NCRISC 32-47, TRISC 48-63
+constexpr uint32_t SCR_ROFF_BR = 28160;  // QSA_ROFF: 128 B BRISC copy of the per-user RoPE offsets (image input)
+constexpr uint32_t SCR_ROFF_NC = 28288;  // 128 B NCRISC copy (free gap between SCR_TS + 256 and SCR_TL)
 constexpr uint32_t SCR_TL = 28672;       // contributor: the touched fine bins of the current round (2048 u16)
 constexpr uint32_t SCR_BYTES = 32768;
 static_assert(sizeof(Plan) <= 1152, "plan scratch");
@@ -99,6 +101,7 @@ struct DmArgs {
     uint32_t chip, split, xres, xtgt[5];
     uint32_t mc[2];  // the NC cores are exactly these 1-2 NoC rectangles (x0 | y0 << 8 | x1 << 16 | y1 << 24; 0 =
                      // none): multicast; mc[0] == 0: unicast
+    uint32_t roff_addr;  // QSA_ROFF: DRAM int32 [1, 32] per-user RoPE position offset (M-RoPE decode delta)
 };
 
 FORCE_INLINE DmArgs read_args(uint32_t a0) {
@@ -133,7 +136,13 @@ FORCE_INLINE DmArgs read_args(uint32_t a0) {
     a.ts_addr = get_arg_val<uint32_t>(a0 + 22);
     a.mc[0] = get_arg_val<uint32_t>(a0 + 23);
     a.mc[1] = get_arg_val<uint32_t>(a0 + 24);
+#if defined(QSA_ROFF)
+    a.roff_addr = get_arg_val<uint32_t>(a0 + 25);
+    a.xy_arg0 = a0 + 26;
+#else
+    a.roff_addr = 0;
     a.xy_arg0 = a0 + 25;
+#endif
 #if defined(QSA_SPLIT)
     const uint32_t sp = a.xy_arg0 + (a.NC + 2) / 3;
     a.chip = get_arg_val<uint32_t>(sp);
@@ -236,6 +245,10 @@ struct Ctx {
     uint32_t q_u = 0xFFFFFFFF;   // QSA_KEEPQ: the user whose Q CB_QA holds for the next partial
     uint32_t vg_u = 0xFFFFFFFF;  // QSA_VGEARLY: the user whose v / gate inputs the owner still has to read
     Acc x, kv, kc, tail, bt, posa, rope, cst, out;
+#if defined(QSA_ROFF)
+    Acc roffa;
+    uint32_t roff_l1 = 0;
+#endif
 
     void init(const DmArgs& args) {
         a = args;
@@ -251,6 +264,9 @@ struct Ctx {
         rope = dram(a.rope_addr, 256);
         cst = dram(a.cst_addr, T32);
         out = dram(a.out_addr, 2048);
+#if defined(QSA_ROFF)
+        roffa = dram(a.roff_addr, 128);
+#endif
     }
     __attribute__((noinline)) uint64_t core(uint32_t c, uint32_t addr) const {
         // three cores per word, 10 bits each: x << 5 | y
@@ -296,6 +312,10 @@ struct Ctx {
     }
     void load_plan(uint32_t slot, uint32_t plan_off) {
         rd(posa.get_noc_addr(0), scr + slot, 128);
+#if defined(QSA_ROFF)
+        roff_l1 = scr + (slot == SCR_POS_BR ? SCR_ROFF_BR : SCR_ROFF_NC);
+        rd(roffa.get_noc_addr(0), roff_l1, 128);
+#endif
         noc_async_read_barrier();
         invalidate_l1_cache();
         pl = reinterpret_cast<Plan*>(scr + plan_off);
@@ -387,6 +407,15 @@ QSA_HOT void xrow(const Ctx& x, uint32_t j, uint32_t u, uint32_t dst_tile, uint3
         rd(x.xin(j, u, h), dst_tile + row_off32(r, h), 64);
     }
 }
+// RoPE position of user u's token at cache index pos: pos + the user's offset (QSA_ROFF, image input: the M-RoPE decode
+// delta; positions >= 0 by construction), else pos
+FORCE_INLINE uint32_t rope_pos(const Ctx& x, uint32_t u, uint32_t pos) {
+#if defined(QSA_ROFF)
+    return pos + static_cast<uint32_t>(reinterpret_cast<volatile tt_l1_ptr int32_t*>(x.roff_l1)[u]);
+#else
+    return pos;
+#endif
+}
 // cos / sin of position q (table row: cos 32 | sin 32 fp32) -> rows [r0, r1) of tiles ct, st
 QSA_HOT void rope_rows(const Ctx& x, uint32_t q, uint32_t ct, uint32_t st, uint32_t r0, uint32_t r1) {
     for (uint32_t r = r0; r < r1; ++r) {
@@ -425,7 +454,7 @@ QSA_HOT void in2(const Ctx& x, uint32_t u, bool rope, uint32_t mask) {
         ro = get_write_ptr(CB_ROPE);
         x.zero_fill(ro, 4 * T32);
         noc_async_read_barrier();
-        rope_rows(x, pos, ro, ro + T32, 0, 5);
+        rope_rows(x, rope_pos(x, u, pos), ro, ro + T32, 0, 5);
     }
     for (uint32_t d = 0; d < 8; ++d) {
         for (uint32_t h = 0; h < 4; ++h) {
@@ -1366,9 +1395,9 @@ QSA_HOT void nc_pro1(Ctx& x, uint32_t u) {
         }
         rd(x.cst.get_noc_addr(C_WIX + d), get_write_ptr(CB_WIX) + d * T32, T32);
     }
-    rope_rows(x, pos, ro, ro + T32, 0, 5);
+    rope_rows(x, rope_pos(x, u, pos), ro, ro + T32, 0, 5);
     if (comp) {
-        rope_rows(x, pos - 3, ro + 2 * T32, ro + 3 * T32, 0, 1);
+        rope_rows(x, rope_pos(x, u, pos - 3), ro + 2 * T32, ro + 3 * T32, 0, 1);
         for (uint32_t d = 0; d < 4; ++d) {
             rd(x.cst.get_noc_addr(C_WKC + d), get_write_ptr(CB_WKC) + d * T32, T32);
             for (uint32_t s = 0; s < 3; ++s) {  // tail slots 0-2: cols 32 d .. 32 d + 31 = 128 B

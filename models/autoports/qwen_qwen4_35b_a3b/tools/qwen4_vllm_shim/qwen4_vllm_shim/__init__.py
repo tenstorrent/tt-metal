@@ -45,6 +45,26 @@ def register() -> None:
     ):
         AutoConfig.register(name, cls, exist_ok=True)
     _register_mamba_cache_config()
+    _install_media_errors()
+
+
+def _install_media_errors() -> None:
+    """QWEN4_VISION=1: image errors -> 4xx, oversized images -> 400 before the engine (tt/media_errors.py). Runs in
+    every vLLM process (general plugin); only the API server's renderer uses it. Loaded by path: no tt package import."""
+    import importlib.util
+    import logging
+    import os
+
+    if os.environ.get("QWEN4_VISION", "0") != "1" or os.environ.get("QWEN4_MEDIA_ERRORS", "1") != "1":
+        return
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "tt", "media_errors.py")
+    try:
+        spec = importlib.util.spec_from_file_location("qwen4_media_errors", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.install()
+    except Exception as e:  # noqa: BLE001  (never block server start-up on this)
+        logging.getLogger(__name__).warning("qwen4 media_errors not installed: %r", e)
 
 
 def _register_mamba_cache_config() -> None:

@@ -1746,10 +1746,38 @@ class Prefill:
             self._stall_s = (time.time() - t) / 3
         ttnn.generic_op(self._stall_io, self._stall_prog)
 
-    def run(self, ids, *, carry: Carry | None = None, chunk=8192, slot=0, rec=None, stream=None, logits=True):
+
+    def embed_mm(self, ids, Sp, pos0, mm):
+        """embedding rows of a chunk with image tokens (QWEN4_VISION): host rows = the bf16 table row (as the device
+        lookup) except at image placeholders, which take the encoder output (fp32); uploaded token-split like
+        embed(). Host writes only: no device program (the strict post-warm-up compile check stays valid)."""
+        S = ids.numel()
+        x = torch.zeros(Sp, H)
+        x[:S] = mm["embed"][ids.long()].float()
+        sel = (mm["img_pos"] >= pos0) & (mm["img_pos"] < pos0 + S)
+        if bool(sel.any()):
+            x[mm["img_pos"][sel] - pos0] = mm["img_emb"][sel].float()
+        Sl = Sp // NCHIP
+        return [up_shard(self.mesh, x.reshape(NCHIP, 1, Sl, H), ttnn.float32) for _ in range(4)]
+
+    def run(self, ids, *, carry: Carry | None = None, chunk=8192, slot=0, rec=None, stream=None, logits=True, mm=None):
         """ids [N] (tokens at positions carry.pos ..). stream: optional host stream_in [N, 8192] (tests: skip the
-        embedding). Returns (carry, last-token logits [248320] or None)."""
+        embedding). mm (image input, QWEN4_VISION): dict(P3 [3, >= carry.pos + N] 3D positions of the request,
+        img_pos [n] absolute positions of the image placeholders, img_emb [n, 2048] their encoder rows, embed [V, H]
+        host table) or None (text: the unchanged path). Returns (carry, last-token logits [248320] or None)."""
         carry = carry or Carry()
+        if mm is not None and self.qsa_ext is None:
+            raise NotImplementedError("image input needs the device QSA prefill (qsa_ext)")
+        qx = self.qsa_ext if mm is not None else None
+        if qx is not None:
+            qx.pos3 = mm["P3"]
+        try:
+            return self._run(ids, carry=carry, chunk=chunk, slot=slot, rec=rec, stream=stream, logits=logits, mm=mm)
+        finally:
+            if qx is not None:
+                qx.pos3 = None
+
+    def _run(self, ids, *, carry, chunk, slot, rec, stream, logits, mm):
         N = ids.numel()
         assert chunk % ROWQ == 0
         p = 0
@@ -1770,7 +1798,12 @@ class Prefill:
             if self.snap_at is not None and p < self.snap_at < p + S and (self.snap_at - p) % 32 == 0:
                 self._snapm, self._snapc = self.snap_at - p, Carry()
                 self._snapc.pos = carry.pos + self._snapm
-            r = self.stream_in(stream[p : p + S], Sp) if stream is not None else self.embed(cid, Sp)
+            if stream is not None:
+                r = self.stream_in(stream[p : p + S], Sp)
+            elif mm is not None and bool(((mm["img_pos"] >= carry.pos) & (mm["img_pos"] < carry.pos + S)).any()):
+                r = self.embed_mm(cid, Sp, carry.pos, mm)
+            else:
+                r = self.embed(cid, Sp)
             self._pend = None
             stall_ms = float(os.environ.get("QWEN4_PF_STALL_MS", "0"))
             ts = None

@@ -323,6 +323,9 @@ class QsaPrefill:
             mesh.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False,
             fp32_dest_acc_en=os.environ.get("QSA_PF_SDPA_FP32ACC", "1") == "1", packer_l1_acc=False)  # fmt: skip
         self._plan_key = None
+        # image input (QWEN4_VISION, tt/vision_host.py): the current request's 3D M-RoPE positions [3, L] (None = text:
+        # RoPE of the token index, the unchanged path). Set by Prefill.run for a request with images.
+        self.pos3 = None
         # allocated here (before any decode trace capture), not lazily inside a call: persistent tensors only
         self._dummy_t = self._rep(torch.zeros(1, 16, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
         self.prof = None  # {} -> per-section device time (synchronizes between sections: timing runs only)
@@ -1170,12 +1173,27 @@ class QsaPrefill:
             ttnn.deallocate(v)
         _MCACHE.clear()
 
+    def _rope3(self, idx):
+        """cos, sin [n, 32] of token indices idx under the request's 3D positions (indices past the known positions,
+        i.e. padded rows, continue as text: index + delta)"""
+        from models.autoports.qwen_qwen4_35b_a3b.tt.vision_host import mrope_cos_sin32
+
+        P3 = self.pos3
+        L = P3.shape[1]
+        delta = int(P3[:, -1].max()) + 1 - L if L else 0
+        idx = idx.long()
+        inside = idx < L
+        pos = torch.empty(3, idx.numel(), dtype=torch.long)
+        pos[:, inside] = P3[:, idx[inside]]
+        pos[:, ~inside] = (idx[~inside] + delta).view(1, -1)
+        return mrope_cos_sin32(pos, theta=R.THETA)
+
     def _plan(self, slot, pos0, S, Sp):
         """host-side geometry of one chunk (shared by the QSA layers of the chunk, kept until release() or the next
         chunk): rope tables, copy tables. Sp = rows of x (a bucket length >= S; rows >= S are padding: never written
         to the caches, never selected, their outputs are don't-care)"""
         bt = self.state.bt[slot].long()
-        key = (slot, pos0, S, Sp, hash(bt.numpy().tobytes()))
+        key = (slot, pos0, S, Sp, hash(bt.numpy().tobytes()), None if self.pos3 is None else hash(self.pos3.contiguous().numpy().tobytes()))  # content, not id(): ids recycle
         if self._plan_key == key:
             return self._planv
         self.release()
@@ -1186,7 +1204,7 @@ class QsaPrefill:
             rup(T, 128) if self.nobucket else ctx_bucket(T, Sp)
         )  # attention shapes: the context bucket (rows >= T: zero K / V, masked)
         # rope of the chunk's positions
-        c, s = R.rope_cos_sin(torch.arange(pos0, pos0 + Sp))
+        c, s = R.rope_cos_sin(torch.arange(pos0, pos0 + Sp)) if self.pos3 is None else self._rope3(torch.arange(pos0, pos0 + Sp))
         P["cos"] = self._rep(c.reshape(1, 1, Sp, 32), FP32)
         P["sin"] = self._rep(s.reshape(1, 1, Sp, 32), FP32)
         P["rope"] = self._rep(torch.cat([c, s], -1).reshape(1, 1, Sp, 64), FP32)
@@ -1236,7 +1254,8 @@ class QsaPrefill:
         P["kcb_new"] = self._table(torch.tensor([[j, 0, e0 + j, 0] for j in range(ng)],
                                                 dtype=torch.long).reshape(-1, 4))  # fmt: skip
         if ng:
-            gc, gs = R.rope_cos_sin(torch.arange(g0, g0 + Rp // 4) * 4)
+            gidx = torch.arange(g0, g0 + Rp // 4) * 4  # group-start tokens: the group key takes their RoPE
+            gc, gs = R.rope_cos_sin(gidx) if self.pos3 is None else self._rope3(gidx)
             P["gcos"] = self._rep(gc.reshape(1, 1, Rp // 4, 32), FP32)
             P["gsin"] = self._rep(gs.reshape(1, 1, Rp // 4, 32), FP32)
             e0 = g0 % 32

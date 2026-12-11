@@ -342,6 +342,7 @@ class QsaStage:
         debug_sel=True,
         debug_ts=False,
         rope_t=None,
+        roff=False,
     ):
         """Device tensors; each argument is a list of per-chip torch tensors (or None: zeros on device). rope_t: an
         existing rope table device tensor to share (the table is the same for every layer: [max_pos, 64] fp32, 268 MB
@@ -361,6 +362,8 @@ class QsaStage:
                              ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
         t["rope"] = rope_t if rope_t is not None else self._put([R.rope_table(self.max_pos)] * n, FP32,
                                                                 ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
+        if roff:  # image input (QWEN4_VISION): per-user RoPE offset (M-RoPE decode delta), int32 [1, 32], 0 = text
+            t["roff"] = self._put([torch.zeros((1, 32), dtype=torch.int32)] * n, ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)
         t["cst"] = self._put([const_tiles(w)] * n, FP32, ttnn.TILE_LAYOUT)
         t["x"] = put(x, (32, R.XW), FP32, ttnn.TILE_LAYOUT)
         t["out"] = self._zeros((32, 1024), BF16, ttnn.ROW_MAJOR_LAYOUT)
@@ -423,6 +426,8 @@ class QsaStage:
                 defines.append(("QSA_DEBUG_TS_TRISC", "1"))
         if "sel" in t:
             defines.append(("QSA_DEBUG_SEL", "1"))
+        if "roff" in t:
+            defines.append(("QSA_ROFF", "1"))
         xys = [(lambda v: (int(v.x), int(v.y)))(self.mesh.worker_core_from_logical_core(c)) for c in self.cores]
         xy = pack_xy(xys)
         addr = lambda k: int(t[k].buffer_address())
@@ -430,6 +435,8 @@ class QsaStage:
                 addr("rope"), addr("cst"), addr("out"), self.max_blocks * 4, loops,
                 addr("sel") if "sel" in t else 0, 0, 32, 0, 0, 0, 32, 0,
                 addr("ts") if "ts" in t else 0] + (mc_rects(xys) if self.mcast else [0, 0])  # fmt: skip
+        if "roff" in t:
+            base.append(addr("roff"))
         self.last_mc = mc_rects(xys) if self.mcast else [0, 0]
         rows = {(c.x, c.y): [i] + base + xy for i, c in enumerate(self.cores)}
         rt = ttnn.RuntimeArgs()
@@ -473,7 +480,7 @@ class QsaStage:
         return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
 
     def run(self, t: dict, loops: int = 1):
-        io = [t[k] for k in ("x", "kv", "kc", "tail", "bt", "pos", "rope", "cst", "out", "sel", "ts") if k in t]
+        io = [t[k] for k in ("x", "kv", "kc", "tail", "bt", "pos", "rope", "cst", "out", "sel", "ts", "roff") if k in t]
         ttnn.generic_op(io, self.program(t, loops))
         return t["out"]
 
@@ -814,6 +821,8 @@ def _make_qsa_mk():
                 lines.append("#define QSA_DEBUG_SEL 1")
             if "ts" in self.t:  # phase timestamps (QsaStage.alloc(debug_ts=True); read back: phase_report)
                 lines.append("#define QSA_DEBUG_TS 1")
+            if "roff" in self.t:  # per-user RoPE offsets (image input, QsaStage.alloc(roff=True))
+                lines.append("#define QSA_ROFF 1")
             text = "\n".join(lines) + "\n"
             import hashlib
 
@@ -851,7 +860,7 @@ def _make_qsa_mk():
             base = [NC, b.batch, xa, addr("kv"), addr("kc"), addr("tail"), addr("bt"), addr("pos"), addr("rope"),
                     addr("cst"), oa, self.max_blocks * 4, 1, addr("sel") if "sel" in t else 0, xs, xtr, xw[0], xw[1], os_, otr, osem,
                     addr("ts") if "ts" in t else 0] + mc_rects(
-                    xys)  # fmt: skip
+                    xys) + ([addr("roff")] if "roff" in t else [])  # fmt: skip
             xy = pack_xy(xys)
             idx = {c: i for i, c in enumerate(self.cores)}
             if self.xg is not None:  # (qsa_dm.hpp read_args: chip, result landing, the 5 targets after the core list)
