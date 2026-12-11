@@ -734,14 +734,19 @@ TEST_F(QuasarFdsFixture, DispatchEngineAutoDispatchDone) {
 // the queue-full flag before each write rather than writing into a full queue. Queued values leave
 // in order, so the worker's captures are burst values in increasing order, ending with the last.
 // Which values it sees in between depends on its polling, since a capture replaces the one before;
-// nothing is promised about the queue ever filling, so neither is checked.
+// nothing is promised about the queue ever filling, so neither is checked. Releases are at least
+// kAutoDispatchCycles + 1 engine cycles apart, so the last cannot reach the worker sooner than
+// (kBurstLength - 1) times that after the first write; nothing bounds how late it can be.
 TEST_F(QuasarFdsFixture, DispatchEngineAutoDispatchPacing) {
     constexpr uint32_t kBurstLength = 6;
     // Release interval in engine core cycles: far above the burst's write time, so the burst can
     // outrun it.
     constexpr uint32_t kAutoDispatchCycles = 8192;
-    // Slots of quasar_fds_record_worker.cpp and the burst values, mirrored from it; the dispatch
-    // side carries only the result word.
+    // Slots of quasar_fds_auto_pacing_dispatch.cpp.
+    constexpr uint32_t kSlotElapsedCycles = 1;
+    constexpr uint32_t kNumDispatchSlots = 2;
+    constexpr uint32_t kMinElapsedCycles = (kBurstLength - 1) * (kAutoDispatchCycles + 1);
+    // Slots of quasar_fds_record_worker.cpp and the burst values, mirrored from it.
     constexpr uint32_t kSlotRecordedCount = 1;
     constexpr uint32_t kSlotFirstValue = 2;
     constexpr uint32_t kBurstValueBase = 2;
@@ -757,6 +762,7 @@ TEST_F(QuasarFdsFixture, DispatchEngineAutoDispatchPacing) {
                     {{"burst_length", kBurstLength},
                      {"auto_dispatch_cycles", kAutoDispatchCycles},
                      {"poll_iterations", kPollIterations}},
+                .num_dispatch_slots = kNumDispatchSlots,
                 .worker_kernel = fds_kernel_path("quasar_fds_record_worker.cpp"),
                 .worker_groups = {WorkerGroup{
                     .cores = kSingleWorkerCore,
@@ -765,6 +771,8 @@ TEST_F(QuasarFdsFixture, DispatchEngineAutoDispatchPacing) {
         log_fds_program(result);
 
         EXPECT_EQ(result.dispatch[0].status[kSlotResult], kComplete);
+        EXPECT_GE(result.dispatch[0].status[kSlotElapsedCycles], kMinElapsedCycles)
+            << "the burst reached the worker faster than the pacing allows";
 
         const std::vector<uint32_t>& worker_status = result.workers[0].status;
         EXPECT_EQ(worker_status[kSlotResult], kComplete) << "worker never saw the last burst value";
