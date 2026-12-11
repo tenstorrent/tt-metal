@@ -47,7 +47,7 @@ class CCLManager:
         self.topology = topology
         # Each mesh axis runs `topology` if it can, else Linear: the same answer the CCL ops reach themselves.
         probe = ttnn.allocate_tensor_on_device(ttnn.Shape((32, 32)), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh_device)
-        self._topologies = [ttnn.get_usable_topology(probe, topology, axis) for axis in range(len(mesh_device.shape))]
+        self._topologies = [ttnn.get_usable_topology(probe, topology, axis) for axis in range(mesh_device.shape.dims())]
         ttnn.deallocate(probe)
         self._op_topologies = {}
 
