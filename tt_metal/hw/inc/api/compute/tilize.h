@@ -67,7 +67,7 @@ ALWI void tilize_init(uint32_t icb, uint32_t block, uint32_t ocb, uint32_t call_
 #endif
 #else
     // Quasar tilizes the whole row of `block` tiles in one MOP run per tilize_block call (#42757); math and pack
-    // below stay per tile, as on BH/WH.
+    // take one DEST section per chunk of tiles in tilize_block (one per tile on BH/WH).
     UNPACK((llk_unpack_tilize_init(icb, block)));
     MATH((llk_math_eltwise_unary_datacopy_init<
           DataCopyType::A2D,

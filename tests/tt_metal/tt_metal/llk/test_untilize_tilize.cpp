@@ -1505,8 +1505,9 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilize) {
 }
 
 // Unpack-to-dest tilize: the unpacker tilizes straight into DEST, the route the tilize op factories take for fp32.
-// 32-bit inputs into a 32-bit DEST, Float16_b into a 16-bit DEST. Every tile is its own DEST section, so the wider
-// blocks run several SyncHalf sections per block and exercise the bank alternation.
+// 32-bit inputs into a 32-bit DEST, Float16_b into a 16-bit DEST. The unpacker lends one DEST section per chunk of
+// tiles (4 in a 32-bit DEST, 8 for Float16_b in a 16-bit one, double with a full sync), so the wider blocks run
+// several sections per block and exercise the bank alternation.
 TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeToDest) {
     std::vector<vector<std::uint32_t>> test_configs = {{1, 4}, {5, 3}, {2, 10}};
     for (auto& cfg : test_configs) {
