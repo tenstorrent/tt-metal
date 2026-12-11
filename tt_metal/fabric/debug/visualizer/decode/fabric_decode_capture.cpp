@@ -9,6 +9,7 @@
 #include <bit>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include <fmt/format.h>
@@ -87,29 +88,26 @@ struct RouterRecordEntry {
     const capture::RouterRecord* record = nullptr;
 };
 
-// The record's chip and router entries, each looked up by its path.
-struct RecordEntriesByPath {
-    std::unordered_map<std::string, const capture::ChipRecord*> chips;
+// The record's router entries, looked up by path. Fails on duplicate chips or routers.
+std::unordered_map<std::string, RouterRecordEntry> collect_record_entries_by_path(
+    const capture::CaptureRecord& record) {
+    std::unordered_set<std::string> seen_chips;
     std::unordered_map<std::string, RouterRecordEntry> routers;
-};
-
-RecordEntriesByPath collect_record_entries_by_path(const capture::CaptureRecord& record) {
-    RecordEntriesByPath entries;
     for (const capture::ChipRecord& chip : record.chips) {
         const std::string chip_path = manifest::chip_path(chip.path);
         TT_FATAL(
-            entries.chips.emplace(chip_path, &chip).second,
+            seen_chips.insert(chip_path).second,
             "Fabric decode: the capture record has chip {} twice",
             chip_path);
         for (const capture::RouterRecord& router : chip.routers) {
             const std::string path = manifest::router_path(router.target.router.path);
             TT_FATAL(
-                entries.routers.emplace(path, RouterRecordEntry{.chip_record = &chip, .record = &router}).second,
+                routers.emplace(path, RouterRecordEntry{.chip_record = &chip, .record = &router}).second,
                 "Fabric decode: the capture record has router {} twice",
                 path);
         }
     }
-    return entries;
+    return routers;
 }
 
 }  // namespace
@@ -163,15 +161,6 @@ RouterCapture::RouterCapture(
     status_ = RouterReadStatus::COMPLETE;
 }
 
-const capture::ReadRecord* RouterCapture::find_failed_read() const {
-    if (paired_.record == nullptr) {
-        return nullptr;
-    }
-    const auto read = std::ranges::find_if(
-        paired_.record->reads, [](const capture::ReadRecord& read) { return read.error.has_value(); });
-    return read == paired_.record->reads.end() ? nullptr : &*read;
-}
-
 std::optional<RegisterRead> RouterCapture::find_register_read(uint64_t address) const {
     const auto read = register_reads_.find(address);
     return read == register_reads_.end() ? std::nullopt : std::optional(read->second);
@@ -189,7 +178,7 @@ const RouterCapture* RankCapture::find_router(const manifest::RouterRef& ref) co
 
 RankCapture index_rank_capture(const DecodeInputs& inputs) {
     const capture::CaptureRecord& record = inputs.capture.get_record();
-    RecordEntriesByPath entries = collect_record_entries_by_path(record);
+    std::unordered_map<std::string, RouterRecordEntry> entries = collect_record_entries_by_path(record);
     RankCapture rank;
 
     // Pair every router of every local chip in the manifest with its entries in the capture record.
@@ -200,19 +189,17 @@ RankCapture index_rank_capture(const DecodeInputs& inputs) {
                 continue;
             }
             const FabricNodeId node = manifest::get_fabric_node_id(mesh, chip);
-            const auto chip_record = entries.chips.find(manifest::chip_path(node));
             for (const manifest::Router& router : chip.local->routers) {
                 PairedRouter paired{
                     .ref = {.node = node, .key = router.key},
                     .router = &router,
-                    .chip_record = chip_record == entries.chips.end() ? nullptr : chip_record->second,
                 };
                 paired.path = manifest::router_path(paired.ref);
                 // Paired entries are removed, so what's left at the end is what the manifest doesn't have.
-                if (const auto entry = entries.routers.find(paired.path); entry != entries.routers.end()) {
+                if (const auto entry = entries.find(paired.path); entry != entries.end()) {
                     paired.chip_record = entry->second.chip_record;
                     paired.record = entry->second.record;
-                    entries.routers.erase(entry);
+                    entries.erase(entry);
                 }
                 rank.routers.emplace_back(std::move(paired), inputs.capture, inputs.manifest.facts.arch.l1);
             }
@@ -222,7 +209,7 @@ RankCapture index_rank_capture(const DecodeInputs& inputs) {
     for (const capture::ChipRecord& chip : record.chips) {
         for (const capture::RouterRecord& router : chip.routers) {
             std::string path = manifest::router_path(router.target.router.path);
-            if (entries.routers.contains(path)) {
+            if (entries.contains(path)) {
                 rank.record_routers_not_in_manifest.push_back(std::move(path));
             }
         }

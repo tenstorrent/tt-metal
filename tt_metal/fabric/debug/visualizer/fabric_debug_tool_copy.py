@@ -5,7 +5,7 @@
 
 """Copies one capture's files, and the manifests of each run it captured, to a folder of their own.
 
-Usage: fabric_debug_tool_copy.py <capture_id> [--logs-path <path>] [--dest <dir>]
+Usage: fabric_debug_tool_copy.py <capture_id> --dest <dir> [--logs-path <path>]
 
 For each run folder under <logs>/generated/fabric_debug/runs/ that holds captures/<capture_id>/ (one per fabric, so
 several when the job is split into sub-contexts), copies the run's manifests and that capture's folder to
@@ -24,7 +24,6 @@ already has it, or a copy failed.
 """
 
 import argparse
-import getpass
 import os
 import pathlib
 import shutil
@@ -36,10 +35,6 @@ EXIT_FAILED = 2
 def get_default_logs_directory():
     """The logs folder tt-metal and the tools use: TT_METAL_LOGS_PATH, else the working folder."""
     return pathlib.Path(os.environ.get("TT_METAL_LOGS_PATH") or os.getcwd()).resolve()
-
-
-def get_default_destination():
-    return pathlib.Path("/scratch") / (os.environ.get("USER") or getpass.getuser()) / "fabric_debug_tool_artifacts"
 
 
 def make_runs_directory(logs_dir):
@@ -107,14 +102,15 @@ def main(argv):
     parser.add_argument(
         "--dest",
         type=pathlib.Path,
-        help="Where the capture's folder goes. Defaults to /scratch/$USER/fabric_debug_tool_artifacts",
+        required=True,
+        help="Where the capture's folder goes (copies into <dest>/<capture_id>/)",
     )
     options = parser.parse_args(argv)
 
     if not is_capture_id(options.capture_id):
         fail(f"{options.capture_id!r} isn't a capture id")
     logs_dir = options.logs_path.resolve() if options.logs_path else get_default_logs_directory()
-    dest_dir = (options.dest or get_default_destination()).resolve() / options.capture_id
+    dest_dir = options.dest.resolve() / options.capture_id
 
     capture_dirs = find_capture_directories(logs_dir, options.capture_id)
     if not capture_dirs:

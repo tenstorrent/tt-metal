@@ -77,7 +77,7 @@ void check_stream_count(
 // coverage, and its findings.
 template <typename Region>
 DecodedRegion decode_region(std::string_view path, const Region& region, RouterWalk& walk) {
-    const ValueContext context{.rank = walk.rank, .mesh = walk.mesh, .path = path};
+    const ValueContext context{.rank = walk.rank, .mesh = walk.mesh};
     const std::string region_path = fmt::format("{}/{}", walk.decoded.path, path);
     const auto decode_values = [&](const auto& values) {
         count_region(values, walk.decoded.data.analysis.capture);

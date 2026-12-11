@@ -38,7 +38,7 @@ fabric_visualizer/
 | `fabric_visualizer_common_unit_tests` | `common/unit/` | The serializer's generic rules, TypeScript emitter, and enum/kind spellings. Links no `tt_metal`. |
 | `fabric_manifest_unit_tests` | `manifest/unit/`, `manifest/support/` | The manifest's model, writer, reader, and validators, on hand-built facts. |
 | `fabric_capture_unit_tests` | `capture/unit/` | Matching a plan to the chips, the capture's files, and its record. |
-| `fabric_decode_unit_tests` | `decode/unit/` | Typed read: a capture written by capture's own writer, read back as each region's type. Interpreters that read their value's context: its ERISC and its slot's channel from the path. Stream registers: each register's facts from its path, and uncredited_at_peer from two routers' captures. Mesh geometry: steps between chips, and the router that receives from a side. |
+| `fabric_decode_unit_tests` | `decode/unit/` | Typed read, value interpreters and `DecodedFile` / `.d.ts` emission, stream registers and `uncredited_at_peer`, and mesh geometry. |
 
 ## Device tests
 

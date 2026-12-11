@@ -12,7 +12,6 @@
 
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_mesh_geometry.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_read.hpp"
-#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 
 namespace tt::tt_fabric::decode {
 

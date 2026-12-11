@@ -35,7 +35,6 @@
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_mesh_geometry.hpp"
 #include "tt_metal/fabric/debug/visualizer/decode/fabric_decode_packet_header.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_model.hpp"
-#include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_names.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_serialize.hpp"
 #include "tt_metal/fabric/debug/visualizer/manifest/fabric_manifest_type_registry.hpp"
 
@@ -50,17 +49,14 @@ struct RankContext {
     const MeshGeometry& geometry;
 };
 
-// Where one value is: its rank, its router's mesh, its region's path, and which element of the region it is. Built by
-// the walk, so building one looks nothing up. An interpreter that needs more than its value reads it from here; one
-// that needs nothing ignores it.
+// Context for interpreting one value: its rank, its router's mesh, and which element of the region it is. Built by the
+// walk, so building one looks nothing up. An interpreter that needs more than its value reads it from here; one that
+// needs nothing ignores it.
 struct ValueContext {
     const RankContext& rank;
     // The router's mesh: its shape gives how many intra-mesh direction entries are its chips, and splits a 2D route's
     // maps.
     const manifest::Mesh& mesh;
-    // The region's path below the router's node, such as "fields/erisc0/code_profiling" or
-    // "channels/senders/vc0/ch1/ring_buffer". The manifest's path accessors read its ERISC and its channel.
-    std::string_view path;
     // Which element of the region the value is: CodeProfilingTimerResult element i is timer bit i.
     uint32_t element_index = 0;
 };
@@ -126,41 +122,11 @@ concept has_region_interpreter = requires(std::span<const T> elements, const Val
 template <typename T>
 concept Interpretable = has_element_interpreter<T> || has_region_interpreter<T> || visualizer::has_serialize_rule<T>;
 
-namespace detail {
-
-template <typename T>
-struct Shown {
-    using type = T;
-};
-
-template <has_element_interpreter T>
-struct Shown<T> {
-    using type = typename Interpreter<T>::Output;
-};
-
-}  // namespace detail
-
-// What one element of a T is shown as: its Interpreter's Output, or the T itself.
-template <typename T>
-using shown_t = typename detail::Shown<T>::type;
-
-// One element of a T, as it's shown.
-template <typename T>
-shown_t<T> make_shown(const T& value, const ValueContext& context) {
-    if constexpr (has_element_interpreter<T>) {
-        return Interpreter<T>::interpret(value, context);
-    } else {
-        return value;
-    }
-}
-
-// One element's JSON, as it's shown. A type shown only as a whole region has none.
-template <typename T>
-json make_interpreted_json(const T& value, const ValueContext& context) {
-    return visualizer::write_json(make_shown(value, context));
-}
-
 // -- Meanings that need no context: the wire types of the kernel types' Serializers, below.
+
+// Pure reflection mirrors of non-reflectable kernel structs (user constructors or C arrays). Each carries a
+// compile-time drift check and can be deleted if the upstream kernel type becomes a reflectable aggregate (e.g., using
+// std::array).
 
 // A worker's NOC coordinates. WorkerXY has constructors, so it isn't an aggregate reflect can read.
 struct WorkerCoordinates {
@@ -170,15 +136,6 @@ struct WorkerCoordinates {
 static_assert(
     sizeof(WorkerXY) == sizeof(WorkerCoordinates),
     "DRIFT CAUGHT IN FABRIC VISUALIZER - DECODE: WorkerCoordinates mirrors WorkerXY");
-
-// A mask of a flag enum's enumerators: its number, the names of the one-bit enumerators set in it, and the bits no
-// enumerator names, null when there are none. Its own enum would be written as one enumerator.
-template <typename E>
-struct FlagsView {
-    std::underlying_type_t<E> value = 0;
-    std::vector<std::string> names;
-    std::optional<std::underlying_type_t<E>> unnamed_bits;
-};
 
 // handshake_info_t's members, by name, padding included: reflect can't read its padding and scratch C arrays.
 struct HandshakeInfoView {
@@ -207,6 +164,17 @@ static_assert(
     sizeof(DynamicInfo) == sizeof(DynamicInfoView) &&
         std::extent_v<decltype(DynamicInfo::erisc)> == std::tuple_size_v<decltype(DynamicInfoView::erisc)>,
     "DRIFT CAUGHT IN FABRIC VISUALIZER - DECODE: DynamicInfoView mirrors DynamicInfo");
+
+// Semantic views: context-free interpretations that transform or slice a kernel type beyond raw reflection.
+
+// A mask of a flag enum's enumerators: its number, the names of the one-bit enumerators set in it, and the bits no
+// enumerator names, null when there are none. Its own enum would be written as one enumerator.
+template <typename E>
+struct FlagsView {
+    std::underlying_type_t<E> value = 0;
+    std::vector<std::string> names;
+    std::optional<std::underlying_type_t<E>> unnamed_bits;
+};
 
 // The router's own part of the routing table, its state_manager: the router's state and the host's command. The rest
 // is the chip's, decoded once per chip by decode_chip_routing_table (fabric_decode_routing_table.hpp).

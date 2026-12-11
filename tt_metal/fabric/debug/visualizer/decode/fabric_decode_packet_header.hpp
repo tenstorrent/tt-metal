@@ -44,6 +44,11 @@ struct NocMulticastRect {
     NocCoordinates size;
 };
 
+// Decoded command representations built from the kernel's raw `NocCommandFields` union (fabric_edm_packet_header.hpp).
+// These are not duplicates of the kernel command structs: `NocCommandFields` is an untagged C union whose members have
+// non-aggregate constructors / C arrays, packed 64-bit NOC addresses (split via `NocAddressLayout`), bitfield/index
+// encodings (scatter chunks, sparse multicast targets), and raw `bool flush` bytes read safely via `std::bit_cast`.
+
 // One chunk of a scatter write: a write of size_bytes (null on a last write chunk for the rest of the payload), a
 // semaphore increment (null on a 4th chunk, which has no chunk_size), or a nop.
 struct ScatterWriteChunk {

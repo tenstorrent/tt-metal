@@ -93,8 +93,8 @@ them, such as:
 fabric_debug_tool: capture and decode successful, capture id 20261105T223000Z
 Artifacts stored in:
   /data/me/logs/generated/fabric_debug/runs/20261105T221500Z-1a2b3c4d/captures/20261105T223000Z
-To copy them to /scratch/$USER/fabric_debug_tool_artifacts/20261105T223000Z/ (or another folder with --dest):
-  python3 .../fabric_debug_tool_copy.py 20261105T223000Z --logs-path /data/me/logs
+To copy them to <dest_dir>/20261105T223000Z/:
+  python3 .../fabric_debug_tool_copy.py 20261105T223000Z --logs-path /data/me/logs --dest '<dest_dir>'
 ```
 
 When the ranks ran on other hosts and the logs folder isn't shared between them, each host has its own ranks' files.
@@ -124,14 +124,14 @@ where the copy should go, with the command `fabric_debug_tool.py` printed:
 
 ```bash
 python3 $TT_METAL_HOME/tt_metal/fabric/debug/visualizer/fabric_debug_tool_copy.py <capture_id> \
-    [--logs-path <path>] [--dest <dir>]
+    --dest <dir> [--logs-path <path>]
 ```
 
 | Option | Default | What it does |
 | --- | --- | --- |
 | `<capture_id>` | Required | The capture to copy |
+| `--dest <dir>` | Required | Where the capture's folder goes (`<dest>/<capture_id>/`) |
 | `--logs-path <path>` | `TT_METAL_LOGS_PATH`, else the working folder | The workload's logs folder |
-| `--dest <dir>` | `/scratch/$USER/fabric_debug_tool_artifacts` | Where the capture's folder goes |
 
 For each run folder that has the capture, it copies the run's manifests and the capture's folder, and nothing else:
 

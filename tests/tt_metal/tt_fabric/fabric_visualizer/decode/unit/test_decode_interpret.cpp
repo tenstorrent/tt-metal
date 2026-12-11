@@ -56,14 +56,13 @@ struct KernelStructWithConstructor {
 // make_facts' rank: router E0 on M0/C0, a 1D run whose header is LowLatencyPacketHeaderT<0>.
 class DecodeInterpretTest : public ::testing::Test {
 protected:
-    // The context of element `element_index` of E0's region at `path`. The facts must not change after the first
-    // call, which builds the mesh geometry from them.
-    ValueContext make_context(std::string_view path, uint32_t element_index = 0) {
-        return ValueContext{
-            .rank = get_rank(), .mesh = facts_.meshes.at(0), .path = path, .element_index = element_index};
+    // The context of element `element_index` on E0's mesh. The facts must not change after the first call, which builds
+    // the mesh geometry from them.
+    ValueContext make_context(uint32_t element_index = 0) {
+        return ValueContext{.rank = get_rank(), .mesh = facts_.meshes.at(0), .element_index = element_index};
     }
 
-    // Where E0's ring buffer at `path` is, under the same rule as make_context.
+    // Where E0's ring buffer is, under the same rule as make_context.
     SlotLocation make_slot_location(const manifest::RegionPathChannel& channel) {
         return SlotLocation{.rank = get_rank(), .router = get_router(), .router_ref = router_ref_, .channel = channel};
     }
@@ -105,9 +104,9 @@ LowLatencyPacketHeaderT<0> make_write_here_header() {
 
 TEST_F(DecodeInterpretTest, CodeProfilingTimerIsNamedByItsElement) {
     get_router().fields.at(0).code_profiling_timers = 0b1;
-    const std::string path = manifest::format_fields_member_region_path("", 0, "code_profiling");
-    const json out = make_interpreted_json(CodeProfilingTimerResult{}, make_context(path, 0));
+    const json out = visualizer::write_json(make_decoded_element(CodeProfilingTimerResult{}, make_context(0)));
 
+    EXPECT_EQ(out.at("kind"), "code_profiling_timer_view");
     EXPECT_EQ(out.at("timer"), "receiver_channel_forward");
     // Whether the ERISC has the timer on is the region's analysis, not the value's.
     EXPECT_FALSE(out.contains("enabled"));
@@ -154,7 +153,7 @@ TEST_F(DecodeInterpretTest, TelemetryShowsEveryStatisticAsRead) {
     value.static_info.version = facts_.arch.fabric_telemetry_version;
     value.dynamic_info.erisc[0].tx_heartbeat.full = 5;
 
-    const json out = make_interpreted_json(value, make_context("l1_areas/fabric_telemetry"));
+    const json out = visualizer::write_json(make_decoded_element(value, make_context()));
 
     EXPECT_EQ(out.at("kind"), "fabric_telemetry_view");
     EXPECT_EQ(out.at("dynamic_info").at("erisc").at(0).at("tx_heartbeat"), 5);
@@ -168,7 +167,7 @@ TEST_F(DecodeInterpretTest, TelemetryShowsItsMaskAndPostcodeNamed) {
     value.dynamic_info.tx_bandwidth.elapsed_cycles.full = uint64_t{1} << 40;
     value.postcode = 3;
 
-    const json out = make_interpreted_json(value, make_context("l1_areas/fabric_telemetry"));
+    const json out = visualizer::write_json(make_decoded_element(value, make_context()));
 
     // supported_stats is a mask: each statistic set in it by name, and the bit none names.
     const json& supported_stats = out.at("static_info").at("supported_stats");
@@ -200,10 +199,9 @@ TEST_F(DecodeInterpretTest, HeaderShowsItsTypedCommandAndRoute) {
     header.command_fields.unicast_seminc.val = 3;
     header.command_fields.unicast_seminc.flush = true;
 
-    const std::string path =
-        manifest::format_channel_region_path({.is_receiver = true, .vc = 0, .channel = 0}) + "/ring_buffer";
-    const json out = make_interpreted_json(header, make_context(path));
+    const json out = visualizer::write_json(make_decoded_element(header, make_context()));
 
+    EXPECT_EQ(out.at("kind"), "packet_header_view");
     EXPECT_EQ(out.at("noc_send_type"), "noc_unicast_atomic_inc");
     EXPECT_EQ(out.at("command").at("kind"), "unicast_atomic_inc_command");
     EXPECT_EQ(out.at("command").at("increment"), 3);
@@ -235,11 +233,9 @@ TEST_F(DecodeInterpretTest, Route2dEncodesUnicastAndMulticast) {
 
 TEST_F(DecodeInterpretTest, UnwrittenSlotIsShownAndNotWritten) {
     const LowLatencyPacketHeaderT<0> header = make_unwritten_header();
-    const std::string path =
-        manifest::format_channel_region_path({.is_receiver = true, .vc = 0, .channel = 0}) + "/ring_buffer";
 
     // The interpreter shows the zeros as read; whether a packet was ever written there is the analysis's.
-    EXPECT_TRUE(make_interpreted_json(header, make_context(path)).is_object());
+    EXPECT_TRUE(visualizer::write_json(make_decoded_element(header, make_context())).is_object());
     EXPECT_FALSE(is_slot_written(header));
     EXPECT_TRUE(is_slot_written(make_write_here_header()));
 }
@@ -251,7 +247,7 @@ TEST_F(DecodeInterpretTest, KernelStructIsWrittenAsEachMemberByItsName) {
     value.nested_array[1][0] = 4;
     value.xy = WorkerXY(5, 6);
 
-    const json out = make_interpreted_json(value, make_context("x"));
+    const json out = visualizer::write_json(value);
 
     // Every member, in declaration order.
     std::vector<std::string> keys;
@@ -268,7 +264,7 @@ TEST_F(DecodeInterpretTest, KernelStructIsWrittenAsEachMemberByItsName) {
 }
 
 TEST_F(DecodeInterpretTest, EnumValueNoEnumeratorHasIsItsNumber) {
-    EXPECT_EQ(make_interpreted_json(static_cast<KernelColor>(9), make_context("x")), "9");
+    EXPECT_EQ(visualizer::write_json(static_cast<KernelColor>(9)), "9");
 }
 
 // What has no serializer rule and no Interpreter fails the registry check.
@@ -279,7 +275,7 @@ static_assert(!Interpretable<float>);
 // Every registered type, including all packet header variants, produces a DecodedElement (or ByteCounts) and serializes
 // cleanly.
 TEST_F(DecodeInterpretTest, EveryRegisteredTypeSerializesThroughDecodedElement) {
-    const ValueContext context = make_context("x");
+    const ValueContext context = make_context();
     [&]<typename... Types>(manifest::TypeList<Types...> /*types*/) {
         const auto check = [&]<typename T>(std::type_identity<T> /*type*/) {
             SCOPED_TRACE(manifest::get_manifest_type_name<T>());
@@ -306,7 +302,7 @@ TEST_F(DecodeInterpretTest, DecodedRegionVariantsSerializeWithKindAndComposedRea
         .element_size = 4,
         .type = "uint32_t",
         .multi_sampled = manifest::MultiSampleRole::LOOP_HEARTBEAT};
-    const ValueContext context = make_context("fields/erisc0/edm_status");
+    const ValueContext context = make_context();
 
     const RegionReads<uint32_t> reads{
         {.round = 0, .t_ns = 100, .bin_offset = 16, .elements = {11}},
@@ -365,7 +361,7 @@ TEST_F(DecodeInterpretTest, ChipRoutingTableSerializes1dMode) {
     table.mesh_y_size = 1;
     table.mesh_x_size = 2;
 
-    const json out = visualizer::write_json(decode_chip_routing_table(table, make_context("l1_areas/routing_table")));
+    const json out = visualizer::write_json(decode_chip_routing_table(table, make_context()));
     EXPECT_EQ(out.at("identity").at("mesh_id"), 0);
     EXPECT_EQ(out.at("identity").at("device_id"), 1);
     EXPECT_EQ(out.at("mode").at("kind"), "routing_table1d");

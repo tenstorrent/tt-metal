@@ -19,13 +19,13 @@ namespace {
 void check_capture_is_from_manifest(const capture::ManifestFile& manifest, const capture::LoadedCapture& capture) {
     const capture::ManifestIdentity& captured_from = capture.get_record().manifest;
     TT_FATAL(
-        captured_from.blake3 == manifest.blake3,
+        captured_from.blake3 == manifest.digest.blake3,
         "Fabric decode: the capture was taken from a manifest with BLAKE3 {} (\"{}\"), but {} has BLAKE3 {}; decode "
         "needs the manifest the capture read",
         captured_from.blake3,
         captured_from.file,
         manifest.path.string(),
-        manifest.blake3);
+        manifest.digest.blake3);
 }
 
 }  // namespace
