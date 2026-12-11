@@ -407,7 +407,7 @@ ALWI void topk_strip_rank_tags(std::uint32_t idst) {
  * Moves a uint16 index tile that lives in 32-bit DEST as a plain integer into the packer-visible
  * high half (SFPSTORE mode 9), before it is packed. Requires 32-bit DEST (is_fp32_dest_acc_en,
  * checked at compile time). Must run on MATH while DEST is still acquired (before tile_regs_commit
- * / pack_tile). Not supported on Quasar, which has no UInt16 (compile error).
+ * / pack_tile). No-op on Quasar, which has no UInt16: its index tile already holds Int32 words.
  */
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void topk_finalize_uint16_indices(std::uint32_t idst) {

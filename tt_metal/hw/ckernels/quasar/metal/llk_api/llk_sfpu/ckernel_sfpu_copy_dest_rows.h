@@ -22,7 +22,7 @@ namespace sfpu {
 // vectors in all, and row 4 * band + j is lane group j (lanes 8j..8j+7) of each of those four. vConstTileId = 2 * lane,
 // so the lane group is vConstTileId >> 4. The band kernel of ckernel_sfpu_binary_bcast.h walks the same geometry.
 // Quasar's Dest as sfpi addresses it, and its vConstTileId lane map, are the same as Blackhole's (lane map checked on
-// ttsim and the emulator by storing vConstTileId to Dest), so this is the Blackhole kernel unchanged.
+// ttsim by storing vConstTileId to Dest; emulator check pending), so this is the Blackhole kernel unchanged.
 //
 // Every load and store is a raw one (sfpi DataLayout U32 on an fp32 DEST, U16 on a 16-bit one): the SFPU's float
 // load / store modes flush denormals, the raw modes move the datum's bits untouched, so the copies are exact for every
