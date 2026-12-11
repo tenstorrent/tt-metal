@@ -8,13 +8,9 @@ import torch
 import ttnn
 from models.common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.reference.kda import kda_forward_reference
-from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import (
-    assert_accurate,
-    assert_bit_identical,
-    decode_tail,
-    make_actual_start,
-)
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import decode_tail, make_actual_start
 from models.demos.deepseek_v3_d_p.tests.kda.utils import make_small_kda_test_config, random_weights
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 from models.demos.deepseek_v3_d_p.tt.kda.kda import KdaState, ttKDA
 
 pytestmark = run_for_blackhole()
@@ -109,6 +105,6 @@ def test_trace_replay_matches_eager_without_mutating_input_state(device: ttnn.De
     input_state_after = (ttnn.to_torch(input_state.recurrent), ttnn.to_torch(input_state.convolution))
     ttnn.release_trace(device, trace_id)
 
-    assert_bit_identical(eager_result, replayed_output, name="traced layer output")
+    assert_equal(eager_result, replayed_output, name="traced layer output", bitwise=True)
     for name, expected, actual in zip(("recurrent", "convolution"), input_state_before, input_state_after):
-        assert_bit_identical(expected, actual, name=f"traced input {name} state")
+        assert_equal(expected, actual, name=f"traced input {name} state", bitwise=True)

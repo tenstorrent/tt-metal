@@ -22,7 +22,7 @@ void bind_experimental_high_bw_all_gather_operation(nb::module_& mod) {
             Per chip, per ring direction and per link one fabric link worker core reads (its own shard
             from the input, forwarded shards from the output) and sends each fabric chunk one fabric hop
             into the same pages of the neighbour's output; local copy cores write the chip's own shard
-            (and convert an ND-sharded input). Link workers sit as close as the core grid allows to their
+            (an ND-sharded input: the link workers write it). Link workers sit as close as the core grid allows to their
             link's Ethernet core. Calls are fenced: no chip writes into a neighbour's output before the
             neighbour has started the same call. Even rings are balanced (the opposite shard travels half
             each way). With ``cluster_axis=None`` on a torus whose sides are both at least 3, the mesh is
@@ -97,6 +97,10 @@ void bind_experimental_high_bw_all_gather_operation(nb::module_& mod) {
                 gathered_slab_global: Block-cyclic slab width in gathered-dim elements
                     (``chunk_local * num_devices``). Required with ``gathered_prefix_tensor`` and hashed,
                     being structural rather than per-chunk.
+                gathered_active_below: With ``gathered_prefix_tensor``: copy nothing when the chunk start is at
+                    or past this (0: always copy), so one captured call serves chunks on both sides. Every chip
+                    decides from its own copy of the chunk start: ``gathered_prefix_tensor`` must hold the same value
+                    on every chip. Hashed.
                 ready_semaphore: Optional caller-owned persistent startup semaphore. Must be
                     supplied together with ``data_valid_semaphore`` and initialized to zero on
                     the complete worker-core restriction before the first call.
@@ -124,6 +128,7 @@ void bind_experimental_high_bw_all_gather_operation(nb::module_& mod) {
         nb::arg("batch_slot_layer_idx") = 0,
         nb::arg("gathered_prefix_tensor") = nb::none(),
         nb::arg("gathered_slab_global") = 0,
+        nb::arg("gathered_active_below") = 0,
         nb::arg("ready_semaphore") = nb::none(),
         nb::arg("data_valid_semaphore") = nb::none(),
         nb::arg("full_mesh_outer_axis") = 0);

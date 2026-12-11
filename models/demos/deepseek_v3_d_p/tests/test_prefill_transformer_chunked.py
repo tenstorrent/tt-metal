@@ -20,6 +20,8 @@ Requires an 8x4 Blackhole mesh and (env from the task):
     DEEPSEEK_V3_HF_MODEL=/mnt/models/deepseek-ai/DeepSeek-R1-0528
     TT_DS_PREFILL_HOST_REF_CACHE=/mnt/models/deepseek-prefill-cache/goldened
 Override the trace dir with PREFILL_TRACE_DIR.
+
+Capturing a real prompt's layer outputs: see LayerOutputCapture.
 """
 
 import copy
@@ -53,13 +55,18 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_xy_device_params,
 )
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.kda_slabs import attach_kda_states
+from models.demos.deepseek_v3_d_p.tests.measure.determinism import (
+    marker_chips,
+    merge_device_mismatch_markers,
+    mismatch_report,
+)
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.transformer import TtKimiK3Transformer
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import (
     full_indexer_rank,
     get_fused_ring_host_timing,
-    normalized_hadamard_matrix,
     reset_fused_ring_host_timing,
     resolve_has_indexer,
+    rotate_index_keys,
 )
 from models.demos.deepseek_v3_d_p.tt.mla.rope import ChunkMetadata, write_chunk_metadata
 from models.demos.deepseek_v3_d_p.tt.mla.utils import (
@@ -68,12 +75,18 @@ from models.demos.deepseek_v3_d_p.tt.mla.utils import (
     rotated_chip_positions,
 )
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode, assert_gate_mode_matches_adapter
+from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_device_params, moe_block_fabric_payload_size
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import _SPARSE_MLA_OVERLAP_GATHER_ROWS, per_axis_topology
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import get_block_timings, reset_block_timings
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS
 from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import mesh_cache_key
-from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_kvpe_cache, init_mla_kv_cache
+from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
+    MlaKvCache,
+    MlaKvCacheFormat,
+    init_kvpe_cache,
+    init_mla_kv_cache,
+)
 from models.demos.deepseek_v3_d_p.utils.prefill_summary_utils import emit_summary, render_table
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import is_high_power
 from models.demos.deepseek_v3_d_p.utils.stage_4x4_params import is_4x4
@@ -85,6 +98,7 @@ from models.demos.deepseek_v3_d_p.utils.test_utils import (
     read_sharded_rows,
     token_normalized,
     unrotate_cache_layer,
+    write_sharded_rows,
 )
 from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
@@ -94,11 +108,33 @@ SEQ_CACHE = 55 * 1024  # 56320 KV cache length (1 user)
 # updated(seq_cache=...). Kept separate from SEQ_CACHE so the PCC tests (which assert against 55*1024)
 # are untouched.
 SEQ_CACHE_NOPCC = 100 * 1024  # 102400 KV cache length (1 user)
+# The real-data capture (LayerOutputCapture): one chunk past a 512K cache.
+CAPTURE_CHUNKS = 101
 
-# GLM rows only; the Kimi/Mistral rows keep their own device params. 1216 overflowed on the traced path
-# once #58681 added a second all_gather semaphore; 1536 verified on HW for both traced CI legs. Keep in
-# sync with the glm_5_3 runner adapter.
-GLM_L1_SMALL_SIZE = 1536
+# GLM rows only; the Kimi/Mistral rows keep their own device params.
+GLM_L1_SMALL_SIZE = GLM53Config.L1_SMALL_SIZE
+
+
+def _glm_payload():
+    """GLM's fabric payload, the runner's: TtMoe's through moe_block_fabric_payload_size (GLM's MoE is the MoE block,
+    tt/moe_impl.py: its split row's payload, 6208 B)."""
+    return moe_block_fabric_payload_size(GLM53Config, moe_fabric_payload(GLM53Config))
+
+
+def _k3_device_params():
+    """K3's mesh: the XY torus (K3's MoE, the MoE block, hangs at its first call on the 2D mesh fabric) with a fabric
+    payload of one combine row (tt/moe_impl.py)."""
+    return moe_block_device_params(
+        KimiK3Config,
+        fabric2d_device_params(
+            fabric_payload_size=moe_fabric_payload(KimiK3Config),
+            l1_small_size=KimiK3Config.L1_SMALL_SIZE,
+            trace_region_size=256 * 1024 * 1024,
+            fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
+        ),
+    )
+
+
 GLM_TRACE_REGION_SIZE = 512 * 1024 * 1024
 
 
@@ -250,9 +286,9 @@ TRACED_PERF_MARGIN = 0.03
 UNTRACED_PERF_MARGIN = 0.05
 
 GLM_TRACED_BASELINE_CHUNK_TIMES_S = {
-    # Scaled-FP8 KV cache, fabric2d MoE transport, q all-to-all before wkv_b1, sparse KV push in the shared layers.
-    # Cut on bh_sc1_high_power, CI run 42026848687 / job 127259026123.
-    (78, 11, 10): [0.358, 0.350, 0.352, 0.349, 0.353, 0.353, 0.349, 0.349, 0.355, 0.357, 0.364],
+    # CI run 47040020059 / job 144029303051 (bh_sc1_high_power), ~11-13% faster per chunk than the
+    # previous baseline (CI run 44645427912, GLM's MoE moved onto ttnn.experimental.moe_block).
+    (78, 11, 10): [0.232, 0.229, 0.235, 0.233, 0.236, 0.235, 0.234, 0.235, 0.239, 0.239, 0.243],
 }
 # There is NO GLM_UNTRACED_BASELINE_CHUNK_TIMES_S, on purpose (way too many CI oscilations).
 
@@ -294,30 +330,30 @@ MISTRAL4_TRACED_BASELINE_CHUNK_TIMES_S: dict[tuple[int, int, int], list[float]] 
     ],
 }
 MISTRAL4_UNTRACED_BASELINE_CHUNK_TIMES_S: dict[tuple[int, int, int], list[float]] = {
-    # Cut on bh_sc1_high_power (run 41067008100 / job 124125611317), with the routed expert overlapped
-    # with combine_fabric2d. Host-dispatch bound and flat with depth, so this row catches an
+    # Cut on bh_sc1_high_power (run 45661695707 / job 139385717492, one sample), with the routed expert
+    # overlapped with combine_fabric2d. Host-dispatch bound and flat with depth, so this row catches an
     # eager-dispatch regression and cannot see MLA.
     (36, 20, 10): [
-        0.266,
-        0.266,
-        0.263,
-        0.263,
-        0.264,
-        0.264,
-        0.260,
-        0.264,
-        0.259,
-        0.261,
-        0.264,
-        0.266,
-        0.263,
-        0.264,
-        0.261,
-        0.262,
-        0.263,
-        0.260,
-        0.260,
-        0.261,
+        0.229,
+        0.228,
+        0.229,
+        0.229,
+        0.236,
+        0.236,
+        0.230,
+        0.228,
+        0.233,
+        0.232,
+        0.234,
+        0.234,
+        0.233,
+        0.235,
+        0.230,
+        0.229,
+        0.229,
+        0.228,
+        0.229,
+        0.228,
     ],
 }
 
@@ -489,13 +525,12 @@ def _record_indexer_k_cache_pcc(
         return
     p = blockcyclic_positions(stripes, chunk_size, seq_len_cache)
     rope = config.index_head_dim // 2  # [rope | nope]
-    index_hadamard = normalized_hadamard_matrix(config.index_head_dim).float()
     idx_min_pcc = {}
     for i in layers:
         # Compact index cache (GLM-5.3 cross-layer reuse): layer i's slot is its full-indexer rank, not i.
         # Matches the indexer's own write addressing.
         dev_cache = unrotate_cache_layer(cache_full[full_indexer_rank(config, i)], p, total_len)[start:]
-        dev_cache = (dev_cache.float() @ index_hadamard).to(torch.bfloat16)
+        dev_cache = rotate_index_keys(config, dev_cache)  # into the golden's natural basis
         g = _load_layer_rows(trace_dir, layout, "dsa", i, f"indexer_k_layer_{i}", start, total_len)
         pcc_rope, pcc_nope = cache_half_pccs(g, dev_cache, rope, pe_interleave=False)
         idx_min_pcc[i] = min(pcc_nope, pcc_rope)
@@ -653,8 +688,8 @@ def _preload_indexer_k_prefix_from_trace(
     golden (glm_5_3: 0-2 + every 4th); layer i is written to its compacted slot
     full_indexer_rank(config, i), and the cache is strided by the full-layer count over the built
     layers. The golden
-    index_head_dim key is [rope | nope] already in the device's interleaved RoPE basis (GLM). Apply the
-    decode-compatible Hadamard before writing it; no RoPE re-interleave is needed (unlike KVPE's k_pe
+    index_head_dim key is [rope | nope] already in the device's interleaved RoPE basis (GLM). Put it in
+    the index cache's basis (rotate_index_keys) before writing it; no RoPE re-interleave is needed (unlike KVPE's k_pe
     half-split -> interleaved). Rows past the trace are random (timing-representative). Mirrors
     _preload_kvpe_prefix_from_trace otherwise."""
     full_layers = [i for i in range(num_layers) if (trace_dir / "dsa" / f"indexer_k_layer_{i}").exists()]
@@ -678,14 +713,13 @@ def _preload_indexer_k_prefix_from_trace(
         cache_host = torch.zeros(num_slots, tp, seq_len_cache // tp, index_head_dim, dtype=torch.bfloat16)
     else:
         cache_host = torch.zeros(num_slots, 1, seq_len_cache, index_head_dim, dtype=torch.bfloat16)
-    index_hadamard = normalized_hadamard_matrix(index_head_dim).float()
     gen = torch.Generator().manual_seed(2345)  # deterministic random tail (distinct from the KVPE seed)
     for i in full_layers:
         idx_prior = torch.randn(preload_isl, index_head_dim, generator=gen).to(torch.bfloat16)
         if real_len > 0:
             real = _load_layer_rows(trace_dir, layout, "dsa", i, f"indexer_k_layer_{i}", 0, real_len)
             idx_prior[:real_len] = real.to(torch.bfloat16)
-        idx_prior = (idx_prior.float() @ index_hadamard).to(torch.bfloat16)
+        idx_prior = rotate_index_keys(config, idx_prior)
         slot = full_indexer_rank(config, i)
         bc = blockcyclic_cache_host(idx_prior, stripes, chunk_size, seq_len_cache, index_head_dim)[0, 0]  # [seq, D]
         if tp_shard_kv:
@@ -763,6 +797,7 @@ def run_chunked_transformer_padded(
         num_layers,
         experts_per_chip=experts_per_chip,
         first_k_dense=variant.model_config.NUM_DENSE_LAYERS,
+        model_cfg=variant.model_config,
     ), f"TTNN cache incomplete for {num_layers} layers at {effective_cache_path}"
 
     profiler.start("tt_transformer_creation")
@@ -968,6 +1003,7 @@ def run_chunked_transformer(
         num_layers,
         experts_per_chip=experts_per_chip,
         first_k_dense=variant.model_config.NUM_DENSE_LAYERS,
+        model_cfg=variant.model_config,
     ), f"TTNN cache incomplete for {num_layers} layers at {effective_cache_path}"
 
     profiler.start("tt_transformer_creation")
@@ -1335,9 +1371,9 @@ def test_kimi_prefill_transformer_chunked_padded(
         pytest.param(
             (8, 4),
             # L1_SMALL holds the routing semaphores plus the sparse-MLA high-bandwidth-gather
-            # semaphores; GLM needs 1536, not Kimi's 768 (see GLM_L1_SMALL_SIZE).
+            # semaphores and the MoE block's persistent words (GLM53Config.L1_SMALL_SIZE).
             torus_xy_device_params(
-                fabric_payload_size=moe_fabric_payload(GLM53Config),
+                fabric_payload_size=_glm_payload(),
                 l1_small_size=GLM_L1_SMALL_SIZE,
                 trace_region_size=GLM_TRACE_REGION_SIZE,
             ),
@@ -1600,7 +1636,7 @@ def test_mistral4_prefill_transformer_chunked_no_pcc(
         pytest.param(
             (8, 4),
             torus_xy_device_params(
-                fabric_payload_size=moe_fabric_payload(GLM53Config),
+                fabric_payload_size=_glm_payload(),
                 l1_small_size=GLM_L1_SMALL_SIZE,
                 trace_region_size=GLM_TRACE_REGION_SIZE,
             ),
@@ -1617,7 +1653,7 @@ def test_mistral4_prefill_transformer_chunked_no_pcc(
         pytest.param(
             (8, 4),
             fabric2d_device_params(
-                fabric_payload_size=moe_fabric_payload(GLM53Config),
+                fabric_payload_size=_glm_payload(),
                 l1_small_size=GLM_L1_SMALL_SIZE,
                 trace_region_size=GLM_TRACE_REGION_SIZE,
             ),
@@ -1626,19 +1662,31 @@ def test_mistral4_prefill_transformer_chunked_no_pcc(
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="fabric2d-8x4",
         ),
-        # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP on the axis-1 ring, TP=4
-        # on the axis-0 line.
+        # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP on the axis-0 line, TP=4
+        # on the axis-1 ring.
         pytest.param(
             (4, 4),
             torus_x_device_params(
-                fabric_payload_size=moe_fabric_payload(GLM53Config),
+                fabric_payload_size=_glm_payload(),
                 l1_small_size=GLM_L1_SMALL_SIZE,
                 trace_region_size=GLM_TRACE_REGION_SIZE,
             ),
             2,
-            1,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp1",
+            id="torus-x-4x4",
+        ),
+        pytest.param(
+            (4, 4),
+            torus_xy_device_params(
+                fabric_payload_size=_glm_payload(),
+                l1_small_size=GLM_L1_SMALL_SIZE,
+                trace_region_size=GLM_TRACE_REGION_SIZE,
+            ),
+            2,
+            0,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-xy-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -1697,6 +1745,69 @@ def _llama4_scale_buffer(transformer, chunk_size_global):
     """
     rope_setup = getattr(transformer, "rope_setup", None)
     return rope_setup.make_llama4_scale_buffer(chunk_size_global) if rope_setup is not None else None
+
+
+def _kv_divergence_by_iteration(det_copies, chips):
+    """Where a non-deterministic KV cache came apart, for the failure message: per iteration, on the first and the
+    last failing chip, the elements that differ from iteration 0 by cache slab (dim 0: user slot x MLA layer) and the
+    sequence rows (dim -2) they span."""
+    lines = []
+    for chip in sorted({chips[0], chips[-1]}):
+        want = ttnn.to_torch(ttnn.get_device_tensors(ttnn.from_device(det_copies[0]))[chip])
+        for it, copy in enumerate(det_copies[1:], start=1):
+            got = ttnn.to_torch(ttnn.get_device_tensors(ttnn.from_device(copy))[chip])
+            differs = want != got
+            if not differs.any():
+                lines.append(f"  chip {chip} iteration {it}: identical")
+                continue
+            per_slab = differs.flatten(1).sum(dim=1)
+            slabs = {int(i): int(per_slab[i]) for i in torch.nonzero(per_slab).flatten()}
+            rows = torch.nonzero(differs.transpose(0, -2).flatten(1).any(dim=1)).flatten()
+            lines.append(
+                f"  chip {chip} iteration {it}: {int(differs.sum())} differ; slabs {slabs}; "
+                f"rows {int(rows[0])}..{int(rows[-1])} ({len(rows)} rows)"
+            )
+    return "KV divergence by iteration (shape " + str(tuple(want.shape)) + "):\n" + "\n".join(lines)
+
+
+class LayerOutputCapture:
+    """A real prompt's decoder-layer outputs, captured during an untraced prefill for the sparse MLA real-data perf test
+    (tests/sparse_mla/perf_cases.py RealData). Opt in with TT_PREFILL_DUMP_LAYERS="41,57" (layers) and
+    TT_PREFILL_DUMP_DIR; the outputs land in the golden traces' chunked_group_a_v1 layout."""
+
+    def __init__(self, layers: list[int], out_dir: Path, start: int, n_rows: int, hidden: int):
+        self.out_dir, self.start = out_dir, start
+        self.rows = {i: torch.zeros(n_rows, hidden, dtype=torch.bfloat16) for i in layers}
+
+    @classmethod
+    def from_env(cls, *, num_layers: int, prompt_tokens: int, traced: bool, start: int, n_rows: int, hidden: int):
+        layers = [int(v) for v in os.environ.get("TT_PREFILL_DUMP_LAYERS", "").split(",") if v]
+        if not layers:
+            return None
+        assert not traced, "capturing layer outputs needs host snapshots, impossible under trace"
+        # The last layer runs kv-only and snapshots nothing.
+        assert all(0 <= i < num_layers - 1 for i in layers), f"capture layers {layers} need 0 <= i < {num_layers - 1}"
+        assert prompt_tokens >= start + n_rows, (
+            f"the capture needs a real prompt of {start + n_rows} tokens, not {prompt_tokens} "
+            "(set PREFILL_TRACE_DIR to a longer one)"
+        )
+        return cls(layers, Path(os.environ["TT_PREFILL_DUMP_DIR"]), start, n_rows, hidden)
+
+    def record(self, offset: int, natural_pos: torch.Tensor, layer_outputs: dict) -> None:
+        """One chunk's snapshots: rows `offset + natural_pos` (the chunk's rotated order undone)."""
+        for i, rows in self.rows.items():
+            rows[offset + natural_pos] = layer_outputs[f"layer_{i}"][0].to(torch.bfloat16)
+
+    def save(self, token_ids: torch.Tensor) -> None:
+        end = self.start + next(iter(self.rows.values())).shape[0]
+        for i, rows in self.rows.items():
+            key = f"decoder_output_layer_{i}"
+            write_sharded_rows(self.out_dir / "decoder_io" / key, key, self.start, rows)
+        (self.out_dir / "metadata.json").write_text(json.dumps({"token_ids": token_ids[:end].tolist()}))
+        # safetensors writes owner-only and the shared umask drops other-read; CI reads these as another user.
+        for path in [self.out_dir, *self.out_dir.rglob("*")]:
+            path.chmod(0o755 if path.is_dir() else 0o644)
+        logger.info(f"captured layers {list(self.rows)} rows [{self.start}, {end}) to {self.out_dir}")
 
 
 def run_chunked_transformer_updated(
@@ -1972,6 +2083,7 @@ def run_chunked_transformer_updated(
         num_layers,
         experts_per_chip=experts_per_chip,
         first_k_dense=variant.model_config.NUM_DENSE_LAYERS,
+        model_cfg=variant.model_config,
     ), f"TTNN cache incomplete for {num_layers} layers at {effective_cache_path}"
 
     profiler.start("tt_transformer_creation")
@@ -2169,6 +2281,14 @@ def run_chunked_transformer_updated(
     # a layer's host snapshot back into natural chunk order. Built here alongside `flat` so the
     # permutation has exactly one derivation.
     chunk_local_pos = []
+    capture = LayerOutputCapture.from_env(
+        num_layers=num_layers,
+        prompt_tokens=trace_native_len,
+        traced=use_trace,
+        start=preload_isl,
+        n_rows=n_chunks * chunk_size,
+        hidden=emb_dim,
+    )
     for c in range(n_chunks):
         kv_actual = preload_isl + c * chunk_size
         positions = rotated_chip_positions(kv_actual, sp, chunk_local)
@@ -2208,6 +2328,20 @@ def run_chunked_transformer_updated(
         ttnn.deallocate(warm_tokens)
         logger.info("[profile] warmup chunk 0 complete (kernels JITted); measured region begins")
         signpost("PROFILE_MEASURE_START")
+
+    det_copies = []
+    if determinism_check:
+        if num_iters < 2:
+            pytest.skip("determinism_check requires num_iters >= 2 (iteration 0 is the baseline)")
+        det_storage = tt_kvpe_cache.storage if isinstance(tt_kvpe_cache, MlaKvCache) else tt_kvpe_cache
+        # ne compares values: a packed scaled-FP8 cache holds bf16 fields in FP8 bytes, which it would misread.
+        assert det_storage.dtype != ttnn.DataType.FP8_E4M3, "on-device determinism needs a bf16/bfp8 KV cache"
+        # One copy of the KV cache per iteration, allocated before any capture: a buffer allocated while a trace is
+        # live can land on its scratch and be overwritten by the next replay. Compared after the last iteration.
+        det_copies = [ttnn.allocate_tensor_on_device(det_storage.spec, mesh_device) for _ in range(num_iters)]
+        # Same for the copy's program: built after capture, its program-cache buffer would be live across replays.
+        if use_trace:
+            ttnn.copy(det_storage, det_copies[0])
 
     # use_trace: capture the chunk forward ONCE, then replay it per chunk. The per-chunk scalars
     # (slot_id / actual_start / actual_end) cannot be host arguments on a captured program, so they move
@@ -2288,11 +2422,6 @@ def run_chunked_transformer_updated(
         # check_pcc would compare the warm pass's (correct) KV. Fail instead of reporting that.
         assert trace_controller.num_segments > 0, "use_trace captured 0 segments — nothing to replay"
 
-    if determinism_check and num_iters < 2:
-        pytest.skip("determinism_check requires num_iters >= 2 (iteration 0 is the baseline)")
-    det_baseline = None
-    det_failures = []
-
     profiler.start("tt_forward")
     for it in range(num_iters):
         iter_start = time.time()
@@ -2346,10 +2475,12 @@ def run_chunked_transformer_updated(
                 actual_start=kv_actual,
                 actual_end=kv_actual + chunk_size,
                 cache_user_id=0,
-                return_intermediates=check_layer_pcc,
+                return_intermediates=check_layer_pcc or (capture is not None and it == 0),
                 index_kv_cache=tt_index_kv_cache,
             )
             ttnn.synchronize_device(mesh_device)
+            if capture and it == 0:
+                capture.record(c * chunk_size, chunk_local_pos[c], layer_outputs)
             if check_layer_pcc:
                 # min over every chunk (and iteration, though accuracy callers pass num_iters=1 since
                 # each iteration replays the same chunks into the same cache region).
@@ -2385,34 +2516,40 @@ def run_chunked_transformer_updated(
                 )
         iter_total = time.time() - iter_start
         iteration_chunk_times.append(chunk_times)
+        if capture and it == 0:
+            capture.save(token_ids_full)
         logger.info(f"iter {it} done ({n_chunks} chunks) in {iter_total:.3f} seconds")
         if determinism_check:
-            # Compare the whole cache the iteration just wrote, bit-exactly. PCC rounds away a single
-            # flipped element in num_layers x seq x kvpe; torch.equal does not. The cache is the right
-            # surface because it is what every later chunk attends to, so a write landing out of order
-            # inside the replay shows up here even when the final hidden state looks fine.
-            cache_now, _ = gather_cache_natural(tt_kvpe_cache, mesh_device, tp_shard_kv, sp_axis=sp_axis)
-            if det_baseline is None:
-                det_baseline = cache_now
-                logger.info(f"[determinism] iter {it} baseline KV cache {tuple(cache_now.shape)}")
-            elif torch.equal(det_baseline, cache_now):
-                logger.info(f"[determinism] iter {it} KV cache bit-identical to iter 0")
-            else:
-                diff = (det_baseline - cache_now).abs()
-                det_failures.append((it, int((diff > 0).sum()), float(diff.max())))
-                logger.error(
-                    f"[determinism] iter {it} KV cache DIFFERS from iter 0: "
-                    f"{det_failures[-1][1]} element(s), max abs delta {det_failures[-1][2]:.3e}"
-                )
+            # Compare the whole cache the iteration just wrote, exactly. PCC rounds away a single flipped element
+            # in num_layers x seq x kvpe; an exact compare does not. The cache is the right surface because it is
+            # what every later chunk attends to, so a write landing out of order inside the replay shows up here
+            # even when the final hidden state looks fine. On device (tests/measure/determinism.py): each iteration's
+            # cache is copied into its own buffer, and every copy is compared with iteration 0's after the last one.
+            ttnn.copy(det_storage, det_copies[it])
         # Drop iter 0's per-layer MLA/FFN samples (the compile iteration), same as the chunk-time table.
         if it == 0:
             reset_block_timings()
     profiler.end("tt_forward")
 
     if determinism_check:
-        assert not det_failures, "captured-trace replay is not deterministic: " + "; ".join(
-            f"iter {it}: {n} element(s), max abs delta {mx:.3e}" for it, n, mx in det_failures
-        )
+        det_marker = None
+        try:
+            for det_copy in det_copies[1:]:
+                # The mismatch in DRAM interleaved: max cannot reduce the cache's ND sharding.
+                mismatch = ttnn.ne(det_copies[0], det_copy, dtype=ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                det_marker = merge_device_mismatch_markers(det_marker, ttnn.max(mismatch))
+                ttnn.deallocate(mismatch)
+            chips = marker_chips(det_marker)
+            detail = mismatch_report(["KV cache, last iteration"], [det_copies[0]], [det_copies[-1]]) if chips else ""
+            if chips:
+                detail += "\n" + _kv_divergence_by_iteration(det_copies, chips)
+        finally:
+            for t in [det_marker, *det_copies]:
+                if t is not None:
+                    ttnn.deallocate(t)
+        assert (
+            not chips
+        ), f"captured-trace replay is not deterministic: KV cache differs from iteration 0 on chips {chips}\n{detail}"
         logger.success(
             f"[determinism] replay bit-identical across {num_iters} iterations "
             f"(num_layers={num_layers}, n_chunks={n_chunks}, use_trace={use_trace})"
@@ -2919,14 +3056,10 @@ def test_kimi_prefill_transformer_chunked(
     [
         pytest.param(
             (8, 4),
-            fabric2d_device_params(
-                fabric_payload_size=moe_fabric_payload(KimiK3Config),
-                l1_small_size=KimiK3Config.L1_SMALL_SIZE,
-                trace_region_size=256 * 1024 * 1024,
-            ),
+            _k3_device_params(),
             2,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-            id="fabric2d-8x4",
+            id="torus-xy-8x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -3042,8 +3175,8 @@ def test_ds_prefill_transformer_chunked_no_pcc(
 )
 @pytest.mark.parametrize(
     "n_chunks",
-    [1, 2, 5, 10, 11, 20],
-    ids=["chunks1", "chunks2", "chunks5", "chunks10", "chunks_eleven", "chunks20"],
+    [1, 2, 5, 10, 11, 20, CAPTURE_CHUNKS],
+    ids=["chunks1", "chunks2", "chunks5", "chunks10", "chunks_eleven", "chunks20", f"chunks{CAPTURE_CHUNKS}"],
 )
 # preload_isl (multiple of CHUNK): pretend the cache already holds this many prior KV tokens so the
 # measured chunks run at KV depth [preload_isl, preload_isl + n_chunks*CHUNK) WITHOUT first running prefill
@@ -3068,7 +3201,7 @@ def test_ds_prefill_transformer_chunked_no_pcc(
         pytest.param(
             (8, 4),
             torus_xy_device_params(
-                fabric_payload_size=moe_fabric_payload(GLM53Config),
+                fabric_payload_size=_glm_payload(),
                 l1_small_size=GLM_L1_SMALL_SIZE,
                 trace_region_size=GLM_TRACE_REGION_SIZE,
             ),
@@ -3082,30 +3215,41 @@ def test_ds_prefill_transformer_chunked_no_pcc(
         # since TORUS_XY always prefers the snake. Not comparable to the torus leg (all axes go Linear).
         pytest.param(
             (8, 4),
-            fabric2d_device_params(
-                fabric_payload_size=moe_fabric_payload(GLM53Config), l1_small_size=GLM_L1_SMALL_SIZE
-            ),
+            fabric2d_device_params(fabric_payload_size=_glm_payload(), l1_small_size=GLM_L1_SMALL_SIZE),
             2,
             0,
             CHUNK,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="fabric2d-8x4",
         ),
-        # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP on the axis-1 ring, TP=4 on the
-        # axis-0 line, at the 4x4 stages' 2560-token chunk (640 tokens per chip, as on 8x4). Record-only: the
+        # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP on the axis-0 line, TP=4 on the
+        # axis-1 ring, at the 4x4 stages' 2560-token chunk (640 tokens per chip, as on 8x4). Record-only: the
         # perf gate's baselines are 8x4's.
         pytest.param(
             (4, 4),
             torus_x_device_params(
-                fabric_payload_size=moe_fabric_payload(GLM53Config),
+                fabric_payload_size=_glm_payload(),
                 l1_small_size=GLM_L1_SMALL_SIZE,
                 trace_region_size=GLM_TRACE_REGION_SIZE,
             ),
             2,
-            1,
+            0,
             CHUNK // 2,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp1",
+            id="torus-x-4x4",
+        ),
+        pytest.param(
+            (4, 4),
+            torus_xy_device_params(
+                fabric_payload_size=_glm_payload(),
+                l1_small_size=GLM_L1_SMALL_SIZE,
+                trace_region_size=GLM_TRACE_REGION_SIZE,
+            ),
+            2,
+            0,
+            CHUNK // 2,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-xy-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -3135,8 +3279,11 @@ def test_glm_prefill_transformer_chunked_no_pcc(
     chunk_size,
 ):
     topology = per_axis_topology(device_params["fabric_config"])
-    if preload_isl + n_chunks * chunk_size > SEQ_CACHE_NOPCC:
-        pytest.skip(f"preload_isl {preload_isl} + {n_chunks} chunks exceeds the {SEQ_CACHE_NOPCC}-token cache")
+    if n_chunks == CAPTURE_CHUNKS and (use_trace or num_iters > 1 or chunk_size != CHUNK):
+        pytest.skip(f"chunks{CAPTURE_CHUNKS} is the real-data capture (LayerOutputCapture): untraced, once, 8x4")
+    seq_cache = max(SEQ_CACHE_NOPCC, n_chunks * chunk_size)
+    if preload_isl + n_chunks * chunk_size > seq_cache:
+        pytest.skip(f"preload_isl {preload_isl} + {n_chunks} chunks exceeds the {seq_cache}-token cache")
     # Only the TRACED mode is gated. Untraced resolves to None (record-only, prints the table and asserts
     # nothing) because its per-chunk stddev is far wider than any band worth setting -- see
     # glm_chunked_perf_gate and the comment above GLM_TRACED_PERF_MARGIN.
@@ -3164,6 +3311,7 @@ def test_glm_prefill_transformer_chunked_no_pcc(
         kv_cache_format=GLM_KV_CACHE_FORMAT,
         sp_axis=sp_axis,
         chunk_size=chunk_size,
+        seq_cache=seq_cache,
     )
 
 
@@ -3253,6 +3401,7 @@ def run_chunked_transformer_padded_trace(
         num_layers,
         experts_per_chip=experts_per_chip,
         first_k_dense=variant.model_config.NUM_DENSE_LAYERS,
+        model_cfg=variant.model_config,
     ), f"TTNN cache incomplete for {num_layers} layers at {effective_cache_path}"
 
     transformer = acquire_transformer(

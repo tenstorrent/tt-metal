@@ -9,16 +9,15 @@ on:
       # selection, so ids must stay snake_case (hyphenated ids like enable-lto are
       # ignored) and must be valid matrix tokens. Nothing ticked runs everything,
       # which is what the nightly schedule does.
-      # workflow_dispatch allows at most 25 inputs and all 25 are used: adding a box
-      # means removing one.
+      # workflow_dispatch allows at most 25 inputs; 19 are used.
       kimi_k3:
         type: boolean
         default: false
-        description: "Kimi-K3: every K3 leg (also pulls kimi_moe_perf, ring_joint_sdpa_perf)"
+        description: "Kimi-K3: every K3 leg (also pulls ring_joint_sdpa_perf)"
       k3_mla_perf:
         type: boolean
         default: false
-        description: "K3 > k3_mla_perf"
+        description: "K3 > k3_mla_perf (every K3 perf leg)"
       k3_accuracy_suite:
         type: boolean
         default: false
@@ -27,18 +26,10 @@ on:
         type: boolean
         default: false
         description: "K3 > k3_prefill_runner_24l"
-      k3_prefill_runner_93l:
+      k31_runner:
         type: boolean
         default: false
-        description: "K3 > k3_prefill_runner_93l"
-      k3_dspark_runner:
-        type: boolean
-        default: false
-        description: "K3 > k3_dspark_runner"
-      kimi_k2_7:
-        type: boolean
-        default: false
-        description: "Kimi-K2.7: every K2.7 leg (also pulls kv_cache_table, kimi_moe_perf, ring_joint_sdpa_perf)"
+        description: "K3.1 > k31_runner (SC4 93L + SC1 L24 disaggregated runner legs)"
       glm_5_3:
         type: boolean
         default: false
@@ -51,26 +42,10 @@ on:
         type: boolean
         default: false
         description: "GLM > glm_components_suite"
-      dsv4_flash:
+      glm54_sc1:
         type: boolean
         default: false
-        description: "DeepSeek-V4: every V4 leg except transformer depth"
-      dsv4_transformer_depth:
-        type: boolean
-        default: false
-        description: "DeepSeek-V4 > dsv4_transformer_depth (real weights, every layer; only runs when ticked)"
-      gemma4_d_p:
-        type: boolean
-        default: false
-        description: "Gemma4: every Gemma4 leg except layer perf"
-      gemma4_prefill_kv_pcc:
-        type: boolean
-        default: false
-        description: "Gemma4 > gemma4_prefill_kv_pcc"
-      gemma4_d_p_layer_perf:
-        type: boolean
-        default: false
-        description: "Gemma4 > gemma4_d_p_layer_perf (Tracy build; only runs when ticked)"
+        description: "GLM-5.4 > glm54_sc1 (single-galaxy SC1 perf leg)"
       minimax_m3:
         type: boolean
         default: false
@@ -94,7 +69,7 @@ on:
       sdpa_perf:
         type: boolean
         default: false
-        description: "Group: ring-joint SDPA perf + high-bandwidth all-gather / sparse KV push perf"
+        description: "Group: ring-joint SDPA perf + high-bandwidth all-gather / sparse KV dispatch perf"
       moe_gate:
         type: boolean
         default: false
@@ -181,8 +156,6 @@ jobs:
       harbor-prefix: ${{ needs.check-harbor.outputs.harbor-prefix }}
       build-type: ${{ inputs.build-type || 'Release' }}
       build-inplace-wheel: true
-      # Only the layer-perf stage needs a Tracy build.
-      tracy: ${{ contains(needs.validate-test-type.outputs.test-type, 'gemma4_d_p_layer_perf') }}
       platform: ${{ inputs.platform || 'Ubuntu 22.04' }}
       enable-lto: ${{ inputs.enable-lto || false }}
 
@@ -203,7 +176,7 @@ jobs:
       sp-config: sc1
       test-type: ${{ needs.validate-test-type.outputs.test-type }}
       # Keep the perf checks in a focused job so the long functional run remains unchanged.
-      exclude-test-group: sdpa_perf,disagg_prefill,gemma4_d_p_layer_perf,dsv4_transformer_depth
+      exclude-test-group: sdpa_perf,disagg_prefill
       resource-prefix: module
 
   Galaxy-Blaze-models-prefill-SDPA-Perf-tests:
@@ -226,46 +199,6 @@ jobs:
       # (mla, determinism, kimi_k3) selects the perf entry here and only here.
       include-test-group: sdpa_perf
       resource-prefix: sdpa-perf
-
-  Galaxy-Blaze-models-prefill-layer-perf:
-    needs: [validate-test-type, check-harbor, build-artifact]
-    if: ${{ contains(needs.validate-test-type.outputs.test-type, 'gemma4_d_p_layer_perf') }}
-    permissions:
-      id-token: write
-      contents: read
-      actions: read
-      checks: read
-    secrets: inherit
-    uses: ./.github/workflows/blaze-models-prefill-tests-impl.yaml
-    with:
-      docker-image: ${{ needs.build-artifact.outputs.dev-docker-image }}
-      build-artifact-name: ${{ needs.build-artifact.outputs.build-artifact-name }}
-      wheel-artifact-name: ${{ needs.build-artifact.outputs.wheel-artifact-name }}
-      enabled-skus: bh_sc1_high_power
-      sp-config: sc1
-      test-type: ${{ needs.validate-test-type.outputs.test-type }}
-      include-test-group: gemma4_d_p_layer_perf
-      resource-prefix: gemma4-layer-perf
-
-  Galaxy-Blaze-models-prefill-dsv4-depth:
-    needs: [validate-test-type, check-harbor, build-artifact]
-    if: ${{ contains(needs.validate-test-type.outputs.test-type, 'dsv4_transformer_depth') }}
-    permissions:
-      id-token: write
-      contents: read
-      actions: read
-      checks: read
-    secrets: inherit
-    uses: ./.github/workflows/blaze-models-prefill-tests-impl.yaml
-    with:
-      docker-image: ${{ needs.build-artifact.outputs.dev-docker-image }}
-      build-artifact-name: ${{ needs.build-artifact.outputs.build-artifact-name }}
-      wheel-artifact-name: ${{ needs.build-artifact.outputs.wheel-artifact-name }}
-      enabled-skus: bh_sc1
-      sp-config: sc1
-      test-type: ${{ needs.validate-test-type.outputs.test-type }}
-      include-test-group: dsv4_transformer_depth
-      resource-prefix: dsv4-depth
 
   Galaxy-Blaze-models-prefill-sc4:
     needs: [validate-test-type, check-harbor, build-artifact]
@@ -322,13 +255,20 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - model: glm53
-            title: "(GLM-5.3-744B) disaggregated prefill SC4 vs SC1 scaling"
-          - model: glm53_mtp_kv_share
-            title: "(GLM-5.3-744B) MTP KV share prefill SC4 vs SC1 scaling"
-          # sc4 alone: K3's sc1 leg runs 24 of 93 layers, so there is no sc1 baseline to scale from.
-          - model: kimi_k3
-            title: "(Kimi-K3-2.8T) disaggregated prefill SC4 perf"
+          # No GLM-5.3 entry: its SC4 [RING,RING] MTP leg has no SC1 twin.
+          # sc4 alone: K3.1's sc1 leg runs 24 of 93 layers, so there is no sc1 baseline to scale from. Its SC4 leg
+          # runs the [RING,RING] carve (sc4_rr).
+          - model: kimi_k3_1
+            title: "(Kimi-K3.1) disaggregated prefill SC4 [RING,RING] perf"
+            sc4_only: true
+            ref: sc4_rr
+          - model: kimi_k3_1_packed
+            title: "(Kimi-K3.1) packed disaggregated prefill SC4 [RING,RING] perf"
+            sc4_only: true
+            ref: sc4_rr
+          # sc4 alone: GLM-5.4 runs only its four-stage production placement.
+          - model: glm54
+            title: "(GLM-5.4-744B) disaggregated prefill SC4 perf"
             sc4_only: true
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
@@ -345,9 +285,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MODEL: ${{ matrix.model }}
+          REF: ${{ matrix.ref || 'sc4' }}
         run: |
           id=$(gh api --paginate "/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" \
-            --jq ".artifacts[] | select(.name == \"${MODEL}_pipeline_gantt.png\") | .id" | head -1)
+            --jq ".artifacts[] | select(.name == \"${MODEL}_${REF}_pipeline_gantt.png\") | .id" | head -1)
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           if [ -n "$id" ]; then
             echo "url=${run_url}/artifacts/${id}" >> "$GITHUB_OUTPUT"
@@ -359,7 +300,8 @@ jobs:
           python3 -m venv "${RUNNER_TEMP}/plot-venv"
           "${RUNNER_TEMP}/plot-venv/bin/pip" install --quiet matplotlib
           "${RUNNER_TEMP}/plot-venv/bin/python" models/demos/common/prefill/runners/ci/plot_chunk_time.py \
-            --metrics-dir perf_metrics --model "${{ matrix.model }}" -o "${{ matrix.model }}_chunk_time.png"
+            --metrics-dir perf_metrics --model "${{ matrix.model }}" --ref "${{ matrix.ref || 'sc4' }}" \
+            -o "${{ matrix.model }}_chunk_time.png"
           if [ -f "${{ matrix.model }}_chunk_time.png" ]; then
             echo "png=${{ matrix.model }}_chunk_time.png" >> "$GITHUB_OUTPUT"
           fi
@@ -387,7 +329,6 @@ jobs:
     # into expected-jobs so legs that produced no ai_job_summary artifact are
     # reconciled as infra failures rather than silently dropped.
     needs: [Galaxy-Blaze-models-prefill, Galaxy-Blaze-models-prefill-SDPA-Perf-tests,
-      Galaxy-Blaze-models-prefill-layer-perf,
       Galaxy-Blaze-models-prefill-sc4, Galaxy-Blaze-models-prefill-sc1-runner]
     # Reports on a run that failed — the case the summary exists for — but not
     # on one that was cancelled: an aborted run has no outcome to summarize, and

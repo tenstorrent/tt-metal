@@ -26,10 +26,11 @@ seq_len_per_chip is 640. `test_combine_fabric2d_partial_last_tile` varies it on 
 
 H is the dispatch group size (the mesh extent along the SP axis), G the number of groups (the extent
 along the other axis). Routing tensors are indexed (G, H, ...), device tensors (H, G, ...); `sp_axis`
-says which mesh axis H runs along (1 for the 4x4-stage layout).
+says which mesh axis H runs along (0 in every case here).
 """
 
 import functools
+import math
 from typing import NamedTuple
 
 import pytest
@@ -38,9 +39,9 @@ from loguru import logger
 
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
+from models.demos.deepseek_v3_d_p.tests.mesh_local import local_device_tensors
 from models.demos.deepseek_v3_d_p.tests.pcc.mesh_configs import ALL_MESH_CONFIGS
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import extract_mesh_config, get_gate_outputs
-from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 
 # One 5120-token chunk spread over the 8-chip dispatch group.
 CHUNK = 5 * 1024
@@ -54,30 +55,19 @@ SEQ_LEN_PER_CHIP = CHUNK // DISPATCH_GROUP_SIZE
 FWD_VC_PAGES = DeepSeekV3Config.MOE_FWD_VC_PAGES
 
 # The production Galaxy row and its 8x1 TorusY LoudBox proxy. The proxy is one dispatch group on a
-# single-axis ring, so it covers neither cross-group routing nor the 2D torus. The 4x4 row is one
-# 4x4 prefill stage, whose SP ring is mesh axis 1.
+# single-axis ring, so it covers neither cross-group routing nor the 2D torus. The 4x4 row is the
+# [RING, RING] 4x4 prefill stage; a tray-half stage has no SP ring (SP runs on its axis-0 line), so the
+# op does not run there.
 _MESH_IDS = (
     "fabric2d-torus-xy-8x4-2link",
-    "fabric2d-torus-x-4x4-2link",
+    "fabric2d-torus-xy-4x4-2link",
     "fabric2d-torus-y-8x1-2link",
-    "fabric2d-torus-x-1x8-2link",
 )
 _MESH_CONFIGS = [param for param in ALL_MESH_CONFIGS if param.id in _MESH_IDS]
 assert len(_MESH_CONFIGS) == len(_MESH_IDS), "combine_fabric2d mesh configs missing from ALL_MESH_CONFIGS"
 
 # The production 8x4 mesh on its own, for the tests about how the op is called, not the ring geometry.
 _PRODUCTION_MESH = [param for param in _MESH_CONFIGS if param.id == "fabric2d-torus-xy-8x4-2link"]
-
-
-def _ring_sp_axis(mesh_device, device_params) -> int:
-    """The SP axis a mesh config runs combine on: axis 0 when it has extent and wraps, else axis 1.
-
-    For the tests that cover one layout per mesh rather than both SP axes: the 8x4 and 8x1 rows ring on
-    axis 0, the 4x4 tray half and the 1x8 row on axis 1.
-    """
-    if mesh_device.shape[0] > 1 and per_axis_topology(device_params["fabric_config"])[0] == ttnn.Topology.Ring:
-        return 0
-    return 1
 
 
 def _expert_dispatch_table(num_routed_experts: int, dispatch_group_size: int, num_dispatch_groups: int):
@@ -347,7 +337,7 @@ class _Fixture:
         assert dtype in self._delivered, f"no {dtype} payload was uploaded, or combine does not take it"
         return self._delivered[dtype]
 
-    def run(self, cluster_axis, num_links, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16):
+    def run(self, cluster_axis, num_links, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, forwarding_buffer=None):
         return ttnn.experimental.deepseek_prefill.combine_fabric2d(
             self.tt_payload(layout, dtype),
             self.tt_meta,
@@ -362,6 +352,7 @@ class _Fixture:
             fwd_vc_pages=FWD_VC_PAGES,
             topology=ttnn.Topology.Ring,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            forwarding_buffer=forwarding_buffer,
         )
 
     def picks_by_distance(self):
@@ -380,11 +371,11 @@ class _Fixture:
         """
         r = self.routing
         payload = self.delivered_payload(dtype)
-        got_all = ttnn.get_device_tensors(output)  # row-major over the mesh
-        assert len(got_all) == self.H * self.G, f"{label}: {len(got_all)} device tensors for {self.H * self.G} chips"
+        got_all = local_device_tensors(output, self.mesh_device)  # by row-major mesh index; only this process's chips
+        assert got_all, f"{label}: no device tensor held by this process"
         checked = 0
         bad = 0
-        for dev in range(self.H * self.G):
+        for dev in got_all:
             s, g = (dev // self.G, dev % self.G) if self.sp_axis == 0 else (dev % self.H, dev // self.H)
             mask = self.kept[g, s]
             if not mask.any():
@@ -427,25 +418,15 @@ class _Fixture:
         pytest.param(ttnn.TILE_LAYOUT, ttnn.bfloat8_b, 2, id="tile_bfp8"),
     ],
 )
-# sp1 runs the ring along mesh axis 1, as in the 4x4 stages.
-@pytest.mark.parametrize("sp_axis", [0, 1], ids=["sp0", "sp1"])
 @pytest.mark.timeout(900)
-def test_combine_fabric2d(
-    mesh_device, device_params, num_links, routing, input_layout, input_dtype, payload_shift, sp_axis
-):
-    if mesh_device.shape[sp_axis] == 1:
-        pytest.skip(f"mesh {tuple(mesh_device.shape)} has no extent along sp_axis={sp_axis}")
-    # The op relays tokens around a ring on the SP axis, and TtMoe only picks it when that axis
-    # wraps. On a 4x4 tray half only axis 1 does, so sp0 there is a layout the model never runs.
-    if per_axis_topology(device_params["fabric_config"])[sp_axis] != ttnn.Topology.Ring:
-        pytest.skip(f"sp_axis={sp_axis} is not a ring under {device_params['fabric_config']}")
-    cfg = extract_mesh_config(mesh_device, sp_axis)
+def test_combine_fabric2d(mesh_device, device_params, num_links, routing, input_layout, input_dtype, payload_shift):
+    cfg = extract_mesh_config(mesh_device)
     H, G = cfg.dispatch_group_size, cfg.num_dispatch_groups
     if routing == "production" and G == 1:
         pytest.skip("production routing sends most picks to other dispatch groups; this mesh has only one")
-    fx = _Fixture(mesh_device, H, G, seed=7, routing=routing, payload_shift=payload_shift, sp_axis=sp_axis)
+    fx = _Fixture(mesh_device, H, G, seed=7, routing=routing, payload_shift=payload_shift)
     logger.info(
-        f"combine_fabric2d: mesh={tuple(mesh_device.shape)} sp_axis={sp_axis} H={H} G={G} experts_per_chip={fx.experts_per_chip} "
+        f"combine_fabric2d: mesh={tuple(mesh_device.shape)} H={H} G={G} experts_per_chip={fx.experts_per_chip} "
         f"seq={fx.seq_len_per_chip} topk={fx.topk} capacity={fx.capacity}"
     )
 
@@ -479,7 +460,7 @@ def test_combine_fabric2d_relaunch(mesh_device, device_params, num_links, emb_di
     - Handshake counters: they outlive the launch and only the kernels zero them. A stale one makes the
       next launch read or overwrite slots early; a new draw per launch turns that into wrong slots.
     """
-    cfg = extract_mesh_config(mesh_device, _ring_sp_axis(mesh_device, device_params))
+    cfg = extract_mesh_config(mesh_device)
     plan = [
         ("row-major", ttnn.ROW_MAJOR_LAYOUT, ttnn.bfloat16),
         ("tile", ttnn.TILE_LAYOUT, ttnn.bfloat16),
@@ -628,7 +609,7 @@ def test_combine_fabric2d_unsupported_dtype(
     Tokens are sized as BFLOAT16 whatever the input, so a float32 TILE buffer would otherwise pass every
     size check and be moved as the wrong bytes.
     """
-    cfg = extract_mesh_config(mesh_device, _ring_sp_axis(mesh_device, device_params))
+    cfg = extract_mesh_config(mesh_device)
     fx = _Fixture(mesh_device, cfg.dispatch_group_size, cfg.num_dispatch_groups, sp_axis=cfg.sp_axis)
     fx.tt_payload(input_layout, input_dtype)
     with expect_error(RuntimeError, "dispatched_buffer must be BFLOAT16"):
@@ -685,6 +666,159 @@ def test_combine_fabric2d_back_to_back(mesh_device, device_params, num_links, in
     for i, (fx, output) in enumerate(zip(order, results)):
         fx.check(output, f"launch {i} of four with no host sync between them")
     logger.info("back-to-back: 4 unsynchronised launches byte-exact")
+
+
+def _dram_bytes_allocated(mesh_device):
+    view = ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM)
+    return view.total_bytes_allocated_per_bank * view.num_banks
+
+
+def _forwarding_buffer(fx, cluster_axis, num_links, emb_dim=None):
+    """A forwarding_buffer for the fixture's calls, or for another link count or token width."""
+    return ttnn.experimental.deepseek_prefill.combine_fabric2d_forwarding_buffer(
+        fx.mesh_device,
+        emb_dim=fx.emb_dim if emb_dim is None else emb_dim,
+        fwd_vc_pages=FWD_VC_PAGES,
+        cluster_axis=cluster_axis,
+        num_links=num_links,
+    )
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params, num_links",
+    _PRODUCTION_MESH,
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.timeout(900)
+def test_combine_fabric2d_external_forwarding_buffer(mesh_device, device_params, num_links):
+    """A forwarding buffer the caller allocates once serves every launch, and the op then allocates only its output.
+
+    Two draws alternate with no host sync, in both input layouts, so a launch reading another's relayed pages would
+    show up as the other draw's tokens. Every launch after each layout's first must hit the program cache.
+    """
+    cfg = extract_mesh_config(mesh_device)
+    a = _Fixture(mesh_device, cfg.dispatch_group_size, cfg.num_dispatch_groups, seed=41)
+    b = _Fixture(mesh_device, cfg.dispatch_group_size, cfg.num_dispatch_groups, seed=42)
+    buffer = _forwarding_buffer(a, cfg.sp_axis, num_links)
+    # Per device, as the memory view reports, and exactly what the op would allocate for itself at this shape.
+    # UINT32 pages, so four bytes an element.
+    forwarding_bytes = math.prod(buffer.shape) * 4
+    for layout in (ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT):
+        # Uploaded first, so neither the upload nor its tilize program is counted below.
+        for fx in (a, b):
+            fx.tt_payload(layout)
+        ttnn.synchronize_device(mesh_device)
+        before = _dram_bytes_allocated(mesh_device)
+        output = a.run(cfg.sp_axis, num_links, layout=layout, forwarding_buffer=buffer)
+        ttnn.synchronize_device(mesh_device)
+        # The output is several times the forwarding buffer here, so it is taken off first; what is left is the
+        # banks' rounding, a fraction of a forwarding buffer of the op's own. BFLOAT16, so two bytes an element.
+        output_bytes = math.prod(output.shape) * 2
+        grown = _dram_bytes_allocated(mesh_device) - before - output_bytes
+        assert grown < forwarding_bytes, (
+            f"{layout}: the first launch allocated {grown} B of DRAM beyond its {output_bytes} B output, which only a "
+            f"{forwarding_bytes} B forwarding buffer of the op's own explains, instead of using the one passed in"
+        )
+        a.check(output, f"{layout}, first launch with an external forwarding buffer")
+        ttnn.deallocate(output)
+
+        order = [a, b, a, b]
+        programs = mesh_device.num_program_cache_entries()
+        results = [fx.run(cfg.sp_axis, num_links, layout=layout, forwarding_buffer=buffer) for fx in order]
+        added = mesh_device.num_program_cache_entries() - programs
+        for i, (fx, output) in enumerate(zip(order, results)):
+            fx.check(output, f"{layout}, launch {i} of four sharing one forwarding buffer")
+            ttnn.deallocate(output)
+        assert added == 0, f"{layout}: four launches sharing one buffer added {added} programs, expected 0"
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params, num_links",
+    _PRODUCTION_MESH,
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.timeout(900)
+def test_combine_fabric2d_external_forwarding_buffer_rebind(mesh_device, device_params, num_links):
+    """A cached program relaunched with a new forwarding buffer relays through the new one.
+
+    The program is built against a first buffer, which is then freed and its memory refilled with a marker. The
+    relaunch is a program-cache hit; if it kept the first buffer's address it would still combine correctly,
+    through the marker memory, so the marker is what shows a stale binding.
+    """
+    cfg = extract_mesh_config(mesh_device)
+    fx = _Fixture(mesh_device, cfg.dispatch_group_size, cfg.num_dispatch_groups, seed=43)
+    first = _forwarding_buffer(fx, cfg.sp_axis, num_links)
+    # Kept until the end, so the first buffer's memory is the only hole the marker can land in.
+    first_output = fx.run(cfg.sp_axis, num_links, forwarding_buffer=first)
+    ttnn.synchronize_device(mesh_device)
+
+    shape = list(first.shape)
+    old_address = first.buffer_address()
+    # Allocated while the first buffer is live, so it cannot land on the first buffer's memory.
+    second = _forwarding_buffer(fx, cfg.sp_axis, num_links)
+    ttnn.deallocate(first)
+    marker = 0x5A5A5A5A
+    marked = ttnn.full(
+        shape,
+        fill_value=marker,
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh_device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    assert marked.buffer_address() == old_address, "the marker did not land on the first forwarding buffer's memory"
+
+    programs = mesh_device.num_program_cache_entries()
+    output = fx.run(cfg.sp_axis, num_links, forwarding_buffer=second)
+    ttnn.synchronize_device(mesh_device)
+    assert mesh_device.num_program_cache_entries() == programs, "the relaunch built a program instead of hitting"
+    fx.check(output, "relaunch with a second forwarding buffer")
+
+    # Every stream's region starts at stream * pages_per_stream and its channels fill from their first page, so
+    # the head of each is where a stale binding writes first.
+    streams = 2 * num_links
+    pages_per_stream = shape[0] // streams
+    for stream in range(streams):
+        start = stream * pages_per_stream
+        probe = ttnn.slice(marked, [start, 0], [start + FWD_VC_PAGES, shape[1]])
+        got = ttnn.to_torch(probe, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0)).to(torch.int64)
+        ttnn.deallocate(probe)
+        assert torch.all(got == marker), f"stream {stream}: the relaunch wrote into the freed first buffer"
+    for t in (first_output, output, marked, second):
+        ttnn.deallocate(t)
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params, num_links",
+    _PRODUCTION_MESH,
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.parametrize(
+    "case, message",
+    [
+        ("undersized", "forwarding_buffer has"),
+        ("page_size", "forwarding_buffer pages at"),
+        ("aliased", "forwarding_buffer shares its buffer"),
+    ],
+    ids=["undersized", "page_size", "aliased"],
+)
+def test_combine_fabric2d_external_forwarding_buffer_refused(
+    mesh_device, device_params, num_links, case, message, expect_error
+):
+    """A forwarding buffer the op cannot use is refused before anything runs: too few pages, pages for another
+    token width, or an input passed again as the buffer."""
+    cfg = extract_mesh_config(mesh_device)
+    fx = _Fixture(mesh_device, cfg.dispatch_group_size, cfg.num_dispatch_groups, seed=44)
+    if case == "undersized":
+        # Half the streams' regions.
+        assert num_links > 1, "an undersized buffer is drawn for fewer links"
+        buffer = _forwarding_buffer(fx, cfg.sp_axis, num_links // 2)
+    elif case == "page_size":
+        buffer = _forwarding_buffer(fx, cfg.sp_axis, num_links, emb_dim=fx.emb_dim // 2)
+    else:
+        buffer = fx.tt_offs
+    with expect_error(RuntimeError, message):
+        fx.run(cfg.sp_axis, num_links, forwarding_buffer=buffer)
 
 
 # Exactly representable in bfloat16 and far outside the random payload, so equality is a safe test.
@@ -804,7 +938,7 @@ def test_combine_fabric2d_overlapped_skew(mesh_device, device_params, num_links)
     Four payloads in rotation over one routing. A stale page then carries the right destination and fails as
     wrong bytes, rather than as a misrouted token that could hang the ring.
     """
-    cfg = extract_mesh_config(mesh_device, _ring_sp_axis(mesh_device, device_params))
+    cfg = extract_mesh_config(mesh_device)
     H, G = cfg.dispatch_group_size, cfg.num_dispatch_groups
     launches = 8
     indices = _starved_relay_indices(G, H, SEQ_LEN_PER_CHIP, topk=8, num_routed_experts=256)

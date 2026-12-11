@@ -4,70 +4,78 @@
 """
 Full pipeline performance test for BH fast-tilize (unpack + math + pack).
 
-Test matrix mirrors perf_unpack_tilize.py so that regular-tilize and
-fast-tilize numbers are directly comparable in the nightly perf dashboard.
+Formats, dest_acc and ct_dim come from test_fast_tilize_full.py, so every
+perf point is also checked against a golden there. Only the dest_acc=No,
+ct 2..8 rows overlap perf_unpack_tilize.py, which sweeps neither dest_acc nor
+the wider rows.
 """
 
 import pytest
 from conftest import skip_for_quasar, skip_for_wormhole
-from helpers.format_config import DataFormat, InputOutputFormat
-from helpers.param_config import input_output_formats, parametrize
+from helpers.param_config import parametrize
 from helpers.perf.core import ALL_PERF_RUN_TYPES, PerfConfig
 from helpers.stimuli_config import StimuliConfig
 from helpers.test_variant_parameters import (
     LOOP_FACTOR,
     NUM_FACES,
+    NUM_GUARD_TILES,
     TILE_COUNT,
     generate_input_dim,
 )
+from test_fast_tilize_full import (
+    FAST_TILIZE_CT_DIMS,
+    FAST_TILIZE_DEST_ACC,
+    FAST_TILIZE_FORMATS,
+)
+
+SAME_FORMATS = [f for f in FAST_TILIZE_FORMATS if f.input_format == f.output_format]
+CROSS_FORMATS = [f for f in FAST_TILIZE_FORMATS if f not in SAME_FORMATS]
 
 
 # ---------------------------------------------------------------------------
-# Same-format: mirrors perf_unpack_tilize.py float matrix (1×1 … 8×8)
+# Same-format: every functional ct_dim (1x1 … 1x64), both dest_acc modes
 # ---------------------------------------------------------------------------
 @pytest.mark.perf
 @skip_for_wormhole
 @skip_for_quasar
 @parametrize(
-    formats=input_output_formats([DataFormat.Float16_b, DataFormat.Float32], same=True),
+    formats=SAME_FORMATS,
+    dest_acc=FAST_TILIZE_DEST_ACC,
     rt_dim=[1],
-    ct_dim=[1, 2, 3, 4, 5, 6, 7, 8],
+    ct_dim=FAST_TILIZE_CT_DIMS,
     loop_factor=[32],
 )
-def test_perf_fast_tilize(perf_report, formats, rt_dim, ct_dim, loop_factor):
+def test_perf_fast_tilize(perf_report, formats, dest_acc, rt_dim, ct_dim, loop_factor):
     # Width 1 uses standard tilize fallback — not representative of fast path
     if ct_dim < 2:
         pytest.skip("ct_dim < 2 uses standard tilize fallback")
 
-    _run_fast_tilize_perf(perf_report, formats, rt_dim, ct_dim, loop_factor)
+    _run_fast_tilize_perf(perf_report, formats, dest_acc, rt_dim, ct_dim, loop_factor)
 
 
 # ---------------------------------------------------------------------------
-# Cross-format output: mirrors test_fast_tilize_full.py format matrix
+# Cross-format output: the rest of the functional format list
 # ---------------------------------------------------------------------------
 @pytest.mark.perf
 @skip_for_wormhole
 @skip_for_quasar
 @parametrize(
-    formats=[
-        InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
-        InputOutputFormat(DataFormat.Float16_b, DataFormat.Bfp8_b),
-        InputOutputFormat(DataFormat.Float16_b, DataFormat.Bfp4_b),
-        InputOutputFormat(DataFormat.Float32, DataFormat.Bfp8_b),
-        InputOutputFormat(DataFormat.Float32, DataFormat.Bfp4_b),
-    ],
+    formats=CROSS_FORMATS,
+    dest_acc=FAST_TILIZE_DEST_ACC,
     rt_dim=[1],
     ct_dim=[2, 4, 8],
     loop_factor=[32],
 )
-def test_perf_fast_tilize_bfp(perf_report, formats, rt_dim, ct_dim, loop_factor):
-    _run_fast_tilize_perf(perf_report, formats, rt_dim, ct_dim, loop_factor)
+def test_perf_fast_tilize_bfp(
+    perf_report, formats, dest_acc, rt_dim, ct_dim, loop_factor
+):
+    _run_fast_tilize_perf(perf_report, formats, dest_acc, rt_dim, ct_dim, loop_factor)
 
 
 # ---------------------------------------------------------------------------
 # Shared helper
 # ---------------------------------------------------------------------------
-def _run_fast_tilize_perf(perf_report, formats, rt_dim, ct_dim, loop_factor):
+def _run_fast_tilize_perf(perf_report, formats, dest_acc, rt_dim, ct_dim, loop_factor):
     tile_count = rt_dim * ct_dim
     dimensions = (rt_dim * 32, ct_dim * 32)
 
@@ -81,6 +89,7 @@ def _run_fast_tilize_perf(perf_report, formats, rt_dim, ct_dim, loop_factor):
             TILE_COUNT(tile_count),
             LOOP_FACTOR(loop_factor),
             NUM_FACES(4),
+            NUM_GUARD_TILES(0),
         ],
         variant_stimuli=StimuliConfig(
             None,
@@ -92,6 +101,7 @@ def _run_fast_tilize_perf(perf_report, formats, rt_dim, ct_dim, loop_factor):
             tile_count_B=tile_count,
             tile_count_res=tile_count,
         ),
+        dest_acc=dest_acc,
         compile_time_formats=True,
     )
 

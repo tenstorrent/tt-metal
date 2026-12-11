@@ -10,12 +10,13 @@
 
 #include <string>
 #include <cstdint>
-#include <tt-metalium/shape.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/vocabulary/shape.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include "impl/profiler/tt_metal_profiler.hpp"
-#include <tt-metalium/buffer_distribution_spec.hpp>
+#include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
 
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/observability/profiler/device_profiler.hpp>
 
 namespace accessor_benchmarks {
 
@@ -117,7 +118,7 @@ void benchmark_args_combinations_single_core(
             tt::LogTest,
             "Creating single-core benchmarking program with the following args config: {}",
             crta_config_str);
-        auto program = CreateProgram();
+        auto program = CreateProgram(*mesh_device_);
 
         constexpr CoreCoord grid = {0, 0};
 
@@ -147,11 +148,11 @@ void benchmark_args_combinations_single_core(
         // Launch program
         auto mesh_work_load = tt::tt_metal::distributed::MeshWorkload();
         mesh_work_load.add_program((tt::tt_metal::distributed::MeshCoordinateRange)mesh_coordinate, std::move(program));
-        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), mesh_work_load, false);
+        EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), mesh_work_load, false);
 
         // Wait for program to finish
         log_info(tt::LogTest, "Program launched!");
-        Finish(mesh_device_->mesh_command_queue());
+        Finish(mesh_device_->mesh_command_queue(0));
         log_info(tt::LogTest, "Program finished!");
     }
     tt::tt_metal::ReadMeshDeviceProfilerResults(*mesh_device_);

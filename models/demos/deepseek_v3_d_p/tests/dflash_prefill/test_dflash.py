@@ -48,7 +48,7 @@ MAX_SEQ_LEN = 11 * CHUNK_GLOBAL
 
 
 # The meshes the drafter runs on: the full Galaxy with SP on axis 0, and one 4x4 prefill stage (a Galaxy tray
-# half) with SP=4 on the axis-1 ring and TP=4 on the axis-0 line. The 4x4 row needs the Galaxy narrowed to one
+# half) with SP=4 on the axis-0 line and TP=4 on the axis-1 ring. The 4x4 row needs the Galaxy narrowed to one
 # tray half (tests/run_4x4_stage_tests.sh); unnarrowed, requires_mesh_topology skips it.
 MESHES = [
     pytest.param(
@@ -63,9 +63,17 @@ MESHES = [
         (4, 4),
         torus_x_device_params(fabric_payload_size=DeepSeekV3Config.FABRIC_PAYLOAD_SIZE),
         2,
-        1,
+        0,
         marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-        id="torus-x-4x4-sp1",
+        id="torus-x-4x4",
+    ),
+    pytest.param(
+        (4, 4),
+        torus_xy_device_params(fabric_payload_size=DeepSeekV3Config.FABRIC_PAYLOAD_SIZE),
+        2,
+        0,
+        marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+        id="torus-xy-4x4",
     ),
 ]
 

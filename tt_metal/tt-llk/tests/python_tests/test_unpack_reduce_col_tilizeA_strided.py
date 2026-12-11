@@ -33,12 +33,19 @@ from helpers.tile_constants import DEFAULT_TILE_C_DIM, get_tile_params
 from helpers.tile_shape import construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 
+# Tight enough that Average and Sum at LoFi instead of HiFi4 fail (the default rtol of
+# 0.05 passes both); HiFi4 passes it on Wormhole.
+SUM_AVG_RTOL = 0.005
 UNPACK_REDUCE_COL_TILIZEA_STRIDED_FORMATS = [
     InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
     InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
     InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
 ]
-UNPACK_REDUCE_COL_TILIZEA_STRIDED_POOL_TYPES = [ReducePool.Max, ReducePool.Average]
+UNPACK_REDUCE_COL_TILIZEA_STRIDED_POOL_TYPES = [
+    ReducePool.Max,
+    ReducePool.Average,
+    ReducePool.Sum,
+]
 UNPACK_REDUCE_COL_TILIZEA_STRIDED_DEST_SYNC = [DestSync.Half, DestSync.Full]
 # 32x32 is a full four-face tile. 16x32 is one face-row (two faces), and the shorter 8x32 and 4x32
 # tiles are two faces with a partial face height.
@@ -47,6 +54,7 @@ UNPACK_REDUCE_COL_TILIZEA_STRIDED_TILE_DIMENSIONS = [
     [16, 32],
     [8, 32],
     [4, 32],
+    [1, 32],
 ]
 
 
@@ -57,7 +65,7 @@ def unpack_reduce_col_tilizeA_strided_dest_acc(formats):
     return [DestAccumulation.No, DestAccumulation.Yes]
 
 
-def unpack_reduce_col_tilizeA_strided_max_tiles_per_iter(dest_acc):
+def unpack_reduce_col_tilizeA_strided_tile_cnt(dest_acc):
     """pool_2d reduces 8 tiles per iteration, or 4 when the block must fit a 32-bit half dest."""
     if dest_acc == DestAccumulation.Yes:
         return [4]
@@ -71,7 +79,7 @@ def _math_fidelity(pool_type):
 @parametrize(
     formats=UNPACK_REDUCE_COL_TILIZEA_STRIDED_FORMATS,
     dest_acc=unpack_reduce_col_tilizeA_strided_dest_acc,
-    max_tiles_per_iter=unpack_reduce_col_tilizeA_strided_max_tiles_per_iter,
+    tile_cnt=unpack_reduce_col_tilizeA_strided_tile_cnt,
     tile_dimensions=UNPACK_REDUCE_COL_TILIZEA_STRIDED_TILE_DIMENSIONS,
     pool_type=UNPACK_REDUCE_COL_TILIZEA_STRIDED_POOL_TYPES,
     dest_sync=UNPACK_REDUCE_COL_TILIZEA_STRIDED_DEST_SYNC,
@@ -79,7 +87,7 @@ def _math_fidelity(pool_type):
 def test_unpack_reduce_col_tilizeA_strided(
     formats,
     dest_acc,
-    max_tiles_per_iter,
+    tile_cnt,
     tile_dimensions,
     pool_type,
     dest_sync,
@@ -93,7 +101,7 @@ def test_unpack_reduce_col_tilizeA_strided(
     face_r_dim, num_faces_r_dim, num_faces_c_dim = get_tile_params(tile_dimensions)
     num_faces = num_faces_r_dim * num_faces_c_dim
     tile_shape = construct_tile_shape(tile_dimensions)
-    input_dimensions = [tile_dimensions[0], max_tiles_per_iter * DEFAULT_TILE_C_DIM]
+    input_dimensions = [tile_dimensions[0], tile_cnt * DEFAULT_TILE_C_DIM]
 
     # Negative Max values lose to a zeroed unwritten row, so a skipped -inf clear fails.
     spec_A = (
@@ -180,5 +188,9 @@ def test_unpack_reduce_col_tilizeA_strided(
     res_from_L1 = configuration.run().result
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
     assert passed_test(
-        golden_tensor, res_tensor, formats.output_format, tile_shape=tile_shape
+        golden_tensor,
+        res_tensor,
+        formats.output_format,
+        tile_shape=tile_shape,
+        custom_rtol=SUM_AVG_RTOL if pool_type != ReducePool.Max else None,
     ), "Assert against golden failed"

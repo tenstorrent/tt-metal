@@ -28,12 +28,13 @@
 
 #include <tt-metalium/experimental/device.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <internal/mesh_device.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include "ttnn/global_semaphore.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
+#include "ttnn/operations/ccl/common/host/mesh_chip_exchange.hpp"
 #include "ttnn/operations/ccl/common/host/mesh_ring_plan.hpp"
 
 namespace ttnn::operations::experimental::high_bw_all_gather {
@@ -47,9 +48,6 @@ constexpr uint32_t kReaderMetadataCbIndex = tt::CBIndex::c_1;  // the reader's m
 constexpr uint32_t kWriterMetadataCbIndex =
     tt::CBIndex::c_2;  // the sender's / copy writer's (the RISCs read concurrently)
 constexpr uint32_t kMetadataCbBytes = 64;
-constexpr uint32_t kInputRunCbIndex =
-    tt::CBIndex::c_3;  // local copy cores, non-interleaved input: contiguous input runs, reader -> writer
-constexpr uint32_t kInputRunCbPageBytes = 16;
 constexpr uint32_t kFabricChunkCbBudgetBytes = 112 * 1024;  // chunk CB per core: two CB batches
 constexpr uint32_t kMaxChunksPerCbBatch = 8;
 constexpr uint32_t kForward = 0;
@@ -89,10 +87,12 @@ struct GatherPlan {
     uint32_t num_links = 0;      // per (ring, direction)
     uint32_t links_per_hop = 0;  // num_links * the most (ring, direction)s sharing a hop
     uint32_t mesh_cols = 0;
-    std::vector<uint32_t> rank_of_chip;                                  // [linear chip index]
-    std::vector<std::vector<ChipOnRing>> chip_on_ring;                   // [linear chip index][ring]
-    std::vector<std::vector<FabricLinkWorker>> fabric_link_workers;      // [linear chip index][link_worker_index(...)]
-    std::vector<std::vector<tt::tt_metal::CoreCoord>> local_copy_cores;  // [linear chip index][link]
+    std::vector<uint32_t> rank_of_chip;                              // [linear chip index]
+    std::vector<std::vector<ChipOnRing>> chip_on_ring;               // [linear chip index][ring]
+    std::vector<std::vector<FabricLinkWorker>> fabric_link_workers;  // [linear chip index][link_worker_index(...)]
+    // What a sender on another chip addresses: fabric_link_workers' cores in the owning chip's translated coordinates.
+    std::vector<std::vector<tt::tt_metal::CoreCoord>> fabric_link_worker_translated_cores;  // same indexing
+    std::vector<std::vector<tt::tt_metal::CoreCoord>> local_copy_cores;                     // [linear chip index][link]
     // One program per coordinate range (every chip's link workers are where its own Ethernet cores want them, and
     // the local copy cores are the same on every chip), else one per chip (the grid is too small for that).
     bool one_program_per_range = false;
@@ -355,6 +355,7 @@ GatherPlan build_gather_plan(
     plan.rank_of_chip.assign(num_chips, 0);
     plan.chip_on_ring.assign(num_chips, {});
     plan.fabric_link_workers.assign(num_chips, {});
+    plan.fabric_link_worker_translated_cores.assign(num_chips, {});
     plan.local_copy_cores.assign(num_chips, {});
     const bool is_2d = tt::tt_fabric::is_2d_fabric_config(args.fabric_config);
     std::array<tt::tt_fabric::Topology, 2> axis_topology{
@@ -564,83 +565,118 @@ GatherPlan build_gather_plan(
     std::stable_partition(local_copy_core_order.begin(), local_copy_core_order.end(), [&](const auto& core) {
         return core.y >= middle_y;
     });
-    // one per link of a hop; a non-interleaved input takes two per link, since they also convert the own shard page by
-    // page for the link workers (QuietBox, GLM KV cache, 6 KiB: 4 is fastest; 6 wins only at 14 KiB)
-    const uint32_t num_local_copy_cores = input_interleaved ? plan.links_per_hop : 2 * plan.links_per_hop;
-    std::vector<std::set<std::pair<size_t, size_t>>> link_worker_cores_of_chip(num_chips);
-    for (uint32_t chip_index = 0; chip_index < num_chips; ++chip_index) {
-        const Coord chip(chip_index / mesh_cols, chip_index % mesh_cols);
-        auto* device = tt::tt_metal::internal::get_device(*mesh_device, chip);
-        auto& fabric_link_workers = plan.fabric_link_workers[chip_index];
-        fabric_link_workers.assign(plan.num_rings * 2 * L, {});
-        auto& taken = link_worker_cores_of_chip[chip_index];
-        auto take = [&](const tt::tt_metal::CoreCoord& core) { taken.insert({core.x, core.y}); };
-        auto is_free = [&](const tt::tt_metal::CoreCoord& core) { return !taken.contains({core.x, core.y}); };
-        for (uint32_t ring = 0; ring < plan.num_rings; ++ring) {
-            for (uint32_t direction = 0; direction < 2; ++direction) {
-                const auto& on_ring = plan.chip_on_ring[chip_index][ring];
-                const auto downstream = on_ring.neighbour(direction);
-                const bool has_fabric_connection =
-                    downstream.has_value() && (!on_ring.outgoing_shards(direction).empty() ||
-                                               signals_started_to_downstream(plan, chip_index, ring, direction));
-                if (!has_fabric_connection) {
+    // Interleaved input: one per link of a hop. Any other input (the ND-sharded KV cache): none, the link workers write
+    // the own shard from the chunks they read for sending. The write goes where the gather has slack: the ND-sharded
+    // gather is bound by the reader's page reads (NoC0), so the sender writes on NoC1; the interleaved gather is bound
+    // by the sender, so copy cores write (sender: ~4% slower, reader: ~2%; copy cores for ND: ~3% slower).
+    const uint32_t num_local_copy_cores = input_interleaved ? plan.links_per_hop : 0;
+    // A rank can only read the layout of its own chips (which core is nearest an Ethernet core, what a core's
+    // translated address is), so each places the link workers of its own chips and the ranks swap the results.
+    // Words per link worker: logical core (2), translated core (2), has_fabric_connection, fabric_link_index.
+    const uint32_t num_link_workers = plan.num_rings * 2 * L;
+    const auto place_link_workers_of_chip =
+        [&plan, &forwarding_links, &allowed_cores, &allowed_core_ranges, mesh_device, mesh_cols, L, num_link_workers](
+            const Coord& chip) {
+            const uint32_t chip_index = chip[0] * mesh_cols + chip[1];
+            auto* device = tt::tt_metal::internal::get_device(*mesh_device, chip);
+            std::vector<FabricLinkWorker> fabric_link_workers(plan.num_rings * 2 * L);
+            std::set<std::pair<size_t, size_t>> taken;
+            auto take = [&](const tt::tt_metal::CoreCoord& core) { taken.insert({core.x, core.y}); };
+            auto is_free = [&](const tt::tt_metal::CoreCoord& core) { return !taken.contains({core.x, core.y}); };
+            for (uint32_t ring = 0; ring < plan.num_rings; ++ring) {
+                for (uint32_t direction = 0; direction < 2; ++direction) {
+                    const auto& on_ring = plan.chip_on_ring[chip_index][ring];
+                    const auto downstream = on_ring.neighbour(direction);
+                    const bool has_fabric_connection =
+                        downstream.has_value() && (!on_ring.outgoing_shards(direction).empty() ||
+                                                   signals_started_to_downstream(plan, chip_index, ring, direction));
+                    if (!has_fabric_connection) {
+                        continue;
+                    }
+                    const auto& links = forwarding_links[chip_index][ring * 2 + direction];
+                    for (uint32_t link = 0; link < L; ++link) {
+                        const auto eth_core = tt::tt_fabric::get_forwarding_eth_core(
+                            *mesh_device,
+                            mesh_device->get_fabric_node_id(chip),
+                            mesh_device->get_fabric_node_id(*downstream),
+                            links[link]);
+                        const auto closest = tt::tt_metal::experimental::Device::get_closest_worker_to_eth_core(
+                                                 *device, eth_core, tt::tt_metal::NOC::NOC_1)
+                                                 .logical_coord;
+                        std::optional<tt::tt_metal::CoreCoord> best;
+                        uint32_t best_hops = UINT32_MAX;
+                        for (const auto& candidate : allowed_cores) {
+                            if (!is_free(candidate)) {
+                                continue;
+                            }
+                            const uint32_t hops = candidate == closest
+                                                      ? 0
+                                                      : tt::tt_metal::experimental::Device::get_worker_noc_hop_distance(
+                                                            device, candidate, closest, tt::tt_metal::NOC::NOC_1);
+                            if (hops < best_hops) {
+                                best_hops = hops;
+                                best = candidate;
+                            }
+                        }
+                        TT_FATAL(
+                            best.has_value(),
+                            "high_bw_all_gather: the core grid {} has too few cores",
+                            allowed_core_ranges);
+                        take(*best);
+                        fabric_link_workers[fabric_link_worker_index(ring, direction, link, L)] =
+                            FabricLinkWorker{*best, true, links[link]};
+                        log_debug(
+                            tt::LogOp,
+                            "high_bw_all_gather: chip {} ring {} direction {} link {} worker {} eth {}",
+                            chip,
+                            ring,
+                            direction,
+                            links[link],
+                            *best,
+                            eth_core);
+                    }
+                }
+            }
+            for (auto& fabric_link_worker : fabric_link_workers) {
+                if (fabric_link_worker.has_fabric_connection) {
                     continue;
                 }
-                const auto& links = forwarding_links[chip_index][ring * 2 + direction];
-                for (uint32_t link = 0; link < L; ++link) {
-                    const auto eth_core = tt::tt_fabric::get_forwarding_eth_core(
-                        *mesh_device,
-                        mesh_device->get_fabric_node_id(chip),
-                        mesh_device->get_fabric_node_id(*downstream),
-                        links[link]);
-                    const auto closest = tt::tt_metal::experimental::Device::get_closest_worker_to_eth_core(
-                                             *device, eth_core, tt::tt_metal::NOC::NOC_1)
-                                             .logical_coord;
-                    std::optional<tt::tt_metal::CoreCoord> best;
-                    uint32_t best_hops = UINT32_MAX;
-                    for (const auto& candidate : allowed_cores) {
-                        if (!is_free(candidate)) {
-                            continue;
-                        }
-                        const uint32_t hops = candidate == closest
-                                                  ? 0
-                                                  : tt::tt_metal::experimental::Device::get_worker_noc_hop_distance(
-                                                        device, candidate, closest, tt::tt_metal::NOC::NOC_1);
-                        if (hops < best_hops) {
-                            best_hops = hops;
-                            best = candidate;
-                        }
-                    }
-                    TT_FATAL(
-                        best.has_value(),
-                        "high_bw_all_gather: the core grid {} has too few cores",
-                        allowed_core_ranges);
-                    take(*best);
-                    fabric_link_workers[fabric_link_worker_index(ring, direction, link, L)] =
-                        FabricLinkWorker{*best, true, links[link]};
-                    log_debug(
-                        tt::LogOp,
-                        "high_bw_all_gather: chip {} ring {} direction {} link {} worker {} eth {}",
-                        chip,
-                        ring,
-                        direction,
-                        links[link],
-                        *best,
-                        eth_core);
-                }
+                auto it = std::find_if(allowed_cores.begin(), allowed_cores.end(), is_free);
+                TT_FATAL(
+                    it != allowed_cores.end(),
+                    "high_bw_all_gather: the core grid {} has too few cores",
+                    allowed_core_ranges);
+                take(*it);
+                fabric_link_worker.core = *it;
             }
-        }
-        for (auto& fabric_link_worker : fabric_link_workers) {
-            if (fabric_link_worker.has_fabric_connection) {
-                continue;
+            ttnn::operations::ccl::common::RecordWriter writer(num_link_workers * 6);
+            for (const auto& fabric_link_worker : fabric_link_workers) {
+                writer.put_core(fabric_link_worker.core);
+                writer.put_core(device->worker_core_from_logical_core(fabric_link_worker.core));
+                writer.put(fabric_link_worker.has_fabric_connection ? 1u : 0u);
+                writer.put(fabric_link_worker.fabric_link_index);
             }
-            auto it = std::find_if(allowed_cores.begin(), allowed_cores.end(), is_free);
-            TT_FATAL(
-                it != allowed_cores.end(),
-                "high_bw_all_gather: the core grid {} has too few cores",
-                allowed_core_ranges);
-            take(*it);
-            fabric_link_worker.core = *it;
+            return writer.finish();
+        };
+    const auto link_worker_records = ttnn::operations::ccl::common::exchange_chip_records(
+        *mesh_device,
+        ttnn::operations::ccl::common::mesh_distributed_context(*mesh_device),
+        num_link_workers * 6,
+        place_link_workers_of_chip);
+    std::vector<std::set<std::pair<size_t, size_t>>> link_worker_cores_of_chip(num_chips);
+    for (uint32_t chip_index = 0; chip_index < num_chips; ++chip_index) {
+        ttnn::operations::ccl::common::RecordReader reader(link_worker_records.at(chip_index));
+        auto& fabric_link_workers = plan.fabric_link_workers[chip_index];
+        auto& translated_cores = plan.fabric_link_worker_translated_cores[chip_index];
+        fabric_link_workers.assign(num_link_workers, {});
+        translated_cores.assign(num_link_workers, {});
+        for (uint32_t i = 0; i < num_link_workers; ++i) {
+            fabric_link_workers[i].core = reader.get_core();
+            translated_cores[i] = reader.get_core();
+            fabric_link_workers[i].has_fabric_connection = reader.get() != 0;
+            fabric_link_workers[i].fabric_link_index = reader.get();
+            link_worker_cores_of_chip[chip_index].insert(
+                {fabric_link_workers[i].core.x, fabric_link_workers[i].core.y});
         }
     }
     // Local copy cores: the first free ones in local_copy_core_order. Free on every chip, past the link workers of any
@@ -794,8 +830,8 @@ std::pair<std::vector<uint32_t>, std::vector<uint32_t>> common_args(
     std::vector<uint32_t> sender{
         output.mesh_buffer().address(), shards_arrived_counter_address, downstream_started_counter_address};
     // the chip shard geometry: [0] prefix tensor address [1] valid pages per outer slice (host) [2] outer slices [3]
-    // pages per outer slice [4] ranks [5] KV slab [6] full gathered length [7] pages per KV slab
-    const std::array<uint32_t, 8> geometry_block{
+    // pages per outer slice [4] ranks [5] KV slab [6] full gathered length [7] pages per KV slab [8] active below
+    const std::array<uint32_t, 9> geometry_block{
         tensor_args.has_gathered_prefix_metadata() ? tensor_args.gathered_prefix_tensor->mesh_buffer().address() : 0u,
         host_valid_pages_per_outer_slice(args, geometry),
         geometry.num_outer_slices,
@@ -803,7 +839,8 @@ std::pair<std::vector<uint32_t>, std::vector<uint32_t>> common_args(
         geometry.num_ranks,
         args.gathered_slab_global,
         tensor_args.input_tensor.padded_shape()[args.dim] * args.num_devices,
-        geometry.pages_per_kv_slab};
+        geometry.pages_per_kv_slab,
+        args.gathered_active_below};
     reader.insert(reader.end(), geometry_block.begin(), geometry_block.end());
     sender.insert(sender.end(), geometry_block.begin(), geometry_block.end());
     return {std::move(reader), std::move(sender)};
@@ -908,10 +945,7 @@ HighBwAllGatherFabricFactory::cached_mesh_workload_t HighBwAllGatherFabricFactor
     auto append_accessor = [](std::vector<uint32_t>& compile_args, const Tensor& tensor) {
         tt::tt_metal::TensorAccessorArgs(*tensor.buffer()).append_to(compile_args);
     };
-    // blocks_converted_semaphore (per program, one per local copy core): conversion blocks of a non-interleaved input's
-    // own shard that copy core has written into the output.
-    const uint32_t num_local_copy_cores = plan.local_copy_cores[0].size();
-    auto reader_config = [&](bool local_copy_core, uint32_t blocks_converted_semaphore) {
+    auto reader_config = [&]() {
         std::vector<uint32_t> compile_args{
             kFabricChunkCbIndex,
             kReaderMetadataCbIndex,
@@ -921,11 +955,7 @@ HighBwAllGatherFabricFactory::cached_mesh_workload_t HighBwAllGatherFabricFactor
             chunks_per_cb_batch,
             cache_slot_from_metadata ? 1u : 0u,
             valid_prefix_from_metadata ? 1u : 0u,
-            input_interleaved ? 1u : 0u,
-            local_copy_core ? 1u : 0u,
-            blocks_converted_semaphore,
-            num_local_copy_cores,
-            kInputRunCbIndex};
+            input_interleaved ? 1u : 0u};
         append_accessor(compile_args, input);
         append_accessor(compile_args, output_tensor);
         append_accessor(compile_args, batch_index_tensor);
@@ -950,7 +980,7 @@ HighBwAllGatherFabricFactory::cached_mesh_workload_t HighBwAllGatherFabricFactor
         .processor = tt::tt_metal::DataMovementProcessor::RISCV_0,
         .noc = tt::tt_metal::NOC::RISCV_1_default,
         .compile_args = sender_compile_args};
-    auto local_copy_writer_config = [&](uint32_t blocks_converted_semaphore) {
+    auto local_copy_writer_config = [&]() {
         std::vector<uint32_t> compile_args{
             kFabricChunkCbIndex,
             kWriterMetadataCbIndex,
@@ -958,10 +988,7 @@ HighBwAllGatherFabricFactory::cached_mesh_workload_t HighBwAllGatherFabricFactor
             pages_per_fabric_chunk,
             num_dram_banks,
             chunks_per_cb_batch,
-            valid_prefix_from_metadata ? 1u : 0u,
-            input_interleaved ? 1u : 0u,
-            blocks_converted_semaphore,
-            kInputRunCbIndex};
+            valid_prefix_from_metadata ? 1u : 0u};
         append_accessor(compile_args, output_tensor);
         append_accessor(compile_args, prefix_tensor);
         return tt::tt_metal::DataMovementConfig{
@@ -1000,7 +1027,7 @@ HighBwAllGatherFabricFactory::cached_mesh_workload_t HighBwAllGatherFabricFactor
     tt::tt_metal::distributed::MeshWorkload workload;
     std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared_variables;
     for (const auto& program_range : program_ranges) {
-        tt::tt_metal::Program program{};
+        tt::tt_metal::Program program = tt::tt_metal::CreateProgram(*mesh_device);
         // the link worker cores of any chip of the range (sorted), and the local copy cores (the same on every chip)
         std::set<tt::tt_metal::CoreCoord> link_worker_core_set;
         for (const auto& chip : program_range) {
@@ -1031,24 +1058,6 @@ HighBwAllGatherFabricFactory::cached_mesh_workload_t HighBwAllGatherFabricFactor
                     .set_page_size(metadata_cb, kMetadataCbBytes));
         }
 
-        if (!input_interleaved) {
-            tt::tt_metal::CreateCircularBuffer(
-                program,
-                local_copy_core_set,
-                tt::tt_metal::CircularBufferConfig(
-                    2 * chunks_per_cb_batch * kInputRunCbPageBytes, {{kInputRunCbIndex, tt::DataFormat::UInt32}})
-                    .set_page_size(kInputRunCbIndex, kInputRunCbPageBytes));
-        }
-        // one per local copy core, consecutive ids: conversion blocks of the own shard that copy core has done
-        // (non-interleaved input)
-        const uint32_t blocks_converted_semaphore =
-            tt::tt_metal::CreateSemaphore(program, fabric_link_worker_core_set, 0);
-        for (uint32_t c = 1; c < num_local_copy_cores; ++c) {
-            TT_FATAL(
-                tt::tt_metal::CreateSemaphore(program, fabric_link_worker_core_set, 0) ==
-                    blocks_converted_semaphore + c,
-                "high_bw_all_gather: blocks-converted semaphores must have consecutive ids");
-        }
         // the fabric connection's teardown and buffer index semaphores (append_fabric_connection_rt_args), on every
         // link worker core: the same ids whichever chip's link worker it is
         const uint32_t fabric_teardown_semaphore =
@@ -1083,6 +1092,18 @@ HighBwAllGatherFabricFactory::cached_mesh_workload_t HighBwAllGatherFabricFactor
                                  : 0;
                     const bool signal_started_to_downstream =
                         signals_started_to_downstream(plan, chip_index, ring, direction);
+                    // no local copy cores (non-interleaved input): one direction per ring writes the own shard
+                    // (outgoing shard 0, whole), forward if it has any
+                    const uint32_t local_write_direction =
+                        on_ring.outgoing_shards(kForward).empty() ? 1u - kForward : kForward;
+                    const bool write_own_shard_locally =
+                        !input_interleaved && direction == local_write_direction && !outgoing_shards.empty();
+                    if (write_own_shard_locally) {
+                        TT_FATAL(
+                            chunk_walk::outgoing_shard_chunk_half(outgoing_shards[0]) == chunk_walk::kWholeChipShard &&
+                                chunk_walk::outgoing_shard_rank(outgoing_shards[0]) == plan.rank_of_chip[chip_index],
+                            "high_bw_all_gather: outgoing shard 0 must be the whole own shard");
+                    }
                     for (uint32_t link = 0; link < L; ++link) {
                         const auto& fabric_link_worker =
                             fabric_link_workers[fabric_link_worker_index(ring, direction, link, L)];
@@ -1098,20 +1119,18 @@ HighBwAllGatherFabricFactory::cached_mesh_workload_t HighBwAllGatherFabricFactor
                         tt::tt_metal::CoreCoord started_signal_target{0, 0}, downstream_worker{0, 0};
                         tt::tt_fabric::FabricNodeId downstream_node = mesh_device->get_fabric_node_id(chip);
                         if (downstream) {
-                            auto* downstream_device = tt::tt_metal::internal::get_device(*mesh_device, *downstream);
                             const auto& downstream_workers =
-                                plan.fabric_link_workers[plan.linear_chip_index(*downstream)];
-                            started_signal_target = downstream_device->worker_core_from_logical_core(
-                                downstream_workers[fabric_link_worker_index(ring, 1 - direction, link, L)].core);
-                            downstream_worker = downstream_device->worker_core_from_logical_core(
-                                downstream_workers[fabric_link_worker_index(ring, direction, link, L)].core);
+                                plan.fabric_link_worker_translated_cores[plan.linear_chip_index(*downstream)];
+                            started_signal_target =
+                                downstream_workers[fabric_link_worker_index(ring, 1 - direction, link, L)];
+                            downstream_worker = downstream_workers[fabric_link_worker_index(ring, direction, link, L)];
                             downstream_node = mesh_device->get_fabric_node_id(*downstream);
                         }
                         auto& sender_args = writer_args_of_core[fabric_link_worker.core];
                         sender_args = {
                             first_owned_chunk,
                             owned_chunk_stride,
-                            signal_started_to_downstream ? 1u : 0u,
+                            (signal_started_to_downstream ? 1u : 0u) | (write_own_shard_locally ? 2u : 0u),
                             static_cast<uint32_t>(started_signal_target.x),
                             static_cast<uint32_t>(started_signal_target.y),
                             static_cast<uint32_t>(downstream_worker.x),
@@ -1124,7 +1143,7 @@ HighBwAllGatherFabricFactory::cached_mesh_workload_t HighBwAllGatherFabricFactor
                         if (fabric_link_worker.has_fabric_connection) {
                             // [Ethernet channel, teardown semaphore, buffer index semaphore]: the channel is this
                             // chip's; the semaphores are the program's own, created above on every link worker core
-                            tt::tt_metal::Program scratch_program{};
+                            tt::tt_metal::Program scratch_program = tt::tt_metal::CreateProgram(*mesh_device);
                             std::vector<uint32_t> connection_args;
                             tt::tt_fabric::append_fabric_connection_rt_args(
                                 *mesh_device,
@@ -1145,49 +1164,35 @@ HighBwAllGatherFabricFactory::cached_mesh_workload_t HighBwAllGatherFabricFactor
                     }
                 }
             }
-            // Local copy core c of n owns chunk numbers c, c + n, ... of this chip's shard (interleaved input), or
-            // conversion blocks c, c + n, ... of it (non-interleaved input, for_each_contiguous_input_run); the
-            // latter signals every fabric link worker of this chip per block.
+            // Local copy core c of n (interleaved input) owns chunk numbers c, c + n, ... of this chip's shard.
             const uint32_t rank = plan.rank_of_chip[chip_index];
-            auto* device = tt::tt_metal::internal::get_device(*mesh_device, chip);
-            std::vector<uint32_t> local_copy_writer_args{
-                0, num_local_copy_cores, rank, static_cast<uint32_t>(fabric_link_workers.size())};
-            local_copy_writer_args.reserve(local_copy_writer_args.size() + 2 * fabric_link_workers.size());
-            for (const auto& fabric_link_worker : fabric_link_workers) {
-                const auto noc = device->worker_core_from_logical_core(fabric_link_worker.core);
-                local_copy_writer_args.push_back(noc.x);
-                local_copy_writer_args.push_back(noc.y);
-            }
+            const uint32_t num_local_copy_cores = local_copy_cores.size();
             for (uint32_t c = 0; c < num_local_copy_cores; ++c) {
                 reader_args_of_core[local_copy_cores[c]] = {
                     c, num_local_copy_cores, 1, chunk_walk::make_outgoing_shard(rank, chunk_walk::kWholeChipShard)};
-                local_copy_writer_args[0] = c;
-                writer_args_of_core[local_copy_cores[c]] = local_copy_writer_args;
+                writer_args_of_core[local_copy_cores[c]] = {c, num_local_copy_cores, rank};
             }
         }
 
         const std::string dir(kKernelDir);
         const auto fabric_link_worker_reader_id = tt::tt_metal::CreateKernel(
-            program,
-            dir + "fabric_all_gather_reader.cpp",
-            fabric_link_worker_core_set,
-            reader_config(false, blocks_converted_semaphore));
+            program, dir + "fabric_all_gather_reader.cpp", fabric_link_worker_core_set, reader_config());
         const auto fabric_link_worker_sender_id = tt::tt_metal::CreateKernel(
             program, dir + "fabric_all_gather_sender.cpp", fabric_link_worker_core_set, sender_config);
-        const auto local_copy_core_reader_id = tt::tt_metal::CreateKernel(
-            program,
-            dir + "fabric_all_gather_reader.cpp",
-            local_copy_core_set,
-            reader_config(true, blocks_converted_semaphore));
-        const auto local_copy_core_writer_id = tt::tt_metal::CreateKernel(
-            program,
-            dir + "fabric_all_gather_copy_writer.cpp",
-            local_copy_core_set,
-            local_copy_writer_config(blocks_converted_semaphore));
+        const bool has_local_copy_cores = !local_copy_cores.empty();
+        tt::tt_metal::KernelHandle local_copy_core_reader_id{}, local_copy_core_writer_id{};
+        if (has_local_copy_cores) {
+            local_copy_core_reader_id = tt::tt_metal::CreateKernel(
+                program, dir + "fabric_all_gather_reader.cpp", local_copy_core_set, reader_config());
+            local_copy_core_writer_id = tt::tt_metal::CreateKernel(
+                program, dir + "fabric_all_gather_copy_writer.cpp", local_copy_core_set, local_copy_writer_config());
+        }
         tt::tt_metal::SetCommonRuntimeArgs(program, fabric_link_worker_reader_id, reader_common);
         tt::tt_metal::SetCommonRuntimeArgs(program, fabric_link_worker_sender_id, writer_common);
-        tt::tt_metal::SetCommonRuntimeArgs(program, local_copy_core_reader_id, reader_common);
-        tt::tt_metal::SetCommonRuntimeArgs(program, local_copy_core_writer_id, reader_common);
+        if (has_local_copy_cores) {
+            tt::tt_metal::SetCommonRuntimeArgs(program, local_copy_core_reader_id, reader_common);
+            tt::tt_metal::SetCommonRuntimeArgs(program, local_copy_core_writer_id, reader_common);
+        }
 
         // Per core and kernel: the program's own args are the first chip's (padded to the longest of any chip); with
         // several chips, every chip's args become per-device runtime args over the whole slot.
@@ -1238,6 +1243,7 @@ HighBwAllGatherFabricFactory::cached_mesh_workload_t HighBwAllGatherFabricFactor
                 .fabric_link_worker_sender_kernel_id = fabric_link_worker_sender_id,
                 .local_copy_core_reader_kernel_id = local_copy_core_reader_id,
                 .local_copy_core_writer_kernel_id = local_copy_core_writer_id,
+                .has_local_copy_cores = has_local_copy_cores,
                 .downstream_started_counter = downstream_started_counter,
                 .shards_arrived_counter = shards_arrived_counter,
                 .fabric_link_worker_cores = fabric_link_worker_core_set,
@@ -1296,8 +1302,10 @@ void HighBwAllGatherFabricFactory::override_runtime_arguments(
         };
         patch_common_args(shared.fabric_link_worker_reader_kernel_id, reader_common);
         patch_common_args(shared.fabric_link_worker_sender_kernel_id, writer_common);
-        patch_common_args(shared.local_copy_core_reader_kernel_id, reader_common);
-        patch_common_args(shared.local_copy_core_writer_kernel_id, reader_common);
+        if (shared.has_local_copy_cores) {
+            patch_common_args(shared.local_copy_core_reader_kernel_id, reader_common);
+            patch_common_args(shared.local_copy_core_writer_kernel_id, reader_common);
+        }
     }
     any_shared.applied_reader_common = reader_common;
     any_shared.applied_writer_common = writer_common;

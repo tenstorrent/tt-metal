@@ -8,14 +8,16 @@ import struct
 from abc import ABC, abstractmethod
 from ctypes import c_uint32
 from dataclasses import dataclass, field
+from typing import ClassVar
 
-from .chip_architecture import quasar_variant
+from .chip_architecture import ChipArchitecture, get_chip_architecture, quasar_variant
 from .format_config import DataFormat
 from .golden_generators import TILE_DIMENSIONS
 from .llk_params import (
     FPU_BINARY_OPERATIONS,
     REDUCE_OPERATIONS,
     SFPU_BINARY_OPERATIONS,
+    SFPU_TERNARY_OPERATIONS,
     SFPU_UNARY_OPERATIONS,
     ApproximationMode,
     BroadcastType,
@@ -32,6 +34,7 @@ from .llk_params import (
     MathOperation,
     NarrowTile,
     PackerReluType,
+    PackReconfig,
     PackUntilizeBenchmark,
     PerfRunType,
     ReduceOrder,
@@ -68,6 +71,10 @@ def fp32_bits(value: float) -> int:
 
 @dataclass
 class TemplateParameter(ABC):
+    # False for a perf-report label that emits no code: it stays out of the variant id, so a
+    # runtime() axis cannot split a compile group.
+    in_variant_hash: ClassVar[bool] = True
+
     @abstractmethod
     def convert_to_cpp(self) -> str:
         pass
@@ -119,6 +126,17 @@ class MATMUL_ROW_MOP(TemplateParameter):
 
 
 @dataclass
+class ADDRMOD_CALLER_SCOPED(TemplateParameter):
+    """Scalar-block multiply: the kernel brackets its executes with the addrmod set/restore helpers."""
+
+    caller_scoped: bool = False
+
+    def convert_to_cpp(self) -> str:
+        scope = "CallerScoped" if self.caller_scoped else "PerCall"
+        return f"constexpr auto ADDRMOD_SCOPE = ckernel::AddrModScope::{scope};"
+
+
+@dataclass
 class MATH_TRANSPOSE_FACES(TemplateParameter):
     math_transpose_faces: Transpose
 
@@ -151,8 +169,19 @@ class BROADCAST_TYPE(TemplateParameter):
 
 
 @dataclass
+class SEED_BROADCAST_TYPE(TemplateParameter):
+    """Broadcast type of the plain pass that seeds Dest before an ``ACC_TO_DEST`` broadcast pass."""
+
+    seed_broadcast_type: BroadcastType
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr auto SEED_BROADCAST_TYPE = ckernel::BroadcastType::{self.seed_broadcast_type.value};"
+
+
+@dataclass
 class SFPU_BCAST_DIM(TemplateParameter):
-    """Dest-side SFPU row/col broadcast for ``sfpu_binary_bcast_test.cpp``.
+    """Dest-side SFPU row/col broadcast for ``sfpu_binary_bcast_test.cpp`` and
+    ``quasar/eltwise_binary_sfpu_quasar_test.cpp``.
 
     Distinct from :class:`BROADCAST_TYPE`, which selects unpack-A broadcast on
     the pairing kernel. ``None_`` is unused by the 3-tile kernel; pairing and
@@ -188,6 +217,14 @@ class EN_DEST_REUSE(TemplateParameter):
 
 
 @dataclass
+class INP_FLOAT32(TemplateParameter):
+    """ttnn's float32-input tag: kernels that branch on it (erf, gelu, ...) build their float32 arm."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define INP_FLOAT32 1"
+
+
+@dataclass
 class SFPU_INT_OP(TemplateParameter):
     """Emit a #define to select the integer SFPU operation in a shared C++ test source.
 
@@ -203,22 +240,13 @@ class SFPU_INT_OP(TemplateParameter):
         return ""
 
 
-@dataclass
-class SFPU_BINARY_OP(TemplateParameter):
-    """Select the consolidated Quasar binary-SFPU op at compile time.
-
-    Emits ``constexpr ckernel::BinaryOp SFPU_BINARY_OP = ckernel::BinaryOp::<op>;``,
-    consumed by ``sfpu_operations_quasar.h``. ``op`` is one of:
-    ADD, MUL, DIV, GT, LT, LE, GE, MAX, MIN, ATAN2, COPY_DEST, GCD (reusing the
-    LLK BinaryOp enum, like Blackhole — int vs float MUL is disambiguated
-    by the math format in the cpp; COPY_DEST forwards the Dest encoding so
-    the sfpmem mode matches).
-    """
-
-    op: str = "ADD"
-
-    def convert_to_cpp(self) -> str:
-        return f"constexpr ckernel::BinaryOp SFPU_BINARY_OP = ckernel::BinaryOp::{self.op};"
+# Quasar's BinaryOp has no *_INT32 enumerators: the Int32 members use their float counterpart's
+# enumerator and the kernel picks the integer path from the math format.
+_QUASAR_INT32_BINARY_ENUMERATORS = {
+    MathOperation.SfpuMulInt32: "MUL",
+    MathOperation.SfpuMaxInt32: "MAX",
+    MathOperation.SfpuMinInt32: "MIN",
+}
 
 
 def _generate_operation_constants(mathop: MathOperation) -> list[str]:
@@ -230,8 +258,15 @@ def _generate_operation_constants(mathop: MathOperation) -> list[str]:
             f"constexpr auto SFPU_UNARY_OPERATION = SfpuType::{mathop.cpp_enum_value};"
         )
     elif mathop in SFPU_BINARY_OPERATIONS:
+        enumerator = mathop.cpp_enum_value
+        if get_chip_architecture() == ChipArchitecture.QUASAR:
+            enumerator = _QUASAR_INT32_BINARY_ENUMERATORS.get(mathop, enumerator)
         constants.append(
-            f"constexpr auto SFPU_BINARY_OPERATION = ckernel::BinaryOp::{mathop.cpp_enum_value};"
+            f"constexpr auto SFPU_BINARY_OPERATION = ckernel::BinaryOp::{enumerator};"
+        )
+    elif mathop in SFPU_TERNARY_OPERATIONS:
+        constants.append(
+            f"constexpr auto SFPU_TERNARY_OPERATION = SfpuType::{mathop.cpp_enum_value};"
         )
     elif mathop in FPU_BINARY_OPERATIONS:
         constants.append(
@@ -258,10 +293,12 @@ class MATH_OP(TemplateParameter):
                 temp_header.append(
                     f"constexpr auto REDUCE_DIM = ckernel::ReduceDim::{self.mathop.cpp_enum_value};"
                 )
-                if self.pool_type:
-                    temp_header.append(
-                        f"constexpr auto POOL_TYPE = ckernel::PoolType::{self.pool_type.value};"
-                    )
+
+        # The pool applies to reduce ops, but kernels that take no mathop (multidim reduce) read it too.
+        if self.pool_type:
+            temp_header.append(
+                f"constexpr auto POOL_TYPE = ckernel::PoolType::{self.pool_type.value};"
+            )
 
         # Optional extra unary operation (used when both a binary and unary op
         # need to be present in the same kernel, e.g. binary-eltwise followed by
@@ -281,21 +318,6 @@ class MATH_OP(TemplateParameter):
 
 
 @dataclass
-class SFPU_TERNARY_OP(TemplateParameter):
-    """Select the ternary SFPU op at compile time.
-
-    Emits ``constexpr auto SFPU_TERNARY_OPERATION = SfpuType::<op>;`` consumed by
-    ``sfpu_operations.h``. ``ternary_mathop.cpp_enum_value`` must match the
-    ``SfpuType`` enumerator name (e.g. ``addcmul``/``addcdiv``).
-    """
-
-    ternary_mathop: MathOperation = None
-
-    def convert_to_cpp(self) -> str:
-        return f"constexpr auto SFPU_TERNARY_OPERATION = SfpuType::{self.ternary_mathop.cpp_enum_value};"
-
-
-@dataclass
 class SFPU_TERNARY_SCALAR(TemplateParameter):
     """Scalar multiplier for addcmul/addcdiv, passed as a raw fp32 bit pattern.
 
@@ -310,6 +332,19 @@ class SFPU_TERNARY_SCALAR(TemplateParameter):
 
 
 @dataclass
+class MM_THROTTLE(TemplateParameter):
+    """``#define MM_THROTTLE <level>``: builds the throttled-matmul fallback of the WH SFPU kernels
+    that otherwise advance Dest through ADDR_MOD_6. ``eltwise_unary_sfpu_test.cpp`` also writes a
+    hostile ADDR_MOD_6 between the op's init and its body, as a throttled matmul would.
+    """
+
+    level: int = 1
+
+    def convert_to_cpp(self) -> str:
+        return f"#define MM_THROTTLE {self.level}"
+
+
+@dataclass
 class SFPU_CLOBBER_LREGS(TemplateParameter):
     """Fill the SFPU registers with garbage before the op's init (``clobber_sfpu_lregs()``).
 
@@ -321,6 +356,33 @@ class SFPU_CLOBBER_LREGS(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return "#define SFPU_CLOBBER_LREGS" if self.clobber_lregs else ""
+
+
+@dataclass
+class LERP_FAST_INTERPOLATE(TemplateParameter):
+    """Select lerp's FAST_INTERPOLATE kernel (weight in [0, 1] only, Blackhole; ignored elsewhere).
+
+    Honoured by ``sfpu_ternary_test.cpp`` only; False emits nothing.
+    """
+
+    fast_interpolate: bool = True
+
+    def convert_to_cpp(self) -> str:
+        return "#define LERP_FAST_INTERPOLATE" if self.fast_interpolate else ""
+
+
+@dataclass
+class OVERLAPPED_WORKLOAD(TemplateParameter):
+    """Marks a 4-TRISC kernel whose FPU and SFPU workloads run in parallel, as a perf CSV column.
+
+    In these kernels ``L1_TO_L1`` is the overlap of both workloads, not the cost of either, so
+    its numbers do not compare with a standalone test's ``L1_TO_L1``. It emits no code.
+    """
+
+    overlapped_workload: bool = True
+
+    def convert_to_cpp(self) -> str:
+        return ""
 
 
 @dataclass
@@ -365,10 +427,19 @@ class SFPU_BINOP_MODE(TemplateParameter):
     Emits ``constexpr int SFPU_BINOP_MODE = <n>;`` consumed by
     ``sfpu_binop_scalar_{test,perf}.cpp``, matching the BINOP_MODE enum in
     ``ckernel_sfpu_binop_with_unary.h`` (ADD=0, SUB=1, MUL=2, DIV=3, RSUB=4).
+    ``quasar/sfpu_binop_scalar_quasar_test.cpp`` also takes 5 and 6 for the int32 kernels.
     """
 
     # Maps MathOperation.cpp_enum_value -> the kernel's BINOP_MODE integer.
-    _MODE = {"ADD": 0, "SUB": 1, "MUL": 2, "DIV": 3, "RSUB": 4}
+    _MODE = {
+        "ADD": 0,
+        "SUB": 1,
+        "MUL": 2,
+        "DIV": 3,
+        "RSUB": 4,
+        "add_int32": 5,
+        "sub_int32": 6,
+    }
 
     binop_mathop: MathOperation = None
 
@@ -483,6 +554,37 @@ class SFPU_RELU_MAX_THRESHOLD(TemplateParameter):
 
 
 @dataclass
+class SFPU_RELU_MAX_INT_THRESHOLD(TemplateParameter):
+    """Integer threshold for relu_max on Int32, emitted as its two's-complement uint32.
+
+    A macro for the same reason as :class:`SFPU_RELU_MIN_INT_THRESHOLD`; unset keeps the
+    dispatcher's 5. The field name is unique across classes (test_perf_header_gate.py).
+    """
+
+    relu_max_int_threshold: int = 5
+
+    def convert_to_cpp(self) -> str:
+        return f"#define SFPU_RELU_MAX_INT_THRESHOLD {self.relu_max_int_threshold & 0xFFFFFFFF}u"
+
+
+@dataclass
+class SFPU_CLAMP_INT32_BOUNDS(TemplateParameter):
+    """clamp_tile_int32 bounds, emitted as two's-complement uint32 macros.
+
+    A macro pair because the dispatcher selects on ``#ifdef``; unset keeps its [-1000, 1000].
+    """
+
+    clamp_int32_min: int = -1000
+    clamp_int32_max: int = 1000
+
+    def convert_to_cpp(self) -> str:
+        return (
+            f"#define SFPU_CLAMP_INT32_MIN {self.clamp_int32_min & 0xFFFFFFFF}u\n"
+            f"#define SFPU_CLAMP_INT32_MAX {self.clamp_int32_max & 0xFFFFFFFF}u"
+        )
+
+
+@dataclass
 class SFPU_UNARY_MAX_MIN_SCALAR(TemplateParameter):
     """Unary max/min scalar, emitted as fp32 bits (float) or two's-complement int32 (int).
     A macro because the dispatcher selects on ``#ifdef``; unset keeps its 0.0f / 1000 default.
@@ -506,6 +608,56 @@ class SFPU_UNARY_MAX_MIN_SIGN_MAGNITUDE(TemplateParameter):
         if not self.max_min_sign_magnitude:
             return ""
         return "#define SFPU_UNARY_MAX_MIN_SIGN_MAGNITUDE 1"
+
+
+@dataclass
+class SFPU_COMPUTE_API_KERNELS(TemplateParameter):
+    """Quasar: run exp / float ADD through ``calculate_exponential`` / ``calculate_sfpu_binary``, the
+    kernels ``exp_tile`` / ``add_binary_tile`` call (HW-implied Dest format), not the op types.
+
+    A macro because sfpu_operations_quasar.h selects on ``#ifdef``, like SFPU_UNARY_MAX_MIN_SIGN_MAGNITUDE.
+    """
+
+    compute_api_kernels: bool = False
+
+    def convert_to_cpp(self) -> str:
+        if not self.compute_api_kernels:
+            return ""
+        return "#define SFPU_COMPUTE_API_KERNELS 1"
+
+
+@dataclass
+class SFPU_TEST_ITERATIONS(TemplateParameter):
+    """Quasar unary harness: SFPU iterations per face (llk_defs ``SFPU_ITERATIONS`` when omitted).
+
+    A macro because sfpu_operations_quasar.h falls back on ``#ifndef``, like RAND_SEED.
+    """
+
+    sfpu_test_iterations: int = 8
+
+    def convert_to_cpp(self) -> str:
+        return f"#define SFPU_TEST_ITERATIONS {self.sfpu_test_iterations}"
+
+
+@dataclass
+class SFPU_POWER_ITERATIVE_EXPONENT(TemplateParameter):
+    """Exponent for power_iterative on Quasar; ``power_iterative_runtime`` has the harness pass it
+    through a volatile, so the kernel takes its runtime-exponent path."""
+
+    power_iterative_exponent: int = 3
+    power_iterative_runtime: bool = False
+
+    def convert_to_cpp(self) -> str:
+        if self.power_iterative_exponent < 0:
+            raise ValueError(
+                f"power_iterative takes a non-negative exponent, got {self.power_iterative_exponent}"
+            )
+        lines = [
+            f"#define SFPU_POWER_ITERATIVE_EXPONENT {self.power_iterative_exponent}u"
+        ]
+        if self.power_iterative_runtime:
+            lines.append("#define SFPU_POWER_ITERATIVE_RUNTIME_EXPONENT 1")
+        return "\n".join(lines)
 
 
 @dataclass
@@ -717,6 +869,16 @@ class CUSTOM_MM_UNINIT(TemplateParameter):
 
 
 @dataclass
+class CUSTOM_MM_CLEAR_SRC(TemplateParameter):
+    """``CUSTOM_MM_CLEAR_SRC``: the clear_src the custom_mm / compressed_custom_mm unpack and math inits run with."""
+
+    clear_src: bool = True
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool CUSTOM_MM_CLEAR_SRC = {str(self.clear_src).lower()};"
+
+
+@dataclass
 class CUSTOM_MM_LAYOUT(TemplateParameter):
     """``CUSTOM_MM_LAYOUT``: the ckernel::CustomMmDestLayout a custom_mm test kernel runs, as its underlying value."""
 
@@ -889,61 +1051,52 @@ class SDPA_BCAST_NUM_TILES(TemplateParameter):
 
 
 @dataclass
-class RMSNORM_DEST_REUSE(TemplateParameter):
-    """Compile-time knobs for ``rmsnorm_bcast_scalar_dest_reuse_test.cpp``.
+class BCAST_DEST_REUSE(TemplateParameter):
+    """Compile-time knobs for ``bcast_dest_reuse_test.cpp``.
 
-    The first four are template arguments (or a template-fixed runtime argument) on the
-    LLK pair, so none of them can be a runtime parameter; the last two are driver hooks
-    that perturb the state the inits must re-establish:
-
-    ``rmsnorm_num_tiles``
+    ``bcast_dest_reuse_type``
+        Broadcast mode (``BroadcastType.Scalar`` or ``BroadcastType.Column``).
+    ``bcast_dest_reuse_num_tiles``
         Outer-loop count of the math MOP *and* the unpack MOP -- one
-        ``_llk_unpack_A_`` call walks this many tiles. Bounded by DEST half-sync capacity.
-    ``rmsnorm_num_faces``
-        Runtime argument to both ``_init_``s, but it sizes the MOP loops, so a variant
-        must be built per value. Only 1, 2 and 4 are accepted (``LLK_ASSERT``).
+        ``_llk_unpack_A_`` call walks this many tiles.
+    ``bcast_dest_reuse_num_faces``
+        Runtime argument to both ``_init_``s sizing the MOP loops (1, 2, or 4 for SCALAR;
+        2 or 4 for COL).
     ``clear_dest``
         Template argument on the math execute; gates the ``ZEROACC`` between the MOVD2B
         and the MOP.
     ``unpack_full_transpose``
         Drives both ``transpose_of_faces`` and ``within_face_16x16_transpose`` on the
-        unpack init. This axis exists only because blaze's version of the header won the
-        reconciliation, so it is new reachable surface. Its replay-buffer path is
-        restricted to one tile and four faces by ``LLK_ASSERT``.
-    ``rmsnorm_clobber_unpa_x_end``
-        Before the rmsnorm unpack init, the unpack thread leaves unpacker A's X span at one
-        row (as ``_llk_unpack_A_top32_rm_init_`` does). The init must re-program it: its
-        MOP issues every real UNPACR on SrcA.
-    ``rmsnorm_preserve_src_zero_flag``
-        Math sets the Src zero flag to keep before the seed datacopy, as ``copy_init``
-        does. The rmsnorm math init must restore the operand-driven value.
-
-    The ``rmsnorm_`` prefixed fields match the constants they emit and stay globally
-    unique: ``test_perf_header_gate.py`` requires that no two parameter classes declare the
-    same field name, because a test passing both would produce two perf-CSV columns with
-    the same header. Bare ``num_tiles`` belongs to ``PACK_NUM_TILES`` and bare
-    ``num_faces`` to ``NUM_FACES``.
+        unpack init (restricted to num_tiles == 1 and num_faces == 4).
+    ``bcast_clobber_unpa_x_end``
+        Before the bcast_dest_reuse unpack init, leave unpacker A's X span at one row to
+        verify the init re-programs x_end on unpacker A.
+    ``bcast_preserve_src_zero_flag``
+        Leave the Src zero flag at keep before the seed datacopy to verify the math init
+        restores the operand-driven value.
     """
 
-    rmsnorm_num_tiles: int = 1
-    rmsnorm_num_faces: int = 4
+    bcast_dest_reuse_type: BroadcastType = BroadcastType.Scalar
+    bcast_dest_reuse_num_tiles: int = 1
+    bcast_dest_reuse_num_faces: int = 4
     clear_dest: bool = False
     unpack_full_transpose: bool = False
-    rmsnorm_clobber_unpa_x_end: bool = False
-    rmsnorm_preserve_src_zero_flag: bool = False
+    bcast_clobber_unpa_x_end: bool = False
+    bcast_preserve_src_zero_flag: bool = False
 
     def convert_to_cpp(self) -> str:
         return "\n".join(
             [
-                f"constexpr std::uint32_t RMSNORM_NUM_TILES = {self.rmsnorm_num_tiles}u;",
-                f"constexpr std::uint32_t RMSNORM_NUM_FACES = {self.rmsnorm_num_faces}u;",
-                f"constexpr bool RMSNORM_CLEAR_DEST = {str(self.clear_dest).lower()};",
-                "constexpr bool RMSNORM_UNPACK_FULL_TRANSPOSE = "
+                f"constexpr ckernel::BroadcastType BCAST_TYPE = ckernel::{self.bcast_dest_reuse_type.cpp_enum_value};",
+                f"constexpr std::uint32_t BCAST_NUM_TILES = {self.bcast_dest_reuse_num_tiles}u;",
+                f"constexpr std::uint32_t BCAST_NUM_FACES = {self.bcast_dest_reuse_num_faces}u;",
+                f"constexpr bool BCAST_CLEAR_DEST = {str(self.clear_dest).lower()};",
+                "constexpr bool BCAST_UNPACK_FULL_TRANSPOSE = "
                 f"{str(self.unpack_full_transpose).lower()};",
-                "constexpr bool RMSNORM_CLOBBER_UNPA_X_END = "
-                f"{str(self.rmsnorm_clobber_unpa_x_end).lower()};",
-                "constexpr bool RMSNORM_PRESERVE_SRC_ZERO_FLAG = "
-                f"{str(self.rmsnorm_preserve_src_zero_flag).lower()};",
+                "constexpr bool BCAST_CLOBBER_UNPA_X_END = "
+                f"{str(self.bcast_clobber_unpa_x_end).lower()};",
+                "constexpr bool BCAST_PRESERVE_SRC_ZERO_FLAG = "
+                f"{str(self.bcast_preserve_src_zero_flag).lower()};",
             ]
         )
 
@@ -1139,14 +1292,6 @@ class PERF_RUN_TYPE(TemplateParameter):
 
 
 @dataclass
-class REDUCE_POOL_TYPE(TemplateParameter):
-    reduce_pool_type: ReducePool
-
-    def convert_to_cpp(self) -> str:
-        return f"constexpr auto POOL_TYPE = ckernel::PoolType::{self.reduce_pool_type.value};"
-
-
-@dataclass
 class REDUCE_ORDER(TemplateParameter):
     """Order of the chained SFPU reduce passes in sfpu_reduce_multidim_test.cpp, all under one
     shared init_reduce (see ReduceOrder; the kernel names the values REDUCE_ORDER_*).
@@ -1213,6 +1358,15 @@ class TOPK(TemplateParameter):
     # Rank-stamped only: rank tag field width in the value word's low bits (16 for bf16 values,
     # narrower for fp32 keys whose low mantissa bits are zero).
     topk_tag_bits: int = 16
+    # Local sort as two calls split at this phase (0: one call); the second call resumes at it.
+    topk_split_phase: int = 0
+    # Re-run the topk init between the two split calls (fresh replay recording).
+    topk_split_reinit: bool = False
+    # Optional second split (0: none): the middle call runs [topk_split_phase, topk_split_phase2).
+    topk_split_phase2: int = 0
+    # Run only one merge (m_iter = topk_merge_m_iter) on the unpacked tile pair and pack all four tiles.
+    topk_merge_only: bool = False
+    topk_merge_m_iter: int = 0
 
     def convert_to_cpp(self) -> str:
         lines: list[str] = [
@@ -1224,6 +1378,11 @@ class TOPK(TemplateParameter):
             f"constexpr bool TOPK_FUSED_STABLE = {str(self.topk_fused_stable).lower()};",
             f"constexpr bool TOPK_RANK_STAMPED = {str(self.topk_rank_stamped).lower()};",
             f"constexpr std::uint32_t TOPK_TAG_BITS = {self.topk_tag_bits};",
+            f"constexpr int TOPK_SPLIT_PHASE = {self.topk_split_phase};",
+            f"constexpr bool TOPK_SPLIT_REINIT = {str(self.topk_split_reinit).lower()};",
+            f"constexpr int TOPK_SPLIT_PHASE2 = {self.topk_split_phase2};",
+            f"constexpr bool TOPK_MERGE_ONLY = {str(self.topk_merge_only).lower()};",
+            f"constexpr int TOPK_MERGE_M_ITER = {self.topk_merge_m_iter};",
         ]
         return "\n".join(lines)
 
@@ -1237,8 +1396,13 @@ class TOPK(TemplateParameter):
             "bool TOPK_FUSED_STABLE;",
             "bool TOPK_RANK_STAMPED;",
             "std::uint32_t TOPK_TAG_BITS;",
+            "int TOPK_SPLIT_PHASE;",
+            "bool TOPK_SPLIT_REINIT;",
+            "int TOPK_SPLIT_PHASE2;",
+            "bool TOPK_MERGE_ONLY;",
+            "int TOPK_MERGE_M_ITER;",
         ]
-        return "\n".join(lines), "IIII???I"
+        return "\n".join(lines), "IIII???Ii?i?i"
 
 
 @dataclass
@@ -1286,6 +1450,7 @@ class GENERALIZED_MOE_GATE(TemplateParameter):
     do_extra_scale: bool = False
     extra_scale: int = 0x3F800000
     output_tiles: int = 3
+    sanitize_output: bool = True
 
     def convert_to_cpp(self) -> str:
         lines: list[str] = [
@@ -1321,6 +1486,7 @@ class GENERALIZED_MOE_GATE(TemplateParameter):
             f"constexpr bool GMG_DO_EXTRA_SCALE = {str(self.do_extra_scale).lower()};",
             f"constexpr std::uint32_t GMG_EXTRA_SCALE = {self.extra_scale};",
             f"constexpr std::uint32_t GMG_OUTPUT_TILES = {self.output_tiles};",
+            f"constexpr bool GMG_SANITIZE_OUTPUT = {str(self.sanitize_output).lower()};",
         ]
         return "\n".join(lines)
 
@@ -1412,6 +1578,7 @@ class TOPK_XL(TemplateParameter):
     chunk_base: int = 0
     fused_e2e: bool = False
     seg_base: int = 0
+    first_chunk: int = 0
     sort_mode: TopKXLSortMode = TopKXLSortMode.Dispatch
     lsb_row_major: bool = False
     reinit_after_copy: bool = False
@@ -1433,6 +1600,7 @@ class TOPK_XL(TemplateParameter):
             f"constexpr std::uint32_t TOPK_XL_CHUNK_BASE = {self.chunk_base};",
             f"constexpr bool TOPK_XL_FUSED_E2E = {str(self.fused_e2e).lower()};",
             f"constexpr std::uint32_t TOPK_XL_SEG_BASE = {self.seg_base};",
+            f"constexpr std::uint32_t TOPK_XL_FIRST_CHUNK = {self.first_chunk};",
             f"constexpr std::uint32_t TOPK_XL_SORT_MODE = {self.sort_mode.value};",
             f"constexpr bool TOPK_XL_LSB_ROW_MAJOR = {str(self.lsb_row_major).lower()};",
             f"constexpr bool TOPK_XL_REINIT_AFTER_COPY = {str(self.reinit_after_copy).lower()};",
@@ -1446,14 +1614,6 @@ class TOPK_XL(TemplateParameter):
 class TOP32_RM(TemplateParameter):
     """Compile-time knobs for ``top32_rm_test.cpp`` (the DeepSeek top32_rm family).
 
-    ``row_elements``  length of the row being reduced to its top 32. The driver walks it in
-                      64-element chunks, so a value that is 32 (mod 64) is what reaches the
-                      ``num_faces=2`` tail path -- the same shape the Metal dev test covers
-                      with row=160.
-    ``datum_bytes``   L1 datum size of both operands, which is the only thing the driver
-                      needs to turn a chunk index into an address: one chunk is
-                      ``64 * datum_bytes`` bytes, and unpacker addresses count 16-byte words.
-                      Must match the format the stimuli are written in.
     ``top_min``       ``_bitonic_top32_merge_``'s template polarity. False (the consumer's
                       value) keeps the max half of each compare-exchange, i.e. a top-32.
     ``top32_mode``    0 walks the row in 64-element chunks through this family's own unpack
@@ -1471,41 +1631,33 @@ class TOP32_RM(TemplateParameter):
                       layer, and the only thing in the tree that calls those 7 entry points at
                       all. In the plain mode the unpack goes through
                       ``experimental/llk_unpack_A_top32_rm_api.h`` too, which picks its own
-                      branch (Float32 takes SrcA there, not unpack-to-dest, so those cells differ
-                      from their primitives-path namesakes) and the per-chunk L1 offset, so
-                      ``datum_bytes`` is then only the primitives' fallback for mode 1.
+                      branch (Float32 takes SrcA there, not unpack-to-dest) and applies the
+                      per-chunk L1 offsets used by the consumer.
+    ``held_addrmod``  program ADDR_MOD_6 once after the init and restore its invariant once at
+                      the end of each row, running every SFPU step with ``own_addrmod = false``,
+                      instead of letting each step set and restore it.
     """
 
-    row_elements: int = 64
-    datum_bytes: int = 2
     top_min: bool = False
     via_wrappers: bool = False
+    held_addrmod: bool = False
     # Named for the constant it emits rather than bare `mode`: field names have to be unique
     # across every parameter class, or two params in one test produce duplicate perf-CSV
     # columns (test_perf_header_gate.py). `mode` is already taken by GENERALIZED_MOE_GATE.
     top32_mode: int = 0
 
     def convert_to_cpp(self) -> str:
-        if self.row_elements % 32 != 0:
-            raise ValueError(
-                f"row_elements must be a multiple of 32, got {self.row_elements}"
-            )
         if self.top32_mode not in (0, 1):
             raise ValueError(
                 f"top32_mode must be 0 (plain) or 1 (pre-sorted), got {self.top32_mode}"
             )
-        if self.top32_mode == 1 and self.row_elements < 1024:
-            raise ValueError(
-                "the pre-sorted mode needs at least one whole 1024-element chunk, got "
-                f"{self.row_elements}"
-            )
         return "\n".join(
             [
-                f"constexpr std::uint32_t TOP32_ROW_ELEMENTS = {self.row_elements}u;",
-                f"constexpr std::uint32_t TOP32_DATUM_BYTES = {self.datum_bytes}u;",
                 f"constexpr bool TOP32_TOP_MIN = {str(self.top_min).lower()};",
                 f"constexpr std::uint32_t TOP32_MODE = {self.top32_mode}u;",
+                f"#define TOP32_PRE_SORTED_MODE {int(self.top32_mode == 1)}",
                 f"#define TOP32_VIA_WRAPPERS {int(self.via_wrappers)}",
+                f"#define TOP32_HELD_ADDRMOD {int(self.held_addrmod)}",
             ]
         )
 
@@ -1553,16 +1705,21 @@ class SFPU_SCALE_EN(TemplateParameter):
 
 @dataclass
 class SOFTMAX_K(TemplateParameter):
-    """Number of valid lanes ``k`` for the softmax_k SFPU entry (``_softmax_k_<k>``).
+    """Configuration for the softmax_k SFPU entry (``_calculate_softmax_k_``).
 
-    ``k`` counts values per row inside face 0's 16 columns; columns >= k must be
-    exactly 0.0 in DEST (the kernel's predication treats 0.0 as padding).
+    ``softmax_k`` counts active columns per row inside face 0 (``1 <= k <= 16``);
+    columns ``>= k`` are masked out before max and written as ``0.0``.
+    ``softmax_num_rows`` selects how many independent rows are normalized (1, 2, 4, or 8).
     """
 
     softmax_k: int = 16
+    softmax_num_rows: int = 4
 
     def convert_to_cpp(self) -> str:
-        return f"constexpr int SOFTMAX_K = {self.softmax_k};"
+        return (
+            f"constexpr std::uint32_t SOFTMAX_K = {self.softmax_k};\n"
+            f"constexpr std::uint32_t SOFTMAX_NUM_ROWS = {self.softmax_num_rows};"
+        )
 
 
 @dataclass
@@ -1607,6 +1764,16 @@ class MOE_GATE_TOPK(TemplateParameter):
             f"constexpr bool MOE_GATE_SCORES_INCLUDE_BIAS = {str(self.scores_include_bias).lower()};",
         ]
         return "\n".join(lines)
+
+
+@dataclass
+class MOE_GATE_TOPK_STIMULUS(TemplateParameter):
+    """Record stimulus-only MoE-gate settings in perf reports."""
+
+    spread_biased_scores: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return ""
 
 
 @dataclass
@@ -1669,19 +1836,24 @@ class BLOCK_MAX8_PARAMS(RuntimeParameter):
 
 @dataclass
 class BLOCK_MAX8_FPU_PARAMS(RuntimeParameter):
-    """Number of FPU block-max calls per DST acquire and the optional DST denormal probe."""
+    """Number of FPU block-max calls per DST acquire, the optional DST denormal probe, and the out-of-place entry point."""
 
     calls: int
     inject_denormal: int
+    out_of_place: int = 0
 
     def convert_to_cpp(self):
         return (
             f"constexpr unsigned FPU_CALLS = {self.calls};"
             f"constexpr unsigned INJECT_DENORMAL = {self.inject_denormal};"
+            f"constexpr unsigned OUT_OF_PLACE = {self.out_of_place};"
         )
 
     def convert_to_struct_fields(self):
-        return "unsigned FPU_CALLS; unsigned INJECT_DENORMAL;", "II"
+        return (
+            "unsigned FPU_CALLS; unsigned INJECT_DENORMAL; unsigned OUT_OF_PLACE;",
+            "III",
+        )
 
 
 def generate_input_dim(
@@ -1733,7 +1905,9 @@ class INPUT_DIMENSIONS(RuntimeParameter):
 
 
 @dataclass
-class LOOP_FACTOR(RuntimeParameter):
+class LOOP_FACTOR(TemplateParameter, RuntimeParameter):
+    """Passed in ``templates`` it is a constexpr; in ``runtimes`` a RuntimeParams field."""
+
     loop_factor: int = 1
 
     def convert_to_cpp(self) -> str:
@@ -1741,6 +1915,45 @@ class LOOP_FACTOR(RuntimeParameter):
 
     def convert_to_struct_fields(self) -> tuple[str, str]:
         return f"std::uint32_t LOOP_FACTOR;", "I"
+
+
+@dataclass
+class TOP32_GEOMETRY(RuntimeParameter):
+    """Top32 row geometry: runtime in normal builds, generated constants in SoL."""
+
+    row_elements: int
+    datum_bytes: int
+    top32_result_stride: int = 0
+
+    def __post_init__(self):
+        if self.row_elements % 32 != 0:
+            raise ValueError(
+                f"row_elements must be a multiple of 32, got {self.row_elements}"
+            )
+        if self.datum_bytes not in (2, 4):
+            raise ValueError(f"datum_bytes must be 2 or 4, got {self.datum_bytes}")
+        if self.top32_result_stride not in (0, 2):
+            raise ValueError(
+                "top32_result_stride must be 0 (reuse outputs) or 2 "
+                f"(retain every repeat), got {self.top32_result_stride}"
+            )
+
+    def convert_to_cpp(self) -> str:
+        return "\n".join(
+            [
+                f"constexpr std::uint32_t TOP32_ROW_ELEMENTS = {self.row_elements}u;",
+                f"constexpr std::uint32_t TOP32_DATUM_BYTES = {self.datum_bytes}u;",
+                f"constexpr std::uint32_t TOP32_RESULT_STRIDE = {self.top32_result_stride}u;",
+            ]
+        )
+
+    def convert_to_struct_fields(self) -> tuple[str, str]:
+        return (
+            "std::uint32_t TOP32_ROW_ELEMENTS;\n"
+            "std::uint32_t TOP32_DATUM_BYTES;\n"
+            "std::uint32_t TOP32_RESULT_STRIDE;",
+            "III",
+        )
 
 
 @dataclass
@@ -1757,7 +1970,7 @@ class GROUP_KT_DIM(RuntimeParameter):
 
 
 @dataclass
-class UNPACK_TRANS_FACES(RuntimeParameter):
+class UNPACK_TRANS_FACES(TemplateParameter, RuntimeParameter):
     unpack_transpose_faces: Transpose = Transpose.No
 
     def convert_to_cpp(self) -> str:
@@ -1779,6 +1992,19 @@ class UNPACK_TRANS_WITHIN_FACE(RuntimeParameter):
 
 
 @dataclass
+class UNPACK_REINIT_PERIOD(RuntimeParameter):
+    """Tiles between unpack_A_init calls inside the unpack loop; 0 inits once, before it."""
+
+    unpack_reinit_period: int = 0
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr std::uint32_t UNPACK_REINIT_PERIOD = {self.unpack_reinit_period};"
+
+    def convert_to_struct_fields(self) -> tuple[str, str]:
+        return f"std::uint32_t UNPACK_REINIT_PERIOD;", "I"
+
+
+@dataclass
 class NARROW_TILE(RuntimeParameter):
     narrow_tile: NarrowTile = NarrowTile.No
 
@@ -1790,7 +2016,7 @@ class NARROW_TILE(RuntimeParameter):
 
 
 @dataclass
-class DEST_INDEX(RuntimeParameter):
+class DEST_INDEX(TemplateParameter, RuntimeParameter):
     dst_index: int = 0
 
     def convert_to_cpp(self) -> str:
@@ -1936,24 +2162,13 @@ class TILE_COUNT(RuntimeParameter):
 
 @dataclass
 class NUM_GUARD_TILES(RuntimeParameter):
-    count: int = 0
+    num_guard_tiles: int = 0
 
     def convert_to_cpp(self) -> str:
-        return f"constexpr std::uint32_t NUM_GUARD_TILES = {self.count};"
+        return f"constexpr std::uint32_t NUM_GUARD_TILES = {self.num_guard_tiles};"
 
     def convert_to_struct_fields(self) -> tuple[str, str]:
         return f"std::uint32_t NUM_GUARD_TILES;", "I"
-
-
-@dataclass
-class INPUT_TILE_CNT(RuntimeParameter):
-    input_tile_cnt: int = 0
-
-    def convert_to_cpp(self) -> str:
-        return f"constexpr int INPUT_TILE_CNT = {self.input_tile_cnt};"
-
-    def convert_to_struct_fields(self) -> tuple[str, str]:
-        return "int INPUT_TILE_CNT;", "i"
 
 
 @dataclass
@@ -1992,7 +2207,9 @@ class SRCA_REUSE_COUNT(RuntimeParameter):
 
 
 @dataclass
-class PARTIAL_FACE(RuntimeParameter):
+class PARTIAL_FACE(TemplateParameter, RuntimeParameter):
+    # Only PARTIAL_FACE_PACK is read by C++ sources. PARTIAL_FACE_A/B/MATH are perf-schema-only: they
+    # feed the partial_a/partial_b/partial_face_math perf columns (see helpers/perf/test_schemas.py).
     partial_a: bool = False
     partial_face_pack: bool = False
     partial_b: bool = False
@@ -2072,7 +2289,7 @@ class NUM_TILES_IN_BLOCK(RuntimeParameter):
 
 
 @dataclass
-class NUM_BLOCKS(RuntimeParameter):
+class NUM_BLOCKS(TemplateParameter, RuntimeParameter):
     num_blocks: int = 1
     input_num_blocks: int = None
     output_num_blocks: int = None
@@ -2101,7 +2318,7 @@ class NUM_BLOCKS(RuntimeParameter):
 
 
 @dataclass
-class NUM_FACES(RuntimeParameter):
+class NUM_FACES(TemplateParameter, RuntimeParameter):
     num_faces: int = 4  # Number of active faces for result matrix
     num_faces_A: int = 4  # Number of active faces for matrix A
     num_faces_B: int = 4  # Number of active faces for matrix B
@@ -2228,7 +2445,7 @@ class TEST_FACE_DIMS(RuntimeParameter):
 
 
 @dataclass
-class IN_TILE_DIMS(RuntimeParameter):
+class IN_TILE_DIMS(TemplateParameter, RuntimeParameter):
     in0_r_dim: int = 32
     in0_c_dim: int = 32
     in1_r_dim: int = 32
@@ -2272,12 +2489,30 @@ class RELU_TYPE(TemplateParameter):
 
     ``RELU_CONFIG`` packs the mode together with a threshold, so this states the mode on its own.
     It is a template, not a runtime parameter, because every runtime field is serialised to L1.
+    It stays out of the variant id, so ids that differ only in it share one ELF where it is swept
+    as a ``runtime()`` axis (``test_pack_quasar``).
     """
+
+    in_variant_hash = False
 
     relu_type: PackerReluType = PackerReluType.NoRelu
 
     def convert_to_cpp(self) -> str:
         return ""
+
+
+@dataclass
+class PACK_RECONFIG(TemplateParameter):
+    """Packer reconfiguration done before every block (the C++ ``PackReconfig`` mirrors the Python enum)."""
+
+    pack_reconfig: PackReconfig = PackReconfig.No
+
+    def convert_to_cpp(self) -> str:
+        members = ", ".join(member.name for member in PackReconfig)
+        return (
+            f"enum class PackReconfig {{ {members} }};\n"
+            f"constexpr PackReconfig PACK_RECONFIG = PackReconfig::{self.pack_reconfig.name};"
+        )
 
 
 @dataclass
@@ -2599,13 +2834,13 @@ class MUL_REDUCE_SCALAR_CHUNK_SIZE(RuntimeParameter):
 class ZERO_PAD_ROWS(TemplateParameter):
     """SFPU row bounds for _zero_pad_tile_."""
 
-    valid_rows: int = 0
-    total_rows: int = 32
+    zero_pad_valid_rows: int = 0
+    zero_pad_total_rows: int = 32
 
     def convert_to_cpp(self) -> str:
         return (
-            f"constexpr int ZERO_PAD_VALID_ROWS = {self.valid_rows};\n"
-            f"constexpr int ZERO_PAD_TOTAL_ROWS = {self.total_rows};"
+            f"constexpr int ZERO_PAD_VALID_ROWS = {self.zero_pad_valid_rows};\n"
+            f"constexpr int ZERO_PAD_TOTAL_ROWS = {self.zero_pad_total_rows};"
         )
 
 
@@ -2632,14 +2867,14 @@ class SPARSE_K_CONFIG(TemplateParameter):
 @dataclass
 class CLAMPED_SILU_PARAMS(TemplateParameter):
     clamped_silu_op: str = "GATE"
-    scalar0: float = 1.0
-    scalar1: float = 1.0
+    clamped_silu_scalar0: float = 1.0
+    clamped_silu_scalar1: float = 1.0
 
     def convert_to_cpp(self) -> str:
         return (
             f"#define CLAMPED_SILU_OP_{self.clamped_silu_op}\n"
-            f"constexpr std::uint32_t CLAMPED_SILU_SCALAR0 = {fp32_bits(self.scalar0)}u;\n"
-            f"constexpr std::uint32_t CLAMPED_SILU_SCALAR1 = {fp32_bits(self.scalar1)}u;"
+            f"constexpr std::uint32_t CLAMPED_SILU_SCALAR0 = {fp32_bits(self.clamped_silu_scalar0)}u;\n"
+            f"constexpr std::uint32_t CLAMPED_SILU_SCALAR1 = {fp32_bits(self.clamped_silu_scalar1)}u;"
         )
 
 

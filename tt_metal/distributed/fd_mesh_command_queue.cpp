@@ -8,10 +8,10 @@
 
 #include <tracy/Tracy.hpp>
 
-#include <mesh_device.hpp>
-#include <mesh_event.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/execution/mesh_event.hpp>
 #include "mesh_event_impl.hpp"
-#include <tt-metalium/allocator.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include <algorithm>
 #include <array>
 #include <functional>
@@ -21,8 +21,8 @@
 #include <utility>
 
 #include <tt_stl/assert.hpp>
-#include "buffer.hpp"
-#include "device.hpp"
+#include "tt-metalium/memory/buffer/buffer.hpp"
+#include "tt-metalium/mesh/legacy/device.hpp"
 #include "impl/device/device_impl.hpp"
 #include "llrt.hpp"
 #include "impl/context/metal_context.hpp"
@@ -31,16 +31,18 @@
 #include "dispatch/device_command.hpp"
 #include "dispatch/device_command_calculator.hpp"
 #include "event/dispatch.hpp"
-#include "hal_types.hpp"
-#include "mesh_config.hpp"
-#include "mesh_coord.hpp"
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#include "tt-metalium/mesh/mesh_config.hpp"
+#include "tt-metalium/vocabulary/mesh_coord.hpp"
 #include "mesh_coord_utils.hpp"
-#include "mesh_workload.hpp"
+#include "tt-metalium/workload/mesh_workload.hpp"
 #include "mesh_workload_impl.hpp"
 #include "sub_device/sub_device_manager_tracker.hpp"
-#include "tt-metalium/program.hpp"
-#include "dispatch/system_memory_manager.hpp"
+#include "tt-metalium/workload/program.hpp"
+#include <tt_stl/strong_type.hpp>
+#include "dispatch/host_cq.hpp"
 #include "trace/trace_buffer.hpp"
+#include "trace/trace_capture_buffer.hpp"
 #include "tt_metal/impl/threading/thread_pool.hpp"
 #include "tt_metal/common/multi_producer_single_consumer_queue.hpp"
 #include "tt_metal/distributed/mesh_workload_utils.hpp"
@@ -49,10 +51,11 @@
 #include "tt_metal/impl/trace/dispatch.hpp"
 #include "tt_metal/impl/program/program_command_sequence.hpp"
 #include "tt_metal/impl/allocator/allocator.hpp"
+#include "impl/profiler/host_capture.hpp"
 #include "tt_metal/tools/profiler/tt_metal_tracy.hpp"
 #include "tt_metal/impl/device/dispatch.hpp"
 #include "llrt/tt_cluster.hpp"
-#include <tt-metalium/graph_tracking.hpp>
+#include <tt-metalium/observability/capture_hooks.hpp>
 #include <internal/mesh_device.hpp>
 #include <impl/dispatch/dispatch_mem_map.hpp>
 #include <distributed/mesh_device_impl.hpp>
@@ -228,13 +231,17 @@ FDMeshCommandQueue::FDMeshCommandQueue(
 }
 
 FDMeshCommandQueue::~FDMeshCommandQueue() {
+    if (trace_id_.has_value()) {
+        // Destroyed mid-capture: the trace is dropped, so this CQ no longer blocks the others.
+        cq_shared_state_->num_cqs_capturing_trace.fetch_sub(1, std::memory_order_relaxed);
+    }
     // Mock/emulated devices don't have actual completion queues, skip validation
     auto target_type = this->get_target_device_type();
     bool is_mock = target_type == tt::TargetDevice::Mock || target_type == tt::TargetDevice::Emule;
 
-    // After an L1 ECC halt the dispatcher waits forever on the halted worker, so this would never complete.
+    // After a device error the dispatcher waits forever on the failed worker, so this would never complete.
     if (in_use_ && !thread_exception_state_.load(std::memory_order_acquire) &&
-        !mesh_device_->impl().metal_context().l1_ecc_halt_detected()) {
+        !mesh_device_->impl().metal_context().device_error_detected()) {
         // If the FDMeshCommandQueue is being used, have it clear worker state
         // before going out of scope. This is a blocking operation - it waits
         // for all queued up work to complete.
@@ -291,7 +298,7 @@ FDMeshCommandQueue::~FDMeshCommandQueue() {
 void FDMeshCommandQueue::populate_read_descriptor_queue() {
     for (auto device_id : mesh_device_->get_device_ids()) {
         read_descriptors_.emplace(
-            device_id, std::make_unique<MultiProducerSingleConsumerQueue<CompletionReaderVariant>>());
+            device_id, std::make_unique<MultiProducerSingleConsumerQueue<ReadBufferDescriptor>>());
     }
 }
 
@@ -368,8 +375,7 @@ void FDMeshCommandQueue::clear_expected_num_workers_completed() {
     }
 
     auto sub_device_ids = buffer_dispatch::select_sub_device_ids(mesh_device_, {});
-    auto& sysmem_manager = this->reference_sysmem_manager();
-    auto event = MeshEvent(sysmem_manager.get_next_event(id_), *this, MeshCoordinateRange(mesh_device_->shape()));
+    auto event = MeshEvent(++last_event_id_, *this, MeshCoordinateRange(mesh_device_->shape()));
 
     // Issue commands to clear expected_num_workers_completed counter(s) on the dispatcher
     for (auto* device : mesh_device_->impl().get_devices()) {
@@ -377,9 +383,8 @@ void FDMeshCommandQueue::clear_expected_num_workers_completed() {
             mesh_device_,
             device->id(),
             event.impl().id(),
-            id_,
+            host_cq(*device, id_),
             mesh_device_->num_hw_cqs(),
-            device->sysmem_manager(),
             sub_device_ids,
             expected_num_workers_completed_,
             true, /* notify_host */
@@ -403,6 +408,7 @@ void FDMeshCommandQueue::clear_expected_num_workers_completed() {
 
 void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool blocking) {
     ZoneScopedN("EnqueueProgram");
+    host_capture::note_fast_dispatch(mesh_device_->impl().metal_env().get_rtoptions());
     auto lock = lock_api_function_();
     in_use_ = true;
     // The active sub-device manager id doubles as the key for per-program cached command sequences.
@@ -412,8 +418,7 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
     SubDeviceId sub_device_id = *(sub_device_ids.begin());
     auto mesh_device_id = mesh_device_->id();
     const ProgramBinaryStatus program_binary_status = mesh_workload.impl().get_program_binary_status(mesh_device_id);
-    auto& sysmem_manager = this->reference_sysmem_manager();
-    if (!sysmem_manager.get_bypass_mode()) {
+    if (!trace_id_.has_value()) {
         auto& sub_device_cq_owner = cq_shared_state_->sub_device_cq_owner;
         auto& sub_device = sub_device_cq_owner[*sub_device_id];
         sub_device.take_ownership(sub_device_id, this->id_);
@@ -433,7 +438,7 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
 
     TracyTTMetalEnqueueMeshWorkloadTrace(mesh_device_, mesh_workload, this->trace_id());
 
-    if (sysmem_manager.get_bypass_mode()) {
+    if (trace_id_.has_value()) {
         TT_FATAL(!blocking, "Blocking is not supported when recording a trace.");
         // Validate per-device runtime args before recording anything (a failure must not leave a partial node).
         if (mesh_workload.impl().has_per_device_runtime_args()) {
@@ -485,7 +490,7 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
 
     program_dispatch::ProgramDispatchMetadata dispatch_metadata;
     // Expected number of workers from the previous run
-    uint32_t expected_num_workers_completed = sysmem_manager.get_bypass_mode()
+    uint32_t expected_num_workers_completed = trace_id_.has_value()
                                                   ? trace_ctx_->descriptors[sub_device_id].num_completion_worker_cores
                                                   : expected_num_workers_completed_[*sub_device_id];
     const auto updated_worker_counts =
@@ -560,7 +565,9 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
         cq_shared_state_->worker_launch_message_buffer_state[*sub_device_id].get_mcast_wptr();
     const SubDeviceRecorder sub_device_recorder(mesh_device_, sub_device_id);
 #if defined(TRACY_ENABLE)
-    const bool tag_tracy_zones = !tt::tt_metal::getDeviceProfilerState(mesh_device_->impl().metal_env());
+    // Device zones reach Tracy only while a profiler is connected.
+    const bool tag_tracy_zones =
+        !tt::tt_metal::getDeviceProfilerState(mesh_device_->impl().metal_env()) && TracyIsConnected;
 #endif
 
     // Iterate over all programs. Update dispatch commands per program to reflect
@@ -853,7 +860,7 @@ void FDMeshCommandQueue::finish_nolock(ttsl::Span<const SubDeviceId> sub_device_
         for (const auto& sub_device_id : buffer_dispatch::select_sub_device_ids(mesh_device_, sub_device_ids)) {
             const uint32_t wait_count = expected_num_workers_completed_[*sub_device_id];
             for (auto* device : mesh_device_->impl().get_devices()) {
-                write_rt_profiler_flush(id_, sub_device_id, device->sysmem_manager(), wait_count);
+                write_rt_profiler_flush(host_cq(*device, id_), sub_device_id, wait_count);
             }
         }
     }
@@ -905,7 +912,8 @@ bool FDMeshCommandQueue::write_shard_to_device(
     const std::optional<BufferRegion>& region,
     ttsl::Span<const SubDeviceId> sub_device_ids,
     std::shared_ptr<experimental::PinnedMemory> pinned_memory,
-    const tt::tt_metal::CoreRangeSet* logical_core_filter) {
+    const tt::tt_metal::CoreRangeSet* logical_core_filter,
+    uint64_t host_page_stride) {
     if (this->get_target_device_type() == tt::TargetDevice::Mock ||
         this->get_target_device_type() == tt::TargetDevice::Emule) {
         return false;
@@ -933,7 +941,8 @@ bool FDMeshCommandQueue::write_shard_to_device(
         .cq_idle = !in_use_.load(std::memory_order_acquire),
         .rtoptions = &mesh_device_->impl().metal_env().get_rtoptions(),
     };
-    if (tt_sim::try_direct_write(tt_sim_direct_write_guard, *shard_view, src, region_value, logical_core_filter)) {
+    if (host_page_stride == 0 &&
+        tt_sim::try_direct_write(tt_sim_direct_write_guard, *shard_view, src, region_value, logical_core_filter)) {
         return false;
     }
 #endif
@@ -948,7 +957,8 @@ bool FDMeshCommandQueue::write_shard_to_device(
         this->dispatch_core_type(),
         sub_device_ids,
         pinned_memory,
-        logical_core_filter);
+        logical_core_filter,
+        host_page_stride);
 }
 
 void FDMeshCommandQueue::read_shard_from_device(
@@ -977,13 +987,14 @@ void FDMeshCommandQueue::read_shard_from_device(
 
     auto* device = shard_view->device();
     sub_device_ids = buffer_dispatch::select_sub_device_ids(mesh_device_, sub_device_ids);
-    // Reading from device would clobber prefetcher cache, so reset it now
-    this->reset_prefetcher_cache_manager();
 
     if (is_sharded(shard_view->buffer_layout())) {
         auto dispatch_params = buffer_dispatch::initialize_sharded_buf_read_dispatch_params(
             *shard_view, id_, expected_num_workers_completed_);
         const auto& cores = dispatch_params.buffer_page_mapping->all_cores;
+        auto& read_descriptor_queue = this->get_read_descriptor_queue(device);
+        // Pushed one behind, so that the last descriptor of the read can own the mapping.
+        std::optional<ReadBufferDescriptor> pending;
         for (uint32_t core_id = 0; core_id < shard_view->num_cores(); ++core_id) {
             for (const auto& core_page_mapping : dispatch_params.buffer_page_mapping->core_page_mappings[core_id]) {
                 buffer_dispatch::copy_sharded_buffer_from_core_to_completion_queue(
@@ -996,11 +1007,17 @@ void FDMeshCommandQueue::read_shard_from_device(
                     this->dispatch_core_type());
                 if (dispatch_params.pages_per_txn > 0) {
                     num_txns_per_device[device]++;
-                    auto& read_descriptor_queue = this->get_read_descriptor_queue(device);
-                    read_descriptor_queue.push(
-                        buffer_dispatch::generate_sharded_buffer_read_descriptor(dst, dispatch_params, *shard_view));
+                    if (pending) {
+                        read_descriptor_queue.push(std::move(*pending));
+                    }
+                    pending =
+                        buffer_dispatch::generate_sharded_buffer_read_descriptor(dst, dispatch_params, *shard_view);
                 }
             }
+        }
+        if (pending) {
+            pending->buffer_page_mapping = dispatch_params.buffer_page_mapping;
+            read_descriptor_queue.push(std::move(*pending));
         }
     } else {
         buffer_dispatch::BufferReadDispatchParams dispatch_params =
@@ -1070,9 +1087,7 @@ MeshEvent FDMeshCommandQueue::enqueue_record_event_helper(
     in_use_ = true;
     TT_FATAL(!trace_id_.has_value(), "Event Synchronization is not supported during trace capture.");
 
-    auto& sysmem_manager = this->reference_sysmem_manager();
-    auto event = MeshEvent(
-        sysmem_manager.get_next_event(id_), *this, device_range.value_or(MeshCoordinateRange(mesh_device_->shape())));
+    auto event = MeshEvent(++last_event_id_, *this, device_range.value_or(MeshCoordinateRange(mesh_device_->shape())));
 
     sub_device_ids = buffer_dispatch::select_sub_device_ids(mesh_device_, sub_device_ids);
     auto dispatch_lambda = [this, &event, &sub_device_ids, notify_host](const MeshCoordinate& coord) {
@@ -1080,9 +1095,8 @@ MeshEvent FDMeshCommandQueue::enqueue_record_event_helper(
             mesh_device_,
             mesh_device_->impl().get_device(coord)->id(),
             event.impl().id(),
-            id_,
+            host_cq(*mesh_device_->impl().get_device(coord), id_),
             mesh_device_->num_hw_cqs(),
-            mesh_device_->impl().get_device(coord)->sysmem_manager(),
             sub_device_ids,
             expected_num_workers_completed_,
             notify_host);
@@ -1149,9 +1163,8 @@ void FDMeshCommandQueue::enqueue_wait_for_event(const MeshEvent& sync_event) {
     TT_FATAL(!trace_id_.has_value(), "Event Synchronization is not supported during trace capture.");
     for_each_local(mesh_device_, sync_event.impl().device_range(), [&](const auto& coord) {
         event_dispatch::issue_wait_for_event_commands(
-            id_,
+            host_cq(*mesh_device_->impl().get_device(coord), id_),
             sync_event.impl().mesh_cq_id(),
-            mesh_device_->impl().get_device(coord)->sysmem_manager(),
             sync_event.impl().id());
     });
     auto& sub_device_cq_owner = cq_shared_state_->sub_device_cq_owner;
@@ -1226,28 +1239,16 @@ void FDMeshCommandQueue::read_completion_queue() {
     }
 }
 
-MultiProducerSingleConsumerQueue<CompletionReaderVariant>& FDMeshCommandQueue::get_read_descriptor_queue(
-    IDevice* device) {
+MultiProducerSingleConsumerQueue<ReadBufferDescriptor>& FDMeshCommandQueue::get_read_descriptor_queue(IDevice* device) {
     return *(read_descriptors_[device->id()]);
 }
 
 void FDMeshCommandQueue::copy_buffer_data_to_user_space(MeshBufferReadDescriptor& read_buffer_descriptor) {
     auto reader_lambda = [this](IDevice* device, uint32_t num_reads) {
         auto& read_descriptor_queue = this->get_read_descriptor_queue(device);
-        const auto cid = this->mesh_device_->impl().get_context_id();
-        ChipId mmio_device_id =
-            tt::tt_metal::MetalContext::instance(cid).get_cluster().get_associated_mmio_device(device->id());
-        uint16_t channel =
-            tt::tt_metal::MetalContext::instance(cid).get_cluster().get_assigned_channel_for_device(device->id());
-
         for (int i = 0; i < num_reads; i++) {
             buffer_dispatch::copy_completion_queue_data_into_user_space(
-                std::get<ReadBufferDescriptor>(*(read_descriptor_queue.pop())),
-                mmio_device_id,
-                channel,
-                id_,
-                device->sysmem_manager(),
-                exit_condition_);
+                read_descriptor_queue.pop(), host_cq(*device, id_), exit_condition_);
         }
     };
 
@@ -1275,22 +1276,13 @@ void FDMeshCommandQueue::copy_buffer_data_to_user_space(MeshBufferReadDescriptor
 void FDMeshCommandQueue::read_completion_queue_event(MeshReadEventDescriptor& read_event_descriptor) {
     auto& device_range = read_event_descriptor.device_range;
     for_each_local(mesh_device_, device_range, [&](const auto& coord) {
-        auto device = mesh_device_->impl().get_device(coord);
-        auto& cluster = mesh_device_->impl().metal_env().get_cluster();
-        ChipId mmio_device_id = cluster.get_associated_mmio_device(device->id());
-        uint16_t channel = cluster.get_assigned_channel_for_device(device->id());
-        device->sysmem_manager().completion_queue_wait_front(id_, exit_condition_);
+        HostCq& cq = host_cq(*mesh_device_->impl().get_device(coord), id_);
+        cq.completion_queue_wait_front(exit_condition_);
 
         if (exit_condition_.load()) {
             return;
         }
-        event_dispatch::read_events_from_completion_queue(
-            read_event_descriptor.single_device_descriptor,
-            mmio_device_id,
-            device->id(),
-            channel,
-            id_,
-            device->sysmem_manager());
+        event_dispatch::read_events_from_completion_queue(read_event_descriptor.single_device_descriptor, cq);
     });
 }
 
@@ -1299,18 +1291,8 @@ void FDMeshCommandQueue::read_l1_data_from_completion_queue(MeshCoreDataReadDesc
         return;
     }
     Device* device = mesh_device_->impl().get_device(read_l1_data_descriptor.device_coord);
-    const auto cid = mesh_device_->impl().get_context_id();
-    const ChipId mmio_device_id =
-        tt::tt_metal::MetalContext::instance(cid).get_cluster().get_associated_mmio_device(device->id());
-    const uint16_t channel =
-        tt::tt_metal::MetalContext::instance(cid).get_cluster().get_assigned_channel_for_device(device->id());
     device_dispatch::read_core_data_from_completion_queue(
-        read_l1_data_descriptor.single_core_descriptor,
-        mmio_device_id,
-        channel,
-        id_,
-        device->sysmem_manager(),
-        exit_condition_);
+        read_l1_data_descriptor.single_core_descriptor, host_cq(*device, id_), exit_condition_);
 }
 
 void FDMeshCommandQueue::reset_worker_state(
@@ -1318,9 +1300,7 @@ void FDMeshCommandQueue::reset_worker_state(
     uint32_t num_sub_devices,
     const std::vector<std::pair<CoreRangeSet, uint32_t>>& core_go_message_mapping,
     ttsl::Span<const uint32_t> workers_per_sub_device) {
-    for (auto* device : mesh_device_->impl().get_devices()) {
-        TT_FATAL(!device->sysmem_manager().get_bypass_mode(), "Cannot reset worker state during trace capture");
-    }
+    TT_FATAL(!any_cq_capturing_trace(), "Cannot reset worker state during trace capture");
     // The launch message ring buffer and the worker GO mailboxes are shared across hardware CQs, and only the
     // CQ that is passed reset_launch_msg_state resets them. Nothing orders that reset against worker programs
     // still outstanding on the other CQs, so drain this CQ before the resetting CQ remaps the mailboxes. The
@@ -1371,8 +1351,7 @@ void FDMeshCommandQueue::reset_worker_state(
         // and retains all barriers; batching changes only host submission granularity.
         program_dispatch::reset_worker_dispatch_state_on_device(
             mesh_device_,
-            devices[i]->sysmem_manager(),
-            id_,
+            host_cq(*devices[i], id_),
             expected_num_workers_completed_,
             cq_shared_state_->worker_launch_message_buffer_state,
             reset_launch_msg_state,
@@ -1413,19 +1392,17 @@ void FDMeshCommandQueue::write_program_commands_to_devices(
             program_dispatch::pack_program_command_sequence(
                 program_cmd_seq, stall_first, stall_before_program, true, packed);
             for (auto* device : devices) {
-                auto& manager = device->sysmem_manager();
-                manager.issue_queue_reserve(size, id_);
-                manager.cq_write(packed.data(), size, manager.get_issue_queue_write_ptr(id_));
-                manager.issue_queue_push_back(size, id_);
-                manager.fetch_queue_reserve_back(id_);
-                manager.fetch_queue_write(size, id_);
+                HostCq& cq = host_cq(*device, id_);
+                cq.issue_queue_reserve(size);
+                cq.cq_write(packed.data(), size, cq.issue_queue_write_ptr());
+                cq.publish(size);
             }
             return;
         }
     }
     for (auto* device : devices) {
         program_dispatch::write_program_command_sequence(
-            program_cmd_seq, device->sysmem_manager(), id_, stall_first, stall_before_program);
+            program_cmd_seq, host_cq(*device, id_), stall_first, stall_before_program);
     }
 }
 
@@ -1486,6 +1463,7 @@ const PerDeviceRuntimeArgs::DeviceImages& update_device_images(
     }
 
     // rebuild
+    images.rebuilds++;
     static thread_local std::vector<uint32_t> offsets;  // word offset of each resolved field in `packed`
     offsets.resize(resolved.size());
     uint32_t begin = size_words;
@@ -1597,29 +1575,27 @@ void FDMeshCommandQueue::write_program_commands_to_devices(
         const uint32_t region_bytes = images.words * sizeof(uint32_t);
         const uint32_t suffix_bytes = size - prefix_bytes - region_bytes;
         for (size_t d = 0; d < local_devices.size(); ++d) {
-            auto& manager = local_devices[d].second->sysmem_manager();
-            manager.issue_queue_reserve(size, id_);
-            const uint32_t write_ptr = manager.get_issue_queue_write_ptr(id_);
+            HostCq& cq = host_cq(*local_devices[d].second, id_);
+            cq.issue_queue_reserve(size);
+            const uint32_t write_ptr = cq.issue_queue_write_ptr();
             if (prefix_bytes) {
-                manager.cq_write(packed.data(), prefix_bytes, write_ptr);
+                cq.cq_write(packed.data(), prefix_bytes, write_ptr);
             }
             if (region_bytes) {
-                manager.cq_write(images.images.data() + d * images.words, region_bytes, write_ptr + prefix_bytes);
+                cq.cq_write(images.images.data() + d * images.words, region_bytes, write_ptr + prefix_bytes);
             }
             if (suffix_bytes) {
-                manager.cq_write(
+                cq.cq_write(
                     packed.data() + images.begin + images.words, suffix_bytes, write_ptr + prefix_bytes + region_bytes);
             }
-            manager.issue_queue_push_back(size, id_);
-            manager.fetch_queue_reserve_back(id_);
-            manager.fetch_queue_write(size, id_);
+            cq.publish(size);
         }
         return;
     }
     for (const auto& [coord_index, device] : local_devices) {
         per_device_runtime_args_patches(resolved, coord_index, patches);
         program_dispatch::write_program_command_sequence(
-            program_cmd_seq, device->sysmem_manager(), id_, stall_first, stall_before_program, true, patches, nullptr);
+            program_cmd_seq, host_cq(*device, id_), stall_first, stall_before_program, true, patches, nullptr);
     }
 }
 
@@ -1640,10 +1616,9 @@ void FDMeshCommandQueue::write_go_signal_sequences_to_unused_sub_grids(
     for (auto& device : mesh_device_->impl().get_devices()) {
         if (!chip_ids_in_workload.contains(device->id())) {
             write_go_signal_sequence(
-                id_,
+                host_cq(*device, id_),
                 mesh_device_,
                 sub_device_id,
-                device->sysmem_manager(),
                 expected_num_workers_completed,
                 mcast_go_signals,
                 go_ring_slot,
@@ -1655,6 +1630,7 @@ void FDMeshCommandQueue::write_go_signal_sequences_to_unused_sub_grids(
 
 void FDMeshCommandQueue::enqueue_trace(const MeshTraceId& trace_id, bool blocking) {
     auto lock = lock_api_function_();
+    TT_FATAL(!trace_id_.has_value(), "Trace replay is not supported during trace capture.");
     in_use_ = true;
     auto trace_inst = mesh_device_->get_mesh_trace(trace_id);
     submit_replay_buffer(trace_inst->desc->descriptors, trace_inst->desc->sub_device_ids, *trace_inst->mesh_buffer);
@@ -1743,7 +1719,7 @@ void FDMeshCommandQueue::enqueue_command_list_patch(
         IDevice& device = *mesh_device_->impl().get_device(coord);
         const Buffer& device_buffer = *buffer.get_device_buffer(coord);
         const DeviceAddr aligned_page_size = device_buffer.aligned_page_size();
-        auto& sysmem_manager = device.sysmem_manager();
+        HostCq& cq = host_cq(device, id_);
         bank_destinations.assign(num_banks, std::nullopt);
 
         // Returns the NOC endpoint and address of a byte offset in the buffer, resolving each bank once per device.
@@ -1768,7 +1744,7 @@ void FDMeshCommandQueue::enqueue_command_list_patch(
         // Writes device_patches[begin, end) as one fetch-queue entry.
         auto enqueue_patch_batch = [&](size_t begin, size_t end, uint32_t write_bytes, bool append_stall) {
             const uint32_t cmd_sequence_sizeB = write_bytes + (append_stall ? stall_size : 0);
-            void* cmd_region = sysmem_manager.issue_queue_reserve(cmd_sequence_sizeB, id_);
+            void* cmd_region = cq.issue_queue_reserve(cmd_sequence_sizeB);
             HugepageDeviceCommand command_sequence(metal_ctx, cmd_region, cmd_sequence_sizeB);
             for (size_t i = begin; i < end; ++i) {
                 const MeshBufferPatch& patch = device_patches[i].get();
@@ -1781,9 +1757,7 @@ void FDMeshCommandQueue::enqueue_command_list_patch(
                 // command list before these writes land.
                 command_sequence.add_dispatch_wait_with_prefetch_stall(CQ_DISPATCH_CMD_WAIT_FLAG_BARRIER, 0, 0, 0);
             }
-            sysmem_manager.issue_queue_push_back(cmd_sequence_sizeB, id_);
-            sysmem_manager.fetch_queue_reserve_back(id_);
-            sysmem_manager.fetch_queue_write(cmd_sequence_sizeB, id_);
+            cq.publish(cmd_sequence_sizeB);
         };
 
         // Pack writes into batches no larger than max_command_size. The last batch also carries the stall.
@@ -1843,9 +1817,8 @@ void FDMeshCommandQueue::submit_replay_buffer(
     for (auto* device : mesh_device_->impl().get_devices()) {
         trace_dispatch::issue_trace_commands(
             mesh_device_,
-            device->sysmem_manager(),
+            host_cq(*device, id_),
             dispatch_md,
-            id_,
             expected_num_workers_completed_,
             cq_shared_state_->worker_launch_message_buffer_state);
     }
@@ -1863,20 +1836,9 @@ void FDMeshCommandQueue::submit_replay_buffer(
 
 void FDMeshCommandQueue::record_begin(const MeshTraceId& trace_id, const std::shared_ptr<MeshTraceDescriptor>& ctx) {
     auto lock = lock_api_function_();
-    trace_dispatch::reset_host_dispatch_state_for_trace(
-        mesh_device_->num_sub_devices(),
-        cq_shared_state_->worker_launch_message_buffer_state,
-        expected_num_workers_completed_,
-        config_buffer_mgr_,
-        worker_launch_message_buffer_state_reset_,
-        expected_num_workers_completed_reset_,
-        config_buffer_mgr_reset_);
-
     trace_id_ = trace_id;
     trace_ctx_ = ctx;
-    for (auto* device : mesh_device_->impl().get_devices()) {
-        device->sysmem_manager().set_bypass_mode(/*enable*/ true, /*clear*/ true);
-    }
+    cq_shared_state_->num_cqs_capturing_trace.fetch_add(1, std::memory_order_relaxed);
 
     swap(this->dummy_prefetcher_cache_manager_, this->prefetcher_cache_manager_);
 }
@@ -1982,11 +1944,9 @@ void FDMeshCommandQueue::record_end() {
         // cache manager to give each range a clean slate.
         this->reset_prefetcher_cache_manager();
 
-        auto& sysmem_manager_for_trace = internal::get_device(*mesh_device_, range.start_coord())->sysmem_manager();
-        auto& worker_launch_message_buffer_state = cq_shared_state_->worker_launch_message_buffer_state;
-        for (uint32_t sub_device_id = 0; sub_device_id < mesh_device_->num_sub_devices(); sub_device_id++) {
-            worker_launch_message_buffer_state[sub_device_id].reset();
-        }
+        TraceCaptureBuffer trace_buffer;
+        // The trace starts from launch message slot 0. The live state, shared by the mesh's CQs, is left alone.
+        DispatchArray<LaunchMessageRingBufferState> worker_launch_message_buffer_state{};
         std::unordered_map<SubDeviceId, TraceWorkerDescriptor> trace_worker_descriptors;
         // Output a GO signal for each unused mesh node, to ensure that the launch message buffer write pointer and
         // number of expected workers matches across all devices. We do this at the beginning of the trace, becaue the
@@ -2000,10 +1960,9 @@ void FDMeshCommandQueue::record_end() {
                 program_dispatch::ProgramDispatchMetadata go_signal_md;
                 go_signal_md.prefetcher_cache_info.is_cached = true;
                 write_go_signal_sequence(
-                    this->id_,
+                    trace_buffer,
                     this->mesh_device_,
                     sub_device,
-                    sysmem_manager_for_trace,
                     trace_worker_descriptor.num_completion_worker_cores,
                     /*send_mcast=*/true,
                     worker_launch_msg_state.get_mcast_wptr(),
@@ -2093,8 +2052,7 @@ void FDMeshCommandQueue::record_end() {
             if (per_device_runtime_args == nullptr) {
                 program_dispatch::write_program_command_sequence(
                     cached_program_command_sequence,
-                    sysmem_manager_for_trace,
-                    this->id_,
+                    trace_buffer,
                     node.dispatch_metadata.stall_first,
                     node.dispatch_metadata.stall_before_program,
                     node.dispatch_metadata.send_binary);
@@ -2112,8 +2070,7 @@ void FDMeshCommandQueue::record_end() {
                 std::vector<uint32_t> stream_offsets;
                 program_dispatch::write_program_command_sequence(
                     cached_program_command_sequence,
-                    sysmem_manager_for_trace,
-                    this->id_,
+                    trace_buffer,
                     node.dispatch_metadata.stall_first,
                     node.dispatch_metadata.stall_before_program,
                     node.dispatch_metadata.send_binary,
@@ -2141,13 +2098,13 @@ void FDMeshCommandQueue::record_end() {
             trace_worker_descriptors[sub_device_id].num_completion_worker_cores += num_workers;
         }
 
-        auto& bypass_data = sysmem_manager_for_trace.get_bypass_data();
-        bypass_data.insert(bypass_data.end(), exec_buf_end.begin(), exec_buf_end.end());
+        std::vector<uint32_t> trace_data = std::move(trace_buffer).take();
+        trace_data.insert(trace_data.end(), exec_buf_end.begin(), exec_buf_end.end());
 
-        max_trace_size = std::max(max_trace_size, bypass_data.size());
+        max_trace_size = std::max(max_trace_size, trace_data.size());
 
         trace_ctx_->ordered_trace_data.push_back(
-            MeshTraceData{range, std::move(bypass_data), std::move(device_patches)});
+            MeshTraceData{range, std::move(trace_data), std::move(device_patches)});
 
         if (!overall_trace_worker_descriptors) {
             overall_trace_worker_descriptors = trace_worker_descriptors;
@@ -2172,19 +2129,7 @@ void FDMeshCommandQueue::record_end() {
 
     trace_id_ = std::nullopt;
     trace_ctx_ = nullptr;
-
-    trace_dispatch::load_host_dispatch_state(
-        mesh_device_->num_sub_devices(),
-        cq_shared_state_->worker_launch_message_buffer_state,
-        expected_num_workers_completed_,
-        config_buffer_mgr_,
-        worker_launch_message_buffer_state_reset_,
-        expected_num_workers_completed_reset_,
-        config_buffer_mgr_reset_);
-
-    for (auto* device : mesh_device_->impl().get_devices()) {
-        device->sysmem_manager().set_bypass_mode(/*enable*/ false, /*clear*/ true);
-    }
+    cq_shared_state_->num_cqs_capturing_trace.fetch_sub(1, std::memory_order_relaxed);
 
     // Trace has modified the prefetcher cache manager so reset it first and then swap to restore the state as before
     // the recording
@@ -2192,9 +2137,8 @@ void FDMeshCommandQueue::record_end() {
     swap(this->dummy_prefetcher_cache_manager_, this->prefetcher_cache_manager_);
 }
 
-SystemMemoryManager& FDMeshCommandQueue::reference_sysmem_manager() {
-    auto local_devices = mesh_device_->impl().get_devices();
-    return local_devices.at(0)->sysmem_manager();
+bool FDMeshCommandQueue::any_cq_capturing_trace() const {
+    return cq_shared_state_->num_cqs_capturing_trace.load(std::memory_order_relaxed) != 0;
 }
 
 std::pair<bool, size_t> FDMeshCommandQueue::query_prefetcher_cache(uint64_t workload_id, uint32_t lengthB) {
@@ -2211,6 +2155,9 @@ void FDMeshCommandQueue::reset_prefetcher_cache_manager() { prefetcher_cache_man
 
 void FDMeshCommandQueue::invalidate_prefetcher_cache_after_pinned_write() { this->reset_prefetcher_cache_manager(); }
 
+// Reading from device would clobber prefetcher cache
+void FDMeshCommandQueue::prepare_shard_reads() { this->reset_prefetcher_cache_manager(); }
+
 int FDMeshCommandQueue::get_prefetcher_cache_sizeB() const {
     return this->prefetcher_cache_manager_->get_cache_sizeB();
 }
@@ -2218,16 +2165,13 @@ int FDMeshCommandQueue::get_prefetcher_cache_sizeB() const {
 void FDMeshCommandQueue::wait_for_completion(bool reset_launch_msg_state) {
     if (in_use_) {
         size_t num_sub_devices = mesh_device_->num_sub_devices();
-        for (auto* device : mesh_device_->impl().get_devices()) {
-            TT_FATAL(!device->sysmem_manager().get_bypass_mode(), "Cannot reset worker state during trace capture");
-        }
+        TT_FATAL(!any_cq_capturing_trace(), "Cannot reset worker state during trace capture");
         cq_shared_state_->sub_device_cq_owner.clear();
         cq_shared_state_->sub_device_cq_owner.resize(num_sub_devices);
         for (auto* device : mesh_device_->impl().get_devices()) {
             program_dispatch::reset_worker_dispatch_state_on_device(
                 mesh_device_,
-                device->sysmem_manager(),
-                id_,
+                host_cq(*device, id_),
                 expected_num_workers_completed_,
                 cq_shared_state_->worker_launch_message_buffer_state,
                 reset_launch_msg_state,
@@ -2252,16 +2196,15 @@ void FDMeshCommandQueue::wait_for_completion(bool reset_launch_msg_state) {
 void FDMeshCommandQueue::finish_and_reset_in_use() {
     if (in_use_) {
         auto lock = lock_api_function_();
-        uint32_t current_event = reference_sysmem_manager().get_current_event(id_);
+        const uint32_t current_event = last_event_id_;
         for (auto* device : mesh_device_->impl().get_devices()) {
             TT_ASSERT(
-                device->sysmem_manager().get_last_completed_event(id_) == current_event,
+                host_cq(*device, id_).last_completed_event() == current_event,
                 "Current event must be equal to last completed event");
-            bool is_reference_cq = &device->sysmem_manager() == &reference_sysmem_manager();
-            // Ensure the next command will be recorded as event 0
-            device->sysmem_manager().set_current_and_last_completed_event(
-                id_, is_reference_cq ? UINT32_MAX : 0, UINT32_MAX);
+            host_cq(*device, id_).reset_events(UINT32_MAX);
         }
+        // The next event ID is 0.
+        last_event_id_ = UINT32_MAX;
         finish_nolock({});
 
         in_use_ = false;

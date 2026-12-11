@@ -14,7 +14,7 @@ import pytest
 import torch
 
 import ttnn
-from models.common.utility_functions import comp_pcc
+from tt_py_test_utils_common.utility_functions import comp_pcc
 
 NUM_CALLS = 3
 NUM_LINKS = 2
@@ -41,14 +41,20 @@ def _run(
     subblock_w,
     rows_per_call=None,
     gelu=False,
+    use_mcast=True,
+    force_transpose=False,
 ):
     """Runs the calls (rows per device of each in rows_per_call) and returns how many programs they added."""
     rows_per_call = rows_per_call or [rows_per_device] * NUM_CALLS
     other_axis = 1 - gather_axis
     ring, others = mesh_device.shape[gather_axis], mesh_device.shape[other_axis]
     full_grid = mesh_device.compute_with_storage_grid_size()
-    grid = ttnn.CoreCoord(full_grid.x - 1, full_grid.y)
-    assert grid.y % NUM_LINKS == 0
+    # The in0 muxes take the column right of the grid, or the row below it when transposed (in0 senders along x).
+    if force_transpose:
+        grid, in0_senders = ttnn.CoreCoord(full_grid.x, full_grid.y - 1), full_grid.x
+    else:
+        grid, in0_senders = ttnn.CoreCoord(full_grid.x - 1, full_grid.y), full_grid.y
+    assert in0_senders % NUM_LINKS == 0
 
     torch.manual_seed(0)
     torch_inputs = [torch.randn(others * rows, K) for rows in rows_per_call]
@@ -118,10 +124,11 @@ def _run(
             topology=topology,
             cluster_axis=gather_axis,
             num_links=NUM_LINKS,
-            num_workers_per_link=grid.y // NUM_LINKS,
+            num_workers_per_link=in0_senders // NUM_LINKS,
             num_buffers_per_channel=24,
-            force_transpose=False,
+            force_transpose=force_transpose,
             fused_activation=(ttnn.UnaryOpType.GELU, False) if gelu else None,
+            use_mcast=use_mcast,
         )[0]
         for tt_input in tt_inputs
     ]
@@ -195,8 +202,9 @@ def _galaxy(fabric_config, id):
     "mesh_device, device_params", [_galaxy(ttnn.FabricConfig.FABRIC_2D_TORUS_XY, "SP8xTP4-torus-xy")], indirect=True
 )
 @pytest.mark.parametrize("case", _CASES)
-def test_all_gather_minimal_matmul_fabric2d(mesh_device, case):
-    _run(mesh_device, **case)
+@pytest.mark.parametrize("use_mcast", [True, False], ids=["mcast", "relay"])
+def test_all_gather_minimal_matmul_fabric2d(mesh_device, case, use_mcast):
+    _run(mesh_device, **case, use_mcast=use_mcast)
 
 
 @pytest.mark.parametrize(
@@ -250,3 +258,162 @@ def test_all_gather_minimal_matmul_fabric2d_linear_tp(mesh_device, case):
 def test_all_gather_minimal_matmul_fabric2d_linear_sp(mesh_device):
     # The SP axis (0) of 8 as a line: Torus X does not wrap it.
     _run(mesh_device, **dict(_LINEAR, gather_axis=0, rows_per_device=320, n_per_device=11 * 20 * 32, N_block=20))
+
+
+# A 1D fabric (hop-count routing), also on the transposed grid.
+_FABRIC_1D_CASES = [
+    pytest.param(_KDA, id="kda_input_projection"),
+    pytest.param(dict(_KDA, force_transpose=True), id="transposed"),
+    pytest.param(dict(_LINEAR, K=1024), id="linear"),
+]
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params", [_galaxy(ttnn.FabricConfig.FABRIC_1D_RING, "SP8xTP4-1d-ring")], indirect=True
+)
+@pytest.mark.parametrize("case", _FABRIC_1D_CASES)
+@pytest.mark.parametrize("use_mcast", [True, False], ids=["mcast", "relay"])
+def test_all_gather_minimal_matmul_fabric1d(mesh_device, case, use_mcast):
+    _run(mesh_device, **case, use_mcast=use_mcast)
+
+
+def _run_gather_in1(
+    mesh_device,
+    *,
+    gather_axis,
+    rows,
+    K,
+    n,
+    M_block,
+    K_block,
+    N_block,
+    subblock_h,
+    subblock_w,
+    transpose_b,
+    **op_arguments,
+):
+    """in0 [rows, K], whole on every device, times in1 [K, n] gathered along K (gather_in1). in1 is held as it is,
+    [K / ring, n], or with transpose_b as its transpose, [n, K / ring]. Returns how many programs the calls added."""
+    full_grid = mesh_device.compute_with_storage_grid_size()
+    grid = ttnn.CoreCoord(full_grid.x - 1, full_grid.y)
+    matmul_cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
+    dims = [None, None]
+    dims[gather_axis] = 1 if transpose_b else 0
+
+    def to_device(tensor, mapper):
+        return ttnn.from_torch(
+            tensor, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device, mesh_mapper=mapper
+        )
+
+    torch.manual_seed(0)
+    torch_inputs = [torch.randn(rows, K) for _ in range(NUM_CALLS)]
+    torch_in1 = torch.randn(K, n)
+    tt_inputs = [to_device(x, ttnn.ReplicateTensorToMesh(mesh_device)) for x in torch_inputs]
+    arguments = dict(
+        weight_tensor=to_device(
+            torch_in1.T.contiguous() if transpose_b else torch_in1,
+            ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=tuple(dims)),
+        ),
+        config=ttnn.MinimalMatmulConfig(
+            M_block_size=M_block,
+            K_block_size=K_block,
+            N_block_size=N_block,
+            subblock_h=subblock_h,
+            subblock_w=subblock_w,
+            compute_with_storage_grid_size=grid,
+        ),
+        compute_kernel_config=ttnn.init_device_compute_kernel_config(
+            mesh_device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi2,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=True,
+        ),
+        multi_device_global_semaphore=[ttnn.create_global_semaphore(mesh_device, matmul_cores, 0) for _ in range(2)],
+        barrier_semaphore=ttnn.create_global_semaphore(mesh_device, matmul_cores, 0),
+        persistent_output_buffer=ttnn.allocate_tensor_on_device(
+            ttnn.Shape([n, K]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh_device, ttnn.DRAM_MEMORY_CONFIG
+        ),
+        topology=ttnn.Topology.Ring,
+        cluster_axis=gather_axis,
+        num_links=NUM_LINKS,
+        num_workers_per_link=full_grid.y // NUM_LINKS,
+        num_buffers_per_channel=24,
+        force_transpose=False,
+        gather_in1=True,
+        transpose_b=transpose_b,
+    )
+    arguments.update(op_arguments)
+    # Back to back, no synchronisation in between.
+    programs_before = mesh_device.num_program_cache_entries()
+    outputs = [ttnn.experimental.all_gather_minimal_matmul_async(input_tensor=x, **arguments)[0] for x in tt_inputs]
+    ttnn.synchronize_device(mesh_device)
+
+    for call, (torch_input, tt_output) in enumerate(zip(torch_inputs, outputs)):
+        expected = torch_input.to(torch.bfloat16).float() @ torch_in1.to(torch.bfloat16).float()
+        for index, device_output in enumerate(ttnn.get_device_tensors(tt_output)):
+            actual = ttnn.to_torch(device_output).float()
+            assert actual.shape == expected.shape, (call, index, actual.shape, expected.shape)
+            passed, pcc = comp_pcc(expected, actual, 0.9999)
+            assert passed, f"call {call}, device {index}: {pcc}"
+    return mesh_device.num_program_cache_entries() - programs_before
+
+
+# gather_in1 runs the transposed product: the op's M is in1's N, over the 10 rows of the 11 x 10 matmul grid, and its N
+# is the activation's rows, over the 11 columns. 2 tile rows and 8 tile columns per core, K over the TP ring.
+_GATHER_IN1 = dict(
+    gather_axis=1, rows=11 * 8 * 32, K=4096, n=10 * 2 * 32, M_block=2, K_block=8, N_block=8, subblock_h=2, subblock_w=2
+)
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params", [_galaxy(ttnn.FabricConfig.FABRIC_2D_TORUS_XY, "SP8xTP4-torus-xy")], indirect=True
+)
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(_GATHER_IN1, id="subblock_2x2"),
+        pytest.param(dict(_GATHER_IN1, subblock_h=1, subblock_w=4), id="subblock_1x4"),
+        # 19 tiles of in1's N over 10 rows of cores, 87 tile rows of the activation over 11 columns: short blocks.
+        pytest.param(dict(_GATHER_IN1, n=19 * 32, rows=87 * 32), id="partial_blocks"),
+        pytest.param(dict(_GATHER_IN1, gather_axis=0), id="sp_ring_8"),
+    ],
+)
+@pytest.mark.parametrize("transpose_b", [False, True], ids=["in1", "in1_transposed"])
+def test_all_gather_minimal_matmul_fabric2d_gather_in1(mesh_device, case, transpose_b):
+    # One program: the second and third calls, on other activations, take it from the cache.
+    assert _run_gather_in1(mesh_device, **case, transpose_b=transpose_b) == 1
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params", [_galaxy(ttnn.FabricConfig.FABRIC_2D_TORUS_XY, "SP8xTP4-torus-xy")], indirect=True
+)
+@pytest.mark.parametrize(
+    "case, transpose_b",
+    [
+        # Two M blocks of 1 tile row and two N blocks of 4 tile columns per core.
+        pytest.param(dict(_GATHER_IN1, M_block=1, N_block=4, subblock_h=1, subblock_w=4), False, id="in1-two_blocks"),
+        # 3 tile rows of in1's N per core: M blocks of 2 rows and of 1, each in two N blocks.
+        pytest.param(dict(_GATHER_IN1, n=10 * 3 * 32, N_block=4), True, id="in1_transposed-short_last_m_block"),
+    ],
+)
+def test_all_gather_minimal_matmul_fabric2d_gather_in1_blocks(mesh_device, case, transpose_b):
+    assert _run_gather_in1(mesh_device, **case, transpose_b=transpose_b) == 1
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params", [_galaxy(ttnn.FabricConfig.FABRIC_2D_TORUS_XY, "SP8xTP4-torus-xy")], indirect=True
+)
+def test_all_gather_minimal_matmul_fabric2d_gather_in1_rejections(mesh_device, expect_error):
+    case = dict(_GATHER_IN1, rows=11 * 32, K=1024)
+    with expect_error(RuntimeError, "transpose_b needs gather_in1"):
+        _run_gather_in1(mesh_device, **case, transpose_b=True, gather_in1=False)
+    for unsupported in (dict(use_mcast=True), dict(chunks=2)):
+        with expect_error(RuntimeError, "gather_in1 does not support"):
+            _run_gather_in1(mesh_device, **case, transpose_b=False, **unsupported)
+    with expect_error(RuntimeError, "gather_in1 requires subblock_h"):
+        _run_gather_in1(mesh_device, **dict(case, subblock_h=2, subblock_w=4), transpose_b=False)
+    # 48 of K per device: every shard ends inside a tile.
+    for transpose_b in (False, True):
+        with expect_error(RuntimeError, "gather_in1 requires K per device"):
+            _run_gather_in1(mesh_device, **dict(case, K=4 * 48), transpose_b=transpose_b)

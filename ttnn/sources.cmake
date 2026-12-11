@@ -27,6 +27,7 @@ set(TTNN_CORE_SRCS
     core/global_circular_buffer.cpp
     core/global_semaphore.cpp
     core/per_device_program_merge.cpp
+    core/per_device_run_args.cpp
     core/operation.cpp
     core/graph/graph_processor.cpp
     core/graph/graph_trace_utils.cpp
@@ -52,6 +53,7 @@ set(TTNN_CORE_SRCS
     core/tensor/d2d_pipeline_descriptor.cpp
     core/tensor/d2d_stream_service.cpp
     cpp/ttnn/operations/experimental/core_subset_write/copy_to_device_filtered.cpp
+    cpp/ttnn/operations/experimental/region_write/write_tensor_regions.cpp
     core/tensor/tensor_utils.cpp
     core/tensor/unit_mesh/unit_mesh_utils.cpp
     core/tensor/xtensor/partition.cpp
@@ -77,6 +79,7 @@ set(TTNNCPP_SRCS
     cpp/ttnn/operations/generic/generic_op.cpp
     cpp/ttnn/operations/generic/device/generic_op_program_factory.cpp
     cpp/ttnn/operations/generic/device/generic_op_device_operation.cpp
+    cpp/ttnn/operations/generic/device/generic_program_spec_device_operation.cpp
     cpp/ttnn/operations/experimental/fusion/device/fusion_dispatch_op_device_operation.cpp
     cpp/ttnn/operations/data_movement/reshape_view/reshape_common.cpp
     cpp/ttnn/operations/experimental/ccl/rms_allgather/device/rms_allgather_device_operation.cpp
@@ -99,6 +102,7 @@ set(TTNNCPP_SRCS
     cpp/ttnn/operations/copy/typecast/device/typecast_device_op.cpp
     cpp/ttnn/operations/copy/typecast/device/typecast_program_factory.cpp
     cpp/ttnn/operations/copy/typecast/device/typecast_rm_chunked_program_factory.cpp
+    cpp/ttnn/operations/copy/typecast/device/typecast_layout_change_program_factory.cpp
     cpp/ttnn/operations/copy/typecast/device/typecast_sharded_program_factory.cpp
     cpp/ttnn/operations/copy/typecast/typecast.cpp
 )
@@ -118,6 +122,7 @@ set(TTNN_SRC_PYBIND
     cpp/ttnn-nanobind/__init__.cpp
     cpp/ttnn-nanobind/activation.cpp
     cpp/ttnn-nanobind/cluster.cpp
+    cpp/ttnn-nanobind/compiled_program.cpp
     cpp/ttnn-nanobind/core.cpp
     cpp/ttnn-nanobind/device.cpp
     cpp/ttnn-nanobind/events.cpp
@@ -131,6 +136,7 @@ set(TTNN_SRC_PYBIND
     cpp/ttnn-nanobind/d2d_stream_service.cpp
     cpp/ttnn-nanobind/h2d_stream_service.cpp
     cpp/ttnn-nanobind/d2h_stream_service.cpp
+    cpp/ttnn-nanobind/jit_telemetry.cpp
     cpp/ttnn-nanobind/layer_ack_service.cpp
     cpp/ttnn-nanobind/layer_completion.cpp
     cpp/ttnn-nanobind/mesh_socket.cpp
@@ -194,9 +200,11 @@ set(TTNNCPP_API_HEADERS
     api/ttnn/async_runtime.hpp
     api/ttnn/cluster.hpp
     api/ttnn/command_list.hpp
+    api/ttnn/command_list_params.hpp
     api/ttnn/common/constants.hpp
     api/ttnn/common/guard.hpp
     api/ttnn/common/queue_id.hpp
+    api/ttnn/compiled_program.hpp
     api/ttnn/config.hpp
     api/ttnn/core.hpp
     api/ttnn/device.hpp
@@ -233,6 +241,7 @@ set(TTNNCPP_API_HEADERS
     api/ttnn/operation.hpp
     api/ttnn/operation_concepts.hpp
     api/ttnn/per_device_program_merge.hpp
+    api/ttnn/per_device_run_args.hpp
     api/ttnn/prefetcher_pipe.hpp
     api/ttnn/reports.hpp
     api/ttnn/tensor/d2d_pipeline_descriptor.hpp

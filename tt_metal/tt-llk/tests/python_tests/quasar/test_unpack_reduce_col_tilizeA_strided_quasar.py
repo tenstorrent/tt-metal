@@ -27,6 +27,7 @@ from helpers.llk_params import (
     ReducePool,
 )
 from helpers.param_config import (
+    flat_axes,
     generate_perf_input_dimensions,
     input_output_formats,
     max_dest_tiles,
@@ -168,6 +169,15 @@ UNPACK_REDUCE_COL_TILIZEA_STRIDED_FORMATS = input_output_formats(
         DataFormat.Int32,
     ],
 )
+# Column names of the tuples ``generate_unpack_reduce_col_tilizeA_strided_combinations`` returns.
+UNPACK_REDUCE_COL_TILIZEA_STRIDED_FLAT_NAMES = (
+    "formats",
+    "dest_acc",
+    "dest_sync",
+    "input_dimensions",
+    "pool_type",
+    "tile_dimensions",
+)
 ALL_UNPACK_REDUCE_COL_TILIZEA_STRIDED_COMBINATIONS = (
     generate_unpack_reduce_col_tilizeA_strided_combinations(
         UNPACK_REDUCE_COL_TILIZEA_STRIDED_FORMATS
@@ -189,14 +199,32 @@ def generate_reduce_scaler(
     return torch.full((tile_shape.total_tile_size(),), scaler)
 
 
+def reduced_row_mask(tile_cnt: int, tile_shape: TileShape) -> torch.Tensor:
+    """Lanes of the first tile row (row 0 of each top face), where the column reduce lands."""
+    face_size = tile_shape.face_r_dim * tile_shape.face_c_dim
+    tile_mask = torch.zeros(tile_shape.total_tile_size(), dtype=torch.bool)
+    for face_col in range(tile_shape.num_faces_c_dim):
+        start = face_col * face_size
+        tile_mask[start : start + tile_shape.face_c_dim] = True
+    return tile_mask.repeat(tile_cnt)
+
+
 @pytest.mark.quasar
 @parametrize(
-    formats_dest_acc_sync_unpack_reduce_col_tilizeA_strided_sel_dims=ALL_UNPACK_REDUCE_COL_TILIZEA_STRIDED_COMBINATIONS,
+    **flat_axes(
+        UNPACK_REDUCE_COL_TILIZEA_STRIDED_FLAT_NAMES,
+        ALL_UNPACK_REDUCE_COL_TILIZEA_STRIDED_COMBINATIONS,
+    ),
     run_types=[[PerfRunType.L1_TO_L1]],
     loop_factor=[1],
 )
 def test_unpack_reduce_col_tilizeA_strided_quasar(
-    formats_dest_acc_sync_unpack_reduce_col_tilizeA_strided_sel_dims,
+    formats,
+    dest_acc,
+    dest_sync,
+    input_dimensions,
+    pool_type,
+    tile_dimensions,
     run_types,
     loop_factor,
     boot_mode=BootMode.DEFAULT,
@@ -204,15 +232,6 @@ def test_unpack_reduce_col_tilizeA_strided_quasar(
     is_perf=False,
     perf_report=None,
 ):
-    (
-        formats,
-        dest_acc,
-        dest_sync_mode,
-        input_dimensions,
-        pool_type,
-        tile_dimensions,
-    ) = formats_dest_acc_sync_unpack_reduce_col_tilizeA_strided_sel_dims
-
     tile_shape = construct_tile_shape(tile_dimensions)
     num_faces = tile_shape.total_num_faces()
     reduce_dim = ReduceDimension.Column
@@ -272,7 +291,7 @@ def test_unpack_reduce_col_tilizeA_strided_quasar(
         "templates": [
             MATH_OP(mathop=mathop, pool_type=pool_type),
             MATH_FIDELITY(math_fidelity),
-            DEST_SYNC(dest_sync_mode),
+            DEST_SYNC(dest_sync),
         ],
         "runtimes": [
             generate_input_dim(
@@ -316,6 +335,12 @@ def test_unpack_reduce_col_tilizeA_strided_quasar(
     res_from_L1 = configuration.run().result
 
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
+    # tilizeA_B_reduce_init sets no pack reduce mask, so only the reduced row is defined (the row pool reads).
+    res_tensor = torch.where(
+        reduced_row_mask(tile_cnt_A, tile_shape),
+        res_tensor,
+        torch.zeros_like(res_tensor),
+    )
 
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format, tile_shape=tile_shape

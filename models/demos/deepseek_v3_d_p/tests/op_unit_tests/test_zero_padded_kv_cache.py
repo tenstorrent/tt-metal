@@ -50,7 +50,7 @@ _FORMATS = [
 _FORMAT_IDS = ["bfp8_tile", "bf16_rm", "fp8_rm"]
 
 # (mesh_shape, device_params, sp_axis). The LoudBox proxy uses TorusY and the production Galaxy TorusXY,
-# both SP=8 on axis 0; a 4x4 prefill stage (a Galaxy tray half) splits the cache over the axis-1 ring.
+# both SP=8 on axis 0; a 4x4 prefill stage (a Galaxy tray half) splits the cache over the axis-0 line.
 _MESHES = [
     pytest.param(
         (8, 1),
@@ -69,9 +69,16 @@ _MESHES = [
     pytest.param(
         (4, 4),
         torus_x_device_params(),
-        1,
+        0,
         marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-        id="torus-x-4x4-sp1",
+        id="torus-x-4x4",
+    ),
+    pytest.param(
+        (4, 4),
+        torus_xy_device_params(),
+        0,
+        marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+        id="torus-xy-4x4",
     ),
 ]
 _MESH_ARGNAMES = "mesh_device,device_params,sp_axis"
@@ -197,9 +204,16 @@ def _assert_cache_windows(
         pytest.param(
             (4, 4),
             torus_x_device_params(),
-            1,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp1",
+            id="torus-x-4x4",
+        ),
+        pytest.param(
+            (4, 4),
+            torus_xy_device_params(),
+            0,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-xy-4x4",
         ),
     ],
     indirect=_MESH_INDIRECT,
@@ -574,14 +588,22 @@ def test_zero_padded_kv_cache_tensor_program_reuse(mesh_device, sp_axis):
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 4), topology="mesh-2x4"),
             id="fabric2d-2x4",
         ),
-        # A 4x4 prefill stage: SP on the axis-1 ring, so the 16 stripes run down the mesh columns.
+        # A 4x4 prefill stage: SP on the axis-0 line, so the 16 stripes run row-major.
         pytest.param(
             (4, 4),
             torus_x_device_params(),
-            1,
+            0,
             1536,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp1",
+            id="torus-x-4x4",
+        ),
+        pytest.param(
+            (4, 4),
+            torus_xy_device_params(),
+            0,
+            1536,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-xy-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
