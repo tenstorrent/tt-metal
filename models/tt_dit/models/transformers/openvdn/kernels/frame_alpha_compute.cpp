@@ -38,6 +38,7 @@
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
+#include "api/debug/kernel_profiler.hpp"
 
 namespace {
 // bf16
@@ -83,8 +84,8 @@ ALWI void subtract(uint32_t cb, uint32_t tile, uint32_t dst) {
 }
 
 // fp32 tiles 0 .. n of `in` (waited for) -> bf16 hi = bf16(x) into `hi`, lo = bf16(x - hi) into `lo`.
-ALWI void split2(uint32_t in, uint32_t n, uint32_t hi, uint32_t lo) {
-    for (uint32_t t = 0; t < n; ++t) {
+ALWI void split2(uint32_t in, uint32_t n, uint32_t hi, uint32_t lo, uint32_t t0 = 0) {
+    for (uint32_t t = t0; t < n; ++t) {
         tile_regs_acquire();
         copy_to(in, t, 0);
         tile_regs_commit();
@@ -111,10 +112,19 @@ ALWI void mm(uint32_t in0, uint32_t in1, uint32_t i0, uint32_t ct, uint32_t kt, 
 }
 
 ALWI void sender(uint32_t kg) {
-    cb_wait_front(cb_mean, 2 * kg);
-    cb_wait_front(cb_down, 4 * kg);
-    split2(cb_mean, 2 * kg, cb_hi, cb_lo);
+    {
+        DeviceZoneScopedN("ALPHA-S-WAIT");
+        cb_wait_front(cb_mean, kg);
+    }
+    {
+        DeviceZoneScopedN("ALPHA-S-SPLIT");
+        split2(cb_mean, kg, cb_hi, cb_lo);  // row tile 0 while row tile 1 lands
+        cb_wait_front(cb_mean, 2 * kg);
+        split2(cb_mean, 2 * kg, cb_hi, cb_lo, kg);
+    }
     cb_pop_front(cb_mean, 2 * kg);
+    cb_wait_front(cb_down, 4 * kg);
+    DeviceZoneScopedN("ALPHA-S-MM");
     for (uint32_t r = 0; r < 2; ++r) {
         tile_regs_acquire();
         mm(cb_hi, cb_down, r * kg, 4, kg, 4, 0);
@@ -133,22 +143,32 @@ ALWI void sender(uint32_t kg) {
 
 ALWI void column(uint32_t senders) {
     // delta1's tile j: the sum of the senders' parts.
-    cb_wait_front(cb_in_a, senders);
-    tile_regs_acquire();
-    copy_to(cb_in_a, 0, 0);
-    for (uint32_t g = 1; g < senders; ++g) {
-        copy_to(cb_in_a, g, 1);
-        add_binary_tile_init();
-        add_binary_tile(0, 1, 0);
+    {
+        DeviceZoneScopedN("ALPHA-C-WAIT-A");
+        cb_wait_front(cb_in_a, senders);
     }
-    tile_regs_commit();
-    tile_regs_wait();
-    pack_one(0, cb_sum);
-    tile_regs_release();
-    cb_pop_front(cb_in_a, senders);
+    {
+        DeviceZoneScopedN("ALPHA-C-SUM");
+        tile_regs_acquire();
+        copy_to(cb_in_a, 0, 0);
+        for (uint32_t g = 1; g < senders; ++g) {
+            copy_to(cb_in_a, g, 1);
+            add_binary_tile_init();
+            add_binary_tile(0, 1, 0);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_one(0, cb_sum);
+        tile_regs_release();
+        cb_pop_front(cb_in_a, senders);
+    }
 
     // delta1 (8 tiles, [r][k]) split, then delta's column tile j, rows 0-31 and 32-63.
-    cb_wait_front(cb_in_b, COLUMNS);
+    {
+        DeviceZoneScopedN("ALPHA-C-WAIT-B");
+        cb_wait_front(cb_in_b, COLUMNS);
+    }
+    DeviceZoneScopedN("ALPHA-C-FINISH");
     split2(cb_in_b, COLUMNS, cb_hi, cb_lo);
     cb_pop_front(cb_in_b, COLUMNS);
     cb_wait_front(cb_up, 4);

@@ -21,6 +21,7 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc.h"
 #include "api/tensor/noc_traits.h"
+#include "api/debug/kernel_profiler.hpp"
 
 namespace {
 constexpr uint32_t cb_mean = 0;
@@ -86,42 +87,29 @@ void kernel_main() {
         const auto down = TensorAccessor(down_args, down_addr);
         const uint32_t f32_bytes = mean_buf.get_entry_size();
         const uint32_t bf16_bytes = down_buf.get_entry_size();
-        mean_buf.reserve_back(2 * kg);
-        down_buf.reserve_back(4 * kg);
+        DeviceZoneScopedN("ALPHA-R-READ");
+        // The mean tiles' padding rows (past the last mean row) are not zeroed: a matmul output row depends only on
+        // its own input row, so they only reach la's padding rows, and the gather's selectors are zero there (a zero
+        // operand gives a zero product in the matrix unit whatever the other). Row tile by row tile, so the compute
+        // splits row tile 0 while row tile 1 is still in flight.
         const uint32_t mean_row_tiles = get_arg_val<uint32_t>(4);  // 1 or 2; a missing second row tile reads as zero
-        for (uint32_t k = 0; k < kg; ++k) {
-            for (uint32_t r = 0; r < 2; ++r) {
-                const uint32_t at = (r * kg + k) * f32_bytes;
+        for (uint32_t r = 0; r < 2; ++r) {
+            mean_buf.reserve_back(kg);
+            for (uint32_t k = 0; k < kg; ++k) {
                 if (r < mean_row_tiles) {
-                    noc.async_read(mean, mean_buf, f32_bytes, {.page_id = r * kt + k0 + k}, {.offset_bytes = at});
+                    noc.async_read(mean, mean_buf, f32_bytes, {.page_id = r * kt + k0 + k}, {.offset_bytes = k * f32_bytes});
                 } else {
-                    fill_zero(mean_buf.get_write_ptr() + at, f32_bytes);
+                    fill_zero(mean_buf.get_write_ptr() + k * f32_bytes, f32_bytes);
                 }
             }
-            for (uint32_t c = 0; c < 4; ++c) {
-                noc.async_read(
-                    down, down_buf, bf16_bytes, {.page_id = (k0 + k) * 4 + c}, {.offset_bytes = (k * 4 + c) * bf16_bytes});
-            }
+            noc.async_read_barrier();
+            mean_buf.push_back(kg);
+        }
+        down_buf.reserve_back(4 * kg);
+        for (uint32_t t = 0; t < 4 * kg; ++t) {
+            noc.async_read(down, down_buf, bf16_bytes, {.page_id = k0 * 4 + t}, {.offset_bytes = t * bf16_bytes});
         }
         noc.async_read_barrier();
-        // Rows past the last mean row are the tiles' padding (not defined): zeroed, so they stay finite.
-        const uint32_t mean_rows = get_arg_val<uint32_t>(5);
-        for (uint32_t r = 0; r < 2; ++r) {
-            for (uint32_t k = 0; k < kg; ++k) {
-                auto* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mean_buf.get_write_ptr() + (r * kg + k) * f32_bytes);
-                for (uint32_t row = 0; row < 32; ++row) {
-                    if (r * 32 + row < mean_rows) {
-                        continue;
-                    }
-                    const uint32_t base = 256 * (2 * (row >= 16)) + 16 * (row % 16);
-                    for (uint32_t c = 0; c < 16; ++c) {
-                        t[base + c] = 0;
-                        t[base + 256 + c] = 0;
-                    }
-                }
-            }
-        }
-        mean_buf.push_back(2 * kg);
         down_buf.push_back(4 * kg);
         return;
     }
@@ -164,10 +152,14 @@ void kernel_main() {
     scale_buf.push_back(1);
 
     auto* sem_a = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
-    noc_semaphore_wait(sem_a, senders);
+    {
+        DeviceZoneScopedN("ALPHA-R-SEM-A");
+        noc_semaphore_wait(sem_a, senders);
+    }
     noc_semaphore_set(sem_a, 0);
     in_a.push_back(senders);
     auto* sem_b = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
+    DeviceZoneScopedN("ALPHA-R-SEM-B");
     noc_semaphore_wait(sem_b, COLUMNS);
     noc_semaphore_set(sem_b, 0);
     in_b.push_back(COLUMNS);
