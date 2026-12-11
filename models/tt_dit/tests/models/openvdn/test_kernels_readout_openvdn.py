@@ -125,11 +125,15 @@ def test_readout_fused_kernel(mesh_device):
         return kernels.readout(query_tt, state_t, w_tt, base_tt, row0=row0, frame_stride=slot)
 
     if os.environ.get("OPENVDN_READOUT_PROFILE"):  # zones only (streaming profiler): a few plain launches
-        gate_p = _to_device(torch.sigmoid(torch.randn(1, 1, total, h * HEAD_DIM, generator=gen)).bfloat16(), mesh_device, ttnn.bfloat16)
+        rows_p = (
+            _to_device(torch.randn(1, 1, total, HEAD_DIM, generator=gen).bfloat16(), mesh_device, ttnn.bfloat16),
+            _to_device((torch.randn(HEAD_DIM, h * HEAD_DIM, generator=gen) / 11).bfloat16(), mesh_device, ttnn.bfloat16),
+            _to_device(torch.randn(1, h * HEAD_DIM, generator=gen).bfloat16(), mesh_device, ttnn.bfloat16),
+        )
         out_p = ttnn.zeros([1, 1, total, h * HEAD_DIM], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
         for skip in (0, 15):
             for _ in range(3):
-                kernels.readout_fused(q_tt, state_tt, w_tt, out_p, row0=row0, frame_stride=slot, gate=gate_p, skip=skip)
+                kernels.readout_fused(q_tt, state_tt, w_tt, out_p, row0=row0, frame_stride=slot, gate_rows=rows_p, skip=skip)
         ttnn.synchronize_device(mesh_device)
         return
 
