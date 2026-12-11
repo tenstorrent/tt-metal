@@ -665,9 +665,7 @@ ContextPtr MPIContext::make_sub_context(ttsl::Span<int> ranks, std::optional<std
 #endif
     }
     MPI_Group_free(&sub_grp);
-    if (rc != MPI_SUCCESS) {
-        throw MPIDistributedException(rank(), rc, std::string(call) + " failed");
-    }
+    mpi_check(rc, call);
     if (sub_comm == MPI_COMM_NULL) {
         throw MPIDistributedException(rank(), MPI_ERR_GROUP, std::string(call) + " returned empty comm");
     }
@@ -675,13 +673,13 @@ ContextPtr MPIContext::make_sub_context(ttsl::Span<int> ranks, std::optional<std
 }
 
 ContextPtr MPIContext::create_sub_context(ttsl::Span<int> ranks) const {
-    check_sub_context_ranks(ranks, *size(), *rank());
+    check_sub_context_ranks(ranks, size(), rank());
     return make_sub_context(ranks, std::nullopt);
 }
 
 ContextPtr MPIContext::create_sub_context(ttsl::Span<int> ranks, std::string_view string_tag) const {
     check_sub_context_tag(string_tag);
-    check_sub_context_ranks(ranks, *size(), *rank());
+    check_sub_context_ranks(ranks, size(), rank());
     if (ranks.size() == 1) {
         // This rank alone: no message to collide with, and MPI_Comm_create_group needs no launcher, where a process
         // started without one cannot make even this context with a tag.

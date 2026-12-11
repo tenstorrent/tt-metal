@@ -164,7 +164,7 @@ ContextPtr SingleHostContext::split(Color color [[maybe_unused]], Key key [[mayb
 }
 
 ContextPtr SingleHostContext::create_sub_context(ttsl::Span<int> ranks) const {
-    check_sub_context_ranks(ranks, *size(), *rank());
+    check_sub_context_ranks(ranks, size(), rank());
     return std::make_shared<SingleHostContext>();
 }
 

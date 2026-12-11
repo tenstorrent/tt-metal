@@ -8,7 +8,6 @@
 #include <array>
 #include <atomic>
 #include <cstdlib>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -16,6 +15,7 @@
 #include <vector>
 
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
 
@@ -135,32 +135,26 @@ DistributedContextId DistributedContext::generate_unique_id() {
 }
 
 /* -------------------- create_sub_context's rank list --------------------- */
-void check_sub_context_ranks(ttsl::Span<int> ranks, int size, int self) {
-    std::vector<bool> seen(static_cast<std::size_t>(size > 0 ? size : 0), false);
+void check_sub_context_ranks(ttsl::Span<int> ranks, Size size, Rank self) {
+    std::vector<bool> seen(static_cast<std::size_t>(*size), false);
     std::string problem;
     for (int rank : ranks) {
-        if (rank < 0 || rank >= size) {
-            problem =
-                "holds rank " + std::to_string(rank) + ", outside this context of " + std::to_string(size) + " ranks";
+        if (rank < 0 || rank >= *size) {
+            problem = fmt::format("holds rank {}, outside this context of {} ranks", rank, *size);
             break;
         }
         if (seen[static_cast<std::size_t>(rank)]) {
-            problem = "repeats rank " + std::to_string(rank);
+            problem = fmt::format("repeats rank {}", rank);
             break;
         }
         seen[static_cast<std::size_t>(rank)] = true;
     }
-    if (problem.empty() && (self < 0 || self >= size || !seen[static_cast<std::size_t>(self)])) {
-        problem = "leaves out this rank (" + std::to_string(self) + "), which would not be a member";
+    if (problem.empty() && !seen[static_cast<std::size_t>(*self)]) {
+        problem = fmt::format("leaves out this rank ({}), which would not be a member", *self);
     }
     if (!problem.empty()) {
-        std::ostringstream listed;
-        listed << "[";
-        for (std::size_t i = 0; i < ranks.size(); ++i) {
-            listed << (i ? ", " : "") << ranks[i];
-        }
-        listed << "]";
-        throw std::invalid_argument("create_sub_context: the list " + listed.str() + " " + problem);
+        throw std::invalid_argument(
+            fmt::format("create_sub_context: the list [{}] {}", fmt::join(ranks.begin(), ranks.end(), ", "), problem));
     }
 }
 
