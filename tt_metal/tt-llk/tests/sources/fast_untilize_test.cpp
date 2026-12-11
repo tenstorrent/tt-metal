@@ -31,8 +31,7 @@ constexpr bool FAST_UNTILIZE_BFP_B_INPUT =
     UNPACK_A_IN == ckernel::to_underlying(DataFormat::Bfp8_b) || UNPACK_A_IN == ckernel::to_underlying(DataFormat::Bfp4_b);
 // Production takes face-pair passes for dense input only (fast_untilize_dense_input).
 constexpr bool FAST_UNTILIZE_FACE_PASSES = false;  // ablation: no face-pair passes
-constexpr std::uint32_t FAST_UNTILIZE_UNIT_DIM =
-    FAST_UNTILIZE_FACE_PASSES ? ckernel::FAST_UNTILIZE_MAX_PASS_UNIT_DIM : ckernel::fast_untilize_max_unit_dim<FULL_CT_DIM, DST_ACCUM_MODE>();
+constexpr std::uint32_t FAST_UNTILIZE_UNIT_DIM = 4; // ablation: 4-tile chunks as on main
 constexpr bool FAST_UNTILIZE_SINGLE_UNIT             = FULL_CT_DIM <= FAST_UNTILIZE_UNIT_DIM;
 constexpr std::uint32_t MAX_UNITS_PER_ROW            = (FULL_CT_DIM + FAST_UNTILIZE_UNIT_DIM - 1) / FAST_UNTILIZE_UNIT_DIM;
 constexpr std::uint32_t FAST_UNTILIZE_FIRST_UNIT_DIM =
