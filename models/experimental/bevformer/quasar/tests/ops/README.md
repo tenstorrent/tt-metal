@@ -1,0 +1,98 @@
+# BEVFormer Quasar per-op tests
+
+Each distinct op call the model makes, alone: the Quasar op on the device against the host op of
+`../../tt/tt_host_fallback.py`, from the same inputs. A failing case names one op, one call site and
+one set of arguments, with no model around it.
+
+| File | What it is |
+|---|---|
+| `test_<op>.py` | One case per distinct call of `<op>` in the model, id = its call site (`tt_head_104` = `tt_head.py:104`). Generated: do not edit. |
+| `op_check.py` | What every case runs: makes the inputs, runs the op on the host and on the device, compares. |
+| `generate_op_tests.py` | Writes the `test_<op>.py` files from a recorded model run. |
+| `run_op_tests.py` | Runs the tests and writes the results to `STATUS_<platform>.md` ([Status](#status)). |
+
+A case holds the call's shapes, dtypes, layouts, memory configs and other arguments. Its inputs are
+drawn like the model's values: their mean, spread and range; masks and indices from their own values.
+Some calls raise on the device in the recorded run because the Quasar op does not support them yet;
+the host fallback ran them instead. Their cases carry that error, for example `test_add.py`
+`tt_head_104`: "binary op ADD is not supported for a DataType::FLOAT32 ..., broadcast ROW_B". When
+such a case runs:
+
+- the device op raises the same error: xfail, the known gap;
+- it raises another error: failed, something else broke;
+- it runs: checked like any other case, so it passes once the Quasar op supports the call.
+
+A case passes when the device output has PCC >= 0.99 with the host output and differs from it by at
+most 10% of the host's largest value (integers: exactly).
+
+## Run
+
+In this order, from the tt-metal root. Steps 1 and 2 are needed only after a change to the model;
+the generated tests in the repo come from them.
+
+```sh
+# 1. Record every distinct op call of an end-to-end run on Blackhole: base, 1 layer, 2 cores
+TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE=1,0 BEVFORMER_VARIANT=base BEVFORMER_NUM_LAYERS=1 \
+    BEVFORMER_HOST_FALLBACK=1 BEVFORMER_HOST_OPS=conv2d BEVFORMER_RECORD_OPS=/tmp/bevformer_ops \
+    pytest models/experimental/bevformer/quasar/tests/pcc/test_bevformer.py
+
+# 2. Write the test_<op>.py files from the recording
+python models/experimental/bevformer/quasar/tests/ops/generate_op_tests.py /tmp/bevformer_ops "base, 1 layer, 2 cores"
+
+# 3. Every case on Blackhole -> STATUS_blackhole.{json,md}; conv2d hangs there, so it is skipped
+TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE=1,0 BEVFORMER_HOST_OPS=conv2d \
+    python models/experimental/bevformer/quasar/tests/ops/run_op_tests.py
+
+# 4. Every case on Quasar ttsim -> STATUS_ttsim.{json,md}; conv2d runs on the device here
+TT_METAL_SIMULATOR=<ttsim build>/libttsim.so TT_METAL_SIMULATOR_HOME=<ttsim build> ARCH_NAME=quasar \
+    TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_OPERATION_TIMEOUT_SECONDS=0 TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE=3,2 \
+    python models/experimental/bevformer/quasar/tests/ops/run_op_tests.py
+```
+
+Some of the cases, or one test file alone:
+
+```sh
+python models/experimental/bevformer/quasar/tests/ops/run_op_tests.py -k "test_add or test_softmax"
+pytest models/experimental/bevformer/quasar/tests/ops/test_softmax.py
+```
+
+### 1. Record
+
+`BEVFORMER_RECORD_OPS=<dir>` writes each distinct call, before it runs, to `<dir>/index.json`, with
+the error it raised on the device if any; a later recording to the same directory replaces it.
+Sharded memory configs and program configs name logical cores, which start at (0,0) on every
+architecture: a recording on a 2-core Blackhole grid runs on ttsim's grid. Record on a grid no
+larger than the one the tests run on, and name the variant: the default is base, but the
+generated tests should not depend on that.
+
+Record on Blackhole: the run takes minutes there and hours on ttsim, which also aborts it on the
+first feature it lacks. The recorded device errors are Blackhole's, so a call that raises only on
+Blackhole is an xfail there and a normal case on ttsim. Most calls come out the same on both, as
+the grid is logical; a few follow the device: the L1 and DRAM alignment of padded rows
+(`tt_ms_deformable_attention.py`), and whether the fused MSDA value fits in L1
+(`can_use_fused_msda_from_offsets_l1_value`, `tt_ms_deformable_attention.py`).
+
+The run logs a `critical` line for every device call that raises (tt-metal logs each `TT_THROW` and
+`TT_FATAL`), followed the first time per call site by `[QSR] <op> at <site> on the host: <reason>`:
+the host fallback ran it, and the recording keeps the error.
+
+### 2. Generate
+
+The second argument of `generate_op_tests.py` names the recorded run, for example
+`"base, 1 layer, 2 cores"`: the variant, `BEVFORMER_NUM_LAYERS` and the grid. The recording does not
+hold them, and each test file's docstring states them. The script replaces every generated
+`test_<op>.py` and deletes the `STATUS_*` files, whose results belong to the old cases.
+
+### 3 and 4. Run the cases
+
+`run_op_tests.py` takes pytest's arguments. It runs pytest in a child process: ttsim aborts the
+process on a feature it lacks, and the case that did it fails with ttsim's error line while a new
+child goes on with the next cases. A tt-device-mcp job has 25 minutes; split a longer ttsim run with
+`-k` (`-k 'test_a or test_c'`, then the rest).
+
+## Status
+
+`run_op_tests.py` keeps the result of every case in `STATUS_<platform>.json` and writes them to
+`STATUS_<platform>.md`: [STATUS_blackhole.md](STATUS_blackhole.md), [STATUS_ttsim.md](STATUS_ttsim.md).
+A run updates the cases it runs, so `-k` parts add up; delete the json to start over without
+regenerating. The md lists the counts per op and every failed, xfail or not run case with why.
