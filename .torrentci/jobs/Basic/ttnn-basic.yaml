@@ -10,6 +10,7 @@ jobs:
     # The test step's 15 min plus a few minutes for the rest of the job. Image
     # pull and package restore happen before this clock starts.
     timeout: 20m
+    compiler-cache: ccache
     runs-on:
       kubernetes:
         os: linux
@@ -35,24 +36,23 @@ jobs:
           name: packages-ubuntu-24.04-amd64-ASan-x86_64-linux-clang-20-libstdcpp
           install: [tt-metalium, tt-metalium-validation, tt-nn, tt-nn-validation]
     env:
-      - name: TT_METAL_CACHE
-        value: /tmp/tt-metal-cache
-      - name: ASAN_OPTIONS
-        value: color=always
-      - name: UBSAN_OPTIONS
-        value: color=always:print_stacktrace=1:halt_on_error=1
-      - name: GTEST_COLOR
-        value: 'yes'
-      - name: TT_METAL_HOME
-        value: /usr/libexec/tt-metalium
-      - name: TT_METAL_WATCHER
-        value: '5'
-      - name: TT_METAL_WATCHER_TEST_MODE
-        value: '1'
-      - name: LSAN_OPTIONS
-        value: suppressions=/usr/share/tt-metalium/lsan.supp
-      - name: TT_LOGGER_LEVEL
-        value: warn
+      # Kernel JIT compiles go through ccache; a stable HOME outside CCACHE_BASEDIR keeps their compile lines identical every attempt.
+      TT_METAL_CCACHE_KERNEL_SUPPORT: '1'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_COMPRESS: 'true'
+      CCACHE_COMPRESSLEVEL: '3'
+      CCACHE_BASEDIR: /workspace
+      TORRENTCI_RUNNER_STEP_HOME: stable
+      TT_METAL_CACHE: /tmp/tt-metal-cache
+      ASAN_OPTIONS: color=always
+      UBSAN_OPTIONS: color=always:print_stacktrace=1:halt_on_error=1
+      GTEST_COLOR: 'yes'
+      TT_METAL_HOME: /usr/libexec/tt-metalium
+      TT_METAL_WATCHER: '5'
+      TT_METAL_WATCHER_TEST_MODE: '1'
+      LSAN_OPTIONS: suppressions=/usr/share/tt-metalium/lsan.supp
+      TT_LOGGER_LEVEL: warn
     steps:
       - id: basic
         # 15 min fails a hung test as fast as the Merge Gate does. Measured
@@ -70,6 +70,7 @@ jobs:
     # The test step's 15 min plus a few minutes for the rest of the job. Image
     # pull and package restore happen before this clock starts.
     timeout: 20m
+    compiler-cache: ccache
     runs-on:
       kubernetes:
         os: linux
@@ -95,24 +96,23 @@ jobs:
           name: packages-ubuntu-24.04-amd64-ASan-x86_64-linux-clang-20-libstdcpp
           install: [tt-metalium, tt-metalium-validation, tt-nn, tt-nn-validation]
     env:
-      - name: TT_METAL_CACHE
-        value: /tmp/tt-metal-cache
-      - name: ASAN_OPTIONS
-        value: color=always
-      - name: UBSAN_OPTIONS
-        value: color=always:print_stacktrace=1:halt_on_error=1
-      - name: GTEST_COLOR
-        value: 'yes'
-      - name: TT_METAL_HOME
-        value: /usr/libexec/tt-metalium
-      - name: TT_METAL_WATCHER
-        value: '5'
-      - name: TT_METAL_WATCHER_TEST_MODE
-        value: '1'
-      - name: LSAN_OPTIONS
-        value: suppressions=/usr/share/tt-metalium/lsan.supp
-      - name: TT_LOGGER_LEVEL
-        value: warn
+      # Kernel JIT compiles go through ccache; a stable HOME outside CCACHE_BASEDIR keeps their compile lines identical every attempt.
+      TT_METAL_CCACHE_KERNEL_SUPPORT: '1'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_COMPRESS: 'true'
+      CCACHE_COMPRESSLEVEL: '3'
+      CCACHE_BASEDIR: /workspace
+      TORRENTCI_RUNNER_STEP_HOME: stable
+      TT_METAL_CACHE: /tmp/tt-metal-cache
+      ASAN_OPTIONS: color=always
+      UBSAN_OPTIONS: color=always:print_stacktrace=1:halt_on_error=1
+      GTEST_COLOR: 'yes'
+      TT_METAL_HOME: /usr/libexec/tt-metalium
+      TT_METAL_WATCHER: '5'
+      TT_METAL_WATCHER_TEST_MODE: '1'
+      LSAN_OPTIONS: suppressions=/usr/share/tt-metalium/lsan.supp
+      TT_LOGGER_LEVEL: warn
     steps:
       - id: basic
         # 15 min fails a hung test as fast as the Merge Gate does. Measured

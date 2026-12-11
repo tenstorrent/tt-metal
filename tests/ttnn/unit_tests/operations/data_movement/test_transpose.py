@@ -6,9 +6,11 @@ import pytest
 import torch
 
 import ttnn
+from tt_py_test_utils_common.utility_functions import is_quasar
 from tests.ttnn.utils_for_testing import assert_equal, assert_with_pcc
 from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import (
     assert_dram_sharded_on_banks,
+    bfloat16_with_special_bits,
     height_sharded_l1_config,
     int8_with_min_value,
 )
@@ -53,7 +55,6 @@ def test_transpose_block_float_tile(device, shape, dims, dtype):
         assert_equal(expected, output)
 
 
-# INT8 -128 regression (#67429): the Int8 CB format is sign-magnitude, so unpack/pack turned -128 into 0.
 # Factories reached by ttnn.transpose of the last two dims:
 #   tile_interleaved, tile_interleaved_unaligned: TransposeWHProgramFactory (Wormhole and Blackhole).
 #   tile_height_sharded: TransposeWHShardedProgramFactory (Wormhole and Blackhole).
@@ -63,25 +64,18 @@ def test_transpose_block_float_tile(device, shape, dims, dtype):
 #     covers that path. Blackhole moves sharded 8-bit row-major input to interleaved L1 first (pack_untilize_dest
 #     truncation in the sharded RM factory) and reaches prim::permute MultiCoreBlockedGeneric. Both architectures
 #     therefore run a factory that needed the fix.
-@pytest.mark.parametrize(
-    "shape, layout, num_shard_cores",
-    [
-        ([1, 1, 64, 64], ttnn.TILE_LAYOUT, None),
-        ([1, 1, 50, 70], ttnn.TILE_LAYOUT, None),
-        ([1, 2, 64, 64], ttnn.TILE_LAYOUT, 2),
-        ([1, 1, 64, 64], ttnn.ROW_MAJOR_LAYOUT, None),
-        ([1, 2, 64, 64], ttnn.ROW_MAJOR_LAYOUT, 2),
-        ([1, 2, 288, 64], ttnn.ROW_MAJOR_LAYOUT, 2),
-    ],
-    ids=[
-        "tile_interleaved",
-        "tile_interleaved_unaligned",
-        "tile_height_sharded",
-        "row_major_interleaved",
-        "row_major_height_sharded",
-        "row_major_height_sharded_staged",
-    ],
-)
+_WH_FACTORY_ROUTES = [
+    pytest.param([1, 1, 64, 64], ttnn.TILE_LAYOUT, None, id="tile_interleaved"),
+    pytest.param([1, 1, 50, 70], ttnn.TILE_LAYOUT, None, id="tile_interleaved_unaligned"),
+    pytest.param([1, 2, 64, 64], ttnn.TILE_LAYOUT, 2, id="tile_height_sharded"),
+    pytest.param([1, 1, 64, 64], ttnn.ROW_MAJOR_LAYOUT, None, id="row_major_interleaved"),
+    pytest.param([1, 2, 64, 64], ttnn.ROW_MAJOR_LAYOUT, 2, id="row_major_height_sharded"),
+    pytest.param([1, 2, 288, 64], ttnn.ROW_MAJOR_LAYOUT, 2, id="row_major_height_sharded_staged"),
+]
+
+
+# INT8 -128 regression (#67429): the Int8 CB format is sign-magnitude, so unpack/pack turned -128 into 0.
+@pytest.mark.parametrize("shape, layout, num_shard_cores", _WH_FACTORY_ROUTES)
 def test_transpose_wh_int8_min_value(device, shape, layout, num_shard_cores):
     x = int8_with_min_value(shape)
     in_config = out_config = ttnn.DRAM_MEMORY_CONFIG
@@ -133,3 +127,22 @@ def test_transpose_wh_rm_l1_sharded_in_specless_dram_out(device):
 
     assert_dram_sharded_on_banks(out, device)
     assert_equal(x.transpose(-2, -1), ttnn.to_torch(out))
+
+
+# BFLOAT16 NaN and -0.0 regression (#67719): the compute kernels turned NaN into inf and -0.0 into +0.0. The output
+# is converted to ROW_MAJOR on the host, since a device untilize would change them again.
+@pytest.mark.skipif(
+    is_quasar(), reason="Quasar keeps BFLOAT16 on SrcA in these kernels; NaN and -0.0 there are unverified (#67719)"
+)
+@pytest.mark.parametrize("shape, layout, num_shard_cores", _WH_FACTORY_ROUTES)
+def test_transpose_wh_bfloat16_keeps_bits(device, shape, layout, num_shard_cores):
+    x = bfloat16_with_special_bits(shape)
+    in_config = out_config = ttnn.DRAM_MEMORY_CONFIG
+    if num_shard_cores is not None:
+        in_config = height_sharded_l1_config(shape, num_shard_cores)
+        out_config = height_sharded_l1_config(shape[:2] + [shape[3], shape[2]], num_shard_cores)
+    t = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=layout, device=device, memory_config=in_config)
+
+    got = ttnn.to_torch(ttnn.from_device(ttnn.transpose(t, -2, -1, memory_config=out_config)).to(ttnn.ROW_MAJOR_LAYOUT))
+
+    assert torch.equal(got.view(torch.int16), x.transpose(-2, -1).contiguous().view(torch.int16))

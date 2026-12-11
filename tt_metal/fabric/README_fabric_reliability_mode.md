@@ -99,7 +99,7 @@ Pod cable chip 5 chan 9 ↔ chip 29 chan 9, FSD 16, PSD 15:
 
 ## Control plane
 
-`tt_metal/api/tt-metalium/experimental/fabric/control_plane.hpp`
+`tt_metal/fabric/control_plane.hpp`
 
 ### `get_fabric_reliability_mode()`
 
@@ -153,4 +153,4 @@ Recomputes both sets against the current PSD. No-op with no FSD. References retu
 
 ### `get_link_health()`
 
-The `LinkHealth` object, or null when no FSD was loaded. The calls above cover the sets. Use this when you want one node, one direction, or one mesh pair: `find_downed_link`, `get_downed_links(node)`, `get_downed_eth_chans_in_direction`, `get_num_downed_routing_planes_in_direction`, `get_downed_intermesh_links(src, dst)`, `get_downed_links_for_host`. The rest of that surface is in `tt_metal/api/tt-metalium/experimental/fabric/link_health.hpp`.
+The `LinkHealth` object, or null when no FSD was loaded. The calls above cover the sets. Use this when you want one node, one direction, or one mesh pair: `find_downed_link`, `get_downed_links(node)`, `get_downed_eth_chans_in_direction`, `get_num_downed_routing_planes_in_direction`, `get_downed_intermesh_links(src, dst)`, `get_downed_links_for_host`. The rest of that surface is in `tt_metal/fabric/link_health.hpp`.
