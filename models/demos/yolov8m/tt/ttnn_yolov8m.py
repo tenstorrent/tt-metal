@@ -1102,7 +1102,9 @@ class TtDetectionModel:
 
         x = ttnn.reshape(c2f_12, (1, 1, (self.batch_size) * c2f_12.shape[1] * c2f_12.shape[2], c2f_12.shape[-1]))
         c2f_4 = to_row_major_if_needed(c2f_4)
-        x = sharded_concat([x, c2f_4])
+        # Keep the concat output height-sharded: c2f_15's cv1_a / cv1_b (1x1, height-sharded) consume it
+        # directly instead of each resharding an L1-interleaved copy.
+        x = sharded_concat([x, c2f_4], skip_s2i=self._use_l1)
         ttnn.deallocate(c2f_4)
         ttnn.deallocate(c2f_12)
 
