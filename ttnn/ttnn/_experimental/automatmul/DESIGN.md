@@ -6026,7 +6026,22 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     63/2 1x1), burst-first +5.7..+11.8 %; on the 16 measured configs (applied to each die's measured set) _pref picks
     within +2.7 % of the measured best, burst-first the measured best on every die. Burst-first has the smaller
     worst case in both: kept. ibw >= 4 is not excluded (one ibw >= 4 config measured); the tie rule steers away from
-    large bursts when bounds tie. Device check of each die's pick: pending.
+    large bursts when bounds tie. **Device check (exabox 272230, QB2 p03t06, tree 80ead4adeaa, 1D_ILNOC1=1 for the
+    price and the program; cmp4 ABBA, each side its own process, sustained us, a / b mean).** Every die picks pcn 18
+    ibw 1 1 x 2 (108 cores; priced 682.8):
+
+    | die | tt | pick | ref (272080's best measured on-config) | pick / tt | pick / best | PCC |
+    |---|---|---|---|---|---|---|
+    | d0 | 928.7 | 741.6 | 736.8 (78 1 1x3 amm) | 0.799 | 1.006 | 0.99997 |
+    | d1 | 887.2 | 723.6 | 712.6 (42 1 1x2 amm) | 0.816 | 1.015 | 0.99997 |
+    | d2 | 888.2 | 724.2 | 730.8 (53 1 1x1 tt) | 0.815 | 1.000 (pick best) | 0.99997 |
+    | d3 | 888.0 | 724.6 | 720.4 (34 1 1x2 tt) | 0.816 | 1.006 | 0.99997 |
+
+    il_head passes on every die (pick <= 0.90 x tt and within 3 % of the best measured on-config). il_q27 on d0: m32
+    picks pcn 3 ibw 4 1x1, 52.8 vs tt 63.8 (0.827); m128 picks pcn 2 ibw 16 1x2, 64.9 vs tt 70.9 (0.916; no on-config
+    reference measured). In-op plan time on the 16-core QB2 host, cold: il_head 37.6 ms (warm 16.0; 7.02 s on the
+    il_req path), il_q27 4.2 ms (warm 1.1). The price sits 6-8 % under the measured pick (682.8 vs 724-742).
+    Galaxy (272231) is pending.
 
 - **Proposed (not landed, see the measured picks below).** A 1D program's TDP activity counts its compute cycles at the power per cycle of its FPU duty, as 2D's
   `kernel_busy` does: busy = n x per_core x duty_k(d), per_core = Mt pcn Kt x pair cycles + nb x (c_blk + C_NOCW) +
