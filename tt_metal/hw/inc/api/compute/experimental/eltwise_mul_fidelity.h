@@ -18,6 +18,7 @@ namespace ckernel {
 /** Explicit-fidelity form of mul_reuse_dest_init. Pair with mul_reuse_dest_tiles_fidelity. */
 template <EltwiseBinaryReuseDestType reuse_dest, MathFidelity math_fidelity>
 ALWI void mul_reuse_dest_init_fidelity(std::uint32_t icb, std::uint32_t call_line = __builtin_LINE()) {
+    PACK_MATH_CONTEXT(false /*matmul*/);
     static_assert(
         reuse_dest != EltwiseBinaryReuseDestType::NONE,
         "reuse_dest must be DEST_TO_SRCA or DEST_TO_SRCB; for the two-operand op call mul_init(icb0, icb1).");
@@ -54,6 +55,7 @@ ALWI void mul_reuse_dest_tiles_fidelity(
 template <MathFidelity math_fidelity>
 ALWI void mul_bcast_scalar_init_fidelity(
     std::uint32_t icb0, std::uint32_t icb1, std::uint32_t call_line = __builtin_LINE()) {
+    PACK_MATH_CONTEXT(false /*matmul*/);
     state_configure(icb0, icb1, call_line);
     MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::SCALAR, math_fidelity>(icb0, icb1)));
     UNPACK((llk_unpack_AB_init<BroadcastType::SCALAR>(icb0, icb1)));
