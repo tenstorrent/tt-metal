@@ -59,9 +59,42 @@ def proxy_addr():
     return u.hostname, u.port
 
 
+RECONNECTS = [0]
+
+
+class H:
+    """Keep-alive HTTP connection that reconnects once if the proxy closed it."""
+
+    def __init__(self, timeout=10):
+        self.timeout = timeout
+        self.c = None
+
+    def req(self, method, k, body=None):
+        hdr = {"Content-Length": str(len(body))} if body is not None else {}
+        for attempt in (0, 1):
+            if self.c is None:
+                h, p = proxy_addr()
+                self.c = http.client.HTTPConnection(h, p, timeout=self.timeout)
+            try:
+                self.c.request(method, path(k), body=body, headers=hdr)
+                r = self.c.getresponse()
+                r.read()
+                if r.getheader("Connection", "").lower() == "close":
+                    self.c.close()
+                    self.c = None
+                return r.status
+            except (BrokenPipeError, ConnectionError, http.client.HTTPException) as e:
+                self.c = None
+                RECONNECTS[0] += 1
+                if attempt:
+                    return "err:" + type(e).__name__
+            except socket.timeout:
+                self.c = None
+                return "timeout"
+
+
 def http_client(timeout=10):
-    h, p = proxy_addr()
-    return http.client.HTTPConnection(h, p, timeout=timeout)
+    return H(timeout)
 
 
 def path(k):
@@ -69,11 +102,7 @@ def path(k):
 
 
 def http_req(c, method, k, body=None):
-    hdr = {"Content-Length": str(len(body))} if body is not None else {}
-    c.request(method, path(k), body=body, headers=hdr)
-    r = c.getresponse()
-    r.read()
-    return r.status
+    return c.req(method, k, body)
 
 
 def bench_proxy(size, conc):
@@ -93,14 +122,14 @@ def bench_proxy(size, conc):
         try:
             pending = [k for k in pending if http_req(c, "HEAD", k) != 200]
         except Exception as e:
-            print("drain HEAD error", repr(e), "after", round(time.time() - t1, 1), "s", flush=True)
-            c = http_client(120)
+            print("drain HEAD error", repr(e), flush=True)
         if first_head is None:
             first_head = round(time.time() - t1, 2)
             print("first drain pass took", first_head, "s,", len(pending), "pending", flush=True)
         if pending:
             time.sleep(0.2)
     out["first_drain_pass_s"] = first_head
+    out["reconnects_so_far"] = RECONNECTS[0]
     out["upload_drain_s"] = round(time.time() - t0, 2)
     out["not_visible_after_drain"] = len(pending)
     lat, wall, st = run_phase(conc, keys, http_client, lambda c, k: http_req(c, "GET", k))
