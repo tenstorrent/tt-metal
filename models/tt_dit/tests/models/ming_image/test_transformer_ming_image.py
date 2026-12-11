@@ -64,9 +64,7 @@ def _setup(mesh_device, *, load_weights: bool = True) -> tuple[MingImageTransfor
     )
     ccl = CCLManager(mesh_device=mesh_device, num_links=NUM_LINKS, topology=ttnn.Topology.Ring)
     config, state = load_ming_dit_state_dict(weights_dir() / "transformer")
-    model = MingImageTransformer.from_config(
-        config, mesh_device=mesh_device, ccl_manager=ccl, parallel_config=parallel
-    )
+    model = MingImageTransformer.from_config(config, mesh_device=mesh_device, ccl_manager=ccl, parallel_config=parallel)
     if load_weights:
         model.load_torch_state_dict(dict(state))
     return model, config, state

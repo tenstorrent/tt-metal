@@ -82,7 +82,9 @@ class Checks:
         p, r = metrics(ref, out)
         ok = p >= pcc and r <= rrmse
         tag = ("PASS" if ok else "FAIL") if gate else "INFO"
-        logger.info(f"{self.test} | {case}: PCC {p:.6f}, RMSE/std {r * 100:.3f} % (bars {pcc}, {rrmse * 100:.1f} %) {tag}")
+        logger.info(
+            f"{self.test} | {case}: PCC {p:.6f}, RMSE/std {r * 100:.3f} % (bars {pcc}, {rrmse * 100:.1f} %) {tag}"
+        )
         if gate and not ok:
             self.failed.append(f"{case}: PCC {p:.6f}, RMSE/std {r * 100:.3f} %")
         return p, r

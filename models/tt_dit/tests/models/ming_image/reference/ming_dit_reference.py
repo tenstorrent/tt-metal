@@ -85,7 +85,9 @@ def main():
             t = torch.view_as_real(t)
         t = t.detach().contiguous().clone()
         torch.save(t, out / f"{name}.pt")
-        entries.append({"name": name, "file": f"{name}.pt", "shape": list(t.shape), "dtype": str(t.dtype), "note": note})
+        entries.append(
+            {"name": name, "file": f"{name}.pt", "shape": list(t.shape), "dtype": str(t.dtype), "note": note}
+        )
 
     t = time.time()
     dit = DiffusionTransformer.from_pretrained(str(Path(args.weights) / "transformer"), torch_dtype=torch.bfloat16)
@@ -133,7 +135,9 @@ def main():
 
     meta = {"size": args.size, "prompt": args.prompt, "seed": args.seed, "torch": torch.__version__, "checks": {}}
     lat_hw = args.size // 8
-    latents = torch.randn(1, dit.in_channels, lat_hw, lat_hw, generator=torch.manual_seed(args.seed), dtype=torch.float32)
+    latents = torch.randn(
+        1, dit.in_channels, lat_hw, lat_hw, generator=torch.manual_seed(args.seed), dtype=torch.float32
+    )
 
     if args.fp32:
         for pi in (0, 1):

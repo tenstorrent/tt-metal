@@ -179,7 +179,11 @@ class MingMllmAttention(Module):
         self.compute_kernel_config = _hifi4(mesh_device)
         qkv_out = (cfg.num_heads + 2 * cfg.num_kv_heads) * cfg.head_dim
         self.query_key_value = Linear(
-            cfg.hidden_size, qkv_out, bias=False, mesh_device=mesh_device, compute_kernel_config=self.compute_kernel_config
+            cfg.hidden_size,
+            qkv_out,
+            bias=False,
+            mesh_device=mesh_device,
+            compute_kernel_config=self.compute_kernel_config,
         )
         self.q_norm = RMSNorm(cfg.head_dim, norm_eps=cfg.rms_norm_eps, bias=False, mesh_device=mesh_device)
         self.k_norm = RMSNorm(cfg.head_dim, norm_eps=cfg.rms_norm_eps, bias=False, mesh_device=mesh_device)
@@ -447,7 +451,10 @@ class MingMllm:
         directvlm = None
         if with_directvlm:
             directvlm = MingDirectVlmProjection(
-                cfg.hidden_size * len(cfg.selected_layers), cfg.directvlm_dim, eps=cfg.directvlm_eps, mesh_device=mesh_device
+                cfg.hidden_size * len(cfg.selected_layers),
+                cfg.directvlm_dim,
+                eps=cfg.directvlm_eps,
+                mesh_device=mesh_device,
             )
             keys = ["proj_directvlm.0.weight", "proj_directvlm.1.weight", "proj_directvlm.1.bias"]
             directvlm.load_torch_state_dict({k[len("proj_directvlm.") :]: v for k, v in ckpt.mlp(keys).items()})
@@ -487,7 +494,11 @@ class MingMllm:
             embeds[image_mask] = self.query_tokens.to(embeds.dtype)
         position_ids = ops.video_rope_position_ids(text_len, nq)
         return MingMllmInputs(
-            input_ids=input_ids, inputs_embeds=embeds, image_mask=image_mask, position_ids=position_ids, text_len=text_len
+            input_ids=input_ids,
+            inputs_embeds=embeds,
+            image_mask=image_mask,
+            position_ids=position_ids,
+            text_len=text_len,
         )
 
     def device_tables(self, inputs: MingMllmInputs) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
