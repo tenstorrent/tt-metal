@@ -33,10 +33,7 @@ from ..output import Output
 from ..runner import Runner, register
 from ..spec import SpecError, resolve_path, resolve_text
 
-CHECKPOINTS = {
-    "t2v": "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
-    "i2v": "Wan-AI/Wan2.2-I2V-A14B-Diffusers",
-}
+TASKS = ("t2v", "i2v")  # WanPipeline and WanPipelineI2V; each picks its own checkpoint
 
 # One preset per machine: the rows of test_performance_wan.py, minus the mesh shape.
 PRESETS: dict[str, dict[str, Any]] = {
@@ -230,8 +227,8 @@ class Wan22PipelineRunner(Runner):
         for key in ("task", "prompt", "seeds", "width", "height", "num_frames", "num_inference_steps"):
             if key not in inputs:
                 raise SpecError(f"{where}: input_spec needs {key!r}")
-        if inputs["task"] not in CHECKPOINTS:
-            raise SpecError(f"{where}: task must be one of {sorted(CHECKPOINTS)}")
+        if inputs["task"] not in TASKS:
+            raise SpecError(f"{where}: task must be one of {list(TASKS)}")
         if (inputs["task"] == "i2v") != ("image" in inputs):
             raise SpecError(f"{where}: an i2v config needs an 'image', and only i2v takes one")
         if not isinstance(inputs["seeds"], list) or not inputs["seeds"]:
@@ -249,7 +246,7 @@ class Wan22PipelineRunner(Runner):
         inputs = self.spec.input_spec
         image = inputs["image"]
         if image == {"generator": "fractal"}:
-            from ...tests.models.wan2_2.common import create_fractal_image
+            from ...utils.fractal import create_fractal_image
 
             return create_fractal_image(inputs["width"], inputs["height"])
         if isinstance(image, dict) and set(image) == {"file"}:
@@ -257,46 +254,38 @@ class Wan22PipelineRunner(Runner):
         raise SpecError(f"{self.spec.source}: image must be {{'generator': 'fractal'}} or {{'file': path}}")
 
     def build(self, mesh_device) -> None:
-        from ...parallel.config import DiTParallelConfig, EncoderParallelConfig, VaeHWParallelConfig
-        from ...pipelines.wan.pipeline_wan import WanPipeline, WanPipelineConfig
+        from ...pipelines.wan.pipeline_wan import WanPipeline, parallel_overrides
         from ...pipelines.wan.pipeline_wan_i2v import WanPipelineI2V
         from ...pipelines.wan.quant_config import set_quant_config
 
         preset = _preset(self.spec)
         inputs, mode = self.spec.input_spec, self.spec.accuracy_mode
-        task = inputs["task"]
-        shape = tuple(mesh_device.shape)
-        sp_axis, tp_axis = preset["sp_axis"], preset["tp_axis"]
-        h_factor, w_factor = shape[tp_axis], shape[sp_axis]
-        kwargs: dict[str, Any] = dict(
-            mesh_shape=mesh_device.shape,
-            dit_parallel_config=DiTParallelConfig.from_tuples(
-                cfg=(1, 0), sp=(w_factor, sp_axis), tp=(h_factor, tp_axis)
-            ),
-            vae_parallel_config=VaeHWParallelConfig.from_tuples(height=(h_factor, tp_axis), width=(w_factor, sp_axis)),
-            encoder_parallel_config=EncoderParallelConfig.from_tuple((h_factor, tp_axis)),
-            num_links=preset["num_links"],
-            dynamic_load=preset["dynamic_load"],
-            topology=_topology(preset),
-            is_fsdp=preset["is_fsdp"],
-            model_type=task,
-            checkpoint_name=CHECKPOINTS[task],
+        overrides: dict[str, Any] = {
+            **parallel_overrides(mesh_device.shape, sp_axis=preset["sp_axis"], tp_axis=preset["tp_axis"]),
+            "num_links": preset["num_links"],
+            "dynamic_load": preset["dynamic_load"],
+            "topology": _topology(preset),
+            "is_fsdp": preset["is_fsdp"],
+        }
+        if "dbcache" in mode:
+            overrides["cache_config"] = dbcache_from_dict(mode["dbcache"])
+        pipeline_cls = WanPipelineI2V if inputs["task"] == "i2v" else WanPipeline
+        # default_config + the constructor, as create_pipeline does, keeping the config for result.json.
+        self.config = pipeline_cls.default_config(
+            mesh_device=mesh_device,
             height=inputs["height"],
             width=inputs["width"],
             num_frames=inputs["num_frames"],
+            config_overrides=overrides,
         )
-        if "dbcache" in mode:
-            kwargs["cache_config"] = dbcache_from_dict(mode["dbcache"])
-        self.config = WanPipelineConfig.default(**kwargs)
+        self.pipeline = pipeline_cls(device=mesh_device, config=self.config)
         self.mesh_device = mesh_device
         self.traced = bool(preset.get("traced", False))
-        pipeline_cls = WanPipelineI2V if task == "i2v" else WanPipeline
-        self.pipeline = pipeline_cls(device=mesh_device, config=self.config)
         self.quant = None
         if "quant" in mode:
             self.quant = quant_config_from_dict(mode["quant"])
             set_quant_config(self.pipeline, self.quant)
-        self.image = self._image() if task == "i2v" else None
+        self.image = self._image() if inputs["task"] == "i2v" else None
 
     def run(self) -> Output:
         import torch
@@ -344,10 +333,7 @@ class Wan22PipelineRunner(Runner):
 
         extra: dict[str, Any] = {"expected_shape": (inputs["num_frames"], inputs["height"], inputs["width"], 3)}
         if self.image is not None:
-            from ...pipelines.wan.pipeline_wan_i2v import center_crop_to_aspect
-
-            seed_image = center_crop_to_aspect(self.image, inputs["width"], inputs["height"])
-            extra["seed_image"] = np.asarray(seed_image.resize((inputs["width"], inputs["height"])))
+            extra["seed_image"] = self.image  # sanity.first_frame_pcc crops and resizes it as the pipeline does
         return Output(
             kind="video",
             clips=clips,
@@ -380,6 +366,7 @@ class Wan22PipelineRunner(Runner):
 # ----------------------------------------------------------------------------- transformer block
 
 # Wan2.2 A14B transformer, as in tests/models/wan2_2/test_transformer_wan.py.
+BLOCK_CHECKPOINT = "Wan-AI/Wan2.2-T2V-A14B-Diffusers"
 DIM = 5120
 FFN_DIM = 13824
 NUM_HEADS = 40
@@ -414,9 +401,9 @@ def _torch_block(block_index: int):
 
     from ...utils.hf_local_mirror import ensure_cached
 
-    ensure_cached(CHECKPOINTS["t2v"])
+    ensure_cached(BLOCK_CHECKPOINT)
     parent = TorchWanTransformer3DModel.from_pretrained(
-        CHECKPOINTS["t2v"],
+        BLOCK_CHECKPOINT,
         subfolder="transformer",
         torch_dtype=torch.float32,
         trust_remote_code=True,
