@@ -531,9 +531,9 @@ def _frame_stats_program(
 
     f32, bf16 = ttnn.float32, ttnn.bfloat16
     cbs = [
-        # key: two chunks (the L1 reader: a chunk, held for its matmuls, and 4 rows ahead); value and beta^T: two chunks
-        # (the L1 reader: 2 rows, the prep takes them row by row)
-        _cb(0, bf16, (chunk + 4) * 4 if l1 else 2 * chunk * 4, cores),
+        # key: two chunks (the matmuls index a chunk's tiles from the front, so a chunk must not wrap: a whole number
+        # of chunks); value and beta^T: two chunks (the L1 reader: 2 rows, the prep takes them row by row)
+        _cb(0, bf16, 2 * chunk * 4, cores),
         _cb(1, bf16, 2 * 4 if l1 else 2 * chunk * 4, cores),
         _cb(2, bf16, 2 if l1 else 2 * chunk, cores),
         _cb(3, bf16, 1, cores),  # zeros
