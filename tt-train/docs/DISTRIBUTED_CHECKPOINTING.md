@@ -72,11 +72,11 @@ if latest is not None:
 - **No device needed to inspect.** `dcp.read_header(dir)`, `dcp.read_index(dir)` and `dcp.read_train_state(dir)` read
   a checkpoint's metadata from any machine, and refuse a header or index that `save` would not write: another format, a
   newer version, a missing field.
-- **Only some ranks.** When the MPI world also holds ranks that do not train, such as the rollout ranks of an
+- **Only some ranks.** When the MPI world also holds ranks that do not train, such as the rollout rank of an
   asynchronous GRPO run, pass `ranks=` to `save` and `load`: the ranks that save or load, as ranks of the current
-  context, a single rank or every rank of it. Only the listed ranks call them, each with the same list; the other ranks
-  are left alone. A listed rank must not share its mesh with an unlisted one. The ranks that load need not be the ones
-  that saved, nor as many ([section 5](#rank-numbers)).
+  context, a single rank or every rank of it (GRPO's trainer, rank 0, passes `ranks=[0]`). Only the listed ranks call
+  them, each with the same list; the other ranks are left alone. A listed rank must not share its mesh with an
+  unlisted one. The ranks that load need not be the ones that saved, nor as many ([section 5](#rank-numbers)).
 - **Errors.** Every failure of `save` and `load`, on one process as on many, is a `CheckpointError` or one of its
   subclasses. An error from outside the package (an `OSError` for a full disk, a `TypeError` for a bad argument) is
   raised as a `CheckpointError` that names the step that failed, with the original error as its cause. A
@@ -478,7 +478,7 @@ context, or its place in `ranks=`), keys its state in `header.json`: its generat
 ranks' states differ. Its world rank, its rank in the whole MPI job, names its data files. In a plain launch of the
 whole world the two are equal.
 
-When `tt-run` splits a job into sub-contexts, for example a GRPO trainer and a rollout server launched together, each
+When `tt-run` splits a job into sub-contexts, for example a trainer and an evaluation server launched together, each
 sub-context saves to its own directory: a trainer at world ranks 4 to 7 writes `w004_...` to `w007_...` and stores its
 state under positions 0 to 3. So does a rank listed alone with `ranks=`: rank 5 stores its state under position 0. A
 load restores to each rank the state stored at its position, and the index lists every file by exact name, so
