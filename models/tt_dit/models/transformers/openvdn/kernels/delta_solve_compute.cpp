@@ -249,12 +249,13 @@ FORCE_INLINE bool residual_small() {
 }
 
 // DST[0, 1] += half h (columns 2 h, 2 h + 1) of row block i of (a b), the a_lo b_lo term dropped (ct = 2 blocks).
-FORCE_INLINE void split_matmul_half(uint32_t a_hi, uint32_t a_lo, uint32_t b_hi, uint32_t b_lo, uint32_t i, uint32_t h) {
+FORCE_INLINE void split_matmul_half(
+    uint32_t a_hi, uint32_t a_lo, uint32_t b_hi, uint32_t b_lo, uint32_t i, uint32_t h, bool init = true) {
     if constexpr ((SKIP & 1) != 0) {
         return;
     }
     const uint32_t terms[3][2] = {{a_hi, b_hi}, {a_hi, b_lo}, {a_lo, b_hi}};
-    bool first = true;
+    bool first = init;
     for (const auto& term : terms) {
         if (!ONE_INIT || first) {
             reconfig_data_format<SrcOrder::Reverse>(term[0], term[1]);
@@ -451,15 +452,17 @@ void kernel_main() {
                             }
                         }
                     }
-                    split_matmul_half(cb_m_hi, cb_m_lo, x_hi, x_lo, i, h);
                     if constexpr (EYE_MM && (SKIP & 1) == 0) {
-                        if (i / 2 == h) {  // the diagonal tile is in this half: + I there (the split products' init)
-                            if constexpr (!ONE_INIT) {
-                                reconfig_data_format<SrcOrder::Reverse>(cb_eye, cb_eye);
-                                matmul_block_init(cb_eye, cb_eye, 0, 2, 1, NT);
-                            }
+                        // I first (as the seed was: the products then add to it), by a block matmul whose init the
+                        // split products share (same shapes and formats).
+                        reconfig_data_format<SrcOrder::Reverse>(cb_m_hi, x_hi);
+                        matmul_block_init(cb_m_hi, x_hi, 0, 2, 1, NT);
+                        if (i / 2 == h) {  // the diagonal tile is in this half
                             matmul_block_k(cb_eye, cb_eye, 0, i % 2, 0, 0, 2, 1, NT, 1, 1);
                         }
+                        split_matmul_half(cb_m_hi, cb_m_lo, x_hi, x_lo, i, h, !ONE_INIT);
+                    } else {
+                        split_matmul_half(cb_m_hi, cb_m_lo, x_hi, x_lo, i, h);
                     }
                     if (!stop || it < STOP_FROM) {
                         split_pair_in_dst<false>();
