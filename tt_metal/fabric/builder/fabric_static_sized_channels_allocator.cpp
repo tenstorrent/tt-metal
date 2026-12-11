@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cstdlib>
 #include "tt_metal/fabric/builder/fabric_static_sized_channels_allocator.hpp"
 #include "tt_metal/fabric/builder/fabric_builder_helpers.hpp"
 #include "tt_metal/fabric/builder/fabric_slot_allocator.hpp"
@@ -800,6 +801,17 @@ void FabricStaticSizedChannelsAllocator::configure_staged_buffer_slots(
     const auto squeeze_pct = [](size_t slots, size_t depths) {
         return depths == 0 ? 100.0 : 100.0 * std::min<double>(1.0, static_cast<double>(slots) / depths);
     };
+    // MEASUREMENT ONLY (fabric_domains_perf exp 14, must never ship): TT_FDP_LOG_SLOTS=1 prints the slot table at info
+    // level (log_debug is compiled out of Release builds).
+    const bool log_slots = std::getenv("TT_FDP_LOG_SLOTS") != nullptr;
+    if (log_slots) {
+        log_info(
+            tt::LogFabric,
+            "FDP slots: {} slots of {} B, {} for senders",
+            allocation.total_slots,
+            this->channel_buffer_size_bytes,
+            allocation.sender_slots);
+    }
     log_debug(
         tt::LogFabric,
         "Fabric channel slots: {} slots of {} B for {} slots of full-rate depths (f = {:.1f}%); {} left for the "
@@ -829,6 +841,17 @@ void FabricStaticSizedChannelsAllocator::configure_staged_buffer_slots(
                 channel = c.kind == sa::ChannelKind::Worker ? worker_channel : vc0_forwarding_channels.at(c.index);
             }
             num_sender_buffer_slots_per_vc[c.vc][channel] = c.slots;
+        }
+        if (log_slots) {
+            log_info(
+                tt::LogFabric,
+                "FDP slots: VC{} {} channel {}: {} slots (depth {}, stage {})",
+                c.vc,
+                enchantum::to_string(c.kind),
+                channel,
+                c.slots,
+                sa::full_rate_depth(c.vc, c.kind, shape.is_2d),
+                c.stage);
         }
         log_debug(
             tt::LogFabric,

@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cstdlib>
 #include "tt_metal/fabric/builder/fabric_slot_allocator.hpp"
 
 #include <algorithm>
@@ -21,7 +22,17 @@ std::size_t full_rate_depth(std::size_t vc, ChannelKind kind, bool is_2d) {
     switch (kind) {
         case ChannelKind::Worker: return depths.worker;
         case ChannelKind::Forwarding: return depths.forwarding;
-        case ChannelKind::Receiver: return depths.receiver;
+        case ChannelKind::Receiver: {
+            // MEASUREMENT ONLY (fabric_domains_perf exp 14, must never ship): TT_FDP_VC2_RX_DEPTH overrides the VC2
+            // receiver's full-rate depth, to test whether the inter-domain credit window (the peer's VC2 receiver
+            // slots) caps traffic across a domain boundary.
+            if (vc == 2) {
+                if (const char* env = std::getenv("TT_FDP_VC2_RX_DEPTH"); env != nullptr && *env != '\0') {
+                    return static_cast<std::size_t>(std::strtoul(env, nullptr, 10));
+                }
+            }
+            return depths.receiver;
+        }
     }
     return 0;
 }
