@@ -12,7 +12,7 @@
 #include "impl/metal2_host_api/program_spec/validation/resource/resource.hpp"
 #include "dispatch/dispatch_core_manager.hpp"
 #include "impl/context/metal_env_accessor.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 
 #include "tt_metal/hw/inc/internal/tt-2xx/dataflow_buffer/dataflow_buffer_config.h"
 
