@@ -25,6 +25,7 @@
 #include <flatbuffers/verifier.h>
 
 #include <tt-metalium/experimental/pinned_memory.hpp>
+#include <tt-metalium/memory/buffer/distributed_host_buffer.hpp>
 #include <tt-metalium/memory/buffer/host_buffer.hpp>
 #include <tt-metalium/memory/utils/memory_pin.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
@@ -231,8 +232,11 @@ std::optional<Tensor> load_tensor_file_staged(
     const auto extents = shard_extents(fb_tensor, data_size);
     // A file that holds other hosts' shards keeps the mapped path, which reads only the shards this host uploads.
     // A single shard is replicated to every device, so it is always needed.
+    // Locality comes from the per-device view because the local coordinate range throws on a host with no devices
+    // in the mesh and covers remote devices when the local ones do not form a rectangle.
     if (extents.size() > 1) {
-        const auto local_range = device->get_view().get_local_mesh_coord_range();
+        const auto& view = device->get_view();
+        const auto locality = tt::tt_metal::DistributedHostBuffer::create(view);
         for (const auto* shard : *fb_tensor->shards()) {
             const auto* fb_coord = shard->mesh_coordinate();
             if (fb_coord == nullptr) {
@@ -240,7 +244,7 @@ std::optional<Tensor> load_tensor_file_staged(
             }
             const tt::tt_metal::distributed::MeshCoordinate coord(
                 std::vector<uint32_t>(fb_coord->values()->begin(), fb_coord->values()->end()));
-            if (coord.dims() != local_range.dims() || !local_range.contains(coord)) {
+            if (coord.dims() != view.shape().dims() || !view.contains(coord) || !locality.is_local(coord)) {
                 return std::nullopt;
             }
         }
