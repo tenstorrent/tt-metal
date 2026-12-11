@@ -6197,6 +6197,33 @@ measured bank stream fell with the request size (576 B 19 GB/s, 1-2 KB 37, 2.3 K
     (dies 0-3): order 1 il_q27 m128 1.023-1.025, m32 1.051-1.057, other il cells within 0.5 %; the held door's notra
     BANDS -> 2D 3 / 16 1.214-1.221 on every die. The deep-block term is then the readers' unfair service under the
     row's per-block barrier (C3 / C5 with the multicast), not a kernel order; it is not priced yet.
+- **Round 18 (DBK, decision 2026-12-12): price the mechanism (no gate, il0 alone is not a release: il_head on the
+  Galaxy 1.105 of tt). Order 0 stays the default.**
+  - **C7 (post-release).** The clock solve does not move the il_head pick. Galaxy 0x3ffb, 18 / ibw 4 / 8 / 16 forced:
+    priced 702.40 / 696.83 / 695.62 us at a solved 1271.9 / 1282.5 / 1285.5 MHz (893,400 / 893,700 / 894,200 cycles,
+    all at ILCF2's door-slot bound Rslot = 38,800 x (162 + 18) / 8 = 873,000); at the stamped 1.347 GHz 663.3 / 663.5 /
+    663.8 (a tie) vs measured 812.3-812.8 / 909.2-911.1 / 968.4-968.7 (273119 / 273808). The solve is 5-6 % low on the
+    Galaxy and up to 10 % on QB2 q27 m128 (1210 / 1295 MHz vs 1.346): a real error, kept for after the release.
+  - **Straggler order (from the stamps, 273809 / 273902, q27 m128 65 readers).** A reader's read-time lag (I1_BAR end
+    - issue, minus the block's median) is persistent (odd / even block correlation 0.76-0.97) and orders by row: q16
+    rows 2..7 about +1,200 / +1,100 / +860 / -120 / -850 / -1,880 cycles; q4 the same map at 1/9 of the size (no
+    depth threshold: both depths put 65-260 requests per door per block, far above any door buffer). Geometric
+    round-robin shares (noc::rr_shares, the saturated parking lot) order it only partly (Spearman 0.66-0.70; 1/share
+    up to 5,000) and in the wrong magnitude.
+  - **Linear lag from the arbitration (attempt 1 shape).** The BH NoC (SOC deck "bh noc deepdive"): iSLIP allocation, a
+    two-stage round-robin per router, packet granularity, priorities moved only on a winning grant; 64 shared VC
+    entries per port (1 dedicated per VC + 48 for latency hiding). A read request is one flit and the door, not a link,
+    is the bottleneck, so each router merges its inputs 1:1 at link rate into buffers that hold the backlog, and the
+    door serves that order first in, first out. The door's order is then the 1:1 interleave of its route tree's
+    streams (fp_model/ibw scratch ilv.py: exact per door from the NoC0 routes, no parameter). Its per-reader mean
+    last position (fraction of the door's block) correlates with the measured lag at Pearson 0.86 / Spearman 0.89 (q16)
+    and 0.62 (q4), runs 0.42 (row 7) .. 0.70 (row 3): bounded and near linear in the merges passed, as measured.
+  - **Not yet done.** The period term: in a first-in-first-out door the slowest reader still lands at the aggregate,
+    so the cost is the barrier tail (block 1, q16: the last 10 % of the row's tiles land over ~4,200 of ~14,300
+    cycles at 47 B / cycle, vs ~400 B / cycle in the body; q4: ~370 of ~3,200). Candidate: per block max(0, tail -
+    the overlap the slots give) against the per-block fixed overhead, the sign set by their balance per geometry;
+    validation: both signs (QB2 2 / 16 < 2 / 4, Galaxy 18 / 16 > 18 / 4), il_head 18 / 4 below 18 / 8 and 18 / 16, no
+    other pick slower on measured data, planning <= 100 ms per shape; two attempts, then stop.
   - **Price.** Edge (a) is deterministic under orders 0 / 1 and is priced in IL0's closed form (debug hook 1D_ILA=0:
     without): with T1 = one reader block (IL_ISS0 + IL_ISS ibw ncmax + IL_RT, ILCF2's per-block chain term), in1 block
     j is delivered at S1(j) = S0(j - 1) + T1 (block 0 at T1), a slot loop of nslot0 + 1 blocks per (T1 + t_blk + cred
